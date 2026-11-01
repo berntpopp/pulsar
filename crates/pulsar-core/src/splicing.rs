@@ -1,0 +1,485 @@
+//! Inline zero-BAM `FRASER 2.0` Intron Jaccard and `Outrigger` splice tensor engine.
+//!
+//! Accumulates deduplicated fragment-level split counts `n_{d,a}` (plus phased `H1`/`H2`
+//! ASE counts) alongside sparse 64-Kbp tiled Anchor-Eroded 1D `unsplit_delta` slabs,
+//! recovering exact retroactive `(u_d, u_a)` unspliced boundary counts in `O(1)` for
+//! both annotated and end-of-stream novel cryptic junctions without writing a BAM.
+
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use serde::{Deserialize, Serialize};
+
+pub use crate::splicing_events::{
+    MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
+};
+
+/// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
+pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
+
+/// Sparse `unsplit_delta` tile width (`65,536` bp = `256 KiB` of `i32` per active locus tile).
+const TILE_SHIFT: u32 = 16;
+const TILE_LEN: usize = 1 << TILE_SHIFT;
+const TILE_MASK: u32 = (1 << TILE_SHIFT) - 1;
+
+const MAX_DONOR_POS: u32 = (1 << 28) - 1;
+const MAX_INTRON_LEN: u32 = (1 << 26) - 1;
+
+/// Canonical splice-motif strand tag (`2` bits in [`PackedJunctionKey`]).
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SpliceStrand {
+    /// Unstranded or ambiguous motif (`*`).
+    Unknown = 0,
+    /// Forward strand (`+`, e.g. `GT-AG` / `GC-AG`).
+    Forward = 1,
+    /// Reverse strand (`-`, e.g. `CT-AC` / `CT-GC`).
+    Reverse = 2,
+    /// Non-canonical splice dinucleotide.
+    NonCanonical = 3,
+}
+
+impl SpliceStrand {
+    #[inline]
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        match bits & 0b11 {
+            1 => Self::Forward,
+            2 => Self::Reverse,
+            3 => Self::NonCanonical,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Haplotype assignment tag from dual-bitplane VCF realignment (`ASE` tracking).
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HaplotypeTag {
+    /// No informative heterozygous VCF site overlapped the fragment.
+    Unknown = 0,
+    /// Matches patient `ALT` allele (`H1`).
+    AltH1 = 1,
+    /// Matches reference `REF` allele (`H2`).
+    RefH2 = 2,
+}
+
+/// 64-bit register-packed splice-junction key:
+/// `[63:56] chrom_id (8b) | [55:28] donor_0b (28b) | [27:2] intron_len (26b) | [1:0] strand (2b)`.
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PackedJunctionKey(pub u64);
+
+impl PackedJunctionKey {
+    /// Pack a 0-based half-open intron `[donor_pos, acceptor_pos)` on `chrom_id`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        chrom_id: u8,
+        donor_pos: u32,
+        acceptor_pos: u32,
+        strand: SpliceStrand,
+    ) -> Option<Self> {
+        if acceptor_pos <= donor_pos || donor_pos > MAX_DONOR_POS {
+            return None;
+        }
+        let intron_len = acceptor_pos - donor_pos;
+        if intron_len > MAX_INTRON_LEN {
+            return None;
+        }
+        let raw = ((chrom_id as u64) << 56)
+            | ((donor_pos as u64) << 28)
+            | ((intron_len as u64) << 2)
+            | (strand as u64);
+        Some(Self(raw))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn chrom_id(self) -> u8 {
+        (self.0 >> 56) as u8
+    }
+
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "masked to 28 bits")]
+    pub const fn donor_pos(self) -> u32 {
+        ((self.0 >> 28) & (MAX_DONOR_POS as u64)) as u32
+    }
+
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "masked to 26 bits")]
+    pub const fn intron_len(self) -> u32 {
+        ((self.0 >> 2) & (MAX_INTRON_LEN as u64)) as u32
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn acceptor_pos(self) -> u32 {
+        self.donor_pos() + self.intron_len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn strand(self) -> SpliceStrand {
+        SpliceStrand::from_bits(self.0)
+    }
+}
+
+/// Accumulated fragment-level counts for a single [`PackedJunctionKey`].
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JunctionAcc {
+    /// Deduplicated fragment split count (`n_{d,a}`).
+    pub split: u32,
+    /// Fragments phased to `ALT` (`H1`).
+    pub h1_alt: u32,
+    /// Fragments phased to `REF` (`H2`).
+    pub h2_ref: u32,
+}
+
+/// Contiguous exonic alignment block `[start, end)` (0-based half-open; small `<= 2 bp` indels bridged).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct AlignedSpan {
+    pub start: u32,
+    pub end: u32,
+    pub matched_bases: u16,
+}
+
+impl AlignedSpan {
+    #[inline]
+    #[must_use]
+    pub const fn new(start: u32, end: u32, matched_bases: u16) -> Self {
+        Self {
+            start,
+            end,
+            matched_bases,
+        }
+    }
+}
+
+/// Single-mate candidate intron `[donor_pos, acceptor_pos)` with per-mate exonic overhangs.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct CandidateJunction {
+    pub donor_pos: u32,
+    pub acceptor_pos: u32,
+    pub left_anchor: u16,
+    pub right_anchor: u16,
+    pub strand: SpliceStrand,
+}
+
+impl CandidateJunction {
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        donor_pos: u32,
+        acceptor_pos: u32,
+        left_anchor: u16,
+        right_anchor: u16,
+        strand: SpliceStrand,
+    ) -> Self {
+        Self {
+            donor_pos,
+            acceptor_pos,
+            left_anchor,
+            right_anchor,
+            strand,
+        }
+    }
+}
+
+/// Paired-end (or single-end) fragment alignment observation fed inline to a thread shard.
+#[derive(Debug, Clone)]
+pub struct FragmentObservation {
+    pub chrom_id: u8,
+    pub haplotype: HaplotypeTag,
+    pub spans: Vec<AlignedSpan>,
+    pub junctions: Vec<CandidateJunction>,
+}
+
+/// Anchor-erosion parameters matching `FRASER 2.0` (`minAnchor = 5`).
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+pub struct SpliceTensorConfig {
+    /// Minimum required overhang bases on *both* sides of a splice site (`default = 5`).
+    pub min_anchor: u16,
+}
+
+impl Default for SpliceTensorConfig {
+    fn default() -> Self {
+        Self { min_anchor: 5 }
+    }
+}
+
+/// Thread-local lock-free splicing accumulator shard (zero atomics in alignment hot loop).
+#[derive(Debug)]
+pub struct SpliceTensorShard {
+    cfg: SpliceTensorConfig,
+    junctions: FxHashMap<PackedJunctionKey, JunctionAcc>,
+    delta_tiles: FxHashMap<(u8, u32), Vec<i32>>,
+}
+
+impl SpliceTensorShard {
+    #[must_use]
+    pub fn new(cfg: SpliceTensorConfig) -> Self {
+        Self {
+            cfg,
+            junctions: FxHashMap::default(),
+            delta_tiles: FxHashMap::default(),
+        }
+    }
+
+    /// Observe one fragment: validate per-mate overhangs, deduplicate across `R1`/`R2`,
+    /// erode exonic spans by `min_anchor`, union overlapping intervals, and update `delta`.
+    pub fn observe_fragment(&mut self, frag: &FragmentObservation) {
+        let m_u16 = self.cfg.min_anchor;
+        let m_u32 = u32::from(m_u16);
+
+        // 1. Validate per-mate overhangs BEFORE fragment-level deduplication.
+        let mut seen_keys = [PackedJunctionKey(0); 16];
+        let mut n_seen = 0usize;
+        for cand in &frag.junctions {
+            if cand.left_anchor < m_u16 || cand.right_anchor < m_u16 {
+                continue;
+            }
+            let Some(key) = PackedJunctionKey::new(
+                frag.chrom_id,
+                cand.donor_pos,
+                cand.acceptor_pos,
+                cand.strand,
+            ) else {
+                continue;
+            };
+            if !seen_keys[..n_seen].contains(&key) {
+                self.record_junction_hit(key, frag.haplotype, 1);
+                if n_seen < seen_keys.len() {
+                    seen_keys[n_seen] = key;
+                    n_seen += 1;
+                }
+            }
+        }
+
+        // 2. Erode each exonic block `[s, e)` to `[s + m, e - m + 1)`, union across R1/R2, update 1D delta.
+        let mut eroded: Vec<(u32, u32)> = Vec::with_capacity(frag.spans.len());
+        for sp in &frag.spans {
+            if sp.end > sp.start
+                && (sp.end - sp.start) >= 2 * m_u32
+                && sp.matched_bases >= 2 * m_u16
+            {
+                let lo = sp.start + m_u32;
+                let hi = sp.end + 1 - m_u32;
+                if lo < hi {
+                    eroded.push((lo, hi));
+                }
+            }
+        }
+        self.apply_merged_eroded_intervals(frag.chrom_id, &mut eroded);
+    }
+
+    /// Directly accumulate a pre-counted split junction (used for cohort merging / fixtures).
+    pub fn add_direct_junction_count(&mut self, key: PackedJunctionKey, count: u32) {
+        if count > 0 {
+            self.record_junction_hit(key, HaplotypeTag::Unknown, count);
+        }
+    }
+
+    /// Directly accumulate an unspliced boundary count at 0-based `boundary_pos`.
+    pub fn add_direct_unsplit_site_count(&mut self, chrom_id: u8, boundary_pos: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        #[expect(clippy::cast_possible_wrap, reason = "site counts fit in i32")]
+        let delta = count as i32;
+        self.add_delta(chrom_id, boundary_pos, delta);
+        self.add_delta(chrom_id, boundary_pos.saturating_add(1), -delta);
+    }
+
+    #[inline]
+    fn record_junction_hit(&mut self, key: PackedJunctionKey, hap: HaplotypeTag, inc: u32) {
+        let entry = self.junctions.entry(key).or_default();
+        entry.split += inc;
+        match hap {
+            HaplotypeTag::AltH1 => entry.h1_alt += inc,
+            HaplotypeTag::RefH2 => entry.h2_ref += inc,
+            HaplotypeTag::Unknown => {}
+        }
+    }
+
+    fn apply_merged_eroded_intervals(&mut self, chrom_id: u8, eroded: &mut [(u32, u32)]) {
+        if eroded.is_empty() {
+            return;
+        }
+        eroded.sort_unstable_by_key(|&(lo, _)| lo);
+        let (mut cur_lo, mut cur_hi) = eroded[0];
+        for &(lo, hi) in &eroded[1..] {
+            if lo <= cur_hi {
+                cur_hi = cur_hi.max(hi);
+            } else {
+                self.add_delta(chrom_id, cur_lo, 1);
+                self.add_delta(chrom_id, cur_hi, -1);
+                cur_lo = lo;
+                cur_hi = hi;
+            }
+        }
+        self.add_delta(chrom_id, cur_lo, 1);
+        self.add_delta(chrom_id, cur_hi, -1);
+    }
+
+    #[inline]
+    fn add_delta(&mut self, chrom_id: u8, pos: u32, val: i32) {
+        let tile_id = pos >> TILE_SHIFT;
+        let offset = (pos & TILE_MASK) as usize;
+        let tile = self
+            .delta_tiles
+            .entry((chrom_id, tile_id))
+            .or_insert_with(|| vec![0i32; TILE_LEN]);
+        tile[offset] += val;
+    }
+}
+
+/// Reduced genome-wide splice tensor with `O(1)` prefix-summed unspliced coverage tiles.
+#[derive(Debug, Default)]
+pub struct ReducedSpliceTensor {
+    pub junctions: FxHashMap<PackedJunctionKey, JunctionAcc>,
+    cov_tiles: FxHashMap<(u8, u32), Vec<u32>>,
+}
+
+impl ReducedSpliceTensor {
+    /// Query retroactive unspliced fragment coverage (`u_d` or `u_a`) at 0-based `boundary_pos` in `O(1)`.
+    #[inline]
+    #[must_use]
+    pub fn unsplit_at(&self, chrom_id: u8, boundary_pos: u32) -> u32 {
+        let tile_id = boundary_pos >> TILE_SHIFT;
+        let offset = (boundary_pos & TILE_MASK) as usize;
+        self.cov_tiles
+            .get(&(chrom_id, tile_id))
+            .map_or(0, |t| t[offset])
+    }
+}
+
+/// Reduce thread-local [`SpliceTensorShard`]s into a prefix-summed [`ReducedSpliceTensor`].
+#[must_use]
+pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor {
+    let mut junctions: FxHashMap<PackedJunctionKey, JunctionAcc> = FxHashMap::default();
+    let mut merged_deltas: FxHashMap<(u8, u32), Vec<i32>> = FxHashMap::default();
+
+    for sh in shards {
+        for (&k, &acc) in &sh.junctions {
+            let dst = junctions.entry(k).or_default();
+            dst.split += acc.split;
+            dst.h1_alt += acc.h1_alt;
+            dst.h2_ref += acc.h2_ref;
+        }
+        for (&tk, src_tile) in &sh.delta_tiles {
+            let dst_tile = merged_deltas
+                .entry(tk)
+                .or_insert_with(|| vec![0i32; TILE_LEN]);
+            for (d, &s) in dst_tile.iter_mut().zip(src_tile) {
+                *d += s;
+            }
+        }
+    }
+
+    let mut tile_keys: Vec<(u8, u32)> = merged_deltas.keys().copied().collect();
+    tile_keys.sort_unstable();
+
+    let mut cov_tiles: FxHashMap<(u8, u32), Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(tile_keys.len(), FxBuildHasher);
+    let mut cur_chrom = u8::MAX;
+    let mut running: i64 = 0;
+
+    for tk in tile_keys {
+        if tk.0 != cur_chrom {
+            cur_chrom = tk.0;
+            running = 0;
+        }
+        if let Some(d_tile) = merged_deltas.get(&tk) {
+            let mut c_tile = vec![0u32; TILE_LEN];
+            for (dst, &dv) in c_tile.iter_mut().zip(d_tile) {
+                running += i64::from(dv);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "coverage prefix sum is non-negative and <= u32::MAX"
+                )]
+                {
+                    *dst = running.max(0) as u32;
+                }
+            }
+            cov_tiles.insert(tk, c_tile);
+        }
+    }
+
+    ReducedSpliceTensor {
+        junctions,
+        cov_tiles,
+    }
+}
+
+/// Per-intron `FRASER 2.0` Intron Jaccard Index output record.
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fraser2JaccardRow {
+    pub key: PackedJunctionKey,
+    pub split_count: u32,
+    pub h1_alt_count: u32,
+    pub h2_ref_count: u32,
+    pub donor_split_sum: u32,
+    pub acceptor_split_sum: u32,
+    pub unsplit_donor: u32,
+    pub unsplit_acceptor: u32,
+    pub jaccard: f64,
+}
+
+/// Compute `FRASER 2.0` Intron Jaccard Index `J_{d,a}` across all observed junctions.
+#[must_use]
+pub fn compute_fraser2_jaccard(
+    tensor: &ReducedSpliceTensor,
+    pseudocount: f64,
+) -> Vec<Fraser2JaccardRow> {
+    let mut donor_sums: FxHashMap<(u8, u32), u32> = FxHashMap::default();
+    let mut acceptor_sums: FxHashMap<(u8, u32), u32> = FxHashMap::default();
+
+    for (&k, acc) in &tensor.junctions {
+        *donor_sums.entry((k.chrom_id(), k.donor_pos())).or_insert(0) += acc.split;
+        *acceptor_sums
+            .entry((k.chrom_id(), k.acceptor_pos()))
+            .or_insert(0) += acc.split;
+    }
+
+    let mut keys: Vec<PackedJunctionKey> = tensor.junctions.keys().copied().collect();
+    keys.sort_unstable();
+
+    let mut rows = Vec::with_capacity(keys.len());
+    for k in keys {
+        let acc = tensor.junctions.get(&k).copied().unwrap_or_default();
+        let d_sum = donor_sums
+            .get(&(k.chrom_id(), k.donor_pos()))
+            .copied()
+            .unwrap_or(acc.split);
+        let a_sum = acceptor_sums
+            .get(&(k.chrom_id(), k.acceptor_pos()))
+            .copied()
+            .unwrap_or(acc.split);
+        let u_d = tensor.unsplit_at(k.chrom_id(), k.donor_pos());
+        let u_a = tensor.unsplit_at(k.chrom_id(), k.acceptor_pos());
+        let denom_raw = u64::from(d_sum) + u64::from(a_sum) - u64::from(acc.split)
+            + u64::from(u_d)
+            + u64::from(u_a);
+        #[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
+        let denom = (denom_raw as f64) + 2.0 * pseudocount;
+        let jaccard = if denom > 0.0 {
+            (f64::from(acc.split) + pseudocount) / denom
+        } else {
+            0.0
+        };
+        rows.push(Fraser2JaccardRow {
+            key: k,
+            split_count: acc.split,
+            h1_alt_count: acc.h1_alt,
+            h2_ref_count: acc.h2_ref,
+            donor_split_sum: d_sum,
+            acceptor_split_sum: a_sum,
+            unsplit_donor: u_d,
+            unsplit_acceptor: u_a,
+            jaccard,
+        });
+    }
+    rows
+}
