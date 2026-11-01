@@ -8,7 +8,8 @@
 /// Maximum supported short-read mate length in `PackedRead2Bit` (`3 * 64 = 192` bp).
 pub const MAX_PACKED_READ_LEN: usize = 192;
 
-const SYNCMER_K: usize = 21;
+/// Syncmer length (`k = 21` bp; odd `k` prevents RY reverse-complement palindromes).
+pub const SYNCMER_K: usize = 21;
 const SYNCMER_S: usize = 15;
 const SYNCMER_WIN: usize = SYNCMER_K - SYNCMER_S + 1; // 7 constituent 15-mers
 const SYNCMER_CENTER: usize = (SYNCMER_K - SYNCMER_S) >> 1; // index 3 (1-based t = 4)
