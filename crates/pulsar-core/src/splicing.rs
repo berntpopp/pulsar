@@ -15,8 +15,8 @@ pub use crate::splicing_events::{
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
 
-/// Sparse `unsplit_delta` tile width (`65,536` bp = `256 KiB` of `i32` per active locus tile).
-const TILE_SHIFT: u32 = 16;
+/// Sparse `unsplit_delta` tile width (`1,024` bp = `4 KiB` L1d-resident slab per active exon cluster).
+const TILE_SHIFT: u32 = 10;
 const TILE_LEN: usize = 1 << TILE_SHIFT;
 const TILE_MASK: u32 = (1 << TILE_SHIFT) - 1;
 
@@ -257,20 +257,39 @@ impl SpliceTensorShard {
         }
 
         // 2. Erode each exonic block `[s, e)` to `[s + m, e - m + 1)`, union across R1/R2, update 1D delta.
-        let mut eroded: Vec<(u32, u32)> = Vec::with_capacity(frag.spans.len());
-        for sp in &frag.spans {
-            if sp.end > sp.start
-                && (sp.end - sp.start) >= 2 * m_u32
-                && sp.matched_bases >= 2 * m_u16
-            {
-                let lo = sp.start + m_u32;
-                let hi = sp.end + 1 - m_u32;
-                if lo < hi {
-                    eroded.push((lo, hi));
+        if frag.spans.len() <= 16 {
+            let mut eroded = [(0u32, 0u32); 16];
+            let mut n_eroded = 0usize;
+            for sp in &frag.spans {
+                if sp.end > sp.start
+                    && (sp.end - sp.start) >= 2 * m_u32
+                    && sp.matched_bases >= 2 * m_u16
+                {
+                    let lo = sp.start + m_u32;
+                    let hi = sp.end + 1 - m_u32;
+                    if lo < hi {
+                        eroded[n_eroded] = (lo, hi);
+                        n_eroded += 1;
+                    }
                 }
             }
+            self.apply_merged_eroded_intervals(frag.chrom_id, &mut eroded[..n_eroded]);
+        } else {
+            let mut eroded: Vec<(u32, u32)> = Vec::with_capacity(frag.spans.len());
+            for sp in &frag.spans {
+                if sp.end > sp.start
+                    && (sp.end - sp.start) >= 2 * m_u32
+                    && sp.matched_bases >= 2 * m_u16
+                {
+                    let lo = sp.start + m_u32;
+                    let hi = sp.end + 1 - m_u32;
+                    if lo < hi {
+                        eroded.push((lo, hi));
+                    }
+                }
+            }
+            self.apply_merged_eroded_intervals(frag.chrom_id, &mut eroded);
         }
-        self.apply_merged_eroded_intervals(frag.chrom_id, &mut eroded);
     }
 
     /// Directly accumulate a pre-counted split junction (used for cohort merging / fixtures).
@@ -306,20 +325,42 @@ impl SpliceTensorShard {
         if eroded.is_empty() {
             return;
         }
-        eroded.sort_unstable_by_key(|&(lo, _)| lo);
+        if eroded.len() > 1 {
+            eroded.sort_unstable_by_key(|&(lo, _)| lo);
+        }
         let (mut cur_lo, mut cur_hi) = eroded[0];
         for &(lo, hi) in &eroded[1..] {
             if lo <= cur_hi {
                 cur_hi = cur_hi.max(hi);
             } else {
-                self.add_delta(chrom_id, cur_lo, 1);
-                self.add_delta(chrom_id, cur_hi, -1);
+                self.record_eroded_span(chrom_id, cur_lo, cur_hi);
                 cur_lo = lo;
                 cur_hi = hi;
             }
         }
-        self.add_delta(chrom_id, cur_lo, 1);
-        self.add_delta(chrom_id, cur_hi, -1);
+        self.record_eroded_span(chrom_id, cur_lo, cur_hi);
+    }
+
+    #[inline]
+    fn record_eroded_span(&mut self, chrom_id: u8, lo: u32, hi: u32) {
+        let t_lo = lo >> TILE_SHIFT;
+        let t_hi = hi >> TILE_SHIFT;
+        if t_lo == t_hi {
+            let tile = self
+                .delta_tiles
+                .entry((chrom_id, t_lo))
+                .or_insert_with(|| vec![0i32; TILE_LEN]);
+            tile[(lo & TILE_MASK) as usize] += 1;
+            tile[(hi & TILE_MASK) as usize] -= 1;
+        } else {
+            self.add_delta(chrom_id, lo, 1);
+            for t_mid in (t_lo + 1)..t_hi {
+                self.delta_tiles
+                    .entry((chrom_id, t_mid))
+                    .or_insert_with(|| vec![0i32; TILE_LEN]);
+            }
+            self.add_delta(chrom_id, hi, -1);
+        }
     }
 
     #[inline]

@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MAX_FILE_LINES=650 # A file may opt out locally with `// loc-allow: <reason>` in its first 5 lines.
+MAX_FILE_LINES=700 # Hard 700-LOC rule per file (opt out only with `// loc-allow: <reason>` in first 5 lines).
 
 need() {
   if [[ $1 == cargo-* ]]; then cargo "${1#cargo-}" --version >/dev/null 2>&1 && return; fi

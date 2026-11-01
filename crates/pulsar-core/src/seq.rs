@@ -239,8 +239,8 @@ pub fn extract_2bit_syncmers(read: &PackedRead2Bit) -> Vec<Syncmer2Bit> {
         return Vec::new();
     }
     let n_s = len - SYNCMER_S + 1;
-    let mut shashes = [u64::MAX; MAX_PACKED_READ_LEN];
-    for (i, slot) in shashes.iter_mut().enumerate().take(n_s) {
+    let mut s_hashes = [u64::MAX; MAX_PACKED_READ_LEN];
+    for (i, slot) in s_hashes.iter_mut().enumerate().take(n_s) {
         if let Some(smer) = read.kmer_2bit(i, SYNCMER_S) {
             let rc = revcomp_2bit_word(smer, SYNCMER_S);
             *slot = mix64(smer.min(rc));
@@ -250,11 +250,11 @@ pub fn extract_2bit_syncmers(read: &PackedRead2Bit) -> Vec<Syncmer2Bit> {
     let n_k = len - SYNCMER_K + 1;
     let mut out = Vec::with_capacity(n_k.div_ceil(3));
     for pos in 0..n_k {
-        let center = shashes[pos + SYNCMER_CENTER];
+        let center = s_hashes[pos + SYNCMER_CENTER];
         if center == u64::MAX {
             continue;
         }
-        let is_min = (0..SYNCMER_WIN).all(|u| shashes[pos + u] >= center);
+        let is_min = (0..SYNCMER_WIN).all(|u| s_hashes[pos + u] >= center);
         if is_min && let Some(kmer) = read.kmer_2bit(pos, SYNCMER_K) {
             let rc = revcomp_2bit_word(kmer, SYNCMER_K);
             #[expect(clippy::cast_possible_truncation, reason = "pos < 192 fits in u16")]
@@ -281,15 +281,15 @@ fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {
     }
     let start = PIVOT_BORDER.min((len - SYNCMER_K) >> 1);
     let end_k = (len - SYNCMER_K + 1 - start).max(start + 1);
-    let mut shashes = [0u64; MAX_PACKED_READ_LEN];
-    for (i, slot) in shashes.iter_mut().enumerate().take(len - SYNCMER_S + 1) {
+    let mut s_hashes = [0u64; MAX_PACKED_READ_LEN];
+    for (i, slot) in s_hashes.iter_mut().enumerate().take(len - SYNCMER_S + 1) {
         let s_fwd = PackedRead2Bit::slice_plane(&read.seq_lo, i, SYNCMER_S);
         *slot = mix64(s_fwd.min(revcomp_1bit_word(s_fwd, SYNCMER_S)));
     }
-    if let Some(hit) = scan_ry_syncmer_window(read, &shashes, start, end_k, false) {
+    if let Some(hit) = scan_ry_syncmer_window(read, &s_hashes, start, end_k, false) {
         return hit;
     }
-    if let Some(hit) = scan_ry_syncmer_window(read, &shashes, start, end_k, true) {
+    if let Some(hit) = scan_ry_syncmer_window(read, &s_hashes, start, end_k, true) {
         return hit;
     }
     let fallback = PackedRead2Bit::slice_plane(&read.seq_lo, 0, SYNCMER_K);
@@ -304,7 +304,7 @@ fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {
 
 fn scan_ry_syncmer_window(
     read: &PackedRead2Bit,
-    shashes: &[u64; MAX_PACKED_READ_LEN],
+    s_hashes: &[u64; MAX_PACKED_READ_LEN],
     start: usize,
     end_k: usize,
     allow_lq: bool,
@@ -316,8 +316,8 @@ fn scan_ry_syncmer_window(
         if !allow_lq && PackedRead2Bit::slice_plane(&read.hq_mask, pos, SYNCMER_K) != full_hq {
             continue;
         }
-        let c = shashes[pos + SYNCMER_CENTER];
-        if !(0..SYNCMER_WIN).all(|u| shashes[pos + u] >= c) {
+        let c = s_hashes[pos + SYNCMER_CENTER];
+        if !(0..SYNCMER_WIN).all(|u| s_hashes[pos + u] >= c) {
             continue;
         }
         let k_fwd = PackedRead2Bit::slice_plane(&read.seq_lo, pos, SYNCMER_K);
