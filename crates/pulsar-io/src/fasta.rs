@@ -1,0 +1,68 @@
+//! Streaming plain and `.fa.gz` FASTA reference loader.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{IoError, open_maybe_gzip};
+
+/// Single reference chromosome / contig sequence loaded from FASTA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastaContig {
+    pub name: String,
+    pub seq: Vec<u8>,
+}
+
+/// Read all contigs from a plain or `.gz` FASTA file, normalizing bases to uppercase ASCII.
+///
+/// # Errors
+/// Returns [`IoError`] on file I/O failure or malformed FASTA header.
+pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
+    let mut reader = open_maybe_gzip(path)?;
+    let mut line = Vec::with_capacity(256);
+    let mut contigs: Vec<FastaContig> = Vec::new();
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|source| IoError::File {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = trim_ascii_end(&line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed[0] == b'>' {
+            let header = &trimmed[1..];
+            let name_end = header
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(header.len());
+            let name = String::from_utf8_lossy(&header[..name_end]).into_owned();
+            contigs.push(FastaContig {
+                name,
+                seq: Vec::new(),
+            });
+        } else if let Some(cur) = contigs.last_mut() {
+            cur.seq.extend(trimmed.iter().map(u8::to_ascii_uppercase));
+        }
+    }
+    Ok(contigs)
+}
+
+#[inline]
+pub(crate) fn trim_ascii_end(mut buf: &[u8]) -> &[u8] {
+    while let Some(&last) = buf.last() {
+        if last == b'\n' || last == b'\r' || last == b' ' || last == b'\t' {
+            buf = &buf[..buf.len() - 1];
+        } else {
+            break;
+        }
+    }
+    buf
+}
