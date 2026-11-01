@@ -1,0 +1,333 @@
+//! Hardware-accelerated AVX-512 64-byte bucket probing and coroutine `_mm_prefetch` ring.
+#![allow(
+    unsafe_code,
+    reason = "AVX-512 64B cache-line tag comparison and _mm_prefetch LFB saturation ring"
+)]
+
+use crate::index::{
+    FULL_TAG_MASK, MCS_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndexView,
+    PulsarHashRecord, SENTINEL_NIBBLE_MASK,
+};
+
+/// Result of probing a single 64B `PulsarHashBucket`: bitmask of matching slots (`0..8`) and optional next overflow bucket.
+#[derive(Clone, Copy)]
+pub(crate) struct BucketProbeStep {
+    pub match_mask: u8,
+    pub next_overflow: Option<usize>,
+}
+
+#[inline]
+pub(crate) fn probe_single_bucket(bucket: &PulsarHashBucket, q: &ProbeQuery) -> BucketProbeStep {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: `avx512f` support was verified via `is_x86_feature_detected!`, and `bucket`
+            // is a valid 64-byte-aligned reference to 8 `u64` words.
+            return unsafe { probe_single_bucket_avx512(bucket, q) };
+        }
+    }
+    probe_single_bucket_scalar(bucket, q)
+}
+
+#[inline]
+pub(crate) fn probe_single_bucket_scalar(
+    bucket: &PulsarHashBucket,
+    q: &ProbeQuery,
+) -> BucketProbeStep {
+    let mut full_mask = 0u8;
+    let mut mcs_mask = 0u8;
+    let q_full = q.query_tag_word & FULL_TAG_MASK;
+    let q_mcs = q.query_tag_word & MCS_TAG_MASK;
+
+    for (i, &rec) in bucket.records.iter().enumerate() {
+        if !rec.is_control() {
+            if (rec.0 & FULL_TAG_MASK) == q_full {
+                full_mask |= 1u8 << i;
+            }
+            if (rec.0 & MCS_TAG_MASK) == q_mcs {
+                mcs_mask |= 1u8 << i;
+            }
+        }
+    }
+    let match_mask = if full_mask != 0 || !q.allow_mcs_fallback {
+        full_mask
+    } else {
+        mcs_mask
+    };
+
+    let next_overflow = bucket.records[7].as_chain_bloom().and_then(|(bloom, idx)| {
+        if ((bloom >> q.bloom_bit) & 1) != 0 {
+            Some(idx)
+        } else {
+            None
+        }
+    });
+    BucketProbeStep {
+        match_mask,
+        next_overflow,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) -> BucketProbeStep {
+    use core::arch::x86_64::{
+        _mm512_and_si512, _mm512_cmpeq_epi64_mask, _mm512_load_si512, _mm512_set1_epi64,
+    };
+
+    let ptr = core::ptr::from_ref(bucket).cast();
+    // SAFETY: `PulsarHashBucket` is `#[repr(C, align(64))]` and exactly 64 bytes wide.
+    let v = unsafe { _mm512_load_si512(ptr) };
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "bit-exact u64->i64 SIMD broadcast"
+    )]
+    let sentinel = _mm512_set1_epi64(SENTINEL_NIBBLE_MASK as i64);
+    let is_ctrl = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, sentinel), sentinel);
+    let valid_lanes = !is_ctrl;
+
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "bit-exact u64->i64 SIMD broadcast"
+    )]
+    let full_mask_vec = _mm512_set1_epi64(FULL_TAG_MASK as i64);
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "bit-exact u64->i64 SIMD broadcast"
+    )]
+    let q_full = _mm512_set1_epi64((q.query_tag_word & FULL_TAG_MASK) as i64);
+    let full_eq = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, full_mask_vec), q_full) & valid_lanes;
+
+    let match_mask = if full_eq != 0 || !q.allow_mcs_fallback {
+        full_eq
+    } else {
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "bit-exact u64->i64 SIMD broadcast"
+        )]
+        let mcs_mask_vec = _mm512_set1_epi64(MCS_TAG_MASK as i64);
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "bit-exact u64->i64 SIMD broadcast"
+        )]
+        let q_mcs = _mm512_set1_epi64((q.query_tag_word & MCS_TAG_MASK) as i64);
+        _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, mcs_mask_vec), q_mcs) & valid_lanes
+    };
+
+    let next_overflow = bucket.records[7].as_chain_bloom().and_then(|(bloom, idx)| {
+        if ((bloom >> q.bloom_bit) & 1) != 0 {
+            Some(idx)
+        } else {
+            None
+        }
+    });
+    BucketProbeStep {
+        match_mask,
+        next_overflow,
+    }
+}
+
+#[inline]
+fn prefetch_bucket(bucket: &PulsarHashBucket) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let ptr = core::ptr::from_ref(bucket).cast::<i8>();
+        // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint on any pointer.
+        unsafe { _mm_prefetch(ptr, _MM_HINT_T0) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = bucket;
+    }
+}
+
+pub(crate) fn probe_view_sync(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> Vec<Vec<PulsarHashRecord>> {
+    let n_pri = view.primary.len();
+    let mut out = vec![Vec::new(); queries.len()];
+    for (qi, q) in queries.iter().enumerate() {
+        let mut step = probe_single_bucket(&view.primary[q.bucket_index(n_pri)], q);
+        append_hits(
+            &mut out[qi],
+            &view.primary[q.bucket_index(n_pri)],
+            step.match_mask,
+        );
+        while let Some(ov_idx) = step.next_overflow {
+            let b = &view.overflow[ov_idx];
+            step = probe_single_bucket(b, q);
+            append_hits(&mut out[qi], b, step.match_mask);
+        }
+    }
+    out
+}
+
+pub(crate) fn probe_view_sync_count(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> usize {
+    let n_pri = view.primary.len();
+    let mut total = 0usize;
+    for q in queries {
+        let mut step = probe_single_bucket(&view.primary[q.bucket_index(n_pri)], q);
+        total += step.match_mask.count_ones() as usize;
+        while let Some(ov_idx) = step.next_overflow {
+            step = probe_single_bucket(&view.overflow[ov_idx], q);
+            total += step.match_mask.count_ones() as usize;
+        }
+    }
+    total
+}
+
+#[derive(Clone, Copy)]
+struct CoroSlot {
+    q_idx: usize,
+    bucket_idx: usize,
+    in_overflow: bool,
+    active: bool,
+}
+
+pub(crate) fn probe_view_coroutined<const RING: usize>(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> Vec<Vec<PulsarHashRecord>> {
+    assert!(RING > 0);
+    let n_pri = view.primary.len();
+    let mut out = vec![Vec::new(); queries.len()];
+    let mut slots = [CoroSlot {
+        q_idx: 0,
+        bucket_idx: 0,
+        in_overflow: false,
+        active: false,
+    }; RING];
+    let mut next_q = 0usize;
+    let mut active_cnt = 0usize;
+
+    for slot in &mut slots {
+        if next_q < queries.len() {
+            let b_idx = queries[next_q].bucket_index(n_pri);
+            prefetch_bucket(&view.primary[b_idx]);
+            *slot = CoroSlot {
+                q_idx: next_q,
+                bucket_idx: b_idx,
+                in_overflow: false,
+                active: true,
+            };
+            next_q += 1;
+            active_cnt += 1;
+        }
+    }
+
+    let mut cursor = 0usize;
+    while active_cnt > 0 {
+        let s = &mut slots[cursor];
+        if s.active {
+            let q = &queries[s.q_idx];
+            let bucket = if s.in_overflow {
+                &view.overflow[s.bucket_idx]
+            } else {
+                &view.primary[s.bucket_idx]
+            };
+            let step = probe_single_bucket(bucket, q);
+            append_hits(&mut out[s.q_idx], bucket, step.match_mask);
+            if let Some(ov_idx) = step.next_overflow {
+                prefetch_bucket(&view.overflow[ov_idx]);
+                s.bucket_idx = ov_idx;
+                s.in_overflow = true;
+            } else if next_q < queries.len() {
+                let b_idx = queries[next_q].bucket_index(n_pri);
+                prefetch_bucket(&view.primary[b_idx]);
+                *s = CoroSlot {
+                    q_idx: next_q,
+                    bucket_idx: b_idx,
+                    in_overflow: false,
+                    active: true,
+                };
+                next_q += 1;
+            } else {
+                s.active = false;
+                active_cnt -= 1;
+            }
+        }
+        cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
+    }
+    out
+}
+
+pub(crate) fn probe_view_coroutined_count<const RING: usize>(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> usize {
+    assert!(RING > 0);
+    let n_pri = view.primary.len();
+    let mut total = 0usize;
+    let mut slots = [CoroSlot {
+        q_idx: 0,
+        bucket_idx: 0,
+        in_overflow: false,
+        active: false,
+    }; RING];
+    let mut next_q = 0usize;
+    let mut active_cnt = 0usize;
+
+    for slot in &mut slots {
+        if next_q < queries.len() {
+            let b_idx = queries[next_q].bucket_index(n_pri);
+            prefetch_bucket(&view.primary[b_idx]);
+            *slot = CoroSlot {
+                q_idx: next_q,
+                bucket_idx: b_idx,
+                in_overflow: false,
+                active: true,
+            };
+            next_q += 1;
+            active_cnt += 1;
+        }
+    }
+
+    let mut cursor = 0usize;
+    while active_cnt > 0 {
+        let s = &mut slots[cursor];
+        if s.active {
+            let q = &queries[s.q_idx];
+            let bucket = if s.in_overflow {
+                &view.overflow[s.bucket_idx]
+            } else {
+                &view.primary[s.bucket_idx]
+            };
+            let step = probe_single_bucket(bucket, q);
+            total += step.match_mask.count_ones() as usize;
+            if let Some(ov_idx) = step.next_overflow {
+                prefetch_bucket(&view.overflow[ov_idx]);
+                s.bucket_idx = ov_idx;
+                s.in_overflow = true;
+            } else if next_q < queries.len() {
+                let b_idx = queries[next_q].bucket_index(n_pri);
+                prefetch_bucket(&view.primary[b_idx]);
+                *s = CoroSlot {
+                    q_idx: next_q,
+                    bucket_idx: b_idx,
+                    in_overflow: false,
+                    active: true,
+                };
+                next_q += 1;
+            } else {
+                s.active = false;
+                active_cnt -= 1;
+            }
+        }
+        cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
+    }
+    total
+}
+
+#[inline]
+fn append_hits(dst: &mut Vec<PulsarHashRecord>, bucket: &PulsarHashBucket, mut mask: u8) {
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        dst.push(bucket.records[lane]);
+        mask &= mask - 1;
+    }
+}

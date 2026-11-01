@@ -5,4 +5,6 @@
 //! abridged realignment, and inline zero-BAM `FRASER 2.0` / `Outrigger` splicing tensors.
 
 pub mod binning;
+pub mod index;
+mod index_simd;
 pub mod seq;
