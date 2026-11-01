@@ -1,0 +1,260 @@
+# External public dataset manifest for PULSAR.
+# Downloaded into `data/raw/` (gitignored) and verified (SHA-256 + byte size)
+# by `python3 scripts/fetch_data.py`.
+
+# ==============================================================================
+# Tier A: GIAB GM12878 Variant-Aware Human RNA-seq Locus (chr22, 2x151 bp)
+# ==============================================================================
+
+[[files]]
+id = "rnavar_genome_fa"
+path = "rnavar/genome.fasta"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/genome/genome.fasta"
+sha256 = "48d0bbb875d37e529640d43f2751ec2a25e0ba1144f1994773e9c643d3cf9d05"
+size = 40675
+licence = "MIT (nf-core/test-datasets) / Public Domain (GIAB / GRCh38)"
+doi = "10.1038/s41587-020-0439-x"
+citation = "nf-core/test-datasets (rnavar); GIAB GM12878 NextSeq 500 2x151bp RNA-seq (SRA SRX2900878, chr22:16570000-16610000)"
+
+[[files]]
+id = "rnavar_genome_gtf"
+path = "rnavar/genome.gtf"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/genome/genome.gtf"
+sha256 = "82f312b8b13e98199f530ca611b5e9162a9142cc3484017d476de953ba509447"
+size = 15025
+licence = "MIT (nf-core/test-datasets) / CC BY 4.0 (GENCODE / Ensembl Havana)"
+doi = "10.1093/nar/gkae1078"
+citation = "GENCODE / Ensembl Havana GRCh38 chr22 slice annotation (nf-core/test-datasets rnavar)"
+
+[[files]]
+id = "rnavar_dbsnp_vcf"
+path = "rnavar/dbsnp_146.hg38.vcf.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/genome/vcf/dbsnp_146.hg38.vcf.gz"
+sha256 = "25c4720a49c9cebc6e6de06a8d986511ff9499ab18f03609dd97a1073afe442f"
+size = 54037
+licence = "Public Domain (NCBI dbSNP b146) / MIT (nf-core/test-datasets)"
+doi = "10.1093/nar/gkab1049"
+citation = "NCBI dbSNP Build 146 GRCh38 chr22 locus variants (nf-core/test-datasets rnavar)"
+
+[[files]]
+id = "rnavar_mills_indels_vcf"
+path = "rnavar/mills_and_1000G.indels.vcf.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/genome/vcf/mills_and_1000G.indels.vcf.gz"
+sha256 = "85e739c69b759c8a04d878ec70bcfb1a824b5b9d2cd10546fd71b1e7d6293f82"
+size = 4133
+licence = "CC0 / Public Domain (1000 Genomes & Mills Gold Standard Indels)"
+doi = "10.1101/gr.115907.110"
+citation = "Mills et al. 2011 Genome Research 21:830-840 (Mills & 1000G Gold Standard Indels, chr22 slice)"
+
+[[files]]
+id = "rnavar_rnaseq_r1"
+path = "rnavar/test_rnaseq_1.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/illumina/fastq/test_rnaseq_1.fastq.gz"
+sha256 = "9119c9e68d7a326164728f645c6e90b7317ea3ad8a1c509926533560110a1c1a"
+size = 156910
+licence = "Public Domain (GIAB GM12878 SRX2900878) / MIT (nf-core/test-datasets)"
+doi = "10.1038/s41587-020-0439-x"
+citation = "GIAB GM12878 NextSeq 500 2x151bp RNA-seq R1 (SRA SRX2900878)"
+
+[[files]]
+id = "rnavar_rnaseq_r2"
+path = "rnavar/test_rnaseq_2.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/illumina/fastq/test_rnaseq_2.fastq.gz"
+sha256 = "fe2130d59d71d2c3e8a1dfee2a8407a5f4449bdc4e779da878396b0b742d3d37"
+size = 185801
+licence = "Public Domain (GIAB GM12878 SRX2900878) / MIT (nf-core/test-datasets)"
+doi = "10.1038/s41587-020-0439-x"
+citation = "GIAB GM12878 NextSeq 500 2x151bp RNA-seq R2 (SRA SRX2900878)"
+
+[[files]]
+id = "rnavar_star_bam"
+path = "rnavar/test.rna.paired_end.sorted.bam"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnavar/data/genomics/homo_sapiens/illumina/bam/test.rna.paired_end.sorted.bam"
+sha256 = "65663815b591bf76118335606fc418a5e9434cb604ca12a6611c9b5f949d067c"
+size = 379073
+licence = "MIT (nf-core/test-datasets)"
+doi = "10.1038/s41587-020-0439-x"
+citation = "STAR reference alignment of GIAB GM12878 chr22 RNA-seq (nf-core/test-datasets rnavar)"
+
+# ==============================================================================
+# Tier B: Geuvadis 4-Sample Human Splicing Cohort (chrX subset, paired-end)
+# ==============================================================================
+
+[[files]]
+id = "rnasplice_chrx_fa"
+path = "rnasplice_chrx/X.fa.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/reference/X.fa.gz"
+sha256 = "f7f7f046d009323e607b47057b472df67aaa4c58aee751d7c4d26fad51430cae"
+size = 981820
+licence = "MIT (nf-core/test-datasets)"
+doi = "10.1038/nprot.2016.095"
+citation = "Pertea et al. 2016 Nat Protoc 11:1650-1667; Human chrX reference subset (nf-core/test-datasets rnasplice)"
+
+[[files]]
+id = "rnasplice_chrx_gtf"
+path = "rnasplice_chrx/genes_chrX.gtf"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/reference/genes_chrX.gtf"
+sha256 = "adc104b38b7e0090b95d685a53a08b972d5ce6c77b6e6bf821972596d4ab6608"
+size = 968011
+licence = "MIT (nf-core/test-datasets)"
+doi = "10.1038/nprot.2016.095"
+citation = "Pertea et al. 2016 Nat Protoc 11:1650-1667; Human chrX GTF subset (nf-core/test-datasets rnasplice)"
+
+[[files]]
+id = "rnasplice_err188383_r1"
+path = "rnasplice_chrx/ERR188383_chrX_1.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188383_chrX_1.fastq.gz"
+sha256 = "cfec9980526019d57bc8fb3a22eff80da9b3178e8bec4df9e04013979627f4c6"
+size = 681826
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR188383 GBR male R1)"
+
+[[files]]
+id = "rnasplice_err188383_r2"
+path = "rnasplice_chrx/ERR188383_chrX_2.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188383_chrX_2.fastq.gz"
+sha256 = "b1168bad775162123e1d0b485dcd3161b4dcb601a394c6cf01a95711aaceba1d"
+size = 674015
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR188383 GBR male R2)"
+
+[[files]]
+id = "rnasplice_err188428_r1"
+path = "rnasplice_chrx/ERR188428_chrX_1.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188428_chrX_1.fastq.gz"
+sha256 = "86ba62598285c692571e0c0c35af82c0356d1313cc4d4a2bc45963664da686ff"
+size = 691876
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR188428 GBR female R1)"
+
+[[files]]
+id = "rnasplice_err188428_r2"
+path = "rnasplice_chrx/ERR188428_chrX_2.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188428_chrX_2.fastq.gz"
+sha256 = "0564b771e67289233e51ea643c3c6485808d708d0012f51339fb040bda8bfc2c"
+size = 692148
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR188428 GBR female R2)"
+
+[[files]]
+id = "rnasplice_err188454_r1"
+path = "rnasplice_chrx/ERR188454_chrX_1.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188454_chrX_1.fastq.gz"
+sha256 = "28b68dd62dcab4a989a4846a24e9b9c1fda06529babde070fe4865003de80705"
+size = 698661
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR188454 YRI male R1)"
+
+[[files]]
+id = "rnasplice_err188454_r2"
+path = "rnasplice_chrx/ERR188454_chrX_2.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188454_chrX_2.fastq.gz"
+sha256 = "a429376c71178c2e08d6116bf36e4210a6bab203d6f8178a30f4e2799a7961bc"
+size = 693611
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR188454 YRI male R2)"
+
+[[files]]
+id = "rnasplice_err204916_r1"
+path = "rnasplice_chrx/ERR204916_chrX_1.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR204916_chrX_1.fastq.gz"
+sha256 = "c18212cce187565b73c17e09d9eadac0e8b681e531128fb864f23034eb554fd1"
+size = 710149
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR204916 YRI female R1)"
+
+[[files]]
+id = "rnasplice_err204916_r2"
+path = "rnasplice_chrx/ERR204916_chrX_2.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR204916_chrX_2.fastq.gz"
+sha256 = "4d0950610f5d97e1097d68e7f6f2fbd86bcde4ff7d2e790e5545d47479bcee7c"
+size = 713726
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis) / MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis ERR204916 YRI female R2)"
+
+[[files]]
+id = "rnasplice_err188383_bam"
+path = "rnasplice_chrx/ERR188383.Aligned.out.bam"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/rnasplice/chrX_subset/testdata/ERR188383.Aligned.out.bam"
+sha256 = "7cc2605f17c505342002efcccaca8ee3a8f63bd37df983a8cf7d2d75ad34cc02"
+size = 511354
+licence = "MIT (nf-core/test-datasets)"
+doi = "10.1038/nature12531"
+citation = "STAR reference alignment for Geuvadis ERR188383 chrX subset (nf-core/test-datasets rnasplice)"
+
+# ==============================================================================
+# Tier C: Full Human Chromosome 22 Reference (Ensembl GRCh38 Release 113, 50.8 Mbp)
+# ==============================================================================
+
+[[files]]
+id = "ensembl_grch38_chr22_fa"
+path = "ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz"
+url = "https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz"
+sha256 = "974f97ac8ef7ffae971b63b47608feda327403be40c27e391ee4a1a78b800df5"
+size = 11389810
+licence = "Apache-2.0 / Public Reference Assembly (GRCh38.p14 / Ensembl 113)"
+doi = "10.1093/nar/gkae1071"
+citation = "Harrison et al. 2024 Nucleic Acids Research (Ensembl 2025, Release 113 GRCh38 chr22)"
+
+# ==============================================================================
+# Tier D: FRASER 2.0 Clinical Aberrant-Splicing BAMs & Golden Count Tables
+#         (TIMMDC1 chr3 & MCOLN1 chr19 rare-disease cryptic splicing loci)
+# ==============================================================================
+
+[[files]]
+id = "fraser_sample1_bam"
+path = "fraser/sample1.bam"
+url = "https://raw.githubusercontent.com/gagneurlab/FRASER/master/inst/extdata/bam/sample1.bam"
+sha256 = "0616dfa164aa398842013b4421b4a820f9d7eb64ef8c135031d97cf64d35ac1c"
+size = 49872
+licence = "MIT (gagneurlab/FRASER)"
+doi = "10.1038/s41467-023-36585-w"
+citation = "Scheller et al. 2023 Nat Commun 14:1229 (FRASER 2.0); Kremer et al. 2017 Nat Commun 8:15824 (TIMMDC1/MCOLN1)"
+
+[[files]]
+id = "fraser_sample2_bam"
+path = "fraser/sample2.bam"
+url = "https://raw.githubusercontent.com/gagneurlab/FRASER/master/inst/extdata/bam/sample2.bam"
+sha256 = "794ae48f42e920fd79e0eada05be4f82ae8270cf7a831bca9e1407730ce12568"
+size = 235003
+licence = "MIT (gagneurlab/FRASER)"
+doi = "10.1038/s41467-023-36585-w"
+citation = "Scheller et al. 2023 Nat Commun 14:1229 (FRASER 2.0 sample2 BAM)"
+
+[[files]]
+id = "fraser_sample3_bam"
+path = "fraser/sample3.bam"
+url = "https://raw.githubusercontent.com/gagneurlab/FRASER/master/inst/extdata/bam/sample3.bam"
+sha256 = "d984a858679f909d195566d1f25ad8ffa2cfbcbcc4bb0dcca85d2bb5846c6f97"
+size = 183840
+licence = "MIT (gagneurlab/FRASER)"
+doi = "10.1038/s41467-023-36585-w"
+citation = "Scheller et al. 2023 Nat Commun 14:1229 (FRASER 2.0 sample3 BAM)"
+
+[[files]]
+id = "fraser_junction_counts"
+path = "fraser/raw_junction_counts.tsv.gz"
+url = "https://raw.githubusercontent.com/gagneurlab/FRASER/master/inst/extdata/raw_junction_counts.tsv.gz"
+sha256 = "41193e06199466670b0250d8eb7396730bb5487320c766239656c16f380c9f57"
+size = 2421
+licence = "MIT (gagneurlab/FRASER)"
+doi = "10.1038/s41467-023-36585-w"
+citation = "Scheller et al. 2023 Nat Commun 14:1229 (FRASER 2.0 12-sample split-read junction count table)"
+
+[[files]]
+id = "fraser_site_counts"
+path = "fraser/raw_site_counts.tsv.gz"
+url = "https://raw.githubusercontent.com/gagneurlab/FRASER/master/inst/extdata/raw_site_counts.tsv.gz"
+sha256 = "4dc608eb9fa3c84d2bcf2fa6950d7517766759cda41dfee6350d6bf8eebf43c3"
+size = 2441
+licence = "MIT (gagneurlab/FRASER)"
+doi = "10.1038/s41467-023-36585-w"
+citation = "Scheller et al. 2023 Nat Commun 14:1229 (FRASER 2.0 12-sample non-split splice-site count table)"

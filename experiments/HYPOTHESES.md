@@ -1,0 +1,23 @@
+# PULSAR Falsifiable Hypotheses & Smoke-Test Ledger
+
+Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) is gated by an isolated, reproducible experiment executed under `scripts/bench_lock.sh`.
+
+## H1 — Two-Stage CCD Write-Combining Radix Binning (`bench_ccd_skew_binning`)
+- **Hypothesis:** Under Zipfian transcriptomic skew ($\alpha \in [1.0, 1.35]$), thread-local 64B write-combining radix scatter + heavy-hitter sub-sharding eliminates cross-CCD atomic cache-line ping-pong, sustaining $\ge 85 \times 10^6$ fragment keys/sec on 16 Zen 5 cores with $< 1.15\times$ skew slowdown from $\alpha = 0.0 \to 1.35$ and outperforming shared `AtomicUsize` bucket cursors by $> 3\times$ at $\alpha = 1.35$.
+- **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h1`
+
+## H2 — 64B Cache-Line Bucket + 24-Slot Coroutine Prefetch + HugePages (`bench_mlp_graph_traversal`)
+- **Hypothesis:** Multiplexing 24 active seed lookups in a coroutine `_mm_prefetch` ring over 64-byte [`PulsarHashBucket`] cache lines (probed in 1 SIMD compare via AVX-512 `_mm512_cmpeq_epi64_mask` + 32-bit inline Bloom chain filter + `MADV_HUGEPAGE`) achieves $\ge 2.5\times$ single-thread throughput over synchronous (`MLP = 1`) bucket probing and $\ge 8\times$ over 33-bit suffix-array binary search across a multi-hundred-MB / multi-GB table exceeding L3 (`64 MiB`).
+- **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h2`
+
+## H3 — Horizontal Zen 5 AVX-512 Abridged Realignment Cascade (`bench_avx512_abridged_realign`)
+- **Hypothesis:** Verifying staggered (`0..63 bp`), VCF-polymorphic, and indel-bearing 150-bp reads against an L1d-resident `SplicedLocusTemplate` via Tier 0 (`u64x8` `vpshrdvq` + dual-bitplane VCF mask + `vpopcntq`), Tier 1A (`u8x64` edit Micro-WFA, $s \le 3$), and Tier 1B (`u32x16` flipped-pattern Hyyrö `vpternlogd`) matches the exact scalar edit/VCF oracle 100% while running $> 30\times$ faster than per-read scalar banded Myers.
+- **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h3`
+
+## H4 — Streaming Zero-BAM Anchor-Eroded 1D Delta & FRASER 2.0 Jaccard Engine (`bench_inline_fraser_jaccard`)
+- **Hypothesis:** Paired-end stack deduplication + per-read symmetric anchor gating + sparse-tiled Anchor-Eroded 1D `unsplit_delta` updates (`delta[s+5] += 1; delta[e-4] -= 1`) + parallel prefix sum reproduces exact split ($n_{d,a}$) and non-split ($u_d, u_a$) counts (including mid-stream novel junctions and real `FRASER 2.0` `inst/extdata` BAMs) while ingesting $\ge 100 \times 10^6$ PE fragments/sec across 16 cores.
+- **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h4`
+
+## H5 — Real Human Variant-Aware Spliced Alignment (`GM12878` `chr22` + Geuvadis `chrX_subset`)
+- **Hypothesis:** PULSAR indexes real human reference FASTA + GTF + dbSNP/Mills VCF (`nf-core/test-datasets` `rnavar` GIAB `GM12878` `2x151 bp` and `rnasplice` Geuvadis `chrX_subset` 4-sample cohort), buckets paired-end FASTQ reads, resolves spliced & SNP-spanning alignments via Layer 1/2 + abridged verification, and emits valid `FRASER 2.0` Intron Jaccard and `Outrigger` `SE`/`MXE` tensors end-to-end.
+- **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h5`
