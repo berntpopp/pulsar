@@ -11,3 +11,5 @@ pub mod realign;
 mod realign_myers;
 mod realign_tier0;
 pub mod seq;
+pub mod splicing;
+mod splicing_events;
