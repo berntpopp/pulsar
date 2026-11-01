@@ -1,3 +1,4 @@
+mod aligner;
 mod realign;
 mod splicing;
 
