@@ -7,4 +7,7 @@
 pub mod binning;
 pub mod index;
 mod index_simd;
+pub mod realign;
+mod realign_myers;
+mod realign_tier0;
 pub mod seq;

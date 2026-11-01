@@ -97,13 +97,20 @@ impl PackedRead2Bit {
         }
     }
 
-    /// Extract a `width`-bit (`<= 32`) slice from a bitplane starting at base `pos`.
+    /// Extract a `width`-bit (`<= 64`) slice from a bitplane starting at base `pos`.
     #[inline]
     #[must_use]
     pub fn slice_plane(plane: &[u64; 3], pos: usize, width: usize) -> u64 {
+        if width == 0 {
+            return 0;
+        }
         let word = pos >> 6;
         let bit = pos & 63;
-        let mask = (1u64 << width) - 1;
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
         let low = plane[word] >> bit;
         if bit + width <= 64 || word + 1 >= 3 {
             low & mask

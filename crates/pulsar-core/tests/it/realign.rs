@@ -1,0 +1,135 @@
+use pulsar_core::index::RefAltCacheBlock;
+use pulsar_core::realign::{
+    BucketReadQuery, RealignTier, SplicedLocusTemplate, discover_vcf_cryptic_splice_masks,
+    verify_bucket_cascade, verify_read_banded_edit_oracle,
+};
+use pulsar_core::seq::PackedRead2Bit;
+
+type TestCase = (BucketReadQuery, u8, u8, bool);
+
+fn make_test_template() -> (SplicedLocusTemplate, [u8; 320], [usize; 4]) {
+    let tpl_ref = b"ACGTACGTAGCTAGCTAGCTGATCGATCGATCGTAGCTAGCTAGCTGATCGATCGTAGCTAGCT\
+                    CGATCGATGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTA\
+                    GCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTGATCGATCG\
+                    TAGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTGATCGAT\
+                    CGATCGATGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTGATCGATCGTAGCTAGCTAGCTA";
+    let mut tpl_alt = *tpl_ref;
+    let snp_sites = [22usize, 58, 105, 148];
+    for &p in &snp_sites {
+        tpl_alt[p] = match tpl_ref[p] {
+            b'A' => b'G',
+            b'G' => b'A',
+            b'C' => b'T',
+            _ => b'C',
+        };
+    }
+    let tpl = SplicedLocusTemplate::from_ref_alt_ascii(tpl_ref, &tpl_alt);
+    (tpl, tpl_alt, snp_sites)
+}
+
+fn push_tier0_cases(tpl_alt: &[u8], snp_sites: &[usize], qual: &[u8], out: &mut Vec<TestCase>) {
+    for s in 0..16u16 {
+        let off = usize::from(s) * 3;
+        let mut r_seq = tpl_alt[off..off + 150].to_vec();
+        r_seq[17] = if r_seq[17] == b'A' { b'C' } else { b'A' };
+        let expected_alts = snp_sites
+            .iter()
+            .filter(|&&p| p >= off && p < off + 150 && p != off + 17)
+            .count();
+        out.push((
+            BucketReadQuery {
+                read: PackedRead2Bit::from_ascii(&r_seq, qual),
+                stagger_offset: s * 3,
+            },
+            1,
+            u8::try_from(expected_alts).unwrap_or(0),
+            true,
+        ));
+    }
+}
+
+fn push_indel_cases(tpl_alt: &[u8], qual: &[u8], out: &mut Vec<TestCase>) {
+    for s in 0..16u16 {
+        let off_u16 = s * 2 + 5;
+        let off = usize::from(off_u16);
+        let del_len_u8 = if s % 2 == 0 { 1u8 } else { 2u8 };
+        let del_len = usize::from(del_len_u8);
+        let mut r_seq = Vec::with_capacity(150);
+        r_seq.extend_from_slice(&tpl_alt[off..off + 60]);
+        r_seq.extend_from_slice(&tpl_alt[off + 60 + del_len..off + 150 + del_len]);
+        out.push((
+            BucketReadQuery {
+                read: PackedRead2Bit::from_ascii(&r_seq, qual),
+                stagger_offset: off_u16,
+            },
+            del_len_u8,
+            0,
+            false,
+        ));
+    }
+    for s in 0..16u16 {
+        let off_u16 = s * 2 + 8;
+        let off = usize::from(off_u16);
+        let mut r_seq = Vec::with_capacity(150);
+        r_seq.extend_from_slice(&tpl_alt[off..off + 50]);
+        r_seq.extend_from_slice(b"GG");
+        r_seq.extend_from_slice(&tpl_alt[off + 50..off + 148]);
+        r_seq[10] = if r_seq[10] == b'A' { b'C' } else { b'A' };
+        r_seq[120] = if r_seq[120] == b'T' { b'G' } else { b'T' };
+        out.push((
+            BucketReadQuery {
+                read: PackedRead2Bit::from_ascii(&r_seq, qual),
+                stagger_offset: off_u16,
+            },
+            4,
+            0,
+            false,
+        ));
+    }
+}
+
+#[test]
+fn avx512_abridged_cascade_absorbs_vcf_snps_and_matches_indel_dp_oracle() {
+    let (tpl, tpl_alt, snp_sites) = make_test_template();
+    let qual = vec![b'I'; 150];
+    let mut cases = Vec::new();
+    push_tier0_cases(&tpl_alt, &snp_sites, &qual, &mut cases);
+    push_indel_cases(&tpl_alt, &qual, &mut cases);
+
+    let raw_queries: Vec<BucketReadQuery> = cases.iter().map(|(q, _, _, _)| *q).collect();
+    let results = verify_bucket_cascade(&tpl, &raw_queries, 2, 10);
+    assert_eq!(results.len(), raw_queries.len());
+
+    for (idx, ((q, max_expected, expected_alts, must_be_tier0), res)) in
+        cases.iter().zip(&results).enumerate()
+    {
+        let oracle = verify_read_banded_edit_oracle(&tpl, q, 10);
+        assert_eq!(res.edit_distance, oracle, "DP oracle mismatch at {idx}");
+        assert!(res.edit_distance <= *max_expected);
+        if *must_be_tier0 {
+            assert_eq!(res.tier, RealignTier::Tier0HammingVcf);
+            assert_eq!(res.vcf_alt_matches, *expected_alts);
+        }
+    }
+}
+
+#[test]
+fn dual_bitplane_cryptic_splice_detector_finds_patient_vcf_created_gt_ag() {
+    let mut ref_seq = [b'C'; 128];
+    ref_seq[12] = b'A';
+    ref_seq[13] = b'T';
+    ref_seq[40] = b'A';
+    ref_seq[41] = b'A';
+
+    let mut snps = vec![None; 128];
+    snps[12] = Some(b'G'); // AT -> GT novel cryptic donor
+    snps[41] = Some(b'G'); // AA -> AG novel cryptic acceptor
+
+    let block = &RefAltCacheBlock::encode_reference_with_snps(&ref_seq, &snps)[0];
+    let masks = discover_vcf_cryptic_splice_masks(block);
+
+    assert_eq!((masks.novel_vcf_donor_gt[0] >> 12) & 1, 1);
+    assert_eq!((masks.ref_donor_gt[0] >> 12) & 1, 0);
+    assert_eq!((masks.novel_vcf_acceptor_ag[0] >> 40) & 1, 1);
+    assert_eq!((masks.ref_acceptor_ag[0] >> 40) & 1, 0);
+}
