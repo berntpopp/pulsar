@@ -1,0 +1,21 @@
+[package]
+name = "pulsar-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pulsar"
+path = "src/main.rs"
+
+[dependencies]
+pulsar-core.workspace = true
+pulsar-eval.workspace = true
+pulsar-io.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

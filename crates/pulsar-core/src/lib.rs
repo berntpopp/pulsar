@@ -1,0 +1,5 @@
+//! `pulsar-core`: Pure, synchronous, zero-I/O computational kernels for PULSAR.
+//!
+//! Implements 2-bit/Purine-Pyrimidine (RY) syncmers, two-stage CCD-local write-combining
+//! radix binning, 64-byte cache-line hash/VCF graph structures, Zen 5 AVX-512 horizontal
+//! abridged realignment, and inline zero-BAM `FRASER 2.0` / `Outrigger` splicing tensors.
