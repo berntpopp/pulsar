@@ -24,7 +24,7 @@ pub enum IoError {
 /// Open a plain or gzip/BGZF-compressed file transparently by inspecting magic bytes `0x1f 0x8b`.
 ///
 /// # Errors
-/// Returns [`IoError::File`] if the path cannot be opened or seeked.
+/// Returns [`IoError::File`] if the path cannot be opened or rewound.
 pub fn open_maybe_gzip(path: &Path) -> Result<Box<dyn BufRead>, IoError> {
     let mut file = File::open(path).map_err(|source| IoError::File {
         path: path.to_path_buf(),

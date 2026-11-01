@@ -270,11 +270,14 @@ pub fn atomic_cursor_bin_baseline(
             counts[k.primary_bucket(cfg.num_buckets_log2)].fetch_add(1, Ordering::Relaxed);
         });
 
+        let mut totals = Vec::with_capacity(num_buckets);
         let mut offsets = Vec::with_capacity(num_buckets);
         let mut acc = 0usize;
         for c in &counts {
+            let n = c.load(Ordering::Relaxed);
+            totals.push(n);
             offsets.push(acc);
-            acc += c.load(Ordering::Relaxed);
+            acc += n;
         }
         let cursors: Vec<AtomicUsize> = offsets.into_iter().map(AtomicUsize::new).collect();
 
@@ -299,6 +302,10 @@ pub fn atomic_cursor_bin_baseline(
         for (dst, k) in placed {
             out[dst] = k;
         }
+        // Un-subsharded 1-bucket-per-task sort (demonstrates Zipf tail stall without sub-sharding).
+        split_disjoint_buckets(&mut out, &totals)
+            .into_par_iter()
+            .for_each(|dst| dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id)));
         out
     };
     if cfg.num_threads > 0

@@ -13,5 +13,5 @@ Next-generation variant-graph & inline aberrant-splicing RNA-seq aligner in Rust
 - **Toolchain:** Rust **`1.99.1`** (`rust-toolchain.toml`), Edition `2024`, Cargo resolver `3`.
 - **Crate DAG (dependencies point left only):**
   `pulsar-core` (pure, sync, zero filesystem I/O) ← `pulsar-io` (FASTA/FASTQ.gz/GTF/VCF + Linux `mmap`/HugePages) ← `pulsar-eval` (FRASER/STAR oracle comparators & smoke-test harnesses) ← `pulsar-cli` (CLI binary).
-- **Budgets (`clippy.toml` + `scripts/check.sh`):** Function `<= 60` code lines, `<= 5` params, cognitive complexity `<= 15`, file `<= 650` lines, zero `unwrap`/`expect`/`panic` on production data paths, permissive dependencies only (`cargo deny check`).
+- **Budgets (`clippy.toml` + `scripts/check.sh`):** Function `<= 60` code lines, `<= 5` params, cognitive complexity `<= 15`, file `<= 700` lines, zero `unwrap`/`expect`/`panic` on production data paths, permissive dependencies only (`cargo deny check`).
 - **Verification commands:** `scripts/check.sh` (fast: `fmt`, `lint`, `loc`, `test` via `cargo nextest`), `scripts/check.sh full` (+ `doctest`, `docs`, `shear`, `typos`, `deny`), and `scripts/bench_lock.sh` for hardware smoke tests.

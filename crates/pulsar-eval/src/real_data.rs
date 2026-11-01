@@ -1,0 +1,486 @@
+//! End-to-end real human RNA-seq + `VCF` + `FRASER` 2.0 cohort validation (`H5`).
+//!
+//! Validates `GIAB` `GM12878` `rnavar` (`FASTQ` + `VCF` + `STAR` `BAM` concordance)
+//! and `Geuvadis` `chrX_subset` 4-sample cohort with inline `FRASER` 2.0 and `Outrigger` tensors,
+//! plus optional Ensembl `GRCh38` chromosome 22 index benchmark.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Instant;
+
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
+};
+use pulsar_core::seq::PackedRead2Bit;
+use pulsar_io::bam_min::read_bam_fragments;
+use pulsar_io::error::IoError;
+use pulsar_io::fasta::read_fasta;
+use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
+use pulsar_io::gtf::read_gtf_transcripts;
+use pulsar_io::vcf::read_vcf_variants;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+/// Error during `H5` real data evaluation.
+#[derive(Debug, thiserror::Error)]
+pub enum EvalError {
+    #[error("I/O error: {0}")]
+    Io(#[from] IoError),
+    #[error("missing dataset at {0}")]
+    MissingData(String),
+}
+
+/// Evaluation metrics on `GIAB` `GM12878` `rnavar` dataset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RnavarCohortMetrics {
+    pub contig_bases: usize,
+    pub vcf_snps_loaded: usize,
+    pub gtf_transcripts: usize,
+    pub total_fragments: usize,
+    pub mapped_fragments: usize,
+    pub spliced_fragments: usize,
+    pub vcf_alt_phased_fragments: usize,
+    pub star_comparable_fragments: usize,
+    pub star_locus_concordant: usize,
+    pub star_concordance_rate: f64,
+    pub discovered_junctions: usize,
+    pub index_ms: f64,
+    pub align_ms: f64,
+    pub fragments_per_sec: f64,
+}
+
+/// Evaluation metrics on `Geuvadis` 4-sample human cohort on chromosome X.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeuvadisChrxMetrics {
+    pub contig_bases: usize,
+    pub gtf_transcripts: usize,
+    pub samples_aligned: usize,
+    pub total_fragments: usize,
+    pub mapped_fragments: usize,
+    pub spliced_fragments: usize,
+    pub total_jaccard_junctions: usize,
+    pub outrigger_se_events: usize,
+    pub outrigger_mxe_events: usize,
+    pub err188383_star_comparable: usize,
+    pub err188383_star_concordant: usize,
+    pub err188383_concordance_rate: f64,
+    pub index_ms: f64,
+    pub align_ms: f64,
+    pub fragments_per_sec: f64,
+}
+
+/// Benchmark metrics for Ensembl `GRCh38` chromosome 22 index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grch38Chr22IndexMetrics {
+    pub contig_name: String,
+    pub total_bases: usize,
+    pub acgt_bases: usize,
+    pub total_seeds: usize,
+    pub primary_buckets: usize,
+    pub overflow_buckets: usize,
+    pub index_build_ms: f64,
+    pub mbp_per_sec: f64,
+}
+
+/// Complete `H5` real human RNA-seq validation report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct H5RealDataReport {
+    pub rnavar: RnavarCohortMetrics,
+    pub geuvadis_chrx: GeuvadisChrxMetrics,
+    pub grch38_chr22: Option<Grch38Chr22IndexMetrics>,
+}
+
+impl H5RealDataReport {
+    /// Generate a structured Markdown summary report.
+    #[must_use]
+    pub fn markdown_summary(&self) -> String {
+        let mut s = String::with_capacity(1_024);
+        let (r, g) = (&self.rnavar, &self.geuvadis_chrx);
+        let _ = write!(
+            s,
+            "# PULSAR `H5` Real Data Report\n\n\
+             ## `GIAB` `GM12878` `rnavar`\n\
+             - Bases: {}, SNPs: {}, GTFs: {}\n\
+             - Frags: {} (mapped: {}, spliced: {}, phased ALT: {})\n\
+             - `STAR` Concordance: {} / {} ({:.2}%), Discovered junctions: {}\n\
+             - Throughput: {:.1} frags/sec (index: {:.1} ms, align: {:.1} ms)\n\n\
+             ## `Geuvadis` `chrX_subset` Cohort\n\
+             - Samples: {}, Frags: {} (mapped: {}, spliced: {})\n\
+             - `FRASER` 2.0 junctions: {}, Outrigger SE: {}, Outrigger MXE: {}\n\
+             - `ERR188383` `STAR` Concordance: {} / {} ({:.2}%)\n\
+             - Throughput: {:.1} frags/sec (index: {:.1} ms, align: {:.1} ms)\n",
+            r.contig_bases,
+            r.vcf_snps_loaded,
+            r.gtf_transcripts,
+            r.total_fragments,
+            r.mapped_fragments,
+            r.spliced_fragments,
+            r.vcf_alt_phased_fragments,
+            r.star_locus_concordant,
+            r.star_comparable_fragments,
+            r.star_concordance_rate * 100.0,
+            r.discovered_junctions,
+            r.fragments_per_sec,
+            r.index_ms,
+            r.align_ms,
+            g.samples_aligned,
+            g.total_fragments,
+            g.mapped_fragments,
+            g.spliced_fragments,
+            g.total_jaccard_junctions,
+            g.outrigger_se_events,
+            g.outrigger_mxe_events,
+            g.err188383_star_concordant,
+            g.err188383_star_comparable,
+            g.err188383_concordance_rate * 100.0,
+            g.fragments_per_sec,
+            g.index_ms,
+            g.align_ms
+        );
+        if let Some(c) = &self.grch38_chr22 {
+            let _ = write!(
+                s,
+                "\n## `GRCh38` Chr22 Index\n\
+                 - `{}`: {} bp ({} ACGT), {} seeds, {} / {} buckets\n\
+                 - Build: {:.1} ms ({:.2} Mbp/sec)\n",
+                c.contig_name,
+                c.total_bases,
+                c.acgt_bases,
+                c.total_seeds,
+                c.primary_buckets,
+                c.overflow_buckets,
+                c.index_build_ms,
+                c.mbp_per_sec
+            );
+        }
+        s
+    }
+}
+
+/// Execute end-to-end `H5` real data human RNA-seq validation benchmark.
+///
+/// # Errors
+/// Returns [`EvalError`] if files are missing or unreadable.
+pub fn run_h5_real_data_validation(
+    repo_root: &Path,
+    max_pairs_per_sample: Option<usize>,
+    include_full_chr22: bool,
+) -> Result<H5RealDataReport, EvalError> {
+    let rnavar = run_rnavar_benchmark(repo_root, max_pairs_per_sample)?;
+    let geuvadis_chrx = run_geuvadis_chrx_benchmark(repo_root, max_pairs_per_sample)?;
+    let grch38_chr22 = if include_full_chr22 {
+        Some(run_grch38_chr22_benchmark(repo_root)?)
+    } else {
+        None
+    };
+    Ok(H5RealDataReport {
+        rnavar,
+        geuvadis_chrx,
+        grch38_chr22,
+    })
+}
+
+fn check_exists(path: &Path) -> Result<(), EvalError> {
+    if path.exists() {
+        Ok(())
+    } else {
+        Err(EvalError::MissingData(path.display().to_string()))
+    }
+}
+
+fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
+    let mut map = FxHashMap::default();
+    for (i, c) in contigs.iter().enumerate() {
+        if let Ok(cid) = u8::try_from(i) {
+            map.insert(c.name.clone(), cid);
+            map.insert(
+                c.name.strip_prefix("chr").unwrap_or(&c.name).to_owned(),
+                cid,
+            );
+            if !c.name.starts_with("chr") {
+                map.insert(format!("chr{}", c.name), cid);
+            }
+        }
+    }
+    map
+}
+
+fn load_transcripts(
+    gtf: &Path,
+    map: &FxHashMap<String, u8>,
+) -> Result<Vec<IndexTranscript>, EvalError> {
+    let (tx_models, _) = read_gtf_transcripts(gtf)?;
+    let mut out = Vec::with_capacity(tx_models.len());
+    for m in tx_models {
+        if let Some(&cid) = map.get(&m.chrom) {
+            out.push(IndexTranscript {
+                chrom_id: cid,
+                strand: m.strand,
+                exons: m.exons.iter().map(|e| (e.start, e.end)).collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
+    let vcf_set = read_vcf_variants(vcf)?;
+    let mut snps = Vec::new();
+    for (chrom, list) in vcf_set.snps_by_chrom {
+        if let Some(&cid) = map.get(&chrom) {
+            for (pos_0b, _, alt_base) in list {
+                snps.push(IndexSnp {
+                    chrom_id: cid,
+                    pos_0b,
+                    alt_base,
+                });
+            }
+        }
+    }
+    Ok(snps)
+}
+
+fn load_annotated_index(
+    contigs: &[IndexContig],
+    gtf_p: &Path,
+    vcf_p: Option<&Path>,
+) -> Result<(VariantSplicedIndex, usize, usize, f64), EvalError> {
+    let map = build_chrom_lookup(contigs);
+    let txs = load_transcripts(gtf_p, &map)?;
+    let snps = vcf_p.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
+    let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
+    let t0 = Instant::now();
+    let index = VariantSplicedIndex::build(contigs, &snps, &txs);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok((index, tx_cnt, snp_cnt, ms))
+}
+
+#[inline]
+fn is_locus_concordant(
+    (p_chr, p_s, p_e): (u8, u32, u32),
+    (s_chr, s_s, s_e): (u8, u32, u32),
+) -> bool {
+    p_chr == s_chr && p_s <= s_e.saturating_add(100) && s_s.saturating_sub(100) <= p_e
+}
+
+fn evaluate_star_concordance(
+    pairs: &[FastqPair],
+    loci: &[Option<pulsar_core::aligner::FragmentLocus>],
+    star_loci: &FxHashMap<String, (u8, u32, u32)>,
+) -> (usize, usize, f64) {
+    let (mut comp, mut conc) = (0usize, 0usize);
+    for (i, p) in pairs.iter().enumerate() {
+        if let Some(loc) = loci.get(i).copied().flatten()
+            && let Some(&s_loc) = star_loci.get(&p.id)
+        {
+            comp += 1;
+            if is_locus_concordant((loc.chrom_id, loc.start, loc.end), s_loc) {
+                conc += 1;
+            }
+        }
+    }
+    #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
+    let rate = if comp > 0 {
+        (conc as f64) / (comp as f64)
+    } else {
+        0.0
+    };
+    (comp, conc, rate)
+}
+
+#[inline]
+fn frags_per_sec(count: usize, ms: f64) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
+    if ms > 0.0 {
+        (count as f64) / (ms / 1000.0)
+    } else {
+        0.0
+    }
+}
+
+fn load_fasta_contigs(path: &Path) -> Result<Vec<IndexContig>, EvalError> {
+    Ok(read_fasta(path)?
+        .into_iter()
+        .map(|c| IndexContig {
+            name: c.name,
+            seq: c.seq,
+        })
+        .collect())
+}
+
+fn run_rnavar_benchmark(
+    root: &Path,
+    max_pairs: Option<usize>,
+) -> Result<RnavarCohortMetrics, EvalError> {
+    let dir = root.join("data/raw/rnavar");
+    let (fa_p, gtf_p, vcf_p) = (
+        dir.join("genome.fasta"),
+        dir.join("genome.gtf"),
+        dir.join("dbsnp_146.hg38.vcf.gz"),
+    );
+    let (r1_p, r2_p, bam_p) = (
+        dir.join("test_rnaseq_1.fastq.gz"),
+        dir.join("test_rnaseq_2.fastq.gz"),
+        dir.join("test.rna.paired_end.sorted.bam"),
+    );
+
+    for p in [&fa_p, &gtf_p, &vcf_p, &r1_p, &r2_p, &bam_p] {
+        check_exists(p)?;
+    }
+
+    let contigs = load_fasta_contigs(&fa_p)?;
+    let contig_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
+    let (index, gtf_transcripts, vcf_snps_loaded, index_ms) =
+        load_annotated_index(&contigs, &gtf_p, Some(&vcf_p))?;
+
+    let pairs = read_fastq_pairs(&r1_p, &r2_p, max_pairs)?;
+    let pairs_2bit: Vec<(PackedRead2Bit, PackedRead2Bit)> =
+        pairs.iter().map(|p| (p.r1, p.r2)).collect();
+
+    let t1 = Instant::now();
+    let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
+    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let bam_sum = read_bam_fragments(&bam_p, 2)?;
+    let (star_comp, star_conc, rate) =
+        evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
+
+    Ok(RnavarCohortMetrics {
+        contig_bases,
+        vcf_snps_loaded,
+        gtf_transcripts,
+        total_fragments: pairs.len(),
+        mapped_fragments: summary.mapped_fragments,
+        spliced_fragments: summary.spliced_fragments,
+        vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
+        star_comparable_fragments: star_comp,
+        star_locus_concordant: star_conc,
+        star_concordance_rate: rate,
+        discovered_junctions: summary.jaccard_rows.len(),
+        index_ms,
+        align_ms,
+        fragments_per_sec: frags_per_sec(pairs.len(), align_ms),
+    })
+}
+
+const GEUVADIS_SAMPLES: [&str; 4] = ["ERR188383", "ERR188428", "ERR188454", "ERR204916"];
+
+fn load_geuvadis_sample_pairs(
+    dir: &Path,
+    max_pairs: Option<usize>,
+) -> Result<Vec<Vec<FastqPair>>, EvalError> {
+    let mut out = Vec::with_capacity(GEUVADIS_SAMPLES.len());
+    for s in GEUVADIS_SAMPLES {
+        let (r1, r2) = (
+            dir.join(format!("{s}_chrX_1.fastq.gz")),
+            dir.join(format!("{s}_chrX_2.fastq.gz")),
+        );
+        check_exists(&r1)?;
+        check_exists(&r2)?;
+        out.push(read_fastq_pairs(&r1, &r2, max_pairs)?);
+    }
+    Ok(out)
+}
+
+fn run_geuvadis_chrx_benchmark(
+    root: &Path,
+    max_pairs_per_sample: Option<usize>,
+) -> Result<GeuvadisChrxMetrics, EvalError> {
+    let dir = root.join("data/raw/rnasplice_chrx");
+    let (fa_p, gtf_p, bam_p) = (
+        dir.join("X.fa.gz"),
+        dir.join("genes_chrX.gtf"),
+        dir.join("ERR188383.Aligned.out.bam"),
+    );
+    for p in [&fa_p, &gtf_p, &bam_p] {
+        check_exists(p)?;
+    }
+
+    let sample_pairs = load_geuvadis_sample_pairs(&dir, max_pairs_per_sample)?;
+    let contigs = load_fasta_contigs(&fa_p)?;
+    let contig_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
+    let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
+
+    let mut all_2bit = Vec::new();
+    for sample in &sample_pairs {
+        for p in sample {
+            all_2bit.push((p.r1, p.r2));
+        }
+    }
+
+    let t1 = Instant::now();
+    let summary = align_paired_batch(&index, &all_2bit, &AlignConfig::default());
+    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let s0_len = sample_pairs.first().map_or(0, Vec::len);
+    let star_bam = read_bam_fragments(&bam_p, 2)?;
+    let (s_comp, s_conc, rate) = evaluate_star_concordance(
+        sample_pairs.first().map_or(&[], Vec::as_slice),
+        &summary.loci[..s0_len],
+        &star_bam.frag_loci_by_qname,
+    );
+
+    Ok(GeuvadisChrxMetrics {
+        contig_bases,
+        gtf_transcripts: tx_count,
+        samples_aligned: GEUVADIS_SAMPLES.len(),
+        total_fragments: all_2bit.len(),
+        mapped_fragments: summary.mapped_fragments,
+        spliced_fragments: summary.spliced_fragments,
+        total_jaccard_junctions: summary.jaccard_rows.len(),
+        outrigger_se_events: summary.outrigger_events.skipped_exons.len(),
+        outrigger_mxe_events: summary.outrigger_events.mutually_exclusive_exons.len(),
+        err188383_star_comparable: s_comp,
+        err188383_star_concordant: s_conc,
+        err188383_concordance_rate: rate,
+        index_ms,
+        align_ms,
+        fragments_per_sec: frags_per_sec(all_2bit.len(), align_ms),
+    })
+}
+
+fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, EvalError> {
+    let fa_p = root.join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz");
+    check_exists(&fa_p)?;
+
+    let contigs = read_fasta(&fa_p)?;
+    let first = contigs.first().ok_or_else(|| {
+        EvalError::Io(IoError::Parse {
+            path: fa_p.clone(),
+            detail: "empty FASTA chr22".to_owned(),
+        })
+    })?;
+
+    let index_contig = IndexContig {
+        name: first.name.clone(),
+        seq: first.seq.clone(),
+    };
+    let total_bases = first.seq.len();
+    let acgt_bases = first
+        .seq
+        .iter()
+        .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .count();
+
+    let t0 = Instant::now();
+    let index = VariantSplicedIndex::build(&[index_contig], &[], &[]);
+    let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
+    let mbp_per_sec = if index_build_ms > 0.0 {
+        (total_bases as f64) / (index_build_ms * 1_000.0)
+    } else {
+        0.0
+    };
+
+    Ok(Grch38Chr22IndexMetrics {
+        contig_name: first.name.clone(),
+        total_bases,
+        acgt_bases,
+        total_seeds: index.total_seeds,
+        primary_buckets: index.hash_index.primary.len(),
+        overflow_buckets: index.hash_index.overflow.len(),
+        index_build_ms,
+        mbp_per_sec,
+    })
+}

@@ -5,6 +5,7 @@ pub mod bam_min;
 pub mod error;
 pub mod fasta;
 pub mod fastq;
+pub mod ga4gh;
 pub mod gtf;
 pub mod hugepage;
 pub mod vcf;
