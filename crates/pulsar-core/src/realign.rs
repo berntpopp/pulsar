@@ -71,6 +71,78 @@ impl SplicedLocusTemplate {
         }
     }
 
+    /// Construct a `SplicedLocusTemplate` in `O(1)` word shifts directly from `RefAltCacheBlock`s.
+    #[must_use]
+    pub fn from_cache_blocks(blocks: &[RefAltCacheBlock], bp_start: usize, len: usize) -> Self {
+        let capped = len.min(MAX_TEMPLATE_LEN);
+        let mut tpl = Self::empty(capped);
+        tpl.append_block_span(0, blocks, bp_start, capped);
+        tpl
+    }
+
+    /// Construct a two-exon spliced `SplicedLocusTemplate` directly from `RefAltCacheBlock`s (`0` allocs).
+    #[must_use]
+    pub fn from_two_exons(
+        blocks: &[RefAltCacheBlock],
+        exon1: (usize, usize),
+        exon2: (usize, usize),
+    ) -> Self {
+        let l1 = exon1.1.min(MAX_TEMPLATE_LEN);
+        let l2 = exon2.1.min(MAX_TEMPLATE_LEN - l1);
+        let mut tpl = Self::empty(l1 + l2);
+        tpl.append_block_span(0, blocks, exon1.0, l1);
+        tpl.append_block_span(l1, blocks, exon2.0, l2);
+        tpl
+    }
+
+    const fn empty(len: usize) -> Self {
+        #[expect(clippy::cast_possible_truncation, reason = "len <= 320 fits in u16")]
+        Self {
+            ref_lo: [0; 5],
+            ref_hi: [0; 5],
+            alt_lo: [0; 5],
+            alt_hi: [0; 5],
+            len: len as u16,
+        }
+    }
+
+    fn append_block_span(
+        &mut self,
+        dst_start: usize,
+        blocks: &[RefAltCacheBlock],
+        src_start: usize,
+        span_len: usize,
+    ) {
+        let mut copied = 0usize;
+        while copied < span_len {
+            let chunk = (span_len - copied).min(64);
+            let mask = if chunk == 64 {
+                u64::MAX
+            } else {
+                (1u64 << chunk) - 1
+            };
+            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(blocks, src_start + copied);
+            let (rl, rh, al, ah) = (rl & mask, rh & mask, al & mask, ah & mask);
+            let dst_pos = dst_start + copied;
+            let dw = dst_pos >> 6;
+            let db = dst_pos & 63;
+            if dw < 5 {
+                self.ref_lo[dw] |= rl << db;
+                self.ref_hi[dw] |= rh << db;
+                self.alt_lo[dw] |= al << db;
+                self.alt_hi[dw] |= ah << db;
+                if db > 0 && db + chunk > 64 && dw + 1 < 5 {
+                    let sh = 64 - db;
+                    self.ref_lo[dw + 1] |= rl >> sh;
+                    self.ref_hi[dw + 1] |= rh >> sh;
+                    self.alt_lo[dw + 1] |= al >> sh;
+                    self.alt_hi[dw + 1] |= ah >> sh;
+                }
+            }
+            copied += chunk;
+        }
+    }
+
     /// Extract a 64-bit window from a 5-word template plane at base offset `offset` (`0..320`).
     #[inline]
     #[must_use]
@@ -219,6 +291,36 @@ pub fn verify_bucket_cascade(
     let pending = realign_tier0::run_tier1a_pending(tpl, queries, band, &mut out);
     realign_myers::run_tier1b_batches(tpl, queries, &pending, band, &mut out);
     out
+}
+
+/// Zero-allocation stack verification of a single candidate [`BucketReadQuery`].
+#[inline]
+#[must_use]
+pub fn verify_single_query(
+    tpl: &SplicedLocusTemplate,
+    query: &BucketReadQuery,
+    max_tier0_subs: u8,
+    band: u8,
+) -> BucketVerifyResult {
+    let mut res = BucketVerifyResult {
+        edit_distance: u8::MAX,
+        vcf_alt_matches: 0,
+        tier: RealignTier::Tier2DivergentTail,
+    };
+    realign_tier0::tier0_scalar_one(tpl, query, max_tier0_subs, &mut res);
+    if res.edit_distance != u8::MAX {
+        return res;
+    }
+    if let Some(d) = realign_tier0::try_tier1a_microwfa_k3(tpl, query, band) {
+        res.edit_distance = d;
+        res.tier = RealignTier::Tier1AMicroWfa;
+        return res;
+    }
+    if band <= 3 {
+        return res;
+    }
+    realign_myers::solve_tier1b_scalar(tpl, query, band, &mut res);
+    res
 }
 
 /// Exact scalar semi-global dual-allele DP oracle over `tpl[delta - band .. delta + m + band)` (Smoke Test 3).

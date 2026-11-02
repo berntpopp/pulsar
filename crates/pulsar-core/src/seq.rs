@@ -14,7 +14,11 @@ const SYNCMER_S: usize = 15;
 const SYNCMER_WIN: usize = SYNCMER_K - SYNCMER_S + 1; // 7 constituent 15-mers
 const SYNCMER_CENTER: usize = (SYNCMER_K - SYNCMER_S) >> 1; // index 3 (1-based t = 4)
 const PIVOT_BORDER: usize = 4;
-const MIN_HQ_PHRED_ASCII: u8 = 33 + 20; // Phred >= 20 ('5')
+const MIN_VALID_PHRED_ASCII: u8 = 33 + 3; // Phred >= 3 ('$', excludes 'N' and Q0..Q2 '#' B-tails)
+const MASK_2S: u64 = (1u64 << (2 * SYNCMER_S)) - 1;
+const MASK_2K: u64 = (1u64 << (2 * SYNCMER_K)) - 1;
+const SHIFT_TOP_S: usize = 2 * (SYNCMER_S - 1);
+const SHIFT_TOP_K: usize = 2 * (SYNCMER_K - 1);
 
 /// 2-bit dual-bitplane packed short read (up to 192 bp in three `u64` words per plane).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +27,7 @@ pub struct PackedRead2Bit {
     pub seq_lo: [u64; 3],
     /// Bit 1 of each base (`0` = `A/C`, `1` = `G/T`).
     pub seq_hi: [u64; 3],
-    /// `1` iff base is unambiguous `A/C/G/T` and `Phred >= 20`.
+    /// `1` iff base is unambiguous `A/C/G/T` and `Phred >= 3` (excludes `N` and `Q2` `#` tails).
     pub hq_mask: [u64; 3],
     /// Number of valid bases (`0..=192`).
     pub len: u8,
@@ -50,7 +54,7 @@ impl PackedRead2Bit {
             };
             seq_lo[word] |= lo << bit;
             seq_hi[word] |= hi << bit;
-            let q_ok = qual.get(i).copied().unwrap_or(b'I') >= MIN_HQ_PHRED_ASCII;
+            let q_ok = qual.get(i).copied().unwrap_or(b'I') >= MIN_VALID_PHRED_ASCII;
             if valid && q_ok {
                 hq_mask[word] |= 1u64 << bit;
             }
@@ -238,34 +242,112 @@ pub fn extract_2bit_syncmers(read: &PackedRead2Bit) -> Vec<Syncmer2Bit> {
     if len < SYNCMER_K {
         return Vec::new();
     }
-    let n_s = len - SYNCMER_S + 1;
-    let mut s_hashes = [u64::MAX; MAX_PACKED_READ_LEN];
-    for (i, slot) in s_hashes.iter_mut().enumerate().take(n_s) {
-        if let Some(smer) = read.kmer_2bit(i, SYNCMER_S) {
-            let rc = revcomp_2bit_word(smer, SYNCMER_S);
-            *slot = mix64(smer.min(rc));
-        }
-    }
-
-    let n_k = len - SYNCMER_K + 1;
-    let mut out = Vec::with_capacity(n_k.div_ceil(3));
-    for pos in 0..n_k {
-        let center = s_hashes[pos + SYNCMER_CENTER];
-        if center == u64::MAX {
-            continue;
-        }
-        let is_min = (0..SYNCMER_WIN).all(|u| s_hashes[pos + u] >= center);
-        if is_min && let Some(kmer) = read.kmer_2bit(pos, SYNCMER_K) {
-            let rc = revcomp_2bit_word(kmer, SYNCMER_K);
-            #[expect(clippy::cast_possible_truncation, reason = "pos < 192 fits in u16")]
-            out.push(Syncmer2Bit {
-                canonical_hash: mix64(kmer.min(rc)),
-                pos: pos as u16,
-                is_revcomp: rc < kmer,
-            });
-        }
-    }
+    let mut out = Vec::with_capacity((len - SYNCMER_K + 1).div_ceil(3));
+    extract_2bit_syncmers_into(read, &mut out);
     out
+}
+
+/// Zero-allocation rolling 2-bit open syncmer extractor appending into reusable `out`.
+pub fn extract_2bit_syncmers_into(read: &PackedRead2Bit, out: &mut Vec<Syncmer2Bit>) {
+    out.clear();
+    let len = usize::from(read.len);
+    if len < SYNCMER_K {
+        return;
+    }
+    let mut s_ring = [u64::MAX; 8];
+    let (mut fwd_s, mut rc_s, mut fwd_k, mut rc_k) = (0u64, 0u64, 0u64, 0u64);
+    let mut valid_run = 0usize;
+
+    for i in 0..len {
+        let w = i >> 6;
+        let b = i & 63;
+        if ((read.hq_mask[w] >> b) & 1) != 0 {
+            let b2 = (((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1);
+            fwd_s = (fwd_s >> 2) | (b2 << SHIFT_TOP_S);
+            rc_s = ((rc_s << 2) | (b2 ^ 3)) & MASK_2S;
+            fwd_k = (fwd_k >> 2) | (b2 << SHIFT_TOP_K);
+            rc_k = ((rc_k << 2) | (b2 ^ 3)) & MASK_2K;
+            valid_run += 1;
+        } else {
+            valid_run = 0;
+        }
+        if i + 1 >= SYNCMER_S {
+            let s_pos = i + 1 - SYNCMER_S;
+            s_ring[s_pos & 7] = if valid_run >= SYNCMER_S {
+                mix64(fwd_s.min(rc_s))
+            } else {
+                u64::MAX
+            };
+        }
+        if valid_run >= SYNCMER_K {
+            let k_pos = i + 1 - SYNCMER_K;
+            let center = s_ring[(k_pos + SYNCMER_CENTER) & 7];
+            if (0..SYNCMER_WIN).all(|u| s_ring[(k_pos + u) & 7] >= center) {
+                #[expect(clippy::cast_possible_truncation, reason = "k_pos < 192 fits in u16")]
+                out.push(Syncmer2Bit {
+                    canonical_hash: mix64(fwd_k.min(rc_k)),
+                    pos: k_pos as u16,
+                    is_revcomp: rc_k < fwd_k,
+                });
+            }
+        }
+    }
+}
+
+/// Rolling single-pass ASCII reference syncmer scanner for `k_pos < emit_limit`.
+pub fn scan_ascii_syncmers_into(
+    seq: &[u8],
+    emit_limit: usize,
+    flat_base: u32,
+    max_flat_coord: u32,
+    out: &mut Vec<(u64, u8, u32, bool)>,
+) {
+    if seq.len() < SYNCMER_K || emit_limit == 0 {
+        return;
+    }
+    let mut s_ring = [u64::MAX; 8];
+    let (mut fwd_s, mut rc_s, mut fwd_k, mut rc_k) = (0u64, 0u64, 0u64, 0u64);
+    let mut valid_run = 0usize;
+    let max_i = (emit_limit + SYNCMER_K - 1).min(seq.len());
+
+    for (i, &ch) in seq[..max_i].iter().enumerate() {
+        let b2 = match ch | 0x20 {
+            b'a' => Some(0u64),
+            b'c' => Some(1u64),
+            b'g' => Some(2u64),
+            b't' => Some(3u64),
+            _ => None,
+        };
+        if let Some(v) = b2 {
+            fwd_s = (fwd_s >> 2) | (v << SHIFT_TOP_S);
+            rc_s = ((rc_s << 2) | (v ^ 3)) & MASK_2S;
+            fwd_k = (fwd_k >> 2) | (v << SHIFT_TOP_K);
+            rc_k = ((rc_k << 2) | (v ^ 3)) & MASK_2K;
+            valid_run += 1;
+        } else {
+            valid_run = 0;
+        }
+        if i + 1 >= SYNCMER_S {
+            let s_pos = i + 1 - SYNCMER_S;
+            s_ring[s_pos & 7] = if valid_run >= SYNCMER_S {
+                mix64(fwd_s.min(rc_s))
+            } else {
+                u64::MAX
+            };
+        }
+        if valid_run >= SYNCMER_K {
+            let k_pos = i + 1 - SYNCMER_K;
+            let center = s_ring[(k_pos + SYNCMER_CENTER) & 7];
+            if (0..SYNCMER_WIN).all(|u| s_ring[(k_pos + u) & 7] >= center)
+                && let Ok(rel) = u32::try_from(k_pos)
+            {
+                let flat = flat_base.saturating_add(rel);
+                if flat < max_flat_coord {
+                    out.push((mix64(fwd_k.min(rc_k)), 0, flat, rc_k < fwd_k));
+                }
+            }
+        }
+    }
 }
 
 fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {

@@ -5,7 +5,7 @@
 //! plus optional Ensembl `GRCh38` chromosome 22 index benchmark.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
@@ -482,5 +482,114 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
         overflow_buckets: index.hash_index.overflow.len(),
         index_build_ms,
         mbp_per_sec,
+    })
+}
+
+/// Input specification for [`run_custom_genome_benchmark`].
+#[derive(Debug, Clone)]
+pub struct CustomGenomeBenchSpec {
+    pub fasta: PathBuf,
+    pub gtf: Option<PathBuf>,
+    pub vcf: Option<PathBuf>,
+    pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
+    pub primary_only: bool,
+}
+
+/// Output metrics from [`run_custom_genome_benchmark`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomGenomeBenchReport {
+    pub contigs_indexed: usize,
+    pub total_bases: usize,
+    pub gtf_transcripts: usize,
+    pub vcf_snps: usize,
+    pub virtual_windows: usize,
+    pub total_seeds: usize,
+    pub primary_buckets: usize,
+    pub overflow_buckets: usize,
+    pub index_build_ms: f64,
+    pub index_mbp_per_sec: f64,
+    pub total_fragments: usize,
+    pub mapped_fragments: usize,
+    pub spliced_fragments: usize,
+    pub vcf_alt_phased_fragments: usize,
+    pub fraser_junctions: usize,
+    pub align_ms: f64,
+    pub fragments_per_sec: f64,
+}
+
+fn is_primary_contig_name(name: &str) -> bool {
+    let bare = name.strip_prefix("chr").unwrap_or(name);
+    matches!(bare, "X" | "Y" | "M" | "MT")
+        || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
+}
+
+/// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
+///
+/// # Errors
+/// Returns [`EvalError`] if any input path cannot be read or parsed.
+pub fn run_custom_genome_benchmark(
+    spec: &CustomGenomeBenchSpec,
+) -> Result<CustomGenomeBenchReport, EvalError> {
+    check_exists(&spec.fasta)?;
+    let mut contigs = load_fasta_contigs(&spec.fasta)?;
+    if spec.primary_only {
+        contigs.retain(|c| is_primary_contig_name(&c.name));
+    }
+    let map = build_chrom_lookup(&contigs);
+    let txs = match &spec.gtf {
+        Some(p) => {
+            check_exists(p)?;
+            load_transcripts(p, &map)?
+        }
+        None => Vec::new(),
+    };
+    let snps = match &spec.vcf {
+        Some(p) => {
+            check_exists(p)?;
+            load_snps(p, &map)?
+        }
+        None => Vec::new(),
+    };
+    let mut all_reads: Vec<(PackedRead2Bit, PackedRead2Bit)> = Vec::new();
+    for (r1, r2) in &spec.fastq_pairs {
+        check_exists(r1)?;
+        check_exists(r2)?;
+        for p in read_fastq_pairs(r1, r2, None)? {
+            all_reads.push((p.r1, p.r2));
+        }
+    }
+    let t0 = Instant::now();
+    let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
+    let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_bases: usize = index.chroms.iter().map(|c| c.ref_seq.len()).sum();
+
+    let t1 = Instant::now();
+    let summary = align_paired_batch(&index, &all_reads, &AlignConfig::default());
+    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
+    let index_mbp_per_sec = if index_build_ms > 0.0 {
+        (total_bases as f64) / (index_build_ms * 1_000.0)
+    } else {
+        0.0
+    };
+    Ok(CustomGenomeBenchReport {
+        contigs_indexed: index.chroms.len(),
+        total_bases,
+        gtf_transcripts: txs.len(),
+        vcf_snps: snps.len(),
+        virtual_windows: index.virtual_windows.len(),
+        total_seeds: index.total_seeds,
+        primary_buckets: index.hash_index.primary.len(),
+        overflow_buckets: index.hash_index.overflow.len(),
+        index_build_ms,
+        index_mbp_per_sec,
+        total_fragments: all_reads.len(),
+        mapped_fragments: summary.mapped_fragments,
+        spliced_fragments: summary.spliced_fragments,
+        vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
+        fraser_junctions: summary.jaccard_rows.len(),
+        align_ms,
+        fragments_per_sec: frags_per_sec(all_reads.len(), align_ms),
     })
 }

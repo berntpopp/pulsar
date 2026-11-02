@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use pulsar_core::seq::{PackedRead2Bit, SYNCMER_K};
-use pulsar_eval::real_data::{EvalError, H5RealDataReport, run_h5_real_data_validation};
+use pulsar_eval::real_data::{
+    CustomGenomeBenchSpec, EvalError, H5RealDataReport, run_custom_genome_benchmark,
+    run_h5_real_data_validation,
+};
 use pulsar_eval::smoke::{
     H1BinningReport, H2GraphMlpReport, H3RealignReport, H4SplicingReport, SmokeScale,
     run_h1_ccd_skew_binning, run_h2_mlp_graph_traversal, run_h3_avx512_abridged_realign,
@@ -85,6 +88,7 @@ fn try_main() -> Result<(), CliError> {
     };
     match cmd {
         "smoke" => run_smoke_cmd(&args[1..]),
+        "bench" => run_bench_cmd(&args[1..]),
         "ga4gh-header" => run_ga4gh_cmd(&args[1..]),
         "--help" | "-h" | "help" => {
             emit_stdout(usage_text());
@@ -100,7 +104,71 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5> [--quick] [--no-write] [--repo-root <dir>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--primary-only] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
+}
+
+fn next_arg_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
+    *idx += 1;
+    args.get(*idx)
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::InvalidArgs(format!("missing path after {flag}")))
+}
+
+fn parse_bench_args(args: &[String]) -> Result<(CustomGenomeBenchSpec, Option<PathBuf>), CliError> {
+    let (mut fasta, mut gtf, mut vcf, mut json_out) = (None, None, None, None);
+    let mut fastq_pairs = Vec::new();
+    let mut primary_only = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--fasta" => fasta = Some(next_arg_path(args, &mut idx, "--fasta")?),
+            "--gtf" => gtf = Some(next_arg_path(args, &mut idx, "--gtf")?),
+            "--vcf" => vcf = Some(next_arg_path(args, &mut idx, "--vcf")?),
+            "--json" => json_out = Some(next_arg_path(args, &mut idx, "--json")?),
+            "--pair" => {
+                let r1 = next_arg_path(args, &mut idx, "--pair <r1>")?;
+                let r2 = next_arg_path(args, &mut idx, "--pair <r2>")?;
+                fastq_pairs.push((r1, r2));
+            }
+            "--primary-only" => primary_only = true,
+            other => {
+                return Err(CliError::InvalidArgs(format!(
+                    "unrecognized bench argument '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    let Some(fasta) = fasta else {
+        return Err(CliError::InvalidArgs(
+            "--fasta <ref.fa> is required".to_owned(),
+        ));
+    };
+    Ok((
+        CustomGenomeBenchSpec {
+            fasta,
+            gtf,
+            vcf,
+            fastq_pairs,
+            primary_only,
+        },
+        json_out,
+    ))
+}
+
+fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
+    let (spec, json_out) = parse_bench_args(args)?;
+    let report = run_custom_genome_benchmark(&spec)?;
+    let json_text = serde_json::to_string_pretty(&report)?;
+    if let Some(p) = json_out {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(p, &json_text)?;
+    }
+    emit_stdout(&json_text);
+    Ok(())
 }
 
 fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {

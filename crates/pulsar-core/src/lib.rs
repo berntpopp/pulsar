@@ -5,7 +5,10 @@
 //! abridged realignment, and inline zero-BAM `FRASER 2.0` / `Outrigger` splicing tensors.
 
 pub mod aligner;
+mod aligner_denovo;
 mod aligner_exec;
+mod aligner_rescue;
+mod aligner_verify;
 pub mod binning;
 pub mod index;
 mod index_simd;

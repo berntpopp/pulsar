@@ -1,6 +1,7 @@
 use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
 };
+use pulsar_core::index::{ProbeQuery, build_hash_index_from_seeds, probe_batch_sync};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
@@ -111,4 +112,134 @@ fn synthesize_test_pairs(ref_seq: &[u8], alt_seq: &[u8]) -> Vec<(PackedRead2Bit,
         pairs.push((r1, r2));
     }
     pairs
+}
+
+#[test]
+fn rescues_short_gtf_overhang_interior_deletion_with_adapters_and_b_tail() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x2026_1102);
+    let bases = *b"ACGT";
+    let mut ref_seq: Vec<u8> = (0..10_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+    ref_seq[2_500..2_502].copy_from_slice(b"GT");
+    ref_seq[4_098..4_100].copy_from_slice(b"AG");
+
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".to_owned(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &[IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![(2_000, 2_500), (4_100, 4_600)],
+        }],
+    );
+
+    // Case A: 11-bp (< 21-bp syncmer!) GTF-annotated 3' splice overhang + NovaSeq Q2 '#' tail
+    let mut r1_splice = Vec::with_capacity(110);
+    r1_splice.extend_from_slice(&ref_seq[2_411..2_500]); // 89 bp in exon 1
+    r1_splice.extend_from_slice(&ref_seq[4_100..4_111]); // 11 bp in exon 2 (< SYNCMER_K!)
+    r1_splice.extend_from_slice(b"GGGGGGGGGG"); // 10-bp Q2 '#' NovaSeq dark-cycle tail
+    let mut q_splice = vec![b'I'; 100];
+    q_splice.extend_from_slice(&[b'#'; 10]);
+    let r2_splice = PackedRead2Bit::from_ascii(&ref_seq[4_140..4_240], &[b'I'; 100]).revcomp();
+
+    // Case B: 6-bp interior homozygous deletion + 5' Nextera leader + 3' universal adapter overhang
+    let mut r1_del = Vec::with_capacity(148);
+    r1_del.extend_from_slice(&ref_seq[6_000..6_075]); // 75 bp pre-deletion
+    r1_del.extend_from_slice(&ref_seq[6_081..6_139]); // 6-bp deletion, 58 bp post-deletion
+    r1_del.extend_from_slice(b"AGATCGGAAGAGCAC"); // 15-bp 3' universal adapter
+    let mut r2_raw = Vec::with_capacity(140);
+    r2_raw.extend_from_slice(b"ATAGATCTCG"); // 10-bp 5' Nextera tagmentation leader
+    let mate_slice = PackedRead2Bit::from_ascii(&ref_seq[6_160..6_290], &[b'I'; 130]).revcomp();
+    r2_raw.extend_from_slice(&mate_slice.to_ascii());
+
+    let pairs = vec![
+        (PackedRead2Bit::from_ascii(&r1_splice, &q_splice), r2_splice),
+        (
+            PackedRead2Bit::from_ascii(&r1_del, &[b'I'; 148]),
+            PackedRead2Bit::from_ascii(&r2_raw, &[b'I'; 140]),
+        ),
+    ];
+    let summary = align_paired_batch(&index, &pairs, &AlignConfig::default());
+    assert_eq!(summary.mapped_fragments, 2);
+
+    let loc_a = summary.loci[0].expect("short-overhang GTF splice with Q2 tail must map");
+    assert!(loc_a.is_spliced);
+    assert_eq!(loc_a.start, 2_411);
+
+    let loc_b = summary.loci[1].expect("6-bp deletion with TruSeq/Nextera adapters must map");
+    assert!(!loc_b.is_spliced);
+    assert!((6_000..=6_002).contains(&loc_b.start));
+    assert!((6_288..=6_290).contains(&loc_b.end));
+}
+
+#[test]
+fn de_novo_intron_penalty_prevents_inter_repeat_chimeric_splicing_and_caps_high_copy_tags() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x9950_5A45);
+    let bases = *b"ACGT";
+    let mut ref_seq: Vec<u8> = (0..16_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+
+    // Build an Alu-like 96-bp template with an internal GT..AG motif around base 54
+    let mut alu = ref_seq[1_000..1_096].to_vec();
+    alu[54..56].copy_from_slice(b"GT");
+    alu[52..54].copy_from_slice(b"AG");
+
+    // True contiguous locus at 3_000 has 4 substitutions relative to read `alu` (score = 4)
+    let mut true_copy = alu.clone();
+    for &p in &[4usize, 35, 66, 92] {
+        true_copy[p] = if true_copy[p] == b'A' { b'C' } else { b'A' };
+    }
+    ref_seq[3_000..3_096].copy_from_slice(&true_copy);
+
+    // Paralogous Repeat A at 5_000 matches 5' [0..54) with 1 sub, diverges on 3' [54..96) (6 subs)
+    let mut rep_a = alu.clone();
+    for &p in &[20usize, 58, 64, 70, 76, 82, 88] {
+        rep_a[p] = if rep_a[p] == b'G' { b'T' } else { b'G' };
+    }
+    ref_seq[5_000..5_096].copy_from_slice(&rep_a);
+
+    // Paralogous Repeat B at 12_000 diverges on 5' [0..54) (6 subs), matches 3' [54..96) with 1 sub
+    let mut rep_b = alu.clone();
+    for &p in &[6usize, 12, 18, 24, 30, 36, 78] {
+        rep_b[p] = if rep_b[p] == b'C' { b'A' } else { b'C' };
+    }
+    ref_seq[12_000..12_096].copy_from_slice(&rep_b);
+    // Overwrite 1_000..1_096 so only 3_000, 5_000, and 12_000 remain
+    for b in &mut ref_seq[1_000..1_096] {
+        *b = b'N';
+    }
+
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr20".to_owned(),
+            seq: ref_seq,
+        }],
+        &[],
+        &[],
+    );
+    let q = [b'I'; 96];
+    let r1 = PackedRead2Bit::from_ascii(&alu, &q);
+    let r2 = r1.revcomp();
+    let summary = align_paired_batch(&index, &[(r1, r2)], &AlignConfig::default());
+    let loc = summary.loci[0].expect("contiguous repeat locus must map");
+    assert!(
+        !loc.is_spliced,
+        "must not recombine Repeat A + Repeat B across 7 Kbp"
+    );
+    assert_eq!(loc.start, 3_000);
+    assert_eq!(loc.end, 3_096);
+
+    // Verify high-copy identical seed capping in flat hash index builder (`<= 34` copies retained)
+    let poly_seeds: Vec<(u64, u8, u32, bool)> = (0..512u32)
+        .map(|i| (0xDEAD_BEEF_CAFE_1234, 0, i * 4, false))
+        .collect();
+    let hi = build_hash_index_from_seeds(&poly_seeds, 10);
+    assert_eq!(
+        hi.overflow.len(),
+        4,
+        "512 identical tags must cap at 34 slots (7 primary + 4 overflow buckets, down from 73)"
+    );
+    let hits = probe_batch_sync(&hi, &[ProbeQuery::new(0xDEAD_BEEF_CAFE_1234, 0, true)]);
+    assert_eq!(hits[0].len(), 34);
 }
