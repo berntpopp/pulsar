@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
+use crate::phasing_indel::{DiscoveredRnaIndel, discover_and_phase_rna_indels};
 use crate::phasing_mec::{compute_asj_table, solve_phase_sets_and_tag_reads};
+use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
 
 /// Mechanistic classification of a discovered transcriptomic variant site.
@@ -143,6 +145,7 @@ pub struct AlleleSpecificJunction {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NativePhasingReport {
     pub variants: Vec<DiscoveredRnaVariant>,
+    pub indels: Vec<DiscoveredRnaIndel>,
     pub germline_het_count: usize,
     pub rna_edit_atoi_count: usize,
     pub rna_edit_ctou_count: usize,
@@ -151,6 +154,7 @@ pub struct NativePhasingReport {
     pub asj_rows: Vec<AlleleSpecificJunction>,
     pub cis_asj_count: usize,
     pub ase_driven_count: usize,
+    pub refine_report: SpliceRefineReport,
 }
 
 #[derive(Default, Copy, Clone)]
@@ -173,16 +177,17 @@ pub fn phase_long_alignments<S: AsRef<[u8]>>(
 ) -> NativePhasingReport {
     let oriented_cache = build_oriented_reads(reads, alignments);
     let cand_sites = discover_candidate_sites(index, &oriented_cache, alignments, cfg);
-    if cand_sites.is_empty() {
-        return NativePhasingReport::default();
-    }
-    let (mut variants, read_obs) =
-        genotype_and_collect_observations(index, &oriented_cache, alignments, &cand_sites, cfg);
-    if variants.is_empty() {
-        return NativePhasingReport::default();
-    }
-    let (phase_sets, read_ps_tags) =
-        solve_phase_sets_and_tag_reads(reads.len(), &mut variants, &read_obs, alignments);
+    let (mut variants, read_obs) = if cand_sites.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        genotype_and_collect_observations(index, &oriented_cache, alignments, &cand_sites, cfg)
+    };
+    let (phase_sets, read_ps_tags) = if variants.is_empty() {
+        (Vec::new(), vec![None; reads.len()])
+    } else {
+        solve_phase_sets_and_tag_reads(reads.len(), &mut variants, &read_obs, alignments)
+    };
+    let indels = discover_and_phase_rna_indels(index, reads, alignments, &read_ps_tags, cfg);
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
 
     let germline_het_count = variants
@@ -209,6 +214,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]>>(
 
     NativePhasingReport {
         variants,
+        indels,
         germline_het_count,
         rna_edit_atoi_count,
         rna_edit_ctou_count,
@@ -217,6 +223,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]>>(
         asj_rows,
         cis_asj_count,
         ase_driven_count,
+        refine_report: SpliceRefineReport::default(),
     }
 }
 

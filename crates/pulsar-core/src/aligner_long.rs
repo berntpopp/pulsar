@@ -12,6 +12,7 @@ use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
+use crate::splice_refine::refine_long_cohort_splicing;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, HaplotypeTag, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
@@ -73,7 +74,9 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
         .par_iter()
         .map(|r| align_long_read(index, r.as_ref(), cfg))
         .collect();
-    let phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
+    let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
+    let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
+    phasing_report.refine_report = refine_report;
     let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
         min_anchor: cfg.min_splice_anchor,
     });
