@@ -104,7 +104,7 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5> [--quick] [--no-write] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--primary-only] [--out-sam <out.sam>] [--json <out.json>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-genefoundry <out.json>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
 }
 
@@ -115,24 +115,47 @@ fn next_arg_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf
         .ok_or_else(|| CliError::InvalidArgs(format!("missing path after {flag}")))
 }
 
+fn empty_bench_spec() -> CustomGenomeBenchSpec {
+    CustomGenomeBenchSpec {
+        fasta: PathBuf::new(),
+        gtf: None,
+        vcf: None,
+        fastq_pairs: Vec::new(),
+        primary_only: false,
+        out_sam: None,
+        out_bam: None,
+        out_fraser: None,
+        out_genefoundry: None,
+        save_index: None,
+    }
+}
+
 fn parse_bench_args(args: &[String]) -> Result<(CustomGenomeBenchSpec, Option<PathBuf>), CliError> {
-    let (mut fasta, mut gtf, mut vcf, mut out_sam, mut json_out) = (None, None, None, None, None);
-    let mut fastq_pairs = Vec::new();
-    let mut primary_only = false;
-    let mut idx = 0usize;
+    let mut spec = empty_bench_spec();
+    let (mut has_fasta, mut json_out, mut idx) = (false, None, 0usize);
     while idx < args.len() {
-        match args[idx].as_str() {
-            "--fasta" => fasta = Some(next_arg_path(args, &mut idx, "--fasta")?),
-            "--gtf" => gtf = Some(next_arg_path(args, &mut idx, "--gtf")?),
-            "--vcf" => vcf = Some(next_arg_path(args, &mut idx, "--vcf")?),
-            "--out-sam" => out_sam = Some(next_arg_path(args, &mut idx, "--out-sam")?),
-            "--json" => json_out = Some(next_arg_path(args, &mut idx, "--json")?),
+        let flag = args[idx].as_str();
+        match flag {
+            "--fasta" => {
+                spec.fasta = next_arg_path(args, &mut idx, flag)?;
+                has_fasta = true;
+            }
+            "--gtf" => spec.gtf = Some(next_arg_path(args, &mut idx, flag)?),
+            "--vcf" => spec.vcf = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-sam" => spec.out_sam = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-bam" => spec.out_bam = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-genefoundry" => {
+                spec.out_genefoundry = Some(next_arg_path(args, &mut idx, flag)?);
+            }
+            "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
+            "--json" => json_out = Some(next_arg_path(args, &mut idx, flag)?),
             "--pair" => {
                 let r1 = next_arg_path(args, &mut idx, "--pair <r1>")?;
                 let r2 = next_arg_path(args, &mut idx, "--pair <r2>")?;
-                fastq_pairs.push((r1, r2));
+                spec.fastq_pairs.push((r1, r2));
             }
-            "--primary-only" => primary_only = true,
+            "--primary-only" => spec.primary_only = true,
             other => {
                 return Err(CliError::InvalidArgs(format!(
                     "unrecognized bench argument '{other}'"
@@ -141,27 +164,23 @@ fn parse_bench_args(args: &[String]) -> Result<(CustomGenomeBenchSpec, Option<Pa
         }
         idx += 1;
     }
-    let Some(fasta) = fasta else {
+    if !has_fasta {
         return Err(CliError::InvalidArgs(
             "--fasta <ref.fa> is required".to_owned(),
         ));
-    };
-    Ok((
-        CustomGenomeBenchSpec {
-            fasta,
-            gtf,
-            vcf,
-            fastq_pairs,
-            primary_only,
-            out_sam,
-        },
-        json_out,
-    ))
+    }
+    Ok((spec, json_out))
 }
 
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
     let (spec, json_out) = parse_bench_args(args)?;
-    let report = run_custom_genome_benchmark(&spec)?;
+    let (report, gf_records) = run_custom_genome_benchmark(&spec)?;
+    if let Some(gf_p) = &spec.out_genefoundry {
+        if let Some(parent) = gf_p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(gf_p, serde_json::to_string_pretty(&gf_records)?)?;
+    }
     let json_text = serde_json::to_string_pretty(&report)?;
     if let Some(p) = json_out {
         if let Some(parent) = p.parent() {

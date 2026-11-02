@@ -1,12 +1,21 @@
 //! Linux `mmap` / `HugePage` (`MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`, `MAP_HUGETLB`) buffer backing.
 #![allow(
     unsafe_code,
-    reason = "OS-level anonymous mmap/madvise/munmap for 2 MiB HugePage STLB elimination"
+    reason = "OS-level anonymous and file-backed mmap/madvise/munmap for 2 MiB HugePage STLB elimination"
 )]
 
-use std::io;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
+use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::ptr::NonNull;
+
+pub use pulsar_core::index::{PIDX_MAGIC, PidxHeader};
+use pulsar_core::index::{
+    PulsarHashBucket, RefAltCacheBlock,
+    zerocopy::{FromBytes, IntoBytes},
+};
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
@@ -154,4 +163,134 @@ fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
     } else {
         Some((ptr, map_bytes))
     }
+}
+
+/// Read-only `MADV_HUGEPAGE`-advised file mapping for zero-copy `.pidx` index views.
+#[derive(Debug)]
+pub struct MmapFile {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: Read-only private file mapping has no mutable aliasing across threads.
+unsafe impl Send for MmapFile {}
+// SAFETY: Shared `&MmapFile` exposes only immutable `&[u8]` slices.
+unsafe impl Sync for MmapFile {}
+
+impl MmapFile {
+    /// Open `path` as a read-only private `mmap` region advised with `MADV_HUGEPAGE` + `MADV_WILLNEED`.
+    pub fn open_huge(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+        if len < size_of::<PidxHeader>() {
+            return Err(invalid_pidx("truncated .pidx file"));
+        }
+        // SAFETY: Read-only private mapping of a valid open file descriptor.
+        let raw = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw .. raw + len` is a valid mapped range; advise THP and readahead.
+        let _ = unsafe { libc::madvise(raw, len, libc::MADV_HUGEPAGE) };
+        // SAFETY: `raw .. raw + len` is a valid mapped range; advise kernel readahead.
+        let _ = unsafe { libc::madvise(raw, len, libc::MADV_WILLNEED) };
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Mapped byte length.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return `true` iff `len == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrow the mapped file bytes.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` immutable bytes for the lifetime of `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came directly from `libc::mmap` in `open_huge`.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+/// Write a 64-byte-aligned `.pidx` binary file containing `primary`, `overflow`, and `blocks` tables.
+pub fn write_pidx_raw_tables(
+    path: &Path,
+    primary: &[PulsarHashBucket],
+    overflow: &[PulsarHashBucket],
+    blocks: &[RefAltCacheBlock],
+    total_seeds: u64,
+) -> io::Result<()> {
+    let hdr = PidxHeader {
+        magic: PIDX_MAGIC,
+        num_primary: primary.len() as u64,
+        num_overflow: overflow.len() as u64,
+        num_blocks: blocks.len() as u64,
+        total_seeds,
+        meta_len: 0,
+        reserved: [0; 2],
+    };
+    let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
+    wtr.write_all(hdr.as_bytes())?;
+    wtr.write_all(primary.as_bytes())?;
+    wtr.write_all(overflow.as_bytes())?;
+    wtr.write_all(blocks.as_bytes())?;
+    wtr.flush()
+}
+
+/// Borrowed zero-copy slices of a memory-mapped `.pidx` index file.
+pub type PidxTableViews<'a> = (
+    PidxHeader,
+    &'a [PulsarHashBucket],
+    &'a [PulsarHashBucket],
+    &'a [RefAltCacheBlock],
+);
+
+/// Borrow `(PidxHeader, primary, overflow, blocks)` zero-copy from a memory-mapped `.pidx` file.
+pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
+    let (hdr, rest) = PidxHeader::ref_from_prefix(mmap.as_bytes())
+        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
+    if hdr.magic != PIDX_MAGIC {
+        return Err(invalid_pidx("invalid .pidx magic header"));
+    }
+    let n_pri = usize::try_from(hdr.num_primary).unwrap_or(usize::MAX);
+    let n_ov = usize::try_from(hdr.num_overflow).unwrap_or(usize::MAX);
+    let n_blk = usize::try_from(hdr.num_blocks).unwrap_or(usize::MAX);
+    let (pri, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_pri)
+        .map_err(|_| invalid_pidx("truncated .pidx primary buckets"))?;
+    let (ov, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_ov)
+        .map_err(|_| invalid_pidx("truncated .pidx overflow buckets"))?;
+    let (blk, _) = <[RefAltCacheBlock]>::ref_from_prefix_with_elems(rest, n_blk)
+        .map_err(|_| invalid_pidx("truncated .pidx reference blocks"))?;
+    Ok((*hdr, pri, ov, blk))
+}
+
+fn invalid_pidx(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
 }

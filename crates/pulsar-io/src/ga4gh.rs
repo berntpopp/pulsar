@@ -2,9 +2,10 @@
 
 use std::fmt::Write;
 
-use pulsar_core::aligner::MateAlignment;
+use pulsar_core::aligner::{IndexSnp, MateAlignment};
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{AlignedSpan, HaplotypeTag, SpliceStrand};
+use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, HaplotypeTag, SpliceStrand};
+use serde::{Deserialize, Serialize};
 
 use crate::fasta::FastaContig;
 
@@ -57,45 +58,29 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8; 128]) {
             .wrapping_add(w[t - 7])
             .wrapping_add(s1);
     }
-    let [
-        mut ra,
-        mut rb,
-        mut rc,
-        mut rd,
-        mut re,
-        mut rf,
-        mut rg,
-        mut rh,
-    ] = *state;
+    let mut r = *state;
     for (t, &kt) in K512.iter().enumerate() {
-        let s1 = re.rotate_right(14) ^ re.rotate_right(18) ^ re.rotate_right(41);
-        let ch = (re & rf) ^ ((!re) & rg);
-        let t1 = rh
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(kt)
-            .wrapping_add(w[t]);
-        let s0 = ra.rotate_right(28) ^ ra.rotate_right(34) ^ ra.rotate_right(39);
-        let maj = (ra & rb) ^ (ra & rc) ^ (rb & rc);
-        let t2 = s0.wrapping_add(maj);
-
-        rh = rg;
-        rg = rf;
-        rf = re;
-        re = rd.wrapping_add(t1);
-        rd = rc;
-        rc = rb;
-        rb = ra;
-        ra = t1.wrapping_add(t2);
+        let s1 = r[4].rotate_right(14) ^ r[4].rotate_right(18) ^ r[4].rotate_right(41);
+        let ch = (r[4] & r[5]) ^ ((!r[4]) & r[6]);
+        let t1 = r[7]
+            .wrapping_add(s1.wrapping_add(ch))
+            .wrapping_add(kt.wrapping_add(w[t]));
+        let s0 = r[0].rotate_right(28) ^ r[0].rotate_right(34) ^ r[0].rotate_right(39);
+        let maj = (r[0] & r[1]) ^ (r[0] & r[2]) ^ (r[1] & r[2]);
+        r = [
+            t1.wrapping_add(s0).wrapping_add(maj),
+            r[0],
+            r[1],
+            r[2],
+            r[3].wrapping_add(t1),
+            r[4],
+            r[5],
+            r[6],
+        ];
     }
-    state[0] = state[0].wrapping_add(ra);
-    state[1] = state[1].wrapping_add(rb);
-    state[2] = state[2].wrapping_add(rc);
-    state[3] = state[3].wrapping_add(rd);
-    state[4] = state[4].wrapping_add(re);
-    state[5] = state[5].wrapping_add(rf);
-    state[6] = state[6].wrapping_add(rg);
-    state[7] = state[7].wrapping_add(rh);
+    for (s, rv) in state.iter_mut().zip(r) {
+        *s = s.wrapping_add(rv);
+    }
 }
 
 struct Sha512Digest {
@@ -153,10 +138,7 @@ impl Sha512Digest {
 
 fn base64url_24(bytes: &[u8; 24]) -> String {
     let mut out = String::with_capacity(32);
-    for chunk in bytes.as_chunks::<3>().0 {
-        let b0 = chunk[0];
-        let b1 = chunk[1];
-        let b2 = chunk[2];
+    for &[b0, b1, b2] in bytes.as_chunks::<3>().0 {
         out.push(BASE64URL[(b0 >> 2) as usize] as char);
         out.push(BASE64URL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
         out.push(BASE64URL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
@@ -239,10 +221,9 @@ pub fn format_sam_header(contigs: &[FastaContig], program_version: &str) -> Stri
         let curie = ga4gh_sq_curie(&contig.seq);
         let _ = writeln!(
             out,
-            "@SQ\tSN:{}\tLN:{}\tAN:{}",
+            "@SQ\tSN:{}\tLN:{}\tAN:{curie}",
             contig.name,
-            contig.seq.len(),
-            curie
+            contig.seq.len()
         );
     }
     let _ = writeln!(out, "@PG\tID:PULSAR\tPN:pulsar\tVN:{program_version}");
@@ -297,26 +278,15 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
     let qual_field = if qual_str.is_empty() { "*" } else { qual_str };
 
     if is_unmapped {
-        let flag = spec.flag | 0x0004;
-        return format!(
-            "{}\t{}\t{}\t0\t0\t*\t*\t0\t0\t{}\t{}",
-            spec.qname, flag, rname, seq_field, qual_field
-        );
+        let (qname, flag) = (spec.qname, spec.flag | 0x0004);
+        return format!("{qname}\t{flag}\t{rname}\t0\t0\t*\t*\t0\t0\t{seq_field}\t{qual_field}");
     }
 
     let pos = spec.spans.first().map_or(0, |s| s.start + 1);
     let cigar = build_cigar(spec.spans);
+    let (qname, flag, mapq, ed) = (spec.qname, spec.flag, spec.mapq, spec.edit_distance);
     let mut record = format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t*\t0\t0\t{}\t{}\tNM:i:{}",
-        spec.qname,
-        spec.flag,
-        rname,
-        pos,
-        spec.mapq,
-        cigar,
-        seq_field,
-        qual_field,
-        spec.edit_distance
+        "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t{seq_field}\t{qual_field}\tNM:i:{ed}"
     );
 
     if spec.spans.len() > 1 {
@@ -359,20 +329,13 @@ fn append_one_mate_sam(
 ) {
     let (qname, is_first) = meta;
     let (this_mate, other_mate) = pair;
-    let mut flag: u16 = if is_first {
-        0x0001 | 0x0040
-    } else {
-        0x0001 | 0x0080
-    };
+    let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
     let Some(m) = this_mate else {
-        flag |= 0x0004;
-        if let Some(o) = other_mate {
-            if o.is_rc {
-                flag |= 0x0020;
-            }
-        } else {
-            flag |= 0x0008;
-        }
+        flag |= match other_mate {
+            Some(o) if o.is_rc => 0x0024,
+            Some(_) => 0x0004,
+            None => 0x000C,
+        };
         let seq_bytes = read.to_ascii();
         let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
         let _ = writeln!(out, "{qname}\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t*");
@@ -419,17 +382,11 @@ fn resolve_mate_sam_fields<'a>(
         if m.is_rc != o.is_rc {
             *flag |= 0x0002;
         }
-        let span = i64::from(
-            m.end_pos()
-                .max(o.end_pos())
-                .saturating_sub(m.start_pos().min(o.start_pos())),
-        );
-        let tlen = if m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first)
-        {
-            span
-        } else {
-            -span
-        };
+        let max_e = m.end_pos().max(o.end_pos());
+        let min_s = m.start_pos().min(o.start_pos());
+        let span = i64::from(max_e.saturating_sub(min_s));
+        let is_left = m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first);
+        let tlen = if is_left { span } else { -span };
         ("=", o.start_pos() + 1, tlen)
     } else {
         let rnext = chrom_names
@@ -443,6 +400,14 @@ fn resolve_mate_sam_fields<'a>(
 fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
     let spans = m.spans_slice();
     let s5 = usize::from(m.r_start).min(read_len);
+    let r_end = usize::from(m.r_end).min(read_len);
+    if m.span_cnt == 1
+        && m.indel_delta != 0
+        && r_end > s5
+        && let Some(cigar) = format_single_span_indel_cigar(m, read_len, s5, r_end)
+    {
+        return cigar;
+    }
     let q_sum: usize = spans
         .iter()
         .map(|s| s.end.saturating_sub(s.start) as usize)
@@ -472,6 +437,35 @@ fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
     cigar
 }
 
+fn format_single_span_indel_cigar(
+    m: &MateAlignment,
+    read_len: usize,
+    s5: usize,
+    r_end: usize,
+) -> Option<String> {
+    let q_aligned = r_end.checked_sub(s5)?;
+    let len = usize::from(m.indel_delta.unsigned_abs());
+    let ins_q = if m.indel_delta < 0 { len } else { 0 };
+    if q_aligned < ins_q + 2 {
+        return None;
+    }
+    let left_m = usize::from(m.indel_r_pos)
+        .saturating_sub(s5)
+        .clamp(1, q_aligned - ins_q - 1);
+    let right_m = q_aligned - left_m - ins_q;
+    let op = if m.indel_delta < 0 { 'I' } else { 'D' };
+    let s3 = read_len.saturating_sub(r_end);
+    let mut cigar = String::with_capacity(24);
+    if s5 > 0 {
+        let _ = write!(cigar, "{s5}S");
+    }
+    let _ = write!(cigar, "{left_m}M{len}{op}{right_m}M");
+    if s3 > 0 {
+        let _ = write!(cigar, "{s3}S");
+    }
+    Some(cigar)
+}
+
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
     if let Some(jn) = m.junctions_slice().first() {
         match jn.strand {
@@ -483,4 +477,221 @@ fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
     if m.alt_matches > 0 {
         out.push_str("\tHP:i:1");
     }
+}
+
+/// Nearest phased `VCF` v4.3 / `GA4GH VRS` v1.3 variant paired with a splice junction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhasedVrsVariant {
+    pub vcf_id_chr: String,
+    pub vcf_id_bare: String,
+    pub distance_bp: i32,
+    pub vrs_location: VrsSequenceLocation,
+    pub ref_allele: String,
+    pub alt_allele: String,
+}
+
+/// `spliceai_predict_splicing` MCP payload (`https://genefoundry.org/mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpliceAiCallArgs {
+    pub variant: String,
+    pub distance: u32,
+}
+
+/// `autopvs1_get_variant_pvs1_data` MCP payload (`https://genefoundry.org/mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoPvs1CallArgs {
+    pub variant: String,
+    pub genome_version: String,
+}
+
+/// `gnomad_get_variant_frequencies` MCP payload (`https://genefoundry.org/mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GnomadCallArgs {
+    pub variant_id: String,
+    pub dataset: String,
+}
+
+/// `gtex_get_median_expression_levels` MCP payload (`https://genefoundry.org/mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GtexCallArgs {
+    pub gencode_id: String,
+    pub dataset_id: String,
+}
+
+/// Ready-to-invoke `https://genefoundry.org/mcp` tool arguments for a splice outlier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneFoundryMcpCalls {
+    pub spliceai_predict_splicing: Option<SpliceAiCallArgs>,
+    pub autopvs1_get_variant_pvs1_data: Option<AutoPvs1CallArgs>,
+    pub gnomad_get_variant_frequencies: Option<GnomadCallArgs>,
+    pub gtex_get_median_expression_levels: Option<GtexCallArgs>,
+}
+
+/// Aberrant splice junction outlier record with `GA4GH VRS` v1.3 and `GeneFoundry` MCP payloads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeneFoundrySpliceRecord {
+    pub sample_id: String,
+    pub chrom: String,
+    pub donor_0b: u32,
+    pub acceptor_0b: u32,
+    pub strand: char,
+    pub n_split: u32,
+    pub u_nonsplit: u32,
+    pub total_denom: u32,
+    pub jaccard: f64,
+    pub cohort_mean_jaccard: f64,
+    pub delta_jaccard: f64,
+    pub z_score: f64,
+    pub p_value: f64,
+    pub padj_fdr: f64,
+    pub nearest_variant: Option<PhasedVrsVariant>,
+    pub genefoundry_mcp_calls: GeneFoundryMcpCalls,
+}
+
+fn find_nearest_vrs_variant(
+    contig: &FastaContig,
+    sq_curie: &str,
+    out: &Fraser2CohortOutlier,
+    snps: &[IndexSnp],
+) -> Option<PhasedVrsVariant> {
+    let key = out.row.key;
+    let best = snps
+        .iter()
+        .filter(|s| s.chrom_id == key.chrom_id())
+        .min_by_key(|s| {
+            s.pos_0b
+                .abs_diff(key.donor_pos())
+                .min(s.pos_0b.abs_diff(key.acceptor_pos()))
+        })?;
+    let d_don = i64::from(best.pos_0b) - i64::from(key.donor_pos());
+    let d_acc = i64::from(best.pos_0b) - i64::from(key.acceptor_pos());
+    let dist_i64 = if d_don.abs() <= d_acc.abs() {
+        d_don
+    } else {
+        d_acc
+    };
+    let distance_bp = i32::try_from(dist_i64).unwrap_or(i32::MAX);
+    let ref_b = contig
+        .seq
+        .get(best.pos_0b as usize)
+        .copied()
+        .unwrap_or(b'N');
+    let (norm_pos, r_vec, a_vec) =
+        normalize_vcf_allele(&contig.seq, best.pos_0b, &[ref_b], &[best.alt_base]);
+    let ref_allele = String::from_utf8_lossy(&r_vec).into_owned();
+    let alt_allele = String::from_utf8_lossy(&a_vec).into_owned();
+    let pos_1b = norm_pos + 1;
+    let bare_chr = contig.name.strip_prefix("chr").unwrap_or(&contig.name);
+    let chr_p = format!("chr{bare_chr}");
+    #[expect(clippy::cast_possible_truncation, reason = "normalized allele < 4Gbp")]
+    let end_0b = norm_pos + (r_vec.len() as u32);
+    Some(PhasedVrsVariant {
+        vcf_id_chr: format!("{chr_p}-{pos_1b}-{ref_allele}-{alt_allele}"),
+        vcf_id_bare: format!("{bare_chr}-{pos_1b}-{ref_allele}-{alt_allele}"),
+        distance_bp,
+        vrs_location: VrsSequenceLocation {
+            sequence_id: sq_curie.to_owned(),
+            start: norm_pos,
+            end: end_0b,
+        },
+        ref_allele,
+        alt_allele,
+    })
+}
+
+fn build_mcp_calls(
+    nearest: Option<&PhasedVrsVariant>,
+    gene_symbol: Option<&str>,
+) -> GeneFoundryMcpCalls {
+    GeneFoundryMcpCalls {
+        spliceai_predict_splicing: nearest.map(|v| SpliceAiCallArgs {
+            variant: v.vcf_id_chr.clone(),
+            distance: v.distance_bp.unsigned_abs().clamp(50, 5_000),
+        }),
+        autopvs1_get_variant_pvs1_data: nearest.map(|v| AutoPvs1CallArgs {
+            variant: v.vcf_id_chr.clone(),
+            genome_version: String::from("hg38"),
+        }),
+        gnomad_get_variant_frequencies: nearest.map(|v| GnomadCallArgs {
+            variant_id: v.vcf_id_bare.clone(),
+            dataset: String::from("gnomad_r4"),
+        }),
+        gtex_get_median_expression_levels: gene_symbol.map(|g| GtexCallArgs {
+            gencode_id: g.to_owned(),
+            dataset_id: String::from("gtex_v8"),
+        }),
+    }
+}
+
+/// Pair `FRASER 2.0` cohort splice outliers with `GA4GH VRS` v1.3 variants and `GeneFoundry` MCP payloads.
+#[must_use]
+pub fn build_genefoundry_records(
+    sample_id: &str,
+    contigs: &[FastaContig],
+    outliers: &[Fraser2CohortOutlier],
+    snps: &[IndexSnp],
+    gene_symbol: Option<&str>,
+) -> Vec<GeneFoundrySpliceRecord> {
+    let curies: Vec<String> = contigs.iter().map(|c| ga4gh_sq_curie(&c.seq)).collect();
+    outliers
+        .iter()
+        .map(|o| {
+            let key = o.row.key;
+            let cid = usize::from(key.chrom_id());
+            let chrom = contigs
+                .get(cid)
+                .map_or_else(|| format!("chr{cid}"), |c| c.name.clone());
+            let nearest_variant = contigs
+                .get(cid)
+                .zip(curies.get(cid))
+                .and_then(|(c, sq)| find_nearest_vrs_variant(c, sq, o, snps));
+            let genefoundry_mcp_calls = build_mcp_calls(nearest_variant.as_ref(), gene_symbol);
+            let strand = match key.strand() {
+                SpliceStrand::Forward => '+',
+                SpliceStrand::Reverse => '-',
+                SpliceStrand::Unknown | SpliceStrand::NonCanonical => '.',
+            };
+            GeneFoundrySpliceRecord {
+                sample_id: sample_id.to_owned(),
+                chrom,
+                donor_0b: key.donor_pos(),
+                acceptor_0b: key.acceptor_pos(),
+                strand,
+                n_split: o.row.split_count,
+                u_nonsplit: o.row.unsplit_donor.saturating_add(o.row.unsplit_acceptor),
+                total_denom: o.total_denom,
+                jaccard: o.row.jaccard,
+                cohort_mean_jaccard: o.cohort_mean_jaccard,
+                delta_jaccard: o.delta_jaccard,
+                z_score: o.z_score,
+                p_value: o.p_value,
+                padj_fdr: o.padj_fdr,
+                nearest_variant,
+                genefoundry_mcp_calls,
+            }
+        })
+        .collect()
+}
+
+/// Format `FRASER 2.0` / `DROP` aberrant splicing outlier table as deterministic TSV.
+#[must_use]
+pub fn format_fraser2_tsv(records: &[GeneFoundrySpliceRecord]) -> String {
+    let mut out = String::from(
+        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\n",
+    );
+    for r in records {
+        let (vcf_id, vrs_sq) = r.nearest_variant.as_ref().map_or((".", "."), |v| {
+            (v.vcf_id_chr.as_str(), v.vrs_location.sequence_id.as_str())
+        });
+        let (sid, chr, don, acc, st) =
+            (&r.sample_id, &r.chrom, r.donor_0b, r.acceptor_0b, r.strand);
+        let (ns, un, td) = (r.n_split, r.u_nonsplit, r.total_denom);
+        let (jac, cm, dj) = (r.jaccard, r.cohort_mean_jaccard, r.delta_jaccard);
+        let (zs, pv, fdr) = (r.z_score, r.p_value, r.padj_fdr);
+        let _ = writeln!(
+            out,
+            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}"
+        );
+    }
+    out
 }

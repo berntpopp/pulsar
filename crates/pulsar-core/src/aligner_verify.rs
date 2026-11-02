@@ -55,6 +55,8 @@ pub struct MateAlignment {
     pub soft_clipped: u8,
     pub r_start: u8,
     pub r_end: u8,
+    pub indel_r_pos: u8,
+    pub indel_delta: i8,
     pub tier: RealignTier,
     pub span_cnt: u8,
     pub spans: [AlignedSpan; MAX_MATE_SPANS],
@@ -91,6 +93,8 @@ impl MateAlignment {
             soft_clipped: scores.3,
             r_start: r_range.0,
             r_end: r_range.1,
+            indel_r_pos: 0,
+            indel_delta: 0,
             tier: meta.2,
             span_cnt: 1,
             spans,
@@ -167,7 +171,7 @@ pub(crate) fn score_with_softclip(
     }
     let clip_hq =
         count_range_ones(&read.hq_mask, 0, r_start) + count_range_ones(&read.hq_mask, r_end, m);
-    let pen = if clip_hq == 0 { 1 } else { 2 + (clip_hq >> 3) };
+    let pen = 1 + (clip_hq >> 2);
     let pen_u8 = u8::try_from(pen).unwrap_or(u8::MAX);
     let clip_u8 = u8::try_from(clip_total).unwrap_or(u8::MAX);
     (core_edits.saturating_add(pen_u8), clip_u8)
@@ -266,13 +270,8 @@ pub(crate) fn verify_virtual_candidate(
 
     if in_bounds && total_errs == 0 {
         let alts = u8::try_from(count_range_ones(&alt_words, 0, m)).unwrap_or(0);
-        return build_virtual_mate(
-            win,
-            is_rc,
-            (diag, 0, m),
-            (0, 0, alts, 0),
-            RealignTier::Tier0HammingVcf,
-        );
+        let sc = (0, 0, alts, 0);
+        return build_virtual_mate(win, is_rc, (diag, 0, m), sc, RealignTier::Tier0HammingVcf);
     }
 
     let mut best: Option<MateAlignment> = None;
@@ -285,26 +284,18 @@ pub(crate) fn verify_virtual_candidate(
             && (clip == 0 || usize::from(core_ed) * 8 <= (r - l))
         {
             let alts = u8::try_from(count_range_ones(&alt_words, l, r)).unwrap_or(0);
-            if let Some(c) = build_virtual_mate(
-                win,
-                is_rc,
-                (diag, l, r),
-                (score, core_ed, alts, clip),
-                RealignTier::Tier0HammingVcf,
-            ) {
+            let sc = (score, core_ed, alts, clip);
+            if let Some(c) =
+                build_virtual_mate(win, is_rc, (diag, l, r), sc, RealignTier::Tier0HammingVcf)
+            {
                 update_best_mate(&mut best, c);
             }
         }
     }
 
     if in_bounds {
-        try_full_virtual_gapped(
-            win,
-            read,
-            (diag, is_rc, total_errs, non_lq == m),
-            (&alt_words, cfg),
-            &mut best,
-        );
+        let info = (diag, is_rc, total_errs, non_lq == m);
+        try_full_virtual_gapped(win, read, info, (&alt_words, cfg), &mut best);
     }
     best
 }
@@ -322,13 +313,10 @@ fn try_full_virtual_gapped(
     if all_hq && total_errs <= usize::from(cfg.max_edits) {
         let ed = u8::try_from(total_errs).unwrap_or(u8::MAX);
         let alts = u8::try_from(count_range_ones(alt_words, 0, m)).unwrap_or(0);
-        if let Some(c) = build_virtual_mate(
-            win,
-            is_rc,
-            (diag, 0, m),
-            (ed, ed, alts, 0),
-            RealignTier::Tier0HammingVcf,
-        ) {
+        let sc = (ed, ed, alts, 0);
+        if let Some(c) =
+            build_virtual_mate(win, is_rc, (diag, 0, m), sc, RealignTier::Tier0HammingVcf)
+        {
             update_best_mate(best, c);
         }
     }
@@ -345,14 +333,9 @@ fn try_full_virtual_gapped(
         stagger_offset: stagger,
     };
     let res = verify_single_query(&win.template, &q, cfg.max_subs_tier0, band);
+    let sc = (res.edit_distance, res.edit_distance, res.vcf_alt_matches, 0);
     if res.edit_distance <= band
-        && let Some(c) = build_virtual_mate(
-            win,
-            is_rc,
-            (diag, 0, m),
-            (res.edit_distance, res.edit_distance, res.vcf_alt_matches, 0),
-            res.tier,
-        )
+        && let Some(c) = build_virtual_mate(win, is_rc, (diag, 0, m), sc, res.tier)
     {
         update_best_mate(best, c);
     }
@@ -387,6 +370,8 @@ fn build_virtual_mate(
         soft_clipped: scores.3,
         r_start: u8::try_from(l).unwrap_or(0),
         r_end: u8::try_from(r).unwrap_or(0),
+        indel_r_pos: 0,
+        indel_delta: 0,
         tier,
         span_cnt,
         spans,
@@ -442,20 +427,15 @@ pub(crate) fn verify_genomic_candidate(
     let mut probed_no_indel = false;
     if cand.diag2 != cand.diag1 {
         try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, true), core, &mut best);
-    } else if best.as_ref().is_none_or(|b| b.soft_clipped > 14) {
+    } else if core.0 >= 11 || m.saturating_sub(core.1) >= 10 {
         if let Some(alt) = discover_local_indel_diag(chr, read, diag, core) {
             try_bridged_indel_softclip(&ctx, alt, core, &mut best);
         } else {
             probed_no_indel = true;
         }
     }
-    try_full_genomic_gapped(
-        index,
-        &ctx,
-        (total_errs, in_bounds, probed_no_indel),
-        core,
-        &mut best,
-    );
+    let info = (total_errs, in_bounds, probed_no_indel);
+    try_full_genomic_gapped(index, &ctx, info, core, &mut best);
     best
 }
 
@@ -476,27 +456,24 @@ fn try_full_genomic_gapped(
     best: &mut Option<MateAlignment>,
 ) {
     let (total_errs, in_bounds, probed_no_indel) = info;
-    let m = usize::from(ctx.read.len);
-    let len_u16 = u16::from(ctx.read.len);
+    let (m, len_u16) = (usize::from(ctx.read.len), u16::from(ctx.read.len));
     if in_bounds
+        && best.as_ref().is_none_or(|b| b.indel_delta == 0)
         && total_errs <= usize::from(ctx.cfg.max_edits_for_len(ctx.read.len))
         && let Ok(g_pos) = u32::try_from(ctx.diag)
     {
         let ed = u8::try_from(total_errs).unwrap_or(u8::MAX);
         let alts = u8::try_from(count_range_ones(&ctx.alt_words, 0, m)).unwrap_or(0);
+        let meta = (ctx.chrom_id, ctx.is_rc, RealignTier::Tier0HammingVcf);
+        let span = AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16);
         update_best_mate(
             best,
-            MateAlignment::single_span(
-                (ctx.chrom_id, ctx.is_rc, RealignTier::Tier0HammingVcf),
-                (ed, ed, alts, 0),
-                (0, ctx.read.len),
-                AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16),
-            ),
+            MateAlignment::single_span(meta, (ed, ed, alts, 0), (0, ctx.read.len), span),
         );
     }
     if best
         .as_ref()
-        .is_some_and(|b| b.edit_distance <= 1 || b.junc_cnt > 0)
+        .is_some_and(|b| b.edit_distance <= 1 || b.junc_cnt > 0 || b.indel_delta != 0)
         || ctx.diag < -16
     {
         return;
@@ -510,8 +487,8 @@ fn try_full_genomic_gapped(
     let diag_u32 = u32::try_from(ctx.diag.max(0)).unwrap_or(0);
     let tpl_g_start = diag_u32.saturating_sub(16);
     let stagger = u16::try_from(diag_u32 - tpl_g_start).unwrap_or(0);
-    let Some((tpl, actual_start)) =
-        index.make_genomic_template(ctx.chrom_id, tpl_g_start, (m + 48).min(MAX_TEMPLATE_LEN))
+    let tpl_len = (m + 48).min(MAX_TEMPLATE_LEN);
+    let Some((tpl, actual_start)) = index.make_genomic_template(ctx.chrom_id, tpl_g_start, tpl_len)
     else {
         return;
     };
@@ -522,15 +499,15 @@ fn try_full_genomic_gapped(
     let res = verify_single_query(&tpl, &q, ctx.cfg.max_subs_tier0, band);
     if res.edit_distance <= band {
         let g_pos = actual_start + u32::from(stagger);
-        update_best_mate(
-            best,
-            MateAlignment::single_span(
-                (ctx.chrom_id, ctx.is_rc, res.tier),
-                (res.edit_distance, res.edit_distance, res.vcf_alt_matches, 0),
-                (0, ctx.read.len),
-                AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16),
-            ),
+        let sc = (res.edit_distance, res.edit_distance, res.vcf_alt_matches, 0);
+        let span = AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16);
+        let cand = MateAlignment::single_span(
+            (ctx.chrom_id, ctx.is_rc, res.tier),
+            sc,
+            (0, ctx.read.len),
+            span,
         );
+        update_best_mate(best, cand);
     }
 }
 

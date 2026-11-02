@@ -36,17 +36,19 @@ pub(crate) fn discover_local_indel_diag(
     if r1.saturating_sub(l1) < 18 {
         return None;
     }
-    for off in [4usize, 16] {
-        let rp = r1 + off;
-        if rp + 12 <= m
-            && let Some(d2) = probe_shifted_10mer(chr, read, diag1, rp, (-12, 32))
-            && let Ok(rp_u16) = u16::try_from(rp)
-        {
-            return Some((d2, rp_u16, true));
+    if !is_adapter_3p_at(read, r1) {
+        for off in [4usize, 16] {
+            let rp = r1 + off;
+            if rp + 12 <= m
+                && let Some(d2) = probe_shifted_10mer(chr, read, diag1, rp, (-12, 32))
+                && let Ok(rp_u16) = u16::try_from(rp)
+            {
+                return Some((d2, rp_u16, true));
+            }
         }
     }
-    for off in [14usize, 26] {
-        if l1 >= off + 2 {
+    for off in [14usize, 26, 11] {
+        if l1 >= off {
             let rp = l1 - off;
             if let Some(d0) = probe_shifted_10mer(chr, read, diag1, rp, (-32, 12))
                 && let Ok(rp_u16) = u16::try_from(rp)
@@ -93,18 +95,16 @@ pub(crate) fn try_bridged_indel_softclip(
     let m = usize::from(ctx.read.len);
     let (err_b, alt_b) = compute_genomic_diff_words(ctx.chr, ctx.read, alt.0);
     let core2 = find_xdrop_core(&err_b, &ctx.read.hq_mask, m, usize::from(alt.1));
+    let side_a = (ctx.diag, core1, &ctx.err_words, &ctx.alt_words);
+    let side_b = (alt.0, core2, &err_b, &alt_b);
     let ((d_l, (l1, r1), ew_l, aw_l), (d_r, (l2, r2), ew_r, aw_r)) = if alt.2 {
-        (
-            (ctx.diag, core1, &ctx.err_words, &ctx.alt_words),
-            (alt.0, core2, &err_b, &alt_b),
-        )
+        (side_a, side_b)
     } else {
-        (
-            (alt.0, core2, &err_b, &alt_b),
-            (ctx.diag, core1, &ctx.err_words, &ctx.alt_words),
-        )
+        (side_b, side_a)
     };
-    if r1 <= l1 + 6 || r2 <= l2 + 6 || r2 <= r1 + 6 || l2 > r1 + 24 {
+    let delta = d_r - d_l;
+    let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+    if r1 <= l1 + 6 || r2 <= l2 + 6 || r2 <= r1 + 6 || l2 > r1 + 24 || r2 <= l1 + ins + 12 {
         return;
     }
     let (aligned_len, non_lq) = (r2 - l1, count_range_ones(&ctx.read.hq_mask, 0, m));
@@ -112,41 +112,60 @@ pub(crate) fn try_bridged_indel_softclip(
         return;
     }
     let g_start = d_l + i64::try_from(l1).unwrap_or(0);
-    let g_stop = d_r + i64::try_from(r2).unwrap_or(0);
+    let g_stop =
+        (g_start - i64::try_from(l1).unwrap_or(0) + delta) + i64::try_from(r2).unwrap_or(0);
     if g_start < 0
         || g_stop <= g_start
         || g_stop > i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0)
     {
         return;
     }
-    let split = usize::midpoint(l2.min(r1), l2.max(r1)).clamp(l1 + 6, r2 - 6);
-    let ed_sum = count_range_ones(ew_l, l1, split) + count_range_ones(ew_r, split, r2);
-    let indel_bp = usize::try_from((d_r - d_l).unsigned_abs()).unwrap_or(16);
+    let (split, ed_sum) = best_indel_split((ew_l, ew_r), (l1, r1, l2, r2), ins);
+    let indel_bp = usize::try_from(delta.unsigned_abs()).unwrap_or(16);
     let core_ed = u8::try_from(ed_sum + 1 + (indel_bp >> 1)).unwrap_or(u8::MAX);
     let (score, clip) = score_with_softclip(ctx.read, l1, r2, core_ed);
     if score <= ctx.cfg.max_edits_for_len(ctx.read.len) && ed_sum * 8 <= aligned_len {
-        let alt_cnt =
-            u8::try_from(count_range_ones(aw_l, l1, split) + count_range_ones(aw_r, split, r2))
-                .unwrap_or(0);
-        let (Ok(start_u32), Ok(stop_u32), Ok(l_u8), Ok(r_u8)) = (
+        let alts = count_range_ones(aw_l, l1, split) + count_range_ones(aw_r, split + ins, r2);
+        let alt_cnt = u8::try_from(alts).unwrap_or(0);
+        let (Ok(start_u32), Ok(stop_u32), Ok(l_u8), Ok(r_u8), Ok(b_u8), Ok(del_i8)) = (
             u32::try_from(g_start),
             u32::try_from(g_stop),
             u8::try_from(l1),
             u8::try_from(r2),
+            u8::try_from(split),
+            i8::try_from(delta),
         ) else {
             return;
         };
-        let matched = u16::try_from(aligned_len).unwrap_or(0);
-        update_best_mate(
-            best,
-            MateAlignment::single_span(
-                (ctx.chrom_id, ctx.is_rc, RealignTier::Tier1BHorizontalMyers),
-                (score, core_ed, alt_cnt, clip),
-                (l_u8, r_u8),
-                AlignedSpan::new(start_u32, stop_u32, matched),
-            ),
-        );
+        let span = AlignedSpan::new(start_u32, stop_u32, u16::try_from(aligned_len).unwrap_or(0));
+        let meta = (ctx.chrom_id, ctx.is_rc, RealignTier::Tier1BHorizontalMyers);
+        let mut cand =
+            MateAlignment::single_span(meta, (score, core_ed, alt_cnt, clip), (l_u8, r_u8), span);
+        (cand.indel_r_pos, cand.indel_delta) = (b_u8, del_i8);
+        update_best_mate(best, cand);
     }
+}
+
+fn best_indel_split(
+    ew: (&[u64; 3], &[u64; 3]),
+    bounds: (usize, usize, usize, usize),
+    ins: usize,
+) -> (usize, usize) {
+    let (ew_l, ew_r) = ew;
+    let (l1, r1, l2, r2) = bounds;
+    let b_lo = (l1 + 6)
+        .max(l2.min(r1).saturating_sub(4))
+        .min(r2.saturating_sub(ins + 6));
+    let b_hi = r2.saturating_sub(ins + 6).min(l2.max(r1) + 4);
+    let mut split = b_lo;
+    let mut best_ed = count_range_ones(ew_l, l1, split) + count_range_ones(ew_r, split + ins, r2);
+    for b in (b_lo + 1)..=b_hi {
+        let ed = count_range_ones(ew_l, l1, b) + count_range_ones(ew_r, b + ins, r2);
+        if ed < best_ed {
+            (split, best_ed) = (b, ed);
+        }
+    }
+    (split, best_ed)
 }
 
 pub(crate) fn rescue_mate_near_anchor(
@@ -398,6 +417,8 @@ fn build_two_exon_mate(
         soft_clipped: scores.3,
         r_start: r_range.0 as u8,
         r_end: r_range.1 as u8,
+        indel_r_pos: 0,
+        indel_delta: 0,
         tier,
         span_cnt: 2,
         spans,
@@ -449,20 +470,26 @@ pub(crate) fn scan_bitplane_pattern(
     found
 }
 
-pub(crate) fn is_informative_10mer(read: &PackedRead2Bit, start: usize) -> bool {
-    if start + 10 > usize::from(read.len)
-        || PackedRead2Bit::slice_plane(&read.hq_mask, start, 10) != 0x3FF
+pub(crate) fn is_informative_kmer(read: &PackedRead2Bit, start: usize, k: usize) -> bool {
+    let mask = (1u64 << k) - 1;
+    if start + k > usize::from(read.len)
+        || PackedRead2Bit::slice_plane(&read.hq_mask, start, k) != mask
     {
         return false;
     }
-    let lo = PackedRead2Bit::slice_plane(&read.seq_lo, start, 10);
-    let hi = PackedRead2Bit::slice_plane(&read.seq_hi, start, 10);
-    let mut counts = [0u8; 4];
-    for i in 0..10 {
+    let lo = PackedRead2Bit::slice_plane(&read.seq_lo, start, k);
+    let hi = PackedRead2Bit::slice_plane(&read.seq_hi, start, k);
+    let mut counts = [0usize; 4];
+    for i in 0..k {
         let idx = usize::try_from((((hi >> i) & 1) << 1) | ((lo >> i) & 1)).unwrap_or(0);
         counts[idx] += 1;
     }
-    counts.into_iter().all(|c| c <= 7)
+    counts.into_iter().all(|c| c * 4 <= k * 3)
+}
+
+#[inline]
+pub(crate) fn is_informative_10mer(read: &PackedRead2Bit, start: usize) -> bool {
+    is_informative_kmer(read, start, 10)
 }
 
 #[inline]
@@ -582,4 +609,59 @@ pub(crate) fn classify_dual_allele_motif(
 ) -> Option<SpliceStrand> {
     let d_st = classify_donor_dinuc(chr, donor)?;
     (Some(d_st) == classify_acceptor_dinuc(chr, acceptor)).then_some(d_st)
+}
+
+#[inline]
+pub(crate) fn is_strict_canonical_gt_ag(
+    chr: &IndexedChrom,
+    d: usize,
+    a: usize,
+    st: SpliceStrand,
+) -> bool {
+    if st == SpliceStrand::Forward {
+        matches_chr_at(chr, d + 1, b'T')
+    } else {
+        matches_chr_at(chr, a - 2, b'A')
+    }
+}
+
+pub(crate) fn build_acceptor_overhang_pattern(
+    read: &PackedRead2Bit,
+    start: usize,
+    k: usize,
+    strand: SpliceStrand,
+) -> BitPattern {
+    let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
+    if strand == SpliceStrand::Forward {
+        hi[1] = u64::MAX;
+    } else {
+        lo[1] = u64::MAX;
+    }
+    for i in 0..k {
+        let rp = start + i;
+        lo[i + 2] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
+        hi[i + 2] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
+    }
+    BitPattern { lo, hi, len: k + 2 }
+}
+
+pub(crate) fn build_donor_overhang_pattern(
+    read: &PackedRead2Bit,
+    start: usize,
+    k: usize,
+    strand: SpliceStrand,
+) -> BitPattern {
+    let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
+    for i in 0..k {
+        let rp = start + i;
+        lo[i] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
+        hi[i] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
+    }
+    if strand == SpliceStrand::Forward {
+        hi[k] = u64::MAX;
+    } else {
+        lo[k] = u64::MAX;
+    }
+    (lo[k + 1], hi[k + 1]) = (u64::MAX, u64::MAX);
+    BitPattern { lo, hi, len: k + 2 }
 }

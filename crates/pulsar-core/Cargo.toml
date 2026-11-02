@@ -10,6 +10,7 @@ publish.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
 rand.workspace = true

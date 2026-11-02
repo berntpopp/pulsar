@@ -20,7 +20,7 @@ const MAX_VIRTUAL_WINDOWS: u32 = (0xF000_0000 - VIRTUAL_COORD_BASE) >> 9;
 const GENOMIC_SLAB_STRIDE: usize = 65_536;
 const VWIN_CHUNK_LEN: usize = 192;
 const VWIN_CHUNK_STRIDE: usize = VWIN_CHUNK_LEN - SYNCMER_K;
-const VWIN_STEP: usize = 128; // 320 - 128 = 192 bp overlap >= MAX_PACKED_READ_LEN
+const VWIN_HALF: usize = MAX_TEMPLATE_LEN >> 1; // 160-bp canonical flank per junction side
 
 /// Input reference chromosome for [`VariantSplicedIndex::build`].
 #[derive(Debug, Clone)]
@@ -354,45 +354,64 @@ fn append_tx_spliced_windows(
     seen: &mut FxHashSet<(u8, SpliceStrand, Vec<TemplateExonSeg>)>,
     out: &mut Vec<VirtualTranscriptWindow>,
 ) {
-    let mut mrna_ref: Vec<u8> = Vec::new();
-    let mut mrna_alt: Vec<u8> = Vec::new();
-    let mut segs: Vec<(usize, u32, usize)> = Vec::new();
-
-    for &(s, e) in &tx.exons {
-        let su = s as usize;
-        let eu = (e as usize).min(chr.ref_seq.len());
-        if eu <= su {
-            continue;
-        }
-        let off = mrna_ref.len();
-        mrna_ref.extend_from_slice(&chr.ref_seq[su..eu]);
-        mrna_alt.extend_from_slice(&chr.alt_seq[su..eu]);
-        segs.push((off, s, eu - su));
+    let chr_len = chr.ref_seq.len();
+    let mut raw: Vec<(usize, usize)> = tx
+        .exons
+        .iter()
+        .filter_map(|&(s, e)| {
+            let su = s as usize;
+            let eu = (e as usize).min(chr_len);
+            (eu > su).then_some((su, eu))
+        })
+        .collect();
+    if raw.len() < 2 {
+        return;
     }
-    if segs.len() < 2 || mrna_ref.len() < SYNCMER_K {
+    raw[0].0 = raw[0].0.min(raw[0].1.saturating_sub(VWIN_HALF));
+    if let Some(last) = raw.last_mut() {
+        last.1 = last.1.max((last.0 + VWIN_HALF).min(chr_len));
+    }
+
+    let mut segs: Vec<(usize, u32, usize)> = Vec::with_capacity(raw.len());
+    let mut mrna_len = 0usize;
+    for (su, eu) in raw {
+        let len = eu - su;
+        segs.push((mrna_len, u32::try_from(su).unwrap_or(0), len));
+        mrna_len += len;
+    }
+    if mrna_len < SYNCMER_K {
         return;
     }
 
-    let mut w_start = 0usize;
-    while w_start < mrna_ref.len() {
-        let w_end = (w_start + MAX_TEMPLATE_LEN).min(mrna_ref.len());
+    for &(j_off, _, _) in &segs[1..] {
+        let w_start = j_off.saturating_sub(VWIN_HALF);
+        let w_end = (j_off + VWIN_HALF).min(mrna_len);
         let win_segs = slice_window_segments(&segs, w_start, w_end);
         if win_segs.len() >= 2 && seen.insert((tx.chrom_id, tx.strand, win_segs.clone())) {
             out.push(VirtualTranscriptWindow {
                 chrom_id: tx.chrom_id,
                 strand: tx.strand,
-                template: SplicedLocusTemplate::from_ref_alt_ascii(
-                    &mrna_ref[w_start..w_end],
-                    &mrna_alt[w_start..w_end],
-                ),
+                template: build_segments_template(chr, &win_segs),
                 segments: win_segs,
             });
         }
-        if w_end == mrna_ref.len() {
-            break;
-        }
-        w_start += VWIN_STEP;
     }
+}
+
+fn build_segments_template(chr: &IndexedChrom, segs: &[TemplateExonSeg]) -> SplicedLocusTemplate {
+    let mut mrna_ref = [0u8; MAX_TEMPLATE_LEN];
+    let mut mrna_alt = [0u8; MAX_TEMPLATE_LEN];
+    let mut cur = 0usize;
+    for seg in segs {
+        let su = seg.genomic_start as usize;
+        let len = usize::from(seg.len).min(MAX_TEMPLATE_LEN.saturating_sub(cur));
+        let eu = (su + len).min(chr.ref_seq.len());
+        let copy_len = eu.saturating_sub(su);
+        mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
+        mrna_alt[cur..cur + copy_len].copy_from_slice(&chr.alt_seq[su..eu]);
+        cur += copy_len;
+    }
+    SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
 }
 
 fn slice_window_segments(
@@ -537,11 +556,16 @@ fn decode_template_chunk(
 }
 
 fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
+    if segs.len() < 2 {
+        return false;
+    }
     let end = pos + k;
-    segs.windows(2).any(|pair| {
-        let boundary = usize::from(pair[1].tpl_offset);
-        pos < boundary && end > boundary
-    })
+    let center = if segs.iter().any(|s| usize::from(s.tpl_offset) == VWIN_HALF) {
+        VWIN_HALF
+    } else {
+        usize::from(segs[1].tpl_offset)
+    };
+    end + 48 >= center && pos <= center + 48
 }
 
 #[inline]

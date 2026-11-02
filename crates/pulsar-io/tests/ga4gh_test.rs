@@ -1,10 +1,16 @@
 use std::path::Path;
 
-use pulsar_core::splicing::{AlignedSpan, HaplotypeTag, SpliceStrand};
+use pulsar_core::aligner::{IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
+use pulsar_core::realign::RealignTier;
+use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::splicing::{
+    AlignedSpan, CandidateJunction, Fraser2CohortOutlier, HaplotypeTag, SpliceStrand,
+};
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::ga4gh::{
-    SamRecordSpec, VrsSequenceLocation, format_sam_header, format_sam_record, ga4gh_sha512t24u,
-    ga4gh_sq_curie, normalize_vcf_allele,
+    SamRecordSpec, VrsSequenceLocation, append_paired_sam_records, build_genefoundry_records,
+    format_fraser2_tsv, format_sam_header, format_sam_record, ga4gh_sha512t24u, ga4gh_sq_curie,
+    normalize_vcf_allele,
 };
 
 #[test]
@@ -251,5 +257,143 @@ fn test_format_sam_record_single_span_unphased() {
     assert_eq!(
         record,
         "read_single\t0\tchrX\t51\t50\t100M\t*\t0\t0\tA\tI\tNM:i:0"
+    );
+}
+
+fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> MateAlignment {
+    let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
+    spans[0] = AlignedSpan::new(g_s, g_e, 10);
+    MateAlignment {
+        chrom_id: 0,
+        is_rc,
+        edit_distance: delta.unsigned_abs(),
+        core_edits: delta.unsigned_abs(),
+        alt_matches: 0,
+        soft_clipped: 0,
+        r_start: 0,
+        r_end: 10,
+        indel_r_pos: r_pos,
+        indel_delta: delta,
+        tier: RealignTier::Tier1AMicroWfa,
+        span_cnt: 1,
+        spans,
+        junc_cnt: 0,
+        junctions: [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS],
+    }
+}
+
+#[test]
+fn test_append_paired_sam_records_emits_indel_i_and_d_cigars() {
+    let r1 = PackedRead2Bit::from_ascii(b"ACGTACGTAC", b"IIIIIIIIII");
+    let r2 = PackedRead2Bit::from_ascii(b"TGCATGCATG", b"IIIIIIIIII");
+    let m1 = make_indel_mate(false, 100, 108, 4, -2);
+    let m2 = make_indel_mate(true, 200, 216, 5, 6);
+    let mut out = String::new();
+    append_paired_sam_records(
+        &mut out,
+        "frag_indel",
+        (&r1, &r2),
+        (Some(&m1), Some(&m2)),
+        &["chr1"],
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let f1: Vec<&str> = lines[0].split('\t').collect();
+    let f2: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(
+        f1[5], "4M2I4M",
+        "2-bp insertion must emit 4M2I4M (4+2+4 == 10)"
+    );
+    assert_eq!(
+        f2[5], "5M6D5M",
+        "6-bp deletion must emit 5M6D5M (5+5 == 10)"
+    );
+}
+
+fn sample_fraser_outlier() -> Fraser2CohortOutlier {
+    use pulsar_core::splicing::{Fraser2JaccardRow, PackedJunctionKey};
+    Fraser2CohortOutlier {
+        sample_idx: 0,
+        row: Fraser2JaccardRow {
+            key: PackedJunctionKey::new(0, 4, 12, SpliceStrand::Forward)
+                .unwrap_or(PackedJunctionKey(0)),
+            split_count: 40,
+            h1_alt_count: 20,
+            h2_ref_count: 20,
+            donor_split_sum: 40,
+            acceptor_split_sum: 40,
+            unsplit_donor: 2,
+            unsplit_acceptor: 3,
+            jaccard: 40.0 / 45.0,
+        },
+        total_denom: 45,
+        cohort_mean_jaccard: 0.05,
+        delta_jaccard: (40.0 / 45.0) - 0.05,
+        z_score: 12.5,
+        p_value: 1.0e-18,
+        padj_fdr: 2.0e-18,
+    }
+}
+
+#[test]
+fn test_build_genefoundry_records_and_format_fraser2_tsv() {
+    let contigs = vec![FastaContig {
+        name: String::from("chr3"),
+        seq: b"ACGTACGTACGTACGT".to_vec(),
+    }];
+    let outliers = vec![sample_fraser_outlier()];
+    let snps = vec![IndexSnp {
+        chrom_id: 0,
+        pos_0b: 6,
+        alt_base: b'A',
+    }];
+    let records = build_genefoundry_records("UDN_P1", &contigs, &outliers, &snps, Some("TIMMDC1"));
+    assert_eq!(records.len(), 1);
+    let rec = &records[0];
+    let var = rec
+        .nearest_variant
+        .as_ref()
+        .expect("nearest variant present");
+    assert_eq!(
+        (
+            var.vcf_id_chr.as_str(),
+            var.vcf_id_bare.as_str(),
+            var.distance_bp
+        ),
+        ("chr3-7-G-A", "3-7-G-A", 2)
+    );
+    assert_eq!(
+        var.vrs_location.sequence_id,
+        ga4gh_sq_curie(&contigs[0].seq)
+    );
+    assert_eq!((var.vrs_location.start, var.vrs_location.end), (6, 7));
+    let mcp = &rec.genefoundry_mcp_calls;
+    assert_eq!(
+        mcp.spliceai_predict_splicing.as_ref().map(|c| c.distance),
+        Some(50)
+    );
+    assert_eq!(
+        mcp.autopvs1_get_variant_pvs1_data
+            .as_ref()
+            .map(|c| c.genome_version.as_str()),
+        Some("hg38")
+    );
+    assert_eq!(
+        mcp.gnomad_get_variant_frequencies
+            .as_ref()
+            .map(|c| c.variant_id.as_str()),
+        Some("3-7-G-A")
+    );
+    assert_eq!(
+        mcp.gtex_get_median_expression_levels
+            .as_ref()
+            .map(|c| c.gencode_id.as_str()),
+        Some("TIMMDC1")
+    );
+    let tsv = format_fraser2_tsv(&records);
+    assert!(tsv.starts_with("sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\t"));
+    assert!(
+        tsv.contains("UDN_P1\tchr3\t4\t12\t+\t40\t5\t45\t")
+            && tsv.contains("\tchr3-7-G-A\tga4gh:SQ.")
     );
 }

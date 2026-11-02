@@ -5,16 +5,30 @@
 //! paired-end mates by `(qname, chrom_id)` into [`FragmentObservation`]s.
 
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
+use pulsar_core::aligner::MateAlignment;
+use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{
     AlignedSpan, CandidateJunction, FragmentObservation, HaplotypeTag, SpliceStrand,
 };
 use rustc_hash::FxHashMap;
 
 use crate::error::IoError;
+use crate::fasta::FastaContig;
+use crate::fastq::FastqPair;
+use crate::ga4gh::format_sam_header;
+
+/// Mandatory 28-byte RFC 1952 `BGZF` end-of-file marker required by `samtools`.
+pub const BGZF_EOF: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// Summary of primary alignments and deduplicated paired-end fragments parsed from a BAM.
 #[derive(Debug, Default)]
@@ -286,4 +300,383 @@ fn read_u32_le(rdr: &mut impl Read, path: &Path) -> Result<u32, IoError> {
     let mut b = [0u8; 4];
     read_exact_io(rdr, &mut b, path)?;
     Ok(u32::from_le_bytes(b))
+}
+
+/// Compress an uncompressed `<= 65,280`-byte slice into a single RFC 1952 `BGZF` block via `zlib-rs`.
+pub fn compress_bgzf_block(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
+    let mut blk = Vec::with_capacity((uncompressed.len() >> 1) + 64);
+    blk.extend_from_slice(&[
+        0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0x00, 0xff, 0x06, 0x00, b'B', b'C', 0x02, 0x00, 0, 0,
+    ]);
+    let mut enc = DeflateEncoder::new(&mut blk, Compression::fast());
+    enc.write_all(uncompressed)?;
+    enc.finish()?;
+    let mut crc = Crc::new();
+    crc.update(uncompressed);
+    blk.extend_from_slice(&crc.sum().to_le_bytes());
+    #[expect(clippy::cast_possible_truncation, reason = "BGZF block <= 65280 B")]
+    blk.extend_from_slice(&(uncompressed.len() as u32).to_le_bytes());
+    #[expect(clippy::cast_possible_truncation, reason = "total BGZF block <= 65536")]
+    let bsize = (blk.len() - 1) as u16;
+    blk[16..18].copy_from_slice(&bsize.to_le_bytes());
+    Ok(blk)
+}
+
+/// Write paired-end alignments directly to a multi-threaded `zlib-rs` `BGZF` `.bam` file.
+pub fn write_paired_bam_file(
+    path: &Path,
+    contigs: &[FastaContig],
+    pairs: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+) -> Result<(), IoError> {
+    let file = File::create(path).map_err(|s| map_file_err(path, s))?;
+    let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    let hdr_raw = encode_bam_header_bytes(contigs);
+    for slice in hdr_raw.chunks(60_000) {
+        let gz = compress_bgzf_block(slice).map_err(|s| map_file_err(path, s))?;
+        wtr.write_all(&gz).map_err(|s| map_file_err(path, s))?;
+    }
+    let indices: Vec<usize> = (0..pairs.len().min(mates.len())).collect();
+    let chunks: io::Result<Vec<Vec<u8>>> = indices
+        .par_chunks(256)
+        .map(|idx_chunk| encode_and_compress_pair_chunk(idx_chunk, pairs, mates))
+        .collect();
+    for compressed in chunks.map_err(|s| map_file_err(path, s))? {
+        wtr.write_all(&compressed)
+            .map_err(|s| map_file_err(path, s))?;
+    }
+    wtr.write_all(&BGZF_EOF)
+        .map_err(|s| map_file_err(path, s))?;
+    wtr.flush().map_err(|s| map_file_err(path, s))
+}
+
+fn map_file_err(path: &Path, source: io::Error) -> IoError {
+    IoError::File {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn encode_bam_header_bytes(contigs: &[FastaContig]) -> Vec<u8> {
+    let text = format_sam_header(contigs, env!("CARGO_PKG_VERSION"));
+    let mut out = Vec::with_capacity(text.len() + contigs.len() * 24 + 16);
+    out.extend_from_slice(b"BAM\x01");
+    let l_text = u32::try_from(text.len()).unwrap_or(0);
+    out.extend_from_slice(&l_text.to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    let n_ref = u32::try_from(contigs.len()).unwrap_or(0);
+    out.extend_from_slice(&n_ref.to_le_bytes());
+    for c in contigs {
+        let l_name = u32::try_from(c.name.len() + 1).unwrap_or(1);
+        let l_ref = u32::try_from(c.seq.len()).unwrap_or(0);
+        out.extend_from_slice(&l_name.to_le_bytes());
+        out.extend_from_slice(c.name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&l_ref.to_le_bytes());
+    }
+    out
+}
+
+fn encode_and_compress_pair_chunk(
+    idx_chunk: &[usize],
+    pairs: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(48 * 1024);
+    let mut out = Vec::with_capacity(24 * 1024);
+    for &i in idx_chunk {
+        let p = &pairs[i];
+        let (m1, m2) = &mates[i];
+        append_bam_mate_record(&mut raw, (&p.id, true), &p.r1, (m1.as_ref(), m2.as_ref()));
+        append_bam_mate_record(&mut raw, (&p.id, false), &p.r2, (m2.as_ref(), m1.as_ref()));
+        if raw.len() >= 56 * 1024 {
+            out.extend_from_slice(&compress_bgzf_block(&raw)?);
+            raw.clear();
+        }
+    }
+    if !raw.is_empty() {
+        out.extend_from_slice(&compress_bgzf_block(&raw)?);
+    }
+    Ok(out)
+}
+
+struct BamCoreFields {
+    flag: u16,
+    ref_id: i32,
+    pos: i32,
+    mapq: u8,
+    bin: u16,
+    next_ref: i32,
+    next_pos: i32,
+    tlen: i32,
+    cigar: Vec<u32>,
+}
+
+fn append_bam_mate_record(
+    buf: &mut Vec<u8>,
+    meta: (&str, bool),
+    read: &PackedRead2Bit,
+    pair: (Option<&MateAlignment>, Option<&MateAlignment>),
+) {
+    let (qname, is_first) = meta;
+    let (this_mate, other_mate) = pair;
+    let q_bytes = &qname.as_bytes()[..qname.len().min(254)];
+    #[expect(clippy::cast_possible_truncation, reason = "q_bytes.len() <= 254")]
+    let l_read_name = (q_bytes.len() + 1) as u8;
+    let l_seq = u32::from(read.len);
+    let c = compute_bam_core_fields(this_mate, other_mate, is_first, l_seq);
+    let oriented = if this_mate.is_some_and(|m| m.is_rc) {
+        read.revcomp()
+    } else {
+        *read
+    };
+    let mut aux = Vec::with_capacity(16);
+    if let Some(m) = this_mate {
+        append_bam_aux_tags(&mut aux, m);
+    }
+    let seq_bytes_len = (usize::from(read.len) + 1) >> 1;
+    let block_size = 32
+        + usize::from(l_read_name)
+        + c.cigar.len() * 4
+        + seq_bytes_len
+        + usize::from(read.len)
+        + aux.len();
+    #[expect(clippy::cast_possible_truncation, reason = "record < 64 KiB")]
+    buf.extend_from_slice(&(block_size as u32).to_le_bytes());
+    buf.extend_from_slice(&c.ref_id.to_le_bytes());
+    buf.extend_from_slice(&c.pos.to_le_bytes());
+    buf.push(l_read_name);
+    buf.push(c.mapq);
+    buf.extend_from_slice(&c.bin.to_le_bytes());
+    #[expect(clippy::cast_possible_truncation, reason = "cigar ops <= 16")]
+    buf.extend_from_slice(&(c.cigar.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&c.flag.to_le_bytes());
+    buf.extend_from_slice(&l_seq.to_le_bytes());
+    buf.extend_from_slice(&c.next_ref.to_le_bytes());
+    buf.extend_from_slice(&c.next_pos.to_le_bytes());
+    buf.extend_from_slice(&c.tlen.to_le_bytes());
+    buf.extend_from_slice(q_bytes);
+    buf.push(0);
+    for op in c.cigar {
+        buf.extend_from_slice(&op.to_le_bytes());
+    }
+    append_packed_bam_seq_and_qual(buf, &oriented);
+    buf.extend_from_slice(&aux);
+}
+
+fn compute_bam_core_fields(
+    this_mate: Option<&MateAlignment>,
+    other_mate: Option<&MateAlignment>,
+    is_first: bool,
+    read_len: u32,
+) -> BamCoreFields {
+    let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
+    let (next_ref, next_pos) = if let Some(o) = other_mate {
+        if o.is_rc {
+            flag |= 0x0020;
+        }
+        (
+            i32::from(o.chrom_id),
+            i32::try_from(o.start_pos()).unwrap_or(0),
+        )
+    } else {
+        flag |= 0x0008;
+        (-1, -1)
+    };
+    let Some(m) = this_mate else {
+        flag |= 0x0004;
+        return BamCoreFields {
+            flag,
+            ref_id: -1,
+            pos: -1,
+            mapq: 0,
+            bin: 4680,
+            next_ref,
+            next_pos,
+            tlen: 0,
+            cigar: Vec::new(),
+        };
+    };
+    if m.is_rc {
+        flag |= 0x0010;
+    }
+    let tlen = compute_pair_tlen(m, other_mate, is_first, &mut flag);
+    BamCoreFields {
+        flag,
+        ref_id: i32::from(m.chrom_id),
+        pos: i32::try_from(m.start_pos()).unwrap_or(0),
+        mapq: 60,
+        bin: bam_reg2bin(m.start_pos(), m.end_pos().max(m.start_pos() + 1)),
+        next_ref,
+        next_pos,
+        tlen,
+        cigar: encode_mate_cigar_ops(m, read_len),
+    }
+}
+
+fn compute_pair_tlen(
+    m: &MateAlignment,
+    other_mate: Option<&MateAlignment>,
+    is_first: bool,
+    flag: &mut u16,
+) -> i32 {
+    let Some(o) = other_mate else {
+        return 0;
+    };
+    if m.chrom_id != o.chrom_id {
+        return 0;
+    }
+    if m.is_rc != o.is_rc {
+        *flag |= 0x0002;
+    }
+    let span = i32::try_from(
+        m.end_pos()
+            .max(o.end_pos())
+            .saturating_sub(m.start_pos().min(o.start_pos())),
+    )
+    .unwrap_or(0);
+    if m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first) {
+        span
+    } else {
+        -span
+    }
+}
+
+fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
+    let s5 = u32::from(m.r_start).min(read_len);
+    let r_end = u32::from(m.r_end).min(read_len);
+    if m.span_cnt == 1
+        && m.indel_delta != 0
+        && r_end > s5 + 2
+        && let Some(ops) = encode_single_span_indel_cigar(m, read_len, s5, r_end)
+    {
+        return ops;
+    }
+    let spans = m.spans_slice();
+    let q_sum: u32 = spans.iter().map(|s| s.end.saturating_sub(s.start)).sum();
+    if spans.is_empty() || q_sum == 0 || s5 + q_sum > read_len {
+        return vec![read_len << 4];
+    }
+    let s3 = read_len - (s5 + q_sum);
+    let mut ops = Vec::with_capacity(spans.len() * 2 + 2);
+    if s5 > 0 {
+        ops.push((s5 << 4) | 4);
+    }
+    for (i, sp) in spans.iter().enumerate() {
+        if i > 0 {
+            let gap = sp.start.saturating_sub(spans[i - 1].end);
+            if gap > 0 {
+                let code = if m.junc_cnt > 0 || gap > 4 { 3 } else { 2 };
+                ops.push((gap << 4) | code);
+            }
+        }
+        ops.push(sp.end.saturating_sub(sp.start) << 4);
+    }
+    if s3 > 0 {
+        ops.push((s3 << 4) | 4);
+    }
+    ops
+}
+
+fn encode_single_span_indel_cigar(
+    m: &MateAlignment,
+    read_len: u32,
+    s5: u32,
+    r_end: u32,
+) -> Option<Vec<u32>> {
+    let s3 = read_len.saturating_sub(r_end);
+    let split = u32::from(m.indel_r_pos).clamp(s5 + 1, r_end - 1);
+    let m1 = split - s5;
+    let indel_len = u32::from(m.indel_delta.unsigned_abs());
+    let (indel_op, m2) = if m.indel_delta > 0 {
+        (2u32, r_end - split)
+    } else {
+        let rem = r_end.checked_sub(split + indel_len)?;
+        (1u32, rem)
+    };
+    if m1 == 0 || m2 == 0 {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(5);
+    if s5 > 0 {
+        ops.push((s5 << 4) | 4);
+    }
+    ops.push(m1 << 4);
+    ops.push((indel_len << 4) | indel_op);
+    ops.push(m2 << 4);
+    if s3 > 0 {
+        ops.push((s3 << 4) | 4);
+    }
+    Some(ops)
+}
+
+fn append_packed_bam_seq_and_qual(buf: &mut Vec<u8>, read: &PackedRead2Bit) {
+    let len = usize::from(read.len);
+    let mut i = 0usize;
+    while i < len {
+        let hi_nib = bam_nt_code(read, i);
+        let lo_nib = if i + 1 < len {
+            bam_nt_code(read, i + 1)
+        } else {
+            0
+        };
+        buf.push((hi_nib << 4) | lo_nib);
+        i += 2;
+    }
+    for pos in 0..len {
+        let hq = ((read.hq_mask[pos >> 6] >> (pos & 63)) & 1) != 0;
+        buf.push(if hq { 37 } else { 10 });
+    }
+}
+
+#[inline]
+const fn bam_nt_code(read: &PackedRead2Bit, pos: usize) -> u8 {
+    let w = pos >> 6;
+    let b = pos & 63;
+    let lo = (read.seq_lo[w] >> b) & 1;
+    let hi = (read.seq_hi[w] >> b) & 1;
+    match (lo, hi) {
+        (0, 0) => 1,
+        (1, 0) => 2,
+        (0, 1) => 4,
+        _ => 8,
+    }
+}
+
+fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
+    aux.extend_from_slice(&[b'N', b'H', b'C', 1, b'N', b'M', b'C', m.edit_distance]);
+    if let Some(jn) = m.junctions_slice().first() {
+        match jn.strand {
+            SpliceStrand::Forward => aux.extend_from_slice(b"XSA+"),
+            SpliceStrand::Reverse => aux.extend_from_slice(b"XSA-"),
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
+        }
+    }
+    if m.alt_matches > 0 {
+        aux.extend_from_slice(&[b'H', b'P', b'C', 1]);
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "BAI bin index <= 37449 fits in u16"
+)]
+const fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
+    let end = end_excl.saturating_sub(1);
+    if (beg >> 14) == (end >> 14) {
+        return (4681 + (beg >> 14)) as u16;
+    }
+    if (beg >> 17) == (end >> 17) {
+        return (585 + (beg >> 17)) as u16;
+    }
+    if (beg >> 20) == (end >> 20) {
+        return (73 + (beg >> 20)) as u16;
+    }
+    if (beg >> 23) == (end >> 23) {
+        return (9 + (beg >> 23)) as u16;
+    }
+    if (beg >> 26) == (end >> 26) {
+        return (1 + (beg >> 26)) as u16;
+    }
+    0
 }
