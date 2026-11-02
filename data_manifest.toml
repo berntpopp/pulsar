@@ -258,3 +258,97 @@ size = 2441
 licence = "MIT (gagneurlab/FRASER)"
 doi = "10.1038/s41467-023-36585-w"
 citation = "Scheller et al. 2023 Nat Commun 14:1229 (FRASER 2.0 12-sample non-split splice-site count table)"
+
+# ==============================================================================
+# Tier E: SG-NEx Human Long-Read ONT Direct RNA & Direct cDNA (K562 & MCF7, chr22)
+# ==============================================================================
+
+[[files]]
+id = "nanoseq_chr22_gtf"
+path = "nanoseq/chr22_1-17500000.gtf"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/reference/chr22_1-17500000.gtf"
+sha256 = "91bfeec6a6d9bf67f5b7b5195506bd09d358f554e6904b105c373090a3b44acf"
+size = 512810
+licence = "MIT (nf-core/test-datasets) / CC BY 4.0 (Ensembl Havana GRCh38 chr22)"
+doi = "10.5281/zenodo.4159715"
+citation = "Singapore Nanopore Expression Consortium (SG-NEx); GRCh38 chr22 1-17.5Mbp GTF (nf-core/test-datasets nanoseq)"
+
+[[files]]
+id = "nanoseq_mcf7_drna_fq"
+path = "nanoseq/MCF7_directRNA_replicate4.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/fastq/demultiplexed/quantification/bambu/MCF7_directRNA_replicate4.fastq.gz"
+sha256 = "d9ffce8ae2780465c93bb1deaa8891022f1daf1d4e6403a3a199518d8a8e4632"
+size = 143755
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx MCF7 breast cancer ONT direct RNA replicate 4 long reads (chr22)"
+
+[[files]]
+id = "nanoseq_mcf7_drna_bam"
+path = "nanoseq/MCF7_directRNA_replicate4.bam"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/bam/MCF7_directRNA_replicate4.bam"
+sha256 = "2284a511ab30d8ef39b88dcb63f8962ae1a7320c7b8c19f653257831c5923ce3"
+size = 250250
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx MCF7 direct RNA replicate 4 minimap2 reference alignment BAM"
+
+[[files]]
+id = "nanoseq_mcf7_cdna_fq"
+path = "nanoseq/MCF7_directcDNA_replicate1.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/fastq/demultiplexed/quantification/bambu/MCF7_directcDNA_replicate1.fastq.gz"
+sha256 = "ddc4dc2ab240814ed85452a88c59dfc43bd53818cb04dbbc552a4d51f4a8a68c"
+size = 170665
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx MCF7 breast cancer ONT direct cDNA replicate 1 long reads (chr22)"
+
+[[files]]
+id = "nanoseq_mcf7_cdna_bam"
+path = "nanoseq/MCF7_directcDNA_replicate1.bam"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/bam/MCF7_directcDNA_replicate1.bam"
+sha256 = "b7b5dc737a375ce5202b62ab316184fc229d36d11a85b9af814d0051f23f709c"
+size = 275468
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx MCF7 direct cDNA replicate 1 minimap2 reference alignment BAM"
+
+[[files]]
+id = "nanoseq_k562_drna_fq"
+path = "nanoseq/K562_directRNA_replicate6.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/fastq/demultiplexed/quantification/bambu/K562_directRNA_replicate6.fastq.gz"
+sha256 = "da56dc24b43f44110155abcb801dc14b74b9eb7c74732b17c14e50a937f836db"
+size = 511945
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx K562 leukemia ONT direct RNA replicate 6 long reads (chr22)"
+
+[[files]]
+id = "nanoseq_k562_drna_bam"
+path = "nanoseq/K562_directRNA_replicate6.bam"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/bam/K562_directRNA_replicate6.bam"
+sha256 = "474f91866d34c90fdae8b8fb981e5818206706750901cc60cc7126d8f6beb7ee"
+size = 740704
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx K562 direct RNA replicate 6 minimap2 reference alignment BAM"
+
+[[files]]
+id = "nanoseq_k562_cdna_fq"
+path = "nanoseq/K562_directcDNA_replicate4.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/fastq/demultiplexed/quantification/bambu/K562_directcDNA_replicate4.fastq.gz"
+sha256 = "b4153359f119b67f33e0c4f9d4033c60f5e839b29b1ac4556f42974b8219af89"
+size = 1338018
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx K562 leukemia ONT direct cDNA replicate 4 long reads (chr22)"
+
+[[files]]
+id = "nanoseq_k562_cdna_bam"
+path = "nanoseq/K562_directcDNA_replicate4.bam"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/nanoseq/bam/K562_directcDNA_replicate4.bam"
+sha256 = "628507325f95946a3e96557d11a6ccdf63fe63a3b99aee6cdc475e30c13779c0"
+size = 1949602
+licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
+doi = "10.5281/zenodo.4159715"
+citation = "SG-NEx K562 direct cDNA replicate 4 minimap2 reference alignment BAM"

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::aligner_exec::{
     AlignBatchSummary, AlignConfig, FragmentLocus, align_pair_mates, align_paired_batch,
 };
+pub use crate::aligner_long::{LongReadAlignment, align_long_batch, align_long_read};
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_seeds};
 use crate::realign::{MAX_TEMPLATE_LEN, SplicedLocusTemplate};

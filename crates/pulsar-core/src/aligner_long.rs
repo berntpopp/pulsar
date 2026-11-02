@@ -1,0 +1,444 @@
+//! Native Long-Read RNA-seq (`ONT directRNA`, `ONT directcDNA`, `PacBio Iso-Seq`) spliced aligner.
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+
+use crate::aligner::{
+    IndexedChrom, VIRTUAL_COORD_BASE, VariantSplicedIndex, VirtualTranscriptWindow,
+    unpack_virtual_coord,
+};
+use crate::aligner_exec::{AlignBatchSummary, AlignConfig, FragmentLocus};
+use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
+use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
+use crate::splicing::{
+    AlignedSpan, CandidateJunction, HaplotypeTag, SpliceTensorConfig, SpliceTensorShard,
+    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
+};
+
+const MAX_LONG_SEED_OCC: usize = 64;
+const MAX_LOCUS_ANCHORS: usize = 512;
+const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
+
+/// Full multi-exon spliced alignment for a single long RNA-seq read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongReadAlignment {
+    pub chrom_id: u8,
+    pub is_rc: bool,
+    pub start: u32,
+    pub end: u32,
+    pub mapq: u8,
+    pub chain_score: i32,
+    pub haplotype: HaplotypeTag,
+    pub spans: Vec<AlignedSpan>,
+    pub junctions: Vec<CandidateJunction>,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct OrientedSeedHit {
+    chrom_id: u8,
+    is_rc: bool,
+    anchor: LongAnchor,
+}
+
+/// Align a batch of arbitrary-length long RNA-seq reads in parallel and compute inline splicing tensors.
+#[must_use]
+pub fn align_long_batch<S: AsRef<[u8]> + Sync>(
+    index: &VariantSplicedIndex,
+    reads: &[S],
+    cfg: &AlignConfig,
+) -> AlignBatchSummary {
+    let n_threads = rayon::current_num_threads().max(1);
+    let chunk_len = reads.len().div_ceil(n_threads * 4).max(1);
+    let parts: Vec<LongWorkerOut> = reads
+        .par_chunks(chunk_len)
+        .enumerate()
+        .map(|(cid, chunk)| run_long_chunk(index, chunk, cid * chunk_len, cfg))
+        .collect();
+    finalize_long_batch(reads.len(), parts, cfg)
+}
+
+struct LongWorkerOut {
+    shard: SpliceTensorShard,
+    mapped: usize,
+    spliced: usize,
+    alt_phased: usize,
+    loci: Vec<(usize, FragmentLocus)>,
+}
+
+fn run_long_chunk<S: AsRef<[u8]>>(
+    index: &VariantSplicedIndex,
+    chunk: &[S],
+    base_idx: usize,
+    cfg: &AlignConfig,
+) -> LongWorkerOut {
+    let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
+        min_anchor: cfg.min_splice_anchor,
+    });
+    let (mut mapped, mut spliced, mut alt_phased) = (0usize, 0usize, 0usize);
+    let mut loci = Vec::with_capacity(chunk.len());
+
+    for (off, read) in chunk.iter().enumerate() {
+        let Some(aln) = align_long_read(index, read.as_ref(), cfg) else {
+            continue;
+        };
+        mapped += 1;
+        let is_spliced = !aln.junctions.is_empty();
+        if is_spliced {
+            spliced += 1;
+        }
+        if aln.haplotype == HaplotypeTag::AltH1 {
+            alt_phased += 1;
+        }
+        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &aln.junctions);
+        loci.push((
+            base_idx + off,
+            FragmentLocus {
+                chrom_id: aln.chrom_id,
+                start: aln.start,
+                end: aln.end,
+                edit_distance: 0,
+                is_spliced,
+            },
+        ));
+    }
+    LongWorkerOut {
+        shard,
+        mapped,
+        spliced,
+        alt_phased,
+        loci,
+    }
+}
+
+fn finalize_long_batch(
+    total_fragments: usize,
+    parts: Vec<LongWorkerOut>,
+    cfg: &AlignConfig,
+) -> AlignBatchSummary {
+    let mut shards = Vec::with_capacity(parts.len());
+    let (mut mapped_fragments, mut spliced_fragments, mut vcf_alt_phased_fragments) = (0, 0, 0);
+    let mut loci = vec![None; total_fragments];
+
+    for p in parts {
+        mapped_fragments += p.mapped;
+        spliced_fragments += p.spliced;
+        vcf_alt_phased_fragments += p.alt_phased;
+        for (fid, loc) in p.loci {
+            if fid < loci.len() {
+                loci[fid] = Some(loc);
+            }
+        }
+        shards.push(p.shard);
+    }
+    let tensor = reduce_splice_shards(&shards);
+    let jaccard_rows = compute_fraser2_jaccard(&tensor, cfg.jaccard_pseudocount);
+    let outrigger_events = extract_outrigger_se_mxe(&tensor, 5_000);
+
+    AlignBatchSummary {
+        total_fragments,
+        mapped_fragments,
+        spliced_fragments,
+        tier0_verifications: mapped_fragments,
+        vcf_alt_phased_fragments,
+        loci,
+        jaccard_rows,
+        outrigger_events,
+    }
+}
+
+/// Align a single arbitrary-length long RNA-seq read against [`VariantSplicedIndex`].
+#[must_use]
+pub fn align_long_read(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    cfg: &AlignConfig,
+) -> Option<LongReadAlignment> {
+    if seq.len() < SYNCMER_K || index.chroms.is_empty() {
+        return None;
+    }
+    let mut hits = collect_long_seed_hits(index, seq);
+    if hits.len() < 4 && seq.len() <= 2_500 {
+        collect_transition_rescued_hits(index, seq, &mut hits);
+    }
+    if hits.is_empty() {
+        return None;
+    }
+
+    let loci = top_candidate_loci(&hits);
+    let mut rc_cache: Option<Vec<u8>> = None;
+    let mut best: Option<LongReadAlignment> = None;
+    let mut second_score = 0i32;
+
+    for (chrom_id, is_rc, min_g, max_g) in loci {
+        let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
+            continue;
+        };
+        let anchors = extract_locus_anchors(&hits, (chrom_id, is_rc), (min_g, max_g));
+        if anchors.is_empty() {
+            continue;
+        }
+        let oriented: &[u8] = if is_rc {
+            rc_cache.get_or_insert_with(|| revcomp_ascii(seq))
+        } else {
+            seq
+        };
+        if let Some((spans, junctions, score)) = chain_locus_anchors(chr, oriented, &anchors, cfg) {
+            let cand = LongReadAlignment {
+                chrom_id,
+                is_rc,
+                start: spans.first().map_or(0, |s| s.start),
+                end: spans.last().map_or(0, |s| s.end),
+                mapq: 60,
+                chain_score: score,
+                haplotype: classify_long_haplotype(chr, oriented, &spans),
+                spans,
+                junctions,
+            };
+            update_best_long_cand(&mut best, &mut second_score, cand);
+        }
+    }
+    if let Some(ref mut win) = best {
+        let margin = (win.chain_score - second_score).max(0);
+        win.mapq = u8::try_from((margin * 2).clamp(1, 60)).unwrap_or(60);
+    }
+    best
+}
+
+fn update_best_long_cand(
+    best: &mut Option<LongReadAlignment>,
+    second_score: &mut i32,
+    cand: LongReadAlignment,
+) {
+    match best {
+        None => *best = Some(cand),
+        Some(cur) if cand.chain_score > cur.chain_score => {
+            *second_score = cur.chain_score;
+            *best = Some(cand);
+        }
+        Some(_) => {
+            *second_score = (*second_score).max(cand.chain_score);
+        }
+    }
+}
+
+fn collect_long_seed_hits(index: &VariantSplicedIndex, seq: &[u8]) -> Vec<OrientedSeedHit> {
+    let emit_limit = seq.len() - SYNCMER_K + 1;
+    let mut raw_sm = Vec::with_capacity((emit_limit >> 2) + 8);
+    scan_ascii_syncmers_into(seq, emit_limit, 0, u32::MAX, &mut raw_sm);
+
+    let view = index.hash_index.as_view();
+    let mut raw_hits: Vec<PulsarHashRecord> = Vec::with_capacity(MAX_LONG_SEED_OCC + 8);
+    let mut out = Vec::with_capacity(raw_sm.len() * 2);
+    let max_r = u32::try_from(seq.len() - SYNCMER_K).unwrap_or(0);
+
+    for &(hash, _, k_pos, sm_rc) in &raw_sm {
+        raw_hits.clear();
+        let q = ProbeQuery::new(hash, 0, true);
+        if probe_query_into(view, &q, MAX_LONG_SEED_OCC, &mut raw_hits) > MAX_LONG_SEED_OCC {
+            continue;
+        }
+        for &rec in &raw_hits {
+            let is_rc = rec.is_revcomp() != sm_rc;
+            let r_pos = if is_rc {
+                max_r.saturating_sub(k_pos)
+            } else {
+                k_pos
+            };
+            append_record_anchors(index, rec.flat_coord(), is_rc, (r_pos, seq.len()), &mut out);
+        }
+    }
+    out
+}
+
+fn collect_transition_rescued_hits(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    out: &mut Vec<OrientedSeedHit>,
+) {
+    let mut mutated = seq.to_vec();
+    for pos in (10..seq.len().saturating_sub(10)).step_by(12) {
+        mutated[pos] = match mutated[pos] | 0x20 {
+            b'a' => b'G',
+            b'g' => b'A',
+            b'c' => b'T',
+            b't' => b'C',
+            other => other,
+        };
+    }
+    out.extend(collect_long_seed_hits(index, &mutated));
+}
+
+fn append_record_anchors(
+    index: &VariantSplicedIndex,
+    fc: u32,
+    is_rc: bool,
+    read_ctx: (u32, usize),
+    out: &mut Vec<OrientedSeedHit>,
+) {
+    let (r_pos, read_len) = read_ctx;
+    if fc >= VIRTUAL_COORD_BASE {
+        let (win_id, tpl_pos) = unpack_virtual_coord(fc);
+        if let Some(win) = index.virtual_windows.get(win_id as usize) {
+            project_vwin_anchors(win, tpl_pos, is_rc, (r_pos, read_len), out);
+        }
+    } else if let Some((chrom_id, g_pos)) = index.resolve_genomic_coord(fc) {
+        out.push(OrientedSeedHit {
+            chrom_id,
+            is_rc,
+            anchor: LongAnchor {
+                r_pos,
+                g_pos,
+                is_vwin: false,
+            },
+        });
+    }
+}
+
+fn project_vwin_anchors(
+    win: &VirtualTranscriptWindow,
+    tpl_pos: u16,
+    is_rc: bool,
+    read_ctx: (u32, usize),
+    out: &mut Vec<OrientedSeedHit>,
+) {
+    let (r_pos, read_len) = read_ctx;
+    let k_u16 = u16::try_from(SYNCMER_K).unwrap_or(21);
+    for seg in &win.segments {
+        let seg_end = seg.tpl_offset.saturating_add(seg.len);
+        if tpl_pos < seg_end && tpl_pos.saturating_add(k_u16) > seg.tpl_offset {
+            let t_ref = tpl_pos.clamp(seg.tpl_offset, seg_end.saturating_sub(1));
+            let r_ref = i64::from(r_pos) + i64::from(t_ref) - i64::from(tpl_pos);
+            if let Ok(r_usize) = usize::try_from(r_ref)
+                && r_usize < read_len
+                && let Ok(r_u32) = u32::try_from(r_usize)
+            {
+                let g_ref = seg.genomic_start + u32::from(t_ref - seg.tpl_offset);
+                out.push(OrientedSeedHit {
+                    chrom_id: win.chrom_id,
+                    is_rc,
+                    anchor: LongAnchor {
+                        r_pos: r_u32,
+                        g_pos: g_ref,
+                        is_vwin: true,
+                    },
+                });
+            }
+        }
+    }
+}
+
+type LocusBinKey = (u8, bool, u32);
+type LocusBinVal = (u32, u32, u32, u32);
+
+fn top_candidate_loci(hits: &[OrientedSeedHit]) -> Vec<(u8, bool, u32, u32)> {
+    let mut bins: FxHashMap<LocusBinKey, LocusBinVal> = FxHashMap::default();
+    for h in hits {
+        let r_bin = (h.anchor.r_pos >> 3).max(1);
+        let b0 = h.anchor.g_pos >> LOCUS_BIN_SHIFT;
+        for b in [b0.saturating_sub(1), b0] {
+            let entry = bins.entry((h.chrom_id, h.is_rc, b)).or_insert((
+                0,
+                h.anchor.g_pos,
+                h.anchor.g_pos,
+                0,
+            ));
+            entry.1 = entry.1.min(h.anchor.g_pos);
+            entry.2 = entry.2.max(h.anchor.g_pos);
+            if entry.3 != r_bin {
+                entry.0 += if h.anchor.is_vwin { 2 } else { 1 };
+                entry.3 = r_bin;
+            }
+        }
+    }
+    let mut ranked: Vec<(LocusBinKey, LocusBinVal)> = bins.into_iter().collect();
+    ranked.sort_unstable_by_key(|&((cid, is_rc, b), (votes, min_g, _, _))| {
+        (core::cmp::Reverse(votes), cid, is_rc, min_g, b)
+    });
+
+    let mut out: Vec<(u8, bool, u32, u32)> = Vec::with_capacity(6);
+    for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
+        let lo = min_g.saturating_sub(250_000);
+        let hi = max_g.saturating_add(250_000);
+        if !out
+            .iter()
+            .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)
+        {
+            out.push((cid, is_rc, lo, hi));
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_locus_anchors(
+    hits: &[OrientedSeedHit],
+    ori: (u8, bool),
+    g_bounds: (u32, u32),
+) -> Vec<LongAnchor> {
+    let (chrom_id, is_rc) = ori;
+    let (min_g, max_g) = g_bounds;
+    let mut anchors: Vec<LongAnchor> = hits
+        .iter()
+        .filter(|h| {
+            h.chrom_id == chrom_id
+                && h.is_rc == is_rc
+                && h.anchor.g_pos >= min_g
+                && h.anchor.g_pos <= max_g
+        })
+        .map(|h| h.anchor)
+        .collect();
+    anchors.sort_unstable();
+    anchors.dedup_by(|a, b| a.r_pos == b.r_pos && a.g_pos == b.g_pos);
+    if anchors.len() > MAX_LOCUS_ANCHORS {
+        let step = anchors.len().div_ceil(MAX_LOCUS_ANCHORS);
+        anchors = anchors.into_iter().step_by(step).collect();
+    }
+    anchors
+}
+
+fn classify_long_haplotype(
+    chr: &IndexedChrom,
+    oriented_seq: &[u8],
+    spans: &[AlignedSpan],
+) -> HaplotypeTag {
+    let mut overlaps_het = false;
+    for sp in spans {
+        let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
+        if s >= e || chr.ref_seq.get(s..e) == chr.alt_seq.get(s..e) {
+            continue;
+        }
+        overlaps_het = true;
+        for p in s..e {
+            if chr.ref_seq[p] != chr.alt_seq[p]
+                && p >= 5
+                && p + 6 <= chr.alt_seq.len()
+                && oriented_seq
+                    .windows(11)
+                    .any(|w| w.eq_ignore_ascii_case(&chr.alt_seq[p - 5..p + 6]))
+            {
+                return HaplotypeTag::AltH1;
+            }
+        }
+    }
+    if overlaps_het {
+        HaplotypeTag::RefH2
+    } else {
+        HaplotypeTag::Unknown
+    }
+}
+
+fn revcomp_ascii(seq: &[u8]) -> Vec<u8> {
+    seq.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' | b'a' => b'T',
+            b'C' | b'c' => b'G',
+            b'G' | b'g' => b'C',
+            b'T' | b't' | b'U' | b'u' => b'A',
+            _ => b'N',
+        })
+        .collect()
+}
