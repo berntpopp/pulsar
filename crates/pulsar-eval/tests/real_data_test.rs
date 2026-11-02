@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use pulsar_eval::long_read::run_h7_long_read_validation;
+use pulsar_eval::long_read::{run_custom_long_benchmark, run_h7_long_read_validation};
 use pulsar_eval::real_data::run_h5_real_data_validation;
 
 fn find_workspace_root() -> Result<PathBuf, String> {
@@ -80,5 +80,18 @@ fn test_h7_long_read_rnaseq_validation() -> Result<(), Box<dyn std::error::Error
     assert!(report.overall_concordance_rate >= 0.85);
     let md = report.markdown_summary();
     assert!(md.contains("PASS"));
+
+    let pacbio_fq = repo_root.join("data/raw/nanoseq/alz.ccs.fastq.gz");
+    if pacbio_fq.exists() {
+        let pb = run_custom_long_benchmark(
+            &repo_root.join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz"),
+            Some(&repo_root.join("data/raw/nanoseq/chr22_1-17500000.gtf")),
+            &[pacbio_fq],
+            true,
+        )?;
+        assert_eq!(pb.total_reads, 100);
+        assert!(pb.mapped_reads >= 95);
+        assert!(pb.spliced_reads >= 80);
+    }
     Ok(())
 }
