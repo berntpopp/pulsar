@@ -71,7 +71,7 @@ pub(crate) fn run_tier1a_pending(
     pending
 }
 
-fn tier0_scalar_one(
+pub(crate) fn tier0_scalar_one(
     tpl: &SplicedLocusTemplate,
     q: &BucketReadQuery,
     max_subs: u8,
@@ -285,7 +285,11 @@ fn commit_tier0_lanes(
     }
 }
 
-fn try_tier1a_microwfa_k3(tpl: &SplicedLocusTemplate, q: &BucketReadQuery, band: u8) -> Option<u8> {
+pub(crate) fn try_tier1a_microwfa_k3(
+    tpl: &SplicedLocusTemplate,
+    q: &BucketReadQuery,
+    band: u8,
+) -> Option<u8> {
     let m = usize::from(q.read.len);
     if m == 0 {
         return Some(0);

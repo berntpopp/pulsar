@@ -65,7 +65,7 @@ pub(crate) fn run_tier1b_batches(
     }
 }
 
-fn solve_tier1b_scalar(
+pub(crate) fn solve_tier1b_scalar(
     tpl: &SplicedLocusTemplate,
     q: &BucketReadQuery,
     band: u8,

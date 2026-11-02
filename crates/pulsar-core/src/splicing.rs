@@ -229,26 +229,34 @@ impl SpliceTensorShard {
     /// Observe one fragment: validate per-mate overhangs, deduplicate across `R1`/`R2`,
     /// erode exonic spans by `min_anchor`, union overlapping intervals, and update `delta`.
     pub fn observe_fragment(&mut self, frag: &FragmentObservation) {
+        self.observe_raw(frag.chrom_id, frag.haplotype, &frag.spans, &frag.junctions);
+    }
+
+    /// Zero-allocation slice observer identical to [`Self::observe_fragment`].
+    pub fn observe_raw(
+        &mut self,
+        chrom_id: u8,
+        haplotype: HaplotypeTag,
+        spans: &[AlignedSpan],
+        junctions: &[CandidateJunction],
+    ) {
         let m_u16 = self.cfg.min_anchor;
         let m_u32 = u32::from(m_u16);
 
         // 1. Validate per-mate overhangs BEFORE fragment-level deduplication.
         let mut seen_keys = [PackedJunctionKey(0); 16];
         let mut n_seen = 0usize;
-        for cand in &frag.junctions {
+        for cand in junctions {
             if cand.left_anchor < m_u16 || cand.right_anchor < m_u16 {
                 continue;
             }
-            let Some(key) = PackedJunctionKey::new(
-                frag.chrom_id,
-                cand.donor_pos,
-                cand.acceptor_pos,
-                cand.strand,
-            ) else {
+            let Some(key) =
+                PackedJunctionKey::new(chrom_id, cand.donor_pos, cand.acceptor_pos, cand.strand)
+            else {
                 continue;
             };
             if !seen_keys[..n_seen].contains(&key) {
-                self.record_junction_hit(key, frag.haplotype, 1);
+                self.record_junction_hit(key, haplotype, 1);
                 if n_seen < seen_keys.len() {
                     seen_keys[n_seen] = key;
                     n_seen += 1;
@@ -257,10 +265,10 @@ impl SpliceTensorShard {
         }
 
         // 2. Erode each exonic block `[s, e)` to `[s + m, e - m + 1)`, union across R1/R2, update 1D delta.
-        if frag.spans.len() <= 16 {
+        if spans.len() <= 16 {
             let mut eroded = [(0u32, 0u32); 16];
             let mut n_eroded = 0usize;
-            for sp in &frag.spans {
+            for sp in spans {
                 if sp.end > sp.start
                     && (sp.end - sp.start) >= 2 * m_u32
                     && sp.matched_bases >= 2 * m_u16
@@ -273,10 +281,10 @@ impl SpliceTensorShard {
                     }
                 }
             }
-            self.apply_merged_eroded_intervals(frag.chrom_id, &mut eroded[..n_eroded]);
+            self.apply_merged_eroded_intervals(chrom_id, &mut eroded[..n_eroded]);
         } else {
-            let mut eroded: Vec<(u32, u32)> = Vec::with_capacity(frag.spans.len());
-            for sp in &frag.spans {
+            let mut eroded: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+            for sp in spans {
                 if sp.end > sp.start
                     && (sp.end - sp.start) >= 2 * m_u32
                     && sp.matched_bases >= 2 * m_u16
@@ -288,7 +296,7 @@ impl SpliceTensorShard {
                     }
                 }
             }
-            self.apply_merged_eroded_intervals(frag.chrom_id, &mut eroded);
+            self.apply_merged_eroded_intervals(chrom_id, &mut eroded);
         }
     }
 

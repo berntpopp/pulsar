@@ -69,6 +69,7 @@ pub(crate) fn probe_single_bucket_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) -> BucketProbeStep {
     use core::arch::x86_64::{
@@ -142,6 +143,29 @@ fn prefetch_bucket(bucket: &PulsarHashBucket) {
     }
 }
 
+/// Zero-allocation single-query probe appending up to `max_hits` into `out` (returns count found).
+#[inline]
+pub(crate) fn probe_query_into(
+    view: PulsarHashIndexView<'_>,
+    q: &ProbeQuery,
+    max_hits: usize,
+    out: &mut Vec<PulsarHashRecord>,
+) -> usize {
+    let start_len = out.len();
+    let b0 = &view.primary[q.bucket_index(view.primary.len())];
+    let mut step = probe_single_bucket(b0, q);
+    append_hits(out, b0, step.match_mask);
+    while let Some(ov_idx) = step.next_overflow {
+        if out.len() - start_len > max_hits {
+            break;
+        }
+        let b = &view.overflow[ov_idx];
+        step = probe_single_bucket(b, q);
+        append_hits(out, b, step.match_mask);
+    }
+    out.len() - start_len
+}
+
 pub(crate) fn probe_view_sync(
     view: PulsarHashIndexView<'_>,
     queries: &[ProbeQuery],
@@ -149,12 +173,9 @@ pub(crate) fn probe_view_sync(
     let n_pri = view.primary.len();
     let mut out = vec![Vec::new(); queries.len()];
     for (qi, q) in queries.iter().enumerate() {
-        let mut step = probe_single_bucket(&view.primary[q.bucket_index(n_pri)], q);
-        append_hits(
-            &mut out[qi],
-            &view.primary[q.bucket_index(n_pri)],
-            step.match_mask,
-        );
+        let b0 = &view.primary[q.bucket_index(n_pri)];
+        let mut step = probe_single_bucket(b0, q);
+        append_hits(&mut out[qi], b0, step.match_mask);
         while let Some(ov_idx) = step.next_overflow {
             let b = &view.overflow[ov_idx];
             step = probe_single_bucket(b, q);
@@ -183,11 +204,18 @@ pub(crate) fn probe_view_sync_count(
 
 #[derive(Clone, Copy)]
 struct CoroSlot {
-    q_idx: usize,
-    bucket_idx: usize,
+    q_idx: u32,
+    bucket_idx: u32,
     in_overflow: bool,
     active: bool,
 }
+
+const EMPTY_SLOT: CoroSlot = CoroSlot {
+    q_idx: 0,
+    bucket_idx: 0,
+    in_overflow: false,
+    active: false,
+};
 
 pub(crate) fn probe_view_coroutined<const RING: usize>(
     view: PulsarHashIndexView<'_>,
@@ -196,60 +224,31 @@ pub(crate) fn probe_view_coroutined<const RING: usize>(
     assert!(RING > 0);
     let n_pri = view.primary.len();
     let mut out = vec![Vec::new(); queries.len()];
-    let mut slots = [CoroSlot {
-        q_idx: 0,
-        bucket_idx: 0,
-        in_overflow: false,
-        active: false,
-    }; RING];
-    let mut next_q = 0usize;
-    let mut active_cnt = 0usize;
-
-    for slot in &mut slots {
-        if next_q < queries.len() {
-            let b_idx = queries[next_q].bucket_index(n_pri);
-            prefetch_bucket(&view.primary[b_idx]);
-            *slot = CoroSlot {
-                q_idx: next_q,
-                bucket_idx: b_idx,
-                in_overflow: false,
-                active: true,
-            };
-            next_q += 1;
-            active_cnt += 1;
-        }
-    }
+    let mut slots = [EMPTY_SLOT; RING];
+    let (mut next_q, mut active_cnt) = init_coro_ring(view, queries, &mut slots);
 
     let mut cursor = 0usize;
     while active_cnt > 0 {
         let s = &mut slots[cursor];
         if s.active {
-            let q = &queries[s.q_idx];
+            let qi = s.q_idx as usize;
+            let bi = s.bucket_idx as usize;
             let bucket = if s.in_overflow {
-                &view.overflow[s.bucket_idx]
+                &view.overflow[bi]
             } else {
-                &view.primary[s.bucket_idx]
+                &view.primary[bi]
             };
-            let step = probe_single_bucket(bucket, q);
-            append_hits(&mut out[s.q_idx], bucket, step.match_mask);
-            if let Some(ov_idx) = step.next_overflow {
-                prefetch_bucket(&view.overflow[ov_idx]);
-                s.bucket_idx = ov_idx;
-                s.in_overflow = true;
-            } else if next_q < queries.len() {
-                let b_idx = queries[next_q].bucket_index(n_pri);
-                prefetch_bucket(&view.primary[b_idx]);
-                *s = CoroSlot {
-                    q_idx: next_q,
-                    bucket_idx: b_idx,
-                    in_overflow: false,
-                    active: true,
-                };
-                next_q += 1;
-            } else {
-                s.active = false;
-                active_cnt -= 1;
-            }
+            let step = probe_single_bucket(bucket, &queries[qi]);
+            append_hits(&mut out[qi], bucket, step.match_mask);
+            advance_coro_slot(
+                view,
+                queries,
+                n_pri,
+                step.next_overflow,
+                s,
+                &mut next_q,
+                &mut active_cnt,
+            );
         }
         cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
     }
@@ -261,66 +260,179 @@ pub(crate) fn probe_view_coroutined_count<const RING: usize>(
     queries: &[ProbeQuery],
 ) -> usize {
     assert!(RING > 0);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: `avx512f` support was verified once before entering the batch loop.
+        return unsafe { probe_view_coroutined_count_avx512::<RING>(view, queries) };
+    }
+    probe_view_coroutined_count_scalar::<RING>(view, queries)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn probe_view_coroutined_count_avx512<const RING: usize>(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> usize {
+    if view.overflow.is_empty() {
+        return probe_primary_pipeline_avx512::<RING>(view.primary, queries);
+    }
     let n_pri = view.primary.len();
     let mut total = 0usize;
-    let mut slots = [CoroSlot {
-        q_idx: 0,
-        bucket_idx: 0,
-        in_overflow: false,
-        active: false,
-    }; RING];
-    let mut next_q = 0usize;
-    let mut active_cnt = 0usize;
-
-    for slot in &mut slots {
-        if next_q < queries.len() {
-            let b_idx = queries[next_q].bucket_index(n_pri);
-            prefetch_bucket(&view.primary[b_idx]);
-            *slot = CoroSlot {
-                q_idx: next_q,
-                bucket_idx: b_idx,
-                in_overflow: false,
-                active: true,
-            };
-            next_q += 1;
-            active_cnt += 1;
-        }
-    }
-
+    let mut slots = [EMPTY_SLOT; RING];
+    let (mut next_q, mut active_cnt) = init_coro_ring(view, queries, &mut slots);
     let mut cursor = 0usize;
     while active_cnt > 0 {
         let s = &mut slots[cursor];
         if s.active {
-            let q = &queries[s.q_idx];
+            let bi = s.bucket_idx as usize;
             let bucket = if s.in_overflow {
-                &view.overflow[s.bucket_idx]
+                &view.overflow[bi]
             } else {
-                &view.primary[s.bucket_idx]
+                &view.primary[bi]
             };
-            let step = probe_single_bucket(bucket, q);
+            // SAFETY: `avx512f` is enabled for this function.
+            let step = unsafe { probe_single_bucket_avx512(bucket, &queries[s.q_idx as usize]) };
             total += step.match_mask.count_ones() as usize;
-            if let Some(ov_idx) = step.next_overflow {
-                prefetch_bucket(&view.overflow[ov_idx]);
-                s.bucket_idx = ov_idx;
-                s.in_overflow = true;
-            } else if next_q < queries.len() {
-                let b_idx = queries[next_q].bucket_index(n_pri);
-                prefetch_bucket(&view.primary[b_idx]);
-                *s = CoroSlot {
-                    q_idx: next_q,
-                    bucket_idx: b_idx,
-                    in_overflow: false,
-                    active: true,
-                };
-                next_q += 1;
-            } else {
-                s.active = false;
-                active_cnt -= 1;
-            }
+            advance_coro_slot(
+                view,
+                queries,
+                n_pri,
+                step.next_overflow,
+                s,
+                &mut next_q,
+                &mut active_cnt,
+            );
         }
         cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
     }
     total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+fn probe_primary_pipeline_avx512<const RING: usize>(
+    primary: &[PulsarHashBucket],
+    queries: &[ProbeQuery],
+) -> usize {
+    let n_pri = primary.len();
+    let n_q = queries.len();
+    for q in queries.iter().take(RING.min(n_q)) {
+        prefetch_bucket(&primary[q.bucket_index(n_pri)]);
+    }
+    let mut total = 0usize;
+    for (i, q) in queries.iter().enumerate() {
+        if i + RING < n_q {
+            prefetch_bucket(&primary[queries[i + RING].bucket_index(n_pri)]);
+        }
+        // SAFETY: `avx512f` is enabled on this function and `bucket_index` is masked `< n_pri`.
+        let step = unsafe { probe_single_bucket_avx512(&primary[q.bucket_index(n_pri)], q) };
+        total += step.match_mask.count_ones() as usize;
+    }
+    total
+}
+
+fn probe_view_coroutined_count_scalar<const RING: usize>(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> usize {
+    let n_pri = view.primary.len();
+    let mut total = 0usize;
+    let mut slots = [EMPTY_SLOT; RING];
+    let (mut next_q, mut active_cnt) = init_coro_ring(view, queries, &mut slots);
+    let mut cursor = 0usize;
+    while active_cnt > 0 {
+        let s = &mut slots[cursor];
+        if s.active {
+            let bi = s.bucket_idx as usize;
+            let bucket = if s.in_overflow {
+                &view.overflow[bi]
+            } else {
+                &view.primary[bi]
+            };
+            let step = probe_single_bucket_scalar(bucket, &queries[s.q_idx as usize]);
+            total += step.match_mask.count_ones() as usize;
+            advance_coro_slot(
+                view,
+                queries,
+                n_pri,
+                step.next_overflow,
+                s,
+                &mut next_q,
+                &mut active_cnt,
+            );
+        }
+        cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
+    }
+    total
+}
+
+fn init_coro_ring<const RING: usize>(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+    slots: &mut [CoroSlot; RING],
+) -> (usize, usize) {
+    let n_pri = view.primary.len();
+    let mut next_q = 0usize;
+    let mut active_cnt = 0usize;
+    for slot in slots.iter_mut() {
+        if next_q < queries.len() {
+            let b_idx = queries[next_q].bucket_index(n_pri);
+            prefetch_bucket(&view.primary[b_idx]);
+            #[expect(clippy::cast_possible_truncation, reason = "query & bucket < 2^32")]
+            {
+                *slot = CoroSlot {
+                    q_idx: next_q as u32,
+                    bucket_idx: b_idx as u32,
+                    in_overflow: false,
+                    active: true,
+                };
+            }
+            next_q += 1;
+            active_cnt += 1;
+        }
+    }
+    (next_q, active_cnt)
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal coroutine ring transition"
+)]
+fn advance_coro_slot(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+    n_pri: usize,
+    next_ov: Option<usize>,
+    s: &mut CoroSlot,
+    next_q: &mut usize,
+    active_cnt: &mut usize,
+) {
+    if let Some(ov_idx) = next_ov {
+        prefetch_bucket(&view.overflow[ov_idx]);
+        #[expect(clippy::cast_possible_truncation, reason = "overflow < 2^32")]
+        {
+            s.bucket_idx = ov_idx as u32;
+        }
+        s.in_overflow = true;
+    } else if *next_q < queries.len() {
+        let b_idx = queries[*next_q].bucket_index(n_pri);
+        prefetch_bucket(&view.primary[b_idx]);
+        #[expect(clippy::cast_possible_truncation, reason = "query & bucket < 2^32")]
+        {
+            *s = CoroSlot {
+                q_idx: (*next_q) as u32,
+                bucket_idx: b_idx as u32,
+                in_overflow: false,
+                active: true,
+            };
+        }
+        *next_q += 1;
+    } else {
+        s.active = false;
+        *active_cnt -= 1;
+    }
 }
 
 #[inline]
