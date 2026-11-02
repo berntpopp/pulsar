@@ -35,6 +35,16 @@ pub struct PackedRead2Bit {
 
 impl PackedRead2Bit {
     /// Pack ASCII bases and Phred+33 quality bytes into dual 2-bit bitplanes.
+    ///
+    /// # Examples
+    /// ```
+    /// use pulsar_core::seq::PackedRead2Bit;
+    ///
+    /// let read = PackedRead2Bit::from_ascii(b"ACGT", b"IIII");
+    /// assert_eq!(read.len, 4);
+    /// assert_eq!(read.to_ascii(), b"ACGT");
+    /// assert_eq!(read.revcomp().to_ascii(), b"ACGT");
+    /// ```
     #[must_use]
     pub fn from_ascii(seq: &[u8], qual: &[u8]) -> Self {
         let capped = seq.len().min(MAX_PACKED_READ_LEN);

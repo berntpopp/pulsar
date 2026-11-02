@@ -70,6 +70,17 @@ pub struct PackedJunctionKey(pub u64);
 
 impl PackedJunctionKey {
     /// Pack a 0-based half-open intron `[donor_pos, acceptor_pos)` on `chrom_id`.
+    ///
+    /// # Examples
+    /// ```
+    /// use pulsar_core::splicing::{PackedJunctionKey, SpliceStrand};
+    ///
+    /// let key = PackedJunctionKey::new(1, 10_000, 12_500, SpliceStrand::Forward).unwrap();
+    /// assert_eq!(key.chrom_id(), 1);
+    /// assert_eq!(key.donor_pos(), 10_000);
+    /// assert_eq!(key.acceptor_pos(), 12_500);
+    /// assert_eq!(key.strand(), SpliceStrand::Forward);
+    /// ```
     #[inline]
     #[must_use]
     pub const fn new(

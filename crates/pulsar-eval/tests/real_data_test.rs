@@ -14,15 +14,17 @@ fn find_workspace_root() -> Result<PathBuf, String> {
 }
 
 #[test]
-fn test_h5_real_data_validation() -> Result<(), Box<dyn std::error::Error>> {
+fn test_h5_real_data_validation_and_chr22() -> Result<(), Box<dyn std::error::Error>> {
     let repo_root = find_workspace_root()?;
     let rnavar_dir = repo_root.join("data/raw/rnavar");
     if !rnavar_dir.exists() {
-        // Dataset not present in CI environment; skip gracefully.
         return Ok(());
     }
+    let has_chr22 = repo_root
+        .join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz")
+        .exists();
 
-    let report = run_h5_real_data_validation(&repo_root, Some(1_000), false)?;
+    let report = run_h5_real_data_validation(&repo_root, Some(1_000), has_chr22)?;
 
     assert!(
         report.rnavar.mapped_fragments > 700,
@@ -45,30 +47,16 @@ fn test_h5_real_data_validation() -> Result<(), Box<dyn std::error::Error>> {
         report.geuvadis_chrx.err188383_concordance_rate
     );
 
-    let summary = report.markdown_summary();
-    assert!(!summary.is_empty(), "markdown summary should not be empty");
-    Ok(())
-}
-
-#[test]
-fn test_h5_with_grch38_chr22() -> Result<(), Box<dyn std::error::Error>> {
-    let repo_root = find_workspace_root()?;
-    let chr22_p =
-        repo_root.join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz");
-    if !chr22_p.exists() {
-        return Ok(());
+    if has_chr22 {
+        let Some(c22) = &report.grch38_chr22 else {
+            return Err("expected grch38_chr22 metrics to be present".into());
+        };
+        assert!(c22.total_bases > 50_000_000);
+        assert!(c22.total_seeds > 0);
+        assert!(c22.mbp_per_sec > 0.0);
     }
 
-    let report = run_h5_real_data_validation(&repo_root, Some(500), true)?;
-    let Some(c22) = &report.grch38_chr22 else {
-        return Err("expected grch38_chr22 metrics to be present".into());
-    };
-    assert!(
-        c22.total_bases > 50_000_000,
-        "expected > 50 Mbp on chr22, got {}",
-        c22.total_bases
-    );
-    assert!(c22.total_seeds > 0, "expected non-zero seed count on chr22");
-    assert!(c22.mbp_per_sec > 0.0, "expected positive indexing rate");
+    let summary = report.markdown_summary();
+    assert!(!summary.is_empty(), "markdown summary should not be empty");
     Ok(())
 }

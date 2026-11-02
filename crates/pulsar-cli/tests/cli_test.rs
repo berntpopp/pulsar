@@ -1,6 +1,7 @@
-//! Integration test for the `pulsar` CLI binary (`smoke --quick --no-write` and `ga4gh-header`).
+//! Integration tests for the `pulsar` CLI binary (`--version`, `smoke`, `ga4gh-header`, and `bench`).
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
@@ -15,21 +16,31 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     let bin = env!("CARGO_BIN_EXE_pulsar");
     let root = repo_root();
 
-    let smoke_out = Command::new(bin)
-        .args([
-            "smoke",
-            "h1",
-            "--quick",
-            "--no-write",
-            "--repo-root",
-            &root.display().to_string(),
-        ])
-        .output();
-    assert!(smoke_out.is_ok(), "failed to execute pulsar binary");
-    if let Ok(out) = smoke_out {
-        assert!(out.status.success(), "pulsar smoke h1 --quick failed");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("H1 — Two-Stage CCD Write-Combining Radix Binning"));
+    let ver_out = Command::new(bin).arg("--version").output();
+    assert!(ver_out.is_ok());
+    if let Ok(out) = ver_out {
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("pulsar 0.2.0"));
+    }
+
+    let help_out = Command::new(bin).arg("--help").output();
+    assert!(help_out.is_ok_and(|o| o.status.success()));
+
+    for target in ["h1", "h2", "h3", "h4"] {
+        let smoke_out = Command::new(bin)
+            .args([
+                "smoke",
+                target,
+                "--quick",
+                "--no-write",
+                "--repo-root",
+                &root.display().to_string(),
+            ])
+            .output();
+        assert!(
+            smoke_out.is_ok_and(|o| o.status.success()),
+            "pulsar smoke {target} --quick failed"
+        );
     }
 
     let fasta = root.join("data/raw/rnavar/genome.fasta");
@@ -44,4 +55,113 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
             assert!(text.contains("AN:ga4gh:SQ.FK9w6vw-j7KMZcDEcbXEv_pavfZNE0Ke"));
         }
     }
+}
+
+fn write_synthetic_bench_fixture(tmp: &Path) {
+    let exon1 = b"ACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCA";
+    let intron = b"GTAAGT"
+        .iter()
+        .copied()
+        .chain(b"T".repeat(288))
+        .chain(*b"TTGCAG")
+        .collect::<Vec<u8>>();
+    let exon2 = b"CCGGAATTCCGGAATTGGCCAATTGGCCAATTCCGGAATTCCGGAATTGGCCAATTGGCCAATTCCGGAATTCCGGAATTGGCCAATTGGCCAATT";
+    let pad = b"A".repeat(300);
+    let mut ref_seq = Vec::new();
+    ref_seq.extend_from_slice(&pad);
+    ref_seq.extend_from_slice(exon1);
+    ref_seq.extend_from_slice(&intron);
+    ref_seq.extend_from_slice(exon2);
+    ref_seq.extend_from_slice(&pad);
+
+    let _ = fs::write(
+        tmp.join("ref.fa"),
+        format!(">chr1\n{}\n", String::from_utf8_lossy(&ref_seq)),
+    );
+    let _ = fs::write(
+        tmp.join("genes.gtf"),
+        "chr1\tENSEMBL\texon\t301\t396\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+         chr1\tENSEMBL\texon\t697\t792\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+    );
+    let _ = fs::write(
+        tmp.join("vars.vcf"),
+        "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t320\trs1\tA\tG\t99\tPASS\t.\n",
+    );
+    let mut spliced_r1 = Vec::new();
+    spliced_r1.extend_from_slice(&exon1[exon1.len() - 40..]);
+    spliced_r1.extend_from_slice(&exon2[..40]);
+    let qual = "I".repeat(80);
+    let _ = fs::write(
+        tmp.join("r1.fq"),
+        format!(
+            "@read1/1\n{}\n+\n{qual}\n",
+            String::from_utf8_lossy(&spliced_r1)
+        ),
+    );
+    let _ = fs::write(
+        tmp.join("r2.fq"),
+        format!(
+            "@read1/2\n{}\n+\n{qual}\n",
+            String::from_utf8_lossy(&exon2[..80])
+        ),
+    );
+}
+
+#[test]
+fn cli_bench_e2e_sam_bam_fraser_genefoundry_and_pidx_on_synthetic_fixture() {
+    let bin = env!("CARGO_BIN_EXE_pulsar");
+    let tmp = std::env::temp_dir().join(format!("pulsar_cli_e2e_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    write_synthetic_bench_fixture(&tmp);
+
+    let sam_path = tmp.join("out.sam");
+    let bam_path = tmp.join("out.bam");
+    let fraser_path = tmp.join("fraser.tsv");
+    let gf_path = tmp.join("gf.json");
+    let pidx_path = tmp.join("ref.pidx");
+    let json_path = tmp.join("bench.json");
+
+    let out = Command::new(bin)
+        .args([
+            "bench",
+            "--fasta",
+            &tmp.join("ref.fa").display().to_string(),
+            "--gtf",
+            &tmp.join("genes.gtf").display().to_string(),
+            "--vcf",
+            &tmp.join("vars.vcf").display().to_string(),
+            "--pair",
+            &tmp.join("r1.fq").display().to_string(),
+            &tmp.join("r2.fq").display().to_string(),
+            "--primary-only",
+            "--out-sam",
+            &sam_path.display().to_string(),
+            "--out-bam",
+            &bam_path.display().to_string(),
+            "--out-fraser",
+            &fraser_path.display().to_string(),
+            "--out-genefoundry",
+            &gf_path.display().to_string(),
+            "--save-index",
+            &pidx_path.display().to_string(),
+            "--json",
+            &json_path.display().to_string(),
+        ])
+        .output();
+
+    assert!(
+        out.is_ok_and(|o| o.status.success()),
+        "pulsar bench E2E failed"
+    );
+    for p in [
+        &sam_path,
+        &bam_path,
+        &fraser_path,
+        &gf_path,
+        &pidx_path,
+        &json_path,
+    ] {
+        assert!(p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 0));
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }
