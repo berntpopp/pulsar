@@ -4,6 +4,7 @@
 //! 3. **Bayesian `MaxEnt` PWM Splice Scoring & `ESPRESSO_C` Cohort Junction Snapping** (eliminates ONT `±1..10 bp` jitter).
 //! 4. **Split-Chain Chimeric Gene Fusion (`SA:Z`) & Circular RNA (`circRNA` Back-Splicing `BSJ`) Detection**.
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -146,7 +147,7 @@ fn score_reverse_pwm(ref_seq: &[u8], d: usize, a: usize, core: (u8, u8, u8, u8))
 /// 2. Seedless `AG..GT` gap-bridge micro-exon (`3..27 bp`) recovery,
 /// 3. "1.1-Pass" deferred soft-clip (`5..24 bp`) novel-junction rescue,
 /// 4. Split-chain gene fusion (`SA:Z`) & `circRNA` back-splicing (`BSJ`) detection.
-pub fn refine_long_cohort_splicing<S: AsRef<[u8]>>(
+pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
@@ -156,7 +157,6 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]>>(
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
     let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
-
     SpliceRefineReport {
         snapped_junctions,
         rescued_softclip_overhangs,
@@ -173,40 +173,46 @@ pub fn snap_noisy_long_junctions(
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
     let (junc_counts, consensus) = build_consensus_junctions(index, alignments);
-    let mut snapped = 0usize;
-    for aln in alignments.iter_mut().flatten() {
-        let cid = aln.chrom_id;
-        for (j_idx, j) in aln.junctions.iter_mut().enumerate() {
-            if junc_counts
-                .get(&(cid, j.donor_pos, j.acceptor_pos))
-                .is_some_and(|v| v.0 >= 3)
-            {
-                continue;
+    alignments
+        .par_iter_mut()
+        .flatten()
+        .map(|aln| {
+            let cid = aln.chrom_id;
+            let mut snapped = 0usize;
+            for (j_idx, j) in aln.junctions.iter_mut().enumerate() {
+                let (d_pos, a_pos) = (j.donor_pos, j.acceptor_pos);
+                if junc_counts
+                    .get(&(cid, d_pos, a_pos))
+                    .is_some_and(|v| v.0 >= 3)
+                {
+                    continue;
+                }
+                let lo = consensus
+                    .partition_point(|&(c, d, _, _)| (c, d) < (cid, d_pos.saturating_sub(10)));
+                if let Some(&(_, c_don, c_acc, c_st)) = consensus[lo..]
+                    .iter()
+                    .take_while(|&&(c, d, _, _)| c == cid && d <= d_pos.saturating_add(10))
+                    .filter(|&&(_, d, a, _)| {
+                        (d != d_pos || a != a_pos) && d.abs_diff(d_pos) + a.abs_diff(a_pos) <= 10
+                    })
+                    .min_by_key(|&&(_, d, a, _)| d.abs_diff(d_pos) + a.abs_diff(a_pos))
+                    && j_idx + 1 < aln.spans.len()
+                    && aln.spans[j_idx].end == d_pos
+                    && aln.spans[j_idx + 1].start == a_pos
+                    && c_don > aln.spans[j_idx].start
+                    && c_acc < aln.spans[j_idx + 1].end
+                {
+                    aln.spans[j_idx].end = c_don;
+                    aln.spans[j_idx + 1].start = c_acc;
+                    j.donor_pos = c_don;
+                    j.acceptor_pos = c_acc;
+                    j.strand = c_st;
+                    snapped += 1;
+                }
             }
-            if let Some(&(_, c_don, c_acc, c_st)) = consensus
-                .iter()
-                .filter(|&&(c, d, a, _)| {
-                    c == cid
-                        && (d != j.donor_pos || a != j.acceptor_pos)
-                        && d.abs_diff(j.donor_pos) + a.abs_diff(j.acceptor_pos) <= 10
-                })
-                .min_by_key(|&&(_, d, a, _)| d.abs_diff(j.donor_pos) + a.abs_diff(j.acceptor_pos))
-                && j_idx + 1 < aln.spans.len()
-                && aln.spans[j_idx].end == j.donor_pos
-                && aln.spans[j_idx + 1].start == j.acceptor_pos
-                && c_don > aln.spans[j_idx].start
-                && c_acc < aln.spans[j_idx + 1].end
-            {
-                aln.spans[j_idx].end = c_don;
-                aln.spans[j_idx + 1].start = c_acc;
-                j.donor_pos = c_don;
-                j.acceptor_pos = c_acc;
-                j.strand = c_st;
-                snapped += 1;
-            }
-        }
-    }
-    snapped
+            snapped
+        })
+        .sum()
 }
 
 type JuncCountMap = FxHashMap<(u8, u32, u32), (u32, SpliceStrand)>;
@@ -232,35 +238,34 @@ fn build_consensus_junctions(
             entry.0 = entry.0.saturating_add(1);
         }
     }
-    let consensus = junc_counts
+    let mut consensus: Vec<_> = junc_counts
         .iter()
         .filter_map(|(&(cid, don, acc), &(cnt, st))| {
             let chr = index.chroms.get(usize::from(cid))?;
-            let pwm = score_splice_motif_pwm(&chr.ref_seq, don, acc, st);
-            (cnt >= 3 || (cnt >= 2 && pwm >= 6.0)).then_some((cid, don, acc, st))
+            (cnt >= 3 || (cnt >= 2 && score_splice_motif_pwm(&chr.ref_seq, don, acc, st) >= 6.0))
+                .then_some((cid, don, acc, st))
         })
         .collect();
+    consensus.sort_unstable_by_key(|&(c, d, a, _)| (c, d, a));
     (junc_counts, consensus)
 }
 
 /// Stage 2: Seedless `AG..GT` Gap-Bridge Micro-Exon Scanner (`3..=27 bp` internal micro-exons).
-pub fn resolve_gap_microexons<S: AsRef<[u8]>>(
+pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
-    let mut recovered = 0usize;
-    for (read, aln_opt) in reads.iter().zip(alignments.iter_mut()) {
-        let Some(aln) = aln_opt else { continue };
-        let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
-            continue;
-        };
-        let seq = orient_seq(read.as_ref(), aln.is_rc);
-        if try_insert_read_microexon(&chr.ref_seq, &seq, aln) {
-            recovered += 1;
-        }
-    }
-    recovered
+    reads
+        .par_iter()
+        .zip(alignments.par_iter_mut())
+        .filter_map(|(read, aln_opt)| {
+            let aln = aln_opt.as_mut()?;
+            let chr = index.chroms.get(usize::from(aln.chrom_id))?;
+            let seq = orient_seq(read.as_ref(), aln.is_rc);
+            try_insert_read_microexon(&chr.ref_seq, &seq, aln).then_some(1usize)
+        })
+        .sum()
 }
 
 fn try_insert_read_microexon(ref_seq: &[u8], seq: &[u8], aln: &mut LongReadAlignment) -> bool {
@@ -366,43 +371,37 @@ fn scan_intron_for_microexon(
 
 /// Stage 3 ("1.1-Pass" Deferred Soft-Clip Rescue): Build a dynamic table of novel splice junctions
 /// discovered in Pass 1 and rescue `5..=24 bp` terminal overhangs on reads that stopped at a novel donor/acceptor.
-pub fn rescue_deferred_softclips_long<S: AsRef<[u8]>>(
+pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
     let mut novel_donors: FxHashMap<(u8, u32), (u32, SpliceStrand, u32)> = FxHashMap::default();
     let mut novel_acceptors: FxHashMap<(u8, u32), (u32, SpliceStrand, u32)> = FxHashMap::default();
-
     for aln in alignments.iter().flatten() {
         for j in &aln.junctions {
-            let d_entry = novel_donors.entry((aln.chrom_id, j.donor_pos)).or_insert((
-                j.acceptor_pos,
-                j.strand,
-                0,
-            ));
-            d_entry.2 += 1;
-            let a_entry = novel_acceptors
+            novel_donors
+                .entry((aln.chrom_id, j.donor_pos))
+                .or_insert((j.acceptor_pos, j.strand, 0))
+                .2 += 1;
+            novel_acceptors
                 .entry((aln.chrom_id, j.acceptor_pos))
-                .or_insert((j.donor_pos, j.strand, 0));
-            a_entry.2 += 1;
+                .or_insert((j.donor_pos, j.strand, 0))
+                .2 += 1;
         }
     }
-
-    let mut rescued = 0usize;
-    for (read, aln_opt) in reads.iter().zip(alignments.iter_mut()) {
-        let Some(aln) = aln_opt else { continue };
-        let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
-            continue;
-        };
-        let seq = orient_seq(read.as_ref(), aln.is_rc);
-        if try_rescue_right_softclip(&chr.ref_seq, &seq, aln, &novel_donors)
-            || try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors)
-        {
-            rescued += 1;
-        }
-    }
-    rescued
+    reads
+        .par_iter()
+        .zip(alignments.par_iter_mut())
+        .filter_map(|(read, aln_opt)| {
+            let aln = aln_opt.as_mut()?;
+            let chr = index.chroms.get(usize::from(aln.chrom_id))?;
+            let seq = orient_seq(read.as_ref(), aln.is_rc);
+            (try_rescue_right_softclip(&chr.ref_seq, &seq, aln, &novel_donors)
+                || try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors))
+            .then_some(1usize)
+        })
+        .sum()
 }
 
 fn try_rescue_right_softclip(
@@ -525,52 +524,56 @@ fn try_rescue_left_softclip(
 
 /// Stage 4: Split-Chain Chimeric Gene Fusion (`SA:Z`) & Circular RNA (`circRNA` Back-Splicing `BSJ`) Detector.
 #[must_use]
-pub fn detect_fusions_and_circrna<S: AsRef<[u8]>>(
+pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &[Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
+    let supp_hits: Vec<(usize, usize, LongReadAlignment)> = reads
+        .par_iter()
+        .zip(alignments.par_iter())
+        .enumerate()
+        .filter_map(|(r_idx, (read, aln_opt))| {
+            let aln = aln_opt.as_ref()?;
+            let chr = index.chroms.get(usize::from(aln.chrom_id))?;
+            let seq = orient_seq(read.as_ref(), aln.is_rc);
+            let total_aligned: usize = aln.spans.iter().map(|s| (s.end - s.start) as usize).sum();
+            let q_start = find_initial_q_offset(&chr.ref_seq, &seq, &aln.spans[0]);
+            let q_end = (q_start + total_aligned).min(seq.len());
+            let rem_tail = seq.len().saturating_sub(q_end);
+            if !(35..=400).contains(&rem_tail) || total_aligned + 45 >= seq.len() {
+                return None;
+            }
+            let tail_seq = &seq[q_end..];
+            (!is_low_complexity_tail(tail_seq))
+                .then(|| align_long_read(index, tail_seq, cfg))
+                .flatten()
+                .map(|sub_aln| (r_idx, q_end, sub_aln))
+        })
+        .collect();
+
     let mut fusions = Vec::new();
     let mut bsj_counts: FxHashMap<(u8, u32, u32, SpliceStrand), u32> = FxHashMap::default();
-
-    for (r_idx, (read, aln_opt)) in reads.iter().zip(alignments.iter()).enumerate() {
-        let Some(aln) = aln_opt else { continue };
-        let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
-            continue;
-        };
-        let seq = orient_seq(read.as_ref(), aln.is_rc);
-        let total_aligned: usize = aln.spans.iter().map(|s| (s.end - s.start) as usize).sum();
-        let q_start = find_initial_q_offset(&chr.ref_seq, &seq, &aln.spans[0]);
-        let q_end = (q_start + total_aligned).min(seq.len());
-
-        let rem_tail = seq.len().saturating_sub(q_end);
-        if (35..=400).contains(&rem_tail) && total_aligned + 45 < seq.len() {
-            let tail_seq = &seq[q_end..];
-            if !is_low_complexity_tail(tail_seq)
-                && let Some(sub_aln) = align_long_read(index, tail_seq, cfg)
-            {
-                classify_supplementary_split(
-                    index,
-                    (r_idx, q_end),
-                    (aln, &sub_aln),
-                    (&mut fusions, &mut bsj_counts),
-                );
-            }
+    for (r_idx, q_end, sub_aln) in &supp_hits {
+        if let Some(aln) = alignments.get(*r_idx).and_then(Option::as_ref) {
+            classify_supplementary_split(
+                index,
+                (*r_idx, *q_end),
+                (aln, sub_aln),
+                (&mut fusions, &mut bsj_counts),
+            );
         }
     }
-
     let mut circ_rnas: Vec<BackSpliceCircRna> = bsj_counts
         .into_iter()
-        .map(
-            |((chrom_id, donor_0b, acceptor_0b, strand), support_reads)| BackSpliceCircRna {
-                chrom_id,
-                donor_0b,
-                acceptor_0b,
-                strand,
-                support_reads,
-            },
-        )
+        .map(|(k, support_reads)| BackSpliceCircRna {
+            chrom_id: k.0,
+            donor_0b: k.1,
+            acceptor_0b: k.2,
+            strand: k.3,
+            support_reads,
+        })
         .collect();
     circ_rnas.sort_by_key(|c| (c.chrom_id, c.acceptor_0b, c.donor_0b));
     (fusions, circ_rnas)

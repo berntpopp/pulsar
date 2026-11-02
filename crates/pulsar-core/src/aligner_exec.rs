@@ -372,6 +372,9 @@ fn spans_overlap_het_snp(index: &VariantSplicedIndex, chrom_id: u8, spans: &[Ali
     let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
         return false;
     };
+    if chr.alt_seq.is_empty() {
+        return false;
+    }
     spans.iter().any(|sp| {
         let (s, e) = (sp.start as usize, sp.end as usize);
         chr.ref_seq.get(s..e) != chr.alt_seq.get(s..e)

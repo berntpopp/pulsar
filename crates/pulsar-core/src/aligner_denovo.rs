@@ -574,7 +574,7 @@ pub(crate) fn project_template_segments(
 
 #[inline]
 fn matches_chr_at(chr: &IndexedChrom, pos: usize, target: u8) -> bool {
-    (chr.ref_seq[pos] | 0x20) == (target | 0x20) || (chr.alt_seq[pos] | 0x20) == (target | 0x20)
+    (chr.ref_seq[pos] | 0x20) == (target | 0x20) || (chr.alt_bytes()[pos] | 0x20) == (target | 0x20)
 }
 
 pub(crate) fn classify_donor_dinuc(chr: &IndexedChrom, donor: usize) -> Option<SpliceStrand> {

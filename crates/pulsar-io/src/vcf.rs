@@ -145,6 +145,8 @@ pub fn format_phased_vcf(
         let (gt, ps_fmt, ps_info) = if let Some(ps) = v.phase_set_1b {
             let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
             (gt_s, ps.to_string(), format!(";PS={ps}"))
+        } else if v.class == pulsar_core::phasing::VariantClass::GermlineHomAlt {
+            ("1/1", ".".to_owned(), String::new())
         } else {
             ("0/1", ".".to_owned(), String::new())
         };
