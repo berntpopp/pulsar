@@ -9,13 +9,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
+    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+    align_paired_batch,
 };
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::read_fasta;
+use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
+use pulsar_io::ga4gh::{append_paired_sam_records, format_sam_header};
 use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::vcf::read_vcf_variants;
 use rustc_hash::FxHashMap;
@@ -493,6 +495,7 @@ pub struct CustomGenomeBenchSpec {
     pub vcf: Option<PathBuf>,
     pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
     pub primary_only: bool,
+    pub out_sam: Option<PathBuf>,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
@@ -523,6 +526,40 @@ fn is_primary_contig_name(name: &str) -> bool {
         || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
 }
 
+fn write_sam_output(
+    sam_path: &Path,
+    contigs: &[IndexContig],
+    index: &VariantSplicedIndex,
+    pairs: &[FastqPair],
+) -> Result<(), EvalError> {
+    let fa_contigs: Vec<FastaContig> = contigs
+        .iter()
+        .map(|c| FastaContig {
+            name: c.name.clone(),
+            seq: c.seq.clone(),
+        })
+        .collect();
+    let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
+    let chrom_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
+    let cfg = AlignConfig::default();
+    for p in pairs {
+        let (m1, m2) = align_pair_mates(index, &p.r1, &p.r2, &cfg);
+        append_paired_sam_records(
+            &mut sam_text,
+            &p.id,
+            (&p.r1, &p.r2),
+            (m1.as_ref(), m2.as_ref()),
+            &chrom_names,
+        );
+    }
+    std::fs::write(sam_path, sam_text).map_err(|source| {
+        EvalError::Io(IoError::File {
+            path: sam_path.to_path_buf(),
+            source,
+        })
+    })
+}
+
 /// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
 ///
 /// # Errors
@@ -536,28 +573,20 @@ pub fn run_custom_genome_benchmark(
         contigs.retain(|c| is_primary_contig_name(&c.name));
     }
     let map = build_chrom_lookup(&contigs);
-    let txs = match &spec.gtf {
-        Some(p) => {
-            check_exists(p)?;
-            load_transcripts(p, &map)?
-        }
-        None => Vec::new(),
-    };
-    let snps = match &spec.vcf {
-        Some(p) => {
-            check_exists(p)?;
-            load_snps(p, &map)?
-        }
-        None => Vec::new(),
-    };
-    let mut all_reads: Vec<(PackedRead2Bit, PackedRead2Bit)> = Vec::new();
+    let txs = spec
+        .gtf
+        .as_deref()
+        .map_or(Ok(Vec::new()), |p| load_transcripts(p, &map))?;
+    let snps = spec
+        .vcf
+        .as_deref()
+        .map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
+    let mut raw_pairs: Vec<FastqPair> = Vec::new();
     for (r1, r2) in &spec.fastq_pairs {
-        check_exists(r1)?;
-        check_exists(r2)?;
-        for p in read_fastq_pairs(r1, r2, None)? {
-            all_reads.push((p.r1, p.r2));
-        }
+        raw_pairs.extend(read_fastq_pairs(r1, r2, None)?);
     }
+    let all_reads: Vec<(PackedRead2Bit, PackedRead2Bit)> =
+        raw_pairs.iter().map(|p| (p.r1, p.r2)).collect();
     let t0 = Instant::now();
     let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
     let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -566,6 +595,9 @@ pub fn run_custom_genome_benchmark(
     let t1 = Instant::now();
     let summary = align_paired_batch(&index, &all_reads, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    if let Some(sam_p) = &spec.out_sam {
+        write_sam_output(sam_p, &contigs, &index, &raw_pairs)?;
+    }
 
     #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
     let index_mbp_per_sec = if index_build_ms > 0.0 {

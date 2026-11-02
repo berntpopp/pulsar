@@ -14,8 +14,10 @@ use crate::realign::{
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
-pub(crate) const MAX_MATE_SPANS: usize = 6;
-pub(crate) const MAX_MATE_JUNCS: usize = 5;
+/// Maximum number of spliced exon spans stored inline per [`MateAlignment`].
+pub const MAX_MATE_SPANS: usize = 6;
+/// Maximum number of splice junctions stored inline per [`MateAlignment`].
+pub const MAX_MATE_JUNCS: usize = 5;
 const XDROP_CUTOFF: i32 = 12;
 
 #[derive(Debug, Copy, Clone)]
@@ -44,20 +46,20 @@ impl GenomicCand {
 
 /// Zero-allocation stack alignment record for a single oriented mate.
 #[derive(Debug, Copy, Clone)]
-pub(crate) struct MateAlignment {
-    pub(crate) chrom_id: u8,
-    pub(crate) is_rc: bool,
-    pub(crate) edit_distance: u8,
-    pub(crate) core_edits: u8,
-    pub(crate) alt_matches: u8,
-    pub(crate) soft_clipped: u8,
-    pub(crate) r_start: u8,
-    pub(crate) r_end: u8,
-    pub(crate) tier: RealignTier,
-    pub(crate) span_cnt: u8,
-    pub(crate) spans: [AlignedSpan; MAX_MATE_SPANS],
-    pub(crate) junc_cnt: u8,
-    pub(crate) junctions: [CandidateJunction; MAX_MATE_JUNCS],
+pub struct MateAlignment {
+    pub chrom_id: u8,
+    pub is_rc: bool,
+    pub edit_distance: u8,
+    pub core_edits: u8,
+    pub alt_matches: u8,
+    pub soft_clipped: u8,
+    pub r_start: u8,
+    pub r_end: u8,
+    pub tier: RealignTier,
+    pub span_cnt: u8,
+    pub spans: [AlignedSpan; MAX_MATE_SPANS],
+    pub junc_cnt: u8,
+    pub junctions: [CandidateJunction; MAX_MATE_JUNCS],
 }
 
 impl MateAlignment {
@@ -97,23 +99,31 @@ impl MateAlignment {
         }
     }
 
+    /// Active exonic spans (`0..span_cnt`).
     #[inline]
-    pub(crate) fn spans_slice(&self) -> &[AlignedSpan] {
+    #[must_use]
+    pub fn spans_slice(&self) -> &[AlignedSpan] {
         &self.spans[..usize::from(self.span_cnt)]
     }
 
+    /// Active splice junctions (`0..junc_cnt`).
     #[inline]
-    pub(crate) fn junctions_slice(&self) -> &[CandidateJunction] {
+    #[must_use]
+    pub fn junctions_slice(&self) -> &[CandidateJunction] {
         &self.junctions[..usize::from(self.junc_cnt)]
     }
 
+    /// `0`-based genomic start coordinate of the first aligned span.
     #[inline]
-    pub(crate) const fn start_pos(&self) -> u32 {
+    #[must_use]
+    pub const fn start_pos(&self) -> u32 {
         self.spans[0].start
     }
 
+    /// `0`-based half-open genomic end coordinate of the last aligned span.
     #[inline]
-    pub(crate) const fn end_pos(&self) -> u32 {
+    #[must_use]
+    pub const fn end_pos(&self) -> u32 {
         if self.span_cnt == 0 {
             0
         } else {

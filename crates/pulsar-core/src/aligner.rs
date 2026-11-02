@@ -4,7 +4,10 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-pub use crate::aligner_exec::{AlignBatchSummary, AlignConfig, FragmentLocus, align_paired_batch};
+pub use crate::aligner_exec::{
+    AlignBatchSummary, AlignConfig, FragmentLocus, align_pair_mates, align_paired_batch,
+};
+pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_seeds};
 use crate::realign::{MAX_TEMPLATE_LEN, SplicedLocusTemplate};
 use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
