@@ -1,0 +1,423 @@
+//! Native VCF-Free Long-Read RNA Small Indel (`1..=15 bp`) & Dense MNP (`<= 4 bp`) Discovery and Phasing (`H8+`).
+//!
+//! Uses local anchor-shift (`\Delta q != \Delta r`) window pinpointing (`LCP`/`LCS` left-normalized gap
+//! decomposition) between adjacent 9-mer exon anchors to call and phase non-homopolymer frameshift
+//! and in-frame indels without full-read CIGAR dynamic programming.
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
+use crate::aligner_long::LongReadAlignment;
+use crate::phasing::PhasingConfig;
+use crate::splicing::{HaplotypeTag, SpliceStrand};
+
+/// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredRnaIndel {
+    pub chrom_id: u8,
+    /// 0-based coordinate of the anchor reference base (`VCF POS - 1`).
+    pub pos_0b: u32,
+    /// VCF-normalized `REF` allele (e.g. `b"A"` for insertion, `b"ATG"` for 2-bp deletion).
+    pub ref_allele: Vec<u8>,
+    /// VCF-normalized `ALT` allele (e.g. `b"ACTG"` for 3-bp insertion, `b"A"` for deletion).
+    pub alt_allele: Vec<u8>,
+    /// Signed length change (`> 0` insertion, `< 0` deletion, `0` dense MNP).
+    pub delta_len: i8,
+    pub is_frameshift: bool,
+    pub ref_count: u32,
+    pub alt_count: u32,
+    pub depth: u32,
+    pub af: f64,
+    pub gq: u8,
+    pub strand: SpliceStrand,
+    pub phase_set_1b: Option<u32>,
+    pub alt_on_hap1: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IndelKey {
+    chrom_id: u8,
+    pos_0b: u32,
+    ref_allele: Vec<u8>,
+    alt_allele: Vec<u8>,
+}
+
+/// Discover, genotype, and phase `1..=15 bp` exonic indels and dense MNPs across aligned long reads.
+#[must_use]
+pub fn discover_and_phase_rna_indels<S: AsRef<[u8]>>(
+    index: &VariantSplicedIndex,
+    reads: &[S],
+    alignments: &[Option<LongReadAlignment>],
+    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
+    cfg: &PhasingConfig,
+) -> Vec<DiscoveredRnaIndel> {
+    let mut raw_events: FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>> = FxHashMap::default();
+    for (r_idx, (read, aln_opt)) in reads.iter().zip(alignments.iter()).enumerate() {
+        let Some(aln) = aln_opt else { continue };
+        let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
+            continue;
+        };
+        let seq = orient_read(read.as_ref(), aln.is_rc);
+        let strand = infer_strand(aln);
+        scan_read_indel_windows(chr, &seq, aln, (r_idx, strand), &mut raw_events);
+    }
+
+    let mut out = Vec::new();
+    for (key, alt_reads) in raw_events {
+        let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
+        if alt_cnt < cfg.min_alt_count {
+            continue;
+        }
+        let strand = alt_reads
+            .first()
+            .map_or(SpliceStrand::Unknown, |&(_, st)| st);
+        let (total_cov, h1_alt, h2_alt, ps_opt) =
+            count_locus_coverage_and_phase(&key, alignments, &alt_reads, read_ps_tags);
+        let dp = total_cov.max(alt_cnt);
+        let ref_cnt = dp.saturating_sub(alt_cnt);
+        let af = f64::from(alt_cnt) / f64::from(dp.max(1));
+        if dp < cfg.min_depth || !(cfg.min_af..=cfg.max_af).contains(&af) {
+            continue;
+        }
+        let gq = compute_indel_gq(ref_cnt, alt_cnt);
+        if gq < 12 {
+            continue;
+        }
+        let delta_i = key.alt_allele.len().cast_signed() - key.ref_allele.len().cast_signed();
+        let delta_len = i8::try_from(delta_i).unwrap_or(0);
+        let is_frameshift = delta_len != 0 && !delta_len.unsigned_abs().is_multiple_of(3);
+        out.push(DiscoveredRnaIndel {
+            chrom_id: key.chrom_id,
+            pos_0b: key.pos_0b,
+            ref_allele: key.ref_allele,
+            alt_allele: key.alt_allele,
+            delta_len,
+            is_frameshift,
+            ref_count: ref_cnt,
+            alt_count: alt_cnt,
+            depth: dp,
+            af,
+            gq,
+            strand,
+            phase_set_1b: ps_opt,
+            alt_on_hap1: h1_alt >= h2_alt,
+        });
+    }
+    out.sort_by_key(|v| (v.chrom_id, v.pos_0b));
+    out
+}
+
+fn scan_read_indel_windows(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    aln: &LongReadAlignment,
+    (r_idx, strand): (usize, SpliceStrand),
+    raw_events: &mut FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>>,
+) {
+    let ref_seq = &chr.ref_seq;
+    let mut q_cursor = 0usize;
+    for (s_idx, span) in aln.spans.iter().enumerate() {
+        let exon_len = (span.end - span.start) as usize;
+        if exon_len < 28 || q_cursor + 20 >= seq.len() {
+            q_cursor = (q_cursor + exon_len).min(seq.len());
+            continue;
+        }
+        let Some(mut q_cur) = anchor_start(ref_seq, seq, span.start as usize, q_cursor, s_idx == 0)
+        else {
+            q_cursor = (q_cursor + exon_len).min(seq.len());
+            continue;
+        };
+        let mut r_cur = span.start as usize;
+        let r_end = (span.end as usize).min(ref_seq.len());
+
+        while r_cur + 24 < r_end && q_cur + 24 < seq.len() {
+            let Some((r_next, q_next)) =
+                find_shifted_next_anchor(ref_seq, seq, r_cur, q_cur, r_end)
+            else {
+                r_cur += 16;
+                q_cur += 16;
+                continue;
+            };
+            record_window_event(
+                aln.chrom_id,
+                (ref_seq, seq),
+                ((r_cur + 9, r_next), (q_cur + 9, q_next)),
+                (r_idx, strand),
+                raw_events,
+            );
+            r_cur = r_next;
+            q_cur = q_next;
+        }
+        q_cursor = q_cur.max(q_cursor + exon_len).min(seq.len());
+    }
+}
+
+fn record_window_event(
+    chrom_id: u8,
+    (ref_seq, seq): (&[u8], &[u8]),
+    ((r_s, r_e), (q_s, q_e)): ((usize, usize), (usize, usize)),
+    (r_idx, strand): (usize, SpliceStrand),
+    raw_events: &mut FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>>,
+) {
+    let key_opt = if r_e.saturating_sub(r_s) == q_e.saturating_sub(q_s) {
+        extract_dense_mnp(chrom_id, ref_seq, seq, (r_s, r_e), (q_s, q_e))
+    } else {
+        extract_normalized_indel(chrom_id, ref_seq, seq, (r_s, r_e), (q_s, q_e))
+    };
+    let Some(key) = key_opt else { return };
+    let list = raw_events.entry(key).or_default();
+    if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
+        list.push((r_idx, strand));
+    }
+}
+
+fn find_shifted_next_anchor(
+    ref_seq: &[u8],
+    seq: &[u8],
+    r_cur: usize,
+    q_cur: usize,
+    r_end: usize,
+) -> Option<(usize, usize)> {
+    for step in [20usize, 28, 36, 48] {
+        let r_target = r_cur + step;
+        if r_target + 9 > r_end || q_cur + step + 16 + 9 > seq.len() {
+            continue;
+        }
+        let probe = &ref_seq[r_target..r_target + 9];
+        let q_expected = q_cur + step;
+        if seq[q_expected..q_expected + 9]
+            .iter()
+            .zip(probe.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some((r_target, q_expected));
+        }
+        for delta in 1..=15usize {
+            if q_expected + delta + 9 <= seq.len()
+                && seq[q_expected + delta..q_expected + delta + 9]
+                    .iter()
+                    .zip(probe.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return Some((r_target, q_expected + delta));
+            }
+            if q_expected >= delta + q_cur + 9
+                && seq[q_expected - delta..q_expected - delta + 9]
+                    .iter()
+                    .zip(probe.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return Some((r_target, q_expected - delta));
+            }
+        }
+    }
+    None
+}
+
+fn extract_normalized_indel(
+    chrom_id: u8,
+    ref_seq: &[u8],
+    seq: &[u8],
+    (r_s, r_e): (usize, usize),
+    (q_s, q_e): (usize, usize),
+) -> Option<IndelKey> {
+    if r_e < r_s || q_e < q_s || r_s == 0 {
+        return None;
+    }
+    let r_mid = &ref_seq[r_s..r_e];
+    let q_mid = &seq[q_s..q_e];
+    let lcp = r_mid
+        .iter()
+        .zip(q_mid.iter())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let r_rem = &r_mid[lcp..];
+    let q_rem = &q_mid[lcp..];
+    let lcs = r_rem
+        .iter()
+        .rev()
+        .zip(q_rem.iter().rev())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let r_core = &r_rem[..r_rem.len().saturating_sub(lcs)];
+    let q_core = &q_rem[..q_rem.len().saturating_sub(lcs)];
+    if (!r_core.is_empty() && !q_core.is_empty()) || (r_core.len() + q_core.len() > 15) {
+        return None;
+    }
+    let anchor_pos = r_s + lcp - 1;
+    let indel_bases = if r_core.is_empty() { q_core } else { r_core };
+    if is_homopolymer_context(ref_seq, anchor_pos, indel_bases) {
+        return None;
+    }
+    let anchor_base = ref_seq[anchor_pos].to_ascii_uppercase();
+    let mut ref_allele = vec![anchor_base];
+    ref_allele.extend(r_core.iter().map(u8::to_ascii_uppercase));
+    let mut alt_allele = vec![anchor_base];
+    alt_allele.extend(q_core.iter().map(u8::to_ascii_uppercase));
+    #[expect(clippy::cast_possible_truncation, reason = "anchor_pos < 4Gbp")]
+    Some(IndelKey {
+        chrom_id,
+        pos_0b: anchor_pos as u32,
+        ref_allele,
+        alt_allele,
+    })
+}
+
+fn extract_dense_mnp(
+    chrom_id: u8,
+    ref_seq: &[u8],
+    seq: &[u8],
+    (r_s, r_e): (usize, usize),
+    (q_s, q_e): (usize, usize),
+) -> Option<IndelKey> {
+    if r_e <= r_s || r_e - r_s != q_e - q_s {
+        return None;
+    }
+    let r_mid = &ref_seq[r_s..r_e];
+    let q_mid = &seq[q_s..q_e];
+    let diffs: Vec<usize> = r_mid
+        .iter()
+        .zip(q_mid.iter())
+        .enumerate()
+        .filter_map(|(i, (a, b))| (!a.eq_ignore_ascii_case(b)).then_some(i))
+        .collect();
+    if !(2..=3).contains(&diffs.len()) {
+        return None;
+    }
+    let first = diffs[0];
+    let last = *diffs.last()?;
+    if last - first > 3 || first < 2 || last + 2 >= r_mid.len() {
+        return None;
+    }
+    let pos = r_s + first;
+    let ref_allele: Vec<u8> = r_mid[first..=last]
+        .iter()
+        .map(u8::to_ascii_uppercase)
+        .collect();
+    let alt_allele: Vec<u8> = q_mid[first..=last]
+        .iter()
+        .map(u8::to_ascii_uppercase)
+        .collect();
+    #[expect(clippy::cast_possible_truncation, reason = "pos < 4Gbp")]
+    Some(IndelKey {
+        chrom_id,
+        pos_0b: pos as u32,
+        ref_allele,
+        alt_allele,
+    })
+}
+
+fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[u8]) -> bool {
+    let Some(&b0) = indel_bases.first() else {
+        return true;
+    };
+    let b_up = b0.to_ascii_uppercase();
+    let start = pos.saturating_sub(4);
+    let end = (pos + 6).min(ref_seq.len());
+    let mut run = 0usize;
+    for &c in &ref_seq[start..end] {
+        if c.to_ascii_uppercase() == b_up {
+            run += 1;
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn count_locus_coverage_and_phase(
+    key: &IndelKey,
+    alignments: &[Option<LongReadAlignment>],
+    alt_reads: &[(usize, SpliceStrand)],
+    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
+) -> (u32, u32, u32, Option<u32>) {
+    let mut cov = 0u32;
+    for aln in alignments.iter().flatten() {
+        if aln.chrom_id == key.chrom_id
+            && aln
+                .spans
+                .iter()
+                .any(|s| s.start + 8 <= key.pos_0b && key.pos_0b + 8 < s.end)
+        {
+            cov += 1;
+        }
+    }
+    let (mut h1, mut h2, mut ps_best) = (0u32, 0u32, None);
+    for &(r_idx, _) in alt_reads {
+        if let Some(Some((ps, hap))) = read_ps_tags.get(r_idx) {
+            ps_best = Some(*ps);
+            if *hap == HaplotypeTag::AltH1 {
+                h1 += 1;
+            } else if *hap == HaplotypeTag::RefH2 {
+                h2 += 1;
+            }
+        }
+    }
+    (cov, h1, h2, ps_best)
+}
+
+fn anchor_start(
+    ref_seq: &[u8],
+    seq: &[u8],
+    r_start: usize,
+    q_hint: usize,
+    is_first: bool,
+) -> Option<usize> {
+    if r_start + 9 > ref_seq.len() || seq.len() < 9 {
+        return None;
+    }
+    let probe = &ref_seq[r_start..r_start + 9];
+    let win = if is_first { 320 } else { 32 };
+    let lo = q_hint.saturating_sub(if is_first { 0 } else { 20 });
+    let hi = (q_hint + win).min(seq.len() - 9);
+    (lo..=hi).find(|&q| {
+        seq[q..q + 9]
+            .iter()
+            .zip(probe.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn orient_read(raw: &[u8], is_rc: bool) -> Vec<u8> {
+    if !is_rc {
+        return raw.to_vec();
+    }
+    raw.iter()
+        .rev()
+        .map(|&b| match b.to_ascii_uppercase() {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            other => other,
+        })
+        .collect()
+}
+
+fn infer_strand(aln: &LongReadAlignment) -> SpliceStrand {
+    aln.junctions
+        .first()
+        .map_or(SpliceStrand::Forward, |j| j.strand)
+}
+
+fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
+    let dp = f64::from(ref_cnt + alt_cnt);
+    let ll_het = -dp * std::f64::consts::LN_2;
+    let e = 0.025_f64;
+    let ll_hom_ref = f64::from(ref_cnt) * (1.0 - e).ln() + f64::from(alt_cnt) * e.ln();
+    let ll_hom_alt = f64::from(alt_cnt) * (1.0 - e).ln() + f64::from(ref_cnt) * e.ln();
+    let delta = (ll_het - ll_hom_ref.max(ll_hom_alt)).max(0.0);
+    let phred = (delta * 10.0 / std::f64::consts::LN_10).round();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped 0..99"
+    )]
+    {
+        (phred as u32).min(99) as u8
+    }
+}

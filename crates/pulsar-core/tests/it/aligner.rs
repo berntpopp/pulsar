@@ -430,3 +430,79 @@ fn native_vcf_free_rna_phasing_discriminates_adar_atoi_and_calls_cis_asj() {
             .any(|r| r.classification == AsjClass::CisAlleleSpecific)
     );
 }
+
+#[test]
+fn splice_refinement_and_native_indel_calling_end_to_end() {
+    use pulsar_core::aligner::align_long_batch_with_phasing;
+    use pulsar_core::phasing::PhasingConfig;
+    use pulsar_core::splice_refine::score_splice_motif_pwm;
+
+    let (mut ref_seq, snp1_pos, alt1_base, _) = build_long_read_test_index();
+    ref_seq[9_150] = b'C';
+    // Plant an unannotated 12-bp micro-exon at 3_500..3_512 flanked by AG and GT
+    ref_seq[3_498..3_500].copy_from_slice(b"AG");
+    ref_seq[3_500..3_512].copy_from_slice(b"TACGTACGTACG");
+    ref_seq[3_512..3_514].copy_from_slice(b"GT");
+    ref_seq[2_106..2_116].copy_from_slice(b"ACGTCGATCG");
+
+    let pwm_gt_ag = score_splice_motif_pwm(&ref_seq, 2_200, 5_000, SpliceStrand::Forward);
+    assert!(pwm_gt_ag >= 8.0);
+
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_800, 2_200), (5_000, 5_080), (9_000, 9_300)],
+    }];
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr22".to_owned(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &txs,
+    );
+
+    let mut reads = Vec::new();
+    for _ in 0..6usize {
+        // Haplotype 1: carries SNP1 (2_050) + 4-bp frameshift insertion "ACTG" after 2_110 + skips exon 2
+        let mut h1 = ref_seq[1_980..=2_110].to_vec();
+        h1[snp1_pos as usize - 1_980] = alt1_base;
+        h1.extend_from_slice(b"ACTG");
+        h1.extend_from_slice(&ref_seq[2_111..2_200]);
+        h1.extend_from_slice(&ref_seq[9_000..9_280]);
+        h1[220 + 4 + 150] = b'T';
+        reads.push(h1);
+
+        // Haplotype 2: carries unannotated 12-bp micro-exon (3_500..3_512) between exon 1 and exon 2
+        let mut h2 = ref_seq[1_980..2_200].to_vec();
+        h2.extend_from_slice(&ref_seq[3_500..3_512]);
+        h2.extend_from_slice(&ref_seq[5_000..5_080]);
+        h2.extend_from_slice(&ref_seq[9_000..9_280]);
+        reads.push(h2);
+    }
+    // Add a read with a 14-bp terminal soft-clip across the novel junction (2_200 -> 9_000)
+    let mut softclip_read = ref_seq[1_980..2_200].to_vec();
+    softclip_read.extend_from_slice(&ref_seq[9_000..9_014]);
+    reads.push(softclip_read);
+
+    // Add a back-spliced circRNA read (exon 3 9_000..9_200 followed by upstream exon 1 1_980..2_120)
+    let mut circ_read = ref_seq[9_000..9_200].to_vec();
+    circ_read.extend_from_slice(&ref_seq[1_980..2_120]);
+    reads.push(circ_read);
+
+    let pcfg = PhasingConfig {
+        min_depth: 4,
+        ..PhasingConfig::default()
+    };
+    let (summary, ph) =
+        align_long_batch_with_phasing(&index, &reads, &AlignConfig::default(), &pcfg);
+    assert_eq!(summary.mapped_fragments, 14);
+    assert!(ph.refine_report.recovered_microexons >= 1);
+    assert!(ph.refine_report.rescued_softclip_overhangs >= 1);
+    assert_eq!(ph.refine_report.circ_rnas.len(), 1);
+    assert!(
+        ph.indels
+            .iter()
+            .any(|ind| ind.delta_len == 4 && ind.is_frameshift)
+    );
+}

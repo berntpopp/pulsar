@@ -2,6 +2,7 @@
 //! and Linux `mmap` / `HugePage` (`MADV_HUGEPAGE` / `MAP_HUGETLB`) memory backing for PULSAR.
 
 pub mod bam_min;
+pub mod clinical_prioritizer;
 pub mod error;
 pub mod fasta;
 pub mod fastq;

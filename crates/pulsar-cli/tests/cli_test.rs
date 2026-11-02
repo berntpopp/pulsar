@@ -20,7 +20,10 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     assert!(ver_out.is_ok());
     if let Ok(out) = ver_out {
         assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains("pulsar 0.4.0"));
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .contains(concat!("pulsar ", env!("CARGO_PKG_VERSION")))
+        );
     }
 
     let help_out = Command::new(bin).arg("--help").output();
