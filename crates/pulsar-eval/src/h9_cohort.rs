@@ -9,9 +9,8 @@ use pulsar_core::aligner::{
     AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing, align_paired_batch,
 };
 use pulsar_core::phasing::PhasingConfig;
-use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
-use pulsar_io::fastq::{read_fastq_pairs, read_long_fastq};
+use pulsar_io::fastq::{read_fastq_pairs_2bit, read_long_fastq};
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -44,62 +43,29 @@ const SGNEX_CELL_LINES: [(&str, &str, &str); 6] = [
     ("MCF7", "ONT cDNA", "SGNex_MCF7_cDNA.fastq.gz"),
 ];
 
-const PE_COHORT_SAMPLES: [(&str, &str, &str); 11] = [
-    (
-        "HG002_GM24385",
-        "HG002_GM24385_Illumina_PE_1.fastq.gz",
-        "HG002_GM24385_Illumina_PE_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00096",
-        "GEUV_HG00096_ERR188040_1.fastq.gz",
-        "GEUV_HG00096_ERR188040_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00101",
-        "GEUV_HG00101_ERR188307_1.fastq.gz",
-        "GEUV_HG00101_ERR188307_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00103",
-        "GEUV_HG00103_ERR188136_1.fastq.gz",
-        "GEUV_HG00103_ERR188136_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00105",
-        "GEUV_HG00105_ERR188368_1.fastq.gz",
-        "GEUV_HG00105_ERR188368_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00110",
-        "GEUV_HG00110_ERR188082_1.fastq.gz",
-        "GEUV_HG00110_ERR188082_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00236",
-        "GEUV_HG00236_ERR188036_1.fastq.gz",
-        "GEUV_HG00236_ERR188036_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00239",
-        "GEUV_HG00239_ERR188112_1.fastq.gz",
-        "GEUV_HG00239_ERR188112_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00255",
-        "GEUV_HG00255_ERR188111_1.fastq.gz",
-        "GEUV_HG00255_ERR188111_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00285",
-        "GEUV_HG00285_ERR188083_1.fastq.gz",
-        "GEUV_HG00285_ERR188083_2.fastq.gz",
-    ),
-    (
-        "GEUV_HG00382",
-        "GEUV_HG00382_ERR188115_1.fastq.gz",
-        "GEUV_HG00382_ERR188115_2.fastq.gz",
-    ),
+#[rustfmt::skip]
+const PE_COHORT_SAMPLES: [(&str, &str, &str); 21] = [
+    ("HG002_GM24385", "HG002_GM24385_Illumina_PE_1.fastq.gz", "HG002_GM24385_Illumina_PE_2.fastq.gz"),
+    ("GEUV_HG00096", "GEUV_HG00096_ERR188040_1.fastq.gz", "GEUV_HG00096_ERR188040_2.fastq.gz"),
+    ("GEUV_HG00101", "GEUV_HG00101_ERR188307_1.fastq.gz", "GEUV_HG00101_ERR188307_2.fastq.gz"),
+    ("GEUV_HG00103", "GEUV_HG00103_ERR188136_1.fastq.gz", "GEUV_HG00103_ERR188136_2.fastq.gz"),
+    ("GEUV_HG00105", "GEUV_HG00105_ERR188368_1.fastq.gz", "GEUV_HG00105_ERR188368_2.fastq.gz"),
+    ("GEUV_HG00110", "GEUV_HG00110_ERR188082_1.fastq.gz", "GEUV_HG00110_ERR188082_2.fastq.gz"),
+    ("GEUV_HG00236", "GEUV_HG00236_ERR188036_1.fastq.gz", "GEUV_HG00236_ERR188036_2.fastq.gz"),
+    ("GEUV_HG00239", "GEUV_HG00239_ERR188112_1.fastq.gz", "GEUV_HG00239_ERR188112_2.fastq.gz"),
+    ("GEUV_HG00255", "GEUV_HG00255_ERR188111_1.fastq.gz", "GEUV_HG00255_ERR188111_2.fastq.gz"),
+    ("GEUV_HG00285", "GEUV_HG00285_ERR188083_1.fastq.gz", "GEUV_HG00285_ERR188083_2.fastq.gz"),
+    ("GEUV_HG00382", "GEUV_HG00382_ERR188115_1.fastq.gz", "GEUV_HG00382_ERR188115_2.fastq.gz"),
+    ("GEUV_NA06994", "GEUV_NA06994_ERR188047_1.fastq.gz", "GEUV_NA06994_ERR188047_2.fastq.gz"),
+    ("GEUV_NA12489", "GEUV_NA12489_ERR188048_1.fastq.gz", "GEUV_NA12489_ERR188048_2.fastq.gz"),
+    ("GEUV_NA20541", "GEUV_NA20541_ERR188052_1.fastq.gz", "GEUV_NA20541_ERR188052_2.fastq.gz"),
+    ("GEUV_NA11831", "GEUV_NA11831_ERR188067_1.fastq.gz", "GEUV_NA11831_ERR188067_2.fastq.gz"),
+    ("GEUV_NA12843", "GEUV_NA12843_ERR188099_1.fastq.gz", "GEUV_NA12843_ERR188099_2.fastq.gz"),
+    ("GEUV_NA12762", "GEUV_NA12762_ERR188100_1.fastq.gz", "GEUV_NA12762_ERR188100_2.fastq.gz"),
+    ("GEUV_NA12342", "GEUV_NA12342_ERR188107_1.fastq.gz", "GEUV_NA12342_ERR188107_2.fastq.gz"),
+    ("GEUV_NA19121", "GEUV_NA19121_ERR188109_1.fastq.gz", "GEUV_NA19121_ERR188109_2.fastq.gz"),
+    ("GEUV_HG00151", "GEUV_HG00151_ERR188116_1.fastq.gz", "GEUV_HG00151_ERR188116_2.fastq.gz"),
+    ("GEUV_NA19256", "GEUV_NA19256_ERR188120_1.fastq.gz", "GEUV_NA19256_ERR188120_2.fastq.gz"),
 ];
 
 /// Whole-genome `SG-NEx` single cell-line long-read alignment & phasing metrics (`H9B`).
@@ -399,9 +365,7 @@ fn run_h9c_pe_cohort(
         if !r1.exists() || !r2.exists() {
             continue;
         }
-        let pairs = read_fastq_pairs(&r1, &r2, max_pe)?;
-        let pairs_2bit: Vec<(PackedRead2Bit, PackedRead2Bit)> =
-            pairs.iter().map(|p| (p.r1, p.r2)).collect();
+        let pairs_2bit = read_fastq_pairs_2bit(&r1, &r2, max_pe)?;
         let t0 = Instant::now();
         let sum = align_paired_batch(index, &pairs_2bit, &cfg);
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
@@ -599,9 +563,10 @@ impl H9LargeCohortReport {
     }
 
     fn write_h9c_table(&self, s: &mut String) {
+        let geuv_cnt = self.pe_samples.len().saturating_sub(1);
         let _ = writeln!(
             s,
-            "## 4. `H9C` — `Geuvadis` 10-Sample `1000 Genomes` + `HG002` Illumina PE Cohort (`N = {}`, `{}` PE Frags, `{:.0} frags/s`)\n\n\
+            "## 4. `H9C` — `Geuvadis` {geuv_cnt}-Sample `1000 Genomes` + `HG002` Illumina PE Cohort (`N = {}`, `{}` PE Frags, `{:.0} frags/s`)\n\n\
              - **Multi-Sample `FRASER 2.0` Beta-Binomial Cohort Outliers (`padj_fdr <= 0.05`, `|dJ| >= 0.15`):** `{}` significant aberrant splicing outliers across `{}` unique splice junctions\n\n\
              | Sample ID | PE Fragments | Mapped | Spliced | `FRASER 2.0` SJs | `Outrigger` `SE` / `MXE` | Align (`ms`) | Throughput (`frags/s`) |\n\
              |---|---:|---:|---:|---:|---:|---:|---:|",

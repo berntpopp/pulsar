@@ -425,13 +425,18 @@ pub(crate) fn verify_genomic_candidate(
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
     let mut probed_no_indel = false;
-    if cand.diag2 != cand.diag1 {
-        try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, true), core, &mut best);
-    } else if core.0 >= 11 || m.saturating_sub(core.1) >= 10 {
-        if let Some(alt) = discover_local_indel_diag(chr, read, diag, core) {
-            try_bridged_indel_softclip(&ctx, alt, core, &mut best);
-        } else {
-            probed_no_indel = true;
+    if !best
+        .as_ref()
+        .is_some_and(|b| b.junc_cnt > 0 && b.soft_clipped == 0)
+    {
+        if cand.diag2 != cand.diag1 {
+            try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, true), core, &mut best);
+        } else if core.0 >= 11 || m.saturating_sub(core.1) >= 10 {
+            if let Some(alt) = discover_local_indel_diag(chr, read, diag, core) {
+                try_bridged_indel_softclip(&ctx, alt, core, &mut best);
+            } else {
+                probed_no_indel = true;
+            }
         }
     }
     let info = (total_errs, in_bounds, probed_no_indel);

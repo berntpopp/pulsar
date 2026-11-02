@@ -10,7 +10,8 @@ use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey,
 };
 use pulsar_io::error::{IoError, open_maybe_gzip};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::real_data::EvalError;
@@ -362,9 +363,76 @@ fn compute_switch_errors(
     (adj_pairs, switches, ser)
 }
 
+struct SampleSpliceLookup {
+    by_key: FxHashMap<PackedJunctionKey, Fraser2JaccardRow>,
+    donor_sites: FxHashMap<(u8, u32), (u32, u32)>,
+    acceptor_sites: FxHashMap<(u8, u32), (u32, u32)>,
+}
+
+fn build_sample_lookup(rows: &[Fraser2JaccardRow]) -> SampleSpliceLookup {
+    let mut by_key = FxHashMap::with_capacity_and_hasher(rows.len(), FxBuildHasher);
+    let mut donor_sites = FxHashMap::with_capacity_and_hasher(rows.len(), FxBuildHasher);
+    let mut acceptor_sites = FxHashMap::with_capacity_and_hasher(rows.len(), FxBuildHasher);
+    for &r in rows {
+        by_key.insert(r.key, r);
+        donor_sites.insert(
+            (r.key.chrom_id(), r.key.donor_pos()),
+            (r.donor_split_sum, r.unsplit_donor),
+        );
+        acceptor_sites.insert(
+            (r.key.chrom_id(), r.key.acceptor_pos()),
+            (r.acceptor_split_sum, r.unsplit_acceptor),
+        );
+    }
+    SampleSpliceLookup {
+        by_key,
+        donor_sites,
+        acceptor_sites,
+    }
+}
+
+#[inline]
+fn eval_lookup_at(
+    lk: &SampleSpliceLookup,
+    key: PackedJunctionKey,
+    pseudocount: f64,
+) -> (Fraser2JaccardRow, u32) {
+    if let Some(&r) = lk.by_key.get(&key) {
+        let denom = (r.donor_split_sum + r.acceptor_split_sum)
+            .saturating_sub(r.split_count)
+            .saturating_add(r.unsplit_donor + r.unsplit_acceptor);
+        return (r, denom);
+    }
+    let (cid, d, a) = (key.chrom_id(), key.donor_pos(), key.acceptor_pos());
+    let (d_sum, u_d) = lk.donor_sites.get(&(cid, d)).copied().unwrap_or((0, 0));
+    let (a_sum, u_a) = lk.acceptor_sites.get(&(cid, a)).copied().unwrap_or((0, 0));
+    let denom = d_sum
+        .saturating_add(a_sum)
+        .saturating_add(u_d)
+        .saturating_add(u_a);
+    let jaccard = if denom > 0 {
+        pseudocount / (f64::from(denom) + 2.0 * pseudocount)
+    } else {
+        0.0
+    };
+    (
+        Fraser2JaccardRow {
+            key,
+            split_count: 0,
+            h1_alt_count: 0,
+            h2_ref_count: 0,
+            donor_split_sum: d_sum,
+            acceptor_split_sum: a_sum,
+            unsplit_donor: u_d,
+            unsplit_acceptor: u_a,
+            jaccard,
+        },
+        denom,
+    )
+}
+
 /// Run multi-sample `FRASER 2.0` Beta-Binomial outlier calling directly over per-sample `Fraser2JaccardRow` tables.
 #[must_use]
-#[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
 pub(crate) fn call_cohort_outliers_from_rows(
     cohort_rows: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2OutlierConfig,
@@ -372,50 +440,84 @@ pub(crate) fn call_cohort_outliers_from_rows(
     if cohort_rows.len() < 3 {
         return (0, Vec::new());
     }
-    let maps: Vec<FxHashMap<PackedJunctionKey, Fraser2JaccardRow>> = cohort_rows
-        .iter()
-        .map(|rows| rows.iter().map(|&r| (r.key, r)).collect())
+    let lookups: Vec<SampleSpliceLookup> = cohort_rows
+        .par_iter()
+        .map(|r| build_sample_lookup(r))
         .collect();
-    let mut all_keys: Vec<PackedJunctionKey> =
-        maps.iter().flat_map(|m| m.keys().copied()).collect();
+    let mut all_keys: Vec<PackedJunctionKey> = lookups
+        .iter()
+        .flat_map(|lk| lk.by_key.keys().copied())
+        .collect();
     all_keys.sort_unstable();
     all_keys.dedup();
     let total_unique_junctions = all_keys.len();
-    let n_f = cohort_rows.len() as f64;
+
+    let chunk_outs: Vec<(usize, Vec<Fraser2CohortOutlier>)> = all_keys
+        .par_chunks(2_048)
+        .map(|chunk| eval_key_chunk(chunk, &lookups, cfg))
+        .collect();
+
+    let total_tested: usize = chunk_outs.iter().map(|(cnt, _)| *cnt).sum();
+    let cap: usize = chunk_outs.iter().map(|(_, v)| v.len()).sum();
+    let mut candidates = Vec::with_capacity(cap);
+    for (_, mut v) in chunk_outs {
+        candidates.append(&mut v);
+    }
+    (
+        total_unique_junctions,
+        bh_fdr_filter(&mut candidates, total_tested, cfg),
+    )
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
+fn eval_key_chunk(
+    keys: &[PackedJunctionKey],
+    lookups: &[SampleSpliceLookup],
+    cfg: &Fraser2OutlierConfig,
+) -> (usize, Vec<Fraser2CohortOutlier>) {
     let rho = cfg.rho_dispersion.clamp(1e-5, 0.99);
-    let mut tested = Vec::new();
-    for key in all_keys {
-        let mu = maps
-            .iter()
-            .map(|m| m.get(&key).map_or(0.5, |r| r.jaccard))
-            .sum::<f64>()
-            / n_f;
-        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
-        for (s_idx, m) in maps.iter().enumerate() {
-            let Some(&row) = m.get(&key) else { continue };
-            let denom = (row.donor_split_sum + row.acceptor_split_sum)
-                .saturating_sub(row.split_count)
-                .saturating_add(row.unsplit_donor + row.unsplit_acceptor);
-            if denom < cfg.min_coverage {
-                continue;
+    let mut tested_cnt = 0usize;
+    let mut candidates = Vec::new();
+    let mut obs = Vec::with_capacity(lookups.len());
+
+    for &key in keys {
+        obs.clear();
+        let (mut j_sum, mut active_n) = (0.0_f64, 0usize);
+        for (s_idx, lk) in lookups.iter().enumerate() {
+            let (row, denom) = eval_lookup_at(lk, key, cfg.pseudocount);
+            if denom >= cfg.min_coverage {
+                j_sum += row.jaccard;
+                active_n += 1;
+                obs.push((s_idx, row, denom));
             }
+        }
+        if active_n < 3 {
+            continue;
+        }
+        let mu = j_sum / (active_n as f64);
+        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
+        for &(s_idx, row, denom) in &obs {
+            tested_cnt += 1;
             let d_f = f64::from(denom);
             let delta = row.jaccard - mu;
             let var_bb = p_hat * (1.0 - p_hat) * (1.0 + (d_f - 1.0) * rho) / d_f;
             let z = delta / var_bb.sqrt().max(1e-9);
-            tested.push(Fraser2CohortOutlier {
-                sample_idx: s_idx,
-                row,
-                total_denom: denom,
-                cohort_mean_jaccard: mu,
-                delta_jaccard: delta,
-                z_score: z,
-                p_value: erfc_two_sided_p(z),
-                padj_fdr: 1.0,
-            });
+            let p_val = erfc_two_sided_p(z);
+            if p_val <= cfg.max_fdr && delta.abs() >= cfg.min_delta_jaccard {
+                candidates.push(Fraser2CohortOutlier {
+                    sample_idx: s_idx,
+                    row,
+                    total_denom: denom,
+                    cohort_mean_jaccard: mu,
+                    delta_jaccard: delta,
+                    z_score: z,
+                    p_value: p_val,
+                    padj_fdr: 1.0,
+                });
+            }
         }
     }
-    (total_unique_junctions, bh_fdr_filter(&mut tested, cfg))
+    (tested_cnt, candidates)
 }
 
 #[inline]
@@ -431,23 +533,24 @@ fn erfc_two_sided_p(z: f64) -> f64 {
 
 #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
 fn bh_fdr_filter(
-    tested: &mut [Fraser2CohortOutlier],
+    candidates: &mut [Fraser2CohortOutlier],
+    total_tested: usize,
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2CohortOutlier> {
-    tested.sort_unstable_by(|a, b| {
+    candidates.sort_unstable_by(|a, b| {
         a.p_value
             .total_cmp(&b.p_value)
             .then_with(|| a.sample_idx.cmp(&b.sample_idx))
             .then_with(|| a.row.key.cmp(&b.row.key))
     });
-    let m_f = tested.len() as f64;
+    let m_f = total_tested.max(candidates.len()) as f64;
     let mut prev_fdr = 1.0_f64;
-    for (rank_0b, item) in tested.iter_mut().enumerate().rev() {
+    for (rank_0b, item) in candidates.iter_mut().enumerate().rev() {
         let rank_f = (rank_0b + 1) as f64;
         prev_fdr = prev_fdr.min((item.p_value * m_f / rank_f).min(1.0));
         item.padj_fdr = prev_fdr;
     }
-    tested
+    candidates
         .iter()
         .copied()
         .filter(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard)

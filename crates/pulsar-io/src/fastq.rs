@@ -66,32 +66,87 @@ pub fn read_fastq_pairs(
     r2_path: &Path,
     max_pairs: Option<usize>,
 ) -> Result<Vec<FastqPair>, IoError> {
-    let mut r1 = open_maybe_gzip(r1_path)?;
-    let mut r2 = open_maybe_gzip(r2_path)?;
+    let mut res1 = Ok(Vec::new());
+    let mut res2 = Ok(Vec::new());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            res1 = read_fastq_mate_with_ids(r1_path, max_pairs);
+        });
+        res2 = read_fastq_mate_packed(r2_path, max_pairs);
+    });
+    let r1_recs = res1?;
+    let r2_recs = res2?;
+    if r1_recs.len() != r2_recs.len() {
+        return Err(IoError::Parse {
+            path: r1_path.to_path_buf(),
+            detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
+        });
+    }
+    Ok(r1_recs
+        .into_iter()
+        .zip(r2_recs)
+        .map(|((id, r1), r2)| FastqPair { id, r1, r2 })
+        .collect())
+}
+
+/// Read up to `max_pairs` paired-end 2-bit records from plain or `.gz` FASTQ files without header `String` allocations.
+///
+/// # Errors
+/// Returns [`IoError`] on I/O failure or truncated 4-line FASTQ blocks.
+pub fn read_fastq_pairs_2bit(
+    r1_path: &Path,
+    r2_path: &Path,
+    max_pairs: Option<usize>,
+) -> Result<Vec<(PackedRead2Bit, PackedRead2Bit)>, IoError> {
+    let mut res1 = Ok(Vec::new());
+    let mut res2 = Ok(Vec::new());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            res1 = read_fastq_mate_packed(r1_path, max_pairs);
+        });
+        res2 = read_fastq_mate_packed(r2_path, max_pairs);
+    });
+    let r1_recs = res1?;
+    let r2_recs = res2?;
+    if r1_recs.len() != r2_recs.len() {
+        return Err(IoError::Parse {
+            path: r1_path.to_path_buf(),
+            detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
+        });
+    }
+    Ok(r1_recs.into_iter().zip(r2_recs).collect())
+}
+
+fn read_fastq_mate_with_ids(
+    path: &Path,
+    max_pairs: Option<usize>,
+) -> Result<Vec<(String, PackedRead2Bit)>, IoError> {
+    let mut rdr = open_maybe_gzip(path)?;
     let cap = max_pairs.unwrap_or(8_192).min(65_536);
     let mut out = Vec::with_capacity(cap);
-    let mut bufs1 = FastqLineScratch::default();
-    let mut bufs2 = FastqLineScratch::default();
-
+    let mut bufs = FastqLineScratch::default();
     while max_pairs.is_none_or(|limit| out.len() < limit) {
-        let rec1 = read_one_fastq(&mut *r1, r1_path, &mut bufs1)?;
-        let rec2 = read_one_fastq(&mut *r2, r2_path, &mut bufs2)?;
-        match (rec1, rec2) {
-            (Some((id1, p1)), Some((_id2, p2))) => {
-                out.push(FastqPair {
-                    id: id1,
-                    r1: p1,
-                    r2: p2,
-                });
-            }
-            (None, None) => break,
-            _ => {
-                return Err(IoError::Parse {
-                    path: r1_path.to_path_buf(),
-                    detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
-                });
-            }
-        }
+        let Some(rec) = read_one_fastq(&mut *rdr, path, &mut bufs)? else {
+            break;
+        };
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+fn read_fastq_mate_packed(
+    path: &Path,
+    max_pairs: Option<usize>,
+) -> Result<Vec<PackedRead2Bit>, IoError> {
+    let mut rdr = open_maybe_gzip(path)?;
+    let cap = max_pairs.unwrap_or(8_192).min(65_536);
+    let mut out = Vec::with_capacity(cap);
+    let mut bufs = FastqLineScratch::default();
+    while max_pairs.is_none_or(|limit| out.len() < limit) {
+        let Some(rec) = read_one_fastq_packed(&mut *rdr, path, &mut bufs)? else {
+            break;
+        };
+        out.push(rec);
     }
     Ok(out)
 }
@@ -117,6 +172,19 @@ fn read_one_fastq(
     let seq = trim_ascii_end(&s.seq);
     let qual = trim_ascii_end(&s.qual);
     Ok(Some((id, PackedRead2Bit::from_ascii(seq, qual))))
+}
+
+fn read_one_fastq_packed(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    s: &mut FastqLineScratch,
+) -> Result<Option<PackedRead2Bit>, IoError> {
+    if !read_raw_fastq_block(reader, path, s)? {
+        return Ok(None);
+    }
+    let seq = trim_ascii_end(&s.seq);
+    let qual = trim_ascii_end(&s.qual);
+    Ok(Some(PackedRead2Bit::from_ascii(seq, qual)))
 }
 
 fn read_raw_fastq_block(

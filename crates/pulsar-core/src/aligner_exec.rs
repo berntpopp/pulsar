@@ -190,8 +190,10 @@ fn finalize_batch_summary(
     }
 
     let tensor = reduce_splice_shards(&shards);
-    let jaccard_rows = compute_fraser2_jaccard(&tensor, cfg.jaccard_pseudocount);
-    let outrigger_events = extract_outrigger_se_mxe(&tensor, 5_000);
+    let (jaccard_rows, outrigger_events) = rayon::join(
+        || compute_fraser2_jaccard(&tensor, cfg.jaccard_pseudocount),
+        || extract_outrigger_se_mxe(&tensor, 5_000),
+    );
 
     AlignBatchSummary {
         total_fragments,
@@ -248,8 +250,9 @@ fn align_fragment_pair(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
-    let mut m1 = align_single_mate(index, r1, cfg, scratch);
-    let mut m2 = align_single_mate(index, r2, cfg, scratch);
+    let mut m1 = align_single_mate(index, r1, false, cfg, scratch);
+    let prefer_rc = m1.as_ref().is_some_and(|m| !m.is_rc);
+    let mut m2 = align_single_mate(index, r2, prefer_rc, cfg, scratch);
 
     match (m1, m2) {
         (Some(a), None) => {
@@ -412,22 +415,25 @@ fn select_mates_to_merge<'a>(
 fn align_single_mate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
+    prefer_rc: bool,
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
     if usize::from(read.len) < SYNCMER_K {
         return None;
     }
-    let mut best = try_align_oriented(index, read, (false, 1), cfg, scratch);
+    let rc = read.revcomp();
+    let (first_read, second_read) = if prefer_rc { (&rc, read) } else { (read, &rc) };
+    let mut best = try_align_oriented(index, first_read, (prefer_rc, 1), cfg, scratch);
     if best.as_ref().is_some_and(|m| {
         m.edit_distance == 0
             || (m.core_edits == 0
                 && usize::from(m.r_end - m.r_start) * 3 >= usize::from(read.len) * 2
-                && is_adapter_3p_at(read, usize::from(m.r_end)))
+                && is_adapter_3p_at(first_read, usize::from(m.r_end)))
     }) {
         return best;
     }
-    let min_rc_votes = if best
+    let min_second_votes = if best
         .as_ref()
         .is_some_and(|m| m.core_edits == 0 && m.edit_distance <= 3)
     {
@@ -435,8 +441,13 @@ fn align_single_mate(
     } else {
         1
     };
-    let rc = read.revcomp();
-    if let Some(rev) = try_align_oriented(index, &rc, (true, min_rc_votes), cfg, scratch) {
+    if let Some(rev) = try_align_oriented(
+        index,
+        second_read,
+        (!prefer_rc, min_second_votes),
+        cfg,
+        scratch,
+    ) {
         update_best_mate(&mut best, rev);
     }
     best
@@ -469,7 +480,10 @@ fn try_align_oriented(
     }
 
     let (g_cands, n_g) = top_genomic_diagonals(&scratch.g_hits, is_rc);
-    let mut strong_multi_seed = min_votes > 1;
+    let mut strong_multi_seed = min_votes > 1
+        || best
+            .as_ref()
+            .is_some_and(|b| b.junc_cnt > 0 && b.edit_distance <= 2 && b.soft_clipped == 0);
     for &(gc, votes) in &g_cands[..n_g] {
         if strong_multi_seed && votes <= 1 {
             break;
@@ -507,7 +521,7 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
     let Some(b) = best else {
         return true;
     };
-    if b.edit_distance == 0 {
+    if b.edit_distance < 3 {
         return false;
     }
     if b.core_edits > 0 {
