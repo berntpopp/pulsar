@@ -352,3 +352,13 @@ size = 1949602
 licence = "CC BY 4.0 (SG-NEx) / MIT (nf-core/test-datasets)"
 doi = "10.5281/zenodo.4159715"
 citation = "SG-NEx K562 direct cDNA replicate 4 minimap2 reference alignment BAM"
+
+[[files]]
+id = "pacbio_alz_isoseq_ccs_fq"
+path = "nanoseq/alz.ccs.fastq.gz"
+url = "https://raw.githubusercontent.com/nf-core/test-datasets/modules/data/genomics/homo_sapiens/pacbio/fastq/alz.ccs.fastq.gz"
+sha256 = "125049a353c9941226dcdf8fc4ee4207b04a36dbb32e776ba6d7927cc5fe6225"
+size = 169697
+licence = "MIT (nf-core/test-datasets) / PacBio Open Data"
+doi = "10.1038/s41587-020-0439-x"
+citation = "PacBio Iso-Seq Alzheimer human brain CCS (HiFi) full-length RNA-seq reads"
