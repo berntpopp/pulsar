@@ -10,6 +10,7 @@ use crate::aligner::{
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, FragmentLocus};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splicing::{
     AlignedSpan, CandidateJunction, HaplotypeTag, SpliceTensorConfig, SpliceTensorShard,
@@ -56,6 +57,62 @@ pub fn align_long_batch<S: AsRef<[u8]> + Sync>(
         .map(|(cid, chunk)| run_long_chunk(index, chunk, cid * chunk_len, cfg))
         .collect();
     finalize_long_batch(reads.len(), parts, cfg)
+}
+
+/// Align a batch of long RNA-seq reads, perform native VCF-free variant discovery, `ADAR` `A-to-I`
+/// filtering, read-backed `MEC` haplotype phasing (`PS:i`, `HP:i`), and return both the phased
+/// [`AlignBatchSummary`] and [`NativePhasingReport`].
+#[must_use]
+pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
+    index: &VariantSplicedIndex,
+    reads: &[S],
+    cfg: &AlignConfig,
+    phase_cfg: &PhasingConfig,
+) -> (AlignBatchSummary, NativePhasingReport) {
+    let mut alignments: Vec<Option<LongReadAlignment>> = reads
+        .par_iter()
+        .map(|r| align_long_read(index, r.as_ref(), cfg))
+        .collect();
+    let phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
+    let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
+        min_anchor: cfg.min_splice_anchor,
+    });
+    let (mut mapped, mut spliced, mut alt_phased) = (0usize, 0usize, 0usize);
+    let mut loci = Vec::with_capacity(reads.len());
+    for (idx, aln_opt) in alignments.into_iter().enumerate() {
+        let Some(aln) = aln_opt else { continue };
+        mapped += 1;
+        let is_spliced = !aln.junctions.is_empty();
+        if is_spliced {
+            spliced += 1;
+        }
+        if aln.haplotype == HaplotypeTag::AltH1 {
+            alt_phased += 1;
+        }
+        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &aln.junctions);
+        loci.push((
+            idx,
+            FragmentLocus {
+                chrom_id: aln.chrom_id,
+                start: aln.start,
+                end: aln.end,
+                edit_distance: 0,
+                is_spliced,
+            },
+        ));
+    }
+    let summary = finalize_long_batch(
+        reads.len(),
+        vec![LongWorkerOut {
+            shard,
+            mapped,
+            spliced,
+            alt_phased,
+            loci,
+        }],
+        cfg,
+    );
+    (summary, phasing_report)
 }
 
 struct LongWorkerOut {

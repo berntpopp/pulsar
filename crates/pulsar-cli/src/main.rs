@@ -8,7 +8,8 @@ use std::process::{Command, ExitCode};
 
 use pulsar_core::seq::{PackedRead2Bit, SYNCMER_K};
 use pulsar_eval::long_read::{
-    H7LongReadReport, run_custom_long_benchmark, run_h7_long_read_validation,
+    H7LongReadReport, H8NativePhasingReport, run_custom_long_benchmark_with_outputs,
+    run_h7_long_read_validation, run_h8_native_phasing_validation,
 };
 use pulsar_eval::real_data::{
     CustomGenomeBenchSpec, EvalError, H5RealDataReport, run_custom_genome_benchmark,
@@ -46,6 +47,7 @@ enum SmokeTarget {
     H4,
     H5,
     H7,
+    H8,
 }
 
 #[derive(Debug, Clone)]
@@ -111,9 +113,16 @@ fn try_main() -> Result<(), CliError> {
 
 const fn usage_text() -> &'static str {
     "Usage:\n  \
-     pulsar smoke <all|h1|h2|h3|h4|h5|h7> [--quick] [--no-write] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-genefoundry <out.json>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8> [--quick] [--no-write] [--repo-root <dir>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-genefoundry <out.json>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
+}
+
+#[derive(Default)]
+struct LongBenchExtras {
+    long_fqs: Vec<PathBuf>,
+    out_phased_vcf: Option<PathBuf>,
+    out_asj: Option<PathBuf>,
 }
 
 fn next_arg_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
@@ -140,9 +149,9 @@ fn empty_bench_spec() -> CustomGenomeBenchSpec {
 
 fn parse_bench_args(
     args: &[String],
-) -> Result<(CustomGenomeBenchSpec, Vec<PathBuf>, Option<PathBuf>), CliError> {
+) -> Result<(CustomGenomeBenchSpec, LongBenchExtras, Option<PathBuf>), CliError> {
     let mut spec = empty_bench_spec();
-    let mut long_fqs = Vec::new();
+    let mut extras = LongBenchExtras::default();
     let (mut has_fasta, mut json_out, mut idx) = (false, None, 0usize);
     while idx < args.len() {
         let flag = args[idx].as_str();
@@ -159,9 +168,15 @@ fn parse_bench_args(
             "--out-genefoundry" => {
                 spec.out_genefoundry = Some(next_arg_path(args, &mut idx, flag)?);
             }
+            "--out-phased-vcf" => {
+                extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, flag)?);
+            }
+            "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, flag)?),
             "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
             "--json" => json_out = Some(next_arg_path(args, &mut idx, flag)?),
-            "--long" => long_fqs.push(next_arg_path(args, &mut idx, "--long")?),
+            "--long" => extras
+                .long_fqs
+                .push(next_arg_path(args, &mut idx, "--long")?),
             "--pair" => {
                 let r1 = next_arg_path(args, &mut idx, "--pair <r1>")?;
                 let r2 = next_arg_path(args, &mut idx, "--pair <r2>")?;
@@ -181,12 +196,12 @@ fn parse_bench_args(
             "--fasta <ref.fa> is required".to_owned(),
         ));
     }
-    Ok((spec, long_fqs, json_out))
+    Ok((spec, extras, json_out))
 }
 
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
-    let (spec, long_fqs, json_out) = parse_bench_args(args)?;
-    let json_text = if long_fqs.is_empty() {
+    let (spec, extras, json_out) = parse_bench_args(args)?;
+    let json_text = if extras.long_fqs.is_empty() {
         let (report, gf_records) = run_custom_genome_benchmark(&spec)?;
         if let Some(gf_p) = &spec.out_genefoundry {
             if let Some(parent) = gf_p.parent() {
@@ -196,11 +211,12 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         }
         serde_json::to_string_pretty(&report)?
     } else {
-        let val = run_custom_long_benchmark(
+        let val = run_custom_long_benchmark_with_outputs(
             &spec.fasta,
             spec.gtf.as_deref(),
-            &long_fqs,
+            &extras.long_fqs,
             spec.primary_only,
+            (extras.out_phased_vcf.as_deref(), extras.out_asj.as_deref()),
         )?;
         serde_json::to_string_pretty(&val)?
     };
@@ -230,6 +246,7 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
             "h4" => target = SmokeTarget::H4,
             "h5" => target = SmokeTarget::H5,
             "h7" => target = SmokeTarget::H7,
+            "h8" => target = SmokeTarget::H8,
             "--quick" => scale = SmokeScale::Quick,
             "--no-write" => write_results = false,
             "--repo-root" => {
@@ -301,6 +318,9 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     }
     if matches!(opts.target, SmokeTarget::All | SmokeTarget::H7) {
         exec_h7(&opts, &sha)?;
+    }
+    if matches!(opts.target, SmokeTarget::All | SmokeTarget::H8) {
+        exec_h8(&opts, &sha)?;
     }
     Ok(())
 }
@@ -481,6 +501,23 @@ fn exec_h7(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         title: "H7 — Real Human Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA` on `GRCh38 chr22`)",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h7",
         seed: "Deterministic single-pass syncmer DP chaining + BTreeMap reduction",
+        gate_passed: r.pass,
+    };
+    persist_and_print(opts, sha, &spec, &serde_json::to_value(&r)?, &body)
+}
+
+fn exec_h8(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
+    let max_reads = match opts.scale {
+        SmokeScale::Quick => Some(128usize),
+        SmokeScale::Full => None,
+    };
+    let r: H8NativePhasingReport = run_h8_native_phasing_validation(&opts.repo_root, max_reads)?;
+    let body = r.markdown_summary();
+    let spec = ArtifactSpec {
+        stem: "H8_native_rna_phasing",
+        title: "H8 — Native VCF-Free RNA-seq Variant Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE`",
+        command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h8",
+        seed: "Deterministic 2-stage 7-mer local probe + MaxST/1-flip MEC + BH-FDR",
         gate_passed: r.pass,
     };
     persist_and_print(opts, sha, &spec, &serde_json::to_value(&r)?, &body)

@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use pulsar_eval::long_read::{run_custom_long_benchmark, run_h7_long_read_validation};
+use pulsar_eval::long_read::{
+    run_custom_long_benchmark, run_h7_long_read_validation, run_h8_native_phasing_validation,
+};
 use pulsar_eval::real_data::run_h5_real_data_validation;
 
 fn find_workspace_root() -> Result<PathBuf, String> {
@@ -93,5 +95,12 @@ fn test_h7_long_read_rnaseq_validation() -> Result<(), Box<dyn std::error::Error
         assert!(pb.mapped_reads >= 95);
         assert!(pb.spliced_reads >= 80);
     }
+
+    let h8 = run_h8_native_phasing_validation(&repo_root, Some(500))?;
+    assert!(h8.pass, "H8 native RNA phasing gate must pass");
+    assert!(h8.total_germline_het_snps >= 10);
+    assert!(h8.total_phase_sets >= 2);
+    assert!(h8.total_phased_reads >= 30);
+    assert!(h8.markdown_summary().contains("PASS"));
     Ok(())
 }

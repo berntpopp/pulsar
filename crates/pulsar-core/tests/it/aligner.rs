@@ -366,3 +366,67 @@ fn long_read_multi_exon_chaining_ase_and_terminal_rescue() {
     assert_eq!(batch.spliced_fragments, 2);
     assert_eq!(batch.vcf_alt_phased_fragments, 1);
 }
+
+#[test]
+fn native_vcf_free_rna_phasing_discriminates_adar_atoi_and_calls_cis_asj() {
+    use pulsar_core::aligner::align_long_batch_with_phasing;
+    use pulsar_core::phasing::{AsjClass, PhasingConfig, VariantClass};
+
+    let (mut ref_seq, snp1_pos, alt1_base, _) = build_long_read_test_index();
+    ref_seq[9_150] = b'C';
+    ref_seq[5_037..=5_043].copy_from_slice(b"GCTAGCT");
+    let txs = [
+        vec![(1_800, 2_200), (5_000, 5_080), (9_000, 9_300)],
+        vec![(1_800, 2_200), (9_000, 9_300)],
+    ]
+    .map(|exons| IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons,
+    });
+    let vcf_free_index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr22".to_owned(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &txs,
+    );
+    let mut reads = Vec::new();
+    for i in 0..8usize {
+        let mut h_alt = ref_seq[1_980..2_200].to_vec();
+        h_alt[snp1_pos as usize - 1_980] = alt1_base;
+        h_alt.extend_from_slice(&ref_seq[9_000..9_280]);
+        h_alt[220 + 150] = b'T';
+        reads.push(h_alt);
+
+        let mut h_ref = ref_seq[1_980..2_200].to_vec();
+        let mut ex2 = ref_seq[5_000..5_080].to_vec();
+        if i % 2 == 0 {
+            ex2[40] = b'G';
+        }
+        h_ref.extend_from_slice(&ex2);
+        h_ref.extend_from_slice(&ref_seq[9_000..9_280]);
+        reads.push(h_ref);
+    }
+    let pcfg = PhasingConfig {
+        min_depth: 4,
+        ..PhasingConfig::default()
+    };
+    let (summary, ph) =
+        align_long_batch_with_phasing(&vcf_free_index, &reads, &AlignConfig::default(), &pcfg);
+    assert_eq!(summary.mapped_fragments, 16);
+    assert!(ph.germline_het_count >= 2);
+    assert!(
+        ph.variants
+            .iter()
+            .any(|v| v.pos_0b == 5_040 && v.class == VariantClass::RnaEditAtoI)
+    );
+    assert!(ph.phase_sets[0].genomic_span_bp >= 7_000);
+    assert!(ph.phased_reads >= 12);
+    assert!(
+        ph.asj_rows
+            .iter()
+            .any(|r| r.classification == AsjClass::CisAlleleSpecific)
+    );
+}
