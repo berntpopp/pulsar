@@ -90,6 +90,10 @@ fn try_main() -> Result<(), CliError> {
         "smoke" => run_smoke_cmd(&args[1..]),
         "bench" => run_bench_cmd(&args[1..]),
         "ga4gh-header" => run_ga4gh_cmd(&args[1..]),
+        "--version" | "-V" | "version" => {
+            emit_stdout(concat!("pulsar ", env!("CARGO_PKG_VERSION")));
+            Ok(())
+        }
         "--help" | "-h" | "help" => {
             emit_stdout(usage_text());
             Ok(())

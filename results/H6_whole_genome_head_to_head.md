@@ -11,7 +11,7 @@
 
 All three aligners were benchmarked head-to-head on 32-thread `x86_64` SLURM compute nodes (`Linux 5.14`, local RAM-backed `/tmp` scratch with page-cache pre-warming so zero network/disk I/O latency affected timed runs) against the **`3,088,286,401 bp` (`3.09 Gbp`) human `GRCh38.p13` primary assembly (`25` canonical chromosomes: `chr1..chr22, chrX, chrY, chrM`)** and **`GENCODE v33` human transcriptome (`227,912` transcripts — identical transcript count parsed by both `PULSAR` and `STAR 2.7.11b`)**:
 
-| Benchmark Stage / Workload (`32` Threads) | `PULSAR 0.1.0` (`Xeon E5-2667 v4` / `Xeon Gold 6130`) | `STAR 2.7.11b` (`STAR-avx2 --runThreadN 32`) | `minimap2 2.28-r1209` (`-ax splice -t 32`) | `PULSAR` Speedup |
+| Benchmark Stage / Workload (`32` Threads) | `PULSAR 0.2.0` (`Xeon E5-2667 v4` / `Xeon Gold 6130`) | `STAR 2.7.11b` (`STAR-avx2 --runThreadN 32`) | `minimap2 2.28-r1209` (`-ax splice -t 32`) | `PULSAR` Speedup |
 |---|---:|---:|---:|---:|
 | **Whole-Genome Index Build (`GRCh38` `3.09 Gbp`, ref-only)** | **`18.70 s`** (`165.11 Mbp/s`, `421.9M` seeds) / `31.89 s` (`6130`) | — | `132.80 s` (`167.2M` minimizers) | **`4.16x`–`7.10x` vs `minimap2`** |
 | **Whole-Genome + `GENCODE v33` (`227,912` tx) + `dbSNP146` Index Build** | **`19.02 s`** (`162.34 Mbp/s`, **`565,897` canonical intron windows**, `431.5M` seeds) / `33.16 s` (`6130`) | `> 1,400 s` (`~2,160 s` / `36 min` for `130` SA chunks, `5.88B` SA indices) | N/A (no GTF/VCF index) | **`> 42x`–`113x` vs `STAR`** |
@@ -33,7 +33,7 @@ All three aligners were benchmarked head-to-head on 32-thread `x86_64` SLURM com
 
 ### A. `AMD Ryzen 9 9950X` (`Zen 5`, `16C/32T`, `AVX-512`) — `PULSAR` vs `minimap2 2.28`
 
-| Workload (`32` Threads, Local `/tmp` RAM Disk) | `PULSAR 0.1.0` | `minimap2 2.28` (`-ax splice -t 32 > /dev/null`) | `PULSAR` Advantage |
+| Workload (`32` Threads, Local `/tmp` RAM Disk) | `PULSAR 0.2.0` | `minimap2 2.28` (`-ax splice -t 32 > /dev/null`) | `PULSAR` Advantage |
 |---|---:|---:|---:|
 | **`GRCh38 chr22` (`50.82 Mbp`) Index Build** | **`113.8 ms`** (`446.60 Mbp/s`, `558.5 MiB` RSS) | `864.0 ms` (`58.82 Mbp/s`, `661.8 MiB` RSS) | **`7.59x` faster** (`15.6%` less RAM) |
 | **`Geuvadis chrX` (`40,000` PE reads) — Alignment Kernel** | **`10.68 ms`** (**`3,746,535 frags/s`**, `39,992 / 40,000` [`99.98%`] mapped, `18,492` spliced, `99.94%` `STAR` junction recall) | `265.0 ms` (`150,943 frags/s`) | **`24.8x` faster kernel** |
@@ -43,7 +43,7 @@ All three aligners were benchmarked head-to-head on 32-thread `x86_64` SLURM com
 
 ### B. `Intel Xeon` (`32` Threads, `/tmp` RAM Disk) — `PULSAR` vs `STAR 2.7.11b` (`Geuvadis chrX` + `409` GTF Transcripts)
 
-| Workload (`32` Threads, `/tmp` RAM Disk) | `PULSAR 0.1.0` (`E5-2667 v4` / `Gold 6130`) | `STAR 2.7.11b` (`--outSAMtype None`) | `STAR 2.7.11b` (`--outSAMtype BAM Unsorted`) | `PULSAR` Advantage |
+| Workload (`32` Threads, `/tmp` RAM Disk) | `PULSAR 0.2.0` (`E5-2667 v4` / `Gold 6130`) | `STAR 2.7.11b` (`--outSAMtype None`) | `STAR 2.7.11b` (`--outSAMtype BAM Unsorted`) | `PULSAR` Advantage |
 |---|---:|---:|---:|---:|
 | **`chrX` + `409` GTF Index Build** | **`30.9 ms`** (`1,187` canonical intron windows, `67.9 MiB` RSS) / `53.8 ms` (`6130`) | `3,350.0 ms` (`148.1 MiB` RSS) | `3,350.0 ms` (`148.1 MiB` RSS) | **`62.3x`–`108.4x` faster, `2.18x` less RAM** |
 | **`40,000` PE Reads — Alignment** | **`31.7 ms`** (**`1,260,405 frags/s`**, `0.16 s` wall, `39,992` mapped, `18,492` spliced, **`67.9 MiB` RSS**) | `7,000 ms` (`7.64 s` wall, `5,236 frags/s`, `39,990` mapped, `3,254.0 MiB` RSS) | — | **`146.3x`–`220.8x` faster kernel (`27.3x`–`47.8x` wall), `47.9x` less RAM** |
