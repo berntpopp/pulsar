@@ -1,7 +1,8 @@
 use pulsar_core::splicing::{
-    AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, FragmentObservation, HaplotypeTag,
-    PackedJunctionKey, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
-    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
+    AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, FragmentObservation,
+    Fraser2OutlierConfig, HaplotypeTag, PackedJunctionKey, ReducedSpliceTensor, SpliceStrand,
+    SpliceTensorConfig, SpliceTensorShard, call_fraser2_cohort_outliers, compute_fraser2_jaccard,
+    extract_outrigger_se_mxe, reduce_splice_shards,
 };
 use serde::Deserialize;
 
@@ -197,7 +198,7 @@ fn fraser2_intron_jaccard_detects_timmdc1_cryptic_exon_outlier_and_extracts_se_m
     verify_outrigger_se_mxe_motifs();
 }
 
-fn jaccard_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> f64 {
+fn tensor_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> ReducedSpliceTensor {
     let mut shard = SpliceTensorShard::new(SpliceTensorConfig::default());
     for j in &fx.junctions {
         let chrom_id = u8::from(j.chrom == "chr3");
@@ -218,7 +219,11 @@ fn jaccard_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> f64 {
             shard.add_direct_unsplit_site_count(chrom_id, s.start_1b, u);
         }
     }
-    let tensor = reduce_splice_shards(&[shard]);
+    reduce_splice_shards(&[shard])
+}
+
+fn jaccard_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> f64 {
+    let tensor = tensor_for_fixture_sample(fx, sample_idx);
     let rows = compute_fraser2_jaccard(&tensor, DEFAULT_JACCARD_PSEUDOCOUNT);
     rows.iter()
         .find(|r| {
@@ -227,6 +232,42 @@ fn jaccard_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> f64 {
                 && r.key.acceptor_pos() == 119_234_706
         })
         .map_or(0.0, |r| r.jaccard)
+}
+
+#[test]
+fn fraser2_cohort_beta_binomial_identifies_timmdc1_and_mcoln1_clinical_outliers() {
+    let raw = include_str!("../../../../fixtures/fraser_timmdc1_mcoln1_counts.json");
+    let fx: FraserFixture = serde_json::from_str(raw).unwrap_or(FraserFixture {
+        junctions: Vec::new(),
+        sites: Vec::new(),
+    });
+    let cohort: Vec<ReducedSpliceTensor> = (0..12)
+        .map(|idx| tensor_for_fixture_sample(&fx, idx))
+        .collect();
+    let cfg = Fraser2OutlierConfig::default();
+    assert_eq!(call_fraser2_cohort_outliers(&cohort[..2], &cfg).len(), 0);
+
+    let outliers = call_fraser2_cohort_outliers(&cohort, &cfg);
+    assert!(outliers.len() >= 7);
+    let find_call = |sample_idx: usize, chrom_id: u8, donor: u32, acc: u32| {
+        outliers.iter().find(|o| {
+            o.sample_idx == sample_idx
+                && o.row.key.chrom_id() == chrom_id
+                && o.row.key.donor_pos() == donor
+                && o.row.key.acceptor_pos() == acc
+        })
+    };
+
+    for sample_idx in [0usize, 1] {
+        let cryptic_acc = find_call(sample_idx, 1, 119_232_566, 119_234_706);
+        assert!(cryptic_acc.is_some_and(|o| o.delta_jaccard > 0.45 && o.padj_fdr < 1e-12));
+        let cryptic_don = find_call(sample_idx, 1, 119_234_786, 119_236_051);
+        assert!(cryptic_don.is_some_and(|o| o.delta_jaccard > 0.45 && o.padj_fdr < 1e-12));
+        let canonical_loss = find_call(sample_idx, 1, 119_232_566, 119_236_051);
+        assert!(canonical_loss.is_some_and(|o| o.delta_jaccard < -0.45 && o.padj_fdr < 1e-12));
+    }
+    let mcoln1_ir = find_call(2, 0, 7_592_514, 7_592_749);
+    assert!(mcoln1_ir.is_some_and(|o| o.delta_jaccard < -0.45 && o.padj_fdr < 1e-12));
 }
 
 fn verify_outrigger_se_mxe_motifs() {

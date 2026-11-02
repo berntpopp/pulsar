@@ -476,49 +476,53 @@ pub struct Fraser2JaccardRow {
     pub jaccard: f64,
 }
 
-/// Compute `FRASER 2.0` Intron Jaccard Index `J_{d,a}` across all observed junctions.
-#[must_use]
-pub fn compute_fraser2_jaccard(
-    tensor: &ReducedSpliceTensor,
-    pseudocount: f64,
-) -> Vec<Fraser2JaccardRow> {
+type SiteSplitSums = (FxHashMap<(u8, u32), u32>, FxHashMap<(u8, u32), u32>);
+
+fn build_site_split_sums(tensor: &ReducedSpliceTensor) -> SiteSplitSums {
     let mut donor_sums: FxHashMap<(u8, u32), u32> = FxHashMap::default();
     let mut acceptor_sums: FxHashMap<(u8, u32), u32> = FxHashMap::default();
-
     for (&k, acc) in &tensor.junctions {
         *donor_sums.entry((k.chrom_id(), k.donor_pos())).or_insert(0) += acc.split;
         *acceptor_sums
             .entry((k.chrom_id(), k.acceptor_pos()))
             .or_insert(0) += acc.split;
     }
+    (donor_sums, acceptor_sums)
+}
 
-    let mut keys: Vec<PackedJunctionKey> = tensor.junctions.keys().copied().collect();
-    keys.sort_unstable();
-
-    let mut rows = Vec::with_capacity(keys.len());
-    for k in keys {
-        let acc = tensor.junctions.get(&k).copied().unwrap_or_default();
-        let d_sum = donor_sums
-            .get(&(k.chrom_id(), k.donor_pos()))
-            .copied()
-            .unwrap_or(acc.split);
-        let a_sum = acceptor_sums
-            .get(&(k.chrom_id(), k.acceptor_pos()))
-            .copied()
-            .unwrap_or(acc.split);
-        let u_d = tensor.unsplit_at(k.chrom_id(), k.donor_pos());
-        let u_a = tensor.unsplit_at(k.chrom_id(), k.acceptor_pos());
-        let denom_raw = u64::from(d_sum) + u64::from(a_sum) - u64::from(acc.split)
-            + u64::from(u_d)
-            + u64::from(u_a);
-        #[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
-        let denom = (denom_raw as f64) + 2.0 * pseudocount;
-        let jaccard = if denom > 0.0 {
-            (f64::from(acc.split) + pseudocount) / denom
-        } else {
-            0.0
-        };
-        rows.push(Fraser2JaccardRow {
+#[inline]
+fn eval_sample_jaccard_at(
+    tensor: &ReducedSpliceTensor,
+    sums: &SiteSplitSums,
+    k: PackedJunctionKey,
+    pseudocount: f64,
+) -> (Fraser2JaccardRow, u32) {
+    let acc = tensor.junctions.get(&k).copied().unwrap_or_default();
+    let d_sum = sums
+        .0
+        .get(&(k.chrom_id(), k.donor_pos()))
+        .copied()
+        .unwrap_or(acc.split);
+    let a_sum = sums
+        .1
+        .get(&(k.chrom_id(), k.acceptor_pos()))
+        .copied()
+        .unwrap_or(acc.split);
+    let u_d = tensor.unsplit_at(k.chrom_id(), k.donor_pos());
+    let u_a = tensor.unsplit_at(k.chrom_id(), k.acceptor_pos());
+    let denom_raw = u64::from(d_sum) + u64::from(a_sum) - u64::from(acc.split)
+        + u64::from(u_d)
+        + u64::from(u_a);
+    #[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
+    let denom = (denom_raw as f64) + 2.0 * pseudocount;
+    let jaccard = if denom > 0.0 && denom_raw > 0 {
+        (f64::from(acc.split) + pseudocount) / denom
+    } else {
+        0.0
+    };
+    let total_denom = u32::try_from(denom_raw).unwrap_or(u32::MAX);
+    (
+        Fraser2JaccardRow {
             key: k,
             split_count: acc.split,
             h1_alt_count: acc.h1_alt,
@@ -528,7 +532,152 @@ pub fn compute_fraser2_jaccard(
             unsplit_donor: u_d,
             unsplit_acceptor: u_a,
             jaccard,
-        });
+        },
+        total_denom,
+    )
+}
+
+/// Compute `FRASER 2.0` Intron Jaccard Index `J_{d,a}` across all observed junctions.
+#[must_use]
+pub fn compute_fraser2_jaccard(
+    tensor: &ReducedSpliceTensor,
+    pseudocount: f64,
+) -> Vec<Fraser2JaccardRow> {
+    let sums = build_site_split_sums(tensor);
+    let mut keys: Vec<PackedJunctionKey> = tensor.junctions.keys().copied().collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .map(|k| eval_sample_jaccard_at(tensor, &sums, k, pseudocount).0)
+        .collect()
+}
+
+/// Configuration for `FRASER 2.0` cohort Beta-Binomial outlier calling.
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+pub struct Fraser2OutlierConfig {
+    /// Intron Jaccard continuity pseudocount (`default = 0.1`).
+    pub pseudocount: f64,
+    /// Beta-binomial intra-class overdispersion prior (`default = 0.01`).
+    pub rho_dispersion: f64,
+    /// Minimum total Jaccard denominator `N_{i,j}` to test (`default = 10`).
+    pub min_coverage: u32,
+    /// Minimum effect size `|J_{i,j} - \mu_j|` cutoff (`default = 0.10`).
+    pub min_delta_jaccard: f64,
+    /// Maximum Benjamini-Hochberg adjusted FDR cutoff (`default = 0.10`).
+    pub max_fdr: f64,
+}
+
+impl Default for Fraser2OutlierConfig {
+    fn default() -> Self {
+        Self {
+            pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
+            rho_dispersion: 0.01,
+            min_coverage: 10,
+            min_delta_jaccard: 0.10,
+            max_fdr: 0.10,
+        }
     }
-    rows
+}
+
+/// Cohort-level `FRASER 2.0` aberrant splicing outlier call for `(sample_idx, key)`.
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fraser2CohortOutlier {
+    pub sample_idx: usize,
+    pub row: Fraser2JaccardRow,
+    pub total_denom: u32,
+    pub cohort_mean_jaccard: f64,
+    pub delta_jaccard: f64,
+    pub z_score: f64,
+    pub p_value: f64,
+    pub padj_fdr: f64,
+}
+
+#[inline]
+fn normal_two_sided_p(z: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 rational polynomial for erfc(|z| / sqrt(2))
+    let x = z.abs() * core::f64::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    (poly * (-x * x).exp()).clamp(0.0, 1.0)
+}
+
+/// Call `FRASER 2.0` Beta-Binomial splicing outliers across `S >= 3` [`ReducedSpliceTensor`] samples.
+#[must_use]
+pub fn call_fraser2_cohort_outliers(
+    cohort: &[ReducedSpliceTensor],
+    cfg: &Fraser2OutlierConfig,
+) -> Vec<Fraser2CohortOutlier> {
+    if cohort.len() < 3 {
+        return Vec::new();
+    }
+    // shortcut: fixed-rho cohort mean without autoencoder confounder regression, upgrade to SVD/IRLS when S > 50 multi-batch cohorts are added
+    #[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+    let n_samples_f = cohort.len() as f64;
+    let site_sums: Vec<SiteSplitSums> = cohort.iter().map(build_site_split_sums).collect();
+    let mut keys: Vec<PackedJunctionKey> = cohort
+        .iter()
+        .flat_map(|t| t.junctions.keys().copied())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+
+    let rho = cfg.rho_dispersion.clamp(1e-5, 0.99);
+    let mut tested = Vec::new();
+    for key in keys {
+        let obs: Vec<(Fraser2JaccardRow, u32)> = cohort
+            .iter()
+            .zip(&site_sums)
+            .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount))
+            .collect();
+        let mu = obs.iter().map(|(r, _)| r.jaccard).sum::<f64>() / n_samples_f;
+        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
+        for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
+            if denom < cfg.min_coverage {
+                continue;
+            }
+            let n_f = f64::from(denom);
+            let delta = row.jaccard - mu;
+            let var_bb = p_hat * (1.0 - p_hat) * (1.0 + (n_f - 1.0) * rho) / n_f;
+            let z = delta / var_bb.sqrt().max(1e-9);
+            tested.push(Fraser2CohortOutlier {
+                sample_idx,
+                row,
+                total_denom: denom,
+                cohort_mean_jaccard: mu,
+                delta_jaccard: delta,
+                z_score: z,
+                p_value: normal_two_sided_p(z),
+                padj_fdr: 1.0,
+            });
+        }
+    }
+    apply_bh_fdr_and_filter(&mut tested, cfg)
+}
+
+fn apply_bh_fdr_and_filter(
+    tested: &mut [Fraser2CohortOutlier],
+    cfg: &Fraser2OutlierConfig,
+) -> Vec<Fraser2CohortOutlier> {
+    tested.sort_unstable_by(|a, b| {
+        a.p_value
+            .total_cmp(&b.p_value)
+            .then_with(|| a.sample_idx.cmp(&b.sample_idx))
+            .then_with(|| a.row.key.cmp(&b.row.key))
+    });
+    #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
+    let m_f = tested.len() as f64;
+    let mut prev_fdr = 1.0_f64;
+    for (rank_0b, item) in tested.iter_mut().enumerate().rev() {
+        #[expect(clippy::cast_precision_loss, reason = "rank fits in f64")]
+        let rank_f = (rank_0b + 1) as f64;
+        prev_fdr = prev_fdr.min((item.p_value * m_f / rank_f).min(1.0));
+        item.padj_fdr = prev_fdr;
+    }
+    tested
+        .iter()
+        .copied()
+        .filter(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard)
+        .collect()
 }

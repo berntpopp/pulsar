@@ -116,6 +116,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "zerocopy",
 ]
 
 [[package]]

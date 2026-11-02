@@ -1,8 +1,31 @@
 //! 64-byte cache-line hash buckets, dual-bitplane VCF reference blocks, and CSR bubbles (Pillar III).
 
+#[doc(hidden)]
+pub use rayon;
 use rayon::prelude::*;
+#[doc(hidden)]
+pub use zerocopy;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::index_simd;
+
+/// Magic bytes identifying a binary 64B-aligned `.pidx` index file (`"PULSAR\x01\x00"`).
+pub const PIDX_MAGIC: [u8; 8] = *b"PULSAR\x01\x00";
+
+/// 64-byte cache-line-aligned header for zero-copy `.pidx` memory-mapped index files.
+#[repr(C, align(64))]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct PidxHeader {
+    pub magic: [u8; 8],
+    pub num_primary: u64,
+    pub num_overflow: u64,
+    pub num_blocks: u64,
+    pub total_seeds: u64,
+    pub meta_len: u64,
+    pub reserved: [u64; 2],
+}
+
+const _: () = assert!(size_of::<PidxHeader>() == 64);
 
 /// Sentinel mask (`bits[31..28] == 0xF`) separating direct coordinates (`< 4.026 Gbp`) from control records.
 pub const SENTINEL_NIBBLE_MASK: u64 = 0xF000_0000;
@@ -19,7 +42,7 @@ pub const MCS_TAG_MASK: u64 = 0xFFFF_FF80_0000_0000;
 
 /// 64-bit multiplexed seed/control record inside a `PulsarHashBucket`.
 #[repr(transparent)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct PulsarHashRecord(pub u64);
 
 impl PulsarHashRecord {
@@ -99,7 +122,7 @@ impl PulsarHashRecord {
 
 /// 64-byte hardware cache-line bucket (`8 x 64-bit` records = 1 AVX-512 `zmm` load).
 #[repr(C, align(64))]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct PulsarHashBucket {
     /// Eight 64-bit records aligned to a single CPU cache line.
     pub records: [PulsarHashRecord; 8],
@@ -117,7 +140,7 @@ impl PulsarHashBucket {
 
 /// 64-byte cache-line dual-allele reference block encoding 128 bp (`0.5 B/bp`).
 #[repr(C, align(64))]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct RefAltCacheBlock {
     /// Bit 0 of 2-bit `GRCh38` primary assembly (`128 bp`).
     pub ref_lo: [u64; 2],

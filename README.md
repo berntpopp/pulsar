@@ -1,6 +1,6 @@
 # `PULSAR` — Clean-Room Variant-Graph & Inline Aberrant-Splicing RNA-seq Aligner in Rust
 
-> **PULSAR** is a clean-room, hardware-sympathetic Rust (`1.99.1`, Edition `2024`) RNA-seq aligner combining Purine/Pyrimidine (`RY`) centered open syncmer pre-grouping, 64-byte AVX-512 cache-line hash buckets with 24-slot coroutine prefetching, horizontal AVX-512 abridged VCF/indel realignment, and inline zero-BAM `FRASER 2.0` Intron Jaccard + `Outrigger` `SE`/`MXE` splice tensor quantification.
+> **PULSAR** is a clean-room, hardware-sympathetic Rust (`1.99.1`, Edition `2024`) RNA-seq aligner combining Purine/Pyrimidine (`RY`) centered open syncmer pre-grouping, canonical intron-junction virtual mRNA window deduplication, 64-byte AVX-512 cache-line hash buckets with 24-slot coroutine prefetching and zero-copy `.pidx` `mmap`/`MAP_HUGETLB` serialization, horizontal AVX-512 abridged VCF/indel realignment with exact `I`/`D` CIGAR & inline `ASE` emission, multi-threaded `zlib-rs` BGZF `.bam` output, and inline zero-BAM `FRASER 2.0` Intron Jaccard + Beta-Binomial cohort outlier (`padj_fdr`) + `Outrigger` `SE`/`MXE` + GeneFoundry MCP quantification.
 
 ---
 
@@ -21,7 +21,7 @@
 ```text
 pulsar-core  (pure, sync, zero filesystem I/O: seq, binning, index, realign, splicing, aligner)
     ▲
-pulsar-io    (streaming FASTA/FASTQ.gz/GTF/VCF.gz/BAM v1, Linux HugePages, GA4GH refget/SAM v1.6/VRS v1.3)
+pulsar-io    (streaming FASTA/FASTQ.gz/GTF/VCF.gz/BAM v1, Parallel BGZF BAM writer, HugePages/.pidx mmap, GA4GH/GeneFoundry)
     ▲
 pulsar-eval  (H1–H4 hardware smoke-test suite, H5 real human RNA-seq + STAR/FRASER oracle, H6 whole-genome bench)
     ▲
@@ -42,11 +42,15 @@ python3 scripts/fetch_data.py
 # 3. Execute Zen 5 AVX-512 hardware & real-data smoke suite (writes results/H1..H5.md)
 RUSTFLAGS="-C target-cpu=native" ./scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke all
 
-# 4. Benchmark custom / whole-genome FASTA + GTF + VCF + paired-end FASTQ(s)
+# 4. Benchmark custom / whole-genome FASTA + GTF + VCF + paired-end FASTQ(s) with BAM / FRASER / GeneFoundry / .pidx outputs
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p pulsar-cli -- bench \
   --fasta data/raw/rnasplice_chrx/X.fa.gz \
   --gtf data/raw/rnasplice_chrx/genes_chrX.gtf \
-  --pair data/raw/rnasplice_chrx/ERR188383_chrX_1.fastq.gz data/raw/rnasplice_chrx/ERR188383_chrX_2.fastq.gz
+  --pair data/raw/rnasplice_chrx/ERR188383_chrX_1.fastq.gz data/raw/rnasplice_chrx/ERR188383_chrX_2.fastq.gz \
+  --out-bam /tmp/pulsar_out.bam \
+  --out-fraser /tmp/pulsar_fraser.tsv \
+  --out-genefoundry /tmp/pulsar_genefoundry.json \
+  --save-index /tmp/pulsar_chrx.pidx
 
 # 5. Emit GA4GH SAM v1.6 header with refget v2.0 `AN:ga4gh:SQ.<sha512t24u>` identifiers
 cargo run --release -p pulsar-cli -- ga4gh-header data/raw/rnavar/genome.fasta
@@ -58,12 +62,12 @@ cargo run --release -p pulsar-cli -- ga4gh-header data/raw/rnavar/genome.fasta
 
 | ID | Pillar / Benchmark | Measured Result | Report |
 |---|---|---|---|
-| **H1** | Lock-free two-stage WC-radix binning (`4M` keys, Zipf $\alpha=1.35$) | **`126.91 M keys/s`** (`143.83 M/s` uniform), **`3.64x`** vs shared `AtomicUsize`, `1.133x` skew slowdown | [`results/H1_ccd_skew_binning.md`](results/H1_ccd_skew_binning.md) |
-| **H2** | 64B `PulsarHashBucket` + 24-slot coroutine `_mm_prefetch` (`1.0 GiB` table) | **`218.50 M probes/s`** (`4K`) / **`196.59 M/s`** (`HugePage`), **`11.20x`** vs `SA` bsearch, **`4.04x`** vs `Sync`, `100%` parity | [`results/H2_mlp_graph_traversal.md`](results/H2_mlp_graph_traversal.md) |
-| **H3** | Horizontal AVX-512 abridged cascade (`vpshrdvq` + VCF mask + Micro-WFA + Hyyrö) | **`6.46 M reads/s`** (`154.74 ns/read`, 1T), **`352.19x`** vs scalar DP, **`100%`** (`2048/2048`) parity | [`results/H3_avx512_abridged_realign.md`](results/H3_avx512_abridged_realign.md) |
-| **H4** | Zero-BAM 4-KiB Anchor-Eroded `FRASER 2.0` Jaccard & `Outrigger` `SE`/`MXE` | **`240.25 M PE frags/s`**, **`100%`** split & unsplit parity on 3 clinical `FRASER 2.0` BAMs | [`results/H4_inline_fraser_jaccard.md`](results/H4_inline_fraser_jaccard.md) |
-| **H5** | Real human RNA-seq + VCF (`GM12878` `rnavar`, 4-sample `Geuvadis chrX`, `GRCh38 chr22`) | **`99.97%`** (`3515/3516`) & **`100.00%`** (`4000/4000`) `STAR` concordance at **`3.69 M PE frags/s`** (`1,488` `ALT`-phased); `chr22` indexed in **`104.8 ms`** (**`485.03 Mbp/s`**) | [`results/H5_real_data_e2e.md`](results/H5_real_data_e2e.md) |
-| **H6** | Whole-human-genome (`GRCh38` `3.09 Gbp` + `GENCODE v33` `227,912` tx) & `1M` PE (`2M` reads) vs `STAR 2.7.11b` & `minimap2 2.28` | `GRCh38` + `GENCODE v33` indexed in **`33.16 s`** (**`4.16x`** vs `minimap2`, **`> 42x`** vs `STAR`); `1M` PE aligned in **`3.038 s`** (`329.2K` frags/s = `1,185M/hr` on `GRCh38`, **`4.61x`–`5.93x`** kernel / **`12.7x`–`14.2x`** wall vs `STAR 2.7.11b`, **`10.67x`** kernel / **`21.59x`** wall vs `minimap2`); **`6.11 M frags/s`** (`163.5 ms` for `1M` PE) on `Zen 5` `chrX` (**`26.7x`** vs `minimap2`) | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
+| **H1** | Lock-free two-stage WC-radix binning (`4M` keys, Zipf $\alpha=1.35$) | **`133.73 M keys/s`** (`144.19 M/s` uniform), **`3.69x`** vs shared `AtomicUsize`, `1.078x` skew slowdown | [`results/H1_ccd_skew_binning.md`](results/H1_ccd_skew_binning.md) |
+| **H2** | 64B `PulsarHashBucket` + 24-slot coroutine `_mm_prefetch` (`1.0 GiB` table) | **`230.49 M probes/s`** (`Huge2M`) / **`227.62 M/s`** (`4K`), **`12.32x`** vs `SA` bsearch, **`3.45x`** vs `Sync`, `100%` parity | [`results/H2_mlp_graph_traversal.md`](results/H2_mlp_graph_traversal.md) |
+| **H3** | Horizontal AVX-512 abridged cascade (`vpshrdvq` + VCF mask + Micro-WFA + Hyyrö) | **`6.50 M reads/s`** (`153.93 ns/read`, 1T), **`335.17x`** vs scalar DP, **`100%`** (`2048/2048`) parity | [`results/H3_avx512_abridged_realign.md`](results/H3_avx512_abridged_realign.md) |
+| **H4** | Zero-BAM 4-KiB Anchor-Eroded `FRASER 2.0` Jaccard & `Outrigger` `SE`/`MXE` | **`253.67 M PE frags/s`**, **`100%`** split & unsplit parity on 3 clinical `FRASER 2.0` BAMs | [`results/H4_inline_fraser_jaccard.md`](results/H4_inline_fraser_jaccard.md) |
+| **H5** | Real human RNA-seq + VCF (`GM12878` `rnavar`, 4-sample `Geuvadis chrX`, `GRCh38 chr22`) | **`99.97%`** (`3515/3516`) & **`100.00%`** (`4000/4000`) `STAR` concordance, **`99.94%`** (`5018/5021`) unclipped split-read recall, **`74.49%`** exact `I`/`D` indel CIGAR match, **`3.75 M PE frags/s`**; `chr22` indexed in **`113.8 ms`** (**`446.6 Mbp/s`**) | [`results/H5_real_data_e2e.md`](results/H5_real_data_e2e.md) |
+| **H6** | Whole-human-genome (`GRCh38` `3.09 Gbp` + `GENCODE v33` `227,912` tx) & `1M` PE (`2M` reads) vs `STAR 2.7.11b` & `minimap2 2.28` | `GRCh38` + `GENCODE v33` (`565,897` canonical intron windows, `2.12x` reduction) indexed in **`19.02 s`** (**`4.16x`–`7.10x`** vs `minimap2`, **`> 42x`–`113x`** vs `STAR`); `1M` PE aligned in **`1.545 s`** (**`647.3K frags/s` = `2,330M/hr`** on `GRCh38`, **`527,525` spliced**, **`4.61x`–`11.65x`** kernel / **`14.2x`–`28.0x`** wall vs `STAR 2.7.11b`, **`10.67x`–`20.98x`** vs `minimap2`); **`5.93 M frags/s`** (`168.6 ms` for `1M` PE) on `Zen 5` `chrX` (**`25.9x`** vs `minimap2`) | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
 
 ---
 

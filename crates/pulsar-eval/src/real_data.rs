@@ -9,16 +9,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
-    align_paired_batch,
+    AlignBatchSummary, AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex,
+    align_pair_mates, align_paired_batch,
 };
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_io::bam_min::read_bam_fragments;
+use pulsar_core::splicing::Fraser2CohortOutlier;
+use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
-use pulsar_io::ga4gh::{append_paired_sam_records, format_sam_header};
+use pulsar_io::ga4gh::{
+    GeneFoundrySpliceRecord, append_paired_sam_records, build_genefoundry_records,
+    format_fraser2_tsv, format_sam_header,
+};
 use pulsar_io::gtf::read_gtf_transcripts;
+use pulsar_io::hugepage::write_pidx_raw_tables;
 use pulsar_io::vcf::read_vcf_variants;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -98,61 +103,31 @@ impl H5RealDataReport {
     pub fn markdown_summary(&self) -> String {
         let mut s = String::with_capacity(1_024);
         let (r, g) = (&self.rnavar, &self.geuvadis_chrx);
+        let (r_b, r_s, r_g) = (r.contig_bases, r.vcf_snps_loaded, r.gtf_transcripts);
+        let (r_tot, r_map, r_spl) = (r.total_fragments, r.mapped_fragments, r.spliced_fragments);
+        let (r_vcf, r_j) = (r.vcf_alt_phased_fragments, r.discovered_junctions);
+        let (r_conc, r_comp) = (r.star_locus_concordant, r.star_comparable_fragments);
+        let (r_fps, r_idx, r_aln) = (r.fragments_per_sec, r.index_ms, r.align_ms);
+        let (g_ns, g_tot, g_map) = (g.samples_aligned, g.total_fragments, g.mapped_fragments);
+        let (g_spl, g_j) = (g.spliced_fragments, g.total_jaccard_junctions);
+        let (g_se, g_mxe) = (g.outrigger_se_events, g.outrigger_mxe_events);
+        let (g_conc, g_comp) = (g.err188383_star_concordant, g.err188383_star_comparable);
+        let (r_pct, g_pct) = (
+            r.star_concordance_rate * 100.0,
+            g.err188383_concordance_rate * 100.0,
+        );
+        let (g_fps, g_idx, g_aln) = (g.fragments_per_sec, g.index_ms, g.align_ms);
         let _ = write!(
             s,
-            "# PULSAR `H5` Real Data Report\n\n\
-             ## `GIAB` `GM12878` `rnavar`\n\
-             - Bases: {}, SNPs: {}, GTFs: {}\n\
-             - Frags: {} (mapped: {}, spliced: {}, phased ALT: {})\n\
-             - `STAR` Concordance: {} / {} ({:.2}%), Discovered junctions: {}\n\
-             - Throughput: {:.1} frags/sec (index: {:.1} ms, align: {:.1} ms)\n\n\
-             ## `Geuvadis` `chrX_subset` Cohort\n\
-             - Samples: {}, Frags: {} (mapped: {}, spliced: {})\n\
-             - `FRASER` 2.0 junctions: {}, Outrigger SE: {}, Outrigger MXE: {}\n\
-             - `ERR188383` `STAR` Concordance: {} / {} ({:.2}%)\n\
-             - Throughput: {:.1} frags/sec (index: {:.1} ms, align: {:.1} ms)\n",
-            r.contig_bases,
-            r.vcf_snps_loaded,
-            r.gtf_transcripts,
-            r.total_fragments,
-            r.mapped_fragments,
-            r.spliced_fragments,
-            r.vcf_alt_phased_fragments,
-            r.star_locus_concordant,
-            r.star_comparable_fragments,
-            r.star_concordance_rate * 100.0,
-            r.discovered_junctions,
-            r.fragments_per_sec,
-            r.index_ms,
-            r.align_ms,
-            g.samples_aligned,
-            g.total_fragments,
-            g.mapped_fragments,
-            g.spliced_fragments,
-            g.total_jaccard_junctions,
-            g.outrigger_se_events,
-            g.outrigger_mxe_events,
-            g.err188383_star_concordant,
-            g.err188383_star_comparable,
-            g.err188383_concordance_rate * 100.0,
-            g.fragments_per_sec,
-            g.index_ms,
-            g.align_ms
+            "# PULSAR `H5` Real Data Report\n\n## `GIAB` `GM12878` `rnavar`\n- Bases: {r_b}, SNPs: {r_s}, GTFs: {r_g}\n- Frags: {r_tot} (mapped: {r_map}, spliced: {r_spl}, phased ALT: {r_vcf})\n- `STAR` Concordance: {r_conc} / {r_comp} ({r_pct:.2}%), Discovered junctions: {r_j}\n- Throughput: {r_fps:.1} frags/sec (index: {r_idx:.1} ms, align: {r_aln:.1} ms)\n\n## `Geuvadis` `chrX_subset` Cohort\n- Samples: {g_ns}, Frags: {g_tot} (mapped: {g_map}, spliced: {g_spl})\n- `FRASER` 2.0 junctions: {g_j}, Outrigger SE: {g_se}, Outrigger MXE: {g_mxe}\n- `ERR188383` `STAR` Concordance: {g_conc} / {g_comp} ({g_pct:.2}%)\n- Throughput: {g_fps:.1} frags/sec (index: {g_idx:.1} ms, align: {g_aln:.1} ms)\n"
         );
         if let Some(c) = &self.grch38_chr22 {
+            let (cn, tb, ab) = (&c.contig_name, c.total_bases, c.acgt_bases);
+            let (ts, pb, ob) = (c.total_seeds, c.primary_buckets, c.overflow_buckets);
+            let (ims, mbs) = (c.index_build_ms, c.mbp_per_sec);
             let _ = write!(
                 s,
-                "\n## `GRCh38` Chr22 Index\n\
-                 - `{}`: {} bp ({} ACGT), {} seeds, {} / {} buckets\n\
-                 - Build: {:.1} ms ({:.2} Mbp/sec)\n",
-                c.contig_name,
-                c.total_bases,
-                c.acgt_bases,
-                c.total_seeds,
-                c.primary_buckets,
-                c.overflow_buckets,
-                c.index_build_ms,
-                c.mbp_per_sec
+                "\n## `GRCh38` Chr22 Index\n- `{cn}`: {tb} bp ({ab} ACGT), {ts} seeds, {pb} / {ob} buckets\n- Build: {ims:.1} ms ({mbs:.2} Mbp/sec)\n"
             );
         }
         s
@@ -170,11 +145,9 @@ pub fn run_h5_real_data_validation(
 ) -> Result<H5RealDataReport, EvalError> {
     let rnavar = run_rnavar_benchmark(repo_root, max_pairs_per_sample)?;
     let geuvadis_chrx = run_geuvadis_chrx_benchmark(repo_root, max_pairs_per_sample)?;
-    let grch38_chr22 = if include_full_chr22 {
-        Some(run_grch38_chr22_benchmark(repo_root)?)
-    } else {
-        None
-    };
+    let grch38_chr22 = include_full_chr22
+        .then(|| run_grch38_chr22_benchmark(repo_root))
+        .transpose()?;
     Ok(H5RealDataReport {
         rnavar,
         geuvadis_chrx,
@@ -183,25 +156,19 @@ pub fn run_h5_real_data_validation(
 }
 
 fn check_exists(path: &Path) -> Result<(), EvalError> {
-    if path.exists() {
-        Ok(())
-    } else {
-        Err(EvalError::MissingData(path.display().to_string()))
-    }
+    path.exists()
+        .then_some(())
+        .ok_or_else(|| EvalError::MissingData(path.display().to_string()))
 }
 
 fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
     let mut map = FxHashMap::default();
     for (i, c) in contigs.iter().enumerate() {
         if let Ok(cid) = u8::try_from(i) {
+            let bare = c.name.strip_prefix("chr").unwrap_or(&c.name);
             map.insert(c.name.clone(), cid);
-            map.insert(
-                c.name.strip_prefix("chr").unwrap_or(&c.name).to_owned(),
-                cid,
-            );
-            if !c.name.starts_with("chr") {
-                map.insert(format!("chr{}", c.name), cid);
-            }
+            map.insert(bare.to_owned(), cid);
+            map.insert(format!("chr{bare}"), cid);
         }
     }
     map
@@ -212,31 +179,28 @@ fn load_transcripts(
     map: &FxHashMap<String, u8>,
 ) -> Result<Vec<IndexTranscript>, EvalError> {
     let (tx_models, _) = read_gtf_transcripts(gtf)?;
-    let mut out = Vec::with_capacity(tx_models.len());
-    for m in tx_models {
-        if let Some(&cid) = map.get(&m.chrom) {
-            out.push(IndexTranscript {
-                chrom_id: cid,
+    Ok(tx_models
+        .into_iter()
+        .filter_map(|m| {
+            map.get(&m.chrom).map(|&chrom_id| IndexTranscript {
+                chrom_id,
                 strand: m.strand,
                 exons: m.exons.iter().map(|e| (e.start, e.end)).collect(),
-            });
-        }
-    }
-    Ok(out)
+            })
+        })
+        .collect())
 }
 
 fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
-        if let Some(&cid) = map.get(&chrom) {
-            for (pos_0b, _, alt_base) in list {
-                snps.push(IndexSnp {
-                    chrom_id: cid,
-                    pos_0b,
-                    alt_base,
-                });
-            }
+        if let Some(&chrom_id) = map.get(&chrom) {
+            snps.extend(list.into_iter().map(|(pos_0b, _, alt_base)| IndexSnp {
+                chrom_id,
+                pos_0b,
+                alt_base,
+            }));
         }
     }
     Ok(snps)
@@ -496,6 +460,10 @@ pub struct CustomGenomeBenchSpec {
     pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
     pub primary_only: bool,
     pub out_sam: Option<PathBuf>,
+    pub out_bam: Option<PathBuf>,
+    pub out_fraser: Option<PathBuf>,
+    pub out_genefoundry: Option<PathBuf>,
+    pub save_index: Option<PathBuf>,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
@@ -515,6 +483,7 @@ pub struct CustomGenomeBenchReport {
     pub mapped_fragments: usize,
     pub spliced_fragments: usize,
     pub vcf_alt_phased_fragments: usize,
+    pub ase_informative_sites: usize,
     pub fraser_junctions: usize,
     pub align_ms: f64,
     pub fragments_per_sec: f64,
@@ -526,38 +495,163 @@ fn is_primary_contig_name(name: &str) -> bool {
         || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
 }
 
-fn write_sam_output(
-    sam_path: &Path,
-    contigs: &[IndexContig],
-    index: &VariantSplicedIndex,
-    pairs: &[FastqPair],
-) -> Result<(), EvalError> {
-    let fa_contigs: Vec<FastaContig> = contigs
+fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
+    std::fs::write(path, text).map_err(|source| {
+        EvalError::Io(IoError::File {
+            path: path.to_path_buf(),
+            source,
+        })
+    })
+}
+
+fn to_fa_contigs(contigs: &[IndexContig]) -> Vec<FastaContig> {
+    contigs
         .iter()
         .map(|c| FastaContig {
             name: c.name.clone(),
             seq: c.seq.clone(),
         })
-        .collect();
-    let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
-    let chrom_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
-    let cfg = AlignConfig::default();
-    for p in pairs {
-        let (m1, m2) = align_pair_mates(index, &p.r1, &p.r2, &cfg);
-        append_paired_sam_records(
-            &mut sam_text,
-            &p.id,
-            (&p.r1, &p.r2),
-            (m1.as_ref(), m2.as_ref()),
-            &chrom_names,
-        );
+        .collect()
+}
+
+fn write_alignment_outputs(
+    spec: &CustomGenomeBenchSpec,
+    contigs: &[IndexContig],
+    index: &VariantSplicedIndex,
+    pairs: &[FastqPair],
+) -> Result<(), EvalError> {
+    if spec.out_sam.is_none() && spec.out_bam.is_none() {
+        return Ok(());
     }
-    std::fs::write(sam_path, sam_text).map_err(|source| {
+    let fa_contigs = to_fa_contigs(contigs);
+    let cfg = AlignConfig::default();
+    let mates: Vec<_> = pairs
+        .iter()
+        .map(|p| align_pair_mates(index, &p.r1, &p.r2, &cfg))
+        .collect();
+    if let Some(sam_p) = &spec.out_sam {
+        let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
+        let chrom_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
+        for (p, (m1, m2)) in pairs.iter().zip(&mates) {
+            append_paired_sam_records(
+                &mut sam_text,
+                &p.id,
+                (&p.r1, &p.r2),
+                (m1.as_ref(), m2.as_ref()),
+                &chrom_names,
+            );
+        }
+        write_text_file(sam_p, &sam_text)?;
+    }
+    if let Some(bam_p) = &spec.out_bam {
+        write_paired_bam_file(bam_p, &fa_contigs, pairs, &mates)?;
+    }
+    Ok(())
+}
+
+fn save_pidx_if_requested(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+) -> Result<(), EvalError> {
+    let Some(pidx_p) = &spec.save_index else {
+        return Ok(());
+    };
+    let blocks: Vec<_> = index
+        .chroms
+        .iter()
+        .flat_map(|c| c.blocks.iter().copied())
+        .collect();
+    write_pidx_raw_tables(
+        pidx_p,
+        &index.hash_index.primary,
+        &index.hash_index.overflow,
+        &blocks,
+        index.total_seeds as u64,
+    )
+    .map_err(|source| {
         EvalError::Io(IoError::File {
-            path: sam_path.to_path_buf(),
+            path: pidx_p.clone(),
             source,
         })
     })
+}
+
+fn build_splicing_records_and_save_index(
+    spec: &CustomGenomeBenchSpec,
+    contigs: &[IndexContig],
+    index: &VariantSplicedIndex,
+    snps: &[IndexSnp],
+    summary: &AlignBatchSummary,
+) -> Result<Vec<GeneFoundrySpliceRecord>, EvalError> {
+    save_pidx_if_requested(spec, index)?;
+    if spec.out_fraser.is_none() && spec.out_genefoundry.is_none() {
+        return Ok(Vec::new());
+    }
+    let outliers: Vec<Fraser2CohortOutlier> = summary
+        .jaccard_rows
+        .iter()
+        .map(|r| {
+            let td = (r.donor_split_sum + r.acceptor_split_sum)
+                .saturating_sub(r.split_count)
+                .saturating_add(r.unsplit_donor + r.unsplit_acceptor);
+            Fraser2CohortOutlier {
+                sample_idx: 0,
+                row: *r,
+                total_denom: td,
+                cohort_mean_jaccard: r.jaccard,
+                delta_jaccard: 0.0,
+                z_score: 0.0,
+                p_value: 1.0,
+                padj_fdr: 1.0,
+            }
+        })
+        .collect();
+    let records =
+        build_genefoundry_records("SAMPLE_1", &to_fa_contigs(contigs), &outliers, snps, None);
+    if let Some(fr_p) = &spec.out_fraser {
+        write_text_file(fr_p, &format_fraser2_tsv(&records))?;
+    }
+    Ok(records)
+}
+
+fn build_bench_report(
+    index: &VariantSplicedIndex,
+    (gtf_transcripts, vcf_snps): (usize, usize),
+    (index_build_ms, align_ms): (f64, f64),
+    summary: &AlignBatchSummary,
+) -> CustomGenomeBenchReport {
+    let total_bases: usize = index.chroms.iter().map(|c| c.ref_seq.len()).sum();
+    let ase_informative_sites = summary
+        .jaccard_rows
+        .iter()
+        .filter(|r| r.h1_alt_count + r.h2_ref_count > 0)
+        .count();
+    #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
+    let index_mbp_per_sec = if index_build_ms > 0.0 {
+        (total_bases as f64) / (index_build_ms * 1_000.0)
+    } else {
+        0.0
+    };
+    CustomGenomeBenchReport {
+        contigs_indexed: index.chroms.len(),
+        total_bases,
+        gtf_transcripts,
+        vcf_snps,
+        virtual_windows: index.virtual_windows.len(),
+        total_seeds: index.total_seeds,
+        primary_buckets: index.hash_index.primary.len(),
+        overflow_buckets: index.hash_index.overflow.len(),
+        index_build_ms,
+        index_mbp_per_sec,
+        total_fragments: summary.total_fragments,
+        mapped_fragments: summary.mapped_fragments,
+        spliced_fragments: summary.spliced_fragments,
+        vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
+        ase_informative_sites,
+        fraser_junctions: summary.jaccard_rows.len(),
+        align_ms,
+        fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
+    }
 }
 
 /// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
@@ -566,7 +660,7 @@ fn write_sam_output(
 /// Returns [`EvalError`] if any input path cannot be read or parsed.
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
-) -> Result<CustomGenomeBenchReport, EvalError> {
+) -> Result<(CustomGenomeBenchReport, Vec<GeneFoundrySpliceRecord>), EvalError> {
     check_exists(&spec.fasta)?;
     let mut contigs = load_fasta_contigs(&spec.fasta)?;
     if spec.primary_only {
@@ -590,38 +684,17 @@ pub fn run_custom_genome_benchmark(
     let t0 = Instant::now();
     let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
     let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let total_bases: usize = index.chroms.iter().map(|c| c.ref_seq.len()).sum();
-
     let t1 = Instant::now();
     let summary = align_paired_batch(&index, &all_reads, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    if let Some(sam_p) = &spec.out_sam {
-        write_sam_output(sam_p, &contigs, &index, &raw_pairs)?;
-    }
-
-    #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
-    let index_mbp_per_sec = if index_build_ms > 0.0 {
-        (total_bases as f64) / (index_build_ms * 1_000.0)
-    } else {
-        0.0
-    };
-    Ok(CustomGenomeBenchReport {
-        contigs_indexed: index.chroms.len(),
-        total_bases,
-        gtf_transcripts: txs.len(),
-        vcf_snps: snps.len(),
-        virtual_windows: index.virtual_windows.len(),
-        total_seeds: index.total_seeds,
-        primary_buckets: index.hash_index.primary.len(),
-        overflow_buckets: index.hash_index.overflow.len(),
-        index_build_ms,
-        index_mbp_per_sec,
-        total_fragments: all_reads.len(),
-        mapped_fragments: summary.mapped_fragments,
-        spliced_fragments: summary.spliced_fragments,
-        vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
-        fraser_junctions: summary.jaccard_rows.len(),
-        align_ms,
-        fragments_per_sec: frags_per_sec(all_reads.len(), align_ms),
-    })
+    write_alignment_outputs(spec, &contigs, &index, &raw_pairs)?;
+    let gf_records =
+        build_splicing_records_and_save_index(spec, &contigs, &index, &snps, &summary)?;
+    let report = build_bench_report(
+        &index,
+        (txs.len(), snps.len()),
+        (index_build_ms, align_ms),
+        &summary,
+    );
+    Ok((report, gf_records))
 }

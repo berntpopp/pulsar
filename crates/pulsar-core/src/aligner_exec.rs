@@ -227,8 +227,8 @@ fn run_bucket_chunk(
                 continue;
             };
             let (m1, m2) = align_fragment_pair(index, r1, r2, cfg, &mut scratch);
-            if let Some(loc) =
-                record_fragment_into_shard(m1.as_ref(), m2.as_ref(), cfg, &mut shard, &mut counts)
+            if let Some(mates) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
+                && let Some(loc) = record_fragment_into_shard(index, mates, &mut shard, &mut counts)
             {
                 loci.push((fid, loc));
             }
@@ -310,13 +310,12 @@ fn is_concordant_pair(a: &MateAlignment, b: &MateAlignment, cfg: &AlignConfig) -
 }
 
 fn record_fragment_into_shard(
-    m1: Option<&MateAlignment>,
-    m2: Option<&MateAlignment>,
-    cfg: &AlignConfig,
+    index: &VariantSplicedIndex,
+    mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     shard: &mut SpliceTensorShard,
     stats: &mut BatchCounters,
 ) -> Option<FragmentLocus> {
-    let (use_m1, use_m2) = select_mates_to_merge(m1, m2, cfg)?;
+    let (use_m1, use_m2) = mates;
     let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS * 2];
     let mut juncs = [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS * 2];
     let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
@@ -346,6 +345,8 @@ fn record_fragment_into_shard(
     let end = spans[..s_cnt].iter().map(|s| s.end).max().unwrap_or(start);
     let haplotype = if alt_hits > 0 {
         HaplotypeTag::AltH1
+    } else if spans_overlap_het_snp(index, chrom_id, &spans[..s_cnt]) {
+        HaplotypeTag::RefH2
     } else {
         HaplotypeTag::Unknown
     };
@@ -364,6 +365,16 @@ fn record_fragment_into_shard(
         end,
         edit_distance: best_ed,
         is_spliced: j_cnt > 0,
+    })
+}
+
+fn spans_overlap_het_snp(index: &VariantSplicedIndex, chrom_id: u8, spans: &[AlignedSpan]) -> bool {
+    let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
+        return false;
+    };
+    spans.iter().any(|sp| {
+        let (s, e) = (sp.start as usize, sp.end as usize);
+        chr.ref_seq.get(s..e) != chr.alt_seq.get(s..e)
     })
 }
 

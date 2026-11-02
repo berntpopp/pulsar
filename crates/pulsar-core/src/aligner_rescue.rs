@@ -2,8 +2,9 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_denovo::{
-    BitPattern, DE_NOVO_INTRON_PENALTY, build_10mer_pattern, classify_acceptor_dinuc,
-    classify_donor_dinuc, is_informative_10mer, scan_bitplane_pattern, spread_bit,
+    DE_NOVO_INTRON_PENALTY, build_acceptor_overhang_pattern, build_donor_overhang_pattern,
+    classify_acceptor_dinuc, classify_donor_dinuc, is_informative_kmer, is_strict_canonical_gt_ag,
+    scan_bitplane_pattern,
 };
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_verify::{MateAlignment, count_range_ones, score_with_softclip};
@@ -61,8 +62,8 @@ pub(crate) fn build_core_or_spliced_candidate(
     }
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-
-    let left_hit = if core_l >= min_a && (core_r - core_l) >= 16 {
+    let has_acc = !ctx.chr.annotated_acceptors.is_empty();
+    let left_hit = if (core_l >= min_a || has_acc) && (core_r - core_l) >= 16 {
         rescue_left_overhang(ctx, core_l, core_r)
     } else {
         None
@@ -74,7 +75,8 @@ pub(crate) fn build_core_or_spliced_candidate(
         core_l
     };
 
-    let right_hit = if m.saturating_sub(core_r) >= min_a && core_r >= core_l + min_a {
+    let has_don = !ctx.chr.annotated_donors.is_empty();
+    let right_hit = if (m.saturating_sub(core_r) >= min_a || has_don) && core_r >= core_l + min_a {
         rescue_right_overhang(ctx, core_l, core_r)
     } else {
         None
@@ -111,19 +113,16 @@ fn assemble_rescued_mate(
         return None;
     }
 
-    let (mid_start, mid_stop) = (
-        u32::try_from(g_start_mid).ok()?,
-        u32::try_from(g_stop_mid).ok()?,
-    );
+    let (Ok(mid_start), Ok(mid_stop)) = (u32::try_from(g_start_mid), u32::try_from(g_stop_mid))
+    else {
+        return None;
+    };
     let mid_len = u16::try_from(core_r - core_l).unwrap_or(0);
     let mid_ed = u8::try_from(count_range_ones(&ctx.err_words, core_l, core_r)).unwrap_or(u8::MAX);
     let mid_alt = u8::try_from(count_range_ones(&ctx.alt_words, core_l, core_r)).unwrap_or(0);
-    let (spans, s_cnt, juncs, j_cnt, (core_edits, alt_matches)) = pack_rescued_spans(
-        (mid_start, mid_stop, mid_len),
-        (mid_ed, mid_alt),
-        left_hit,
-        right_hit,
-    );
+    let mid_c = (mid_start, mid_stop, mid_len);
+    let (spans, s_cnt, juncs, j_cnt, (core_edits, alt_matches)) =
+        pack_rescued_spans(mid_c, (mid_ed, mid_alt), left_hit, right_hit);
 
     let (score, soft_clipped) = score_with_softclip(ctx.read, r_start, r_end, core_edits);
     if score > ctx.cfg.max_edits_for_len(ctx.read.len)
@@ -140,6 +139,8 @@ fn assemble_rescued_mate(
         soft_clipped,
         r_start: u8::try_from(r_start).unwrap_or(0),
         r_end: u8::try_from(r_end).unwrap_or(0),
+        indel_r_pos: 0,
+        indel_delta: 0,
         tier: RealignTier::Tier0HammingVcf,
         span_cnt: s_cnt,
         spans,
@@ -162,13 +163,8 @@ fn pack_rescued_spans(
     if let Some(lh) = left_hit {
         spans[s_cnt] = lh.span;
         s_cnt += 1;
-        juncs[j_cnt] = CandidateJunction::new(
-            lh.donor,
-            lh.acceptor,
-            lh.span.matched_bases,
-            mid.2,
-            lh.strand,
-        );
+        let l_mb = lh.span.matched_bases;
+        juncs[j_cnt] = CandidateJunction::new(lh.donor, lh.acceptor, l_mb, mid.2, lh.strand);
         j_cnt += 1;
         core_edits = core_edits.saturating_add(lh.edits);
         alt_matches = alt_matches.saturating_add(lh.alts);
@@ -177,13 +173,8 @@ fn pack_rescued_spans(
     s_cnt += 1;
 
     if let Some(rh) = right_hit {
-        juncs[j_cnt] = CandidateJunction::new(
-            rh.donor,
-            rh.acceptor,
-            mid.2,
-            rh.span1.matched_bases,
-            rh.strand,
-        );
+        let r_mb = rh.span1.matched_bases;
+        juncs[j_cnt] = CandidateJunction::new(rh.donor, rh.acceptor, mid.2, r_mb, rh.strand);
         j_cnt += 1;
         spans[s_cnt] = rh.span1;
         s_cnt += 1;
@@ -225,7 +216,7 @@ fn rescue_right_overhang(
     let idx0 = ctx
         .chr
         .annotated_donors
-        .partition_point(|&(d, _, _)| d < g_r.saturating_sub(8));
+        .partition_point(|&(d, _, _)| d < g_r.saturating_sub(12));
     for &(d, a, strand) in &ctx.chr.annotated_donors[idx0..] {
         if d > g_r.saturating_add(4) {
             break;
@@ -247,10 +238,11 @@ fn rescue_right_overhang(
             }
         }
     }
+    let core_len = core_r - core_l;
     if best.is_some_and(|(_, h)| h.edits <= 1)
-        || m.saturating_sub(core_r) < 10
-        || (core_r - core_l) * 2 < m
-        || count_range_ones(&ctx.err_words, core_l, core_r) > 2
+        || m.saturating_sub(core_r) < 5
+        || core_len * 2 < m
+        || count_range_ones(&ctx.err_words, core_l, core_r) > 2 + ((core_len * 3) >> 7)
     {
         return best.map(|(_, h)| h);
     }
@@ -350,41 +342,66 @@ fn try_denovo_right_overhang(
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_lo = core_r.saturating_sub(3).max(core_l + min_a);
-    let b_hi = core_r.min(m.saturating_sub(10));
+    let b_hi = core_r.min(m.saturating_sub(8));
     if b_lo > b_hi || is_adapter_3p_at(ctx.read, core_r) {
         return;
     }
     for b in b_lo..=b_hi {
-        let Ok(b_i64) = i64::try_from(b) else {
+        let k = (m - b).min(10);
+        if is_adapter_3p_at(ctx.read, b) || !is_informative_kmer(ctx.read, b, k) {
             continue;
-        };
-        let Ok(du) = usize::try_from(ctx.diag + b_i64) else {
+        }
+        let Ok(du) = usize::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
             continue;
         };
         let Some(strand) = classify_donor_dinuc(ctx.chr, du) else {
             continue;
         };
-        if !is_informative_10mer(ctx.read, b) {
-            continue;
-        }
-        let pat = build_acceptor_overhang_pattern(ctx.read, b, strand);
-        let s_lo = du + 40;
-        let s_hi = (du + DENOVO_SCAN_BP).min(ctx.chr.ref_seq.len());
+        let pat = build_acceptor_overhang_pattern(ctx.read, b, k, strand);
+        let scan_bp = if m - b < 12 { 2_500 } else { DENOVO_SCAN_BP };
+        let s_hi = (du + scan_bp).min(ctx.chr.ref_seq.len());
         let mut hits = [0usize; 4];
-        let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
+        let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (du + 40, s_hi), &pat, &mut hits);
         for &h in &hits[..n_hits] {
-            let (Ok(d_u32), Ok(a_u32)) = (u32::try_from(du), u32::try_from(h + 2)) else {
-                continue;
-            };
-            if let Some(mut hit) = eval_right_splice(ctx, b, (d_u32, a_u32, strand), 10, false)
-                && hit.edits <= 1
-            {
-                let qual = overhang_qual(hit.read_end - b, hit.edits);
-                hit.edits = hit.edits.saturating_add(DE_NOVO_INTRON_PENALTY);
-                if best.is_none_or(|(bq, _)| qual > bq) {
-                    *best = Some((qual, hit));
-                }
-            }
+            eval_denovo_right_hit(ctx, (b, du, h + 2), strand, best);
+        }
+    }
+}
+
+fn eval_denovo_right_hit(
+    ctx: &CoreContext<'_>,
+    coords: (usize, usize, usize),
+    strand: SpliceStrand,
+    best: &mut Option<(i32, RightOverhangHit)>,
+) {
+    let (b, du, au) = coords;
+    let (Ok(d_u32), Ok(a_u32)) = (u32::try_from(du), u32::try_from(au)) else {
+        return;
+    };
+    let Some(mut hit) = eval_right_splice(ctx, b, (d_u32, a_u32, strand), 8, false) else {
+        return;
+    };
+    let len = hit.read_end - b;
+    let m = usize::from(ctx.read.len);
+    let tail_hq = count_range_ones(&ctx.read.hq_mask, hit.read_end, m);
+    let ok = if len < 12 {
+        hit.edits == 0
+            && a_u32 - d_u32 <= 2_500
+            && tail_hq <= 2
+            && is_strict_canonical_gt_ag(ctx.chr, du, au, strand)
+    } else {
+        hit.edits <= 1
+    };
+    if ok {
+        let qual = overhang_qual(len, hit.edits);
+        let pen = if hit.edits == 0 && is_strict_canonical_gt_ag(ctx.chr, du, au, strand) {
+            2
+        } else {
+            DE_NOVO_INTRON_PENALTY
+        };
+        hit.edits = hit.edits.saturating_add(pen);
+        if best.is_none_or(|(bq, _)| qual > bq) {
+            *best = Some((qual, hit));
         }
     }
 }
@@ -406,7 +423,7 @@ fn rescue_left_overhang(
         .annotated_acceptors
         .partition_point(|&(a, _, _)| a < g_l_u32.saturating_sub(4));
     for &(a, d, strand) in &ctx.chr.annotated_acceptors[idx0..] {
-        if a > g_l_u32.saturating_add(8) {
+        if a > g_l_u32.saturating_add(12) {
             break;
         }
         if a <= d || a - d > ctx.cfg.max_intron_len {
@@ -426,11 +443,11 @@ fn rescue_left_overhang(
             }
         }
     }
-    let m = usize::from(ctx.read.len);
+    let (m, core_len) = (usize::from(ctx.read.len), core_r - core_l);
     if best.is_some_and(|(_, h)| h.edits <= 1)
-        || core_l < 10
-        || (core_r - core_l) * 2 < m
-        || count_range_ones(&ctx.err_words, core_l, core_r) > 2
+        || core_l < 5
+        || core_len * 2 < m
+        || count_range_ones(&ctx.err_words, core_l, core_r) > 2 + ((core_len * 3) >> 7)
     {
         return best.map(|(_, h)| h);
     }
@@ -450,7 +467,7 @@ fn eval_left_splice(
     if len < min_req || ed > 2 {
         return None;
     }
-    let lead_hq = count_range_ones(&ctx.read.hq_mask, 0, r_start);
+    let lead_hq = left_lead_hq(ctx.read, r_start);
     if lead_hq > 6 && !(len >= 18 && ed <= 1) {
         return None;
     }
@@ -474,17 +491,16 @@ fn try_denovo_left_overhang(
     best: &mut Option<(i32, LeftOverhangHit)>,
 ) {
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_lo = core_l.max(10);
+    let b_lo = core_l.max(8);
     let b_hi = (core_l + 3).min(core_r.saturating_sub(min_a));
-    if b_lo > b_hi || (core_l >= 9 && is_adapter_5p_at(ctx.read, core_l - 9)) {
+    if b_lo > b_hi || ((9..=11).contains(&core_l) && is_adapter_5p_at(ctx.read, core_l - 9)) {
         return;
     }
+    let has_5p = (0..=2).any(|p| is_adapter_5p_at(ctx.read, p));
     for b in b_lo..=b_hi {
-        let Ok(b_i64) = i64::try_from(b) else {
-            continue;
-        };
-        let a_i = ctx.diag + b_i64;
-        if a_i < 2 {
+        let k = if b < 12 || (has_5p && b < 22) { 8 } else { 10 };
+        let a_i = ctx.diag + i64::try_from(b).unwrap_or(0);
+        if a_i < 2 || !is_informative_kmer(ctx.read, b - k, k) {
             continue;
         }
         let Ok(au) = usize::try_from(a_i) else {
@@ -493,28 +509,62 @@ fn try_denovo_left_overhang(
         let Some(strand) = classify_acceptor_dinuc(ctx.chr, au) else {
             continue;
         };
-        if !is_informative_10mer(ctx.read, b - 10) {
-            continue;
-        }
-        let pat = build_donor_overhang_pattern(ctx.read, b - 10, strand);
-        let s_lo = au.saturating_sub(DENOVO_SCAN_BP);
+        let pat = build_donor_overhang_pattern(ctx.read, b - k, k, strand);
+        let scan_bp = if k == 8 { 2_500 } else { DENOVO_SCAN_BP };
+        let s_lo = au.saturating_sub(scan_bp);
         let s_hi = au.saturating_sub(38).min(ctx.chr.ref_seq.len());
         let mut hits = [0usize; 4];
         let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
         for &h in &hits[..n_hits] {
-            let (Ok(d_u32), Ok(a_u32)) = (u32::try_from(h + 10), u32::try_from(au)) else {
-                continue;
-            };
-            if let Some(mut hit) = eval_left_splice(ctx, b, (d_u32, a_u32, strand), 10)
-                && hit.edits <= 1
-            {
-                let qual = overhang_qual(b - hit.read_start, hit.edits);
-                hit.edits = hit.edits.saturating_add(DE_NOVO_INTRON_PENALTY);
-                if best.is_none_or(|(bq, _)| qual > bq) {
-                    *best = Some((qual, hit));
-                }
-            }
+            eval_denovo_left_hit(ctx, (b, h + k, au), strand, best);
         }
+    }
+}
+
+fn eval_denovo_left_hit(
+    ctx: &CoreContext<'_>,
+    coords: (usize, usize, usize),
+    strand: SpliceStrand,
+    best: &mut Option<(i32, LeftOverhangHit)>,
+) {
+    let (b, du, au) = coords;
+    let (Ok(d_u32), Ok(a_u32)) = (u32::try_from(du), u32::try_from(au)) else {
+        return;
+    };
+    let Some(mut hit) = eval_left_splice(ctx, b, (d_u32, a_u32, strand), 8) else {
+        return;
+    };
+    let len = b - hit.read_start;
+    let ok = if len < 12 {
+        hit.edits == 0
+            && a_u32 - d_u32 <= 2_500
+            && left_lead_hq(ctx.read, hit.read_start) == 0
+            && is_strict_canonical_gt_ag(ctx.chr, du, au, strand)
+    } else {
+        hit.edits <= 1
+    };
+    if ok {
+        let qual = overhang_qual(len, hit.edits);
+        let pen = if hit.edits == 0 && is_strict_canonical_gt_ag(ctx.chr, du, au, strand) {
+            2
+        } else {
+            DE_NOVO_INTRON_PENALTY
+        };
+        hit.edits = hit.edits.saturating_add(pen);
+        if best.is_none_or(|(bq, _)| qual > bq) {
+            *best = Some((qual, hit));
+        }
+    }
+}
+
+#[inline]
+fn left_lead_hq(read: &PackedRead2Bit, r_start: usize) -> usize {
+    if (9..=11).contains(&r_start)
+        && (is_adapter_5p_at(read, r_start - 9) || is_adapter_5p_at(read, 0))
+    {
+        0
+    } else {
+        count_range_ones(&read.hq_mask, 0, r_start)
     }
 }
 
@@ -526,27 +576,14 @@ pub(crate) fn extend_exon_right(
 ) -> (usize, u8, u8) {
     let m = usize::from(read.len);
     let max_len = (m - r_from).min(chr.ref_seq.len().saturating_sub(g_from));
-    let (mut score, mut best_score, mut best_r) = (0i32, 0i32, r_from);
-    let (mut cur_ed, mut cur_alt, mut best_ed, mut best_alt) = (0u8, 0u8, 0u8, 0u8);
+    let mut state = (0i32, 0u8, 0u8);
+    let (mut best_score, mut best_r, mut best_ed, mut best_alt) = (0i32, r_from, 0u8, 0u8);
 
     for k in 0..max_len {
-        let (rp, gp) = (r_from + k, g_from + k);
-        if ((read.hq_mask[rp >> 6] >> (rp & 63)) & 1) == 0 {
-            score -= 2;
-            cur_ed = cur_ed.saturating_add(1);
-        } else {
-            let (matched, is_alt) = base_matches_dual(chr, read, rp, gp);
-            if matched {
-                score += 1;
-                cur_alt = cur_alt.saturating_add(u8::from(is_alt));
-            } else {
-                score -= 3;
-                cur_ed = cur_ed.saturating_add(1);
-            }
-        }
-        if score >= best_score {
-            (best_score, best_r, best_ed, best_alt) = (score, rp + 1, cur_ed, cur_alt);
-        } else if best_score - score >= OVERHANG_XDROP {
+        step_overhang_base(chr, read, r_from + k, g_from + k, &mut state);
+        if state.0 >= best_score {
+            (best_score, best_r, best_ed, best_alt) = (state.0, r_from + k + 1, state.1, state.2);
+        } else if best_score - state.0 >= OVERHANG_XDROP {
             break;
         }
     }
@@ -560,34 +597,45 @@ pub(crate) fn extend_exon_left(
     g_until: usize,
 ) -> (usize, u8, u8) {
     let max_len = r_until.min(g_until);
-    let (mut score, mut best_score, mut best_l) = (0i32, 0i32, r_until);
-    let (mut cur_ed, mut cur_alt, mut best_ed, mut best_alt) = (0u8, 0u8, 0u8, 0u8);
+    let mut state = (0i32, 0u8, 0u8);
+    let (mut best_score, mut best_l, mut best_ed, mut best_alt) = (0i32, r_until, 0u8, 0u8);
 
     for k in 1..=max_len {
         let (rp, gp) = (r_until - k, g_until - k);
         if gp >= chr.ref_seq.len() {
             break;
         }
-        if ((read.hq_mask[rp >> 6] >> (rp & 63)) & 1) == 0 {
-            score -= 2;
-            cur_ed = cur_ed.saturating_add(1);
-        } else {
-            let (matched, is_alt) = base_matches_dual(chr, read, rp, gp);
-            if matched {
-                score += 1;
-                cur_alt = cur_alt.saturating_add(u8::from(is_alt));
-            } else {
-                score -= 3;
-                cur_ed = cur_ed.saturating_add(1);
-            }
-        }
-        if score >= best_score {
-            (best_score, best_l, best_ed, best_alt) = (score, rp, cur_ed, cur_alt);
-        } else if best_score - score >= OVERHANG_XDROP {
+        step_overhang_base(chr, read, rp, gp, &mut state);
+        if state.0 >= best_score {
+            (best_score, best_l, best_ed, best_alt) = (state.0, rp, state.1, state.2);
+        } else if best_score - state.0 >= OVERHANG_XDROP {
             break;
         }
     }
     (best_l, best_ed, best_alt)
+}
+
+#[inline]
+fn step_overhang_base(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    rp: usize,
+    gp: usize,
+    state: &mut (i32, u8, u8),
+) {
+    if ((read.hq_mask[rp >> 6] >> (rp & 63)) & 1) == 0 {
+        state.0 -= 2;
+        state.1 = state.1.saturating_add(1);
+    } else {
+        let (matched, is_alt) = base_matches_dual(chr, read, rp, gp);
+        if matched {
+            state.0 += 1;
+            state.2 = state.2.saturating_add(u8::from(is_alt));
+        } else {
+            state.0 -= 3;
+            state.1 = state.1.saturating_add(1);
+        }
+    }
 }
 
 #[inline]
@@ -625,40 +673,4 @@ pub(crate) fn is_adapter_5p_at(read: &PackedRead2Bit, pos: usize) -> bool {
     let lo = PackedRead2Bit::slice_plane(&read.seq_lo, pos, 9);
     let hi = PackedRead2Bit::slice_plane(&read.seq_hi, pos, 9);
     (lo == 0x1CF && hi == 0x153) || (lo == 0x1E2 && hi == 0x0AA) || (lo == 0x0F1 && hi == 0x155)
-}
-
-fn build_acceptor_overhang_pattern(
-    read: &PackedRead2Bit,
-    start: usize,
-    strand: SpliceStrand,
-) -> BitPattern {
-    let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
-    if strand == SpliceStrand::Forward {
-        hi[1] = u64::MAX;
-    } else {
-        lo[1] = u64::MAX;
-    }
-    for k in 0..10 {
-        let rp = start + k;
-        lo[k + 2] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
-        hi[k + 2] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
-    }
-    BitPattern { lo, hi, len: 12 }
-}
-
-fn build_donor_overhang_pattern(
-    read: &PackedRead2Bit,
-    start: usize,
-    strand: SpliceStrand,
-) -> BitPattern {
-    let mut pat = build_10mer_pattern(read, start);
-    if strand == SpliceStrand::Forward {
-        pat.hi[10] = u64::MAX;
-    } else {
-        pat.lo[10] = u64::MAX;
-    }
-    pat.lo[11] = u64::MAX;
-    pat.hi[11] = u64::MAX;
-    pat.len = 12;
-    pat
 }

@@ -243,3 +243,35 @@ fn de_novo_intron_penalty_prevents_inter_repeat_chimeric_splicing_and_caps_high_
     let hits = probe_batch_sync(&hi, &[ProbeQuery::new(0xDEAD_BEEF_CAFE_1234, 0, true)]);
     assert_eq!(hits[0].len(), 34);
 }
+
+#[test]
+fn canonical_junction_windows_deduplicate_staggered_tss_isoforms() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xCA10_2026);
+    let bases = *b"ACGT";
+    let ref_seq: Vec<u8> = (0..8_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+    let isoforms = [
+        vec![(1_200, 2_000), (3_500, 3_700), (5_200, 5_800)],
+        vec![(1_337, 2_000), (3_500, 3_700), (5_200, 5_511)],
+        vec![(1_975, 2_000), (3_500, 3_700), (5_200, 5_230)],
+    ];
+    let txs: Vec<IndexTranscript> = isoforms
+        .into_iter()
+        .map(|exons| IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons,
+        })
+        .collect();
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".to_owned(),
+            seq: ref_seq,
+        }],
+        &[],
+        &txs,
+    );
+    assert_eq!(index.virtual_windows.len(), 2);
+    for win in &index.virtual_windows {
+        assert!(win.segments.iter().any(|s| s.tpl_offset == 160));
+    }
+}
