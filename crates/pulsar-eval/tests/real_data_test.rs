@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use pulsar_eval::long_read::run_h7_long_read_validation;
 use pulsar_eval::real_data::run_h5_real_data_validation;
 
 fn find_workspace_root() -> Result<PathBuf, String> {
@@ -58,5 +59,26 @@ fn test_h5_real_data_validation_and_chr22() -> Result<(), Box<dyn std::error::Er
 
     let summary = report.markdown_summary();
     assert!(!summary.is_empty(), "markdown summary should not be empty");
+    Ok(())
+}
+
+#[test]
+fn test_h7_long_read_rnaseq_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let repo_root = find_workspace_root()?;
+    if !repo_root
+        .join("data/raw/nanoseq/chr22_1-17500000.gtf")
+        .exists()
+        || !repo_root
+            .join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz")
+            .exists()
+    {
+        return Ok(());
+    }
+    let report = run_h7_long_read_validation(&repo_root, Some(500))?;
+    assert!(report.pass, "H7 gate must pass");
+    assert!(report.mapped_reads >= 900);
+    assert!(report.overall_concordance_rate >= 0.85);
+    let md = report.markdown_summary();
+    assert!(md.contains("PASS"));
     Ok(())
 }

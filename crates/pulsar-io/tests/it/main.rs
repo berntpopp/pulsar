@@ -202,3 +202,23 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     assert_eq!(hbuf.as_slice()[0].records[0].flat_coord(), 123_456);
     Ok(())
 }
+
+#[test]
+fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
+    let fq_tmp = std::env::temp_dir().join(format!("pulsar_long_{}.fastq", std::process::id()));
+    let long_seq = b"ACGT".repeat(250);
+    let long_qual = vec![b'I'; 1_000];
+    let fq_body = format!(
+        "@long_read_1/1 extra\n{}\n+\n{}\n",
+        String::from_utf8_lossy(&long_seq),
+        String::from_utf8_lossy(&long_qual)
+    );
+    fs::write(&fq_tmp, fq_body)?;
+    let long_recs =
+        pulsar_io::fastq::read_long_fastq(&fq_tmp, Some(10)).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&fq_tmp);
+    assert_eq!(long_recs.len(), 1);
+    assert_eq!(long_recs[0].id, "long_read_1");
+    assert_eq!(long_recs[0].seq.len(), 1_000);
+    Ok(())
+}

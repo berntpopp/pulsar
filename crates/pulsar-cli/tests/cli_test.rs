@@ -20,7 +20,7 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     assert!(ver_out.is_ok());
     if let Ok(out) = ver_out {
         assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains("pulsar 0.2.0"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("pulsar 0.3.0"));
     }
 
     let help_out = Command::new(bin).arg("--help").output();
@@ -54,6 +54,27 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(text.contains("AN:ga4gh:SQ.FK9w6vw-j7KMZcDEcbXEv_pavfZNE0Ke"));
         }
+    }
+
+    if root.join("data/raw/nanoseq/chr22_1-17500000.gtf").exists()
+        && root
+            .join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz")
+            .exists()
+    {
+        let h7_out = Command::new(bin)
+            .args([
+                "smoke",
+                "h7",
+                "--quick",
+                "--no-write",
+                "--repo-root",
+                &root.display().to_string(),
+            ])
+            .output();
+        assert!(
+            h7_out.is_ok_and(|o| o.status.success()),
+            "pulsar smoke h7 --quick --no-write failed"
+        );
     }
 }
 
@@ -163,5 +184,29 @@ fn cli_bench_e2e_sam_bam_fraser_genefoundry_and_pidx_on_synthetic_fixture() {
     ] {
         assert!(p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 0));
     }
+    verify_long_bench_cli(bin, &tmp);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_long_bench_cli(bin: &str, tmp: &Path) {
+    let long_json_path = tmp.join("bench_long.json");
+    let long_out = Command::new(bin)
+        .args([
+            "bench",
+            "--fasta",
+            &tmp.join("ref.fa").display().to_string(),
+            "--gtf",
+            &tmp.join("genes.gtf").display().to_string(),
+            "--long",
+            &tmp.join("r1.fq").display().to_string(),
+            "--primary-only",
+            "--json",
+            &long_json_path.display().to_string(),
+        ])
+        .output();
+    assert!(
+        long_out.is_ok_and(|o| o.status.success()),
+        "pulsar bench --long E2E failed"
+    );
+    assert!(long_json_path.exists() && fs::metadata(&long_json_path).is_ok_and(|m| m.len() > 0));
 }

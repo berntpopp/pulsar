@@ -16,6 +16,40 @@ pub struct FastqPair {
     pub r2: PackedRead2Bit,
 }
 
+/// Arbitrary-length single-end / long-read FASTQ record (`ONT directRNA`, `directcDNA`, `PacBio Iso-Seq`).
+#[derive(Debug, Clone)]
+pub struct LongFastqRecord {
+    pub id: String,
+    pub seq: Vec<u8>,
+    pub qual: Vec<u8>,
+}
+
+/// Read up to `max_reads` arbitrary-length single-end / long-read records from plain or `.gz` FASTQ files.
+///
+/// # Errors
+/// Returns [`IoError`] on I/O failure or truncated 4-line FASTQ blocks.
+pub fn read_long_fastq(
+    path: &Path,
+    max_reads: Option<usize>,
+) -> Result<Vec<LongFastqRecord>, IoError> {
+    let mut rdr = open_maybe_gzip(path)?;
+    let cap = max_reads.unwrap_or(2_048).min(65_536);
+    let mut out = Vec::with_capacity(cap);
+    let mut bufs = FastqLineScratch::default();
+
+    while max_reads.is_none_or(|limit| out.len() < limit) {
+        if !read_raw_fastq_block(&mut *rdr, path, &mut bufs)? {
+            break;
+        }
+        let hdr = trim_ascii_end(&bufs.hdr);
+        let id = normalize_read_id(&hdr[1..]);
+        let seq = trim_ascii_end(&bufs.seq).to_vec();
+        let qual = trim_ascii_end(&bufs.qual).to_vec();
+        out.push(LongFastqRecord { id, seq, qual });
+    }
+    Ok(out)
+}
+
 /// Read up to `max_pairs` paired-end records from plain or `.gz` FASTQ files.
 ///
 /// # Errors
@@ -68,6 +102,21 @@ fn read_one_fastq(
     path: &Path,
     s: &mut FastqLineScratch,
 ) -> Result<Option<(String, PackedRead2Bit)>, IoError> {
+    if !read_raw_fastq_block(reader, path, s)? {
+        return Ok(None);
+    }
+    let hdr = trim_ascii_end(&s.hdr);
+    let id = normalize_read_id(&hdr[1..]);
+    let seq = trim_ascii_end(&s.seq);
+    let qual = trim_ascii_end(&s.qual);
+    Ok(Some((id, PackedRead2Bit::from_ascii(seq, qual))))
+}
+
+fn read_raw_fastq_block(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    s: &mut FastqLineScratch,
+) -> Result<bool, IoError> {
     s.hdr.clear();
     let n = reader
         .read_until(b'\n', &mut s.hdr)
@@ -76,11 +125,11 @@ fn read_one_fastq(
             source,
         })?;
     if n == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     let hdr = trim_ascii_end(&s.hdr);
     if hdr.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     if hdr[0] != b'@' {
         return Err(IoError::Parse {
@@ -103,10 +152,7 @@ fn read_one_fastq(
             });
         }
     }
-    let id = normalize_read_id(&hdr[1..]);
-    let seq = trim_ascii_end(&s.seq);
-    let qual = trim_ascii_end(&s.qual);
-    Ok(Some((id, PackedRead2Bit::from_ascii(seq, qual))))
+    Ok(true)
 }
 
 fn normalize_read_id(raw: &[u8]) -> String {

@@ -275,3 +275,94 @@ fn canonical_junction_windows_deduplicate_staggered_tss_isoforms() {
         assert!(win.segments.iter().any(|s| s.tpl_offset == 160));
     }
 }
+
+fn build_long_read_test_index() -> (Vec<u8>, u32, u8, VariantSplicedIndex) {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x1046_2026);
+    let bases = *b"ACGT";
+    let mut ref_seq: Vec<u8> = (0..20_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+    for &(d, a) in &[(2_200usize, 5_000usize), (5_080, 9_000), (9_300, 14_000)] {
+        ref_seq[d..d + 2].copy_from_slice(b"GT");
+        ref_seq[a - 2..a].copy_from_slice(b"AG");
+    }
+    let snp_pos = 2_050u32;
+    let alt_base = if ref_seq[snp_pos as usize] == b'A' {
+        b'G'
+    } else {
+        b'A'
+    };
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_800, 2_200), (5_000, 5_080), (9_000, 9_300)],
+    };
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr22".to_owned(),
+            seq: ref_seq.clone(),
+        }],
+        &[IndexSnp {
+            chrom_id: 0,
+            pos_0b: snp_pos,
+            alt_base,
+        }],
+        &[tx],
+    );
+    (ref_seq, snp_pos, alt_base, index)
+}
+
+#[test]
+fn long_read_multi_exon_chaining_ase_and_terminal_rescue() {
+    use pulsar_core::aligner::{align_long_batch, align_long_read};
+    use pulsar_core::splicing::HaplotypeTag;
+
+    let (ref_seq, snp_pos, alt_base, index) = build_long_read_test_index();
+    let mut mrna = Vec::new();
+    mrna.extend_from_slice(b"TTTTTTTTTTTTTTTTTTTT");
+    let ex1_off = mrna.len();
+    mrna.extend_from_slice(&ref_seq[1_982..2_200]);
+    mrna[ex1_off + (snp_pos as usize - 1_982)] = alt_base;
+    mrna.extend_from_slice(&ref_seq[5_000..5_080]);
+    mrna.extend_from_slice(&ref_seq[9_000..9_300]);
+    mrna.extend_from_slice(&ref_seq[14_000..14_250]);
+    mrna.extend_from_slice(b"AAAAAAAAAAAAAAAAAAAA");
+
+    let cfg = AlignConfig::default();
+    let fwd_aln = align_long_read(&index, &mrna, &cfg).expect("forward long read must align");
+    assert!(!fwd_aln.is_rc);
+    assert_eq!(fwd_aln.haplotype, HaplotypeTag::AltH1);
+    assert!(fwd_aln.junctions.len() >= 2);
+    assert!(
+        fwd_aln
+            .junctions
+            .iter()
+            .any(|j| j.donor_pos == 2_200 && j.acceptor_pos == 5_000)
+    );
+
+    let mut mrna_ref = Vec::new();
+    mrna_ref.extend_from_slice(&ref_seq[1_990..2_200]);
+    let mut mid_ex = ref_seq[5_000..5_080].to_vec();
+    for p in (5..75).step_by(10) {
+        mid_ex[p] = b'N';
+    }
+    mrna_ref.extend_from_slice(&mid_ex);
+    mrna_ref.extend_from_slice(&ref_seq[9_000..9_280]);
+    let rc_seq: Vec<u8> = mrna_ref
+        .iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            _ => b'N',
+        })
+        .collect();
+    let rc_aln = align_long_read(&index, &rc_seq, &cfg).expect("revcomp long read must align");
+    assert!(rc_aln.is_rc);
+    assert_eq!(rc_aln.haplotype, HaplotypeTag::RefH2);
+
+    let batch = align_long_batch(&index, &[mrna, rc_seq], &cfg);
+    assert_eq!(batch.mapped_fragments, 2);
+    assert_eq!(batch.spliced_fragments, 2);
+    assert_eq!(batch.vcf_alt_phased_fragments, 1);
+}
