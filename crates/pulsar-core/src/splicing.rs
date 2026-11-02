@@ -417,12 +417,17 @@ impl ReducedSpliceTensor {
 /// Reduce thread-local [`SpliceTensorShard`]s into a prefix-summed [`ReducedSpliceTensor`].
 #[must_use]
 pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor {
-    let mut junctions: FxHashMap<PackedJunctionKey, JunctionAcc> = FxHashMap::default();
-    let mut merged_deltas: FxHashMap<(u8, u32), Vec<i32>> = FxHashMap::default();
-
+    let j_cap = shards.iter().map(|s| s.junctions.len()).max().unwrap_or(0);
+    let d_cap = shards
+        .iter()
+        .map(|s| s.delta_tiles.len())
+        .max()
+        .unwrap_or(0);
+    let mut junctions = FxHashMap::with_capacity_and_hasher(j_cap, FxBuildHasher);
+    let mut merged_deltas = FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher);
     for sh in shards {
         for (&k, &acc) in &sh.junctions {
-            let dst = junctions.entry(k).or_default();
+            let dst: &mut JunctionAcc = junctions.entry(k).or_default();
             dst.split += acc.split;
             dst.h1_alt += acc.h1_alt;
             dst.h2_ref += acc.h2_ref;
