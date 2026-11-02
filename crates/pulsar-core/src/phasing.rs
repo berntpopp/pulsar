@@ -415,27 +415,27 @@ fn anchor_exon_start(
 ) -> Option<usize> {
     let g_start = sp.start as usize;
     let g_end = (sp.end as usize).min(chr.ref_seq.len());
-    if g_end.saturating_sub(g_start) < 9 || seq.len() < 9 {
+    if g_end.saturating_sub(g_start) < 8 || seq.len() < 8 {
         return None;
     }
     let (lo, hi) = if is_first {
-        (0usize, seq.len().min(320).saturating_sub(9))
+        (0usize, seq.len().min(320).saturating_sub(8))
     } else {
         (
             q_est.saturating_sub(96),
-            (q_est + 160).min(seq.len().saturating_sub(9)),
+            (q_est + 160).min(seq.len().saturating_sub(8)),
         )
     };
     if lo > hi {
         return None;
     }
-    for d in [0usize, 8, 16, 28, 44] {
-        if g_start + d + 9 > g_end {
+    for d in (0..=60usize).step_by(6) {
+        if g_start + d + 8 > g_end {
             break;
         }
-        let target = &chr.ref_seq[g_start + d..g_start + d + 9];
+        let target = &chr.ref_seq[g_start + d..g_start + d + 8];
         for q in lo..=hi {
-            if seq[q..q + 9].eq_ignore_ascii_case(target) && q >= d {
+            if seq[q..q + 8].eq_ignore_ascii_case(target) && q >= d {
                 return Some(q - d);
             }
         }
@@ -450,6 +450,17 @@ fn try_indel_resync(
     g: usize,
     g_end: usize,
 ) -> Option<(usize, usize)> {
+    if g + 8 <= g_end && q + 8 <= seq.len() {
+        for step in 1..=5usize {
+            if g + step + 5 <= g_end
+                && q + step + 5 <= seq.len()
+                && seq[q + step..q + step + 5]
+                    .eq_ignore_ascii_case(&chr.ref_seq[g + step..g + step + 5])
+            {
+                return Some((q + step, g + step));
+            }
+        }
+    }
     for hop in 1..=8usize {
         if g + hop + 6 <= g_end
             && q + 6 <= seq.len()
@@ -462,17 +473,6 @@ fn try_indel_resync(
             && seq[q + hop..q + hop + 6].eq_ignore_ascii_case(&chr.ref_seq[g..g + 6])
         {
             return Some((q + hop, g));
-        }
-    }
-    if g + 8 <= g_end && q + 8 <= seq.len() {
-        for step in 1..=4usize {
-            if g + step + 6 <= g_end
-                && q + step + 6 <= seq.len()
-                && seq[q + step..q + step + 6]
-                    .eq_ignore_ascii_case(&chr.ref_seq[g + step..g + step + 6])
-            {
-                return Some((q + step, g + step));
-            }
         }
     }
     None

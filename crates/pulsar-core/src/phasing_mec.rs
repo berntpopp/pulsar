@@ -17,24 +17,23 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     alignments: &mut [Option<LongReadAlignment>],
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
     let m = variants.len();
-    let mut edges: FxHashMap<(usize, usize), (u32, u32)> = FxHashMap::default();
+    let mut edges: FxHashMap<(usize, usize), [u32; 4]> = FxHashMap::default();
     for obs in read_obs {
         if obs.len() < 2 {
             continue;
         }
         for i in 0..obs.len() {
             for j in (i + 1)..obs.len().min(i + 12) {
-                let (u, au) = obs[i];
-                let (v, av) = obs[j];
+                let ((u, au), (v, av)) = if obs[i].0 <= obs[j].0 {
+                    (obs[i], obs[j])
+                } else {
+                    (obs[j], obs[i])
+                };
                 if variants[u].chrom_id == variants[v].chrom_id
                     && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 100_000
                 {
-                    let e = edges.entry((u.min(v), u.max(v))).or_default();
-                    if au == av {
-                        e.0 += 1;
-                    } else {
-                        e.1 += 1;
-                    }
+                    let cell = (usize::from(au) << 1) | usize::from(av);
+                    edges.entry((u, v)).or_default()[cell] += 1;
                 }
             }
         }
@@ -61,25 +60,29 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
 
 fn build_linkage_adjacency(
     m: usize,
-    edges: &FxHashMap<(usize, usize), (u32, u32)>,
+    edges: &FxHashMap<(usize, usize), [u32; 4]>,
     variants: &mut [DiscoveredRnaVariant],
 ) -> (Vec<Vec<(usize, i32)>>, Vec<bool>) {
     let mut adj = vec![Vec::new(); m];
     let mut best_r2 = vec![0.0_f64; m];
     let mut has_co_snp = vec![false; m];
-    for (&(u, v), &(same, flip)) in edges {
-        let tot = same + flip;
+    for (&(u, v), &[n00, n01, n10, n11]) in edges {
+        let tot = n00 + n01 + n10 + n11;
         if tot < 2 {
             continue;
         }
         has_co_snp[u] = true;
         has_co_snp[v] = true;
-        let diff = (f64::from(same) - f64::from(flip)).abs();
-        let r2 = (diff / f64::from(tot)).powi(2);
+        let (r1, r0) = (f64::from(n10 + n11), f64::from(n00 + n01));
+        let (c1, c0) = (f64::from(n01 + n11), f64::from(n00 + n10));
+        let denom = r1 * r0 * c1 * c0;
+        let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
+        let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
         best_r2[u] = best_r2[u].max(r2);
         best_r2[v] = best_r2[v].max(r2);
-        if r2 >= 0.25 {
-            let j_uv = same.cast_signed() - flip.cast_signed();
+        let bi_hap = (d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1);
+        if r2 >= 0.25 && bi_hap {
+            let j_uv = (n00 + n11).cast_signed() - (n10 + n01).cast_signed();
             adj[u].push((v, j_uv));
             adj[v].push((u, j_uv));
         }

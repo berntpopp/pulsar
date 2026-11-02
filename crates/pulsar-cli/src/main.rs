@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use pulsar_core::seq::{PackedRead2Bit, SYNCMER_K};
+use pulsar_eval::h9_cohort::{H9LargeCohortReport, run_h9_large_cohort_validation};
 use pulsar_eval::long_read::{
     H7LongReadReport, H8NativePhasingReport, run_custom_long_benchmark_with_outputs,
     run_h7_long_read_validation, run_h8_native_phasing_validation,
@@ -48,6 +49,7 @@ enum SmokeTarget {
     H5,
     H7,
     H8,
+    H9,
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +115,7 @@ fn try_main() -> Result<(), CliError> {
 
 const fn usage_text() -> &'static str {
     "Usage:\n  \
-     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8> [--quick] [--no-write] [--repo-root <dir>]\n  \
+     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--repo-root <dir>]\n  \
      pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
 }
@@ -237,6 +239,7 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
             "h5" => target = SmokeTarget::H5,
             "h7" => target = SmokeTarget::H7,
             "h8" => target = SmokeTarget::H8,
+            "h9" => target = SmokeTarget::H9,
             "--quick" => scale = SmokeScale::Quick,
             "--no-write" => write_results = false,
             "--repo-root" => {
@@ -303,14 +306,21 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     if matches!(opts.target, SmokeTarget::All | SmokeTarget::H4) {
         exec_h4(&opts, &sha)?;
     }
+    run_real_data_smokes(&opts, &sha)
+}
+
+fn run_real_data_smokes(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     if matches!(opts.target, SmokeTarget::All | SmokeTarget::H5) {
-        exec_h5(&opts, &sha)?;
+        exec_h5(opts, sha)?;
     }
     if matches!(opts.target, SmokeTarget::All | SmokeTarget::H7) {
-        exec_h7(&opts, &sha)?;
+        exec_h7(opts, sha)?;
     }
     if matches!(opts.target, SmokeTarget::All | SmokeTarget::H8) {
-        exec_h8(&opts, &sha)?;
+        exec_h8(opts, sha)?;
+    }
+    if matches!(opts.target, SmokeTarget::H9) {
+        exec_h9(opts, sha)?;
     }
     Ok(())
 }
@@ -508,6 +518,19 @@ fn exec_h8(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         title: "H8 — Native VCF-Free RNA-seq Variant Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE`",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h8",
         seed: "Deterministic 2-stage 7-mer local probe + MaxST/1-flip MEC + BH-FDR",
+        gate_passed: r.pass,
+    };
+    persist_and_print(opts, sha, &spec, &serde_json::to_value(&r)?, &body)
+}
+
+fn exec_h9(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
+    let r: H9LargeCohortReport = run_h9_large_cohort_validation(&opts.repo_root, opts.scale)?;
+    let body = r.markdown_summary();
+    let spec = ArtifactSpec {
+        stem: "H9_large_scale_cohorts",
+        title: "H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `252K+` Transcripts) & 20-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `Geuvadis`)",
+        command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h9",
+        seed: "Deterministic single-index 20-sample cohort + GIAB HG002 v4.2.1 StrandSeq+Trio truth",
         gate_passed: r.pass,
     };
     persist_and_print(opts, sha, &spec, &serde_json::to_value(&r)?, &body)

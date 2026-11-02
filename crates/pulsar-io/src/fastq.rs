@@ -43,7 +43,14 @@ pub fn read_long_fastq(
         }
         let hdr = trim_ascii_end(&bufs.hdr);
         let id = normalize_read_id(&hdr[1..]);
-        let seq = trim_ascii_end(&bufs.seq).to_vec();
+        let seq: Vec<u8> = trim_ascii_end(&bufs.seq)
+            .iter()
+            .map(|&b| match b {
+                b'U' => b'T',
+                b'u' => b't',
+                other => other,
+            })
+            .collect();
         let qual = trim_ascii_end(&bufs.qual).to_vec();
         out.push(LongFastqRecord { id, seq, qual });
     }
