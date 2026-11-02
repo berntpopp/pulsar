@@ -2,6 +2,7 @@
 //! human RNA-seq + VCF + `FRASER 2.0` validation harness (`H5`).
 
 pub mod long_read;
+pub mod phasing_eval;
 pub mod real_data;
 pub mod smoke;
 mod smoke_realign_splice;

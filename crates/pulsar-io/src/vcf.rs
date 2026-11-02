@@ -1,7 +1,10 @@
-//! Plain and `.vcf.gz` variant loader partitioning biallelic SNPs and indels.
+//! Plain and `.vcf.gz` variant loader and phased VCF v4.3 / `ASJ` TSV emitters.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
+use pulsar_core::phasing::{AlleleSpecificJunction, DiscoveredRnaVariant};
+use pulsar_core::splicing::SpliceStrand;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -99,4 +102,93 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
                 alt_allele: a_bytes.iter().map(u8::to_ascii_uppercase).collect(),
             });
     }
+}
+
+/// Format natively discovered & phased RNA-seq variants as a standard VCF v4.3 document.
+#[must_use]
+pub fn format_phased_vcf(
+    contig_names: &[String],
+    sample_name: &str,
+    variants: &[DiscoveredRnaVariant],
+) -> String {
+    let mut s = String::with_capacity(1_024 + variants.len() * 96);
+    s.push_str("##fileformat=VCFv4.3\n##source=PULSAR\n");
+    s.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
+    s.push_str("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Clean exonic read depth\">\n");
+    s.push_str(
+        "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
+    );
+    s.push_str("##INFO=<ID=PS,Number=1,Type=Integer,Description=\"1-based Phase Set anchor coordinate\">\n");
+    s.push_str("##INFO=<ID=VC,Number=1,Type=String,Description=\"Variant class: GERMLINE_HET, RNA_EDIT_ATOI, RNA_EDIT_CTOU\">\n");
+    s.push_str("##INFO=<ID=R2,Number=1,Type=Float,Description=\"Pairwise haplotype linkage concordance R^2\">\n");
+    s.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype (0|1 or 1|0 when phased; 0/1 when singleton)\">\n");
+    s.push_str("##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase Set identifier\">\n");
+    s.push_str(
+        "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Sample informative read depth\">\n",
+    );
+    s.push_str("##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths (ref,alt)\">\n");
+    s.push_str(
+        "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Phred-scaled Genotype Quality\">\n",
+    );
+    let _ = writeln!(
+        s,
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}"
+    );
+    for v in variants {
+        let cname = contig_names
+            .get(v.chrom_id as usize)
+            .map_or("chr22", String::as_str);
+        let pos_1b = v.pos_0b + 1;
+        let r_ch = v.ref_base as char;
+        let a_ch = v.alt_base as char;
+        let vc_str = v.class.as_vcf_str();
+        let (gt, ps_fmt, ps_info) = if let Some(ps) = v.phase_set_1b {
+            let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
+            (gt_s, ps.to_string(), format!(";PS={ps}"))
+        } else {
+            ("0/1", ".".to_owned(), String::new())
+        };
+        let _ = writeln!(
+            s,
+            "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\tPASS\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:GQ\t{gt}:{ps_fmt}:{}:{},{}:{}",
+            v.gq, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.gq
+        );
+    }
+    s
+}
+
+/// Format Allele-Specific Splicing Junctions (`ASJ`) as a deterministic 16-column TSV.
+#[must_use]
+pub fn format_asj_tsv(contig_names: &[String], rows: &[AlleleSpecificJunction]) -> String {
+    let mut s = String::with_capacity(256 + rows.len() * 96);
+    s.push_str("chrom\tdonor\tacceptor\tstrand\tphase_set\tanchor_snp_pos\th1_inc\th1_exc\th2_inc\th2_exc\tpsi_h1\tpsi_h2\tdelta_psi\tp_value\tpadj_fdr\tclassification\n");
+    for r in rows {
+        let cname = contig_names
+            .get(r.chrom_id as usize)
+            .map_or("chr22", String::as_str);
+        let st_ch = match r.strand {
+            SpliceStrand::Forward => '+',
+            SpliceStrand::Reverse => '-',
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => '.',
+        };
+        let _ = writeln!(
+            s,
+            "{cname}\t{}\t{}\t{st_ch}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4e}\t{:.4e}\t{}",
+            r.donor_pos,
+            r.acceptor_pos,
+            r.phase_set_1b,
+            r.anchor_snp_1b,
+            r.h1_inc,
+            r.h1_exc,
+            r.h2_inc,
+            r.h2_exc,
+            r.psi_h1,
+            r.psi_h2,
+            r.delta_psi,
+            r.p_value,
+            r.padj_fdr,
+            r.classification.as_str()
+        );
+    }
+    s
 }

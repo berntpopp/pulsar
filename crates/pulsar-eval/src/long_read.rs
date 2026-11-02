@@ -6,16 +6,21 @@ use std::time::Instant;
 
 use pulsar_core::aligner::{
     AlignBatchSummary, AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex,
-    align_long_batch, align_long_read,
+    align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
+use pulsar_core::phasing::{NativePhasingReport, PhasingConfig};
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::gtf::read_gtf_transcripts;
+use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+pub use crate::phasing_eval::{
+    H8CohortPhasingMetrics, H8NativePhasingReport, run_h8_native_phasing_validation,
+};
 use crate::real_data::EvalError;
 
 const SGNEX_SAMPLES: [(&str, &str); 4] = [
@@ -87,6 +92,11 @@ pub struct CustomLongBenchReport {
     pub jaccard_junctions: usize,
     pub outrigger_se: usize,
     pub outrigger_mxe: usize,
+    pub discovered_het_snps: usize,
+    pub rna_edit_atoi_sites: usize,
+    pub phase_sets: usize,
+    pub phased_reads: usize,
+    pub asj_loci: usize,
     pub align_ms: f64,
     pub reads_per_sec: f64,
     pub mbp_per_sec: f64,
@@ -225,7 +235,7 @@ pub fn run_h7_long_read_validation(
     ))
 }
 
-fn load_mapped_gtf(
+pub(crate) fn load_mapped_gtf(
     gtf_path: &Path,
     cname_map: &FxHashMap<String, u8>,
 ) -> Result<Vec<IndexTranscript>, EvalError> {
@@ -427,13 +437,92 @@ fn count_differential_junctions(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> usize
 ///
 /// # Errors
 /// Returns [`EvalError`] on I/O or parse failure.
-#[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
 pub fn run_custom_long_benchmark(
     fasta: &Path,
     gtf: Option<&Path>,
     long_fastqs: &[PathBuf],
     primary_only: bool,
 ) -> Result<CustomLongBenchReport, EvalError> {
+    run_custom_long_benchmark_with_outputs(fasta, gtf, long_fastqs, primary_only, (None, None))
+}
+
+/// Benchmark custom long-read FASTQ files and optionally write native phased VCF v4.3 and `ASJ` TSV outputs.
+///
+/// # Errors
+/// Returns [`EvalError`] on I/O or parse failure.
+#[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
+pub fn run_custom_long_benchmark_with_outputs(
+    fasta: &Path,
+    gtf: Option<&Path>,
+    long_fastqs: &[PathBuf],
+    primary_only: bool,
+    outputs: (Option<&Path>, Option<&Path>),
+) -> Result<CustomLongBenchReport, EvalError> {
+    let (out_phased_vcf, out_asj) = outputs;
+    let (contigs, cname_map) = load_bench_contigs(fasta, primary_only)?;
+    let contig_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+    let txs = if let Some(gp) = gtf {
+        load_mapped_gtf(gp, &cname_map)?
+    } else {
+        Vec::new()
+    };
+    let t_idx = Instant::now();
+    let index = VariantSplicedIndex::build(&contigs, &[], &txs);
+    let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
+
+    let mut all_seqs: Vec<Vec<u8>> = Vec::new();
+    for fq in long_fastqs {
+        for r in read_long_fastq(fq, None)? {
+            all_seqs.push(r.seq);
+        }
+    }
+    let total_bases: usize = all_seqs.iter().map(Vec::len).sum();
+    let need_phasing = out_phased_vcf.is_some() || out_asj.is_some() || all_seqs.len() <= 5_000;
+    let t_aln = Instant::now();
+    let (summary, ph_rep) = if need_phasing {
+        let mut pcfg = PhasingConfig::default();
+        if all_seqs.len() <= 200 {
+            pcfg.min_depth = 2;
+            pcfg.min_alt_count = 1;
+        }
+        align_long_batch_with_phasing(&index, &all_seqs, &AlignConfig::default(), &pcfg)
+    } else {
+        (
+            align_long_batch(&index, &all_seqs, &AlignConfig::default()),
+            NativePhasingReport::default(),
+        )
+    };
+    let align_ms = t_aln.elapsed().as_secs_f64() * 1_000.0;
+    write_optional_phasing_outputs(&contig_names, &ph_rep, out_phased_vcf, out_asj)?;
+    let sec = (align_ms / 1_000.0).max(1e-9);
+
+    Ok(CustomLongBenchReport {
+        contigs: contigs.len(),
+        gtf_transcripts: txs.len(),
+        virtual_windows: index.virtual_windows.len(),
+        index_ms,
+        total_reads: all_seqs.len(),
+        total_bases,
+        mapped_reads: summary.mapped_fragments,
+        spliced_reads: summary.spliced_fragments,
+        jaccard_junctions: summary.jaccard_rows.len(),
+        outrigger_se: summary.outrigger_events.skipped_exons.len(),
+        outrigger_mxe: summary.outrigger_events.mutually_exclusive_exons.len(),
+        discovered_het_snps: ph_rep.germline_het_count,
+        rna_edit_atoi_sites: ph_rep.rna_edit_atoi_count,
+        phase_sets: ph_rep.phase_sets.len(),
+        phased_reads: ph_rep.phased_reads,
+        asj_loci: ph_rep.asj_rows.len(),
+        align_ms,
+        reads_per_sec: all_seqs.len() as f64 / sec,
+        mbp_per_sec: (total_bases as f64 / 1_000_000.0) / sec,
+    })
+}
+
+pub(crate) fn load_bench_contigs(
+    fasta: &Path,
+    primary_only: bool,
+) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
     let raw_contigs = read_fasta(fasta)?;
     let mut contigs = Vec::new();
     let mut cname_map = FxHashMap::default();
@@ -456,41 +545,28 @@ pub fn run_custom_long_benchmark(
             });
         }
     }
-    let txs = if let Some(gp) = gtf {
-        load_mapped_gtf(gp, &cname_map)?
-    } else {
-        Vec::new()
-    };
-    let t_idx = Instant::now();
-    let index = VariantSplicedIndex::build(&contigs, &[], &txs);
-    let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
+    Ok((contigs, cname_map))
+}
 
-    let mut all_seqs: Vec<Vec<u8>> = Vec::new();
-    for fq in long_fastqs {
-        for r in read_long_fastq(fq, None)? {
-            all_seqs.push(r.seq);
-        }
+fn write_optional_phasing_outputs(
+    contig_names: &[String],
+    ph_rep: &NativePhasingReport,
+    out_phased_vcf: Option<&Path>,
+    out_asj: Option<&Path>,
+) -> Result<(), EvalError> {
+    if let Some(vp) = out_phased_vcf {
+        let body = format_phased_vcf(contig_names, "SAMPLE_1", &ph_rep.variants);
+        std::fs::write(vp, body).map_err(|source| pulsar_io::error::IoError::File {
+            path: vp.to_path_buf(),
+            source,
+        })?;
     }
-    let total_bases: usize = all_seqs.iter().map(Vec::len).sum();
-    let t_aln = Instant::now();
-    let summary = align_long_batch(&index, &all_seqs, &AlignConfig::default());
-    let align_ms = t_aln.elapsed().as_secs_f64() * 1_000.0;
-    let sec = (align_ms / 1_000.0).max(1e-9);
-
-    Ok(CustomLongBenchReport {
-        contigs: contigs.len(),
-        gtf_transcripts: txs.len(),
-        virtual_windows: index.virtual_windows.len(),
-        index_ms,
-        total_reads: all_seqs.len(),
-        total_bases,
-        mapped_reads: summary.mapped_fragments,
-        spliced_reads: summary.spliced_fragments,
-        jaccard_junctions: summary.jaccard_rows.len(),
-        outrigger_se: summary.outrigger_events.skipped_exons.len(),
-        outrigger_mxe: summary.outrigger_events.mutually_exclusive_exons.len(),
-        align_ms,
-        reads_per_sec: all_seqs.len() as f64 / sec,
-        mbp_per_sec: (total_bases as f64 / 1_000_000.0) / sec,
-    })
+    if let Some(ap) = out_asj {
+        let body = format_asj_tsv(contig_names, &ph_rep.asj_rows);
+        std::fs::write(ap, body).map_err(|source| pulsar_io::error::IoError::File {
+            path: ap.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
 }

@@ -14,6 +14,8 @@ mod aligner_verify;
 pub mod binning;
 pub mod index;
 mod index_simd;
+pub mod phasing;
+mod phasing_mec;
 pub mod realign;
 mod realign_myers;
 mod realign_tier0;
