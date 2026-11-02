@@ -148,6 +148,22 @@ pub fn align_paired_batch(
     finalize_batch_summary(pairs.len(), shard_results, cfg)
 }
 
+/// Align a single paired-end fragment `(r1, r2)` and return the selected `(m1, m2)` mates.
+#[must_use]
+pub fn align_pair_mates(
+    index: &VariantSplicedIndex,
+    r1: &PackedRead2Bit,
+    r2: &PackedRead2Bit,
+    cfg: &AlignConfig,
+) -> (Option<MateAlignment>, Option<MateAlignment>) {
+    let mut scratch = AlignScratch::new();
+    let (m1, m2) = align_fragment_pair(index, r1, r2, cfg, &mut scratch);
+    let Some((u1, u2)) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg) else {
+        return (None, None);
+    };
+    (u1.copied(), u2.copied())
+}
+
 fn finalize_batch_summary(
     total_fragments: usize,
     workers: Vec<WorkerResult>,

@@ -2,6 +2,8 @@
 
 use std::fmt::Write;
 
+use pulsar_core::aligner::MateAlignment;
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{AlignedSpan, HaplotypeTag, SpliceStrand};
 
 use crate::fasta::FastaContig;
@@ -332,4 +334,153 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
     }
 
     record
+}
+
+/// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines for a paired-end fragment to `out`.
+pub fn append_paired_sam_records(
+    out: &mut String,
+    qname: &str,
+    reads: (&PackedRead2Bit, &PackedRead2Bit),
+    mates: (Option<&MateAlignment>, Option<&MateAlignment>),
+    chrom_names: &[&str],
+) {
+    let (r1, r2) = reads;
+    let (m1, m2) = mates;
+    append_one_mate_sam(out, (qname, true), r1, (m1, m2), chrom_names);
+    append_one_mate_sam(out, (qname, false), r2, (m2, m1), chrom_names);
+}
+
+fn append_one_mate_sam(
+    out: &mut String,
+    meta: (&str, bool),
+    read: &PackedRead2Bit,
+    pair: (Option<&MateAlignment>, Option<&MateAlignment>),
+    chrom_names: &[&str],
+) {
+    let (qname, is_first) = meta;
+    let (this_mate, other_mate) = pair;
+    let mut flag: u16 = if is_first {
+        0x0001 | 0x0040
+    } else {
+        0x0001 | 0x0080
+    };
+    let Some(m) = this_mate else {
+        flag |= 0x0004;
+        if let Some(o) = other_mate {
+            if o.is_rc {
+                flag |= 0x0020;
+            }
+        } else {
+            flag |= 0x0008;
+        }
+        let seq_bytes = read.to_ascii();
+        let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
+        let _ = writeln!(out, "{qname}\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t*");
+        return;
+    };
+    if m.is_rc {
+        flag |= 0x0010;
+    }
+    let (rnext, pnext, tlen) =
+        resolve_mate_sam_fields(m, other_mate, is_first, &mut flag, chrom_names);
+    let oriented = if m.is_rc { read.revcomp() } else { *read };
+    let seq_bytes = oriented.to_ascii();
+    let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
+    let rname = chrom_names
+        .get(usize::from(m.chrom_id))
+        .copied()
+        .unwrap_or("*");
+    let pos = m.start_pos() + 1;
+    let cigar = build_mate_cigar(m, usize::from(read.len));
+    let _ = write!(
+        out,
+        "{qname}\t{flag}\t{rname}\t{pos}\t60\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq_str}\t*\tNH:i:1\tNM:i:{}",
+        m.edit_distance
+    );
+    append_mate_sam_tags(out, m);
+    out.push('\n');
+}
+
+fn resolve_mate_sam_fields<'a>(
+    m: &MateAlignment,
+    other: Option<&MateAlignment>,
+    is_first: bool,
+    flag: &mut u16,
+    chrom_names: &[&'a str],
+) -> (&'a str, u32, i64) {
+    let Some(o) = other else {
+        *flag |= 0x0008;
+        return ("*", 0, 0);
+    };
+    if o.is_rc {
+        *flag |= 0x0020;
+    }
+    if m.chrom_id == o.chrom_id {
+        if m.is_rc != o.is_rc {
+            *flag |= 0x0002;
+        }
+        let span = i64::from(
+            m.end_pos()
+                .max(o.end_pos())
+                .saturating_sub(m.start_pos().min(o.start_pos())),
+        );
+        let tlen = if m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first)
+        {
+            span
+        } else {
+            -span
+        };
+        ("=", o.start_pos() + 1, tlen)
+    } else {
+        let rnext = chrom_names
+            .get(usize::from(o.chrom_id))
+            .copied()
+            .unwrap_or("*");
+        (rnext, o.start_pos() + 1, 0)
+    }
+}
+
+fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
+    let spans = m.spans_slice();
+    let s5 = usize::from(m.r_start).min(read_len);
+    let q_sum: usize = spans
+        .iter()
+        .map(|s| s.end.saturating_sub(s.start) as usize)
+        .sum();
+    if spans.is_empty() || q_sum == 0 || s5 + q_sum > read_len {
+        return format!("{read_len}M");
+    }
+    let s3 = read_len - (s5 + q_sum);
+    let mut cigar = String::with_capacity(24);
+    if s5 > 0 {
+        let _ = write!(cigar, "{s5}S");
+    }
+    for (i, sp) in spans.iter().enumerate() {
+        if i > 0 {
+            let gap = sp.start.saturating_sub(spans[i - 1].end);
+            if gap > 0 {
+                let op = if m.junc_cnt > 0 || gap > 4 { 'N' } else { 'D' };
+                let _ = write!(cigar, "{gap}{op}");
+            }
+        }
+        let len = sp.end.saturating_sub(sp.start);
+        let _ = write!(cigar, "{len}M");
+    }
+    if s3 > 0 {
+        let _ = write!(cigar, "{s3}S");
+    }
+    cigar
+}
+
+fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
+    if let Some(jn) = m.junctions_slice().first() {
+        match jn.strand {
+            SpliceStrand::Forward => out.push_str("\tXS:A:+"),
+            SpliceStrand::Reverse => out.push_str("\tXS:A:-"),
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
+        }
+    }
+    if m.alt_matches > 0 {
+        out.push_str("\tHP:i:1");
+    }
 }
