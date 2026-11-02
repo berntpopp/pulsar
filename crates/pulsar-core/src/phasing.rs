@@ -2,13 +2,16 @@
 //! read-backed bipartite `MEC`/Max-Cut haplotype phasing (`PS:i`, `HP:i`), and Allele-Specific
 //! Splicing (`ASJ`) & Expression (`ASE`) calling.
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::phasing_indel::{DiscoveredRnaIndel, discover_and_phase_rna_indels};
-use crate::phasing_mec::{compute_asj_table, solve_phase_sets_and_tag_reads};
+use crate::phasing_mec::{
+    compute_asj_table, solve_phase_sets_and_tag_reads, try_build_hom_alt_variant,
+};
 use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
 
@@ -17,6 +20,8 @@ use crate::splicing::{AlignedSpan, SpliceStrand};
 pub enum VariantClass {
     /// Diploid germline heterozygous SNP (`0|1`, `1|0`, or unlinked `0/1`).
     GermlineHet,
+    /// Diploid germline homozygous alternate SNP (`1/1`).
+    GermlineHomAlt,
     /// Canonical `ADAR`-mediated `A-to-I` (`A>G` on `+` strand, `T>C` on `-` strand) RNA editing.
     RnaEditAtoI,
     /// Canonical `APOBEC`-mediated `C-to-U` (`C>T` on `+` strand, `G>A` on `-` strand) RNA editing.
@@ -29,6 +34,7 @@ impl VariantClass {
     pub const fn as_vcf_str(self) -> &'static str {
         match self {
             Self::GermlineHet => "GERMLINE_HET",
+            Self::GermlineHomAlt => "GERMLINE_HOM",
             Self::RnaEditAtoI => "RNA_EDIT_ATOI",
             Self::RnaEditCtoU => "RNA_EDIT_CTOU",
         }
@@ -169,7 +175,7 @@ pub(crate) type ReadVarObs = Vec<Vec<(usize, bool)>>;
 
 /// Execute native VCF-free variant discovery, `ADAR` `A-to-I` filtering, bipartite `MEC` phasing,
 /// read haplotagging (updating `aln.haplotype` in-place), and `ASJ`/`ASE` calling.
-pub fn phase_long_alignments<S: AsRef<[u8]>>(
+pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
@@ -185,55 +191,34 @@ pub fn phase_long_alignments<S: AsRef<[u8]>>(
     let (phase_sets, read_ps_tags) = if variants.is_empty() {
         (Vec::new(), vec![None; reads.len()])
     } else {
-        solve_phase_sets_and_tag_reads(reads.len(), &mut variants, &read_obs, alignments)
+        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs, alignments)
     };
     let indels = discover_and_phase_rna_indels(index, reads, alignments, &read_ps_tags, cfg);
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
-
-    let germline_het_count = variants
-        .iter()
-        .filter(|v| v.class == VariantClass::GermlineHet)
-        .count();
-    let rna_edit_atoi_count = variants
-        .iter()
-        .filter(|v| v.class == VariantClass::RnaEditAtoI)
-        .count();
-    let rna_edit_ctou_count = variants
-        .iter()
-        .filter(|v| v.class == VariantClass::RnaEditCtoU)
-        .count();
-    let phased_reads = read_ps_tags.iter().filter(|t| t.is_some()).count();
-    let cis_asj_count = asj_rows
-        .iter()
-        .filter(|r| r.classification == AsjClass::CisAlleleSpecific)
-        .count();
-    let ase_driven_count = asj_rows
-        .iter()
-        .filter(|r| r.classification == AsjClass::AseDriven)
-        .count();
-
+    let count_cls = |c| variants.iter().filter(|v| v.class == c).count();
+    let count_asj = |c| asj_rows.iter().filter(|r| r.classification == c).count();
     NativePhasingReport {
+        germline_het_count: count_cls(VariantClass::GermlineHet),
+        rna_edit_atoi_count: count_cls(VariantClass::RnaEditAtoI),
+        rna_edit_ctou_count: count_cls(VariantClass::RnaEditCtoU),
+        phased_reads: read_ps_tags.iter().filter(|t| t.is_some()).count(),
+        cis_asj_count: count_asj(AsjClass::CisAlleleSpecific),
+        ase_driven_count: count_asj(AsjClass::AseDriven),
         variants,
         indels,
-        germline_het_count,
-        rna_edit_atoi_count,
-        rna_edit_ctou_count,
         phase_sets,
-        phased_reads,
         asj_rows,
-        cis_asj_count,
-        ase_driven_count,
         refine_report: SpliceRefineReport::default(),
     }
 }
 
-fn build_oriented_reads<S: AsRef<[u8]>>(
+fn build_oriented_reads<S: AsRef<[u8]> + Sync>(
     reads: &[S],
     alignments: &[Option<LongReadAlignment>],
 ) -> Vec<Vec<u8>> {
     reads
-        .iter()
-        .zip(alignments.iter())
+        .par_iter()
+        .zip(alignments.par_iter())
         .map(|(r, aln)| {
             let seq = r.as_ref();
             if aln.as_ref().is_some_and(|a| a.is_rc) {
@@ -260,15 +245,29 @@ fn discover_candidate_sites(
     alignments: &[Option<LongReadAlignment>],
     cfg: &PhasingConfig,
 ) -> Vec<(u8, u32, u8, SpliceStrand)> {
-    let mut map: FxHashMap<(u8, u32), RawAltCounter> = FxHashMap::default();
-    for (seq, aln_opt) in oriented_reads.iter().zip(alignments.iter()) {
-        let Some(aln) = aln_opt else { continue };
-        let Some(chr) = index.chroms.get(aln.chrom_id as usize) else {
-            continue;
-        };
-        let strand = infer_read_tx_strand(aln);
-        scan_read_exon_mismatches(chr, seq, aln, (strand, cfg.sj_margin), &mut map);
-    }
+    let map: FxHashMap<(u8, u32), RawAltCounter> = oriented_reads
+        .par_iter()
+        .zip(alignments.par_iter())
+        .fold(FxHashMap::default, |mut acc, (seq, aln_opt)| {
+            if let Some(aln) = aln_opt
+                && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
+            {
+                let strand = infer_read_tx_strand(aln);
+                scan_read_exon_mismatches(chr, seq, aln, (strand, cfg.sj_margin), &mut acc);
+            }
+            acc
+        })
+        .reduce(FxHashMap::default, |mut a, b| {
+            for (k, v) in b {
+                let e = a.entry(k).or_default();
+                for i in 0..4 {
+                    e.counts[i] += v.counts[i];
+                }
+                e.fwd_reads += v.fwd_reads;
+                e.rev_reads += v.rev_reads;
+            }
+            a
+        });
     let mut out = Vec::new();
     for ((cid, pos), ctr) in map {
         let Some(chr) = index.chroms.get(cid as usize) else {
@@ -521,6 +520,37 @@ fn has_4mer_run(slice: &[u8]) -> bool {
     false
 }
 
+fn collect_site_reads(
+    index: &VariantSplicedIndex,
+    oriented_reads: &[Vec<u8>],
+    alignments: &[Option<LongReadAlignment>],
+    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    sj_margin: u32,
+) -> Vec<Vec<(usize, bool)>> {
+    let per_read: Vec<Vec<(usize, bool)>> = oriented_reads
+        .par_iter()
+        .zip(alignments.par_iter())
+        .map(|(seq, aln_opt)| {
+            let mut obs = Vec::new();
+            if let Some(aln) = aln_opt
+                && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
+            {
+                probe_read_at_candidates(chr, seq, aln, (cand_sites, sj_margin), &mut |s, alt| {
+                    obs.push((s, alt));
+                });
+            }
+            obs
+        })
+        .collect();
+    let mut site_reads: Vec<Vec<(usize, bool)>> = vec![Vec::new(); cand_sites.len()];
+    for (r_idx, obs) in per_read.into_iter().enumerate() {
+        for (s_idx, alt) in obs {
+            site_reads[s_idx].push((r_idx, alt));
+        }
+    }
+    site_reads
+}
+
 fn genotype_and_collect_observations(
     index: &VariantSplicedIndex,
     oriented_reads: &[Vec<u8>],
@@ -528,21 +558,8 @@ fn genotype_and_collect_observations(
     cand_sites: &[(u8, u32, u8, SpliceStrand)],
     cfg: &PhasingConfig,
 ) -> (Vec<DiscoveredRnaVariant>, ReadVarObs) {
-    let mut site_reads: Vec<Vec<(usize, bool)>> = vec![Vec::new(); cand_sites.len()];
-    for (r_idx, (seq, aln_opt)) in oriented_reads.iter().zip(alignments.iter()).enumerate() {
-        if let Some(aln) = aln_opt
-            && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
-        {
-            probe_read_at_candidates(
-                chr,
-                seq,
-                aln,
-                (cand_sites, cfg.sj_margin),
-                &mut |s_idx, alt| site_reads[s_idx].push((r_idx, alt)),
-            );
-        }
-    }
-
+    let site_reads =
+        collect_site_reads(index, oriented_reads, alignments, cand_sites, cfg.sj_margin);
     let mut variants = Vec::new();
     let mut read_obs: ReadVarObs = vec![Vec::new(); oriented_reads.len()];
     for (s_idx, &(cid, pos, alt_b, strand)) in cand_sites.iter().enumerate() {
@@ -557,34 +574,37 @@ fn genotype_and_collect_observations(
         } else {
             cfg.min_af
         };
-        if dp < cfg.min_depth
-            || alt_cnt < cfg.min_alt_count
-            || !(min_af..=cfg.max_af).contains(&af)
-            || gq < 14
-        {
-            continue;
-        }
         let ref_b = index.chroms[cid as usize].ref_seq[pos as usize].to_ascii_uppercase();
-        let v_idx = variants.len();
-        for &(r_idx, is_alt) in obs {
-            read_obs[r_idx].push((v_idx, is_alt));
+        if dp >= cfg.min_depth
+            && alt_cnt >= cfg.min_alt_count
+            && (min_af..=cfg.max_af).contains(&af)
+            && gq >= 14
+        {
+            let v_idx = variants.len();
+            for &(r_idx, is_alt) in obs {
+                read_obs[r_idx].push((v_idx, is_alt));
+            }
+            variants.push(DiscoveredRnaVariant {
+                chrom_id: cid,
+                pos_0b: pos,
+                ref_base: ref_b,
+                alt_base: alt_b,
+                ref_count: ref_cnt,
+                alt_count: alt_cnt,
+                depth: dp,
+                af,
+                gq,
+                strand,
+                class: VariantClass::GermlineHet,
+                phase_set_1b: None,
+                alt_on_hap1: false,
+                linkage_r2: 0.0,
+            });
+        } else if let Some(hom_v) =
+            try_build_hom_alt_variant(index, (cid, pos, ref_b, alt_b), (ref_cnt, alt_cnt), strand)
+        {
+            variants.push(hom_v);
         }
-        variants.push(DiscoveredRnaVariant {
-            chrom_id: cid,
-            pos_0b: pos,
-            ref_base: ref_b,
-            alt_base: alt_b,
-            ref_count: ref_cnt,
-            alt_count: alt_cnt,
-            depth: dp,
-            af,
-            gq,
-            strand,
-            class: VariantClass::GermlineHet,
-            phase_set_1b: None,
-            alt_on_hap1: false,
-            linkage_r2: 0.0,
-        });
     }
     (variants, read_obs)
 }
@@ -648,16 +668,12 @@ fn probe_7mer_allele(
             && seq[q + 1..q + 5].eq_ignore_ascii_case(r_flank)
         {
             let b = seq[q].to_ascii_uppercase();
-            let is_alt = if b == alt_b {
-                true
-            } else if b == ref_b {
-                false
-            } else {
+            if b != alt_b && b != ref_b {
                 continue;
-            };
+            }
             let dist = q.abs_diff(q_center);
             if best.is_none_or(|(d, _)| dist < d) {
-                best = Some((dist, is_alt));
+                best = Some((dist, b == alt_b));
             }
         }
     }

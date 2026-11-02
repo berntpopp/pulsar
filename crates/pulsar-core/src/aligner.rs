@@ -11,7 +11,7 @@ pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
-use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_owned_seeds};
+use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_seed_chunks};
 use crate::realign::{MAX_TEMPLATE_LEN, SplicedLocusTemplate};
 use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
@@ -79,6 +79,19 @@ pub struct IndexedChrom {
     pub annotated_acceptors: Vec<(u32, u32, SpliceStrand)>,
 }
 
+impl IndexedChrom {
+    /// Borrow the VCF-ALT sequence bytes (falling back to `ref_seq` when `alt_seq` is empty).
+    #[inline]
+    #[must_use]
+    pub(crate) fn alt_bytes(&self) -> &[u8] {
+        if self.alt_seq.is_empty() {
+            &self.ref_seq
+        } else {
+            &self.alt_seq
+        }
+    }
+}
+
 /// Complete in-memory Variant-Aware Spliced Index.
 #[derive(Debug)]
 pub struct VariantSplicedIndex {
@@ -101,14 +114,15 @@ impl VariantSplicedIndex {
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
 
         let vwin_seeds = collect_virtual_window_seeds(&virtual_windows);
-        let mut seeds = collect_genomic_syncmer_seeds(&chroms, vwin_seeds.len());
-        seeds.extend_from_slice(&vwin_seeds);
-        drop(vwin_seeds);
+        let mut seed_chunks = collect_genomic_syncmer_seeds(&chroms);
+        if !vwin_seeds.is_empty() {
+            seed_chunks.push(vwin_seeds);
+        }
 
-        let total_seeds = seeds.len();
+        let total_seeds: usize = seed_chunks.iter().map(Vec::len).sum();
         let target_buckets = (total_seeds.div_ceil(4)).next_power_of_two().max(64);
         let bucket_bits = target_buckets.trailing_zeros().clamp(6, 26);
-        let hash_index = build_hash_index_from_owned_seeds(seeds, bucket_bits);
+        let hash_index = build_hash_index_from_seed_chunks(seed_chunks, bucket_bits);
 
         Self {
             chroms,
@@ -200,16 +214,21 @@ fn build_indexed_chroms(contigs: &[IndexContig], snps: &[IndexSnp]) -> Vec<Index
         if flat_offset.saturating_add(len_u32) >= VIRTUAL_COORD_BASE {
             break;
         }
-        let mut alt_seq = c.seq.clone();
-        if let Some(list) = snp_map.get(&chrom_id) {
-            for &(pos, alt) in list {
-                let p = pos as usize;
-                if p < c.seq.len() && is_acgt(c.seq[p]) && is_acgt(alt) {
-                    alt_seq[p] = alt.to_ascii_uppercase();
+        let alt_seq = match snp_map.get(&chrom_id) {
+            Some(list) if list.iter().any(|&(pos, _)| (pos as usize) < c.seq.len()) => {
+                let mut alt = c.seq.clone();
+                for &(pos, alt_b) in list {
+                    let p = pos as usize;
+                    if p < c.seq.len() && is_acgt(c.seq[p]) && is_acgt(alt_b) {
+                        alt[p] = alt_b.to_ascii_uppercase();
+                    }
                 }
+                alt
             }
-        }
-        let blocks = RefAltCacheBlock::encode_ref_alt_slices(&c.seq, &alt_seq);
+            _ => Vec::new(),
+        };
+        let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
+        let blocks = RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice);
         out.push(IndexedChrom {
             name: c.name.clone(),
             flat_offset,
@@ -249,9 +268,8 @@ fn populate_annotated_junction_tables(chroms: &mut [IndexedChrom], txs: &[IndexT
 
 type RawSeed = (u64, u8, u32, bool);
 
-fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom], extra_cap: usize) -> Vec<RawSeed> {
-    let est_genomic: usize = chroms.iter().map(|c| c.ref_seq.len().div_ceil(5)).sum();
-    let mut all_seeds = Vec::with_capacity(est_genomic.saturating_add(extra_cap));
+fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom]) -> Vec<Vec<RawSeed>> {
+    let mut seed_chunks = Vec::with_capacity(chroms.len() + 1);
     for chr in chroms {
         if chr.ref_seq.len() < SYNCMER_K {
             continue;
@@ -263,26 +281,19 @@ fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom], extra_cap: usize) -> V
             .map(|si| extract_slab_seeds(chr, si * GENOMIC_SLAB_STRIDE, max_starts))
             .collect();
         let total_chr: usize = slab_vecs.iter().map(Vec::len).sum();
-        let rem_cap = all_seeds.capacity().saturating_sub(all_seeds.len());
-        if rem_cap < total_chr {
-            all_seeds.reserve_exact(total_chr - rem_cap + extra_cap);
-        }
+        let mut chr_seeds = Vec::with_capacity(total_chr);
         for v in slab_vecs {
-            all_seeds.extend_from_slice(&v);
-            drop(v);
+            chr_seeds.extend_from_slice(&v);
         }
+        seed_chunks.push(chr_seeds);
     }
-    if all_seeds.capacity().saturating_sub(all_seeds.len()) < extra_cap {
-        all_seeds.reserve_exact(extra_cap);
-    }
-    all_seeds
+    seed_chunks
 }
 
 fn extract_slab_seeds(chr: &IndexedChrom, start: usize, max_starts: usize) -> Vec<RawSeed> {
     let emit_limit = GENOMIC_SLAB_STRIDE.min(max_starts - start);
     let end = (start + emit_limit + SYNCMER_K - 1).min(chr.ref_seq.len());
     let ref_slice = &chr.ref_seq[start..end];
-    let alt_slice = &chr.alt_seq[start..end];
     let flat_base = chr
         .flat_offset
         .saturating_add(u32::try_from(start).unwrap_or(0));
@@ -296,21 +307,24 @@ fn extract_slab_seeds(chr: &IndexedChrom, start: usize, max_starts: usize) -> Ve
         &mut out,
     );
 
-    if alt_slice != ref_slice {
-        let mut alt_raw = Vec::new();
-        scan_ascii_syncmers_into(
-            alt_slice,
-            emit_limit,
-            flat_base,
-            VIRTUAL_COORD_BASE,
-            &mut alt_raw,
-        );
-        for item in alt_raw {
-            let rel = (item.2 - flat_base) as usize;
-            if rel + SYNCMER_K <= ref_slice.len()
-                && alt_slice[rel..rel + SYNCMER_K] != ref_slice[rel..rel + SYNCMER_K]
-            {
-                out.push(item);
+    if !chr.alt_seq.is_empty() {
+        let alt_slice = &chr.alt_seq[start..end];
+        if alt_slice != ref_slice {
+            let mut alt_raw = Vec::new();
+            scan_ascii_syncmers_into(
+                alt_slice,
+                emit_limit,
+                flat_base,
+                VIRTUAL_COORD_BASE,
+                &mut alt_raw,
+            );
+            for item in alt_raw {
+                let rel = (item.2 - flat_base) as usize;
+                if rel + SYNCMER_K <= ref_slice.len()
+                    && alt_slice[rel..rel + SYNCMER_K] != ref_slice[rel..rel + SYNCMER_K]
+                {
+                    out.push(item);
+                }
             }
         }
     }
@@ -421,7 +435,7 @@ fn build_segments_template(chr: &IndexedChrom, segs: &[TemplateExonSeg]) -> Spli
         let eu = (su + len).min(chr.ref_seq.len());
         let copy_len = eu.saturating_sub(su);
         mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
-        mrna_alt[cur..cur + copy_len].copy_from_slice(&chr.alt_seq[su..eu]);
+        mrna_alt[cur..cur + copy_len].copy_from_slice(&chr.alt_bytes()[su..eu]);
         cur += copy_len;
     }
     SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])

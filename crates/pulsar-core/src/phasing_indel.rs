@@ -4,6 +4,7 @@
 //! decomposition) between adjacent 9-mer exon anchors to call and phase non-homopolymer frameshift
 //! and in-frame indels without full-read CIGAR dynamic programming.
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -45,75 +46,105 @@ struct IndelKey {
 
 /// Discover, genotype, and phase `1..=15 bp` exonic indels and dense MNPs across aligned long reads.
 #[must_use]
-pub fn discover_and_phase_rna_indels<S: AsRef<[u8]>>(
+pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &[Option<LongReadAlignment>],
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
     cfg: &PhasingConfig,
 ) -> Vec<DiscoveredRnaIndel> {
+    let per_read: Vec<Vec<(IndelKey, SpliceStrand)>> = reads
+        .par_iter()
+        .zip(alignments.par_iter())
+        .map(|(read, aln_opt)| {
+            let Some(aln) = aln_opt else {
+                return Vec::new();
+            };
+            let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
+                return Vec::new();
+            };
+            let seq = orient_read(read.as_ref(), aln.is_rc);
+            let strand = infer_strand(aln);
+            let mut hits = Vec::new();
+            scan_read_indel_windows(chr, &seq, aln, strand, &mut hits);
+            hits
+        })
+        .collect();
+
     let mut raw_events: FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>> = FxHashMap::default();
-    for (r_idx, (read, aln_opt)) in reads.iter().zip(alignments.iter()).enumerate() {
-        let Some(aln) = aln_opt else { continue };
-        let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
-            continue;
-        };
-        let seq = orient_read(read.as_ref(), aln.is_rc);
-        let strand = infer_strand(aln);
-        scan_read_indel_windows(chr, &seq, aln, (r_idx, strand), &mut raw_events);
+    for (r_idx, hits) in per_read.into_iter().enumerate() {
+        for (key, strand) in hits {
+            let list = raw_events.entry(key).or_default();
+            if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
+                list.push((r_idx, strand));
+            }
+        }
     }
 
-    let mut out = Vec::new();
-    for (key, alt_reads) in raw_events {
-        let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
-        if alt_cnt < cfg.min_alt_count {
-            continue;
-        }
-        let strand = alt_reads
-            .first()
-            .map_or(SpliceStrand::Unknown, |&(_, st)| st);
-        let (total_cov, h1_alt, h2_alt, ps_opt) =
-            count_locus_coverage_and_phase(&key, alignments, &alt_reads, read_ps_tags);
-        let dp = total_cov.max(alt_cnt);
-        let ref_cnt = dp.saturating_sub(alt_cnt);
-        let af = f64::from(alt_cnt) / f64::from(dp.max(1));
-        if dp < cfg.min_depth || !(cfg.min_af..=cfg.max_af).contains(&af) {
-            continue;
-        }
-        let gq = compute_indel_gq(ref_cnt, alt_cnt);
-        if gq < 12 {
-            continue;
-        }
-        let delta_i = key.alt_allele.len().cast_signed() - key.ref_allele.len().cast_signed();
-        let delta_len = i8::try_from(delta_i).unwrap_or(0);
-        let is_frameshift = delta_len != 0 && !delta_len.unsigned_abs().is_multiple_of(3);
-        out.push(DiscoveredRnaIndel {
-            chrom_id: key.chrom_id,
-            pos_0b: key.pos_0b,
-            ref_allele: key.ref_allele,
-            alt_allele: key.alt_allele,
-            delta_len,
-            is_frameshift,
-            ref_count: ref_cnt,
-            alt_count: alt_cnt,
-            depth: dp,
-            af,
-            gq,
-            strand,
-            phase_set_1b: ps_opt,
-            alt_on_hap1: h1_alt >= h2_alt,
-        });
-    }
+    let cands: Vec<(IndelKey, Vec<(usize, SpliceStrand)>)> = raw_events.into_iter().collect();
+    let mut out: Vec<DiscoveredRnaIndel> = cands
+        .into_par_iter()
+        .filter_map(|(key, alt_reads)| {
+            genotype_indel_candidate(key, &alt_reads, alignments, read_ps_tags, cfg)
+        })
+        .collect();
     out.sort_by_key(|v| (v.chrom_id, v.pos_0b));
     out
+}
+
+fn genotype_indel_candidate(
+    key: IndelKey,
+    alt_reads: &[(usize, SpliceStrand)],
+    alignments: &[Option<LongReadAlignment>],
+    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
+    cfg: &PhasingConfig,
+) -> Option<DiscoveredRnaIndel> {
+    let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
+    if alt_cnt < cfg.min_alt_count {
+        return None;
+    }
+    let strand = alt_reads
+        .first()
+        .map_or(SpliceStrand::Unknown, |&(_, st)| st);
+    let (total_cov, h1_alt, h2_alt, ps_opt) =
+        count_locus_coverage_and_phase(&key, alignments, alt_reads, read_ps_tags);
+    let dp = total_cov.max(alt_cnt);
+    let ref_cnt = dp.saturating_sub(alt_cnt);
+    let af = f64::from(alt_cnt) / f64::from(dp.max(1));
+    if dp < cfg.min_depth || !(cfg.min_af..=cfg.max_af).contains(&af) {
+        return None;
+    }
+    let gq = compute_indel_gq(ref_cnt, alt_cnt);
+    if gq < 12 {
+        return None;
+    }
+    let delta_i = key.alt_allele.len().cast_signed() - key.ref_allele.len().cast_signed();
+    let delta_len = i8::try_from(delta_i).unwrap_or(0);
+    let is_frameshift = delta_len != 0 && !delta_len.unsigned_abs().is_multiple_of(3);
+    Some(DiscoveredRnaIndel {
+        chrom_id: key.chrom_id,
+        pos_0b: key.pos_0b,
+        ref_allele: key.ref_allele,
+        alt_allele: key.alt_allele,
+        delta_len,
+        is_frameshift,
+        ref_count: ref_cnt,
+        alt_count: alt_cnt,
+        depth: dp,
+        af,
+        gq,
+        strand,
+        phase_set_1b: ps_opt,
+        alt_on_hap1: h1_alt >= h2_alt,
+    })
 }
 
 fn scan_read_indel_windows(
     chr: &IndexedChrom,
     seq: &[u8],
     aln: &LongReadAlignment,
-    (r_idx, strand): (usize, SpliceStrand),
-    raw_events: &mut FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>>,
+    strand: SpliceStrand,
+    hits: &mut Vec<(IndelKey, SpliceStrand)>,
 ) {
     let ref_seq = &chr.ref_seq;
     let mut q_cursor = 0usize;
@@ -143,8 +174,8 @@ fn scan_read_indel_windows(
                 aln.chrom_id,
                 (ref_seq, seq),
                 ((r_cur + 9, r_next), (q_cur + 9, q_next)),
-                (r_idx, strand),
-                raw_events,
+                strand,
+                hits,
             );
             r_cur = r_next;
             q_cur = q_next;
@@ -157,18 +188,16 @@ fn record_window_event(
     chrom_id: u8,
     (ref_seq, seq): (&[u8], &[u8]),
     ((r_s, r_e), (q_s, q_e)): ((usize, usize), (usize, usize)),
-    (r_idx, strand): (usize, SpliceStrand),
-    raw_events: &mut FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>>,
+    strand: SpliceStrand,
+    hits: &mut Vec<(IndelKey, SpliceStrand)>,
 ) {
     let key_opt = if r_e.saturating_sub(r_s) == q_e.saturating_sub(q_s) {
         extract_dense_mnp(chrom_id, ref_seq, seq, (r_s, r_e), (q_s, q_e))
     } else {
         extract_normalized_indel(chrom_id, ref_seq, seq, (r_s, r_e), (q_s, q_e))
     };
-    let Some(key) = key_opt else { return };
-    let list = raw_events.entry(key).or_default();
-    if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
-        list.push((r_idx, strand));
+    if let Some(key) = key_opt {
+        hits.push((key, strand));
     }
 }
 

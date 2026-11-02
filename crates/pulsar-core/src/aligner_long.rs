@@ -464,6 +464,9 @@ fn classify_long_haplotype(
     oriented_seq: &[u8],
     spans: &[AlignedSpan],
 ) -> HaplotypeTag {
+    if chr.alt_seq.is_empty() {
+        return HaplotypeTag::Unknown;
+    }
     let mut overlaps_het = false;
     for sp in spans {
         let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));

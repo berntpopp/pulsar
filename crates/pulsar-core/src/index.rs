@@ -190,38 +190,26 @@ impl RefAltCacheBlock {
         let len = ref_seq.len().min(alt_seq.len());
         let num_blocks = len.div_ceil(128);
         let mut out = vec![Self::ZERO; num_blocks];
-        let pack_one = |blk_idx: usize, dst: &mut Self| {
-            let start = blk_idx * 128;
-            let end = (start + 128).min(len);
-            let rs = &ref_seq[start..end];
-            let as_ = &alt_seq[start..end];
-            let mut blk = Self::ZERO;
-            for (sub, (&rb, &ab)) in rs.iter().zip(as_).enumerate() {
-                let w = sub >> 6;
-                let b = sub & 63;
-                let (rl, rh) = ascii_to_2bit(rb);
-                let (al, ah) = ascii_to_2bit(ab);
-                blk.ref_lo[w] |= rl << b;
-                blk.ref_hi[w] |= rh << b;
-                blk.alt_lo[w] |= al << b;
-                blk.alt_hi[w] |= ah << b;
-            }
-            *dst = blk;
-        };
-        if num_blocks >= 1_024 {
-            out.par_chunks_mut(1_024)
-                .enumerate()
-                .for_each(|(cid, chunk)| {
-                    let base = cid * 1_024;
-                    for (off, dst) in chunk.iter_mut().enumerate() {
-                        pack_one(base + off, dst);
+        out.par_chunks_mut(1_024)
+            .enumerate()
+            .for_each(|(cid, chunk)| {
+                for (off, dst) in chunk.iter_mut().enumerate() {
+                    let start = (cid * 1_024 + off) * 128;
+                    let end = (start + 128).min(len);
+                    for (sub, (&rb, &ab)) in ref_seq[start..end]
+                        .iter()
+                        .zip(&alt_seq[start..end])
+                        .enumerate()
+                    {
+                        let (w, b) = (sub >> 6, sub & 63);
+                        let ((rl, rh), (al, ah)) = (ascii_to_2bit(rb), ascii_to_2bit(ab));
+                        dst.ref_lo[w] |= rl << b;
+                        dst.ref_hi[w] |= rh << b;
+                        dst.alt_lo[w] |= al << b;
+                        dst.alt_hi[w] |= ah << b;
                     }
-                });
-        } else {
-            for (i, dst) in out.iter_mut().enumerate() {
-                pack_one(i, dst);
-            }
-        }
+                }
+            });
         out
     }
 
@@ -355,57 +343,56 @@ impl ProbeQuery {
     }
 }
 
+/// Build a 64B cache-line `PulsarHashIndex` consuming per-contig seed chunks to minimize peak RSS.
+#[must_use]
+pub fn build_hash_index_from_seed_chunks(
+    seed_chunks: Vec<Vec<(u64, u8, u32, bool)>>,
+    bucket_bits: u32,
+) -> PulsarHashIndex {
+    let total: usize = seed_chunks.iter().map(Vec::len).sum();
+    if bucket_bits > 16 || (bucket_bits > 14 && total >= 32_768) {
+        return build_sharded_hash_index_chunks(seed_chunks, bucket_bits);
+    }
+    let flat: Vec<(u64, u8, u32, bool)> = seed_chunks.into_iter().flatten().collect();
+    build_hash_index_from_seeds(&flat, bucket_bits)
+}
+
 /// Build a 64B cache-line `PulsarHashIndex` consuming an owned `seeds` vector to minimize peak RSS.
 #[must_use]
 pub fn build_hash_index_from_owned_seeds(
     seeds: Vec<(u64, u8, u32, bool)>,
     bucket_bits: u32,
 ) -> PulsarHashIndex {
-    if bucket_bits > 14 && seeds.len() >= 32_768 {
-        return build_sharded_hash_index_owned(seeds, bucket_bits);
-    }
-    build_hash_index_from_seeds(&seeds, bucket_bits)
+    build_hash_index_from_seed_chunks(vec![seeds], bucket_bits)
 }
 
 /// Build a 64B cache-line `PulsarHashIndex` from `(seed_hash, strobe2, flat_coord, is_rc)` tuples.
 ///
-/// Uses a zero-per-bucket-allocation flat CSR counting sort (parallel 64-shard radix CSR for
+/// Uses a zero-per-bucket-allocation flat CSR counting sort (parallel 1024-shard radix CSR for
 /// large tables `bucket_bits > 14`), producing deterministic input-order bucket chains.
 #[must_use]
 pub fn build_hash_index_from_seeds(
     seeds: &[(u64, u8, u32, bool)],
     bucket_bits: u32,
 ) -> PulsarHashIndex {
+    if bucket_bits > 16 || (bucket_bits > 14 && seeds.len() >= 32_768) {
+        return build_sharded_hash_index_chunks(vec![seeds.to_vec()], bucket_bits);
+    }
     let num_primary = 1usize << bucket_bits;
-    if bucket_bits > 14 && seeds.len() >= 32_768 {
-        return build_sharded_hash_index_owned(seeds.to_vec(), bucket_bits);
-    }
-    let mask = num_primary - 1;
-    let mut items = Vec::with_capacity(seeds.len());
-    for &(hash, strobe2, coord, is_rc) in seeds {
-        if u64::from(coord) >= SENTINEL_NIBBLE_MASK {
-            continue;
-        }
-        let tag25 = (hash >> 9) & 0x01FF_FFFF;
-        #[expect(clippy::cast_possible_truncation, reason = "bucket_bits <= 30")]
-        let b_idx = (((hash >> 34) as usize) & mask) as u32;
-        items.push((
-            b_idx,
-            PulsarHashRecord::new_hit(tag25, strobe2, is_rc, coord),
-        ));
-    }
+    let slab = scatter_seed_chunk(seeds, num_primary - 1, bucket_bits);
     let mut primary = vec![PulsarHashBucket::EMPTY; num_primary];
-    let overflow = populate_flat_csr_range(&items, &mut primary);
+    let overflow = populate_flat_csr_shard(0, &[slab], &mut primary);
     PulsarHashIndex { primary, overflow }
 }
 
-const INDEX_SHARDS_LOG2: u32 = 6;
+const INDEX_SHARDS_LOG2: u32 = 10;
 const INDEX_SHARDS: usize = 1 << INDEX_SHARDS_LOG2;
 
 struct SeedShardSlab {
-    data: Vec<(u32, PulsarHashRecord)>,
-    offsets: [usize; INDEX_SHARDS],
-    counts: [usize; INDEX_SHARDS],
+    local_b: Vec<u16>,
+    records: Vec<PulsarHashRecord>,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
 }
 
 fn scatter_seed_chunk(
@@ -414,44 +401,46 @@ fn scatter_seed_chunk(
     local_bits: u32,
 ) -> SeedShardSlab {
     let local_mask = (1usize << local_bits) - 1;
-    let mut counts = [0usize; INDEX_SHARDS];
+    let mut counts = vec![0u32; INDEX_SHARDS];
     for &(hash, _, coord, _) in chunk {
         if u64::from(coord) < SENTINEL_NIBBLE_MASK {
             let b_idx = ((hash >> 34) as usize) & mask;
             counts[b_idx >> local_bits] += 1;
         }
     }
-    let mut offsets = [0usize; INDEX_SHARDS];
-    let mut acc = 0usize;
+    let mut offsets = vec![0u32; INDEX_SHARDS];
+    let mut acc = 0u32;
     for s in 0..INDEX_SHARDS {
         offsets[s] = acc;
         acc += counts[s];
     }
-    let mut data = vec![(0u32, PulsarHashRecord::EMPTY); acc];
-    let mut cursor = offsets;
+    let mut local_b = vec![0u16; acc as usize];
+    let mut records = vec![PulsarHashRecord::EMPTY; acc as usize];
+    let mut cursor = offsets.clone();
     for &(hash, strobe2, coord, is_rc) in chunk {
         if u64::from(coord) < SENTINEL_NIBBLE_MASK {
             let b_idx = ((hash >> 34) as usize) & mask;
             let s = b_idx >> local_bits;
             let tag25 = (hash >> 9) & 0x01FF_FFFF;
-            #[expect(clippy::cast_possible_truncation, reason = "local_b < 2^24")]
-            let local_b = (b_idx & local_mask) as u32;
-            data[cursor[s]] = (
-                local_b,
-                PulsarHashRecord::new_hit(tag25, strobe2, is_rc, coord),
-            );
+            let dst = cursor[s] as usize;
+            #[expect(clippy::cast_possible_truncation, reason = "local_b < 2^16")]
+            {
+                local_b[dst] = (b_idx & local_mask) as u16;
+            }
+            records[dst] = PulsarHashRecord::new_hit(tag25, strobe2, is_rc, coord);
             cursor[s] += 1;
         }
     }
     SeedShardSlab {
-        data,
+        local_b,
+        records,
         offsets,
         counts,
     }
 }
 
-fn build_sharded_hash_index_owned(
-    seeds: Vec<(u64, u8, u32, bool)>,
+fn build_sharded_hash_index_chunks(
+    seed_chunks: Vec<Vec<(u64, u8, u32, bool)>>,
     bucket_bits: u32,
 ) -> PulsarHashIndex {
     let num_primary = 1usize << bucket_bits;
@@ -459,30 +448,25 @@ fn build_sharded_hash_index_owned(
     let local_bits = bucket_bits - INDEX_SHARDS_LOG2;
     let local_buckets = 1usize << local_bits;
     let threads = rayon::current_num_threads().max(1);
-    let chunk_len = seeds.len().div_ceil(threads * 2).max(16_384);
 
-    let slabs: Vec<SeedShardSlab> = seeds
-        .par_chunks(chunk_len)
-        .map(|chunk| scatter_seed_chunk(chunk, mask, local_bits))
-        .collect();
-    drop(seeds);
+    let mut slabs = Vec::new();
+    for chr_seeds in seed_chunks {
+        if chr_seeds.is_empty() {
+            continue;
+        }
+        let chunk_len = chr_seeds.len().div_ceil(threads * 2).max(16_384);
+        let chr_slabs: Vec<SeedShardSlab> = chr_seeds
+            .par_chunks(chunk_len)
+            .map(|chunk| scatter_seed_chunk(chunk, mask, local_bits))
+            .collect();
+        slabs.extend(chr_slabs);
+    }
 
     let mut primary = vec![PulsarHashBucket::EMPTY; num_primary];
     let shard_overflows: Vec<Vec<PulsarHashBucket>> = primary
         .par_chunks_mut(local_buckets)
         .enumerate()
-        .map(|(s, pri_slice)| {
-            let tot: usize = slabs.iter().map(|sl| sl.counts[s]).sum();
-            let mut items = Vec::with_capacity(tot);
-            for sl in &slabs {
-                let c = sl.counts[s];
-                if c > 0 {
-                    let st = sl.offsets[s];
-                    items.extend_from_slice(&sl.data[st..st + c]);
-                }
-            }
-            populate_flat_csr_range(&items, pri_slice)
-        })
+        .map(|(s, pri_slice)| populate_flat_csr_shard(s, &slabs, pri_slice))
         .collect();
     drop(slabs);
 
@@ -490,34 +474,54 @@ fn build_sharded_hash_index_owned(
     PulsarHashIndex { primary, overflow }
 }
 
-fn populate_flat_csr_range(
-    items: &[(u32, PulsarHashRecord)],
+fn populate_flat_csr_shard(
+    s: usize,
+    slabs: &[SeedShardSlab],
     primary_out: &mut [PulsarHashBucket],
 ) -> Vec<PulsarHashBucket> {
-    let n_buckets = primary_out.len();
-    if items.is_empty() {
+    let tot: usize = slabs.iter().map(|sl| sl.counts[s] as usize).sum();
+    if tot == 0 {
         return Vec::new();
     }
-    let mut counts = vec![0u32; n_buckets];
-    for &(b, _) in items {
-        counts[b as usize] += 1;
+    let mut counts = vec![0u32; primary_out.len()];
+    for sl in slabs {
+        let st = sl.offsets[s] as usize;
+        let end = st + (sl.counts[s] as usize);
+        for &b in &sl.local_b[st..end] {
+            counts[usize::from(b)] += 1;
+        }
     }
-    let mut offsets = Vec::with_capacity(n_buckets + 1);
+    let (offsets, mut cursor, mut sorted) = alloc_csr_buffers(&counts);
+    for sl in slabs {
+        let st = sl.offsets[s] as usize;
+        let end = st + (sl.counts[s] as usize);
+        for (&b, &rec) in sl.local_b[st..end].iter().zip(&sl.records[st..end]) {
+            let idx = usize::from(b);
+            sorted[cursor[idx]] = rec;
+            cursor[idx] += 1;
+        }
+    }
+    emit_csr_buckets(&sorted, &offsets, primary_out)
+}
+
+fn alloc_csr_buffers(counts: &[u32]) -> (Vec<usize>, Vec<usize>, Vec<PulsarHashRecord>) {
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
     let mut acc = 0usize;
-    for &c in &counts {
+    for &c in counts {
         offsets.push(acc);
         acc += c as usize;
     }
     offsets.push(acc);
+    let cursor = offsets[..counts.len()].to_vec();
+    let sorted = vec![PulsarHashRecord::EMPTY; acc];
+    (offsets, cursor, sorted)
+}
 
-    let mut sorted = vec![PulsarHashRecord::EMPTY; acc];
-    let mut cursor = offsets[..n_buckets].to_vec();
-    for &(b, rec) in items {
-        let dst = cursor[b as usize];
-        sorted[dst] = rec;
-        cursor[b as usize] = dst + 1;
-    }
-
+fn emit_csr_buckets(
+    sorted: &[PulsarHashRecord],
+    offsets: &[usize],
+    primary_out: &mut [PulsarHashBucket],
+) -> Vec<PulsarHashBucket> {
     let mut overflow = Vec::new();
     let mut capped = Vec::new();
     for (b, head) in primary_out.iter_mut().enumerate() {

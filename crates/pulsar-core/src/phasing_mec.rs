@@ -3,6 +3,7 @@
 
 use rustc_hash::FxHashMap;
 
+use crate::aligner::VariantSplicedIndex;
 use crate::aligner_long::LongReadAlignment;
 use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
@@ -10,7 +11,63 @@ use crate::phasing::{
 };
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 
+pub(crate) fn try_build_hom_alt_variant(
+    index: &VariantSplicedIndex,
+    (cid, pos, ref_b, alt_b): (u8, u32, u8, u8),
+    (ref_cnt, alt_cnt): (u32, u32),
+    strand: SpliceStrand,
+) -> Option<DiscoveredRnaVariant> {
+    let dp = ref_cnt + alt_cnt;
+    if dp < 8 {
+        return None;
+    }
+    let af = f64::from(alt_cnt) / f64::from(dp);
+    let gq = compute_hom_alt_gq(ref_cnt, alt_cnt);
+    if af < 0.88 || gq < 24 {
+        return None;
+    }
+    let is_trans = matches!(
+        (ref_b, alt_b),
+        (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
+    );
+    if is_trans && (dp < 10 || ref_cnt > 0 || is_rna_mod_motif(index, cid, pos)) {
+        return None;
+    }
+    Some(DiscoveredRnaVariant {
+        chrom_id: cid,
+        pos_0b: pos,
+        ref_base: ref_b,
+        alt_base: alt_b,
+        ref_count: ref_cnt,
+        alt_count: alt_cnt,
+        depth: dp,
+        af,
+        gq,
+        strand,
+        class: VariantClass::GermlineHomAlt,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "GQ clamped to 0..=99"
+)]
+fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
+    let (r, k) = (f64::from(ref_cnt), f64::from(alt_cnt));
+    let eps = 0.015_f64;
+    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
+    let ll_het = (k + r) * 0.5_f64.ln();
+    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
+    let llr = (ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0);
+    (llr * 4.342_944_8).round().min(99.0) as u8
+}
+
 pub(crate) fn solve_phase_sets_and_tag_reads(
+    index: &VariantSplicedIndex,
     num_reads: usize,
     variants: &mut [DiscoveredRnaVariant],
     read_obs: &ReadVarObs,
@@ -38,7 +95,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
             }
         }
     }
-    let (adj, has_co_snp) = build_linkage_adjacency(m, &edges, variants);
+    let (adj, has_co_snp, has_disc_hc) = build_linkage_adjacency(m, &edges, variants);
     let comps = connected_components(&adj);
     let mut phase_sets = Vec::new();
     for comp in &comps {
@@ -46,7 +103,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
             solve_component_mec(comp, &adj, variants);
         }
     }
-    classify_rna_editing(variants, &has_co_snp);
+    classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
     for comp in &comps {
         if comp.len() >= 2
@@ -58,14 +115,17 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     (phase_sets, read_tags)
 }
 
+type LinkageGraph = (Vec<Vec<(usize, i32)>>, Vec<bool>, Vec<bool>);
+
 fn build_linkage_adjacency(
     m: usize,
     edges: &FxHashMap<(usize, usize), [u32; 4]>,
     variants: &mut [DiscoveredRnaVariant],
-) -> (Vec<Vec<(usize, i32)>>, Vec<bool>) {
+) -> LinkageGraph {
     let mut adj = vec![Vec::new(); m];
     let mut best_r2 = vec![0.0_f64; m];
     let mut has_co_snp = vec![false; m];
+    let mut has_disc_hc = vec![false; m];
     for (&(u, v), &[n00, n01, n10, n11]) in edges {
         let tot = n00 + n01 + n10 + n11;
         if tot < 2 {
@@ -78,9 +138,18 @@ fn build_linkage_adjacency(
         let denom = r1 * r0 * c1 * c0;
         let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
         let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
-        best_r2[u] = best_r2[u].max(r2);
-        best_r2[v] = best_r2[v].max(r2);
+        if variants[u].depth >= 12 && variants[v].depth >= 12 && tot >= 4 && r2 < 0.40 {
+            has_disc_hc[u] = true;
+            has_disc_hc[v] = true;
+        }
         let bi_hap = (d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1);
+        let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
+        if bi_hap && (variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap)) {
+            best_r2[u] = best_r2[u].max(r2);
+        }
+        if bi_hap && (variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap)) {
+            best_r2[v] = best_r2[v].max(r2);
+        }
         if r2 >= 0.25 && bi_hap {
             let j_uv = (n00 + n11).cast_signed() - (n10 + n01).cast_signed();
             adj[u].push((v, j_uv));
@@ -90,7 +159,7 @@ fn build_linkage_adjacency(
     for (v, r2) in variants.iter_mut().zip(best_r2) {
         v.linkage_r2 = r2;
     }
-    (adj, has_co_snp)
+    (adj, has_co_snp, has_disc_hc)
 }
 
 fn connected_components(adj: &[Vec<(usize, i32)>]) -> Vec<Vec<usize>> {
@@ -161,24 +230,97 @@ fn solve_component_mec(
     }
 }
 
-fn classify_rna_editing(variants: &mut [DiscoveredRnaVariant], has_co_snp: &[bool]) {
-    for (v, &co_snp) in variants.iter_mut().zip(has_co_snp.iter()) {
-        let is_atoi =
-            (v.strand != SpliceStrand::Reverse && v.ref_base == b'A' && v.alt_base == b'G')
-                || (v.strand == SpliceStrand::Reverse && v.ref_base == b'T' && v.alt_base == b'C');
-        let is_ctou =
-            (v.strand != SpliceStrand::Reverse && v.ref_base == b'C' && v.alt_base == b'T')
-                || (v.strand == SpliceStrand::Reverse && v.ref_base == b'G' && v.alt_base == b'A');
-        let weak_phase = co_snp && v.linkage_r2 < 0.45;
+fn summarize_ps_transitions(
+    variants: &[DiscoveredRnaVariant],
+) -> FxHashMap<(u8, u32), (bool, u32)> {
+    let mut ps_stats: FxHashMap<(u8, u32), (bool, u32)> = FxHashMap::default();
+    for v in variants {
+        if v.class != VariantClass::GermlineHet {
+            continue;
+        }
+        let Some(ps) = v.phase_set_1b else { continue };
+        let is_tr = matches!(
+            (v.ref_base, v.alt_base),
+            (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
+        );
+        let entry = ps_stats.entry((v.chrom_id, ps)).or_default();
+        if !is_tr {
+            entry.0 = true;
+        }
+        if v.alt_count >= 4 {
+            entry.1 += 1;
+        }
+    }
+    ps_stats
+}
+
+fn classify_rna_editing(
+    index: &VariantSplicedIndex,
+    variants: &mut [DiscoveredRnaVariant],
+    has_co_snp: &[bool],
+    has_disc_hc: &[bool],
+) {
+    let ps_stats = summarize_ps_transitions(variants);
+    for (idx, v) in variants.iter_mut().enumerate() {
+        if v.class != VariantClass::GermlineHet {
+            continue;
+        }
+        let is_ag_tc = matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C'));
+        let is_ct_ga = matches!((v.ref_base, v.alt_base), (b'C', b'T') | (b'G', b'A'));
+        if !is_ag_tc && !is_ct_ga {
+            continue;
+        }
+        let (has_tv, hc_cnt) = v
+            .phase_set_1b
+            .and_then(|ps| ps_stats.get(&(v.chrom_id, ps)).copied())
+            .unwrap_or((false, 0));
+        let hc_partners = hc_cnt.saturating_sub(u32::from(v.alt_count >= 4));
+        let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45;
         let low_af_unphased = v.phase_set_1b.is_none() && v.af < 0.35;
-        if is_atoi && (weak_phase || low_af_unphased) {
-            v.class = VariantClass::RnaEditAtoI;
-            v.phase_set_1b = None;
-        } else if is_ctou && (weak_phase || low_af_unphased) {
-            v.class = VariantClass::RnaEditCtoU;
+        let disc_hc = v.depth >= 12 && has_disc_hc[idx];
+        let weak_tr_ps = v.depth >= 12
+            && v.phase_set_1b.is_some()
+            && !has_tv
+            && (hc_partners == 0 || v.linkage_r2 < 0.70);
+        let mod_motif = v.depth >= 12
+            && v.linkage_r2 < 0.70
+            && v.af < 0.40
+            && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
+        if weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif {
+            v.class = if is_ag_tc {
+                VariantClass::RnaEditAtoI
+            } else {
+                VariantClass::RnaEditCtoU
+            };
             v.phase_set_1b = None;
         }
     }
+}
+
+fn is_rna_mod_motif(index: &VariantSplicedIndex, cid: u8, pos: u32) -> bool {
+    let Some(chr) = index.chroms.get(cid as usize) else {
+        return false;
+    };
+    let p = pos as usize;
+    if p < 2 || p + 3 > chr.ref_seq.len() {
+        return false;
+    }
+    let w = &chr.ref_seq[p - 2..=p + 2];
+    let drach = (matches!(w[0].to_ascii_uppercase(), b'A' | b'G' | b'T')
+        && matches!(w[1].to_ascii_uppercase(), b'A' | b'G')
+        && w[2].eq_ignore_ascii_case(&b'A')
+        && w[3].eq_ignore_ascii_case(&b'C')
+        && matches!(w[4].to_ascii_uppercase(), b'A' | b'C' | b'T'))
+        || w.windows(2).any(|d| {
+            d.eq_ignore_ascii_case(b"AC")
+                || d.eq_ignore_ascii_case(b"GT")
+                || d.eq_ignore_ascii_case(b"CG")
+        });
+    let pyr_cnt = w
+        .iter()
+        .filter(|&&b| matches!(b.to_ascii_uppercase(), b'C' | b'T'))
+        .count();
+    drach || !(2..=3).contains(&pyr_cnt)
 }
 
 fn assign_reads_to_phase_sets(
