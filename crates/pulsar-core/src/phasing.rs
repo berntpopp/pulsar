@@ -76,8 +76,8 @@ impl Default for PhasingConfig {
         Self {
             min_depth: 4,
             min_alt_count: 2,
-            min_af: 0.15,
-            max_af: 0.85,
+            min_af: 0.25,
+            max_af: 0.78,
             sj_margin: 5,
         }
     }
@@ -308,78 +308,132 @@ fn scan_read_exon_mismatches(
     (strand, sj_margin): (SpliceStrand, u32),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) {
-    let mut q_est = find_first_exon_offset(chr, seq, &aln.spans);
-    for sp in &aln.spans {
+    let mut q_est = 0usize;
+    let n_spans = aln.spans.len();
+    for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let sp_len = sp.end.saturating_sub(sp.start) as usize;
-        if sp_len < (sj_margin as usize) * 2 + 7 {
+        let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, sp_idx == 0) else {
             q_est = q_est.saturating_add(sp_len);
             continue;
-        }
-        let mut q = resync_exon_start(chr, seq, sp.start as usize, q_est);
-        let mut g = sp.start as usize;
-        let g_end = (sp.end as usize).min(chr.ref_seq.len());
-        while g + 3 < g_end && q + 3 < seq.len() {
-            let rb = chr.ref_seq[g].to_ascii_uppercase();
-            let qb = seq[q];
-            if qb == rb {
-                q += 1;
-                g += 1;
-                continue;
-            }
-            if g >= (sp.start + sj_margin) as usize
-                && g + (sj_margin as usize) < g_end
-                && g >= 3
-                && q >= 3
-                && seq[q - 3..q].eq_ignore_ascii_case(&chr.ref_seq[g - 3..g])
-                && seq[q + 1..q + 4].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 4])
-            {
-                let g_u32 = u32::try_from(g).unwrap_or(u32::MAX);
-                record_alt_obs(map, (aln.chrom_id, g_u32), qb, strand);
-                q += 1;
-                g += 1;
-            } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end) {
-                q = nq;
-                g = ng;
-            } else {
-                q += 1;
-                g += 1;
-            }
-        }
-        q_est = q_est.saturating_add(sp_len);
+        };
+        let lo_m = if sp_idx == 0 { 4 } else { sj_margin as usize };
+        let hi_m = if sp_idx + 1 == n_spans {
+            4
+        } else {
+            sj_margin as usize
+        };
+        scan_anchored_exon(
+            chr,
+            seq,
+            (aln.chrom_id, strand),
+            (sp, q_start, lo_m, hi_m),
+            map,
+        );
+        q_est = q_start.saturating_add(sp_len);
     }
 }
 
-fn find_first_exon_offset(chr: &IndexedChrom, seq: &[u8], spans: &[AlignedSpan]) -> usize {
-    let Some(first) = spans.first() else {
-        return 0;
+fn scan_anchored_exon(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    (chrom_id, strand): (u8, SpliceStrand),
+    (sp, q_start, lo_m, hi_m): (&AlignedSpan, usize, usize, usize),
+    map: &mut FxHashMap<(u8, u32), RawAltCounter>,
+) {
+    let mut q = q_start;
+    let mut g = sp.start as usize;
+    let g_end = (sp.end as usize).min(chr.ref_seq.len());
+    while g + 4 < g_end && q + 4 < seq.len() {
+        let rb = chr.ref_seq[g].to_ascii_uppercase();
+        let qb = seq[q];
+        if qb == rb {
+            q += 1;
+            g += 1;
+            continue;
+        }
+        if g >= (sp.start as usize) + lo_m
+            && g + hi_m < g_end
+            && g >= 4
+            && q >= 4
+            && seq[q - 4..q].eq_ignore_ascii_case(&chr.ref_seq[g - 4..g])
+            && seq[q + 1..q + 5].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 5])
+        {
+            let g_u32 = u32::try_from(g).unwrap_or(u32::MAX);
+            record_alt_obs(map, (chrom_id, g_u32), qb, strand);
+            q += 1;
+            g += 1;
+        } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end) {
+            q = nq;
+            g = ng;
+        } else if let Some((nq, ng)) = reanchor_ahead(chr, seq, q, g, g_end) {
+            q = nq;
+            g = ng;
+        } else {
+            break;
+        }
+    }
+}
+
+fn reanchor_ahead(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    q: usize,
+    g: usize,
+    g_end: usize,
+) -> Option<(usize, usize)> {
+    for g_step in (12..=96usize).step_by(12) {
+        let ng = g + g_step;
+        if ng + 9 > g_end {
+            break;
+        }
+        let target = &chr.ref_seq[ng..ng + 9];
+        let q_center = q + g_step;
+        let lo = q_center.saturating_sub(24);
+        let hi = (q_center + 24).min(seq.len().saturating_sub(9));
+        for nq in lo..=hi {
+            if seq[nq..nq + 9].eq_ignore_ascii_case(target) {
+                return Some((nq, ng));
+            }
+        }
+    }
+    None
+}
+
+fn anchor_exon_start(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    sp: &AlignedSpan,
+    q_est: usize,
+    is_first: bool,
+) -> Option<usize> {
+    let g_start = sp.start as usize;
+    let g_end = (sp.end as usize).min(chr.ref_seq.len());
+    if g_end.saturating_sub(g_start) < 9 || seq.len() < 9 {
+        return None;
+    }
+    let (lo, hi) = if is_first {
+        (0usize, seq.len().min(320).saturating_sub(9))
+    } else {
+        (
+            q_est.saturating_sub(96),
+            (q_est + 160).min(seq.len().saturating_sub(9)),
+        )
     };
-    let g0 = first.start as usize;
-    if g0 + 8 > chr.ref_seq.len() || seq.len() < 8 {
-        return 0;
+    if lo > hi {
+        return None;
     }
-    let target = &chr.ref_seq[g0..g0 + 8];
-    let lim = seq.len().min(96).saturating_sub(8);
-    for q in 0..=lim {
-        if seq[q..q + 8].eq_ignore_ascii_case(target) {
-            return q;
+    for d in [0usize, 8, 16, 28, 44] {
+        if g_start + d + 9 > g_end {
+            break;
+        }
+        let target = &chr.ref_seq[g_start + d..g_start + d + 9];
+        for q in lo..=hi {
+            if seq[q..q + 9].eq_ignore_ascii_case(target) && q >= d {
+                return Some(q - d);
+            }
         }
     }
-    0
-}
-
-fn resync_exon_start(chr: &IndexedChrom, seq: &[u8], g_start: usize, q_est: usize) -> usize {
-    if g_start + 7 > chr.ref_seq.len() || seq.len() < 7 {
-        return q_est.min(seq.len());
-    }
-    let target = &chr.ref_seq[g_start..g_start + 7];
-    let lo = q_est.saturating_sub(32);
-    let hi = (q_est + 32).min(seq.len().saturating_sub(7));
-    for q in lo..=hi {
-        if seq[q..q + 7].eq_ignore_ascii_case(target) {
-            return q;
-        }
-    }
-    q_est.min(seq.len())
+    None
 }
 
 fn try_indel_resync(
@@ -389,18 +443,29 @@ fn try_indel_resync(
     g: usize,
     g_end: usize,
 ) -> Option<(usize, usize)> {
-    for hop in 1..=6usize {
-        if g + hop + 4 <= g_end
-            && q + 4 <= seq.len()
-            && seq[q..q + 4].eq_ignore_ascii_case(&chr.ref_seq[g + hop..g + hop + 4])
+    for hop in 1..=8usize {
+        if g + hop + 6 <= g_end
+            && q + 6 <= seq.len()
+            && seq[q..q + 6].eq_ignore_ascii_case(&chr.ref_seq[g + hop..g + hop + 6])
         {
             return Some((q, g + hop));
         }
-        if q + hop + 4 <= seq.len()
-            && g + 4 <= g_end
-            && seq[q + hop..q + hop + 4].eq_ignore_ascii_case(&chr.ref_seq[g..g + 4])
+        if q + hop + 6 <= seq.len()
+            && g + 6 <= g_end
+            && seq[q + hop..q + hop + 6].eq_ignore_ascii_case(&chr.ref_seq[g..g + 6])
         {
             return Some((q + hop, g));
+        }
+    }
+    if g + 8 <= g_end && q + 8 <= seq.len() {
+        for step in 1..=4usize {
+            if g + step + 6 <= g_end
+                && q + step + 6 <= seq.len()
+                && seq[q + step..q + step + 6]
+                    .eq_ignore_ascii_case(&chr.ref_seq[g + step..g + step + 6])
+            {
+                return Some((q + step, g + step));
+            }
         }
     }
     None
@@ -429,11 +494,15 @@ fn record_alt_obs(
 }
 
 fn is_homopolymer_flank(ref_seq: &[u8], pos: usize) -> bool {
-    let lo = pos.saturating_sub(4);
-    let hi = (pos + 4).min(ref_seq.len().saturating_sub(1));
+    let l_lo = pos.saturating_sub(4);
+    let r_hi = (pos + 5).min(ref_seq.len());
+    has_4mer_run(&ref_seq[l_lo..pos]) || has_4mer_run(&ref_seq[(pos + 1).min(r_hi)..r_hi])
+}
+
+fn has_4mer_run(slice: &[u8]) -> bool {
     let mut run = 1usize;
-    for i in (lo + 1)..=hi {
-        if ref_seq[i].eq_ignore_ascii_case(&ref_seq[i - 1]) {
+    for i in 1..slice.len() {
+        if slice[i].eq_ignore_ascii_case(&slice[i - 1]) {
             run += 1;
             if run >= 4 {
                 return true;
@@ -471,18 +540,20 @@ fn genotype_and_collect_observations(
     let mut read_obs: ReadVarObs = vec![Vec::new(); oriented_reads.len()];
     for (s_idx, &(cid, pos, alt_b, strand)) in cand_sites.iter().enumerate() {
         let obs = &site_reads[s_idx];
-        let alt_cnt =
-            u32::try_from(obs.iter().filter(|&&(_, is_alt)| is_alt).count()).unwrap_or(u32::MAX);
-        let ref_cnt = u32::try_from(obs.len())
-            .unwrap_or(u32::MAX)
-            .saturating_sub(alt_cnt);
-        let dp = ref_cnt + alt_cnt;
+        let dp = u32::try_from(obs.len()).unwrap_or(u32::MAX);
+        let alt_cnt = u32::try_from(obs.iter().filter(|&&(_, a)| a).count()).unwrap_or(u32::MAX);
+        let ref_cnt = dp.saturating_sub(alt_cnt);
         let af = f64::from(alt_cnt) / f64::from(dp.max(1));
         let gq = compute_het_gq(ref_cnt, alt_cnt);
+        let min_af = if dp >= 12 {
+            cfg.min_af.max(0.30)
+        } else {
+            cfg.min_af
+        };
         if dp < cfg.min_depth
             || alt_cnt < cfg.min_alt_count
-            || !(cfg.min_af..=cfg.max_af).contains(&af)
-            || gq < 12
+            || !(min_af..=cfg.max_af).contains(&af)
+            || gq < 14
         {
             continue;
         }
@@ -518,11 +589,18 @@ fn probe_read_at_candidates(
     (cand_sites, sj_margin): (&[(u8, u32, u8, SpliceStrand)], u32),
     emit: &mut dyn FnMut(usize, bool),
 ) {
-    let mut q_est = find_first_exon_offset(chr, seq, &aln.spans);
-    for sp in &aln.spans {
+    let mut q_est = 0usize;
+    let n_spans = aln.spans.len();
+    for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let sp_len = sp.end.saturating_sub(sp.start) as usize;
-        let lo_pos = sp.start + sj_margin;
-        let hi_pos = sp.end.saturating_sub(sj_margin);
+        let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, sp_idx == 0) else {
+            q_est = q_est.saturating_add(sp_len);
+            continue;
+        };
+        let lo_m = if sp_idx == 0 { 4 } else { sj_margin };
+        let hi_m = if sp_idx + 1 == n_spans { 4 } else { sj_margin };
+        let lo_pos = sp.start + lo_m;
+        let hi_pos = sp.end.saturating_sub(hi_m);
         if lo_pos < hi_pos {
             let start_idx =
                 cand_sites.partition_point(|&(c, p, _, _)| (c, p) < (aln.chrom_id, lo_pos));
@@ -530,7 +608,7 @@ fn probe_read_at_candidates(
                 if cid != aln.chrom_id || pos >= hi_pos {
                     break;
                 }
-                let q_center = q_est + (pos - sp.start) as usize;
+                let q_center = q_start + (pos - sp.start) as usize;
                 if let Some(is_alt) =
                     probe_7mer_allele(&chr.ref_seq, seq, pos as usize, q_center, alt_b)
                 {
@@ -538,7 +616,7 @@ fn probe_read_at_candidates(
                 }
             }
         }
-        q_est = q_est.saturating_add(sp_len);
+        q_est = q_start.saturating_add(sp_len);
     }
 }
 
@@ -549,28 +627,34 @@ fn probe_7mer_allele(
     q_center: usize,
     alt_b: u8,
 ) -> Option<bool> {
-    if g_pos < 3 || g_pos + 4 > ref_seq.len() || seq.len() < 7 {
+    if g_pos < 4 || g_pos + 5 > ref_seq.len() || seq.len() < 9 {
         return None;
     }
-    let l_flank = &ref_seq[g_pos - 3..g_pos];
-    let r_flank = &ref_seq[g_pos + 1..g_pos + 4];
+    let l_flank = &ref_seq[g_pos - 4..g_pos];
+    let r_flank = &ref_seq[g_pos + 1..g_pos + 5];
     let ref_b = ref_seq[g_pos].to_ascii_uppercase();
-    let lo = q_center.saturating_sub(36).max(3);
-    let hi = (q_center + 36).min(seq.len().saturating_sub(4));
+    let lo = q_center.saturating_sub(48).max(4);
+    let hi = (q_center + 48).min(seq.len().saturating_sub(5));
+    let mut best: Option<(usize, bool)> = None;
     for q in lo..=hi {
-        if seq[q - 3..q].eq_ignore_ascii_case(l_flank)
-            && seq[q + 1..q + 4].eq_ignore_ascii_case(r_flank)
+        if seq[q - 4..q].eq_ignore_ascii_case(l_flank)
+            && seq[q + 1..q + 5].eq_ignore_ascii_case(r_flank)
         {
             let b = seq[q].to_ascii_uppercase();
-            if b == alt_b {
-                return Some(true);
-            }
-            if b == ref_b {
-                return Some(false);
+            let is_alt = if b == alt_b {
+                true
+            } else if b == ref_b {
+                false
+            } else {
+                continue;
+            };
+            let dist = q.abs_diff(q_center);
+            if best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, is_alt));
             }
         }
     }
-    None
+    best.map(|(_, is_alt)| is_alt)
 }
 
 #[expect(
