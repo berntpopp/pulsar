@@ -10,22 +10,22 @@
 |---|---|
 | **[`ARCHITECTURE.md`](ARCHITECTURE.md)** | Hardware-calibrated 5-pillar systems blueprint and smoke-test mathematical specifications |
 | **[`AGENTS.md`](AGENTS.md)** | Clean-room rules, `<= 700 LOC` file budget, safety/SIMD discipline, and crate DAG (`CLAUDE.md` imports it) |
-| **[`STATUS.md`](STATUS.md)** | Workstream status and measured `Zen 5` (`9950X`) + whole-genome `GRCh38` (`H1`–`H7`) benchmark summary |
-| **[`experiments/HYPOTHESES.md`](experiments/HYPOTHESES.md)** | Falsifiable hypotheses (`H1`–`H7`), gates, and exact CLI invocations |
-| **[`data_manifest.toml`](data_manifest.toml)** | SHA-256-pinned public datasets (`GIAB GM12878`, `Geuvadis chrX`, `Ensembl GRCh38 chr22`, `FRASER 2.0` BAMs, `SG-NEx` ONT `MCF7`/`K562`) |
+| **[`STATUS.md`](STATUS.md)** | Workstream status and measured `Zen 5` (`9950X`) + whole-genome `GRCh38` (`H1`–`H9`) benchmark summary |
+| **[`experiments/HYPOTHESES.md`](experiments/HYPOTHESES.md)** | Falsifiable hypotheses (`H1`–`H9`), gates, and exact CLI invocations |
+| **[`data_manifest.toml`](data_manifest.toml)** | SHA-256-pinned public datasets (`GIAB GM12878`, `GIAB HG002`, `Geuvadis`, `Ensembl GRCh38`, `FRASER 2.0` BAMs, `SG-NEx` ONT 6-cell-line cohort) |
 
 ---
 
 ## 2. Crate DAG
 
 ```text
-pulsar-core  (pure, sync, zero filesystem I/O: seq, binning, index, realign, splicing, aligner, aligner_long)
+pulsar-core  (pure, sync, zero filesystem I/O: seq, binning, index, realign, splicing, aligner, aligner_long, phasing)
     ▲
 pulsar-io    (streaming FASTA/FASTQ.gz/GTF/VCF.gz/BAM v1, Parallel BGZF BAM writer, HugePages/.pidx mmap, GA4GH refget/SAM/VRS)
     ▲
-pulsar-eval  (H1–H4 hardware smoke-test suite, H5 short-read + STAR/FRASER, H6 whole-genome, H7 ONT long-read + minimap2 oracle)
+pulsar-eval  (H1–H4 hardware smoke-test suite, H5 short-read + STAR/FRASER, H6 whole-genome, H7–H8 ONT phasing, H9 20-sample cohort)
     ▲
-pulsar-cli   (`pulsar` binary: `smoke [h1..h5|h7|all]`, `bench [--pair|--long]`, and `ga4gh-header` subcommands)
+pulsar-cli   (`pulsar` binary: `smoke [h1..h5|h7|h8|h9|all]`, `bench [--pair|--long]`, and `ga4gh-header` subcommands)
 ```
 
 ---
@@ -56,7 +56,7 @@ cargo run --release -p pulsar-cli -- ga4gh-header data/raw/rnavar/genome.fasta
 
 ---
 
-## 4. Measured Benchmarks (`H1`–`H7` — All `PASS`)
+## 4. Measured Benchmarks (`H1`–`H9` — All `PASS`)
 
 | ID | Pillar / Benchmark | Measured Result | Report |
 |---|---|---|---|
@@ -68,6 +68,7 @@ cargo run --release -p pulsar-cli -- ga4gh-header data/raw/rnavar/genome.fasta
 | **H6** | Whole-human-genome (`GRCh38` `3.09 Gbp` + `GENCODE v33` `227,912` tx) & `1M` PE (`2M` reads) vs `STAR 2.7.11b` & `minimap2 2.28` | `GRCh38` + `GENCODE v33` (`565,897` canonical intron windows, `2.12x` reduction) indexed in **`19.02 s`** (**`4.16x`–`7.10x`** vs `minimap2`, **`> 42x`–`113x`** vs `STAR`); `1M` PE aligned in **`1.545 s`** (**`647.3K frags/s` = `2,330M/hr`** on `GRCh38`, **`527,525` spliced**, **`4.61x`–`11.65x`** kernel / **`14.2x`–`28.0x`** wall vs `STAR 2.7.11b`, **`10.67x`–`20.98x`** vs `minimap2`); **`5.93 M frags/s`** (`168.6 ms` for `1M` PE) on `Zen 5` `chrX` (**`25.9x`** vs `minimap2`) | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
 | **H7** | Native Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA` `MCF7`/`K562` on `GRCh38 chr22` & whole-genome `GRCh38` + `GENCODE v33`) vs `minimap2 2.31 -ax splice` | **`99.27%`** (`1772/1785`) mapped & **`95.49%`** (`1692/1772`) `minimap2` concordance in **`10.41 ms`** (**`171.4K reads/s`, `216.92 Mbp/s`**, **`237.6x`** vs `minimap2`); `100K` ONT (`126.50 Mbp`) in **`279.22 ms`** (**`358.0K reads/s`, `453.04 Mbp/s`**, **`324.4x`** vs `minimap2` `90.57 s`) on `Zen 5` `chr22` and **`1.239 s`** (**`80.7K reads/s`, `102.07 Mbp/s`, `99.78%` mapped**) on full `3.09 Gbp` `GRCh38` + `GENCODE v33` | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
 | **H8** | Native VCF-Free RNA-seq Variant & Indel (`1–15 bp`) Discovery, `ADAR` `A-to-I` Filtering, `1.1-Pass` Soft-Clip Rescue + `ESPRESSO_C` Junction Snapping + `3–27 bp` Micro-Exons + `circRNA`, Bipartite `MEC` Phasing & Clinical `ASJ`/`ASE` (`v0.5.0`) vs `longcallR v2.0.0` & `WhatsHap 2.3` | **`47` germline het SNPs + `2` phased indels** (**`100%` `12/12` phase concordance / `0` switch errors**), **`1` `ADAR` `A-to-I`** & **`1` `APOBEC` `C-to-U`** sites, **`10` multi-SNP Phase Sets (`PS`)** up to **`45,411 bp`**, **`38` noisy ONT junctions snapped (`ESPRESSO_C`)**, **`1` `1.1-pass` novel-junction overhang rescued**, **`54` phased `ASJ` splice junctions** in **`69.18 ms`** (**`47.9x`–`176.7x` faster** than `minimap2 + longcallR`, **`105.3x`–`431.9x` faster** than `minimap2 + bcftools + WhatsHap`) | [`results/H8_native_rna_phasing.md`](results/H8_native_rna_phasing.md) |
+| **H9** | Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` tx) & 20-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `Geuvadis`, `4.725M` reads) vs `minimap2 2.28` + `bcftools 1.21` | `GRCh38` + `GENCODE v46` (`611,826` splice windows, `23.96 GiB` RSS) built in **`29.83 s`** (`10.00 s` Zen 5, **`2.58x`** vs `minimap2`); **`H9A` (`HG002` `75K` ONT `dRNA`):** **`72.25%` (`54,184`) mapped** vs `minimap2` **`34.50%` (`25,877`)** (**`2.09x` more**), **`7.09 s`** (**`10,578 reads/s`**, **`32.9x` faster** than `mm2+bcftools` `233.55 s`), **`86.96%` Precision / `95.24%` Recall / `90.91%` `F1`** (vs `bcftools` `34.95%`), **`0 / 21` (`0.00%`) GIAB Switch Error Rate (`SER`)**; **`H9B` (`SG-NEx` `150K` ONT):** **`99.11%` mapped**, `1,062` het SNPs, `148` `PS`, `4,483` `ASJ` in **`61.55 s`** (**`4.49x` faster** than `minimap2` `276.47 s`); **`H9C` (`Geuvadis` + `HG002` `2.25M` PE = `4.5M` reads):** **`99.09%` mapped** in **`26.46 s`** (`85,047 frags/s` Xeon; `419.4K frags/s` Zen 5), **`960` significant `FRASER 2.0` cohort outliers** | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
 
 ---
 

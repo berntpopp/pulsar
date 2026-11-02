@@ -11,7 +11,7 @@ pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
-use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_seeds};
+use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_owned_seeds};
 use crate::realign::{MAX_TEMPLATE_LEN, SplicedLocusTemplate};
 use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
@@ -100,13 +100,15 @@ impl VariantSplicedIndex {
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
 
-        let mut seeds = collect_genomic_syncmer_seeds(&chroms);
-        seeds.extend(collect_virtual_window_seeds(&virtual_windows));
+        let vwin_seeds = collect_virtual_window_seeds(&virtual_windows);
+        let mut seeds = collect_genomic_syncmer_seeds(&chroms, vwin_seeds.len());
+        seeds.extend_from_slice(&vwin_seeds);
+        drop(vwin_seeds);
 
         let total_seeds = seeds.len();
         let target_buckets = (total_seeds.div_ceil(4)).next_power_of_two().max(64);
         let bucket_bits = target_buckets.trailing_zeros().clamp(6, 26);
-        let hash_index = build_hash_index_from_seeds(&seeds, bucket_bits);
+        let hash_index = build_hash_index_from_owned_seeds(seeds, bucket_bits);
 
         Self {
             chroms,
@@ -247,8 +249,9 @@ fn populate_annotated_junction_tables(chroms: &mut [IndexedChrom], txs: &[IndexT
 
 type RawSeed = (u64, u8, u32, bool);
 
-fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom]) -> Vec<RawSeed> {
-    let mut all_seeds = Vec::new();
+fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom], extra_cap: usize) -> Vec<RawSeed> {
+    let est_genomic: usize = chroms.iter().map(|c| c.ref_seq.len().div_ceil(5)).sum();
+    let mut all_seeds = Vec::with_capacity(est_genomic.saturating_add(extra_cap));
     for chr in chroms {
         if chr.ref_seq.len() < SYNCMER_K {
             continue;
@@ -260,10 +263,17 @@ fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom]) -> Vec<RawSeed> {
             .map(|si| extract_slab_seeds(chr, si * GENOMIC_SLAB_STRIDE, max_starts))
             .collect();
         let total_chr: usize = slab_vecs.iter().map(Vec::len).sum();
-        all_seeds.reserve(total_chr);
+        let rem_cap = all_seeds.capacity().saturating_sub(all_seeds.len());
+        if rem_cap < total_chr {
+            all_seeds.reserve_exact(total_chr - rem_cap + extra_cap);
+        }
         for v in slab_vecs {
             all_seeds.extend_from_slice(&v);
+            drop(v);
         }
+    }
+    if all_seeds.capacity().saturating_sub(all_seeds.len()) < extra_cap {
+        all_seeds.reserve_exact(extra_cap);
     }
     all_seeds
 }

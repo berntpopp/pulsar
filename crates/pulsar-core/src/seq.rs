@@ -59,7 +59,7 @@ impl PackedRead2Bit {
                 b'a' => (0u64, 0u64, true),
                 b'c' => (1u64, 0u64, true),
                 b'g' => (0u64, 1u64, true),
-                b't' => (1u64, 1u64, true),
+                b't' | b'u' => (1u64, 1u64, true),
                 _ => (0u64, 0u64, false),
             };
             seq_lo[word] |= lo << bit;
@@ -325,7 +325,7 @@ pub fn scan_ascii_syncmers_into(
             b'a' => Some(0u64),
             b'c' => Some(1u64),
             b'g' => Some(2u64),
-            b't' => Some(3u64),
+            b't' | b'u' => Some(3u64),
             _ => None,
         };
         if let Some(v) = b2 {

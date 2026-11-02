@@ -355,6 +355,18 @@ impl ProbeQuery {
     }
 }
 
+/// Build a 64B cache-line `PulsarHashIndex` consuming an owned `seeds` vector to minimize peak RSS.
+#[must_use]
+pub fn build_hash_index_from_owned_seeds(
+    seeds: Vec<(u64, u8, u32, bool)>,
+    bucket_bits: u32,
+) -> PulsarHashIndex {
+    if bucket_bits > 14 && seeds.len() >= 32_768 {
+        return build_sharded_hash_index_owned(seeds, bucket_bits);
+    }
+    build_hash_index_from_seeds(&seeds, bucket_bits)
+}
+
 /// Build a 64B cache-line `PulsarHashIndex` from `(seed_hash, strobe2, flat_coord, is_rc)` tuples.
 ///
 /// Uses a zero-per-bucket-allocation flat CSR counting sort (parallel 64-shard radix CSR for
@@ -366,7 +378,7 @@ pub fn build_hash_index_from_seeds(
 ) -> PulsarHashIndex {
     let num_primary = 1usize << bucket_bits;
     if bucket_bits > 14 && seeds.len() >= 32_768 {
-        return build_sharded_hash_index(seeds, bucket_bits);
+        return build_sharded_hash_index_owned(seeds.to_vec(), bucket_bits);
     }
     let mask = num_primary - 1;
     let mut items = Vec::with_capacity(seeds.len());
@@ -438,7 +450,10 @@ fn scatter_seed_chunk(
     }
 }
 
-fn build_sharded_hash_index(seeds: &[(u64, u8, u32, bool)], bucket_bits: u32) -> PulsarHashIndex {
+fn build_sharded_hash_index_owned(
+    seeds: Vec<(u64, u8, u32, bool)>,
+    bucket_bits: u32,
+) -> PulsarHashIndex {
     let num_primary = 1usize << bucket_bits;
     let mask = num_primary - 1;
     let local_bits = bucket_bits - INDEX_SHARDS_LOG2;
@@ -450,6 +465,7 @@ fn build_sharded_hash_index(seeds: &[(u64, u8, u32, bool)], bucket_bits: u32) ->
         .par_chunks(chunk_len)
         .map(|chunk| scatter_seed_chunk(chunk, mask, local_bits))
         .collect();
+    drop(seeds);
 
     let mut primary = vec![PulsarHashBucket::EMPTY; num_primary];
     let shard_overflows: Vec<Vec<PulsarHashBucket>> = primary
@@ -468,6 +484,7 @@ fn build_sharded_hash_index(seeds: &[(u64, u8, u32, bool)], bucket_bits: u32) ->
             populate_flat_csr_range(&items, pri_slice)
         })
         .collect();
+    drop(slabs);
 
     let overflow = stitch_shard_overflows(&mut primary, local_buckets, shard_overflows);
     PulsarHashIndex { primary, overflow }
