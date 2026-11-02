@@ -8,7 +8,7 @@ use pulsar_core::splicing::{
 };
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::ga4gh::{
-    SamRecordSpec, VrsSequenceLocation, append_paired_sam_records, build_genefoundry_records,
+    SamRecordSpec, VrsSequenceLocation, append_paired_sam_records, build_fraser2_records,
     format_fraser2_tsv, format_sam_header, format_sam_record, ga4gh_sha512t24u, ga4gh_sq_curie,
     normalize_vcf_allele,
 };
@@ -336,7 +336,7 @@ fn sample_fraser_outlier() -> Fraser2CohortOutlier {
 }
 
 #[test]
-fn test_build_genefoundry_records_and_format_fraser2_tsv() {
+fn test_build_fraser2_records_and_format_fraser2_tsv() {
     let contigs = vec![FastaContig {
         name: String::from("chr3"),
         seq: b"ACGTACGTACGTACGT".to_vec(),
@@ -347,7 +347,7 @@ fn test_build_genefoundry_records_and_format_fraser2_tsv() {
         pos_0b: 6,
         alt_base: b'A',
     }];
-    let records = build_genefoundry_records("UDN_P1", &contigs, &outliers, &snps, Some("TIMMDC1"));
+    let records = build_fraser2_records("UDN_P1", &contigs, &outliers, &snps);
     assert_eq!(records.len(), 1);
     let rec = &records[0];
     let var = rec
@@ -367,29 +367,6 @@ fn test_build_genefoundry_records_and_format_fraser2_tsv() {
         ga4gh_sq_curie(&contigs[0].seq)
     );
     assert_eq!((var.vrs_location.start, var.vrs_location.end), (6, 7));
-    let mcp = &rec.genefoundry_mcp_calls;
-    assert_eq!(
-        mcp.spliceai_predict_splicing.as_ref().map(|c| c.distance),
-        Some(50)
-    );
-    assert_eq!(
-        mcp.autopvs1_get_variant_pvs1_data
-            .as_ref()
-            .map(|c| c.genome_version.as_str()),
-        Some("hg38")
-    );
-    assert_eq!(
-        mcp.gnomad_get_variant_frequencies
-            .as_ref()
-            .map(|c| c.variant_id.as_str()),
-        Some("3-7-G-A")
-    );
-    assert_eq!(
-        mcp.gtex_get_median_expression_levels
-            .as_ref()
-            .map(|c| c.gencode_id.as_str()),
-        Some("TIMMDC1")
-    );
     let tsv = format_fraser2_tsv(&records);
     assert!(tsv.starts_with("sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\t"));
     assert!(

@@ -6,8 +6,6 @@ use std::time::Instant;
 
 use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing};
 use pulsar_core::phasing::PhasingConfig;
-use pulsar_io::clinical_prioritizer::prioritize_clinical_rna_outliers;
-use pulsar_io::fasta::FastaContig;
 use pulsar_io::fastq::read_long_fastq;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +34,6 @@ pub struct H8CohortPhasingMetrics {
     pub rescued_softclips: usize,
     pub recovered_microexons: usize,
     pub circ_rnas: usize,
-    pub clinical_candidates: usize,
     pub total_ms: f64,
 }
 
@@ -54,7 +51,6 @@ pub struct H8NativePhasingReport {
     pub total_asj_junctions: usize,
     pub total_snapped_junctions: usize,
     pub total_rescued_softclips: usize,
-    pub total_clinical_candidates: usize,
     pub pass: bool,
 }
 
@@ -105,18 +101,11 @@ pub fn run_h8_native_phasing_validation(
     let txs = load_mapped_gtf(&gtf_path, &cname_map)?;
     let index = VariantSplicedIndex::build(&contigs, &[], &txs);
 
-    let fa_contigs: Vec<FastaContig> = contigs
-        .iter()
-        .map(|c| FastaContig {
-            name: c.name.clone(),
-            seq: c.seq.clone(),
-        })
-        .collect();
     let mut cohorts = Vec::with_capacity(H8_SPECS.len());
     for (cid, proto, files, min_dp) in H8_SPECS {
         let m = eval_h8_cohort(
             repo_root,
-            (&index, &fa_contigs),
+            &index,
             (cid, proto),
             files,
             (max_reads_per_file, min_dp),
@@ -131,7 +120,6 @@ pub fn run_h8_native_phasing_validation(
     let total_asj_junctions = cohorts.iter().map(|c| c.asj_junctions).sum();
     let total_snapped_junctions = cohorts.iter().map(|c| c.snapped_junctions).sum();
     let total_rescued_softclips = cohorts.iter().map(|c| c.rescued_softclips).sum();
-    let total_clinical_candidates = cohorts.iter().map(|c| c.clinical_candidates).sum();
     let pass = total_germline_het_snps >= 5 && total_phase_sets >= 1 && total_phased_reads >= 10;
     Ok(H8NativePhasingReport {
         contig_name,
@@ -145,14 +133,13 @@ pub fn run_h8_native_phasing_validation(
         total_asj_junctions,
         total_snapped_junctions,
         total_rescued_softclips,
-        total_clinical_candidates,
         pass,
     })
 }
 
 fn eval_h8_cohort(
     repo_root: &Path,
-    (index, fa_contigs): (&VariantSplicedIndex, &[FastaContig]),
+    index: &VariantSplicedIndex,
     meta: (&str, &str),
     files: &[&str],
     (max_reads, min_depth): (Option<usize>, u32),
@@ -176,7 +163,6 @@ fn eval_h8_cohort(
     let t0 = Instant::now();
     let (summary, ph) = align_long_batch_with_phasing(index, &seqs, &AlignConfig::default(), &pcfg);
     let total_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    let clin = prioritize_clinical_rna_outliers(cohort_id, fa_contigs, &ph, &ph.refine_report);
     let max_phase_set_span_bp = ph
         .phase_sets
         .iter()
@@ -209,7 +195,6 @@ fn eval_h8_cohort(
         rescued_softclips: ph.refine_report.rescued_softclip_overhangs,
         recovered_microexons: ph.refine_report.recovered_microexons,
         circ_rnas: ph.refine_report.circ_rnas.len(),
-        clinical_candidates: clin.candidates.len(),
         total_ms,
     })
 }
@@ -226,7 +211,7 @@ impl H8NativePhasingReport {
         );
         let _ = writeln!(
             s,
-            "- **Aggregate (`3` cohorts on `GRCh38 chr22`):** `{}` germline het SNPs, `{}` phased indels/MNPs, `{}` `ADAR` `A-to-I` sites, `{}` multi-SNP Phase Sets (`PS`), `{}` phased reads, `{}` snapped junctions, `{}` `1.1-pass` rescued soft-clips, `{}` phased `ASJ` splice junctions (`{}` clinical `AutoPVS1`/`GeneFoundry` candidates) — **{}**\n",
+            "- **Aggregate (`3` cohorts on `GRCh38 chr22`):** `{}` germline het SNPs, `{}` phased indels/MNPs, `{}` `ADAR` `A-to-I` sites, `{}` multi-SNP Phase Sets (`PS`), `{}` phased reads, `{}` snapped junctions, `{}` `1.1-pass` rescued soft-clips, `{}` phased `ASJ` splice junctions — **{}**\n",
             self.total_germline_het_snps,
             self.total_phased_indels,
             self.total_rna_edit_atoi,
@@ -235,7 +220,6 @@ impl H8NativePhasingReport {
             self.total_snapped_junctions,
             self.total_rescued_softclips,
             self.total_asj_junctions,
-            self.total_clinical_candidates,
             verd
         );
         let _ = writeln!(

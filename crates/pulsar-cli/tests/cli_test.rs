@@ -139,7 +139,7 @@ fn write_synthetic_bench_fixture(tmp: &Path) {
 }
 
 #[test]
-fn cli_bench_e2e_sam_bam_fraser_genefoundry_and_pidx_on_synthetic_fixture() {
+fn cli_bench_e2e_sam_bam_fraser_and_pidx_on_synthetic_fixture() {
     let bin = env!("CARGO_BIN_EXE_pulsar");
     let tmp = std::env::temp_dir().join(format!("pulsar_cli_e2e_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
@@ -148,7 +148,6 @@ fn cli_bench_e2e_sam_bam_fraser_genefoundry_and_pidx_on_synthetic_fixture() {
     let sam_path = tmp.join("out.sam");
     let bam_path = tmp.join("out.bam");
     let fraser_path = tmp.join("fraser.tsv");
-    let gf_path = tmp.join("gf.json");
     let pidx_path = tmp.join("ref.pidx");
     let json_path = tmp.join("bench.json");
 
@@ -171,8 +170,6 @@ fn cli_bench_e2e_sam_bam_fraser_genefoundry_and_pidx_on_synthetic_fixture() {
             &bam_path.display().to_string(),
             "--out-fraser",
             &fraser_path.display().to_string(),
-            "--out-genefoundry",
-            &gf_path.display().to_string(),
             "--save-index",
             &pidx_path.display().to_string(),
             "--json",
@@ -184,14 +181,7 @@ fn cli_bench_e2e_sam_bam_fraser_genefoundry_and_pidx_on_synthetic_fixture() {
         out.is_ok_and(|o| o.status.success()),
         "pulsar bench E2E failed"
     );
-    for p in [
-        &sam_path,
-        &bam_path,
-        &fraser_path,
-        &gf_path,
-        &pidx_path,
-        &json_path,
-    ] {
+    for p in [&sam_path, &bam_path, &fraser_path, &pidx_path, &json_path] {
         assert!(p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 0));
     }
     verify_long_bench_cli(bin, &tmp);
