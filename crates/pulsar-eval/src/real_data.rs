@@ -19,8 +19,8 @@ use pulsar_io::error::IoError;
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::ga4gh::{
-    GeneFoundrySpliceRecord, append_paired_sam_records, build_genefoundry_records,
-    format_fraser2_tsv, format_sam_header,
+    Fraser2SpliceRecord, append_paired_sam_records, build_fraser2_records, format_fraser2_tsv,
+    format_sam_header,
 };
 use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::hugepage::write_pidx_raw_tables;
@@ -462,7 +462,6 @@ pub struct CustomGenomeBenchSpec {
     pub out_sam: Option<PathBuf>,
     pub out_bam: Option<PathBuf>,
     pub out_fraser: Option<PathBuf>,
-    pub out_genefoundry: Option<PathBuf>,
     pub save_index: Option<PathBuf>,
 }
 
@@ -582,9 +581,9 @@ fn build_splicing_records_and_save_index(
     index: &VariantSplicedIndex,
     snps: &[IndexSnp],
     summary: &AlignBatchSummary,
-) -> Result<Vec<GeneFoundrySpliceRecord>, EvalError> {
+) -> Result<Vec<Fraser2SpliceRecord>, EvalError> {
     save_pidx_if_requested(spec, index)?;
-    if spec.out_fraser.is_none() && spec.out_genefoundry.is_none() {
+    if spec.out_fraser.is_none() {
         return Ok(Vec::new());
     }
     let outliers: Vec<Fraser2CohortOutlier> = summary
@@ -606,8 +605,7 @@ fn build_splicing_records_and_save_index(
             }
         })
         .collect();
-    let records =
-        build_genefoundry_records("SAMPLE_1", &to_fa_contigs(contigs), &outliers, snps, None);
+    let records = build_fraser2_records("SAMPLE_1", &to_fa_contigs(contigs), &outliers, snps);
     if let Some(fr_p) = &spec.out_fraser {
         write_text_file(fr_p, &format_fraser2_tsv(&records))?;
     }
@@ -660,7 +658,7 @@ fn build_bench_report(
 /// Returns [`EvalError`] if any input path cannot be read or parsed.
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
-) -> Result<(CustomGenomeBenchReport, Vec<GeneFoundrySpliceRecord>), EvalError> {
+) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
     check_exists(&spec.fasta)?;
     let mut contigs = load_fasta_contigs(&spec.fasta)?;
     if spec.primary_only {

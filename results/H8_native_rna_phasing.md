@@ -8,7 +8,7 @@
 
 ## H8 — Native VCF-Free RNA-seq Variant/Indel Discovery, `ADAR` `A-to-I` Filtering, `1.1-Pass`/`ESPRESSO_C` Refinement, Bipartite `MEC` Phasing & Clinical `ASJ`/`ASE`
 
-- **Aggregate (`3` cohorts on `GRCh38 chr22`):** `47` germline het SNPs, `2` phased indels/MNPs, `1` `ADAR` `A-to-I` sites, `10` multi-SNP Phase Sets (`PS`), `191` phased reads, `38` snapped junctions, `1` `1.1-pass` rescued soft-clips, `54` phased `ASJ` splice junctions (`26` clinical `AutoPVS1`/`GeneFoundry` candidates) — **PASS**
+- **Aggregate (`3` cohorts on `GRCh38 chr22`):** `47` germline het SNPs, `2` phased indels/MNPs, `1` `ADAR` `A-to-I` sites, `10` multi-SNP Phase Sets (`PS`), `191` phased reads, `38` snapped junctions, `1` `1.1-pass` rescued soft-clips, `54` phased `ASJ` splice junctions — **PASS**
 
 | Cohort | Protocol | Reads (Mapped) | Het SNPs (Indels) | `A-to-I` / `C-to-U` | Phase Sets (`PS`) | Max `PS` Span (SNPs) | Phased Reads | Snapped / `1.1-Pass` Rescued | Phased `ASJ` (`Cis` / `ASE`) | Total (`ms`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

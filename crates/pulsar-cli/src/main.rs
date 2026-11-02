@@ -114,7 +114,7 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8> [--quick] [--no-write] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-genefoundry <out.json>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
 }
 
@@ -142,7 +142,6 @@ fn empty_bench_spec() -> CustomGenomeBenchSpec {
         out_sam: None,
         out_bam: None,
         out_fraser: None,
-        out_genefoundry: None,
         save_index: None,
     }
 }
@@ -165,9 +164,6 @@ fn parse_bench_args(
             "--out-sam" => spec.out_sam = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-bam" => spec.out_bam = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, &mut idx, flag)?),
-            "--out-genefoundry" => {
-                spec.out_genefoundry = Some(next_arg_path(args, &mut idx, flag)?);
-            }
             "--out-phased-vcf" => {
                 extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, flag)?);
             }
@@ -202,13 +198,7 @@ fn parse_bench_args(
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
     let (spec, extras, json_out) = parse_bench_args(args)?;
     let json_text = if extras.long_fqs.is_empty() {
-        let (report, gf_records) = run_custom_genome_benchmark(&spec)?;
-        if let Some(gf_p) = &spec.out_genefoundry {
-            if let Some(parent) = gf_p.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(gf_p, serde_json::to_string_pretty(&gf_records)?)?;
-        }
+        let (report, _fraser_records) = run_custom_genome_benchmark(&spec)?;
         serde_json::to_string_pretty(&report)?
     } else {
         let val = run_custom_long_benchmark_with_outputs(

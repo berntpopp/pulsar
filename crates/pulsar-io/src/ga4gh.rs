@@ -490,46 +490,9 @@ pub struct PhasedVrsVariant {
     pub alt_allele: String,
 }
 
-/// `spliceai_predict_splicing` MCP payload (`https://genefoundry.org/mcp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpliceAiCallArgs {
-    pub variant: String,
-    pub distance: u32,
-}
-
-/// `autopvs1_get_variant_pvs1_data` MCP payload (`https://genefoundry.org/mcp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoPvs1CallArgs {
-    pub variant: String,
-    pub genome_version: String,
-}
-
-/// `gnomad_get_variant_frequencies` MCP payload (`https://genefoundry.org/mcp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GnomadCallArgs {
-    pub variant_id: String,
-    pub dataset: String,
-}
-
-/// `gtex_get_median_expression_levels` MCP payload (`https://genefoundry.org/mcp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GtexCallArgs {
-    pub gencode_id: String,
-    pub dataset_id: String,
-}
-
-/// Ready-to-invoke `https://genefoundry.org/mcp` tool arguments for a splice outlier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GeneFoundryMcpCalls {
-    pub spliceai_predict_splicing: Option<SpliceAiCallArgs>,
-    pub autopvs1_get_variant_pvs1_data: Option<AutoPvs1CallArgs>,
-    pub gnomad_get_variant_frequencies: Option<GnomadCallArgs>,
-    pub gtex_get_median_expression_levels: Option<GtexCallArgs>,
-}
-
-/// Aberrant splice junction outlier record with `GA4GH VRS` v1.3 and `GeneFoundry` MCP payloads.
+/// Aberrant splice junction outlier record with `GA4GH VRS` v1.3 variant coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GeneFoundrySpliceRecord {
+pub struct Fraser2SpliceRecord {
     pub sample_id: String,
     pub chrom: String,
     pub donor_0b: u32,
@@ -545,7 +508,6 @@ pub struct GeneFoundrySpliceRecord {
     pub p_value: f64,
     pub padj_fdr: f64,
     pub nearest_variant: Option<PhasedVrsVariant>,
-    pub genefoundry_mcp_calls: GeneFoundryMcpCalls,
 }
 
 fn find_nearest_vrs_variant(
@@ -599,39 +561,14 @@ fn find_nearest_vrs_variant(
     })
 }
 
-fn build_mcp_calls(
-    nearest: Option<&PhasedVrsVariant>,
-    gene_symbol: Option<&str>,
-) -> GeneFoundryMcpCalls {
-    GeneFoundryMcpCalls {
-        spliceai_predict_splicing: nearest.map(|v| SpliceAiCallArgs {
-            variant: v.vcf_id_chr.clone(),
-            distance: v.distance_bp.unsigned_abs().clamp(50, 5_000),
-        }),
-        autopvs1_get_variant_pvs1_data: nearest.map(|v| AutoPvs1CallArgs {
-            variant: v.vcf_id_chr.clone(),
-            genome_version: String::from("hg38"),
-        }),
-        gnomad_get_variant_frequencies: nearest.map(|v| GnomadCallArgs {
-            variant_id: v.vcf_id_bare.clone(),
-            dataset: String::from("gnomad_r4"),
-        }),
-        gtex_get_median_expression_levels: gene_symbol.map(|g| GtexCallArgs {
-            gencode_id: g.to_owned(),
-            dataset_id: String::from("gtex_v8"),
-        }),
-    }
-}
-
-/// Pair `FRASER 2.0` cohort splice outliers with `GA4GH VRS` v1.3 variants and `GeneFoundry` MCP payloads.
+/// Pair `FRASER 2.0` cohort splice outliers with `GA4GH VRS` v1.3 variants.
 #[must_use]
-pub fn build_genefoundry_records(
+pub fn build_fraser2_records(
     sample_id: &str,
     contigs: &[FastaContig],
     outliers: &[Fraser2CohortOutlier],
     snps: &[IndexSnp],
-    gene_symbol: Option<&str>,
-) -> Vec<GeneFoundrySpliceRecord> {
+) -> Vec<Fraser2SpliceRecord> {
     let curies: Vec<String> = contigs.iter().map(|c| ga4gh_sq_curie(&c.seq)).collect();
     outliers
         .iter()
@@ -645,13 +582,12 @@ pub fn build_genefoundry_records(
                 .get(cid)
                 .zip(curies.get(cid))
                 .and_then(|(c, sq)| find_nearest_vrs_variant(c, sq, o, snps));
-            let genefoundry_mcp_calls = build_mcp_calls(nearest_variant.as_ref(), gene_symbol);
             let strand = match key.strand() {
                 SpliceStrand::Forward => '+',
                 SpliceStrand::Reverse => '-',
                 SpliceStrand::Unknown | SpliceStrand::NonCanonical => '.',
             };
-            GeneFoundrySpliceRecord {
+            Fraser2SpliceRecord {
                 sample_id: sample_id.to_owned(),
                 chrom,
                 donor_0b: key.donor_pos(),
@@ -667,7 +603,6 @@ pub fn build_genefoundry_records(
                 p_value: o.p_value,
                 padj_fdr: o.padj_fdr,
                 nearest_variant,
-                genefoundry_mcp_calls,
             }
         })
         .collect()
@@ -675,7 +610,7 @@ pub fn build_genefoundry_records(
 
 /// Format `FRASER 2.0` / `DROP` aberrant splicing outlier table as deterministic TSV.
 #[must_use]
-pub fn format_fraser2_tsv(records: &[GeneFoundrySpliceRecord]) -> String {
+pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
     let mut out = String::from(
         "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\n",
     );

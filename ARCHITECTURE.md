@@ -9,22 +9,6 @@
 
 ---
 
-## 0. Biomedical Gateway Telemetry (`GeneFoundry` MCP) & Ecosystem Integration
-
-Probing `https://genefoundry.org/mcp` ([`berntpopp/genefoundry-router`](https://github.com/berntpopp/genefoundry-router)) confirmed a hosted FastMCP 3.x Streamable-HTTP gateway federating **22 biomedical backends** (`pubtator`, `gnomad`, `spliceai`, `gtex`, `vep`, `clinvar`, `autopvs1`, `litvar`, `hpo`, `orphanet`, `mavedb`, etc.) gated behind OAuth 2.1 (`HTTP/2 401`, `www-authenticate: Bearer resource_metadata="https://genefoundry.org/.well-known/oauth-protected-resource/mcp"`). Because `genefoundry` is not yet registered/authenticated in `~/.gemini/config/mcp_config.json`, literature and source extraction was executed via NCBI PubTator3 REST + authenticated GitHub API across **30+ upstream C/C++/Rust/Python/R repositories**. To mount GeneFoundry interactively in Antigravity (`~/.gemini/config/mcp_config.json`) for downstream variant/splicing interpretation (`spliceai_*`, `gtex_*`, `gnomad_*`, `clinvar_*`), merge:
-
-```json
-{
-  "mcpServers": {
-    "genefoundry": { "url": "https://genefoundry.org/mcp" }
-  }
-}
-```
-
-PULSAR's inline aberrant-splicing output (`pulsar_splicing.parquet` / Arrow IPC) natively keys junctions and VCF-phased cryptic splice events by `(chrom, pos_1based, ref, alt, donor_1based, acceptor_1based, strand)` for zero-glue enrichment against GeneFoundry's `spliceai`, `gtex`, `gnomad`, and `autopvs1` tools.
-
----
-
 # PART I: PULSAR ARCHITECTURAL BLUEPRINT
 
 ## 1. Source-Code Autopsy of the Existing Aligner & Splicing Landscape
@@ -88,7 +72,7 @@ flowchart TD
         A1 --> A3
         A2 --> A3
     end
-    S4 --> OUT["Arrow/Parquet Aberrant-Splicing Tensors + GeneFoundry Variant Keys + Optional Parallel libdeflate BAM"]
+    S4 --> OUT["Arrow/Parquet Aberrant-Splicing Tensors + GA4GH VRS Variant Keys + Optional Parallel BGZF BAM"]
 ```
 
 ---
