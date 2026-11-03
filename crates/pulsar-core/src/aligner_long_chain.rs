@@ -2,6 +2,7 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const MIN_INTRON_BP: u32 = 50;
@@ -387,14 +388,6 @@ fn match_win6(seq: &[u8], r: usize, ref_seq: &[u8], g: usize) -> bool {
         .is_some_and(|(a, b)| count_exact(a, b) >= 5)
 }
 
-#[inline]
-fn count_exact(a: &[u8], b: &[u8]) -> usize {
-    a.iter()
-        .zip(b)
-        .filter(|(x, y)| x.eq_ignore_ascii_case(y))
-        .count()
-}
-
 fn resolve_exon_chain_junctions(
     chr: &IndexedChrom,
     seq: &[u8],
@@ -407,7 +400,8 @@ fn resolve_exon_chain_junctions(
     for pair in clusters.windows(2) {
         let (left, right) = (pair[0], pair[1]);
         let (r1, g1, r2, g2) = (left.r_end, left.g_end, right.r_start, right.g_start);
-        if let Some((d1, a1, d2, a2, st)) = try_bridge_internal_gtf_exon(chr, (r1, g1), (r2, g2))
+        if let Some((d1, a1, d2, a2, st)) =
+            try_bridge_internal_gtf_exon(chr, seq, (r1, g1), (r2, g2))
             && cur_g_start < d1
             && a1 < d2
         {
@@ -531,6 +525,7 @@ fn try_pair_known_splice_sites(
 
 fn try_bridge_internal_gtf_exon(
     chr: &IndexedChrom,
+    seq: &[u8],
     left: (u32, u32),
     right: (u32, u32),
 ) -> Option<(u32, u32, u32, u32, SpliceStrand)> {
@@ -558,12 +553,16 @@ fn try_bridge_internal_gtf_exon(
                 break;
             }
             if d2 > a1 && d2 - a1 >= 15 && d2 - a1 <= dr_gap + 24 {
-                let exp_dr = (i64::from(d1) - i64::from(g1))
-                    + i64::from(d2 - a1)
-                    + (i64::from(g2) - i64::from(a2));
-                let err = (exp_dr - i64::from(dr_gap)).abs();
-                if err <= tol && best.is_none_or(|b| err < b.0) {
-                    best = Some((err, d1, a1, d2, a2, st1));
+                let single_dr = (i64::from(d1) - i64::from(g1)) + (i64::from(g2) - i64::from(a2));
+                let single_err = (single_dr - i64::from(dr_gap)).abs();
+                let exp_dr = single_dr + i64::from(d2 - a1);
+                let bridge_err = (exp_dr - i64::from(dr_gap)).abs();
+                if bridge_err <= tol
+                    && bridge_err < single_err
+                    && internal_exon_matches_read(chr, seq, (r1, g1, d1), (a1, d2))
+                    && best.is_none_or(|b| bridge_err < b.0)
+                {
+                    best = Some((bridge_err, d1, a1, d2, a2, st1));
                 }
             }
         }
@@ -571,75 +570,30 @@ fn try_bridge_internal_gtf_exon(
     best.map(|(_, d1, a1, d2, a2, st)| (d1, a1, d2, a2, st))
 }
 
-fn refine_denovo_intron_split(
+fn internal_exon_matches_read(
     chr: &IndexedChrom,
     seq: &[u8],
-    left: (u32, u32),
-    right: (u32, u32),
-) -> (u32, u32, SpliceStrand) {
-    let (r1, g1) = left;
-    let (r2, g2) = right;
-    let (diag_l, diag_r) = (i64::from(g1) - i64::from(r1), i64::from(g2) - i64::from(r2));
-    let r_mid = i64::midpoint(i64::from(r1), i64::from(r2));
-    let half_w = i64::from(r2.abs_diff(r1) >> 1) + 14;
-    let d_cands = collect_motif_sites(&chr.ref_seq, diag_l + r_mid, half_w, true);
-    let a_cands = collect_motif_sites(&chr.ref_seq, diag_r + r_mid, half_w, false);
-
-    let mut best = (
-        i32::MIN,
-        g1,
-        g2.max(g1 + MIN_INTRON_BP),
-        SpliceStrand::Unknown,
-    );
-    let r_base = (r1.min(r2).saturating_sub(10) as usize).min(seq.len());
-    let r_stop = ((r1.max(r2) + 10) as usize).min(seq.len());
-    for &(d, d_bon) in &d_cands {
-        let r_l = usize::try_from((i64::from(d) - diag_l).max(0))
-            .unwrap_or(0)
-            .min(seq.len());
-        let kl = r_l
-            .saturating_sub(r_base)
-            .clamp(8, 64)
-            .min(r_l)
-            .min(d as usize);
-        let m_l = count_exact(
-            &seq[r_l - kl..r_l],
-            &chr.ref_seq[d as usize - kl..d as usize],
-        );
-        let sc_l = i32::try_from(m_l * 4).unwrap_or(0) - i32::try_from(kl * 2).unwrap_or(0) + d_bon;
-        for &(a, a_bon) in &a_cands {
-            if a < d + MIN_INTRON_BP {
-                continue;
-            }
-            let r_r = usize::try_from((i64::from(a) - diag_r).max(0))
-                .unwrap_or(0)
-                .min(seq.len());
-            let indel_err = r_l.abs_diff(r_r);
-            if indel_err > 10 {
-                continue;
-            }
-            let kr = r_stop
-                .saturating_sub(r_r)
-                .clamp(8, 64)
-                .min(seq.len() - r_r)
-                .min(chr.ref_seq.len() - a as usize);
-            let m_r = count_exact(
-                &seq[r_r..r_r + kr],
-                &chr.ref_seq[a as usize..a as usize + kr],
-            );
-            let sc_r =
-                i32::try_from(m_r * 4).unwrap_or(0) - i32::try_from(kr * 2).unwrap_or(0) + a_bon;
-            let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, a as usize);
-            let sc = sc_l + sc_r + pair_bon - i32::try_from(indel_err * 2).unwrap_or(0);
-            if sc > best.0 {
-                best = (sc, d, a, st);
-            }
-        }
+    (r1, g1, d1): (u32, u32, u32),
+    (a1, d2): (u32, u32),
+) -> bool {
+    let (ex_s, ex_e) = (a1 as usize, d2 as usize);
+    if ex_e <= ex_s || ex_e > chr.ref_seq.len() {
+        return false;
     }
-    (best.1, best.2, best.3)
+    let ex_len = ex_e - ex_s;
+    let Ok(r_ex) = usize::try_from((i64::from(r1) + i64::from(d1) - i64::from(g1)).max(0)) else {
+        return false;
+    };
+    let matches = (-3isize..=3isize)
+        .filter_map(|sh| r_ex.checked_add_signed(sh))
+        .filter(|&rs| rs + ex_len <= seq.len())
+        .map(|rs| count_exact(&seq[rs..rs + ex_len], &chr.ref_seq[ex_s..ex_e]))
+        .max()
+        .unwrap_or(0);
+    matches * 4 >= ex_len * 3
 }
 
-fn collect_motif_sites(
+pub(crate) fn collect_motif_sites(
     ref_seq: &[u8],
     center: i64,
     half_w: i64,
@@ -650,28 +604,19 @@ fn collect_motif_sites(
     let lo = (center - half_w).max(2);
     let hi = (center + half_w).min(max_g);
     for g in lo..=hi {
-        let Ok(gu) = usize::try_from(g) else {
-            continue;
-        };
-        let Ok(g_u32) = u32::try_from(g) else {
+        let (Ok(gu), Ok(g_u32)) = (usize::try_from(g), u32::try_from(g)) else {
             continue;
         };
         let bon = if is_donor {
-            if matches!(
+            i32::from(matches!(
                 [ref_seq[gu] | 0x20, ref_seq[gu + 1] | 0x20],
                 [b'g' | b'c', b't']
-            ) {
-                6
-            } else {
-                0
-            }
-        } else if matches!(
-            [ref_seq[gu - 2] | 0x20, ref_seq[gu - 1] | 0x20],
-            [b'a', b'g' | b'c']
-        ) {
-            6
+            )) * 6
         } else {
-            0
+            i32::from(matches!(
+                [ref_seq[gu - 2] | 0x20, ref_seq[gu - 1] | 0x20],
+                [b'a', b'g' | b'c']
+            )) * 6
         };
         if bon > 0 || g == center {
             out.push((g_u32, bon));
@@ -680,7 +625,7 @@ fn collect_motif_sites(
     out
 }
 
-fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32, SpliceStrand) {
+pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32, SpliceStrand) {
     if d + 2 > ref_seq.len() || a < 2 || a > ref_seq.len() {
         return (0, SpliceStrand::Unknown);
     }
