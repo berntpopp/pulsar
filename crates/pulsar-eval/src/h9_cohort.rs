@@ -7,18 +7,17 @@ use std::time::Instant;
 use pulsar_core::aligner::{
     AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing, align_paired_batch,
 };
-use pulsar_core::phasing::{NativePhasingReport, PhasingConfig, VariantClass};
+use pulsar_core::phasing::PhasingConfig;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
 use pulsar_io::fastq::{read_fastq_pairs_2bit, read_long_fastq};
-use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::h9_giab::{GiabHg002TruthMetrics, INTRON_JACCARD_SCREEN_LABEL};
 use crate::h9_giab::{
-    build_callable_rna_bed, evaluate_against_giab_truth, format_callable_bed, parse_bed_intervals,
-    recompute_cohort_beta_binomial, run_happy_vcfeval, run_whatshap_compare,
+    build_callable_rna_bed, evaluate_against_giab_truth, parse_bed_intervals,
+    recompute_cohort_beta_binomial, run_happy_vcfeval, run_whatshap_compare, write_hg002_artifacts,
 };
 use crate::long_read::{load_bench_contigs, load_mapped_gtf};
 use crate::real_data::EvalError;
@@ -43,9 +42,9 @@ const SGNEX_CELL_LINES: [(&str, &str, &str); 8] = [
 ];
 
 const LONG_PREFETCH_BATCH: usize = 8;
-const LONG_LARGE_FILE_BYTES: u64 = 15_000_000;
-const PE_PREFETCH_BATCH: usize = 32;
-const PE_LARGE_FILE_BYTES: u64 = 100_000_000;
+const LONG_BYTE_BUDGET: u64 = 20_000_000;
+const PE_PREFETCH_BATCH: usize = 16;
+const PE_BYTE_BUDGET: u64 = 120_000_000;
 const MIN_FASTQ_GZ_BYTES: u64 = 1_000;
 
 fn is_valid_fastq_gz(path: &Path) -> bool {
@@ -128,7 +127,7 @@ pub fn discover_long_cohort_samples(h9_dir: &Path) -> Vec<(String, String, PathB
             extra.push((cell.to_owned(), proto.replace('_', " "), p));
         }
     }
-    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    extra.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     extra.dedup_by(|a, b| a.0 == b.0);
     out.extend(extra);
     out
@@ -304,51 +303,6 @@ fn load_hg002_ont_reads(
     Ok((reps, seqs))
 }
 
-fn write_hg002_artifacts(
-    raw_dir: &Path,
-    contig_names: &[String],
-    ph: &NativePhasingReport,
-    callable_dp4: &[(u8, u32, u32)],
-) -> (PathBuf, PathBuf) {
-    let _ = std::fs::create_dir_all(raw_dir);
-    let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
-    let _ = std::fs::write(
-        &query_vcf,
-        format_phased_vcf(contig_names, "HG002_NA24385", &ph.variants),
-    );
-    let _ = std::fs::write(
-        raw_dir.join("HG002_pulsar_asj.tsv"),
-        format_asj_tsv(contig_names, &ph.asj_rows),
-    );
-    let germ_loci: Vec<(u8, u32, u32)> = ph
-        .variants
-        .iter()
-        .filter(|v| {
-            matches!(
-                v.class,
-                VariantClass::GermlineHet | VariantClass::GermlineHomAlt
-            )
-        })
-        .flat_map(|v| {
-            let iv = (
-                v.chrom_id,
-                v.pos_0b.saturating_sub(15),
-                v.pos_0b.saturating_add(16),
-            );
-            std::iter::repeat_n(iv, 4)
-        })
-        .collect();
-    let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;
-    let bed_ivs = if germ_bed.is_empty() {
-        callable_dp4
-    } else {
-        &germ_bed
-    };
-    let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
-    let _ = std::fs::write(&callable_bed, format_callable_bed(bed_ivs, contig_names));
-    (query_vcf, callable_bed)
-}
-
 fn run_h9a_hg002_giab(
     repo_root: &Path,
     (h9_dir, fa_path): (&Path, &Path),
@@ -367,7 +321,7 @@ fn run_h9a_hg002_giab(
             .loci
             .iter()
             .flatten()
-            .map(|loc| (loc.chrom_id, loc.start, loc.end))
+            .map(|l| (l.chrom_id, l.start, l.end))
             .collect()
     } else {
         ph.exonic_spans.clone()
@@ -387,8 +341,13 @@ fn run_h9a_hg002_giab(
     } else {
         h9_dir.join("HG002_GRCh38_v4.2.1.vcf.gz")
     };
-    let happy_dir = raw_dir.join("HG002_happy");
-    let happy_res = run_happy_vcfeval(&truth_vcf, &query_vcf, &callable_bed, fa_path, &happy_dir)?;
+    let happy_res = run_happy_vcfeval(
+        &truth_vcf,
+        &query_vcf,
+        &callable_bed,
+        fa_path,
+        &raw_dir.join("HG002_happy"),
+    )?;
     let whatshap_res =
         run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
     let map_stats = (
@@ -406,16 +365,28 @@ fn run_h9a_hg002_giab(
 }
 
 type PrefetchedLongSample = (String, String, Vec<Vec<u8>>);
+type PrefetchedPeSample = Vec<(
+    pulsar_core::seq::PackedRead2Bit,
+    pulsar_core::seq::PackedRead2Bit,
+)>;
 
-fn batch_slices<T>(manifest: &[T], max_batch: usize, is_large: impl Fn(&T) -> bool) -> Vec<&[T]> {
-    let mut batches = Vec::new();
-    let mut idx = 0usize;
+fn batch_slices<T>(
+    manifest: &[T],
+    max_b: usize,
+    budget: u64,
+    weight: impl Fn(&T) -> u64,
+) -> Vec<&[T]> {
+    let (mut batches, mut idx) = (Vec::new(), 0usize);
     while idx < manifest.len() {
-        let max_s = max_batch.min(manifest.len() - idx);
-        let step = manifest[idx..idx + max_s]
-            .iter()
-            .position(&is_large)
-            .map_or(max_s, |pos| pos.max(1));
+        let (mut bytes, mut step) = (0u64, 0usize);
+        for item in &manifest[idx..(idx + max_b).min(manifest.len())] {
+            let w = weight(item);
+            if step > 0 && bytes.saturating_add(w) > budget {
+                break;
+            }
+            (bytes, step) = (bytes.saturating_add(w), step + 1);
+        }
+        let step = step.max(1);
         batches.push(&manifest[idx..idx + step]);
         idx += step;
     }
@@ -428,6 +399,33 @@ fn batch_time_scale(n: usize, raw_sum: f64, batch_ms: f64) -> f64 {
     } else {
         1.0
     }
+}
+
+fn run_double_buffered<B, P, R>(
+    batches: &[&[B]],
+    prefetch: impl Fn(&[B]) -> Result<Vec<P>, EvalError> + Sync,
+    align: impl Fn(&[B], Vec<P>) -> Vec<R> + Sync,
+) -> Result<Vec<R>, EvalError>
+where
+    B: Sync,
+    P: Send,
+    R: Send,
+{
+    let io_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().ok();
+    let run_io = |b: &[B]| {
+        io_pool
+            .as_ref()
+            .map_or_else(|| prefetch(b), |p| p.install(|| prefetch(b)))
+    };
+    let mut out = Vec::new();
+    let mut cur = batches.first().map_or(Ok(Vec::new()), |&b| run_io(b))?;
+    for (i, &batch) in batches.iter().enumerate() {
+        let next_b = batches.get(i + 1).copied();
+        let (aligned, next_res) = rayon::join(|| align(batch, cur), || next_b.map(run_io));
+        out.extend(aligned);
+        cur = next_res.transpose()?.unwrap_or_default();
+    }
+    Ok(out)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
@@ -469,8 +467,11 @@ fn align_sgnex_batch(
         })
         .collect();
     let raw_sum: f64 = out.iter().map(|s| s.align_phase_ms).sum();
-    let batch_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
-    let scale = batch_time_scale(out.len(), raw_sum, batch_ms);
+    let scale = batch_time_scale(
+        out.len(),
+        raw_sum,
+        t_batch.elapsed().as_secs_f64() * 1_000.0,
+    );
     for s in &mut out {
         s.align_phase_ms *= scale;
         let sec = (s.align_phase_ms / 1_000.0).max(1e-9);
@@ -486,50 +487,75 @@ fn run_h9b_sgnex_cohort(
     max_long: Option<usize>,
 ) -> Result<Vec<SgNexWholeGenomeSample>, EvalError> {
     let manifest = discover_long_cohort_samples(h9_dir);
-    let batches = batch_slices(&manifest, LONG_PREFETCH_BATCH, |(cell, _, p)| {
-        cell.contains("Full") || p.metadata().is_ok_and(|m| m.len() > LONG_LARGE_FILE_BYTES)
-    });
-    let mut out = Vec::with_capacity(manifest.len());
+    let batches = batch_slices(
+        &manifest,
+        LONG_PREFETCH_BATCH,
+        LONG_BYTE_BUDGET,
+        |(_, _, p)| p.metadata().map_or(0, |m| m.len()),
+    );
     let pcfg = PhasingConfig::default();
-    let prefetch = |b: &[(String, String, PathBuf)]| -> Result<Vec<_>, EvalError> {
-        b.par_iter()
-            .map(|(c, pr, p)| {
-                let seqs = read_long_fastq(p, max_long)?
-                    .into_iter()
-                    .map(|r| r.seq)
-                    .collect();
-                Ok((c.clone(), pr.clone(), seqs))
-            })
-            .collect()
-    };
-    let mut cur = batches.first().map_or(Ok(Vec::new()), |&b| prefetch(b))?;
-    for (i, _) in batches.iter().enumerate() {
-        let next_b = batches.get(i + 1).copied();
-        let (aligned, next_res) = rayon::join(
-            || align_sgnex_batch(index, &pcfg, cur),
-            || next_b.map(prefetch),
-        );
-        out.extend(aligned);
-        cur = next_res.transpose()?.unwrap_or_default();
-    }
-    Ok(out)
+    run_double_buffered(
+        &batches,
+        |b| {
+            b.par_iter()
+                .map(|(c, pr, p)| {
+                    Ok((
+                        c.clone(),
+                        pr.clone(),
+                        read_long_fastq(p, max_long)?
+                            .into_iter()
+                            .map(|r| r.seq)
+                            .collect(),
+                    ))
+                })
+                .collect()
+        },
+        |_, cur| align_sgnex_batch(index, &pcfg, cur),
+    )
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
-fn record_pe_batch(
-    batch_out: Vec<(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)>,
-    batch_ms: f64,
-    samples: &mut Vec<PeWholeGenomeSample>,
-    cohort_rows: &mut Vec<Vec<Fraser2JaccardRow>>,
-) {
+fn align_pe_batch(
+    index: &VariantSplicedIndex,
+    cfg: &AlignConfig,
+    batch: &[(String, PathBuf, PathBuf)],
+    cur: Vec<PrefetchedPeSample>,
+) -> Vec<(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)> {
+    let t_batch = Instant::now();
+    let mut batch_out: Vec<_> = batch
+        .par_iter()
+        .zip(cur)
+        .map(|((sid, _, _), pairs_2bit)| {
+            let n_frags = pairs_2bit.len();
+            let t0 = Instant::now();
+            let sum = align_paired_batch(index, &pairs_2bit, cfg);
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            drop(pairs_2bit);
+            let sample = PeWholeGenomeSample {
+                sample_id: sid.clone(),
+                total_fragments: n_frags,
+                mapped_fragments: sum.mapped_fragments,
+                spliced_fragments: sum.spliced_fragments,
+                jaccard_junctions: sum.jaccard_rows.len(),
+                outrigger_se: sum.outrigger_events.skipped_exons.len(),
+                outrigger_mxe: sum.outrigger_events.mutually_exclusive_exons.len(),
+                align_ms: ms,
+                fragments_per_sec: 0.0,
+            };
+            (sample, sum.jaccard_rows)
+        })
+        .collect();
     let raw_sum: f64 = batch_out.iter().map(|(s, _)| s.align_ms).sum();
-    let scale = batch_time_scale(batch_out.len(), raw_sum, batch_ms);
-    for (mut s, rows) in batch_out {
+    let scale = batch_time_scale(
+        batch_out.len(),
+        raw_sum,
+        t_batch.elapsed().as_secs_f64() * 1_000.0,
+    );
+    for (s, _) in &mut batch_out {
         s.align_ms *= scale;
         s.fragments_per_sec = s.total_fragments as f64 / (s.align_ms / 1_000.0).max(1e-9);
-        samples.push(s);
-        cohort_rows.push(rows);
     }
+    batch_out
 }
 
 fn run_h9c_pe_cohort(
@@ -538,53 +564,23 @@ fn run_h9c_pe_cohort(
     max_pe: Option<usize>,
 ) -> Result<(Vec<PeWholeGenomeSample>, usize, usize), EvalError> {
     let manifest = discover_pe_cohort_samples(h9_dir);
-    let batches = batch_slices(&manifest, PE_PREFETCH_BATCH, |(_, r1, _)| {
-        r1.metadata().is_ok_and(|m| m.len() > PE_LARGE_FILE_BYTES)
-    });
-    let mut samples = Vec::with_capacity(manifest.len());
-    let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> = Vec::with_capacity(manifest.len());
+    let batches = batch_slices(
+        &manifest,
+        PE_PREFETCH_BATCH,
+        PE_BYTE_BUDGET,
+        |(_, r1, _)| r1.metadata().map_or(0, |m| m.len()),
+    );
     let cfg = AlignConfig::default();
-    let prefetch = |b: &[(String, PathBuf, PathBuf)]| {
-        b.par_iter()
-            .map(|(_, r1, r2)| read_fastq_pairs_2bit(r1, r2, max_pe))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let mut cur = batches.first().map_or(Ok(Vec::new()), |&b| prefetch(b))?;
-    for (i, &batch) in batches.iter().enumerate() {
-        let next_b = batches.get(i + 1).copied();
-        let t_batch = Instant::now();
-        let (batch_out, next_res) = rayon::join(
-            || {
-                batch
-                    .par_iter()
-                    .zip(cur)
-                    .map(|((sid, _, _), pairs_2bit)| {
-                        let n_frags = pairs_2bit.len();
-                        let t0 = Instant::now();
-                        let sum = align_paired_batch(index, &pairs_2bit, &cfg);
-                        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                        drop(pairs_2bit);
-                        let sample = PeWholeGenomeSample {
-                            sample_id: sid.clone(),
-                            total_fragments: n_frags,
-                            mapped_fragments: sum.mapped_fragments,
-                            spliced_fragments: sum.spliced_fragments,
-                            jaccard_junctions: sum.jaccard_rows.len(),
-                            outrigger_se: sum.outrigger_events.skipped_exons.len(),
-                            outrigger_mxe: sum.outrigger_events.mutually_exclusive_exons.len(),
-                            align_ms: ms,
-                            fragments_per_sec: 0.0,
-                        };
-                        (sample, sum.jaccard_rows)
-                    })
-                    .collect::<Vec<_>>()
-            },
-            || next_b.map(prefetch),
-        );
-        let batch_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
-        record_pe_batch(batch_out, batch_ms, &mut samples, &mut cohort_rows);
-        cur = next_res.transpose()?.unwrap_or_default();
-    }
+    let combined = run_double_buffered(
+        &batches,
+        |b| {
+            b.par_iter()
+                .map(|(_, r1, r2)| read_fastq_pairs_2bit(r1, r2, max_pe).map_err(EvalError::from))
+                .collect()
+        },
+        |batch, cur| align_pe_batch(index, &cfg, batch, cur),
+    )?;
+    let (samples, cohort_rows): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
     let fcfg = Fraser2OutlierConfig {
         min_coverage: 15,
         min_delta_jaccard: 0.15,
@@ -689,7 +685,7 @@ mod tests {
             "must fail when only 1 read maps"
         );
         assert!(evaluate_h9_gate(&giab, (920, 1_000), (950, 1_000)));
-        let batches = batch_slices(&[10u32, 20, 500, 30, 40], 4, |&v| v >= 100);
+        let batches = batch_slices(&[10u64, 20, 500, 30, 40], 4, 100, |&v| v);
         assert_eq!(batches, vec![&[10, 20][..], &[500][..], &[30, 40][..]]);
         assert!((batch_time_scale(4, 400.0, 100.0) - 0.25).abs() < 1e-9);
     }
