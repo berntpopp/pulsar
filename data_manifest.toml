@@ -362,3 +362,456 @@ size = 169697
 licence = "MIT (nf-core/test-datasets) / PacBio Open Data"
 doi = "10.1038/s41587-020-0439-x"
 citation = "PacBio Iso-Seq Alzheimer human brain CCS (HiFi) full-length RNA-seq reads"
+
+
+# ==============================================================================
+# Tier F: H9 Whole-Genome GRCh38, GENCODE v46, NIST GIAB v4.2.1 Truth VCFs/BEDs,
+#         SG-NEx Long-Read cDNA/dRNA, and Geuvadis / MAGE Multi-Sample Cohorts
+# ==============================================================================
+
+[[files]]
+id = "grch38_primary_fa"
+tier = "h9_large"
+path = "h9_large/GRCh38.fa"
+url = "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/GRCh38.primary_assembly.genome.fa.gz"
+sha256 = "9cce8b926416dd96b152deea85188495b75f7ac8d634cc723a017067be8702b7"
+size = 3144230986
+licence = "Public Domain (GRCh38 Primary Assembly, GRC / Ensembl / GENCODE)"
+doi = "10.1093/nar/gkae1078"
+citation = "GENCODE Release 46 GRCh38.p14 primary assembly reference genome (decompressed FASTA)"
+
+[[files]]
+id = "gencode_v46_gtf_gz"
+tier = "h9_large"
+path = "h9_large/gencode.v46.gtf.gz"
+url = "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/gencode.v46.primary_assembly.annotation.gtf.gz"
+sha256 = "425a2be93dae2dddeec8a3ba56c1586b2925076020540d91350ee02fe66616dc"
+size = 51015167
+licence = "CC BY 4.0 (GENCODE Release 46 / EMBL-EBI)"
+doi = "10.1093/nar/gkae1078"
+citation = "Frankish et al. 2023 Nucleic Acids Research (GENCODE v46 comprehensive human annotation on GRCh38)"
+
+[[files]]
+id = "giab_hg002_v421_vcf"
+tier = "h9_large"
+path = "h9_large/HG002_GRCh38_v4.2.1.vcf.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"
+sha256 = "adb4d4a50048aa13353a06b84fcfcbca09a5d17525efaa4cea44f8822e81175c"
+size = 156252944
+licence = "Public Domain / CC0 1.0 (NIST Genome in a Bottle Consortium)"
+doi = "10.1016/j.xgen.2022.100124"
+citation = "Wagner et al. 2022 Cell Genomics 2:100124 (NIST GIAB HG002/NA24385 v4.2.1 GRCh38 benchmark VCF)"
+
+[[files]]
+id = "giab_hg002_v421_phased_vcf"
+tier = "h9_large"
+path = "h9_large/HG002_GRCh38_v4.2.1_phased.vcf.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/SupplementaryFiles/HG002_GRCh38_1_22_v4.2.1_benchmark_hifiasm_v11_phased.vcf.gz"
+sha256 = "1d800ea2d8041d5d7a8711a2bdf877e5e398f715dbc16af978cbd32a26a152ce"
+size = 162490215
+licence = "Public Domain / CC0 1.0 (NIST Genome in a Bottle Consortium)"
+doi = "10.1016/j.xgen.2022.100124"
+citation = "Wagner et al. 2022 Cell Genomics 2:100124 (NIST GIAB HG002/NA24385 v4.2.1 Strand-seq + Trio + hifiasm phased truth VCF)"
+
+[[files]]
+id = "hg002_gm24385_illumina_pe_r1"
+tier = "h9_large"
+path = "h9_large/HG002_GM24385_Illumina_PE_1.fastq.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/Stanford_Illumina/GM24385_1.fastq.gz"
+sha256 = "5febe04d1321da8a0b378d7a80d928ff24859129c90f08ea94fc5dc0e34dd6f2"
+size = 21401479
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "Public Domain / CC0 1.0 (NIST GIAB Ashkenazim Trio RNA-seq)"
+doi = "10.1038/sdata.2016.25"
+citation = "Zook et al. 2016 Sci Data 3:160025 (NIST GIAB HG002 GM24385 Stanford Illumina PE RNA-seq R1, first 200k reads)"
+
+[[files]]
+id = "hg002_gm24385_illumina_pe_r2"
+tier = "h9_large"
+path = "h9_large/HG002_GM24385_Illumina_PE_2.fastq.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/Stanford_Illumina/GM24385_2.fastq.gz"
+sha256 = "e61bf5e157f3f8f7a37d510d4bd42862ccdbc1d516f48ce08e9430fc3d65b768"
+size = 21000625
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "Public Domain / CC0 1.0 (NIST GIAB Ashkenazim Trio RNA-seq)"
+doi = "10.1038/sdata.2016.25"
+citation = "Zook et al. 2016 Sci Data 3:160025 (NIST GIAB HG002 GM24385 Stanford Illumina PE RNA-seq R2, first 200k reads)"
+
+[[files]]
+id = "hg002_gm24385_ont_drna"
+tier = "h9_large"
+path = "h9_large/HG002_GM24385_ONT_dRNA.fastq.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/UCSC_ONT_directRNA/GM24385_directRNA.fastq.gz"
+sha256 = "af27d2a677635f917d014b29f8b003c0667b01066d70377c4ffafbaafc256ce2"
+size = 24543731
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "Public Domain / CC0 1.0 (NIST GIAB UCSC ONT Direct RNA)"
+doi = "10.1038/sdata.2016.25"
+citation = "NIST GIAB HG002 GM24385 ONT Direct RNA replicate 1 (first 25k reads)"
+
+[[files]]
+id = "hg002_gm26105_ont_drna"
+tier = "h9_large"
+path = "h9_large/HG002_GM26105_ONT_dRNA.fastq.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/UCSC_ONT_directRNA/GM26105_directRNA.fastq.gz"
+sha256 = "3900f9324e4d1b874c9a0aefff606f52e68d0d9a98dadfc1d47851d62f41dc77"
+size = 22578435
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "Public Domain / CC0 1.0 (NIST GIAB UCSC ONT Direct RNA)"
+doi = "10.1038/sdata.2016.25"
+citation = "NIST GIAB HG002 GM26105 ONT Direct RNA replicate 2 (first 25k reads)"
+
+[[files]]
+id = "hg002_gm27730_ont_drna"
+tier = "h9_large"
+path = "h9_large/HG002_GM27730_ONT_dRNA.fastq.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/UCSC_ONT_directRNA/GM27730_directRNA.fastq.gz"
+sha256 = "a16728c63e0aab5e2478d474e7c5f7e5c782fe82c7033ad5b4cf9b35976a51bf"
+size = 24841959
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "Public Domain / CC0 1.0 (NIST GIAB UCSC ONT Direct RNA)"
+doi = "10.1038/sdata.2016.25"
+citation = "NIST GIAB HG002 GM27730 ONT Direct RNA replicate 3 (first 25k reads)"
+
+[[files]]
+id = "sgnex_a549_directcdna"
+tier = "h9_large"
+path = "h9_large/SGNex_A549_directcDNA.fastq.gz"
+url = "https://sg-nex-data.s3.ap-southeast-1.amazonaws.com/data/sequencing_data_ont/fastq/SGNex_A549_directcDNA_replicate1_run1/SGNex_A549_directcDNA_replicate1_run1.fastq.gz"
+sha256 = "81e4dc3ca1703ce07c87c2586e2856da2a0340faba9a3e699ec0885929dcb34c"
+size = 37147836
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "CC BY-NC 4.0 (SG-NEx AWS Open Data — non-commercial; do not redistribute raw/derived reads in Zenodo bundles)"
+doi = "10.1038/s41592-025-02623-4"
+citation = "Chen et al. 2025 Nature Methods 22:801-814 (SG-NEx A549 ONT direct cDNA replicate 1, first 25k reads)"
+
+[[files]]
+id = "sgnex_h9_directcdna"
+tier = "h9_large"
+path = "h9_large/SGNex_H9_directcDNA.fastq.gz"
+url = "https://sg-nex-data.s3.ap-southeast-1.amazonaws.com/data/sequencing_data_ont/fastq/SGNex_H9_directcDNA_replicate1_run1/SGNex_H9_directcDNA_replicate1_run1.fastq.gz"
+sha256 = "7d08a630fa2f30348ab302657d32cb9c42b4f58c2978e6cf515e3225ee6a8616"
+size = 35945454
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "CC BY-NC 4.0 (SG-NEx AWS Open Data — non-commercial; do not redistribute raw/derived reads in Zenodo bundles)"
+doi = "10.1038/s41592-025-02623-4"
+citation = "Chen et al. 2025 Nature Methods 22:801-814 (SG-NEx H9 ONT direct cDNA replicate 1, first 25k reads)"
+
+[[files]]
+id = "sgnex_hct116_directcdna"
+tier = "h9_large"
+path = "h9_large/SGNex_Hct116_directcDNA.fastq.gz"
+url = "https://sg-nex-data.s3.ap-southeast-1.amazonaws.com/data/sequencing_data_ont/fastq/SGNex_Hct116_directcDNA_replicate1_run1/SGNex_Hct116_directcDNA_replicate1_run1.fastq.gz"
+sha256 = "c446512104f5309f6318f935060312e29fee73b83310912565d7fae3bebe7cb3"
+size = 39635941
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "CC BY-NC 4.0 (SG-NEx AWS Open Data — non-commercial; do not redistribute raw/derived reads in Zenodo bundles)"
+doi = "10.1038/s41592-025-02623-4"
+citation = "Chen et al. 2025 Nature Methods 22:801-814 (SG-NEx HCT116 ONT direct cDNA replicate 1, first 25k reads)"
+
+[[files]]
+id = "sgnex_hepg2_cdna"
+tier = "h9_large"
+path = "h9_large/SGNex_HepG2_cDNA.fastq.gz"
+url = "https://sg-nex-data.s3.ap-southeast-1.amazonaws.com/data/sequencing_data_ont/fastq/SGNex_HepG2_cDNA_replicate1_run1/SGNex_HepG2_cDNA_replicate1_run1.fastq.gz"
+sha256 = "b55cc4ca8138a6056afbe0842072193c2446fd669f9a835f99f05965679ff28c"
+size = 21602973
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "CC BY-NC 4.0 (SG-NEx AWS Open Data — non-commercial; do not redistribute raw/derived reads in Zenodo bundles)"
+doi = "10.1038/s41592-025-02623-4"
+citation = "Chen et al. 2025 Nature Methods 22:801-814 (SG-NEx HepG2 ONT PCR-cDNA replicate 1, first 25k reads)"
+
+[[files]]
+id = "sgnex_k562_cdna"
+tier = "h9_large"
+path = "h9_large/SGNex_K562_cDNA.fastq.gz"
+url = "https://sg-nex-data.s3.ap-southeast-1.amazonaws.com/data/sequencing_data_ont/fastq/SGNex_K562_cDNA_replicate1_run1/SGNex_K562_cDNA_replicate1_run1.fastq.gz"
+sha256 = "02c9d4321ec9976d87547c8b4e3541a7c8080b3011e999ac8303708b0c92f411"
+size = 27516042
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "CC BY-NC 4.0 (SG-NEx AWS Open Data — non-commercial; do not redistribute raw/derived reads in Zenodo bundles)"
+doi = "10.1038/s41592-025-02623-4"
+citation = "Chen et al. 2025 Nature Methods 22:801-814 (SG-NEx K562 ONT PCR-cDNA replicate 1, first 25k reads)"
+
+[[files]]
+id = "sgnex_mcf7_cdna"
+tier = "h9_large"
+path = "h9_large/SGNex_MCF7_cDNA.fastq.gz"
+url = "https://sg-nex-data.s3.ap-southeast-1.amazonaws.com/data/sequencing_data_ont/fastq/SGNex_MCF7_cDNA_replicate1_run1/SGNex_MCF7_cDNA_replicate1_run1.fastq.gz"
+sha256 = "53f4b1385b6b4dcea9cbfb17e6f7ff8bbdf97c413e50b6ee1dbe600844e07482"
+size = 19496041
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "CC BY-NC 4.0 (SG-NEx AWS Open Data — non-commercial; do not redistribute raw/derived reads in Zenodo bundles)"
+doi = "10.1038/s41592-025-02623-4"
+citation = "Chen et al. 2025 Nature Methods 22:801-814 (SG-NEx MCF7 ONT PCR-cDNA replicate 1, first 25k reads)"
+
+[[files]]
+id = "geuv_hg00096_err188040_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00096_ERR188040_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188040/ERR188040_1.fastq.gz"
+sha256 = "450268ed83febcca892491640b8f618536e31f3f1d88b6a87b5fef22869c7eff"
+size = 16072530
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00096 ERR188040 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00096_err188040_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00096_ERR188040_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188040/ERR188040_2.fastq.gz"
+sha256 = "597459e6f762359e6b6364e327eee6cdc97572c4e1309919bc9db39f73f43569"
+size = 16205184
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00096 ERR188040 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00101_err188307_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00101_ERR188307_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188307/ERR188307_1.fastq.gz"
+sha256 = "264925ac97f587dce2bbf9cbc20e00aefb11e38b7aa08bb317a96dde5a9ada5e"
+size = 16504087
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00101 ERR188307 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00101_err188307_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00101_ERR188307_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188307/ERR188307_2.fastq.gz"
+sha256 = "93cee02b77cd3eeb670af13cae153f2810c0a16d9fa751bec0f0f03ab5ffd31d"
+size = 16539416
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00101 ERR188307 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00103_err188136_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00103_ERR188136_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188136/ERR188136_1.fastq.gz"
+sha256 = "fde4164d010aedb8e4294317106a8adb580c4e928ba6b2071df723a45a488724"
+size = 15920312
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00103 ERR188136 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00103_err188136_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00103_ERR188136_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188136/ERR188136_2.fastq.gz"
+sha256 = "97f79210db88ffb284fb5991db367a630d7d4e624078acce27f8d5417daf8b92"
+size = 15984144
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00103 ERR188136 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00105_err188368_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00105_ERR188368_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188368/ERR188368_1.fastq.gz"
+sha256 = "7411dd47f47965158589eb6e87e768c5804fbc8bc67dce2536dbe1ac97a5bf10"
+size = 15240639
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00105 ERR188368 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00105_err188368_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00105_ERR188368_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188368/ERR188368_2.fastq.gz"
+sha256 = "72a22686dfd8f378aa03ceb038f02179af36146e6f5881a438709c9b172a1468"
+size = 15933839
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00105 ERR188368 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00110_err188082_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00110_ERR188082_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188082/ERR188082_1.fastq.gz"
+sha256 = "ac5ea9bf06275b7434509075394468597b375cd479e34e162f583647e361375c"
+size = 15755538
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00110 ERR188082 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00110_err188082_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00110_ERR188082_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188082/ERR188082_2.fastq.gz"
+sha256 = "d7f61b26c961ac2b51f1f3078c5ecd1733a81310f6d6e285781721b48f8f632f"
+size = 15691767
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00110 ERR188082 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00236_err188036_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00236_ERR188036_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188036/ERR188036_1.fastq.gz"
+sha256 = "3eeae81446a827a7d8fcc9c4c83440ebe0c805d45ad5b008bc8d73b35be5a3d4"
+size = 15384325
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00236 ERR188036 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00236_err188036_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00236_ERR188036_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188036/ERR188036_2.fastq.gz"
+sha256 = "197ac2ec2ab3c56506948abb0ec016e360989222c51893aed7067b2ef654a9d5"
+size = 15487703
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00236 ERR188036 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00239_err188112_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00239_ERR188112_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188112/ERR188112_1.fastq.gz"
+sha256 = "69479597f2429e1673c0fa9322107cd911430b1c4f1b683e305d15a741547ab6"
+size = 15478280
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00239 ERR188112 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00239_err188112_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00239_ERR188112_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188112/ERR188112_2.fastq.gz"
+sha256 = "38b937d980e1c4d8aa6f5755bcd5afa774396259945f9c1f04467035e69a2661"
+size = 15682605
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00239 ERR188112 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00255_err188111_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00255_ERR188111_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188111/ERR188111_1.fastq.gz"
+sha256 = "f5dc5f39f732932ae73f98731650bdec7527f82af0ebbd62f52099d305359b81"
+size = 16976571
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00255 ERR188111 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00255_err188111_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00255_ERR188111_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188111/ERR188111_2.fastq.gz"
+sha256 = "55370fb70277bbbb370157b7459ddf525dee8e18d4e7d7849b41cee0d5d0d5a5"
+size = 17066935
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00255 ERR188111 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00285_err188083_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00285_ERR188083_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188083/ERR188083_1.fastq.gz"
+sha256 = "9ee5566fa7965c49a062d42f51c111a13a76bd22928158023c4c3cb67083c4ef"
+size = 16129199
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00285 ERR188083 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00285_err188083_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00285_ERR188083_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188083/ERR188083_2.fastq.gz"
+sha256 = "ea297d514dfd7052377bb19828dd2063833380b9ef32af430430ee52ca3d905f"
+size = 15908976
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00285 ERR188083 R2, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00382_err188115_r1"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00382_ERR188115_1.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188115/ERR188115_1.fastq.gz"
+sha256 = "57c1cec530101d6b8576ac48e5bff48b1ceff4a4e906512fba2be18e0c221d08"
+size = 15842375
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00382 ERR188115 R1, first 200k reads)"
+
+[[files]]
+id = "geuv_hg00382_err188115_r2"
+tier = "h9_large"
+path = "h9_large/GEUV_HG00382_ERR188115_2.fastq.gz"
+url = "https://ftp.sra.ebi.ac.uk/vol1/fastq/ERR188/ERR188115/ERR188115_2.fastq.gz"
+sha256 = "8fe0ad9697d7a24622d3cac34b5a2a2eb656b312120ccc1cd9376497e7d0beaa"
+size = 15814164
+subsample_reads = 200000
+subsample_method = "gzip -dc | head -n 800000 | gzip -1"
+licence = "CC0 / Public Archive (ENA ERP001942 Geuvadis Consortium)"
+doi = "10.1038/nature12531"
+citation = "Lappalainen et al. 2013 Nature 501:506-511 (Geuvadis HG00382 ERR188115 R2, first 200k reads)"

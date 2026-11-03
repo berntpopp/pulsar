@@ -1,0 +1,11 @@
+# Snakemake local profile (workstation / CI)
+cores: 4
+resources:
+  mem_mb: 16000
+sdm:
+  - apptainer
+apptainer-args: "--cleanenv"
+rerun-incomplete: true
+printshellcmds: true
+latency-wait: 10
+benchmark-extended: true

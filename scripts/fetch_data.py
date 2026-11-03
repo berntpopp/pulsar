@@ -3,14 +3,18 @@
 
 Uses only the Python 3.12 standard library (zero external dependencies).
 Reads `data_manifest.toml`, verifies SHA-256 and exact byte sizes in `data/raw/`,
-and exports compact (< 50 KB) deterministic test fixtures to `fixtures/`.
+supports `--verify`, `--tier`, and `--id`, and exports compact (< 100 KB)
+deterministic test fixtures to `fixtures/`.
 """
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import hashlib
 import json
+import subprocess
+import sys
 import tomllib
 import urllib.request
 from pathlib import Path
@@ -19,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "data_manifest.toml"
 RAW_DIR = ROOT / "data" / "raw"
 FIXTURES_DIR = ROOT / "fixtures"
-USER_AGENT = "PULSAR-DataFetcher/0.1 (+https://github.com/berntpopp/PULSAR)"
+USER_AGENT = "PULSAR-DataFetcher/0.6 (+https://github.com/berntpopp/PULSAR)"
 
 
 def sha256_file(path: Path) -> str:
@@ -30,56 +34,109 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def download_url(url: str, dest: Path) -> None:
+def download_url(url: str, dest: Path, subsample_reads: int | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
-        while chunk := resp.read(65536):
-            out.write(chunk)
+    if subsample_reads is not None:
+        n_lines = subsample_reads * 4
+        cmd = (
+            f"curl -sSL --retry 4 -A '{USER_AGENT}' '{url}' "
+            f"| gzip -dc 2>/dev/null | head -n {n_lines} | gzip -1 > '{tmp}'"
+        )
+        subprocess.run(["bash", "-c", cmd], check=True)
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            while chunk := resp.read(65536):
+                out.write(chunk)
     tmp.replace(dest)
 
 
-def fetch_manifest_files() -> None:
+def select_entries(
+    manifest: dict, tier: str, only_id: str | None
+) -> list[dict]:
+    files = manifest.get("files", [])
+    seen_ids: set[str] = set()
+    for entry in files:
+        eid = entry.get("id")
+        if not eid:
+            raise RuntimeError(f"Manifest entry missing 'id': {entry.get('path')}")
+        if eid in seen_ids:
+            raise RuntimeError(f"Duplicate manifest id '{eid}'")
+        seen_ids.add(eid)
+        for req_key in ("path", "url", "sha256", "size", "licence", "citation"):
+            if req_key not in entry:
+                raise RuntimeError(f"Manifest entry '{eid}' missing '{req_key}'")
+
+    if only_id is not None:
+        matched = [e for e in files if e["id"] == only_id]
+        if not matched:
+            raise RuntimeError(f"Unknown manifest id '{only_id}'")
+        return matched
+    if tier == "all":
+        return files
+    if tier == "default":
+        return [e for e in files if e.get("tier", "default") == "default"]
+    return [e for e in files if e.get("tier", "default") == tier]
+
+
+def verify_or_fetch(
+    raw_dir: Path, tier: str = "default", only_id: str | None = None, verify_only: bool = False
+) -> None:
+    if not MANIFEST_PATH.exists():
+        raise RuntimeError(f"Missing manifest: {MANIFEST_PATH}")
     manifest = tomllib.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    for entry in manifest["files"]:
+    entries = select_entries(manifest, tier, only_id)
+    for entry in entries:
+        eid = entry["id"]
         rel_path = entry["path"]
         expected_sha = entry["sha256"]
         expected_size = entry["size"]
-        dest = RAW_DIR / rel_path
-        if (
-            dest.exists()
-            and dest.stat().st_size == expected_size
-            and sha256_file(dest) == expected_sha
-        ):
-            print(f"[OK] {rel_path} ({expected_size} B)")
-            continue
+        dest = raw_dir / rel_path
+        if dest.exists():
+            actual_size = dest.stat().st_size
+            actual_sha = sha256_file(dest)
+            if actual_size == expected_size and actual_sha == expected_sha:
+                print(f"[OK] {eid}: {rel_path} ({expected_size} B)")
+                continue
+            if verify_only:
+                raise RuntimeError(
+                    f"[FAIL] Checksum/size mismatch for {eid} ({rel_path}): "
+                    f"got ({actual_size}, {actual_sha}), "
+                    f"expected ({expected_size}, {expected_sha})"
+                )
+        elif verify_only:
+            raise RuntimeError(f"[FAIL] Missing required file for {eid}: {dest}")
+
         last_err: Exception | None = None
+        subsample_reads = entry.get("subsample_reads")
         for u in [entry["url"], *entry.get("fallback_urls", [])]:
             try:
-                print(f"[DL] {rel_path} <- {u}")
-                download_url(u, dest)
+                print(f"[DL] {eid}: {rel_path} <- {u}")
+                download_url(u, dest, subsample_reads=subsample_reads)
                 actual_size = dest.stat().st_size
                 actual_sha = sha256_file(dest)
                 if actual_size != expected_size or actual_sha != expected_sha:
                     raise RuntimeError(
-                        f"Checksum/size mismatch for {rel_path}: "
+                        f"Checksum/size mismatch for {eid} ({rel_path}): "
                         f"got ({actual_size}, {actual_sha}), "
                         f"expected ({expected_size}, {expected_sha})"
                     )
-                print(f"[OK] {rel_path} verified ({expected_size} B)")
+                print(f"[OK] {eid}: {rel_path} verified ({expected_size} B)")
                 last_err = None
                 break
             except Exception as err:  # noqa: BLE001
                 last_err = err
         if last_err is not None:
-            raise RuntimeError(f"Failed to fetch {rel_path}: {last_err}") from last_err
+            raise RuntimeError(f"Failed to fetch {eid} ({rel_path}): {last_err}") from last_err
 
 
-def export_fraser_fixture() -> None:
-    """Export compact (< 30 KB) FRASER 2.0 TIMMDC1/MCOLN1 count fixture with provenance."""
-    junc_gz = RAW_DIR / "fraser" / "raw_junction_counts.tsv.gz"
-    site_gz = RAW_DIR / "fraser" / "raw_site_counts.tsv.gz"
+def export_fraser_fixture(raw_dir: Path) -> None:
+    """Export compact (< 100 KB) FRASER 2.0 TIMMDC1/MCOLN1 count fixture with provenance."""
+    junc_gz = raw_dir / "fraser" / "raw_junction_counts.tsv.gz"
+    site_gz = raw_dir / "fraser" / "raw_site_counts.tsv.gz"
+    if not junc_gz.exists() or not site_gz.exists():
+        return
     junctions = []
     with gzip.open(junc_gz, "rt", encoding="utf-8") as f:
         hdr = f.readline().strip().split("\t")
@@ -128,6 +185,46 @@ def export_fraser_fixture() -> None:
     print(f"[FIXTURE] {out.relative_to(ROOT)} ({out.stat().st_size} B)")
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify existing files against data_manifest.toml without downloading",
+    )
+    parser.add_argument(
+        "--tier",
+        default="default",
+        choices=["default", "h9_large", "all"],
+        help="Dataset tier to verify or fetch (default: default)",
+    )
+    parser.add_argument(
+        "--id",
+        dest="only_id",
+        default=None,
+        help="Verify or fetch a single manifest entry by id",
+    )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=RAW_DIR,
+        help="Override path to data/raw directory",
+    )
+    args = parser.parse_args()
+    try:
+        verify_or_fetch(
+            raw_dir=args.raw_dir,
+            tier=args.tier,
+            only_id=args.only_id,
+            verify_only=args.verify,
+        )
+        if not args.verify and args.only_id is None and args.tier in ("default", "all"):
+            export_fraser_fixture(args.raw_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    fetch_manifest_files()
-    export_fraser_fixture()
+    sys.exit(main())

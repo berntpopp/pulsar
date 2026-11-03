@@ -1,0 +1,127 @@
+# Pre-registered Omnibenchmark-style benchmark plan for PULSAR (Issues #18, #21, #32, #33, #36).
+# Frozen at tag `prereg-v1`. Datasets are referenced exclusively by `data_manifest.toml` ID.
+schema_version: "1.0"
+preregistration_tag: "prereg-v1"
+master_seed: 42
+
+simulator:
+  repo: "../pulsar-sim"
+  version: "v0.1.0"
+  config: "workflow/sim_chr22.toml"
+
+execution:
+  repeats: 3
+  thread_sweep: [16, 32]
+  cache_states: ["cold", "warm"]
+  slurm_node_constraint: "cpu"
+  exclusive: true
+
+containers:
+  star:
+    version: "2.7.11b"
+    uri: "docker://quay.io/biocontainers/star@sha256:447886673c383effdab947ef6a1d8b183890668c529c187b83ddac9e2cfc0610"
+    digest: "sha256:447886673c383effdab947ef6a1d8b183890668c529c187b83ddac9e2cfc0610"
+  hisat2:
+    version: "2.2.1"
+    uri: "docker://quay.io/biocontainers/hisat2@sha256:718704d6194e9a17f32505d05a630c0df7b193ab24e5a827712d11355ac4f179"
+    digest: "sha256:718704d6194e9a17f32505d05a630c0df7b193ab24e5a827712d11355ac4f179"
+  minimap2:
+    version: "2.28"
+    uri: "docker://quay.io/biocontainers/minimap2@sha256:8310d4996f929c1dbde6d2b17b755d211d6e4493ce6cc3d514842cf8df27af80"
+    digest: "sha256:8310d4996f929c1dbde6d2b17b755d211d6e4493ce6cc3d514842cf8df27af80"
+  samtools:
+    version: "1.21"
+    uri: "docker://quay.io/biocontainers/samtools@sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1"
+    digest: "sha256:d1585753f42f3b89a3c64bcb4bf8f5553befd15c1b388d954a8b995e21ecf9a1"
+  bcftools:
+    version: "1.21"
+    uri: "docker://quay.io/biocontainers/bcftools@sha256:e32f39e2c692c4a6ec8ba4a48b1f9b5b6c01616aba46affdaca0b943014e794e"
+    digest: "sha256:e32f39e2c692c4a6ec8ba4a48b1f9b5b6c01616aba46affdaca0b943014e794e"
+  whatshap:
+    version: "2.8"
+    uri: "docker://quay.io/biocontainers/whatshap@sha256:d63cdf64c29f99016ace7f8a4ace72d7a1dbbec262831e65d1a97d6a57960a30"
+    digest: "sha256:d63cdf64c29f99016ace7f8a4ace72d7a1dbbec262831e65d1a97d6a57960a30"
+  happy:
+    version: "0.3.15"
+    uri: "docker://quay.io/biocontainers/hap.py@sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0"
+    digest: "sha256:d63b963a6cb01b4830393b22369e7b91d298e4156dde353739e74e4cfa4f96d0"
+
+suites:
+  B1_short_read_truth:
+    description: "Short-read ground-truth accuracy & throughput on pulsar-sim v0.1.0 chr22 diploid RNA-seq (#13, #22-#24)"
+    reference_fa_id: "ensembl_grch38_chr22_fa"
+    gtf_id: "nanoseq_chr22_gtf"
+    methods: ["pulsar_sr", "star_2pass", "hisat2"]
+    metrics:
+      - "base_f1_pct"
+      - "read_exact_cigar_pct"
+      - "read_tol5bp_pct"
+      - "junction_exact_0bp_f1_pct"
+      - "mapq_calibration_ece"
+      - "wall_s"
+      - "max_rss_mb"
+
+  B2_long_read_truth_and_sgnex:
+    description: "Long-read ground-truth accuracy (pulsar-sim v0.1.0 + SG-NEx K562/MCF7 ONT cDNA/dRNA) (#13, #16, #25-#27, #36)"
+    reference_fa_id: "ensembl_grch38_chr22_fa"
+    gtf_id: "nanoseq_chr22_gtf"
+    datasets:
+      - "nanoseq_mcf7_drna_fq"
+      - "nanoseq_mcf7_cdna_fq"
+      - "nanoseq_k562_drna_fq"
+      - "nanoseq_k562_cdna_fq"
+      - "pacbio_alz_isoseq_ccs_fq"
+    methods: ["pulsar_ont_drna", "pulsar_ont_cdna", "pulsar_hifi", "minimap2_splice", "minimap2_splice_hq"]
+    metrics:
+      - "base_f1_pct"
+      - "exon_boundary_exact_0bp_f1_pct"
+      - "junction_exact_0bp_f1_pct"
+      - "microexon_f1_pct"
+      - "nagnag_f1_pct"
+      - "exact_tile_skip_pct"
+      - "wall_s"
+      - "max_rss_mb"
+
+  B3_whole_genome_h6_and_hg002_drna:
+    description: "Whole-genome GRCh38 + GENCODE v46 head-to-head and HG002 ONT dRNA concordance audit (#8, #9)"
+    reference_fa_id: "grch38_primary_fa"
+    gtf_id: "gencode_v46_gtf_gz"
+    vcf_id: "giab_hg002_v421_phased_vcf"
+    short_read_pairs:
+      - ["hg002_gm24385_illumina_pe_r1", "hg002_gm24385_illumina_pe_r2"]
+    long_read_samples:
+      - "hg002_gm24385_ont_drna"
+      - "hg002_gm26105_ont_drna"
+      - "hg002_gm27730_ont_drna"
+    methods: ["pulsar", "star", "hisat2", "minimap2"]
+
+  B4_variants_phasing_ase_asj:
+    description: "Variant calling (hap.py/vcfeval), haplotype phasing (whatshap compare), RNA editing filter, and ASE/ASJ evaluation (#6, #28-#30, #32)"
+    reference_fa_id: "grch38_primary_fa"
+    gtf_id: "gencode_v46_gtf_gz"
+    truth_vcf_id: "giab_hg002_v421_phased_vcf"
+    callable_dp_thresholds: [4, 10]
+    scorers: ["happy_vcfeval", "whatshap_compare"]
+
+  B5_downstream_interop:
+    description: "Downstream interoperability: WhatsHap, bcftools, and feature/junction quantification on PULSAR BAM vs minimap2/STAR BAM (#33)"
+    pipelines:
+      - "pulsar_bam -> whatshap_phase"
+      - "minimap2_bam -> whatshap_phase"
+      - "pulsar_bam -> bcftools_call"
+      - "star_bam -> bcftools_call"
+
+  B6_splicing_outliers_cohort:
+    description: "Cohort splicing outlier screen (leave-one-out exact beta-binomial intron-Jaccard) vs FRASER 2.0 on Geuvadis & Kremer TIMMDC1/MCOLN1 (#10)"
+    fixture_counts: "fixtures/fraser_timmdc1_mcoln1_counts.json"
+    geuvadis_samples:
+      - ["geuv_hg00096_err188040_r1", "geuv_hg00096_err188040_r2"]
+      - ["geuv_hg00101_err188307_r1", "geuv_hg00101_err188307_r2"]
+      - ["geuv_hg00103_err188136_r1", "geuv_hg00103_err188136_r2"]
+      - ["geuv_hg00105_err188368_r1", "geuv_hg00105_err188368_r2"]
+      - ["geuv_hg00110_err188082_r1", "geuv_hg00110_err188082_r2"]
+      - ["geuv_hg00236_err188036_r1", "geuv_hg00236_err188036_r2"]
+      - ["geuv_hg00239_err188112_r1", "geuv_hg00239_err188112_r2"]
+      - ["geuv_hg00255_err188111_r1", "geuv_hg00255_err188111_r2"]
+      - ["geuv_hg00285_err188083_r1", "geuv_hg00285_err188083_r2"]
+      - ["geuv_hg00382_err188115_r1", "geuv_hg00382_err188115_r2"]

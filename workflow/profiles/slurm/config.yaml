@@ -1,0 +1,16 @@
+# Snakemake BIH SLURM cluster profile (Issues #9, #18)
+executor: slurm
+jobs: 16
+sdm:
+  - apptainer
+apptainer-args: "--cleanenv -B $DATA_ROOT"
+default-resources:
+  slurm_partition: "medium"
+  runtime: 240
+  mem_mb: 64000
+  cpus_per_task: 16
+  slurm_extra: "'--exclusive'"
+rerun-incomplete: true
+printshellcmds: true
+latency-wait: 30
+benchmark-extended: true
