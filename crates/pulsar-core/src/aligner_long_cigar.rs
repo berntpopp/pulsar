@@ -7,7 +7,7 @@ use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_chain::{canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
-use crate::splicing::{AlignedSpan, SpliceStrand};
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 /// Standard BAM CIGAR op code `0` (`M`: alignment match / sequence match or mismatch).
 pub const CIGAR_OP_M: u32 = 0;
@@ -54,19 +54,8 @@ pub fn cigar_to_string(cigar: &[u32]) -> String {
     }
     let mut out = String::with_capacity(cigar.len() * 4);
     for &w in cigar {
-        let len = w >> 4;
-        let op = match w & 0xF {
-            CIGAR_OP_M => 'M',
-            CIGAR_OP_I => 'I',
-            CIGAR_OP_D => 'D',
-            CIGAR_OP_N => 'N',
-            CIGAR_OP_S => 'S',
-            5 => 'H',
-            7 => '=',
-            8 => 'X',
-            _ => '?',
-        };
-        let _ = write!(out, "{len}{op}");
+        let op = b"MIDNSH?=X?"[(w as usize & 0xF).min(9)] as char;
+        let _ = write!(out, "{}{op}", w >> 4);
     }
     out
 }
@@ -106,27 +95,16 @@ pub(crate) fn refine_denovo_intron_split(
     let d_cands = collect_motif_sites(&chr.ref_seq, diag_l + r_mid, half_w, true);
     let a_cands = collect_motif_sites(&chr.ref_seq, diag_r + r_mid, half_w, false);
 
-    let mut best = (
-        i32::MIN,
-        g1,
-        g2.max(g1 + MIN_INTRON_BP),
-        SpliceStrand::Unknown,
-    );
+    let mut best = (i32::MIN, g1, g2.max(g1 + 50), SpliceStrand::Unknown);
     let r_base = (r1.min(r2).saturating_sub(10) as usize).min(seq.len());
     let r_stop = ((r1.max(r2) + 10) as usize).min(seq.len());
     for &(d, d_bon) in &d_cands {
-        let r_l = usize::try_from((i64::from(d) - diag_l).max(0))
+        let du = d as usize;
+        let r_l = usize::try_from(i64::from(d) - diag_l)
             .unwrap_or(0)
             .min(seq.len());
-        let kl = r_l
-            .saturating_sub(r_base)
-            .clamp(8, 64)
-            .min(r_l)
-            .min(d as usize);
-        let m_l = count_exact(
-            &seq[r_l - kl..r_l],
-            &chr.ref_seq[d as usize - kl..d as usize],
-        );
+        let kl = r_l.saturating_sub(r_base).clamp(8, 64).min(r_l.min(du));
+        let m_l = count_exact(&seq[r_l - kl..r_l], &chr.ref_seq[du - kl..du]);
         let sc_l = i32::try_from(m_l * 4).unwrap_or(0) - i32::try_from(kl * 2).unwrap_or(0) + d_bon;
         for &(a, a_bon) in &a_cands {
             if let Some((sc, st)) =
@@ -149,7 +127,8 @@ fn score_denovo_acceptor_cand(
     if a < d + MIN_INTRON_BP {
         return None;
     }
-    let r_r = usize::try_from((i64::from(a) - diag_r).max(0))
+    let au = a as usize;
+    let r_r = usize::try_from(i64::from(a) - diag_r)
         .unwrap_or(0)
         .min(seq.len());
     let indel_err = r_l.abs_diff(r_r);
@@ -159,17 +138,124 @@ fn score_denovo_acceptor_cand(
     let kr = r_stop
         .saturating_sub(r_r)
         .clamp(8, 64)
-        .min(seq.len() - r_r)
-        .min(chr.ref_seq.len() - a as usize);
-    let m_r = count_exact(
-        &seq[r_r..r_r + kr],
-        &chr.ref_seq[a as usize..a as usize + kr],
-    );
+        .min((seq.len() - r_r).min(chr.ref_seq.len() - au));
+    let m_r = count_exact(&seq[r_r..r_r + kr], &chr.ref_seq[au..au + kr]);
     let sc_r = i32::try_from(m_r * 4).unwrap_or(0) - i32::try_from(kr * 2).unwrap_or(0) + a_bon;
-    let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, a as usize);
+    let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, au);
     let pwm_bon = i32::from(quantize_splice_pwm_i8(&chr.ref_seq, d, a, st)).max(0);
-    let sc = sc_l + sc_r + pair_bon + pwm_bon - i32::try_from(indel_err * 2).unwrap_or(0);
-    Some((sc, st))
+    Some((
+        sc_l + sc_r + pair_bon + pwm_bon - i32::try_from(indel_err * 2).unwrap_or(0),
+        st,
+    ))
+}
+
+pub(crate) fn rescue_terminal_splices(chr: &IndexedChrom, seq: &[u8], aln: &mut LongReadAlignment) {
+    if aln.spans.is_empty() || seq.len() < 24 {
+        return;
+    }
+    let (r_0, r_end) = poly_tail_bounds(seq, aln.is_rc);
+    for _ in 0..2 {
+        rescue_5p_terminal(chr, seq, r_0, aln);
+        rescue_3p_terminal(chr, seq, r_end, aln);
+    }
+}
+
+fn poly_tail_bounds(seq: &[u8], is_rc: bool) -> (usize, usize) {
+    let n = seq.len();
+    let lt = seq.iter().take_while(|&&b| (b | 0x20) == b't').count();
+    let ta = seq
+        .iter()
+        .rev()
+        .take_while(|&&b| (b | 0x20) == b'a')
+        .count();
+    let r0 = usize::from(is_rc && lt >= 6 && lt + 16 <= n) * lt;
+    let re = n - usize::from(!is_rc && ta >= 6 && ta + 16 <= n) * ta;
+    if r0 < re { (r0, re) } else { (0, n) }
+}
+
+fn rescue_5p_terminal(chr: &IndexedChrom, seq: &[u8], r_0: usize, aln: &mut LongReadAlignment) {
+    let (g0, g_end0) = (aln.spans[0].start, aln.spans[0].end);
+    let idx = chr
+        .annotated_acceptors
+        .partition_point(|&(a, _, _)| a < g0.saturating_sub(160));
+    for &(a, d, st) in &chr.annotated_acceptors[idx..] {
+        if a + 12 > g_end0 {
+            break;
+        }
+        let au = a as usize;
+        if aln.junctions.first().is_some_and(|j| j.acceptor_pos == a) || au + 12 > chr.ref_seq.len()
+        {
+            continue;
+        }
+        let r_exp =
+            usize::try_from(i64::from(aln.q_start) + i64::from(a) - i64::from(g0)).unwrap_or(0);
+        let hi_r = (r_exp + 20).min(seq.len().saturating_sub(12));
+        for r_j in r_exp.saturating_sub(20).max(r_0 + 4)..=hi_r {
+            let (over, chk) = (r_j - r_0, (r_j - r_0).min(20));
+            if (d as usize) >= over
+                && count_exact(&seq[r_j..r_j + 12], &chr.ref_seq[au..au + 12]) >= 9
+                && shifted_match(&seq[r_j - chk..r_j], &chr.ref_seq, (d as usize) - chk)
+            {
+                let ov16 = u16::try_from(over).unwrap_or(12);
+                let g_new = d - u32::from(ov16);
+                aln.spans[0].start = a;
+                aln.spans.insert(0, AlignedSpan::new(g_new, d, ov16));
+                aln.junctions.insert(
+                    0,
+                    CandidateJunction::new(d, a, ov16, aln.spans[1].matched_bases, st),
+                );
+                aln.q_start = u32::try_from(r_0).unwrap_or(0);
+                (aln.start, aln.chain_score) = (g_new, aln.chain_score + 12);
+                return;
+            }
+        }
+    }
+}
+
+fn rescue_3p_terminal(chr: &IndexedChrom, seq: &[u8], r_end: usize, aln: &mut LongReadAlignment) {
+    let (g_start_last, g_last) = aln.spans.last().map_or((0, 0), |s| (s.start, s.end));
+    let idx = chr
+        .annotated_donors
+        .partition_point(|&(d, _, _)| d < g_start_last + 12);
+    for &(d, a, st) in &chr.annotated_donors[idx..] {
+        if d > g_last + 160 {
+            break;
+        }
+        let du = d as usize;
+        if aln.junctions.last().is_some_and(|j| j.donor_pos == d) || du < 12 {
+            continue;
+        }
+        let r_exp =
+            usize::try_from(i64::from(aln.q_end) + i64::from(d) - i64::from(g_last)).unwrap_or(0);
+        let hi_r = (r_exp + 20).min(r_end.saturating_sub(4));
+        for r_j in r_exp.saturating_sub(20).max(12)..=hi_r {
+            let (over, chk) = (r_end - r_j, (r_end - r_j).min(20));
+            if (a as usize) + over <= chr.ref_seq.len()
+                && count_exact(&seq[r_j - 12..r_j], &chr.ref_seq[du - 12..du]) >= 9
+                && shifted_match(&seq[r_j..r_j + chk], &chr.ref_seq, a as usize)
+            {
+                let ov16 = u16::try_from(over).unwrap_or(12);
+                let g_new = a + u32::from(ov16);
+                if let Some(last) = aln.spans.last_mut() {
+                    last.end = d;
+                }
+                let l_anchor = aln.spans.last().map_or(25, |s| s.matched_bases);
+                aln.spans.push(AlignedSpan::new(a, g_new, ov16));
+                aln.junctions
+                    .push(CandidateJunction::new(d, a, l_anchor, ov16, st));
+                aln.q_end = u32::try_from(r_end).unwrap_or(aln.q_end);
+                (aln.end, aln.chain_score) = (g_new, aln.chain_score + 12);
+                return;
+            }
+        }
+    }
+}
+
+fn shifted_match(seg: &[u8], ref_seq: &[u8], base_g: usize) -> bool {
+    (-3isize..=3)
+        .filter_map(|sh| base_g.checked_add_signed(sh))
+        .filter(|&gs| gs + seg.len() <= ref_seq.len())
+        .any(|gs| count_exact(seg, &ref_seq[gs..gs + seg.len()]) * 3 > seg.len() * 2)
 }
 
 /// Populate `q_start`, `q_end`, `cigar`, `nm`, and `dp_score` on `aln` against `ref_seq` and `oriented_seq`.
@@ -183,391 +269,315 @@ pub fn populate_long_alignment_cigar(
         aln.cigar.clear();
         return;
     }
-    let bounds = resolve_exon_query_bounds(ref_seq, oriented_seq, &aln.spans, aln.q_start as usize);
-    let q_start = bounds.first().map_or(0, |b| b.0);
-    let q_end = bounds
-        .last()
-        .map_or(oriented_seq.len(), |b| b.1)
-        .max(q_start);
-    let (mut cigar, mut nm, mut dp_score) =
-        (Vec::with_capacity(aln.spans.len() * 3 + 2), 0u32, 0i32);
-    push_cigar_op(&mut cigar, u32::try_from(q_start).unwrap_or(0), CIGAR_OP_S);
-    for (k, &(r_a, r_b)) in bounds.iter().enumerate() {
-        let (sp_start, sp_end) = (aln.spans[k].start, aln.spans[k].end);
-        let g_a = (sp_start as usize).min(ref_seq.len());
-        let g_b = (sp_end as usize).min(ref_seq.len()).max(g_a);
-        let q_slice = &oriented_seq[r_a.min(oriented_seq.len())..r_b.min(oriented_seq.len())];
-        let t_slice = &ref_seq[g_a..g_b];
-        let nm_before = nm;
-        align_exon_block(q_slice, t_slice, &mut cigar, &mut nm, &mut dp_score);
-        let exon_edits = nm.saturating_sub(nm_before);
-        let exon_len = sp_end.saturating_sub(sp_start);
-        aln.spans[k].matched_bases =
-            u16::try_from(exon_len.saturating_sub(exon_edits)).unwrap_or(u16::MAX);
-
-        if let Some(next_sp) = aln.spans.get(k + 1) {
-            let intron_len = next_sp.start.saturating_sub(sp_end);
-            push_cigar_op(&mut cigar, intron_len, CIGAR_OP_N);
-        }
-    }
-    if q_end < oriented_seq.len()
-        && let Ok(tail_s) = u32::try_from(oriented_seq.len() - q_end)
-    {
-        push_cigar_op(&mut cigar, tail_s, CIGAR_OP_S);
-    }
+    let (mut q_start, mut q_end) = poly_tail_bounds(oriented_seq, aln.is_rc);
+    let t_init = build_spliced_ref_seq(ref_seq, &aln.spans);
+    refine_5p_terminal_bound(ref_seq, &oriented_seq[..q_end], &t_init, &mut q_start, aln);
+    refine_3p_terminal_bound(ref_seq, oriented_seq, &t_init, (q_start, &mut q_end), aln);
+    q_end = q_end.max(q_start);
+    let t_concat = build_spliced_ref_seq(ref_seq, &aln.spans);
+    let q_core = &oriented_seq[q_start..q_end];
+    let mut dp_score = 0i32;
+    let ops = banded_spliced_nw(q_core, &t_concat, &mut dp_score);
     aln.q_start = u32::try_from(q_start).unwrap_or(0);
     aln.q_end = u32::try_from(q_end).unwrap_or(0);
-    aln.cigar = cigar;
-    aln.nm = nm;
+    let tail_clip = u32::try_from(oriented_seq.len().saturating_sub(q_end)).unwrap_or(0);
+    project_spliced_ops_to_cigar(ref_seq, q_core, &ops, (aln.q_start, tail_clip), aln);
     aln.dp_score = dp_score;
 }
 
-fn resolve_exon_query_bounds(
-    ref_seq: &[u8],
-    seq: &[u8],
-    spans: &[AlignedSpan],
-    q_start_hint: usize,
-) -> Vec<(usize, usize)> {
-    let mut bounds = Vec::with_capacity(spans.len());
-    let mut cur_q = locate_first_exon_q_start(ref_seq, seq, &spans[0], q_start_hint);
-    for i in 0..spans.len().saturating_sub(1) {
-        let (span_a, span_b) = (&spans[i], &spans[i + 1]);
-        let len_a = (span_a.end.saturating_sub(span_a.start)) as usize;
-        let q_est = cur_q.saturating_add(len_a);
-        let q_split = locate_junction_q_split(ref_seq, seq, (span_a, span_b), (cur_q, q_est));
-        bounds.push((cur_q, q_split));
-        cur_q = q_split;
+fn build_spliced_ref_seq(ref_seq: &[u8], spans: &[AlignedSpan]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(spans.iter().map(|s| (s.end - s.start) as usize).sum());
+    for sp in spans {
+        out.extend_from_slice(
+            &ref_seq[(sp.start as usize).min(ref_seq.len())..(sp.end as usize).min(ref_seq.len())],
+        );
     }
-    if let Some(last) = spans.last() {
-        let len_last = (last.end.saturating_sub(last.start)) as usize;
-        let q_end_est = cur_q.saturating_add(len_last);
-        let q_end = locate_last_exon_q_end(ref_seq, seq, last, (cur_q, q_end_est));
-        bounds.push((cur_q, q_end));
-    }
-    bounds
+    out
 }
 
-fn locate_first_exon_q_start(
+fn refine_5p_terminal_bound(
     ref_seq: &[u8],
     seq: &[u8],
-    first_span: &AlignedSpan,
+    t_concat: &[u8],
+    q_start: &mut usize,
+    aln: &mut LongReadAlignment,
+) {
+    let q_h = aln.q_start as usize;
+    let Some((qa0, ta0)) = find_edge_anchor(seq, (*q_start, seq.len()), t_concat, q_h, false)
+    else {
+        return;
+    };
+    let sp0_start = (aln.spans[0].start as usize).min(ref_seq.len());
+    let g_pad_start = sp0_start.saturating_sub(qa0.saturating_sub(*q_start) + 36);
+    let mut t_left = ref_seq[g_pad_start..sp0_start].to_vec();
+    t_left.extend_from_slice(&t_concat[..ta0]);
+    let (r_left, c_left) = free_end_extension_len(&seq[*q_start..qa0], &t_left, true);
+    *q_start = qa0.saturating_sub(r_left);
+    let mut g0 = g_pad_start + t_left.len().saturating_sub(c_left);
+    while aln.is_rc && *q_start > 24 && g0 > 0 && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T') {
+        (*q_start, g0) = (*q_start - 1, g0 - 1);
+    }
+    if let Ok(g0_u32) = u32::try_from(g0)
+        && g0_u32 < aln.spans[0].end
+    {
+        (aln.spans[0].start, aln.start) = (g0_u32, g0_u32);
+    }
+}
+
+fn refine_3p_terminal_bound(
+    ref_seq: &[u8],
+    seq: &[u8],
+    t_concat: &[u8],
+    (q_start, q_end): (usize, &mut usize),
+    aln: &mut LongReadAlignment,
+) {
+    let q_h = aln.q_end as usize;
+    let Some((q_anchor_r, t_anchor_r)) =
+        find_edge_anchor(seq, (q_start, *q_end), t_concat, q_h, true)
+    else {
+        return;
+    };
+    let last_idx = aln.spans.len() - 1;
+    let sp_last_end = (aln.spans[last_idx].end as usize).min(ref_seq.len());
+    let pad_right =
+        (q_end.saturating_sub(q_anchor_r) + 36).min(ref_seq.len().saturating_sub(sp_last_end));
+    let rem_t = t_concat.len().saturating_sub(t_anchor_r);
+    let mut t_right = t_concat[t_anchor_r..].to_vec();
+    t_right.extend_from_slice(&ref_seq[sp_last_end..sp_last_end + pad_right]);
+    let (r_right, c_right) = free_end_extension_len(&seq[q_anchor_r..*q_end], &t_right, false);
+    *q_end = q_anchor_r + r_right;
+    let mut g_end = (sp_last_end + c_right).saturating_sub(rem_t);
+    while !aln.is_rc
+        && seq.len().saturating_sub(*q_end) > 24
+        && g_end < ref_seq.len()
+        && ref_seq[g_end].eq_ignore_ascii_case(&b'A')
+    {
+        (*q_end, g_end) = (*q_end + 1, g_end + 1);
+    }
+    if let Ok(ge_u32) = u32::try_from(g_end)
+        && ge_u32 > aln.spans[last_idx].start
+    {
+        (aln.spans[last_idx].end, aln.end) = (ge_u32, ge_u32);
+    }
+}
+
+fn find_edge_anchor(
+    seq: &[u8],
+    (q_min, q_max): (usize, usize),
+    t_concat: &[u8],
     q_hint: usize,
-) -> usize {
-    if let Some(q) = find_exon_b_q_offset(ref_seq, seq, first_span, q_hint.saturating_sub(24)) {
-        return q;
-    }
-    let g0 = first_span.start as usize;
-    let w = 16usize
-        .min((first_span.end.saturating_sub(first_span.start)) as usize)
-        .min(ref_seq.len().saturating_sub(g0))
-        .min(seq.len());
-    if w < 6 {
-        return q_hint.min(seq.len());
-    }
-    let probe = &ref_seq[g0..g0 + w];
-    let q_clamped = q_hint.min(seq.len().saturating_sub(w));
-    let lo = q_clamped.saturating_sub(64);
-    let hi = (seq.len() - w).min(if q_clamped > 0 { q_clamped + 64 } else { 320 });
-    (lo..=hi)
-        .map(|q| (q, count_exact(&seq[q..q + w], probe)))
-        .filter(|&(_, m)| m * 4 >= w * 3)
-        .max_by_key(|&(q, m)| (m * 8).saturating_sub(q.abs_diff(q_clamped) >> 2))
-        .map_or(q_clamped, |(q, _)| q)
-}
-
-fn locate_junction_q_split(
-    ref_seq: &[u8],
-    seq: &[u8],
-    (span_a, span_b): (&AlignedSpan, &AlignedSpan),
-    (r_a, q_est): (usize, usize),
-) -> usize {
-    let (d, a) = (span_a.end as usize, span_b.start as usize);
-    let lo = q_est.saturating_sub(24).max(r_a + 1).min(seq.len());
-    let hi = (q_est + 24).min(seq.len().saturating_sub(1)).max(lo);
-    let mut best = (i32::MIN, q_est.clamp(lo, hi));
-    for q in lo..=hi {
-        let wl = 16usize
-            .min(q.saturating_sub(r_a))
-            .min(d.saturating_sub(span_a.start as usize))
-            .min(d);
-        let wr = 16usize
-            .min(seq.len().saturating_sub(q))
-            .min((span_b.end.saturating_sub(span_b.start)) as usize)
-            .min(ref_seq.len().saturating_sub(a));
-        let ml = if wl > 0 && d <= ref_seq.len() {
-            count_exact(&seq[q - wl..q], &ref_seq[d - wl..d])
-        } else {
-            0
-        };
-        let mr = if wr > 0 && a + wr <= ref_seq.len() {
-            count_exact(&seq[q..q + wr], &ref_seq[a..a + wr])
-        } else {
-            0
-        };
-        let sc = i32::try_from((ml + mr) * 4).unwrap_or(0)
-            - i32::try_from(q.abs_diff(q_est) >> 1).unwrap_or(0);
-        if sc > best.0 {
-            best = (sc, q);
-        }
-    }
-    best.1
-}
-
-fn locate_last_exon_q_end(
-    ref_seq: &[u8],
-    seq: &[u8],
-    last_span: &AlignedSpan,
-    (r_a, q_end_est): (usize, usize),
-) -> usize {
-    let g_end = (last_span.end as usize).min(ref_seq.len());
-    let lo = q_end_est.saturating_sub(24).max(r_a + 1).min(seq.len());
-    let hi = (q_end_est + 24).min(seq.len()).max(lo);
-    let mut best = (i32::MIN, q_end_est.clamp(lo, hi));
-    for q in lo..=hi {
-        let w = 16usize
-            .min(q.saturating_sub(r_a))
-            .min(g_end.saturating_sub(last_span.start as usize));
-        if w == 0 {
+    rev: bool,
+) -> Option<(usize, usize)> {
+    let n = t_concat.len();
+    for k in [12usize, 9usize] {
+        if n < k || q_max.saturating_sub(q_min) < k {
             continue;
         }
-        let m = count_exact(&seq[q - w..q], &ref_seq[g_end - w..g_end]);
-        let sc = i32::try_from(m * 4).unwrap_or(0)
-            - i32::try_from(q.abs_diff(q_end_est) >> 1).unwrap_or(0);
-        if sc > best.0 {
-            best = (sc, q);
-        }
-    }
-    best.1
-}
-
-fn align_exon_block(
-    q_slice: &[u8],
-    t_slice: &[u8],
-    cigar: &mut Vec<u32>,
-    nm: &mut u32,
-    dp_score: &mut i32,
-) {
-    let (m, n) = (q_slice.len(), t_slice.len());
-    if m == 0 && n == 0 {
-        return;
-    }
-    if m == n && !has_mismatch_cluster(q_slice, t_slice) {
-        let mm = m.saturating_sub(count_exact(q_slice, t_slice));
-        push_cigar_op(cigar, u32::try_from(m).unwrap_or(0), CIGAR_OP_M);
-        *nm += u32::try_from(mm).unwrap_or(0);
-        *dp_score += i32::try_from((m - mm) * 2).unwrap_or(0) - i32::try_from(mm * 4).unwrap_or(0);
-        return;
-    }
-    let (pref, suff, pref_mm, suff_mm) = trim_diagonal_ends(q_slice, t_slice);
-    if pref > 0 {
-        push_cigar_op(cigar, u32::try_from(pref).unwrap_or(0), CIGAR_OP_M);
-        *nm += pref_mm;
-        let pm = pref.saturating_sub(pref_mm as usize);
-        *dp_score += i32::try_from(pm * 2).unwrap_or(0) - i32::try_from(pref_mm * 4).unwrap_or(0);
-    }
-    let q_mid = &q_slice[pref..m.saturating_sub(suff)];
-    let t_mid = &t_slice[pref..n.saturating_sub(suff)];
-    if (q_mid.len() > 64 || t_mid.len() > 64)
-        && let Some((qm_pos, tm_pos)) = find_mid_exact_tile(q_mid, t_mid)
-    {
-        align_exon_block(&q_mid[..qm_pos], &t_mid[..tm_pos], cigar, nm, dp_score);
-        push_cigar_op(cigar, 10, CIGAR_OP_M);
-        *dp_score += 20;
-        align_exon_block(
-            &q_mid[qm_pos + 10..],
-            &t_mid[tm_pos + 10..],
-            cigar,
-            nm,
-            dp_score,
-        );
-    } else if q_mid.len() > 160 || t_mid.len() > 160 {
-        let (qh, th) = (q_mid.len() >> 1, t_mid.len() >> 1);
-        align_exon_block(&q_mid[..qh], &t_mid[..th], cigar, nm, dp_score);
-        align_exon_block(&q_mid[qh..], &t_mid[th..], cigar, nm, dp_score);
-    } else {
-        banded_nw_traceback(q_mid, t_mid, cigar, nm, dp_score);
-    }
-    if suff > 0 {
-        push_cigar_op(cigar, u32::try_from(suff).unwrap_or(0), CIGAR_OP_M);
-        *nm += suff_mm;
-        let sm = suff.saturating_sub(suff_mm as usize);
-        *dp_score += i32::try_from(sm * 2).unwrap_or(0) - i32::try_from(suff_mm * 4).unwrap_or(0);
-    }
-}
-
-fn has_mismatch_cluster(q_slice: &[u8], t_slice: &[u8]) -> bool {
-    q_slice
-        .windows(8)
-        .zip(t_slice.windows(8))
-        .any(|(qw, tw)| count_exact(qw, tw) <= 3)
-}
-
-fn trim_diagonal_ends(q_slice: &[u8], t_slice: &[u8]) -> (usize, usize, u32, u32) {
-    let (m, n) = (q_slice.len(), t_slice.len());
-    let limit = m.min(n);
-    let mut pref = 0usize;
-    while pref < limit {
-        if q_slice[pref].eq_ignore_ascii_case(&t_slice[pref])
-            || (pref + 6 <= limit
-                && count_exact(&q_slice[pref + 1..pref + 6], &t_slice[pref + 1..pref + 6]) >= 5)
-        {
-            pref += 1;
-        } else {
-            break;
-        }
-    }
-    pref = pref.saturating_sub(2);
-    let mut suff = 0usize;
-    while pref + suff < limit {
-        let (qi, ti) = (m - 1 - suff, n - 1 - suff);
-        if q_slice[qi].eq_ignore_ascii_case(&t_slice[ti])
-            || (qi >= 5
-                && ti >= 5
-                && pref + suff + 6 <= limit
-                && count_exact(&q_slice[qi - 5..qi], &t_slice[ti - 5..ti]) >= 5)
-        {
-            suff += 1;
-        } else {
-            break;
-        }
-    }
-    suff = suff.saturating_sub(2);
-    let pref_mm =
-        u32::try_from(pref.saturating_sub(count_exact(&q_slice[..pref], &t_slice[..pref])))
-            .unwrap_or(0);
-    let suff_mm =
-        u32::try_from(suff.saturating_sub(count_exact(&q_slice[m - suff..], &t_slice[n - suff..])))
-            .unwrap_or(0);
-    (pref, suff, pref_mm, suff_mm)
-}
-
-fn find_mid_exact_tile(q_mid: &[u8], t_mid: &[u8]) -> Option<(usize, usize)> {
-    if q_mid.len() < 28 || t_mid.len() < 28 {
-        return None;
-    }
-    let q_center = q_mid.len() >> 1;
-    let max_off = (q_mid.len() >> 2).min(160);
-    let rad = q_mid.len().abs_diff(t_mid.len()).min(64) + 28;
-    for off in (0..=max_off).step_by(2) {
-        for q_pos in [q_center.saturating_sub(off), q_center + off] {
-            if q_pos < 6 || q_pos + 16 > q_mid.len() {
-                continue;
+        for off in (n - k).min(16)..=(n - k).min(260) {
+            let t_pos = if rev { n - k - off } else { off };
+            let q_c = if rev {
+                (if q_hint > 0 { q_hint.min(q_max) } else { q_max }).saturating_sub(k + off)
+            } else {
+                q_hint.max(q_min) + off
             }
-            let probe = &q_mid[q_pos..q_pos + 10];
-            let t_est = (q_pos * t_mid.len())
-                .checked_div(q_mid.len())
-                .unwrap_or(q_pos);
-            let lo = t_est.saturating_sub(rad).max(6);
-            let hi = (t_est + rad).min(t_mid.len().saturating_sub(16));
-            if let Some(t_pos) =
-                (lo..=hi).find(|&tp| t_mid[tp..tp + 10].eq_ignore_ascii_case(probe))
+            .clamp(q_min, q_max - k);
+            let (lo, hi) = (q_c.saturating_sub(48).max(q_min), (q_c + 48).min(q_max - k));
+            if let Some(q) = (lo..=hi)
+                .filter(|&q| seq[q..q + k].eq_ignore_ascii_case(&t_concat[t_pos..t_pos + k]))
+                .min_by_key(|&q| q.abs_diff(q_c))
             {
-                return Some((q_pos, t_pos));
+                return Some(if rev { (q + k, t_pos + k) } else { (q, t_pos) });
             }
         }
     }
     None
 }
 
-fn banded_nw_traceback(
-    qm: &[u8],
-    tm: &[u8],
-    cigar: &mut Vec<u32>,
-    nm: &mut u32,
-    dp_score: &mut i32,
-) {
+fn free_end_extension_len(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, usize) {
+    let (rows, cols) = (q_slice.len(), t_slice.len());
+    if rows == 0 || cols == 0 {
+        return (0, 0);
+    }
+    let (band, neg_inf) = (cols.saturating_sub(rows).max(28), i32::MIN >> 2);
+    let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
+    let mut was_ins = vec![false; cols + 1];
+    prev_dp[0] = 0;
+    for (c, slot) in prev_dp
+        .iter_mut()
+        .enumerate()
+        .take(cols.min(band) + 1)
+        .skip(1)
+    {
+        *slot = -4 - 2 * i32::try_from(c).unwrap_or(0);
+    }
+    let mut best = (0i32, 0usize, 0usize);
+    for r in 1..=rows {
+        let (c_lo, c_hi) = (r.saturating_sub(band), (r + band).min(cols));
+        curr_dp[c_lo..=c_hi].fill(neg_inf);
+        if c_lo == 0 {
+            curr_dp[0] = -4 - 2 * i32::try_from(r).unwrap_or(0);
+            was_ins[0] = true;
+        }
+        let qb = q_slice[if rev { rows - r } else { r - 1 }];
+        let mut was_del = false;
+        for c in c_lo.max(1)..=c_hi {
+            let tb = t_slice[if rev { cols - c } else { c - 1 }];
+            let sub = prev_dp[c - 1] + if qb.eq_ignore_ascii_case(&tb) { 2 } else { -4 };
+            let ins = prev_dp[c] - if was_ins[c] { 2 } else { 6 };
+            let del = curr_dp[c - 1] - if was_del { 2 } else { 6 };
+            (curr_dp[c], was_ins[c], was_del) = if ins >= del && ins >= sub {
+                (ins, true, false)
+            } else if sub >= del {
+                (sub, false, false)
+            } else {
+                (del, false, true)
+            };
+        }
+        if let Some(c_b) =
+            (c_lo..=c_hi).max_by_key(|&c| (curr_dp[c], -i32::try_from(c.abs_diff(r)).unwrap_or(0)))
+            && (curr_dp[c_b] >= best.0 || (r == rows && curr_dp[c_b] + 8 >= best.0))
+        {
+            best = (curr_dp[c_b].max(best.0), r, c_b);
+        }
+        std::mem::swap(&mut prev_dp, &mut curr_dp);
+    }
+    (best.1, best.2)
+}
+
+fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
     let (rows, cols) = (qm.len(), tm.len());
     if rows == 0 || cols == 0 {
-        if rows > 0 {
-            push_cigar_op(cigar, u32::try_from(rows).unwrap_or(0), CIGAR_OP_I);
-            *nm += u32::try_from(rows).unwrap_or(0);
-            *dp_score -= i32::try_from(rows * 3).unwrap_or(0);
-        }
-        if cols > 0 {
-            push_cigar_op(cigar, u32::try_from(cols).unwrap_or(0), CIGAR_OP_D);
-            *nm += u32::try_from(cols).unwrap_or(0);
-            *dp_score -= i32::try_from(cols * 3).unwrap_or(0);
-        }
-        return;
+        *dp_score -= 4 + 2 * i32::try_from(rows + cols).unwrap_or(0);
+        return vec![if rows > 0 { 1u8 } else { 2u8 }; rows + cols];
     }
-    let band = rows.abs_diff(cols) + 24;
-    let stride = cols + 1;
-    let mut dp = vec![i32::MIN >> 2; (rows + 1) * stride];
-    let mut tb = vec![0u8; (rows + 1) * stride];
-    dp[0] = 0;
+    let band = rows.abs_diff(cols) + 40;
+    let b_stride = 2 * band + 3;
+    let neg_inf = i32::MIN >> 2;
+    let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
+    let mut tb = vec![0u8; (rows + 1) * b_stride];
+    let mut c_los = vec![0usize; rows + 1];
+    prev_dp[0] = 0;
     for c in 1..=cols.min(band) {
-        dp[c] = -3 * i32::try_from(c).unwrap_or(0);
+        prev_dp[c] = -4 - 2 * i32::try_from(c).unwrap_or(0);
         tb[c] = 2;
     }
     for r in 1..=rows {
         #[expect(clippy::integer_division, reason = "band center interpolation")]
         let center = (r * cols) / rows;
-        let c_lo = center.saturating_sub(band);
-        let c_hi = (center + band).min(cols);
+        let (c_lo, c_hi) = (center.saturating_sub(band), (center + band).min(cols));
+        c_los[r] = c_lo;
+        curr_dp[c_lo..=c_hi].fill(neg_inf);
+        let row_off = r * b_stride;
         if c_lo == 0 {
-            dp[r * stride] = -3 * i32::try_from(r).unwrap_or(0);
-            tb[r * stride] = 1;
+            curr_dp[0] = -4 - 2 * i32::try_from(r).unwrap_or(0);
+            tb[row_off] = 1;
         }
+        let prev_lo = c_los[r - 1];
         for c in c_lo.max(1)..=c_hi {
-            let idx = r * stride + c;
-            let is_match = qm[r - 1].eq_ignore_ascii_case(&tm[c - 1]);
-            let sub = dp[(r - 1) * stride + (c - 1)] + if is_match { 2 } else { -4 };
-            let ins = dp[(r - 1) * stride + c] - if tb[(r - 1) * stride + c] == 1 { 1 } else { 4 };
-            let del = dp[r * stride + (c - 1)] - if tb[r * stride + (c - 1)] == 2 { 1 } else { 4 };
-            if ins >= del && (ins > sub || (ins == sub && tb[(r - 1) * stride + c] == 1)) {
-                (dp[idx], tb[idx]) = (ins, 1);
-            } else if del > sub || (del == sub && tb[r * stride + (c - 1)] == 2) {
-                (dp[idx], tb[idx]) = (del, 2);
+            let m_sc = if qm[r - 1].eq_ignore_ascii_case(&tm[c - 1]) {
+                2
             } else {
-                (dp[idx], tb[idx]) = (sub, 0);
-            }
+                -4
+            };
+            let sub = prev_dp[c - 1] + m_sc;
+            let was_ins =
+                c >= prev_lo && c - prev_lo < b_stride && tb[(r - 1) * b_stride + c - prev_lo] == 1;
+            let ins = prev_dp[c] - if was_ins { 2 } else { 6 };
+            let del = curr_dp[c - 1]
+                - if tb[row_off + c - 1 - c_lo] == 2 {
+                    2
+                } else {
+                    6
+                };
+            let prefer_ins = was_ins || r < 3 || !qm[r - 1].eq_ignore_ascii_case(&qm[r - 3]);
+            (curr_dp[c], tb[row_off + c - c_lo]) =
+                if ins >= del && (ins > sub || (ins == sub && prefer_ins)) {
+                    (ins, 1)
+                } else if sub >= del {
+                    (sub, 0)
+                } else {
+                    (del, 2)
+                };
         }
+        std::mem::swap(&mut prev_dp, &mut curr_dp);
     }
-    *dp_score += dp[rows * stride + cols];
-    emit_nw_ops(qm, tm, (&tb, stride), cigar, nm);
+    *dp_score += prev_dp[cols];
+    trace_spliced_nw_ops((rows, cols), (&tb, &c_los, b_stride))
 }
 
-fn emit_nw_ops(
-    qm: &[u8],
-    tm: &[u8],
-    (tb, stride): (&[u8], usize),
-    cigar: &mut Vec<u32>,
-    nm: &mut u32,
-) {
-    let (mut r, mut c) = (qm.len(), tm.len());
-    let mut rev_ops: Vec<u32> = Vec::with_capacity(r + c);
+fn trace_spliced_nw_ops(
+    (mut r, mut c): (usize, usize),
+    (tb, c_los, b_stride): (&[u8], &[usize], usize),
+) -> Vec<u8> {
+    let mut ops = Vec::with_capacity(r + c);
     while r > 0 || c > 0 {
         let dir = if r == 0 {
             2
-        } else if c == 0 {
+        } else if c == 0 || c < c_los[r] {
             1
+        } else if c - c_los[r] >= b_stride {
+            2
         } else {
-            tb[r * stride + c]
+            tb[r * b_stride + (c - c_los[r])]
         };
-        match dir {
-            0 => {
-                if !qm[r - 1].eq_ignore_ascii_case(&tm[c - 1]) {
-                    *nm += 1;
-                }
-                rev_ops.push(CIGAR_OP_M);
-                r -= 1;
-                c -= 1;
-            }
-            1 => {
-                *nm += 1;
-                rev_ops.push(CIGAR_OP_I);
-                r -= 1;
-            }
-            _ => {
-                *nm += 1;
-                rev_ops.push(CIGAR_OP_D);
-                c -= 1;
-            }
+        ops.push(dir);
+        (r, c) = match dir {
+            0 => (r - 1, c - 1),
+            1 => (r - 1, c),
+            _ => (r, c - 1),
+        };
+    }
+    ops.reverse();
+    ops
+}
+
+fn project_spliced_ops_to_cigar(
+    ref_seq: &[u8],
+    q_core: &[u8],
+    ops: &[u8],
+    (lead_clip, tail_clip): (u32, u32),
+    aln: &mut LongReadAlignment,
+) {
+    let mut cigar = Vec::with_capacity(aln.spans.len() * 4 + 4);
+    push_cigar_op(&mut cigar, lead_clip, CIGAR_OP_S);
+    let (mut nm, mut q_idx, mut k, mut t_in_exon, mut exon_edits) =
+        (0u32, 0usize, 0usize, 0u32, 0u32);
+    for &op in ops {
+        while op != 1
+            && k + 1 < aln.spans.len()
+            && t_in_exon >= aln.spans[k].end.saturating_sub(aln.spans[k].start)
+        {
+            let ex_len = aln.spans[k].end.saturating_sub(aln.spans[k].start);
+            aln.spans[k].matched_bases =
+                u16::try_from(ex_len.saturating_sub(exon_edits)).unwrap_or(u16::MAX);
+            let n_len = aln.spans[k + 1].start.saturating_sub(aln.spans[k].end);
+            push_cigar_op(&mut cigar, n_len, CIGAR_OP_N);
+            (k, t_in_exon, exon_edits) = (k + 1, 0, 0);
         }
+        let (cigar_op, dq, dt, is_ed) = match op {
+            0 => {
+                let g = (aln.spans[k].start + t_in_exon) as usize;
+                let mm = q_idx < q_core.len()
+                    && g < ref_seq.len()
+                    && !q_core[q_idx].eq_ignore_ascii_case(&ref_seq[g]);
+                (CIGAR_OP_M, 1usize, 1u32, mm)
+            }
+            1 => (CIGAR_OP_I, 1, 0, true),
+            _ => (CIGAR_OP_D, 0, 1, true),
+        };
+        push_cigar_op(&mut cigar, 1, cigar_op);
+        (q_idx, t_in_exon) = (q_idx + dq, t_in_exon + dt);
+        nm += u32::from(is_ed);
+        exon_edits += u32::from(is_ed);
     }
-    for &op in rev_ops.iter().rev() {
-        push_cigar_op(cigar, 1, op);
+    let last_len = aln.spans[k].end.saturating_sub(aln.spans[k].start);
+    aln.spans[k].matched_bases =
+        u16::try_from(last_len.saturating_sub(exon_edits)).unwrap_or(u16::MAX);
+    for (j, sp) in aln.junctions.iter_mut().zip(aln.spans.windows(2)) {
+        (j.left_anchor, j.right_anchor) = (sp[0].matched_bases, sp[1].matched_bases);
     }
+    push_cigar_op(&mut cigar, tail_clip, CIGAR_OP_S);
+    (aln.cigar, aln.nm) = (cigar, nm);
 }
 
 /// Format a single long-read alignment as a spec-compliant `GA4GH` `SAM` v1.6 record line.
@@ -586,26 +596,27 @@ pub fn format_long_sam_record(
     hi: u8,
 ) -> String {
     let oriented_seq = orient_seq(seq, aln.is_rc);
-    let seq_str = if oriented_seq.is_empty() {
-        "*"
-    } else {
-        std::str::from_utf8(&oriented_seq).unwrap_or("*")
-    };
+    let seq_str = std::str::from_utf8(&oriented_seq)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*");
     let qual_str = format_long_qual(qual, aln.is_rc, seq.len());
     if aln.spans.is_empty() {
         return format!("{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}");
     }
-    let mut flag: u16 = if aln.is_rc { 16 } else { 0 };
-    if aln.is_secondary {
-        flag |= 0x0100;
-    }
-    let pos = aln.start + 1;
-    let cigar_str = cigar_to_string(&aln.cigar);
-    let xs = infer_xs_strand_char(aln);
-    let tp = if aln.is_secondary { 'S' } else { 'P' };
-    let (nh_val, hi_val) = (nh.max(1), hi.max(1));
+    let flag: u16 = (if aln.is_rc { 16 } else { 0 }) | (if aln.is_secondary { 0x0100 } else { 0 });
+    let (pos, cig, xs) = (
+        aln.start + 1,
+        cigar_to_string(&aln.cigar),
+        infer_xs_strand_char(aln),
+    );
+    let (tp, nh_v, hi_v) = (
+        if aln.is_secondary { 'S' } else { 'P' },
+        nh.max(1),
+        hi.max(1),
+    );
     format!(
-        "{qname}\t{flag}\t{chrom_name}\t{pos}\t{}\t{cigar_str}\t*\t0\t0\t{seq_str}\t{qual_str}\tNM:i:{}\tAS:i:{}\tXS:A:{xs}\tNH:i:{nh_val}\tHI:i:{hi_val}\ttp:A:{tp}",
+        "{qname}\t{flag}\t{chrom_name}\t{pos}\t{}\t{cig}\t*\t0\t0\t{seq_str}\t{qual_str}\tNM:i:{}\tAS:i:{}\tXS:A:{xs}\tNH:i:{nh_v}\tHI:i:{hi_v}\ttp:A:{tp}",
         aln.mapq, aln.nm, aln.dp_score
     )
 }
@@ -637,20 +648,16 @@ pub(crate) fn orient_seq(raw: &[u8], is_rc: bool) -> Vec<u8> {
     if !is_rc {
         return raw
             .iter()
-            .map(|&b| match b {
-                b'U' => b'T',
-                b'u' => b't',
-                other => other,
-            })
+            .map(|&b| if (b | 0x20) == b'u' { b - 1 } else { b })
             .collect();
     }
     raw.iter()
         .rev()
-        .map(|&b| match b {
-            b'A' | b'a' => b'T',
-            b'C' | b'c' => b'G',
-            b'G' | b'g' => b'C',
-            b'T' | b't' | b'U' | b'u' => b'A',
+        .map(|&b| match b | 0x20 {
+            b'a' => b'T',
+            b'c' => b'G',
+            b'g' => b'C',
+            b't' | b'u' => b'A',
             _ => b'N',
         })
         .collect()

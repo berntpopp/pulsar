@@ -436,72 +436,51 @@ fn resolve_mate_sam_fields<'a>(
 }
 
 fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
-    let spans = m.spans_slice();
-    let s5 = usize::from(m.r_start).min(read_len);
-    let r_end = usize::from(m.r_end).min(read_len);
-    if m.span_cnt == 1
-        && m.indel_delta != 0
-        && r_end > s5
-        && let Some(cigar) = format_single_span_indel_cigar(m, read_len, s5, r_end)
-    {
-        return cigar;
-    }
-    let q_sum: usize = spans
-        .iter()
-        .map(|s| s.end.saturating_sub(s.start) as usize)
-        .sum();
-    if spans.is_empty() || q_sum == 0 || s5 + q_sum > read_len {
-        return format!("{read_len}M");
-    }
-    let s3 = read_len - (s5 + q_sum);
-    let mut cigar = String::with_capacity(24);
-    if s5 > 0 {
-        let _ = write!(cigar, "{s5}S");
-    }
-    for (i, sp) in spans.iter().enumerate() {
-        if i > 0 {
-            let gap = sp.start.saturating_sub(spans[i - 1].end);
-            if gap > 0 {
-                let op = if m.junc_cnt > 0 || gap > 4 { 'N' } else { 'D' };
-                let _ = write!(cigar, "{gap}{op}");
-            }
-        }
-        let len = sp.end.saturating_sub(sp.start);
-        let _ = write!(cigar, "{len}M");
-    }
-    if s3 > 0 {
-        let _ = write!(cigar, "{s3}S");
+    let rl_u32 = u32::try_from(read_len).unwrap_or(0);
+    let mut cigar = String::with_capacity(32);
+    for op in crate::bam_min::encode_mate_cigar_ops(m, rl_u32) {
+        let ch = b"MIDNS"[(op & 0xF) as usize] as char;
+        let _ = write!(cigar, "{}{ch}", op >> 4);
     }
     cigar
 }
 
-fn format_single_span_indel_cigar(
-    m: &MateAlignment,
-    read_len: usize,
-    s5: usize,
-    r_end: usize,
-) -> Option<String> {
-    let q_aligned = r_end.checked_sub(s5)?;
-    let len = usize::from(m.indel_delta.unsigned_abs());
-    let ins_q = if m.indel_delta < 0 { len } else { 0 };
-    if q_aligned < ins_q + 2 {
-        return None;
+pub(crate) fn push_span_indels(
+    indels: [(u8, i8); 2],
+    n_ind: usize,
+    span_info: (u32, u32, bool),
+    state: &mut (u32, usize),
+    ops: &mut Vec<u32>,
+) -> Option<()> {
+    let (mut ref_rem, r_end, is_last) = span_info;
+    while state.1 < n_ind {
+        let (r_pos, delta) = (u32::from(indels[state.1].0), indels[state.1].1);
+        let len = u32::from(delta.unsigned_abs());
+        let (ins, del) = if delta < 0 { (len, 0) } else { (0, len) };
+        let raw_m = r_pos.saturating_sub(state.0).max(1);
+        if !is_last && raw_m + del >= ref_rem {
+            break;
+        }
+        let max_m = r_end.saturating_sub(state.0 + ins + 1);
+        if max_m == 0 {
+            return None;
+        }
+        let m_len = raw_m.min(max_m);
+        ops.push(m_len << 4);
+        ops.push((len << 4) | if delta < 0 { 1 } else { 2 });
+        state.0 += m_len + ins;
+        ref_rem = ref_rem.saturating_sub(m_len + del);
+        state.1 += 1;
     }
-    let left_m = usize::from(m.indel_r_pos)
-        .saturating_sub(s5)
-        .clamp(1, q_aligned - ins_q - 1);
-    let right_m = q_aligned - left_m - ins_q;
-    let op = if m.indel_delta < 0 { 'I' } else { 'D' };
-    let s3 = read_len.saturating_sub(r_end);
-    let mut cigar = String::with_capacity(24);
-    if s5 > 0 {
-        let _ = write!(cigar, "{s5}S");
-    }
-    let _ = write!(cigar, "{left_m}M{len}{op}{right_m}M");
-    if s3 > 0 {
-        let _ = write!(cigar, "{s3}S");
-    }
-    Some(cigar)
+    let tail_m = if is_last {
+        r_end.checked_sub(state.0)?
+    } else {
+        ref_rem
+    };
+    (tail_m > 0).then(|| {
+        ops.push(tail_m << 4);
+        state.0 += tail_m;
+    })
 }
 
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
@@ -564,8 +543,10 @@ fn find_nearest_vrs_variant(
                 .abs_diff(key.donor_pos())
                 .min(s.pos_0b.abs_diff(key.acceptor_pos()))
         })?;
-    let d_don = i64::from(best.pos_0b) - i64::from(key.donor_pos());
-    let d_acc = i64::from(best.pos_0b) - i64::from(key.acceptor_pos());
+    let (d_don, d_acc) = (
+        i64::from(best.pos_0b) - i64::from(key.donor_pos()),
+        i64::from(best.pos_0b) - i64::from(key.acceptor_pos()),
+    );
     let dist_i64 = if d_don.abs() <= d_acc.abs() {
         d_don
     } else {
@@ -579,15 +560,18 @@ fn find_nearest_vrs_variant(
         .unwrap_or(b'N');
     let (norm_pos, r_vec, a_vec) =
         normalize_vcf_allele(&contig.seq, best.pos_0b, &[ref_b], &[best.alt_base]);
-    let ref_allele = String::from_utf8_lossy(&r_vec).into_owned();
-    let alt_allele = String::from_utf8_lossy(&a_vec).into_owned();
-    let pos_1b = norm_pos + 1;
-    let bare_chr = contig.name.strip_prefix("chr").unwrap_or(&contig.name);
-    let chr_p = format!("chr{bare_chr}");
+    let (ref_allele, alt_allele) = (
+        String::from_utf8_lossy(&r_vec).into_owned(),
+        String::from_utf8_lossy(&a_vec).into_owned(),
+    );
+    let (pos_1b, bare_chr) = (
+        norm_pos + 1,
+        contig.name.strip_prefix("chr").unwrap_or(&contig.name),
+    );
     #[expect(clippy::cast_possible_truncation, reason = "normalized allele < 4Gbp")]
     let end_0b = norm_pos + (r_vec.len() as u32);
     Some(PhasedVrsVariant {
-        vcf_id_chr: format!("{chr_p}-{pos_1b}-{ref_allele}-{alt_allele}"),
+        vcf_id_chr: format!("chr{bare_chr}-{pos_1b}-{ref_allele}-{alt_allele}"),
         vcf_id_bare: format!("{bare_chr}-{pos_1b}-{ref_allele}-{alt_allele}"),
         distance_bp,
         vrs_location: VrsSequenceLocation {
@@ -668,4 +652,34 @@ pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulsar_core::{realign::RealignTier, splicing::AlignedSpan};
+
+    #[test]
+    fn spliced_and_two_indel_cigar_strings_are_exact() {
+        let meta = (0, false, RealignTier::Tier1AMicroWfa);
+        let mut m2 = MateAlignment::single_span(
+            meta,
+            (2, 8, 0, 0),
+            (0, 150),
+            AlignedSpan::new(1000, 1152, 150),
+        );
+        (m2.indel_r_pos, m2.indel_delta) = (45, -3);
+        m2.set_extra_indel(105, 5);
+        assert_eq!(build_mate_cigar(&m2, 150), "45M3I57M5D45M");
+
+        let mut sp = MateAlignment::single_span(
+            meta,
+            (1, 4, 0, 0),
+            (0, 150),
+            AlignedSpan::new(286, 350, 64),
+        );
+        (sp.span_cnt, sp.junc_cnt, sp.spans[1]) = (2, 1, AlignedSpan::new(600, 690, 90));
+        (sp.indel_r_pos, sp.indel_delta) = (25, 4);
+        assert_eq!(build_mate_cigar(&sp, 150), "25M4D35M250N90M");
+    }
 }

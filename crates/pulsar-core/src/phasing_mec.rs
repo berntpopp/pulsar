@@ -130,6 +130,24 @@ fn prune_non_het_edges_and_resolve(
             solve_component_mec(comp, adj, variants);
         }
     }
+    let is_orphan = |v: &DiscoveredRnaVariant| {
+        v.class == VariantClass::GermlineHet
+            && v.phase_set_1b.is_none()
+            && v.linkage_r2 >= 0.65
+            && v.depth <= 10
+    };
+    let orphans: Vec<usize> = (0..variants.len())
+        .filter(|&u| is_orphan(&variants[u]))
+        .collect();
+    for &u in &orphans {
+        if orphans.iter().any(|&v| {
+            v != u
+                && variants[u].chrom_id == variants[v].chrom_id
+                && variants[u].pos_0b.abs_diff(variants[v].pos_0b) <= 5_000
+        }) {
+            variants[u].class = VariantClass::RnaEditAtoI;
+        }
+    }
     het_comps
 }
 
@@ -156,31 +174,33 @@ fn build_linkage_adjacency(
         let denom = r1 * r0 * c1 * c0;
         let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
         let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
-        if variants[u].depth >= 12
+        let mid_disc = variants[u].depth >= 12
             && variants[v].depth >= 12
             && variants[u].gq < 95
             && variants[v].gq < 95
             && tot >= 4
-            && r2 < 0.40
-        {
-            has_disc_hc[u] = true;
-            has_disc_hc[v] = true;
-        }
-        let bi_hap = (d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1);
+            && r2 < 0.40;
+        let hi_disc = variants[u].depth >= 25
+            && variants[v].depth >= 25
+            && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 250
+            && tot >= 15
+            && r2 < 0.65;
+        has_disc_hc[u] |= mid_disc || (hi_disc && variants[u].af < 0.50);
+        has_disc_hc[v] |= mid_disc || (hi_disc && variants[v].af < 0.50);
+        let valid_pair = variants[u].gq >= 20
+            && variants[u].af >= 0.30
+            && variants[v].gq >= 20
+            && variants[v].af >= 0.30;
+        let bi_hap =
+            valid_pair && ((d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1));
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
-        if r2 >= 0.65
-            && bi_hap
-            && (variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap))
-        {
-            best_r2[u] = best_r2[u].max(r2);
-        }
-        if r2 >= 0.65
-            && bi_hap
-            && (variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap))
-        {
-            best_r2[v] = best_r2[v].max(r2);
-        }
         if r2 >= 0.65 && bi_hap {
+            if variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap) {
+                best_r2[u] = best_r2[u].max(r2);
+            }
+            if variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap) {
+                best_r2[v] = best_r2[v].max(r2);
+            }
             let j_uv = (n00 + n11).cast_signed() - (n10 + n01).cast_signed();
             adj[u].push((v, j_uv));
             adj[v].push((u, j_uv));
@@ -302,31 +322,33 @@ fn solve_component_mec(
 
 fn summarize_ps_transitions(
     variants: &[DiscoveredRnaVariant],
-) -> FxHashMap<(u8, u32), (bool, u32)> {
-    let mut ps_stats: FxHashMap<(u8, u32), (bool, u32)> = FxHashMap::default();
+) -> FxHashMap<(u8, u32), (bool, u32, u16, bool)> {
+    let mut ps_stats = FxHashMap::default();
     for v in variants {
         if v.class != VariantClass::GermlineHet {
             continue;
         }
         let Some(ps) = v.phase_set_1b else { continue };
+        let pair = u16::from_le_bytes([v.ref_base, v.alt_base]);
         let is_tr = matches!(
             (v.ref_base, v.alt_base),
             (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
         );
-        let entry = ps_stats.entry((v.chrom_id, ps)).or_default();
-        if !is_tr && v.alt_count >= 3 && v.linkage_r2 >= 0.75 {
-            entry.0 = true;
-        }
-        if v.alt_count >= 5 && v.linkage_r2 >= 0.80 {
-            entry.1 += 1;
-        }
+        let entry = ps_stats
+            .entry((v.chrom_id, ps))
+            .or_insert((false, 0, pair, true));
+        entry.0 |= !is_tr;
+        entry.1 += u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80);
+        entry.3 &= entry.2 == pair;
     }
     ps_stats
 }
 
-fn is_editing_base_pair(v: &DiscoveredRnaVariant, unk_ok: bool) -> (bool, bool) {
-    let f_ok = v.strand == SpliceStrand::Forward || (v.strand == SpliceStrand::Unknown && unk_ok);
-    let r_ok = v.strand == SpliceStrand::Reverse;
+fn is_editing_base_pair(v: &DiscoveredRnaVariant, unk_ok: bool, any_strand: bool) -> (bool, bool) {
+    let f_ok = any_strand
+        || v.strand == SpliceStrand::Forward
+        || (v.strand == SpliceStrand::Unknown && unk_ok);
+    let r_ok = any_strand || v.strand == SpliceStrand::Reverse;
     let is_atoi = (v.ref_base == b'A' && v.alt_base == b'G' && f_ok)
         || (v.ref_base == b'T' && v.alt_base == b'C' && r_ok);
     let is_ctou = (v.ref_base == b'C' && v.alt_base == b'T' && f_ok)
@@ -345,29 +367,31 @@ fn classify_rna_editing(
         if v.class != VariantClass::GermlineHet {
             continue;
         }
-        let (has_tv, hc_cnt) = v
+        let (has_tv, hc_cnt, _, same_tr_pair) = v
             .phase_set_1b
             .and_then(|ps| ps_stats.get(&(v.chrom_id, ps)).copied())
-            .unwrap_or((false, 0));
+            .unwrap_or((false, 0, 0, false));
         let hc_partners =
             hc_cnt.saturating_sub(u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80));
-        let has_gtf_introns = index
-            .chroms
-            .get(usize::from(v.chrom_id))
-            .is_some_and(|c| !c.annotated_donors.is_empty());
+        let has_gtf = index.chroms.len() > 1
+            && index
+                .chroms
+                .get(usize::from(v.chrom_id))
+                .is_some_and(|c| !c.annotated_donors.is_empty());
         let hc_unphased =
             v.depth >= 25 && v.alt_count >= 10 && (0.37..=0.60).contains(&v.af) && v.gq >= 95;
         let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
         let low_af_unphased =
-            v.phase_set_1b.is_none() && (v.af < 0.35 || (has_gtf_introns && !hc_unphased));
-        let disc_hc = v.depth >= 12 && has_disc_hc[idx] && !hc_unphased;
+            v.phase_set_1b.is_none() && (v.af < 0.35 || (has_gtf && !hc_unphased));
+        let disc_hc = v.depth >= 12 && has_disc_hc[idx] && (!hc_unphased || v.af < 0.50);
         let weak_tr_ps =
             v.phase_set_1b.is_some() && !has_tv && (hc_partners < 2 || v.linkage_r2 < 0.75);
         let mod_motif = v.depth >= 12
             && v.linkage_r2 < 0.70
             && v.af < 0.40
             && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
-        let (is_atoi, is_ctou) = is_editing_base_pair(v, weak_phase || weak_tr_ps);
+        let any_strand = has_gtf && (disc_hc || (weak_tr_ps && same_tr_pair && v.gq < 30));
+        let (is_atoi, is_ctou) = is_editing_base_pair(v, weak_phase || weak_tr_ps, any_strand);
         if (is_atoi || is_ctou)
             && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif)
         {
@@ -378,7 +402,7 @@ fn classify_rna_editing(
             };
             v.phase_set_1b = None;
             v.alt_on_hap1 = false;
-        } else if has_gtf_introns && v.phase_set_1b.is_none() && !hc_unphased {
+        } else if has_gtf && v.phase_set_1b.is_none() && !hc_unphased {
             v.class = if matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C')) {
                 VariantClass::RnaEditAtoI
             } else {
@@ -407,11 +431,11 @@ fn is_rna_mod_motif(index: &VariantSplicedIndex, cid: u8, pos: u32) -> bool {
                 || d.eq_ignore_ascii_case(b"GT")
                 || d.eq_ignore_ascii_case(b"CG")
         });
-    let pyr_cnt = w
+    let pyr = w
         .iter()
-        .filter(|&&b| matches!(b.to_ascii_uppercase(), b'C' | b'T'))
+        .filter(|b| matches!(b.to_ascii_uppercase(), b'C' | b'T'))
         .count();
-    drach || !(2..=3).contains(&pyr_cnt)
+    drach || !(2..=3).contains(&pyr)
 }
 
 fn assign_reads_to_phase_sets(
@@ -433,10 +457,9 @@ fn assign_reads_to_phase_sets(
             if v.class != VariantClass::GermlineHet {
                 continue;
             }
-            let key = match v.phase_set_1b {
-                Some(ps) => (true, ps),
-                None => (false, v.pos_0b + 1),
-            };
+            let key = v
+                .phase_set_1b
+                .map_or((false, v.pos_0b + 1), |ps| (true, ps));
             let matches_h1 = if key.0 {
                 is_alt == v.alt_on_hap1
             } else {
@@ -489,11 +512,8 @@ fn summarize_component(
         if rps != ps_1b {
             continue;
         }
-        if htag == HaplotypeTag::AltH1 {
-            h1_reads += 1;
-        } else {
-            h2_reads += 1;
-        }
+        h1_reads += u32::from(htag == HaplotypeTag::AltH1);
+        h2_reads += u32::from(htag != HaplotypeTag::AltH1);
         for &(v_idx, is_alt) in obs {
             let v = &variants[v_idx];
             if v.phase_set_1b == Some(ps_1b) {
@@ -587,11 +607,8 @@ fn collect_phased_junction_counts(
             let e = junc_inc
                 .entry((aln.chrom_id, ps, j.donor_pos, j.acceptor_pos))
                 .or_insert((0, 0, j.strand));
-            if htag == HaplotypeTag::AltH1 {
-                e.0 += 1;
-            } else {
-                e.1 += 1;
-            }
+            e.0 += u32::from(htag == HaplotypeTag::AltH1);
+            e.1 += u32::from(htag != HaplotypeTag::AltH1);
         }
         ps_reads
             .entry((aln.chrom_id, ps))
@@ -610,11 +627,8 @@ fn count_exclusion_reads(
     if let Some(rlist) = ps_reads.get(&key) {
         for (htag, r_start, r_end, jlist) in rlist {
             if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) {
-                if *htag == HaplotypeTag::AltH1 {
-                    h1_exc += 1;
-                } else {
-                    h2_exc += 1;
-                }
+                h1_exc += u32::from(*htag == HaplotypeTag::AltH1);
+                h2_exc += u32::from(*htag != HaplotypeTag::AltH1);
             }
         }
     }

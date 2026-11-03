@@ -690,7 +690,7 @@ fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> boo
     } else {
         usize::from(segs[1].tpl_offset)
     };
-    end + 48 >= center && pos <= center + 48
+    end + 96 >= center && pos <= center + 96
 }
 
 #[inline]
