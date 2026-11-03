@@ -437,12 +437,9 @@ fn resolve_mate_sam_fields<'a>(
 
 fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
     let rl_u32 = u32::try_from(read_len).unwrap_or(0);
-    let mut cigar = String::with_capacity(32);
-    for op in crate::bam_min::encode_mate_cigar_ops(m, rl_u32) {
-        let ch = b"MIDNS"[(op & 0xF) as usize] as char;
-        let _ = write!(cigar, "{}{ch}", op >> 4);
-    }
-    cigar
+    pulsar_core::aligner_long_cigar::cigar_to_string(&crate::bam_min::encode_mate_cigar_ops(
+        m, rl_u32,
+    ))
 }
 
 pub(crate) fn push_span_indels(
