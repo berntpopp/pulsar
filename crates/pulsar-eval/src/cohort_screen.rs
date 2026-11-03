@@ -413,6 +413,10 @@ fn log_sum_exp(a: f64, b: f64) -> f64 {
 
 /// Exact log-space Beta-Binomial two-sided tail p-value (`#6`, `#10`).
 #[must_use]
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "32 KiB stack buffer avoids parallel mmap/munmap page-fault churn"
+)]
 pub fn exact_beta_binomial_two_sided_p(k_raw: u32, n_raw: u32, mu: f64, rho: f64) -> f64 {
     if n_raw == 0 {
         return 1.0;
@@ -435,20 +439,21 @@ pub fn exact_beta_binomial_two_sided_p(k_raw: u32, n_raw: u32, mu: f64, rho: f64
     let theta = (1.0 - r) / r;
     let (alpha, beta) = (p * theta, (1.0 - p) * theta);
     let n_f = f64::from(n);
-    let mut log_pmf = Vec::with_capacity((n as usize) + 1);
+    let mut log_pmf = [0.0_f64; 4_097];
     let mut cur = ln_gamma(n_f + beta) - ln_gamma(beta) + ln_gamma(alpha + beta)
         - ln_gamma(n_f + alpha + beta);
-    log_pmf.push(cur);
+    log_pmf[0] = cur;
     for x in 0..n {
         let x_f = f64::from(x);
         let num = (n_f - x_f) * (x_f + alpha);
         let den = (x_f + 1.0) * (n_f - 1.0 - x_f + beta);
         cur += (num / den).ln();
-        log_pmf.push(cur);
+        log_pmf[(x as usize) + 1] = cur;
     }
-    let obs_lp = log_pmf[k as usize];
+    let slice = &log_pmf[..=(n as usize)];
+    let obs_lp = slice[k as usize];
     let (mut l_tail, mut l_tot) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &lp in &log_pmf {
+    for &lp in slice {
         l_tot = log_sum_exp(l_tot, lp);
         if lp <= obs_lp + 1e-12 {
             l_tail = log_sum_exp(l_tail, lp);
@@ -559,12 +564,15 @@ fn eval_key_chunk(
             tested_cnt += 1;
             let mu_loo = ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5);
             let delta = row.jaccard - mu_loo;
+            if delta.abs() < cfg.min_delta_jaccard {
+                continue;
+            }
             let d_f = f64::from(total_denom);
             let var_bb = mu_loo * (1.0 - mu_loo) * (1.0 + (d_f - 1.0) * rho) / d_f;
             let z_score = delta / var_bb.sqrt().max(1e-9);
             let p_value =
                 exact_beta_binomial_two_sided_p(row.split_count, total_denom, mu_loo, rho);
-            if p_value <= cfg.max_fdr && delta.abs() >= cfg.min_delta_jaccard {
+            if p_value <= cfg.max_fdr {
                 candidates.push(Fraser2CohortOutlier {
                     sample_idx,
                     row,
