@@ -57,7 +57,7 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
         .par_iter()
         .zip(alignments.par_iter())
         .map(|(read, aln_opt)| {
-            let Some(aln) = aln_opt else {
+            let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15) else {
                 return Vec::new();
             };
             let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
@@ -81,11 +81,18 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
         }
     }
 
-    let cands: Vec<(IndelKey, Vec<(usize, SpliceStrand)>)> = raw_events.into_iter().collect();
+    let min_alt = cfg.min_alt_count as usize;
+    let mut cands: Vec<(IndelKey, Vec<(usize, SpliceStrand)>)> = raw_events
+        .into_iter()
+        .filter(|(_, alt_reads)| alt_reads.len() >= min_alt)
+        .collect();
+    cands.sort_by_key(|(a, _)| (a.chrom_id, a.pos_0b));
+    let covs = compute_candidate_coverages(&cands, alignments);
     let mut out: Vec<DiscoveredRnaIndel> = cands
         .into_par_iter()
-        .filter_map(|(key, alt_reads)| {
-            genotype_indel_candidate(key, &alt_reads, alignments, read_ps_tags, cfg)
+        .zip(covs)
+        .filter_map(|((key, alt_reads), total_cov)| {
+            genotype_indel_candidate(key, &alt_reads, total_cov, read_ps_tags, cfg)
         })
         .collect();
     out.sort_by_key(|v| (v.chrom_id, v.pos_0b));
@@ -95,7 +102,7 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
 fn genotype_indel_candidate(
     key: IndelKey,
     alt_reads: &[(usize, SpliceStrand)],
-    alignments: &[Option<LongReadAlignment>],
+    total_cov: u32,
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
     cfg: &PhasingConfig,
 ) -> Option<DiscoveredRnaIndel> {
@@ -106,8 +113,7 @@ fn genotype_indel_candidate(
     let strand = alt_reads
         .first()
         .map_or(SpliceStrand::Unknown, |&(_, st)| st);
-    let (total_cov, h1_alt, h2_alt, ps_opt) =
-        count_locus_coverage_and_phase(&key, alignments, alt_reads, read_ps_tags);
+    let (h1_alt, h2_alt, ps_opt) = resolve_indel_phase(alt_reads, read_ps_tags);
     let dp = total_cov.max(alt_cnt);
     let ref_cnt = dp.saturating_sub(alt_cnt);
     let af = f64::from(alt_cnt) / f64::from(dp.max(1));
@@ -358,23 +364,60 @@ fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[u8]) -> boo
     false
 }
 
-fn count_locus_coverage_and_phase(
-    key: &IndelKey,
-    alignments: &[Option<LongReadAlignment>],
-    alt_reads: &[(usize, SpliceStrand)],
-    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
-) -> (u32, u32, u32, Option<u32>) {
-    let mut cov = 0u32;
-    for aln in alignments.iter().flatten() {
-        if aln.chrom_id == key.chrom_id
-            && aln
-                .spans
-                .iter()
-                .any(|s| s.start + 8 <= key.pos_0b && key.pos_0b + 8 < s.end)
-        {
-            cov += 1;
+fn add_aln_cand_cov(
+    cands: &[(IndelKey, Vec<(usize, SpliceStrand)>)],
+    aln: &LongReadAlignment,
+    acc: &mut [u32],
+) {
+    for s in &aln.spans {
+        let (lo, hi) = (s.start.saturating_add(8), s.end.saturating_sub(8));
+        if lo >= hi {
+            continue;
+        }
+        let i0 = cands.partition_point(|(k, _)| (k.chrom_id, k.pos_0b) < (aln.chrom_id, lo));
+        for (off, (k, _)) in cands[i0..].iter().enumerate() {
+            if k.chrom_id != aln.chrom_id || k.pos_0b >= hi {
+                break;
+            }
+            acc[i0 + off] += 1;
         }
     }
+}
+
+fn compute_candidate_coverages(
+    cands: &[(IndelKey, Vec<(usize, SpliceStrand)>)],
+    alignments: &[Option<LongReadAlignment>],
+) -> Vec<u32> {
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let n = cands.len();
+    alignments
+        .par_iter()
+        .fold(
+            || vec![0u32; n],
+            |mut acc, aln_opt| {
+                if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15) {
+                    add_aln_cand_cov(cands, aln, &mut acc);
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![0u32; n],
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                a
+            },
+        )
+}
+
+fn resolve_indel_phase(
+    alt_reads: &[(usize, SpliceStrand)],
+    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
+) -> (u32, u32, Option<u32>) {
     let mut by_ps: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
     for &(r_idx, _) in alt_reads {
         if let Some(Some((ps, hap))) = read_ps_tags.get(r_idx) {
@@ -390,7 +433,7 @@ fn count_locus_coverage_and_phase(
         .into_iter()
         .max_by_key(|&(ps, (a, b))| (a + b, a.abs_diff(b), u32::MAX - ps))
         .map_or((None, 0, 0), |(ps, (a, b))| (Some(ps), a, b));
-    (cov, h1, h2, ps_best)
+    (h1, h2, ps_best)
 }
 
 fn anchor_start(
@@ -472,8 +515,15 @@ pub(crate) fn infer_gtf_site_strand(
         return SpliceStrand::Unknown;
     };
     let (mut fwd, mut rev) = (0u32, 0u32);
-    for &(d, a, st) in &chr.annotated_donors {
-        if pos >= d.saturating_sub(2_000) && pos <= a.saturating_add(2_000) {
+    let lo = chr
+        .annotated_donors
+        .partition_point(|&(d, _, _)| d < pos.saturating_sub(502_000));
+    let hi_d = pos.saturating_add(2_000);
+    for &(d, a, st) in &chr.annotated_donors[lo..] {
+        if d > hi_d {
+            break;
+        }
+        if a.saturating_add(2_000) >= pos {
             fwd += u32::from(st == SpliceStrand::Forward);
             rev += u32::from(st == SpliceStrand::Reverse);
         }

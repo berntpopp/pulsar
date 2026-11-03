@@ -45,7 +45,8 @@ pub(crate) fn chain_locus_anchors(
     }
     let q_bounds = (clusters[0].r_start, clusters.last().map_or(0, |c| c.r_end));
     let (spans, junctions) = resolve_exon_chain_junctions(chr, oriented_seq, &clusters);
-    (!spans.is_empty()).then_some((spans, junctions, q_bounds, chain_score))
+    let adj_score = chain_score + i32::try_from(junctions.len()).unwrap_or(0) * 6;
+    (!spans.is_empty()).then_some((spans, junctions, q_bounds, adj_score))
 }
 
 fn dp_collinear_chain(
