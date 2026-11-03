@@ -19,12 +19,11 @@ pub(crate) fn try_build_hom_alt_variant(
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
     let dp = ref_cnt + alt_cnt;
-    if dp < 18 || ref_cnt > 0 || strand == SpliceStrand::Unknown {
-        return None;
-    }
-    let af = f64::from(alt_cnt) / f64::from(dp);
-    let gq = compute_hom_alt_gq(ref_cnt, alt_cnt);
-    if af < 0.95 || gq < 50 || is_rna_mod_motif(index, cid, pos) {
+    if dp < 18
+        || ref_cnt > 0
+        || strand == SpliceStrand::Unknown
+        || is_rna_mod_motif(index, cid, pos)
+    {
         return None;
     }
     Some(DiscoveredRnaVariant {
@@ -35,8 +34,8 @@ pub(crate) fn try_build_hom_alt_variant(
         ref_count: ref_cnt,
         alt_count: alt_cnt,
         depth: dp,
-        af,
-        gq,
+        af: 1.0,
+        gq: compute_hom_alt_gq(ref_cnt, alt_cnt),
         strand,
         class: VariantClass::GermlineHomAlt,
         phase_set_1b: None,
@@ -140,12 +139,19 @@ fn prune_non_het_edges_and_resolve(
         .filter(|&u| is_orphan(&variants[u]))
         .collect();
     for &u in &orphans {
-        if orphans.iter().any(|&v| {
-            v != u
-                && variants[u].chrom_id == variants[v].chrom_id
-                && variants[u].pos_0b.abs_diff(variants[v].pos_0b) <= 5_000
-        }) {
-            variants[u].class = VariantClass::RnaEditAtoI;
+        let (is_atoi, is_ctou) = is_editing_base_pair(&variants[u], true, false);
+        if (is_atoi || is_ctou)
+            && orphans.iter().any(|&v| {
+                v != u
+                    && variants[u].chrom_id == variants[v].chrom_id
+                    && variants[u].pos_0b.abs_diff(variants[v].pos_0b) <= 5_000
+            })
+        {
+            variants[u].class = if is_atoi {
+                VariantClass::RnaEditAtoI
+            } else {
+                VariantClass::RnaEditCtoU
+            };
         }
     }
     het_comps
@@ -390,7 +396,8 @@ fn classify_rna_editing(
             && v.linkage_r2 < 0.70
             && v.af < 0.40
             && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
-        let any_strand = has_gtf && (disc_hc || (weak_tr_ps && same_tr_pair && v.gq < 30));
+        let any_strand =
+            has_gtf && (disc_hc || low_af_unphased || (weak_tr_ps && same_tr_pair && v.gq < 30));
         let (is_atoi, is_ctou) = is_editing_base_pair(v, weak_phase || weak_tr_ps, any_strand);
         if (is_atoi || is_ctou)
             && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif)
@@ -402,12 +409,6 @@ fn classify_rna_editing(
             };
             v.phase_set_1b = None;
             v.alt_on_hap1 = false;
-        } else if has_gtf && v.phase_set_1b.is_none() && !hc_unphased {
-            v.class = if matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C')) {
-                VariantClass::RnaEditAtoI
-            } else {
-                VariantClass::RnaEditCtoU
-            };
         }
     }
 }
@@ -509,18 +510,21 @@ fn summarize_component(
     let (mut h1_reads, mut h2_reads, mut mec) = (0u32, 0u32, 0u32);
     for (obs, tag) in read_obs.iter().zip(read_tags.iter()) {
         let Some((rps, htag)) = *tag else { continue };
-        if rps != ps_1b {
+        if rps != ps_1b
+            || !obs
+                .iter()
+                .any(|&(vi, _)| variants[vi].chrom_id == first.chrom_id)
+        {
             continue;
         }
-        h1_reads += u32::from(htag == HaplotypeTag::AltH1);
-        h2_reads += u32::from(htag != HaplotypeTag::AltH1);
+        (h1_reads, h2_reads) = (
+            h1_reads + u32::from(htag == HaplotypeTag::AltH1),
+            h2_reads + u32::from(htag != HaplotypeTag::AltH1),
+        );
         for &(v_idx, is_alt) in obs {
             let v = &variants[v_idx];
-            if v.phase_set_1b == Some(ps_1b) {
-                let on_h1 = is_alt == v.alt_on_hap1;
-                if (htag == HaplotypeTag::AltH1) != on_h1 {
-                    mec += 1;
-                }
+            if v.chrom_id == first.chrom_id && v.phase_set_1b == Some(ps_1b) {
+                mec += u32::from((htag == HaplotypeTag::AltH1) != (is_alt == v.alt_on_hap1));
             }
         }
     }
@@ -646,14 +650,12 @@ fn fisher_exact_two_sided_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) 
     let ln_denom = ln_choose(tot, col1);
     let ln_p = |x: u32| ln_choose(row1, x) + ln_choose(row2, col1 - x) - ln_denom;
     let ln_obs = ln_p(h1_inc) + 1e-12;
-    let mut p_sum = 0.0_f64;
-    for x in x_min..=x_max {
-        let lp = ln_p(x);
-        if lp <= ln_obs {
-            p_sum += lp.exp();
-        }
-    }
-    p_sum.clamp(0.0, 1.0)
+    (x_min..=x_max)
+        .map(&ln_p)
+        .filter(|&lp| lp <= ln_obs)
+        .map(f64::exp)
+        .sum::<f64>()
+        .clamp(0.0, 1.0)
 }
 
 fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
@@ -674,14 +676,11 @@ fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
     order.sort_by(|&i, &j| rows[i].p_value.total_cmp(&rows[j].p_value));
     let mut prev_q = 1.0_f64;
     for (rank_rev, &idx) in order.iter().enumerate().rev() {
-        let rank = (rank_rev + 1) as f64;
-        let q = ((rows[idx].p_value * m as f64) / rank).min(prev_q).min(1.0);
-        rows[idx].padj_fdr = q;
-        prev_q = q;
+        prev_q = ((rows[idx].p_value * m as f64) / ((rank_rev + 1) as f64)).min(prev_q);
+        rows[idx].padj_fdr = prev_q;
     }
     for r in rows.iter_mut() {
-        let n1 = r.h1_inc + r.h1_exc;
-        let n2 = r.h2_inc + r.h2_exc;
+        let (n1, n2) = (r.h1_inc + r.h1_exc, r.h2_inc + r.h2_exc);
         let h1_frac = f64::from(n1) / f64::from((n1 + n2).max(1));
         if r.padj_fdr <= 0.05
             && r.delta_psi.abs() >= 0.20

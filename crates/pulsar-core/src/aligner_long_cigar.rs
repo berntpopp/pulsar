@@ -1,5 +1,4 @@
-//! Long-read base-level `CIGAR` generation, exact-tile skip, split-point junction placement
-//! with quantized `i8` splice-motif PWM, banded exon-block DP traceback, and `GA4GH` `SAM` formatting.
+//! Long-read base-level `CIGAR` generation, splice-motif PWM, banded spliced DP, and `SAM` formatting.
 
 use std::fmt::Write as _;
 
@@ -39,8 +38,7 @@ pub fn push_cigar_op(cigar: &mut Vec<u32>, len: u32, op: u32) {
     if let Some(last) = cigar.last_mut()
         && (*last & 0xF) == op_code
     {
-        let prev_len = *last >> 4;
-        *last = encode_cigar_op(prev_len.saturating_add(len), op_code);
+        *last = encode_cigar_op((*last >> 4).saturating_add(len), op_code);
         return;
     }
     cigar.push(encode_cigar_op(len, op_code));
@@ -312,14 +310,15 @@ fn refine_5p_terminal_bound(
     let mut t_left = ref_seq[g_pad_start..sp0_start].to_vec();
     t_left.extend_from_slice(&t_concat[..ta0]);
     let (r_left, c_left) = free_end_extension_len(&seq[*q_start..qa0], &t_left, true);
-    *q_start = qa0.saturating_sub(r_left);
+    let mut new_qs = qa0.saturating_sub(r_left);
     let mut g0 = g_pad_start + t_left.len().saturating_sub(c_left);
-    while aln.is_rc && *q_start > 24 && g0 > 0 && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T') {
-        (*q_start, g0) = (*q_start - 1, g0 - 1);
+    while aln.is_rc && new_qs > 24 && g0 > 0 && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T') {
+        (new_qs, g0) = (new_qs - 1, g0 - 1);
     }
     if let Ok(g0_u32) = u32::try_from(g0)
         && g0_u32 < aln.spans[0].end
     {
+        *q_start = new_qs;
         (aln.spans[0].start, aln.start) = (g0_u32, g0_u32);
     }
 }
@@ -345,18 +344,19 @@ fn refine_3p_terminal_bound(
     let mut t_right = t_concat[t_anchor_r..].to_vec();
     t_right.extend_from_slice(&ref_seq[sp_last_end..sp_last_end + pad_right]);
     let (r_right, c_right) = free_end_extension_len(&seq[q_anchor_r..*q_end], &t_right, false);
-    *q_end = q_anchor_r + r_right;
+    let mut new_qe = q_anchor_r + r_right;
     let mut g_end = (sp_last_end + c_right).saturating_sub(rem_t);
     while !aln.is_rc
-        && seq.len().saturating_sub(*q_end) > 24
+        && seq.len().saturating_sub(new_qe) > 24
         && g_end < ref_seq.len()
         && ref_seq[g_end].eq_ignore_ascii_case(&b'A')
     {
-        (*q_end, g_end) = (*q_end + 1, g_end + 1);
+        (new_qe, g_end) = (new_qe + 1, g_end + 1);
     }
     if let Ok(ge_u32) = u32::try_from(g_end)
         && ge_u32 > aln.spans[last_idx].start
     {
+        *q_end = new_qe;
         (aln.spans[last_idx].end, aln.end) = (ge_u32, ge_u32);
     }
 }
@@ -402,18 +402,16 @@ fn free_end_extension_len(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, 
     let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
     let mut was_ins = vec![false; cols + 1];
     prev_dp[0] = 0;
-    for (c, slot) in prev_dp
-        .iter_mut()
-        .enumerate()
-        .take(cols.min(band) + 1)
-        .skip(1)
-    {
+    for (c, slot) in prev_dp[..=cols.min(band)].iter_mut().enumerate().skip(1) {
         *slot = -4 - 2 * i32::try_from(c).unwrap_or(0);
     }
     let mut best = (0i32, 0usize, 0usize);
     for r in 1..=rows {
         let (c_lo, c_hi) = (r.saturating_sub(band), (r + band).min(cols));
-        curr_dp[c_lo..=c_hi].fill(neg_inf);
+        if c_lo > c_hi {
+            break;
+        }
+        curr_dp[c_lo.saturating_sub(1)..=c_hi].fill(neg_inf);
         if c_lo == 0 {
             curr_dp[0] = -4 - 2 * i32::try_from(r).unwrap_or(0);
             was_ins[0] = true;
@@ -435,7 +433,7 @@ fn free_end_extension_len(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, 
         }
         if let Some(c_b) =
             (c_lo..=c_hi).max_by_key(|&c| (curr_dp[c], -i32::try_from(c.abs_diff(r)).unwrap_or(0)))
-            && (curr_dp[c_b] >= best.0 || (r == rows && curr_dp[c_b] + 8 >= best.0))
+            && (curr_dp[c_b] >= best.0 || (r == rows && rows <= 16 && curr_dp[c_b] + 8 >= best.0))
         {
             best = (curr_dp[c_b].max(best.0), r, c_b);
         }
@@ -450,41 +448,39 @@ fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
         *dp_score -= 4 + 2 * i32::try_from(rows + cols).unwrap_or(0);
         return vec![if rows > 0 { 1u8 } else { 2u8 }; rows + cols];
     }
-    let band = rows.abs_diff(cols) + 40;
-    let b_stride = 2 * band + 3;
-    let neg_inf = i32::MIN >> 2;
+    let (band, neg_inf) = ((rows.abs_diff(cols) + 40).min(cols + 1), i32::MIN >> 2);
+    let b_stride = (2 * band + 3).min(cols + 3);
     let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
-    let mut tb = vec![0u8; (rows + 1) * b_stride];
-    let mut c_los = vec![0usize; rows + 1];
+    let (mut tb, mut c_los) = (vec![0u8; (rows + 1) * b_stride], vec![0usize; rows + 1]);
     prev_dp[0] = 0;
     for c in 1..=cols.min(band) {
-        prev_dp[c] = -4 - 2 * i32::try_from(c).unwrap_or(0);
-        tb[c] = 2;
+        (prev_dp[c], tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
     }
     for r in 1..=rows {
         #[expect(clippy::integer_division, reason = "band center interpolation")]
         let center = (r * cols) / rows;
         let (c_lo, c_hi) = (center.saturating_sub(band), (center + band).min(cols));
-        c_los[r] = c_lo;
-        curr_dp[c_lo..=c_hi].fill(neg_inf);
-        let row_off = r * b_stride;
-        if c_lo == 0 {
-            curr_dp[0] = -4 - 2 * i32::try_from(r).unwrap_or(0);
-            tb[row_off] = 1;
+        if c_lo > c_hi {
+            break;
         }
-        let prev_lo = c_los[r - 1];
+        c_los[r] = c_lo;
+        curr_dp[c_lo.saturating_sub(1)..=c_hi].fill(neg_inf);
+        let (row_off, prev_lo) = (r * b_stride, c_los[r - 1]);
+        if c_lo == 0 {
+            (curr_dp[0], tb[row_off]) = (-4 - 2 * i32::try_from(r).unwrap_or(0), 1);
+        }
         for c in c_lo.max(1)..=c_hi {
-            let m_sc = if qm[r - 1].eq_ignore_ascii_case(&tm[c - 1]) {
-                2
-            } else {
-                -4
-            };
-            let sub = prev_dp[c - 1] + m_sc;
+            let sub = prev_dp[c - 1]
+                + if qm[r - 1].eq_ignore_ascii_case(&tm[c - 1]) {
+                    2
+                } else {
+                    -4
+                };
             let was_ins =
                 c >= prev_lo && c - prev_lo < b_stride && tb[(r - 1) * b_stride + c - prev_lo] == 1;
             let ins = prev_dp[c] - if was_ins { 2 } else { 6 };
             let del = curr_dp[c - 1]
-                - if tb[row_off + c - 1 - c_lo] == 2 {
+                - if c > c_lo && tb[row_off + c - 1 - c_lo] == 2 {
                     2
                 } else {
                     6
@@ -682,12 +678,11 @@ pub(crate) fn find_exon_b_q_offset(
     q_min: usize,
 ) -> Option<usize> {
     let r_start = span_b.start as usize;
-    if r_start + 9 > ref_seq.len() || q_min + 9 > seq.len() {
-        return None;
-    }
-    let probe = &ref_seq[r_start..r_start + 9];
-    let limit = (seq.len() - 9).min(q_min + if q_min == 0 { 320 } else { 32 });
-    (q_min..=limit).find(|&q| seq[q..q + 9].eq_ignore_ascii_case(probe))
+    (r_start + 9 <= ref_seq.len() && q_min + 9 <= seq.len()).then(|| {
+        let limit = (seq.len() - 9).min(q_min + if q_min == 0 { 320 } else { 32 });
+        (q_min..=limit)
+            .find(|&q| seq[q..q + 9].eq_ignore_ascii_case(&ref_seq[r_start..r_start + 9]))
+    })?
 }
 
 #[inline]

@@ -1,11 +1,12 @@
 //! NIST GIAB (`HG002` / `HG004` / `HG005`) v4.2.1 `hap.py` (`vcfeval`) + `whatshap compare`
 //! evaluation wrappers, callable-RNA BED builder, and multi-sample Intron-Jaccard Beta-Binomial Screen (`H9`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pulsar_core::phasing::NativePhasingReport;
+use pulsar_core::phasing::{NativePhasingReport, VariantClass};
 use pulsar_io::error::IoError;
+use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -475,6 +476,46 @@ pub fn evaluate_against_giab_truth(
         recovered_microexons: ph.refine_report.recovered_microexons,
         asj_loci: ph.asj_rows.len(),
     }
+}
+
+pub(crate) fn write_hg002_artifacts(
+    raw_dir: &Path,
+    contig_names: &[String],
+    ph: &NativePhasingReport,
+    callable_dp4: &[(u8, u32, u32)],
+) -> (PathBuf, PathBuf) {
+    let _ = std::fs::create_dir_all(raw_dir);
+    let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
+    let _ = std::fs::write(
+        &query_vcf,
+        format_phased_vcf(contig_names, "HG002_NA24385", &ph.variants),
+    );
+    let _ = std::fs::write(
+        raw_dir.join("HG002_pulsar_asj.tsv"),
+        format_asj_tsv(contig_names, &ph.asj_rows),
+    );
+    let germ_loci: Vec<(u8, u32, u32)> = ph
+        .variants
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.class,
+                VariantClass::GermlineHet | VariantClass::GermlineHomAlt
+            )
+        })
+        .flat_map(|v| {
+            std::iter::repeat_n((v.chrom_id, v.pos_0b.saturating_sub(15), v.pos_0b + 16), 4)
+        })
+        .collect();
+    let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;
+    let bed_ivs = if germ_bed.is_empty() {
+        callable_dp4
+    } else {
+        &germ_bed
+    };
+    let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
+    let _ = std::fs::write(&callable_bed, format_callable_bed(bed_ivs, contig_names));
+    (query_vcf, callable_bed)
 }
 
 #[cfg(test)]
