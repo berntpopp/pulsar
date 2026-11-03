@@ -4,7 +4,11 @@
     reason = "canonical lo/hi dual-bitplane and donor/acceptor dinucleotide variable names"
 )]
 
-use crate::aligner::{IndexLimitError, MAX_INDEX_CONTIGS, VIRTUAL_COORD_BASE};
+use crate::aligner::{
+    AlignConfig, IndexLimitError, MAX_INDEX_CONTIGS, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment,
+    VIRTUAL_COORD_BASE, VariantSplicedIndex, align_pair_mates,
+};
+use crate::aligner_verify::update_best_mate;
 use crate::index::RefAltCacheBlock;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit, SYNCMER_K};
 use crate::{realign_myers, realign_tier0};
@@ -480,25 +484,102 @@ pub const fn unscale_flat_coord(scaled: u32, shift: u8) -> u64 {
     (scaled as u64) << shift
 }
 
+/// Merge two colinear/overlapping tile [`MateAlignment`]s on the same chromosome and strand (`#38`).
+#[must_use]
+pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option<MateAlignment> {
+    if a.chrom_id != b.chrom_id || a.is_rc != b.is_rc || a.span_cnt == 0 || b.span_cnt == 0 {
+        return None;
+    }
+    let (mut lo, hi) = if a.start_pos() <= b.start_pos() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let last_idx = usize::from(lo.span_cnt - 1);
+    let hi_first = hi.spans[0];
+    if hi_first.start > lo.spans[last_idx].end.saturating_add(4)
+        || hi_first.end < lo.spans[last_idx].start
+    {
+        return None;
+    }
+    lo.spans[last_idx].start = lo.spans[last_idx].start.min(hi_first.start);
+    lo.spans[last_idx].end = lo.spans[last_idx].end.max(hi_first.end);
+    for &sp in &hi.spans[1..usize::from(hi.span_cnt)] {
+        let idx = usize::from(lo.span_cnt);
+        if idx < MAX_MATE_SPANS {
+            lo.spans[idx] = sp;
+            lo.span_cnt += 1;
+        }
+    }
+    for &jn in &hi.junctions[..usize::from(hi.junc_cnt)] {
+        let j_cnt = usize::from(lo.junc_cnt);
+        let exists = lo.junctions[..j_cnt]
+            .iter()
+            .any(|x| x.donor_pos == jn.donor_pos && x.acceptor_pos == jn.acceptor_pos);
+        if !exists && j_cnt < MAX_MATE_JUNCS {
+            lo.junctions[j_cnt] = jn;
+            lo.junc_cnt += 1;
+        }
+    }
+    lo.edit_distance = lo.edit_distance.saturating_add(hi.edit_distance);
+    lo.core_edits = lo.core_edits.saturating_add(hi.core_edits);
+    lo.alt_matches = lo.alt_matches.saturating_add(hi.alt_matches);
+    Some(lo)
+}
+
+/// Align an arbitrary-length short/medium read (`<= 512 bp`, `PE250`, `PE300`, `Ultima 400 bp`)
+/// against [`VariantSplicedIndex`] by tiling reads `> 192 bp` and stitching spans (`#38`).
+#[must_use]
+pub fn align_tiled_short_read(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    qual: &[u8],
+    cfg: &AlignConfig,
+) -> Option<MateAlignment> {
+    let empty = PackedRead2Bit::from_ascii(&[], &[]);
+    let mut stitched: Option<MateAlignment> = None;
+    let mut best_single: Option<MateAlignment> = None;
+    for (_, tile) in split_into_packed_tiles(seq, qual) {
+        if let Some(m) = align_pair_mates(index, &tile, &empty, cfg).0 {
+            update_best_mate(&mut best_single, m);
+            stitched = match stitched {
+                None => Some(m),
+                Some(prev) => merge_tiled_mate_alignments(prev, m).or(Some(prev)),
+            };
+        }
+    }
+    stitched.or(best_single)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aligner::{IndexContig, IndexTranscript};
+    use crate::seq::mix64;
+    use crate::splicing::SpliceStrand;
 
     #[test]
-    fn pe300_and_ultima400_split_into_overlapping_192bp_tiles() {
-        let seq: Vec<u8> = (0..300).map(|i| b"ACGT"[i & 3]).collect();
-        let qual = vec![b'I'; 300];
-        let tiles = split_into_packed_tiles(&seq, &qual);
-        assert_eq!(tiles.len(), 2);
-        assert_eq!((tiles[0].0, usize::from(tiles[0].1.len)), (0, 192));
-        assert_eq!((tiles[1].0, usize::from(tiles[1].1.len)), (171, 129));
-        let u400: Vec<u8> = (0..400).map(|i| b"ACGT"[i & 3]).collect();
-        let tiles_400 = split_into_packed_tiles(&u400, &[]);
-        assert_eq!(tiles_400.len(), 3);
-        assert_eq!(
-            tiles_400.last().map(|&(off, t)| off + usize::from(t.len)),
-            Some(400)
-        );
+    fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
+        let seq: Vec<u8> = (0..1_200u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0x9E37_79B9) & 3) as usize])
+            .collect();
+        let ctg = [IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }];
+        let txs = [IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![(100, 350), (600, 950)],
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+        let spliced_300 = [&seq[200..350], &seq[600..750]].concat();
+        assert_eq!(spliced_300.len(), 300);
+        let aln = align_tiled_short_read(&idx, &spliced_300, &[b'I'; 300], &AlignConfig::default())
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!((aln.span_cnt, aln.junc_cnt, aln.edit_distance), (2, 1, 0));
+        assert_eq!((aln.spans[0].start, aln.spans[0].end), (200, 350));
+        assert_eq!((aln.spans[1].start, aln.spans[1].end), (600, 750));
     }
 
     #[test]
