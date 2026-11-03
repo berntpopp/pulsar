@@ -241,7 +241,7 @@ pub(crate) fn rescue_denovo_split_read(
     }
     g_hits.sort_unstable_by_key(|h| (h.0, h.1, h.2));
 
-    let mut diags = [(0u8, 0i64, 0u16, 0u16); 24];
+    let mut diags = [(0u8, 0i64, 0u16, 0u16, 0u16); 24];
     let mut n_d = 0usize;
     for &(cid, rp, gp) in g_hits.iter() {
         let d = i64::from(gp) - i64::from(rp);
@@ -251,20 +251,22 @@ pub(crate) fn rescue_denovo_split_read(
         {
             slot.2 = slot.2.min(rp);
             slot.3 = slot.3.max(rp);
+            slot.4 = slot.4.saturating_add(1);
         } else if n_d < diags.len() {
-            diags[n_d] = (cid, d, rp, rp);
+            diags[n_d] = (cid, d, rp, rp, 1);
             n_d += 1;
         }
     }
     if n_d < 2 {
         return None;
     }
+    diags[..n_d].sort_unstable_by_key(|s| core::cmp::Reverse((s.4, s.3.saturating_sub(s.2))));
 
     let mut best: Option<MateAlignment> = None;
     let mut checked = 0usize;
     for i in 0..n_d {
-        let (c1, d1, p1_min, _) = diags[i];
-        for &(c2, d2, _, p2_max) in &diags[..n_d] {
+        let (c1, d1, p1_min, p1_max, _) = diags[i];
+        for &(c2, d2, p2_min, p2_max, _) in &diags[..n_d] {
             if c1 != c2 || p2_max <= p1_min + 8 || d2 <= d1 + 40 {
                 continue;
             }
@@ -275,9 +277,11 @@ pub(crate) fn rescue_denovo_split_read(
             if checked > 16 {
                 return best;
             }
+            let b_left = p1_max.min(p2_min);
+            let b_right = p2_min.max(p1_max);
             if let Some(chr) = index.chroms.get(usize::from(c1))
                 && let Some(cand) =
-                    scan_split_breakpoint(chr, (c1, is_rc), read, (p1_min, p2_max, d1, d2), cfg)
+                    scan_split_breakpoint(chr, (c1, is_rc), read, (b_left, b_right, d1, d2), cfg)
             {
                 let exact = cand.edit_distance == 0;
                 update_best_mate(&mut best, cand);

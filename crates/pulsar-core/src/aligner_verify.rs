@@ -33,13 +33,18 @@ pub(crate) struct GenomicCand {
 impl GenomicCand {
     #[inline]
     pub(crate) const fn empty(is_rc: bool) -> Self {
+        Self::new(0, is_rc, (0, 0), (0, 0))
+    }
+
+    #[inline]
+    pub(crate) const fn new(chrom_id: u8, is_rc: bool, d1: (i64, u16), d2: (i64, u16)) -> Self {
         Self {
-            chrom_id: 0,
+            chrom_id,
             is_rc,
-            diag1: 0,
-            anchor1: 0,
-            diag2: 0,
-            anchor2: 0,
+            diag1: d1.0,
+            anchor1: d1.1,
+            diag2: d2.0,
+            anchor2: d2.1,
         }
     }
 }
@@ -76,7 +81,8 @@ impl MateAlignment {
     }
 
     #[inline]
-    pub(crate) const fn single_span(
+    #[must_use]
+    pub const fn single_span(
         meta: (u8, bool, RealignTier),
         scores: (u8, u8, u8, u8),
         r_range: (u8, u8),
@@ -219,27 +225,37 @@ pub(crate) fn find_xdrop_core(
         .find(|&i| !bit_at(err_words, i))
         .unwrap_or_else(|| anchor_r.min(len - 1));
 
-    let (mut score, mut peak_right, mut best_r) = (0i32, 0i32, pivot);
-    for i in pivot..len {
-        score += step_xdrop_delta(err_words, hq_mask, i);
-        if score >= peak_right {
-            peak_right = score;
-            best_r = i + 1;
-        } else if peak_right - score >= XDROP_CUTOFF {
-            break;
+    let best_r = if count_range_ones(err_words, pivot, len) == 0 {
+        len
+    } else {
+        let (mut score, mut peak_right, mut r) = (0i32, 0i32, pivot);
+        for i in pivot..len {
+            score += step_xdrop_delta(err_words, hq_mask, i);
+            if score >= peak_right {
+                peak_right = score;
+                r = i + 1;
+            } else if peak_right - score >= XDROP_CUTOFF {
+                break;
+            }
         }
-    }
+        r
+    };
 
-    let (mut l_score, mut peak_left, mut best_l) = (0i32, 0i32, pivot);
-    for i in (0..pivot).rev() {
-        l_score += step_xdrop_delta(err_words, hq_mask, i);
-        if l_score >= peak_left {
-            peak_left = l_score;
-            best_l = i;
-        } else if peak_left - l_score >= XDROP_CUTOFF {
-            break;
+    let best_l = if count_range_ones(err_words, 0, pivot) == 0 {
+        0
+    } else {
+        let (mut l_score, mut peak_left, mut l) = (0i32, 0i32, pivot);
+        for i in (0..pivot).rev() {
+            l_score += step_xdrop_delta(err_words, hq_mask, i);
+            if l_score >= peak_left {
+                peak_left = l_score;
+                l = i;
+            } else if peak_left - l_score >= XDROP_CUTOFF {
+                break;
+            }
         }
-    }
+        l
+    };
     (best_l, best_r)
 }
 
@@ -268,9 +284,10 @@ pub(crate) fn verify_virtual_candidate(
     let total_errs = count_range_ones(&err_words, 0, m);
     let in_bounds = usize::try_from(diag).is_ok_and(|du| du + m <= tpl_len);
 
-    if in_bounds && total_errs == 0 {
+    if in_bounds && is_fast_tier0_hit(&err_words, total_errs, m, cfg.max_subs_tier0) {
+        let ed = u8::try_from(total_errs).unwrap_or(0);
         let alts = u8::try_from(count_range_ones(&alt_words, 0, m)).unwrap_or(0);
-        let sc = (0, 0, alts, 0);
+        let sc = (ed, ed, alts, 0);
         return build_virtual_mate(win, is_rc, (diag, 0, m), sc, RealignTier::Tier0HammingVcf);
     }
 

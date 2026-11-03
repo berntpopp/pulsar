@@ -17,6 +17,7 @@ mod index_simd;
 pub mod phasing;
 pub mod phasing_indel;
 mod phasing_mec;
+pub mod quant;
 pub mod realign;
 mod realign_myers;
 mod realign_tier0;

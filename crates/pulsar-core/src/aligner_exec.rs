@@ -11,7 +11,7 @@ use crate::aligner_verify::{
     verify_genomic_candidate, verify_virtual_candidate,
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
-use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::index::{ProbeQuery, PulsarHashRecord, RefAltCacheBlock, probe_query_into};
 use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into,
@@ -41,9 +41,9 @@ impl AlignConfig {
     #[inline]
     #[must_use]
     pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
-        let scaled = read_len.div_euclid(11);
-        if scaled > self.max_edits {
-            scaled
+        let s = read_len.div_euclid(11);
+        if s > self.max_edits {
+            s
         } else {
             self.max_edits
         }
@@ -90,6 +90,7 @@ struct AlignScratch {
     raw_hits: Vec<PulsarHashRecord>,
     g_hits: Vec<(u8, u16, u32)>,
     v_hits: Vec<(u32, i32, u16)>,
+    opp_hits: Vec<(u16, u16, u32)>,
 }
 
 impl AlignScratch {
@@ -99,6 +100,7 @@ impl AlignScratch {
             raw_hits: Vec::with_capacity(40),
             g_hits: Vec::with_capacity(64),
             v_hits: Vec::with_capacity(64),
+            opp_hits: Vec::with_capacity(64),
         }
     }
 }
@@ -128,23 +130,17 @@ pub fn align_paired_batch(
         .par_iter()
         .enumerate()
         .map(|(i, (r1, r2))| {
-            let fid = u32::try_from(i).unwrap_or(u32::MAX);
-            extract_fragment_sort_key(r1, r2, fid)
+            extract_fragment_sort_key(r1, r2, u32::try_from(i).unwrap_or(u32::MAX))
         })
         .collect();
-
     let binned = two_stage_radix_bin(&keys, BinningConfig::default());
-    let chunk_len = binned
-        .work_units
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1) * 4)
-        .max(1);
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_len = binned.work_units.len().div_ceil(threads * 4).max(1);
     let shard_results: Vec<WorkerResult> = binned
         .work_units
         .par_chunks(chunk_len)
-        .map(|units| run_bucket_chunk(index, pairs, &binned.sorted_keys, units, cfg))
+        .map(|u| run_bucket_chunk(index, pairs, &binned.sorted_keys, u, cfg))
         .collect();
-
     finalize_batch_summary(pairs.len(), shard_results, cfg)
 }
 
@@ -158,10 +154,8 @@ pub fn align_pair_mates(
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut scratch = AlignScratch::new();
     let (m1, m2) = align_fragment_pair(index, r1, r2, cfg, &mut scratch);
-    let Some((u1, u2)) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg) else {
-        return (None, None);
-    };
-    (u1.copied(), u2.copied())
+    select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
+        .map_or((None, None), |(u1, u2)| (u1.copied(), u2.copied()))
 }
 
 fn finalize_batch_summary(
@@ -170,10 +164,8 @@ fn finalize_batch_summary(
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
     let mut shards = Vec::with_capacity(workers.len());
-    let mut mapped_fragments = 0usize;
-    let mut spliced_fragments = 0usize;
-    let mut tier0_verifications = 0usize;
-    let mut vcf_alt_phased_fragments = 0usize;
+    let (mut mapped_fragments, mut spliced_fragments) = (0usize, 0usize);
+    let (mut tier0_verifications, mut vcf_alt_phased_fragments) = (0usize, 0usize);
     let mut loci = vec![None; total_fragments];
 
     for w in workers {
@@ -214,9 +206,8 @@ fn run_bucket_chunk(
     units: &[BucketWorkUnit],
     cfg: &AlignConfig,
 ) -> WorkerResult {
-    let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
-        min_anchor: cfg.min_splice_anchor,
-    });
+    let min_anchor = cfg.min_splice_anchor;
+    let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
     let mut scratch = AlignScratch::new();
     let mut counts = BatchCounters::default();
     let cap: usize = units.iter().map(|u| u.end - u.start).sum();
@@ -250,17 +241,12 @@ fn align_fragment_pair(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
-    let mut m1 = align_single_mate(index, r1, false, cfg, scratch);
-    let prefer_rc = m1.as_ref().is_some_and(|m| !m.is_rc);
-    let mut m2 = align_single_mate(index, r2, prefer_rc, cfg, scratch);
+    let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
+    let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
 
     match (m1, m2) {
-        (Some(a), None) => {
-            m2 = rescue_mate_near_anchor(index, &a, r2, cfg);
-        }
-        (None, Some(b)) => {
-            m1 = rescue_mate_near_anchor(index, &b, r1, cfg);
-        }
+        (Some(a), None) => m2 = rescue_mate_near_anchor(index, &a, r2, cfg),
+        (None, Some(b)) => m1 = rescue_mate_near_anchor(index, &b, r1, cfg),
         (Some(a), Some(b)) if !is_concordant_pair(&a, &b, cfg) => {
             resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
         }
@@ -282,14 +268,10 @@ fn resolve_discordant_mates(
     let r2_near_a = rescue_mate_near_anchor(index, a, r2, cfg);
     let r1_near_b = rescue_mate_near_anchor(index, b, r1, cfg);
 
-    let single_cost = u16::from(a.edit_distance.min(b.edit_distance)) + DISCORDANT_PAIR_PENALTY;
-    let cost_a = r2_near_a.map_or(u16::MAX, |m| {
-        u16::from(a.edit_distance) + u16::from(m.edit_distance)
-    });
-    let cost_b = r1_near_b.map_or(u16::MAX, |m| {
-        u16::from(m.edit_distance) + u16::from(b.edit_distance)
-    });
-
+    let (ea, eb) = (u16::from(a.edit_distance), u16::from(b.edit_distance));
+    let single_cost = ea.min(eb) + DISCORDANT_PAIR_PENALTY;
+    let cost_a = r2_near_a.map_or(u16::MAX, |m| ea + u16::from(m.edit_distance));
+    let cost_b = r1_near_b.map_or(u16::MAX, |m| u16::from(m.edit_distance) + eb);
     if cost_a <= cost_b && cost_a <= single_cost {
         *m2_out = r2_near_a;
     } else if cost_b < cost_a && cost_b <= single_cost {
@@ -302,14 +284,8 @@ fn is_concordant_pair(a: &MateAlignment, b: &MateAlignment, cfg: &AlignConfig) -
     if a.chrom_id != b.chrom_id || a.is_rc == b.is_rc {
         return false;
     }
-    let gap = if a.end_pos() < b.start_pos() {
-        b.start_pos() - a.end_pos()
-    } else if b.end_pos() < a.start_pos() {
-        a.start_pos() - b.end_pos()
-    } else {
-        0
-    };
-    gap <= cfg.max_intron_len.saturating_add(4_000)
+    let (a0, a1, b0, b1) = (a.start_pos(), a.end_pos(), b.start_pos(), b.end_pos());
+    b0.saturating_sub(a1).max(a0.saturating_sub(b1)) <= cfg.max_intron_len.saturating_add(4_000)
 }
 
 fn record_fragment_into_shard(
@@ -326,9 +302,7 @@ fn record_fragment_into_shard(
 
     for mate in [use_m1, use_m2].into_iter().flatten() {
         chrom_id = mate.chrom_id;
-        if mate.tier == RealignTier::Tier0HammingVcf {
-            stats.tier0_hits += 1;
-        }
+        stats.tier0_hits += usize::from(mate.tier == RealignTier::Tier0HammingVcf);
         for &sp in mate.spans_slice() {
             spans[s_cnt] = sp;
             s_cnt += 1;
@@ -354,12 +328,8 @@ fn record_fragment_into_shard(
         HaplotypeTag::Unknown
     };
     stats.mapped += 1;
-    if j_cnt > 0 {
-        stats.spliced += 1;
-    }
-    if haplotype == HaplotypeTag::AltH1 {
-        stats.alt_phased += 1;
-    }
+    stats.spliced += usize::from(j_cnt > 0);
+    stats.alt_phased += usize::from(haplotype == HaplotypeTag::AltH1);
     shard.observe_raw(chrom_id, haplotype, &spans[..s_cnt], &juncs[..j_cnt]);
 
     Some(FragmentLocus {
@@ -378,9 +348,19 @@ fn spans_overlap_het_snp(index: &VariantSplicedIndex, chrom_id: u8, spans: &[Ali
     if chr.alt_seq.is_empty() {
         return false;
     }
+    let n = chr.ref_seq.len();
     spans.iter().any(|sp| {
-        let (s, e) = (sp.start as usize, sp.end as usize);
-        chr.ref_seq.get(s..e) != chr.alt_seq.get(s..e)
+        let (mut cur, end) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
+        while cur < end {
+            let k = (end - cur).min(64);
+            let mask = u64::MAX >> (64 - k);
+            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
+            if (((rl ^ al) | (rh ^ ah)) & mask) != 0 {
+                return true;
+            }
+            cur += k;
+        }
+        false
     })
 }
 
@@ -390,64 +370,68 @@ fn select_mates_to_merge<'a>(
     cfg: &AlignConfig,
 ) -> Option<(Option<&'a MateAlignment>, Option<&'a MateAlignment>)> {
     match (m1, m2) {
+        (Some(a), Some(b)) if is_concordant_pair(a, b, cfg) => Some((Some(a), Some(b))),
         (Some(a), Some(b)) => {
-            if is_concordant_pair(a, b, cfg) {
-                Some((Some(a), Some(b)))
+            let mut pick = Some(*a);
+            update_best_mate(&mut pick, *b);
+            let a_key = (a.chrom_id, a.start_pos(), a.is_rc);
+            if pick.is_some_and(|p| (p.chrom_id, p.start_pos(), p.is_rc) == a_key) {
+                Some((Some(a), None))
             } else {
-                let mut pick: Option<MateAlignment> = Some(*a);
-                update_best_mate(&mut pick, *b);
-                let first_won = pick.is_some_and(|p| {
-                    p.chrom_id == a.chrom_id && p.start_pos() == a.start_pos() && p.is_rc == a.is_rc
-                });
-                if first_won {
-                    Some((Some(a), None))
-                } else {
-                    Some((None, Some(b)))
-                }
+                Some((None, Some(b)))
             }
         }
-        (Some(a), None) => Some((Some(a), None)),
-        (None, Some(b)) => Some((None, Some(b))),
         (None, None) => None,
+        other => Some(other),
     }
+}
+
+#[inline]
+fn should_accept_first_orientation(
+    best: &MateAlignment,
+    first_read: &PackedRead2Bit,
+    mate_anchor: Option<&MateAlignment>,
+    cfg: &AlignConfig,
+) -> bool {
+    best.edit_distance == 0
+        || (best.core_edits == 0
+            && usize::from(best.r_end - best.r_start) * 3 >= usize::from(first_read.len) * 2
+            && is_adapter_3p_at(first_read, usize::from(best.r_end)))
+        || (mate_anchor.is_some_and(|a| is_concordant_pair(a, best, cfg))
+            && best.edit_distance <= 3)
 }
 
 fn align_single_mate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
-    prefer_rc: bool,
+    mate_anchor: Option<&MateAlignment>,
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
     if usize::from(read.len) < SYNCMER_K {
         return None;
     }
-    let rc = read.revcomp();
-    let (first_read, second_read) = if prefer_rc { (&rc, read) } else { (read, &rc) };
+    let prefer_rc = mate_anchor.is_some_and(|m| !m.is_rc);
+    let rc_first = prefer_rc.then(|| read.revcomp());
+    let first_read = rc_first.as_ref().unwrap_or(read);
+    collect_seed_hits(index, first_read, scratch);
     let mut best = try_align_oriented(index, first_read, (prefer_rc, 1), cfg, scratch);
-    if best.as_ref().is_some_and(|m| {
-        m.edit_distance == 0
-            || (m.core_edits == 0
-                && usize::from(m.r_end - m.r_start) * 3 >= usize::from(read.len) * 2
-                && is_adapter_3p_at(first_read, usize::from(m.r_end)))
-    }) {
+    if best
+        .as_ref()
+        .is_some_and(|b| should_accept_first_orientation(b, first_read, mate_anchor, cfg))
+        || scratch.opp_hits.is_empty()
+    {
         return best;
     }
-    let min_second_votes = if best
+    let multi = best
         .as_ref()
-        .is_some_and(|m| m.core_edits == 0 && m.edit_distance <= 3)
-    {
-        2
-    } else {
-        1
-    };
-    if let Some(rev) = try_align_oriented(
-        index,
-        second_read,
-        (!prefer_rc, min_second_votes),
-        cfg,
-        scratch,
-    ) {
+        .is_some_and(|m| m.core_edits == 0 && m.edit_distance <= 3);
+    let min_second_votes = if multi { 2 } else { 1 };
+    let rc_second = (!prefer_rc).then(|| read.revcomp());
+    let second_read = rc_second.as_ref().unwrap_or(read);
+    populate_opp_seed_hits(index, second_read.len, scratch);
+    let ori2 = (!prefer_rc, min_second_votes);
+    if let Some(rev) = try_align_oriented(index, second_read, ori2, cfg, scratch) {
         update_best_mate(&mut best, rev);
     }
     best
@@ -461,7 +445,6 @@ fn try_align_oriented(
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
     let (is_rc, min_votes) = ori;
-    collect_seed_hits(index, read, scratch);
     if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
         return None;
     }
@@ -488,15 +471,14 @@ fn try_align_oriented(
         if strong_multi_seed && votes <= 1 {
             break;
         }
+        if is_redundant_exon_diag(best.as_ref(), &gc) {
+            continue;
+        }
         if let Some(cand) = verify_genomic_candidate(index, read, gc, cfg) {
             if cand.edit_distance == 0 {
                 return Some(cand);
             }
-            if votes >= 3
-                && cand.core_edits <= 1
-                && (cand.edit_distance <= 3
-                    || usize::from(cand.r_end - cand.r_start) * 3 >= usize::from(read.len) * 2)
-            {
+            if is_strong_genomic_cand(&cand, votes, read.len) {
                 strong_multi_seed = true;
             }
             update_best_mate(&mut best, cand);
@@ -514,24 +496,37 @@ fn try_align_oriented(
 }
 
 #[inline]
+fn is_redundant_exon_diag(best: Option<&MateAlignment>, gc: &GenomicCand) -> bool {
+    let Some(b) = best else { return false };
+    if b.junc_cnt == 0 || b.soft_clipped > 0 || b.edit_distance > 2 || gc.chrom_id != b.chrom_id {
+        return false;
+    }
+    let diag_5p = i64::from(b.start_pos()) - i64::from(b.r_start);
+    let diag_3p = i64::from(b.end_pos()) - i64::from(b.r_end);
+    (gc.diag1 - diag_5p).abs() <= 2 || (gc.diag1 - diag_3p).abs() <= 2
+}
+
+#[inline]
+const fn is_strong_genomic_cand(cand: &MateAlignment, votes: u16, read_len: u8) -> bool {
+    votes >= 3
+        && cand.core_edits <= 1
+        && (cand.edit_distance <= 3
+            || (cand.r_end - cand.r_start) as usize * 3 >= read_len as usize * 2)
+}
+
+#[inline]
 fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32)]) -> bool {
-    if g_hits.len() < 2 {
-        return false;
-    }
     let Some(b) = best else {
-        return true;
+        return g_hits.len() >= 2;
     };
-    if b.edit_distance < 3 {
+    if g_hits.len() < 2 || b.edit_distance < 3 {
         return false;
     }
-    if b.core_edits > 0 {
-        return true;
-    }
-    let r_s = usize::from(b.r_start);
-    let r_e = usize::from(b.r_end);
-    g_hits
-        .iter()
-        .any(|&(_, rp, _)| usize::from(rp) + 10 < r_s || usize::from(rp) + 11 > r_e)
+    let (r_s, r_e) = (usize::from(b.r_start), usize::from(b.r_end));
+    b.core_edits > 0
+        || g_hits
+            .iter()
+            .any(|&(_, rp, _)| usize::from(rp) + 10 < r_s || usize::from(rp) + 11 > r_e)
 }
 
 fn collect_seed_hits(
@@ -542,36 +537,67 @@ fn collect_seed_hits(
     extract_2bit_syncmers_into(read, &mut scratch.syncmers);
     scratch.g_hits.clear();
     scratch.v_hits.clear();
+    scratch.opp_hits.clear();
     if scratch.syncmers.is_empty() {
         return;
     }
     let view = index.hash_index.as_view();
-    for sm in &scratch.syncmers {
+    for (sm_idx, sm) in scratch.syncmers.iter().enumerate() {
         scratch.raw_hits.clear();
         let q = ProbeQuery::new(sm.canonical_hash, 0, true);
         let cnt = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
         if cnt > MAX_SEED_OCCURRENCES {
             continue;
         }
+        #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]
+        let idx_u16 = sm_idx as u16;
         for rec in &scratch.raw_hits {
+            let fc = rec.flat_coord();
             if rec.is_revcomp() != sm.is_revcomp {
+                scratch.opp_hits.push((idx_u16, sm.pos, fc));
                 continue;
             }
-            let fc = rec.flat_coord();
-            if fc >= VIRTUAL_COORD_BASE {
-                let (win_id, tpl_pos) = unpack_virtual_coord(fc);
-                scratch
-                    .v_hits
-                    .push((win_id, i32::from(tpl_pos) - i32::from(sm.pos), sm.pos));
-            } else if let Some((cid, g_pos)) = index.resolve_genomic_coord(fc) {
-                scratch.g_hits.push((cid, sm.pos, g_pos));
-            }
+            push_seed_hit(index, fc, sm.pos, &mut scratch.v_hits, &mut scratch.g_hits);
         }
     }
 }
 
+fn populate_opp_seed_hits(index: &VariantSplicedIndex, read_len: u8, scratch: &mut AlignScratch) {
+    scratch.g_hits.clear();
+    scratch.v_hits.clear();
+    let max_pos = u16::from(read_len).saturating_sub(21);
+    let mut end = scratch.opp_hits.len();
+    while end > 0 {
+        let sm_idx = scratch.opp_hits[end - 1].0;
+        let mut start = end - 1;
+        while start > 0 && scratch.opp_hits[start - 1].0 == sm_idx {
+            start -= 1;
+        }
+        for &(_, sm_pos, fc) in &scratch.opp_hits[start..end] {
+            let rc_pos = max_pos.saturating_sub(sm_pos);
+            push_seed_hit(index, fc, rc_pos, &mut scratch.v_hits, &mut scratch.g_hits);
+        }
+        end = start;
+    }
+}
+
+#[inline]
+fn push_seed_hit(
+    index: &VariantSplicedIndex,
+    fc: u32,
+    r_pos: u16,
+    v_hits: &mut Vec<(u32, i32, u16)>,
+    g_hits: &mut Vec<(u8, u16, u32)>,
+) {
+    if fc >= VIRTUAL_COORD_BASE {
+        let (win_id, tpl_pos) = unpack_virtual_coord(fc);
+        v_hits.push((win_id, i32::from(tpl_pos) - i32::from(r_pos), r_pos));
+    } else if let Some((cid, g_pos)) = index.resolve_genomic_coord(fc) {
+        g_hits.push((cid, r_pos, g_pos));
+    }
+}
+
 fn top_virtual_diagonals(v_hits: &[(u32, i32, u16)]) -> ([(u32, i32, u16); 4], usize) {
-    // `(win_id, diag, first_r, last_r, votes)`
     let mut ranked = [(0u32, 0i32, 0u16, 0u16, 0u16); 32];
     let mut n = 0usize;
     for &(wid, diag, r_pos) in v_hits {
@@ -582,17 +608,16 @@ fn top_virtual_diagonals(v_hits: &[(u32, i32, u16)]) -> ([(u32, i32, u16); 4], u
             if r_pos > slot.3 {
                 slot.3 = r_pos;
                 slot.4 = slot.4.saturating_add(1);
-            }
-            if r_pos < slot.2 {
-                slot.1 = diag;
-                slot.2 = r_pos;
+            } else if r_pos < slot.2 {
+                (slot.1, slot.2) = (diag, r_pos);
+                slot.4 = slot.4.saturating_add(1);
             }
         } else if n < ranked.len() {
             ranked[n] = (wid, diag, r_pos, r_pos, 1);
             n += 1;
         }
     }
-    ranked[..n].sort_unstable_by_key(|a| core::cmp::Reverse(a.4));
+    ranked[..n].sort_unstable_by_key(|a| core::cmp::Reverse((a.4, a.3.saturating_sub(a.2))));
     let take = n.min(4);
     let mut out = [(0u32, 0i32, 0u16); 4];
     for (dst, src) in out.iter_mut().zip(&ranked[..take]) {
@@ -601,64 +626,71 @@ fn top_virtual_diagonals(v_hits: &[(u32, i32, u16)]) -> ([(u32, i32, u16); 4], u
     (out, take)
 }
 
-#[derive(Copy, Clone, Default)]
-struct DiagAcc {
-    cid: u8,
-    diag1: i64,
-    anchor1: u16,
-    diag2: i64,
-    anchor2: u16,
-    last_r: u16,
-    votes: u16,
-}
-
 fn top_genomic_diagonals(
     g_hits: &[(u8, u16, u32)],
     is_rc: bool,
 ) -> ([(GenomicCand, u16); 6], usize) {
-    let mut ranked = [DiagAcc::default(); 32];
+    let mut ranked = [(0u8, 0i64, 0u16, 0i64, 0u16, 0u16, 0u16); 32];
     let mut n = 0usize;
     for &(cid, r_pos, g_pos) in g_hits {
         let diag = i64::from(g_pos) - i64::from(r_pos);
         if let Some(slot) = ranked[..n]
             .iter_mut()
-            .find(|s| s.cid == cid && (s.diag1 - diag).abs() <= 12)
+            .find(|s| s.0 == cid && (s.1 - diag).abs() <= 12)
         {
-            if r_pos > slot.last_r {
-                slot.last_r = r_pos;
-                slot.votes = slot.votes.saturating_add(1);
-                if diag != slot.diag1 {
-                    (slot.diag2, slot.anchor2) = (diag, r_pos);
+            if r_pos > slot.5 {
+                slot.5 = r_pos;
+                slot.6 = slot.6.saturating_add(1);
+                if diag != slot.1 {
+                    (slot.3, slot.4) = (diag, r_pos);
                 }
             }
         } else if n < ranked.len() {
-            ranked[n] = DiagAcc {
-                cid,
-                diag1: diag,
-                anchor1: r_pos,
-                diag2: diag,
-                anchor2: r_pos,
-                last_r: r_pos,
-                votes: 1,
-            };
+            ranked[n] = (cid, diag, r_pos, diag, r_pos, r_pos, 1);
             n += 1;
         }
     }
-    ranked[..n].sort_unstable_by_key(|a| core::cmp::Reverse(a.votes));
+    ranked[..n].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
     let take = n.min(6);
     let mut out = [(GenomicCand::empty(is_rc), 0u16); 6];
-    for (dst, src) in out.iter_mut().zip(&ranked[..take]) {
-        *dst = (
-            GenomicCand {
-                chrom_id: src.cid,
-                is_rc,
-                diag1: src.diag1,
-                anchor1: src.anchor1,
-                diag2: src.diag2,
-                anchor2: src.anchor2,
-            },
-            src.votes,
-        );
+    for (dst, s) in out.iter_mut().zip(&ranked[..take]) {
+        *dst = (GenomicCand::new(s.0, is_rc, (s.1, s.2), (s.3, s.4)), s.6);
     }
     (out, take)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{IndexContig, IndexTranscript};
+    use crate::seq::mix64;
+
+    #[test]
+    fn opp_hits_matches_direct_rc_seed_hits() {
+        let seq: Vec<u8> = (0..1_200u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0x1234_5678) & 3) as usize])
+            .collect();
+        let ctg = [IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }];
+        let txs = [IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![(100, 350), (600, 900)],
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+        let (mut s1, mut s2) = (AlignScratch::new(), AlignScratch::new());
+        let spliced = [&seq[260..350], &seq[600..610]].concat();
+        for raw in [&seq[120..220], &spliced[..], &seq[620..720]] {
+            let r = PackedRead2Bit::from_ascii(raw, &[b'I'; 100]);
+            let rc = r.revcomp();
+            for (a, b) in [(&r, &rc), (&rc, &r)] {
+                collect_seed_hits(&idx, a, &mut s1);
+                populate_opp_seed_hits(&idx, b.len, &mut s1);
+                collect_seed_hits(&idx, b, &mut s2);
+                assert_eq!((&s1.v_hits, &s1.g_hits), (&s2.v_hits, &s2.g_hits));
+            }
+        }
+    }
 }

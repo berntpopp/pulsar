@@ -116,7 +116,7 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-fraser <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
 }
 
@@ -143,7 +143,9 @@ fn empty_bench_spec() -> CustomGenomeBenchSpec {
         primary_only: false,
         out_sam: None,
         out_bam: None,
+        out_cram: None,
         out_fraser: None,
+        out_counts: None,
         save_index: None,
     }
 }
@@ -165,7 +167,9 @@ fn parse_bench_args(
             "--vcf" => spec.vcf = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-sam" => spec.out_sam = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-bam" => spec.out_bam = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-cram" => spec.out_cram = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-counts" => spec.out_counts = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-phased-vcf" => {
                 extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, flag)?);
             }

@@ -10,6 +10,7 @@ use pulsar_core::splicing::{
     SpliceTensorShard, compute_fraser2_jaccard, reduce_splice_shards,
 };
 use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
+use pulsar_io::cram::{CRAM_FILE_DEF, read_cram_fragments, write_paired_cram_file};
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::gtf::read_gtf_transcripts;
@@ -166,6 +167,23 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
     assert_eq!(parsed.primary_records, 3);
     assert_eq!(parsed.fragments.len(), 2);
     assert!(parsed.fragments.iter().any(|f| !f.junctions.is_empty()));
+
+    let cram_tmp = std::env::temp_dir().join(format!("pulsar_cram_rt_{}.cram", std::process::id()));
+    assert!(write_paired_cram_file(&cram_tmp, &contigs, &pairs, &mates).is_ok());
+    let cram_raw = fs::read(&cram_tmp).unwrap_or_default();
+    assert!(cram_raw.starts_with(&CRAM_FILE_DEF));
+    let cram_parsed = read_cram_fragments(&cram_tmp, &contigs).unwrap_or_default();
+    let _ = fs::remove_file(&cram_tmp);
+    assert_eq!(cram_parsed.primary_records, 3);
+    assert_eq!(cram_parsed.fragments.len(), 2);
+    assert_eq!(
+        cram_parsed.frag_loci_by_qname.get("frag_spliced_indel"),
+        Some(&(0, 100, 376))
+    );
+    assert_eq!(
+        cram_parsed.frag_loci_by_qname.get("frag_del_unmapped"),
+        Some(&(0, 500, 543))
+    );
 }
 
 #[test]

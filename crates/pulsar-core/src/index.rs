@@ -612,10 +612,13 @@ fn populate_chained_bucket(
         let cur_idx = base_idx + ci;
         overflow[cur_idx].records[..chunk.len()].copy_from_slice(chunk);
         if ci + 1 < n_chunks {
+            let rem_bloom = tail[(ci + 1) * 7..]
+                .iter()
+                .fold(0u32, |acc, r| acc | (1u32 << r.bloom_bit()));
             #[expect(clippy::cast_possible_truncation, reason = "overflow < 16M buckets")]
             {
                 overflow[cur_idx].records[7] =
-                    PulsarHashRecord::new_chain_bloom(bloom, (cur_idx + 1) as u32);
+                    PulsarHashRecord::new_chain_bloom(rem_bloom, (cur_idx + 1) as u32);
             }
         }
     }

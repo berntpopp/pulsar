@@ -15,6 +15,8 @@ const SYNCMER_WIN: usize = SYNCMER_K - SYNCMER_S + 1; // 7 constituent 15-mers
 const SYNCMER_CENTER: usize = (SYNCMER_K - SYNCMER_S) >> 1; // index 3 (1-based t = 4)
 const PIVOT_BORDER: usize = 4;
 const MIN_VALID_PHRED_ASCII: u8 = 33 + 3; // Phred >= 3 ('$', excludes 'N' and Q0..Q2 '#' B-tails)
+const MASK_1S: u64 = (1u64 << SYNCMER_S) - 1;
+const MASK_1K: u64 = (1u64 << SYNCMER_K) - 1;
 const MASK_2S: u64 = (1u64 << (2 * SYNCMER_S)) - 1;
 const MASK_2K: u64 = (1u64 << (2 * SYNCMER_K)) - 1;
 const SHIFT_TOP_S: usize = 2 * (SYNCMER_S - 1);
@@ -373,15 +375,41 @@ fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {
     }
     let start = PIVOT_BORDER.min((len - SYNCMER_K) >> 1);
     let end_k = (len - SYNCMER_K + 1 - start).max(start + 1);
-    let mut s_hashes = [0u64; MAX_PACKED_READ_LEN];
-    for (i, slot) in s_hashes.iter_mut().enumerate().take(len - SYNCMER_S + 1) {
-        let s_fwd = PackedRead2Bit::slice_plane(&read.seq_lo, i, SYNCMER_S);
-        *slot = mix64(s_fwd.min(revcomp_1bit_word(s_fwd, SYNCMER_S)));
+    let mut s_ring = [0u64; 8];
+    let (mut fwd_s, mut rc_s, mut fwd_k, mut rc_k) = (0u64, 0u64, 0u64, 0u64);
+    let mut hq_run = 0usize;
+    let (mut best_hq, mut best_any): (Option<RyPivotHit>, Option<RyPivotHit>) = (None, None);
+
+    for i in start..(end_k + SYNCMER_K - 1) {
+        let (w, b) = (i >> 6, i & 63);
+        let b1 = (read.seq_lo[w] >> b) & 1;
+        fwd_s = (fwd_s >> 1) | (b1 << (SYNCMER_S - 1));
+        rc_s = ((rc_s << 1) | (b1 ^ 1)) & MASK_1S;
+        fwd_k = (fwd_k >> 1) | (b1 << (SYNCMER_K - 1));
+        rc_k = ((rc_k << 1) | (b1 ^ 1)) & MASK_1K;
+        hq_run = if ((read.hq_mask[w] >> b) & 1) != 0 {
+            hq_run + 1
+        } else {
+            0
+        };
+        let rel = i - start + 1;
+        if rel >= SYNCMER_S {
+            s_ring[(i + 1 - SYNCMER_S) & 7] = mix64(fwd_s.min(rc_s));
+        }
+        if rel >= SYNCMER_K
+            && let Some(cand) = eval_ry_syncmer_cand(i + 1 - SYNCMER_K, len, fwd_k, rc_k, &s_ring)
+        {
+            let slot = if hq_run >= SYNCMER_K {
+                &mut best_hq
+            } else {
+                &mut best_any
+            };
+            if slot.is_none_or(|prev| cand.hash46 > prev.hash46) {
+                *slot = Some(cand);
+            }
+        }
     }
-    if let Some(hit) = scan_ry_syncmer_window(read, &s_hashes, start, end_k, false) {
-        return hit;
-    }
-    if let Some(hit) = scan_ry_syncmer_window(read, &s_hashes, start, end_k, true) {
+    if let Some(hit) = best_hq.or(best_any) {
         return hit;
     }
     let fallback = PackedRead2Bit::slice_plane(&read.seq_lo, 0, SYNCMER_K);
@@ -394,48 +422,35 @@ fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {
     }
 }
 
-fn scan_ry_syncmer_window(
-    read: &PackedRead2Bit,
-    s_hashes: &[u64; MAX_PACKED_READ_LEN],
-    start: usize,
-    end_k: usize,
-    allow_lq: bool,
+#[inline]
+fn eval_ry_syncmer_cand(
+    pos: usize,
+    len: usize,
+    fwd_k: u64,
+    rc_k: u64,
+    s_ring: &[u64; 8],
 ) -> Option<RyPivotHit> {
-    let len = usize::from(read.len);
-    let full_hq = (1u64 << SYNCMER_K) - 1;
-    let mut best: Option<RyPivotHit> = None;
-    for pos in start..end_k {
-        if !allow_lq && PackedRead2Bit::slice_plane(&read.hq_mask, pos, SYNCMER_K) != full_hq {
-            continue;
-        }
-        let c = s_hashes[pos + SYNCMER_CENTER];
-        if !(0..SYNCMER_WIN).all(|u| s_hashes[pos + u] >= c) {
-            continue;
-        }
-        let k_fwd = PackedRead2Bit::slice_plane(&read.seq_lo, pos, SYNCMER_K);
-        let k_rc = revcomp_1bit_word(k_fwd, SYNCMER_K);
-        let is_rc = k_rc < k_fwd;
-        let canon = k_fwd.min(k_rc);
-        if canon == 0 || canon == full_hq {
-            continue;
-        }
-        let hash46 = mix64(canon) & ((1u64 << 46) - 1);
-        let canon_pos = if is_rc { len - SYNCMER_K - pos } else { pos };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "canon_pos < 192 fits in u8"
-        )]
-        let cand = RyPivotHit {
-            hash46,
-            stagger_delta: canon_pos as u8,
-            flank_sketch10: (mix64(canon ^ (canon_pos as u64)) & 0x3FF) as u16,
-            is_rc,
-        };
-        if best.is_none_or(|b| cand.hash46 > b.hash46) {
-            best = Some(cand);
-        }
+    let c = s_ring[(pos + SYNCMER_CENTER) & 7];
+    if !(0..SYNCMER_WIN).all(|u| s_ring[(pos + u) & 7] >= c) {
+        return None;
     }
-    best
+    let is_rc = rc_k < fwd_k;
+    let canon = fwd_k.min(rc_k);
+    if canon == 0 || canon == MASK_1K {
+        return None;
+    }
+    let hash46 = mix64(canon) & ((1u64 << 46) - 1);
+    let canon_pos = if is_rc { len - SYNCMER_K - pos } else { pos };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "canon_pos < 192 fits in u8"
+    )]
+    Some(RyPivotHit {
+        hash46,
+        stagger_delta: canon_pos as u8,
+        flank_sketch10: (mix64(canon ^ (canon_pos as u64)) & 0x3FF) as u16,
+        is_rc,
+    })
 }
 
 fn reverse_plane(plane: [u64; 3], len: usize, invert: bool) -> [u64; 3] {
@@ -517,4 +532,105 @@ pub const fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_ry_pivot(read: &PackedRead2Bit) -> RyPivotHit {
+        let len = usize::from(read.len);
+        if len < SYNCMER_K {
+            return RyPivotHit {
+                hash46: mix64(read.seq_lo[0]) & ((1u64 << 46) - 1),
+                stagger_delta: 0,
+                flank_sketch10: 0,
+                is_rc: false,
+            };
+        }
+        let start = PIVOT_BORDER.min((len - SYNCMER_K) >> 1);
+        let end_k = (len - SYNCMER_K + 1 - start).max(start + 1);
+        let mut s_hashes = [0u64; MAX_PACKED_READ_LEN];
+        for (i, slot) in s_hashes.iter_mut().enumerate().take(len - SYNCMER_S + 1) {
+            let s_fwd = PackedRead2Bit::slice_plane(&read.seq_lo, i, SYNCMER_S);
+            *slot = mix64(s_fwd.min(revcomp_1bit_word(s_fwd, SYNCMER_S)));
+        }
+        for allow_lq in [false, true] {
+            let mut best: Option<RyPivotHit> = None;
+            for pos in start..end_k {
+                if !allow_lq
+                    && PackedRead2Bit::slice_plane(&read.hq_mask, pos, SYNCMER_K) != MASK_1K
+                {
+                    continue;
+                }
+                let c = s_hashes[pos + SYNCMER_CENTER];
+                if !(0..SYNCMER_WIN).all(|u| s_hashes[pos + u] >= c) {
+                    continue;
+                }
+                let k_fwd = PackedRead2Bit::slice_plane(&read.seq_lo, pos, SYNCMER_K);
+                let k_rc = revcomp_1bit_word(k_fwd, SYNCMER_K);
+                let is_rc = k_rc < k_fwd;
+                let canon = k_fwd.min(k_rc);
+                if canon == 0 || canon == MASK_1K {
+                    continue;
+                }
+                let hash46 = mix64(canon) & ((1u64 << 46) - 1);
+                let canon_pos = if is_rc { len - SYNCMER_K - pos } else { pos };
+                #[expect(clippy::cast_possible_truncation, reason = "canon_pos < 192")]
+                let cand = RyPivotHit {
+                    hash46,
+                    stagger_delta: canon_pos as u8,
+                    flank_sketch10: (mix64(canon ^ (canon_pos as u64)) & 0x3FF) as u16,
+                    is_rc,
+                };
+                if best.is_none_or(|b| cand.hash46 > b.hash46) {
+                    best = Some(cand);
+                }
+            }
+            if let Some(hit) = best {
+                return hit;
+            }
+        }
+        let fallback = PackedRead2Bit::slice_plane(&read.seq_lo, 0, SYNCMER_K);
+        let canon = fallback.min(revcomp_1bit_word(fallback, SYNCMER_K));
+        RyPivotHit {
+            hash46: mix64(canon) & ((1u64 << 46) - 1),
+            stagger_delta: 0,
+            flank_sketch10: 0,
+            is_rc: false,
+        }
+    }
+
+    #[test]
+    fn rolling_ry_syncmer_pivot_is_bit_exact() {
+        let bases = *b"ACGT";
+        for seed in 0..128usize {
+            let len = 15 + ((seed * 17) % 175);
+            let mut seq = Vec::with_capacity(len);
+            let mut qual = Vec::with_capacity(len);
+            let mut s = mix64((seed as u64) ^ 0xA5A5_5A5A);
+            for i in 0..len {
+                s = mix64(s.wrapping_add(i as u64));
+                seq.push(bases[(s & 3) as usize]);
+                qual.push(if s.trailing_zeros() >= 5 && (seed & 1) == 1 {
+                    b'#'
+                } else {
+                    b'I'
+                });
+            }
+            let r1 = PackedRead2Bit::from_ascii(&seq, &qual);
+            let r2 = r1.revcomp();
+            for r in [&r1, &r2] {
+                let got = best_ry_syncmer_pivot(r);
+                let exp = reference_ry_pivot(r);
+                assert_eq!(
+                    (got.hash46, got.stagger_delta, got.flank_sketch10, got.is_rc),
+                    (exp.hash46, exp.stagger_delta, exp.flank_sketch10, exp.is_rc)
+                );
+            }
+            let k_fwd = extract_fragment_sort_key(&r1, &r2, 42);
+            let k_rev = extract_fragment_sort_key(&r2, &r1, 42);
+            assert_eq!(k_fwd.sort_key, k_rev.sort_key);
+        }
+    }
 }
