@@ -380,6 +380,9 @@ fn ln_gamma(x: f64) -> f64 {
         9.984_369_578_019_572e-6,
         1.505_632_735_149_311_6e-7,
     ];
+    if x < 1.0 {
+        return ln_gamma(x + 1.0) - x.max(1e-300).ln();
+    }
     let z = x - 1.0;
     let mut sum = COEFFS[0];
     for (i, &c) in COEFFS[1..].iter().enumerate() {
