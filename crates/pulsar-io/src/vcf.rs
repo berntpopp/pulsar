@@ -114,6 +114,7 @@ pub fn format_phased_vcf(
     let mut s = String::with_capacity(1_024 + variants.len() * 96);
     s.push_str("##fileformat=VCFv4.3\n##source=PULSAR\n");
     s.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
+    s.push_str("##FILTER=<ID=RNA_EDIT,Description=\"Post-transcriptional ADAR A-to-I or APOBEC C-to-U RNA editing site\">\n");
     s.push_str("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Clean exonic read depth\">\n");
     s.push_str(
         "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
@@ -150,9 +151,15 @@ pub fn format_phased_vcf(
         } else {
             ("0/1", ".".to_owned(), String::new())
         };
+        let filt = match v.class {
+            pulsar_core::phasing::VariantClass::GermlineHet
+            | pulsar_core::phasing::VariantClass::GermlineHomAlt => "PASS",
+            pulsar_core::phasing::VariantClass::RnaEditAtoI
+            | pulsar_core::phasing::VariantClass::RnaEditCtoU => "RNA_EDIT",
+        };
         let _ = writeln!(
             s,
-            "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\tPASS\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:GQ\t{gt}:{ps_fmt}:{}:{},{}:{}",
+            "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\t{filt}\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:GQ\t{gt}:{ps_fmt}:{}:{},{}:{}",
             v.gq, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.gq
         );
     }

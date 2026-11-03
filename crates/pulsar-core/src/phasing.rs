@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
+use crate::aligner_long_cigar::orient_seq;
 use crate::phasing_indel::{
     DiscoveredRnaIndel, discover_and_phase_rna_indels, infer_gtf_site_strand, infer_read_tx_strand,
 };
@@ -163,6 +164,8 @@ pub struct NativePhasingReport {
     pub cis_asj_count: usize,
     pub ase_driven_count: usize,
     pub refine_report: SpliceRefineReport,
+    #[serde(skip)]
+    pub exonic_spans: Vec<(u8, u32, u32)>,
 }
 
 #[derive(Default, Copy, Clone)]
@@ -197,6 +200,17 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     };
     let indels = discover_and_phase_rna_indels(index, reads, alignments, &read_ps_tags, cfg);
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
+    let exonic_spans: Vec<(u8, u32, u32)> = alignments
+        .iter()
+        .flatten()
+        .filter(|a| a.mapq >= 15)
+        .flat_map(|a| {
+            a.spans
+                .iter()
+                .filter(|s| s.end > s.start)
+                .map(move |s| (a.chrom_id, s.start, s.end))
+        })
+        .collect();
     let count_cls = |c| variants.iter().filter(|v| v.class == c).count();
     let count_asj = |c| asj_rows.iter().filter(|r| r.classification == c).count();
     NativePhasingReport {
@@ -211,6 +225,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
         phase_sets,
         asj_rows,
         refine_report: SpliceRefineReport::default(),
+        exonic_spans,
     }
 }
 
@@ -221,28 +236,7 @@ fn build_oriented_reads<S: AsRef<[u8]> + Sync>(
     reads
         .par_iter()
         .zip(alignments.par_iter())
-        .map(|(r, aln)| {
-            let seq = r.as_ref();
-            if aln.as_ref().is_some_and(|a| a.is_rc) {
-                seq.iter()
-                    .rev()
-                    .map(|&b| match b.to_ascii_uppercase() {
-                        b'A' => b'T',
-                        b'C' => b'G',
-                        b'G' => b'C',
-                        b'T' | b'U' => b'A',
-                        _ => b'N',
-                    })
-                    .collect()
-            } else {
-                seq.iter()
-                    .map(|&b| match b.to_ascii_uppercase() {
-                        b'U' => b'T',
-                        other => other,
-                    })
-                    .collect()
-            }
-        })
+        .map(|(r, aln)| orient_seq(r.as_ref(), aln.as_ref().is_some_and(|a| a.is_rc)))
         .collect()
 }
 
@@ -256,7 +250,7 @@ fn discover_candidate_sites(
         .par_iter()
         .zip(alignments.par_iter())
         .fold(FxHashMap::default, |mut acc, (seq, aln_opt)| {
-            if let Some(aln) = aln_opt
+            if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
                 && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
             {
                 let strand = infer_read_tx_strand(chr, aln);
@@ -280,6 +274,9 @@ fn discover_candidate_sites(
         let Some(chr) = index.chroms.get(cid as usize) else {
             continue;
         };
+        if !chr.annotated_donors.is_empty() && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count {
+            continue;
+        }
         let r_b = chr.ref_seq[pos as usize].to_ascii_uppercase();
         let (mut best_b, mut best_cnt) = (b'N', 0u32);
         for (idx, &b) in b"ACGT".iter().enumerate() {
@@ -526,7 +523,7 @@ fn collect_site_reads(
         .zip(alignments.par_iter())
         .map(|(seq, aln_opt)| {
             let mut obs = Vec::new();
-            if let Some(aln) = aln_opt
+            if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
                 && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
             {
                 probe_read_at_candidates(chr, seq, aln, (cand_sites, sj_margin), &mut |s, alt| {

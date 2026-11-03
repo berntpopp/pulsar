@@ -492,14 +492,20 @@ impl H9LargeCohortReport {
 
     #[rustfmt::skip]
     fn write_h9b_table(&self, s: &mut String) {
+        let n_sg = self.sgnex_samples.len();
         let _ = writeln!(
             s,
-            "## 3. `H9B` — `SG-NEx` & `1000G` Whole-Genome Long-Read Cohort (`{}` Reads, `{:.0} reads/s`, `{:.2} Mbp/s`)\n\n\
+            "## 3. `H9B` — `SG-NEx` & `1000G` Whole-Genome Long-Read Cohort (`N = {n_sg}`, `{}` Reads, `{:.0} reads/s`, `{:.2} Mbp/s`)\n\n\
              | Sample | Protocol | Reads (Mapped / Spliced) | Het SNPs (Indels) | `A-to-I` | `PS` (Phased Reads) | Snapped / `1.1-Pass` | `ASJ` (`Cis`) | Time (`ms`) | Throughput |\n\
              |---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
             self.sgnex_total_reads, self.sgnex_overall_reads_per_sec, self.sgnex_overall_mbp_per_sec
         );
-        for c in &self.sgnex_samples {
+        let iter: Box<dyn Iterator<Item = _>> = if n_sg <= 25 {
+            Box::new(self.sgnex_samples.iter())
+        } else {
+            Box::new(self.sgnex_samples[..15].iter().chain(&self.sgnex_samples[n_sg - 5..]))
+        };
+        for c in iter {
             let _ = writeln!(
                 s,
                 "| `{}` | {} | {} ({} / {}) | {} ({}) | {} | {} ({}) | {} / {} | {} ({}) | {:.1} | {:.0} r/s ({:.2} Mbp/s) |",
@@ -507,6 +513,12 @@ impl H9LargeCohortReport {
                 c.germline_het_snps, c.phased_indels, c.rna_edit_atoi, c.phase_sets, c.phased_reads,
                 c.snapped_junctions, c.rescued_softclips, c.asj_junctions, c.cis_asj_count,
                 c.align_phase_ms, c.reads_per_sec, c.mbp_per_sec
+            );
+        }
+        if n_sg > 25 {
+            let _ = writeln!(
+                s,
+                "\n_Showing 20 representative samples out of {n_sg}; all {n_sg} per-sample records are stored in `results/raw/H9_large_scale_cohorts.json`._"
             );
         }
         let _ = writeln!(s);

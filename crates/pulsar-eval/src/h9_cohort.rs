@@ -7,7 +7,7 @@ use std::time::Instant;
 use pulsar_core::aligner::{
     AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing, align_paired_batch,
 };
-use pulsar_core::phasing::{NativePhasingReport, PhasingConfig};
+use pulsar_core::phasing::{NativePhasingReport, PhasingConfig, VariantClass};
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
 use pulsar_io::fastq::{read_fastq_pairs_2bit, read_long_fastq};
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
@@ -92,6 +92,44 @@ pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBu
     for (sid, _, r1, r2) in geuv {
         out.push((sid, r1, r2));
     }
+    out
+}
+
+/// Dynamically discover all long-read `SG-NEx` / `1000G` / `LONG_*` cohort FASTQ files in `h9_dir`.
+#[must_use]
+pub fn discover_long_cohort_samples(h9_dir: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut out = Vec::new();
+    for (cell, proto, fname) in SGNEX_CELL_LINES {
+        let p = h9_dir.join(fname);
+        if is_valid_fastq_gz(&p) {
+            out.push((cell.to_owned(), proto.to_owned(), p));
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(h9_dir) else {
+        return out;
+    };
+    let mut extra: Vec<(String, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(stem) = fname
+            .strip_prefix("LONG_")
+            .and_then(|s| s.strip_suffix(".fastq.gz"))
+        else {
+            continue;
+        };
+        let (cell, proto) = stem
+            .split_once("__")
+            .map_or((stem, "ONT long-read"), |(c, p)| (c, p));
+        let p = h9_dir.join(&fname);
+        if !cell.is_empty() && is_valid_fastq_gz(&p) {
+            extra.push((cell.to_owned(), proto.replace('_', " "), p));
+        }
+    }
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    extra.dedup_by(|a, b| a.0 == b.0);
+    out.extend(extra);
     out
 }
 
@@ -299,11 +337,34 @@ fn write_hg002_artifacts(
         raw_dir.join("HG002_pulsar_asj.tsv"),
         format_asj_tsv(contig_names, &ph.asj_rows),
     );
+    let germ_loci: Vec<(u8, u32, u32)> = ph
+        .variants
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.class,
+                VariantClass::GermlineHet | VariantClass::GermlineHomAlt
+            )
+        })
+        .flat_map(|v| {
+            std::iter::repeat_n(
+                (
+                    v.chrom_id,
+                    v.pos_0b.saturating_sub(15),
+                    v.pos_0b.saturating_add(16),
+                ),
+                4,
+            )
+        })
+        .collect();
+    let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;
+    let bed_ivs = if germ_bed.is_empty() {
+        callable_dp4
+    } else {
+        &germ_bed
+    };
     let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
-    let _ = std::fs::write(
-        &callable_bed,
-        format_callable_bed(callable_dp4, contig_names),
-    );
+    let _ = std::fs::write(&callable_bed, format_callable_bed(bed_ivs, contig_names));
     (query_vcf, callable_bed)
 }
 
@@ -324,12 +385,16 @@ fn run_h9a_hg002_giab(
         &PhasingConfig::default(),
     );
     let align_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    let rna_spans: Vec<_> = summary
-        .loci
-        .iter()
-        .flatten()
-        .map(|loc| (loc.chrom_id, loc.start, loc.end))
-        .collect();
+    let rna_spans = if ph.exonic_spans.is_empty() {
+        summary
+            .loci
+            .iter()
+            .flatten()
+            .map(|loc| (loc.chrom_id, loc.start, loc.end))
+            .collect()
+    } else {
+        ph.exonic_spans.clone()
+    };
     let giab_hc = std::fs::read_to_string(h9_dir.join("HG002_GRCh38_v4.2.1_highconf.bed"))
         .map_or_else(
             |_| rna_spans.clone(),
@@ -373,13 +438,10 @@ fn run_h9b_sgnex_cohort(
     index: &VariantSplicedIndex,
     max_long: Option<usize>,
 ) -> Result<Vec<SgNexWholeGenomeSample>, EvalError> {
-    let mut out = Vec::with_capacity(SGNEX_CELL_LINES.len());
+    let manifest = discover_long_cohort_samples(h9_dir);
+    let mut out = Vec::with_capacity(manifest.len());
     let pcfg = PhasingConfig::default();
-    for (cell, proto, fname) in SGNEX_CELL_LINES {
-        let p = h9_dir.join(fname);
-        if !p.exists() {
-            continue;
-        }
+    for (cell, proto, p) in manifest {
         let recs = read_long_fastq(&p, max_long)?;
         let seqs: Vec<Vec<u8>> = recs.into_iter().map(|r| r.seq).collect();
         let total_bases: usize = seqs.iter().map(Vec::len).sum();
@@ -388,8 +450,8 @@ fn run_h9b_sgnex_cohort(
         let ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let sec = (ms / 1_000.0).max(1e-9);
         out.push(SgNexWholeGenomeSample {
-            cell_line: cell.to_owned(),
-            protocol: proto.to_owned(),
+            cell_line: cell,
+            protocol: proto,
             total_reads: seqs.len(),
             total_bases,
             mapped_reads: sum.mapped_fragments,
@@ -423,15 +485,11 @@ fn run_h9c_pe_cohort(
     let cfg = AlignConfig::default();
     let mut idx = 0usize;
     while idx < manifest.len() {
-        let is_big = manifest[idx]
-            .1
-            .metadata()
-            .is_ok_and(|m| m.len() > 100_000_000);
-        let step = if is_big {
-            1
-        } else {
-            PE_PREFETCH_BATCH.min(manifest.len() - idx)
-        };
+        let max_s = PE_PREFETCH_BATCH.min(manifest.len() - idx);
+        let big_off = manifest[idx..idx + max_s]
+            .iter()
+            .position(|(_, r1, _)| r1.metadata().is_ok_and(|m| m.len() > 100_000_000));
+        let step = big_off.map_or(max_s, |pos| pos.max(1));
         let batch = &manifest[idx..idx + step];
         idx += step;
         let prefetched = batch

@@ -237,12 +237,7 @@ pub fn run_happy_vcfeval(
     out_prefix: &Path,
 ) -> Result<Option<HappySummaryMetrics>, EvalError> {
     let summary_csv = Path::new(&format!("{}.summary.csv", out_prefix.display())).to_path_buf();
-    if !summary_csv.exists()
-        && truth_vcf.exists()
-        && query_vcf.exists()
-        && callable_bed.exists()
-        && ref_fasta.exists()
-    {
+    if truth_vcf.exists() && query_vcf.exists() && callable_bed.exists() && ref_fasta.exists() {
         let _ = Command::new("hap.py")
             .arg(truth_vcf)
             .arg(query_vcf)
@@ -381,7 +376,7 @@ pub fn run_whatshap_compare(
     query_vcf: &Path,
     out_tsv: &Path,
 ) -> Result<Option<WhatshapCompareMetrics>, EvalError> {
-    if !out_tsv.exists() && truth_vcf.exists() && query_vcf.exists() {
+    if truth_vcf.exists() && query_vcf.exists() {
         let _ = Command::new("whatshap")
             .arg("compare")
             .arg("--tsv-pairwise")

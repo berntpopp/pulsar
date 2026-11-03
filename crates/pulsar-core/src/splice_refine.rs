@@ -147,11 +147,8 @@ fn score_reverse_pwm(ref_seq: &[u8], d: usize, a: usize, core: (u8, u8, u8, u8))
     }
 }
 
-/// Run the full 4-stage splice refinement pipeline on a cohort of long-read alignments in-place:
-/// 1. `ESPRESSO_C` cohort junction snapping (`±10 bp` jitter elimination),
-/// 2. Seedless `AG..GT` gap-bridge micro-exon (`3..27 bp`) recovery,
-/// 3. "1.1-Pass" deferred soft-clip (`5..24 bp`) novel-junction rescue,
-/// 4. Split-chain gene fusion (`SA:Z`) & `circRNA` back-splicing (`BSJ`) detection.
+/// Run the 4-stage splice refinement pipeline (`ESPRESSO_C` snapping, micro-exon recovery,
+/// `1.1-Pass` soft-clip rescue, and fusion/`circRNA` `BSJ` detection) on long-read alignments in-place.
 pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
@@ -268,20 +265,23 @@ fn build_consensus_junctions(
     alignments: &[Option<LongReadAlignment>],
 ) -> (JuncCountMap, Vec<(u8, u32, u32, SpliceStrand)>) {
     let mut junc_counts: JuncCountMap = FxHashMap::default();
-    for (cid, chr) in index.chroms.iter().enumerate() {
-        let Ok(c_u8) = u8::try_from(cid) else {
-            continue;
-        };
-        for &(don, acc, strand) in &chr.annotated_donors {
-            junc_counts.insert((c_u8, don, acc), (100, strand));
-        }
-    }
     for aln in alignments.iter().flatten() {
         for j in &aln.junctions {
             let entry = junc_counts
                 .entry((aln.chrom_id, j.donor_pos, j.acceptor_pos))
                 .or_insert((0, j.strand));
             entry.0 = entry.0.saturating_add(1);
+        }
+    }
+    let observed_keys: Vec<(u8, u32)> = junc_counts.keys().map(|&(c, d, _)| (c, d)).collect();
+    for (cid, d_pos) in observed_keys {
+        if let Some(chr) = index.chroms.get(usize::from(cid)) {
+            let (lo, hi) = (d_pos.saturating_sub(15), d_pos.saturating_add(15));
+            let s = chr.annotated_donors.partition_point(|&(d, _, _)| d < lo);
+            for &(don, acc, strand) in chr.annotated_donors[s..].iter().take_while(|d| d.0 <= hi) {
+                let e = junc_counts.entry((cid, don, acc)).or_insert((0, strand));
+                e.0 = e.0.saturating_add(100);
+            }
         }
     }
     let mut consensus: Vec<_> = junc_counts
@@ -307,6 +307,9 @@ pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
         .zip(alignments.par_iter())
         .map(|(read, aln_opt)| {
             let aln = aln_opt.as_ref()?;
+            if aln.spans.len() < 2 || aln.junctions.is_empty() {
+                return None;
+            }
             let chr = index.chroms.get(usize::from(aln.chrom_id))?;
             let seq = orient_seq(read.as_ref(), aln.is_rc);
             find_read_microexon(&chr.ref_seq, &seq, aln)

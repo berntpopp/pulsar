@@ -19,19 +19,12 @@ pub(crate) fn try_build_hom_alt_variant(
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
     let dp = ref_cnt + alt_cnt;
-    if dp < 8 {
+    if dp < 18 || ref_cnt > 0 || strand == SpliceStrand::Unknown {
         return None;
     }
     let af = f64::from(alt_cnt) / f64::from(dp);
     let gq = compute_hom_alt_gq(ref_cnt, alt_cnt);
-    if af < 0.88 || gq < 24 {
-        return None;
-    }
-    let is_trans = matches!(
-        (ref_b, alt_b),
-        (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
-    );
-    if is_trans && (dp < 10 || ref_cnt > 0 || is_rna_mod_motif(index, cid, pos)) {
+    if af < 0.95 || gq < 50 || is_rna_mod_motif(index, cid, pos) {
         return None;
     }
     Some(DiscoveredRnaVariant {
@@ -163,19 +156,31 @@ fn build_linkage_adjacency(
         let denom = r1 * r0 * c1 * c0;
         let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
         let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
-        if variants[u].depth >= 12 && variants[v].depth >= 12 && tot >= 4 && r2 < 0.40 {
+        if variants[u].depth >= 12
+            && variants[v].depth >= 12
+            && variants[u].gq < 95
+            && variants[v].gq < 95
+            && tot >= 4
+            && r2 < 0.40
+        {
             has_disc_hc[u] = true;
             has_disc_hc[v] = true;
         }
         let bi_hap = (d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1);
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
-        if bi_hap && (variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap)) {
+        if r2 >= 0.65
+            && bi_hap
+            && (variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap))
+        {
             best_r2[u] = best_r2[u].max(r2);
         }
-        if bi_hap && (variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap)) {
+        if r2 >= 0.65
+            && bi_hap
+            && (variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap))
+        {
             best_r2[v] = best_r2[v].max(r2);
         }
-        if r2 >= 0.25 && bi_hap {
+        if r2 >= 0.65 && bi_hap {
             let j_uv = (n00 + n11).cast_signed() - (n10 + n01).cast_signed();
             adj[u].push((v, j_uv));
             adj[v].push((u, j_uv));
@@ -309,14 +314,24 @@ fn summarize_ps_transitions(
             (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
         );
         let entry = ps_stats.entry((v.chrom_id, ps)).or_default();
-        if !is_tr {
+        if !is_tr && v.alt_count >= 3 && v.linkage_r2 >= 0.75 {
             entry.0 = true;
         }
-        if v.alt_count >= 4 {
+        if v.alt_count >= 5 && v.linkage_r2 >= 0.80 {
             entry.1 += 1;
         }
     }
     ps_stats
+}
+
+fn is_editing_base_pair(v: &DiscoveredRnaVariant, unk_ok: bool) -> (bool, bool) {
+    let f_ok = v.strand == SpliceStrand::Forward || (v.strand == SpliceStrand::Unknown && unk_ok);
+    let r_ok = v.strand == SpliceStrand::Reverse;
+    let is_atoi = (v.ref_base == b'A' && v.alt_base == b'G' && f_ok)
+        || (v.ref_base == b'T' && v.alt_base == b'C' && r_ok);
+    let is_ctou = (v.ref_base == b'C' && v.alt_base == b'T' && f_ok)
+        || (v.ref_base == b'G' && v.alt_base == b'A' && r_ok);
+    (is_atoi, is_ctou)
 }
 
 fn classify_rna_editing(
@@ -334,28 +349,25 @@ fn classify_rna_editing(
             .phase_set_1b
             .and_then(|ps| ps_stats.get(&(v.chrom_id, ps)).copied())
             .unwrap_or((false, 0));
-        let hc_partners = hc_cnt.saturating_sub(u32::from(v.alt_count >= 4));
-        let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45;
-        let low_af_unphased = v.phase_set_1b.is_none() && v.af < 0.35;
-        let disc_hc = v.depth >= 12 && has_disc_hc[idx];
-        let weak_tr_ps = v.depth >= 12
-            && v.phase_set_1b.is_some()
-            && !has_tv
-            && (hc_partners == 0 || v.linkage_r2 < 0.70);
+        let hc_partners =
+            hc_cnt.saturating_sub(u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80));
+        let has_gtf_introns = index
+            .chroms
+            .get(usize::from(v.chrom_id))
+            .is_some_and(|c| !c.annotated_donors.is_empty());
+        let hc_unphased =
+            v.depth >= 25 && v.alt_count >= 10 && (0.37..=0.60).contains(&v.af) && v.gq >= 95;
+        let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
+        let low_af_unphased =
+            v.phase_set_1b.is_none() && (v.af < 0.35 || (has_gtf_introns && !hc_unphased));
+        let disc_hc = v.depth >= 12 && has_disc_hc[idx] && !hc_unphased;
+        let weak_tr_ps =
+            v.phase_set_1b.is_some() && !has_tv && (hc_partners < 2 || v.linkage_r2 < 0.75);
         let mod_motif = v.depth >= 12
             && v.linkage_r2 < 0.70
             && v.af < 0.40
             && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
-        let is_atoi = (v.ref_base == b'A'
-            && v.alt_base == b'G'
-            && (v.strand == SpliceStrand::Forward
-                || (v.strand == SpliceStrand::Unknown && weak_phase)))
-            || (v.ref_base == b'T' && v.alt_base == b'C' && v.strand == SpliceStrand::Reverse);
-        let is_ctou = (v.ref_base == b'C'
-            && v.alt_base == b'T'
-            && (v.strand == SpliceStrand::Forward
-                || (v.strand == SpliceStrand::Unknown && weak_phase)))
-            || (v.ref_base == b'G' && v.alt_base == b'A' && v.strand == SpliceStrand::Reverse);
+        let (is_atoi, is_ctou) = is_editing_base_pair(v, weak_phase || weak_tr_ps);
         if (is_atoi || is_ctou)
             && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif)
         {
@@ -366,6 +378,12 @@ fn classify_rna_editing(
             };
             v.phase_set_1b = None;
             v.alt_on_hap1 = false;
+        } else if has_gtf_introns && v.phase_set_1b.is_none() && !hc_unphased {
+            v.class = if matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C')) {
+                VariantClass::RnaEditAtoI
+            } else {
+                VariantClass::RnaEditCtoU
+            };
         }
     }
 }

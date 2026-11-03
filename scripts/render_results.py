@@ -79,13 +79,21 @@ def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
         "| Sample | Protocol | Reads (Mapped / Spliced) | Het SNPs (Indels) | `A-to-I` | `PS` (Phased Reads) | Snapped / `1.1-Pass` | `ASJ` (`Cis`) | Time (`ms`) | Throughput |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for s in data.get("sgnex_samples", []):
+    sg_samples = data.get("sgnex_samples", [])
+    n_sg = len(sg_samples)
+    sg_show = sg_samples if n_sg <= 25 else (sg_samples[:15] + sg_samples[-5:])
+    for s in sg_show:
         lines.append(
             f"| `{s['cell_line']}` | {s['protocol']} | {s['total_reads']} ({s['mapped_reads']} / {s['spliced_reads']}) | "
             f"{s['germline_het_snps']} ({s['phased_indels']}) | {s['rna_edit_atoi']} | {s['phase_sets']} ({s['phased_reads']}) | "
             f"{s['snapped_junctions']} / {s['rescued_softclips']} | {s['asj_junctions']} ({s['cis_asj_count']}) | "
             f"{s['align_phase_ms']:.1f} | {s['reads_per_sec']:.0f} r/s ({s['mbp_per_sec']:.2f} Mbp/s) |"
         )
+    if n_sg > 25:
+        lines.extend([
+            "",
+            f"_Showing 20 representative samples out of {n_sg}; all {n_sg} per-sample records are stored in `results/raw/H9_large_scale_cohorts.json`._",
+        ])
     lines.extend([
         "",
         f"## 4. `H9C` — `Geuvadis` + `MAGE` + `HG002` Illumina PE Cohort (`N = {len(data.get('pe_samples', []))}`, `{data.get('pe_total_fragments')}` PE Frags, `{data.get('pe_overall_fragments_per_sec', 0):.0f} frags/s`)",
