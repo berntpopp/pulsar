@@ -28,8 +28,8 @@ pulsar-eval  (H1–H4 hardware smoke-test suite, truth_eval ground-truth scorer,
 pulsar-cli   (`pulsar` binary: `index`, `align`, `smoke [h1..h5|h7|h8|h9|all]`, `bench [--pair|--long]`, and `ga4gh-header`)
 ```
 
-- **Safety & `unsafe` Audit (`#12`):** `unsafe_code = "deny"` is enforced workspace-wide via `Cargo.toml`. Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in two isolated modules:
-  1. `crates/pulsar-core/src/simd.rs` — runtime `is_x86_feature_detected!("avx2")`-dispatched SIMD intrinsics, each accompanied by `// SAFETY:` invariants and parity tests against a safe scalar reference oracle.
+- **Safety & `unsafe` Audit (`#12`):** `unsafe_code = "deny"` is enforced workspace-wide via `Cargo.toml`. Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in four isolated SIMD / hugepage modules:
+  1. `crates/pulsar-core/src/simd.rs`, `crates/pulsar-core/src/realign_tier0.rs`, and `crates/pulsar-core/src/realign_myers.rs` — runtime `is_x86_feature_detected!("avx2")` / `"popcnt"`-dispatched SIMD intrinsics, each accompanied by `// SAFETY:` invariants and parity tests against a safe scalar reference oracle.
   2. `crates/pulsar-io/src/hugepage.rs` — Linux `mmap` / `MAP_HUGETLB` / `madvise` page allocation and zero-copy `.pidx` index mapping with header magic, version, and byte-length bounds checks before slice construction.
 - **Method Naming Honesty (`#10`, `#12`):** PULSAR's built-in multi-sample splicing outlier caller is an **Intron-Jaccard Beta-Binomial Screen** (leave-one-out cohort mean excluding low-coverage samples, per-junction MLE overdispersion $\hat{\rho}$, and exact log-space Beta-Binomial two-sided tail $p$-values with Benjamini-Hochberg FDR control). It does not fit the denoising autoencoder of R/Bioconductor `FRASER 2.0` (Scheller et al., 2023), which is used strictly as an external black-box comparator oracle.
 
