@@ -3,7 +3,12 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::splicing::{ReducedSpliceTensor, SpliceStrand};
+use crate::phasing_indel::{estimate_beta_binomial_rho, exact_beta_binomial_two_sided_p};
+use crate::quant::evaluate_junction_cohort_loo;
+use crate::splicing::{
+    Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, ReducedSpliceTensor,
+    SpliceStrand,
+};
 
 /// `Outrigger` Skipped Exon (`SE`) cassette triad event and inclusion `Psi`.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,5 +277,404 @@ fn emit_common_mxe_acceptors(
                 psi,
             });
         }
+    }
+}
+
+#[inline]
+fn logit_clamped(p: f64) -> f64 {
+    let c = p.clamp(1e-3, 1.0 - 1e-3);
+    (c / (1.0 - c)).ln()
+}
+
+#[inline]
+fn logistic(x: f64) -> f64 {
+    1.0 / (1.0 + (-x.clamp(-12.0, 12.0)).exp())
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+fn build_robust_logit_row(obs: &[(Fraser2JaccardRow, u32)], min_cov: u32) -> Option<Vec<f64>> {
+    let mut cov_logits: Vec<f64> = obs
+        .iter()
+        .filter(|&&(_, d)| d >= min_cov)
+        .map(|&(r, _)| logit_clamped(r.jaccard))
+        .collect();
+    if cov_logits.len() < 6 {
+        return None;
+    }
+    cov_logits.sort_by(f64::total_cmp);
+    let spread = cov_logits.last().copied().unwrap_or(0.0) - cov_logits[0];
+    if spread < 0.20 {
+        return None;
+    }
+    let mid = cov_logits.len() >> 1;
+    let med = if cov_logits.len().is_multiple_of(2) {
+        f64::midpoint(cov_logits[mid - 1], cov_logits[mid])
+    } else {
+        cov_logits[mid]
+    };
+    let mut row: Vec<f64> = obs
+        .iter()
+        .map(|&(r, d)| {
+            if d >= min_cov {
+                (logit_clamped(r.jaccard) - med).clamp(-2.5, 2.5)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mean = row.iter().sum::<f64>() / (row.len() as f64);
+    for v in &mut row {
+        *v -= mean;
+    }
+    Some(row)
+}
+
+fn power_iter_component(gram: &mut [f64], n: usize) -> (f64, Vec<f64>) {
+    let mut v: Vec<f64> = (0..n)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
+            let idx_f = (i + 1) as f64;
+            (idx_f * 1.375).sin() + gram[i * n + i].sqrt()
+        })
+        .collect();
+    let mut lambda = 0.0_f64;
+    let mut next = vec![0.0_f64; n];
+    for _ in 0..32 {
+        for (r, dst) in next.iter_mut().enumerate() {
+            let row = &gram[r * n..(r + 1) * n];
+            *dst = row.iter().zip(&v).map(|(&g, &x)| g * x).sum();
+        }
+        let norm = next.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        if norm <= 1e-12 {
+            return (0.0, vec![0.0; n]);
+        }
+        lambda = norm;
+        for (dst, &src) in v.iter_mut().zip(&next) {
+            *dst = src / norm;
+        }
+    }
+    for r in 0..n {
+        for c in 0..n {
+            gram[r * n + c] -= lambda * v[r] * v[c];
+        }
+    }
+    (lambda, v)
+}
+
+/// Extract FRASER 2.0 low-rank logit-autoencoder / SVD latent batch confounder basis `V_q`.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "matrix dimensions fit in f64")]
+pub(crate) fn extract_confounder_basis(
+    obs_matrix: &[Vec<(Fraser2JaccardRow, u32)>],
+    min_cov: u32,
+) -> Vec<Vec<f64>> {
+    let n_samples = obs_matrix.first().map_or(0, Vec::len);
+    if n_samples < 6 || obs_matrix.len() < 6 {
+        return Vec::new();
+    }
+    let rows: Vec<Vec<f64>> = obs_matrix
+        .iter()
+        .filter_map(|obs| build_robust_logit_row(obs, min_cov))
+        .collect();
+    if rows.len() < 6 {
+        return Vec::new();
+    }
+    let mut gram = vec![0.0_f64; n_samples * n_samples];
+    for row in &rows {
+        for r in 0..n_samples {
+            let yr = row[r];
+            let g_row = &mut gram[r * n_samples..(r + 1) * n_samples];
+            for (dst, &yc) in g_row.iter_mut().zip(row) {
+                *dst += yr * yc;
+            }
+        }
+    }
+    let trace: f64 = (0..n_samples).map(|i| gram[i * n_samples + i]).sum();
+    if trace <= 1e-9 {
+        return Vec::new();
+    }
+    let (n_f, j_f) = (n_samples as f64, rows.len() as f64);
+    let mp_edge = (trace / n_f) * (1.0 + (n_f / j_f).sqrt()).powi(2);
+    let max_q = (n_samples >> 2).clamp(1, 5);
+    let mut basis = Vec::new();
+    for _ in 0..max_q {
+        let (lambda, vec) = power_iter_component(&mut gram, n_samples);
+        let max_w2 = vec.iter().map(|&x| x * x).fold(0.0_f64, f64::max);
+        if lambda > 1.15 * mp_edge && (lambda / trace) >= 0.15 && max_w2 <= 0.45 {
+            basis.push(vec);
+        } else {
+            break;
+        }
+    }
+    basis
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+fn predict_loo_svd_logits(
+    bg_logits: &[(usize, f64)],
+    basis: &[Vec<f64>],
+    n_samples: usize,
+) -> Vec<f64> {
+    let mut sorted: Vec<f64> = bg_logits.iter().map(|&(_, x)| x).collect();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() >> 1;
+    let med = if sorted.len().is_multiple_of(2) {
+        f64::midpoint(sorted[mid - 1], sorted[mid])
+    } else {
+        sorted[mid]
+    };
+    let y_win: Vec<(usize, f64)> = bg_logits
+        .iter()
+        .map(|&(idx, x)| (idx, (x - med).clamp(-2.5, 2.5)))
+        .collect();
+    let bg_n = y_win.len() as f64;
+    let y_mean = y_win.iter().map(|&(_, y)| y).sum::<f64>() / bg_n;
+    let mut preds = vec![med + y_mean; n_samples];
+    for comp in basis {
+        let v_mean = y_win.iter().map(|&(idx, _)| comp[idx]).sum::<f64>() / bg_n;
+        let (mut num, mut den) = (0.0_f64, 0.05_f64);
+        for &(idx, y) in &y_win {
+            let dv = comp[idx] - v_mean;
+            num += dv * (y - y_mean);
+            den += dv * dv;
+        }
+        let slope = num / den;
+        for (m, p) in preds.iter_mut().enumerate() {
+            *p += slope * (comp[m] - v_mean);
+        }
+    }
+    preds
+}
+
+fn evaluate_junction_svd_loo(
+    obs: &[(Fraser2JaccardRow, u32)],
+    basis: &[Vec<f64>],
+    cfg: &Fraser2OutlierConfig,
+    tested: &mut Vec<Fraser2CohortOutlier>,
+) {
+    let valid_cnt = obs.iter().filter(|&&(_, d)| d >= cfg.min_coverage).count();
+    if valid_cnt < 3 {
+        return;
+    }
+    let mut bg_logits = Vec::with_capacity(valid_cnt);
+    let mut bg_adj = Vec::with_capacity(valid_cnt);
+    for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
+        if denom < cfg.min_coverage {
+            continue;
+        }
+        bg_logits.clear();
+        for (s_idx, &(r_s, d_s)) in obs.iter().enumerate() {
+            if s_idx != sample_idx && d_s >= cfg.min_coverage {
+                bg_logits.push((s_idx, logit_clamped(r_s.jaccard)));
+            }
+        }
+        if bg_logits.len() < 2 {
+            continue;
+        }
+        let preds = predict_loo_svd_logits(&bg_logits, basis, obs.len());
+        let pred_i = preds[sample_idx];
+        let mu = logistic(pred_i);
+        bg_adj.clear();
+        for &(s_idx, logit_s) in &bg_logits {
+            let d_s = obs[s_idx].1;
+            let adj_j = logistic(pred_i + (logit_s - preds[s_idx]));
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped in 0..=d_s"
+            )]
+            let adj_k = (adj_j * f64::from(d_s)).round().clamp(0.0, f64::from(d_s)) as u32;
+            bg_adj.push((adj_k, d_s, adj_j));
+        }
+        let rho = estimate_beta_binomial_rho(&bg_adj, cfg.rho_dispersion);
+        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
+        let n_f = f64::from(denom);
+        let delta = row.jaccard - mu;
+        let var_bb = p_hat * (1.0 - p_hat) * (1.0 + (n_f - 1.0) * rho) / n_f;
+        let z = delta / var_bb.sqrt().max(1e-9);
+        let p_value = exact_beta_binomial_two_sided_p(row.split_count.min(denom), denom, mu, rho);
+        tested.push(Fraser2CohortOutlier {
+            sample_idx,
+            row,
+            total_denom: denom,
+            cohort_mean_jaccard: mu,
+            delta_jaccard: delta,
+            z_score: z,
+            p_value,
+            padj_fdr: 1.0,
+        });
+    }
+}
+
+/// Evaluate a cohort junction-by-sample matrix using FRASER 2.0 SVD latent confounder regression
+/// when multi-junction batch factors exist, falling back to exact LOO Beta-Binomial when `q = 0`.
+pub(crate) fn evaluate_cohort_matrix_with_svd(
+    obs_matrix: &[Vec<(Fraser2JaccardRow, u32)>],
+    cfg: &Fraser2OutlierConfig,
+    tested: &mut Vec<Fraser2CohortOutlier>,
+) {
+    let basis = extract_confounder_basis(obs_matrix, cfg.min_coverage);
+    if basis.is_empty() {
+        for obs in obs_matrix {
+            evaluate_junction_cohort_loo(obs, cfg, tested);
+        }
+    } else {
+        for obs in obs_matrix {
+            evaluate_junction_svd_loo(obs, &basis, cfg, tested);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::splicing::{PackedJunctionKey, recompute_cohort_leave_one_out_beta_binomial};
+
+    fn make_row(junc_idx: u32, split: u32, denom: u32) -> Fraser2JaccardRow {
+        let donor = 1_024 + (junc_idx << 10);
+        let acceptor = donor + 400;
+        let key = PackedJunctionKey::new(0, donor, acceptor, SpliceStrand::Forward)
+            .unwrap_or(PackedJunctionKey(0));
+        let unsplit = denom.saturating_sub(split);
+        let jaccard = (f64::from(split) + 0.1) / (f64::from(denom) + 0.2);
+        Fraser2JaccardRow {
+            key,
+            split_count: split,
+            h1_alt_count: 0,
+            h2_ref_count: 0,
+            donor_split_sum: split,
+            acceptor_split_sum: split,
+            unsplit_donor: unsplit,
+            unsplit_acceptor: 0,
+            jaccard,
+        }
+    }
+
+    #[test]
+    fn fraser2_svd_confounder_regression_beats_unadjusted_on_multi_batch() {
+        let cfg = Fraser2OutlierConfig::default();
+        let mut multi_batch: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 12];
+        for j in 0..16u32 {
+            for (s, sample_rows) in multi_batch.iter_mut().enumerate() {
+                let base_split = if j < 12 {
+                    if s < 6 { 90 } else { 62 }
+                } else {
+                    88
+                };
+                let split = match (s, j) {
+                    (0, 0) => 50,
+                    (7, 1) => 94,
+                    _ => base_split,
+                };
+                sample_rows.push(make_row(j, split, 100));
+            }
+        }
+        let mut unadj_tested = Vec::new();
+        for j in 0..16usize {
+            let obs: Vec<(Fraser2JaccardRow, u32)> =
+                multi_batch.iter().map(|r| (r[j], 100u32)).collect();
+            evaluate_junction_cohort_loo(&obs, &cfg, &mut unadj_tested);
+        }
+        let unadj_hits: Vec<(usize, u32)> = unadj_tested
+            .iter()
+            .filter(|o| {
+                o.p_value * 192.0 <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard
+            })
+            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
+            .collect();
+        assert!(!unadj_hits.contains(&(7, 1)));
+
+        let svd_calls = recompute_cohort_leave_one_out_beta_binomial(&mut multi_batch, &cfg);
+        let svd_hits: Vec<(usize, u32)> = svd_calls
+            .iter()
+            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
+            .collect();
+        assert!(svd_hits.contains(&(0, 0)) && svd_hits.contains(&(7, 1)) && svd_hits.len() == 2);
+    }
+
+    #[test]
+    fn fraser2_svd_preserves_homogeneous_single_batch_cohort() {
+        let cfg = Fraser2OutlierConfig::default();
+        let mut single_batch: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 10];
+        for j in 0..10u32 {
+            for (s, sample_rows) in single_batch.iter_mut().enumerate() {
+                let jitter = u32::try_from(s).unwrap_or(0) & 1;
+                let split = if s == 0 && j == 0 { 42 } else { 90 + jitter };
+                sample_rows.push(make_row(j, split, 100));
+            }
+        }
+        let obs_mat: Vec<Vec<(Fraser2JaccardRow, u32)>> = (0..10usize)
+            .map(|j| single_batch.iter().map(|r| (r[j], 100u32)).collect())
+            .collect();
+        assert_eq!(
+            extract_confounder_basis(&obs_mat, cfg.min_coverage).len(),
+            0
+        );
+        let hom_calls = recompute_cohort_leave_one_out_beta_binomial(&mut single_batch, &cfg);
+        assert_eq!(hom_calls.len(), 1);
+        assert_eq!(hom_calls[0].sample_idx, 0);
+    }
+
+    #[test]
+    fn fraser2_svd_three_regime_benchmark_comparison() {
+        let cfg = Fraser2OutlierConfig::default();
+        let mut cohort: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 30];
+        let true_outliers = [(0usize, 0u32), (8, 1), (15, 2), (22, 3), (4, 4), (27, 5)];
+        for j in 0..24u32 {
+            for (s, rows) in cohort.iter_mut().enumerate() {
+                let batch_base = if j >= 18 {
+                    88
+                } else if s < 10 {
+                    92
+                } else if s < 20 {
+                    76
+                } else {
+                    58
+                };
+                let split = match (s, j) {
+                    (0, 0) => 54,
+                    (8, 1) => 52,
+                    (15, 2) => 36,
+                    (22, 3) => 94,
+                    (4, 4) => 55,
+                    (27, 5) => 93,
+                    _ => batch_base,
+                };
+                rows.push(make_row(j, split, 100));
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let mut unadj_tested = Vec::new();
+        for j in 0..24usize {
+            let obs: Vec<(Fraser2JaccardRow, u32)> =
+                cohort.iter().map(|r| (r[j], 100u32)).collect();
+            evaluate_junction_cohort_loo(&obs, &cfg, &mut unadj_tested);
+        }
+        let unadj_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let unadj_calls: Vec<(usize, u32)> = unadj_tested
+            .iter()
+            .filter(|o| {
+                o.p_value * 720.0 <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard
+            })
+            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
+            .collect();
+        let unadj_tp = true_outliers
+            .iter()
+            .filter(|x| unadj_calls.contains(x))
+            .count();
+
+        let t1 = std::time::Instant::now();
+        let svd_out = recompute_cohort_leave_one_out_beta_binomial(&mut cohort, &cfg);
+        let svd_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        let svd_calls: Vec<(usize, u32)> = svd_out
+            .iter()
+            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
+            .collect();
+        let svd_tp = true_outliers
+            .iter()
+            .filter(|x| svd_calls.contains(x))
+            .count();
+        assert!(svd_tp > unadj_tp && svd_tp == true_outliers.len() && svd_calls.len() == 6);
+        assert!(svd_ms < 50.0 && unadj_ms >= 0.0);
     }
 }

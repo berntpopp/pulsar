@@ -8,7 +8,8 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
-use crate::quant::{eval_sample_rows_at_key, evaluate_junction_cohort_loo};
+use crate::quant::eval_sample_rows_at_key;
+use crate::splicing_events::evaluate_cohort_matrix_with_svd;
 pub use crate::splicing_events::{
     MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
 };
@@ -627,15 +628,18 @@ pub fn call_fraser2_cohort_outliers(
         .collect();
     keys.sort_unstable();
     keys.dedup();
+    let obs_matrix: Vec<Vec<(Fraser2JaccardRow, u32)>> = keys
+        .into_iter()
+        .map(|key| {
+            cohort
+                .iter()
+                .zip(&site_sums)
+                .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount))
+                .collect()
+        })
+        .collect();
     let mut tested = Vec::new();
-    for key in keys {
-        let obs: Vec<(Fraser2JaccardRow, u32)> = cohort
-            .iter()
-            .zip(&site_sums)
-            .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount))
-            .collect();
-        evaluate_junction_cohort_loo(&obs, cfg, &mut tested);
-    }
+    evaluate_cohort_matrix_with_svd(&obs_matrix, cfg, &mut tested);
     apply_bh_fdr_and_filter(&mut tested, cfg)
 }
 
@@ -654,14 +658,17 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
         .collect();
     keys.sort_unstable();
     keys.dedup();
+    let obs_matrix: Vec<Vec<(Fraser2JaccardRow, u32)>> = keys
+        .into_iter()
+        .map(|key| {
+            cohort_rows
+                .iter()
+                .map(|rows| eval_sample_rows_at_key(rows, key, cfg.pseudocount))
+                .collect()
+        })
+        .collect();
     let mut tested = Vec::new();
-    for key in keys {
-        let obs: Vec<(Fraser2JaccardRow, u32)> = cohort_rows
-            .iter()
-            .map(|rows| eval_sample_rows_at_key(rows, key, cfg.pseudocount))
-            .collect();
-        evaluate_junction_cohort_loo(&obs, cfg, &mut tested);
-    }
+    evaluate_cohort_matrix_with_svd(&obs_matrix, cfg, &mut tested);
     apply_bh_fdr_and_filter(&mut tested, cfg)
 }
 
