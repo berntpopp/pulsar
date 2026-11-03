@@ -219,8 +219,10 @@ pub(crate) fn update_best_mate(best: &mut Option<MateAlignment>, mut cand: MateA
     if cmp.is_lt() {
         *best = Some(cand);
     } else if cmp.is_eq()
-        && (cand.chrom_id, cand.start_pos(), cand.end_pos(), cand.is_rc)
-            != (cur.chrom_id, cur.start_pos(), cur.end_pos(), cur.is_rc)
+        && (cand.chrom_id != cur.chrom_id
+            || cand.is_rc != cur.is_rc
+            || cand.start_pos().abs_diff(cur.start_pos()) > 16
+            || cand.end_pos().abs_diff(cur.end_pos()) > 16)
     {
         cur.nh = cur.nh.max(1).saturating_add(cand.nh);
     }

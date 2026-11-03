@@ -597,19 +597,18 @@ fn encode_single_span_indel_cigar(
     s5: u32,
     r_end: u32,
 ) -> Option<Vec<u32>> {
-    let s3 = read_len.saturating_sub(r_end);
-    let split = u32::from(m.indel_r_pos).clamp(s5 + 1, r_end - 1);
-    let m1 = split - s5;
+    let q_aligned = r_end.checked_sub(s5)?;
     let indel_len = u32::from(m.indel_delta.unsigned_abs());
-    let (indel_op, m2) = if m.indel_delta > 0 {
-        (2u32, r_end - split)
-    } else {
-        let rem = r_end.checked_sub(split + indel_len)?;
-        (1u32, rem)
-    };
-    if m1 == 0 || m2 == 0 {
+    let ins_q = if m.indel_delta < 0 { indel_len } else { 0 };
+    if q_aligned < ins_q + 2 {
         return None;
     }
+    let m1 = u32::from(m.indel_r_pos)
+        .saturating_sub(s5)
+        .clamp(1, q_aligned - ins_q - 1);
+    let m2 = q_aligned - m1 - ins_q;
+    let indel_op = if m.indel_delta < 0 { 1u32 } else { 2u32 };
+    let s3 = read_len.saturating_sub(r_end);
     let mut ops = Vec::with_capacity(5);
     if s5 > 0 {
         ops.push((s5 << 4) | 4);
