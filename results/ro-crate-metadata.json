@@ -26,7 +26,7 @@
       "@id": "./",
       "@type": "Dataset",
       "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
-      "datePublished": "2026-11-03T12:04:03.579639+00:00",
+      "datePublished": "2026-11-03T19:14:47.852818+00:00",
       "license": "MIT OR Apache-2.0",
       "nonCommercialExcludedDatasetIds": [
         "sgnex_a549_directcdna",
@@ -178,7 +178,7 @@
           "@id": "#run-smoke-1793689843"
         },
         {
-          "@id": "#run-smoke-1793700974"
+          "@id": "#run-smoke-1793731763"
         }
       ]
     },
@@ -715,16 +715,16 @@
       "sha256": "9050ca9af33eceb9e86f600a640bb6f7240c7f539c40886fb85cd3eb5f431c3a"
     },
     {
-      "@id": "#run-smoke-1793700974",
+      "@id": "#run-smoke-1793731763",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
         "version": "0.7.0",
-        "git_sha": "2f2150c45eaa",
+        "git_sha": "6df142b50bc5",
         "git_dirty": false,
-        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
+        "binary_sha256": "dc5760b9e92c27617dd8e1c3fa108de2c89c8aac7c74884b795f8154f2bc7918"
       },
       "command_line": [
         "pulsar",
@@ -738,14 +738,14 @@
         "cpu_model": "Intel(R) Xeon(R) Gold 6240R CPU @ 2.40GHz",
         "governor": "performance",
         "hostname": "hpc-node",
-        "kernel": "5.14.0-687.56.1.el9_8.x86_64",
-        "mem_total_gb": 376.010066986084,
+        "kernel": "5.14.0-687.61.1.el9_8.0.1.x86_64",
+        "mem_total_gb": 376.0100746154785,
         "n_cpus_allocated": 96,
         "os": "linux",
         "threads_used": 1
       },
       "scheduler": {
-        "job_id": "30794345",
+        "job_id": "30807043",
         "node_list": "hpc-node",
         "partition": "short",
         "scheduler_type": "slurm"
@@ -755,22 +755,22 @@
       "@id": "raw/H9_large_scale_cohorts.json.prov.json",
       "@type": "File",
       "name": "H9_large_scale_cohorts.json.prov.json",
-      "contentSize": 2183,
-      "sha256": "c09c96bdabfb80d997932771fdfda675ffbdb430b6a97c5e95c315d5bc1011c3"
+      "contentSize": 2190,
+      "sha256": "2cb33aa287c360259bad723bdaec68bf3b416df0e7e181728605dbd4b835eab3"
     },
     {
       "@id": "raw/B1_short_read_truth.json",
       "@type": "File",
       "name": "B1_short_read_truth.json",
-      "contentSize": 10176,
-      "sha256": "398931c87b7eaab39f4a3e873af227a5da50e756ee06da25028a47991bf4b6ae"
+      "contentSize": 10238,
+      "sha256": "82b1a6b88437c9eda66a6f1acac595cf0032a4bedc4a36ca50c49bb5915b34c9"
     },
     {
       "@id": "raw/B2_long_read_truth_and_sgnex.json",
       "@type": "File",
       "name": "B2_long_read_truth_and_sgnex.json",
-      "contentSize": 7028,
-      "sha256": "9f90cf21589cd182be1d6a8c773e3af977e3e3d75818c8e5647da9bcf0beefee"
+      "contentSize": 7150,
+      "sha256": "761f924f4d4dd96c788ea8d650f69642cdf3a62340082897c3cc034bfcedb5eb"
     },
     {
       "@id": "raw/B3_whole_genome_h6_and_hg002_drna.json",
@@ -797,8 +797,8 @@
       "@id": "raw/B6_splicing_outliers_cohort.json",
       "@type": "File",
       "name": "B6_splicing_outliers_cohort.json",
-      "contentSize": 779,
-      "sha256": "9a626e90dd554c6adf6eb19e1fa2c43f07d99feee11258d4eb89979e67ef91dc"
+      "contentSize": 808,
+      "sha256": "17c8c8baf28996f028401cf6b22362ae9c8d7b50896d3606183f529df6392907"
     },
     {
       "@id": "raw/H1_ccd_skew_binning.json",
@@ -860,8 +860,8 @@
       "@id": "raw/H9_large_scale_cohorts.json",
       "@type": "File",
       "name": "H9_large_scale_cohorts.json",
-      "contentSize": 244860,
-      "sha256": "6c811ad604ff41a7881e5b09a92b4ad1e43f45e2b8667629efb0c86bbbaf0442"
+      "contentSize": 248416,
+      "sha256": "2ec28a1ec361313ff3f94265c4f690829eac1a3f5eb56c5288de40f3c5adb9e3"
     },
     {
       "@id": "raw/HG002_happy.runinfo.json",
