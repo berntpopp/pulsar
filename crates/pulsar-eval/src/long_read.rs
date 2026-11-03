@@ -662,6 +662,7 @@ mod tests {
                 skipped_exons: Vec::new(),
                 mutually_exclusive_exons: Vec::new(),
             },
+            variant_calls: Vec::new(),
         };
         let mut oracle = FxHashMap::default();
         oracle.insert("read_diff_chr".to_owned(), (1u8, 1_000u32, 2_000u32));

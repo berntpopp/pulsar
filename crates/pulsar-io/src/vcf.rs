@@ -58,7 +58,7 @@ pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
 }
 
 fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
-    let mut cols = row.splitn(6, '\t');
+    let mut cols = row.split('\t');
     let (Some(chrom), Some(pos_str), Some(_id), Some(ref_s), Some(alt_s)) = (
         cols.next(),
         cols.next(),
@@ -68,6 +68,7 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     ) else {
         return;
     };
+    let alt_on_h2 = cols.nth(4).is_some_and(|s| s.starts_with("0|1"));
     let Ok(pos_1b) = pos_str.parse::<u32>() else {
         return;
     };
@@ -83,14 +84,15 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     }
 
     if r_bytes.len() == 1 && a_bytes.len() == 1 {
+        let alt_b = if alt_on_h2 {
+            a_bytes[0].to_ascii_lowercase()
+        } else {
+            a_bytes[0].to_ascii_uppercase()
+        };
         set.snps_by_chrom
             .entry(chrom.to_owned())
             .or_default()
-            .push((
-                pos_0b,
-                r_bytes[0].to_ascii_uppercase(),
-                a_bytes[0].to_ascii_uppercase(),
-            ));
+            .push((pos_0b, r_bytes[0].to_ascii_uppercase(), alt_b));
     } else {
         set.indels_by_chrom
             .entry(chrom.to_owned())

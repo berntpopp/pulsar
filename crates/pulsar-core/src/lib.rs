@@ -20,6 +20,7 @@ pub mod phasing;
 pub mod phasing_indel;
 mod phasing_mec;
 pub mod quant;
+pub mod quant_diff;
 pub mod realign;
 mod realign_myers;
 mod realign_tier0;

@@ -15,6 +15,7 @@ use crate::phasing_indel::{
 use crate::phasing_mec::{
     compute_asj_table, solve_phase_sets_and_tag_reads, try_build_hom_alt_variant,
 };
+pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
 

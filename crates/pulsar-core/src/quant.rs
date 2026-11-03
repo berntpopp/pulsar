@@ -10,6 +10,12 @@ use crate::aligner::{AlignBatchSummary, FragmentLocus};
 use crate::phasing_indel::{
     estimate_beta_binomial_rho, exact_beta_binomial_two_sided_p, exact_binomial_two_sided_p,
 };
+use crate::quant_diff::accumulate_combined_ase;
+pub use crate::quant_diff::{
+    CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
+    compare_case_control_expression, compare_case_control_with_toxic_exons,
+    detect_toxic_exons_and_nmd,
+};
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
@@ -144,6 +150,45 @@ impl GeneQuantIndex {
         best.map(|(_, idx)| idx)
     }
 
+    /// Map a `0`-based genomic coordinate `(chrom_id, pos_0b)` to its containing [`GeneEntry`].
+    #[must_use]
+    pub fn lookup_pos(&self, chrom_id: u8, pos_0b: u32) -> Option<u32> {
+        let q_end = pos_0b.saturating_add(1);
+        let mut best: Option<((u32, u32, u32), u32)> = None;
+        for &g_idx in self.bin_candidates(chrom_id, pos_0b >> BIN_SHIFT) {
+            let g = &self.genes[g_idx as usize];
+            let ex = exon_overlap(&g.union_exons, pos_0b, q_end);
+            let near = exon_overlap(
+                &g.union_exons,
+                pos_0b.saturating_sub(50),
+                pos_0b.saturating_add(51),
+            );
+            if ex > 0 || near > 0 || (pos_0b >= g.start && pos_0b < g.end) {
+                let key = (ex, near, u32::from(g.union_exons.len() > 1));
+                if best.is_none_or(|(b_k, _)| key > b_k) {
+                    best = Some((key, g_idx));
+                }
+            }
+        }
+        best.map(|(_, idx)| idx).or_else(|| {
+            self.genes
+                .iter()
+                .enumerate()
+                .find(|(_, g)| g.chrom_id == chrom_id && pos_0b >= g.start && pos_0b < g.end)
+                .and_then(|(i, _)| u32::try_from(i).ok())
+        })
+    }
+
+    /// Identify deep-intronic cryptic / toxic pseudoexons (`15..=300 bp`) coupled with `ASJ` and `NMD` `ASE`.
+    #[must_use]
+    pub fn detect_toxic_exons_and_nmd(
+        &self,
+        jaccard_rows: &[Fraser2JaccardRow],
+        gene_records: &[GeneQuantRecord],
+    ) -> Vec<ToxicExonCandidate> {
+        detect_toxic_exons_and_nmd(self, jaccard_rows, gene_records)
+    }
+
     /// Quantify batch fragment counts, `CPM`, `TPM`, and phased `H1`/`H2` `ASE` across all genes.
     #[must_use]
     #[expect(clippy::cast_precision_loss, reason = "fragment counts fit in f64")]
@@ -152,7 +197,8 @@ impl GeneQuantIndex {
             return Vec::new();
         }
         let (raw_counts, spliced_counts) = self.count_fragments_parallel(&summary.loci);
-        let ase_counts = self.accumulate_junction_ase(&summary.jaccard_rows);
+        let ase_counts =
+            accumulate_combined_ase(self, &summary.jaccard_rows, &summary.variant_calls);
         let mean_fld = estimate_mean_fld(&summary.loci);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
         let sum_rpk: f64 = self
@@ -241,32 +287,7 @@ impl GeneQuantIndex {
             )
     }
 
-    fn accumulate_junction_ase(&self, jaccard_rows: &[Fraser2JaccardRow]) -> Vec<(u32, u32)> {
-        let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32)> = BTreeMap::new();
-        for r in jaccard_rows {
-            if r.h1_alt_count + r.h2_ref_count > 0 {
-                let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
-                if let Some(g) = self.lookup_junc(cid, d, a) {
-                    let don = by_site.entry((g, false, d)).or_default();
-                    don.0 += r.h1_alt_count;
-                    don.1 += r.h2_ref_count;
-                    let acc = by_site.entry((g, true, a)).or_default();
-                    acc.0 += r.h1_alt_count;
-                    acc.1 += r.h2_ref_count;
-                }
-            }
-        }
-        let mut ase = vec![(0u32, 0u32); self.genes.len()];
-        for ((g, _, _), (h1, h2)) in by_site {
-            let cur = ase[g as usize];
-            if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
-                ase[g as usize] = (h1, h2);
-            }
-        }
-        ase
-    }
-
-    fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
+    pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
         let mut best: Option<(u32, u32)> = None;
         for bin in [d.saturating_sub(1) >> BIN_SHIFT, a >> BIN_SHIFT] {
             for &g_idx in self.bin_candidates(chrom_id, bin) {
@@ -407,7 +428,7 @@ fn build_csr_bins(num_chroms: usize, genes: &[GeneEntry]) -> (Vec<Vec<u32>>, Vec
 }
 
 #[inline]
-fn exon_overlap(exons: &[(u32, u32)], q_start: u32, q_end: u32) -> u32 {
+pub(crate) fn exon_overlap(exons: &[(u32, u32)], q_start: u32, q_end: u32) -> u32 {
     if q_end <= q_start {
         return 0;
     }
@@ -640,6 +661,7 @@ mod tests {
             loci: vec![Some(spl), Some(spl), Some(spl), Some(nst)],
             jaccard_rows: vec![jrow],
             outrigger_events: OutriggerEventSummary::default(),
+            variant_calls: Vec::new(),
         };
         let recs = qidx.quantify_batch(&sum);
         let cpm_s: f64 = recs.iter().map(|r| r.cpm).sum();

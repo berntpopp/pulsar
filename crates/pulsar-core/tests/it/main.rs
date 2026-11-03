@@ -1,5 +1,6 @@
 mod aligner;
 mod aligner_long;
+mod quant_diff;
 mod realign;
 mod splicing;
 

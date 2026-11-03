@@ -1,6 +1,7 @@
 //! Multi-threaded RY-binned zero-allocation execution engine for [`VariantSplicedIndex`].
 
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{VIRTUAL_COORD_BASE, VariantSplicedIndex, unpack_virtual_coord};
@@ -11,7 +12,9 @@ use crate::aligner_verify::{
     verify_genomic_candidate, verify_virtual_candidate,
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
-use crate::index::{ProbeQuery, PulsarHashRecord, RefAltCacheBlock, probe_query_into};
+use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+pub use crate::quant_diff::{CalledVariant, VariantClassification};
+use crate::quant_diff::{finalize_vcf_variant_calls, record_vcf_snp_obs};
 use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into,
@@ -64,7 +67,7 @@ impl Default for AlignConfig {
 }
 
 /// Mapped coordinate summary for a single paired-end fragment (`0`-based half-open `[start, end)`).
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FragmentLocus {
     pub chrom_id: u8,
     pub start: u32,
@@ -74,7 +77,7 @@ pub struct FragmentLocus {
 }
 
 /// Complete batch alignment, genotyping, and inline `FRASER 2.0` / `Outrigger` output.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AlignBatchSummary {
     pub total_fragments: usize,
     pub mapped_fragments: usize,
@@ -84,6 +87,8 @@ pub struct AlignBatchSummary {
     pub loci: Vec<Option<FragmentLocus>>,
     pub jaccard_rows: Vec<Fraser2JaccardRow>,
     pub outrigger_events: OutriggerEventSummary,
+    #[serde(default)]
+    pub variant_calls: Vec<CalledVariant>,
 }
 
 struct AlignScratch {
@@ -112,6 +117,7 @@ struct BatchCounters {
     spliced: usize,
     tier0_hits: usize,
     alt_phased: usize,
+    snp_counts: FxHashMap<(u8, u32), (u32, u32)>,
 }
 
 struct WorkerResult {
@@ -142,7 +148,7 @@ pub fn align_paired_batch(
         .par_chunks(chunk_len)
         .map(|u| run_bucket_chunk(index, pairs, &binned.sorted_keys, u, cfg))
         .collect();
-    finalize_batch_summary(pairs.len(), shard_results, cfg)
+    finalize_batch_summary(index, pairs.len(), shard_results, cfg)
 }
 
 /// Align a single paired-end fragment `(r1, r2)` and return the selected `(m1, m2)` mates.
@@ -158,11 +164,13 @@ pub fn align_pair_mates(
 }
 
 fn finalize_batch_summary(
+    index: &VariantSplicedIndex,
     total_fragments: usize,
     workers: Vec<WorkerResult>,
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
     let mut shards = Vec::with_capacity(workers.len());
+    let mut snp_maps = Vec::with_capacity(workers.len());
     let (mut mapped_fragments, mut spliced_fragments) = (0usize, 0usize);
     let (mut tier0_verifications, mut vcf_alt_phased_fragments) = (0usize, 0usize);
     let mut loci = vec![None; total_fragments];
@@ -172,6 +180,7 @@ fn finalize_batch_summary(
         spliced_fragments += w.counts.spliced;
         tier0_verifications += w.counts.tier0_hits;
         vcf_alt_phased_fragments += w.counts.alt_phased;
+        snp_maps.push(w.counts.snp_counts);
         for (fid, loc) in w.loci {
             if fid < loci.len() {
                 loci[fid] = Some(loc);
@@ -195,6 +204,7 @@ fn finalize_batch_summary(
         loci,
         jaccard_rows,
         outrigger_events,
+        variant_calls: finalize_vcf_variant_calls(&index.chroms, snp_maps),
     }
 }
 
@@ -325,13 +335,13 @@ fn record_fragment_into_shard(
 
     let start = spans[..s_cnt].iter().map(|s| s.start).min().unwrap_or(0);
     let end = spans[..s_cnt].iter().map(|s| s.end).max().unwrap_or(start);
-    let haplotype = if alt_hits > 0 {
-        HaplotypeTag::AltH1
-    } else if spans_overlap_het_snp(index, chrom_id, &spans[..s_cnt]) {
-        HaplotypeTag::RefH2
-    } else {
-        HaplotypeTag::Unknown
-    };
+    let haplotype = record_vcf_snp_obs(
+        index,
+        chrom_id,
+        &spans[..s_cnt],
+        alt_hits,
+        &mut stats.snp_counts,
+    );
     stats.mapped += 1;
     stats.spliced += usize::from(j_cnt > 0);
     stats.alt_phased += usize::from(haplotype == HaplotypeTag::AltH1);
@@ -343,29 +353,6 @@ fn record_fragment_into_shard(
         end,
         edit_distance: best_ed,
         is_spliced: j_cnt > 0,
-    })
-}
-
-fn spans_overlap_het_snp(index: &VariantSplicedIndex, chrom_id: u8, spans: &[AlignedSpan]) -> bool {
-    let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
-        return false;
-    };
-    if chr.alt_seq.is_empty() {
-        return false;
-    }
-    let n = chr.ref_seq.len();
-    spans.iter().any(|sp| {
-        let (mut cur, end) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
-        while cur < end {
-            let k = (end - cur).min(64);
-            let mask = u64::MAX >> (64 - k);
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
-            if (((rl ^ al) | (rh ^ ah)) & mask) != 0 {
-                return true;
-            }
-            cur += k;
-        }
-        false
     })
 }
 

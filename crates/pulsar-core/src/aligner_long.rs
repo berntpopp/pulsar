@@ -7,7 +7,7 @@ use crate::aligner::{
     IndexedChrom, VIRTUAL_COORD_BASE, VariantSplicedIndex, VirtualTranscriptWindow,
     unpack_virtual_coord,
 };
-use crate::aligner_exec::{AlignBatchSummary, AlignConfig, FragmentLocus};
+use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
@@ -116,10 +116,9 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
             out.record(idx, &a);
         }
     }
-    (
-        finalize_long_batch(reads.len(), vec![out], cfg),
-        phasing_report,
-    )
+    let mut summary = finalize_long_batch(reads.len(), vec![out], cfg);
+    summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
+    (summary, phasing_report)
 }
 
 struct LongWorkerOut {
@@ -209,6 +208,7 @@ fn finalize_long_batch(
         loci,
         jaccard_rows,
         outrigger_events,
+        variant_calls: Vec::new(),
     }
 }
 
@@ -576,30 +576,31 @@ fn classify_long_haplotype(
     if chr.alt_seq.is_empty() {
         return HaplotypeTag::Unknown;
     }
-    let mut overlaps_het = false;
+    let mut non_match_tag = HaplotypeTag::Unknown;
     for sp in spans {
         let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
         if s >= e || chr.ref_seq.get(s..e) == chr.alt_seq.get(s..e) {
             continue;
         }
-        overlaps_het = true;
         for p in s..e {
-            if chr.ref_seq[p] != chr.alt_seq[p]
-                && p >= 5
-                && p + 6 <= chr.alt_seq.len()
-                && oriented_seq
+            if chr.ref_seq[p] != chr.alt_seq[p] && p >= 5 && p + 6 <= chr.alt_seq.len() {
+                let alt_h2 = chr.alt_seq[p].is_ascii_lowercase();
+                let (m_tag, r_tag) = if alt_h2 {
+                    (HaplotypeTag::RefH2, HaplotypeTag::AltH1)
+                } else {
+                    (HaplotypeTag::AltH1, HaplotypeTag::RefH2)
+                };
+                non_match_tag = r_tag;
+                if oriented_seq
                     .windows(11)
                     .any(|w| w.eq_ignore_ascii_case(&chr.alt_seq[p - 5..p + 6]))
-            {
-                return HaplotypeTag::AltH1;
+                {
+                    return m_tag;
+                }
             }
         }
     }
-    if overlaps_het {
-        HaplotypeTag::RefH2
-    } else {
-        HaplotypeTag::Unknown
-    }
+    non_match_tag
 }
 
 pub(crate) fn insert_microexon_into_aln(
