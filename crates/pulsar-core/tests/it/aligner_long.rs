@@ -4,7 +4,7 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::aligner_long::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string,
-    format_long_sam_record,
+    format_long_sam_record, populate_long_alignment_cigar,
 };
 use pulsar_core::splice_refine::{resolve_gap_microexons, snap_noisy_long_junctions};
 use pulsar_core::splicing::{AlignedSpan, CandidateJunction, HaplotypeTag, SpliceStrand};
@@ -406,4 +406,32 @@ fn collinear_anchor_thinning_preserves_short_exon_anchors_under_heavy_seeding() 
     assert_eq!(juncs, vec![(4_500, 10_000), (10_036, 16_000)]);
     assert_eq!(aln.nm, 0);
     assert_eq!(cigar_to_string(&aln.cigar), "3500M5500N36M5964N3500M");
+}
+
+#[test]
+fn spliced_long_cigar_and_nm_are_exact_across_long_exons_and_polya() {
+    let mut ref_seq: Vec<u8> = (0..960usize)
+        .map(|i| b"ACGT"[(i.wrapping_mul(7) ^ (i >> 3).wrapping_mul(13)) & 3])
+        .collect();
+    ref_seq[300..302].copy_from_slice(b"GT");
+    ref_seq[500..502].copy_from_slice(b"AG");
+    let mut read = Vec::from(&ref_seq[40..300]);
+    read.remove(20);
+    read[100] = if read[100] == b'A' { b'G' } else { b'A' };
+    read.extend_from_slice(&ref_seq[500..740]);
+    read.insert(260, b'C');
+    read.extend_from_slice(&[b'A'; 18]);
+    let s0 = AlignedSpan::new(52, 300, 248);
+    let s1 = AlignedSpan::new(500, 730, 230);
+    let j0 = CandidateJunction::new(300, 500, 248, 230, SpliceStrand::Forward);
+    let mut aln = LongReadAlignment {
+        q_start: 12,
+        q_end: 490,
+        spans: vec![s0, s1],
+        junctions: vec![j0],
+        ..LongReadAlignment::default()
+    };
+    populate_long_alignment_cigar(&ref_seq, &read, &mut aln);
+    assert_eq!((aln.start, aln.end, aln.nm), (40, 740, 3));
+    assert_eq!(cigar_to_string(&aln.cigar), "20M1D239M200N1M1I239M18S");
 }

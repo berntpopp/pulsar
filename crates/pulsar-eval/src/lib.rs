@@ -5,6 +5,7 @@ pub mod cohort_screen;
 pub mod custom_bench;
 pub mod h9_cohort;
 pub mod h9_giab;
+pub mod h9_shard;
 pub mod long_read;
 pub mod phasing_eval;
 pub mod real_data;
