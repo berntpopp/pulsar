@@ -26,7 +26,7 @@
       "@id": "./",
       "@type": "Dataset",
       "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
-      "datePublished": "2026-11-03T10:20:10.025896+00:00",
+      "datePublished": "2026-11-03T12:04:03.579639+00:00",
       "license": "MIT OR Apache-2.0",
       "nonCommercialExcludedDatasetIds": [
         "sgnex_a549_directcdna",
@@ -762,15 +762,15 @@
       "@id": "raw/B1_short_read_truth.json",
       "@type": "File",
       "name": "B1_short_read_truth.json",
-      "contentSize": 10181,
-      "sha256": "05a69dead848935d8aea9a85d9b9599f9771b3a14b1c694fa7478905b689f95b"
+      "contentSize": 10176,
+      "sha256": "398931c87b7eaab39f4a3e873af227a5da50e756ee06da25028a47991bf4b6ae"
     },
     {
       "@id": "raw/B2_long_read_truth_and_sgnex.json",
       "@type": "File",
       "name": "B2_long_read_truth_and_sgnex.json",
-      "contentSize": 6830,
-      "sha256": "edc634432b6daf6f75b434b7c5c9ab246556716311fc46ebde6730bb5e439d0e"
+      "contentSize": 7028,
+      "sha256": "9f90cf21589cd182be1d6a8c773e3af977e3e3d75818c8e5647da9bcf0beefee"
     },
     {
       "@id": "raw/B3_whole_genome_h6_and_hg002_drna.json",
@@ -797,8 +797,8 @@
       "@id": "raw/B6_splicing_outliers_cohort.json",
       "@type": "File",
       "name": "B6_splicing_outliers_cohort.json",
-      "contentSize": 769,
-      "sha256": "33180ac90978650a45d9f263d828be9057428ddea8819632be5dfe62986571a4"
+      "contentSize": 779,
+      "sha256": "9a626e90dd554c6adf6eb19e1fa2c43f07d99feee11258d4eb89979e67ef91dc"
     },
     {
       "@id": "raw/H1_ccd_skew_binning.json",
