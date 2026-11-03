@@ -17,8 +17,9 @@ pub use crate::index::{
     build_hash_index_from_seed_chunks, probe_query_checked, try_cap_high_copy_tag_repeats,
 };
 pub use crate::realign::{
-    MAX_SCALED_GENOME_BP, MAX_TEMPLATE_LEN, SplicedLocusTemplate, compute_coord_shift,
-    scale_flat_coord, split_into_packed_tiles, unscale_flat_coord,
+    MAX_SCALED_GENOME_BP, MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read,
+    compute_coord_shift, merge_tiled_mate_alignments, scale_flat_coord, split_into_packed_tiles,
+    unscale_flat_coord,
 };
 use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
@@ -218,11 +219,9 @@ impl VariantSplicedIndex {
             .saturating_sub(1);
         let chr = &self.chroms[idx];
         let rel = flat_coord - chr.flat_offset;
-        if (rel as usize) < chr.ref_seq.len() {
-            u8::try_from(idx).ok().map(|cid| (cid, rel))
-        } else {
-            None
-        }
+        ((rel as usize) < chr.ref_seq.len())
+            .then(|| u8::try_from(idx).ok().map(|cid| (cid, rel)))
+            .flatten()
     }
 
     /// Synthesize a genomic `<= 320`-bp [`SplicedLocusTemplate`] starting at `genomic_start` in `O(1)`.
