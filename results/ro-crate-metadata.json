@@ -26,7 +26,7 @@
       "@id": "./",
       "@type": "Dataset",
       "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
-      "datePublished": "2026-11-03T08:27:27.084801+00:00",
+      "datePublished": "2026-11-03T10:20:10.025896+00:00",
       "license": "MIT OR Apache-2.0",
       "nonCommercialExcludedDatasetIds": [
         "sgnex_a549_directcdna",
@@ -178,7 +178,7 @@
           "@id": "#run-smoke-1793689843"
         },
         {
-          "@id": "#run-smoke-1793690621"
+          "@id": "#run-smoke-1793700974"
         }
       ]
     },
@@ -249,10 +249,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbc",
+        "version": "0.7.0",
+        "git_sha": "2f2150c",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
       },
       "command_line": [],
       "config_sha256": "167428eed82d40b18d703ba8f53c7fb4a1b26f06603d57c81bfb95fbe1494ff3",
@@ -270,7 +270,7 @@
       "@type": "File",
       "name": "B3_whole_genome_h6_and_hg002_drna.json.prov.json",
       "contentSize": 709,
-      "sha256": "d59875c37d12ebbc4d00436654dc19ff927738fd669f67509ac3e42df03941e3"
+      "sha256": "c6e9648d201b304630c320c5afdd594e3c84f1dc89915509210d807e4d962112"
     },
     {
       "@id": "#run-B4_variants_phasing_ase_asj.json.prov",
@@ -279,10 +279,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbc",
+        "version": "0.7.0",
+        "git_sha": "2f2150c",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
       },
       "command_line": [],
       "config_sha256": "e9517a413d23cb0080fddbfa8e2a9f09a5593e2874cb67d30984003a8b31b678",
@@ -300,7 +300,7 @@
       "@type": "File",
       "name": "B4_variants_phasing_ase_asj.json.prov.json",
       "contentSize": 697,
-      "sha256": "a9575b9c852b0e29b6fe8b7fb5bf9bd425977a59d994546c5a83ff5a0ae3144d"
+      "sha256": "a74479bb67e256ec8786d337d4c5e4435699a21759aaaa7d25ba8127801e9cc1"
     },
     {
       "@id": "#run-B5_downstream_interop.json.prov",
@@ -309,10 +309,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbc",
+        "version": "0.7.0",
+        "git_sha": "2f2150c",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
       },
       "command_line": [],
       "config_sha256": "027c5b6acf03edec93dc47a527c0a32bdcb81888641ead967fed4e7e3118720b",
@@ -330,7 +330,7 @@
       "@type": "File",
       "name": "B5_downstream_interop.json.prov.json",
       "contentSize": 685,
-      "sha256": "f7b6c319930e1d6aa29c55c212f7eb229c9828ce953b8965af2a8b4de097f236"
+      "sha256": "55f62076fc1e2197babf5da700b182d86f7c5e4b8b65e4bfcd58b7541cc322e1"
     },
     {
       "@id": "#run-B6_splicing_outliers_cohort.json.prov",
@@ -715,16 +715,16 @@
       "sha256": "9050ca9af33eceb9e86f600a640bb6f7240c7f539c40886fb85cd3eb5f431c3a"
     },
     {
-      "@id": "#run-smoke-1793690621",
+      "@id": "#run-smoke-1793700974",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.0",
+        "git_sha": "2f2150c45eaa",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
       },
       "command_line": [
         "pulsar",
@@ -735,17 +735,17 @@
       ],
       "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) CPU E5-2667 v4 @ 3.20GHz",
+        "cpu_model": "Intel(R) Xeon(R) Gold 6240R CPU @ 2.40GHz",
         "governor": "performance",
         "hostname": "hpc-node",
-        "kernel": "5.14.0-687.58.1.el9_8.x86_64",
-        "mem_total_gb": 188.28482055664062,
-        "n_cpus_allocated": 32,
+        "kernel": "5.14.0-687.56.1.el9_8.x86_64",
+        "mem_total_gb": 376.010066986084,
+        "n_cpus_allocated": 96,
         "os": "linux",
         "threads_used": 1
       },
       "scheduler": {
-        "job_id": "30791274",
+        "job_id": "30794345",
         "node_list": "hpc-node",
         "partition": "short",
         "scheduler_type": "slurm"
@@ -755,8 +755,8 @@
       "@id": "raw/H9_large_scale_cohorts.json.prov.json",
       "@type": "File",
       "name": "H9_large_scale_cohorts.json.prov.json",
-      "contentSize": 2263,
-      "sha256": "0b2332ba384ff99e134f329db19e40de95efedfec3b4846beda8c31524385d71"
+      "contentSize": 2183,
+      "sha256": "c09c96bdabfb80d997932771fdfda675ffbdb430b6a97c5e95c315d5bc1011c3"
     },
     {
       "@id": "raw/B1_short_read_truth.json",
@@ -776,22 +776,22 @@
       "@id": "raw/B3_whole_genome_h6_and_hg002_drna.json",
       "@type": "File",
       "name": "B3_whole_genome_h6_and_hg002_drna.json",
-      "contentSize": 7347,
-      "sha256": "27efc21daf49b6a6a1b4447c7bdddef5bdf397aeb6cd40ae38a36c7d88e3b41d"
+      "contentSize": 2057,
+      "sha256": "dcdb783727e0764cfcc456fc44e1004a8c29f00aa537279d0ebc9eb6ce13f114"
     },
     {
       "@id": "raw/B4_variants_phasing_ase_asj.json",
       "@type": "File",
       "name": "B4_variants_phasing_ase_asj.json",
-      "contentSize": 9267,
-      "sha256": "e029dc169a593c047ed6f23e246ca8400e157395b160e3cbb955b932f9307210"
+      "contentSize": 9145,
+      "sha256": "458e46b0b0f9cea17c503418d00f08964516f0ddcb02791ba9c1fb948e9fbd02"
     },
     {
       "@id": "raw/B5_downstream_interop.json",
       "@type": "File",
       "name": "B5_downstream_interop.json",
       "contentSize": 1475,
-      "sha256": "376823d955f8ec2c8856b14aec163ea42a70c69007ec9baae38b3ff2fc890b26"
+      "sha256": "ff6763f1e313be5707dcc6cc1bc2ab876fefa18e2498e30836c65a528ee26251"
     },
     {
       "@id": "raw/B6_splicing_outliers_cohort.json",
@@ -860,15 +860,15 @@
       "@id": "raw/H9_large_scale_cohorts.json",
       "@type": "File",
       "name": "H9_large_scale_cohorts.json",
-      "contentSize": 161067,
-      "sha256": "eb5420d5abe09d634d3167b11f7130425d3c6648a79bae62c4942f5a95543d5a"
+      "contentSize": 244860,
+      "sha256": "6c811ad604ff41a7881e5b09a92b4ad1e43f45e2b8667629efb0c86bbbaf0442"
     },
     {
       "@id": "raw/HG002_happy.runinfo.json",
       "@type": "File",
       "name": "HG002_happy.runinfo.json",
-      "contentSize": 7843,
-      "sha256": "3d066eed014d2b5c56c41ff64d66028c4568db096a6650a46e5ba089a2258cfa"
+      "contentSize": 5658,
+      "sha256": "351a2da035edc8c0f96cb6efba399f5caa8c4b2948595fc389acfd056ba8c7fe"
     },
     {
       "@id": "raw/K562_chr22_phasing_bench.json",
