@@ -161,6 +161,19 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
+    if snapped_junctions > 0 || rescued_softclip_overhangs > 0 {
+        reads
+            .par_iter()
+            .zip(alignments.par_iter_mut())
+            .for_each(|(read, aln_opt)| {
+                if let Some(aln) = aln_opt.as_mut()
+                    && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
+                {
+                    let seq = orient_seq(read.as_ref(), aln.is_rc);
+                    populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
+                }
+            });
+    }
     let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
     SpliceRefineReport {
         snapped_junctions,

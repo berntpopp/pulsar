@@ -9,6 +9,7 @@ use crate::aligner::{
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, FragmentLocus};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
+use crate::aligner_long_cigar::orient_seq;
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
     format_long_sam_record, populate_long_alignment_cigar, push_cigar_op, quantize_splice_pwm_i8,
@@ -271,7 +272,7 @@ pub fn align_long_read(
             continue;
         }
         let oriented: &[u8] = if is_rc {
-            rc_cache.get_or_insert_with(|| revcomp_ascii(seq))
+            rc_cache.get_or_insert_with(|| orient_seq(seq, true))
         } else {
             seq
         };
@@ -298,7 +299,7 @@ pub fn align_long_read(
         win.mapq = u8::try_from((margin * 2).clamp(1, 60)).unwrap_or(60);
         if let Some(chr) = index.chroms.get(usize::from(win.chrom_id)) {
             let oriented: &[u8] = if win.is_rc {
-                rc_cache.get_or_insert_with(|| revcomp_ascii(seq))
+                rc_cache.get_or_insert_with(|| orient_seq(seq, true))
             } else {
                 seq
             };
@@ -553,19 +554,6 @@ fn classify_long_haplotype(
     } else {
         HaplotypeTag::Unknown
     }
-}
-
-fn revcomp_ascii(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' | b'a' => b'T',
-            b'C' | b'c' => b'G',
-            b'G' | b'g' => b'C',
-            b'T' | b't' | b'U' | b'u' => b'A',
-            _ => b'N',
-        })
-        .collect()
 }
 
 pub(crate) fn insert_microexon_into_aln(
