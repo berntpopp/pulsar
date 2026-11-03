@@ -235,7 +235,12 @@ fn build_oriented_reads<S: AsRef<[u8]> + Sync>(
                     })
                     .collect()
             } else {
-                seq.iter().map(u8::to_ascii_uppercase).collect()
+                seq.iter()
+                    .map(|&b| match b.to_ascii_uppercase() {
+                        b'U' => b'T',
+                        other => other,
+                    })
+                    .collect()
             }
         })
         .collect()
