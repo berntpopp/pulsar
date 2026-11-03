@@ -265,13 +265,14 @@ fn locate_first_exon_q_start(
         return q_hint.min(seq.len());
     }
     let probe = &ref_seq[g0..g0 + w];
-    let lo = q_hint.saturating_sub(64);
-    let hi = (seq.len() - w).min(if q_hint > 0 { q_hint + 64 } else { 320 });
+    let q_clamped = q_hint.min(seq.len().saturating_sub(w));
+    let lo = q_clamped.saturating_sub(64);
+    let hi = (seq.len() - w).min(if q_clamped > 0 { q_clamped + 64 } else { 320 });
     (lo..=hi)
         .map(|q| (q, count_exact(&seq[q..q + w], probe)))
         .filter(|&(_, m)| m * 4 >= w * 3)
-        .max_by_key(|&(q, m)| (m * 8).saturating_sub(q.abs_diff(q_hint) >> 2))
-        .map_or_else(|| q_hint.min(seq.len()), |(q, _)| q)
+        .max_by_key(|&(q, m)| (m * 8).saturating_sub(q.abs_diff(q_clamped) >> 2))
+        .map_or(q_clamped, |(q, _)| q)
 }
 
 fn locate_junction_q_split(
