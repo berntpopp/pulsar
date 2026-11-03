@@ -1,0 +1,26 @@
+[project]
+name = "pulsar-bench"
+version = "0.6.0"
+description = "Reproducible Snakemake benchmark and validation environment for PULSAR"
+authors = ["Bernt Popp <bernt.popp@bih-charite.de>"]
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64"]
+
+[tasks]
+verify-data = "python3 scripts/fetch_data.py --verify --tier default"
+verify-data-all = "python3 scripts/fetch_data.py --verify --tier all"
+bench-local = "snakemake --snakefile workflow/Snakefile --profile workflow/profiles/local"
+bench-slurm = "snakemake --snakefile workflow/Snakefile --profile workflow/profiles/slurm"
+render-results = "python3 scripts/render_results.py"
+ro-crate = "python3 scripts/ro_crate.py"
+
+[dependencies]
+python = ">=3.12,<3.13"
+snakemake = ">=8.11,<9.0"
+snakemake-executor-plugin-slurm = ">=0.10"
+samtools = ">=1.20"
+bcftools = ">=1.20"
+whatshap = ">=2.3"
+rtg-tools = ">=3.12.1"
+seqtk = ">=1.4"
+pyyaml = ">=6.0"

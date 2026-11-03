@@ -1,0 +1,138 @@
+# Reproducible Snakemake workflow for PULSAR benchmarks (Issues #8, #9, #13, #18, #32, #33, #36).
+# Run locally:   pixi run snakemake --snakefile workflow/Snakefile --profile workflow/profiles/local
+# Run on SLURM:  pixi run snakemake --snakefile workflow/Snakefile --profile workflow/profiles/slurm
+
+import tomllib
+from pathlib import Path
+
+configfile: "workflow/plan.yaml"
+
+MANIFEST = tomllib.loads(Path("data_manifest.toml").read_text(encoding="utf-8"))
+MANIFEST_BY_ID = {entry["id"]: entry for entry in MANIFEST["files"]}
+
+
+def manifest_path(dataset_id: str) -> str:
+    return f"data/raw/{MANIFEST_BY_ID[dataset_id]['path']}"
+
+
+CONTAINERS = config["containers"]
+REPEATS = int(config["execution"]["repeats"])
+THREADS = config["execution"]["thread_sweep"]
+
+rule all:
+    input:
+        "results/raw/B1_short_read_truth.json",
+        "results/raw/B2_long_read_truth_and_sgnex.json",
+        "results/raw/B6_splicing_outliers_cohort.json",
+        "results/ro-crate-metadata.json",
+
+rule verify_manifest_default:
+    output:
+        touch("results/raw/.manifest_default_verified")
+    shell:
+        "python3 scripts/fetch_data.py --verify --tier default"
+
+rule pulsar_build_release:
+    output:
+        "target/release/pulsar"
+    threads: 4
+    shell:
+        "cargo build --locked --release --bin pulsar"
+
+rule run_b1_short_read_truth:
+    input:
+        bin="target/release/pulsar",
+        manifest_ok="results/raw/.manifest_default_verified",
+        fa=manifest_path("rnavar_genome_fa"),
+        gtf=manifest_path("rnavar_genome_gtf"),
+        vcf=manifest_path("rnavar_dbsnp_vcf"),
+        r1=manifest_path("rnavar_rnaseq_r1"),
+        r2=manifest_path("rnavar_rnaseq_r2"),
+    output:
+        json="results/raw/B1_short_read_truth.json",
+        prov="results/raw/B1_short_read_truth.json.prov.json",
+    benchmark:
+        repeat("results/raw/benchmarks/B1_short_read_truth.tsv", REPEATS)
+    threads: 16
+    shell:
+        "./{input.bin} smoke h5 --threads {threads} --output {output.json}"
+
+rule run_b2_long_read_truth_and_sgnex:
+    input:
+        bin="target/release/pulsar",
+        manifest_ok="results/raw/.manifest_default_verified",
+        fa=manifest_path("ensembl_grch38_chr22_fa"),
+        gtf=manifest_path("nanoseq_chr22_gtf"),
+        drna_fq=manifest_path("nanoseq_k562_drna_fq"),
+        cdna_fq=manifest_path("nanoseq_k562_cdna_fq"),
+    output:
+        json="results/raw/B2_long_read_truth_and_sgnex.json",
+        prov="results/raw/B2_long_read_truth_and_sgnex.json.prov.json",
+    benchmark:
+        repeat("results/raw/benchmarks/B2_long_read_truth_and_sgnex.tsv", REPEATS)
+    threads: 16
+    shell:
+        "./{input.bin} smoke h7 --threads {threads} --output {output.json}"
+
+rule run_b6_splicing_outliers_cohort:
+    input:
+        bin="target/release/pulsar",
+        manifest_ok="results/raw/.manifest_default_verified",
+        fixture="fixtures/fraser_timmdc1_mcoln1_counts.json",
+    output:
+        json="results/raw/B6_splicing_outliers_cohort.json",
+        prov="results/raw/B6_splicing_outliers_cohort.json.prov.json",
+    benchmark:
+        repeat("results/raw/benchmarks/B6_splicing_outliers_cohort.tsv", REPEATS)
+    threads: 16
+    shell:
+        "./{input.bin} smoke h4 --threads {threads} --output {output.json}"
+
+rule star_align_oracle:
+    input:
+        fa=manifest_path("rnavar_genome_fa"),
+        gtf=manifest_path("rnavar_genome_gtf"),
+        r1=manifest_path("rnavar_rnaseq_r1"),
+        r2=manifest_path("rnavar_rnaseq_r2"),
+    output:
+        bam="results/raw/oracles/star_rnavar.Aligned.sortedByCoord.out.bam"
+    container:
+        CONTAINERS["star"]["uri"]
+    benchmark:
+        repeat("results/raw/benchmarks/star_rnavar.tsv", REPEATS)
+    threads: 16
+    shell:
+        """
+        mkdir -p results/raw/oracles/star_idx results/raw/oracles
+        STAR --runThreadN {threads} --runMode genomeGenerate \
+             --genomeDir results/raw/oracles/star_idx \
+             --genomeFastaFiles {input.fa} --sjdbGTFfile {input.gtf} --genomeSAindexNbases 7
+        STAR --runThreadN {threads} --genomeDir results/raw/oracles/star_idx \
+             --readFilesIn {input.r1} {input.r2} --readFilesCommand zcat \
+             --twopassMode Basic --outSAMtype BAM SortedByCoordinate \
+             --outFileNamePrefix results/raw/oracles/star_rnavar.
+        """
+
+rule minimap2_splice_oracle:
+    input:
+        fa=manifest_path("ensembl_grch38_chr22_fa"),
+        fq=manifest_path("nanoseq_k562_drna_fq"),
+    output:
+        sam="results/raw/oracles/minimap2_k562_drna.sam"
+    container:
+        CONTAINERS["minimap2"]["uri"]
+    benchmark:
+        repeat("results/raw/benchmarks/minimap2_k562_drna.tsv", REPEATS)
+    threads: 16
+    shell:
+        "minimap2 -ax splice -uf -k14 -t {threads} {input.fa} {input.fq} > {output.sam}"
+
+rule package_ro_crate:
+    input:
+        b1="results/raw/B1_short_read_truth.json",
+        b2="results/raw/B2_long_read_truth_and_sgnex.json",
+        b6="results/raw/B6_splicing_outliers_cohort.json",
+    output:
+        "results/ro-crate-metadata.json"
+    shell:
+        "python3 scripts/ro_crate.py --results-dir results --output {output}"
