@@ -22,7 +22,7 @@ use crate::h9_giab::{
 use crate::h9_shard::{
     effective_pe_batch_size, filter_pe_manifest_for_shard, parse_pe_shard_env,
     partition_cached_pe_manifest, read_or_stage_pe_pairs, save_cached_pe_batch,
-    use_shard_cache_env,
+    use_shard_cache_env, write_h9_outliers_tsv,
 };
 use crate::long_read::{load_bench_contigs, load_mapped_gtf};
 use crate::real_data::EvalError;
@@ -616,6 +616,7 @@ fn run_h9c_pe_cohort(
         ..Fraser2OutlierConfig::default()
     };
     let (uniq_j, outliers) = recompute_cohort_beta_binomial(&cohort_rows, &fcfg);
+    write_h9_outliers_tsv(repo_root, index, &samples, &outliers);
     Ok((samples, uniq_j, outliers.len()))
 }
 

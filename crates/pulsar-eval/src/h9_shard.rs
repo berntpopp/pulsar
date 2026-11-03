@@ -5,8 +5,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{Fraser2JaccardRow, PackedJunctionKey};
+use pulsar_core::splicing::{
+    Fraser2CohortOutlier, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand,
+};
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::read_fastq_pairs_2bit;
 use rayon::prelude::*;
@@ -47,11 +50,11 @@ pub fn use_shard_cache_env() -> bool {
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
 }
 
-/// Return the effective prefetch batch size (`2` when staging full-depth SRA runs, `default_batch` otherwise).
+/// Return the effective prefetch batch size (`1` when staging full-depth SRA runs, `default_batch` otherwise).
 #[must_use]
 pub fn effective_pe_batch_size(default_batch: usize) -> usize {
     if std::env::var("PULSAR_H9_SRA_STAGE_SCRIPT").is_ok_and(|s| !s.trim().is_empty()) {
-        2
+        1
     } else {
         default_batch
     }
@@ -144,7 +147,7 @@ pub fn load_cached_pe_sample(
     let mut lines = txt.lines();
     let sample = parse_pe_header_line(lines.next()?)?;
     if require_full_geuv
-        && sid.starts_with("GEUV_")
+        && (sid.starts_with("GEUV_") || sid.starts_with("MAGE_"))
         && sample.total_fragments < MIN_FULL_GEUV_FRAGMENTS
     {
         return None;
@@ -219,7 +222,7 @@ pub fn read_or_stage_pe_pairs(
     max_pe: Option<usize>,
 ) -> Result<Vec<(PackedRead2Bit, PackedRead2Bit)>, EvalError> {
     if max_pe.is_none()
-        && sid.starts_with("GEUV_")
+        && (sid.starts_with("GEUV_") || sid.starts_with("MAGE_"))
         && let Ok(script) = std::env::var("PULSAR_H9_SRA_STAGE_SCRIPT")
         && !script.trim().is_empty()
         && let Some(pairs) = try_stage_and_read_sra(script.trim(), sid, r1, r2)
@@ -265,6 +268,122 @@ fn try_stage_and_read_sra(
         };
         None
     })
+}
+
+fn classify_junction_and_motif(
+    chrom: &IndexedChrom,
+    donor: u32,
+    acceptor: u32,
+    strand: SpliceStrand,
+) -> (&'static str, String) {
+    let has_exact = chrom
+        .annotated_donors
+        .binary_search_by_key(&(donor, acceptor), |&(d, a, _)| (d, a))
+        .is_ok();
+    let has_d = chrom
+        .annotated_donors
+        .partition_point(|&(d, _, _)| d < donor)
+        < chrom.annotated_donors.len()
+        && chrom.annotated_donors[chrom
+            .annotated_donors
+            .partition_point(|&(d, _, _)| d < donor)]
+        .0 == donor;
+    let has_a = chrom
+        .annotated_acceptors
+        .partition_point(|&(a, _, _)| a < acceptor)
+        < chrom.annotated_acceptors.len()
+        && chrom.annotated_acceptors[chrom
+            .annotated_acceptors
+            .partition_point(|&(a, _, _)| a < acceptor)]
+        .0 == acceptor;
+    let cls = if has_exact {
+        "Annotated_Known_Intron"
+    } else if has_d && has_a {
+        "Novel_Combo_ExonSkip"
+    } else if has_d || has_a {
+        "Novel_HalfAnchored_Cryptic"
+    } else {
+        "Novel_Unanchored_Intron"
+    };
+    let (d_idx, a_idx) = (donor as usize, acceptor as usize);
+    let motif = if a_idx >= 2 && a_idx <= chrom.ref_seq.len() && d_idx + 2 <= chrom.ref_seq.len() {
+        let d2 = &chrom.ref_seq[d_idx..d_idx + 2];
+        let a2 = &chrom.ref_seq[a_idx - 2..a_idx];
+        if strand == SpliceStrand::Reverse {
+            let rc = |b: u8| match b.to_ascii_uppercase() {
+                b'A' => 'T',
+                b'T' => 'A',
+                b'C' => 'G',
+                b'G' => 'C',
+                _ => 'N',
+            };
+            format!("{}{}-{}{}", rc(a2[1]), rc(a2[0]), rc(d2[1]), rc(d2[0]))
+        } else {
+            format!(
+                "{}{}-{}{}",
+                char::from(d2[0].to_ascii_uppercase()),
+                char::from(d2[1].to_ascii_uppercase()),
+                char::from(a2[0].to_ascii_uppercase()),
+                char::from(a2[1].to_ascii_uppercase())
+            )
+        }
+    } else {
+        "NN-NN".to_owned()
+    };
+    (cls, motif)
+}
+
+/// Persist significant `FRASER 2.0` Beta-Binomial cohort outlier calls to `results/raw/H9_cohort_outliers.tsv`.
+pub fn write_h9_outliers_tsv(
+    repo_root: &Path,
+    index: &VariantSplicedIndex,
+    samples: &[PeWholeGenomeSample],
+    outliers: &[Fraser2CohortOutlier],
+) {
+    let dst = repo_root.join("results/raw/H9_cohort_outliers.tsv");
+    let mut out = String::with_capacity(256 + outliers.len() * 128);
+    let _ = writeln!(
+        out,
+        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tintron_len\tstrand\tmotif\tjunction_class\tsplit_count\ttotal_denom\tsample_jaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr"
+    );
+    for o in outliers {
+        let sid = samples
+            .get(o.sample_idx)
+            .map_or("unknown", |s| s.sample_id.as_str());
+        let k = o.row.key;
+        let (cid, d, a, st) = (
+            k.chrom_id() as usize,
+            k.donor_pos(),
+            k.acceptor_pos(),
+            k.strand(),
+        );
+        let st_ch = match st {
+            SpliceStrand::Forward => '+',
+            SpliceStrand::Reverse => '-',
+            _ => '.',
+        };
+        let (cname, cls, motif) = index.chroms.get(cid).map_or_else(
+            || ("unknown", "Unknown", "NN-NN".to_owned()),
+            |c| {
+                let (cl, mo) = classify_junction_and_motif(c, d, a, st);
+                (c.name.as_str(), cl, mo)
+            },
+        );
+        let _ = writeln!(
+            out,
+            "{sid}\t{cname}\t{d}\t{a}\t{}\t{st_ch}\t{motif}\t{cls}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.4}\t{:.4e}\t{:.4e}",
+            a.saturating_sub(d),
+            o.row.split_count,
+            o.total_denom,
+            o.row.jaccard,
+            o.cohort_mean_jaccard,
+            o.delta_jaccard,
+            o.z_score,
+            o.p_value,
+            o.padj_fdr
+        );
+    }
+    let _ = std::fs::write(dst, out);
 }
 
 #[cfg(test)]
