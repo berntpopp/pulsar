@@ -133,6 +133,7 @@ fn assemble_rescued_mate(
     Some(MateAlignment {
         chrom_id: ctx.chrom_id,
         is_rc: ctx.is_rc,
+        nh: 1,
         edit_distance: score,
         core_edits,
         alt_matches,
@@ -645,6 +646,9 @@ fn base_matches_dual(
     rp: usize,
     gp: usize,
 ) -> (bool, bool) {
+    if !crate::aligner::is_acgt(chr.ref_seq[gp]) {
+        return (false, false);
+    }
     let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gp);
     let ql = (read.seq_lo[rp >> 6] >> (rp & 63)) & 1;
     let qh = (read.seq_hi[rp >> 6] >> (rp & 63)) & 1;

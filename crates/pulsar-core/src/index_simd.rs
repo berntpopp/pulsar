@@ -4,6 +4,7 @@
     reason = "AVX-512 64B cache-line tag comparison and _mm_prefetch LFB saturation ring"
 )]
 
+use crate::aligner::IndexLimitError;
 use crate::index::{
     FULL_TAG_MASK, MCS_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndexView,
     PulsarHashRecord, SENTINEL_NIBBLE_MASK,
@@ -164,6 +165,25 @@ pub(crate) fn probe_query_into(
         append_hits(out, b, step.match_mask);
     }
     out.len() - start_len
+}
+
+/// Probe `view` for `q`, returning [`IndexLimitError::SeedOccurrenceCapExceeded`] if hits exceed `max_hits`.
+#[inline]
+pub(crate) fn probe_query_checked(
+    view: PulsarHashIndexView<'_>,
+    q: &ProbeQuery,
+    max_hits: usize,
+    out: &mut Vec<PulsarHashRecord>,
+) -> Result<usize, IndexLimitError> {
+    let hits = probe_query_into(view, q, max_hits, out);
+    if hits > max_hits {
+        return Err(IndexLimitError::SeedOccurrenceCapExceeded {
+            hash: q.hash,
+            hits,
+            max: max_hits,
+        });
+    }
+    Ok(hits)
 }
 
 pub(crate) fn probe_view_sync(

@@ -510,13 +510,7 @@ fn write_alignment_outputs(
         let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
         let chr_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
         for (p, (m1, m2)) in pairs.iter().zip(&mates) {
-            append_paired_sam_records(
-                &mut sam_text,
-                &p.id,
-                (&p.r1, &p.r2),
-                (m1.as_ref(), m2.as_ref()),
-                &chr_names,
-            );
+            append_paired_sam_records(&mut sam_text, p, (m1.as_ref(), m2.as_ref()), &chr_names);
         }
         write_text_file(sam_p, &sam_text)?;
     }

@@ -24,7 +24,7 @@ pub enum RealignTier {
     Tier2DivergentTail,
 }
 
-/// Compact L1d-resident dual-allele spliced exonic template (`160 bytes` of dual 2-bit bitplanes).
+/// Compact L1d-resident dual-allele spliced exonic template (`200 bytes` of dual 2-bit bitplanes + valid mask).
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct SplicedLocusTemplate {
@@ -36,6 +36,8 @@ pub struct SplicedLocusTemplate {
     pub alt_lo: [u64; 5],
     /// Bit 1 of minor/VCF-ALT exonic allele (`equals ref_hi` at non-SNP bases).
     pub alt_hi: [u64; 5],
+    /// `1` iff template base is unambiguous `A/C/G/T` (`0` over reference `N` runs).
+    pub valid_mask: [u64; 5],
     /// Valid template length in bp (`<= 320`).
     pub len: u16,
 }
@@ -49,16 +51,20 @@ impl SplicedLocusTemplate {
         let mut ref_hi = [0u64; 5];
         let mut alt_lo = [0u64; 5];
         let mut alt_hi = [0u64; 5];
+        let mut valid_mask = [0u64; 5];
 
         for i in 0..n {
             let w = i >> 6;
             let b = i & 63;
-            let (r0, r1) = base_to_bits(ref_seq[i]);
-            let (a0, a1) = base_to_bits(alt_seq[i]);
+            let (r0, r1, r_ok) = base_to_bits(ref_seq[i]);
+            let (a0, a1, a_ok) = base_to_bits(alt_seq[i]);
             ref_lo[w] |= r0 << b;
             ref_hi[w] |= r1 << b;
             alt_lo[w] |= a0 << b;
             alt_hi[w] |= a1 << b;
+            if r_ok && a_ok {
+                valid_mask[w] |= 1u64 << b;
+            }
         }
         #[expect(clippy::cast_possible_truncation, reason = "n <= 320 fits in u16")]
         let len = n as u16;
@@ -67,6 +73,7 @@ impl SplicedLocusTemplate {
             ref_hi,
             alt_lo,
             alt_hi,
+            valid_mask,
             len,
         }
     }
@@ -102,6 +109,7 @@ impl SplicedLocusTemplate {
             ref_hi: [0; 5],
             alt_lo: [0; 5],
             alt_hi: [0; 5],
+            valid_mask: [0; 5],
             len: len as u16,
         }
     }
@@ -131,12 +139,14 @@ impl SplicedLocusTemplate {
                 self.ref_hi[dw] |= rh << db;
                 self.alt_lo[dw] |= al << db;
                 self.alt_hi[dw] |= ah << db;
+                self.valid_mask[dw] |= mask << db;
                 if db > 0 && db + chunk > 64 && dw + 1 < 5 {
                     let sh = 64 - db;
                     self.ref_lo[dw + 1] |= rl >> sh;
                     self.ref_hi[dw + 1] |= rh >> sh;
                     self.alt_lo[dw + 1] |= al >> sh;
                     self.alt_hi[dw + 1] |= ah >> sh;
+                    self.valid_mask[dw + 1] |= mask >> sh;
                 }
             }
             copied += chunk;
@@ -166,6 +176,9 @@ impl SplicedLocusTemplate {
     pub const fn matches_at(&self, pos: usize, q_lo: u64, q_hi: u64) -> bool {
         let w = pos >> 6;
         let b = pos & 63;
+        if ((self.valid_mask[w] >> b) & 1) == 0 {
+            return false;
+        }
         let r_eq = (((self.ref_lo[w] >> b) & 1) == q_lo) && (((self.ref_hi[w] >> b) & 1) == q_hi);
         let a_eq = (((self.alt_lo[w] >> b) & 1) == q_lo) && (((self.alt_hi[w] >> b) & 1) == q_hi);
         r_eq || a_eq
@@ -351,9 +364,10 @@ pub fn verify_read_banded_edit_oracle(
         curr[0] = 0; // Free leading gap inside `[delta - band .. delta + m + band)`
         for i in 1..=m {
             let qi = i - 1;
+            let q_hq = ((query.read.hq_mask[qi >> 6] >> (qi & 63)) & 1) != 0;
             let q_lo = (query.read.seq_lo[qi >> 6] >> (qi & 63)) & 1;
             let q_hi = (query.read.seq_hi[qi >> 6] >> (qi & 63)) & 1;
-            let sub_cost = u16::from(!tpl.matches_at(t_pos, q_lo, q_hi));
+            let sub_cost = u16::from(!q_hq || !tpl.matches_at(t_pos, q_lo, q_hi));
             let diag = prev[i - 1] + sub_cost;
             let up = curr[i - 1] + 1;
             let left = prev[i] + 1;
@@ -370,11 +384,12 @@ pub fn verify_read_banded_edit_oracle(
     out
 }
 
-const fn base_to_bits(b: u8) -> (u64, u64) {
+const fn base_to_bits(b: u8) -> (u64, u64, bool) {
     match b | 0x20 {
-        b'c' => (1, 0),
-        b'g' => (0, 1),
-        b't' => (1, 1),
-        _ => (0, 0),
+        b'a' => (0, 0, true),
+        b'c' => (1, 0, true),
+        b'g' => (0, 1, true),
+        b't' | b'u' => (1, 1, true),
+        _ => (0, 0, false),
     }
 }

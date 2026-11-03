@@ -8,12 +8,14 @@ use pulsar_core::seq::PackedRead2Bit;
 use crate::error::{IoError, open_maybe_gzip};
 use crate::fasta::trim_ascii_end;
 
-/// Single packed paired-end fragment (`R1`, `R2`) with normalized `qname`.
+/// Single packed paired-end fragment (`R1`, `R2`) with normalized `qname` and Phred+33 quality bytes.
 #[derive(Debug, Clone)]
 pub struct FastqPair {
     pub id: String,
     pub r1: PackedRead2Bit,
     pub r2: PackedRead2Bit,
+    pub q1: Vec<u8>,
+    pub q2: Vec<u8>,
 }
 
 /// Arbitrary-length single-end / long-read FASTQ record (`ONT directRNA`, `directcDNA`, `PacBio Iso-Seq`).
@@ -72,7 +74,7 @@ pub fn read_fastq_pairs(
         s.spawn(|| {
             res1 = read_fastq_mate_with_ids(r1_path, max_pairs);
         });
-        res2 = read_fastq_mate_packed(r2_path, max_pairs);
+        res2 = read_fastq_mate_with_qual(r2_path, max_pairs);
     });
     let r1_recs = res1?;
     let r2_recs = res2?;
@@ -85,7 +87,7 @@ pub fn read_fastq_pairs(
     Ok(r1_recs
         .into_iter()
         .zip(r2_recs)
-        .map(|((id, r1), r2)| FastqPair { id, r1, r2 })
+        .map(|((id, r1, q1), (r2, q2))| FastqPair { id, r1, r2, q1, q2 })
         .collect())
 }
 
@@ -120,13 +122,30 @@ pub fn read_fastq_pairs_2bit(
 fn read_fastq_mate_with_ids(
     path: &Path,
     max_pairs: Option<usize>,
-) -> Result<Vec<(String, PackedRead2Bit)>, IoError> {
+) -> Result<Vec<(String, PackedRead2Bit, Vec<u8>)>, IoError> {
     let mut rdr = open_maybe_gzip(path)?;
     let cap = max_pairs.unwrap_or(8_192).min(65_536);
     let mut out = Vec::with_capacity(cap);
     let mut bufs = FastqLineScratch::default();
     while max_pairs.is_none_or(|limit| out.len() < limit) {
         let Some(rec) = read_one_fastq(&mut *rdr, path, &mut bufs)? else {
+            break;
+        };
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+fn read_fastq_mate_with_qual(
+    path: &Path,
+    max_pairs: Option<usize>,
+) -> Result<Vec<(PackedRead2Bit, Vec<u8>)>, IoError> {
+    let mut rdr = open_maybe_gzip(path)?;
+    let cap = max_pairs.unwrap_or(8_192).min(65_536);
+    let mut out = Vec::with_capacity(cap);
+    let mut bufs = FastqLineScratch::default();
+    while max_pairs.is_none_or(|limit| out.len() < limit) {
+        let Some(rec) = read_one_fastq_with_qual(&mut *rdr, path, &mut bufs)? else {
             break;
         };
         out.push(rec);
@@ -163,7 +182,7 @@ fn read_one_fastq(
     reader: &mut dyn BufRead,
     path: &Path,
     s: &mut FastqLineScratch,
-) -> Result<Option<(String, PackedRead2Bit)>, IoError> {
+) -> Result<Option<(String, PackedRead2Bit, Vec<u8>)>, IoError> {
     if !read_raw_fastq_block(reader, path, s)? {
         return Ok(None);
     }
@@ -171,7 +190,29 @@ fn read_one_fastq(
     let id = normalize_read_id(&hdr[1..]);
     let seq = trim_ascii_end(&s.seq);
     let qual = trim_ascii_end(&s.qual);
-    Ok(Some((id, PackedRead2Bit::from_ascii(seq, qual))))
+    let packed = PackedRead2Bit::from_ascii(seq, qual);
+    Ok(Some((
+        id,
+        packed,
+        qual[..usize::from(packed.len).min(qual.len())].to_vec(),
+    )))
+}
+
+fn read_one_fastq_with_qual(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    s: &mut FastqLineScratch,
+) -> Result<Option<(PackedRead2Bit, Vec<u8>)>, IoError> {
+    if !read_raw_fastq_block(reader, path, s)? {
+        return Ok(None);
+    }
+    let seq = trim_ascii_end(&s.seq);
+    let qual = trim_ascii_end(&s.qual);
+    let packed = PackedRead2Bit::from_ascii(seq, qual);
+    Ok(Some((
+        packed,
+        qual[..usize::from(packed.len).min(qual.len())].to_vec(),
+    )))
 }
 
 fn read_one_fastq_packed(

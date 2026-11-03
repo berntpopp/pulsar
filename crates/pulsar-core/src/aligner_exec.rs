@@ -23,7 +23,8 @@ use crate::splicing::{
     compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
 };
 
-const MAX_SEED_OCCURRENCES: usize = 32;
+/// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
+pub const MAX_SEED_OCCURRENCES: usize = 32;
 const DISCORDANT_PAIR_PENALTY: u16 = 12;
 
 /// Runtime alignment parameters for [`align_paired_batch`].
@@ -252,6 +253,12 @@ fn align_fragment_pair(
         }
         _ => {}
     }
+    if let (Some(a), Some(b)) = (&mut m1, &mut m2)
+        && is_concordant_pair(a, b, cfg)
+    {
+        let nh = a.nh.max(b.nh).max(1);
+        (a.nh, b.nh) = (nh, nh);
+    }
     (m1, m2)
 }
 
@@ -416,9 +423,11 @@ fn align_single_mate(
     let first_read = rc_first.as_ref().unwrap_or(read);
     collect_seed_hits(index, first_read, scratch);
     let mut best = try_align_oriented(index, first_read, (prefer_rc, 1), cfg, scratch);
-    if best
-        .as_ref()
-        .is_some_and(|b| should_accept_first_orientation(b, first_read, mate_anchor, cfg))
+    let dom = scratch.g_hits.len().max(scratch.v_hits.len());
+    if (scratch.opp_hits.len() < dom
+        && best
+            .as_ref()
+            .is_some_and(|b| should_accept_first_orientation(b, first_read, mate_anchor, cfg)))
         || scratch.opp_hits.is_empty()
     {
         return best;
@@ -455,29 +464,24 @@ fn try_align_oriented(
         if let Some(cand) =
             verify_virtual_candidate(index, read, (win_id, diag, anchor_r, is_rc), cfg)
         {
-            if cand.edit_distance == 0 {
-                return Some(cand);
-            }
             update_best_mate(&mut best, cand);
         }
     }
 
     let (g_cands, n_g) = top_genomic_diagonals(&scratch.g_hits, is_rc);
+    let top_votes = g_cands[0].1;
     let mut strong_multi_seed = min_votes > 1
         || best
             .as_ref()
             .is_some_and(|b| b.junc_cnt > 0 && b.edit_distance <= 2 && b.soft_clipped == 0);
     for &(gc, votes) in &g_cands[..n_g] {
-        if strong_multi_seed && votes <= 1 {
+        if strong_multi_seed && votes <= 1 && votes < top_votes {
             break;
         }
         if is_redundant_exon_diag(best.as_ref(), &gc) {
             continue;
         }
         if let Some(cand) = verify_genomic_candidate(index, read, gc, cfg) {
-            if cand.edit_distance == 0 {
-                return Some(cand);
-            }
             if is_strong_genomic_cand(&cand, votes, read.len) {
                 strong_multi_seed = true;
             }

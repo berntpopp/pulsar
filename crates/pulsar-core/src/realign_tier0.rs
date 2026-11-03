@@ -100,10 +100,12 @@ pub(crate) fn tier0_scalar_one(
         let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, off);
         let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, off);
         let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, off);
+        let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, off);
+        let valid_hq = q.read.hq_mask[w] & tv & mask;
         let diff_ref = (q.read.seq_lo[w] ^ rl) | (q.read.seq_hi[w] ^ rh);
         let diff_alt = (q.read.seq_lo[w] ^ al) | (q.read.seq_hi[w] ^ ah);
-        let true_err = diff_ref & diff_alt & mask;
-        let alt_hit = diff_ref & !diff_alt & mask;
+        let true_err = ((diff_ref & diff_alt) | !valid_hq) & mask;
+        let alt_hit = diff_ref & !diff_alt & valid_hq;
         if w == 0 && (true_err & 0xFF) != 0 {
             edge_err = true;
         }
@@ -159,6 +161,7 @@ unsafe fn tier0_u64x8_avx512(
     let v_ref_hi = load_5(&tpl.ref_hi);
     let v_alt_lo = load_5(&tpl.alt_lo);
     let v_alt_hi = load_5(&tpl.alt_hi);
+    let v_tpl_val = load_5(&tpl.valid_mask);
 
     let mut q_word_idx = [0u64; 8];
     let mut bit_shifts = [0u64; 8];
@@ -181,10 +184,12 @@ unsafe fn tier0_u64x8_avx512(
     for (w, err_slot) in true_errs_host.iter_mut().enumerate() {
         let mut ql_arr = [0u64; 8];
         let mut qh_arr = [0u64; 8];
+        let mut qv_arr = [0u64; 8];
         let mut mask_arr = [0u64; 8];
         for l in 0..8 {
             ql_arr[l] = batch[l].read.seq_lo[w];
             qh_arr[l] = batch[l].read.seq_hi[w];
+            qv_arr[l] = batch[l].read.hq_mask[w];
             let vb = usize::from(batch[l].read.len)
                 .saturating_sub(w * 64)
                 .min(64);
@@ -198,6 +203,7 @@ unsafe fn tier0_u64x8_avx512(
         }
         let v_ql = load_8(&ql_arr);
         let v_qh = load_8(&qh_arr);
+        let v_qv = load_8(&qv_arr);
         let v_mask = load_8(&mask_arr);
 
         let v_widx1 = _mm512_add_epi64(v_widx, v_one);
@@ -221,11 +227,18 @@ unsafe fn tier0_u64x8_avx512(
             _mm512_permutexvar_epi64(v_widx1, v_alt_hi),
             v_bshift,
         );
+        let tv = _mm512_shrdv_epi64(
+            _mm512_permutexvar_epi64(v_widx, v_tpl_val),
+            _mm512_permutexvar_epi64(v_widx1, v_tpl_val),
+            v_bshift,
+        );
+        let v_valid = _mm512_and_si512(_mm512_and_si512(v_qv, tv), v_mask);
 
         let diff_ref = _mm512_or_si512(_mm512_xor_si512(v_ql, rl), _mm512_xor_si512(v_qh, rh));
         let diff_alt = _mm512_or_si512(_mm512_xor_si512(v_ql, al), _mm512_xor_si512(v_qh, ah));
-        let true_err = _mm512_and_si512(_mm512_and_si512(diff_ref, diff_alt), v_mask);
-        let alt_geno = _mm512_and_si512(_mm512_andnot_si512(diff_alt, diff_ref), v_mask);
+        let raw_err = _mm512_and_si512(_mm512_and_si512(diff_ref, diff_alt), v_mask);
+        let true_err = _mm512_or_si512(raw_err, _mm512_andnot_si512(v_valid, v_mask));
+        let alt_geno = _mm512_and_si512(_mm512_andnot_si512(diff_alt, diff_ref), v_valid);
 
         // SAFETY: `err_slot` is 64 bytes on stack.
         unsafe { _mm512_storeu_si512(err_slot.as_mut_ptr().cast(), true_err) };
@@ -420,11 +433,13 @@ fn vcf_lcp_advance(
         };
         let ql = PackedRead2Bit::slice_plane(&read.seq_lo, q_pos, rem);
         let qh = PackedRead2Bit::slice_plane(&read.seq_hi, q_pos, rem);
+        let qv = PackedRead2Bit::slice_plane(&read.hq_mask, q_pos, rem);
         let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, t_pos) & mask;
         let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, t_pos) & mask;
         let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, t_pos) & mask;
         let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, t_pos) & mask;
-        let err = ((ql ^ rl) | (qh ^ rh)) & ((ql ^ al) | (qh ^ ah)) & mask;
+        let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, t_pos) & mask;
+        let err = ((((ql ^ rl) | (qh ^ rh)) & ((ql ^ al) | (qh ^ ah))) | !(qv & tv)) & mask;
         if err != 0 {
             return matched + (err.trailing_zeros() as usize);
         }

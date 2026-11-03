@@ -415,6 +415,7 @@ fn build_two_exon_mate(
     Some(MateAlignment {
         chrom_id: meta.0,
         is_rc: meta.1,
+        nh: 1,
         edit_distance: scores.0,
         core_edits: scores.1,
         alt_matches: scores.2,
