@@ -12,9 +12,11 @@ use pulsar_core::aligner::{
     AlignBatchSummary, AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex,
     align_pair_mates, align_paired_batch,
 };
-use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::splicing::Fraser2CohortOutlier;
 use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
+use pulsar_io::cram::write_paired_cram_file;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
@@ -22,7 +24,7 @@ use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records, build_fraser2_records, format_fraser2_tsv,
     format_sam_header,
 };
-use pulsar_io::gtf::read_gtf_transcripts;
+use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
 use pulsar_io::hugepage::write_pidx_raw_tables;
 use pulsar_io::vcf::read_vcf_variants;
 use rustc_hash::FxHashMap;
@@ -143,15 +145,12 @@ pub fn run_h5_real_data_validation(
     max_pairs_per_sample: Option<usize>,
     include_full_chr22: bool,
 ) -> Result<H5RealDataReport, EvalError> {
-    let rnavar = run_rnavar_benchmark(repo_root, max_pairs_per_sample)?;
-    let geuvadis_chrx = run_geuvadis_chrx_benchmark(repo_root, max_pairs_per_sample)?;
-    let grch38_chr22 = include_full_chr22
-        .then(|| run_grch38_chr22_benchmark(repo_root))
-        .transpose()?;
     Ok(H5RealDataReport {
-        rnavar,
-        geuvadis_chrx,
-        grch38_chr22,
+        rnavar: run_rnavar_benchmark(repo_root, max_pairs_per_sample)?,
+        geuvadis_chrx: run_geuvadis_chrx_benchmark(repo_root, max_pairs_per_sample)?,
+        grch38_chr22: include_full_chr22
+            .then(|| run_grch38_chr22_benchmark(repo_root))
+            .transpose()?,
     })
 }
 
@@ -177,27 +176,27 @@ fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
 fn load_transcripts(
     gtf: &Path,
     map: &FxHashMap<String, u8>,
-) -> Result<Vec<IndexTranscript>, EvalError> {
+) -> Result<(Vec<IndexTranscript>, Vec<QuantTranscript>), EvalError> {
     let (tx_models, _) = read_gtf_transcripts(gtf)?;
-    Ok(tx_models
-        .into_iter()
-        .filter_map(|m| {
-            map.get(&m.chrom).map(|&chrom_id| IndexTranscript {
-                chrom_id,
-                strand: m.strand,
-                exons: m.exons.iter().map(|e| (e.start, e.end)).collect(),
-            })
+    let q_txs = to_quant_transcripts(&tx_models, map);
+    let idx_txs = q_txs
+        .iter()
+        .map(|q| IndexTranscript {
+            chrom_id: q.chrom_id,
+            strand: q.strand,
+            exons: q.exons.clone(),
         })
-        .collect())
+        .collect();
+    Ok((idx_txs, q_txs))
 }
 
 fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
-        if let Some(&chrom_id) = map.get(&chrom) {
+        if let Some(&cid) = map.get(&chrom) {
             snps.extend(list.into_iter().map(|(pos_0b, _, alt_base)| IndexSnp {
-                chrom_id,
+                chrom_id: cid,
                 pos_0b,
                 alt_base,
             }));
@@ -212,13 +211,12 @@ fn load_annotated_index(
     vcf_p: Option<&Path>,
 ) -> Result<(VariantSplicedIndex, usize, usize, f64), EvalError> {
     let map = build_chrom_lookup(contigs);
-    let txs = load_transcripts(gtf_p, &map)?;
+    let (txs, _) = load_transcripts(gtf_p, &map)?;
     let snps = vcf_p.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
     let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
     let t0 = Instant::now();
     let index = VariantSplicedIndex::build(contigs, &snps, &txs);
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok((index, tx_cnt, snp_cnt, ms))
+    Ok((index, tx_cnt, snp_cnt, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
 #[inline]
@@ -240,9 +238,8 @@ fn evaluate_star_concordance(
             && let Some(&s_loc) = star_loci.get(&p.id)
         {
             comp += 1;
-            if is_locus_concordant((loc.chrom_id, loc.start, loc.end), s_loc) {
-                conc += 1;
-            }
+            let p_loc = (loc.chrom_id, loc.start, loc.end);
+            conc += usize::from(is_locus_concordant(p_loc, s_loc));
         }
     }
     #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
@@ -279,38 +276,27 @@ fn run_rnavar_benchmark(
     max_pairs: Option<usize>,
 ) -> Result<RnavarCohortMetrics, EvalError> {
     let dir = root.join("data/raw/rnavar");
-    let (fa_p, gtf_p, vcf_p) = (
-        dir.join("genome.fasta"),
-        dir.join("genome.gtf"),
-        dir.join("dbsnp_146.hg38.vcf.gz"),
-    );
-    let (r1_p, r2_p, bam_p) = (
-        dir.join("test_rnaseq_1.fastq.gz"),
-        dir.join("test_rnaseq_2.fastq.gz"),
-        dir.join("test.rna.paired_end.sorted.bam"),
-    );
-
+    let fa_p = dir.join("genome.fasta");
+    let gtf_p = dir.join("genome.gtf");
+    let vcf_p = dir.join("dbsnp_146.hg38.vcf.gz");
+    let r1_p = dir.join("test_rnaseq_1.fastq.gz");
+    let r2_p = dir.join("test_rnaseq_2.fastq.gz");
+    let bam_p = dir.join("test.rna.paired_end.sorted.bam");
     for p in [&fa_p, &gtf_p, &vcf_p, &r1_p, &r2_p, &bam_p] {
         check_exists(p)?;
     }
-
     let contigs = load_fasta_contigs(&fa_p)?;
     let contig_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let (index, gtf_transcripts, vcf_snps_loaded, index_ms) =
         load_annotated_index(&contigs, &gtf_p, Some(&vcf_p))?;
-
     let pairs = read_fastq_pairs(&r1_p, &r2_p, max_pairs)?;
-    let pairs_2bit: Vec<(PackedRead2Bit, PackedRead2Bit)> =
-        pairs.iter().map(|p| (p.r1, p.r2)).collect();
-
+    let pairs_2bit: Vec<_> = pairs.iter().map(|p| (p.r1, p.r2)).collect();
     let t1 = Instant::now();
     let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
     let bam_sum = read_bam_fragments(&bam_p, 2)?;
     let (star_comp, star_conc, rate) =
         evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
-
     Ok(RnavarCohortMetrics {
         contig_bases,
         vcf_snps_loaded,
@@ -335,17 +321,18 @@ fn load_geuvadis_sample_pairs(
     dir: &Path,
     max_pairs: Option<usize>,
 ) -> Result<Vec<Vec<FastqPair>>, EvalError> {
-    let mut out = Vec::with_capacity(GEUVADIS_SAMPLES.len());
-    for s in GEUVADIS_SAMPLES {
-        let (r1, r2) = (
-            dir.join(format!("{s}_chrX_1.fastq.gz")),
-            dir.join(format!("{s}_chrX_2.fastq.gz")),
-        );
-        check_exists(&r1)?;
-        check_exists(&r2)?;
-        out.push(read_fastq_pairs(&r1, &r2, max_pairs)?);
-    }
-    Ok(out)
+    GEUVADIS_SAMPLES
+        .iter()
+        .map(|s| {
+            let (r1, r2) = (
+                dir.join(format!("{s}_chrX_1.fastq.gz")),
+                dir.join(format!("{s}_chrX_2.fastq.gz")),
+            );
+            check_exists(&r1)?;
+            check_exists(&r2)?;
+            Ok(read_fastq_pairs(&r1, &r2, max_pairs)?)
+        })
+        .collect()
 }
 
 fn run_geuvadis_chrx_benchmark(
@@ -366,25 +353,18 @@ fn run_geuvadis_chrx_benchmark(
     let contigs = load_fasta_contigs(&fa_p)?;
     let contig_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
-
-    let mut all_2bit = Vec::new();
-    for sample in &sample_pairs {
-        for p in sample {
-            all_2bit.push((p.r1, p.r2));
-        }
-    }
-
+    let all_2bit: Vec<_> = sample_pairs
+        .iter()
+        .flatten()
+        .map(|p| (p.r1, p.r2))
+        .collect();
     let t1 = Instant::now();
     let summary = align_paired_batch(&index, &all_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    let s0_len = sample_pairs.first().map_or(0, Vec::len);
+    let s0 = sample_pairs.first().map_or(&[][..], Vec::as_slice);
     let star_bam = read_bam_fragments(&bam_p, 2)?;
-    let (s_comp, s_conc, rate) = evaluate_star_concordance(
-        sample_pairs.first().map_or(&[], Vec::as_slice),
-        &summary.loci[..s0_len],
-        &star_bam.frag_loci_by_qname,
-    );
+    let (s_comp, s_conc, rate) =
+        evaluate_star_concordance(s0, &summary.loci[..s0.len()], &star_bam.frag_loci_by_qname);
 
     Ok(GeuvadisChrxMetrics {
         contig_bases,
@@ -408,7 +388,6 @@ fn run_geuvadis_chrx_benchmark(
 fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, EvalError> {
     let fa_p = root.join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz");
     check_exists(&fa_p)?;
-
     let contigs = read_fasta(&fa_p)?;
     let first = contigs.first().ok_or_else(|| {
         EvalError::Io(IoError::Parse {
@@ -416,7 +395,6 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
             detail: "empty FASTA chr22".to_owned(),
         })
     })?;
-
     let index_contig = IndexContig {
         name: first.name.clone(),
         seq: first.seq.clone(),
@@ -427,18 +405,15 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
         .iter()
         .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
         .count();
-
     let t0 = Instant::now();
     let index = VariantSplicedIndex::build(&[index_contig], &[], &[]);
     let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
     #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
     let mbp_per_sec = if index_build_ms > 0.0 {
         (total_bases as f64) / (index_build_ms * 1_000.0)
     } else {
         0.0
     };
-
     Ok(Grch38Chr22IndexMetrics {
         contig_name: first.name.clone(),
         total_bases,
@@ -461,7 +436,9 @@ pub struct CustomGenomeBenchSpec {
     pub primary_only: bool,
     pub out_sam: Option<PathBuf>,
     pub out_bam: Option<PathBuf>,
+    pub out_cram: Option<PathBuf>,
     pub out_fraser: Option<PathBuf>,
+    pub out_counts: Option<PathBuf>,
     pub save_index: Option<PathBuf>,
 }
 
@@ -484,6 +461,7 @@ pub struct CustomGenomeBenchReport {
     pub vcf_alt_phased_fragments: usize,
     pub ase_informative_sites: usize,
     pub fraser_junctions: usize,
+    pub expressed_genes: usize,
     pub align_ms: f64,
     pub fragments_per_sec: f64,
 }
@@ -519,25 +497,25 @@ fn write_alignment_outputs(
     index: &VariantSplicedIndex,
     pairs: &[FastqPair],
 ) -> Result<(), EvalError> {
-    if spec.out_sam.is_none() && spec.out_bam.is_none() {
+    if spec.out_sam.is_none() && spec.out_bam.is_none() && spec.out_cram.is_none() {
         return Ok(());
     }
     let fa_contigs = to_fa_contigs(contigs);
     let cfg = AlignConfig::default();
     let mates: Vec<_> = pairs
-        .iter()
+        .par_iter()
         .map(|p| align_pair_mates(index, &p.r1, &p.r2, &cfg))
         .collect();
     if let Some(sam_p) = &spec.out_sam {
         let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
-        let chrom_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
+        let chr_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
         for (p, (m1, m2)) in pairs.iter().zip(&mates) {
             append_paired_sam_records(
                 &mut sam_text,
                 &p.id,
                 (&p.r1, &p.r2),
                 (m1.as_ref(), m2.as_ref()),
-                &chrom_names,
+                &chr_names,
             );
         }
         write_text_file(sam_p, &sam_text)?;
@@ -545,34 +523,10 @@ fn write_alignment_outputs(
     if let Some(bam_p) = &spec.out_bam {
         write_paired_bam_file(bam_p, &fa_contigs, pairs, &mates)?;
     }
+    if let Some(cram_p) = &spec.out_cram {
+        write_paired_cram_file(cram_p, &fa_contigs, pairs, &mates)?;
+    }
     Ok(())
-}
-
-fn save_pidx_if_requested(
-    spec: &CustomGenomeBenchSpec,
-    index: &VariantSplicedIndex,
-) -> Result<(), EvalError> {
-    let Some(pidx_p) = &spec.save_index else {
-        return Ok(());
-    };
-    let blocks: Vec<_> = index
-        .chroms
-        .iter()
-        .flat_map(|c| c.blocks.iter().copied())
-        .collect();
-    write_pidx_raw_tables(
-        pidx_p,
-        &index.hash_index.primary,
-        &index.hash_index.overflow,
-        &blocks,
-        index.total_seeds as u64,
-    )
-    .map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: pidx_p.clone(),
-            source,
-        })
-    })
 }
 
 fn build_splicing_records_and_save_index(
@@ -582,7 +536,24 @@ fn build_splicing_records_and_save_index(
     snps: &[IndexSnp],
     summary: &AlignBatchSummary,
 ) -> Result<Vec<Fraser2SpliceRecord>, EvalError> {
-    save_pidx_if_requested(spec, index)?;
+    if let Some(pidx_p) = &spec.save_index {
+        let blocks: Vec<_> = index
+            .chroms
+            .iter()
+            .flat_map(|c| c.blocks.iter().copied())
+            .collect();
+        let (prim, ovf, n_seeds) = (
+            &index.hash_index.primary,
+            &index.hash_index.overflow,
+            index.total_seeds as u64,
+        );
+        write_pidx_raw_tables(pidx_p, prim, ovf, &blocks, n_seeds).map_err(|source| {
+            EvalError::Io(IoError::File {
+                path: pidx_p.clone(),
+                source,
+            })
+        })?;
+    }
     if spec.out_fraser.is_none() {
         return Ok(Vec::new());
     }
@@ -614,7 +585,7 @@ fn build_splicing_records_and_save_index(
 
 fn build_bench_report(
     index: &VariantSplicedIndex,
-    (gtf_transcripts, vcf_snps): (usize, usize),
+    (gtf_transcripts, vcf_snps, expressed_genes): (usize, usize, usize),
     (index_build_ms, align_ms): (f64, f64),
     summary: &AlignBatchSummary,
 ) -> CustomGenomeBenchReport {
@@ -647,6 +618,7 @@ fn build_bench_report(
         vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
         ase_informative_sites,
         fraser_junctions: summary.jaccard_rows.len(),
+        expressed_genes,
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
     }
@@ -665,10 +637,10 @@ pub fn run_custom_genome_benchmark(
         contigs.retain(|c| is_primary_contig_name(&c.name));
     }
     let map = build_chrom_lookup(&contigs);
-    let txs = spec
+    let (txs, q_txs) = spec
         .gtf
         .as_deref()
-        .map_or(Ok(Vec::new()), |p| load_transcripts(p, &map))?;
+        .map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?;
     let snps = spec
         .vcf
         .as_deref()
@@ -677,8 +649,7 @@ pub fn run_custom_genome_benchmark(
     for (r1, r2) in &spec.fastq_pairs {
         raw_pairs.extend(read_fastq_pairs(r1, r2, None)?);
     }
-    let all_reads: Vec<(PackedRead2Bit, PackedRead2Bit)> =
-        raw_pairs.iter().map(|p| (p.r1, p.r2)).collect();
+    let all_reads: Vec<_> = raw_pairs.iter().map(|p| (p.r1, p.r2)).collect();
     let t0 = Instant::now();
     let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
     let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -688,9 +659,16 @@ pub fn run_custom_genome_benchmark(
     write_alignment_outputs(spec, &contigs, &index, &raw_pairs)?;
     let gf_records =
         build_splicing_records_and_save_index(spec, &contigs, &index, &snps, &summary)?;
+    let q_idx = GeneQuantIndex::build(contigs.len(), &q_txs);
+    let q_recs = q_idx.quantify_batch(&summary);
+    let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
+    if let Some(cnt_p) = &spec.out_counts {
+        let chr_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+        write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
+    }
     let report = build_bench_report(
         &index,
-        (txs.len(), snps.len()),
+        (txs.len(), snps.len(), expressed),
         (index_build_ms, align_ms),
         &summary,
     );

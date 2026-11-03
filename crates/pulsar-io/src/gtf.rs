@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splicing::SpliceStrand;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,36 @@ pub struct ExonInterval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptModel {
     pub transcript_id: String,
+    pub gene_id: String,
+    pub gene_name: String,
     pub chrom: String,
     pub strand: SpliceStrand,
     pub exons: Vec<ExonInterval>,
+}
+
+/// Convert parsed [`TranscriptModel`] records into [`QuantTranscript`] records using `chrom_map`.
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-io"
+)]
+pub fn to_quant_transcripts(
+    models: &[TranscriptModel],
+    chrom_map: &FxHashMap<String, u8>,
+) -> Vec<QuantTranscript> {
+    models
+        .iter()
+        .filter_map(|m| {
+            chrom_map.get(&m.chrom).map(|&chrom_id| QuantTranscript {
+                transcript_id: m.transcript_id.clone(),
+                gene_id: m.gene_id.clone(),
+                gene_name: m.gene_name.clone(),
+                chrom_id,
+                strand: m.strand,
+                exons: m.exons.iter().map(|e| (e.start, e.end)).collect(),
+            })
+        })
+        .collect()
 }
 
 /// Deduplicated annotated splice junction `[donor_pos, acceptor_pos)` (0-based half-open).
@@ -124,6 +152,8 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, TranscriptModel>)
     let Some(tx_id) = extract_gtf_attr(attrs, "transcript_id") else {
         return;
     };
+    let gene_id = extract_gtf_attr(attrs, "gene_id").unwrap_or(tx_id);
+    let gene_name = extract_gtf_attr(attrs, "gene_name").unwrap_or(gene_id);
     let strand = match strand_field {
         "+" => SpliceStrand::Forward,
         "-" => SpliceStrand::Reverse,
@@ -133,6 +163,8 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, TranscriptModel>)
         .entry(tx_id.to_owned())
         .or_insert_with(|| TranscriptModel {
             transcript_id: tx_id.to_owned(),
+            gene_id: gene_id.to_owned(),
+            gene_name: gene_name.to_owned(),
             chrom: chrom.to_owned(),
             strand,
             exons: Vec::new(),
@@ -146,8 +178,10 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, TranscriptModel>)
 fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
     for part in attrs.split(';') {
         let p = part.trim();
-        if let Some(rest) = p.strip_prefix(key) {
-            let val = rest.trim().trim_matches('"');
+        if let Some(rest) = p.strip_prefix(key)
+            && (rest.starts_with(char::is_whitespace) || rest.starts_with('='))
+        {
+            let val = rest.trim_start_matches([' ', '\t', '=']).trim_matches('"');
             if !val.is_empty() {
                 return Some(val);
             }

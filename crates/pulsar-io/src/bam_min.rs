@@ -308,7 +308,7 @@ pub fn compress_bgzf_block(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
     blk.extend_from_slice(&[
         0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0x00, 0xff, 0x06, 0x00, b'B', b'C', 0x02, 0x00, 0, 0,
     ]);
-    let mut enc = DeflateEncoder::new(&mut blk, Compression::fast());
+    let mut enc = DeflateEncoder::new(&mut blk, Compression::default());
     enc.write_all(uncompressed)?;
     enc.finish()?;
     let mut crc = Crc::new();
@@ -336,9 +336,16 @@ pub fn write_paired_bam_file(
         let gz = compress_bgzf_block(slice).map_err(|s| map_file_err(path, s))?;
         wtr.write_all(&gz).map_err(|s| map_file_err(path, s))?;
     }
-    let indices: Vec<usize> = (0..pairs.len().min(mates.len())).collect();
+    let mut indices: Vec<usize> = (0..pairs.len().min(mates.len())).collect();
+    indices.sort_unstable_by_key(|&i| {
+        let locus = mates[i]
+            .0
+            .or(mates[i].1)
+            .map_or((u8::MAX, u32::MAX), |m| (m.chrom_id, m.start_pos()));
+        (locus, i)
+    });
     let chunks: io::Result<Vec<Vec<u8>>> = indices
-        .par_chunks(256)
+        .par_chunks(2_048)
         .map(|idx_chunk| encode_and_compress_pair_chunk(idx_chunk, pairs, mates))
         .collect();
     for compressed in chunks.map_err(|s| map_file_err(path, s))? {
