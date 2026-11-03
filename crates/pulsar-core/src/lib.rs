@@ -13,6 +13,7 @@ pub mod aligner_long_cigar;
 mod aligner_rescue;
 mod aligner_verify;
 pub mod binning;
+pub mod config;
 pub mod index;
 mod index_simd;
 pub mod phasing;

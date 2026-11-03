@@ -5,7 +5,12 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod cmd_align;
+mod provenance;
+
+use pulsar_core::config::PulsarConfig;
 use pulsar_core::seq::{PackedRead2Bit, SYNCMER_K};
 use pulsar_eval::h9_cohort::{H9LargeCohortReport, run_h9_large_cohort_validation};
 use pulsar_eval::long_read::{
@@ -57,6 +62,8 @@ struct SmokeOpts {
     target: SmokeTarget,
     scale: SmokeScale,
     write_results: bool,
+    allow_dirty: bool,
+    output: Option<PathBuf>,
     repo_root: PathBuf,
 }
 
@@ -95,6 +102,14 @@ fn try_main() -> Result<(), CliError> {
         return Ok(());
     };
     match cmd {
+        "index" => {
+            let opts = cmd_align::parse_index_args(&args[1..]).map_err(CliError::InvalidArgs)?;
+            cmd_align::execute_index(&opts).map_err(CliError::Eval)
+        }
+        "align" => {
+            let opts = cmd_align::parse_align_args(&args[1..]).map_err(CliError::InvalidArgs)?;
+            cmd_align::execute_align(&opts).map_err(CliError::Eval)
+        }
         "smoke" => run_smoke_cmd(&args[1..]),
         "bench" => run_bench_cmd(&args[1..]),
         "ga4gh-header" => run_ga4gh_cmd(&args[1..]),
@@ -115,8 +130,10 @@ fn try_main() -> Result<(), CliError> {
 
 const fn usage_text() -> &'static str {
     "Usage:\n  \
-     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--primary-only] -o <out.pidx>\n  \
+     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
+     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>"
 }
 
@@ -125,6 +142,8 @@ struct LongBenchExtras {
     long_fqs: Vec<PathBuf>,
     out_phased_vcf: Option<PathBuf>,
     out_asj: Option<PathBuf>,
+    allow_dirty: bool,
+    config: PulsarConfig,
 }
 
 fn next_arg_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
@@ -175,7 +194,7 @@ fn parse_bench_args(
             }
             "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, flag)?),
             "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
-            "--json" => json_out = Some(next_arg_path(args, &mut idx, flag)?),
+            "--json" | "--output" => json_out = Some(next_arg_path(args, &mut idx, flag)?),
             "--long" => extras
                 .long_fqs
                 .push(next_arg_path(args, &mut idx, "--long")?),
@@ -184,6 +203,14 @@ fn parse_bench_args(
                 let r2 = next_arg_path(args, &mut idx, "--pair <r2>")?;
                 spec.fastq_pairs.push((r1, r2));
             }
+            "--threads" | "-t" => {
+                let p = next_arg_path(args, &mut idx, flag)?;
+                extras.config.threads = p
+                    .to_string_lossy()
+                    .parse::<usize>()
+                    .map_err(|e| CliError::InvalidArgs(format!("invalid --threads: {e}")))?;
+            }
+            "--allow-dirty" => extras.allow_dirty = true,
             "--primary-only" => spec.primary_only = true,
             other => {
                 return Err(CliError::InvalidArgs(format!(
@@ -201,8 +228,29 @@ fn parse_bench_args(
     Ok((spec, extras, json_out))
 }
 
+fn is_results_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("results"))
+}
+
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
     let (spec, extras, json_out) = parse_bench_args(args)?;
+    let writes_results = json_out.as_deref().is_some_and(is_results_path)
+        || spec.out_sam.as_deref().is_some_and(is_results_path)
+        || spec.out_bam.as_deref().is_some_and(is_results_path)
+        || spec.out_fraser.as_deref().is_some_and(is_results_path)
+        || extras
+            .out_phased_vcf
+            .as_deref()
+            .is_some_and(is_results_path)
+        || extras.out_asj.as_deref().is_some_and(is_results_path);
+    if writes_results {
+        provenance::enforce_clean_benchmark_tree(extras.allow_dirty)?;
+    }
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let t0 = Instant::now();
     let json_text = if extras.long_fqs.is_empty() {
         let (report, _fraser_records) = run_custom_genome_benchmark(&spec)?;
         serde_json::to_string_pretty(&report)?
@@ -216,11 +264,18 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         )?;
         serde_json::to_string_pretty(&val)?
     };
-    if let Some(p) = json_out {
-        if let Some(parent) = p.parent() {
+    if let Some(p) = &json_out {
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         fs::write(p, &json_text)?;
+        provenance::write_provenance_sidecars(
+            p,
+            "bench",
+            &extras.config,
+            started_unix,
+            t0.elapsed().as_secs_f64(),
+        )?;
     }
     emit_stdout(&json_text);
     Ok(())
@@ -229,7 +284,7 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
 fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
     let mut target = SmokeTarget::All;
     let mut scale = SmokeScale::Full;
-    let mut write_results = true;
+    let (mut write_results, mut allow_dirty, mut output) = (true, false, None);
     let mut repo_root = env::current_dir()?;
     let mut idx = 0usize;
 
@@ -246,15 +301,9 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
             "h9" => target = SmokeTarget::H9,
             "--quick" => scale = SmokeScale::Quick,
             "--no-write" => write_results = false,
-            "--repo-root" => {
-                idx += 1;
-                let Some(val) = args.get(idx) else {
-                    return Err(CliError::InvalidArgs(
-                        "missing path after --repo-root".to_owned(),
-                    ));
-                };
-                repo_root = PathBuf::from(val);
-            }
+            "--allow-dirty" => allow_dirty = true,
+            "--output" | "-o" => output = Some(next_arg_path(args, &mut idx, "--output")?),
+            "--repo-root" => repo_root = next_arg_path(args, &mut idx, "--repo-root")?,
             other => {
                 return Err(CliError::InvalidArgs(format!(
                     "unrecognized smoke argument '{other}'"
@@ -268,6 +317,8 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
         target,
         scale,
         write_results,
+        allow_dirty,
+        output,
         repo_root,
     })
 }
@@ -296,6 +347,9 @@ fn run_ga4gh_cmd(args: &[String]) -> Result<(), CliError> {
 
 fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     let opts = parse_smoke_opts(args)?;
+    if opts.write_results || opts.output.is_some() {
+        provenance::enforce_clean_benchmark_tree(opts.allow_dirty)?;
+    }
     let sha = resolve_git_sha(&opts.repo_root);
 
     if matches!(opts.target, SmokeTarget::All | SmokeTarget::H1) {
@@ -547,7 +601,14 @@ fn persist_and_print(
     payload: &serde_json::Value,
     markdown_body: &str,
 ) -> Result<(), CliError> {
-    let verdict = if spec.gate_passed { "PASS" } else { "CHECK" };
+    let (_, git_dirty) = provenance::detect_git_state();
+    let verdict = if git_dirty {
+        "UNVERIFIED — dirty working tree"
+    } else if spec.gate_passed {
+        "PASS"
+    } else {
+        "CHECK"
+    };
     let doc = format!(
         "# {}\n\n\
          - **Gate Verdict:** `{verdict}`\n\
@@ -558,16 +619,29 @@ fn persist_and_print(
          {markdown_body}",
         spec.title, opts.scale, spec.seed, spec.command
     );
+    let json_text = serde_json::to_string_pretty(payload)?;
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let cfg = PulsarConfig::default();
     if opts.write_results {
         let raw_dir = opts.repo_root.join("results/raw");
         fs::create_dir_all(&raw_dir)?;
         let json_path = raw_dir.join(format!("{}.json", spec.stem));
-        fs::write(json_path, serde_json::to_string_pretty(payload)?)?;
+        fs::write(&json_path, &json_text)?;
+        provenance::write_provenance_sidecars(&json_path, "smoke", &cfg, now_s, 0.0)?;
 
         let md_dir = opts.repo_root.join("results");
         fs::create_dir_all(&md_dir)?;
         let md_path = md_dir.join(format!("{}.md", spec.stem));
         fs::write(md_path, &doc)?;
+    }
+    if let Some(out_p) = &opts.output {
+        if let Some(parent) = out_p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_p, &json_text)?;
+        provenance::write_provenance_sidecars(out_p, "smoke", &cfg, now_s, 0.0)?;
     }
     emit_stdout(&doc);
     Ok(())

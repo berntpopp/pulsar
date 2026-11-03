@@ -185,7 +185,50 @@ fn cli_bench_e2e_sam_bam_fraser_and_pidx_on_synthetic_fixture() {
         assert!(p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 0));
     }
     verify_long_bench_cli(bin, &tmp);
+    verify_index_and_align_cli(bin, &tmp);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_index_and_align_cli(bin: &str, tmp: &Path) {
+    let idx_p = tmp.join("cmd_idx.pidx");
+    let idx_out = Command::new(bin)
+        .args([
+            "index",
+            "--fasta",
+            &tmp.join("ref.fa").display().to_string(),
+            "--gtf",
+            &tmp.join("genes.gtf").display().to_string(),
+            "-o",
+            &idx_p.display().to_string(),
+        ])
+        .output();
+    assert!(idx_out.is_ok_and(|o| o.status.success()));
+    assert!(idx_p.exists());
+
+    let aln_sam = tmp.join("cmd_align.sam");
+    let aln_out = Command::new(bin)
+        .args([
+            "align",
+            "--preset",
+            "sr",
+            "--fasta",
+            &tmp.join("ref.fa").display().to_string(),
+            "--gtf",
+            &tmp.join("genes.gtf").display().to_string(),
+            "--pair",
+            &tmp.join("r1.fq").display().to_string(),
+            &tmp.join("r2.fq").display().to_string(),
+            "-o",
+            &aln_sam.display().to_string(),
+        ])
+        .output();
+    assert!(aln_out.is_ok_and(|o| o.status.success()));
+    let sam_text = fs::read_to_string(&aln_sam).unwrap_or_default();
+    assert!(sam_text.contains("@PG\tID:pulsar\tPN:pulsar\tVN:"));
+    assert!(sam_text.contains("DS:config_sha256="));
+    let prov_p = Path::new(&format!("{}.prov.json", aln_sam.display())).to_path_buf();
+    let cfg_p = Path::new(&format!("{}.config.toml", aln_sam.display())).to_path_buf();
+    assert!(prov_p.exists() && cfg_p.exists());
 }
 
 fn verify_long_bench_cli(bin: &str, tmp: &Path) {
