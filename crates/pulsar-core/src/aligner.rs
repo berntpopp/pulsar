@@ -58,6 +58,10 @@ pub enum IndexLimitError {
         hits: usize,
         max: usize,
     },
+    ReadTooLong {
+        len: usize,
+        max: usize,
+    },
 }
 
 impl core::fmt::Display for IndexLimitError {
@@ -648,6 +652,7 @@ fn decode_template_chunk(
     let mut seq_lo = [0u64; 3];
     let mut seq_hi = [0u64; 3];
     let mut hq_mask = [0u64; 3];
+    let mut n_mask = [0u64; 3];
     for w in 0..3 {
         let valid = len.saturating_sub(w * 64).min(64);
         if valid == 0 {
@@ -661,12 +666,14 @@ fn decode_template_chunk(
         seq_lo[w] = SplicedLocusTemplate::extract_u64(planes_lo, start + w * 64) & mask;
         seq_hi[w] = SplicedLocusTemplate::extract_u64(planes_hi, start + w * 64) & mask;
         hq_mask[w] = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, start + w * 64) & mask;
+        n_mask[w] = (!hq_mask[w]) & mask;
     }
     #[expect(clippy::cast_possible_truncation, reason = "len <= 192 fits in u8")]
     PackedRead2Bit {
         seq_lo,
         seq_hi,
         hq_mask,
+        n_mask,
         len: len as u8,
     }
 }

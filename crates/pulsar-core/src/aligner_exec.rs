@@ -154,9 +154,7 @@ pub fn align_pair_mates(
     cfg: &AlignConfig,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut scratch = AlignScratch::new();
-    let (m1, m2) = align_fragment_pair(index, r1, r2, cfg, &mut scratch);
-    select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-        .map_or((None, None), |(u1, u2)| (u1.copied(), u2.copied()))
+    align_fragment_pair(index, r1, r2, cfg, &mut scratch)
 }
 
 fn finalize_batch_summary(
@@ -279,20 +277,20 @@ fn resolve_discordant_mates(
     let single_cost = ea.min(eb) + DISCORDANT_PAIR_PENALTY;
     let cost_a = r2_near_a.map_or(u16::MAX, |m| ea + u16::from(m.edit_distance));
     let cost_b = r1_near_b.map_or(u16::MAX, |m| u16::from(m.edit_distance) + eb);
-    if cost_a <= cost_b && cost_a <= single_cost {
+    if r2_near_a.is_some() && cost_a <= cost_b && cost_a <= single_cost {
         *m2_out = r2_near_a;
-    } else if cost_b < cost_a && cost_b <= single_cost {
+    } else if r1_near_b.is_some() && cost_b < cost_a && cost_b <= single_cost {
         *m1_out = r1_near_b;
     }
 }
 
 #[inline]
 fn is_concordant_pair(a: &MateAlignment, b: &MateAlignment, cfg: &AlignConfig) -> bool {
-    if a.chrom_id != b.chrom_id || a.is_rc == b.is_rc {
-        return false;
-    }
-    let (a0, a1, b0, b1) = (a.start_pos(), a.end_pos(), b.start_pos(), b.end_pos());
-    b0.saturating_sub(a1).max(a0.saturating_sub(b1)) <= cfg.max_intron_len.saturating_add(4_000)
+    a.is_proper_pair(b)
+        && a.end_pos()
+            .max(b.end_pos())
+            .saturating_sub(a.start_pos().min(b.start_pos()))
+            <= cfg.max_intron_len.saturating_add(4_000)
 }
 
 fn record_fragment_into_shard(
