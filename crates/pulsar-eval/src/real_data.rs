@@ -1,34 +1,34 @@
-//! End-to-end real human RNA-seq + `VCF` + `FRASER` 2.0 cohort validation (`H5`).
+//! End-to-end real human RNA-seq + `VCF` + Intron-Jaccard cohort validation (`H5`).
 //!
-//! Validates `GIAB` `GM12878` `rnavar` (`FASTQ` + `VCF` + `STAR` `BAM` concordance)
-//! and `Geuvadis` `chrX_subset` 4-sample cohort with inline `FRASER` 2.0 and `Outrigger` tensors,
+//! Validates `GIAB` `GM12878` `rnavar` (`FASTQ` + `VCF` + `STAR` `BAM` locus & junction agreement)
+//! and `Geuvadis` `chrX_subset` 4-sample cohort with inline Intron-Jaccard and `Outrigger` tensors,
 //! plus optional Ensembl `GRCh38` chromosome 22 index benchmark.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignBatchSummary, AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex,
-    align_pair_mates, align_paired_batch,
+    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
 };
-use pulsar_core::index::rayon::prelude::*;
-use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
-use pulsar_core::splicing::Fraser2CohortOutlier;
-use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
-use pulsar_io::cram::write_paired_cram_file;
+use pulsar_core::quant::QuantTranscript;
+use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
+use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::{FastaContig, read_fasta};
+use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
-use pulsar_io::ga4gh::{
-    Fraser2SpliceRecord, append_paired_sam_records, build_fraser2_records, format_fraser2_tsv,
-    format_sam_header,
-};
 use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
-use pulsar_io::hugepage::write_pidx_raw_tables;
 use pulsar_io::vcf::read_vcf_variants;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+
+pub use crate::custom_bench::{
+    CustomGenomeBenchReport, CustomGenomeBenchSpec, run_custom_genome_benchmark,
+};
+use crate::truth_eval::{
+    JunctionSetComparison, LocusAgreementMetrics, compute_junction_set_comparison,
+    compute_locus_agreement,
+};
 
 /// Error during `H5` real data evaluation.
 #[derive(Debug, thiserror::Error)]
@@ -49,10 +49,27 @@ pub struct RnavarCohortMetrics {
     pub mapped_fragments: usize,
     pub spliced_fragments: usize,
     pub vcf_alt_phased_fragments: usize,
+    pub both_mapped: usize,
+    pub pulsar_only_mapped: usize,
+    pub oracle_only_mapped: usize,
+    pub discordant_loci: usize,
+    pub agree_among_both_mapped_pct: f64,
+    pub agree_among_union_mapped_pct: f64,
+    pub locus_agreement_tol100bp_pct: f64,
+    pub exact_boundary_agreement_pct: f64,
     pub star_comparable_fragments: usize,
     pub star_locus_concordant: usize,
     pub star_concordance_rate: f64,
     pub discovered_junctions: usize,
+    pub oracle_unique_junctions: usize,
+    pub exact_junction_matches: usize,
+    pub exact_junction_precision: f64,
+    pub exact_junction_recall: f64,
+    pub exact_junction_f1: f64,
+    pub relaxed_tol10bp_matches: usize,
+    pub relaxed_tol10bp_precision: f64,
+    pub relaxed_tol10bp_recall: f64,
+    pub relaxed_tol10bp_f1: f64,
     pub index_ms: f64,
     pub align_ms: f64,
     pub fragments_per_sec: f64,
@@ -70,9 +87,26 @@ pub struct GeuvadisChrxMetrics {
     pub total_jaccard_junctions: usize,
     pub outrigger_se_events: usize,
     pub outrigger_mxe_events: usize,
+    pub both_mapped: usize,
+    pub pulsar_only_mapped: usize,
+    pub oracle_only_mapped: usize,
+    pub discordant_loci: usize,
+    pub agree_among_both_mapped_pct: f64,
+    pub agree_among_union_mapped_pct: f64,
+    pub locus_agreement_tol100bp_pct: f64,
+    pub exact_boundary_agreement_pct: f64,
     pub err188383_star_comparable: usize,
     pub err188383_star_concordant: usize,
     pub err188383_concordance_rate: f64,
+    pub oracle_unique_junctions: usize,
+    pub exact_junction_matches: usize,
+    pub exact_junction_precision: f64,
+    pub exact_junction_recall: f64,
+    pub exact_junction_f1: f64,
+    pub relaxed_tol10bp_matches: usize,
+    pub relaxed_tol10bp_precision: f64,
+    pub relaxed_tol10bp_recall: f64,
+    pub relaxed_tol10bp_f1: f64,
     pub index_ms: f64,
     pub align_ms: f64,
     pub fragments_per_sec: f64,
@@ -97,6 +131,7 @@ pub struct H5RealDataReport {
     pub rnavar: RnavarCohortMetrics,
     pub geuvadis_chrx: GeuvadisChrxMetrics,
     pub grch38_chr22: Option<Grch38Chr22IndexMetrics>,
+    pub pass: bool,
 }
 
 impl H5RealDataReport {
@@ -105,31 +140,56 @@ impl H5RealDataReport {
     pub fn markdown_summary(&self) -> String {
         let mut s = String::with_capacity(1_024);
         let (r, g) = (&self.rnavar, &self.geuvadis_chrx);
-        let (r_b, r_s, r_g) = (r.contig_bases, r.vcf_snps_loaded, r.gtf_transcripts);
-        let (r_tot, r_map, r_spl) = (r.total_fragments, r.mapped_fragments, r.spliced_fragments);
-        let (r_vcf, r_j) = (r.vcf_alt_phased_fragments, r.discovered_junctions);
-        let (r_conc, r_comp) = (r.star_locus_concordant, r.star_comparable_fragments);
-        let (r_fps, r_idx, r_aln) = (r.fragments_per_sec, r.index_ms, r.align_ms);
-        let (g_ns, g_tot, g_map) = (g.samples_aligned, g.total_fragments, g.mapped_fragments);
-        let (g_spl, g_j) = (g.spliced_fragments, g.total_jaccard_junctions);
-        let (g_se, g_mxe) = (g.outrigger_se_events, g.outrigger_mxe_events);
-        let (g_conc, g_comp) = (g.err188383_star_concordant, g.err188383_star_comparable);
-        let (r_pct, g_pct) = (
-            r.star_concordance_rate * 100.0,
-            g.err188383_concordance_rate * 100.0,
-        );
-        let (g_fps, g_idx, g_aln) = (g.fragments_per_sec, g.index_ms, g.align_ms);
         let _ = write!(
             s,
-            "# PULSAR `H5` Real Data Report\n\n## `GIAB` `GM12878` `rnavar`\n- Bases: {r_b}, SNPs: {r_s}, GTFs: {r_g}\n- Frags: {r_tot} (mapped: {r_map}, spliced: {r_spl}, phased ALT: {r_vcf})\n- `STAR` Concordance: {r_conc} / {r_comp} ({r_pct:.2}%), Discovered junctions: {r_j}\n- Throughput: {r_fps:.1} frags/sec (index: {r_idx:.1} ms, align: {r_aln:.1} ms)\n\n## `Geuvadis` `chrX_subset` Cohort\n- Samples: {g_ns}, Frags: {g_tot} (mapped: {g_map}, spliced: {g_spl})\n- `FRASER` 2.0 junctions: {g_j}, Outrigger SE: {g_se}, Outrigger MXE: {g_mxe}\n- `ERR188383` `STAR` Concordance: {g_conc} / {g_comp} ({g_pct:.2}%)\n- Throughput: {g_fps:.1} frags/sec (index: {g_idx:.1} ms, align: {g_aln:.1} ms)\n"
+            "# PULSAR `H5` Real Data Report\n\n\
+             ## `GIAB` `GM12878` `rnavar`\n\
+             - Bases: {}, SNPs: {}, GTFs: {}, Frags: {} (mapped: {}, spliced: {}, phased ALT: {})\n\
+             - `STAR` Locus Agreement (`±100 bp`): {} / {} ({:.2}% both, {:.2}% union, {:.2}% exact `0 bp`), Exact SJ F1: {:.2}%, {:.1} frags/sec\n\n\
+             ## `Geuvadis` `chrX_subset` Cohort\n\
+             - Samples: {}, Frags: {} (mapped: {}, spliced: {}), Intron-Jaccard junctions: {}, Outrigger SE/MXE: {}/{}\n\
+             - `ERR188383` `STAR` Locus Agreement (`±100 bp`): {} / {} ({:.2}% both, {:.2}% union, {:.2}% exact `0 bp`), Exact SJ F1: {:.2}%, {:.1} frags/sec\n",
+            r.contig_bases,
+            r.vcf_snps_loaded,
+            r.gtf_transcripts,
+            r.total_fragments,
+            r.mapped_fragments,
+            r.spliced_fragments,
+            r.vcf_alt_phased_fragments,
+            r.star_locus_concordant,
+            r.both_mapped,
+            r.locus_agreement_tol100bp_pct,
+            r.agree_among_union_mapped_pct,
+            r.exact_boundary_agreement_pct,
+            r.exact_junction_f1 * 100.0,
+            r.fragments_per_sec,
+            g.samples_aligned,
+            g.total_fragments,
+            g.mapped_fragments,
+            g.spliced_fragments,
+            g.total_jaccard_junctions,
+            g.outrigger_se_events,
+            g.outrigger_mxe_events,
+            g.err188383_star_concordant,
+            g.both_mapped,
+            g.locus_agreement_tol100bp_pct,
+            g.agree_among_union_mapped_pct,
+            g.exact_boundary_agreement_pct,
+            g.exact_junction_f1 * 100.0,
+            g.fragments_per_sec,
         );
         if let Some(c) = &self.grch38_chr22 {
-            let (cn, tb, ab) = (&c.contig_name, c.total_bases, c.acgt_bases);
-            let (ts, pb, ob) = (c.total_seeds, c.primary_buckets, c.overflow_buckets);
-            let (ims, mbs) = (c.index_build_ms, c.mbp_per_sec);
             let _ = write!(
                 s,
-                "\n## `GRCh38` Chr22 Index\n- `{cn}`: {tb} bp ({ab} ACGT), {ts} seeds, {pb} / {ob} buckets\n- Build: {ims:.1} ms ({mbs:.2} Mbp/sec)\n"
+                "\n## `GRCh38` Chr22 Index\n- `{}`: {} bp ({} ACGT), {} seeds, {} / {} buckets, {:.1} ms ({:.2} Mbp/sec)\n",
+                c.contig_name,
+                c.total_bases,
+                c.acgt_bases,
+                c.total_seeds,
+                c.primary_buckets,
+                c.overflow_buckets,
+                c.index_build_ms,
+                c.mbp_per_sec
             );
         }
         s
@@ -145,22 +205,30 @@ pub fn run_h5_real_data_validation(
     max_pairs_per_sample: Option<usize>,
     include_full_chr22: bool,
 ) -> Result<H5RealDataReport, EvalError> {
+    let rnavar = run_rnavar_benchmark(repo_root, max_pairs_per_sample)?;
+    let geuvadis_chrx = run_geuvadis_chrx_benchmark(repo_root, max_pairs_per_sample)?;
+    let grch38_chr22 = include_full_chr22
+        .then(|| run_grch38_chr22_benchmark(repo_root))
+        .transpose()?;
+    let pass = rnavar.agree_among_union_mapped_pct >= 80.0
+        && rnavar.exact_junction_f1 >= 0.50
+        && geuvadis_chrx.agree_among_union_mapped_pct >= 85.0
+        && geuvadis_chrx.exact_junction_f1 >= 0.70;
     Ok(H5RealDataReport {
-        rnavar: run_rnavar_benchmark(repo_root, max_pairs_per_sample)?,
-        geuvadis_chrx: run_geuvadis_chrx_benchmark(repo_root, max_pairs_per_sample)?,
-        grch38_chr22: include_full_chr22
-            .then(|| run_grch38_chr22_benchmark(repo_root))
-            .transpose()?,
+        rnavar,
+        geuvadis_chrx,
+        grch38_chr22,
+        pass,
     })
 }
 
-fn check_exists(path: &Path) -> Result<(), EvalError> {
+pub(crate) fn check_exists(path: &Path) -> Result<(), EvalError> {
     path.exists()
         .then_some(())
         .ok_or_else(|| EvalError::MissingData(path.display().to_string()))
 }
 
-fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
+pub(crate) fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
     let mut map = FxHashMap::default();
     for (i, c) in contigs.iter().enumerate() {
         if let Ok(cid) = u8::try_from(i) {
@@ -173,7 +241,7 @@ fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
     map
 }
 
-fn load_transcripts(
+pub(crate) fn load_transcripts(
     gtf: &Path,
     map: &FxHashMap<String, u8>,
 ) -> Result<(Vec<IndexTranscript>, Vec<QuantTranscript>), EvalError> {
@@ -190,7 +258,10 @@ fn load_transcripts(
     Ok((idx_txs, q_txs))
 }
 
-fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
+pub(crate) fn load_snps(
+    vcf: &Path,
+    map: &FxHashMap<String, u8>,
+) -> Result<Vec<IndexSnp>, EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
@@ -219,40 +290,49 @@ fn load_annotated_index(
     Ok((index, tx_cnt, snp_cnt, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
-#[inline]
-fn is_locus_concordant(
-    (p_chr, p_s, p_e): (u8, u32, u32),
-    (s_chr, s_s, s_e): (u8, u32, u32),
-) -> bool {
-    p_chr == s_chr && p_s <= s_e.saturating_add(100) && s_s.saturating_sub(100) <= p_e
-}
-
-fn evaluate_star_concordance(
+/// Evaluate PULSAR paired-end locus agreement against a `STAR` oracle BAM (`#7`).
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn evaluate_star_concordance(
     pairs: &[FastqPair],
     loci: &[Option<pulsar_core::aligner::FragmentLocus>],
     star_loci: &FxHashMap<String, (u8, u32, u32)>,
-) -> (usize, usize, f64) {
-    let (mut comp, mut conc) = (0usize, 0usize);
-    for (i, p) in pairs.iter().enumerate() {
-        if let Some(loc) = loci.get(i).copied().flatten()
-            && let Some(&s_loc) = star_loci.get(&p.id)
-        {
-            comp += 1;
-            let p_loc = (loc.chrom_id, loc.start, loc.end);
-            conc += usize::from(is_locus_concordant(p_loc, s_loc));
+) -> LocusAgreementMetrics {
+    let iter = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.as_str(), loci.get(i).copied().flatten()));
+    compute_locus_agreement(iter, star_loci, 100)
+}
+
+/// Compare PULSAR short-read splice junctions (`Fraser2JaccardRow`) against `STAR` oracle BAM junctions (`#7`).
+#[must_use]
+pub fn compare_junction_sets(
+    jaccard_rows: &[Fraser2JaccardRow],
+    oracle_frags: &[FragmentObservation],
+) -> JunctionSetComparison {
+    let mut pulsar_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
+    for r in jaccard_rows {
+        if r.split_count > 0 {
+            pulsar_set.insert((r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos()));
         }
     }
-    #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
-    let rate = if comp > 0 {
-        (conc as f64) / (comp as f64)
-    } else {
-        0.0
-    };
-    (comp, conc, rate)
+    let mut oracle_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
+    for f in oracle_frags {
+        for j in &f.junctions {
+            if j.left_anchor >= 5 && j.right_anchor >= 5 {
+                oracle_set.insert((f.chrom_id, j.donor_pos, j.acceptor_pos));
+            }
+        }
+    }
+    compute_junction_set_comparison(&pulsar_set, &oracle_set)
 }
 
 #[inline]
-fn frags_per_sec(count: usize, ms: f64) -> f64 {
+pub(crate) fn frags_per_sec(count: usize, ms: f64) -> f64 {
     #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
     if ms > 0.0 {
         (count as f64) / (ms / 1000.0)
@@ -261,7 +341,7 @@ fn frags_per_sec(count: usize, ms: f64) -> f64 {
     }
 }
 
-fn load_fasta_contigs(path: &Path) -> Result<Vec<IndexContig>, EvalError> {
+pub(crate) fn load_fasta_contigs(path: &Path) -> Result<Vec<IndexContig>, EvalError> {
     Ok(read_fasta(path)?
         .into_iter()
         .map(|c| IndexContig {
@@ -276,12 +356,16 @@ fn run_rnavar_benchmark(
     max_pairs: Option<usize>,
 ) -> Result<RnavarCohortMetrics, EvalError> {
     let dir = root.join("data/raw/rnavar");
-    let fa_p = dir.join("genome.fasta");
-    let gtf_p = dir.join("genome.gtf");
-    let vcf_p = dir.join("dbsnp_146.hg38.vcf.gz");
-    let r1_p = dir.join("test_rnaseq_1.fastq.gz");
-    let r2_p = dir.join("test_rnaseq_2.fastq.gz");
-    let bam_p = dir.join("test.rna.paired_end.sorted.bam");
+    let (fa_p, gtf_p, vcf_p) = (
+        dir.join("genome.fasta"),
+        dir.join("genome.gtf"),
+        dir.join("dbsnp_146.hg38.vcf.gz"),
+    );
+    let (r1_p, r2_p, bam_p) = (
+        dir.join("test_rnaseq_1.fastq.gz"),
+        dir.join("test_rnaseq_2.fastq.gz"),
+        dir.join("test.rna.paired_end.sorted.bam"),
+    );
     for p in [&fa_p, &gtf_p, &vcf_p, &r1_p, &r2_p, &bam_p] {
         check_exists(p)?;
     }
@@ -295,8 +379,8 @@ fn run_rnavar_benchmark(
     let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let bam_sum = read_bam_fragments(&bam_p, 2)?;
-    let (star_comp, star_conc, rate) =
-        evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
+    let loc_m = evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
+    let junc_m = compare_junction_sets(&summary.jaccard_rows, &bam_sum.fragments);
     Ok(RnavarCohortMetrics {
         contig_bases,
         vcf_snps_loaded,
@@ -305,10 +389,27 @@ fn run_rnavar_benchmark(
         mapped_fragments: summary.mapped_fragments,
         spliced_fragments: summary.spliced_fragments,
         vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
-        star_comparable_fragments: star_comp,
-        star_locus_concordant: star_conc,
-        star_concordance_rate: rate,
+        both_mapped: loc_m.both_mapped,
+        pulsar_only_mapped: loc_m.pulsar_only_mapped,
+        oracle_only_mapped: loc_m.oracle_only_mapped,
+        discordant_loci: loc_m.discordant_loci,
+        agree_among_both_mapped_pct: loc_m.agree_among_both_mapped_pct,
+        agree_among_union_mapped_pct: loc_m.agree_among_union_mapped_pct,
+        locus_agreement_tol100bp_pct: loc_m.locus_agreement_tol100bp_pct,
+        exact_boundary_agreement_pct: loc_m.exact_boundary_agreement_pct,
+        star_comparable_fragments: loc_m.both_mapped,
+        star_locus_concordant: loc_m.concordant_loci,
+        star_concordance_rate: loc_m.agree_among_both_mapped_pct / 100.0,
         discovered_junctions: summary.jaccard_rows.len(),
+        oracle_unique_junctions: junc_m.oracle_unique_junctions,
+        exact_junction_matches: junc_m.exact_junction_matches,
+        exact_junction_precision: junc_m.exact_precision,
+        exact_junction_recall: junc_m.exact_recall,
+        exact_junction_f1: junc_m.exact_f1,
+        relaxed_tol10bp_matches: junc_m.relaxed_tol10bp_matches,
+        relaxed_tol10bp_precision: junc_m.relaxed_tol10bp_precision,
+        relaxed_tol10bp_recall: junc_m.relaxed_tol10bp_recall,
+        relaxed_tol10bp_f1: junc_m.relaxed_tol10bp_f1,
         index_ms,
         align_ms,
         fragments_per_sec: frags_per_sec(pairs.len(), align_ms),
@@ -348,10 +449,8 @@ fn run_geuvadis_chrx_benchmark(
     for p in [&fa_p, &gtf_p, &bam_p] {
         check_exists(p)?;
     }
-
     let sample_pairs = load_geuvadis_sample_pairs(&dir, max_pairs_per_sample)?;
     let contigs = load_fasta_contigs(&fa_p)?;
-    let contig_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
     let all_2bit: Vec<_> = sample_pairs
         .iter()
@@ -362,12 +461,13 @@ fn run_geuvadis_chrx_benchmark(
     let summary = align_paired_batch(&index, &all_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let s0 = sample_pairs.first().map_or(&[][..], Vec::as_slice);
+    let s0_sum = align_paired_batch(&index, &all_2bit[..s0.len()], &AlignConfig::default());
     let star_bam = read_bam_fragments(&bam_p, 2)?;
-    let (s_comp, s_conc, rate) =
+    let loc_m =
         evaluate_star_concordance(s0, &summary.loci[..s0.len()], &star_bam.frag_loci_by_qname);
-
+    let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {
-        contig_bases,
+        contig_bases: contigs.iter().map(|c| c.seq.len()).sum(),
         gtf_transcripts: tx_count,
         samples_aligned: GEUVADIS_SAMPLES.len(),
         total_fragments: all_2bit.len(),
@@ -376,9 +476,26 @@ fn run_geuvadis_chrx_benchmark(
         total_jaccard_junctions: summary.jaccard_rows.len(),
         outrigger_se_events: summary.outrigger_events.skipped_exons.len(),
         outrigger_mxe_events: summary.outrigger_events.mutually_exclusive_exons.len(),
-        err188383_star_comparable: s_comp,
-        err188383_star_concordant: s_conc,
-        err188383_concordance_rate: rate,
+        both_mapped: loc_m.both_mapped,
+        pulsar_only_mapped: loc_m.pulsar_only_mapped,
+        oracle_only_mapped: loc_m.oracle_only_mapped,
+        discordant_loci: loc_m.discordant_loci,
+        agree_among_both_mapped_pct: loc_m.agree_among_both_mapped_pct,
+        agree_among_union_mapped_pct: loc_m.agree_among_union_mapped_pct,
+        locus_agreement_tol100bp_pct: loc_m.locus_agreement_tol100bp_pct,
+        exact_boundary_agreement_pct: loc_m.exact_boundary_agreement_pct,
+        err188383_star_comparable: loc_m.both_mapped,
+        err188383_star_concordant: loc_m.concordant_loci,
+        err188383_concordance_rate: loc_m.agree_among_both_mapped_pct / 100.0,
+        oracle_unique_junctions: junc_m.oracle_unique_junctions,
+        exact_junction_matches: junc_m.exact_junction_matches,
+        exact_junction_precision: junc_m.exact_precision,
+        exact_junction_recall: junc_m.exact_recall,
+        exact_junction_f1: junc_m.exact_f1,
+        relaxed_tol10bp_matches: junc_m.relaxed_tol10bp_matches,
+        relaxed_tol10bp_precision: junc_m.relaxed_tol10bp_precision,
+        relaxed_tol10bp_recall: junc_m.relaxed_tol10bp_recall,
+        relaxed_tol10bp_f1: junc_m.relaxed_tol10bp_f1,
         index_ms,
         align_ms,
         fragments_per_sec: frags_per_sec(all_2bit.len(), align_ms),
@@ -395,10 +512,6 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
             detail: "empty FASTA chr22".to_owned(),
         })
     })?;
-    let index_contig = IndexContig {
-        name: first.name.clone(),
-        seq: first.seq.clone(),
-    };
     let total_bases = first.seq.len();
     let acgt_bases = first
         .seq
@@ -406,7 +519,14 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
         .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
         .count();
     let t0 = Instant::now();
-    let index = VariantSplicedIndex::build(&[index_contig], &[], &[]);
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: first.name.clone(),
+            seq: first.seq.clone(),
+        }],
+        &[],
+        &[],
+    );
     let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
     let mbp_per_sec = if index_build_ms > 0.0 {
@@ -424,247 +544,4 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
         index_build_ms,
         mbp_per_sec,
     })
-}
-
-/// Input specification for [`run_custom_genome_benchmark`].
-#[derive(Debug, Clone)]
-pub struct CustomGenomeBenchSpec {
-    pub fasta: PathBuf,
-    pub gtf: Option<PathBuf>,
-    pub vcf: Option<PathBuf>,
-    pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
-    pub primary_only: bool,
-    pub out_sam: Option<PathBuf>,
-    pub out_bam: Option<PathBuf>,
-    pub out_cram: Option<PathBuf>,
-    pub out_fraser: Option<PathBuf>,
-    pub out_counts: Option<PathBuf>,
-    pub save_index: Option<PathBuf>,
-}
-
-/// Output metrics from [`run_custom_genome_benchmark`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CustomGenomeBenchReport {
-    pub contigs_indexed: usize,
-    pub total_bases: usize,
-    pub gtf_transcripts: usize,
-    pub vcf_snps: usize,
-    pub virtual_windows: usize,
-    pub total_seeds: usize,
-    pub primary_buckets: usize,
-    pub overflow_buckets: usize,
-    pub index_build_ms: f64,
-    pub index_mbp_per_sec: f64,
-    pub total_fragments: usize,
-    pub mapped_fragments: usize,
-    pub spliced_fragments: usize,
-    pub vcf_alt_phased_fragments: usize,
-    pub ase_informative_sites: usize,
-    pub fraser_junctions: usize,
-    pub expressed_genes: usize,
-    pub align_ms: f64,
-    pub fragments_per_sec: f64,
-}
-
-fn is_primary_contig_name(name: &str) -> bool {
-    let bare = name.strip_prefix("chr").unwrap_or(name);
-    matches!(bare, "X" | "Y" | "M" | "MT")
-        || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
-}
-
-fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
-    std::fs::write(path, text).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: path.to_path_buf(),
-            source,
-        })
-    })
-}
-
-fn to_fa_contigs(contigs: &[IndexContig]) -> Vec<FastaContig> {
-    contigs
-        .iter()
-        .map(|c| FastaContig {
-            name: c.name.clone(),
-            seq: c.seq.clone(),
-        })
-        .collect()
-}
-
-fn write_alignment_outputs(
-    spec: &CustomGenomeBenchSpec,
-    contigs: &[IndexContig],
-    index: &VariantSplicedIndex,
-    pairs: &[FastqPair],
-) -> Result<(), EvalError> {
-    if spec.out_sam.is_none() && spec.out_bam.is_none() && spec.out_cram.is_none() {
-        return Ok(());
-    }
-    let fa_contigs = to_fa_contigs(contigs);
-    let cfg = AlignConfig::default();
-    let mates: Vec<_> = pairs
-        .par_iter()
-        .map(|p| align_pair_mates(index, &p.r1, &p.r2, &cfg))
-        .collect();
-    if let Some(sam_p) = &spec.out_sam {
-        let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
-        let chr_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
-        for (p, (m1, m2)) in pairs.iter().zip(&mates) {
-            append_paired_sam_records(&mut sam_text, p, (m1.as_ref(), m2.as_ref()), &chr_names);
-        }
-        write_text_file(sam_p, &sam_text)?;
-    }
-    if let Some(bam_p) = &spec.out_bam {
-        write_paired_bam_file(bam_p, &fa_contigs, pairs, &mates)?;
-    }
-    if let Some(cram_p) = &spec.out_cram {
-        write_paired_cram_file(cram_p, &fa_contigs, pairs, &mates)?;
-    }
-    Ok(())
-}
-
-fn build_splicing_records_and_save_index(
-    spec: &CustomGenomeBenchSpec,
-    contigs: &[IndexContig],
-    index: &VariantSplicedIndex,
-    snps: &[IndexSnp],
-    summary: &AlignBatchSummary,
-) -> Result<Vec<Fraser2SpliceRecord>, EvalError> {
-    if let Some(pidx_p) = &spec.save_index {
-        let blocks: Vec<_> = index
-            .chroms
-            .iter()
-            .flat_map(|c| c.blocks.iter().copied())
-            .collect();
-        let (prim, ovf, n_seeds) = (
-            &index.hash_index.primary,
-            &index.hash_index.overflow,
-            index.total_seeds as u64,
-        );
-        write_pidx_raw_tables(pidx_p, prim, ovf, &blocks, n_seeds).map_err(|source| {
-            EvalError::Io(IoError::File {
-                path: pidx_p.clone(),
-                source,
-            })
-        })?;
-    }
-    if spec.out_fraser.is_none() {
-        return Ok(Vec::new());
-    }
-    let outliers: Vec<Fraser2CohortOutlier> = summary
-        .jaccard_rows
-        .iter()
-        .map(|r| {
-            let td = (r.donor_split_sum + r.acceptor_split_sum)
-                .saturating_sub(r.split_count)
-                .saturating_add(r.unsplit_donor + r.unsplit_acceptor);
-            Fraser2CohortOutlier {
-                sample_idx: 0,
-                row: *r,
-                total_denom: td,
-                cohort_mean_jaccard: r.jaccard,
-                delta_jaccard: 0.0,
-                z_score: 0.0,
-                p_value: 1.0,
-                padj_fdr: 1.0,
-            }
-        })
-        .collect();
-    let records = build_fraser2_records("SAMPLE_1", &to_fa_contigs(contigs), &outliers, snps);
-    if let Some(fr_p) = &spec.out_fraser {
-        write_text_file(fr_p, &format_fraser2_tsv(&records))?;
-    }
-    Ok(records)
-}
-
-fn build_bench_report(
-    index: &VariantSplicedIndex,
-    (gtf_transcripts, vcf_snps, expressed_genes): (usize, usize, usize),
-    (index_build_ms, align_ms): (f64, f64),
-    summary: &AlignBatchSummary,
-) -> CustomGenomeBenchReport {
-    let total_bases: usize = index.chroms.iter().map(|c| c.ref_seq.len()).sum();
-    let ase_informative_sites = summary
-        .jaccard_rows
-        .iter()
-        .filter(|r| r.h1_alt_count + r.h2_ref_count > 0)
-        .count();
-    #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
-    let index_mbp_per_sec = if index_build_ms > 0.0 {
-        (total_bases as f64) / (index_build_ms * 1_000.0)
-    } else {
-        0.0
-    };
-    CustomGenomeBenchReport {
-        contigs_indexed: index.chroms.len(),
-        total_bases,
-        gtf_transcripts,
-        vcf_snps,
-        virtual_windows: index.virtual_windows.len(),
-        total_seeds: index.total_seeds,
-        primary_buckets: index.hash_index.primary.len(),
-        overflow_buckets: index.hash_index.overflow.len(),
-        index_build_ms,
-        index_mbp_per_sec,
-        total_fragments: summary.total_fragments,
-        mapped_fragments: summary.mapped_fragments,
-        spliced_fragments: summary.spliced_fragments,
-        vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
-        ase_informative_sites,
-        fraser_junctions: summary.jaccard_rows.len(),
-        expressed_genes,
-        align_ms,
-        fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
-    }
-}
-
-/// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
-///
-/// # Errors
-/// Returns [`EvalError`] if any input path cannot be read or parsed.
-pub fn run_custom_genome_benchmark(
-    spec: &CustomGenomeBenchSpec,
-) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
-    check_exists(&spec.fasta)?;
-    let mut contigs = load_fasta_contigs(&spec.fasta)?;
-    if spec.primary_only {
-        contigs.retain(|c| is_primary_contig_name(&c.name));
-    }
-    let map = build_chrom_lookup(&contigs);
-    let (txs, q_txs) = spec
-        .gtf
-        .as_deref()
-        .map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?;
-    let snps = spec
-        .vcf
-        .as_deref()
-        .map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
-    let mut raw_pairs: Vec<FastqPair> = Vec::new();
-    for (r1, r2) in &spec.fastq_pairs {
-        raw_pairs.extend(read_fastq_pairs(r1, r2, None)?);
-    }
-    let all_reads: Vec<_> = raw_pairs.iter().map(|p| (p.r1, p.r2)).collect();
-    let t0 = Instant::now();
-    let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
-    let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let t1 = Instant::now();
-    let summary = align_paired_batch(&index, &all_reads, &AlignConfig::default());
-    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    write_alignment_outputs(spec, &contigs, &index, &raw_pairs)?;
-    let gf_records =
-        build_splicing_records_and_save_index(spec, &contigs, &index, &snps, &summary)?;
-    let q_idx = GeneQuantIndex::build(contigs.len(), &q_txs);
-    let q_recs = q_idx.quantify_batch(&summary);
-    let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
-    if let Some(cnt_p) = &spec.out_counts {
-        let chr_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
-        write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
-    }
-    let report = build_bench_report(
-        &index,
-        (txs.len(), snps.len(), expressed),
-        (index_build_ms, align_ms),
-        &summary,
-    );
-    Ok((report, gf_records))
 }
