@@ -506,3 +506,146 @@ fn splice_refinement_and_native_indel_calling_end_to_end() {
             .any(|ind| ind.delta_len == 4 && ind.is_frameshift)
     );
 }
+
+#[test]
+fn tied_segmental_duplications_report_star_nh_and_mapq() {
+    use pulsar_core::aligner::align_pair_mates;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0xC14_2026);
+    let bases = *b"ACGT";
+    let mut ref_seq: Vec<u8> = (0..12_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+    // Copy 600 bp segment at 2000 into 7000
+    let seg = ref_seq[2_000..2_600].to_vec();
+    ref_seq[7_000..7_600].copy_from_slice(&seg);
+
+    let index2 = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".to_owned(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &[],
+    );
+    let r1 = PackedRead2Bit::from_ascii(&ref_seq[7_100..7_250], &[b'I'; 150]);
+    let r2 = PackedRead2Bit::from_ascii(&ref_seq[7_300..7_450], &[b'I'; 150]).revcomp();
+    let (m1, m2) = align_pair_mates(&index2, &r1, &r2, &AlignConfig::default());
+    let (a, b) = (m1.expect("R1 maps"), m2.expect("R2 maps"));
+    assert_eq!((a.nh, a.mapq()), (2, 3), "2 tied copies -> NH=2, MAPQ=3");
+    assert_eq!((b.nh, b.mapq()), (2, 3));
+
+    // 3 copies -> NH=3, MAPQ=1; 5 copies -> NH=5, MAPQ=0
+    ref_seq[9_000..9_600].copy_from_slice(&seg);
+    let index3 = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".to_owned(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &[],
+    );
+    let (m3, _) = align_pair_mates(&index3, &r1, &r2, &AlignConfig::default());
+    let a3 = m3.expect("R1 maps across 3 copies");
+    assert_eq!((a3.nh, a3.mapq()), (3, 1), "3 tied copies -> NH=3, MAPQ=1");
+
+    ref_seq[4_000..4_600].copy_from_slice(&seg);
+    ref_seq[10_500..11_100].copy_from_slice(&seg);
+    let index5 = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".to_owned(),
+            seq: ref_seq,
+        }],
+        &[],
+        &[],
+    );
+    let (m5, _) = align_pair_mates(&index5, &r1, &r2, &AlignConfig::default());
+    let a5 = m5.expect("R1 maps across 5 copies");
+    assert_eq!((a5.nh, a5.mapq()), (5, 0), "5 tied copies -> NH=5, MAPQ=0");
+}
+
+#[test]
+fn index_capacity_limits_return_err_when_crossed() {
+    use pulsar_core::aligner::{
+        IndexLimitError, MAX_INDEX_CONTIGS, MAX_OVERFLOW_INDEX, VIRTUAL_COORD_BASE,
+        validate_contig_limits,
+    };
+    use pulsar_core::index::PulsarHashRecord;
+
+    assert!(PulsarHashRecord::try_new_chain_bloom(1, MAX_OVERFLOW_INDEX).is_ok());
+    assert_eq!(
+        PulsarHashRecord::try_new_chain_bloom(1, MAX_OVERFLOW_INDEX + 1),
+        Err(IndexLimitError::OverflowChainExhausted {
+            index: MAX_OVERFLOW_INDEX + 1,
+            max: MAX_OVERFLOW_INDEX,
+        })
+    );
+
+    let too_many: Vec<IndexContig> = (0..=MAX_INDEX_CONTIGS)
+        .map(|i| IndexContig {
+            name: format!("c{i}"),
+            seq: b"ACGT".to_vec(),
+        })
+        .collect();
+    assert_eq!(
+        VariantSplicedIndex::try_build(&too_many, &[], &[]).unwrap_err(),
+        IndexLimitError::TooManyContigs {
+            count: MAX_INDEX_CONTIGS + 1,
+            max: MAX_INDEX_CONTIGS,
+        }
+    );
+    assert_eq!(
+        validate_contig_limits(&[("chr1", 2_000_000_000), ("chr2", 1_500_000_000)]),
+        Err(IndexLimitError::FlatCoordOverflow {
+            contig: "chr2".to_owned(),
+            next_offset: 3_500_000_000,
+            max: VIRTUAL_COORD_BASE,
+        })
+    );
+}
+
+#[test]
+fn seed_repeat_caps_return_err_when_crossed() {
+    use pulsar_core::aligner::{
+        IndexLimitError, MAX_SEED_OCCURRENCES, MAX_TAG_REPEAT_COPIES, probe_query_checked,
+        try_cap_high_copy_tag_repeats,
+    };
+    use pulsar_core::index::PulsarHashRecord;
+
+    let recs: Vec<PulsarHashRecord> = (0..35u32)
+        .map(|i| PulsarHashRecord::new_hit(0x1234, 0, false, i * 10))
+        .collect();
+    let mut capped = Vec::new();
+    assert_eq!(
+        try_cap_high_copy_tag_repeats(&recs[..34], &mut capped),
+        Ok(())
+    );
+    assert!(matches!(
+        try_cap_high_copy_tag_repeats(&recs, &mut capped),
+        Err(IndexLimitError::TagRepeatCapExceeded {
+            count: 35,
+            max: MAX_TAG_REPEAT_COPIES,
+            ..
+        })
+    ));
+
+    let seeds: Vec<(u64, u8, u32, bool)> = (0..34u32)
+        .map(|i| (0xCAFE_BABE_1234_5678, 0, i * 8, false))
+        .collect();
+    let hi = build_hash_index_from_seeds(&seeds, 8);
+    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0, true);
+    let mut out = Vec::new();
+    assert_eq!(
+        probe_query_checked(hi.as_view(), &q, MAX_SEED_OCCURRENCES, &mut out),
+        Err(IndexLimitError::SeedOccurrenceCapExceeded {
+            hash: q.hash,
+            hits: 34,
+            max: MAX_SEED_OCCURRENCES,
+        })
+    );
+}
+
+#[test]
+#[should_panic(expected = "overflow bucket index exceeds 24-bit limit")]
+fn new_chain_bloom_panics_above_24bit_limit() {
+    use pulsar_core::index::{MAX_OVERFLOW_INDEX, PulsarHashRecord};
+    let _ = PulsarHashRecord::new_chain_bloom(0, MAX_OVERFLOW_INDEX + 1);
+}

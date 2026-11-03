@@ -135,6 +135,7 @@ fn myers192_scalar_step(
     let rh_mask = 0u64.wrapping_sub((tpl.ref_hi[tw] >> tb) & 1);
     let al_mask = 0u64.wrapping_sub((tpl.alt_lo[tw] >> tb) & 1);
     let ah_mask = 0u64.wrapping_sub((tpl.alt_hi[tw] >> tb) & 1);
+    let tv_mask = 0u64.wrapping_sub((tpl.valid_mask[tw] >> tb) & 1);
 
     let mut d0 = [0u64; 3];
     let mut hp = [0u64; 3];
@@ -144,7 +145,7 @@ fn myers192_scalar_step(
     for w in 0..=last_w {
         let m_ref = !((q.read.seq_lo[w] ^ rl_mask) | (q.read.seq_hi[w] ^ rh_mask));
         let m_alt = !((q.read.seq_lo[w] ^ al_mask) | (q.read.seq_hi[w] ^ ah_mask));
-        let x = (m_ref | m_alt) | vn[w];
+        let x = ((m_ref | m_alt) & q.read.hq_mask[w] & tv_mask) | vn[w];
         let (s1, c1) = (x & vp[w]).overflowing_add(vp[w]);
         let (s2, c2) = s1.overflowing_add(u64::from(add_carry));
         add_carry = c1 || c2;
@@ -218,16 +219,20 @@ unsafe fn tier1b_myers192_u64x8_avx512(
 
     let mut q_lo = [_mm512_set1_epi64(0); 3];
     let mut q_hi = [_mm512_set1_epi64(0); 3];
+    let mut q_lq = [_mm512_set1_epi64(0); 3];
     let mut v_last_mask = [_mm512_set1_epi64(0); 3];
     for w in 0..3 {
         let mut ql = [0u64; 8];
         let mut qh = [0u64; 8];
+        let mut lq = [0u64; 8];
         for l in 0..8 {
             ql[l] = batch[l].read.seq_lo[w];
             qh[l] = batch[l].read.seq_hi[w];
+            lq[l] = !batch[l].read.hq_mask[w];
         }
         q_lo[w] = load8(&ql);
         q_hi[w] = load8(&qh);
+        q_lq[w] = load8(&lq);
         v_last_mask[w] = load8(&last_masks[w]);
     }
 
@@ -244,6 +249,7 @@ unsafe fn tier1b_myers192_u64x8_avx512(
         let mut rh_arr = [0u64; 8];
         let mut al_arr = [0u64; 8];
         let mut ah_arr = [0u64; 8];
+        let mut tl_arr = [0u64; 8];
         for l in 0..8 {
             if step < t_lens[l] && scores_init[l] > 0 {
                 active_mask |= 1u8 << l;
@@ -254,12 +260,14 @@ unsafe fn tier1b_myers192_u64x8_avx512(
                 rh_arr[l] = 0u64.wrapping_sub((tpl.ref_hi[tw] >> tb) & 1);
                 al_arr[l] = 0u64.wrapping_sub((tpl.alt_lo[tw] >> tb) & 1);
                 ah_arr[l] = 0u64.wrapping_sub((tpl.alt_hi[tw] >> tb) & 1);
+                tl_arr[l] = 0u64.wrapping_sub(((tpl.valid_mask[tw] >> tb) & 1) ^ 1);
             }
         }
         let v_rl = load8(&rl_arr);
         let v_rh = load8(&rh_arr);
         let v_al = load8(&al_arr);
         let v_ah = load8(&ah_arr);
+        let v_tl = load8(&tl_arr);
 
         let mut d0 = [v_zero; 3];
         let mut hp = [v_zero; 3];
@@ -267,13 +275,20 @@ unsafe fn tier1b_myers192_u64x8_avx512(
         let mut carry_mask: u8 = 0;
 
         for w in 0..3 {
+            let v_inv = _mm512_or_si512(q_lq[w], v_tl);
             let diff_r = _mm512_or_si512(
-                _mm512_xor_si512(q_lo[w], v_rl),
-                _mm512_xor_si512(q_hi[w], v_rh),
+                _mm512_or_si512(
+                    _mm512_xor_si512(q_lo[w], v_rl),
+                    _mm512_xor_si512(q_hi[w], v_rh),
+                ),
+                v_inv,
             );
             let diff_a = _mm512_or_si512(
-                _mm512_xor_si512(q_lo[w], v_al),
-                _mm512_xor_si512(q_hi[w], v_ah),
+                _mm512_or_si512(
+                    _mm512_xor_si512(q_lo[w], v_al),
+                    _mm512_xor_si512(q_hi[w], v_ah),
+                ),
+                v_inv,
             );
             let x = _mm512_ternarylogic_epi64(diff_r, diff_a, vn[w], IMM_MATCH_OR_VN);
             let and_xv = _mm512_and_si512(x, vp[w]);

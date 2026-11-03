@@ -8,6 +8,7 @@ use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, HaplotypeTag, Spl
 use serde::{Deserialize, Serialize};
 
 use crate::fasta::FastaContig;
+use crate::fastq::FastqPair;
 
 /// `SHA-512` round constants from FIPS 180-4.
 #[rustfmt::skip]
@@ -306,29 +307,53 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
     record
 }
 
-/// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines for a paired-end fragment to `out`.
+/// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines for a paired-end [`FastqPair`] to `out`.
 pub fn append_paired_sam_records(
     out: &mut String,
-    qname: &str,
-    reads: (&PackedRead2Bit, &PackedRead2Bit),
+    pair: &FastqPair,
     mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    let (r1, r2) = reads;
     let (m1, m2) = mates;
-    append_one_mate_sam(out, (qname, true), r1, (m1, m2), chrom_names);
-    append_one_mate_sam(out, (qname, false), r2, (m2, m1), chrom_names);
+    append_one_mate_sam(
+        out,
+        (&pair.id, true),
+        (&pair.r1, &pair.q1),
+        (m1, m2),
+        chrom_names,
+    );
+    append_one_mate_sam(
+        out,
+        (&pair.id, false),
+        (&pair.r2, &pair.q2),
+        (m2, m1),
+        chrom_names,
+    );
+}
+
+fn format_sam_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
+    if qual.len() != read_len || qual.is_empty() {
+        return "*".to_owned();
+    }
+    if is_rc {
+        let rev: Vec<u8> = qual.iter().rev().copied().collect();
+        String::from_utf8_lossy(&rev).into_owned()
+    } else {
+        String::from_utf8_lossy(qual).into_owned()
+    }
 }
 
 fn append_one_mate_sam(
     out: &mut String,
     meta: (&str, bool),
-    read: &PackedRead2Bit,
+    rq: (&PackedRead2Bit, &[u8]),
     pair: (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
     let (qname, is_first) = meta;
+    let (read, qual) = rq;
     let (this_mate, other_mate) = pair;
+    let read_len = usize::from(read.len);
     let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
     let Some(m) = this_mate else {
         flag |= match other_mate {
@@ -338,7 +363,11 @@ fn append_one_mate_sam(
         };
         let seq_bytes = read.to_ascii();
         let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
-        let _ = writeln!(out, "{qname}\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t*");
+        let qual_str = format_sam_qual(qual, false, read_len);
+        let _ = writeln!(
+            out,
+            "{qname}\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}"
+        );
         return;
     };
     if m.is_rc {
@@ -349,15 +378,17 @@ fn append_one_mate_sam(
     let oriented = if m.is_rc { read.revcomp() } else { *read };
     let seq_bytes = oriented.to_ascii();
     let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
+    let qual_str = format_sam_qual(qual, m.is_rc, read_len);
     let rname = chrom_names
         .get(usize::from(m.chrom_id))
         .copied()
         .unwrap_or("*");
     let pos = m.start_pos() + 1;
-    let cigar = build_mate_cigar(m, usize::from(read.len));
+    let (mapq, nh) = (m.mapq(), m.nh.max(1));
+    let cigar = build_mate_cigar(m, read_len);
     let _ = write!(
         out,
-        "{qname}\t{flag}\t{rname}\t{pos}\t60\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq_str}\t*\tNH:i:1\tNM:i:{}",
+        "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq_str}\t{qual_str}\tNH:i:{nh}\tNM:i:{}",
         m.edit_distance
     );
     append_mate_sam_tags(out, m);

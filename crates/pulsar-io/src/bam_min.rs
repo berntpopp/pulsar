@@ -394,8 +394,18 @@ fn encode_and_compress_pair_chunk(
     for &i in idx_chunk {
         let p = &pairs[i];
         let (m1, m2) = &mates[i];
-        append_bam_mate_record(&mut raw, (&p.id, true), &p.r1, (m1.as_ref(), m2.as_ref()));
-        append_bam_mate_record(&mut raw, (&p.id, false), &p.r2, (m2.as_ref(), m1.as_ref()));
+        append_bam_mate_record(
+            &mut raw,
+            (&p.id, true),
+            (&p.r1, &p.q1),
+            (m1.as_ref(), m2.as_ref()),
+        );
+        append_bam_mate_record(
+            &mut raw,
+            (&p.id, false),
+            (&p.r2, &p.q2),
+            (m2.as_ref(), m1.as_ref()),
+        );
         if raw.len() >= 56 * 1024 {
             out.extend_from_slice(&compress_bgzf_block(&raw)?);
             raw.clear();
@@ -422,21 +432,19 @@ struct BamCoreFields {
 fn append_bam_mate_record(
     buf: &mut Vec<u8>,
     meta: (&str, bool),
-    read: &PackedRead2Bit,
+    rq: (&PackedRead2Bit, &[u8]),
     pair: (Option<&MateAlignment>, Option<&MateAlignment>),
 ) {
     let (qname, is_first) = meta;
+    let (read, raw_qual) = rq;
     let (this_mate, other_mate) = pair;
     let q_bytes = &qname.as_bytes()[..qname.len().min(254)];
     #[expect(clippy::cast_possible_truncation, reason = "q_bytes.len() <= 254")]
     let l_read_name = (q_bytes.len() + 1) as u8;
     let l_seq = u32::from(read.len);
     let c = compute_bam_core_fields(this_mate, other_mate, is_first, l_seq);
-    let oriented = if this_mate.is_some_and(|m| m.is_rc) {
-        read.revcomp()
-    } else {
-        *read
-    };
+    let is_rc = this_mate.is_some_and(|m| m.is_rc);
+    let oriented = if is_rc { read.revcomp() } else { *read };
     let mut aux = Vec::with_capacity(16);
     if let Some(m) = this_mate {
         append_bam_aux_tags(&mut aux, m);
@@ -467,7 +475,7 @@ fn append_bam_mate_record(
     for op in c.cigar {
         buf.extend_from_slice(&op.to_le_bytes());
     }
-    append_packed_bam_seq_and_qual(buf, &oriented);
+    append_packed_bam_seq_and_qual(buf, &oriented, raw_qual, is_rc);
     buf.extend_from_slice(&aux);
 }
 
@@ -512,7 +520,7 @@ fn compute_bam_core_fields(
         flag,
         ref_id: i32::from(m.chrom_id),
         pos: i32::try_from(m.start_pos()).unwrap_or(0),
-        mapq: 60,
+        mapq: m.mapq(),
         bin: bam_reg2bin(m.start_pos(), m.end_pos().max(m.start_pos() + 1)),
         next_ref,
         next_pos,
@@ -617,10 +625,14 @@ fn encode_single_span_indel_cigar(
     Some(ops)
 }
 
-fn append_packed_bam_seq_and_qual(buf: &mut Vec<u8>, read: &PackedRead2Bit) {
+fn append_packed_bam_seq_and_qual(
+    buf: &mut Vec<u8>,
+    read: &PackedRead2Bit,
+    raw_qual: &[u8],
+    is_rc: bool,
+) {
     let len = usize::from(read.len);
-    let mut i = 0usize;
-    while i < len {
+    for i in (0..len).step_by(2) {
         let hi_nib = bam_nt_code(read, i);
         let lo_nib = if i + 1 < len {
             bam_nt_code(read, i + 1)
@@ -628,30 +640,32 @@ fn append_packed_bam_seq_and_qual(buf: &mut Vec<u8>, read: &PackedRead2Bit) {
             0
         };
         buf.push((hi_nib << 4) | lo_nib);
-        i += 2;
     }
-    for pos in 0..len {
-        let hq = ((read.hq_mask[pos >> 6] >> (pos & 63)) & 1) != 0;
-        buf.push(if hq { 37 } else { 10 });
+    if raw_qual.len() == len {
+        if is_rc {
+            buf.extend(raw_qual.iter().rev().map(|q| q.saturating_sub(33)));
+        } else {
+            buf.extend(raw_qual.iter().map(|q| q.saturating_sub(33)));
+        }
+    } else {
+        for pos in 0..len {
+            let hq = ((read.hq_mask[pos >> 6] >> (pos & 63)) & 1) != 0;
+            buf.push(if hq { 37 } else { 10 });
+        }
     }
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "2-bit index < 4")]
 const fn bam_nt_code(read: &PackedRead2Bit, pos: usize) -> u8 {
-    let w = pos >> 6;
-    let b = pos & 63;
-    let lo = (read.seq_lo[w] >> b) & 1;
-    let hi = (read.seq_hi[w] >> b) & 1;
-    match (lo, hi) {
-        (0, 0) => 1,
-        (1, 0) => 2,
-        (0, 1) => 4,
-        _ => 8,
-    }
+    let (w, b) = (pos >> 6, pos & 63);
+    let idx = (((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1);
+    [1, 2, 4, 8][idx as usize]
 }
 
 fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
-    aux.extend_from_slice(&[b'N', b'H', b'C', 1, b'N', b'M', b'C', m.edit_distance]);
+    let (nh, ed) = (m.nh.max(1), m.edit_distance);
+    aux.extend_from_slice(&[b'N', b'H', b'C', nh, b'N', b'M', b'C', ed]);
     if let Some(jn) = m.junctions_slice().first() {
         match jn.strand {
             SpliceStrand::Forward => aux.extend_from_slice(b"XSA+"),
@@ -668,22 +682,12 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
     clippy::cast_possible_truncation,
     reason = "BAI bin index <= 37449 fits in u16"
 )]
-const fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
+fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
     let end = end_excl.saturating_sub(1);
-    if (beg >> 14) == (end >> 14) {
-        return (4681 + (beg >> 14)) as u16;
-    }
-    if (beg >> 17) == (end >> 17) {
-        return (585 + (beg >> 17)) as u16;
-    }
-    if (beg >> 20) == (end >> 20) {
-        return (73 + (beg >> 20)) as u16;
-    }
-    if (beg >> 23) == (end >> 23) {
-        return (9 + (beg >> 23)) as u16;
-    }
-    if (beg >> 26) == (end >> 26) {
-        return (1 + (beg >> 26)) as u16;
+    for &(sh, base) in &[(14, 4681u32), (17, 585), (20, 73), (23, 9), (26, 1)] {
+        if (beg >> sh) == (end >> sh) {
+            return (base + (beg >> sh)) as u16;
+        }
     }
     0
 }

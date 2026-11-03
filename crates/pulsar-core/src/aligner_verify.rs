@@ -1,6 +1,6 @@
 //! Zero-allocation dual-allele bitplane X-drop, virtual-window, and genomic candidate verification.
 
-use crate::aligner::{IndexedChrom, VariantSplicedIndex};
+use crate::aligner::{IndexedChrom, VariantSplicedIndex, is_acgt};
 use crate::aligner_denovo::{
     discover_local_indel_diag, project_template_segments, should_skip_scalar_myers,
     try_bridged_indel_softclip,
@@ -54,6 +54,7 @@ impl GenomicCand {
 pub struct MateAlignment {
     pub chrom_id: u8,
     pub is_rc: bool,
+    pub nh: u8,
     pub edit_distance: u8,
     pub core_edits: u8,
     pub alt_matches: u8,
@@ -93,6 +94,7 @@ impl MateAlignment {
         Self {
             chrom_id: meta.0,
             is_rc: meta.1,
+            nh: 1,
             edit_distance: scores.0,
             core_edits: scores.1,
             alt_matches: scores.2,
@@ -106,6 +108,18 @@ impl MateAlignment {
             spans,
             junc_cnt: 0,
             junctions: Self::empty_juncs(),
+        }
+    }
+
+    /// `STAR`-compatible `MAPQ` derived from best-tie multiplicity `NH` (`1 -> 60, 2 -> 3, 3..=4 -> 1, >=5 -> 0`).
+    #[inline]
+    #[must_use]
+    pub const fn mapq(&self) -> u8 {
+        match self.nh {
+            0 | 1 => 60,
+            2 => 3,
+            3 | 4 => 1,
+            _ => 0,
         }
     }
 
@@ -143,23 +157,34 @@ impl MateAlignment {
 }
 
 #[inline]
-pub(crate) fn update_best_mate(best: &mut Option<MateAlignment>, cand: MateAlignment) {
-    let replace = match best {
-        None => true,
-        Some(cur) => {
-            if cand.edit_distance != cur.edit_distance {
-                cand.edit_distance < cur.edit_distance
-            } else if cand.soft_clipped != cur.soft_clipped {
-                cand.soft_clipped < cur.soft_clipped
-            } else if (cand.junc_cnt > 0) != (cur.junc_cnt > 0) {
-                cand.junc_cnt > 0
-            } else {
-                cand.alt_matches > cur.alt_matches
-            }
-        }
-    };
-    if replace {
+const fn valid_bitmask(width: usize) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+pub(crate) fn update_best_mate(best: &mut Option<MateAlignment>, mut cand: MateAlignment) {
+    cand.nh = cand.nh.max(1);
+    let Some(cur) = best else {
         *best = Some(cand);
+        return;
+    };
+    let cmp = cand
+        .edit_distance
+        .cmp(&cur.edit_distance)
+        .then_with(|| cand.soft_clipped.cmp(&cur.soft_clipped))
+        .then_with(|| (cur.junc_cnt > 0).cmp(&(cand.junc_cnt > 0)))
+        .then_with(|| cur.alt_matches.cmp(&cand.alt_matches));
+    if cmp.is_lt() {
+        *best = Some(cand);
+    } else if cmp.is_eq()
+        && (cand.chrom_id, cand.start_pos(), cand.end_pos(), cand.is_rc)
+            != (cur.chrom_id, cur.start_pos(), cur.end_pos(), cur.is_rc)
+    {
+        cur.nh = cur.nh.max(1).saturating_add(cand.nh);
     }
 }
 
@@ -194,12 +219,7 @@ pub(crate) fn count_range_ones(words: &[u64; 3], start: usize, end: usize) -> us
         let lo = start.max(ws);
         let hi = end.min(ws + 64);
         if lo < hi {
-            let width = hi - lo;
-            let mask = if width == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << width) - 1) << (lo - ws)
-            };
+            let mask = valid_bitmask(hi - lo) << (lo - ws);
             sum += (word & mask).count_ones() as usize;
         }
     }
@@ -381,6 +401,7 @@ fn build_virtual_mate(
     Some(MateAlignment {
         chrom_id: win.chrom_id,
         is_rc,
+        nh: 1,
         edit_distance: scores.0,
         core_edits: scores.1,
         alt_matches: scores.2,
@@ -548,25 +569,25 @@ pub(crate) fn compute_genomic_diff_words(
         if valid == 0 {
             break;
         }
-        let valid_mask = if valid == 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid) - 1
-        };
+        let valid_mask = valid_bitmask(valid);
         let g_w = diag + i64::try_from(base_i).unwrap_or(0);
         if let Ok(gu) = usize::try_from(g_w)
             && gu + valid <= chr_len
         {
             let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu);
-            let hq = read.hq_mask[w] & valid_mask;
+            let mut r_ok = valid_mask;
+            for (b, &ch) in chr.ref_seq[gu..gu + valid].iter().enumerate() {
+                if !is_acgt(ch) {
+                    r_ok &= !(1u64 << b);
+                }
+            }
+            let hq = read.hq_mask[w] & r_ok;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
             let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
             err_words[w] = ((ref_diff & alt_diff) | !hq) & valid_mask;
             alt_words[w] = (ref_diff & !alt_diff) & hq;
         } else {
-            let (ew, aw) = boundary_genomic_word(chr, read, w, valid, g_w);
-            err_words[w] = ew;
-            alt_words[w] = aw;
+            (err_words[w], alt_words[w]) = boundary_genomic_word(chr, read, w, valid, g_w);
         }
     }
     (err_words, alt_words)
@@ -584,23 +605,20 @@ fn boundary_genomic_word(
     for b in 0..valid {
         let gi = g_w + i64::try_from(b).unwrap_or(0);
         let hq = ((read.hq_mask[w] >> b) & 1) != 0;
-        if !hq || gi < 0 || gi >= chr_len_i {
-            ew |= 1u64 << b;
-            continue;
-        }
         let Ok(gu) = usize::try_from(gi) else {
+            ew |= 1u64 << b;
             continue;
         };
+        if !hq || gi >= chr_len_i || !is_acgt(chr.ref_seq[gu]) {
+            ew |= 1u64 << b;
+            continue;
+        }
         let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu);
-        let ql = (read.seq_lo[w] >> b) & 1;
-        let qh = (read.seq_hi[w] >> b) & 1;
+        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
         let r_eq = ((rl & 1) == ql) && ((rh & 1) == qh);
         let a_eq = ((al & 1) == ql) && ((ah & 1) == qh);
-        if !r_eq && !a_eq {
-            ew |= 1u64 << b;
-        } else if !r_eq && a_eq {
-            aw |= 1u64 << b;
-        }
+        ew |= u64::from(!r_eq && !a_eq) << b;
+        aw |= u64::from(!r_eq && a_eq) << b;
     }
     (ew, aw)
 }
@@ -620,11 +638,7 @@ fn compute_template_diff_words(
         if valid == 0 {
             break;
         }
-        let valid_mask = if valid == 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid) - 1
-        };
+        let valid_mask = valid_bitmask(valid);
         let t_w = diag + i32::try_from(base_i).unwrap_or(0);
         if let Ok(tu) = usize::try_from(t_w)
             && tu + valid <= tpl_len
@@ -633,15 +647,14 @@ fn compute_template_diff_words(
             let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, tu);
             let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, tu);
             let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, tu);
-            let hq = read.hq_mask[w] & valid_mask;
+            let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, tu);
+            let hq = read.hq_mask[w] & tv & valid_mask;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
             let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
             err_words[w] = ((ref_diff & alt_diff) | !hq) & valid_mask;
             alt_words[w] = (ref_diff & !alt_diff) & hq;
         } else {
-            let (ew, aw) = boundary_template_word(tpl, read, w, valid, t_w);
-            err_words[w] = ew;
-            alt_words[w] = aw;
+            (err_words[w], alt_words[w]) = boundary_template_word(tpl, read, w, valid, t_w);
         }
     }
     (err_words, alt_words)
@@ -659,24 +672,21 @@ fn boundary_template_word(
     for b in 0..valid {
         let ti = t_w + i32::try_from(b).unwrap_or(0);
         let hq = ((read.hq_mask[w] >> b) & 1) != 0;
-        if !hq || ti < 0 || ti >= tpl_len_i {
+        let Ok(tu) = usize::try_from(ti) else {
+            ew |= 1u64 << b;
+            continue;
+        };
+        if !hq || ti >= tpl_len_i || ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) == 0 {
             ew |= 1u64 << b;
             continue;
         }
-        let Ok(tu) = usize::try_from(ti) else {
-            continue;
-        };
-        let ql = (read.seq_lo[w] >> b) & 1;
-        let qh = (read.seq_hi[w] >> b) & 1;
+        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
         let r_eq = (((tpl.ref_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
             && (((tpl.ref_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
         let a_eq = (((tpl.alt_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
             && (((tpl.alt_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
-        if !r_eq && !a_eq {
-            ew |= 1u64 << b;
-        } else if !r_eq && a_eq {
-            aw |= 1u64 << b;
-        }
+        ew |= u64::from(!r_eq && !a_eq) << b;
+        aw |= u64::from(!r_eq && a_eq) << b;
     }
     (ew, aw)
 }

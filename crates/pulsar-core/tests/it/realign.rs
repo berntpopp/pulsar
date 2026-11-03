@@ -133,3 +133,54 @@ fn dual_bitplane_cryptic_splice_detector_finds_patient_vcf_created_gt_ag() {
     assert_eq!((masks.novel_vcf_acceptor_ag[0] >> 40) & 1, 1);
     assert_eq!((masks.ref_acceptor_ag[0] >> 40) & 1, 0);
 }
+
+#[test]
+fn n_runs_in_read_or_template_count_as_mismatches_across_tier0_wfa_and_myers() {
+    let (mut tpl, tpl_alt, _) = make_test_template();
+    let qual = vec![b'I'; 150];
+
+    // 1. Read with 5 'N's at [20..25) (packed as 2-bit 'A' with hq_mask = 0) over an 'A'-rich locus
+    let mut r_with_n = tpl_alt[0..150].to_vec();
+    for b in &mut r_with_n[20..25] {
+        *b = b'N';
+    }
+    let q_n = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&r_with_n, &qual),
+        stagger_offset: 0,
+    };
+    let oracle_n = verify_read_banded_edit_oracle(&tpl, &q_n, 10);
+    assert_eq!(oracle_n, 5, "5 N bases in read must count as 5 edits");
+
+    // Tier 0 with max_hamming = 5 must report edit_distance == 5 (not < 5 due to N=='A')
+    let res_t0 = verify_bucket_cascade(&tpl, &[q_n], 5, 10);
+    assert_eq!(res_t0[0].tier, RealignTier::Tier0HammingVcf);
+    assert_eq!(res_t0[0].edit_distance, 5);
+
+    // Tier 1A (Micro-WFA) and Tier 1B (Myers) when max_hamming = 1 forces fallback
+    let res_t1 = verify_bucket_cascade(&tpl, &[q_n], 1, 10);
+    assert_eq!(res_t1[0].edit_distance, 5);
+
+    // 2. Reference template with 4 'N's at [40..44) (valid_mask = 0) against an all-'A' read segment
+    let mut ref_with_n = tpl_alt;
+    for b in &mut ref_with_n[40..44] {
+        *b = b'N';
+    }
+    tpl = SplicedLocusTemplate::from_ref_alt_ascii(&ref_with_n, &ref_with_n);
+    let mut r_a = tpl_alt[0..150].to_vec();
+    for b in &mut r_a[40..44] {
+        *b = b'A';
+    }
+    let q_tpl_n = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&r_a, &qual),
+        stagger_offset: 0,
+    };
+    let oracle_tpl_n = verify_read_banded_edit_oracle(&tpl, &q_tpl_n, 10);
+    assert_eq!(
+        oracle_tpl_n, 4,
+        "4 N bases in template must not match 'A' in read"
+    );
+    let res_tpl_t0 = verify_bucket_cascade(&tpl, &[q_tpl_n], 4, 10);
+    assert_eq!(res_tpl_t0[0].edit_distance, 4);
+    let res_tpl_t1 = verify_bucket_cascade(&tpl, &[q_tpl_n], 1, 10);
+    assert_eq!(res_tpl_t1[0].edit_distance, 4);
+}

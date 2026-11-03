@@ -7,10 +7,13 @@ use rayon::prelude::*;
 pub use zerocopy;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+pub use crate::aligner::IndexLimitError;
 use crate::index_simd;
 
-/// Magic bytes identifying a binary 64B-aligned `.pidx` index file (`"PULSAR\x01\x00"`).
+/// Magic bytes (`"PULSAR\x01\x00"`), 24-bit overflow index limit, and tag repeat cap (`34`).
 pub const PIDX_MAGIC: [u8; 8] = *b"PULSAR\x01\x00";
+pub const MAX_OVERFLOW_INDEX: u32 = 0x00FF_FFFF;
+pub const MAX_TAG_REPEAT_COPIES: usize = 34;
 
 /// 64-byte cache-line-aligned header for zero-copy `.pidx` memory-mapped index files.
 #[repr(C, align(64))]
@@ -27,17 +30,12 @@ pub struct PidxHeader {
 
 const _: () = assert!(size_of::<PidxHeader>() == 64);
 
-/// Sentinel mask (`bits[31..28] == 0xF`) separating direct coordinates (`< 4.026 Gbp`) from control records.
+/// Sentinel mask (`bits[31..28] == 0xF`), opcode masks, and tag masks.
 pub const SENTINEL_NIBBLE_MASK: u64 = 0xF000_0000;
-/// Opcode mask (`bits[31..24]`).
 pub const OPCODE_MASK: u64 = 0xFF00_0000;
-/// Empty slot opcode (`0xF0`).
 pub const OPCODE_EMPTY: u64 = 0xF000_0000;
-/// Overflow chain pointer + 32-bit inline Bloom filter (`0xF4`).
 pub const OPCODE_CHAIN_BLOOM32: u64 = 0xF400_0000;
-/// Full 30-bit `(home_thread_id, strobe1_tag, strobe2_tag)` mask (`bits[63..34]`).
 pub const FULL_TAG_MASK: u64 = 0xFFFF_FFFC_0000_0000;
-/// Single-syncmer Multi-Context Seed (MCS) 25-bit mask (`bits[63..39]`, ignoring `strobe2_tag`).
 pub const MCS_TAG_MASK: u64 = 0xFFFF_FF80_0000_0000;
 
 /// 64-bit multiplexed seed/control record inside a `PulsarHashBucket`.
@@ -55,17 +53,33 @@ impl PulsarHashRecord {
     pub const fn new_hit(tag25: u64, strobe2: u8, is_revcomp: bool, flat_coord: u32) -> Self {
         debug_assert!((flat_coord as u64) < SENTINEL_NIBBLE_MASK);
         let top = ((tag25 & 0x01FF_FFFF) << 39) | (((strobe2 & 31) as u64) << 34);
-        let rc = if is_revcomp { 1u64 << 32 } else { 0 };
-        Self(top | rc | (flat_coord as u64))
+        Self(top | ((is_revcomp as u64) << 32) | (flat_coord as u64))
     }
 
-    /// Construct an inline 32-bit Bloom-filtered overflow chain control record.
+    /// Construct an inline 32-bit Bloom-filtered overflow chain control record (`overflow_idx <= 0x00FF_FFFF`).
     #[inline]
     #[must_use]
     pub const fn new_chain_bloom(bloom32: u32, overflow_idx: u32) -> Self {
-        Self(
-            ((bloom32 as u64) << 32) | OPCODE_CHAIN_BLOOM32 | ((overflow_idx & 0x00FF_FFFF) as u64),
-        )
+        assert!(
+            overflow_idx <= MAX_OVERFLOW_INDEX,
+            "overflow bucket index exceeds 24-bit limit (0x00FF_FFFF)"
+        );
+        Self(((bloom32 as u64) << 32) | OPCODE_CHAIN_BLOOM32 | (overflow_idx as u64))
+    }
+
+    /// Fallibly construct an inline 32-bit Bloom-filtered overflow chain control record.
+    #[inline]
+    pub const fn try_new_chain_bloom(
+        bloom32: u32,
+        overflow_idx: u32,
+    ) -> Result<Self, IndexLimitError> {
+        if overflow_idx > MAX_OVERFLOW_INDEX {
+            return Err(IndexLimitError::OverflowChainExhausted {
+                index: overflow_idx,
+                max: MAX_OVERFLOW_INDEX,
+            });
+        }
+        Ok(Self::new_chain_bloom(bloom32, overflow_idx))
     }
 
     /// Return `true` iff this record is a control/sentinel slot rather than a direct hit.
@@ -87,9 +101,7 @@ impl PulsarHashRecord {
     #[must_use]
     pub const fn as_chain_bloom(self) -> Option<(u32, usize)> {
         if (self.0 & OPCODE_MASK) == OPCODE_CHAIN_BLOOM32 {
-            let bloom = (self.0 >> 32) as u32;
-            let idx = (self.0 & 0x00FF_FFFF) as usize;
-            Some((bloom, idx))
+            Some(((self.0 >> 32) as u32, (self.0 & 0x00FF_FFFF) as usize))
         } else {
             None
         }
@@ -98,13 +110,12 @@ impl PulsarHashRecord {
     /// Return the 32-bit unified flat coordinate (`GRCh38` / `AltBubble` / `VirtualSJ`).
     #[inline]
     #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "low 32 bits encode flat_coord"
+    )]
     pub const fn flat_coord(self) -> u32 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "low 32 bits encode flat_coord"
-        )]
-        let c = self.0 as u32;
-        c
+        self.0 as u32
     }
 
     /// Return `true` iff the indexed seed was reverse-complemented.
@@ -124,12 +135,10 @@ impl PulsarHashRecord {
 #[repr(C, align(64))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct PulsarHashBucket {
-    /// Eight 64-bit records aligned to a single CPU cache line.
     pub records: [PulsarHashRecord; 8],
 }
 
-const _: () = assert!(size_of::<PulsarHashBucket>() == 64);
-const _: () = assert!(align_of::<PulsarHashBucket>() == 64);
+const _: () = assert!(size_of::<PulsarHashBucket>() == 64 && align_of::<PulsarHashBucket>() == 64);
 
 impl PulsarHashBucket {
     /// Bucket initialized with 8 `EMPTY` sentinel records.
@@ -142,13 +151,9 @@ impl PulsarHashBucket {
 #[repr(C, align(64))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct RefAltCacheBlock {
-    /// Bit 0 of 2-bit `GRCh38` primary assembly (`128 bp`).
     pub ref_lo: [u64; 2],
-    /// Bit 1 of 2-bit `GRCh38` primary assembly (`128 bp`).
     pub ref_hi: [u64; 2],
-    /// Bit 0 of minor VCF allele (`equals ref_lo` at invariant sites).
     pub alt_lo: [u64; 2],
-    /// Bit 1 of minor VCF allele (`equals ref_hi` at invariant sites).
     pub alt_hi: [u64; 2],
 }
 
@@ -166,16 +171,12 @@ impl RefAltCacheBlock {
     /// Pack an ASCII reference chromosome and optional biallelic SNP minor alleles into 64B blocks.
     #[must_use]
     pub fn encode_reference_with_snps(ref_seq: &[u8], alt_snps: &[Option<u8>]) -> Vec<Self> {
-        let num_blocks = ref_seq.len().div_ceil(128);
-        let mut out = vec![Self::ZERO; num_blocks];
+        let mut out = vec![Self::ZERO; ref_seq.len().div_ceil(128)];
         for (pos, &r_base) in ref_seq.iter().enumerate() {
             let blk = &mut out[pos >> 7];
-            let sub = pos & 127;
-            let w = sub >> 6;
-            let b = sub & 63;
-            let (r_lo, r_hi) = ascii_to_2bit(r_base);
+            let (w, b) = ((pos & 127) >> 6, pos & 63);
             let a_base = alt_snps.get(pos).copied().flatten().unwrap_or(r_base);
-            let (a_lo, a_hi) = ascii_to_2bit(a_base);
+            let ((r_lo, r_hi), (a_lo, a_hi)) = (ascii_to_2bit(r_base), ascii_to_2bit(a_base));
             blk.ref_lo[w] |= r_lo << b;
             blk.ref_hi[w] |= r_hi << b;
             blk.alt_lo[w] |= a_lo << b;
@@ -188,8 +189,7 @@ impl RefAltCacheBlock {
     #[must_use]
     pub fn encode_ref_alt_slices(ref_seq: &[u8], alt_seq: &[u8]) -> Vec<Self> {
         let len = ref_seq.len().min(alt_seq.len());
-        let num_blocks = len.div_ceil(128);
-        let mut out = vec![Self::ZERO; num_blocks];
+        let mut out = vec![Self::ZERO; len.div_ceil(128)];
         out.par_chunks_mut(1_024)
             .enumerate()
             .for_each(|(cid, chunk)| {
@@ -217,13 +217,11 @@ impl RefAltCacheBlock {
     #[inline]
     #[must_use]
     pub fn extract_u64_planes(blocks: &[Self], bp_offset: usize) -> (u64, u64, u64, u64) {
-        let gw = bp_offset >> 6;
-        let b0 = gw >> 1;
+        let (gw, bit) = (bp_offset >> 6, bp_offset & 63);
+        let (b0, w0) = (gw >> 1, gw & 1);
         if b0 >= blocks.len() {
             return (0, 0, 0, 0);
         }
-        let w0 = gw & 1;
-        let bit = bp_offset & 63;
         let blk0 = &blocks[b0];
         let (mut rl, mut rh, mut al, mut ah) = (
             blk0.ref_lo[w0] >> bit,
@@ -231,12 +229,10 @@ impl RefAltCacheBlock {
             blk0.alt_lo[w0] >> bit,
             blk0.alt_hi[w0] >> bit,
         );
-        let gw1 = gw + 1;
-        let b1 = gw1 >> 1;
+        let (gw1, sh) = (gw + 1, 64 - bit);
+        let (b1, w1) = (gw1 >> 1, gw1 & 1);
         if bit > 0 && b1 < blocks.len() {
-            let w1 = gw1 & 1;
             let blk1 = &blocks[b1];
-            let sh = 64 - bit;
             rl |= blk1.ref_lo[w1] << sh;
             rh |= blk1.ref_hi[w1] << sh;
             al |= blk1.alt_lo[w1] << sh;
@@ -248,11 +244,11 @@ impl RefAltCacheBlock {
     /// Decode `(ref_ascii, alt_ascii)` at intra-block offset `offset_in_128` (`0..128`).
     #[must_use]
     pub const fn base_pair_at(&self, offset_in_128: usize) -> (u8, u8) {
-        let w = (offset_in_128 >> 6) & 1;
-        let b = offset_in_128 & 63;
-        let r = bits_to_ascii((self.ref_lo[w] >> b) & 1, (self.ref_hi[w] >> b) & 1);
-        let a = bits_to_ascii((self.alt_lo[w] >> b) & 1, (self.alt_hi[w] >> b) & 1);
-        (r, a)
+        let (w, b) = ((offset_in_128 >> 6) & 1, offset_in_128 & 63);
+        (
+            bits_to_ascii((self.ref_lo[w] >> b) & 1, (self.ref_hi[w] >> b) & 1),
+            bits_to_ascii((self.alt_lo[w] >> b) & 1, (self.alt_hi[w] >> b) & 1),
+        )
     }
 }
 
@@ -260,17 +256,11 @@ impl RefAltCacheBlock {
 #[repr(C, align(16))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct CsrBubbleNode {
-    /// Offset into packed 2-bit alt/indel sequence arena.
     pub alt_seq_offset: u32,
-    /// Linear reference coordinate for `O(1)` CIGAR/VCF projection.
     pub ref_anchor_pos: u32,
-    /// Start index into flat `CsrBubbleArc` array.
     pub out_arc_start: u32,
-    /// Length in bp of this bubble branch sequence.
     pub seq_len: u16,
-    /// Outgoing arc count.
     pub out_arc_count: u8,
-    /// Bitflags (`INDEL | MNP | DONOR | ACCEPTOR | PHASED`).
     pub flags: u8,
 }
 
@@ -279,18 +269,14 @@ const _: () = assert!(size_of::<CsrBubbleNode>() == 16);
 /// Borrowed slice view over primary + overflow 64B bucket arrays (supports `Vec` or `HugePageBuffer`).
 #[derive(Debug, Clone, Copy)]
 pub struct PulsarHashIndexView<'a> {
-    /// Power-of-two primary 64B cache-line buckets.
     pub primary: &'a [PulsarHashBucket],
-    /// Secondary overflow chain buckets gated by `OPCODE_CHAIN_BLOOM32`.
     pub overflow: &'a [PulsarHashBucket],
 }
 
 /// Owned 64-byte cache-line hash index.
 #[derive(Debug, Clone)]
 pub struct PulsarHashIndex {
-    /// Power-of-two primary 64B cache-line buckets.
     pub primary: Vec<PulsarHashBucket>,
-    /// Secondary overflow chain buckets.
     pub overflow: Vec<PulsarHashBucket>,
 }
 
@@ -309,13 +295,9 @@ impl PulsarHashIndex {
 /// Pre-decoded seed lookup query for synchronous or coroutine-prefetched probing.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeQuery {
-    /// Raw 64-bit canonical seed hash (`bucket_idx = (hash >> 34) & mask`).
     pub hash: u64,
-    /// Pre-positioned tag word (`bits[63..34]` populated).
     pub query_tag_word: u64,
-    /// Bloom bit index (`0..31`) derived from `tag25`.
     pub bloom_bit: u8,
-    /// If `true`, fall back to 25-bit single-syncmer MCS match (`MCS_TAG_MASK`) on 0 full hits.
     pub allow_mcs_fallback: bool,
 }
 
@@ -325,12 +307,10 @@ impl ProbeQuery {
     #[must_use]
     pub const fn new(hash: u64, strobe2: u8, allow_mcs_fallback: bool) -> Self {
         let tag25 = (hash >> 9) & 0x01FF_FFFF;
-        let query_tag_word = (tag25 << 39) | (((strobe2 & 31) as u64) << 34);
-        let bloom_bit = (tag25 & 31) as u8;
         Self {
             hash,
-            query_tag_word,
-            bloom_bit,
+            query_tag_word: (tag25 << 39) | (((strobe2 & 31) as u64) << 34),
+            bloom_bit: (tag25 & 31) as u8,
             allow_mcs_fallback,
         }
     }
@@ -526,8 +506,8 @@ fn emit_csr_buckets(
     let mut capped = Vec::new();
     for (b, head) in primary_out.iter_mut().enumerate() {
         let raw_slice = &sorted[offsets[b]..offsets[b + 1]];
-        let slice = if raw_slice.len() > 34 {
-            cap_high_copy_tag_repeats(raw_slice, &mut capped);
+        let slice = if raw_slice.len() > MAX_TAG_REPEAT_COPIES {
+            let _ = try_cap_high_copy_tag_repeats(raw_slice, &mut capped);
             capped.as_slice()
         } else {
             raw_slice
@@ -541,16 +521,32 @@ fn emit_csr_buckets(
     overflow
 }
 
-fn cap_high_copy_tag_repeats(items: &[PulsarHashRecord], out: &mut Vec<PulsarHashRecord>) {
+/// Cap identical 30-bit `(tag25, strobe2)` records in a bucket at [`MAX_TAG_REPEAT_COPIES`],
+/// returning [`IndexLimitError::TagRepeatCapExceeded`] if any tag exceeds the cap.
+pub fn try_cap_high_copy_tag_repeats(
+    items: &[PulsarHashRecord],
+    out: &mut Vec<PulsarHashRecord>,
+) -> Result<(), IndexLimitError> {
     out.clear();
-    let mut tag_counts: rustc_hash::FxHashMap<u64, u8> = rustc_hash::FxHashMap::default();
+    let mut tag_counts: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
+    let mut exceeded: Option<(u64, usize)> = None;
     for &rec in items {
-        let cnt = tag_counts.entry(rec.0 & FULL_TAG_MASK).or_insert(0);
-        if *cnt < 34 {
-            *cnt += 1;
+        let tag = rec.0 & FULL_TAG_MASK;
+        let cnt = tag_counts.entry(tag).or_insert(0);
+        *cnt += 1;
+        if *cnt <= MAX_TAG_REPEAT_COPIES {
             out.push(rec);
+        } else if exceeded.is_none_or(|(_, prev)| *cnt > prev) {
+            exceeded = Some((tag, *cnt));
         }
     }
+    exceeded.map_or(Ok(()), |(tag, count)| {
+        Err(IndexLimitError::TagRepeatCapExceeded {
+            tag,
+            count,
+            max: MAX_TAG_REPEAT_COPIES,
+        })
+    })
 }
 
 fn stitch_shard_overflows(
@@ -635,6 +631,17 @@ pub fn probe_query_into(
     index_simd::probe_query_into(view, query, max_hits, out)
 }
 
+/// Probe `view` for `query`, returning [`IndexLimitError::SeedOccurrenceCapExceeded`] if hits exceed `max_hits`.
+#[inline]
+pub fn probe_query_checked(
+    view: PulsarHashIndexView<'_>,
+    query: &ProbeQuery,
+    max_hits: usize,
+    out: &mut Vec<PulsarHashRecord>,
+) -> Result<usize, IndexLimitError> {
+    index_simd::probe_query_checked(view, query, max_hits, out)
+}
+
 /// Probe `queries` synchronously (`MLP = 1` baseline for Smoke Test 2).
 #[must_use]
 pub fn probe_batch_sync(
@@ -671,29 +678,21 @@ pub fn probe_view_coroutined_count<const RING: usize>(
 /// STAR-style `MLP = 1` sorted suffix-array binary search baseline (14-30 serial DRAM hops/query).
 #[must_use]
 pub fn sa_binary_search_baseline_count(sorted_sa_keys: &[u64], query_hashes: &[u64]) -> usize {
-    let mut hits = 0usize;
-    for &q in query_hashes {
-        if sorted_sa_keys.binary_search(&q).is_ok() {
-            hits += 1;
-        }
-    }
-    hits
+    query_hashes
+        .iter()
+        .filter(|q| sorted_sa_keys.binary_search(q).is_ok())
+        .count()
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "2-bit index < 4")]
+const fn bits_to_ascii(lo: u64, hi: u64) -> u8 {
+    b"ACGT"[((hi << 1) | lo) as usize]
+}
 const fn ascii_to_2bit(b: u8) -> (u64, u64) {
     match b | 0x20 {
         b'c' => (1, 0),
         b'g' => (0, 1),
         b't' => (1, 1),
         _ => (0, 0),
-    }
-}
-
-const fn bits_to_ascii(lo: u64, hi: u64) -> u8 {
-    match (lo, hi) {
-        (0, 0) => b'A',
-        (1, 0) => b'C',
-        (0, 1) => b'G',
-        _ => b'T',
     }
 }

@@ -660,6 +660,8 @@ mod tests {
                 id: format!("ERR188383.{}", 10_000 + i),
                 r1,
                 r2,
+                q1: vec![b'I'; 40],
+                q2: vec![b'I'; 40],
             })
             .collect();
         let mates = vec![(Some(m1), Some(m2)); 64];

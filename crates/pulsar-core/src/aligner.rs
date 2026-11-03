@@ -5,25 +5,68 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 pub use crate::aligner_exec::{
-    AlignBatchSummary, AlignConfig, FragmentLocus, align_pair_mates, align_paired_batch,
+    AlignBatchSummary, AlignConfig, FragmentLocus, MAX_SEED_OCCURRENCES, align_pair_mates,
+    align_paired_batch,
 };
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
-use crate::index::{PulsarHashIndex, RefAltCacheBlock, build_hash_index_from_seed_chunks};
+pub use crate::index::{
+    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, RefAltCacheBlock,
+    build_hash_index_from_seed_chunks, probe_query_checked, try_cap_high_copy_tag_repeats,
+};
 use crate::realign::{MAX_TEMPLATE_LEN, SplicedLocusTemplate};
 use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
 
+/// Maximum number of contigs supported by `u8` `chrom_id` indexing (`255`).
+pub const MAX_INDEX_CONTIGS: usize = 255;
+
 /// Flat coordinates in `[0, VIRTUAL_COORD_BASE)` map to concatenated contigs (`<= 3.355 Gbp`);
 /// `[VIRTUAL_COORD_BASE, 0xF000_0000)` encodes `(win_id << 9) | tpl_pos` (`< SENTINEL_NIBBLE_MASK`).
-pub(crate) const VIRTUAL_COORD_BASE: u32 = 0xC800_0000;
+pub const VIRTUAL_COORD_BASE: u32 = 0xC800_0000;
 const MAX_VIRTUAL_WINDOWS: u32 = (0xF000_0000 - VIRTUAL_COORD_BASE) >> 9;
 const GENOMIC_SLAB_STRIDE: usize = 65_536;
 const VWIN_CHUNK_LEN: usize = 192;
 const VWIN_CHUNK_STRIDE: usize = VWIN_CHUNK_LEN - SYNCMER_K;
 const VWIN_HALF: usize = MAX_TEMPLATE_LEN >> 1; // 160-bp canonical flank per junction side
+
+/// Error returned when an index capacity or seed-repeat cap is exceeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexLimitError {
+    OverflowChainExhausted {
+        index: u32,
+        max: u32,
+    },
+    TooManyContigs {
+        count: usize,
+        max: usize,
+    },
+    FlatCoordOverflow {
+        contig: String,
+        next_offset: u64,
+        max: u32,
+    },
+    TagRepeatCapExceeded {
+        tag: u64,
+        count: usize,
+        max: usize,
+    },
+    SeedOccurrenceCapExceeded {
+        hash: u64,
+        hits: usize,
+        max: usize,
+    },
+}
+
+impl core::fmt::Display for IndexLimitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl core::error::Error for IndexLimitError {}
 
 /// Input reference chromosome for [`VariantSplicedIndex::build`].
 #[derive(Debug, Clone)]
@@ -102,14 +145,13 @@ pub struct VariantSplicedIndex {
 }
 
 impl VariantSplicedIndex {
-    /// Build a [`VariantSplicedIndex`] from reference contigs, VCF SNPs, and GTF transcripts.
-    #[must_use]
-    pub fn build(
+    /// Fallibly build a [`VariantSplicedIndex`], returning [`IndexLimitError`] if contig or coordinate limits are exceeded.
+    pub fn try_build(
         contigs: &[IndexContig],
         snps: &[IndexSnp],
         transcripts: &[IndexTranscript],
-    ) -> Self {
-        let mut chroms = build_indexed_chroms(contigs, snps);
+    ) -> Result<Self, IndexLimitError> {
+        let mut chroms = try_build_indexed_chroms(contigs, snps)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
 
@@ -121,15 +163,35 @@ impl VariantSplicedIndex {
 
         let total_seeds: usize = seed_chunks.iter().map(Vec::len).sum();
         let target_buckets = (total_seeds.div_ceil(4)).next_power_of_two().max(64);
-        let bucket_bits = target_buckets.trailing_zeros().clamp(6, 26);
+        let bucket_bits = target_buckets.trailing_zeros().clamp(6, 28);
         let hash_index = build_hash_index_from_seed_chunks(seed_chunks, bucket_bits);
 
-        Self {
+        Ok(Self {
             chroms,
             virtual_windows,
             hash_index,
             total_seeds,
-        }
+        })
+    }
+
+    /// Build a [`VariantSplicedIndex`] from reference contigs, VCF SNPs, and GTF transcripts.
+    #[must_use]
+    pub fn build(
+        contigs: &[IndexContig],
+        snps: &[IndexSnp],
+        transcripts: &[IndexTranscript],
+    ) -> Self {
+        let res = Self::try_build(contigs, snps, transcripts);
+        assert!(res.is_ok(), "VariantSplicedIndex::build limit: {res:?}");
+        res.unwrap_or_else(|_| Self {
+            chroms: Vec::new(),
+            virtual_windows: Vec::new(),
+            hash_index: PulsarHashIndex {
+                primary: Vec::new(),
+                overflow: Vec::new(),
+            },
+            total_seeds: 0,
+        })
     }
 
     /// Resolve a genomic `flat_coord` (`< VIRTUAL_COORD_BASE`) into `(chrom_id, pos_0b)`.
@@ -172,10 +234,13 @@ impl VariantSplicedIndex {
             return None;
         }
         let start_u32 = u32::try_from(start).ok()?;
-        Some((
-            SplicedLocusTemplate::from_cache_blocks(&chr.blocks, start, end - start),
-            start_u32,
-        ))
+        let mut tpl = SplicedLocusTemplate::from_cache_blocks(&chr.blocks, start, end - start);
+        for (i, &b) in chr.ref_seq[start..end].iter().enumerate() {
+            if !is_acgt(b) {
+                tpl.valid_mask[i >> 6] &= !(1u64 << (i & 63));
+            }
+        }
+        Some((tpl, start_u32))
     }
 }
 
@@ -193,7 +258,38 @@ pub(crate) const fn unpack_virtual_coord(coord: u32) -> (u32, u16) {
     (raw >> 9, (raw & 0x1FF) as u16)
 }
 
-fn build_indexed_chroms(contigs: &[IndexContig], snps: &[IndexSnp]) -> Vec<IndexedChrom> {
+/// Validate that `contig_lengths` (`(name, bp_len)`) fit within [`MAX_INDEX_CONTIGS`] and [`VIRTUAL_COORD_BASE`].
+pub fn validate_contig_limits(contig_lengths: &[(&str, usize)]) -> Result<(), IndexLimitError> {
+    if contig_lengths.len() > MAX_INDEX_CONTIGS {
+        return Err(IndexLimitError::TooManyContigs {
+            count: contig_lengths.len(),
+            max: MAX_INDEX_CONTIGS,
+        });
+    }
+    let mut flat_offset = 0u64;
+    for &(name, len) in contig_lengths {
+        let next_offset = flat_offset + (len as u64);
+        if next_offset >= u64::from(VIRTUAL_COORD_BASE) {
+            return Err(IndexLimitError::FlatCoordOverflow {
+                contig: name.to_owned(),
+                next_offset,
+                max: VIRTUAL_COORD_BASE,
+            });
+        }
+        flat_offset = next_offset;
+    }
+    Ok(())
+}
+
+fn try_build_indexed_chroms(
+    contigs: &[IndexContig],
+    snps: &[IndexSnp],
+) -> Result<Vec<IndexedChrom>, IndexLimitError> {
+    let specs: Vec<(&str, usize)> = contigs
+        .iter()
+        .map(|c| (c.name.as_str(), c.seq.len()))
+        .collect();
+    validate_contig_limits(&specs)?;
     let mut snp_map: FxHashMap<u8, Vec<(u32, u8)>> = FxHashMap::default();
     for s in snps {
         snp_map
@@ -202,18 +298,11 @@ fn build_indexed_chroms(contigs: &[IndexContig], snps: &[IndexSnp]) -> Vec<Index
             .push((s.pos_0b, s.alt_base));
     }
 
-    let mut out = Vec::with_capacity(contigs.len().min(255));
+    let mut out = Vec::with_capacity(contigs.len());
     let mut flat_offset = 0u32;
     for (idx, c) in contigs.iter().enumerate() {
-        let Ok(chrom_id) = u8::try_from(idx) else {
-            break;
-        };
-        let Ok(len_u32) = u32::try_from(c.seq.len()) else {
-            break;
-        };
-        if flat_offset.saturating_add(len_u32) >= VIRTUAL_COORD_BASE {
-            break;
-        }
+        let chrom_id = u8::try_from(idx).unwrap_or(0);
+        let len_u32 = u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
         let alt_seq = match snp_map.get(&chrom_id) {
             Some(list) if list.iter().any(|&(pos, _)| (pos as usize) < c.seq.len()) => {
                 let mut alt = c.seq.clone();
@@ -240,7 +329,7 @@ fn build_indexed_chroms(contigs: &[IndexContig], snps: &[IndexSnp]) -> Vec<Index
         });
         flat_offset += len_u32;
     }
-    out
+    Ok(out)
 }
 
 fn populate_annotated_junction_tables(chroms: &mut [IndexedChrom], txs: &[IndexTranscript]) {
@@ -571,7 +660,7 @@ fn decode_template_chunk(
         };
         seq_lo[w] = SplicedLocusTemplate::extract_u64(planes_lo, start + w * 64) & mask;
         seq_hi[w] = SplicedLocusTemplate::extract_u64(planes_hi, start + w * 64) & mask;
-        hq_mask[w] = mask;
+        hq_mask[w] = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, start + w * 64) & mask;
     }
     #[expect(clippy::cast_possible_truncation, reason = "len <= 192 fits in u8")]
     PackedRead2Bit {

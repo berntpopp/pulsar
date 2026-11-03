@@ -266,6 +266,7 @@ fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> Mat
     MateAlignment {
         chrom_id: 0,
         is_rc,
+        nh: 1,
         edit_distance: delta.unsigned_abs(),
         core_edits: delta.unsigned_abs(),
         alt_matches: 0,
@@ -284,18 +285,24 @@ fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> Mat
 
 #[test]
 fn test_append_paired_sam_records_emits_indel_i_and_d_cigars() {
-    let r1 = PackedRead2Bit::from_ascii(b"ACGTACGTAC", b"IIIIIIIIII");
-    let r2 = PackedRead2Bit::from_ascii(b"TGCATGCATG", b"IIIIIIIIII");
+    use pulsar_io::fastq::FastqPair;
+
+    let q1 = b"ABCDEFGHIJ".to_vec();
+    let q2 = b"0123456789".to_vec();
+    let r1 = PackedRead2Bit::from_ascii(b"ACGTACGTAC", &q1);
+    let r2 = PackedRead2Bit::from_ascii(b"TGCATGCATG", &q2);
+    let pair = FastqPair {
+        id: "frag_indel".to_owned(),
+        r1,
+        r2,
+        q1,
+        q2,
+    };
     let m1 = make_indel_mate(false, 100, 108, 4, -2);
-    let m2 = make_indel_mate(true, 200, 216, 5, 6);
+    let mut m2 = make_indel_mate(true, 200, 216, 5, 6);
+    m2.nh = 2;
     let mut out = String::new();
-    append_paired_sam_records(
-        &mut out,
-        "frag_indel",
-        (&r1, &r2),
-        (Some(&m1), Some(&m2)),
-        &["chr1"],
-    );
+    append_paired_sam_records(&mut out, &pair, (Some(&m1), Some(&m2)), &["chr1"]);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2);
     let f1: Vec<&str> = lines[0].split('\t').collect();
@@ -304,10 +311,19 @@ fn test_append_paired_sam_records_emits_indel_i_and_d_cigars() {
         f1[5], "4M2I4M",
         "2-bp insertion must emit 4M2I4M (4+2+4 == 10)"
     );
+    assert_eq!(f1[4], "60");
+    assert_eq!(f1[10], "ABCDEFGHIJ");
+    assert_eq!(f1[11], "NH:i:1");
     assert_eq!(
         f2[5], "5M6D5M",
         "6-bp deletion must emit 5M6D5M (5+5 == 10)"
     );
+    assert_eq!(f2[4], "3", "NH == 2 must emit MAPQ 3");
+    assert_eq!(
+        f2[10], "9876543210",
+        "reverse-strand mate must reverse QUAL"
+    );
+    assert_eq!(f2[11], "NH:i:2");
 }
 
 fn sample_fraser_outlier() -> Fraser2CohortOutlier {

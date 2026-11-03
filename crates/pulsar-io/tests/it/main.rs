@@ -86,6 +86,7 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let m1 = MateAlignment {
         chrom_id: 0,
         is_rc: false,
+        nh: 1,
         edit_distance: 1,
         core_edits: 0,
         alt_matches: 1,
@@ -105,6 +106,7 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let m2 = MateAlignment {
         chrom_id: 0,
         is_rc: true,
+        nh: 2,
         edit_distance: 2,
         core_edits: 2,
         alt_matches: 0,
@@ -141,18 +143,24 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
         name: "chr1".to_owned(),
         seq: b"ACGT".repeat(1_000),
     }];
-    let r1 = PackedRead2Bit::from_ascii(b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT", &[35; 40]);
-    let r2 = PackedRead2Bit::from_ascii(b"TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCA", &[35; 40]);
+    let q1: Vec<u8> = (0..40u8).map(|i| 33 + 10 + (i % 30)).collect();
+    let q2: Vec<u8> = (0..40u8).map(|i| 33 + 5 + (i % 30)).collect();
+    let r1 = PackedRead2Bit::from_ascii(b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT", &q1);
+    let r2 = PackedRead2Bit::from_ascii(b"TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCA", &q2);
     let pairs = vec![
         FastqPair {
             id: "frag_spliced_indel".to_owned(),
             r1,
             r2,
+            q1: q1.clone(),
+            q2: q2.clone(),
         },
         FastqPair {
             id: "frag_del_unmapped".to_owned(),
             r1,
             r2,
+            q1,
+            q2,
         },
     ];
     let mates = build_test_mate_alignments();
