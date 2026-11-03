@@ -4,16 +4,21 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing};
-use pulsar_core::phasing::PhasingConfig;
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_batch_with_phasing,
+};
+use pulsar_core::phasing::{AsjClass, NativePhasingReport, PhasingConfig};
+use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::read_long_fastq;
+use pulsar_io::gtf::read_gtf_transcripts;
+use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::long_read::{load_bench_contigs, load_mapped_gtf};
 use crate::real_data::EvalError;
 
 /// Per-cohort native VCF-free RNA phasing, `ADAR` `A-to-I`, and `ASJ`/`ASE` summary (`H8`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct H8CohortPhasingMetrics {
     pub cohort_id: String,
     pub protocol: String,
@@ -27,8 +32,12 @@ pub struct H8CohortPhasingMetrics {
     pub max_phase_set_span_bp: u32,
     pub max_phase_set_snps: usize,
     pub phased_reads: usize,
+    pub mean_linkage_r2: f64,
+    pub mec_conflicts: usize,
+    pub mec_conflict_rate: f64,
     pub asj_junctions: usize,
     pub cis_asj_count: usize,
+    pub uncalibrated_cis_asj_count: usize,
     pub ase_driven_count: usize,
     pub snapped_junctions: usize,
     pub rescued_softclips: usize,
@@ -38,7 +47,7 @@ pub struct H8CohortPhasingMetrics {
 }
 
 /// Complete `H8` Native VCF-Free RNA Phasing, `A-to-I` Editing & `ASJ`/`ASE` report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct H8NativePhasingReport {
     pub contig_name: String,
     pub contig_bases: usize,
@@ -48,6 +57,13 @@ pub struct H8NativePhasingReport {
     pub total_rna_edit_atoi: usize,
     pub total_phase_sets: usize,
     pub total_phased_reads: usize,
+    pub mean_linkage_r2: f64,
+    pub mec_conflict_rate: f64,
+    pub uncalibrated_cis_asj_count: usize,
+    pub external_oracle_verified: bool,
+    pub whatshap_switch_error_rate: Option<f64>,
+    pub whatshap_hamming_rate: Option<f64>,
+    pub happy_snp_f1_pct: Option<f64>,
     pub total_asj_junctions: usize,
     pub total_snapped_junctions: usize,
     pub total_rescued_softclips: usize,
@@ -81,10 +97,47 @@ const H8_SPECS: [(&str, &str, &[&str], u32); 3] = [
     ),
 ];
 
+/// Evaluate the `H8` pass gate using linkage `R^2`, `MEC` conflict rate, `ASJ` FDR calibration,
+/// and optional external `whatshap compare` / `hap.py` oracle metrics (`#11`, `#32`).
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
+pub fn evaluate_h8_gate(
+    cohorts: &[H8CohortPhasingMetrics],
+    whatshap_ser: Option<f64>,
+    whatshap_hamming: Option<f64>,
+    happy_snp_f1_pct: Option<f64>,
+) -> bool {
+    let total_reads: usize = cohorts.iter().map(|c| c.total_reads).sum();
+    let mapped_reads: usize = cohorts.iter().map(|c| c.mapped_reads).sum();
+    let het_snps: usize = cohorts.iter().map(|c| c.germline_het_snps).sum();
+    let phase_sets: usize = cohorts.iter().map(|c| c.phase_sets).sum();
+    let phased_reads: usize = cohorts.iter().map(|c| c.phased_reads).sum();
+    let uncalibrated_asj: usize = cohorts.iter().map(|c| c.uncalibrated_cis_asj_count).sum();
+    if total_reads == 0 || het_snps < 5 || phase_sets < 1 || phased_reads < 10 {
+        return false;
+    }
+    let map_rate = mapped_reads as f64 / total_reads as f64;
+    let active: Vec<&H8CohortPhasingMetrics> =
+        cohorts.iter().filter(|c| c.phase_sets > 0).collect();
+    let mean_r2 = if active.is_empty() {
+        0.0
+    } else {
+        active.iter().map(|c| c.mean_linkage_r2).sum::<f64>() / (active.len() as f64)
+    };
+    let tot_mec: usize = cohorts.iter().map(|c| c.mec_conflicts).sum();
+    let mec_rate = tot_mec as f64 / (phased_reads + tot_mec).max(1) as f64;
+    let oracle_ok = whatshap_ser.is_none_or(|ser| ser <= 0.05)
+        && whatshap_hamming.is_none_or(|hr| hr <= 0.05)
+        && happy_snp_f1_pct.is_none_or(|f1| f1 >= 85.0);
+
+    map_rate >= 0.85 && mean_r2 >= 0.60 && mec_rate <= 0.15 && uncalibrated_asj == 0 && oracle_ok
+}
+
 /// Run the `H8` Native VCF-Free RNA Phasing, `ADAR` `A-to-I` Editing & `ASJ`/`ASE` validation.
 ///
 /// # Errors
 /// Returns [`EvalError`] if the `chr22` FASTA or `nanoseq` files are missing or unreadable.
+#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
 pub fn run_h8_native_phasing_validation(
     repo_root: &Path,
     max_reads_per_file: Option<usize>,
@@ -96,31 +149,38 @@ pub fn run_h8_native_phasing_validation(
     let first = contigs
         .first()
         .ok_or_else(|| EvalError::MissingData("empty chr22 FASTA".to_owned()))?;
-    let contig_name = first.name.clone();
-    let contig_bases = first.seq.len();
+    let (contig_name, contig_bases) = (first.name.clone(), first.seq.len());
     let txs = load_mapped_gtf(&gtf_path, &cname_map)?;
     let index = VariantSplicedIndex::build(&contigs, &[], &txs);
 
     let mut cohorts = Vec::with_capacity(H8_SPECS.len());
     for (cid, proto, files, min_dp) in H8_SPECS {
-        let m = eval_h8_cohort(
+        cohorts.push(eval_h8_cohort(
             repo_root,
             &index,
             (cid, proto),
             files,
             (max_reads_per_file, min_dp),
-        )?;
-        cohorts.push(m);
+        )?);
     }
     let total_germline_het_snps = cohorts.iter().map(|c| c.germline_het_snps).sum();
     let total_phased_indels = cohorts.iter().map(|c| c.phased_indels).sum();
     let total_rna_edit_atoi = cohorts.iter().map(|c| c.rna_edit_atoi_sites).sum();
     let total_phase_sets = cohorts.iter().map(|c| c.phase_sets).sum();
-    let total_phased_reads = cohorts.iter().map(|c| c.phased_reads).sum();
+    let total_phased_reads: usize = cohorts.iter().map(|c| c.phased_reads).sum();
     let total_asj_junctions = cohorts.iter().map(|c| c.asj_junctions).sum();
     let total_snapped_junctions = cohorts.iter().map(|c| c.snapped_junctions).sum();
     let total_rescued_softclips = cohorts.iter().map(|c| c.rescued_softclips).sum();
-    let pass = total_germline_het_snps >= 5 && total_phase_sets >= 1 && total_phased_reads >= 10;
+    let uncalibrated_cis_asj_count = cohorts.iter().map(|c| c.uncalibrated_cis_asj_count).sum();
+    let active: Vec<&H8CohortPhasingMetrics> =
+        cohorts.iter().filter(|c| c.phase_sets > 0).collect();
+    let mean_linkage_r2 = active.iter().map(|c| c.mean_linkage_r2).sum::<f64>()
+        / (active.len().max(1) as f64)
+        * f64::from(u8::from(!active.is_empty()));
+    let tot_mec: usize = cohorts.iter().map(|c| c.mec_conflicts).sum();
+    let mec_conflict_rate = tot_mec as f64 / (total_phased_reads + tot_mec).max(1usize) as f64;
+    let pass = evaluate_h8_gate(&cohorts, None, None, None);
+
     Ok(H8NativePhasingReport {
         contig_name,
         contig_bases,
@@ -130,11 +190,66 @@ pub fn run_h8_native_phasing_validation(
         total_rna_edit_atoi,
         total_phase_sets,
         total_phased_reads,
+        mean_linkage_r2,
+        mec_conflict_rate,
+        uncalibrated_cis_asj_count,
+        external_oracle_verified: false,
+        whatshap_switch_error_rate: None,
+        whatshap_hamming_rate: None,
+        happy_snp_f1_pct: None,
         total_asj_junctions,
         total_snapped_junctions,
         total_rescued_softclips,
         pass,
     })
+}
+
+#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
+fn summarize_phasing_quality(ph: &NativePhasingReport) -> (u32, usize, f64, usize, f64, usize) {
+    let max_span_bp = ph
+        .phase_sets
+        .iter()
+        .map(|ps| ps.genomic_span_bp)
+        .max()
+        .unwrap_or(0);
+    let max_snps = ph
+        .phase_sets
+        .iter()
+        .map(|ps| ps.num_snps)
+        .max()
+        .unwrap_or(0);
+    let phased_vars: Vec<_> = ph
+        .variants
+        .iter()
+        .filter(|v| v.phase_set_1b.is_some())
+        .collect();
+    let mean_linkage_r2 = if phased_vars.is_empty() {
+        0.0
+    } else {
+        phased_vars.iter().map(|v| v.linkage_r2).sum::<f64>() / (phased_vars.len() as f64)
+    };
+    let mec_conflicts: usize = ph
+        .phase_sets
+        .iter()
+        .map(|ps| ps.mec_conflicts as usize)
+        .sum();
+    let mec_conflict_rate = mec_conflicts as f64 / (ph.phased_reads + mec_conflicts).max(1) as f64;
+    let uncalibrated = ph
+        .asj_rows
+        .iter()
+        .filter(|r| {
+            r.classification == AsjClass::CisAlleleSpecific
+                && (r.delta_psi.abs() < 0.20 || r.padj_fdr > 0.05 || !r.padj_fdr.is_finite())
+        })
+        .count();
+    (
+        max_span_bp,
+        max_snps,
+        mean_linkage_r2,
+        mec_conflicts,
+        mec_conflict_rate,
+        uncalibrated,
+    )
 }
 
 fn eval_h8_cohort(
@@ -148,11 +263,10 @@ fn eval_h8_cohort(
     let mut seqs: Vec<Vec<u8>> = Vec::new();
     for f in files {
         let p = repo_root.join("data/raw/nanoseq").join(f);
-        if !p.exists() {
-            continue;
-        }
-        for r in read_long_fastq(&p, max_reads)? {
-            seqs.push(r.seq);
+        if p.exists() {
+            for r in read_long_fastq(&p, max_reads)? {
+                seqs.push(r.seq);
+            }
         }
     }
     let pcfg = PhasingConfig {
@@ -163,18 +277,15 @@ fn eval_h8_cohort(
     let t0 = Instant::now();
     let (summary, ph) = align_long_batch_with_phasing(index, &seqs, &AlignConfig::default(), &pcfg);
     let total_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    let max_phase_set_span_bp = ph
-        .phase_sets
-        .iter()
-        .map(|ps| ps.genomic_span_bp)
-        .max()
-        .unwrap_or(0);
-    let max_phase_set_snps = ph
-        .phase_sets
-        .iter()
-        .map(|ps| ps.num_snps)
-        .max()
-        .unwrap_or(0);
+    let (
+        max_phase_set_span_bp,
+        max_phase_set_snps,
+        mean_linkage_r2,
+        mec_conflicts,
+        mec_conflict_rate,
+        uncalibrated_cis_asj_count,
+    ) = summarize_phasing_quality(&ph);
+
     Ok(H8CohortPhasingMetrics {
         cohort_id: cohort_id.to_owned(),
         protocol: protocol.to_owned(),
@@ -188,8 +299,12 @@ fn eval_h8_cohort(
         max_phase_set_span_bp,
         max_phase_set_snps,
         phased_reads: ph.phased_reads,
+        mean_linkage_r2,
+        mec_conflicts,
+        mec_conflict_rate,
         asj_junctions: ph.asj_rows.len(),
         cis_asj_count: ph.cis_asj_count,
+        uncalibrated_cis_asj_count,
         ase_driven_count: ph.ase_driven_count,
         snapped_junctions: ph.refine_report.snapped_junctions,
         rescued_softclips: ph.refine_report.rescued_softclip_overhangs,
@@ -197,6 +312,75 @@ fn eval_h8_cohort(
         circ_rnas: ph.refine_report.circ_rnas.len(),
         total_ms,
     })
+}
+
+pub(crate) fn load_mapped_gtf(
+    gtf_path: &Path,
+    cname_map: &FxHashMap<String, u8>,
+) -> Result<Vec<IndexTranscript>, EvalError> {
+    let (raw_txs, _) = read_gtf_transcripts(gtf_path)?;
+    let mut out = Vec::with_capacity(raw_txs.len());
+    for t in raw_txs {
+        if let Some(&chrom_id) = cname_map.get(&t.chrom) {
+            out.push(IndexTranscript {
+                chrom_id,
+                strand: t.strand,
+                exons: t.exons.into_iter().map(|e| (e.start, e.end)).collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_bench_contigs(
+    fasta: &Path,
+    primary_only: bool,
+) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
+    let raw_contigs = read_fasta(fasta)?;
+    let (mut contigs, mut cname_map) = (Vec::new(), FxHashMap::default());
+    for c in raw_contigs {
+        if primary_only
+            && (c.name.contains('_') || c.name.starts_with("HLA-") || c.name.starts_with("EBV"))
+        {
+            continue;
+        }
+        if let Ok(cid) = u8::try_from(contigs.len()) {
+            cname_map.insert(c.name.clone(), cid);
+            if let Some(stripped) = c.name.strip_prefix("chr") {
+                cname_map.insert(stripped.to_owned(), cid);
+            } else {
+                cname_map.insert(format!("chr{}", c.name), cid);
+            }
+            contigs.push(IndexContig {
+                name: c.name,
+                seq: c.seq,
+            });
+        }
+    }
+    Ok((contigs, cname_map))
+}
+
+pub(crate) fn write_optional_phasing_outputs(
+    contig_names: &[String],
+    ph_rep: &NativePhasingReport,
+    out_phased_vcf: Option<&Path>,
+    out_asj: Option<&Path>,
+) -> Result<(), EvalError> {
+    if let Some(vp) = out_phased_vcf {
+        let body = format_phased_vcf(contig_names, "SAMPLE_1", &ph_rep.variants);
+        std::fs::write(vp, body).map_err(|source| pulsar_io::error::IoError::File {
+            path: vp.to_path_buf(),
+            source,
+        })?;
+    }
+    if let Some(ap) = out_asj {
+        let body = format_asj_tsv(contig_names, &ph_rep.asj_rows);
+        std::fs::write(ap, body).map_err(|source| pulsar_io::error::IoError::File {
+            path: ap.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 impl H8NativePhasingReport {
@@ -211,12 +395,14 @@ impl H8NativePhasingReport {
         );
         let _ = writeln!(
             s,
-            "- **Aggregate (`3` cohorts on `GRCh38 chr22`):** `{}` germline het SNPs, `{}` phased indels/MNPs, `{}` `ADAR` `A-to-I` sites, `{}` multi-SNP Phase Sets (`PS`), `{}` phased reads, `{}` snapped junctions, `{}` `1.1-pass` rescued soft-clips, `{}` phased `ASJ` splice junctions — **{}**\n",
+            "- **Aggregate (`3` cohorts on `GRCh38 chr22`):** `{}` germline het SNPs, `{}` phased indels/MNPs, `{}` `ADAR` `A-to-I` sites, `{}` multi-SNP Phase Sets (`PS`), `{}` phased reads (mean linkage `R^2 = {:.3}`, `MEC` conflict rate `{:.2}%`), `{}` snapped junctions, `{}` `1.1-pass` rescued soft-clips, `{}` phased `ASJ` splice junctions — **{}**\n",
             self.total_germline_het_snps,
             self.total_phased_indels,
             self.total_rna_edit_atoi,
             self.total_phase_sets,
             self.total_phased_reads,
+            self.mean_linkage_r2,
+            self.mec_conflict_rate * 100.0,
             self.total_snapped_junctions,
             self.total_rescued_softclips,
             self.total_asj_junctions,
@@ -224,13 +410,13 @@ impl H8NativePhasingReport {
         );
         let _ = writeln!(
             s,
-            "| Cohort | Protocol | Reads (Mapped) | Het SNPs (Indels) | `A-to-I` / `C-to-U` | Phase Sets (`PS`) | Max `PS` Span (SNPs) | Phased Reads | Snapped / `1.1-Pass` Rescued | Phased `ASJ` (`Cis` / `ASE`) | Total (`ms`) |"
+            "| Cohort | Protocol | Reads (Mapped) | Het SNPs (Indels) | `A-to-I` / `C-to-U` | Phase Sets (`PS`) | Max `PS` Span (SNPs) | Phased Reads (`R^2` / `MEC`) | Snapped / `1.1-Pass` Rescued | Phased `ASJ` (`Cis` / `ASE`) | Total (`ms`) |"
         );
         let _ = writeln!(s, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         for c in &self.cohorts {
             let _ = writeln!(
                 s,
-                "| `{}` | {} | {} ({}) | {} ({}) | {} / {} | {} | {} bp ({}) | {} | {} / {} | {} ({} / {}) | {:.2} |",
+                "| `{}` | {} | {} ({}) | {} ({}) | {} / {} | {} | {} bp ({}) | {} ({:.2} / {:.1}%) | {} / {} | {} ({} / {}) | {:.2} |",
                 c.cohort_id,
                 c.protocol,
                 c.total_reads,
@@ -243,6 +429,8 @@ impl H8NativePhasingReport {
                 c.max_phase_set_span_bp,
                 c.max_phase_set_snps,
                 c.phased_reads,
+                c.mean_linkage_r2,
+                c.mec_conflict_rate * 100.0,
                 c.snapped_junctions,
                 c.rescued_softclips,
                 c.asj_junctions,
@@ -252,5 +440,60 @@ impl H8NativePhasingReport {
             );
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h8_gate_rejects_low_linkage_high_mec_uncalibrated_asj_or_failed_whatshap() {
+        let good = H8CohortPhasingMetrics {
+            cohort_id: "c1".to_owned(),
+            protocol: "ONT".to_owned(),
+            total_reads: 100,
+            mapped_reads: 95,
+            germline_het_snps: 10,
+            phase_sets: 2,
+            phased_reads: 40,
+            mean_linkage_r2: 0.92,
+            mec_conflicts: 1,
+            mec_conflict_rate: 1.0 / 41.0,
+            uncalibrated_cis_asj_count: 0,
+            ..H8CohortPhasingMetrics::default()
+        };
+        assert!(evaluate_h8_gate(
+            std::slice::from_ref(&good),
+            None,
+            None,
+            None
+        ));
+        assert!(evaluate_h8_gate(
+            std::slice::from_ref(&good),
+            Some(0.02),
+            Some(0.03),
+            Some(91.0)
+        ));
+        assert!(!evaluate_h8_gate(
+            std::slice::from_ref(&good),
+            Some(0.08),
+            Some(0.03),
+            Some(91.0)
+        ));
+        assert!(!evaluate_h8_gate(
+            std::slice::from_ref(&good),
+            Some(0.02),
+            Some(0.03),
+            Some(79.0)
+        ));
+
+        let mut low_r2 = good.clone();
+        low_r2.mean_linkage_r2 = 0.35;
+        assert!(!evaluate_h8_gate(&[low_r2], None, None, None));
+
+        let mut bad_asj = good;
+        bad_asj.uncalibrated_cis_asj_count = 1;
+        assert!(!evaluate_h8_gate(&[bad_asj], None, None, None));
     }
 }
