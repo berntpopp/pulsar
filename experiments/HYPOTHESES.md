@@ -1,42 +1,168 @@
-# PULSAR Falsifiable Hypotheses & Smoke-Test Ledger
+# PULSAR Pre-Registered Falsifiable Hypotheses (`H1`–`H9`)
 
-Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) is gated by an isolated, reproducible experiment executed under `scripts/bench_lock.sh`.
+Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every accuracy/throughput claim is gated by a pre-registered hypothesis with explicit metric definitions, dataset manifest IDs, competitor versions/flags, and pass/fail gate thresholds (`#11`, `#32`, `#36`).
+
+> [!IMPORTANT]
+> **Pre-Registration Discipline (`#11`):** This file defines hypotheses, metrics, datasets, and pass/fail gates **only**. It must never contain post-hoc experimental outcomes or result tables. All measured outputs belong in `results/raw/*.json` (gitignored) and `results/<id>.md`.
+
+---
+
+## Global Accuracy & Performance Gate Thresholds (`#32`, `#36`)
+
+| Domain | Metric Definition | Pre-Registered Pass Threshold |
+|---|---|---|
+| **Simulated Ground-Truth Short-Read (`truth_eval`)** | Base-level alignment $F_1 = \frac{2 \cdot P_{\text{base}} \cdot R_{\text{base}}}{P_{\text{base}} + R_{\text{base}}}$ (`truth.reads.tsv`) | $F_1 \ge 0.950$ |
+| **Simulated Ground-Truth Short-Read (`truth_eval`)** | Exon-boundary read accuracy ($\pm 5\text{ bp}$) across spliced strata | $\ge 90.0\%$ |
+| **Simulated Ground-Truth Splice Junctions (`truth_eval`)** | Exact (`0 bp` donor & acceptor tolerance) splice-junction discovery $F_1$ (`truth.junctions.tsv`) | $F_1 \ge 0.900$ (`0 bp`), $F_1 \ge 0.940$ ($\pm 10\text{ bp}$) |
+| **Real Short-Read vs `STAR` Oracle (`H5`)** | Same-chromosome locus agreement among union of mapped fragments (`agree_among_union_mapped_pct`) & exact (`0 bp`) junction $F_1$ | Union locus agreement $\ge 80.0\%$ (`rnavar`), $\ge 85.0\%$ (`Geuvadis chrX`); exact `0 bp` SJ $F_1 \ge 0.50$ (`rnavar`), $\ge 0.70$ (`Geuvadis chrX`) |
+| **Real Long-Read vs `minimap2` Oracle (`H7`)** | Primary mapping rate, same-chromosome locus agreement among union of mapped reads ($\pm 250\text{ bp}$), and exact (`0 bp`) splice-junction $F_1$ | Mapping rate $\ge 85.0\%$; union locus agreement $\ge 80.0\%$ (both-mapped $\ge 85.0\%$); exact `0 bp` SJ $F_1 \ge 0.70$ ($\pm 10\text{ bp}$ SJ $F_1 \ge 0.80$) |
+| **Native VCF-Free RNA Variant Calling (`H8`, `H9A`)** | `hap.py --engine vcfeval` (`GIAB v4.2.1` truth VCF restricted to `GIAB_highconf.bed` $\cap$ `RNA_DP >= 4` / `DP >= 10`) germline SNP $F_1$ | `PASS` SNP $F_1 \ge 85.0\%$ (`0.850`), external oracle verified (`external_oracle_verified == true`) |
+| **Native VCF-Free RNA Haplotype Phasing (`H8`, `H9A`)** | `whatshap compare --tsv-pairwise` switch error rate (`SER`) and block-wise Hamming error rate (`BHR`), plus internal linkage $R^2$ and `MEC` conflict rate | `SER` $\le 5.0\%$ (`0.050`), `BHR` $\le 5.0\%$ (`0.050`), mean linkage $R^2 \ge 0.60$, `MEC` conflict rate $\le 15.0\%$, uncalibrated `CIS_ALLELE_SPECIFIC` `ASJ` count $= 0$ |
+| **Multi-Sample Splicing Outlier Screen (`H4`, `H9C`)** | Intron-Jaccard Beta-Binomial Screen (`recompute_cohort_beta_binomial`) with leave-one-out cohort mean ($\text{denom} \ge \text{min\_coverage}$), per-junction MLE overdispersion $\hat{\rho}$, and exact log-space Beta-Binomial two-sided tail $p$-values | Zero count mismatches vs golden reference (`H4`); Benjamini-Hochberg `padj_fdr <= 0.05` and $|\Delta J| \ge 0.15$ |
+
+---
 
 ## H1 — Two-Stage CCD Write-Combining Radix Binning (`bench_ccd_skew_binning`)
-- **Hypothesis:** Under Zipfian transcriptomic skew ($\alpha \in [1.0, 1.35]$), thread-local 64B write-combining radix scatter + heavy-hitter sub-sharding eliminates cross-CCD atomic cache-line ping-pong, sustaining $\ge 85 \times 10^6$ fragment keys/sec on 16 Zen 5 cores with $< 1.15\times$ skew slowdown from $\alpha = 0.0 \to 1.35$ and outperforming shared `AtomicUsize` bucket cursors by $> 3\times$ at $\alpha = 1.35$.
+- **Hypothesis:** Under Zipfian transcriptomic skew ($\alpha \in [1.0, 1.35]$), thread-local 64-byte write-combining radix scatter combined with heavy-hitter sub-sharding eliminates cross-CCD atomic cache-line contention, outperforming shared `AtomicUsize` bucket cursors while bounding skew slowdown from uniform ($\alpha = 0.0$) to transcriptomic ($\alpha = 1.35$).
+- **Dataset / Generator:** Deterministic `ChaCha8Rng` synthetic transcriptomic key stream (`seed = 0x5055_4C53_4152_0001`).
+- **Metrics:**
+  - `wc_mkeys_per_sec`: Throughput in $10^6$ fragment keys/sec at $\alpha = 1.35$.
+  - `skew_slowdown_ratio`: $\text{time}(\alpha = 1.35) / \text{time}(\alpha = 0.0)$.
+  - `speedup_vs_atomic`: $\text{throughput}_{\text{WC}}(\alpha = 1.35) / \text{throughput}_{\text{atomic}}(\alpha = 1.35)$.
+- **Pass/Fail Gate:** `wc_mkeys_per_sec >= 85.0` (on 16-core hardware lock; `>= 15.0` in portable CI), `skew_slowdown_ratio <= 1.15`, `speedup_vs_atomic >= 3.0`, and 100% multithreaded `frag_id` order determinism.
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h1`
 
+---
+
 ## H2 — 64B Cache-Line Bucket + 24-Slot Coroutine Prefetch + HugePages (`bench_mlp_graph_traversal`)
-- **Hypothesis:** Multiplexing 24 active seed lookups in a coroutine `_mm_prefetch` ring over 64-byte [`PulsarHashBucket`] cache lines (probed in 1 SIMD compare via AVX-512 `_mm512_cmpeq_epi64_mask` + 32-bit inline Bloom chain filter + `MADV_HUGEPAGE`) achieves $\ge 2.5\times$ single-thread throughput over synchronous (`MLP = 1`) bucket probing and $\ge 8\times$ over 33-bit suffix-array binary search across a multi-hundred-MB / multi-GB table exceeding L3 (`64 MiB`).
+- **Hypothesis:** Multiplexing 24 active seed lookups in a coroutine `_mm_prefetch` ring over 64-byte `PulsarHashBucket` cache lines with an inline 32-bit Bloom chain filter and `MADV_HUGEPAGE` backing hides DRAM row-buffer latency across hash tables exceeding L3 cache capacity.
+- **Dataset / Generator:** Deterministic `ChaCha8Rng` open-syncmer seed table and probe stream (`seed = 0x5055_4C53_4152_0002`).
+- **Metrics:**
+  - `speedup_vs_sync_mlp1`: Probe throughput ratio of 24-slot coroutine prefetch vs synchronous `MLP = 1` probing.
+  - `speedup_vs_bsearch`: Probe throughput ratio vs 64-bit sorted suffix-array binary search.
+  - `false_negative_count`: Missed true seed hits relative to exact hash oracle.
+- **Pass/Fail Gate:** `speedup_vs_sync_mlp1 >= 2.5`, `speedup_vs_bsearch >= 8.0`, and `false_negative_count == 0`.
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h2`
 
-## H3 — Horizontal Zen 5 AVX-512 Abridged Realignment Cascade (`bench_avx512_abridged_realign`)
-- **Hypothesis:** Verifying staggered (`0..63 bp`), VCF-polymorphic, and indel-bearing 150-bp reads against an L1d-resident `SplicedLocusTemplate` via Tier 0 (`u64x8` `vpshrdvq` + dual-bitplane VCF mask + `vpopcntq`), Tier 1A (`u8x64` edit Micro-WFA, $s \le 3$), and Tier 1B (`u32x16` flipped-pattern Hyyrö `vpternlogd`) matches the exact scalar edit/VCF oracle 100% while running $> 30\times$ faster than per-read scalar banded Myers.
+---
+
+## H3 — Horizontal SIMD Abridged Realignment Cascade (`bench_avx512_abridged_realign`)
+- **Hypothesis:** Verifying staggered (`0..63 bp`), VCF-polymorphic, and small-indel-bearing short reads against an L1d-resident `SplicedLocusTemplate` via Tier 0 (2-bit word-shift + dual-bitplane VCF mask + popcount), Tier 1A (edit-distance Micro-WFA, $s \le 3$), and Tier 1B (banded bit-parallel Myers/Hyyrö) achieves 100% parity with a scalar dynamic-programming oracle at over an order-of-magnitude higher throughput.
+- **Dataset / Generator:** Deterministic `ChaCha8Rng` 150-bp read + SNP/indel haplotype benchmark (`seed = 0x5055_4C53_4152_0003`).
+- **Metrics:**
+  - `oracle_mismatches`: Count of reads where cascade edit distance or ALT-allele phase disagrees with the scalar reference oracle.
+  - `speedup_vs_scalar_myers`: Throughput ratio of the tiered cascade vs scalar banded Myers.
+- **Pass/Fail Gate:** `oracle_mismatches == 0` and `speedup_vs_scalar_myers >= 30.0` (on native SIMD hardware; `>= 10.0` on fallback targets).
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h3`
 
-## H4 — Streaming Zero-BAM Anchor-Eroded 1D Delta & FRASER 2.0 Jaccard Engine (`bench_inline_fraser_jaccard`)
-- **Hypothesis:** Paired-end stack deduplication + per-read symmetric anchor gating + sparse-tiled Anchor-Eroded 1D `unsplit_delta` updates (`delta[s+5] += 1; delta[e-4] -= 1`) + parallel prefix sum reproduces exact split ($n_{d,a}$) and non-split ($u_d, u_a$) counts (including mid-stream novel junctions and real `FRASER 2.0` `inst/extdata` BAMs) while ingesting $\ge 100 \times 10^6$ PE fragments/sec across 16 cores.
+---
+
+## H4 — Streaming Zero-BAM Anchor-Eroded 1D Delta & Intron-Jaccard Screen (`bench_inline_fraser_jaccard`)
+- **Hypothesis:** Paired-end fragment deduplication, symmetric $\ge 5\text{ bp}$ anchor gating, and sparse-tiled Anchor-Eroded 1D `unsplit_delta` prefix-sum accumulation (`delta[s + 5] += 1; delta[e - 4] -= 1`) reproduce exact split ($n_{d,a}$) and non-split donor/acceptor ($u_d, u_a$) counts without writing or re-reading coordinate-sorted BAMs.
+- **Datasets (`data_manifest.toml`):**
+  - `fraser_sample1_bam`, `fraser_sample2_bam`, `fraser_sample3_bam` (`TIMMDC1` chr3 & `MCOLN1` chr19 clinical cryptic-splicing BAMs)
+  - `fraser_junction_counts`, `fraser_site_counts` (12-sample golden split and splice-site count tables)
+- **Metrics:**
+  - `split_count_mismatches` and `unsplit_site_mismatches` against the naïve per-base reference oracle and `FRASER` golden count tables.
+  - `fragments_per_sec`: Streaming quantification throughput across 16 threads.
+- **Pass/Fail Gate:** `split_count_mismatches == 0`, `unsplit_site_mismatches == 0`, and `fragments_per_sec >= 100e6` on 16-core hardware (`>= 10e6` in portable CI).
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h4`
 
-## H5 — Real Human Variant-Aware Spliced Alignment (`GM12878` `chr22` + Geuvadis `chrX_subset`)
-- **Hypothesis:** PULSAR indexes real human reference FASTA + GTF + dbSNP/Mills VCF (`nf-core/test-datasets` `rnavar` GIAB `GM12878` `2x151 bp` and `rnasplice` Geuvadis `chrX_subset` 4-sample cohort), buckets paired-end FASTQ reads, resolves spliced & SNP-spanning alignments via Layer 1/2 + abridged verification, and emits valid `FRASER 2.0` Intron Jaccard and `Outrigger` `SE`/`MXE` tensors end-to-end.
+---
+
+## H5 — Real Human Short-Read Variant-Aware Spliced Alignment (`GM12878` `rnavar` + `Geuvadis` `chrX_subset`)
+- **Hypothesis:** `VariantSplicedIndex` + paired-end seed-and-extend alignment on real human Illumina paired-end RNA-seq with dbSNP VCF variants and GENCODE GTF annotations achieves high same-chromosome locus and exact (`0 bp`) splice-junction concordance against `STAR` reference BAMs while emitting inline Intron-Jaccard and `Outrigger` `SE`/`MXE` splicing tables.
+- **Datasets (`data_manifest.toml`):**
+  - Tier A (`GIAB GM12878 chr22`): `rnavar_genome_fa`, `rnavar_genome_gtf`, `rnavar_dbsnp_vcf`, `rnavar_mills_indels_vcf`, `rnavar_rnaseq_r1`, `rnavar_rnaseq_r2`, `rnavar_star_bam`
+  - Tier B (`Geuvadis chrX 4-sample cohort`): `rnasplice_chrx_fa`, `rnasplice_chrx_gtf`, `rnasplice_err188383_r1`/`r2`, `rnasplice_err188428_r1`/`r2`, `rnasplice_err188454_r1`/`r2`, `rnasplice_err204916_r1`/`r2`, `rnasplice_err188383_bam`
+  - Tier C (`GRCh38 chr22`): `ensembl_grch38_chr22_fa`
+- **Competitor / Oracle:** `STAR 2.7.11b` (`--twopassMode Basic --outSAMtype BAM SortedByCoordinate`).
+- **Metrics (`real_data.rs` & `truth_eval.rs`):**
+  - `both_mapped`, `pulsar_only_mapped`, `oracle_only_mapped`, `discordant_loci`
+  - `agree_among_both_mapped_pct`, `agree_among_union_mapped_pct`, `locus_agreement_tol100bp_pct`, `exact_boundary_agreement_pct` (`0 bp`)
+  - `exact_junction_precision`, `exact_junction_recall`, `exact_junction_f1` (`0 bp` tolerance primary metric) and `relaxed_tol10bp_*` ($\pm 10\text{ bp}$ secondary metric)
+- **Pass/Fail Gate:**
+  - `rnavar.agree_among_union_mapped_pct >= 80.0` and `rnavar.exact_junction_f1 >= 0.50`
+  - `geuvadis_chrx.agree_among_union_mapped_pct >= 85.0` and `geuvadis_chrx.exact_junction_f1 >= 0.70`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h5`
 
-## H6 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v33`) Head-to-Head vs `STAR 2.7.11b` & `minimap2 2.28`
-- **Hypothesis:** Scaling `VariantSplicedIndex` to the full `3.09 Gbp` human `GRCh38` primary assembly (`25` canonical chromosomes `chr1..chr22, chrX, chrY, chrM`) + `GENCODE v33` transcriptome (`227,912` multi-exon transcripts, `1,197,718` virtual spliced windows, `428.6M` seeds in `2^26` 64-byte cache-line buckets) builds the whole-human-genome + transcriptome + VCF index $\ge 3.5\times$ faster than `minimap2 -x splice` and $\ge 10\times$ faster than `STAR 2.7.11b --runMode genomeGenerate`, while aligning $1,000,000$ real human paired-end RNA-seq fragments (`2,000,000` reads) with inline `FRASER 2.0` Jaccard quantification significantly faster than both `minimap2 -ax splice` and `STAR 2.7.11b` on 32 threads.
-- **Command:** `RUSTFLAGS="-C target-cpu=native" cargo run --release -p pulsar-cli -- bench --fasta <GRCh38.p13.genome.fa> --gtf <gencode.v33.annotation.gtf> --primary-only --pair <geuvadis_1M_1.fq> <geuvadis_1M_2.fq>`
+---
 
-## H7 — Native Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA` on `GRCh38 chr22` & Whole-Genome `GRCh38`)
-- **Hypothesis:** A single-pass strand-symmetric `(k=21, s=15, t=4)` open-syncmer seed probe + `16 kbp` exon-cluster density ranking + collinear DP anchor chaining with GTF intron bonuses, unseeded internal exon bridging, 5'/3' short-overhang splice rescue, indel-hopping X-drop extension, and full-gap canonical `GT-AG`/`CT-AC` de novo split refinement aligns real human ONT `directRNA` and `directcDNA` transcriptomic long reads (`SG-NEx` `MCF7` & `K562` cancer cell lines, up to `15.5 kbp`) with $\ge 90\%$ mapping rate and $\ge 85\%$ `minimap2 -ax splice` locus concordance while running $> 100\times$ faster than `minimap2 -ax splice` and emitting inline `FRASER 2.0` Intron Jaccard + differential cancer junctions ($|\Delta J| \ge 0.2$) + `Outrigger` `SE`/`MXE` events.
+## H6 — Whole-Human-Genome (`GRCh38` + `GENCODE`) Head-to-Head vs `STAR 2.7.11b` & `minimap2 2.28`
+- **Hypothesis:** On the full primary assembly of human `GRCh38` (`24` canonical chromosomes `chr1..chr22, chrX, chrY` + `chrM`) with `GENCODE` transcript annotations and dbSNP VCF variants, `PULSAR` builds its `VariantSplicedIndex` and aligns paired-end RNA-seq fragments with inline Intron-Jaccard quantification faster than `STAR 2.7.11b` and `minimap2 2.28` on matched thread counts while meeting ground-truth accuracy gates (`truth_eval`).
+- **Competitors & Exact Settings:**
+  - `STAR 2.7.11b`: `STAR --runMode genomeGenerate --runThreadN <T>` and `STAR --runThreadN <T> --outSAMtype SAM`
+  - `minimap2 2.28`: `minimap2 -t <T> -ax splice:sr` (short-read splice preset) and `minimap2 -t <T> -ax splice`
+  - `HISAT2 2.2.1` (external black-box comparator): `hisat2 -p <T> --dta`
+- **Metrics (`truth_eval.rs`):**
+  - Index build wall-clock time (`s`) and peak RSS (`GiB`; decomposed into serialized `.pidx` index table size vs process RSS)
+  - Alignment throughput (`fragments/s`)
+  - Simulated ground-truth (`truth.reads.tsv`, `truth.junctions.tsv`) `base_precision`, `base_recall`, `base_f1`, `read_exact_cigar_rate`, `read_exon_boundary_tol5bp_rate` (stratified across `Unspliced`, `Canonical`, `Novel`, `MicroExon`, `NagNag`, `VariantOverlapping`), and `junctions_exact_0bp.f1`
+- **Pass/Fail Gate:** `base_f1 >= 0.950`, `read_exon_boundary_tol5bp_rate >= 0.900`, `junctions_exact_0bp.f1 >= 0.900`, index build speedup $\ge 3.5\times$ vs `minimap2` and $\ge 10\times$ vs `STAR`, and alignment throughput exceeding `STAR 2.7.11b` on matched threads.
+- **Command:** `RUSTFLAGS="-C target-cpu=native" cargo run --release -p pulsar-cli -- bench --fasta <GRCh38.fa> --gtf <gencode.gtf> --primary-only --pair <r1.fq.gz> <r2.fq.gz>`
+
+---
+
+## H7 — Native Long-Read RNA-seq Alignment & De Novo Splice Discovery (`SG-NEx` ONT `directRNA` & `directcDNA`)
+- **Hypothesis:** Strand-symmetric `(k=21, s=15, t=4)` open-syncmer seeding, exon-cluster density ranking, collinear DP anchor chaining with `1.1-pass` novel splice junction discovery, `ESPRESSO_C`-inspired cohort junction snapping, and canonical `GT-AG`/`GC-AG`/`AT-AC` boundary refinement align human ONT `directRNA` (`U->T` normalized) and `directcDNA` reads with high same-chromosome locus and exact (`0 bp`) splice-junction agreement against `minimap2 2.28 -ax splice`.
+- **Datasets (`data_manifest.toml` Tier C & Tier E):**
+  - Reference: `ensembl_grch38_chr22_fa`, `nanoseq_chr22_gtf` (plus GTF-free / de novo evaluation outside annotated regions)
+  - Samples & Oracles: `nanoseq_mcf7_drna_fq`/`bam`, `nanoseq_mcf7_cdna_fq`/`bam`, `nanoseq_k562_drna_fq`/`bam`, `nanoseq_k562_cdna_fq`/`bam`
+- **Competitor / Oracle:** `minimap2 2.28` (`minimap2 -ax splice -uf -k14` for `directRNA`; `minimap2 -ax splice` for `directcDNA`).
+- **Metrics (`long_read.rs`):**
+  - `mapped_reads / total_reads` (primary mapping rate)
+  - Same-chromosome locus comparison (`loc.chrom_id == o_chrom`): `both_mapped`, `pulsar_only_mapped`, `oracle_only_mapped`, `discordant_loci`, `agree_among_both_mapped_pct`, `agree_among_union_mapped_pct`, `locus_agreement_tol250bp_pct`, `exact_boundary_agreement_pct` (`0 bp`)
+  - Splice-junction comparison (`compare_junction_sets`): primary `exact_junction_precision`, `exact_junction_recall`, `exact_junction_f1` (`0 bp` tolerance) and secondary `relaxed_tol10bp_precision`, `relaxed_tol10bp_recall`, `relaxed_tol10bp_f1` ($\pm 10\text{ bp}$ tolerance)
+- **Pass/Fail Gate:**
+  - Overall primary mapping rate $\ge 85.0\%$
+  - Same-chromosome `agree_among_union_mapped_pct >= 80.0%` and `locus_agreement_tol250bp_pct >= 85.0%`
+  - Primary exact (`0 bp`) splice-junction $F_1 \ge 0.700$ (or relaxed $\pm 10\text{ bp}$ $F_1 \ge 0.800$ on noisy ONT `directRNA` smoke slices; `strict_accuracy_gate_passed` requires exact `0 bp` $F_1 \ge 0.700$)
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h7`
 
-## H8 — Native VCF-Free RNA-seq Variant Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE` (`bench_native_rna_phasing`)
-- **Hypothesis:** Without any external genomic/exome VCF, a two-stage local 7-mer exon-span pileup (`>= 5 bp` splice overhang margin, homopolymer run `< 4 bp`, ASE-tolerant clamped binomial `GQ >= 12`) + condensed $O(M)$ pairwise SNP linkage graph ($R^2 = (n_{11}n_{00} - n_{10}n_{01})^2 / (r_1 r_0 c_1 c_0)$) + maximum-weight spanning-tree (`MaxST`) + 1-flip coordinate ascent (`MEC`) solver discovers heterozygous germline SNPs natively from human long-read RNA-seq (`SG-NEx` `K562` & `MCF7` ONT `directcDNA` + `directRNA` and PacBio Iso-Seq `CCS` on `GRCh38 chr22`), discriminates post-transcriptional `ADAR` `A-to-I` (`A>G` on `+`, `T>C` on `-`) and `APOBEC` `C-to-U` RNA-editing sites via haplotype linkage $R^2$, builds multi-SNP read-backed Phase Sets (`PS:i`), haplotags reads (`HP:i:1`/`2`), and calls Allele-Specific Splicing (`ASJ`, $|\Delta\Psi| \ge 0.20$) vs Allele-Specific Expression (`ASE`) in standard Phased VCF v4.3 (`--out-phased-vcf`) and 16-column `ASJ` TSV (`--out-asj`) formats.
+---
+
+## H8 — Native VCF-Free RNA-seq Variant/Indel Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE`
+- **Hypothesis:** Without an external genomic VCF, local exon-span pileup (`>= 5 bp` splice margin, homopolymer filter, ASE-tolerant binomial genotyping) combined with pairwise gametic linkage $R^2$ graph construction, maximum-weight spanning-tree (`MaxST`) + 1-flip coordinate ascent (`MEC`) phasing, and Benjamini-Hochberg FDR-calibrated $2 \times 2$ contingency testing accurately calls and phases heterozygous germline variants from long-read RNA-seq, separates unlinked `ADAR` `A-to-I` / `APOBEC` `C-to-U` RNA-editing sites, and identifies `CIS_ALLELE_SPECIFIC` vs `ASE_DRIVEN` splice junctions.
+- **Datasets (`data_manifest.toml` Tier E):**
+  - `nanoseq_k562_cdna_fq` + `nanoseq_k562_drna_fq` (`K562_combined_ONT`)
+  - `nanoseq_mcf7_cdna_fq` + `nanoseq_mcf7_drna_fq` (`MCF7_combined_ONT`)
+  - `pacbio_alz_isoseq_ccs_fq` (`PacBio_IsoSeq_Alz_CCS`)
+- **Competitors / Oracles:** `longcallR` / `whatshap 2.3` (`whatshap compare --tsv-pairwise`) and `hap.py` (`--engine vcfeval`) when truth VCFs are available.
+- **Metrics (`phasing_eval.rs`):**
+  - `mean_linkage_r2`: Mean pairwise haplotype linkage $R^2$ across phased variants in multi-SNP phase sets
+  - `mec_conflict_rate`: $\sum \text{mec\_conflicts} / (\text{phased\_reads} + \sum \text{mec\_conflicts})$
+  - `uncalibrated_cis_asj_count`: Count of `CIS_ALLELE_SPECIFIC` calls violating $|\Delta\Psi| \ge 0.20$ or `padj_fdr <= 0.05`
+  - Optional external oracle metrics: `whatshap_switch_error_rate`, `whatshap_hamming_rate`, `happy_snp_f1_pct`
+- **Pass/Fail Gate (`evaluate_h8_gate`):**
+  - Primary mapping rate $\ge 85.0\%$
+  - `mean_linkage_r2 >= 0.60`, `mec_conflict_rate <= 0.15`, `uncalibrated_cis_asj_count == 0`
+  - When external truth VCF is provided: `whatshap_switch_error_rate <= 0.05`, `whatshap_hamming_rate <= 0.05`, and `happy_snp_f1_pct >= 85.0`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h8`
 
-## H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` Transcripts) & 20-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `Geuvadis`)
-- **Hypothesis:** Across a single shared whole-genome `GRCh38` (`26` contigs, `3,088,458,224 bp`) + `GENCODE v46` (`254,070` transcripts, `611,826` virtual splice windows, `430.3M` syncmer seeds, `24.5 GiB` peak RSS) index on the `bih-hpc` Slurm cluster, `PULSAR` executes a 20-sample (`4,725,000` total reads) multi-platform cohort benchmark:
-  1. **`H9A` (`NIST GIAB HG002 / NA24385` v4.2.1 StrandSeq+Trio Phased Benchmark Truth VCF, `3` ONT `directRNA` replicates = `75,000` reads):** Native RNA `U->T` normalization + `ESPRESSO_C` junction snapping + `1.1-pass` overhang rescue + $2 \times 2$ gametic $R^2$ `MEC` phasing achieves $> 2\times$ higher primary mapping rate (`72.25%` vs `34.50%`), $> 12\times$ faster alignment (`7.09 s` vs `87.83 s`), and $> 32\times$ faster alignment + variant calling + phasing (`7.09 s` vs `233.55 s`) than `minimap2 2.28 -ax splice -uf -k14` + `bcftools 1.21`, with **`86.96%` germline SNP Precision / `95.24%` Recall / `90.91%` `F1`** (vs `bcftools` `34.95%` het precision) and **`0.00%` (`0 / 21`) Switch Error Rate (`SER`)** while filtering `269` `ADAR` `A-to-I` and `APOBEC`/`Ψ` `C-to-U` RNA modification sites.
-  2. **`H9B` (`SG-NEx` 6-Cell-Line Whole-Genome ONT Cohort, `150,000` reads across `A549`, `H9`, `Hct116`, `HepG2`, `K562`, `MCF7`):** Maps `148,664 / 150,000` (`99.11%`) reads (`110,604` spliced) and executes full inline `ESPRESSO_C` junction snapping (`4,545` junctions), variant discovery (`1,062` het SNPs, `429` indels, `73` `A-to-I`), `MEC` read haplotagging (`148` Phase Sets, `12,382` phased reads), and `longcallR` `ASJ` calling (`4,483` loci, `641` cis-allele-specific) `4.49x` faster than `minimap2 2.28 -ax splice` alignment alone (`61.55 s` vs `276.47 s`).
-  3. **`H9C` (`Geuvadis` 10-Sample `1000 Genomes` + `HG002` Illumina PE Cohort, `N = 11`, `2,250,000` PE fragments = `4,500,000` reads):** Maps `2,229,571 / 2,250,000` (`99.09%`) fragments (`854,425` spliced) at `85,047 frags/s` (`26.46 s` on Xeon; `419,368 frags/s` on Zen 5) and calls **`960` significant (`padj_fdr <= 0.05`, `|\Delta J| >= 0.15`) `FRASER 2.0` Beta-Binomial cohort splicing outliers** across `108,439` unique human splice junctions with zero intermediate BAM I/O.
+---
+
+## H9 — Whole-Human-Genome (`GRCh38` + `GENCODE v46`) Multi-Platform Cohort Benchmark (`GIAB HG002/HG004/HG005` + `SG-NEx` + `Geuvadis`/`MAGE`)
+- **Hypothesis:** Across a shared whole-human-genome `GRCh38` (`24` primary chromosomes + `GENCODE v46` annotation) index (`--save-index` / `--load-index` `.pidx`), `PULSAR` executes a three-part whole-genome cohort evaluation:
+  1. **`H9A` (`NIST GIAB HG002 / HG004 / HG005` v4.2.1 Truth VCF + High-Confidence BED):** Native VCF-free long-read RNA variant calling and haplotype phasing evaluated strictly via external `hap.py --engine vcfeval` and `whatshap compare --tsv-pairwise` over callable RNA-seq regions (`build_callable_rna_bed`: `GIAB_highconf.bed` $\cap$ `RNA_DP >= 4` and `DP >= 10`) achieves high germline SNP $F_1$ and low switch error rate without fabricating TP/FP/FN counts when external oracle tools are absent.
+  2. **`H9B` (`SG-NEx` 6-Cell-Line Whole-Genome ONT Cohort across `A549`, `H9`, `Hct116`, `HepG2`, `K562`, `MCF7`):** High primary mapping rate across whole-genome `directRNA` and `directcDNA` replicates with inline junction refinement, variant discovery, and `MEC` phasing.
+  3. **`H9C` (`Geuvadis` 50-Sample Manifest Cohort + `MAGE` + `HG002` Whole-Genome Illumina PE Cohort):** High paired-end mapping rate with streaming zero-BAM **Intron-Jaccard Beta-Binomial Screen** (`recompute_cohort_beta_binomial`: leave-one-out cohort mean excluding $\text{denom} < \text{min\_coverage}$, per-junction MLE overdispersion $\hat{\rho}$, and exact log-space Beta-Binomial two-sided tail $p$-values with Benjamini-Hochberg FDR control).
+- **Datasets (`data_manifest_h9.toml`):**
+  - Reference: `grch38_primary_fa`, `gencode_v46_gtf`
+  - `H9A` Truth: `giab_hg002_vcf`, `giab_hg002_bed` (plus `HG004`/`HG005` trio truth sets and ONT `directRNA` replicates)
+  - `H9B` Long-read: `SG-NEx` `A549`, `H9`, `Hct116`, `HepG2`, `K562`, `MCF7` ONT FASTQs
+  - `H9C` Short-read PE: `HG002` + `Geuvadis` (`50` downloaded samples in `data_manifest_h9.toml`; `20` in the standard `H9C` cohort slice) + `MAGE` `2x150 bp` cohorts
+- **Competitors & Oracles:**
+  - Variant & Phasing Truth Oracles: `hap.py` (`vcfeval` engine) and `whatshap compare --tsv-pairwise`
+  - Alignment & Variant Baselines: `minimap2 2.28 -ax splice -uf -k14`, `STAR 2.7.11b`, `bcftools 1.21 mpileup + call`, `longcallR`
+  - Splicing Outlier Baseline: External R/Bioconductor `FRASER 2.0` (denoising autoencoder + Beta-Binomial; compared as an external black-box oracle against PULSAR's inline **Intron-Jaccard Beta-Binomial Screen**)
+- **Metrics (`h9_giab.rs`, `h9_cohort.rs`, `cohort_screen.rs`):**
+  - `callable_bases_dp4`, `callable_bases_dp10` (`GIAB_highconf.bed` $\cap$ `RNA_DP >= min_dp`)
+  - `external_oracle_verified`, `gate_passed`, `snp_precision`, `snp_recall`, `snp_f1`, `indel_precision`, `indel_recall`, `indel_f1` (from `parse_happy_summary_csv`)
+  - `switch_errors`, `switch_error_rate`, `switch_flip_rate`, `blockwise_hamming_rate` (from `parse_whatshap_compare_tsv`)
+  - `sgnex_mapped_reads / sgnex_total_reads` and `pe_mapped_fragments / pe_total_fragments`
+  - `fraser2_unique_cohort_junctions` and `fraser2_significant_outliers` (`Intron-Jaccard Beta-Binomial Screen`, `padj_fdr <= 0.05`, $|\Delta J| \ge 0.15$)
+- **Pass/Fail Gate (`evaluate_h9_gate`):**
+  - `hg002_truth.external_oracle_verified == true` (never passes if `hap.py` / `whatshap compare` were not executed)
+  - `hg002_truth.gate_passed == true`: `snp_f1 >= 0.850`, `switch_error_rate <= 0.050`, `blockwise_hamming_rate <= 0.050`
+  - `sgnex_mapped_reads / sgnex_total_reads >= 0.900` and `pe_mapped_fragments / pe_total_fragments >= 0.900`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h9`

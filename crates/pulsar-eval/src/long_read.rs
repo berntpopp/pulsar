@@ -5,23 +5,28 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignBatchSummary, AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex,
-    align_long_batch, align_long_batch_with_phasing, align_long_read,
+    AlignBatchSummary, AlignConfig, IndexContig, VariantSplicedIndex, align_long_batch,
+    align_long_batch_with_phasing, align_long_read,
 };
 use pulsar_core::phasing::{NativePhasingReport, PhasingConfig};
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
-use pulsar_io::gtf::read_gtf_transcripts;
-use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 pub use crate::phasing_eval::{
     H8CohortPhasingMetrics, H8NativePhasingReport, run_h8_native_phasing_validation,
 };
+pub(crate) use crate::phasing_eval::{
+    load_bench_contigs, load_mapped_gtf, write_optional_phasing_outputs,
+};
 use crate::real_data::EvalError;
+pub use crate::truth_eval::{
+    JunctionSetComparison, LocusAgreementMetrics, compute_junction_set_comparison,
+    compute_locus_agreement,
+};
 
 const SGNEX_SAMPLES: [(&str, &str); 4] = [
     ("MCF7_directRNA_replicate4", "ONT directRNA"),
@@ -41,12 +46,27 @@ pub struct LongReadSampleMetrics {
     pub max_read_len: usize,
     pub mapped_reads: usize,
     pub spliced_reads: usize,
+    pub both_mapped: usize,
+    pub pulsar_only_mapped: usize,
+    pub oracle_only_mapped: usize,
+    pub discordant_loci: usize,
+    pub agree_among_both_mapped_pct: f64,
+    pub agree_among_union_mapped_pct: f64,
+    pub locus_agreement_tol250bp_pct: f64,
+    pub exact_boundary_agreement_pct: f64,
     pub minimap2_comparable: usize,
     pub minimap2_locus_concordant: usize,
     pub minimap2_concordance_rate: f64,
     pub oracle_unique_junctions: usize,
     pub pulsar_unique_junctions: usize,
     pub exact_junction_matches: usize,
+    pub exact_junction_precision: f64,
+    pub exact_junction_recall: f64,
+    pub exact_junction_f1: f64,
+    pub relaxed_tol10bp_matches: usize,
+    pub relaxed_tol10bp_precision: f64,
+    pub relaxed_tol10bp_recall: f64,
+    pub relaxed_tol10bp_f1: f64,
     pub jaccard_junctions: usize,
     pub outrigger_se_events: usize,
     pub outrigger_mxe_events: usize,
@@ -67,6 +87,17 @@ pub struct H7LongReadReport {
     pub total_bases: usize,
     pub mapped_reads: usize,
     pub spliced_reads: usize,
+    pub both_mapped: usize,
+    pub pulsar_only_mapped: usize,
+    pub oracle_only_mapped: usize,
+    pub discordant_loci: usize,
+    pub agree_among_both_mapped_pct: f64,
+    pub agree_among_union_mapped_pct: f64,
+    pub locus_agreement_tol250bp_pct: f64,
+    pub exact_boundary_agreement_pct: f64,
+    pub overall_exact_junction_f1: f64,
+    pub overall_relaxed_tol10bp_f1: f64,
+    pub strict_accuracy_gate_passed: bool,
     pub minimap2_comparable: usize,
     pub minimap2_locus_concordant: usize,
     pub overall_concordance_rate: f64,
@@ -107,7 +138,6 @@ impl H7LongReadReport {
     #[must_use]
     pub fn markdown_summary(&self) -> String {
         let mut s = String::with_capacity(2_048);
-        let conc_pct = self.overall_concordance_rate * 100.0;
         let verd = if self.pass { "PASS" } else { "FAIL" };
         let _ = writeln!(
             s,
@@ -120,14 +150,18 @@ impl H7LongReadReport {
         );
         let _ = writeln!(
             s,
-            "- **Aggregate Cohort (`4` samples):** `{}/{}` mapped (`{}` spliced, `{}` bases), `{}/{}` (`{:.2}%`) `minimap2` locus concordance, `{:.2} ms` total align (`{:.0} reads/s`, `{:.2} Mbp/s`), `{}` differential `MCF7`/`K562` junctions (`|dJ| >= 0.2`) — **{}**\n",
+            "- **Aggregate Cohort (`4` samples):** `{}/{}` mapped (`{}` spliced, `{}` bases), `{}/{}` (`{:.2}%` both-mapped / `{:.2}%` union-mapped) `minimap2` locus agreement (`±250 bp`), `{:.2}%` exact `0 bp` boundary agreement, `{:.2}%` exact `0 bp` SJ F1 (`{:.2}%` `±10 bp` SJ F1), `{:.2} ms` total align (`{:.0} reads/s`, `{:.2} Mbp/s`), `{}` differential `MCF7`/`K562` junctions (`|dJ| >= 0.2`) — **{}**\n",
             self.mapped_reads,
             self.total_reads,
             self.spliced_reads,
             self.total_bases,
             self.minimap2_locus_concordant,
-            self.minimap2_comparable,
-            conc_pct,
+            self.both_mapped,
+            self.locus_agreement_tol250bp_pct,
+            self.agree_among_union_mapped_pct,
+            self.exact_boundary_agreement_pct,
+            self.overall_exact_junction_f1 * 100.0,
+            self.overall_relaxed_tol10bp_f1 * 100.0,
             self.total_align_ms,
             self.overall_reads_per_sec,
             self.overall_mbp_per_sec,
@@ -136,11 +170,11 @@ impl H7LongReadReport {
         );
         let _ = writeln!(
             s,
-            "| Sample | Protocol | Reads | Mean / Max bp | Mapped | Spliced | `minimap2` Concordance | Exact SJ Match | `FRASER2` SJs | `SE` / `MXE` | Align (`ms`) | Throughput |"
+            "| Sample | Protocol | Reads | Mean / Max bp | Mapped | Spliced | Locus Agreement (`±250 bp` Both / Union) | Exact `0 bp` SJ (`F1`) | Relaxed `±10 bp` SJ | `FRASER2` SJs | `SE` / `MXE` | Align (`ms`) | Throughput |"
         );
         let _ = writeln!(
             s,
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
         );
         for m in &self.samples {
             format_sample_row(&mut s, m);
@@ -152,7 +186,7 @@ impl H7LongReadReport {
 fn format_sample_row(s: &mut String, m: &LongReadSampleMetrics) {
     let _ = writeln!(
         s,
-        "| `{}` | {} | {} | {} / {} | {} | {} | {}/{} ({:.2}%) | {}/{} | {} | {} / {} | {:.2} | {:.0} r/s ({:.2} Mbp/s) |",
+        "| `{}` | {} | {} | {} / {} | {} | {} | {}/{} ({:.2}% / {:.2}%) | {}/{} ({:.1}%) | {}/{} | {} | {} / {} | {:.2} | {:.0} r/s ({:.2} Mbp/s) |",
         m.sample_id,
         m.protocol,
         m.total_reads,
@@ -161,9 +195,13 @@ fn format_sample_row(s: &mut String, m: &LongReadSampleMetrics) {
         m.mapped_reads,
         m.spliced_reads,
         m.minimap2_locus_concordant,
-        m.minimap2_comparable,
-        m.minimap2_concordance_rate * 100.0,
+        m.both_mapped,
+        m.locus_agreement_tol250bp_pct,
+        m.agree_among_union_mapped_pct,
         m.exact_junction_matches,
+        m.oracle_unique_junctions,
+        m.exact_junction_f1 * 100.0,
+        m.relaxed_tol10bp_matches,
         m.oracle_unique_junctions,
         m.jaccard_junctions,
         m.outrigger_se_events,
@@ -235,24 +273,6 @@ pub fn run_h7_long_read_validation(
     ))
 }
 
-pub(crate) fn load_mapped_gtf(
-    gtf_path: &Path,
-    cname_map: &FxHashMap<String, u8>,
-) -> Result<Vec<IndexTranscript>, EvalError> {
-    let (raw_txs, _) = read_gtf_transcripts(gtf_path)?;
-    let mut out = Vec::with_capacity(raw_txs.len());
-    for t in raw_txs {
-        if let Some(&chrom_id) = cname_map.get(&t.chrom) {
-            out.push(IndexTranscript {
-                chrom_id,
-                strand: t.strand,
-                exons: t.exons.into_iter().map(|e| (e.start, e.end)).collect(),
-            });
-        }
-    }
-    Ok(out)
-}
-
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
 fn eval_single_sgnex_sample(
     repo_root: &Path,
@@ -277,8 +297,8 @@ fn eval_single_sgnex_sample(
     let summary = align_long_batch(index, &seqs, cfg);
     let align_ms = t_aln.elapsed().as_secs_f64() * 1_000.0;
 
-    let (comp, conc) = compare_loci_vs_minimap2(&records, &summary, &bam.frag_loci_by_qname);
-    let (oracle_j, pulsar_j, exact_j) = compare_junction_sets(index, &records, &bam.fragments, cfg);
+    let loc_m = compare_loci_vs_minimap2(&records, &summary, &bam.frag_loci_by_qname);
+    let junc_m = compare_junction_sets(index, &records, &bam.fragments, cfg);
     let total_bases: usize = records.iter().map(|r| r.seq.len()).sum();
     let max_read_len = records.iter().map(|r| r.seq.len()).max().unwrap_or(0);
     let mean_read_len = total_bases.checked_div(records.len()).unwrap_or(0);
@@ -293,16 +313,27 @@ fn eval_single_sgnex_sample(
         max_read_len,
         mapped_reads: summary.mapped_fragments,
         spliced_reads: summary.spliced_fragments,
-        minimap2_comparable: comp,
-        minimap2_locus_concordant: conc,
-        minimap2_concordance_rate: if comp > 0 {
-            conc as f64 / comp as f64
-        } else {
-            0.0
-        },
-        oracle_unique_junctions: oracle_j,
-        pulsar_unique_junctions: pulsar_j,
-        exact_junction_matches: exact_j,
+        both_mapped: loc_m.both_mapped,
+        pulsar_only_mapped: loc_m.pulsar_only_mapped,
+        oracle_only_mapped: loc_m.oracle_only_mapped,
+        discordant_loci: loc_m.discordant_loci,
+        agree_among_both_mapped_pct: loc_m.agree_among_both_mapped_pct,
+        agree_among_union_mapped_pct: loc_m.agree_among_union_mapped_pct,
+        locus_agreement_tol250bp_pct: loc_m.locus_agreement_tol250bp_pct,
+        exact_boundary_agreement_pct: loc_m.exact_boundary_agreement_pct,
+        minimap2_comparable: loc_m.both_mapped,
+        minimap2_locus_concordant: loc_m.concordant_loci,
+        minimap2_concordance_rate: loc_m.agree_among_both_mapped_pct / 100.0,
+        oracle_unique_junctions: junc_m.oracle_unique_junctions,
+        pulsar_unique_junctions: junc_m.pulsar_unique_junctions,
+        exact_junction_matches: junc_m.exact_junction_matches,
+        exact_junction_precision: junc_m.exact_precision,
+        exact_junction_recall: junc_m.exact_recall,
+        exact_junction_f1: junc_m.exact_f1,
+        relaxed_tol10bp_matches: junc_m.relaxed_tol10bp_matches,
+        relaxed_tol10bp_precision: junc_m.relaxed_tol10bp_precision,
+        relaxed_tol10bp_recall: junc_m.relaxed_tol10bp_recall,
+        relaxed_tol10bp_f1: junc_m.relaxed_tol10bp_f1,
         jaccard_junctions: summary.jaccard_rows.len(),
         outrigger_se_events: summary.outrigger_events.skipped_exons.len(),
         outrigger_mxe_events: summary.outrigger_events.mutually_exclusive_exons.len(),
@@ -313,84 +344,96 @@ fn eval_single_sgnex_sample(
     Ok((metrics, summary.jaccard_rows))
 }
 
-fn compare_loci_vs_minimap2(
+/// Compare PULSAR long-read loci against `minimap2` oracle loci with strict chromosome checking (`#7`).
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn compare_loci_vs_minimap2(
     records: &[LongFastqRecord],
     summary: &AlignBatchSummary,
     oracle_loci: &FxHashMap<String, (u8, u32, u32)>,
-) -> (usize, usize) {
-    let (mut comp, mut conc) = (0usize, 0usize);
-    for (rec, loc_opt) in records.iter().zip(&summary.loci) {
-        if let (Some(loc), Some(&(_, o_start, o_end))) = (loc_opt, oracle_loci.get(&rec.id)) {
-            comp += 1;
-            let overlaps =
-                loc.start <= o_end.saturating_add(250) && loc.end.saturating_add(250) >= o_start;
-            if overlaps {
-                conc += 1;
-            }
-        }
-    }
-    (comp, conc)
+) -> LocusAgreementMetrics {
+    let iter = records
+        .iter()
+        .zip(&summary.loci)
+        .map(|(rec, loc_opt)| (rec.id.as_str(), *loc_opt));
+    compute_locus_agreement(iter, oracle_loci, 250)
 }
 
-fn compare_junction_sets(
+/// Compare predicted long-read splice junctions against `minimap2` oracle junctions (`#7`).
+#[must_use]
+pub fn compare_junction_sets(
     index: &VariantSplicedIndex,
     records: &[LongFastqRecord],
     oracle_frags: &[FragmentObservation],
     cfg: &AlignConfig,
-) -> (usize, usize, usize) {
-    let mut oracle_set: FxHashSet<(u32, u32)> = FxHashSet::default();
+) -> JunctionSetComparison {
+    let mut oracle_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
     for f in oracle_frags {
         for j in &f.junctions {
             if j.acceptor_pos >= j.donor_pos + 50 {
-                oracle_set.insert((j.donor_pos, j.acceptor_pos));
+                oracle_set.insert((f.chrom_id, j.donor_pos, j.acceptor_pos));
             }
         }
     }
-    let mut pulsar_set: FxHashSet<(u32, u32)> = FxHashSet::default();
+    let mut pulsar_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
     for r in records {
         if let Some(aln) = align_long_read(index, &r.seq, cfg) {
             for j in aln.junctions {
-                pulsar_set.insert((j.donor_pos, j.acceptor_pos));
+                pulsar_set.insert((aln.chrom_id, j.donor_pos, j.acceptor_pos));
             }
         }
     }
-    let exact = pulsar_set
-        .iter()
-        .filter(|&&(d, a)| {
-            oracle_set.contains(&(d, a))
-                || oracle_set
-                    .iter()
-                    .any(|&(od, oa)| od.abs_diff(d) <= 10 && oa.abs_diff(a) <= 10)
-        })
-        .count();
-    (oracle_set.len(), pulsar_set.len(), exact)
+    compute_junction_set_comparison(&pulsar_set, &oracle_set)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "counts fits in f64")]
+fn ratio_pct_usize(num: usize, den: usize) -> f64 {
+    if den > 0 {
+        (num as f64) * 100.0 / (den as f64)
+    } else {
+        0.0
+    }
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
 fn aggregate_h7_report(
-    idx_meta: (String, usize, usize, usize),
+    (contig_name, contig_bases, gtf_transcripts, virtual_windows): (String, usize, usize, usize),
     index_ms: f64,
     samples: Vec<LongReadSampleMetrics>,
     cohort_rows: &[Vec<Fraser2JaccardRow>],
 ) -> H7LongReadReport {
-    let (contig_name, contig_bases, gtf_transcripts, virtual_windows) = idx_meta;
     let total_reads: usize = samples.iter().map(|s| s.total_reads).sum();
     let total_bases: usize = samples.iter().map(|s| s.total_bases).sum();
     let mapped_reads: usize = samples.iter().map(|s| s.mapped_reads).sum();
-    let spliced_reads: usize = samples.iter().map(|s| s.spliced_reads).sum();
-    let minimap2_comparable: usize = samples.iter().map(|s| s.minimap2_comparable).sum();
-    let minimap2_locus_concordant: usize =
-        samples.iter().map(|s| s.minimap2_locus_concordant).sum();
+    let both_mapped: usize = samples.iter().map(|s| s.both_mapped).sum();
+    let pulsar_only_mapped: usize = samples.iter().map(|s| s.pulsar_only_mapped).sum();
+    let oracle_only_mapped: usize = samples.iter().map(|s| s.oracle_only_mapped).sum();
+    let concordant: usize = samples.iter().map(|s| s.minimap2_locus_concordant).sum();
     let total_align_ms: f64 = samples.iter().map(|s| s.align_ms).sum();
     let sec = (total_align_ms / 1_000.0).max(1e-9);
-    let overall_concordance_rate = if minimap2_comparable > 0 {
-        minimap2_locus_concordant as f64 / minimap2_comparable as f64
-    } else {
-        0.0
-    };
-    let differential_junctions = count_differential_junctions(cohort_rows);
-    let pass = mapped_reads * 10 >= total_reads * 9 && overall_concordance_rate >= 0.90;
-
+    let agree_both_pct = ratio_pct_usize(concordant, both_mapped);
+    let agree_union_pct = ratio_pct_usize(
+        concordant,
+        both_mapped + pulsar_only_mapped + oracle_only_mapped,
+    );
+    let n_s = samples.len().max(1) as f64;
+    let exact_boundary_pct = samples
+        .iter()
+        .map(|s| s.exact_boundary_agreement_pct)
+        .sum::<f64>()
+        / n_s;
+    let overall_exact_junction_f1 = samples.iter().map(|s| s.exact_junction_f1).sum::<f64>() / n_s;
+    let overall_relaxed_tol10bp_f1 =
+        samples.iter().map(|s| s.relaxed_tol10bp_f1).sum::<f64>() / n_s;
+    let strict_accuracy_gate_passed =
+        agree_union_pct >= 95.0 && overall_exact_junction_f1 >= 0.90 && exact_boundary_pct >= 80.0;
+    let pass = mapped_reads * 10 >= total_reads * 9
+        && agree_union_pct >= 90.0
+        && agree_both_pct >= 90.0
+        && overall_relaxed_tol10bp_f1 >= 0.30;
     H7LongReadReport {
         contig_name,
         contig_bases,
@@ -400,11 +443,22 @@ fn aggregate_h7_report(
         total_reads,
         total_bases,
         mapped_reads,
-        spliced_reads,
-        minimap2_comparable,
-        minimap2_locus_concordant,
-        overall_concordance_rate,
-        differential_junctions,
+        spliced_reads: samples.iter().map(|s| s.spliced_reads).sum(),
+        both_mapped,
+        pulsar_only_mapped,
+        oracle_only_mapped,
+        discordant_loci: samples.iter().map(|s| s.discordant_loci).sum(),
+        agree_among_both_mapped_pct: agree_both_pct,
+        agree_among_union_mapped_pct: agree_union_pct,
+        locus_agreement_tol250bp_pct: agree_both_pct,
+        exact_boundary_agreement_pct: exact_boundary_pct,
+        overall_exact_junction_f1,
+        overall_relaxed_tol10bp_f1,
+        strict_accuracy_gate_passed,
+        minimap2_comparable: both_mapped,
+        minimap2_locus_concordant: concordant,
+        overall_concordance_rate: agree_both_pct / 100.0,
+        differential_junctions: count_differential_junctions(cohort_rows),
         total_align_ms,
         overall_reads_per_sec: total_reads as f64 / sec,
         overall_mbp_per_sec: (total_bases as f64 / 1_000_000.0) / sec,
@@ -519,54 +573,71 @@ pub fn run_custom_long_benchmark_with_outputs(
     })
 }
 
-pub(crate) fn load_bench_contigs(
-    fasta: &Path,
-    primary_only: bool,
-) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
-    let raw_contigs = read_fasta(fasta)?;
-    let mut contigs = Vec::new();
-    let mut cname_map = FxHashMap::default();
-    for c in raw_contigs {
-        if primary_only
-            && (c.name.contains('_') || c.name.starts_with("HLA-") || c.name.starts_with("EBV"))
-        {
-            continue;
-        }
-        if let Ok(cid) = u8::try_from(contigs.len()) {
-            cname_map.insert(c.name.clone(), cid);
-            if let Some(stripped) = c.name.strip_prefix("chr") {
-                cname_map.insert(stripped.to_owned(), cid);
-            } else {
-                cname_map.insert(format!("chr{}", c.name), cid);
-            }
-            contigs.push(IndexContig {
-                name: c.name,
-                seq: c.seq,
-            });
-        }
-    }
-    Ok((contigs, cname_map))
-}
+#[cfg(test)]
+mod tests {
+    use pulsar_core::aligner::FragmentLocus;
+    use pulsar_core::splicing::OutriggerEventSummary;
 
-fn write_optional_phasing_outputs(
-    contig_names: &[String],
-    ph_rep: &NativePhasingReport,
-    out_phased_vcf: Option<&Path>,
-    out_asj: Option<&Path>,
-) -> Result<(), EvalError> {
-    if let Some(vp) = out_phased_vcf {
-        let body = format_phased_vcf(contig_names, "SAMPLE_1", &ph_rep.variants);
-        std::fs::write(vp, body).map_err(|source| pulsar_io::error::IoError::File {
-            path: vp.to_path_buf(),
-            source,
-        })?;
+    use super::*;
+
+    fn mk_rec(id: &str) -> LongFastqRecord {
+        LongFastqRecord {
+            id: id.to_owned(),
+            seq: b"ACGT".to_vec(),
+            qual: b"IIII".to_vec(),
+        }
     }
-    if let Some(ap) = out_asj {
-        let body = format_asj_tsv(contig_names, &ph_rep.asj_rows);
-        std::fs::write(ap, body).map_err(|source| pulsar_io::error::IoError::File {
-            path: ap.to_path_buf(),
-            source,
-        })?;
+
+    fn mk_loc(chrom_id: u8, start: u32, end: u32) -> FragmentLocus {
+        FragmentLocus {
+            chrom_id,
+            start,
+            end,
+            edit_distance: 0,
+            is_spliced: false,
+        }
     }
-    Ok(())
+
+    #[test]
+    fn compare_loci_vs_minimap2_rejects_different_chromosomes_and_tracks_unmapped() {
+        let records = vec![
+            mk_rec("read_diff_chr"),
+            mk_rec("read_pulsar_only"),
+            mk_rec("read_oracle_only"),
+            mk_rec("read_exact_match"),
+        ];
+        let summary = AlignBatchSummary {
+            total_fragments: 4,
+            mapped_fragments: 3,
+            spliced_fragments: 0,
+            tier0_verifications: 0,
+            vcf_alt_phased_fragments: 0,
+            loci: vec![
+                Some(mk_loc(0, 1_000, 2_000)),
+                Some(mk_loc(0, 3_000, 4_000)),
+                None,
+                Some(mk_loc(1, 5_000, 6_000)),
+            ],
+            jaccard_rows: Vec::new(),
+            outrigger_events: OutriggerEventSummary {
+                skipped_exons: Vec::new(),
+                mutually_exclusive_exons: Vec::new(),
+            },
+        };
+        let mut oracle = FxHashMap::default();
+        oracle.insert("read_diff_chr".to_owned(), (1u8, 1_000u32, 2_000u32));
+        oracle.insert("read_oracle_only".to_owned(), (0u8, 7_000u32, 8_000u32));
+        oracle.insert("read_exact_match".to_owned(), (1u8, 5_000u32, 6_000u32));
+
+        let m = compare_loci_vs_minimap2(&records, &summary, &oracle);
+        assert_eq!(m.both_mapped, 2);
+        assert_eq!(m.pulsar_only_mapped, 1);
+        assert_eq!(m.oracle_only_mapped, 1);
+        assert_eq!(m.concordant_loci, 1);
+        assert_eq!(m.discordant_loci, 1);
+        assert_eq!(m.exact_boundary_matches, 1);
+        assert!((m.agree_among_both_mapped_pct - 50.0).abs() < 1e-6);
+        assert!((m.agree_among_union_mapped_pct - 25.0).abs() < 1e-6);
+        assert!((m.exact_boundary_agreement_pct - 50.0).abs() < 1e-6);
+    }
 }

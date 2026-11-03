@@ -1,14 +1,13 @@
-//! `H9` — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `252K+` transcripts) & 465-Sample
-//! Open RNA-seq Cohort Benchmark (`NIST GIAB HG002` + `SG-NEx` 6-Cell-Line ONT + `Geuvadis` 464-Sample PE).
+//! `H9` — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` transcripts)
+//! Open RNA-seq Cohort Benchmark (`NIST GIAB HG002/HG004/HG005` + `SG-NEx` ONT + `Geuvadis`/`MAGE` PE).
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
     AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing, align_paired_batch,
 };
-use pulsar_core::phasing::PhasingConfig;
+use pulsar_core::phasing::{NativePhasingReport, PhasingConfig};
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
 use pulsar_io::fastq::{read_fastq_pairs_2bit, read_long_fastq};
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
@@ -16,10 +15,10 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-pub use crate::h9_giab::GiabHg002TruthMetrics;
+pub use crate::h9_giab::{GiabHg002TruthMetrics, INTRON_JACCARD_SCREEN_LABEL};
 use crate::h9_giab::{
-    build_mapped_bin_mask, call_cohort_outliers_from_rows, evaluate_against_giab_truth,
-    load_giab_truth_subset,
+    build_callable_rna_bed, evaluate_against_giab_truth, format_callable_bed, parse_bed_intervals,
+    recompute_cohort_beta_binomial, run_happy_vcfeval, run_whatshap_compare,
 };
 use crate::long_read::{load_bench_contigs, load_mapped_gtf};
 use crate::real_data::EvalError;
@@ -51,7 +50,7 @@ fn is_valid_fastq_gz(path: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && m.len() > MIN_FASTQ_GZ_BYTES)
 }
 
-/// Dynamically discover `HG002` + all valid `Geuvadis` paired-end `FASTQ.gz` samples in `h9_dir`.
+/// Dynamically discover `HG002` + all valid `Geuvadis` / `MAGE` paired-end `FASTQ.gz` samples in `h9_dir`.
 #[must_use]
 pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBuf)> {
     let mut out = Vec::new();
@@ -119,7 +118,7 @@ pub struct SgNexWholeGenomeSample {
     pub mbp_per_sec: f64,
 }
 
-/// Paired-end `Geuvadis` / `HG002` single-sample whole-genome alignment metrics (`H9C`).
+/// Paired-end `Geuvadis` / `MAGE` / `HG002` single-sample whole-genome alignment metrics (`H9C`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeWholeGenomeSample {
     pub sample_id: String,
@@ -133,7 +132,7 @@ pub struct PeWholeGenomeSample {
     pub fragments_per_sec: f64,
 }
 
-/// Complete `H9` Whole-Human-Genome & 20-Sample Open RNA-seq Cohort Benchmark report.
+/// Complete `H9` Whole-Human-Genome & Open RNA-seq Cohort Benchmark report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct H9LargeCohortReport {
     pub contigs_indexed: usize,
@@ -186,7 +185,7 @@ pub fn read_peak_rss_mib() -> f64 {
     0.0
 }
 
-/// Execute the `H9` Whole-Genome (`GRCh38` + `GENCODE v46`) 20-Sample Open RNA-seq Cohort Benchmark.
+/// Execute the `H9` Whole-Genome (`GRCh38` + `GENCODE v46`) Open RNA-seq Cohort Benchmark.
 ///
 /// # Errors
 /// Returns [`EvalError`] if required reference or sample FASTQ files cannot be read.
@@ -217,7 +216,7 @@ pub fn run_h9_large_cohort_validation(
     };
     let hg002_truth = run_h9a_hg002_giab(
         repo_root,
-        &h9_dir,
+        (&h9_dir, &fa_path),
         &index,
         (&contig_names, &cname_map),
         max_long,
@@ -266,62 +265,99 @@ fn resolve_h9_ref_paths(
     Err(EvalError::MissingData(full_fa.display().to_string()))
 }
 
-fn run_h9a_hg002_giab(
-    repo_root: &Path,
+fn load_hg002_ont_reads(
     h9_dir: &Path,
-    index: &VariantSplicedIndex,
-    (contig_names, cname_map): (&[String], &FxHashMap<String, u8>),
     max_long: Option<usize>,
-) -> Result<GiabHg002TruthMetrics, EvalError> {
+) -> Result<(usize, Vec<Vec<u8>>), EvalError> {
     let mut seqs: Vec<Vec<u8>> = Vec::new();
     let mut reps = 0usize;
     for f in HG002_ONT_FILES {
         let p = h9_dir.join(f);
-        if !p.exists() {
-            continue;
-        }
-        reps += 1;
-        for r in read_long_fastq(&p, max_long)? {
-            seqs.push(r.seq);
+        if p.exists() {
+            reps += 1;
+            for r in read_long_fastq(&p, max_long)? {
+                seqs.push(r.seq);
+            }
         }
     }
-    let total_bases: usize = seqs.iter().map(Vec::len).sum();
-    let pcfg = PhasingConfig {
-        min_depth: if max_long.is_some() { 2 } else { 4 },
-        min_alt_count: if max_long.is_some() { 1 } else { 2 },
-        ..PhasingConfig::default()
-    };
-    let t0 = Instant::now();
-    let (summary, ph) = align_long_batch_with_phasing(index, &seqs, &AlignConfig::default(), &pcfg);
-    let align_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    Ok((reps, seqs))
+}
 
-    let raw_dir = repo_root.join("results/raw");
-    let _ = std::fs::create_dir_all(&raw_dir);
+fn write_hg002_artifacts(
+    raw_dir: &Path,
+    contig_names: &[String],
+    ph: &NativePhasingReport,
+    callable_dp4: &[(u8, u32, u32)],
+) -> (PathBuf, PathBuf) {
+    let _ = std::fs::create_dir_all(raw_dir);
+    let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
     let _ = std::fs::write(
-        raw_dir.join("HG002_pulsar_phased.vcf"),
+        &query_vcf,
         format_phased_vcf(contig_names, "HG002_NA24385", &ph.variants),
     );
     let _ = std::fs::write(
         raw_dir.join("HG002_pulsar_asj.tsv"),
         format_asj_tsv(contig_names, &ph.asj_rows),
     );
+    let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
+    let _ = std::fs::write(
+        &callable_bed,
+        format_callable_bed(callable_dp4, contig_names),
+    );
+    (query_vcf, callable_bed)
+}
 
-    let vcf_phased = h9_dir.join("HG002_GRCh38_v4.2.1_phased.vcf.gz");
-    let vcf_fallback = h9_dir.join("HG002_GRCh38_v4.2.1.vcf.gz");
-    let vcf_path = if vcf_phased.exists() {
-        vcf_phased
+fn run_h9a_hg002_giab(
+    repo_root: &Path,
+    (h9_dir, fa_path): (&Path, &Path),
+    index: &VariantSplicedIndex,
+    (contig_names, cname_map): (&[String], &FxHashMap<String, u8>),
+    max_long: Option<usize>,
+) -> Result<GiabHg002TruthMetrics, EvalError> {
+    let (reps, seqs) = load_hg002_ont_reads(h9_dir, max_long)?;
+    let total_bases: usize = seqs.iter().map(Vec::len).sum();
+    let t0 = Instant::now();
+    let (summary, ph) = align_long_batch_with_phasing(
+        index,
+        &seqs,
+        &AlignConfig::default(),
+        &PhasingConfig::default(),
+    );
+    let align_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let rna_spans: Vec<_> = summary
+        .loci
+        .iter()
+        .flatten()
+        .map(|loc| (loc.chrom_id, loc.start, loc.end))
+        .collect();
+    let giab_hc = std::fs::read_to_string(h9_dir.join("HG002_GRCh38_v4.2.1_highconf.bed"))
+        .map_or_else(
+            |_| rna_spans.clone(),
+            |t| parse_bed_intervals(&t, cname_map),
+        );
+    let callable = build_callable_rna_bed(&giab_hc, &rna_spans);
+    let raw_dir = repo_root.join("results/raw");
+    let (query_vcf, callable_bed) =
+        write_hg002_artifacts(&raw_dir, contig_names, &ph, &callable.dp4_intervals);
+    let p_vcf = h9_dir.join("HG002_GRCh38_v4.2.1_phased.vcf.gz");
+    let truth_vcf = if p_vcf.exists() {
+        p_vcf
     } else {
-        vcf_fallback
+        h9_dir.join("HG002_GRCh38_v4.2.1.vcf.gz")
     };
-    let truth = if vcf_path.exists() && max_long.is_none() {
-        let bins = build_mapped_bin_mask(&summary.loci);
-        load_giab_truth_subset(&vcf_path, cname_map, &bins)?
-    } else {
-        crate::h9_giab::GiabTruthSubset::default()
-    };
+    let happy_res = run_happy_vcfeval(
+        &truth_vcf,
+        &query_vcf,
+        &callable_bed,
+        fa_path,
+        &raw_dir.join("HG002_happy"),
+    )?;
+    let whatshap_res =
+        run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
     Ok(evaluate_against_giab_truth(
         &ph,
-        &truth,
+        (happy_res.as_ref(), whatshap_res.as_ref()),
+        (callable.dp4_bases, callable.dp10_bases),
         (reps, seqs.len(), total_bases),
         (
             summary.mapped_fragments,
@@ -338,11 +374,7 @@ fn run_h9b_sgnex_cohort(
     max_long: Option<usize>,
 ) -> Result<Vec<SgNexWholeGenomeSample>, EvalError> {
     let mut out = Vec::with_capacity(SGNEX_CELL_LINES.len());
-    let pcfg = PhasingConfig {
-        min_depth: if max_long.is_some() { 2 } else { 4 },
-        min_alt_count: if max_long.is_some() { 1 } else { 2 },
-        ..PhasingConfig::default()
-    };
+    let pcfg = PhasingConfig::default();
     for (cell, proto, fname) in SGNEX_CELL_LINES {
         let p = h9_dir.join(fname);
         if !p.exists() {
@@ -428,13 +460,25 @@ fn run_h9c_pe_cohort(
         }
     }
     let fcfg = Fraser2OutlierConfig {
-        min_coverage: if max_pe.is_some() { 4 } else { 15 },
+        min_coverage: 15,
         min_delta_jaccard: 0.15,
         max_fdr: 0.05,
         ..Fraser2OutlierConfig::default()
     };
-    let (uniq_j, outliers) = call_cohort_outliers_from_rows(&cohort_rows, &fcfg);
+    let (uniq_j, outliers) = recompute_cohort_beta_binomial(&cohort_rows, &fcfg);
     Ok((samples, uniq_j, outliers.len()))
+}
+
+/// Evaluate the pre-registered `H9` accuracy and mapping pass gate (`#11`, `#32`).
+#[must_use]
+pub const fn evaluate_h9_gate(
+    hg002_truth: &GiabHg002TruthMetrics,
+    (sgnex_mapped_reads, sgnex_total_reads): (usize, usize),
+    (pe_mapped_fragments, pe_total_fragments): (usize, usize),
+) -> bool {
+    let sgnex_ok = sgnex_total_reads > 0 && sgnex_mapped_reads * 10 >= sgnex_total_reads * 9;
+    let pe_ok = pe_total_fragments > 0 && pe_mapped_fragments * 10 >= pe_total_fragments * 9;
+    hg002_truth.external_oracle_verified && hg002_truth.gate_passed && sgnex_ok && pe_ok
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
@@ -468,7 +512,12 @@ fn assemble_h9_report(
     let pe_spliced_fragments: usize = pe_samples.iter().map(|s| s.spliced_fragments).sum();
     let pe_sec = (pe_samples.iter().map(|s| s.align_ms).sum::<f64>() / 1_000.0).max(1e-9);
     let total_samples = hg002_truth.ont_replicates + sgnex_samples.len() + pe_samples.len();
-    let pass = !index.chroms.is_empty() && (sgnex_mapped_reads > 0 || pe_mapped_fragments > 0);
+    let pass = !index.chroms.is_empty()
+        && evaluate_h9_gate(
+            &hg002_truth,
+            (sgnex_mapped_reads, sgnex_total_reads),
+            (pe_mapped_fragments, pe_total_fragments),
+        );
 
     H9LargeCohortReport {
         contigs_indexed: index.chroms.len(),
@@ -502,171 +551,23 @@ fn assemble_h9_report(
     }
 }
 
-impl H9LargeCohortReport {
-    /// Render a Markdown summary table for `results/H9_large_scale_cohorts.md`.
-    #[must_use]
-    pub fn markdown_summary(&self) -> String {
-        let mut s = String::with_capacity(4_096);
-        self.write_header_and_h9a(&mut s);
-        self.write_h9b_table(&mut s);
-        self.write_h9c_table(&mut s);
-        s
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[rustfmt::skip]
-    fn write_header_and_h9a(&self, s: &mut String) {
-        let g = &self.hg002_truth;
-        let (sp, sr, sf) = (g.snp_precision * 100.0, g.snp_recall * 100.0, g.snp_f1 * 100.0);
-        let (ip, ser) = (g.indel_precision * 100.0, g.switch_error_rate * 100.0);
-        let _ = writeln!(
-            s,
-            "## 1. Whole-Genome `GRCh38` (`24` Primary Chromosomes) + `GENCODE v46` Index\n\n\
-             - **Reference:** `{}` chromosomes (`{}` bp), `{}` GTF transcripts, `{}` virtual splice windows\n\
-             - **Hash Table:** `{}` syncmer seeds (`{}` primary 64B buckets, `{}` overflow buckets)\n\
-             - **Build Speed & Memory:** `{:.2} ms` (`{:.2} Mbp/s`), Peak RSS `{:.1} MiB`\n\n\
-             ## 2. `H9A` — NIST GIAB `HG002` (`NA24385`) v4.2.1 Phased Truth Benchmark (`{}` ONT dRNA Replicates)\n\n\
-             | Metric | Value |\n|---|---:|\n\
-             | ONT `directRNA` Reads (Mapped / Spliced) | `{}` (`{}` / `{}`) |\n\
-             | Throughput (`Align + Refine + Phase`) | `{:.0} reads/s` (`{:.2} Mbp/s`, `{:.2} ms`) |\n\
-             | GIAB `HG002` Truth-Matched / High-Conf Called SNPs | `{} / {}` |\n\
-             | Germline SNP Precision / Recall / `F1` | `{sp:.2}%` / `{sr:.2}%` / `{sf:.2}%` |\n\
-             | Phased Indels (`TP / Called`, Precision) | `{} / {}` (`{ip:.2}%`) |\n\
-             | `ADAR` `A-to-I` / `APOBEC` `C-to-U` Filtered | `{}` / `{}` |\n\
-             | Multi-SNP Phase Sets (`PS`) / Phased Reads | `{}` / `{}` |\n\
-             | GIAB StrandSeq+Trio Switch Errors (`SER`) | `{} / {}` (`{ser:.2}%`) |\n\
-             | `ESPRESSO_C` Snapped / `1.1-Pass` Rescued / `ASJ` | `{}` / `{}` / `{}` |\n",
-            self.contigs_indexed, self.total_genome_bases, self.gtf_transcripts, self.virtual_windows,
-            self.total_seeds, self.primary_buckets, self.overflow_buckets,
-            self.index_build_ms, self.index_mbp_per_sec, self.peak_rss_mib, g.ont_replicates,
-            g.ont_total_reads, g.ont_mapped_reads, g.ont_spliced_reads,
-            g.ont_reads_per_sec, g.ont_mbp_per_sec, g.ont_align_phase_ms,
-            g.true_positive_snps, g.called_germline_snps, g.true_positive_indels, g.called_indels,
-            g.rna_edit_atoi_filtered, g.rna_edit_ctou_filtered, g.phase_sets, g.phased_reads,
-            g.switch_errors, g.phased_adjacent_pairs, g.snapped_junctions, g.rescued_softclips, g.asj_loci
+    #[test]
+    fn h9_gate_rejects_unverified_or_low_accuracy_runs() {
+        let mut giab = GiabHg002TruthMetrics::default();
+        assert!(
+            !evaluate_h9_gate(&giab, (950, 1_000), (950, 1_000)),
+            "must fail when external hap.py / whatshap oracle is unverified"
         );
-    }
-
-    #[rustfmt::skip]
-    fn write_h9b_table(&self, s: &mut String) {
-        let _ = writeln!(
-            s,
-            "## 3. `H9B` — `SG-NEx` & `1000G` Whole-Genome Long-Read Cohort (`{}` Reads, `{:.0} reads/s`, `{:.2} Mbp/s`)\n\n\
-             | Sample | Protocol | Reads (Mapped / Spliced) | Het SNPs (Indels) | `A-to-I` | `PS` (Phased Reads) | Snapped / `1.1-Pass` | `ASJ` (`Cis`) | Time (`ms`) | Throughput |\n\
-             |---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-            self.sgnex_total_reads, self.sgnex_overall_reads_per_sec, self.sgnex_overall_mbp_per_sec
+        giab.external_oracle_verified = true;
+        giab.gate_passed = true;
+        assert!(
+            !evaluate_h9_gate(&giab, (1, 1_000), (1, 1_000)),
+            "must fail when only 1 read maps"
         );
-        for c in &self.sgnex_samples {
-            let _ = writeln!(
-                s,
-                "| `{}` | {} | {} ({} / {}) | {} ({}) | {} | {} ({}) | {} / {} | {} ({}) | {:.1} | {:.0} r/s ({:.2} Mbp/s) |",
-                c.cell_line, c.protocol, c.total_reads, c.mapped_reads, c.spliced_reads,
-                c.germline_het_snps, c.phased_indels, c.rna_edit_atoi, c.phase_sets, c.phased_reads,
-                c.snapped_junctions, c.rescued_softclips, c.asj_junctions, c.cis_asj_count,
-                c.align_phase_ms, c.reads_per_sec, c.mbp_per_sec
-            );
-        }
-        let _ = writeln!(s);
-    }
-
-    fn write_h9c_table(&self, s: &mut String) {
-        let geuv_cnt = self
-            .pe_samples
-            .iter()
-            .filter(|p| p.sample_id.starts_with("GEUV_"))
-            .count();
-        let _ = writeln!(
-            s,
-            "## 4. `H9C` — `Geuvadis` {geuv_cnt}-Sample `1000 Genomes` + `HG002` Illumina PE Cohort (`N = {}`, `{}` PE Frags, `{:.0} frags/s`)\n\n\
-             - **Multi-Sample `FRASER 2.0` Beta-Binomial Cohort Outliers (`padj_fdr <= 0.05`, `|dJ| >= 0.15`):** `{}` significant aberrant splicing outliers across `{}` unique splice junctions\n\n\
-             ### Population-Stratified Cohort Summary\n\n\
-             | Cohort Stratum | Samples (`N`) | PE Fragments | Mapped | Spliced | Mean `FRASER 2.0` SJs | Mean `Outrigger` `SE` / `MXE` | Total Align (`ms`) | Throughput (`frags/s`) |\n\
-             |---|---:|---:|---:|---:|---:|---:|---:|---:|",
-            self.pe_samples.len(),
-            self.pe_total_fragments,
-            self.pe_overall_fragments_per_sec,
-            self.fraser2_significant_outliers,
-            self.fraser2_unique_cohort_junctions
-        );
-        self.write_pe_stratum_row(s, "`HG002` (GIAB Reference)", |p| {
-            p.sample_id.starts_with("HG002")
-        });
-        self.write_pe_stratum_row(s, "`MAGE` 2024 NovaSeq `2x150bp` (100% Full-Depth)", |p| {
-            p.sample_id.starts_with("MAGE_FULL-")
-        });
-        self.write_pe_stratum_row(s, "`MAGE` 2024 NovaSeq `2x150bp` (26 Global Pops)", |p| {
-            p.sample_id.starts_with("MAGE_") && !p.sample_id.starts_with("MAGE_FULL-")
-        });
-        self.write_pe_stratum_row(s, "`Geuvadis` European/African `HG00*`", |p| {
-            p.sample_id.starts_with("GEUV_HG")
-        });
-        self.write_pe_stratum_row(s, "`Geuvadis` European/Yoruba `NA*`", |p| {
-            p.sample_id.starts_with("GEUV_NA")
-        });
-        self.write_pe_stratum_row(s, "**All PE Cohort Total**", |_| true);
-
-        let _ = writeln!(
-            s,
-            "\n### Per-Sample Paired-End Table\n\n\
-             | Sample ID | PE Fragments | Mapped | Spliced | `FRASER 2.0` SJs | `Outrigger` `SE` / `MXE` | Align (`ms`) | Throughput (`frags/s`) |\n\
-             |---|---:|---:|---:|---:|---:|---:|---:|"
-        );
-        let n_pe = self.pe_samples.len();
-        if n_pe <= 25 {
-            for p in &self.pe_samples {
-                Self::write_pe_sample_row(s, p);
-            }
-        } else {
-            for p in self.pe_samples[..15]
-                .iter()
-                .chain(&self.pe_samples[n_pe - 5..])
-            {
-                Self::write_pe_sample_row(s, p);
-            }
-            let _ = writeln!(
-                s,
-                "\n_Showing 20 representative samples out of {n_pe}; all {n_pe} per-sample records are stored in `results/raw/H9_large_scale_cohorts.json`._"
-            );
-        }
-    }
-
-    #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
-    fn write_pe_stratum_row<F>(&self, s: &mut String, label: &str, pred: F)
-    where
-        F: Fn(&PeWholeGenomeSample) -> bool,
-    {
-        let group: Vec<&PeWholeGenomeSample> = self.pe_samples.iter().filter(|p| pred(p)).collect();
-        if group.is_empty() {
-            return;
-        }
-        let n_f = group.len() as f64;
-        let frags: usize = group.iter().map(|p| p.total_fragments).sum();
-        let mapped: usize = group.iter().map(|p| p.mapped_fragments).sum();
-        let spliced: usize = group.iter().map(|p| p.spliced_fragments).sum();
-        let avg_junctions = group.iter().map(|p| p.jaccard_junctions).sum::<usize>() as f64 / n_f;
-        let avg_skipped = group.iter().map(|p| p.outrigger_se).sum::<usize>() as f64 / n_f;
-        let avg_mxe = group.iter().map(|p| p.outrigger_mxe).sum::<usize>() as f64 / n_f;
-        let total_ms: f64 = group.iter().map(|p| p.align_ms).sum();
-        let fps = frags as f64 / (total_ms / 1_000.0).max(1e-9);
-        let _ = writeln!(
-            s,
-            "| {label} | {} | {frags} | {mapped} | {spliced} | {avg_junctions:.1} | {avg_skipped:.1} / {avg_mxe:.1} | {total_ms:.1} | {fps:.0} |",
-            group.len()
-        );
-    }
-
-    fn write_pe_sample_row(s: &mut String, p: &PeWholeGenomeSample) {
-        let _ = writeln!(
-            s,
-            "| `{}` | {} | {} | {} | {} | {} / {} | {:.1} | {:.0} |",
-            p.sample_id,
-            p.total_fragments,
-            p.mapped_fragments,
-            p.spliced_fragments,
-            p.jaccard_junctions,
-            p.outrigger_se,
-            p.outrigger_mxe,
-            p.align_ms,
-            p.fragments_per_sec
-        );
+        assert!(evaluate_h9_gate(&giab, (920, 1_000), (950, 1_000)));
     }
 }
