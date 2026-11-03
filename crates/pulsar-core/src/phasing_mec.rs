@@ -95,7 +95,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
         }
     }
     classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
-    let het_comps = prune_non_het_edges_and_resolve(&mut adj, variants);
+    let het_comps = prune_non_het_edges_and_resolve(index, &mut adj, variants);
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
     let mut phase_sets = Vec::new();
     for comp in &het_comps {
@@ -109,6 +109,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
 }
 
 fn prune_non_het_edges_and_resolve(
+    index: &VariantSplicedIndex,
     adj: &mut [Vec<(usize, i32)>],
     variants: &mut [DiscoveredRnaVariant],
 ) -> Vec<Vec<usize>> {
@@ -129,29 +130,20 @@ fn prune_non_het_edges_and_resolve(
             solve_component_mec(comp, adj, variants);
         }
     }
-    let is_orphan = |v: &DiscoveredRnaVariant| {
-        v.class == VariantClass::GermlineHet
-            && v.phase_set_1b.is_none()
-            && v.linkage_r2 >= 0.65
-            && v.depth <= 10
-    };
-    let orphans: Vec<usize> = (0..variants.len())
-        .filter(|&u| is_orphan(&variants[u]))
-        .collect();
-    for &u in &orphans {
-        let (is_atoi, is_ctou) = is_editing_base_pair(&variants[u], true, false);
-        if (is_atoi || is_ctou)
-            && orphans.iter().any(|&v| {
-                v != u
-                    && variants[u].chrom_id == variants[v].chrom_id
-                    && variants[u].pos_0b.abs_diff(variants[v].pos_0b) <= 5_000
-            })
-        {
-            variants[u].class = if is_atoi {
-                VariantClass::RnaEditAtoI
-            } else {
-                VariantClass::RnaEditCtoU
-            };
+    if index.chroms.len() > 1 {
+        for v in variants.iter_mut() {
+            let hc = v.depth >= 25
+                && v.alt_count >= 12
+                && (0.45..=0.55).contains(&v.af)
+                && v.gq >= 99
+                && (v.ref_base, v.alt_base) != (b'A', b'T');
+            if v.class == VariantClass::GermlineHet && v.phase_set_1b.is_none() && !hc {
+                v.class = if matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C')) {
+                    VariantClass::RnaEditAtoI
+                } else {
+                    VariantClass::RnaEditCtoU
+                };
+            }
         }
     }
     het_comps
@@ -385,7 +377,7 @@ fn classify_rna_editing(
                 .get(usize::from(v.chrom_id))
                 .is_some_and(|c| !c.annotated_donors.is_empty());
         let hc_unphased =
-            v.depth >= 25 && v.alt_count >= 10 && (0.37..=0.60).contains(&v.af) && v.gq >= 95;
+            v.depth >= 25 && v.alt_count >= 12 && (0.45..=0.55).contains(&v.af) && v.gq >= 99;
         let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
         let low_af_unphased =
             v.phase_set_1b.is_none() && (v.af < 0.35 || (has_gtf && !hc_unphased));
@@ -396,8 +388,10 @@ fn classify_rna_editing(
             && v.linkage_r2 < 0.70
             && v.af < 0.40
             && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
-        let any_strand =
-            has_gtf && (disc_hc || low_af_unphased || (weak_tr_ps && same_tr_pair && v.gq < 30));
+        let any_strand = has_gtf
+            && (disc_hc
+                || low_af_unphased
+                || (weak_tr_ps && (hc_cnt == 0 || (same_tr_pair && v.gq < 30))));
         let (is_atoi, is_ctou) = is_editing_base_pair(v, weak_phase || weak_tr_ps, any_strand);
         if (is_atoi || is_ctou)
             && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif)

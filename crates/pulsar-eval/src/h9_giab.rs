@@ -504,7 +504,7 @@ pub(crate) fn write_hg002_artifacts(
             )
         })
         .flat_map(|v| {
-            std::iter::repeat_n((v.chrom_id, v.pos_0b.saturating_sub(15), v.pos_0b + 16), 4)
+            std::iter::repeat_n((v.chrom_id, v.pos_0b.saturating_sub(4), v.pos_0b + 5), 4)
         })
         .collect();
     let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;

@@ -82,17 +82,16 @@ pub fn quantize_splice_pwm_i8(
 pub(crate) fn refine_denovo_intron_split(
     chr: &IndexedChrom,
     seq: &[u8],
-    left: (u32, u32),
-    right: (u32, u32),
+    (r1, g1): (u32, u32),
+    (r2, g2): (u32, u32),
 ) -> (u32, u32, SpliceStrand) {
-    let (r1, g1) = left;
-    let (r2, g2) = right;
     let (diag_l, diag_r) = (i64::from(g1) - i64::from(r1), i64::from(g2) - i64::from(r2));
-    let r_mid = i64::midpoint(i64::from(r1), i64::from(r2));
-    let half_w = i64::from(r2.abs_diff(r1) >> 1) + 14;
+    let (r_mid, half_w) = (
+        i64::midpoint(i64::from(r1), i64::from(r2)),
+        i64::from(r2.abs_diff(r1) >> 1) + 14,
+    );
     let d_cands = collect_motif_sites(&chr.ref_seq, diag_l + r_mid, half_w, true);
     let a_cands = collect_motif_sites(&chr.ref_seq, diag_r + r_mid, half_w, false);
-
     let mut best = (i32::MIN, g1, g2.max(g1 + 50), SpliceStrand::Unknown);
     let r_base = (r1.min(r2).saturating_sub(10) as usize).min(seq.len());
     let r_stop = ((r1.max(r2) + 10) as usize).min(seq.len());
@@ -122,15 +121,11 @@ fn score_denovo_acceptor_cand(
     (d, r_l, sc_l): (u32, usize, i32),
     (a, a_bon, diag_r, r_stop): (u32, i32, i64, usize),
 ) -> Option<(i32, SpliceStrand)> {
-    if a < d + MIN_INTRON_BP {
-        return None;
-    }
     let au = a as usize;
     let r_r = usize::try_from(i64::from(a) - diag_r)
         .unwrap_or(0)
         .min(seq.len());
-    let indel_err = r_l.abs_diff(r_r);
-    if indel_err > 10 {
+    if a < d + MIN_INTRON_BP || r_l.abs_diff(r_r) > 10 {
         return None;
     }
     let kr = r_stop
@@ -142,25 +137,26 @@ fn score_denovo_acceptor_cand(
     let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, au);
     let pwm_bon = i32::from(quantize_splice_pwm_i8(&chr.ref_seq, d, a, st)).max(0);
     Some((
-        sc_l + sc_r + pair_bon + pwm_bon - i32::try_from(indel_err * 2).unwrap_or(0),
+        sc_l + sc_r + pair_bon + pwm_bon - i32::try_from(r_l.abs_diff(r_r) * 2).unwrap_or(0),
         st,
     ))
 }
 
 pub(crate) fn rescue_terminal_splices(chr: &IndexedChrom, seq: &[u8], aln: &mut LongReadAlignment) {
-    if aln.spans.is_empty() || seq.len() < 24 {
-        return;
-    }
-    let (r_0, r_end) = poly_tail_bounds(seq, aln.is_rc);
-    for _ in 0..2 {
-        rescue_5p_terminal(chr, seq, r_0, aln);
-        rescue_3p_terminal(chr, seq, r_end, aln);
+    if !aln.spans.is_empty() && seq.len() >= 24 {
+        let (r_0, r_end) = poly_tail_bounds(seq, aln.is_rc);
+        for _ in 0..2 {
+            rescue_5p_terminal(chr, seq, r_0, aln);
+            rescue_3p_terminal(chr, seq, r_end, aln);
+        }
     }
 }
 
 fn poly_tail_bounds(seq: &[u8], is_rc: bool) -> (usize, usize) {
-    let n = seq.len();
-    let lt = seq.iter().take_while(|&&b| (b | 0x20) == b't').count();
+    let (n, lt) = (
+        seq.len(),
+        seq.iter().take_while(|&&b| (b | 0x20) == b't').count(),
+    );
     let ta = seq
         .iter()
         .rev()
@@ -284,13 +280,13 @@ pub fn populate_long_alignment_cigar(
 }
 
 fn build_spliced_ref_seq(ref_seq: &[u8], spans: &[AlignedSpan]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(spans.iter().map(|s| (s.end - s.start) as usize).sum());
-    for sp in spans {
-        out.extend_from_slice(
-            &ref_seq[(sp.start as usize).min(ref_seq.len())..(sp.end as usize).min(ref_seq.len())],
-        );
-    }
-    out
+    spans
+        .iter()
+        .flat_map(|s| {
+            &ref_seq[(s.start as usize).min(ref_seq.len())..(s.end as usize).min(ref_seq.len())]
+        })
+        .copied()
+        .collect()
 }
 
 fn refine_5p_terminal_bound(
@@ -300,16 +296,19 @@ fn refine_5p_terminal_bound(
     q_start: &mut usize,
     aln: &mut LongReadAlignment,
 ) {
-    let q_h = aln.q_start as usize;
+    let q_h = (aln.q_start as usize).clamp(*q_start, seq.len());
     let Some((qa0, ta0)) = find_edge_anchor(seq, (*q_start, seq.len()), t_concat, q_h, false)
     else {
+        *q_start = q_h;
         return;
     };
+    let q_lo = qa0.saturating_sub(qa0.saturating_sub(*q_start).min(240));
+    *q_start = q_h;
     let sp0_start = (aln.spans[0].start as usize).min(ref_seq.len());
-    let g_pad_start = sp0_start.saturating_sub(qa0.saturating_sub(*q_start) + 36);
+    let g_pad_start = sp0_start.saturating_sub(qa0.saturating_sub(q_lo) + 36);
     let mut t_left = ref_seq[g_pad_start..sp0_start].to_vec();
     t_left.extend_from_slice(&t_concat[..ta0]);
-    let (r_left, c_left) = free_end_extension_len(&seq[*q_start..qa0], &t_left, true);
+    let (r_left, c_left) = free_end_extension_len(&seq[q_lo..qa0], &t_left, true);
     let mut new_qs = qa0.saturating_sub(r_left);
     let mut g0 = g_pad_start + t_left.len().saturating_sub(c_left);
     while aln.is_rc && new_qs > 24 && g0 > 0 && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T') {
@@ -330,20 +329,27 @@ fn refine_3p_terminal_bound(
     (q_start, q_end): (usize, &mut usize),
     aln: &mut LongReadAlignment,
 ) {
-    let q_h = aln.q_end as usize;
+    let q_h = if aln.q_end > 0 {
+        (aln.q_end as usize).clamp(q_start, *q_end)
+    } else {
+        *q_end
+    };
     let Some((q_anchor_r, t_anchor_r)) =
         find_edge_anchor(seq, (q_start, *q_end), t_concat, q_h, true)
     else {
+        *q_end = q_h;
         return;
     };
+    let q_hi = (q_anchor_r + q_end.saturating_sub(q_anchor_r).min(240)).min(*q_end);
+    *q_end = q_h;
     let last_idx = aln.spans.len() - 1;
     let sp_last_end = (aln.spans[last_idx].end as usize).min(ref_seq.len());
     let pad_right =
-        (q_end.saturating_sub(q_anchor_r) + 36).min(ref_seq.len().saturating_sub(sp_last_end));
+        (q_hi.saturating_sub(q_anchor_r) + 36).min(ref_seq.len().saturating_sub(sp_last_end));
     let rem_t = t_concat.len().saturating_sub(t_anchor_r);
     let mut t_right = t_concat[t_anchor_r..].to_vec();
     t_right.extend_from_slice(&ref_seq[sp_last_end..sp_last_end + pad_right]);
-    let (r_right, c_right) = free_end_extension_len(&seq[q_anchor_r..*q_end], &t_right, false);
+    let (r_right, c_right) = free_end_extension_len(&seq[q_anchor_r..q_hi], &t_right, false);
     let mut new_qe = q_anchor_r + r_right;
     let mut g_end = (sp_last_end + c_right).saturating_sub(rem_t);
     while !aln.is_rc
@@ -606,14 +612,14 @@ pub fn format_long_sam_record(
         cigar_to_string(&aln.cigar),
         infer_xs_strand_char(aln),
     );
-    let (tp, nh_v, hi_v) = (
-        if aln.is_secondary { 'S' } else { 'P' },
-        nh.max(1),
-        hi.max(1),
-    );
+    let tp = if aln.is_secondary { 'S' } else { 'P' };
     format!(
-        "{qname}\t{flag}\t{chrom_name}\t{pos}\t{}\t{cig}\t*\t0\t0\t{seq_str}\t{qual_str}\tNM:i:{}\tAS:i:{}\tXS:A:{xs}\tNH:i:{nh_v}\tHI:i:{hi_v}\ttp:A:{tp}",
-        aln.mapq, aln.nm, aln.dp_score
+        "{qname}\t{flag}\t{chrom_name}\t{pos}\t{}\t{cig}\t*\t0\t0\t{seq_str}\t{qual_str}\tNM:i:{}\tAS:i:{}\tXS:A:{xs}\tNH:i:{}\tHI:i:{}\ttp:A:{tp}",
+        aln.mapq,
+        aln.nm,
+        aln.dp_score,
+        nh.max(1),
+        hi.max(1)
     )
 }
 
@@ -621,12 +627,12 @@ fn format_long_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
     if qual.len() != read_len || qual.is_empty() {
         return "*".to_owned();
     }
-    let bytes: Vec<u8> = if is_rc {
+    let b: Vec<u8> = if is_rc {
         qual.iter().rev().copied().collect()
     } else {
         qual.to_vec()
     };
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8_lossy(&b).into_owned()
 }
 
 fn infer_xs_strand_char(aln: &LongReadAlignment) -> char {

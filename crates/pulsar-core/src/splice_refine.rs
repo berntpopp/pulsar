@@ -155,10 +155,11 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     alignments: &mut [Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> SpliceRefineReport {
+    let had_cigars = alignments.iter().flatten().any(|a| !a.cigar.is_empty());
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
-    if snapped_junctions > 0 || rescued_softclip_overhangs > 0 {
+    if had_cigars && (snapped_junctions > 0 || rescued_softclip_overhangs > 0) {
         reads
             .par_iter()
             .zip(alignments.par_iter_mut())

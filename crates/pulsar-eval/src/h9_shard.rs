@@ -1,0 +1,303 @@
+//! Distributed multi-node sharding, atomic per-sample checkpointing, and on-demand
+//! full-depth `SRA` (`AWS S3` + `fasterq-dump`) staging for `H9C` (`Geuvadis` / `MAGE` cohort).
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::splicing::{Fraser2JaccardRow, PackedJunctionKey};
+use pulsar_io::error::IoError;
+use pulsar_io::fastq::read_fastq_pairs_2bit;
+use rayon::prelude::*;
+
+use crate::h9_cohort::PeWholeGenomeSample;
+use crate::real_data::EvalError;
+
+const MIN_FULL_GEUV_FRAGMENTS: usize = 1_000_000;
+
+/// Parse optional `PULSAR_H9_PE_SHARD="idx/total"` environment variable (`0 <= idx < total`).
+#[must_use]
+pub fn parse_pe_shard_env() -> Option<(usize, usize)> {
+    let raw = std::env::var("PULSAR_H9_PE_SHARD").ok()?;
+    parse_shard_spec(&raw)
+}
+
+/// Parse a `"idx/total"` shard specification string (`0 <= idx < total`).
+#[must_use]
+pub fn parse_shard_spec(raw: &str) -> Option<(usize, usize)> {
+    let (idx_s, tot_s) = raw.trim().split_once('/')?;
+    let idx = idx_s.trim().parse::<usize>().ok()?;
+    let total = tot_s.trim().parse::<usize>().ok()?;
+    (total > 0 && idx < total).then_some((idx, total))
+}
+
+/// Return true when `PULSAR_H9_REQUIRE_FULL_GEUV` is enabled (`"1"` or `"true"`).
+#[must_use]
+pub fn require_full_geuv_env() -> bool {
+    std::env::var("PULSAR_H9_REQUIRE_FULL_GEUV")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
+/// Return true when `PULSAR_H9_PE_SHARD` or `PULSAR_H9_USE_SHARD_CACHE=1` is active.
+#[must_use]
+pub fn use_shard_cache_env() -> bool {
+    parse_pe_shard_env().is_some()
+        || std::env::var("PULSAR_H9_USE_SHARD_CACHE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
+/// Return the effective prefetch batch size (`2` when staging full-depth SRA runs, `default_batch` otherwise).
+#[must_use]
+pub fn effective_pe_batch_size(default_batch: usize) -> usize {
+    if std::env::var("PULSAR_H9_SRA_STAGE_SCRIPT").is_ok_and(|s| !s.trim().is_empty()) {
+        2
+    } else {
+        default_batch
+    }
+}
+
+/// Filter a sorted `(sample_id, r1, r2)` manifest to the items assigned to `shard`.
+#[must_use]
+pub fn filter_pe_manifest_for_shard(
+    manifest: Vec<(String, PathBuf, PathBuf)>,
+    shard: Option<(usize, usize)>,
+) -> Vec<(String, PathBuf, PathBuf)> {
+    let Some((idx, total)) = shard else {
+        return manifest;
+    };
+    manifest
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| (i % total == idx).then_some(item))
+        .collect()
+}
+
+type PeSampleAndRows = (PeWholeGenomeSample, Vec<Fraser2JaccardRow>);
+type ManifestItem = (String, PathBuf, PathBuf);
+
+/// Partition `manifest` into already-checkpointed records and uncached manifest entries.
+#[must_use]
+pub fn partition_cached_pe_manifest(
+    cache_dir: &Path,
+    manifest: Vec<ManifestItem>,
+    use_cache: bool,
+) -> (Vec<PeSampleAndRows>, Vec<ManifestItem>) {
+    if !use_cache {
+        return (Vec::new(), manifest);
+    }
+    let req_full = require_full_geuv_env();
+    let loaded: Vec<Result<PeSampleAndRows, ManifestItem>> = manifest
+        .into_par_iter()
+        .map(|item| {
+            load_cached_pe_sample(cache_dir, &item.0, req_full).map_or_else(|| Err(item), Ok)
+        })
+        .collect();
+    let (mut cached, mut uncached) = (Vec::new(), Vec::new());
+    for res in loaded {
+        match res {
+            Ok(rec) => cached.push(rec),
+            Err(item) => uncached.push(item),
+        }
+    }
+    (cached, uncached)
+}
+
+fn parse_pe_header_line(line: &str) -> Option<PeWholeGenomeSample> {
+    let mut p = line.split('\t');
+    Some(PeWholeGenomeSample {
+        sample_id: p.next()?.to_owned(),
+        total_fragments: p.next()?.parse().ok()?,
+        mapped_fragments: p.next()?.parse().ok()?,
+        spliced_fragments: p.next()?.parse().ok()?,
+        jaccard_junctions: p.next()?.parse().ok()?,
+        outrigger_se: p.next()?.parse().ok()?,
+        outrigger_mxe: p.next()?.parse().ok()?,
+        align_ms: p.next()?.parse().ok()?,
+        fragments_per_sec: p.next()?.parse().ok()?,
+    })
+}
+
+fn parse_jaccard_row_line(line: &str) -> Option<Fraser2JaccardRow> {
+    let mut p = line.split('\t');
+    Some(Fraser2JaccardRow {
+        key: PackedJunctionKey(p.next()?.parse().ok()?),
+        split_count: p.next()?.parse().ok()?,
+        h1_alt_count: p.next()?.parse().ok()?,
+        h2_ref_count: p.next()?.parse().ok()?,
+        donor_split_sum: p.next()?.parse().ok()?,
+        acceptor_split_sum: p.next()?.parse().ok()?,
+        unsplit_donor: p.next()?.parse().ok()?,
+        unsplit_acceptor: p.next()?.parse().ok()?,
+        jaccard: p.next()?.parse().ok()?,
+    })
+}
+
+/// Load a previously checkpointed `(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)` from `cache_dir/{sid}.tsv`.
+#[must_use]
+pub fn load_cached_pe_sample(
+    cache_dir: &Path,
+    sid: &str,
+    require_full_geuv: bool,
+) -> Option<PeSampleAndRows> {
+    let txt = std::fs::read_to_string(cache_dir.join(format!("{sid}.tsv"))).ok()?;
+    let mut lines = txt.lines();
+    let sample = parse_pe_header_line(lines.next()?)?;
+    if require_full_geuv
+        && sid.starts_with("GEUV_")
+        && sample.total_fragments < MIN_FULL_GEUV_FRAGMENTS
+    {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(sample.jaccard_junctions);
+    for l in lines.filter(|l| !l.is_empty()) {
+        rows.push(parse_jaccard_row_line(l)?);
+    }
+    Some((sample, rows))
+}
+
+fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardRow]) -> String {
+    let mut out = String::with_capacity(128 + rows.len() * 48);
+    let _ = writeln!(
+        out,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}",
+        sample.sample_id,
+        sample.total_fragments,
+        sample.mapped_fragments,
+        sample.spliced_fragments,
+        sample.jaccard_junctions,
+        sample.outrigger_se,
+        sample.outrigger_mxe,
+        sample.align_ms,
+        sample.fragments_per_sec
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.8}",
+            r.key.0,
+            r.split_count,
+            r.h1_alt_count,
+            r.h2_ref_count,
+            r.donor_split_sum,
+            r.acceptor_split_sum,
+            r.unsplit_donor,
+            r.unsplit_acceptor,
+            r.jaccard
+        );
+    }
+    out
+}
+
+/// Atomically persist a batch of completed `(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)` checkpoints.
+pub fn save_cached_pe_batch(cache_dir: &Path, batch: &[PeSampleAndRows], enabled: bool) {
+    if !enabled || std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    for (sample, rows) in batch {
+        let txt = format_cached_pe_record(sample, rows);
+        let tmp = cache_dir.join(format!(
+            "{}.tsv.tmp.{}",
+            sample.sample_id,
+            std::process::id()
+        ));
+        let dst = cache_dir.join(format!("{}.tsv", sample.sample_id));
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
+/// Read packed 2-bit paired-end reads for `sid`, optionally staging full-depth FASTQs via `PULSAR_H9_SRA_STAGE_SCRIPT`.
+///
+/// # Errors
+/// Returns [`EvalError`] if the underlying FASTQ pair cannot be read.
+pub fn read_or_stage_pe_pairs(
+    sid: &str,
+    r1: &Path,
+    r2: &Path,
+    max_pe: Option<usize>,
+) -> Result<Vec<(PackedRead2Bit, PackedRead2Bit)>, EvalError> {
+    if max_pe.is_none()
+        && sid.starts_with("GEUV_")
+        && let Ok(script) = std::env::var("PULSAR_H9_SRA_STAGE_SCRIPT")
+        && !script.trim().is_empty()
+        && let Some(pairs) = try_stage_and_read_sra(script.trim(), sid, r1, r2)
+    {
+        return Ok(pairs);
+    }
+    read_fastq_pairs_2bit(r1, r2, max_pe).map_err(EvalError::from)
+}
+
+fn try_stage_and_read_sra(
+    script: &str,
+    sid: &str,
+    r1: &Path,
+    r2: &Path,
+) -> Option<Vec<(PackedRead2Bit, PackedRead2Bit)>> {
+    let out = Command::new("python3")
+        .arg(script)
+        .arg(sid)
+        .arg(r1)
+        .arg(r2)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(out.stdout).ok()?;
+    let line = stdout.lines().rev().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.trim().split('\t');
+    let staged_r1 = PathBuf::from(parts.next()?);
+    let staged_r2 = PathBuf::from(parts.next()?);
+    let cleanup_dir = parts.next().map(PathBuf::from);
+    let res = read_fastq_pairs_2bit(&staged_r1, &staged_r2, None).ok();
+    if let Some(dir) = cleanup_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    } else {
+        let _ = std::fs::remove_file(&staged_r1);
+        let _ = std::fs::remove_file(&staged_r2);
+    }
+    res.filter(|v| !v.is_empty()).or_else(|| {
+        let _ = IoError::Parse {
+            path: r1.to_path_buf(),
+            detail: "staged SRA empty".to_owned(),
+        };
+        None
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h9_cohort::evaluate_h9_gate;
+    use crate::h9_giab::GiabHg002TruthMetrics;
+
+    #[test]
+    fn shard_spec_and_manifest_filtering_are_deterministic() {
+        assert_eq!(parse_shard_spec("0/10"), Some((0, 10)));
+        assert_eq!(parse_shard_spec("9/10"), Some((9, 10)));
+        assert_eq!(parse_shard_spec("10/10"), None);
+        assert_eq!(parse_shard_spec("0/0"), None);
+
+        let manifest: Vec<(String, PathBuf, PathBuf)> = (0..10)
+            .map(|i| {
+                (
+                    format!("GEUV_S{i}"),
+                    PathBuf::from("a.fq"),
+                    PathBuf::from("b.fq"),
+                )
+            })
+            .collect();
+        let s0 = filter_pe_manifest_for_shard(manifest, Some((0, 3)));
+        let ids: Vec<&str> = s0.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["GEUV_S0", "GEUV_S3", "GEUV_S6", "GEUV_S9"]);
+
+        let mut giab = GiabHg002TruthMetrics::default();
+        assert!(!evaluate_h9_gate(&giab, (950, 1_000), (950, 1_000)));
+        giab.external_oracle_verified = true;
+        giab.gate_passed = true;
+        assert!(!evaluate_h9_gate(&giab, (1, 1_000), (1, 1_000)));
+        assert!(evaluate_h9_gate(&giab, (780, 1_000), (950, 1_000)));
+    }
+}
