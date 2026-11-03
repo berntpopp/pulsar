@@ -631,16 +631,23 @@ fn infer_xs_strand_char(aln: &LongReadAlignment) -> char {
 
 pub(crate) fn orient_seq(raw: &[u8], is_rc: bool) -> Vec<u8> {
     if !is_rc {
-        return raw.to_vec();
+        return raw
+            .iter()
+            .map(|&b| match b {
+                b'U' => b'T',
+                b'u' => b't',
+                other => other,
+            })
+            .collect();
     }
     raw.iter()
         .rev()
-        .map(|&b| match b.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            other => other,
+        .map(|&b| match b {
+            b'A' | b'a' => b'T',
+            b'C' | b'c' => b'G',
+            b'G' | b'g' => b'C',
+            b'T' | b't' | b'U' | b'u' => b'A',
+            _ => b'N',
         })
         .collect()
 }
