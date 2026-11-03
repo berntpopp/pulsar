@@ -18,4 +18,4 @@
 | `H6_chr22_scale_equivalent` | **PASS** | `82bedbceff17` | `False` | `d64ed0fc5613` | `69f266d2de8d` | `hpc-cpu-46` |
 | `H7_long_read_rnaseq` | **PASS** | `82bedbceff17` | `False` | `d64ed0fc5613` | `69f266d2de8d` | `hpc-cpu-46` |
 | `H8_native_rna_phasing` | **PASS** | `82bedbceff17` | `False` | `d64ed0fc5613` | `69f266d2de8d` | `hpc-cpu-46` |
-| `H9_large_scale_cohorts` | **PASS** | `2f2150c45eaa` | `False` | `136a2f2cce8d` | `69f266d2de8d` | `hpc-cpu-5` |
+| `H9_large_scale_cohorts` | **PASS** | `6df142b50bc5` | `False` | `dc5760b9e92c` | `69f266d2de8d` | `hpc-cpu-31` |

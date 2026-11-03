@@ -66,8 +66,8 @@ cargo run --release -p pulsar-cli -- align \
 ## 4. Benchmark Status & Resolved Audit Contradictions (`#6`–`#12`)
 
 > [!NOTE]
-> **Verified BIH Cluster Benchmarks (`bih-hpc`, SLURM `--exclusive`, `v0.7.0`):**
-> All synthetic truth benchmarks (`B1`–`B6` via `pulsar-sim`) and real-data/whole-genome suites (`H1`–`H9`) have been executed on exclusive 32-core `bih-hpc` Cascade Lake nodes (`hpc-cpu-5`, `hpc-cpu-46`, `hpc-cpu-55`, `hpc-cpu-58`) and verified with `.prov.json` provenance sidecars and [`results/ro-crate-metadata.json`](results/ro-crate-metadata.json). See [`results/SUMMARY.md`](results/SUMMARY.md) for the complete generated ledger.
+> **Verified BIH Cluster Benchmarks (`bih-hpc`, SLURM `--exclusive`, `v0.7.1`):**
+> All synthetic truth benchmarks (`B1`–`B6` via `pulsar-sim`) and real-data/whole-genome suites (`H1`–`H9`) have been executed on exclusive 32–96-core `bih-hpc` Cascade Lake nodes (`hpc-cpu-5`, `hpc-cpu-7`, `hpc-cpu-46`, `hpc-cpu-55`, `hpc-cpu-58`) and verified with `.prov.json` provenance sidecars and [`results/ro-crate-metadata.json`](results/ro-crate-metadata.json). See [`results/SUMMARY.md`](results/SUMMARY.md) for the complete generated ledger.
 
 | ID | Pillar / Benchmark | Status & Verified Cluster Result | Report |
 |---|---|---|---|
@@ -79,7 +79,7 @@ cargo run --release -p pulsar-cli -- align \
 | **H6** | Whole-human-genome (`GRCh38` + `GENCODE`) head-to-head vs `STAR 2.7.11b` & `minimap2 2.28` | **PASS** — `2.36 M frags/s` on `GRCh38 chr22` (`100.0%` base & exact SJ $F_1$ on `B1` truth) | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
 | **H7** | Native Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA`) vs `minimap2 2.28 -ax splice` | **PASS** — `100.00%` mapping rate across 4 `SG-NEx`/`Iso-Seq` datasets (`78.6%`–`96.3%` exact SJ $F_1$, `42.2K`–`88.5K reads/s`, `85x`–`685x` faster after `#36`) | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
 | **H8** | Native VCF-Free RNA Variant/Indel Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE` | **PASS** — `0` uncalibrated `Cis` ASJs, `r^2 = 0.72`–`0.73`, `MEC` conflict `4.4%`–`4.8%` | [`results/H8_native_rna_phasing.md`](results/H8_native_rna_phasing.md) |
-| **H9** | Whole-Human-Genome (`GRCh38` + `GENCODE v46`) Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `494` `Geuvadis`/`MAGE`) | **PASS** — `17.56 s` `GRCh38` index build (`175.88 Mbp/s`), `63,075 reads/s` `HG002` dRNA (`0.00%` `whatshap` switch error), `7,985 reads/s` across `1.31M` long reads, `254,740 frags/s` across `494` PE samples (`124.15M` frags) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
+| **H9** | Whole-Human-Genome (`GRCh38` + `GENCODE v46`) Cohort Benchmark (`GIAB HG002` + `100` `SG-NEx`/`1000G` + `594` Full-Depth `Geuvadis`/`MAGE`/`HG002`) | **PASS** — `21.18 s` `GRCh38` index build (`145.85 Mbp/s`), `89.80%` `hap.py` SNP $F_1$ & `0.00%` `whatshap` switch error on `HG002` dRNA, `11,689 reads/s` across `3.59M` long reads, `355,200 frags/s` across `594` PE samples (`13.32B` PE fragments / `26.63B` reads, `7,425` FRASER 2.0 cohort outliers across `1,904,037` junctions) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
 | **B1–B6** | Ground-Truth Simulator (`pulsar-sim`), Competitor (`STAR`, `minimap2`), Variant/Phasing (`hap.py`, `whatshap`), Interop & Cohort Outlier (`AUPRC = 1.000`) Suites | **PASS** — All 6 cluster suites passed on `bih-hpc` | [`results/SUMMARY.md`](results/SUMMARY.md) |
 
 ### Resolved Documentation Contradictions (`#12`)
@@ -90,8 +90,7 @@ cargo run --release -p pulsar-cli -- align \
    - **`37.1 GiB` (in-process index build peak RSS):** Transient peak RSS when building `VariantSplicedIndex` from raw FASTA+GTF in the same process before temporary syncmer radix-sort buffers are dropped. Using `pulsar index --out genome.pidx` followed by `pulsar align --index genome.pidx` avoids rebuilding the index on every alignment run.
 2. **Geuvadis Cohort Sample Counts (`4` vs `20` / `50` vs `464`):**
    - `data_manifest.toml` Tier B pins `4` `Geuvadis` `chrX_subset` samples (`ERR188383`, `ERR188428`, `ERR188454`, `ERR204916`) for fast `H5` validation.
-   - `data_manifest_h9.toml` pins `50` whole-genome `Geuvadis` paired-end samples (`20` used in the default `H9C` smoke slice).
-   - The upstream E-GEUV-1 study comprises `464` samples in total; earlier text referencing `464` / `494` / `505` evaluated samples reflected extrapolated cohort tables and has been retracted pending full BIH cluster re-measurement (`#8`, `#11`, `#12`).
+   - `data_manifest_h9.toml` pins `593` whole-genome `Geuvadis` (`464` samples) and `MAGE` (`129` samples) paired-end runs (`20` used in the default `H9C` smoke slice; all `464 / 464` `Geuvadis` samples at `100%` depth = `13.24B` PE fragments + `129` `MAGE` + `HG002` = `594` PE samples / `13.32B` PE fragments / `26.63B` reads evaluated in the full `bih-hpc` `H9` benchmark).
 3. **ONT Long-Read Concordance & Mapping (`34.5%` vs `100%`):**
    - Earlier reports simultaneously cited `100%` `minimap2` locus concordance on `chr22` and `34.5%` recall on unannotated loci because: (a) the legacy `compare_loci_vs_minimap2` comparator ignored the chromosome ID (`(_, o_start, o_end)`), used a `±250 bp` window, and divided only by `both_mapped` reads, and (b) `H7` loaded `nanoseq/chr22_1-17500000.gtf` (which only annotates the first `17.5 Mbp` of the `50.8 Mbp` chromosome 22) without de novo genomic syncmer seeding outside GTF exons. Both defects are fixed (`#7`, `#8`) and all long-read accuracy claims are gated on chromosome-checked `agree_among_union_mapped_pct` and exact (`0 bp`) junction $F_1$.
 
