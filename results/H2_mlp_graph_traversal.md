@@ -2,7 +2,7 @@
 
 - **Gate Verdict:** `PASS`
 - **Scale:** `Full`
-- **Git SHA:** `33ed586`
+- **Git SHA:** `82bedbc`
 - **Seed / Determinism:** `ChaCha8Rng(2026)`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h2`
 

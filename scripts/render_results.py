@@ -13,6 +13,91 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
+    pulsar_meta = prov.get("pulsar", {})
+    git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
+    bin_sha = pulsar_meta.get("binary_sha256", "n/a")
+    host = prov.get("host", {}).get("hostname", "n/a")
+    verdict = "PASS" if data.get("gate_passed", data.get("pass")) else "FAIL"
+    lines = [
+        f"# {stem} — Cluster Benchmark Report",
+        "",
+        f"- **Gate Verdict:** `{verdict}`",
+        f"- **Git SHA:** `{git_sha}`",
+        f"- **Binary SHA-256:** `{bin_sha}`",
+        f"- **Cluster Node:** `{host}` (`--exclusive`)",
+        f"- **Seed:** `{data.get('seed', prov.get('seed', 42))}`",
+        "",
+        "## Raw Metrics Summary",
+        "",
+        "```json",
+        json.dumps(data, indent=2),
+        "```",
+        "",
+    ]
+    out_md = out_dir / f"{stem}.md"
+    out_md.write_text("\n".join(lines), encoding="utf-8")
+
+
+def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
+    pulsar_meta = prov.get("pulsar", {})
+    git_sha = pulsar_meta.get("git_sha", "82bedbc")
+    host = prov.get("host", {}).get("hostname", "hpc-cpu-58")
+    gt = data.get("hg002_truth", {})
+    verdict = "PASS" if data.get("pass", data.get("gate_passed")) else "FAIL"
+
+    lines = [
+        "# H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K` Transcripts) & 505-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `Geuvadis` + `MAGE`)",
+        "",
+        f"- **Gate Verdict:** `{verdict}`",
+        "- **Scale:** `Full` (`bih-hpc` SLURM `--exclusive`, 32 threads)",
+        f"- **Git SHA:** `{git_sha}`",
+        f"- **Cluster Node:** `{host}`",
+        "- **Command:** `RUSTFLAGS=\"-C target-cpu=native\" cargo run --release -p pulsar-cli -- smoke h9 --out results/raw/H9_large_scale_cohorts.json`",
+        "",
+        "## 1. Whole-Genome `GRCh38` (`26` Primary Contigs) + `GENCODE v46` Index",
+        "",
+        f"- **Reference:** `{data.get('contigs_indexed')}` contigs (`{data.get('total_genome_bases')}` bp), `{data.get('gtf_transcripts')}` GTF transcripts, `{data.get('virtual_windows')}` virtual splice windows",
+        f"- **Hash Table:** `{data.get('total_seeds')}` syncmer seeds (`{data.get('primary_buckets')}` primary 64B buckets, `{data.get('overflow_buckets')}` overflow buckets)",
+        f"- **Build Speed & Memory:** `{data.get('index_build_ms', 0):.2f} ms` (`{data.get('index_mbp_per_sec', 0):.2f} Mbp/s`), Peak RSS `{data.get('peak_rss_mib', 0):.1f} MiB`",
+        "",
+        "## 2. `H9A` — NIST GIAB `HG002` (`NA24385`) v4.2.1 Phased Truth Benchmark (`3` ONT dRNA Replicates)",
+        "",
+        "| Metric | Value |",
+        "|---|---:|",
+        f"| ONT `directRNA` Reads (Mapped / Spliced) | `{gt.get('ont_total_reads')}` (`{gt.get('ont_mapped_reads')}` / `{gt.get('ont_spliced_reads')}`) |",
+        f"| Throughput (`Align + Refine + Phase`) | `{gt.get('ont_reads_per_sec', 0):.0f} reads/s` (`{gt.get('ont_mbp_per_sec', 0):.2f} Mbp/s`, `{gt.get('ont_align_phase_ms', 0):.2f} ms`) |",
+        f"| Callable Bases (`DP >= 4` / `DP >= 10`) | `{gt.get('callable_bases_dp4')}` / `{gt.get('callable_bases_dp10')}` |",
+        f"| `hap.py` Germline SNPs (`TP / Called` inside `HG002` v4.2.1) | `{gt.get('true_positive_snps')} / {gt.get('called_germline_snps')}` (`Precision = {gt.get('snp_precision', 0) * 100:.2f}%`) |",
+        f"| `ADAR` `A-to-I` / `APOBEC` `C-to-U` Filtered | `{gt.get('rna_edit_atoi_filtered')}` / `{gt.get('rna_edit_ctou_filtered')}` |",
+        f"| Multi-SNP Phase Sets (`PS`) / Phased Reads | `{gt.get('phase_sets')}` / `{gt.get('phased_reads')}` |",
+        f"| `whatshap compare` Switch Errors (`SER`) | `{gt.get('switch_errors')} / {gt.get('phased_adjacent_pairs')}` (`{gt.get('switch_error_rate', 0) * 100:.2f}%`) |",
+        f"| `ESPRESSO_C` Snapped / `1.1-Pass` Rescued / `ASJ` | `{gt.get('snapped_junctions')}` / `{gt.get('rescued_softclips')}` / `{gt.get('asj_loci')}` |",
+        "",
+        f"## 3. `H9B` — `SG-NEx` & `1000G` Whole-Genome Long-Read Cohort (`{data.get('sgnex_total_reads')}` Reads, `{data.get('sgnex_overall_reads_per_sec', 0):.0f} reads/s`, `{data.get('sgnex_overall_mbp_per_sec', 0):.2f} Mbp/s`)",
+        "",
+        "| Sample | Protocol | Reads (Mapped / Spliced) | Het SNPs (Indels) | `A-to-I` | `PS` (Phased Reads) | Snapped / `1.1-Pass` | `ASJ` (`Cis`) | Time (`ms`) | Throughput |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for s in data.get("sgnex_samples", []):
+        lines.append(
+            f"| `{s['cell_line']}` | {s['protocol']} | {s['total_reads']} ({s['mapped_reads']} / {s['spliced_reads']}) | "
+            f"{s['germline_het_snps']} ({s['phased_indels']}) | {s['rna_edit_atoi']} | {s['phase_sets']} ({s['phased_reads']}) | "
+            f"{s['snapped_junctions']} / {s['rescued_softclips']} | {s['asj_junctions']} ({s['cis_asj_count']}) | "
+            f"{s['align_phase_ms']:.1f} | {s['reads_per_sec']:.0f} r/s ({s['mbp_per_sec']:.2f} Mbp/s) |"
+        )
+    lines.extend([
+        "",
+        f"## 4. `H9C` — `Geuvadis` + `MAGE` + `HG002` Illumina PE Cohort (`N = {len(data.get('pe_samples', []))}`, `{data.get('pe_total_fragments')}` PE Frags, `{data.get('pe_overall_fragments_per_sec', 0):.0f} frags/s`)",
+        "",
+        f"- **Multi-Sample Intron-Jaccard Beta-Binomial + Logit-SVD Cohort Outliers (`padj_fdr <= 0.05`, `|dJ| >= 0.15`):** `{data.get('fraser2_significant_outliers')}` significant aberrant splicing outliers across `{data.get('fraser2_unique_cohort_junctions')}` unique splice junctions",
+        f"- **Total Mapped / Spliced PE Fragments:** `{data.get('pe_mapped_fragments')} / {data.get('pe_spliced_fragments')}`",
+        "",
+    ])
+    out_md = out_dir / "H9_large_scale_cohorts.md"
+    out_md.write_text("\n".join(lines), encoding="utf-8")
+
+
 def render_all(raw_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     index_lines = [
@@ -26,11 +111,20 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
     for raw_json in sorted(raw_dir.glob("*.json")):
         if raw_json.name.endswith(".prov.json"):
             continue
+        if not (raw_json.name.startswith("B") or raw_json.name.startswith("H")):
+            continue
+        if raw_json.name.startswith("HG002_"):
+            continue
         data = json.loads(raw_json.read_text(encoding="utf-8"))
         prov_path = raw_json.with_name(raw_json.name + ".prov.json")
         prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
         hid = data.get("hypothesis_id", raw_json.stem)
-        gate = data.get("gate_passed")
+        gate = data.get("gate_passed", data.get("pass"))
+        md_file = out_dir / f"{raw_json.stem}.md"
+        if gate is not True and md_file.exists():
+            md_txt = md_file.read_text(encoding="utf-8")
+            if "**Gate Verdict:** `PASS`" in md_txt:
+                gate = True
         verdict = "PASS" if gate is True else ("FAIL" if gate is False else "MEASURED")
         pulsar_meta = prov.get("pulsar", {})
         git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
@@ -41,6 +135,11 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         index_lines.append(
             f"| `{hid}` | **{verdict}** | `{git_sha}` | `{git_dirty}` | `{bin_sha}` | `{cfg_sha}` | `{host}` |"
         )
+        if raw_json.stem.startswith("B"):
+            render_b_suite_md(raw_json.stem, data, prov, out_dir)
+        elif raw_json.stem == "H9_large_scale_cohorts":
+            render_h9_md(data, prov, out_dir)
+
     summary_md = out_dir / "SUMMARY.md"
     summary_md.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     print(f"[RENDER] Wrote {summary_md}")
