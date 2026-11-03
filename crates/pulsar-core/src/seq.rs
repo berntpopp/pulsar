@@ -5,8 +5,12 @@
 //!   making `seq_lo` 100% invariant to `A <-> G` and `C <-> T` transition SNPs (~70% of human VCF).
 //! - Watson-Crick complement is bitwise NOT on both planes: `(!seq_lo, !seq_hi)`.
 
+pub use crate::aligner::IndexLimitError;
+
 /// Maximum supported short-read mate length in `PackedRead2Bit` (`3 * 64 = 192` bp).
 pub const MAX_PACKED_READ_LEN: usize = 192;
+/// Alias for [`MAX_PACKED_READ_LEN`].
+pub const MAX_READ_LEN: usize = MAX_PACKED_READ_LEN;
 
 /// Syncmer length (`k = 21` bp; odd `k` prevents RY reverse-complement palindromes).
 pub const SYNCMER_K: usize = 21;
@@ -31,11 +35,35 @@ pub struct PackedRead2Bit {
     pub seq_hi: [u64; 3],
     /// `1` iff base is unambiguous `A/C/G/T` and `Phred >= 3` (excludes `N` and `Q2` `#` tails).
     pub hq_mask: [u64; 3],
+    /// `1` iff base is ambiguous (`N` / non-`A/C/G/T/U`).
+    pub n_mask: [u64; 3],
     /// Number of valid bases (`0..=192`).
     pub len: u8,
 }
 
 impl PackedRead2Bit {
+    /// Fallibly pack ASCII bases (`<= 192` bp), returning [`IndexLimitError::ReadTooLong`] on overflow.
+    ///
+    /// # Errors
+    /// Returns [`IndexLimitError::ReadTooLong`] when `seq.len() > MAX_PACKED_READ_LEN`.
+    pub fn try_from_ascii(seq: &[u8]) -> Result<Self, IndexLimitError> {
+        Self::try_from_ascii_with_qual(seq, &[])
+    }
+
+    /// Fallibly pack ASCII bases and Phred+33 quality bytes (`<= 192` bp).
+    ///
+    /// # Errors
+    /// Returns [`IndexLimitError::ReadTooLong`] when `seq.len() > MAX_PACKED_READ_LEN`.
+    pub fn try_from_ascii_with_qual(seq: &[u8], qual: &[u8]) -> Result<Self, IndexLimitError> {
+        if seq.len() > MAX_PACKED_READ_LEN {
+            return Err(IndexLimitError::ReadTooLong {
+                len: seq.len(),
+                max: MAX_PACKED_READ_LEN,
+            });
+        }
+        Ok(Self::from_ascii(seq, qual))
+    }
+
     /// Pack ASCII bases and Phred+33 quality bytes into dual 2-bit bitplanes.
     ///
     /// # Examples
@@ -53,6 +81,7 @@ impl PackedRead2Bit {
         let mut seq_lo = [0u64; 3];
         let mut seq_hi = [0u64; 3];
         let mut hq_mask = [0u64; 3];
+        let mut n_mask = [0u64; 3];
 
         for (i, &b) in seq.iter().take(capped).enumerate() {
             let word = i >> 6;
@@ -69,6 +98,8 @@ impl PackedRead2Bit {
             let q_ok = qual.get(i).copied().unwrap_or(b'I') >= MIN_VALID_PHRED_ASCII;
             if valid && q_ok {
                 hq_mask[word] |= 1u64 << bit;
+            } else if !valid {
+                n_mask[word] |= 1u64 << bit;
             }
         }
         #[expect(clippy::cast_possible_truncation, reason = "capped <= 192 fits in u8")]
@@ -77,11 +108,12 @@ impl PackedRead2Bit {
             seq_lo,
             seq_hi,
             hq_mask,
+            n_mask,
             len,
         }
     }
 
-    /// Decode back into uppercase `A/C/G/T` ASCII bytes.
+    /// Decode back into uppercase `A/C/G/T/N` ASCII bytes.
     #[must_use]
     pub fn to_ascii(self) -> Vec<u8> {
         let n = usize::from(self.len);
@@ -89,6 +121,10 @@ impl PackedRead2Bit {
         for i in 0..n {
             let word = i >> 6;
             let bit = i & 63;
+            if ((self.n_mask[word] >> bit) & 1) != 0 {
+                out.push(b'N');
+                continue;
+            }
             let lo = (self.seq_lo[word] >> bit) & 1;
             let hi = (self.seq_hi[word] >> bit) & 1;
             let base = match (lo, hi) {
@@ -110,6 +146,7 @@ impl PackedRead2Bit {
             seq_lo: reverse_plane(self.seq_lo, len, true),
             seq_hi: reverse_plane(self.seq_hi, len, true),
             hq_mask: reverse_plane(self.hq_mask, len, false),
+            n_mask: reverse_plane(self.n_mask, len, false),
             len: self.len,
         }
     }

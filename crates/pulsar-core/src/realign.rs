@@ -364,10 +364,10 @@ pub fn verify_read_banded_edit_oracle(
         curr[0] = 0; // Free leading gap inside `[delta - band .. delta + m + band)`
         for i in 1..=m {
             let qi = i - 1;
-            let q_hq = ((query.read.hq_mask[qi >> 6] >> (qi & 63)) & 1) != 0;
+            let q_valid = ((query.read.n_mask[qi >> 6] >> (qi & 63)) & 1) == 0;
             let q_lo = (query.read.seq_lo[qi >> 6] >> (qi & 63)) & 1;
             let q_hi = (query.read.seq_hi[qi >> 6] >> (qi & 63)) & 1;
-            let sub_cost = u16::from(!q_hq || !tpl.matches_at(t_pos, q_lo, q_hi));
+            let sub_cost = u16::from(!q_valid || !tpl.matches_at(t_pos, q_lo, q_hi));
             let diag = prev[i - 1] + sub_cost;
             let up = curr[i - 1] + 1;
             let left = prev[i] + 1;

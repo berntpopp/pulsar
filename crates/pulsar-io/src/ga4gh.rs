@@ -8,7 +8,7 @@ use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, HaplotypeTag, Spl
 use serde::{Deserialize, Serialize};
 
 use crate::fasta::FastaContig;
-use crate::fastq::FastqPair;
+pub use crate::fastq::{FastqPair, read_fastq_pairs};
 
 /// `SHA-512` round constants from FIPS 180-4.
 #[rustfmt::skip]
@@ -356,17 +356,24 @@ fn append_one_mate_sam(
     let read_len = usize::from(read.len);
     let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
     let Some(m) = this_mate else {
-        flag |= match other_mate {
-            Some(o) if o.is_rc => 0x0024,
-            Some(_) => 0x0004,
-            None => 0x000C,
+        let (rname, pos, rnext, pnext) = if let Some(o) = other_mate {
+            flag |= if o.is_rc { 0x0024 } else { 0x0004 };
+            let rn = chrom_names
+                .get(usize::from(o.chrom_id))
+                .copied()
+                .unwrap_or("*");
+            let p = o.start_pos() + 1;
+            (rn, p, "=", p)
+        } else {
+            flag |= 0x000C;
+            ("*", 0, "*", 0)
         };
         let seq_bytes = read.to_ascii();
         let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
         let qual_str = format_sam_qual(qual, false, read_len);
         let _ = writeln!(
             out,
-            "{qname}\t{flag}\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}"
+            "{qname}\t{flag}\t{rname}\t{pos}\t0\t*\t{rnext}\t{pnext}\t0\t{seq_str}\t{qual_str}"
         );
         return;
     };
@@ -389,7 +396,7 @@ fn append_one_mate_sam(
     let _ = write!(
         out,
         "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq_str}\t{qual_str}\tNH:i:{nh}\tNM:i:{}",
-        m.edit_distance
+        m.nm()
     );
     append_mate_sam_tags(out, m);
     out.push('\n');
@@ -404,13 +411,13 @@ fn resolve_mate_sam_fields<'a>(
 ) -> (&'a str, u32, i64) {
     let Some(o) = other else {
         *flag |= 0x0008;
-        return ("*", 0, 0);
+        return ("=", m.start_pos() + 1, 0);
     };
     if o.is_rc {
         *flag |= 0x0020;
     }
     if m.chrom_id == o.chrom_id {
-        if m.is_rc != o.is_rc {
+        if m.is_proper_pair(o) {
             *flag |= 0x0002;
         }
         let max_e = m.end_pos().max(o.end_pos());
@@ -498,6 +505,7 @@ fn format_single_span_indel_cigar(
 }
 
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
+    let _ = write!(out, "\tHI:i:1\tAS:i:{}", m.as_score());
     if let Some(jn) = m.junctions_slice().first() {
         match jn.strand {
             SpliceStrand::Forward => out.push_str("\tXS:A:+"),

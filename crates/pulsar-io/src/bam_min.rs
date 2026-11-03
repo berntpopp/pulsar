@@ -486,14 +486,10 @@ fn compute_bam_core_fields(
     read_len: u32,
 ) -> BamCoreFields {
     let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
-    let (next_ref, next_pos) = if let Some(o) = other_mate {
-        if o.is_rc {
-            flag |= 0x0020;
-        }
-        (
-            i32::from(o.chrom_id),
-            i32::try_from(o.start_pos()).unwrap_or(0),
-        )
+    let (mut next_ref, mut next_pos) = if let Some(o) = other_mate {
+        flag |= u16::from(o.is_rc) << 5;
+        let op = i32::try_from(o.start_pos()).unwrap_or(0);
+        (i32::from(o.chrom_id), op)
     } else {
         flag |= 0x0008;
         (-1, -1)
@@ -502,8 +498,8 @@ fn compute_bam_core_fields(
         flag |= 0x0004;
         return BamCoreFields {
             flag,
-            ref_id: -1,
-            pos: -1,
+            ref_id: next_ref,
+            pos: next_pos,
             mapq: 0,
             bin: 4680,
             next_ref,
@@ -512,14 +508,17 @@ fn compute_bam_core_fields(
             cigar: Vec::new(),
         };
     };
-    if m.is_rc {
-        flag |= 0x0010;
+    flag |= u16::from(m.is_rc) << 4;
+    let ref_id = i32::from(m.chrom_id);
+    let pos = i32::try_from(m.start_pos()).unwrap_or(0);
+    if other_mate.is_none() {
+        (next_ref, next_pos) = (ref_id, pos);
     }
     let tlen = compute_pair_tlen(m, other_mate, is_first, &mut flag);
     BamCoreFields {
         flag,
-        ref_id: i32::from(m.chrom_id),
-        pos: i32::try_from(m.start_pos()).unwrap_or(0),
+        ref_id,
+        pos,
         mapq: m.mapq(),
         bin: bam_reg2bin(m.start_pos(), m.end_pos().max(m.start_pos() + 1)),
         next_ref,
@@ -541,15 +540,14 @@ fn compute_pair_tlen(
     if m.chrom_id != o.chrom_id {
         return 0;
     }
-    if m.is_rc != o.is_rc {
+    if m.is_proper_pair(o) {
         *flag |= 0x0002;
     }
-    let span = i32::try_from(
-        m.end_pos()
-            .max(o.end_pos())
-            .saturating_sub(m.start_pos().min(o.start_pos())),
-    )
-    .unwrap_or(0);
+    let (lo, hi) = (
+        m.start_pos().min(o.start_pos()),
+        m.end_pos().max(o.end_pos()),
+    );
+    let span = i32::try_from(hi.saturating_sub(lo)).unwrap_or(0);
     if m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first) {
         span
     } else {
@@ -659,13 +657,18 @@ fn append_packed_bam_seq_and_qual(
 #[expect(clippy::cast_possible_truncation, reason = "2-bit index < 4")]
 const fn bam_nt_code(read: &PackedRead2Bit, pos: usize) -> u8 {
     let (w, b) = (pos >> 6, pos & 63);
+    if ((read.n_mask[w] >> b) & 1) != 0 {
+        return 15;
+    }
     let idx = (((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1);
     [1, 2, 4, 8][idx as usize]
 }
 
 fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
-    let (nh, ed) = (m.nh.max(1), m.edit_distance);
-    aux.extend_from_slice(&[b'N', b'H', b'C', nh, b'N', b'M', b'C', ed]);
+    let (nh, nm, as_sc) = (m.nh.max(1), m.nm(), m.as_score());
+    aux.extend_from_slice(&[
+        b'N', b'H', b'C', nh, b'H', b'I', b'C', 1, b'A', b'S', b'C', as_sc, b'N', b'M', b'C', nm,
+    ]);
     if let Some(jn) = m.junctions_slice().first() {
         match jn.strand {
             SpliceStrand::Forward => aux.extend_from_slice(b"XSA+"),

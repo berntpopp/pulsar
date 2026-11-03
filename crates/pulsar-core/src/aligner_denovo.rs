@@ -6,12 +6,12 @@ use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
 use crate::aligner_verify::{
-    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words,
+    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, bit_at, compute_genomic_diff_words,
     count_range_ones, find_xdrop_core, score_with_softclip, update_best_mate,
     verify_genomic_candidate,
 };
 use crate::index::RefAltCacheBlock;
-use crate::realign::{BucketReadQuery, RealignTier, SplicedLocusTemplate, verify_single_query};
+use crate::realign::RealignTier;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
@@ -112,18 +112,16 @@ pub(crate) fn try_bridged_indel_softclip(
         return;
     }
     let g_start = d_l + i64::try_from(l1).unwrap_or(0);
-    let g_stop =
-        (g_start - i64::try_from(l1).unwrap_or(0) + delta) + i64::try_from(r2).unwrap_or(0);
-    if g_start < 0
-        || g_stop <= g_start
-        || g_stop > i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0)
-    {
+    let g_stop = d_r + i64::try_from(r2).unwrap_or(0);
+    let chr_len_i = i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0);
+    if g_start < 0 || g_stop <= g_start || g_stop > chr_len_i {
         return;
     }
     let (split, ed_sum) = best_indel_split((ew_l, ew_r), (l1, r1, l2, r2), ins);
     let indel_bp = usize::try_from(delta.unsigned_abs()).unwrap_or(16);
-    let core_ed = u8::try_from(ed_sum + 1 + (indel_bp >> 1)).unwrap_or(u8::MAX);
-    let (score, clip) = score_with_softclip(ctx.read, l1, r2, core_ed);
+    let score_ed = u8::try_from(ed_sum + 1 + (indel_bp >> 1)).unwrap_or(u8::MAX);
+    let core_ed = u8::try_from(ed_sum + indel_bp).unwrap_or(u8::MAX);
+    let (score, clip) = score_with_softclip(ctx.read, l1, r2, score_ed);
     if score <= ctx.cfg.max_edits_for_len(ctx.read.len) && ed_sum * 8 <= aligned_len {
         let alts = count_range_ones(aw_l, l1, split) + count_range_ones(aw_r, split + ins, r2);
         let alt_cnt = u8::try_from(alts).unwrap_or(0);
@@ -362,7 +360,7 @@ fn evaluate_denovo_junction(
         let (score, clip) = score_with_softclip(read, r_start, r_end, core_ed);
         if score <= cfg.max_edits_for_len(read.len) {
             return build_two_exon_mate(
-                meta,
+                (chrom_id, is_rc),
                 (du, au, left_len, right_len, strand),
                 (r_start, r_end),
                 (score, raw_ed, alt1.saturating_add(alt2), clip),
@@ -370,28 +368,7 @@ fn evaluate_denovo_junction(
             );
         }
     }
-
-    let right_full = m - b;
-    if du < b || au + right_full > chr.ref_seq.len() {
-        return None;
-    }
-    let tpl = SplicedLocusTemplate::from_two_exons(&chr.blocks, (du - b, b), (au, right_full));
-    let q = BucketReadQuery {
-        read: *read,
-        stagger_offset: 0,
-    };
-    let res = verify_single_query(&tpl, &q, cfg.max_subs_tier0, cfg.max_edits);
-    let total_ed = res.edit_distance.saturating_add(DE_NOVO_INTRON_PENALTY);
-    if total_ed > cfg.max_edits_for_len(read.len) {
-        return None;
-    }
-    build_two_exon_mate(
-        (chrom_id, is_rc),
-        (du, au, b, right_full, strand),
-        (0, m),
-        (total_ed, res.edit_distance, res.vcf_alt_matches, 0),
-        res.tier,
-    )
+    None
 }
 
 fn build_two_exon_mate(
@@ -402,34 +379,24 @@ fn build_two_exon_mate(
     tier: RealignTier,
 ) -> Option<MateAlignment> {
     let (du, au, left_len, right_len, strand) = exons;
-    let d_u32 = u32::try_from(du).ok()?;
-    let a_u32 = u32::try_from(au).ok()?;
-    let l_u16 = u16::try_from(left_len).ok()?;
-    let r_u16 = u16::try_from(right_len).ok()?;
-    let mut spans = MateAlignment::empty_spans();
-    spans[0] = AlignedSpan::new(d_u32 - u32::from(l_u16), d_u32, l_u16);
-    spans[1] = AlignedSpan::new(a_u32, a_u32 + u32::from(r_u16), r_u16);
-    let mut junctions = MateAlignment::empty_juncs();
-    junctions[0] = CandidateJunction::new(d_u32, a_u32, l_u16, r_u16, strand);
+    let (d_u32, a_u32) = (u32::try_from(du).ok()?, u32::try_from(au).ok()?);
+    let (l_u16, r_u16) = (
+        u16::try_from(left_len).ok()?,
+        u16::try_from(right_len).ok()?,
+    );
+    let sp0 = AlignedSpan::new(d_u32 - u32::from(l_u16), d_u32, l_u16);
     #[expect(clippy::cast_possible_truncation, reason = "r_range <= 192 fits in u8")]
-    Some(MateAlignment {
-        chrom_id: meta.0,
-        is_rc: meta.1,
-        nh: 1,
-        edit_distance: scores.0,
-        core_edits: scores.1,
-        alt_matches: scores.2,
-        soft_clipped: scores.3,
-        r_start: r_range.0 as u8,
-        r_end: r_range.1 as u8,
-        indel_r_pos: 0,
-        indel_delta: 0,
-        tier,
-        span_cnt: 2,
-        spans,
-        junc_cnt: 1,
-        junctions,
-    })
+    let mut m = MateAlignment::single_span(
+        (meta.0, meta.1, tier),
+        scores,
+        (r_range.0 as u8, r_range.1 as u8),
+        sp0,
+    );
+    m.span_cnt = 2;
+    m.spans[1] = AlignedSpan::new(a_u32, a_u32 + u32::from(r_u16), r_u16);
+    m.junc_cnt = 1;
+    m.junctions[0] = CandidateJunction::new(d_u32, a_u32, l_u16, r_u16, strand);
+    Some(m)
 }
 
 pub(crate) fn scan_bitplane_pattern(
@@ -512,25 +479,87 @@ pub(crate) fn build_10mer_pattern(read: &PackedRead2Bit, start: usize) -> BitPat
     BitPattern { lo, hi, len: 10 }
 }
 
-#[inline]
-pub(crate) fn should_skip_scalar_myers(
-    read: &PackedRead2Bit,
+pub(crate) fn try_banded_single_indel_gapped(
+    ctx: &CoreContext<'_>,
     core: (usize, usize),
-    total_errs: usize,
-    probed_no_indel: bool,
-) -> bool {
-    let m = usize::from(read.len);
-    let core_len = core.1.saturating_sub(core.0);
-    if is_adapter_3p_at(read, core.1)
-        || (core.0 >= 9 && is_adapter_5p_at(read, core.0 - 9))
-        || is_adapter_5p_at(read, 0)
+    best: &mut Option<MateAlignment>,
+) {
+    let m = usize::from(ctx.read.len);
+    if m < 12
+        || is_adapter_3p_at(ctx.read, core.1)
+        || (core.0 >= 9 && is_adapter_5p_at(ctx.read, core.0 - 9))
+        || is_adapter_5p_at(ctx.read, 0)
     {
-        return true;
+        return;
     }
-    if core_len < 25 && total_errs * 2 > m {
-        return true;
+    for delta in [-1i8, 1, -2, 2, -3, 3, -4, 4, -5, 5] {
+        let d = i64::from(delta);
+        eval_single_indel_pair(ctx, (ctx.diag, ctx.diag + d), delta, best);
+        eval_single_indel_pair(ctx, (ctx.diag - d, ctx.diag), delta, best);
     }
-    probed_no_indel && m >= 64 && total_errs * 3 > m
+}
+
+fn eval_single_indel_pair(
+    ctx: &CoreContext<'_>,
+    diags: (i64, i64),
+    delta: i8,
+    best: &mut Option<MateAlignment>,
+) {
+    let (d_l, d_r) = diags;
+    let (m, ins) = (
+        usize::from(ctx.read.len),
+        usize::try_from((-delta).max(0)).unwrap_or(0),
+    );
+    let g_stop = d_r + i64::try_from(m).unwrap_or(0);
+    if d_l < 0 || g_stop <= d_l || g_stop > i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0) {
+        return;
+    }
+    let (ew_l, aw_l) = if d_l == ctx.diag {
+        (ctx.err_words, ctx.alt_words)
+    } else {
+        compute_genomic_diff_words(ctx.chr, ctx.read, d_l)
+    };
+    let (ew_r, aw_r) = if d_r == ctx.diag {
+        (ctx.err_words, ctx.alt_words)
+    } else {
+        compute_genomic_diff_words(ctx.chr, ctx.read, d_r)
+    };
+    let (split, ed_sum) = best_full_indel_split(&ew_l, &ew_r, m, ins);
+    let (ed_u8, indel_bp) = (
+        u8::try_from(ed_sum).unwrap_or(u8::MAX),
+        delta.unsigned_abs(),
+    );
+    let score = ed_u8.saturating_add(1 + (indel_bp >> 2));
+    if score <= ctx.cfg.max_edits_for_len(ctx.read.len)
+        && ed_sum * 8 <= m
+        && let (Ok(s_u32), Ok(e_u32), Ok(b_u8)) = (
+            u32::try_from(d_l),
+            u32::try_from(g_stop),
+            u8::try_from(split),
+        )
+    {
+        let core_ed = ed_u8.saturating_add(indel_bp);
+        let alts = count_range_ones(&aw_l, 0, split) + count_range_ones(&aw_r, split + ins, m);
+        let alt_cnt = u8::try_from(alts).unwrap_or(0);
+        let span = AlignedSpan::new(s_u32, e_u32, u16::from(ctx.read.len));
+        let meta = (ctx.chrom_id, ctx.is_rc, RealignTier::Tier1AMicroWfa);
+        let mut cand =
+            MateAlignment::single_span(meta, (score, core_ed, alt_cnt, 0), (0, ctx.read.len), span);
+        (cand.indel_r_pos, cand.indel_delta) = (b_u8, delta);
+        update_best_mate(best, cand);
+    }
+}
+
+fn best_full_indel_split(ew_l: &[u64; 3], ew_r: &[u64; 3], m: usize, ins: usize) -> (usize, usize) {
+    let mut cur = count_range_ones(ew_l, 0, 1) + count_range_ones(ew_r, 1 + ins, m);
+    let (mut best_b, mut best_ed) = (1usize, cur);
+    for b in 1..(m - ins - 1) {
+        cur = cur + usize::from(bit_at(ew_l, b)) - usize::from(bit_at(ew_r, b + ins));
+        if cur < best_ed {
+            (best_b, best_ed) = (b + 1, cur);
+        }
+    }
+    (best_b, best_ed)
 }
 
 pub(crate) fn project_template_segments(
@@ -543,17 +572,16 @@ pub(crate) fn project_template_segments(
     [CandidateJunction; MAX_MATE_JUNCS],
     u8,
 ) {
-    let q_s = u32::from(tpl_range.0);
-    let q_e = q_s + u32::from(tpl_range.1);
-    let mut spans = MateAlignment::empty_spans();
-    let mut junctions = MateAlignment::empty_juncs();
+    let (q_s, q_e) = (u32::from(tpl_range.0), u32::from(tpl_range.0 + tpl_range.1));
+    let (mut spans, mut junctions) = (MateAlignment::empty_spans(), MateAlignment::empty_juncs());
     let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
 
     for seg in segments {
-        let s_s = u32::from(seg.tpl_offset);
-        let s_e = s_s + u32::from(seg.len);
-        let ov_s = q_s.max(s_s);
-        let ov_e = q_e.min(s_e);
+        let (s_s, s_e) = (
+            u32::from(seg.tpl_offset),
+            u32::from(seg.tpl_offset + seg.len),
+        );
+        let (ov_s, ov_e) = (q_s.max(s_s), q_e.min(s_e));
         if ov_e > ov_s && s_cnt < MAX_MATE_SPANS {
             let g_s = seg.genomic_start + (ov_s - s_s);
             let len_u16 = u16::try_from(ov_e - ov_s).unwrap_or(0);
@@ -569,12 +597,11 @@ pub(crate) fn project_template_segments(
             s_cnt += 1;
         }
     }
-    (
-        spans,
+    let (sc, jc) = (
         u8::try_from(s_cnt).unwrap_or(0),
-        junctions,
         u8::try_from(j_cnt).unwrap_or(0),
-    )
+    );
+    (spans, sc, junctions, jc)
 }
 
 #[inline]

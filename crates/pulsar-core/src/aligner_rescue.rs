@@ -37,6 +37,7 @@ struct LeftOverhangHit {
     strand: SpliceStrand,
     edits: u8,
     alts: u8,
+    pen: u8,
 }
 
 #[derive(Copy, Clone)]
@@ -50,6 +51,7 @@ struct RightOverhangHit {
     second: Option<(CandidateJunction, AlignedSpan)>,
     edits: u8,
     alts: u8,
+    pen: u8,
 }
 
 pub(crate) fn build_core_or_spliced_candidate(
@@ -121,10 +123,11 @@ fn assemble_rescued_mate(
     let mid_ed = u8::try_from(count_range_ones(&ctx.err_words, core_l, core_r)).unwrap_or(u8::MAX);
     let mid_alt = u8::try_from(count_range_ones(&ctx.alt_words, core_l, core_r)).unwrap_or(0);
     let mid_c = (mid_start, mid_stop, mid_len);
-    let (spans, s_cnt, juncs, j_cnt, (core_edits, alt_matches)) =
+    let (spans, s_cnt, juncs, j_cnt, (core_edits, alt_matches, pen)) =
         pack_rescued_spans(mid_c, (mid_ed, mid_alt), left_hit, right_hit);
 
-    let (score, soft_clipped) = score_with_softclip(ctx.read, r_start, r_end, core_edits);
+    let (score, soft_clipped) =
+        score_with_softclip(ctx.read, r_start, r_end, core_edits.saturating_add(pen));
     if score > ctx.cfg.max_edits_for_len(ctx.read.len)
         || (soft_clipped > 0 && j_cnt == 0 && usize::from(core_edits) * 8 > aligned_len)
     {
@@ -150,16 +153,24 @@ fn assemble_rescued_mate(
     })
 }
 
+type RescuedSpansLayout = (
+    [AlignedSpan; 6],
+    u8,
+    [CandidateJunction; 5],
+    u8,
+    (u8, u8, u8),
+);
+
 fn pack_rescued_spans(
     mid: (u32, u32, u16),
     mid_scores: (u8, u8),
     left_hit: Option<LeftOverhangHit>,
     right_hit: Option<RightOverhangHit>,
-) -> ([AlignedSpan; 6], u8, [CandidateJunction; 5], u8, (u8, u8)) {
+) -> RescuedSpansLayout {
     let mut spans = MateAlignment::empty_spans();
     let mut juncs = MateAlignment::empty_juncs();
     let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
-    let (mut core_edits, mut alt_matches) = mid_scores;
+    let (mut core_edits, mut alt_matches, mut pen) = (mid_scores.0, mid_scores.1, 0u8);
 
     if let Some(lh) = left_hit {
         spans[s_cnt] = lh.span;
@@ -169,6 +180,7 @@ fn pack_rescued_spans(
         j_cnt += 1;
         core_edits = core_edits.saturating_add(lh.edits);
         alt_matches = alt_matches.saturating_add(lh.alts);
+        pen = pen.saturating_add(lh.pen);
     }
     spans[s_cnt] = AlignedSpan::new(mid.0, mid.1, mid.2);
     s_cnt += 1;
@@ -187,13 +199,14 @@ fn pack_rescued_spans(
         }
         core_edits = core_edits.saturating_add(rh.edits);
         alt_matches = alt_matches.saturating_add(rh.alts);
+        pen = pen.saturating_add(rh.pen);
     }
     (
         spans,
         u8::try_from(s_cnt).unwrap_or(0),
         juncs,
         u8::try_from(j_cnt).unwrap_or(0),
-        (core_edits, alt_matches),
+        (core_edits, alt_matches, pen),
     )
 }
 
@@ -283,6 +296,7 @@ fn eval_right_splice(
             second: Some((j2, sp2)),
             edits: ed1.saturating_add(ed2),
             alts: alt1.saturating_add(alt2),
+            pen: 0,
         });
     }
 
@@ -300,6 +314,7 @@ fn eval_right_splice(
         second: None,
         edits: ed1,
         alts: alt1,
+        pen: 0,
     })
 }
 
@@ -400,7 +415,7 @@ fn eval_denovo_right_hit(
         } else {
             DE_NOVO_INTRON_PENALTY
         };
-        hit.edits = hit.edits.saturating_add(pen);
+        hit.pen = pen;
         if best.is_none_or(|(bq, _)| qual > bq) {
             *best = Some((qual, hit));
         }
@@ -482,6 +497,7 @@ fn eval_left_splice(
         strand,
         edits: ed,
         alts: alt,
+        pen: 0,
     })
 }
 
@@ -551,7 +567,7 @@ fn eval_denovo_left_hit(
         } else {
             DE_NOVO_INTRON_PENALTY
         };
-        hit.edits = hit.edits.saturating_add(pen);
+        hit.pen = pen;
         if best.is_none_or(|(bq, _)| qual > bq) {
             *best = Some((qual, hit));
         }
@@ -624,18 +640,19 @@ fn step_overhang_base(
     gp: usize,
     state: &mut (i32, u8, u8),
 ) {
-    if ((read.hq_mask[rp >> 6] >> (rp & 63)) & 1) == 0 {
-        state.0 -= 2;
-        state.1 = state.1.saturating_add(1);
+    let q_valid = ((read.n_mask[rp >> 6] >> (rp & 63)) & 1) == 0;
+    let hq = ((read.hq_mask[rp >> 6] >> (rp & 63)) & 1) != 0;
+    let (matched, is_alt) = if q_valid {
+        base_matches_dual(chr, read, rp, gp)
     } else {
-        let (matched, is_alt) = base_matches_dual(chr, read, rp, gp);
-        if matched {
-            state.0 += 1;
-            state.2 = state.2.saturating_add(u8::from(is_alt));
-        } else {
-            state.0 -= 3;
-            state.1 = state.1.saturating_add(1);
-        }
+        (false, false)
+    };
+    if matched {
+        state.0 += i32::from(hq);
+        state.2 = state.2.saturating_add(u8::from(is_alt));
+    } else {
+        state.0 -= if hq { 3 } else { 2 };
+        state.1 = state.1.saturating_add(1);
     }
 }
 

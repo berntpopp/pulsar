@@ -2,15 +2,13 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex, is_acgt};
 use crate::aligner_denovo::{
-    discover_local_indel_diag, project_template_segments, should_skip_scalar_myers,
+    discover_local_indel_diag, project_template_segments, try_banded_single_indel_gapped,
     try_bridged_indel_softclip,
 };
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
 use crate::index::RefAltCacheBlock;
-use crate::realign::{
-    BucketReadQuery, MAX_TEMPLATE_LEN, RealignTier, SplicedLocusTemplate, verify_single_query,
-};
+use crate::realign::{RealignTier, SplicedLocusTemplate};
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
@@ -111,16 +109,56 @@ impl MateAlignment {
         }
     }
 
-    /// `STAR`-compatible `MAPQ` derived from best-tie multiplicity `NH` (`1 -> 60, 2 -> 3, 3..=4 -> 1, >=5 -> 0`).
+    /// `STAR`-compatible `MAPQ` derived from best-tie multiplicity `NH` and alignment score margin.
     #[inline]
     #[must_use]
     pub const fn mapq(&self) -> u8 {
         match self.nh {
-            0 | 1 => 60,
+            0 | 1 => {
+                if self.edit_distance <= 10 {
+                    60
+                } else {
+                    let pen = self.edit_distance.saturating_sub(10).saturating_mul(3);
+                    if pen >= 50 { 10 } else { 60 - pen }
+                }
+            }
             2 => 3,
             3 | 4 => 1,
             _ => 0,
         }
+    }
+
+    /// Exact `SAM` `NM` edit distance against the linear reference (`core_edits + alt_matches`).
+    #[inline]
+    #[must_use]
+    pub const fn nm(&self) -> u8 {
+        self.core_edits.saturating_add(self.alt_matches)
+    }
+
+    /// Alignment score (`AS:i`) for `SAM`/`BAM` output.
+    #[inline]
+    #[must_use]
+    pub const fn as_score(&self) -> u8 {
+        self.r_end
+            .saturating_sub(self.r_start)
+            .saturating_sub(self.edit_distance.saturating_mul(2))
+    }
+
+    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
+    #[inline]
+    #[must_use]
+    pub const fn is_proper_pair(&self, other: &Self) -> bool {
+        if self.chrom_id != other.chrom_id || self.is_rc == other.is_rc {
+            return false;
+        }
+        let (fwd, rev) = if self.is_rc {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        fwd.start_pos() <= rev.end_pos()
+            && rev.start_pos() >= fwd.start_pos()
+            && rev.end_pos().saturating_sub(fwd.start_pos()) <= 504_000
     }
 
     /// Active exonic spans (`0..span_cnt`).
@@ -360,21 +398,25 @@ fn try_full_virtual_gapped(
     if best.as_ref().is_some_and(|b| b.edit_distance <= 1) {
         return;
     }
-    let band = best
-        .as_ref()
-        .map_or(cfg.max_edits, |b| b.edit_distance.min(cfg.max_edits));
-    #[expect(clippy::cast_sign_loss, reason = "diag >= 0 checked by in_bounds")]
-    let stagger = u16::try_from(diag as u32).unwrap_or(0);
-    let q = BucketReadQuery {
-        read: *read,
-        stagger_offset: stagger,
-    };
-    let res = verify_single_query(&win.template, &q, cfg.max_subs_tier0, band);
-    let sc = (res.edit_distance, res.edit_distance, res.vcf_alt_matches, 0);
-    if res.edit_distance <= band
-        && let Some(c) = build_virtual_mate(win, is_rc, (diag, 0, m), sc, res.tier)
-    {
-        update_best_mate(best, c);
+    let tpl_len = i32::from(win.template.len);
+    let m_i32 = i32::try_from(m).unwrap_or(0);
+    for shift in [-1i32, 1, -2, 2, -3, 3, -4, 4, -5, 5] {
+        let d_s = diag + shift;
+        if d_s < 0 || d_s + m_i32 > tpl_len {
+            continue;
+        }
+        let (ew, aw) = compute_template_diff_words(&win.template, read, d_s);
+        let errs = count_range_ones(&ew, 0, m);
+        if errs <= usize::from(cfg.max_edits) {
+            let (ed, alts) = (
+                u8::try_from(errs).unwrap_or(u8::MAX),
+                u8::try_from(count_range_ones(&aw, 0, m)).unwrap_or(0),
+            );
+            let tier = RealignTier::Tier1AMicroWfa;
+            if let Some(c) = build_virtual_mate(win, is_rc, (d_s, 0, m), (ed, ed, alts, 0), tier) {
+                update_best_mate(best, c);
+            }
+        }
     }
 }
 
@@ -462,23 +504,22 @@ pub(crate) fn verify_genomic_candidate(
         alt_words,
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
-    let mut probed_no_indel = false;
     if !best
         .as_ref()
         .is_some_and(|b| b.junc_cnt > 0 && b.soft_clipped == 0)
     {
         if cand.diag2 != cand.diag1 {
-            try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, true), core, &mut best);
-        } else if core.0 >= 11 || m.saturating_sub(core.1) >= 10 {
-            if let Some(alt) = discover_local_indel_diag(chr, read, diag, core) {
-                try_bridged_indel_softclip(&ctx, alt, core, &mut best);
-            } else {
-                probed_no_indel = true;
-            }
+            let is_right = cand.anchor2 > cand.anchor1;
+            try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, is_right), core, &mut best);
+        }
+        if best.as_ref().is_none_or(|b| b.indel_delta == 0)
+            && (core.0 >= 11 || m.saturating_sub(core.1) >= 10)
+            && let Some(alt) = discover_local_indel_diag(chr, read, diag, core)
+        {
+            try_bridged_indel_softclip(&ctx, alt, core, &mut best);
         }
     }
-    let info = (total_errs, in_bounds, probed_no_indel);
-    try_full_genomic_gapped(index, &ctx, info, core, &mut best);
+    try_full_genomic_gapped(&ctx, (total_errs, in_bounds), core, &mut best);
     best
 }
 
@@ -492,13 +533,12 @@ fn is_fast_tier0_hit(err_words: &[u64; 3], total_errs: usize, m: usize, max_subs
 }
 
 fn try_full_genomic_gapped(
-    index: &VariantSplicedIndex,
     ctx: &CoreContext<'_>,
-    info: (usize, bool, bool),
+    info: (usize, bool),
     core: (usize, usize),
     best: &mut Option<MateAlignment>,
 ) {
-    let (total_errs, in_bounds, probed_no_indel) = info;
+    let (total_errs, in_bounds) = info;
     let (m, len_u16) = (usize::from(ctx.read.len), u16::from(ctx.read.len));
     if in_bounds
         && best.as_ref().is_none_or(|b| b.indel_delta == 0)
@@ -514,43 +554,12 @@ fn try_full_genomic_gapped(
             MateAlignment::single_span(meta, (ed, ed, alts, 0), (0, ctx.read.len), span),
         );
     }
-    if best
-        .as_ref()
-        .is_some_and(|b| b.edit_distance <= 1 || b.junc_cnt > 0 || b.indel_delta != 0)
-        || ctx.diag < -16
+    if total_errs > 0
+        && !best
+            .as_ref()
+            .is_some_and(|b| b.junc_cnt > 0 || (b.indel_delta != 0 && b.soft_clipped == 0))
     {
-        return;
-    }
-    let band = best.as_ref().map_or(ctx.cfg.max_edits, |b| {
-        b.edit_distance.min(ctx.cfg.max_edits)
-    });
-    if band > 3 && should_skip_scalar_myers(ctx.read, core, total_errs, probed_no_indel) {
-        return;
-    }
-    let diag_u32 = u32::try_from(ctx.diag.max(0)).unwrap_or(0);
-    let tpl_g_start = diag_u32.saturating_sub(16);
-    let stagger = u16::try_from(diag_u32 - tpl_g_start).unwrap_or(0);
-    let tpl_len = (m + 48).min(MAX_TEMPLATE_LEN);
-    let Some((tpl, actual_start)) = index.make_genomic_template(ctx.chrom_id, tpl_g_start, tpl_len)
-    else {
-        return;
-    };
-    let q = BucketReadQuery {
-        read: *ctx.read,
-        stagger_offset: stagger,
-    };
-    let res = verify_single_query(&tpl, &q, ctx.cfg.max_subs_tier0, band);
-    if res.edit_distance <= band {
-        let g_pos = actual_start + u32::from(stagger);
-        let sc = (res.edit_distance, res.edit_distance, res.vcf_alt_matches, 0);
-        let span = AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16);
-        let cand = MateAlignment::single_span(
-            (ctx.chrom_id, ctx.is_rc, res.tier),
-            sc,
-            (0, ctx.read.len),
-            span,
-        );
-        update_best_mate(best, cand);
+        try_banded_single_indel_gapped(ctx, core, best);
     }
 }
 
@@ -559,10 +568,8 @@ pub(crate) fn compute_genomic_diff_words(
     read: &PackedRead2Bit,
     diag: i64,
 ) -> ([u64; 3], [u64; 3]) {
-    let m = usize::from(read.len);
-    let chr_len = chr.ref_seq.len();
-    let mut err_words = [0u64; 3];
-    let mut alt_words = [0u64; 3];
+    let (m, chr_len) = (usize::from(read.len), chr.ref_seq.len());
+    let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
     for w in 0..3 {
         let base_i = w * 64;
         let valid = m.saturating_sub(base_i).min(64);
@@ -581,11 +588,11 @@ pub(crate) fn compute_genomic_diff_words(
                     r_ok &= !(1u64 << b);
                 }
             }
-            let hq = read.hq_mask[w] & r_ok;
+            let valid_both = (!read.n_mask[w]) & r_ok & valid_mask;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
             let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
-            err_words[w] = ((ref_diff & alt_diff) | !hq) & valid_mask;
-            alt_words[w] = (ref_diff & !alt_diff) & hq;
+            err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
+            alt_words[w] = (ref_diff & !alt_diff) & valid_both;
         } else {
             (err_words[w], alt_words[w]) = boundary_genomic_word(chr, read, w, valid, g_w);
         }
@@ -604,12 +611,12 @@ fn boundary_genomic_word(
     let chr_len_i = i64::try_from(chr.ref_seq.len()).unwrap_or(0);
     for b in 0..valid {
         let gi = g_w + i64::try_from(b).unwrap_or(0);
-        let hq = ((read.hq_mask[w] >> b) & 1) != 0;
+        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
         let Ok(gu) = usize::try_from(gi) else {
             ew |= 1u64 << b;
             continue;
         };
-        if !hq || gi >= chr_len_i || !is_acgt(chr.ref_seq[gu]) {
+        if !q_valid || gi >= chr_len_i || !is_acgt(chr.ref_seq[gu]) {
             ew |= 1u64 << b;
             continue;
         }
@@ -628,10 +635,8 @@ fn compute_template_diff_words(
     read: &PackedRead2Bit,
     diag: i32,
 ) -> ([u64; 3], [u64; 3]) {
-    let m = usize::from(read.len);
-    let tpl_len = usize::from(tpl.len);
-    let mut err_words = [0u64; 3];
-    let mut alt_words = [0u64; 3];
+    let (m, tpl_len) = (usize::from(read.len), usize::from(tpl.len));
+    let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
     for w in 0..3 {
         let base_i = w * 64;
         let valid = m.saturating_sub(base_i).min(64);
@@ -648,11 +653,11 @@ fn compute_template_diff_words(
             let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, tu);
             let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, tu);
             let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, tu);
-            let hq = read.hq_mask[w] & tv & valid_mask;
+            let valid_both = (!read.n_mask[w]) & tv & valid_mask;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
             let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
-            err_words[w] = ((ref_diff & alt_diff) | !hq) & valid_mask;
-            alt_words[w] = (ref_diff & !alt_diff) & hq;
+            err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
+            alt_words[w] = (ref_diff & !alt_diff) & valid_both;
         } else {
             (err_words[w], alt_words[w]) = boundary_template_word(tpl, read, w, valid, t_w);
         }
@@ -671,12 +676,12 @@ fn boundary_template_word(
     let tpl_len_i = i32::from(tpl.len);
     for b in 0..valid {
         let ti = t_w + i32::try_from(b).unwrap_or(0);
-        let hq = ((read.hq_mask[w] >> b) & 1) != 0;
+        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
         let Ok(tu) = usize::try_from(ti) else {
             ew |= 1u64 << b;
             continue;
         };
-        if !hq || ti >= tpl_len_i || ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) == 0 {
+        if !q_valid || ti >= tpl_len_i || ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) == 0 {
             ew |= 1u64 << b;
             continue;
         }
