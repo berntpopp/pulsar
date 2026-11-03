@@ -9,6 +9,7 @@ mod aligner_denovo;
 mod aligner_exec;
 pub mod aligner_long;
 mod aligner_long_chain;
+pub mod aligner_long_cigar;
 mod aligner_rescue;
 mod aligner_verify;
 pub mod binning;
