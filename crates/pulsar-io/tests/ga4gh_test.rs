@@ -146,12 +146,12 @@ fn test_format_sam_header() {
 }
 
 #[test]
-fn test_format_sam_record_mapped_spliced_forward_alt_h1() {
+fn test_format_sam_record_mapped_cases() {
     let spans = [
         AlignedSpan::new(100, 150, 50),
         AlignedSpan::new(250, 300, 50),
     ];
-    let spec = SamRecordSpec {
+    let spec1 = SamRecordSpec {
         qname: "read_001",
         flag: 0,
         rname: "chr22",
@@ -163,20 +163,16 @@ fn test_format_sam_record_mapped_spliced_forward_alt_h1() {
         strand: SpliceStrand::Forward,
         haplotype: HaplotypeTag::AltH1,
     };
-    let record = format_sam_record(&spec);
     assert_eq!(
-        record,
+        format_sam_record(&spec1),
         "read_001\t0\tchr22\t101\t60\t50M100N50M\t*\t0\t0\tACGT\tIIII\tNM:i:1\tXS:A:+\tHP:i:1"
     );
-}
 
-#[test]
-fn test_format_sam_record_mapped_deletion_bridged_reverse_ref_h2() {
-    let spans = [
+    let del_spans = [
         AlignedSpan::new(100, 150, 50),
         AlignedSpan::new(152, 200, 48),
     ];
-    let spec = SamRecordSpec {
+    let spec2 = SamRecordSpec {
         qname: "read_002",
         flag: 16,
         rname: "chr1",
@@ -184,20 +180,20 @@ fn test_format_sam_record_mapped_deletion_bridged_reverse_ref_h2() {
         seq: b"AACC",
         qual: b"FFFF",
         edit_distance: 2,
-        spans: &spans,
+        spans: &del_spans,
         strand: SpliceStrand::Reverse,
         haplotype: HaplotypeTag::RefH2,
     };
-    let record = format_sam_record(&spec);
     assert_eq!(
-        record,
+        format_sam_record(&spec2),
         "read_002\t16\tchr1\t101\t40\t50M2D48M\t*\t0\t0\tAACC\tFFFF\tNM:i:2\tXS:A:-\tHP:i:2"
     );
 }
 
 #[test]
-fn test_format_sam_record_unmapped_empty_spans() {
-    let spec = SamRecordSpec {
+fn test_format_sam_record_unmapped_and_single_cases() {
+    let single = [AlignedSpan::new(50, 150, 100)];
+    let unm1 = SamRecordSpec {
         qname: "read_unmapped",
         flag: 0,
         rname: "*",
@@ -209,53 +205,35 @@ fn test_format_sam_record_unmapped_empty_spans() {
         strand: SpliceStrand::Unknown,
         haplotype: HaplotypeTag::Unknown,
     };
-    let record = format_sam_record(&spec);
-    // Unmapped flag (0x4) set, POS = 0, MAPQ = 0, CIGAR = *, no tags
-    assert_eq!(record, "read_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII");
-}
+    assert_eq!(
+        format_sam_record(&unm1),
+        "read_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII"
+    );
 
-#[test]
-fn test_format_sam_record_unmapped_flag_set() {
-    let spans = [AlignedSpan::new(100, 150, 50)];
-    let spec = SamRecordSpec {
+    let unm2 = SamRecordSpec {
         qname: "read_unmapped_flag",
         flag: 4,
-        rname: "*",
-        mapq: 60,
-        seq: b"ACGT",
         qual: b"",
-        edit_distance: 0,
-        spans: &spans,
-        strand: SpliceStrand::Unknown,
-        haplotype: HaplotypeTag::Unknown,
+        spans: &single,
+        ..unm1
     };
-    let record = format_sam_record(&spec);
-    // With 0x4 flag set, treated as unmapped
     assert_eq!(
-        record,
+        format_sam_record(&unm2),
         "read_unmapped_flag\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*"
     );
-}
 
-#[test]
-fn test_format_sam_record_single_span_unphased() {
-    let spans = [AlignedSpan::new(50, 150, 100)];
-    let spec = SamRecordSpec {
+    let spec5 = SamRecordSpec {
         qname: "read_single",
-        flag: 0,
         rname: "chrX",
         mapq: 50,
         seq: b"A",
         qual: b"I",
-        edit_distance: 0,
-        spans: &spans,
+        spans: &single,
         strand: SpliceStrand::Forward,
-        haplotype: HaplotypeTag::Unknown,
+        ..unm1
     };
-    let record = format_sam_record(&spec);
-    // Single span -> no XS tag even though strand is Forward; Unknown haplotype -> no HP tag
     assert_eq!(
-        record,
+        format_sam_record(&spec5),
         "read_single\t0\tchrX\t51\t50\t100M\t*\t0\t0\tA\tI\tNM:i:0"
     );
 }
@@ -389,4 +367,322 @@ fn test_build_fraser2_records_and_format_fraser2_tsv() {
         tsv.contains("UDN_P1\tchr3\t4\t12\t+\t40\t5\t45\t")
             && tsv.contains("\tchr3-7-G-A\tga4gh:SQ.")
     );
+}
+
+fn rand_seq(n: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            b"ACGT"[usize::try_from((s >> 33) & 3).unwrap_or(0)]
+        })
+        .collect()
+}
+
+fn rc_seq(s: &[u8]) -> Vec<u8> {
+    s.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            x => x,
+        })
+        .collect()
+}
+
+fn pack_hq(s: &[u8]) -> (PackedRead2Bit, Vec<u8>) {
+    let q = vec![b'I'; s.len()];
+    (PackedRead2Bit::from_ascii(s, &q), q)
+}
+
+fn align_and_format_sam(
+    idx: &pulsar_core::aligner::VariantSplicedIndex,
+    names: &[&str],
+    r1: (PackedRead2Bit, Vec<u8>),
+    r2: (PackedRead2Bit, Vec<u8>),
+) -> Vec<Vec<String>> {
+    use pulsar_core::aligner::{AlignConfig, align_pair_mates};
+    use pulsar_io::fastq::FastqPair;
+
+    let cfg = AlignConfig::default();
+    let (m1, m2) = align_pair_mates(idx, &r1.0, &r2.0, &cfg);
+    let pair = FastqPair {
+        id: "q".to_owned(),
+        r1: r1.0,
+        r2: r2.0,
+        q1: r1.1,
+        q2: r2.1,
+    };
+    let mut out = String::new();
+    append_paired_sam_records(&mut out, &pair, (m1.as_ref(), m2.as_ref()), names);
+    out.lines()
+        .map(|l| l.split('\t').map(str::to_owned).collect())
+        .collect()
+}
+
+fn align_seqs(
+    idx: &pulsar_core::aligner::VariantSplicedIndex,
+    names: &[&str],
+    r1: &[u8],
+    r2: &[u8],
+) -> Vec<Vec<String>> {
+    align_and_format_sam(idx, names, pack_hq(r1), pack_hq(r2))
+}
+
+fn check_cigar_edits(rf: &[u8], pos1: usize, cigar: &str, seq: &[u8]) -> (usize, usize, bool) {
+    let (mut q, mut r, mut mm, mut indel) = (0usize, pos1 - 1, 0usize, false);
+    let mut num = 0usize;
+    for c in cigar.chars() {
+        if c.is_ascii_digit() {
+            num = num * 10 + (c as usize - '0' as usize);
+            continue;
+        }
+        match c {
+            'M' => {
+                for i in 0..num {
+                    if r + i >= rf.len() || rf[r + i] != seq[q + i] {
+                        mm += 1;
+                    }
+                }
+                q += num;
+                r += num;
+            }
+            'I' => {
+                q += num;
+                mm += num;
+                indel = true;
+            }
+            'D' => {
+                r += num;
+                mm += num;
+                indel = true;
+            }
+            'N' => r += num,
+            'S' => q += num,
+            _ => {}
+        }
+        num = 0;
+    }
+    (q, mm, indel)
+}
+
+fn parse_tag_usize(fields: &[String], prefix: &str) -> Option<usize> {
+    fields
+        .iter()
+        .find_map(|x| x.strip_prefix(prefix)?.parse().ok())
+}
+
+fn idx_contig(name: &str, seq: &[u8]) -> pulsar_core::aligner::IndexContig {
+    pulsar_core::aligner::IndexContig {
+        name: name.into(),
+        seq: seq.to_vec(),
+    }
+}
+
+#[test]
+fn test_e1_144_indel_placement_grid_cigar_matches_nm() {
+    use pulsar_core::aligner::VariantSplicedIndex;
+
+    let g = rand_seq(20_000, 7);
+    let idx = VariantSplicedIndex::build(&[idx_contig("c1", &g)], &[], &[]);
+    let mut bad = 0usize;
+    for &(kind, len) in &[
+        ("D", 1usize),
+        ("D", 2),
+        ("D", 3),
+        ("I", 1),
+        ("I", 2),
+        ("I", 3),
+    ] {
+        for k in (3..97).step_by(4) {
+            let p = 5000usize;
+            let read: Vec<u8> = if kind == "D" {
+                [&g[p..p + k], &g[p + k + len..p + 100 + len]].concat()
+            } else {
+                let ins: Vec<u8> = (0..len)
+                    .map(|i| if g[p + k + i] == b'A' { b'C' } else { b'A' })
+                    .collect();
+                [&g[p..p + k], &ins, &g[p + k..p + 100 - len]].concat()
+            };
+            let recs = align_seqs(&idx, &["c1"], &read, &rc_seq(&g[p + 250..p + 350]));
+            let f = &recs[0];
+            if f[2] == "*" {
+                bad += 1;
+                continue;
+            }
+            let pos: usize = f[3].parse().unwrap_or(0);
+            let nm = parse_tag_usize(f, "NM:i:").unwrap_or(usize::MAX);
+            let (ql, mm, has_indel) = check_cigar_edits(&g, pos, &f[5], f[9].as_bytes());
+            if ql != 100 || mm != nm || (!has_indel && mm > 2) {
+                bad += 1;
+            }
+        }
+    }
+    assert_eq!(
+        bad, 0,
+        "all 144 E1 indel placement cases must have consistent POS/CIGAR/NM"
+    );
+}
+
+#[test]
+fn test_e2_pair_retention_and_unmapped_mate() {
+    use pulsar_core::aligner::VariantSplicedIndex;
+
+    let (ga, gb) = (rand_seq(5_000, 11), rand_seq(5_000, 12));
+    let idx2 = VariantSplicedIndex::build(&[idx_contig("A", &ga), idx_contig("B", &gb)], &[], &[]);
+    let inter = align_seqs(
+        &idx2,
+        &["A", "B"],
+        &ga[1000..1100],
+        &rc_seq(&gb[2000..2100]),
+    );
+    assert_eq!((inter[0][2].as_str(), inter[0][3].as_str()), ("A", "1001"));
+    assert_eq!((inter[1][2].as_str(), inter[1][3].as_str()), ("B", "2001"));
+    assert_eq!(inter[0][1].parse::<u16>().unwrap_or(2) & 0x2, 0);
+    assert_eq!(inter[1][1].parse::<u16>().unwrap_or(2) & 0x2, 0);
+
+    let same_st = align_seqs(&idx2, &["A", "B"], &ga[1000..1100], &ga[1300..1400]);
+    assert_eq!(
+        (same_st[0][2].as_str(), same_st[0][3].as_str()),
+        ("A", "1001")
+    );
+    assert_eq!(
+        (same_st[1][2].as_str(), same_st[1][3].as_str()),
+        ("A", "1301")
+    );
+    assert_eq!(same_st[0][1].parse::<u16>().unwrap_or(2) & 0x2, 0);
+    assert_eq!(same_st[1][1].parse::<u16>().unwrap_or(2) & 0x2, 0);
+
+    let one_unm = align_seqs(&idx2, &["A", "B"], &ga[1000..1100], &[b'N'; 100]);
+    assert_eq!(
+        (one_unm[0][6].as_str(), one_unm[0][7].as_str()),
+        ("=", "1001")
+    );
+    assert_eq!(
+        (one_unm[1][2].as_str(), one_unm[1][3].as_str()),
+        ("A", "1001")
+    );
+    assert_eq!(
+        (one_unm[1][6].as_str(), one_unm[1][7].as_str()),
+        ("=", "1001")
+    );
+}
+
+#[test]
+fn test_e3_e7_multimapper_and_proper_pair_orientation() {
+    use pulsar_core::aligner::VariantSplicedIndex;
+
+    let mut gm = rand_seq(10_000, 21);
+    let rep = gm[2000..2600].to_vec();
+    gm[7000..7600].copy_from_slice(&rep);
+    let idx3 = VariantSplicedIndex::build(&[idx_contig("m", &gm)], &[], &[]);
+    let mm = align_seqs(&idx3, &["m"], &gm[7100..7200], &rc_seq(&gm[7300..7400]));
+    assert_eq!(mm[0][4], "3");
+    assert_eq!(parse_tag_usize(&mm[0], "NH:i:"), Some(2));
+    assert_eq!(parse_tag_usize(&mm[0], "HI:i:"), Some(1));
+    assert!(mm[0].iter().any(|t| t.starts_with("AS:i:")));
+
+    let g = rand_seq(20_000, 7);
+    let idx = VariantSplicedIndex::build(&[idx_contig("c1", &g)], &[], &[]);
+    let rf = align_seqs(&idx, &["c1"], &rc_seq(&g[8000..8100]), &g[8300..8400]);
+    assert_eq!(rf[0][1].parse::<u16>().unwrap_or(2) & 0x2, 0);
+    assert_eq!(rf[1][1].parse::<u16>().unwrap_or(2) & 0x2, 0);
+    let fr = align_seqs(&idx, &["c1"], &g[1000..1100], &rc_seq(&g[18000..18100]));
+    assert_ne!(fr[0][1].parse::<u16>().unwrap_or(0) & 0x2, 0);
+    assert_ne!(fr[1][1].parse::<u16>().unwrap_or(0) & 0x2, 0);
+}
+
+#[test]
+fn test_e4_e5_e6_e10_nm_vs_score_and_read_too_long() {
+    use pulsar_core::aligner::VariantSplicedIndex;
+
+    let g = rand_seq(20_000, 7);
+    let alt = if g[6050] == b'A' { b'G' } else { b'A' };
+    let snp = IndexSnp {
+        chrom_id: 0,
+        pos_0b: 6050,
+        alt_base: alt,
+    };
+    let idx = VariantSplicedIndex::build(&[idx_contig("c1", &g)], &[snp], &[]);
+
+    let mut q4 = vec![b'I'; 100];
+    (q4[50], q4[60]) = (b'#', b'#');
+    let r4 = (PackedRead2Bit::from_ascii(&g[3000..3100], &q4), q4);
+    let e4 = align_and_format_sam(&idx, &["c1"], r4, pack_hq(&rc_seq(&g[3200..3300])));
+    assert_eq!(parse_tag_usize(&e4[0], "NM:i:"), Some(0));
+
+    let mut read5 = g[6000..6100].to_vec();
+    read5[50] = alt;
+    let e5 = align_seqs(&idx, &["c1"], &read5, &rc_seq(&g[6200..6300]));
+    assert_eq!(parse_tag_usize(&e5[0], "NM:i:"), Some(1));
+    assert_eq!(parse_tag_usize(&e5[0], "HP:i:"), Some(1));
+
+    let read6 = [&g[4000..4080], b"AGATCGGAAGAGCACACGTC"].concat();
+    let e6 = align_seqs(&idx, &["c1"], &read6, &rc_seq(&g[4150..4250]));
+    assert_eq!(
+        (e6[0][5].as_str(), parse_tag_usize(&e6[0], "NM:i:")),
+        ("80M20S", Some(0))
+    );
+
+    let mut read10 = g[9000..9100].to_vec();
+    (read10[30], read10[70]) = (b'N', b'N');
+    let e10 = align_seqs(&idx, &["c1"], &read10, &rc_seq(&g[9200..9300]));
+    assert_eq!((e10[0][3].as_str(), e10[0][5].as_str()), ("9001", "100M"));
+    assert_eq!(parse_tag_usize(&e10[0], "NM:i:"), Some(2));
+    assert_eq!(parse_tag_usize(&e10[0], "HI:i:"), Some(1));
+    assert_eq!(parse_tag_usize(&e10[0], "AS:i:"), Some(96));
+
+    assert!(PackedRead2Bit::try_from_ascii(&[b'A'; 193]).is_err());
+    let fq1 = std::env::temp_dir().join(format!("pulsar_r1_193_{}.fq", std::process::id()));
+    let fq2 = std::env::temp_dir().join(format!("pulsar_r2_193_{}.fq", std::process::id()));
+    let body = format!("@r1\n{}\n+\n{}\n", "A".repeat(193), "I".repeat(193));
+    std::fs::write(&fq1, &body).unwrap();
+    std::fs::write(&fq2, &body).unwrap();
+    assert!(pulsar_io::ga4gh::read_fastq_pairs(&fq1, &fq2, None).is_err());
+    let _ = (std::fs::remove_file(&fq1), std::fs::remove_file(&fq2));
+}
+
+#[test]
+fn test_e8_e9_annotated_and_denovo_splice_junctions() {
+    use pulsar_core::aligner::{IndexTranscript, VariantSplicedIndex};
+
+    let mut gs = rand_seq(3000, 31);
+    gs[350..352].copy_from_slice(b"GT");
+    gs[598..600].copy_from_slice(b"AG");
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(100, 350), (600, 900)],
+    };
+    let idx8 = VariantSplicedIndex::build(&[idx_contig("s", &gs)], &[], &[tx]);
+    for (a, b) in [
+        (260, 40),
+        (300, 50),
+        (345, 95),
+        (255, 5),
+        (340, 90),
+        (260, 10),
+    ] {
+        let read = [&gs[a..350], &gs[600..600 + b]].concat();
+        let recs = align_seqs(&idx8, &["s"], &read, &rc_seq(&gs[700..800]));
+        assert_eq!(
+            (recs[0][3].as_str(), parse_tag_usize(&recs[0], "NM:i:")),
+            (&*(a + 1).to_string(), Some(0))
+        );
+        assert_eq!(recs[0][5], format!("{}M250N{}M", 350 - a, b));
+    }
+    let idx9 = VariantSplicedIndex::build(&[idx_contig("s", &gs)], &[], &[]);
+    for (a, b) in [(290, 40), (310, 60), (330, 80)] {
+        let read = [&gs[a..350], &gs[600..600 + b]].concat();
+        let recs = align_seqs(&idx9, &["s"], &read, &rc_seq(&gs[700..800]));
+        assert_eq!(
+            (recs[0][3].as_str(), parse_tag_usize(&recs[0], "NM:i:")),
+            (&*(a + 1).to_string(), Some(0))
+        );
+        assert_eq!(recs[0][5], format!("{}M250N{}M", 350 - a, b));
+    }
 }

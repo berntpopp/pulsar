@@ -101,7 +101,7 @@ pub(crate) fn tier0_scalar_one(
         let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, off);
         let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, off);
         let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, off);
-        let valid_hq = q.read.hq_mask[w] & tv & mask;
+        let valid_hq = (!q.read.n_mask[w]) & tv & mask;
         let diff_ref = (q.read.seq_lo[w] ^ rl) | (q.read.seq_hi[w] ^ rh);
         let diff_alt = (q.read.seq_lo[w] ^ al) | (q.read.seq_hi[w] ^ ah);
         let true_err = ((diff_ref & diff_alt) | !valid_hq) & mask;
@@ -116,16 +116,19 @@ pub(crate) fn tier0_scalar_one(
         alts += alt_hit.count_ones();
     }
     let non_hp = m < 16 || ((q.read.seq_lo[0] ^ (q.read.seq_lo[0] >> 1)) & 0xFF) != 0;
-    if errs == 0 || (errs <= u32::from(max_subs) && !edge_err && non_hp) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "errs <= 255 and alts <= 192"
-        )]
-        {
-            dst.edit_distance = errs as u8;
-            dst.vcf_alt_matches = alts as u8;
-            dst.tier = RealignTier::Tier0HammingVcf;
-        }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "errs <= 255 and alts <= 192"
+    )]
+    if errs == 0
+        || (errs <= u32::from(max_subs)
+            && !edge_err
+            && non_hp
+            && try_tier1a_microwfa_k3(tpl, q, (errs as u8) - 1).is_none())
+    {
+        dst.edit_distance = errs as u8;
+        dst.vcf_alt_matches = alts as u8;
+        dst.tier = RealignTier::Tier0HammingVcf;
     }
 }
 
@@ -189,7 +192,7 @@ unsafe fn tier0_u64x8_avx512(
         for l in 0..8 {
             ql_arr[l] = batch[l].read.seq_lo[w];
             qh_arr[l] = batch[l].read.seq_hi[w];
-            qv_arr[l] = batch[l].read.hq_mask[w];
+            qv_arr[l] = !batch[l].read.n_mask[w];
             let vb = usize::from(batch[l].read.len)
                 .saturating_sub(w * 64)
                 .min(64);
@@ -260,7 +263,7 @@ unsafe fn tier0_u64x8_avx512(
         alts,
         max_subs,
     };
-    commit_tier0_lanes(batch, &summary, out);
+    commit_tier0_lanes(tpl, batch, &summary, out);
 }
 
 struct Tier0LaneSummary {
@@ -272,6 +275,7 @@ struct Tier0LaneSummary {
 }
 
 fn commit_tier0_lanes(
+    tpl: &SplicedLocusTemplate,
     batch: &[BucketReadQuery],
     sum: &Tier0LaneSummary,
     out: &mut [BucketVerifyResult],
@@ -287,13 +291,16 @@ fn commit_tier0_lanes(
             || (last_vb >= 8 && (sum.true_errs[last_w][l] >> (last_vb - 8)) != 0);
         let non_hp =
             m < 16 || ((batch[l].read.seq_lo[0] ^ (batch[l].read.seq_lo[0] >> 1)) & 0xFF) != 0;
-        if sum.errs[l] == 0 || (sum.errs[l] <= u64::from(sum.max_subs) && !edge_err && non_hp) {
-            #[expect(clippy::cast_possible_truncation, reason = "errs <= max_subs <= 255")]
-            {
-                out[l].edit_distance = sum.errs[l] as u8;
-                out[l].vcf_alt_matches = sum.alts[l] as u8;
-                out[l].tier = RealignTier::Tier0HammingVcf;
-            }
+        #[expect(clippy::cast_possible_truncation, reason = "errs <= max_subs <= 255")]
+        if sum.errs[l] == 0
+            || (sum.errs[l] <= u64::from(sum.max_subs)
+                && !edge_err
+                && non_hp
+                && try_tier1a_microwfa_k3(tpl, &batch[l], (sum.errs[l] as u8) - 1).is_none())
+        {
+            out[l].edit_distance = sum.errs[l] as u8;
+            out[l].vcf_alt_matches = sum.alts[l] as u8;
+            out[l].tier = RealignTier::Tier0HammingVcf;
         }
     }
 }
@@ -433,7 +440,7 @@ fn vcf_lcp_advance(
         };
         let ql = PackedRead2Bit::slice_plane(&read.seq_lo, q_pos, rem);
         let qh = PackedRead2Bit::slice_plane(&read.seq_hi, q_pos, rem);
-        let qv = PackedRead2Bit::slice_plane(&read.hq_mask, q_pos, rem);
+        let qv = !PackedRead2Bit::slice_plane(&read.n_mask, q_pos, rem) & mask;
         let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, t_pos) & mask;
         let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, t_pos) & mask;
         let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, t_pos) & mask;

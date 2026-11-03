@@ -145,7 +145,7 @@ fn myers192_scalar_step(
     for w in 0..=last_w {
         let m_ref = !((q.read.seq_lo[w] ^ rl_mask) | (q.read.seq_hi[w] ^ rh_mask));
         let m_alt = !((q.read.seq_lo[w] ^ al_mask) | (q.read.seq_hi[w] ^ ah_mask));
-        let x = ((m_ref | m_alt) & q.read.hq_mask[w] & tv_mask) | vn[w];
+        let x = ((m_ref | m_alt) & (!q.read.n_mask[w]) & tv_mask) | vn[w];
         let (s1, c1) = (x & vp[w]).overflowing_add(vp[w]);
         let (s2, c2) = s1.overflowing_add(u64::from(add_carry));
         add_carry = c1 || c2;
@@ -228,7 +228,7 @@ unsafe fn tier1b_myers192_u64x8_avx512(
         for l in 0..8 {
             ql[l] = batch[l].read.seq_lo[w];
             qh[l] = batch[l].read.seq_hi[w];
-            lq[l] = !batch[l].read.hq_mask[w];
+            lq[l] = batch[l].read.n_mask[w];
         }
         q_lo[w] = load8(&ql);
         q_hi[w] = load8(&qh);
