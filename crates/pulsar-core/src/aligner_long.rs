@@ -276,13 +276,16 @@ pub fn align_long_read(
         } else {
             seq
         };
-        if let Some((spans, junctions, score)) = chain_locus_anchors(chr, oriented, &anchors, cfg) {
+        if let Some((spans, junctions, (q_start, q_end), score)) =
+            chain_locus_anchors(chr, oriented, &anchors, cfg)
+        {
             let cand = LongReadAlignment {
                 chrom_id,
                 is_rc,
                 start: spans.first().map_or(0, |s| s.start),
                 end: spans.last().map_or(0, |s| s.end),
-                q_end: u32::try_from(oriented.len()).unwrap_or(0),
+                q_start,
+                q_end: q_end.max(q_start),
                 mapq: 60,
                 chain_score: score,
                 dp_score: score,
@@ -294,19 +297,31 @@ pub fn align_long_read(
             update_best_long_cand(&mut best, &mut second_score, cand);
         }
     }
-    if let Some(ref mut win) = best {
-        let margin = (win.chain_score - second_score).max(0);
-        win.mapq = u8::try_from((margin * 2).clamp(1, 60)).unwrap_or(60);
+    finalize_best_long_cand(index, seq, &mut rc_cache, &mut best, second_score);
+    best
+}
+
+fn finalize_best_long_cand(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    rc_cache: &mut Option<Vec<u8>>,
+    best: &mut Option<LongReadAlignment>,
+    second_score: i32,
+) {
+    if let Some(win) = best {
+        win.mapq =
+            u8::try_from(((win.chain_score - second_score).max(0) * 2).clamp(1, 60)).unwrap_or(60);
         if let Some(chr) = index.chroms.get(usize::from(win.chrom_id)) {
-            let oriented: &[u8] = if win.is_rc {
-                rc_cache.get_or_insert_with(|| orient_seq(seq, true))
+            let oriented = if win.is_rc {
+                rc_cache
+                    .get_or_insert_with(|| orient_seq(seq, true))
+                    .as_slice()
             } else {
                 seq
             };
             populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
         }
     }
-    best
 }
 
 fn update_best_long_cand(

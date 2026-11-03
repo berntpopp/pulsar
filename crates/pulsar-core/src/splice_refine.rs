@@ -167,6 +167,7 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
             .zip(alignments.par_iter_mut())
             .for_each(|(read, aln_opt)| {
                 if let Some(aln) = aln_opt.as_mut()
+                    && aln.cigar.is_empty()
                     && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
                 {
                     let seq = orient_seq(read.as_ref(), aln.is_rc);
@@ -230,6 +231,9 @@ pub fn snap_noisy_long_junctions(
                     j.strand = c_st;
                     snapped += 1;
                 }
+            }
+            if snapped > 0 {
+                aln.cigar.clear();
             }
             snapped
         })
@@ -410,9 +414,12 @@ pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
             let aln = aln_opt.as_mut()?;
             let chr = index.chroms.get(usize::from(aln.chrom_id))?;
             let seq = orient_seq(read.as_ref(), aln.is_rc);
-            (try_rescue_right_softclip(&chr.ref_seq, &seq, aln, &novel_donors)
-                || try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors))
-            .then_some(1usize)
+            let rescued = try_rescue_right_softclip(&chr.ref_seq, &seq, aln, &novel_donors)
+                || try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors);
+            if rescued {
+                aln.cigar.clear();
+            }
+            rescued.then_some(1usize)
         })
         .sum()
 }
@@ -683,11 +690,6 @@ fn find_exon_a_end_q_offset(
     let lo = q_est.saturating_sub(20).max(9);
     let hi = (q_est + 20).min(seq.len());
     (lo..=hi)
-        .filter(|&q| {
-            seq[q - 9..q]
-                .iter()
-                .zip(probe.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        })
+        .filter(|&q| seq[q - 9..q].eq_ignore_ascii_case(probe))
         .min_by_key(|&q| q.abs_diff(q_est))
 }

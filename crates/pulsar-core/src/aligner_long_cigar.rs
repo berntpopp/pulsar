@@ -179,29 +179,19 @@ pub fn populate_long_alignment_cigar(
     aln: &mut LongReadAlignment,
 ) {
     if aln.spans.is_empty() || oriented_seq.is_empty() {
-        aln.q_start = 0;
-        aln.q_end = 0;
+        (aln.q_start, aln.q_end, aln.nm, aln.dp_score) = (0, 0, 0, 0);
         aln.cigar.clear();
-        aln.nm = 0;
-        aln.dp_score = 0;
         return;
     }
-    let bounds = resolve_exon_query_bounds(ref_seq, oriented_seq, &aln.spans);
+    let bounds = resolve_exon_query_bounds(ref_seq, oriented_seq, &aln.spans, aln.q_start as usize);
     let q_start = bounds.first().map_or(0, |b| b.0);
     let q_end = bounds
         .last()
         .map_or(oriented_seq.len(), |b| b.1)
         .max(q_start);
-
-    let mut cigar = Vec::with_capacity(aln.spans.len() * 3 + 2);
-    let mut nm = 0u32;
-    let mut dp_score = 0i32;
-
-    if let Ok(lead_s) = u32::try_from(q_start)
-        && lead_s > 0
-    {
-        push_cigar_op(&mut cigar, lead_s, CIGAR_OP_S);
-    }
+    let (mut cigar, mut nm, mut dp_score) =
+        (Vec::with_capacity(aln.spans.len() * 3 + 2), 0u32, 0i32);
+    push_cigar_op(&mut cigar, u32::try_from(q_start).unwrap_or(0), CIGAR_OP_S);
     for (k, &(r_a, r_b)) in bounds.iter().enumerate() {
         let (sp_start, sp_end) = (aln.spans[k].start, aln.spans[k].end);
         let g_a = (sp_start as usize).min(ref_seq.len());
@@ -236,9 +226,10 @@ fn resolve_exon_query_bounds(
     ref_seq: &[u8],
     seq: &[u8],
     spans: &[AlignedSpan],
+    q_start_hint: usize,
 ) -> Vec<(usize, usize)> {
     let mut bounds = Vec::with_capacity(spans.len());
-    let mut cur_q = locate_first_exon_q_start(ref_seq, seq, &spans[0]);
+    let mut cur_q = locate_first_exon_q_start(ref_seq, seq, &spans[0], q_start_hint);
     for i in 0..spans.len().saturating_sub(1) {
         let (span_a, span_b) = (&spans[i], &spans[i + 1]);
         let len_a = (span_a.end.saturating_sub(span_a.start)) as usize;
@@ -256,8 +247,13 @@ fn resolve_exon_query_bounds(
     bounds
 }
 
-fn locate_first_exon_q_start(ref_seq: &[u8], seq: &[u8], first_span: &AlignedSpan) -> usize {
-    if let Some(q) = find_exon_b_q_offset(ref_seq, seq, first_span, 0) {
+fn locate_first_exon_q_start(
+    ref_seq: &[u8],
+    seq: &[u8],
+    first_span: &AlignedSpan,
+    q_hint: usize,
+) -> usize {
+    if let Some(q) = find_exon_b_q_offset(ref_seq, seq, first_span, q_hint.saturating_sub(24)) {
         return q;
     }
     let g0 = first_span.start as usize;
@@ -266,15 +262,16 @@ fn locate_first_exon_q_start(ref_seq: &[u8], seq: &[u8], first_span: &AlignedSpa
         .min(ref_seq.len().saturating_sub(g0))
         .min(seq.len());
     if w < 6 {
-        return 0;
+        return q_hint.min(seq.len());
     }
     let probe = &ref_seq[g0..g0 + w];
-    let limit = (seq.len() - w).min(320);
-    (0..=limit)
+    let lo = q_hint.saturating_sub(64);
+    let hi = (seq.len() - w).min(if q_hint > 0 { q_hint + 64 } else { 320 });
+    (lo..=hi)
         .map(|q| (q, count_exact(&seq[q..q + w], probe)))
         .filter(|&(_, m)| m * 4 >= w * 3)
-        .max_by_key(|&(q, m)| (m * 8).saturating_sub(q >> 4))
-        .map_or(0, |(q, _)| q)
+        .max_by_key(|&(q, m)| (m * 8).saturating_sub(q.abs_diff(q_hint) >> 2))
+        .map_or_else(|| q_hint.min(seq.len()), |(q, _)| q)
 }
 
 fn locate_junction_q_split(
@@ -369,19 +366,23 @@ fn align_exon_block(
     }
     let q_mid = &q_slice[pref..m.saturating_sub(suff)];
     let t_mid = &t_slice[pref..n.saturating_sub(suff)];
-    if (q_mid.len() > 160 || t_mid.len() > 160)
+    if (q_mid.len() > 64 || t_mid.len() > 64)
         && let Some((qm_pos, tm_pos)) = find_mid_exact_tile(q_mid, t_mid)
     {
         align_exon_block(&q_mid[..qm_pos], &t_mid[..tm_pos], cigar, nm, dp_score);
-        push_cigar_op(cigar, 12, CIGAR_OP_M);
-        *dp_score += 24;
+        push_cigar_op(cigar, 10, CIGAR_OP_M);
+        *dp_score += 20;
         align_exon_block(
-            &q_mid[qm_pos + 12..],
-            &t_mid[tm_pos + 12..],
+            &q_mid[qm_pos + 10..],
+            &t_mid[tm_pos + 10..],
             cigar,
             nm,
             dp_score,
         );
+    } else if q_mid.len() > 160 || t_mid.len() > 160 {
+        let (qh, th) = (q_mid.len() >> 1, t_mid.len() >> 1);
+        align_exon_block(&q_mid[..qh], &t_mid[..th], cigar, nm, dp_score);
+        align_exon_block(&q_mid[qh..], &t_mid[th..], cigar, nm, dp_score);
     } else {
         banded_nw_traceback(q_mid, t_mid, cigar, nm, dp_score);
     }
@@ -397,7 +398,7 @@ fn has_mismatch_cluster(q_slice: &[u8], t_slice: &[u8]) -> bool {
     q_slice
         .windows(8)
         .zip(t_slice.windows(8))
-        .any(|(qw, tw)| count_exact(qw, tw) <= 4)
+        .any(|(qw, tw)| count_exact(qw, tw) <= 3)
 }
 
 fn trim_diagonal_ends(q_slice: &[u8], t_slice: &[u8]) -> (usize, usize, u32, u32) {
@@ -440,23 +441,25 @@ fn trim_diagonal_ends(q_slice: &[u8], t_slice: &[u8]) -> (usize, usize, u32, u32
 }
 
 fn find_mid_exact_tile(q_mid: &[u8], t_mid: &[u8]) -> Option<(usize, usize)> {
-    if q_mid.len() < 36 || t_mid.len() < 36 {
+    if q_mid.len() < 28 || t_mid.len() < 28 {
         return None;
     }
     let q_center = q_mid.len() >> 1;
-    for off in 0..16usize {
+    let max_off = (q_mid.len() >> 2).min(160);
+    let rad = q_mid.len().abs_diff(t_mid.len()).min(64) + 28;
+    for off in (0..=max_off).step_by(2) {
         for q_pos in [q_center.saturating_sub(off), q_center + off] {
-            if q_pos < 8 || q_pos + 20 > q_mid.len() {
+            if q_pos < 6 || q_pos + 16 > q_mid.len() {
                 continue;
             }
-            let probe = &q_mid[q_pos..q_pos + 12];
+            let probe = &q_mid[q_pos..q_pos + 10];
             let t_est = (q_pos * t_mid.len())
                 .checked_div(q_mid.len())
                 .unwrap_or(q_pos);
-            let lo = t_est.saturating_sub(24).max(8);
-            let hi = (t_est + 24).min(t_mid.len().saturating_sub(20));
+            let lo = t_est.saturating_sub(rad).max(6);
+            let hi = (t_est + rad).min(t_mid.len().saturating_sub(16));
             if let Some(t_pos) =
-                (lo..=hi).find(|&tp| t_mid[tp..tp + 12].eq_ignore_ascii_case(probe))
+                (lo..=hi).find(|&tp| t_mid[tp..tp + 10].eq_ignore_ascii_case(probe))
             {
                 return Some((q_pos, t_pos));
             }
@@ -610,23 +613,23 @@ fn format_long_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
     if qual.len() != read_len || qual.is_empty() {
         return "*".to_owned();
     }
-    if is_rc {
-        let rev: Vec<u8> = qual.iter().rev().copied().collect();
-        String::from_utf8_lossy(&rev).into_owned()
+    let bytes: Vec<u8> = if is_rc {
+        qual.iter().rev().copied().collect()
     } else {
-        String::from_utf8_lossy(qual).into_owned()
-    }
+        qual.to_vec()
+    };
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn infer_xs_strand_char(aln: &LongReadAlignment) -> char {
-    for j in &aln.junctions {
-        match j.strand {
-            SpliceStrand::Forward => return '+',
-            SpliceStrand::Reverse => return '-',
-            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
-        }
-    }
-    if aln.is_rc { '-' } else { '+' }
+    aln.junctions
+        .iter()
+        .find_map(|j| match j.strand {
+            SpliceStrand::Forward => Some('+'),
+            SpliceStrand::Reverse => Some('-'),
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => None,
+        })
+        .unwrap_or(if aln.is_rc { '-' } else { '+' })
 }
 
 pub(crate) fn orient_seq(raw: &[u8], is_rc: bool) -> Vec<u8> {
@@ -657,8 +660,10 @@ pub(crate) fn is_canonical_splice_motif(ref_seq: &[u8], d_pos: u32, a_pos: u32) 
     if d + 2 > ref_seq.len() || a < 2 || a > ref_seq.len() {
         return false;
     }
-    let dm = [ref_seq[d] | 0x20, ref_seq[d + 1] | 0x20];
-    let am = [ref_seq[a - 2] | 0x20, ref_seq[a - 1] | 0x20];
+    let (dm, am) = (
+        [ref_seq[d] | 0x20, ref_seq[d + 1] | 0x20],
+        [ref_seq[a - 2] | 0x20, ref_seq[a - 1] | 0x20],
+    );
     matches!((&dm, &am), (b"gt" | b"gc", b"ag") | (b"ct", b"ac" | b"gc"))
 }
 
@@ -673,14 +678,8 @@ pub(crate) fn find_exon_b_q_offset(
         return None;
     }
     let probe = &ref_seq[r_start..r_start + 9];
-    let win = if q_min == 0 { 320 } else { 32 };
-    let limit = (seq.len() - 9).min(q_min + win);
-    (q_min..=limit).find(|&q| {
-        seq[q..q + 9]
-            .iter()
-            .zip(probe.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
+    let limit = (seq.len() - 9).min(q_min + if q_min == 0 { 320 } else { 32 });
+    (q_min..=limit).find(|&q| seq[q..q + 9].eq_ignore_ascii_case(probe))
 }
 
 #[inline]
