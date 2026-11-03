@@ -290,7 +290,8 @@ fn eval_single_sgnex_sample(
         }
     }
     let records = read_long_fastq(&fq_path, max_reads)?;
-    let bam = read_bam_fragments(&bam_path, 64)?;
+    let mut bam = read_bam_fragments(&bam_path, 64)?;
+    remap_bam_chroms_to_index(index, &records, max_reads.is_some(), &mut bam);
     let seqs: Vec<&[u8]> = records.iter().map(|r| r.seq.as_slice()).collect();
 
     let t_aln = Instant::now();
@@ -342,6 +343,44 @@ fn eval_single_sgnex_sample(
         mbp_per_sec: (total_bases as f64 / 1_000_000.0) / sec,
     };
     Ok((metrics, summary.jaccard_rows))
+}
+
+fn remap_bam_chroms_to_index(
+    index: &VariantSplicedIndex,
+    records: &[LongFastqRecord],
+    filter_qnames: bool,
+    bam: &mut pulsar_io::bam_min::BamFragmentSummary,
+) {
+    if filter_qnames {
+        let allowed: FxHashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        bam.frag_loci_by_qname
+            .retain(|qname, _| allowed.contains(qname.as_str()));
+    }
+    if bam.ref_names.is_empty() {
+        return;
+    }
+    let map: Vec<u8> = bam
+        .ref_names
+        .iter()
+        .map(|bname| {
+            let bare_b = bname.strip_prefix("chr").unwrap_or(bname);
+            index
+                .chroms
+                .iter()
+                .position(|c| c.name.strip_prefix("chr").unwrap_or(&c.name) == bare_b)
+                .and_then(|idx| u8::try_from(idx).ok())
+                .unwrap_or(u8::MAX)
+        })
+        .collect();
+    for val in bam.frag_loci_by_qname.values_mut() {
+        val.0 = map.get(usize::from(val.0)).copied().unwrap_or(u8::MAX);
+    }
+    for frag in &mut bam.fragments {
+        frag.chrom_id = map
+            .get(usize::from(frag.chrom_id))
+            .copied()
+            .unwrap_or(u8::MAX);
+    }
 }
 
 /// Compare PULSAR long-read loci against `minimap2` oracle loci with strict chromosome checking (`#7`).
