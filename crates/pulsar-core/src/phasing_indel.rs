@@ -375,17 +375,21 @@ fn count_locus_coverage_and_phase(
             cov += 1;
         }
     }
-    let (mut h1, mut h2, mut ps_best) = (0u32, 0u32, None);
+    let mut by_ps: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
     for &(r_idx, _) in alt_reads {
         if let Some(Some((ps, hap))) = read_ps_tags.get(r_idx) {
-            ps_best = Some(*ps);
+            let entry = by_ps.entry(*ps).or_insert((0, 0));
             if *hap == HaplotypeTag::AltH1 {
-                h1 += 1;
+                entry.0 += 1;
             } else if *hap == HaplotypeTag::RefH2 {
-                h2 += 1;
+                entry.1 += 1;
             }
         }
     }
+    let (ps_best, h1, h2) = by_ps
+        .into_iter()
+        .max_by_key(|&(ps, (a, b))| (a + b, a.abs_diff(b), u32::MAX - ps))
+        .map_or((None, 0, 0), |(ps, (a, b))| (Some(ps), a, b));
     (cov, h1, h2, ps_best)
 }
 
@@ -413,7 +417,13 @@ fn anchor_start(
 
 fn orient_read(raw: &[u8], is_rc: bool) -> Vec<u8> {
     if !is_rc {
-        return raw.to_vec();
+        return raw
+            .iter()
+            .map(|&b| match b.to_ascii_uppercase() {
+                b'U' => b'T',
+                other => other,
+            })
+            .collect();
     }
     raw.iter()
         .rev()
@@ -421,7 +431,7 @@ fn orient_read(raw: &[u8], is_rc: bool) -> Vec<u8> {
             b'A' => b'T',
             b'C' => b'G',
             b'G' => b'C',
-            b'T' => b'A',
+            b'T' | b'U' => b'A',
             other => other,
         })
         .collect()
@@ -540,7 +550,7 @@ pub(crate) fn estimate_beta_binomial_rho(bg_obs: &[(u32, u32, f64)], fallback_rh
     };
     let mu = (inliers.iter().map(|&(_, _, j)| j).sum::<f64>() / (inliers.len() as f64))
         .clamp(1e-4, 1.0 - 1e-4);
-    let log_lik = |rho: f64| -> f64 {
+    let log_likelihood = |rho: f64| -> f64 {
         let theta = (1.0 - rho) / rho;
         let (alpha, beta) = (mu * theta, (1.0 - mu) * theta);
         let base = ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta);
@@ -555,11 +565,11 @@ pub(crate) fn estimate_beta_binomial_rho(bg_obs: &[(u32, u32, f64)], fallback_rh
     };
     let (ln_lo, ln_hi) = (1e-4_f64.ln(), 0.5_f64.ln());
     let mut best_rho = default_rho;
-    let mut best_ll = log_lik(best_rho);
+    let mut best_ll = log_likelihood(best_rho);
     for step in 0..=24u8 {
         let frac = f64::from(step) / 24.0;
         let cand = (ln_lo + frac * (ln_hi - ln_lo)).exp();
-        let ll = log_lik(cand);
+        let ll = log_likelihood(cand);
         if ll > best_ll {
             best_ll = ll;
             best_rho = cand;
