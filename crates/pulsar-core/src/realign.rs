@@ -10,6 +10,9 @@ use crate::aligner::{
 };
 use crate::aligner_verify::update_best_mate;
 use crate::index::RefAltCacheBlock;
+pub use crate::realign_myers::{
+    GappedIndelHit, PlanePair, best_range_indel_split, realign_abridged_gapped,
+};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit, SYNCMER_K};
 use crate::{realign_myers, realign_tier0};
 
@@ -592,5 +595,63 @@ mod tests {
         let packed = scale_flat_coord(raw_pos, shift_wheat);
         assert!(packed < VIRTUAL_COORD_BASE);
         assert_eq!(unscale_flat_coord(packed, shift_wheat), raw_pos & !7u64);
+    }
+
+    #[test]
+    fn short_indel_grid_spliced_and_multi_indel_reads_align_exact_coords_and_splits() {
+        let seq: Vec<u8> = (0..1_600u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0x517C_C1B7) & 3) as usize])
+            .collect();
+        let ctg = [IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }];
+        let txs = [IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![(100, 350), (600, 950)],
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+        let (cfg, empty) = (AlignConfig::default(), PackedRead2Bit::from_ascii(&[], &[]));
+        let align1 = |raw: &[u8]| {
+            let p = PackedRead2Bit::from_ascii(raw, &[b'I'; 150]);
+            align_pair_mates(&idx, &p, &empty, &cfg)
+                .0
+                .unwrap_or_else(|| unreachable!())
+        };
+
+        let sp_del = [&seq[286..311], &seq[315..350], &seq[600..690]].concat();
+        let m_sp = align1(&sp_del);
+        assert_eq!((m_sp.span_cnt, m_sp.junc_cnt, m_sp.soft_clipped), (2, 1, 0));
+        assert_eq!(
+            (
+                m_sp.start_pos(),
+                m_sp.end_pos(),
+                m_sp.indel_r_pos,
+                m_sp.indel_delta
+            ),
+            (286, 690, 25, 4)
+        );
+
+        let a639 = [seq[639]; 3];
+        let sp_ins = [&seq[290..350], &seq[600..640], &a639, &seq[640..687]].concat();
+        let m_ins = align1(&sp_ins);
+        assert_eq!(
+            (
+                m_ins.start_pos(),
+                m_ins.end_pos(),
+                m_ins.indel_r_pos,
+                m_ins.indel_delta
+            ),
+            (290, 687, 100, -3)
+        );
+
+        let a1044 = [seq[1044]; 3];
+        let two = [&seq[1000..1045], &a1044, &seq[1045..1102], &seq[1107..1152]].concat();
+        let m_two = align1(&two);
+        assert_eq!(
+            (m_two.start_pos(), m_two.end_pos(), m_two.indels()),
+            (1000, 1152, ([(45, -3), (105, 5)], 2))
+        );
     }
 }

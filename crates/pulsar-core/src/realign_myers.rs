@@ -8,7 +8,9 @@
     reason = "standard Myers 1999 VP/VN/HP/HN and lo/hi dual-bitplane notation"
 )]
 
+use crate::aligner_verify::{bit_at, count_range_ones, find_xdrop_core};
 use crate::realign::{BucketReadQuery, BucketVerifyResult, RealignTier, SplicedLocusTemplate};
+use crate::seq::PackedRead2Bit;
 
 #[cfg(target_arch = "x86_64")]
 const TA: i32 = 0xF0;
@@ -346,4 +348,328 @@ unsafe fn tier1b_myers192_u64x8_avx512(
         }
     }
     res
+}
+
+/// Dual-allele error and VCF-ALT bitplane pair (`[err_words, alt_words]`).
+pub type PlanePair = ([u64; 3], [u64; 3]);
+
+/// Result of 1- or 2-indel gapped bitplane alignment across `[0..m)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GappedIndelHit {
+    /// Shift of the 5'-most segment diagonal relative to base `diag` (`d_start = diag + left_shift`).
+    pub left_shift: i8,
+    /// Shift of the 3'-most segment diagonal relative to base `diag` (`d_stop = diag + right_shift`).
+    pub right_shift: i8,
+    /// Primary indel `(read_pos, delta)` where `delta > 0` is deletion and `delta < 0` is insertion.
+    pub indel1: (u8, i8),
+    /// Optional second indel `(read_pos, delta)` with `indel2.0 > indel1.0`.
+    pub indel2: Option<(u8, i8)>,
+    /// Alignment ranking score (`edit_distance` field on `MateAlignment`).
+    pub score: u8,
+    /// Total edit operations (`mismatches + total_indel_bp`, `core_edits` field on `MateAlignment`).
+    pub core_edits: u8,
+    /// Total VCF ALT allele matches across all aligned segments.
+    pub alt_matches: u8,
+}
+
+/// Find the minimum-mismatch indel split `b` inside `r_lo..r_hi` between `ew_l` and `ew_r`.
+#[must_use]
+pub fn best_range_indel_split(
+    ew_l: &[u64; 3],
+    ew_r: &[u64; 3],
+    range: (usize, usize),
+    ins: usize,
+) -> Option<(usize, usize)> {
+    let (r_lo, r_hi) = range;
+    let b_min = r_lo + 4;
+    let b_max = r_hi.checked_sub(ins + 4)?;
+    if b_min > b_max {
+        return None;
+    }
+    let mut cur = count_range_ones(ew_l, r_lo, b_min) + count_range_ones(ew_r, b_min + ins, r_hi);
+    let (mut best_b, mut best_ed) = (b_min, cur);
+    for b in b_min..b_max {
+        cur = cur + usize::from(bit_at(ew_l, b)) - usize::from(bit_at(ew_r, b + ins));
+        if cur < best_ed {
+            (best_b, best_ed) = (b + 1, cur);
+        }
+    }
+    let mut tie_run = 0usize;
+    while best_b + tie_run < b_max
+        && !bit_at(ew_l, best_b + tie_run)
+        && !bit_at(ew_r, best_b + tie_run + ins)
+    {
+        tie_run += 1;
+    }
+    if ins > 0 {
+        best_b += tie_run;
+    } else if tie_run >= 3 {
+        best_b += 3;
+    }
+    Some((best_b, best_ed))
+}
+
+/// Banded 1- and 2-indel bitplane solver (`|delta| <= 10 bp`) over a genomic or spliced locus.
+pub fn realign_abridged_gapped(
+    read: &PackedRead2Bit,
+    base_planes: (&[u64; 3], &[u64; 3]),
+    core: (usize, usize),
+    max_edits: u8,
+    diff_fn: impl Fn(i8) -> PlanePair,
+) -> Option<GappedIndelHit> {
+    let m = usize::from(read.len);
+    if m < 16 {
+        return None;
+    }
+    let base_pair: PlanePair = (*base_planes.0, *base_planes.1);
+    let base_errs = count_range_ones(&base_pair.0, 0, m);
+    if base_errs < 2 {
+        return None;
+    }
+    let mut planes = [([0u64; 3], [0u64; 3]); 21];
+    planes[10] = base_pair;
+    let mut best1: Option<(usize, GappedIndelHit)> = None;
+
+    for mag in 1..=10i8 {
+        for s in [-mag, mag] {
+            let p_s = diff_fn(s);
+            planes[usize::try_from(s + 10).unwrap_or(10)] = p_s;
+            for cand in [
+                eval_one_indel_pair((0, &base_pair), (s, &p_s), m, base_errs, max_edits),
+                eval_one_indel_pair((s, &p_s), (0, &base_pair), m, base_errs, max_edits),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if best1.is_none_or(|(b_ed, b_h)| {
+                    (cand.0, cand.1.indel1.1.unsigned_abs()) < (b_ed, b_h.indel1.1.unsigned_abs())
+                }) {
+                    best1 = Some(cand);
+                }
+            }
+        }
+        if best1.is_some_and(|(ed, _)| ed == 0) {
+            return best1.map(|(_, h)| h);
+        }
+    }
+    if best1.is_some_and(|(ed, _)| ed <= 1) {
+        return best1.map(|(_, h)| h);
+    }
+    let best2 = solve_two_indels(read, &planes, core, (m, base_errs, max_edits), &diff_fn);
+    match (best1, best2) {
+        (Some((ed1, _)), Some((ed2, h2))) if ed2 + 2 <= ed1 => Some(h2),
+        (None, Some((_, h2))) => Some(h2),
+        (Some((_, h1)), _) => Some(h1),
+        (None, None) => None,
+    }
+}
+
+fn eval_one_indel_pair(
+    left: (i8, &PlanePair),
+    right: (i8, &PlanePair),
+    m: usize,
+    base_errs: usize,
+    max_edits: u8,
+) -> Option<(usize, GappedIndelHit)> {
+    let (s_l, (ew_l, aw_l)) = left;
+    let (s_r, (ew_r, aw_r)) = right;
+    let delta = s_r.saturating_sub(s_l);
+    let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+    let (split, ed_sum) = best_range_indel_split(ew_l, ew_r, (0, m), ins)?;
+    if ed_sum + 2 > base_errs || ed_sum * 8 > m {
+        return None;
+    }
+    let indel_bp = delta.unsigned_abs();
+    let ed_u8 = u8::try_from(ed_sum).unwrap_or(u8::MAX);
+    let score = ed_u8.saturating_add(1 + (indel_bp >> 3));
+    if score > max_edits {
+        return None;
+    }
+    let b_u8 = u8::try_from(split).ok()?;
+    let alts = count_range_ones(aw_l, 0, split) + count_range_ones(aw_r, split + ins, m);
+    Some((
+        ed_sum,
+        GappedIndelHit {
+            left_shift: s_l,
+            right_shift: s_r,
+            indel1: (b_u8, delta),
+            indel2: None,
+            score,
+            core_edits: ed_u8.saturating_add(indel_bp),
+            alt_matches: u8::try_from(alts).unwrap_or(0),
+        },
+    ))
+}
+
+fn solve_two_indels(
+    read: &PackedRead2Bit,
+    planes: &[PlanePair; 21],
+    core: (usize, usize),
+    limits: (usize, usize, u8),
+    diff_fn: &impl Fn(i8) -> PlanePair,
+) -> Option<(usize, GappedIndelHit)> {
+    let m = limits.0;
+    let mut cands = [(0i8, 0usize); 3];
+    let mut n_c = 0usize;
+    if core.0 >= 6 && core.1 + 6 <= m && core.1 >= core.0 + 6 {
+        cands[n_c] = (0, core.1);
+        n_c += 1;
+    }
+    if core.1 + 12 <= m
+        && let Some(mid) = pick_neighbor_mid(read, planes, core.1, true)
+    {
+        cands[n_c] = mid;
+        n_c += 1;
+    }
+    if core.0 >= 12
+        && let Some(mid) = pick_neighbor_mid(read, planes, core.0, false)
+    {
+        cands[n_c] = mid;
+        n_c += 1;
+    }
+    let mut best: Option<(usize, GappedIndelHit)> = None;
+    for &(s_1, m_r) in &cands[..n_c] {
+        if let Some(cand) = eval_mid_two_indels(s_1, m_r, planes, limits, diff_fn)
+            && best.is_none_or(|(b_ed, b_h)| (cand.0, cand.1.core_edits) < (b_ed, b_h.core_edits))
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+fn pick_neighbor_mid(
+    read: &PackedRead2Bit,
+    planes: &[PlanePair; 21],
+    bound: usize,
+    is_right: bool,
+) -> Option<(i8, usize)> {
+    let m = usize::from(read.len);
+    let anchor = if is_right {
+        (bound + 8).min(m.saturating_sub(5))
+    } else {
+        bound.saturating_sub(8)
+    };
+    let mut best: Option<(usize, i8, usize)> = None;
+    for mag in 1..=10i8 {
+        for s_1 in [-mag, mag] {
+            let (ew_1, _) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
+            let (ml, mr) = find_xdrop_core(ew_1, &read.hq_mask, m, anchor);
+            let span = if is_right {
+                mr.saturating_sub(bound.max(ml))
+            } else {
+                bound.min(mr).saturating_sub(ml)
+            };
+            let m_r = if is_right { mr } else { bound.max(mr) };
+            if span >= 8 && m_r + 6 <= m && best.is_none_or(|(bs, _, _)| span > bs) {
+                best = Some((span, s_1, m_r));
+            }
+        }
+    }
+    best.map(|(_, s_1, m_r)| (s_1, m_r))
+}
+
+fn eval_mid_two_indels(
+    s_1: i8,
+    m_r: usize,
+    planes: &[PlanePair; 21],
+    limits: (usize, usize, u8),
+    diff_fn: &impl Fn(i8) -> PlanePair,
+) -> Option<(usize, GappedIndelHit)> {
+    let (m, base_errs, max_edits) = limits;
+    let (ew_1, aw_1) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
+    let (s_0, b1, delta1, ins1, p_0) = find_best_left_indel(planes, s_1, m_r, diff_fn)?;
+    let (s_2, b2, delta2, ins2, p_2) = find_best_right_indel(planes, s_1, (b1 + ins1, m), diff_fn)?;
+    if b2 < b1 + ins1 + 6 {
+        return None;
+    }
+    let ed_total = count_range_ones(&p_0.0, 0, b1)
+        + count_range_ones(ew_1, b1 + ins1, b2)
+        + count_range_ones(&p_2.0, b2 + ins2, m);
+    if ed_total + 3 > base_errs || ed_total * 8 > m {
+        return None;
+    }
+    let indel_bp = delta1.unsigned_abs().saturating_add(delta2.unsigned_abs());
+    let ed_u8 = u8::try_from(ed_total).unwrap_or(u8::MAX);
+    let score = ed_u8.saturating_add(2 + (indel_bp >> 3));
+    if score > max_edits {
+        return None;
+    }
+    let (b1_u8, b2_u8) = (u8::try_from(b1).ok()?, u8::try_from(b2).ok()?);
+    let alts = count_range_ones(&p_0.1, 0, b1)
+        + count_range_ones(aw_1, b1 + ins1, b2)
+        + count_range_ones(&p_2.1, b2 + ins2, m);
+    Some((
+        ed_total,
+        GappedIndelHit {
+            left_shift: s_0,
+            right_shift: s_2,
+            indel1: (b1_u8, delta1),
+            indel2: Some((b2_u8, delta2)),
+            score,
+            core_edits: ed_u8.saturating_add(indel_bp),
+            alt_matches: u8::try_from(alts).unwrap_or(0),
+        },
+    ))
+}
+
+fn find_best_left_indel(
+    planes: &[PlanePair; 21],
+    s_1: i8,
+    m_r: usize,
+    diff_fn: &impl Fn(i8) -> PlanePair,
+) -> Option<(i8, usize, i8, usize, PlanePair)> {
+    let (ew_1, _) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
+    let mut best: Option<(usize, u8, i8, usize, i8, usize, PlanePair)> = None;
+    for mag in 1..=10i8 {
+        for delta1 in [-mag, mag] {
+            let s_0 = s_1.saturating_sub(delta1);
+            let ins1 = usize::try_from((-delta1).max(0)).unwrap_or(0);
+            let p_0 = get_plane(planes, s_0, diff_fn);
+            if let Some((b1, ed)) = best_range_indel_split(&p_0.0, ew_1, (0, m_r), ins1)
+                && best.is_none_or(|b| (ed, mag.unsigned_abs()) < (b.0, b.1))
+            {
+                best = Some((ed, mag.unsigned_abs(), s_0, b1, delta1, ins1, p_0));
+            }
+        }
+        if best.is_some_and(|b| b.0 == 0) {
+            break;
+        }
+    }
+    best.map(|(_, _, s_0, b1, delta1, ins1, p_0)| (s_0, b1, delta1, ins1, p_0))
+}
+
+fn find_best_right_indel(
+    planes: &[PlanePair; 21],
+    s_1: i8,
+    range: (usize, usize),
+    diff_fn: &impl Fn(i8) -> PlanePair,
+) -> Option<(i8, usize, i8, usize, PlanePair)> {
+    let (ew_1, _) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
+    let mut best: Option<(usize, u8, i8, usize, i8, usize, PlanePair)> = None;
+    for mag in 1..=10i8 {
+        for delta2 in [-mag, mag] {
+            let s_2 = s_1.saturating_add(delta2);
+            let ins2 = usize::try_from((-delta2).max(0)).unwrap_or(0);
+            let p_2 = get_plane(planes, s_2, diff_fn);
+            if let Some((b2, ed)) = best_range_indel_split(ew_1, &p_2.0, range, ins2)
+                && best.is_none_or(|b| (ed, mag.unsigned_abs()) < (b.0, b.1))
+            {
+                best = Some((ed, mag.unsigned_abs(), s_2, b2, delta2, ins2, p_2));
+            }
+        }
+        if best.is_some_and(|b| b.0 == 0) {
+            break;
+        }
+    }
+    best.map(|(_, _, s_2, b2, delta2, ins2, p_2)| (s_2, b2, delta2, ins2, p_2))
+}
+
+#[inline]
+fn get_plane(planes: &[PlanePair; 21], shift: i8, diff_fn: &impl Fn(i8) -> PlanePair) -> PlanePair {
+    if (-10..=10).contains(&shift) {
+        planes[usize::try_from(shift + 10).unwrap_or(10)]
+    } else {
+        diff_fn(shift)
+    }
 }

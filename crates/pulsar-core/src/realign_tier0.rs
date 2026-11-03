@@ -8,7 +8,17 @@
     reason = "canonical lo/hi dual-bitplane SIMD register names"
 )]
 
-use crate::realign::{BucketReadQuery, BucketVerifyResult, RealignTier, SplicedLocusTemplate};
+use crate::aligner::{IndexedChrom, VirtualTranscriptWindow};
+use crate::aligner_exec::AlignConfig;
+use crate::aligner_rescue::{is_adapter_3p_at, is_adapter_5p_at};
+use crate::aligner_verify::{
+    MateAlignment, build_virtual_mate, compute_genomic_diff_words, compute_template_diff_words,
+    count_range_ones, score_with_softclip, update_best_mate,
+};
+use crate::realign::{
+    BucketReadQuery, BucketVerifyResult, RealignTier, SplicedLocusTemplate, best_range_indel_split,
+    realign_abridged_gapped,
+};
 use crate::seq::PackedRead2Bit;
 
 const MAX_WFA_S: usize = 3;
@@ -455,4 +465,207 @@ fn vcf_lcp_advance(
         t_pos += rem;
     }
     matched
+}
+
+type VirtualGappedCtx<'a> = (
+    (&'a [u64; 3], &'a [u64; 3]),
+    (usize, usize),
+    &'a AlignConfig,
+);
+
+pub(crate) fn try_full_virtual_gapped(
+    win: &VirtualTranscriptWindow,
+    read: &PackedRead2Bit,
+    info: (i32, bool, usize, bool),
+    ctx: VirtualGappedCtx<'_>,
+    best: &mut Option<MateAlignment>,
+) {
+    let (diag, is_rc, total_errs, full_ok) = info;
+    let ((err_words, alt_words), core, cfg) = ctx;
+    let (m, max_ed) = (usize::from(read.len), cfg.max_edits_for_len(read.len));
+    if full_ok && total_errs <= usize::from(max_ed) {
+        let (ed, alts) = (
+            u8::try_from(total_errs).unwrap_or(u8::MAX),
+            u8::try_from(count_range_ones(alt_words, 0, m)).unwrap_or(0),
+        );
+        let tier = RealignTier::Tier0HammingVcf;
+        if let Some(c) = build_virtual_mate(win, is_rc, (diag, diag, 0, m), (ed, ed, alts, 0), tier)
+        {
+            update_best_mate(best, c);
+        }
+    }
+    if total_errs >= 2
+        && let Some(hit) =
+            realign_abridged_gapped(read, (err_words, alt_words), core, max_ed, |s| {
+                compute_template_diff_words(&win.template, read, diag + i32::from(s))
+            })
+    {
+        let coords = (
+            diag + i32::from(hit.left_shift),
+            diag + i32::from(hit.right_shift),
+            0,
+            m,
+        );
+        let sc = (hit.score, hit.core_edits, hit.alt_matches, 0);
+        if let Some(mut c) = build_virtual_mate(win, is_rc, coords, sc, RealignTier::Tier1AMicroWfa)
+        {
+            (c.indel_r_pos, c.indel_delta) = hit.indel1;
+            if let Some((r2, d2)) = hit.indel2 {
+                c.set_extra_indel(r2, d2);
+            }
+            update_best_mate(best, c);
+        }
+    }
+}
+
+/// Bridge 5' or 3' exonic `1..=10 bp` indels on a rescued spliced alignment and score soft-clips.
+pub(crate) fn finalize_rescued_mate(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    max_edits: u8,
+    pen: u8,
+    mut mate: MateAlignment,
+) -> Option<MateAlignment> {
+    let m = usize::from(read.len);
+    if mate.junc_cnt > 0 && mate.span_cnt >= 2 {
+        if mate.r_start >= 4 && !is_adapter_5p_at(read, 0) {
+            bridge_left_splice_indel(chr, read, &mut mate);
+        }
+        let r_e = usize::from(mate.r_end);
+        if m.saturating_sub(r_e) >= 4 && !is_adapter_3p_at(read, r_e) {
+            bridge_right_splice_indel(chr, read, &mut mate);
+        }
+    }
+    let (r_s, r_e) = (usize::from(mate.r_start), usize::from(mate.r_end));
+    let aligned_len = r_e.saturating_sub(r_s);
+    if aligned_len < 28 || aligned_len * 2 < count_range_ones(&read.hq_mask, 0, m) {
+        return None;
+    }
+    let (_, n_ind) = mate.indels();
+    let base_score = if n_ind == 0 {
+        mate.core_edits.saturating_add(pen)
+    } else {
+        let indel_bp = mate.core_edits.saturating_sub(mate.sub_edits());
+        let ind_pen = u8::try_from(n_ind).unwrap_or(1) + (indel_bp >> 3);
+        mate.sub_edits().saturating_add(ind_pen).saturating_add(pen)
+    };
+    let (score, soft_clipped) = score_with_softclip(read, r_s, r_e, base_score);
+    if score > max_edits
+        || (soft_clipped > 0
+            && mate.junc_cnt == 0
+            && usize::from(mate.core_edits) * 8 > aligned_len)
+    {
+        return None;
+    }
+    (mate.edit_distance, mate.soft_clipped) = (score, soft_clipped);
+    Some(mate)
+}
+
+fn bridge_left_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mut MateAlignment) {
+    let r_s = usize::from(mate.r_start);
+    let mut sp0 = mate.spans[0];
+    let r_j0 = r_s + usize::from(sp0.matched_bases);
+    let d_0 = i64::from(sp0.start) - i64::try_from(r_s).unwrap_or(0);
+    let (ew_0, aw_0) = compute_genomic_diff_words(chr, read, d_0);
+    let old_ed = count_range_ones(&ew_0, r_s, r_j0);
+    let old_alt = count_range_ones(&aw_0, r_s, r_j0);
+
+    for mag in 1..=10i8 {
+        for delta in [-mag, mag] {
+            let d_l = d_0 - i64::from(delta);
+            let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+            if d_l < 0 || r_j0 < ins + 8 {
+                continue;
+            }
+            let (ew_l, aw_l) = compute_genomic_diff_words(chr, read, d_l);
+            if let Some((b, ed_sum)) = best_range_indel_split(&ew_l, &ew_0, (0, r_j0), ins)
+                && ed_sum <= 1
+                && ed_sum <= old_ed + 1
+                && let (Ok(s_u32), Ok(b_u8)) = (u32::try_from(d_l), u8::try_from(b))
+                && sp0.end > s_u32
+                && let Ok(mb) = u16::try_from(sp0.end - s_u32)
+            {
+                (sp0.start, sp0.matched_bases) = (s_u32, mb);
+                mate.spans[0] = sp0;
+                mate.junctions[0].left_anchor = mb;
+                mate.r_start = 0;
+                (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
+                mate.tier = RealignTier::Tier1AMicroWfa;
+                let new_alt =
+                    count_range_ones(&aw_l, 0, b) + count_range_ones(&aw_0, b + ins, r_j0);
+                let (o_ed, n_ed) = (
+                    u8::try_from(old_ed).unwrap_or(0),
+                    u8::try_from(ed_sum).unwrap_or(0),
+                );
+                mate.core_edits = mate
+                    .core_edits
+                    .saturating_sub(o_ed)
+                    .saturating_add(n_ed)
+                    .saturating_add(delta.unsigned_abs());
+                let (o_al, n_al) = (
+                    u8::try_from(old_alt).unwrap_or(0),
+                    u8::try_from(new_alt).unwrap_or(0),
+                );
+                mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
+                return;
+            }
+        }
+    }
+}
+
+fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mut MateAlignment) {
+    let (m, r_e) = (usize::from(read.len), usize::from(mate.r_end));
+    let last = usize::from(mate.span_cnt - 1);
+    let mut sp_l = mate.spans[last];
+    let r_j = r_e.saturating_sub(usize::from(sp_l.matched_bases));
+    let d_last = i64::from(sp_l.end) - i64::try_from(r_e).unwrap_or(0);
+    let (ew_0, aw_0) = compute_genomic_diff_words(chr, read, d_last);
+    let old_ed = count_range_ones(&ew_0, r_j, r_e);
+    let old_alt = count_range_ones(&aw_0, r_j, r_e);
+    let chr_len_i = i64::try_from(chr.ref_seq.len()).unwrap_or(0);
+
+    for mag in 1..=10i8 {
+        for delta in [-mag, mag] {
+            let d_r = d_last + i64::from(delta);
+            let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+            let g_stop = d_r + i64::try_from(m).unwrap_or(0);
+            if g_stop <= i64::from(sp_l.start) || g_stop > chr_len_i || m < r_j + ins + 8 {
+                continue;
+            }
+            let (ew_r, aw_r) = compute_genomic_diff_words(chr, read, d_r);
+            if let Some((b, ed_sum)) = best_range_indel_split(&ew_0, &ew_r, (r_j, m), ins)
+                && ed_sum <= 1
+                && ed_sum <= old_ed + 1
+                && let (Ok(e_u32), Ok(b_u8)) = (u32::try_from(g_stop), u8::try_from(b))
+                && let Ok(mb) = u16::try_from(e_u32 - sp_l.start)
+            {
+                (sp_l.end, sp_l.matched_bases) = (e_u32, mb);
+                mate.spans[last] = sp_l;
+                mate.junctions[usize::from(mate.junc_cnt - 1)].right_anchor = mb;
+                mate.r_end = read.len;
+                if mate.indel_delta == 0 {
+                    (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
+                } else {
+                    mate.set_extra_indel(b_u8, delta);
+                }
+                mate.tier = RealignTier::Tier1AMicroWfa;
+                let new_alt = count_range_ones(&aw_0, r_j, b) + count_range_ones(&aw_r, b + ins, m);
+                let (o_ed, n_ed) = (
+                    u8::try_from(old_ed).unwrap_or(0),
+                    u8::try_from(ed_sum).unwrap_or(0),
+                );
+                mate.core_edits = mate
+                    .core_edits
+                    .saturating_sub(o_ed)
+                    .saturating_add(n_ed)
+                    .saturating_add(delta.unsigned_abs());
+                let (o_al, n_al) = (
+                    u8::try_from(old_alt).unwrap_or(0),
+                    u8::try_from(new_alt).unwrap_or(0),
+                );
+                mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
+                return;
+            }
+        }
+    }
 }

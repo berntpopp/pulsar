@@ -555,13 +555,12 @@ fn compute_pair_tlen(
     }
 }
 
-fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
+pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
     let s5 = u32::from(m.r_start).min(read_len);
     let r_end = u32::from(m.r_end).min(read_len);
-    if m.span_cnt == 1
-        && m.indel_delta != 0
+    if m.indel_delta != 0
         && r_end > s5 + 2
-        && let Some(ops) = encode_single_span_indel_cigar(m, read_len, s5, r_end)
+        && let Some(ops) = encode_indel_cigar_ops(m, read_len, s5, r_end)
     {
         return ops;
     }
@@ -579,8 +578,7 @@ fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
         if i > 0 {
             let gap = sp.start.saturating_sub(spans[i - 1].end);
             if gap > 0 {
-                let code = if m.junc_cnt > 0 || gap > 4 { 3 } else { 2 };
-                ops.push((gap << 4) | code);
+                ops.push((gap << 4) | if m.junc_cnt > 0 || gap > 4 { 3 } else { 2 });
             }
         }
         ops.push(sp.end.saturating_sub(sp.start) << 4);
@@ -591,31 +589,36 @@ fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
     ops
 }
 
-fn encode_single_span_indel_cigar(
+pub(crate) fn encode_indel_cigar_ops(
     m: &MateAlignment,
     read_len: u32,
     s5: u32,
     r_end: u32,
 ) -> Option<Vec<u32>> {
-    let q_aligned = r_end.checked_sub(s5)?;
-    let indel_len = u32::from(m.indel_delta.unsigned_abs());
-    let ins_q = if m.indel_delta < 0 { indel_len } else { 0 };
-    if q_aligned < ins_q + 2 {
+    let spans = m.spans_slice();
+    if spans.is_empty() || r_end <= s5 + 2 {
         return None;
     }
-    let m1 = u32::from(m.indel_r_pos)
-        .saturating_sub(s5)
-        .clamp(1, q_aligned - ins_q - 1);
-    let m2 = q_aligned - m1 - ins_q;
-    let indel_op = if m.indel_delta < 0 { 1u32 } else { 2u32 };
-    let s3 = read_len.saturating_sub(r_end);
-    let mut ops = Vec::with_capacity(5);
+    let (indels, n_ind) = m.indels();
+    let mut ops = Vec::with_capacity(spans.len() * 2 + n_ind * 2 + 2);
     if s5 > 0 {
         ops.push((s5 << 4) | 4);
     }
-    ops.push(m1 << 4);
-    ops.push((indel_len << 4) | indel_op);
-    ops.push(m2 << 4);
+    let mut state = (s5, 0usize);
+    for (i, sp) in spans.iter().enumerate() {
+        if i > 0 {
+            let gap = sp.start.saturating_sub(spans[i - 1].end);
+            if gap > 0 {
+                ops.push((gap << 4) | if m.junc_cnt > 0 || gap > 4 { 3 } else { 2 });
+            }
+        }
+        let info = (sp.end.saturating_sub(sp.start), r_end, i + 1 == spans.len());
+        crate::ga4gh::push_span_indels(indels, n_ind, info, &mut state, &mut ops)?;
+    }
+    if state.1 < n_ind || state.0 != r_end {
+        return None;
+    }
+    let s3 = read_len.saturating_sub(r_end);
     if s3 > 0 {
         ops.push((s3 << 4) | 4);
     }

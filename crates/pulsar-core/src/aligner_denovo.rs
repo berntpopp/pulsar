@@ -6,17 +6,73 @@ use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
 use crate::aligner_verify::{
-    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, bit_at, compute_genomic_diff_words,
+    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words,
     count_range_ones, find_xdrop_core, score_with_softclip, update_best_mate,
     verify_genomic_candidate,
 };
 use crate::index::RefAltCacheBlock;
-use crate::realign::RealignTier;
+use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
-const MATE_RESCUE_WINDOW: u32 = 1_536;
+const MATE_RESCUE_WINDOW: u32 = 3_072;
 pub(crate) const DE_NOVO_INTRON_PENALTY: u8 = 3;
+/// Tag stored in `spans[MAX_MATE_SPANS - 1].matched_bases` when a second inline indel is present.
+pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
+
+impl MateAlignment {
+    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
+    #[inline]
+    pub const fn set_extra_indel(&mut self, r_pos: u8, delta: i8) {
+        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
+            self.spans[MAX_MATE_SPANS - 1] =
+                AlignedSpan::new(r_pos as u32, delta.cast_unsigned() as u32, EXTRA_INDEL_TAG);
+        }
+    }
+
+    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
+        if self.indel_delta == 0 {
+            return ([(0, 0); 2], 0);
+        }
+        let first = (self.indel_r_pos, self.indel_delta);
+        let tail = self.spans[MAX_MATE_SPANS - 1];
+        if (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "packed u8 r_pos and i8 delta in spare AlignedSpan"
+            )]
+            let second = (tail.start as u8, (tail.end as u8).cast_signed());
+            if second.1 != 0 {
+                if first.0 <= second.0 {
+                    return ([first, second], 2);
+                }
+                return ([second, first], 2);
+            }
+        }
+        ([first, (0, 0)], 1)
+    }
+
+    /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).
+    #[inline]
+    #[must_use]
+    pub const fn sub_edits(&self) -> u8 {
+        let (arr, n) = self.indels();
+        let indel_bp = if n == 0 {
+            0
+        } else if n == 1 {
+            arr[0].1.unsigned_abs()
+        } else {
+            arr[0]
+                .1
+                .unsigned_abs()
+                .saturating_add(arr[1].1.unsigned_abs())
+        };
+        self.core_edits.saturating_sub(indel_bp)
+    }
+}
 
 pub(crate) struct BitPattern {
     pub(crate) lo: [u64; 12],
@@ -117,9 +173,11 @@ pub(crate) fn try_bridged_indel_softclip(
     if g_start < 0 || g_stop <= g_start || g_stop > chr_len_i {
         return;
     }
-    let (split, ed_sum) = best_indel_split((ew_l, ew_r), (l1, r1, l2, r2), ins);
+    let Some((split, ed_sum)) = best_range_indel_split(ew_l, ew_r, (l1, r2), ins) else {
+        return;
+    };
     let indel_bp = usize::try_from(delta.unsigned_abs()).unwrap_or(16);
-    let score_ed = u8::try_from(ed_sum + 1 + (indel_bp >> 1)).unwrap_or(u8::MAX);
+    let score_ed = u8::try_from(ed_sum + 1 + (indel_bp >> 3)).unwrap_or(u8::MAX);
     let core_ed = u8::try_from(ed_sum + indel_bp).unwrap_or(u8::MAX);
     let (score, clip) = score_with_softclip(ctx.read, l1, r2, score_ed);
     if score <= ctx.cfg.max_edits_for_len(ctx.read.len) && ed_sum * 8 <= aligned_len {
@@ -144,28 +202,6 @@ pub(crate) fn try_bridged_indel_softclip(
     }
 }
 
-fn best_indel_split(
-    ew: (&[u64; 3], &[u64; 3]),
-    bounds: (usize, usize, usize, usize),
-    ins: usize,
-) -> (usize, usize) {
-    let (ew_l, ew_r) = ew;
-    let (l1, r1, l2, r2) = bounds;
-    let b_lo = (l1 + 6)
-        .max(l2.min(r1).saturating_sub(4))
-        .min(r2.saturating_sub(ins + 6));
-    let b_hi = r2.saturating_sub(ins + 6).min(l2.max(r1) + 4);
-    let mut split = b_lo;
-    let mut best_ed = count_range_ones(ew_l, l1, split) + count_range_ones(ew_r, split + ins, r2);
-    for b in (b_lo + 1)..=b_hi {
-        let ed = count_range_ones(ew_l, l1, b) + count_range_ones(ew_r, b + ins, r2);
-        if ed < best_ed {
-            (split, best_ed) = (b, ed);
-        }
-    }
-    (split, best_ed)
-}
-
 pub(crate) fn rescue_mate_near_anchor(
     index: &VariantSplicedIndex,
     anchor: &MateAlignment,
@@ -188,8 +224,10 @@ pub(crate) fn rescue_mate_near_anchor(
         ((anchor.end_pos().saturating_add(MATE_RESCUE_WINDOW)) as usize).min(chr.ref_seq.len());
 
     let probes = [
-        m.div_euclid(5),
+        12.min(m.saturating_sub(10)),
+        m.div_euclid(4),
         (m >> 1).saturating_sub(5),
+        (m * 3).div_euclid(4),
         m.saturating_sub(15),
     ];
     let mut best: Option<MateAlignment> = None;
@@ -485,81 +523,41 @@ pub(crate) fn try_banded_single_indel_gapped(
     best: &mut Option<MateAlignment>,
 ) {
     let m = usize::from(ctx.read.len);
-    if m < 12
+    if m < 16
         || is_adapter_3p_at(ctx.read, core.1)
         || (core.0 >= 9 && is_adapter_5p_at(ctx.read, core.0 - 9))
         || is_adapter_5p_at(ctx.read, 0)
     {
         return;
     }
-    for delta in [-1i8, 1, -2, 2, -3, 3, -4, 4, -5, 5] {
-        let d = i64::from(delta);
-        eval_single_indel_pair(ctx, (ctx.diag, ctx.diag + d), delta, best);
-        eval_single_indel_pair(ctx, (ctx.diag - d, ctx.diag), delta, best);
-    }
-}
-
-fn eval_single_indel_pair(
-    ctx: &CoreContext<'_>,
-    diags: (i64, i64),
-    delta: i8,
-    best: &mut Option<MateAlignment>,
-) {
-    let (d_l, d_r) = diags;
-    let (m, ins) = (
-        usize::from(ctx.read.len),
-        usize::try_from((-delta).max(0)).unwrap_or(0),
-    );
-    let g_stop = d_r + i64::try_from(m).unwrap_or(0);
-    if d_l < 0 || g_stop <= d_l || g_stop > i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0) {
+    let max_ed = ctx.cfg.max_edits_for_len(ctx.read.len);
+    let Some(hit) = realign_abridged_gapped(
+        ctx.read,
+        (&ctx.err_words, &ctx.alt_words),
+        core,
+        max_ed,
+        |s| compute_genomic_diff_words(ctx.chr, ctx.read, ctx.diag + i64::from(s)),
+    ) else {
         return;
-    }
-    let (ew_l, aw_l) = if d_l == ctx.diag {
-        (ctx.err_words, ctx.alt_words)
-    } else {
-        compute_genomic_diff_words(ctx.chr, ctx.read, d_l)
     };
-    let (ew_r, aw_r) = if d_r == ctx.diag {
-        (ctx.err_words, ctx.alt_words)
-    } else {
-        compute_genomic_diff_words(ctx.chr, ctx.read, d_r)
-    };
-    let (split, ed_sum) = best_full_indel_split(&ew_l, &ew_r, m, ins);
-    let (ed_u8, indel_bp) = (
-        u8::try_from(ed_sum).unwrap_or(u8::MAX),
-        delta.unsigned_abs(),
-    );
-    let score = ed_u8.saturating_add(1 + (indel_bp >> 2));
-    if score <= ctx.cfg.max_edits_for_len(ctx.read.len)
-        && ed_sum * 8 <= m
-        && let (Ok(s_u32), Ok(e_u32), Ok(b_u8)) = (
-            u32::try_from(d_l),
-            u32::try_from(g_stop),
-            u8::try_from(split),
-        )
+    let g_start = ctx.diag + i64::from(hit.left_shift);
+    let g_stop = ctx.diag + i64::from(hit.right_shift) + i64::try_from(m).unwrap_or(0);
+    let chr_len_i = i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0);
+    if g_start >= 0
+        && g_stop > g_start
+        && g_stop <= chr_len_i
+        && let (Ok(s_u32), Ok(e_u32)) = (u32::try_from(g_start), u32::try_from(g_stop))
     {
-        let core_ed = ed_u8.saturating_add(indel_bp);
-        let alts = count_range_ones(&aw_l, 0, split) + count_range_ones(&aw_r, split + ins, m);
-        let alt_cnt = u8::try_from(alts).unwrap_or(0);
         let span = AlignedSpan::new(s_u32, e_u32, u16::from(ctx.read.len));
         let meta = (ctx.chrom_id, ctx.is_rc, RealignTier::Tier1AMicroWfa);
-        let mut cand =
-            MateAlignment::single_span(meta, (score, core_ed, alt_cnt, 0), (0, ctx.read.len), span);
-        (cand.indel_r_pos, cand.indel_delta) = (b_u8, delta);
+        let sc = (hit.score, hit.core_edits, hit.alt_matches, 0);
+        let mut cand = MateAlignment::single_span(meta, sc, (0, ctx.read.len), span);
+        (cand.indel_r_pos, cand.indel_delta) = hit.indel1;
+        if let Some((r2, d2)) = hit.indel2 {
+            cand.set_extra_indel(r2, d2);
+        }
         update_best_mate(best, cand);
     }
-}
-
-fn best_full_indel_split(ew_l: &[u64; 3], ew_r: &[u64; 3], m: usize, ins: usize) -> (usize, usize) {
-    let mut cur = count_range_ones(ew_l, 0, 1) + count_range_ones(ew_r, 1 + ins, m);
-    let (mut best_b, mut best_ed) = (1usize, cur);
-    for b in 1..(m - ins - 1) {
-        cur = cur + usize::from(bit_at(ew_l, b)) - usize::from(bit_at(ew_r, b + ins));
-        if cur < best_ed {
-            (best_b, best_ed) = (b + 1, cur);
-        }
-    }
-    (best_b, best_ed)
 }
 
 pub(crate) fn project_template_segments(

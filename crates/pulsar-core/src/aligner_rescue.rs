@@ -7,9 +7,10 @@ use crate::aligner_denovo::{
     scan_bitplane_pattern,
 };
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_verify::{MateAlignment, count_range_ones, score_with_softclip};
+use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
 use crate::realign::RealignTier;
+use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
@@ -100,9 +101,8 @@ fn assemble_rescued_mate(
     right_hit: Option<RightOverhangHit>,
 ) -> Option<MateAlignment> {
     let (r_start, core_l, core_r, r_end) = bounds;
-    let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    if core_r < core_l + min_a || r_end <= r_start {
+    if core_r < core_l + min_a || r_end < r_start + 28 {
         return None;
     }
     let g_start_mid = ctx.diag + i64::try_from(core_l).ok()?;
@@ -110,11 +110,6 @@ fn assemble_rescued_mate(
     if g_start_mid < 0 || g_stop_mid > i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0) {
         return None;
     }
-    let aligned_len = r_end - r_start;
-    if aligned_len < 28 || aligned_len * 2 < count_range_ones(&ctx.read.hq_mask, 0, m) {
-        return None;
-    }
-
     let (Ok(mid_start), Ok(mid_stop)) = (u32::try_from(g_start_mid), u32::try_from(g_stop_mid))
     else {
         return None;
@@ -125,22 +120,14 @@ fn assemble_rescued_mate(
     let mid_c = (mid_start, mid_stop, mid_len);
     let (spans, s_cnt, juncs, j_cnt, (core_edits, alt_matches, pen)) =
         pack_rescued_spans(mid_c, (mid_ed, mid_alt), left_hit, right_hit);
-
-    let (score, soft_clipped) =
-        score_with_softclip(ctx.read, r_start, r_end, core_edits.saturating_add(pen));
-    if score > ctx.cfg.max_edits_for_len(ctx.read.len)
-        || (soft_clipped > 0 && j_cnt == 0 && usize::from(core_edits) * 8 > aligned_len)
-    {
-        return None;
-    }
-    Some(MateAlignment {
+    let mate = MateAlignment {
         chrom_id: ctx.chrom_id,
         is_rc: ctx.is_rc,
         nh: 1,
-        edit_distance: score,
+        edit_distance: 0,
         core_edits,
         alt_matches,
-        soft_clipped,
+        soft_clipped: 0,
         r_start: u8::try_from(r_start).unwrap_or(0),
         r_end: u8::try_from(r_end).unwrap_or(0),
         indel_r_pos: 0,
@@ -150,7 +137,14 @@ fn assemble_rescued_mate(
         spans,
         junc_cnt: j_cnt,
         junctions: juncs,
-    })
+    };
+    finalize_rescued_mate(
+        ctx.chr,
+        ctx.read,
+        ctx.cfg.max_edits_for_len(ctx.read.len),
+        pen,
+        mate,
+    )
 }
 
 type RescuedSpansLayout = (

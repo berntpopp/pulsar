@@ -432,7 +432,7 @@ fn align_single_mate(
     }
     let multi = best
         .as_ref()
-        .is_some_and(|m| m.core_edits == 0 && m.edit_distance <= 3);
+        .is_some_and(|m| m.core_edits == 0 && m.soft_clipped == 0 && m.edit_distance <= 3);
     let min_second_votes = if multi { 2 } else { 1 };
     let rc_second = (!prefer_rc).then(|| read.revcomp());
     let second_read = rc_second.as_ref().unwrap_or(read);
@@ -500,7 +500,7 @@ fn try_align_oriented(
 #[inline]
 fn is_redundant_exon_diag(best: Option<&MateAlignment>, gc: &GenomicCand) -> bool {
     let Some(b) = best else { return false };
-    if b.junc_cnt == 0 || b.soft_clipped > 0 || b.edit_distance > 2 || gc.chrom_id != b.chrom_id {
+    if b.junc_cnt == 0 || b.soft_clipped > 0 || b.edit_distance > 0 || gc.chrom_id != b.chrom_id {
         return false;
     }
     let diag_5p = i64::from(b.start_pos()) - i64::from(b.r_start);
@@ -605,14 +605,12 @@ fn top_virtual_diagonals(v_hits: &[(u32, i32, u16)]) -> ([(u32, i32, u16); 4], u
     for &(wid, diag, r_pos) in v_hits {
         if let Some(slot) = ranked[..n]
             .iter_mut()
-            .find(|s| s.0 == wid && (s.1 - diag).abs() <= 6)
+            .find(|s| s.0 == wid && (s.1 - diag).abs() <= 12)
         {
             if r_pos > slot.3 {
-                slot.3 = r_pos;
-                slot.4 = slot.4.saturating_add(1);
+                (slot.3, slot.4) = (r_pos, slot.4.saturating_add(1));
             } else if r_pos < slot.2 {
-                (slot.1, slot.2) = (diag, r_pos);
-                slot.4 = slot.4.saturating_add(1);
+                (slot.1, slot.2, slot.4) = (diag, r_pos, slot.4.saturating_add(1));
             }
         } else if n < ranked.len() {
             ranked[n] = (wid, diag, r_pos, r_pos, 1);
@@ -641,11 +639,15 @@ fn top_genomic_diagonals(
             .find(|s| s.0 == cid && (s.1 - diag).abs() <= 12)
         {
             if r_pos > slot.5 {
-                slot.5 = r_pos;
-                slot.6 = slot.6.saturating_add(1);
+                (slot.5, slot.6) = (r_pos, slot.6.saturating_add(1));
                 if diag != slot.1 {
                     (slot.3, slot.4) = (diag, r_pos);
                 }
+            } else if r_pos < slot.2 {
+                if diag != slot.1 && slot.3 == slot.1 {
+                    (slot.3, slot.4) = (slot.1, slot.2);
+                }
+                (slot.1, slot.2, slot.6) = (diag, r_pos, slot.6.saturating_add(1));
             }
         } else if n < ranked.len() {
             ranked[n] = (cid, diag, r_pos, diag, r_pos, r_pos, 1);

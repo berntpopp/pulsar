@@ -42,7 +42,10 @@ const SGNEX_CELL_LINES: [(&str, &str, &str); 8] = [
     ("PromethION_Full_dRNA", "ONT PromethION directRNA", "PromethION_Full_directRNA.fastq.gz"),
 ];
 
-const PE_PREFETCH_BATCH: usize = 8;
+const LONG_PREFETCH_BATCH: usize = 8;
+const LONG_LARGE_FILE_BYTES: u64 = 15_000_000;
+const PE_PREFETCH_BATCH: usize = 32;
+const PE_LARGE_FILE_BYTES: u64 = 100_000_000;
 const MIN_FASTQ_GZ_BYTES: u64 = 1_000;
 
 fn is_valid_fastq_gz(path: &Path) -> bool {
@@ -89,9 +92,7 @@ pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBu
     }
     geuv.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     geuv.dedup_by(|a, b| a.0 == b.0);
-    for (sid, _, r1, r2) in geuv {
-        out.push((sid, r1, r2));
-    }
+    out.extend(geuv.into_iter().map(|(sid, _, r1, r2)| (sid, r1, r2)));
     out
 }
 
@@ -210,17 +211,10 @@ pub fn read_peak_rss_mib() -> f64 {
     let Ok(txt) = std::fs::read_to_string("/proc/self/status") else {
         return 0.0;
     };
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kib: u64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            return (kib as f64) / 1024.0;
-        }
-    }
-    0.0
+    txt.lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
+        .map_or(0.0, |kib| (kib as f64) / 1024.0)
 }
 
 /// Execute the `H9` Whole-Genome (`GRCh38` + `GENCODE v46`) Open RNA-seq Cohort Benchmark.
@@ -236,17 +230,16 @@ pub fn run_h9_large_cohort_validation(
     let (fa_path, gtf_path) = resolve_h9_ref_paths(repo_root, &h9_dir, scale)?;
     let (contigs, cname_map) = load_bench_contigs(&fa_path, true)?;
     let contig_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
-    let total_genome_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
+    let genome_bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let txs = load_mapped_gtf(&gtf_path, &cname_map)?;
-    let gtf_transcripts = txs.len();
+    let n_tx = txs.len();
 
     let t_idx = Instant::now();
     let index = VariantSplicedIndex::build(&contigs, &[], &txs);
-    let index_build_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
+    let idx_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
     drop(contigs);
     drop(txs);
-    let index_mbp_per_sec =
-        (total_genome_bases as f64 / 1_000_000.0) / (index_build_ms / 1_000.0).max(1e-9);
+    let idx_mbps = (genome_bp as f64 / 1_000_000.0) / (idx_ms / 1_000.0).max(1e-9);
 
     let (max_long, max_pe) = match scale {
         SmokeScale::Quick => (Some(128usize), Some(512usize)),
@@ -260,24 +253,14 @@ pub fn run_h9_large_cohort_validation(
         max_long,
     )?;
     let sgnex_samples = run_h9b_sgnex_cohort(&h9_dir, &index, max_long)?;
-    let (pe_samples, fraser2_unique_cohort_junctions, fraser2_significant_outliers) =
-        run_h9c_pe_cohort(&h9_dir, &index, max_pe)?;
-
+    let pe_res = run_h9c_pe_cohort(&h9_dir, &index, max_pe)?;
+    let idx_stats = (genome_bp, n_tx, idx_ms, idx_mbps);
     Ok(assemble_h9_report(
         &index,
-        (
-            total_genome_bases,
-            gtf_transcripts,
-            index_build_ms,
-            index_mbp_per_sec,
-        ),
+        idx_stats,
         hg002_truth,
         sgnex_samples,
-        (
-            pe_samples,
-            fraser2_unique_cohort_junctions,
-            fraser2_significant_outliers,
-        ),
+        pe_res,
     ))
 }
 
@@ -307,17 +290,17 @@ fn load_hg002_ont_reads(
     h9_dir: &Path,
     max_long: Option<usize>,
 ) -> Result<(usize, Vec<Vec<u8>>), EvalError> {
-    let mut seqs: Vec<Vec<u8>> = Vec::new();
-    let mut reps = 0usize;
-    for f in HG002_ONT_FILES {
-        let p = h9_dir.join(f);
-        if p.exists() {
-            reps += 1;
-            for r in read_long_fastq(&p, max_long)? {
-                seqs.push(r.seq);
-            }
-        }
-    }
+    let paths: Vec<PathBuf> = HG002_ONT_FILES
+        .iter()
+        .map(|f| h9_dir.join(f))
+        .filter(|p| p.exists())
+        .collect();
+    let reps = paths.len();
+    let chunks = paths
+        .par_iter()
+        .map(|p| read_long_fastq(p, max_long))
+        .collect::<Result<Vec<_>, _>>()?;
+    let seqs = chunks.into_iter().flatten().map(|r| r.seq).collect();
     Ok((reps, seqs))
 }
 
@@ -347,14 +330,12 @@ fn write_hg002_artifacts(
             )
         })
         .flat_map(|v| {
-            std::iter::repeat_n(
-                (
-                    v.chrom_id,
-                    v.pos_0b.saturating_sub(15),
-                    v.pos_0b.saturating_add(16),
-                ),
-                4,
-            )
+            let iv = (
+                v.chrom_id,
+                v.pos_0b.saturating_sub(15),
+                v.pos_0b.saturating_add(16),
+            );
+            std::iter::repeat_n(iv, 4)
         })
         .collect();
     let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;
@@ -378,12 +359,8 @@ fn run_h9a_hg002_giab(
     let (reps, seqs) = load_hg002_ont_reads(h9_dir, max_long)?;
     let total_bases: usize = seqs.iter().map(Vec::len).sum();
     let t0 = Instant::now();
-    let (summary, ph) = align_long_batch_with_phasing(
-        index,
-        &seqs,
-        &AlignConfig::default(),
-        &PhasingConfig::default(),
-    );
+    let (acfg, pcfg) = (AlignConfig::default(), PhasingConfig::default());
+    let (summary, ph) = align_long_batch_with_phasing(index, &seqs, &acfg, &pcfg);
     let align_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     let rna_spans = if ph.exonic_spans.is_empty() {
         summary
@@ -395,11 +372,11 @@ fn run_h9a_hg002_giab(
     } else {
         ph.exonic_spans.clone()
     };
-    let giab_hc = std::fs::read_to_string(h9_dir.join("HG002_GRCh38_v4.2.1_highconf.bed"))
-        .map_or_else(
-            |_| rna_spans.clone(),
-            |t| parse_bed_intervals(&t, cname_map),
-        );
+    let hc_path = h9_dir.join("HG002_GRCh38_v4.2.1_highconf.bed");
+    let giab_hc = std::fs::read_to_string(hc_path).map_or_else(
+        |_| rna_spans.clone(),
+        |t| parse_bed_intervals(&t, cname_map),
+    );
     let callable = build_callable_rna_bed(&giab_hc, &rna_spans);
     let raw_dir = repo_root.join("results/raw");
     let (query_vcf, callable_bed) =
@@ -410,112 +387,203 @@ fn run_h9a_hg002_giab(
     } else {
         h9_dir.join("HG002_GRCh38_v4.2.1.vcf.gz")
     };
-    let happy_res = run_happy_vcfeval(
-        &truth_vcf,
-        &query_vcf,
-        &callable_bed,
-        fa_path,
-        &raw_dir.join("HG002_happy"),
-    )?;
+    let happy_dir = raw_dir.join("HG002_happy");
+    let happy_res = run_happy_vcfeval(&truth_vcf, &query_vcf, &callable_bed, fa_path, &happy_dir)?;
     let whatshap_res =
         run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
+    let map_stats = (
+        summary.mapped_fragments,
+        summary.spliced_fragments,
+        align_ms,
+    );
     Ok(evaluate_against_giab_truth(
         &ph,
         (happy_res.as_ref(), whatshap_res.as_ref()),
         (callable.dp4_bases, callable.dp10_bases),
         (reps, seqs.len(), total_bases),
-        (
-            summary.mapped_fragments,
-            summary.spliced_fragments,
-            align_ms,
-        ),
+        map_stats,
     ))
 }
 
+type PrefetchedLongSample = (String, String, Vec<Vec<u8>>);
+
+fn batch_slices<T>(manifest: &[T], max_batch: usize, is_large: impl Fn(&T) -> bool) -> Vec<&[T]> {
+    let mut batches = Vec::new();
+    let mut idx = 0usize;
+    while idx < manifest.len() {
+        let max_s = max_batch.min(manifest.len() - idx);
+        let step = manifest[idx..idx + max_s]
+            .iter()
+            .position(&is_large)
+            .map_or(max_s, |pos| pos.max(1));
+        batches.push(&manifest[idx..idx + step]);
+        idx += step;
+    }
+    batches
+}
+
+fn batch_time_scale(n: usize, raw_sum: f64, batch_ms: f64) -> f64 {
+    if n > 1 && raw_sum > batch_ms && batch_ms > 0.0 {
+        batch_ms / raw_sum
+    } else {
+        1.0
+    }
+}
+
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
+fn align_sgnex_batch(
+    index: &VariantSplicedIndex,
+    pcfg: &PhasingConfig,
+    prefetched: Vec<PrefetchedLongSample>,
+) -> Vec<SgNexWholeGenomeSample> {
+    let t_batch = Instant::now();
+    let mut out: Vec<SgNexWholeGenomeSample> = prefetched
+        .into_par_iter()
+        .map(|(cell, proto, seqs)| {
+            let (n_reads, total_bases) = (seqs.len(), seqs.iter().map(Vec::len).sum());
+            let t0 = Instant::now();
+            let (sum, ph) =
+                align_long_batch_with_phasing(index, &seqs, &AlignConfig::default(), pcfg);
+            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            drop(seqs);
+            SgNexWholeGenomeSample {
+                cell_line: cell,
+                protocol: proto,
+                total_reads: n_reads,
+                total_bases,
+                mapped_reads: sum.mapped_fragments,
+                spliced_reads: sum.spliced_fragments,
+                germline_het_snps: ph.germline_het_count,
+                phased_indels: ph.indels.len(),
+                rna_edit_atoi: ph.rna_edit_atoi_count,
+                phase_sets: ph.phase_sets.len(),
+                phased_reads: ph.phased_reads,
+                snapped_junctions: ph.refine_report.snapped_junctions,
+                rescued_softclips: ph.refine_report.rescued_softclip_overhangs,
+                asj_junctions: ph.asj_rows.len(),
+                cis_asj_count: ph.cis_asj_count,
+                align_phase_ms: ms,
+                reads_per_sec: 0.0,
+                mbp_per_sec: 0.0,
+            }
+        })
+        .collect();
+    let raw_sum: f64 = out.iter().map(|s| s.align_phase_ms).sum();
+    let batch_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
+    let scale = batch_time_scale(out.len(), raw_sum, batch_ms);
+    for s in &mut out {
+        s.align_phase_ms *= scale;
+        let sec = (s.align_phase_ms / 1_000.0).max(1e-9);
+        s.reads_per_sec = s.total_reads as f64 / sec;
+        s.mbp_per_sec = (s.total_bases as f64 / 1_000_000.0) / sec;
+    }
+    out
+}
+
 fn run_h9b_sgnex_cohort(
     h9_dir: &Path,
     index: &VariantSplicedIndex,
     max_long: Option<usize>,
 ) -> Result<Vec<SgNexWholeGenomeSample>, EvalError> {
     let manifest = discover_long_cohort_samples(h9_dir);
+    let batches = batch_slices(&manifest, LONG_PREFETCH_BATCH, |(cell, _, p)| {
+        cell.contains("Full") || p.metadata().is_ok_and(|m| m.len() > LONG_LARGE_FILE_BYTES)
+    });
     let mut out = Vec::with_capacity(manifest.len());
     let pcfg = PhasingConfig::default();
-    for (cell, proto, p) in manifest {
-        let recs = read_long_fastq(&p, max_long)?;
-        let seqs: Vec<Vec<u8>> = recs.into_iter().map(|r| r.seq).collect();
-        let total_bases: usize = seqs.iter().map(Vec::len).sum();
-        let t0 = Instant::now();
-        let (sum, ph) = align_long_batch_with_phasing(index, &seqs, &AlignConfig::default(), &pcfg);
-        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let sec = (ms / 1_000.0).max(1e-9);
-        out.push(SgNexWholeGenomeSample {
-            cell_line: cell,
-            protocol: proto,
-            total_reads: seqs.len(),
-            total_bases,
-            mapped_reads: sum.mapped_fragments,
-            spliced_reads: sum.spliced_fragments,
-            germline_het_snps: ph.germline_het_count,
-            phased_indels: ph.indels.len(),
-            rna_edit_atoi: ph.rna_edit_atoi_count,
-            phase_sets: ph.phase_sets.len(),
-            phased_reads: ph.phased_reads,
-            snapped_junctions: ph.refine_report.snapped_junctions,
-            rescued_softclips: ph.refine_report.rescued_softclip_overhangs,
-            asj_junctions: ph.asj_rows.len(),
-            cis_asj_count: ph.cis_asj_count,
-            align_phase_ms: ms,
-            reads_per_sec: seqs.len() as f64 / sec,
-            mbp_per_sec: (total_bases as f64 / 1_000_000.0) / sec,
-        });
+    let prefetch = |b: &[(String, String, PathBuf)]| -> Result<Vec<_>, EvalError> {
+        b.par_iter()
+            .map(|(c, pr, p)| {
+                let seqs = read_long_fastq(p, max_long)?
+                    .into_iter()
+                    .map(|r| r.seq)
+                    .collect();
+                Ok((c.clone(), pr.clone(), seqs))
+            })
+            .collect()
+    };
+    let mut cur = batches.first().map_or(Ok(Vec::new()), |&b| prefetch(b))?;
+    for (i, _) in batches.iter().enumerate() {
+        let next_b = batches.get(i + 1).copied();
+        let (aligned, next_res) = rayon::join(
+            || align_sgnex_batch(index, &pcfg, cur),
+            || next_b.map(prefetch),
+        );
+        out.extend(aligned);
+        cur = next_res.transpose()?.unwrap_or_default();
     }
     Ok(out)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
+fn record_pe_batch(
+    batch_out: Vec<(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)>,
+    batch_ms: f64,
+    samples: &mut Vec<PeWholeGenomeSample>,
+    cohort_rows: &mut Vec<Vec<Fraser2JaccardRow>>,
+) {
+    let raw_sum: f64 = batch_out.iter().map(|(s, _)| s.align_ms).sum();
+    let scale = batch_time_scale(batch_out.len(), raw_sum, batch_ms);
+    for (mut s, rows) in batch_out {
+        s.align_ms *= scale;
+        s.fragments_per_sec = s.total_fragments as f64 / (s.align_ms / 1_000.0).max(1e-9);
+        samples.push(s);
+        cohort_rows.push(rows);
+    }
+}
+
 fn run_h9c_pe_cohort(
     h9_dir: &Path,
     index: &VariantSplicedIndex,
     max_pe: Option<usize>,
 ) -> Result<(Vec<PeWholeGenomeSample>, usize, usize), EvalError> {
     let manifest = discover_pe_cohort_samples(h9_dir);
+    let batches = batch_slices(&manifest, PE_PREFETCH_BATCH, |(_, r1, _)| {
+        r1.metadata().is_ok_and(|m| m.len() > PE_LARGE_FILE_BYTES)
+    });
     let mut samples = Vec::with_capacity(manifest.len());
     let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> = Vec::with_capacity(manifest.len());
     let cfg = AlignConfig::default();
-    let mut idx = 0usize;
-    while idx < manifest.len() {
-        let max_s = PE_PREFETCH_BATCH.min(manifest.len() - idx);
-        let big_off = manifest[idx..idx + max_s]
-            .iter()
-            .position(|(_, r1, _)| r1.metadata().is_ok_and(|m| m.len() > 100_000_000));
-        let step = big_off.map_or(max_s, |pos| pos.max(1));
-        let batch = &manifest[idx..idx + step];
-        idx += step;
-        let prefetched = batch
-            .par_iter()
+    let prefetch = |b: &[(String, PathBuf, PathBuf)]| {
+        b.par_iter()
             .map(|(_, r1, r2)| read_fastq_pairs_2bit(r1, r2, max_pe))
-            .collect::<Result<Vec<_>, _>>()?;
-        for ((sid, _, _), pairs_2bit) in batch.iter().zip(prefetched) {
-            let n_frags = pairs_2bit.len();
-            let t0 = Instant::now();
-            let sum = align_paired_batch(index, &pairs_2bit, &cfg);
-            let ms = t0.elapsed().as_secs_f64() * 1_000.0;
-            drop(pairs_2bit);
-            let sec = (ms / 1_000.0).max(1e-9);
-            samples.push(PeWholeGenomeSample {
-                sample_id: sid.clone(),
-                total_fragments: n_frags,
-                mapped_fragments: sum.mapped_fragments,
-                spliced_fragments: sum.spliced_fragments,
-                jaccard_junctions: sum.jaccard_rows.len(),
-                outrigger_se: sum.outrigger_events.skipped_exons.len(),
-                outrigger_mxe: sum.outrigger_events.mutually_exclusive_exons.len(),
-                align_ms: ms,
-                fragments_per_sec: n_frags as f64 / sec,
-            });
-            cohort_rows.push(sum.jaccard_rows);
-        }
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let mut cur = batches.first().map_or(Ok(Vec::new()), |&b| prefetch(b))?;
+    for (i, &batch) in batches.iter().enumerate() {
+        let next_b = batches.get(i + 1).copied();
+        let t_batch = Instant::now();
+        let (batch_out, next_res) = rayon::join(
+            || {
+                batch
+                    .par_iter()
+                    .zip(cur)
+                    .map(|((sid, _, _), pairs_2bit)| {
+                        let n_frags = pairs_2bit.len();
+                        let t0 = Instant::now();
+                        let sum = align_paired_batch(index, &pairs_2bit, &cfg);
+                        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                        drop(pairs_2bit);
+                        let sample = PeWholeGenomeSample {
+                            sample_id: sid.clone(),
+                            total_fragments: n_frags,
+                            mapped_fragments: sum.mapped_fragments,
+                            spliced_fragments: sum.spliced_fragments,
+                            jaccard_junctions: sum.jaccard_rows.len(),
+                            outrigger_se: sum.outrigger_events.skipped_exons.len(),
+                            outrigger_mxe: sum.outrigger_events.mutually_exclusive_exons.len(),
+                            align_ms: ms,
+                            fragments_per_sec: 0.0,
+                        };
+                        (sample, sum.jaccard_rows)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            || next_b.map(prefetch),
+        );
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
+        record_pe_batch(batch_out, batch_ms, &mut samples, &mut cohort_rows);
+        cur = next_res.transpose()?.unwrap_or_default();
     }
     let fcfg = Fraser2OutlierConfig {
         min_coverage: 15,
@@ -539,22 +607,16 @@ pub const fn evaluate_h9_gate(
     hg002_truth.external_oracle_verified && hg002_truth.gate_passed && sgnex_ok && pe_ok
 }
 
+type IndexBuildStats = (usize, usize, f64, f64);
+type PeCohortSummary = (Vec<PeWholeGenomeSample>, usize, usize);
+
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
 fn assemble_h9_report(
     index: &VariantSplicedIndex,
-    (total_genome_bases, gtf_transcripts, index_build_ms, index_mbp_per_sec): (
-        usize,
-        usize,
-        f64,
-        f64,
-    ),
+    (total_genome_bases, gtf_transcripts, index_build_ms, index_mbp_per_sec): IndexBuildStats,
     hg002_truth: GiabHg002TruthMetrics,
     sgnex_samples: Vec<SgNexWholeGenomeSample>,
-    (pe_samples, fraser2_unique_cohort_junctions, fraser2_significant_outliers): (
-        Vec<PeWholeGenomeSample>,
-        usize,
-        usize,
-    ),
+    (pe_samples, fraser2_unique_cohort_junctions, fraser2_significant_outliers): PeCohortSummary,
 ) -> H9LargeCohortReport {
     let sgnex_total_reads: usize = sgnex_samples.iter().map(|s| s.total_reads).sum();
     let sgnex_total_bases: usize = sgnex_samples.iter().map(|s| s.total_bases).sum();
@@ -627,5 +689,8 @@ mod tests {
             "must fail when only 1 read maps"
         );
         assert!(evaluate_h9_gate(&giab, (920, 1_000), (950, 1_000)));
+        let batches = batch_slices(&[10u32, 20, 500, 30, 40], 4, |&v| v >= 100);
+        assert_eq!(batches, vec![&[10, 20][..], &[500][..], &[30, 40][..]]);
+        assert!((batch_time_scale(4, 400.0, 100.0) - 0.25).abs() < 1e-9);
     }
 }
