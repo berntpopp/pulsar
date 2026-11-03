@@ -1,8 +1,8 @@
 # B5_downstream_interop — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `82bedbc`
-- **Binary SHA-256:** `d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146`
+- **Git SHA:** `2f2150c`
+- **Binary SHA-256:** `136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac`
 - **Cluster Node:** `hpc-cpu-5` (`--exclusive`)
 - **Seed:** `42`
 
@@ -11,7 +11,7 @@
 ```json
 {
   "hypothesis_id": "B5_downstream_interop",
-  "git_sha": "82bedbc",
+  "git_sha": "2f2150c",
   "seed": 42,
   "gate_passed": true,
   "checks": {
@@ -31,21 +31,21 @@
     "bcftools_stats_rc": 0,
     "whatshap_stats_rc": 0,
     "whatshap_stats_summary": [
-      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_2530370/HG002_pulsar_germline.vcf",
+      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_2565925/HG002_pulsar_germline.vcf",
       "---------------- Chromosome chr1 ----------------",
-      "      Variants in VCF:       63",
-      "         Heterozygous:       60    (      60    SNVs)",
-      "               Phased:       18    (      18    SNVs)",
-      "  Heterozygous phased:       30.0% (      30.0% SNVs)",
-      "             Unphased:       42    (not considered below)",
+      "      Variants in VCF:        5",
+      "         Heterozygous:        5    (       5    SNVs)",
+      "               Phased:        2    (       2    SNVs)",
+      "  Heterozygous phased:       40.0% (      40.0% SNVs)",
+      "             Unphased:        3    (not considered below)",
       "           Singletons:        0    (not considered below)",
-      "               Blocks:        8",
+      "               Blocks:        1",
       "",
       "Block sizes (no. of variants)",
-      "         Sum of sizes:       18    variants",
+      "         Sum of sizes:        2    variants",
       "    Median block size:        2.00 variants",
-      "   Average block size:        2.25 variants",
-      "        Largest block:        3    variants"
+      "   Average block size:        2.00 variants",
+      "        Largest block:        2    variants"
     ]
   }
 }
