@@ -3,6 +3,11 @@
 //! and locus/junction comparator metrics (`#7`).
 
 use pulsar_core::aligner::FragmentLocus;
+pub use pulsar_core::quant::{
+    CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
+    compare_case_control_expression, compare_case_control_with_toxic_exons,
+    detect_toxic_exons_and_nmd,
+};
 use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey,
 };

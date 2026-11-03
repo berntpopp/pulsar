@@ -592,6 +592,7 @@ fn gene_ase_counts_each_fragment_at_most_once_with_exact_binomial() {
         loci: Vec::new(),
         jaccard_rows: rows,
         outrigger_events: OutriggerEventSummary::default(),
+        variant_calls: Vec::new(),
     };
     let res = gidx.quantify_batch(&summary);
     assert_eq!(res.len(), 1);

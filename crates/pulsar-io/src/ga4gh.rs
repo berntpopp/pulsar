@@ -555,8 +555,12 @@ fn find_nearest_vrs_variant(
         .get(best.pos_0b as usize)
         .copied()
         .unwrap_or(b'N');
-    let (norm_pos, r_vec, a_vec) =
-        normalize_vcf_allele(&contig.seq, best.pos_0b, &[ref_b], &[best.alt_base]);
+    let (norm_pos, r_vec, a_vec) = normalize_vcf_allele(
+        &contig.seq,
+        best.pos_0b,
+        &[ref_b],
+        &[best.alt_base.to_ascii_uppercase()],
+    );
     let (ref_allele, alt_allele) = (
         String::from_utf8_lossy(&r_vec).into_owned(),
         String::from_utf8_lossy(&a_vec).into_owned(),

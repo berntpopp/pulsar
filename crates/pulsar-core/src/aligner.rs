@@ -5,8 +5,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 pub use crate::aligner_exec::{
-    AlignBatchSummary, AlignConfig, FragmentLocus, MAX_SEED_OCCURRENCES, align_pair_mates,
-    align_paired_batch,
+    AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus, MAX_SEED_OCCURRENCES,
+    VariantClassification, align_pair_mates, align_paired_batch,
 };
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
@@ -315,7 +315,7 @@ fn try_build_indexed_chroms(
                 for &(pos, alt_b) in list {
                     let p = pos as usize;
                     if p < c.seq.len() && is_acgt(c.seq[p]) && is_acgt(alt_b) {
-                        alt[p] = alt_b.to_ascii_uppercase();
+                        alt[p] = alt_b;
                     }
                 }
                 alt

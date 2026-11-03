@@ -1,0 +1,698 @@
+//! Phase-aware exonic + junction `ASE` combiner, inline Toxic Pseudoexon (`CrypticPseudoexon`)
+//! & `NMD`-coupled `ASE` detector, and multi-sample Case vs. Control differential expression (`DE`).
+
+use std::collections::BTreeMap;
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
+use crate::index::RefAltCacheBlock;
+use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
+use crate::phasing_indel::{DiscoveredRnaIndel, exact_binomial_two_sided_p, ln_gamma};
+use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
+use crate::splicing::{AlignedSpan, Fraser2JaccardRow, HaplotypeTag, SpliceStrand};
+
+const MIN_NON_OVERLAP_DIST_BP: u32 = 300;
+const MIN_PSEUDOEXON_LEN: u32 = 15;
+const MAX_PSEUDOEXON_LEN: u32 = 300;
+const MIN_ASE_DEPTH: u32 = 5;
+
+type PhasedSiteList = Vec<(u32, u32, u32)>;
+
+/// Classification of a called transcriptomic variant site.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VariantClassification {
+    #[default]
+    GermlineSnp,
+    GermlineIndel,
+    GermlineHomAlt,
+    RnaEditAtoI,
+    RnaEditCtoU,
+    Other,
+}
+
+impl From<VariantClass> for VariantClassification {
+    fn from(vc: VariantClass) -> Self {
+        match vc {
+            VariantClass::GermlineHet => Self::GermlineSnp,
+            VariantClass::GermlineHomAlt => Self::GermlineHomAlt,
+            VariantClass::RnaEditAtoI => Self::RnaEditAtoI,
+            VariantClass::RnaEditCtoU => Self::RnaEditCtoU,
+        }
+    }
+}
+
+/// Unified variant call record emitted by short-read VCF genotyping or native long-read phasing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalledVariant {
+    pub chrom_id: u8,
+    pub pos_0b: u32,
+    pub ref_allele: Vec<u8>,
+    pub alt_allele: Vec<u8>,
+    pub ref_count: u32,
+    pub alt_count: u32,
+    pub classification: VariantClassification,
+    pub genotype: String,
+    pub phase_set_1b: Option<u32>,
+    pub gq: u8,
+}
+
+impl Default for CalledVariant {
+    fn default() -> Self {
+        Self {
+            chrom_id: 0,
+            pos_0b: 0,
+            ref_allele: vec![b'N'],
+            alt_allele: vec![b'N'],
+            ref_count: 0,
+            alt_count: 0,
+            classification: VariantClassification::GermlineSnp,
+            genotype: String::from("0/1"),
+            phase_set_1b: None,
+            gq: 60,
+        }
+    }
+}
+
+fn fmt_phased_gt(phase_set_1b: Option<u32>, alt_on_hap1: bool) -> String {
+    String::from(match (phase_set_1b.is_some(), alt_on_hap1) {
+        (true, true) => "1|0",
+        (true, false) => "0|1",
+        (false, _) => "0/1",
+    })
+}
+
+impl CalledVariant {
+    /// Convert a [`DiscoveredRnaVariant`] into a unified [`CalledVariant`].
+    #[must_use]
+    pub fn from_discovered_snp(v: &DiscoveredRnaVariant) -> Self {
+        let genotype = if v.class == VariantClass::GermlineHomAlt {
+            String::from("1/1")
+        } else {
+            fmt_phased_gt(v.phase_set_1b, v.alt_on_hap1)
+        };
+        Self {
+            chrom_id: v.chrom_id,
+            pos_0b: v.pos_0b,
+            ref_allele: vec![v.ref_base],
+            alt_allele: vec![v.alt_base],
+            ref_count: v.ref_count,
+            alt_count: v.alt_count,
+            classification: VariantClassification::from(v.class),
+            genotype,
+            phase_set_1b: v.phase_set_1b,
+            gq: v.gq,
+        }
+    }
+
+    /// Convert a [`DiscoveredRnaIndel`] into a unified [`CalledVariant`].
+    #[must_use]
+    pub fn from_discovered_indel(v: &DiscoveredRnaIndel) -> Self {
+        Self {
+            chrom_id: v.chrom_id,
+            pos_0b: v.pos_0b,
+            ref_allele: v.ref_allele.clone(),
+            alt_allele: v.alt_allele.clone(),
+            ref_count: v.ref_count,
+            alt_count: v.alt_count,
+            classification: VariantClassification::GermlineIndel,
+            genotype: fmt_phased_gt(v.phase_set_1b, v.alt_on_hap1),
+            phase_set_1b: v.phase_set_1b,
+            gq: v.gq,
+        }
+    }
+
+    /// Convert all SNPs and indels in a [`NativePhasingReport`] into sorted [`CalledVariant`] records.
+    #[must_use]
+    pub fn from_phasing_report(report: &NativePhasingReport) -> Vec<Self> {
+        let mut out = Vec::with_capacity(report.variants.len() + report.indels.len());
+        out.extend(report.variants.iter().map(Self::from_discovered_snp));
+        out.extend(report.indels.iter().map(Self::from_discovered_indel));
+        out.sort_by_key(|v| (v.chrom_id, v.pos_0b));
+        out
+    }
+
+    /// Orient `(h1_count, h2_count, phase_set_1b)` for heterozygous germline variants.
+    #[must_use]
+    pub fn phased_h1_h2_counts(&self) -> Option<(u32, u32, Option<u32>)> {
+        let is_het = matches!(
+            self.classification,
+            VariantClassification::GermlineSnp | VariantClassification::GermlineIndel
+        );
+        if !is_het || self.ref_count + self.alt_count == 0 {
+            return None;
+        }
+        let ps = Some(self.phase_set_1b.unwrap_or(1));
+        match self.genotype.trim() {
+            "1|0" => Some((self.alt_count, self.ref_count, ps)),
+            "0|1" => Some((self.ref_count, self.alt_count, ps)),
+            "0/1" | "1/0" => Some((self.alt_count, self.ref_count, self.phase_set_1b)),
+            _ => None,
+        }
+    }
+}
+
+/// Candidate deep-intronic cryptic / toxic pseudoexon (`15..=300 bp`) coupled with `ASJ` and `NMD` `ASE`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToxicExonCandidate {
+    pub gene_id: String,
+    pub gene_name: String,
+    pub chrom_id: u8,
+    pub strand: SpliceStrand,
+    pub upstream_donor: u32,
+    pub pseudoexon_start: u32,
+    pub pseudoexon_end: u32,
+    pub downstream_acceptor: u32,
+    pub pseudo_len: u32,
+    pub is_frameshift: bool,
+    pub left_split_count: u32,
+    pub right_split_count: u32,
+    pub canonical_skip_count: u32,
+    pub h1_alt_count: u32,
+    pub h2_ref_count: u32,
+    pub asj_h1_fraction: f64,
+    pub ase_alt_fraction: f64,
+    pub ase_padj_fdr: f64,
+    pub nmd_coupled_ase: bool,
+}
+
+/// Multi-sample Case vs. Control differential expression (`DE`) and `NMD`-`ASE` call per gene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DifferentialGeneCall {
+    pub gene_id: String,
+    pub gene_name: String,
+    pub chrom_id: u8,
+    pub strand: SpliceStrand,
+    pub control_mean_tpm: f64,
+    pub case_mean_tpm: f64,
+    pub log2_fold_change: f64,
+    pub t_stat: f64,
+    pub p_value: f64,
+    pub padj_fdr: f64,
+    pub case_ase_alt_fraction: f64,
+    pub case_ase_padj_fdr: f64,
+    pub nmd_coupled_ase: bool,
+    pub is_significant_de: bool,
+}
+
+/// Locate the first heterozygous VCF SNP position overlapped by `spans` on `chrom_id`.
+#[must_use]
+pub(crate) fn first_overlapped_het_snp(
+    index: &VariantSplicedIndex,
+    chrom_id: u8,
+    spans: &[AlignedSpan],
+) -> Option<u32> {
+    let chr = index.chroms.get(usize::from(chrom_id))?;
+    if chr.alt_seq.is_empty() {
+        return None;
+    }
+    let n = chr.ref_seq.len();
+    for sp in spans {
+        let (mut cur, end) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
+        while cur < end {
+            let k = (end - cur).min(64);
+            let mask = u64::MAX >> (64 - k);
+            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
+            let diff = ((rl ^ al) | (rh ^ ah)) & mask;
+            if diff != 0 {
+                return u32::try_from(cur + diff.trailing_zeros() as usize).ok();
+            }
+            cur += k;
+        }
+    }
+    None
+}
+
+/// Record a fragment's `H1`/`H2` allele observation at its overlapped VCF SNP site.
+pub(crate) fn record_vcf_snp_obs(
+    index: &VariantSplicedIndex,
+    chrom_id: u8,
+    spans: &[AlignedSpan],
+    alt_hits: u16,
+    snp_counts: &mut FxHashMap<(u8, u32), (u32, u32)>,
+) -> HaplotypeTag {
+    let Some(pos_0b) = first_overlapped_het_snp(index, chrom_id, spans) else {
+        return [HaplotypeTag::Unknown, HaplotypeTag::AltH1][usize::from(alt_hits > 0)];
+    };
+    let entry = snp_counts.entry((chrom_id, pos_0b)).or_insert((0, 0));
+    entry.0 += u32::from(alt_hits == 0);
+    entry.1 += u32::from(alt_hits > 0);
+    let alt_on_h2 = index
+        .chroms
+        .get(usize::from(chrom_id))
+        .and_then(|c| c.alt_seq.get(pos_0b as usize))
+        .is_some_and(u8::is_ascii_lowercase);
+    let is_h1 = (alt_hits > 0) ^ alt_on_h2;
+    [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(is_h1)]
+}
+
+/// Convert accumulated per-site `(ref_count, alt_count)` observations into sorted [`CalledVariant`] records.
+#[must_use]
+pub(crate) fn finalize_vcf_variant_calls(
+    chroms: &[IndexedChrom],
+    shard_maps: Vec<FxHashMap<(u8, u32), (u32, u32)>>,
+) -> Vec<CalledVariant> {
+    let mut merged: BTreeMap<(u8, u32), (u32, u32)> = BTreeMap::new();
+    for (key, (r_cnt, a_cnt)) in shard_maps.into_iter().flatten() {
+        let e = merged.entry(key).or_insert((0, 0));
+        (e.0, e.1) = (e.0 + r_cnt, e.1 + a_cnt);
+    }
+    merged
+        .into_iter()
+        .filter(|&(_, (r, a))| r + a > 0)
+        .map(|((chrom_id, pos_0b), (ref_count, alt_count))| {
+            let p = pos_0b as usize;
+            let (ref_b, raw_alt) = chroms
+                .get(usize::from(chrom_id))
+                .and_then(|c| Some((*c.ref_seq.get(p)?, *c.alt_bytes().get(p)?)))
+                .unwrap_or((b'N', b'N'));
+            let gt = ["1|0", "0|1"][usize::from(raw_alt.is_ascii_lowercase())];
+            CalledVariant {
+                chrom_id,
+                pos_0b,
+                ref_allele: vec![ref_b],
+                alt_allele: vec![raw_alt.to_ascii_uppercase()],
+                ref_count,
+                alt_count,
+                phase_set_1b: Some(1),
+                genotype: String::from(gt),
+                ..CalledVariant::default()
+            }
+        })
+        .collect()
+}
+
+fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)]) -> (u32, u32, Vec<u32>) {
+    sites.sort_unstable_by_key(|&(pos, h1, h2)| (pos, core::cmp::Reverse(h1 + h2)));
+    let (mut tot_h1, mut tot_h2, mut positions, mut idx) = (0u32, 0u32, Vec::new(), 0usize);
+    while idx < sites.len() {
+        let anchor_pos = sites[idx].0;
+        let (mut best_pos, mut best_h1, mut best_h2) = sites[idx];
+        idx += 1;
+        while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(MIN_NON_OVERLAP_DIST_BP)
+        {
+            let (p, h1, h2) = sites[idx];
+            if (h1 + h2, h1.abs_diff(h2)) > (best_h1 + best_h2, best_h1.abs_diff(best_h2)) {
+                (best_pos, best_h1, best_h2) = (p, h1, h2);
+            }
+            idx += 1;
+        }
+        tot_h1 += best_h1;
+        tot_h2 += best_h2;
+        positions.push(best_pos);
+    }
+    (tot_h1, tot_h2, positions)
+}
+
+/// Combine phased exonic [`CalledVariant`] counts and splice-junction `ASE` counts per gene.
+#[must_use]
+pub(crate) fn accumulate_combined_ase(
+    index: &GeneQuantIndex,
+    jaccard_rows: &[Fraser2JaccardRow],
+    variant_calls: &[CalledVariant],
+) -> Vec<(u32, u32)> {
+    let n_genes = index.genes.len();
+    let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
+    let mut unphased_best = vec![(0u32, 0u32, 0u32); n_genes];
+
+    for v in variant_calls {
+        if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
+            && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
+        {
+            if let Some(ps) = ps_opt {
+                phased_blocks
+                    .entry((g_idx, ps))
+                    .or_default()
+                    .push((v.pos_0b, h1, h2));
+            } else {
+                let cur = unphased_best[g_idx as usize];
+                if (h1 + h2, h1.abs_diff(h2)) > (cur.1 + cur.2, cur.1.abs_diff(cur.2)) {
+                    unphased_best[g_idx as usize] = (v.pos_0b, h1, h2);
+                }
+            }
+        }
+    }
+
+    let mut var_ase: Vec<(u32, u32, Vec<u32>)> = unphased_best
+        .into_iter()
+        .map(|(p, h1, h2)| (h1, h2, if h1 + h2 > 0 { vec![p] } else { Vec::new() }))
+        .collect();
+
+    for ((g_idx, _ps), mut sites) in phased_blocks {
+        let (h1, h2, pos_v) = sum_non_overlapping_phase_block(&mut sites);
+        let cur = &var_ase[g_idx as usize];
+        if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
+            var_ase[g_idx as usize] = (h1, h2, pos_v);
+        }
+    }
+
+    var_ase
+        .into_iter()
+        .zip(accumulate_best_junction_ase(index, jaccard_rows))
+        .map(|((v_h1, v_h2, v_pos), (j_pos, j_h1, j_h2))| {
+            if v_h1 + v_h2 == 0 {
+                (j_h1, j_h2)
+            } else if j_h1 + j_h2 == 0 {
+                (v_h1, v_h2)
+            } else if v_pos
+                .iter()
+                .all(|&p| p.abs_diff(j_pos) >= MIN_NON_OVERLAP_DIST_BP)
+            {
+                (v_h1 + j_h1, v_h2 + j_h2)
+            } else if (j_h1 + j_h2, j_h1.abs_diff(j_h2)) > (v_h1 + v_h2, v_h1.abs_diff(v_h2)) {
+                (j_h1, j_h2)
+            } else {
+                (v_h1, v_h2)
+            }
+        })
+        .collect()
+}
+
+fn accumulate_best_junction_ase(
+    index: &GeneQuantIndex,
+    jaccard_rows: &[Fraser2JaccardRow],
+) -> Vec<(u32, u32, u32)> {
+    let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32)> = BTreeMap::new();
+    for r in jaccard_rows {
+        if r.h1_alt_count + r.h2_ref_count > 0 {
+            let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
+            if let Some(g) = index.lookup_junc(cid, d, a) {
+                let don = by_site.entry((g, false, d)).or_default();
+                don.0 += r.h1_alt_count;
+                don.1 += r.h2_ref_count;
+                let acc = by_site.entry((g, true, a)).or_default();
+                acc.0 += r.h1_alt_count;
+                acc.1 += r.h2_ref_count;
+            }
+        }
+    }
+    let mut ase = vec![(0u32, 0u32, 0u32); index.genes.len()];
+    for ((g, _, pos), (h1, h2)) in by_site {
+        let cur = ase[g as usize];
+        if (h1 + h2, h1.abs_diff(h2)) > (cur.1 + cur.2, cur.1.abs_diff(cur.2)) {
+            ase[g as usize] = (pos, h1, h2);
+        }
+    }
+    ase
+}
+
+/// Identify deep-intronic cryptic / toxic pseudoexons (`15..=300 bp`) and couple them with `ASJ` and `NMD` `ASE`.
+#[must_use]
+pub fn detect_toxic_exons_and_nmd(
+    index: &GeneQuantIndex,
+    jaccard_rows: &[Fraser2JaccardRow],
+    gene_records: &[GeneQuantRecord],
+) -> Vec<ToxicExonCandidate> {
+    let mut by_gene: BTreeMap<u32, Vec<Fraser2JaccardRow>> = BTreeMap::new();
+    let mut skip_map: FxHashMap<(u8, u32, u32), u32> = FxHashMap::default();
+    for &r in jaccard_rows {
+        if r.split_count == 0 {
+            continue;
+        }
+        let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
+        *skip_map.entry((cid, d, a)).or_insert(0) += r.split_count;
+        if let Some(g_idx) = index.lookup_junc(cid, d, a) {
+            by_gene.entry(g_idx).or_default().push(r);
+        }
+    }
+    let mut out = Vec::new();
+    for (g_idx, mut juncs) in by_gene {
+        juncs.sort_unstable_by_key(|r| (r.key.donor_pos(), r.key.acceptor_pos()));
+        scan_gene_toxic_exon_pairs(
+            (index, g_idx as usize),
+            &juncs,
+            &skip_map,
+            gene_records,
+            &mut out,
+        );
+    }
+    out
+}
+
+fn scan_gene_toxic_exon_pairs(
+    (index, g_idx): (&GeneQuantIndex, usize),
+    juncs: &[Fraser2JaccardRow],
+    skip_map: &FxHashMap<(u8, u32, u32), u32>,
+    gene_records: &[GeneQuantRecord],
+    out: &mut Vec<ToxicExonCandidate>,
+) {
+    let gene = &index.genes[g_idx];
+    let (ase_af, ase_fdr) = gene_records
+        .get(g_idx)
+        .filter(|r| r.gene_id == gene.gene_id)
+        .or_else(|| gene_records.iter().find(|r| r.gene_id == gene.gene_id))
+        .map_or((0.5, 1.0), |r| (r.ase_alt_fraction, r.ase_padj_fdr));
+
+    for (i, j_left) in juncs.iter().enumerate() {
+        let (u_don, p_start) = (j_left.key.donor_pos(), j_left.key.acceptor_pos());
+        for j_right in &juncs[i + 1..] {
+            let (p_end, d_acc) = (j_right.key.donor_pos(), j_right.key.acceptor_pos());
+            if p_end <= p_start {
+                continue;
+            }
+            let pseudo_len = p_end - p_start;
+            if !(MIN_PSEUDOEXON_LEN..=MAX_PSEUDOEXON_LEN).contains(&pseudo_len) {
+                continue;
+            }
+            let skip_cnt = skip_map
+                .get(&(gene.chrom_id, u_don, d_acc))
+                .copied()
+                .unwrap_or(0);
+            if exon_overlap(&gene.union_exons, p_start, p_end) >= pseudo_len && skip_cnt == 0 {
+                continue;
+            }
+            let is_frameshift = !pseudo_len.is_multiple_of(3);
+            let h1 = j_left.h1_alt_count + j_right.h1_alt_count;
+            let h2 = j_left.h2_ref_count + j_right.h2_ref_count;
+            let asj_h1_fraction = if h1 + h2 > 0 {
+                f64::from(h1) / f64::from(h1 + h2)
+            } else {
+                0.5
+            };
+            let junc_imbalanced = (asj_h1_fraction - 0.5).abs() >= 0.20;
+            let gene_ase_skewed = ase_fdr < 0.05 || (ase_af - 0.5).abs() >= 0.15;
+            out.push(ToxicExonCandidate {
+                gene_id: gene.gene_id.clone(),
+                gene_name: gene.gene_name.clone(),
+                chrom_id: gene.chrom_id,
+                strand: gene.strand,
+                upstream_donor: u_don,
+                pseudoexon_start: p_start,
+                pseudoexon_end: p_end,
+                downstream_acceptor: d_acc,
+                pseudo_len,
+                is_frameshift,
+                left_split_count: j_left.split_count,
+                right_split_count: j_right.split_count,
+                canonical_skip_count: skip_cnt,
+                h1_alt_count: h1,
+                h2_ref_count: h2,
+                asj_h1_fraction,
+                ase_alt_fraction: ase_af,
+                ase_padj_fdr: ase_fdr,
+                nmd_coupled_ase: (is_frameshift && (gene_ase_skewed || junc_imbalanced))
+                    || (junc_imbalanced && gene_ase_skewed),
+            });
+        }
+    }
+}
+
+/// Compare multi-sample control vs. case [`GeneQuantRecord`] cohorts for differential expression and `NMD`-`ASE`.
+#[must_use]
+pub fn compare_case_control_expression(
+    controls: &[Vec<GeneQuantRecord>],
+    cases: &[Vec<GeneQuantRecord>],
+) -> Vec<DifferentialGeneCall> {
+    compare_case_control_with_toxic_exons(controls, cases, &[])
+}
+
+/// Compare multi-sample control vs. case expression cohorts coupled with [`ToxicExonCandidate`] calls.
+#[must_use]
+pub fn compare_case_control_with_toxic_exons(
+    controls: &[Vec<GeneQuantRecord>],
+    cases: &[Vec<GeneQuantRecord>],
+    toxic_exons: &[ToxicExonCandidate],
+) -> Vec<DifferentialGeneCall> {
+    if controls.is_empty() || cases.is_empty() {
+        return Vec::new();
+    }
+    let mut gene_meta: Vec<(String, String, u8, SpliceStrand)> = Vec::new();
+    let mut gene_idx_map: FxHashMap<String, usize> = FxHashMap::default();
+    for sample in controls.iter().chain(cases.iter()) {
+        for r in sample {
+            if !gene_idx_map.contains_key(&r.gene_id) {
+                let idx = gene_meta.len();
+                gene_idx_map.insert(r.gene_id.clone(), idx);
+                gene_meta.push((r.gene_id.clone(), r.gene_name.clone(), r.chrom_id, r.strand));
+            }
+        }
+    }
+    let n_genes = gene_meta.len();
+    let mut ctrl_tpms = vec![vec![0.0_f64; controls.len()]; n_genes];
+    let mut case_tpms = vec![vec![0.0_f64; cases.len()]; n_genes];
+    let mut case_ase = vec![(0u32, 0u32, 0.5_f64, 1.0_f64); n_genes];
+    accumulate_cohort_metrics(
+        (controls, cases),
+        &gene_idx_map,
+        (&mut ctrl_tpms, &mut case_tpms),
+        &mut case_ase,
+    );
+
+    let mut calls: Vec<DifferentialGeneCall> = gene_meta
+        .into_iter()
+        .enumerate()
+        .map(|(g_idx, meta)| {
+            let has_toxic = toxic_exons.iter().any(|t| t.gene_id == meta.0);
+            let (c_t, k_t) = (&ctrl_tpms[g_idx], &case_tpms[g_idx]);
+            build_single_de_call(meta, c_t, k_t, case_ase[g_idx], has_toxic)
+        })
+        .collect();
+    apply_de_bh_fdr(&mut calls);
+    calls
+}
+
+fn accumulate_cohort_metrics(
+    (controls, cases): (&[Vec<GeneQuantRecord>], &[Vec<GeneQuantRecord>]),
+    gene_idx_map: &FxHashMap<String, usize>,
+    (ctrl_tpms, case_tpms): (&mut [Vec<f64>], &mut [Vec<f64>]),
+    case_ase: &mut [(u32, u32, f64, f64)],
+) {
+    for (s_idx, sample) in controls.iter().enumerate() {
+        for r in sample {
+            if let Some(&g_idx) = gene_idx_map.get(&r.gene_id) {
+                ctrl_tpms[g_idx][s_idx] = r.tpm;
+            }
+        }
+    }
+    for (s_idx, sample) in cases.iter().enumerate() {
+        for r in sample {
+            if let Some(&g_idx) = gene_idx_map.get(&r.gene_id) {
+                case_tpms[g_idx][s_idx] = r.tpm;
+                let entry = &mut case_ase[g_idx];
+                entry.0 += r.h1_alt_count;
+                entry.1 += r.h2_ref_count;
+                if r.h1_alt_count + r.h2_ref_count >= MIN_ASE_DEPTH {
+                    if (r.ase_alt_fraction - 0.5).abs() > (entry.2 - 0.5).abs() {
+                        entry.2 = r.ase_alt_fraction;
+                    }
+                    entry.3 = entry.3.min(r.ase_padj_fdr);
+                }
+            }
+        }
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+fn build_single_de_call(
+    (gene_id, gene_name, chrom_id, strand): (String, String, u8, SpliceStrand),
+    c_tpms: &[f64],
+    k_tpms: &[f64],
+    (sum_h1, sum_h2, max_af, min_fdr): (u32, u32, f64, f64),
+    has_toxic: bool,
+) -> DifferentialGeneCall {
+    let control_mean_tpm = c_tpms.iter().sum::<f64>() / (c_tpms.len().max(1) as f64);
+    let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
+    let log2_fold_change = ((case_mean_tpm + 1.0) / (control_mean_tpm + 1.0)).log2();
+    let (t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms, log2_fold_change);
+
+    let pooled_n = sum_h1 + sum_h2;
+    let pooled_p = if pooled_n >= MIN_ASE_DEPTH {
+        exact_binomial_two_sided_p(sum_h1, pooled_n)
+    } else {
+        1.0
+    };
+    let case_ase_alt_fraction = if (max_af - 0.5).abs() > 1e-6 {
+        max_af
+    } else if pooled_n > 0 {
+        f64::from(sum_h1) / f64::from(pooled_n)
+    } else {
+        0.5
+    };
+    let case_ase_padj_fdr = min_fdr.min(pooled_p);
+    let ase_dev = (case_ase_alt_fraction - 0.5).abs();
+    let has_ase = case_ase_padj_fdr < 0.05 || ase_dev >= 0.35;
+    let nmd_coupled_ase = has_toxic
+        || (has_ase && (log2_fold_change <= -0.20 || ase_dev >= 0.35))
+        || (ase_dev >= 0.25 && log2_fold_change <= -0.35);
+
+    DifferentialGeneCall {
+        gene_id,
+        gene_name,
+        chrom_id,
+        strand,
+        control_mean_tpm,
+        case_mean_tpm,
+        log2_fold_change,
+        t_stat,
+        p_value,
+        padj_fdr: 1.0,
+        case_ase_alt_fraction,
+        case_ase_padj_fdr,
+        nmd_coupled_ase,
+        is_significant_de: false,
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "sample counts fit in f64")]
+fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64], log2_fc: f64) -> (f64, f64) {
+    let mean_sum = c_tpms.iter().sum::<f64>() + k_tpms.iter().sum::<f64>();
+    if mean_sum <= 1e-9 {
+        return (0.0, 1.0);
+    }
+    let c_log: Vec<f64> = c_tpms.iter().map(|&x| (x + 1.0).log2()).collect();
+    let k_log: Vec<f64> = k_tpms.iter().map(|&x| (x + 1.0).log2()).collect();
+    let (n0, n1) = (c_log.len() as f64, k_log.len() as f64);
+    let m0 = c_log.iter().sum::<f64>() / n0;
+    let m1 = k_log.iter().sum::<f64>() / n1;
+    let ss0: f64 = c_log.iter().map(|&y| (y - m0).powi(2)).sum();
+    let ss1: f64 = k_log.iter().map(|&y| (y - m1).powi(2)).sum();
+    let (d0, s0_sq) = (2.0_f64, 0.015_f64);
+    let var0 = (ss0 + d0 * s0_sq) / ((n0 - 1.0).max(0.0) + d0);
+    let var1 = (ss1 + d0 * s0_sq) / ((n1 - 1.0).max(0.0) + d0);
+    let se = (var0 / n0 + var1 / n1).sqrt().max(1e-6);
+    let t_stat = log2_fc / se;
+    let df = (n0 - 1.0).max(0.0) + (n1 - 1.0).max(0.0) + 2.0 * d0;
+    (t_stat, student_t_two_sided_p(t_stat, df))
+}
+
+#[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
+fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
+    let t_abs = t_stat.abs();
+    if t_abs <= 1e-12 {
+        return 1.0;
+    }
+    let theta_0 = (t_abs / df.sqrt()).atan();
+    let half_pi = core::f64::consts::FRAC_PI_2;
+    if theta_0 >= half_pi {
+        return 0.0;
+    }
+    let steps = 64usize;
+    let h = (half_pi - theta_0) / (steps as f64);
+    let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
+        - 0.5 * core::f64::consts::PI.ln()
+        - ln_gamma(0.5 * df);
+    let mut integral = 0.0_f64;
+    for i in 0..steps {
+        let mid = theta_0 + ((i as f64) + 0.5) * h;
+        let cos_m = mid.cos().max(1e-300);
+        integral += (ln_pref + (df - 1.0) * cos_m.ln()).exp();
+    }
+    (integral * h).clamp(0.0, 1.0)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "gene count fits in f64")]
+fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
+    let mut tested: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.control_mean_tpm + c.case_mean_tpm > 0.0).then_some(i))
+        .collect();
+    tested.sort_by(|&a, &b| calls[a].p_value.total_cmp(&calls[b].p_value));
+    let (m_f, mut prev_q) = (tested.len() as f64, 1.0_f64);
+    for (rank_0b, &idx) in tested.iter().enumerate().rev() {
+        prev_q = prev_q.min((calls[idx].p_value * m_f / ((rank_0b + 1) as f64)).min(1.0));
+        calls[idx].padj_fdr = prev_q;
+        calls[idx].is_significant_de = prev_q <= 0.05 && calls[idx].log2_fold_change.abs() >= 0.50;
+    }
+}
