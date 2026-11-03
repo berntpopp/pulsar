@@ -64,7 +64,7 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
                 return Vec::new();
             };
             let seq = orient_read(read.as_ref(), aln.is_rc);
-            let strand = infer_strand(aln);
+            let strand = infer_read_tx_strand(chr, aln);
             let mut hits = Vec::new();
             scan_read_indel_windows(chr, &seq, aln, strand, &mut hits);
             hits
@@ -375,17 +375,21 @@ fn count_locus_coverage_and_phase(
             cov += 1;
         }
     }
-    let (mut h1, mut h2, mut ps_best) = (0u32, 0u32, None);
+    let mut by_ps: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
     for &(r_idx, _) in alt_reads {
         if let Some(Some((ps, hap))) = read_ps_tags.get(r_idx) {
-            ps_best = Some(*ps);
+            let entry = by_ps.entry(*ps).or_insert((0, 0));
             if *hap == HaplotypeTag::AltH1 {
-                h1 += 1;
+                entry.0 += 1;
             } else if *hap == HaplotypeTag::RefH2 {
-                h2 += 1;
+                entry.1 += 1;
             }
         }
     }
+    let (ps_best, h1, h2) = by_ps
+        .into_iter()
+        .max_by_key(|&(ps, (a, b))| (a + b, a.abs_diff(b), u32::MAX - ps))
+        .map_or((None, 0, 0), |(ps, (a, b))| (Some(ps), a, b));
     (cov, h1, h2, ps_best)
 }
 
@@ -413,7 +417,13 @@ fn anchor_start(
 
 fn orient_read(raw: &[u8], is_rc: bool) -> Vec<u8> {
     if !is_rc {
-        return raw.to_vec();
+        return raw
+            .iter()
+            .map(|&b| match b.to_ascii_uppercase() {
+                b'U' => b'T',
+                other => other,
+            })
+            .collect();
     }
     raw.iter()
         .rev()
@@ -421,16 +431,179 @@ fn orient_read(raw: &[u8], is_rc: bool) -> Vec<u8> {
             b'A' => b'T',
             b'C' => b'G',
             b'G' => b'C',
-            b'T' => b'A',
+            b'T' | b'U' => b'A',
             other => other,
         })
         .collect()
 }
 
-fn infer_strand(aln: &LongReadAlignment) -> SpliceStrand {
-    aln.junctions
-        .first()
-        .map_or(SpliceStrand::Forward, |j| j.strand)
+pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) -> SpliceStrand {
+    for j in &aln.junctions {
+        if j.strand != SpliceStrand::Unknown {
+            return j.strand;
+        }
+        let (d, a) = (j.donor_pos as usize, j.acceptor_pos as usize);
+        if d + 2 <= chr.ref_seq.len() && a >= 2 && a <= chr.ref_seq.len() {
+            let don = [
+                chr.ref_seq[d].to_ascii_uppercase(),
+                chr.ref_seq[d + 1].to_ascii_uppercase(),
+            ];
+            let acc = [
+                chr.ref_seq[a - 2].to_ascii_uppercase(),
+                chr.ref_seq[a - 1].to_ascii_uppercase(),
+            ];
+            if (don == *b"GT" || don == *b"GC") && acc == *b"AG" {
+                return SpliceStrand::Forward;
+            }
+            if don == *b"CT" && (acc == *b"AC" || acc == *b"GC") {
+                return SpliceStrand::Reverse;
+            }
+        }
+    }
+    SpliceStrand::Unknown
+}
+
+pub(crate) fn infer_gtf_site_strand(
+    index: &VariantSplicedIndex,
+    cid: u8,
+    pos: u32,
+) -> SpliceStrand {
+    let Some(chr) = index.chroms.get(usize::from(cid)) else {
+        return SpliceStrand::Unknown;
+    };
+    let (mut fwd, mut rev) = (0u32, 0u32);
+    for &(d, a, st) in &chr.annotated_donors {
+        if pos >= d.saturating_sub(2_000) && pos <= a.saturating_add(2_000) {
+            fwd += u32::from(st == SpliceStrand::Forward);
+            rev += u32::from(st == SpliceStrand::Reverse);
+        }
+    }
+    match fwd.cmp(&rev) {
+        std::cmp::Ordering::Greater => SpliceStrand::Forward,
+        std::cmp::Ordering::Less => SpliceStrand::Reverse,
+        std::cmp::Ordering::Equal => SpliceStrand::Unknown,
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "Lanczos index fits in f64")]
+pub(crate) fn ln_gamma(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if z < 0.5 {
+        let pi = std::f64::consts::PI;
+        return pi.ln() - (pi * z).sin().abs().ln() - ln_gamma(1.0 - z);
+    }
+    let x = z - 1.0;
+    let mut sum = COEFFS[0];
+    for (i, &c) in COEFFS[1..].iter().enumerate() {
+        sum += c / (x + (i as f64) + 1.0);
+    }
+    let t = x + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+}
+
+#[inline]
+pub(crate) fn ln_choose(n: u32, k: u32) -> f64 {
+    if k > n {
+        return f64::NEG_INFINITY;
+    }
+    ln_gamma(f64::from(n) + 1.0) - ln_gamma(f64::from(k) + 1.0) - ln_gamma(f64::from(n - k) + 1.0)
+}
+
+pub(crate) fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let k_min = k.min(n - k);
+    let k_max = n - k_min;
+    let ln2_n = f64::from(n) * std::f64::consts::LN_2;
+    let mut p_sum = 0.0_f64;
+    for x in 0..=n {
+        if x <= k_min || x >= k_max {
+            p_sum += (ln_choose(n, x) - ln2_n).exp();
+        }
+    }
+    p_sum.clamp(0.0, 1.0)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+pub(crate) fn estimate_beta_binomial_rho(bg_obs: &[(u32, u32, f64)], fallback_rho: f64) -> f64 {
+    let default_rho = fallback_rho.clamp(1e-4, 0.5);
+    if bg_obs.len() < 3 {
+        return default_rho;
+    }
+    let mut sorted = bg_obs.to_vec();
+    sorted.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let inliers = if sorted.len() >= 5 {
+        &sorted[1..sorted.len() - 1]
+    } else {
+        &sorted[..]
+    };
+    let mu = (inliers.iter().map(|&(_, _, j)| j).sum::<f64>() / (inliers.len() as f64))
+        .clamp(1e-4, 1.0 - 1e-4);
+    let log_likelihood = |rho: f64| -> f64 {
+        let theta = (1.0 - rho) / rho;
+        let (alpha, beta) = (mu * theta, (1.0 - mu) * theta);
+        let base = ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta);
+        inliers
+            .iter()
+            .map(|&(k, n, _)| {
+                let kc = k.min(n);
+                base + ln_gamma(f64::from(kc) + alpha) + ln_gamma(f64::from(n - kc) + beta)
+                    - ln_gamma(f64::from(n) + theta)
+            })
+            .sum()
+    };
+    let (ln_lo, ln_hi) = (1e-4_f64.ln(), 0.5_f64.ln());
+    let mut best_rho = default_rho;
+    let mut best_ll = log_likelihood(best_rho);
+    for step in 0..=24u8 {
+        let frac = f64::from(step) / 24.0;
+        let cand = (ln_lo + frac * (ln_hi - ln_lo)).exp();
+        let ll = log_likelihood(cand);
+        if ll > best_ll {
+            best_ll = ll;
+            best_rho = cand;
+        }
+    }
+    best_rho.clamp(1e-4, 0.5)
+}
+
+pub(crate) fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let k_obs = k.min(n);
+    let p = mu.clamp(1e-4, 1.0 - 1e-4);
+    let r = rho.clamp(1e-4, 0.5);
+    let theta = (1.0 - r) / r;
+    let (alpha, beta) = (p * theta, (1.0 - p) * theta);
+    let const_term =
+        ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta) - ln_gamma(f64::from(n) + theta);
+    let ln_pmf = |x: u32| -> f64 {
+        ln_choose(n, x)
+            + ln_gamma(f64::from(x) + alpha)
+            + ln_gamma(f64::from(n - x) + beta)
+            + const_term
+    };
+    let ln_obs = ln_pmf(k_obs) + 1e-12;
+    let mut p_sum = 0.0_f64;
+    for x in 0..=n {
+        let lp = ln_pmf(x);
+        if lp <= ln_obs {
+            p_sum += lp.exp();
+        }
+    }
+    p_sum.clamp(0.0, 1.0)
 }
 
 fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {

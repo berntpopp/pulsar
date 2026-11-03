@@ -9,6 +9,7 @@ use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
     VariantClass,
 };
+use crate::phasing_indel::{exact_binomial_two_sided_p, ln_choose};
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 
 pub(crate) fn try_build_hom_alt_variant(
@@ -95,17 +96,17 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
             }
         }
     }
-    let (adj, has_co_snp, has_disc_hc) = build_linkage_adjacency(m, &edges, variants);
-    let comps = connected_components(&adj);
-    let mut phase_sets = Vec::new();
-    for comp in &comps {
+    let (mut adj, has_co_snp, has_disc_hc) = build_linkage_adjacency(m, &edges, variants);
+    for comp in &connected_components(&adj) {
         if comp.len() >= 2 {
             solve_component_mec(comp, &adj, variants);
         }
     }
     classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
+    let het_comps = prune_non_het_edges_and_resolve(&mut adj, variants);
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
-    for comp in &comps {
+    let mut phase_sets = Vec::new();
+    for comp in &het_comps {
         if comp.len() >= 2
             && let Some(ps) = summarize_component(comp, variants, read_obs, &read_tags)
         {
@@ -113,6 +114,30 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
         }
     }
     (phase_sets, read_tags)
+}
+
+fn prune_non_het_edges_and_resolve(
+    adj: &mut [Vec<(usize, i32)>],
+    variants: &mut [DiscoveredRnaVariant],
+) -> Vec<Vec<usize>> {
+    for (u, neighbors) in adj.iter_mut().enumerate() {
+        if variants[u].class == VariantClass::GermlineHet {
+            neighbors.retain(|&(v, _)| variants[v].class == VariantClass::GermlineHet);
+        } else {
+            neighbors.clear();
+        }
+    }
+    for v in variants.iter_mut() {
+        v.phase_set_1b = None;
+        v.alt_on_hap1 = false;
+    }
+    let het_comps = connected_components(adj);
+    for comp in &het_comps {
+        if comp.len() >= 2 {
+            solve_component_mec(comp, adj, variants);
+        }
+    }
+    het_comps
 }
 
 type LinkageGraph = (Vec<Vec<(usize, i32)>>, Vec<bool>, Vec<bool>);
@@ -187,6 +212,45 @@ fn connected_components(adj: &[Vec<(usize, i32)>]) -> Vec<Vec<usize>> {
     comps
 }
 
+fn build_kruskal_spanning_tree(
+    comp: &[usize],
+    adj: &[Vec<(usize, i32)>],
+    n: usize,
+) -> Vec<Vec<(usize, i32)>> {
+    let mut cand_edges = Vec::new();
+    for &u in comp {
+        for &(v, j_uv) in &adj[u] {
+            if u < v {
+                cand_edges.push((u, v, j_uv));
+            }
+        }
+    }
+    cand_edges.sort_by(|a, b| {
+        b.2.unsigned_abs()
+            .cmp(&a.2.unsigned_abs())
+            .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+    });
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find_root = |parent: &mut [usize], mut x: usize| {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    let mut tree_adj = vec![Vec::new(); n];
+    for (u, v, j_uv) in cand_edges {
+        let ru = find_root(&mut parent, u);
+        let rv = find_root(&mut parent, v);
+        if ru != rv {
+            parent[rv] = ru;
+            tree_adj[u].push((v, j_uv));
+            tree_adj[v].push((u, j_uv));
+        }
+    }
+    tree_adj
+}
+
 fn solve_component_mec(
     comp: &[usize],
     adj: &[Vec<(usize, i32)>],
@@ -194,13 +258,14 @@ fn solve_component_mec(
 ) {
     let root = comp[0];
     let ps_1b = variants[root].pos_0b + 1;
+    let tree_adj = build_kruskal_spanning_tree(comp, adj, variants.len());
     let mut assigned = vec![false; variants.len()];
     let mut hap = vec![false; variants.len()];
     assigned[root] = true;
     hap[root] = true; // Root SNP: ALT on H1 (1|0)
     let mut stack = vec![root];
     while let Some(u) = stack.pop() {
-        for &(v, j_uv) in &adj[u] {
+        for &(v, j_uv) in &tree_adj[u] {
             if !assigned[v] {
                 assigned[v] = true;
                 hap[v] = if j_uv >= 0 { hap[u] } else { !hap[u] };
@@ -265,11 +330,6 @@ fn classify_rna_editing(
         if v.class != VariantClass::GermlineHet {
             continue;
         }
-        let is_ag_tc = matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C'));
-        let is_ct_ga = matches!((v.ref_base, v.alt_base), (b'C', b'T') | (b'G', b'A'));
-        if !is_ag_tc && !is_ct_ga {
-            continue;
-        }
         let (has_tv, hc_cnt) = v
             .phase_set_1b
             .and_then(|ps| ps_stats.get(&(v.chrom_id, ps)).copied())
@@ -286,13 +346,26 @@ fn classify_rna_editing(
             && v.linkage_r2 < 0.70
             && v.af < 0.40
             && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
-        if weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif {
-            v.class = if is_ag_tc {
+        let is_atoi = (v.ref_base == b'A'
+            && v.alt_base == b'G'
+            && (v.strand == SpliceStrand::Forward
+                || (v.strand == SpliceStrand::Unknown && weak_phase)))
+            || (v.ref_base == b'T' && v.alt_base == b'C' && v.strand == SpliceStrand::Reverse);
+        let is_ctou = (v.ref_base == b'C'
+            && v.alt_base == b'T'
+            && (v.strand == SpliceStrand::Forward
+                || (v.strand == SpliceStrand::Unknown && weak_phase)))
+            || (v.ref_base == b'G' && v.alt_base == b'A' && v.strand == SpliceStrand::Reverse);
+        if (is_atoi || is_ctou)
+            && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif)
+        {
+            v.class = if is_atoi {
                 VariantClass::RnaEditAtoI
             } else {
                 VariantClass::RnaEditCtoU
             };
             v.phase_set_1b = None;
+            v.alt_on_hap1 = false;
         }
     }
 }
@@ -330,37 +403,42 @@ fn assign_reads_to_phase_sets(
     alignments: &mut [Option<LongReadAlignment>],
 ) -> Vec<Option<(u32, HaplotypeTag)>> {
     let mut tags = vec![None; num_reads];
+    let mut ps_votes: Vec<((bool, u32), i32, i32)> = Vec::new();
     for r_idx in 0..num_reads {
         let obs = &read_obs[r_idx];
         if obs.is_empty() {
             continue;
         }
-        let mut h1_votes = 0i32;
-        let mut h2_votes = 0i32;
-        let mut chosen_ps = None;
+        ps_votes.clear();
         for &(v_idx, is_alt) in obs {
             let v = &variants[v_idx];
             if v.class != VariantClass::GermlineHet {
                 continue;
             }
-            let ps = v.phase_set_1b.unwrap_or(v.pos_0b + 1);
-            if chosen_ps.is_none() || v.phase_set_1b.is_some() {
-                chosen_ps = Some(ps);
-            }
-            let matches_h1 = if v.phase_set_1b.is_some() {
+            let key = match v.phase_set_1b {
+                Some(ps) => (true, ps),
+                None => (false, v.pos_0b + 1),
+            };
+            let matches_h1 = if key.0 {
                 is_alt == v.alt_on_hap1
             } else {
                 is_alt
             };
-            if matches_h1 {
-                h1_votes += 1;
+            if let Some((_, h1, h2)) = ps_votes.iter_mut().find(|(k, _, _)| *k == key) {
+                *h1 += i32::from(matches_h1);
+                *h2 += i32::from(!matches_h1);
             } else {
-                h2_votes += 1;
+                ps_votes.push((key, i32::from(matches_h1), i32::from(!matches_h1)));
             }
         }
-        if let Some(ps) = chosen_ps
-            && h1_votes != h2_votes
-        {
+        let best = ps_votes
+            .iter()
+            .copied()
+            .filter(|&(_, h1, h2)| h1 != h2)
+            .max_by_key(|&((is_multi, ps), h1, h2)| {
+                (is_multi, (h1 - h2).abs(), h1 + h2, u32::MAX - ps)
+            });
+        if let Some(((_, ps), h1_votes, h2_votes)) = best {
             let htag = if h1_votes > h2_votes {
                 HaplotypeTag::AltH1
             } else {
@@ -525,24 +603,32 @@ fn count_exclusion_reads(
     (h1_exc, h2_exc)
 }
 
+fn fisher_exact_two_sided_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
+    let (row1, row2, col1) = (h1_inc + h1_exc, h2_inc + h2_exc, h1_inc + h2_inc);
+    let tot = row1 + row2;
+    if tot == 0 {
+        return 1.0;
+    }
+    let x_min = col1.saturating_sub(row2);
+    let x_max = row1.min(col1);
+    let ln_denom = ln_choose(tot, col1);
+    let ln_p = |x: u32| ln_choose(row1, x) + ln_choose(row2, col1 - x) - ln_denom;
+    let ln_obs = ln_p(h1_inc) + 1e-12;
+    let mut p_sum = 0.0_f64;
+    for x in x_min..=x_max {
+        let lp = ln_p(x);
+        if lp <= ln_obs {
+            p_sum += lp.exp();
+        }
+    }
+    p_sum.clamp(0.0, 1.0)
+}
+
 fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
-    if h1_exc + h2_exc > 0 && h1_inc + h1_exc > 0 && h2_inc + h2_exc > 0 {
-        let total_n = f64::from(h1_inc + h1_exc + h2_inc + h2_exc);
-        let num =
-            f64::from(((h1_inc * h2_exc).cast_signed() - (h1_exc * h2_inc).cast_signed()).abs());
-        let den = (f64::from(h1_inc + h1_exc)
-            * f64::from(h2_inc + h2_exc)
-            * f64::from(h1_inc + h2_inc)
-            * f64::from(h1_exc + h2_exc))
-        .sqrt()
-        .max(1e-9);
-        let z_score = (num / den) * total_n.sqrt();
-        (-0.5 * z_score * z_score).exp().clamp(1e-12, 1.0)
+    if h1_exc + h2_exc > 0 {
+        fisher_exact_two_sided_p(h1_inc, h1_exc, h2_inc, h2_exc)
     } else {
-        let tot = f64::from(h1_inc + h2_inc);
-        let diff = f64::from((h1_inc.cast_signed() - h2_inc.cast_signed()).abs());
-        let z_score = diff / tot.sqrt().max(1.0);
-        (-0.5 * z_score * z_score).exp().clamp(1e-12, 1.0)
+        exact_binomial_two_sided_p(h1_inc, h1_inc + h2_inc)
     }
 }
 
@@ -565,9 +651,14 @@ fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
         let n1 = r.h1_inc + r.h1_exc;
         let n2 = r.h2_inc + r.h2_exc;
         let h1_frac = f64::from(n1) / f64::from((n1 + n2).max(1));
-        if r.delta_psi.abs() >= 0.20 && (r.h1_exc + r.h2_exc) >= 1 && (n1 + n2) >= 3 {
+        if r.padj_fdr <= 0.05
+            && r.delta_psi.abs() >= 0.20
+            && (r.h1_exc + r.h2_exc) >= 1
+            && n1 >= 3
+            && n2 >= 3
+        {
             r.classification = AsjClass::CisAlleleSpecific;
-        } else if (h1_frac - 0.50).abs() >= 0.20 && (n1 + n2) >= 3 {
+        } else if r.padj_fdr <= 0.05 && (h1_frac - 0.50).abs() >= 0.20 && (n1 + n2) >= 3 {
             r.classification = AsjClass::AseDriven;
         } else {
             r.classification = AsjClass::BiAllelic;
