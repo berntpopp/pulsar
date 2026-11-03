@@ -24,12 +24,14 @@ pub(crate) struct ExonCluster {
     pub(crate) g_end: u32,
 }
 
+pub(crate) type ChainedLocus = (Vec<AlignedSpan>, Vec<CandidateJunction>, (u32, u32), i32);
+
 pub(crate) fn chain_locus_anchors(
     chr: &IndexedChrom,
     oriented_seq: &[u8],
     anchors: &[LongAnchor],
     cfg: &AlignConfig,
-) -> Option<(Vec<AlignedSpan>, Vec<CandidateJunction>, i32)> {
+) -> Option<ChainedLocus> {
     let (chain, chain_score) = dp_collinear_chain(chr, anchors, cfg)?;
     let mut clusters = group_into_exon_clusters(&chain, oriented_seq.len(), chr.ref_seq.len());
     if clusters.is_empty() {
@@ -41,8 +43,9 @@ pub(crate) fn chain_locus_anchors(
     if let Some(last) = clusters.last_mut() {
         extend_3p_exon_end(chr, oriented_seq, last);
     }
+    let q_bounds = (clusters[0].r_start, clusters.last().map_or(0, |c| c.r_end));
     let (spans, junctions) = resolve_exon_chain_junctions(chr, oriented_seq, &clusters);
-    (!spans.is_empty()).then_some((spans, junctions, chain_score))
+    (!spans.is_empty()).then_some((spans, junctions, q_bounds, chain_score))
 }
 
 fn dp_collinear_chain(
