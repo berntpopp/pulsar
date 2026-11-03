@@ -1,0 +1,621 @@
+//! Custom whole-genome benchmark runner, callable RNA-seq BED interval builder,
+//! and `H9` cohort Markdown report formatter.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use pulsar_core::aligner::{
+    AlignBatchSummary, AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
+    align_paired_batch,
+};
+use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
+use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
+use pulsar_io::bam_min::write_paired_bam_file;
+use pulsar_io::cram::write_paired_cram_file;
+use pulsar_io::error::IoError;
+use pulsar_io::fasta::FastaContig;
+use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
+use pulsar_io::ga4gh::{
+    Fraser2SpliceRecord, append_paired_sam_records, build_fraser2_records, format_fraser2_tsv,
+    format_sam_header,
+};
+use pulsar_io::hugepage::write_pidx_raw_tables;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::cohort_screen::INTRON_JACCARD_SCREEN_LABEL;
+use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
+use crate::real_data::{
+    EvalError, build_chrom_lookup, check_exists, frags_per_sec, load_fasta_contigs, load_snps,
+    load_transcripts,
+};
+
+/// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallableRnaBed {
+    pub dp4_intervals: Vec<(u8, u32, u32)>,
+    pub dp10_intervals: Vec<(u8, u32, u32)>,
+    pub dp4_bases: usize,
+    pub dp10_bases: usize,
+}
+
+fn coalesce_intervals(mut ivs: Vec<(u8, u32, u32)>) -> Vec<(u8, u32, u32)> {
+    ivs.retain(|&(_, s, e)| s < e);
+    ivs.sort_unstable();
+    let mut out: Vec<(u8, u32, u32)> = Vec::with_capacity(ivs.len());
+    for (c, s, e) in ivs {
+        if let Some(last) = out.last_mut()
+            && last.0 == c
+            && s <= last.2
+        {
+            last.2 = last.2.max(e);
+        } else {
+            out.push((c, s, e));
+        }
+    }
+    out
+}
+
+fn intersect_interval_sets(
+    left: &[(u8, u32, u32)],
+    right: &[(u8, u32, u32)],
+) -> Vec<(u8, u32, u32)> {
+    let (mut idx_a, mut idx_b, mut out) = (0usize, 0usize, Vec::new());
+    while idx_a < left.len() && idx_b < right.len() {
+        let ((ca, sa, ea), (cb, sb, eb)) = (left[idx_a], right[idx_b]);
+        if ca < cb || (ca == cb && ea <= sb) {
+            idx_a += 1;
+        } else if cb < ca || (ca == cb && eb <= sa) {
+            idx_b += 1;
+        } else {
+            let start = sa.max(sb);
+            let end = ea.min(eb);
+            if start < end {
+                out.push((ca, start, end));
+            }
+            if ea < eb {
+                idx_a += 1;
+            } else {
+                idx_b += 1;
+            }
+        }
+    }
+    coalesce_intervals(out)
+}
+
+fn intervals_at_min_dp(rna_spans: &[(u8, u32, u32)], min_dp: u32) -> Vec<(u8, u32, u32)> {
+    let mut deltas: BTreeMap<(u8, u32), i32> = BTreeMap::new();
+    for &(cid, s, e) in rna_spans {
+        if s < e {
+            *deltas.entry((cid, s)).or_insert(0) += 1;
+            *deltas.entry((cid, e)).or_insert(0) -= 1;
+        }
+    }
+    let mut raw = Vec::new();
+    let (mut cur_cid, mut prev_pos, mut dp) = (u8::MAX, 0u32, 0i32);
+    let min_dp_i = i32::try_from(min_dp).unwrap_or(i32::MAX);
+    for ((cid, pos), d) in deltas {
+        if cid != cur_cid {
+            cur_cid = cid;
+            prev_pos = pos;
+            dp = d;
+            continue;
+        }
+        if dp >= min_dp_i && pos > prev_pos {
+            raw.push((cid, prev_pos, pos));
+        }
+        prev_pos = pos;
+        dp += d;
+    }
+    coalesce_intervals(raw)
+}
+
+/// Build callable RNA-seq BED intervals (`GIAB_highconf.bed ∩ (RNA_DP >= min_dp)`) for `DP >= 4` and `DP >= 10` (`#6`).
+#[must_use]
+pub fn build_callable_rna_bed(
+    giab_highconf_bed: &[(u8, u32, u32)],
+    rna_aligned_spans: &[(u8, u32, u32)],
+) -> CallableRnaBed {
+    let hc = coalesce_intervals(giab_highconf_bed.to_vec());
+    let dp4_raw = intervals_at_min_dp(rna_aligned_spans, 4);
+    let dp10_raw = intervals_at_min_dp(rna_aligned_spans, 10);
+    let dp4_intervals = intersect_interval_sets(&hc, &dp4_raw);
+    let dp10_intervals = intersect_interval_sets(&hc, &dp10_raw);
+    let dp4_bases = dp4_intervals
+        .iter()
+        .map(|&(_, s, e)| (e - s) as usize)
+        .sum();
+    let dp10_bases = dp10_intervals
+        .iter()
+        .map(|&(_, s, e)| (e - s) as usize)
+        .sum();
+    CallableRnaBed {
+        dp4_intervals,
+        dp10_intervals,
+        dp4_bases,
+        dp10_bases,
+    }
+}
+
+/// Convert aligned spans on a single chromosome into `(chrom_id, start, end)` tuples for [`build_callable_rna_bed`].
+#[must_use]
+pub fn spans_to_bed_tuples(chrom_id: u8, spans: &[AlignedSpan]) -> Vec<(u8, u32, u32)> {
+    spans
+        .iter()
+        .filter(|s| s.end > s.start)
+        .map(|s| (chrom_id, s.start, s.end))
+        .collect()
+}
+
+/// Parse 3-column BED text (`chrom\tstart\tend`) into `(chrom_id, start_0b, end_0b)` intervals.
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn parse_bed_intervals(
+    bed_text: &str,
+    cname_map: &FxHashMap<String, u8>,
+) -> Vec<(u8, u32, u32)> {
+    let mut out = Vec::new();
+    for line in bed_text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with("track") || s.starts_with("browser")
+        {
+            continue;
+        }
+        let mut cols = s.split('\t');
+        let (Some(chr), Some(st_s), Some(en_s)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if let (Some(&cid), Ok(st), Ok(en)) =
+            (cname_map.get(chr), st_s.parse::<u32>(), en_s.parse::<u32>())
+            && st < en
+        {
+            out.push((cid, st, en));
+        }
+    }
+    coalesce_intervals(out)
+}
+
+/// Format `(chrom_id, start_0b, end_0b)` intervals as standard 3-column BED text.
+#[must_use]
+pub fn format_callable_bed(intervals: &[(u8, u32, u32)], contig_names: &[String]) -> String {
+    let mut out = String::new();
+    for &(cid, s, e) in intervals {
+        if let Some(name) = contig_names.get(cid as usize) {
+            out.push_str(name);
+            out.push('\t');
+            out.push_str(&s.to_string());
+            out.push('\t');
+            out.push_str(&e.to_string());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Input specification for [`run_custom_genome_benchmark`].
+#[derive(Debug, Clone)]
+pub struct CustomGenomeBenchSpec {
+    pub fasta: PathBuf,
+    pub gtf: Option<PathBuf>,
+    pub vcf: Option<PathBuf>,
+    pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
+    pub primary_only: bool,
+    pub out_sam: Option<PathBuf>,
+    pub out_bam: Option<PathBuf>,
+    pub out_cram: Option<PathBuf>,
+    pub out_fraser: Option<PathBuf>,
+    pub out_counts: Option<PathBuf>,
+    pub save_index: Option<PathBuf>,
+}
+
+/// Output metrics from [`run_custom_genome_benchmark`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomGenomeBenchReport {
+    pub contigs_indexed: usize,
+    pub total_bases: usize,
+    pub gtf_transcripts: usize,
+    pub vcf_snps: usize,
+    pub virtual_windows: usize,
+    pub total_seeds: usize,
+    pub primary_buckets: usize,
+    pub overflow_buckets: usize,
+    pub index_build_ms: f64,
+    pub index_mbp_per_sec: f64,
+    pub total_fragments: usize,
+    pub mapped_fragments: usize,
+    pub spliced_fragments: usize,
+    pub vcf_alt_phased_fragments: usize,
+    pub ase_informative_sites: usize,
+    pub fraser_junctions: usize,
+    pub expressed_genes: usize,
+    pub align_ms: f64,
+    pub fragments_per_sec: f64,
+}
+
+fn is_primary_contig_name(name: &str) -> bool {
+    let bare = name.strip_prefix("chr").unwrap_or(name);
+    matches!(bare, "X" | "Y" | "M" | "MT")
+        || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
+    std::fs::write(path, text).map_err(|source| {
+        EvalError::Io(IoError::File {
+            path: path.to_path_buf(),
+            source,
+        })
+    })
+}
+
+fn to_fa_contigs(contigs: &[IndexContig]) -> Vec<FastaContig> {
+    contigs
+        .iter()
+        .map(|c| FastaContig {
+            name: c.name.clone(),
+            seq: c.seq.clone(),
+        })
+        .collect()
+}
+
+fn write_alignment_outputs(
+    spec: &CustomGenomeBenchSpec,
+    contigs: &[IndexContig],
+    index: &VariantSplicedIndex,
+    pairs: &[FastqPair],
+) -> Result<(), EvalError> {
+    if spec.out_sam.is_none() && spec.out_bam.is_none() && spec.out_cram.is_none() {
+        return Ok(());
+    }
+    let fa_contigs = to_fa_contigs(contigs);
+    let cfg = AlignConfig::default();
+    let mates: Vec<_> = pairs
+        .par_iter()
+        .map(|p| align_pair_mates(index, &p.r1, &p.r2, &cfg))
+        .collect();
+    if let Some(sam_p) = &spec.out_sam {
+        let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
+        let chr_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
+        for (p, (m1, m2)) in pairs.iter().zip(&mates) {
+            append_paired_sam_records(&mut sam_text, p, (m1.as_ref(), m2.as_ref()), &chr_names);
+        }
+        write_text_file(sam_p, &sam_text)?;
+    }
+    if let Some(bam_p) = &spec.out_bam {
+        write_paired_bam_file(bam_p, &fa_contigs, pairs, &mates)?;
+    }
+    if let Some(cram_p) = &spec.out_cram {
+        write_paired_cram_file(cram_p, &fa_contigs, pairs, &mates)?;
+    }
+    Ok(())
+}
+
+fn build_splicing_records_and_save_index(
+    spec: &CustomGenomeBenchSpec,
+    contigs: &[IndexContig],
+    index: &VariantSplicedIndex,
+    snps: &[IndexSnp],
+    summary: &AlignBatchSummary,
+) -> Result<Vec<Fraser2SpliceRecord>, EvalError> {
+    if let Some(pidx_p) = &spec.save_index {
+        let blocks: Vec<_> = index
+            .chroms
+            .iter()
+            .flat_map(|c| c.blocks.iter().copied())
+            .collect();
+        let (prim, ovf, n_seeds) = (
+            &index.hash_index.primary,
+            &index.hash_index.overflow,
+            index.total_seeds as u64,
+        );
+        write_pidx_raw_tables(pidx_p, prim, ovf, &blocks, n_seeds).map_err(|source| {
+            EvalError::Io(IoError::File {
+                path: pidx_p.clone(),
+                source,
+            })
+        })?;
+    }
+    if spec.out_fraser.is_none() {
+        return Ok(Vec::new());
+    }
+    let outliers: Vec<Fraser2CohortOutlier> = summary
+        .jaccard_rows
+        .iter()
+        .map(|r| {
+            let td = (r.donor_split_sum + r.acceptor_split_sum).saturating_sub(r.split_count)
+                + r.unsplit_donor
+                + r.unsplit_acceptor;
+            Fraser2CohortOutlier {
+                sample_idx: 0,
+                row: *r,
+                total_denom: td,
+                cohort_mean_jaccard: r.jaccard,
+                delta_jaccard: 0.0,
+                z_score: 0.0,
+                p_value: 1.0,
+                padj_fdr: 1.0,
+            }
+        })
+        .collect();
+    let records = build_fraser2_records("SAMPLE_1", &to_fa_contigs(contigs), &outliers, snps);
+    if let Some(fr_p) = &spec.out_fraser {
+        write_text_file(fr_p, &format_fraser2_tsv(&records))?;
+    }
+    Ok(records)
+}
+
+fn build_bench_report(
+    index: &VariantSplicedIndex,
+    (gtf_transcripts, vcf_snps, expressed_genes): (usize, usize, usize),
+    (index_build_ms, align_ms): (f64, f64),
+    summary: &AlignBatchSummary,
+) -> CustomGenomeBenchReport {
+    let total_bases: usize = index.chroms.iter().map(|c| c.ref_seq.len()).sum();
+    let ase_informative_sites = summary
+        .jaccard_rows
+        .iter()
+        .filter(|r| r.h1_alt_count + r.h2_ref_count > 0)
+        .count();
+    #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
+    let index_mbp_per_sec = if index_build_ms > 0.0 {
+        (total_bases as f64) / (index_build_ms * 1_000.0)
+    } else {
+        0.0
+    };
+    CustomGenomeBenchReport {
+        contigs_indexed: index.chroms.len(),
+        total_bases,
+        gtf_transcripts,
+        vcf_snps,
+        virtual_windows: index.virtual_windows.len(),
+        total_seeds: index.total_seeds,
+        primary_buckets: index.hash_index.primary.len(),
+        overflow_buckets: index.hash_index.overflow.len(),
+        index_build_ms,
+        index_mbp_per_sec,
+        total_fragments: summary.total_fragments,
+        mapped_fragments: summary.mapped_fragments,
+        spliced_fragments: summary.spliced_fragments,
+        vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
+        ase_informative_sites,
+        fraser_junctions: summary.jaccard_rows.len(),
+        expressed_genes,
+        align_ms,
+        fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
+    }
+}
+
+/// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
+///
+/// # Errors
+/// Returns [`EvalError`] if any input path cannot be read or parsed.
+pub fn run_custom_genome_benchmark(
+    spec: &CustomGenomeBenchSpec,
+) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
+    check_exists(&spec.fasta)?;
+    let mut contigs = load_fasta_contigs(&spec.fasta)?;
+    if spec.primary_only {
+        contigs.retain(|c| is_primary_contig_name(&c.name));
+    }
+    let map = build_chrom_lookup(&contigs);
+    let (txs, q_txs) = spec
+        .gtf
+        .as_deref()
+        .map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?;
+    let snps = spec
+        .vcf
+        .as_deref()
+        .map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
+    let mut raw_pairs: Vec<FastqPair> = Vec::new();
+    for (r1, r2) in &spec.fastq_pairs {
+        raw_pairs.extend(read_fastq_pairs(r1, r2, None)?);
+    }
+    let all_reads: Vec<_> = raw_pairs.iter().map(|p| (p.r1, p.r2)).collect();
+    let t0 = Instant::now();
+    let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
+    let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let summary = align_paired_batch(&index, &all_reads, &AlignConfig::default());
+    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    write_alignment_outputs(spec, &contigs, &index, &raw_pairs)?;
+    let gf_records =
+        build_splicing_records_and_save_index(spec, &contigs, &index, &snps, &summary)?;
+    let q_recs = GeneQuantIndex::build(contigs.len(), &q_txs).quantify_batch(&summary);
+    let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
+    if let Some(cnt_p) = &spec.out_counts {
+        let chr_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+        write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
+    }
+    Ok((
+        build_bench_report(
+            &index,
+            (txs.len(), snps.len(), expressed),
+            (index_build_ms, align_ms),
+            &summary,
+        ),
+        gf_records,
+    ))
+}
+
+impl H9LargeCohortReport {
+    /// Render a Markdown summary table for `results/H9_large_scale_cohorts.md`.
+    #[must_use]
+    pub fn markdown_summary(&self) -> String {
+        let mut s = String::with_capacity(4_096);
+        self.write_header_and_h9a(&mut s);
+        self.write_h9b_table(&mut s);
+        self.write_h9c_table(&mut s);
+        s
+    }
+
+    #[rustfmt::skip]
+    fn write_header_and_h9a(&self, s: &mut String) {
+        let g = &self.hg002_truth;
+        let (sp, sr, sf) = (g.snp_precision * 100.0, g.snp_recall * 100.0, g.snp_f1 * 100.0);
+        let (ip, ser) = (g.indel_precision * 100.0, g.switch_error_rate * 100.0);
+        let _ = writeln!(
+            s,
+            "## 1. Whole-Genome `GRCh38` (`24` Primary Chromosomes) + `GENCODE v46` Index\n\n\
+             - **Reference:** `{}` chromosomes (`{}` bp), `{}` GTF transcripts, `{}` virtual splice windows\n\
+             - **Hash Table:** `{}` syncmer seeds (`{}` primary 64B buckets, `{}` overflow buckets)\n\
+             - **Build Speed & Memory:** `{:.2} ms` (`{:.2} Mbp/s`), Peak RSS `{:.1} MiB`\n\n\
+             ## 2. `H9A` — NIST GIAB `HG002` (`NA24385`) v4.2.1 `hap.py` + `whatshap compare` Benchmark (`{}` ONT dRNA Replicates)\n\n\
+             | Metric | Value |\n|---|---:|\n\
+             | ONT `directRNA` Reads (Mapped / Spliced) | `{}` (`{}` / `{}`) |\n\
+             | External `hap.py` + `whatshap` Verified (`Gate`) | `{}` (`{}`) |\n\
+             | Callable RNA-seq Bases (`DP >= 4` / `DP >= 10`) | `{}` / `{}` |\n\
+             | Throughput (`Align + Refine + Phase`) | `{:.0} reads/s` (`{:.2} Mbp/s`, `{:.2} ms`) |\n\
+             | GIAB `hap.py` Truth-Matched / Called SNPs | `{} / {}` |\n\
+             | Germline SNP Precision / Recall / `F1` | `{sp:.2}%` / `{sr:.2}%` / `{sf:.2}%` |\n\
+             | Phased Indels (`TP / Called`, Precision) | `{} / {}` (`{ip:.2}%`) |\n\
+             | `ADAR` `A-to-I` / `APOBEC` `C-to-U` Filtered | `{}` / `{}` |\n\
+             | Multi-SNP Phase Sets (`PS`) / Phased Reads | `{}` / `{}` |\n\
+             | `whatshap compare` Switch Errors (`SER`) | `{} / {}` (`{ser:.2}%`) |\n\
+             | `ESPRESSO_C` Snapped / `1.1-Pass` Rescued / `ASJ` | `{}` / `{}` / `{}` |\n",
+            self.contigs_indexed, self.total_genome_bases, self.gtf_transcripts, self.virtual_windows,
+            self.total_seeds, self.primary_buckets, self.overflow_buckets,
+            self.index_build_ms, self.index_mbp_per_sec, self.peak_rss_mib, g.ont_replicates,
+            g.ont_total_reads, g.ont_mapped_reads, g.ont_spliced_reads,
+            g.external_oracle_verified, g.gate_passed,
+            g.callable_bases_dp4, g.callable_bases_dp10,
+            g.ont_reads_per_sec, g.ont_mbp_per_sec, g.ont_align_phase_ms,
+            g.true_positive_snps, g.called_germline_snps, g.true_positive_indels, g.called_indels,
+            g.rna_edit_atoi_filtered, g.rna_edit_ctou_filtered, g.phase_sets, g.phased_reads,
+            g.switch_errors, g.phased_adjacent_pairs, g.snapped_junctions, g.rescued_softclips, g.asj_loci
+        );
+    }
+
+    #[rustfmt::skip]
+    fn write_h9b_table(&self, s: &mut String) {
+        let _ = writeln!(
+            s,
+            "## 3. `H9B` — `SG-NEx` & `1000G` Whole-Genome Long-Read Cohort (`{}` Reads, `{:.0} reads/s`, `{:.2} Mbp/s`)\n\n\
+             | Sample | Protocol | Reads (Mapped / Spliced) | Het SNPs (Indels) | `A-to-I` | `PS` (Phased Reads) | Snapped / `1.1-Pass` | `ASJ` (`Cis`) | Time (`ms`) | Throughput |\n\
+             |---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            self.sgnex_total_reads, self.sgnex_overall_reads_per_sec, self.sgnex_overall_mbp_per_sec
+        );
+        for c in &self.sgnex_samples {
+            let _ = writeln!(
+                s,
+                "| `{}` | {} | {} ({} / {}) | {} ({}) | {} | {} ({}) | {} / {} | {} ({}) | {:.1} | {:.0} r/s ({:.2} Mbp/s) |",
+                c.cell_line, c.protocol, c.total_reads, c.mapped_reads, c.spliced_reads,
+                c.germline_het_snps, c.phased_indels, c.rna_edit_atoi, c.phase_sets, c.phased_reads,
+                c.snapped_junctions, c.rescued_softclips, c.asj_junctions, c.cis_asj_count,
+                c.align_phase_ms, c.reads_per_sec, c.mbp_per_sec
+            );
+        }
+        let _ = writeln!(s);
+    }
+
+    fn write_h9c_table(&self, s: &mut String) {
+        let geuv_cnt = self
+            .pe_samples
+            .iter()
+            .filter(|p| p.sample_id.starts_with("GEUV_"))
+            .count();
+        let _ = writeln!(
+            s,
+            "## 4. `H9C` — `Geuvadis` {geuv_cnt}-Sample `1000 Genomes` + `HG002` Illumina PE Cohort (`N = {}`, `{}` PE Frags, `{:.0} frags/s`)\n\n\
+             - **Multi-Sample `{INTRON_JACCARD_SCREEN_LABEL}` Outliers (`padj_fdr <= 0.05`, `|dJ| >= 0.15`):** `{}` significant aberrant splicing outliers across `{}` unique splice junctions\n\n\
+             ### Population-Stratified Cohort Summary\n\n\
+             | Cohort Stratum | Samples (`N`) | PE Fragments | Mapped | Spliced | Mean Jaccard SJs | Mean `Outrigger` `SE` / `MXE` | Total Align (`ms`) | Throughput (`frags/s`) |\n\
+             |---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            self.pe_samples.len(),
+            self.pe_total_fragments,
+            self.pe_overall_fragments_per_sec,
+            self.fraser2_significant_outliers,
+            self.fraser2_unique_cohort_junctions
+        );
+        self.write_pe_stratum_row(s, "`HG002` (GIAB Reference)", |p| {
+            p.sample_id.starts_with("HG002")
+        });
+        self.write_pe_stratum_row(s, "`MAGE` 2024 NovaSeq `2x150bp` (100% Full-Depth)", |p| {
+            p.sample_id.starts_with("MAGE_FULL-")
+        });
+        self.write_pe_stratum_row(s, "`MAGE` 2024 NovaSeq `2x150bp` (26 Global Pops)", |p| {
+            p.sample_id.starts_with("MAGE_") && !p.sample_id.starts_with("MAGE_FULL-")
+        });
+        self.write_pe_stratum_row(s, "`Geuvadis` European/African `HG00*`", |p| {
+            p.sample_id.starts_with("GEUV_HG")
+        });
+        self.write_pe_stratum_row(s, "`Geuvadis` European/Yoruba `NA*`", |p| {
+            p.sample_id.starts_with("GEUV_NA")
+        });
+        self.write_pe_stratum_row(s, "**All PE Cohort Total**", |_| true);
+        self.write_pe_sample_table(s);
+    }
+
+    fn write_pe_sample_table(&self, s: &mut String) {
+        let _ = writeln!(
+            s,
+            "\n### Per-Sample Paired-End Table\n\n\
+             | Sample ID | PE Fragments | Mapped | Spliced | Jaccard SJs | `Outrigger` `SE` / `MXE` | Align (`ms`) | Throughput (`frags/s`) |\n\
+             |---|---:|---:|---:|---:|---:|---:|---:|"
+        );
+        let n_pe = self.pe_samples.len();
+        if n_pe <= 25 {
+            for p in &self.pe_samples {
+                Self::write_pe_sample_row(s, p);
+            }
+        } else {
+            for p in self.pe_samples[..15]
+                .iter()
+                .chain(&self.pe_samples[n_pe - 5..])
+            {
+                Self::write_pe_sample_row(s, p);
+            }
+            let _ = writeln!(
+                s,
+                "\n_Showing 20 representative samples out of {n_pe}; all {n_pe} per-sample records are stored in `results/raw/H9_large_scale_cohorts.json`._"
+            );
+        }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
+    fn write_pe_stratum_row<F: Fn(&PeWholeGenomeSample) -> bool>(
+        &self,
+        s: &mut String,
+        label: &str,
+        pred: F,
+    ) {
+        let group: Vec<&PeWholeGenomeSample> = self.pe_samples.iter().filter(|p| pred(p)).collect();
+        if group.is_empty() {
+            return;
+        }
+        let n_f = group.len() as f64;
+        let frags: usize = group.iter().map(|p| p.total_fragments).sum();
+        let mapped: usize = group.iter().map(|p| p.mapped_fragments).sum();
+        let spliced: usize = group.iter().map(|p| p.spliced_fragments).sum();
+        let avg_j = group.iter().map(|p| p.jaccard_junctions).sum::<usize>() as f64 / n_f;
+        let avg_se = group.iter().map(|p| p.outrigger_se).sum::<usize>() as f64 / n_f;
+        let avg_mxe = group.iter().map(|p| p.outrigger_mxe).sum::<usize>() as f64 / n_f;
+        let total_ms: f64 = group.iter().map(|p| p.align_ms).sum();
+        let fps = frags as f64 / (total_ms / 1_000.0).max(1e-9);
+        let _ = writeln!(
+            s,
+            "| {label} | {} | {frags} | {mapped} | {spliced} | {avg_j:.1} | {avg_se:.1} / {avg_mxe:.1} | {total_ms:.1} | {fps:.0} |",
+            group.len()
+        );
+    }
+
+    fn write_pe_sample_row(s: &mut String, p: &PeWholeGenomeSample) {
+        let _ = writeln!(
+            s,
+            "| `{}` | {} | {} | {} | {} | {} / {} | {:.1} | {:.0} |",
+            p.sample_id,
+            p.total_fragments,
+            p.mapped_fragments,
+            p.spliced_fragments,
+            p.jaccard_junctions,
+            p.outrigger_se,
+            p.outrigger_mxe,
+            p.align_ms,
+            p.fragments_per_sec
+        );
+    }
+}
