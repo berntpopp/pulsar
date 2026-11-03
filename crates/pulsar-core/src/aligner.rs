@@ -16,7 +16,10 @@ pub use crate::index::{
     MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, RefAltCacheBlock,
     build_hash_index_from_seed_chunks, probe_query_checked, try_cap_high_copy_tag_repeats,
 };
-use crate::realign::{MAX_TEMPLATE_LEN, SplicedLocusTemplate};
+pub use crate::realign::{
+    MAX_SCALED_GENOME_BP, MAX_TEMPLATE_LEN, SplicedLocusTemplate, compute_coord_shift,
+    scale_flat_coord, split_into_packed_tiles, unscale_flat_coord,
+};
 use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
 

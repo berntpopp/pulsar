@@ -4,8 +4,9 @@
     reason = "canonical lo/hi dual-bitplane and donor/acceptor dinucleotide variable names"
 )]
 
+use crate::aligner::{IndexLimitError, MAX_INDEX_CONTIGS, VIRTUAL_COORD_BASE};
 use crate::index::RefAltCacheBlock;
-use crate::seq::PackedRead2Bit;
+use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit, SYNCMER_K};
 use crate::{realign_myers, realign_tier0};
 
 /// Maximum concatenated exonic bases stored in an L1d-resident `SplicedLocusTemplate` (`5 * 64 = 320` bp).
@@ -391,5 +392,124 @@ const fn base_to_bits(b: u8) -> (u64, u64, bool) {
         b'g' => (0, 1, true),
         b't' | b'u' => (1, 1, true),
         _ => (0, 0, false),
+    }
+}
+
+/// Maximum reference genome length supported by 4-bit shifted `flat_coord` (`53.68 Gbp`, `#39`).
+pub const MAX_SCALED_GENOME_BP: u64 = (VIRTUAL_COORD_BASE as u64) << 4;
+
+/// Split an arbitrary-length read (`PE250`, `PE300`, `AVITI`, `Ultima 400 bp`) into overlapping
+/// `<= 192`-bp [`PackedRead2Bit`] tiles with `SYNCMER_K` (`21 bp`) overlap (`#38`).
+#[must_use]
+pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRead2Bit)> {
+    if seq.is_empty() {
+        return vec![(0, PackedRead2Bit::from_ascii(&[], &[]))];
+    }
+    if seq.len() <= MAX_PACKED_READ_LEN {
+        return vec![(0, PackedRead2Bit::from_ascii(seq, qual))];
+    }
+    let stride = MAX_PACKED_READ_LEN - SYNCMER_K;
+    let mut tiles = Vec::with_capacity(seq.len().div_ceil(stride));
+    let mut start = 0usize;
+    while start < seq.len() {
+        let end = (start + MAX_PACKED_READ_LEN).min(seq.len());
+        let q_slice = if start < qual.len() {
+            &qual[start..end.min(qual.len())]
+        } else {
+            &[]
+        };
+        tiles.push((start, PackedRead2Bit::from_ascii(&seq[start..end], q_slice)));
+        if end == seq.len() {
+            break;
+        }
+        start += stride;
+    }
+    tiles
+}
+
+/// Compute the minimal coordinate shift `0..=4` so a multi-Gbp reference (`<= 53.68 Gbp`) fits
+/// within 32-bit [`VIRTUAL_COORD_BASE`] inside a 64-byte `PulsarHashBucket` (`#39`).
+///
+/// # Errors
+/// Returns [`IndexLimitError::TooManyContigs`] or [`IndexLimitError::FlatCoordOverflow`] if exceeded.
+pub fn compute_coord_shift(contig_lengths: &[(&str, usize)]) -> Result<u8, IndexLimitError> {
+    if contig_lengths.len() > MAX_INDEX_CONTIGS {
+        return Err(IndexLimitError::TooManyContigs {
+            count: contig_lengths.len(),
+            max: MAX_INDEX_CONTIGS,
+        });
+    }
+    let mut total_bp = 0u64;
+    for &(name, len) in contig_lengths {
+        total_bp = total_bp.saturating_add(len as u64);
+        if total_bp >= MAX_SCALED_GENOME_BP {
+            return Err(IndexLimitError::FlatCoordOverflow {
+                contig: name.to_owned(),
+                next_offset: total_bp,
+                max: VIRTUAL_COORD_BASE,
+            });
+        }
+    }
+    for shift in 0..=4u8 {
+        if (total_bp >> shift) < u64::from(VIRTUAL_COORD_BASE) {
+            return Ok(shift);
+        }
+    }
+    Err(IndexLimitError::FlatCoordOverflow {
+        contig: contig_lengths.last().map_or("", |&(n, _)| n).to_owned(),
+        next_offset: total_bp,
+        max: VIRTUAL_COORD_BASE,
+    })
+}
+
+/// Pack a 64-bit genomic coordinate into a 32-bit `flat_coord` using `coord_shift` (`#39`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "shifted < VIRTUAL_COORD_BASE"
+)]
+pub const fn scale_flat_coord(raw_offset: u64, shift: u8) -> u32 {
+    (raw_offset >> shift) as u32
+}
+
+/// Unpack a 32-bit `flat_coord` back to a 64-bit genomic coordinate using `coord_shift` (`#39`).
+#[inline]
+#[must_use]
+pub const fn unscale_flat_coord(scaled: u32, shift: u8) -> u64 {
+    (scaled as u64) << shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pe300_and_ultima400_split_into_overlapping_192bp_tiles() {
+        let seq: Vec<u8> = (0..300).map(|i| b"ACGT"[i & 3]).collect();
+        let qual = vec![b'I'; 300];
+        let tiles = split_into_packed_tiles(&seq, &qual);
+        assert_eq!(tiles.len(), 2);
+        assert_eq!((tiles[0].0, usize::from(tiles[0].1.len)), (0, 192));
+        assert_eq!((tiles[1].0, usize::from(tiles[1].1.len)), (171, 129));
+        let u400: Vec<u8> = (0..400).map(|i| b"ACGT"[i & 3]).collect();
+        let tiles_400 = split_into_packed_tiles(&u400, &[]);
+        assert_eq!(tiles_400.len(), 3);
+        assert_eq!(
+            tiles_400.last().map(|&(off, t)| off + usize::from(t.len)),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn polyploid_17gbp_wheat_and_32gbp_axolotl_scale_into_32bit_flat_coord() {
+        assert_eq!(compute_coord_shift(&[("chr1", 3_088_000_000)]), Ok(0));
+        let wheat = [("chr1A", 8_500_000_000usize), ("chr1B", 8_500_000_000usize)];
+        let shift_wheat = compute_coord_shift(&wheat).unwrap_or(99);
+        assert_eq!(shift_wheat, 3);
+        let raw_pos = 16_800_000_000u64;
+        let packed = scale_flat_coord(raw_pos, shift_wheat);
+        assert!(packed < VIRTUAL_COORD_BASE);
+        assert_eq!(unscale_flat_coord(packed, shift_wheat), raw_pos & !7u64);
     }
 }
