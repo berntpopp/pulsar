@@ -190,7 +190,11 @@ fn read_one_fastq(
     let id = normalize_read_id(&hdr[1..]);
     let seq = trim_ascii_end(&s.seq);
     let qual = trim_ascii_end(&s.qual);
-    let packed = PackedRead2Bit::from_ascii(seq, qual);
+    let packed =
+        PackedRead2Bit::try_from_ascii_with_qual(seq, qual).map_err(|e| IoError::Parse {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
     Ok(Some((
         id,
         packed,
@@ -208,7 +212,11 @@ fn read_one_fastq_with_qual(
     }
     let seq = trim_ascii_end(&s.seq);
     let qual = trim_ascii_end(&s.qual);
-    let packed = PackedRead2Bit::from_ascii(seq, qual);
+    let packed =
+        PackedRead2Bit::try_from_ascii_with_qual(seq, qual).map_err(|e| IoError::Parse {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })?;
     Ok(Some((
         packed,
         qual[..usize::from(packed.len).min(qual.len())].to_vec(),
@@ -225,7 +233,12 @@ fn read_one_fastq_packed(
     }
     let seq = trim_ascii_end(&s.seq);
     let qual = trim_ascii_end(&s.qual);
-    Ok(Some(PackedRead2Bit::from_ascii(seq, qual)))
+    PackedRead2Bit::try_from_ascii_with_qual(seq, qual)
+        .map(Some)
+        .map_err(|e| IoError::Parse {
+            path: path.to_path_buf(),
+            detail: e.to_string(),
+        })
 }
 
 fn read_raw_fastq_block(
