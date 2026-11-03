@@ -1,6 +1,5 @@
 //! Implementation of `pulsar index` and streaming `pulsar align` subcommands (`#16`, `#17`, `#19`).
 
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +9,9 @@ use pulsar_core::aligner::{
     IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
 };
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
+use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::config::{PulsarConfig, PulsarPreset};
+use pulsar_core::splice_refine::refine_long_cohort_splicing;
 use pulsar_eval::long_read::run_custom_long_benchmark_with_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::bam_min::write_paired_bam_file;
@@ -514,8 +515,13 @@ fn stream_long_reads_to_sam<W: Write>(
 ) -> io::Result<()> {
     for fq_path in &opts.long_fqs {
         let reads = read_long_fastq(fq_path, None).map_err(io::Error::other)?;
-        for read in &reads {
-            let aln = align_long_read(index, &read.seq, &opts.config.align);
+        let seqs: Vec<&[u8]> = reads.iter().map(|r| r.seq.as_slice()).collect();
+        let mut alns: Vec<Option<LongReadAlignment>> = seqs
+            .iter()
+            .map(|&s| align_long_read(index, s, &opts.config.align))
+            .collect();
+        let _ = refine_long_cohort_splicing(index, &seqs, &mut alns, &opts.config.align);
+        for (read, aln) in reads.iter().zip(alns.iter()) {
             write_long_sam_line(
                 writer,
                 (&read.id, &read.seq, &read.qual),
@@ -534,61 +540,21 @@ fn write_long_sam_line<W: Write>(
     contigs: &[FastaContig],
 ) -> io::Result<()> {
     let (qname, seq, qual) = read;
+    if let Some(a) = aln {
+        let rname = contigs
+            .get(usize::from(a.chrom_id))
+            .map_or("*", |c| c.name.as_str());
+        let line = format_long_sam_record(qname, seq, qual, a, rname, 1, 1);
+        return writeln!(w, "{line}");
+    }
     let seq_str = String::from_utf8_lossy(seq);
     let qual_str = if qual.len() == seq.len() && !qual.is_empty() {
         String::from_utf8_lossy(qual).into_owned()
     } else {
         "*".to_owned()
     };
-    let Some(a) = aln else {
-        return writeln!(
-            w,
-            "{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}\tNH:i:0"
-        );
-    };
-    let flag: u16 = if a.is_rc { 16 } else { 0 };
-    let rname = contigs
-        .get(usize::from(a.chrom_id))
-        .map_or("*", |c| c.name.as_str());
-    let pos_1b = a.spans.first().map_or(1, |s| s.start.saturating_add(1));
-    let cigar = build_long_cigar_from_spans(&a.spans, seq.len());
     writeln!(
         w,
-        "{qname}\t{flag}\t{rname}\t{pos_1b}\t{}\t{cigar}\t*\t0\t0\t{seq_str}\t{qual_str}\tNH:i:1\tHI:i:1\tAS:i:{}",
-        a.mapq, a.chain_score
+        "{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}\tNH:i:0"
     )
-}
-
-fn build_long_cigar_from_spans(
-    spans: &[pulsar_core::splicing::AlignedSpan],
-    read_len: usize,
-) -> String {
-    if spans.is_empty() {
-        return format!("{read_len}M");
-    }
-    let mut out = String::new();
-    let mut consumed = 0usize;
-    for (idx, span) in spans.iter().enumerate() {
-        if idx > 0 {
-            let prev_end = spans[idx - 1].end;
-            let intron = span.start.saturating_sub(prev_end);
-            if intron > 0 {
-                let _ = write!(out, "{intron}N");
-            }
-        }
-        let ex_len =
-            (span.end.saturating_sub(span.start) as usize).min(read_len.saturating_sub(consumed));
-        if ex_len > 0 {
-            let _ = write!(out, "{ex_len}M");
-            consumed += ex_len;
-        }
-    }
-    if consumed < read_len {
-        let _ = write!(out, "{}S", read_len - consumed);
-    }
-    if out.is_empty() {
-        format!("{read_len}M")
-    } else {
-        out
-    }
 }

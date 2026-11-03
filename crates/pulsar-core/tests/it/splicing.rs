@@ -370,6 +370,12 @@ fn s4_aln(
         haplotype: HaplotypeTag::Unknown,
         spans,
         junctions: juncs,
+        cigar: Vec::new(),
+        nm: 0,
+        dp_score: 100,
+        q_start: 0,
+        q_end: 0,
+        is_secondary: false,
     }
 }
 
