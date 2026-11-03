@@ -1,0 +1,460 @@
+//! Layered configuration (`Default` → `--preset` → `--config <params.toml>` → CLI overrides),
+//! canonical TOML serialization/parsing, and pure-Rust FIPS 180-4 SHA-256 hashing (`#17`, `#19`).
+
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+use crate::aligner::AlignConfig;
+use crate::phasing::PhasingConfig;
+use crate::splicing::SpliceTensorConfig;
+
+/// Named alignment and calling presets (`--preset <sr|ont-drna|ont-cdna|hifi>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PulsarPreset {
+    /// Illumina paired-end short-read RNA-seq (`sr`).
+    Sr,
+    /// Oxford Nanopore direct RNA sequencing (`ont-drna`).
+    OntDrna,
+    /// Oxford Nanopore cDNA / direct-cDNA sequencing (`ont-cdna`).
+    OntCdna,
+    /// `PacBio` `HiFi` / `Iso-Seq` / Kinnex full-length RNA sequencing (`hifi`).
+    Hifi,
+}
+
+impl PulsarPreset {
+    /// Parse a preset identifier from CLI or TOML string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "sr" | "short-read" | "illumina" => Some(Self::Sr),
+            "ont-drna" | "drna" => Some(Self::OntDrna),
+            "ont-cdna" | "cdna" => Some(Self::OntCdna),
+            "hifi" | "pacbio" | "isoseq" => Some(Self::Hifi),
+            _ => None,
+        }
+    }
+
+    /// Canonical kebab-case string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sr => "sr",
+            Self::OntDrna => "ont-drna",
+            Self::OntCdna => "ont-cdna",
+            Self::Hifi => "hifi",
+        }
+    }
+}
+
+/// Serializable phasing & variant calling parameters (`[phasing]` section in TOML, `#17`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhasingParams {
+    pub min_depth: u32,
+    pub min_alt_count: u32,
+    pub min_af: f64,
+    pub max_af: f64,
+    pub sj_margin: u32,
+}
+
+impl Default for PhasingParams {
+    fn default() -> Self {
+        let p = PhasingConfig::default();
+        Self {
+            min_depth: p.min_depth,
+            min_alt_count: p.min_alt_count,
+            min_af: p.min_af,
+            max_af: p.max_af,
+            sj_margin: p.sj_margin,
+        }
+    }
+}
+
+impl PhasingParams {
+    /// Convert to [`PhasingConfig`].
+    #[must_use]
+    pub const fn to_phasing_config(self) -> PhasingConfig {
+        PhasingConfig {
+            min_depth: self.min_depth,
+            min_alt_count: self.min_alt_count,
+            min_af: self.min_af,
+            max_af: self.max_af,
+            sj_margin: self.sj_margin,
+        }
+    }
+}
+
+/// Serializable cohort intron-Jaccard beta-binomial outlier parameters (`[outlier]` section in TOML).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlierParams {
+    pub pseudocount: f64,
+    pub min_coverage: u32,
+    pub min_delta_jaccard: f64,
+    pub fdr_alpha: f64,
+    pub rho_dispersion: f64,
+}
+
+impl Default for OutlierParams {
+    fn default() -> Self {
+        Self {
+            pseudocount: 0.1,
+            min_coverage: 10,
+            min_delta_jaccard: 0.1,
+            fdr_alpha: 0.05,
+            rho_dispersion: 0.01,
+        }
+    }
+}
+
+/// Complete resolved configuration for a PULSAR run (`#17`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PulsarConfig {
+    /// Active preset name (`sr`, `ont-drna`, `ont-cdna`, `hifi`).
+    pub preset: String,
+    /// Master deterministic PRNG seed (`ChaCha8Rng` / `ChaCha20Rng`).
+    pub seed: u64,
+    /// Number of worker threads (`1` default; overridden by `-t`/`--threads`).
+    pub threads: usize,
+    /// Maximum secondary alignments emitted per read (`0` = primary only).
+    pub max_secondary: usize,
+    /// Alignment parameters.
+    pub align: AlignConfig,
+    /// Splice tensor parameters.
+    pub splice_tensor: SpliceTensorConfig,
+    /// Diploid variant calling, MEC phasing, and ASE/ASJ parameters.
+    pub phasing: PhasingParams,
+    /// Cohort intron-Jaccard beta-binomial outlier parameters.
+    pub outlier: OutlierParams,
+}
+
+impl Default for PulsarConfig {
+    fn default() -> Self {
+        Self::from_preset(PulsarPreset::Sr)
+    }
+}
+
+impl PulsarConfig {
+    /// Construct a configuration initialized from a named preset (`#17`).
+    ///
+    /// Note: Variant/phasing `min_depth` is fixed across sample scales (never lowered
+    /// for multi-sample runs, preventing scale-dependent precision drift).
+    #[must_use]
+    pub fn from_preset(preset: PulsarPreset) -> Self {
+        let mut align = AlignConfig::default();
+        let mut phasing = PhasingParams::default();
+        match preset {
+            PulsarPreset::Sr => {}
+            PulsarPreset::OntDrna => {
+                align.max_edits = 24;
+            }
+            PulsarPreset::OntCdna => {
+                align.max_edits = 20;
+            }
+            PulsarPreset::Hifi => {
+                align.max_edits = 8;
+                phasing.min_af = 0.20;
+                phasing.max_af = 0.80;
+            }
+        }
+        Self {
+            preset: preset.as_str().to_owned(),
+            seed: 42,
+            threads: 1,
+            max_secondary: 0,
+            align,
+            splice_tensor: SpliceTensorConfig::default(),
+            phasing,
+            outlier: OutlierParams::default(),
+        }
+    }
+
+    /// Serialize the resolved configuration into deterministic canonical TOML (`<out>.config.toml`).
+    #[must_use]
+    pub fn to_toml_string(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(out, "# PULSAR resolved configuration (Issue #17)");
+        let _ = writeln!(out, "preset = {:?}", self.preset);
+        let _ = writeln!(out, "seed = {}", self.seed);
+        let _ = writeln!(out, "threads = {}", self.threads);
+        let _ = writeln!(out, "max_secondary = {}\n", self.max_secondary);
+
+        let _ = writeln!(out, "[align]");
+        let _ = writeln!(out, "max_subs_tier0 = {}", self.align.max_subs_tier0);
+        let _ = writeln!(out, "max_edits = {}", self.align.max_edits);
+        let _ = writeln!(out, "max_intron_len = {}", self.align.max_intron_len);
+        let _ = writeln!(out, "min_splice_anchor = {}", self.align.min_splice_anchor);
+        let _ = writeln!(
+            out,
+            "jaccard_pseudocount = {:.6}\n",
+            self.align.jaccard_pseudocount
+        );
+
+        let _ = writeln!(out, "[splice_tensor]");
+        let _ = writeln!(out, "min_anchor = {}\n", self.splice_tensor.min_anchor);
+
+        let _ = writeln!(out, "[phasing]");
+        let _ = writeln!(out, "min_depth = {}", self.phasing.min_depth);
+        let _ = writeln!(out, "min_alt_count = {}", self.phasing.min_alt_count);
+        let _ = writeln!(out, "min_af = {:.6}", self.phasing.min_af);
+        let _ = writeln!(out, "max_af = {:.6}", self.phasing.max_af);
+        let _ = writeln!(out, "sj_margin = {}\n", self.phasing.sj_margin);
+
+        let _ = writeln!(out, "[outlier]");
+        let _ = writeln!(out, "pseudocount = {:.6}", self.outlier.pseudocount);
+        let _ = writeln!(out, "min_coverage = {}", self.outlier.min_coverage);
+        let _ = writeln!(
+            out,
+            "min_delta_jaccard = {:.6}",
+            self.outlier.min_delta_jaccard
+        );
+        let _ = writeln!(out, "fdr_alpha = {:.6}", self.outlier.fdr_alpha);
+        let _ = writeln!(out, "rho_dispersion = {:.6}", self.outlier.rho_dispersion);
+        out
+    }
+
+    /// Compute the hex-encoded SHA-256 digest of the canonical TOML representation.
+    #[must_use]
+    pub fn sha256_hex(&self) -> String {
+        sha256_hex(self.to_toml_string().as_bytes())
+    }
+
+    /// Apply key-value overrides from a TOML configuration string, rejecting unknown keys (`#17`).
+    pub fn apply_toml_str(&mut self, toml_text: &str) -> Result<(), String> {
+        let mut section = "";
+        for (line_idx, raw_line) in toml_text.lines().enumerate() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = &line[1..line.len() - 1];
+                if !matches!(section, "align" | "splice_tensor" | "phasing" | "outlier") {
+                    return Err(format!(
+                        "line {}: unknown TOML section [{section}]",
+                        line_idx + 1
+                    ));
+                }
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!("line {}: expected key = value", line_idx + 1));
+            };
+            self.apply_toml_kv(section, k.trim(), v.trim(), line_idx + 1)?;
+        }
+        Ok(())
+    }
+
+    fn apply_toml_kv(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+        line: usize,
+    ) -> Result<(), String> {
+        match (section, key) {
+            ("", "preset") => {
+                let s = val.trim_matches('"');
+                let p = PulsarPreset::parse(s)
+                    .ok_or_else(|| format!("line {line}: unknown preset '{s}'"))?;
+                *self = Self::from_preset(p);
+            }
+            ("", "seed") => self.seed = parse_u64(val, line)?,
+            ("", "threads") => self.threads = parse_usize(val, line)?,
+            ("", "max_secondary") => self.max_secondary = parse_usize(val, line)?,
+            ("align", _) => self.apply_align_kv(key, val, line)?,
+            ("splice_tensor", "min_anchor") => {
+                self.splice_tensor.min_anchor = parse_u16(val, line)?;
+            }
+            ("phasing", _) => self.apply_phasing_kv(key, val, line)?,
+            ("outlier", _) => self.apply_outlier_kv(key, val, line)?,
+            _ => {
+                return Err(format!(
+                    "line {line}: unknown configuration key '{section}.{key}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_align_kv(&mut self, key: &str, val: &str, line: usize) -> Result<(), String> {
+        match key {
+            "max_subs_tier0" => self.align.max_subs_tier0 = parse_u8(val, line)?,
+            "max_edits" => self.align.max_edits = parse_u8(val, line)?,
+            "max_intron_len" => self.align.max_intron_len = parse_u32(val, line)?,
+            "min_splice_anchor" => self.align.min_splice_anchor = parse_u16(val, line)?,
+            "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
+            _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
+        }
+        Ok(())
+    }
+
+    fn apply_phasing_kv(&mut self, key: &str, val: &str, line: usize) -> Result<(), String> {
+        match key {
+            "min_depth" => self.phasing.min_depth = parse_u32(val, line)?,
+            "min_alt_count" => self.phasing.min_alt_count = parse_u32(val, line)?,
+            "min_af" => self.phasing.min_af = parse_f64(val, line)?,
+            "max_af" => self.phasing.max_af = parse_f64(val, line)?,
+            "sj_margin" => self.phasing.sj_margin = parse_u32(val, line)?,
+            _ => return Err(format!("line {line}: unknown key 'phasing.{key}'")),
+        }
+        Ok(())
+    }
+
+    fn apply_outlier_kv(&mut self, key: &str, val: &str, line: usize) -> Result<(), String> {
+        match key {
+            "pseudocount" => self.outlier.pseudocount = parse_f64(val, line)?,
+            "min_coverage" => self.outlier.min_coverage = parse_u32(val, line)?,
+            "min_delta_jaccard" => self.outlier.min_delta_jaccard = parse_f64(val, line)?,
+            "fdr_alpha" => self.outlier.fdr_alpha = parse_f64(val, line)?,
+            "rho_dispersion" => self.outlier.rho_dispersion = parse_f64(val, line)?,
+            _ => return Err(format!("line {line}: unknown key 'outlier.{key}'")),
+        }
+        Ok(())
+    }
+}
+
+fn parse_u8(v: &str, line: usize) -> Result<u8, String> {
+    v.parse::<u8>()
+        .map_err(|e| format!("line {line}: invalid u8 '{v}': {e}"))
+}
+fn parse_u16(v: &str, line: usize) -> Result<u16, String> {
+    v.parse::<u16>()
+        .map_err(|e| format!("line {line}: invalid u16 '{v}': {e}"))
+}
+fn parse_u32(v: &str, line: usize) -> Result<u32, String> {
+    v.parse::<u32>()
+        .map_err(|e| format!("line {line}: invalid u32 '{v}': {e}"))
+}
+fn parse_u64(v: &str, line: usize) -> Result<u64, String> {
+    v.parse::<u64>()
+        .map_err(|e| format!("line {line}: invalid u64 '{v}': {e}"))
+}
+fn parse_usize(v: &str, line: usize) -> Result<usize, String> {
+    v.parse::<usize>()
+        .map_err(|e| format!("line {line}: invalid usize '{v}': {e}"))
+}
+fn parse_f64(v: &str, line: usize) -> Result<f64, String> {
+    v.parse::<f64>()
+        .map_err(|e| format!("line {line}: invalid f64 '{v}': {e}"))
+}
+
+#[rustfmt::skip]
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (slot, chunk) in w.iter_mut().take(16).zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*chunk);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let mut r = *state;
+    for i in 0..64 {
+        let s1 = r[4].rotate_right(6) ^ r[4].rotate_right(11) ^ r[4].rotate_right(25);
+        let ch = (r[4] & r[5]) ^ ((!r[4]) & r[6]);
+        let temp1 = r[7]
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = r[0].rotate_right(2) ^ r[0].rotate_right(13) ^ r[0].rotate_right(22);
+        let maj = (r[0] & r[1]) ^ (r[0] & r[2]) ^ (r[1] & r[2]);
+        let temp2 = s0.wrapping_add(maj);
+        r = [
+            temp1.wrapping_add(temp2),
+            r[0],
+            r[1],
+            r[2],
+            r[3].wrapping_add(temp1),
+            r[4],
+            r[5],
+            r[6],
+        ];
+    }
+    for (s, v) in state.iter_mut().zip(r) {
+        *s = s.wrapping_add(v);
+    }
+}
+
+/// Compute the FIPS 180-4 SHA-256 digest of a byte slice and return lowercase hex.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let total_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+    for block in tail[..total_len].as_chunks::<64>().0 {
+        sha256_compress(&mut state, block);
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_config_roundtrip_and_unknown_field_rejection() {
+        let cfg = PulsarConfig::from_preset(PulsarPreset::OntDrna);
+        assert_eq!(cfg.align.max_edits, 24);
+        let toml_text = cfg.to_toml_string();
+        let mut parsed = PulsarConfig::default();
+        assert!(parsed.apply_toml_str(&toml_text).is_ok());
+        assert_eq!(cfg.to_toml_string(), parsed.to_toml_string());
+        assert!(
+            parsed
+                .apply_toml_str("[phasing]\nunknown_knob = 123\n")
+                .is_err()
+        );
+    }
+}
