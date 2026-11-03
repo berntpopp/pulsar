@@ -146,11 +146,11 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
   1. **`H9A` (`NIST GIAB HG002 / HG004 / HG005` v4.2.1 Truth VCF + High-Confidence BED):** Native VCF-free long-read RNA variant calling and haplotype phasing evaluated strictly via external `hap.py --engine vcfeval` and `whatshap compare --tsv-pairwise` over callable RNA-seq regions (`build_callable_rna_bed`: `GIAB_highconf.bed` $\cap$ `RNA_DP >= 4` and `DP >= 10`) achieves high germline SNP $F_1$ and low switch error rate without fabricating TP/FP/FN counts when external oracle tools are absent.
   2. **`H9B` (`SG-NEx` 6-Cell-Line Whole-Genome ONT Cohort across `A549`, `H9`, `Hct116`, `HepG2`, `K562`, `MCF7`):** High primary mapping rate across whole-genome `directRNA` and `directcDNA` replicates with inline junction refinement, variant discovery, and `MEC` phasing.
   3. **`H9C` (`Geuvadis` 50-Sample Manifest Cohort + `MAGE` + `HG002` Whole-Genome Illumina PE Cohort):** High paired-end mapping rate with streaming zero-BAM **Intron-Jaccard Beta-Binomial Screen** (`recompute_cohort_beta_binomial`: leave-one-out cohort mean excluding $\text{denom} < \text{min\_coverage}$, per-junction MLE overdispersion $\hat{\rho}$, and exact log-space Beta-Binomial two-sided tail $p$-values with Benjamini-Hochberg FDR control).
-- **Datasets (`data_manifest_h9.toml`):**
-  - Reference: `grch38_primary_fa`, `gencode_v46_gtf`
-  - `H9A` Truth: `giab_hg002_vcf`, `giab_hg002_bed` (plus `HG004`/`HG005` trio truth sets and ONT `directRNA` replicates)
+- **Datasets (`data_manifest.toml`):**
+  - Reference: `grch38_primary_fa`, `gencode_v46_gtf_gz`
+  - `H9A` Truth: `giab_hg002_v421_phased_vcf`, `giab_hg002_v421_bed` (plus `HG004`/`HG005` trio truth sets and ONT `directRNA` replicates)
   - `H9B` Long-read: `SG-NEx` `A549`, `H9`, `Hct116`, `HepG2`, `K562`, `MCF7` ONT FASTQs
-  - `H9C` Short-read PE: `HG002` + `Geuvadis` (`50` downloaded samples in `data_manifest_h9.toml`; `20` in the standard `H9C` cohort slice) + `MAGE` `2x150 bp` cohorts
+  - `H9C` Short-read PE: `HG002` + `Geuvadis` (`50` downloaded samples in `data_manifest.toml`; `20` in the standard `H9C` cohort slice) + `MAGE` `2x150 bp` cohorts
 - **Competitors & Oracles:**
   - Variant & Phasing Truth Oracles: `hap.py` (`vcfeval` engine) and `whatshap compare --tsv-pairwise`
   - Alignment & Variant Baselines: `minimap2 2.28 -ax splice -uf -k14`, `STAR 2.7.11b`, `bcftools 1.21 mpileup + call`, `longcallR`
