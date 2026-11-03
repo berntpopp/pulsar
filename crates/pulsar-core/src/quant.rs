@@ -7,7 +7,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{AlignBatchSummary, FragmentLocus};
-use crate::splicing::{Fraser2JaccardRow, SpliceStrand};
+use crate::phasing_indel::{
+    estimate_beta_binomial_rho, exact_beta_binomial_two_sided_p, exact_binomial_two_sided_p,
+};
+use crate::splicing::{
+    Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
+};
 
 const BIN_SHIFT: u32 = 10;
 const SPLICED_SPAN_THRESHOLD: u32 = 400;
@@ -237,14 +242,25 @@ impl GeneQuantIndex {
     }
 
     fn accumulate_junction_ase(&self, jaccard_rows: &[Fraser2JaccardRow]) -> Vec<(u32, u32)> {
-        let mut ase = vec![(0u32, 0u32); self.genes.len()];
+        let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32)> = BTreeMap::new();
         for r in jaccard_rows {
             if r.h1_alt_count + r.h2_ref_count > 0 {
                 let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
                 if let Some(g) = self.lookup_junc(cid, d, a) {
-                    ase[g as usize].0 += r.h1_alt_count;
-                    ase[g as usize].1 += r.h2_ref_count;
+                    let don = by_site.entry((g, false, d)).or_default();
+                    don.0 += r.h1_alt_count;
+                    don.1 += r.h2_ref_count;
+                    let acc = by_site.entry((g, true, a)).or_default();
+                    acc.0 += r.h1_alt_count;
+                    acc.1 += r.h2_ref_count;
                 }
+            }
+        }
+        let mut ase = vec![(0u32, 0u32); self.genes.len()];
+        for ((g, _, _), (h1, h2)) in by_site {
+            let cur = ase[g as usize];
+            if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
+                ase[g as usize] = (h1, h2);
             }
         }
         ase
@@ -412,15 +428,10 @@ fn compute_ase_binomial(h1: u32, h2: u32) -> (f64, f64) {
         return (0.5, 1.0);
     }
     let frac = f64::from(h1) / f64::from(n);
-    let diff = h1.abs_diff(h2).saturating_sub(1);
-    if n < MIN_ASE_DEPTH || diff == 0 {
+    if n < MIN_ASE_DEPTH {
         return (frac, 1.0);
     }
-    let x = f64::from(diff) / (2.0 * f64::from(n)).sqrt();
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let c = (-1.453_152_027 + t * 1.061_405_429).mul_add(t, 1.421_413_741);
-    let poly = t * (0.254_829_592 + t * (-0.284_496_736 + t * c));
-    (frac, (poly * (-x * x).exp()).clamp(0.0, 1.0))
+    (frac, exact_binomial_two_sided_p(h1, n))
 }
 
 #[expect(clippy::cast_precision_loss, reason = "gene count fits in f64")]
@@ -469,6 +480,98 @@ pub fn format_gene_quant_tsv(records: &[GeneQuantRecord], chrom_names: &[String]
         );
     }
     out
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+pub(crate) fn evaluate_junction_cohort_loo(
+    obs: &[(Fraser2JaccardRow, u32)],
+    cfg: &Fraser2OutlierConfig,
+    tested: &mut Vec<Fraser2CohortOutlier>,
+) {
+    let valid_cnt = obs.iter().filter(|&&(_, d)| d >= cfg.min_coverage).count();
+    if valid_cnt < 3 {
+        return;
+    }
+    let mut bg = Vec::with_capacity(valid_cnt);
+    for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
+        if denom < cfg.min_coverage {
+            continue;
+        }
+        bg.clear();
+        for (s_idx, &(r_s, d_s)) in obs.iter().enumerate() {
+            if s_idx != sample_idx && d_s >= cfg.min_coverage {
+                bg.push((r_s.split_count.min(d_s), d_s, r_s.jaccard));
+            }
+        }
+        if bg.len() < 2 {
+            continue;
+        }
+        let mu = bg.iter().map(|&(_, _, j)| j).sum::<f64>() / (bg.len() as f64);
+        let rho = estimate_beta_binomial_rho(&bg, cfg.rho_dispersion);
+        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
+        let n_f = f64::from(denom);
+        let delta = row.jaccard - mu;
+        let var_bb = p_hat * (1.0 - p_hat) * (1.0 + (n_f - 1.0) * rho) / n_f;
+        let z = delta / var_bb.sqrt().max(1e-9);
+        let p_value = exact_beta_binomial_two_sided_p(row.split_count.min(denom), denom, mu, rho);
+        tested.push(Fraser2CohortOutlier {
+            sample_idx,
+            row,
+            total_denom: denom,
+            cohort_mean_jaccard: mu,
+            delta_jaccard: delta,
+            z_score: z,
+            p_value,
+            padj_fdr: 1.0,
+        });
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
+pub(crate) fn eval_sample_rows_at_key(
+    rows: &[Fraser2JaccardRow],
+    key: PackedJunctionKey,
+    pseudocount: f64,
+) -> (Fraser2JaccardRow, u32) {
+    if let Some(&r) = rows.iter().find(|r| r.key == key) {
+        let denom_raw = u64::from(r.donor_split_sum) + u64::from(r.acceptor_split_sum)
+            - u64::from(r.split_count)
+            + u64::from(r.unsplit_donor)
+            + u64::from(r.unsplit_acceptor);
+        let total_denom = u32::try_from(denom_raw).unwrap_or(u32::MAX);
+        return (r, total_denom);
+    }
+    let (cid, d, a) = (key.chrom_id(), key.donor_pos(), key.acceptor_pos());
+    let (d_sum, u_d) = rows
+        .iter()
+        .find(|r| r.key.chrom_id() == cid && r.key.donor_pos() == d)
+        .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
+    let (a_sum, u_a) = rows
+        .iter()
+        .find(|r| r.key.chrom_id() == cid && r.key.acceptor_pos() == a)
+        .map_or((0, 0), |r| (r.acceptor_split_sum, r.unsplit_acceptor));
+    let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
+    let denom = (denom_raw as f64) + 2.0 * pseudocount;
+    let jaccard = if denom > 0.0 && denom_raw > 0 {
+        pseudocount / denom
+    } else {
+        0.0
+    };
+    let total_denom = u32::try_from(denom_raw).unwrap_or(u32::MAX);
+    (
+        Fraser2JaccardRow {
+            key,
+            split_count: 0,
+            h1_alt_count: 0,
+            h2_ref_count: 0,
+            donor_split_sum: d_sum,
+            acceptor_split_sum: a_sum,
+            unsplit_donor: u_d,
+            unsplit_acceptor: u_a,
+            jaccard,
+        },
+        total_denom,
+    )
 }
 
 #[cfg(test)]

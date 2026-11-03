@@ -1,4 +1,4 @@
-//! Inline zero-BAM `FRASER 2.0` Intron Jaccard and `Outrigger` splice tensor engine.
+//! Inline zero-BAM Intron-Jaccard Beta-Binomial Screen and `Outrigger` splice tensor engine.
 //!
 //! Accumulates deduplicated fragment-level split counts `n_{d,a}` (plus phased `H1`/`H2`
 //! ASE counts) alongside sparse 64-Kbp tiled Anchor-Eroded 1D `unsplit_delta` slabs,
@@ -8,6 +8,7 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
+use crate::quant::{eval_sample_rows_at_key, evaluate_junction_cohort_loo};
 pub use crate::splicing_events::{
     MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
 };
@@ -567,7 +568,7 @@ pub fn compute_fraser2_jaccard(
         .collect()
 }
 
-/// Configuration for `FRASER 2.0` cohort Beta-Binomial outlier calling.
+/// Configuration for PULSAR's Intron-Jaccard Beta-Binomial cohort outlier screen.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub struct Fraser2OutlierConfig {
     /// Intron Jaccard continuity pseudocount (`default = 0.1`).
@@ -582,6 +583,9 @@ pub struct Fraser2OutlierConfig {
     pub max_fdr: f64,
 }
 
+/// Type alias for [`Fraser2OutlierConfig`] used by cohort evaluation callers.
+pub type Fraser2Config = Fraser2OutlierConfig;
+
 impl Default for Fraser2OutlierConfig {
     fn default() -> Self {
         Self {
@@ -594,7 +598,7 @@ impl Default for Fraser2OutlierConfig {
     }
 }
 
-/// Cohort-level `FRASER 2.0` aberrant splicing outlier call for `(sample_idx, key)`.
+/// Cohort-level Intron-Jaccard Beta-Binomial aberrant splicing outlier call for `(sample_idx, key)`.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fraser2CohortOutlier {
     pub sample_idx: usize,
@@ -607,19 +611,7 @@ pub struct Fraser2CohortOutlier {
     pub padj_fdr: f64,
 }
 
-#[inline]
-fn normal_two_sided_p(z: f64) -> f64 {
-    // Abramowitz & Stegun 7.1.26 rational polynomial for erfc(|z| / sqrt(2))
-    let x = z.abs() * core::f64::consts::FRAC_1_SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    (poly * (-x * x).exp()).clamp(0.0, 1.0)
-}
-
-/// Call `FRASER 2.0` Beta-Binomial splicing outliers across `S >= 3` [`ReducedSpliceTensor`] samples.
+/// Call Intron-Jaccard Beta-Binomial splicing outliers across `S >= 3` [`ReducedSpliceTensor`] samples.
 #[must_use]
 pub fn call_fraser2_cohort_outliers(
     cohort: &[ReducedSpliceTensor],
@@ -628,9 +620,6 @@ pub fn call_fraser2_cohort_outliers(
     if cohort.len() < 3 {
         return Vec::new();
     }
-    // shortcut: fixed-rho cohort mean without autoencoder confounder regression, upgrade to SVD/IRLS when S > 50 multi-batch cohorts are added
-    #[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
-    let n_samples_f = cohort.len() as f64;
     let site_sums: Vec<SiteSplitSums> = cohort.iter().map(build_site_split_sums).collect();
     let mut keys: Vec<PackedJunctionKey> = cohort
         .iter()
@@ -638,8 +627,6 @@ pub fn call_fraser2_cohort_outliers(
         .collect();
     keys.sort_unstable();
     keys.dedup();
-
-    let rho = cfg.rho_dispersion.clamp(1e-5, 0.99);
     let mut tested = Vec::new();
     for key in keys {
         let obs: Vec<(Fraser2JaccardRow, u32)> = cohort
@@ -647,27 +634,33 @@ pub fn call_fraser2_cohort_outliers(
             .zip(&site_sums)
             .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount))
             .collect();
-        let mu = obs.iter().map(|(r, _)| r.jaccard).sum::<f64>() / n_samples_f;
-        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
-        for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
-            if denom < cfg.min_coverage {
-                continue;
-            }
-            let n_f = f64::from(denom);
-            let delta = row.jaccard - mu;
-            let var_bb = p_hat * (1.0 - p_hat) * (1.0 + (n_f - 1.0) * rho) / n_f;
-            let z = delta / var_bb.sqrt().max(1e-9);
-            tested.push(Fraser2CohortOutlier {
-                sample_idx,
-                row,
-                total_denom: denom,
-                cohort_mean_jaccard: mu,
-                delta_jaccard: delta,
-                z_score: z,
-                p_value: normal_two_sided_p(z),
-                padj_fdr: 1.0,
-            });
-        }
+        evaluate_junction_cohort_loo(&obs, cfg, &mut tested);
+    }
+    apply_bh_fdr_and_filter(&mut tested, cfg)
+}
+
+/// Recompute leave-one-out exact Beta-Binomial cohort outliers directly from [`Fraser2JaccardRow`] tables.
+#[must_use]
+pub fn recompute_cohort_leave_one_out_beta_binomial(
+    cohort_rows: &mut [Vec<Fraser2JaccardRow>],
+    cfg: &Fraser2Config,
+) -> Vec<Fraser2CohortOutlier> {
+    if cohort_rows.len() < 3 {
+        return Vec::new();
+    }
+    let mut keys: Vec<PackedJunctionKey> = cohort_rows
+        .iter()
+        .flat_map(|rows| rows.iter().map(|r| r.key))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut tested = Vec::new();
+    for key in keys {
+        let obs: Vec<(Fraser2JaccardRow, u32)> = cohort_rows
+            .iter()
+            .map(|rows| eval_sample_rows_at_key(rows, key, cfg.pseudocount))
+            .collect();
+        evaluate_junction_cohort_loo(&obs, cfg, &mut tested);
     }
     apply_bh_fdr_and_filter(&mut tested, cfg)
 }

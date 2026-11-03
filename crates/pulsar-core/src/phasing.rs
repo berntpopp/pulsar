@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
-use crate::phasing_indel::{DiscoveredRnaIndel, discover_and_phase_rna_indels};
+use crate::phasing_indel::{
+    DiscoveredRnaIndel, discover_and_phase_rna_indels, infer_gtf_site_strand, infer_read_tx_strand,
+};
 use crate::phasing_mec::{
     compute_asj_table, solve_phase_sets_and_tag_reads, try_build_hom_alt_variant,
 };
@@ -252,7 +254,7 @@ fn discover_candidate_sites(
             if let Some(aln) = aln_opt
                 && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
             {
-                let strand = infer_read_tx_strand(aln);
+                let strand = infer_read_tx_strand(chr, aln);
                 scan_read_exon_mismatches(chr, seq, aln, (strand, cfg.sj_margin), &mut acc);
             }
             acc
@@ -282,29 +284,16 @@ fn discover_candidate_sites(
             }
         }
         if best_cnt >= cfg.min_alt_count && !is_homopolymer_flank(&chr.ref_seq, pos as usize) {
-            let st = if ctr.fwd_reads >= ctr.rev_reads {
-                SpliceStrand::Forward
-            } else {
-                SpliceStrand::Reverse
+            let st = match ctr.fwd_reads.cmp(&ctr.rev_reads) {
+                std::cmp::Ordering::Greater => SpliceStrand::Forward,
+                std::cmp::Ordering::Less => SpliceStrand::Reverse,
+                std::cmp::Ordering::Equal => infer_gtf_site_strand(index, cid, pos),
             };
             out.push((cid, pos, best_b, st));
         }
     }
     out.sort_unstable_by_key(|&(cid, pos, _, _)| (cid, pos));
     out
-}
-
-fn infer_read_tx_strand(aln: &LongReadAlignment) -> SpliceStrand {
-    for j in &aln.junctions {
-        if j.strand != SpliceStrand::Unknown {
-            return j.strand;
-        }
-    }
-    if aln.is_rc {
-        SpliceStrand::Reverse
-    } else {
-        SpliceStrand::Forward
-    }
 }
 
 fn scan_read_exon_mismatches(
@@ -492,10 +481,10 @@ fn record_alt_obs(
     };
     let entry = map.entry(key).or_default();
     entry.counts[idx] += 1;
-    if strand == SpliceStrand::Reverse {
-        entry.rev_reads += 1;
-    } else {
-        entry.fwd_reads += 1;
+    match strand {
+        SpliceStrand::Forward => entry.fwd_reads += 1,
+        SpliceStrand::Reverse => entry.rev_reads += 1,
+        SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
     }
 }
 
