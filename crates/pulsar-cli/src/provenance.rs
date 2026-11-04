@@ -203,9 +203,27 @@ pub(crate) fn write_provenance_sidecars(
     started_unix_s: u64,
     wall_s: f64,
 ) -> io::Result<()> {
+    write_provenance_sidecars_with_outputs::<&Path>(
+        out_path,
+        &[],
+        hypothesis_id,
+        cfg,
+        (started_unix_s, wall_s),
+    )
+}
+
+/// Write `<out>.config.toml` and `<out>.prov.json` sidecar files recording all generated `extra_outputs`.
+pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
+    out_path: &Path,
+    extra_outputs: &[P],
+    hypothesis_id: &str,
+    cfg: &PulsarConfig,
+    timing: (u64, f64),
+) -> io::Result<()> {
     if out_path.starts_with("/dev") {
         return Ok(());
     }
+    let (started_unix_s, wall_s) = timing;
     let cfg_toml = cfg.to_toml_string();
     let cfg_sha = sha256_hex(cfg_toml.as_bytes());
     let cfg_path = Path::new(&format!("{}.config.toml", out_path.display())).to_path_buf();
@@ -217,12 +235,20 @@ pub(crate) fn write_provenance_sidecars(
     let (git_sha, git_dirty) = detect_git_state();
     let binary_sha256 = std::env::current_exe()
         .ok()
-        .and_then(|p| fs::read(p).ok())
-        .map_or_else(|| "unknown".to_owned(), |b| sha256_hex(&b));
+        .and_then(|p| fs::File::open(p).ok())
+        .and_then(|f| sha256_reader(f).ok())
+        .map_or_else(|| "unknown".to_owned(), |(sha, _)| sha);
     let cargo_lock_sha256 =
         fs::read("Cargo.lock").map_or_else(|_| "unknown".to_owned(), |b| sha256_hex(&b));
 
-    let outputs: Vec<Value> = digest_file(out_path).into_iter().collect();
+    let mut out_paths: Vec<&Path> = vec![out_path];
+    for p in extra_outputs {
+        let p_ref = p.as_ref();
+        if !p_ref.starts_with("/dev") && !out_paths.contains(&p_ref) {
+            out_paths.push(p_ref);
+        }
+    }
+    let outputs: Vec<Value> = out_paths.into_iter().filter_map(digest_file).collect();
     let args: Vec<String> = std::env::args().collect();
     let cfg_val = serde_json::to_value(cfg).unwrap_or(Value::Null);
     let rec = json!({

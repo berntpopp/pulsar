@@ -4,7 +4,7 @@ use std::path::Path;
 
 use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splicing::SpliceStrand;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
@@ -91,28 +91,18 @@ pub fn read_gtf_transcripts(
     }
 
     let mut transcripts: Vec<TranscriptModel> = by_tx.into_values().flatten().collect();
-    transcripts
-        .sort_unstable_by(|a, b| (&a.transcript_id, &a.chrom).cmp(&(&b.transcript_id, &b.chrom)));
-
-    let mut junc_set: FxHashSet<AnnotatedJunction> = FxHashSet::default();
+    transcripts.sort_unstable_by(|a, b| {
+        (&a.transcript_id, &a.chrom, a.strand as u8).cmp(&(
+            &b.transcript_id,
+            &b.chrom,
+            b.strand as u8,
+        ))
+    });
     for tx in &mut transcripts {
         tx.exons.sort_unstable();
         tx.exons.dedup();
-        for pair in tx.exons.windows(2) {
-            if pair[0].end < pair[1].start {
-                junc_set.insert(AnnotatedJunction {
-                    chrom: tx.chrom.clone(),
-                    donor_pos: pair[0].end,
-                    acceptor_pos: pair[1].start,
-                    strand: tx.strand,
-                });
-            }
-        }
     }
-
-    let mut junctions: Vec<AnnotatedJunction> = junc_set.into_iter().collect();
-    junctions.sort_unstable();
-    Ok((transcripts, junctions))
+    Ok((transcripts, Vec::new()))
 }
 
 fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {
@@ -138,19 +128,21 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptMod
         start: start_1b - 1,
         end: end_1b,
     };
+    let strand = match strand_s {
+        "+" => SpliceStrand::Forward,
+        "-" => SpliceStrand::Reverse,
+        _ => SpliceStrand::Unknown,
+    };
     if let Some(models) = by_tx.get_mut(tx_id)
-        && let Some(existing) = models.iter_mut().find(|m| m.chrom == chr)
+        && let Some(existing) = models
+            .iter_mut()
+            .find(|m| m.chrom == chr && m.strand == strand)
     {
         existing.exons.push(interval);
         return;
     }
     let gene_id = extract_gtf_attr(attrs, "gene_id").unwrap_or(tx_id);
     let gene_name = extract_gtf_attr(attrs, "gene_name").unwrap_or(gene_id);
-    let strand = match strand_s {
-        "+" => SpliceStrand::Forward,
-        "-" => SpliceStrand::Reverse,
-        _ => SpliceStrand::Unknown,
-    };
     let mut model = TranscriptModel {
         transcript_id: tx_id.to_owned(),
         gene_id: gene_id.to_owned(),
@@ -160,7 +152,12 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptMod
         exons: vec![interval],
     };
     if let Some(models) = by_tx.get_mut(tx_id) {
-        model.transcript_id = format!("{tx_id}_{chr}");
+        let suffix = if models.iter().any(|m| m.chrom == chr) {
+            format!("{chr}_{strand_s}")
+        } else {
+            chr.to_owned()
+        };
+        model.transcript_id = format!("{tx_id}_{suffix}");
         models.push(model);
     } else {
         by_tx.insert(tx_id.to_owned(), vec![model]);

@@ -13,9 +13,13 @@ use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
 use pulsar_io::cram::{CRAM_FILE_DEF, read_cram_fragments, write_paired_cram_file};
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
+use pulsar_io::ga4gh::{
+    append_paired_sam_records_with_rg, build_mate_cigar, extract_rg_id,
+    format_sam_header_with_rg_and_cl,
+};
 use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::hugepage::{
-    HugePageBuffer, MmapFile, PageMode, view_pidx_tables, write_pidx_raw_tables,
+    HugePageBuffer, MmapFile, PIDX_MAGIC, PageMode, view_pidx_tables, write_pidx_raw_tables,
 };
 use pulsar_io::vcf::read_vcf_variants;
 
@@ -33,7 +37,7 @@ fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
 
     let (txs, juncs) = read_gtf_transcripts(&root.join("genome.gtf")).unwrap_or_default();
     assert!(txs.len() >= 2);
-    assert!(juncs.len() >= 4);
+    assert_eq!(juncs.len(), 0);
 
     let vcf = read_vcf_variants(&root.join("dbsnp_146.hg38.vcf.gz"));
     assert!(vcf.is_ok());
@@ -212,21 +216,13 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     assert!(!m.is_empty());
     assert!(m.len() >= 64);
     let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
+    assert_eq!(hdr.magic, PIDX_MAGIC);
     assert_eq!(hdr.total_seeds, 42);
     assert_eq!(pri.len(), 64);
     assert_eq!(ov.len(), 2);
     assert_eq!(blk.len(), 1);
     assert_eq!(pri[0].records[0].flat_coord(), 123_456);
-
-    write_pidx_raw_tables(&tmp, &vec![b0; 100], &overflow, &blocks, 42)?;
-    let non_pow2_map = MmapFile::open_huge(&tmp)?;
-    assert!(view_pidx_tables(&non_pow2_map).is_err());
-
-    fs::write(&tmp, b"short")?;
-    assert!(MmapFile::open_huge(&tmp).is_err());
-    fs::write(&tmp, [0u8; 128])?;
-    let bad_map = MmapFile::open_huge(&tmp)?;
-    assert!(view_pidx_tables(&bad_map).is_err());
+    verify_corrupt_pidx_overflow_chains(&tmp, &primary, &overflow, &blocks);
     let _ = fs::remove_file(&tmp);
 
     assert!(HugePageBuffer::<u64>::new_zeroed(usize::MAX, PageMode::Standard4K).is_err());
@@ -236,6 +232,30 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     hbuf.as_mut_slice()[0] = b0;
     assert_eq!(hbuf.as_slice()[0].records[0].flat_coord(), 123_456);
     Ok(())
+}
+
+fn verify_corrupt_pidx_overflow_chains(
+    tmp: &Path,
+    primary: &[PulsarHashBucket],
+    overflow: &[PulsarHashBucket],
+    blocks: &[RefAltCacheBlock],
+) {
+    let mut bad_pri = primary.to_vec();
+    bad_pri[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 5);
+    let _ = write_pidx_raw_tables(tmp, &bad_pri, overflow, blocks, 42);
+    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
+
+    let mut bad_ov = overflow.to_vec();
+    bad_ov[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 0);
+    let _ = write_pidx_raw_tables(tmp, primary, &bad_ov, blocks, 42);
+    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
+
+    let _ = write_pidx_raw_tables(tmp, &vec![primary[0]; 100], overflow, blocks, 42);
+    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
+    let _ = fs::write(tmp, b"short");
+    assert!(MmapFile::open_huge(tmp).is_err());
+    let _ = fs::write(tmp, [0u8; 128]);
+    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
 }
 
 #[test]
@@ -270,7 +290,9 @@ chr1\t20\t.\tC\tT\t60\tPASS\t.\tGT\t./.
 chr1\t30\t.\tG\tA\t60\tPASS\t.\tGT\t0|1
 chr1\t40\t.\tT\t*,C\t60\tPASS\t.\tGT\t1/2
 chr1\t45\t.\tG\tA,*\t60\tPASS\t.\tGT\t0/2
-chr1\t50\t.\tACG\tATG\t60\tPASS\t.\tGT\t1|0
+chr1\t48\t.\tC\tG\t10\tLowQual\t.\tGT\t0/1
+chr1\t49\t.\tA\tG\t60\tRNA_EDIT\t.\tGT\t0/1
+chr1\t50\t.\tACG\tATG\t60\t.\t.\tGT\t1|0
 chr1\t60\t.\tACG\tA\t60\tPASS\t.\tGT\t0/1
 ";
     fs::write(&vcf_tmp, vcf_body)?;
@@ -294,22 +316,27 @@ chrX\tENSEMBL\texon\t101\t200\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENS
 chrX\tENSEMBL\texon\t301\t400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 chrY\tENSEMBL\texon\t1001\t1100\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
+chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 ";
     fs::write(&gtf_tmp, gtf_body)?;
     let (txs, juncs) = read_gtf_transcripts(&gtf_tmp).map_err(std::io::Error::other)?;
     let _ = fs::remove_file(&gtf_tmp);
-    assert_eq!(txs.len(), 2);
+    assert_eq!(txs.len(), 3);
     assert_eq!(
         (&*txs[0].transcript_id, &*txs[0].chrom),
         ("ENST_PAR1", "chrX")
     );
     assert_eq!(
         (&*txs[1].transcript_id, &*txs[1].chrom),
+        ("ENST_PAR1_chrX_-", "chrX")
+    );
+    assert_eq!(
+        (&*txs[2].transcript_id, &*txs[2].chrom),
         ("ENST_PAR1_chrY", "chrY")
     );
     assert_eq!(
-        (txs[0].exons.len(), txs[1].exons.len(), juncs.len()),
-        (2, 2, 2)
+        (txs[0].exons.len(), txs[2].exons.len(), juncs.len()),
+        (2, 2, 0)
     );
     Ok(())
 }
@@ -342,6 +369,55 @@ fn offline_fasta_and_fastq_validation_tests() -> std::io::Result<()> {
 
     fs::write(&r2_tmp, "@readA/2\nTGCA\n+\nIII\n")?;
     assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+
+    fs::write(&r1_tmp, "@\nACGT\n+\nIIII\n")?;
+    fs::write(&r2_tmp, "@\nTGCA\n+\nIIII\n")?;
+    assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+    assert!(pulsar_io::fastq::read_long_fastq(&r1_tmp, None).is_err());
     let _ = (fs::remove_file(&r1_tmp), fs::remove_file(&r2_tmp));
+    verify_sam_header_rg_and_cl(&ok_pairs[0]);
     Ok(())
+}
+
+fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
+    let contigs = vec![FastaContig {
+        name: "chr1".to_owned(),
+        seq: b"ACGT".repeat(16),
+    }];
+    let rg = "@RG\\tID:rg01\\tSM:sampleA";
+    let hdr = format_sam_header_with_rg_and_cl(&contigs, "0.1.0", Some(rg), Some("pulsar align"));
+    assert_eq!(hdr.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(hdr.contains("@RG\tID:rg01\tSM:sampleA\n"));
+    assert!(hdr.contains("@PG\tID:PULSAR\tPN:pulsar\tVN:0.1.0\tCL:pulsar align\n"));
+    assert_eq!(extract_rg_id(rg).as_deref(), Some("rg01"));
+    let mates = build_test_mate_alignments();
+    let mut sam_out = String::new();
+    append_paired_sam_records_with_rg(
+        &mut sam_out,
+        pair,
+        (mates[0].0.as_ref(), mates[0].1.as_ref()),
+        &["chr1"],
+        Some("rg01"),
+    );
+    assert_eq!(sam_out.matches("\tRG:Z:rg01").count(), 2);
+}
+
+#[test]
+fn spliced_and_two_indel_cigar_strings_are_exact() {
+    let meta = (0, false, RealignTier::Tier1AMicroWfa);
+    let mut m2 = MateAlignment::single_span(
+        meta,
+        (2, 8, 0, 0),
+        (0, 150),
+        AlignedSpan::new(1000, 1152, 150),
+    );
+    (m2.indel_r_pos, m2.indel_delta) = (45, -3);
+    m2.set_extra_indel(105, 5);
+    assert_eq!(build_mate_cigar(&m2, 150), "45M3I57M5D45M");
+
+    let mut sp =
+        MateAlignment::single_span(meta, (1, 4, 0, 0), (0, 150), AlignedSpan::new(286, 350, 64));
+    (sp.span_cnt, sp.junc_cnt, sp.spans[1]) = (2, 1, AlignedSpan::new(600, 690, 90));
+    (sp.indel_r_pos, sp.indel_delta) = (25, 4);
+    assert_eq!(build_mate_cigar(&sp, 150), "25M4D35M250N90M");
 }

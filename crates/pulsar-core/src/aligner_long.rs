@@ -628,7 +628,7 @@ pub(crate) fn insert_microexon_into_aln(
     st: SpliceStrand,
 ) {
     let m_len = u16::try_from(me_end.saturating_sub(me_pos)).unwrap_or(u16::MAX);
-    let r_anc =
+    let r_anchor =
         u16::try_from(aln.spans[idx + 1].end - aln.spans[idx + 1].start).unwrap_or(u16::MAX);
     aln.spans
         .insert(idx + 1, AlignedSpan::new(me_pos, me_end, m_len));
@@ -639,7 +639,7 @@ pub(crate) fn insert_microexon_into_aln(
     ) = (me_pos, m_len);
     aln.junctions.insert(
         idx + 1,
-        CandidateJunction::new(me_end, old_acc, m_len, r_anc, st),
+        CandidateJunction::new(me_end, old_acc, m_len, r_anchor, st),
     );
 }
 
