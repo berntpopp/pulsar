@@ -285,46 +285,43 @@ pub(crate) fn dedup_mate_ase_spans(
     let (Some(m1), Some(m2)) = mates else {
         return (s_cnt, 0);
     };
-    if m1.chrom_id != m2.chrom_id
-        || m2.start_pos() >= m1.end_pos()
-        || m2.end_pos() <= m1.start_pos()
-    {
+    let (m1_s, m1_e) = (m1.start_pos(), m1.end_pos());
+    if m1.chrom_id != m2.chrom_id || m2.start_pos() >= m1_e || m2.end_pos() <= m1_s {
         return (s_cnt, 0);
     }
-    let mut ov_snps = 0u16;
-    if m1.alt_matches > 0
-        && m2.alt_matches > 0
-        && let Some(chr) = index.chroms.get(usize::from(chrom_id))
-        && !chr.alt_seq.is_empty()
-    {
-        for s1 in m1.spans_slice() {
-            for s2 in m2.spans_slice() {
-                let (lo, hi) = (
-                    s1.start.max(s2.start) as usize,
-                    (s1.end.min(s2.end) as usize).min(chr.alt_seq.len()),
-                );
-                for p in lo..hi {
-                    ov_snps += u16::from(chr.ref_seq[p] != chr.alt_seq[p]);
-                }
+    let m1_len = m1.spans_slice().len();
+    let mut w = m1_len;
+    for &sp in m2.spans_slice() {
+        for (lo, hi) in [(sp.start, sp.end.min(m1_s)), (sp.start.max(m1_e), sp.end)] {
+            if lo < hi && w < ase_spans.len() {
+                let len = u16::try_from(hi - lo).unwrap_or(u16::MAX);
+                (ase_spans[w], w) = (AlignedSpan::new(lo, hi, len), w + 1);
             }
         }
     }
-    ase_spans[..s_cnt].sort_unstable_by_key(|s| (s.start, s.end));
-    let mut w = 0usize;
-    for i in 0..s_cnt {
-        let cur = ase_spans[i];
-        if w > 0 && cur.start <= ase_spans[w - 1].end {
-            ase_spans[w - 1].end = ase_spans[w - 1].end.max(cur.end);
-        } else {
-            (ase_spans[w], w) = (cur, w + 1);
-        }
+    let (a1, a2) = (u16::from(m1.alt_matches), u16::from(m2.alt_matches));
+    let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
+        return (w, 0);
+    };
+    if a1 == 0 || a2 == 0 || chr.alt_seq.is_empty() {
+        return (w, 0);
     }
-    (
-        w,
-        ov_snps
-            .min(u16::from(m1.alt_matches))
-            .min(u16::from(m2.alt_matches)),
-    )
+    let snps_in = |list: &[AlignedSpan]| -> u16 {
+        let mut n = 0u16;
+        for s in list {
+            for p in (s.start as usize)..(s.end as usize).min(chr.alt_seq.len()) {
+                n += u16::from(chr.ref_seq[p] != chr.alt_seq[p]);
+            }
+        }
+        n
+    };
+    let (s1, s2) = (snps_in(m1.spans_slice()), snps_in(m2.spans_slice()));
+    let s2_rem = snps_in(&ase_spans[m1_len..w]);
+    let ov = s2.saturating_sub(s2_rem);
+    let min_ov_alt = a2
+        .saturating_sub(s2_rem)
+        .max(a1.saturating_sub(s1.saturating_sub(ov)));
+    (w, min_ov_alt.min(ov).min(a1).min(a2))
 }
 
 pub(crate) fn rescue_denovo_split_read(

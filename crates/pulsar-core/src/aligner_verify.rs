@@ -558,7 +558,10 @@ pub(crate) fn compute_genomic_diff_words(
     let ref_has_n = usize::try_from(diag)
         .ok()
         .and_then(|g0| chr.ref_seq.get(g0..g0 + m))
-        .is_none_or(|s| s.contains(&b'N') || s.contains(&b'n'));
+        .is_none_or(|s| {
+            s.iter()
+                .any(|&b| !matches!(b | 0x20, b'a' | b'c' | b'g' | b't'))
+        });
     for w in 0..3 {
         let base_i = w * 64;
         let valid = m.saturating_sub(base_i).min(64);
