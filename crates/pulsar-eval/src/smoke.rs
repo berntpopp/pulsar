@@ -277,7 +277,7 @@ pub fn run_h1_ccd_skew_binning(scale: SmokeScale) -> H1BinningReport {
         num_threads: 0,
     };
     let u_keys = gen_uniform_keys(num_keys, 0x5055_4C53_4152_0001);
-    let z_keys = gen_zipf_keys(num_keys, cfg.num_buckets_log2, 0x5055_4C53_4152_0001);
+    let z_keys = gen_zipf_keys(num_keys, cfg.num_buckets_log2, 0x5055_4C53_4152_0001 ^ 1);
 
     let t0 = Instant::now();
     let _ = two_stage_radix_bin(&u_keys, cfg);
