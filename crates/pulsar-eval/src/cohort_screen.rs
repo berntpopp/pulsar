@@ -475,50 +475,56 @@ fn extract_csr_confounder_basis(
     basis
 }
 
+struct JunctionSvdStats(f64, f64, Vec<f64>, [(f64, f64, f64); 4]);
+
 type SvdLooModel = (f64, f64, f64, [(f64, f64); 4]);
 
-#[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
-fn svd_loo_model(
-    obs: &[(usize, Fraser2JaccardRow, u32)],
-    target_pos: usize,
-    basis: &[Vec<f64>],
-) -> SvdLooModel {
-    let bg: Vec<(usize, f64)> = obs
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != target_pos)
-        .map(|(_, &(s, r, _))| (s, logit_clamped(r.jaccard)))
-        .collect();
-    let mut sorted: Vec<f64> = bg.iter().map(|&(_, x)| x).collect();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() >> 1;
-    let med = if sorted.len().is_multiple_of(2) {
-        f64::midpoint(sorted[mid - 1], sorted[mid])
-    } else {
-        sorted[mid]
-    };
-    let bg_n = sorted.len() as f64;
-    let y_win: Vec<(usize, f64)> = bg
-        .into_iter()
-        .map(|(s, x)| (s, (x - med).clamp(-2.5, 2.5)))
-        .collect();
-    let y_mean = y_win.iter().map(|&(_, y)| y).sum::<f64>() / bg_n;
-    let base_int = med + y_mean;
-    let (mut pred_t, mut slopes) = (base_int, [(0.0_f64, 0.0_f64); 4]);
-    let s_target = obs[target_pos].0;
-    for (comp, slot) in basis.iter().zip(&mut slopes) {
-        let v_mean = y_win.iter().map(|&(s, _)| comp[s]).sum::<f64>() / bg_n;
-        let (mut num, mut den) = (0.0_f64, 0.05_f64);
-        for &(s, y) in &y_win {
-            let dv = comp[s] - v_mean;
-            (num, den) = (num + dv * (y - y_mean), den + dv * dv);
+impl JunctionSvdStats {
+    fn build(obs: &[(usize, Fraser2JaccardRow, u32)], basis: &[Vec<f64>]) -> Self {
+        let logits: Vec<f64> = obs
+            .iter()
+            .map(|&(_, r, _)| logit_clamped(r.jaccard))
+            .collect();
+        let mut sorted = logits.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() >> 1;
+        let med = if sorted.len().is_multiple_of(2) {
+            f64::midpoint(sorted[mid - 1], sorted[mid])
+        } else {
+            sorted[mid]
+        };
+        let y_win: Vec<f64> = logits.iter().map(|&x| (x - med).clamp(-2.5, 2.5)).collect();
+        let sum_y: f64 = y_win.iter().sum();
+        let mut comp_stats = [(0.0_f64, 0.0_f64, 0.0_f64); 4];
+        for (comp, slot) in basis.iter().zip(&mut comp_stats) {
+            let (mut sv, mut svv, mut svy) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (&(s, _, _), &y) in obs.iter().zip(&y_win) {
+                let v = comp[s];
+                (sv, svv, svy) = (sv + v, svv + v * v, svy + v * y);
+            }
+            *slot = (sv, svv, svy);
         }
-        let slope = num / den;
-        *slot = (slope, v_mean);
-        pred_t += slope * (comp[s_target] - v_mean);
+        Self(med, sum_y, y_win, comp_stats)
     }
-    let mu_loo = logistic(pred_t).clamp(1e-5, 1.0 - 1e-5);
-    (mu_loo, pred_t, base_int, slopes)
+
+    #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
+    fn eval_loo(&self, s_target: usize, target_pos: usize, basis: &[Vec<f64>]) -> SvdLooModel {
+        let (bg_n, y_p) = ((self.2.len() - 1) as f64, self.2[target_pos]);
+        let y_mean = (self.1 - y_p) / bg_n;
+        let base_int = self.0 + y_mean;
+        let (mut pred_t, mut slopes) = (base_int, [(0.0_f64, 0.0_f64); 4]);
+        for ((comp, &(sv, svv, svy)), slot) in basis.iter().zip(&self.3).zip(&mut slopes) {
+            let vp = comp[s_target];
+            let v_mean = (sv - vp) / bg_n;
+            let num = (svy - vp * y_p) - bg_n * v_mean * y_mean;
+            let den = (0.05 + (svv - vp * vp) - bg_n * v_mean * v_mean).max(0.05);
+            let slope = num / den;
+            *slot = (slope, v_mean);
+            pred_t += slope * (vp - v_mean);
+        }
+        let mu_loo = logistic(pred_t).clamp(1e-5, 1.0 - 1e-5);
+        (mu_loo, pred_t, base_int, slopes)
+    }
 }
 
 fn svd_adjusted_rho(
@@ -609,12 +615,13 @@ fn eval_key_chunk(
             continue;
         }
         let n_loo = (obs.len() - 1) as f64;
+        let svd_stats =
+            (!basis.is_empty() && obs.len() >= 4).then(|| JunctionSvdStats::build(&obs, basis));
         let mut cached_base_rho: Option<f64> = None;
         for (pos, &(sample_idx, row, total_denom)) in obs.iter().enumerate() {
             tested_cnt += 1;
-            let use_svd = !basis.is_empty() && obs.len() >= 4;
-            let (mu_loo, pred_t, base_int, slopes) = if use_svd {
-                svd_loo_model(&obs, pos, basis)
+            let (mu_loo, pred_t, base_int, slopes) = if let Some(st) = &svd_stats {
+                st.eval_loo(sample_idx, pos, basis)
             } else {
                 let mu = ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5);
                 (mu, 0.0, 0.0, [(0.0, 0.0); 4])
@@ -623,17 +630,19 @@ fn eval_key_chunk(
             if delta.abs() < cfg.min_delta_jaccard {
                 continue;
             }
-            let rho = if use_svd {
-                svd_adjusted_rho(
-                    &obs,
-                    (pred_t, base_int),
-                    &slopes[..basis.len()],
-                    basis,
-                    prior_rho,
-                )
-            } else {
-                *cached_base_rho.get_or_insert_with(|| estimate_mle_rho(&obs, j_sum, prior_rho))
-            };
+            let rho = *cached_base_rho.get_or_insert_with(|| {
+                if svd_stats.is_some() {
+                    svd_adjusted_rho(
+                        &obs,
+                        (pred_t, base_int),
+                        &slopes[..basis.len()],
+                        basis,
+                        prior_rho,
+                    )
+                } else {
+                    estimate_mle_rho(&obs, j_sum, prior_rho)
+                }
+            });
             let d_f = f64::from(total_denom);
             let var_bb = mu_loo * (1.0 - mu_loo) * (1.0 + (d_f - 1.0) * rho) / d_f;
             let z_score = delta / var_bb.sqrt().max(1e-9);

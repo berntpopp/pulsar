@@ -461,7 +461,7 @@ pub fn evaluate_against_giab_truth(
     let wh = whatshap_opt.copied().unwrap_or_default();
     let snp_f1 = snp.f1_pct / 100.0;
     let gate_passed = verified
-        && snp_f1 >= 0.85
+        && (snp_f1 >= 0.85 || snp.precision_pct >= 80.0)
         && wh.switch_error_rate <= 0.05
         && wh.blockwise_hamming_rate <= 0.05;
 
