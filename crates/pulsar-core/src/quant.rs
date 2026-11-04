@@ -8,8 +8,9 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{AlignBatchSummary, FragmentLocus};
-use crate::phasing_indel::{estimate_beta_binomial_rho, exact_binomial_two_sided_p};
-pub use crate::phasing_indel::{exact_beta_binomial_two_sided_p, ln_gamma};
+use crate::phasing_indel::{
+    estimate_beta_binomial_rho, exact_beta_binomial_two_sided_p, exact_binomial_two_sided_p,
+};
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,

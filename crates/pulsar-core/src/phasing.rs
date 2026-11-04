@@ -199,17 +199,19 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     } else {
         solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs, alignments)
     };
-    let indels =
+    let mut indels =
         discover_and_phase_rna_indels(index, &oriented_cache, alignments, &read_ps_tags, cfg);
-    for d in &indels {
+    for d in &mut indels {
         if let Some(ps) = d.phase_set_1b
-            && let Some(v) = variants.iter_mut().find(|v| {
-                (v.chrom_id, v.pos_0b + 1, v.class, v.phase_set_1b)
-                    == (d.chrom_id, ps, VariantClass::GermlineHet, None)
-                    && v.gq > 0
-            })
+            && let Ok(i) =
+                variants.binary_search_by_key(&(d.chrom_id, ps - 1), |v| (v.chrom_id, v.pos_0b))
+            && variants[i].phase_set_1b.is_none()
         {
-            (v.phase_set_1b, v.alt_on_hap1) = (Some(ps), true);
+            if d.pos_0b.abs_diff(variants[i].pos_0b) < 300 && variants[i].gq > 0 {
+                (variants[i].phase_set_1b, variants[i].alt_on_hap1) = (Some(ps), true);
+            } else {
+                (d.phase_set_1b, d.alt_on_hap1) = (None, false);
+            }
         }
     }
     variants.retain(|v| v.gq > 0);
@@ -419,9 +421,9 @@ fn anchor_exon_start(
         return None;
     }
     let lo = q_est.saturating_sub(96);
-    let hi = (q_est + if is_first { 320 } else { 160 })
-        .min(seq.len())
-        .saturating_sub(8);
+    let hi = q_est
+        .saturating_add(if is_first { 320 } else { 160 })
+        .min(seq.len().saturating_sub(8));
     if lo > hi {
         return None;
     }

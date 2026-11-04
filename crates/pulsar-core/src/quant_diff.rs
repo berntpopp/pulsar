@@ -197,6 +197,7 @@ pub struct DifferentialGeneCall {
     pub t_stat: f64,
     pub p_value: f64,
     pub padj_fdr: f64,
+    /// Across multi-sample cohorts (where H1/H2 labels are sample-local), reports `0.5 + depth-weighted mean |af - 0.5|`.
     pub case_ase_alt_fraction: f64,
     pub case_ase_padj_fdr: f64,
     pub nmd_coupled_ase: bool,
