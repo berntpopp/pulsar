@@ -334,15 +334,17 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
     let mut rec = format!(
         "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t{seq_f}\t{qual_f}\tNM:i:{ed}"
     );
-    if spec.spans.len() > 1 && spec.strand == SpliceStrand::Forward {
-        rec.push_str("\tXS:A:+");
-    } else if spec.spans.len() > 1 && spec.strand == SpliceStrand::Reverse {
-        rec.push_str("\tXS:A:-");
+    if spec.spans.len() > 1 {
+        match spec.strand {
+            SpliceStrand::Forward => rec.push_str("\tXS:A:+"),
+            SpliceStrand::Reverse => rec.push_str("\tXS:A:-"),
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
+        }
     }
-    if spec.haplotype == HaplotypeTag::AltH1 {
-        rec.push_str("\tHP:i:1");
-    } else if spec.haplotype == HaplotypeTag::RefH2 {
-        rec.push_str("\tHP:i:2");
+    match spec.haplotype {
+        HaplotypeTag::AltH1 => rec.push_str("\tHP:i:1"),
+        HaplotypeTag::RefH2 => rec.push_str("\tHP:i:2"),
+        HaplotypeTag::Unknown => {}
     }
     rec
 }
@@ -524,10 +526,10 @@ pub(crate) fn push_span_indels(
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>) {
     let _ = write!(out, "\tHI:i:1\tAS:i:{}", m.as_score());
     if let Some(jn) = m.junctions_slice().first() {
-        if jn.strand == SpliceStrand::Forward {
-            out.push_str("\tXS:A:+");
-        } else if jn.strand == SpliceStrand::Reverse {
-            out.push_str("\tXS:A:-");
+        match jn.strand {
+            SpliceStrand::Forward => out.push_str("\tXS:A:+"),
+            SpliceStrand::Reverse => out.push_str("\tXS:A:-"),
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
         }
     }
     if m.alt_matches > 0 {

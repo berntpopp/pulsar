@@ -619,7 +619,7 @@ mod tests {
 
         assert!(vcf_p.exists() && asj_p.exists() && sam_p.exists());
         let sam_txt = fs::read_to_string(&sam_p)?;
-        assert_eq!(sam_txt.matches("@PG\tID:pulsar").count(), 1);
+        assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
         assert!(sam_txt.contains("DS:config_sha256="));
         assert!(sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
         assert!(sam_txt.contains("\tRG:Z:rgL1"));

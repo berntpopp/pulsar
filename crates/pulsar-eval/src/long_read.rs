@@ -578,13 +578,10 @@ pub fn run_custom_long_benchmark_with_outputs(
         }
     }
     let total_bases: usize = all_seqs.iter().map(Vec::len).sum();
-    let need_phasing = out_phased_vcf.is_some() || out_asj.is_some() || all_seqs.len() <= 5_000;
+    let need_phasing = out_phased_vcf.is_some() || out_asj.is_some();
     let t_aln = Instant::now();
     let (summary, ph_rep) = if need_phasing {
-        let mut pcfg = PhasingParams::default().to_phasing_config();
-        if all_seqs.len() <= 200 {
-            (pcfg.min_depth, pcfg.min_alt_count) = (2, 1);
-        }
+        let pcfg = PhasingParams::default().to_phasing_config();
         align_long_batch_with_phasing(&index, &all_seqs, &AlignConfig::default(), &pcfg)
     } else {
         (
