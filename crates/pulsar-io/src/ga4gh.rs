@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use pulsar_core::aligner::{IndexSnp, MateAlignment};
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, HaplotypeTag, SpliceStrand};
+use pulsar_core::splicing::{Fraser2CohortOutlier, SpliceStrand};
 use serde::{Deserialize, Serialize};
 
 use crate::fasta::FastaContig;
@@ -208,7 +208,11 @@ pub fn normalize_vcf_allele(
     }
     let (mut r, mut a) = (ref_allele.to_vec(), alt_allele.to_vec());
     loop {
-        if !r.is_empty() && !a.is_empty() && r.last() == a.last() {
+        if r.last() == a.last()
+            && !r.is_empty()
+            && !a.is_empty()
+            && (pos_0b > 0 || (r.len() > 1 && a.len() > 1))
+        {
             r.pop();
             a.pop();
         } else if !((r.is_empty() || a.is_empty()) && pos_0b > 0) {
@@ -276,77 +280,6 @@ pub fn format_sam_header_with_rg_and_cl(
 #[must_use]
 pub fn format_sam_header(contigs: &[FastaContig], program_version: &str) -> String {
     format_sam_header_with_rg_and_cl(contigs, program_version, None, None)
-}
-
-/// Specification for formatting a `SAM` v1.6 alignment record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SamRecordSpec<'a> {
-    pub qname: &'a str,
-    pub flag: u16,
-    pub rname: &'a str,
-    pub mapq: u8,
-    pub seq: &'a [u8],
-    pub qual: &'a [u8],
-    pub edit_distance: u8,
-    pub spans: &'a [AlignedSpan],
-    pub strand: SpliceStrand,
-    pub haplotype: HaplotypeTag,
-}
-
-fn build_cigar(spans: &[AlignedSpan]) -> String {
-    let mut cigar = String::new();
-    for (i, span) in spans.iter().enumerate() {
-        if i > 0 {
-            let gap = span.start.saturating_sub(spans[i - 1].end);
-            if gap > 0 {
-                let op = if gap > 2 { 'N' } else { 'D' };
-                let _ = write!(cigar, "{gap}{op}");
-            }
-        }
-        let _ = write!(cigar, "{}M", span.end.saturating_sub(span.start));
-    }
-    cigar
-}
-
-/// Format a single `GA4GH` `SAM` v1.6 alignment line (without trailing newline).
-#[must_use]
-pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
-    let rname = if spec.rname.is_empty() {
-        "*"
-    } else {
-        spec.rname
-    };
-    let seq_f = std::str::from_utf8(spec.seq)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("*");
-    let qual_f = std::str::from_utf8(spec.qual)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("*");
-    if spec.spans.is_empty() || (spec.flag & 0x0004) != 0 {
-        let (qname, flag) = (spec.qname, spec.flag | 0x0004);
-        return format!("{qname}\t{flag}\t{rname}\t0\t0\t*\t*\t0\t0\t{seq_f}\t{qual_f}");
-    }
-    let pos = spec.spans.first().map_or(0, |s| s.start + 1);
-    let cigar = build_cigar(spec.spans);
-    let (qname, flag, mapq, ed) = (spec.qname, spec.flag, spec.mapq, spec.edit_distance);
-    let mut rec = format!(
-        "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t{seq_f}\t{qual_f}\tNM:i:{ed}"
-    );
-    if spec.spans.len() > 1 {
-        match spec.strand {
-            SpliceStrand::Forward => rec.push_str("\tXS:A:+"),
-            SpliceStrand::Reverse => rec.push_str("\tXS:A:-"),
-            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
-        }
-    }
-    match spec.haplotype {
-        HaplotypeTag::AltH1 => rec.push_str("\tHP:i:1"),
-        HaplotypeTag::RefH2 => rec.push_str("\tHP:i:2"),
-        HaplotypeTag::Unknown => {}
-    }
-    rec
 }
 
 /// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines for a paired-end [`FastqPair`] to `out`.
@@ -532,8 +465,10 @@ fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
         }
     }
-    if m.alt_matches > 0 {
+    if (m.alt_matches & 0x7F) > 0 {
         out.push_str("\tHP:i:1");
+    } else if m.alt_matches == 0x80 {
+        out.push_str("\tHP:i:2");
     }
     if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
         let _ = write!(out, "\tRG:Z:{id}");

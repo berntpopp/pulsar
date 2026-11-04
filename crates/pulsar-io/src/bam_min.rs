@@ -380,20 +380,19 @@ pub fn write_paired_bam_file_with_rg_and_cl(
         let mut records: Vec<(usize, bool)> =
             (0..n_pairs).flat_map(|i| [(i, false), (i, true)]).collect();
         records.sort_unstable_by_key(|&(i, is_r2)| {
-            let m = if is_r2 {
-                mates[i].1.or(mates[i].0)
-            } else {
-                mates[i].0.or(mates[i].1)
-            };
-            let locus = m.map_or((u8::MAX, u32::MAX), |a| (a.chrom_id, a.start_pos()));
+            let (a, b) = mates[i];
+            let m = if is_r2 { b.or(a) } else { a.or(b) };
+            let locus = m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos()));
             (locus, i, is_r2)
         });
-        let chunks: io::Result<Vec<Vec<u8>>> = records
-            .par_chunks(4_096)
-            .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id.as_deref()))
-            .collect();
-        for compressed in chunks? {
-            wtr.write_all(&compressed)?;
+        for sup in records.chunks(4_096 * 32) {
+            let blocks: Vec<_> = sup
+                .par_chunks(4_096)
+                .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id.as_deref()))
+                .collect::<io::Result<_>>()?;
+            for b in blocks {
+                wtr.write_all(&b)?;
+            }
         }
         wtr.write_all(&BGZF_EOF)?;
         wtr.flush()
@@ -679,7 +678,8 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment, rg_id: Option<&str>
         }
     }
     if m.alt_matches > 0 {
-        aux.extend_from_slice(&[b'H', b'P', b'C', 1]);
+        let hp = if (m.alt_matches & 0x7F) > 0 { 1 } else { 2 };
+        aux.extend_from_slice(&[b'H', b'P', b'C', hp]);
     }
     if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
         aux.extend_from_slice(b"RGZ");

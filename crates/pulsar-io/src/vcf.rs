@@ -10,25 +10,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
 
-/// Single normalized VCF indel or multi-nucleotide variant (`0`-based coordinate).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VcfVariant {
-    pub chrom: String,
-    pub pos_0b: u32,
-    pub ref_allele: Vec<u8>,
-    pub alt_allele: Vec<u8>,
-}
-
-/// Partitioned variant set ready for `RefAltCacheBlock` SNP bitplanes and normalized indels.
+/// Partitioned variant set ready for `RefAltCacheBlock` SNP bitplanes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct VcfVariantSet {
     /// Per-chromosome `(pos_0b, ref_base, alt_base)` SNP list.
     pub snps_by_chrom: FxHashMap<String, Vec<(u32, u8, u8)>>,
-    /// Per-chromosome indels (`|REF| != |ALT|`).
-    pub indels_by_chrom: FxHashMap<String, Vec<VcfVariant>>,
 }
 
-/// Load SNPs and indels from a plain or `.vcf.gz` file.
+/// Load SNPs from a plain or `.vcf.gz` file.
+///
+/// For multi-sample VCFs, only the first sample column's `GT` field is inspected so that
+/// single-sample haplotype phasing (`alt_on_h2` lowercase encoding) remains consistent.
+/// On site-only rows (no sample column), all valid `ALT` alleles are inserted.
 ///
 /// # Errors
 /// Returns [`IoError`] on file I/O failure.
@@ -79,38 +72,31 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     if pos_1b == 0 || ref_s.is_empty() {
         return;
     }
-    let Some((a_bytes, alt_on_h2)) = select_vcf_alt(alt_s, sample_col) else {
-        return;
-    };
-    insert_vcf_alleles(
-        set,
-        chrom,
-        pos_1b - 1,
-        (ref_s.as_bytes(), a_bytes, alt_on_h2),
-    );
+    let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
+    if let Some(sample) = sample_col.filter(|s| !s.is_empty()) {
+        let gt = sample.split(':').next().unwrap_or("").trim();
+        let alt_on_h2 = gt.split_once('|').is_some_and(|(h1, h2)| {
+            h1.parse::<usize>().unwrap_or(0) == 0 && h2.parse::<usize>().unwrap_or(0) > 0
+        });
+        for idx in gt
+            .split(['/', '|'])
+            .filter_map(|t| t.parse::<usize>().ok())
+            .filter(|&idx| idx > 0)
+        {
+            if let Some(alt) = alt_s.split(',').nth(idx - 1).filter(|a| is_valid_alt(a)) {
+                insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), alt_on_h2));
+            }
+        }
+    } else {
+        for alt in alt_s.split(',').filter(|a| is_valid_alt(a)) {
+            insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), false));
+        }
+    }
 }
 
 fn is_valid_alt(a: &str) -> bool {
     let b = a.as_bytes();
     !b.is_empty() && b != b"*" && b[0] != b'<'
-}
-
-fn select_vcf_alt<'a>(alt_s: &'a str, sample_col: Option<&str>) -> Option<(&'a [u8], bool)> {
-    let Some(sample) = sample_col.filter(|s| !s.is_empty()) else {
-        let chosen = alt_s.split(',').find(|a| is_valid_alt(a))?;
-        return Some((chosen.as_bytes(), false));
-    };
-    let gt = sample.split(':').next().unwrap_or("").trim();
-    let alt_on_h2 = gt.split_once('|').is_some_and(|(h1, h2)| {
-        h1.parse::<usize>().unwrap_or(0) == 0 && h2.parse::<usize>().unwrap_or(0) > 0
-    });
-    let chosen = gt
-        .split(['/', '|'])
-        .filter_map(|t| t.parse::<usize>().ok())
-        .filter(|&idx| idx > 0)
-        .filter_map(|idx| alt_s.split(',').nth(idx - 1))
-        .find(|a| is_valid_alt(a))?;
-    Some((chosen.as_bytes(), alt_on_h2))
 }
 
 fn insert_vcf_alleles(
@@ -120,37 +106,28 @@ fn insert_vcf_alleles(
     alleles: (&[u8], &[u8], bool),
 ) {
     let (r_bytes, a_bytes, alt_on_h2) = alleles;
-    if r_bytes.len() == a_bytes.len() {
-        for (idx, (&r_raw, &a_raw)) in r_bytes.iter().zip(a_bytes.iter()).enumerate() {
-            let r_b = r_raw.to_ascii_uppercase();
-            let a_up = a_raw.to_ascii_uppercase();
-            if r_b == a_up {
-                continue;
-            }
-            let alt_b = if alt_on_h2 {
-                a_raw.to_ascii_lowercase()
-            } else {
-                a_up
-            };
-            #[expect(clippy::cast_possible_truncation, reason = "MNP length << 4Gbp")]
-            let snp = (pos_0b.saturating_add(idx as u32), r_b, alt_b);
-            if let Some(vec) = set.snps_by_chrom.get_mut(chrom) {
-                vec.push(snp);
-            } else {
-                set.snps_by_chrom.insert(chrom.to_owned(), vec![snp]);
-            }
+    if r_bytes.len() != a_bytes.len() {
+        return;
+    }
+    for (idx, (&r_raw, &a_raw)) in r_bytes.iter().zip(a_bytes.iter()).enumerate() {
+        let r_b = r_raw.to_ascii_uppercase();
+        let a_up = a_raw.to_ascii_uppercase();
+        if r_b == a_up {
+            continue;
         }
-    } else {
-        let var = VcfVariant {
-            chrom: chrom.to_owned(),
-            pos_0b,
-            ref_allele: r_bytes.iter().map(u8::to_ascii_uppercase).collect(),
-            alt_allele: a_bytes.iter().map(u8::to_ascii_uppercase).collect(),
-        };
-        if let Some(vec) = set.indels_by_chrom.get_mut(chrom) {
-            vec.push(var);
+        let alt_b = if alt_on_h2 {
+            a_raw.to_ascii_lowercase()
         } else {
-            set.indels_by_chrom.insert(chrom.to_owned(), vec![var]);
+            a_up
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "MNP length << 4Gbp")]
+        let snp = (pos_0b.saturating_add(idx as u32), r_b, alt_b);
+        if let Some(vec) = set.snps_by_chrom.get_mut(chrom) {
+            if !vec.iter().rev().take(8).any(|&s| s == snp) {
+                vec.push(snp);
+            }
+        } else {
+            set.snps_by_chrom.insert(chrom.to_owned(), vec![snp]);
         }
     }
 }
