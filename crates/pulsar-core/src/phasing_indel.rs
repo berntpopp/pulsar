@@ -141,7 +141,7 @@ fn genotype_indel_candidate(
         af,
         gq,
         strand,
-        phase_set_1b: ps_opt.filter(|_| h1_alt != h2_alt),
+        phase_set_1b: ps_opt,
         alt_on_hap1: h1_alt > h2_alt,
     })
 }

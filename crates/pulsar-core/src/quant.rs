@@ -565,9 +565,9 @@ pub(crate) fn eval_sample_rows_at_key(
         .filter(|r| (r.key.chrom_id(), r.key.donor_pos()) == (cid, d))
         .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
     let c_lo = rows.partition_point(|r| r.key.chrom_id() < cid);
-    let c_hi = rows.partition_point(|r| r.key.chrom_id() <= cid);
-    let (a_sum, u_a) = rows[c_lo..c_hi]
+    let (a_sum, u_a) = rows[c_lo..]
         .iter()
+        .take_while(|r| r.key.chrom_id() == cid)
         .find(|r| r.key.acceptor_pos() == a)
         .map_or((0, 0), |r| (r.acceptor_split_sum, r.unsplit_acceptor));
     let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
