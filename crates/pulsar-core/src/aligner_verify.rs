@@ -145,10 +145,10 @@ impl MateAlignment {
             .saturating_sub(self.edit_distance.saturating_mul(2))
     }
 
-    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
+    /// Check inward `FR` proper-pair orientation (allowing `<= 4`-bp 5' dovetails) and span (`<= max_intron_len + 4_000`).
     #[inline]
     #[must_use]
-    pub const fn is_proper_pair(&self, other: &Self) -> bool {
+    pub const fn is_proper_pair_with_max(&self, other: &Self, max_intron_len: usize) -> bool {
         if self.chrom_id != other.chrom_id || self.is_rc == other.is_rc {
             return false;
         }
@@ -157,9 +157,23 @@ impl MateAlignment {
         } else {
             (self, other)
         };
-        fwd.start_pos() <= rev.end_pos()
-            && rev.start_pos() >= fwd.start_pos()
-            && rev.end_pos().saturating_sub(fwd.start_pos()) <= 504_000
+        let max_span = max_intron_len.saturating_add(4_000);
+        let (fs, fe, rs, re) = (
+            fwd.start_pos(),
+            fwd.end_pos(),
+            rev.start_pos(),
+            rev.end_pos(),
+        );
+        let min_s = if fs < rs { fs } else { rs };
+        let max_e = if re > fe { re } else { fe };
+        fs <= rs.saturating_add(4) && fs <= re && (max_e.saturating_sub(min_s) as usize) <= max_span
+    }
+
+    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
+    #[inline]
+    #[must_use]
+    pub const fn is_proper_pair(&self, other: &Self) -> bool {
+        self.is_proper_pair_with_max(other, 500_000)
     }
 
     /// Active exonic spans (`0..span_cnt`).
@@ -553,10 +567,14 @@ pub(crate) fn compute_genomic_diff_words(
         {
             let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu);
             let mut r_ok = valid_mask;
-            for (b, &ch) in chr.ref_seq[gu..gu + valid].iter().enumerate() {
-                if !is_acgt(ch) {
+            let mut cand_n = !(rl | rh) & valid_mask;
+            let slice = &chr.ref_seq[gu..gu + valid];
+            while cand_n != 0 {
+                let b = cand_n.trailing_zeros() as usize;
+                if (slice[b] | 0x20) != b'a' {
                     r_ok &= !(1u64 << b);
                 }
+                cand_n &= cand_n - 1;
             }
             let valid_both = (!read.n_mask[w]) & r_ok & valid_mask;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);

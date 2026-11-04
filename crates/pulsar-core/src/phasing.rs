@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
-use crate::aligner_long_cigar::orient_seq;
+use crate::aligner_long_cigar::{find_9mer_in_window, orient_seq};
 use crate::phasing_indel::{
     DiscoveredRnaIndel, discover_and_phase_rna_indels, infer_gtf_site_strand, infer_read_tx_strand,
 };
@@ -379,22 +379,14 @@ fn reanchor_ahead(
     g: usize,
     g_end: usize,
 ) -> Option<(usize, usize)> {
-    for g_step in (12..=96usize).step_by(12) {
-        let ng = g + g_step;
-        if ng + 9 > g_end {
-            break;
-        }
-        let target = &chr.ref_seq[ng..ng + 9];
-        let q_center = q + g_step;
-        let lo = q_center.saturating_sub(24);
-        let hi = (q_center + 24).min(seq.len().saturating_sub(9));
-        for nq in lo..=hi {
-            if seq[nq..nq + 9].eq_ignore_ascii_case(target) {
-                return Some((nq, ng));
-            }
-        }
-    }
-    None
+    (12..=96usize)
+        .step_by(12)
+        .take_while(|&s| g + s + 9 <= g_end)
+        .find_map(|s| {
+            let qc = q + s;
+            find_9mer_in_window(&chr.ref_seq, seq, g + s, (qc.saturating_sub(24), qc + 24))
+                .map(|nq| (nq, g + s))
+        })
 }
 
 fn anchor_exon_start(

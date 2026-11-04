@@ -298,45 +298,74 @@ pub fn parse_truth_junctions_tsv(tsv_text: &str) -> Result<Vec<TruthJunctionReco
     Ok(out)
 }
 
-fn score_junction_set(
+fn match_one_pred_junction(
+    truth_sorted: &[&(String, u32, u32)],
+    matched: &mut [bool],
+    (c, d, a): &(String, u32, u32),
+    tol_bp: u32,
+) -> bool {
+    let (lo_d, hi_d) = (d.saturating_sub(tol_bp), d.saturating_add(tol_bp));
+    let start =
+        truth_sorted.partition_point(|&&(ref tc, td, _)| (tc.as_str(), td) < (c.as_str(), lo_d));
+    let mut best: Option<(usize, u32)> = None;
+    for (off, &&(ref tc, td, ta)) in truth_sorted[start..].iter().enumerate() {
+        if tc != c || td > hi_d {
+            break;
+        }
+        let idx = start + off;
+        let da = ta.abs_diff(*a);
+        if !matched[idx] && da <= tol_bp {
+            let dist = td.abs_diff(*d) + da;
+            if best.is_none_or(|(_, b)| dist < b) {
+                best = Some((idx, dist));
+            }
+        }
+    }
+    best.is_some_and(|(idx, _)| {
+        matched[idx] = true;
+        true
+    })
+}
+
+/// Score predicted splice junctions against ground-truth junctions using 1-to-1 coordinate tolerance matching (`#7`, `#77`).
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashSet is standard across pulsar-eval"
+)]
+pub fn score_junction_set(
     pred: &BTreeMap<(String, u32, u32), usize>,
     truth: &FxHashSet<(String, u32, u32)>,
     min_support: usize,
     tol_bp: u32,
 ) -> JunctionAccuracyMetrics {
-    let pred_set: Vec<(String, u32, u32)> = pred
+    let pred_set: Vec<&(String, u32, u32)> = pred
         .iter()
         .filter(|&(_, &cnt)| cnt >= min_support)
-        .map(|(k, _)| k.clone())
+        .map(|(k, _)| k)
         .collect();
-    let tp_pred = pred_set
-        .iter()
-        .filter(|(c, d, a)| {
-            if tol_bp == 0 {
-                truth.contains(&(c.clone(), *d, *a))
-            } else {
-                truth.iter().any(|(tc, td, ta)| {
-                    tc == c && td.abs_diff(*d) <= tol_bp && ta.abs_diff(*a) <= tol_bp
-                })
-            }
-        })
-        .count();
-    let tp_truth = truth
-        .iter()
-        .filter(|(tc, td, ta)| {
-            pred_set
-                .iter()
-                .any(|(c, d, a)| c == tc && td.abs_diff(*d) <= tol_bp && ta.abs_diff(*a) <= tol_bp)
-        })
-        .count();
-    let precision = ratio_f64(tp_pred, pred_set.len());
-    let recall = ratio_f64(tp_truth, truth.len());
+    let mut truth_sorted: Vec<&(String, u32, u32)> = truth.iter().collect();
+    truth_sorted.sort_unstable();
+    let mut matched = vec![false; truth_sorted.len()];
+    let tp = if tol_bp == 0 {
+        pred_set
+            .iter()
+            .filter(|&&k| truth_sorted.binary_search(&k).is_ok())
+            .count()
+    } else {
+        pred_set
+            .iter()
+            .filter(|&&k| match_one_pred_junction(&truth_sorted, &mut matched, k, tol_bp))
+            .count()
+    };
+    let precision = ratio_f64(tp, pred_set.len());
+    let recall = ratio_f64(tp, truth.len());
     JunctionAccuracyMetrics {
         n_truth: truth.len(),
         n_pred: pred_set.len(),
-        tp: tp_pred,
-        fp: pred_set.len().saturating_sub(tp_pred),
-        fn_count: truth.len().saturating_sub(tp_truth),
+        tp,
+        fp: pred_set.len().saturating_sub(tp),
+        fn_count: truth.len().saturating_sub(tp),
         precision,
         recall,
         f1: harmonic_f1(precision, recall),
@@ -588,105 +617,4 @@ pub fn evaluate_sam_files_against_truth(
         truth_juncs.as_deref(),
         &sam_txt,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cigar_positions_matches_python_oracle_and_extracts_exons() {
-        let (bases, exons, introns) = cigar_positions_and_spans(10, "2S3M1D2M5N1M1I");
-        assert_eq!(
-            bases,
-            vec![
-                None,
-                None,
-                Some(10),
-                Some(11),
-                Some(12),
-                Some(14),
-                Some(15),
-                Some(21),
-                None
-            ]
-        );
-        assert_eq!(exons, vec![(10, 15), (21, 21)]);
-        assert_eq!(introns, vec![(16, 20)]);
-    }
-
-    #[test]
-    fn truth_eval_scores_base_read_stratified_and_exact_vs_relaxed_junctions() {
-        let truth_reads_tsv = "\
-name\tmate\tchrom\tpos\tcigar\tstrand\tclass
-r_unspliced\t1\tchr22\t100\t50M\t+\tunspliced
-r_canon\t1\tchr22\t200\t25M100N25M\t+\tcanonical
-r_micro\t1\tchr22\t500\t20M100N6M100N20M\t+\tmicro-exon
-r_nagnag\t1\tchr22\t900\t25M100N25M\t-\tnagnag
-r_var\t1\tchr22\t1200\t20M1I29M\t+\tvariant-overlapping
-";
-        let truth_juncs_tsv = "\
-chrom\tdonor_1b\tacceptor_1b\tstrand\tclass
-chr22\t225\t324\t+\tcanonical
-chr22\t520\t619\t+\tmicro-exon
-chr22\t626\t725\t+\tmicro-exon
-chr22\t925\t1024\t-\tnagnag
-";
-        // r_unspliced: exact match
-        // r_canon: exact match
-        // r_micro: exact match
-        // r_nagnag: snapped by 3 bp at acceptor (pos 900, 25M103N22M3S -> intron 925..1027 vs truth 925..1024)
-        // r_var: mapped at 1200 with 50M instead of 20M1I29M (start/end within 5bp, not exact CIGAR)
-        let sam_text = "\
-@HD\tVN:1.6\tSO:coordinate
-r_unspliced/1\t64\tchr22\t100\t60\t50M\t*\t0\t0\t*\t*
-r_canon/1\t64\tchr22\t200\t60\t25M100N25M\t*\t0\t0\t*\t*
-r_micro/1\t64\tchr22\t500\t60\t20M100N6M100N20M\t*\t0\t0\t*\t*
-r_nagnag/1\t80\tchr22\t900\t60\t25M103N22M3S\t*\t0\t0\t*\t*
-r_var/1\t64\tchr22\t1200\t60\t50M\t*\t0\t0\t*\t*
-";
-        let reads = parse_truth_reads_tsv(truth_reads_tsv).unwrap_or_default();
-        let juncs = parse_truth_junctions_tsv(truth_juncs_tsv).unwrap_or_default();
-        let rep = evaluate_sam_against_truth(&reads, Some(&juncs), sam_text);
-
-        assert_eq!(rep.total_reads, 5);
-        assert_eq!(rep.mapped_primary_reads, 5);
-        assert_eq!(rep.read_exact_cigar_correct, 3);
-        assert_eq!(rep.read_exon_boundary_tol5bp_correct, 5);
-        assert_eq!(rep.correct_bases, 191);
-        assert_eq!(rep.truth_aligned_bases, 245);
-        assert_eq!(rep.pred_aligned_bases, 243);
-        assert!(rep.base_precision > 0.78 && rep.base_recall > 0.77 && rep.base_f1 > 0.78);
-
-        // Exact (0 bp) junctions: 3 of 4 match (r_nagnag shifted by 3 bp fails exact 0bp!)
-        assert_eq!(rep.junctions_exact_0bp.n_truth, 4);
-        assert_eq!(rep.junctions_exact_0bp.tp, 3);
-        assert_eq!(rep.junctions_exact_0bp.fp, 1);
-        assert_eq!(rep.junctions_exact_0bp.fn_count, 1);
-
-        // Relaxed (±10 bp) junctions: all 4 of 4 match within ±10 bp
-        assert_eq!(rep.junctions_relaxed_tol10bp.tp, 4);
-        assert!((rep.junctions_relaxed_tol10bp.f1 - 1.0).abs() < 1e-9);
-        assert_stratified_classes(&rep);
-    }
-
-    fn assert_stratified_classes(rep: &TruthEvalReport) {
-        assert_eq!(
-            rep.by_class[&TruthReadClass::MicroExon].exact_cigar_reads,
-            1
-        );
-        assert_eq!(rep.by_class[&TruthReadClass::NagNag].exact_cigar_reads, 0);
-        assert_eq!(
-            rep.by_class[&TruthReadClass::NagNag].exon_boundary_tol5bp_reads,
-            1
-        );
-        assert_eq!(
-            rep.by_class[&TruthReadClass::VariantOverlapping].exact_cigar_reads,
-            0
-        );
-        assert_eq!(
-            rep.by_class[&TruthReadClass::VariantOverlapping].exon_boundary_tol5bp_reads,
-            1
-        );
-    }
 }

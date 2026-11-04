@@ -15,8 +15,9 @@ use crate::aligner_long::{
 };
 use crate::aligner_long_cigar::{
     find_exon_b_q_offset, is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar,
+    resize_span, sync_junction_anchors,
 };
-use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
 /// Chimeric gene fusion alignment candidate with `GA4GH` `SA:Z` supplementary tag metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +78,8 @@ pub fn score_splice_motif_pwm(
         SpliceStrand::Reverse => true,
         SpliceStrand::Forward => false,
         SpliceStrand::Unknown | SpliceStrand::NonCanonical => {
-            matches!((d0, d1, a0, a1), (b'C', b'T', b'A', b'C'))
+            classify_intron_motif(d0, d1, a0, a1).0 == SpliceStrand::Reverse
+                || (d0, d1, a0, a1) == (b'G', b'T', b'A', b'T')
         }
     };
     if is_rev {
@@ -155,16 +157,21 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     alignments: &mut [Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> SpliceRefineReport {
-    let had_cigars = alignments.iter().flatten().any(|a| !a.cigar.is_empty());
+    let had_cigar: Vec<bool> = alignments
+        .iter()
+        .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
+        .collect();
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
-    if had_cigars && (snapped_junctions > 0 || rescued_softclip_overhangs > 0) {
+    if snapped_junctions > 0 && had_cigar.iter().any(|&h| h) {
         reads
             .par_iter()
             .zip(alignments.par_iter_mut())
-            .for_each(|(read, aln_opt)| {
-                if let Some(aln) = aln_opt.as_mut()
+            .zip(&had_cigar)
+            .for_each(|((read, aln_opt), &had)| {
+                if had
+                    && let Some(aln) = aln_opt.as_mut()
                     && aln.cigar.is_empty()
                     && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
                 {
@@ -222,15 +229,15 @@ pub fn snap_noisy_long_junctions(
                     && c_don > aln.spans[j_idx].start
                     && c_acc < aln.spans[j_idx + 1].end
                 {
-                    aln.spans[j_idx].end = c_don;
-                    aln.spans[j_idx + 1].start = c_acc;
-                    j.donor_pos = c_don;
-                    j.acceptor_pos = c_acc;
-                    j.strand = c_st;
+                    let (s0_start, s1_end) = (aln.spans[j_idx].start, aln.spans[j_idx + 1].end);
+                    resize_span(&mut aln.spans[j_idx], s0_start, c_don);
+                    resize_span(&mut aln.spans[j_idx + 1], c_acc, s1_end);
+                    (j.donor_pos, j.acceptor_pos, j.strand) = (c_don, c_acc, c_st);
                     snapped += 1;
                 }
             }
             if snapped > 0 {
+                sync_junction_anchors(&aln.spans, &mut aln.junctions);
                 aln.cigar.clear();
             }
             snapped
@@ -420,8 +427,8 @@ pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
             let seq = orient_seq(read.as_ref(), aln.is_rc);
             let rescued = try_rescue_right_softclip(&chr.ref_seq, &seq, aln, &novel_donors)
                 || try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors);
-            if rescued {
-                aln.cigar.clear();
+            if rescued && !aln.cigar.is_empty() {
+                populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
             }
             rescued.then_some(1usize)
         })
@@ -438,10 +445,8 @@ fn try_rescue_right_softclip(
         return false;
     };
     let total_aligned: usize = aln.spans.iter().map(|s| (s.end - s.start) as usize).sum();
-    let q_start = find_initial_q_offset(ref_seq, seq, &aln.spans[0]);
-    let q_end = q_start + total_aligned;
-    let tail_len = seq.len().saturating_sub(q_end);
-    if !(5..=24).contains(&tail_len) {
+    let q_end = find_initial_q_offset(ref_seq, seq, &aln.spans[0]) + total_aligned;
+    if !(5..=24).contains(&seq.len().saturating_sub(q_end)) {
         return false;
     }
     for delta in -4i32..=4i32 {
@@ -459,27 +464,19 @@ fn try_rescue_right_softclip(
         }
         let mm = seq[adj_q..adj_q + rem]
             .iter()
-            .zip(ref_seq[acc as usize..(acc as usize) + rem].iter())
+            .zip(&ref_seq[acc as usize..(acc as usize) + rem])
             .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
             .count();
         if mm <= 1 {
-            let rem_u16 = u16::try_from(rem).unwrap_or(u16::MAX);
-            let new_end = acc + u32::from(rem_u16);
+            let new_end = acc + u32::try_from(rem).unwrap_or(0);
+            let r_mb = u16::try_from(rem - mm).unwrap_or(0);
             if let Some(last_mut) = aln.spans.last_mut() {
-                last_mut.end = cand_don;
+                resize_span(last_mut, last_mut.start, cand_don);
             }
-            aln.spans.push(AlignedSpan {
-                start: acc,
-                end: new_end,
-                matched_bases: u16::try_from(rem - mm).unwrap_or(0),
-            });
-            aln.junctions.push(CandidateJunction {
-                donor_pos: cand_don,
-                acceptor_pos: acc,
-                strand,
-                left_anchor: u16::try_from(cand_don - last_span.start).unwrap_or(u16::MAX),
-                right_anchor: rem_u16,
-            });
+            aln.spans.push(AlignedSpan::new(acc, new_end, r_mb));
+            aln.junctions
+                .push(CandidateJunction::new(cand_don, acc, r_mb, r_mb, strand));
+            sync_junction_anchors(&aln.spans, &mut aln.junctions);
             aln.end = new_end;
             return true;
         }
@@ -515,30 +512,17 @@ fn try_rescue_left_softclip(
         let r_start = (don as usize) - adj_q;
         let mm = seq[..adj_q]
             .iter()
-            .zip(ref_seq[r_start..don as usize].iter())
+            .zip(&ref_seq[r_start..don as usize])
             .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
             .count();
         if mm <= 1 {
             let new_start = u32::try_from(r_start).unwrap_or(0);
-            aln.spans[0].start = cand_acc;
-            aln.spans.insert(
-                0,
-                AlignedSpan {
-                    start: new_start,
-                    end: don,
-                    matched_bases: u16::try_from(adj_q - mm).unwrap_or(0),
-                },
-            );
-            aln.junctions.insert(
-                0,
-                CandidateJunction {
-                    donor_pos: don,
-                    acceptor_pos: cand_acc,
-                    strand,
-                    left_anchor: u16::try_from(adj_q).unwrap_or(u16::MAX),
-                    right_anchor: u16::try_from(first_span.end - cand_acc).unwrap_or(u16::MAX),
-                },
-            );
+            let l_mb = u16::try_from(adj_q - mm).unwrap_or(0);
+            resize_span(&mut aln.spans[0], cand_acc, first_span.end);
+            aln.spans.insert(0, AlignedSpan::new(new_start, don, l_mb));
+            aln.junctions
+                .insert(0, CandidateJunction::new(don, cand_acc, l_mb, l_mb, strand));
+            sync_junction_anchors(&aln.spans, &mut aln.junctions);
             aln.start = new_start;
             return true;
         }
@@ -635,7 +619,8 @@ fn classify_supplementary_split(
             .chroms
             .get(usize::from(supp.chrom_id))
             .map_or("chr?", |c| c.name.as_str());
-        let st_c = if supp.is_rc { '-' } else { '+' };
+        let actual_supp_rc = primary.is_rc ^ supp.is_rc;
+        let st_c = if actual_supp_rc { '-' } else { '+' };
         let supp_len: u32 = supp.spans.iter().map(|s| s.end - s.start).sum();
         let sa_tag = format!(
             "SA:Z:{chr_b},{},{st_c},{split_q}S{supp_len}M,{},0;",
@@ -656,7 +641,7 @@ fn classify_supplementary_split(
             strand_a: st_of(primary.is_rc),
             chrom_b: supp.chrom_id,
             breakpoint_b_0b: supp.start,
-            strand_b: st_of(supp.is_rc),
+            strand_b: st_of(actual_supp_rc),
             split_query_offset: u32::try_from(split_q).unwrap_or(0),
             sa_tag,
         });

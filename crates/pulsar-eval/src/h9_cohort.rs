@@ -8,6 +8,7 @@ use pulsar_core::aligner::{
     AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing, align_paired_batch,
 };
 use pulsar_core::phasing::PhasingConfig;
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
 use pulsar_io::fastq::read_long_fastq;
 use rayon::prelude::*;
@@ -57,46 +58,58 @@ fn is_valid_fastq_gz(path: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && m.len() > MIN_FASTQ_GZ_BYTES)
 }
 
+fn split_r1_stem(fname: &str) -> Option<(&str, &'static str)> {
+    fname
+        .strip_suffix("_1.fastq.gz")
+        .map(|s| (s, "_2.fastq.gz"))
+        .or_else(|| {
+            fname
+                .strip_suffix("_R1.fastq.gz")
+                .map(|s| (s, "_R2.fastq.gz"))
+        })
+}
+
 /// Dynamically discover `HG002` + all valid `Geuvadis` / `MAGE` paired-end `FASTQ.gz` samples in `h9_dir`.
 #[must_use]
 pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBuf)> {
     let mut out = Vec::new();
-    let hg_r1 = h9_dir.join("HG002_GM24385_Illumina_PE_1.fastq.gz");
-    let hg_r2 = h9_dir.join("HG002_GM24385_Illumina_PE_2.fastq.gz");
+    let (hg_r1, hg_r2) = (
+        h9_dir.join("HG002_GM24385_Illumina_PE_1.fastq.gz"),
+        h9_dir.join("HG002_GM24385_Illumina_PE_2.fastq.gz"),
+    );
     if is_valid_fastq_gz(&hg_r1) && is_valid_fastq_gz(&hg_r2) {
         out.push(("HG002_GM24385".to_owned(), hg_r1, hg_r2));
     }
     let Ok(entries) = std::fs::read_dir(h9_dir) else {
         return out;
     };
-    let mut geuv: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
+    let mut cohort_pairs = Vec::new();
     for entry in entries.flatten() {
         let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let Some(stem) = fname.strip_suffix("_1.fastq.gz") else {
+        let Some((stem, r2_suf)) = split_r1_stem(&fname) else {
             continue;
         };
-        let Some((prefix, indiv)) = stem
-            .strip_prefix("GEUV_")
-            .map(|s| ("GEUV", s))
-            .or_else(|| stem.strip_prefix("MAGE_").map(|s| ("MAGE", s)))
-            .and_then(|(p, s)| s.split('_').next().map(|i| (p, i)))
-        else {
-            continue;
+        let sample_id = if let Some(rest) = stem.strip_prefix("GEUV_") {
+            let indiv = rest.split('_').next().unwrap_or(rest);
+            (!indiv.is_empty()).then(|| format!("GEUV_{indiv}"))
+        } else {
+            stem.strip_prefix("MAGE_")
+                .filter(|r| !r.is_empty())
+                .map(|_| stem.to_owned())
         };
-        if indiv.is_empty() {
-            continue;
-        }
-        let r1 = h9_dir.join(&fname);
-        let r2 = h9_dir.join(format!("{stem}_2.fastq.gz"));
-        if is_valid_fastq_gz(&r1) && is_valid_fastq_gz(&r2) {
-            geuv.push((format!("{prefix}_{indiv}"), fname, r1, r2));
+        let (r1, r2) = (h9_dir.join(&fname), h9_dir.join(format!("{stem}{r2_suf}")));
+        if let Some(sid) = sample_id
+            && is_valid_fastq_gz(&r1)
+            && is_valid_fastq_gz(&r2)
+        {
+            cohort_pairs.push((sid, r1, r2));
         }
     }
-    geuv.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    geuv.dedup_by(|a, b| a.0 == b.0);
-    out.extend(geuv.into_iter().map(|(sid, _, r1, r2)| (sid, r1, r2)));
+    cohort_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    cohort_pairs.dedup_by(|a, b| a.0 == b.0);
+    out.extend(cohort_pairs);
     out
 }
 
@@ -124,9 +137,7 @@ pub fn discover_long_cohort_samples(h9_dir: &Path) -> Vec<(String, String, PathB
         else {
             continue;
         };
-        let (cell, proto) = stem
-            .split_once("__")
-            .map_or((stem, "ONT long-read"), |(c, p)| (c, p));
+        let (cell, proto) = stem.split_once("__").unwrap_or((stem, "ONT long-read"));
         let p = h9_dir.join(&fname);
         if !cell.is_empty() && is_valid_fastq_gz(&p) {
             extra.push((cell.to_owned(), proto.replace('_', " "), p));
@@ -239,15 +250,14 @@ pub fn run_h9_large_cohort_validation(
     let n_tx = txs.len();
 
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::build(&contigs, &[], &txs);
+    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
     let idx_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
-    drop(contigs);
-    drop(txs);
+    drop((contigs, txs));
     let idx_mbps = (genome_bp as f64 / 1_000_000.0) / (idx_ms / 1_000.0).max(1e-9);
-
-    let (max_long, max_pe) = match scale {
-        SmokeScale::Quick => (Some(128usize), Some(512usize)),
-        SmokeScale::Full => (None, None),
+    let (max_long, max_pe) = if scale == SmokeScale::Quick {
+        (Some(128usize), Some(512usize))
+    } else {
+        (None, None)
     };
     let is_pe_shard = parse_pe_shard_env().is_some();
     let hg002_truth = if is_pe_shard {
@@ -267,10 +277,9 @@ pub fn run_h9_large_cohort_validation(
         run_h9b_sgnex_cohort(&h9_dir, &index, max_long)?
     };
     let pe_res = run_h9c_pe_cohort(repo_root, &h9_dir, &index, max_pe)?;
-    let idx_stats = (genome_bp, n_tx, idx_ms, idx_mbps);
     Ok(assemble_h9_report(
         &index,
-        idx_stats,
+        (genome_bp, n_tx, idx_ms, idx_mbps),
         hg002_truth,
         sgnex_samples,
         pe_res,
@@ -282,16 +291,15 @@ fn resolve_h9_ref_paths(
     h9_dir: &Path,
     scale: SmokeScale,
 ) -> Result<(PathBuf, PathBuf), EvalError> {
-    let full_fa = h9_dir.join("GRCh38.fa");
-    let full_gtf = h9_dir.join("gencode.v46.gtf");
+    let (full_fa, full_gtf) = (h9_dir.join("GRCh38.fa"), h9_dir.join("gencode.v46.gtf"));
     if scale == SmokeScale::Full && full_fa.exists() && full_gtf.exists() {
         return Ok((full_fa, full_gtf));
     }
-    let fallback_fa =
+    let fb_fa =
         repo_root.join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz");
-    let fallback_gtf = repo_root.join("data/raw/nanoseq/chr22_1-17500000.gtf");
-    if fallback_fa.exists() && fallback_gtf.exists() {
-        return Ok((fallback_fa, fallback_gtf));
+    let fb_gtf = repo_root.join("data/raw/nanoseq/chr22_1-17500000.gtf");
+    if fb_fa.exists() && fb_gtf.exists() {
+        return Ok((fb_fa, fb_gtf));
     }
     if full_fa.exists() && full_gtf.exists() {
         return Ok((full_fa, full_gtf));
@@ -303,18 +311,19 @@ fn load_hg002_ont_reads(
     h9_dir: &Path,
     max_long: Option<usize>,
 ) -> Result<(usize, Vec<Vec<u8>>), EvalError> {
-    let paths: Vec<PathBuf> = HG002_ONT_FILES
+    let paths: Vec<_> = HG002_ONT_FILES
         .iter()
         .map(|f| h9_dir.join(f))
         .filter(|p| p.exists())
         .collect();
-    let reps = paths.len();
     let chunks = paths
         .par_iter()
         .map(|p| read_long_fastq(p, max_long))
         .collect::<Result<Vec<_>, _>>()?;
-    let seqs = chunks.into_iter().flatten().map(|r| r.seq).collect();
-    Ok((reps, seqs))
+    Ok((
+        paths.len(),
+        chunks.into_iter().flatten().map(|r| r.seq).collect(),
+    ))
 }
 
 fn run_h9a_hg002_giab(
@@ -364,25 +373,21 @@ fn run_h9a_hg002_giab(
     )?;
     let whatshap_res =
         run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
-    let map_stats = (
-        summary.mapped_fragments,
-        summary.spliced_fragments,
-        align_ms,
-    );
     Ok(evaluate_against_giab_truth(
         &ph,
         (happy_res.as_ref(), whatshap_res.as_ref()),
         (callable.dp4_bases, callable.dp10_bases),
         (reps, seqs.len(), total_bases),
-        map_stats,
+        (
+            summary.mapped_fragments,
+            summary.spliced_fragments,
+            align_ms,
+        ),
     ))
 }
 
 type PrefetchedLongSample = (String, String, Vec<Vec<u8>>);
-type PrefetchedPeSample = Vec<(
-    pulsar_core::seq::PackedRead2Bit,
-    pulsar_core::seq::PackedRead2Bit,
-)>;
+type PrefetchedPeSample = Vec<(PackedRead2Bit, PackedRead2Bit)>;
 
 fn batch_slices<T>(
     manifest: &[T],
@@ -513,14 +518,11 @@ fn run_h9b_sgnex_cohort(
         |b| {
             b.par_iter()
                 .map(|(c, pr, p)| {
-                    Ok((
-                        c.clone(),
-                        pr.clone(),
-                        read_long_fastq(p, max_long)?
-                            .into_iter()
-                            .map(|r| r.seq)
-                            .collect(),
-                    ))
+                    let seqs = read_long_fastq(p, max_long)?
+                        .into_iter()
+                        .map(|r| r.seq)
+                        .collect();
+                    Ok((c.clone(), pr.clone(), seqs))
                 })
                 .collect()
         },
@@ -651,7 +653,6 @@ fn assemble_h9_report(
     let sgnex_total_phase_sets: usize = sgnex_samples.iter().map(|s| s.phase_sets).sum();
     let sgnex_sec =
         (sgnex_samples.iter().map(|s| s.align_phase_ms).sum::<f64>() / 1_000.0).max(1e-9);
-
     let pe_total_fragments: usize = pe_samples.iter().map(|s| s.total_fragments).sum();
     let pe_mapped_fragments: usize = pe_samples.iter().map(|s| s.mapped_fragments).sum();
     let pe_spliced_fragments: usize = pe_samples.iter().map(|s| s.spliced_fragments).sum();
@@ -663,7 +664,6 @@ fn assemble_h9_report(
             (sgnex_mapped_reads, sgnex_total_reads),
             (pe_mapped_fragments, pe_total_fragments),
         );
-
     H9LargeCohortReport {
         contigs_indexed: index.chroms.len(),
         total_genome_bases,

@@ -10,7 +10,6 @@ use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand,
 };
-use pulsar_io::error::IoError;
 use pulsar_io::fastq::read_fastq_pairs_2bit;
 use rayon::prelude::*;
 
@@ -261,13 +260,7 @@ fn try_stage_and_read_sra(
         let _ = std::fs::remove_file(&staged_r1);
         let _ = std::fs::remove_file(&staged_r2);
     }
-    res.filter(|v| !v.is_empty()).or_else(|| {
-        let _ = IoError::Parse {
-            path: r1.to_path_buf(),
-            detail: "staged SRA empty".to_owned(),
-        };
-        None
-    })
+    res.filter(|v| !v.is_empty())
 }
 
 fn classify_junction_and_motif(

@@ -598,7 +598,7 @@ mod tests {
             .collect();
         assert!(!unadj_hits.contains(&(7, 1)));
 
-        let svd_calls = recompute_cohort_leave_one_out_beta_binomial(&mut multi_batch, &cfg);
+        let svd_calls = recompute_cohort_leave_one_out_beta_binomial(&multi_batch, &cfg);
         let svd_hits: Vec<(usize, u32)> = svd_calls
             .iter()
             .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
@@ -634,7 +634,7 @@ mod tests {
             &mut fill,
         );
         assert_eq!(basis.len(), 0);
-        let hom_calls = recompute_cohort_leave_one_out_beta_binomial(&mut single_batch, &cfg);
+        let hom_calls = recompute_cohort_leave_one_out_beta_binomial(&single_batch, &cfg);
         assert_eq!(hom_calls.len(), 1);
     }
 
@@ -680,7 +680,7 @@ mod tests {
                 true_outliers.contains(&(o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
             })
             .count();
-        let svd_out = recompute_cohort_leave_one_out_beta_binomial(&mut cohort, &cfg);
+        let svd_out = recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg);
         let svd_calls: Vec<_> = svd_out
             .iter()
             .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))

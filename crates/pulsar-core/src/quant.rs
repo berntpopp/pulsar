@@ -18,6 +18,7 @@ pub use crate::quant_diff::{
 };
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
+    benjamini_hochberg_fdr,
 };
 
 const BIN_SHIFT: u32 = 10;
@@ -129,9 +130,9 @@ impl GeneQuantIndex {
         let span = loc.end - loc.start;
         let b0 = loc.start >> BIN_SHIFT;
         let b1 = loc.end.saturating_sub(1) >> BIN_SHIFT;
-        let bins: &[u32] = if b0 == b1 { &[b0] } else { &[b0, b1] };
         let mut best: Option<((u32, u32), u32)> = None;
-        for &bin in bins {
+        // shortcut: cap bin scan at 64 KiB
+        for bin in (b0..=b1).take(64) {
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
                 let ex = &self.genes[g_idx as usize].union_exons;
                 let ov = if loc.is_spliced || span > SPLICED_SPAN_THRESHOLD {
@@ -455,18 +456,15 @@ fn compute_ase_binomial(h1: u32, h2: u32) -> (f64, f64) {
     (frac, exact_binomial_two_sided_p(h1, n))
 }
 
-#[expect(clippy::cast_precision_loss, reason = "gene count fits in f64")]
 fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
-    let mut tested: Vec<usize> = records
+    let tested: Vec<usize> = records
         .iter()
         .enumerate()
         .filter_map(|(i, r)| (r.h1_alt_count + r.h2_ref_count >= MIN_ASE_DEPTH).then_some(i))
         .collect();
-    tested.sort_by(|&a, &b| records[a].ase_p_value.total_cmp(&records[b].ase_p_value));
-    let (m_f, mut prev_q) = (tested.len() as f64, 1.0_f64);
-    for (rank_0b, &idx) in tested.iter().enumerate().rev() {
-        prev_q = prev_q.min((records[idx].ase_p_value * m_f / ((rank_0b + 1) as f64)).min(1.0));
-        records[idx].ase_padj_fdr = prev_q;
+    let p_vals: Vec<f64> = tested.iter().map(|&i| records[i].ase_p_value).collect();
+    for (&idx, q) in tested.iter().zip(benjamini_hochberg_fdr(&p_vals)) {
+        records[idx].ase_padj_fdr = q;
     }
 }
 
@@ -554,22 +552,26 @@ pub(crate) fn eval_sample_rows_at_key(
     key: PackedJunctionKey,
     pseudocount: f64,
 ) -> (Fraser2JaccardRow, u32) {
-    if let Some(&r) = rows.iter().find(|r| r.key == key) {
+    debug_assert!(rows.is_sorted_by_key(|r| r.key));
+    if let Ok(i) = rows.binary_search_by_key(&key, |r| r.key) {
+        let r = rows[i];
         let denom_raw = u64::from(r.donor_split_sum) + u64::from(r.acceptor_split_sum)
             - u64::from(r.split_count)
             + u64::from(r.unsplit_donor)
             + u64::from(r.unsplit_acceptor);
-        let total_denom = u32::try_from(denom_raw).unwrap_or(u32::MAX);
-        return (r, total_denom);
+        return (r, u32::try_from(denom_raw).unwrap_or(u32::MAX));
     }
     let (cid, d, a) = (key.chrom_id(), key.donor_pos(), key.acceptor_pos());
+    let d_idx = rows.partition_point(|r| (r.key.chrom_id(), r.key.donor_pos()) < (cid, d));
     let (d_sum, u_d) = rows
-        .iter()
-        .find(|r| r.key.chrom_id() == cid && r.key.donor_pos() == d)
+        .get(d_idx)
+        .filter(|r| (r.key.chrom_id(), r.key.donor_pos()) == (cid, d))
         .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
-    let (a_sum, u_a) = rows
+    let c_lo = rows.partition_point(|r| r.key.chrom_id() < cid);
+    let (a_sum, u_a) = rows[c_lo..]
         .iter()
-        .find(|r| r.key.chrom_id() == cid && r.key.acceptor_pos() == a)
+        .take_while(|r| r.key.chrom_id() == cid)
+        .find(|r| r.key.acceptor_pos() == a)
         .map_or((0, 0), |r| (r.acceptor_split_sum, r.unsplit_acceptor));
     let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
     let denom = (denom_raw as f64) + 2.0 * pseudocount;
@@ -671,5 +673,7 @@ mod tests {
         assert!((recs[0].ase_alt_fraction - 0.90).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-3);
         let tsv = format_gene_quant_tsv(&recs, &["chrX".into()]);
         assert!(tsv.contains("ENSG1\tG1\tchrX\t+\t500\t3\t3"));
+        assert!((exact_binomial_two_sided_p(1_000, 2_000) - 1.0).abs() < 1e-12);
+        assert!((exact_beta_binomial_two_sided_p(1_000, 2_000, 0.5, 0.05) - 1.0).abs() < 1e-12);
     }
 }

@@ -1,10 +1,11 @@
 //! Per-run provenance sidecar (`<out>.prov.json`), resolved config writer (`<out>.config.toml`),
 //! `@PG` header formatter, and dirty-tree benchmark guard (`#17`, `#19`).
 
-use pulsar_core::config::{PulsarConfig, sha256_hex};
+use pulsar_core::config::{PulsarConfig, sha256_compress, sha256_hex};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -71,12 +72,70 @@ pub(crate) fn current_peak_rss_mb() -> f64 {
     0.0
 }
 
+fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut buf = vec![0u8; 65_536];
+    let mut tail = [0u8; 64];
+    let (mut tail_len, mut total_bytes) = (0usize, 0u64);
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        let mut slice = &buf[..n];
+        if tail_len > 0 {
+            let take = (64 - tail_len).min(slice.len());
+            tail[tail_len..tail_len + take].copy_from_slice(&slice[..take]);
+            tail_len += take;
+            slice = &slice[take..];
+            if tail_len < 64 {
+                continue;
+            }
+            sha256_compress(&mut state, &tail);
+        }
+        let (chunks, rem) = slice.as_chunks::<64>();
+        for blk in chunks {
+            sha256_compress(&mut state, blk);
+        }
+        tail[..rem.len()].copy_from_slice(rem);
+        tail_len = rem.len();
+    }
+    let mut pad = [0u8; 128];
+    pad[..tail_len].copy_from_slice(&tail[..tail_len]);
+    pad[tail_len] = 0x80;
+    let pad_total = if tail_len < 56 { 64 } else { 128 };
+    pad[pad_total - 8..pad_total].copy_from_slice(&(total_bytes * 8).to_be_bytes());
+    for blk in pad[..pad_total].as_chunks::<64>().0 {
+        sha256_compress(&mut state, blk);
+    }
+    let mut out = String::with_capacity(64);
+    for w in state {
+        let _ = write!(out, "{w:08x}");
+    }
+    Ok((out, total_bytes))
+}
+
 fn digest_file(path: &Path) -> Option<Value> {
-    let bytes = fs::read(path).ok()?;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let (sha256, bytes) = sha256_reader(file).ok()?;
     Some(json!({
         "path": path.display().to_string(),
-        "sha256": sha256_hex(&bytes),
-        "bytes": bytes.len()
+        "sha256": sha256,
+        "bytes": bytes
     }))
 }
 
@@ -138,6 +197,9 @@ pub(crate) fn write_provenance_sidecars(
     started_unix_s: u64,
     wall_s: f64,
 ) -> io::Result<()> {
+    if out_path.starts_with("/dev") {
+        return Ok(());
+    }
     let cfg_toml = cfg.to_toml_string();
     let cfg_sha = sha256_hex(cfg_toml.as_bytes());
     let cfg_path = Path::new(&format!("{}.config.toml", out_path.display())).to_path_buf();
@@ -188,4 +250,21 @@ pub(crate) fn write_provenance_sidecars(
     let prov_path = Path::new(&format!("{}.prov.json", out_path.display())).to_path_buf();
     let json_str = serde_json::to_string_pretty(&rec).map_err(io::Error::other)?;
     fs::write(prov_path, format!("{json_str}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_reader_matches_sha256_hex_across_chunk_boundaries() {
+        for len in [0usize, 3, 55, 56, 64, 65, 65_536, 65_537] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                .collect();
+            let (hex, n) = sha256_reader(io::Cursor::new(&data)).unwrap_or_default();
+            assert_eq!(n, len as u64);
+            assert_eq!(hex, sha256_hex(&data));
+        }
+    }
 }

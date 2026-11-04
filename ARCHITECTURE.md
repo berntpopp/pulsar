@@ -249,7 +249,7 @@ pub struct PulsarHashRecord(pub u64);
   - Isolated SNPs (`<= 3` SNPs per 21-mer, or RY-transition invariant) require no graph explosion; `45–64 bp` local haplotype windows around indels, phased MHC clusters (capped at top $K \le 16$ observed haplotypes), and 350k annotated 80-bp exon-exon junctions are indexed into `[ref_alt_start .. 0xEFFF_FFFF)` using **DRAGMAP's inline `[ALT/SJ HITs] -> [PRI / DUMMY(0) HIT]` liftover groups** so primary and alt alleles share one MAPQ equivalence group without alt-allele MAPQ collapse.
 - **24-Slot Coroutine `_mm_prefetch` Ring Buffer (`MLP = 16`):** Bucket exemplar queries never stall synchronously (`MLP = 1`). Each worker multiplexes 24 active exemplar lookups in a stack `[PrefetchSlot; 24]` state machine, issuing `_mm_prefetch(bucket_ptr, _MM_HINT_T0)` and advancing immediately to `slot + 1` to keep all 10–16 Zen 5 Line Fill Buffers saturated.
 
-#### Layer 3: 64B Dual-Bitplane VCF Reference + Flat CSR Indel/Splice Bubble DAG (`1.80 GB`)
+#### Layer 3: 64B Dual-Bitplane VCF Reference + Canonical Intron Virtual Splice Windows (`1.80 GB`)
 ```rust
 /// 64-byte cache-line dual-allele reference block encoding 128 bp (0.5 B/bp = 1.544 GB for GRCh38!).
 /// At non-SNP bases: (alt_lo, alt_hi) == (ref_lo, ref_hi).
@@ -263,23 +263,9 @@ pub struct RefAltCacheBlock {
     pub alt_hi: [u64; 2], // 16 B: bit 1 of minor VCF allele (equals ref_hi at invariant sites)
 }
 const _: () = assert!(core::mem::size_of::<RefAltCacheBlock>() == 64);
-
-/// Companion flat pointer-free CSR Bubble / Splice Node (16 bytes, zero heap allocations).
-/// Traversed via 16-byte GWFA wavefronts (`gwf_diag_t` + 2-bit XOR/tzcnt) or Masked-Myers `WordSlice`.
-#[repr(C, align(16))]
-#[derive(Copy, Clone)]
-pub struct CsrBubbleNode {
-    pub alt_seq_offset: u32,  // Offset into packed 2-bit alt/indel sequence arena
-    pub ref_anchor_pos: u32,  // Linear GRCh38 coordinate for O(1) CIGAR/VCF projection
-    pub out_arc_start: u32,   // Index into flat `CsrBubbleArc` slice
-    pub seq_len: u16,
-    pub out_arc_count: u8,
-    pub flags: u8,            // Bitflags: INDEL | MNP | DONOR | ACCEPTOR | PHASE_BLOCK_HAS_HAPS
-}
-const _: () = assert!(core::mem::size_of::<CsrBubbleNode>() == 16);
 ```
 
-- **Auxiliary `BubbleAndWildcardRank` + Flat CSR Arena (`~0.21 GB`)**: Rank-indexed bitvector (`1 bit / 64 bp` + sparse `u128` masks) flagging `N`/tri-allelic sites and `CsrBubbleNode` entry points, plus 64-bit haplotype-consistency bitmasks per phase block.
+- **Canonical Intron-Junction Virtual mRNA Window Deduplication (`VirtualSpliceWindow`)**: Annotated GTF exon–exon junctions are deduplicated by canonical `(chrom_id, donor_pos, acceptor_pos)` and indexed as compact virtual windows in `[ref_sj_start .. 0xEFFF_FFFF)` (`index.rs`, `index_simd.rs`).
 - **Dynamic Lock-Free `Splicetrie` Overlay (`~0.05 GB`)**: Replaces STAR's 15-minute single-threaded 25 GB `SA` repack (`--twopassMode Basic`)! Novel junctions discovered mid-stream (or across a cohort via `Rail-RNA`'s **5% sample-fraction $\lor \ge 5$-read** rule) insert lock-freely into a 48 MB dynamic junction overlay while the 8.10 GB static index remains **100% immutable and `mmap`-shared across runs/processes**.
 
 ---
@@ -343,7 +329,7 @@ Over the ~250k–450k distinct active junctions (taking **<15 milliseconds** in 
 
 # PART II: SCALABILITY & SMOKE TESTING PLAN (Rust Micro-Benchmarks)
 
-Before writing 40,000 LOC of full SAM/BAM plumbing, we validate PULSAR's four highest-risk hardware hypotheses via **four isolated, zero-dependency (or `rayon`/`core_affinity`-only) Rust micro-benchmarks** engineered to compile and run immediately under `rustc 1.95.0` (`RUSTFLAGS="-C target-cpu=native"` on Zen 5).
+Before writing 40,000 LOC of full SAM/BAM plumbing, we validate PULSAR's four highest-risk hardware hypotheses via **four isolated, zero-dependency (or `rayon`/`core_affinity`-only) Rust micro-benchmarks** (`H1`..`H4` in `crates/pulsar-eval/src/smoke.rs`; note that `H2` and `H3` are standalone pillar microbenchmarks measuring 24-slot coroutine `_mm_prefetch` probing in `index_simd.rs` and horizontal AVX-512 bucket realignment in `realign_tier0.rs`/`realign_myers.rs`, whereas end-to-end `align_paired_batch` executes parallel read bucketing and direct `RefAltCacheBlock` verification).
 
 ---
 
@@ -402,7 +388,7 @@ struct PrefetchSlot {
 #[target_feature(enable = "avx512f")]
 pub unsafe fn probe_64b_buckets_coroutined<const RING: usize>(
     table: &[PulsarHashBucket],     // 4.85 GB mmap (4KB vs 2MB MADV_HUGEPAGE / MAP_HUGETLB)
-    bubbles: &[CsrBubbleNode],      // 256 MB flat CSR bubble graph
+    overflow: &[PulsarHashBucket],  // Overflow bucket array
     queries: &[(u64, u64)],         // (bucket_idx, 30-bit match_tag)
     hits_out: &mut Vec<u64>,
 ) {
@@ -411,9 +397,8 @@ pub unsafe fn probe_64b_buckets_coroutined<const RING: usize>(
     // Prime RING = 24 slots with _mm_prefetch(..., _MM_HINT_T0)
     // Main loop: at slot `s`, single 64B load `_mm512_load_si512(&table[slot.bucket_idx])`,
     // 1-cycle `_mm512_cmpeq_epi64_mask(_mm512_and_si512(v, tag_mask), _mm512_set1_epi64(slot.query_tag))`!
-    // If CHAIN_BEG_BLOOM32 bit `(hash & 31)` is set (~3% of probes), issue _mm_prefetch on 16MB-local
-    // chain_ptr and yield to `s + 1`; if hit is an AltBubble (`flat_coord >= ref_alt_start`), prefetch
-    // `&bubbles[bubble_id]` into stage 2; else retire hit and pull next query + _mm_prefetch!
+    // If CHAIN_BEG_BLOOM32 bit `(hash & 31)` is set (~3% of probes), issue _mm_prefetch on
+    // overflow bucket and yield to `s + 1`; else retire hit and pull next query + _mm_prefetch!
 }
 ```
 

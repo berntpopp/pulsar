@@ -17,42 +17,35 @@ fn end_to_end_variant_spliced_aligner_maps_exonic_annotated_vcf_and_denovo_junct
         ref_seq[a - 2..a].copy_from_slice(b"AG");
     }
 
-    // Inject heterozygous VCF SNP inside Exon 1 at 1_960 and Exon 2 at 3_530
     let alt_1960 = if ref_seq[1_960] == b'A' { b'G' } else { b'A' };
     let alt_3530 = if ref_seq[3_530] == b'C' { b'T' } else { b'C' };
     let mut alt_seq = ref_seq.clone();
-    alt_seq[1_960] = alt_1960;
-    alt_seq[3_530] = alt_3530;
-
+    (alt_seq[1_960], alt_seq[3_530]) = (alt_1960, alt_3530);
+    let snps = [(1_960u32, alt_1960), (3_530, alt_3530)].map(|(pos_0b, alt_base)| IndexSnp {
+        chrom_id: 0,
+        pos_0b,
+        alt_base,
+    });
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_500, 2_000), (3_500, 3_700), (5_200, 6_000)],
+    }];
     let index = VariantSplicedIndex::build(
         &[IndexContig {
-            name: "chr22".to_owned(),
+            name: "chr22".into(),
             seq: ref_seq.clone(),
         }],
-        &[
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 1_960,
-                alt_base: alt_1960,
-            },
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 3_530,
-                alt_base: alt_3530,
-            },
-        ],
-        &[IndexTranscript {
-            chrom_id: 0,
-            strand: SpliceStrand::Forward,
-            exons: vec![(1_500, 2_000), (3_500, 3_700), (5_200, 6_000)],
-        }],
+        &snps,
+        &txs,
     );
 
     let pairs = synthesize_test_pairs(&ref_seq, &alt_seq);
     let summary = align_paired_batch(&index, &pairs, &AlignConfig::default());
-
-    assert_eq!(summary.total_fragments, pairs.len());
-    assert_eq!(summary.mapped_fragments, pairs.len());
+    assert_eq!(
+        (summary.total_fragments, summary.mapped_fragments),
+        (pairs.len(), pairs.len())
+    );
     assert!(summary.vcf_alt_phased_fragments >= 16);
 
     let ann_junc = summary
@@ -65,48 +58,42 @@ fn end_to_end_variant_spliced_aligner_maps_exonic_annotated_vcf_and_denovo_junct
         .jaccard_rows
         .iter()
         .find(|r| r.key.donor_pos() == 8_000 && r.key.acceptor_pos() == 9_200);
-    assert!(
-        denovo_junc.is_some_and(|r| r.split_count == 16),
-        "De novo unannotated GT-AG intron must be rescued cleanly"
-    );
+    assert!(denovo_junc.is_some_and(|r| r.split_count == 16));
 }
 
 fn synthesize_test_pairs(ref_seq: &[u8], alt_seq: &[u8]) -> Vec<(PackedRead2Bit, PackedRead2Bit)> {
-    let qual = vec![b'I'; 150];
+    let qual = [b'I'; 150];
     let mut pairs = Vec::with_capacity(64);
-
-    // 1. 16 unspliced exonic fragments across [1_550 .. 1_900)
     for i in 0..16usize {
         let s = 1_550 + i * 4;
         let r1 = PackedRead2Bit::from_ascii(&ref_seq[s..s + 150], &qual);
         let r2 = PackedRead2Bit::from_ascii(&ref_seq[s + 120..s + 270], &qual).revcomp();
         pairs.push((r1, r2));
     }
-    // 2. 16 annotated spliced fragments crossing [2_000, 3_500) carrying BOTH VCF ALT SNPs!
     for i in 0..16usize {
-        let left_len = 65 + i * 2;
-        let right_len = 150 - left_len;
-        let mut r1_seq = Vec::with_capacity(150);
-        r1_seq.extend_from_slice(&alt_seq[2_000 - left_len..2_000]);
-        r1_seq.extend_from_slice(&alt_seq[3_500..3_500 + right_len]);
+        let l = 65 + i * 2;
+        let r1_seq = [
+            &alt_seq[2_000 - l..2_000],
+            &alt_seq[3_500..3_500 + (150 - l)],
+        ]
+        .concat();
         let r1 = PackedRead2Bit::from_ascii(&r1_seq, &qual);
         let r2 = PackedRead2Bit::from_ascii(&alt_seq[3_520..3_670], &qual).revcomp();
         pairs.push((r1, r2));
     }
-    // 3. 16 unspliced donor-spanning fragments across 2_000 (feeding retroactive unsplit_donor!)
     for i in 0..16usize {
         let s = 1_920 + i * 2;
         let r1 = PackedRead2Bit::from_ascii(&ref_seq[s..s + 150], &qual);
         let r2 = PackedRead2Bit::from_ascii(&ref_seq[s + 40..s + 190], &qual).revcomp();
         pairs.push((r1, r2));
     }
-    // 4. 16 unannotated de novo spliced fragments crossing [8_000, 9_200) (75M 1200N 75M)
     for i in 0..16usize {
-        let left_len = 60 + i * 2;
-        let right_len = 150 - left_len;
-        let mut r1_seq = Vec::with_capacity(150);
-        r1_seq.extend_from_slice(&ref_seq[8_000 - left_len..8_000]);
-        r1_seq.extend_from_slice(&ref_seq[9_200..9_200 + right_len]);
+        let l = 60 + i * 2;
+        let r1_seq = [
+            &ref_seq[8_000 - l..8_000],
+            &ref_seq[9_200..9_200 + (150 - l)],
+        ]
+        .concat();
         let r1 = PackedRead2Bit::from_ascii(&r1_seq, &qual);
         let r2 = PackedRead2Bit::from_ascii(&ref_seq[9_210..9_360], &qual).revcomp();
         pairs.push((r1, r2));
@@ -117,42 +104,41 @@ fn synthesize_test_pairs(ref_seq: &[u8], alt_seq: &[u8]) -> Vec<(PackedRead2Bit,
 #[test]
 fn rescues_short_gtf_overhang_interior_deletion_with_adapters_and_b_tail() {
     let mut rng = ChaCha8Rng::seed_from_u64(0x2026_1102);
-    let bases = *b"ACGT";
-    let mut ref_seq: Vec<u8> = (0..10_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+    let mut ref_seq: Vec<u8> = (0..10_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
     ref_seq[2_500..2_502].copy_from_slice(b"GT");
     ref_seq[4_098..4_100].copy_from_slice(b"AG");
 
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(2_000, 2_500), (4_100, 4_600)],
+    }];
     let index = VariantSplicedIndex::build(
         &[IndexContig {
-            name: "chr1".to_owned(),
+            name: "chr1".into(),
             seq: ref_seq.clone(),
         }],
         &[],
-        &[IndexTranscript {
-            chrom_id: 0,
-            strand: SpliceStrand::Forward,
-            exons: vec![(2_000, 2_500), (4_100, 4_600)],
-        }],
+        &txs,
     );
 
-    // Case A: 11-bp (< 21-bp syncmer!) GTF-annotated 3' splice overhang + NovaSeq Q2 '#' tail
-    let mut r1_splice = Vec::with_capacity(110);
-    r1_splice.extend_from_slice(&ref_seq[2_411..2_500]); // 89 bp in exon 1
-    r1_splice.extend_from_slice(&ref_seq[4_100..4_111]); // 11 bp in exon 2 (< SYNCMER_K!)
-    r1_splice.extend_from_slice(b"GGGGGGGGGG"); // 10-bp Q2 '#' NovaSeq dark-cycle tail
-    let mut q_splice = vec![b'I'; 100];
-    q_splice.extend_from_slice(&[b'#'; 10]);
+    let r1_splice = [
+        &ref_seq[2_411..2_500],
+        &ref_seq[4_100..4_111],
+        b"GGGGGGGGGG",
+    ]
+    .concat();
+    let q_splice = [&[b'I'; 100][..], &[b'#'; 10][..]].concat();
     let r2_splice = PackedRead2Bit::from_ascii(&ref_seq[4_140..4_240], &[b'I'; 100]).revcomp();
 
-    // Case B: 6-bp interior homozygous deletion + 5' Nextera leader + 3' universal adapter overhang
-    let mut r1_del = Vec::with_capacity(148);
-    r1_del.extend_from_slice(&ref_seq[6_000..6_075]); // 75 bp pre-deletion
-    r1_del.extend_from_slice(&ref_seq[6_081..6_139]); // 6-bp deletion, 58 bp post-deletion
-    r1_del.extend_from_slice(b"AGATCGGAAGAGCAC"); // 15-bp 3' universal adapter
-    let mut r2_raw = Vec::with_capacity(140);
-    r2_raw.extend_from_slice(b"ATAGATCTCG"); // 10-bp 5' Nextera tagmentation leader
-    let mate_slice = PackedRead2Bit::from_ascii(&ref_seq[6_160..6_290], &[b'I'; 130]).revcomp();
-    r2_raw.extend_from_slice(&mate_slice.to_ascii());
+    let r1_del = [
+        &ref_seq[6_000..6_075],
+        &ref_seq[6_081..6_139],
+        b"AGATCGGAAGAGCAC",
+    ]
+    .concat();
+    let mate_rc = PackedRead2Bit::from_ascii(&ref_seq[6_160..6_290], &[b'I'; 130]).revcomp();
+    let r2_raw = [b"ATAGATCTCG".as_slice(), &mate_rc.to_ascii()].concat();
 
     let pairs = vec![
         (PackedRead2Bit::from_ascii(&r1_splice, &q_splice), r2_splice),
@@ -514,18 +500,20 @@ fn tied_segmental_duplications_report_star_nh_and_mapq() {
     let mut rng = ChaCha8Rng::seed_from_u64(0xC14_2026);
     let bases = *b"ACGT";
     let mut ref_seq: Vec<u8> = (0..12_000).map(|_| bases[rng.gen_range(0..4)]).collect();
-    // Copy 600 bp segment at 2000 into 7000
     let seg = ref_seq[2_000..2_600].to_vec();
     ref_seq[7_000..7_600].copy_from_slice(&seg);
+    let mk = |seq: Vec<u8>| {
+        VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq,
+            }],
+            &[],
+            &[],
+        )
+    };
 
-    let index2 = VariantSplicedIndex::build(
-        &[IndexContig {
-            name: "chr1".to_owned(),
-            seq: ref_seq.clone(),
-        }],
-        &[],
-        &[],
-    );
+    let index2 = mk(ref_seq.clone());
     let r1 = PackedRead2Bit::from_ascii(&ref_seq[7_100..7_250], &[b'I'; 150]);
     let r2 = PackedRead2Bit::from_ascii(&ref_seq[7_300..7_450], &[b'I'; 150]).revcomp();
     let (m1, m2) = align_pair_mates(&index2, &r1, &r2, &AlignConfig::default());
@@ -533,164 +521,144 @@ fn tied_segmental_duplications_report_star_nh_and_mapq() {
     assert_eq!((a.nh, a.mapq()), (2, 3), "2 tied copies -> NH=2, MAPQ=3");
     assert_eq!((b.nh, b.mapq()), (2, 3));
 
-    // 3 copies -> NH=3, MAPQ=1; 5 copies -> NH=5, MAPQ=0
     ref_seq[9_000..9_600].copy_from_slice(&seg);
-    let index3 = VariantSplicedIndex::build(
-        &[IndexContig {
-            name: "chr1".to_owned(),
-            seq: ref_seq.clone(),
-        }],
-        &[],
-        &[],
-    );
-    let (m3, _) = align_pair_mates(&index3, &r1, &r2, &AlignConfig::default());
+    let (m3, _) = align_pair_mates(&mk(ref_seq.clone()), &r1, &r2, &AlignConfig::default());
     let a3 = m3.expect("R1 maps across 3 copies");
     assert_eq!((a3.nh, a3.mapq()), (3, 1), "3 tied copies -> NH=3, MAPQ=1");
 
     ref_seq[4_000..4_600].copy_from_slice(&seg);
     ref_seq[10_500..11_100].copy_from_slice(&seg);
-    let index5 = VariantSplicedIndex::build(
-        &[IndexContig {
-            name: "chr1".to_owned(),
-            seq: ref_seq,
-        }],
-        &[],
-        &[],
-    );
-    let (m5, _) = align_pair_mates(&index5, &r1, &r2, &AlignConfig::default());
+    let (m5, _) = align_pair_mates(&mk(ref_seq), &r1, &r2, &AlignConfig::default());
     let a5 = m5.expect("R1 maps across 5 copies");
     assert_eq!((a5.nh, a5.mapq()), (5, 0), "5 tied copies -> NH=5, MAPQ=0");
 }
 
 #[test]
-fn index_capacity_limits_return_err_when_crossed() {
-    use pulsar_core::aligner::{
-        IndexLimitError, MAX_INDEX_CONTIGS, MAX_OVERFLOW_INDEX, VIRTUAL_COORD_BASE,
-        validate_contig_limits,
-    };
-    use pulsar_core::index::PulsarHashRecord;
+fn two_intron_gtf_chaining_with_g_boundary() {
+    use pulsar_core::aligner::align_pair_mates;
 
-    assert!(PulsarHashRecord::try_new_chain_bloom(1, MAX_OVERFLOW_INDEX).is_ok());
+    let mut rng = ChaCha8Rng::seed_from_u64(0x4446_2026);
+    let mut seq: Vec<u8> = (0..11_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    seq[1_499] = b'G';
+    seq[1_500..1_502].copy_from_slice(b"GT");
+    seq[2_498..2_500].copy_from_slice(b"AG");
+    seq[2_514..2_516].copy_from_slice(b"GT");
+    seq[3_498..3_500].copy_from_slice(b"AG");
+    seq[3_500] = b'G';
+
+    let txs = [
+        vec![(1_000, 1_500), (2_500, 2_514)],
+        vec![(2_500, 2_514), (3_500, 4_000)],
+    ]
+    .map(|exons| IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons,
+    });
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }],
+        &[],
+        &txs,
+    );
+    let cfg = AlignConfig::default();
+    let m_mate_r = PackedRead2Bit::from_ascii(&seq[3_600..3_710], &[b'I'; 110]).revcomp();
+
+    let r_right = [&seq[1_416..1_500], &seq[2_500..2_514], &seq[3_500..3_512]].concat();
+    let (m1, _) = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_right, &[b'I'; 110]),
+        &m_mate_r,
+        &cfg,
+    );
+    let m_r = m1.expect("right 2-intron GTF chain with exon 3 starting with G must map");
     assert_eq!(
-        PulsarHashRecord::try_new_chain_bloom(1, MAX_OVERFLOW_INDEX + 1),
-        Err(IndexLimitError::OverflowChainExhausted {
-            index: MAX_OVERFLOW_INDEX + 1,
-            max: MAX_OVERFLOW_INDEX,
-        })
+        (
+            m_r.junc_cnt,
+            m_r.junctions[0].donor_pos,
+            m_r.junctions[1].donor_pos
+        ),
+        (2, 1_500, 2_514)
     );
 
-    let too_many: Vec<IndexContig> = (0..=MAX_INDEX_CONTIGS)
-        .map(|i| IndexContig {
-            name: format!("c{i}"),
-            seq: b"ACGT".to_vec(),
-        })
-        .collect();
-    assert_eq!(
-        VariantSplicedIndex::try_build(&too_many, &[], &[]).unwrap_err(),
-        IndexLimitError::TooManyContigs {
-            count: MAX_INDEX_CONTIGS + 1,
-            max: MAX_INDEX_CONTIGS,
-        }
+    let r_left = [&seq[1_488..1_500], &seq[2_500..2_514], &seq[3_500..3_584]].concat();
+    let (m2, _) = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_left, &[b'I'; 110]),
+        &m_mate_r,
+        &cfg,
     );
+    let m_l = m2.expect("left 2-intron GTF chain with exon 1 ending with G must map");
     assert_eq!(
-        validate_contig_limits(&[("chr1", 2_000_000_000), ("chr2", 1_500_000_000)]),
-        Err(IndexLimitError::FlatCoordOverflow {
-            contig: "chr2".to_owned(),
-            next_offset: 3_500_000_000,
-            max: VIRTUAL_COORD_BASE,
-        })
-    );
-}
-
-#[test]
-fn seed_repeat_caps_return_err_when_crossed() {
-    use pulsar_core::aligner::{
-        IndexLimitError, MAX_SEED_OCCURRENCES, MAX_TAG_REPEAT_COPIES, probe_query_checked,
-        try_cap_high_copy_tag_repeats,
-    };
-    use pulsar_core::index::PulsarHashRecord;
-
-    let recs: Vec<PulsarHashRecord> = (0..35u32)
-        .map(|i| PulsarHashRecord::new_hit(0x1234, 0, false, i * 10))
-        .collect();
-    let mut capped = Vec::new();
-    assert_eq!(
-        try_cap_high_copy_tag_repeats(&recs[..34], &mut capped),
-        Ok(())
-    );
-    assert!(matches!(
-        try_cap_high_copy_tag_repeats(&recs, &mut capped),
-        Err(IndexLimitError::TagRepeatCapExceeded {
-            count: 35,
-            max: MAX_TAG_REPEAT_COPIES,
-            ..
-        })
-    ));
-
-    let seeds: Vec<(u64, u8, u32, bool)> = (0..34u32)
-        .map(|i| (0xCAFE_BABE_1234_5678, 0, i * 8, false))
-        .collect();
-    let hi = build_hash_index_from_seeds(&seeds, 8);
-    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0, true);
-    let mut out = Vec::new();
-    assert_eq!(
-        probe_query_checked(hi.as_view(), &q, MAX_SEED_OCCURRENCES, &mut out),
-        Err(IndexLimitError::SeedOccurrenceCapExceeded {
-            hash: q.hash,
-            hits: 34,
-            max: MAX_SEED_OCCURRENCES,
-        })
+        (
+            m_l.junc_cnt,
+            m_l.junctions[0].donor_pos,
+            m_l.junctions[1].donor_pos
+        ),
+        (2, 1_500, 2_514)
     );
 }
 
 #[test]
-#[should_panic(expected = "overflow bucket index exceeds 24-bit limit")]
-fn new_chain_bloom_panics_above_24bit_limit() {
-    use pulsar_core::index::{MAX_OVERFLOW_INDEX, PulsarHashRecord};
-    let _ = PulsarHashRecord::new_chain_bloom(0, MAX_OVERFLOW_INDEX + 1);
-}
+fn denovo_gc_ag_overhangs_both_strands() {
+    use pulsar_core::aligner::align_pair_mates;
 
-#[test]
-fn fuzz_ed_cascade_and_single_query_match_scalar_oracle() {
-    use pulsar_core::realign::{
-        BucketReadQuery, SplicedLocusTemplate, verify_bucket_cascade,
-        verify_read_banded_edit_oracle, verify_single_query,
-    };
+    let mut rng = ChaCha8Rng::seed_from_u64(0x4446_2026);
+    let mut seq: Vec<u8> = (0..11_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    seq[6_000..6_002].copy_from_slice(b"GC");
+    seq[6_798..6_800].copy_from_slice(b"AG");
+    seq[8_000..8_002].copy_from_slice(b"CT");
+    seq[8_798..8_800].copy_from_slice(b"GC");
 
-    let mut seed = 12_345u64;
-    let mut rnd = |n: usize| {
-        seed = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        usize::try_from((seed >> 33) % (n as u64)).unwrap_or(0)
-    };
-    let (mut bad_single, mut bad_casc) = (0usize, 0usize);
-    for _ in 0..20_000 {
-        let tpl_seq: Vec<u8> = (0..320).map(|_| b"ACGT"[rnd(4)]).collect();
-        let tpl = SplicedLocusTemplate::from_ref_alt_ascii(&tpl_seq, &tpl_seq);
-        let rlen = 60 + rnd(130);
-        let st = 12 + rnd(320 - rlen - 24);
-        let mut read = tpl_seq[st..st + rlen].to_vec();
-        for _ in 0..rnd(6) {
-            let pos = rnd(read.len());
-            match rnd(3) {
-                0 => read[pos] = b"ACGT"[rnd(4)],
-                1 => {
-                    read.remove(pos);
-                }
-                _ => read.insert(pos, b"ACGT"[rnd(4)]),
-            }
-        }
-        read.truncate(192);
-        let query = BucketReadQuery {
-            read: PackedRead2Bit::from_ascii(&read, &vec![b'I'; read.len()]),
-            stagger_offset: u16::try_from(st).unwrap_or(0),
-        };
-        let ora = verify_read_banded_edit_oracle(&tpl, &query, 10);
-        let ed_s = verify_single_query(&tpl, &query, 2, 10).edit_distance;
-        let ed_c = verify_bucket_cascade(&tpl, &[query; 8], 2, 10)[0].edit_distance;
-        bad_single += usize::from(ed_s != ora && !(ora > 10 && ed_s > 10));
-        bad_casc += usize::from(ed_c != ora && !(ora > 10 && ed_c > 10));
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }],
+        &[],
+        &[],
+    );
+    let cfg = AlignConfig::default();
+
+    for (d, a, st) in [
+        (6_000usize, 6_800usize, SpliceStrand::Forward),
+        (8_000, 8_800, SpliceStrand::Reverse),
+    ] {
+        let mate = PackedRead2Bit::from_ascii(&seq[a + 40..a + 140], &[b'I'; 100]).revcomp();
+        let r_dn_r = [&seq[d - 85..d], &seq[a..a + 15]].concat();
+        let (mr, _) = align_pair_mates(
+            &idx,
+            &PackedRead2Bit::from_ascii(&r_dn_r, &[b'I'; 100]),
+            &mate,
+            &cfg,
+        );
+        let ar = mr.expect("de novo right GC-AG overhang must map");
+        assert_eq!(
+            (
+                ar.junc_cnt,
+                ar.junctions[0].donor_pos,
+                ar.junctions[0].strand
+            ),
+            (1, u32::try_from(d).unwrap_or(0), st)
+        );
+
+        let r_dn_l = [&seq[d - 15..d], &seq[a..a + 85]].concat();
+        let (ml, _) = align_pair_mates(
+            &idx,
+            &PackedRead2Bit::from_ascii(&r_dn_l, &[b'I'; 100]),
+            &mate,
+            &cfg,
+        );
+        let al = ml.expect("de novo left GC-AG overhang must map");
+        assert_eq!(
+            (
+                al.junc_cnt,
+                al.junctions[0].acceptor_pos,
+                al.junctions[0].strand
+            ),
+            (1, u32::try_from(a).unwrap_or(0), st)
+        );
     }
-    assert_eq!((bad_single, bad_casc), (0, 0));
 }

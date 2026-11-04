@@ -198,37 +198,85 @@ fn verify_index_and_align_cli(bin: &str, tmp: &Path) {
             &tmp.join("ref.fa").display().to_string(),
             "--gtf",
             &tmp.join("genes.gtf").display().to_string(),
-            "-o",
+            "--out",
             &idx_p.display().to_string(),
         ])
         .output();
     assert!(idx_out.is_ok_and(|o| o.status.success()));
     assert!(idx_p.exists());
 
-    let aln_sam = tmp.join("cmd_align.sam");
+    let sam_file = tmp.join("cmd_align.sam");
+    let bam_file = tmp.join("cmd_align.bam");
+    let aln_fraser = tmp.join("cmd_align_fraser.tsv");
+    let aln_counts = tmp.join("cmd_align_counts.tsv");
     let aln_out = Command::new(bin)
         .args([
             "align",
             "--preset",
             "sr",
+            "--threads",
+            "2",
             "--fasta",
             &tmp.join("ref.fa").display().to_string(),
+            "--index",
+            &idx_p.display().to_string(),
             "--gtf",
             &tmp.join("genes.gtf").display().to_string(),
-            "--pair",
+            "--fq1",
             &tmp.join("r1.fq").display().to_string(),
+            "--fq2",
             &tmp.join("r2.fq").display().to_string(),
-            "-o",
-            &aln_sam.display().to_string(),
+            "--out-sam",
+            &sam_file.display().to_string(),
+            "--out-bam",
+            &bam_file.display().to_string(),
+            "--out-fraser",
+            &aln_fraser.display().to_string(),
+            "--out-counts",
+            &aln_counts.display().to_string(),
         ])
         .output();
     assert!(aln_out.is_ok_and(|o| o.status.success()));
-    let sam_text = fs::read_to_string(&aln_sam).unwrap_or_default();
+    for p in [&sam_file, &bam_file, &aln_fraser, &aln_counts] {
+        assert!(p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 0));
+    }
+    let sam_text = fs::read_to_string(&sam_file).unwrap_or_default();
     assert!(sam_text.contains("@PG\tID:pulsar\tPN:pulsar\tVN:"));
     assert!(sam_text.contains("DS:config_sha256="));
-    let prov_p = Path::new(&format!("{}.prov.json", aln_sam.display())).to_path_buf();
-    let cfg_p = Path::new(&format!("{}.config.toml", aln_sam.display())).to_path_buf();
+    let prov_p = Path::new(&format!("{}.prov.json", sam_file.display())).to_path_buf();
+    let cfg_p = Path::new(&format!("{}.config.toml", sam_file.display())).to_path_buf();
     assert!(prov_p.exists() && cfg_p.exists());
+    verify_align_cli_rejects_invalid_flag_combinations(bin, tmp);
+}
+
+fn verify_align_cli_rejects_invalid_flag_combinations(bin: &str, tmp: &Path) {
+    let ref_fa = tmp.join("ref.fa").display().to_string();
+    let r1 = tmp.join("r1.fq").display().to_string();
+    let r2 = tmp.join("r2.fq").display().to_string();
+    let bad_both = Command::new(bin)
+        .args([
+            "align", "--fasta", &ref_fa, "--pair", &r1, &r2, "--long", &r1,
+        ])
+        .output();
+    assert!(bad_both.is_ok_and(|o| !o.status.success()));
+
+    let bad_long_bam = Command::new(bin)
+        .args([
+            "align",
+            "--fasta",
+            &ref_fa,
+            "--long",
+            &r1,
+            "-o",
+            &tmp.join("bad_long.bam").display().to_string(),
+        ])
+        .output();
+    assert!(bad_long_bam.is_ok_and(|o| !o.status.success()));
+
+    let stdout_long = Command::new(bin)
+        .args(["align", "--fasta", &ref_fa, "--long", &r1])
+        .output();
+    assert!(stdout_long.is_ok_and(|o| o.status.success() && !o.stdout.is_empty()));
 }
 
 fn verify_long_bench_cli(bin: &str, tmp: &Path) {

@@ -22,7 +22,7 @@ pub const MAX_TEMPLATE_LEN: usize = 320;
 /// Tier of the abridged realignment cascade that resolved a bucketed read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealignTier {
-    /// Tier 0: 8-read horizontal AVX-512 `u64x8` funnel-shift + dual-bitplane VCF Hamming (`0` indels).
+    /// Tier 0: 8-read horizontal AVX-512 `u64x8` funnel-shift (`_mm512_shrdv_epi64` + `_mm512_popcnt_epi64`) + dual-bitplane VCF Hamming (`0` indels).
     Tier0HammingVcf,
     /// Tier 1A: Bit-parallel `XOR + tzcnt` Micro-WFA (`s <= 3` indels/edits).
     Tier1AMicroWfa,
@@ -182,6 +182,9 @@ impl SplicedLocusTemplate {
     #[inline]
     #[must_use]
     pub const fn matches_at(&self, pos: usize, q_lo: u64, q_hi: u64) -> bool {
+        if pos >= MAX_TEMPLATE_LEN {
+            return false;
+        }
         let w = pos >> 6;
         let b = pos & 63;
         if ((self.valid_mask[w] >> b) & 1) == 0 {
@@ -337,9 +340,6 @@ pub fn verify_single_query(
         res.tier = RealignTier::Tier1AMicroWfa;
         return res;
     }
-    if band <= 3 {
-        return res;
-    }
     realign_myers::solve_tier1b_scalar(tpl, query, band, &mut res);
     res
 }
@@ -487,6 +487,20 @@ pub const fn unscale_flat_coord(scaled: u32, shift: u8) -> u64 {
     (scaled as u64) << shift
 }
 
+#[inline]
+#[expect(
+    clippy::integer_division,
+    clippy::cast_possible_truncation,
+    reason = "proportional overlap scaling <= 255"
+)]
+const fn dedup_overlap_u8(lo_v: u8, hi_v: u8, ov_bp: u32, hi_tot_bp: u32) -> u8 {
+    if lo_v == 0 || hi_v == 0 || ov_bp == 0 || hi_tot_bp == 0 {
+        return lo_v.saturating_add(hi_v);
+    }
+    let non_ov = hi_tot_bp.saturating_sub(ov_bp);
+    lo_v.saturating_add((((hi_v as u32) * non_ov) / hi_tot_bp) as u8)
+}
+
 /// Merge two colinear/overlapping tile [`MateAlignment`]s on the same chromosome and strand (`#38`).
 #[must_use]
 pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option<MateAlignment> {
@@ -499,34 +513,56 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
         (b, a)
     };
     let last_idx = usize::from(lo.span_cnt - 1);
-    let hi_first = hi.spans[0];
-    if hi_first.start > lo.spans[last_idx].end.saturating_add(4)
-        || hi_first.end < lo.spans[last_idx].start
-    {
+    let (lo_last, hi_first) = (lo.spans[last_idx], hi.spans[0]);
+    if hi_first.start > lo_last.end.saturating_add(4) || hi_first.end < lo_last.start {
         return None;
     }
-    lo.spans[last_idx].start = lo.spans[last_idx].start.min(hi_first.start);
-    lo.spans[last_idx].end = lo.spans[last_idx].end.max(hi_first.end);
+    let ov_bp = lo_last
+        .end
+        .min(hi_first.end)
+        .saturating_sub(lo_last.start.max(hi_first.start));
+    let (new_s, new_e) = (
+        lo_last.start.min(hi_first.start),
+        lo_last.end.max(hi_first.end),
+    );
+    let (lo_len, hi_f_len) = (lo_last.end - lo_last.start, hi_first.end - hi_first.start);
+    let lo_ed =
+        u8::try_from(lo_len.saturating_sub(u32::from(lo_last.matched_bases))).unwrap_or(255);
+    let hi_ed =
+        u8::try_from(hi_f_len.saturating_sub(u32::from(hi_first.matched_bases))).unwrap_or(255);
+    let m_ed = u32::from(dedup_overlap_u8(lo_ed, hi_ed, ov_bp, hi_f_len));
+    let m_mb = u16::try_from((new_e - new_s).saturating_sub(m_ed)).unwrap_or(u16::MAX);
+    lo.spans[last_idx] = crate::splicing::AlignedSpan::new(new_s, new_e, m_mb);
     for &sp in &hi.spans[1..usize::from(hi.span_cnt)] {
         let idx = usize::from(lo.span_cnt);
         if idx < MAX_MATE_SPANS {
-            lo.spans[idx] = sp;
-            lo.span_cnt += 1;
+            (lo.spans[idx], lo.span_cnt) = (sp, lo.span_cnt + 1);
         }
     }
     for &jn in &hi.junctions[..usize::from(hi.junc_cnt)] {
         let j_cnt = usize::from(lo.junc_cnt);
-        let exists = lo.junctions[..j_cnt]
-            .iter()
-            .any(|x| x.donor_pos == jn.donor_pos && x.acceptor_pos == jn.acceptor_pos);
-        if !exists && j_cnt < MAX_MATE_JUNCS {
-            lo.junctions[j_cnt] = jn;
-            lo.junc_cnt += 1;
+        if j_cnt < MAX_MATE_JUNCS
+            && !lo.junctions[..j_cnt]
+                .iter()
+                .any(|x| x.donor_pos == jn.donor_pos && x.acceptor_pos == jn.acceptor_pos)
+        {
+            (lo.junctions[j_cnt], lo.junc_cnt) = (jn, lo.junc_cnt + 1);
         }
     }
-    lo.edit_distance = lo.edit_distance.saturating_add(hi.edit_distance);
-    lo.core_edits = lo.core_edits.saturating_add(hi.core_edits);
-    lo.alt_matches = lo.alt_matches.saturating_add(hi.alt_matches);
+    let (s_cnt, j_cnt) = (usize::from(lo.span_cnt), usize::from(lo.junc_cnt));
+    crate::aligner_long_cigar::sync_junction_anchors(
+        &lo.spans[..s_cnt],
+        &mut lo.junctions[..j_cnt],
+    );
+    let hi_tot: u32 = hi.spans[..usize::from(hi.span_cnt)]
+        .iter()
+        .map(|s| s.end - s.start)
+        .sum();
+    let add_r = u32::from(hi.r_end.saturating_sub(hi.r_start)).saturating_sub(ov_bp);
+    lo.r_end = u8::try_from(u32::from(lo.r_end).saturating_add(add_r).min(255)).unwrap_or(u8::MAX);
+    lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
+    lo.core_edits = dedup_overlap_u8(lo.core_edits, hi.core_edits, ov_bp, hi_tot);
+    lo.alt_matches = dedup_overlap_u8(lo.alt_matches, hi.alt_matches, ov_bp, hi_tot);
     Some(lo)
 }
 

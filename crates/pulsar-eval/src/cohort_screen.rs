@@ -9,7 +9,7 @@ pub use pulsar_core::quant::{
     detect_toxic_exons_and_nmd,
 };
 use pulsar_core::splicing::{
-    Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey,
+    Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -142,6 +142,20 @@ where
     }
 }
 
+fn has_junction_within_tol(
+    sorted: &[(u8, u32, u32)],
+    (c, d, a): (u8, u32, u32),
+    tol_bp: u32,
+) -> bool {
+    let lo_d = d.saturating_sub(tol_bp);
+    let hi_d = d.saturating_add(tol_bp);
+    let start = sorted.partition_point(|&(sc, sd, _)| (sc, sd) < (c, lo_d));
+    sorted[start..]
+        .iter()
+        .take_while(|&&(sc, sd, _)| sc == c && sd <= hi_d)
+        .any(|&(_, _, sa)| sa.abs_diff(a) <= tol_bp)
+}
+
 /// Compare predicted `(chrom_id, donor, acceptor)` splice junctions against an oracle set (`#7`).
 #[must_use]
 #[expect(
@@ -157,21 +171,18 @@ pub fn compute_junction_set_comparison(
     let exact_recall = ratio_f64(exact_tp, oracle_set.len());
     let exact_f1 = harmonic_f1(exact_precision, exact_recall);
 
-    let relaxed_matches = pulsar_set
+    let mut pulsar_sorted: Vec<(u8, u32, u32)> = pulsar_set.iter().copied().collect();
+    pulsar_sorted.sort_unstable();
+    let mut oracle_sorted: Vec<(u8, u32, u32)> = oracle_set.iter().copied().collect();
+    oracle_sorted.sort_unstable();
+
+    let relaxed_matches = pulsar_sorted
         .iter()
-        .filter(|&&(c, d, a)| {
-            oracle_set
-                .iter()
-                .any(|&(oc, od, oa)| oc == c && od.abs_diff(d) <= 10 && oa.abs_diff(a) <= 10)
-        })
+        .filter(|&&j| has_junction_within_tol(&oracle_sorted, j, 10))
         .count();
-    let relaxed_recalled = oracle_set
+    let relaxed_recalled = oracle_sorted
         .iter()
-        .filter(|&&(oc, od, oa)| {
-            pulsar_set
-                .iter()
-                .any(|&(c, d, a)| c == oc && od.abs_diff(d) <= 10 && oa.abs_diff(a) <= 10)
-        })
+        .filter(|&&j| has_junction_within_tol(&pulsar_sorted, j, 10))
         .count();
     let relaxed_precision = ratio_f64(relaxed_matches, pulsar_set.len());
     let relaxed_recall = ratio_f64(relaxed_recalled, oracle_set.len());
@@ -193,8 +204,8 @@ pub fn compute_junction_set_comparison(
 }
 
 #[inline]
-const fn pack_splice_site(chrom_id: u8, pos: u32) -> u64 {
-    ((chrom_id as u64) << 32) | (pos as u64)
+const fn pack_splice_site(chrom_id: u8, pos: u32, strand: SpliceStrand) -> u64 {
+    ((chrom_id as u64) << 34) | ((strand as u64) << 32) | (pos as u64)
 }
 
 type SampleIndexedRows = (
@@ -232,14 +243,19 @@ struct CohortSpliceCsr {
 fn index_sample_rows(s_idx: usize, rows: &[Fraser2JaccardRow]) -> SampleIndexedRows {
     let (mut j_v, mut d_v, mut a_v) = (Vec::new(), Vec::new(), Vec::new());
     for &r in rows {
-        let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
+        let (cid, d, a, st) = (
+            r.key.chrom_id(),
+            r.key.donor_pos(),
+            r.key.acceptor_pos(),
+            r.key.strand(),
+        );
         j_v.push((r.key, (s_idx, r)));
         d_v.push((
-            pack_splice_site(cid, d),
+            pack_splice_site(cid, d, st),
             (s_idx, r.donor_split_sum, r.unsplit_donor),
         ));
         a_v.push((
-            pack_splice_site(cid, a),
+            pack_splice_site(cid, a, st),
             (s_idx, r.acceptor_split_sum, r.unsplit_acceptor),
         ));
     }
@@ -338,8 +354,8 @@ fn collect_active_samples_for_junction(
     obs.clear();
     let key = csr.junctions.keys[k_idx];
     let (d_k, a_k) = (
-        pack_splice_site(key.chrom_id(), key.donor_pos()),
-        pack_splice_site(key.chrom_id(), key.acceptor_pos()),
+        pack_splice_site(key.chrom_id(), key.donor_pos(), key.strand()),
+        pack_splice_site(key.chrom_id(), key.acceptor_pos(), key.strand()),
     );
     let mut j_s = csr.junctions.slice_at(k_idx);
     let (mut d_s, mut a_s) = (
@@ -359,7 +375,7 @@ fn collect_active_samples_for_junction(
         let (row, denom) = if s_j == s_idx {
             let r = j_s[0].1;
             j_s = &j_s[1..];
-            let d = (r.donor_split_sum + r.acceptor_split_sum - r.split_count)
+            let d = (r.donor_split_sum + r.acceptor_split_sum).saturating_sub(r.split_count)
                 + (r.unsplit_donor + r.unsplit_acceptor);
             (r, d)
         } else {

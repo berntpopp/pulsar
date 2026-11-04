@@ -172,9 +172,13 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
 
     let parsed = read_bam_fragments(&tmp, 0).unwrap_or_default();
     let _ = fs::remove_file(&tmp);
-    assert_eq!(parsed.primary_records, 3);
-    assert_eq!(parsed.fragments.len(), 2);
-    assert!(parsed.fragments.iter().any(|f| !f.junctions.is_empty()));
+    assert_eq!((parsed.primary_records, parsed.fragments.len()), (3, 2));
+    assert!(parsed.fragments.iter().any(|f| {
+        f.haplotype == pulsar_core::splicing::HaplotypeTag::AltH1
+            && f.junctions
+                .first()
+                .is_some_and(|j| j.strand == SpliceStrand::Forward)
+    }));
 
     let cram_tmp = std::env::temp_dir().join(format!("pulsar_cram_rt_{}.cram", std::process::id()));
     assert!(write_paired_cram_file(&cram_tmp, &contigs, &pairs, &mates).is_ok());
@@ -199,7 +203,7 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     let tmp = std::env::temp_dir().join(format!("pulsar_idx_rt_{}.pidx", std::process::id()));
     let mut b0 = PulsarHashBucket::EMPTY;
     b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);
-    let primary = vec![b0; 4];
+    let primary = vec![b0; 64];
     let overflow = vec![PulsarHashBucket::EMPTY; 2];
     let blocks = RefAltCacheBlock::encode_reference_with_snps(&b"ACGT".repeat(32), &[None; 128]);
 
@@ -209,10 +213,14 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     assert!(m.len() >= 64);
     let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
     assert_eq!(hdr.total_seeds, 42);
-    assert_eq!(pri.len(), 4);
+    assert_eq!(pri.len(), 64);
     assert_eq!(ov.len(), 2);
     assert_eq!(blk.len(), 1);
     assert_eq!(pri[0].records[0].flat_coord(), 123_456);
+
+    write_pidx_raw_tables(&tmp, &vec![b0; 100], &overflow, &blocks, 42)?;
+    let non_pow2_map = MmapFile::open_huge(&tmp)?;
+    assert!(view_pidx_tables(&non_pow2_map).is_err());
 
     fs::write(&tmp, b"short")?;
     assert!(MmapFile::open_huge(&tmp).is_err());
@@ -221,6 +229,7 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     assert!(view_pidx_tables(&bad_map).is_err());
     let _ = fs::remove_file(&tmp);
 
+    assert!(HugePageBuffer::<u64>::new_zeroed(usize::MAX, PageMode::Standard4K).is_err());
     let mut hbuf = HugePageBuffer::<PulsarHashBucket>::new_zeroed(8, PageMode::Standard4K)?;
     assert_eq!(hbuf.len(), 8);
     assert!(!hbuf.is_empty());
@@ -246,5 +255,93 @@ fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
     assert_eq!(long_recs.len(), 1);
     assert_eq!(long_recs[0].id, "long_read_1");
     assert_eq!(long_recs[0].seq.len(), 1_000);
+    Ok(())
+}
+
+#[test]
+fn offline_vcf_gt_mnp_and_gtf_par_transcript_tests() -> std::io::Result<()> {
+    let pid = std::process::id();
+    let vcf_tmp = std::env::temp_dir().join(format!("pulsar_unit_{pid}.vcf"));
+    let vcf_body = "\
+##fileformat=VCFv4.3
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+chr1\t10\t.\tA\tG\t60\tPASS\t.\tGT\t0/0
+chr1\t20\t.\tC\tT\t60\tPASS\t.\tGT\t./.
+chr1\t30\t.\tG\tA\t60\tPASS\t.\tGT\t0|1
+chr1\t40\t.\tT\t*,C\t60\tPASS\t.\tGT\t1/2
+chr1\t45\t.\tG\tA,*\t60\tPASS\t.\tGT\t0/2
+chr1\t50\t.\tACG\tATG\t60\tPASS\t.\tGT\t1|0
+chr1\t60\t.\tACG\tA\t60\tPASS\t.\tGT\t0/1
+";
+    fs::write(&vcf_tmp, vcf_body)?;
+    let vset = read_vcf_variants(&vcf_tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&vcf_tmp);
+    let snps = vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default();
+    assert_eq!(
+        snps,
+        vec![(29, b'G', b'a'), (39, b'T', b'C'), (50, b'C', b'T')]
+    );
+    let indels = &vset.indels_by_chrom["chr1"];
+    assert_eq!(indels.len(), 1);
+    assert_eq!(
+        (indels[0].pos_0b, indels[0].ref_allele.as_slice()),
+        (59, &b"ACG"[..])
+    );
+
+    let gtf_tmp = std::env::temp_dir().join(format!("pulsar_unit_{pid}.gtf"));
+    let gtf_body = "\
+chrX\tENSEMBL\texon\t101\t200\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
+chrX\tENSEMBL\texon\t301\t400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
+chrY\tENSEMBL\texon\t1001\t1100\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
+chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
+";
+    fs::write(&gtf_tmp, gtf_body)?;
+    let (txs, juncs) = read_gtf_transcripts(&gtf_tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&gtf_tmp);
+    assert_eq!(txs.len(), 2);
+    assert_eq!(
+        (&*txs[0].transcript_id, &*txs[0].chrom),
+        ("ENST_PAR1", "chrX")
+    );
+    assert_eq!(
+        (&*txs[1].transcript_id, &*txs[1].chrom),
+        ("ENST_PAR1_chrY", "chrY")
+    );
+    assert_eq!(
+        (txs[0].exons.len(), txs[1].exons.len(), juncs.len()),
+        (2, 2, 2)
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_fasta_and_fastq_validation_tests() -> std::io::Result<()> {
+    let pid = std::process::id();
+    let fa_tmp = std::env::temp_dir().join(format!("pulsar_bad_{pid}.fa"));
+    fs::write(&fa_tmp, "ACGT\n>chr1\nACGT\n")?;
+    assert!(read_fasta(&fa_tmp).is_err());
+    fs::write(&fa_tmp, ">\nACGT\n")?;
+    assert!(read_fasta(&fa_tmp).is_err());
+    fs::write(&fa_tmp, "   \n\n")?;
+    assert!(read_fasta(&fa_tmp).is_err());
+    let _ = fs::remove_file(&fa_tmp);
+
+    let r1_tmp = std::env::temp_dir().join(format!("pulsar_u1_{pid}.fq"));
+    let r2_tmp = std::env::temp_dir().join(format!("pulsar_u2_{pid}.fq"));
+    fs::write(&r1_tmp, "\n\n@readA/1\nACGT\n+\nIIII\n")?;
+    fs::write(&r2_tmp, "\n@readA/2\nTGCA\n+\nIIII\n")?;
+    let ok_pairs = read_fastq_pairs(&r1_tmp, &r2_tmp, None).map_err(std::io::Error::other)?;
+    assert_eq!(ok_pairs.len(), 1);
+    assert_eq!(ok_pairs[0].id, "readA");
+
+    fs::write(&r2_tmp, "@readB/2\nTGCA\n+\nIIII\n")?;
+    assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+
+    fs::write(&r2_tmp, "@readA/2\nTGCA\n-\nIIII\n")?;
+    assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+
+    fs::write(&r2_tmp, "@readA/2\nTGCA\n+\nIII\n")?;
+    assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+    let _ = (fs::remove_file(&r1_tmp), fs::remove_file(&r2_tmp));
     Ok(())
 }

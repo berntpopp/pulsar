@@ -1,8 +1,9 @@
-//! Pure-Rust reference-delta columnar `CRAM` v3.0 encoder and decoder for `PULSAR`.
+//! Pure-Rust reference-delta columnar `CRAM` container encoder and decoder for `PULSAR`.
 //!
-//! Organizes coordinate-sorted paired-end alignments into 4 homogeneous columnar streams
-//! (`qname_stream`, `coord_flags_stream`, `spans_cigar_stream`, `ref_diff_qual_stream`)
-//! per slice container before `Deflate` (`Compression::best()`) compression.
+//! Implements PULSAR's columnar container framing with a `CRAM 3.0` header preamble and
+//! `samtools`-compatible `@SQ` reference dictionary, organizing coordinate-sorted paired-end
+//! alignments into 4 homogeneous columnar streams (`qname_stream`, `coord_flags_stream`,
+//! `spans_cigar_stream`, `ref_diff_qual_stream`) per slice container before `Deflate` compression.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -19,16 +20,17 @@ use pulsar_core::splicing::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::bam_min::BamFragmentSummary;
+use crate::bam_min::{BamFragmentSummary, record_mate_observation};
 use crate::error::IoError;
 use crate::fasta::FastaContig;
 use crate::fastq::FastqPair;
 use crate::ga4gh::format_sam_header;
 
-/// 26-byte `CRAM` v3.0 file definition header (`CRAM` magic + `3.0` version + 20-byte format ID).
+/// 26-byte PULSAR columnar container header with `CRAM` v3.0 magic preamble and format ID.
 pub const CRAM_FILE_DEF: [u8; 26] = *b"CRAM\x03\x00pulsar-cram-v3.0    ";
 
 const SLICE_PAIRS_CHUNK: usize = 4_096;
+const MAX_CRAM_STREAM_BYTES: usize = 256 * 1024 * 1024;
 type ColumnarStreams = [Vec<u8>; 4];
 
 /// Write paired-end alignments to a coordinate-sorted reference-delta columnar `.cram` v3.0 file.
@@ -118,18 +120,12 @@ fn read_cram_inner(path: &Path, contigs: &[FastaContig]) -> io::Result<BamFragme
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "corrupt CRAM v3.0 slice"))?;
     }
 
-    let mut keys: Vec<(String, u8)> = grouped.keys().cloned().collect();
-    keys.sort_unstable();
-    let fragments = keys
-        .into_iter()
-        .filter_map(|k| grouped.remove(&k))
-        .collect();
-    Ok(BamFragmentSummary {
+    Ok(BamFragmentSummary::from_maps(
         ref_names,
         primary_records,
-        fragments,
-        frag_loci_by_qname: loci,
-    })
+        grouped,
+        loci,
+    ))
 }
 
 fn write_deflate_stream(wtr: &mut impl Write, raw: &[u8]) -> io::Result<()> {
@@ -144,10 +140,26 @@ fn write_deflate_stream(wtr: &mut impl Write, raw: &[u8]) -> io::Result<()> {
 fn read_deflate_stream(rdr: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut sz = [0u8; 4];
     rdr.read_exact(&mut sz)?;
-    let mut compressed = vec![0u8; u32::from_le_bytes(sz) as usize];
+    let comp_len = u32::from_le_bytes(sz) as usize;
+    if comp_len > MAX_CRAM_STREAM_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "CRAM stream compressed length exceeds 256 MiB limit",
+        ));
+    }
+    let mut compressed = vec![0u8; comp_len];
     rdr.read_exact(&mut compressed)?;
-    let mut out = Vec::with_capacity(compressed.len() * 3);
-    DeflateDecoder::new(&compressed[..]).read_to_end(&mut out)?;
+    let raw_cap = comp_len.saturating_mul(3).min(16 * 1024 * 1024);
+    let mut out = Vec::with_capacity(raw_cap);
+    DeflateDecoder::new(&compressed[..])
+        .take((MAX_CRAM_STREAM_BYTES as u64) + 1)
+        .read_to_end(&mut out)?;
+    if out.len() > MAX_CRAM_STREAM_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "CRAM stream uncompressed length exceeds 256 MiB limit",
+        ));
+    }
     Ok(out)
 }
 
@@ -472,7 +484,7 @@ fn inferred_aligned_len(r_start: u8, spans: &[AlignedSpan]) -> usize {
     usize::from(r_start)
         + spans
             .iter()
-            .map(|s| (s.end - s.start) as usize)
+            .map(|s| s.end.saturating_sub(s.start) as usize)
             .sum::<usize>()
 }
 
@@ -585,42 +597,11 @@ fn decode_slice_into_summary(
             consume_read_diff(&st[3], &mut d_cur, m.as_ref())?;
             if let Some((frag, _)) = m {
                 *primary_records += 1;
-                record_decoded_mate(&qname, frag, grouped, loci);
+                record_mate_observation(&qname, frag, grouped, loci);
             }
         }
     }
     Some(())
-}
-
-fn record_decoded_mate(
-    qname: &str,
-    m: FragmentObservation,
-    grouped: &mut FxHashMap<(String, u8), FragmentObservation>,
-    loci: &mut FxHashMap<String, (u8, u32, u32)>,
-) {
-    if let Some(first) = m.spans.first() {
-        let last_end = m.spans.last().map_or(first.end, |s| s.end);
-        let loc = loci
-            .entry(qname.to_owned())
-            .or_insert((m.chrom_id, first.start, last_end));
-        if loc.0 == m.chrom_id {
-            loc.1 = loc.1.min(first.start);
-            loc.2 = loc.2.max(last_end);
-        }
-    }
-    let entry = grouped
-        .entry((qname.to_owned(), m.chrom_id))
-        .or_insert_with(|| FragmentObservation {
-            chrom_id: m.chrom_id,
-            haplotype: HaplotypeTag::Unknown,
-            spans: Vec::new(),
-            junctions: Vec::new(),
-        });
-    if m.haplotype == HaplotypeTag::AltH1 {
-        entry.haplotype = HaplotypeTag::AltH1;
-    }
-    entry.spans.extend(m.spans);
-    entry.junctions.extend(m.junctions);
 }
 
 #[cfg(test)]

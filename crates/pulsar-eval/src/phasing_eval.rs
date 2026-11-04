@@ -4,18 +4,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_batch_with_phasing,
-};
+use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing};
 use pulsar_core::phasing::{AsjClass, NativePhasingReport, PhasingConfig};
-use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::read_long_fastq;
-use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::real_data::EvalError;
+pub(crate) use crate::real_data::{EvalError, load_bench_contigs, load_mapped_gtf};
 
 /// Per-cohort native VCF-free RNA phasing, `ADAR` `A-to-I`, and `ASJ`/`ASE` summary (`H8`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -151,7 +146,7 @@ pub fn run_h8_native_phasing_validation(
         .ok_or_else(|| EvalError::MissingData("empty chr22 FASTA".to_owned()))?;
     let (contig_name, contig_bases) = (first.name.clone(), first.seq.len());
     let txs = load_mapped_gtf(&gtf_path, &cname_map)?;
-    let index = VariantSplicedIndex::build(&contigs, &[], &txs);
+    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
 
     let mut cohorts = Vec::with_capacity(H8_SPECS.len());
     for (cid, proto, files, min_dp) in H8_SPECS {
@@ -312,52 +307,6 @@ fn eval_h8_cohort(
         circ_rnas: ph.refine_report.circ_rnas.len(),
         total_ms,
     })
-}
-
-pub(crate) fn load_mapped_gtf(
-    gtf_path: &Path,
-    cname_map: &FxHashMap<String, u8>,
-) -> Result<Vec<IndexTranscript>, EvalError> {
-    let (raw_txs, _) = read_gtf_transcripts(gtf_path)?;
-    let mut out = Vec::with_capacity(raw_txs.len());
-    for t in raw_txs {
-        if let Some(&chrom_id) = cname_map.get(&t.chrom) {
-            out.push(IndexTranscript {
-                chrom_id,
-                strand: t.strand,
-                exons: t.exons.into_iter().map(|e| (e.start, e.end)).collect(),
-            });
-        }
-    }
-    Ok(out)
-}
-
-pub(crate) fn load_bench_contigs(
-    fasta: &Path,
-    primary_only: bool,
-) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
-    let raw_contigs = read_fasta(fasta)?;
-    let (mut contigs, mut cname_map) = (Vec::new(), FxHashMap::default());
-    for c in raw_contigs {
-        if primary_only
-            && (c.name.contains('_') || c.name.starts_with("HLA-") || c.name.starts_with("EBV"))
-        {
-            continue;
-        }
-        if let Ok(cid) = u8::try_from(contigs.len()) {
-            cname_map.insert(c.name.clone(), cid);
-            if let Some(stripped) = c.name.strip_prefix("chr") {
-                cname_map.insert(stripped.to_owned(), cid);
-            } else {
-                cname_map.insert(format!("chr{}", c.name), cid);
-            }
-            contigs.push(IndexContig {
-                name: c.name,
-                seq: c.seq,
-            });
-        }
-    }
-    Ok((contigs, cname_map))
 }
 
 pub(crate) fn write_optional_phasing_outputs(

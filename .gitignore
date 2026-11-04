@@ -13,3 +13,5 @@
 __pycache__/
 .venv/
 docs/papers/
+.ua/
+.understand-anything/

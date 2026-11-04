@@ -172,22 +172,6 @@ impl PackedRead2Bit {
             (low | (plane[word + 1] << (64 - bit))) & mask
         }
     }
-
-    /// Extract a packed 2-bit `k`-mer (`<= 31` bp, 2 bits/base) at `pos`.
-    #[inline]
-    #[must_use]
-    pub fn kmer_2bit(&self, pos: usize, k: usize) -> Option<u64> {
-        if pos + k > usize::from(self.len) {
-            return None;
-        }
-        let hq = Self::slice_plane(&self.hq_mask, pos, k);
-        if hq != (1u64 << k) - 1 {
-            return None;
-        }
-        let lo = Self::slice_plane(&self.seq_lo, pos, k);
-        let hi = Self::slice_plane(&self.seq_hi, pos, k);
-        Some(interleave_2bit_u32(lo, hi, k))
-    }
 }
 
 /// Compact 16-byte routing header sorted in L2 cache (4 descriptors per 64-byte cache line).
@@ -220,6 +204,9 @@ impl BucketSortKey {
     #[inline]
     #[must_use]
     pub const fn primary_bucket(&self, num_buckets_log2: u32) -> usize {
+        if num_buckets_log2 == 0 {
+            return 0;
+        }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "num_buckets_log2 <= 20 fits in usize"
@@ -542,24 +529,6 @@ pub const fn revcomp_2bit_word(word: u64, k: usize) -> u64 {
     x = ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F);
     x = x.swap_bytes();
     x >> (64 - 2 * k)
-}
-
-#[inline]
-fn interleave_2bit_u32(lo: u64, hi: u64, k: usize) -> u64 {
-    let spread = |mut v: u64| -> u64 {
-        v &= 0xFFFF_FFFF;
-        v = (v | (v << 16)) & 0x0000_FFFF_0000_FFFF;
-        v = (v | (v << 8)) & 0x00FF_00FF_00FF_00FF;
-        v = (v | (v << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
-        v = (v | (v << 2)) & 0x3333_3333_3333_3333;
-        (v | (v << 1)) & 0x5555_5555_5555_5555
-    };
-    let mask = if 2 * k >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << (2 * k)) - 1
-    };
-    (spread(lo) | (spread(hi) << 1)) & mask
 }
 
 /// Bijective SplitMix64/Stafford13 finalizer (`0` collisions, uniform avalanche).

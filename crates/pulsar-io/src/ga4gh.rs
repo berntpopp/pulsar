@@ -102,14 +102,26 @@ impl Sha512Digest {
     }
 
     fn update_normalized_seq(&mut self, seq: &[u8]) {
-        for &b in seq {
-            if !b.is_ascii_whitespace() {
-                self.buf[self.buf_len] = b.to_ascii_uppercase();
-                self.buf_len += 1;
-                self.total_len += 1;
-                if self.buf_len == 128 {
-                    sha512_compress(&mut self.state, &self.buf);
-                    self.buf_len = 0;
+        for chunk in seq.chunks(128) {
+            if self.buf_len == 0
+                && let Ok(raw) = <&[u8; 128]>::try_from(chunk)
+                && !raw.iter().any(u8::is_ascii_whitespace)
+            {
+                let mut blk = *raw;
+                blk.make_ascii_uppercase();
+                sha512_compress(&mut self.state, &blk);
+                self.total_len += 128;
+                continue;
+            }
+            for &b in chunk {
+                if !b.is_ascii_whitespace() {
+                    self.buf[self.buf_len] = b.to_ascii_uppercase();
+                    self.buf_len += 1;
+                    self.total_len += 1;
+                    if self.buf_len == 128 {
+                        sha512_compress(&mut self.state, &self.buf);
+                        self.buf_len = 0;
+                    }
                 }
             }
         }
@@ -273,23 +285,24 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
     } else {
         spec.rname
     };
-    let seq_str = std::str::from_utf8(spec.seq).unwrap_or("*");
-    let seq_field = if seq_str.is_empty() { "*" } else { seq_str };
-    let qual_str = std::str::from_utf8(spec.qual).unwrap_or("*");
-    let qual_field = if qual_str.is_empty() { "*" } else { qual_str };
-
+    let seq_f = std::str::from_utf8(spec.seq)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*");
+    let qual_f = std::str::from_utf8(spec.qual)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*");
     if is_unmapped {
         let (qname, flag) = (spec.qname, spec.flag | 0x0004);
-        return format!("{qname}\t{flag}\t{rname}\t0\t0\t*\t*\t0\t0\t{seq_field}\t{qual_field}");
+        return format!("{qname}\t{flag}\t{rname}\t0\t0\t*\t*\t0\t0\t{seq_f}\t{qual_f}");
     }
-
     let pos = spec.spans.first().map_or(0, |s| s.start + 1);
     let cigar = build_cigar(spec.spans);
     let (qname, flag, mapq, ed) = (spec.qname, spec.flag, spec.mapq, spec.edit_distance);
     let mut record = format!(
-        "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t{seq_field}\t{qual_field}\tNM:i:{ed}"
+        "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t*\t0\t0\t{seq_f}\t{qual_f}\tNM:i:{ed}"
     );
-
     if spec.spans.len() > 1 {
         match spec.strand {
             SpliceStrand::Forward => record.push_str("\tXS:A:+"),
@@ -297,13 +310,11 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
         }
     }
-
     match spec.haplotype {
         HaplotypeTag::AltH1 => record.push_str("\tHP:i:1"),
         HaplotypeTag::RefH2 => record.push_str("\tHP:i:2"),
         HaplotypeTag::Unknown => {}
     }
-
     record
 }
 
@@ -420,12 +431,13 @@ fn resolve_mate_sam_fields<'a>(
         if m.is_proper_pair(o) {
             *flag |= 0x0002;
         }
-        let max_e = m.end_pos().max(o.end_pos());
-        let min_s = m.start_pos().min(o.start_pos());
-        let span = i64::from(max_e.saturating_sub(min_s));
+        let span = i64::from(
+            m.end_pos()
+                .max(o.end_pos())
+                .saturating_sub(m.start_pos().min(o.start_pos())),
+        );
         let is_left = m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first);
-        let tlen = if is_left { span } else { -span };
-        ("=", o.start_pos() + 1, tlen)
+        ("=", o.start_pos() + 1, if is_left { span } else { -span })
     } else {
         let rnext = chrom_names
             .get(usize::from(o.chrom_id))
@@ -540,27 +552,18 @@ fn find_nearest_vrs_variant(
                 .abs_diff(key.donor_pos())
                 .min(s.pos_0b.abs_diff(key.acceptor_pos()))
         })?;
-    let (d_don, d_acc) = (
-        i64::from(best.pos_0b) - i64::from(key.donor_pos()),
-        i64::from(best.pos_0b) - i64::from(key.acceptor_pos()),
-    );
+    let d_don = i64::from(best.pos_0b) - i64::from(key.donor_pos());
+    let d_acc = i64::from(best.pos_0b) - i64::from(key.acceptor_pos());
     let dist_i64 = if d_don.abs() <= d_acc.abs() {
         d_don
     } else {
         d_acc
     };
     let distance_bp = i32::try_from(dist_i64).unwrap_or(i32::MAX);
-    let ref_b = contig
-        .seq
-        .get(best.pos_0b as usize)
-        .copied()
-        .unwrap_or(b'N');
-    let (norm_pos, r_vec, a_vec) = normalize_vcf_allele(
-        &contig.seq,
-        best.pos_0b,
-        &[ref_b],
-        &[best.alt_base.to_ascii_uppercase()],
-    );
+    let ref_b = *contig.seq.get(best.pos_0b as usize).unwrap_or(&b'N');
+    let alt_up = [best.alt_base.to_ascii_uppercase()];
+    let (norm_pos, r_vec, a_vec) =
+        normalize_vcf_allele(&contig.seq, best.pos_0b, &[ref_b], &alt_up);
     let (ref_allele, alt_allele) = (
         String::from_utf8_lossy(&r_vec).into_owned(),
         String::from_utf8_lossy(&a_vec).into_owned(),
@@ -593,7 +596,10 @@ pub fn build_fraser2_records(
     outliers: &[Fraser2CohortOutlier],
     snps: &[IndexSnp],
 ) -> Vec<Fraser2SpliceRecord> {
-    let curies: Vec<String> = contigs.iter().map(|c| ga4gh_sq_curie(&c.seq)).collect();
+    if outliers.is_empty() {
+        return Vec::new();
+    }
+    let mut curies: Vec<Option<String>> = vec![None; contigs.len()];
     outliers
         .iter()
         .map(|o| {
@@ -602,10 +608,10 @@ pub fn build_fraser2_records(
             let chrom = contigs
                 .get(cid)
                 .map_or_else(|| format!("chr{cid}"), |c| c.name.clone());
-            let nearest_variant = contigs
-                .get(cid)
-                .zip(curies.get(cid))
-                .and_then(|(c, sq)| find_nearest_vrs_variant(c, sq, o, snps));
+            let nearest_variant = contigs.get(cid).and_then(|c| {
+                let sq = curies[cid].get_or_insert_with(|| ga4gh_sq_curie(&c.seq));
+                find_nearest_vrs_variant(c, sq, o, snps)
+            });
             let strand = match key.strand() {
                 SpliceStrand::Forward => '+',
                 SpliceStrand::Reverse => '-',

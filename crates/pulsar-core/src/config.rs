@@ -27,7 +27,7 @@ impl PulsarPreset {
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "sr" | "short-read" | "illumina" => Some(Self::Sr),
+            "sr" | "short-read" | "illumina" | "grch38_strict" | "grch38-strict" => Some(Self::Sr),
             "ont-drna" | "drna" => Some(Self::OntDrna),
             "ont-cdna" | "cdna" => Some(Self::OntCdna),
             "hifi" | "pacbio" | "isoseq" => Some(Self::Hifi),
@@ -154,6 +154,7 @@ impl PulsarConfig {
                 align.max_edits = 20;
             }
             PulsarPreset::Hifi => {
+                // `aligner_long` controls full-length long-read chaining; `max_edits` applies to short/tiled verification.
                 align.max_edits = 8;
                 phasing.min_af = 0.20;
                 phasing.max_af = 0.80;
@@ -223,7 +224,23 @@ impl PulsarConfig {
 
     /// Apply key-value overrides from a TOML configuration string, rejecting unknown keys (`#17`).
     pub fn apply_toml_str(&mut self, toml_text: &str) -> Result<(), String> {
+        // First pass: apply top-level `preset` first so earlier keys in TOML are not overwritten (#47).
         let mut section = "";
+        for (line_idx, raw_line) in toml_text.lines().enumerate() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = &line[1..line.len() - 1];
+            } else if section.is_empty()
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "preset"
+            {
+                let s = unquote_toml_str(v);
+                let p = PulsarPreset::parse(s)
+                    .ok_or_else(|| format!("line {}: unknown preset '{s}'", line_idx + 1))?;
+                *self = Self::from_preset(p);
+            }
+        }
+        section = "";
         for (line_idx, raw_line) in toml_text.lines().enumerate() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -242,7 +259,7 @@ impl PulsarConfig {
             let Some((k, v)) = line.split_once('=') else {
                 return Err(format!("line {}: expected key = value", line_idx + 1));
             };
-            self.apply_toml_kv(section, k.trim(), v.trim(), line_idx + 1)?;
+            self.apply_toml_kv(section, k.trim(), unquote_toml_str(v), line_idx + 1)?;
         }
         Ok(())
     }
@@ -256,10 +273,9 @@ impl PulsarConfig {
     ) -> Result<(), String> {
         match (section, key) {
             ("", "preset") => {
-                let s = val.trim_matches('"');
-                let p = PulsarPreset::parse(s)
-                    .ok_or_else(|| format!("line {line}: unknown preset '{s}'"))?;
-                *self = Self::from_preset(p);
+                let p = PulsarPreset::parse(val)
+                    .ok_or_else(|| format!("line {line}: unknown preset '{val}'"))?;
+                p.as_str().clone_into(&mut self.preset);
             }
             ("", "seed") => self.seed = parse_u64(val, line)?,
             ("", "threads") => self.threads = parse_usize(val, line)?,
@@ -316,6 +332,10 @@ impl PulsarConfig {
     }
 }
 
+fn unquote_toml_str(v: &str) -> &str {
+    v.trim().trim_matches(|c| c == '"' || c == '\'')
+}
+
 fn parse_u8(v: &str, line: usize) -> Result<u8, String> {
     v.parse::<u8>()
         .map_err(|e| format!("line {line}: invalid u8 '{v}': {e}"))
@@ -353,7 +373,8 @@ const SHA256_K: [u32; 64] = [
     0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
-fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+/// Compress a single 64-byte FIPS 180-4 SHA-256 message block into `state`.
+pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (slot, chunk) in w.iter_mut().take(16).zip(block.as_chunks::<4>().0) {
         *slot = u32::from_be_bytes(*chunk);
@@ -455,6 +476,21 @@ mod tests {
             parsed
                 .apply_toml_str("[phasing]\nunknown_knob = 123\n")
                 .is_err()
+        );
+
+        let mut reordered = PulsarConfig::default();
+        assert!(
+            reordered
+                .apply_toml_str("seed = 99\nthreads = 4\npreset = 'grch38_strict'\n")
+                .is_ok()
+        );
+        assert_eq!(reordered.seed, 99);
+        assert_eq!(reordered.threads, 4);
+        assert_eq!(
+            PulsarConfig::from_preset(PulsarPreset::Hifi)
+                .align
+                .max_edits,
+            8
         );
     }
 }

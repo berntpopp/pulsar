@@ -41,8 +41,8 @@ def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
 
 def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
     pulsar_meta = prov.get("pulsar", {})
-    git_sha = pulsar_meta.get("git_sha", "82bedbc")
-    host = prov.get("host", {}).get("hostname", "hpc-node")
+    git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
+    host = prov.get("host", {}).get("hostname", data.get("hostname", "unknown"))
     gt = data.get("hg002_truth", {})
     verdict = "PASS" if data.get("pass", data.get("gate_passed")) else "FAIL"
     n_sg = len(data.get("sgnex_samples", []))
@@ -131,11 +131,6 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
         hid = data.get("hypothesis_id", raw_json.stem)
         gate = data.get("gate_passed", data.get("pass"))
-        md_file = out_dir / f"{raw_json.stem}.md"
-        if gate is not True and md_file.exists():
-            md_txt = md_file.read_text(encoding="utf-8")
-            if "**Gate Verdict:** `PASS`" in md_txt:
-                gate = True
         verdict = "PASS" if gate is True else ("FAIL" if gate is False else "MEASURED")
         pulsar_meta = prov.get("pulsar", {})
         git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
