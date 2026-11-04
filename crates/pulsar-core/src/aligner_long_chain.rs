@@ -666,33 +666,35 @@ mod tests {
     use super::*;
     #[test]
     fn rescue_5p_3p_7bp_overhangs_and_truncate_dangling_terminal_junction() {
-        let r: Vec<u8> = (0..6000)
-            .map(|i| b"ACGT"[(i * 7 + (i >> 3) * 13) & 3])
-            .collect();
+        let r: Vec<u8> = (0..6000).map(|i| b"ACGT"[(i * 29) & 3]).collect();
         let st = SpliceStrand::Forward;
         let chr = IndexedChrom {
             name: "c".into(),
             flat_offset: 0,
             ref_seq: r.clone(),
-            alt_seq: Vec::new(),
-            blocks: Vec::new(),
-            het_snps: Vec::new(),
+            alt_seq: vec![],
+            blocks: vec![],
+            het_snps: vec![],
             annotated_donors: vec![(1500, 4000, st)],
             annotated_acceptors: vec![(4000, 1500, st)],
         };
-        let ec = |rs, re, gs, ge| ExonCluster {
-            r_start: rs,
-            r_end: re,
-            g_start: gs,
-            g_end: ge,
+        let ec = |r_start, r_end, g_start, g_end| ExonCluster {
+            r_start,
+            r_end,
+            g_start,
+            g_end,
         };
         let len = |c: ExonCluster| (c.r_end - c.r_start, c.g_end - c.g_start);
         let (mut c5, mut c3) = (vec![ec(10, 107, 4003, 4100)], vec![ec(0, 97, 1400, 1497)]);
         rescue_5p_terminal_splice(&chr, &[&r[1493..1500], &r[4000..4100]].concat(), &mut c5);
         rescue_3p_terminal_splice(&chr, &[&r[1400..1500], &r[4000..4007]].concat(), &mut c3);
         assert_eq!((len(c5[0]), len(c3[1])), ((7, 7), (7, 7)));
-        let cl = [ec(0, 100, 1380, 1480), ec(100, 120, 3975, 3995)];
-        let (sp, jn) = resolve_exon_chain_junctions(&chr, &r[1380..1500], &cl);
-        assert_eq!((sp.len(), jn.len()), (1, 0));
+        let rj = |cl: &[_]| {
+            let (s, j) = resolve_exon_chain_junctions(&chr, &r, cl);
+            (s.len(), j.len())
+        };
+        let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
+        let c2 = [ec(25, 51, 2000, 2026), ec(31, 55, 4500, 4524)];
+        assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (2, 1)));
     }
 }

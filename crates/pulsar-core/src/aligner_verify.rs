@@ -183,13 +183,6 @@ impl MateAlignment {
         &self.spans[..usize::from(self.span_cnt)]
     }
 
-    /// Alias for [`Self::spans_slice`].
-    #[inline]
-    #[must_use]
-    pub fn active_spans(&self) -> &[AlignedSpan] {
-        self.spans_slice()
-    }
-
     /// Active splice junctions (`0..junc_cnt`).
     #[inline]
     #[must_use]
