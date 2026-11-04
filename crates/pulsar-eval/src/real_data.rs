@@ -360,11 +360,9 @@ pub fn evaluate_star_concordance(
     loci: &[Option<pulsar_core::aligner::FragmentLocus>],
     star_loci: &FxHashMap<String, (u8, u32, u32)>,
 ) -> LocusAgreementMetrics {
-    let subsampled = pairs.len() > star_loci.len().saturating_mul(2);
     let iter = pairs
         .iter()
         .enumerate()
-        .filter(|(_, p)| !subsampled || star_loci.contains_key(&p.id))
         .map(|(i, p)| (p.id.as_str(), loci.get(i).copied().flatten()));
     compute_locus_agreement(iter, star_loci, 100)
 }
@@ -393,10 +391,12 @@ pub fn compare_junction_sets(
 }
 
 fn filter_bam_for_sampled_pairs(
+    index: &VariantSplicedIndex,
     pairs: &[FastqPair],
     subsampled: bool,
     bam: &mut pulsar_io::bam_min::BamFragmentSummary,
 ) {
+    crate::long_read::remap_bam_ref_ids(index, bam);
     if !subsampled {
         return;
     }
@@ -464,7 +464,7 @@ fn run_rnavar_benchmark(
     let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let mut bam_sum = read_bam_fragments(&bam_p, 2)?;
-    filter_bam_for_sampled_pairs(&pairs, max_pairs.is_some(), &mut bam_sum);
+    filter_bam_for_sampled_pairs(&index, &pairs, max_pairs.is_some(), &mut bam_sum);
     let loc_m = evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
     let junc_m = compare_junction_sets(&summary.jaccard_rows, &bam_sum.fragments);
     Ok(RnavarCohortMetrics {
@@ -577,7 +577,7 @@ fn run_geuvadis_chrx_benchmark(
         .first()
         .ok_or_else(|| EvalError::MissingData("empty Geuvadis summaries".to_owned()))?;
     let mut star_bam = read_bam_fragments(&bam_p, 2)?;
-    filter_bam_for_sampled_pairs(s0, max_pairs_per_sample.is_some(), &mut star_bam);
+    filter_bam_for_sampled_pairs(&index, s0, max_pairs_per_sample.is_some(), &mut star_bam);
     let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname);
     let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {

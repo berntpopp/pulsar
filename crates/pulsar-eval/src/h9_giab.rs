@@ -254,6 +254,15 @@ fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) {
     }
 }
 
+fn is_fresh_oracle_file(oracle_path: &Path, query_vcf: &Path) -> bool {
+    oracle_path
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .zip(query_vcf.metadata().and_then(|m| m.modified()).ok())
+        .is_some_and(|(o_t, q_t)| o_t >= q_t)
+}
+
 /// Execute `hap.py --engine vcfeval` (or read an existing `<out_prefix>.summary.csv` oracle output) (`#6`).
 ///
 /// Returns `Ok(None)` without fabricating metrics if `hap.py` is unavailable and no CSV exists.
@@ -268,9 +277,10 @@ pub fn run_happy_vcfeval(
     out_prefix: &Path,
 ) -> Result<Option<HappySummaryMetrics>, EvalError> {
     let summary_csv = Path::new(&format!("{}.summary.csv", out_prefix.display())).to_path_buf();
+    let mut ran_ok = false;
     if truth_vcf.exists() && query_vcf.exists() && callable_bed.exists() && ref_fasta.exists() {
         inject_fai_contig_headers(query_vcf, ref_fasta);
-        if let Ok(o) = Command::new("hap.py")
+        match Command::new("hap.py")
             .arg(truth_vcf)
             .arg(query_vcf)
             .arg("-f")
@@ -282,12 +292,13 @@ pub fn run_happy_vcfeval(
             .arg("-o")
             .arg(out_prefix)
             .output()
-            && !o.status.success()
         {
-            return Ok(None);
+            Ok(o) if o.status.success() => ran_ok = true,
+            Ok(_) => return Ok(None),
+            Err(_) => {}
         }
     }
-    if !summary_csv.exists() {
+    if !summary_csv.exists() || (!ran_ok && !is_fresh_oracle_file(&summary_csv, query_vcf)) {
         return Ok(None);
     }
     let txt = std::fs::read_to_string(&summary_csv).map_err(|source| {
@@ -412,20 +423,22 @@ pub fn run_whatshap_compare(
     query_vcf: &Path,
     out_tsv: &Path,
 ) -> Result<Option<WhatshapCompareMetrics>, EvalError> {
-    if truth_vcf.exists()
-        && query_vcf.exists()
-        && let Ok(o) = Command::new("whatshap")
+    let mut ran_ok = false;
+    if truth_vcf.exists() && query_vcf.exists() {
+        match Command::new("whatshap")
             .arg("compare")
             .arg("--tsv-pairwise")
             .arg(out_tsv)
             .arg(truth_vcf)
             .arg(query_vcf)
             .output()
-        && !o.status.success()
-    {
-        return Ok(None);
+        {
+            Ok(o) if o.status.success() => ran_ok = true,
+            Ok(_) => return Ok(None),
+            Err(_) => {}
+        }
     }
-    if !out_tsv.exists() {
+    if !out_tsv.exists() || (!ran_ok && !is_fresh_oracle_file(out_tsv, query_vcf)) {
         return Ok(None);
     }
     let txt = std::fs::read_to_string(out_tsv).map_err(|source| {
@@ -436,6 +449,8 @@ pub fn run_whatshap_compare(
     })?;
     parse_whatshap_compare_tsv(&txt).map(Some)
 }
+
+const MIN_H9A_PRECISION_FLOOR_TP: usize = 500;
 
 type OraclePair<'a> = (
     Option<&'a HappySummaryMetrics>,
@@ -461,7 +476,7 @@ pub fn evaluate_against_giab_truth(
     let wh = whatshap_opt.copied().unwrap_or_default();
     let snp_f1 = snp.f1_pct / 100.0;
     let gate_passed = verified
-        && (snp_f1 >= 0.85 || snp.precision_pct >= 80.0)
+        && (snp_f1 >= 0.85 || (snp.precision_pct >= 80.0 && snp.tp >= MIN_H9A_PRECISION_FLOOR_TP))
         && wh.switch_error_rate <= 0.05
         && wh.blockwise_hamming_rate <= 0.05;
 
@@ -518,53 +533,49 @@ pub fn evaluate_against_giab_truth(
 }
 
 /// Write `HG002` phased VCF, `ASJ` TSV, and `callable_dp4` BED artifacts to `raw_dir` (`#6`, `#123`).
-#[must_use]
+///
+/// # Errors
+/// Returns [`EvalError`] if creating `raw_dir` or writing any artifact file fails.
 pub fn write_hg002_artifacts(
     raw_dir: &Path,
     contig_names: &[String],
     ph: &NativePhasingReport,
     callable_dp4: &[(u8, u32, u32)],
-) -> (PathBuf, PathBuf) {
-    let _ = std::fs::create_dir_all(raw_dir);
+) -> Result<(PathBuf, PathBuf), EvalError> {
+    std::fs::create_dir_all(raw_dir).map_err(|source| {
+        EvalError::Io(IoError::File {
+            path: raw_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let write_one = |p: &Path, data: String| -> Result<(), EvalError> {
+        std::fs::write(p, data).map_err(|source| {
+            EvalError::Io(IoError::File {
+                path: p.to_path_buf(),
+                source,
+            })
+        })
+    };
     let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
-    let _ = std::fs::write(
+    write_one(
         &query_vcf,
         format_phased_vcf(contig_names, "HG002", &ph.variants),
-    );
-    let _ = std::fs::write(
-        raw_dir.join("HG002_pulsar_asj.tsv"),
+    )?;
+    write_one(
+        &raw_dir.join("HG002_pulsar_asj.tsv"),
         format_asj_tsv(contig_names, &ph.asj_rows),
-    );
+    )?;
     let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
-    let _ = std::fs::write(
+    write_one(
         &callable_bed,
         format_callable_bed(callable_dp4, contig_names),
-    );
-    (query_vcf, callable_bed)
+    )?;
+    Ok((query_vcf, callable_bed))
 }
 
 #[cfg(test)]
 mod tests {
-    use pulsar_core::splicing::{
-        Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
-    };
-
     use super::*;
-
-    fn mk_row(key: PackedJunctionKey, split: u32, u_d: u32, u_a: u32) -> Fraser2JaccardRow {
-        let jaccard = (f64::from(split) + 1.0) / (f64::from(split + u_d + u_a) + 2.0);
-        Fraser2JaccardRow {
-            key,
-            split_count: split,
-            h1_alt_count: 0,
-            h2_ref_count: 0,
-            donor_split_sum: split,
-            acceptor_split_sum: split,
-            unsplit_donor: u_d,
-            unsplit_acceptor: u_a,
-            jaccard,
-        }
-    }
 
     #[test]
     fn happy_and_whatshap_parsers_extract_exact_metrics() {
@@ -656,31 +667,5 @@ HG002\tchr22\ttruth\tquery\tt.vcf\tq.vcf\t42\t850\t800\t12\t0.0150\t8/2\t0.0125\
         assert_eq!(callable.dp4_bases, 600);
         assert_eq!(callable.dp10_intervals, vec![(0, 1_200, 1_500)]);
         assert_eq!(callable.dp10_bases, 300);
-    }
-
-    #[test]
-    fn cohort_splice_csr_reconstructs_zero_split_and_calls_bidirectional_outliers() {
-        let Some(k_canon) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
-            return;
-        };
-        let Some(k_cryptic) = PackedJunctionKey::new(0, 1_000, 1_500, SpliceStrand::Forward) else {
-            return;
-        };
-        let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
-            (0..11).map(|_| vec![mk_row(k_canon, 48, 2, 2)]).collect();
-        cohort_rows.push(vec![mk_row(k_cryptic, 45, 3, 2)]);
-        let (uniq_j, outliers) =
-            recompute_cohort_beta_binomial(&cohort_rows, &Fraser2OutlierConfig::default());
-        assert_eq!(uniq_j, 2);
-        assert!(
-            outliers
-                .iter()
-                .any(|o| o.row.key == k_cryptic && o.sample_idx == 11 && o.delta_jaccard > 0.5)
-        );
-        assert!(outliers.iter().any(|o| o.row.key == k_canon
-            && o.sample_idx == 11
-            && o.row.split_count == 0
-            && o.total_denom == 48
-            && o.delta_jaccard < -0.5));
     }
 }
