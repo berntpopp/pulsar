@@ -142,7 +142,10 @@ fn find_se_cassette_for_pair(
     let (d1, a1, n_in1, a2, n_skip) = pair;
     let start_idx = donors.partition_point(|&d| d <= a1);
     for &d2 in &donors[start_idx..] {
-        if d2 >= a2 || (d2 - a1) > max_exon_len {
+        if d2 >= a2
+            || (d2 - a1) > max_exon_len
+            || has_internal_intron(adj, &donors[start_idx..], d2)
+        {
             break;
         }
         let Some(edges_d2) = adj.get(&d2) else {
@@ -198,6 +201,22 @@ fn scan_group_mxe(
     }
 }
 
+#[inline]
+fn has_internal_intron(
+    adj: &FxHashMap<u32, EdgeList>,
+    donors_after_start: &[u32],
+    exon_end: u32,
+) -> bool {
+    donors_after_start
+        .iter()
+        .take_while(|&&dx| dx < exon_end)
+        .any(|dx| {
+            adj.get(dx)
+                .and_then(|e| e.first())
+                .is_some_and(|&(acc, _)| acc <= exon_end)
+        })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal MXE quartet match helper"
@@ -213,18 +232,25 @@ fn find_mxe_for_acceptors(
     let (d1, a1, cnt_first, a2, cnt_alt) = branches;
     let idx_a = donors.partition_point(|&d| d <= a1);
     let idx_b = donors.partition_point(|&d| d <= a2);
+    let end_b = donors[idx_b..]
+        .iter()
+        .take_while(|&&d2p| {
+            (d2p - a2) <= max_exon_len && !has_internal_intron(adj, &donors[idx_b..], d2p)
+        })
+        .count();
 
     for &d1p in &donors[idx_a..] {
-        if d1p >= a2 || (d1p - a1) > max_exon_len {
+        if d1p >= a2 || (d1p - a1) > max_exon_len || has_internal_intron(adj, &donors[idx_a..], d1p)
+        {
             break;
         }
         let Some(edges_a) = adj.get(&d1p) else {
             continue;
         };
-        for &d2p in &donors[idx_b..] {
-            if (d2p - a2) > max_exon_len {
-                break;
-            }
+        if edges_a.binary_search_by_key(&a2, |&(acc, _)| acc).is_ok() {
+            continue;
+        }
+        for &d2p in &donors[idx_b..idx_b + end_b] {
             let Some(edges_b) = adj.get(&d2p) else {
                 continue;
             };
@@ -334,7 +360,7 @@ fn power_iter_component(gram: &mut [f64], n: usize) -> (f64, Vec<f64>) {
         .map(|i| {
             #[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
             let idx_f = (i + 1) as f64;
-            (idx_f * 1.375).sin() + gram[i * n + i].sqrt()
+            (idx_f * 1.375).sin() + gram[i * n + i].max(0.0).sqrt()
         })
         .collect();
     let mut lambda = 0.0_f64;
@@ -357,6 +383,7 @@ fn power_iter_component(gram: &mut [f64], n: usize) -> (f64, Vec<f64>) {
         for c in 0..n {
             gram[r * n + c] -= lambda * v[r] * v[c];
         }
+        gram[r * n + r] = gram[r * n + r].max(0.0);
     }
     (lambda, v)
 }
@@ -546,11 +573,8 @@ mod tests {
 
     fn make_row(junc_idx: u32, split: u32, denom: u32) -> Fraser2JaccardRow {
         let donor = 1_024 + (junc_idx << 10);
-        let acceptor = donor + 400;
-        let key = PackedJunctionKey::new(0, donor, acceptor, SpliceStrand::Forward)
+        let key = PackedJunctionKey::new(0, donor, donor + 400, SpliceStrand::Forward)
             .unwrap_or(PackedJunctionKey(0));
-        let unsplit = denom.saturating_sub(split);
-        let jaccard = (f64::from(split) + 0.1) / (f64::from(denom) + 0.2);
         Fraser2JaccardRow {
             key,
             split_count: split,
@@ -558,134 +582,103 @@ mod tests {
             h2_ref_count: 0,
             donor_split_sum: split,
             acceptor_split_sum: split,
-            unsplit_donor: unsplit,
+            unsplit_donor: denom.saturating_sub(split),
             unsplit_acceptor: 0,
-            jaccard,
+            jaccard: (f64::from(split) + 0.1) / (f64::from(denom) + 0.2),
         }
+    }
+
+    fn call_coords(calls: &[Fraser2CohortOutlier]) -> Vec<(usize, u32)> {
+        calls
+            .iter()
+            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
+            .collect()
+    }
+
+    fn unadj_coords(cohort: &[Vec<Fraser2JaccardRow>], n_tests: f64) -> Vec<(usize, u32)> {
+        let cfg = Fraser2OutlierConfig::default();
+        let mut tested = Vec::new();
+        for j in 0..cohort[0].len() {
+            let obs: Vec<_> = cohort.iter().map(|r| (r[j], 100u32)).collect();
+            evaluate_junction_cohort_loo(&obs, &cfg, &mut tested);
+        }
+        tested.retain(|o| {
+            o.p_value * n_tests <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard
+        });
+        call_coords(&tested)
     }
 
     #[test]
     fn fraser2_svd_confounder_regression_beats_unadjusted_on_multi_batch() {
         let cfg = Fraser2OutlierConfig::default();
-        let mut multi_batch: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 12];
+        let mut mb: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 12];
         for j in 0..16u32 {
-            for (s, sample_rows) in multi_batch.iter_mut().enumerate() {
-                let base_split = if j < 12 {
-                    if s < 6 { 90 } else { 62 }
-                } else {
-                    88
-                };
-                let split = match (s, j) {
+            for (s, rows) in mb.iter_mut().enumerate() {
+                let b = [90, 62, 88]
+                    [usize::from(s >= 6) + usize::from(j >= 12) * (2 - usize::from(s >= 6))];
+                let sp = match (s, j) {
                     (0, 0) => 50,
                     (7, 1) => 94,
-                    _ => base_split,
+                    _ => b,
                 };
-                sample_rows.push(make_row(j, split, 100));
+                rows.push(make_row(j, sp, 100));
             }
         }
-        let mut unadj_tested = Vec::new();
-        for j in 0..16usize {
-            let obs: Vec<(Fraser2JaccardRow, u32)> =
-                multi_batch.iter().map(|r| (r[j], 100u32)).collect();
-            evaluate_junction_cohort_loo(&obs, &cfg, &mut unadj_tested);
-        }
-        let unadj_hits: Vec<(usize, u32)> = unadj_tested
-            .iter()
-            .filter(|o| {
-                o.p_value * 192.0 <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard
-            })
-            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
-            .collect();
-        assert!(!unadj_hits.contains(&(7, 1)));
-
-        let svd_calls = recompute_cohort_leave_one_out_beta_binomial(&multi_batch, &cfg);
-        let svd_hits: Vec<(usize, u32)> = svd_calls
-            .iter()
-            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
-            .collect();
+        assert!(!unadj_coords(&mb, 192.0).contains(&(7, 1)));
+        let svd_hits = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&mb, &cfg));
         assert!(svd_hits.contains(&(0, 0)) && svd_hits.contains(&(7, 1)) && svd_hits.len() == 2);
     }
 
     #[test]
     fn fraser2_svd_preserves_homogeneous_single_batch_cohort() {
         let cfg = Fraser2OutlierConfig::default();
-        let mut single_batch: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 10];
+        let mut single: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 10];
         for j in 0..10u32 {
-            for (s, sample_rows) in single_batch.iter_mut().enumerate() {
-                let jitter = u32::try_from(s).unwrap_or(0) & 1;
-                let split = if s == 0 && j == 0 { 42 } else { 90 + jitter };
-                sample_rows.push(make_row(j, split, 100));
+            for (s, rows) in single.iter_mut().enumerate() {
+                let sp = if (s, j) == (0, 0) {
+                    42
+                } else {
+                    90 + (u32::try_from(s).unwrap_or(0) & 1)
+                };
+                rows.push(make_row(j, sp, 100));
             }
         }
-        let keys: Vec<PackedJunctionKey> = single_batch[0].iter().map(|r| r.key).collect();
-        let mut obs_buf = Vec::new();
+        let keys: Vec<_> = single[0].iter().map(|r| r.key).collect();
+        let mut obs = Vec::new();
         let mut fill = |k: PackedJunctionKey, buf: &mut Vec<(Fraser2JaccardRow, u32)>| {
             buf.extend(
-                single_batch
+                single
                     .iter()
-                    .filter_map(|s| s.iter().find(|r| r.key == k).map(|&r| (r, 100u32))),
+                    .filter_map(|s| s.iter().find(|r| r.key == k).map(|&r| (r, 100))),
             );
         };
-        let basis = extract_confounder_basis_streaming(
-            &keys,
-            single_batch.len(),
-            cfg.min_coverage,
-            &mut obs_buf,
-            &mut fill,
+        let b =
+            extract_confounder_basis_streaming(&keys, 10, cfg.min_coverage, &mut obs, &mut fill);
+        assert_eq!(b.len(), 0);
+        assert_eq!(
+            recompute_cohort_leave_one_out_beta_binomial(&single, &cfg).len(),
+            1
         );
-        assert_eq!(basis.len(), 0);
-        let hom_calls = recompute_cohort_leave_one_out_beta_binomial(&single_batch, &cfg);
-        assert_eq!(hom_calls.len(), 1);
     }
 
     #[test]
     fn fraser2_svd_three_regime_benchmark_comparison() {
         let cfg = Fraser2OutlierConfig::default();
         let mut cohort: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 30];
-        let true_outliers = [(0usize, 0u32), (8, 1), (15, 2), (22, 3), (4, 4), (27, 5)];
+        let tp = [(0, 0), (8, 1), (15, 2), (22, 3), (4, 4), (27, 5)];
+        let tp_sp = [54u32, 52, 36, 94, 55, 93];
         for j in 0..24u32 {
             for (s, rows) in cohort.iter_mut().enumerate() {
-                let batch_base = if j >= 18 {
-                    88
-                } else if s < 10 {
-                    92
-                } else if s < 20 {
-                    76
-                } else {
-                    58
-                };
-                let split = match (s, j) {
-                    (0, 0) => 54,
-                    (8, 1) => 52,
-                    (15, 2) => 36,
-                    (22, 3) => 94,
-                    (4, 4) => 55,
-                    (27, 5) => 93,
-                    _ => batch_base,
-                };
-                rows.push(make_row(j, split, 100));
+                let grp = usize::from(s >= 10) + usize::from(s >= 20);
+                let b = [92, 76, 58, 88][if j >= 18 { 3 } else { grp }];
+                let sp = tp.iter().position(|&x| x == (s, j)).map_or(b, |i| tp_sp[i]);
+                rows.push(make_row(j, sp, 100));
             }
         }
-        let mut unadj_tested = Vec::new();
-        for j in 0..24usize {
-            let obs: Vec<_> = cohort.iter().map(|r| (r[j], 100u32)).collect();
-            evaluate_junction_cohort_loo(&obs, &cfg, &mut unadj_tested);
-        }
-        let unadj_tp = unadj_tested
-            .iter()
-            .filter(|o| {
-                o.p_value * 720.0 <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard
-            })
-            .filter(|o| {
-                true_outliers.contains(&(o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
-            })
-            .count();
-        let svd_out = recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg);
-        let svd_calls: Vec<_> = svd_out
-            .iter()
-            .map(|o| (o.sample_idx, (o.row.key.donor_pos() - 1_024) >> 10))
-            .collect();
+        let unadj = unadj_coords(&cohort, 720.0);
+        let unadj_tp = tp.iter().filter(|&&x| unadj.contains(&x)).count();
+        let svd_calls = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg));
         assert!(unadj_tp < 6 && svd_calls.len() == 6);
-        assert!(true_outliers.iter().all(|x| svd_calls.contains(x)));
+        assert!(tp.iter().all(|x| svd_calls.contains(x)));
     }
 }

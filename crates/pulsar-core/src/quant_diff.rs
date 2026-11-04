@@ -261,12 +261,13 @@ pub(crate) fn record_vcf_snp_obs(
             (e.0, e.1) = (e.0 + u32::from(!a), e.1 + u32::from(a));
         }
     }
-    let is_h1 = if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
-        hits == n_h1
+    if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
+        [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(hits == n_h1)]
+    } else if (n_h2 == 0) ^ (n_h1 == 0) {
+        [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from((hits > 0) ^ (n_h1 == 0))]
     } else {
-        (hits > 0) ^ sites[0].1
-    };
-    [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(is_h1)]
+        HaplotypeTag::Unknown
+    }
 }
 
 /// Convert accumulated per-site `(ref_count, alt_count)` observations into sorted [`CalledVariant`] records.
@@ -335,7 +336,6 @@ pub(crate) fn accumulate_combined_ase(
     let n_genes = index.genes.len();
     let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
     let mut unphased_best = vec![(0u32, 0u32, 0u32); n_genes];
-
     for v in variant_calls {
         if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
             && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
@@ -353,12 +353,10 @@ pub(crate) fn accumulate_combined_ase(
             }
         }
     }
-
     let mut var_ase: Vec<(u32, u32, Vec<u32>)> = unphased_best
         .into_iter()
         .map(|(p, h1, h2)| (h1, h2, if h1 + h2 > 0 { vec![p] } else { Vec::new() }))
         .collect();
-
     for ((g_idx, _ps), mut sites) in phased_blocks {
         let (h1, h2, pos_v) = sum_non_overlapping_phase_block(&mut sites);
         let cur = &var_ase[g_idx as usize];
@@ -366,17 +364,16 @@ pub(crate) fn accumulate_combined_ase(
             var_ase[g_idx as usize] = (h1, h2, pos_v);
         }
     }
-
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|((v_h1, v_h2, v_pos), (j_pos, j_h1, j_h2))| {
+        .map(|((v_h1, v_h2, v_pos), (j_d, j_a, j_h1, j_h2))| {
             let (vn, jn) = (v_h1 + v_h2, j_h1 + j_h2);
             if vn > 0
                 && jn > 0
                 && v_pos
                     .iter()
-                    .all(|&p| p.abs_diff(j_pos) >= MIN_NON_OVERLAP_DIST_BP)
+                    .all(|&p| p.abs_diff(j_d).min(p.abs_diff(j_a)) >= MIN_NON_OVERLAP_DIST_BP)
             {
                 (v_h1 + j_h1, v_h2 + j_h2)
             } else if (jn, j_h1.abs_diff(j_h2)) > (vn, v_h1.abs_diff(v_h2)) {
@@ -391,25 +388,26 @@ pub(crate) fn accumulate_combined_ase(
 fn accumulate_best_junction_ase(
     index: &GeneQuantIndex,
     jaccard_rows: &[Fraser2JaccardRow],
-) -> Vec<(u32, u32, u32)> {
-    let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32)> = BTreeMap::new();
+) -> Vec<(u32, u32, u32, u32)> {
+    let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32, u32)> = BTreeMap::new();
     for r in jaccard_rows {
         let (h1, h2) = (r.h1_alt_count, r.h2_ref_count);
         let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
         if h1 + h2 > 0
             && let Some(g) = index.lookup_junc(cid, d, a)
         {
-            for (is_acc, pos) in [(false, d), (true, a)] {
-                let s = by_site.entry((g, is_acc, pos)).or_default();
-                (s.0, s.1) = (s.0 + h1, s.1 + h2);
+            for (is_acc, pos, partner) in [(false, d, a), (true, a, d)] {
+                let s = by_site.entry((g, is_acc, pos)).or_insert((0, 0, partner));
+                let p_ext = [s.2.max(partner), s.2.min(partner)][usize::from(is_acc)];
+                *s = (s.0 + h1, s.1 + h2, p_ext);
             }
         }
     }
-    let mut ase = vec![(0u32, 0u32, 0u32); index.genes.len()];
-    for ((g, _, pos), (h1, h2)) in by_site {
+    let mut ase = vec![(0u32, 0u32, 0u32, 0u32); index.genes.len()];
+    for ((g, _, pos), (h1, h2, partner)) in by_site {
         let cur = ase[g as usize];
-        if (h1 + h2, h1.abs_diff(h2)) > (cur.1 + cur.2, cur.1.abs_diff(cur.2)) {
-            ase[g as usize] = (pos, h1, h2);
+        if (h1 + h2, h1.abs_diff(h2)) > (cur.2 + cur.3, cur.2.abs_diff(cur.3)) {
+            ase[g as usize] = (pos.min(partner), pos.max(partner), h1, h2);
         }
     }
     ase
@@ -458,13 +456,16 @@ fn scan_gene_toxic_exon_pairs(
         .filter(|r| r.gene_id == gene.gene_id)
         .or_else(|| gene_records.iter().find(|r| r.gene_id == gene.gene_id))
         .map_or((0.5, 1.0), |r| (r.ase_alt_fraction, r.ase_padj_fdr));
-    for (i, j_left) in juncs.iter().enumerate() {
-        let (u_don, p_start) = (j_left.key.donor_pos(), j_left.key.acceptor_pos());
-        for j_right in &juncs[i + 1..] {
-            let (p_end, d_acc) = (j_right.key.donor_pos(), j_right.key.acceptor_pos());
+    for (i, j_l) in juncs.iter().enumerate() {
+        let (u_don, p_start) = (j_l.key.donor_pos(), j_l.key.acceptor_pos());
+        for j_r in &juncs[i + 1..] {
+            let (p_end, d_acc) = (j_r.key.donor_pos(), j_r.key.acceptor_pos());
             let pseudo_len = p_end.saturating_sub(p_start);
-            if !(MIN_PSEUDOEXON_LEN..=MAX_PSEUDOEXON_LEN).contains(&pseudo_len) {
+            if pseudo_len < MIN_PSEUDOEXON_LEN {
                 continue;
+            }
+            if pseudo_len > MAX_PSEUDOEXON_LEN {
+                break;
             }
             let skip_cnt = skip_map
                 .get(&(gene.chrom_id, u_don, d_acc))
@@ -473,18 +474,18 @@ fn scan_gene_toxic_exon_pairs(
             if exon_overlap(&gene.union_exons, p_start, p_end) >= pseudo_len && skip_cnt == 0 {
                 continue;
             }
-            let is_frameshift = !pseudo_len.is_multiple_of(3);
+            let is_fs = !pseudo_len.is_multiple_of(3);
             let (h1, h2) = (
-                j_left.h1_alt_count + j_right.h1_alt_count,
-                j_left.h2_ref_count + j_right.h2_ref_count,
+                j_l.h1_alt_count + j_r.h1_alt_count,
+                j_l.h2_ref_count + j_r.h2_ref_count,
             );
             let asj_h1_fraction = if h1 + h2 > 0 {
                 f64::from(h1) / f64::from(h1 + h2)
             } else {
                 0.5
             };
-            let junc_imbalanced = (asj_h1_fraction - 0.5).abs() >= 0.20;
-            let gene_ase_skewed = ase_fdr < 0.05 || (ase_af - 0.5).abs() >= 0.15;
+            let j_imb = (asj_h1_fraction - 0.5).abs() >= 0.20;
+            let g_skew = ase_fdr < 0.05 || (ase_af - 0.5).abs() >= 0.15;
             out.push(ToxicExonCandidate {
                 gene_id: gene.gene_id.clone(),
                 gene_name: gene.gene_name.clone(),
@@ -495,17 +496,16 @@ fn scan_gene_toxic_exon_pairs(
                 pseudoexon_end: p_end,
                 downstream_acceptor: d_acc,
                 pseudo_len,
-                is_frameshift,
-                left_split_count: j_left.split_count,
-                right_split_count: j_right.split_count,
+                is_frameshift: is_fs,
+                left_split_count: j_l.split_count,
+                right_split_count: j_r.split_count,
                 canonical_skip_count: skip_cnt,
                 h1_alt_count: h1,
                 h2_ref_count: h2,
                 asj_h1_fraction,
                 ase_alt_fraction: ase_af,
                 ase_padj_fdr: ase_fdr,
-                nmd_coupled_ase: (is_frameshift && (gene_ase_skewed || junc_imbalanced))
-                    || (junc_imbalanced && gene_ase_skewed),
+                nmd_coupled_ase: (is_fs && (g_skew || j_imb)) || (j_imb && g_skew),
             });
         }
     }
@@ -560,12 +560,14 @@ pub fn compare_case_control_with_toxic_exons(
     calls
 }
 
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
 fn accumulate_cohort_metrics(
     (controls, cases): (&[Vec<GeneQuantRecord>], &[Vec<GeneQuantRecord>]),
     gene_idx_map: &FxHashMap<String, usize>,
     (ctrl_tpms, case_tpms): (&mut [Vec<f64>], &mut [Vec<f64>]),
     case_ase: &mut [(u32, u32, f64, f64)],
 ) {
+    let n_case_f = cases.len().max(1) as f64;
     for (s_idx, sample) in controls.iter().enumerate() {
         for r in sample {
             if let Some(&g_idx) = gene_idx_map.get(&r.gene_id) {
@@ -583,7 +585,7 @@ fn accumulate_cohort_metrics(
                     if (r.ase_alt_fraction - 0.5).abs() > (entry.2 - 0.5).abs() {
                         entry.2 = r.ase_alt_fraction;
                     }
-                    entry.3 = entry.3.min(r.ase_padj_fdr);
+                    entry.3 = entry.3.min((r.ase_padj_fdr * n_case_f).min(1.0));
                 }
             }
         }
@@ -614,16 +616,9 @@ fn build_single_de_call(
     let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
     let log2_fold_change = ((case_mean_tpm + 1.0) / (control_mean_tpm + 1.0)).log2();
     let (t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
-    let pooled_af = if sum_h1 + sum_h2 > 0 {
-        f64::from(sum_h1) / f64::from(sum_h1 + sum_h2)
-    } else {
-        0.5
-    };
-    let case_ase_alt_fraction = if (max_af - 0.5).abs() > 1e-6 {
-        max_af
-    } else {
-        pooled_af
-    };
+    let tot = sum_h1 + sum_h2;
+    let pooled = [0.5, f64::from(sum_h1) / f64::from(tot.max(1))][usize::from(tot > 0)];
+    let case_ase_alt_fraction = [pooled, max_af][usize::from((max_af - 0.5).abs() > 1e-6)];
     let ase_dev = (case_ase_alt_fraction - 0.5).abs();
     let has_ase = case_ase_padj_fdr < 0.05 || ase_dev >= 0.35;
     let nmd_coupled_ase = has_toxic
@@ -656,11 +651,15 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64) {
         let n = xs.len() as f64;
         let m = xs.iter().map(|&x| (x + 1.0).log2()).sum::<f64>() / n;
         let ss: f64 = xs.iter().map(|&x| ((x + 1.0).log2() - m).powi(2)).sum();
-        (n, m, (ss + 2.0 * 0.015) / ((n - 1.0).max(0.0) + 2.0))
+        let df_g = (n - 1.0).max(0.0) + 2.0;
+        (n, m, (ss + 2.0 * 0.015) / df_g, df_g)
     };
-    let ((n0, m0, var0), (n1, m1, var1)) = (log_stats(c_tpms), log_stats(k_tpms));
-    let t_stat = (m1 - m0) / (var0 / n0 + var1 / n1).sqrt().max(1e-6);
-    let df = (n0 - 1.0).max(0.0) + (n1 - 1.0).max(0.0) + 4.0;
+    let ((n0, m0, var0, df0), (n1, m1, var1, df1)) = (log_stats(c_tpms), log_stats(k_tpms));
+    let (se0, se1) = (var0 / n0, var1 / n1);
+    let t_stat = (m1 - m0) / (se0 + se1).sqrt().max(1e-6);
+    let df_den = se0.powi(2) / df0 + se1.powi(2) / df1;
+    let df_ws = ((se0 + se1).powi(2) / df_den.max(1e-12)).max(1.0);
+    let df = [df0 + df1, df_ws][usize::from(df_den > 1e-12)];
     (t_stat, student_t_two_sided_p(t_stat, df))
 }
 

@@ -587,3 +587,52 @@ fn gc_ag_and_ct_gc_intron_motifs_preserve_strand_and_positive_pwm() {
         "CT-GC with Unknown strand must score positively on reverse PWM: {rev_pwm}"
     );
 }
+
+#[test]
+fn long_haplotype_classification_and_fast_nm_without_cigar() {
+    use pulsar_core::aligner::{IndexSnp, align_long_batch};
+    let r = rand_ref(0x9496_2026, 6_000);
+    let b_10 = if r[1_500] == b'A' { b'G' } else { b'A' };
+    let b_01 = (if r[3_500] == b'C' { b'T' } else { b'C' }).to_ascii_lowercase();
+    let snps = [
+        IndexSnp {
+            chrom_id: 0,
+            pos_0b: 1_500,
+            alt_base: b_10,
+        },
+        IndexSnp {
+            chrom_id: 0,
+            pos_0b: 3_500,
+            alt_base: b_01,
+        },
+    ];
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: r.clone(),
+        }],
+        &snps,
+        &[],
+    );
+    let cfg = AlignConfig::default();
+
+    // Noisy 11-bp window around SNP at 1_500 -> must stay Unknown, not false RefH2 (#94)
+    let mut noisy = r[1_000..2_000].to_vec();
+    noisy[500] = b_10;
+    noisy[502] = if noisy[502] == b'A' { b'C' } else { b'A' };
+    let aln_noisy = align_long_read(&index, &noisy, &cfg).expect("noisy read maps");
+    assert_eq!(aln_noisy.haplotype, HaplotypeTag::Unknown);
+
+    // Lowercase 0|1 SNP at 3_500 -> alt allele votes RefH2, ref allele votes AltH1 (#94/#117)
+    let mut read_01_alt = r[3_000..4_000].to_vec();
+    read_01_alt[500] = b_01.to_ascii_uppercase();
+    let mapped_alt = align_long_read(&index, &read_01_alt, &cfg).expect("0|1 alt maps");
+    assert_eq!(mapped_alt.haplotype, HaplotypeTag::RefH2);
+    let mapped_ref = align_long_read(&index, &r[3_000..4_000], &cfg).expect("0|1 ref maps");
+    assert_eq!(mapped_ref.haplotype, HaplotypeTag::AltH1);
+
+    // align_long_batch (emit_cigar = false) computes non-zero edit_distance on imperfect read (#96)
+    let batch = align_long_batch(&index, &[noisy], &cfg);
+    assert_eq!(batch.mapped_fragments, 1);
+    assert!(batch.loci[0].expect("mapped locus").edit_distance >= 2);
+}

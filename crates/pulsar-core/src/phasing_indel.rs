@@ -142,7 +142,7 @@ fn genotype_indel_candidate(
         gq,
         strand,
         phase_set_1b: ps_opt,
-        alt_on_hap1: h1_alt >= h2_alt,
+        alt_on_hap1: h1_alt > h2_alt,
     })
 }
 
@@ -263,21 +263,21 @@ fn extract_normalized_indel(
     }
     let r_mid = &ref_seq[r_s..r_e];
     let q_mid = &seq[q_s..q_e];
-    let lcp = r_mid
-        .iter()
-        .zip(q_mid.iter())
-        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-        .count();
-    let r_rem = &r_mid[lcp..];
-    let q_rem = &q_mid[lcp..];
-    let lcs = r_rem
+    let lcs = r_mid
         .iter()
         .rev()
-        .zip(q_rem.iter().rev())
+        .zip(q_mid.iter().rev())
         .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
         .count();
-    let r_core = &r_rem[..r_rem.len().saturating_sub(lcs)];
-    let q_core = &q_rem[..q_rem.len().saturating_sub(lcs)];
+    let r_rem = &r_mid[..r_mid.len().saturating_sub(lcs)];
+    let q_rem = &q_mid[..q_mid.len().saturating_sub(lcs)];
+    let lcp = r_rem
+        .iter()
+        .zip(q_rem.iter())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let r_core = &r_rem[lcp..];
+    let q_core = &q_rem[lcp..];
     if (!r_core.is_empty() && !q_core.is_empty()) || (r_core.len() + q_core.len() > 15) {
         return None;
     }
@@ -432,6 +432,7 @@ fn resolve_indel_phase(
     }
     let (ps_best, h1, h2) = by_ps
         .into_iter()
+        .filter(|&(_, (a, b))| a != b)
         .max_by_key(|&(ps, (a, b))| (a + b, a.abs_diff(b), u32::MAX - ps))
         .map_or((None, 0, 0), |(ps, (a, b))| (Some(ps), a, b));
     (h1, h2, ps_best)
@@ -637,5 +638,38 @@ fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     )]
     {
         (phred as u32).min(99) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant_diff::CalledVariant;
+
+    #[test]
+    fn repeat_indel_is_left_normalized_and_tied_hap_stays_unphased() {
+        let ref_seq = b"ACGTACGTAGCTCCATGATGGGTTACGTACGT";
+        let seq = b"ACGTACGTAGCTCCATGGGTTACGTACGT";
+        let key = extract_normalized_indel(0, ref_seq, seq, (12, 22), (12, 19))
+            .expect("repeat deletion must normalize");
+        assert_eq!(key.pos_0b, 13);
+        assert_eq!(
+            (&key.ref_allele[..], &key.alt_allele[..]),
+            (&b"CATG"[..], &b"C"[..])
+        );
+
+        let alt_reads = [(0usize, SpliceStrand::Forward), (1, SpliceStrand::Forward)];
+        let tags = [
+            Some((100, HaplotypeTag::AltH1)),
+            Some((100, HaplotypeTag::RefH2)),
+        ];
+        let indel = genotype_indel_candidate(key, &alt_reads, 6, &tags, &PhasingConfig::default())
+            .expect("indel passes genotype thresholds");
+        assert_eq!((indel.phase_set_1b, indel.alt_on_hap1), (None, false));
+        let called = CalledVariant::from_discovered_indel(&indel);
+        assert_eq!(
+            (called.genotype.as_str(), called.phase_set_1b),
+            ("0/1", None)
+        );
     }
 }

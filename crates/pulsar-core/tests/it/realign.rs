@@ -219,3 +219,55 @@ fn tier0_short_last_word_terminal_error_band3_parity_and_matches_at_bounds() {
     assert_eq!(s_narrow, c_narrow);
     assert_eq!(s_narrow.edit_distance, 4);
 }
+
+#[test]
+fn tiled_300bp_read_with_splice_junction_in_overlap_preserves_both_exons() {
+    use pulsar_core::aligner::{AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::realign::align_tiled_short_read;
+    use pulsar_core::seq::mix64;
+    use pulsar_core::splicing::SpliceStrand;
+
+    let seq: Vec<u8> = (0..1_200u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x9E37_79B9) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(100, 350), (600, 950)],
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+    // 181 bp of Exon 1 [169..350) + 119 bp of Exon 2 [600..719): junction at read offset 181 (inside 171..192 tile overlap)
+    let spliced_300 = [&seq[169..350], &seq[600..719]].concat();
+    assert_eq!(spliced_300.len(), 300);
+    let aln = align_tiled_short_read(&idx, &spliced_300, &[b'I'; 300], &AlignConfig::default())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!((aln.span_cnt, aln.junc_cnt, aln.edit_distance), (2, 1, 0));
+    assert_eq!((aln.spans[0].start, aln.spans[0].end), (169, 350));
+    assert_eq!((aln.spans[1].start, aln.spans[1].end), (600, 719));
+}
+
+#[test]
+fn tier0_5p_agagagaga_dinucleotide_repeat_with_interior_snv_stays_in_tier0() {
+    let (_, mut tpl_seq, _) = make_test_template();
+    tpl_seq[0..9].copy_from_slice(b"AGAGAGAGA");
+    let tpl = SplicedLocusTemplate::from_ref_alt_ascii(&tpl_seq, &tpl_seq);
+    let mut r_seq = tpl_seq[0..100].to_vec();
+    r_seq[40] = if r_seq[40] == b'A' { b'C' } else { b'A' };
+    let q = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&r_seq, &[b'I'; 100]),
+        stagger_offset: 0,
+    };
+    let single = verify_single_query(&tpl, &q, 2, 5);
+    let batch = verify_bucket_cascade(&tpl, &[q; 8], 2, 5);
+    assert_eq!(single.tier, RealignTier::Tier0HammingVcf);
+    assert_eq!(single.edit_distance, 1);
+    assert!(
+        batch
+            .iter()
+            .all(|r| r.tier == RealignTier::Tier0HammingVcf && r.edit_distance == 1)
+    );
+}
