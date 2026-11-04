@@ -21,7 +21,8 @@ def infer_gate_passed(data: dict) -> bool | None:
         return bool(
             data.get("oracle_split_exact_parity")
             and data.get("oracle_unsplit_exact_parity")
-            and data.get("inline_mfrags_per_sec", 0.0) > 0.0
+            and data.get("fraser_bams_verified") == 3
+            and data.get("inline_mfrags_per_sec", 0.0) >= 100.0
         )
     return None
 

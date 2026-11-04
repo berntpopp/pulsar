@@ -255,12 +255,6 @@ fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) {
 }
 
 fn is_fresh_oracle_file(oracle_path: &Path, query_vcf: &Path) -> bool {
-    if !oracle_path.exists() {
-        return false;
-    }
-    if !query_vcf.exists() {
-        return true;
-    }
     oracle_path
         .metadata()
         .and_then(|m| m.modified())

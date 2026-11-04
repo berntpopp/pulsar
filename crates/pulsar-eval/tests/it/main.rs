@@ -1,7 +1,9 @@
 //! Integration and unit tests for `pulsar-eval` (`truth_eval`, `cohort_screen`, `score_junction_set`).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 
+use pulsar_core::aligner::AlignConfig;
 use pulsar_core::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use pulsar_core::splicing::{
     Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
@@ -16,10 +18,13 @@ use pulsar_eval::h9_giab::{
 };
 use pulsar_eval::h9_shard::load_cached_pe_sample;
 use pulsar_eval::long_read::count_differential_junctions;
+use pulsar_eval::open_sam_writer;
+use pulsar_eval::real_data::{CustomGenomeBenchSpec, run_custom_genome_benchmark};
 use pulsar_eval::truth_eval::{
     TruthEvalReport, TruthReadClass, cigar_positions_and_spans, evaluate_sam_against_truth,
     parse_truth_junctions_tsv, parse_truth_reads_tsv, score_junction_set,
 };
+use pulsar_io::fasta::FastaContig;
 use rustc_hash::FxHashSet;
 
 #[test]
@@ -287,7 +292,33 @@ fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
         .iter()
         .find(|o| o.sample_idx == 11 && o.row.key == keys[0])
         .map_or(1.0, |o| o.p_value);
-    assert!((orig_p - rev_p).abs() < 1e-12);
+    assert!((orig_p.ln() - rev_p.ln()).abs() < 1e-9);
+}
+
+#[test]
+fn cohort_splice_csr_reconstructs_zero_split_and_calls_bidirectional_outliers() {
+    let Some(k_canon) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
+        return;
+    };
+    let Some(k_cryptic) = PackedJunctionKey::new(0, 1_000, 1_500, SpliceStrand::Forward) else {
+        return;
+    };
+    let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
+        (0..11).map(|_| vec![mk_row(k_canon, 48, 2, 2)]).collect();
+    cohort_rows.push(vec![mk_row(k_cryptic, 45, 3, 2)]);
+    let (uniq_j, outliers) =
+        recompute_cohort_beta_binomial(&cohort_rows, &Fraser2OutlierConfig::default());
+    assert_eq!(uniq_j, 2);
+    assert!(
+        outliers
+            .iter()
+            .any(|o| o.row.key == k_cryptic && o.sample_idx == 11 && o.delta_jaccard > 0.5)
+    );
+    assert!(outliers.iter().any(|o| o.row.key == k_canon
+        && o.sample_idx == 11
+        && o.row.split_count == 0
+        && o.total_denom == 48
+        && o.delta_jaccard < -0.5));
 }
 
 #[test]
@@ -300,12 +331,12 @@ fn regression_tests_for_eval_bugfixes() {
 
     // #189: exact match pre-pass in score_junction_set prevents shifted FP from stealing truth.
     let mut pred = BTreeMap::new();
-    pred.insert(("chr1".to_owned(), 998, 2_000), 3);
+    pred.insert(("chr1".to_owned(), 997, 2_000), 3);
     pred.insert(("chr1".to_owned(), 1_000, 2_000), 3);
     let mut truth = FxHashSet::default();
+    truth.insert(("chr1".to_owned(), 993, 2_000));
     truth.insert(("chr1".to_owned(), 1_000, 2_000));
-    truth.insert(("chr1".to_owned(), 1_004, 2_000));
-    let m = score_junction_set(&pred, &truth, 1, 10);
+    let m = score_junction_set(&pred, &truth, 1, 5);
     assert_eq!(m.tp, 2);
     assert_eq!(m.fp, 0);
 
@@ -325,6 +356,71 @@ fn regression_tests_for_eval_bugfixes() {
     let p_lo = exact_beta_binomial_two_sided_p(1_800, 4_096, 0.5, 0.05);
     let p_hi = exact_beta_binomial_two_sided_p(2_296, 4_096, 0.5, 0.05);
     assert!((p_lo - p_hi).abs() < 1e-6);
+}
+
+#[test]
+fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pulsar_sam_rg_pg_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let seq = "ACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCA";
+    let read_seq = &seq[..80];
+    let fa_contigs = vec![FastaContig {
+        name: "chr1".to_owned(),
+        seq: seq.as_bytes().to_vec(),
+    }];
+    let (hdr_sam, fa_p, r1_p, r2_p, out_sam) = (
+        tmp_dir.join("hdr.sam"),
+        tmp_dir.join("ref.fa"),
+        tmp_dir.join("r1.fq"),
+        tmp_dir.join("r2.fq"),
+        tmp_dir.join("out.sam"),
+    );
+    let (rg, pg) = (
+        "ID:rg1\\tSM:sample1",
+        "@PG\tID:PULSAR\tPN:pulsar\tVN:0.9.0\tCL:pulsar align",
+    );
+    if let Ok(mut w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
+        let _ = w.flush();
+    }
+    let hdr_text = std::fs::read_to_string(&hdr_sam).unwrap_or_default();
+    assert_eq!(hdr_text.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(hdr_text.contains("@RG\tID:rg1\tSM:sample1\n"));
+
+    let _ = std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}{seq}{}\n", "A".repeat(200), "T".repeat(200)),
+    );
+    let _ = std::fs::write(
+        &r1_p,
+        format!("@read1/1\n{read_seq}\n+\n{}\n", "I".repeat(80)),
+    );
+    let _ = std::fs::write(
+        &r2_p,
+        format!("@read1/2\n{read_seq}\n+\n{}\n", "I".repeat(80)),
+    );
+    let spec = CustomGenomeBenchSpec {
+        fasta: fa_p,
+        gtf: None,
+        vcf: None,
+        prebuilt_pidx: None,
+        fastq_pairs: vec![(r1_p, r2_p)],
+        primary_only: false,
+        align_cfg: AlignConfig::default(),
+        rg_line: Some(rg.to_owned()),
+        pg_line: Some(pg.to_owned()),
+        out_sam: Some(out_sam.clone()),
+        out_bam: None,
+        out_cram: None,
+        out_fraser: None,
+        out_counts: None,
+        save_index: None,
+    };
+    assert!(run_custom_genome_benchmark(&spec).is_ok());
+    let sam_text = std::fs::read_to_string(&out_sam).unwrap_or_default();
+    assert_eq!(sam_text.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(sam_text.contains("\tRG:Z:rg1"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]

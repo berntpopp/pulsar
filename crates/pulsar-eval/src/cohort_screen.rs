@@ -345,7 +345,7 @@ fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f6
     let mut v: Vec<f64> = (0..n)
         .map(|i| (((i + 1) as f64) * 1.375).sin() + gram[i * n + i].max(0.0).sqrt())
         .collect();
-    let (mut lambda, mut next) = (0.0_f64, vec![0.0_f64; n]);
+    let mut next = vec![0.0_f64; n];
     for _ in 0..32 {
         for (r, dst) in next.iter_mut().enumerate() {
             *dst = gram[r * n..(r + 1) * n]
@@ -364,11 +364,20 @@ fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f6
         if norm <= 1e-12 {
             return (0.0, vec![0.0; n]);
         }
-        lambda = norm;
         for (dst, &src) in v.iter_mut().zip(&next) {
             *dst = src / norm;
         }
     }
+    let lambda: f64 = (0..n)
+        .map(|r| {
+            let gv_r: f64 = gram[r * n..(r + 1) * n]
+                .iter()
+                .zip(&v)
+                .map(|(&g, &x)| g * x)
+                .sum();
+            v[r] * gv_r
+        })
+        .sum();
     for r in 0..n {
         for c in 0..n {
             gram[r * n + c] -= lambda * v[r] * v[c];
