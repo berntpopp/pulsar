@@ -183,25 +183,8 @@ fn spans_cover_het_snp(
     else {
         return false;
     };
-    let mut dedup = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS * 2];
-    let mut d_cnt = 0usize;
-    for &sp in spans {
-        if sp.start >= sp.end {
-            continue;
-        }
-        if let Some(prev) = dedup[..d_cnt]
-            .iter_mut()
-            .find(|p| sp.start <= p.end && sp.end >= p.start)
-        {
-            prev.start = prev.start.min(sp.start);
-            prev.end = prev.end.max(sp.end);
-        } else {
-            dedup[d_cnt] = sp;
-            d_cnt += 1;
-        }
-    }
     let n = c.ref_seq.len().min(c.alt_seq.len());
-    dedup[..d_cnt].iter().any(|sp| {
+    spans.iter().any(|sp| {
         let (lo, hi) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
         (lo..hi).any(|p| !c.ref_seq[p].eq_ignore_ascii_case(&c.alt_seq[p]))
     })
@@ -256,7 +239,11 @@ pub(crate) fn record_mates_into_summary(
     })
 }
 
-pub(crate) fn open_sam_writer(
+/// Open a buffered SAM writer initialized with a single `@PG` header and optional `@RG` line (`#166`).
+///
+/// # Errors
+/// Returns [`EvalError`] if creating or writing the SAM header fails.
+pub fn open_sam_writer(
     sam_p: &Path,
     fa_contigs: &[FastaContig],
     rg_line: Option<&str>,
