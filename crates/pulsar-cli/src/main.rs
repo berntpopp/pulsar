@@ -44,8 +44,17 @@ enum CliError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[rustfmt::skip]
-enum SmokeTarget { All, H1, H2, H3, H4, H5, H7, H8, H9 }
+enum SmokeTarget {
+    All,
+    H1,
+    H2,
+    H3,
+    H4,
+    H5,
+    H7,
+    H8,
+    H9,
+}
 
 impl SmokeTarget {
     fn parse(s: &str) -> Option<Self> {
@@ -386,18 +395,17 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     }
     let (sha, _) = provenance::detect_git_state();
     cmd_align::run_with_threads(opts.config.threads, || {
-        for (tgt, f) in [
-            (
-                SmokeTarget::H1,
-                exec_h1 as fn(&SmokeOpts, &str) -> Result<(), CliError>,
-            ),
+        type SmokeFn = fn(&SmokeOpts, &str) -> Result<(), CliError>;
+        let suites: &[(SmokeTarget, SmokeFn)] = &[
+            (SmokeTarget::H1, exec_h1),
             (SmokeTarget::H2, exec_h2),
             (SmokeTarget::H3, exec_h3),
             (SmokeTarget::H4, exec_h4),
             (SmokeTarget::H5, exec_h5),
             (SmokeTarget::H7, exec_h7),
             (SmokeTarget::H8, exec_h8),
-        ] {
+        ];
+        for &(tgt, f) in suites {
             if opts.target == SmokeTarget::All || opts.target == tgt {
                 f(&opts, &sha)?;
             }
@@ -418,7 +426,11 @@ fn exec_h1(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     } else {
         f64::INFINITY
     };
-    let min_mkeys = [15.0, 85.0][usize::from(opts.scale == SmokeScale::Full)];
+    let min_mkeys = if opts.scale == SmokeScale::Full {
+        85.0
+    } else {
+        15.0
+    };
     let gate = r.zipf_wc_mkeys_per_sec >= min_mkeys
         && skew_ratio <= 1.15
         && r.zipf_speedup_vs_atomic >= 3.0
@@ -568,12 +580,10 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
 }
 
 fn exec_h5(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
-    let (max_pairs, full_chr22) = (
-        (opts.scale == SmokeScale::Quick).then_some(512usize),
-        opts.scale == SmokeScale::Full,
-    );
+    let max_pairs = (opts.scale == SmokeScale::Quick).then_some(512usize);
     let t0 = Instant::now();
-    let r: H5RealDataReport = run_h5_real_data_validation(&opts.repo_root, max_pairs, full_chr22)?;
+    let r: H5RealDataReport =
+        run_h5_real_data_validation(&opts.repo_root, max_pairs, opts.scale == SmokeScale::Full)?;
     let spec = ArtifactSpec {
         stem: "H5_real_data_e2e",
         title: "H5 — Real Human Variant-Aware Spliced Alignment (`GM12878` + `Geuvadis` + `GRCh38`)",
@@ -582,13 +592,8 @@ fn exec_h5(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };
-    persist_and_print(
-        opts,
-        sha,
-        &spec,
-        &serde_json::to_value(&r)?,
-        &r.markdown_summary(),
-    )
+    let val = serde_json::to_value(&r)?;
+    persist_and_print(opts, sha, &spec, &val, &r.markdown_summary())
 }
 
 fn exec_h7(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {

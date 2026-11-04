@@ -470,14 +470,11 @@ fn write_long_sam_file(
     let mut writer = BufWriter::new(File::create(out_path)?);
     let args: Vec<String> = std::env::args().collect();
     let pg_line = format_sam_pg_line(&opts.config, &args);
-    let cl_suffix = pg_line
-        .split_once("\tCL:")
-        .map_or(pg_line.as_str(), |(_, cl)| cl);
     let hdr = format_sam_header_with_rg_and_cl(
         contigs,
         env!("CARGO_PKG_VERSION"),
         opts.rg_line.as_deref(),
-        Some(cl_suffix),
+        Some(&pg_line),
     );
     writer.write_all(hdr.as_bytes())?;
     let rg_id = opts.rg_line.as_deref().and_then(extract_rg_id);
@@ -623,6 +620,7 @@ mod tests {
         assert!(vcf_p.exists() && asj_p.exists() && sam_p.exists());
         let sam_txt = fs::read_to_string(&sam_p)?;
         assert_eq!(sam_txt.matches("@PG\tID:pulsar").count(), 1);
+        assert!(sam_txt.contains("DS:config_sha256="));
         assert!(sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
         assert!(sam_txt.contains("\tRG:Z:rgL1"));
         let prov_txt = fs::read_to_string(format!("{}.prov.json", sam_p.display()))?;

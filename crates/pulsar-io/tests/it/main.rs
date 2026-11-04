@@ -14,7 +14,8 @@ use pulsar_io::cram::{CRAM_FILE_DEF, read_cram_fragments, write_paired_cram_file
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::ga4gh::{
-    append_paired_sam_records_with_rg, extract_rg_id, format_sam_header_with_rg_and_cl,
+    append_paired_sam_records_with_rg, build_mate_cigar, extract_rg_id,
+    format_sam_header_with_rg_and_cl,
 };
 use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::hugepage::{
@@ -210,13 +211,12 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     let overflow = vec![PulsarHashBucket::EMPTY; 2];
     let blocks = RefAltCacheBlock::encode_reference_with_snps(&b"ACGT".repeat(32), &[None; 128]);
 
-    assert_eq!(PIDX_MAGIC, *b"PULSIDX4");
     write_pidx_raw_tables(&tmp, &primary, &overflow, &blocks, 42)?;
     let m = MmapFile::open_huge(&tmp)?;
     assert!(!m.is_empty());
     assert!(m.len() >= 64);
     let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
-    assert_eq!(hdr.magic, *b"PULSIDX4");
+    assert_eq!(hdr.magic, PIDX_MAGIC);
     assert_eq!(hdr.total_seeds, 42);
     assert_eq!(pri.len(), 64);
     assert_eq!(ov.len(), 2);
@@ -386,9 +386,9 @@ fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
     }];
     let rg = "@RG\\tID:rg01\\tSM:sampleA";
     let hdr = format_sam_header_with_rg_and_cl(&contigs, "0.1.0", Some(rg), Some("pulsar align"));
-    assert_eq!(hdr.matches("@PG\tID:pulsar").count(), 1);
+    assert_eq!(hdr.matches("@PG\tID:PULSAR").count(), 1);
     assert!(hdr.contains("@RG\tID:rg01\tSM:sampleA\n"));
-    assert!(hdr.contains("@PG\tID:pulsar\tPN:pulsar\tVN:0.1.0\tCL:pulsar align\n"));
+    assert!(hdr.contains("@PG\tID:PULSAR\tPN:pulsar\tVN:0.1.0\tCL:pulsar align\n"));
     assert_eq!(extract_rg_id(rg).as_deref(), Some("rg01"));
     let mates = build_test_mate_alignments();
     let mut sam_out = String::new();
@@ -400,4 +400,24 @@ fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
         Some("rg01"),
     );
     assert_eq!(sam_out.matches("\tRG:Z:rg01").count(), 2);
+}
+
+#[test]
+fn spliced_and_two_indel_cigar_strings_are_exact() {
+    let meta = (0, false, RealignTier::Tier1AMicroWfa);
+    let mut m2 = MateAlignment::single_span(
+        meta,
+        (2, 8, 0, 0),
+        (0, 150),
+        AlignedSpan::new(1000, 1152, 150),
+    );
+    (m2.indel_r_pos, m2.indel_delta) = (45, -3);
+    m2.set_extra_indel(105, 5);
+    assert_eq!(build_mate_cigar(&m2, 150), "45M3I57M5D45M");
+
+    let mut sp =
+        MateAlignment::single_span(meta, (1, 4, 0, 0), (0, 150), AlignedSpan::new(286, 350, 64));
+    (sp.span_cnt, sp.junc_cnt, sp.spans[1]) = (2, 1, AlignedSpan::new(600, 690, 90));
+    (sp.indel_r_pos, sp.indel_delta) = (25, 4);
+    assert_eq!(build_mate_cigar(&sp, 150), "25M4D35M250N90M");
 }

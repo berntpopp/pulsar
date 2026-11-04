@@ -11,14 +11,11 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
 
-pub use pulsar_core::index::PidxHeader;
+pub use pulsar_core::index::{PIDX_MAGIC, PidxHeader};
 use pulsar_core::index::{
     PulsarHashBucket, RefAltCacheBlock,
     zerocopy::{FromBytes, FromZeros, IntoBytes},
 };
-
-/// 8-byte `.pidx` binary header magic (`"PULSIDX4"`).
-pub const PIDX_MAGIC: [u8; 8] = *b"PULSIDX4";
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
