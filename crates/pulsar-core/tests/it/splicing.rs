@@ -302,7 +302,8 @@ fn f4_editing_filter_ignores_strand() {
     };
     let (pos_t, pos_c) = (find_p(2200, 2400, b'T'), find_p(2300, 2500, b'C'));
     r[2000] = b'A';
-    let index = s4_idx(&r, &[vec![(1900, 2700)]], SpliceStrand::Forward);
+    let ex = [vec![(1900, 2700), (3000, 3400)]];
+    let index = s4_idx(&r, &ex, SpliceStrand::Forward);
     let (mut reads, mut alns) = (Vec::new(), Vec::new());
     for i in 0..10 {
         let mut s = r[2000..2600].to_vec();

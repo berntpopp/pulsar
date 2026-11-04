@@ -245,3 +245,277 @@ fn compare_case_control_expression_recovers_de_and_nmd_depleted_genes_with_bh_fd
             .all(|hk| !hk.is_significant_de && !hk.nmd_coupled_ase && hk.padj_fdr > 0.20)
     );
 }
+
+#[test]
+fn annotated_cassette_exon_with_skip_reads_and_antisense_juncs_yield_zero_toxic_candidates() {
+    use pulsar_core::quant::compare_case_control_with_toxic_exons;
+    let exons = vec![(1_000, 1_200), (2_500, 2_600), (5_000, 5_300)];
+    let tx = mk_tx("ENSG_CASSETTE", "CASS1", SpliceStrand::Forward, exons);
+    let qidx = GeneQuantIndex::build(1, &[tx]);
+    let rev_k = PackedJunctionKey::new(0, 3_079, 5_000, SpliceStrand::Reverse)
+        .unwrap_or(PackedJunctionKey(0));
+    let mut rev_r = mk_jrow((3_079, 5_000), (12, 6, 6), (12, 12), 0.5);
+    rev_r.key = rev_k;
+    let jrows = vec![
+        mk_jrow((1_200, 2_500), (20, 10, 10), (30, 20), 0.6),
+        mk_jrow((2_600, 5_000), (20, 10, 10), (20, 30), 0.6),
+        mk_jrow((1_200, 5_000), (10, 5, 5), (30, 30), 0.2),
+        mk_jrow((1_200, 3_000), (12, 1, 0), (30, 12), 0.3),
+        rev_r,
+    ];
+    let recs = vec![mk_quant_rec("ENSG_CASSETTE", 50.0, (2, 0), 1.0)];
+    let cands = detect_toxic_exons_and_nmd(&qidx, &jrows, &recs);
+    assert!(
+        cands.is_empty(),
+        "annotated cassette + antisense pair must be ignored"
+    );
+
+    // In-frame cryptic candidate with < MIN_ASE_DEPTH on both junc and gene has !nmd_coupled_ase
+    let jrows_cryptic = vec![
+        mk_jrow((1_200, 3_000), (10, 1, 0), (20, 10), 0.4),
+        mk_jrow((3_060, 5_000), (10, 1, 0), (10, 20), 0.4),
+    ];
+    let cands2 = detect_toxic_exons_and_nmd(&qidx, &jrows_cryptic, &recs);
+    assert_eq!(cands2.len(), 1);
+    assert!(!cands2[0].nmd_coupled_ase);
+    let s = std::slice::from_ref(&recs);
+    let de = compare_case_control_with_toxic_exons(s, s, &cands2);
+    assert!(!de[0].nmd_coupled_ase);
+}
+
+#[test]
+fn combined_ase_does_not_double_count_non_overlapping_snp_and_junction() {
+    let tx = mk_tx(
+        "ENSG_ASE",
+        "ASE1",
+        SpliceStrand::Forward,
+        vec![(1_000, 1_300), (2_000, 2_300), (3_000, 3_500)],
+    );
+    let qidx = GeneQuantIndex::build(1, &[tx]);
+    let snp_phased = mk_var(
+        1_100,
+        (2, 18),
+        VariantClassification::GermlineSnp,
+        "1|0",
+        Some(1),
+    );
+    let snp_unphased_with_ps = mk_var(
+        1_200,
+        (5, 5),
+        VariantClassification::GermlineSnp,
+        "0/1",
+        Some(99),
+    );
+    assert_eq!(
+        snp_unphased_with_ps.phased_h1_h2_counts(),
+        Some((5, 5, None))
+    );
+    let jrow = mk_jrow((2_300, 3_000), (16, 14, 2), (16, 16), 1.0);
+    let sum = AlignBatchSummary {
+        total_fragments: 20,
+        mapped_fragments: 20,
+        spliced_fragments: 16,
+        loci: vec![Some(mk_loc(1_050, 3_200, 0))],
+        jaccard_rows: vec![jrow],
+        variant_calls: vec![snp_phased],
+        ..AlignBatchSummary::default()
+    };
+    let recs = qidx.quantify_batch(&sum);
+    assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (18, 2));
+}
+
+#[test]
+fn case_control_nmd_coupled_ase_rejects_upregulated_and_single_low_depth_outlier() {
+    let ctrl = vec![
+        vec![
+            mk_quant_rec("G_UP_ASE", 20.0, (20, 20), 1.0),
+            mk_quant_rec("G_LOW_OUT", 100.0, (20, 20), 1.0),
+            mk_quant_rec("G_OPP_PHASE", 120.0, (20, 20), 1.0),
+        ];
+        4
+    ];
+    let cases = vec![
+        vec![
+            mk_quant_rec("G_UP_ASE", 80.0, (36, 4), 1.0),
+            mk_quant_rec("G_LOW_OUT", 95.0, (5, 0), 1.0),
+            mk_quant_rec("G_OPP_PHASE", 30.0, (2, 38), 1e-6),
+        ],
+        vec![
+            mk_quant_rec("G_UP_ASE", 82.0, (36, 4), 1.0),
+            mk_quant_rec("G_LOW_OUT", 96.0, (20, 20), 1.0),
+            mk_quant_rec("G_OPP_PHASE", 28.0, (38, 2), 1e-6),
+        ],
+        vec![
+            mk_quant_rec("G_UP_ASE", 79.0, (36, 4), 1.0),
+            mk_quant_rec("G_LOW_OUT", 94.0, (20, 20), 1.0),
+            mk_quant_rec("G_OPP_PHASE", 31.0, (2, 38), 1e-6),
+        ],
+        vec![
+            mk_quant_rec("G_UP_ASE", 81.0, (36, 4), 1.0),
+            mk_quant_rec("G_LOW_OUT", 95.0, (20, 20), 1.0),
+            mk_quant_rec("G_OPP_PHASE", 29.0, (38, 2), 1e-6),
+        ],
+    ];
+    let calls = compare_case_control_expression(&ctrl, &cases);
+    assert!(
+        !calls[0].nmd_coupled_ase,
+        "upregulated gene must not be NMD-coupled"
+    );
+    assert!(
+        !calls[1].nmd_coupled_ase,
+        "single 5:0 sample diluted by 3x 20:20 must not fire"
+    );
+    assert!(
+        calls[2].nmd_coupled_ase,
+        "opposite-phase samples must preserve ASE deviation"
+    );
+    assert!((calls[2].case_ase_alt_fraction - 0.95).abs() < 1e-9);
+}
+
+#[test]
+fn gene_quant_index_cross_bin_lookup_and_short_spliced_span_are_exact() {
+    let mut t0 = mk_tx("G_CHR0", "GC0", SpliceStrand::Forward, vec![(100, 300)]);
+    t0.chrom_id = 0;
+    let mut t1 = mk_tx(
+        "G_CHR1",
+        "GC1",
+        SpliceStrand::Forward,
+        vec![(1_030, 1_200), (50_000, 50_200)],
+    );
+    t1.chrom_id = 1;
+    let qidx = GeneQuantIndex::build(2, &[t0, t1]);
+    // Position 1010 is in bin 0 (1010 >> 10 == 0), within 50 bp of exon starting at 1030 in bin 1
+    assert_eq!(qidx.lookup_pos(1, 1_010), Some(1));
+    // Deep-intronic position 25_000 on chrom 1 hits partition_point fallback
+    assert_eq!(qidx.lookup_pos(1, 25_000), Some(1));
+    // Short spliced fragment (span 100 <= 2 * 75) does not double-count overlap
+    let short_spl = FragmentLocus {
+        chrom_id: 0,
+        start: 150,
+        end: 250,
+        edit_distance: 0,
+        is_spliced: true,
+    };
+    assert_eq!(qidx.lookup_fragment_gene(&short_spl), Some(0));
+}
+
+fn mk_ref(n: usize) -> Vec<u8> {
+    const P: &[u8; 31] = b"ACTGACTGAACCTTGGACTGATCGTAGCTAG";
+    (0..n).map(|i| P[i % 31]).collect()
+}
+
+#[test]
+fn phasing_single_exon_on_gtf_chrom_5p_clip_and_singleton_linked_indel_work() {
+    use crate::aligner_long::{idx as s4_idx, make_aln as s4_aln, sp as s4_sp};
+    use pulsar_core::phasing::{PhasingConfig, VariantClass, phase_long_alignments};
+
+    let mut r = mk_ref(12_000);
+    r[1_500..1_502].copy_from_slice(b"GT");
+    r[2_498..2_500].copy_from_slice(b"AG");
+    r[8_195..8_206].copy_from_slice(b"CTGACTAGTCA");
+    r[8_255..8_270].copy_from_slice(b"ATCGATGCTAGTCGA");
+    r[8_595..8_610].copy_from_slice(b"GCTAGTCATCGATGC");
+    let ex = [vec![(1_000, 1_500), (2_500, 3_000)]];
+    let index = s4_idx(&r, &ex, SpliceStrand::Forward);
+
+    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    for i in 0..8 {
+        let is_alt = i < 4;
+        let mut seq = vec![b'C'; 420];
+        let mut body = r[8_100..8_750].to_vec();
+        if is_alt {
+            body[8_200 - 8_100] = b'G';
+            body.drain((8_600 - 8_100)..(8_603 - 8_100));
+            body.drain((8_260 - 8_100)..(8_263 - 8_100));
+        }
+        seq.extend_from_slice(&body);
+        reads.push(seq);
+        let mut a = s4_aln(vec![s4_sp(8_100, 8_750)], vec![]);
+        (a.q_start, a.q_end) = (420, if is_alt { 1_064 } else { 1_070 });
+        alns.push(Some(a));
+    }
+    let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+    let snp = rep
+        .variants
+        .iter()
+        .find(|v| v.pos_0b == 8_200)
+        .expect("SNP called");
+    assert_eq!(
+        (snp.class, rep.indels.len()),
+        (VariantClass::GermlineHet, 2)
+    );
+    assert_eq!(snp.phase_set_1b, rep.indels[0].phase_set_1b);
+    assert!(snp.phase_set_1b.is_some() && rep.indels[1].phase_set_1b.is_none());
+    let tx_s = mk_tx("G_S", "GS", SpliceStrand::Forward, vec![(8_000, 9_000)]);
+    let qidx = GeneQuantIndex::build(1, &[tx_s]);
+    let mut calls = vec![CalledVariant::from_discovered_snp(snp)];
+    calls.extend(rep.indels.iter().map(CalledVariant::from_discovered_indel));
+    let recs = qidx.quantify_batch(&AlignBatchSummary {
+        variant_calls: calls,
+        ..AlignBatchSummary::default()
+    });
+    assert_eq!(recs[0].h1_alt_count + recs[0].h2_ref_count, 8);
+}
+
+#[test]
+fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
+    use crate::aligner_long::{idx as s4_idx, jn as s4_junc, make_aln as s4_aln, sp as s4_sp};
+    use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
+    use pulsar_core::phasing_indel::DiscoveredRnaIndel;
+
+    let mnp = DiscoveredRnaIndel {
+        chrom_id: 0,
+        pos_0b: 500,
+        ref_allele: b"AC".to_vec(),
+        alt_allele: b"TG".to_vec(),
+        delta_len: 0,
+        is_frameshift: false,
+        ref_count: 5,
+        alt_count: 5,
+        depth: 10,
+        af: 0.5,
+        gq: 40,
+        strand: SpliceStrand::Forward,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+    };
+    assert_eq!(
+        CalledVariant::from_discovered_indel(&mnp).classification,
+        VariantClassification::Other
+    );
+
+    let mut r = mk_ref(6_000);
+    r[1_400..1_402].copy_from_slice(b"GT");
+    r[2_998..3_000].copy_from_slice(b"AG");
+    r[1_195..1_210].copy_from_slice(b"ATCGATGCTAGTCGA");
+    r[3_150..3_165].copy_from_slice(b"GCTAGTCATCGATGC");
+    let ex = [vec![(1_000, 1_400), (3_000, 3_400)]];
+    let index = s4_idx(&r, &ex, SpliceStrand::Forward);
+
+    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    for i in 0..8 {
+        let is_alt = i < 4;
+        let mut ex1 = r[1_050..1_400].to_vec();
+        let mut ex2 = r[3_000..3_300].to_vec();
+        if is_alt {
+            ex1.drain((1_200 - 1_050)..(1_209 - 1_050));
+            ex2.drain((3_155 - 3_000)..(3_158 - 3_000));
+        }
+        ex1.extend_from_slice(&ex2);
+        let q_len = u32::try_from(ex1.len()).unwrap_or(0);
+        reads.push(ex1);
+        let mut a = s4_aln(
+            vec![s4_sp(1_050, 1_400), s4_sp(3_000, 3_300)],
+            vec![s4_junc(1_400, 3_000)],
+        );
+        a.q_end = q_len;
+        alns.push(Some(a));
+    }
+    let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+    assert_eq!(
+        rep.indels.len(),
+        2,
+        "both exon-1 and exon-2 deletions must be recovered"
+    );
+    assert!(rep.indels.iter().all(|d| d.strand == SpliceStrand::Forward));
+}

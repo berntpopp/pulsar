@@ -85,8 +85,8 @@ pub(crate) fn refine_denovo_intron_split(
 ) -> (u32, u32, SpliceStrand) {
     let (diag_l, diag_r) = (i64::from(g1) - i64::from(r1), i64::from(g2) - i64::from(r2));
     let (r_mid, half_w) = (
-        i64::midpoint(i64::from(r1), i64::from(r2)),
-        i64::from(r2.abs_diff(r1) >> 1) + 14,
+        i64::midpoint(i64::from(r1.min(r2)), i64::from(r2)),
+        i64::from(r2.saturating_sub(r1) >> 1) + 14,
     );
     let d_cands = collect_motif_sites(&chr.ref_seq, diag_l + r_mid, half_w, true);
     let a_cands = collect_motif_sites(&chr.ref_seq, diag_r + r_mid, half_w, false);

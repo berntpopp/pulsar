@@ -560,7 +560,7 @@ fn compute_pair_tlen(
 
 pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
     let s5 = u32::from(m.r_start).min(read_len);
-    let r_end = u32::from(m.r_end).min(read_len);
+    let r_end = u32::from(m.r_end_u16()).min(read_len);
     if m.indel_delta != 0
         && r_end > s5 + 2
         && let Some(ops) = encode_indel_cigar_ops(m, read_len, s5, r_end)
@@ -605,7 +605,7 @@ pub(crate) fn encode_indel_cigar_ops(
     if spans.is_empty() || r_end <= s5 + 2 {
         return None;
     }
-    let (indels, n_ind) = m.indels();
+    let (indels, n_ind) = m.indels_u16();
     let mut ops = Vec::with_capacity(spans.len() * 2 + n_ind * 2 + 2);
     if s5 > 0 {
         ops.push((s5 << 4) | 4);
@@ -664,9 +664,10 @@ const fn bam_nt_code(read: &PackedRead2Bit, pos: usize) -> u8 {
 }
 
 fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment, rg_id: Option<&str>) {
-    let (nh, nm, as_sc) = (m.nh.max(1), m.nm(), m.as_score());
+    let (nh, nm, [as_lo, as_hi]) = (m.nh.max(1), m.nm(), m.as_score().to_le_bytes());
     aux.extend_from_slice(&[
-        b'N', b'H', b'C', nh, b'H', b'I', b'C', 1, b'A', b'S', b'C', as_sc, b'N', b'M', b'C', nm,
+        b'N', b'H', b'C', nh, b'H', b'I', b'C', 1, b'A', b'S', b'S', as_lo, as_hi, b'N', b'M',
+        b'C', nm,
     ]);
     if let Some(jn) = m.junctions_slice().first() {
         match jn.strand {

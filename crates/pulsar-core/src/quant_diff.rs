@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::index::RefAltCacheBlock;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
-use crate::phasing_indel::{DiscoveredRnaIndel, exact_binomial_two_sided_p, ln_gamma};
+use crate::phasing_indel::{DiscoveredRnaIndel, ln_gamma};
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
 use crate::splicing::{
     AlignedSpan, Fraser2JaccardRow, HaplotypeTag, SpliceStrand, benjamini_hochberg_fdr,
@@ -108,6 +108,11 @@ impl CalledVariant {
     /// Convert a [`DiscoveredRnaIndel`] into a unified [`CalledVariant`].
     #[must_use]
     pub fn from_discovered_indel(v: &DiscoveredRnaIndel) -> Self {
+        let classification = if v.ref_allele.len() == v.alt_allele.len() {
+            VariantClassification::Other
+        } else {
+            VariantClassification::GermlineIndel
+        };
         Self {
             chrom_id: v.chrom_id,
             pos_0b: v.pos_0b,
@@ -115,7 +120,7 @@ impl CalledVariant {
             alt_allele: v.alt_allele.clone(),
             ref_count: v.ref_count,
             alt_count: v.alt_count,
-            classification: VariantClassification::GermlineIndel,
+            classification,
             genotype: fmt_phased_gt(v.phase_set_1b, v.alt_on_hap1, false),
             phase_set_1b: v.phase_set_1b,
             gq: v.gq,
@@ -149,7 +154,7 @@ impl CalledVariant {
         match self.genotype.trim() {
             "1|0" => Some((self.alt_count, self.ref_count, ps)),
             "0|1" => Some((self.ref_count, self.alt_count, ps)),
-            "0/1" | "1/0" => Some((self.alt_count, self.ref_count, self.phase_set_1b)),
+            "0/1" | "1/0" => Some((self.alt_count, self.ref_count, None)),
             _ => None,
         }
     }
@@ -192,6 +197,7 @@ pub struct DifferentialGeneCall {
     pub t_stat: f64,
     pub p_value: f64,
     pub padj_fdr: f64,
+    /// Across multi-sample cohorts (where H1/H2 labels are sample-local), reports `0.5 + depth-weighted mean |af - 0.5|`.
     pub case_ase_alt_fraction: f64,
     pub case_ase_padj_fdr: f64,
     pub nmd_coupled_ase: bool,
@@ -306,24 +312,23 @@ pub(crate) fn finalize_vcf_variant_calls(
         .collect()
 }
 
-fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)]) -> (u32, u32, Vec<u32>) {
+fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)]) -> (u32, u32) {
     sites.sort_unstable_by_key(|&(pos, h1, h2)| (pos, core::cmp::Reverse(h1 + h2)));
-    let (mut tot_h1, mut tot_h2, mut positions, mut idx) = (0u32, 0u32, Vec::new(), 0usize);
+    let (mut tot_h1, mut tot_h2, mut idx) = (0u32, 0u32, 0usize);
     while idx < sites.len() {
-        let (anchor_pos, (mut best_pos, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
+        let (anchor_pos, (_, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
         idx += 1;
         while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(MIN_NON_OVERLAP_DIST_BP)
         {
-            let (p, h1, h2) = sites[idx];
+            let (_, h1, h2) = sites[idx];
             if (h1 + h2, h1.abs_diff(h2)) > (best_h1 + best_h2, best_h1.abs_diff(best_h2)) {
-                (best_pos, best_h1, best_h2) = (p, h1, h2);
+                (best_h1, best_h2) = (h1, h2);
             }
             idx += 1;
         }
         (tot_h1, tot_h2) = (tot_h1 + best_h1, tot_h2 + best_h2);
-        positions.push(best_pos);
     }
-    (tot_h1, tot_h2, positions)
+    (tot_h1, tot_h2)
 }
 
 /// Combine phased exonic [`CalledVariant`] counts and splice-junction `ASE` counts per gene.
@@ -335,7 +340,7 @@ pub(crate) fn accumulate_combined_ase(
 ) -> Vec<(u32, u32)> {
     let n_genes = index.genes.len();
     let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
-    let mut unphased_best = vec![(0u32, 0u32, 0u32); n_genes];
+    let mut var_ase = vec![(0u32, 0u32); n_genes];
     for v in variant_calls {
         if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
             && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
@@ -346,37 +351,25 @@ pub(crate) fn accumulate_combined_ase(
                     .or_default()
                     .push((v.pos_0b, h1, h2));
             } else {
-                let cur = unphased_best[g_idx as usize];
-                if (h1 + h2, h1.abs_diff(h2)) > (cur.1 + cur.2, cur.1.abs_diff(cur.2)) {
-                    unphased_best[g_idx as usize] = (v.pos_0b, h1, h2);
+                let cur = var_ase[g_idx as usize];
+                if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
+                    var_ase[g_idx as usize] = (h1, h2);
                 }
             }
         }
     }
-    let mut var_ase: Vec<(u32, u32, Vec<u32>)> = unphased_best
-        .into_iter()
-        .map(|(p, h1, h2)| (h1, h2, if h1 + h2 > 0 { vec![p] } else { Vec::new() }))
-        .collect();
     for ((g_idx, _ps), mut sites) in phased_blocks {
-        let (h1, h2, pos_v) = sum_non_overlapping_phase_block(&mut sites);
-        let cur = &var_ase[g_idx as usize];
+        let (h1, h2) = sum_non_overlapping_phase_block(&mut sites);
+        let cur = var_ase[g_idx as usize];
         if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
-            var_ase[g_idx as usize] = (h1, h2, pos_v);
+            var_ase[g_idx as usize] = (h1, h2);
         }
     }
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|((v_h1, v_h2, v_pos), (j_d, j_a, j_h1, j_h2))| {
-            let (vn, jn) = (v_h1 + v_h2, j_h1 + j_h2);
-            if vn > 0
-                && jn > 0
-                && v_pos
-                    .iter()
-                    .all(|&p| p.abs_diff(j_d).min(p.abs_diff(j_a)) >= MIN_NON_OVERLAP_DIST_BP)
-            {
-                (v_h1 + j_h1, v_h2 + j_h2)
-            } else if (jn, j_h1.abs_diff(j_h2)) > (vn, v_h1.abs_diff(v_h2)) {
+        .map(|((v_h1, v_h2), (j_h1, j_h2))| {
+            if (j_h1 + j_h2, j_h1.abs_diff(j_h2)) > (v_h1 + v_h2, v_h1.abs_diff(v_h2)) {
                 (j_h1, j_h2)
             } else {
                 (v_h1, v_h2)
@@ -388,26 +381,25 @@ pub(crate) fn accumulate_combined_ase(
 fn accumulate_best_junction_ase(
     index: &GeneQuantIndex,
     jaccard_rows: &[Fraser2JaccardRow],
-) -> Vec<(u32, u32, u32, u32)> {
-    let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32, u32)> = BTreeMap::new();
+) -> Vec<(u32, u32)> {
+    let mut by_site: BTreeMap<(u32, bool, u32), (u32, u32)> = BTreeMap::new();
     for r in jaccard_rows {
         let (h1, h2) = (r.h1_alt_count, r.h2_ref_count);
         let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
         if h1 + h2 > 0
             && let Some(g) = index.lookup_junc(cid, d, a)
         {
-            for (is_acc, pos, partner) in [(false, d, a), (true, a, d)] {
-                let s = by_site.entry((g, is_acc, pos)).or_insert((0, 0, partner));
-                let p_ext = [s.2.max(partner), s.2.min(partner)][usize::from(is_acc)];
-                *s = (s.0 + h1, s.1 + h2, p_ext);
+            for (is_acc, pos) in [(false, d), (true, a)] {
+                let s = by_site.entry((g, is_acc, pos)).or_insert((0, 0));
+                *s = (s.0 + h1, s.1 + h2);
             }
         }
     }
-    let mut ase = vec![(0u32, 0u32, 0u32, 0u32); index.genes.len()];
-    for ((g, _, pos), (h1, h2, partner)) in by_site {
+    let mut ase = vec![(0u32, 0u32); index.genes.len()];
+    for ((g, _, _), (h1, h2)) in by_site {
         let cur = ase[g as usize];
-        if (h1 + h2, h1.abs_diff(h2)) > (cur.2 + cur.3, cur.2.abs_diff(cur.3)) {
-            ase[g as usize] = (pos.min(partner), pos.max(partner), h1, h2);
+        if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
+            ase[g as usize] = (h1, h2);
         }
     }
     ase
@@ -451,41 +443,42 @@ fn scan_gene_toxic_exon_pairs(
     out: &mut Vec<ToxicExonCandidate>,
 ) {
     let gene = &index.genes[g_idx];
-    let (ase_af, ase_fdr) = gene_records
+    let (ase_af, ase_fdr, g_skew) = gene_records
         .get(g_idx)
         .filter(|r| r.gene_id == gene.gene_id)
         .or_else(|| gene_records.iter().find(|r| r.gene_id == gene.gene_id))
-        .map_or((0.5, 1.0), |r| (r.ase_alt_fraction, r.ase_padj_fdr));
+        .map_or((0.5, 1.0, false), |r| {
+            let sk = r.h1_alt_count + r.h2_ref_count >= MIN_ASE_DEPTH
+                && (r.ase_padj_fdr < 0.05 || (r.ase_alt_fraction - 0.5).abs() >= 0.15);
+            (r.ase_alt_fraction, r.ase_padj_fdr, sk)
+        });
     for (i, j_l) in juncs.iter().enumerate() {
         let (u_don, p_start) = (j_l.key.donor_pos(), j_l.key.acceptor_pos());
         for j_r in &juncs[i + 1..] {
             let (p_end, d_acc) = (j_r.key.donor_pos(), j_r.key.acceptor_pos());
             let pseudo_len = p_end.saturating_sub(p_start);
-            if pseudo_len < MIN_PSEUDOEXON_LEN {
-                continue;
-            }
             if pseudo_len > MAX_PSEUDOEXON_LEN {
                 break;
+            }
+            if j_r.key.strand() != j_l.key.strand()
+                || pseudo_len < MIN_PSEUDOEXON_LEN
+                || exon_overlap(&gene.union_exons, p_start, p_end) >= pseudo_len
+            {
+                continue;
             }
             let skip_cnt = skip_map
                 .get(&(gene.chrom_id, u_don, d_acc))
                 .copied()
                 .unwrap_or(0);
-            if exon_overlap(&gene.union_exons, p_start, p_end) >= pseudo_len && skip_cnt == 0 {
-                continue;
-            }
             let is_fs = !pseudo_len.is_multiple_of(3);
             let (h1, h2) = (
                 j_l.h1_alt_count + j_r.h1_alt_count,
                 j_l.h2_ref_count + j_r.h2_ref_count,
             );
-            let asj_h1_fraction = if h1 + h2 > 0 {
-                f64::from(h1) / f64::from(h1 + h2)
-            } else {
-                0.5
-            };
-            let j_imb = (asj_h1_fraction - 0.5).abs() >= 0.20;
-            let g_skew = ase_fdr < 0.05 || (ase_af - 0.5).abs() >= 0.15;
+            let tot = h1 + h2;
+            let asj_h1_fraction =
+                [0.5, f64::from(h1) / f64::from(tot.max(1))][usize::from(tot > 0)];
+            let j_imb = tot >= MIN_ASE_DEPTH && (asj_h1_fraction - 0.5).abs() >= 0.20;
             out.push(ToxicExonCandidate {
                 gene_id: gene.gene_id.clone(),
                 gene_name: gene.gene_name.clone(),
@@ -541,7 +534,7 @@ pub fn compare_case_control_with_toxic_exons(
     let n_genes = gene_meta.len();
     let mut ctrl_tpms = vec![vec![0.0_f64; controls.len()]; n_genes];
     let mut case_tpms = vec![vec![0.0_f64; cases.len()]; n_genes];
-    let mut case_ase = vec![(0u32, 0u32, 0.5_f64, 1.0_f64); n_genes];
+    let mut case_ase = vec![(0.0_f64, 0u32, 1.0_f64); n_genes];
     accumulate_cohort_metrics(
         (controls, cases),
         &gene_idx_map,
@@ -552,7 +545,9 @@ pub fn compare_case_control_with_toxic_exons(
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
-            let tox = toxic_exons.iter().any(|t| t.gene_id == m.0);
+            let tox = toxic_exons
+                .iter()
+                .any(|t| t.gene_id == m.0 && t.nmd_coupled_ase);
             build_single_de_call(m, &ctrl_tpms[i], &case_tpms[i], case_ase[i], tox)
         })
         .collect();
@@ -565,7 +560,7 @@ fn accumulate_cohort_metrics(
     (controls, cases): (&[Vec<GeneQuantRecord>], &[Vec<GeneQuantRecord>]),
     gene_idx_map: &FxHashMap<String, usize>,
     (ctrl_tpms, case_tpms): (&mut [Vec<f64>], &mut [Vec<f64>]),
-    case_ase: &mut [(u32, u32, f64, f64)],
+    case_ase: &mut [(f64, u32, f64)],
 ) {
     let n_case_f = cases.len().max(1) as f64;
     for (s_idx, sample) in controls.iter().enumerate() {
@@ -579,28 +574,15 @@ fn accumulate_cohort_metrics(
         for r in sample {
             if let Some(&g_idx) = gene_idx_map.get(&r.gene_id) {
                 case_tpms[g_idx][s_idx] = r.tpm;
-                let entry = &mut case_ase[g_idx];
-                (entry.0, entry.1) = (entry.0 + r.h1_alt_count, entry.1 + r.h2_ref_count);
-                if r.h1_alt_count + r.h2_ref_count >= MIN_ASE_DEPTH {
-                    if (r.ase_alt_fraction - 0.5).abs() > (entry.2 - 0.5).abs() {
-                        entry.2 = r.ase_alt_fraction;
-                    }
-                    entry.3 = entry.3.min((r.ase_padj_fdr * n_case_f).min(1.0));
+                let dp = r.h1_alt_count + r.h2_ref_count;
+                if dp >= MIN_ASE_DEPTH {
+                    let entry = &mut case_ase[g_idx];
+                    entry.0 += f64::from(dp) * (r.ase_alt_fraction - 0.5).abs();
+                    entry.1 += dp;
+                    entry.2 = entry.2.min((r.ase_padj_fdr * n_case_f).min(1.0));
                 }
             }
         }
-    }
-    let tested: Vec<usize> = case_ase
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &(h1, h2, _, _))| (h1 + h2 >= MIN_ASE_DEPTH).then_some(i))
-        .collect();
-    let p_vals: Vec<f64> = tested
-        .iter()
-        .map(|&i| exact_binomial_two_sided_p(case_ase[i].0, case_ase[i].0 + case_ase[i].1))
-        .collect();
-    for (&i, q) in tested.iter().zip(benjamini_hochberg_fdr(&p_vals)) {
-        case_ase[i].3 = case_ase[i].3.min(q);
     }
 }
 
@@ -609,20 +591,21 @@ fn build_single_de_call(
     (gene_id, gene_name, chrom_id, strand): (String, String, u8, SpliceStrand),
     c_tpms: &[f64],
     k_tpms: &[f64],
-    (sum_h1, sum_h2, max_af, case_ase_padj_fdr): (u32, u32, f64, f64),
+    (dev_sum, ase_dp, case_ase_padj_fdr): (f64, u32, f64),
     has_toxic: bool,
 ) -> DifferentialGeneCall {
     let control_mean_tpm = c_tpms.iter().sum::<f64>() / (c_tpms.len().max(1) as f64);
     let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
     let log2_fold_change = ((case_mean_tpm + 1.0) / (control_mean_tpm + 1.0)).log2();
     let (t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
-    let tot = sum_h1 + sum_h2;
-    let pooled = [0.5, f64::from(sum_h1) / f64::from(tot.max(1))][usize::from(tot > 0)];
-    let case_ase_alt_fraction = [pooled, max_af][usize::from((max_af - 0.5).abs() > 1e-6)];
-    let ase_dev = (case_ase_alt_fraction - 0.5).abs();
-    let has_ase = case_ase_padj_fdr < 0.05 || ase_dev >= 0.35;
+    let ase_dev = if ase_dp > 0 {
+        dev_sum / f64::from(ase_dp)
+    } else {
+        0.0
+    };
+    let case_ase_alt_fraction = 0.5 + ase_dev;
     let nmd_coupled_ase = has_toxic
-        || (has_ase && (log2_fold_change <= -0.20 || ase_dev >= 0.35))
+        || (case_ase_padj_fdr < 0.05 && log2_fold_change <= -0.20)
         || (ase_dev >= 0.25 && log2_fold_change <= -0.35);
     DifferentialGeneCall {
         gene_id,
@@ -658,23 +641,23 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64) {
     let (se0, se1) = (var0 / n0, var1 / n1);
     let t_stat = (m1 - m0) / (se0 + se1).sqrt().max(1e-6);
     let df_den = se0.powi(2) / df0 + se1.powi(2) / df1;
-    let df_ws = ((se0 + se1).powi(2) / df_den.max(1e-12)).max(1.0);
-    let df = [df0 + df1, df_ws][usize::from(df_den > 1e-12)];
-    (t_stat, student_t_two_sided_p(t_stat, df))
+    let df_ws = ((se0 + se1).powi(2) / df_den.max(f64::MIN_POSITIVE)).max(1.0);
+    (t_stat, student_t_two_sided_p(t_stat, df_ws))
 }
 
 #[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
-fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
+pub(crate) fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
     let (t_abs, half_pi) = (t_stat.abs(), core::f64::consts::FRAC_PI_2);
     let theta_0 = (t_abs / df.sqrt()).atan();
     if t_abs <= 1e-12 || theta_0 >= half_pi {
         return f64::from(t_abs <= 1e-12);
     }
-    let h = (half_pi - theta_0) / 64.0;
+    let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * theta_0.tan())).min(half_pi);
+    let h = (hi - theta_0) / 128.0;
     let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
         - 0.5 * core::f64::consts::PI.ln()
         - ln_gamma(0.5 * df);
-    let integral: f64 = (0..64usize)
+    let integral: f64 = (0..128usize)
         .map(|i| {
             let cos_m = (theta_0 + ((i as f64) + 0.5) * h).cos().max(1e-300);
             (ln_pref + (df - 1.0) * cos_m.ln()).exp()
@@ -693,5 +676,18 @@ fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
     for (&idx, q) in tested.iter().zip(benjamini_hochberg_fdr(&p_vals)) {
         calls[idx].padj_fdr = q;
         calls[idx].is_significant_de = q <= 0.05 && calls[idx].log2_fold_change.abs() >= 0.50;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::student_t_two_sided_p;
+
+    #[test]
+    fn student_t_quadrature_matches_reference_at_large_df_and_t() {
+        let p2 = student_t_two_sided_p(2.0, 400.0);
+        let p6 = student_t_two_sided_p(6.0, 400.0);
+        assert!(((p2 - 0.046_176) / 0.046_176).abs() < 0.01, "p2={p2}");
+        assert!(((p6 - 4.4224e-9) / 4.4224e-9).abs() < 0.01, "p6={p6}");
     }
 }

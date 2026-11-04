@@ -8,6 +8,7 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
+pub use crate::phasing_indel::{exact_beta_binomial_two_sided_p, ln_gamma};
 use crate::quant::eval_sample_rows_at_key;
 use crate::splicing_events::evaluate_cohort_keys_with_svd;
 pub use crate::splicing_events::{
@@ -607,6 +608,10 @@ pub fn call_fraser2_cohort_outliers(
 }
 
 /// Recompute leave-one-out exact Beta-Binomial cohort outliers directly from [`Fraser2JaccardRow`] tables.
+///
+/// Note: zero-split samples can only recover `unsplit_donor`/`unsplit_acceptor` if another junction
+/// in that sample shares the donor or acceptor; use [`call_fraser2_cohort_outliers`] when full
+/// [`ReducedSpliceTensor::unsplit_at`] site coverage is required.
 #[must_use]
 pub fn recompute_cohort_leave_one_out_beta_binomial(
     cohort_rows: &[Vec<Fraser2JaccardRow>],
@@ -615,6 +620,19 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
     if cohort_rows.len() < 3 {
         return Vec::new();
     }
+    let acc_maps: Vec<FxHashMap<(u8, u32), (u32, u32)>> = cohort_rows
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    (
+                        (r.key.chrom_id(), r.key.acceptor_pos()),
+                        (r.acceptor_split_sum, r.unsplit_acceptor),
+                    )
+                })
+                .collect()
+        })
+        .collect();
     let mut keys: Vec<PackedJunctionKey> = cohort_rows
         .iter()
         .flat_map(|rows| rows.iter().map(|r| r.key))
@@ -626,7 +644,8 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
         buf.extend(
             cohort_rows
                 .iter()
-                .map(|rows| eval_sample_rows_at_key(rows, key, cfg.pseudocount)),
+                .zip(&acc_maps)
+                .map(|(rows, acc)| eval_sample_rows_at_key(rows, acc, key, cfg.pseudocount)),
         );
     });
     apply_bh_fdr_and_filter(&mut tested, cfg)
