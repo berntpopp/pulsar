@@ -642,12 +642,12 @@ mod tests {
     fn cram_v3_roundtrip_preserves_fragments_n_bases_qualities_and_beats_bam_size() {
         let (dir, pid) = (std::env::temp_dir(), std::process::id());
         let (cram_p, bam_p) = (
-            dir.join(format!("t_{pid}.cram")),
-            dir.join(format!("t_{pid}.bam")),
+            dir.join(format!("t{pid}.cram")),
+            dir.join(format!("t{pid}.bam")),
         );
         let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".repeat(50);
         let contigs = vec![FastaContig {
-            name: "chr1".to_owned(),
+            name: "chr1".into(),
             seq: seq.clone(),
         }];
         let mut raw_seq = seq[100..140].to_vec();
@@ -679,8 +679,8 @@ mod tests {
         let _ = (std::fs::remove_file(&cram_p), std::fs::remove_file(&bam_p));
         assert!(cram_sz > 26 && cram_sz < bam_sz && s.primary_records == 128);
         assert_eq!(
-            s.frag_loci_by_qname.get("ERR188383.10000"),
-            Some(&(0, 100, 340))
+            (s.fragments.len(), s.frag_loci_by_qname["ERR188383.10000"]),
+            (64, (0, 100, 340))
         );
         let m_s = MateAlignment::single_span(meta, (0, 3, 0, 0), (0, 40), sp(100, 140, 40));
         let obs = FragmentObservation {

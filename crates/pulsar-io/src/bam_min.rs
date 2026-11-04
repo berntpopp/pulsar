@@ -120,10 +120,11 @@ pub(crate) fn record_mate_observation(
             spans: Vec::new(),
             junctions: Vec::new(),
         });
-    if obs.haplotype == HaplotypeTag::AltH1
-        || (obs.haplotype == HaplotypeTag::RefH2 && entry.haplotype == HaplotypeTag::Unknown)
-    {
-        entry.haplotype = obs.haplotype;
+    match (entry.haplotype, obs.haplotype) {
+        (_, HaplotypeTag::AltH1) | (HaplotypeTag::Unknown, HaplotypeTag::RefH2) => {
+            entry.haplotype = obs.haplotype;
+        }
+        _ => {}
     }
     entry.spans.extend(obs.spans);
     entry.junctions.extend(obs.junctions);

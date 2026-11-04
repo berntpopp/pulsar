@@ -631,8 +631,17 @@ fn long_haplotype_classification_and_fast_nm_without_cigar() {
     let mapped_ref = align_long_read(&index, &r[3_000..4_000], &cfg).expect("0|1 ref maps");
     assert_eq!(mapped_ref.haplotype, HaplotypeTag::AltH1);
 
-    // align_long_batch (emit_cigar = false) computes non-zero edit_distance on imperfect read (#96)
+    // align_long_batch (emit_cigar = false) computes non-zero edit_distance and matches phasing batch (#96)
     let batch = align_long_batch(&index, &[noisy], &cfg);
     assert_eq!(batch.mapped_fragments, 1);
     assert!(batch.loci[0].expect("mapped locus").edit_distance >= 2);
+    let (spliced_idx, spliced_read) = build_cigar_test_fixture();
+    let b_spl = align_long_batch(&spliced_idx, std::slice::from_ref(&spliced_read), &cfg);
+    let (b_ph, _) = pulsar_core::aligner::align_long_batch_with_phasing(
+        &spliced_idx,
+        &[spliced_read],
+        &cfg,
+        &pulsar_core::phasing::PhasingConfig::default(),
+    );
+    assert_eq!(b_spl.jaccard_rows, b_ph.jaccard_rows);
 }

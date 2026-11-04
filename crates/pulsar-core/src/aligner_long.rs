@@ -11,7 +11,7 @@ pub use crate::aligner_long_cigar::{
     format_long_sam_record, populate_long_alignment_cigar, push_cigar_op, quantize_splice_pwm_i8,
 };
 use crate::aligner_long_cigar::{orient_seq, rescue_terminal_splices};
-use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord, probe_query_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_cohort_splicing, score_splice_motif_pwm};
@@ -22,7 +22,7 @@ use crate::splicing::{
 };
 
 const MAX_LONG_SEED_OCC: usize = crate::aligner_verify::MAX_SEED_OCCURRENCES;
-const _: () = assert!(MAX_LONG_SEED_OCC < crate::index::MAX_TAG_REPEAT_COPIES);
+const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
 const MAX_LOCUS_ANCHORS: usize = 512;
 const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
 
@@ -362,19 +362,15 @@ fn collect_long_seed_hits(
     let mut raw_sm = Vec::with_capacity((emit_limit >> 2) + 8);
     scan_ascii_syncmers_into(seq, emit_limit, 0, u32::MAX, &mut raw_sm);
     let view = index.hash_index.as_view();
-    let max_occ = if index.is_whole_genome() {
-        MAX_LONG_SEED_OCC
-    } else {
-        64
-    };
-    let mut raw_hits: Vec<PulsarHashRecord> = Vec::with_capacity(max_occ + 8);
+    let mut raw_hits: Vec<PulsarHashRecord> = Vec::with_capacity(MAX_TAG_REPEAT_COPIES + 8);
     let mut out = Vec::with_capacity(raw_sm.len() * 2);
     let max_r = u32::try_from(orig_len.saturating_sub(SYNCMER_K)).unwrap_or(0);
 
     for &(hash, _, k_pos, sm_rc) in &raw_sm {
         raw_hits.clear();
         let q = ProbeQuery::new(hash, 0, true);
-        if probe_query_into(view, &q, max_occ, &mut raw_hits) > max_occ {
+        let _ = probe_query_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
+        if index.is_whole_genome() && raw_hits.len() > MAX_LONG_SEED_OCC {
             continue;
         }
         let orig_r = orig_pos

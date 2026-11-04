@@ -56,7 +56,7 @@ pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String 
     let cl = args.join(" ");
     let cfg_sha = cfg.sha256_hex();
     let ver = env!("CARGO_PKG_VERSION");
-    format!("@PG\tID:pulsar\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
+    format!("@PG\tID:PULSAR\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
 }
 
 /// Read peak RSS in megabytes from `/proc/self/status` (`VmHWM`).
