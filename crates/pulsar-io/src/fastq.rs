@@ -266,6 +266,12 @@ fn read_raw_fastq_block(
             detail: "expected '@' at FASTQ header".to_owned(),
         });
     }
+    if normalize_read_id_slice(&hdr[1..]).is_empty() {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: "FASTQ record has empty read ID after '@'".to_owned(),
+        });
+    }
     for buf in [&mut s.seq, &mut s.plus, &mut s.qual] {
         buf.clear();
         let read_n = reader
@@ -302,7 +308,7 @@ fn normalize_read_id_slice(raw: &[u8]) -> &[u8] {
         .position(u8::is_ascii_whitespace)
         .unwrap_or(raw.len());
     let token = &raw[..ws];
-    if token.len() > 2
+    if token.len() >= 2
         && token[token.len() - 2] == b'/'
         && (token[token.len() - 1] == b'1' || token[token.len() - 1] == b'2')
     {

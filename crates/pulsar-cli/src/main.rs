@@ -2,7 +2,7 @@
 //! real human RNA-seq + `VCF` + `FRASER` 2.0 validation (`H5`), and `GA4GH` utilities.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
@@ -44,8 +44,34 @@ enum CliError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[rustfmt::skip]
-enum SmokeTarget { All, H1, H2, H3, H4, H5, H7, H8, H9 }
+enum SmokeTarget {
+    All,
+    H1,
+    H2,
+    H3,
+    H4,
+    H5,
+    H7,
+    H8,
+    H9,
+}
+
+impl SmokeTarget {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "h1" => Some(Self::H1),
+            "h2" => Some(Self::H2),
+            "h3" | "b3" => Some(Self::H3),
+            "h4" | "b6" => Some(Self::H4),
+            "h5" | "b1" => Some(Self::H5),
+            "h7" | "b2" => Some(Self::H7),
+            "h8" | "b4" => Some(Self::H8),
+            "h9" | "b5" => Some(Self::H9),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SmokeOpts {
@@ -185,7 +211,9 @@ fn parse_bench_args(
             }
             "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, flag)?),
             "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
-            "--json" | "--output" => json_out = Some(next_arg_path(args, &mut idx, flag)?),
+            "--json" | "--out-json" | "--output" => {
+                json_out = Some(next_arg_path(args, &mut idx, flag)?);
+            }
             "--long" => extras
                 .long_fqs
                 .push(next_arg_path(args, &mut idx, "--long")?),
@@ -241,12 +269,10 @@ fn write_json_with_sidecars(
 }
 
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
-    if args.first().is_some_and(|a| {
-        matches!(
-            a.as_str(),
-            "b1" | "b2" | "b6" | "h1" | "h2" | "h3" | "h4" | "h5" | "h7" | "h8" | "h9" | "all"
-        )
-    }) {
+    if args
+        .first()
+        .is_some_and(|a| SmokeTarget::parse(a).is_some())
+    {
         return run_smoke_cmd(args);
     }
     let (spec, extras, json_out) = parse_bench_args(args)?;
@@ -313,29 +339,25 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
     let mut idx = 0;
     while idx < args.len() {
         let flag = args[idx].as_str();
+        if let Some(tgt) = SmokeTarget::parse(flag) {
+            o.target = tgt;
+            idx += 1;
+            continue;
+        }
         match flag {
-            "all" => o.target = SmokeTarget::All,
-            "h1" => o.target = SmokeTarget::H1,
-            "h2" => o.target = SmokeTarget::H2,
-            "h3" => o.target = SmokeTarget::H3,
-            "h4" | "b6" => o.target = SmokeTarget::H4,
-            "h5" | "b1" => o.target = SmokeTarget::H5,
-            "h7" | "b2" => o.target = SmokeTarget::H7,
-            "h8" => o.target = SmokeTarget::H8,
-            "h9" => o.target = SmokeTarget::H9,
             "--quick" => o.scale = SmokeScale::Quick,
             "--no-write" => o.write_results = false,
             "--allow-dirty" => o.allow_dirty = true,
-            "--output" | "--out" | "-o" => {
+            "--output" | "--out-json" | "--json" | "--out" | "-o" => {
                 o.output = Some(next_arg_path(args, &mut idx, flag)?);
                 o.write_results = false;
             }
             "--repo-root" => o.repo_root = next_arg_path(args, &mut idx, flag)?,
             "--threads" | "-t" => o.config.threads = next_parsed(args, &mut idx, flag)?,
             "--seed" => o.config.seed = next_parsed(args, &mut idx, flag)?,
-            other => {
+            _ => {
                 return Err(CliError::InvalidArgs(format!(
-                    "unrecognized smoke argument '{other}'"
+                    "unrecognized smoke argument '{flag}'"
                 )));
             }
         }
@@ -371,20 +393,19 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     if opts.write_results || opts.output.as_deref().is_some_and(is_results_path) {
         provenance::enforce_clean_benchmark_tree(opts.allow_dirty)?;
     }
-    let sha = resolve_git_sha(&opts.repo_root);
+    let (sha, _) = provenance::detect_git_state();
     cmd_align::run_with_threads(opts.config.threads, || {
-        for (tgt, f) in [
-            (
-                SmokeTarget::H1,
-                exec_h1 as fn(&SmokeOpts, &str) -> Result<(), CliError>,
-            ),
+        type SmokeFn = fn(&SmokeOpts, &str) -> Result<(), CliError>;
+        let suites: &[(SmokeTarget, SmokeFn)] = &[
+            (SmokeTarget::H1, exec_h1),
             (SmokeTarget::H2, exec_h2),
             (SmokeTarget::H3, exec_h3),
             (SmokeTarget::H4, exec_h4),
             (SmokeTarget::H5, exec_h5),
             (SmokeTarget::H7, exec_h7),
             (SmokeTarget::H8, exec_h8),
-        ] {
+        ];
+        for &(tgt, f) in suites {
             if opts.target == SmokeTarget::All || opts.target == tgt {
                 f(&opts, &sha)?;
             }
@@ -405,7 +426,11 @@ fn exec_h1(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     } else {
         f64::INFINITY
     };
-    let min_mkeys = [15.0, 85.0][usize::from(opts.scale == SmokeScale::Full)];
+    let min_mkeys = if opts.scale == SmokeScale::Full {
+        85.0
+    } else {
+        15.0
+    };
     let gate = r.zipf_wc_mkeys_per_sec >= min_mkeys
         && skew_ratio <= 1.15
         && r.zipf_speedup_vs_atomic >= 3.0
@@ -555,12 +580,10 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
 }
 
 fn exec_h5(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
-    let (max_pairs, full_chr22) = (
-        (opts.scale == SmokeScale::Quick).then_some(512usize),
-        opts.scale == SmokeScale::Full,
-    );
+    let max_pairs = (opts.scale == SmokeScale::Quick).then_some(512usize);
     let t0 = Instant::now();
-    let r: H5RealDataReport = run_h5_real_data_validation(&opts.repo_root, max_pairs, full_chr22)?;
+    let r: H5RealDataReport =
+        run_h5_real_data_validation(&opts.repo_root, max_pairs, opts.scale == SmokeScale::Full)?;
     let spec = ArtifactSpec {
         stem: "H5_real_data_e2e",
         title: "H5 — Real Human Variant-Aware Spliced Alignment (`GM12878` + `Geuvadis` + `GRCh38`)",
@@ -569,13 +592,8 @@ fn exec_h5(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };
-    persist_and_print(
-        opts,
-        sha,
-        &spec,
-        &serde_json::to_value(&r)?,
-        &r.markdown_summary(),
-    )
+    let val = serde_json::to_value(&r)?;
+    persist_and_print(opts, sha, &spec, &val, &r.markdown_summary())
 }
 
 fn exec_h7(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
@@ -677,15 +695,4 @@ fn persist_and_print(
     }
     emit_stdout(&doc);
     Ok(())
-}
-
-fn resolve_git_sha(repo_root: &Path) -> String {
-    Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map_or_else(|| "unknown".to_owned(), |s| s.trim().to_owned())
 }
