@@ -19,8 +19,17 @@ fn main() {
     let git_sha = run_cmd("git", &["rev-parse", "--short=12", "HEAD"])
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
-    let git_dirty = run_cmd("git", &["status", "--porcelain", "--untracked-files=no"])
-        .is_some_and(|s| !s.is_empty());
+    let git_dirty = run_cmd(
+        "git",
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            ":(exclude)results/",
+        ],
+    )
+    .is_some_and(|s| !s.is_empty());
     let rustc_ver = run_cmd("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
     let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
         .or_else(|_| std::env::var("RUSTFLAGS"))

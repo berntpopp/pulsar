@@ -3,13 +3,11 @@ use std::path::Path;
 use pulsar_core::aligner::{IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{
-    AlignedSpan, CandidateJunction, Fraser2CohortOutlier, HaplotypeTag, SpliceStrand,
-};
+use pulsar_core::splicing::{AlignedSpan, CandidateJunction, Fraser2CohortOutlier, SpliceStrand};
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::ga4gh::{
-    SamRecordSpec, VrsSequenceLocation, append_paired_sam_records, build_fraser2_records,
-    format_fraser2_tsv, format_sam_header, format_sam_record, ga4gh_sha512t24u, ga4gh_sq_curie,
+    VrsSequenceLocation, append_paired_sam_records, append_paired_sam_records_with_rg,
+    build_fraser2_records, format_fraser2_tsv, format_sam_header, ga4gh_sha512t24u, ga4gh_sq_curie,
     normalize_vcf_allele,
 };
 
@@ -85,6 +83,12 @@ fn test_normalize_vcf_allele_homopolymer_indel_left_alignment() {
     assert_eq!(pos_snp, 2);
     assert_eq!(r_snp, b"G");
     assert_eq!(a_snp, b"C");
+
+    // Indel shifting all the way to contig position 0 must not produce an empty allele (#165)
+    assert_eq!(
+        normalize_vcf_allele(b"AAAA", 2, b"AA", b"A"),
+        (0, b"AA".to_vec(), b"A".to_vec())
+    );
 }
 
 #[test]
@@ -146,96 +150,55 @@ fn test_format_sam_header() {
 }
 
 #[test]
-fn test_format_sam_record_mapped_cases() {
-    let spans = [
-        AlignedSpan::new(100, 150, 50),
-        AlignedSpan::new(250, 300, 50),
-    ];
-    let spec1 = SamRecordSpec {
-        qname: "read_001",
-        flag: 0,
-        rname: "chr22",
-        mapq: 60,
-        seq: b"ACGT",
-        qual: b"IIII",
-        edit_distance: 1,
-        spans: &spans,
-        strand: SpliceStrand::Forward,
-        haplotype: HaplotypeTag::AltH1,
-    };
-    assert_eq!(
-        format_sam_record(&spec1),
-        "read_001\t0\tchr22\t101\t60\t50M100N50M\t*\t0\t0\tACGT\tIIII\tNM:i:1\tXS:A:+\tHP:i:1"
-    );
+fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
+    use pulsar_io::fastq::FastqPair;
 
-    let del_spans = [
-        AlignedSpan::new(100, 150, 50),
-        AlignedSpan::new(152, 200, 48),
-    ];
-    let spec2 = SamRecordSpec {
-        qname: "read_002",
-        flag: 16,
-        rname: "chr1",
-        mapq: 40,
-        seq: b"AACC",
-        qual: b"FFFF",
-        edit_distance: 2,
-        spans: &del_spans,
-        strand: SpliceStrand::Reverse,
-        haplotype: HaplotypeTag::RefH2,
+    let q = vec![b'I'; 40];
+    let r1 = PackedRead2Bit::from_ascii(&b"ACGT".repeat(10), &q);
+    let r2 = PackedRead2Bit::from_ascii(&b"TGCA".repeat(10), &q);
+    let pair = FastqPair {
+        id: "read_001".to_owned(),
+        r1,
+        r2,
+        q1: q.clone(),
+        q2: q,
     };
-    assert_eq!(
-        format_sam_record(&spec2),
-        "read_002\t16\tchr1\t101\t40\t50M2D48M\t*\t0\t0\tAACC\tFFFF\tNM:i:2\tXS:A:-\tHP:i:2"
+    let mut m1 = MateAlignment::single_span(
+        (0, false, RealignTier::Tier0HammingVcf),
+        (0, 1, 1, 0),
+        (0, 40),
+        AlignedSpan::new(100, 120, 20),
     );
-}
+    (m1.span_cnt, m1.spans[1], m1.junc_cnt) = (2, AlignedSpan::new(220, 240, 20), 1);
+    m1.junctions[0] = CandidateJunction::new(120, 220, 20, 20, SpliceStrand::Forward);
+    let mut m2 = MateAlignment::single_span(
+        (0, true, RealignTier::Tier0HammingVcf),
+        (0, 0, 0x80, 0),
+        (0, 40),
+        AlignedSpan::new(300, 320, 20),
+    );
+    (m2.span_cnt, m2.spans[1], m2.junc_cnt) = (2, AlignedSpan::new(400, 420, 20), 1);
+    m2.junctions[0] = CandidateJunction::new(320, 400, 20, 20, SpliceStrand::Reverse);
 
-#[test]
-fn test_format_sam_record_unmapped_and_single_cases() {
-    let single = [AlignedSpan::new(50, 150, 100)];
-    let unm1 = SamRecordSpec {
-        qname: "read_unmapped",
-        flag: 0,
-        rname: "*",
-        mapq: 255,
-        seq: b"ACGT",
-        qual: b"IIII",
-        edit_distance: 0,
-        spans: &[],
-        strand: SpliceStrand::Unknown,
-        haplotype: HaplotypeTag::Unknown,
-    };
-    assert_eq!(
-        format_sam_record(&unm1),
-        "read_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII"
+    let mut out = String::new();
+    append_paired_sam_records_with_rg(
+        &mut out,
+        &pair,
+        (Some(&m1), Some(&m2)),
+        &["chr22"],
+        Some("rg1"),
     );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("\t20M100N20M\t") && lines[0].contains("\tXS:A:+\tHP:i:1\tRG:Z:rg1"));
+    assert!(lines[1].contains("\t20M80N20M\t") && lines[1].contains("\tXS:A:-\tHP:i:2\tRG:Z:rg1"));
 
-    let unm2 = SamRecordSpec {
-        qname: "read_unmapped_flag",
-        flag: 4,
-        qual: b"",
-        spans: &single,
-        ..unm1
-    };
-    assert_eq!(
-        format_sam_record(&unm2),
-        "read_unmapped_flag\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*"
-    );
-
-    let spec5 = SamRecordSpec {
-        qname: "read_single",
-        rname: "chrX",
-        mapq: 50,
-        seq: b"A",
-        qual: b"I",
-        spans: &single,
-        strand: SpliceStrand::Forward,
-        ..unm1
-    };
-    assert_eq!(
-        format_sam_record(&spec5),
-        "read_single\t0\tchrX\t51\t50\t100M\t*\t0\t0\tA\tI\tNM:i:0"
-    );
+    let mut unm = String::new();
+    append_paired_sam_records(&mut unm, &pair, (None, None), &["chr22"]);
+    let unm_lines: Vec<&str> = unm.lines().collect();
+    assert_eq!(unm_lines.len(), 2);
+    assert!(unm_lines[0].starts_with("read_001\t77\t*\t0\t0\t*\t*\t0\t0\t"));
+    assert!(unm_lines[1].starts_with("read_001\t141\t*\t0\t0\t*\t*\t0\t0\t"));
 }
 
 fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> MateAlignment {

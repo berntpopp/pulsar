@@ -156,12 +156,12 @@ const fn usage_text() -> &'static str {
 }
 
 #[derive(Default)]
-struct LongBenchExtras {
-    long_fqs: Vec<PathBuf>,
-    out_phased_vcf: Option<PathBuf>,
-    out_asj: Option<PathBuf>,
-    allow_dirty: bool,
-    config: PulsarConfig,
+pub(crate) struct LongBenchExtras {
+    pub(crate) long_fqs: Vec<PathBuf>,
+    pub(crate) out_phased_vcf: Option<PathBuf>,
+    pub(crate) out_asj: Option<PathBuf>,
+    pub(crate) allow_dirty: bool,
+    pub(crate) config: PulsarConfig,
 }
 
 fn next_arg_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
@@ -185,7 +185,7 @@ where
         .map_err(|e| CliError::InvalidArgs(format!("invalid {flag}: {e}")))
 }
 
-fn parse_bench_args(
+pub(crate) fn parse_bench_args(
     args: &[String],
 ) -> Result<(CustomGenomeBenchSpec, LongBenchExtras, Option<PathBuf>), CliError> {
     let mut spec = CustomGenomeBenchSpec::default();
@@ -233,11 +233,9 @@ fn parse_bench_args(
         }
         idx += 1;
     }
-    if !has_fasta {
-        return Err(CliError::InvalidArgs(
-            "--fasta <ref.fa> is required".to_owned(),
-        ));
-    }
+    let has_long_outs = extras.out_phased_vcf.is_some() || extras.out_asj.is_some();
+    cmd_align::validate_bench_args(has_fasta, &spec, &extras.long_fqs, has_long_outs)
+        .map_err(CliError::InvalidArgs)?;
     Ok((spec, extras, json_out))
 }
 
@@ -276,7 +274,7 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         return run_smoke_cmd(args);
     }
     let (spec, extras, json_out) = parse_bench_args(args)?;
-    if [
+    let out_list = [
         json_out.as_deref(),
         spec.out_sam.as_deref(),
         spec.out_bam.as_deref(),
@@ -286,11 +284,8 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         spec.save_index.as_deref(),
         extras.out_phased_vcf.as_deref(),
         extras.out_asj.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(is_results_path)
-    {
+    ];
+    if out_list.into_iter().flatten().any(is_results_path) {
         provenance::enforce_clean_benchmark_tree(extras.allow_dirty)?;
     }
     let t0 = Instant::now();
@@ -311,13 +306,8 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
             }
         })?;
     if let Some(p) = &json_out {
-        write_json_with_sidecars(
-            p,
-            "bench",
-            &extras.config,
-            t0.elapsed().as_secs_f64(),
-            &json_text,
-        )?;
+        let elapsed = t0.elapsed().as_secs_f64();
+        write_json_with_sidecars(p, "bench", &extras.config, elapsed, &json_text)?;
     }
     emit_stdout(&json_text);
     Ok(())
@@ -405,15 +395,20 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
             (SmokeTarget::H7, exec_h7),
             (SmokeTarget::H8, exec_h8),
         ];
+        let mut first_err = None;
         for &(tgt, f) in suites {
-            if opts.target == SmokeTarget::All || opts.target == tgt {
-                f(&opts, &sha)?;
+            if (opts.target == SmokeTarget::All || opts.target == tgt)
+                && let Err(e) = f(&opts, &sha)
+            {
+                first_err.get_or_insert(e);
             }
         }
-        if opts.target == SmokeTarget::H9 {
-            exec_h9(&opts, &sha)?;
+        if opts.target == SmokeTarget::H9
+            && let Err(e) = exec_h9(&opts, &sha)
+        {
+            first_err.get_or_insert(e);
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     })
 }
 
@@ -684,15 +679,18 @@ fn persist_and_print(
         let json_path = opts
             .repo_root
             .join(format!("results/raw/{}.json", spec.stem));
-        write_json_with_sidecars(&json_path, "smoke", &opts.config, spec.wall_s, &json_text)?;
+        write_json_with_sidecars(&json_path, spec.stem, &opts.config, spec.wall_s, &json_text)?;
         let md_dir = opts.repo_root.join("results");
         fs::create_dir_all(&md_dir)?;
         fs::write(md_dir.join(format!("{}.md", spec.stem)), &doc)?;
     }
     if let Some(out_p) = &opts.output {
         let dst = resolve_smoke_out_path(out_p, opts.target, spec.stem);
-        write_json_with_sidecars(&dst, "smoke", &opts.config, spec.wall_s, &json_text)?;
+        write_json_with_sidecars(&dst, spec.stem, &opts.config, spec.wall_s, &json_text)?;
     }
     emit_stdout(&doc);
+    if opts.scale == SmokeScale::Full && !spec.gate_passed {
+        return Err(std::io::Error::other(format!("smoke gate failed: {}", spec.stem)).into());
+    }
     Ok(())
 }
