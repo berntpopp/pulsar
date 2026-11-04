@@ -10,8 +10,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 pub use crate::aligner::IndexLimitError;
 use crate::index_simd;
 
-/// Magic bytes (`"PULSAR\x01\x00"`), 24-bit overflow index limit, and tag repeat cap (`34`).
-pub const PIDX_MAGIC: [u8; 8] = *b"PULSAR\x01\x00";
+/// Magic bytes (`"PULSAR\x02\x00"`), 24-bit overflow index limit, and tag repeat cap (`34`).
+pub const PIDX_MAGIC: [u8; 8] = *b"PULSAR\x02\x00";
 pub const MAX_OVERFLOW_INDEX: u32 = 0x00FF_FFFF;
 pub const MAX_TAG_REPEAT_COPIES: usize = 34;
 
@@ -653,11 +653,7 @@ mod tests {
         for bucket_bits in [27u32, 28] {
             let (local_bits, mask) = (bucket_bits - INDEX_SHARDS_LOG2, (1usize << bucket_bits) - 1);
             let local_max = (1usize << local_bits) - 1;
-            for (i, s_id, low) in [
-                (1u32, 17usize, 0x4013),
-                (2, 1025, 0xC5A5),
-                (3, 4095, 0xFFFF),
-            ] {
+            for (i, s_id, low) in [(1u32, 17usize, 9), (2, 99, 77), (3, 4095, 65_535)] {
                 let b = (s_id << local_bits) | (low & local_max);
                 let slab = scatter_seed_chunk(&[((b as u64) << 34, 0, i, false)], mask, local_bits);
                 let pos = slab.offsets[s_id] as usize;
@@ -679,20 +675,23 @@ mod tests {
 
     #[test]
     fn try_from_prebuilt_hash_rejects_oob_and_cyclic_overflow_chains() {
-        let mut bad_pri = PulsarHashIndex {
+        let base = PulsarHashIndex {
             primary: vec![PulsarHashBucket::EMPTY; 64],
             overflow: vec![PulsarHashBucket::EMPTY; 2],
         };
+        let mut bad_pri = base.clone();
         bad_pri.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 2);
-        assert!(VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], bad_pri, 0).is_err());
-
-        let mut cyclic_ov = PulsarHashIndex {
-            primary: vec![PulsarHashBucket::EMPTY; 64],
-            overflow: vec![PulsarHashBucket::EMPTY; 2],
-        };
+        assert!(matches!(
+            VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], bad_pri, 0),
+            Err(IndexLimitError::OverflowChainExhausted { .. })
+        ));
+        let mut cyclic_ov = base;
         cyclic_ov.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 0);
         cyclic_ov.overflow[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
         cyclic_ov.overflow[1].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
-        assert!(VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], cyclic_ov, 0).is_err());
+        assert!(matches!(
+            VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], cyclic_ov, 0),
+            Err(IndexLimitError::OverflowChainExhausted { .. })
+        ));
     }
 }

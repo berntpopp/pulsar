@@ -43,6 +43,7 @@ pub(crate) fn probe_single_bucket_scalar(
             full_mask |= 1u8 << i;
         }
     }
+    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
     let match_mask =
         if full_mask == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
             let mut mcs_mask = 0u8;
@@ -101,6 +102,7 @@ unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) 
     let q_full = _mm512_set1_epi64((q.query_tag_word & FULL_TAG_MASK) as i64);
     let full_eq = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, full_mask_vec), q_full) & valid_lanes;
 
+    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
     let match_mask =
         if full_eq == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
             #[expect(
