@@ -502,7 +502,7 @@ fn build_virtual_transcript_windows(
         .zip(by_chr.par_iter())
         .map(|(chr, txs)| {
             let mut local = Vec::new();
-            let mut seen: [FxHashSet<Vec<TemplateExonSeg>>; 3] = Default::default();
+            let mut seen: [FxHashSet<Vec<TemplateExonSeg>>; 4] = Default::default();
             let mut seg_buf = Vec::new();
             for &tx in txs {
                 append_tx_spliced_windows(chr, tx, &mut seen, &mut seg_buf, &mut local);
@@ -520,7 +520,7 @@ fn build_virtual_transcript_windows(
 fn append_tx_spliced_windows(
     chr: &IndexedChrom,
     tx: &IndexTranscript,
-    seen: &mut [FxHashSet<Vec<TemplateExonSeg>>; 3],
+    seen: &mut [FxHashSet<Vec<TemplateExonSeg>>; 4],
     seg_buf: &mut Vec<TemplateExonSeg>,
     out: &mut Vec<VirtualTranscriptWindow>,
 ) {

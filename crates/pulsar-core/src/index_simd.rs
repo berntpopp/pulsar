@@ -451,12 +451,75 @@ fn append_hits(dst: &mut Vec<PulsarHashRecord>, bucket: &PulsarHashBucket, mut m
     }
 }
 
+pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
+
 impl crate::aligner::MateAlignment {
+    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
+    #[inline]
+    pub const fn set_extra_indel(&mut self, r_pos: u8, delta: i8) {
+        use crate::aligner::MAX_MATE_SPANS;
+        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
+            let tail = self.spans[MAX_MATE_SPANS - 1];
+            let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
+                tail.start & 0xFFFF_0000
+            } else {
+                0
+            };
+            self.spans[MAX_MATE_SPANS - 1] = crate::splicing::AlignedSpan::new(
+                hi16 | (r_pos as u32),
+                delta.cast_unsigned() as u32,
+                EXTRA_INDEL_TAG,
+            );
+        }
+    }
+
+    /// Return up to two inline indels `(r_pos_u16, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "u16/u8 bitfield unpacking")]
+    pub const fn indels_u16(&self) -> ([(u16, i8); 2], usize) {
+        use crate::aligner::MAX_MATE_SPANS;
+        if self.indel_delta == 0 {
+            return ([(0, 0); 2], 0);
+        }
+        let tail = self.spans[MAX_MATE_SPANS - 1];
+        let has_tag =
+            (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG;
+        let r1 = if self.indel_r_pos == u8::MAX && has_tag && (tail.start >> 16) != 0 {
+            (tail.start >> 16) as u16
+        } else {
+            self.indel_r_pos as u16
+        };
+        let first = (r1, self.indel_delta);
+        if has_tag {
+            let second = ((tail.start & 0xFFFF) as u16, (tail.end as u8).cast_signed());
+            if second.1 != 0 {
+                return if first.0 <= second.0 {
+                    ([first, second], 2)
+                } else {
+                    ([second, first], 2)
+                };
+            }
+        }
+        ([first, (0, 0)], 1)
+    }
+
+    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "saturated <= 255")]
+    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
+        let (arr, n) = self.indels_u16();
+        let r0 = if arr[0].0 > 255 { 255 } else { arr[0].0 as u8 };
+        let r1 = if arr[1].0 > 255 { 255 } else { arr[1].0 as u8 };
+        ([(r0, arr[0].1), (r1, arr[1].1)], n)
+    }
+
     /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).
     #[inline]
     #[must_use]
     pub const fn sub_edits(&self) -> u8 {
-        let (arr, _) = self.indels();
+        let (arr, _) = self.indels_u16();
         let indel_bp = arr[0]
             .1
             .unsigned_abs()

@@ -672,9 +672,13 @@ pub(crate) fn is_strict_canonical_gt_ag(
     matches_chr_at(chr, pos, ch)
 }
 
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "explicit 0x7F ALT count mask paired with 0x80 RefH2 tag"
+)]
 pub(crate) fn tag_ref_h2(index: &VariantSplicedIndex, best: &mut Option<MateAlignment>) {
     if let Some(m) = best
-        && m.alt_matches.trailing_zeros() >= 7
+        && (m.alt_matches & 0x7F) == 0
         && let Some(chr) = index.chroms.get(usize::from(m.chrom_id))
         && m.active_spans().iter().any(|sp| {
             let i = chr.het_snps.partition_point(|&p| p < sp.start);
