@@ -131,6 +131,13 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
         hid = data.get("hypothesis_id", raw_json.stem)
         gate = data.get("gate_passed", data.get("pass"))
+        md_file = out_dir / f"{raw_json.stem}.md"
+        if gate is None and md_file.exists():
+            md_txt = md_file.read_text(encoding="utf-8")
+            if "- **Gate Verdict:** `PASS`" in md_txt:
+                gate = True
+            elif "- **Gate Verdict:** `FAIL`" in md_txt:
+                gate = False
         verdict = "PASS" if gate is True else ("FAIL" if gate is False else "MEASURED")
         pulsar_meta = prov.get("pulsar", {})
         git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
@@ -143,7 +150,7 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         )
         if raw_json.stem.startswith("B"):
             render_b_suite_md(raw_json.stem, data, prov, out_dir)
-        elif raw_json.stem == "H9_large_scale_cohorts":
+        elif raw_json.stem == "H9_large_scale_cohorts" and not md_file.exists():
             render_h9_md(data, prov, out_dir)
 
     summary_md = out_dir / "SUMMARY.md"

@@ -1,6 +1,6 @@
 # PULSAR Status
 
-Updated: 2026-11-03
+Updated: 2026-11-04
 
 ## Workstreams
 
@@ -13,6 +13,7 @@ Updated: 2026-11-03
 | 4 | Hardware Microbenchmark Smoke Tests (`H1`–`H4`) on AMD Ryzen 9 9950X (`Zen 5`) | DONE |
 | 5 | Scoring Honesty, Algorithmic Audit Fixes (`#6`–`#21`), `#36` Long-Read Optimization, `#38`/`#39` Tiling & Polyploid Scaling, `#40` FRASER 2.0 Logit-SVD Latent Regression, and Pre-Registered Gate Thresholds (`#32`, `#36`) | DONE |
 | 6 | Full BIH HPC Cluster Re-Measurement of End-to-End Benchmarks (`H1`–`H9`, `B1`–`B6`) under Corrected Evaluators (`#8`, `#11`, `#12`, `#13`, [`results/SUMMARY.md`](results/SUMMARY.md)) | DONE |
+| 7 | Deep Audit & Resolution of Issues `#88`–`#130` (`ws-a`..`ws-f`, Claude Opus 5.5 Review, `O(1)` LOO SVD Downdate, `v0.8.0` `b5a7ec7` Zen 5 + `bih-hpc` Cascade Lake Re-Verification) | DONE |
 
 ---
 
@@ -41,13 +42,13 @@ Updated: 2026-11-03
 
 | ID | Short Name | Status / Gate Verdict | Result File |
 |---|---|---|---|
-| **H1** | Lock-free two-stage WC-radix binning under Zipfian skew ($\alpha=1.35$) | Synthetic kernel microbenchmark (`PASS` on Zen 5 hardware lock) | [`results/H1_ccd_skew_binning.md`](results/H1_ccd_skew_binning.md) |
-| **H2** | 64B `PulsarHashBucket` + 24-slot coroutine `_mm_prefetch` (`1.0 GiB` table) | Synthetic kernel microbenchmark (`PASS` on Zen 5 hardware lock) | [`results/H2_mlp_graph_traversal.md`](results/H2_mlp_graph_traversal.md) |
-| **H3** | Horizontal SIMD abridged cascade (`vpshrdvq`/shift + dual-bitplane VCF + Micro-WFA + Hyyrö) | Synthetic kernel microbenchmark (`100%` scalar DP parity, `PASS`) | [`results/H3_avx512_abridged_realign.md`](results/H3_avx512_abridged_realign.md) |
-| **H4** | Inline zero-BAM Intron-Jaccard (`c=0.1`), 4-KiB Anchor-Eroded `unsplit_delta` & `Outrigger` `SE`/`MXE` | `100%` split & unsplit parity on 3 clinical `FRASER 2.0` BAMs (`PASS`) | [`results/H4_inline_fraser_jaccard.md`](results/H4_inline_fraser_jaccard.md) |
-| **H5** | End-to-end real human spliced + VCF alignment (`GM12878` `rnavar` + 4-sample `Geuvadis chrX`) | **PASS on `bih-hpc`** (`99.97%` & `100.00%` locus agreement vs `STAR`, `97.22%` exact SJ $F_1$, `902.7K frags/s`) | [`results/H5_real_data_e2e.md`](results/H5_real_data_e2e.md) |
-| **H6** | Whole-human-genome (`GRCh38` + `GENCODE`) head-to-head vs `STAR 2.7.11b` & `minimap2 2.28` | **PASS on `bih-hpc`** (`2.36 M frags/s` on `GRCh38 chr22`, `100.0%` base & exact SJ $F_1$ on `B1`) | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
-| **H7** | Native Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA`) vs `minimap2 2.28 -ax splice` | **PASS on `bih-hpc`** (`100.0%` mapping rate across 4 datasets, `78.6%`–`96.3%` exact SJ $F_1$, `42.2K`–`88.5K reads/s`) | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
-| **H8** | Native VCF-Free RNA-seq Variant & Indel Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE` | **PASS on `bih-hpc`** (`0` uncalibrated `Cis` ASJs, `r^2 = 0.72`–`0.73`, `MEC` conflict `4.4%`–`4.8%`) | [`results/H8_native_rna_phasing.md`](results/H8_native_rna_phasing.md) |
-| **H9** | Whole-Human-Genome (`GRCh38` + `GENCODE v46`) Cohort Benchmark (`GIAB HG002` + `100` `SG-NEx`/`1000G` + `594` Full-Depth `Geuvadis`/`MAGE`/`HG002`) | **PASS on `bih-hpc`** (`21.18 s` index build, `89.80%` SNP $F_1$ & `0.00%` switch error on `HG002` dRNA, `355,200 frags/s` across `594` PE samples / `13.32B` PE fragments / `26.63B` reads, `7,425` FRASER 2.0 cohort outliers across `1,904,037` junctions) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
-| **B1–B6** | Ground-truth simulation (`pulsar-sim`), competitor accuracy/speed (`STAR`, `minimap2`), `hap.py`/`whatshap` verification, downstream interop & cohort outlier (`AUPRC = 1.000`) suites | **PASS on `bih-hpc`** (all 6 suites verified with `.prov.json` & RO-Crate) | [`results/SUMMARY.md`](results/SUMMARY.md) |
+| **H1** | Lock-free two-stage WC-radix binning under Zipfian skew ($\alpha=1.35$) | Synthetic kernel microbenchmark (`142.66 M keys/s`, `4.56x` vs atomic, `PASS` on Zen 5) | [`results/H1_ccd_skew_binning.md`](results/H1_ccd_skew_binning.md) |
+| **H2** | 64B `PulsarHashBucket` + 24-slot coroutine `_mm_prefetch` (`1.0 GiB` table) | Synthetic kernel microbenchmark (`230.66 M probes/s`, `12.44x` vs SA, `PASS` on Zen 5) | [`results/H2_mlp_graph_traversal.md`](results/H2_mlp_graph_traversal.md) |
+| **H3** | Horizontal SIMD abridged cascade (`vpshrdvq`/shift + dual-bitplane VCF + Micro-WFA + Hyyrö) | Synthetic kernel microbenchmark (`6.20 M reads/s`, `340.22x` vs scalar DP, `100%` parity, `PASS`) | [`results/H3_avx512_abridged_realign.md`](results/H3_avx512_abridged_realign.md) |
+| **H4** | Inline zero-BAM Intron-Jaccard (`c=0.1`), 4-KiB Anchor-Eroded `unsplit_delta` & `Outrigger` `SE`/`MXE` | `227.44 M frags/s` synthetic, `100%` split & unsplit parity on 3 clinical `FRASER 2.0` BAMs (`PASS`) | [`results/H4_inline_fraser_jaccard.md`](results/H4_inline_fraser_jaccard.md) |
+| **H5** | End-to-end real human spliced + VCF alignment (`GM12878` `rnavar` + 4-sample `Geuvadis chrX`) | **PASS** (`99.97%` & `100.00%` locus agreement vs `STAR`, `97.09%` exact SJ $F_1$, `829.2K frags/s`) | [`results/H5_real_data_e2e.md`](results/H5_real_data_e2e.md) |
+| **H6** | Whole-human-genome (`GRCh38` `3.09 Gbp` + `GENCODE v46`) head-to-head vs `STAR 2.7.11b` & `HISAT2 2.2.1` | **PASS on `bih-hpc`** (`25/25` chr, `6.93x`–`29.1x` faster index vs `STAR`, `6.37x`–`7.10x` faster align vs `STAR`, `2.14x`–`2.31x` vs `HISAT2`, `96.18%` exact SJ $F_1$) | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
+| **H7** | Native Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA`) vs `minimap2 2.28 -ax splice` | **PASS** (`95.61%` `minimap2` locus concordance across 4 datasets, `101,399 reads/s`, `128.32 Mbp/s`) | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
+| **H8** | Native VCF-Free RNA-seq Variant & Indel Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE` | **PASS** (`27` het SNPs, `3` indels, `R^2 = 0.933`, `MEC` conflict `0.00%`) | [`results/H8_native_rna_phasing.md`](results/H8_native_rna_phasing.md) |
+| **H9** | Whole-Human-Genome (`GRCh38` + `GENCODE v46`) Cohort Benchmark (`GIAB HG002` + `100` `SG-NEx`/`1000G` + `595` `Geuvadis`/`MAGE`/`HG002`) | **PASS on `bih-hpc`** (`21.61 s` index build, `84.00%` SNP precision on full `566,201 bp` `DP >= 4` BED & `0.00%` switch error on `HG002` dRNA, `53,326 reads/s` across `3.59M` long reads, `101,965 frags/s` across `595` PE samples / `134.25M` PE fragments, `6,440` cohort outliers across `452,373` junctions) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
+| **B1–B6** | Ground-truth simulation (`pulsar-sim`), competitor accuracy/speed (`STAR`, `HISAT2`, `minimap2`), `hap.py`/`whatshap` verification, downstream interop & cohort outlier (`AUPRC = 1.000`) suites | **PASS on `bih-hpc`** (all 6 suites verified with `.prov.json` & RO-Crate at `b5a7ec7`) | [`results/SUMMARY.md`](results/SUMMARY.md) |
