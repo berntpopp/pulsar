@@ -313,9 +313,9 @@ fn finalize_best_long_cand(
 }
 
 fn populate_long_nm_fast(ref_seq: &[u8], oriented: &[u8], aln: &mut LongReadAlignment) {
-    use crate::aligner_long_cigar::{count_exact, find_9mer_in_window, sync_junction_anchors};
+    use crate::aligner_long_cigar::{count_exact, find_9mer_in_window};
     let (mut q_cur, mut total_nm) = ((aln.q_start as usize).min(oriented.len()), 0u32);
-    for sp in &mut aln.spans {
+    for sp in &aln.spans {
         let (gs, ge) = (
             (sp.start as usize).min(ref_seq.len()),
             (sp.end as usize).min(ref_seq.len()),
@@ -352,13 +352,11 @@ fn populate_long_nm_fast(ref_seq: &[u8], oriented: &[u8], aln: &mut LongReadAlig
                 matched += m0;
             }
         }
-        sp.matched_bases = u16::try_from(matched.min(len)).unwrap_or(u16::MAX);
         total_nm += u32::try_from(len.saturating_sub(matched) + ins_bp).unwrap_or(0);
         q_cur = (q_cur + len)
             .saturating_add_signed(shift)
             .min(oriented.len());
     }
-    sync_junction_anchors(&aln.spans, &mut aln.junctions);
     aln.nm = total_nm;
 }
 
@@ -675,10 +673,11 @@ pub(crate) fn scan_intron_for_microexon(
             ref_seq[pos - 2],
             ref_seq[pos - 1],
         );
-        let m_cnt = crate::aligner_long_cigar::count_exact(&ref_seq[pos..pos + m_len], micro_seq);
         if is_can
             && st == exp
-            && m_cnt + usize::from(m_len >= 9) >= m_len
+            && crate::aligner_long_cigar::count_exact(&ref_seq[pos..pos + m_len], micro_seq)
+                + usize::from(m_len >= 9)
+                >= m_len
             && let (Ok(me_pos), Ok(m_u32)) = (u32::try_from(pos), u32::try_from(m_len))
             && score_splice_motif_pwm(ref_seq, donor_a, me_pos, strand) > 0.0
             && score_splice_motif_pwm(ref_seq, me_pos + m_u32, acceptor_b, strand) > 0.0
