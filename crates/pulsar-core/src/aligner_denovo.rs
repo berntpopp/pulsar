@@ -680,7 +680,7 @@ pub(crate) fn tag_ref_h2(index: &VariantSplicedIndex, best: &mut Option<MateAlig
     if let Some(m) = best
         && (m.alt_matches & 0x7F) == 0
         && let Some(chr) = index.chroms.get(usize::from(m.chrom_id))
-        && m.active_spans().iter().any(|sp| {
+        && m.spans_slice().iter().any(|sp| {
             let i = chr.het_snps.partition_point(|&p| p < sp.start);
             chr.het_snps.get(i).is_some_and(|&p| p < sp.end)
         })

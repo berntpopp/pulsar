@@ -359,10 +359,12 @@ pub fn evaluate_star_concordance(
     pairs: &[FastqPair],
     loci: &[Option<pulsar_core::aligner::FragmentLocus>],
     star_loci: &FxHashMap<String, (u8, u32, u32)>,
+    subsampled_oracle: bool,
 ) -> LocusAgreementMetrics {
     let iter = pairs
         .iter()
         .enumerate()
+        .filter(|(_, p)| !subsampled_oracle || star_loci.contains_key(&p.id))
         .map(|(i, p)| (p.id.as_str(), loci.get(i).copied().flatten()));
     compute_locus_agreement(iter, star_loci, 100)
 }
@@ -455,7 +457,6 @@ fn run_rnavar_benchmark(
         check_exists(p)?;
     }
     let contigs = load_fasta_contigs(&fa_p)?;
-    let contig_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let (index, gtf_transcripts, vcf_snps_loaded, index_ms) =
         load_annotated_index(&contigs, &gtf_p, Some(&vcf_p))?;
     let pairs = read_fastq_pairs(&r1_p, &r2_p, max_pairs)?;
@@ -463,12 +464,12 @@ fn run_rnavar_benchmark(
     let t1 = Instant::now();
     let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let mut bam_sum = read_bam_fragments(&bam_p, 2)?;
-    filter_bam_for_sampled_pairs(&index, &pairs, max_pairs.is_some(), &mut bam_sum);
-    let loc_m = evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
-    let junc_m = compare_junction_sets(&summary.jaccard_rows, &bam_sum.fragments);
+    let mut bam = read_bam_fragments(&bam_p, 2)?;
+    filter_bam_for_sampled_pairs(&index, &pairs, max_pairs.is_some(), &mut bam);
+    let loc_m = evaluate_star_concordance(&pairs, &summary.loci, &bam.frag_loci_by_qname, false);
+    let junc_m = compare_junction_sets(&summary.jaccard_rows, &bam.fragments);
     Ok(RnavarCohortMetrics {
-        contig_bases,
+        contig_bases: contigs.iter().map(|c| c.seq.len()).sum(),
         vcf_snps_loaded,
         gtf_transcripts,
         total_fragments: pairs.len(),
@@ -563,22 +564,19 @@ fn run_geuvadis_chrx_benchmark(
         dir.join("genes_chrX.gtf"),
         dir.join("ERR188383.Aligned.out.bam"),
     );
-    for p in [&fa_p, &gtf_p, &bam_p] {
-        check_exists(p)?;
-    }
+    check_exists(&fa_p)
+        .and(check_exists(&gtf_p))
+        .and(check_exists(&bam_p))?;
     let sample_pairs = load_geuvadis_sample_pairs(&dir, max_pairs_per_sample)?;
     let contigs = load_fasta_contigs(&fa_p)?;
     let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
     let (summaries, align_ms, (uniq_j, se_cnt, mxe_cnt)) =
         align_geuvadis_cohort(&index, &sample_pairs);
     let total_fragments: usize = sample_pairs.iter().map(Vec::len).sum();
-    let s0 = sample_pairs.first().map_or(&[][..], Vec::as_slice);
-    let s0_sum = summaries
-        .first()
-        .ok_or_else(|| EvalError::MissingData("empty Geuvadis summaries".to_owned()))?;
+    let (s0, s0_sum) = (&sample_pairs[0], &summaries[0]);
     let mut star_bam = read_bam_fragments(&bam_p, 2)?;
     filter_bam_for_sampled_pairs(&index, s0, max_pairs_per_sample.is_some(), &mut star_bam);
-    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname);
+    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname, true);
     let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {
         contig_bases: contigs.iter().map(|c| c.seq.len()).sum(),
