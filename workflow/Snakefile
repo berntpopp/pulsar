@@ -39,7 +39,7 @@ rule pulsar_build_release:
     shell:
         "cargo build --locked --release --bin pulsar"
 
-rule run_b1_short_read_truth:
+rule b1_splicing_accuracy:
     input:
         bin="target/release/pulsar",
         manifest_ok="results/raw/.manifest_default_verified",
@@ -55,9 +55,9 @@ rule run_b1_short_read_truth:
         repeat("results/raw/benchmarks/B1_short_read_truth.tsv", REPEATS)
     threads: 16
     shell:
-        "./{input.bin} smoke h5 --threads {threads} --output {output.json}"
+        "./{input.bin} bench b1 --threads {threads} --output {output.json}"
 
-rule run_b2_long_read_truth_and_sgnex:
+rule b2_long_read_truth_and_sgnex:
     input:
         bin="target/release/pulsar",
         manifest_ok="results/raw/.manifest_default_verified",
@@ -72,9 +72,9 @@ rule run_b2_long_read_truth_and_sgnex:
         repeat("results/raw/benchmarks/B2_long_read_truth_and_sgnex.tsv", REPEATS)
     threads: 16
     shell:
-        "./{input.bin} smoke h7 --threads {threads} --output {output.json}"
+        "./{input.bin} bench b2 --threads {threads} --output {output.json}"
 
-rule run_b6_splicing_outliers_cohort:
+rule b6_fraser_outlier_auprc:
     input:
         bin="target/release/pulsar",
         manifest_ok="results/raw/.manifest_default_verified",
@@ -86,7 +86,7 @@ rule run_b6_splicing_outliers_cohort:
         repeat("results/raw/benchmarks/B6_splicing_outliers_cohort.tsv", REPEATS)
     threads: 16
     shell:
-        "./{input.bin} smoke h4 --threads {threads} --output {output.json}"
+        "./{input.bin} bench b6 --threads {threads} --output {output.json}"
 
 rule star_align_oracle:
     input:

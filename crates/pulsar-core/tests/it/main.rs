@@ -6,8 +6,8 @@ mod splicing;
 
 use pulsar_core::binning::{BinningConfig, atomic_cursor_bin_baseline, two_stage_radix_bin};
 use pulsar_core::index::{
-    CsrBubbleNode, ProbeQuery, PulsarHashBucket, PulsarHashRecord, RefAltCacheBlock,
-    build_hash_index_from_seeds, probe_batch_coroutined, probe_batch_sync,
+    ProbeQuery, PulsarHashBucket, PulsarHashRecord, RefAltCacheBlock, build_hash_index_from_seeds,
+    probe_batch_coroutined, probe_batch_sync,
 };
 use pulsar_core::seq::{BucketSortKey, PackedRead2Bit, extract_fragment_sort_key};
 
@@ -141,7 +141,6 @@ fn pulsar_hash_bucket_64b_layout_mcs_fallback_and_coroutine_parity() {
     assert_eq!(size_of::<PulsarHashBucket>(), 64);
     assert_eq!(align_of::<PulsarHashBucket>(), 64);
     assert_eq!(size_of::<RefAltCacheBlock>(), 64);
-    assert_eq!(size_of::<CsrBubbleNode>(), 16);
 
     // Build an index of 2,000 synthetic seeds (including collisions > 8 records to trigger Bloom32 overflow!)
     let mut seeds = Vec::with_capacity(2_020);
@@ -216,4 +215,135 @@ fn ref_alt_cache_block_encodes_dual_vcf_alleles_at_half_byte_per_bp() {
     assert_eq!(blocks[0].base_pair_at(5), (b'C', b'T'));
     assert_eq!(blocks[0].base_pair_at(70), (b'C', b'G'));
     assert_eq!(blocks[0].base_pair_at(0), (b'A', b'A'));
+}
+
+#[test]
+fn index_capacity_limits_return_err_when_crossed() {
+    use pulsar_core::aligner::{
+        IndexContig, IndexLimitError, MAX_INDEX_CONTIGS, MAX_OVERFLOW_INDEX, VIRTUAL_COORD_BASE,
+        VariantSplicedIndex, validate_contig_limits,
+    };
+
+    assert!(PulsarHashRecord::try_new_chain_bloom(1, MAX_OVERFLOW_INDEX).is_ok());
+    assert_eq!(
+        PulsarHashRecord::try_new_chain_bloom(1, MAX_OVERFLOW_INDEX + 1),
+        Err(IndexLimitError::OverflowChainExhausted {
+            index: MAX_OVERFLOW_INDEX + 1,
+            max: MAX_OVERFLOW_INDEX,
+        })
+    );
+
+    let too_many: Vec<IndexContig> = (0..=MAX_INDEX_CONTIGS)
+        .map(|i| IndexContig {
+            name: format!("c{i}"),
+            seq: b"ACGT".to_vec(),
+        })
+        .collect();
+    assert_eq!(
+        VariantSplicedIndex::try_build(&too_many, &[], &[]).unwrap_err(),
+        IndexLimitError::TooManyContigs {
+            count: MAX_INDEX_CONTIGS + 1,
+            max: MAX_INDEX_CONTIGS,
+        }
+    );
+    assert_eq!(
+        validate_contig_limits(&[("chr1", 2_000_000_000), ("chr2", 1_500_000_000)]),
+        Err(IndexLimitError::FlatCoordOverflow {
+            contig: "chr2".to_owned(),
+            next_offset: 3_500_000_000,
+            max: VIRTUAL_COORD_BASE,
+        })
+    );
+}
+
+#[test]
+fn seed_repeat_caps_return_err_when_crossed() {
+    use pulsar_core::aligner::{
+        IndexLimitError, MAX_SEED_OCCURRENCES, MAX_TAG_REPEAT_COPIES, probe_query_checked,
+        try_cap_high_copy_tag_repeats,
+    };
+
+    let recs: Vec<PulsarHashRecord> = (0..35u32)
+        .map(|i| PulsarHashRecord::new_hit(0x1234, 0, false, i * 10))
+        .collect();
+    let mut capped = Vec::new();
+    assert_eq!(
+        try_cap_high_copy_tag_repeats(&recs[..34], &mut capped),
+        Ok(())
+    );
+    assert!(matches!(
+        try_cap_high_copy_tag_repeats(&recs, &mut capped),
+        Err(IndexLimitError::TagRepeatCapExceeded {
+            count: 35,
+            max: MAX_TAG_REPEAT_COPIES,
+            ..
+        })
+    ));
+
+    let seeds: Vec<(u64, u8, u32, bool)> = (0..34u32)
+        .map(|i| (0xCAFE_BABE_1234_5678, 0, i * 8, false))
+        .collect();
+    let hi = build_hash_index_from_seeds(&seeds, 8);
+    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0, true);
+    let mut out = Vec::new();
+    assert_eq!(
+        probe_query_checked(hi.as_view(), &q, MAX_SEED_OCCURRENCES, &mut out),
+        Err(IndexLimitError::SeedOccurrenceCapExceeded {
+            hash: q.hash,
+            hits: 34,
+            max: MAX_SEED_OCCURRENCES,
+        })
+    );
+}
+
+#[test]
+#[should_panic(expected = "overflow bucket index exceeds 24-bit limit")]
+fn new_chain_bloom_panics_above_24bit_limit() {
+    use pulsar_core::index::MAX_OVERFLOW_INDEX;
+    let _ = PulsarHashRecord::new_chain_bloom(0, MAX_OVERFLOW_INDEX + 1);
+}
+
+#[test]
+fn fuzz_ed_cascade_and_single_query_match_scalar_oracle() {
+    use pulsar_core::realign::{
+        BucketReadQuery, SplicedLocusTemplate, verify_bucket_cascade,
+        verify_read_banded_edit_oracle, verify_single_query,
+    };
+
+    let mut seed = 12_345u64;
+    let mut rnd = |n: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from((seed >> 33) % (n as u64)).unwrap_or(0)
+    };
+    let (mut bad_single, mut bad_casc) = (0usize, 0usize);
+    for _ in 0..20_000 {
+        let tpl_seq: Vec<u8> = (0..320).map(|_| b"ACGT"[rnd(4)]).collect();
+        let tpl = SplicedLocusTemplate::from_ref_alt_ascii(&tpl_seq, &tpl_seq);
+        let rlen = 60 + rnd(130);
+        let st = 12 + rnd(320 - rlen - 24);
+        let mut read = tpl_seq[st..st + rlen].to_vec();
+        for _ in 0..rnd(6) {
+            let pos = rnd(read.len());
+            match rnd(3) {
+                0 => read[pos] = b"ACGT"[rnd(4)],
+                1 => {
+                    read.remove(pos);
+                }
+                _ => read.insert(pos, b"ACGT"[rnd(4)]),
+            }
+        }
+        read.truncate(192);
+        let query = BucketReadQuery {
+            read: PackedRead2Bit::from_ascii(&read, &vec![b'I'; read.len()]),
+            stagger_offset: u16::try_from(st).unwrap_or(0),
+        };
+        let ora = verify_read_banded_edit_oracle(&tpl, &query, 10);
+        let ed_s = verify_single_query(&tpl, &query, 2, 10).edit_distance;
+        let ed_c = verify_bucket_cascade(&tpl, &[query; 8], 2, 10)[0].edit_distance;
+        bad_single += usize::from(ed_s != ora && !(ora > 10 && ed_s > 10));
+        bad_casc += usize::from(ed_c != ora && !(ora > 10 && ed_c > 10));
+    }
+    assert_eq!((bad_single, bad_casc), (0, 0));
 }

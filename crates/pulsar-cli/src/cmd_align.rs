@@ -2,28 +2,36 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use pulsar_core::aligner::{
-    IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
-};
+use pulsar_core::aligner::VariantSplicedIndex;
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::config::{PulsarConfig, PulsarPreset};
+use pulsar_core::index::rayon::ThreadPoolBuilder;
+use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::splice_refine::refine_long_cohort_splicing;
+use pulsar_eval::load_or_build_spliced_index;
 use pulsar_eval::long_read::run_custom_long_benchmark_with_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
-use pulsar_io::bam_min::write_paired_bam_file;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::{FastaContig, read_fasta};
-use pulsar_io::fastq::{read_fastq_pairs, read_long_fastq};
-use pulsar_io::ga4gh::{append_paired_sam_records, format_sam_header};
-use pulsar_io::gtf::read_gtf_transcripts;
+use pulsar_io::fasta::FastaContig;
+use pulsar_io::fastq::read_long_fastq;
+use pulsar_io::ga4gh::format_sam_header;
 use pulsar_io::hugepage::write_pidx_raw_tables;
-use pulsar_io::vcf::read_vcf_variants;
 
 use crate::provenance::{format_sam_pg_line, write_provenance_sidecars};
+
+/// Run `f` inside a Rayon thread pool sized to `threads` (`>= 1`).
+pub(crate) fn run_with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    let n = threads.max(1);
+    if let Ok(pool) = ThreadPoolBuilder::new().num_threads(n).build() {
+        pool.install(f)
+    } else {
+        f()
+    }
+}
 
 /// Parsed CLI options for `pulsar index`.
 #[derive(Debug)]
@@ -39,6 +47,7 @@ pub(crate) struct IndexOpts {
 #[derive(Debug, Default)]
 pub(crate) struct AlignOpts {
     pub(crate) fasta: PathBuf,
+    pub(crate) index: Option<PathBuf>,
     pub(crate) gtf: Option<PathBuf>,
     pub(crate) vcf: Option<PathBuf>,
     pub(crate) primary_only: bool,
@@ -47,6 +56,9 @@ pub(crate) struct AlignOpts {
     pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
     pub(crate) long_fqs: Vec<PathBuf>,
     pub(crate) out_alignment: Option<PathBuf>,
+    pub(crate) out_sam: Option<PathBuf>,
+    pub(crate) out_bam: Option<PathBuf>,
+    pub(crate) out_cram: Option<PathBuf>,
     pub(crate) out_fraser: Option<PathBuf>,
     pub(crate) out_counts: Option<PathBuf>,
     pub(crate) out_phased_vcf: Option<PathBuf>,
@@ -70,7 +82,9 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
             "--fasta" | "-f" => fasta = Some(PathBuf::from(next_val(args, &mut i, "--fasta")?)),
             "--gtf" | "-g" => gtf = Some(PathBuf::from(next_val(args, &mut i, "--gtf")?)),
             "--vcf" | "-v" => vcf = Some(PathBuf::from(next_val(args, &mut i, "--vcf")?)),
-            "--output" | "-o" => output = Some(PathBuf::from(next_val(args, &mut i, "-o")?)),
+            "--output" | "--out" | "-o" => {
+                output = Some(PathBuf::from(next_val(args, &mut i, "-o")?));
+            }
             "--primary-only" => primary_only = true,
             other => return Err(format!("unknown index argument '{other}'")),
         }
@@ -85,97 +99,22 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
     })
 }
 
-fn is_primary_contig(name: &str) -> bool {
-    let bare = name.strip_prefix("chr").unwrap_or(name);
-    matches!(bare, "X" | "Y" | "M" | "MT")
-        || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
-}
-
-fn load_index_inputs(
-    fasta: &Path,
-    gtf: Option<&Path>,
-    vcf: Option<&Path>,
-    primary_only: bool,
-) -> Result<(Vec<FastaContig>, VariantSplicedIndex), EvalError> {
-    let mut fa_contigs = read_fasta(fasta)?;
-    if primary_only {
-        fa_contigs.retain(|c| is_primary_contig(&c.name));
-    }
-    let idx_contigs: Vec<IndexContig> = fa_contigs
-        .iter()
-        .map(|c| IndexContig {
-            name: c.name.clone(),
-            seq: c.seq.clone(),
-        })
-        .collect();
-    let mut lookup = std::collections::HashMap::new();
-    for (i, c) in idx_contigs.iter().enumerate() {
-        if let Ok(cid) = u8::try_from(i) {
-            let bare = c.name.strip_prefix("chr").unwrap_or(&c.name);
-            lookup.insert(c.name.clone(), cid);
-            lookup.insert(bare.to_owned(), cid);
-            lookup.insert(format!("chr{bare}"), cid);
-        }
-    }
-    let txs = load_index_txs(gtf, &lookup)?;
-    let snps = load_index_snps(vcf, &lookup)?;
-    let index = VariantSplicedIndex::build(&idx_contigs, &snps, &txs);
-    Ok((fa_contigs, index))
-}
-
-fn load_index_txs(
-    gtf: Option<&Path>,
-    lookup: &std::collections::HashMap<String, u8>,
-) -> Result<Vec<IndexTranscript>, EvalError> {
-    let Some(p) = gtf else {
-        return Ok(Vec::new());
-    };
-    let (tx_models, _) = read_gtf_transcripts(p)?;
-    Ok(tx_models
-        .into_iter()
-        .filter_map(|m| {
-            lookup.get(&m.chrom).map(|&chrom_id| IndexTranscript {
-                chrom_id,
-                strand: m.strand,
-                exons: m.exons.into_iter().map(|e| (e.start, e.end)).collect(),
-            })
-        })
-        .collect())
-}
-
-fn load_index_snps(
-    vcf: Option<&Path>,
-    lookup: &std::collections::HashMap<String, u8>,
-) -> Result<Vec<IndexSnp>, EvalError> {
-    let Some(p) = vcf else {
-        return Ok(Vec::new());
-    };
-    let vcf_set = read_vcf_variants(p)?;
-    let mut snps = Vec::new();
-    for (chrom, list) in vcf_set.snps_by_chrom {
-        if let Some(&cid) = lookup.get(&chrom) {
-            snps.extend(list.into_iter().map(|(pos_0b, _, alt_base)| IndexSnp {
-                chrom_id: cid,
-                pos_0b,
-                alt_base,
-            }));
-        }
-    }
-    Ok(snps)
-}
-
 /// Execute `pulsar index` (`#16`, `#17`, `#19`).
 pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
     let started_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let t0 = Instant::now();
-    let (_, index) = load_index_inputs(
-        &opts.fasta,
-        opts.gtf.as_deref(),
-        opts.vcf.as_deref(),
-        opts.primary_only,
-    )?;
+    let cfg = PulsarConfig::default();
+    let loaded = run_with_threads(cfg.threads, || {
+        load_or_build_spliced_index(
+            &opts.fasta,
+            opts.gtf.as_deref(),
+            opts.vcf.as_deref(),
+            None,
+            opts.primary_only,
+        )
+    })?;
     if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| {
             EvalError::Io(IoError::File {
@@ -184,17 +123,18 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             })
         })?;
     }
-    let blocks: Vec<_> = index
+    let blocks: Vec<_> = loaded
+        .index
         .chroms
         .iter()
         .flat_map(|c| c.blocks.iter().copied())
         .collect();
     write_pidx_raw_tables(
         &opts.output,
-        &index.hash_index.primary,
-        &index.hash_index.overflow,
+        &loaded.index.hash_index.primary,
+        &loaded.index.hash_index.overflow,
         &blocks,
-        index.total_seeds as u64,
+        loaded.index.total_seeds as u64,
     )
     .map_err(|source| {
         EvalError::Io(IoError::File {
@@ -202,7 +142,6 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             source,
         })
     })?;
-    let cfg = PulsarConfig::default();
     let _ = write_provenance_sidecars(
         &opts.output,
         "index",
@@ -240,31 +179,80 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
     parse_align_cli_overrides(args, cfg)
 }
 
+fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("sam");
+    match ext {
+        "bam" => opts.out_bam = Some(p.clone()),
+        "cram" => opts.out_cram = Some(p.clone()),
+        _ => opts.out_sam = Some(p.clone()),
+    }
+    opts.out_alignment = Some(p);
+}
+
 fn parse_align_cli_overrides(args: &[String], cfg: PulsarConfig) -> Result<AlignOpts, String> {
     let mut opts = AlignOpts {
         config: cfg,
         ..AlignOpts::default()
     };
-    let mut has_fasta = false;
+    let (mut has_fasta, mut fq1s, mut fq2s) = (false, Vec::new(), Vec::new());
     let mut i = 0usize;
     while i < args.len() {
-        apply_one_align_flag(args, &mut i, &mut opts, &mut has_fasta)?;
+        apply_one_align_flag(
+            args,
+            &mut i,
+            &mut opts,
+            &mut (&mut has_fasta, &mut fq1s, &mut fq2s),
+        )?;
         i += 1;
     }
+    if fq1s.len() != fq2s.len() {
+        return Err("--fq1 and --fq2 must be specified an equal number of times".to_owned());
+    }
+    opts.pairs.extend(fq1s.into_iter().zip(fq2s));
+    validate_align_opts(&mut opts, has_fasta)?;
+    Ok(opts)
+}
+
+fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), String> {
     if !has_fasta {
         return Err("--fasta <ref.fa> is required".to_owned());
+    }
+    if !opts.pairs.is_empty() && !opts.long_fqs.is_empty() {
+        return Err(
+            "cannot combine paired-end (--pair/--fq1/--fq2) and --long in the same align invocation"
+                .to_owned(),
+        );
     }
     if opts.pairs.is_empty() && opts.long_fqs.is_empty() {
         return Err("at least one --pair <r1> <r2> or --long <reads.fq.gz> is required".to_owned());
     }
-    Ok(opts)
+    if !opts.long_fqs.is_empty() && (opts.out_bam.is_some() || opts.out_cram.is_some()) {
+        return Err(
+            "--long alignment emits SAM; .bam/.cram output is not supported for --long".to_owned(),
+        );
+    }
+    let has_any_out = opts.out_sam.is_some()
+        || opts.out_bam.is_some()
+        || opts.out_cram.is_some()
+        || opts.out_fraser.is_some()
+        || opts.out_counts.is_some()
+        || opts.out_phased_vcf.is_some()
+        || opts.out_asj.is_some();
+    if !has_any_out {
+        let stdout_p = PathBuf::from("/dev/stdout");
+        opts.out_sam = Some(stdout_p.clone());
+        opts.out_alignment = Some(stdout_p);
+    }
+    Ok(())
 }
+
+type ParseState<'a> = (&'a mut bool, &'a mut Vec<PathBuf>, &'a mut Vec<PathBuf>);
 
 fn apply_one_align_flag(
     args: &[String],
     i: &mut usize,
     opts: &mut AlignOpts,
-    has_fasta: &mut bool,
+    state: &mut ParseState<'_>,
 ) -> Result<(), String> {
     let flag = args[*i].clone();
     match flag.as_str() {
@@ -273,8 +261,9 @@ fn apply_one_align_flag(
         }
         "--fasta" | "-f" => {
             opts.fasta = PathBuf::from(next_val(args, i, "--fasta")?);
-            *has_fasta = true;
+            *state.0 = true;
         }
+        "--index" => opts.index = Some(PathBuf::from(next_val(args, i, "--index")?)),
         "--gtf" | "-g" => opts.gtf = Some(PathBuf::from(next_val(args, i, "--gtf")?)),
         "--vcf" | "-v" => opts.vcf = Some(PathBuf::from(next_val(args, i, "--vcf")?)),
         "--threads" | "-t" => {
@@ -293,11 +282,26 @@ fn apply_one_align_flag(
             let r2 = PathBuf::from(next_val(args, i, "--pair <r2>")?);
             opts.pairs.push((r1, r2));
         }
+        "--fq1" | "-1" => state.1.push(PathBuf::from(next_val(args, i, "--fq1")?)),
+        "--fq2" | "-2" => state.2.push(PathBuf::from(next_val(args, i, "--fq2")?)),
         "--long" => opts
             .long_fqs
             .push(PathBuf::from(next_val(args, i, "--long")?)),
-        "--out" | "-o" | "--out-sam" | "--out-bam" | "--out-cram" => {
-            opts.out_alignment = Some(PathBuf::from(next_val(args, i, "-o")?));
+        "--out" | "-o" => assign_out_by_ext(opts, PathBuf::from(next_val(args, i, "-o")?)),
+        "--out-sam" => {
+            let p = PathBuf::from(next_val(args, i, "--out-sam")?);
+            opts.out_alignment.get_or_insert_with(|| p.clone());
+            opts.out_sam = Some(p);
+        }
+        "--out-bam" => {
+            let p = PathBuf::from(next_val(args, i, "--out-bam")?);
+            opts.out_alignment.get_or_insert_with(|| p.clone());
+            opts.out_bam = Some(p);
+        }
+        "--out-cram" => {
+            let p = PathBuf::from(next_val(args, i, "--out-cram")?);
+            opts.out_alignment.get_or_insert_with(|| p.clone());
+            opts.out_cram = Some(p);
         }
         "--out-fraser" => opts.out_fraser = Some(PathBuf::from(next_val(args, i, "--out-fraser")?)),
         "--out-counts" => opts.out_counts = Some(PathBuf::from(next_val(args, i, "--out-counts")?)),
@@ -317,16 +321,20 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let t0 = Instant::now();
-    if opts.long_fqs.is_empty() {
-        execute_short_align(opts)?;
-    } else {
-        execute_long_align(opts)?;
-    }
+    run_with_threads(opts.config.threads, || {
+        if opts.long_fqs.is_empty() {
+            execute_short_align(opts)
+        } else {
+            execute_long_align(opts)
+        }
+    })?;
     if let Some(out) = opts
         .out_alignment
         .as_ref()
         .or(opts.out_phased_vcf.as_ref())
         .or(opts.out_fraser.as_ref())
+        .or(opts.out_counts.as_ref())
+        .or(opts.out_asj.as_ref())
     {
         write_provenance_sidecars(
             out,
@@ -346,123 +354,26 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
 }
 
 fn execute_short_align(opts: &AlignOpts) -> Result<(), EvalError> {
-    let ext = opts
-        .out_alignment
-        .as_ref()
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .unwrap_or("sam");
-    if opts.out_fraser.is_some() || opts.out_counts.is_some() || ext == "cram" {
-        let spec = CustomGenomeBenchSpec {
-            fasta: opts.fasta.clone(),
-            gtf: opts.gtf.clone(),
-            vcf: opts.vcf.clone(),
-            fastq_pairs: opts.pairs.clone(),
-            primary_only: opts.primary_only,
-            out_sam: (ext == "sam").then(|| opts.out_alignment.clone()).flatten(),
-            out_bam: (ext == "bam").then(|| opts.out_alignment.clone()).flatten(),
-            out_cram: (ext == "cram")
-                .then(|| opts.out_alignment.clone())
-                .flatten(),
-            out_fraser: opts.out_fraser.clone(),
-            out_counts: opts.out_counts.clone(),
-            save_index: None,
-        };
-        let _ = run_custom_genome_benchmark(&spec)?;
-        return Ok(());
-    }
-    let (contigs, index) = load_index_inputs(
-        &opts.fasta,
-        opts.gtf.as_deref(),
-        opts.vcf.as_deref(),
-        opts.primary_only,
-    )?;
-    let out_path = opts
-        .out_alignment
-        .as_deref()
-        .unwrap_or_else(|| Path::new("/dev/stdout"));
-    if ext == "bam" {
-        write_short_bam(&index, &contigs, opts, out_path)
-    } else {
-        write_short_sam(&index, &contigs, opts, out_path)
-    }
-}
-
-fn write_short_sam(
-    index: &VariantSplicedIndex,
-    contigs: &[FastaContig],
-    opts: &AlignOpts,
-    out_path: &Path,
-) -> Result<(), EvalError> {
-    let file = File::create(out_path).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: out_path.to_path_buf(),
-            source,
-        })
-    })?;
-    let mut writer = BufWriter::new(file);
-    let hdr = format_sam_header(contigs, env!("CARGO_PKG_VERSION"));
-    writer.write_all(hdr.as_bytes()).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: out_path.to_path_buf(),
-            source,
-        })
-    })?;
-    if let Some(rg) = &opts.rg_line {
-        writeln!(writer, "{}", rg.replace("\\t", "\t")).map_err(|source| {
-            EvalError::Io(IoError::File {
-                path: out_path.to_path_buf(),
-                source,
-            })
-        })?;
-    }
     let args: Vec<String> = std::env::args().collect();
-    writeln!(writer, "{}", format_sam_pg_line(&opts.config, &args)).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: out_path.to_path_buf(),
-            source,
-        })
-    })?;
-    let chr_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
-    let mut sam_buf = String::with_capacity(64 * 1024);
-    for (r1_p, r2_p) in &opts.pairs {
-        let pairs = read_fastq_pairs(r1_p, r2_p, None)?;
-        for pair in &pairs {
-            let (m1, m2) = align_pair_mates(index, &pair.r1, &pair.r2, &opts.config.align);
-            sam_buf.clear();
-            append_paired_sam_records(&mut sam_buf, pair, (m1.as_ref(), m2.as_ref()), &chr_names);
-            writer.write_all(sam_buf.as_bytes()).map_err(|source| {
-                EvalError::Io(IoError::File {
-                    path: out_path.to_path_buf(),
-                    source,
-                })
-            })?;
-        }
-    }
-    writer.flush().map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: out_path.to_path_buf(),
-            source,
-        })
-    })?;
+    let spec = CustomGenomeBenchSpec {
+        fasta: opts.fasta.clone(),
+        gtf: opts.gtf.clone(),
+        vcf: opts.vcf.clone(),
+        prebuilt_pidx: opts.index.clone(),
+        fastq_pairs: opts.pairs.clone(),
+        primary_only: opts.primary_only,
+        align_cfg: opts.config.align,
+        rg_line: opts.rg_line.clone(),
+        pg_line: Some(format_sam_pg_line(&opts.config, &args)),
+        out_sam: opts.out_sam.clone(),
+        out_bam: opts.out_bam.clone(),
+        out_cram: opts.out_cram.clone(),
+        out_fraser: opts.out_fraser.clone(),
+        out_counts: opts.out_counts.clone(),
+        save_index: None,
+    };
+    let _ = run_custom_genome_benchmark(&spec)?;
     Ok(())
-}
-
-fn write_short_bam(
-    index: &VariantSplicedIndex,
-    contigs: &[FastaContig],
-    opts: &AlignOpts,
-    out_path: &Path,
-) -> Result<(), EvalError> {
-    let mut raw_pairs = Vec::new();
-    for (r1_p, r2_p) in &opts.pairs {
-        raw_pairs.extend(read_fastq_pairs(r1_p, r2_p, None)?);
-    }
-    let mates: Vec<_> = raw_pairs
-        .iter()
-        .map(|p| align_pair_mates(index, &p.r1, &p.r2, &opts.config.align))
-        .collect();
-    write_paired_bam_file(out_path, contigs, &raw_pairs, &mates).map_err(EvalError::Io)
 }
 
 fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
@@ -475,13 +386,14 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
             (opts.out_phased_vcf.as_deref(), opts.out_asj.as_deref()),
         )?;
     }
-    let Some(out_path) = &opts.out_alignment else {
+    let Some(out_path) = &opts.out_sam else {
         return Ok(());
     };
-    let (contigs, index) = load_index_inputs(
+    let loaded = load_or_build_spliced_index(
         &opts.fasta,
         opts.gtf.as_deref(),
         opts.vcf.as_deref(),
+        opts.index.as_deref(),
         opts.primary_only,
     )?;
     let file = File::create(out_path).map_err(|source| {
@@ -491,20 +403,36 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
         })
     })?;
     let mut writer = BufWriter::new(file);
-    let hdr = format_sam_header(&contigs, env!("CARGO_PKG_VERSION"));
-    let args: Vec<String> = std::env::args().collect();
-    writeln!(writer, "{hdr}{}", format_sam_pg_line(&opts.config, &args)).map_err(|source| {
+    let hdr = format_sam_header(&loaded.fa_contigs, env!("CARGO_PKG_VERSION"));
+    writer.write_all(hdr.as_bytes()).map_err(|source| {
         EvalError::Io(IoError::File {
             path: out_path.clone(),
             source,
         })
     })?;
-    stream_long_reads_to_sam(&mut writer, &index, &contigs, opts).map_err(|source| {
+    if let Some(rg) = &opts.rg_line {
+        writeln!(writer, "{}", rg.replace("\\t", "\t")).map_err(|source| {
+            EvalError::Io(IoError::File {
+                path: out_path.clone(),
+                source,
+            })
+        })?;
+    }
+    let args: Vec<String> = std::env::args().collect();
+    writeln!(writer, "{}", format_sam_pg_line(&opts.config, &args)).map_err(|source| {
         EvalError::Io(IoError::File {
             path: out_path.clone(),
             source,
         })
-    })
+    })?;
+    stream_long_reads_to_sam(&mut writer, &loaded.index, &loaded.fa_contigs, opts).map_err(
+        |source| {
+            EvalError::Io(IoError::File {
+                path: out_path.clone(),
+                source,
+            })
+        },
+    )
 }
 
 fn stream_long_reads_to_sam<W: Write>(
@@ -517,7 +445,7 @@ fn stream_long_reads_to_sam<W: Write>(
         let reads = read_long_fastq(fq_path, None).map_err(io::Error::other)?;
         let seqs: Vec<&[u8]> = reads.iter().map(|r| r.seq.as_slice()).collect();
         let mut alns: Vec<Option<LongReadAlignment>> = seqs
-            .iter()
+            .par_iter()
             .map(|&s| align_long_read(index, s, &opts.config.align))
             .collect();
         let _ = refine_long_cohort_splicing(index, &seqs, &mut alns, &opts.config.align);

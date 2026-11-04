@@ -319,11 +319,7 @@ pub(crate) fn rescue_denovo_split_read(
                 && let Some(cand) =
                     scan_split_breakpoint(chr, (c1, is_rc), read, (b_left, b_right, d1, d2), cfg)
             {
-                let exact = cand.edit_distance == 0;
                 update_best_mate(&mut best, cand);
-                if exact {
-                    return best;
-                }
             }
         }
     }
@@ -364,11 +360,7 @@ fn scan_split_breakpoint(
             continue;
         };
         if let Some(cand) = evaluate_denovo_junction(chr, meta, read, (du, au, b, strand), cfg) {
-            let exact = cand.edit_distance == 0;
             update_best_mate(&mut best, cand);
-            if exact {
-                break;
-            }
         }
     }
     best
@@ -508,13 +500,18 @@ pub(crate) const fn spread_bit(bit: u64) -> u64 {
 }
 
 pub(crate) fn build_10mer_pattern(read: &PackedRead2Bit, start: usize) -> BitPattern {
+    build_kmer_pattern(read, start, 10)
+}
+
+pub(crate) fn build_kmer_pattern(read: &PackedRead2Bit, start: usize, k: usize) -> BitPattern {
     let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
-    for k in 0..10 {
-        let rp = start + k;
-        lo[k] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
-        hi[k] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
+    let len = k.min(12);
+    for i in 0..len {
+        let rp = start + i;
+        lo[i] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
+        hi[i] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
     }
-    BitPattern { lo, hi, len: 10 }
+    BitPattern { lo, hi, len }
 }
 
 pub(crate) fn try_banded_single_indel_gapped(
@@ -653,45 +650,4 @@ pub(crate) fn is_strict_canonical_gt_ag(
     } else {
         matches_chr_at(chr, a - 2, b'A')
     }
-}
-
-pub(crate) fn build_acceptor_overhang_pattern(
-    read: &PackedRead2Bit,
-    start: usize,
-    k: usize,
-    strand: SpliceStrand,
-) -> BitPattern {
-    let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
-    if strand == SpliceStrand::Forward {
-        hi[1] = u64::MAX;
-    } else {
-        lo[1] = u64::MAX;
-    }
-    for i in 0..k {
-        let rp = start + i;
-        lo[i + 2] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
-        hi[i + 2] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
-    }
-    BitPattern { lo, hi, len: k + 2 }
-}
-
-pub(crate) fn build_donor_overhang_pattern(
-    read: &PackedRead2Bit,
-    start: usize,
-    k: usize,
-    strand: SpliceStrand,
-) -> BitPattern {
-    let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
-    for i in 0..k {
-        let rp = start + i;
-        lo[i] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
-        hi[i] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
-    }
-    if strand == SpliceStrand::Forward {
-        hi[k] = u64::MAX;
-    } else {
-        lo[k] = u64::MAX;
-    }
-    (lo[k + 1], hi[k + 1]) = (u64::MAX, u64::MAX);
-    BitPattern { lo, hi, len: k + 2 }
 }

@@ -70,7 +70,7 @@ pub fn read_gtf_transcripts(
 ) -> Result<(Vec<TranscriptModel>, Vec<AnnotatedJunction>), IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
-    let mut by_tx: FxHashMap<String, TranscriptModel> = FxHashMap::default();
+    let mut by_tx: FxHashMap<String, Vec<TranscriptModel>> = FxHashMap::default();
 
     loop {
         line.clear();
@@ -90,8 +90,9 @@ pub fn read_gtf_transcripts(
         parse_gtf_exon_row(trimmed, &mut by_tx);
     }
 
-    let mut transcripts: Vec<TranscriptModel> = by_tx.into_values().collect();
-    transcripts.sort_unstable_by(|a, b| a.transcript_id.cmp(&b.transcript_id));
+    let mut transcripts: Vec<TranscriptModel> = by_tx.into_values().flatten().collect();
+    transcripts
+        .sort_unstable_by(|a, b| (&a.transcript_id, &a.chrom).cmp(&(&b.transcript_id, &b.chrom)));
 
     let mut junc_set: FxHashSet<AnnotatedJunction> = FxHashSet::default();
     for tx in &mut transcripts {
@@ -114,36 +115,17 @@ pub fn read_gtf_transcripts(
     Ok((transcripts, junctions))
 }
 
-fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, TranscriptModel>) {
-    let mut cols = row.splitn(9, '\t');
-    let (
-        Some(chrom),
-        Some(_src),
-        Some(feat),
-        Some(start_field),
-        Some(end_field),
-        _,
-        Some(strand_field),
-        _,
-        Some(attrs),
-    ) = (
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-    )
+fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {
+    let mut c = row.splitn(9, '\t');
+    let (Some(chr), Some(feat), Some(start_s), Some(end_s), Some(strand_s), Some(attrs)) =
+        (c.next(), c.nth(1), c.next(), c.next(), c.nth(1), c.nth(1))
     else {
         return;
     };
     if feat != "exon" {
         return;
     }
-    let (Ok(start_1b), Ok(end_1b)) = (start_field.parse::<u32>(), end_field.parse::<u32>()) else {
+    let (Ok(start_1b), Ok(end_1b)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) else {
         return;
     };
     if start_1b == 0 || end_1b < start_1b {
@@ -152,27 +134,37 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, TranscriptModel>)
     let Some(tx_id) = extract_gtf_attr(attrs, "transcript_id") else {
         return;
     };
+    let interval = ExonInterval {
+        start: start_1b - 1,
+        end: end_1b,
+    };
+    if let Some(models) = by_tx.get_mut(tx_id)
+        && let Some(existing) = models.iter_mut().find(|m| m.chrom == chr)
+    {
+        existing.exons.push(interval);
+        return;
+    }
     let gene_id = extract_gtf_attr(attrs, "gene_id").unwrap_or(tx_id);
     let gene_name = extract_gtf_attr(attrs, "gene_name").unwrap_or(gene_id);
-    let strand = match strand_field {
+    let strand = match strand_s {
         "+" => SpliceStrand::Forward,
         "-" => SpliceStrand::Reverse,
         _ => SpliceStrand::Unknown,
     };
-    let entry = by_tx
-        .entry(tx_id.to_owned())
-        .or_insert_with(|| TranscriptModel {
-            transcript_id: tx_id.to_owned(),
-            gene_id: gene_id.to_owned(),
-            gene_name: gene_name.to_owned(),
-            chrom: chrom.to_owned(),
-            strand,
-            exons: Vec::new(),
-        });
-    entry.exons.push(ExonInterval {
-        start: start_1b - 1,
-        end: end_1b,
-    });
+    let mut model = TranscriptModel {
+        transcript_id: tx_id.to_owned(),
+        gene_id: gene_id.to_owned(),
+        gene_name: gene_name.to_owned(),
+        chrom: chr.to_owned(),
+        strand,
+        exons: vec![interval],
+    };
+    if let Some(models) = by_tx.get_mut(tx_id) {
+        model.transcript_id = format!("{tx_id}_{chr}");
+        models.push(model);
+    } else {
+        by_tx.insert(tx_id.to_owned(), vec![model]);
+    }
 }
 
 fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {

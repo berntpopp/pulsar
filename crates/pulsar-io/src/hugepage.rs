@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 pub use pulsar_core::index::{PIDX_MAGIC, PidxHeader};
 use pulsar_core::index::{
     PulsarHashBucket, RefAltCacheBlock,
-    zerocopy::{FromBytes, IntoBytes},
+    zerocopy::{FromBytes, FromZeros, IntoBytes},
 };
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
@@ -45,57 +45,26 @@ unsafe impl<T: Copy + Sync> Sync for HugePageBuffer<T> {}
 
 impl<T: Copy> HugePageBuffer<T> {
     /// Allocate `len` zero-initialized elements backed by `mode` (`Standard4K` or `TransparentHuge2M`).
-    pub fn new_zeroed(len: usize, mode: PageMode) -> io::Result<Self> {
-        assert!(align_of::<T>() <= HUGE_PAGE_2M);
-        let elem_size = size_of::<T>();
-        let byte_len = len.checked_mul(elem_size).unwrap_or(0).max(4096);
-
-        if mode == PageMode::TransparentHuge2M
-            && let Some((raw_ptr, map_bytes)) = try_map_hugetlb(byte_len)
-        {
-            // SAFETY: `raw_ptr` is 2 MiB-aligned (`>= align_of::<T>()`) and non-null.
-            let typed = unsafe { NonNull::new_unchecked(raw_ptr.cast::<T>()) };
-            return Ok(Self {
-                ptr: typed,
-                len,
-                raw_ptr,
-                raw_map_bytes: map_bytes,
-                _marker: PhantomData,
-            });
+    pub fn new_zeroed(len: usize, mode: PageMode) -> io::Result<Self>
+    where
+        T: FromZeros,
+    {
+        if size_of::<T>() == 0 || align_of::<T>() > HUGE_PAGE_2M {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HugePageBuffer requires non-ZST element with alignment <= 2 MiB",
+            ));
         }
-
-        // Over-allocate by 2 MiB so the usable pointer can be aligned cleanly to a 2 MiB PMD boundary!
-        let raw_map_bytes = byte_len + HUGE_PAGE_2M;
-        // SAFETY: Anonymous private `mmap` with fd = -1 has no aliasing and initializes pages to zero.
-        let raw_ptr = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                raw_map_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw_ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-
-        let addr = raw_ptr as usize;
-        let aligned_addr = (addr + HUGE_PAGE_2M - 1) & !(HUGE_PAGE_2M - 1);
-        let aligned_void = aligned_addr as *mut libc::c_void;
-        let aligned_bytes = byte_len.div_ceil(4096) * 4096;
-        let advice = match mode {
-            PageMode::Standard4K => libc::MADV_NOHUGEPAGE,
-            PageMode::TransparentHuge2M => libc::MADV_HUGEPAGE,
-        };
-        // SAFETY: `aligned_void .. aligned_void + aligned_bytes` lies strictly inside `raw_ptr .. raw_ptr + raw_map_bytes`.
-        unsafe {
-            let _ = libc::madvise(aligned_void, aligned_bytes, advice);
-        }
-
-        // SAFETY: `aligned_void` is non-null and 2 MiB-aligned (`>= align_of::<T>()`).
-        let ptr = unsafe { NonNull::new_unchecked(aligned_void.cast::<T>()) };
+        let byte_len = len
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "HugePageBuffer allocation size overflow",
+                )
+            })?
+            .max(4096);
+        let (ptr, raw_ptr, raw_map_bytes) = alloc_zeroed_region::<T>(byte_len, mode)?;
         Ok(Self {
             ptr,
             len,
@@ -130,7 +99,7 @@ impl<T: Copy> HugePageBuffer<T> {
     /// Exclusive mutable slice view over the mapped region.
     #[inline]
     #[must_use]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: `&mut self` guarantees exclusive access to `self.len` valid `T` elements.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
@@ -145,8 +114,55 @@ impl<T: Copy> Drop for HugePageBuffer<T> {
     }
 }
 
+fn alloc_zeroed_region<T: Copy + FromZeros>(
+    byte_len: usize,
+    mode: PageMode,
+) -> io::Result<(NonNull<T>, *mut libc::c_void, usize)> {
+    if mode == PageMode::TransparentHuge2M
+        && let Some((raw_ptr, map_bytes)) = try_map_hugetlb(byte_len)
+    {
+        // SAFETY: `raw_ptr` is 2 MiB-aligned (`>= align_of::<T>()`) and non-null.
+        let typed = unsafe { NonNull::new_unchecked(raw_ptr.cast::<T>()) };
+        return Ok((typed, raw_ptr, map_bytes));
+    }
+    let raw_map_bytes = byte_len.checked_add(HUGE_PAGE_2M).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HugePageBuffer allocation size overflow",
+        )
+    })?;
+    // SAFETY: Anonymous private `mmap` with fd = -1 has no aliasing and initializes pages to zero.
+    let raw_ptr = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            raw_map_bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw_ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let aligned_addr = (raw_ptr as usize).wrapping_add(HUGE_PAGE_2M - 1) & !(HUGE_PAGE_2M - 1);
+    let aligned_void = aligned_addr as *mut libc::c_void;
+    let aligned_bytes = (byte_len + 4095) & !4095;
+    let advice = match mode {
+        PageMode::Standard4K => libc::MADV_NOHUGEPAGE,
+        PageMode::TransparentHuge2M => libc::MADV_HUGEPAGE,
+    };
+    // SAFETY: `aligned_void .. aligned_void + aligned_bytes` lies strictly inside `raw_ptr .. raw_ptr + raw_map_bytes`.
+    unsafe {
+        let _ = libc::madvise(aligned_void, aligned_bytes, advice);
+    }
+    // SAFETY: `aligned_void` is non-null and 2 MiB-aligned (`>= align_of::<T>()`).
+    let ptr = unsafe { NonNull::new_unchecked(aligned_void.cast::<T>()) };
+    Ok((ptr, raw_ptr, raw_map_bytes))
+}
+
 fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
-    let map_bytes = byte_len.div_ceil(HUGE_PAGE_2M) * HUGE_PAGE_2M;
+    let map_bytes = byte_len.checked_add(HUGE_PAGE_2M - 1)? & !(HUGE_PAGE_2M - 1);
     // SAFETY: Probes explicit `MAP_HUGETLB`; cleanly returns `MAP_FAILED` if `nr_hugepages == 0`.
     let ptr = unsafe {
         libc::mmap(
@@ -280,14 +296,23 @@ pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
         return Err(invalid_pidx("invalid .pidx magic header"));
     }
     let n_pri = usize::try_from(hdr.num_primary).unwrap_or(usize::MAX);
+    if n_pri < 64 || !n_pri.is_power_of_two() {
+        return Err(invalid_pidx(
+            "invalid .pidx num_primary (must be power of two >= 64)",
+        ));
+    }
     let n_ov = usize::try_from(hdr.num_overflow).unwrap_or(usize::MAX);
     let n_blk = usize::try_from(hdr.num_blocks).unwrap_or(usize::MAX);
+    let meta_len = usize::try_from(hdr.meta_len).unwrap_or(usize::MAX);
     let (pri, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_pri)
         .map_err(|_| invalid_pidx("truncated .pidx primary buckets"))?;
     let (ov, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_ov)
         .map_err(|_| invalid_pidx("truncated .pidx overflow buckets"))?;
-    let (blk, _) = <[RefAltCacheBlock]>::ref_from_prefix_with_elems(rest, n_blk)
+    let (blk, rest) = <[RefAltCacheBlock]>::ref_from_prefix_with_elems(rest, n_blk)
         .map_err(|_| invalid_pidx("truncated .pidx reference blocks"))?;
+    if rest.len() != meta_len {
+        return Err(invalid_pidx("mismatched .pidx trailing metadata length"));
+    }
     Ok((*hdr, pri, ov, blk))
 }
 

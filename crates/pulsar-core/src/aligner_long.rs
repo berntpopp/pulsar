@@ -20,7 +20,8 @@ use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_cohort_splicing, score_splice_motif_pwm};
 use crate::splicing::{
     AlignedSpan, CandidateJunction, HaplotypeTag, SpliceStrand, SpliceTensorConfig,
-    SpliceTensorShard, compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
+    SpliceTensorShard, classify_intron_motif, compute_fraser2_jaccard, extract_outrigger_se_mxe,
+    reduce_splice_shards,
 };
 
 const MAX_LONG_SEED_OCC: usize = 64;
@@ -272,11 +273,9 @@ fn align_long_read_core(
                     junctions,
                     ..LongReadAlignment::default()
                 };
-                if index.chroms.len() == 1 {
-                    rescue_terminal_splices(chr, oriented, &mut cand);
-                    cand.chain_score +=
-                        i32::try_from(cand.q_end.saturating_sub(cand.q_start) >> 4).unwrap_or(0);
-                }
+                rescue_terminal_splices(chr, oriented, &mut cand);
+                cand.chain_score +=
+                    i32::try_from(cand.q_end.saturating_sub(cand.q_start) >> 4).unwrap_or(0);
                 update_best_long_cand(&mut best, &mut second_score, cand);
             }
         }
@@ -395,49 +394,41 @@ fn collect_rescued_seed_hits(
     seq: &[u8],
     out: &mut Vec<OrientedSeedHit>,
 ) {
-    let single_chrom = index.chroms.len() == 1;
-    let should_rescue = if single_chrom {
-        needs_seed_rescue(out, seq.len())
-    } else {
-        out.len() < 4 && seq.len() <= 2_500
-    };
-    if !should_rescue {
+    if !needs_seed_rescue(out, seq.len()) {
         return;
     }
-    if single_chrom {
-        for expand in [true, false] {
-            let (mut mut_seq, mut orig_pos) = (
-                Vec::with_capacity(seq.len() + 32),
-                Vec::with_capacity(seq.len() + 32),
-            );
-            let mut i = 0usize;
-            while i < seq.len() {
-                let b = seq[i];
-                let mut run = 1usize;
-                while i + run < seq.len() && seq[i + run].eq_ignore_ascii_case(&b) {
-                    run += 1;
-                }
-                let emit = if expand && (3..=6).contains(&run) {
-                    run + 1
-                } else if !expand && (4..=8).contains(&run) {
-                    run - 1
-                } else {
-                    run
-                };
-                let base_i = u32::try_from(i).unwrap_or(0);
-                for k in 0..emit {
-                    mut_seq.push(b);
-                    orig_pos.push(base_i + u32::try_from(k.min(run - 1)).unwrap_or(0));
-                }
-                i += run;
+    for expand in [true, false] {
+        let (mut mut_seq, mut orig_pos) = (
+            Vec::with_capacity(seq.len() + 32),
+            Vec::with_capacity(seq.len() + 32),
+        );
+        let mut i = 0usize;
+        while i < seq.len() {
+            let b = seq[i];
+            let mut run = 1usize;
+            while i + run < seq.len() && seq[i + run].eq_ignore_ascii_case(&b) {
+                run += 1;
             }
-            out.extend(collect_long_seed_hits(
-                index,
-                &mut_seq,
-                Some(&orig_pos),
-                seq.len(),
-            ));
+            let emit = if expand && (3..=6).contains(&run) {
+                run + 1
+            } else if !expand && (4..=8).contains(&run) {
+                run - 1
+            } else {
+                run
+            };
+            let base_i = u32::try_from(i).unwrap_or(0);
+            for k in 0..emit {
+                mut_seq.push(b);
+                orig_pos.push(base_i + u32::try_from(k.min(run - 1)).unwrap_or(0));
+            }
+            i += run;
         }
+        out.extend(collect_long_seed_hits(
+            index,
+            &mut_seq,
+            Some(&orig_pos),
+            seq.len(),
+        ));
     }
     let mut mutated = seq.to_vec();
     for pos in (10..seq.len().saturating_sub(10)).step_by(22) {
@@ -663,20 +654,19 @@ pub(crate) fn scan_intron_for_microexon(
     if end <= start || end - start > 50_000 || end + m_len + 2 > ref_seq.len() {
         return None;
     }
-    let is_rev = strand == SpliceStrand::Reverse;
+    let exp_strand = if strand == SpliceStrand::Reverse {
+        SpliceStrand::Reverse
+    } else {
+        SpliceStrand::Forward
+    };
     for pos in start..=end {
-        let flank_ok = if is_rev {
-            ref_seq[pos - 2].eq_ignore_ascii_case(&b'A')
-                && ref_seq[pos - 1].eq_ignore_ascii_case(&b'C')
-                && ref_seq[pos + m_len].eq_ignore_ascii_case(&b'C')
-                && ref_seq[pos + m_len + 1].eq_ignore_ascii_case(&b'T')
-        } else {
-            ref_seq[pos - 2].eq_ignore_ascii_case(&b'A')
-                && ref_seq[pos - 1].eq_ignore_ascii_case(&b'G')
-                && ref_seq[pos + m_len].eq_ignore_ascii_case(&b'G')
-                && matches!(ref_seq[pos + m_len + 1].to_ascii_uppercase(), b'T' | b'C')
-        };
-        if !flank_ok {
+        let (st, is_can) = classify_intron_motif(
+            ref_seq[pos + m_len],
+            ref_seq[pos + m_len + 1],
+            ref_seq[pos - 2],
+            ref_seq[pos - 1],
+        );
+        if !is_can || st != exp_strand {
             continue;
         }
         let m_cnt = crate::aligner_long_cigar::count_exact(&ref_seq[pos..pos + m_len], micro_seq);

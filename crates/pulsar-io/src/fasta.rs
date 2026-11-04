@@ -43,6 +43,12 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
                 .iter()
                 .position(u8::is_ascii_whitespace)
                 .unwrap_or(header.len());
+            if name_end == 0 {
+                return Err(IoError::Parse {
+                    path: path.to_path_buf(),
+                    detail: "empty contig name in FASTA '>' header".to_owned(),
+                });
+            }
             let name = String::from_utf8_lossy(&header[..name_end]).into_owned();
             contigs.push(FastaContig {
                 name,
@@ -50,7 +56,18 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
             });
         } else if let Some(cur) = contigs.last_mut() {
             cur.seq.extend(trimmed.iter().map(u8::to_ascii_uppercase));
+        } else {
+            return Err(IoError::Parse {
+                path: path.to_path_buf(),
+                detail: "FASTA sequence line encountered before first '>' header".to_owned(),
+            });
         }
+    }
+    if contigs.is_empty() {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: "FASTA file contains no contigs".to_owned(),
+        });
     }
     Ok(contigs)
 }

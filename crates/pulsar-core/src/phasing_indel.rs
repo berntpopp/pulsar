@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
+use crate::aligner_long_cigar::{find_9mer_in_window, orient_seq};
 use crate::phasing::PhasingConfig;
-use crate::splicing::{HaplotypeTag, SpliceStrand};
+use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,7 +64,7 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
             let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
                 return Vec::new();
             };
-            let seq = orient_read(read.as_ref(), aln.is_rc);
+            let seq = orient_seq(read.as_ref(), aln.is_rc);
             let strand = infer_read_tx_strand(chr, aln);
             let mut hits = Vec::new();
             scan_read_indel_windows(chr, &seq, aln, strand, &mut hits);
@@ -443,41 +444,9 @@ fn anchor_start(
     q_hint: usize,
     is_first: bool,
 ) -> Option<usize> {
-    if r_start + 9 > ref_seq.len() || seq.len() < 9 {
-        return None;
-    }
-    let probe = &ref_seq[r_start..r_start + 9];
-    let win = if is_first { 320 } else { 32 };
     let lo = q_hint.saturating_sub(if is_first { 0 } else { 20 });
-    let hi = (q_hint + win).min(seq.len() - 9);
-    (lo..=hi).find(|&q| {
-        seq[q..q + 9]
-            .iter()
-            .zip(probe.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
-}
-
-fn orient_read(raw: &[u8], is_rc: bool) -> Vec<u8> {
-    if !is_rc {
-        return raw
-            .iter()
-            .map(|&b| match b.to_ascii_uppercase() {
-                b'U' => b'T',
-                other => other,
-            })
-            .collect();
-    }
-    raw.iter()
-        .rev()
-        .map(|&b| match b.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' | b'U' => b'A',
-            other => other,
-        })
-        .collect()
+    let hi = q_hint + if is_first { 320 } else { 32 };
+    find_9mer_in_window(ref_seq, seq, r_start, (lo, hi))
 }
 
 pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) -> SpliceStrand {
@@ -487,19 +456,14 @@ pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) 
         }
         let (d, a) = (j.donor_pos as usize, j.acceptor_pos as usize);
         if d + 2 <= chr.ref_seq.len() && a >= 2 && a <= chr.ref_seq.len() {
-            let don = [
-                chr.ref_seq[d].to_ascii_uppercase(),
-                chr.ref_seq[d + 1].to_ascii_uppercase(),
-            ];
-            let acc = [
-                chr.ref_seq[a - 2].to_ascii_uppercase(),
-                chr.ref_seq[a - 1].to_ascii_uppercase(),
-            ];
-            if (don == *b"GT" || don == *b"GC") && acc == *b"AG" {
-                return SpliceStrand::Forward;
-            }
-            if don == *b"CT" && (acc == *b"AC" || acc == *b"GC") {
-                return SpliceStrand::Reverse;
+            let (st, is_can) = classify_intron_motif(
+                chr.ref_seq[d],
+                chr.ref_seq[d + 1],
+                chr.ref_seq[a - 2],
+                chr.ref_seq[a - 1],
+            );
+            if is_can {
+                return st;
             }
         }
     }
@@ -574,15 +538,16 @@ pub(crate) fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
         return 1.0;
     }
     let k_min = k.min(n - k);
-    let k_max = n - k_min;
-    let ln2_n = f64::from(n) * std::f64::consts::LN_2;
-    let mut p_sum = 0.0_f64;
-    for x in 0..=n {
-        if x <= k_min || x >= k_max {
-            p_sum += (ln_choose(n, x) - ln2_n).exp();
-        }
+    if 2 * k_min == n {
+        return 1.0;
     }
-    p_sum.clamp(0.0, 1.0)
+    let mut lp = -f64::from(n) * std::f64::consts::LN_2;
+    let mut p_tail = lp.exp();
+    for x in 0..k_min {
+        lp += (f64::from(n - x) / f64::from(x + 1)).ln();
+        p_tail += lp.exp();
+    }
+    (2.0 * p_tail).clamp(0.0, 1.0)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
@@ -636,21 +601,22 @@ pub(crate) fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64)
     let p = mu.clamp(1e-4, 1.0 - 1e-4);
     let r = rho.clamp(1e-4, 0.5);
     let theta = (1.0 - r) / r;
-    let (alpha, beta) = (p * theta, (1.0 - p) * theta);
-    let const_term =
-        ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta) - ln_gamma(f64::from(n) + theta);
-    let ln_pmf = |x: u32| -> f64 {
-        ln_choose(n, x)
-            + ln_gamma(f64::from(x) + alpha)
-            + ln_gamma(f64::from(n - x) + beta)
-            + const_term
-    };
-    let ln_obs = ln_pmf(k_obs) + 1e-12;
+    let (alpha, beta, nf) = (p * theta, (1.0 - p) * theta, f64::from(n));
+    let const_term = ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta) - ln_gamma(nf + theta);
+    let ln_obs = ln_choose(n, k_obs)
+        + ln_gamma(f64::from(k_obs) + alpha)
+        + ln_gamma(f64::from(n - k_obs) + beta)
+        + const_term;
+    let tol = 1e-12 + ln_obs.abs() * 1e-9;
+    let mut lp = ln_gamma(theta) - ln_gamma(beta) + ln_gamma(nf + beta) - ln_gamma(nf + theta);
     let mut p_sum = 0.0_f64;
     for x in 0..=n {
-        let lp = ln_pmf(x);
-        if lp <= ln_obs {
+        if x == k_obs || lp <= ln_obs + tol {
             p_sum += lp.exp();
+        }
+        if x < n {
+            let xf = f64::from(x);
+            lp += (((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta))).ln();
         }
     }
     p_sum.clamp(0.0, 1.0)

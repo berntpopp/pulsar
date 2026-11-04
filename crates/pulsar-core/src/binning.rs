@@ -65,6 +65,25 @@ struct ThreadSlab {
     counts: Vec<usize>,
 }
 
+const ZERO_KEY: BucketSortKey = BucketSortKey {
+    sort_key: 0,
+    frag_id: 0,
+    flags: 0,
+    read_len_r1: 0,
+    read_len_r2: 0,
+};
+
+fn run_in_thread_pool<T: Send>(num_threads: usize, f: impl FnOnce() -> T + Send) -> T {
+    if num_threads > 0
+        && let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()
+    {
+        return pool.install(f);
+    }
+    f()
+}
+
 /// Partition and sort `keys` with zero atomic contention and heavy-hitter sub-sharding.
 #[must_use]
 pub fn two_stage_radix_bin(keys: &[BucketSortKey], cfg: BinningConfig) -> ShardedBucketWorkspace {
@@ -74,15 +93,7 @@ pub fn two_stage_radix_bin(keys: &[BucketSortKey], cfg: BinningConfig) -> Sharde
             work_units: Vec::new(),
         };
     }
-    let run = || two_stage_radix_bin_in_pool(keys, cfg);
-    if cfg.num_threads > 0
-        && let Ok(pool) = rayon::ThreadPoolBuilder::new()
-            .num_threads(cfg.num_threads)
-            .build()
-    {
-        return pool.install(run);
-    }
-    run()
+    run_in_thread_pool(cfg.num_threads, || two_stage_radix_bin_in_pool(keys, cfg))
 }
 
 fn two_stage_radix_bin_in_pool(
@@ -93,10 +104,16 @@ fn two_stage_radix_bin_in_pool(
     let threads = rayon::current_num_threads().max(1);
     let chunk_len = keys.len().div_ceil(threads).max(1_024);
 
-    // Stage 1: Zero-atomic thread-local histogram + 64B write-combining scatter.
+    // Stage 1: Zero-atomic thread-local histogram + reusable per-thread 64B write-combining scatter.
+    let zero_block = CacheAlignedStagingBlock {
+        slots: [ZERO_KEY; STAGING_SLOTS],
+    };
     let slabs: Vec<ThreadSlab> = keys
         .par_chunks(chunk_len)
-        .map(|chunk| scatter_chunk_wc(chunk, cfg.num_buckets_log2, num_buckets))
+        .map_init(
+            || (vec![zero_block; num_buckets], vec![0u8; num_buckets]),
+            |(wc_buf, fill), chunk| scatter_chunk_wc(chunk, cfg.num_buckets_log2, wc_buf, fill),
+        )
         .collect();
 
     let mut bucket_totals = vec![0usize; num_buckets];
@@ -114,14 +131,7 @@ fn two_stage_radix_bin_in_pool(
     }
     global_starts.push(acc);
 
-    let zero_key = BucketSortKey {
-        sort_key: 0,
-        frag_id: 0,
-        flags: 0,
-        read_len_r1: 0,
-        read_len_r2: 0,
-    };
-    let mut sorted_keys = vec![zero_key; keys.len()];
+    let mut sorted_keys = vec![ZERO_KEY; keys.len()];
     let slices = split_disjoint_buckets(&mut sorted_keys, &bucket_totals);
 
     // Stage 2: Parallel bucket gather + parallel sort (heavy hitters auto-parallelize via par_sort).
@@ -153,8 +163,10 @@ fn two_stage_radix_bin_in_pool(
 fn scatter_chunk_wc(
     chunk: &[BucketSortKey],
     num_buckets_log2: u32,
-    num_buckets: usize,
+    staging: &mut [CacheAlignedStagingBlock],
+    fill: &mut [u8],
 ) -> ThreadSlab {
+    let num_buckets = staging.len();
     let mut counts = vec![0usize; num_buckets];
     for k in chunk {
         counts[k.primary_bucket(num_buckets_log2)] += 1;
@@ -166,22 +178,8 @@ fn scatter_chunk_wc(
         acc += c;
     }
 
-    let zero_key = BucketSortKey {
-        sort_key: 0,
-        frag_id: 0,
-        flags: 0,
-        read_len_r1: 0,
-        read_len_r2: 0,
-    };
-    let mut data = vec![zero_key; chunk.len()];
+    let mut data = vec![ZERO_KEY; chunk.len()];
     let mut write_pos = offsets.clone();
-    let mut staging = vec![
-        CacheAlignedStagingBlock {
-            slots: [zero_key; STAGING_SLOTS]
-        };
-        num_buckets
-    ];
-    let mut fill = vec![0u8; num_buckets];
 
     for &k in chunk {
         let b = k.primary_bucket(num_buckets_log2);
@@ -200,11 +198,12 @@ fn scatter_chunk_wc(
         }
     }
 
-    for (b, &rem_u8) in fill.iter().enumerate() {
-        let rem = usize::from(rem_u8);
+    for (b, rem_u8) in fill.iter_mut().enumerate() {
+        let rem = usize::from(*rem_u8);
         if rem > 0 {
             let dst = write_pos[b];
             data[dst..dst + rem].copy_from_slice(&staging[b].slots[..rem]);
+            *rem_u8 = 0;
         }
     }
 
@@ -263,7 +262,7 @@ pub fn atomic_cursor_bin_baseline(
     if keys.is_empty() {
         return Vec::new();
     }
-    let run = || {
+    run_in_thread_pool(cfg.num_threads, || {
         let num_buckets = 1usize << cfg.num_buckets_log2;
         let counts: Vec<AtomicUsize> = (0..num_buckets).map(|_| AtomicUsize::new(0)).collect();
         keys.par_iter().for_each(|k| {
@@ -291,14 +290,7 @@ pub fn atomic_cursor_bin_baseline(
             })
             .collect();
 
-        let zero_key = BucketSortKey {
-            sort_key: 0,
-            frag_id: 0,
-            flags: 0,
-            read_len_r1: 0,
-            read_len_r2: 0,
-        };
-        let mut out = vec![zero_key; keys.len()];
+        let mut out = vec![ZERO_KEY; keys.len()];
         for (dst, k) in placed {
             out[dst] = k;
         }
@@ -307,13 +299,5 @@ pub fn atomic_cursor_bin_baseline(
             .into_par_iter()
             .for_each(|dst| dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id)));
         out
-    };
-    if cfg.num_threads > 0
-        && let Ok(pool) = rayon::ThreadPoolBuilder::new()
-            .num_threads(cfg.num_threads)
-            .build()
-    {
-        return pool.install(run);
-    }
-    run()
+    })
 }

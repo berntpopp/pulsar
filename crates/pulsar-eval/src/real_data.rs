@@ -9,7 +9,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
+    AlignConfig, IndexContig, IndexLimitError, IndexSnp, IndexTranscript, VariantSplicedIndex,
+    align_paired_batch,
 };
 use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
@@ -37,6 +38,8 @@ pub enum EvalError {
     Io(#[from] IoError),
     #[error("missing dataset at {0}")]
     MissingData(String),
+    #[error("index limit exceeded: {0}")]
+    IndexLimit(#[from] IndexLimitError),
 }
 
 /// Evaluation metrics on `GIAB` `GM12878` `rnavar` dataset.
@@ -213,7 +216,8 @@ pub fn run_h5_real_data_validation(
     let pass = rnavar.agree_among_union_mapped_pct >= 80.0
         && rnavar.exact_junction_f1 >= 0.50
         && geuvadis_chrx.agree_among_union_mapped_pct >= 85.0
-        && geuvadis_chrx.exact_junction_f1 >= 0.70;
+        && geuvadis_chrx.exact_junction_f1 >= 0.70
+        && geuvadis_chrx.total_jaccard_junctions > 0;
     Ok(H5RealDataReport {
         rnavar,
         geuvadis_chrx,
@@ -222,13 +226,24 @@ pub fn run_h5_real_data_validation(
     })
 }
 
+/// Return true if `name` is a primary chromosome contig (excluding alt/random/unplaced/decoy/HLA/EBV).
+#[must_use]
+pub fn is_primary_contig_name(name: &str) -> bool {
+    !name.contains('_')
+        && !name.starts_with("HLA-")
+        && !name.starts_with("chrEBV")
+        && !name.starts_with("EBV")
+}
+
 pub(crate) fn check_exists(path: &Path) -> Result<(), EvalError> {
     path.exists()
         .then_some(())
         .ok_or_else(|| EvalError::MissingData(path.display().to_string()))
 }
 
-pub(crate) fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
+/// Build a chromosome name lookup table mapping both `chrN` and bare `N` to `chrom_id`.
+#[must_use]
+pub fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u8> {
     let mut map = FxHashMap::default();
     for (i, c) in contigs.iter().enumerate() {
         if let Ok(cid) = u8::try_from(i) {
@@ -241,7 +256,31 @@ pub(crate) fn build_chrom_lookup(contigs: &[IndexContig]) -> FxHashMap<String, u
     map
 }
 
-pub(crate) fn load_transcripts(
+/// Load FASTA contigs (optionally restricted to primary chromosomes) and their name-to-id map.
+///
+/// # Errors
+/// Returns [`EvalError`] if the FASTA cannot be read.
+pub fn load_bench_contigs(
+    fasta: &Path,
+    primary_only: bool,
+) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
+    let mut contigs = load_fasta_contigs(fasta)?;
+    if primary_only {
+        contigs.retain(|c| is_primary_contig_name(&c.name));
+    }
+    let cname_map = build_chrom_lookup(&contigs);
+    Ok((contigs, cname_map))
+}
+
+/// Load GTF transcripts mapped onto `map` as both [`IndexTranscript`] and [`QuantTranscript`].
+///
+/// # Errors
+/// Returns [`EvalError`] if the GTF cannot be read.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn load_transcripts(
     gtf: &Path,
     map: &FxHashMap<String, u8>,
 ) -> Result<(Vec<IndexTranscript>, Vec<QuantTranscript>), EvalError> {
@@ -258,10 +297,30 @@ pub(crate) fn load_transcripts(
     Ok((idx_txs, q_txs))
 }
 
-pub(crate) fn load_snps(
-    vcf: &Path,
-    map: &FxHashMap<String, u8>,
-) -> Result<Vec<IndexSnp>, EvalError> {
+/// Load GTF transcripts mapped onto `cname_map` as [`IndexTranscript`]s.
+///
+/// # Errors
+/// Returns [`EvalError`] if the GTF cannot be read.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn load_mapped_gtf(
+    gtf_path: &Path,
+    cname_map: &FxHashMap<String, u8>,
+) -> Result<Vec<IndexTranscript>, EvalError> {
+    load_transcripts(gtf_path, cname_map).map(|(txs, _)| txs)
+}
+
+/// Load VCF biallelic SNPs mapped onto `map` as [`IndexSnp`]s.
+///
+/// # Errors
+/// Returns [`EvalError`] if the VCF cannot be read.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
@@ -286,7 +345,7 @@ fn load_annotated_index(
     let snps = vcf_p.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
     let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
     let t0 = Instant::now();
-    let index = VariantSplicedIndex::build(contigs, &snps, &txs);
+    let index = VariantSplicedIndex::try_build(contigs, &snps, &txs)?;
     Ok((index, tx_cnt, snp_cnt, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
@@ -436,6 +495,37 @@ fn load_geuvadis_sample_pairs(
         .collect()
 }
 
+fn align_geuvadis_cohort(
+    index: &VariantSplicedIndex,
+    sample_pairs: &[Vec<FastqPair>],
+) -> (
+    Vec<pulsar_core::aligner::AlignBatchSummary>,
+    f64,
+    (usize, usize, usize),
+) {
+    let cfg = AlignConfig::default();
+    let t1 = Instant::now();
+    let summaries: Vec<_> = sample_pairs
+        .iter()
+        .map(|pairs| {
+            let p2: Vec<_> = pairs.iter().map(|p| (p.r1, p.r2)).collect();
+            align_paired_batch(index, &p2, &cfg)
+        })
+        .collect();
+    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let uniq_juncs: FxHashSet<_> = summaries
+        .iter()
+        .flat_map(|s| s.jaccard_rows.iter().map(|r| r.key))
+        .collect();
+    let (se_cnt, mxe_cnt) = summaries.iter().fold((0, 0), |(se, mxe), s| {
+        (
+            se + s.outrigger_events.skipped_exons.len(),
+            mxe + s.outrigger_events.mutually_exclusive_exons.len(),
+        )
+    });
+    (summaries, align_ms, (uniq_juncs.len(), se_cnt, mxe_cnt))
+}
+
 fn run_geuvadis_chrx_benchmark(
     root: &Path,
     max_pairs_per_sample: Option<usize>,
@@ -452,30 +542,26 @@ fn run_geuvadis_chrx_benchmark(
     let sample_pairs = load_geuvadis_sample_pairs(&dir, max_pairs_per_sample)?;
     let contigs = load_fasta_contigs(&fa_p)?;
     let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
-    let all_2bit: Vec<_> = sample_pairs
-        .iter()
-        .flatten()
-        .map(|p| (p.r1, p.r2))
-        .collect();
-    let t1 = Instant::now();
-    let summary = align_paired_batch(&index, &all_2bit, &AlignConfig::default());
-    let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let (summaries, align_ms, (uniq_j, se_cnt, mxe_cnt)) =
+        align_geuvadis_cohort(&index, &sample_pairs);
+    let total_fragments: usize = sample_pairs.iter().map(Vec::len).sum();
     let s0 = sample_pairs.first().map_or(&[][..], Vec::as_slice);
-    let s0_sum = align_paired_batch(&index, &all_2bit[..s0.len()], &AlignConfig::default());
+    let s0_sum = summaries
+        .first()
+        .ok_or_else(|| EvalError::MissingData("empty Geuvadis summaries".to_owned()))?;
     let star_bam = read_bam_fragments(&bam_p, 2)?;
-    let loc_m =
-        evaluate_star_concordance(s0, &summary.loci[..s0.len()], &star_bam.frag_loci_by_qname);
+    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname);
     let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {
         contig_bases: contigs.iter().map(|c| c.seq.len()).sum(),
         gtf_transcripts: tx_count,
         samples_aligned: GEUVADIS_SAMPLES.len(),
-        total_fragments: all_2bit.len(),
-        mapped_fragments: summary.mapped_fragments,
-        spliced_fragments: summary.spliced_fragments,
-        total_jaccard_junctions: summary.jaccard_rows.len(),
-        outrigger_se_events: summary.outrigger_events.skipped_exons.len(),
-        outrigger_mxe_events: summary.outrigger_events.mutually_exclusive_exons.len(),
+        total_fragments,
+        mapped_fragments: summaries.iter().map(|s| s.mapped_fragments).sum(),
+        spliced_fragments: summaries.iter().map(|s| s.spliced_fragments).sum(),
+        total_jaccard_junctions: uniq_j,
+        outrigger_se_events: se_cnt,
+        outrigger_mxe_events: mxe_cnt,
         both_mapped: loc_m.both_mapped,
         pulsar_only_mapped: loc_m.pulsar_only_mapped,
         oracle_only_mapped: loc_m.oracle_only_mapped,
@@ -498,7 +584,7 @@ fn run_geuvadis_chrx_benchmark(
         relaxed_tol10bp_f1: junc_m.relaxed_tol10bp_f1,
         index_ms,
         align_ms,
-        fragments_per_sec: frags_per_sec(all_2bit.len(), align_ms),
+        fragments_per_sec: frags_per_sec(total_fragments, align_ms),
     })
 }
 
@@ -519,14 +605,14 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
         .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
         .count();
     let t0 = Instant::now();
-    let index = VariantSplicedIndex::build(
+    let index = VariantSplicedIndex::try_build(
         &[IndexContig {
             name: first.name.clone(),
             seq: first.seq.clone(),
         }],
         &[],
         &[],
-    );
+    )?;
     let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     #[expect(clippy::cast_precision_loss, reason = "bases fit in f64")]
     let mbp_per_sec = if index_build_ms > 0.0 {

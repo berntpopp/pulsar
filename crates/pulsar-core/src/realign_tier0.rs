@@ -116,12 +116,7 @@ pub(crate) fn tier0_scalar_one(
         let diff_alt = (q.read.seq_lo[w] ^ al) | (q.read.seq_hi[w] ^ ah);
         let true_err = ((diff_ref & diff_alt) | !valid_hq) & mask;
         let alt_hit = diff_ref & !diff_alt & valid_hq;
-        if w == 0 && (true_err & 0xFF) != 0 {
-            edge_err = true;
-        }
-        if (w + 1) * 64 >= m && valid_bits >= 8 && (true_err >> (valid_bits - 8)) != 0 {
-            edge_err = true;
-        }
+        edge_err |= has_word_edge_err(w, true_err, m);
         errs += true_err.count_ones();
         alts += alt_hit.count_ones();
     }
@@ -284,6 +279,16 @@ struct Tier0LaneSummary {
     max_subs: u8,
 }
 
+#[inline]
+const fn has_word_edge_err(w: usize, true_err: u64, m: usize) -> bool {
+    if true_err == 0 {
+        return false;
+    }
+    let first_pos = w * 64 + (true_err.trailing_zeros() as usize);
+    let last_pos = w * 64 + 63 - (true_err.leading_zeros() as usize);
+    first_pos < 8 || (last_pos >= 8 && last_pos + 8 >= m)
+}
+
 fn commit_tier0_lanes(
     tpl: &SplicedLocusTemplate,
     batch: &[BucketReadQuery],
@@ -295,10 +300,8 @@ fn commit_tier0_lanes(
             continue;
         }
         let m = usize::from(batch[l].read.len);
-        let last_w = (m - 1) >> 6;
-        let last_vb = m - last_w * 64;
-        let edge_err = (sum.true_errs[0][l] & 0xFF) != 0
-            || (last_vb >= 8 && (sum.true_errs[last_w][l] >> (last_vb - 8)) != 0);
+        let edge_err =
+            (0..sum.true_errs.len()).any(|w| has_word_edge_err(w, sum.true_errs[w][l], m));
         let non_hp =
             m < 16 || ((batch[l].read.seq_lo[0] ^ (batch[l].read.seq_lo[0] >> 1)) & 0xFF) != 0;
         #[expect(clippy::cast_possible_truncation, reason = "errs <= max_subs <= 255")]
@@ -334,9 +337,10 @@ pub(crate) fn try_tier1a_microwfa_k3(
 
     let max_s_eff = MAX_WFA_S.min(b);
     let mut best_s = MAX_WFA_S + 1;
-    let last_t0 = t_end
-        .saturating_sub(m.saturating_sub(max_s_eff))
-        .min(t_end - 1);
+    let last_t0 = t_end.checked_sub(m.saturating_sub(max_s_eff).max(1))?;
+    if t_start > last_t0 {
+        return None;
+    }
 
     for t0 in t_start..=last_t0 {
         let cap = max_s_eff.min(best_s - 1);

@@ -146,7 +146,7 @@ fn prefetch_bucket(bucket: &PulsarHashBucket) {
 
 /// Zero-allocation single-query probe appending up to `max_hits` into `out` (returns count found).
 #[inline]
-pub(crate) fn probe_query_into(
+pub fn probe_query_into(
     view: PulsarHashIndexView<'_>,
     q: &ProbeQuery,
     max_hits: usize,
@@ -169,7 +169,7 @@ pub(crate) fn probe_query_into(
 
 /// Probe `view` for `q`, returning [`IndexLimitError::SeedOccurrenceCapExceeded`] if hits exceed `max_hits`.
 #[inline]
-pub(crate) fn probe_query_checked(
+pub fn probe_query_checked(
     view: PulsarHashIndexView<'_>,
     q: &ProbeQuery,
     max_hits: usize,
@@ -205,10 +205,9 @@ pub(crate) fn probe_view_sync(
     out
 }
 
-pub(crate) fn probe_view_sync_count(
-    view: PulsarHashIndexView<'_>,
-    queries: &[ProbeQuery],
-) -> usize {
+/// Probe a borrowed `PulsarHashIndexView` synchronously (`MLP = 1`).
+#[must_use]
+pub fn probe_view_sync_count(view: PulsarHashIndexView<'_>, queries: &[ProbeQuery]) -> usize {
     let n_pri = view.primary.len();
     let mut total = 0usize;
     for q in queries {
@@ -275,7 +274,9 @@ pub(crate) fn probe_view_coroutined<const RING: usize>(
     out
 }
 
-pub(crate) fn probe_view_coroutined_count<const RING: usize>(
+/// Probe a borrowed `PulsarHashIndexView` with an `N`-slot coroutine `_mm_prefetch` ring (`MLP = N`).
+#[must_use]
+pub fn probe_view_coroutined_count<const RING: usize>(
     view: PulsarHashIndexView<'_>,
     queries: &[ProbeQuery],
 ) -> usize {

@@ -3,24 +3,25 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignBatchSummary, AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
-    align_paired_batch,
+    AlignBatchSummary, AlignConfig, IndexSnp, VariantSplicedIndex, align_pair_mates,
 };
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
-use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
+use pulsar_core::splicing::{
+    AlignedSpan, Fraser2CohortOutlier, SpliceTensorConfig, SpliceTensorShard,
+    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
+};
 use pulsar_io::bam_min::write_paired_bam_file;
 use pulsar_io::cram::write_paired_cram_file;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::FastaContig;
-use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records, build_fraser2_records, format_fraser2_tsv,
-    format_sam_header,
 };
 use pulsar_io::hugepage::write_pidx_raw_tables;
 use rustc_hash::FxHashMap;
@@ -28,9 +29,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cohort_screen::INTRON_JACCARD_SCREEN_LABEL;
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
-use crate::real_data::{
-    EvalError, build_chrom_lookup, check_exists, frags_per_sec, load_fasta_contigs, load_snps,
-    load_transcripts,
+use crate::real_data::{EvalError, frags_per_sec};
+use crate::{
+    for_each_paired_fastq_chunk_with_ids, load_or_build_spliced_index, open_sam_writer,
+    record_mates_into_summary, select_chunk_mates,
 };
 
 /// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
@@ -199,13 +201,17 @@ pub fn format_callable_bed(intervals: &[(u8, u32, u32)], contig_names: &[String]
 }
 
 /// Input specification for [`run_custom_genome_benchmark`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CustomGenomeBenchSpec {
     pub fasta: PathBuf,
     pub gtf: Option<PathBuf>,
     pub vcf: Option<PathBuf>,
+    pub prebuilt_pidx: Option<PathBuf>,
     pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
     pub primary_only: bool,
+    pub align_cfg: AlignConfig,
+    pub rg_line: Option<String>,
+    pub pg_line: Option<String>,
     pub out_sam: Option<PathBuf>,
     pub out_bam: Option<PathBuf>,
     pub out_cram: Option<PathBuf>,
@@ -238,66 +244,83 @@ pub struct CustomGenomeBenchReport {
     pub fragments_per_sec: f64,
 }
 
-fn is_primary_contig_name(name: &str) -> bool {
-    let bare = name.strip_prefix("chr").unwrap_or(name);
-    matches!(bare, "X" | "Y" | "M" | "MT")
-        || bare.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n))
-}
-
-fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
-    std::fs::write(path, text).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: path.to_path_buf(),
-            source,
-        })
+fn io_file_err(path: &Path, source: std::io::Error) -> EvalError {
+    EvalError::Io(IoError::File {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
-fn to_fa_contigs(contigs: &[IndexContig]) -> Vec<FastaContig> {
-    contigs
-        .iter()
-        .map(|c| FastaContig {
-            name: c.name.clone(),
-            seq: c.seq.clone(),
-        })
-        .collect()
+fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
+    std::fs::write(path, text).map_err(|s| io_file_err(path, s))
 }
 
-fn write_alignment_outputs(
+fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
-    contigs: &[IndexContig],
+    fa_contigs: &[FastaContig],
     index: &VariantSplicedIndex,
-    pairs: &[FastqPair],
-) -> Result<(), EvalError> {
-    if spec.out_sam.is_none() && spec.out_bam.is_none() && spec.out_cram.is_none() {
-        return Ok(());
+) -> Result<AlignBatchSummary, EvalError> {
+    let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+    let mut sam_writer = spec
+        .out_sam
+        .as_deref()
+        .map(|p| open_sam_writer(p, fa_contigs, rg, pg).map(|w| (p, w)))
+        .transpose()?;
+    let chr_names: Vec<&str> = fa_contigs.iter().map(|c| c.name.as_str()).collect();
+    // shortcut: BAM/CRAM writers sort all records in memory
+    let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
+    let (mut bam_pairs, mut bam_mates) = (Vec::new(), Vec::new());
+    let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
+        min_anchor: spec.align_cfg.min_splice_anchor,
+    });
+    let mut summary = AlignBatchSummary::default();
+    let mut sam_buf = String::with_capacity(64 * 1024);
+    for (r1_p, r2_p) in &spec.fastq_pairs {
+        for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, |chunk| {
+            let mates: Vec<_> = chunk
+                .par_iter()
+                .map(|p| align_pair_mates(index, &p.r1, &p.r2, &spec.align_cfg))
+                .collect();
+            summary.total_fragments += chunk.len();
+            for (m1, m2) in &mates {
+                let loc = select_chunk_mates(m1.as_ref(), m2.as_ref(), &spec.align_cfg)
+                    .and_then(|s| record_mates_into_summary(index, s, &mut shard, &mut summary));
+                summary.loci.push(loc);
+            }
+            if let Some((sam_p, w)) = &mut sam_writer {
+                sam_buf.clear();
+                for (p, (m1, m2)) in chunk.iter().zip(&mates) {
+                    let pair = (m1.as_ref(), m2.as_ref());
+                    append_paired_sam_records(&mut sam_buf, p, pair, &chr_names);
+                }
+                w.write_all(sam_buf.as_bytes())
+                    .map_err(|s| io_file_err(sam_p, s))?;
+            }
+            if keep_bam {
+                bam_pairs.extend_from_slice(chunk);
+                bam_mates.extend_from_slice(&mates);
+            }
+            Ok::<(), EvalError>(())
+        })?;
     }
-    let fa_contigs = to_fa_contigs(contigs);
-    let cfg = AlignConfig::default();
-    let mates: Vec<_> = pairs
-        .par_iter()
-        .map(|p| align_pair_mates(index, &p.r1, &p.r2, &cfg))
-        .collect();
-    if let Some(sam_p) = &spec.out_sam {
-        let mut sam_text = format_sam_header(&fa_contigs, env!("CARGO_PKG_VERSION"));
-        let chr_names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
-        for (p, (m1, m2)) in pairs.iter().zip(&mates) {
-            append_paired_sam_records(&mut sam_text, p, (m1.as_ref(), m2.as_ref()), &chr_names);
-        }
-        write_text_file(sam_p, &sam_text)?;
+    if let Some((sam_p, mut w)) = sam_writer {
+        w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
     if let Some(bam_p) = &spec.out_bam {
-        write_paired_bam_file(bam_p, &fa_contigs, pairs, &mates)?;
+        write_paired_bam_file(bam_p, fa_contigs, &bam_pairs, &bam_mates)?;
     }
     if let Some(cram_p) = &spec.out_cram {
-        write_paired_cram_file(cram_p, &fa_contigs, pairs, &mates)?;
+        write_paired_cram_file(cram_p, fa_contigs, &bam_pairs, &bam_mates)?;
     }
-    Ok(())
+    let tensor = reduce_splice_shards(std::slice::from_ref(&shard));
+    summary.jaccard_rows = compute_fraser2_jaccard(&tensor, spec.align_cfg.jaccard_pseudocount);
+    summary.outrigger_events = extract_outrigger_se_mxe(&tensor, 5_000);
+    Ok(summary)
 }
 
 fn build_splicing_records_and_save_index(
     spec: &CustomGenomeBenchSpec,
-    contigs: &[IndexContig],
+    fa_contigs: &[FastaContig],
     index: &VariantSplicedIndex,
     snps: &[IndexSnp],
     summary: &AlignBatchSummary,
@@ -342,7 +365,7 @@ fn build_splicing_records_and_save_index(
             }
         })
         .collect();
-    let records = build_fraser2_records("SAMPLE_1", &to_fa_contigs(contigs), &outliers, snps);
+    let records = build_fraser2_records("SAMPLE_1", fa_contigs, &outliers, snps);
     if let Some(fr_p) = &spec.out_fraser {
         write_text_file(fr_p, &format_fraser2_tsv(&records))?;
     }
@@ -397,45 +420,35 @@ fn build_bench_report(
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
-    check_exists(&spec.fasta)?;
-    let mut contigs = load_fasta_contigs(&spec.fasta)?;
-    if spec.primary_only {
-        contigs.retain(|c| is_primary_contig_name(&c.name));
-    }
-    let map = build_chrom_lookup(&contigs);
-    let (txs, q_txs) = spec
-        .gtf
-        .as_deref()
-        .map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?;
-    let snps = spec
-        .vcf
-        .as_deref()
-        .map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
-    let mut raw_pairs: Vec<FastqPair> = Vec::new();
-    for (r1, r2) in &spec.fastq_pairs {
-        raw_pairs.extend(read_fastq_pairs(r1, r2, None)?);
-    }
-    let all_reads: Vec<_> = raw_pairs.iter().map(|p| (p.r1, p.r2)).collect();
-    let t0 = Instant::now();
-    let index = VariantSplicedIndex::build(&contigs, &snps, &txs);
-    let index_build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let loaded = load_or_build_spliced_index(
+        &spec.fasta,
+        spec.gtf.as_deref(),
+        spec.vcf.as_deref(),
+        spec.prebuilt_pidx.as_deref(),
+        spec.primary_only,
+    )?;
     let t1 = Instant::now();
-    let summary = align_paired_batch(&index, &all_reads, &AlignConfig::default());
+    let summary = stream_align_and_write_outputs(spec, &loaded.fa_contigs, &loaded.index)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    write_alignment_outputs(spec, &contigs, &index, &raw_pairs)?;
-    let gf_records =
-        build_splicing_records_and_save_index(spec, &contigs, &index, &snps, &summary)?;
-    let q_recs = GeneQuantIndex::build(contigs.len(), &q_txs).quantify_batch(&summary);
+    let gf_records = build_splicing_records_and_save_index(
+        spec,
+        &loaded.fa_contigs,
+        &loaded.index,
+        &loaded.snps,
+        &summary,
+    )?;
+    let q_recs =
+        GeneQuantIndex::build(loaded.contigs.len(), &loaded.q_txs).quantify_batch(&summary);
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
     if let Some(cnt_p) = &spec.out_counts {
-        let chr_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+        let chr_names: Vec<String> = loaded.contigs.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
     }
     Ok((
         build_bench_report(
-            &index,
-            (txs.len(), snps.len(), expressed),
-            (index_build_ms, align_ms),
+            &loaded.index,
+            (loaded.txs.len(), loaded.snps.len(), expressed),
+            (loaded.build_ms, align_ms),
             &summary,
         ),
         gf_records,

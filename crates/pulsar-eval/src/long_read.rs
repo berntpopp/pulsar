@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use pulsar_core::aligner::{
     AlignBatchSummary, AlignConfig, IndexContig, VariantSplicedIndex, align_long_batch,
-    align_long_batch_with_phasing, align_long_read,
+    align_long_batch_with_phasing,
 };
 use pulsar_core::phasing::{NativePhasingReport, PhasingConfig};
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
@@ -246,7 +246,7 @@ pub fn run_h7_long_read_validation(
     }];
 
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::build(&contigs, &[], &txs);
+    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
     let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
 
     let cfg = AlignConfig::default();
@@ -299,7 +299,7 @@ fn eval_single_sgnex_sample(
     let align_ms = t_aln.elapsed().as_secs_f64() * 1_000.0;
 
     let loc_m = compare_loci_vs_minimap2(&records, &summary, &bam.frag_loci_by_qname);
-    let junc_m = compare_junction_sets(index, &records, &bam.fragments, cfg);
+    let junc_m = compare_junction_sets(&summary.jaccard_rows, &bam.fragments);
     let total_bases: usize = records.iter().map(|r| r.seq.len()).sum();
     let max_read_len = records.iter().map(|r| r.seq.len()).max().unwrap_or(0);
     let mean_read_len = total_bases.checked_div(records.len()).unwrap_or(0);
@@ -355,6 +355,17 @@ fn remap_bam_chroms_to_index(
         let allowed: FxHashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
         bam.frag_loci_by_qname
             .retain(|qname, _| allowed.contains(qname.as_str()));
+        let allowed_loci: FxHashSet<(u8, u32, u32)> =
+            bam.frag_loci_by_qname.values().copied().collect();
+        bam.fragments.retain(|f| {
+            let (Some(s), Some(e)) = (
+                f.spans.iter().map(|sp| sp.start).min(),
+                f.spans.iter().map(|sp| sp.end).max(),
+            ) else {
+                return false;
+            };
+            allowed_loci.contains(&(f.chrom_id, s, e))
+        });
     }
     if bam.ref_names.is_empty() {
         return;
@@ -401,13 +412,11 @@ pub fn compare_loci_vs_minimap2(
     compute_locus_agreement(iter, oracle_loci, 250)
 }
 
-/// Compare predicted long-read splice junctions against `minimap2` oracle junctions (`#7`).
+/// Compare predicted long-read splice junctions against `minimap2` oracle junctions (`#7`, `#75`).
 #[must_use]
 pub fn compare_junction_sets(
-    index: &VariantSplicedIndex,
-    records: &[LongFastqRecord],
+    jaccard_rows: &[Fraser2JaccardRow],
     oracle_frags: &[FragmentObservation],
-    cfg: &AlignConfig,
 ) -> JunctionSetComparison {
     let mut oracle_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
     for f in oracle_frags {
@@ -418,11 +427,9 @@ pub fn compare_junction_sets(
         }
     }
     let mut pulsar_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
-    for r in records {
-        if let Some(aln) = align_long_read(index, &r.seq, cfg) {
-            for j in aln.junctions {
-                pulsar_set.insert((aln.chrom_id, j.donor_pos, j.acceptor_pos));
-            }
+    for r in jaccard_rows {
+        if r.split_count > 0 {
+            pulsar_set.insert((r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos()));
         }
     }
     compute_junction_set_comparison(&pulsar_set, &oracle_set)
@@ -560,7 +567,7 @@ pub fn run_custom_long_benchmark_with_outputs(
         Vec::new()
     };
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::build(&contigs, &[], &txs);
+    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
     let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
 
     let mut all_seqs: Vec<Vec<u8>> = Vec::new();

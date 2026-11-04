@@ -6,7 +6,10 @@ use pulsar_core::aligner_long::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string,
     format_long_sam_record, populate_long_alignment_cigar,
 };
-use pulsar_core::splice_refine::{resolve_gap_microexons, snap_noisy_long_junctions};
+use pulsar_core::splice_refine::{
+    detect_fusions_and_circrna, refine_long_cohort_splicing, resolve_gap_microexons,
+    score_splice_motif_pwm, snap_noisy_long_junctions,
+};
 use pulsar_core::splicing::{AlignedSpan, CandidateJunction, HaplotypeTag, SpliceStrand};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -21,7 +24,7 @@ fn plant_intron(r: &mut [u8], d: usize, a: usize) {
     r[a - 2..a].copy_from_slice(b"AG");
 }
 
-fn idx(r: &[u8], txs: &[Vec<(u32, u32)>], st: SpliceStrand) -> VariantSplicedIndex {
+pub(crate) fn idx(r: &[u8], txs: &[Vec<(u32, u32)>], st: SpliceStrand) -> VariantSplicedIndex {
     let t: Vec<IndexTranscript> = txs
         .iter()
         .map(|e| IndexTranscript {
@@ -40,7 +43,7 @@ fn idx(r: &[u8], txs: &[Vec<(u32, u32)>], st: SpliceStrand) -> VariantSplicedInd
     )
 }
 
-fn sp(s: u32, e: u32) -> AlignedSpan {
+pub(crate) fn sp(s: u32, e: u32) -> AlignedSpan {
     AlignedSpan {
         start: s,
         end: e,
@@ -48,7 +51,7 @@ fn sp(s: u32, e: u32) -> AlignedSpan {
     }
 }
 
-fn jn(d: u32, a: u32) -> CandidateJunction {
+pub(crate) fn jn(d: u32, a: u32) -> CandidateJunction {
     CandidateJunction {
         donor_pos: d,
         acceptor_pos: a,
@@ -58,7 +61,10 @@ fn jn(d: u32, a: u32) -> CandidateJunction {
     }
 }
 
-fn make_aln(spans: Vec<AlignedSpan>, juncs: Vec<CandidateJunction>) -> LongReadAlignment {
+pub(crate) fn make_aln(
+    spans: Vec<AlignedSpan>,
+    juncs: Vec<CandidateJunction>,
+) -> LongReadAlignment {
     LongReadAlignment {
         chrom_id: 0,
         is_rc: false,
@@ -434,4 +440,150 @@ fn spliced_long_cigar_and_nm_are_exact_across_long_exons_and_polya() {
     populate_long_alignment_cigar(&ref_seq, &read, &mut aln);
     assert_eq!((aln.start, aln.end, aln.nm), (40, 740, 3));
     assert_eq!(cigar_to_string(&aln.cigar), "20M1D239M200N1M1I239M18S");
+    assert_eq!(
+        (aln.spans[0].matched_bases, aln.spans[1].matched_bases),
+        (258, 240),
+        "mismatches and deletions subtract from matched_bases while insertions do not (#52)"
+    );
+    assert_eq!(
+        (aln.junctions[0].left_anchor, aln.junctions[0].right_anchor),
+        (258, 240),
+        "junction anchors must sync with span matched_bases (#52)"
+    );
+}
+
+#[test]
+fn terminal_splice_rescue_matches_between_single_and_multi_contig_indexes() {
+    let mut r1 = rand_ref(0x5101, 10_000);
+    let r2 = rand_ref(0x5102, 4_000);
+    plant_intron(&mut r1, 1_500, 4_000);
+    plant_intron(&mut r1, 4_500, 7_000);
+    let txs = vec![IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_000, 1_500), (4_000, 4_500), (7_000, 7_500)],
+    }];
+    let idx_1 = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: r1.clone(),
+        }],
+        &[],
+        &txs,
+    );
+    let idx_2 = VariantSplicedIndex::build(
+        &[
+            IndexContig {
+                name: "chr1".into(),
+                seq: r1.clone(),
+            },
+            IndexContig {
+                name: "chr2".into(),
+                seq: r2,
+            },
+        ],
+        &[],
+        &txs,
+    );
+    let read: Vec<u8> = r1[1_484..1_500]
+        .iter()
+        .chain(&r1[4_000..4_500])
+        .chain(&r1[7_000..7_016])
+        .copied()
+        .collect();
+    let cfg = AlignConfig::default();
+    let a1 = align_long_read(&idx_1, &read, &cfg).expect("maps on 1-contig index");
+    let a2 = align_long_read(&idx_2, &read, &cfg).expect("maps on 2-contig index");
+    assert_eq!(
+        (a1.start, a1.end, &a1.spans, &a1.junctions),
+        (a2.start, a2.end, &a2.spans, &a2.junctions)
+    );
+    assert_eq!(a1.cigar, a2.cigar);
+}
+
+#[test]
+fn stage3_refine_long_cohort_splicing_preserves_cigar_on_unmodified_reads() {
+    let (index, read) = build_cigar_test_fixture();
+    let aln = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
+    let orig_cigar = aln.cigar.clone();
+    assert!(!orig_cigar.is_empty(), "Stage 2 CIGAR must be populated");
+    let mut alns = vec![Some(aln.clone()), Some(aln)];
+    let _ = refine_long_cohort_splicing(
+        &index,
+        &[read.clone(), read],
+        &mut alns,
+        &AlignConfig::default(),
+    );
+    assert_eq!(alns[0].as_ref().map(|a| &a.cigar), Some(&orig_cigar));
+}
+
+#[test]
+fn fusion_detector_inverts_supplementary_strand_when_primary_is_rc() {
+    let r1 = rand_ref(0x5401, 6_000);
+    let r2 = rand_ref(0x5402, 6_000);
+    let index = VariantSplicedIndex::build(
+        &[
+            IndexContig {
+                name: "chr1".into(),
+                seq: r1.clone(),
+            },
+            IndexContig {
+                name: "chr2".into(),
+                seq: r2.clone(),
+            },
+        ],
+        &[],
+        &[],
+    );
+    // Oriented sequence (after RC of primary): 400 bp of chr1[1000..1400] (+) followed by 150 bp of chr2[2000..2150] (+)
+    // Since primary.is_rc == true, the original FASTQ read is the reverse complement of this oriented sequence,
+    // which means the supplementary segment on chr2 is ALSO reverse-complemented relative to the original FASTQ read!
+    let mut oriented = r1[1_000..1_400].to_vec();
+    oriented.extend_from_slice(&r2[2_000..2_150]);
+    let raw_fastq: Vec<u8> = oriented
+        .iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect();
+    let mut primary = make_aln(vec![sp(1_000, 1_400)], vec![]);
+    primary.is_rc = true;
+    let (fusions, _) = detect_fusions_and_circrna(
+        &index,
+        &[raw_fastq],
+        &[Some(primary)],
+        &AlignConfig::default(),
+    );
+    assert_eq!(fusions.len(), 1);
+    assert_eq!(fusions[0].strand_a, SpliceStrand::Reverse);
+    assert_eq!(fusions[0].strand_b, SpliceStrand::Reverse);
+    assert!(fusions[0].sa_tag.contains("chr2,2001,-,400S150M,"));
+}
+
+#[test]
+fn gc_ag_and_ct_gc_intron_motifs_preserve_strand_and_positive_pwm() {
+    let mut ref_seq = vec![b'A'; 400];
+    // Plant forward GC-AG at [100..200) with consensus donor/acceptor context
+    ref_seq[97..106].copy_from_slice(b"CAGGCAAGT");
+    ref_seq[180..203].copy_from_slice(b"TTTTTTTTTTTTTTTTNCAGGAA");
+    let fwd_pwm = score_splice_motif_pwm(&ref_seq, 100, 200, SpliceStrand::Unknown);
+    assert!(
+        fwd_pwm > 5.0,
+        "GC-AG with Unknown strand must score positively: {fwd_pwm}"
+    );
+
+    // Plant reverse CT-GC (revcomp of GC-AG) at [250..350)
+    // Reverse 3'ss at d_pos=250: ref_seq[247..270] = revcomp("TTTTTTTTTTTTTTTTNCAGGAA") = "TTCCTGNAAAAAAAAAAAAAAAA"
+    ref_seq[247..270].copy_from_slice(b"TTCCTGNAAAAAAAAAAAAAAAA");
+    // Reverse 5'ss at a_pos=350: ref_seq[344..353] = revcomp("CAGGCAAGT") = "ACTTGCCTG"
+    ref_seq[344..353].copy_from_slice(b"ACTTGCCTG");
+    let rev_pwm = score_splice_motif_pwm(&ref_seq, 250, 350, SpliceStrand::Unknown);
+    assert!(
+        rev_pwm > 5.0,
+        "CT-GC with Unknown strand must score positively on reverse PWM: {rev_pwm}"
+    );
 }

@@ -1,0 +1,168 @@
+//! Integration and unit tests for `pulsar-eval` (`truth_eval`, `cohort_screen`, `score_junction_set`).
+
+use std::collections::BTreeMap;
+
+use pulsar_core::splicing::{
+    Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
+};
+use pulsar_eval::cohort_screen::{compute_junction_set_comparison, recompute_cohort_beta_binomial};
+use pulsar_eval::truth_eval::{
+    TruthEvalReport, TruthReadClass, cigar_positions_and_spans, evaluate_sam_against_truth,
+    parse_truth_junctions_tsv, parse_truth_reads_tsv, score_junction_set,
+};
+use rustc_hash::FxHashSet;
+
+#[test]
+fn cigar_positions_matches_python_oracle_and_extracts_exons() {
+    let (bases, exons, introns) = cigar_positions_and_spans(10, "2S3M1D2M5N1M1I");
+    assert_eq!(
+        bases,
+        vec![
+            None,
+            None,
+            Some(10),
+            Some(11),
+            Some(12),
+            Some(14),
+            Some(15),
+            Some(21),
+            None
+        ]
+    );
+    assert_eq!(exons, vec![(10, 15), (21, 21)]);
+    assert_eq!(introns, vec![(16, 20)]);
+}
+
+#[test]
+fn truth_eval_scores_base_read_stratified_and_exact_vs_relaxed_junctions() {
+    let truth_reads_tsv = "\
+name\tmate\tchrom\tpos\tcigar\tstrand\tclass
+r_unspliced\t1\tchr22\t100\t50M\t+\tunspliced
+r_canon\t1\tchr22\t200\t25M100N25M\t+\tcanonical
+r_micro\t1\tchr22\t500\t20M100N6M100N20M\t+\tmicro-exon
+r_nagnag\t1\tchr22\t900\t25M100N25M\t-\tnagnag
+r_var\t1\tchr22\t1200\t20M1I29M\t+\tvariant-overlapping
+";
+    let truth_juncs_tsv = "\
+chrom\tdonor_1b\tacceptor_1b\tstrand\tclass
+chr22\t225\t324\t+\tcanonical
+chr22\t520\t619\t+\tmicro-exon
+chr22\t626\t725\t+\tmicro-exon
+chr22\t925\t1024\t-\tnagnag
+";
+    let sam_text = "\
+@HD\tVN:1.6\tSO:coordinate
+r_unspliced/1\t64\tchr22\t100\t60\t50M\t*\t0\t0\t*\t*
+r_canon/1\t64\tchr22\t200\t60\t25M100N25M\t*\t0\t0\t*\t*
+r_micro/1\t64\tchr22\t500\t60\t20M100N6M100N20M\t*\t0\t0\t*\t*
+r_nagnag/1\t80\tchr22\t900\t60\t25M103N22M3S\t*\t0\t0\t*\t*
+r_var/1\t64\tchr22\t1200\t60\t50M\t*\t0\t0\t*\t*
+";
+    let reads = parse_truth_reads_tsv(truth_reads_tsv).unwrap_or_default();
+    let juncs = parse_truth_junctions_tsv(truth_juncs_tsv).unwrap_or_default();
+    let rep = evaluate_sam_against_truth(&reads, Some(&juncs), sam_text);
+
+    assert_eq!(rep.total_reads, 5);
+    assert_eq!(rep.mapped_primary_reads, 5);
+    assert_eq!(rep.read_exact_cigar_correct, 3);
+    assert_eq!(rep.read_exon_boundary_tol5bp_correct, 5);
+    assert_eq!(rep.correct_bases, 191);
+    assert_eq!(rep.truth_aligned_bases, 245);
+    assert_eq!(rep.pred_aligned_bases, 243);
+    assert!(rep.base_precision > 0.78 && rep.base_recall > 0.77 && rep.base_f1 > 0.78);
+
+    assert_eq!(rep.junctions_exact_0bp.n_truth, 4);
+    assert_eq!(rep.junctions_exact_0bp.tp, 3);
+    assert_eq!(rep.junctions_exact_0bp.fp, 1);
+    assert_eq!(rep.junctions_exact_0bp.fn_count, 1);
+
+    assert_eq!(rep.junctions_relaxed_tol10bp.tp, 4);
+    assert!((rep.junctions_relaxed_tol10bp.f1 - 1.0).abs() < 1e-9);
+    assert_stratified_classes(&rep);
+}
+
+fn assert_stratified_classes(rep: &TruthEvalReport) {
+    assert_eq!(
+        rep.by_class[&TruthReadClass::MicroExon].exact_cigar_reads,
+        1
+    );
+    assert_eq!(rep.by_class[&TruthReadClass::NagNag].exact_cigar_reads, 0);
+    assert_eq!(
+        rep.by_class[&TruthReadClass::NagNag].exon_boundary_tol5bp_reads,
+        1
+    );
+    assert_eq!(
+        rep.by_class[&TruthReadClass::VariantOverlapping].exact_cigar_reads,
+        0
+    );
+    assert_eq!(
+        rep.by_class[&TruthReadClass::VariantOverlapping].exon_boundary_tol5bp_reads,
+        1
+    );
+}
+
+#[test]
+fn score_junction_set_enforces_1_to_1_tp_and_fn_invariant() {
+    let mut pred = BTreeMap::new();
+    pred.insert(("chr1".to_owned(), 998, 2_000), 3);
+    pred.insert(("chr1".to_owned(), 1_002, 2_000), 2);
+    let mut truth = FxHashSet::default();
+    truth.insert(("chr1".to_owned(), 1_000, 2_000));
+    truth.insert(("chr1".to_owned(), 5_000, 6_000));
+
+    let m = score_junction_set(&pred, &truth, 1, 10);
+    assert_eq!(m.n_truth, 2);
+    assert_eq!(m.n_pred, 2);
+    assert_eq!(m.tp, 1);
+    assert_eq!(m.fp, 1);
+    assert_eq!(m.fn_count, 1);
+    assert_eq!(m.tp + m.fn_count, m.n_truth);
+    assert_eq!(m.tp + m.fp, m.n_pred);
+}
+
+fn mk_row(key: PackedJunctionKey, split: u32, u_d: u32, u_a: u32) -> Fraser2JaccardRow {
+    let jaccard = (f64::from(split) + 1.0) / (f64::from(split + u_d + u_a) + 2.0);
+    Fraser2JaccardRow {
+        key,
+        split_count: split,
+        h1_alt_count: 0,
+        h2_ref_count: 0,
+        donor_split_sum: split,
+        acceptor_split_sum: split,
+        unsplit_donor: u_d,
+        unsplit_acceptor: u_a,
+        jaccard,
+    }
+}
+
+#[test]
+fn cohort_screen_separates_strands_and_binary_searches_relaxed_junctions() {
+    let Some(k_fwd) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
+        return;
+    };
+    let Some(k_rev) = PackedJunctionKey::new(0, 1_000, 2_500, SpliceStrand::Reverse) else {
+        return;
+    };
+    // Samples 0..5 express Forward junction; Sample 5 only expresses Reverse junction at donor 1000.
+    // Because donor 1000 is on opposite strand, Sample 5 must not borrow Reverse donor coverage into Forward!
+    let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
+        (0..5).map(|_| vec![mk_row(k_fwd, 40, 2, 2)]).collect();
+    cohort_rows.push(vec![mk_row(k_rev, 40, 2, 2)]);
+    let (uniq, outliers) =
+        recompute_cohort_beta_binomial(&cohort_rows, &Fraser2OutlierConfig::default());
+    assert_eq!(uniq, 2);
+    assert!(
+        !outliers
+            .iter()
+            .any(|o| o.sample_idx == 5 && o.row.key == k_fwd)
+    );
+
+    let mut p_set = FxHashSet::default();
+    p_set.insert((0u8, 1_003u32, 1_998u32));
+    let mut o_set = FxHashSet::default();
+    o_set.insert((0u8, 1_000u32, 2_000u32));
+    let cmp = compute_junction_set_comparison(&p_set, &o_set);
+    assert_eq!(cmp.exact_junction_matches, 0);
+    assert_eq!(cmp.relaxed_tol10bp_matches, 1);
+    assert_eq!(cmp.relaxed_tol10bp_recalled, 1);
+}

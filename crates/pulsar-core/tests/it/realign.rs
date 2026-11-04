@@ -1,7 +1,7 @@
 use pulsar_core::index::RefAltCacheBlock;
 use pulsar_core::realign::{
     BucketReadQuery, RealignTier, SplicedLocusTemplate, discover_vcf_cryptic_splice_masks,
-    verify_bucket_cascade, verify_read_banded_edit_oracle,
+    verify_bucket_cascade, verify_read_banded_edit_oracle, verify_single_query,
 };
 use pulsar_core::seq::PackedRead2Bit;
 
@@ -183,4 +183,39 @@ fn n_runs_in_read_or_template_count_as_mismatches_across_tier0_wfa_and_myers() {
     assert_eq!(res_tpl_t0[0].edit_distance, 4);
     let res_tpl_t1 = verify_bucket_cascade(&tpl, &[q_tpl_n], 1, 10);
     assert_eq!(res_tpl_t1[0].edit_distance, 4);
+}
+
+#[test]
+fn tier0_short_last_word_terminal_error_band3_parity_and_matches_at_bounds() {
+    let (tpl, tpl_alt, _) = make_test_template();
+    assert!(!tpl.matches_at(320, 0, 0));
+    assert!(!tpl.matches_at(1024, 0, 0));
+
+    // m = 66 (m % 64 == 2, in 1..=7) with 1 error at index 65 (3' terminal base in word 1, bit 1):
+    // must be recognized as a 3' terminal edge error and escalated out of Tier 0 when max_tier0_subs >= 1.
+    let mut r66 = tpl_alt[10..76].to_vec();
+    r66[65] = if r66[65] == b'A' { b'C' } else { b'A' };
+    let q66 = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&r66, &[b'I'; 66]),
+        stagger_offset: 10,
+    };
+    let s66 = verify_single_query(&tpl, &q66, 2, 3);
+    let c66 = verify_bucket_cascade(&tpl, &[q66], 2, 3)[0];
+    assert_eq!(s66, c66);
+    assert_eq!(s66.tier, RealignTier::Tier1AMicroWfa);
+    assert_eq!(s66.edit_distance, 1);
+
+    // band <= 3 with 4 substitutions (exceeding Micro-WFA k=3): verify_single_query and verify_bucket_cascade must agree.
+    let mut r150 = tpl_alt[8..158].to_vec();
+    for p in [20usize, 45, 70, 95] {
+        r150[p] = if r150[p] == b'A' { b'C' } else { b'A' };
+    }
+    let q150 = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&r150, &[b'I'; 150]),
+        stagger_offset: 8,
+    };
+    let s_narrow = verify_single_query(&tpl, &q150, 1, 2);
+    let c_narrow = verify_bucket_cascade(&tpl, &[q150], 1, 2)[0];
+    assert_eq!(s_narrow, c_narrow);
+    assert_eq!(s_narrow.edit_distance, 4);
 }

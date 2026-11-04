@@ -2,9 +2,8 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_denovo::{
-    DE_NOVO_INTRON_PENALTY, build_acceptor_overhang_pattern, build_donor_overhang_pattern,
-    classify_acceptor_dinuc, classify_donor_dinuc, is_informative_kmer, is_strict_canonical_gt_ag,
-    scan_bitplane_pattern,
+    DE_NOVO_INTRON_PENALTY, build_kmer_pattern, classify_acceptor_dinuc, classify_donor_dinuc,
+    is_informative_kmer, is_strict_canonical_gt_ag, scan_bitplane_pattern,
 };
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_verify::{MateAlignment, count_range_ones};
@@ -29,30 +28,15 @@ pub(crate) struct CoreContext<'a> {
 }
 
 #[derive(Copy, Clone)]
-struct LeftOverhangHit {
-    split_b: usize,
-    read_start: usize,
+struct OverhangHit {
+    r_inner: usize,
+    r_outer: usize,
+    junc: (u32, u32, SpliceStrand),
     span: AlignedSpan,
-    donor: u32,
-    acceptor: u32,
-    strand: SpliceStrand,
+    chain: Option<(CandidateJunction, AlignedSpan)>,
     edits: u8,
-    alts: u8,
-    pen: u8,
-}
-
-#[derive(Copy, Clone)]
-struct RightOverhangHit {
-    split_b: usize,
-    read_end: usize,
-    donor: u32,
-    acceptor: u32,
-    strand: SpliceStrand,
-    span1: AlignedSpan,
-    second: Option<(CandidateJunction, AlignedSpan)>,
-    edits: u8,
-    alts: u8,
-    pen: u8,
+    alt_matches: u8,
+    penalty: u8,
 }
 
 pub(crate) fn build_core_or_spliced_candidate(
@@ -65,55 +49,45 @@ pub(crate) fn build_core_or_spliced_candidate(
     }
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let has_acc = !ctx.chr.annotated_acceptors.is_empty();
-    let left_hit = if (core_l >= min_a || has_acc) && (core_r - core_l) >= 16 {
-        rescue_left_overhang(ctx, core_l, core_r)
-    } else {
-        None
-    };
-    let r_start = if let Some(lh) = left_hit {
-        core_l = lh.split_b;
-        lh.read_start
-    } else {
-        core_l
-    };
-
-    let has_don = !ctx.chr.annotated_donors.is_empty();
-    let right_hit = if (m.saturating_sub(core_r) >= min_a || has_don) && core_r >= core_l + min_a {
-        rescue_right_overhang(ctx, core_l, core_r)
-    } else {
-        None
-    };
-    let r_end = if let Some(rh) = right_hit {
-        core_r = rh.split_b;
-        rh.read_end
-    } else {
-        core_r
-    };
-
+    let left_hit = ((core_l >= min_a || !ctx.chr.annotated_acceptors.is_empty())
+        && (core_r - core_l) >= 16)
+        .then(|| rescue_left_overhang(ctx, core_l, core_r))
+        .flatten();
+    if let Some(lh) = left_hit {
+        core_l = lh.r_inner;
+    }
+    let right_hit = ((m.saturating_sub(core_r) >= min_a || !ctx.chr.annotated_donors.is_empty())
+        && core_r >= core_l + min_a)
+        .then(|| rescue_right_overhang(ctx, core_l, core_r))
+        .flatten();
+    if let Some(rh) = right_hit {
+        core_r = rh.r_inner;
+    }
+    let r_start = left_hit.map_or(core_l, |lh| lh.r_outer);
+    let r_end = right_hit.map_or(core_r, |rh| rh.r_outer);
     assemble_rescued_mate(ctx, (r_start, core_l, core_r, r_end), left_hit, right_hit)
 }
 
 fn assemble_rescued_mate(
     ctx: &CoreContext<'_>,
     bounds: (usize, usize, usize, usize),
-    left_hit: Option<LeftOverhangHit>,
-    right_hit: Option<RightOverhangHit>,
+    left_hit: Option<OverhangHit>,
+    right_hit: Option<OverhangHit>,
 ) -> Option<MateAlignment> {
     let (r_start, core_l, core_r, r_end) = bounds;
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     if core_r < core_l + min_a || r_end < r_start + 28 {
         return None;
     }
-    let g_start_mid = ctx.diag + i64::try_from(core_l).ok()?;
-    let g_stop_mid = ctx.diag + i64::try_from(core_r).ok()?;
-    if g_start_mid < 0 || g_stop_mid > i64::try_from(ctx.chr.ref_seq.len()).unwrap_or(0) {
-        return None;
-    }
-    let (Ok(mid_start), Ok(mid_stop)) = (u32::try_from(g_start_mid), u32::try_from(g_stop_mid))
-    else {
+    let (Ok(mid_start), Ok(mid_stop)) = (
+        u32::try_from(ctx.diag + i64::try_from(core_l).ok()?),
+        u32::try_from(ctx.diag + i64::try_from(core_r).ok()?),
+    ) else {
         return None;
     };
+    if mid_stop as usize > ctx.chr.ref_seq.len() {
+        return None;
+    }
     let mid_len = u16::try_from(core_r - core_l).unwrap_or(0);
     let mid_ed = u8::try_from(count_range_ones(&ctx.err_words, core_l, core_r)).unwrap_or(u8::MAX);
     let mid_alt = u8::try_from(count_range_ones(&ctx.alt_words, core_l, core_r)).unwrap_or(0);
@@ -138,13 +112,8 @@ fn assemble_rescued_mate(
         junc_cnt: j_cnt,
         junctions: juncs,
     };
-    finalize_rescued_mate(
-        ctx.chr,
-        ctx.read,
-        ctx.cfg.max_edits_for_len(ctx.read.len),
-        pen,
-        mate,
-    )
+    let max_ed = ctx.cfg.max_edits_for_len(ctx.read.len);
+    finalize_rescued_mate(ctx.chr, ctx.read, max_ed, pen, mate)
 }
 
 type RescuedSpansLayout = (
@@ -158,8 +127,8 @@ type RescuedSpansLayout = (
 fn pack_rescued_spans(
     mid: (u32, u32, u16),
     mid_scores: (u8, u8),
-    left_hit: Option<LeftOverhangHit>,
-    right_hit: Option<RightOverhangHit>,
+    left_hit: Option<OverhangHit>,
+    right_hit: Option<OverhangHit>,
 ) -> RescuedSpansLayout {
     let mut spans = MateAlignment::empty_spans();
     let mut juncs = MateAlignment::empty_juncs();
@@ -167,33 +136,35 @@ fn pack_rescued_spans(
     let (mut core_edits, mut alt_matches, mut pen) = (mid_scores.0, mid_scores.1, 0u8);
 
     if let Some(lh) = left_hit {
+        if let Some((j0, sp0)) = lh.chain {
+            (spans[s_cnt], juncs[j_cnt]) = (sp0, j0);
+            (s_cnt, j_cnt) = (s_cnt + 1, j_cnt + 1);
+        }
         spans[s_cnt] = lh.span;
         s_cnt += 1;
-        let l_mb = lh.span.matched_bases;
-        juncs[j_cnt] = CandidateJunction::new(lh.donor, lh.acceptor, l_mb, mid.2, lh.strand);
+        let (d, a, st) = lh.junc;
+        juncs[j_cnt] = CandidateJunction::new(d, a, lh.span.matched_bases, mid.2, st);
         j_cnt += 1;
         core_edits = core_edits.saturating_add(lh.edits);
-        alt_matches = alt_matches.saturating_add(lh.alts);
-        pen = pen.saturating_add(lh.pen);
+        alt_matches = alt_matches.saturating_add(lh.alt_matches);
+        pen = pen.saturating_add(lh.penalty);
     }
     spans[s_cnt] = AlignedSpan::new(mid.0, mid.1, mid.2);
     s_cnt += 1;
 
     if let Some(rh) = right_hit {
-        let r_mb = rh.span1.matched_bases;
-        juncs[j_cnt] = CandidateJunction::new(rh.donor, rh.acceptor, mid.2, r_mb, rh.strand);
+        let (d, a, st) = rh.junc;
+        juncs[j_cnt] = CandidateJunction::new(d, a, mid.2, rh.span.matched_bases, st);
         j_cnt += 1;
-        spans[s_cnt] = rh.span1;
+        spans[s_cnt] = rh.span;
         s_cnt += 1;
-        if let Some((j2, sp2)) = rh.second {
-            juncs[j_cnt] = j2;
-            j_cnt += 1;
-            spans[s_cnt] = sp2;
-            s_cnt += 1;
+        if let Some((j2, sp2)) = rh.chain {
+            (juncs[j_cnt], spans[s_cnt]) = (j2, sp2);
+            (j_cnt, s_cnt) = (j_cnt + 1, s_cnt + 1);
         }
         core_edits = core_edits.saturating_add(rh.edits);
-        alt_matches = alt_matches.saturating_add(rh.alts);
-        pen = pen.saturating_add(rh.pen);
+        alt_matches = alt_matches.saturating_add(rh.alt_matches);
+        pen = pen.saturating_add(rh.penalty);
     }
     (
         spans,
@@ -209,18 +180,32 @@ fn overhang_qual(len: usize, edits: u8) -> i32 {
     i32::try_from(len).unwrap_or(0) - 4 * i32::from(edits)
 }
 
+#[inline]
+fn skip_denovo_overhang(
+    ctx: &CoreContext<'_>,
+    core: (usize, usize),
+    rem: usize,
+    best_ed: Option<u8>,
+) -> bool {
+    let core_len = core.1 - core.0;
+    best_ed.is_some_and(|e| e <= 1)
+        || rem < 5
+        || core_len * 2 < usize::from(ctx.read.len)
+        || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + ((core_len * 3) >> 7)
+}
+
 fn rescue_right_overhang(
     ctx: &CoreContext<'_>,
     core_l: usize,
     core_r: usize,
-) -> Option<RightOverhangHit> {
+) -> Option<OverhangHit> {
     let g_r = u32::try_from(ctx.diag + i64::try_from(core_r).ok()?).ok()?;
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_min = i64::try_from(core_l + min_a).unwrap_or(0);
     let b_max = i64::try_from(m.saturating_sub(min_a)).unwrap_or(0);
 
-    let mut best: Option<(i32, RightOverhangHit)> = None;
+    let mut best: Option<(i32, OverhangHit)> = None;
     let idx0 = ctx
         .chr
         .annotated_donors
@@ -229,32 +214,27 @@ fn rescue_right_overhang(
         if d > g_r.saturating_add(4) {
             break;
         }
-        if a <= d || a - d > ctx.cfg.max_intron_len {
-            continue;
-        }
         let b_i = i64::from(d) - ctx.diag;
-        if b_i < b_min || b_i > b_max {
+        if a <= d || a - d > ctx.cfg.max_intron_len || b_i < b_min || b_i > b_max {
             continue;
         }
-        let Ok(b) = usize::try_from(b_i) else {
-            continue;
-        };
-        if let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), min_a, true) {
-            let qual = overhang_qual(hit.read_end - b, hit.edits);
+        if let Ok(b) = usize::try_from(b_i)
+            && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), min_a, true)
+        {
+            let qual = overhang_qual(hit.r_outer - b, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
                 best = Some((qual, hit));
             }
         }
     }
-    let core_len = core_r - core_l;
-    if best.is_some_and(|(_, h)| h.edits <= 1)
-        || m.saturating_sub(core_r) < 5
-        || core_len * 2 < m
-        || count_range_ones(&ctx.err_words, core_l, core_r) > 2 + ((core_len * 3) >> 7)
-    {
-        return best.map(|(_, h)| h);
+    if !skip_denovo_overhang(
+        ctx,
+        (core_l, core_r),
+        m.saturating_sub(core_r),
+        best.map(|(_, h)| h.edits),
+    ) {
+        try_denovo_right_overhang(ctx, core_l, core_r, &mut best);
     }
-    try_denovo_right_overhang(ctx, core_l, core_r, &mut best);
     best.map(|(_, h)| h)
 }
 
@@ -264,80 +244,74 @@ fn eval_right_splice(
     junc: (u32, u32, SpliceStrand),
     min_req: usize,
     allow_chain: bool,
-) -> Option<RightOverhangHit> {
-    let (d, a, strand) = junc;
+) -> Option<OverhangHit> {
+    let (_, a, _) = junc;
     let m = usize::from(ctx.read.len);
-    let (r_end1, ed1, alt1) = extend_exon_right(ctx.chr, ctx.read, b, a as usize);
-    let len1 = r_end1.saturating_sub(b);
-    if len1 < min_req || ed1 > 2 {
+    let (mut r_outer, mut edits, mut alt_matches) =
+        extend_exon_right(ctx.chr, ctx.read, b, a as usize);
+    let len1 = r_outer.saturating_sub(b);
+    if len1 < min_req || edits > 2 {
         return None;
     }
-    let len1_u16 = u16::try_from(len1).unwrap_or(0);
-    let span1 = AlignedSpan::new(a, a + u32::from(len1_u16), len1_u16);
-
+    let (mut m_len1, mut chain) = (u16::try_from(len1).unwrap_or(0), None);
     if allow_chain
-        && m.saturating_sub(r_end1) >= min_req
-        && let Some((j2, sp2, r_end2, ed2, alt2)) =
-            try_chain_second_gtf_donor(ctx, r_end1, a + u32::from(len1_u16), len1_u16, min_req)
+        && let Some((j2, sp2, ml1, r_end2, ed2, alt2)) =
+            try_chain_second_gtf_donor(ctx, r_outer, (a, m_len1), min_req)
     {
-        return Some(RightOverhangHit {
-            split_b: b,
-            read_end: r_end2,
-            donor: d,
-            acceptor: a,
-            strand,
-            span1,
-            second: Some((j2, sp2)),
-            edits: ed1.saturating_add(ed2),
-            alts: alt1.saturating_add(alt2),
-            pen: 0,
-        });
-    }
-
-    let trail_hq = count_range_ones(&ctx.read.hq_mask, r_end1, m);
-    if trail_hq > 6 && !(len1 >= 18 && ed1 <= 1) {
+        (m_len1, r_outer, chain) = (ml1, r_end2, Some((j2, sp2)));
+        (edits, alt_matches) = (edits.saturating_add(ed2), alt_matches.saturating_add(alt2));
+    } else if count_range_ones(&ctx.read.hq_mask, r_outer, m) > 6 && !(len1 >= 18 && edits <= 1) {
         return None;
     }
-    Some(RightOverhangHit {
-        split_b: b,
-        read_end: r_end1,
-        donor: d,
-        acceptor: a,
-        strand,
-        span1,
-        second: None,
-        edits: ed1,
-        alts: alt1,
-        pen: 0,
+    let span = AlignedSpan::new(a, a + u32::from(m_len1), m_len1);
+    Some(OverhangHit {
+        r_inner: b,
+        r_outer,
+        junc,
+        span,
+        chain,
+        edits,
+        alt_matches,
+        penalty: 0,
     })
 }
 
 fn try_chain_second_gtf_donor(
     ctx: &CoreContext<'_>,
-    r_pos: usize,
-    g_end1: u32,
-    prev_len: u16,
+    r_end1: usize,
+    mid_exon: (u32, u16),
     min_req: usize,
-) -> Option<(CandidateJunction, AlignedSpan, usize, u8, u8)> {
-    let m = usize::from(ctx.read.len);
+) -> Option<(CandidateJunction, AlignedSpan, u16, usize, u8, u8)> {
+    let (g_start1, prev_len) = mid_exon;
+    let (g_end1, m) = (g_start1 + u32::from(prev_len), usize::from(ctx.read.len));
+    let min_d2 = g_start1.saturating_add(8);
+    if min_d2 > g_end1 {
+        return None;
+    }
     let idx = ctx
         .chr
         .annotated_donors
-        .partition_point(|&(d, _, _)| d < g_end1.saturating_sub(4));
+        .partition_point(|&(d, _, _)| d < min_d2);
     for &(d2, a2, st2) in &ctx.chr.annotated_donors[idx..] {
-        if d2 > g_end1.saturating_add(2) {
+        if d2 > g_end1 {
             break;
         }
-        if d2 == g_end1 && a2 > d2 && a2 - d2 <= ctx.cfg.max_intron_len {
-            let (r_end2, ed2, alt2) = extend_exon_right(ctx.chr, ctx.read, r_pos, a2 as usize);
-            let len2 = r_end2.saturating_sub(r_pos);
-            let trail_hq = count_range_ones(&ctx.read.hq_mask, r_end2, m);
-            if len2 >= min_req && ed2 <= 1 && trail_hq <= 6 {
-                let len2_u16 = u16::try_from(len2).unwrap_or(0);
-                let j2 = CandidateJunction::new(d2, a2, prev_len, len2_u16, st2);
-                let sp2 = AlignedSpan::new(a2, a2 + u32::from(len2_u16), len2_u16);
-                return Some((j2, sp2, r_end2, ed2, alt2));
-            }
+        if a2 <= d2 || a2 - d2 > ctx.cfg.max_intron_len {
+            continue;
+        }
+        let trim = (g_end1 - d2) as usize;
+        let m_len1 = u16::try_from(d2 - g_start1).unwrap_or(0);
+        let r_pos2 = r_end1.saturating_sub(trim);
+        if usize::from(m_len1) < min_req || m.saturating_sub(r_pos2) < min_req {
+            continue;
+        }
+        let (r_end2, ed2, alt2) = extend_exon_right(ctx.chr, ctx.read, r_pos2, a2 as usize);
+        let len2 = r_end2.saturating_sub(r_pos2);
+        if len2 >= min_req && ed2 <= 1 && count_range_ones(&ctx.read.hq_mask, r_end2, m) <= 6 {
+            let len2_u16 = u16::try_from(len2).unwrap_or(0);
+            let j2 = CandidateJunction::new(d2, a2, m_len1, len2_u16, st2);
+            let sp2 = AlignedSpan::new(a2, a2 + u32::from(len2_u16), len2_u16);
+            return Some((j2, sp2, m_len1, r_end2, ed2, alt2));
         }
     }
     None
@@ -347,7 +321,7 @@ fn try_denovo_right_overhang(
     ctx: &CoreContext<'_>,
     core_l: usize,
     core_r: usize,
-    best: &mut Option<(i32, RightOverhangHit)>,
+    best: &mut Option<(i32, OverhangHit)>,
 ) {
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
@@ -367,13 +341,43 @@ fn try_denovo_right_overhang(
         let Some(strand) = classify_donor_dinuc(ctx.chr, du) else {
             continue;
         };
-        let pat = build_acceptor_overhang_pattern(ctx.read, b, k, strand);
+        let pat = build_kmer_pattern(ctx.read, b, k);
         let scan_bp = if m - b < 12 { 2_500 } else { DENOVO_SCAN_BP };
         let s_hi = (du + scan_bp).min(ctx.chr.ref_seq.len());
-        let mut hits = [0usize; 4];
-        let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (du + 40, s_hi), &pat, &mut hits);
-        for &h in &hits[..n_hits] {
-            eval_denovo_right_hit(ctx, (b, du, h + 2), strand, best);
+        let mut hits = [0usize; 16];
+        let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42, s_hi), &pat, &mut hits);
+        for &au in &hits[..n_hits] {
+            if classify_acceptor_dinuc(ctx.chr, au) == Some(strand) {
+                eval_denovo_right_hit(ctx, (b, du, au), strand, best);
+            }
+        }
+    }
+}
+
+fn commit_denovo_hit(
+    ctx: &CoreContext<'_>,
+    junc: (usize, usize, SpliceStrand),
+    metrics: (usize, usize, usize),
+    mut hit: OverhangHit,
+    best: &mut Option<(i32, OverhangHit)>,
+) {
+    let (du, au, strand) = junc;
+    let (len, tail_hq, max_tail_hq) = metrics;
+    let ed = hit.edits;
+    let ok = if len < 12 {
+        ed == 0 && au.saturating_sub(du) <= 2_500 && tail_hq <= max_tail_hq
+    } else {
+        ed <= 1
+    };
+    if ok {
+        let qual = overhang_qual(len, ed);
+        if best.is_none_or(|(bq, _)| qual > bq) {
+            hit.penalty = if ed == 0 && is_strict_canonical_gt_ag(ctx.chr, du, au, strand) {
+                2
+            } else {
+                DE_NOVO_INTRON_PENALTY
+            };
+            *best = Some((qual, hit));
         }
     }
 }
@@ -382,37 +386,15 @@ fn eval_denovo_right_hit(
     ctx: &CoreContext<'_>,
     coords: (usize, usize, usize),
     strand: SpliceStrand,
-    best: &mut Option<(i32, RightOverhangHit)>,
+    best: &mut Option<(i32, OverhangHit)>,
 ) {
     let (b, du, au) = coords;
-    let (Ok(d_u32), Ok(a_u32)) = (u32::try_from(du), u32::try_from(au)) else {
-        return;
-    };
-    let Some(mut hit) = eval_right_splice(ctx, b, (d_u32, a_u32, strand), 8, false) else {
-        return;
-    };
-    let len = hit.read_end - b;
-    let m = usize::from(ctx.read.len);
-    let tail_hq = count_range_ones(&ctx.read.hq_mask, hit.read_end, m);
-    let ok = if len < 12 {
-        hit.edits == 0
-            && a_u32 - d_u32 <= 2_500
-            && tail_hq <= 2
-            && is_strict_canonical_gt_ag(ctx.chr, du, au, strand)
-    } else {
-        hit.edits <= 1
-    };
-    if ok {
-        let qual = overhang_qual(len, hit.edits);
-        let pen = if hit.edits == 0 && is_strict_canonical_gt_ag(ctx.chr, du, au, strand) {
-            2
-        } else {
-            DE_NOVO_INTRON_PENALTY
-        };
-        hit.pen = pen;
-        if best.is_none_or(|(bq, _)| qual > bq) {
-            *best = Some((qual, hit));
-        }
+    if let (Ok(d), Ok(a)) = (u32::try_from(du), u32::try_from(au))
+        && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), 8, false)
+    {
+        let tail_hq = count_range_ones(&ctx.read.hq_mask, hit.r_outer, usize::from(ctx.read.len));
+        let m = (hit.r_outer - b, tail_hq, 2);
+        commit_denovo_hit(ctx, (du, au, strand), m, hit, best);
     }
 }
 
@@ -420,14 +402,14 @@ fn rescue_left_overhang(
     ctx: &CoreContext<'_>,
     core_l: usize,
     core_r: usize,
-) -> Option<LeftOverhangHit> {
+) -> Option<OverhangHit> {
     let g_l = (ctx.diag + i64::try_from(core_l).ok()?).max(0);
     let g_l_u32 = u32::try_from(g_l).unwrap_or(u32::MAX);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_min = i64::try_from(min_a).unwrap_or(5);
     let b_max = i64::try_from(core_r.saturating_sub(min_a)).unwrap_or(0);
 
-    let mut best: Option<(i32, LeftOverhangHit)> = None;
+    let mut best: Option<(i32, OverhangHit)> = None;
     let idx0 = ctx
         .chr
         .annotated_acceptors
@@ -436,32 +418,22 @@ fn rescue_left_overhang(
         if a > g_l_u32.saturating_add(12) {
             break;
         }
-        if a <= d || a - d > ctx.cfg.max_intron_len {
-            continue;
-        }
         let b_i = i64::from(a) - ctx.diag;
-        if b_i < b_min || b_i > b_max {
+        if a <= d || a - d > ctx.cfg.max_intron_len || b_i < b_min || b_i > b_max {
             continue;
         }
-        let Ok(b) = usize::try_from(b_i) else {
-            continue;
-        };
-        if let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), min_a) {
-            let qual = overhang_qual(b - hit.read_start, hit.edits);
+        if let Ok(b) = usize::try_from(b_i)
+            && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), min_a, true)
+        {
+            let qual = overhang_qual(b - hit.r_outer, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
                 best = Some((qual, hit));
             }
         }
     }
-    let (m, core_len) = (usize::from(ctx.read.len), core_r - core_l);
-    if best.is_some_and(|(_, h)| h.edits <= 1)
-        || core_l < 5
-        || core_len * 2 < m
-        || count_range_ones(&ctx.err_words, core_l, core_r) > 2 + ((core_len * 3) >> 7)
-    {
-        return best.map(|(_, h)| h);
+    if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h.edits)) {
+        try_denovo_left_overhang(ctx, core_l, core_r, &mut best);
     }
-    try_denovo_left_overhang(ctx, core_l, core_r, &mut best);
     best.map(|(_, h)| h)
 }
 
@@ -470,36 +442,85 @@ fn eval_left_splice(
     b: usize,
     junc: (u32, u32, SpliceStrand),
     min_req: usize,
-) -> Option<LeftOverhangHit> {
-    let (d, a, strand) = junc;
-    let (r_start, ed, alt) = extend_exon_left(ctx.chr, ctx.read, b, d as usize);
-    let len = b.saturating_sub(r_start);
-    if len < min_req || ed > 2 {
+    allow_chain: bool,
+) -> Option<OverhangHit> {
+    let (d, _, _) = junc;
+    let (mut r_outer, mut edits, mut alt_matches) =
+        extend_exon_left(ctx.chr, ctx.read, b, d as usize);
+    let len = b.saturating_sub(r_outer);
+    if len < min_req || edits > 2 {
         return None;
     }
-    let lead_hq = left_lead_hq(ctx.read, r_start);
-    if lead_hq > 6 && !(len >= 18 && ed <= 1) {
+    let (mut m_len1, mut chain) = (u16::try_from(len).unwrap_or(0), None);
+    let g_start1 = d.saturating_sub(u32::from(m_len1));
+    if allow_chain
+        && let Some((j0, sp0, ml1, r_start0, ed0, alt0)) =
+            try_chain_second_gtf_acceptor(ctx, r_outer, (g_start1, m_len1), min_req)
+    {
+        (m_len1, r_outer, chain) = (ml1, r_start0, Some((j0, sp0)));
+        (edits, alt_matches) = (edits.saturating_add(ed0), alt_matches.saturating_add(alt0));
+    } else if left_lead_hq(ctx.read, r_outer) > 6 && !(len >= 18 && edits <= 1) {
         return None;
     }
-    let len_u16 = u16::try_from(len).unwrap_or(0);
-    Some(LeftOverhangHit {
-        split_b: b,
-        read_start: r_start,
-        span: AlignedSpan::new(d - u32::from(len_u16), d, len_u16),
-        donor: d,
-        acceptor: a,
-        strand,
-        edits: ed,
-        alts: alt,
-        pen: 0,
+    let span = AlignedSpan::new(d.saturating_sub(u32::from(m_len1)), d, m_len1);
+    Some(OverhangHit {
+        r_inner: b,
+        r_outer,
+        junc,
+        span,
+        chain,
+        edits,
+        alt_matches,
+        penalty: 0,
     })
+}
+
+fn try_chain_second_gtf_acceptor(
+    ctx: &CoreContext<'_>,
+    r_start1: usize,
+    mid_exon: (u32, u16),
+    min_req: usize,
+) -> Option<(CandidateJunction, AlignedSpan, u16, usize, u8, u8)> {
+    let (g_start1, prev_len) = mid_exon;
+    let g_end1 = g_start1 + u32::from(prev_len);
+    let max_a0 = g_end1.saturating_sub(8);
+    if g_start1 > max_a0 {
+        return None;
+    }
+    let idx = ctx
+        .chr
+        .annotated_acceptors
+        .partition_point(|&(a, _, _)| a < g_start1);
+    for &(a0, d0, st0) in &ctx.chr.annotated_acceptors[idx..] {
+        if a0 > max_a0 {
+            break;
+        }
+        if a0 <= d0 || a0 - d0 > ctx.cfg.max_intron_len {
+            continue;
+        }
+        let trim = (a0 - g_start1) as usize;
+        let m_len1 = u16::try_from(g_end1 - a0).unwrap_or(0);
+        let r_pos2 = r_start1 + trim;
+        if usize::from(m_len1) < min_req || r_pos2 < min_req {
+            continue;
+        }
+        let (r_start0, ed0, alt0) = extend_exon_left(ctx.chr, ctx.read, r_pos2, d0 as usize);
+        let len0 = r_pos2.saturating_sub(r_start0);
+        if len0 >= min_req && ed0 <= 1 && left_lead_hq(ctx.read, r_start0) <= 6 {
+            let len0_u16 = u16::try_from(len0).unwrap_or(0);
+            let sp0 = AlignedSpan::new(d0 - u32::from(len0_u16), d0, len0_u16);
+            let j0 = CandidateJunction::new(d0, a0, len0_u16, m_len1, st0);
+            return Some((j0, sp0, m_len1, r_start0, ed0, alt0));
+        }
+    }
+    None
 }
 
 fn try_denovo_left_overhang(
     ctx: &CoreContext<'_>,
     core_l: usize,
     core_r: usize,
-    best: &mut Option<(i32, LeftOverhangHit)>,
+    best: &mut Option<(i32, OverhangHit)>,
 ) {
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_lo = core_l.max(8);
@@ -520,14 +541,17 @@ fn try_denovo_left_overhang(
         let Some(strand) = classify_acceptor_dinuc(ctx.chr, au) else {
             continue;
         };
-        let pat = build_donor_overhang_pattern(ctx.read, b - k, k, strand);
+        let pat = build_kmer_pattern(ctx.read, b - k, k);
         let scan_bp = if k == 8 { 2_500 } else { DENOVO_SCAN_BP };
         let s_lo = au.saturating_sub(scan_bp);
-        let s_hi = au.saturating_sub(38).min(ctx.chr.ref_seq.len());
-        let mut hits = [0usize; 4];
+        let s_hi = au.saturating_sub(40).min(ctx.chr.ref_seq.len());
+        let mut hits = [0usize; 16];
         let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
         for &h in &hits[..n_hits] {
-            eval_denovo_left_hit(ctx, (b, h + k, au), strand, best);
+            let du = h + k;
+            if classify_donor_dinuc(ctx.chr, du) == Some(strand) {
+                eval_denovo_left_hit(ctx, (b, du, au), strand, best);
+            }
         }
     }
 }
@@ -536,35 +560,14 @@ fn eval_denovo_left_hit(
     ctx: &CoreContext<'_>,
     coords: (usize, usize, usize),
     strand: SpliceStrand,
-    best: &mut Option<(i32, LeftOverhangHit)>,
+    best: &mut Option<(i32, OverhangHit)>,
 ) {
     let (b, du, au) = coords;
-    let (Ok(d_u32), Ok(a_u32)) = (u32::try_from(du), u32::try_from(au)) else {
-        return;
-    };
-    let Some(mut hit) = eval_left_splice(ctx, b, (d_u32, a_u32, strand), 8) else {
-        return;
-    };
-    let len = b - hit.read_start;
-    let ok = if len < 12 {
-        hit.edits == 0
-            && a_u32 - d_u32 <= 2_500
-            && left_lead_hq(ctx.read, hit.read_start) == 0
-            && is_strict_canonical_gt_ag(ctx.chr, du, au, strand)
-    } else {
-        hit.edits <= 1
-    };
-    if ok {
-        let qual = overhang_qual(len, hit.edits);
-        let pen = if hit.edits == 0 && is_strict_canonical_gt_ag(ctx.chr, du, au, strand) {
-            2
-        } else {
-            DE_NOVO_INTRON_PENALTY
-        };
-        hit.pen = pen;
-        if best.is_none_or(|(bq, _)| qual > bq) {
-            *best = Some((qual, hit));
-        }
+    if let (Ok(d), Ok(a)) = (u32::try_from(du), u32::try_from(au))
+        && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), 8, false)
+    {
+        let m = (b - hit.r_outer, left_lead_hq(ctx.read, hit.r_outer), 0);
+        commit_denovo_hit(ctx, (du, au, strand), m, hit, best);
     }
 }
 

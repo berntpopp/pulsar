@@ -52,6 +52,17 @@ impl SpliceStrand {
     }
 }
 
+/// Classify a 4-base intron motif `(d0, d1, a0, a1)` into its [`SpliceStrand`] and canonical U2 status.
+#[inline]
+#[must_use]
+pub(crate) const fn classify_intron_motif(d0: u8, d1: u8, a0: u8, a1: u8) -> (SpliceStrand, bool) {
+    match (d0 | 0x20, d1 | 0x20, a0 | 0x20, a1 | 0x20) {
+        (b'g', b't' | b'c', b'a', b'g') => (SpliceStrand::Forward, true),
+        (b'c', b't', b'a' | b'g', b'c') => (SpliceStrand::Reverse, true),
+        _ => (SpliceStrand::Unknown, false),
+    }
+}
+
 /// Haplotype assignment tag from dual-bitplane VCF realignment (`ASE` tracking).
 #[repr(u8)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,37 +289,21 @@ impl SpliceTensorShard {
         }
 
         // 2. Erode each exonic block `[s, e)` to `[s + m, e - m + 1)`, union across R1/R2, update 1D delta.
+        let erode = |sp: &AlignedSpan| -> Option<(u32, u32)> {
+            (sp.end > sp.start && (sp.end - sp.start) >= 2 * m_u32 && sp.matched_bases >= 2 * m_u16)
+                .then(|| (sp.start + m_u32, sp.end + 1 - m_u32))
+                .filter(|&(lo, hi)| lo < hi)
+        };
         if spans.len() <= 16 {
             let mut eroded = [(0u32, 0u32); 16];
             let mut n_eroded = 0usize;
-            for sp in spans {
-                if sp.end > sp.start
-                    && (sp.end - sp.start) >= 2 * m_u32
-                    && sp.matched_bases >= 2 * m_u16
-                {
-                    let lo = sp.start + m_u32;
-                    let hi = sp.end + 1 - m_u32;
-                    if lo < hi {
-                        eroded[n_eroded] = (lo, hi);
-                        n_eroded += 1;
-                    }
-                }
+            for iv in spans.iter().filter_map(erode) {
+                eroded[n_eroded] = iv;
+                n_eroded += 1;
             }
             self.apply_merged_eroded_intervals(chrom_id, &mut eroded[..n_eroded]);
         } else {
-            let mut eroded: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
-            for sp in spans {
-                if sp.end > sp.start
-                    && (sp.end - sp.start) >= 2 * m_u32
-                    && sp.matched_bases >= 2 * m_u16
-                {
-                    let lo = sp.start + m_u32;
-                    let hi = sp.end + 1 - m_u32;
-                    if lo < hi {
-                        eroded.push((lo, hi));
-                    }
-                }
-            }
+            let mut eroded: Vec<(u32, u32)> = spans.iter().filter_map(erode).collect();
             self.apply_merged_eroded_intervals(chrom_id, &mut eroded);
         }
     }
@@ -364,35 +359,22 @@ impl SpliceTensorShard {
 
     #[inline]
     fn record_eroded_span(&mut self, chrom_id: u8, lo: u32, hi: u32) {
-        let t_lo = lo >> TILE_SHIFT;
-        let t_hi = hi >> TILE_SHIFT;
-        if t_lo == t_hi {
-            let tile = self
-                .delta_tiles
-                .entry((chrom_id, t_lo))
+        self.add_delta(chrom_id, lo, 1);
+        for t_mid in ((lo >> TILE_SHIFT) + 1)..(hi >> TILE_SHIFT) {
+            self.delta_tiles
+                .entry((chrom_id, t_mid))
                 .or_insert_with(|| vec![0i32; TILE_LEN]);
-            tile[(lo & TILE_MASK) as usize] += 1;
-            tile[(hi & TILE_MASK) as usize] -= 1;
-        } else {
-            self.add_delta(chrom_id, lo, 1);
-            for t_mid in (t_lo + 1)..t_hi {
-                self.delta_tiles
-                    .entry((chrom_id, t_mid))
-                    .or_insert_with(|| vec![0i32; TILE_LEN]);
-            }
-            self.add_delta(chrom_id, hi, -1);
         }
+        self.add_delta(chrom_id, hi, -1);
     }
 
     #[inline]
     fn add_delta(&mut self, chrom_id: u8, pos: u32, val: i32) {
-        let tile_id = pos >> TILE_SHIFT;
-        let offset = (pos & TILE_MASK) as usize;
         let tile = self
             .delta_tiles
-            .entry((chrom_id, tile_id))
+            .entry((chrom_id, pos >> TILE_SHIFT))
             .or_insert_with(|| vec![0i32; TILE_LEN]);
-        tile[offset] += val;
+        tile[(pos & TILE_MASK) as usize] += val;
     }
 }
 
@@ -408,11 +390,9 @@ impl ReducedSpliceTensor {
     #[inline]
     #[must_use]
     pub fn unsplit_at(&self, chrom_id: u8, boundary_pos: u32) -> u32 {
-        let tile_id = boundary_pos >> TILE_SHIFT;
-        let offset = (boundary_pos & TILE_MASK) as usize;
         self.cov_tiles
-            .get(&(chrom_id, tile_id))
-            .map_or(0, |t| t[offset])
+            .get(&(chrom_id, boundary_pos >> TILE_SHIFT))
+            .map_or(0, |t| t[(boundary_pos & TILE_MASK) as usize])
     }
 }
 
@@ -443,15 +423,10 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
             }
         }
     }
-
     let mut tile_keys: Vec<(u8, u32)> = merged_deltas.keys().copied().collect();
     tile_keys.sort_unstable();
-
-    let mut cov_tiles: FxHashMap<(u8, u32), Vec<u32>> =
-        FxHashMap::with_capacity_and_hasher(tile_keys.len(), FxBuildHasher);
-    let mut cur_chrom = u8::MAX;
-    let mut running: i64 = 0;
-
+    let mut cov_tiles = FxHashMap::with_capacity_and_hasher(tile_keys.len(), FxBuildHasher);
+    let (mut cur_chrom, mut running) = (u8::MAX, 0i64);
     for tk in tile_keys {
         if tk.0 != cur_chrom {
             cur_chrom = tk.0;
@@ -473,7 +448,6 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
             cov_tiles.insert(tk, c_tile);
         }
     }
-
     ReducedSpliceTensor {
         junctions,
         cov_tiles,
@@ -515,19 +489,11 @@ fn eval_sample_jaccard_at(
     k: PackedJunctionKey,
     pseudocount: f64,
 ) -> (Fraser2JaccardRow, u32) {
+    let (cid, d, a) = (k.chrom_id(), k.donor_pos(), k.acceptor_pos());
     let acc = tensor.junctions.get(&k).copied().unwrap_or_default();
-    let d_sum = sums
-        .0
-        .get(&(k.chrom_id(), k.donor_pos()))
-        .copied()
-        .unwrap_or(acc.split);
-    let a_sum = sums
-        .1
-        .get(&(k.chrom_id(), k.acceptor_pos()))
-        .copied()
-        .unwrap_or(acc.split);
-    let u_d = tensor.unsplit_at(k.chrom_id(), k.donor_pos());
-    let u_a = tensor.unsplit_at(k.chrom_id(), k.acceptor_pos());
+    let d_sum = sums.0.get(&(cid, d)).copied().unwrap_or(acc.split);
+    let a_sum = sums.1.get(&(cid, a)).copied().unwrap_or(acc.split);
+    let (u_d, u_a) = (tensor.unsplit_at(cid, d), tensor.unsplit_at(cid, a));
     let denom_raw = u64::from(d_sum) + u64::from(a_sum) - u64::from(acc.split)
         + u64::from(u_d)
         + u64::from(u_a);
@@ -643,7 +609,7 @@ pub fn call_fraser2_cohort_outliers(
 /// Recompute leave-one-out exact Beta-Binomial cohort outliers directly from [`Fraser2JaccardRow`] tables.
 #[must_use]
 pub fn recompute_cohort_leave_one_out_beta_binomial(
-    cohort_rows: &mut [Vec<Fraser2JaccardRow>],
+    cohort_rows: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2Config,
 ) -> Vec<Fraser2CohortOutlier> {
     if cohort_rows.len() < 3 {
@@ -666,6 +632,26 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
     apply_bh_fdr_and_filter(&mut tested, cfg)
 }
 
+/// Compute Benjamini-Hochberg step-up FDR-adjusted q-values for a slice of raw p-values.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
+pub(crate) fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
+    let m = p_vals.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| p_vals[a].total_cmp(&p_vals[b]));
+    let m_f = m as f64;
+    let mut prev_q = 1.0_f64;
+    let mut q_vals = vec![1.0_f64; m];
+    for (rank_0b, &idx) in order.iter().enumerate().rev() {
+        prev_q = prev_q.min((p_vals[idx] * m_f / ((rank_0b + 1) as f64)).min(1.0));
+        q_vals[idx] = prev_q;
+    }
+    q_vals
+}
+
 fn apply_bh_fdr_and_filter(
     tested: &mut [Fraser2CohortOutlier],
     cfg: &Fraser2OutlierConfig,
@@ -676,14 +662,9 @@ fn apply_bh_fdr_and_filter(
             .then_with(|| a.sample_idx.cmp(&b.sample_idx))
             .then_with(|| a.row.key.cmp(&b.row.key))
     });
-    #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
-    let m_f = tested.len() as f64;
-    let mut prev_fdr = 1.0_f64;
-    for (rank_0b, item) in tested.iter_mut().enumerate().rev() {
-        #[expect(clippy::cast_precision_loss, reason = "rank fits in f64")]
-        let rank_f = (rank_0b + 1) as f64;
-        prev_fdr = prev_fdr.min((item.p_value * m_f / rank_f).min(1.0));
-        item.padj_fdr = prev_fdr;
+    let p_vals: Vec<f64> = tested.iter().map(|o| o.p_value).collect();
+    for (item, q) in tested.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
+        item.padj_fdr = q;
     }
     tested
         .iter()

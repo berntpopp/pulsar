@@ -13,7 +13,6 @@ import argparse
 import gzip
 import hashlib
 import json
-import subprocess
 import sys
 import tomllib
 import urllib.request
@@ -34,22 +33,35 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def rel_or_abs(path: Path) -> Path:
+    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+
+
 def download_url(url: str, dest: Path, subsample_reads: int | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    if subsample_reads is not None:
-        n_lines = subsample_reads * 4
-        cmd = (
-            f"curl -sSL --retry 4 -A '{USER_AGENT}' '{url}' "
-            f"| gzip -dc 2>/dev/null | head -n {n_lines} | gzip -1 > '{tmp}'"
-        )
-        subprocess.run(["bash", "-c", cmd], check=True)
-    else:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
-            while chunk := resp.read(65536):
-                out.write(chunk)
-    tmp.replace(dest)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        if subsample_reads is not None:
+            n_lines = subsample_reads * 4
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                with (
+                    gzip.GzipFile(fileobj=resp) as gz_in,
+                    gzip.open(tmp, "wb", compresslevel=1) as gz_out,
+                ):
+                    for _ in range(n_lines):
+                        line = gz_in.readline()
+                        if not line:
+                            break
+                        gz_out.write(line)
+        else:
+            with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+                while chunk := resp.read(65536):
+                    out.write(chunk)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def select_entries(
@@ -182,7 +194,7 @@ def export_fraser_fixture(raw_dir: Path) -> None:
         "sites": sites,
     }
     out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"[FIXTURE] {out.relative_to(ROOT)} ({out.stat().st_size} B)")
+    print(f"[FIXTURE] {rel_or_abs(out)} ({out.stat().st_size} B)")
 
 
 def main() -> int:

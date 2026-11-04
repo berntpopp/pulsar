@@ -3,7 +3,7 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
-use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
 const MIN_INTRON_BP: u32 = 50;
 const DP_LOOKBACK: usize = 64;
@@ -614,12 +614,12 @@ pub(crate) fn collect_motif_sites(
         let bon = if is_donor {
             i32::from(matches!(
                 [ref_seq[gu] | 0x20, ref_seq[gu + 1] | 0x20],
-                [b'g' | b'c', b't']
+                [b'g', b't' | b'c'] | [b'c', b't']
             )) * 6
         } else {
             i32::from(matches!(
                 [ref_seq[gu - 2] | 0x20, ref_seq[gu - 1] | 0x20],
-                [b'a', b'g' | b'c']
+                [b'a', b'g' | b'c'] | [b'g', b'c']
             )) * 6
         };
         if bon > 0 || g == center {
@@ -633,15 +633,11 @@ pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32,
     if d + 2 > ref_seq.len() || a < 2 || a > ref_seq.len() {
         return (0, SpliceStrand::Unknown);
     }
-    let dm = [ref_seq[d] | 0x20, ref_seq[d + 1] | 0x20];
-    let am = [ref_seq[a - 2] | 0x20, ref_seq[a - 1] | 0x20];
-    if dm == *b"gt" && am == *b"ag" {
-        (10, SpliceStrand::Forward)
-    } else if dm == *b"ct" && am == *b"ac" {
-        (10, SpliceStrand::Reverse)
-    } else if (dm == *b"gc" && am == *b"ag") || (dm == *b"ct" && am == *b"gc") {
-        (5, SpliceStrand::Unknown)
-    } else {
-        (0, SpliceStrand::Unknown)
+    let (strand, is_can) =
+        classify_intron_motif(ref_seq[d], ref_seq[d + 1], ref_seq[a - 2], ref_seq[a - 1]);
+    if !is_can {
+        return (0, SpliceStrand::Unknown);
     }
+    let is_gc = (ref_seq[d + 1] | 0x20) == b'c' || (ref_seq[a - 2] | 0x20) == b'g';
+    (if is_gc { 5 } else { 10 }, strand)
 }

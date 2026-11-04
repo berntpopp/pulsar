@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pulsar_core::phasing::{NativePhasingReport, VariantClass};
+use pulsar_core::phasing::NativePhasingReport;
 use pulsar_io::error::IoError;
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rustc_hash::FxHashMap;
@@ -239,7 +239,8 @@ pub fn run_happy_vcfeval(
 ) -> Result<Option<HappySummaryMetrics>, EvalError> {
     let summary_csv = Path::new(&format!("{}.summary.csv", out_prefix.display())).to_path_buf();
     if truth_vcf.exists() && query_vcf.exists() && callable_bed.exists() && ref_fasta.exists() {
-        let _ = Command::new("hap.py")
+        let _ = std::fs::remove_file(&summary_csv);
+        let status_ok = Command::new("hap.py")
             .arg(truth_vcf)
             .arg(query_vcf)
             .arg("-f")
@@ -250,7 +251,11 @@ pub fn run_happy_vcfeval(
             .arg("vcfeval")
             .arg("-o")
             .arg(out_prefix)
-            .output();
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !status_ok {
+            return Ok(None);
+        }
     }
     if !summary_csv.exists() {
         return Ok(None);
@@ -378,13 +383,18 @@ pub fn run_whatshap_compare(
     out_tsv: &Path,
 ) -> Result<Option<WhatshapCompareMetrics>, EvalError> {
     if truth_vcf.exists() && query_vcf.exists() {
-        let _ = Command::new("whatshap")
+        let _ = std::fs::remove_file(out_tsv);
+        let status_ok = Command::new("whatshap")
             .arg("compare")
             .arg("--tsv-pairwise")
             .arg(out_tsv)
             .arg(truth_vcf)
             .arg(query_vcf)
-            .output();
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !status_ok {
+            return Ok(None);
+        }
     }
     if !out_tsv.exists() {
         return Ok(None);
@@ -494,27 +504,11 @@ pub(crate) fn write_hg002_artifacts(
         raw_dir.join("HG002_pulsar_asj.tsv"),
         format_asj_tsv(contig_names, &ph.asj_rows),
     );
-    let germ_loci: Vec<(u8, u32, u32)> = ph
-        .variants
-        .iter()
-        .filter(|v| {
-            matches!(
-                v.class,
-                VariantClass::GermlineHet | VariantClass::GermlineHomAlt
-            )
-        })
-        .flat_map(|v| {
-            std::iter::repeat_n((v.chrom_id, v.pos_0b.saturating_sub(4), v.pos_0b + 5), 4)
-        })
-        .collect();
-    let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;
-    let bed_ivs = if germ_bed.is_empty() {
-        callable_dp4
-    } else {
-        &germ_bed
-    };
     let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
-    let _ = std::fs::write(&callable_bed, format_callable_bed(bed_ivs, contig_names));
+    let _ = std::fs::write(
+        &callable_bed,
+        format_callable_bed(callable_dp4, contig_names),
+    );
     (query_vcf, callable_bed)
 }
 

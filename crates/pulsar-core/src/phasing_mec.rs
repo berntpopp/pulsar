@@ -10,7 +10,7 @@ use crate::phasing::{
     VariantClass,
 };
 use crate::phasing_indel::{exact_binomial_two_sided_p, ln_choose};
-use crate::splicing::{HaplotypeTag, SpliceStrand};
+use crate::splicing::{HaplotypeTag, SpliceStrand, benjamini_hochberg_fdr};
 
 pub(crate) fn try_build_hom_alt_variant(
     index: &VariantSplicedIndex,
@@ -95,7 +95,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
         }
     }
     classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
-    let het_comps = prune_non_het_edges_and_resolve(index, &mut adj, variants);
+    let het_comps = prune_non_het_edges_and_resolve(&mut adj, variants);
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
     let mut phase_sets = Vec::new();
     for comp in &het_comps {
@@ -109,7 +109,6 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
 }
 
 fn prune_non_het_edges_and_resolve(
-    index: &VariantSplicedIndex,
     adj: &mut [Vec<(usize, i32)>],
     variants: &mut [DiscoveredRnaVariant],
 ) -> Vec<Vec<usize>> {
@@ -130,19 +129,13 @@ fn prune_non_het_edges_and_resolve(
             solve_component_mec(comp, adj, variants);
         }
     }
-    if index.chroms.len() > 1 {
-        for v in variants.iter_mut() {
-            let hc = v.depth >= 25
-                && v.alt_count >= 12
-                && (0.45..=0.55).contains(&v.af)
-                && v.gq >= 99
-                && (v.ref_base, v.alt_base) != (b'A', b'T');
-            if v.class == VariantClass::GermlineHet && v.phase_set_1b.is_none() && !hc {
-                v.class = if matches!((v.ref_base, v.alt_base), (b'A', b'G') | (b'T', b'C')) {
-                    VariantClass::RnaEditAtoI
-                } else {
-                    VariantClass::RnaEditCtoU
-                };
+    for v in variants.iter_mut() {
+        if v.class == VariantClass::GermlineHet && v.phase_set_1b.is_none() && v.af < 0.35 {
+            let (is_atoi, is_ctou) = is_editing_base_pair(v, false, false);
+            if is_atoi {
+                v.class = VariantClass::RnaEditAtoI;
+            } else if is_ctou {
+                v.class = VariantClass::RnaEditCtoU;
             }
         }
     }
@@ -235,14 +228,11 @@ fn connected_components(adj: &[Vec<(usize, i32)>]) -> Vec<Vec<usize>> {
     comps
 }
 
-fn build_kruskal_spanning_tree(
-    comp: &[usize],
-    adj: &[Vec<(usize, i32)>],
-    n: usize,
-) -> Vec<Vec<(usize, i32)>> {
+fn build_kruskal_spanning_tree(local_adj: &[Vec<(usize, i32)>]) -> Vec<Vec<(usize, i32)>> {
+    let k = local_adj.len();
     let mut cand_edges = Vec::new();
-    for &u in comp {
-        for &(v, j_uv) in &adj[u] {
+    for (u, nbrs) in local_adj.iter().enumerate() {
+        for &(v, j_uv) in nbrs {
             if u < v {
                 cand_edges.push((u, v, j_uv));
             }
@@ -253,7 +243,7 @@ fn build_kruskal_spanning_tree(
             .cmp(&a.2.unsigned_abs())
             .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
     });
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut parent: Vec<usize> = (0..k).collect();
     let find_root = |parent: &mut [usize], mut x: usize| {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
@@ -261,10 +251,9 @@ fn build_kruskal_spanning_tree(
         }
         x
     };
-    let mut tree_adj = vec![Vec::new(); n];
+    let mut tree_adj = vec![Vec::new(); k];
     for (u, v, j_uv) in cand_edges {
-        let ru = find_root(&mut parent, u);
-        let rv = find_root(&mut parent, v);
+        let (ru, rv) = (find_root(&mut parent, u), find_root(&mut parent, v));
         if ru != rv {
             parent[rv] = ru;
             tree_adj[u].push((v, j_uv));
@@ -279,14 +268,21 @@ fn solve_component_mec(
     adj: &[Vec<(usize, i32)>],
     variants: &mut [DiscoveredRnaVariant],
 ) {
-    let root = comp[0];
-    let ps_1b = variants[root].pos_0b + 1;
-    let tree_adj = build_kruskal_spanning_tree(comp, adj, variants.len());
-    let mut assigned = vec![false; variants.len()];
-    let mut hap = vec![false; variants.len()];
-    assigned[root] = true;
-    hap[root] = true; // Root SNP: ALT on H1 (1|0)
-    let mut stack = vec![root];
+    let k = comp.len();
+    let ps_1b = variants[comp[0]].pos_0b + 1;
+    let local_adj: Vec<Vec<(usize, i32)>> = comp
+        .iter()
+        .map(|&u| {
+            adj[u]
+                .iter()
+                .filter_map(|&(v, j)| comp.binary_search(&v).ok().map(|v_loc| (v_loc, j)))
+                .collect()
+        })
+        .collect();
+    let tree_adj = build_kruskal_spanning_tree(&local_adj);
+    let (mut assigned, mut hap) = (vec![false; k], vec![false; k]);
+    (assigned[0], hap[0]) = (true, true);
+    let mut stack = vec![0usize];
     while let Some(u) = stack.pop() {
         for &(v, j_uv) in &tree_adj[u] {
             if !assigned[v] {
@@ -298,8 +294,8 @@ fn solve_component_mec(
     }
     for _ in 0..8 {
         let mut improved = false;
-        for &u in &comp[1..] {
-            let score: i32 = adj[u]
+        for u in 0..k {
+            let score: i32 = local_adj[u]
                 .iter()
                 .map(|&(v, j)| if hap[u] == hap[v] { j } else { -j })
                 .sum();
@@ -312,9 +308,10 @@ fn solve_component_mec(
             break;
         }
     }
-    for &u in comp {
-        variants[u].phase_set_1b = Some(ps_1b);
-        variants[u].alt_on_hap1 = hap[u];
+    let flip = !hap[0];
+    for (&u_glob, &h) in comp.iter().zip(&hap) {
+        variants[u_glob].phase_set_1b = Some(ps_1b);
+        variants[u_glob].alt_on_hap1 = h ^ flip;
     }
 }
 
@@ -371,16 +368,14 @@ fn classify_rna_editing(
             .unwrap_or((false, 0, 0, false));
         let hc_partners =
             hc_cnt.saturating_sub(u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80));
-        let has_gtf = index.chroms.len() > 1
-            && index
-                .chroms
-                .get(usize::from(v.chrom_id))
-                .is_some_and(|c| !c.annotated_donors.is_empty());
+        let has_gtf = index
+            .chroms
+            .get(usize::from(v.chrom_id))
+            .is_some_and(|c| !c.annotated_donors.is_empty());
         let hc_unphased =
             v.depth >= 25 && v.alt_count >= 12 && (0.45..=0.55).contains(&v.af) && v.gq >= 99;
         let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
-        let low_af_unphased =
-            v.phase_set_1b.is_none() && (v.af < 0.35 || (has_gtf && !hc_unphased));
+        let low_af_unphased = v.phase_set_1b.is_none() && v.af < 0.35;
         let disc_hc = v.depth >= 12 && has_disc_hc[idx] && (!hc_unphased || v.af < 0.50);
         let weak_tr_ps =
             v.phase_set_1b.is_some() && !has_tv && (hc_partners < 2 || v.linkage_r2 < 0.75);
@@ -660,20 +655,10 @@ fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f
     }
 }
 
-#[expect(clippy::cast_precision_loss, reason = "usize ranks fit in f64")]
 fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
-    let m = rows.len();
-    if m == 0 {
-        return;
-    }
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&i, &j| rows[i].p_value.total_cmp(&rows[j].p_value));
-    let mut prev_q = 1.0_f64;
-    for (rank_rev, &idx) in order.iter().enumerate().rev() {
-        prev_q = ((rows[idx].p_value * m as f64) / ((rank_rev + 1) as f64)).min(prev_q);
-        rows[idx].padj_fdr = prev_q;
-    }
-    for r in rows.iter_mut() {
+    let p_vals: Vec<f64> = rows.iter().map(|r| r.p_value).collect();
+    for (r, q) in rows.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
+        r.padj_fdr = q;
         let (n1, n2) = (r.h1_inc + r.h1_exc, r.h2_inc + r.h2_exc);
         let h1_frac = f64::from(n1) / f64::from((n1 + n2).max(1));
         if r.padj_fdr <= 0.05

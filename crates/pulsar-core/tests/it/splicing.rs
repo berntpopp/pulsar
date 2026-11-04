@@ -1,3 +1,4 @@
+use crate::aligner_long::{idx as s4_idx, jn as s4_junc, make_aln as s4_aln, sp as s4_sp};
 use pulsar_core::splicing::{
     AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, FragmentObservation,
     Fraser2OutlierConfig, HaplotypeTag, PackedJunctionKey, ReducedSpliceTensor, SpliceStrand,
@@ -314,71 +315,6 @@ fn s4_ref(n: usize) -> Vec<u8> {
     o
 }
 
-fn s4_idx(
-    r: &[u8],
-    txs: &[Vec<(u32, u32)>],
-    st: SpliceStrand,
-) -> pulsar_core::aligner::VariantSplicedIndex {
-    use pulsar_core::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
-    let t: Vec<IndexTranscript> = txs
-        .iter()
-        .map(|e| IndexTranscript {
-            chrom_id: 0,
-            strand: st,
-            exons: e.clone(),
-        })
-        .collect();
-    VariantSplicedIndex::build(
-        &[IndexContig {
-            name: "chr1".into(),
-            seq: r.to_vec(),
-        }],
-        &[],
-        &t,
-    )
-}
-
-fn s4_sp(s: u32, e: u32) -> AlignedSpan {
-    AlignedSpan {
-        start: s,
-        end: e,
-        matched_bases: u16::try_from(e - s).unwrap_or(u16::MAX),
-    }
-}
-
-fn s4_junc(d: u32, a: u32) -> CandidateJunction {
-    CandidateJunction {
-        donor_pos: d,
-        acceptor_pos: a,
-        left_anchor: 50,
-        right_anchor: 50,
-        strand: SpliceStrand::Forward,
-    }
-}
-
-fn s4_aln(
-    spans: Vec<AlignedSpan>,
-    juncs: Vec<CandidateJunction>,
-) -> pulsar_core::aligner::LongReadAlignment {
-    pulsar_core::aligner::LongReadAlignment {
-        chrom_id: 0,
-        is_rc: false,
-        start: spans.first().map_or(0, |s| s.start),
-        end: spans.last().map_or(0, |s| s.end),
-        mapq: 60,
-        chain_score: 100,
-        haplotype: HaplotypeTag::Unknown,
-        spans,
-        junctions: juncs,
-        cigar: Vec::new(),
-        nm: 0,
-        dp_score: 100,
-        q_start: 0,
-        q_end: 0,
-        is_secondary: false,
-    }
-}
-
 #[test]
 fn f4_editing_filter_ignores_strand() {
     use pulsar_core::phasing::{PhasingConfig, VariantClass, phase_long_alignments};
@@ -681,11 +617,62 @@ fn cohort_leave_one_out_beta_binomial_exact_tail_and_low_coverage_filter() {
     assert_eq!(outliers[0].sample_idx, 0);
     assert!((outliers[0].cohort_mean_jaccard - (5.1 / 100.2)).abs() < 1e-4);
     assert!(outliers[0].p_value < 1e-10);
-    let mut rows: Vec<Vec<_>> = cohort
+    let rows: Vec<Vec<_>> = cohort
         .iter()
         .map(|t| compute_fraser2_jaccard(t, cfg.pseudocount))
         .collect();
     let recomputed =
-        pulsar_core::splicing::recompute_cohort_leave_one_out_beta_binomial(&mut rows, &cfg);
+        pulsar_core::splicing::recompute_cohort_leave_one_out_beta_binomial(&rows, &cfg);
     assert_eq!(recomputed, outliers);
+}
+
+#[test]
+fn phasing_variant_classification_matches_between_single_and_multi_contig_and_softmasked_reads() {
+    use pulsar_core::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::phasing::{PhasingConfig, VariantClass, phase_long_alignments};
+    let mut r1 = s4_ref(6_000);
+    r1[2200] = b'C';
+    let txs = vec![IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1900, 2700)],
+    }];
+    let c1 = IndexContig {
+        name: "chr1".into(),
+        seq: r1.clone(),
+    };
+    let c2 = IndexContig {
+        name: "chr2".into(),
+        seq: s4_ref(2_000),
+    };
+    let idx_1 = VariantSplicedIndex::build(std::slice::from_ref(&c1), &[], &txs);
+    let idx_2 = VariantSplicedIndex::build(&[c1, c2], &[], &txs);
+    let (mut reads_upper, mut reads_lower, mut alns_1, mut alns_2, mut alns_lo) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for i in 0..8 {
+        let mut s = r1[2000..2600].to_vec();
+        if i < 4 {
+            s[2200 - 2000] = b'A';
+        }
+        reads_lower.push(s.iter().map(u8::to_ascii_lowercase).collect::<Vec<u8>>());
+        reads_upper.push(s);
+        let a = Some(s4_aln(vec![s4_sp(2000, 2600)], vec![]));
+        alns_1.push(a.clone());
+        alns_2.push(a.clone());
+        alns_lo.push(a);
+    }
+    let cfg = PhasingConfig::default();
+    let rep_1 = phase_long_alignments(&idx_1, &reads_upper, &mut alns_1, &cfg);
+    let rep_2 = phase_long_alignments(&idx_2, &reads_upper, &mut alns_2, &cfg);
+    let rep_lo = phase_long_alignments(&idx_1, &reads_lower, &mut alns_lo, &cfg);
+    assert_eq!(rep_1.variants, rep_2.variants);
+    assert_eq!(rep_1.variants, rep_lo.variants);
+    assert_eq!(
+        rep_2
+            .variants
+            .iter()
+            .find(|v| v.pos_0b == 2200)
+            .map(|v| v.class),
+        Some(VariantClass::GermlineHet)
+    );
 }
