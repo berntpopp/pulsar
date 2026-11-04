@@ -496,10 +496,8 @@ fn splice_refinement_and_native_indel_calling_end_to_end() {
 #[test]
 fn tied_segmental_duplications_report_star_nh_and_mapq() {
     use pulsar_core::aligner::align_pair_mates;
-
     let mut rng = ChaCha8Rng::seed_from_u64(0xC14_2026);
-    let bases = *b"ACGT";
-    let mut ref_seq: Vec<u8> = (0..12_000).map(|_| bases[rng.gen_range(0..4)]).collect();
+    let mut ref_seq: Vec<u8> = (0..12_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
     let seg = ref_seq[2_000..2_600].to_vec();
     ref_seq[7_000..7_600].copy_from_slice(&seg);
     let mk = |seq: Vec<u8>| {
@@ -512,40 +510,38 @@ fn tied_segmental_duplications_report_star_nh_and_mapq() {
             &[],
         )
     };
-
-    let index2 = mk(ref_seq.clone());
-    let r1 = PackedRead2Bit::from_ascii(&ref_seq[7_100..7_250], &[b'I'; 150]);
-    let r2 = PackedRead2Bit::from_ascii(&ref_seq[7_300..7_450], &[b'I'; 150]).revcomp();
-    let (m1, m2) = align_pair_mates(&index2, &r1, &r2, &AlignConfig::default());
+    let (r1, r2) = (
+        PackedRead2Bit::from_ascii(&ref_seq[7_100..7_250], &[b'I'; 150]),
+        PackedRead2Bit::from_ascii(&ref_seq[7_300..7_450], &[b'I'; 150]).revcomp(),
+    );
+    let (m1, m2) = align_pair_mates(&mk(ref_seq.clone()), &r1, &r2, &AlignConfig::default());
     let (a, b) = (m1.expect("R1 maps"), m2.expect("R2 maps"));
-    assert_eq!((a.nh, a.mapq()), (2, 3), "2 tied copies -> NH=2, MAPQ=3");
-    assert_eq!((b.nh, b.mapq()), (2, 3));
+    assert_eq!(((a.nh, a.mapq()), (b.nh, b.mapq())), ((2, 3), (2, 3)));
 
     ref_seq[9_000..9_600].copy_from_slice(&seg);
-    let (m3, _) = align_pair_mates(&mk(ref_seq.clone()), &r1, &r2, &AlignConfig::default());
-    let a3 = m3.expect("R1 maps across 3 copies");
-    assert_eq!((a3.nh, a3.mapq()), (3, 1), "3 tied copies -> NH=3, MAPQ=1");
+    let a3 = align_pair_mates(&mk(ref_seq.clone()), &r1, &r2, &AlignConfig::default())
+        .0
+        .unwrap();
+    assert_eq!((a3.nh, a3.mapq()), (3, 1));
 
     ref_seq[4_000..4_600].copy_from_slice(&seg);
     ref_seq[10_500..11_100].copy_from_slice(&seg);
-    let (m5, _) = align_pair_mates(&mk(ref_seq), &r1, &r2, &AlignConfig::default());
-    let a5 = m5.expect("R1 maps across 5 copies");
-    assert_eq!((a5.nh, a5.mapq()), (5, 0), "5 tied copies -> NH=5, MAPQ=0");
+    let a5 = align_pair_mates(&mk(ref_seq), &r1, &r2, &AlignConfig::default())
+        .0
+        .unwrap();
+    assert_eq!((a5.nh, a5.mapq()), (5, 0));
 }
 
 #[test]
 fn two_intron_gtf_chaining_with_g_boundary() {
     use pulsar_core::aligner::align_pair_mates;
-
     let mut rng = ChaCha8Rng::seed_from_u64(0x4446_2026);
     let mut seq: Vec<u8> = (0..11_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
-    seq[1_499] = b'G';
-    seq[1_500..1_502].copy_from_slice(b"GT");
-    seq[2_498..2_500].copy_from_slice(b"AG");
-    seq[2_514..2_516].copy_from_slice(b"GT");
-    seq[3_498..3_500].copy_from_slice(b"AG");
-    seq[3_500] = b'G';
-
+    (seq[1_499], seq[3_500]) = (b'G', b'G');
+    for (d, a) in [(1_500usize, 2_500usize), (2_514, 3_500)] {
+        seq[d..d + 2].copy_from_slice(b"GT");
+        seq[a - 2..a].copy_from_slice(b"AG");
+    }
     let txs = [
         vec![(1_000, 1_500), (2_500, 2_514)],
         vec![(2_500, 2_514), (3_500, 4_000)],
@@ -566,52 +562,38 @@ fn two_intron_gtf_chaining_with_g_boundary() {
     let cfg = AlignConfig::default();
     let m_mate_r = PackedRead2Bit::from_ascii(&seq[3_600..3_710], &[b'I'; 110]).revcomp();
 
-    let r_right = [&seq[1_416..1_500], &seq[2_500..2_514], &seq[3_500..3_512]].concat();
-    let (m1, _) = align_pair_mates(
-        &idx,
-        &PackedRead2Bit::from_ascii(&r_right, &[b'I'; 110]),
-        &m_mate_r,
-        &cfg,
-    );
-    let m_r = m1.expect("right 2-intron GTF chain with exon 3 starting with G must map");
-    assert_eq!(
-        (
-            m_r.junc_cnt,
-            m_r.junctions[0].donor_pos,
-            m_r.junctions[1].donor_pos
-        ),
-        (2, 1_500, 2_514)
-    );
-
-    let r_left = [&seq[1_488..1_500], &seq[2_500..2_514], &seq[3_500..3_584]].concat();
-    let (m2, _) = align_pair_mates(
-        &idx,
-        &PackedRead2Bit::from_ascii(&r_left, &[b'I'; 110]),
-        &m_mate_r,
-        &cfg,
-    );
-    let m_l = m2.expect("left 2-intron GTF chain with exon 1 ending with G must map");
-    assert_eq!(
-        (
-            m_l.junc_cnt,
-            m_l.junctions[0].donor_pos,
-            m_l.junctions[1].donor_pos
-        ),
-        (2, 1_500, 2_514)
-    );
+    for r_seq in [
+        [&seq[1_416..1_500], &seq[2_500..2_514], &seq[3_500..3_512]].concat(),
+        [&seq[1_488..1_500], &seq[2_500..2_514], &seq[3_500..3_584]].concat(),
+    ] {
+        let m = align_pair_mates(
+            &idx,
+            &PackedRead2Bit::from_ascii(&r_seq, &[b'I'; 110]),
+            &m_mate_r,
+            &cfg,
+        )
+        .0
+        .unwrap();
+        assert_eq!(
+            (
+                m.junc_cnt,
+                m.junctions[0].donor_pos,
+                m.junctions[1].donor_pos
+            ),
+            (2, 1_500, 2_514)
+        );
+    }
 }
 
 #[test]
 fn denovo_gc_ag_overhangs_both_strands() {
     use pulsar_core::aligner::align_pair_mates;
-
     let mut rng = ChaCha8Rng::seed_from_u64(0x4446_2026);
     let mut seq: Vec<u8> = (0..11_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
     seq[6_000..6_002].copy_from_slice(b"GC");
     seq[6_798..6_800].copy_from_slice(b"AG");
     seq[8_000..8_002].copy_from_slice(b"CT");
     seq[8_798..8_800].copy_from_slice(b"GC");
-
     let idx = VariantSplicedIndex::build(
         &[IndexContig {
             name: "c1".into(),
@@ -627,38 +609,82 @@ fn denovo_gc_ag_overhangs_both_strands() {
         (8_000, 8_800, SpliceStrand::Reverse),
     ] {
         let mate = PackedRead2Bit::from_ascii(&seq[a + 40..a + 140], &[b'I'; 100]).revcomp();
-        let r_dn_r = [&seq[d - 85..d], &seq[a..a + 15]].concat();
-        let (mr, _) = align_pair_mates(
-            &idx,
-            &PackedRead2Bit::from_ascii(&r_dn_r, &[b'I'; 100]),
-            &mate,
-            &cfg,
-        );
-        let ar = mr.expect("de novo right GC-AG overhang must map");
-        assert_eq!(
-            (
-                ar.junc_cnt,
-                ar.junctions[0].donor_pos,
-                ar.junctions[0].strand
-            ),
-            (1, u32::try_from(d).unwrap_or(0), st)
-        );
-
-        let r_dn_l = [&seq[d - 15..d], &seq[a..a + 85]].concat();
-        let (ml, _) = align_pair_mates(
-            &idx,
-            &PackedRead2Bit::from_ascii(&r_dn_l, &[b'I'; 100]),
-            &mate,
-            &cfg,
-        );
-        let al = ml.expect("de novo left GC-AG overhang must map");
-        assert_eq!(
-            (
-                al.junc_cnt,
-                al.junctions[0].acceptor_pos,
-                al.junctions[0].strand
-            ),
-            (1, u32::try_from(a).unwrap_or(0), st)
-        );
+        for r_dn in [
+            [&seq[d - 85..d], &seq[a..a + 15]].concat(),
+            [&seq[d - 15..d], &seq[a..a + 85]].concat(),
+        ] {
+            let m = align_pair_mates(
+                &idx,
+                &PackedRead2Bit::from_ascii(&r_dn, &[b'I'; 100]),
+                &mate,
+                &cfg,
+            )
+            .0
+            .unwrap();
+            assert_eq!(
+                (
+                    m.junc_cnt,
+                    m.junctions[0].donor_pos as usize,
+                    m.junctions[0].acceptor_pos as usize,
+                    m.junctions[0].strand
+                ),
+                (1, d, a, st)
+            );
+        }
     }
+}
+
+#[test]
+fn concordant_mate_rescue_and_overlapping_mate_ase_dedup() {
+    use pulsar_core::aligner::align_pair_mates;
+    let mut rng = ChaCha8Rng::seed_from_u64(0x9598_2026);
+    let mut seq: Vec<u8> = (0..10_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    let probe10 = seq[4_212..4_222].to_vec();
+    for pos in [1_500usize, 2_000, 2_500, 3_000] {
+        seq[pos..pos + 10].copy_from_slice(&probe10);
+    }
+    let alt_b = if seq[6_050] == b'A' { b'G' } else { b'A' };
+    let snps = [IndexSnp {
+        chrom_id: 0,
+        pos_0b: 6_050,
+        alt_base: alt_b,
+    }];
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }],
+        &snps,
+        &[],
+    );
+    let r1 = PackedRead2Bit::from_ascii(&seq[4_000..4_100], &[b'I'; 100]);
+    let mut r2_rc = seq[4_200..4_300].to_vec();
+    for p in [5usize, 24, 43, 62, 81] {
+        r2_rc[p] = if r2_rc[p] == b'A' { b'C' } else { b'A' };
+    }
+    let r2 = PackedRead2Bit::from_ascii(&r2_rc, &[b'I'; 100]).revcomp();
+    let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
+    assert_eq!(
+        (
+            m1.unwrap().start_pos(),
+            m2.expect("rescued downstream").start_pos()
+        ),
+        (4_000, 4_200)
+    );
+
+    let mut alt_s = seq;
+    alt_s[6_050] = alt_b;
+    let (ov1, ov2) = (
+        PackedRead2Bit::from_ascii(&alt_s[6_000..6_100], &[b'I'; 100]),
+        PackedRead2Bit::from_ascii(&alt_s[6_020..6_120], &[b'I'; 100]).revcomp(),
+    );
+    let sum = align_paired_batch(&idx, &[(ov1, ov2)], &AlignConfig::default());
+    assert_eq!(sum.variant_calls.len(), 1);
+    assert_eq!(
+        (
+            sum.variant_calls[0].ref_count,
+            sum.variant_calls[0].alt_count
+        ),
+        (0, 1)
+    );
 }

@@ -5,7 +5,9 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{VIRTUAL_COORD_BASE, VariantSplicedIndex, unpack_virtual_coord};
-use crate::aligner_denovo::{rescue_denovo_split_read, rescue_mate_near_anchor};
+use crate::aligner_denovo::{
+    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor,
+};
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_verify::{
     GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, update_best_mate,
@@ -325,8 +327,10 @@ fn record_fragment_into_shard(
     }
     let start = spans[..s_cnt].iter().map(|s| s.start).min().unwrap_or(0);
     let end = spans[..s_cnt].iter().map(|s| s.end).max().unwrap_or(start);
+    let mut ase_spans = spans;
+    let (ase_cnt, dup) = dedup_mate_ase_spans(index, chrom_id, mates, &mut ase_spans, s_cnt);
     let snps = &mut stats.snp_counts;
-    let hap = record_vcf_snp_obs(index, chrom_id, &spans[..s_cnt], alt_hits, snps);
+    let hap = record_vcf_snp_obs(index, chrom_id, &ase_spans[..ase_cnt], alt_hits - dup, snps);
     stats.mapped += 1;
     stats.spliced += usize::from(j_cnt > 0);
     stats.alt_phased += usize::from(hap == HaplotypeTag::AltH1);
