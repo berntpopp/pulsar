@@ -426,7 +426,15 @@ fn resolve_exon_chain_junctions(
         push_span(&mut spans, cur_g_start, last.g_end);
     }
     raw_juncs.truncate(spans.len().saturating_sub(1));
-    let junctions = build_junction_records(&spans, &raw_juncs);
+    let junctions = raw_juncs
+        .iter()
+        .enumerate()
+        .map(|(i, &(d, a, st))| {
+            let l = spans.get(i).map_or(25, |s| s.matched_bases);
+            let r = spans.get(i + 1).map_or(25, |s| s.matched_bases);
+            CandidateJunction::new(d, a, l, r, st)
+        })
+        .collect();
     (spans, junctions)
 }
 
@@ -436,19 +444,6 @@ fn push_span(spans: &mut Vec<AlignedSpan>, start: u32, end: u32) {
     if len > 0 {
         spans.push(AlignedSpan::new(start, end, len));
     }
-}
-
-fn build_junction_records(
-    spans: &[AlignedSpan],
-    raw_juncs: &[(u32, u32, SpliceStrand)],
-) -> Vec<CandidateJunction> {
-    let mut out = Vec::with_capacity(raw_juncs.len());
-    for (i, &(d, a, st)) in raw_juncs.iter().enumerate() {
-        let l_anchor = spans.get(i).map_or(25, |s| s.matched_bases);
-        let r_anchor = spans.get(i + 1).map_or(25, |s| s.matched_bases);
-        out.push(CandidateJunction::new(d, a, l_anchor, r_anchor, st));
-    }
-    out
 }
 
 fn snap_or_refine_single_intron(
@@ -603,25 +598,22 @@ pub(crate) fn collect_motif_sites(
 ) -> Vec<(u32, i32)> {
     let mut out = Vec::with_capacity(8);
     let max_g = i64::try_from(ref_seq.len().saturating_sub(2)).unwrap_or(0);
-    let lo = (center - half_w).max(2);
-    let hi = (center + half_w).min(max_g);
-    for g in lo..=hi {
+    for g in (center - half_w).max(2)..=(center + half_w).min(max_g) {
         let (Ok(gu), Ok(g_u32)) = (usize::try_from(g), u32::try_from(g)) else {
             continue;
         };
-        let bon = if is_donor {
-            i32::from(matches!(
-                [ref_seq[gu] | 0x20, ref_seq[gu + 1] | 0x20],
-                [b'g', b't' | b'c'] | [b'c', b't']
-            )) * 6
+        let di = if is_donor {
+            [ref_seq[gu] | 0x20, ref_seq[gu + 1] | 0x20]
         } else {
-            i32::from(matches!(
-                [ref_seq[gu - 2] | 0x20, ref_seq[gu - 1] | 0x20],
-                [b'a', b'g' | b'c'] | [b'g', b'c']
-            )) * 6
+            [ref_seq[gu - 2] | 0x20, ref_seq[gu - 1] | 0x20]
         };
-        if bon > 0 || g == center {
-            out.push((g_u32, bon));
+        let ok = if is_donor {
+            matches!(di, [b'g', b't' | b'c'] | [b'c', b't'])
+        } else {
+            matches!(di, [b'a', b'g' | b'c'] | [b'g', b'c'])
+        };
+        if ok || g == center {
+            out.push((g_u32, i32::from(ok) * 6));
         }
     }
     out
@@ -657,16 +649,49 @@ pub(crate) fn find_exon_a_end_q_offset(
         return Some((q, span_a.end));
     }
     (1..=28u32).find_map(|sh| {
-        let (d, du) = (
-            span_a.end.saturating_sub(sh),
-            span_a.end.saturating_sub(sh) as usize,
-        );
-        (d > span_a.start + 8
+        let d = span_a.end.saturating_sub(sh);
+        let du = d as usize;
+        let ok = d > span_a.start + 8
             && du + 2 <= ref_seq.len()
             && matches!(
                 [ref_seq[du] | 0x20, ref_seq[du + 1] | 0x20],
                 [b'g', b't' | b'c'] | [b'c' | b'a', b't']
-            ))
-        .then(|| match_at(du, q_est.saturating_sub(sh as usize)).map(|q| (q, d)))?
+            );
+        ok.then(|| match_at(du, q_est.saturating_sub(sh as usize)).map(|q| (q, d)))?
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rescue_5p_3p_7bp_overhangs_and_truncate_dangling_terminal_junction() {
+        let r: Vec<u8> = (0..6000)
+            .map(|i| b"ACGT"[(i * 7 + (i >> 3) * 13) & 3])
+            .collect();
+        let st = SpliceStrand::Forward;
+        let chr = IndexedChrom {
+            name: "c".into(),
+            flat_offset: 0,
+            ref_seq: r.clone(),
+            alt_seq: Vec::new(),
+            blocks: Vec::new(),
+            annotated_donors: vec![(1500, 4000, st)],
+            annotated_acceptors: vec![(4000, 1500, st)],
+        };
+        let ec = |rs, re, gs, ge| ExonCluster {
+            r_start: rs,
+            r_end: re,
+            g_start: gs,
+            g_end: ge,
+        };
+        let len = |c: ExonCluster| (c.r_end - c.r_start, c.g_end - c.g_start);
+        let (mut c5, mut c3) = (vec![ec(10, 107, 4003, 4100)], vec![ec(0, 97, 1400, 1497)]);
+        rescue_5p_terminal_splice(&chr, &[&r[1493..1500], &r[4000..4100]].concat(), &mut c5);
+        rescue_3p_terminal_splice(&chr, &[&r[1400..1500], &r[4000..4007]].concat(), &mut c3);
+        assert_eq!((len(c5[0]), len(c3[1])), ((7, 7), (7, 7)));
+        let cl = [ec(0, 100, 1380, 1480), ec(100, 120, 3975, 3995)];
+        let (sp, jn) = resolve_exon_chain_junctions(&chr, &r[1380..1500], &cl);
+        assert_eq!((sp.len(), jn.len()), (1, 0));
+    }
 }

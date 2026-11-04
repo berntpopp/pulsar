@@ -626,8 +626,7 @@ fn novel_15bp_and_25bp_microexons_recovered_after_forced_intronic_split() {
     for a in [2500, 4000, 6000, 8000] {
         r[a - 2..a].copy_from_slice(b"AG");
     }
-    let ex = vec![(1_000, 1_500), (4_000, 4_500), (8_000, 8_500)];
-    let index = s4_idx(&r, &[ex], SpliceStrand::Forward);
+    let index = s4_idx(&r, &[], SpliceStrand::Forward);
     let (e1, m1, e2, m2, e3) = (
         &r[1000..1500],
         &r[2500..2515],
@@ -640,6 +639,8 @@ fn novel_15bp_and_25bp_microexons_recovered_after_forced_intronic_split() {
     let cfg = AlignConfig::default();
     let a0 = align_long_read(&index, &read, &cfg).expect("pass 1 maps");
     assert_eq!(a0.spans.len(), 3);
+    assert_ne!((a0.spans[0].end, a0.spans[1].start), (1500, 4000));
+    assert_ne!((a0.spans[1].end, a0.spans[2].start), (4500, 8000));
     let mut alns = vec![Some(a0.clone()), Some(a0)];
     let rep = refine_long_cohort_splicing(&index, &[read.clone(), read], &mut alns, &cfg);
     let refined = alns[0].as_ref().expect("refined aln");
@@ -653,38 +654,31 @@ fn novel_15bp_and_25bp_microexons_recovered_after_forced_intronic_split() {
 }
 
 #[test]
-fn polya_clip_guard_terminal_rescue_dangling_junction_and_fast_nm_refresh() {
-    use pulsar_core::aligner::{AlignConfig, align_long_read};
+fn polya_clip_guard_and_fast_nm_refresh() {
+    use pulsar_core::aligner::AlignConfig;
     use pulsar_core::aligner_long::populate_long_alignment_cigar;
     use pulsar_core::splice_refine::refine_long_cohort_splicing;
     use rand::{Rng, SeedableRng};
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x1470);
     let mut r: Vec<u8> = (0..9_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
     r[1_497..1_506].copy_from_slice(b"CAGGTAAGT");
-    r[3_984..=4_000].copy_from_slice(b"TTTTTTTTTTTTTCAGG");
+    r[3_994..4_000].copy_from_slice(b"TTTTTT");
     r[4_500..4_506].copy_from_slice(b"AAAAAA");
     let (cfg, ex) = (AlignConfig::default(), vec![(1_000, 1_500), (4_000, 4_500)]);
     let index = s4_idx(&r, &[ex], SpliceStrand::Forward);
-    // #147: 30-bp 'C' 3' clip next to genomic AAAAAA must not advance q_end
+    // #147 forward: 30-bp 'C' 3' clip next to genomic AAAAAA must not advance q_end
     let read_c: Vec<u8> = [&r[4_000..4_500], &[b'C'; 30][..]].concat();
     let mut aln_c = s4_aln(vec![s4_sp(4_000, 4_495)], vec![]);
     aln_c.q_end = 495;
     populate_long_alignment_cigar(&r, &read_c, &mut aln_c);
     assert_eq!((aln_c.q_end, aln_c.end, aln_c.nm), (500, 4_500, 0));
 
-    // #149: 7-bp 5' overhang across annotated splice junction gives 7-bp span and NM=0
-    let read_7bp: Vec<u8> = [&r[1_493..1_500], &r[4_000..4_400]].concat();
-    let aln_7bp = align_long_read(&index, &read_7bp, &cfg).expect("maps");
-    let s0 = aln_7bp.spans[0];
-    assert_eq!((s0.start, s0.end, aln_7bp.nm), (1_493, 1_500, 0));
-
-    // #145: short (<32 bp) final exon cluster past GTF acceptor drops dangling junction
-    let ex2 = vec![(1_000, 1_516), (4_016, 4_500)];
-    let idx_short = s4_idx(&r, &[ex2], SpliceStrand::Forward);
-    let read_short: Vec<u8> = [&r[1_000..1_500], &r[4_000..4_016]].concat();
-    if let Some(a_sh) = align_long_read(&idx_short, &read_short, &cfg) {
-        assert_eq!(a_sh.spans.len(), a_sh.junctions.len() + 1);
-    }
+    // #147 reverse: 30-bp 'G' 5' clip next to genomic TTTTTT must not retreat q_start
+    let read_g: Vec<u8> = [&[b'G'; 30][..], &r[4_000..4_500]].concat();
+    let mut aln_g = s4_aln(vec![s4_sp(4_005, 4_500)], vec![]);
+    (aln_g.is_rc, aln_g.q_start, aln_g.q_end) = (true, 35, 530);
+    populate_long_alignment_cigar(&r, &read_g, &mut aln_g);
+    assert_eq!((aln_g.q_start, aln_g.start, aln_g.nm), (30, 4_000, 0));
 
     // #150: emit_cigar=false (empty cigar) refreshes aln.nm after junction snap
     let spliced: Vec<u8> = [&r[1_000..1_500], &r[4_000..4_500]].concat();
