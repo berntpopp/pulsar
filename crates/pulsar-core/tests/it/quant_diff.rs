@@ -408,13 +408,13 @@ fn mk_ref(n: usize) -> Vec<u8> {
 fn phasing_single_exon_on_gtf_chrom_5p_clip_and_singleton_linked_indel_work() {
     use crate::aligner_long::{idx as s4_idx, make_aln as s4_aln, sp as s4_sp};
     use pulsar_core::phasing::{PhasingConfig, VariantClass, phase_long_alignments};
-    use pulsar_core::phasing_indel::DiscoveredRnaIndel;
 
     let mut r = mk_ref(12_000);
     r[1_500..1_502].copy_from_slice(b"GT");
     r[2_498..2_500].copy_from_slice(b"AG");
     r[8_195..8_206].copy_from_slice(b"CTGACTAGTCA");
     r[8_255..8_270].copy_from_slice(b"ATCGATGCTAGTCGA");
+    r[8_595..8_610].copy_from_slice(b"GCTAGTCATCGATGC");
     let ex = [vec![(1_000, 1_500), (2_500, 3_000)]];
     let index = s4_idx(&r, &ex, SpliceStrand::Forward);
 
@@ -422,15 +422,16 @@ fn phasing_single_exon_on_gtf_chrom_5p_clip_and_singleton_linked_indel_work() {
     for i in 0..8 {
         let is_alt = i < 4;
         let mut seq = vec![b'C'; 420];
-        let mut body = r[8_100..8_400].to_vec();
+        let mut body = r[8_100..8_750].to_vec();
         if is_alt {
             body[8_200 - 8_100] = b'G';
+            body.drain((8_600 - 8_100)..(8_603 - 8_100));
             body.drain((8_260 - 8_100)..(8_263 - 8_100));
         }
         seq.extend_from_slice(&body);
         reads.push(seq);
-        let mut a = s4_aln(vec![s4_sp(8_100, 8_400)], vec![]);
-        (a.q_start, a.q_end) = (420, if is_alt { 717 } else { 720 });
+        let mut a = s4_aln(vec![s4_sp(8_100, 8_750)], vec![]);
+        (a.q_start, a.q_end) = (420, if is_alt { 1_064 } else { 1_070 });
         alns.push(Some(a));
     }
     let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
@@ -438,11 +439,29 @@ fn phasing_single_exon_on_gtf_chrom_5p_clip_and_singleton_linked_indel_work() {
         .variants
         .iter()
         .find(|v| v.pos_0b == 8_200)
-        .expect("single-exon SNP called");
-    assert_eq!(snp.class, VariantClass::GermlineHet);
-    assert_eq!(rep.indels.len(), 1);
+        .expect("SNP called");
+    assert_eq!(
+        (snp.class, rep.indels.len()),
+        (VariantClass::GermlineHet, 2)
+    );
     assert_eq!(snp.phase_set_1b, rep.indels[0].phase_set_1b);
-    assert!(snp.phase_set_1b.is_some());
+    assert!(snp.phase_set_1b.is_some() && rep.indels[1].phase_set_1b.is_none());
+    let tx_s = mk_tx("G_S", "GS", SpliceStrand::Forward, vec![(8_000, 9_000)]);
+    let qidx = GeneQuantIndex::build(1, &[tx_s]);
+    let mut calls = vec![CalledVariant::from_discovered_snp(snp)];
+    calls.extend(rep.indels.iter().map(CalledVariant::from_discovered_indel));
+    let recs = qidx.quantify_batch(&AlignBatchSummary {
+        variant_calls: calls,
+        ..AlignBatchSummary::default()
+    });
+    assert_eq!(recs[0].h1_alt_count + recs[0].h2_ref_count, 8);
+}
+
+#[test]
+fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
+    use crate::aligner_long::{idx as s4_idx, jn as s4_junc, make_aln as s4_aln, sp as s4_sp};
+    use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
+    use pulsar_core::phasing_indel::DiscoveredRnaIndel;
 
     let mnp = DiscoveredRnaIndel {
         chrom_id: 0,
@@ -464,12 +483,6 @@ fn phasing_single_exon_on_gtf_chrom_5p_clip_and_singleton_linked_indel_work() {
         CalledVariant::from_discovered_indel(&mnp).classification,
         VariantClassification::Other
     );
-}
-
-#[test]
-fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
-    use crate::aligner_long::{idx as s4_idx, jn as s4_junc, make_aln as s4_aln, sp as s4_sp};
-    use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
 
     let mut r = mk_ref(6_000);
     r[1_400..1_402].copy_from_slice(b"GT");

@@ -208,13 +208,16 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
             && variants[i].phase_set_1b.is_none()
         {
             if d.pos_0b.abs_diff(variants[i].pos_0b) < 300 && variants[i].gq > 0 {
-                (variants[i].phase_set_1b, variants[i].alt_on_hap1) = (Some(ps), true);
+                variants[i].alt_on_hap1 = true;
             } else {
                 (d.phase_set_1b, d.alt_on_hap1) = (None, false);
             }
         }
     }
-    variants.retain(|v| v.gq > 0);
+    variants.retain_mut(|v| {
+        v.phase_set_1b = v.phase_set_1b.or(v.alt_on_hap1.then_some(v.pos_0b + 1));
+        v.gq > 0
+    });
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
     let exonic_spans: Vec<(u8, u32, u32)> = alignments
         .iter()
@@ -333,12 +336,8 @@ fn scan_read_exon_mismatches(
             q_est = q_est.saturating_add(sp_len);
             continue;
         };
-        let lo_m = if sp_idx == 0 { 4 } else { sj_margin as usize };
-        let hi_m = if sp_idx + 1 == n_spans {
-            4
-        } else {
-            sj_margin as usize
-        };
+        let lo_m = [sj_margin as usize, 4][usize::from(sp_idx == 0)];
+        let hi_m = [sj_margin as usize, 4][usize::from(sp_idx + 1 == n_spans)];
         q_est = scan_anchored_exon(
             chr,
             seq,
