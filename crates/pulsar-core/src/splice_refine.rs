@@ -1,8 +1,5 @@
-//! Advanced splice-junction refinement (`v0.5.0`):
-//! 1. **"1.1-Pass" Deferred Soft-Clip Rescue** (rescues `5..24 bp` terminal overhangs on novel junctions).
-//! 2. **Seedless `AG..GT` Gap-Bridge Micro-Exon Scanner** (resolves unannotated `3..27 bp` internal micro-exons).
-//! 3. **Bayesian `MaxEnt` PWM Splice Scoring & `ESPRESSO_C` Cohort Junction Snapping** (eliminates ONT `±1..10 bp` jitter).
-//! 4. **Split-Chain Chimeric Gene Fusion (`SA:Z`) & Circular RNA (`circRNA` Back-Splicing `BSJ`) Detection**.
+//! Advanced splice-junction refinement (`v0.5.0`): deferred soft-clip rescue (`1.1-Pass`),
+//! seedless `AG..GT` micro-exon scanning, `MaxEnt` PWM snapping, and fusion/`circRNA` `BSJ` detection.
 
 use std::cmp::Reverse;
 
@@ -70,12 +67,8 @@ pub fn score_splice_motif_pwm(
     if d + 6 > ref_seq.len() || a < 16 || a + 4 > ref_seq.len() || d < 3 {
         return 0.0;
     }
-    let core = (
-        ref_seq[d].to_ascii_uppercase(),
-        ref_seq[d + 1].to_ascii_uppercase(),
-        ref_seq[a - 2].to_ascii_uppercase(),
-        ref_seq[a - 1].to_ascii_uppercase(),
-    );
+    let up = |i: usize| ref_seq[i].to_ascii_uppercase();
+    let core = (up(d), up(d + 1), up(a - 2), up(a - 1));
     let is_rev = match strand {
         SpliceStrand::Reverse => true,
         SpliceStrand::Forward => false,
@@ -110,17 +103,18 @@ fn score_forward_pwm(ref_seq: &[u8], d: usize, a: usize, core: (u8, u8, u8, u8))
             score += w;
         }
     }
-    if matches!(ref_seq[d + 2].to_ascii_uppercase(), b'A' | b'G') {
-        score += 0.8;
-    }
+    score += if matches!(ref_seq[d + 2].to_ascii_uppercase(), b'A' | b'G') {
+        0.8
+    } else {
+        0.0
+    };
     let pyr = ref_seq[a.saturating_sub(16)..a.saturating_sub(3)]
         .iter()
         .filter(|&&b| matches!(b.to_ascii_uppercase(), b'C' | b'T'))
         .count();
     #[expect(clippy::cast_precision_loss, reason = "pyr count <= 13")]
-    {
-        score + (pyr as f32) * 0.2
-    }
+    let res = score + (pyr as f32) * 0.2;
+    res
 }
 
 #[inline]
@@ -145,9 +139,8 @@ fn score_reverse_pwm(ref_seq: &[u8], d: usize, a: usize, core: (u8, u8, u8, u8))
         .filter(|&&b| matches!(b.to_ascii_uppercase(), b'A' | b'G'))
         .count();
     #[expect(clippy::cast_precision_loss, reason = "pur count <= 13")]
-    {
-        score + (pur as f32) * 0.2
-    }
+    let res = score + (pur as f32) * 0.2;
+    res
 }
 
 /// Run the 4-stage splice refinement pipeline (`ESPRESSO_C` snapping, micro-exon recovery,
@@ -166,20 +159,19 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
     if snapped_junctions > 0 && had_cigar.iter().any(|&h| h) {
-        reads
-            .par_iter()
-            .zip(alignments.par_iter_mut())
-            .zip(&had_cigar)
-            .for_each(|((read, aln_opt), &had)| {
-                if had
-                    && let Some(aln) = aln_opt.as_mut()
-                    && aln.cigar.is_empty()
-                    && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
-                {
-                    let seq = orient_seq(read.as_ref(), aln.is_rc);
-                    populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
-                }
-            });
+        for ((read, aln_opt), &had) in reads.iter().zip(alignments.iter_mut()).zip(&had_cigar) {
+            if had
+                && let Some(aln) = aln_opt.as_mut()
+                && aln.cigar.is_empty()
+                && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
+            {
+                populate_long_alignment_cigar(
+                    &chr.ref_seq,
+                    &orient_seq(read.as_ref(), aln.is_rc),
+                    aln,
+                );
+            }
+        }
     }
     let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
     SpliceRefineReport {
@@ -256,12 +248,9 @@ fn should_keep_unsnapped(
         return true;
     }
     let dist = c_don.abs_diff(d_pos) + c_acc.abs_diff(a_pos);
-    if is_can && (3..=15).contains(&dist) {
-        let own_pwm = score_splice_motif_pwm(ref_seq, d_pos, a_pos, orig_st);
-        let strong_pwm = score_splice_motif_pwm(ref_seq, c_don, c_acc, c_st);
-        return own_pwm > 0.0 && own_pwm + 4.0 >= strong_pwm;
-    }
-    false
+    let own_pwm = score_splice_motif_pwm(ref_seq, d_pos, a_pos, orig_st);
+    let strong_pwm = score_splice_motif_pwm(ref_seq, c_don, c_acc, c_st);
+    is_can && (3..=15).contains(&dist) && own_pwm > 0.0 && own_pwm + 4.0 >= strong_pwm
 }
 
 type JuncCountMap = FxHashMap<(u8, u32, u32), (u32, SpliceStrand)>;
@@ -327,8 +316,14 @@ pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
         if let (Some(aln), Some((cid, i, me_pos, me_end, st))) = (aln_opt.as_mut(), cand_opt)
             && let Some(chr) = index.chroms.get(usize::from(cid))
         {
-            let is_gtf = chr.annotated_acceptors.iter().any(|&(a, _, _)| a == me_pos)
-                && chr.annotated_donors.iter().any(|&(d, _, _)| d == me_end);
+            let is_gtf = chr
+                .annotated_acceptors
+                .binary_search_by_key(&me_pos, |&(a, _, _)| a)
+                .is_ok()
+                && chr
+                    .annotated_donors
+                    .binary_search_by_key(&me_end, |&(d, _, _)| d)
+                    .is_ok();
             if counts.get(&(cid, me_pos, me_end)).copied().unwrap_or(0) >= 2 || is_gtf {
                 insert_microexon_into_aln(aln, i, me_pos, me_end, st);
                 let seq = orient_seq(read.as_ref(), aln.is_rc);
@@ -543,7 +538,7 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     alignments: &[Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
-    let supp_hits: Vec<(usize, usize, bool, LongReadAlignment)> = reads
+    let supp_hits: Vec<(usize, usize, usize, bool, LongReadAlignment)> = reads
         .par_iter()
         .zip(alignments.par_iter())
         .enumerate()
@@ -566,17 +561,17 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
             (!is_low_complexity_tail(sub_seq))
                 .then(|| align_long_read(index, sub_seq, cfg))
                 .flatten()
-                .map(|sub_aln| (r_idx, split_q, is_head, sub_aln))
+                .map(|sub_aln| (r_idx, split_q, seq.len(), is_head, sub_aln))
         })
         .collect();
 
     let mut fusions = Vec::new();
     let mut bsj_counts: FxHashMap<(u8, u32, u32, SpliceStrand), u32> = FxHashMap::default();
-    for &(r_idx, split_q, is_head, ref sub_aln) in &supp_hits {
+    for &(r_idx, split_q, seq_len, is_head, ref sub_aln) in &supp_hits {
         if let Some(aln) = alignments.get(r_idx).and_then(Option::as_ref) {
             classify_supplementary_split(
                 index,
-                (r_idx, split_q, is_head),
+                (r_idx, split_q, seq_len, is_head),
                 (aln, sub_aln),
                 (&mut fusions, &mut bsj_counts),
             );
@@ -603,14 +598,18 @@ type SplitOut<'a> = (
 
 fn classify_supplementary_split(
     index: &VariantSplicedIndex,
-    (r_idx, split_q, is_head): (usize, usize, bool),
+    (r_idx, split_q, seq_len, is_head): (usize, usize, usize, bool),
     (primary, supp): (&LongReadAlignment, &LongReadAlignment),
     (fusions, bsj_counts): SplitOut<'_>,
 ) {
     if supp.mapq < 20 {
         return;
     }
-    let (s5, s3) = [(primary, supp), (supp, primary)][usize::from(is_head)];
+    let actual_supp_rc = primary.is_rc ^ supp.is_rc;
+    let ((s5, rc5), (s3, rc3)) = [
+        ((primary, primary.is_rc), (supp, actual_supp_rc)),
+        ((supp, actual_supp_rc), (primary, primary.is_rc)),
+    ][usize::from(is_head)];
     if supp.chrom_id == primary.chrom_id
         && !supp.is_rc
         && s3.end <= s5.start
@@ -631,28 +630,33 @@ fn classify_supplementary_split(
             .chroms
             .get(usize::from(supp.chrom_id))
             .map_or("chr?", |c| c.name.as_str());
-        let actual_supp_rc = primary.is_rc ^ supp.is_rc;
         let st_c = ['+', '-'][usize::from(actual_supp_rc)];
+        let lead = (if is_head { 0 } else { split_q }) + supp.q_start as usize;
         let m = (supp.q_end.saturating_sub(supp.q_start) as usize).max(1);
-        let cig = if supp.is_rc {
-            format!("{m}M{split_q}S")
-        } else {
-            format!("{split_q}S{m}M")
+        let tail = seq_len.saturating_sub(lead + m);
+        let (l_c, r_c) = [(lead, tail), (tail, lead)][usize::from(supp.is_rc)];
+        let clip_s = |n: usize| {
+            if n > 0 {
+                format!("{n}S")
+            } else {
+                String::new()
+            }
         };
+        let (ls, rs) = (clip_s(l_c), clip_s(r_c));
         let sa_tag = format!(
-            "SA:Z:{chr_b},{},{st_c},{cig},{},0;",
+            "SA:Z:{chr_b},{},{st_c},{ls}{m}M{rs},{},0;",
             supp.start + 1,
             supp.mapq
         );
         let st = |rc: bool| [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(rc)];
         fusions.push(FusionCandidate {
             read_idx: r_idx,
-            chrom_a: primary.chrom_id,
-            breakpoint_a_0b: primary.end,
-            strand_a: st(primary.is_rc),
-            chrom_b: supp.chrom_id,
-            breakpoint_b_0b: supp.start,
-            strand_b: st(actual_supp_rc),
+            chrom_a: s5.chrom_id,
+            breakpoint_a_0b: s5.end,
+            strand_a: st(rc5),
+            chrom_b: s3.chrom_id,
+            breakpoint_b_0b: s3.start,
+            strand_b: st(rc3),
             split_query_offset: u32::try_from(split_q).unwrap_or(0),
             sa_tag,
         });
@@ -661,19 +665,20 @@ fn classify_supplementary_split(
 
 fn is_low_complexity_tail(seq: &[u8]) -> bool {
     let n = seq.len().min(32);
-    let cnt = |c: u8| count_mm(&seq[..n], &vec![c; n]);
-    n == 0 || (n - cnt(b'A')) * 4 >= n * 3 || (n - cnt(b'T')) * 4 >= n * 3
+    let cnt = |c: u8| {
+        seq[..n]
+            .iter()
+            .filter(|b| b.eq_ignore_ascii_case(&c))
+            .count()
+    };
+    n == 0 || cnt(b'A') * 4 >= n * 3 || cnt(b'T') * 4 >= n * 3
 }
 
 #[inline]
 fn aln_query_bounds(aln: &LongReadAlignment, seq_len: usize) -> (usize, usize) {
     let q_start = (aln.q_start as usize).min(seq_len);
     let sum_len: usize = aln.spans.iter().map(|s| (s.end - s.start) as usize).sum();
-    let q_end = if aln.q_end > aln.q_start {
-        aln.q_end as usize
-    } else {
-        q_start + sum_len
-    };
+    let q_end = [q_start + sum_len, aln.q_end as usize][usize::from(aln.q_end > aln.q_start)];
     (q_start, q_end.min(seq_len))
 }
 

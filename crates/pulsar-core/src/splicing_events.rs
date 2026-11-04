@@ -142,11 +142,11 @@ fn find_se_cassette_for_pair(
     let (d1, a1, n_in1, a2, n_skip) = pair;
     let start_idx = donors.partition_point(|&d| d <= a1);
     for &d2 in &donors[start_idx..] {
-        if d2 >= a2 || (d2 - a1) > max_exon_len {
+        if d2 >= a2
+            || (d2 - a1) > max_exon_len
+            || has_internal_intron(adj, &donors[start_idx..], d2)
+        {
             break;
-        }
-        if has_internal_intron(adj, &donors[start_idx..], d2) {
-            continue;
         }
         let Some(edges_d2) = adj.get(&d2) else {
             continue;
@@ -232,13 +232,17 @@ fn find_mxe_for_acceptors(
     let (d1, a1, cnt_first, a2, cnt_alt) = branches;
     let idx_a = donors.partition_point(|&d| d <= a1);
     let idx_b = donors.partition_point(|&d| d <= a2);
+    let end_b = donors[idx_b..]
+        .iter()
+        .take_while(|&&d2p| {
+            (d2p - a2) <= max_exon_len && !has_internal_intron(adj, &donors[idx_b..], d2p)
+        })
+        .count();
 
     for &d1p in &donors[idx_a..] {
-        if d1p >= a2 || (d1p - a1) > max_exon_len {
+        if d1p >= a2 || (d1p - a1) > max_exon_len || has_internal_intron(adj, &donors[idx_a..], d1p)
+        {
             break;
-        }
-        if has_internal_intron(adj, &donors[idx_a..], d1p) {
-            continue;
         }
         let Some(edges_a) = adj.get(&d1p) else {
             continue;
@@ -246,13 +250,7 @@ fn find_mxe_for_acceptors(
         if edges_a.binary_search_by_key(&a2, |&(acc, _)| acc).is_ok() {
             continue;
         }
-        for &d2p in &donors[idx_b..] {
-            if (d2p - a2) > max_exon_len {
-                break;
-            }
-            if has_internal_intron(adj, &donors[idx_b..], d2p) {
-                continue;
-            }
+        for &d2p in &donors[idx_b..idx_b + end_b] {
             let Some(edges_b) = adj.get(&d2p) else {
                 continue;
             };

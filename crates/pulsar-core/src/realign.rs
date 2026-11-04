@@ -493,7 +493,7 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
     lo.spans[lo_idx] = merge_span_pair(lo.spans[lo_idx], hi_first);
     #[expect(clippy::cast_possible_truncation, reason = "lo_idx < MAX_MATE_SPANS")]
     {
-        lo.span_cnt = (lo_idx + 1) as u8;
+        (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, lo.junc_cnt.min(lo_idx as u8));
     }
     for &sp in &hi.spans[1..hi_n] {
         let idx = usize::from(lo.span_cnt);
