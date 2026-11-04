@@ -14,7 +14,7 @@ use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const OVERHANG_XDROP: i32 = 9;
-const DENOVO_SCAN_BP: usize = 12_288;
+const DENOVO_SCAN_BP: usize = 16_384;
 
 pub(crate) struct CoreContext<'a> {
     pub(crate) chr: &'a IndexedChrom,
@@ -190,7 +190,7 @@ fn skip_denovo_overhang(
     let core_len = core.1 - core.0;
     best_ed.is_some_and(|e| e <= 1)
         || rem < 5
-        || core_len * 2 < usize::from(ctx.read.len)
+        || core_len < 32
         || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + ((core_len * 3) >> 7)
 }
 

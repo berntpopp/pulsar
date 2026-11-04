@@ -23,7 +23,13 @@ pub(crate) fn detect_git_state() -> (String, bool) {
     let sha = runtime_sha.unwrap_or_else(|| env!("PULSAR_GIT_SHA").to_owned());
 
     let runtime_dirty = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            ":(exclude)results/",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())

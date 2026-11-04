@@ -687,7 +687,7 @@ fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> boo
     let end = pos + k;
     segs.iter().skip(1).any(|s| {
         let seam = usize::from(s.tpl_offset);
-        end + k >= seam && pos <= seam + k
+        end + 96 >= seam && pos <= seam + 96
     })
 }
 

@@ -164,6 +164,7 @@ fn parse_bench_args(
 ) -> Result<(CustomGenomeBenchSpec, LongBenchExtras, Option<PathBuf>), CliError> {
     let mut spec = CustomGenomeBenchSpec::default();
     let mut extras = LongBenchExtras::default();
+    extras.config.threads = 0;
     let (mut has_fasta, mut json_out, mut idx) = (false, None, 0usize);
     while idx < args.len() {
         let flag = args[idx].as_str();
@@ -231,7 +232,11 @@ fn write_json_with_sidecars(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     fs::write(path, json_text)?;
-    provenance::write_provenance_sidecars(path, subcommand, config, started_unix, wall_s)?;
+    let mut resolved = config.clone();
+    if resolved.threads == 0 {
+        resolved.threads = pulsar_core::index::rayon::current_num_threads();
+    }
+    provenance::write_provenance_sidecars(path, subcommand, &resolved, started_unix, wall_s)?;
     Ok(())
 }
 
@@ -300,7 +305,10 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
         allow_dirty: false,
         output: None,
         repo_root: env::current_dir()?,
-        config: PulsarConfig::default(),
+        config: PulsarConfig {
+            threads: 0,
+            ..PulsarConfig::default()
+        },
     };
     let mut idx = 0;
     while idx < args.len() {
@@ -582,13 +590,8 @@ fn exec_h7(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };
-    persist_and_print(
-        opts,
-        sha,
-        &spec,
-        &serde_json::to_value(&r)?,
-        &r.markdown_summary(),
-    )
+    let val = serde_json::to_value(&r)?;
+    persist_and_print(opts, sha, &spec, &val, &r.markdown_summary())
 }
 
 fn exec_h8(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
@@ -603,13 +606,8 @@ fn exec_h8(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };
-    persist_and_print(
-        opts,
-        sha,
-        &spec,
-        &serde_json::to_value(&r)?,
-        &r.markdown_summary(),
-    )
+    let val = serde_json::to_value(&r)?;
+    persist_and_print(opts, sha, &spec, &val, &r.markdown_summary())
 }
 
 fn exec_h9(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
@@ -623,13 +621,8 @@ fn exec_h9(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };
-    persist_and_print(
-        opts,
-        sha,
-        &spec,
-        &serde_json::to_value(&r)?,
-        &r.markdown_summary(),
-    )
+    let val = serde_json::to_value(&r)?;
+    persist_and_print(opts, sha, &spec, &val, &r.markdown_summary())
 }
 
 fn resolve_smoke_out_path(out_p: &Path, target: SmokeTarget, stem: &str) -> PathBuf {
