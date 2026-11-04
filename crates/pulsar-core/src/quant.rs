@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{AlignBatchSummary, FragmentLocus};
@@ -142,7 +143,9 @@ impl GeneQuantIndex {
             }
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
                 let ex = &self.genes[g_idx as usize].union_exons;
-                let ov = if loc.is_spliced || span > SPLICED_SPAN_THRESHOLD {
+                let ov = if (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD)
+                    && span > 2 * ENDPOINT_PROBE_BP
+                {
                     let ov5 = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP);
                     let ov3 = exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
                     ov5 + ov3
@@ -163,27 +166,33 @@ impl GeneQuantIndex {
     pub fn lookup_pos(&self, chrom_id: u8, pos_0b: u32) -> Option<u32> {
         let q_end = pos_0b.saturating_add(1);
         let mut best: Option<((u32, u32, u32), u32)> = None;
-        for &g_idx in self.bin_candidates(chrom_id, pos_0b >> BIN_SHIFT) {
-            let g = &self.genes[g_idx as usize];
-            let ex = exon_overlap(&g.union_exons, pos_0b, q_end);
-            let near = exon_overlap(
-                &g.union_exons,
-                pos_0b.saturating_sub(50),
-                pos_0b.saturating_add(51),
-            );
-            if ex > 0 || near > 0 || (pos_0b >= g.start && pos_0b < g.end) {
-                let key = (ex, near, u32::from(g.union_exons.len() > 1));
-                if best.is_none_or(|(b_k, _)| key > b_k) {
-                    best = Some((key, g_idx));
+        let bins =
+            (pos_0b.saturating_sub(50) >> BIN_SHIFT)..=(pos_0b.saturating_add(50) >> BIN_SHIFT);
+        for bin in bins {
+            for &g_idx in self.bin_candidates(chrom_id, bin) {
+                let g = &self.genes[g_idx as usize];
+                let ex = exon_overlap(&g.union_exons, pos_0b, q_end);
+                let near = exon_overlap(
+                    &g.union_exons,
+                    pos_0b.saturating_sub(50),
+                    pos_0b.saturating_add(51),
+                );
+                if ex > 0 || near > 0 || (pos_0b >= g.start && pos_0b < g.end) {
+                    let key = (ex, near, u32::from(g.union_exons.len() > 1));
+                    if best.is_none_or(|(b_k, _)| key > b_k) {
+                        best = Some((key, g_idx));
+                    }
                 }
             }
         }
         best.map(|(_, idx)| idx).or_else(|| {
-            self.genes
+            let lo = self.genes.partition_point(|g| g.chrom_id < chrom_id);
+            self.genes[lo..]
                 .iter()
+                .take_while(|g| g.chrom_id == chrom_id && g.start <= pos_0b)
                 .enumerate()
-                .find(|(_, g)| g.chrom_id == chrom_id && pos_0b >= g.start && pos_0b < g.end)
-                .and_then(|(i, _)| u32::try_from(i).ok())
+                .find(|(_, g)| pos_0b < g.end)
+                .and_then(|(i, _)| u32::try_from(lo + i).ok())
         })
     }
 
@@ -287,7 +296,9 @@ impl GeneQuantIndex {
 
     pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
         let mut best: Option<(u32, u32)> = None;
-        for bin in [d.saturating_sub(1) >> BIN_SHIFT, a >> BIN_SHIFT] {
+        let d_bins = (d.saturating_sub(50) >> BIN_SHIFT)..=(d.saturating_add(50) >> BIN_SHIFT);
+        let a_bins = (a.saturating_sub(50) >> BIN_SHIFT)..=(a.saturating_add(50) >> BIN_SHIFT);
+        for bin in d_bins.chain(a_bins) {
             for &g_idx in self.bin_candidates(chrom_id, bin) {
                 let g = &self.genes[g_idx as usize];
                 let ov = exon_overlap(&g.union_exons, d.saturating_sub(50), d)
@@ -546,6 +557,7 @@ pub(crate) fn evaluate_junction_cohort_loo(
 #[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
 pub(crate) fn eval_sample_rows_at_key(
     rows: &[Fraser2JaccardRow],
+    acc_map: &FxHashMap<(u8, u32), (u32, u32)>,
     key: PackedJunctionKey,
     pseudocount: f64,
 ) -> (Fraser2JaccardRow, u32) {
@@ -564,12 +576,7 @@ pub(crate) fn eval_sample_rows_at_key(
         .get(d_idx)
         .filter(|r| (r.key.chrom_id(), r.key.donor_pos()) == (cid, d))
         .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
-    let c_lo = rows.partition_point(|r| r.key.chrom_id() < cid);
-    let (a_sum, u_a) = rows[c_lo..]
-        .iter()
-        .take_while(|r| r.key.chrom_id() == cid)
-        .find(|r| r.key.acceptor_pos() == a)
-        .map_or((0, 0), |r| (r.acceptor_split_sum, r.unsplit_acceptor));
+    let (a_sum, u_a) = acc_map.get(&(cid, a)).copied().unwrap_or((0, 0));
     let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
     let denom = (denom_raw as f64) + 2.0 * pseudocount;
     let jaccard = if denom > 0.0 && denom_raw > 0 {

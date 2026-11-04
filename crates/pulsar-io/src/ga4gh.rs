@@ -419,7 +419,7 @@ pub fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
 }
 
 pub(crate) fn push_span_indels(
-    indels: [(u8, i8); 2],
+    indels: [(u16, i8); 2],
     n_ind: usize,
     span_info: (u32, u32, bool),
     state: &mut (u32, usize),

@@ -676,6 +676,7 @@ mod tests {
             ref_seq: r.clone(),
             alt_seq: Vec::new(),
             blocks: Vec::new(),
+            het_snps: Vec::new(),
             annotated_donors: vec![(1500, 4000, st)],
             annotated_acceptors: vec![(4000, 1500, st)],
         };
