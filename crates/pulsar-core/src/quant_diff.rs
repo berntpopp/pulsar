@@ -336,7 +336,6 @@ pub(crate) fn accumulate_combined_ase(
     let n_genes = index.genes.len();
     let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
     let mut unphased_best = vec![(0u32, 0u32, 0u32); n_genes];
-
     for v in variant_calls {
         if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
             && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
@@ -354,12 +353,10 @@ pub(crate) fn accumulate_combined_ase(
             }
         }
     }
-
     let mut var_ase: Vec<(u32, u32, Vec<u32>)> = unphased_best
         .into_iter()
         .map(|(p, h1, h2)| (h1, h2, if h1 + h2 > 0 { vec![p] } else { Vec::new() }))
         .collect();
-
     for ((g_idx, _ps), mut sites) in phased_blocks {
         let (h1, h2, pos_v) = sum_non_overlapping_phase_block(&mut sites);
         let cur = &var_ase[g_idx as usize];
@@ -367,7 +364,6 @@ pub(crate) fn accumulate_combined_ase(
             var_ase[g_idx as usize] = (h1, h2, pos_v);
         }
     }
-
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
@@ -655,14 +651,15 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64) {
         let n = xs.len() as f64;
         let m = xs.iter().map(|&x| (x + 1.0).log2()).sum::<f64>() / n;
         let ss: f64 = xs.iter().map(|&x| ((x + 1.0).log2() - m).powi(2)).sum();
-        (n, m, (ss + 2.0 * 0.015) / ((n - 1.0).max(0.0) + 2.0))
+        let df_g = (n - 1.0).max(0.0) + 2.0;
+        (n, m, (ss + 2.0 * 0.015) / df_g, df_g)
     };
-    let ((n0, m0, var0), (n1, m1, var1)) = (log_stats(c_tpms), log_stats(k_tpms));
+    let ((n0, m0, var0, df0), (n1, m1, var1, df1)) = (log_stats(c_tpms), log_stats(k_tpms));
     let (se0, se1) = (var0 / n0, var1 / n1);
     let t_stat = (m1 - m0) / (se0 + se1).sqrt().max(1e-6);
-    let df_den = se0.powi(2) / (n0 - 1.0).max(1.0) + se1.powi(2) / (n1 - 1.0).max(1.0);
+    let df_den = se0.powi(2) / df0 + se1.powi(2) / df1;
     let df_ws = ((se0 + se1).powi(2) / df_den.max(1e-12)).max(1.0);
-    let df = [(n0 + n1 - 2.0).max(1.0), df_ws][usize::from(df_den > 1e-12)];
+    let df = [df0 + df1, df_ws][usize::from(df_den > 1e-12)];
     (t_stat, student_t_two_sided_p(t_stat, df))
 }
 

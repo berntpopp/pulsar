@@ -125,7 +125,7 @@ fn prune_non_het_edges_and_resolve(
     }
     let het_comps = connected_components(adj);
     for comp in &het_comps {
-        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 20)) {
+        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 55)) {
             solve_component_mec(comp, adj, variants);
         }
     }
@@ -154,7 +154,7 @@ fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: boo
         v.class = VariantClass::RnaEditAtoI;
     } else if is_ctou {
         v.class = VariantClass::RnaEditCtoU;
-    } else if whole_genome && v.gq < 55 {
+    } else if whole_genome {
         v.gq = 0;
     }
 }
