@@ -320,7 +320,12 @@ fn refine_5p_terminal_bound(
     let (r_left, c_left) = free_end_extension_len(&seq[q_lo..qa0], &t_left, true);
     let mut new_qs = qa0.saturating_sub(r_left);
     let mut g0 = g_pad_start + t_left.len().saturating_sub(c_left);
-    while aln.is_rc && new_qs > 24 && g0 > 0 && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T') {
+    while aln.is_rc
+        && new_qs > 24
+        && g0 > 0
+        && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T')
+        && seq[new_qs - 1].eq_ignore_ascii_case(&b'T')
+    {
         (new_qs, g0) = (new_qs - 1, g0 - 1);
     }
     if let Ok(g0_u32) = u32::try_from(g0)
@@ -361,6 +366,7 @@ fn refine_3p_terminal_bound(
         && seq.len().saturating_sub(new_qe) > 24
         && g_end < ref_seq.len()
         && ref_seq[g_end].eq_ignore_ascii_case(&b'A')
+        && seq[new_qe].eq_ignore_ascii_case(&b'A')
     {
         (new_qe, g_end) = (new_qe + 1, g_end + 1);
     }
@@ -677,16 +683,6 @@ pub(crate) fn find_9mer_in_window(
         (q_lo..=q_hi.min(seq.len() - 9))
             .find(|&q| seq[q..q + 9].eq_ignore_ascii_case(&ref_seq[r_start..r_start + 9]))
     })?
-}
-
-pub(crate) fn find_exon_b_q_offset(
-    ref_seq: &[u8],
-    seq: &[u8],
-    span_b: &AlignedSpan,
-    q_min: usize,
-) -> Option<usize> {
-    let win = if q_min == 0 { 320 } else { 32 };
-    find_9mer_in_window(ref_seq, seq, span_b.start as usize, (q_min, q_min + win))
 }
 
 #[inline]
