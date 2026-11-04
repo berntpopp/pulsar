@@ -323,6 +323,196 @@ pub fn atomic_cursor_bin_baseline(
     })
 }
 
+pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
+
+impl crate::aligner::MateAlignment {
+    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
+    #[inline]
+    pub const fn set_extra_indel(&mut self, r_pos: u16, delta: i8) {
+        use crate::aligner::MAX_MATE_SPANS;
+        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
+            let tail = self.spans[MAX_MATE_SPANS - 1];
+            let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
+                tail.start & 0xFFFF_0000
+            } else {
+                0
+            };
+            self.spans[MAX_MATE_SPANS - 1] = crate::splicing::AlignedSpan::new(
+                hi16 | (r_pos as u32),
+                delta.cast_unsigned() as u32,
+                EXTRA_INDEL_TAG,
+            );
+        }
+    }
+
+    /// Return up to two inline indels `(r_pos_u16, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "u16/u8 bitfield unpacking")]
+    pub const fn indels_u16(&self) -> ([(u16, i8); 2], usize) {
+        use crate::aligner::MAX_MATE_SPANS;
+        if self.indel_delta == 0 {
+            return ([(0, 0); 2], 0);
+        }
+        let tail = self.spans[MAX_MATE_SPANS - 1];
+        let has_tag =
+            (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG;
+        let r1 = if self.indel_r_pos == u8::MAX && has_tag && (tail.start >> 16) != 0 {
+            (tail.start >> 16) as u16
+        } else {
+            self.indel_r_pos as u16
+        };
+        let first = (r1, self.indel_delta);
+        if has_tag {
+            let second = ((tail.start & 0xFFFF) as u16, (tail.end as u8).cast_signed());
+            if second.1 != 0 {
+                return if first.0 <= second.0 {
+                    ([first, second], 2)
+                } else {
+                    ([second, first], 2)
+                };
+            }
+        }
+        ([first, (0, 0)], 1)
+    }
+
+    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "saturated <= 255")]
+    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
+        let (arr, n) = self.indels_u16();
+        let r0 = if arr[0].0 > 255 { 255 } else { arr[0].0 as u8 };
+        let r1 = if arr[1].0 > 255 { 255 } else { arr[1].0 as u8 };
+        ([(r0, arr[0].1), (r1, arr[1].1)], n)
+    }
+
+    /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).
+    #[inline]
+    #[must_use]
+    pub const fn sub_edits(&self) -> u8 {
+        let (arr, _) = self.indels_u16();
+        let indel_bp = arr[0]
+            .1
+            .unsigned_abs()
+            .saturating_add(arr[1].1.unsigned_abs());
+        self.core_edits.saturating_sub(indel_bp)
+    }
+}
+
+impl crate::realign::SplicedLocusTemplate {
+    #[inline]
+    pub(crate) fn has_snp_in(&self, start: usize, len: usize) -> bool {
+        let mask = (1u64 << len) - 1;
+        let dl = Self::extract_u64(&self.ref_lo, start) ^ Self::extract_u64(&self.alt_lo, start);
+        let dh = Self::extract_u64(&self.ref_hi, start) ^ Self::extract_u64(&self.alt_hi, start);
+        ((dl | dh) & mask) != 0
+    }
+
+    pub(crate) fn decode_chunk(
+        &self,
+        start: usize,
+        len: usize,
+        use_alt: bool,
+    ) -> crate::seq::PackedRead2Bit {
+        let (pl, ph) = if use_alt {
+            (&self.alt_lo, &self.alt_hi)
+        } else {
+            (&self.ref_lo, &self.ref_hi)
+        };
+        let (mut seq_lo, mut seq_hi, mut hq_mask, mut n_mask) = ([0; 3], [0; 3], [0; 3], [0; 3]);
+        for w in 0..len.div_ceil(64) {
+            let valid = (len - w * 64).min(64);
+            let (off, mask) = (start + w * 64, u64::MAX >> (64 - valid));
+            (seq_lo[w], seq_hi[w]) = (
+                Self::extract_u64(pl, off) & mask,
+                Self::extract_u64(ph, off) & mask,
+            );
+            hq_mask[w] = Self::extract_u64(&self.valid_mask, off) & mask;
+            n_mask[w] = (!hq_mask[w]) & mask;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "len <= 192 fits in u8")]
+        crate::seq::PackedRead2Bit {
+            seq_lo,
+            seq_hi,
+            hq_mask,
+            n_mask,
+            len: len as u8,
+        }
+    }
+}
+
+pub(crate) fn compute_template_diff_words(
+    tpl: &crate::realign::SplicedLocusTemplate,
+    read: &crate::seq::PackedRead2Bit,
+    diag: i32,
+) -> ([u64; 3], [u64; 3]) {
+    use crate::realign::SplicedLocusTemplate;
+    let (m, tpl_len) = (usize::from(read.len), tpl.valid_len());
+    let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
+    for w in 0..3 {
+        let base_i = w * 64;
+        let valid = m.saturating_sub(base_i).min(64);
+        if valid == 0 {
+            break;
+        }
+        let valid_mask = if valid >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let t_w = diag + i32::try_from(base_i).unwrap_or(0);
+        if let Ok(tu) = usize::try_from(t_w)
+            && tu + valid <= tpl_len
+        {
+            let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, tu);
+            let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, tu);
+            let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, tu);
+            let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, tu);
+            let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, tu);
+            let valid_both = (!read.n_mask[w]) & tv & valid_mask;
+            let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
+            let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
+            err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
+            alt_words[w] = (ref_diff & !alt_diff) & valid_both;
+        } else {
+            (err_words[w], alt_words[w]) = boundary_template_word(tpl, read, w, valid, t_w);
+        }
+    }
+    (err_words, alt_words)
+}
+
+fn boundary_template_word(
+    tpl: &crate::realign::SplicedLocusTemplate,
+    read: &crate::seq::PackedRead2Bit,
+    w: usize,
+    valid: usize,
+    t_w: i32,
+) -> (u64, u64) {
+    let (mut ew, mut aw) = (0u64, 0u64);
+    let tpl_len_i = i32::try_from(tpl.valid_len()).unwrap_or(0);
+    for b in 0..valid {
+        let ti = t_w + i32::try_from(b).unwrap_or(0);
+        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
+        let Ok(tu) = usize::try_from(ti) else {
+            ew |= 1u64 << b;
+            continue;
+        };
+        if !q_valid || ti >= tpl_len_i || ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) == 0 {
+            ew |= 1u64 << b;
+            continue;
+        }
+        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
+        let r_eq = (((tpl.ref_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
+            && (((tpl.ref_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
+        let a_eq = (((tpl.alt_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
+            && (((tpl.alt_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
+        ew |= u64::from(!r_eq && !a_eq) << b;
+        aw |= u64::from(!r_eq && a_eq) << b;
+    }
+    (ew, aw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

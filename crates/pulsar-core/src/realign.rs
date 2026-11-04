@@ -537,7 +537,7 @@ impl MateAlignment {
     #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "r_pos < 255 fits in u8")]
     pub const fn push_indel_u16(&mut self, r_pos: u16, delta: i8) {
-        use crate::index_simd::EXTRA_INDEL_TAG;
+        use crate::binning::EXTRA_INDEL_TAG;
         if delta == 0 {
             return;
         }
@@ -545,24 +545,15 @@ impl MateAlignment {
             if r_pos < 255 {
                 (self.indel_r_pos, self.indel_delta) = (r_pos as u8, delta);
             } else {
+                // ponytail: when all 6 spans slots are occupied (span_cnt == 6), an indel at r_pos >= 255 clamps to 255
                 (self.indel_r_pos, self.indel_delta) = (u8::MAX, delta);
                 if (self.span_cnt as usize) < MAX_MATE_SPANS {
                     self.spans[MAX_MATE_SPANS - 1] =
                         crate::splicing::AlignedSpan::new((r_pos as u32) << 16, 0, EXTRA_INDEL_TAG);
                 }
             }
-        } else if (self.span_cnt as usize) < MAX_MATE_SPANS {
-            let tail = self.spans[MAX_MATE_SPANS - 1];
-            let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
-                tail.start & 0xFFFF_0000
-            } else {
-                0
-            };
-            self.spans[MAX_MATE_SPANS - 1] = crate::splicing::AlignedSpan::new(
-                hi16 | (r_pos as u32),
-                delta.cast_unsigned() as u32,
-                EXTRA_INDEL_TAG,
-            );
+        } else {
+            self.set_extra_indel(r_pos, delta);
         }
     }
 

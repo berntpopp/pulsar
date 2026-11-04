@@ -522,7 +522,7 @@ pub(crate) fn try_full_virtual_gapped(
         {
             (c.indel_r_pos, c.indel_delta) = hit.indel1;
             if let Some((r2, d2)) = hit.indel2 {
-                c.set_extra_indel(r2, d2);
+                c.set_extra_indel(u16::from(r2), d2);
             }
             update_best_mate(best, c);
         }
@@ -657,7 +657,7 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
                 if mate.indel_delta == 0 {
                     (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
                 } else {
-                    mate.set_extra_indel(b_u8, delta);
+                    mate.set_extra_indel(u16::from(b_u8), delta);
                 }
                 mate.tier = RealignTier::Tier1AMicroWfa;
                 let new_alt = count_range_ones(&aw_0, r_j, b) + count_range_ones(&aw_r, b + ins, m);
