@@ -355,7 +355,7 @@ fn build_robust_logit_row(obs: &[(Fraser2JaccardRow, u32)], min_cov: u32) -> Opt
     Some(row)
 }
 
-fn power_iter_component(gram: &mut [f64], n: usize) -> (f64, Vec<f64>) {
+fn power_iter_component(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f64, Vec<f64>) {
     let mut v: Vec<f64> = (0..n)
         .map(|i| {
             #[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
@@ -369,6 +369,12 @@ fn power_iter_component(gram: &mut [f64], n: usize) -> (f64, Vec<f64>) {
         for (r, dst) in next.iter_mut().enumerate() {
             let row = &gram[r * n..(r + 1) * n];
             *dst = row.iter().zip(&v).map(|(&g, &x)| g * x).sum();
+        }
+        for pv in prev_vecs {
+            let dot: f64 = next.iter().zip(pv).map(|(&a, &b)| a * b).sum();
+            for (dst, &p) in next.iter_mut().zip(pv) {
+                *dst -= dot * p;
+            }
         }
         let norm = next.iter().map(|&x| x * x).sum::<f64>().sqrt();
         if norm <= 1e-12 {
@@ -430,7 +436,7 @@ pub(crate) fn extract_confounder_basis_streaming(
     let max_q = (n_samples >> 2).clamp(1, 5);
     let mut basis = Vec::new();
     for _ in 0..max_q {
-        let (lambda, vec) = power_iter_component(&mut gram, n_samples);
+        let (lambda, vec) = power_iter_component(&mut gram, n_samples, &basis);
         let max_w2 = vec.iter().map(|&x| x * x).fold(0.0_f64, f64::max);
         if lambda > 1.15 * mp_edge && (lambda / trace) >= 0.15 && max_w2 <= 0.45 {
             basis.push(vec);
@@ -680,5 +686,10 @@ mod tests {
         let svd_calls = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg));
         assert!(unadj_tp < 6 && svd_calls.len() == 6);
         assert!(tp.iter().all(|x| svd_calls.contains(x)));
+        let mut g = vec![4.0, 2.0, 0.0, 2.0, 3.0, 1.0, 0.0, 1.0, 2.0];
+        let (_, v0) = power_iter_component(&mut g, 3, &[]);
+        let (_, v1) = power_iter_component(&mut g, 3, std::slice::from_ref(&v0));
+        let dot: f64 = v0.iter().zip(&v1).map(|(a, b)| a * b).sum();
+        assert!(dot.abs() < 1e-12);
     }
 }

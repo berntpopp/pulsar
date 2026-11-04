@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
-use crate::aligner_long_cigar::{find_9mer_in_window, orient_seq};
+use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
@@ -45,16 +45,16 @@ struct IndelKey {
     alt_allele: Vec<u8>,
 }
 
-/// Discover, genotype, and phase `1..=15 bp` exonic indels and dense MNPs across aligned long reads.
+/// Discover, genotype, and phase `1..=15 bp` exonic indels and dense MNPs across oriented long reads.
 #[must_use]
 pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
-    reads: &[S],
+    oriented_reads: &[S],
     alignments: &[Option<LongReadAlignment>],
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
     cfg: &PhasingConfig,
 ) -> Vec<DiscoveredRnaIndel> {
-    let per_read: Vec<Vec<(IndelKey, SpliceStrand)>> = reads
+    let per_read: Vec<Vec<(IndelKey, SpliceStrand)>> = oriented_reads
         .par_iter()
         .zip(alignments.par_iter())
         .map(|(read, aln_opt)| {
@@ -64,10 +64,9 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
             let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
                 return Vec::new();
             };
-            let seq = orient_seq(read.as_ref(), aln.is_rc);
             let strand = infer_read_tx_strand(chr, aln);
             let mut hits = Vec::new();
-            scan_read_indel_windows(chr, &seq, aln, strand, &mut hits);
+            scan_read_indel_windows(chr, read.as_ref(), aln, strand, &mut hits);
             hits
         })
         .collect();
@@ -111,9 +110,16 @@ fn genotype_indel_candidate(
     if alt_cnt < cfg.min_alt_count {
         return None;
     }
-    let strand = alt_reads
-        .first()
-        .map_or(SpliceStrand::Unknown, |&(_, st)| st);
+    let (mut fwd, mut rev) = (0u32, 0u32);
+    for &(_, st) in alt_reads {
+        fwd += u32::from(st == SpliceStrand::Forward);
+        rev += u32::from(st == SpliceStrand::Reverse);
+    }
+    let strand = match fwd.cmp(&rev) {
+        std::cmp::Ordering::Greater => SpliceStrand::Forward,
+        std::cmp::Ordering::Less => SpliceStrand::Reverse,
+        std::cmp::Ordering::Equal => SpliceStrand::Unknown,
+    };
     let (h1_alt, h2_alt, ps_opt) = resolve_indel_phase(alt_reads, read_ps_tags);
     let dp = total_cov.max(alt_cnt);
     let ref_cnt = dp.saturating_sub(alt_cnt);
@@ -154,7 +160,7 @@ fn scan_read_indel_windows(
     hits: &mut Vec<(IndelKey, SpliceStrand)>,
 ) {
     let ref_seq = &chr.ref_seq;
-    let mut q_cursor = 0usize;
+    let mut q_cursor = aln.q_start as usize;
     for (s_idx, span) in aln.spans.iter().enumerate() {
         let exon_len = (span.end - span.start) as usize;
         if exon_len < 28 || q_cursor + 20 >= seq.len() {
@@ -187,7 +193,7 @@ fn scan_read_indel_windows(
             r_cur = r_next;
             q_cur = q_next;
         }
-        q_cursor = q_cur.max(q_cursor + exon_len).min(seq.len());
+        q_cursor = (q_cur + (r_end - r_cur)).min(seq.len());
     }
 }
 
@@ -217,7 +223,7 @@ fn find_shifted_next_anchor(
 ) -> Option<(usize, usize)> {
     for step in [20usize, 28, 36, 48] {
         let r_target = r_cur + step;
-        if r_target + 9 > r_end || q_cur + step + 16 + 9 > seq.len() {
+        if r_target + 9 > r_end || q_cur + step + 9 > seq.len() {
             continue;
         }
         let probe = &ref_seq[r_target..r_target + 9];
@@ -445,7 +451,7 @@ fn anchor_start(
     q_hint: usize,
     is_first: bool,
 ) -> Option<usize> {
-    let lo = q_hint.saturating_sub(if is_first { 0 } else { 20 });
+    let lo = q_hint.saturating_sub(20);
     let hi = q_hint + if is_first { 320 } else { 32 };
     find_9mer_in_window(ref_seq, seq, r_start, (lo, hi))
 }
@@ -500,8 +506,10 @@ pub(crate) fn infer_gtf_site_strand(
     }
 }
 
+/// Compute `ln(Gamma(z))` via the 9-term Lanczos approximation with reflection for `z < 0.5`.
+#[must_use]
 #[expect(clippy::cast_precision_loss, reason = "Lanczos index fits in f64")]
-pub(crate) fn ln_gamma(z: f64) -> f64 {
+pub fn ln_gamma(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
         0.999_999_999_999_809_9,
         676.520_368_121_885_1,
@@ -594,7 +602,9 @@ pub(crate) fn estimate_beta_binomial_rho(bg_obs: &[(u32, u32, f64)], fallback_rh
     best_rho.clamp(1e-4, 0.5)
 }
 
-pub(crate) fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
+/// Compute the exact two-sided Beta-Binomial p-value for `k` successes in `n` trials given `(mu, rho)`.
+#[must_use]
+pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
     if n == 0 {
         return 1.0;
     }
@@ -658,13 +668,14 @@ mod tests {
             (&b"CATG"[..], &b"C"[..])
         );
 
-        let alt_reads = [(0usize, SpliceStrand::Forward), (1, SpliceStrand::Forward)];
+        let alt_reads = [(0usize, SpliceStrand::Unknown), (1, SpliceStrand::Forward)];
         let tags = [
             Some((100, HaplotypeTag::AltH1)),
             Some((100, HaplotypeTag::RefH2)),
         ];
         let indel = genotype_indel_candidate(key, &alt_reads, 6, &tags, &PhasingConfig::default())
             .expect("indel passes genotype thresholds");
+        assert_eq!(indel.strand, SpliceStrand::Forward);
         assert_eq!((indel.phase_set_1b, indel.alt_on_hap1), (None, false));
         let called = CalledVariant::from_discovered_indel(&indel);
         assert_eq!(
