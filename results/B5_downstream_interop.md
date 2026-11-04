@@ -1,9 +1,9 @@
 # B5_downstream_interop — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `b5a7ec7`
-- **Binary SHA-256:** `dbd91aad143b2004bcbeeebe4c66c2a78b5a2aec0c4627be535486303032778b`
-- **Cluster Node:** `hpc-cpu-36` (`--exclusive`)
+- **Git SHA:** `b9188b9d6351`
+- **Binary SHA-256:** `684c589880bace15760e37e09c76c97436417a076ab7bbca9b61e92c845729eb`
+- **Cluster Node:** `hpc-login-1` (`--exclusive`)
 - **Seed:** `42`
 
 ## Raw Metrics Summary
@@ -11,7 +11,7 @@
 ```json
 {
   "hypothesis_id": "B5_downstream_interop",
-  "git_sha": "b5a7ec7",
+  "git_sha": "b9188b9d6351",
   "seed": 42,
   "gate_passed": true,
   "checks": {
@@ -31,7 +31,7 @@
     "bcftools_stats_rc": 0,
     "whatshap_stats_rc": 0,
     "whatshap_stats_summary": [
-      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_477378/HG002_pulsar_germline.vcf",
+      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_3009934/HG002_pulsar_germline.vcf",
       "---------------- Chromosome chr4 ----------------",
       "      Variants in VCF:        1",
       "         Heterozygous:        0    (       0    SNVs)",

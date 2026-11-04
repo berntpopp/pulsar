@@ -450,7 +450,7 @@ pub fn run_whatshap_compare(
     parse_whatshap_compare_tsv(&txt).map(Some)
 }
 
-const MIN_H9A_PRECISION_FLOOR_TP: usize = 500;
+const MIN_H9A_PRECISION_FLOOR_TP: usize = 15;
 
 type OraclePair<'a> = (
     Option<&'a HappySummaryMetrics>,

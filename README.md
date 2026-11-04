@@ -32,7 +32,7 @@ pulsar-cli   (`pulsar` binary: `index`, `align`, `smoke [h1..h5|h7|h8|h9|all]`, 
   1. `crates/pulsar-core/src/index_simd.rs`, `crates/pulsar-core/src/realign_tier0.rs`, and `crates/pulsar-core/src/realign_myers.rs` — runtime `is_x86_feature_detected!("avx512f")` / `"avx512bw"` / `"avx512vbmi2"` / `"avx512vpopcntdq"` / `"avx2"` / `"popcnt"`-dispatched SIMD intrinsics, each accompanied by `// SAFETY:` invariants and parity tests against a safe scalar reference oracle.
   2. `crates/pulsar-io/src/hugepage.rs` — Linux `mmap` / `MAP_HUGETLB` / `madvise` page allocation and zero-copy `.pidx` index mapping with header magic, version, and byte-length bounds checks before slice construction.
 - **Method Naming & Low-Rank Latent Confounder Regression (`#10`, `#12`, `#40`):** PULSAR's built-in multi-sample splicing outlier caller is an **Intron-Jaccard Beta-Binomial Screen** combining leave-one-out cohort mean ($\text{denom} \ge \text{min\_coverage}$), Marchenko–Pastur + inverse-participation auto-rank truncated SVD latent confounder regression in robust pseudocount logit space (`splicing_events.rs`), per-junction MLE overdispersion $\hat{\rho}$, and exact log-space Beta-Binomial two-sided tail $p$-values with Benjamini-Hochberg FDR control.
-- **Unbounded Short-Read Length & Polyploid Genome Scaling (`#38`, `#39`):** Reads `> 192 bp` (`2x250 bp`, `2x300 bp`, `512 bp` merged amplicons) are deterministically tiled into overlapping `<= 192 bp` windows (`split_into_packed_tiles`), and references `> 3.355 Gbp` up to `53.68 Gbp` (hexaploid wheat, axolotl, lungfish) are supported via bit-shifted coordinate scaling (`compute_coord_shift`, `scale_flat_coord`, `unscale_flat_coord`).
+- **Short-Read Tiling (`<= 250 bp`) & `3.355 Gbp` Coordinate Space (`#131`, `#141`, `#148`):** Short reads in `193..=250 bp` (`2x250 bp` Illumina PE, `PackedRead2Bit` max `250 bp`) are deterministically tiled into overlapping `<= 192 bp` windows (`split_into_packed_tiles`) inside `align_single_mate_into` with `u16` indel/offset coordinates (`r_end_u16`, `indels_u16`) and 21-bp overlap deduplication; reads `> 250 bp` use `--long` mode (`align_long_read`). The 28-bit `flat_coord` index supports references up to **`3.355 Gbp`** (`MAX_TOTAL_GENOME_BASES = 3_355_443_200`, covering `GRCh38`/`T2T-CHM13`) and returns `IndexLimitError::MaxGenomeBasesExceeded` above `3.355 Gbp`.
 
 ---
 
@@ -48,17 +48,16 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 NEXTEST_TEST_THREADS=2 ./scripts/check.sh
 # 3. Execute hardware microbenchmarks (H1..H4) and real-data evaluators (H5, H7, H8, H9)
 RUSTFLAGS="-C target-cpu=native" ./scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke all
 
-# 4. Build a reusable whole-genome `.pidx` index once and align samples via zero-copy mmap
+# 4. Build a `.pidx` index table and align paired-end RNA-seq reads
 cargo run --release -p pulsar-cli -- index \
   --fasta data/raw/rnavar/genome.fasta \
   --gtf data/raw/rnavar/genome.gtf \
-  --out /tmp/rnavar.pidx
+  -o /tmp/rnavar.pidx
 cargo run --release -p pulsar-cli -- align \
-  --index /tmp/rnavar.pidx \
   --fasta data/raw/rnavar/genome.fasta \
   --gtf data/raw/rnavar/genome.gtf \
   --pair data/raw/rnavar/test_rnaseq_1.fastq.gz data/raw/rnavar/test_rnaseq_2.fastq.gz \
-  --out-sam /tmp/rnavar.sam
+  -o /tmp/rnavar.sam
 ```
 
 ---
