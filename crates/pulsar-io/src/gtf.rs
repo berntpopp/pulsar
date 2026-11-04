@@ -61,7 +61,10 @@ pub struct AnnotatedJunction {
     pub strand: SpliceStrand,
 }
 
-/// Parse all transcript exon chains and deduplicated annotated introns from a GTF (`.gtf` / `.gtf.gz`).
+/// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`).
+///
+/// The second tuple element (`Vec<AnnotatedJunction>`) is always empty and is retained
+/// only for tuple signature compatibility with downstream callers.
 ///
 /// # Errors
 /// Returns [`IoError`] on file I/O failure or malformed coordinate fields.
@@ -98,24 +101,11 @@ pub fn read_gtf_transcripts(
             b.strand as u8,
         ))
     });
-    let mut junctions = Vec::new();
     for tx in &mut transcripts {
         tx.exons.sort_unstable();
         tx.exons.dedup();
-        for pair in tx.exons.windows(2) {
-            if pair[1].start > pair[0].end {
-                junctions.push(AnnotatedJunction {
-                    chrom: tx.chrom.clone(),
-                    donor_pos: pair[0].end,
-                    acceptor_pos: pair[1].start,
-                    strand: tx.strand,
-                });
-            }
-        }
     }
-    junctions.sort_unstable();
-    junctions.dedup();
-    Ok((transcripts, junctions))
+    Ok((transcripts, Vec::new()))
 }
 
 fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {

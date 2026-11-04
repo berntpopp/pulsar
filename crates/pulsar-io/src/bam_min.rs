@@ -1,8 +1,5 @@
-//! Minimal pure-Rust binary BAM v1 reader for `STAR` and `FRASER 2.0` golden validation.
-//!
-//! Decompresses BGZF streams directly via `flate2::read::MultiGzDecoder` and parses
-//! binary BAM v1 alignment blocks without invoking external `samtools`, grouping primary
-//! paired-end mates by `(qname, chrom_id)` into [`FragmentObservation`]s.
+//! Minimal pure-Rust binary BAM v1 reader and writer for `STAR` and `FRASER 2.0` validation.
+//! Decompresses BGZF streams and groups primary mates by `(qname, chrom_id)`.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -298,17 +295,19 @@ fn decode_cigar_blocks(
                 rc = rc.saturating_add(len);
                 bm = bm.saturating_add(len);
             }
-            2 if bm > 0 && len <= max_indel_bridge => rc = rc.saturating_add(len),
-            2 | 3 => {
-                let prev_bm = bm;
-                flush_cigar_span((rc, bs, bm, strand), &mut s, &mut p, &mut j);
-                let donor = rc;
+            2 if bm > 0 && max_indel_bridge > 0 && len <= max_indel_bridge.max(20) => {
                 rc = rc.saturating_add(len);
+            }
+            2 | 3 => {
+                let (la, next_rc) = (
+                    u16::try_from(bm).unwrap_or(u16::MAX),
+                    rc.saturating_add(len),
+                );
+                flush_cigar_span((rc, bs, bm, strand), &mut s, &mut p, &mut j);
                 if op == 3 && len > 0 {
-                    let la = u16::try_from(prev_bm).unwrap_or(u16::MAX);
-                    p.push((donor, rc, la));
+                    p.push((rc, next_rc, la));
                 }
-                (bs, bm) = (rc, 0);
+                (rc, bs, bm) = (next_rc, next_rc, 0);
             }
             _ => {}
         }

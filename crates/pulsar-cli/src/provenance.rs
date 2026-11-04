@@ -203,10 +203,7 @@ fn collect_pulsar_meta() -> Value {
         .and_then(|p| fs::File::open(p).ok())
         .and_then(|f| sha256_reader(f).ok())
         .map_or_else(|| "unknown".to_owned(), |(sha, _)| sha);
-    let cargo_lock_sha256 = fs::read("Cargo.lock").map_or_else(
-        |_| sha256_hex(include_bytes!("../../../Cargo.lock")),
-        |b| sha256_hex(&b),
-    );
+    let cargo_lock_sha256 = sha256_hex(include_bytes!("../../../Cargo.lock"));
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": git_sha,
@@ -261,7 +258,7 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
         }
     }
     let t_dig = Instant::now();
-    // shortcut: re-reads outputs in parallel; hash inline while writing only if parallel hashing is still too slow
+    // shortcut: revisit with inline write hashing when digest_s > 10% of wall_s.
     let outputs: Vec<Value> = out_paths
         .par_iter()
         .filter_map(|p| digest_file(p))

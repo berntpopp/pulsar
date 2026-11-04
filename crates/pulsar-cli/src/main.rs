@@ -395,15 +395,20 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
             (SmokeTarget::H7, exec_h7),
             (SmokeTarget::H8, exec_h8),
         ];
+        let mut first_err = None;
         for &(tgt, f) in suites {
-            if opts.target == SmokeTarget::All || opts.target == tgt {
-                f(&opts, &sha)?;
+            if (opts.target == SmokeTarget::All || opts.target == tgt)
+                && let Err(e) = f(&opts, &sha)
+            {
+                first_err.get_or_insert(e);
             }
         }
-        if opts.target == SmokeTarget::H9 {
-            exec_h9(&opts, &sha)?;
+        if opts.target == SmokeTarget::H9
+            && let Err(e) = exec_h9(&opts, &sha)
+        {
+            first_err.get_or_insert(e);
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     })
 }
 

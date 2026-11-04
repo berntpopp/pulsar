@@ -75,16 +75,16 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
     if let Some(sample) = sample_col.filter(|s| !s.is_empty()) {
         let gt = sample.split(':').next().unwrap_or("").trim();
-        let alt_on_h2 = gt.split_once('|').is_some_and(|(h1, h2)| {
-            h1.parse::<usize>().unwrap_or(0) == 0 && h2.parse::<usize>().unwrap_or(0) > 0
-        });
-        for idx in gt
-            .split(['/', '|'])
-            .filter_map(|t| t.parse::<usize>().ok())
-            .filter(|&idx| idx > 0)
-        {
+        let phased = gt.contains('|');
+        let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
+        let a1 = parts.next().flatten().unwrap_or(0);
+        let a2 = parts.next().flatten().unwrap_or(0);
+        let h2_idx = phased.then_some(a2).filter(|&i| i > 0);
+        let indices = if a1 == a2 { [a1, 0] } else { [a1, a2] };
+        for idx in indices.into_iter().filter(|&i| i > 0) {
+            let on_h2 = phased && h2_idx == Some(idx);
             if let Some(alt) = alt_s.split(',').nth(idx - 1).filter(|a| is_valid_alt(a)) {
-                insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), alt_on_h2));
+                insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), on_h2));
             }
         }
     } else {
@@ -123,9 +123,7 @@ fn insert_vcf_alleles(
         #[expect(clippy::cast_possible_truncation, reason = "MNP length << 4Gbp")]
         let snp = (pos_0b.saturating_add(idx as u32), r_b, alt_b);
         if let Some(vec) = set.snps_by_chrom.get_mut(chrom) {
-            if !vec.iter().rev().take(8).any(|&s| s == snp) {
-                vec.push(snp);
-            }
+            vec.push(snp);
         } else {
             set.snps_by_chrom.insert(chrom.to_owned(), vec![snp]);
         }
