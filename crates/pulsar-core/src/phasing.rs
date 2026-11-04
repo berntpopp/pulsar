@@ -199,7 +199,19 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     } else {
         solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs, alignments)
     };
-    let indels = discover_and_phase_rna_indels(index, reads, alignments, &read_ps_tags, cfg);
+    let indels =
+        discover_and_phase_rna_indels(index, &oriented_cache, alignments, &read_ps_tags, cfg);
+    for d in &indels {
+        if let Some(ps) = d.phase_set_1b
+            && let Some(v) = variants.iter_mut().find(|v| {
+                (v.chrom_id, v.pos_0b + 1, v.class, v.phase_set_1b)
+                    == (d.chrom_id, ps, VariantClass::GermlineHet, None)
+                    && v.gq > 0
+            })
+        {
+            (v.phase_set_1b, v.alt_on_hap1) = (Some(ps), true);
+        }
+    }
     variants.retain(|v| v.gq > 0);
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
     let exonic_spans: Vec<(u8, u32, u32)> = alignments
@@ -238,7 +250,10 @@ fn build_oriented_reads<S: AsRef<[u8]> + Sync>(
     reads
         .par_iter()
         .zip(alignments.par_iter())
-        .map(|(r, aln)| orient_seq(r.as_ref(), aln.as_ref().is_some_and(|a| a.is_rc)))
+        .map(|(r, aln)| match aln.as_ref().filter(|a| a.mapq >= 15) {
+            Some(a) => orient_seq(r.as_ref(), a.is_rc),
+            None => Vec::new(),
+        })
         .collect()
 }
 
@@ -288,11 +303,7 @@ fn discover_candidate_sites(
             let low_stranded = !chr.annotated_donors.is_empty()
                 && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count;
             let st = if low_stranded || ctr.fwd_reads == ctr.rev_reads {
-                let gtf_st = infer_gtf_site_strand(index, cid, pos);
-                if low_stranded && gtf_st == SpliceStrand::Unknown {
-                    continue;
-                }
-                gtf_st
+                infer_gtf_site_strand(index, cid, pos)
             } else if ctr.fwd_reads > ctr.rev_reads {
                 SpliceStrand::Forward
             } else {
@@ -312,7 +323,7 @@ fn scan_read_exon_mismatches(
     (strand, sj_margin): (SpliceStrand, u32),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) {
-    let mut q_est = 0usize;
+    let mut q_est = aln.q_start as usize;
     let n_spans = aln.spans.len();
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let sp_len = sp.end.saturating_sub(sp.start) as usize;
@@ -326,14 +337,13 @@ fn scan_read_exon_mismatches(
         } else {
             sj_margin as usize
         };
-        scan_anchored_exon(
+        q_est = scan_anchored_exon(
             chr,
             seq,
             (aln.chrom_id, strand),
             (sp, q_start, lo_m, hi_m),
             map,
         );
-        q_est = q_start.saturating_add(sp_len);
     }
 }
 
@@ -343,7 +353,7 @@ fn scan_anchored_exon(
     (chrom_id, strand): (u8, SpliceStrand),
     (sp, q_start, lo_m, hi_m): (&AlignedSpan, usize, usize, usize),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
-) {
+) -> usize {
     let mut q = q_start;
     let mut g = sp.start as usize;
     let g_end = (sp.end as usize).min(chr.ref_seq.len());
@@ -376,6 +386,7 @@ fn scan_anchored_exon(
             break;
         }
     }
+    (q + g_end.saturating_sub(g)).min(seq.len())
 }
 
 fn reanchor_ahead(
@@ -407,14 +418,10 @@ fn anchor_exon_start(
     if g_end.saturating_sub(g_start) < 8 || seq.len() < 8 {
         return None;
     }
-    let (lo, hi) = if is_first {
-        (0usize, seq.len().min(320).saturating_sub(8))
-    } else {
-        (
-            q_est.saturating_sub(96),
-            (q_est + 160).min(seq.len().saturating_sub(8)),
-        )
-    };
+    let lo = q_est.saturating_sub(96);
+    let hi = (q_est + if is_first { 320 } else { 160 })
+        .min(seq.len())
+        .saturating_sub(8);
     if lo > hi {
         return None;
     }
@@ -606,7 +613,7 @@ fn probe_read_at_candidates(
     (cand_sites, sj_margin): (&[(u8, u32, u8, SpliceStrand)], u32),
     emit: &mut dyn FnMut(usize, bool),
 ) {
-    let mut q_est = 0usize;
+    let mut q_est = aln.q_start as usize;
     let n_spans = aln.spans.len();
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let sp_len = sp.end.saturating_sub(sp.start) as usize;

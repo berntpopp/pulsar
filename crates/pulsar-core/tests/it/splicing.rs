@@ -339,8 +339,7 @@ fn s4_ref(n: usize) -> Vec<u8> {
 fn f4_editing_filter_ignores_strand() {
     use pulsar_core::phasing::{PhasingConfig, VariantClass, phase_long_alignments};
     let mut r = s4_ref(6_000);
-    let mut pos_t = 0;
-    let mut pos_c = 0;
+    let (mut pos_t, mut pos_c) = (0, 0);
     for p in 2200..2400 {
         if r[p] == b'T' && r[p - 1] != r[p - 2] && r[p + 1] != r[p + 2] {
             pos_t = p;
@@ -354,7 +353,8 @@ fn f4_editing_filter_ignores_strand() {
         }
     }
     r[2000] = b'A';
-    let index = s4_idx(&r, &[vec![(1900, 2700)]], SpliceStrand::Forward);
+    let ex = [vec![(1900, 2700), (3000, 3400)]];
+    let index = s4_idx(&r, &ex, SpliceStrand::Forward);
     let (mut reads, mut alns) = (Vec::new(), Vec::new());
     for i in 0..10 {
         let mut s = r[2000..2600].to_vec();
