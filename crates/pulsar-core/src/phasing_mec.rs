@@ -125,7 +125,7 @@ fn prune_non_het_edges_and_resolve(
     }
     let het_comps = connected_components(adj);
     for comp in &het_comps {
-        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 48)) {
+        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 55)) {
             solve_component_mec(comp, adj, variants);
         }
     }
@@ -202,8 +202,8 @@ fn build_linkage_adjacency(
         let bi_hap =
             valid_pair && ((d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1));
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
-        let u_ok = variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap);
-        let v_ok = variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap);
+        let u_ok = variants[u].depth < 12 || strong_hap;
+        let v_ok = variants[v].depth < 12 || strong_hap;
         if r2 >= 0.65 && bi_hap && (!whole_genome || (u_ok && v_ok)) {
             if u_ok {
                 best_r2[u] = best_r2[u].max(r2);
