@@ -22,7 +22,7 @@ use rustc_hash::FxHashMap;
 use crate::error::IoError;
 use crate::fasta::FastaContig;
 use crate::fastq::FastqPair;
-use crate::ga4gh::format_sam_header;
+use crate::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 
 /// Mandatory 28-byte RFC 1952 `BGZF` end-of-file marker required by `samtools`.
 pub const BGZF_EOF: [u8; 28] = [
@@ -48,7 +48,10 @@ impl BamFragmentSummary {
     ) -> Self {
         let mut keys: Vec<(String, u8)> = grouped.keys().cloned().collect();
         keys.sort_unstable();
-        let fragments = keys.iter().filter_map(|k| grouped.remove(k)).collect();
+        let fragments = keys
+            .into_iter()
+            .filter_map(|k| grouped.remove(&k))
+            .collect();
         Self {
             ref_names,
             primary_records,
@@ -183,16 +186,14 @@ fn read_next_record_bytes(rdr: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<
     Ok(true)
 }
 
+#[rustfmt::skip]
 fn decode_primary_bam_record(rec: &[u8], max_bridge: u32) -> Option<(String, FragmentObservation)> {
     if rec.len() < 32 {
         return None;
     }
     let ref_id = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
     let pos = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-    let (l_rn, n_op) = (
-        usize::from(rec[8]),
-        usize::from(u16::from_le_bytes([rec[12], rec[13]])),
-    );
+    let (l_rn, n_op) = (usize::from(rec[8]), usize::from(u16::from_le_bytes([rec[12], rec[13]])));
     let flag = u16::from_le_bytes([rec[14], rec[15]]);
     let l_seq = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
     let (Ok(chrom_id), Ok(pos_u32)) = (u8::try_from(ref_id), u32::try_from(pos)) else {
@@ -207,13 +208,7 @@ fn decode_primary_bam_record(rec: &[u8], max_bridge: u32) -> Option<(String, Fra
     let aux_off = c_end + l_seq.div_ceil(2) + l_seq;
     let (strand, haplotype) = parse_bam_aux_tags(rec.get(aux_off..).unwrap_or(&[]));
     let (spans, junctions) = decode_cigar_blocks(&rec[c_off..c_end], pos_u32, max_bridge, strand);
-    let obs = FragmentObservation {
-        chrom_id,
-        haplotype,
-        spans,
-        junctions,
-    };
-    Some((qname, obs))
+    Some((qname, FragmentObservation { chrom_id, haplotype, spans, junctions }))
 }
 
 fn parse_bam_aux_tags(mut aux: &[u8]) -> (SpliceStrand, HaplotypeTag) {
@@ -360,7 +355,18 @@ pub fn write_paired_bam_file(
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) -> Result<(), IoError> {
-    write_paired_bam_inner(path, contigs, pairs, mates).map_err(|source| IoError::File {
+    write_paired_bam_file_with_rg_and_cl(path, contigs, pairs, mates, (None, None))
+}
+
+/// Write paired-end alignments to a coordinate-sorted `.bam` file with optional `@RG` and `@PG` headers.
+pub fn write_paired_bam_file_with_rg_and_cl(
+    path: &Path,
+    contigs: &[FastaContig],
+    pairs: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    rg_and_cl: (Option<&str>, Option<&str>),
+) -> Result<(), IoError> {
+    write_paired_bam_inner(path, contigs, pairs, mates, rg_and_cl).map_err(|source| IoError::File {
         path: path.to_path_buf(),
         source,
     })
@@ -371,26 +377,24 @@ fn write_paired_bam_inner(
     contigs: &[FastaContig],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    rg_and_cl: (Option<&str>, Option<&str>),
 ) -> io::Result<()> {
     let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
-    for slice in encode_bam_header_bytes(contigs).chunks(60_000) {
+    let rg_id = rg_and_cl.0.and_then(extract_rg_id);
+    for slice in encode_bam_header_bytes(contigs, rg_and_cl.0, rg_and_cl.1).chunks(60_000) {
         wtr.write_all(&compress_bgzf_block(slice)?)?;
     }
     let n_pairs = pairs.len().min(mates.len());
     let mut records: Vec<(usize, bool)> =
         (0..n_pairs).flat_map(|i| [(i, false), (i, true)]).collect();
     records.sort_unstable_by_key(|&(i, is_r2)| {
-        let m = if is_r2 {
-            mates[i].1.or(mates[i].0)
-        } else {
-            mates[i].0.or(mates[i].1)
-        };
+        let m = [mates[i].0.or(mates[i].1), mates[i].1.or(mates[i].0)][usize::from(is_r2)];
         let locus = m.map_or((u8::MAX, u32::MAX), |a| (a.chrom_id, a.start_pos()));
         (locus, i, is_r2)
     });
     let chunks: io::Result<Vec<Vec<u8>>> = records
         .par_chunks(4_096)
-        .map(|rec_chunk| encode_and_compress_record_chunk(rec_chunk, pairs, mates))
+        .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id.as_deref()))
         .collect();
     for compressed in chunks? {
         wtr.write_all(&compressed)?;
@@ -399,8 +403,18 @@ fn write_paired_bam_inner(
     wtr.flush()
 }
 
-fn encode_bam_header_bytes(contigs: &[FastaContig]) -> Vec<u8> {
-    let text = format_sam_header(contigs, env!("CARGO_PKG_VERSION"));
+fn encode_bam_header_bytes(
+    contigs: &[FastaContig],
+    read_group: Option<&str>,
+    command_line: Option<&str>,
+) -> Vec<u8> {
+    let text = format_sam_header_with_rg_and_cl(
+        contigs,
+        env!("CARGO_PKG_VERSION"),
+        read_group,
+        command_line,
+    )
+    .replace("@HD\tVN:1.6\tSO:unsorted", "@HD\tVN:1.6\tSO:coordinate");
     let mut out = Vec::with_capacity(text.len() + contigs.len() * 24 + 16);
     out.extend_from_slice(b"BAM\x01");
     out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(0).to_le_bytes());
@@ -419,6 +433,7 @@ fn encode_and_compress_record_chunk(
     rec_chunk: &[(usize, bool)],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    rg_id: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(48 * 1024);
     let mut rec = Vec::with_capacity(512);
@@ -432,7 +447,7 @@ fn encode_and_compress_record_chunk(
             ((&p.r1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
         };
         rec.clear();
-        append_bam_mate_record(&mut rec, (&p.id, !is_r2), rq, pair);
+        append_bam_mate_record(&mut rec, (&p.id, !is_r2, rg_id), rq, pair);
         if !raw.is_empty() && raw.len() + rec.len() > 65_280 {
             out.extend_from_slice(&compress_bgzf_block(&raw)?);
             raw.clear();
@@ -447,11 +462,11 @@ fn encode_and_compress_record_chunk(
 
 fn append_bam_mate_record(
     buf: &mut Vec<u8>,
-    meta: (&str, bool),
+    meta: (&str, bool, Option<&str>),
     rq: (&PackedRead2Bit, &[u8]),
     pair: (Option<&MateAlignment>, Option<&MateAlignment>),
 ) {
-    let (qname, is_first) = meta;
+    let (qname, is_first, rg_id) = meta;
     let (read, raw_qual) = rq;
     let (this_mate, other_mate) = pair;
     let q_bytes = &qname.as_bytes()[..qname.len().min(254)];
@@ -461,9 +476,9 @@ fn append_bam_mate_record(
     let (hdr_words, cigar) = compute_bam_core_fields(this_mate, other_mate, is_first, l_rn, l_seq);
     let is_rc = this_mate.is_some_and(|m| m.is_rc);
     let oriented = if is_rc { read.revcomp() } else { *read };
-    let mut aux = Vec::with_capacity(16);
+    let mut aux = Vec::with_capacity(24);
     if let Some(m) = this_mate {
-        append_bam_aux_tags(&mut aux, m);
+        append_bam_aux_tags(&mut aux, m, rg_id);
     }
     let seq_b = (usize::from(read.len) + 1) >> 1;
     let bsz = 32 + usize::from(l_rn) + cigar.len() * 4 + seq_b + usize::from(read.len) + aux.len();
@@ -481,6 +496,7 @@ fn append_bam_mate_record(
     buf.extend_from_slice(&aux);
 }
 
+#[rustfmt::skip]
 fn compute_bam_core_fields(
     this_mate: Option<&MateAlignment>,
     other_mate: Option<&MateAlignment>,
@@ -491,16 +507,14 @@ fn compute_bam_core_fields(
     let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
     let (mut next_ref, mut next_pos) = if let Some(o) = other_mate {
         flag |= u16::from(o.is_rc) << 5;
-        let op = i32::try_from(o.start_pos()).unwrap_or(0);
-        (i32::from(o.chrom_id), op)
+        (i32::from(o.chrom_id), i32::try_from(o.start_pos()).unwrap_or(0))
     } else {
         flag |= 0x0008;
         (-1, -1)
     };
     let (ref_id, pos, mapq, bin, tlen, cigar) = if let Some(m) = this_mate {
         flag |= u16::from(m.is_rc) << 4;
-        let p = i32::try_from(m.start_pos()).unwrap_or(0);
-        let r = i32::from(m.chrom_id);
+        let (r, p) = (i32::from(m.chrom_id), i32::try_from(m.start_pos()).unwrap_or(0));
         if other_mate.is_none() {
             (next_ref, next_pos) = (r, p);
         }
@@ -515,14 +529,10 @@ fn compute_bam_core_fields(
     #[expect(clippy::cast_possible_truncation, reason = "cigar ops <= 16")]
     let n_cigar = cigar.len() as u16;
     let words = [
-        ref_id.cast_unsigned(),
-        pos.cast_unsigned(),
+        ref_id.cast_unsigned(), pos.cast_unsigned(),
         u32::from(l_rn) | (u32::from(mapq) << 8) | (u32::from(bin) << 16),
-        u32::from(n_cigar) | (u32::from(flag) << 16),
-        read_len,
-        next_ref.cast_unsigned(),
-        next_pos.cast_unsigned(),
-        tlen.cast_unsigned(),
+        u32::from(n_cigar) | (u32::from(flag) << 16), read_len,
+        next_ref.cast_unsigned(), next_pos.cast_unsigned(), tlen.cast_unsigned(),
     ];
     (words, cigar)
 }
@@ -544,11 +554,7 @@ fn compute_pair_tlen(
         m.end_pos().max(o.end_pos()),
     );
     let span = i32::try_from(hi.saturating_sub(lo)).unwrap_or(0);
-    if (m.start_pos(), !is_first) < (o.start_pos(), is_first) {
-        span
-    } else {
-        -span
-    }
+    [-span, span][usize::from((m.start_pos(), !is_first) < (o.start_pos(), is_first))]
 }
 
 pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
@@ -658,7 +664,7 @@ const fn bam_nt_code(read: &PackedRead2Bit, pos: usize) -> u8 {
     [1, 2, 4, 8][idx as usize]
 }
 
-fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
+fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment, rg_id: Option<&str>) {
     let (nh, nm, as_sc) = (m.nh.max(1), m.nm(), m.as_score());
     aux.extend_from_slice(&[
         b'N', b'H', b'C', nh, b'H', b'I', b'C', 1, b'A', b'S', b'C', as_sc, b'N', b'M', b'C', nm,
@@ -672,6 +678,11 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
     }
     if m.alt_matches > 0 {
         aux.extend_from_slice(&[b'H', b'P', b'C', 1]);
+    }
+    if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
+        aux.extend_from_slice(b"RGZ");
+        aux.extend_from_slice(id.as_bytes());
+        aux.push(0);
     }
 }
 

@@ -2,7 +2,7 @@
 //! real human RNA-seq + `VCF` + `FRASER` 2.0 validation (`H5`), and `GA4GH` utilities.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
@@ -46,6 +46,23 @@ enum CliError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[rustfmt::skip]
 enum SmokeTarget { All, H1, H2, H3, H4, H5, H7, H8, H9 }
+
+impl SmokeTarget {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "h1" => Some(Self::H1),
+            "h2" => Some(Self::H2),
+            "h3" | "b3" => Some(Self::H3),
+            "h4" | "b6" => Some(Self::H4),
+            "h5" | "b1" => Some(Self::H5),
+            "h7" | "b2" => Some(Self::H7),
+            "h8" | "b4" => Some(Self::H8),
+            "h9" | "b5" => Some(Self::H9),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SmokeOpts {
@@ -185,7 +202,9 @@ fn parse_bench_args(
             }
             "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, flag)?),
             "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
-            "--json" | "--output" => json_out = Some(next_arg_path(args, &mut idx, flag)?),
+            "--json" | "--out-json" | "--output" => {
+                json_out = Some(next_arg_path(args, &mut idx, flag)?);
+            }
             "--long" => extras
                 .long_fqs
                 .push(next_arg_path(args, &mut idx, "--long")?),
@@ -241,12 +260,10 @@ fn write_json_with_sidecars(
 }
 
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
-    if args.first().is_some_and(|a| {
-        matches!(
-            a.as_str(),
-            "b1" | "b2" | "b6" | "h1" | "h2" | "h3" | "h4" | "h5" | "h7" | "h8" | "h9" | "all"
-        )
-    }) {
+    if args
+        .first()
+        .is_some_and(|a| SmokeTarget::parse(a).is_some())
+    {
         return run_smoke_cmd(args);
     }
     let (spec, extras, json_out) = parse_bench_args(args)?;
@@ -313,29 +330,25 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
     let mut idx = 0;
     while idx < args.len() {
         let flag = args[idx].as_str();
+        if let Some(tgt) = SmokeTarget::parse(flag) {
+            o.target = tgt;
+            idx += 1;
+            continue;
+        }
         match flag {
-            "all" => o.target = SmokeTarget::All,
-            "h1" => o.target = SmokeTarget::H1,
-            "h2" => o.target = SmokeTarget::H2,
-            "h3" => o.target = SmokeTarget::H3,
-            "h4" | "b6" => o.target = SmokeTarget::H4,
-            "h5" | "b1" => o.target = SmokeTarget::H5,
-            "h7" | "b2" => o.target = SmokeTarget::H7,
-            "h8" => o.target = SmokeTarget::H8,
-            "h9" => o.target = SmokeTarget::H9,
             "--quick" => o.scale = SmokeScale::Quick,
             "--no-write" => o.write_results = false,
             "--allow-dirty" => o.allow_dirty = true,
-            "--output" | "--out" | "-o" => {
+            "--output" | "--out-json" | "--json" | "--out" | "-o" => {
                 o.output = Some(next_arg_path(args, &mut idx, flag)?);
                 o.write_results = false;
             }
             "--repo-root" => o.repo_root = next_arg_path(args, &mut idx, flag)?,
             "--threads" | "-t" => o.config.threads = next_parsed(args, &mut idx, flag)?,
             "--seed" => o.config.seed = next_parsed(args, &mut idx, flag)?,
-            other => {
+            _ => {
                 return Err(CliError::InvalidArgs(format!(
-                    "unrecognized smoke argument '{other}'"
+                    "unrecognized smoke argument '{flag}'"
                 )));
             }
         }
@@ -371,7 +384,7 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     if opts.write_results || opts.output.as_deref().is_some_and(is_results_path) {
         provenance::enforce_clean_benchmark_tree(opts.allow_dirty)?;
     }
-    let sha = resolve_git_sha(&opts.repo_root);
+    let (sha, _) = provenance::detect_git_state();
     cmd_align::run_with_threads(opts.config.threads, || {
         for (tgt, f) in [
             (
@@ -677,15 +690,4 @@ fn persist_and_print(
     }
     emit_stdout(&doc);
     Ok(())
-}
-
-fn resolve_git_sha(repo_root: &Path) -> String {
-    Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map_or_else(|| "unknown".to_owned(), |s| s.trim().to_owned())
 }
