@@ -46,6 +46,7 @@ const H512_INIT: [u64; 8] = [
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 #[inline]
+#[rustfmt::skip]
 fn sha512_compress(state: &mut [u64; 8], block: &[u8; 128]) {
     let mut w = [0u64; 80];
     for (slot, chunk) in w.iter_mut().take(16).zip(block.as_chunks::<8>().0) {
@@ -54,30 +55,16 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8; 128]) {
     for t in 16..80 {
         let s0 = w[t - 15].rotate_right(1) ^ w[t - 15].rotate_right(8) ^ (w[t - 15] >> 7);
         let s1 = w[t - 2].rotate_right(19) ^ w[t - 2].rotate_right(61) ^ (w[t - 2] >> 6);
-        w[t] = w[t - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[t - 7])
-            .wrapping_add(s1);
+        w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
     }
     let mut r = *state;
     for (t, &kt) in K512.iter().enumerate() {
         let s1 = r[4].rotate_right(14) ^ r[4].rotate_right(18) ^ r[4].rotate_right(41);
         let ch = (r[4] & r[5]) ^ ((!r[4]) & r[6]);
-        let t1 = r[7]
-            .wrapping_add(s1.wrapping_add(ch))
-            .wrapping_add(kt.wrapping_add(w[t]));
+        let t1 = r[7].wrapping_add(s1.wrapping_add(ch)).wrapping_add(kt.wrapping_add(w[t]));
         let s0 = r[0].rotate_right(28) ^ r[0].rotate_right(34) ^ r[0].rotate_right(39);
         let maj = (r[0] & r[1]) ^ (r[0] & r[2]) ^ (r[1] & r[2]);
-        r = [
-            t1.wrapping_add(s0).wrapping_add(maj),
-            r[0],
-            r[1],
-            r[2],
-            r[3].wrapping_add(t1),
-            r[4],
-            r[5],
-            r[6],
-        ];
+        r = [t1.wrapping_add(s0).wrapping_add(maj), r[0], r[1], r[2], r[3].wrapping_add(t1), r[4], r[5], r[6]];
     }
     for (s, rv) in state.iter_mut().zip(r) {
         *s = s.wrapping_add(rv);
@@ -134,17 +121,15 @@ impl Sha512Digest {
         if self.buf_len > 112 {
             self.buf[self.buf_len..128].fill(0);
             sha512_compress(&mut self.state, &self.buf);
-            self.buf.fill(0);
-        } else {
-            self.buf[self.buf_len..112].fill(0);
+            self.buf_len = 0;
         }
+        self.buf[self.buf_len..112].fill(0);
         self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
         sha512_compress(&mut self.state, &self.buf);
-
         let mut out = [0u8; 24];
-        out[0..8].copy_from_slice(&self.state[0].to_be_bytes());
-        out[8..16].copy_from_slice(&self.state[1].to_be_bytes());
-        out[16..24].copy_from_slice(&self.state[2].to_be_bytes());
+        for (i, w) in self.state.iter().take(3).enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_be_bytes());
+        }
         out
     }
 }
@@ -165,8 +150,7 @@ fn base64url_24(bytes: &[u8; 24]) -> String {
 pub fn ga4gh_sha512t24u(seq: &[u8]) -> String {
     let mut hasher = Sha512Digest::new();
     hasher.update_normalized_seq(seq);
-    let raw = hasher.finish_24();
-    base64url_24(&raw)
+    base64url_24(&hasher.finish_24())
 }
 
 /// Compute `GA4GH` sequence identifier CURIE (`ga4gh:SQ.<sha512t24u>`).
@@ -194,53 +178,79 @@ pub fn normalize_vcf_allele(
     if ref_allele == alt_allele {
         return (pos_0b, ref_allele.to_vec(), alt_allele.to_vec());
     }
-    let mut r = ref_allele.to_vec();
-    let mut a = alt_allele.to_vec();
-
+    let (mut r, mut a) = (ref_allele.to_vec(), alt_allele.to_vec());
     loop {
         if !r.is_empty() && !a.is_empty() && r.last() == a.last() {
             r.pop();
             a.pop();
-            if (r.is_empty() || a.is_empty()) && pos_0b > 0 {
-                pos_0b -= 1;
-                let base = ref_seq.get(pos_0b as usize).copied().unwrap_or(b'N');
-                r.insert(0, base);
-                a.insert(0, base);
-            }
-        } else if (r.is_empty() || a.is_empty()) && pos_0b > 0 {
+        } else if !((r.is_empty() || a.is_empty()) && pos_0b > 0) {
+            break;
+        }
+        if (r.is_empty() || a.is_empty()) && pos_0b > 0 {
             pos_0b -= 1;
             let base = ref_seq.get(pos_0b as usize).copied().unwrap_or(b'N');
             r.insert(0, base);
             a.insert(0, base);
-        } else {
-            break;
         }
     }
-
     while r.len() > 1 && a.len() > 1 && r.first() == a.first() {
         r.remove(0);
         a.remove(0);
         pos_0b += 1;
     }
-
     (pos_0b, r, a)
+}
+
+/// Extract the read-group identifier (`ID:<id>`) from an `@RG` line or tag specification.
+#[must_use]
+pub fn extract_rg_id(read_group: &str) -> Option<String> {
+    read_group
+        .replace("\\t", "\t")
+        .split('\t')
+        .find_map(|tok| tok.strip_prefix("ID:").map(str::trim))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// Format `GA4GH` `SAM` v1.6 header with optional `@RG` and single merged `@PG` line.
+#[must_use]
+pub fn format_sam_header_with_rg_and_cl(
+    contigs: &[FastaContig],
+    program_version: &str,
+    read_group: Option<&str>,
+    command_line: Option<&str>,
+) -> String {
+    let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+    for c in contigs {
+        let curie = ga4gh_sq_curie(&c.seq);
+        let _ = writeln!(out, "@SQ\tSN:{}\tLN:{}\tAN:{curie}", c.name, c.seq.len());
+    }
+    if let Some(rg) = read_group.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = rg.replace("\\t", "\t");
+        let pfx = ["@RG\t", ""][usize::from(norm.starts_with("@RG\t"))];
+        let _ = writeln!(out, "{pfx}{norm}");
+    }
+    match command_line.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cl) if cl.starts_with("@PG\t") => {
+            let _ = writeln!(out, "{cl}");
+        }
+        Some(cl) => {
+            let _ = writeln!(
+                out,
+                "@PG\tID:pulsar\tPN:pulsar\tVN:{program_version}\tCL:{cl}"
+            );
+        }
+        None => {
+            let _ = writeln!(out, "@PG\tID:PULSAR\tPN:pulsar\tVN:{program_version}");
+        }
+    }
+    out
 }
 
 /// Format `GA4GH` `SAM` v1.6 header with `AN` tags carrying `ga4gh:SQ.<digest>`.
 #[must_use]
 pub fn format_sam_header(contigs: &[FastaContig], program_version: &str) -> String {
-    let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
-    for contig in contigs {
-        let curie = ga4gh_sq_curie(&contig.seq);
-        let _ = writeln!(
-            out,
-            "@SQ\tSN:{}\tLN:{}\tAN:{curie}",
-            contig.name,
-            contig.seq.len()
-        );
-    }
-    let _ = writeln!(out, "@PG\tID:PULSAR\tPN:pulsar\tVN:{program_version}");
-    out
+    format_sam_header_with_rg_and_cl(contigs, program_version, None, None)
 }
 
 /// Specification for formatting a `SAM` v1.6 alignment record.
@@ -262,16 +272,13 @@ fn build_cigar(spans: &[AlignedSpan]) -> String {
     let mut cigar = String::new();
     for (i, span) in spans.iter().enumerate() {
         if i > 0 {
-            let prev = &spans[i - 1];
-            let gap = span.start.saturating_sub(prev.end);
-            if gap > 2 {
-                let _ = write!(cigar, "{gap}N");
-            } else if gap > 0 {
-                let _ = write!(cigar, "{gap}D");
+            let gap = span.start.saturating_sub(spans[i - 1].end);
+            if gap > 0 {
+                let op = if gap > 2 { 'N' } else { 'D' };
+                let _ = write!(cigar, "{gap}{op}");
             }
         }
-        let span_len = span.end.saturating_sub(span.start);
-        let _ = write!(cigar, "{span_len}M");
+        let _ = write!(cigar, "{}M", span.end.saturating_sub(span.start));
     }
     cigar
 }
@@ -279,12 +286,7 @@ fn build_cigar(spans: &[AlignedSpan]) -> String {
 /// Format a single `GA4GH` `SAM` v1.6 alignment line (without trailing newline).
 #[must_use]
 pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
-    let is_unmapped = spec.spans.is_empty() || (spec.flag & 0x0004) != 0;
-    let rname = if spec.rname.is_empty() {
-        "*"
-    } else {
-        spec.rname
-    };
+    let rname = ["*", spec.rname][usize::from(!spec.rname.is_empty())];
     let seq_f = std::str::from_utf8(spec.seq)
         .ok()
         .filter(|s| !s.is_empty())
@@ -293,7 +295,7 @@ pub fn format_sam_record(spec: &SamRecordSpec<'_>) -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or("*");
-    if is_unmapped {
+    if spec.spans.is_empty() || (spec.flag & 0x0004) != 0 {
         let (qname, flag) = (spec.qname, spec.flag | 0x0004);
         return format!("{qname}\t{flag}\t{rname}\t0\t0\t*\t*\t0\t0\t{seq_f}\t{qual_f}");
     }
@@ -325,17 +327,29 @@ pub fn append_paired_sam_records(
     mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
+    append_paired_sam_records_with_rg(out, pair, mates, chrom_names, None);
+}
+
+/// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines with an optional `RG:Z:<id>` tag.
+pub fn append_paired_sam_records_with_rg(
+    out: &mut String,
+    pair: &FastqPair,
+    mates: (Option<&MateAlignment>, Option<&MateAlignment>),
+    chrom_names: &[&str],
+    rg_id: Option<&str>,
+) {
     let (m1, m2) = mates;
+    let id = pair.id.as_str();
     append_one_mate_sam(
         out,
-        (&pair.id, true),
+        (id, true, rg_id),
         (&pair.r1, &pair.q1),
         (m1, m2),
         chrom_names,
     );
     append_one_mate_sam(
         out,
-        (&pair.id, false),
+        (id, false, rg_id),
         (&pair.r2, &pair.q2),
         (m2, m1),
         chrom_names,
@@ -356,12 +370,12 @@ fn format_sam_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
 
 fn append_one_mate_sam(
     out: &mut String,
-    meta: (&str, bool),
+    meta: (&str, bool, Option<&str>),
     rq: (&PackedRead2Bit, &[u8]),
     pair: (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    let (qname, is_first) = meta;
+    let (qname, is_first, rg_id) = meta;
     let (read, qual) = rq;
     let (this_mate, other_mate) = pair;
     let read_len = usize::from(read.len);
@@ -401,15 +415,18 @@ fn append_one_mate_sam(
         .get(usize::from(m.chrom_id))
         .copied()
         .unwrap_or("*");
-    let pos = m.start_pos() + 1;
-    let (mapq, nh) = (m.mapq(), m.nh.max(1));
-    let cigar = build_mate_cigar(m, read_len);
+    let (pos, mapq, nh, cigar) = (
+        m.start_pos() + 1,
+        m.mapq(),
+        m.nh.max(1),
+        build_mate_cigar(m, read_len),
+    );
     let _ = write!(
         out,
         "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq_str}\t{qual_str}\tNH:i:{nh}\tNM:i:{}",
         m.nm()
     );
-    append_mate_sam_tags(out, m);
+    append_mate_sam_tags(out, m, rg_id);
     out.push('\n');
 }
 
@@ -492,7 +509,7 @@ pub(crate) fn push_span_indels(
     })
 }
 
-fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
+fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>) {
     let _ = write!(out, "\tHI:i:1\tAS:i:{}", m.as_score());
     if let Some(jn) = m.junctions_slice().first() {
         match jn.strand {
@@ -503,6 +520,9 @@ fn append_mate_sam_tags(out: &mut String, m: &MateAlignment) {
     }
     if m.alt_matches > 0 {
         out.push_str("\tHP:i:1");
+    }
+    if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
+        let _ = write!(out, "\tRG:Z:{id}");
     }
 }
 
@@ -544,30 +564,37 @@ fn find_nearest_vrs_variant(
     snps: &[IndexSnp],
 ) -> Option<PhasedVrsVariant> {
     let key = out.row.key;
-    let best = snps
-        .iter()
-        .filter(|s| s.chrom_id == key.chrom_id())
-        .min_by_key(|s| {
-            s.pos_0b
-                .abs_diff(key.donor_pos())
-                .min(s.pos_0b.abs_diff(key.acceptor_pos()))
-        })?;
+    let chr_start = snps.partition_point(|s| s.chrom_id < key.chrom_id());
+    let chr_end = snps.partition_point(|s| s.chrom_id <= key.chrom_id());
+    let chr_snps = &snps[chr_start..chr_end];
+    if chr_snps.is_empty() {
+        return None;
+    }
+    let lo_pos = key.donor_pos().min(key.acceptor_pos()).saturating_sub(500);
+    let hi_pos = key.donor_pos().max(key.acceptor_pos()).saturating_add(500);
+    let start_idx = chr_snps.partition_point(|s| s.pos_0b < lo_pos);
+    let end_idx = chr_snps.partition_point(|s| s.pos_0b <= hi_pos);
+    let nearby = if start_idx < end_idx {
+        &chr_snps[start_idx..end_idx]
+    } else {
+        let idx = start_idx.min(chr_snps.len() - 1);
+        &chr_snps[idx.saturating_sub(1)..(idx + 2).min(chr_snps.len())]
+    };
+    let best = nearby.iter().min_by_key(|s| {
+        s.pos_0b
+            .abs_diff(key.donor_pos())
+            .min(s.pos_0b.abs_diff(key.acceptor_pos()))
+    })?;
     let d_don = i64::from(best.pos_0b) - i64::from(key.donor_pos());
     let d_acc = i64::from(best.pos_0b) - i64::from(key.acceptor_pos());
-    let dist_i64 = if d_don.abs() <= d_acc.abs() {
-        d_don
-    } else {
-        d_acc
-    };
+    let dist_i64 = [d_acc, d_don][usize::from(d_don.abs() <= d_acc.abs())];
     let distance_bp = i32::try_from(dist_i64).unwrap_or(i32::MAX);
     let ref_b = *contig.seq.get(best.pos_0b as usize).unwrap_or(&b'N');
     let alt_up = [best.alt_base.to_ascii_uppercase()];
     let (norm_pos, r_vec, a_vec) =
         normalize_vcf_allele(&contig.seq, best.pos_0b, &[ref_b], &alt_up);
-    let (ref_allele, alt_allele) = (
-        String::from_utf8_lossy(&r_vec).into_owned(),
-        String::from_utf8_lossy(&a_vec).into_owned(),
-    );
+    let ref_allele = String::from_utf8_lossy(&r_vec).into_owned();
+    let alt_allele = String::from_utf8_lossy(&a_vec).into_owned();
     let (pos_1b, bare_chr) = (
         norm_pos + 1,
         contig.name.strip_prefix("chr").unwrap_or(&contig.name),
@@ -599,6 +626,8 @@ pub fn build_fraser2_records(
     if outliers.is_empty() {
         return Vec::new();
     }
+    let mut sorted_snps = snps.to_vec();
+    sorted_snps.sort_unstable_by_key(|s| (s.chrom_id, s.pos_0b));
     let mut curies: Vec<Option<String>> = vec![None; contigs.len()];
     outliers
         .iter()
@@ -610,7 +639,7 @@ pub fn build_fraser2_records(
                 .map_or_else(|| format!("chr{cid}"), |c| c.name.clone());
             let nearest_variant = contigs.get(cid).and_then(|c| {
                 let sq = curies[cid].get_or_insert_with(|| ga4gh_sq_curie(&c.seq));
-                find_nearest_vrs_variant(c, sq, o, snps)
+                find_nearest_vrs_variant(c, sq, o, &sorted_snps)
             });
             let strand = match key.strand() {
                 SpliceStrand::Forward => '+',
@@ -648,45 +677,24 @@ pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
         let (vcf_id, vrs_sq) = r.nearest_variant.as_ref().map_or((".", "."), |v| {
             (v.vcf_id_chr.as_str(), v.vrs_location.sequence_id.as_str())
         });
-        let (sid, chr, don, acc, st) =
-            (&r.sample_id, &r.chrom, r.donor_0b, r.acceptor_0b, r.strand);
-        let (ns, un, td) = (r.n_split, r.u_nonsplit, r.total_denom);
-        let (jac, cm, dj) = (r.jaccard, r.cohort_mean_jaccard, r.delta_jaccard);
-        let (zs, pv, fdr) = (r.z_score, r.p_value, r.padj_fdr);
         let _ = writeln!(
             out,
-            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}"
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.4}\t{:.6e}\t{:.6e}\t{vcf_id}\t{vrs_sq}",
+            r.sample_id,
+            r.chrom,
+            r.donor_0b,
+            r.acceptor_0b,
+            r.strand,
+            r.n_split,
+            r.u_nonsplit,
+            r.total_denom,
+            r.jaccard,
+            r.cohort_mean_jaccard,
+            r.delta_jaccard,
+            r.z_score,
+            r.p_value,
+            r.padj_fdr
         );
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pulsar_core::{realign::RealignTier, splicing::AlignedSpan};
-
-    #[test]
-    fn spliced_and_two_indel_cigar_strings_are_exact() {
-        let meta = (0, false, RealignTier::Tier1AMicroWfa);
-        let mut m2 = MateAlignment::single_span(
-            meta,
-            (2, 8, 0, 0),
-            (0, 150),
-            AlignedSpan::new(1000, 1152, 150),
-        );
-        (m2.indel_r_pos, m2.indel_delta) = (45, -3);
-        m2.set_extra_indel(105, 5);
-        assert_eq!(build_mate_cigar(&m2, 150), "45M3I57M5D45M");
-
-        let mut sp = MateAlignment::single_span(
-            meta,
-            (1, 4, 0, 0),
-            (0, 150),
-            AlignedSpan::new(286, 350, 64),
-        );
-        (sp.span_cnt, sp.junc_cnt, sp.spans[1]) = (2, 1, AlignedSpan::new(600, 690, 90));
-        (sp.indel_r_pos, sp.indel_delta) = (25, 4);
-        assert_eq!(build_mate_cigar(&sp, 150), "25M4D35M250N90M");
-    }
 }

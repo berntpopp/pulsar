@@ -11,11 +11,14 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
 
-pub use pulsar_core::index::{PIDX_MAGIC, PidxHeader};
+pub use pulsar_core::index::PidxHeader;
 use pulsar_core::index::{
     PulsarHashBucket, RefAltCacheBlock,
     zerocopy::{FromBytes, FromZeros, IntoBytes},
 };
+
+/// 8-byte `.pidx` binary header magic (`"PULSIDX4"`).
+pub const PIDX_MAGIC: [u8; 8] = *b"PULSIDX4";
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
@@ -313,7 +316,30 @@ pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
     if rest.len() != meta_len {
         return Err(invalid_pidx("mismatched .pidx trailing metadata length"));
     }
+    validate_pidx_overflow_chains(pri, ov)?;
     Ok((*hdr, pri, ov, blk))
+}
+
+fn validate_pidx_overflow_chains(
+    primary: &[PulsarHashBucket],
+    overflow: &[PulsarHashBucket],
+) -> io::Result<()> {
+    let n_ov = overflow.len();
+    for b in primary {
+        if let Some((_, idx)) = b.records[7].as_chain_bloom()
+            && idx >= n_ov
+        {
+            return Err(invalid_pidx("corrupt .pidx overflow chain"));
+        }
+    }
+    for (i, ov) in overflow.iter().enumerate() {
+        if let Some((_, next)) = ov.records[7].as_chain_bloom()
+            && (next <= i || next >= n_ov)
+        {
+            return Err(invalid_pidx("corrupt .pidx overflow chain"));
+        }
+    }
+    Ok(())
 }
 
 fn invalid_pidx(msg: &'static str) -> io::Error {
