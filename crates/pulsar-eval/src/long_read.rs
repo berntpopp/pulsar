@@ -8,7 +8,8 @@ use pulsar_core::aligner::{
     AlignBatchSummary, AlignConfig, IndexContig, VariantSplicedIndex, align_long_batch,
     align_long_batch_with_phasing,
 };
-use pulsar_core::phasing::{NativePhasingReport, PhasingConfig};
+use pulsar_core::config::PhasingParams;
+use pulsar_core::phasing::NativePhasingReport;
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::fasta::read_fasta;
@@ -577,14 +578,11 @@ pub fn run_custom_long_benchmark_with_outputs(
         }
     }
     let total_bases: usize = all_seqs.iter().map(Vec::len).sum();
-    let need_phasing = out_phased_vcf.is_some() || out_asj.is_some() || all_seqs.len() <= 5_000;
+    let need_phasing = out_phased_vcf.is_some() || out_asj.is_some();
     let t_aln = Instant::now();
     let (summary, ph_rep) = if need_phasing {
-        let mut pcfg = PhasingConfig::default();
-        if all_seqs.len() <= 200 {
-            pcfg.min_depth = 2;
-            pcfg.min_alt_count = 1;
-        }
+        let cfg = PhasingParams::default();
+        let pcfg = cfg.to_phasing_config();
         align_long_batch_with_phasing(&index, &all_seqs, &AlignConfig::default(), &pcfg)
     } else {
         (

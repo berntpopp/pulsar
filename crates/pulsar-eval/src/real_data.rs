@@ -392,6 +392,30 @@ pub fn compare_junction_sets(
     compute_junction_set_comparison(&pulsar_set, &oracle_set)
 }
 
+fn filter_bam_for_sampled_pairs(
+    pairs: &[FastqPair],
+    subsampled: bool,
+    bam: &mut pulsar_io::bam_min::BamFragmentSummary,
+) {
+    if !subsampled {
+        return;
+    }
+    let sampled_ids: FxHashSet<&str> = pairs.iter().map(|p| p.id.as_str()).collect();
+    bam.frag_loci_by_qname
+        .retain(|qname, _| sampled_ids.contains(qname.as_str()));
+    let allowed_loci: FxHashSet<(u8, u32, u32)> =
+        bam.frag_loci_by_qname.values().copied().collect();
+    bam.fragments.retain(|f| {
+        let (Some(s), Some(e)) = (
+            f.spans.iter().map(|sp| sp.start).min(),
+            f.spans.iter().map(|sp| sp.end).max(),
+        ) else {
+            return false;
+        };
+        allowed_loci.contains(&(f.chrom_id, s, e))
+    });
+}
+
 #[inline]
 pub(crate) fn frags_per_sec(count: usize, ms: f64) -> f64 {
     #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
@@ -439,7 +463,8 @@ fn run_rnavar_benchmark(
     let t1 = Instant::now();
     let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let bam_sum = read_bam_fragments(&bam_p, 2)?;
+    let mut bam_sum = read_bam_fragments(&bam_p, 2)?;
+    filter_bam_for_sampled_pairs(&pairs, max_pairs.is_some(), &mut bam_sum);
     let loc_m = evaluate_star_concordance(&pairs, &summary.loci, &bam_sum.frag_loci_by_qname);
     let junc_m = compare_junction_sets(&summary.jaccard_rows, &bam_sum.fragments);
     Ok(RnavarCohortMetrics {
@@ -551,7 +576,8 @@ fn run_geuvadis_chrx_benchmark(
     let s0_sum = summaries
         .first()
         .ok_or_else(|| EvalError::MissingData("empty Geuvadis summaries".to_owned()))?;
-    let star_bam = read_bam_fragments(&bam_p, 2)?;
+    let mut star_bam = read_bam_fragments(&bam_p, 2)?;
+    filter_bam_for_sampled_pairs(s0, max_pairs_per_sample.is_some(), &mut star_bam);
     let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname);
     let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {
