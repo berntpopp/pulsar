@@ -26,7 +26,7 @@
       "@id": "./",
       "@type": "Dataset",
       "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
-      "datePublished": "2026-11-03T19:14:47.852818+00:00",
+      "datePublished": "2026-11-04T10:49:31.780639+00:00",
       "license": "MIT OR Apache-2.0",
       "nonCommercialExcludedDatasetIds": [
         "sgnex_a549_directcdna",
@@ -71,9 +71,6 @@
           "@id": "raw/H5_real_data_e2e.json.prov.json"
         },
         {
-          "@id": "raw/H6_chr22_scale_equivalent.json.prov.json"
-        },
-        {
           "@id": "raw/H7_long_read_rnaseq.json.prov.json"
         },
         {
@@ -116,9 +113,6 @@
           "@id": "raw/H5_real_data_e2e.json"
         },
         {
-          "@id": "raw/H6_chr22_scale_equivalent.json"
-        },
-        {
           "@id": "raw/H7_long_read_rnaseq.json"
         },
         {
@@ -154,31 +148,28 @@
           "@id": "#run-B6_splicing_outliers_cohort.json.prov"
         },
         {
-          "@id": "#run-smoke-1793689825"
+          "@id": "#run-smoke-1793789319"
         },
         {
-          "@id": "#run-smoke-1793689827"
+          "@id": "#run-smoke-1793789319"
         },
         {
-          "@id": "#run-smoke-1793689837"
+          "@id": "#run-smoke-1793789320"
         },
         {
-          "@id": "#run-smoke-1793689838"
+          "@id": "#run-smoke-1793789321"
         },
         {
-          "@id": "#run-smoke-1793689840"
+          "@id": "#run-smoke-1793789321"
         },
         {
-          "@id": "#run-smoke-1793689840"
+          "@id": "#run-smoke-1793789321"
         },
         {
-          "@id": "#run-smoke-1793689842"
+          "@id": "#run-smoke-1793789321"
         },
         {
-          "@id": "#run-smoke-1793689843"
-        },
-        {
-          "@id": "#run-smoke-1793731763"
+          "@id": "#run-smoke-1793789228"
         }
       ]
     },
@@ -189,10 +180,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbc",
+        "version": "0.7.1",
+        "git_sha": "21ca14e",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [],
       "config_sha256": "fed14ec62333fe52d17337576e477c62e5ee2f32ed22d735a8bd7a93de65769f",
@@ -201,7 +192,7 @@
         "arch": "x86_64",
         "hostname": "hpc-node",
         "cpu_model": "x86_64",
-        "logical_cores": 32
+        "logical_cores": 96
       },
       "scheduler": {}
     },
@@ -210,7 +201,7 @@
       "@type": "File",
       "name": "B1_short_read_truth.json.prov.json",
       "contentSize": 682,
-      "sha256": "7a7e9ded5df675c7cb5699864dac671cb4ac8529fca35f2ada2071b0f72f9bcd"
+      "sha256": "b899c90ea130f9ca1e4acc7b942c9bbec7b8440b5474a48b84d1179a824432a5"
     },
     {
       "@id": "#run-B2_long_read_truth_and_sgnex.json.prov",
@@ -219,10 +210,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbc",
+        "version": "0.7.1",
+        "git_sha": "21ca14e",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [],
       "config_sha256": "a1380fd49f7e8eb1ac3524cbca15d2959f364888ee97d43fd339de7622576456",
@@ -231,7 +222,7 @@
         "arch": "x86_64",
         "hostname": "hpc-node",
         "cpu_model": "x86_64",
-        "logical_cores": 32
+        "logical_cores": 96
       },
       "scheduler": {}
     },
@@ -240,7 +231,7 @@
       "@type": "File",
       "name": "B2_long_read_truth_and_sgnex.json.prov.json",
       "contentSize": 700,
-      "sha256": "b52896cb4d88462a5775a02f0a0e93c1e4641db9bad39755cea76d5a16589d09"
+      "sha256": "e0a43ba12e62b1770f867c0c78403a5c640e7e55da4a29adc7e3411a12a69d48"
     },
     {
       "@id": "#run-B3_whole_genome_h6_and_hg002_drna.json.prov",
@@ -249,10 +240,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.7.0",
-        "git_sha": "2f2150c",
+        "version": "0.7.1",
+        "git_sha": "21ca14e",
         "git_dirty": false,
-        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [],
       "config_sha256": "167428eed82d40b18d703ba8f53c7fb4a1b26f06603d57c81bfb95fbe1494ff3",
@@ -269,8 +260,8 @@
       "@id": "raw/B3_whole_genome_h6_and_hg002_drna.json.prov.json",
       "@type": "File",
       "name": "B3_whole_genome_h6_and_hg002_drna.json.prov.json",
-      "contentSize": 709,
-      "sha256": "c6e9648d201b304630c320c5afdd594e3c84f1dc89915509210d807e4d962112"
+      "contentSize": 710,
+      "sha256": "b6c222bd1f18b4ed6f7c49dc1efb26d5ef3ceff19770ebb40b6dae2b3b247563"
     },
     {
       "@id": "#run-B4_variants_phasing_ase_asj.json.prov",
@@ -279,10 +270,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.7.0",
-        "git_sha": "2f2150c",
+        "version": "0.7.1",
+        "git_sha": "21ca14e",
         "git_dirty": false,
-        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [],
       "config_sha256": "e9517a413d23cb0080fddbfa8e2a9f09a5593e2874cb67d30984003a8b31b678",
@@ -299,8 +290,8 @@
       "@id": "raw/B4_variants_phasing_ase_asj.json.prov.json",
       "@type": "File",
       "name": "B4_variants_phasing_ase_asj.json.prov.json",
-      "contentSize": 697,
-      "sha256": "a74479bb67e256ec8786d337d4c5e4435699a21759aaaa7d25ba8127801e9cc1"
+      "contentSize": 698,
+      "sha256": "d7f5529969ad372e2f75749dbd0605a994adce82439400249a45e239692f3af3"
     },
     {
       "@id": "#run-B5_downstream_interop.json.prov",
@@ -309,10 +300,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.7.0",
-        "git_sha": "2f2150c",
+        "version": "0.7.1",
+        "git_sha": "21ca14e",
         "git_dirty": false,
-        "binary_sha256": "136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [],
       "config_sha256": "027c5b6acf03edec93dc47a527c0a32bdcb81888641ead967fed4e7e3118720b",
@@ -329,8 +320,8 @@
       "@id": "raw/B5_downstream_interop.json.prov.json",
       "@type": "File",
       "name": "B5_downstream_interop.json.prov.json",
-      "contentSize": 685,
-      "sha256": "55f62076fc1e2197babf5da700b182d86f7c5e4b8b65e4bfcd58b7541cc322e1"
+      "contentSize": 686,
+      "sha256": "cecd5676fa377a40eca810195962c92ee588449b4e50bbb557ab07d64ea6eb1b"
     },
     {
       "@id": "#run-B6_splicing_outliers_cohort.json.prov",
@@ -339,10 +330,10 @@
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbc",
+        "version": "0.7.1",
+        "git_sha": "21ca14e",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [],
       "config_sha256": "115f870ca718c328cf9c9ab5d8ce96f242137f3aa153def6b5fa7c7c80d84cfc",
@@ -351,7 +342,7 @@
         "arch": "x86_64",
         "hostname": "hpc-node",
         "cpu_model": "x86_64",
-        "logical_cores": 32
+        "logical_cores": 96
       },
       "scheduler": {}
     },
@@ -360,371 +351,313 @@
       "@type": "File",
       "name": "B6_splicing_outliers_cohort.json.prov.json",
       "contentSize": 698,
-      "sha256": "eef635db45e3df3c0b0902c8a835c24a67144a5209c08b2939eacf5322baaa35"
+      "sha256": "25967907cf720e4d78200e289c3a775fb4af69a5df72a857b8be5cfe2aeac39a"
     },
     {
-      "@id": "#run-smoke-1793689825",
+      "@id": "#run-smoke-1793789319",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h1",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H1_ccd_skew_binning.json.prov.json",
       "@type": "File",
       "name": "H1_ccd_skew_binning.json.prov.json",
-      "contentSize": 2253,
-      "sha256": "59c615b7c3a29bfc0cbd1aba7e80b746cbcda5e1d80248fd7be59fc3e2a0147e"
+      "contentSize": 2068,
+      "sha256": "c1d3008663ec1783480ffd9ff1a5fa5bdfb0fe26abef997acd9034ccae0f951a"
     },
     {
-      "@id": "#run-smoke-1793689827",
+      "@id": "#run-smoke-1793789319",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h2",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H2_mlp_graph_traversal.json.prov.json",
       "@type": "File",
       "name": "H2_mlp_graph_traversal.json.prov.json",
-      "contentSize": 2250,
-      "sha256": "e6430d94c8431e73161d3f820b4859553a7a9c025fed3e61c18662b3a4c16712"
+      "contentSize": 2073,
+      "sha256": "b8e9da47c937a36a8dae0c8b0395cbefa50d18c16e09e1862877d42793fba8f1"
     },
     {
-      "@id": "#run-smoke-1793689837",
+      "@id": "#run-smoke-1793789320",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h3",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H3_avx512_abridged_realign.json.prov.json",
       "@type": "File",
       "name": "H3_avx512_abridged_realign.json.prov.json",
-      "contentSize": 2252,
-      "sha256": "392e2442628b9de3af4144166509455c9d861b06ae906376dbde990cca1a04ef"
+      "contentSize": 2077,
+      "sha256": "10b959021e027f0c15cf0a56e82de18dba650db1cd33f8d677a465456abea183"
     },
     {
-      "@id": "#run-smoke-1793689838",
+      "@id": "#run-smoke-1793789321",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h4",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H4_inline_fraser_jaccard.json.prov.json",
       "@type": "File",
       "name": "H4_inline_fraser_jaccard.json.prov.json",
-      "contentSize": 2251,
-      "sha256": "6c5686fa0807c6bcfe492e0d4f8ea094dbad8519559b8eb57f1ae159959021b5"
+      "contentSize": 2075,
+      "sha256": "71dae2706ad99eab7bba84a8f232507c7018ad57e44882101fb333ef9f3b563a"
     },
     {
-      "@id": "#run-smoke-1793689840",
+      "@id": "#run-smoke-1793789321",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h5",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H5_real_data_e2e.json.prov.json",
       "@type": "File",
       "name": "H5_real_data_e2e.json.prov.json",
-      "contentSize": 2249,
-      "sha256": "44c04a03c880e2c1f62dae158bf5acc3d335d0d57ba6c837ebf85f49b5bdd27f"
+      "contentSize": 2068,
+      "sha256": "e9f02ecd47beb4a3c34272e6030b13f4aa2482c77ed58b05376843b1b0ceda2c"
     },
     {
-      "@id": "#run-smoke-1793689840",
+      "@id": "#run-smoke-1793789321",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h5",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
-      }
-    },
-    {
-      "@id": "raw/H6_chr22_scale_equivalent.json.prov.json",
-      "@type": "File",
-      "name": "H6_chr22_scale_equivalent.json.prov.json",
-      "contentSize": 2312,
-      "sha256": "f6a95e5f97776b283281ffae81b81826090f08798a96d166f93b5c268221ac79"
-    },
-    {
-      "@id": "#run-smoke-1793689842",
-      "@type": "CreateAction",
-      "name": "PULSAR execution (smoke)",
-      "startTime": "",
-      "endTime": "",
-      "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
-        "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
-      },
-      "command_line": [
-        "pulsar",
-        "smoke",
-        "h7",
-        "--repo-root",
-        "$HOME/work/PULSAR"
-      ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
-      "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
-        "os": "linux",
-        "threads_used": 1
-      },
-      "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H7_long_read_rnaseq.json.prov.json",
       "@type": "File",
       "name": "H7_long_read_rnaseq.json.prov.json",
-      "contentSize": 2254,
-      "sha256": "9c8368448b761102edfee86dc0bcf6f238e6deca9247cf191e77965ea15b6598"
+      "contentSize": 2070,
+      "sha256": "6d6d3f456428b92c7c111923193e2b01d513b6a5d6aed9ed9ed8b29b6ec552ea"
     },
     {
-      "@id": "#run-smoke-1793689843",
+      "@id": "#run-smoke-1793789321",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.6.0",
-        "git_sha": "82bedbceff17",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "d64ed0fc5613a66ff7834a2f02881a97a62e6e4a339219f56fcc95dd6021a146"
+        "binary_sha256": "e3c49cd456cafa971e25e654cb288e34b2ba589ad73da086252f7547b7d8d181"
       },
       "command_line": [
-        "pulsar",
+        "./target/release/pulsar",
         "smoke",
-        "h8",
-        "--repo-root",
-        "$HOME/work/PULSAR"
+        "all"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
-        "cpu_model": "Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz",
-        "governor": "performance",
-        "hostname": "hpc-node",
-        "kernel": "5.14.0-687.53.1.el9_8.x86_64",
-        "mem_total_gb": 187.0187530517578,
-        "n_cpus_allocated": 64,
+        "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+        "governor": "powersave",
+        "hostname": "megalodon",
+        "kernel": "7.0.0-42-generic",
+        "mem_total_gb": 59.4288444519043,
+        "n_cpus_allocated": 32,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30791272",
-        "node_list": "hpc-node",
-        "partition": "short",
-        "scheduler_type": "slurm"
+        "job_id": "",
+        "node_list": "",
+        "partition": "",
+        "scheduler_type": "local"
       }
     },
     {
       "@id": "raw/H8_native_rna_phasing.json.prov.json",
       "@type": "File",
       "name": "H8_native_rna_phasing.json.prov.json",
-      "contentSize": 2256,
-      "sha256": "9050ca9af33eceb9e86f600a640bb6f7240c7f539c40886fb85cd3eb5f431c3a"
+      "contentSize": 2073,
+      "sha256": "10829ac7087cf2d0ac0d33f9e528f681158b3ca55ed7d17b04bf3a92ccb6ddc0"
     },
     {
-      "@id": "#run-smoke-1793731763",
+      "@id": "#run-smoke-1793789228",
       "@type": "CreateAction",
       "name": "PULSAR execution (smoke)",
       "startTime": "",
       "endTime": "",
       "instrument": {
-        "version": "0.7.0",
-        "git_sha": "6df142b50bc5",
+        "version": "0.7.1",
+        "git_sha": "21ca14e2297a",
         "git_dirty": false,
-        "binary_sha256": "dc5760b9e92c27617dd8e1c3fa108de2c89c8aac7c74884b795f8154f2bc7918"
+        "binary_sha256": "f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c"
       },
       "command_line": [
         "pulsar",
@@ -733,7 +666,7 @@
         "--repo-root",
         "$HOME/work/PULSAR"
       ],
-      "config_sha256": "69f266d2de8d7671f41d7a03f7532d63e8c489a101f20b1bf0a7ad3f9ac509ee",
+      "config_sha256": "57cb489e7985b7991b32003670ee32dd90b150651ae679241b9649f13d3cab7c",
       "host": {
         "cpu_model": "Intel(R) Xeon(R) Gold 6240R CPU @ 2.40GHz",
         "governor": "performance",
@@ -742,10 +675,10 @@
         "mem_total_gb": 376.0100746154785,
         "n_cpus_allocated": 96,
         "os": "linux",
-        "threads_used": 1
+        "threads_used": 32
       },
       "scheduler": {
-        "job_id": "30807043",
+        "job_id": "30827755",
         "node_list": "hpc-node",
         "partition": "short",
         "scheduler_type": "slurm"
@@ -755,120 +688,113 @@
       "@id": "raw/H9_large_scale_cohorts.json.prov.json",
       "@type": "File",
       "name": "H9_large_scale_cohorts.json.prov.json",
-      "contentSize": 2190,
-      "sha256": "2cb33aa287c360259bad723bdaec68bf3b416df0e7e181728605dbd4b835eab3"
+      "contentSize": 2200,
+      "sha256": "bc2b870d329641ee8e15b98b480d8739f0cbb9e8ed83dba1de912789c26b951e"
     },
     {
       "@id": "raw/B1_short_read_truth.json",
       "@type": "File",
       "name": "B1_short_read_truth.json",
-      "contentSize": 10238,
-      "sha256": "82b1a6b88437c9eda66a6f1acac595cf0032a4bedc4a36ca50c49bb5915b34c9"
+      "contentSize": 10291,
+      "sha256": "19e11ccc69b38931011848413d8ace40e29cefad97b039342482c9f092c5031e"
     },
     {
       "@id": "raw/B2_long_read_truth_and_sgnex.json",
       "@type": "File",
       "name": "B2_long_read_truth_and_sgnex.json",
-      "contentSize": 7150,
-      "sha256": "761f924f4d4dd96c788ea8d650f69642cdf3a62340082897c3cc034bfcedb5eb"
+      "contentSize": 7145,
+      "sha256": "9891ec60190ea68e9555e08e6f892e17a0617a7468affaddb3655d3395913ec7"
     },
     {
       "@id": "raw/B3_whole_genome_h6_and_hg002_drna.json",
       "@type": "File",
       "name": "B3_whole_genome_h6_and_hg002_drna.json",
-      "contentSize": 2057,
-      "sha256": "dcdb783727e0764cfcc456fc44e1004a8c29f00aa537279d0ebc9eb6ce13f114"
+      "contentSize": 62785,
+      "sha256": "1fd5d9e6d7245c30e56d072546d84858d15ab65951596e65e6ffcaaeb9033da2"
     },
     {
       "@id": "raw/B4_variants_phasing_ase_asj.json",
       "@type": "File",
       "name": "B4_variants_phasing_ase_asj.json",
-      "contentSize": 9145,
-      "sha256": "458e46b0b0f9cea17c503418d00f08964516f0ddcb02791ba9c1fb948e9fbd02"
+      "contentSize": 9155,
+      "sha256": "05f4267c877b0e0ff98a2253f7153f2905623e2e9f7a3172af32155ef4ac2a6d"
     },
     {
       "@id": "raw/B5_downstream_interop.json",
       "@type": "File",
       "name": "B5_downstream_interop.json",
-      "contentSize": 1475,
-      "sha256": "ff6763f1e313be5707dcc6cc1bc2ab876fefa18e2498e30836c65a528ee26251"
+      "contentSize": 1474,
+      "sha256": "80701da1900e38a7aa8271a984afa2e0dc7d92fbf31e5d5b923d5f73fc658680"
     },
     {
       "@id": "raw/B6_splicing_outliers_cohort.json",
       "@type": "File",
       "name": "B6_splicing_outliers_cohort.json",
       "contentSize": 808,
-      "sha256": "17c8c8baf28996f028401cf6b22362ae9c8d7b50896d3606183f529df6392907"
+      "sha256": "33c7f63dce0ef30410a77be6894e8453a6155f8005f0f6c106bd3d071eb7cdaf"
     },
     {
       "@id": "raw/H1_ccd_skew_binning.json",
       "@type": "File",
       "name": "H1_ccd_skew_binning.json",
       "contentSize": 306,
-      "sha256": "4ba6f3de31d3bf2a50957eb0882ece4696974a1a2fe29e6f2897f884e6ba99c8"
+      "sha256": "1ff78d35aabb279f91b385ed98fce20cb52139bd6e75fd00c97af0ca605ea8d0"
     },
     {
       "@id": "raw/H2_mlp_graph_traversal.json",
       "@type": "File",
       "name": "H2_mlp_graph_traversal.json",
-      "contentSize": 378,
-      "sha256": "cfeee42a5c942a0731819bd9edca7e855d385c2e03616ff1376c0d64e8b2437a"
+      "contentSize": 381,
+      "sha256": "23e7c5ad9b2f7fa9a413dac14c47c41531f1ef26ce5a4d7f4a3db36bedc96bcd"
     },
     {
       "@id": "raw/H3_avx512_abridged_realign.json",
       "@type": "File",
       "name": "H3_avx512_abridged_realign.json",
       "contentSize": 333,
-      "sha256": "1b5363ce2ec2abf89565217369628a08532c7a218e14513f579f505636a93ee4"
+      "sha256": "e4bc972ed1f7f82e047b05dc57c2ad2835eaa0b295b8a414c0fb0821f3c72343"
     },
     {
       "@id": "raw/H4_inline_fraser_jaccard.json",
       "@type": "File",
       "name": "H4_inline_fraser_jaccard.json",
       "contentSize": 281,
-      "sha256": "3f86f24a822891707ea18271e92eefea7764090f9f04eb6b6f71d69b8bab71cd"
+      "sha256": "9bc8750a76ccf976c8cfe6daa13f49250117b7e209ef04b59a9d998240ab2447"
     },
     {
       "@id": "raw/H5_real_data_e2e.json",
       "@type": "File",
       "name": "H5_real_data_e2e.json",
-      "contentSize": 2724,
-      "sha256": "188a9e7901095b22efb65101e455ba84e05cf9f367eda8d3c3139d480a70dfa7"
-    },
-    {
-      "@id": "raw/H6_chr22_scale_equivalent.json",
-      "@type": "File",
-      "name": "H6_chr22_scale_equivalent.json",
-      "contentSize": 597,
-      "sha256": "9a6d7f90f7618f22dc326cfcb9b1b4a120df395e2b05ed1eb3974adbfc183733"
+      "contentSize": 2709,
+      "sha256": "5895816ef98d1c820d89c87efeea478a40027ccaa84db475ef7fa57e883ff017"
     },
     {
       "@id": "raw/H7_long_read_rnaseq.json",
       "@type": "File",
       "name": "H7_long_read_rnaseq.json",
-      "contentSize": 6572,
-      "sha256": "d46dfeef9fb9998bef96a10b7bb8e1a9380608d76a18b01415b99124a5c5c5e3"
+      "contentSize": 6549,
+      "sha256": "9585f1432ef8f00e0d162810bc50da57c1180fe1742ffce71c772bd6ffbf3f9b"
     },
     {
       "@id": "raw/H8_native_rna_phasing.json",
       "@type": "File",
       "name": "H8_native_rna_phasing.json",
-      "contentSize": 2834,
-      "sha256": "6fb1d7e490d061ae1e6d56c1360d94c66980e89d88d808f6ff7ff1b7a4c58081"
+      "contentSize": 2806,
+      "sha256": "045f2a22b42aa978ee233c5b0d5e409ee391dfe0a985106373624dfcd060f3d7"
     },
     {
       "@id": "raw/H9_large_scale_cohorts.json",
       "@type": "File",
       "name": "H9_large_scale_cohorts.json",
-      "contentSize": 248416,
-      "sha256": "2ec28a1ec361313ff3f94265c4f690829eac1a3f5eb56c5288de40f3c5adb9e3"
+      "contentSize": 250200,
+      "sha256": "796f7a3f6a094c0f6855c2326b9850e9c0f78fe3a3aaf6ace697cc9f266ebf23"
     },
     {
       "@id": "raw/HG002_happy.runinfo.json",
       "@type": "File",
       "name": "HG002_happy.runinfo.json",
-      "contentSize": 5658,
-      "sha256": "351a2da035edc8c0f96cb6efba399f5caa8c4b2948595fc389acfd056ba8c7fe"
+      "contentSize": 7504,
+      "sha256": "e4544081050245f92a9b9fec4b724fc61ad6ecafbdde74aebc413aeb0b7dca33"
     },
     {
       "@id": "raw/K562_chr22_phasing_bench.json",

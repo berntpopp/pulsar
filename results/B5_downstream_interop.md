@@ -1,8 +1,8 @@
 # B5_downstream_interop — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `2f2150c`
-- **Binary SHA-256:** `136a2f2cce8de8e38972eb00cbfa741410a0e94d8a09c3f263be59e532ef59ac`
+- **Git SHA:** `21ca14e`
+- **Binary SHA-256:** `f4808aebb1f8ef0f83f1f79f5cf02b228b4e772b20ec201c9b5e43cb85b8bb3c`
 - **Cluster Node:** `hpc-node` (`--exclusive`)
 - **Seed:** `42`
 
@@ -11,7 +11,7 @@
 ```json
 {
   "hypothesis_id": "B5_downstream_interop",
-  "git_sha": "2f2150c",
+  "git_sha": "21ca14e",
   "seed": 42,
   "gate_passed": true,
   "checks": {
@@ -24,28 +24,28 @@
       "0 + 0 supplementary",
       "0 + 0 duplicates",
       "0 + 0 primary duplicates",
-      "7543 + 0 mapped (90.68% : N/A)",
-      "7543 + 0 primary mapped (90.68% : N/A)"
+      "7589 + 0 mapped (91.24% : N/A)",
+      "7589 + 0 primary mapped (91.24% : N/A)"
     ],
     "samtools_stats_rc": 0,
     "bcftools_stats_rc": 0,
     "whatshap_stats_rc": 0,
     "whatshap_stats_summary": [
-      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_2565925/HG002_pulsar_germline.vcf",
-      "---------------- Chromosome chr1 ----------------",
-      "      Variants in VCF:        5",
-      "         Heterozygous:        5    (       5    SNVs)",
-      "               Phased:        2    (       2    SNVs)",
-      "  Heterozygous phased:       40.0% (      40.0% SNVs)",
-      "             Unphased:        3    (not considered below)",
+      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_370179/HG002_pulsar_germline.vcf",
+      "---------------- Chromosome chr4 ----------------",
+      "      Variants in VCF:        1",
+      "         Heterozygous:        0    (       0    SNVs)",
+      "               Phased:        0    (       0    SNVs)",
+      "  Heterozygous phased:        0.0% (       0.0% SNVs)",
+      "             Unphased:        0    (not considered below)",
       "           Singletons:        0    (not considered below)",
-      "               Blocks:        1",
+      "               Blocks:        0",
       "",
       "Block sizes (no. of variants)",
-      "         Sum of sizes:        2    variants",
-      "    Median block size:        2.00 variants",
-      "   Average block size:        2.00 variants",
-      "        Largest block:        2    variants"
+      "         Sum of sizes:        0    variants",
+      "    Median block size:         nan variants",
+      "   Average block size:         nan variants",
+      "        Largest block:        0    variants"
     ]
   }
 }
