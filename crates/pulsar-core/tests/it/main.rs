@@ -415,7 +415,7 @@ fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
 }
 
 #[test]
-fn virtual_lq_concordant_mate_tiebreak_nh_dedup_and_rna_u() {
+fn virtual_lq_concordant_mate_tiebreak_and_nh_dedup() {
     use pulsar_core::aligner::{
         AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
     };
@@ -429,14 +429,20 @@ fn virtual_lq_concordant_mate_tiebreak_nh_dedup_and_rna_u() {
     seq[1_598..1_600].copy_from_slice(b"AG");
     let paralog = seq[8_000..8_500].to_vec();
     seq[2_500..3_000].copy_from_slice(&paralog);
+    // Tx 0 covers primary [8_000..8_260); Tx 1 & Tx 2 have distinct 2nd exons so BOTH create
+    // virtual windows covering secondary [2_600..2_760) alongside the genomic diagonal (#134).
     let txs = [
-        vec![(1_000, 1_200), (1_600, 1_900)],
-        vec![(2_500, 2_760), (2_820, 3_000)],
-        vec![(2_510, 2_760), (2_820, 2_990)],
+        (SpliceStrand::Forward, vec![(1_000, 1_200), (1_600, 1_900)]),
+        (SpliceStrand::Forward, vec![(8_000, 8_260), (8_320, 8_500)]),
+        (SpliceStrand::Forward, vec![(2_500, 2_760), (2_820, 3_000)]),
+        (
+            SpliceStrand::NonCanonical,
+            vec![(2_500, 2_760), (2_850, 3_050)],
+        ),
     ]
-    .map(|exons| IndexTranscript {
+    .map(|(strand, exons)| IndexTranscript {
         chrom_id: 0,
-        strand: SpliceStrand::Forward,
+        strand,
         exons,
     });
     let ctg = [IndexContig {
@@ -444,6 +450,7 @@ fn virtual_lq_concordant_mate_tiebreak_nh_dedup_and_rna_u() {
         seq: seq.clone(),
     }];
     let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+    assert_eq!(idx.virtual_windows.len(), 4);
     let mut r_virt = [&seq[1_140..1_200], &seq[1_600..1_640]].concat();
     r_virt[98] = if r_virt[98] == b'A' { b'G' } else { b'A' };
     let mut q_virt = [b'I'; 100];
@@ -473,11 +480,14 @@ fn virtual_lq_concordant_mate_tiebreak_nh_dedup_and_rna_u() {
 }
 
 #[test]
-fn rna_u_reference_contig_seeds_and_verifies_with_zero_edits() {
-    use pulsar_core::aligner::{AlignConfig, IndexContig, VariantSplicedIndex, align_pair_mates};
-    use pulsar_core::seq::mix64;
+fn rna_u_reference_and_windowed_alt_seed_scan_parity() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexSnp, VIRTUAL_COORD_BASE, VariantSplicedIndex,
+        align_pair_mates, build_hash_index_from_seed_chunks,
+    };
+    use pulsar_core::seq::{mix64, scan_ascii_syncmers_into};
 
-    let rna_ref: Vec<u8> = (0..400u64)
+    let rna_ref: Vec<u8> = (0..600u64)
         .map(|i| match b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize] {
             b'T' if i % 2 == 0 => b'U',
             b'T' => b'u',
@@ -498,4 +508,39 @@ fn rna_u_reference_contig_seeds_and_verifies_with_zero_edits() {
         (mu1.unwrap().edit_distance, mu2.unwrap().edit_distance),
         (0, 0)
     );
+
+    // #137: Verify windowed ALT scan produces identical hash-index buckets to full-slab scan
+    let ref_seq: Vec<u8> = (0..1_000u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x1357_9BDF) & 3) as usize])
+        .collect();
+    let mut alt_seq = ref_seq.clone();
+    let snps: Vec<IndexSnp> = [150u32, 162, 600]
+        .into_iter()
+        .map(|pos_0b| {
+            let p = pos_0b as usize;
+            alt_seq[p] = if ref_seq[p] == b'A' { b'G' } else { b'A' };
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b,
+                alt_base: alt_seq[p],
+            }
+        })
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: ref_seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
+    let mut full_seeds = Vec::new();
+    let mut alt_all = Vec::new();
+    scan_ascii_syncmers_into(&ref_seq, 980, 0, VIRTUAL_COORD_BASE, &mut full_seeds);
+    scan_ascii_syncmers_into(&alt_seq, 980, 0, VIRTUAL_COORD_BASE, &mut alt_all);
+    full_seeds.extend(alt_all.into_iter().filter(|s| {
+        let r = s.2 as usize;
+        alt_seq[r..r + 21] != ref_seq[r..r + 21]
+    }));
+    let bucket_bits = idx.hash_index.as_view().primary.len().trailing_zeros();
+    let oracle_hi = build_hash_index_from_seed_chunks(vec![full_seeds], bucket_bits);
+    let (v1, v2) = (idx.hash_index.as_view(), oracle_hi.as_view());
+    assert_eq!((v1.primary, v1.overflow), (v2.primary, v2.overflow));
 }

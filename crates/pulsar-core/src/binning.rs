@@ -352,7 +352,7 @@ mod tests {
         let clamped = two_stage_radix_bin(
             &keys[..16],
             BinningConfig {
-                num_buckets_log2: 0,
+                num_buckets_log2: 40,
                 ..cfg
             },
         );

@@ -302,28 +302,26 @@ fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
     assert_eq!((aln.spans[0].start, aln.spans[0].end), (200, 350));
     assert_eq!((aln.spans[1].start, aln.spans[1].end), (600, 750));
 
-    let del_240 = [&seq[600..800], &seq[801..841]].concat();
-    let a_fwd = align_tiled_short_read(&idx, &del_240, &[b'I'; 240], &cfg).unwrap();
+    let del_300 = [&seq[600..870], &seq[871..901]].concat();
+    let a_fwd = align_tiled_short_read(&idx, &del_300, &[b'I'; 300], &cfg).unwrap();
     assert_eq!(
-        (a_fwd.is_rc, a_fwd.indel_r_pos, a_fwd.indel_delta),
-        (false, 200, 1)
+        (a_fwd.is_rc, a_fwd.r_end_u16(), a_fwd.indels_u16()),
+        (false, 300, ([(272, 1), (0, 0)], 1))
     );
-    assert_eq!(a_fwd.r_end_u16(), 240);
-    let d1 = PackedRead2Bit::from_ascii(&del_240[..120], &[b'I'; 120]);
-    let d2 = PackedRead2Bit::from_ascii(&del_240[120..], &[b'I'; 120]);
+    let d1 = PackedRead2Bit::from_ascii(&del_300[..150], &[b'I'; 150]);
+    let d2 = PackedRead2Bit::from_ascii(&del_300[150..], &[b'I'; 150]);
     let rc_seq = [d2.revcomp().to_ascii(), d1.revcomp().to_ascii()].concat();
-    let a_rc = align_tiled_short_read(&idx, &rc_seq, &[b'I'; 240], &cfg).unwrap();
+    let a_rc = align_tiled_short_read(&idx, &rc_seq, &[b'I'; 300], &cfg).unwrap();
     assert_eq!(
-        (a_rc.is_rc, a_rc.indel_r_pos, a_rc.indel_delta),
-        (true, 200, 1)
+        (a_rc.is_rc, a_rc.r_end_u16(), a_rc.indels_u16()),
+        (true, 300, ([(272, 1), (0, 0)], 1))
     );
-    assert_eq!(a_rc.r_end_u16(), 240);
 
-    let two_del_240 = [&seq[600..630], &seq[631..801], &seq[802..842]].concat();
-    let a_two = align_tiled_short_read(&idx, &two_del_240, &[b'I'; 240], &cfg).unwrap();
+    let two_del_300 = [&seq[600..630], &seq[631..871], &seq[872..902]].concat();
+    let a_two = align_tiled_short_read(&idx, &two_del_300, &[b'I'; 300], &cfg).unwrap();
     assert_eq!(
-        (a_two.indels(), a_two.r_end_u16()),
-        (([(30, 1), (200, 1)], 2), 240)
+        (a_two.indels_u16(), a_two.r_end_u16()),
+        (([(30, 1), (271, 1)], 2), 300)
     );
 }
 

@@ -140,10 +140,11 @@ impl MateAlignment {
     /// Alignment score (`AS:i`) for `SAM`/`BAM` output.
     #[inline]
     #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "clamped <= 255")]
     pub const fn as_score(&self) -> u8 {
-        self.r_end
-            .saturating_sub(self.r_start)
-            .saturating_sub(self.edit_distance.saturating_mul(2))
+        let span = self.r_end_u16().saturating_sub(self.r_start as u16);
+        let sc = span.saturating_sub((self.edit_distance as u16).saturating_mul(2));
+        if sc > 255 { 255 } else { sc as u8 }
     }
 
     /// Check inward `FR` proper-pair orientation (allowing `<= 4`-bp 5' dovetails) and span (`<= max_intron_len + 4_000`).

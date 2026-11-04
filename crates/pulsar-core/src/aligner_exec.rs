@@ -174,7 +174,9 @@ fn finalize_batch_summary(
         out.vcf_alt_phased_fragments += counts.alt_phased;
         snp_maps.push(counts.snp_counts);
         for (fid, loc) in loci {
-            out.loci[fid] = Some(loc);
+            if let Some(slot) = out.loci.get_mut(fid) {
+                *slot = Some(loc);
+            }
         }
         shards.push(shard);
     }

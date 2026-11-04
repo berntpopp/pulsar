@@ -383,7 +383,7 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
     tiles
 }
 
-// shortcut: compute_coord_shift/scale_flat_coord/unscale_flat_coord are not wired into VariantSplicedIndex build/lookup until candidate diagonal verification supports quantization offsets
+// ponytail: compute_coord_shift/scale_flat_coord/unscale_flat_coord are not wired into VariantSplicedIndex build/lookup until candidate diagonal verification supports quantization offsets
 /// Compute the minimal coordinate shift `0..=4` so a multi-Gbp reference (`<= 53.68 Gbp`) fits
 /// within 32-bit [`VIRTUAL_COORD_BASE`] inside a 64-byte `PulsarHashBucket` (`#39`).
 ///
@@ -491,12 +491,12 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
         .zip(&hi.spans[..hi_n])
         .map(|(l, h)| l.end.min(h.end).saturating_sub(l.start.max(h.start)))
         .sum();
-    let lo_inds = lo.indels();
-    let hi_inds = hi.indels();
+    let lo_inds = lo.indels_u16();
+    let hi_inds = hi.indels_u16();
     lo.spans[lo_idx] = merge_span_pair(lo.spans[lo_idx], hi_first);
     #[expect(clippy::cast_possible_truncation, reason = "lo_idx < MAX_MATE_SPANS")]
     {
-        (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, (lo.junc_cnt & 0x07).min(lo_idx as u8));
+        (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, lo.junc_cnt.min(lo_idx as u8));
     }
     for &sp in &hi.spans[1..hi_n] {
         let idx = usize::from(lo.span_cnt);
@@ -523,48 +523,7 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
     Some(lo)
 }
 
-/// Tag stored in `spans[MAX_MATE_SPANS - 1].matched_bases` when a second inline indel is present.
-pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
-
 impl MateAlignment {
-    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
-    #[inline]
-    pub const fn set_extra_indel(&mut self, r_pos: u8, delta: i8) {
-        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
-            self.spans[MAX_MATE_SPANS - 1] = crate::splicing::AlignedSpan::new(
-                r_pos as u32,
-                delta.cast_unsigned() as u32,
-                EXTRA_INDEL_TAG,
-            );
-        }
-    }
-
-    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
-    #[inline]
-    #[must_use]
-    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
-        if self.indel_delta == 0 {
-            return ([(0, 0); 2], 0);
-        }
-        let first = (self.indel_r_pos, self.indel_delta);
-        let tail = self.spans[MAX_MATE_SPANS - 1];
-        if (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "packed u8 r_pos and i8 delta"
-            )]
-            let second = (tail.start as u8, (tail.end as u8).cast_signed());
-            if second.1 != 0 {
-                return if first.0 <= second.0 {
-                    ([first, second], 2)
-                } else {
-                    ([second, first], 2)
-                };
-            }
-        }
-        ([first, (0, 0)], 1)
-    }
-
     /// Clear inline indel slots (both primary and spare `spans` slot).
     #[inline]
     pub const fn clear_indels(&mut self) {
@@ -574,17 +533,43 @@ impl MateAlignment {
         }
     }
 
-    /// Append an inline indel `(r_pos, delta)` into primary or extra indel slot.
+    /// Append an inline indel `(r_pos_u16, delta)` into primary or extra indel slot (`<= 65535` bp).
     #[inline]
-    pub const fn push_indel(&mut self, r_pos: u8, delta: i8) {
+    #[expect(clippy::cast_possible_truncation, reason = "r_pos < 255 fits in u8")]
+    pub const fn push_indel_u16(&mut self, r_pos: u16, delta: i8) {
+        use crate::index_simd::EXTRA_INDEL_TAG;
         if delta == 0 {
             return;
         }
         if self.indel_delta == 0 {
-            (self.indel_r_pos, self.indel_delta) = (r_pos, delta);
-        } else {
-            self.set_extra_indel(r_pos, delta);
+            if r_pos < 255 {
+                (self.indel_r_pos, self.indel_delta) = (r_pos as u8, delta);
+            } else {
+                (self.indel_r_pos, self.indel_delta) = (u8::MAX, delta);
+                if (self.span_cnt as usize) < MAX_MATE_SPANS {
+                    self.spans[MAX_MATE_SPANS - 1] =
+                        crate::splicing::AlignedSpan::new((r_pos as u32) << 16, 0, EXTRA_INDEL_TAG);
+                }
+            }
+        } else if (self.span_cnt as usize) < MAX_MATE_SPANS {
+            let tail = self.spans[MAX_MATE_SPANS - 1];
+            let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
+                tail.start & 0xFFFF_0000
+            } else {
+                0
+            };
+            self.spans[MAX_MATE_SPANS - 1] = crate::splicing::AlignedSpan::new(
+                hi16 | (r_pos as u32),
+                delta.cast_unsigned() as u32,
+                EXTRA_INDEL_TAG,
+            );
         }
+    }
+
+    /// Append an inline indel `(r_pos, delta)` into primary or extra indel slot.
+    #[inline]
+    pub const fn push_indel(&mut self, r_pos: u8, delta: i8) {
+        self.push_indel_u16(r_pos as u16, delta);
     }
 
     /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
@@ -607,7 +592,7 @@ impl MateAlignment {
                 .cast_signed();
             i += 1;
         }
-        let (arr, n_ind) = self.indels();
+        let (arr, n_ind) = self.indels_u16();
         let mut j = 0usize;
         while j < n_ind {
             bp -= arr[j].1 as i32;
@@ -625,43 +610,41 @@ impl MateAlignment {
 fn merge_tiled_indels_and_metrics(
     lo: &mut MateAlignment,
     hi: &MateAlignment,
-    (lo_inds, lo_ind_n): ([(u8, i8); 2], usize),
-    (hi_inds, hi_ind_n): ([(u8, i8); 2], usize),
+    (lo_inds, lo_ind_n): ([(u16, i8); 2], usize),
+    (hi_inds, hi_ind_n): ([(u16, i8); 2], usize),
     ov_bp: u32,
 ) {
     lo.clear_indels();
-    let auto_off = lo
-        .r_end
-        .saturating_sub(u8::try_from(ov_bp).unwrap_or(u8::MAX));
     for &(r_pos, delta) in &lo_inds[..lo_ind_n] {
-        lo.push_indel(r_pos, delta);
+        lo.push_indel_u16(r_pos, delta);
     }
     for &(r_pos, delta) in &hi_inds[..hi_ind_n] {
-        let adj = if r_pos < auto_off {
-            r_pos.saturating_add(auto_off)
-        } else {
-            r_pos
-        };
-        lo.push_indel(adj, delta);
+        if !lo_inds[..lo_ind_n].contains(&(r_pos, delta)) {
+            lo.push_indel_u16(r_pos, delta);
+        }
     }
     let hi_tot: u32 = hi.spans_slice().iter().map(|s| s.end - s.start).sum();
     let add_r = u32::from(hi.r_end.saturating_sub(hi.r_start)).saturating_sub(ov_bp);
     lo.r_end = u8::try_from(u32::from(lo.r_end).saturating_add(add_r).min(255)).unwrap_or(u8::MAX);
     lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
     lo.core_edits = dedup_overlap_u8(lo.core_edits, hi.core_edits, ov_bp, hi_tot);
-    lo.alt_matches = dedup_overlap_u8(lo.alt_matches & 0x7F, hi.alt_matches & 0x7F, ov_bp, hi_tot)
-        | ((lo.alt_matches | hi.alt_matches) & 0x80);
+    let alt_cnt = dedup_overlap_u8(lo.alt_matches & 0x7F, hi.alt_matches & 0x7F, ov_bp, hi_tot);
+    lo.alt_matches = if alt_cnt > 0 {
+        alt_cnt & 0x7F
+    } else {
+        (lo.alt_matches | hi.alt_matches) & 0x80
+    };
 }
 
 fn shift_mate_indels(m: &mut MateAlignment, r_off: usize) {
     if r_off == 0 || m.indel_delta == 0 {
         return;
     }
-    let (inds, n) = m.indels();
+    let (inds, n) = m.indels_u16();
     m.clear_indels();
     for &(r_pos, delta) in &inds[..n] {
-        if let Ok(shifted) = u8::try_from(usize::from(r_pos) + r_off) {
-            m.push_indel(shifted, delta);
+        if let Ok(shifted) = u16::try_from(usize::from(r_pos) + r_off) {
+            m.push_indel_u16(shifted, delta);
         }
     }
 }
