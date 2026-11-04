@@ -339,15 +339,6 @@ pub fn build_hash_index_from_seed_chunks(
     })
 }
 
-/// Build a 64B cache-line `PulsarHashIndex` consuming an owned `seeds` vector to minimize peak RSS.
-#[must_use]
-pub fn build_hash_index_from_owned_seeds(
-    seeds: Vec<(u64, u8, u32, bool)>,
-    bucket_bits: u32,
-) -> PulsarHashIndex {
-    build_hash_index_from_seed_chunks(vec![seeds], bucket_bits)
-}
-
 /// Build a 64B cache-line `PulsarHashIndex` from `(seed_hash, strobe2, flat_coord, is_rc)` tuples.
 #[must_use]
 pub fn build_hash_index_from_seeds(
@@ -655,6 +646,7 @@ const fn ascii_to_2bit(b: u8) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aligner::{VariantSplicedIndex, pack_virtual_coord, unpack_virtual_coord};
 
     #[test]
     fn local_bucket_u16_roundtrips_at_bucket_bits_27_and_28() {
@@ -673,5 +665,34 @@ mod tests {
                 assert_eq!(slab.records[pos].flat_coord(), i);
             }
         }
+    }
+
+    #[test]
+    fn pack_and_unpack_virtual_coord_no_bit18_aliasing() {
+        for win_id in [0u32, 262_143, 262_144, 300_000, 524_287, 1_310_719] {
+            for offset in [0u16, 1, 160, 319, 511] {
+                let packed = pack_virtual_coord(win_id, offset).unwrap();
+                assert_eq!(unpack_virtual_coord(packed), (win_id, offset));
+            }
+        }
+    }
+
+    #[test]
+    fn try_from_prebuilt_hash_rejects_oob_and_cyclic_overflow_chains() {
+        let mut bad_pri = PulsarHashIndex {
+            primary: vec![PulsarHashBucket::EMPTY; 64],
+            overflow: vec![PulsarHashBucket::EMPTY; 2],
+        };
+        bad_pri.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 2);
+        assert!(VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], bad_pri, 0).is_err());
+
+        let mut cyclic_ov = PulsarHashIndex {
+            primary: vec![PulsarHashBucket::EMPTY; 64],
+            overflow: vec![PulsarHashBucket::EMPTY; 2],
+        };
+        cyclic_ov.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 0);
+        cyclic_ov.overflow[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
+        cyclic_ov.overflow[1].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
+        assert!(VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], cyclic_ov, 0).is_err());
     }
 }

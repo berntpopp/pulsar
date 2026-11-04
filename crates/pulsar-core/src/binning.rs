@@ -132,31 +132,35 @@ fn two_stage_radix_bin_in_pool(
     global_starts.push(acc);
 
     let hh = cfg.heavy_hitter_threshold.max(1);
-    let work_units = build_work_units(&global_starts, hh);
     let mut sorted_keys = vec![ZERO_KEY; keys.len()];
-    let unit_slices = split_disjoint_units(&mut sorted_keys, &work_units);
+    let bucket_slices = split_disjoint_buckets(&mut sorted_keys, &bucket_totals);
 
-    // Stage 2: Parallel L2-resident work-unit gather + sort (heavy sub-shards steal at unit granularity).
-    let (heavy_units, light_units): (Vec<_>, Vec<_>) = work_units
-        .iter()
-        .copied()
-        .zip(unit_slices)
-        .partition(|(u, _)| {
-            let b = u.primary_bucket as usize;
-            global_starts[b + 1] - global_starts[b] > hh
-        });
-    let run_unit = |(u, dst): (BucketWorkUnit, &mut [BucketSortKey])| {
-        gather_and_sort_work_unit(u, dst, &slabs, global_starts[u.primary_bucket as usize]);
-    };
+    // Stage 2: Gather and globally sort each bucket before partitioning heavy buckets into L2 WorkUnits.
+    let (heavy_buckets, light_buckets): (Vec<_>, Vec<_>) = bucket_slices
+        .into_iter()
+        .enumerate()
+        .filter(|(_, dst)| !dst.is_empty())
+        .partition(|(_, dst)| dst.len() > hh);
     rayon::join(
         || {
-            heavy_units
+            heavy_buckets
                 .into_par_iter()
                 .with_max_len(1)
-                .for_each(run_unit);
+                .for_each(|(b, dst)| {
+                    gather_bucket(b, dst, &slabs);
+                    dst.par_sort_unstable_by_key(|k| (k.sort_key, k.frag_id));
+                });
         },
-        || light_units.into_par_iter().for_each(run_unit),
+        || {
+            light_buckets.into_par_iter().for_each(|(b, dst)| {
+                gather_bucket(b, dst, &slabs);
+                if dst.len() > 1 {
+                    dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id));
+                }
+            });
+        },
     );
+    let work_units = build_work_units(&global_starts, hh);
 
     ShardedBucketWorkspace {
         sorted_keys,
@@ -164,34 +168,15 @@ fn two_stage_radix_bin_in_pool(
     }
 }
 
-fn gather_and_sort_work_unit(
-    unit: BucketWorkUnit,
-    dst: &mut [BucketSortKey],
-    slabs: &[ThreadSlab],
-    mut slab_global_start: usize,
-) {
-    let b = unit.primary_bucket as usize;
+fn gather_bucket(b: usize, dst: &mut [BucketSortKey], slabs: &[ThreadSlab]) {
     let mut cursor = 0usize;
     for slab in slabs {
         let cnt = slab.counts[b];
         if cnt > 0 {
-            let slab_global_end = slab_global_start + cnt;
-            let ov_start = unit.start.max(slab_global_start);
-            let ov_end = unit.end.min(slab_global_end);
-            if ov_start < ov_end {
-                let len = ov_end - ov_start;
-                let src_start = slab.offsets[b] + (ov_start - slab_global_start);
-                dst[cursor..cursor + len].copy_from_slice(&slab.data[src_start..src_start + len]);
-                cursor += len;
-                if ov_end == unit.end {
-                    break;
-                }
-            }
-            slab_global_start = slab_global_end;
+            let src = slab.offsets[b];
+            dst[cursor..cursor + cnt].copy_from_slice(&slab.data[src..src + cnt]);
+            cursor += cnt;
         }
-    }
-    if dst.len() > 1 {
-        dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id));
     }
 }
 
@@ -256,19 +241,6 @@ fn split_disjoint_buckets<'a>(
     let mut out = Vec::with_capacity(lengths.len());
     for &len in lengths {
         let (head, tail) = rest.split_at_mut(len);
-        out.push(head);
-        rest = tail;
-    }
-    out
-}
-
-fn split_disjoint_units<'a>(
-    mut rest: &'a mut [BucketSortKey],
-    units: &[BucketWorkUnit],
-) -> Vec<&'a mut [BucketSortKey]> {
-    let mut out = Vec::with_capacity(units.len());
-    for u in units {
-        let (head, tail) = rest.split_at_mut(u.end - u.start);
         out.push(head);
         rest = tail;
     }
@@ -348,4 +320,33 @@ pub fn atomic_cursor_bin_baseline(
             .for_each(|dst| dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id)));
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_bucket_is_globally_sorted_across_work_units() {
+        let keys: Vec<BucketSortKey> = (0..500u32)
+            .rev()
+            .map(|i| BucketSortKey {
+                sort_key: u64::from(i % 37),
+                frag_id: i,
+                flags: 0,
+                read_len_r1: 100,
+                read_len_r2: 100,
+            })
+            .collect();
+        let cfg = BinningConfig {
+            num_buckets_log2: 4,
+            heavy_hitter_threshold: 64,
+            num_threads: 2,
+        };
+        let ws = two_stage_radix_bin(&keys, cfg);
+        assert!(ws.work_units.len() > 1);
+        for w in ws.sorted_keys.windows(2) {
+            assert!((w[0].sort_key, w[0].frag_id) <= (w[1].sort_key, w[1].frag_id));
+        }
+    }
 }

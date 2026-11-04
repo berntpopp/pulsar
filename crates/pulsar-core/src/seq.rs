@@ -214,13 +214,6 @@ impl BucketSortKey {
         let idx = (self.sort_key >> (64 - num_buckets_log2)) as usize;
         idx
     }
-
-    /// Return 10-bit flanking RY sketch (`bits[9..0]`) used for heavy-hitter sub-sharding.
-    #[inline]
-    #[must_use]
-    pub const fn flank_sketch10(&self) -> usize {
-        (self.sort_key & 0x3FF) as usize
-    }
 }
 
 /// Centered open 2-bit syncmer hit (`k = 21, s = 15, t = 4`) used for Layer 1/2 index seeding.
@@ -389,13 +382,7 @@ pub fn scan_ascii_syncmers_into(
 fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {
     let len = usize::from(read.len);
     if len < SYNCMER_K {
-        let raw = mix64(read.seq_lo[0]) & ((1u64 << 46) - 1);
-        return RyPivotHit {
-            hash46: raw,
-            stagger_delta: 0,
-            flank_sketch10: 0,
-            is_rc: false,
-        };
+        return fallback_ry_pivot(read);
     }
     let start = PIVOT_BORDER.min((len - SYNCMER_K) >> 1);
     let end_k = (len - SYNCMER_K + 1 - start).max(start + 1);
@@ -428,16 +415,32 @@ fn best_ry_syncmer_pivot(read: &PackedRead2Bit) -> RyPivotHit {
             } else {
                 &mut best_any
             };
-            if slot.is_none_or(|prev| cand.hash46 > prev.hash46) {
+            if slot.is_none_or(|prev| {
+                (cand.hash46, cand.stagger_delta) > (prev.hash46, prev.stagger_delta)
+            }) {
                 *slot = Some(cand);
             }
         }
     }
-    if let Some(hit) = best_hq.or(best_any) {
-        return hit;
-    }
-    let fallback = PackedRead2Bit::slice_plane(&read.seq_lo, 0, SYNCMER_K);
-    let canon = fallback.min(revcomp_1bit_word(fallback, SYNCMER_K));
+    best_hq
+        .or(best_any)
+        .unwrap_or_else(|| fallback_ry_pivot(read))
+}
+
+fn fallback_ry_pivot(read: &PackedRead2Bit) -> RyPivotHit {
+    let len = usize::from(read.len);
+    let canon = if len == 0 {
+        0
+    } else if len < SYNCMER_K {
+        let f = PackedRead2Bit::slice_plane(&read.seq_lo, 0, len);
+        f.min(revcomp_1bit_word(f, len))
+    } else {
+        let f0 = PackedRead2Bit::slice_plane(&read.seq_lo, 0, SYNCMER_K);
+        let c0 = f0.min(revcomp_1bit_word(f0, SYNCMER_K));
+        let f1 = PackedRead2Bit::slice_plane(&read.seq_lo, len - SYNCMER_K, SYNCMER_K);
+        let c1 = f1.min(revcomp_1bit_word(f1, SYNCMER_K));
+        c0.min(c1)
+    };
     RyPivotHit {
         hash46: mix64(canon) & ((1u64 << 46) - 1),
         stagger_delta: 0,
@@ -519,18 +522,6 @@ const fn revcomp_1bit_word(word: u64, width: usize) -> u64 {
     (!word).reverse_bits() >> (64 - width)
 }
 
-/// Reverse-complement a packed 2-bit `k`-mer (`<= 31` bp) where `A=00, C=01, G=10, T=11`.
-#[inline]
-#[must_use]
-pub const fn revcomp_2bit_word(word: u64, k: usize) -> u64 {
-    let comp = !word;
-    // Reverse pairs of 2 bits across 64 bits, then shift right by `64 - 2*k`.
-    let mut x = ((comp & 0x3333_3333_3333_3333) << 2) | ((comp >> 2) & 0x3333_3333_3333_3333);
-    x = ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F);
-    x = x.swap_bytes();
-    x >> (64 - 2 * k)
-}
-
 /// Bijective SplitMix64/Stafford13 finalizer (`0` collisions, uniform avalanche).
 #[inline]
 #[must_use]
@@ -547,12 +538,7 @@ mod tests {
     fn reference_ry_pivot(read: &PackedRead2Bit) -> RyPivotHit {
         let len = usize::from(read.len);
         if len < SYNCMER_K {
-            return RyPivotHit {
-                hash46: mix64(read.seq_lo[0]) & ((1u64 << 46) - 1),
-                stagger_delta: 0,
-                flank_sketch10: 0,
-                is_rc: false,
-            };
+            return fallback_ry_pivot(read);
         }
         let start = PIVOT_BORDER.min((len - SYNCMER_K) >> 1);
         let end_k = (len - SYNCMER_K + 1 - start).max(start + 1);
@@ -589,7 +575,9 @@ mod tests {
                     flank_sketch10: (mix64(canon ^ (canon_pos as u64)) & 0x3FF) as u16,
                     is_rc,
                 };
-                if best.is_none_or(|b| cand.hash46 > b.hash46) {
+                if best
+                    .is_none_or(|b| (cand.hash46, cand.stagger_delta) > (b.hash46, b.stagger_delta))
+                {
                     best = Some(cand);
                 }
             }
@@ -597,14 +585,7 @@ mod tests {
                 return hit;
             }
         }
-        let fallback = PackedRead2Bit::slice_plane(&read.seq_lo, 0, SYNCMER_K);
-        let canon = fallback.min(revcomp_1bit_word(fallback, SYNCMER_K));
-        RyPivotHit {
-            hash46: mix64(canon) & ((1u64 << 46) - 1),
-            stagger_delta: 0,
-            flank_sketch10: 0,
-            is_rc: false,
-        }
+        fallback_ry_pivot(read)
     }
 
     #[test]
@@ -634,9 +615,25 @@ mod tests {
                     (exp.hash46, exp.stagger_delta, exp.flank_sketch10, exp.is_rc)
                 );
             }
+            let p1 = best_ry_syncmer_pivot(&r1);
+            let p2 = best_ry_syncmer_pivot(&r2);
+            assert_eq!(
+                (p1.hash46, p1.stagger_delta, p1.flank_sketch10),
+                (p2.hash46, p2.stagger_delta, p2.flank_sketch10)
+            );
             let k_fwd = extract_fragment_sort_key(&r1, &r2, 42);
             let k_rev = extract_fragment_sort_key(&r2, &r1, 42);
             assert_eq!(k_fwd.sort_key, k_rev.sort_key);
         }
+
+        let mut homopoly = [b'A'; 80];
+        homopoly[0] = b'C';
+        homopoly[79] = b'G';
+        let hp_fwd = PackedRead2Bit::from_ascii(&homopoly, &[b'I'; 80]);
+        let hp_rc = hp_fwd.revcomp();
+        assert_eq!(
+            best_ry_syncmer_pivot(&hp_fwd).hash46,
+            best_ry_syncmer_pivot(&hp_rc).hash46
+        );
     }
 }

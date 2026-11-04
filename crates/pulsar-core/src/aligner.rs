@@ -191,6 +191,7 @@ impl VariantSplicedIndex {
         if hash_index.primary.len() < 64 || !hash_index.primary.len().is_power_of_two() {
             return Err(IndexLimitError::OverflowChainExhausted { index: 0, max: 64 });
         }
+        validate_hash_index_chains(&hash_index)?;
         let mut chroms = try_build_indexed_chroms(contigs, snps)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
@@ -246,31 +247,29 @@ impl VariantSplicedIndex {
             .then(|| u8::try_from(idx).ok().map(|cid| (cid, rel)))
             .flatten()
     }
+}
 
-    /// Synthesize a genomic `<= 320`-bp [`SplicedLocusTemplate`] starting at `genomic_start` in `O(1)`.
-    #[inline]
-    #[must_use]
-    pub fn make_genomic_template(
-        &self,
-        chrom_id: u8,
-        genomic_start: u32,
-        window_len: usize,
-    ) -> Option<(SplicedLocusTemplate, u32)> {
-        let chr = self.chroms.get(usize::from(chrom_id))?;
-        let start = (genomic_start as usize).min(chr.ref_seq.len());
-        let end = (start + window_len.min(MAX_TEMPLATE_LEN)).min(chr.ref_seq.len());
-        if end <= start {
-            return None;
-        }
-        let start_u32 = u32::try_from(start).ok()?;
-        let mut tpl = SplicedLocusTemplate::from_cache_blocks(&chr.blocks, start, end - start);
-        for (i, &b) in chr.ref_seq[start..end].iter().enumerate() {
-            if !is_acgt(b) {
-                tpl.valid_mask[i >> 6] &= !(1u64 << (i & 63));
-            }
-        }
-        Some((tpl, start_u32))
+fn validate_hash_index_chains(hi: &PulsarHashIndex) -> Result<(), IndexLimitError> {
+    let ov_len = hi.overflow.len();
+    let bad_pri = hi.primary.iter().find_map(|b| {
+        b.records[7]
+            .as_chain_bloom()
+            .map(|(_, i)| i)
+            .filter(|&i| i >= ov_len)
+    });
+    let bad_ov = hi.overflow.iter().enumerate().find_map(|(i, ov)| {
+        ov.records[7]
+            .as_chain_bloom()
+            .map(|(_, n)| n)
+            .filter(|&n| n <= i || n >= ov_len)
+    });
+    if let Some(idx) = bad_pri.or(bad_ov) {
+        return Err(IndexLimitError::OverflowChainExhausted {
+            index: u32::try_from(idx).unwrap_or(u32::MAX),
+            max: u32::try_from(ov_len).unwrap_or(u32::MAX),
+        });
     }
+    Ok(())
 }
 
 #[inline]
@@ -278,7 +277,7 @@ pub(crate) const fn pack_virtual_coord(win_id: u32, tpl_pos: u16) -> Option<u32>
     if win_id >= MAX_VIRTUAL_WINDOWS || tpl_pos >= 512 {
         return None;
     }
-    Some(VIRTUAL_COORD_BASE | (win_id << 9) | (tpl_pos as u32))
+    Some(VIRTUAL_COORD_BASE + ((win_id << 9) | (tpl_pos as u32)))
 }
 
 #[inline]

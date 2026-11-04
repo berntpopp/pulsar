@@ -36,25 +36,26 @@ pub(crate) fn probe_single_bucket_scalar(
     q: &ProbeQuery,
 ) -> BucketProbeStep {
     let mut full_mask = 0u8;
-    let mut mcs_mask = 0u8;
     let q_full = q.query_tag_word & FULL_TAG_MASK;
-    let q_mcs = q.query_tag_word & MCS_TAG_MASK;
 
     for (i, &rec) in bucket.records.iter().enumerate() {
-        if !rec.is_control() {
-            if (rec.0 & FULL_TAG_MASK) == q_full {
-                full_mask |= 1u8 << i;
-            }
-            if (rec.0 & MCS_TAG_MASK) == q_mcs {
-                mcs_mask |= 1u8 << i;
-            }
+        if !rec.is_control() && (rec.0 & FULL_TAG_MASK) == q_full {
+            full_mask |= 1u8 << i;
         }
     }
-    let match_mask = if full_mask != 0 || !q.allow_mcs_fallback {
-        full_mask
-    } else {
-        mcs_mask
-    };
+    let match_mask =
+        if full_mask == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
+            let mut mcs_mask = 0u8;
+            let q_mcs = q.query_tag_word & MCS_TAG_MASK;
+            for (i, &rec) in bucket.records.iter().enumerate() {
+                if !rec.is_control() && (rec.0 & MCS_TAG_MASK) == q_mcs {
+                    mcs_mask |= 1u8 << i;
+                }
+            }
+            mcs_mask
+        } else {
+            full_mask
+        };
 
     let next_overflow = bucket.records[7].as_chain_bloom().and_then(|(bloom, idx)| {
         if ((bloom >> q.bloom_bit) & 1) != 0 {
@@ -100,21 +101,22 @@ unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) 
     let q_full = _mm512_set1_epi64((q.query_tag_word & FULL_TAG_MASK) as i64);
     let full_eq = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, full_mask_vec), q_full) & valid_lanes;
 
-    let match_mask = if full_eq != 0 || !q.allow_mcs_fallback {
-        full_eq
-    } else {
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "bit-exact u64->i64 SIMD broadcast"
-        )]
-        let mcs_mask_vec = _mm512_set1_epi64(MCS_TAG_MASK as i64);
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "bit-exact u64->i64 SIMD broadcast"
-        )]
-        let q_mcs = _mm512_set1_epi64((q.query_tag_word & MCS_TAG_MASK) as i64);
-        _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, mcs_mask_vec), q_mcs) & valid_lanes
-    };
+    let match_mask =
+        if full_eq == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "bit-exact u64->i64 SIMD broadcast"
+            )]
+            let mcs_mask_vec = _mm512_set1_epi64(MCS_TAG_MASK as i64);
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "bit-exact u64->i64 SIMD broadcast"
+            )]
+            let q_mcs = _mm512_set1_epi64((q.query_tag_word & MCS_TAG_MASK) as i64);
+            _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, mcs_mask_vec), q_mcs) & valid_lanes
+        } else {
+            full_eq
+        };
 
     let next_overflow = bucket.records[7].as_chain_bloom().and_then(|(bloom, idx)| {
         if ((bloom >> q.bloom_bit) & 1) != 0 {
