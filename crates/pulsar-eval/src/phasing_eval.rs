@@ -4,10 +4,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing};
+use pulsar_core::aligner::{
+    AlignConfig, FragmentLocus, VariantSplicedIndex, align_long_batch_with_phasing,
+};
 use pulsar_core::phasing::{AsjClass, NativePhasingReport, PhasingConfig};
 use pulsar_io::fastq::read_long_fastq;
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use crate::real_data::{EvalError, load_bench_contigs, load_mapped_gtf};
@@ -389,6 +392,90 @@ impl H8NativePhasingReport {
             );
         }
         s
+    }
+}
+
+/// Honest locus agreement metrics between PULSAR and an external aligner oracle (`#7`).
+#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocusAgreementMetrics {
+    pub both_mapped: usize,
+    pub pulsar_only_mapped: usize,
+    pub oracle_only_mapped: usize,
+    pub concordant_loci: usize,
+    pub discordant_loci: usize,
+    pub exact_boundary_matches: usize,
+    pub agree_among_both_mapped_pct: f64,
+    pub agree_among_union_mapped_pct: f64,
+    pub exact_boundary_agreement_pct: f64,
+    pub locus_agreement_tol100bp_pct: f64,
+    pub locus_agreement_tol250bp_pct: f64,
+}
+
+#[inline]
+#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
+fn pct(num: usize, den: usize) -> f64 {
+    if den > 0 {
+        (num as f64) * 100.0 / (den as f64)
+    } else {
+        0.0
+    }
+}
+
+/// Compare PULSAR fragment loci against an oracle map keyed by query ID with chromosome checking (`#7`).
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashMap is standard across pulsar-eval"
+)]
+pub fn compute_locus_agreement<'a, I>(
+    queries: I,
+    oracle_loci: &FxHashMap<String, (u8, u32, u32)>,
+    primary_tol_bp: u32,
+) -> LocusAgreementMetrics
+where
+    I: IntoIterator<Item = (&'a str, Option<FragmentLocus>)>,
+{
+    let (mut both, mut pulsar_only, mut oracle_only) = (0usize, 0usize, 0usize);
+    let (mut concordant, mut discordant, mut exact) = (0usize, 0usize, 0usize);
+    let (mut tol100_ok, mut tol250_ok) = (0usize, 0usize);
+
+    for (qname, loc_opt) in queries {
+        match (loc_opt, oracle_loci.get(qname).copied()) {
+            (Some(loc), Some((o_chrom, o_start, o_end))) => {
+                both += 1;
+                let same_chrom = loc.chrom_id == o_chrom;
+                let within = |tol: u32| {
+                    same_chrom
+                        && loc.start <= o_end.saturating_add(tol)
+                        && loc.end.saturating_add(tol) >= o_start
+                };
+                tol100_ok += usize::from(within(100));
+                tol250_ok += usize::from(within(250));
+                exact += usize::from(same_chrom && loc.start == o_start && loc.end == o_end);
+                if within(primary_tol_bp) {
+                    concordant += 1;
+                } else {
+                    discordant += 1;
+                }
+            }
+            (Some(_), None) => pulsar_only += 1,
+            (None, Some(_)) => oracle_only += 1,
+            (None, None) => {}
+        }
+    }
+    let union_mapped = both + pulsar_only + oracle_only;
+    LocusAgreementMetrics {
+        both_mapped: both,
+        pulsar_only_mapped: pulsar_only,
+        oracle_only_mapped: oracle_only,
+        concordant_loci: concordant,
+        discordant_loci: discordant,
+        exact_boundary_matches: exact,
+        agree_among_both_mapped_pct: pct(concordant, both),
+        agree_among_union_mapped_pct: pct(concordant, union_mapped),
+        exact_boundary_agreement_pct: pct(exact, both),
+        locus_agreement_tol100bp_pct: pct(tol100_ok, both),
+        locus_agreement_tol250bp_pct: pct(tol250_ok, both),
     }
 }
 

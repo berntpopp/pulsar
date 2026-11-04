@@ -235,4 +235,5 @@ fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
             .iter()
             .any(|o| o.sample_idx == 0 && o.row.key == keys[0])
     );
+    assert!(!outliers.iter().any(|o| o.sample_idx >= 6));
 }
