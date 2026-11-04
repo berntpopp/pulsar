@@ -54,18 +54,21 @@ pub fn write_paired_cram_file(
     write_deflate_stream(&mut wtr, hdr.as_bytes()).map_err(io_err)?;
     let mut indices: Vec<usize> = (0..pairs.len().min(mates.len())).collect();
     indices.sort_unstable_by_key(|&i| {
-        let m = mates[i].0.or(mates[i].1);
-        (
-            m.map_or((u8::MAX, u32::MAX), |a| (a.chrom_id, a.start_pos())),
-            i,
-        )
+        let locus = mates[i]
+            .0
+            .or(mates[i].1)
+            .map_or((u8::MAX, u32::MAX), |a| (a.chrom_id, a.start_pos()));
+        (locus, i)
     });
-    let slices: io::Result<Vec<Vec<u8>>> = indices
-        .par_chunks(SLICE_PAIRS_CHUNK)
-        .map(|chunk| encode_and_compress_slice(chunk, contigs, pairs, mates))
-        .collect();
-    for slice_bytes in slices.map_err(io_err)? {
-        wtr.write_all(&slice_bytes).map_err(io_err)?;
+    for sup in indices.chunks(SLICE_PAIRS_CHUNK * 32) {
+        let slices: Vec<_> = sup
+            .par_chunks(SLICE_PAIRS_CHUNK)
+            .map(|c| encode_and_compress_slice(c, contigs, pairs, mates))
+            .collect::<io::Result<_>>()
+            .map_err(io_err)?;
+        for b in slices {
+            wtr.write_all(&b).map_err(io_err)?;
+        }
     }
     wtr.write_all(&0u32.to_le_bytes()).map_err(io_err)?;
     wtr.flush().map_err(io_err)
@@ -99,18 +102,9 @@ pub fn read_cram_fragments(
             read_deflate_stream(&mut rdr).map_err(map_err)?,
             read_deflate_stream(&mut rdr).map_err(map_err)?,
         ];
-        decode_slice_into_summary(
-            num_pairs,
-            &streams,
-            contigs,
-            (&mut primary, &mut grouped, &mut loci),
-        )
-        .ok_or_else(|| {
-            map_err(io::Error::new(
-                ErrorKind::InvalidData,
-                "corrupt CRAM v3.0 slice",
-            ))
-        })?;
+        let acc = (&mut primary, &mut grouped, &mut loci);
+        decode_slice_into_summary(num_pairs, &streams, contigs, acc)
+            .ok_or_else(|| map_err(io::Error::new(ErrorKind::InvalidData, "corrupt CRAM slice")))?;
     }
     Ok(BamFragmentSummary::from_maps(
         ref_names, primary, grouped, loci,
@@ -274,8 +268,9 @@ fn encode_mate_coord_flag(
     let same_chrom = prev.is_some_and(|(pc, _)| pc == m.chrom_id);
     let flags = 0x01
         | (u8::from(m.is_rc) << 1)
-        | (u8::from(m.alt_matches > 0) << 2)
-        | (u8::from(same_chrom) << 3);
+        | (u8::from((m.alt_matches & 0x7F) > 0) << 2)
+        | (u8::from(same_chrom) << 3)
+        | (u8::from(m.alt_matches == 0x80) << 5);
     buf.push(flags);
     if same_chrom && let Some((_, pp)) = *prev {
         let diff = i64::from(m.start_pos()) - i64::from(pp);
@@ -309,10 +304,10 @@ fn decode_mate_coord_flag(
         (read_u8(slice, cur)?, read_uleb128(slice, cur)?)
     };
     *prev = Some(coord);
-    let hap = if (flags & 0x04) != 0 {
-        HaplotypeTag::AltH1
-    } else {
-        HaplotypeTag::Unknown
+    let hap = match (flags & 0x04 != 0, flags & 0x20 != 0) {
+        (true, _) => HaplotypeTag::AltH1,
+        (false, true) => HaplotypeTag::RefH2,
+        (false, false) => HaplotypeTag::Unknown,
     };
     Some((true, coord, hap))
 }
@@ -377,7 +372,8 @@ fn decode_mate_spans_cigar(
     }
     let r_start = if (hdr & 0x08) != 0 {
         let rs = read_u8(slice, cur)?;
-        *cur = cur.checked_add(3)?;
+        slice.get(*cur..*cur + 3)?;
+        *cur += 3;
         rs
     } else {
         0
@@ -622,6 +618,7 @@ fn decode_slice_into_summary(
             } else {
                 None
             };
+            // shortcut: decodes stream 3 to validate integrity; skip when CRAM is a production input
             decode_read_diff(&st[3], &mut d_cur, contigs, m.as_ref())?;
             if let Some((frag, _)) = m {
                 *primary_records += 1;
@@ -696,5 +693,8 @@ mod tests {
         let dec2 = decode_read_diff(&buf, &mut cur, &contigs, None);
         assert_eq!(dec1, Some((raw_seq.clone(), raw_qual.clone())));
         assert_eq!(dec2, Some((raw_seq, raw_qual)));
+        assert!(
+            decode_mate_spans_cigar(&[9, 20, 0, 40], &mut 0, (0, 9), HaplotypeTag::AltH1).is_none()
+        );
     }
 }

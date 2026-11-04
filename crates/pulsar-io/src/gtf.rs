@@ -98,11 +98,24 @@ pub fn read_gtf_transcripts(
             b.strand as u8,
         ))
     });
+    let mut junctions = Vec::new();
     for tx in &mut transcripts {
         tx.exons.sort_unstable();
         tx.exons.dedup();
+        for pair in tx.exons.windows(2) {
+            if pair[1].start > pair[0].end {
+                junctions.push(AnnotatedJunction {
+                    chrom: tx.chrom.clone(),
+                    donor_pos: pair[0].end,
+                    acceptor_pos: pair[1].start,
+                    strand: tx.strand,
+                });
+            }
+        }
     }
-    Ok((transcripts, Vec::new()))
+    junctions.sort_unstable();
+    junctions.dedup();
+    Ok((transcripts, junctions))
 }
 
 fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {

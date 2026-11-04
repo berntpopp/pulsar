@@ -43,6 +43,7 @@ pub(crate) struct IndexOpts {
     pub(crate) gtf: Option<PathBuf>,
     pub(crate) vcf: Option<PathBuf>,
     pub(crate) primary_only: bool,
+    pub(crate) threads: usize,
     pub(crate) output: PathBuf,
 }
 
@@ -78,13 +79,17 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
 /// Parse CLI arguments for `pulsar index`.
 pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
     let (mut fasta, mut gtf, mut vcf, mut output) = (None, None, None, None);
-    let mut primary_only = false;
-    let mut i = 0usize;
+    let (mut primary_only, mut threads, mut i) = (false, 0usize, 0usize);
     while i < args.len() {
         match args[i].as_str() {
             "--fasta" | "-f" => fasta = Some(PathBuf::from(next_val(args, &mut i, "--fasta")?)),
             "--gtf" | "-g" => gtf = Some(PathBuf::from(next_val(args, &mut i, "--gtf")?)),
             "--vcf" | "-v" => vcf = Some(PathBuf::from(next_val(args, &mut i, "--vcf")?)),
+            "--threads" | "-t" => {
+                threads = next_val(args, &mut i, "--threads")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --threads: {e}"))?;
+            }
             "--output" | "--out" | "-o" => {
                 output = Some(PathBuf::from(next_val(args, &mut i, "-o")?));
             }
@@ -98,6 +103,7 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
         gtf,
         vcf,
         primary_only,
+        threads,
         output: output.ok_or_else(|| "-o <out.pidx> is required".to_owned())?,
     })
 }
@@ -108,52 +114,54 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let t0 = Instant::now();
-    let cfg = PulsarConfig {
-        threads: pulsar_core::index::rayon::current_num_threads(),
-        ..PulsarConfig::default()
-    };
-    let loaded = load_or_build_spliced_index(
-        &opts.fasta,
-        opts.gtf.as_deref(),
-        opts.vcf.as_deref(),
-        None,
-        opts.primary_only,
-    )?;
-    if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|source| {
+    run_with_threads(opts.threads, || {
+        let cfg = PulsarConfig {
+            threads: pulsar_core::index::rayon::current_num_threads(),
+            ..PulsarConfig::default()
+        };
+        let loaded = load_or_build_spliced_index(
+            &opts.fasta,
+            opts.gtf.as_deref(),
+            opts.vcf.as_deref(),
+            None,
+            opts.primary_only,
+        )?;
+        if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|source| {
+                EvalError::Io(IoError::File {
+                    path: parent.to_path_buf(),
+                    source,
+                })
+            })?;
+        }
+        let blocks: Vec<_> = loaded
+            .index
+            .chroms
+            .iter()
+            .flat_map(|c| c.blocks.iter().copied())
+            .collect();
+        write_pidx_raw_tables(
+            &opts.output,
+            &loaded.index.hash_index.primary,
+            &loaded.index.hash_index.overflow,
+            &blocks,
+            loaded.index.total_seeds as u64,
+        )
+        .map_err(|source| {
             EvalError::Io(IoError::File {
-                path: parent.to_path_buf(),
+                path: opts.output.clone(),
                 source,
             })
         })?;
-    }
-    let blocks: Vec<_> = loaded
-        .index
-        .chroms
-        .iter()
-        .flat_map(|c| c.blocks.iter().copied())
-        .collect();
-    write_pidx_raw_tables(
-        &opts.output,
-        &loaded.index.hash_index.primary,
-        &loaded.index.hash_index.overflow,
-        &blocks,
-        loaded.index.total_seeds as u64,
-    )
-    .map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: opts.output.clone(),
-            source,
-        })
-    })?;
-    let _ = write_provenance_sidecars(
-        &opts.output,
-        "index",
-        &cfg,
-        started_unix,
-        t0.elapsed().as_secs_f64(),
-    );
-    Ok(())
+        let _ = write_provenance_sidecars(
+            &opts.output,
+            "index",
+            &cfg,
+            started_unix,
+            t0.elapsed().as_secs_f64(),
+        );
+        Ok(())
+    })
 }
 
 /// Parse CLI arguments for `pulsar align`, applying layered config (`Default` → `--preset` → `--config` → CLI).
@@ -214,7 +222,45 @@ fn parse_align_cli_overrides(args: &[String], cfg: PulsarConfig) -> Result<Align
     }
     opts.pairs.extend(fq1s.into_iter().zip(fq2s));
     validate_align_opts(&mut opts, has_fasta)?;
+    if opts.config.threads == 0 {
+        opts.config.threads = pulsar_core::index::rayon::current_num_threads();
+    }
     Ok(opts)
+}
+
+pub(crate) fn validate_bench_args(
+    has_fasta: bool,
+    spec: &CustomGenomeBenchSpec,
+    long_fqs: &[PathBuf],
+    has_long_outs: bool,
+) -> Result<(), String> {
+    if !has_fasta {
+        return Err("--fasta <ref.fa> is required".to_owned());
+    }
+    if !spec.fastq_pairs.is_empty() && !long_fqs.is_empty() {
+        return Err("cannot combine --pair and --long in the same bench invocation".to_owned());
+    }
+    let has_sr_only = [
+        &spec.vcf,
+        &spec.out_sam,
+        &spec.out_bam,
+        &spec.out_cram,
+        &spec.out_fraser,
+        &spec.out_counts,
+        &spec.save_index,
+    ]
+    .into_iter()
+    .any(Option::is_some);
+    if !long_fqs.is_empty() && has_sr_only {
+        return Err(
+            "--vcf, --out-sam/--out-bam/--out-cram/--out-fraser/--out-counts, and --save-index are not supported with --long"
+                .to_owned(),
+        );
+    }
+    if long_fqs.is_empty() && has_long_outs {
+        return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), String> {
@@ -530,52 +576,40 @@ mod tests {
 
     #[test]
     fn align_arg_validation_rejects_mismatched_mode_output_flags() {
-        assert!(
-            parse_align_args(&to_args(&[
-                "--fasta",
-                "r.fa",
-                "--pair",
-                "1.fq",
-                "2.fq",
-                "--out-phased-vcf",
-                "p.vcf"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse_align_args(&to_args(&[
-                "--fasta",
-                "r.fa",
-                "--pair",
-                "1.fq",
-                "2.fq",
-                "--out-asj",
-                "a.tsv"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse_align_args(&to_args(&[
-                "--fasta",
-                "r.fa",
-                "--long",
-                "l.fq",
-                "--out-fraser",
-                "f.tsv"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse_align_args(&to_args(&[
-                "--fasta",
-                "r.fa",
-                "--long",
-                "l.fq",
-                "--out-counts",
-                "c.tsv"
-            ]))
-            .is_err()
-        );
+        let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        for bad_align in [
+            "--fasta r.fa --pair 1.fq 2.fq --out-phased-vcf p.vcf",
+            "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
+            "--fasta r.fa --long l.fq --out-fraser f.tsv",
+            "--fasta r.fa --long l.fq --out-counts c.tsv",
+        ] {
+            assert!(parse_align_args(&ws(bad_align)).is_err());
+        }
+        let t0_opts = parse_align_args(&ws("--fasta r.fa --pair 1.fq 2.fq -t 0")).expect("t0");
+        assert!(t0_opts.config.threads > 0);
+        let idx_opts = parse_index_args(&ws("--fasta r.fa -t 4 -o o.pidx")).expect("idx -t 4");
+        assert_eq!(idx_opts.threads, 4);
+        for flag in [
+            "--out-sam",
+            "--out-bam",
+            "--out-cram",
+            "--out-fraser",
+            "--out-counts",
+            "--save-index",
+            "--vcf",
+        ] {
+            assert!(
+                crate::parse_bench_args(&ws(&format!("--fasta r.fa --long l.fq {flag} x")))
+                    .is_err()
+            );
+        }
+        for bad_bench in [
+            "--fasta r.fa --pair 1.fq 2.fq --long l.fq",
+            "--fasta r.fa --pair 1.fq 2.fq --out-phased-vcf p.vcf",
+            "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
+        ] {
+            assert!(crate::parse_bench_args(&ws(bad_bench)).is_err());
+        }
     }
 
     #[test]
