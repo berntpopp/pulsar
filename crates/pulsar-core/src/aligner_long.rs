@@ -83,16 +83,12 @@ pub fn align_long_batch<S: AsRef<[u8]> + Sync>(
     reads: &[S],
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
-    let chunk_len = (reads
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1) * 4))
-    .max(1);
-    let parts: Vec<LongWorkerOut> = reads
-        .par_chunks(chunk_len)
-        .enumerate()
-        .map(|(cid, chunk)| run_long_chunk(index, chunk, cid * chunk_len, cfg))
+    let mut alignments: Vec<Option<LongReadAlignment>> = reads
+        .par_iter()
+        .map(|r| align_long_read_core(index, r.as_ref(), cfg, false))
         .collect();
-    finalize_long_batch(reads.len(), parts, cfg)
+    let _ = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
+    summarize_long_alignments(reads.len(), alignments, cfg)
 }
 
 /// Align a batch of long RNA-seq reads, perform native VCF-free variant discovery, `ADAR` `A-to-I`
@@ -112,15 +108,23 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
     let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
     phasing_report.refine_report = refine_report;
-    let mut out = LongWorkerOut::new(cfg.min_splice_anchor, reads.len());
+    let mut summary = summarize_long_alignments(reads.len(), alignments, cfg);
+    summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
+    (summary, phasing_report)
+}
+
+fn summarize_long_alignments(
+    total_fragments: usize,
+    alignments: Vec<Option<LongReadAlignment>>,
+    cfg: &AlignConfig,
+) -> AlignBatchSummary {
+    let mut out = LongWorkerOut::new(cfg.min_splice_anchor, total_fragments);
     for (idx, a) in alignments.into_iter().enumerate() {
         if let Some(aln) = a {
             out.record(idx, &aln);
         }
     }
-    let mut summary = finalize_long_batch(reads.len(), vec![out], cfg);
-    summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
-    (summary, phasing_report)
+    finalize_long_batch(total_fragments, vec![out], cfg)
 }
 
 struct LongWorkerOut {
@@ -162,21 +166,6 @@ impl LongWorkerOut {
             },
         ));
     }
-}
-
-fn run_long_chunk<S: AsRef<[u8]>>(
-    idx: &VariantSplicedIndex,
-    chunk: &[S],
-    base: usize,
-    cfg: &AlignConfig,
-) -> LongWorkerOut {
-    let mut out = LongWorkerOut::new(cfg.min_splice_anchor, chunk.len());
-    for (off, r) in chunk.iter().enumerate() {
-        if let Some(aln) = align_long_read_core(idx, r.as_ref(), cfg, false) {
-            out.record(base + off, &aln);
-        }
-    }
-    out
 }
 
 fn finalize_long_batch(
@@ -373,14 +362,19 @@ fn collect_long_seed_hits(
     let mut raw_sm = Vec::with_capacity((emit_limit >> 2) + 8);
     scan_ascii_syncmers_into(seq, emit_limit, 0, u32::MAX, &mut raw_sm);
     let view = index.hash_index.as_view();
-    let mut raw_hits: Vec<PulsarHashRecord> = Vec::with_capacity(MAX_LONG_SEED_OCC + 8);
+    let max_occ = if index.is_whole_genome() {
+        MAX_LONG_SEED_OCC
+    } else {
+        64
+    };
+    let mut raw_hits: Vec<PulsarHashRecord> = Vec::with_capacity(max_occ + 8);
     let mut out = Vec::with_capacity(raw_sm.len() * 2);
     let max_r = u32::try_from(orig_len.saturating_sub(SYNCMER_K)).unwrap_or(0);
 
     for &(hash, _, k_pos, sm_rc) in &raw_sm {
         raw_hits.clear();
         let q = ProbeQuery::new(hash, 0, true);
-        if probe_query_into(view, &q, MAX_LONG_SEED_OCC, &mut raw_hits) > MAX_LONG_SEED_OCC {
+        if probe_query_into(view, &q, max_occ, &mut raw_hits) > max_occ {
             continue;
         }
         let orig_r = orig_pos
