@@ -323,6 +323,12 @@ fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
         (a_two.indels_u16(), a_two.r_end_u16()),
         (([(30, 1), (271, 1)], 2), 300)
     );
+    let ov_del_300 = [&seq[600..782], &seq[783..901]].concat();
+    let m_ov = align_tiled_short_read(&idx, &ov_del_300, &[b'I'; 300], &cfg).unwrap();
+    assert_eq!(
+        (m_ov.indels_u16(), m_ov.r_end_u16()),
+        (([(183, 1), (0, 0)], 1), 300)
+    );
 }
 
 #[test]

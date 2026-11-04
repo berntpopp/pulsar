@@ -568,7 +568,7 @@ pub(crate) fn try_banded_single_indel_gapped(
         let mut cand = MateAlignment::single_span(meta, sc, (0, ctx.read.len), span);
         (cand.indel_r_pos, cand.indel_delta) = hit.indel1;
         if let Some((r2, d2)) = hit.indel2 {
-            cand.set_extra_indel(r2, d2);
+            cand.set_extra_indel(u16::from(r2), d2);
         }
         update_best_mate(best, cand);
     }

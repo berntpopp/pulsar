@@ -639,7 +639,7 @@ fn boundary_genomic_word(
     (ew, aw)
 }
 
-pub(crate) use crate::index_simd::compute_template_diff_words;
+pub(crate) use crate::binning::compute_template_diff_words;
 
 type LocusKey = (u8, bool, u32, u32);
 
