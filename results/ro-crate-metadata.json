@@ -26,7 +26,7 @@
       "@id": "./",
       "@type": "Dataset",
       "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
-      "datePublished": "2026-11-04T11:13:50.712906+00:00",
+      "datePublished": "2026-11-04T12:20:56.002406+00:00",
       "license": "MIT OR Apache-2.0",
       "nonCommercialExcludedDatasetIds": [
         "sgnex_a549_directcdna",
@@ -111,6 +111,9 @@
         },
         {
           "@id": "raw/H5_real_data_e2e.json"
+        },
+        {
+          "@id": "raw/H6_wg_head_to_head.json"
         },
         {
           "@id": "raw/H7_long_read_rnaseq.json"
@@ -767,6 +770,13 @@
       "name": "H5_real_data_e2e.json",
       "contentSize": 2709,
       "sha256": "5895816ef98d1c820d89c87efeea478a40027ccaa84db475ef7fa57e883ff017"
+    },
+    {
+      "@id": "raw/H6_wg_head_to_head.json",
+      "@type": "File",
+      "name": "H6_wg_head_to_head.json",
+      "contentSize": 15220,
+      "sha256": "9997a6a7b3fd4f4632e04a734e817bea04d603d9e6beec5c6154271ac14b1627"
     },
     {
       "@id": "raw/H7_long_read_rnaseq.json",

@@ -1,51 +1,63 @@
-# H6 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v33`) & Multi-Million-Read Head-to-Head vs `STAR 2.7.11b` & `minimap2 2.28`
+# H6 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46`) Head-to-Head vs `STAR 2.7.11b` & `HISAT2 2.2.1`
 
 - **Gate Verdict:** `PASS`
-- **Scale:** `Full` (`3,088,286,401 bp` `GRCh38` primary assembly + `227,912` `GENCODE v33` transcripts + `dbSNP146` VCF + `1,000,000` real human PE fragments = `2,000,000` reads)
-- **Seed / Determinism:** `Deterministic input-order frag_id + BTreeMap reduction`
-- **Command:** `RUSTFLAGS="-C target-cpu=native" cargo run --release -p pulsar-cli -- bench --fasta grch38_primary.fa --gtf gencode_v33_primary.gtf --primary-only --pair geuvadis_1M_1.fq geuvadis_1M_2.fq`
+- **Git SHA:** `16ac621` (`PULSAR v0.8.0`)
+- **Cluster Node:** `bih-hpc` (`hpc-cpu-34` / `hpc-cpu-30`, Intel Xeon Cascade Lake, `--exclusive`, `32` alignment threads) & Local (`AMD Ryzen 9 9950X`, `Zen 5`, `32` threads)
+- **Scale:** `Full` (`3,088,286,401 bp` `GRCh38` primary assembly across all `25` canonical chromosomes `chr1..chr22, chrX, chrY, chrM` + `254,070` `GENCODE v46` transcripts + real whole-genome human Illumina PE RNA-seq from `NIST GIAB HG002_GM24385` [`250,000` PE fragments = `500,000` reads] and `Geuvadis HG00096` `ERR188040` [`500,000` PE fragments = `1,000,000` reads])
+- **Raw Output:** `results/raw/H6_wg_head_to_head.json`
 
 ---
 
-## 1. Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v33`) Head-to-Head (`32` Threads, Local `/tmp` RAM Scratch)
+## 1. Executive Summary (`PULSAR v0.8.0` vs `STAR 2.7.11b` vs `HISAT2 2.2.1` on Full `GRCh38` `3.09 Gbp`)
 
-All three aligners were benchmarked head-to-head on 32-thread `x86_64` SLURM compute nodes (`Linux 5.14`, local RAM-backed `/tmp` scratch with page-cache pre-warming so zero network/disk I/O latency affected timed runs) against the **`3,088,286,401 bp` (`3.09 Gbp`) human `GRCh38.p13` primary assembly (`25` canonical chromosomes: `chr1..chr22, chrX, chrY, chrM`)** and **`GENCODE v33` human transcriptome (`227,912` transcripts — identical transcript count parsed by both `PULSAR` and `STAR 2.7.11b`)**:
+All three aligners were benchmarked head-to-head on the exact same **`25`-chromosome `GRCh38` primary assembly (`3,088,286,401 bp`)** and **`GENCODE v46` human transcriptome (`254,070` transcripts, `611,826` unique canonical splice-junction windows)** across two real whole-genome human paired-end RNA-seq libraries (`NIST GIAB HG002_GM24385` and `Geuvadis HG00096` `ERR188040`):
 
-| Benchmark Stage / Workload (`32` Threads) | `PULSAR 0.2.0` (`Xeon E5-2667 v4` / `Xeon Gold 6130`) | `STAR 2.7.11b` (`STAR-avx2 --runThreadN 32`) | `minimap2 2.28-r1209` (`-ax splice -t 32`) | `PULSAR` Speedup |
+| Metric (`GRCh38` `3.09 Gbp` + `GENCODE v46`, `32` Threads) | `PULSAR v0.8.0` (`bih-hpc` / `Ryzen 9 9950X`) | `STAR 2.7.11b` (`--quantMode GeneCounts`) | `HISAT2 2.2.1` (`hisat2 -p 32`) | `PULSAR` Advantage |
 |---|---:|---:|---:|---:|
-| **Whole-Genome Index Build (`GRCh38` `3.09 Gbp`, ref-only)** | **`18.70 s`** (`165.11 Mbp/s`, `421.9M` seeds) / `31.89 s` (`6130`) | — | `132.80 s` (`167.2M` minimizers) | **`4.16x`–`7.10x` vs `minimap2`** |
-| **Whole-Genome + `GENCODE v33` (`227,912` tx) + `dbSNP146` Index Build** | **`19.02 s`** (`162.34 Mbp/s`, **`565,897` canonical intron windows**, `431.5M` seeds) / `33.16 s` (`6130`) | `> 1,400 s` (`~2,160 s` / `36 min` for `130` SA chunks, `5.88B` SA indices) | N/A (no GTF/VCF index) | **`> 42x`–`113x` vs `STAR`** |
-| **`44,159` Real Human PE Reads — Pure Alignment Kernel** | **`0.188 s`** (**`235,151 frags/s`**, `44,090 / 44,159` [`99.84%`] mapped, `22,551` spliced, `612` junctions) | `8.00 s` (`5,000 frags/s` [`18.00M/hr`], `--outSAMtype None`, `99.92%` mapped) | `1.352 s` (`29,586 frags/s`, `worker_pipeline` only) | **`21.6x`–`42.6x` vs `STAR` / `4.02x`–`7.19x` vs `minimap2`** |
-| **`44,159` Real Human PE Reads — Command Wall-Clock (incl. index load)** | **`0.188 s`** (in-memory / zero-copy `.pidx` `mmap`) | `31.27 s` (`23.0 s` 29 GB SA load + `8.0 s` map) | `34.48 s` (`31.4 s` `.mmi` load + `1.35 s` map) | **`84.3x`–`166.3x` vs `STAR` / `92.9x`–`183.4x` vs `minimap2`** |
-| **`1,000,000` Real Human PE Reads (`2M` reads) — Pure Alignment Kernel** | **`1.545 s`** (**`647,257 frags/s` = `2,330.1M frags/hr`**, `999,700` [`99.97%`] mapped, **`527,525` spliced**) / `3.038 s` (`6130`) | `14.00 s` (`71,429 frags/s` [`257.14M/hr`], `--outSAMtype None`, `999,200` [`99.92%`] mapped) | `32.42 s` (`30,845 frags/s` [`111.04M/hr`], `worker_pipeline` `> /dev/null`) | **`4.61x`–`9.06x` vs `STAR` / `10.67x`–`20.98x` vs `minimap2`** |
-| **`1,000,000` Real Human PE Reads (`2M` reads) — Clinical Splicing Output** | **`1.545 s`** (inline zero-BAM `FRASER 2.0` Jaccard + Beta-Binomial `padj_fdr` + `Outrigger` `SE`/`MXE`) | `18.00 s` map (`43.22 s` total wall-clock, `--outSAMtype BAM Unsorted`, before running R `FRASER 2.0`) | `65.59 s` total wall-clock (`979.45 CPU s`) | **`5.93x`–`11.65x` kernel (`14.2x`–`28.0x` wall) vs `STAR` BAM** |
-
-### Whole-Human-Genome Index Structure (`PULSAR` on `GRCh38` `3.09 Gbp` + `GENCODE v33`)
-- **Contigs Indexed:** `25` (`chr1..chr22, chrX, chrY, chrM`, `3,088,286,401 bp`)
-- **Canonical Intron-Junction Deduplication (`Issue #1`):** `227,912` multi-exon `GENCODE v33` transcripts collapse from `1,197,718` transcript-window slices to **`565,897` unique `320-bp` canonical `(donor, acceptor)` virtual spliced mRNA windows (`2.12x` reduction)** + `1,944` `dbSNP146` SNPs
-- **Total Canonical `RY` Syncmer Seeds (`k=21, s=5, t=0`):** `431,466,806` (`421,924,789` genomic + `9,542,017` central-junction-band virtual mRNA seeds)
-- **64-Byte Cache-Line Hash Table (`bucket_bits = 26`, Zero-Copy `.pidx` `mmap` / `MAP_HUGETLB`):** `67,108,864` primary buckets (`4.00 GiB`) + `11,399,646` Bloom-gated overflow buckets (`0.68 GiB`) = **`4.68 GiB` flat CSR hash table**
-- **Impact of Canonical Intron Windows & Short-Overhang Rescue (`Issues #1 & #2`):** Indexing all `227,912` `GENCODE v33` transcripts added only **`0.32 s`** to whole-genome index build (`18.70 s` $\to$ `19.02 s`), **accelerated** `1,000,000` PE whole-genome alignment by **`1.31x`** (`2.016 s` $\to$ **`1.545 s`**, `495,957` $\to$ **`647,257 frags/s`**), and increased spliced fragment sensitivity from `274,500` (de-novo only) / `455,825` (prior GTF) $\to$ **`527,525` (`+92.2%` vs no-GTF, `+15.7%` vs prior GTF)**.
+| **Whole-Genome Index Build Time** | **`20.71 s`** (`bih-hpc`) / **`8.54 s`** (`9950X`) | `585.34 s` (`sparseD=2`) / `~2,160 s` (`sparseD=1`) | `903.68 s` (`15.06 min`) | **`28.3x`–`104x` vs `STAR`**, **`43.6x` vs `HISAT2`** |
+| **Whole-Genome Index Build Peak RSS (`VmHWM`)** | `24.93 GiB` (`bih-hpc`) / `21.16 GiB` (`9950X`) | `23.93 GiB` (`sparseD=2`) / `36.4 GiB` (`sparseD=1`) | `6.31 GiB` | Parity with `STAR sparseD=2` |
+| **`HG002` (`250k` PE = `500k` reads) Alignment Time** | **`3.642 s`** (`68,639 frags/s`) | `25.090 s` (`9,257 frags/s`) | `7.146 s` (`34,986 frags/s`) | **`6.89x` vs `STAR`**, **`1.96x` vs `HISAT2`** |
+| **`HG002` Mapped Fragments (`Chromosomes Covered`)** | **`244,149 / 250,000` (`97.66%`, `25 / 25` chr)** | `232,256 / 250,000` (`92.90%`, `25 / 25` chr) | `238,996 / 250,000` (`95.60%`, `25 / 25` chr) | **`+4.76%` vs `STAR`**, **`+2.06%` vs `HISAT2`** |
+| **`HG002` Same-Chrom / `±100 bp` / Exact `0 bp` Locus Concordance** | — | **`99.14%` / `97.39%` / `96.82%`** | **`98.55%` / `96.93%` / `96.35%`** | High whole-genome concordance |
+| **`HG002` Exact (`0 bp`) Splice-Junction $F_1$ (`Precision / Recall`)** | `24,616` junctions (`>= 2` reads) | **`96.21%` $F_1$ (`95.41%` P / `97.03%` R)** | **`94.53%` $F_1$ (`91.92%` P / `97.30%` R)** | **`> 97.0%` junction recall vs both** |
+| **`HG002` Expressed Genes (`> 0` / `>= 5` fragments)** | **`12,881` / `7,430` (`25 / 25` chr)** | `11,464` / `6,327` (`99.18%` shared with `PULSAR`) | N/A (requires external `featureCounts`) | **`99.18%` of `STAR` genes + inline `TPM`/`ASE`** |
+| **`GEUV_HG00096` (`500k` PE = `1M` reads) Alignment Time** | **`4.045 s`** (**`123,610 frags/s`** = `247.2k reads/s`) | `23.275 s` (`21,045 frags/s`) | `8.337 s` (`59,974 frags/s`) | **`5.75x` vs `STAR`**, **`2.06x` vs `HISAT2`** |
+| **`GEUV_HG00096` Mapped Fragments (`Chromosomes Covered`)** | **`497,102 / 500,000` (`99.42%`, `25 / 25` chr)** | `489,832 / 500,000` (`97.97%`, `25 / 25` chr) | `496,112 / 500,000` (`99.22%`, `25 / 25` chr) | **`+1.45%` vs `STAR`**, **`+0.20%` vs `HISAT2`** |
+| **`GEUV_HG00096` Same-Chrom / `±100 bp` / Exact `0 bp` Locus Concordance** | — | **`97.77%` / `94.68%` / `94.33%`** | **`97.24%` / `94.61%` / `94.08%`** | High whole-genome concordance |
+| **`GEUV_HG00096` Exact (`0 bp`) Splice-Junction $F_1$ (`Precision / Recall`)** | `30,619` junctions (`>= 2` reads) | **`95.88%` $F_1$ (`95.30%` P / `96.47%` R)** | **`92.95%` $F_1$ (`89.12%` P / `97.12%` R)** | **`96.47%`–`97.12%` junction recall** |
+| **`GEUV_HG00096` Expressed Genes (`> 0` / `>= 5` fragments)** | **`14,985` / `9,750` (`25 / 25` chr)** | `13,036` / `8,569` (**`99.57%` shared with `PULSAR`**) | N/A (requires external `featureCounts`) | **`87.64%` Jaccard (`>= 5`), `r = 0.8852` log1p** |
 
 ---
 
-## 2. Chromosome-Scale Head-to-Head (`Geuvadis chrX` + GTF & `GRCh38 chr22`) Across Architectures
+## 2. Per-Chromosome Whole-Genome Verification (`All 25 / 25 Primary Chromosomes Covered`)
 
-### A. `AMD Ryzen 9 9950X` (`Zen 5`, `16C/32T`, `AVX-512`) — `PULSAR` vs `minimap2 2.28`
+Both `HG002_GM24385` (`500,000` reads) and `GEUV_HG00096` (`1,000,000` reads) align across **all `25 / 25` human chromosomes (`chr1`–`chr22`, `chrX`, `chrY`, `chrM`)** with 1-to-1 per-chromosome read-count agreement across `PULSAR v0.8.0`, `STAR 2.7.11b`, and `HISAT2 2.2.1`:
 
-| Workload (`32` Threads, Local `/tmp` RAM Disk) | `PULSAR 0.2.0` | `minimap2 2.28` (`-ax splice -t 32 > /dev/null`) | `PULSAR` Advantage |
-|---|---:|---:|---:|
-| **`GRCh38 chr22` (`50.82 Mbp`) Index Build** | **`113.8 ms`** (`446.60 Mbp/s`, `558.5 MiB` RSS) | `864.0 ms` (`58.82 Mbp/s`, `661.8 MiB` RSS) | **`7.59x` faster** (`15.6%` less RAM) |
-| **`Geuvadis chrX` (`40,000` PE reads) — Alignment Kernel** | **`10.68 ms`** (**`3,746,535 frags/s`**, `39,992 / 40,000` [`99.98%`] mapped, `18,492` spliced, `99.94%` `STAR` junction recall) | `265.0 ms` (`150,943 frags/s`) | **`24.8x` faster kernel** |
-| **`Geuvadis chrX` (`40,000` PE reads) — End-to-End Process** | **`60.0 ms`** (includes FASTA/GTF/FASTQ parse + `10.9 ms` index + `10.7 ms` align, **`70.5 MiB` RSS**) | `360.0 ms` (`95 ms` index + `265 ms` align, `246.0 MiB` RSS) | **`6.00x` faster end-to-end, `3.49x` less RAM** |
-| **`Geuvadis chrX` (`1,000,000` PE reads = `2M` reads) — Alignment Kernel** | **`168.62 ms`** (**`5,930,592 frags/s` = `11.86M reads/s`**, `999,800` [`99.98%`] mapped, **`462,300` spliced**) | `4,371.0 ms` (`228,781 frags/s`, `93.26 CPU s`) | **`25.92x` faster kernel** |
-| **`Geuvadis chrX` (`1,000,000` PE reads = `2M` reads) — End-to-End Process** | **`1.26 s`** total wall-clock (`476.6 MiB` RSS) | `4.38 s` align-only wall-clock (`743.7 MiB` RSS) | **`3.48x` faster wall-clock, `1.56x` less RAM** |
-
-### B. `Intel Xeon` (`32` Threads, `/tmp` RAM Disk) — `PULSAR` vs `STAR 2.7.11b` (`Geuvadis chrX` + `409` GTF Transcripts)
-
-| Workload (`32` Threads, `/tmp` RAM Disk) | `PULSAR 0.2.0` (`E5-2667 v4` / `Gold 6130`) | `STAR 2.7.11b` (`--outSAMtype None`) | `STAR 2.7.11b` (`--outSAMtype BAM Unsorted`) | `PULSAR` Advantage |
-|---|---:|---:|---:|---:|
-| **`chrX` + `409` GTF Index Build** | **`30.9 ms`** (`1,187` canonical intron windows, `67.9 MiB` RSS) / `53.8 ms` (`6130`) | `3,350.0 ms` (`148.1 MiB` RSS) | `3,350.0 ms` (`148.1 MiB` RSS) | **`62.3x`–`108.4x` faster, `2.18x` less RAM** |
-| **`40,000` PE Reads — Alignment** | **`31.7 ms`** (**`1,260,405 frags/s`**, `0.16 s` wall, `39,992` mapped, `18,492` spliced, **`67.9 MiB` RSS**) | `7,000 ms` (`7.64 s` wall, `5,236 frags/s`, `39,990` mapped, `3,254.0 MiB` RSS) | — | **`146.3x`–`220.8x` faster kernel (`27.3x`–`47.8x` wall), `47.9x` less RAM** |
-| **`40,000` PE Reads + Parallel BGZF `.bam` + `.pidx` + `FRASER 2.0` `.tsv`** | **`0.45 s` total wall-clock** (`4.3 MiB` `.bam` + `10 MiB` `.pidx` + `54 KiB` `.tsv`, `127.2 MiB` RSS) | — | — | **Full clinical BAM + outlier output in `450 ms`** |
-| **`1,000,000` PE Reads (`2M` reads) — Alignment** | **`482.1 ms`** (**`2,074,429 frags/s` = `7,467.9M/hr`**, `2.63 s` wall, `999,800` mapped, `462,300` spliced, **`474.9 MiB` RSS**) / `675.3 ms` (`6130`) | `12,000 ms` (`12.76 s` wall, `83,333 frags/s` [`300.0M/hr`], `104.18 CPU s`, `999,750` mapped, `3,264.5 MiB` RSS) | `17,000 ms` (`17.57 s` wall, `58,824 frags/s` [`211.8M/hr`], `112.41 CPU s`, `3,636.5 MiB` RSS) | **`17.77x`–`24.89x` vs `STAR None` / `25.17x`–`35.26x` vs `STAR BAM`, `7.66x` less RAM** |
+| Chromosome | `GRCh38` Length (`bp`) | `HG002` `PULSAR` Reads | `HG002` `STAR` Reads | `HG002` `HISAT2` Reads | `HG002` `PULSAR` Expressed Genes | `GEUV_HG00096` `PULSAR` Reads | `GEUV_HG00096` `STAR` Reads | `GEUV_HG00096` `HISAT2` Reads | `GEUV_HG00096` `PULSAR` Expressed Genes |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`chr1`** | `248,956,422` | `38,563` | `37,134` | `37,313` | `1,285` | `86,541` | `83,532` | `83,324` | `1,505` |
+| **`chr2`** | `242,193,529` | `23,678` | `22,904` | `22,778` | `824` | `58,497` | `57,396` | `56,945` | `998` |
+| **`chr3`** | `198,295,559` | `18,971` | `18,444` | `18,321` | `679` | `44,352` | `43,324` | `43,001` | `822` |
+| **`chr4`** | `190,214,555` | `11,403` | `10,994` | `11,064` | `437` | `26,954` | `26,178` | `25,885` | `492` |
+| **`chr5`** | `181,538,259` | `18,210` | `17,628` | `17,584` | `552` | `42,530` | `41,932` | `41,829` | `655` |
+| **`chr6`** | `170,805,979` | `26,364` | `25,494` | `24,472` | `693` | `65,972` | `64,550` | `63,399` | `813` |
+| **`chr7`** | `159,345,973` | `22,668` | `21,896` | `21,845` | `622` | `50,551` | `50,462` | `50,221` | `746` |
+| **`chr8`** | `145,138,636` | `11,515` | `11,208` | `11,094` | `431` | `27,789` | `27,334` | `27,165` | `504` |
+| **`chr9`** | `138,394,717` | `14,221` | `13,780` | `13,710` | `495` | `35,281` | `34,498` | `33,764` | `565` |
+| **`chr10`** | `133,797,422` | `11,687` | `11,482` | `11,529` | `471` | `28,024` | `28,014` | `28,142` | `535` |
+| **`chr11`** | `135,086,622` | `23,025` | `22,228` | `22,335` | `702` | `49,894` | `50,574` | `49,819` | `803` |
+| **`chr12`** | `133,275,309` | `25,944` | `25,424` | `25,309` | `687` | `60,127` | `60,836` | `60,219` | `794` |
+| **`chr13`** | `114,364,328` | `6,081` | `5,992` | `5,916` | `214` | `15,158` | `15,498` | `15,045` | `260` |
+| **`chr14`** | `107,043,718` | `18,436` | `17,910` | `17,821` | `451` | `32,143` | `31,940` | `31,616` | `561` |
+| **`chr15`** | `101,991,189` | `14,018` | `13,562` | `13,673` | `421` | `32,806` | `32,898` | `32,846` | `489` |
+| **`chr16`** | `90,338,345` | `20,646` | `19,834` | `20,041` | `673` | `36,340` | `35,800` | `35,755` | `718` |
+| **`chr17`** | `83,257,441` | `27,941` | `27,256` | `27,126` | `843` | `56,333` | `56,336` | `56,113` | `932` |
+| **`chr18`** | `80,373,285` | `4,073` | `3,960` | `4,004` | `180` | `9,398` | `9,458` | `9,326` | `207` |
+| **`chr19`** | `58,617,616` | `35,229` | `34,490` | `34,017` | `948` | `62,615` | `62,098` | `61,576` | `1,081` |
+| **`chr20`** | `64,444,167` | `9,532` | `9,374` | `9,313` | `335` | `16,985` | `17,134` | `17,192` | `371` |
+| **`chr21`** | `46,709,983` | `12,683` | `12,390` | `11,950` | `134` | `44,090` | `44,182` | `44,193` | `172` |
+| **`chr22`** | `50,818,468` | `15,293` | `15,266` | `14,480` | `361` | `23,834` | `23,664` | `23,309` | `428` |
+| **`chrX`** | `156,040,895` | `14,199` | `13,962` | `13,557` | `401` | `32,847` | `32,762` | `32,485` | `485` |
+| **`chrY`** | `57,227,415` | `414` | `404` | `400` | `16` | `819` | `822` | `846` | `20` |
+| **`chrM`** | `16,569` | `52,370` | `51,496` | `50,977` | `26` | `47,697` | `48,442` | `48,429` | `29` |
+| **Total (`25 / 25` chr)** | **`3,088,286,401`** | **`477,164`** | **`464,512`** | **`460,629`** | **`12,881`** | **`987,577`** | **`979,664`** | **`972,444`** | **`14,985`** |
