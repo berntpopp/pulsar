@@ -346,28 +346,10 @@ fn eval_single_sgnex_sample(
     Ok((metrics, summary.jaccard_rows))
 }
 
-fn remap_bam_chroms_to_index(
+pub(crate) fn remap_bam_ref_ids(
     index: &VariantSplicedIndex,
-    records: &[LongFastqRecord],
-    filter_qnames: bool,
     bam: &mut pulsar_io::bam_min::BamFragmentSummary,
 ) {
-    if filter_qnames {
-        let allowed: FxHashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
-        bam.frag_loci_by_qname
-            .retain(|qname, _| allowed.contains(qname.as_str()));
-        let allowed_loci: FxHashSet<(u8, u32, u32)> =
-            bam.frag_loci_by_qname.values().copied().collect();
-        bam.fragments.retain(|f| {
-            let (Some(s), Some(e)) = (
-                f.spans.iter().map(|sp| sp.start).min(),
-                f.spans.iter().map(|sp| sp.end).max(),
-            ) else {
-                return false;
-            };
-            allowed_loci.contains(&(f.chrom_id, s, e))
-        });
-    }
     if bam.ref_names.is_empty() {
         return;
     }
@@ -393,6 +375,31 @@ fn remap_bam_chroms_to_index(
             .copied()
             .unwrap_or(u8::MAX);
     }
+}
+
+fn remap_bam_chroms_to_index(
+    index: &VariantSplicedIndex,
+    records: &[LongFastqRecord],
+    filter_qnames: bool,
+    bam: &mut pulsar_io::bam_min::BamFragmentSummary,
+) {
+    if filter_qnames {
+        let allowed: FxHashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        bam.frag_loci_by_qname
+            .retain(|qname, _| allowed.contains(qname.as_str()));
+        let allowed_loci: FxHashSet<(u8, u32, u32)> =
+            bam.frag_loci_by_qname.values().copied().collect();
+        bam.fragments.retain(|f| {
+            let (Some(s), Some(e)) = (
+                f.spans.iter().map(|sp| sp.start).min(),
+                f.spans.iter().map(|sp| sp.end).max(),
+            ) else {
+                return false;
+            };
+            allowed_loci.contains(&(f.chrom_id, s, e))
+        });
+    }
+    remap_bam_ref_ids(index, bam);
 }
 
 /// Compare PULSAR long-read loci against `minimap2` oracle loci with strict chromosome checking (`#7`).
@@ -514,14 +521,15 @@ fn aggregate_h7_report(
     }
 }
 
-fn count_differential_junctions(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> usize {
-    let mut by_junc: FxHashMap<(u32, u32), (f64, f64, usize)> = FxHashMap::default();
+/// Count splice junctions with `>= 2` samples having `split_count >= 2` and `|max_J - min_J| >= 0.20`.
+#[must_use]
+pub fn count_differential_junctions(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> usize {
+    let mut by_junc: FxHashMap<pulsar_core::splicing::PackedJunctionKey, (f64, f64, usize)> =
+        FxHashMap::default();
     for rows in cohort_rows {
         for r in rows {
             if r.split_count >= 2 {
-                let entry = by_junc
-                    .entry((r.key.donor_pos(), r.key.acceptor_pos()))
-                    .or_insert((r.jaccard, r.jaccard, 0));
+                let entry = by_junc.entry(r.key).or_insert((r.jaccard, r.jaccard, 0));
                 entry.0 = entry.0.min(r.jaccard);
                 entry.1 = entry.1.max(r.jaccard);
                 entry.2 += 1;

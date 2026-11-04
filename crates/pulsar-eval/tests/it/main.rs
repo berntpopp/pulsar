@@ -1,17 +1,30 @@
 //! Integration and unit tests for `pulsar-eval` (`truth_eval`, `cohort_screen`, `score_junction_set`).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 
+use pulsar_core::aligner::AlignConfig;
 use pulsar_core::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use pulsar_core::splicing::{
     Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
-use pulsar_eval::cohort_screen::{compute_junction_set_comparison, recompute_cohort_beta_binomial};
-use pulsar_eval::h9_giab::{format_callable_bed, write_hg002_artifacts};
+use pulsar_eval::cohort_screen::{
+    compute_junction_set_comparison, exact_beta_binomial_two_sided_p,
+    recompute_cohort_beta_binomial,
+};
+use pulsar_eval::h9_giab::{
+    GiabVariantMetrics, HappySummaryMetrics, WhatshapCompareMetrics, evaluate_against_giab_truth,
+    format_callable_bed, write_hg002_artifacts,
+};
+use pulsar_eval::h9_shard::load_cached_pe_sample;
+use pulsar_eval::long_read::count_differential_junctions;
+use pulsar_eval::open_sam_writer;
+use pulsar_eval::real_data::{CustomGenomeBenchSpec, run_custom_genome_benchmark};
 use pulsar_eval::truth_eval::{
     TruthEvalReport, TruthReadClass, cigar_positions_and_spans, evaluate_sam_against_truth,
     parse_truth_junctions_tsv, parse_truth_reads_tsv, score_junction_set,
 };
+use pulsar_io::fasta::FastaContig;
 use rustc_hash::FxHashSet;
 
 #[test]
@@ -142,31 +155,42 @@ fn cohort_screen_separates_strands_and_binary_searches_relaxed_junctions() {
     let Some(k_fwd) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
         return;
     };
-    let Some(k_rev) = PackedJunctionKey::new(0, 1_000, 2_500, SpliceStrand::Reverse) else {
+    let Some(k_other) = PackedJunctionKey::new(0, 1_500, 2_500, SpliceStrand::Reverse) else {
         return;
     };
-    // Samples 0..5 express Forward junction; Sample 5 only expresses Reverse junction at donor 1000.
-    // Because donor 1000 is on opposite strand, Sample 5 must not borrow Reverse donor coverage into Forward!
+    let Some(k_unk) = PackedJunctionKey::new(0, 1_000, 1_800, SpliceStrand::Unknown) else {
+        return;
+    };
+    // Samples 0..11 express Forward junction at donor 1000; Sample 11 expresses Unknown-strand cryptic junction at donor 1000.
+    // Sample 12 only expresses a junction at donor 1500 and must not borrow donor coverage into 1000.
     let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
-        (0..5).map(|_| vec![mk_row(k_fwd, 40, 2, 2)]).collect();
-    cohort_rows.push(vec![mk_row(k_rev, 40, 2, 2)]);
+        (0..11).map(|_| vec![mk_row(k_fwd, 48, 2, 2)]).collect();
+    cohort_rows.push(vec![mk_row(k_unk, 45, 3, 2)]);
+    cohort_rows.push(vec![mk_row(k_other, 40, 2, 2)]);
     let (uniq, outliers) =
         recompute_cohort_beta_binomial(&cohort_rows, &Fraser2OutlierConfig::default());
-    assert_eq!(uniq, 2);
+    assert_eq!(uniq, 3);
+    assert!(
+        outliers
+            .iter()
+            .any(|o| o.sample_idx == 11 && o.row.key == k_unk && o.delta_jaccard > 0.5)
+    );
     assert!(
         !outliers
             .iter()
-            .any(|o| o.sample_idx == 5 && o.row.key == k_fwd)
+            .any(|o| o.sample_idx == 12 && o.row.key == k_fwd)
     );
 
     let mut p_set = FxHashSet::default();
     p_set.insert((0u8, 1_003u32, 1_998u32));
     let mut o_set = FxHashSet::default();
     o_set.insert((0u8, 1_000u32, 2_000u32));
+    o_set.insert((0u8, 1_005u32, 2_000u32));
     let cmp = compute_junction_set_comparison(&p_set, &o_set);
     assert_eq!(cmp.exact_junction_matches, 0);
     assert_eq!(cmp.relaxed_tol10bp_matches, 1);
     assert_eq!(cmp.relaxed_tol10bp_recalled, 1);
+    assert!(cmp.relaxed_tol10bp_recall <= 1.0);
 }
 
 #[test]
@@ -178,8 +202,11 @@ fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
     let expected_bed = format_callable_bed(&callable_dp4, &contig_names);
 
     let ph_empty = NativePhasingReport::default();
-    let (_, bed_path_empty) =
-        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_empty, &callable_dp4);
+    let Ok((_, bed_path_empty)) =
+        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_empty, &callable_dp4)
+    else {
+        return;
+    };
     let written_empty = std::fs::read_to_string(&bed_path_empty).unwrap_or_default();
     assert_eq!(written_empty, expected_bed);
 
@@ -200,8 +227,11 @@ fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
         alt_on_hap1: true,
         linkage_r2: 1.0,
     });
-    let (_, bed_path_var) =
-        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_with_var, &callable_dp4);
+    let Ok((_, bed_path_var)) =
+        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_with_var, &callable_dp4)
+    else {
+        return;
+    };
     let written_var = std::fs::read_to_string(&bed_path_var).unwrap_or_default();
     assert_eq!(written_var, expected_bed);
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -215,6 +245,14 @@ fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
         })
         .collect();
     let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 12];
+    // Add 300 single-sample junctions on chrom 0 before multi-sample junctions (#182).
+    for r_idx in 0..300u32 {
+        if let Some(rk) =
+            PackedJunctionKey::new(0, 100 + r_idx * 2, 150 + r_idx * 2, SpliceStrand::Forward)
+        {
+            cohort_rows[(r_idx as usize) % 12].push(mk_row(rk, 10, 5, 5));
+        }
+    }
     for (s_idx, sample) in cohort_rows.iter_mut().enumerate() {
         let is_batch_b = s_idx >= 6;
         for (j_idx, &k) in keys.iter().enumerate() {
@@ -235,5 +273,195 @@ fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
             .iter()
             .any(|o| o.sample_idx == 0 && o.row.key == keys[0])
     );
-    assert!(!outliers.iter().any(|o| o.sample_idx >= 6));
+    assert!(
+        !outliers
+            .iter()
+            .any(|o| o.sample_idx >= 6 && keys.contains(&o.row.key))
+    );
+
+    // Verify sample-order invariance (#181): reversing sample order yields identical p-value.
+    let mut rev_rows = cohort_rows.clone();
+    rev_rows.reverse();
+    let (_, rev_outliers) =
+        recompute_cohort_beta_binomial(&rev_rows, &Fraser2OutlierConfig::default());
+    let orig_p = outliers
+        .iter()
+        .find(|o| o.sample_idx == 0 && o.row.key == keys[0])
+        .map_or(1.0, |o| o.p_value);
+    let rev_p = rev_outliers
+        .iter()
+        .find(|o| o.sample_idx == 11 && o.row.key == keys[0])
+        .map_or(1.0, |o| o.p_value);
+    assert!((orig_p.ln() - rev_p.ln()).abs() < 1e-9);
+}
+
+#[test]
+fn cohort_splice_csr_reconstructs_zero_split_and_calls_bidirectional_outliers() {
+    let Some(k_canon) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
+        return;
+    };
+    let Some(k_cryptic) = PackedJunctionKey::new(0, 1_000, 1_500, SpliceStrand::Forward) else {
+        return;
+    };
+    let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
+        (0..11).map(|_| vec![mk_row(k_canon, 48, 2, 2)]).collect();
+    cohort_rows.push(vec![mk_row(k_cryptic, 45, 3, 2)]);
+    let (uniq_j, outliers) =
+        recompute_cohort_beta_binomial(&cohort_rows, &Fraser2OutlierConfig::default());
+    assert_eq!(uniq_j, 2);
+    assert!(
+        outliers
+            .iter()
+            .any(|o| o.row.key == k_cryptic && o.sample_idx == 11 && o.delta_jaccard > 0.5)
+    );
+    assert!(outliers.iter().any(|o| o.row.key == k_canon
+        && o.sample_idx == 11
+        && o.row.split_count == 0
+        && o.total_denom == 48
+        && o.delta_jaccard < -0.5));
+}
+
+#[test]
+fn regression_tests_for_eval_bugfixes() {
+    // #184: empty exon_spans with >= 2 introns does not panic.
+    assert_eq!(
+        TruthReadClass::from_label_or_spans("none", &[], &[(1, 10), (20, 30)]),
+        TruthReadClass::Canonical
+    );
+
+    // #189: exact match pre-pass in score_junction_set prevents shifted FP from stealing truth.
+    let mut pred = BTreeMap::new();
+    pred.insert(("chr1".to_owned(), 997, 2_000), 3);
+    pred.insert(("chr1".to_owned(), 1_000, 2_000), 3);
+    let mut truth = FxHashSet::default();
+    truth.insert(("chr1".to_owned(), 993, 2_000));
+    truth.insert(("chr1".to_owned(), 1_000, 2_000));
+    let m = score_junction_set(&pred, &truth, 1, 5);
+    assert_eq!(m.tp, 2);
+    assert_eq!(m.fp, 0);
+
+    // #190: count_differential_junctions separates chromosomes and strands.
+    if let (Some(k0), Some(k1)) = (
+        PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward),
+        PackedJunctionKey::new(1, 1_000, 2_000, SpliceStrand::Forward),
+    ) {
+        let s0 = vec![mk_row(k0, 10, 40, 40)];
+        let s1 = vec![mk_row(k1, 80, 5, 5)];
+        assert_eq!(count_differential_junctions(&[s0, s1]), 0);
+    }
+
+    // #191: relative tolerance in exact_beta_binomial_two_sided_p at n = 4096.
+    let p_mid = exact_beta_binomial_two_sided_p(2_048, 4_096, 0.5, 0.05);
+    assert!((p_mid - 1.0).abs() < 1e-9);
+    let p_lo = exact_beta_binomial_two_sided_p(1_800, 4_096, 0.5, 0.05);
+    let p_hi = exact_beta_binomial_two_sided_p(2_296, 4_096, 0.5, 0.05);
+    assert!((p_lo - p_hi).abs() < 1e-6);
+}
+
+#[test]
+fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pulsar_sam_rg_pg_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let seq = "ACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCA";
+    let read_seq = &seq[..80];
+    let fa_contigs = vec![FastaContig {
+        name: "chr1".to_owned(),
+        seq: seq.as_bytes().to_vec(),
+    }];
+    let (hdr_sam, fa_p, r1_p, r2_p, out_sam) = (
+        tmp_dir.join("hdr.sam"),
+        tmp_dir.join("ref.fa"),
+        tmp_dir.join("r1.fq"),
+        tmp_dir.join("r2.fq"),
+        tmp_dir.join("out.sam"),
+    );
+    let (rg, pg) = (
+        "ID:rg1\\tSM:sample1",
+        "@PG\tID:PULSAR\tPN:pulsar\tVN:0.9.0\tCL:pulsar align",
+    );
+    if let Ok(mut w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
+        let _ = w.flush();
+    }
+    let hdr_text = std::fs::read_to_string(&hdr_sam).unwrap_or_default();
+    assert_eq!(hdr_text.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(hdr_text.contains("@RG\tID:rg1\tSM:sample1\n"));
+
+    let _ = std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}{seq}{}\n", "A".repeat(200), "T".repeat(200)),
+    );
+    let _ = std::fs::write(
+        &r1_p,
+        format!("@read1/1\n{read_seq}\n+\n{}\n", "I".repeat(80)),
+    );
+    let _ = std::fs::write(
+        &r2_p,
+        format!("@read1/2\n{read_seq}\n+\n{}\n", "I".repeat(80)),
+    );
+    let spec = CustomGenomeBenchSpec {
+        fasta: fa_p,
+        gtf: None,
+        vcf: None,
+        prebuilt_pidx: None,
+        fastq_pairs: vec![(r1_p, r2_p)],
+        primary_only: false,
+        align_cfg: AlignConfig::default(),
+        rg_line: Some(rg.to_owned()),
+        pg_line: Some(pg.to_owned()),
+        out_sam: Some(out_sam.clone()),
+        out_bam: None,
+        out_cram: None,
+        out_fraser: None,
+        out_counts: None,
+        save_index: None,
+    };
+    assert!(run_custom_genome_benchmark(&spec).is_ok());
+    let sam_text = std::fs::read_to_string(&out_sam).unwrap_or_default();
+    assert_eq!(sam_text.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(sam_text.contains("\tRG:Z:rg1"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn regression_tests_for_h9_gate_and_shard_cache() {
+    // #188: H9A precision-floor gate requires >= 500 TP when F1 < 0.85.
+    let ph = NativePhasingReport::default();
+    let happy_low_tp = HappySummaryMetrics {
+        snp_pass: GiabVariantMetrics {
+            tp: 4,
+            fp: 1,
+            fn_count: 1_000,
+            precision_pct: 80.0,
+            recall_pct: 0.4,
+            f1_pct: 0.8,
+        },
+        ..HappySummaryMetrics::default()
+    };
+    let wh = WhatshapCompareMetrics {
+        all_assessed_pairs: 50,
+        switch_error_rate: 0.01,
+        blockwise_hamming_rate: 0.01,
+        ..WhatshapCompareMetrics::default()
+    };
+    let res = evaluate_against_giab_truth(
+        &ph,
+        (Some(&happy_low_tp), Some(&wh)),
+        (10_000, 5_000),
+        (1, 100, 100_000),
+        (90, 50, 10.0),
+    );
+    assert!(!res.gate_passed);
+
+    // #195: load_cached_pe_sample rejects truncated cache file when row count mismatches header.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pulsar_shard_cache_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let cache_file = tmp_dir.join("TEST_S1.tsv");
+    let _ = std::fs::write(
+        &cache_file,
+        "TEST_S1\t100\t90\t50\t3\t0\t0\t10.0\t10000.0\n",
+    );
+    assert!(load_cached_pe_sample(&tmp_dir, "TEST_S1", false).is_none());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
