@@ -154,31 +154,28 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     cfg: &AlignConfig,
 ) -> SpliceRefineReport {
     let had_cigar: Vec<bool> = alignments
-        .iter_mut()
-        .map(|a| {
-            let had = a.as_ref().is_some_and(|x| !x.cigar.is_empty());
-            if let Some(x) = a.as_mut().filter(|_| !had) {
-                x.cigar.push(0);
-            }
-            had
-        })
+        .iter()
+        .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
         .collect();
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
+    // Modified stages mark dirty alignments with `aln.nm = u32::MAX` and `aln.cigar.clear()`.
     reads
         .par_iter()
         .zip(alignments.par_iter_mut())
         .zip(had_cigar.par_iter())
         .for_each(|((read, aln_opt), &had)| {
-            let Some(aln) = aln_opt.as_mut() else { return };
-            if !aln.cigar.is_empty() {
-                return aln.cigar.truncate(usize::from(had) * usize::MAX);
-            }
+            let Some(aln) = aln_opt.as_mut().filter(|a| a.nm == u32::MAX) else {
+                return;
+            };
             if let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) {
                 let seq = orient_seq(read.as_ref(), aln.is_rc);
-                let f = [populate_long_nm_fast, populate_long_alignment_cigar][usize::from(had)];
-                f(&chr.ref_seq, &seq, aln);
+                if had {
+                    populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
+                } else {
+                    populate_long_nm_fast(&chr.ref_seq, &seq, aln);
+                }
             }
         });
     let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
@@ -240,6 +237,7 @@ pub fn snap_noisy_long_junctions(
             if snapped > 0 {
                 sync_junction_anchors(&aln.spans, &mut aln.junctions);
                 aln.cigar.clear();
+                aln.nm = u32::MAX;
             }
             snapped
         })
@@ -301,6 +299,7 @@ fn build_consensus_junctions(
 type MicroExonCand = (usize, (u32, u32), (u32, u32), SpliceStrand);
 
 /// Stage 2: Seedless `AG..GT` Gap-Bridge Micro-Exon Scanner (`6..=30 bp` internal micro-exons).
+/// Caller must refresh NM/CIGAR; [`refine_long_cohort_splicing`] does this.
 pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
@@ -351,6 +350,7 @@ pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
             }
             if any {
                 aln.cigar.clear();
+                aln.nm = u32::MAX;
                 recovered += 1;
             }
         }
@@ -381,8 +381,7 @@ fn find_read_microexon(ref_seq: &[u8], seq: &[u8], aln: &LongReadAlignment) -> V
             q_cursor = q_after_a;
             continue;
         };
-        let micro_len = qb.saturating_sub(q_after_a);
-        let st = aln.junctions[i].strand;
+        let (micro_len, st) = (qb.saturating_sub(q_after_a), aln.junctions[i].strand);
         if (6..=30).contains(&micro_len)
             && let Some(me_pos) =
                 scan_intron_for_microexon(ref_seq, d_a, a_b, &seq[q_after_a..qb], st)
@@ -397,8 +396,8 @@ fn find_read_microexon(ref_seq: &[u8], seq: &[u8], aln: &LongReadAlignment) -> V
 
 type PartnerMap = FxHashMap<(u8, u32), Vec<(u32, SpliceStrand, u32)>>;
 
-/// Stage 3 ("1.1-Pass" Deferred Soft-Clip Rescue): Build a dynamic table of novel splice junctions
-/// discovered in Pass 1 and rescue `5..=24 bp` terminal overhangs on reads that stopped at a novel donor/acceptor.
+/// Stage 3 ("1.1-Pass" Deferred Soft-Clip Rescue): Rescue `5..=24 bp` terminal overhangs at novel splice sites.
+/// Caller must refresh NM/CIGAR; [`refine_long_cohort_splicing`] does this.
 pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
@@ -439,6 +438,7 @@ pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
                 | try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors);
             if rescued {
                 aln.cigar.clear();
+                aln.nm = u32::MAX;
             }
             rescued.then_some(1usize)
         })
