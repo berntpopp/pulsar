@@ -484,6 +484,7 @@ fn is_redundant_exon_diag(best: Option<&MateAlignment>, gc: &GenomicCand) -> boo
 const fn is_strong_genomic_cand(cand: &MateAlignment, votes: u16, read_len: u8) -> bool {
     votes >= 3
         && cand.core_edits <= 1
+        && cand.soft_clipped < 8
         && (cand.edit_distance <= 3
             || (cand.r_end - cand.r_start) as usize * 3 >= read_len as usize * 2)
 }

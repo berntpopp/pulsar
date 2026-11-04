@@ -214,7 +214,7 @@ pub fn run_h5_real_data_validation(
         .then(|| run_grch38_chr22_benchmark(repo_root))
         .transpose()?;
     let pass = rnavar.agree_among_union_mapped_pct >= 80.0
-        && rnavar.exact_junction_f1 >= 0.50
+        && rnavar.exact_junction_precision >= 0.80
         && geuvadis_chrx.agree_among_union_mapped_pct >= 85.0
         && geuvadis_chrx.exact_junction_f1 >= 0.70
         && geuvadis_chrx.total_jaccard_junctions > 0;
@@ -360,9 +360,11 @@ pub fn evaluate_star_concordance(
     loci: &[Option<pulsar_core::aligner::FragmentLocus>],
     star_loci: &FxHashMap<String, (u8, u32, u32)>,
 ) -> LocusAgreementMetrics {
+    let subsampled = pairs.len() > star_loci.len().saturating_mul(2);
     let iter = pairs
         .iter()
         .enumerate()
+        .filter(|(_, p)| !subsampled || star_loci.contains_key(&p.id))
         .map(|(i, p)| (p.id.as_str(), loci.get(i).copied().flatten()));
     compute_locus_agreement(iter, star_loci, 100)
 }

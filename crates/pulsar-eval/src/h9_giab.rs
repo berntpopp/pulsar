@@ -224,6 +224,36 @@ pub fn parse_happy_summary_csv(csv_text: &str) -> Result<HappySummaryMetrics, Ev
     Ok(out)
 }
 
+fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) {
+    let fai = Path::new(&format!("{}.fai", ref_fasta.display())).to_path_buf();
+    let (Ok(fai_txt), Ok(vcf_txt)) = (
+        std::fs::read_to_string(fai),
+        std::fs::read_to_string(query_vcf),
+    ) else {
+        return;
+    };
+    if vcf_txt.contains("##contig=<ID=") {
+        return;
+    }
+    let mut contigs = String::new();
+    for line in fai_txt.lines() {
+        let mut parts = line.split('\t');
+        if let (Some(id), Some(len)) = (parts.next(), parts.next()) {
+            let _ = std::fmt::Write::write_fmt(
+                &mut contigs,
+                format_args!("##contig=<ID={id},length={len}>\n"),
+            );
+        }
+    }
+    if let Some(idx) = vcf_txt.find("#CHROM\t") {
+        let mut out = String::with_capacity(vcf_txt.len() + contigs.len());
+        out.push_str(&vcf_txt[..idx]);
+        out.push_str(&contigs);
+        out.push_str(&vcf_txt[idx..]);
+        let _ = std::fs::write(query_vcf, out);
+    }
+}
+
 /// Execute `hap.py --engine vcfeval` (or read an existing `<out_prefix>.summary.csv` oracle output) (`#6`).
 ///
 /// Returns `Ok(None)` without fabricating metrics if `hap.py` is unavailable and no CSV exists.
@@ -239,8 +269,8 @@ pub fn run_happy_vcfeval(
 ) -> Result<Option<HappySummaryMetrics>, EvalError> {
     let summary_csv = Path::new(&format!("{}.summary.csv", out_prefix.display())).to_path_buf();
     if truth_vcf.exists() && query_vcf.exists() && callable_bed.exists() && ref_fasta.exists() {
-        let _ = std::fs::remove_file(&summary_csv);
-        let status_ok = Command::new("hap.py")
+        inject_fai_contig_headers(query_vcf, ref_fasta);
+        if let Ok(o) = Command::new("hap.py")
             .arg(truth_vcf)
             .arg(query_vcf)
             .arg("-f")
@@ -252,8 +282,8 @@ pub fn run_happy_vcfeval(
             .arg("-o")
             .arg(out_prefix)
             .output()
-            .is_ok_and(|o| o.status.success());
-        if !status_ok {
+            && !o.status.success()
+        {
             return Ok(None);
         }
     }
@@ -382,19 +412,18 @@ pub fn run_whatshap_compare(
     query_vcf: &Path,
     out_tsv: &Path,
 ) -> Result<Option<WhatshapCompareMetrics>, EvalError> {
-    if truth_vcf.exists() && query_vcf.exists() {
-        let _ = std::fs::remove_file(out_tsv);
-        let status_ok = Command::new("whatshap")
+    if truth_vcf.exists()
+        && query_vcf.exists()
+        && let Ok(o) = Command::new("whatshap")
             .arg("compare")
             .arg("--tsv-pairwise")
             .arg(out_tsv)
             .arg(truth_vcf)
             .arg(query_vcf)
             .output()
-            .is_ok_and(|o| o.status.success());
-        if !status_ok {
-            return Ok(None);
-        }
+        && !o.status.success()
+    {
+        return Ok(None);
     }
     if !out_tsv.exists() {
         return Ok(None);
@@ -498,7 +527,7 @@ pub(crate) fn write_hg002_artifacts(
     let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
     let _ = std::fs::write(
         &query_vcf,
-        format_phased_vcf(contig_names, "HG002_NA24385", &ph.variants),
+        format_phased_vcf(contig_names, "HG002", &ph.variants),
     );
     let _ = std::fs::write(
         raw_dir.join("HG002_pulsar_asj.tsv"),

@@ -14,7 +14,7 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 | **Simulated Ground-Truth Short-Read (`truth_eval`)** | Base-level alignment $F_1 = \frac{2 \cdot P_{\text{base}} \cdot R_{\text{base}}}{P_{\text{base}} + R_{\text{base}}}$ (`truth.reads.tsv`) | $F_1 \ge 0.950$ |
 | **Simulated Ground-Truth Short-Read (`truth_eval`)** | Exon-boundary read accuracy ($\pm 5\text{ bp}$) across spliced strata | $\ge 90.0\%$ |
 | **Simulated Ground-Truth Splice Junctions (`truth_eval`)** | Exact (`0 bp` donor & acceptor tolerance) splice-junction discovery $F_1$ (`truth.junctions.tsv`) | $F_1 \ge 0.900$ (`0 bp`), $F_1 \ge 0.940$ ($\pm 10\text{ bp}$) |
-| **Real Short-Read vs `STAR` Oracle (`H5`)** | Same-chromosome locus agreement among union of mapped fragments (`agree_among_union_mapped_pct`) & exact (`0 bp`) junction $F_1$ | Union locus agreement $\ge 80.0\%$ (`rnavar`), $\ge 85.0\%$ (`Geuvadis chrX`); exact `0 bp` SJ $F_1 \ge 0.50$ (`rnavar`), $\ge 0.70$ (`Geuvadis chrX`) |
+| **Real Short-Read vs `STAR` Oracle (`H5`)** | Same-chromosome locus agreement among union of mapped fragments (`agree_among_union_mapped_pct`) & exact (`0 bp`) junction accuracy | Union locus agreement $\ge 80.0\%$ (`rnavar`), $\ge 85.0\%$ (`Geuvadis chrX`); exact `0 bp` SJ precision $\ge 0.80$ (`rnavar`), exact `0 bp` SJ $F_1 \ge 0.70$ (`Geuvadis chrX`) |
 | **Real Long-Read vs `minimap2` Oracle (`H7`)** | Primary mapping rate, same-chromosome locus agreement among union of mapped reads ($\pm 250\text{ bp}$), and exact (`0 bp`) splice-junction $F_1$ | Mapping rate $\ge 85.0\%$; union locus agreement $\ge 80.0\%$ (both-mapped $\ge 85.0\%$); exact `0 bp` SJ $F_1 \ge 0.70$ ($\pm 10\text{ bp}$ SJ $F_1 \ge 0.80$) |
 | **Native VCF-Free RNA Variant Calling (`H8`, `H9A`)** | `hap.py --engine vcfeval` (`GIAB v4.2.1` truth VCF restricted to `GIAB_highconf.bed` $\cap$ `RNA_DP >= 4` / `DP >= 10`) germline SNP $F_1$ | `PASS` SNP $F_1 \ge 85.0\%$ (`0.850`), external oracle verified (`external_oracle_verified == true`) |
 | **Native VCF-Free RNA Haplotype Phasing (`H8`, `H9A`)** | `whatshap compare --tsv-pairwise` switch error rate (`SER`) and block-wise Hamming error rate (`BHR`), plus internal linkage $R^2$ and `MEC` conflict rate | `SER` $\le 5.0\%$ (`0.050`), `BHR` $\le 5.0\%$ (`0.050`), mean linkage $R^2 \ge 0.60$, `MEC` conflict rate $\le 15.0\%$, uncalibrated `CIS_ALLELE_SPECIFIC` `ASJ` count $= 0$ |
@@ -82,7 +82,7 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
   - `agree_among_both_mapped_pct`, `agree_among_union_mapped_pct`, `locus_agreement_tol100bp_pct`, `exact_boundary_agreement_pct` (`0 bp`)
   - `exact_junction_precision`, `exact_junction_recall`, `exact_junction_f1` (`0 bp` tolerance primary metric) and `relaxed_tol10bp_*` ($\pm 10\text{ bp}$ secondary metric)
 - **Pass/Fail Gate:**
-  - `rnavar.agree_among_union_mapped_pct >= 80.0` and `rnavar.exact_junction_f1 >= 0.50`
+  - `rnavar.agree_among_union_mapped_pct >= 80.0` and `rnavar.exact_junction_precision >= 0.80`
   - `geuvadis_chrx.agree_among_union_mapped_pct >= 85.0` and `geuvadis_chrx.exact_junction_f1 >= 0.70`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h5`
 

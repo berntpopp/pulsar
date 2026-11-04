@@ -23,10 +23,11 @@ use pulsar_io::hugepage::write_pidx_raw_tables;
 
 use crate::provenance::{format_sam_pg_line, write_provenance_sidecars};
 
-/// Run `f` inside a Rayon thread pool sized to `threads` (`>= 1`).
+/// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
 pub(crate) fn run_with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-    let n = threads.max(1);
-    if let Ok(pool) = ThreadPoolBuilder::new().num_threads(n).build() {
+    if threads > 0
+        && let Ok(pool) = ThreadPoolBuilder::new().num_threads(threads).build()
+    {
         pool.install(f)
     } else {
         f()
@@ -105,16 +106,17 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let t0 = Instant::now();
-    let cfg = PulsarConfig::default();
-    let loaded = run_with_threads(cfg.threads, || {
-        load_or_build_spliced_index(
-            &opts.fasta,
-            opts.gtf.as_deref(),
-            opts.vcf.as_deref(),
-            None,
-            opts.primary_only,
-        )
-    })?;
+    let cfg = PulsarConfig {
+        threads: pulsar_core::index::rayon::current_num_threads(),
+        ..PulsarConfig::default()
+    };
+    let loaded = load_or_build_spliced_index(
+        &opts.fasta,
+        opts.gtf.as_deref(),
+        opts.vcf.as_deref(),
+        None,
+        opts.primary_only,
+    )?;
     if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| {
             EvalError::Io(IoError::File {
