@@ -1,9 +1,11 @@
 //! Paired-end plain and `.fastq.gz` reader packing directly into [`PackedRead2Bit`].
 
+use std::hash::{Hash, Hasher};
 use std::io::BufRead;
 use std::path::Path;
 
 use pulsar_core::seq::PackedRead2Bit;
+use rustc_hash::FxHasher;
 
 use crate::error::{IoError, open_maybe_gzip};
 use crate::fasta::trim_ascii_end;
@@ -185,14 +187,30 @@ pub fn read_fastq_pairs_2bit(
             detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
         });
     }
-    Ok(r1_recs.into_iter().zip(r2_recs).collect())
+    r1_recs
+        .into_iter()
+        .zip(r2_recs)
+        .map(|((h1, r1), (h2, r2))| {
+            if h1 != h2 {
+                return Err(IoError::Parse {
+                    path: r1_path.to_path_buf(),
+                    detail: "mismatched R1/R2 FASTQ mate IDs".to_owned(),
+                });
+            }
+            Ok((r1, r2))
+        })
+        .collect()
 }
 
 fn read_fastq_mate_packed(
     path: &Path,
     max_pairs: Option<usize>,
-) -> Result<Vec<PackedRead2Bit>, IoError> {
-    read_fastq_mate_records(path, max_pairs, |_, packed| packed)
+) -> Result<Vec<(u64, PackedRead2Bit)>, IoError> {
+    read_fastq_mate_records(path, max_pairs, |b, packed| {
+        let mut hasher = FxHasher::default();
+        normalize_read_id_slice(&trim_ascii_end(&b.hdr)[1..]).hash(&mut hasher);
+        (hasher.finish(), packed)
+    })
 }
 
 fn read_fastq_mate_records<T>(

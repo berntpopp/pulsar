@@ -2,13 +2,14 @@
 //! `@PG` header formatter, and dirty-tree benchmark guard (`#17`, `#19`).
 
 use pulsar_core::config::{PulsarConfig, sha256_compress, sha256_hex};
+use pulsar_core::index::rayon::prelude::*;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Return `(git_sha, git_dirty)` from the live repository or compile-time fallback.
 #[must_use]
@@ -195,6 +196,26 @@ fn collect_scheduler_meta() -> Value {
     })
 }
 
+fn collect_pulsar_meta() -> Value {
+    let (git_sha, git_dirty) = detect_git_state();
+    let binary_sha256 = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::File::open(p).ok())
+        .and_then(|f| sha256_reader(f).ok())
+        .map_or_else(|| "unknown".to_owned(), |(sha, _)| sha);
+    let cargo_lock_sha256 = sha256_hex(include_bytes!("../../../Cargo.lock"));
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "cargo_lock_sha256": cargo_lock_sha256,
+        "rustc_version": env!("PULSAR_RUSTC_VERSION"),
+        "rustflags": env!("PULSAR_RUSTFLAGS"),
+        "target_cpu": env!("PULSAR_TARGET_CPU"),
+        "binary_sha256": binary_sha256
+    })
+}
+
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files for a completed run (`#17`, `#19`).
 pub(crate) fn write_provenance_sidecars(
     out_path: &Path,
@@ -229,18 +250,6 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
     let cfg_path = Path::new(&format!("{}.config.toml", out_path.display())).to_path_buf();
     fs::write(&cfg_path, &cfg_toml)?;
 
-    let ended_unix_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(started_unix_s, |d| d.as_secs());
-    let (git_sha, git_dirty) = detect_git_state();
-    let binary_sha256 = std::env::current_exe()
-        .ok()
-        .and_then(|p| fs::File::open(p).ok())
-        .and_then(|f| sha256_reader(f).ok())
-        .map_or_else(|| "unknown".to_owned(), |(sha, _)| sha);
-    let cargo_lock_sha256 =
-        fs::read("Cargo.lock").map_or_else(|_| "unknown".to_owned(), |b| sha256_hex(&b));
-
     let mut out_paths: Vec<&Path> = vec![out_path];
     for p in extra_outputs {
         let p_ref = p.as_ref();
@@ -248,7 +257,16 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
             out_paths.push(p_ref);
         }
     }
-    let outputs: Vec<Value> = out_paths.into_iter().filter_map(digest_file).collect();
+    let t_dig = Instant::now();
+    // shortcut: revisit with inline write hashing when digest_s > 10% of wall_s.
+    let outputs: Vec<Value> = out_paths
+        .par_iter()
+        .filter_map(|p| digest_file(p))
+        .collect();
+    let digest_s = t_dig.elapsed().as_secs_f64();
+    let ended_unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(started_unix_s, |d| d.as_secs());
     let args: Vec<String> = std::env::args().collect();
     let cfg_val = serde_json::to_value(cfg).unwrap_or(Value::Null);
     let rec = json!({
@@ -258,22 +276,14 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
         "started_at_unix_s": started_unix_s,
         "ended_at_unix_s": ended_unix_s,
         "wall_s": wall_s,
+        "digest_s": digest_s,
         "max_rss_mb": current_peak_rss_mb(),
         "exit_code": 0,
         "command_line": args,
         "config_resolved": cfg_val,
         "config_sha256": cfg_sha,
         "seed": cfg.seed,
-        "pulsar": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "git_sha": git_sha,
-            "git_dirty": git_dirty,
-            "cargo_lock_sha256": cargo_lock_sha256,
-            "rustc_version": env!("PULSAR_RUSTC_VERSION"),
-            "rustflags": env!("PULSAR_RUSTFLAGS"),
-            "target_cpu": env!("PULSAR_TARGET_CPU"),
-            "binary_sha256": binary_sha256
-        },
+        "pulsar": collect_pulsar_meta(),
         "inputs": [],
         "outputs": outputs,
         "host": collect_host_meta(cfg.threads),
@@ -298,5 +308,29 @@ mod tests {
             assert_eq!(n, len as u64);
             assert_eq!(hex, sha256_hex(&data));
         }
+    }
+
+    #[test]
+    fn provenance_sidecar_hashes_outputs_in_parallel_and_records_digest_s() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_prov_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let out1 = dir.join("out1.sam");
+        let out2 = dir.join("out2.tsv");
+        fs::write(&out1, b"sam_payload")?;
+        fs::write(&out2, b"tsv_payload")?;
+        let cfg = PulsarConfig::default();
+        write_provenance_sidecars_with_outputs(&out1, &[&out2], "align", &cfg, (100, 0.25))?;
+        let prov: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("out1.sam.prov.json"))?)
+                .map_err(io::Error::other)?;
+        let _ = fs::remove_dir_all(&dir);
+        assert!(prov["digest_s"].as_f64().is_some_and(|d| d >= 0.0));
+        assert!(prov["ended_at_unix_s"].as_u64().unwrap_or(0) >= 100);
+        assert_eq!(prov["outputs"].as_array().map_or(0, Vec::len), 2);
+        assert_ne!(
+            prov["pulsar"]["cargo_lock_sha256"].as_str(),
+            Some("unknown")
+        );
+        Ok(())
     }
 }

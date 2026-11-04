@@ -61,7 +61,10 @@ pub struct AnnotatedJunction {
     pub strand: SpliceStrand,
 }
 
-/// Parse all transcript exon chains and deduplicated annotated introns from a GTF (`.gtf` / `.gtf.gz`).
+/// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`).
+///
+/// The second tuple element (`Vec<AnnotatedJunction>`) is always empty and is retained
+/// only for tuple signature compatibility with downstream callers.
 ///
 /// # Errors
 /// Returns [`IoError`] on file I/O failure or malformed coordinate fields.

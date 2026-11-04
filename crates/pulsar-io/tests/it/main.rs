@@ -36,8 +36,7 @@ fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
     assert_eq!(contigs[0].seq.len(), 40_001);
 
     let (txs, juncs) = read_gtf_transcripts(&root.join("genome.gtf")).unwrap_or_default();
-    assert!(txs.len() >= 2);
-    assert_eq!(juncs.len(), 0);
+    assert!(txs.len() >= 2 && juncs.is_empty());
 
     let vcf = read_vcf_variants(&root.join("dbsnp_146.hg38.vcf.gz"));
     assert!(vcf.is_ok());
@@ -55,7 +54,7 @@ fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
     assert_eq!(pairs[0].r1.len, 97);
     assert!(pairs.iter().any(|p| p.r1.len == 151));
 
-    let bam = read_bam_fragments(&root.join("test.rna.paired_end.sorted.bam"), 2);
+    let bam = read_bam_fragments(&root.join("test.rna.paired_end.sorted.bam"), 20);
     assert!(bam.is_ok());
     let summary = bam.unwrap_or_default();
     assert_eq!(summary.primary_records, 7_042);
@@ -128,6 +127,7 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let mut spans3 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans3[0] = AlignedSpan::new(500, 543, 40);
     let m3 = MateAlignment {
+        alt_matches: 0x80,
         indel_r_pos: 20,
         indel_delta: -3,
         is_rc: false,
@@ -142,6 +142,8 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
 
 #[test]
 fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates() {
+    use pulsar_core::splicing::HaplotypeTag::{AltH1, RefH2};
+
     let tmp = std::env::temp_dir().join(format!("pulsar_bam_rt_{}.bam", std::process::id()));
     let contigs = vec![FastaContig {
         name: "chr1".to_owned(),
@@ -168,30 +170,51 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
         },
     ];
     let mates = build_test_mate_alignments();
-
     assert!(write_paired_bam_file(&tmp, &contigs, &pairs, &mates).is_ok());
     let raw = fs::read(&tmp).unwrap_or_default();
-    assert!(raw.len() > 28);
-    assert_eq!(&raw[raw.len() - 28..raw.len() - 24], b"\x1f\x8b\x08\x04");
-
+    assert!(raw.len() > 28 && &raw[raw.len() - 28..raw.len() - 24] == b"\x1f\x8b\x08\x04");
     let parsed = read_bam_fragments(&tmp, 0).unwrap_or_default();
     let _ = fs::remove_file(&tmp);
     assert_eq!((parsed.primary_records, parsed.fragments.len()), (3, 2));
     assert!(parsed.fragments.iter().any(|f| {
-        f.haplotype == pulsar_core::splicing::HaplotypeTag::AltH1
+        f.haplotype == AltH1
             && f.junctions
                 .first()
                 .is_some_and(|j| j.strand == SpliceStrand::Forward)
     }));
+    assert!(
+        parsed
+            .fragments
+            .iter()
+            .any(|f| f.haplotype == RefH2 && f.junctions.is_empty())
+    );
+    verify_cram_roundtrip(&contigs, &pairs, &mates);
+}
 
+fn verify_cram_roundtrip(
+    contigs: &[FastaContig],
+    pairs: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+) {
     let cram_tmp = std::env::temp_dir().join(format!("pulsar_cram_rt_{}.cram", std::process::id()));
-    assert!(write_paired_cram_file(&cram_tmp, &contigs, &pairs, &mates).is_ok());
-    let cram_raw = fs::read(&cram_tmp).unwrap_or_default();
-    assert!(cram_raw.starts_with(&CRAM_FILE_DEF));
-    let cram_parsed = read_cram_fragments(&cram_tmp, &contigs).unwrap_or_default();
+    assert!(write_paired_cram_file(&cram_tmp, contigs, pairs, mates).is_ok());
+    assert!(
+        fs::read(&cram_tmp)
+            .unwrap_or_default()
+            .starts_with(&CRAM_FILE_DEF)
+    );
+    let cram_parsed = read_cram_fragments(&cram_tmp, contigs).unwrap_or_default();
     let _ = fs::remove_file(&cram_tmp);
-    assert_eq!(cram_parsed.primary_records, 3);
-    assert_eq!(cram_parsed.fragments.len(), 2);
+    assert_eq!(
+        (cram_parsed.primary_records, cram_parsed.fragments.len()),
+        (3, 2)
+    );
+    assert!(
+        cram_parsed
+            .fragments
+            .iter()
+            .any(|f| f.haplotype == pulsar_core::splicing::HaplotypeTag::RefH2)
+    );
     assert_eq!(
         cram_parsed.frag_loci_by_qname.get("frag_spliced_indel"),
         Some(&(0, 100, 376))
@@ -280,8 +303,7 @@ fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
 
 #[test]
 fn offline_vcf_gt_mnp_and_gtf_par_transcript_tests() -> std::io::Result<()> {
-    let pid = std::process::id();
-    let vcf_tmp = std::env::temp_dir().join(format!("pulsar_unit_{pid}.vcf"));
+    let tmp = std::env::temp_dir().join(format!("pulsar_unit_{}.tmp", std::process::id()));
     let vcf_body = "\
 ##fileformat=VCFv4.3
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
@@ -294,23 +316,28 @@ chr1\t48\t.\tC\tG\t10\tLowQual\t.\tGT\t0/1
 chr1\t49\t.\tA\tG\t60\tRNA_EDIT\t.\tGT\t0/1
 chr1\t50\t.\tACG\tATG\t60\t.\t.\tGT\t1|0
 chr1\t60\t.\tACG\tA\t60\tPASS\t.\tGT\t0/1
+chr1\t70\t.\tAT\tA,GT\t60\tPASS\t.
+chr1\t80\t.\tAT\tA,CT\t60\tPASS\t.\tGT\t1/2
+chr1\t90\t.\tA\tC,G\t60\tPASS\t.\tGT\t1|2
+chr1\t95\t.\tA\tC\t60\tPASS\t.\tGT\t1|1
 ";
-    fs::write(&vcf_tmp, vcf_body)?;
-    let vset = read_vcf_variants(&vcf_tmp).map_err(std::io::Error::other)?;
-    let _ = fs::remove_file(&vcf_tmp);
-    let snps = vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default();
+    fs::write(&tmp, vcf_body)?;
+    let vset = read_vcf_variants(&tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&tmp);
     assert_eq!(
-        snps,
-        vec![(29, b'G', b'a'), (39, b'T', b'C'), (50, b'C', b'T')]
-    );
-    let indels = &vset.indels_by_chrom["chr1"];
-    assert_eq!(indels.len(), 1);
-    assert_eq!(
-        (indels[0].pos_0b, indels[0].ref_allele.as_slice()),
-        (59, &b"ACG"[..])
+        vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default(),
+        vec![
+            (29, b'G', b'a'),
+            (39, b'T', b'C'),
+            (50, b'C', b'T'),
+            (69, b'A', b'G'),
+            (79, b'A', b'C'),
+            (89, b'A', b'C'),
+            (89, b'A', b'g'),
+            (94, b'A', b'C'),
+        ]
     );
 
-    let gtf_tmp = std::env::temp_dir().join(format!("pulsar_unit_{pid}.gtf"));
     let gtf_body = "\
 chrX\tENSEMBL\texon\t101\t200\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 chrX\tENSEMBL\texon\t301\t400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
@@ -318,21 +345,17 @@ chrY\tENSEMBL\texon\t1001\t1100\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"E
 chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 ";
-    fs::write(&gtf_tmp, gtf_body)?;
-    let (txs, juncs) = read_gtf_transcripts(&gtf_tmp).map_err(std::io::Error::other)?;
-    let _ = fs::remove_file(&gtf_tmp);
-    assert_eq!(txs.len(), 3);
+    fs::write(&tmp, gtf_body)?;
+    let (txs, juncs) = read_gtf_transcripts(&tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&tmp);
+    let ids: Vec<(&str, &str)> = txs.iter().map(|t| (&*t.transcript_id, &*t.chrom)).collect();
     assert_eq!(
-        (&*txs[0].transcript_id, &*txs[0].chrom),
-        ("ENST_PAR1", "chrX")
-    );
-    assert_eq!(
-        (&*txs[1].transcript_id, &*txs[1].chrom),
-        ("ENST_PAR1_chrX_-", "chrX")
-    );
-    assert_eq!(
-        (&*txs[2].transcript_id, &*txs[2].chrom),
-        ("ENST_PAR1_chrY", "chrY")
+        ids,
+        vec![
+            ("ENST_PAR1", "chrX"),
+            ("ENST_PAR1_chrX_-", "chrX"),
+            ("ENST_PAR1_chrY", "chrY"),
+        ]
     );
     assert_eq!(
         (txs[0].exons.len(), txs[2].exons.len(), juncs.len()),
@@ -360,7 +383,24 @@ fn offline_fasta_and_fastq_validation_tests() -> std::io::Result<()> {
     let ok_pairs = read_fastq_pairs(&r1_tmp, &r2_tmp, None).map_err(std::io::Error::other)?;
     assert_eq!(ok_pairs.len(), 1);
     assert_eq!(ok_pairs[0].id, "readA");
+    assert_eq!(
+        pulsar_io::fastq::read_fastq_pairs_2bit(&r1_tmp, &r2_tmp, None)
+            .map_err(std::io::Error::other)?
+            .len(),
+        1
+    );
 
+    fs::write(
+        &r1_tmp,
+        "@readA/1\nACGT\n+\nIIII\n@readB/1\nACGT\n+\nIIII\n",
+    )?;
+    fs::write(
+        &r2_tmp,
+        "@readB/2\nTGCA\n+\nIIII\n@readA/2\nTGCA\n+\nIIII\n",
+    )?;
+    assert!(pulsar_io::fastq::read_fastq_pairs_2bit(&r1_tmp, &r2_tmp, None).is_err());
+
+    fs::write(&r1_tmp, "\n\n@readA/1\nACGT\n+\nIIII\n")?;
     fs::write(&r2_tmp, "@readB/2\nTGCA\n+\nIIII\n")?;
     assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
 
@@ -420,4 +460,32 @@ fn spliced_and_two_indel_cigar_strings_are_exact() {
     (sp.span_cnt, sp.junc_cnt, sp.spans[1]) = (2, 1, AlignedSpan::new(600, 690, 90));
     (sp.indel_r_pos, sp.indel_delta) = (25, 4);
     assert_eq!(build_mate_cigar(&sp, 150), "25M4D35M250N90M");
+
+    // #168: 56M5D4M250N90M decoded with max_indel_bridge=2 bridges <=20bp D and preserves left_anchor == 60
+    let mut sp5d =
+        MateAlignment::single_span(meta, (1, 5, 0, 0), (0, 150), AlignedSpan::new(100, 165, 60));
+    (sp5d.span_cnt, sp5d.junc_cnt, sp5d.spans[1]) = (2, 1, AlignedSpan::new(415, 505, 90));
+    sp5d.junctions[0] = CandidateJunction::new(165, 415, 60, 90, SpliceStrand::Forward);
+    (sp5d.indel_r_pos, sp5d.indel_delta) = (56, 5);
+    assert_eq!(build_mate_cigar(&sp5d, 150), "56M5D4M250N90M");
+    let bam_p = std::env::temp_dir().join(format!("pulsar_bridge20_{}.bam", std::process::id()));
+    let contigs = vec![FastaContig {
+        name: "chr1".to_owned(),
+        seq: b"ACGT".repeat(250),
+    }];
+    let q = vec![b'I'; 150];
+    let r = PackedRead2Bit::from_ascii(&b"ACGTACGTAC".repeat(15), &q);
+    let pairs = vec![FastqPair {
+        id: "r_56M5D4M250N90M".to_owned(),
+        r1: r,
+        r2: r,
+        q1: q.clone(),
+        q2: q,
+    }];
+    assert!(write_paired_bam_file(&bam_p, &contigs, &pairs, &[(Some(sp5d), None)]).is_ok());
+    let s2 = read_bam_fragments(&bam_p, 2).unwrap_or_default();
+    let _ = fs::remove_file(&bam_p);
+    assert_eq!(s2.fragments.len(), 1);
+    assert_eq!(s2.fragments[0].junctions.len(), 1);
+    assert_eq!(s2.fragments[0].junctions[0].left_anchor, 60);
 }
