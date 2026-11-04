@@ -13,7 +13,7 @@ Updated: 2026-11-04
 | 4 | Hardware Microbenchmark Smoke Tests (`H1`–`H4`) on AMD Ryzen 9 9950X (`Zen 5`) | DONE |
 | 5 | Scoring Honesty, Algorithmic Audit Fixes (`#6`–`#21`), `#36` Long-Read Optimization, `#38`/`#39` Tiling & Polyploid Scaling, `#40` FRASER 2.0 Logit-SVD Latent Regression, and Pre-Registered Gate Thresholds (`#32`, `#36`) | DONE |
 | 6 | Full BIH HPC Cluster Re-Measurement of End-to-End Benchmarks (`H1`–`H9`, `B1`–`B6`) under Corrected Evaluators (`#8`, `#11`, `#12`, `#13`, [`results/SUMMARY.md`](results/SUMMARY.md)) | DONE |
-| 7 | Deep Audit & Resolution of Issues `#88`–`#130` (`ws-a`..`ws-f`, Claude Opus 5.5 Review, `O(1)` LOO SVD Downdate, `v0.8.0` `b5a7ec7` Zen 5 + `slurm-hpc` Cascade Lake Re-Verification) | DONE |
+| 7 | Deep Audit & Resolution of Issues `#88`–`#130` (`ws-a`..`ws-f`, Claude Opus 5.5 Review, `O(1)` LOO SVD Downdate, `v0.9.0` `b5a7ec7` Zen 5 + `slurm-hpc` Cascade Lake Re-Verification) | DONE |
 
 ---
 
