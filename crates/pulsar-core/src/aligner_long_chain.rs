@@ -421,6 +421,11 @@ fn resolve_exon_chain_junctions(
             push_span(&mut spans, cur_g_start, d);
             raw_juncs.push((d, a, st));
             cur_g_start = a;
+        } else if d < a {
+            if let Some(j) = raw_juncs.last_mut() {
+                j.1 = a;
+            }
+            cur_g_start = a;
         }
     }
     if let Some(last) = clusters.last()

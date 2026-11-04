@@ -200,6 +200,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
         solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs, alignments)
     };
     let indels = discover_and_phase_rna_indels(index, reads, alignments, &read_ps_tags, cfg);
+    variants.retain(|v| v.gq > 0);
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
     let exonic_spans: Vec<(u8, u32, u32)> = alignments
         .iter()

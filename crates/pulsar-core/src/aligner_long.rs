@@ -273,9 +273,11 @@ fn align_long_read_core(
                     junctions,
                     ..LongReadAlignment::default()
                 };
-                rescue_terminal_splices(chr, oriented, &mut cand);
-                cand.chain_score +=
-                    i32::try_from(cand.q_end.saturating_sub(cand.q_start) >> 4).unwrap_or(0);
+                if !index.is_whole_genome() {
+                    rescue_terminal_splices(chr, oriented, &mut cand);
+                    cand.chain_score +=
+                        i32::try_from(cand.q_end.saturating_sub(cand.q_start) >> 4).unwrap_or(0);
+                }
                 update_best_long_cand(&mut best, &mut second_score, cand);
             }
         }
@@ -394,41 +396,49 @@ fn collect_rescued_seed_hits(
     seq: &[u8],
     out: &mut Vec<OrientedSeedHit>,
 ) {
-    if !needs_seed_rescue(out, seq.len()) {
+    let targeted_ref = !index.is_whole_genome();
+    let should_rescue = if targeted_ref {
+        needs_seed_rescue(out, seq.len())
+    } else {
+        out.len() < 4 && seq.len() <= 2_500
+    };
+    if !should_rescue {
         return;
     }
-    for expand in [true, false] {
-        let (mut mut_seq, mut orig_pos) = (
-            Vec::with_capacity(seq.len() + 32),
-            Vec::with_capacity(seq.len() + 32),
-        );
-        let mut i = 0usize;
-        while i < seq.len() {
-            let b = seq[i];
-            let mut run = 1usize;
-            while i + run < seq.len() && seq[i + run].eq_ignore_ascii_case(&b) {
-                run += 1;
+    if targeted_ref {
+        for expand in [true, false] {
+            let (mut mut_seq, mut orig_pos) = (
+                Vec::with_capacity(seq.len() + 32),
+                Vec::with_capacity(seq.len() + 32),
+            );
+            let mut i = 0usize;
+            while i < seq.len() {
+                let b = seq[i];
+                let mut run = 1usize;
+                while i + run < seq.len() && seq[i + run].eq_ignore_ascii_case(&b) {
+                    run += 1;
+                }
+                let emit = if expand && (3..=6).contains(&run) {
+                    run + 1
+                } else if !expand && (4..=8).contains(&run) {
+                    run - 1
+                } else {
+                    run
+                };
+                let base_i = u32::try_from(i).unwrap_or(0);
+                for k in 0..emit {
+                    mut_seq.push(b);
+                    orig_pos.push(base_i + u32::try_from(k.min(run - 1)).unwrap_or(0));
+                }
+                i += run;
             }
-            let emit = if expand && (3..=6).contains(&run) {
-                run + 1
-            } else if !expand && (4..=8).contains(&run) {
-                run - 1
-            } else {
-                run
-            };
-            let base_i = u32::try_from(i).unwrap_or(0);
-            for k in 0..emit {
-                mut_seq.push(b);
-                orig_pos.push(base_i + u32::try_from(k.min(run - 1)).unwrap_or(0));
-            }
-            i += run;
+            out.extend(collect_long_seed_hits(
+                index,
+                &mut_seq,
+                Some(&orig_pos),
+                seq.len(),
+            ));
         }
-        out.extend(collect_long_seed_hits(
-            index,
-            &mut_seq,
-            Some(&orig_pos),
-            seq.len(),
-        ));
     }
     let mut mutated = seq.to_vec();
     for pos in (10..seq.len().saturating_sub(10)).step_by(22) {
