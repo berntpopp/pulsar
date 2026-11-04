@@ -50,13 +50,13 @@ pub(crate) fn try_build_hom_alt_variant(
     reason = "GQ clamped to 0..=99"
 )]
 fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
-    let (r, k) = (f64::from(ref_cnt), f64::from(alt_cnt));
-    let eps = 0.015_f64;
+    let (r, k, eps) = (f64::from(ref_cnt), f64::from(alt_cnt), 0.015_f64);
     let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
     let ll_het = (k + r) * 0.5_f64.ln();
     let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
-    let llr = (ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0);
-    (llr * 4.342_944_8).round().min(99.0) as u8
+    (((ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0) * 4.342_944_8)
+        .round()
+        .min(99.0)) as u8
 }
 
 pub(crate) fn solve_phase_sets_and_tag_reads(
@@ -68,10 +68,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
     let m = variants.len();
     let mut edges: FxHashMap<(usize, usize), [u32; 4]> = FxHashMap::default();
-    for obs in read_obs {
-        if obs.len() < 2 {
-            continue;
-        }
+    for obs in read_obs.iter().filter(|o| o.len() >= 2) {
         for i in 0..obs.len() {
             for j in (i + 1)..obs.len().min(i + 12) {
                 let ((u, au), (v, av)) = if obs[i].0 <= obs[j].0 {
@@ -88,14 +85,16 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
             }
         }
     }
-    let (mut adj, has_co_snp, has_disc_hc) = build_linkage_adjacency(m, &edges, variants);
+    let whole_genome = index.is_whole_genome();
+    let (mut adj, has_co_snp, has_disc_hc) =
+        build_linkage_adjacency(whole_genome, m, &edges, variants);
     for comp in &connected_components(&adj) {
         if comp.len() >= 2 {
             solve_component_mec(comp, &adj, variants);
         }
     }
     classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
-    let het_comps = prune_non_het_edges_and_resolve(&mut adj, variants);
+    let het_comps = prune_non_het_edges_and_resolve(whole_genome, &mut adj, variants);
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
     let mut phase_sets = Vec::new();
     for comp in &het_comps {
@@ -109,6 +108,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
 }
 
 fn prune_non_het_edges_and_resolve(
+    whole_genome: bool,
     adj: &mut [Vec<(usize, i32)>],
     variants: &mut [DiscoveredRnaVariant],
 ) -> Vec<Vec<usize>> {
@@ -125,26 +125,43 @@ fn prune_non_het_edges_and_resolve(
     }
     let het_comps = connected_components(adj);
     for comp in &het_comps {
-        if comp.len() >= 2 {
+        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 48)) {
             solve_component_mec(comp, adj, variants);
         }
     }
     for v in variants.iter_mut() {
-        if v.class == VariantClass::GermlineHet && v.phase_set_1b.is_none() && v.af < 0.35 {
-            let (is_atoi, is_ctou) = is_editing_base_pair(v, false, false);
-            if is_atoi {
-                v.class = VariantClass::RnaEditAtoI;
-            } else if is_ctou {
-                v.class = VariantClass::RnaEditCtoU;
-            }
-        }
+        reclassify_unphased_singleton(v, whole_genome);
     }
     het_comps
+}
+
+fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: bool) {
+    let hc = v.depth >= 38
+        && v.alt_count >= 12
+        && (0.48..=0.52).contains(&v.af)
+        && v.gq >= 99
+        && (v.ref_base, v.alt_base) != (b'A', b'T');
+    if v.class != VariantClass::GermlineHet
+        || v.phase_set_1b.is_some()
+        || (!whole_genome && v.af >= 0.35)
+        || (whole_genome && hc)
+    {
+        return;
+    }
+    let (is_atoi, is_ctou) = is_editing_base_pair(v, whole_genome, whole_genome);
+    if is_atoi {
+        v.class = VariantClass::RnaEditAtoI;
+    } else if is_ctou {
+        v.class = VariantClass::RnaEditCtoU;
+    } else if whole_genome {
+        v.gq = 0;
+    }
 }
 
 type LinkageGraph = (Vec<Vec<(usize, i32)>>, Vec<bool>, Vec<bool>);
 
 fn build_linkage_adjacency(
+    whole_genome: bool,
     m: usize,
     edges: &FxHashMap<(usize, usize), [u32; 4]>,
     variants: &mut [DiscoveredRnaVariant],
@@ -185,11 +202,13 @@ fn build_linkage_adjacency(
         let bi_hap =
             valid_pair && ((d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1));
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
-        if r2 >= 0.65 && bi_hap {
-            if variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap) {
+        let u_ok = variants[u].depth < 12 || (variants[v].alt_count >= 3 && strong_hap);
+        let v_ok = variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap);
+        if r2 >= 0.65 && bi_hap && (!whole_genome || (u_ok && v_ok)) {
+            if u_ok {
                 best_r2[u] = best_r2[u].max(r2);
             }
-            if variants[v].depth < 12 || (variants[u].alt_count >= 3 && strong_hap) {
+            if v_ok {
                 best_r2[v] = best_r2[v].max(r2);
             }
             let j_uv = (n00 + n11).cast_signed() - (n10 + n01).cast_signed();
@@ -375,7 +394,8 @@ fn classify_rna_editing(
         let hc_unphased =
             v.depth >= 25 && v.alt_count >= 12 && (0.45..=0.55).contains(&v.af) && v.gq >= 99;
         let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
-        let low_af_unphased = v.phase_set_1b.is_none() && v.af < 0.35;
+        let low_af_unphased = v.phase_set_1b.is_none()
+            && (v.af < 0.35 || (index.is_whole_genome() && has_gtf && !hc_unphased));
         let disc_hc = v.depth >= 12 && has_disc_hc[idx] && (!hc_unphased || v.af < 0.50);
         let weak_tr_ps =
             v.phase_set_1b.is_some() && !has_tv && (hc_partners < 2 || v.linkage_r2 < 0.75);
@@ -444,7 +464,7 @@ fn assign_reads_to_phase_sets(
         ps_votes.clear();
         for &(v_idx, is_alt) in obs {
             let v = &variants[v_idx];
-            if v.class != VariantClass::GermlineHet {
+            if v.class != VariantClass::GermlineHet || v.gq == 0 {
                 continue;
             }
             let key = v

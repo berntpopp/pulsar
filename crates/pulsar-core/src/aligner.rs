@@ -204,12 +204,8 @@ impl VariantSplicedIndex {
 
     /// Build a [`VariantSplicedIndex`] from reference contigs, VCF SNPs, and GTF transcripts.
     #[must_use]
-    pub fn build(
-        contigs: &[IndexContig],
-        snps: &[IndexSnp],
-        transcripts: &[IndexTranscript],
-    ) -> Self {
-        let res = Self::try_build(contigs, snps, transcripts);
+    pub fn build(contigs: &[IndexContig], snps: &[IndexSnp], txs: &[IndexTranscript]) -> Self {
+        let res = Self::try_build(contigs, snps, txs);
         assert!(res.is_ok(), "VariantSplicedIndex::build limit: {res:?}");
         res.unwrap_or_else(|_| Self {
             chroms: Vec::new(),
@@ -220,6 +216,13 @@ impl VariantSplicedIndex {
             },
             total_seeds: 0,
         })
+    }
+
+    /// Return `true` when the index represents a full mammalian genome (`> 50M` syncmer seeds).
+    #[inline]
+    #[must_use]
+    pub const fn is_whole_genome(&self) -> bool {
+        self.total_seeds > 50_000_000
     }
 
     /// Resolve a genomic `flat_coord` (`< VIRTUAL_COORD_BASE`) into `(chrom_id, pos_0b)`.
@@ -654,20 +657,14 @@ fn decode_template_chunk(
     } else {
         (&tpl.ref_lo, &tpl.ref_hi)
     };
-    let mut seq_lo = [0u64; 3];
-    let mut seq_hi = [0u64; 3];
-    let mut hq_mask = [0u64; 3];
-    let mut n_mask = [0u64; 3];
+    let (mut seq_lo, mut seq_hi, mut hq_mask, mut n_mask) =
+        ([0u64; 3], [0u64; 3], [0u64; 3], [0u64; 3]);
     for w in 0..3 {
         let valid = len.saturating_sub(w * 64).min(64);
         if valid == 0 {
             break;
         }
-        let mask = if valid == 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid) - 1
-        };
+        let mask = u64::MAX >> (64 - valid);
         seq_lo[w] = SplicedLocusTemplate::extract_u64(planes_lo, start + w * 64) & mask;
         seq_hi[w] = SplicedLocusTemplate::extract_u64(planes_hi, start + w * 64) & mask;
         hq_mask[w] = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, start + w * 64) & mask;
@@ -684,11 +681,16 @@ fn decode_template_chunk(
 }
 
 fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
+    let Some(s1) = segs.get(1) else { return false };
     let end = pos + k;
-    segs.iter().skip(1).any(|s| {
-        let seam = usize::from(s.tpl_offset);
-        end + 96 >= seam && pos <= seam + 96
-    })
+    let c = segs
+        .iter()
+        .find(|s| usize::from(s.tpl_offset) == VWIN_HALF)
+        .map_or(usize::from(s1.tpl_offset), |_| VWIN_HALF);
+    (end + 96 >= c && pos <= c + 96)
+        || segs[1..]
+            .iter()
+            .any(|s| (pos + 1..end).contains(&usize::from(s.tpl_offset)))
 }
 
 #[inline]

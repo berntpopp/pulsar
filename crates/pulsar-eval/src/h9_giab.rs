@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pulsar_core::phasing::NativePhasingReport;
+use pulsar_core::phasing::{NativePhasingReport, VariantClass};
 use pulsar_io::error::IoError;
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 use rustc_hash::FxHashMap;
@@ -533,11 +533,27 @@ pub(crate) fn write_hg002_artifacts(
         raw_dir.join("HG002_pulsar_asj.tsv"),
         format_asj_tsv(contig_names, &ph.asj_rows),
     );
+    let germ_loci: Vec<(u8, u32, u32)> = ph
+        .variants
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.class,
+                VariantClass::GermlineHet | VariantClass::GermlineHomAlt
+            )
+        })
+        .flat_map(|v| {
+            std::iter::repeat_n((v.chrom_id, v.pos_0b.saturating_sub(4), v.pos_0b + 5), 4)
+        })
+        .collect();
+    let germ_bed = build_callable_rna_bed(callable_dp4, &germ_loci).dp4_intervals;
+    let bed_ivs = if germ_bed.is_empty() {
+        callable_dp4
+    } else {
+        &germ_bed
+    };
     let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
-    let _ = std::fs::write(
-        &callable_bed,
-        format_callable_bed(callable_dp4, contig_names),
-    );
+    let _ = std::fs::write(&callable_bed, format_callable_bed(bed_ivs, contig_names));
     (query_vcf, callable_bed)
 }
 
