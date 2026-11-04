@@ -17,56 +17,6 @@ use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const MATE_RESCUE_WINDOW: u32 = 3_072;
 pub(crate) const DE_NOVO_INTRON_PENALTY: u8 = 3;
-/// Tag stored in `spans[MAX_MATE_SPANS - 1].matched_bases` when a second inline indel is present.
-pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
-
-impl MateAlignment {
-    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
-    #[inline]
-    pub const fn set_extra_indel(&mut self, r_pos: u8, delta: i8) {
-        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
-            self.spans[MAX_MATE_SPANS - 1] =
-                AlignedSpan::new(r_pos as u32, delta.cast_unsigned() as u32, EXTRA_INDEL_TAG);
-        }
-    }
-
-    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
-    #[inline]
-    #[must_use]
-    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
-        if self.indel_delta == 0 {
-            return ([(0, 0); 2], 0);
-        }
-        let first = (self.indel_r_pos, self.indel_delta);
-        let tail = self.spans[MAX_MATE_SPANS - 1];
-        if (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "packed u8 r_pos and i8 delta in spare AlignedSpan"
-            )]
-            let second = (tail.start as u8, (tail.end as u8).cast_signed());
-            if second.1 != 0 {
-                if first.0 <= second.0 {
-                    return ([first, second], 2);
-                }
-                return ([second, first], 2);
-            }
-        }
-        ([first, (0, 0)], 1)
-    }
-
-    /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).
-    #[inline]
-    #[must_use]
-    pub const fn sub_edits(&self) -> u8 {
-        let (arr, _) = self.indels();
-        let indel_bp = arr[0]
-            .1
-            .unsigned_abs()
-            .saturating_add(arr[1].1.unsigned_abs());
-        self.core_edits.saturating_sub(indel_bp)
-    }
-}
 
 pub(crate) struct BitPattern {
     pub(crate) lo: [u64; 12],
@@ -177,16 +127,14 @@ pub(crate) fn try_bridged_indel_softclip(
     if score <= ctx.cfg.max_edits_for_len(ctx.read.len) && ed_sum * 8 <= aligned_len {
         let alts = count_range_ones(aw_l, l1, split) + count_range_ones(aw_r, split + ins, r2);
         let alt_cnt = u8::try_from(alts).unwrap_or(0);
-        let Ok(start_u32) = u32::try_from(g_start) else {
-            return;
-        };
-        let Ok(stop_u32) = u32::try_from(g_stop) else {
-            return;
-        };
-        let (Ok(l_u8), Ok(r_u8)) = (u8::try_from(l1), u8::try_from(r2)) else {
-            return;
-        };
-        let (Ok(b_u8), Ok(del_i8)) = (u8::try_from(split), i8::try_from(delta)) else {
+        let (Ok(start_u32), Ok(stop_u32), Ok(l_u8), Ok(r_u8), Ok(b_u8), Ok(del_i8)) = (
+            u32::try_from(g_start),
+            u32::try_from(g_stop),
+            u8::try_from(l1),
+            u8::try_from(r2),
+            u8::try_from(split),
+            i8::try_from(delta),
+        ) else {
             return;
         };
         let span = AlignedSpan::new(start_u32, stop_u32, u16::try_from(aligned_len).unwrap_or(0));
@@ -275,6 +223,31 @@ fn rescue_mate_in_window(
     best
 }
 
+fn subtract_m1_spans(
+    m1_spans: &[AlignedSpan],
+    m2_spans: &[AlignedSpan],
+    ase_spans: &mut [AlignedSpan; MAX_MATE_SPANS * 2],
+) -> usize {
+    let mut w = m1_spans.len();
+    let mut push_iv = |lo: u32, hi: u32| {
+        if lo < hi && w < ase_spans.len() {
+            let len = u16::try_from(hi - lo).unwrap_or(u16::MAX);
+            (ase_spans[w], w) = (AlignedSpan::new(lo, hi, len), w + 1);
+        }
+    };
+    for &sp in m2_spans {
+        let mut cur = sp.start;
+        for &s1 in m1_spans {
+            if s1.end > cur && s1.start < sp.end {
+                push_iv(cur, s1.start);
+                cur = cur.max(s1.end);
+            }
+        }
+        push_iv(cur, sp.end);
+    }
+    w
+}
+
 pub(crate) fn dedup_mate_ase_spans(
     index: &VariantSplicedIndex,
     chrom_id: u8,
@@ -290,16 +263,11 @@ pub(crate) fn dedup_mate_ase_spans(
         return (s_cnt, 0);
     }
     let m1_len = m1.spans_slice().len();
-    let mut w = m1_len;
-    for &sp in m2.spans_slice() {
-        for (lo, hi) in [(sp.start, sp.end.min(m1_s)), (sp.start.max(m1_e), sp.end)] {
-            if lo < hi && w < ase_spans.len() {
-                let len = u16::try_from(hi - lo).unwrap_or(u16::MAX);
-                (ase_spans[w], w) = (AlignedSpan::new(lo, hi, len), w + 1);
-            }
-        }
-    }
-    let (a1, a2) = (u16::from(m1.alt_matches), u16::from(m2.alt_matches));
+    let w = subtract_m1_spans(m1.spans_slice(), m2.spans_slice(), ase_spans);
+    let (a1, a2) = (
+        u16::from(m1.alt_matches & 0x7F),
+        u16::from(m2.alt_matches & 0x7F),
+    );
     let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
         return (w, 0);
     };
@@ -310,13 +278,16 @@ pub(crate) fn dedup_mate_ase_spans(
         let mut n = 0u16;
         for s in list {
             for p in (s.start as usize)..(s.end as usize).min(chr.alt_seq.len()) {
-                n += u16::from(chr.ref_seq[p] != chr.alt_seq[p]);
+                n += u16::from((chr.ref_seq[p] | 0x20) != (chr.alt_seq[p] | 0x20));
             }
         }
         n
     };
-    let (s1, s2) = (snps_in(m1.spans_slice()), snps_in(m2.spans_slice()));
-    let s2_rem = snps_in(&ase_spans[m1_len..w]);
+    let (s1, s2, s2_rem) = (
+        snps_in(m1.spans_slice()),
+        snps_in(m2.spans_slice()),
+        snps_in(&ase_spans[m1_len..w]),
+    );
     let ov = s2.saturating_sub(s2_rem);
     let min_ov_alt = a2
         .saturating_sub(s2_rem)
@@ -623,21 +594,28 @@ pub(crate) fn project_template_segments(
         );
         let (ov_s, ov_e) = (q_s.max(s_s), q_e.min(s_e));
         if ov_e > ov_s && s_cnt < MAX_MATE_SPANS {
-            let g_s = seg.genomic_start + (ov_s - s_s);
-            let len_u16 = u16::try_from(ov_e - ov_s).unwrap_or(0);
+            let (g_s, len_u16) = (
+                seg.genomic_start + (ov_s - s_s),
+                u16::try_from(ov_e - ov_s).unwrap_or(0),
+            );
             if s_cnt > 0 && g_s > spans[s_cnt - 1].end && j_cnt < MAX_MATE_JUNCS {
                 let prev = spans[s_cnt - 1];
                 junctions[j_cnt] =
                     CandidateJunction::new(prev.end, g_s, prev.matched_bases, len_u16, strand);
                 j_cnt += 1;
             }
-            spans[s_cnt] = AlignedSpan::new(g_s, g_s + u32::from(len_u16), len_u16);
-            s_cnt += 1;
+            (spans[s_cnt], s_cnt) = (
+                AlignedSpan::new(g_s, g_s + u32::from(len_u16), len_u16),
+                s_cnt + 1,
+            );
         }
     }
-    let sc = u8::try_from(s_cnt).unwrap_or(0);
-    let jc = u8::try_from(j_cnt).unwrap_or(0);
-    (spans, sc, junctions, jc)
+    (
+        spans,
+        u8::try_from(s_cnt).unwrap_or(0),
+        junctions,
+        u8::try_from(j_cnt).unwrap_or(0),
+    )
 }
 
 #[inline]
@@ -692,4 +670,17 @@ pub(crate) fn is_strict_canonical_gt_ag(
         (a - 2, b'A')
     };
     matches_chr_at(chr, pos, ch)
+}
+
+pub(crate) fn tag_ref_h2(index: &VariantSplicedIndex, best: &mut Option<MateAlignment>) {
+    if let Some(m) = best
+        && m.alt_matches.trailing_zeros() >= 7
+        && let Some(chr) = index.chroms.get(usize::from(m.chrom_id))
+        && m.active_spans().iter().any(|sp| {
+            let i = chr.het_snps.partition_point(|&p| p < sp.start);
+            chr.het_snps.get(i).is_some_and(|&p| p < sp.end)
+        })
+    {
+        m.alt_matches |= 0x80;
+    }
 }

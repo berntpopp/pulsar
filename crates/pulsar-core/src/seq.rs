@@ -9,8 +9,6 @@ pub use crate::aligner::IndexLimitError;
 
 /// Maximum supported short-read mate length in `PackedRead2Bit` (`3 * 64 = 192` bp).
 pub const MAX_PACKED_READ_LEN: usize = 192;
-/// Alias for [`MAX_PACKED_READ_LEN`].
-pub const MAX_READ_LEN: usize = MAX_PACKED_READ_LEN;
 
 /// Syncmer length (`k = 21` bp; odd `k` prevents RY reverse-complement palindromes).
 pub const SYNCMER_K: usize = 21;

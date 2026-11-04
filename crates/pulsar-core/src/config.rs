@@ -229,7 +229,7 @@ impl PulsarConfig {
         for (line_idx, raw_line) in toml_text.lines().enumerate() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.starts_with('[') && line.ends_with(']') {
-                section = &line[1..line.len() - 1];
+                section = line[1..line.len() - 1].trim();
             } else if section.is_empty()
                 && let Some((k, v)) = line.split_once('=')
                 && k.trim() == "preset"
@@ -247,7 +247,7 @@ impl PulsarConfig {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') {
-                section = &line[1..line.len() - 1];
+                section = line[1..line.len() - 1].trim();
                 if !matches!(section, "align" | "splice_tensor" | "phasing" | "outlier") {
                     return Err(format!(
                         "line {}: unknown TOML section [{section}]",
@@ -502,5 +502,11 @@ mod tests {
                 "expected {bad} to be rejected by parse_f64"
             );
         }
+        assert!(
+            parsed
+                .apply_toml_str("[ align ]\nmax_intron_len = 123456\n")
+                .is_ok()
+        );
+        assert_eq!(parsed.align.max_intron_len, 123_456);
     }
 }

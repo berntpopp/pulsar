@@ -86,6 +86,17 @@ impl SplicedLocusTemplate {
         }
     }
 
+    /// Return template length clamped to [`MAX_TEMPLATE_LEN`] (`<= 320` bp).
+    #[inline]
+    #[must_use]
+    pub const fn valid_len(&self) -> usize {
+        if (self.len as usize) < MAX_TEMPLATE_LEN {
+            self.len as usize
+        } else {
+            MAX_TEMPLATE_LEN
+        }
+    }
+
     /// Construct a `SplicedLocusTemplate` in `O(1)` word shifts directly from `RefAltCacheBlock`s.
     #[must_use]
     pub fn from_cache_blocks(blocks: &[RefAltCacheBlock], bp_start: usize, len: usize) -> Self {
@@ -181,66 +192,55 @@ pub struct CrypticSpliceMasks {
 /// Discover canonical `GT` donors and `AG` acceptors across both Reference and VCF-ALT bitplanes in `O(1)`.
 #[must_use]
 pub const fn discover_vcf_cryptic_splice_masks(block: &RefAltCacheBlock) -> CrypticSpliceMasks {
-    let mut ref_donor_gt = [0u64; 2];
-    let mut novel_vcf_donor_gt = [0u64; 2];
-    let mut ref_acceptor_ag = [0u64; 2];
-    let mut novel_vcf_acceptor_ag = [0u64; 2];
-
+    let (mut r_d, mut n_d, mut r_a, mut n_a) = ([0u64; 2], [0u64; 2], [0u64; 2], [0u64; 2]);
     let mut w = 0usize;
     while w < 2 {
-        let rl = block.ref_lo[w];
-        let rh = block.ref_hi[w];
-        let al = block.alt_lo[w];
-        let ah = block.alt_hi[w];
-
-        // Encoding: A=(0,0), C=(1,0), G=(0,1), T=(1,1)
-        let is_g_ref = !rl & rh;
-        let is_t_ref = rl & rh;
-        let is_a_ref = !rl & !rh;
-
-        let is_g_any = is_g_ref | (!al & ah);
-        let is_t_any = is_t_ref | (al & ah);
-        let is_a_any = is_a_ref | (!al & !ah);
-
-        // Cross 64-bp word boundary cleanly for bit 63 -> bit 0 of word 1:
-        let next_t_ref = if w == 0 {
-            (block.ref_lo[1] & block.ref_hi[1]) << 63
-        } else {
-            0
-        };
+        let (rl, rh, al, ah) = (
+            block.ref_lo[w],
+            block.ref_hi[w],
+            block.alt_lo[w],
+            block.alt_hi[w],
+        );
+        let (is_g_ref, is_t_ref, is_a_ref) = (!rl & rh, rl & rh, !rl & !rh);
+        let (is_g_any, is_t_any, is_a_any) = (
+            is_g_ref | (!al & ah),
+            is_t_ref | (al & ah),
+            is_a_ref | (!al & !ah),
+        );
+        let (rl1, rh1, al1, ah1) = (
+            block.ref_lo[1],
+            block.ref_hi[1],
+            block.alt_lo[1],
+            block.alt_hi[1],
+        );
+        let next_t_ref = if w == 0 { (rl1 & rh1) << 63 } else { 0 };
         let next_t_any = if w == 0 {
-            ((block.ref_lo[1] & block.ref_hi[1]) | (block.alt_lo[1] & block.alt_hi[1])) << 63
+            ((rl1 & rh1) | (al1 & ah1)) << 63
         } else {
             0
         };
-        let next_g_ref = if w == 0 {
-            (!block.ref_lo[1] & block.ref_hi[1]) << 63
-        } else {
-            0
-        };
+        let next_g_ref = if w == 0 { (!rl1 & rh1) << 63 } else { 0 };
         let next_g_any = if w == 0 {
-            ((!block.ref_lo[1] & block.ref_hi[1]) | (!block.alt_lo[1] & block.alt_hi[1])) << 63
+            ((!rl1 & rh1) | (!al1 & ah1)) << 63
         } else {
             0
         };
-
-        let d_ref = is_g_ref & ((is_t_ref >> 1) | next_t_ref);
-        let d_any = is_g_any & ((is_t_any >> 1) | next_t_any);
-        let a_ref = is_a_ref & ((is_g_ref >> 1) | next_g_ref);
-        let a_any = is_a_any & ((is_g_any >> 1) | next_g_any);
-
-        ref_donor_gt[w] = d_ref;
-        novel_vcf_donor_gt[w] = d_any & !d_ref;
-        ref_acceptor_ag[w] = a_ref;
-        novel_vcf_acceptor_ag[w] = a_any & !a_ref;
+        let (d_ref, d_any) = (
+            is_g_ref & ((is_t_ref >> 1) | next_t_ref),
+            is_g_any & ((is_t_any >> 1) | next_t_any),
+        );
+        let (a_ref, a_any) = (
+            is_a_ref & ((is_g_ref >> 1) | next_g_ref),
+            is_a_any & ((is_g_any >> 1) | next_g_any),
+        );
+        (r_d[w], n_d[w], r_a[w], n_a[w]) = (d_ref, d_any & !d_ref, a_ref, a_any & !a_ref);
         w += 1;
     }
-
     CrypticSpliceMasks {
-        ref_donor_gt,
-        novel_vcf_donor_gt,
-        ref_acceptor_ag,
-        novel_vcf_acceptor_ag,
+        ref_donor_gt: r_d,
+        novel_vcf_donor_gt: n_d,
+        ref_acceptor_ag: r_a,
+        novel_vcf_acceptor_ag: n_a,
     }
 }
 
@@ -307,7 +307,7 @@ pub fn verify_read_banded_edit_oracle(
     let delta = usize::from(query.stagger_offset);
     let b = usize::from(band);
     let t_start = delta.saturating_sub(b);
-    let t_end = (delta + m + b).min(usize::from(tpl.len));
+    let t_end = (delta + m + b).min(tpl.valid_len());
     if t_start >= t_end {
         #[expect(clippy::cast_possible_truncation, reason = "m <= 192 fits in u8")]
         return m as u8;
@@ -383,6 +383,7 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
     tiles
 }
 
+// shortcut: compute_coord_shift/scale_flat_coord/unscale_flat_coord are not wired into VariantSplicedIndex build/lookup until candidate diagonal verification supports quantization offsets
 /// Compute the minimal coordinate shift `0..=4` so a multi-Gbp reference (`<= 53.68 Gbp`) fits
 /// within 32-bit [`VIRTUAL_COORD_BASE`] inside a 64-byte `PulsarHashBucket` (`#39`).
 ///
@@ -490,10 +491,12 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
         .zip(&hi.spans[..hi_n])
         .map(|(l, h)| l.end.min(h.end).saturating_sub(l.start.max(h.start)))
         .sum();
+    let lo_inds = lo.indels();
+    let hi_inds = hi.indels();
     lo.spans[lo_idx] = merge_span_pair(lo.spans[lo_idx], hi_first);
     #[expect(clippy::cast_possible_truncation, reason = "lo_idx < MAX_MATE_SPANS")]
     {
-        (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, lo.junc_cnt.min(lo_idx as u8));
+        (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, (lo.junc_cnt & 0x07).min(lo_idx as u8));
     }
     for &sp in &hi.spans[1..hi_n] {
         let idx = usize::from(lo.span_cnt);
@@ -501,7 +504,7 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
             (lo.spans[idx], lo.span_cnt) = (sp, lo.span_cnt + 1);
         }
     }
-    for &jn in &hi.junctions[..usize::from(hi.junc_cnt)] {
+    for &jn in hi.junctions_slice() {
         let j_cnt = usize::from(lo.junc_cnt);
         if j_cnt < MAX_MATE_JUNCS
             && !lo.junctions[..j_cnt]
@@ -516,16 +519,151 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
         &lo.spans[..s_cnt],
         &mut lo.junctions[..j_cnt],
     );
-    if lo.indel_delta == 0 && hi.indel_delta != 0 {
-        (lo.indel_r_pos, lo.indel_delta) = (hi.indel_r_pos, hi.indel_delta);
+    merge_tiled_indels_and_metrics(&mut lo, &hi, lo_inds, hi_inds, ov_bp);
+    Some(lo)
+}
+
+/// Tag stored in `spans[MAX_MATE_SPANS - 1].matched_bases` when a second inline indel is present.
+pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
+
+impl MateAlignment {
+    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
+    #[inline]
+    pub const fn set_extra_indel(&mut self, r_pos: u8, delta: i8) {
+        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
+            self.spans[MAX_MATE_SPANS - 1] = crate::splicing::AlignedSpan::new(
+                r_pos as u32,
+                delta.cast_unsigned() as u32,
+                EXTRA_INDEL_TAG,
+            );
+        }
     }
-    let hi_tot: u32 = hi.spans[..hi_n].iter().map(|s| s.end - s.start).sum();
+
+    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
+        if self.indel_delta == 0 {
+            return ([(0, 0); 2], 0);
+        }
+        let first = (self.indel_r_pos, self.indel_delta);
+        let tail = self.spans[MAX_MATE_SPANS - 1];
+        if (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "packed u8 r_pos and i8 delta"
+            )]
+            let second = (tail.start as u8, (tail.end as u8).cast_signed());
+            if second.1 != 0 {
+                return if first.0 <= second.0 {
+                    ([first, second], 2)
+                } else {
+                    ([second, first], 2)
+                };
+            }
+        }
+        ([first, (0, 0)], 1)
+    }
+
+    /// Clear inline indel slots (both primary and spare `spans` slot).
+    #[inline]
+    pub const fn clear_indels(&mut self) {
+        (self.indel_r_pos, self.indel_delta) = (0, 0);
+        if (self.span_cnt as usize) < MAX_MATE_SPANS {
+            self.spans[MAX_MATE_SPANS - 1].matched_bases = 0;
+        }
+    }
+
+    /// Append an inline indel `(r_pos, delta)` into primary or extra indel slot.
+    #[inline]
+    pub const fn push_indel(&mut self, r_pos: u8, delta: i8) {
+        if delta == 0 {
+            return;
+        }
+        if self.indel_delta == 0 {
+            (self.indel_r_pos, self.indel_delta) = (r_pos, delta);
+        } else {
+            self.set_extra_indel(r_pos, delta);
+        }
+    }
+
+    /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped >= 0"
+    )]
+    pub const fn r_end_u16(&self) -> u16 {
+        if self.r_end < u8::MAX || self.span_cnt == 0 {
+            return self.r_end as u16;
+        }
+        let (mut bp, mut i, n) = (0i32, 0usize, self.span_cnt as usize);
+        while i < n && i < MAX_MATE_SPANS {
+            bp += self.spans[i]
+                .end
+                .saturating_sub(self.spans[i].start)
+                .cast_signed();
+            i += 1;
+        }
+        let (arr, n_ind) = self.indels();
+        let mut j = 0usize;
+        while j < n_ind {
+            bp -= arr[j].1 as i32;
+            j += 1;
+        }
+        let end = (self.r_start as i32) + bp;
+        if end > (self.r_end as i32) {
+            end as u16
+        } else {
+            self.r_end as u16
+        }
+    }
+}
+
+fn merge_tiled_indels_and_metrics(
+    lo: &mut MateAlignment,
+    hi: &MateAlignment,
+    (lo_inds, lo_ind_n): ([(u8, i8); 2], usize),
+    (hi_inds, hi_ind_n): ([(u8, i8); 2], usize),
+    ov_bp: u32,
+) {
+    lo.clear_indels();
+    let auto_off = lo
+        .r_end
+        .saturating_sub(u8::try_from(ov_bp).unwrap_or(u8::MAX));
+    for &(r_pos, delta) in &lo_inds[..lo_ind_n] {
+        lo.push_indel(r_pos, delta);
+    }
+    for &(r_pos, delta) in &hi_inds[..hi_ind_n] {
+        let adj = if r_pos < auto_off {
+            r_pos.saturating_add(auto_off)
+        } else {
+            r_pos
+        };
+        lo.push_indel(adj, delta);
+    }
+    let hi_tot: u32 = hi.spans_slice().iter().map(|s| s.end - s.start).sum();
     let add_r = u32::from(hi.r_end.saturating_sub(hi.r_start)).saturating_sub(ov_bp);
     lo.r_end = u8::try_from(u32::from(lo.r_end).saturating_add(add_r).min(255)).unwrap_or(u8::MAX);
     lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
     lo.core_edits = dedup_overlap_u8(lo.core_edits, hi.core_edits, ov_bp, hi_tot);
-    lo.alt_matches = dedup_overlap_u8(lo.alt_matches, hi.alt_matches, ov_bp, hi_tot);
-    Some(lo)
+    lo.alt_matches = dedup_overlap_u8(lo.alt_matches & 0x7F, hi.alt_matches & 0x7F, ov_bp, hi_tot)
+        | ((lo.alt_matches | hi.alt_matches) & 0x80);
+}
+
+fn shift_mate_indels(m: &mut MateAlignment, r_off: usize) {
+    if r_off == 0 || m.indel_delta == 0 {
+        return;
+    }
+    let (inds, n) = m.indels();
+    m.clear_indels();
+    for &(r_pos, delta) in &inds[..n] {
+        if let Ok(shifted) = u8::try_from(usize::from(r_pos) + r_off) {
+            m.push_indel(shifted, delta);
+        }
+    }
 }
 
 /// Align an arbitrary-length short/medium read (`<= 512 bp`, `PE250`, `PE300`, `Ultima 400 bp`)
@@ -540,8 +678,15 @@ pub fn align_tiled_short_read(
     let empty = PackedRead2Bit::from_ascii(&[], &[]);
     let mut stitched: Option<MateAlignment> = None;
     let mut best_single: Option<MateAlignment> = None;
-    for (_, tile) in split_into_packed_tiles(seq, qual) {
-        if let Some(m) = align_pair_mates(index, &tile, &empty, cfg).0 {
+    for (tile_start, tile) in split_into_packed_tiles(seq, qual) {
+        if let Some(mut m) = align_pair_mates(index, &tile, &empty, cfg).0 {
+            let tile_end = tile_start + usize::from(tile.len);
+            let r_off = if m.is_rc {
+                seq.len().saturating_sub(tile_end)
+            } else {
+                tile_start
+            };
+            shift_mate_indels(&mut m, r_off);
             update_best_mate(&mut best_single, m);
             stitched = match stitched {
                 None => Some(m),
@@ -550,106 +695,4 @@ pub fn align_tiled_short_read(
         }
     }
     stitched.or(best_single)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner::{IndexContig, IndexTranscript};
-    use crate::seq::mix64;
-    use crate::splicing::SpliceStrand;
-
-    #[test]
-    fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
-        let seq: Vec<u8> = (0..1_200u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0x9E37_79B9) & 3) as usize])
-            .collect();
-        let ctg = [IndexContig {
-            name: "c1".into(),
-            seq: seq.clone(),
-        }];
-        let txs = [IndexTranscript {
-            chrom_id: 0,
-            strand: SpliceStrand::Forward,
-            exons: vec![(100, 350), (600, 950)],
-        }];
-        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
-        let spliced_300 = [&seq[200..350], &seq[600..750]].concat();
-        assert_eq!(spliced_300.len(), 300);
-        let aln = align_tiled_short_read(&idx, &spliced_300, &[b'I'; 300], &AlignConfig::default())
-            .unwrap_or_else(|| unreachable!());
-        assert_eq!((aln.span_cnt, aln.junc_cnt, aln.edit_distance), (2, 1, 0));
-        assert_eq!((aln.spans[0].start, aln.spans[0].end), (200, 350));
-        assert_eq!((aln.spans[1].start, aln.spans[1].end), (600, 750));
-    }
-
-    #[test]
-    fn polyploid_17gbp_wheat_and_32gbp_axolotl_scale_into_32bit_flat_coord() {
-        assert_eq!(compute_coord_shift(&[("chr1", 3_088_000_000)]), Ok(0));
-        let wheat = [("chr1A", 8_500_000_000usize), ("chr1B", 8_500_000_000usize)];
-        let shift_wheat = compute_coord_shift(&wheat).unwrap_or(99);
-        assert_eq!(shift_wheat, 3);
-        let raw_pos = 16_800_000_000u64;
-        let packed = scale_flat_coord(raw_pos, shift_wheat);
-        assert!(packed < VIRTUAL_COORD_BASE);
-        assert_eq!(unscale_flat_coord(packed, shift_wheat), raw_pos & !7u64);
-    }
-
-    #[test]
-    fn short_indel_grid_spliced_and_multi_indel_reads_align_exact_coords_and_splits() {
-        let seq: Vec<u8> = (0..1_600u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0x517C_C1B7) & 3) as usize])
-            .collect();
-        let ctg = [IndexContig {
-            name: "c1".into(),
-            seq: seq.clone(),
-        }];
-        let txs = [IndexTranscript {
-            chrom_id: 0,
-            strand: SpliceStrand::Forward,
-            exons: vec![(100, 350), (600, 950)],
-        }];
-        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
-        let (cfg, empty) = (AlignConfig::default(), PackedRead2Bit::from_ascii(&[], &[]));
-        let align1 = |raw: &[u8]| {
-            let p = PackedRead2Bit::from_ascii(raw, &[b'I'; 150]);
-            align_pair_mates(&idx, &p, &empty, &cfg)
-                .0
-                .unwrap_or_else(|| unreachable!())
-        };
-
-        let sp_del = [&seq[286..311], &seq[315..350], &seq[600..690]].concat();
-        let m_sp = align1(&sp_del);
-        assert_eq!((m_sp.span_cnt, m_sp.junc_cnt, m_sp.soft_clipped), (2, 1, 0));
-        assert_eq!(
-            (
-                m_sp.start_pos(),
-                m_sp.end_pos(),
-                m_sp.indel_r_pos,
-                m_sp.indel_delta
-            ),
-            (286, 690, 25, 4)
-        );
-
-        let a639 = [seq[639]; 3];
-        let sp_ins = [&seq[290..350], &seq[600..640], &a639, &seq[640..687]].concat();
-        let m_ins = align1(&sp_ins);
-        assert_eq!(
-            (
-                m_ins.start_pos(),
-                m_ins.end_pos(),
-                m_ins.indel_r_pos,
-                m_ins.indel_delta
-            ),
-            (290, 687, 100, -3)
-        );
-
-        let a1044 = [seq[1044]; 3];
-        let two = [&seq[1000..1045], &a1044, &seq[1045..1102], &seq[1107..1152]].concat();
-        let m_two = align1(&two);
-        assert_eq!(
-            (m_two.start_pos(), m_two.end_pos(), m_two.indels()),
-            (1000, 1152, ([(45, -3), (105, 5)], 2))
-        );
-    }
 }

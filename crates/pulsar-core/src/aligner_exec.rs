@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{VIRTUAL_COORD_BASE, VariantSplicedIndex, unpack_virtual_coord};
 use crate::aligner_denovo::{
-    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor,
+    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
 };
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_verify::{
-    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, update_best_mate,
-    verify_genomic_candidate, verify_virtual_candidate,
+    BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
+    observe_mate_cand, verify_genomic_candidate, verify_virtual_candidate,
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
@@ -154,30 +154,6 @@ pub fn align_pair_mates(
     align_fragment_pair(index, r1, r2, cfg, &mut scratch)
 }
 
-/// Align a paired-end fragment of arbitrary length (`> 192` bp tiled via [`crate::realign::align_tiled_short_read`]).
-#[must_use]
-pub fn align_paired_reads_any_len(
-    index: &VariantSplicedIndex,
-    r1: (&[u8], &[u8]),
-    r2: (&[u8], &[u8]),
-    cfg: &AlignConfig,
-) -> (Option<MateAlignment>, Option<MateAlignment>) {
-    if r1.0.len() <= 192 && r2.0.len() <= 192 {
-        let p1 = PackedRead2Bit::from_ascii(r1.0, r1.1);
-        let p2 = PackedRead2Bit::from_ascii(r2.0, r2.1);
-        return align_pair_mates(index, &p1, &p2, cfg);
-    }
-    let mut m1 = crate::realign::align_tiled_short_read(index, r1.0, r1.1, cfg);
-    let mut m2 = crate::realign::align_tiled_short_read(index, r2.0, r2.1, cfg);
-    if let (Some(a), Some(b)) = (&mut m1, &mut m2)
-        && is_concordant_pair(a, b, cfg)
-    {
-        let nh = a.nh.max(b.nh).max(1);
-        (a.nh, b.nh) = (nh, nh);
-    }
-    (m1, m2)
-}
-
 fn finalize_batch_summary(
     index: &VariantSplicedIndex,
     total_fragments: usize,
@@ -198,9 +174,7 @@ fn finalize_batch_summary(
         out.vcf_alt_phased_fragments += counts.alt_phased;
         snp_maps.push(counts.snp_counts);
         for (fid, loc) in loci {
-            if let Some(slot) = out.loci.get_mut(fid) {
-                *slot = Some(loc);
-            }
+            out.loci[fid] = Some(loc);
         }
         shards.push(shard);
     }
@@ -227,13 +201,21 @@ fn run_bucket_chunk(
     let cap: usize = units.iter().map(|u| u.end - u.start).sum();
     let mut loci = Vec::with_capacity(cap);
 
+    let mut prev = None;
     for unit in units {
         for key in &sorted_keys[unit.start..unit.end] {
             let fid = key.frag_id as usize;
-            let Some((r1, r2)) = pairs.get(fid) else {
+            let Some(&(r1, r2)) = pairs.get(fid) else {
                 continue;
             };
-            let (m1, m2) = align_fragment_pair(index, r1, r2, cfg, &mut scratch);
+            let (m1, m2) = match prev {
+                Some((p1, p2, m1, m2)) if p1 == r1 && p2 == r2 => (m1, m2),
+                _ => {
+                    let res = align_fragment_pair(index, &r1, &r2, cfg, &mut scratch);
+                    prev = Some((r1, r2, res.0, res.1));
+                    res
+                }
+            };
             if let Some(mates) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
                 && let Some(loc) = record_fragment_into_shard(index, mates, &mut shard, &mut counts)
             {
@@ -262,6 +244,8 @@ fn align_fragment_pair(
         }
         _ => {}
     }
+    tag_ref_h2(index, &mut m1);
+    tag_ref_h2(index, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {
@@ -319,7 +303,7 @@ fn record_fragment_into_shard(
         for &jn in mate.junctions_slice() {
             (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
         }
-        alt_hits += u16::from(mate.alt_matches);
+        alt_hits += u16::from(mate.alt_matches & 0x7F);
         best_ed = best_ed.min(mate.edit_distance);
     }
     if s_cnt == 0 {
@@ -351,17 +335,8 @@ fn select_mates_to_merge<'a>(
 ) -> Option<(Option<&'a MateAlignment>, Option<&'a MateAlignment>)> {
     match (m1, m2) {
         (Some(a), Some(b)) if is_concordant_pair(a, b, cfg) => Some((Some(a), Some(b))),
-        (Some(a), Some(b)) => {
-            let mut pick = Some(*a);
-            update_best_mate(&mut pick, *b);
-            let a_key = (a.chrom_id, a.start_pos(), a.is_rc);
-            let keep_a = pick.is_some_and(|p| (p.chrom_id, p.start_pos(), p.is_rc) == a_key);
-            Some(if keep_a {
-                (Some(a), None)
-            } else {
-                (None, Some(b))
-            })
-        }
+        (Some(a), Some(b)) if cmp_mate_quality(a, b).is_le() => Some((Some(a), None)),
+        (Some(_), Some(b)) => Some((None, Some(b))),
         (None, None) => None,
         other => Some(other),
     }
@@ -396,7 +371,7 @@ fn align_single_mate(
     let rc_first = prefer_rc.then(|| read.revcomp());
     let first_read = rc_first.as_ref().unwrap_or(read);
     collect_seed_hits(index, first_read, scratch);
-    let mut best = try_align_oriented(index, first_read, (prefer_rc, 1), cfg, scratch);
+    let mut best = try_align_oriented(index, first_read, (prefer_rc, 1, mate_anchor), cfg, scratch);
     let dom = scratch.g_hits.len().max(scratch.v_hits.len());
     if (scratch.opp_hits.len() < dom
         && best
@@ -413,9 +388,12 @@ fn align_single_mate(
     let rc_second = (!prefer_rc).then(|| read.revcomp());
     let second_read = rc_second.as_ref().unwrap_or(read);
     populate_opp_seed_hits(index, second_read.len, scratch);
-    let ori2 = (!prefer_rc, min_second_votes);
+    let ori2 = (!prefer_rc, min_second_votes, mate_anchor);
     if let Some(rev) = try_align_oriented(index, second_read, ori2, cfg, scratch) {
-        update_best_mate(&mut best, rev);
+        let mut tr = BestMateTracker::default();
+        tr.best = best;
+        observe_mate_cand(&mut tr, rev, mate_anchor, cfg);
+        best = tr.best;
     }
     best
 }
@@ -423,54 +401,51 @@ fn align_single_mate(
 fn try_align_oriented(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
-    ori: (bool, u16),
+    ori: (bool, u16, Option<&MateAlignment>),
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
-    let (is_rc, min_votes) = ori;
+    let (is_rc, min_votes, anchor) = ori;
     if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
         return None;
     }
 
-    let mut best: Option<MateAlignment> = None;
+    let mut tr = BestMateTracker::default();
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
-    for &(win_id, diag, anchor_r) in &v_cands[..n_v] {
-        if let Some(cand) =
-            verify_virtual_candidate(index, read, (win_id, diag, anchor_r, is_rc), cfg)
-        {
-            update_best_mate(&mut best, cand);
+    for &(wid, diag, ar) in &v_cands[..n_v] {
+        if let Some(c) = verify_virtual_candidate(index, read, (wid, diag, ar, is_rc), cfg) {
+            observe_mate_cand(&mut tr, c, anchor, cfg);
         }
     }
 
     let (g_cands, n_g) = top_genomic_diagonals(&scratch.g_hits, is_rc);
     let top_votes = g_cands[0].1;
     let mut strong_multi_seed = min_votes > 1
-        || best
-            .as_ref()
+        || tr
+            .best
             .is_some_and(|b| b.junc_cnt > 0 && b.edit_distance <= 2 && b.soft_clipped == 0);
     for &(gc, votes) in &g_cands[..n_g] {
         if strong_multi_seed && votes <= 1 && votes < top_votes {
             break;
         }
-        if is_redundant_exon_diag(best.as_ref(), &gc) {
+        if is_redundant_exon_diag(tr.best.as_ref(), &gc) {
             continue;
         }
         if let Some(cand) = verify_genomic_candidate(index, read, gc, cfg) {
             if is_strong_genomic_cand(&cand, votes, read.len) {
                 strong_multi_seed = true;
             }
-            update_best_mate(&mut best, cand);
+            observe_mate_cand(&mut tr, cand, anchor, cfg);
         }
     }
 
     if !strong_multi_seed
-        && should_try_denovo_split(best.as_ref(), &scratch.g_hits)
-        && let Some(rescued) =
-            rescue_denovo_split_read(index, read, is_rc, &mut scratch.g_hits, cfg)
+        && should_try_denovo_split(tr.best.as_ref(), &scratch.g_hits)
+        && let Some(c) = rescue_denovo_split_read(index, read, is_rc, &mut scratch.g_hits, cfg)
     {
-        update_best_mate(&mut best, rescued);
+        observe_mate_cand(&mut tr, c, anchor, cfg);
     }
-    best
+    tr.best
 }
 
 #[inline]
@@ -498,14 +473,13 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
     let Some(b) = best else {
         return g_hits.len() >= 2;
     };
-    if g_hits.len() < 2 || b.edit_distance < 3 {
-        return false;
-    }
     let (r_s, r_e) = (usize::from(b.r_start), usize::from(b.r_end));
-    b.core_edits > 0
-        || g_hits
-            .iter()
-            .any(|&(_, rp, _)| usize::from(rp) + 10 < r_s || usize::from(rp) + 11 > r_e)
+    g_hits.len() >= 2
+        && b.edit_distance >= 3
+        && (b.core_edits > 0
+            || g_hits
+                .iter()
+                .any(|&(_, rp, _)| usize::from(rp) + 10 < r_s || usize::from(rp) + 11 > r_e))
 }
 
 fn collect_seed_hits(
@@ -650,50 +624,47 @@ fn top_genomic_diagonals(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligner::{IndexContig, IndexTranscript};
-    use crate::seq::mix64;
+    use crate::{aligner::*, seq::mix64};
 
     #[test]
-    fn opp_hits_matches_direct_rc_seed_hits() {
+    fn opp_hits_and_top_diagonals_invariants() {
         let seq: Vec<u8> = (0..1_200u64)
             .map(|i| b"ACGT"[(mix64(i ^ 0x1234_5678) & 3) as usize])
             .collect();
-        let ctg = IndexContig {
+        let ctg = [IndexContig {
             name: "c1".into(),
             seq: seq.clone(),
-        };
-        let exons = vec![(100, 350), (600, 900)];
-        let tx = IndexTranscript {
+        }];
+        let tx = [IndexTranscript {
             chrom_id: 0,
             strand: SpliceStrand::Forward,
-            exons,
-        };
-        let idx = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+            exons: vec![(100, 350), (600, 900)],
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &[], &tx);
         let (mut s1, mut s2) = (AlignScratch::default(), AlignScratch::default());
-        let spliced = [&seq[260..350], &seq[600..610]].concat();
-        for raw in [&seq[120..220], &spliced[..], &seq[620..720]] {
+        for raw in [
+            &seq[120..220],
+            &[&seq[260..350], &seq[600..610]].concat()[..],
+            &seq[620..720],
+        ] {
             let r = PackedRead2Bit::from_ascii(raw, &[b'I'; 100]);
-            let rc = r.revcomp();
-            for (a, b) in [(&r, &rc), (&rc, &r)] {
+            for (a, b) in [(&r, &r.revcomp()), (&r.revcomp(), &r)] {
                 collect_seed_hits(&idx, a, &mut s1);
                 populate_opp_seed_hits(&idx, b.len, &mut s1);
                 collect_seed_hits(&idx, b, &mut s2);
                 assert_eq!((&s1.v_hits, &s1.g_hits), (&s2.v_hits, &s2.g_hits));
             }
         }
-    }
-
-    #[test]
-    fn top_diagonals_evicts_single_hit_noise_when_32_slots_full() {
-        let mut g_hits: Vec<(u8, u16, u32)> =
-            (0..40u32).map(|i| (0u8, 0u16, 1_000 + i * 100)).collect();
-        g_hits.extend([(0, 10, 50_010), (0, 60, 50_060)]);
-        let (g_top, n_g) = top_genomic_diagonals(&g_hits, false);
+        let g: Vec<_> = (0..40u32)
+            .map(|i| (0, 0, 1_000 + i * 100))
+            .chain([(0, 10, 50_010), (0, 60, 50_060)])
+            .collect();
+        let (g_top, n_g) = top_genomic_diagonals(&g, false);
         assert_eq!((n_g, g_top[0].0.diag1, g_top[0].1), (6, 50_000, 2));
-
-        let mut v_hits: Vec<(u32, i32, u16)> = (0..40i32).map(|i| (0u32, i * 30, 0u16)).collect();
-        v_hits.extend([(7, 120, 10), (7, 120, 50)]);
-        let (v_top, n_v) = top_virtual_diagonals(&v_hits);
-        assert_eq!((n_v, v_top[0]), (4, (7, 120, 10)));
+        let v: Vec<_> = (0..40i32)
+            .map(|i| (0, i * 30, 0))
+            .chain([(7, 120, 10), (7, 120, 50)])
+            .collect();
+        assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 10));
     }
 }

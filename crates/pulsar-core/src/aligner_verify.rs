@@ -8,7 +8,7 @@ use crate::aligner_denovo::{
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
 use crate::index::RefAltCacheBlock;
-use crate::realign::{RealignTier, SplicedLocusTemplate};
+use crate::realign::RealignTier;
 use crate::realign_tier0::try_full_virtual_gapped;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
@@ -134,7 +134,7 @@ impl MateAlignment {
     #[inline]
     #[must_use]
     pub const fn nm(&self) -> u8 {
-        self.core_edits.saturating_add(self.alt_matches)
+        self.core_edits.saturating_add(self.alt_matches & 0x7F)
     }
 
     /// Alignment score (`AS:i`) for `SAM`/`BAM` output.
@@ -184,6 +184,13 @@ impl MateAlignment {
         &self.spans[..usize::from(self.span_cnt)]
     }
 
+    /// Alias for [`Self::spans_slice`].
+    #[inline]
+    #[must_use]
+    pub fn active_spans(&self) -> &[AlignedSpan] {
+        self.spans_slice()
+    }
+
     /// Active splice junctions (`0..junc_cnt`).
     #[inline]
     #[must_use]
@@ -220,19 +227,23 @@ const fn valid_bitmask(width: usize) -> u64 {
 }
 
 #[inline]
+pub(crate) fn cmp_mate_quality(a: &MateAlignment, b: &MateAlignment) -> core::cmp::Ordering {
+    a.edit_distance
+        .cmp(&b.edit_distance)
+        .then_with(|| a.soft_clipped.cmp(&b.soft_clipped))
+        .then_with(|| (b.junc_cnt > 0).cmp(&(a.junc_cnt > 0)))
+        .then_with(|| (b.alt_matches & 0x7F).cmp(&(a.alt_matches & 0x7F)))
+        .then_with(|| a.sub_edits().cmp(&b.sub_edits()))
+}
+
+#[inline]
 pub(crate) fn update_best_mate(best: &mut Option<MateAlignment>, mut cand: MateAlignment) {
     cand.nh = cand.nh.max(1);
     let Some(cur) = best else {
         *best = Some(cand);
         return;
     };
-    let cmp = cand
-        .edit_distance
-        .cmp(&cur.edit_distance)
-        .then_with(|| cand.soft_clipped.cmp(&cur.soft_clipped))
-        .then_with(|| (cur.junc_cnt > 0).cmp(&(cand.junc_cnt > 0)))
-        .then_with(|| cur.alt_matches.cmp(&cand.alt_matches))
-        .then_with(|| cand.sub_edits().cmp(&cur.sub_edits()));
+    let cmp = cmp_mate_quality(&cand, cur);
     if cmp.is_lt() {
         *best = Some(cand);
     } else if cmp.is_eq()
@@ -356,7 +367,7 @@ pub(crate) fn verify_virtual_candidate(
     let (win_id, diag, anchor_r, is_rc) = cand;
     let win = index.virtual_windows.get(win_id as usize)?;
     let m = usize::from(read.len);
-    let tpl_len = usize::from(win.template.len);
+    let tpl_len = win.template.valid_len();
     let (err_words, alt_words) = compute_template_diff_words(&win.template, read, diag);
     let total_errs = count_range_ones(&err_words, 0, m);
     let in_bounds = usize::try_from(diag).is_ok_and(|du| du + m <= tpl_len);
@@ -393,8 +404,9 @@ pub(crate) fn verify_virtual_candidate(
         }
     }
 
-    if diag >= -12 && diag + i32::try_from(m).unwrap_or(0) <= i32::from(win.template.len) + 12 {
-        let info = (diag, is_rc, total_errs, in_bounds && non_lq == m);
+    let tpl_len_i = i32::try_from(tpl_len).unwrap_or(0);
+    if diag >= -12 && diag + i32::try_from(m).unwrap_or(0) <= tpl_len_i + 12 {
+        let info = (diag, is_rc, total_errs, in_bounds);
         try_full_virtual_gapped(
             win,
             read,
@@ -415,7 +427,8 @@ pub(crate) fn build_virtual_mate(
 ) -> Option<MateAlignment> {
     let (d_l, d_r, l, r) = coords;
     let (tpl_start, tpl_stop) = (d_l + i32::try_from(l).ok()?, d_r + i32::try_from(r).ok()?);
-    if tpl_start < 0 || tpl_stop <= tpl_start || tpl_stop > i32::from(win.template.len) {
+    let tpl_len_i = i32::try_from(win.template.valid_len()).unwrap_or(0);
+    if tpl_start < 0 || tpl_stop <= tpl_start || tpl_stop > tpl_len_i {
         return None;
     }
     let (tpl_s, span_len) = (
@@ -558,10 +571,7 @@ pub(crate) fn compute_genomic_diff_words(
     let ref_has_n = usize::try_from(diag)
         .ok()
         .and_then(|g0| chr.ref_seq.get(g0..g0 + m))
-        .is_none_or(|s| {
-            s.iter()
-                .any(|&b| !matches!(b | 0x20, b'a' | b'c' | b'g' | b't'))
-        });
+        .is_none_or(|s| s.iter().any(|&b| !is_acgt(b)));
     for w in 0..3 {
         let base_i = w * 64;
         let valid = m.saturating_sub(base_i).min(64);
@@ -628,68 +638,56 @@ fn boundary_genomic_word(
     (ew, aw)
 }
 
-pub(crate) fn compute_template_diff_words(
-    tpl: &SplicedLocusTemplate,
-    read: &PackedRead2Bit,
-    diag: i32,
-) -> ([u64; 3], [u64; 3]) {
-    let (m, tpl_len) = (usize::from(read.len), usize::from(tpl.len));
-    let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
-    for w in 0..3 {
-        let base_i = w * 64;
-        let valid = m.saturating_sub(base_i).min(64);
-        if valid == 0 {
-            break;
-        }
-        let valid_mask = valid_bitmask(valid);
-        let t_w = diag + i32::try_from(base_i).unwrap_or(0);
-        if let Ok(tu) = usize::try_from(t_w)
-            && tu + valid <= tpl_len
-        {
-            let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, tu);
-            let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, tu);
-            let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, tu);
-            let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, tu);
-            let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, tu);
-            let valid_both = (!read.n_mask[w]) & tv & valid_mask;
-            let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
-            let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
-            err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
-            alt_words[w] = (ref_diff & !alt_diff) & valid_both;
-        } else {
-            (err_words[w], alt_words[w]) = boundary_template_word(tpl, read, w, valid, t_w);
-        }
-    }
-    (err_words, alt_words)
+pub(crate) use crate::index_simd::compute_template_diff_words;
+
+type LocusKey = (u8, bool, u32, u32);
+
+#[derive(Default)]
+pub(crate) struct BestMateTracker {
+    pub(crate) best: Option<MateAlignment>,
+    tied: [LocusKey; 4],
+    tied_len: usize,
 }
 
-fn boundary_template_word(
-    tpl: &SplicedLocusTemplate,
-    read: &PackedRead2Bit,
-    w: usize,
-    valid: usize,
-    t_w: i32,
-) -> (u64, u64) {
-    let (mut ew, mut aw) = (0u64, 0u64);
-    let tpl_len_i = i32::from(tpl.len);
-    for b in 0..valid {
-        let ti = t_w + i32::try_from(b).unwrap_or(0);
-        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
-        let Ok(tu) = usize::try_from(ti) else {
-            ew |= 1u64 << b;
-            continue;
-        };
-        if !q_valid || ti >= tpl_len_i || ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) == 0 {
-            ew |= 1u64 << b;
-            continue;
-        }
-        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
-        let r_eq = (((tpl.ref_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
-            && (((tpl.ref_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
-        let a_eq = (((tpl.alt_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
-            && (((tpl.alt_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
-        ew |= u64::from(!r_eq && !a_eq) << b;
-        aw |= u64::from(!r_eq && a_eq) << b;
+#[inline]
+fn same_locus(a: LocusKey, b: LocusKey) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2.abs_diff(b.2) <= 16 && a.3.abs_diff(b.3) <= 16
+}
+
+pub(crate) fn observe_mate_cand(
+    tr: &mut BestMateTracker,
+    mut cand: MateAlignment,
+    anchor: Option<&MateAlignment>,
+    cfg: &AlignConfig,
+) {
+    cand.nh = cand.nh.max(1);
+    let Some(cur) = &mut tr.best else {
+        (tr.best, tr.tied_len) = (Some(cand), 0);
+        return;
+    };
+    let cmp = cmp_mate_quality(&cand, cur);
+    if cmp.is_lt() {
+        (*cur, tr.tied_len) = (cand, 0);
+        return;
     }
-    (ew, aw)
+    let c_loc = (cand.chrom_id, cand.is_rc, cand.start_pos(), cand.end_pos());
+    let b_loc = (cur.chrom_id, cur.is_rc, cur.start_pos(), cur.end_pos());
+    if cmp.is_gt()
+        || same_locus(c_loc, b_loc)
+        || tr.tied[..tr.tied_len].iter().any(|&t| same_locus(c_loc, t))
+    {
+        return;
+    }
+    cur.nh = cur.nh.max(1).saturating_add(cand.nh);
+    let max_intron = cfg.max_intron_len as usize;
+    let swap = anchor.is_some_and(|a| {
+        a.is_proper_pair_with_max(&cand, max_intron) && !a.is_proper_pair_with_max(cur, max_intron)
+    });
+    if tr.tied_len < tr.tied.len() {
+        (tr.tied[tr.tied_len], tr.tied_len) = (if swap { b_loc } else { c_loc }, tr.tied_len + 1);
+    }
+    if swap {
+        cand.nh = cur.nh;
+        *cur = cand;
+    }
 }

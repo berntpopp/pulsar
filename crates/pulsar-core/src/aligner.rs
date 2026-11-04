@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::aligner_exec::{
     AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus, MAX_SEED_OCCURRENCES,
-    VariantClassification, align_pair_mates, align_paired_batch, align_paired_reads_any_len,
+    VariantClassification, align_pair_mates, align_paired_batch,
 };
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
@@ -22,7 +22,7 @@ pub use crate::realign::{
     compute_coord_shift, merge_tiled_mate_alignments, scale_flat_coord, split_into_packed_tiles,
     unscale_flat_coord,
 };
-use crate::seq::{PackedRead2Bit, SYNCMER_K, extract_2bit_syncmers, scan_ascii_syncmers_into};
+use crate::seq::{SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
 
 /// Maximum number of contigs supported by `u8` `chrom_id` indexing (`255`).
@@ -129,6 +129,8 @@ pub struct IndexedChrom {
     pub annotated_donors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted `(acceptor_pos, donor_pos, strand)` from GTF transcripts.
     pub annotated_acceptors: Vec<(u32, u32, SpliceStrand)>,
+    /// Sorted, deduplicated 0-based heterozygous SNP positions.
+    pub het_snps: Vec<u32>,
 }
 
 impl IndexedChrom {
@@ -204,19 +206,16 @@ impl VariantSplicedIndex {
     }
 
     /// Build a [`VariantSplicedIndex`] from reference contigs, VCF SNPs, and GTF transcripts.
+    ///
+    /// # Panics
+    /// Panics if index limits are exceeded; use [`Self::try_build`] for fallible builds.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "infallible convenience wrapper; use try_build for fallible builds"
+    )]
     pub fn build(contigs: &[IndexContig], snps: &[IndexSnp], txs: &[IndexTranscript]) -> Self {
-        let res = Self::try_build(contigs, snps, txs);
-        assert!(res.is_ok(), "VariantSplicedIndex::build limit: {res:?}");
-        res.unwrap_or_else(|_| Self {
-            chroms: Vec::new(),
-            virtual_windows: Vec::new(),
-            hash_index: PulsarHashIndex {
-                primary: Vec::new(),
-                overflow: Vec::new(),
-            },
-            total_seeds: 0,
-        })
+        Self::try_build(contigs, snps, txs).expect("VariantSplicedIndex::build limit exceeded")
     }
 
     /// Return `true` when the index represents a full mammalian genome (`> 50M` syncmer seeds).
@@ -309,6 +308,27 @@ pub fn validate_contig_limits(contig_lengths: &[(&str, usize)]) -> Result<(), In
     Ok(())
 }
 
+fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, Vec<u32>) {
+    let Some(list) = list else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut alt, mut het) = (ref_seq.to_vec(), Vec::new());
+    for &(pos, alt_b) in list {
+        let p = pos as usize;
+        if p < ref_seq.len()
+            && is_acgt(ref_seq[p])
+            && is_acgt(alt_b)
+            && (ref_seq[p] | 0x20) != (alt_b | 0x20)
+        {
+            alt[p] = alt_b;
+            het.push(pos);
+        }
+    }
+    het.sort_unstable();
+    het.dedup();
+    (if het.is_empty() { Vec::new() } else { alt }, het)
+}
+
 fn try_build_indexed_chroms(
     contigs: &[IndexContig],
     snps: &[IndexSnp],
@@ -325,25 +345,10 @@ fn try_build_indexed_chroms(
             .or_default()
             .push((s.pos_0b, s.alt_base));
     }
-
-    let mut out = Vec::with_capacity(contigs.len());
-    let mut flat_offset = 0u32;
+    let (mut out, mut flat_offset) = (Vec::with_capacity(contigs.len()), 0u32);
     for (idx, c) in contigs.iter().enumerate() {
         let chrom_id = u8::try_from(idx).unwrap_or(0);
-        let len_u32 = u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
-        let alt_seq = match snp_map.get(&chrom_id) {
-            Some(list) if list.iter().any(|&(pos, _)| (pos as usize) < c.seq.len()) => {
-                let mut alt = c.seq.clone();
-                for &(pos, alt_b) in list {
-                    let p = pos as usize;
-                    if p < c.seq.len() && is_acgt(c.seq[p]) && is_acgt(alt_b) {
-                        alt[p] = alt_b;
-                    }
-                }
-                alt
-            }
-            _ => Vec::new(),
-        };
+        let (alt_seq, het_snps) = build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
         let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
         let blocks = RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice);
         out.push(IndexedChrom {
@@ -354,8 +359,9 @@ fn try_build_indexed_chroms(
             blocks,
             annotated_donors: Vec::new(),
             annotated_acceptors: Vec::new(),
+            het_snps,
         });
-        flat_offset += len_u32;
+        flat_offset += u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
     }
     Ok(out)
 }
@@ -424,17 +430,49 @@ fn extract_slab_seeds(chr: &IndexedChrom, start: usize, max_starts: usize) -> Ve
     if !chr.alt_seq.is_empty() {
         let alt_slice = &chr.alt_seq[start..end];
         if alt_slice != ref_slice {
-            let mut alt_raw = Vec::new();
+            scan_alt_diff_windows(ref_slice, alt_slice, emit_limit, flat_base, &mut out);
+        }
+    }
+    out
+}
+
+fn scan_alt_diff_windows(
+    ref_slice: &[u8],
+    alt_slice: &[u8],
+    emit_limit: usize,
+    flat_base: u32,
+    out: &mut Vec<RawSeed>,
+) {
+    let n = ref_slice.len();
+    let mut alt_raw = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if alt_slice[i] == ref_slice[i] {
+            i += 1;
+            continue;
+        }
+        let w0 = i.saturating_sub(SYNCMER_K - 1);
+        let mut w1 = (i + SYNCMER_K).min(n);
+        i += 1;
+        while i < (w1 + SYNCMER_K - 1).min(n) {
+            if alt_slice[i] != ref_slice[i] {
+                w1 = (i + SYNCMER_K).min(n);
+            }
+            i += 1;
+        }
+        if w0 < emit_limit {
+            alt_raw.clear();
+            let w_base = flat_base.saturating_add(u32::try_from(w0).unwrap_or(0));
             scan_ascii_syncmers_into(
-                alt_slice,
-                emit_limit,
-                flat_base,
+                &alt_slice[w0..w1],
+                emit_limit - w0,
+                w_base,
                 VIRTUAL_COORD_BASE,
                 &mut alt_raw,
             );
-            for item in alt_raw {
+            for &item in &alt_raw {
                 let rel = (item.2 - flat_base) as usize;
-                if rel + SYNCMER_K <= ref_slice.len()
+                if rel + SYNCMER_K <= n
                     && alt_slice[rel..rel + SYNCMER_K] != ref_slice[rel..rel + SYNCMER_K]
                 {
                     out.push(item);
@@ -442,7 +480,6 @@ fn extract_slab_seeds(chr: &IndexedChrom, start: usize, max_starts: usize) -> Ve
             }
         }
     }
-    out
 }
 
 fn build_virtual_transcript_windows(
@@ -465,10 +502,10 @@ fn build_virtual_transcript_windows(
         .zip(by_chr.par_iter())
         .map(|(chr, txs)| {
             let mut local = Vec::new();
-            let mut seen: FxHashSet<(u8, SpliceStrand, Vec<TemplateExonSeg>)> =
-                FxHashSet::default();
+            let mut seen: [FxHashSet<Vec<TemplateExonSeg>>; 3] = Default::default();
+            let mut seg_buf = Vec::new();
             for &tx in txs {
-                append_tx_spliced_windows(chr, tx, &mut seen, &mut local);
+                append_tx_spliced_windows(chr, tx, &mut seen, &mut seg_buf, &mut local);
             }
             local
         })
@@ -483,7 +520,8 @@ fn build_virtual_transcript_windows(
 fn append_tx_spliced_windows(
     chr: &IndexedChrom,
     tx: &IndexTranscript,
-    seen: &mut FxHashSet<(u8, SpliceStrand, Vec<TemplateExonSeg>)>,
+    seen: &mut [FxHashSet<Vec<TemplateExonSeg>>; 3],
+    seg_buf: &mut Vec<TemplateExonSeg>,
     out: &mut Vec<VirtualTranscriptWindow>,
 ) {
     let chr_len = chr.ref_seq.len();
@@ -491,8 +529,7 @@ fn append_tx_spliced_windows(
         .exons
         .iter()
         .filter_map(|&(s, e)| {
-            let su = s as usize;
-            let eu = (e as usize).min(chr_len);
+            let (su, eu) = (s as usize, (e as usize).min(chr_len));
             (eu > su).then_some((su, eu))
         })
         .collect();
@@ -515,11 +552,16 @@ fn append_tx_spliced_windows(
         return;
     }
 
+    let strand_set = &mut seen[tx.strand as usize];
     for &(j_off, _, _) in &segs[1..] {
-        let w_start = j_off.saturating_sub(VWIN_HALF);
-        let w_end = (j_off + VWIN_HALF).min(mrna_len);
-        let win_segs = slice_window_segments(&segs, w_start, w_end);
-        if win_segs.len() >= 2 && seen.insert((tx.chrom_id, tx.strand, win_segs.clone())) {
+        let (w_start, w_end) = (
+            j_off.saturating_sub(VWIN_HALF),
+            (j_off + VWIN_HALF).min(mrna_len),
+        );
+        slice_window_segments_into(&segs, w_start, w_end, seg_buf);
+        if seg_buf.len() >= 2 && !strand_set.contains(seg_buf.as_slice()) {
+            let win_segs = seg_buf.clone();
+            strand_set.insert(win_segs.clone());
             out.push(VirtualTranscriptWindow {
                 chrom_id: tx.chrom_id,
                 strand: tx.strand,
@@ -546,28 +588,23 @@ fn build_segments_template(chr: &IndexedChrom, segs: &[TemplateExonSeg]) -> Spli
     SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
 }
 
-fn slice_window_segments(
+fn slice_window_segments_into(
     segs: &[(usize, u32, usize)],
     w_start: usize,
     w_end: usize,
-) -> Vec<TemplateExonSeg> {
-    let mut out = Vec::new();
+    out: &mut Vec<TemplateExonSeg>,
+) {
+    out.clear();
     for &(seg_off, g_start, seg_len) in segs {
-        let seg_end = seg_off + seg_len;
-        let ov_s = seg_off.max(w_start);
-        let ov_e = seg_end.min(w_end);
+        let (ov_s, ov_e) = (seg_off.max(w_start), (seg_off + seg_len).min(w_end));
         if ov_e > ov_s {
-            let tpl_offset = u16::try_from(ov_s - w_start).unwrap_or(0);
-            let g_delta = u32::try_from(ov_s - seg_off).unwrap_or(0);
-            let len = u16::try_from(ov_e - ov_s).unwrap_or(0);
             out.push(TemplateExonSeg {
-                tpl_offset,
-                genomic_start: g_start + g_delta,
-                len,
+                tpl_offset: u16::try_from(ov_s - w_start).unwrap_or(0),
+                genomic_start: g_start + u32::try_from(ov_s - seg_off).unwrap_or(0),
+                len: u16::try_from(ov_e - ov_s).unwrap_or(0),
             });
         }
     }
-    out
 }
 
 fn collect_virtual_window_seeds(windows: &[VirtualTranscriptWindow]) -> Vec<RawSeed> {
@@ -577,9 +614,10 @@ fn collect_virtual_window_seeds(windows: &[VirtualTranscriptWindow]) -> Vec<RawS
         .map(|(c_idx, chunk)| {
             let base = c_idx * 1_024;
             let mut local = Vec::with_capacity(chunk.len() * 6);
+            let mut sync_buf = Vec::new();
             for (off, win) in chunk.iter().enumerate() {
                 if let Ok(win_id) = u32::try_from(base + off) {
-                    collect_single_window_seeds(win, win_id, &mut local);
+                    collect_single_window_seeds(win, win_id, &mut sync_buf, &mut local);
                 }
             }
             local
@@ -591,6 +629,7 @@ fn collect_virtual_window_seeds(windows: &[VirtualTranscriptWindow]) -> Vec<RawS
 fn collect_single_window_seeds(
     win: &VirtualTranscriptWindow,
     win_id: u32,
+    sync_buf: &mut Vec<Syncmer2Bit>,
     seeds: &mut Vec<RawSeed>,
 ) {
     let tpl_len = usize::from(win.template.len);
@@ -604,9 +643,9 @@ fn collect_single_window_seeds(
         let start = ci * VWIN_CHUNK_STRIDE;
         let len = (tpl_len - start).min(VWIN_CHUNK_LEN);
         let is_last = ci + 1 == n_chunks;
-        append_vwin_chunk_seeds(win, win_id, (start, len, is_last), false, seeds);
+        append_vwin_chunk_seeds(win, win_id, (start, len, is_last, false), sync_buf, seeds);
         if has_alt {
-            append_vwin_chunk_seeds(win, win_id, (start, len, is_last), true, seeds);
+            append_vwin_chunk_seeds(win, win_id, (start, len, is_last, true), sync_buf, seeds);
         }
     }
 }
@@ -614,68 +653,24 @@ fn collect_single_window_seeds(
 fn append_vwin_chunk_seeds(
     win: &VirtualTranscriptWindow,
     win_id: u32,
-    chunk: (usize, usize, bool),
-    use_alt: bool,
+    chunk: (usize, usize, bool, bool),
+    sync_buf: &mut Vec<Syncmer2Bit>,
     seeds: &mut Vec<RawSeed>,
 ) {
-    let (start, len, is_last) = chunk;
-    let packed = decode_template_chunk(&win.template, start, len, use_alt);
-    for sm in extract_2bit_syncmers(&packed) {
+    let (start, len, is_last, use_alt) = chunk;
+    let packed = win.template.decode_chunk(start, len, use_alt);
+    extract_2bit_syncmers_into(&packed, sync_buf);
+    for &sm in &*sync_buf {
         let r = usize::from(sm.pos);
         let tpl_pos = start + r;
         if (r < VWIN_CHUNK_STRIDE || is_last)
             && spans_virtual_junction(&win.segments, tpl_pos, SYNCMER_K)
-            && (!use_alt || template_has_snp_in(&win.template, tpl_pos, SYNCMER_K))
+            && (!use_alt || win.template.has_snp_in(tpl_pos, SYNCMER_K))
             && let Ok(tp_u16) = u16::try_from(tpl_pos)
             && let Some(coord) = pack_virtual_coord(win_id, tp_u16)
         {
             seeds.push((sm.canonical_hash, 0, coord, sm.is_revcomp));
         }
-    }
-}
-
-fn template_has_snp_in(tpl: &SplicedLocusTemplate, start: usize, len: usize) -> bool {
-    let mask = (1u64 << len) - 1;
-    let dl = (SplicedLocusTemplate::extract_u64(&tpl.ref_lo, start)
-        ^ SplicedLocusTemplate::extract_u64(&tpl.alt_lo, start))
-        & mask;
-    let dh = (SplicedLocusTemplate::extract_u64(&tpl.ref_hi, start)
-        ^ SplicedLocusTemplate::extract_u64(&tpl.alt_hi, start))
-        & mask;
-    (dl | dh) != 0
-}
-
-fn decode_template_chunk(
-    tpl: &SplicedLocusTemplate,
-    start: usize,
-    len: usize,
-    use_alt: bool,
-) -> PackedRead2Bit {
-    let (planes_lo, planes_hi) = if use_alt {
-        (&tpl.alt_lo, &tpl.alt_hi)
-    } else {
-        (&tpl.ref_lo, &tpl.ref_hi)
-    };
-    let (mut seq_lo, mut seq_hi, mut hq_mask, mut n_mask) =
-        ([0u64; 3], [0u64; 3], [0u64; 3], [0u64; 3]);
-    for w in 0..3 {
-        let valid = len.saturating_sub(w * 64).min(64);
-        if valid == 0 {
-            break;
-        }
-        let mask = u64::MAX >> (64 - valid);
-        seq_lo[w] = SplicedLocusTemplate::extract_u64(planes_lo, start + w * 64) & mask;
-        seq_hi[w] = SplicedLocusTemplate::extract_u64(planes_hi, start + w * 64) & mask;
-        hq_mask[w] = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, start + w * 64) & mask;
-        n_mask[w] = (!hq_mask[w]) & mask;
-    }
-    #[expect(clippy::cast_possible_truncation, reason = "len <= 192 fits in u8")]
-    PackedRead2Bit {
-        seq_lo,
-        seq_hi,
-        hq_mask,
-        n_mask,
-        len: len as u8,
     }
 }
 
@@ -694,5 +689,8 @@ fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> boo
 
 #[inline]
 pub(crate) const fn is_acgt(b: u8) -> bool {
-    matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't')
+    matches!(
+        b,
+        b'A' | b'C' | b'G' | b'T' | b'U' | b'a' | b'c' | b'g' | b't' | b'u'
+    )
 }

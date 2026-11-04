@@ -323,20 +323,20 @@ pub fn try_build_hash_index_from_seed_chunks(
 }
 
 /// Build a 64B cache-line `PulsarHashIndex` consuming per-contig seed chunks to minimize peak RSS.
+///
+/// # Panics
+/// Panics if index limits are exceeded; use [`try_build_hash_index_from_seed_chunks`] for fallible builds.
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "infallible convenience wrapper; use try_build_hash_index_from_seed_chunks for fallible builds"
+)]
 pub fn build_hash_index_from_seed_chunks(
     seed_chunks: Vec<Vec<(u64, u8, u32, bool)>>,
     bucket_bits: u32,
 ) -> PulsarHashIndex {
-    let res = try_build_hash_index_from_seed_chunks(seed_chunks, bucket_bits);
-    assert!(
-        res.is_ok(),
-        "build_hash_index_from_seed_chunks limit: {res:?}"
-    );
-    res.unwrap_or_else(|_| PulsarHashIndex {
-        primary: vec![PulsarHashBucket::EMPTY; 1usize << bucket_bits.clamp(6, 28)],
-        overflow: Vec::new(),
-    })
+    try_build_hash_index_from_seed_chunks(seed_chunks, bucket_bits)
+        .expect("build_hash_index_from_seed_chunks limit exceeded")
 }
 
 /// Build a 64B cache-line `PulsarHashIndex` from `(seed_hash, strobe2, flat_coord, is_rc)` tuples.
@@ -638,7 +638,7 @@ const fn ascii_to_2bit(b: u8) -> (u64, u64) {
     match b | 0x20 {
         b'c' => (1, 0),
         b'g' => (0, 1),
-        b't' => (1, 1),
+        b't' | b'u' => (1, 1),
         _ => (0, 0),
     }
 }

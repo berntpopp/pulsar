@@ -31,6 +31,13 @@ pub(crate) fn probe_single_bucket(bucket: &PulsarHashBucket, q: &ProbeQuery) -> 
 }
 
 #[inline]
+fn next_bloom_overflow(bucket: &PulsarHashBucket, bit: u8) -> Option<usize> {
+    bucket.records[7]
+        .as_chain_bloom()
+        .and_then(|(bloom, idx)| (((bloom >> bit) & 1) != 0).then_some(idx))
+}
+
+#[inline]
 pub(crate) fn probe_single_bucket_scalar(
     bucket: &PulsarHashBucket,
     q: &ProbeQuery,
@@ -58,16 +65,9 @@ pub(crate) fn probe_single_bucket_scalar(
             full_mask
         };
 
-    let next_overflow = bucket.records[7].as_chain_bloom().and_then(|(bloom, idx)| {
-        if ((bloom >> q.bloom_bit) & 1) != 0 {
-            Some(idx)
-        } else {
-            None
-        }
-    });
     BucketProbeStep {
         match_mask,
-        next_overflow,
+        next_overflow: next_bloom_overflow(bucket, q.bloom_bit),
     }
 }
 
@@ -120,16 +120,9 @@ unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) 
             full_eq
         };
 
-    let next_overflow = bucket.records[7].as_chain_bloom().and_then(|(bloom, idx)| {
-        if ((bloom >> q.bloom_bit) & 1) != 0 {
-            Some(idx)
-        } else {
-            None
-        }
-    });
     BucketProbeStep {
         match_mask,
-        next_overflow,
+        next_overflow: next_bloom_overflow(bucket, q.bloom_bit),
     }
 }
 
@@ -240,16 +233,16 @@ const EMPTY_SLOT: CoroSlot = CoroSlot {
     active: false,
 };
 
-pub(crate) fn probe_view_coroutined<const RING: usize>(
+#[inline]
+fn run_coro_ring<const RING: usize>(
     view: PulsarHashIndexView<'_>,
     queries: &[ProbeQuery],
-) -> Vec<Vec<PulsarHashRecord>> {
+    mut on_step: impl FnMut(usize, &PulsarHashBucket, &ProbeQuery) -> BucketProbeStep,
+) {
     assert!(RING > 0);
     let n_pri = view.primary.len();
-    let mut out = vec![Vec::new(); queries.len()];
     let mut slots = [EMPTY_SLOT; RING];
     let (mut next_q, mut active_cnt) = init_coro_ring(view, queries, &mut slots);
-
     let mut cursor = 0usize;
     while active_cnt > 0 {
         let s = &mut slots[cursor];
@@ -261,8 +254,7 @@ pub(crate) fn probe_view_coroutined<const RING: usize>(
             } else {
                 &view.primary[bi]
             };
-            let step = probe_single_bucket(bucket, &queries[qi]);
-            append_hits(&mut out[qi], bucket, step.match_mask);
+            let step = on_step(qi, bucket, &queries[qi]);
             advance_coro_slot(
                 view,
                 queries,
@@ -275,6 +267,18 @@ pub(crate) fn probe_view_coroutined<const RING: usize>(
         }
         cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
     }
+}
+
+pub(crate) fn probe_view_coroutined<const RING: usize>(
+    view: PulsarHashIndexView<'_>,
+    queries: &[ProbeQuery],
+) -> Vec<Vec<PulsarHashRecord>> {
+    let mut out = vec![Vec::new(); queries.len()];
+    run_coro_ring::<RING>(view, queries, |qi, bucket, q| {
+        let step = probe_single_bucket(bucket, q);
+        append_hits(&mut out[qi], bucket, step.match_mask);
+        step
+    });
     out
 }
 
@@ -361,34 +365,12 @@ fn probe_view_coroutined_count_scalar<const RING: usize>(
     view: PulsarHashIndexView<'_>,
     queries: &[ProbeQuery],
 ) -> usize {
-    let n_pri = view.primary.len();
     let mut total = 0usize;
-    let mut slots = [EMPTY_SLOT; RING];
-    let (mut next_q, mut active_cnt) = init_coro_ring(view, queries, &mut slots);
-    let mut cursor = 0usize;
-    while active_cnt > 0 {
-        let s = &mut slots[cursor];
-        if s.active {
-            let bi = s.bucket_idx as usize;
-            let bucket = if s.in_overflow {
-                &view.overflow[bi]
-            } else {
-                &view.primary[bi]
-            };
-            let step = probe_single_bucket_scalar(bucket, &queries[s.q_idx as usize]);
-            total += step.match_mask.count_ones() as usize;
-            advance_coro_slot(
-                view,
-                queries,
-                n_pri,
-                step.next_overflow,
-                s,
-                &mut next_q,
-                &mut active_cnt,
-            );
-        }
-        cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
-    }
+    run_coro_ring::<RING>(view, queries, |_, bucket, q| {
+        let step = probe_single_bucket_scalar(bucket, q);
+        total += step.match_mask.count_ones() as usize;
+        step
+    });
     total
 }
 
@@ -467,4 +449,131 @@ fn append_hits(dst: &mut Vec<PulsarHashRecord>, bucket: &PulsarHashBucket, mut m
         dst.push(bucket.records[lane]);
         mask &= mask - 1;
     }
+}
+
+impl crate::aligner::MateAlignment {
+    /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).
+    #[inline]
+    #[must_use]
+    pub const fn sub_edits(&self) -> u8 {
+        let (arr, _) = self.indels();
+        let indel_bp = arr[0]
+            .1
+            .unsigned_abs()
+            .saturating_add(arr[1].1.unsigned_abs());
+        self.core_edits.saturating_sub(indel_bp)
+    }
+}
+
+impl crate::realign::SplicedLocusTemplate {
+    #[inline]
+    pub(crate) fn has_snp_in(&self, start: usize, len: usize) -> bool {
+        let mask = (1u64 << len) - 1;
+        let dl = Self::extract_u64(&self.ref_lo, start) ^ Self::extract_u64(&self.alt_lo, start);
+        let dh = Self::extract_u64(&self.ref_hi, start) ^ Self::extract_u64(&self.alt_hi, start);
+        ((dl | dh) & mask) != 0
+    }
+
+    pub(crate) fn decode_chunk(
+        &self,
+        start: usize,
+        len: usize,
+        use_alt: bool,
+    ) -> crate::seq::PackedRead2Bit {
+        let (pl, ph) = if use_alt {
+            (&self.alt_lo, &self.alt_hi)
+        } else {
+            (&self.ref_lo, &self.ref_hi)
+        };
+        let (mut seq_lo, mut seq_hi, mut hq_mask, mut n_mask) = ([0; 3], [0; 3], [0; 3], [0; 3]);
+        for w in 0..len.div_ceil(64) {
+            let valid = (len - w * 64).min(64);
+            let (off, mask) = (start + w * 64, u64::MAX >> (64 - valid));
+            (seq_lo[w], seq_hi[w]) = (
+                Self::extract_u64(pl, off) & mask,
+                Self::extract_u64(ph, off) & mask,
+            );
+            hq_mask[w] = Self::extract_u64(&self.valid_mask, off) & mask;
+            n_mask[w] = (!hq_mask[w]) & mask;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "len <= 192 fits in u8")]
+        crate::seq::PackedRead2Bit {
+            seq_lo,
+            seq_hi,
+            hq_mask,
+            n_mask,
+            len: len as u8,
+        }
+    }
+}
+
+pub(crate) fn compute_template_diff_words(
+    tpl: &crate::realign::SplicedLocusTemplate,
+    read: &crate::seq::PackedRead2Bit,
+    diag: i32,
+) -> ([u64; 3], [u64; 3]) {
+    use crate::realign::SplicedLocusTemplate;
+    let (m, tpl_len) = (usize::from(read.len), tpl.valid_len());
+    let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
+    for w in 0..3 {
+        let base_i = w * 64;
+        let valid = m.saturating_sub(base_i).min(64);
+        if valid == 0 {
+            break;
+        }
+        let valid_mask = if valid >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let t_w = diag + i32::try_from(base_i).unwrap_or(0);
+        if let Ok(tu) = usize::try_from(t_w)
+            && tu + valid <= tpl_len
+        {
+            let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, tu);
+            let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, tu);
+            let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, tu);
+            let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, tu);
+            let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, tu);
+            let valid_both = (!read.n_mask[w]) & tv & valid_mask;
+            let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
+            let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
+            err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
+            alt_words[w] = (ref_diff & !alt_diff) & valid_both;
+        } else {
+            (err_words[w], alt_words[w]) = boundary_template_word(tpl, read, w, valid, t_w);
+        }
+    }
+    (err_words, alt_words)
+}
+
+fn boundary_template_word(
+    tpl: &crate::realign::SplicedLocusTemplate,
+    read: &crate::seq::PackedRead2Bit,
+    w: usize,
+    valid: usize,
+    t_w: i32,
+) -> (u64, u64) {
+    let (mut ew, mut aw) = (0u64, 0u64);
+    let tpl_len_i = i32::try_from(tpl.valid_len()).unwrap_or(0);
+    for b in 0..valid {
+        let ti = t_w + i32::try_from(b).unwrap_or(0);
+        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
+        let Ok(tu) = usize::try_from(ti) else {
+            ew |= 1u64 << b;
+            continue;
+        };
+        if !q_valid || ti >= tpl_len_i || ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) == 0 {
+            ew |= 1u64 << b;
+            continue;
+        }
+        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
+        let r_eq = (((tpl.ref_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
+            && (((tpl.ref_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
+        let a_eq = (((tpl.alt_lo[tu >> 6] >> (tu & 63)) & 1) == ql)
+            && (((tpl.alt_hi[tu >> 6] >> (tu & 63)) & 1) == qh);
+        ew |= u64::from(!r_eq && !a_eq) << b;
+        aw |= u64::from(!r_eq && a_eq) << b;
+    }
+    (ew, aw)
 }

@@ -271,3 +271,143 @@ fn tier0_5p_agagagaga_dinucleotide_repeat_with_interior_snv_stays_in_tier0() {
             .all(|r| r.tier == RealignTier::Tier0HammingVcf && r.edit_distance == 1)
     );
 }
+
+#[test]
+fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
+    use pulsar_core::aligner::{AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::realign::align_tiled_short_read;
+    use pulsar_core::seq::mix64;
+    use pulsar_core::splicing::SpliceStrand;
+
+    let seq: Vec<u8> = (0..1_600u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x9E37_79B9) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(100, 350), (600, 950)],
+    }];
+    let (idx, cfg) = (
+        VariantSplicedIndex::build(&ctg, &[], &txs),
+        AlignConfig::default(),
+    );
+    let spliced_300 = [&seq[200..350], &seq[600..750]].concat();
+    let aln = align_tiled_short_read(&idx, &spliced_300, &[b'I'; 300], &cfg).unwrap();
+    assert_eq!((aln.span_cnt, aln.junc_cnt, aln.edit_distance), (2, 1, 0));
+    assert_eq!((aln.r_end, aln.r_end_u16()), (255, 300));
+    assert_eq!((aln.spans[0].start, aln.spans[0].end), (200, 350));
+    assert_eq!((aln.spans[1].start, aln.spans[1].end), (600, 750));
+
+    let del_240 = [&seq[600..800], &seq[801..841]].concat();
+    let a_fwd = align_tiled_short_read(&idx, &del_240, &[b'I'; 240], &cfg).unwrap();
+    assert_eq!(
+        (a_fwd.is_rc, a_fwd.indel_r_pos, a_fwd.indel_delta),
+        (false, 200, 1)
+    );
+    assert_eq!(a_fwd.r_end_u16(), 240);
+    let d1 = PackedRead2Bit::from_ascii(&del_240[..120], &[b'I'; 120]);
+    let d2 = PackedRead2Bit::from_ascii(&del_240[120..], &[b'I'; 120]);
+    let rc_seq = [d2.revcomp().to_ascii(), d1.revcomp().to_ascii()].concat();
+    let a_rc = align_tiled_short_read(&idx, &rc_seq, &[b'I'; 240], &cfg).unwrap();
+    assert_eq!(
+        (a_rc.is_rc, a_rc.indel_r_pos, a_rc.indel_delta),
+        (true, 200, 1)
+    );
+    assert_eq!(a_rc.r_end_u16(), 240);
+
+    let two_del_240 = [&seq[600..630], &seq[631..801], &seq[802..842]].concat();
+    let a_two = align_tiled_short_read(&idx, &two_del_240, &[b'I'; 240], &cfg).unwrap();
+    assert_eq!(
+        (a_two.indels(), a_two.r_end_u16()),
+        (([(30, 1), (200, 1)], 2), 240)
+    );
+}
+
+#[test]
+fn polyploid_coord_shift_and_short_multi_indel_reads() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+    };
+    use pulsar_core::realign::{compute_coord_shift, scale_flat_coord, unscale_flat_coord};
+    use pulsar_core::seq::mix64;
+    use pulsar_core::splicing::SpliceStrand;
+
+    assert_eq!(compute_coord_shift(&[("chr1", 3_088_000_000)]), Ok(0));
+    let wheat = [("chr1A", 8_500_000_000usize), ("chr1B", 8_500_000_000usize)];
+    let shift_wheat = compute_coord_shift(&wheat).unwrap();
+    assert_eq!(shift_wheat, 3);
+    let raw_pos = 16_800_000_000u64;
+    let packed = scale_flat_coord(raw_pos, shift_wheat);
+    assert_eq!(unscale_flat_coord(packed, shift_wheat), raw_pos & !7u64);
+
+    let seq: Vec<u8> = (0..1_600u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x517C_C1B7) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(100, 350), (600, 950)],
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+    let (cfg, empty) = (AlignConfig::default(), PackedRead2Bit::from_ascii(&[], &[]));
+    let m_two = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(
+            &[
+                &seq[1000..1045],
+                &[seq[1044]; 3],
+                &seq[1045..1102],
+                &seq[1107..1152],
+            ]
+            .concat(),
+            &[b'I'; 150],
+        ),
+        &empty,
+        &cfg,
+    )
+    .0
+    .unwrap();
+    assert_eq!(
+        (m_two.start_pos(), m_two.end_pos(), m_two.indels()),
+        (1000, 1152, ([(45, -3), (105, 5)], 2))
+    );
+}
+
+#[test]
+fn oversized_spliced_locus_template_len_clamps_without_oob_panic() {
+    let (mut tpl, tpl_alt, _) = make_test_template();
+    tpl.len = 400; // #152: public len > MAX_TEMPLATE_LEN (320) must be clamped by valid_len()
+    assert_eq!(tpl.valid_len(), 320);
+
+    let q_t0 = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&tpl_alt[200..320], &[b'I'; 120]),
+        stagger_offset: 200,
+    };
+    assert_eq!(verify_read_banded_edit_oracle(&tpl, &q_t0, 10), 0);
+    assert_eq!(verify_single_query(&tpl, &q_t0, 2, 10).edit_distance, 0);
+    assert_eq!(
+        verify_bucket_cascade(&tpl, &[q_t0; 8], 2, 10)[0].edit_distance,
+        0
+    );
+
+    // Also test Tier 1A / Tier 1B path near the 320-bp end when tpl.len == 400
+    let mut r_del = Vec::with_capacity(120);
+    r_del.extend_from_slice(&tpl_alt[195..255]);
+    r_del.extend_from_slice(&tpl_alt[256..316]);
+    let q_t1 = BucketReadQuery {
+        read: PackedRead2Bit::from_ascii(&r_del, &[b'I'; 120]),
+        stagger_offset: 195,
+    };
+    let ora = verify_read_banded_edit_oracle(&tpl, &q_t1, 10);
+    let s1 = verify_single_query(&tpl, &q_t1, 0, 10);
+    let c1 = verify_bucket_cascade(&tpl, &[q_t1; 8], 0, 10)[0];
+    assert_eq!((ora, s1.edit_distance, c1.edit_distance), (1, 1, 1));
+}
