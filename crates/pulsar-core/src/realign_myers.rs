@@ -401,10 +401,8 @@ pub fn best_range_indel_split(
     {
         tie_run += 1;
     }
-    if ins > 0 {
+    if ins > 0 || tie_run >= 3 {
         best_b += tie_run;
-    } else if tie_run >= 3 {
-        best_b += 3;
     }
     Some((best_b, best_ed))
 }
