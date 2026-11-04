@@ -26,7 +26,7 @@ use crate::h9_shard::{
     use_shard_cache_env, write_h9_outliers_tsv,
 };
 use crate::long_read::{load_bench_contigs, load_mapped_gtf};
-use crate::real_data::EvalError;
+use crate::real_data::{EvalError, check_exists};
 use crate::smoke::SmokeScale;
 
 const HG002_ONT_FILES: [&str; 3] = [
@@ -292,7 +292,9 @@ fn resolve_h9_ref_paths(
     scale: SmokeScale,
 ) -> Result<(PathBuf, PathBuf), EvalError> {
     let (full_fa, full_gtf) = (h9_dir.join("GRCh38.fa"), h9_dir.join("gencode.v46.gtf"));
-    if scale == SmokeScale::Full && full_fa.exists() && full_gtf.exists() {
+    if scale == SmokeScale::Full {
+        check_exists(&full_fa)?;
+        check_exists(&full_gtf)?;
         return Ok((full_fa, full_gtf));
     }
     let fb_fa =
@@ -320,10 +322,8 @@ fn load_hg002_ont_reads(
         .par_iter()
         .map(|p| read_long_fastq(p, max_long))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((
-        paths.len(),
-        chunks.into_iter().flatten().map(|r| r.seq).collect(),
-    ))
+    let seqs = chunks.into_iter().flatten().map(|r| r.seq).collect();
+    Ok((paths.len(), seqs))
 }
 
 fn run_h9a_hg002_giab(
@@ -350,7 +350,10 @@ fn run_h9a_hg002_giab(
         ph.exonic_spans.clone()
     };
     let hc_path = h9_dir.join("HG002_GRCh38_v4.2.1_highconf.bed");
-    let giab_hc = std::fs::read_to_string(hc_path).map_or_else(
+    if max_long.is_none() {
+        check_exists(&hc_path)?;
+    }
+    let giab_hc = std::fs::read_to_string(&hc_path).map_or_else(
         |_| rna_spans.clone(),
         |t| parse_bed_intervals(&t, cname_map),
     );
@@ -373,16 +376,13 @@ fn run_h9a_hg002_giab(
     )?;
     let whatshap_res =
         run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
+    let (m_frags, s_frags) = (summary.mapped_fragments, summary.spliced_fragments);
     Ok(evaluate_against_giab_truth(
         &ph,
         (happy_res.as_ref(), whatshap_res.as_ref()),
         (callable.dp4_bases, callable.dp10_bases),
         (reps, seqs.len(), total_bases),
-        (
-            summary.mapped_fragments,
-            summary.spliced_fragments,
-            align_ms,
-        ),
+        (m_frags, s_frags, align_ms),
     ))
 }
 

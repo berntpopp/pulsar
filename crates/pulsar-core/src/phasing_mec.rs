@@ -148,7 +148,8 @@ fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: boo
     {
         return;
     }
-    let (is_atoi, is_ctou) = is_editing_base_pair(v, whole_genome, whole_genome);
+    let any_strand = whole_genome && v.strand == SpliceStrand::Unknown;
+    let (is_atoi, is_ctou) = is_editing_base_pair(v, whole_genome, any_strand);
     if is_atoi {
         v.class = VariantClass::RnaEditAtoI;
     } else if is_ctou {

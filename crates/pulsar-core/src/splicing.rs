@@ -432,9 +432,9 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
             cur_chrom = tk.0;
             running = 0;
         }
-        if let Some(d_tile) = merged_deltas.get(&tk) {
+        if let Some(d_tile) = merged_deltas.remove(&tk) {
             let mut c_tile = vec![0u32; TILE_LEN];
-            for (dst, &dv) in c_tile.iter_mut().zip(d_tile) {
+            for (dst, &dv) in c_tile.iter_mut().zip(&d_tile) {
                 running += i64::from(dv);
                 #[expect(
                     clippy::cast_possible_truncation,

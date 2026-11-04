@@ -276,9 +276,6 @@ fn discover_candidate_sites(
         let Some(chr) = index.chroms.get(cid as usize) else {
             continue;
         };
-        if !chr.annotated_donors.is_empty() && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count {
-            continue;
-        }
         let r_b = chr.ref_seq[pos as usize].to_ascii_uppercase();
         let (mut best_b, mut best_cnt) = (b'N', 0u32);
         for (idx, &b) in b"ACGT".iter().enumerate() {
@@ -288,10 +285,18 @@ fn discover_candidate_sites(
             }
         }
         if best_cnt >= cfg.min_alt_count && !is_homopolymer_flank(&chr.ref_seq, pos as usize) {
-            let st = match ctr.fwd_reads.cmp(&ctr.rev_reads) {
-                std::cmp::Ordering::Greater => SpliceStrand::Forward,
-                std::cmp::Ordering::Less => SpliceStrand::Reverse,
-                std::cmp::Ordering::Equal => infer_gtf_site_strand(index, cid, pos),
+            let low_stranded = !chr.annotated_donors.is_empty()
+                && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count;
+            let st = if low_stranded || ctr.fwd_reads == ctr.rev_reads {
+                let gtf_st = infer_gtf_site_strand(index, cid, pos);
+                if low_stranded && gtf_st == SpliceStrand::Unknown {
+                    continue;
+                }
+                gtf_st
+            } else if ctr.fwd_reads > ctr.rev_reads {
+                SpliceStrand::Forward
+            } else {
+                SpliceStrand::Reverse
             };
             out.push((cid, pos, best_b, st));
         }

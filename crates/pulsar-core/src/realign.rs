@@ -90,74 +90,23 @@ impl SplicedLocusTemplate {
     #[must_use]
     pub fn from_cache_blocks(blocks: &[RefAltCacheBlock], bp_start: usize, len: usize) -> Self {
         let capped = len.min(MAX_TEMPLATE_LEN);
-        let mut tpl = Self::empty(capped);
-        tpl.append_block_span(0, blocks, bp_start, capped);
-        tpl
-    }
-
-    /// Construct a two-exon spliced `SplicedLocusTemplate` directly from `RefAltCacheBlock`s (`0` allocs).
-    #[must_use]
-    pub fn from_two_exons(
-        blocks: &[RefAltCacheBlock],
-        exon1: (usize, usize),
-        exon2: (usize, usize),
-    ) -> Self {
-        let l1 = exon1.1.min(MAX_TEMPLATE_LEN);
-        let l2 = exon2.1.min(MAX_TEMPLATE_LEN - l1);
-        let mut tpl = Self::empty(l1 + l2);
-        tpl.append_block_span(0, blocks, exon1.0, l1);
-        tpl.append_block_span(l1, blocks, exon2.0, l2);
-        tpl
-    }
-
-    const fn empty(len: usize) -> Self {
-        #[expect(clippy::cast_possible_truncation, reason = "len <= 320 fits in u16")]
-        Self {
-            ref_lo: [0; 5],
-            ref_hi: [0; 5],
-            alt_lo: [0; 5],
-            alt_hi: [0; 5],
-            valid_mask: [0; 5],
-            len: len as u16,
+        let (mut ref_lo, mut ref_hi, mut alt_lo, mut alt_hi, mut valid_mask) =
+            ([0; 5], [0; 5], [0; 5], [0; 5], [0; 5]);
+        for w in 0..capped.div_ceil(64) {
+            let chunk = (capped - w * 64).min(64);
+            let mask = u64::MAX >> (64 - chunk);
+            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(blocks, bp_start + w * 64);
+            (ref_lo[w], ref_hi[w], alt_lo[w], alt_hi[w], valid_mask[w]) =
+                (rl & mask, rh & mask, al & mask, ah & mask, mask);
         }
-    }
-
-    fn append_block_span(
-        &mut self,
-        dst_start: usize,
-        blocks: &[RefAltCacheBlock],
-        src_start: usize,
-        span_len: usize,
-    ) {
-        let mut copied = 0usize;
-        while copied < span_len {
-            let chunk = (span_len - copied).min(64);
-            let mask = if chunk == 64 {
-                u64::MAX
-            } else {
-                (1u64 << chunk) - 1
-            };
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(blocks, src_start + copied);
-            let (rl, rh, al, ah) = (rl & mask, rh & mask, al & mask, ah & mask);
-            let dst_pos = dst_start + copied;
-            let dw = dst_pos >> 6;
-            let db = dst_pos & 63;
-            if dw < 5 {
-                self.ref_lo[dw] |= rl << db;
-                self.ref_hi[dw] |= rh << db;
-                self.alt_lo[dw] |= al << db;
-                self.alt_hi[dw] |= ah << db;
-                self.valid_mask[dw] |= mask << db;
-                if db > 0 && db + chunk > 64 && dw + 1 < 5 {
-                    let sh = 64 - db;
-                    self.ref_lo[dw + 1] |= rl >> sh;
-                    self.ref_hi[dw + 1] |= rh >> sh;
-                    self.alt_lo[dw + 1] |= al >> sh;
-                    self.alt_hi[dw + 1] |= ah >> sh;
-                    self.valid_mask[dw + 1] |= mask >> sh;
-                }
-            }
-            copied += chunk;
+        #[expect(clippy::cast_possible_truncation, reason = "capped <= 320 fits in u16")]
+        Self {
+            ref_lo,
+            ref_hi,
+            alt_lo,
+            alt_hi,
+            valid_mask,
+            len: capped as u16,
         }
     }
 
@@ -501,6 +450,24 @@ const fn dedup_overlap_u8(lo_v: u8, hi_v: u8, ov_bp: u32, hi_tot_bp: u32) -> u8 
     lo_v.saturating_add((((hi_v as u32) * non_ov) / hi_tot_bp) as u8)
 }
 
+#[inline]
+fn merge_span_pair(
+    lo_sp: crate::splicing::AlignedSpan,
+    hi_sp: crate::splicing::AlignedSpan,
+) -> crate::splicing::AlignedSpan {
+    let ov = lo_sp
+        .end
+        .min(hi_sp.end)
+        .saturating_sub(lo_sp.start.max(hi_sp.start));
+    let (new_s, new_e) = (lo_sp.start.min(hi_sp.start), lo_sp.end.max(hi_sp.end));
+    let (lo_len, hi_len) = (lo_sp.end - lo_sp.start, hi_sp.end - hi_sp.start);
+    let lo_ed = u8::try_from(lo_len.saturating_sub(u32::from(lo_sp.matched_bases))).unwrap_or(255);
+    let hi_ed = u8::try_from(hi_len.saturating_sub(u32::from(hi_sp.matched_bases))).unwrap_or(255);
+    let m_ed = u32::from(dedup_overlap_u8(lo_ed, hi_ed, ov, hi_len));
+    let m_mb = u16::try_from((new_e - new_s).saturating_sub(m_ed)).unwrap_or(u16::MAX);
+    crate::splicing::AlignedSpan::new(new_s, new_e, m_mb)
+}
+
 /// Merge two colinear/overlapping tile [`MateAlignment`]s on the same chromosome and strand (`#38`).
 #[must_use]
 pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option<MateAlignment> {
@@ -512,28 +479,23 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
     } else {
         (b, a)
     };
-    let last_idx = usize::from(lo.span_cnt - 1);
-    let (lo_last, hi_first) = (lo.spans[last_idx], hi.spans[0]);
-    if hi_first.start > lo_last.end.saturating_add(4) || hi_first.end < lo_last.start {
-        return None;
+    let (lo_n, hi_n) = (usize::from(lo.span_cnt), usize::from(hi.span_cnt));
+    let hi_first = hi.spans[0];
+    let lo_idx = (0..lo_n).rev().find(|&i| {
+        let sp = lo.spans[i];
+        hi_first.start <= sp.end.saturating_add(4) && hi_first.end >= sp.start
+    })?;
+    let ov_bp: u32 = lo.spans[lo_idx..lo_n]
+        .iter()
+        .zip(&hi.spans[..hi_n])
+        .map(|(l, h)| l.end.min(h.end).saturating_sub(l.start.max(h.start)))
+        .sum();
+    lo.spans[lo_idx] = merge_span_pair(lo.spans[lo_idx], hi_first);
+    #[expect(clippy::cast_possible_truncation, reason = "lo_idx < MAX_MATE_SPANS")]
+    {
+        (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, lo.junc_cnt.min(lo_idx as u8));
     }
-    let ov_bp = lo_last
-        .end
-        .min(hi_first.end)
-        .saturating_sub(lo_last.start.max(hi_first.start));
-    let (new_s, new_e) = (
-        lo_last.start.min(hi_first.start),
-        lo_last.end.max(hi_first.end),
-    );
-    let (lo_len, hi_f_len) = (lo_last.end - lo_last.start, hi_first.end - hi_first.start);
-    let lo_ed =
-        u8::try_from(lo_len.saturating_sub(u32::from(lo_last.matched_bases))).unwrap_or(255);
-    let hi_ed =
-        u8::try_from(hi_f_len.saturating_sub(u32::from(hi_first.matched_bases))).unwrap_or(255);
-    let m_ed = u32::from(dedup_overlap_u8(lo_ed, hi_ed, ov_bp, hi_f_len));
-    let m_mb = u16::try_from((new_e - new_s).saturating_sub(m_ed)).unwrap_or(u16::MAX);
-    lo.spans[last_idx] = crate::splicing::AlignedSpan::new(new_s, new_e, m_mb);
-    for &sp in &hi.spans[1..usize::from(hi.span_cnt)] {
+    for &sp in &hi.spans[1..hi_n] {
         let idx = usize::from(lo.span_cnt);
         if idx < MAX_MATE_SPANS {
             (lo.spans[idx], lo.span_cnt) = (sp, lo.span_cnt + 1);
@@ -554,10 +516,10 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
         &lo.spans[..s_cnt],
         &mut lo.junctions[..j_cnt],
     );
-    let hi_tot: u32 = hi.spans[..usize::from(hi.span_cnt)]
-        .iter()
-        .map(|s| s.end - s.start)
-        .sum();
+    if lo.indel_delta == 0 && hi.indel_delta != 0 {
+        (lo.indel_r_pos, lo.indel_delta) = (hi.indel_r_pos, hi.indel_delta);
+    }
+    let hi_tot: u32 = hi.spans[..hi_n].iter().map(|s| s.end - s.start).sum();
     let add_r = u32::from(hi.r_end.saturating_sub(hi.r_start)).saturating_sub(ov_bp);
     lo.r_end = u8::try_from(u32::from(lo.r_end).saturating_add(add_r).min(255)).unwrap_or(u8::MAX);
     lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
