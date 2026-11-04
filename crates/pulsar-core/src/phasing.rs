@@ -276,7 +276,11 @@ fn discover_candidate_sites(
         let Some(chr) = index.chroms.get(cid as usize) else {
             continue;
         };
-        if !chr.annotated_donors.is_empty() && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count {
+        let gtf_st = infer_gtf_site_strand(index, cid, pos);
+        if !chr.annotated_donors.is_empty()
+            && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count
+            && gtf_st == SpliceStrand::Unknown
+        {
             continue;
         }
         let r_b = chr.ref_seq[pos as usize].to_ascii_uppercase();
@@ -291,7 +295,7 @@ fn discover_candidate_sites(
             let st = match ctr.fwd_reads.cmp(&ctr.rev_reads) {
                 std::cmp::Ordering::Greater => SpliceStrand::Forward,
                 std::cmp::Ordering::Less => SpliceStrand::Reverse,
-                std::cmp::Ordering::Equal => infer_gtf_site_strand(index, cid, pos),
+                std::cmp::Ordering::Equal => gtf_st,
             };
             out.push((cid, pos, best_b, st));
         }

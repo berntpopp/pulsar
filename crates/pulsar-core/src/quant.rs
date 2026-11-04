@@ -128,11 +128,18 @@ impl GeneQuantIndex {
             return None;
         }
         let span = loc.end - loc.start;
-        let b0 = loc.start >> BIN_SHIFT;
-        let b1 = loc.end.saturating_sub(1) >> BIN_SHIFT;
+        let last = loc.end - 1;
+        let probes = [
+            loc.start >> BIN_SHIFT,
+            loc.start.saturating_add(ENDPOINT_PROBE_BP).min(last) >> BIN_SHIFT,
+            loc.end.saturating_sub(ENDPOINT_PROBE_BP).max(loc.start) >> BIN_SHIFT,
+            last >> BIN_SHIFT,
+        ];
         let mut best: Option<((u32, u32), u32)> = None;
-        // shortcut: cap bin scan at 64 KiB
-        for bin in (b0..=b1).take(64) {
+        for (i, &bin) in probes.iter().enumerate() {
+            if probes[..i].contains(&bin) {
+                continue;
+            }
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
                 let ex = &self.genes[g_idx as usize].union_exons;
                 let ov = if loc.is_spliced || span > SPLICED_SPAN_THRESHOLD {
@@ -178,16 +185,6 @@ impl GeneQuantIndex {
                 .find(|(_, g)| g.chrom_id == chrom_id && pos_0b >= g.start && pos_0b < g.end)
                 .and_then(|(i, _)| u32::try_from(i).ok())
         })
-    }
-
-    /// Identify deep-intronic cryptic / toxic pseudoexons (`15..=300 bp`) coupled with `ASJ` and `NMD` `ASE`.
-    #[must_use]
-    pub fn detect_toxic_exons_and_nmd(
-        &self,
-        jaccard_rows: &[Fraser2JaccardRow],
-        gene_records: &[GeneQuantRecord],
-    ) -> Vec<ToxicExonCandidate> {
-        detect_toxic_exons_and_nmd(self, jaccard_rows, gene_records)
     }
 
     /// Quantify batch fragment counts, `CPM`, `TPM`, and phased `H1`/`H2` `ASE` across all genes.
@@ -568,9 +565,9 @@ pub(crate) fn eval_sample_rows_at_key(
         .filter(|r| (r.key.chrom_id(), r.key.donor_pos()) == (cid, d))
         .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
     let c_lo = rows.partition_point(|r| r.key.chrom_id() < cid);
-    let (a_sum, u_a) = rows[c_lo..]
+    let c_hi = rows.partition_point(|r| r.key.chrom_id() <= cid);
+    let (a_sum, u_a) = rows[c_lo..c_hi]
         .iter()
-        .take_while(|r| r.key.chrom_id() == cid)
         .find(|r| r.key.acceptor_pos() == a)
         .map_or((0, 0), |r| (r.acceptor_split_sum, r.unsplit_acceptor));
     let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
@@ -609,7 +606,7 @@ mod tests {
             gene_name: "G1".into(),
             chrom_id: 0,
             strand: SpliceStrand::Forward,
-            exons: vec![(1_000, 1_200), (8_000, 8_300)],
+            exons: vec![(1_000, 1_200), (100_000, 100_300)],
         };
         let t2 = QuantTranscript {
             transcript_id: "T2".into(),
@@ -628,7 +625,7 @@ mod tests {
         let spl = FragmentLocus {
             chrom_id: 0,
             start: 1_100,
-            end: 8_100,
+            end: 100_100,
             edit_distance: 0,
             is_spliced: true,
         };
@@ -641,7 +638,7 @@ mod tests {
         };
         assert_eq!(qidx.lookup_fragment_gene(&spl), Some(0));
         assert_eq!(qidx.lookup_fragment_gene(&nst), Some(1));
-        let key = PackedJunctionKey::new(0, 1_200, 8_000, SpliceStrand::Forward)
+        let key = PackedJunctionKey::new(0, 1_200, 100_000, SpliceStrand::Forward)
             .unwrap_or(PackedJunctionKey(0));
         let jrow = Fraser2JaccardRow {
             key,
@@ -654,6 +651,14 @@ mod tests {
             unsplit_acceptor: 0,
             jaccard: 1.0,
         };
+        let acc_snp = CalledVariant {
+            pos_0b: 100_100,
+            ref_count: 2,
+            alt_count: 18,
+            genotype: "1|0".into(),
+            phase_set_1b: Some(1),
+            ..CalledVariant::default()
+        };
         let sum = AlignBatchSummary {
             total_fragments: 4,
             mapped_fragments: 4,
@@ -663,7 +668,7 @@ mod tests {
             loci: vec![Some(spl), Some(spl), Some(spl), Some(nst)],
             jaccard_rows: vec![jrow],
             outrigger_events: OutriggerEventSummary::default(),
-            variant_calls: Vec::new(),
+            variant_calls: vec![acc_snp],
         };
         let recs = qidx.quantify_batch(&sum);
         let cpm_s: f64 = recs.iter().map(|r| r.cpm).sum();
