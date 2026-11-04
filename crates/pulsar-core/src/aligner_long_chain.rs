@@ -129,20 +129,11 @@ fn has_gtf_intron_near(
     dr: u32,
     intron_est: u32,
 ) -> bool {
-    let lo_d = g_prev;
-    let hi_d = g_prev.saturating_add(dr + 48);
-    let idx = donors.partition_point(|&(d, _, _)| d < lo_d);
-    let tol = 32 + (dr >> 2);
-    for &(d, a, _) in &donors[idx..] {
-        if d > hi_d {
-            break;
-        }
-        let len = a.saturating_sub(d);
-        if len.abs_diff(intron_est) <= tol {
-            return true;
-        }
-    }
-    false
+    let idx = donors.partition_point(|&(d, _, _)| d < g_prev);
+    donors[idx..]
+        .iter()
+        .take_while(|&&(d, _, _)| d <= g_prev.saturating_add(dr + 48))
+        .any(|&(d, a, _)| a.saturating_sub(d).abs_diff(intron_est) <= 32 + (dr >> 2))
 }
 
 fn group_into_exon_clusters(
@@ -235,12 +226,13 @@ fn rescue_5p_terminal_splice(chr: &IndexedChrom, seq: &[u8], clusters: &mut Vec<
     }
     if let Some((d, a, r_junc, _)) = best {
         (clusters[0].g_start, clusters[0].r_start) = (a, r_junc);
+        let step = r_junc.min(12).min(d);
         clusters.insert(
             0,
             ExonCluster {
-                r_start: r_junc.saturating_sub(12),
+                r_start: r_junc - step,
                 r_end: r_junc,
-                g_start: d.saturating_sub(12),
+                g_start: d - step,
                 g_end: d,
             },
         );
@@ -290,11 +282,15 @@ fn rescue_3p_terminal_splice(chr: &IndexedChrom, seq: &[u8], clusters: &mut Vec<
     {
         (last_mut.g_end, last_mut.r_end) = (d, r_junc);
         let g_lim = u32::try_from(chr.ref_seq.len()).unwrap_or(a);
+        let step = r_len
+            .saturating_sub(r_junc)
+            .min(12)
+            .min(g_lim.saturating_sub(a));
         clusters.push(ExonCluster {
             r_start: r_junc,
-            r_end: (r_junc + 12).min(r_len),
+            r_end: r_junc + step,
             g_start: a,
-            g_end: (a + 12).min(g_lim),
+            g_end: a + step,
         });
     }
 }
@@ -375,13 +371,9 @@ fn find_left_indel_hop(seq: &[u8], ref_seq: &[u8], r: usize, g: usize) -> Option
 
 fn find_right_indel_hop(seq: &[u8], ref_seq: &[u8], r: usize, g: usize) -> Option<(usize, usize)> {
     (1..=4).find_map(|sh| {
-        if match_win6(seq, r, ref_seq, g + sh) {
-            Some((1, 1 + sh))
-        } else if match_win6(seq, r + sh, ref_seq, g) {
-            Some((1 + sh, 1))
-        } else {
-            None
-        }
+        match_win6(seq, r, ref_seq, g + sh)
+            .then_some((1, 1 + sh))
+            .or_else(|| match_win6(seq, r + sh, ref_seq, g).then_some((1 + sh, 1)))
     })
 }
 
@@ -433,6 +425,7 @@ fn resolve_exon_chain_junctions(
     {
         push_span(&mut spans, cur_g_start, last.g_end);
     }
+    raw_juncs.truncate(spans.len().saturating_sub(1));
     let junctions = build_junction_records(&spans, &raw_juncs);
     (spans, junctions)
 }
@@ -645,4 +638,35 @@ pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32,
     }
     let is_gc = (ref_seq[d + 1] | 0x20) == b'c' || (ref_seq[a - 2] | 0x20) == b'g';
     (if is_gc { 5 } else { 10 }, strand)
+}
+
+pub(crate) fn find_exon_a_end_q_offset(
+    ref_seq: &[u8],
+    seq: &[u8],
+    span_a: &AlignedSpan,
+    q_est: usize,
+) -> Option<(usize, u32)> {
+    let match_at = |r: usize, qe: usize| {
+        (r >= 9 && r <= ref_seq.len() && seq.len() >= 9).then(|| {
+            (qe.saturating_sub(20).max(9)..=(qe + 20).min(seq.len()))
+                .filter(|&q| seq[q - 9..q].eq_ignore_ascii_case(&ref_seq[r - 9..r]))
+                .min_by_key(|&q| q.abs_diff(qe))
+        })?
+    };
+    if let Some(q) = match_at(span_a.end as usize, q_est) {
+        return Some((q, span_a.end));
+    }
+    (1..=28u32).find_map(|sh| {
+        let (d, du) = (
+            span_a.end.saturating_sub(sh),
+            span_a.end.saturating_sub(sh) as usize,
+        );
+        (d > span_a.start + 8
+            && du + 2 <= ref_seq.len()
+            && matches!(
+                [ref_seq[du] | 0x20, ref_seq[du + 1] | 0x20],
+                [b'g', b't' | b'c'] | [b'c' | b'a', b't']
+            ))
+        .then(|| match_at(du, q_est.saturating_sub(sh as usize)).map(|q| (q, d)))?
+    })
 }

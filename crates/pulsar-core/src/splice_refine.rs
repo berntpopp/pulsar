@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::{VariantSplicedIndex, align_long_read};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{
-    LongReadAlignment, insert_microexon_into_aln, scan_intron_for_microexon,
+    LongReadAlignment, find_exon_b_q_offset, insert_microexon_into_aln, populate_long_nm_fast,
+    scan_intron_for_microexon,
 };
+use crate::aligner_long_chain::find_exon_a_end_q_offset;
 use crate::aligner_long_cigar::{
-    find_exon_b_q_offset, is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar,
-    resize_span, sync_junction_anchors,
+    is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar, resize_span,
+    sync_junction_anchors,
 };
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
@@ -152,27 +154,33 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     cfg: &AlignConfig,
 ) -> SpliceRefineReport {
     let had_cigar: Vec<bool> = alignments
-        .iter()
-        .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
+        .iter_mut()
+        .map(|a| {
+            let had = a.as_ref().is_some_and(|x| !x.cigar.is_empty());
+            if let Some(x) = a.as_mut().filter(|_| !had) {
+                x.cigar.push(0);
+            }
+            had
+        })
         .collect();
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
-    if snapped_junctions > 0 && had_cigar.iter().any(|&h| h) {
-        for ((read, aln_opt), &had) in reads.iter().zip(alignments.iter_mut()).zip(&had_cigar) {
-            if had
-                && let Some(aln) = aln_opt.as_mut()
-                && aln.cigar.is_empty()
-                && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
-            {
-                populate_long_alignment_cigar(
-                    &chr.ref_seq,
-                    &orient_seq(read.as_ref(), aln.is_rc),
-                    aln,
-                );
+    reads
+        .par_iter()
+        .zip(alignments.par_iter_mut())
+        .zip(had_cigar.par_iter())
+        .for_each(|((read, aln_opt), &had)| {
+            let Some(aln) = aln_opt.as_mut() else { return };
+            if !aln.cigar.is_empty() {
+                return aln.cigar.truncate(usize::from(had) * usize::MAX);
             }
-        }
-    }
+            if let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) {
+                let seq = orient_seq(read.as_ref(), aln.is_rc);
+                let f = [populate_long_nm_fast, populate_long_alignment_cigar][usize::from(had)];
+                f(&chr.ref_seq, &seq, aln);
+            }
+        });
     let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
     SpliceRefineReport {
         snapped_junctions,
@@ -290,44 +298,59 @@ fn build_consensus_junctions(
     (junc_counts, consensus)
 }
 
+type MicroExonCand = (usize, (u32, u32), (u32, u32), SpliceStrand);
+
 /// Stage 2: Seedless `AG..GT` Gap-Bridge Micro-Exon Scanner (`6..=30 bp` internal micro-exons).
 pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
-    let cands: Vec<_> = reads
+    let cands: Vec<Option<Vec<MicroExonCand>>> = reads
         .par_iter()
         .zip(alignments.par_iter())
         .map(|(read, aln_opt)| {
             let aln = aln_opt.as_ref()?;
             let chr = index.chroms.get(usize::from(aln.chrom_id))?;
-            let seq = orient_seq(read.as_ref(), aln.is_rc);
-            find_read_microexon(&chr.ref_seq, &seq, aln)
-                .map(|(i, me_pos, me_end, st)| (aln.chrom_id, i, me_pos, me_end, st))
+            Some(find_read_microexon(
+                &chr.ref_seq,
+                &orient_seq(read.as_ref(), aln.is_rc),
+                aln,
+            ))
         })
         .collect();
     let mut counts: FxHashMap<(u8, u32, u32), u32> = FxHashMap::default();
-    for &(cid, _, me_pos, me_end, _) in cands.iter().flatten() {
-        *counts.entry((cid, me_pos, me_end)).or_insert(0) += 1;
+    for (aln_opt, rc) in alignments.iter().zip(&cands) {
+        if let (Some(aln), Some(rc)) = (aln_opt, rc) {
+            for &(_, _, (me_pos, me_end), _) in rc {
+                *counts.entry((aln.chrom_id, me_pos, me_end)).or_insert(0) += 1;
+            }
+        }
     }
     let mut recovered = 0usize;
-    for ((read, aln_opt), cand_opt) in reads.iter().zip(alignments.iter_mut()).zip(cands) {
-        if let (Some(aln), Some((cid, i, me_pos, me_end, st))) = (aln_opt.as_mut(), cand_opt)
-            && let Some(chr) = index.chroms.get(usize::from(cid))
+    for (aln_opt, rc) in alignments.iter_mut().zip(cands) {
+        if let (Some(aln), Some(rc)) = (aln_opt.as_mut(), rc)
+            && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
         {
-            let is_gtf = chr
-                .annotated_acceptors
-                .binary_search_by_key(&me_pos, |&(a, _, _)| a)
-                .is_ok()
-                && chr
-                    .annotated_donors
-                    .binary_search_by_key(&me_end, |&(d, _, _)| d)
-                    .is_ok();
-            if counts.get(&(cid, me_pos, me_end)).copied().unwrap_or(0) >= 2 || is_gtf {
-                insert_microexon_into_aln(aln, i, me_pos, me_end, st);
-                let seq = orient_seq(read.as_ref(), aln.is_rc);
-                populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
+            let has =
+                |v: &[(u32, u32, SpliceStrand)], k| v.binary_search_by_key(&k, |x| x.0).is_ok();
+            let mut any = false;
+            for (i, bounds, me, st) in rc.into_iter().rev() {
+                let is_gtf =
+                    has(&chr.annotated_acceptors, me.0) && has(&chr.annotated_donors, me.1);
+                if counts
+                    .get(&(aln.chrom_id, me.0, me.1))
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2
+                    || is_gtf
+                {
+                    insert_microexon_into_aln(aln, i, bounds, me, st);
+                    any = true;
+                }
+            }
+            if any {
+                aln.cigar.clear();
                 recovered += 1;
             }
         }
@@ -335,20 +358,18 @@ pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
     recovered
 }
 
-fn find_read_microexon(
-    ref_seq: &[u8],
-    seq: &[u8],
-    aln: &LongReadAlignment,
-) -> Option<(usize, u32, u32, SpliceStrand)> {
+fn find_read_microexon(ref_seq: &[u8], seq: &[u8], aln: &LongReadAlignment) -> Vec<MicroExonCand> {
+    let mut out = Vec::new();
     if aln.spans.len() < 2 || aln.junctions.is_empty() {
-        return None;
+        return out;
     }
     let mut q_cursor = aln.q_start as usize;
     let n_pairs = aln.junctions.len().min(aln.spans.len().saturating_sub(1));
     for i in 0..n_pairs {
         let (span_a, span_b) = (aln.spans[i], aln.spans[i + 1]);
         let len_a = (span_a.end - span_a.start) as usize;
-        let Some(q_after_a) = find_exon_a_end_q_offset(ref_seq, seq, &span_a, q_cursor + len_a)
+        let Some((q_after_a, d_a)) =
+            find_exon_a_end_q_offset(ref_seq, seq, &span_a, q_cursor + len_a)
         else {
             q_cursor = q_cursor.saturating_add(len_a);
             continue;
@@ -356,27 +377,22 @@ fn find_read_microexon(
         if q_after_a + 12 >= seq.len() {
             break;
         }
-        let Some(qb) = find_exon_b_q_offset(ref_seq, seq, &span_b, q_after_a) else {
+        let Some((qb, a_b)) = find_exon_b_q_offset(ref_seq, seq, &span_b, q_after_a) else {
             q_cursor = q_after_a;
             continue;
         };
         let micro_len = qb.saturating_sub(q_after_a);
         let st = aln.junctions[i].strand;
         if (6..=30).contains(&micro_len)
-            && let Some(me_pos) = scan_intron_for_microexon(
-                ref_seq,
-                span_a.end,
-                span_b.start,
-                &seq[q_after_a..qb],
-                st,
-            )
+            && let Some(me_pos) =
+                scan_intron_for_microexon(ref_seq, d_a, a_b, &seq[q_after_a..qb], st)
         {
             let me_end = me_pos + u32::try_from(micro_len).unwrap_or(0);
-            return Some((i, me_pos, me_end, st));
+            out.push((i, (d_a, a_b), (me_pos, me_end), st));
         }
-        q_cursor = qb;
+        q_cursor = qb.saturating_sub((a_b - span_b.start) as usize);
     }
-    None
+    out
 }
 
 type PartnerMap = FxHashMap<(u8, u32), Vec<(u32, SpliceStrand, u32)>>;
@@ -421,8 +437,8 @@ pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
             let seq = orient_seq(read.as_ref(), aln.is_rc);
             let rescued = try_rescue_right_softclip(&chr.ref_seq, &seq, aln, &novel_donors)
                 | try_rescue_left_softclip(&chr.ref_seq, &seq, aln, &novel_acceptors);
-            if rescued && !aln.cigar.is_empty() {
-                populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
+            if rescued {
+                aln.cigar.clear();
             }
             rescued.then_some(1usize)
         })
@@ -680,19 +696,4 @@ fn aln_query_bounds(aln: &LongReadAlignment, seq_len: usize) -> (usize, usize) {
     let sum_len: usize = aln.spans.iter().map(|s| (s.end - s.start) as usize).sum();
     let q_end = [q_start + sum_len, aln.q_end as usize][usize::from(aln.q_end > aln.q_start)];
     (q_start, q_end.min(seq_len))
-}
-
-fn find_exon_a_end_q_offset(
-    ref_seq: &[u8],
-    seq: &[u8],
-    span_a: &AlignedSpan,
-    q_est: usize,
-) -> Option<usize> {
-    let r = span_a.end as usize;
-    if r < 9 || r > ref_seq.len() || seq.len() < 9 {
-        return None;
-    }
-    (q_est.saturating_sub(20).max(9)..=(q_est + 20).min(seq.len()))
-        .filter(|&q| seq[q - 9..q].eq_ignore_ascii_case(&ref_seq[r - 9..r]))
-        .min_by_key(|&q| q.abs_diff(q_est))
 }
