@@ -100,7 +100,8 @@ fn two_stage_radix_bin_in_pool(
     keys: &[BucketSortKey],
     cfg: BinningConfig,
 ) -> ShardedBucketWorkspace {
-    let num_buckets = 1usize << cfg.num_buckets_log2;
+    let log2 = cfg.num_buckets_log2.clamp(1, 20);
+    let num_buckets = 1usize << log2;
     let threads = rayon::current_num_threads().max(1);
     let chunk_len = keys.len().div_ceil(threads).max(1_024);
 
@@ -112,7 +113,7 @@ fn two_stage_radix_bin_in_pool(
         .par_chunks(chunk_len)
         .map_init(
             || (vec![zero_block; num_buckets], vec![0u8; num_buckets]),
-            |(wc_buf, fill), chunk| scatter_chunk_wc(chunk, cfg.num_buckets_log2, wc_buf, fill),
+            |(wc_buf, fill), chunk| scatter_chunk_wc(chunk, log2, wc_buf, fill),
         )
         .collect();
 
@@ -283,10 +284,11 @@ pub fn atomic_cursor_bin_baseline(
         return Vec::new();
     }
     run_in_thread_pool(cfg.num_threads, || {
-        let num_buckets = 1usize << cfg.num_buckets_log2;
+        let log2 = cfg.num_buckets_log2.clamp(1, 20);
+        let num_buckets = 1usize << log2;
         let counts: Vec<AtomicUsize> = (0..num_buckets).map(|_| AtomicUsize::new(0)).collect();
         keys.par_iter().for_each(|k| {
-            counts[k.primary_bucket(cfg.num_buckets_log2)].fetch_add(1, Ordering::Relaxed);
+            counts[k.primary_bucket(log2)].fetch_add(1, Ordering::Relaxed);
         });
 
         let mut totals = Vec::with_capacity(num_buckets);
@@ -304,8 +306,7 @@ pub fn atomic_cursor_bin_baseline(
         let placed: Vec<(usize, BucketSortKey)> = keys
             .par_iter()
             .map(|&k| {
-                let dst =
-                    cursors[k.primary_bucket(cfg.num_buckets_log2)].fetch_add(1, Ordering::Relaxed);
+                let dst = cursors[k.primary_bucket(log2)].fetch_add(1, Ordering::Relaxed);
                 (dst, k)
             })
             .collect();
@@ -348,5 +349,13 @@ mod tests {
         for w in ws.sorted_keys.windows(2) {
             assert!((w[0].sort_key, w[0].frag_id) <= (w[1].sort_key, w[1].frag_id));
         }
+        let clamped = two_stage_radix_bin(
+            &keys[..16],
+            BinningConfig {
+                num_buckets_log2: 0,
+                ..cfg
+            },
+        );
+        assert_eq!(clamped.sorted_keys.len(), 16);
     }
 }

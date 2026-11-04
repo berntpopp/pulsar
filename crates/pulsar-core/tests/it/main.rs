@@ -347,3 +347,155 @@ fn fuzz_ed_cascade_and_single_query_match_scalar_oracle() {
     }
     assert_eq!((bad_single, bad_casc), (0, 0));
 }
+
+#[test]
+fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+        align_paired_batch,
+    };
+    use pulsar_core::seq::mix64;
+    use pulsar_core::splicing::SpliceStrand;
+
+    let mut seq: Vec<u8> = (0..4_000u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
+        .collect();
+    seq[1_200..1_202].copy_from_slice(b"GT");
+    seq[1_598..1_600].copy_from_slice(b"AG");
+    let flip = |b: u8| if (b | 0x20) == b'a' { b'G' } else { b'A' };
+    let (alt_in, alt_ex2) = (flip(seq[1_350]), flip(seq[1_630]));
+    let snps = [
+        IndexSnp {
+            chrom_id: 0,
+            pos_0b: 1_350,
+            alt_base: alt_in,
+        },
+        IndexSnp {
+            chrom_id: 0,
+            pos_0b: 1_630,
+            alt_base: alt_ex2,
+        },
+        IndexSnp {
+            chrom_id: 0,
+            pos_0b: 1_120,
+            alt_base: seq[1_120] | 0x20,
+        },
+    ];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_000, 1_200), (1_600, 1_900)],
+    }];
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &txs);
+    assert_eq!(idx.chroms[0].het_snps, vec![1_350, 1_630]);
+
+    let mut alt_seq = seq.clone();
+    (alt_seq[1_350], alt_seq[1_630]) = (alt_in, alt_ex2);
+    let r1_raw = [&alt_seq[1_140..1_200], &alt_seq[1_600..1_660]].concat();
+    let r1_sp = PackedRead2Bit::from_ascii(&r1_raw, &[b'I'; 120]);
+    let r2_in = PackedRead2Bit::from_ascii(&alt_seq[1_320..1_420], &[b'I'; 100]).revcomp();
+    let cfg = AlignConfig::default();
+    let batch = align_paired_batch(&idx, &vec![(r1_sp, r2_in); 4], &cfg);
+    assert_eq!((batch.mapped_fragments, batch.variant_calls.len()), (4, 2));
+    assert!(
+        batch
+            .variant_calls
+            .iter()
+            .all(|v| (v.ref_count, v.alt_count) == (0, 4))
+    );
+
+    let r1_ref = PackedRead2Bit::from_ascii(&seq[1_580..1_680], &[b'I'; 100]);
+    let r2_ref = PackedRead2Bit::from_ascii(&seq[1_700..1_800], &[b'I'; 100]).revcomp();
+    let m1_ref = align_pair_mates(&idx, &r1_ref, &r2_ref, &cfg).0.unwrap();
+    assert_eq!((m1_ref.alt_matches, m1_ref.nm()), (0x80, 0));
+}
+
+#[test]
+fn virtual_lq_concordant_mate_tiebreak_nh_dedup_and_rna_u() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+    };
+    use pulsar_core::seq::mix64;
+    use pulsar_core::splicing::SpliceStrand;
+
+    let mut seq: Vec<u8> = (0..12_000u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
+        .collect();
+    seq[1_200..1_202].copy_from_slice(b"GT");
+    seq[1_598..1_600].copy_from_slice(b"AG");
+    let paralog = seq[8_000..8_500].to_vec();
+    seq[2_500..3_000].copy_from_slice(&paralog);
+    let txs = [
+        vec![(1_000, 1_200), (1_600, 1_900)],
+        vec![(2_500, 2_760), (2_820, 3_000)],
+        vec![(2_510, 2_760), (2_820, 2_990)],
+    ]
+    .map(|exons| IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons,
+    });
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+    let mut r_virt = [&seq[1_140..1_200], &seq[1_600..1_640]].concat();
+    r_virt[98] = if r_virt[98] == b'A' { b'G' } else { b'A' };
+    let mut q_virt = [b'I'; 100];
+    q_virt[20] = b'#';
+    let r2_ref = PackedRead2Bit::from_ascii(&seq[1_700..1_800], &[b'I'; 100]).revcomp();
+    let cfg = AlignConfig {
+        max_intron_len: 1_000,
+        ..AlignConfig::default()
+    };
+    let m_v = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_virt, &q_virt),
+        &r2_ref,
+        &cfg,
+    )
+    .0
+    .unwrap();
+    assert_eq!((m_v.span_cnt, m_v.junc_cnt, m_v.soft_clipped), (2, 1, 0));
+    assert_eq!(m_v.edit_distance, 1);
+
+    let r1_u = PackedRead2Bit::from_ascii(&seq[7_850..7_950], &[b'I'; 100]);
+    let r2_t = PackedRead2Bit::from_ascii(&seq[8_100..8_200], &[b'I'; 100]).revcomp();
+    let (m1_p, m2_p) = align_pair_mates(&idx, &r1_u, &r2_t, &cfg);
+    let (a_p, b_p) = (m1_p.unwrap(), m2_p.unwrap());
+    assert_eq!((a_p.start_pos(), b_p.start_pos()), (7_850, 8_100));
+    assert_eq!((a_p.nh, b_p.nh), (2, 2));
+}
+
+#[test]
+fn rna_u_reference_contig_seeds_and_verifies_with_zero_edits() {
+    use pulsar_core::aligner::{AlignConfig, IndexContig, VariantSplicedIndex, align_pair_mates};
+    use pulsar_core::seq::mix64;
+
+    let rna_ref: Vec<u8> = (0..400u64)
+        .map(|i| match b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize] {
+            b'T' if i % 2 == 0 => b'U',
+            b'T' => b'u',
+            b => b,
+        })
+        .collect();
+    let rna_ctg = [IndexContig {
+        name: "rna".into(),
+        seq: rna_ref.clone(),
+    }];
+    let rna_idx = VariantSplicedIndex::build(&rna_ctg, &[], &[]);
+    let (u1, u2) = (
+        PackedRead2Bit::from_ascii(&rna_ref[20..120], &[b'I'; 100]),
+        PackedRead2Bit::from_ascii(&rna_ref[200..300], &[b'I'; 100]).revcomp(),
+    );
+    let (mu1, mu2) = align_pair_mates(&rna_idx, &u1, &u2, &AlignConfig::default());
+    assert_eq!(
+        (mu1.unwrap().edit_distance, mu2.unwrap().edit_distance),
+        (0, 0)
+    );
+}

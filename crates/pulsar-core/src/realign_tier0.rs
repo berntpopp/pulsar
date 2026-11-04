@@ -89,7 +89,7 @@ pub(crate) fn tier0_scalar_one(
 ) {
     let m = usize::from(q.read.len);
     let delta = usize::from(q.stagger_offset);
-    if m == 0 || delta + m > usize::from(tpl.len) {
+    if m == 0 || delta + m > tpl.valid_len() {
         return;
     }
     let mut errs = 0u32;
@@ -177,7 +177,7 @@ unsafe fn tier0_u64x8_avx512(
     for l in 0..8 {
         let d = usize::from(batch[l].stagger_offset);
         let m = usize::from(batch[l].read.len);
-        fits_tpl[l] = m > 0 && d + m <= usize::from(tpl.len);
+        fits_tpl[l] = m > 0 && d + m <= tpl.valid_len();
         q_word_idx[l] = (d >> 6) as u64;
         bit_shifts[l] = (d & 63) as u64;
     }
@@ -337,7 +337,7 @@ pub(crate) fn try_tier1a_microwfa_k3(
     let b = usize::from(band);
     let delta = usize::from(q.stagger_offset);
     let t_start = delta.saturating_sub(b);
-    let t_end = (delta + m + b).min(usize::from(tpl.len));
+    let t_end = (delta + m + b).min(tpl.valid_len());
     if t_end <= t_start || b > 12 {
         return None;
     }

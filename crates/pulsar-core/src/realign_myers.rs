@@ -90,7 +90,7 @@ fn myers192_scalar_one(tpl: &SplicedLocusTemplate, q: &BucketReadQuery, band: u8
     let b = usize::from(band);
     let delta = usize::from(q.stagger_offset);
     let t_start = delta.saturating_sub(b);
-    let t_end = (delta + m + b).min(usize::from(tpl.len));
+    let t_end = (delta + m + b).min(tpl.valid_len());
     if t_start >= t_end {
         #[expect(clippy::cast_possible_truncation, reason = "m <= 192 fits in u8")]
         return m as u8;
@@ -205,7 +205,7 @@ unsafe fn tier1b_myers192_u64x8_avx512(
         scores_init[l] = m as u64;
         let d = usize::from(batch[l].stagger_offset);
         let ts = d.saturating_sub(b);
-        let te = (d + m + b).min(usize::from(tpl.len));
+        let te = (d + m + b).min(tpl.valid_len());
         t_starts[l] = ts;
         t_lens[l] = te.saturating_sub(ts);
         max_steps = max_steps.max(t_lens[l]);
