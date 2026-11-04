@@ -5,9 +5,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
-use flate2::read::MultiGzDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::{Compression, Crc};
+use flate2::{Compression, Crc, read::MultiGzDecoder, write::DeflateEncoder};
 use pulsar_core::aligner::MateAlignment;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
@@ -59,7 +57,10 @@ fn bad_bam(msg: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg)
 }
 
+const STAR_MAX_D_LEN: u32 = 20;
+
 /// Read all primary alignments (`(flag & 0x904) == 0`) from a BAM file and group mates by `(qname, chrom_id)`.
+/// Non-zero `max_indel_bridge` bridges intra-exon `D` deletions up to `max_indel_bridge.max(STAR_MAX_D_LEN)`.
 pub fn read_bam_fragments(
     path: &Path,
     max_indel_bridge: u32,
@@ -295,14 +296,12 @@ fn decode_cigar_blocks(
                 rc = rc.saturating_add(len);
                 bm = bm.saturating_add(len);
             }
-            2 if bm > 0 && max_indel_bridge > 0 && len <= max_indel_bridge.max(20) => {
+            2 if bm > 0 && max_indel_bridge > 0 && len <= max_indel_bridge.max(STAR_MAX_D_LEN) => {
                 rc = rc.saturating_add(len);
             }
             2 | 3 => {
-                let (la, next_rc) = (
-                    u16::try_from(bm).unwrap_or(u16::MAX),
-                    rc.saturating_add(len),
-                );
+                let la = u16::try_from(bm).unwrap_or(u16::MAX);
+                let next_rc = rc.saturating_add(len);
                 flush_cigar_span((rc, bs, bm, strand), &mut s, &mut p, &mut j);
                 if op == 3 && len > 0 {
                     p.push((rc, next_rc, la));

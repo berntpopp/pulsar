@@ -303,8 +303,7 @@ fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
 
 #[test]
 fn offline_vcf_gt_mnp_and_gtf_par_transcript_tests() -> std::io::Result<()> {
-    let pid = std::process::id();
-    let vcf_tmp = std::env::temp_dir().join(format!("pulsar_unit_{pid}.vcf"));
+    let tmp = std::env::temp_dir().join(format!("pulsar_unit_{}.tmp", std::process::id()));
     let vcf_body = "\
 ##fileformat=VCFv4.3
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
@@ -320,13 +319,13 @@ chr1\t60\t.\tACG\tA\t60\tPASS\t.\tGT\t0/1
 chr1\t70\t.\tAT\tA,GT\t60\tPASS\t.
 chr1\t80\t.\tAT\tA,CT\t60\tPASS\t.\tGT\t1/2
 chr1\t90\t.\tA\tC,G\t60\tPASS\t.\tGT\t1|2
+chr1\t95\t.\tA\tC\t60\tPASS\t.\tGT\t1|1
 ";
-    fs::write(&vcf_tmp, vcf_body)?;
-    let vset = read_vcf_variants(&vcf_tmp).map_err(std::io::Error::other)?;
-    let _ = fs::remove_file(&vcf_tmp);
-    let snps = vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default();
+    fs::write(&tmp, vcf_body)?;
+    let vset = read_vcf_variants(&tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&tmp);
     assert_eq!(
-        snps,
+        vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default(),
         vec![
             (29, b'G', b'a'),
             (39, b'T', b'C'),
@@ -335,10 +334,10 @@ chr1\t90\t.\tA\tC,G\t60\tPASS\t.\tGT\t1|2
             (79, b'A', b'C'),
             (89, b'A', b'C'),
             (89, b'A', b'g'),
+            (94, b'A', b'C'),
         ]
     );
 
-    let gtf_tmp = std::env::temp_dir().join(format!("pulsar_unit_{pid}.gtf"));
     let gtf_body = "\
 chrX\tENSEMBL\texon\t101\t200\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 chrX\tENSEMBL\texon\t301\t400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
@@ -346,9 +345,9 @@ chrY\tENSEMBL\texon\t1001\t1100\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"E
 chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 ";
-    fs::write(&gtf_tmp, gtf_body)?;
-    let (txs, juncs) = read_gtf_transcripts(&gtf_tmp).map_err(std::io::Error::other)?;
-    let _ = fs::remove_file(&gtf_tmp);
+    fs::write(&tmp, gtf_body)?;
+    let (txs, juncs) = read_gtf_transcripts(&tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&tmp);
     let ids: Vec<(&str, &str)> = txs.iter().map(|t| (&*t.transcript_id, &*t.chrom)).collect();
     assert_eq!(
         ids,

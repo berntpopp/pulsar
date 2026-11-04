@@ -79,10 +79,9 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
         let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
         let a1 = parts.next().flatten().unwrap_or(0);
         let a2 = parts.next().flatten().unwrap_or(0);
-        let h2_idx = phased.then_some(a2).filter(|&i| i > 0);
         let indices = if a1 == a2 { [a1, 0] } else { [a1, a2] };
         for idx in indices.into_iter().filter(|&i| i > 0) {
-            let on_h2 = phased && h2_idx == Some(idx);
+            let on_h2 = phased && idx == a2 && idx != a1;
             if let Some(alt) = alt_s.split(',').nth(idx - 1).filter(|a| is_valid_alt(a)) {
                 insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), on_h2));
             }
