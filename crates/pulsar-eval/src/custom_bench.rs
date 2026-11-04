@@ -16,12 +16,13 @@ use pulsar_core::splicing::{
     AlignedSpan, Fraser2CohortOutlier, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
 };
-use pulsar_io::bam_min::write_paired_bam_file;
+use pulsar_io::bam_min::write_paired_bam_file_with_rg_and_cl;
 use pulsar_io::cram::write_paired_cram_file;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::FastaContig;
 use pulsar_io::ga4gh::{
-    Fraser2SpliceRecord, append_paired_sam_records, build_fraser2_records, format_fraser2_tsv,
+    Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
+    format_fraser2_tsv,
 };
 use pulsar_io::hugepage::write_pidx_raw_tables;
 use rustc_hash::FxHashMap;
@@ -261,6 +262,7 @@ fn stream_align_and_write_outputs(
     index: &VariantSplicedIndex,
 ) -> Result<AlignBatchSummary, EvalError> {
     let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+    let rg_id = rg.and_then(extract_rg_id);
     let mut sam_writer = spec
         .out_sam
         .as_deref()
@@ -268,13 +270,15 @@ fn stream_align_and_write_outputs(
         .transpose()?;
     let chr_names: Vec<&str> = fa_contigs.iter().map(|c| c.name.as_str()).collect();
     // shortcut: BAM/CRAM writers sort all records in memory
-    let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
-    let (mut bam_pairs, mut bam_mates) = (Vec::new(), Vec::new());
+    let (keep_bam, mut bam_pairs, mut bam_mates) = (
+        spec.out_bam.is_some() || spec.out_cram.is_some(),
+        Vec::new(),
+        Vec::new(),
+    );
     let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
         min_anchor: spec.align_cfg.min_splice_anchor,
     });
-    let mut summary = AlignBatchSummary::default();
-    let mut sam_buf = String::with_capacity(64 * 1024);
+    let (mut summary, mut sam_buf) = (AlignBatchSummary::default(), String::with_capacity(65_536));
     for (r1_p, r2_p) in &spec.fastq_pairs {
         for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, |chunk| {
             let mates: Vec<_> = chunk
@@ -291,7 +295,8 @@ fn stream_align_and_write_outputs(
                 sam_buf.clear();
                 for (p, (m1, m2)) in chunk.iter().zip(&mates) {
                     let pair = (m1.as_ref(), m2.as_ref());
-                    append_paired_sam_records(&mut sam_buf, p, pair, &chr_names);
+                    let id = rg_id.as_deref();
+                    append_paired_sam_records_with_rg(&mut sam_buf, p, pair, &chr_names, id);
                 }
                 w.write_all(sam_buf.as_bytes())
                     .map_err(|s| io_file_err(sam_p, s))?;
@@ -307,7 +312,7 @@ fn stream_align_and_write_outputs(
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
     if let Some(bam_p) = &spec.out_bam {
-        write_paired_bam_file(bam_p, fa_contigs, &bam_pairs, &bam_mates)?;
+        write_paired_bam_file_with_rg_and_cl(bam_p, fa_contigs, &bam_pairs, &bam_mates, (rg, pg))?;
     }
     if let Some(cram_p) = &spec.out_cram {
         write_paired_cram_file(cram_p, fa_contigs, &bam_pairs, &bam_mates)?;

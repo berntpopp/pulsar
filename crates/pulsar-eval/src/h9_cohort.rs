@@ -360,7 +360,7 @@ fn run_h9a_hg002_giab(
     let callable = build_callable_rna_bed(&giab_hc, &rna_spans);
     let raw_dir = repo_root.join("results/raw");
     let (query_vcf, callable_bed) =
-        write_hg002_artifacts(&raw_dir, contig_names, &ph, &callable.dp4_intervals);
+        write_hg002_artifacts(&raw_dir, contig_names, &ph, &callable.dp4_intervals)?;
     let p_vcf = h9_dir.join("HG002_GRCh38_v4.2.1_phased.vcf.gz");
     let truth_vcf = if p_vcf.exists() {
         p_vcf
@@ -618,7 +618,7 @@ fn run_h9c_pe_cohort(
         ..Fraser2OutlierConfig::default()
     };
     let (uniq_j, outliers) = recompute_cohort_beta_binomial(&cohort_rows, &fcfg);
-    write_h9_outliers_tsv(repo_root, index, &samples, &outliers);
+    write_h9_outliers_tsv(repo_root, index, &samples, &outliers)?;
     Ok((samples, uniq_j, outliers.len()))
 }
 

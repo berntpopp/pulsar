@@ -13,6 +13,8 @@ import argparse
 import gzip
 import hashlib
 import json
+import shutil
+import subprocess
 import sys
 import tomllib
 import urllib.request
@@ -43,17 +45,34 @@ def download_url(url: str, dest: Path, subsample_reads: int | None = None) -> No
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         if subsample_reads is not None:
+            if shutil.which("gzip") is None:
+                raise RuntimeError(
+                    "GNU 'gzip' binary is required in PATH for reproducible subsample_reads compression"
+                )
             n_lines = subsample_reads * 4
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                with (
-                    gzip.GzipFile(fileobj=resp) as gz_in,
-                    gzip.open(tmp, "wb", compresslevel=1) as gz_out,
-                ):
+            with (
+                urllib.request.urlopen(req, timeout=180) as resp,
+                gzip.GzipFile(fileobj=resp) as gz_in,
+                tmp.open("wb") as out_fh,
+            ):
+                proc = subprocess.Popen(
+                    ["gzip", "-1", "-n"],
+                    stdin=subprocess.PIPE,
+                    stdout=out_fh,
+                )
+                try:
+                    assert proc.stdin is not None
                     for _ in range(n_lines):
                         line = gz_in.readline()
                         if not line:
                             break
-                        gz_out.write(line)
+                        proc.stdin.write(line)
+                finally:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                    rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"gzip -1 -n exited with code {rc}")
         else:
             with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
                 while chunk := resp.read(65536):

@@ -155,7 +155,7 @@ pub fn load_cached_pe_sample(
     for l in lines.filter(|l| !l.is_empty()) {
         rows.push(parse_jaccard_row_line(l)?);
     }
-    Some((sample, rows))
+    (rows.len() == sample.jaccard_junctions).then_some((sample, rows))
 }
 
 fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardRow]) -> String {
@@ -327,13 +327,23 @@ fn classify_junction_and_motif(
 }
 
 /// Persist significant `FRASER 2.0` Beta-Binomial cohort outlier calls to `results/raw/H9_cohort_outliers.tsv`.
+///
+/// # Errors
+/// Returns [`EvalError`] if creating `results/raw` or writing `H9_cohort_outliers.tsv` fails.
 pub fn write_h9_outliers_tsv(
     repo_root: &Path,
     index: &VariantSplicedIndex,
     samples: &[PeWholeGenomeSample],
     outliers: &[Fraser2CohortOutlier],
-) {
-    let dst = repo_root.join("results/raw/H9_cohort_outliers.tsv");
+) -> Result<(), EvalError> {
+    let raw_dir = repo_root.join("results/raw");
+    std::fs::create_dir_all(&raw_dir).map_err(|source| {
+        EvalError::Io(pulsar_io::error::IoError::File {
+            path: raw_dir.clone(),
+            source,
+        })
+    })?;
+    let dst = raw_dir.join("H9_cohort_outliers.tsv");
     let mut out = String::with_capacity(256 + outliers.len() * 128);
     let _ = writeln!(
         out,
@@ -376,7 +386,8 @@ pub fn write_h9_outliers_tsv(
             o.padj_fdr
         );
     }
-    let _ = std::fs::write(dst, out);
+    std::fs::write(&dst, out)
+        .map_err(|source| EvalError::Io(pulsar_io::error::IoError::File { path: dst, source }))
 }
 
 #[cfg(test)]

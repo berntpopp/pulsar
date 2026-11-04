@@ -28,18 +28,60 @@ pub struct JunctionSetComparison {
     pub relaxed_tol10bp_f1: f64,
 }
 
-fn has_junction_within_tol(
-    sorted: &[(u8, u32, u32)],
-    (c, d, a): (u8, u32, u32),
+fn match_one_junction<C: Ord>(
+    targets: &[(C, u32, u32)],
+    matched: &mut [bool],
+    (c, d, a): &(C, u32, u32),
     tol_bp: u32,
 ) -> bool {
-    let lo_d = d.saturating_sub(tol_bp);
-    let hi_d = d.saturating_add(tol_bp);
-    let start = sorted.partition_point(|&(sc, sd, _)| (sc, sd) < (c, lo_d));
-    sorted[start..]
-        .iter()
-        .take_while(|&&(sc, sd, _)| sc == c && sd <= hi_d)
-        .any(|&(_, _, sa)| sa.abs_diff(a) <= tol_bp)
+    let (lo_d, hi_d) = (d.saturating_sub(tol_bp), d.saturating_add(tol_bp));
+    let start = targets.partition_point(|(tc, td, _)| (tc, *td) < (c, lo_d));
+    let mut best: Option<(usize, u32)> = None;
+    for (off, (tc, td, ta)) in targets[start..].iter().enumerate() {
+        if tc != c || *td > hi_d {
+            break;
+        }
+        let idx = start + off;
+        let da = ta.abs_diff(*a);
+        if !matched[idx] && da <= tol_bp {
+            let dist = td.abs_diff(*d) + da;
+            if best.is_none_or(|(_, b)| dist < b) {
+                best = Some((idx, dist));
+            }
+        }
+    }
+    best.is_some_and(|(idx, _)| {
+        matched[idx] = true;
+        true
+    })
+}
+
+fn count_1to1_matches<C: Ord>(
+    queries: &[(C, u32, u32)],
+    targets: &[(C, u32, u32)],
+    tol_bp: u32,
+) -> usize {
+    if tol_bp == 0 {
+        return queries
+            .iter()
+            .filter(|q| targets.binary_search(q).is_ok())
+            .count();
+    }
+    let (mut matched, mut q_done, mut hits) =
+        (vec![false; targets.len()], vec![false; queries.len()], 0);
+    for (qi, q) in queries.iter().enumerate() {
+        if let Ok(ti) = targets.binary_search(q)
+            && !matched[ti]
+        {
+            (matched[ti], q_done[qi], hits) = (true, true, hits + 1);
+        }
+    }
+    for (qi, q) in queries.iter().enumerate() {
+        if !q_done[qi] && match_one_junction(targets, &mut matched, q, tol_bp) {
+            hits += 1;
+        }
+    }
+    hits
 }
 
 /// Compare predicted `(chrom_id, donor, acceptor)` splice junctions against an oracle set (`#7`).
@@ -62,16 +104,9 @@ pub fn compute_junction_set_comparison(
     let mut oracle_sorted: Vec<(u8, u32, u32)> = oracle_set.iter().copied().collect();
     oracle_sorted.sort_unstable();
 
-    let relaxed_matches = pulsar_sorted
-        .iter()
-        .filter(|&&j| has_junction_within_tol(&oracle_sorted, j, 10))
-        .count();
-    let relaxed_recalled = oracle_sorted
-        .iter()
-        .filter(|&&j| has_junction_within_tol(&pulsar_sorted, j, 10))
-        .count();
-    let relaxed_precision = ratio_f64(relaxed_matches, pulsar_set.len());
-    let relaxed_recall = ratio_f64(relaxed_recalled, oracle_set.len());
+    let relaxed_tp = count_1to1_matches(&pulsar_sorted, &oracle_sorted, 10);
+    let relaxed_precision = ratio_f64(relaxed_tp, pulsar_set.len());
+    let relaxed_recall = ratio_f64(relaxed_tp, oracle_set.len());
     let relaxed_f1 = harmonic_f1(relaxed_precision, relaxed_recall);
 
     JunctionSetComparison {
@@ -81,8 +116,8 @@ pub fn compute_junction_set_comparison(
         exact_precision,
         exact_recall,
         exact_f1,
-        relaxed_tol10bp_matches: relaxed_matches,
-        relaxed_tol10bp_recalled: relaxed_recalled,
+        relaxed_tol10bp_matches: relaxed_tp,
+        relaxed_tol10bp_recalled: relaxed_tp,
         relaxed_tol10bp_precision: relaxed_precision,
         relaxed_tol10bp_recall: relaxed_recall,
         relaxed_tol10bp_f1: relaxed_f1,
@@ -122,7 +157,9 @@ impl TruthReadClass {
         } else if lower.contains("unspliced") {
             Self::Unspliced
         } else if introns.len() >= 2
-            && exon_spans[1..exon_spans.len().saturating_sub(1)]
+            && exon_spans
+                .get(1..exon_spans.len().saturating_sub(1))
+                .unwrap_or_default()
                 .iter()
                 .any(|&(s, e)| e.saturating_add(1).saturating_sub(s) <= 30)
         {
@@ -354,35 +391,6 @@ pub fn parse_truth_junctions_tsv(tsv_text: &str) -> Result<Vec<TruthJunctionReco
     Ok(out)
 }
 
-fn match_one_pred_junction(
-    truth_sorted: &[&(String, u32, u32)],
-    matched: &mut [bool],
-    (c, d, a): &(String, u32, u32),
-    tol_bp: u32,
-) -> bool {
-    let (lo_d, hi_d) = (d.saturating_sub(tol_bp), d.saturating_add(tol_bp));
-    let start =
-        truth_sorted.partition_point(|&&(ref tc, td, _)| (tc.as_str(), td) < (c.as_str(), lo_d));
-    let mut best: Option<(usize, u32)> = None;
-    for (off, &&(ref tc, td, ta)) in truth_sorted[start..].iter().enumerate() {
-        if tc != c || td > hi_d {
-            break;
-        }
-        let idx = start + off;
-        let da = ta.abs_diff(*a);
-        if !matched[idx] && da <= tol_bp {
-            let dist = td.abs_diff(*d) + da;
-            if best.is_none_or(|(_, b)| dist < b) {
-                best = Some((idx, dist));
-            }
-        }
-    }
-    best.is_some_and(|(idx, _)| {
-        matched[idx] = true;
-        true
-    })
-}
-
 /// Score predicted splice junctions against ground-truth junctions using 1-to-1 coordinate tolerance matching (`#7`, `#77`).
 #[must_use]
 #[expect(
@@ -395,25 +403,15 @@ pub fn score_junction_set(
     min_support: usize,
     tol_bp: u32,
 ) -> JunctionAccuracyMetrics {
-    let pred_set: Vec<&(String, u32, u32)> = pred
+    let pred_set: Vec<(&str, u32, u32)> = pred
         .iter()
         .filter(|&(_, &cnt)| cnt >= min_support)
-        .map(|(k, _)| k)
+        .map(|((c, d, a), _)| (c.as_str(), *d, *a))
         .collect();
-    let mut truth_sorted: Vec<&(String, u32, u32)> = truth.iter().collect();
+    let mut truth_sorted: Vec<(&str, u32, u32)> =
+        truth.iter().map(|(c, d, a)| (c.as_str(), *d, *a)).collect();
     truth_sorted.sort_unstable();
-    let mut matched = vec![false; truth_sorted.len()];
-    let tp = if tol_bp == 0 {
-        pred_set
-            .iter()
-            .filter(|&&k| truth_sorted.binary_search(&k).is_ok())
-            .count()
-    } else {
-        pred_set
-            .iter()
-            .filter(|&&k| match_one_pred_junction(&truth_sorted, &mut matched, k, tol_bp))
-            .count()
-    };
+    let tp = count_1to1_matches(&pred_set, &truth_sorted, tol_bp);
     let precision = ratio_f64(tp, pred_set.len());
     let recall = ratio_f64(tp, truth.len());
     JunctionAccuracyMetrics {
