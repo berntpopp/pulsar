@@ -13,12 +13,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def infer_gate_passed(data: dict) -> bool | None:
+    gate = data.get("gate_passed", data.get("pass"))
+    if gate is not None:
+        return bool(gate)
+    if "oracle_split_exact_parity" in data and "oracle_unsplit_exact_parity" in data:
+        return bool(
+            data.get("oracle_split_exact_parity")
+            and data.get("oracle_unsplit_exact_parity")
+            and data.get("inline_mfrags_per_sec", 0.0) > 0.0
+        )
+    return None
+
+
 def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
     pulsar_meta = prov.get("pulsar", {})
     git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
     bin_sha = pulsar_meta.get("binary_sha256", "n/a")
     host = prov.get("host", {}).get("hostname", "n/a")
-    verdict = "PASS" if data.get("gate_passed", data.get("pass")) else "FAIL"
+    verdict = "PASS" if infer_gate_passed(data) else "FAIL"
     lines = [
         f"# {stem} — Cluster Benchmark Report",
         "",
@@ -130,7 +143,7 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         prov_path = raw_json.with_name(raw_json.name + ".prov.json")
         prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
         hid = data.get("hypothesis_id", raw_json.stem)
-        gate = data.get("gate_passed", data.get("pass"))
+        gate = infer_gate_passed(data)
         md_file = out_dir / f"{raw_json.stem}.md"
         if gate is None and md_file.exists():
             md_txt = md_file.read_text(encoding="utf-8")

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=pulsar-h9-cohort
-#SBATCH --output=results/raw/slurm_h9_%j.out
-#SBATCH --error=results/raw/slurm_h9_%j.err
+#SBATCH --output=slurm_h9_%j.out
+#SBATCH --error=slurm_h9_%j.err
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --time=02:00:00
