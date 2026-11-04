@@ -120,7 +120,7 @@ pub(crate) fn tier0_scalar_one(
         errs += true_err.count_ones();
         alts += alt_hit.count_ones();
     }
-    let non_hp = m < 16 || ((q.read.seq_lo[0] ^ (q.read.seq_lo[0] >> 1)) & 0xFF) != 0;
+    let non_hp = has_non_homopolymer_5p(&q.read);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "errs <= 255 and alts <= 192"
@@ -280,6 +280,14 @@ struct Tier0LaneSummary {
 }
 
 #[inline]
+const fn has_non_homopolymer_5p(read: &PackedRead2Bit) -> bool {
+    read.len < 16
+        || (((read.seq_lo[0] ^ (read.seq_lo[0] >> 1)) | (read.seq_hi[0] ^ (read.seq_hi[0] >> 1)))
+            & 0xFF)
+            != 0
+}
+
+#[inline]
 const fn has_word_edge_err(w: usize, true_err: u64, m: usize) -> bool {
     if true_err == 0 {
         return false;
@@ -302,8 +310,7 @@ fn commit_tier0_lanes(
         let m = usize::from(batch[l].read.len);
         let edge_err =
             (0..sum.true_errs.len()).any(|w| has_word_edge_err(w, sum.true_errs[w][l], m));
-        let non_hp =
-            m < 16 || ((batch[l].read.seq_lo[0] ^ (batch[l].read.seq_lo[0] >> 1)) & 0xFF) != 0;
+        let non_hp = has_non_homopolymer_5p(&batch[l].read);
         #[expect(clippy::cast_possible_truncation, reason = "errs <= max_subs <= 255")]
         if sum.errs[l] == 0
             || (sum.errs[l] <= u64::from(sum.max_subs)

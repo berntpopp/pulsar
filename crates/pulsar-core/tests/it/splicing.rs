@@ -297,6 +297,26 @@ fn verify_outrigger_se_mxe_motifs() {
     assert!((events.mutually_exclusive_exons[0].psi - 0.8).abs() < 1e-12);
 }
 
+#[test]
+fn outrigger_se_and_mxe_reject_multi_exon_skip_with_internal_intron() {
+    let mut shard = SpliceTensorShard::new(SpliceTensorConfig::default());
+    for (d, a) in [(100u32, 200u32), (300, 400), (500, 600), (100, 600)] {
+        if let Some(k) = PackedJunctionKey::new(0, d, a, SpliceStrand::Forward) {
+            shard.add_direct_junction_count(k, 10);
+        }
+    }
+    let tensor = reduce_splice_shards(&[shard]);
+    let events = extract_outrigger_se_mxe(&tensor, 5_000);
+    assert!(
+        !events
+            .skipped_exons
+            .iter()
+            .any(|e| e.cassette_start == 200 && e.cassette_end == 500),
+        "[200, 500] contains internal intron 300->400 and must not be emitted as a single SE cassette"
+    );
+    assert_eq!(events.mutually_exclusive_exons.len(), 0);
+}
+
 fn s4_ref(n: usize) -> Vec<u8> {
     const P: &[u8; 31] = b"ACTGACTGAACCTTGGACTGATCGTAGCTAG";
     let mut o = Vec::with_capacity(n);
