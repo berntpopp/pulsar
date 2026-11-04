@@ -197,7 +197,7 @@ fn ratio(num: f64, den: f64) -> f64 {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "throughput metrics fit in f64")]
-fn throughput_mitems(n: usize, dur: Duration) -> f64 {
+pub(crate) fn throughput_mitems(n: usize, dur: Duration) -> f64 {
     (n as f64) / (dur.as_secs_f64().max(1e-9) * 1e6)
 }
 
@@ -276,8 +276,8 @@ pub fn run_h1_ccd_skew_binning(scale: SmokeScale) -> H1BinningReport {
         heavy_hitter_threshold: hh,
         num_threads: 0,
     };
-    let u_keys = gen_uniform_keys(num_keys, 42);
-    let z_keys = gen_zipf_keys(num_keys, cfg.num_buckets_log2, 84);
+    let u_keys = gen_uniform_keys(num_keys, 0x5055_4C53_4152_0001);
+    let z_keys = gen_zipf_keys(num_keys, cfg.num_buckets_log2, 0x5055_4C53_4152_0001);
 
     let t0 = Instant::now();
     let _ = two_stage_radix_bin(&u_keys, cfg);
@@ -381,7 +381,7 @@ pub fn run_h2_mlp_graph_traversal(scale: SmokeScale) -> H2GraphMlpReport {
     };
     let num_primary = 1usize << bits;
     let table_bytes = num_primary * size_of::<PulsarHashBucket>();
-    let (queries, sa_keys) = gen_h2_queries(num_primary, num_probes, 1337);
+    let (queries, sa_keys) = gen_h2_queries(num_primary, num_probes, 0x5055_4C53_4152_0002);
     let q_hashes: Vec<u64> = queries.iter().map(|q| q.hash).collect();
 
     let t0 = Instant::now();

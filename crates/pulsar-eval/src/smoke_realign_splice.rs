@@ -1,7 +1,7 @@
 //! Smoke tests `H3` (`AVX-512` abridged realignment cascade) and `H4` (inline `FRASER` 2.0 / `Outrigger`).
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pulsar_core::realign::{
     BucketReadQuery, RealignTier, SplicedLocusTemplate, verify_bucket_cascade,
@@ -19,12 +19,7 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::smoke::{H3RealignReport, H4SplicingReport, SmokeScale};
-
-#[expect(clippy::cast_precision_loss, reason = "throughput metrics fit in f64")]
-fn throughput_mitems(n: usize, dur: Duration) -> f64 {
-    (n as f64) / (dur.as_secs_f64().max(1e-9) * 1e6)
-}
+use crate::smoke::{H3RealignReport, H4SplicingReport, SmokeScale, throughput_mitems};
 
 fn build_smoke_template() -> (SplicedLocusTemplate, [u8; 320]) {
     let mut alt = *b"ACGTACGTAGCTAGCTAGCTGATCGATCGATCGTAGCTAGCTAGCTGATCGATCGTAGCTAGCT\
@@ -81,7 +76,7 @@ pub fn run_h3_avx512_abridged_realign(scale: SmokeScale) -> H3RealignReport {
         SmokeScale::Full => (200_000usize, 20_000usize, 2_048usize),
     };
     let (tpl, tpl_alt) = build_smoke_template();
-    let queries = gen_smoke_reads(&tpl_alt, num_reads, 777);
+    let queries = gen_smoke_reads(&tpl_alt, num_reads, 0x5055_4C53_4152_0003);
 
     let t0 = Instant::now();
     let cascade_res = verify_bucket_cascade(&tpl, &queries, 2, 10);
@@ -271,9 +266,13 @@ fn check_bam_unsplit_parity(tensor: &ReducedSpliceTensor, frags: &[FragmentObser
 }
 
 fn verify_fraser_bams(repo_root: &Path) -> (usize, usize, bool, bool) {
+    let fraser_dir = repo_root.join("data/raw/fraser");
+    let any_exists = ["sample1.bam", "sample2.bam", "sample3.bam"]
+        .iter()
+        .any(|name| fraser_dir.join(name).exists());
     let (mut bams, mut frags, mut s_ok, mut u_ok) = (0, 0, true, true);
     for name in &["sample1.bam", "sample2.bam", "sample3.bam"] {
-        let path = repo_root.join("data/raw/fraser").join(name);
+        let path = fraser_dir.join(name);
         if let Ok(s) = read_bam_fragments(&path, 2) {
             bams += 1;
             frags += s.fragments.len();
@@ -286,7 +285,8 @@ fn verify_fraser_bams(repo_root: &Path) -> (usize, usize, bool, bool) {
             u_ok &= check_bam_unsplit_parity(&t, &s.fragments);
         }
     }
-    (bams, frags, s_ok, u_ok)
+    let checked = !any_exists || bams > 0;
+    (bams, frags, checked && s_ok, checked && u_ok)
 }
 
 /// Run Smoke Test 4: inline `FRASER` Jaccard and `Outrigger` tensor engine (`H4`).
@@ -296,7 +296,7 @@ pub fn run_h4_inline_fraser_jaccard(scale: SmokeScale, repo_root: &Path) -> H4Sp
         SmokeScale::Quick => 8_192usize,
         SmokeScale::Full => 4_000_000usize,
     };
-    let synth_frags = gen_synthetic_fragments(synth_count, 999);
+    let synth_frags = gen_synthetic_fragments(synth_count, 0x5055_4C53_4152_0003);
 
     let t0 = Instant::now();
     let threads = rayon::current_num_threads().max(1);

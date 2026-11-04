@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use pulsar_core::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use pulsar_core::splicing::{
     Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
 use pulsar_eval::cohort_screen::{compute_junction_set_comparison, recompute_cohort_beta_binomial};
+use pulsar_eval::h9_giab::{format_callable_bed, write_hg002_artifacts};
 use pulsar_eval::truth_eval::{
     TruthEvalReport, TruthReadClass, cigar_positions_and_spans, evaluate_sam_against_truth,
     parse_truth_junctions_tsv, parse_truth_reads_tsv, score_junction_set,
@@ -165,4 +167,72 @@ fn cohort_screen_separates_strands_and_binary_searches_relaxed_junctions() {
     assert_eq!(cmp.exact_junction_matches, 0);
     assert_eq!(cmp.relaxed_tol10bp_matches, 1);
     assert_eq!(cmp.relaxed_tol10bp_recalled, 1);
+}
+
+#[test]
+fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("pulsar_hg002_bed_test_{}", std::process::id()));
+    let contig_names = vec!["chr22".to_owned()];
+    let callable_dp4 = vec![(0u8, 1_000u32, 2_000u32), (0u8, 5_000u32, 6_500u32)];
+    let expected_bed = format_callable_bed(&callable_dp4, &contig_names);
+
+    let ph_empty = NativePhasingReport::default();
+    let (_, bed_path_empty) =
+        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_empty, &callable_dp4);
+    let written_empty = std::fs::read_to_string(&bed_path_empty).unwrap_or_default();
+    assert_eq!(written_empty, expected_bed);
+
+    let mut ph_with_var = NativePhasingReport::default();
+    ph_with_var.variants.push(DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b: 1_500,
+        ref_base: b'A',
+        alt_base: b'G',
+        ref_count: 12,
+        alt_count: 14,
+        depth: 26,
+        af: 14.0 / 26.0,
+        gq: 35,
+        strand: SpliceStrand::Forward,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: Some(1_501),
+        alt_on_hap1: true,
+        linkage_r2: 1.0,
+    });
+    let (_, bed_path_var) =
+        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_with_var, &callable_dp4);
+    let written_var = std::fs::read_to_string(&bed_path_var).unwrap_or_default();
+    assert_eq!(written_var, expected_bed);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
+    let keys: Vec<PackedJunctionKey> = (0..8u32)
+        .filter_map(|i| {
+            PackedJunctionKey::new(0, 1_000 + i * 500, 1_200 + i * 500, SpliceStrand::Forward)
+        })
+        .collect();
+    let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 12];
+    for (s_idx, sample) in cohort_rows.iter_mut().enumerate() {
+        let is_batch_b = s_idx >= 6;
+        for (j_idx, &k) in keys.iter().enumerate() {
+            let (split, u) = if s_idx == 0 && j_idx == 0 {
+                (2, 45)
+            } else if is_batch_b {
+                (25, 35)
+            } else {
+                (75, 10)
+            };
+            sample.push(mk_row(k, split, u, u));
+        }
+    }
+    let (_, outliers) =
+        recompute_cohort_beta_binomial(&cohort_rows, &Fraser2OutlierConfig::default());
+    assert!(
+        outliers
+            .iter()
+            .any(|o| o.sample_idx == 0 && o.row.key == keys[0])
+    );
 }

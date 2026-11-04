@@ -8,11 +8,86 @@ use pulsar_io::error::IoError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-pub use crate::cohort_screen::{
-    JunctionSetComparison, LocusAgreementMetrics, compute_junction_set_comparison,
-    compute_locus_agreement,
-};
+pub use crate::cohort_screen::{LocusAgreementMetrics, compute_locus_agreement};
+use crate::cohort_screen::{harmonic_f1, ratio_f64};
 use crate::real_data::EvalError;
+
+/// Honest splice-junction set comparison with exact (`0 bp`) primary metrics and `±10 bp` relaxed metrics (`#7`).
+#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JunctionSetComparison {
+    pub oracle_unique_junctions: usize,
+    pub pulsar_unique_junctions: usize,
+    pub exact_junction_matches: usize,
+    pub exact_precision: f64,
+    pub exact_recall: f64,
+    pub exact_f1: f64,
+    pub relaxed_tol10bp_matches: usize,
+    pub relaxed_tol10bp_recalled: usize,
+    pub relaxed_tol10bp_precision: f64,
+    pub relaxed_tol10bp_recall: f64,
+    pub relaxed_tol10bp_f1: f64,
+}
+
+fn has_junction_within_tol(
+    sorted: &[(u8, u32, u32)],
+    (c, d, a): (u8, u32, u32),
+    tol_bp: u32,
+) -> bool {
+    let lo_d = d.saturating_sub(tol_bp);
+    let hi_d = d.saturating_add(tol_bp);
+    let start = sorted.partition_point(|&(sc, sd, _)| (sc, sd) < (c, lo_d));
+    sorted[start..]
+        .iter()
+        .take_while(|&&(sc, sd, _)| sc == c && sd <= hi_d)
+        .any(|&(_, _, sa)| sa.abs_diff(a) <= tol_bp)
+}
+
+/// Compare predicted `(chrom_id, donor, acceptor)` splice junctions against an oracle set (`#7`).
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "FxHashSet is standard across pulsar-eval"
+)]
+pub fn compute_junction_set_comparison(
+    pulsar_set: &FxHashSet<(u8, u32, u32)>,
+    oracle_set: &FxHashSet<(u8, u32, u32)>,
+) -> JunctionSetComparison {
+    let exact_tp = pulsar_set.intersection(oracle_set).count();
+    let exact_precision = ratio_f64(exact_tp, pulsar_set.len());
+    let exact_recall = ratio_f64(exact_tp, oracle_set.len());
+    let exact_f1 = harmonic_f1(exact_precision, exact_recall);
+
+    let mut pulsar_sorted: Vec<(u8, u32, u32)> = pulsar_set.iter().copied().collect();
+    pulsar_sorted.sort_unstable();
+    let mut oracle_sorted: Vec<(u8, u32, u32)> = oracle_set.iter().copied().collect();
+    oracle_sorted.sort_unstable();
+
+    let relaxed_matches = pulsar_sorted
+        .iter()
+        .filter(|&&j| has_junction_within_tol(&oracle_sorted, j, 10))
+        .count();
+    let relaxed_recalled = oracle_sorted
+        .iter()
+        .filter(|&&j| has_junction_within_tol(&pulsar_sorted, j, 10))
+        .count();
+    let relaxed_precision = ratio_f64(relaxed_matches, pulsar_set.len());
+    let relaxed_recall = ratio_f64(relaxed_recalled, oracle_set.len());
+    let relaxed_f1 = harmonic_f1(relaxed_precision, relaxed_recall);
+
+    JunctionSetComparison {
+        oracle_unique_junctions: oracle_set.len(),
+        pulsar_unique_junctions: pulsar_set.len(),
+        exact_junction_matches: exact_tp,
+        exact_precision,
+        exact_recall,
+        exact_f1,
+        relaxed_tol10bp_matches: relaxed_matches,
+        relaxed_tol10bp_recalled: relaxed_recalled,
+        relaxed_tol10bp_precision: relaxed_precision,
+        relaxed_tol10bp_recall: relaxed_recall,
+        relaxed_tol10bp_f1: relaxed_f1,
+    }
+}
 
 /// Stratified transcriptomic read class in ground-truth simulation benchmarks.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -145,25 +220,6 @@ pub struct TruthEvalReport {
     pub junctions_support2_relaxed_tol10bp: JunctionAccuracyMetrics,
     pub mapq_calibration: BTreeMap<u8, MapqBinMetrics>,
     pub pass: bool,
-}
-
-#[inline]
-#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
-fn ratio_f64(num: usize, den: usize) -> f64 {
-    if den > 0 {
-        (num as f64) / (den as f64)
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn harmonic_f1(prec: f64, rec: f64) -> f64 {
-    if prec + rec > 0.0 {
-        2.0 * prec * rec / (prec + rec)
-    } else {
-        0.0
-    }
 }
 
 /// Projected per-base coordinates, exon intervals, and intron intervals from a `CIGAR` string.

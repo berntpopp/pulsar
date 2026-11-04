@@ -12,8 +12,10 @@ use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+
+pub use crate::truth_eval::{JunctionSetComparison, compute_junction_set_comparison};
 
 /// Canonical method label for the multi-sample Intron-Jaccard outlier caller (`#10`).
 pub const INTRON_JACCARD_SCREEN_LABEL: &str = "Intron-Jaccard Beta-Binomial Screen";
@@ -34,49 +36,24 @@ pub struct LocusAgreementMetrics {
     pub locus_agreement_tol250bp_pct: f64,
 }
 
-/// Honest splice-junction set comparison with exact (`0 bp`) primary metrics and `±10 bp` relaxed metrics (`#7`).
-#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct JunctionSetComparison {
-    pub oracle_unique_junctions: usize,
-    pub pulsar_unique_junctions: usize,
-    pub exact_junction_matches: usize,
-    pub exact_precision: f64,
-    pub exact_recall: f64,
-    pub exact_f1: f64,
-    pub relaxed_tol10bp_matches: usize,
-    pub relaxed_tol10bp_recalled: usize,
-    pub relaxed_tol10bp_precision: f64,
-    pub relaxed_tol10bp_recall: f64,
-    pub relaxed_tol10bp_f1: f64,
-}
-
 #[inline]
+#[rustfmt::skip]
 #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
 fn pct(num: usize, den: usize) -> f64 {
-    if den > 0 {
-        (num as f64) * 100.0 / (den as f64)
-    } else {
-        0.0
-    }
+    if den > 0 { (num as f64) * 100.0 / (den as f64) } else { 0.0 }
 }
 
 #[inline]
+#[rustfmt::skip]
 #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
-fn ratio_f64(num: usize, den: usize) -> f64 {
-    if den > 0 {
-        (num as f64) / (den as f64)
-    } else {
-        0.0
-    }
+pub(crate) fn ratio_f64(num: usize, den: usize) -> f64 {
+    if den > 0 { (num as f64) / (den as f64) } else { 0.0 }
 }
 
 #[inline]
-fn harmonic_f1(prec: f64, rec: f64) -> f64 {
-    if prec + rec > 0.0 {
-        2.0 * prec * rec / (prec + rec)
-    } else {
-        0.0
-    }
+#[rustfmt::skip]
+pub(crate) fn harmonic_f1(prec: f64, rec: f64) -> f64 {
+    if prec + rec > 0.0 { 2.0 * prec * rec / (prec + rec) } else { 0.0 }
 }
 
 /// Compare PULSAR fragment loci against an oracle map keyed by query ID with chromosome checking (`#7`).
@@ -102,20 +79,15 @@ where
             (Some(loc), Some((o_chrom, o_start, o_end))) => {
                 both += 1;
                 let same_chrom = loc.chrom_id == o_chrom;
-                let ok_100 = same_chrom
-                    && loc.start <= o_end.saturating_add(100)
-                    && loc.end.saturating_add(100) >= o_start;
-                let ok_250 = same_chrom
-                    && loc.start <= o_end.saturating_add(250)
-                    && loc.end.saturating_add(250) >= o_start;
-                let ok_pri = same_chrom
-                    && loc.start <= o_end.saturating_add(primary_tol_bp)
-                    && loc.end.saturating_add(primary_tol_bp) >= o_start;
-                let ok_exact = same_chrom && loc.start == o_start && loc.end == o_end;
-                tol100_ok += usize::from(ok_100);
-                tol250_ok += usize::from(ok_250);
-                exact += usize::from(ok_exact);
-                if ok_pri {
+                let within = |tol: u32| {
+                    same_chrom
+                        && loc.start <= o_end.saturating_add(tol)
+                        && loc.end.saturating_add(tol) >= o_start
+                };
+                tol100_ok += usize::from(within(100));
+                tol250_ok += usize::from(within(250));
+                exact += usize::from(same_chrom && loc.start == o_start && loc.end == o_end);
+                if within(primary_tol_bp) {
                     concordant += 1;
                 } else {
                     discordant += 1;
@@ -142,67 +114,6 @@ where
     }
 }
 
-fn has_junction_within_tol(
-    sorted: &[(u8, u32, u32)],
-    (c, d, a): (u8, u32, u32),
-    tol_bp: u32,
-) -> bool {
-    let lo_d = d.saturating_sub(tol_bp);
-    let hi_d = d.saturating_add(tol_bp);
-    let start = sorted.partition_point(|&(sc, sd, _)| (sc, sd) < (c, lo_d));
-    sorted[start..]
-        .iter()
-        .take_while(|&&(sc, sd, _)| sc == c && sd <= hi_d)
-        .any(|&(_, _, sa)| sa.abs_diff(a) <= tol_bp)
-}
-
-/// Compare predicted `(chrom_id, donor, acceptor)` splice junctions against an oracle set (`#7`).
-#[must_use]
-#[expect(
-    clippy::implicit_hasher,
-    reason = "FxHashSet is standard across pulsar-eval"
-)]
-pub fn compute_junction_set_comparison(
-    pulsar_set: &FxHashSet<(u8, u32, u32)>,
-    oracle_set: &FxHashSet<(u8, u32, u32)>,
-) -> JunctionSetComparison {
-    let exact_tp = pulsar_set.intersection(oracle_set).count();
-    let exact_precision = ratio_f64(exact_tp, pulsar_set.len());
-    let exact_recall = ratio_f64(exact_tp, oracle_set.len());
-    let exact_f1 = harmonic_f1(exact_precision, exact_recall);
-
-    let mut pulsar_sorted: Vec<(u8, u32, u32)> = pulsar_set.iter().copied().collect();
-    pulsar_sorted.sort_unstable();
-    let mut oracle_sorted: Vec<(u8, u32, u32)> = oracle_set.iter().copied().collect();
-    oracle_sorted.sort_unstable();
-
-    let relaxed_matches = pulsar_sorted
-        .iter()
-        .filter(|&&j| has_junction_within_tol(&oracle_sorted, j, 10))
-        .count();
-    let relaxed_recalled = oracle_sorted
-        .iter()
-        .filter(|&&j| has_junction_within_tol(&pulsar_sorted, j, 10))
-        .count();
-    let relaxed_precision = ratio_f64(relaxed_matches, pulsar_set.len());
-    let relaxed_recall = ratio_f64(relaxed_recalled, oracle_set.len());
-    let relaxed_f1 = harmonic_f1(relaxed_precision, relaxed_recall);
-
-    JunctionSetComparison {
-        oracle_unique_junctions: oracle_set.len(),
-        pulsar_unique_junctions: pulsar_set.len(),
-        exact_junction_matches: exact_tp,
-        exact_precision,
-        exact_recall,
-        exact_f1,
-        relaxed_tol10bp_matches: relaxed_matches,
-        relaxed_tol10bp_recalled: relaxed_recalled,
-        relaxed_tol10bp_precision: relaxed_precision,
-        relaxed_tol10bp_recall: relaxed_recall,
-        relaxed_tol10bp_f1: relaxed_f1,
-    }
-}
-
 #[inline]
 const fn pack_splice_site(chrom_id: u8, pos: u32, strand: SpliceStrand) -> u64 {
     ((chrom_id as u64) << 34) | ((strand as u64) << 32) | (pos as u64)
@@ -214,64 +125,45 @@ type SampleIndexedRows = (
     Vec<(u64, (usize, u32, u32))>,
 );
 
-struct CsrTable<K, V> {
-    keys: Vec<K>,
-    offsets: Vec<usize>,
-    postings: Vec<V>,
-}
+#[rustfmt::skip]
+struct CsrTable<K, V> { keys: Vec<K>, offsets: Vec<usize>, postings: Vec<V> }
 
+#[rustfmt::skip]
 impl<K: Ord, V> CsrTable<K, V> {
-    #[inline]
-    fn slice_at(&self, idx: usize) -> &[V] {
-        &self.postings[self.offsets[idx]..self.offsets[idx + 1]]
-    }
-
-    #[inline]
-    fn slice_for_key(&self, key: &K) -> &[V] {
-        self.keys
-            .binary_search(key)
-            .map_or(&[], |idx| self.slice_at(idx))
-    }
+    #[inline] fn slice_at(&self, idx: usize) -> &[V] { &self.postings[self.offsets[idx]..self.offsets[idx + 1]] }
+    #[inline] fn slice_for_key(&self, key: &K) -> &[V] { self.keys.binary_search(key).map_or(&[], |idx| self.slice_at(idx)) }
 }
 
+#[rustfmt::skip]
 struct CohortSpliceCsr {
     junctions: CsrTable<PackedJunctionKey, (usize, Fraser2JaccardRow)>,
     donors: CsrTable<u64, (usize, u32, u32)>,
     acceptors: CsrTable<u64, (usize, u32, u32)>,
 }
 
+// shortcut: zero-split reconstruction uses only splice-site coverage from observed junctions in that sample
+#[rustfmt::skip]
 fn index_sample_rows(s_idx: usize, rows: &[Fraser2JaccardRow]) -> SampleIndexedRows {
     let (mut j_v, mut d_v, mut a_v) = (Vec::new(), Vec::new(), Vec::new());
     for &r in rows {
-        let (cid, d, a, st) = (
-            r.key.chrom_id(),
-            r.key.donor_pos(),
-            r.key.acceptor_pos(),
-            r.key.strand(),
-        );
+        let (cid, d, a, st) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos(), r.key.strand());
         j_v.push((r.key, (s_idx, r)));
-        d_v.push((
-            pack_splice_site(cid, d, st),
-            (s_idx, r.donor_split_sum, r.unsplit_donor),
-        ));
-        a_v.push((
-            pack_splice_site(cid, a, st),
-            (s_idx, r.acceptor_split_sum, r.unsplit_acceptor),
-        ));
+        d_v.push((pack_splice_site(cid, d, st), (s_idx, r.donor_split_sum, r.unsplit_donor)));
+        a_v.push((pack_splice_site(cid, a, st), (s_idx, r.acceptor_split_sum, r.unsplit_acceptor)));
+    }
+    for v in [&mut d_v, &mut a_v] {
+        v.sort_unstable_by_key(|&(k, _)| k);
+        v.dedup_by_key(|(k, _)| *k);
     }
     j_v.sort_unstable_by_key(|&(k, _)| k);
     j_v.dedup_by_key(|(k, _)| *k);
-    d_v.sort_unstable_by_key(|&(k, _)| k);
-    d_v.dedup_by_key(|(k, _)| *k);
-    a_v.sort_unstable_by_key(|&(k, _)| k);
-    a_v.dedup_by_key(|(k, _)| *k);
     (j_v, d_v, a_v)
 }
 
+#[rustfmt::skip]
 fn assemble_csr<K: Copy + Ord, V: Copy>(mut pairs: Vec<(K, V)>) -> CsrTable<K, V> {
     pairs.sort_by_key(|&(k, _)| k);
-    let (mut keys, mut offsets, mut postings) =
-        (Vec::new(), Vec::new(), Vec::with_capacity(pairs.len()));
+    let (mut keys, mut offsets, mut postings) = (Vec::new(), Vec::new(), Vec::with_capacity(pairs.len()));
     for (idx, (k, v)) in pairs.into_iter().enumerate() {
         if keys.last().copied() != Some(k) {
             keys.push(k);
@@ -280,11 +172,7 @@ fn assemble_csr<K: Copy + Ord, V: Copy>(mut pairs: Vec<(K, V)>) -> CsrTable<K, V
         postings.push(v);
     }
     offsets.push(postings.len());
-    CsrTable {
-        keys,
-        offsets,
-        postings,
-    }
+    CsrTable { keys, offsets, postings }
 }
 
 fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
@@ -319,28 +207,15 @@ fn pop_site_posting(slice: &mut &[(usize, u32, u32)], target: usize) -> (u32, u3
 }
 
 #[inline]
+#[rustfmt::skip]
 fn zero_split_row(
-    key: PackedJunctionKey,
-    (d_sum, u_d): (u32, u32),
-    (a_sum, u_a): (u32, u32),
-    pseudocount: f64,
+    key: PackedJunctionKey, (d_sum, u_d): (u32, u32), (a_sum, u_a): (u32, u32), pseudocount: f64,
 ) -> (Fraser2JaccardRow, u32) {
     let denom = d_sum + a_sum + u_d + u_a;
-    let jaccard = if denom > 0 {
-        pseudocount / (f64::from(denom) + 2.0 * pseudocount)
-    } else {
-        0.0
-    };
+    let jaccard = if denom > 0 { pseudocount / (f64::from(denom) + 2.0 * pseudocount) } else { 0.0 };
     let row = Fraser2JaccardRow {
-        key,
-        split_count: 0,
-        h1_alt_count: 0,
-        h2_ref_count: 0,
-        donor_split_sum: d_sum,
-        acceptor_split_sum: a_sum,
-        unsplit_donor: u_d,
-        unsplit_acceptor: u_a,
-        jaccard,
+        key, split_count: 0, h1_alt_count: 0, h2_ref_count: 0,
+        donor_split_sum: d_sum, acceptor_split_sum: a_sum, unsplit_donor: u_d, unsplit_acceptor: u_a, jaccard,
     };
     (row, denom)
 }
@@ -389,27 +264,20 @@ fn collect_active_samples_for_junction(
     j_sum
 }
 
+#[rustfmt::skip]
 fn ln_gamma(x: f64) -> f64 {
     const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
+        0.999_999_999_999_809_9, 676.520_368_121_885_1, -1_259.139_216_722_402_8,
+        771.323_428_777_653_1, -176.615_029_162_140_6, 12.507_343_278_686_905,
+        -0.138_571_095_265_720_12, 9.984_369_578_019_572e-6, 1.505_632_735_149_311_6e-7,
     ];
     if x < 1.0 {
         return ln_gamma(x + 1.0) - x.max(1e-300).ln();
     }
-    let z = x - 1.0;
-    let mut sum = COEFFS[0];
+    let (z, mut sum) = (x - 1.0, COEFFS[0]);
     for (i, &c) in COEFFS[1..].iter().enumerate() {
         #[expect(clippy::cast_precision_loss, reason = "small index fits in f64")]
-        let step = (i + 1) as f64;
-        sum += c / (z + step);
+        { sum += c / (z + ((i + 1) as f64)); }
     }
     let t = z + 7.5;
     0.5 * (2.0 * core::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
@@ -516,6 +384,188 @@ fn estimate_mle_rho(obs: &[(usize, Fraser2JaccardRow, u32)], j_sum: f64, prior_r
     best_rho
 }
 
+#[inline]
+fn logit_clamped(p: f64) -> f64 {
+    let c = p.clamp(1e-3, 1.0 - 1e-3);
+    (c / (1.0 - c)).ln()
+}
+
+#[inline]
+fn logistic(x: f64) -> f64 {
+    1.0 / (1.0 + (-x.clamp(-12.0, 12.0)).exp())
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+fn fill_centered_logit_row(obs: &[(usize, Fraser2JaccardRow, u32)], row: &mut [f64]) -> bool {
+    if obs.len() < 6 {
+        return false;
+    }
+    let mut logits: Vec<f64> = obs
+        .iter()
+        .map(|&(_, r, _)| logit_clamped(r.jaccard))
+        .collect();
+    logits.sort_by(f64::total_cmp);
+    if logits.last().copied().unwrap_or(0.0) - logits[0] < 0.20 {
+        return false;
+    }
+    let mid = logits.len() >> 1;
+    let med = if logits.len().is_multiple_of(2) {
+        f64::midpoint(logits[mid - 1], logits[mid])
+    } else {
+        logits[mid]
+    };
+    row.fill(0.0);
+    for &(s_idx, r, _) in obs {
+        row[s_idx] = (logit_clamped(r.jaccard) - med).clamp(-2.5, 2.5);
+    }
+    let mean = row.iter().sum::<f64>() / (row.len() as f64);
+    for v in row.iter_mut() {
+        *v -= mean;
+    }
+    true
+}
+
+#[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
+fn power_iter_svd_vec(gram: &mut [f64], n: usize) -> (f64, Vec<f64>) {
+    let mut v: Vec<f64> = (0..n)
+        .map(|i| (((i + 1) as f64) * 1.375).sin() + gram[i * n + i].sqrt())
+        .collect();
+    let (mut lambda, mut next) = (0.0_f64, vec![0.0_f64; n]);
+    for _ in 0..32 {
+        for (r, dst) in next.iter_mut().enumerate() {
+            *dst = gram[r * n..(r + 1) * n]
+                .iter()
+                .zip(&v)
+                .map(|(&g, &x)| g * x)
+                .sum();
+        }
+        let norm = next.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        if norm <= 1e-12 {
+            return (0.0, vec![0.0; n]);
+        }
+        lambda = norm;
+        for (dst, &src) in v.iter_mut().zip(&next) {
+            *dst = src / norm;
+        }
+    }
+    for r in 0..n {
+        for c in 0..n {
+            gram[r * n + c] -= lambda * v[r] * v[c];
+        }
+    }
+    (lambda, v)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "matrix dimensions fit in f64")]
+fn extract_csr_confounder_basis(
+    csr: &CohortSpliceCsr,
+    n_samples: usize,
+    cfg: &Fraser2OutlierConfig,
+) -> Vec<Vec<f64>> {
+    let n_keys = csr.junctions.keys.len();
+    if n_samples < 6 || n_keys < 6 {
+        return Vec::new();
+    }
+    let (mut gram, mut row, mut obs, mut j_used) = (
+        vec![0.0_f64; n_samples * n_samples],
+        vec![0.0_f64; n_samples],
+        Vec::with_capacity(n_samples),
+        0usize,
+    );
+    for k_idx in 0..n_keys {
+        collect_active_samples_for_junction(csr, k_idx, cfg, &mut obs);
+        if !fill_centered_logit_row(&obs, &mut row) {
+            continue;
+        }
+        j_used += 1;
+        for r in 0..n_samples {
+            let yr = row[r];
+            for (dst, &yc) in gram[r * n_samples..(r + 1) * n_samples]
+                .iter_mut()
+                .zip(&row)
+            {
+                *dst += yr * yc;
+            }
+        }
+    }
+    let trace: f64 = (0..n_samples).map(|i| gram[i * n_samples + i]).sum();
+    if j_used < 6 || trace <= 1e-9 {
+        return Vec::new();
+    }
+    let (n_f, j_f) = (n_samples as f64, j_used as f64);
+    let mp_edge = (trace / n_f) * (1.0 + (n_f / j_f).sqrt()).powi(2);
+    let mut basis = Vec::new();
+    for _ in 0..(n_samples >> 2).clamp(1, 4) {
+        let (lambda, vec) = power_iter_svd_vec(&mut gram, n_samples);
+        let max_w2 = vec.iter().map(|&x| x * x).fold(0.0_f64, f64::max);
+        if lambda > 1.15 * mp_edge && (lambda / trace) >= 0.15 && max_w2 <= 0.45 {
+            basis.push(vec);
+        } else {
+            break;
+        }
+    }
+    basis
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
+fn svd_loo_mu_and_rho(
+    obs: &[(usize, Fraser2JaccardRow, u32)],
+    target_pos: usize,
+    basis: &[Vec<f64>],
+    prior_rho: f64,
+) -> (f64, f64) {
+    let bg: Vec<(usize, f64)> = obs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != target_pos)
+        .map(|(_, &(s, r, _))| (s, logit_clamped(r.jaccard)))
+        .collect();
+    let mut sorted: Vec<f64> = bg.iter().map(|&(_, x)| x).collect();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() >> 1;
+    let med = if sorted.len().is_multiple_of(2) {
+        f64::midpoint(sorted[mid - 1], sorted[mid])
+    } else {
+        sorted[mid]
+    };
+    let bg_n = sorted.len() as f64;
+    let y_win: Vec<(usize, f64)> = bg
+        .into_iter()
+        .map(|(s, x)| (s, (x - med).clamp(-2.5, 2.5)))
+        .collect();
+    let y_mean = y_win.iter().map(|&(_, y)| y).sum::<f64>() / bg_n;
+    let mut preds = vec![med + y_mean; obs.len()];
+    for comp in basis {
+        let v_mean = y_win.iter().map(|&(s, _)| comp[s]).sum::<f64>() / bg_n;
+        let (mut num, mut den) = (0.0_f64, 0.05_f64);
+        for &(s, y) in &y_win {
+            let dv = comp[s] - v_mean;
+            (num, den) = (num + dv * (y - y_mean), den + dv * dv);
+        }
+        let slope = num / den;
+        for (p, &(s, _, _)) in preds.iter_mut().zip(obs) {
+            *p += slope * (comp[s] - v_mean);
+        }
+    }
+    let pred_t = preds[target_pos];
+    let mu_loo = logistic(pred_t).clamp(1e-5, 1.0 - 1e-5);
+    let (mut adj_obs, mut adj_sum) = (Vec::with_capacity(obs.len()), 0.0_f64);
+    for (&(s, mut r, d), &p_s) in obs.iter().zip(&preds) {
+        r.jaccard = logistic(pred_t + (logit_clamped(r.jaccard) - p_s));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0..=d"
+        )]
+        {
+            r.split_count = (r.jaccard * f64::from(d)).round().clamp(0.0, f64::from(d)) as u32;
+        }
+        adj_sum += r.jaccard;
+        adj_obs.push((s, r, d));
+    }
+    (mu_loo, estimate_mle_rho(&adj_obs, adj_sum, prior_rho))
+}
+
 /// Run multi-sample Intron-Jaccard Beta-Binomial Screen over per-sample `Fraser2JaccardRow` tables (`#6`, `#10`).
 #[must_use]
 pub fn recompute_cohort_beta_binomial(
@@ -527,6 +577,7 @@ pub fn recompute_cohort_beta_binomial(
         return (0, Vec::new());
     }
     let csr = build_cohort_csr(cohort_rows);
+    let basis = extract_csr_confounder_basis(&csr, n_samples, cfg);
     let total_unique = csr.junctions.keys.len();
     let chunk_outs: Vec<(usize, Vec<Fraser2CohortOutlier>)> = (0..total_unique.div_ceil(2_048))
         .into_par_iter()
@@ -534,7 +585,7 @@ pub fn recompute_cohort_beta_binomial(
             eval_key_chunk(
                 (c * 2_048)..((c + 1) * 2_048).min(total_unique),
                 &csr,
-                n_samples,
+                (n_samples, &basis),
                 cfg,
             )
         })
@@ -563,7 +614,7 @@ pub fn call_cohort_outliers_from_rows(
 fn eval_key_chunk(
     k_range: std::ops::Range<usize>,
     csr: &CohortSpliceCsr,
-    n_samples: usize,
+    (n_samples, basis): (usize, &[Vec<f64>]),
     cfg: &Fraser2OutlierConfig,
 ) -> (usize, Vec<Fraser2CohortOutlier>) {
     let prior_rho = cfg.rho_dispersion.clamp(1e-5, 0.99);
@@ -575,10 +626,21 @@ fn eval_key_chunk(
             continue;
         }
         let n_loo = (obs.len() - 1) as f64;
-        let rho = estimate_mle_rho(&obs, j_sum, prior_rho);
-        for &(sample_idx, row, total_denom) in &obs {
+        let base_rho = if basis.is_empty() {
+            estimate_mle_rho(&obs, j_sum, prior_rho)
+        } else {
+            prior_rho
+        };
+        for (pos, &(sample_idx, row, total_denom)) in obs.iter().enumerate() {
             tested_cnt += 1;
-            let mu_loo = ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5);
+            let (mu_loo, rho) = if basis.is_empty() || obs.len() < 4 {
+                (
+                    ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5),
+                    base_rho,
+                )
+            } else {
+                svd_loo_mu_and_rho(&obs, pos, basis, prior_rho)
+            };
             let delta = row.jaccard - mu_loo;
             if delta.abs() < cfg.min_delta_jaccard {
                 continue;
