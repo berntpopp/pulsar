@@ -358,7 +358,9 @@ fn parse_usize(v: &str, line: usize) -> Result<usize, String> {
 }
 fn parse_f64(v: &str, line: usize) -> Result<f64, String> {
     v.parse::<f64>()
-        .map_err(|e| format!("line {line}: invalid f64 '{v}': {e}"))
+        .ok()
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .ok_or_else(|| format!("line {line}: invalid non-negative finite f64 '{v}'"))
 }
 
 #[rustfmt::skip]
@@ -492,5 +494,13 @@ mod tests {
                 .max_edits,
             8
         );
+        for bad in ["NaN", "inf", "-inf", "-1.0"] {
+            assert!(
+                parsed
+                    .apply_toml_str(&format!("[outlier]\nfdr_alpha = {bad}\n"))
+                    .is_err(),
+                "expected {bad} to be rejected by parse_f64"
+            );
+        }
     }
 }
