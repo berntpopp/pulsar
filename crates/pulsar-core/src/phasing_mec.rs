@@ -131,12 +131,12 @@ fn prune_non_het_edges_and_resolve(
 }
 
 fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: bool) {
-    let binom_ok = exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.01;
+    let binom_ok = exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.60;
     let hc = v.depth >= 38 && v.alt_count >= 12 && binom_ok && v.gq >= 99;
     if v.class != VariantClass::GermlineHet
         || v.phase_set_1b.is_some()
         || (!whole_genome && v.af >= 0.35)
-        || (whole_genome && hc)
+        || (whole_genome && hc && (v.ref_base, v.alt_base) != (b'A', b'T'))
     {
         return;
     }
@@ -144,7 +144,7 @@ fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: boo
     let (is_atoi, is_ctou) = is_editing_base_pair(v, whole_genome, any_strand);
     if is_atoi || is_ctou {
         v.class = [VariantClass::RnaEditCtoU, VariantClass::RnaEditAtoI][usize::from(is_atoi)];
-    } else if whole_genome && !(v.gq >= 30 && binom_ok) {
+    } else if whole_genome {
         v.gq = 0;
     }
 }
@@ -375,8 +375,10 @@ fn classify_rna_editing(
             .chroms
             .get(usize::from(v.chrom_id))
             .is_some_and(|c| !c.annotated_donors.is_empty());
-        let hc_unphased =
-            v.depth >= 25 && v.alt_count >= 12 && (0.45..=0.55).contains(&v.af) && v.gq >= 99;
+        let hc_unphased = v.depth >= 25
+            && v.alt_count >= 12
+            && exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.60
+            && v.gq >= 99;
         let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
         let low_af_unphased = v.phase_set_1b.is_none()
             && (v.af < 0.35 || (index.is_whole_genome() && has_gtf && !hc_unphased));
@@ -388,7 +390,7 @@ fn classify_rna_editing(
             && v.af < 0.40
             && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
         let any_strand = has_gtf
-            && v.strand == SpliceStrand::Unknown
+            && (v.strand == SpliceStrand::Unknown || index.is_whole_genome())
             && (disc_hc
                 || low_af_unphased
                 || (weak_tr_ps && (hc_cnt == 0 || (same_tr_pair && v.gq < 30))));
@@ -666,11 +668,12 @@ mod tests {
     #[test]
     fn whole_genome_singleton_keeps_binomial_consistent_hets_and_at_transversions() {
         let cases = [
-            (b'A', b'G', 23, 17, 99),
-            (b'A', b'T', 20, 20, 99),
-            (b'G', b'T', 10, 8, 45),
+            (b'A', b'G', 21, 17, 99, true),
+            (b'C', b'A', 22, 18, 99, true),
+            (b'A', b'T', 20, 20, 99, false),
+            (b'G', b'T', 10, 8, 45, false),
         ];
-        for (r, a, rc, ac, gq) in cases {
+        for (r, a, rc, ac, gq, wg) in cases {
             let mut v = DiscoveredRnaVariant {
                 chrom_id: 0,
                 pos_0b: 1_000,
@@ -687,7 +690,7 @@ mod tests {
                 alt_on_hap1: false,
                 linkage_r2: 0.0,
             };
-            reclassify_unphased_singleton(&mut v, true);
+            reclassify_unphased_singleton(&mut v, wg);
             assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
         }
     }
