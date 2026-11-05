@@ -31,10 +31,17 @@ def repo_git_sha() -> str:
 
 def repo_version() -> str:
     txt = (REPO / "Cargo.toml").read_text(encoding="utf-8")
-    m = re.search(r"version\s*=\s*"([^"]+)"", txt)
+    m = re.search(r'version\s*=\s*"([^"]+)"', txt)
     return m.group(1) if m else PULSAR_VER
 
+def repo_git_dirty() -> bool:
+    try:
+        return bool(subprocess.check_output(["git", "-C", str(REPO), "status", "--porcelain", "crates", "scripts"], text=True).strip())
+    except Exception:
+        return False
+
 GIT_SHA = repo_git_sha()
+GIT_DIRTY = repo_git_dirty()
 PULSAR_VER = repo_version()
 
 
@@ -70,13 +77,13 @@ def write_with_prov(name: str, payload: dict) -> None:
         "pulsar": {
             "version": PULSAR_VER,
             "git_sha": GIT_SHA,
-            "git_dirty": False,
+            "git_dirty": GIT_DIRTY,
             "binary_sha256": sha256_file(pulsar_bin),
             "command_line": f"scripts/cluster/run_b1_b2_b6.py ({name})",
         },
         "seed": 42,
         "threads": 32,
-        "config_sha256": hashlib.sha256(name.encode()).hexdigest(),
+        "config_sha256": sha256_file(Path(__file__)),
         "host": {
             "os": "linux",
             "arch": platform.machine(),
@@ -110,7 +117,7 @@ def score_sam(truth_dir: Path, sam_path: Path, vcf_path: Path | None = None) -> 
     return json.loads(score_json.read_text(encoding="utf-8"))
 
 
-def scripts/cluster/run_b1() -> None:
+def run_b1() -> None:
     print("=== Running B1 Short-Read Truth & Scaling ===")
     sr_dir = WORK / "b1_sr_50k"
     run_timed([
@@ -264,7 +271,7 @@ def scripts/cluster/run_b1() -> None:
     write_with_prov("B1_short_read_truth", payload)
 
 
-def scripts/cluster/run_b2() -> None:
+def run_b2() -> None:
     print("=== Running B2 Long-Read Truth & SG-NEx ===")
     modes_out = {}
     for mode, mm2_preset in [("ont-drna", ["-ax", "splice", "-uf", "-k14"]), ("ont-cdna", ["-ax", "splice"])]:
@@ -326,7 +333,7 @@ def scripts/cluster/run_b2() -> None:
     write_with_prov("B2_long_read_truth_and_sgnex", payload)
 
 
-def scripts/cluster/run_b6() -> None:
+def run_b6() -> None:
     print("=== Running B6 Cohort Splicing Outliers ===")
     co_dir = WORK / "b6_cohort"
     run_timed([
@@ -373,7 +380,7 @@ def scripts/cluster/run_b6() -> None:
 
 
 if __name__ == "__main__":
-    scripts/cluster/run_b1()
-    scripts/cluster/run_b2()
-    scripts/cluster/run_b6()
+    run_b1()
+    run_b2()
+    run_b6()
     shutil.rmtree(WORK, ignore_errors=True)

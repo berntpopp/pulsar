@@ -2,17 +2,17 @@
 
 - **Gate Verdict:** `PASS`
 - **Scale:** `Full`
-- **Git SHA:** `b9188b9d6351`
+- **Git SHA:** `651809b4f753`
 - **Seed / Determinism:** `ChaCha8Rng(999)`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h4`
 
-### `H4` Inline `FRASER` & `Outrigger`: 4000000 frags (288.9M/s)
+### `H4` Inline `FRASER` & `Outrigger`: 4000000 frags (203.9M/s)
 - BAMs: 3 (4836 frags) | Split: true | Unsplit: true | Events: 3072 SE, 1024 MXE
 
 | Metric | Value | Gate |
 |---|---:|---|
 | Synthetic PE fragments (`N`) | `4000000` | — |
-| Inline 16-core tensor + Jaccard throughput | `288.93 M frags/s` | `>= 100 M frags/s` |
+| Inline 16-core tensor + Jaccard throughput | `203.90 M frags/s` | `>= 100 M frags/s` |
 | Real `FRASER 2.0` clinical BAMs verified | `3` (`4836` frags) | `3` (`sample1..3.bam`) |
 | Exact split-read (`n_{d,a}`) oracle parity | `true` | `true` |
 | Exact eroded unsplit (`u_d, u_a`) oracle parity | `true` | `true` |
