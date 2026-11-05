@@ -145,8 +145,11 @@ fn alloc_zeroed_region<T: Copy + FromZeros>(
     if raw_ptr == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    let aligned_addr = (raw_ptr as usize).wrapping_add(HUGE_PAGE_2M - 1) & !(HUGE_PAGE_2M - 1);
-    let aligned_void = aligned_addr as *mut libc::c_void;
+    let align_off = raw_ptr.cast::<u8>().align_offset(HUGE_PAGE_2M);
+    let aligned_void = raw_ptr
+        .cast::<u8>()
+        .wrapping_add(align_off)
+        .cast::<libc::c_void>();
     let aligned_bytes = (byte_len + 4095) & !4095;
     let advice = match mode {
         PageMode::Standard4K => libc::MADV_NOHUGEPAGE,
@@ -163,22 +166,24 @@ fn alloc_zeroed_region<T: Copy + FromZeros>(
 
 fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
     let map_bytes = byte_len.checked_add(HUGE_PAGE_2M - 1)? & !(HUGE_PAGE_2M - 1);
-    // SAFETY: Probes explicit `MAP_HUGETLB`; cleanly returns `MAP_FAILED` if `nr_hugepages == 0`.
-    let ptr = unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            map_bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB,
-            -1,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        None
-    } else {
-        Some((ptr, map_bytes))
+    let base = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB;
+    for flags in [base | (21 << libc::MAP_HUGE_SHIFT), base] {
+        // SAFETY: Probes explicit 2 MiB `MAP_HUGETLB` first, falling back to default `MAP_HUGETLB`.
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                map_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED {
+            return Some((ptr, map_bytes));
+        }
     }
+    None
 }
 
 /// Read-only `MADV_HUGEPAGE`-advised file mapping for zero-copy `.pidx` index views.
@@ -271,6 +276,23 @@ pub fn write_pidx_raw_tables(
     block_slices: &[&[RefAltCacheBlock]],
     (total_seeds, virtual_windows): (u64, u64),
 ) -> io::Result<()> {
+    write_pidx_with_meta(
+        path,
+        (primary, overflow),
+        block_slices,
+        (total_seeds, virtual_windows),
+        &[],
+    )
+}
+
+/// Write a 64-byte-aligned `.pidx` binary file with trailing fingerprint/metadata `meta` bytes.
+pub fn write_pidx_with_meta(
+    path: &Path,
+    (primary, overflow): (&[PulsarHashBucket], &[PulsarHashBucket]),
+    block_slices: &[&[RefAltCacheBlock]],
+    (total_seeds, virtual_windows): (u64, u64),
+    meta: &[u8],
+) -> io::Result<()> {
     let num_blocks: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
     let hdr = PidxHeader {
         magic: PIDX_MAGIC,
@@ -278,7 +300,7 @@ pub fn write_pidx_raw_tables(
         num_overflow: overflow.len() as u64,
         num_blocks,
         total_seeds,
-        meta_len: 0,
+        meta_len: meta.len() as u64,
         reserved: [virtual_windows | (1u64 << 63), 0],
     };
     let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
@@ -288,7 +310,22 @@ pub fn write_pidx_raw_tables(
     for slice in block_slices {
         wtr.write_all(slice.as_bytes())?;
     }
+    if !meta.is_empty() {
+        wtr.write_all(meta)?;
+    }
     wtr.flush()
+}
+
+/// Borrow the trailing metadata bytes appended after the `RefAltCacheBlock` table in a `.pidx` file.
+pub fn read_pidx_meta(mmap: &MmapFile) -> io::Result<&[u8]> {
+    let (hdr, _, _, _) = view_pidx_tables(mmap)?;
+    let meta_len = usize::try_from(hdr.meta_len).unwrap_or(0);
+    let bytes = mmap.as_bytes();
+    let start = bytes
+        .len()
+        .checked_sub(meta_len)
+        .ok_or_else(|| invalid_pidx("truncated .pidx metadata section"))?;
+    Ok(&bytes[start..])
 }
 
 /// Borrowed zero-copy slices of a memory-mapped `.pidx` index file.

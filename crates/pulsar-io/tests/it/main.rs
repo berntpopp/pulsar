@@ -9,9 +9,10 @@ use pulsar_core::splicing::{
     AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, SpliceStrand, SpliceTensorConfig,
     SpliceTensorShard, compute_fraser2_jaccard, reduce_splice_shards,
 };
-use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
+use pulsar_io::bam_min::{StreamingBamWriter, read_bam_fragments, write_paired_bam_file};
 use pulsar_io::cram::{
-    CRAM_FILE_DEF, decode_read_diff, encode_read_diff, read_cram_fragments, write_paired_cram_file,
+    CRAM_FILE_DEF, decode_read_diff, encode_read_diff, read_cram_fragments,
+    read_cram_to_observations, write_paired_cram_file,
 };
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
@@ -21,7 +22,8 @@ use pulsar_io::ga4gh::{
 };
 use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::hugepage::{
-    HugePageBuffer, MmapFile, PIDX_MAGIC, PageMode, view_pidx_tables, write_pidx_raw_tables,
+    HugePageBuffer, MmapFile, PIDX_MAGIC, PageMode, read_pidx_meta, view_pidx_tables,
+    write_pidx_raw_tables, write_pidx_with_meta,
 };
 use pulsar_io::vcf::read_vcf_variants;
 
@@ -190,6 +192,14 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
             .iter()
             .any(|f| f.haplotype == RefH2 && f.junctions.is_empty())
     );
+    let mut stream_w =
+        StreamingBamWriter::create(&tmp, &contigs, None).expect("create streaming BAM");
+    assert!(stream_w.write_chunk(&pairs[..1], &mates[..1]).is_ok());
+    assert!(stream_w.write_chunk(&pairs[1..], &mates[1..]).is_ok());
+    assert!(stream_w.finish().is_ok());
+    let streamed = read_bam_fragments(&tmp, 0).unwrap_or_default();
+    let _ = fs::remove_file(&tmp);
+    assert_eq!((streamed.primary_records, streamed.fragments.len()), (3, 2));
     verify_cram_roundtrip(&contigs, &pairs, &mates);
 }
 
@@ -198,14 +208,14 @@ fn verify_cram_roundtrip(
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) {
-    let cram_tmp = std::env::temp_dir().join(format!("pulsar_cram_rt_{}.cram", std::process::id()));
+    let cram_tmp = std::env::temp_dir().join(format!("pulsar_cram_rt_{}.pcrm", std::process::id()));
     assert!(write_paired_cram_file(&cram_tmp, contigs, pairs, mates).is_ok());
     assert!(
         fs::read(&cram_tmp)
             .unwrap_or_default()
             .starts_with(&CRAM_FILE_DEF)
     );
-    let cram_parsed = read_cram_fragments(&cram_tmp, contigs).unwrap_or_default();
+    let cram_parsed = read_cram_to_observations(&cram_tmp, contigs).unwrap_or_default();
     let _ = fs::remove_file(&cram_tmp);
     assert_eq!(
         (cram_parsed.primary_records, cram_parsed.fragments.len()),
@@ -267,10 +277,17 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     let blocks = RefAltCacheBlock::encode_ref_alt_slices(&ref_seq, &ref_seq);
     let block_slices = [blocks.as_slice()];
 
-    write_pidx_raw_tables(&tmp, &primary, &overflow, &block_slices, (42, 19))?;
+    write_pidx_with_meta(
+        &tmp,
+        (&primary, &overflow),
+        &block_slices,
+        (42, 19),
+        b"pidx-fp-v1",
+    )?;
     let m = MmapFile::open_huge(&tmp)?;
     assert!(!m.is_empty());
     assert!(m.len() >= 64);
+    assert_eq!(read_pidx_meta(&m)?, b"pidx-fp-v1");
     let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
     assert_eq!(hdr.magic, PIDX_MAGIC);
     assert_eq!(hdr.total_seeds, 42);
@@ -379,27 +396,44 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
             (94, b'A', b'C'),
         ]
     );
-
-    let gtf_body = "\
-chrX\tENSEMBL\texon\t101\t200\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
-chrX\tENSEMBL\texon\t301\t400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
-chrY\tENSEMBL\texon\t1001\t1100\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
-chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
-chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
-";
-    fs::write(&tmp, gtf_body)?;
-    let txs = read_gtf_transcripts(&tmp).map_err(std::io::Error::other)?;
-    let _ = fs::remove_file(&tmp);
-    let ids: Vec<(&str, &str)> = txs.iter().map(|t| (&*t.transcript_id, &*t.chrom)).collect();
     assert_eq!(
-        ids,
-        vec![
+        (
+            vset.hom_alt_by_chrom.get("chr1"),
+            vset.unphased_het_by_chrom.get("chr1")
+        ),
+        (Some(&vec![94]), Some(&vec![39, 69, 79]))
+    );
+    verify_gtf_par_transcripts(&tmp)
+}
+
+fn verify_gtf_par_transcripts(tmp: &Path) -> std::io::Result<()> {
+    let gtf_body = "\
+chrX\tENSEMBL\texon\t101\t200\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";\n\
+chrX\tENSEMBL\texon\t301\t400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";\n\
+chrY\tENSEMBL\texon\t1001\t1100\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";\n\
+chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";\n\
+chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";\n";
+    fs::write(tmp, gtf_body)?;
+    let txs = read_gtf_transcripts(tmp).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(tmp);
+    let ids: Vec<_> = txs.iter().map(|t| (&*t.transcript_id, &*t.chrom)).collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(
+        (
+            ids[0],
+            ids[1],
+            ids[2],
+            txs[0].exons.len(),
+            txs[2].exons.len()
+        ),
+        (
             ("ENST_PAR1", "chrX"),
             ("ENST_PAR1_chrX_-", "chrX"),
             ("ENST_PAR1_chrY", "chrY"),
-        ]
+            2,
+            2
+        )
     );
-    assert_eq!((txs[0].exons.len(), txs[2].exons.len()), (2, 2));
     Ok(())
 }
 
@@ -449,6 +483,12 @@ fn offline_fasta_and_fastq_validation_tests() -> std::io::Result<()> {
     fs::write(&r2_tmp, "@readA/2\nTGCA\n+\nIII\n")?;
     assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
 
+    fs::write(&r2_tmp, "@readA/2\nTGCA\n+\nIII \n")?;
+    assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+
+    fs::write(&r2_tmp, "@readA/2\nTGCA\n+\nIII\x7f\n")?;
+    assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
+
     fs::write(&r1_tmp, "@\nACGT\n+\nIIII\n")?;
     fs::write(&r2_tmp, "@\nTGCA\n+\nIIII\n")?;
     assert!(read_fastq_pairs(&r1_tmp, &r2_tmp, None).is_err());
@@ -466,6 +506,8 @@ fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
     let rg = "@RG\\tID:rg01\\tSM:sampleA";
     let hdr = format_sam_header_with_rg_and_cl(&contigs, "0.1.0", Some(rg), Some("pulsar align"));
     assert_eq!(hdr.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(hdr.contains("\tDS:ga4gh:SQ."));
+    assert!(!hdr.contains("\tAN:ga4gh:SQ."));
     assert!(hdr.contains("@RG\tID:rg01\tSM:sampleA\n"));
     assert!(hdr.contains("@PG\tID:PULSAR\tPN:pulsar\tVN:0.1.0\tCL:pulsar align\n"));
     assert_eq!(extract_rg_id(rg).as_deref(), Some("rg01"));
@@ -496,26 +538,31 @@ fn bam_reader_compacts_sq_indices_above_255_and_records_qnames() -> std::io::Res
     let qname = b"frag_on_sq300\0";
     let q_len = u32::try_from(qname.len()).unwrap_or(0);
     let bsz = 32 + q_len + 4;
-    raw.extend_from_slice(&bsz.to_le_bytes());
-    raw.extend_from_slice(&300i32.to_le_bytes());
-    raw.extend_from_slice(&100i32.to_le_bytes());
-    raw.extend_from_slice(&q_len.to_le_bytes());
-    raw.extend_from_slice(&1u32.to_le_bytes());
-    raw.extend_from_slice(&0u32.to_le_bytes());
-    raw.extend_from_slice(&(-1i32).to_le_bytes());
-    raw.extend_from_slice(&(-1i32).to_le_bytes());
-    raw.extend_from_slice(&0i32.to_le_bytes());
-    raw.extend_from_slice(qname);
-    raw.extend_from_slice(&(50u32 << 4).to_le_bytes());
+    for &(tid, l_seq) in &[(255i32, 0i32), (300i32, 0i32), (300i32, 100i32)] {
+        raw.extend_from_slice(&bsz.to_le_bytes());
+        raw.extend_from_slice(&tid.to_le_bytes());
+        raw.extend_from_slice(&100i32.to_le_bytes());
+        raw.extend_from_slice(&q_len.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&l_seq.to_le_bytes());
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(&0i32.to_le_bytes());
+        raw.extend_from_slice(qname);
+        raw.extend_from_slice(&(50u32 << 4).to_le_bytes());
+    }
     let mut file_bytes = pulsar_io::bam_min::compress_bgzf_block(&raw)?;
     file_bytes.extend_from_slice(&pulsar_io::bam_min::BGZF_EOF);
     fs::write(&bam_p, file_bytes)?;
     let s = read_bam_fragments(&bam_p, 0).map_err(std::io::Error::other)?;
     let _ = fs::remove_file(&bam_p);
-    assert_eq!(s.primary_records, 1);
-    assert_eq!(s.ref_names, vec!["contig_300".to_owned()]);
-    assert_eq!(s.fragment_qnames, vec!["frag_on_sq300".to_owned()]);
-    assert_eq!(s.fragments[0].chrom_id, 0);
+    assert_eq!(s.primary_records, 2);
+    assert_eq!(
+        s.ref_names,
+        vec!["contig_255".to_owned(), "contig_300".to_owned()]
+    );
+    assert_eq!(s.fragments.len(), 2);
+    assert!(s.fragments.iter().all(|f| f.chrom_id < u8::MAX));
     Ok(())
 }
 

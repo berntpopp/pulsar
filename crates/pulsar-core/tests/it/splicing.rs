@@ -665,6 +665,7 @@ fn polya_clip_guard_and_fast_nm_refresh() {
     use pulsar_core::aligner::AlignConfig;
     use pulsar_core::aligner_long::populate_long_alignment_cigar;
     use pulsar_core::splice_refine::refine_long_cohort_splicing;
+    use pulsar_core::splicing::{logistic, logit_clamped};
     use rand::{Rng, SeedableRng};
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x1470);
     let mut r: Vec<u8> = (0..9_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
@@ -673,21 +674,16 @@ fn polya_clip_guard_and_fast_nm_refresh() {
     r[4_500..4_506].copy_from_slice(b"AAAAAA");
     let (cfg, ex) = (AlignConfig::default(), vec![(1_000, 1_500), (4_000, 4_500)]);
     let index = s4_idx(&r, &[ex], SpliceStrand::Forward);
-    // #147 forward: 30-bp 'C' 3' clip next to genomic AAAAAA must not advance q_end
     let read_c: Vec<u8> = [&r[4_000..4_500], &[b'C'; 30][..]].concat();
     let mut aln_c = s4_aln(vec![s4_sp(4_000, 4_495)], vec![]);
     aln_c.q_end = 495;
     populate_long_alignment_cigar(&r, &read_c, &mut aln_c);
     assert_eq!((aln_c.q_end, aln_c.end, aln_c.nm), (500, 4_500, 0));
-
-    // #147 reverse: 30-bp 'G' 5' clip next to genomic TTTTTT must not retreat q_start
     let read_g: Vec<u8> = [&[b'G'; 30][..], &r[4_000..4_500]].concat();
     let mut aln_g = s4_aln(vec![s4_sp(4_005, 4_500)], vec![]);
     (aln_g.is_rc, aln_g.q_start, aln_g.q_end) = (true, 35, 530);
     populate_long_alignment_cigar(&r, &read_g, &mut aln_g);
     assert_eq!((aln_g.q_start, aln_g.start, aln_g.nm), (30, 4_000, 0));
-
-    // #150: emit_cigar=false (empty cigar) refreshes aln.nm after junction snap
     let spliced: Vec<u8> = [&r[1_000..1_500], &r[4_000..4_500]].concat();
     let sp_j = vec![s4_sp(1_000, 1_502), s4_sp(4_002, 4_500)];
     let mut jitter = s4_aln(sp_j, vec![s4_junc(1_502, 4_002)]);
@@ -696,4 +692,5 @@ fn polya_clip_guard_and_fast_nm_refresh() {
     let rep = refine_long_cohort_splicing(&index, &[spliced], &mut batch_alns, &cfg);
     assert_eq!(rep.snapped_junctions, 1);
     assert_eq!(batch_alns[0].as_ref().map(|a| a.nm), Some(0));
+    assert!((logistic(logit_clamped(0.25)) - 0.25).abs() < 1e-9);
 }

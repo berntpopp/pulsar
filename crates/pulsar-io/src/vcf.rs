@@ -13,9 +13,24 @@ use crate::error::{IoError, open_maybe_gzip};
 
 /// Partitioned variant set ready for `RefAltCacheBlock` SNP bitplanes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit *_by_chrom field names required by API"
+)]
 pub struct VcfVariantSet {
     /// Per-chromosome `(pos_0b, ref_base, alt_base)` SNP list.
     pub snps_by_chrom: FxHashMap<String, Vec<(u32, u8, u8)>>,
+    /// Per-chromosome 0-based positions of homozygous-ALT (`1/1`, `1|1`) SNPs.
+    pub hom_alt_by_chrom: FxHashMap<String, Vec<u32>>,
+    /// Per-chromosome 0-based positions of unphased heterozygous (`0/1`) or site-only SNPs.
+    pub unphased_het_by_chrom: FxHashMap<String, Vec<u32>>,
+}
+
+#[derive(Copy, Clone)]
+enum VcfZygosity {
+    PhasedHet { on_h2: bool },
+    HomAlt,
+    UnphasedHet,
 }
 
 /// Load SNPs from a plain or `.vcf.gz` file.
@@ -86,14 +101,26 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
         let a2 = parts.next().flatten().unwrap_or(0);
         let indices = if a1 == a2 { [a1, 0] } else { [a1, a2] };
         for idx in indices.into_iter().filter(|&i| i > 0) {
-            let on_h2 = phased && idx == a2 && idx != a1;
+            let zyg = if a1 == a2 {
+                VcfZygosity::HomAlt
+            } else if phased {
+                VcfZygosity::PhasedHet { on_h2: idx == a2 }
+            } else {
+                VcfZygosity::UnphasedHet
+            };
             if let Some(alt) = alt_s.split(',').nth(idx - 1).filter(|a| is_valid_alt(a)) {
-                insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), on_h2));
+                insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes()), zyg);
             }
         }
     } else if cols.len() < 9 {
         for alt in alt_s.split(',').filter(|a| is_valid_alt(a)) {
-            insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), false));
+            insert_vcf_alleles(
+                set,
+                chrom,
+                pos_0b,
+                (r_bytes, alt.as_bytes()),
+                VcfZygosity::UnphasedHet,
+            );
         }
     }
 }
@@ -107,12 +134,13 @@ fn insert_vcf_alleles(
     set: &mut VcfVariantSet,
     chrom: &str,
     pos_0b: u32,
-    alleles: (&[u8], &[u8], bool),
+    (r_bytes, a_bytes): (&[u8], &[u8]),
+    zyg: VcfZygosity,
 ) {
-    let (r_bytes, a_bytes, alt_on_h2) = alleles;
     if r_bytes.len() != a_bytes.len() {
         return;
     }
+    let alt_on_h2 = matches!(zyg, VcfZygosity::PhasedHet { on_h2: true });
     for (idx, (&r_raw, &a_raw)) in r_bytes.iter().zip(a_bytes.iter()).enumerate() {
         let r_b = r_raw.to_ascii_uppercase();
         let a_up = a_raw.to_ascii_uppercase();
@@ -125,12 +153,25 @@ fn insert_vcf_alleles(
             a_up
         };
         #[expect(clippy::cast_possible_truncation, reason = "MNP length << 4Gbp")]
-        let snp = (pos_0b.saturating_add(idx as u32), r_b, alt_b);
-        if let Some(vec) = set.snps_by_chrom.get_mut(chrom) {
-            vec.push(snp);
-        } else {
-            set.snps_by_chrom.insert(chrom.to_owned(), vec![snp]);
+        let snp_pos = pos_0b.saturating_add(idx as u32);
+        set.snps_by_chrom
+            .entry(chrom.to_owned())
+            .or_default()
+            .push((snp_pos, r_b, alt_b));
+        match zyg {
+            VcfZygosity::HomAlt => push_unique_pos(&mut set.hom_alt_by_chrom, chrom, snp_pos),
+            VcfZygosity::UnphasedHet => {
+                push_unique_pos(&mut set.unphased_het_by_chrom, chrom, snp_pos);
+            }
+            VcfZygosity::PhasedHet { .. } => {}
         }
+    }
+}
+
+fn push_unique_pos(map: &mut FxHashMap<String, Vec<u32>>, chrom: &str, pos_0b: u32) {
+    let vec = map.entry(chrom.to_owned()).or_default();
+    if vec.last() != Some(&pos_0b) {
+        vec.push(pos_0b);
     }
 }
 

@@ -3,29 +3,36 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use pulsar_core::aligner::AlignConfig;
+use pulsar_core::aligner::{
+    AlignConfig, FragmentLocus, IndexContig, IndexSnp, PairedStreamState, VariantSplicedIndex,
+    align_paired_batch,
+};
 use pulsar_core::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
+use pulsar_core::seq::{PackedRead2Bit, mix64};
 use pulsar_core::splicing::{
     Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
 use pulsar_eval::cohort_screen::{
-    compute_junction_set_comparison, exact_beta_binomial_two_sided_p,
+    compute_junction_set_comparison, exact_beta_binomial_two_sided_p, intron_jaccard_denom,
     recompute_cohort_beta_binomial,
 };
+use pulsar_eval::custom_bench::MAX_IN_MEMORY_BAM_PAIRS;
+use pulsar_eval::h9_cohort::discover_pe_cohort_samples;
 use pulsar_eval::h9_giab::{
     GiabVariantMetrics, HappySummaryMetrics, WhatshapCompareMetrics, evaluate_against_giab_truth,
-    format_callable_bed, write_hg002_artifacts,
+    format_callable_bed, run_happy_vcfeval, write_hg002_artifacts,
 };
 use pulsar_eval::h9_shard::load_cached_pe_sample;
 use pulsar_eval::long_read::count_differential_junctions;
-use pulsar_eval::open_sam_writer;
+use pulsar_eval::phasing_eval::compute_locus_agreement;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, run_custom_genome_benchmark};
 use pulsar_eval::truth_eval::{
     TruthEvalReport, TruthReadClass, cigar_positions_and_spans, evaluate_sam_against_truth,
     parse_truth_junctions_tsv, parse_truth_reads_tsv, score_junction_set,
 };
+use pulsar_eval::{load_or_build_spliced_index, open_sam_writer};
 use pulsar_io::fasta::FastaContig;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[test]
 fn cigar_positions_matches_python_oracle_and_extracts_exons() {
@@ -504,4 +511,138 @@ lr_rev\t16\tchr22\t300\t60\t50M\t*\t0\t0\t*\t*
     assert_eq!(rep.mapped_primary_reads, 2);
     assert_eq!(rep.read_exact_cigar_correct, 2);
     assert!(rep.pass);
+}
+
+#[test]
+fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() {
+    let ref_seq: Vec<u8> = (0..1_024u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "chr1".into(),
+        seq: ref_seq.clone(),
+    }];
+    let snps = [IndexSnp {
+        chrom_id: 0,
+        pos_0b: 200,
+        alt_base: if ref_seq[200] == b'A' { b'G' } else { b'A' },
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
+    let mut alt_seq = ref_seq.clone();
+    alt_seq[200] = snps[0].alt_base;
+    let q = [b'I'; 100];
+    let r1_alt = PackedRead2Bit::from_ascii(&alt_seq[150..250], &q);
+    let r2_ov = PackedRead2Bit::from_ascii(&alt_seq[160..260], &q).revcomp();
+    let r1_ref = PackedRead2Bit::from_ascii(&ref_seq[150..250], &q);
+    let r2_ref = PackedRead2Bit::from_ascii(&ref_seq[160..260], &q).revcomp();
+    let mut pairs = vec![(r1_alt, r2_ov); 8];
+    pairs.extend(std::iter::repeat_n((r1_ref, r2_ref), 8));
+    let cfg = AlignConfig::default();
+    let batch = align_paired_batch(&idx, &pairs, &cfg);
+    let mut stream = PairedStreamState::new(&cfg);
+    let mut mates = Vec::new();
+    stream.align_and_record_chunk(&idx, &pairs[..6], &cfg, &mut mates);
+    stream.align_and_record_chunk(&idx, &pairs[6..], &cfg, &mut mates);
+    let s = stream.finish(&idx, &cfg);
+    assert_eq!((batch.variant_calls.len(), s.mapped_fragments), (1, 16));
+    assert_eq!(s.vcf_alt_phased_fragments, batch.vcf_alt_phased_fragments);
+    assert_eq!((s.variant_calls, s.loci), (batch.variant_calls, batch.loci));
+}
+
+#[test]
+fn regression_tests_for_291_locus_agreement_mate_suffix_and_pass2_dist() {
+    let loc = FragmentLocus {
+        chrom_id: 0,
+        start: 100,
+        end: 200,
+        is_spliced: false,
+        edit_distance: 0,
+    };
+    let mut o_bad = FxHashMap::default();
+    o_bad.insert("r1".to_owned(), (0u8, 100u32, 110u32));
+    assert_eq!(
+        compute_locus_agreement([("r1", Some(loc))], &o_bad, 50).concordant_loci,
+        0
+    );
+    let mut o_ok = FxHashMap::default();
+    o_ok.insert("r1".to_owned(), (0u8, 120u32, 220u32));
+    assert_eq!(
+        compute_locus_agreement([("r1", Some(loc))], &o_ok, 50).concordant_loci,
+        1
+    );
+
+    let truth_tsv = "name\tmate\tchrom\tpos\tcigar\tstrand\tclass\n\
+                     frag1\t1\tchr1\t100\t50M\t+\tunspliced\n\
+                     frag1\t2\tchr1\t200\t50M\t-\tunspliced\n";
+    let truth = parse_truth_reads_tsv(truth_tsv).unwrap_or_default();
+    let sam = "frag1/1\t0\tchr1\t100\t60\t50M\t*\t0\t0\t*\t*\n\
+               frag1/2\t16\tchr1\t200\t60\t50M\t*\t0\t0\t*\t*\n";
+    let rep = evaluate_sam_against_truth(&truth, None, sam);
+    assert_eq!(
+        (rep.mapped_primary_reads, rep.read_exact_cigar_correct),
+        (2, 2)
+    );
+
+    let mut pred = BTreeMap::new();
+    pred.insert(("chr1".to_owned(), 995u32, 2_000u32), 3);
+    pred.insert(("chr1".to_owned(), 999u32, 2_000u32), 3);
+    let mut tj = FxHashSet::default();
+    tj.insert(("chr1".to_owned(), 998u32, 2_000u32));
+    tj.insert(("chr1".to_owned(), 991u32, 2_000u32));
+    let m = score_junction_set(&pred, &tj, 1, 5);
+    assert_eq!((m.tp, m.fp), (2, 0));
+}
+
+#[test]
+fn regression_tests_for_292_296_299_and_300() {
+    let Some(k) = PackedJunctionKey::new(0, 100, 200, SpliceStrand::Forward) else {
+        return;
+    };
+    let r_dup = Fraser2JaccardRow {
+        key: k,
+        split_count: 20,
+        donor_split_sum: 25,
+        acceptor_split_sum: 30,
+        unsplit_donor: 5,
+        unsplit_acceptor: 10,
+        h1_alt_count: 0,
+        h2_ref_count: 0,
+        jaccard: 0.4,
+    };
+    assert_eq!(intron_jaccard_denom(&r_dup), 50);
+    assert_eq!(MAX_IN_MEMORY_BAM_PAIRS, 2_000_000);
+
+    let tmp = std::env::temp_dir().join(format!("pulsar_ws5_v13_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(tmp.join("samples"));
+    let _ = std::fs::write(tmp.join("samples/GEUV_HG00096_pe.tsv"), "");
+    let disc = discover_pe_cohort_samples(&tmp);
+    assert_eq!(disc.len(), 1);
+    assert_eq!(disc[0].0, "GEUV_HG00096");
+
+    let (fa, fai, vcf, bed) = (
+        tmp.join("ref.fa"),
+        tmp.join("ref.fa.fai"),
+        tmp.join("q.vcf"),
+        tmp.join("c.bed"),
+    );
+    let _ = std::fs::write(&fa, ">chr1\nACGTACGTACGTACGTACGTACGTACGTACGT\n");
+    let _ = std::fs::write(&fai, "chr1\t32\t6\t32\t33\n");
+    let _ = std::fs::write(&bed, "chr1\t0\t32\n");
+    let _ = std::fs::write(
+        &vcf,
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr2\t5\t.\tA\tG\t.\tPASS\t.\n",
+    );
+    let loaded = load_or_build_spliced_index(&fa, None, Some(&vcf), None, false);
+    assert!(loaded.is_ok_and(|l| l.snps.is_empty()));
+    let mut perms = std::fs::metadata(&vcf).map(|m| m.permissions()).ok();
+    if let Some(p) = &mut perms {
+        std::os::unix::fs::PermissionsExt::set_mode(p, 0o444);
+        let _ = std::fs::set_permissions(&vcf, p.clone());
+    }
+    assert!(run_happy_vcfeval(&vcf, &vcf, &bed, &fa, &tmp.join("out")).is_err());
+    if let Some(p) = &mut perms {
+        std::os::unix::fs::PermissionsExt::set_mode(p, 0o644);
+        let _ = std::fs::set_permissions(&vcf, p.clone());
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -271,9 +271,9 @@ fn annotated_cassette_exon_with_skip_reads_and_antisense_juncs_yield_zero_toxic_
         "annotated cassette (including 20 bp A3SS extension) + antisense pair must be ignored"
     );
 
-    // In-frame cryptic candidate with < MIN_ASE_DEPTH on both junc and gene has !nmd_coupled_ase
+    // In-frame cryptic candidate inside annotated intron 2_600..5_000 with < MIN_ASE_DEPTH has !nmd_coupled_ase
     let jrows_cryptic = vec![
-        mk_jrow((1_200, 3_000), (10, 1, 0), (20, 10), 0.4),
+        mk_jrow((2_600, 3_000), (10, 1, 0), (20, 10), 0.4),
         mk_jrow((3_060, 5_000), (10, 1, 0), (10, 20), 0.4),
     ];
     let cands2 = detect_toxic_exons_and_nmd(&qidx, &jrows_cryptic, &recs);
@@ -574,7 +574,6 @@ fn close_neighbor_het_snps_3bp_apart_and_multi_isoform_constitutive_exon_seeding
         let mut s = r[1_050..1_580].to_vec();
         if i < 6 {
             s[1_205 - 1_050] = b'A';
-        } else {
             s[1_208 - 1_050] = b'C';
         }
         if i < 4 {
@@ -599,6 +598,7 @@ fn close_neighbor_het_snps_3bp_apart_and_multi_isoform_constitutive_exon_seeding
 fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
     use pulsar_core::aligner::{VIRTUAL_COORD_BASE, is_excessive_genomic_repeat};
     use pulsar_core::index::PulsarHashRecord;
+    use pulsar_core::stats::{exact_binomial_two_sided_p, fisher_exact_two_sided_2x2};
     let mk_hits = |n_gen: usize, n_virt: usize| -> Vec<PulsarHashRecord> {
         (0..n_gen)
             .map(|i| PulsarHashRecord::new_hit(1, 0, false, u32::try_from(i).unwrap_or(0)))
@@ -616,4 +616,73 @@ fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
     assert!(!is_excessive_genomic_repeat(&mk_hits(7, 26), 32));
     assert!(is_excessive_genomic_repeat(&mk_hits(8, 25), 32));
     assert!(!is_excessive_genomic_repeat(&mk_hits(8, 24), 32));
+    assert!((exact_binomial_two_sided_p(12, 10) - 0.001_953_125).abs() < 1e-6);
+    assert!(fisher_exact_two_sided_2x2(10, 0, 0, 10) < 1e-4);
+    let tx = mk_tx("G_INT", "GI", SpliceStrand::Forward, vec![(1_200, 1_300)]);
+    let qidx = GeneQuantIndex::build(1, &[tx]);
+    assert_eq!(qidx.lookup_fragment_gene(&mk_loc(1_000, 1_500, 0)), Some(0));
+    let ctrl = vec![vec![mk_quant_rec("G_COV", 100.0, (10, 10), 1.0)]; 4];
+    let mut cases = vec![vec![mk_quant_rec("G_COV", 20.0, (0, 0), 1.0)]; 4];
+    cases[0][0] = mk_quant_rec("G_COV", 20.0, (18, 2), 0.02);
+    let de = compare_case_control_expression(&ctrl, &cases);
+    assert!((de[0].case_ase_padj_fdr - 0.02).abs() < 1e-9 && de[0].nmd_coupled_ase);
+}
+
+#[test]
+fn internal_exon_fallback_covered_ase_bonferroni_and_cumulative_indel_drift_work() {
+    use crate::aligner_long::{idx as s4_idx, make_aln as s4_aln, sp as s4_sp};
+    use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
+    use pulsar_core::splicing::{
+        Fraser2OutlierConfig, evaluate_cohort_junction_loo,
+        recompute_cohort_leave_one_out_beta_binomial,
+    };
+
+    let cfg = Fraser2OutlierConfig::default();
+    let cohort: Vec<Vec<_>> = (0..12)
+        .map(|s| {
+            let (sp, j) = if s == 0 { (2, 0.05) } else { (38, 0.95) };
+            vec![mk_jrow((1_000, 2_000), (sp, 0, 0), (40, sp), j)]
+        })
+        .collect();
+    assert_eq!(
+        recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg).len(),
+        1
+    );
+    let obs: Vec<_> = cohort.iter().map(|v| (v[0], 40u32)).collect();
+    let mut direct = Vec::new();
+    let basis = [vec![0.1; 12]];
+    evaluate_cohort_junction_loo(&obs, &basis, &cfg, &mut direct);
+    assert_eq!(direct.len(), 12);
+
+    let (mut st, mut prev) = (1u64, 0usize);
+    let r: Vec<u8> = (0..4_000)
+        .map(|_| {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            prev = (prev + 1 + ((st >> 32) as usize % 3)) & 3;
+            b"ACGT"[prev]
+        })
+        .collect();
+    let index = s4_idx(&r, &[vec![(500, 3_500)]], SpliceStrand::Forward);
+    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    for i in 0..8 {
+        let mut s = r[600..3_200].to_vec();
+        if i < 4 {
+            for p in [900usize, 1_600, 2_400] {
+                s[p - 600] = if r[p] == b'A' { b'G' } else { b'A' };
+            }
+            for del in [2_200usize, 2_050, 1_900, 1_750, 1_400, 1_250, 1_100] {
+                s.drain((del - 600)..(del + 8 - 600));
+            }
+        }
+        let mut a = s4_aln(vec![s4_sp(600, 3_200)], vec![]);
+        a.q_end = u32::try_from(s.len()).unwrap_or(0);
+        reads.push(s);
+        alns.push(Some(a));
+    }
+    let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+    assert!(
+        rep.variants
+            .iter()
+            .any(|v| v.pos_0b == 2_400 && v.phase_set_1b == Some(901))
+    );
 }

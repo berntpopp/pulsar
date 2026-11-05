@@ -11,8 +11,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::cohort_screen::{
-    INTRON_JACCARD_SCREEN_LABEL, call_cohort_outliers_from_rows, exact_beta_binomial_two_sided_p,
-    recompute_cohort_beta_binomial,
+    INTRON_JACCARD_SCREEN_LABEL, exact_beta_binomial_two_sided_p, recompute_cohort_beta_binomial,
 };
 pub use crate::custom_bench::{
     CallableRnaBed, build_callable_rna_bed, format_callable_bed, parse_bed_intervals,
@@ -224,13 +223,13 @@ pub fn parse_happy_summary_csv(csv_text: &str) -> Result<HappySummaryMetrics, Ev
     Ok(out)
 }
 
-fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) {
+fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) -> Result<(), EvalError> {
     let fai = Path::new(&format!("{}.fai", ref_fasta.display())).to_path_buf();
     let (Ok(fai_txt), Ok(vcf_txt)) = (
         std::fs::read_to_string(fai),
         std::fs::read_to_string(query_vcf),
     ) else {
-        return;
+        return Ok(());
     };
     let mut out = String::with_capacity(vcf_txt.len() + 8192);
     for line in vcf_txt.lines() {
@@ -251,7 +250,12 @@ fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) {
         out.push_str(line);
         out.push('\n');
     }
-    let _ = std::fs::write(query_vcf, out);
+    std::fs::write(query_vcf, out).map_err(|source| {
+        EvalError::Io(IoError::File {
+            path: query_vcf.to_path_buf(),
+            source,
+        })
+    })
 }
 
 fn is_fresh_oracle_file(oracle_path: &Path, query_vcf: &Path) -> bool {
@@ -279,7 +283,7 @@ pub fn run_happy_vcfeval(
     let summary_csv = Path::new(&format!("{}.summary.csv", out_prefix.display())).to_path_buf();
     let mut ran_ok = false;
     if truth_vcf.exists() && query_vcf.exists() && callable_bed.exists() && ref_fasta.exists() {
-        inject_fai_contig_headers(query_vcf, ref_fasta);
+        inject_fai_contig_headers(query_vcf, ref_fasta)?;
         match Command::new("hap.py")
             .arg(truth_vcf)
             .arg(query_vcf)

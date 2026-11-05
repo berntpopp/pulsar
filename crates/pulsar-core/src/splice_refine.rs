@@ -7,11 +7,11 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::aligner::{IndexedChrom, VariantSplicedIndex, align_long_read};
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{
-    LongReadAlignment, find_exon_b_q_offset, insert_microexon_into_aln, populate_long_nm_fast,
-    scan_intron_for_microexon,
+    LongReadAlignment, align_long_read_core, find_exon_b_q_offset, insert_microexon_into_aln,
+    populate_long_nm_fast, scan_intron_for_microexon,
 };
 use crate::aligner_long_chain::find_exon_a_end_q_offset;
 use crate::aligner_long_cigar::{
@@ -527,7 +527,7 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
             } else {
                 return None;
             };
-            align_long_read(index, sub_seq, cfg)
+            align_long_read_core(index, sub_seq, cfg, false)
                 .map(|sub_aln| (r_idx, split_q, seq.len(), is_head, sub_aln))
         })
         .collect();

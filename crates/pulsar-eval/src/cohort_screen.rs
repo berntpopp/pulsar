@@ -153,6 +153,17 @@ fn pop_site_posting(slice: &mut &[(u32, u32, u32)], target: u32) -> (u32, u32) {
     }
 }
 
+/// Deduplicated Intron-Jaccard denominator `k + (d_sum - k) + (a_sum - k) + u_d + u_a` (`#292`).
+#[inline]
+#[must_use]
+pub const fn intron_jaccard_denom(r: &Fraser2JaccardRow) -> u32 {
+    r.split_count
+        .saturating_add(r.donor_split_sum.saturating_sub(r.split_count))
+        .saturating_add(r.acceptor_split_sum.saturating_sub(r.split_count))
+        .saturating_add(r.unsplit_donor)
+        .saturating_add(r.unsplit_acceptor)
+}
+
 #[inline]
 fn zero_split_row(
     key: PackedJunctionKey,
@@ -210,9 +221,7 @@ fn collect_active_samples_for_junction(
             let (sample_idx, row_idx) = j_s[0];
             let r = cohort_rows[sample_idx as usize][row_idx as usize];
             j_s = &j_s[1..];
-            let d = (r.donor_split_sum + r.acceptor_split_sum).saturating_sub(r.split_count)
-                + (r.unsplit_donor + r.unsplit_acceptor);
-            (r, d)
+            (r, intron_jaccard_denom(&r))
         } else {
             zero_split_row(key, d_pair, a_pair, cfg.pseudocount)
         };
@@ -351,7 +360,15 @@ fn extract_csr_confounder_basis(
     basis
 }
 
-struct JunctionSvdStats(f64, f64, Vec<f64>, [f64; 4], [f64; 4], [[f64; 4]; 4]);
+struct JunctionSvdStats(
+    f64,
+    f64,
+    Vec<f64>,
+    [f64; 4],
+    [f64; 4],
+    [[f64; 4]; 4],
+    Vec<f64>,
+);
 
 impl JunctionSvdStats {
     fn build(obs: &[(usize, Fraser2JaccardRow, u32)], basis: &[Vec<f64>]) -> Self {
@@ -379,7 +396,43 @@ impl JunctionSvdStats {
                 }
             }
         }
-        Self(med, sum_y, y_win, sv, svy, svv)
+        Self(med, sum_y, y_win, sv, svy, svv, logits)
+    }
+
+    fn loo_med(&self, target_pos: usize) -> f64 {
+        if self.6.len() > 64 || self.6.len() <= 2 {
+            return self.0;
+        }
+        let mut bg: Vec<f64> = self
+            .6
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (i != target_pos).then_some(v))
+            .collect();
+        bg.sort_by(f64::total_cmp);
+        let mid = bg.len() >> 1;
+        if bg.len().is_multiple_of(2) {
+            f64::midpoint(bg[mid - 1], bg[mid])
+        } else {
+            bg[mid]
+        }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
+    fn loo_base_int(&self, target_pos: usize) -> f64 {
+        let bg_n = (self.2.len() - 1) as f64;
+        if self.6.len() > 64 || self.6.len() <= 2 {
+            return self.0 + (self.1 - self.2[target_pos]) / bg_n;
+        }
+        let med = self.loo_med(target_pos);
+        let sum_y: f64 = self
+            .6
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != target_pos)
+            .map(|(_, &x)| (x - med).clamp(-2.5, 2.5))
+            .sum();
+        med + sum_y / bg_n
     }
 
     fn fit_slopes(
@@ -412,7 +465,7 @@ impl JunctionSvdStats {
     fn eval_loo(&self, s_target: usize, target_pos: usize, basis: &[Vec<f64>]) -> f64 {
         let (bg_n, y_p) = ((self.2.len() - 1) as f64, self.2[target_pos]);
         let y_mean = (self.1 - y_p) / bg_n;
-        let mut pred_t = self.0 + y_mean;
+        let mut pred_t = self.loo_base_int(target_pos);
         let (slopes, v_means) = self.fit_slopes(bg_n, y_mean, Some((s_target, y_p)), basis);
         for (i, comp) in basis.iter().enumerate() {
             pred_t += slopes[i] * (comp[s_target] - v_means[i]);
@@ -429,14 +482,30 @@ impl JunctionSvdStats {
     fn adjusted_rho(
         &self,
         obs: &[(usize, Fraser2JaccardRow, u32)],
+        drop: Option<(usize, usize)>,
         basis: &[Vec<f64>],
         prior_rho: f64,
     ) -> f64 {
-        let (n_f, y_mean) = (obs.len() as f64, self.1 / (obs.len() as f64));
-        let base_int = self.0 + y_mean;
-        let (slopes, v_means) = self.fit_slopes(n_f, y_mean, None, basis);
+        let (bg_n, y_mean, base_int, drop_arg) = if let Some((s_t, pos)) = drop {
+            let n = (obs.len() - 1) as f64;
+            let yp = self.2[pos];
+            (
+                n,
+                (self.1 - yp) / n,
+                self.loo_base_int(pos),
+                Some((s_t, yp)),
+            )
+        } else {
+            let n = obs.len() as f64;
+            let ym = self.1 / n;
+            (n, ym, self.0 + ym, None)
+        };
+        let (slopes, v_means) = self.fit_slopes(bg_n, y_mean, drop_arg, basis);
         let (mut adj_obs, mut adj_sum) = (Vec::with_capacity(obs.len()), 0.0_f64);
-        for &(s, mut r, d) in obs {
+        for (idx, &(s, mut r, d)) in obs.iter().enumerate() {
+            if drop.is_some_and(|(_, pos)| idx == pos) {
+                continue;
+            }
             let p_s: f64 = base_int
                 + basis
                     .iter()
@@ -488,15 +557,6 @@ pub fn recompute_cohort_beta_binomial(
     )
 }
 
-/// Alias for [`recompute_cohort_beta_binomial`] kept for caller compatibility.
-#[must_use]
-pub fn call_cohort_outliers_from_rows(
-    cohort_rows: &[Vec<Fraser2JaccardRow>],
-    cfg: &Fraser2OutlierConfig,
-) -> (usize, Vec<Fraser2CohortOutlier>) {
-    recompute_cohort_beta_binomial(cohort_rows, cfg)
-}
-
 #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
 fn eval_key_chunk(
     k_range: std::ops::Range<usize>,
@@ -525,13 +585,11 @@ fn eval_key_chunk(
                 ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5)
             };
             let delta = row.jaccard - mu_loo;
-            let rho = *cached_base_rho.get_or_insert_with(|| {
-                if let Some(st) = &svd_stats {
-                    st.adjusted_rho(&obs, basis, prior_rho)
-                } else {
-                    estimate_mle_rho(&obs, j_sum, prior_rho)
-                }
-            });
+            let rho = if let Some(st) = &svd_stats {
+                st.adjusted_rho(&obs, Some((sample_idx, pos)), basis, prior_rho)
+            } else {
+                *cached_base_rho.get_or_insert_with(|| estimate_mle_rho(&obs, j_sum, prior_rho))
+            };
             let d_f = f64::from(total_denom);
             let var_bb = mu_loo * (1.0 - mu_loo) * (1.0 + (d_f - 1.0) * rho) / d_f;
             let z_score = delta / var_bb.sqrt().max(1e-9);

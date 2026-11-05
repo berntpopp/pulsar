@@ -86,12 +86,24 @@ pub fn align_long_batch<S: AsRef<[u8]> + Sync>(
     reads: &[S],
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
+    align_long_batch_with_cigar(index, reads, cfg, false).0
+}
+
+/// Align a batch of long RNA-seq reads with configurable base-level `CIGAR` DP emission (`emit_cigar`).
+#[must_use]
+pub fn align_long_batch_with_cigar<S: AsRef<[u8]> + Sync>(
+    index: &VariantSplicedIndex,
+    reads: &[S],
+    cfg: &AlignConfig,
+    emit_cigar: bool,
+) -> (AlignBatchSummary, Vec<Option<LongReadAlignment>>) {
     let mut alignments: Vec<Option<LongReadAlignment>> = reads
         .par_iter()
-        .map(|r| align_long_read_core(index, r.as_ref(), cfg, false))
+        .map(|r| align_long_read_core(index, r.as_ref(), cfg, emit_cigar))
         .collect();
     let _ = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
-    summarize_long_alignments(reads.len(), alignments, cfg)
+    let summary = summarize_long_alignments(reads.len(), &alignments, cfg);
+    (summary, alignments)
 }
 
 /// Align a batch of long RNA-seq reads, perform native VCF-free variant discovery, `ADAR` `A-to-I`
@@ -111,14 +123,14 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
     let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
     phasing_report.refine_report = refine_report;
-    let mut summary = summarize_long_alignments(reads.len(), alignments, cfg);
+    let mut summary = summarize_long_alignments(reads.len(), &alignments, cfg);
     summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
     (summary, phasing_report)
 }
 
 fn summarize_long_alignments(
     total_fragments: usize,
-    alignments: Vec<Option<LongReadAlignment>>,
+    alignments: &[Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
     let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
@@ -126,11 +138,8 @@ fn summarize_long_alignments(
     });
     let (mut mapped_fragments, mut spliced_fragments, mut vcf_alt_phased_fragments) = (0, 0, 0);
     let mut loci = vec![None; total_fragments];
-    for (idx, aln) in alignments
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, a)| Some((i, a?)))
-    {
+    for (idx, aln) in alignments.iter().enumerate() {
+        let Some(aln) = aln.as_ref() else { continue };
         let is_spliced = !aln.junctions.is_empty();
         mapped_fragments += 1;
         spliced_fragments += usize::from(is_spliced);
@@ -168,7 +177,7 @@ pub fn align_long_read(
     align_long_read_core(index, seq, cfg, true)
 }
 
-fn align_long_read_core(
+pub(crate) fn align_long_read_core(
     index: &VariantSplicedIndex,
     seq: &[u8],
     cfg: &AlignConfig,
@@ -351,11 +360,7 @@ fn collect_long_seed_hits(
             .unwrap_or(k_pos);
         for &rec in &raw_hits {
             let is_rc = rec.is_revcomp() != sm_rc;
-            let r_pos = if is_rc {
-                max_r.saturating_sub(orig_r)
-            } else {
-                orig_r
-            };
+            let r_pos = [orig_r, max_r.saturating_sub(orig_r)][usize::from(is_rc)];
             append_record_anchors(index, rec.flat_coord(), is_rc, (r_pos, orig_len), &mut out);
         }
     }
@@ -401,13 +406,9 @@ fn collect_rescued_seed_hits(
                 while i + run < seq.len() && seq[i + run].eq_ignore_ascii_case(&b) {
                     run += 1;
                 }
-                let emit = if expand && (3..=6).contains(&run) {
-                    run + 1
-                } else if !expand && (4..=8).contains(&run) {
-                    run - 1
-                } else {
-                    run
-                };
+                let inc = usize::from(expand && (3..=6).contains(&run));
+                let dec = usize::from(!expand && (4..=8).contains(&run));
+                let emit = run + inc - dec;
                 let base_i = u32::try_from(i).unwrap_or(0);
                 for k in 0..emit {
                     mut_seq.push(b);
