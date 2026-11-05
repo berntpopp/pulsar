@@ -411,16 +411,6 @@ pub struct LocusAgreementMetrics {
     pub locus_agreement_tol250bp_pct: f64,
 }
 
-#[inline]
-#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
-fn pct(num: usize, den: usize) -> f64 {
-    if den > 0 {
-        (num as f64) * 100.0 / (den as f64)
-    } else {
-        0.0
-    }
-}
-
 /// Compare PULSAR fragment loci against an oracle map keyed by query ID with chromosome checking (`#7`).
 #[must_use]
 #[expect(
@@ -471,11 +461,11 @@ where
         concordant_loci: concordant,
         discordant_loci: discordant,
         exact_boundary_matches: exact,
-        agree_among_both_mapped_pct: pct(concordant, both),
-        agree_among_union_mapped_pct: pct(concordant, union_mapped),
-        exact_boundary_agreement_pct: pct(exact, both),
-        locus_agreement_tol100bp_pct: pct(tol100_ok, both),
-        locus_agreement_tol250bp_pct: pct(tol250_ok, both),
+        agree_among_both_mapped_pct: 100.0 * crate::ratio_f64(concordant, both),
+        agree_among_union_mapped_pct: 100.0 * crate::ratio_f64(concordant, union_mapped),
+        exact_boundary_agreement_pct: 100.0 * crate::ratio_f64(exact, both),
+        locus_agreement_tol100bp_pct: 100.0 * crate::ratio_f64(tol100_ok, both),
+        locus_agreement_tol250bp_pct: 100.0 * crate::ratio_f64(tol250_ok, both),
     }
 }
 

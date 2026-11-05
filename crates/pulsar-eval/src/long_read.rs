@@ -14,7 +14,7 @@ use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::phasing_eval::{
@@ -384,20 +384,10 @@ fn remap_bam_chroms_to_index(
     bam: &mut pulsar_io::bam_min::BamFragmentSummary,
 ) {
     if filter_qnames {
-        let allowed: FxHashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
-        bam.frag_loci_by_qname
-            .retain(|qname, _| allowed.contains(qname.as_str()));
-        let allowed_loci: FxHashSet<(u8, u32, u32)> =
-            bam.frag_loci_by_qname.values().copied().collect();
-        bam.fragments.retain(|f| {
-            let (Some(s), Some(e)) = (
-                f.spans.iter().map(|sp| sp.start).min(),
-                f.spans.iter().map(|sp| sp.end).max(),
-            ) else {
-                return false;
-            };
-            allowed_loci.contains(&(f.chrom_id, s, e))
-        });
+        crate::real_data::filter_bam_summary_to_sampled_ids(
+            records.iter().map(|r| r.id.as_str()),
+            bam,
+        );
     }
     remap_bam_ref_ids(index, bam);
 }
@@ -431,15 +421,6 @@ pub fn compare_junction_sets(
     })
 }
 
-#[expect(clippy::cast_precision_loss, reason = "counts fits in f64")]
-fn ratio_pct_usize(num: usize, den: usize) -> f64 {
-    if den > 0 {
-        (num as f64) * 100.0 / (den as f64)
-    } else {
-        0.0
-    }
-}
-
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
 fn aggregate_h7_report(
     (contig_name, contig_bases, gtf_transcripts, virtual_windows): (String, usize, usize, usize),
@@ -456,11 +437,9 @@ fn aggregate_h7_report(
     let concordant: usize = samples.iter().map(|s| s.minimap2_locus_concordant).sum();
     let total_align_ms: f64 = samples.iter().map(|s| s.align_ms).sum();
     let sec = (total_align_ms / 1_000.0).max(1e-9);
-    let agree_both_pct = ratio_pct_usize(concordant, both_mapped);
-    let agree_union_pct = ratio_pct_usize(
-        concordant,
-        both_mapped + pulsar_only_mapped + oracle_only_mapped,
-    );
+    let agree_both_pct = 100.0 * crate::ratio_f64(concordant, both_mapped);
+    let union_mapped = both_mapped + pulsar_only_mapped + oracle_only_mapped;
+    let agree_union_pct = 100.0 * crate::ratio_f64(concordant, union_mapped);
     let n_s = samples.len().max(1) as f64;
     let exact_boundary_pct = samples
         .iter()
