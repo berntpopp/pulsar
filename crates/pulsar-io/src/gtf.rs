@@ -89,7 +89,12 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
     });
     for tx in &mut transcripts {
         tx.exons.sort_unstable();
-        tx.exons.dedup();
+        tx.exons.dedup_by(|cur, prev| {
+            cur.start <= prev.end && {
+                prev.end = prev.end.max(cur.end);
+                true
+            }
+        });
     }
     Ok(transcripts)
 }
@@ -166,4 +171,34 @@ fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gtf_merges_overlapping_exons_within_transcript() {
+        let p = std::env::temp_dir().join(format!("pulsar_gtf_ov_{}.gtf", std::process::id()));
+        let gtf = "chr1\t.\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+                   chr1\t.\texon\t150\t250\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+                   chr1\t.\texon\t301\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n";
+        std::fs::write(&p, gtf).unwrap_or_default();
+        let txs = read_gtf_transcripts(&p).unwrap_or_default();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(txs.len(), 1);
+        assert_eq!(
+            txs[0].exons,
+            vec![
+                ExonInterval {
+                    start: 100,
+                    end: 250
+                },
+                ExonInterval {
+                    start: 300,
+                    end: 400
+                },
+            ]
+        );
+    }
 }

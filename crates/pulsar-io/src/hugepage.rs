@@ -215,12 +215,20 @@ impl MmapFile {
         if raw == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `raw .. raw + len` is a valid mapped range; advise THP and readahead.
-        let _ = unsafe { libc::madvise(raw, len, libc::MADV_HUGEPAGE) };
-        // SAFETY: `raw .. raw + len` is a valid mapped range; advise kernel readahead.
-        let _ = unsafe { libc::madvise(raw, len, libc::MADV_WILLNEED) };
         let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
-        Ok(Self { ptr, len })
+        let mmap = Self { ptr, len };
+        let willneed_len = PidxHeader::ref_from_prefix(mmap.as_bytes())
+            .ok()
+            .and_then(|(hdr, _)| {
+                let n = usize::try_from(hdr.num_primary.checked_add(hdr.num_overflow)?).ok()?;
+                size_of::<PidxHeader>().checked_add(n.checked_mul(size_of::<PulsarHashBucket>())?)
+            })
+            .map_or(len, |off| off.min(len));
+        // SAFETY: `raw .. raw + len` is a valid mapped range; advise THP across mapping.
+        let _ = unsafe { libc::madvise(raw, len, libc::MADV_HUGEPAGE) };
+        // SAFETY: `raw .. raw + willneed_len` (`willneed_len <= len`) is a valid mapped range.
+        let _ = unsafe { libc::madvise(raw, willneed_len, libc::MADV_WILLNEED) };
+        Ok(mmap)
     }
 
     /// Mapped byte length.
