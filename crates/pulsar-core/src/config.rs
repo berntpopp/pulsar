@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use crate::aligner::AlignConfig;
 use crate::phasing::PhasingConfig;
-use crate::splicing::SpliceTensorConfig;
+use crate::splicing::{Fraser2OutlierConfig, SpliceTensorConfig};
 
 /// Named alignment and calling presets (`--preset <sr|ont-drna|ont-cdna|hifi>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +108,20 @@ impl Default for OutlierParams {
     }
 }
 
+impl OutlierParams {
+    /// Convert to [`Fraser2OutlierConfig`].
+    #[must_use]
+    pub const fn to_fraser2_config(self) -> Fraser2OutlierConfig {
+        Fraser2OutlierConfig {
+            pseudocount: self.pseudocount,
+            rho_dispersion: self.rho_dispersion,
+            min_coverage: self.min_coverage,
+            min_delta_jaccard: self.min_delta_jaccard,
+            max_fdr: self.fdr_alpha,
+        }
+    }
+}
+
 /// Complete resolved configuration for a PULSAR run (`#17`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,8 +132,6 @@ pub struct PulsarConfig {
     pub seed: u64,
     /// Number of worker threads (`1` default; overridden by `-t`/`--threads`).
     pub threads: usize,
-    /// Maximum secondary alignments emitted per read (`0` = primary only).
-    pub max_secondary: usize,
     /// Alignment parameters.
     pub align: AlignConfig,
     /// Splice tensor parameters.
@@ -164,7 +176,6 @@ impl PulsarConfig {
             preset: preset.as_str().to_owned(),
             seed: 42,
             threads: 1,
-            max_secondary: 0,
             align,
             splice_tensor: SpliceTensorConfig::default(),
             phasing,
@@ -179,8 +190,7 @@ impl PulsarConfig {
         let _ = writeln!(out, "# PULSAR resolved configuration (Issue #17)");
         let _ = writeln!(out, "preset = {:?}", self.preset);
         let _ = writeln!(out, "seed = {}", self.seed);
-        let _ = writeln!(out, "threads = {}", self.threads);
-        let _ = writeln!(out, "max_secondary = {}\n", self.max_secondary);
+        let _ = writeln!(out, "threads = {}\n", self.threads);
 
         let _ = writeln!(out, "[align]");
         let _ = writeln!(out, "max_subs_tier0 = {}", self.align.max_subs_tier0);
@@ -279,7 +289,6 @@ impl PulsarConfig {
             }
             ("", "seed") => self.seed = parse_u64(val, line)?,
             ("", "threads") => self.threads = parse_usize(val, line)?,
-            ("", "max_secondary") => self.max_secondary = parse_usize(val, line)?,
             ("align", _) => self.apply_align_kv(key, val, line)?,
             ("splice_tensor", "min_anchor") => {
                 self.splice_tensor.min_anchor = parse_u16(val, line)?;

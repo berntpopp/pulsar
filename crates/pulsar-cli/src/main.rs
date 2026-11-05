@@ -148,10 +148,12 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--primary-only] -o <out.pidx>\n  \
-     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
+     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
-     pulsar ga4gh-header <fasta>"
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar ga4gh-header <fasta>\n\n\
+     Note: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
+     (round-tripped via pulsar_io::cram::read_cram_to_observations)."
 }
 
 #[derive(Default)]
@@ -202,7 +204,9 @@ pub(crate) fn parse_bench_args(
             "--vcf" => spec.vcf = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-sam" => spec.out_sam = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-bam" => spec.out_bam = Some(next_arg_path(args, &mut idx, flag)?),
-            "--out-cram" => spec.out_cram = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-cram" | "--out-pcrm" => {
+                spec.out_cram = Some(next_arg_path(args, &mut idx, flag)?);
+            }
             "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-counts" => spec.out_counts = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-phased-vcf" => {
@@ -282,7 +286,7 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
                 )?;
                 Ok(serde_json::to_string_pretty(&val)?)
             }
-        })?;
+        })??;
     if let Some(p) = &json_out {
         let elapsed = t0.elapsed().as_secs_f64();
         let inputs = provenance::collect_bench_inputs(&spec, &extras.long_fqs);
@@ -389,7 +393,7 @@ fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
             first_err.get_or_insert(e);
         }
         first_err.map_or(Ok(()), Err)
-    })
+    })?
 }
 
 fn exec_h1(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
