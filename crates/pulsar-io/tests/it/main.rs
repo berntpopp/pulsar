@@ -269,7 +269,7 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
     assert_eq!(hdr.magic, PIDX_MAGIC);
     assert_eq!(hdr.total_seeds, 42);
-    assert_eq!(hdr.reserved[0], 19);
+    assert_eq!(hdr.reserved[0], (1u64 << 63) + 19);
     assert_eq!(pri.len(), 64);
     assert_eq!(ov.len(), 2);
     assert_eq!(blk.len(), 1);
@@ -295,15 +295,21 @@ fn verify_corrupt_pidx_overflow_chains(
     let block_slices = [blocks];
     let mut bad_pri = primary.to_vec();
     bad_pri[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 5);
-    let _ = write_pidx_raw_tables(tmp, &bad_pri, overflow, &block_slices, 42);
+    let _ = write_pidx_raw_tables(tmp, &bad_pri, overflow, &block_slices, (42, 0));
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
 
     let mut bad_ov = overflow.to_vec();
     bad_ov[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 0);
-    let _ = write_pidx_raw_tables(tmp, primary, &bad_ov, &block_slices, 42);
+    let _ = write_pidx_raw_tables(tmp, primary, &bad_ov, &block_slices, (42, 0));
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
 
-    let _ = write_pidx_raw_tables(tmp, &vec![primary[0]; 100], overflow, &block_slices, 42);
+    let _ = write_pidx_raw_tables(
+        tmp,
+        &vec![primary[0]; 100],
+        overflow,
+        &block_slices,
+        (42, 0),
+    );
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
     let _ = fs::write(tmp, b"short");
     assert!(MmapFile::open_huge(tmp).is_err());

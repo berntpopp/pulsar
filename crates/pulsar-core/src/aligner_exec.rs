@@ -48,7 +48,11 @@ impl AlignConfig {
     #[must_use]
     pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
         let s = read_len.div_euclid(11);
-        [self.max_edits, s][(s > self.max_edits) as usize]
+        if s > self.max_edits {
+            s
+        } else {
+            self.max_edits
+        }
     }
 }
 
@@ -113,22 +117,23 @@ type WorkerOut = (
     Vec<(usize, FragmentLocus)>,
 );
 
-impl AlignBatchSummary {
-    /// Initialize a streaming paired-end alignment accumulator.
-    #[must_use]
-    pub fn stream_state() -> PairedStreamState {
-        let shard = SpliceTensorShard::new(SpliceTensorConfig::default());
-        PairedStreamState((shard, BatchCounters::default(), Vec::new()), 0)
-    }
-}
-
 /// Streaming paired-end alignment accumulator sharing [`align_paired_batch`] ASE-dedup and genotyping.
-#[allow(unreachable_pub, reason = "AlignBatchSummary::stream_state")]
 #[derive(Debug)]
-pub struct PairedStreamState(WorkerOut, usize);
+pub struct PairedStreamState(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>);
 
-#[allow(unreachable_pub, reason = "AlignBatchSummary::stream_state")]
 impl PairedStreamState {
+    /// Initialize a streaming paired-end alignment accumulator for `cfg`.
+    #[must_use]
+    pub fn new(cfg: &AlignConfig) -> Self {
+        let min_anchor = cfg.min_splice_anchor;
+        Self(
+            SpliceTensorShard::new(SpliceTensorConfig { min_anchor }),
+            BatchCounters::default(),
+            Vec::new(),
+        )
+    }
+
+    /// Align `pairs` in parallel and record fragment observations into the streaming summary state.
     pub fn align_and_record_chunk(
         &mut self,
         index: &VariantSplicedIndex,
@@ -136,30 +141,22 @@ impl PairedStreamState {
         cfg: &AlignConfig,
         out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
     ) {
-        if self.1 == 0 {
-            let min_anchor = cfg.min_splice_anchor;
-            self.0.0 = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
-        }
         let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
         pairs
             .par_iter()
             .map_init(AlignScratch::default, map_pair)
             .collect_into_vec(out_mates);
-        let base = self.1;
-        self.1 += out_mates.len();
-        let (shard, counts, loci) = &mut self.0;
-        for (i, (m1, m2)) in out_mates.iter().enumerate() {
-            if let Some(m) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-                && let Some(loc) = record_fragment_into_shard(index, m, shard, counts)
-            {
-                loci.push((base + i, loc));
-            }
+        for (m1, m2) in out_mates.iter() {
+            let loc = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
+                .and_then(|m| record_fragment_into_shard(index, m, &mut self.0, &mut self.1));
+            self.2.push(loc);
         }
     }
 
+    /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
     #[must_use]
     pub fn finish(self, index: &VariantSplicedIndex, cfg: &AlignConfig) -> AlignBatchSummary {
-        finalize_batch_summary(index, self.1, vec![self.0], cfg)
+        finalize_batch_summary(index, self.2, vec![(self.0, self.1, Vec::new())], cfg)
     }
 }
 
@@ -182,7 +179,7 @@ pub fn align_paired_batch(
         .par_chunks(chunk_len)
         .map(|u| run_bucket_chunk(index, pairs, &binned.sorted_keys, u, cfg))
         .collect();
-    finalize_batch_summary(index, pairs.len(), shard_results, cfg)
+    finalize_batch_summary(index, vec![None; pairs.len()], shard_results, cfg)
 }
 
 /// Align a single paired-end fragment `(r1, r2)` and return the selected `(m1, m2)` mates.
@@ -198,13 +195,13 @@ pub fn align_pair_mates(
 
 fn finalize_batch_summary(
     index: &VariantSplicedIndex,
-    total_fragments: usize,
+    loci: Vec<Option<FragmentLocus>>,
     workers: Vec<WorkerOut>,
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
     let mut out = AlignBatchSummary {
-        total_fragments,
-        loci: vec![None; total_fragments],
+        total_fragments: loci.len(),
+        loci,
         ..AlignBatchSummary::default()
     };
     let (mut shards, mut snp_maps) = (
@@ -367,9 +364,7 @@ fn record_fragment_into_shard(
     })
 }
 
-#[allow(unreachable_pub, reason = "streaming paired-end evaluation")]
-#[must_use]
-pub fn select_mates_to_merge<'a>(
+fn select_mates_to_merge<'a>(
     m1: Option<&'a MateAlignment>,
     m2: Option<&'a MateAlignment>,
     cfg: &AlignConfig,

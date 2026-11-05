@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::aligner_exec::{
     AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus, MAX_SEED_OCCURRENCES,
-    VariantClassification, align_pair_mates, align_paired_batch,
+    PairedStreamState, VariantClassification, align_pair_mates, align_paired_batch,
 };
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
