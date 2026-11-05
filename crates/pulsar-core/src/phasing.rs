@@ -291,6 +291,7 @@ fn discover_candidate_sites(
     alignments: &[Option<LongReadAlignment>],
     cfg: &PhasingConfig,
 ) -> Vec<(u8, u32, u8, SpliceStrand)> {
+    let wg = index.is_whole_genome();
     let map: FxHashMap<(u8, u32), RawAltCounter> = oriented_reads
         .par_iter()
         .zip(alignments.par_iter())
@@ -299,7 +300,7 @@ fn discover_candidate_sites(
                 && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
             {
                 let strand = infer_read_tx_strand(chr, aln);
-                scan_read_exon_mismatches(chr, seq, aln, (strand, cfg.sj_margin), &mut acc);
+                scan_read_exon_mismatches(chr, seq, aln, (strand, cfg.sj_margin, !wg), &mut acc);
             }
             acc
         })
@@ -312,7 +313,6 @@ fn discover_candidate_sites(
             }
             a
         });
-    let wg = index.is_whole_genome();
     let has_pair = |cid: u8, pos: u32, d: u32| {
         !wg && [pos.wrapping_sub(d), pos.saturating_add(d)]
             .into_iter()
@@ -355,7 +355,7 @@ fn scan_read_exon_mismatches(
     chr: &IndexedChrom,
     seq: &[u8],
     aln: &LongReadAlignment,
-    (strand, sj_margin): (SpliceStrand, u32),
+    (strand, sj_margin, allow_pair): (SpliceStrand, u32, bool),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) {
     let (mut q_est, n_spans, sj_m) = (aln.q_start as usize, aln.spans.len(), sj_margin as usize);
@@ -369,14 +369,15 @@ fn scan_read_exon_mismatches(
             if sp_idx == 0 { 4 } else { sj_m },
             if sp_idx + 1 == n_spans { 4 } else { sj_m },
         );
-        q_est = scan_anchored_exon(chr, seq, (aln.chrom_id, strand), (sp, q0, lo_m, hi_m), map);
+        let ctx = (aln.chrom_id, strand, allow_pair);
+        q_est = scan_anchored_exon(chr, seq, ctx, (sp, q0, lo_m, hi_m), map);
     }
 }
 
 fn scan_anchored_exon(
     chr: &IndexedChrom,
     seq: &[u8],
-    (chrom_id, strand): (u8, SpliceStrand),
+    (chrom_id, strand, allow_pair): (u8, SpliceStrand, bool),
     (sp, q_start, lo_m, hi_m): (&AlignedSpan, usize, usize, usize),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) -> usize {
@@ -405,9 +406,8 @@ fn scan_anchored_exon(
             && q + 7 <= seq.len()
             && (seq[q..q + 6].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 7])
                 || seq[q + 1..q + 7].eq_ignore_ascii_case(&chr.ref_seq[g..g + 6]));
-        if in_bounds && (mm == 0 || (mm == 1 && !is_1bp_indel)) {
-            let pos = u32::try_from(g).unwrap_or(u32::MAX);
-            record_alt_obs(map, (chrom_id, pos), (qb, mm == 1), strand);
+        if in_bounds && (mm == 0 || (allow_pair && mm == 1 && !is_1bp_indel)) {
+            record_alt_obs(map, (chrom_id, g), (qb, mm == 1), strand);
             (q, g) = (q + 1, g + 1);
         } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end)
             .or_else(|| reanchor_ahead(chr, seq, q, g, g_end))
@@ -503,12 +503,12 @@ fn try_indel_resync(
 
 fn record_alt_obs(
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
-    key: (u8, u32),
+    (cid, g): (u8, usize),
     (qb, is_pair): (u8, bool),
     strand: SpliceStrand,
 ) {
-    if let Some(idx) = b"ACGT".iter().position(|&b| b == qb) {
-        let e = map.entry(key).or_default();
+    if let (Some(idx), Ok(pos)) = (b"ACGT".iter().position(|&b| b == qb), u32::try_from(g)) {
+        let e = map.entry((cid, pos)).or_default();
         (e.counts[idx], e.pair_counts[idx]) = (
             e.counts[idx] + u32::from(!is_pair),
             e.pair_counts[idx] + u32::from(is_pair),
@@ -646,13 +646,10 @@ fn probe_read_at_candidates(
                     .get(i + 1)
                     .is_some_and(|&(c, p, _, _)| c == cid && p - pos <= 4);
             let qc = (q_start + (pos - sp.start) as usize).saturating_add_signed(q_drift);
-            if let Some((a, dq)) = probe_9mer_allele(
-                &chr.ref_seq,
-                seq,
-                (pos as usize, qc),
-                (alt_b, usize::from(near)),
-            ) {
-                q_drift += dq;
+            if let Some((a, dq)) =
+                probe_9mer_allele(&chr.ref_seq, seq, (pos as usize, qc), (alt_b, near.into()))
+            {
+                q_drift += [0, dq][usize::from(sp_len >= 1_000)];
                 emit(i, a);
             }
         }
