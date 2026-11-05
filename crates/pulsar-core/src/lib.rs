@@ -12,7 +12,6 @@ pub mod aligner_long;
 mod aligner_long_chain;
 pub mod aligner_long_cigar;
 mod aligner_mate;
-pub use aligner_mate::*;
 mod aligner_rescue;
 mod aligner_verify;
 pub mod binning;
