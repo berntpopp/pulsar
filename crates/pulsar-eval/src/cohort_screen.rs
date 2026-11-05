@@ -2,6 +2,8 @@
 //! per-junction MLE overdispersion, exact log-space Beta-Binomial two-sided tail p-values (`#6`, `#10`),
 //! and locus/junction comparator metrics (`#7`).
 
+pub use pulsar_core::phasing_indel::exact_beta_binomial_two_sided_p;
+use pulsar_core::phasing_indel::{logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq};
 pub use pulsar_core::quant::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
     compare_case_control_expression, compare_case_control_with_toxic_exons,
@@ -14,7 +16,9 @@ use rayon::prelude::*;
 
 pub use crate::phasing_eval::{LocusAgreementMetrics, compute_locus_agreement};
 pub use crate::truth_eval::{JunctionSetComparison, compute_junction_set_comparison};
-pub(crate) use crate::{harmonic_f1, ln_gamma, log_sum_exp, ratio_f64};
+pub(crate) use crate::{harmonic_f1, ln_gamma, ratio_f64};
+
+const _: fn(f64, f64) -> f64 = crate::log_sum_exp;
 
 /// Canonical method label for the multi-sample Intron-Jaccard outlier caller (`#10`).
 pub const INTRON_JACCARD_SCREEN_LABEL: &str = "Intron-Jaccard Beta-Binomial Screen";
@@ -25,9 +29,9 @@ const fn pack_splice_site(chrom_id: u8, pos: u32) -> u64 {
 }
 
 type SampleIndexedRows = (
-    Vec<(PackedJunctionKey, (usize, Fraser2JaccardRow))>,
-    Vec<(u64, (usize, u32, u32))>,
-    Vec<(u64, (usize, u32, u32))>,
+    Vec<(PackedJunctionKey, (u32, u32))>,
+    Vec<(u64, (u32, u32, u32))>,
+    Vec<(u64, (u32, u32, u32))>,
 );
 
 struct CsrTable<K, V> {
@@ -51,24 +55,33 @@ impl<K: Ord, V> CsrTable<K, V> {
 }
 
 struct CohortSpliceCsr {
-    junctions: CsrTable<PackedJunctionKey, (usize, Fraser2JaccardRow)>,
-    donors: CsrTable<u64, (usize, u32, u32)>,
-    acceptors: CsrTable<u64, (usize, u32, u32)>,
+    junctions: CsrTable<PackedJunctionKey, (u32, u32)>,
+    donors: CsrTable<u64, (u32, u32, u32)>,
+    acceptors: CsrTable<u64, (u32, u32, u32)>,
 }
 
 // shortcut: zero-split reconstruction uses only splice-site coverage from observed junctions in that sample
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "sample and row indices fit in u32"
+)]
 fn index_sample_rows(s_idx: usize, rows: &[Fraser2JaccardRow]) -> SampleIndexedRows {
-    let (mut j_v, mut d_v, mut a_v) = (Vec::new(), Vec::new(), Vec::new());
-    for &r in rows {
+    let s_u32 = s_idx as u32;
+    let (mut j_v, mut d_v, mut a_v) = (
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+        Vec::with_capacity(rows.len()),
+    );
+    for (r_idx, r) in rows.iter().enumerate() {
         let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
-        j_v.push((r.key, (s_idx, r)));
+        j_v.push((r.key, (s_u32, r_idx as u32)));
         d_v.push((
             pack_splice_site(cid, d),
-            (s_idx, r.donor_split_sum, r.unsplit_donor),
+            (s_u32, r.donor_split_sum, r.unsplit_donor),
         ));
         a_v.push((
             pack_splice_site(cid, a),
-            (s_idx, r.acceptor_split_sum, r.unsplit_acceptor),
+            (s_u32, r.acceptor_split_sum, r.unsplit_acceptor),
         ));
     }
     for v in [&mut d_v, &mut a_v] {
@@ -82,7 +95,7 @@ fn index_sample_rows(s_idx: usize, rows: &[Fraser2JaccardRow]) -> SampleIndexedR
 
 fn assemble_csr<K: Copy + Ord + Send + Sync, V: Copy + Send + Sync>(
     mut pairs: Vec<(K, V)>,
-    sidx: fn(&V) -> usize,
+    sidx: fn(&V) -> u32,
 ) -> CsrTable<K, V> {
     pairs.par_sort_unstable_by_key(|&(k, ref v)| (k, sidx(v)));
     let (mut keys, mut offsets, mut postings) =
@@ -103,20 +116,14 @@ fn assemble_csr<K: Copy + Ord + Send + Sync, V: Copy + Send + Sync>(
 }
 
 fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
-    let per_sample: Vec<SampleIndexedRows> = cohort_rows
-        .par_iter()
-        .enumerate()
-        .map(|(s_idx, rows)| index_sample_rows(s_idx, rows))
-        .collect();
-    let (nj, nd, na) = per_sample.iter().fold((0, 0, 0), |(j, d, a), t| {
-        (j + t.0.len(), d + t.1.len(), a + t.2.len())
-    });
+    let cap: usize = cohort_rows.iter().map(Vec::len).sum();
     let (mut all_j, mut all_d, mut all_a) = (
-        Vec::with_capacity(nj),
-        Vec::with_capacity(nd),
-        Vec::with_capacity(na),
+        Vec::with_capacity(cap),
+        Vec::with_capacity(cap),
+        Vec::with_capacity(cap),
     );
-    for (mut j, mut d, mut a) in per_sample {
+    for (s_idx, rows) in cohort_rows.iter().enumerate() {
+        let (mut j, mut d, mut a) = index_sample_rows(s_idx, rows);
         all_j.append(&mut j);
         all_d.append(&mut d);
         all_a.append(&mut a);
@@ -129,7 +136,7 @@ fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
 }
 
 #[inline]
-fn pop_site_posting(slice: &mut &[(usize, u32, u32)], target: usize) -> (u32, u32) {
+fn pop_site_posting(slice: &mut &[(u32, u32, u32)], target: u32) -> (u32, u32) {
     if let Some(&(s, sum, unsplit)) = slice.first()
         && s == target
     {
@@ -170,6 +177,7 @@ fn zero_split_row(
 }
 
 fn collect_active_samples_for_junction(
+    cohort_rows: &[Vec<Fraser2JaccardRow>],
     csr: &CohortSpliceCsr,
     k_idx: usize,
     cfg: &Fraser2OutlierConfig,
@@ -186,14 +194,15 @@ fn collect_active_samples_for_junction(
     );
     let mut j_sum = 0.0_f64;
     while !j_s.is_empty() || !d_s.is_empty() || !a_s.is_empty() {
-        let s_j = j_s.first().map_or(usize::MAX, |p| p.0);
-        let s_d = d_s.first().map_or(usize::MAX, |p| p.0);
-        let s_a = a_s.first().map_or(usize::MAX, |p| p.0);
-        let s_idx = s_j.min(s_d).min(s_a);
-        let d_pair = pop_site_posting(&mut d_s, s_idx);
-        let a_pair = pop_site_posting(&mut a_s, s_idx);
-        let (row, denom) = if s_j == s_idx {
-            let r = j_s[0].1;
+        let s_j = j_s.first().map_or(u32::MAX, |p| p.0);
+        let s_d = d_s.first().map_or(u32::MAX, |p| p.0);
+        let s_a = a_s.first().map_or(u32::MAX, |p| p.0);
+        let s_u32 = s_j.min(s_d).min(s_a);
+        let d_pair = pop_site_posting(&mut d_s, s_u32);
+        let a_pair = pop_site_posting(&mut a_s, s_u32);
+        let (row, denom) = if s_j == s_u32 {
+            let (sample_idx, row_idx) = j_s[0];
+            let r = cohort_rows[sample_idx as usize][row_idx as usize];
             j_s = &j_s[1..];
             let d = (r.donor_split_sum + r.acceptor_split_sum).saturating_sub(r.split_count)
                 + (r.unsplit_donor + r.unsplit_acceptor);
@@ -203,62 +212,10 @@ fn collect_active_samples_for_junction(
         };
         if denom >= cfg.min_coverage {
             j_sum += row.jaccard;
-            obs.push((s_idx, row, denom));
+            obs.push((s_u32 as usize, row, denom));
         }
     }
     j_sum
-}
-
-/// Exact log-space Beta-Binomial two-sided tail p-value (`#6`, `#10`).
-#[must_use]
-#[expect(
-    clippy::large_stack_arrays,
-    reason = "32 KiB stack buffer avoids parallel mmap/munmap page-fault churn"
-)]
-pub fn exact_beta_binomial_two_sided_p(k_raw: u32, n_raw: u32, mu: f64, rho: f64) -> f64 {
-    if n_raw == 0 {
-        return 1.0;
-    }
-    let (k, n) = if n_raw > 4_096 {
-        #[expect(
-            clippy::integer_division,
-            reason = "rounded integer scaling to cap n <= 4096"
-        )]
-        let scaled_k = u32::try_from(
-            (u64::from(k_raw.min(n_raw)) * 4_096 + u64::from(n_raw >> 1)) / u64::from(n_raw),
-        )
-        .unwrap_or(4_096);
-        (scaled_k.min(4_096), 4_096u32)
-    } else {
-        (k_raw.min(n_raw), n_raw)
-    };
-    let p = mu.clamp(1e-6, 1.0 - 1e-6);
-    let r = rho.clamp(1e-5, 0.99);
-    let theta = (1.0 - r) / r;
-    let (alpha, beta) = (p * theta, (1.0 - p) * theta);
-    let n_f = f64::from(n);
-    let mut log_pmf = [0.0_f64; 4_097];
-    let mut cur = ln_gamma(n_f + beta) - ln_gamma(beta) + ln_gamma(alpha + beta)
-        - ln_gamma(n_f + alpha + beta);
-    log_pmf[0] = cur;
-    for x in 0..n {
-        let x_f = f64::from(x);
-        let num = (n_f - x_f) * (x_f + alpha);
-        let den = (x_f + 1.0) * (n_f - 1.0 - x_f + beta);
-        cur += (num / den).ln();
-        log_pmf[(x as usize) + 1] = cur;
-    }
-    let slice = &log_pmf[..=(n as usize)];
-    let obs_lp = slice[k as usize];
-    let tol = 1e-12 + obs_lp.abs() * 1e-9;
-    let (mut l_tail, mut l_tot) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for (idx, &lp) in slice.iter().enumerate() {
-        l_tot = log_sum_exp(l_tot, lp);
-        if idx == k as usize || lp <= obs_lp + tol {
-            l_tail = log_sum_exp(l_tail, lp);
-        }
-    }
-    (l_tail - l_tot).exp().clamp(0.0, 1.0)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
@@ -299,17 +256,6 @@ fn estimate_mle_rho(obs: &[(usize, Fraser2JaccardRow, u32)], j_sum: f64, prior_r
     best_rho
 }
 
-#[inline]
-fn logit_clamped(p: f64) -> f64 {
-    let c = p.clamp(1e-3, 1.0 - 1e-3);
-    (c / (1.0 - c)).ln()
-}
-
-#[inline]
-fn logistic(x: f64) -> f64 {
-    1.0 / (1.0 + (-x.clamp(-12.0, 12.0)).exp())
-}
-
 #[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
 fn fill_centered_logit_row(obs: &[(usize, Fraser2JaccardRow, u32)], row: &mut [f64]) -> bool {
     if obs.len() < 6 {
@@ -340,58 +286,13 @@ fn fill_centered_logit_row(obs: &[(usize, Fraser2JaccardRow, u32)], row: &mut [f
     true
 }
 
-#[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
-fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f64, Vec<f64>) {
-    let mut v: Vec<f64> = (0..n)
-        .map(|i| (((i + 1) as f64) * 1.375).sin() + gram[i * n + i].max(0.0).sqrt())
-        .collect();
-    let mut next = vec![0.0_f64; n];
-    for _ in 0..32 {
-        for (r, dst) in next.iter_mut().enumerate() {
-            *dst = gram[r * n..(r + 1) * n]
-                .iter()
-                .zip(&v)
-                .map(|(&g, &x)| g * x)
-                .sum();
-        }
-        for pv in prev_vecs {
-            let dot: f64 = next.iter().zip(pv).map(|(&a, &b)| a * b).sum();
-            for (dst, &p) in next.iter_mut().zip(pv) {
-                *dst -= dot * p;
-            }
-        }
-        let norm = next.iter().map(|&x| x * x).sum::<f64>().sqrt();
-        if norm <= 1e-12 {
-            return (0.0, vec![0.0; n]);
-        }
-        for (dst, &src) in v.iter_mut().zip(&next) {
-            *dst = src / norm;
-        }
-    }
-    let lambda: f64 = (0..n)
-        .map(|r| {
-            let gv_r: f64 = gram[r * n..(r + 1) * n]
-                .iter()
-                .zip(&v)
-                .map(|(&g, &x)| g * x)
-                .sum();
-            v[r] * gv_r
-        })
-        .sum();
-    for r in 0..n {
-        for c in 0..n {
-            gram[r * n + c] -= lambda * v[r] * v[c];
-        }
-    }
-    (lambda, v)
-}
-
 #[expect(clippy::cast_precision_loss, reason = "matrix dimensions fit in f64")]
 fn extract_csr_confounder_basis(
+    cohort_rows: &[Vec<Fraser2JaccardRow>],
     csr: &CohortSpliceCsr,
-    n_samples: usize,
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Vec<f64>> {
+    let n_samples = cohort_rows.len();
     let n_keys = csr.junctions.keys.len();
     if n_samples < 6 || n_keys < 6 {
         return Vec::new();
@@ -410,7 +311,7 @@ fn extract_csr_confounder_basis(
         0usize,
     );
     for &k_idx in eligible.iter().step_by(step) {
-        collect_active_samples_for_junction(csr, k_idx, cfg, &mut obs);
+        collect_active_samples_for_junction(cohort_rows, csr, k_idx, cfg, &mut obs);
         if !fill_centered_logit_row(&obs, &mut row) {
             continue;
         }
@@ -442,30 +343,6 @@ fn extract_csr_confounder_basis(
         }
     }
     basis
-}
-
-fn solve_ridge_4x4(dim: usize, mut mat: [[f64; 4]; 4], mut rhs: [f64; 4]) -> [f64; 4] {
-    for row in 0..dim {
-        let pivot = mat[row][row].max(1e-9);
-        let row_vals = mat[row];
-        for sub in (row + 1)..dim {
-            let fac = mat[sub][row] / pivot;
-            rhs[sub] -= fac * rhs[row];
-            for (dst, &rv) in mat[sub][row..dim].iter_mut().zip(&row_vals[row..dim]) {
-                *dst -= fac * rv;
-            }
-        }
-    }
-    let mut sol = [0.0_f64; 4];
-    for row in (0..dim).rev() {
-        let dot: f64 = mat[row][(row + 1)..dim]
-            .iter()
-            .zip(&sol[(row + 1)..dim])
-            .map(|(&m_v, &x_v)| m_v * x_v)
-            .sum();
-        sol[row] = (rhs[row] - dot) / mat[row][row].max(1e-9);
-    }
-    sol
 }
 
 struct JunctionSvdStats(f64, f64, Vec<f64>, [f64; 4], [f64; 4], [[f64; 4]; 4]);
@@ -522,7 +399,7 @@ impl JunctionSvdStats {
                 mat[i][j] = if i == j { (0.05 + cov).max(0.05) } else { cov };
             }
         }
-        (solve_ridge_4x4(q, mat, rhs), v_means)
+        (solve_ridge_qxq(mat, rhs, q), v_means)
     }
 
     #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
@@ -580,15 +457,16 @@ pub fn recompute_cohort_beta_binomial(
         return (0, Vec::new());
     }
     let csr = build_cohort_csr(cohort_rows);
-    let basis = extract_csr_confounder_basis(&csr, n_samples, cfg);
+    let basis = extract_csr_confounder_basis(cohort_rows, &csr, cfg);
     let total_unique = csr.junctions.keys.len();
     let chunk_outs: Vec<(usize, Vec<Fraser2CohortOutlier>)> = (0..total_unique.div_ceil(2_048))
         .into_par_iter()
         .map(|c| {
             eval_key_chunk(
                 (c * 2_048)..((c + 1) * 2_048).min(total_unique),
+                cohort_rows,
                 &csr,
-                (n_samples, &basis),
+                &basis,
                 cfg,
             )
         })
@@ -616,15 +494,16 @@ pub fn call_cohort_outliers_from_rows(
 #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
 fn eval_key_chunk(
     k_range: std::ops::Range<usize>,
+    cohort_rows: &[Vec<Fraser2JaccardRow>],
     csr: &CohortSpliceCsr,
-    (n_samples, basis): (usize, &[Vec<f64>]),
+    basis: &[Vec<f64>],
     cfg: &Fraser2OutlierConfig,
 ) -> (usize, Vec<Fraser2CohortOutlier>) {
     let prior_rho = cfg.rho_dispersion.clamp(1e-5, 0.99);
     let (mut tested_cnt, mut candidates, mut obs) =
-        (0usize, Vec::new(), Vec::with_capacity(n_samples));
+        (0usize, Vec::new(), Vec::with_capacity(cohort_rows.len()));
     for k_idx in k_range {
-        let j_sum = collect_active_samples_for_junction(csr, k_idx, cfg, &mut obs);
+        let j_sum = collect_active_samples_for_junction(cohort_rows, csr, k_idx, cfg, &mut obs);
         if obs.len() < 3 {
             continue;
         }
@@ -640,9 +519,6 @@ fn eval_key_chunk(
                 ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5)
             };
             let delta = row.jaccard - mu_loo;
-            if delta.abs() < cfg.min_delta_jaccard {
-                continue;
-            }
             let rho = *cached_base_rho.get_or_insert_with(|| {
                 if let Some(st) = &svd_stats {
                     st.adjusted_rho(&obs, basis, prior_rho)
@@ -693,4 +569,23 @@ fn bh_fdr_filter(
         .copied()
         .filter(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_beta_binomial_handles_n_4096_and_n_20000_without_cap_inflation() {
+        // #191: symmetry and mode p == 1.0 at n = 4096.
+        let p_mid = exact_beta_binomial_two_sided_p(2_048, 4_096, 0.5, 0.05);
+        let p_lo = exact_beta_binomial_two_sided_p(1_800, 4_096, 0.5, 0.05);
+        let p_hi = exact_beta_binomial_two_sided_p(2_296, 4_096, 0.5, 0.05);
+        assert!((p_mid - 1.0).abs() < 1e-12 && (p_lo - p_hi).abs() < 1e-6);
+
+        // #220: at n = 20_000 and rho = 1e-5, k = 9_600 is > 5 sigma away (p < 1e-5),
+        // whereas downscaling n to 4_096 without adjusting rho inflated p to > 0.01.
+        let p_20k = exact_beta_binomial_two_sided_p(9_600, 20_000, 0.5, 1e-5);
+        assert!(p_20k < 1e-5, "p_20k={p_20k}");
+    }
 }
