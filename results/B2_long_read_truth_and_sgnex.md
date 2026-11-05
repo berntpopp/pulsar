@@ -1,8 +1,8 @@
 # B2_long_read_truth_and_sgnex — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `c3df8499a473`
-- **Binary SHA-256:** `979236137717dad41e73566d4d13745d0a71c89524c8f453aa22ca925add0702`
+- **Git SHA:** `f34e0e08808f`
+- **Binary SHA-256:** `f13b33183488947fae1b5548e32b3d757adcb2a6e78b3ea38658de72bff5117b`
 - **Cluster Node:** `hpc-node` (`--exclusive`)
 - **Seed:** `42`
 
@@ -11,45 +11,45 @@
 ```json
 {
   "hypothesis_id": "B2_long_read_truth_and_sgnex",
-  "git_sha": "c3df8499a473",
+  "git_sha": "f34e0e08808f",
   "seed": 42,
   "gate_passed": true,
   "long_read_modes": {
     "ont-drna": {
       "threads_16": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.3781,
-          "warm_median_s": 0.3919,
+          "cold_s": 0.6231,
+          "warm_median_s": 0.6169,
           "repeats_s": [
-            0.3781,
-            0.3919,
-            0.3931
+            0.6231,
+            0.6169,
+            0.5572
           ],
           "accuracy": {
-            "mapping_precision": 0.9792,
-            "mapping_recall": 0.9792,
-            "mapping_f1": 0.9792,
-            "base_cigar_accuracy": 0.9836187935151589,
-            "edit_diff": 3.5448,
-            "junction_f1_0bp": 0.911764705882353,
-            "junction_f1_10bp": 0.927536231884058,
+            "mapping_precision": 0.9796,
+            "mapping_recall": 0.9796,
+            "mapping_f1": 0.9796,
+            "base_cigar_accuracy": 0.9840055757643975,
+            "edit_diff": 3.5548,
+            "junction_f1_0bp": 0.898550724637681,
+            "junction_f1_10bp": 0.9142857142857143,
             "snp_f1": 1.0,
-            "indel_f1": 0.9338024047669717,
+            "indel_f1": 0.9342014258352841,
             "editing_fpr": 0.0,
-            "mec_switch_error": 0.017025641025641025,
+            "mec_switch_error": 0.016608570842731187,
             "phase_block_n50": 5592,
             "ase_spearman_r": 1.0,
-            "asj_f1": 0.9572155729811529,
+            "asj_f1": 0.9574507106831728,
             "cohort_outlier_auprc": 1.0
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.3016,
-          "warm_median_s": 0.3012,
+          "cold_s": 0.3,
+          "warm_median_s": 0.3003,
           "repeats_s": [
-            0.3016,
-            0.3008,
-            0.3012
+            0.3,
+            0.3005,
+            0.3003
           ],
           "accuracy": {
             "mapping_precision": 0.9472,
@@ -72,38 +72,38 @@
       },
       "threads_32": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.3438,
-          "warm_median_s": 0.344,
+          "cold_s": 0.5143,
+          "warm_median_s": 0.5241,
           "repeats_s": [
-            0.3438,
-            0.3448,
-            0.344
+            0.5143,
+            0.5241,
+            0.5254
           ],
           "accuracy": {
-            "mapping_precision": 0.9792,
-            "mapping_recall": 0.9792,
-            "mapping_f1": 0.9792,
-            "base_cigar_accuracy": 0.9836187935151589,
-            "edit_diff": 3.5448,
-            "junction_f1_0bp": 0.911764705882353,
-            "junction_f1_10bp": 0.927536231884058,
+            "mapping_precision": 0.9796,
+            "mapping_recall": 0.9796,
+            "mapping_f1": 0.9796,
+            "base_cigar_accuracy": 0.9840055757643975,
+            "edit_diff": 3.5548,
+            "junction_f1_0bp": 0.898550724637681,
+            "junction_f1_10bp": 0.9142857142857143,
             "snp_f1": 1.0,
-            "indel_f1": 0.9338024047669717,
+            "indel_f1": 0.9342014258352841,
             "editing_fpr": 0.0,
-            "mec_switch_error": 0.017025641025641025,
+            "mec_switch_error": 0.016608570842731187,
             "phase_block_n50": 5592,
             "ase_spearman_r": 1.0,
-            "asj_f1": 0.9572155729811529,
+            "asj_f1": 0.9574507106831728,
             "cohort_outlier_auprc": 1.0
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.2501,
-          "warm_median_s": 0.2455,
+          "cold_s": 0.253,
+          "warm_median_s": 0.253,
           "repeats_s": [
-            0.2501,
-            0.2426,
-            0.2455
+            0.253,
+            0.2541,
+            0.251
           ],
           "accuracy": {
             "mapping_precision": 0.9472,
@@ -128,38 +128,38 @@
     "ont-cdna": {
       "threads_16": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.2687,
-          "warm_median_s": 0.2687,
+          "cold_s": 0.3933,
+          "warm_median_s": 0.3933,
           "repeats_s": [
-            0.2687,
-            0.2666,
-            0.2795
+            0.3933,
+            0.4134,
+            0.3818
           ],
           "accuracy": {
-            "mapping_precision": 0.9772,
-            "mapping_recall": 0.9772,
-            "mapping_f1": 0.9772,
-            "base_cigar_accuracy": 0.9887515598773492,
-            "edit_diff": 1.4742,
-            "junction_f1_0bp": 0.911764705882353,
-            "junction_f1_10bp": 0.927536231884058,
+            "mapping_precision": 0.9774,
+            "mapping_recall": 0.9774,
+            "mapping_f1": 0.9773999999999999,
+            "base_cigar_accuracy": 0.9888542576820383,
+            "edit_diff": 1.4812,
+            "junction_f1_0bp": 0.898550724637681,
+            "junction_f1_10bp": 0.9142857142857143,
             "snp_f1": 1.0,
-            "indel_f1": 0.9453946063850882,
+            "indel_f1": 0.9454689668847908,
             "editing_fpr": 0.0,
-            "mec_switch_error": 0.017108282912580847,
+            "mec_switch_error": 0.01669100771959107,
             "phase_block_n50": 6309,
             "ase_spearman_r": 0.8285714285714286,
-            "asj_f1": 0.9541522491349481,
+            "asj_f1": 0.9542087906146943,
             "cohort_outlier_auprc": 1.0
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.3165,
-          "warm_median_s": 0.3162,
+          "cold_s": 0.316,
+          "warm_median_s": 0.315,
           "repeats_s": [
-            0.3165,
-            0.3162,
-            0.3161
+            0.316,
+            0.3146,
+            0.315
           ],
           "accuracy": {
             "mapping_precision": 0.9228,
@@ -182,38 +182,38 @@
       },
       "threads_32": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.2472,
-          "warm_median_s": 0.2472,
+          "cold_s": 0.3567,
+          "warm_median_s": 0.3587,
           "repeats_s": [
-            0.2472,
-            0.2497,
-            0.2438
+            0.3567,
+            0.3587,
+            0.3588
           ],
           "accuracy": {
-            "mapping_precision": 0.9772,
-            "mapping_recall": 0.9772,
-            "mapping_f1": 0.9772,
-            "base_cigar_accuracy": 0.9887515598773492,
-            "edit_diff": 1.4742,
-            "junction_f1_0bp": 0.911764705882353,
-            "junction_f1_10bp": 0.927536231884058,
+            "mapping_precision": 0.9774,
+            "mapping_recall": 0.9774,
+            "mapping_f1": 0.9773999999999999,
+            "base_cigar_accuracy": 0.9888542576820383,
+            "edit_diff": 1.4812,
+            "junction_f1_0bp": 0.898550724637681,
+            "junction_f1_10bp": 0.9142857142857143,
             "snp_f1": 1.0,
-            "indel_f1": 0.9453946063850882,
+            "indel_f1": 0.9454689668847908,
             "editing_fpr": 0.0,
-            "mec_switch_error": 0.017108282912580847,
+            "mec_switch_error": 0.01669100771959107,
             "phase_block_n50": 6309,
             "ase_spearman_r": 0.8285714285714286,
-            "asj_f1": 0.9541522491349481,
+            "asj_f1": 0.9542087906146943,
             "cohort_outlier_auprc": 1.0
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.2555,
-          "warm_median_s": 0.2555,
+          "cold_s": 0.2513,
+          "warm_median_s": 0.2633,
           "repeats_s": [
-            0.2555,
-            0.256,
-            0.2534
+            0.2513,
+            0.2739,
+            0.2633
           ],
           "accuracy": {
             "mapping_precision": 0.9228,

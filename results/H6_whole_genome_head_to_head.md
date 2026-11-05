@@ -1,7 +1,7 @@
 # H6 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46`) Head-to-Head vs `STAR 2.7.11b` & `HISAT2 2.2.1`
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `c3df8499a473` (`PULSAR v0.11.0`)
+- **Git SHA:** `f34e0e08808f` (`PULSAR v0.12.0`)
 - **Seed / Determinism:** `42` (`Deterministic input-order frag_id + BTreeMap reduction`)
 - **Command:** `python3 scripts/cluster/run_h6_wg_fast.py`
 - **Cluster Node:** `slurm-hpc` (`hpc-node`, Intel Xeon Gold 6240R Cascade Lake, `32` alignment threads) & Local (`AMD Ryzen 9 9950X`, `Zen 5`, `32` threads)
@@ -10,11 +10,11 @@
 
 ---
 
-## 1. Executive Summary (`PULSAR v0.11.0` vs `STAR 2.7.11b` vs `HISAT2 2.2.1` on Full `GRCh38` `3.09 Gbp`)
+## 1. Executive Summary (`PULSAR v0.12.0` vs `STAR 2.7.11b` vs `HISAT2 2.2.1` on Full `GRCh38` `3.09 Gbp`)
 
 All three aligners were benchmarked head-to-head on the exact same **`25`-chromosome `GRCh38` primary assembly (`3,088,286,401 bp`)** and **`GENCODE v46` human transcriptome (`254,070` transcripts, `611,826` unique canonical splice-junction windows)** across two real whole-genome human paired-end RNA-seq libraries (`NIST GIAB HG002_GM24385` and `Geuvadis HG00096` `ERR188040`):
 
-| Metric (`GRCh38` `3.09 Gbp` + `GENCODE v46`, `32` Threads) | `PULSAR v0.11.0` (`slurm-hpc` / `Ryzen 9 9950X`) | `STAR 2.7.11b` (`--quantMode GeneCounts`) | `HISAT2 2.2.1` (`hisat2 -p 32`) | `PULSAR` Advantage |
+| Metric (`GRCh38` `3.09 Gbp` + `GENCODE v46`, `32` Threads) | `PULSAR v0.12.0` (`slurm-hpc` / `Ryzen 9 9950X`) | `STAR 2.7.11b` (`--quantMode GeneCounts`) | `HISAT2 2.2.1` (`hisat2 -p 32`) | `PULSAR` Advantage |
 |---|---:|---:|---:|---:|
 | **Whole-Genome Index Build Time** | **`16.49 s` in-memory** (**`97.79 s`** E2E `.pidx` on `slurm-hpc` / **`8.54 s`** on `9950X`) | `724.60 s` (`sparseD=2`) / `~2,160 s` (`sparseD=1`) | `903.68 s` (`15.06 min`) | **`7.41x`–`22.1x` vs `STAR`**, **`54.8x` vs `HISAT2`** |
 | **Whole-Genome Index Build Peak RSS (`VmHWM`)** | **`20.66 GiB`** (`slurm-hpc`) / `21.16 GiB` (`9950X`) | `23.95 GiB` (`sparseD=2`) / `36.4 GiB` (`sparseD=1`) | `6.31 GiB` | **`3.29 GiB` lower RSS than `STAR sparseD=2`** |
@@ -33,7 +33,7 @@ All three aligners were benchmarked head-to-head on the exact same **`25`-chromo
 
 ## 2. Per-Chromosome Whole-Genome Verification (`All 25 / 25 Primary Chromosomes Covered`)
 
-Both `HG002_GM24385` (`500,000` reads) and `GEUV_HG00096` (`1,000,000` reads) align across **all `25 / 25` human chromosomes (`chr1`–`chr22`, `chrX`, `chrY`, `chrM`)** with 1-to-1 per-chromosome read-count agreement across `PULSAR v0.11.0`, `STAR 2.7.11b`, and `HISAT2 2.2.1`:
+Both `HG002_GM24385` (`500,000` reads) and `GEUV_HG00096` (`1,000,000` reads) align across **all `25 / 25` human chromosomes (`chr1`–`chr22`, `chrX`, `chrY`, `chrM`)** with 1-to-1 per-chromosome read-count agreement across `PULSAR v0.12.0`, `STAR 2.7.11b`, and `HISAT2 2.2.1`:
 
 | Chromosome | `GRCh38` Length (`bp`) | `HG002` `PULSAR` Reads | `HG002` `STAR` Reads | `HG002` `HISAT2` Reads | `HG002` `PULSAR` Expressed Genes | `GEUV_HG00096` `PULSAR` Reads | `GEUV_HG00096` `STAR` Reads | `GEUV_HG00096` `HISAT2` Reads | `GEUV_HG00096` `PULSAR` Expressed Genes |
 |:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
