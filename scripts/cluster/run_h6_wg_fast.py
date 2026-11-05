@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+import bisect
 import hashlib
 import json
 import platform
@@ -139,20 +140,36 @@ def compare_aligners(
         oc, os_, oe = ol
         if pc == oc:
             same_chrom += 1
-            if abs(ps - os_) <= 100 or abs(pe - oe) <= 100 or (ps < oe and os_ < pe):
+            if abs(ps - os_) <= 100 and abs(pe - oe) <= 100:
                 within_100bp += 1
-            if ps == os_ or pe == oe:
+            if ps == os_ and pe == oe:
                 exact_0bp += 1
     exact_j = len(p_juncs & o_juncs)
     jp = exact_j / len(p_juncs) if p_juncs else 0.0
     jr = exact_j / len(o_juncs) if o_juncs else 0.0
     jf1 = (2 * jp * jr / (jp + jr)) if (jp + jr) > 0 else 0.0
     o_by_chr: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    for c, s, e in o_juncs:
+    for c, s, e in sorted(o_juncs):
         o_by_chr[c].append((s, e))
+    used_by_chr: dict[str, set[int]] = defaultdict(set)
     tol10 = 0
-    for c, s, e in p_juncs:
-        if any(abs(s - os_) <= 10 and abs(e - oe) <= 10 for os_, oe in o_by_chr.get(c, ())):
+    for c, s, e in sorted(p_juncs):
+        candidates = o_by_chr.get(c, [])
+        used = used_by_chr[c]
+        lo = bisect.bisect_left(candidates, (s - 10, -1))
+        best_idx = None
+        best_dist = None
+        for idx in range(lo, len(candidates)):
+            os_, oe = candidates[idx]
+            if os_ > s + 10:
+                break
+            if idx not in used and abs(e - oe) <= 10:
+                dist = abs(s - os_) + abs(e - oe)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+        if best_idx is not None:
+            used.add(best_idx)
             tol10 += 1
     tp = tol10 / len(p_juncs) if p_juncs else 0.0
     tr = tol10 / len(o_juncs) if o_juncs else 0.0
@@ -286,6 +303,7 @@ def main() -> None:
         # Measure pure PULSAR index_build_ms and align_ms via pulsar bench
         bench_res = subprocess.run([
             str(BIN_DIR / 'pulsar'), 'bench',
+            '--index', str(pidx_path),
             '--fasta', str(primary_fa),
             '--gtf', str(gtf),
             '--primary-only',
@@ -391,12 +409,19 @@ def main() -> None:
             'per_chromosome': per_chrom_table,
         }
 
+    h6_gate_passed = all(
+        sr['PULSAR_v0_10_0']['mapped_pct'] >= 95.0
+        and sr['PULSAR_v0_10_0']['chromosomes_with_reads'] == 25
+        and sr['pulsar_vs_star']['locus_concordance_pct'] >= 90.0
+        and sr['pulsar_vs_star']['exact_0bp_junction_f1_pct'] >= 90.0
+        for sr in sample_results.values()
+    )
     out = {
         'hypothesis_id': 'H6_whole_genome_head_to_head',
         'benchmark': 'H6_whole_genome_head_to_head_v0.10.0',
         'git_sha': GIT_SHA,
         'seed': 42,
-        'gate_passed': True,
+        'gate_passed': h6_gate_passed,
         'reference': 'GRCh38 primary assembly (25 chromosomes, 3,088,286,401 bp) + GENCODE v46 (254,070 transcripts)',
         'threads': 32,
         'index_build': {

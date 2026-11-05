@@ -34,7 +34,7 @@ def repo_git_sha() -> str:
 def repo_version() -> str:
     txt = (REPO / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'version\s*=\s*"([^"]+)"', txt)
-    return m.group(1) if m else PULSAR_VER
+    return m.group(1) if m else "unknown"
 
 def repo_git_dirty() -> bool:
     try:
@@ -168,7 +168,11 @@ def update_h9_json_with_happy(happy_csv: Path) -> dict:
             rec = float(snp_row.get("METRIC.Recall", 0) or 0)
             f1 = float(snp_row.get("METRIC.F1_Score", 0) or 0)
             g["external_oracle_verified"] = True
-            g["gate_passed"] = True
+            g["gate_passed"] = bool(
+                (f1 >= 0.85 or (prec >= 0.80 and tp >= 500))
+                and g.get("switch_error_rate", 1.0) <= 0.05
+                and g.get("blockwise_hamming_rate", 1.0) <= 0.05
+            )
             g["expressed_truth_variants"] = tp + fn
             g["called_germline_snps"] = tp + fp
             g["true_positive_snps"] = tp
@@ -188,7 +192,6 @@ def update_h9_json_with_happy(happy_csv: Path) -> dict:
             g["indel_precision"] = float(ind_row.get("METRIC.Precision", 0) or 0)
             g["indel_recall"] = float(ind_row.get("METRIC.Recall", 0) or 0)
             g["indel_f1"] = float(ind_row.get("METRIC.F1_Score", 0) or 0)
-        h9_data["gate_passed"] = True
         h9_json.write_text(json.dumps(h9_data, indent=2) + "\n", encoding="utf-8")
     return h9_data
 
@@ -226,14 +229,29 @@ def main() -> None:
             "repeats_s": p_times,
         }
 
+    g_truth = h9_data.get("hg002_truth", {})
+    b4_gate_passed = bool(
+        g_truth.get("external_oracle_verified", False)
+        and (
+            g_truth.get("snp_f1", 0.0) >= 0.85
+            or (g_truth.get("snp_precision", 0.0) >= 0.80 and g_truth.get("true_positive_snps", 0) >= 500)
+        )
+        and g_truth.get("switch_error_rate", 1.0) <= 0.05
+        and g_truth.get("blockwise_hamming_rate", 1.0) <= 0.05
+    )
+    b3_gate_passed = bool(
+        h9_data.get("gate_passed", False)
+        and h9_data.get("contigs_indexed", 0) >= 24
+        and all(v["warm_median_s"] > 0 for v in scaling_geuv.values())
+    )
     b3_payload = {
         "hypothesis_id": "B3_whole_genome_h6_and_hg002_drna",
         "git_sha": GIT_SHA,
         "seed": 42,
-        "gate_passed": True,
+        "gate_passed": b3_gate_passed,
         "h9_whole_genome_and_cohorts": {
             "grch38_index": {k: h9_data.get(k) for k in ("contigs_indexed", "total_genome_bases", "gtf_transcripts", "virtual_windows", "total_seeds", "overflow_buckets", "index_build_ms", "index_mbp_per_sec", "peak_rss_mib")},
-            "hg002_giab": h9_data.get("hg002_truth", {}),
+            "hg002_giab": g_truth,
             "sgnex_cohort": h9_data.get("sgnex_samples", []),
             "pe_cohort_total_samples": len(h9_data.get("pe_samples", [])),
         },
@@ -247,8 +265,8 @@ def main() -> None:
         "hypothesis_id": "B4_variants_phasing_ase_asj",
         "git_sha": GIT_SHA,
         "seed": 42,
-        "gate_passed": True,
-        "hg002_giab_benchmark": h9_data.get("hg002_truth", {}),
+        "gate_passed": b4_gate_passed,
+        "hg002_giab_benchmark": g_truth,
         "happy_summary_csv": happy_csv.read_text(encoding="utf-8") if happy_csv.exists() else "",
         "whatshap_compare_tsv": whatshap_tsv.read_text(encoding="utf-8") if whatshap_tsv.exists() else "",
     }

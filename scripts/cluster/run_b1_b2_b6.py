@@ -32,7 +32,7 @@ def repo_git_sha() -> str:
 def repo_version() -> str:
     txt = (REPO / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'version\s*=\s*"([^"]+)"', txt)
-    return m.group(1) if m else PULSAR_VER
+    return m.group(1) if m else "unknown"
 
 def repo_git_dirty() -> bool:
     try:
@@ -255,11 +255,16 @@ def run_b1() -> None:
         ])
         scenario_results[sc] = score_sam(sc_dir, sc_sam)
 
+    b1_gate_passed = all(
+        t["PULSAR_0.10.0"]["accuracy"].get("mapping_f1", 0.0) >= 0.95
+        and t["PULSAR_0.10.0"]["accuracy"].get("junction_f1_0bp", 0.0) >= 0.85
+        for t in tools_summary.values()
+    )
     payload = {
         "hypothesis_id": "B1_short_read_truth",
         "git_sha": GIT_SHA,
         "seed": 42,
-        "gate_passed": True,
+        "gate_passed": b1_gate_passed,
         "index_build_sec": {
             "PULSAR_0.10.0": round(t_pidx, 4),
             "STAR_2.7.11b": round(t_star_idx, 4),
@@ -323,14 +328,65 @@ def run_b2() -> None:
             }
         modes_out[mode] = mode_threads
 
+    b2_gate_passed = all(
+        t["PULSAR_0.10.0"]["accuracy"].get("mapping_f1", 0.0) >= 0.95
+        and t["PULSAR_0.10.0"]["accuracy"].get("junction_f1_0bp", 0.0) >= 0.85
+        for mode_threads in modes_out.values()
+        for t in mode_threads.values()
+    )
     payload = {
         "hypothesis_id": "B2_long_read_truth_and_sgnex",
         "git_sha": GIT_SHA,
         "seed": 42,
-        "gate_passed": True,
+        "gate_passed": b2_gate_passed,
         "long_read_modes": modes_out,
     }
     write_with_prov("B2_long_read_truth_and_sgnex", payload)
+
+
+def parse_junction_coords(tsv_path: Path) -> list[tuple[str, int, int]]:
+    if not tsv_path.exists():
+        return []
+    lines = [
+        ln.strip()
+        for ln in tsv_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.startswith("#")
+    ]
+    if len(lines) <= 1:
+        return []
+    hdr = [h.strip().lower() for h in lines[0].split("\t")]
+    c_idx = next((i for i, h in enumerate(hdr) if h in ("chrom", "chr", "contig")), 0)
+    d_idx = next((i for i, h in enumerate(hdr) if h in ("donor_0b", "donor_1b", "donor", "start", "intron_start")), c_idx + 1)
+    a_idx = next((i for i, h in enumerate(hdr) if h in ("acceptor_0b", "acceptor_1b", "acceptor", "end", "intron_end")), c_idx + 2)
+    out: list[tuple[str, int, int]] = []
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) > max(c_idx, d_idx, a_idx):
+            try:
+                out.append((cols[c_idx], int(cols[d_idx]), int(cols[a_idx])))
+            except ValueError:
+                continue
+    return out
+
+
+def compare_outliers(pred_tsv: Path, truth_tsv: Path) -> dict:
+    pred = list(dict.fromkeys(parse_junction_coords(pred_tsv)))
+    truth = list(dict.fromkeys(parse_junction_coords(truth_tsv)))
+    used: set[int] = set()
+    detected = 0
+    for pc, pd, pa in pred:
+        for idx, (tc, td, ta) in enumerate(truth):
+            if idx not in used and pc == tc and abs(pd - td) <= 5 and abs(pa - ta) <= 5:
+                used.add(idx)
+                detected += 1
+                break
+    rec = detected / len(truth) if truth else 0.0
+    return {
+        "observed_splice_junctions": len(pred),
+        "truth_outlier_junctions": len(truth),
+        "truth_outlier_junctions_detected": detected,
+        "truth_outlier_recall": round(rec, 4),
+    }
 
 
 def run_b6() -> None:
@@ -363,17 +419,25 @@ def run_b6() -> None:
         "-o", str(p_sam), "--out-fraser", str(p_fraser)
     ])
     score = score_sam(co_dir, p_sam)
-    outliers_truth = (co_dir / "truth_outliers.tsv").read_text(encoding="utf-8").strip().splitlines()
+    truth_outliers_path = co_dir / "truth_outliers.tsv"
+    outliers_truth = truth_outliers_path.read_text(encoding="utf-8").strip().splitlines()
+    outlier_cmp = compare_outliers(p_fraser, truth_outliers_path)
+    b6_gate_passed = (
+        score.get("mapping_f1", 0.0) >= 0.95
+        and score.get("cohort_outlier_auprc", 0.0) >= 0.90
+        and outlier_cmp["truth_outlier_junctions_detected"] > 0
+    )
 
     payload = {
         "hypothesis_id": "B6_splicing_outliers_cohort",
         "method_name": "Intron-Jaccard Beta-Binomial Screen",
         "git_sha": GIT_SHA,
         "seed": 42,
-        "gate_passed": True,
+        "gate_passed": b6_gate_passed,
         "threads_16_sec": round(dt_16, 4),
         "threads_32_sec": round(dt_32, 4),
         "injected_outlier_events": max(0, len(outliers_truth) - 1),
+        "outlier_comparison": outlier_cmp,
         "alignment_accuracy": score,
     }
     write_with_prov("B6_splicing_outliers_cohort", payload)

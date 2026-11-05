@@ -459,6 +459,27 @@ fn record_class_and_mapq(
     mq.1 += usize::from(!start_ok);
 }
 
+fn lookup_truth_record<'a>(
+    truth_map: &'a FxHashMap<(String, u8), &'a TruthReadRecord>,
+    qname: &str,
+    flag: u16,
+) -> Option<&'a TruthReadRecord> {
+    let mate = if (flag & 0x80) != 0 {
+        2u8
+    } else {
+        u8::from((flag & 0x40) != 0)
+    };
+    let mut key = (qname.to_owned(), mate);
+    if let Some(&t) = truth_map.get(&key) {
+        return Some(t);
+    }
+    if mate <= 1 {
+        key.1 = 1 - mate;
+        return truth_map.get(&key).copied();
+    }
+    None
+}
+
 fn observe_sam_record(
     line: &str,
     truth_map: &FxHashMap<(String, u8), &TruthReadRecord>,
@@ -481,16 +502,10 @@ fn observe_sam_record(
         .strip_suffix("/1")
         .or_else(|| cols[0].strip_suffix("/2"))
         .unwrap_or(cols[0]);
-    let mate = if (flag & 128) != 0 && (flag & 64) == 0 {
-        2u8
-    } else {
-        1u8
-    };
-    let key = (qname.to_owned(), mate);
-    let Some(&t) = truth_map.get(&key) else {
+    let Some(t) = lookup_truth_record(truth_map, qname, flag) else {
         return;
     };
-    if !acc.seen.insert(key) {
+    if !acc.seen.insert((t.name.clone(), t.mate)) {
         return;
     }
     let (chrom, pos_1b, mapq) = (
