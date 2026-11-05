@@ -149,8 +149,8 @@ fn pulsar_hash_bucket_64b_layout_mcs_fallback_and_coroutine_parity() {
         let strobe2 = u8::try_from(i & 31).unwrap();
         seeds.push((h, strobe2, i * 100, i & 1 == 1));
     }
-    // Force 12 distinct seeds into bucket 7 to exercise CHAIN_BEG_BLOOM32 overflow chaining:
-    for j in 0..12u32 {
+    // Force 30 distinct seeds into bucket 7 to exercise CHAIN_BEG_BLOOM32 overflow chaining:
+    for j in 0..30u32 {
         let forced_hash = (7u64 << 34) | (u64::from(j + 1) << 15);
         seeds.push((forced_hash, 3, 500_000 + j, false));
     }

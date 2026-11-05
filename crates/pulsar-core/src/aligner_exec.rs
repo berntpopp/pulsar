@@ -315,7 +315,7 @@ fn try_reanchor_mate(
     (cur.nh > 1 && anchor.nh == 1)
         .then(|| rescue_mate_near_anchor(index, anchor, mate_read, cfg))
         .flatten()
-        .filter(|m| m.edit_distance <= cur.edit_distance && is_concordant_pair(anchor, m, cfg))
+        .filter(|m| cmp_mate_quality(m, cur).is_le() && is_concordant_pair(anchor, m, cfg))
 }
 
 fn resolve_discordant_mates(

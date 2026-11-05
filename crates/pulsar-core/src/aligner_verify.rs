@@ -532,7 +532,7 @@ mod tests {
         let mate_seq = seq[21_100..21_200].to_vec();
         for copy_idx in 0..4usize {
             let base = 3_000 + copy_idx * 2_000;
-            for &off in &[4usize, 26, 48, 70, 86] {
+            for &off in &[12usize, 25, 45, 75, 85] {
                 seq[base + off..base + off + 10].copy_from_slice(&mate_seq[off..off + 10]);
             }
         }
@@ -548,9 +548,9 @@ mod tests {
             (0, false, RealignTier::Tier0HammingVcf),
             (0, 0, 0, 0),
             (0, 100),
-            AlignedSpan::new(0, 1_000, 1_050),
+            AlignedSpan::new(1_000, 1_050, 50),
         );
-        anchor.spans[1] = AlignedSpan::new(0, 21_000, 21_050);
+        anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
         anchor.span_cnt = 2;
         anchor.junc_cnt = 1;
         let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
