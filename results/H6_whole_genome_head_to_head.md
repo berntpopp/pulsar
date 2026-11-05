@@ -1,10 +1,10 @@
 # H6 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46`) Head-to-Head vs `STAR 2.7.11b` & `HISAT2 2.2.1`
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `651809b4f753` (`PULSAR v0.11.0`)
+- **Git SHA:** `c3df8499a473` (`PULSAR v0.11.0`)
 - **Seed / Determinism:** `42` (`Deterministic input-order frag_id + BTreeMap reduction`)
 - **Command:** `python3 scripts/cluster/run_h6_wg_fast.py`
-- **Cluster Node:** `slurm-hpc` (`hpc-node`, Intel Xeon Gold 6252N Cascade Lake, `32` alignment threads) & Local (`AMD Ryzen 9 9950X`, `Zen 5`, `32` threads)
+- **Cluster Node:** `slurm-hpc` (`hpc-node`, Intel Xeon Gold 6240R Cascade Lake, `32` alignment threads) & Local (`AMD Ryzen 9 9950X`, `Zen 5`, `32` threads)
 - **Scale:** `Full` (`3,088,286,401 bp` `GRCh38` primary assembly across all `25` canonical chromosomes `chr1..chr22, chrX, chrY, chrM` + `254,070` `GENCODE v46` transcripts + real whole-genome human Illumina PE RNA-seq from `NIST GIAB HG002_GM24385` [`250,000` PE fragments = `500,000` reads] and `Geuvadis HG00096` `ERR188040` [`500,000` PE fragments = `1,000,000` reads])
 - **Raw Output:** `results/raw/H6_wg_head_to_head.json`
 
@@ -16,18 +16,18 @@ All three aligners were benchmarked head-to-head on the exact same **`25`-chromo
 
 | Metric (`GRCh38` `3.09 Gbp` + `GENCODE v46`, `32` Threads) | `PULSAR v0.11.0` (`slurm-hpc` / `Ryzen 9 9950X`) | `STAR 2.7.11b` (`--quantMode GeneCounts`) | `HISAT2 2.2.1` (`hisat2 -p 32`) | `PULSAR` Advantage |
 |---|---:|---:|---:|---:|
-| **Whole-Genome Index Build Time** | **`15.45 s` in-memory** (**`76.06 s`** E2E `.pidx` on `slurm-hpc` / **`8.54 s`** on `9950X`) | `609.66 s` (`sparseD=2`) / `~2,160 s` (`sparseD=1`) | `903.68 s` (`15.06 min`) | **`8.02x`–`28.4x` vs `STAR`**, **`58.5x` vs `HISAT2`** |
-| **Whole-Genome Index Build Peak RSS (`VmHWM`)** | **`20.59 GiB`** (`slurm-hpc`) / `21.16 GiB` (`9950X`) | `23.94 GiB` (`sparseD=2`) / `36.4 GiB` (`sparseD=1`) | `6.31 GiB` | **`3.35 GiB` lower RSS than `STAR sparseD=2`** |
-| **`HG002` (`250k` PE = `500k` reads) Alignment Time** | **`3.136 s`** (`79,711.3 frags/s`) | `24.301 s` (`9,557.4 frags/s`) | `7.471 s` (`33,463.2 frags/s`) | **`7.75x` vs `STAR`**, **`2.38x` vs `HISAT2`** |
-| **`HG002` Mapped Fragments (`Chromosomes Covered`)** | **`244,243 / 250,000` (`97.70%`, `25 / 25` chr, `95,869` spliced)** | `232,256 / 250,000` (`92.90%`, `25 / 25` chr) | `238,996 / 250,000` (`95.60%`, `25 / 25` chr) | **`+4.80%` vs `STAR`**, **`+2.10%` vs `HISAT2`** |
-| **`HG002` Same-Chrom / `±100 bp` / Exact `0 bp` Locus Concordance** | — | **`99.23%` / `97.45%` / `96.86%`** | **`98.64%` / `97.01%` / `96.38%`** | High whole-genome concordance |
-| **`HG002` Exact (`0 bp`) Splice-Junction $F_1$ (`Precision / Recall`)** | `25,172` junctions (`>= 2` reads) | **`96.20%` $F_1$ (`94.35%` P / `98.12%` R)** | **`93.81%` $F_1$ (`90.24%` P / `97.67%` R)** | **`> 97.6%` junction recall vs both** |
-| **`HG002` Expressed Genes (`> 0` / `>= 5` fragments)** | **`12,848` / `7,417` (`25 / 25` chr)** | `11,464` / `6,327` (`99.09%` shared with `PULSAR`) | N/A (requires external `featureCounts`) | **`99.09%` of `STAR` genes + inline `TPM`/`ASE`** |
-| **`GEUV_HG00096` (`500k` PE = `1M` reads) Alignment Time** | **`3.320 s`** (**`150,596.0 frags/s`** = `301.2k reads/s`) | `22.813 s` (`21,471.8 frags/s`) | `8.077 s` (`61,902.8 frags/s`) | **`6.87x` vs `STAR`**, **`2.43x` vs `HISAT2`** |
-| **`GEUV_HG00096` Mapped Fragments (`Chromosomes Covered`)** | **`497,376 / 500,000` (`99.48%`, `25 / 25` chr, `194,432` spliced)** | `489,832 / 500,000` (`97.97%`, `25 / 25` chr) | `496,112 / 500,000` (`99.22%`, `25 / 25` chr) | **`+1.51%` vs `STAR`**, **`+0.25%` vs `HISAT2`** |
-| **`GEUV_HG00096` Same-Chrom / `±100 bp` / Exact `0 bp` Locus Concordance** | — | **`98.02%` / `94.94%` / `94.58%`** | **`97.42%` / `94.80%` / `94.27%`** | High whole-genome concordance |
-| **`GEUV_HG00096` Exact (`0 bp`) Splice-Junction $F_1$ (`Precision / Recall`)** | `32,054` junctions (`>= 2` reads) | **`95.98%` $F_1$ (`93.28%` P / `98.84%` R)** | **`92.04%` $F_1$ (`86.36%` P / `98.52%` R)** | **`98.52%`–`98.84%` junction recall** |
-| **`GEUV_HG00096` Expressed Genes (`> 0` / `>= 5` fragments)** | **`14,860` / `9,685` (`25 / 25` chr)** | `13,036` / `8,569` (**`99.49%` shared with `PULSAR`**) | N/A (requires external `featureCounts`) | **`88.17%` Jaccard (`>= 5`), `r = 0.8911` log1p** |
+| **Whole-Genome Index Build Time** | **`16.49 s` in-memory** (**`97.79 s`** E2E `.pidx` on `slurm-hpc` / **`8.54 s`** on `9950X`) | `724.60 s` (`sparseD=2`) / `~2,160 s` (`sparseD=1`) | `903.68 s` (`15.06 min`) | **`7.41x`–`22.1x` vs `STAR`**, **`54.8x` vs `HISAT2`** |
+| **Whole-Genome Index Build Peak RSS (`VmHWM`)** | **`20.66 GiB`** (`slurm-hpc`) / `21.16 GiB` (`9950X`) | `23.95 GiB` (`sparseD=2`) / `36.4 GiB` (`sparseD=1`) | `6.31 GiB` | **`3.29 GiB` lower RSS than `STAR sparseD=2`** |
+| **`HG002` (`250k` PE = `500k` reads) Alignment Time** | **`3.521 s`** (`71,003.3 frags/s`) | `23.158 s` (`10,029.1 frags/s`) | `7.710 s` (`32,425.7 frags/s`) | **`6.58x` (`7.08x` frags/s) vs `STAR`**, **`2.19x` vs `HISAT2`** |
+| **`HG002` Mapped Fragments (`Chromosomes Covered`)** | **`244,243 / 250,000` (`97.70%`, `25 / 25` chr, `95,857` spliced)** | `232,256 / 250,000` (`92.90%`, `25 / 25` chr) | `238,996 / 250,000` (`95.60%`, `25 / 25` chr) | **`+4.80%` vs `STAR`**, **`+2.10%` vs `HISAT2`** |
+| **`HG002` Same-Chrom / `±100 bp` / Exact `0 bp` Locus Concordance** | — | **`99.23%` / `94.82%` / `88.28%`** | **`98.64%` / `92.36%` / `86.08%`** | High whole-genome concordance |
+| **`HG002` Exact (`0 bp`) Splice-Junction $F_1$ (`Precision / Recall`)** | `25,031` junctions (`>= 2` reads) | **`96.40%` $F_1$ (`94.81%` P / `98.04%` R)** | **`94.05%` $F_1$ (`90.72%` P / `97.64%` R)** | **`> 97.6%` junction recall vs both** |
+| **`HG002` Expressed Genes (`> 0` / `>= 5` fragments)** | **`12,846` / `7,415` (`25 / 25` chr)** | `11,464` / `6,327` (`99.11%` shared with `PULSAR`) | N/A (requires external `featureCounts`) | **`99.11%` of `STAR` genes + inline `TPM`/`ASE`** |
+| **`GEUV_HG00096` (`500k` PE = `1M` reads) Alignment Time** | **`3.322 s`** (**`150,514.4 frags/s`** = `301.0k reads/s`) | `20.255 s` (`24,183.0 frags/s`) | `8.255 s` (`60,571.8 frags/s`) | **`6.10x` (`6.22x` frags/s) vs `STAR`**, **`2.48x` vs `HISAT2`** |
+| **`GEUV_HG00096` Mapped Fragments (`Chromosomes Covered`)** | **`497,376 / 500,000` (`99.48%`, `25 / 25` chr, `194,392` spliced)** | `489,832 / 500,000` (`97.97%`, `25 / 25` chr) | `496,112 / 500,000` (`99.22%`, `25 / 25` chr) | **`+1.51%` vs `STAR`**, **`+0.25%` vs `HISAT2`** |
+| **`GEUV_HG00096` Same-Chrom / `±100 bp` / Exact `0 bp` Locus Concordance** | — | **`98.02%` / `92.97%` / `84.50%`** | **`97.42%` / `89.79%` / `80.84%`** | High whole-genome concordance |
+| **`GEUV_HG00096` Exact (`0 bp`) Splice-Junction $F_1$ (`Precision / Recall`)** | `31,973` junctions (`>= 2` reads) | **`96.12%` $F_1$ (`93.53%` P / `98.85%` R)** | **`92.13%` $F_1$ (`86.55%` P / `98.49%` R)** | **`98.49%`–`98.85%` junction recall** |
+| **`GEUV_HG00096` Expressed Genes (`> 0` / `>= 5` fragments)** | **`14,855` / `9,685` (`25 / 25` chr)** | `13,036` / `8,569` (**`99.51%` shared with `PULSAR`**) | N/A (requires external `featureCounts`) | **`88.17%` Jaccard (`>= 5`), `r = 0.8912` log1p** |
 
 ---
 

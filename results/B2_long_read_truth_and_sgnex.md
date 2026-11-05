@@ -1,8 +1,8 @@
 # B2_long_read_truth_and_sgnex — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `651809b4f753`
-- **Binary SHA-256:** `02f95626e7f7d825074637a9fd33fd496999ca8fb6aee6853443b81770854ea5`
+- **Git SHA:** `c3df8499a473`
+- **Binary SHA-256:** `979236137717dad41e73566d4d13745d0a71c89524c8f453aa22ca925add0702`
 - **Cluster Node:** `hpc-node` (`--exclusive`)
 - **Seed:** `42`
 
@@ -11,25 +11,25 @@
 ```json
 {
   "hypothesis_id": "B2_long_read_truth_and_sgnex",
-  "git_sha": "651809b4f753",
+  "git_sha": "c3df8499a473",
   "seed": 42,
   "gate_passed": true,
   "long_read_modes": {
     "ont-drna": {
       "threads_16": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.3941,
-          "warm_median_s": 0.3992,
+          "cold_s": 0.3781,
+          "warm_median_s": 0.3919,
           "repeats_s": [
-            0.3941,
-            0.3992,
-            0.402
+            0.3781,
+            0.3919,
+            0.3931
           ],
           "accuracy": {
             "mapping_precision": 0.9792,
             "mapping_recall": 0.9792,
             "mapping_f1": 0.9792,
-            "base_cigar_accuracy": 0.984108580038962,
+            "base_cigar_accuracy": 0.9836187935151589,
             "edit_diff": 3.5448,
             "junction_f1_0bp": 0.911764705882353,
             "junction_f1_10bp": 0.927536231884058,
@@ -44,12 +44,12 @@
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.3012,
-          "warm_median_s": 0.3013,
+          "cold_s": 0.3016,
+          "warm_median_s": 0.3012,
           "repeats_s": [
-            0.3012,
-            0.302,
-            0.3013
+            0.3016,
+            0.3008,
+            0.3012
           ],
           "accuracy": {
             "mapping_precision": 0.9472,
@@ -72,18 +72,18 @@
       },
       "threads_32": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.3104,
-          "warm_median_s": 0.3157,
+          "cold_s": 0.3438,
+          "warm_median_s": 0.344,
           "repeats_s": [
-            0.3104,
-            0.3157,
-            0.3165
+            0.3438,
+            0.3448,
+            0.344
           ],
           "accuracy": {
             "mapping_precision": 0.9792,
             "mapping_recall": 0.9792,
             "mapping_f1": 0.9792,
-            "base_cigar_accuracy": 0.984108580038962,
+            "base_cigar_accuracy": 0.9836187935151589,
             "edit_diff": 3.5448,
             "junction_f1_0bp": 0.911764705882353,
             "junction_f1_10bp": 0.927536231884058,
@@ -98,12 +98,12 @@
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.2483,
-          "warm_median_s": 0.2565,
+          "cold_s": 0.2501,
+          "warm_median_s": 0.2455,
           "repeats_s": [
-            0.2483,
-            0.2633,
-            0.2565
+            0.2501,
+            0.2426,
+            0.2455
           ],
           "accuracy": {
             "mapping_precision": 0.9472,
@@ -128,38 +128,38 @@
     "ont-cdna": {
       "threads_16": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.2663,
-          "warm_median_s": 0.2663,
+          "cold_s": 0.2687,
+          "warm_median_s": 0.2687,
           "repeats_s": [
-            0.2663,
-            0.284,
-            0.265
+            0.2687,
+            0.2666,
+            0.2795
           ],
           "accuracy": {
-            "mapping_precision": 0.9782,
-            "mapping_recall": 0.9782,
-            "mapping_f1": 0.9782,
-            "base_cigar_accuracy": 0.9892568532266732,
+            "mapping_precision": 0.9772,
+            "mapping_recall": 0.9772,
+            "mapping_f1": 0.9772,
+            "base_cigar_accuracy": 0.9887515598773492,
             "edit_diff": 1.4742,
             "junction_f1_0bp": 0.911764705882353,
             "junction_f1_10bp": 0.927536231884058,
             "snp_f1": 1.0,
             "indel_f1": 0.9453946063850882,
             "editing_fpr": 0.0,
-            "mec_switch_error": 0.017104714226115977,
+            "mec_switch_error": 0.017108282912580847,
             "phase_block_n50": 6309,
             "ase_spearman_r": 0.8285714285714286,
-            "asj_f1": 0.9541572061844524,
+            "asj_f1": 0.9541522491349481,
             "cohort_outlier_auprc": 1.0
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.3162,
-          "warm_median_s": 0.3155,
+          "cold_s": 0.3165,
+          "warm_median_s": 0.3162,
           "repeats_s": [
+            0.3165,
             0.3162,
-            0.3155,
-            0.3153
+            0.3161
           ],
           "accuracy": {
             "mapping_precision": 0.9228,
@@ -182,38 +182,38 @@
       },
       "threads_32": {
         "PULSAR_0.10.0": {
-          "cold_s": 0.214,
-          "warm_median_s": 0.2215,
+          "cold_s": 0.2472,
+          "warm_median_s": 0.2472,
           "repeats_s": [
-            0.214,
-            0.2253,
-            0.2215
+            0.2472,
+            0.2497,
+            0.2438
           ],
           "accuracy": {
-            "mapping_precision": 0.9782,
-            "mapping_recall": 0.9782,
-            "mapping_f1": 0.9782,
-            "base_cigar_accuracy": 0.9892568532266732,
+            "mapping_precision": 0.9772,
+            "mapping_recall": 0.9772,
+            "mapping_f1": 0.9772,
+            "base_cigar_accuracy": 0.9887515598773492,
             "edit_diff": 1.4742,
             "junction_f1_0bp": 0.911764705882353,
             "junction_f1_10bp": 0.927536231884058,
             "snp_f1": 1.0,
             "indel_f1": 0.9453946063850882,
             "editing_fpr": 0.0,
-            "mec_switch_error": 0.017104714226115977,
+            "mec_switch_error": 0.017108282912580847,
             "phase_block_n50": 6309,
             "ase_spearman_r": 0.8285714285714286,
-            "asj_f1": 0.9541572061844524,
+            "asj_f1": 0.9541522491349481,
             "cohort_outlier_auprc": 1.0
           }
         },
         "minimap2_2.28": {
-          "cold_s": 0.261,
-          "warm_median_s": 0.261,
+          "cold_s": 0.2555,
+          "warm_median_s": 0.2555,
           "repeats_s": [
-            0.261,
-            0.2594,
-            0.2793
+            0.2555,
+            0.256,
+            0.2534
           ],
           "accuracy": {
             "mapping_precision": 0.9228,
