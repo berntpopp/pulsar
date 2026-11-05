@@ -3,11 +3,12 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::phasing_indel::{estimate_beta_binomial_rho, exact_beta_binomial_two_sided_p};
-use crate::quant::evaluate_junction_cohort_loo;
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey,
     ReducedSpliceTensor, SpliceStrand,
+};
+use crate::stats::{
+    estimate_beta_binomial_rho, evaluate_junction_cohort_loo, exact_beta_binomial_two_sided_p,
 };
 
 /// `Outrigger` Skipped Exon (`SE`) cassette triad event and inclusion `Psi`.
@@ -98,6 +99,26 @@ fn sort_group_adjacency(adj: &mut FxHashMap<u32, EdgeList>) -> Vec<u32> {
     donors
 }
 
+fn valid_exon_end_donors<'a>(
+    adj: &FxHashMap<u32, EdgeList>,
+    donors: &'a [u32],
+    exon_start: u32,
+    max_len: u32,
+) -> &'a [u32] {
+    let rest = &donors[donors.partition_point(|&d| d <= exon_start)..];
+    let (mut min_acc, mut len) = (u32::MAX, 0usize);
+    for &d in rest {
+        if d - exon_start > max_len || d >= min_acc {
+            break;
+        }
+        len += 1;
+        if let Some(&(acc, _)) = adj.get(&d).and_then(|e| e.first()) {
+            min_acc = min_acc.min(acc);
+        }
+    }
+    &rest[..len]
+}
+
 fn scan_group_se(
     grp: (u8, SpliceStrand),
     adj: &FxHashMap<u32, EdgeList>,
@@ -110,29 +131,24 @@ fn scan_group_se(
             continue;
         };
         for (i, &(a1, n1)) in edges_d1.iter().enumerate() {
+            let d2_cands = valid_exon_end_donors(adj, donors, a1, max_len);
             for &(a2, ns) in &edges_d1[i + 1..] {
-                find_se_cassette_for_pair(grp, adj, donors, max_len, (d1, a1, n1, a2, ns), out);
+                find_se_cassette_for_pair(grp, adj, d2_cands, (d1, a1, n1, a2, ns), out);
             }
         }
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal SE triad match helper")]
 fn find_se_cassette_for_pair(
     grp: (u8, SpliceStrand),
     adj: &FxHashMap<u32, EdgeList>,
-    donors: &[u32],
-    max_exon_len: u32,
+    d2_cands: &[u32],
     pair: (u32, u32, u32, u32, u32),
     out: &mut Vec<SkippedExonEvent>,
 ) {
     let (d1, a1, n_in1, a2, n_skip) = pair;
-    let start_idx = donors.partition_point(|&d| d <= a1);
-    for &d2 in &donors[start_idx..] {
-        if d2 >= a2
-            || (d2 - a1) > max_exon_len
-            || has_internal_intron(adj, &donors[start_idx..], d2)
-        {
+    for &d2 in d2_cands {
+        if d2 >= a2 {
             break;
         }
         let Some(edges_d2) = adj.get(&d2) else {
@@ -171,54 +187,25 @@ fn scan_group_mxe(
             continue;
         };
         for (i, &(a1, c1)) in edges_d1.iter().enumerate() {
+            let d1p_cands = valid_exon_end_donors(adj, donors, a1, max_len);
             for &(a2, ca) in &edges_d1[i + 1..] {
-                find_mxe_for_acceptors(grp, adj, donors, max_len, (d1, a1, c1, a2, ca), out);
+                let d2p_cands = valid_exon_end_donors(adj, donors, a2, max_len);
+                find_mxe_for_acceptors(grp, adj, (d1p_cands, d2p_cands), (d1, a1, c1, a2, ca), out);
             }
         }
     }
 }
 
-#[inline]
-fn has_internal_intron(
-    adj: &FxHashMap<u32, EdgeList>,
-    donors_after_start: &[u32],
-    exon_end: u32,
-) -> bool {
-    donors_after_start
-        .iter()
-        .take_while(|&&dx| dx < exon_end)
-        .any(|dx| {
-            adj.get(dx)
-                .and_then(|e| e.first())
-                .is_some_and(|&(acc, _)| acc <= exon_end)
-        })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal MXE quartet match helper"
-)]
 fn find_mxe_for_acceptors(
     grp: (u8, SpliceStrand),
     adj: &FxHashMap<u32, EdgeList>,
-    donors: &[u32],
-    max_exon_len: u32,
+    (d1p_cands, d2p_cands): (&[u32], &[u32]),
     branches: (u32, u32, u32, u32, u32),
     out: &mut Vec<MutuallyExclusiveExonEvent>,
 ) {
     let (d1, a1, cnt_first, a2, cnt_alt) = branches;
-    let idx_a = donors.partition_point(|&d| d <= a1);
-    let idx_b = donors.partition_point(|&d| d <= a2);
-    let end_b = donors[idx_b..]
-        .iter()
-        .take_while(|&&d2p| {
-            (d2p - a2) <= max_exon_len && !has_internal_intron(adj, &donors[idx_b..], d2p)
-        })
-        .count();
-
-    for &d1p in &donors[idx_a..] {
-        if d1p >= a2 || (d1p - a1) > max_exon_len || has_internal_intron(adj, &donors[idx_a..], d1p)
-        {
+    for &d1p in d1p_cands {
+        if d1p >= a2 {
             break;
         }
         let Some(edges_a) = adj.get(&d1p) else {
@@ -227,7 +214,7 @@ fn find_mxe_for_acceptors(
         if edges_a.binary_search_by_key(&a2, |&(acc, _)| acc).is_ok() {
             continue;
         }
-        for &d2p in &donors[idx_b..idx_b + end_b] {
+        for &d2p in d2p_cands {
             let Some(eb) = adj.get(&d2p) else {
                 continue;
             };
@@ -648,8 +635,15 @@ mod tests {
             }
         }
         assert!(!unadj_coords(&mb, 192.0).contains(&(7, 1)));
-        let svd_hits = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&mb, &cfg));
+        let svd_out = recompute_cohort_leave_one_out_beta_binomial(&mb, &cfg);
+        let svd_hits = call_coords(&svd_out);
         assert!(svd_hits.contains(&(0, 0)) && svd_hits.contains(&(7, 1)) && svd_hits.len() == 2);
+        let mut mb_unsorted = mb.clone();
+        mb_unsorted[0].reverse();
+        assert_eq!(
+            recompute_cohort_leave_one_out_beta_binomial(&mb_unsorted, &cfg),
+            svd_out
+        );
 
         let mut single: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 10];
         for j in 0..10u32 {

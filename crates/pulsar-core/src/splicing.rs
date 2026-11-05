@@ -8,12 +8,12 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
-pub use crate::phasing_indel::{exact_beta_binomial_two_sided_p, ln_gamma};
-use crate::quant::eval_sample_rows_at_key;
 use crate::splicing_events::evaluate_cohort_keys_with_svd;
 pub use crate::splicing_events::{
     MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
 };
+use crate::stats::eval_sample_rows_at_key;
+pub use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
@@ -629,6 +629,20 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
     if cohort_rows.len() < 3 {
         return Vec::new();
     }
+    let sorted_storage: Vec<Vec<Fraser2JaccardRow>>;
+    let cohort_rows = if cohort_rows.iter().any(|s| !s.is_sorted_by_key(|r| r.key)) {
+        sorted_storage = cohort_rows
+            .iter()
+            .map(|s| {
+                let mut v = s.clone();
+                v.sort_unstable_by_key(|r| r.key);
+                v
+            })
+            .collect();
+        &sorted_storage[..]
+    } else {
+        cohort_rows
+    };
     let acc_maps: Vec<FxHashMap<(u8, u32), (u32, u32)>> = cohort_rows
         .iter()
         .map(|rows| {
@@ -658,21 +672,6 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
         );
     });
     apply_bh_fdr_and_filter(&mut tested, cfg)
-}
-
-/// Compute Benjamini-Hochberg step-up FDR-adjusted q-values for a slice of raw p-values.
-#[must_use]
-#[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
-pub(crate) fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
-    let m = p_vals.len();
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| p_vals[a].total_cmp(&p_vals[b]));
-    let (m_f, mut prev_q, mut q_vals) = (m as f64, 1.0_f64, vec![1.0_f64; m]);
-    for (rank_0b, &idx) in order.iter().enumerate().rev() {
-        prev_q = prev_q.min((p_vals[idx] * m_f / ((rank_0b + 1) as f64)).min(1.0));
-        q_vals[idx] = prev_q;
-    }
-    q_vals
 }
 
 fn apply_bh_fdr_and_filter(

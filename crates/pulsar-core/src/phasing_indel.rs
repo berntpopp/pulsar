@@ -14,6 +14,7 @@ use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 pub use crate::splicing_events::{logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq};
+pub use crate::stats::*;
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,9 +181,14 @@ fn scan_read_indel_windows(
             let Some((r_next, q_next)) =
                 find_shifted_next_anchor(ref_seq, seq, r_cur, q_cur, r_end)
             else {
-                r_cur += 16;
-                q_cur += 16;
-                continue;
+                match anchor_start(ref_seq, seq, r_cur + 16, q_cur + 16, false) {
+                    Some(q_sync) => {
+                        r_cur += 16;
+                        q_cur = q_sync;
+                        continue;
+                    }
+                    None => break,
+                }
             };
             record_window_event(
                 aln.chrom_id,
@@ -229,27 +235,17 @@ fn find_shifted_next_anchor(
         }
         let probe = &ref_seq[r_target..r_target + 9];
         let q_expected = q_cur + step;
-        if seq[q_expected..q_expected + 9]
-            .iter()
-            .zip(probe.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
+        if seq[q_expected..q_expected + 9].eq_ignore_ascii_case(probe) {
             return Some((r_target, q_expected));
         }
         for delta in 1..=15usize {
             if q_expected + delta + 9 <= seq.len()
-                && seq[q_expected + delta..q_expected + delta + 9]
-                    .iter()
-                    .zip(probe.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                && seq[q_expected + delta..q_expected + delta + 9].eq_ignore_ascii_case(probe)
             {
                 return Some((r_target, q_expected + delta));
             }
             if q_expected >= delta + q_cur + 9
-                && seq[q_expected - delta..q_expected - delta + 9]
-                    .iter()
-                    .zip(probe.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                && seq[q_expected - delta..q_expected - delta + 9].eq_ignore_ascii_case(probe)
             {
                 return Some((r_target, q_expected - delta));
             }
@@ -507,133 +503,6 @@ pub(crate) fn infer_gtf_site_strand(
     }
 }
 
-/// Compute `ln(Gamma(z))` via the 9-term Lanczos approximation with reflection for `z < 0.5`.
-#[must_use]
-#[expect(clippy::cast_precision_loss, reason = "Lanczos index fits in f64")]
-pub fn ln_gamma(z: f64) -> f64 {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if z < 0.5 {
-        let pi = std::f64::consts::PI;
-        return pi.ln() - (pi * z).sin().abs().ln() - ln_gamma(1.0 - z);
-    }
-    let x = z - 1.0;
-    let mut sum = COEFFS[0];
-    for (i, &c) in COEFFS[1..].iter().enumerate() {
-        sum += c / (x + (i as f64) + 1.0);
-    }
-    let t = x + 7.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
-}
-
-#[inline]
-pub(crate) fn ln_choose(n: u32, k: u32) -> f64 {
-    if k > n {
-        return f64::NEG_INFINITY;
-    }
-    ln_gamma(f64::from(n) + 1.0) - ln_gamma(f64::from(k) + 1.0) - ln_gamma(f64::from(n - k) + 1.0)
-}
-
-pub(crate) fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
-    if n == 0 {
-        return 1.0;
-    }
-    let k_min = k.min(n - k);
-    if 2 * k_min == n {
-        return 1.0;
-    }
-    let mut lp = -f64::from(n) * std::f64::consts::LN_2;
-    let mut p_tail = lp.exp();
-    for x in 0..k_min {
-        lp += (f64::from(n - x) / f64::from(x + 1)).ln();
-        p_tail += lp.exp();
-    }
-    (2.0 * p_tail).clamp(0.0, 1.0)
-}
-
-#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
-pub(crate) fn estimate_beta_binomial_rho(bg_obs: &[(u32, u32, f64)], fallback_rho: f64) -> f64 {
-    let default_rho = fallback_rho.clamp(1e-4, 0.5);
-    if bg_obs.len() < 3 {
-        return default_rho;
-    }
-    let mut sorted = bg_obs.to_vec();
-    sorted.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let inliers = if sorted.len() >= 5 {
-        &sorted[1..sorted.len() - 1]
-    } else {
-        &sorted[..]
-    };
-    let mu = (inliers.iter().map(|&(_, _, j)| j).sum::<f64>() / (inliers.len() as f64))
-        .clamp(1e-4, 1.0 - 1e-4);
-    let log_likelihood = |rho: f64| -> f64 {
-        let theta = (1.0 - rho) / rho;
-        let (alpha, beta) = (mu * theta, (1.0 - mu) * theta);
-        let base = ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta);
-        inliers
-            .iter()
-            .map(|&(k, n, _)| {
-                let kc = k.min(n);
-                base + ln_gamma(f64::from(kc) + alpha) + ln_gamma(f64::from(n - kc) + beta)
-                    - ln_gamma(f64::from(n) + theta)
-            })
-            .sum()
-    };
-    let (ln_lo, ln_hi) = (1e-4_f64.ln(), 0.5_f64.ln());
-    let mut best_rho = default_rho;
-    let mut best_ll = log_likelihood(best_rho);
-    for step in 0..=24u8 {
-        let frac = f64::from(step) / 24.0;
-        let cand = (ln_lo + frac * (ln_hi - ln_lo)).exp();
-        let ll = log_likelihood(cand);
-        if ll > best_ll {
-            best_ll = ll;
-            best_rho = cand;
-        }
-    }
-    best_rho.clamp(1e-4, 0.5)
-}
-
-/// Compute the exact two-sided Beta-Binomial p-value for `k` successes in `n` trials given `(mu, rho)`.
-#[must_use]
-pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
-    if n == 0 {
-        return 1.0;
-    }
-    let k_obs = k.min(n);
-    let p = mu.clamp(1e-6, 1.0 - 1e-6);
-    let r = rho.clamp(1e-5, 0.99);
-    let theta = (1.0 - r) / r;
-    let (alpha, beta, nf) = (p * theta, (1.0 - p) * theta, f64::from(n));
-    let const_term = ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta) - ln_gamma(nf + theta);
-    let ln_obs = ln_choose(n, k_obs)
-        + ln_gamma(f64::from(k_obs) + alpha)
-        + ln_gamma(f64::from(n - k_obs) + beta)
-        + const_term;
-    let tol = 1e-12 + ln_obs.abs() * 1e-9;
-    let mut lp = ln_gamma(theta) - ln_gamma(beta) + ln_gamma(nf + beta) - ln_gamma(nf + theta);
-    let mut p_sum = 0.0_f64;
-    for x in 0..=n {
-        if x == k_obs || lp <= ln_obs + tol {
-            p_sum += lp.exp();
-        }
-        if x < n {
-            let xf = f64::from(x);
-            lp += (((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta))).ln();
-        }
-    }
-    p_sum.clamp(0.0, 1.0)
-}
-
 fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     let dp = f64::from(ref_cnt + alt_cnt);
     let ll_het = -dp * std::f64::consts::LN_2;
@@ -655,7 +524,9 @@ fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aligner::IndexContig;
     use crate::quant_diff::CalledVariant;
+    use crate::splicing::AlignedSpan;
 
     #[test]
     fn repeat_indel_is_left_normalized_and_tied_hap_stays_unphased() {
@@ -682,6 +553,41 @@ mod tests {
         assert_eq!(
             (called.genotype.as_str(), called.phase_set_1b),
             ("0/1", None)
+        );
+    }
+
+    #[test]
+    fn failed_anchor_resyncs_via_anchor_start_without_misplaced_indel_at_r_cur_plus_8() {
+        const PAT: &[u8; 31] = b"ACTGACTGAACCTTGGACTGATCGTAGCTAG";
+        let ref_seq: Vec<u8> = (0..120).map(|i| PAT[i % 31]).collect();
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: ref_seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        let mut seq = ref_seq.clone();
+        // Corrupt all four candidate right 9-mer anchors (+20, +28, +36, +48) for r_cur = 0,
+        // while keeping the 9-mer at r_cur + 16..r_cur + 25 intact, and delete 3 bp at 10..13.
+        for pos in [26usize, 30, 38, 50] {
+            seq[pos] = b'N';
+        }
+        seq.drain(10..13);
+        let aln = LongReadAlignment {
+            end: 120,
+            q_end: u32::try_from(seq.len()).unwrap_or(0),
+            mapq: 60,
+            nm: 3,
+            spans: vec![AlignedSpan::new(0, 120, 110)],
+            ..LongReadAlignment::default()
+        };
+        let mut hits = Vec::new();
+        scan_read_indel_windows(&idx.chroms[0], &seq, &aln, SpliceStrand::Forward, &mut hits);
+        assert!(
+            !hits.iter().any(|(k, _)| k.pos_0b == 24),
+            "must not emit misplaced indel at r_cur + 8 (pos 24): {hits:?}"
         );
     }
 }
