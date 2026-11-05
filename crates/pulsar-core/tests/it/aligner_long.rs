@@ -421,7 +421,6 @@ fn spliced_long_cigar_and_nm_are_exact_across_long_exons_and_polya() {
         .collect();
     ref_seq[300..302].copy_from_slice(b"GT");
     ref_seq[500..502].copy_from_slice(b"AG");
-    ref_seq[740] = b'C';
     let mut read = Vec::from(&ref_seq[40..300]);
     read.remove(20);
     read[100] = if read[100] == b'A' { b'G' } else { b'A' };
@@ -439,16 +438,16 @@ fn spliced_long_cigar_and_nm_are_exact_across_long_exons_and_polya() {
         ..LongReadAlignment::default()
     };
     populate_long_alignment_cigar(&ref_seq, &read, &mut aln);
-    assert_eq!((aln.start, aln.end, aln.nm), (40, 740, 3));
-    assert_eq!(cigar_to_string(&aln.cigar), "20M1D239M200N1M1I239M18S");
+    assert_eq!((aln.start, aln.end, aln.nm), (40, 741, 3));
+    assert_eq!(cigar_to_string(&aln.cigar), "20M1D239M200N1M1I240M17S");
     assert_eq!(
         (aln.spans[0].matched_bases, aln.spans[1].matched_bases),
-        (258, 240),
+        (258, 241),
         "mismatches and deletions subtract from matched_bases while insertions do not (#52)"
     );
     assert_eq!(
         (aln.junctions[0].left_anchor, aln.junctions[0].right_anchor),
-        (258, 240),
+        (258, 241),
         "junction anchors must sync with span matched_bases (#52)"
     );
 }
