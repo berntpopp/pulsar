@@ -598,9 +598,14 @@ fn virtual_windows_reject_overlapping_or_abutting_exons_and_emit_only_junction_s
                 let raw = rec.flat_coord() - VIRTUAL_COORD_BASE;
                 let (win_id, tpl_pos) = ((raw >> 9) as usize, (raw & 0x1FF) as usize);
                 let segs = &idx.virtual_windows[win_id].segments;
-                assert!(segs[1..].iter().any(|s| {
-                    (tpl_pos + 1..tpl_pos + SYNCMER_K).contains(&usize::from(s.tpl_offset))
-                }));
+                let c = usize::from(segs[1].tpl_offset);
+                let end = tpl_pos + SYNCMER_K;
+                assert!(
+                    (end + 96 >= c && tpl_pos <= c + 96)
+                        || segs[2..]
+                            .iter()
+                            .any(|s| (tpl_pos + 1..end).contains(&usize::from(s.tpl_offset)))
+                );
                 vwin_seed_cnt += 1;
             }
         }

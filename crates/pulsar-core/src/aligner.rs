@@ -673,10 +673,12 @@ fn append_vwin_chunk_seeds(
 
 fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
     let end = pos + k;
-    segs.get(1..).is_some_and(|s| {
-        s.iter()
-            .any(|e| (pos + 1..end).contains(&usize::from(e.tpl_offset)))
-    })
+    let c = segs.get(1).map_or(200, |e| usize::from(e.tpl_offset));
+    (end + 96 >= c && pos <= c + 96)
+        || segs.get(2..).is_some_and(|s| {
+            s.iter()
+                .any(|e| (pos + 1..end).contains(&usize::from(e.tpl_offset)))
+        })
 }
 
 #[inline]

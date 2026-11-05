@@ -528,7 +528,12 @@ fn collect_seed_hits(
         scratch.raw_hits.clear();
         let q = ProbeQuery::new(sm.canonical_hash, 0, true);
         let cnt = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
-        if cnt > MAX_SEED_OCCURRENCES {
+        if cnt > MAX_SEED_OCCURRENCES
+            && scratch
+                .raw_hits
+                .get(7)
+                .is_some_and(|r| r.flat_coord() < VIRTUAL_COORD_BASE)
+        {
             continue;
         }
         #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]
