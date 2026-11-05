@@ -425,16 +425,27 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
 
 #[test]
 fn regression_tests_for_h9_gate_and_shard_cache() {
-    // #188: H9A precision-floor gate requires >= 500 TP when F1 < 0.85.
+    // #188, #278: H9A precision-floor gate requires >= 500 TP when F1 < 0.85.
     let ph = NativePhasingReport::default();
-    let happy_low_tp = HappySummaryMetrics {
+    let happy_499_tp = HappySummaryMetrics {
         snp_pass: GiabVariantMetrics {
-            tp: 4,
-            fp: 1,
+            tp: 499,
+            fp: 100,
             fn_count: 1_000,
-            precision_pct: 80.0,
-            recall_pct: 0.4,
-            f1_pct: 0.8,
+            precision_pct: 83.3,
+            recall_pct: 33.3,
+            f1_pct: 47.6,
+        },
+        ..HappySummaryMetrics::default()
+    };
+    let happy_500_tp = HappySummaryMetrics {
+        snp_pass: GiabVariantMetrics {
+            tp: 500,
+            fp: 100,
+            fn_count: 1_000,
+            precision_pct: 83.3,
+            recall_pct: 33.3,
+            f1_pct: 47.6,
         },
         ..HappySummaryMetrics::default()
     };
@@ -444,14 +455,22 @@ fn regression_tests_for_h9_gate_and_shard_cache() {
         blockwise_hamming_rate: 0.01,
         ..WhatshapCompareMetrics::default()
     };
-    let res = evaluate_against_giab_truth(
+    let res_499 = evaluate_against_giab_truth(
         &ph,
-        (Some(&happy_low_tp), Some(&wh)),
+        (Some(&happy_499_tp), Some(&wh)),
         (10_000, 5_000),
         (1, 100, 100_000),
         (90, 50, 10.0),
     );
-    assert!(!res.gate_passed);
+    assert!(!res_499.gate_passed);
+    let res_500 = evaluate_against_giab_truth(
+        &ph,
+        (Some(&happy_500_tp), Some(&wh)),
+        (10_000, 5_000),
+        (1, 100, 100_000),
+        (90, 50, 10.0),
+    );
+    assert!(res_500.gate_passed);
 
     // #195: load_cached_pe_sample rejects truncated cache file when row count mismatches header.
     let tmp_dir =
@@ -464,4 +483,24 @@ fn regression_tests_for_h9_gate_and_shard_cache() {
     );
     assert!(load_cached_pe_sample(&tmp_dir, "TEST_S1", false).is_none());
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn unpaired_sam_records_match_mate0_truth_rows() {
+    let truth_reads_tsv = "\
+name\tmate\tchrom\tpos\tcigar\tstrand\tclass
+lr_fwd\t0\tchr22\t100\t50M\t+\tunspliced
+lr_rev\t0\tchr22\t300\t50M\t-\tunspliced
+";
+    let truth_reads = parse_truth_reads_tsv(truth_reads_tsv).unwrap_or_default();
+    assert_eq!(truth_reads.len(), 2);
+    let sam = "\
+lr_fwd\t0\tchr22\t100\t60\t50M\t*\t0\t0\t*\t*
+lr_rev\t16\tchr22\t300\t60\t50M\t*\t0\t0\t*\t*
+";
+    let rep = evaluate_sam_against_truth(&truth_reads, None, sam);
+    assert_eq!(rep.total_reads, 2);
+    assert_eq!(rep.mapped_primary_reads, 2);
+    assert_eq!(rep.read_exact_cigar_correct, 2);
+    assert!(rep.pass);
 }

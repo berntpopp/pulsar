@@ -264,7 +264,7 @@ fn stream_align_and_write_outputs(
         .as_deref()
         .map(|p| open_sam_writer(p, fa_contigs, rg, pg).map(|w| (p, w)))
         .transpose()?;
-    let chr_names: Vec<&str> = fa_contigs.iter().map(|c| c.name.as_str()).collect();
+    let chr_names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     // shortcut: BAM/CRAM writers sort records in memory up to MAX_IN_MEMORY_BAM_PAIRS (25M pairs)
     let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
     let (mut bam_pairs, mut bam_mates) = (Vec::new(), Vec::new());
@@ -409,13 +409,20 @@ fn build_bench_report(
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
-    let loaded = load_or_build_spliced_index(
+    let mut loaded = load_or_build_spliced_index(
         &spec.fasta,
         spec.gtf.as_deref(),
         spec.vcf.as_deref(),
         spec.prebuilt_pidx.as_deref(),
         spec.primary_only,
     )?;
+    if spec.out_sam.is_none()
+        && spec.out_bam.is_none()
+        && spec.out_cram.is_none()
+        && spec.out_fraser.is_none()
+    {
+        loaded.fa_contigs = Vec::new();
+    }
     let t1 = Instant::now();
     let summary = stream_align_and_write_outputs(spec, &loaded.fa_contigs, &loaded.index)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -426,11 +433,12 @@ pub fn run_custom_genome_benchmark(
         &loaded.snps,
         &summary,
     )?;
+    drop(loaded.fa_contigs);
     let q_recs =
-        GeneQuantIndex::build(loaded.contigs.len(), &loaded.q_txs).quantify_batch(&summary);
+        GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs).quantify_batch(&summary);
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
     if let Some(cnt_p) = &spec.out_counts {
-        let chr_names: Vec<String> = loaded.contigs.iter().map(|c| c.name.clone()).collect();
+        let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
     }
     Ok((
