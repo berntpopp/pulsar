@@ -11,8 +11,8 @@ url: "https://github.com/berntpopp/PULSAR"
 license:
   - MIT
   - Apache-2.0
-version: 0.8.0
-date-released: "2026-11-04"
+version: 0.12.0
+date-released: "2026-11-05"
 keywords:
   - rna-seq
   - splice-alignment
