@@ -527,6 +527,9 @@ fn eval_key_chunk(
             let d_f = f64::from(total_denom);
             let var_bb = mu_loo * (1.0 - mu_loo) * (1.0 + (d_f - 1.0) * rho) / d_f;
             let z_score = delta / var_bb.sqrt().max(1e-9);
+            if delta.abs() < cfg.min_delta_jaccard && z_score.abs() < 2.0 {
+                continue;
+            }
             let p_value =
                 exact_beta_binomial_two_sided_p(row.split_count, total_denom, mu_loo, rho);
             if p_value <= cfg.max_fdr {

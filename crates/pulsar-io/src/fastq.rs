@@ -196,7 +196,10 @@ pub fn read_fastq_pairs_2bit(
         });
         let r2_res = collect_paired_2bit_chunks((r1_path, r2_path), max_pairs, &rx_c1, &tx_buf);
         drop((rx_c1, tx_buf));
-        r1_worker.join().unwrap_or(Ok(()))?;
+        r1_worker.join().map_err(|_| IoError::Parse {
+            path: r1_path.to_path_buf(),
+            detail: "FASTQ R1 worker thread panicked".to_owned(),
+        })??;
         r2_res
     })
 }

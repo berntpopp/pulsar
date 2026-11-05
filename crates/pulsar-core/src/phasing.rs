@@ -388,9 +388,7 @@ fn scan_anchored_exon(
             let pos = u32::try_from(g).unwrap_or(u32::MAX);
             record_alt_obs(map, (chrom_id, pos), qb, strand);
             (q, g) = (q + 1, g + 1);
-        } else if let Some((nq, ng)) = (g + 8 <= g_end && q + 8 <= seq.len())
-            .then(|| try_indel_resync(chr, seq, q, g, g_end))
-            .flatten()
+        } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end)
             .or_else(|| reanchor_ahead(chr, seq, q, g, g_end))
         {
             (q, g) = (nq, ng);
