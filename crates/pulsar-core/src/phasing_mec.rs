@@ -79,16 +79,32 @@ fn collect_pair_edges(
     het_only: bool,
 ) -> FxHashMap<(usize, usize), [u32; 4]> {
     let (mut edges, mut buf) = (FxHashMap::default(), Vec::new());
+    let is_hc_het = |vi: usize| variants[vi].af >= 0.35 && variants[vi].gq >= 55;
     for obs in read_obs.iter().filter(|o| o.len() >= 2) {
-        buf.clear();
-        buf.extend(obs.iter().copied().filter(|&(vi, _)| {
-            variants[vi].af >= 0.30
-                && (!het_only || variants[vi].class == VariantClass::GermlineHet)
-        }));
-        for i in 0..buf.len() {
-            for j in (i + 1)..buf.len().min(i + 12) {
-                let ((u, au), (v, av)) =
-                    [(buf[j], buf[i]), (buf[i], buf[j])][usize::from(buf[i].0 <= buf[j].0)];
+        let slice = if het_only {
+            buf.clear();
+            buf.extend(
+                obs.iter()
+                    .copied()
+                    .filter(|&(vi, _)| variants[vi].class == VariantClass::GermlineHet),
+            );
+            &buf[..]
+        } else {
+            obs.as_slice()
+        };
+        for i in 0..slice.len() {
+            let win = (i + 1)..slice.len().min(i + 12);
+            let far = slice
+                .get(i + 12..)
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(vi, _))| !het_only && is_hc_het(slice[i].0) && is_hc_het(vi))
+                .take(2)
+                .map(|(off, _)| i + 12 + off);
+            for j in win.chain(far) {
+                let ((u, au), (v, av)) = [(slice[j], slice[i]), (slice[i], slice[j])]
+                    [usize::from(slice[i].0 <= slice[j].0)];
                 if variants[u].chrom_id == variants[v].chrom_id
                     && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 100_000
                 {
@@ -123,7 +139,7 @@ fn prune_non_het_edges_and_resolve(
     het_comps
 }
 
-fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: bool) {
+pub(crate) fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: bool) {
     let binom_ok = exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.60;
     let hc = v.depth >= 38 && v.alt_count >= 12 && binom_ok && v.gq >= 99;
     if v.class != VariantClass::GermlineHet
@@ -629,70 +645,4 @@ fn count_exclusion_reads(
         }
     }
     (h1_exc, h2_exc)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_v(
-        pos_0b: u32,
-        (r, a): (u8, u8),
-        (rc, ac): (u32, u32),
-        gq: u8,
-        cls: VariantClass,
-    ) -> DiscoveredRnaVariant {
-        DiscoveredRnaVariant {
-            chrom_id: 0,
-            pos_0b,
-            ref_base: r,
-            alt_base: a,
-            ref_count: rc,
-            alt_count: ac,
-            depth: rc + ac,
-            af: f64::from(ac) / f64::from(rc + ac),
-            gq,
-            strand: SpliceStrand::Forward,
-            class: cls,
-            phase_set_1b: None,
-            alt_on_hap1: false,
-            linkage_r2: 0.0,
-        }
-    }
-
-    #[test]
-    fn whole_genome_singleton_and_twelve_intervening_editing_sites_preserve_phase_block() {
-        for (r, a, rc, ac, gq, wg) in [
-            (b'A', b'G', 21, 17, 99, true),
-            (b'C', b'A', 22, 18, 99, true),
-            (b'A', b'T', 20, 20, 99, false),
-            (b'G', b'T', 10, 8, 45, false),
-        ] {
-            let mut v = mk_v(1_000, (r, a), (rc, ac), gq, VariantClass::GermlineHet);
-            reclassify_unphased_singleton(&mut v, wg);
-            assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
-        }
-        let het = VariantClass::GermlineHet;
-        let mut vars = vec![mk_v(100, (b'C', b'A'), (4, 4), 80, het)];
-        vars.extend((0..12u32).map(|k| mk_v(200 + k * 20, (b'A', b'G'), (6, 2), 30, het)));
-        vars.push(mk_v(600, (b'A', b'G'), (4, 4), 80, het));
-        let obs = (0..8)
-            .map(|r| {
-                (0..14)
-                    .map(|vi| (vi, r < if vi == 0 || vi == 13 { 4 } else { 2 }))
-                    .collect()
-            })
-            .collect();
-        let idx = VariantSplicedIndex::build(&[], &[], &[]);
-        let (ps, _) = solve_phase_sets_and_tag_reads(&idx, 8, &mut vars, &obs);
-        assert_eq!(
-            (
-                ps.len(),
-                vars[0].phase_set_1b,
-                vars[13].phase_set_1b,
-                vars[1].class
-            ),
-            (1, Some(101), Some(101), VariantClass::RnaEditAtoI)
-        );
-    }
 }

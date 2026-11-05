@@ -617,4 +617,66 @@ mod tests {
             (1, 151, 71)
         );
     }
+
+    #[test]
+    fn whole_genome_singleton_and_twelve_intervening_editing_sites_preserve_phase_block() {
+        use crate::aligner::VariantSplicedIndex;
+        use crate::phasing::{DiscoveredRnaVariant, VariantClass};
+        use crate::phasing_mec::{reclassify_unphased_singleton, solve_phase_sets_and_tag_reads};
+        let mk_v = |pos_0b: u32, (r, a): (u8, u8), (rc, ac): (u32, u32), gq: u8, class| {
+            let (depth, af) = (rc + ac, f64::from(ac) / f64::from(rc + ac));
+            DiscoveredRnaVariant {
+                chrom_id: 0,
+                pos_0b,
+                ref_base: r,
+                alt_base: a,
+                ref_count: rc,
+                alt_count: ac,
+                depth,
+                af,
+                gq,
+                strand: SpliceStrand::Forward,
+                class,
+                phase_set_1b: None,
+                alt_on_hap1: false,
+                linkage_r2: 0.0,
+            }
+        };
+        for (r, a, rc, ac, gq, wg) in [
+            (b'A', b'G', 21, 17, 99, true),
+            (b'C', b'A', 22, 18, 99, true),
+            (b'A', b'T', 20, 20, 99, false),
+            (b'G', b'T', 10, 8, 45, false),
+        ] {
+            let mut v = mk_v(1_000, (r, a), (rc, ac), gq, VariantClass::GermlineHet);
+            reclassify_unphased_singleton(&mut v, wg);
+            assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
+        }
+        let het = VariantClass::GermlineHet;
+        let mut vars = vec![mk_v(100, (b'C', b'A'), (4, 4), 80, het)];
+        vars.extend((0..12u32).map(|k| mk_v(200 + k * 20, (b'A', b'G'), (6, 2), 30, het)));
+        vars.push(mk_v(600, (b'A', b'G'), (4, 4), 80, het));
+        let obs = (0..8)
+            .map(|r| {
+                (0..14)
+                    .map(|vi| (vi, r < [2, 4][usize::from(vi == 0 || vi == 13)]))
+                    .collect()
+            })
+            .collect();
+        let (ps, _) = solve_phase_sets_and_tag_reads(
+            &VariantSplicedIndex::build(&[], &[], &[]),
+            8,
+            &mut vars,
+            &obs,
+        );
+        assert_eq!(
+            (
+                ps.len(),
+                vars[0].phase_set_1b,
+                vars[13].phase_set_1b,
+                vars[1].class
+            ),
+            (1, Some(101), Some(101), VariantClass::RnaEditAtoI)
+        );
+    }
 }

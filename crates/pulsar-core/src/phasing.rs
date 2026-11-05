@@ -73,15 +73,10 @@ impl AsjClass {
 /// Thresholds for native VCF-free RNA variant calling, phasing, and `ASJ` discovery.
 #[derive(Debug, Copy, Clone)]
 pub struct PhasingConfig {
-    /// Minimum clean informative read depth (`ref + alt`) to call a site.
     pub min_depth: u32,
-    /// Minimum alternate allele read support.
     pub min_alt_count: u32,
-    /// Minimum alternate allele fraction (`VAF`) for ASE-tolerant het calling.
     pub min_af: f64,
-    /// Maximum alternate allele fraction (`VAF`) for ASE-tolerant het calling.
     pub max_af: f64,
-    /// Minimum base distance from any splice donor/acceptor exon boundary (`>= 5 bp`).
     pub sj_margin: u32,
 }
 
@@ -174,6 +169,7 @@ pub struct NativePhasingReport {
 #[derive(Default, Copy, Clone)]
 struct RawAltCounter {
     counts: [u32; 4],
+    pair_counts: [u32; 4],
     fwd_reads: u32,
     rev_reads: u32,
 }
@@ -224,7 +220,13 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
         v.gq > 0
     });
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
-    let exonic_spans = collect_exonic_spans(alignments);
+    let exonic_spans: Vec<(u8, u32, u32)> = alignments
+        .iter()
+        .flatten()
+        .filter(|a| a.mapq >= 15)
+        .flat_map(|a| a.spans.iter().map(move |s| (a.chrom_id, s.start, s.end)))
+        .filter(|&(_, s, e)| e > s)
+        .collect();
     let count_cls = |c| variants.iter().filter(|v| v.class == c).count();
     let count_asj = |c| asj_rows.iter().filter(|r| r.classification == c).count();
     NativePhasingReport {
@@ -241,20 +243,6 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
         refine_report: SpliceRefineReport::default(),
         exonic_spans,
     }
-}
-
-fn collect_exonic_spans(alignments: &[Option<LongReadAlignment>]) -> Vec<(u8, u32, u32)> {
-    alignments
-        .iter()
-        .flatten()
-        .filter(|a| a.mapq >= 15)
-        .flat_map(|a| {
-            a.spans
-                .iter()
-                .filter(|s| s.end > s.start)
-                .map(move |s| (a.chrom_id, s.start, s.end))
-        })
-        .collect()
 }
 
 pub(crate) fn upsert_singleton_phase_set(
@@ -319,20 +307,32 @@ fn discover_candidate_sites(
             for (k, v) in b {
                 let e = a.entry(k).or_default();
                 e.counts = core::array::from_fn(|i| e.counts[i] + v.counts[i]);
+                e.pair_counts = core::array::from_fn(|i| e.pair_counts[i] + v.pair_counts[i]);
                 (e.fwd_reads, e.rev_reads) = (e.fwd_reads + v.fwd_reads, e.rev_reads + v.rev_reads);
             }
             a
         });
+    let wg = index.is_whole_genome();
+    let has_pair = |cid: u8, pos: u32, d: u32| {
+        !wg && [pos.wrapping_sub(d), pos.saturating_add(d)]
+            .into_iter()
+            .filter_map(|p| map.get(&(cid, p)))
+            .any(|c| (0..4).any(|i| c.counts[i] + c.pair_counts[i] >= cfg.min_alt_count))
+    };
     let mut out = Vec::new();
-    for ((cid, pos), ctr) in map {
+    for (&(cid, pos), ctr) in &map {
         let Some(chr) = index.chroms.get(cid as usize) else {
             continue;
         };
-        let r_b = chr.ref_seq[pos as usize].to_ascii_uppercase();
+        let (r_b, near) = (
+            chr.ref_seq[pos as usize].to_ascii_uppercase(),
+            (3..=4).any(|d| has_pair(cid, pos, d)),
+        );
         let (mut best_b, mut best_cnt) = (b'N', 0u32);
         for (idx, &b) in b"ACGT".iter().enumerate() {
-            if b != r_b && ctr.counts[idx] > best_cnt {
-                (best_cnt, best_b) = (ctr.counts[idx], b);
+            let cnt = ctr.counts[idx] + if near { ctr.pair_counts[idx] } else { 0 };
+            if b != r_b && cnt > best_cnt {
+                (best_cnt, best_b) = (cnt, b);
             }
         }
         if best_cnt >= cfg.min_alt_count && !is_homopolymer_flank(&chr.ref_seq, pos as usize) {
@@ -406,12 +406,8 @@ fn scan_anchored_exon(
             && (seq[q..q + 6].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 7])
                 || seq[q + 1..q + 7].eq_ignore_ascii_case(&chr.ref_seq[g..g + 6]));
         if in_bounds && (mm == 0 || (mm == 1 && !is_1bp_indel)) {
-            record_alt_obs(
-                map,
-                (chrom_id, u32::try_from(g).unwrap_or(u32::MAX)),
-                qb,
-                strand,
-            );
+            let pos = u32::try_from(g).unwrap_or(u32::MAX);
+            record_alt_obs(map, (chrom_id, pos), (qb, mm == 1), strand);
             (q, g) = (q + 1, g + 1);
         } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end)
             .or_else(|| reanchor_ahead(chr, seq, q, g, g_end))
@@ -508,16 +504,18 @@ fn try_indel_resync(
 fn record_alt_obs(
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
     key: (u8, u32),
-    qb: u8,
+    (qb, is_pair): (u8, bool),
     strand: SpliceStrand,
 ) {
-    let Some(idx) = b"ACGT".iter().position(|&b| b == qb) else {
-        return;
-    };
-    let entry = map.entry(key).or_default();
-    entry.counts[idx] += 1;
-    entry.fwd_reads += u32::from(strand == SpliceStrand::Forward);
-    entry.rev_reads += u32::from(strand == SpliceStrand::Reverse);
+    if let Some(idx) = b"ACGT".iter().position(|&b| b == qb) {
+        let e = map.entry(key).or_default();
+        (e.counts[idx], e.pair_counts[idx]) = (
+            e.counts[idx] + u32::from(!is_pair),
+            e.pair_counts[idx] + u32::from(is_pair),
+        );
+        e.fwd_reads += u32::from(strand == SpliceStrand::Forward);
+        e.rev_reads += u32::from(strand == SpliceStrand::Reverse);
+    }
 }
 
 fn is_homopolymer_flank(ref_seq: &[u8], pos: usize) -> bool {
@@ -629,10 +627,11 @@ fn probe_read_at_candidates(
             q_est = q_est.saturating_add(sp_len);
             continue;
         };
-        let lo = sp.start + if sp_idx == 0 { 4 } else { sj_margin };
-        let hi = sp
-            .end
-            .saturating_sub(if sp_idx + 1 == n_spans { 4 } else { sj_margin });
+        let (lo, hi) = (
+            sp.start + if sp_idx == 0 { 4 } else { sj_margin },
+            sp.end
+                .saturating_sub(if sp_idx + 1 == n_spans { 4 } else { sj_margin }),
+        );
         let (mut q_drift, i0) = (
             0isize,
             cand_sites.partition_point(|&(c, p, _, _)| (c, p) < (aln.chrom_id, lo)),
@@ -642,22 +641,22 @@ fn probe_read_at_candidates(
                 break;
             }
             let i = i0 + s;
-            let prev_near = i > 0 && cand_sites[i - 1].0 == cid && pos - cand_sites[i - 1].1 <= 4;
-            let next_near = cand_sites
-                .get(i + 1)
-                .is_some_and(|&(c, p, _, _)| c == cid && p - pos <= 4);
+            let near = (i > 0 && cand_sites[i - 1].0 == cid && pos - cand_sites[i - 1].1 <= 4)
+                || cand_sites
+                    .get(i + 1)
+                    .is_some_and(|&(c, p, _, _)| c == cid && p - pos <= 4);
             let qc = (q_start + (pos - sp.start) as usize).saturating_add_signed(q_drift);
-            let max_mm = usize::from(prev_near || next_near);
-            if let Some((a, dq)) =
-                probe_9mer_allele(&chr.ref_seq, seq, (pos as usize, qc), (alt_b, max_mm))
-            {
+            if let Some((a, dq)) = probe_9mer_allele(
+                &chr.ref_seq,
+                seq,
+                (pos as usize, qc),
+                (alt_b, usize::from(near)),
+            ) {
                 q_drift += dq;
                 emit(i, a);
             }
         }
-        q_est = q_start
-            .saturating_add(sp_len)
-            .saturating_add_signed(q_drift);
+        q_est = q_start.saturating_add(sp_len);
     }
 }
 
@@ -691,7 +690,7 @@ pub(crate) fn probe_9mer_allele(
                     + 2 * usize::from(n)
             })
             .sum();
-        let dq = q.cast_signed() - q_center.cast_signed();
+        let dq = [0, q.cast_signed() - q_center.cast_signed()][usize::from(mm == 0)];
         if mm <= max_mm && best.is_none_or(|(k, _)| (mm, q.abs_diff(q_center)) < k) {
             best = Some(((mm, q.abs_diff(q_center)), (b == alt_b, dq)));
         }
