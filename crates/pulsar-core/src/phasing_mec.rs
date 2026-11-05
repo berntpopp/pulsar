@@ -51,7 +51,6 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     num_reads: usize,
     variants: &mut [DiscoveredRnaVariant],
     read_obs: &ReadVarObs,
-    alignments: &mut [Option<LongReadAlignment>],
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
     let edges = collect_pair_edges(read_obs, variants, false);
     let whole_genome = index.is_whole_genome();
@@ -64,7 +63,7 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     }
     classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
     let het_comps = prune_non_het_edges_and_resolve(whole_genome, read_obs, variants);
-    let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
+    let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs);
     let ps_counts = accumulate_ps_read_counts(variants, read_obs, &read_tags);
     let phase_sets = het_comps
         .iter()
@@ -429,12 +428,10 @@ fn assign_reads_to_phase_sets(
     num_reads: usize,
     variants: &[DiscoveredRnaVariant],
     read_obs: &ReadVarObs,
-    alignments: &mut [Option<LongReadAlignment>],
 ) -> Vec<Option<(u32, HaplotypeTag)>> {
     let mut tags = vec![None; num_reads];
     let mut ps_votes: Vec<((bool, u32), i32, i32)> = Vec::new();
-    for r_idx in 0..num_reads {
-        let obs = &read_obs[r_idx];
+    for (r_idx, obs) in read_obs.iter().enumerate().take(num_reads) {
         if obs.is_empty() {
             continue;
         }
@@ -462,11 +459,6 @@ fn assign_reads_to_phase_sets(
         if let Some(((_, ps), h1_votes, h2_votes)) = best {
             let htag = [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(h1_votes > h2_votes)];
             tags[r_idx] = Some((ps, htag));
-            if let Some(aln) = &mut alignments[r_idx]
-                && aln.haplotype == HaplotypeTag::Unknown
-            {
-                aln.haplotype = htag;
-            }
         }
     }
     tags
@@ -478,16 +470,18 @@ pub(crate) fn prune_unlinked_read_tags(
     alignments: &mut [Option<LongReadAlignment>],
 ) {
     for (tag, aln_opt) in read_tags.iter_mut().zip(alignments.iter_mut()) {
-        if let Some((ps, _)) = *tag
-            && !aln_opt.as_ref().is_some_and(|a| {
+        if let Some((ps, htag)) = *tag {
+            let valid = aln_opt.as_ref().is_some_and(|a| {
                 phase_sets
                     .binary_search_by_key(&(a.chrom_id, ps), |s| (s.chrom_id, s.phase_set_1b))
                     .is_ok()
-            })
-        {
-            *tag = None;
-            if let Some(a) = aln_opt {
-                a.haplotype = HaplotypeTag::Unknown;
+            });
+            if !valid {
+                *tag = None;
+            } else if let Some(a) = aln_opt
+                && a.haplotype == HaplotypeTag::Unknown
+            {
+                a.haplotype = htag;
             }
         }
     }

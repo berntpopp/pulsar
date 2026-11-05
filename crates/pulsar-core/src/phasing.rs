@@ -199,7 +199,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     let (mut phase_sets, mut read_ps_tags) = if variants.is_empty() {
         (Vec::new(), vec![None; reads.len()])
     } else {
-        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs, alignments)
+        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs)
     };
     let mut indels =
         discover_and_phase_rna_indels(index, &oriented_cache, alignments, &read_ps_tags, cfg);

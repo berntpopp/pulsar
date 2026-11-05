@@ -65,8 +65,6 @@ pub fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
     (2.0 * p_tail).clamp(0.0, 1.0)
 }
 
-pub use exact_binomial_two_sided_p as binomial_two_sided_pvalue;
-
 /// Compute the log probability mass `ln P(X = k | n, alpha, beta)` under a Beta-Binomial model.
 #[inline]
 #[must_use]
@@ -155,8 +153,6 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     }
     p_sum.clamp(0.0, 1.0)
 }
-
-pub use exact_beta_binomial_two_sided_p as beta_binomial_two_sided_pvalue;
 
 /// Compute Benjamini-Hochberg step-up FDR-adjusted q-values for a slice of raw p-values.
 #[must_use]
