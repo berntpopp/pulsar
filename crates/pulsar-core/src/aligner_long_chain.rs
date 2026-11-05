@@ -415,10 +415,15 @@ fn resolve_exon_chain_junctions(
             push_span(&mut spans, cur_g_start, d);
             raw_juncs.push((d, a, st));
             cur_g_start = a;
-        } else if g1 > cur_g_start && g2 > g1 {
+        } else if g1.saturating_sub(left.g_start) >= 20 && g1 > cur_g_start && g2 > g1 {
             push_span(&mut spans, cur_g_start, g1);
             raw_juncs.push((g1, g2, st));
             cur_g_start = g2;
+        } else if d < a {
+            if let Some(j) = raw_juncs.last_mut() {
+                j.1 = a;
+            }
+            cur_g_start = a;
         }
     }
     if let Some(last) = clusters.last()
@@ -473,22 +478,17 @@ fn snap_or_refine_single_intron(
             best_gtf = Some((err, d, a, st));
         }
     }
-    if let Some((_, d, a, st)) = best_gtf {
-        return (d, a, st);
-    }
-    if let Some(paired) = try_pair_known_splice_sites(chr, left, right) {
-        return paired;
-    }
-    refine_denovo_intron_split(chr, seq, left, right)
+    best_gtf
+        .map(|(_, d, a, st)| (d, a, st))
+        .or_else(|| try_pair_known_splice_sites(chr, left, right))
+        .unwrap_or_else(|| refine_denovo_intron_split(chr, seq, left, right))
 }
 
 fn try_pair_known_splice_sites(
     chr: &IndexedChrom,
-    left: (u32, u32),
-    right: (u32, u32),
+    (r1, g1): (u32, u32),
+    (r2, g2): (u32, u32),
 ) -> Option<(u32, u32, SpliceStrand)> {
-    let (r1, g1) = left;
-    let (r2, g2) = right;
     let dr_gap = r2.saturating_sub(r1);
     let d_idx = chr
         .annotated_donors
@@ -499,14 +499,14 @@ fn try_pair_known_splice_sites(
     let tol = i64::from(12 + (dr_gap >> 3));
     let mut best: Option<(i64, u32, u32, SpliceStrand)> = None;
 
-    for &(d, _, st_d) in &chr.annotated_donors[d_idx..] {
-        if d > g1 + dr_gap + 16 {
-            break;
-        }
-        for &(a, _, st_a) in &chr.annotated_acceptors[a_idx..] {
-            if a > g2 + 16 {
-                break;
-            }
+    for &(d, _, st_d) in chr.annotated_donors[d_idx..]
+        .iter()
+        .take_while(|&&(d, _, _)| d <= g1 + dr_gap + 16)
+    {
+        for &(a, _, st_a) in chr.annotated_acceptors[a_idx..]
+            .iter()
+            .take_while(|&&(a, _, _)| a <= g2 + 16)
+        {
             if a >= d + MIN_INTRON_BP && (st_d == st_a || st_d == SpliceStrand::Unknown) {
                 let exp_dr = (i64::from(d) - i64::from(g1)) + (i64::from(g2) - i64::from(a));
                 let err = (exp_dr - i64::from(dr_gap)).abs();
@@ -522,11 +522,9 @@ fn try_pair_known_splice_sites(
 fn try_bridge_internal_gtf_exon(
     chr: &IndexedChrom,
     seq: &[u8],
-    left: (u32, u32),
-    right: (u32, u32),
+    (r1, g1): (u32, u32),
+    (r2, g2): (u32, u32),
 ) -> Option<(u32, u32, u32, u32, SpliceStrand)> {
-    let (r1, g1) = left;
-    let (r2, g2) = right;
     let dr_gap = r2.saturating_sub(r1);
     if !(20..=450).contains(&dr_gap) {
         return None;
@@ -539,20 +537,18 @@ fn try_bridge_internal_gtf_exon(
         .partition_point(|&(a, _, _)| a < g2.saturating_sub(dr_gap + 20));
     let tol = i64::from(16 + (dr_gap >> 2));
     let mut best: Option<(i64, u32, u32, u32, u32, SpliceStrand)> = None;
-
-    for &(d1, a1, st1) in &chr.annotated_donors[d_idx..] {
-        if d1 > g1 + dr_gap + 20 {
-            break;
-        }
-        for &(a2, d2, _) in &chr.annotated_acceptors[a_idx..] {
-            if a2 > g2 + 20 {
-                break;
-            }
-            if d2 > a1 && d2 - a1 >= 15 && d2 - a1 <= dr_gap + 24 {
+    for &(d1, a1, st1) in chr.annotated_donors[d_idx..]
+        .iter()
+        .take_while(|&&(d1, _, _)| d1 <= g1 + dr_gap + 20)
+    {
+        for &(a2, d2, _) in chr.annotated_acceptors[a_idx..]
+            .iter()
+            .take_while(|&&(a2, _, _)| a2 <= g2 + 20)
+        {
+            if d2 > a1 && (15..=dr_gap + 24).contains(&(d2 - a1)) {
                 let single_dr = (i64::from(d1) - i64::from(g1)) + (i64::from(g2) - i64::from(a2));
                 let single_err = (single_dr - i64::from(dr_gap)).abs();
-                let exp_dr = single_dr + i64::from(d2 - a1);
-                let bridge_err = (exp_dr - i64::from(dr_gap)).abs();
+                let bridge_err = (single_dr + i64::from(d2 - a1) - i64::from(dr_gap)).abs();
                 if bridge_err <= tol
                     && bridge_err < single_err
                     && internal_exon_matches_read(chr, seq, (r1, g1, d1), (a1, d2))
@@ -616,11 +612,11 @@ pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32,
     if !is_can {
         return (0, SpliceStrand::Unknown);
     }
-    let is_minor = (ref_seq[d + 1] | 0x20) == b'c'
-        || (ref_seq[a - 2] | 0x20) == b'g'
-        || (ref_seq[d] | 0x20) == b'a'
-        || (ref_seq[a - 1] | 0x20) == b't';
-    (if is_minor { 5 } else { 10 }, strand)
+    let is_minor = matches!(ref_seq[d + 1] | 0x20, b'c')
+        || matches!(ref_seq[a - 2] | 0x20, b'g')
+        || matches!(ref_seq[d] | 0x20, b'a')
+        || matches!(ref_seq[a - 1] | 0x20, b't');
+    ([10, 5][usize::from(is_minor)], strand)
 }
 
 pub(crate) fn find_exon_a_end_q_offset(
@@ -636,17 +632,17 @@ pub(crate) fn find_exon_a_end_q_offset(
                 .min_by_key(|&q| q.abs_diff(qe))
         })?
     };
-    if let Some(q) = match_at(span_a.end as usize, q_est) {
-        return Some((q, span_a.end));
-    }
-    (1..=28u32).find_map(|sh| {
-        let d = span_a.end.saturating_sub(sh);
-        let du = d as usize;
-        let ok = d > span_a.start + 8
-            && du + 2 <= ref_seq.len()
-            && is_donor_dinuc(ref_seq[du], ref_seq[du + 1]);
-        ok.then(|| match_at(du, q_est.saturating_sub(sh as usize)).map(|q| (q, d)))?
-    })
+    match_at(span_a.end as usize, q_est)
+        .map(|q| (q, span_a.end))
+        .or_else(|| {
+            (1..=28u32).find_map(|sh| {
+                let (d, du) = (span_a.end.saturating_sub(sh), (span_a.end - sh) as usize);
+                (d > span_a.start + 8
+                    && du + 2 <= ref_seq.len()
+                    && is_donor_dinuc(ref_seq[du], ref_seq[du + 1]))
+                .then(|| match_at(du, q_est.saturating_sub(sh as usize)).map(|q| (q, d)))?
+            })
+        })
 }
 
 #[cfg(test)]
@@ -694,7 +690,9 @@ mod tests {
             g_pos: 1000,
             is_vwin: false,
         };
-        let g = group_into_exon_clusters(&[la(100), la(500)], 1000, 5000);
-        assert_eq!(g.len(), 1);
+        assert_eq!(
+            group_into_exon_clusters(&[la(100), la(500)], 1000, 5000).len(),
+            1
+        );
     }
 }
