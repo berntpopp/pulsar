@@ -495,7 +495,7 @@ fn inferred_aligned_len(r_start: u8, spans: &[AlignedSpan]) -> usize {
     usize::from(r_start)
         + spans
             .iter()
-            .map(|s| (s.end - s.start) as usize)
+            .map(|s| s.end.saturating_sub(s.start) as usize)
             .sum::<usize>()
 }
 

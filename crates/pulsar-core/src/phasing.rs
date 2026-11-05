@@ -212,7 +212,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
             if d.pos_0b.abs_diff(variants[i].pos_0b) < 300 && variants[i].gq > 0 {
                 let v = &mut variants[i];
                 v.alt_on_hap1 = true;
-                let site = (v.chrom_id, v.pos_0b, v.alt_count, v.ref_count);
+                let site = (v.chrom_id, v.alt_count, v.ref_count);
                 upsert_singleton_phase_set(&mut phase_sets, site, ps, d.pos_0b + 1);
             } else {
                 (d.phase_set_1b, d.alt_on_hap1) = (None, false);
@@ -253,7 +253,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
 
 fn upsert_singleton_phase_set(
     ps_list: &mut Vec<PhaseSetSummary>,
-    (cid, _pos_0b, alt_c, ref_c): (u8, u32, u32, u32),
+    (cid, alt_c, ref_c): (u8, u32, u32),
     ps: u32,
     indel_1b: u32,
 ) {
@@ -683,12 +683,12 @@ mod tests {
         s[8] = b'A';
         assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 1)), Some(false));
         let mut ps = Vec::new();
-        upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 81);
+        upsert_singleton_phase_set(&mut ps, (0, 7, 5), 101, 81);
         assert_eq!(
             (ps.len(), ps[0].end_pos_1b, ps[0].genomic_span_bp),
             (1, 101, 21)
         );
-        upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 151);
+        upsert_singleton_phase_set(&mut ps, (0, 7, 5), 101, 151);
         assert_eq!(
             (ps.len(), ps[0].end_pos_1b, ps[0].genomic_span_bp),
             (1, 151, 71)

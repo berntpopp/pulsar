@@ -244,7 +244,10 @@ pub fn run_h9_large_cohort_validation(
     let h9_dir = repo_root.join("data/raw/h9_large");
     let (fa_path, gtf_path) = resolve_h9_ref_paths(repo_root, &h9_dir, scale)?;
     let (contigs, cname_map) = load_bench_contigs(&fa_path, true)?;
-    let contig_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+    let contig_meta: Vec<(String, usize)> = contigs
+        .iter()
+        .map(|c| (c.name.clone(), c.seq.len()))
+        .collect();
     let genome_bp: usize = contigs.iter().map(|c| c.seq.len()).sum();
     let txs = load_mapped_gtf(&gtf_path, &cname_map)?;
     let n_tx = txs.len();
@@ -267,7 +270,7 @@ pub fn run_h9_large_cohort_validation(
             repo_root,
             (&h9_dir, &fa_path),
             &index,
-            (&contig_names, &cname_map),
+            (&contig_meta, &cname_map),
             max_long,
         )?
     };
@@ -330,7 +333,7 @@ fn run_h9a_hg002_giab(
     repo_root: &Path,
     (h9_dir, fa_path): (&Path, &Path),
     index: &VariantSplicedIndex,
-    (contig_names, cname_map): (&[String], &FxHashMap<String, u8>),
+    (contig_meta, cname_map): (&[(String, usize)], &FxHashMap<String, u8>),
     max_long: Option<usize>,
 ) -> Result<GiabHg002TruthMetrics, EvalError> {
     let (reps, seqs) = load_hg002_ont_reads(h9_dir, max_long)?;
@@ -360,7 +363,7 @@ fn run_h9a_hg002_giab(
     let callable = build_callable_rna_bed(&giab_hc, &rna_spans);
     let raw_dir = repo_root.join("results/raw");
     let (query_vcf, callable_bed) =
-        write_hg002_artifacts(&raw_dir, contig_names, &ph, &callable.dp4_intervals)?;
+        write_hg002_artifacts(&raw_dir, contig_meta, &ph, &callable.dp4_intervals)?;
     let p_vcf = h9_dir.join("HG002_GRCh38_v4.2.1_phased.vcf.gz");
     let truth_vcf = if p_vcf.exists() {
         p_vcf

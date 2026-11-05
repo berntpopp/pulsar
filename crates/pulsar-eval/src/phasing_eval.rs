@@ -313,23 +313,23 @@ fn eval_h8_cohort(
 }
 
 pub fn write_optional_phasing_outputs(
-    contig_names: &[String],
+    contigs: &[(String, usize)],
+    sample_name: &str,
     ph_rep: &NativePhasingReport,
     out_phased_vcf: Option<&Path>,
     out_asj: Option<&Path>,
 ) -> Result<(), EvalError> {
     if let Some(vp) = out_phased_vcf {
-        let contigs: Vec<(String, usize)> =
-            contig_names.iter().map(|n| (n.clone(), 0usize)).collect();
         let body =
-            format_phased_vcf_with_indels(&ph_rep.variants, &ph_rep.indels, &contigs, "SAMPLE_1");
+            format_phased_vcf_with_indels(&ph_rep.variants, &ph_rep.indels, contigs, sample_name);
         std::fs::write(vp, body).map_err(|source| pulsar_io::error::IoError::File {
             path: vp.to_path_buf(),
             source,
         })?;
     }
     if let Some(ap) = out_asj {
-        let body = format_asj_tsv(contig_names, &ph_rep.asj_rows);
+        let names: Vec<String> = contigs.iter().map(|(n, _)| n.clone()).collect();
+        let body = format_asj_tsv(&names, &ph_rep.asj_rows);
         std::fs::write(ap, body).map_err(|source| pulsar_io::error::IoError::File {
             path: ap.to_path_buf(),
             source,

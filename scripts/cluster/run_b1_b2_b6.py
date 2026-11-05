@@ -43,6 +43,7 @@ def repo_git_dirty() -> bool:
 GIT_SHA = repo_git_sha()
 GIT_DIRTY = repo_git_dirty()
 PULSAR_VER = repo_version()
+STARTED_UNIX = int(time.time())
 
 
 def sha256_file(p: Path) -> str:
@@ -72,7 +73,7 @@ def write_with_prov(name: str, payload: dict) -> None:
         "schema": "https://pulsar.bio/schemas/provenance/v1.json",
         "run_id": f"{name}-{int(time.time())}",
         "hypothesis_id": name,
-        "started_at_unix_s": int(time.time()) - 5,
+        "started_at_unix_s": STARTED_UNIX,
         "ended_at_unix_s": int(time.time()),
         "pulsar": {
             "version": PULSAR_VER,
@@ -385,7 +386,7 @@ def compare_outliers(pred_tsv: Path, truth_tsv: Path) -> dict:
         "observed_splice_junctions": len(pred),
         "truth_outlier_junctions": len(truth),
         "truth_outlier_junctions_detected": detected,
-        "truth_outlier_recall": round(rec, 4),
+        "truth_junctions_covered_recall": round(rec, 4),
     }
 
 

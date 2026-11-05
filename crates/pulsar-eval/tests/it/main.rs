@@ -198,12 +198,13 @@ fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
     let tmp_dir =
         std::env::temp_dir().join(format!("pulsar_hg002_bed_test_{}", std::process::id()));
     let contig_names = vec!["chr22".to_owned()];
+    let contigs = vec![("chr22".to_owned(), 50_818_468usize)];
     let callable_dp4 = vec![(0u8, 1_000u32, 2_000u32), (0u8, 5_000u32, 6_500u32)];
     let expected_bed = format_callable_bed(&callable_dp4, &contig_names);
 
     let ph_empty = NativePhasingReport::default();
     let Ok((_, bed_path_empty)) =
-        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_empty, &callable_dp4)
+        write_hg002_artifacts(&tmp_dir, &contigs, &ph_empty, &callable_dp4)
     else {
         return;
     };
@@ -228,7 +229,7 @@ fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
         linkage_r2: 1.0,
     });
     let Ok((_, bed_path_var)) =
-        write_hg002_artifacts(&tmp_dir, &contig_names, &ph_with_var, &callable_dp4)
+        write_hg002_artifacts(&tmp_dir, &contigs, &ph_with_var, &callable_dp4)
     else {
         return;
     };

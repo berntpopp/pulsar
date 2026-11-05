@@ -9,8 +9,8 @@ use std::time::Instant;
 use pulsar_core::aligner::{
     IndexContig, IndexSnp, IndexTranscript, PulsarHashIndex, VariantSplicedIndex,
 };
-pub(crate) use pulsar_core::phasing_indel::ln_gamma;
 use pulsar_core::quant::QuantTranscript;
+pub(crate) use pulsar_core::stats::ln_gamma;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::{FastaContig, read_fasta};
 pub use pulsar_io::fastq::{FastqPair, for_each_paired_fastq_chunk_with_ids};

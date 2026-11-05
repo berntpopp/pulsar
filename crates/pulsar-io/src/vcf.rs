@@ -140,11 +140,17 @@ enum PhasedVcfRow<'a> {
     Indel(&'a DiscoveredRnaIndel),
 }
 
-impl PhasedVcfRow<'_> {
-    const fn sort_key(self) -> (u8, u32, u8) {
+impl<'a> PhasedVcfRow<'a> {
+    fn sort_key(self) -> (u8, u32, u8, &'a [u8], &'a [u8]) {
         match self {
-            Self::Snv(v) => (v.chrom_id, v.pos_0b, 0),
-            Self::Indel(v) => (v.chrom_id, v.pos_0b, 1),
+            Self::Snv(v) => (
+                v.chrom_id,
+                v.pos_0b,
+                0,
+                core::slice::from_ref(&v.ref_base),
+                core::slice::from_ref(&v.alt_base),
+            ),
+            Self::Indel(v) => (v.chrom_id, v.pos_0b, 1, &v.ref_allele, &v.alt_allele),
         }
     }
 }
@@ -255,17 +261,6 @@ pub fn format_phased_vcf_with_indels(
         }
     }
     s
-}
-
-/// Format natively discovered & phased RNA-seq variants as a standard VCF v4.3 document.
-#[must_use]
-pub fn format_phased_vcf(
-    contig_names: &[String],
-    sample_name: &str,
-    variants: &[DiscoveredRnaVariant],
-) -> String {
-    let contigs: Vec<(String, usize)> = contig_names.iter().map(|n| (n.clone(), 0)).collect();
-    format_phased_vcf_with_indels(variants, &[], &contigs, sample_name)
 }
 
 /// Format Allele-Specific Splicing Junctions (`ASJ`) as a deterministic 16-column TSV.

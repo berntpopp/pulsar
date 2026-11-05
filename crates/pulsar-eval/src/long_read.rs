@@ -536,7 +536,10 @@ pub fn run_custom_long_benchmark_with_outputs(
 ) -> Result<CustomLongBenchReport, EvalError> {
     let (out_phased_vcf, out_asj) = outputs;
     let (contigs, cname_map) = load_bench_contigs(fasta, primary_only)?;
-    let contig_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
+    let contig_meta: Vec<(String, usize)> = contigs
+        .iter()
+        .map(|c| (c.name.clone(), c.seq.len()))
+        .collect();
     let txs = if let Some(gp) = gtf {
         load_mapped_gtf(gp, &cname_map)?
     } else {
@@ -565,7 +568,7 @@ pub fn run_custom_long_benchmark_with_outputs(
         )
     };
     let align_ms = t_aln.elapsed().as_secs_f64() * 1_000.0;
-    write_optional_phasing_outputs(&contig_names, &ph_rep, out_phased_vcf, out_asj)?;
+    write_optional_phasing_outputs(&contig_meta, "SAMPLE", &ph_rep, out_phased_vcf, out_asj)?;
     let sec = (align_ms / 1_000.0).max(1e-9);
 
     Ok(CustomLongBenchReport {
