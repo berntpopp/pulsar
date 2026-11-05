@@ -438,16 +438,16 @@ fn spliced_long_cigar_and_nm_are_exact_across_long_exons_and_polya() {
         ..LongReadAlignment::default()
     };
     populate_long_alignment_cigar(&ref_seq, &read, &mut aln);
-    assert_eq!((aln.start, aln.end, aln.nm), (40, 740, 3));
-    assert_eq!(cigar_to_string(&aln.cigar), "20M1D239M200N1M1I239M18S");
+    assert_eq!((aln.start, aln.end, aln.nm), (40, 741, 3));
+    assert_eq!(cigar_to_string(&aln.cigar), "20M1D239M200N1M1I240M17S");
     assert_eq!(
         (aln.spans[0].matched_bases, aln.spans[1].matched_bases),
-        (258, 240),
+        (258, 241),
         "mismatches and deletions subtract from matched_bases while insertions do not (#52)"
     );
     assert_eq!(
         (aln.junctions[0].left_anchor, aln.junctions[0].right_anchor),
-        (258, 240),
+        (258, 241),
         "junction anchors must sync with span matched_bases (#52)"
     );
 }
@@ -637,6 +637,14 @@ fn long_haplotype_classification_and_fast_nm_without_cigar() {
     assert!(batch.loci[0].expect("mapped locus").edit_distance >= 2);
     let (spliced_idx, spliced_read) = build_cigar_test_fixture();
     let b_spl = align_long_batch(&spliced_idx, std::slice::from_ref(&spliced_read), &cfg);
+    assert!(
+        b_spl.loci[0]
+            .expect("spliced locus")
+            .edit_distance
+            .abs_diff(10)
+            <= 2,
+        "populate_long_nm_fast must not double-count mid-block indels (#245)"
+    );
     let (b_ph, _) = pulsar_core::aligner::align_long_batch_with_phasing(
         &spliced_idx,
         &[spliced_read],
@@ -644,4 +652,34 @@ fn long_haplotype_classification_and_fast_nm_without_cigar() {
         &pulsar_core::phasing::PhasingConfig::default(),
     );
     assert_eq!(b_spl.jaccard_rows, b_ph.jaccard_rows);
+}
+
+#[test]
+fn five_prime_chimera_with_3p_polya_and_templated_polyt_restore() {
+    let (r1, mut r2) = (rand_ref(0x6401, 6_000), rand_ref(0x6402, 6_000));
+    (r2[1_000], r2[1_400]) = (b'G', b'C');
+    let c1 = IndexContig {
+        name: "chr1".into(),
+        seq: r1.clone(),
+    };
+    let c2 = IndexContig {
+        name: "chr2".into(),
+        seq: r2.clone(),
+    };
+    let index = VariantSplicedIndex::build(&[c1, c2], &[], &[]);
+    let chim_read = [&r1[2_000..2_150], &r2[1_000..1_400], &[b'A'; 40]].concat();
+    let mut pri = make_aln(vec![sp(1_000, 1_400)], vec![]);
+    (pri.chrom_id, pri.q_start, pri.q_end) = (1, 150, 550);
+    let (fusions, _) =
+        detect_fusions_and_circrna(&index, &[chim_read], &[Some(pri)], &AlignConfig::default());
+    assert_eq!(fusions.len(), 1);
+    assert_eq!((fusions[0].chrom_a, fusions[0].chrom_b), (0, 1));
+
+    let mut ref_t = r1;
+    ref_t[996..1_001].copy_from_slice(b"GTTTC");
+    let polyt_read = [&[b'T'; 15][..], &ref_t[1_000..1_300]].concat();
+    let mut aln = make_aln(vec![sp(1_000, 1_300)], vec![]);
+    (aln.q_start, aln.q_end) = (15, 315);
+    populate_long_alignment_cigar(&ref_t, &polyt_read, &mut aln);
+    assert_eq!((aln.start, aln.spans[0].start, aln.q_start), (997, 997, 12));
 }

@@ -593,22 +593,7 @@ fn bridge_left_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mu
         mate.spans[0] = sp0;
         mate.junctions[0].left_anchor = mb;
         mate.r_start = 0;
-        (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
-        mate.tier = RealignTier::Tier1AMicroWfa;
-        let (o_ed, n_ed) = (
-            u8::try_from(old_ed).unwrap_or(0),
-            u8::try_from(ed_sum).unwrap_or(0),
-        );
-        mate.core_edits = mate
-            .core_edits
-            .saturating_sub(o_ed)
-            .saturating_add(n_ed)
-            .saturating_add(delta.unsigned_abs());
-        let (o_al, n_al) = (
-            u8::try_from(old_alt).unwrap_or(0),
-            u8::try_from(new_alt).unwrap_or(0),
-        );
-        mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
+        commit_bridged_indel(mate, (b_u8, delta), (old_ed, ed_sum), (old_alt, new_alt));
     }
 }
 
@@ -652,25 +637,30 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
         mate.spans[last] = sp_l;
         mate.junctions[usize::from(mate.junc_cnt - 1)].right_anchor = mb;
         mate.r_end = read.len;
-        if mate.indel_delta == 0 {
-            (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
-        } else {
-            mate.set_extra_indel(u16::from(b_u8), delta);
-        }
-        mate.tier = RealignTier::Tier1AMicroWfa;
-        let (o_ed, n_ed) = (
-            u8::try_from(old_ed).unwrap_or(0),
-            u8::try_from(ed_sum).unwrap_or(0),
-        );
-        mate.core_edits = mate
-            .core_edits
-            .saturating_sub(o_ed)
-            .saturating_add(n_ed)
-            .saturating_add(delta.unsigned_abs());
-        let (o_al, n_al) = (
-            u8::try_from(old_alt).unwrap_or(0),
-            u8::try_from(new_alt).unwrap_or(0),
-        );
-        mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
+        commit_bridged_indel(mate, (b_u8, delta), (old_ed, ed_sum), (old_alt, new_alt));
     }
+}
+
+fn commit_bridged_indel(
+    mate: &mut MateAlignment,
+    (b_u8, delta): (u8, i8),
+    (old_ed, ed_sum): (usize, usize),
+    (old_alt, new_alt): (usize, usize),
+) {
+    mate.push_indel(b_u8, delta);
+    mate.tier = RealignTier::Tier1AMicroWfa;
+    let (o_ed, n_ed) = (
+        u8::try_from(old_ed).unwrap_or(0),
+        u8::try_from(ed_sum).unwrap_or(0),
+    );
+    mate.core_edits = mate
+        .core_edits
+        .saturating_sub(o_ed)
+        .saturating_add(n_ed)
+        .saturating_add(delta.unsigned_abs());
+    let (o_al, n_al) = (
+        u8::try_from(old_alt).unwrap_or(0),
+        u8::try_from(new_alt).unwrap_or(0),
+    );
+    mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
 }
