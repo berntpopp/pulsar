@@ -92,33 +92,14 @@ pub(crate) fn tier0_scalar_one(
     if m == 0 || delta + m > tpl.valid_len() {
         return;
     }
+    let (ew, aw) = compute_template_diff_words(tpl, &q.read, i32::from(q.stagger_offset));
     let mut errs = 0u32;
     let mut alts = 0u32;
     let mut edge_err = false;
     for w in 0..3 {
-        let valid_bits = m.saturating_sub(w * 64).min(64);
-        if valid_bits == 0 {
-            break;
-        }
-        let mask = if valid_bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid_bits) - 1
-        };
-        let off = delta + w * 64;
-        let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, off);
-        let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, off);
-        let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, off);
-        let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, off);
-        let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, off);
-        let valid_hq = (!q.read.n_mask[w]) & tv & mask;
-        let diff_ref = (q.read.seq_lo[w] ^ rl) | (q.read.seq_hi[w] ^ rh);
-        let diff_alt = (q.read.seq_lo[w] ^ al) | (q.read.seq_hi[w] ^ ah);
-        let true_err = ((diff_ref & diff_alt) | !valid_hq) & mask;
-        let alt_hit = diff_ref & !diff_alt & valid_hq;
-        edge_err |= has_word_edge_err(w, true_err, m);
-        errs += true_err.count_ones();
-        alts += alt_hit.count_ones();
+        edge_err |= has_word_edge_err(w, ew[w], m);
+        errs += ew[w].count_ones();
+        alts += aw[w].count_ones();
     }
     let non_hp = has_non_homopolymer_5p(&q.read);
     #[expect(
@@ -129,7 +110,7 @@ pub(crate) fn tier0_scalar_one(
         || (errs <= u32::from(max_subs)
             && !edge_err
             && non_hp
-            && try_tier1a_microwfa_k3(tpl, q, (errs as u8) - 1).is_none())
+            && (errs == 1 || try_tier1a_microwfa_k3(tpl, q, (errs as u8) - 1).is_none()))
     {
         dst.edit_distance = errs as u8;
         dst.vcf_alt_matches = alts as u8;
@@ -316,7 +297,8 @@ fn commit_tier0_lanes(
             || (sum.errs[l] <= u64::from(sum.max_subs)
                 && !edge_err
                 && non_hp
-                && try_tier1a_microwfa_k3(tpl, &batch[l], (sum.errs[l] as u8) - 1).is_none())
+                && (sum.errs[l] == 1
+                    || try_tier1a_microwfa_k3(tpl, &batch[l], (sum.errs[l] as u8) - 1).is_none()))
         {
             out[l].edit_distance = sum.errs[l] as u8;
             out[l].vcf_alt_matches = sum.alts[l] as u8;
@@ -539,11 +521,11 @@ pub(crate) fn finalize_rescued_mate(
 ) -> Option<MateAlignment> {
     let m = usize::from(read.len);
     if mate.junc_cnt > 0 && mate.span_cnt >= 2 {
-        if mate.r_start >= 4 && !is_adapter_5p_at(read, 0) {
+        if mate.r_start >= 8 && !is_adapter_5p_at(read, 0) {
             bridge_left_splice_indel(chr, read, &mut mate);
         }
         let r_e = usize::from(mate.r_end);
-        if m.saturating_sub(r_e) >= 4 && !is_adapter_3p_at(read, r_e) {
+        if m.saturating_sub(r_e) >= 8 && !is_adapter_3p_at(read, r_e) {
             bridge_right_splice_indel(chr, read, &mut mate);
         }
     }
@@ -580,6 +562,7 @@ fn bridge_left_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mu
     let (ew_0, aw_0) = compute_genomic_diff_words(chr, read, d_0);
     let old_ed = count_range_ones(&ew_0, r_s, r_j0);
     let old_alt = count_range_ones(&aw_0, r_s, r_j0);
+    let mut best: Option<(usize, i8, i8, u32, u16, u8, usize)> = None;
 
     for mag in 1..=10i8 {
         for delta in [-mag, mag] {
@@ -591,36 +574,41 @@ fn bridge_left_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mu
             let (ew_l, aw_l) = compute_genomic_diff_words(chr, read, d_l);
             if let Some((b, ed_sum)) = best_range_indel_split(&ew_l, &ew_0, (0, r_j0), ins)
                 && ed_sum <= 1
-                && ed_sum <= old_ed + 1
+                && best.is_none_or(|cur| (ed_sum, mag) < (cur.0, cur.1))
                 && let (Ok(s_u32), Ok(b_u8)) = (u32::try_from(d_l), u8::try_from(b))
                 && sp0.end > s_u32
                 && let Ok(mb) = u16::try_from(sp0.end - s_u32)
             {
-                (sp0.start, sp0.matched_bases) = (s_u32, mb);
-                mate.spans[0] = sp0;
-                mate.junctions[0].left_anchor = mb;
-                mate.r_start = 0;
-                (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
-                mate.tier = RealignTier::Tier1AMicroWfa;
                 let new_alt =
                     count_range_ones(&aw_l, 0, b) + count_range_ones(&aw_0, b + ins, r_j0);
-                let (o_ed, n_ed) = (
-                    u8::try_from(old_ed).unwrap_or(0),
-                    u8::try_from(ed_sum).unwrap_or(0),
-                );
-                mate.core_edits = mate
-                    .core_edits
-                    .saturating_sub(o_ed)
-                    .saturating_add(n_ed)
-                    .saturating_add(delta.unsigned_abs());
-                let (o_al, n_al) = (
-                    u8::try_from(old_alt).unwrap_or(0),
-                    u8::try_from(new_alt).unwrap_or(0),
-                );
-                mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
-                return;
+                best = Some((ed_sum, mag, delta, s_u32, mb, b_u8, new_alt));
             }
         }
+        if best.is_some_and(|cur| cur.0 == 0) {
+            break;
+        }
+    }
+    if let Some((ed_sum, _, delta, s_u32, mb, b_u8, new_alt)) = best {
+        (sp0.start, sp0.matched_bases) = (s_u32, mb);
+        mate.spans[0] = sp0;
+        mate.junctions[0].left_anchor = mb;
+        mate.r_start = 0;
+        (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
+        mate.tier = RealignTier::Tier1AMicroWfa;
+        let (o_ed, n_ed) = (
+            u8::try_from(old_ed).unwrap_or(0),
+            u8::try_from(ed_sum).unwrap_or(0),
+        );
+        mate.core_edits = mate
+            .core_edits
+            .saturating_sub(o_ed)
+            .saturating_add(n_ed)
+            .saturating_add(delta.unsigned_abs());
+        let (o_al, n_al) = (
+            u8::try_from(old_alt).unwrap_or(0),
+            u8::try_from(new_alt).unwrap_or(0),
+        );
+        mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
     }
 }
 
@@ -634,6 +622,7 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
     let old_ed = count_range_ones(&ew_0, r_j, r_e);
     let old_alt = count_range_ones(&aw_0, r_j, r_e);
     let chr_len_i = i64::try_from(chr.ref_seq.len()).unwrap_or(0);
+    let mut best: Option<(usize, i8, i8, u32, u16, u8, usize)> = None;
 
     for mag in 1..=10i8 {
         for delta in [-mag, mag] {
@@ -646,37 +635,42 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
             let (ew_r, aw_r) = compute_genomic_diff_words(chr, read, d_r);
             if let Some((b, ed_sum)) = best_range_indel_split(&ew_0, &ew_r, (r_j, m), ins)
                 && ed_sum <= 1
-                && ed_sum <= old_ed + 1
+                && best.is_none_or(|cur| (ed_sum, mag) < (cur.0, cur.1))
                 && let (Ok(e_u32), Ok(b_u8)) = (u32::try_from(g_stop), u8::try_from(b))
                 && let Ok(mb) = u16::try_from(e_u32 - sp_l.start)
             {
-                (sp_l.end, sp_l.matched_bases) = (e_u32, mb);
-                mate.spans[last] = sp_l;
-                mate.junctions[usize::from(mate.junc_cnt - 1)].right_anchor = mb;
-                mate.r_end = read.len;
-                if mate.indel_delta == 0 {
-                    (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
-                } else {
-                    mate.set_extra_indel(u16::from(b_u8), delta);
-                }
-                mate.tier = RealignTier::Tier1AMicroWfa;
                 let new_alt = count_range_ones(&aw_0, r_j, b) + count_range_ones(&aw_r, b + ins, m);
-                let (o_ed, n_ed) = (
-                    u8::try_from(old_ed).unwrap_or(0),
-                    u8::try_from(ed_sum).unwrap_or(0),
-                );
-                mate.core_edits = mate
-                    .core_edits
-                    .saturating_sub(o_ed)
-                    .saturating_add(n_ed)
-                    .saturating_add(delta.unsigned_abs());
-                let (o_al, n_al) = (
-                    u8::try_from(old_alt).unwrap_or(0),
-                    u8::try_from(new_alt).unwrap_or(0),
-                );
-                mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
-                return;
+                best = Some((ed_sum, mag, delta, e_u32, mb, b_u8, new_alt));
             }
         }
+        if best.is_some_and(|cur| cur.0 == 0) {
+            break;
+        }
+    }
+    if let Some((ed_sum, _, delta, e_u32, mb, b_u8, new_alt)) = best {
+        (sp_l.end, sp_l.matched_bases) = (e_u32, mb);
+        mate.spans[last] = sp_l;
+        mate.junctions[usize::from(mate.junc_cnt - 1)].right_anchor = mb;
+        mate.r_end = read.len;
+        if mate.indel_delta == 0 {
+            (mate.indel_r_pos, mate.indel_delta) = (b_u8, delta);
+        } else {
+            mate.set_extra_indel(u16::from(b_u8), delta);
+        }
+        mate.tier = RealignTier::Tier1AMicroWfa;
+        let (o_ed, n_ed) = (
+            u8::try_from(old_ed).unwrap_or(0),
+            u8::try_from(ed_sum).unwrap_or(0),
+        );
+        mate.core_edits = mate
+            .core_edits
+            .saturating_sub(o_ed)
+            .saturating_add(n_ed)
+            .saturating_add(delta.unsigned_abs());
+        let (o_al, n_al) = (
+            u8::try_from(old_alt).unwrap_or(0),
+            u8::try_from(new_alt).unwrap_or(0),
+        );
+        mate.alt_matches = mate.alt_matches.saturating_sub(o_al).saturating_add(n_al);
     }
 }
