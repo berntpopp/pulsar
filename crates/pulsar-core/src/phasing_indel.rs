@@ -13,6 +13,7 @@ use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
+pub use crate::splicing_events::{logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -609,8 +610,8 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
         return 1.0;
     }
     let k_obs = k.min(n);
-    let p = mu.clamp(1e-4, 1.0 - 1e-4);
-    let r = rho.clamp(1e-4, 0.5);
+    let p = mu.clamp(1e-6, 1.0 - 1e-6);
+    let r = rho.clamp(1e-5, 0.99);
     let theta = (1.0 - r) / r;
     let (alpha, beta, nf) = (p * theta, (1.0 - p) * theta, f64::from(n));
     let const_term = ln_gamma(theta) - ln_gamma(alpha) - ln_gamma(beta) - ln_gamma(nf + theta);

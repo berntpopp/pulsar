@@ -108,11 +108,10 @@ impl CalledVariant {
     /// Convert a [`DiscoveredRnaIndel`] into a unified [`CalledVariant`].
     #[must_use]
     pub fn from_discovered_indel(v: &DiscoveredRnaIndel) -> Self {
-        let classification = if v.ref_allele.len() == v.alt_allele.len() {
-            VariantClassification::Other
-        } else {
-            VariantClassification::GermlineIndel
-        };
+        let classification = [
+            VariantClassification::GermlineIndel,
+            VariantClassification::Other,
+        ][usize::from(v.ref_allele.len() == v.alt_allele.len())];
         Self {
             chrom_id: v.chrom_id,
             pos_0b: v.pos_0b,
@@ -269,7 +268,7 @@ pub(crate) fn record_vcf_snp_obs(
     }
     if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
         [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(hits == n_h1)]
-    } else if (n_h2 == 0) ^ (n_h1 == 0) {
+    } else if ((n_h2 == 0) ^ (n_h1 == 0)) && (hits == 0 || hits >= k) {
         [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from((hits > 0) ^ (n_h1 == 0))]
     } else {
         HaplotypeTag::Unknown
@@ -316,14 +315,17 @@ fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)]) -> (u32, u32) 
     sites.sort_unstable_by_key(|&(pos, h1, h2)| (pos, core::cmp::Reverse(h1 + h2)));
     let (mut tot_h1, mut tot_h2, mut idx) = (0u32, 0u32, 0usize);
     while idx < sites.len() {
-        let (anchor_pos, (_, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
+        let (anchor_pos, (mut best_pos, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
         idx += 1;
         while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(MIN_NON_OVERLAP_DIST_BP)
         {
-            let (_, h1, h2) = sites[idx];
+            let (pos, h1, h2) = sites[idx];
             if (h1 + h2, h1.abs_diff(h2)) > (best_h1 + best_h2, best_h1.abs_diff(best_h2)) {
-                (best_h1, best_h2) = (h1, h2);
+                (best_pos, best_h1, best_h2) = (pos, h1, h2);
             }
+            idx += 1;
+        }
+        while idx < sites.len() && sites[idx].0.saturating_sub(best_pos) < MIN_NON_OVERLAP_DIST_BP {
             idx += 1;
         }
         (tot_h1, tot_h2) = (tot_h1 + best_h1, tot_h2 + best_h2);
@@ -368,12 +370,8 @@ pub(crate) fn accumulate_combined_ase(
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|((v_h1, v_h2), (j_h1, j_h2))| {
-            if (j_h1 + j_h2, j_h1.abs_diff(j_h2)) > (v_h1 + v_h2, v_h1.abs_diff(v_h2)) {
-                (j_h1, j_h2)
-            } else {
-                (v_h1, v_h2)
-            }
+        .map(|(v, j)| {
+            [v, j][usize::from((j.0 + j.1, j.0.abs_diff(j.1)) > (v.0 + v.1, v.0.abs_diff(v.1)))]
         })
         .collect()
 }
@@ -598,11 +596,7 @@ fn build_single_de_call(
     let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
     let log2_fold_change = ((case_mean_tpm + 1.0) / (control_mean_tpm + 1.0)).log2();
     let (t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
-    let ase_dev = if ase_dp > 0 {
-        dev_sum / f64::from(ase_dp)
-    } else {
-        0.0
-    };
+    let ase_dev = [0.0, dev_sum / f64::from(ase_dp.max(1))][usize::from(ase_dp > 0)];
     let case_ase_alt_fraction = 0.5 + ase_dev;
     let nmd_coupled_ase = has_toxic
         || (case_ase_padj_fdr < 0.05 && log2_fold_change <= -0.20)
@@ -681,13 +675,24 @@ fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
 
 #[cfg(test)]
 mod tests {
-    use super::student_t_two_sided_p;
+    use super::*;
+    use crate::aligner::{IndexContig, IndexSnp};
 
     #[test]
-    fn student_t_quadrature_matches_reference_at_large_df_and_t() {
-        let p2 = student_t_two_sided_p(2.0, 400.0);
-        let p6 = student_t_two_sided_p(6.0, 400.0);
-        assert!(((p2 - 0.046_176) / 0.046_176).abs() < 0.01, "p2={p2}");
-        assert!(((p6 - 4.4224e-9) / 4.4224e-9).abs() < 0.01, "p6={p6}");
+    fn student_t_quadrature_and_phase_block_representative_spacing() {
+        assert!(((student_t_two_sided_p(2.0, 400.0) - 0.046_176) / 0.046_176).abs() < 0.01);
+        assert!(((student_t_two_sided_p(6.0, 400.0) - 4.4224e-9) / 4.4224e-9).abs() < 0.01);
+        let mut sites = [(100u32, 3u32, 2u32), (380, 50, 30), (450, 50, 30)];
+        assert_eq!(sum_non_overlapping_phase_block(&mut sites), (50, 30));
+        let (name, seq) = ("c".into(), vec![b'A'; 32]);
+        let snp = |pos_0b| IndexSnp {
+            chrom_id: 0,
+            pos_0b,
+            alt_base: b'G',
+        };
+        let idx = VariantSplicedIndex::build(&[IndexContig { name, seq }], &[snp(8), snp(16)], &[]);
+        let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
+        let tag = record_vcf_snp_obs(&idx, 0, &spans, 1, &mut counts);
+        assert_eq!((tag, counts.is_empty()), (HaplotypeTag::Unknown, true));
     }
 }
