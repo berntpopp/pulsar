@@ -65,6 +65,7 @@ pub(crate) const fn classify_intron_motif(d0: u8, d1: u8, a0: u8, a1: u8) -> (Sp
 }
 
 /// Single-end donor candidate check (`GT`, `GC`, or reverse-strand `CT`; paired `AT-AC` is checked in [`classify_intron_motif`]).
+// shortcut: single-end candidate scan excludes AT to avoid intronic AT noise; exact-center AT-AC still passes classify_intron_motif.
 #[inline]
 #[must_use]
 pub(crate) const fn is_donor_dinuc(d0: u8, d1: u8) -> bool {
