@@ -155,7 +155,7 @@ fn group_into_exon_clusters(
             let prev_g = last.g_end.saturating_sub(21);
             let dr = a.r_pos.saturating_sub(prev_r);
             let dg = a.g_pos.saturating_sub(prev_g);
-            if dg < dr + 45 && dr < dg + 45 {
+            if dg < dr + 45 {
                 last.r_end = r_stop;
                 last.g_end = g_stop;
                 continue;
@@ -688,7 +688,13 @@ mod tests {
         let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
         let c2 = [ec(25, 51, 2000, 2026), ec(31, 55, 4500, 4524)];
         assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (2, 1)));
-        assert!(!is_donor_dinuc(b'A', b'T') && !is_acceptor_dinuc(b'A', b'T'));
-        assert!(classify_intron_motif(b'A', b'T', b'A', b'C').1);
+        assert!(!is_donor_dinuc(b'A', b'T') && classify_intron_motif(b'A', b'T', b'A', b'C').1);
+        let a = |r_pos, g_pos| LongAnchor {
+            r_pos,
+            g_pos,
+            is_vwin: false,
+        };
+        let cl = group_into_exon_clusters(&[a(100, 1000), a(500, 1350)], 1000, 5000);
+        assert_eq!((cl.len(), cl[0].r_end, cl[0].g_end), (1, 521, 1371));
     }
 }

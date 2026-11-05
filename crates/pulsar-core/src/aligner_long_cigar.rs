@@ -157,14 +157,10 @@ pub(crate) fn resize_span(sp: &mut AlignedSpan, new_start: u32, new_end: u32) {
     sp.matched_bases = u16::try_from(new_end.saturating_sub(new_start + ed)).unwrap_or(u16::MAX);
 }
 
-fn poly_tail_bounds(seq: &[u8]) -> (usize, usize) {
+pub(crate) fn poly_tail_bounds(seq: &[u8]) -> (usize, usize) {
     let n = seq.len();
     let lt = seq.iter().take_while(|&&b| (b | 0x20) == b't').count();
-    let ta = seq
-        .iter()
-        .rev()
-        .take_while(|&&b| (b | 0x20) == b'a')
-        .count();
+    let ta = seq.iter().rev().take_while(|&&b| b | 32 == b'a').count();
     let r0 = usize::from(lt >= 6 && lt > ta && lt + 16 <= n) * lt;
     let re = n - usize::from(ta >= 6 && ta >= lt && ta + 16 <= n) * ta;
     if r0 < re { (r0, re) } else { (0, n) }
@@ -262,13 +258,18 @@ pub fn populate_long_alignment_cigar(
         return;
     }
     let (mut q_start, mut q_end) = poly_tail_bounds(oriented_seq);
-    let t_init = build_spliced_ref_seq(ref_seq, &aln.spans);
-    refine_5p_terminal_bound(ref_seq, &oriented_seq[..q_end], &t_init, &mut q_start, aln);
-    refine_3p_terminal_bound(ref_seq, oriented_seq, &t_init, (q_start, &mut q_end), aln);
+    let orig = (aln.spans[0].start, aln.spans.last().map_or(0, |s| s.end));
+    let (mut t_concat, q_5p) = (
+        build_spliced_ref_seq(ref_seq, &aln.spans),
+        &oriented_seq[..q_end],
+    );
+    refine_5p_terminal_bound(ref_seq, q_5p, &t_concat, &mut q_start, aln);
+    refine_3p_terminal_bound(ref_seq, oriented_seq, &t_concat, (q_start, &mut q_end), aln);
     q_end = q_end.max(q_start);
-    let t_concat = build_spliced_ref_seq(ref_seq, &aln.spans);
-    let q_core = &oriented_seq[q_start..q_end];
-    let mut dp_score = 0i32;
+    if (aln.spans[0].start, aln.spans.last().map_or(0, |s| s.end)) != orig {
+        t_concat = build_spliced_ref_seq(ref_seq, &aln.spans);
+    }
+    let (q_core, mut dp_score) = (&oriented_seq[q_start..q_end], 0i32);
     let ops = banded_spliced_nw(q_core, &t_concat, &mut dp_score);
     let (qs, qe) = (
         u32::try_from(q_start).unwrap_or(0),
@@ -316,7 +317,7 @@ fn refine_5p_terminal_bound(
         g_pad_start + t_left.len().saturating_sub(c_left),
     );
     while poly_t
-        && new_qs > 24
+        && new_qs > 0
         && g0 > 0
         && (ref_seq[g0 - 1] | 0x20) == b't'
         && (seq[new_qs - 1] | 0x20) == b't'
@@ -355,7 +356,7 @@ fn refine_3p_terminal_bound(
     let (r_right, c_right) = free_end_extension_len(&seq[qa..q_hi], &t_right, false);
     let (mut new_qe, mut g_end) = (qa + r_right, (sp_end + c_right).saturating_sub(rem_t));
     while poly_a
-        && seq.len().saturating_sub(new_qe) > 24
+        && new_qe < seq.len()
         && g_end < ref_seq.len()
         && (ref_seq[g_end] | 0x20) == b'a'
         && (seq[new_qe] | 0x20) == b'a'
@@ -456,6 +457,10 @@ fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
     if rows == 0 || cols == 0 {
         *dp_score -= 4 + 2 * i32::try_from(rows + cols).unwrap_or(0);
         return vec![if rows > 0 { 1u8 } else { 2u8 }; rows + cols];
+    }
+    if rows == cols && qm.eq_ignore_ascii_case(tm) {
+        *dp_score += 2 * i32::try_from(rows).unwrap_or(0);
+        return vec![0u8; rows];
     }
     let (band, neg_inf) = ((rows.abs_diff(cols) + 40).min(cols + 1), i32::MIN >> 2);
     let b_stride = (2 * band + 3).min(cols + 3);
@@ -621,26 +626,25 @@ fn infer_xs_strand_char(aln: &LongReadAlignment) -> char {
             SpliceStrand::Reverse => Some('-'),
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => None,
         })
-        .unwrap_or(if aln.is_rc { '-' } else { '+' })
+        .unwrap_or(['+', '-'][usize::from(aln.is_rc)])
 }
 
-pub(crate) fn orient_seq(raw: &[u8], is_rc: bool) -> Vec<u8> {
+pub(crate) fn orient_seq(raw: &[u8], is_rc: bool) -> std::borrow::Cow<'_, [u8]> {
     if !is_rc {
-        return raw
-            .iter()
-            .map(|&b| [b.to_ascii_uppercase(), b'T'][usize::from((b | 0x20) == b'u')])
-            .collect();
+        if raw.iter().all(|&b| !b.is_ascii_lowercase() && b != b'U') {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let up = |&b: &u8| [b.to_ascii_uppercase(), b'T'][usize::from((b | 0x20) == b'u')];
+        return std::borrow::Cow::Owned(raw.iter().map(up).collect());
     }
-    raw.iter()
-        .rev()
-        .map(|&b| match b | 0x20 {
-            b'a' => b'T',
-            b'c' => b'G',
-            b'g' => b'C',
-            b't' | b'u' => b'A',
-            _ => b'N',
-        })
-        .collect()
+    let map_rc = |&b: &u8| match b | 0x20 {
+        b'a' => b'T',
+        b'c' => b'G',
+        b'g' => b'C',
+        b't' | b'u' => b'A',
+        _ => b'N',
+    };
+    std::borrow::Cow::Owned(raw.iter().rev().map(map_rc).collect())
 }
 
 pub(crate) fn is_canonical_splice_motif(ref_seq: &[u8], d_pos: u32, a_pos: u32) -> bool {
@@ -675,7 +679,6 @@ mod tests {
     use super::*;
     #[test]
     fn rescue_5p_terminal_skips_negative_expected_read_offset() {
-        let j = vec![(300, 112, SpliceStrand::Forward)];
         let chr = IndexedChrom {
             name: "c".into(),
             flat_offset: 0,
@@ -684,14 +687,10 @@ mod tests {
             blocks: vec![],
             het_snps: vec![],
             annotated_donors: vec![(112, 300, SpliceStrand::Forward)],
-            annotated_acceptors: j,
+            annotated_acceptors: vec![(300, 112, SpliceStrand::Forward)],
         };
-        let mut aln = LongReadAlignment {
-            q_start: 10,
-            q_end: 100,
-            spans: vec![AlignedSpan::new(350, 440, 90)],
-            ..LongReadAlignment::default()
-        };
+        let mut aln = LongReadAlignment::default();
+        (aln.q_start, aln.q_end, aln.spans) = (10, 100, vec![AlignedSpan::new(350, 440, 90)]);
         rescue_terminal_splices(&chr, &[b'C'; 100], &mut aln);
         assert_eq!(aln.spans.len(), 1);
     }

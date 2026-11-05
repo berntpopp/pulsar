@@ -279,7 +279,7 @@ fn build_oriented_reads<S: AsRef<[u8]> + Sync>(
         .map(|(r, a)| {
             a.as_ref()
                 .filter(|x| x.mapq >= 15)
-                .map_or_else(Vec::new, |x| orient_seq(r.as_ref(), x.is_rc))
+                .map_or_else(Vec::new, |x| orient_seq(r.as_ref(), x.is_rc).into_owned())
         })
         .collect()
 }
