@@ -683,6 +683,7 @@ mod tests {
             alt_seq: vec![],
             blocks: vec![],
             het_snps: vec![],
+            n_runs: vec![],
             annotated_donors: vec![(112, 300, SpliceStrand::Forward)],
             annotated_acceptors: j,
         };

@@ -457,7 +457,7 @@ impl MateAlignment {
     #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "r_pos < 255 fits in u8")]
     pub const fn push_indel_u16(&mut self, r_pos: u16, delta: i8) {
-        use crate::binning::EXTRA_INDEL_TAG;
+        use crate::aligner_mate::EXTRA_INDEL_TAG;
         if delta == 0 {
             return;
         }

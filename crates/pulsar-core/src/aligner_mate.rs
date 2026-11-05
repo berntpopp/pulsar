@@ -1,0 +1,433 @@
+//! Stack mate alignment representation, dual-allele template projection, and N-run helpers.
+
+use crate::aligner::{TemplateExonSeg, is_acgt};
+use crate::realign::{RealignTier, SplicedLocusTemplate};
+use crate::seq::PackedRead2Bit;
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+
+/// Maximum number of spliced exon spans stored inline per [`MateAlignment`].
+pub const MAX_MATE_SPANS: usize = 6;
+/// Maximum number of splice junctions stored inline per [`MateAlignment`].
+pub const MAX_MATE_JUNCS: usize = 5;
+pub(crate) const EXTRA_INDEL_TAG: u16 = 0x4944;
+
+/// Zero-allocation stack alignment record for a single oriented mate.
+#[derive(Debug, Copy, Clone)]
+pub struct MateAlignment {
+    pub chrom_id: u8,
+    pub is_rc: bool,
+    pub nh: u8,
+    pub edit_distance: u8,
+    pub core_edits: u8,
+    pub alt_matches: u8,
+    pub soft_clipped: u8,
+    pub r_start: u8,
+    pub r_end: u8,
+    pub indel_r_pos: u8,
+    pub indel_delta: i8,
+    pub tier: RealignTier,
+    pub span_cnt: u8,
+    pub spans: [AlignedSpan; MAX_MATE_SPANS],
+    pub junc_cnt: u8,
+    pub junctions: [CandidateJunction; MAX_MATE_JUNCS],
+}
+
+impl MateAlignment {
+    #[inline]
+    pub(crate) const fn empty_spans() -> [AlignedSpan; MAX_MATE_SPANS] {
+        [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS]
+    }
+
+    #[inline]
+    pub(crate) const fn empty_juncs() -> [CandidateJunction; MAX_MATE_JUNCS] {
+        [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn single_span(
+        meta: (u8, bool, RealignTier),
+        scores: (u8, u8, u8, u8),
+        r_range: (u8, u8),
+        span: AlignedSpan,
+    ) -> Self {
+        let mut spans = Self::empty_spans();
+        spans[0] = span;
+        Self {
+            chrom_id: meta.0,
+            is_rc: meta.1,
+            nh: 1,
+            edit_distance: scores.0,
+            core_edits: scores.1,
+            alt_matches: scores.2,
+            soft_clipped: scores.3,
+            r_start: r_range.0,
+            r_end: r_range.1,
+            indel_r_pos: 0,
+            indel_delta: 0,
+            tier: meta.2,
+            span_cnt: 1,
+            spans,
+            junc_cnt: 0,
+            junctions: Self::empty_juncs(),
+        }
+    }
+
+    /// `STAR`-compatible `MAPQ` derived from best-tie multiplicity `NH` and alignment score margin.
+    #[inline]
+    #[must_use]
+    pub const fn mapq(&self) -> u8 {
+        match self.nh {
+            0 | 1 => {
+                if self.edit_distance <= 10 {
+                    60
+                } else {
+                    let pen = self.edit_distance.saturating_sub(10).saturating_mul(3);
+                    if pen >= 50 { 10 } else { 60 - pen }
+                }
+            }
+            2 => 3,
+            3 | 4 => 1,
+            _ => 0,
+        }
+    }
+
+    /// Exact `SAM` `NM` edit distance against the linear reference (`core_edits + alt_matches`).
+    #[inline]
+    #[must_use]
+    pub const fn nm(&self) -> u8 {
+        self.core_edits.saturating_add(self.alt_matches & 0x7F)
+    }
+
+    /// Alignment score (`AS:i`) for `SAM`/`BAM` output.
+    #[inline]
+    #[must_use]
+    pub const fn as_score(&self) -> u16 {
+        let span = self.r_end_u16().saturating_sub(self.r_start as u16);
+        span.saturating_sub((self.edit_distance as u16).saturating_mul(2))
+    }
+
+    /// Check inward `FR` proper-pair orientation (allowing `<= 4`-bp 5' dovetails) and span (`<= max_intron_len + 4_000`).
+    #[inline]
+    #[must_use]
+    pub const fn is_proper_pair_with_max(&self, other: &Self, max_intron_len: usize) -> bool {
+        if self.chrom_id != other.chrom_id || self.is_rc == other.is_rc {
+            return false;
+        }
+        let (fwd, rev) = if self.is_rc {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        let max_span = max_intron_len.saturating_add(4_000);
+        let (fs, fe, rs, re) = (
+            fwd.start_pos(),
+            fwd.end_pos(),
+            rev.start_pos(),
+            rev.end_pos(),
+        );
+        let min_s = if fs < rs { fs } else { rs };
+        let max_e = if re > fe { re } else { fe };
+        fs <= rs.saturating_add(4) && fs <= re && (max_e.saturating_sub(min_s) as usize) <= max_span
+    }
+
+    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
+    #[inline]
+    #[must_use]
+    pub const fn is_proper_pair(&self, other: &Self) -> bool {
+        self.is_proper_pair_with_max(other, 500_000)
+    }
+
+    /// Active exonic spans (`0..span_cnt`).
+    #[inline]
+    #[must_use]
+    pub fn spans_slice(&self) -> &[AlignedSpan] {
+        &self.spans[..usize::from(self.span_cnt)]
+    }
+
+    /// Active splice junctions (`0..junc_cnt`).
+    #[inline]
+    #[must_use]
+    pub fn junctions_slice(&self) -> &[CandidateJunction] {
+        &self.junctions[..usize::from(self.junc_cnt)]
+    }
+
+    /// `0`-based genomic start coordinate of the first aligned span.
+    #[inline]
+    #[must_use]
+    pub const fn start_pos(&self) -> u32 {
+        self.spans[0].start
+    }
+
+    /// `0`-based half-open genomic end coordinate of the last aligned span.
+    #[inline]
+    #[must_use]
+    pub const fn end_pos(&self) -> u32 {
+        if self.span_cnt == 0 {
+            0
+        } else {
+            self.spans[(self.span_cnt - 1) as usize].end
+        }
+    }
+
+    /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
+    #[inline]
+    pub const fn set_extra_indel(&mut self, r_pos: u16, delta: i8) {
+        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
+            let tail = self.spans[MAX_MATE_SPANS - 1];
+            let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
+                tail.start & 0xFFFF_0000
+            } else {
+                0
+            };
+            self.spans[MAX_MATE_SPANS - 1] = AlignedSpan::new(
+                hi16 | (r_pos as u32),
+                delta.cast_unsigned() as u32,
+                EXTRA_INDEL_TAG,
+            );
+        }
+    }
+
+    /// Return up to two inline indels `(r_pos_u16, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "u16/u8 bitfield unpacking")]
+    pub const fn indels_u16(&self) -> ([(u16, i8); 2], usize) {
+        if self.indel_delta == 0 {
+            return ([(0, 0); 2], 0);
+        }
+        let tail = self.spans[MAX_MATE_SPANS - 1];
+        let has_tag =
+            (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG;
+        let r1 = if self.indel_r_pos == u8::MAX && has_tag && (tail.start >> 16) != 0 {
+            (tail.start >> 16) as u16
+        } else {
+            self.indel_r_pos as u16
+        };
+        let first = (r1, self.indel_delta);
+        if has_tag {
+            let second = ((tail.start & 0xFFFF) as u16, (tail.end as u8).cast_signed());
+            if second.1 != 0 {
+                return if first.0 <= second.0 {
+                    ([first, second], 2)
+                } else {
+                    ([second, first], 2)
+                };
+            }
+        }
+        ([first, (0, 0)], 1)
+    }
+
+    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
+    #[inline]
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "saturated <= 255")]
+    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
+        let (arr, n) = self.indels_u16();
+        let r0 = if arr[0].0 > 255 { 255 } else { arr[0].0 as u8 };
+        let r1 = if arr[1].0 > 255 { 255 } else { arr[1].0 as u8 };
+        ([(r0, arr[0].1), (r1, arr[1].1)], n)
+    }
+
+    /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).
+    #[inline]
+    #[must_use]
+    pub const fn sub_edits(&self) -> u8 {
+        let (arr, _) = self.indels_u16();
+        let indel_bp = arr[0]
+            .1
+            .unsigned_abs()
+            .saturating_add(arr[1].1.unsigned_abs());
+        self.core_edits.saturating_sub(indel_bp)
+    }
+}
+
+impl SplicedLocusTemplate {
+    #[inline]
+    pub(crate) fn has_snp_in(&self, start: usize, len: usize) -> bool {
+        let mask = (1u64 << len) - 1;
+        let dl = Self::extract_u64(&self.ref_lo, start) ^ Self::extract_u64(&self.alt_lo, start);
+        let dh = Self::extract_u64(&self.ref_hi, start) ^ Self::extract_u64(&self.alt_hi, start);
+        ((dl | dh) & mask) != 0
+    }
+
+    pub(crate) fn decode_chunk(&self, start: usize, len: usize, use_alt: bool) -> PackedRead2Bit {
+        let (pl, ph) = if use_alt {
+            (&self.alt_lo, &self.alt_hi)
+        } else {
+            (&self.ref_lo, &self.ref_hi)
+        };
+        let (mut seq_lo, mut seq_hi, mut hq_mask, mut n_mask) = ([0; 3], [0; 3], [0; 3], [0; 3]);
+        for w in 0..len.div_ceil(64) {
+            let valid = (len - w * 64).min(64);
+            let (off, mask) = (start + w * 64, u64::MAX >> (64 - valid));
+            (seq_lo[w], seq_hi[w]) = (
+                Self::extract_u64(pl, off) & mask,
+                Self::extract_u64(ph, off) & mask,
+            );
+            hq_mask[w] = Self::extract_u64(&self.valid_mask, off) & mask;
+            n_mask[w] = (!hq_mask[w]) & mask;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "len <= 192 fits in u8")]
+        PackedRead2Bit {
+            seq_lo,
+            seq_hi,
+            hq_mask,
+            n_mask,
+            len: len as u8,
+        }
+    }
+}
+
+pub(crate) fn compute_template_diff_words(
+    tpl: &SplicedLocusTemplate,
+    read: &PackedRead2Bit,
+    diag: i32,
+) -> ([u64; 3], [u64; 3]) {
+    let (m, tpl_len) = (usize::from(read.len), tpl.valid_len());
+    let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
+    for w in 0..3 {
+        let base_i = w * 64;
+        let valid = m.saturating_sub(base_i).min(64);
+        if valid == 0 {
+            break;
+        }
+        let valid_mask = if valid >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << valid) - 1
+        };
+        let t_w = diag + i32::try_from(base_i).unwrap_or(0);
+        if let Ok(tu) = usize::try_from(t_w)
+            && tu + valid <= tpl_len
+        {
+            let rl = SplicedLocusTemplate::extract_u64(&tpl.ref_lo, tu);
+            let rh = SplicedLocusTemplate::extract_u64(&tpl.ref_hi, tu);
+            let al = SplicedLocusTemplate::extract_u64(&tpl.alt_lo, tu);
+            let ah = SplicedLocusTemplate::extract_u64(&tpl.alt_hi, tu);
+            let tv = SplicedLocusTemplate::extract_u64(&tpl.valid_mask, tu);
+            let valid_both = (!read.n_mask[w]) & tv & valid_mask;
+            let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
+            let alt_diff = (al ^ read.seq_lo[w]) | (ah ^ read.seq_hi[w]);
+            err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
+            alt_words[w] = (ref_diff & !alt_diff) & valid_both;
+        } else {
+            (err_words[w], alt_words[w]) =
+                boundary_diff_word(read, w, valid, i64::from(t_w), |tu| {
+                    (tu < tpl_len && ((tpl.valid_mask[tu >> 6] >> (tu & 63)) & 1) != 0).then(|| {
+                        let (tw, tb) = (tu >> 6, tu & 63);
+                        (
+                            tpl.ref_lo[tw] >> tb,
+                            tpl.ref_hi[tw] >> tb,
+                            tpl.alt_lo[tw] >> tb,
+                            tpl.alt_hi[tw] >> tb,
+                        )
+                    })
+                });
+        }
+    }
+    (err_words, alt_words)
+}
+
+pub(crate) fn boundary_diff_word(
+    read: &PackedRead2Bit,
+    w: usize,
+    valid: usize,
+    base_pos: i64,
+    mut base_at: impl FnMut(usize) -> Option<(u64, u64, u64, u64)>,
+) -> (u64, u64) {
+    let (mut ew, mut aw) = (0u64, 0u64);
+    for b in 0..valid {
+        let pos_i = base_pos + i64::try_from(b).unwrap_or(0);
+        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
+        let Some((rl, rh, al, ah)) = usize::try_from(pos_i)
+            .ok()
+            .filter(|_| q_valid)
+            .and_then(&mut base_at)
+        else {
+            ew |= 1u64 << b;
+            continue;
+        };
+        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
+        let r_eq = ((rl & 1) == ql) && ((rh & 1) == qh);
+        let a_eq = ((al & 1) == ql) && ((ah & 1) == qh);
+        ew |= u64::from(!r_eq && !a_eq) << b;
+        aw |= u64::from(!r_eq && a_eq) << b;
+    }
+    (ew, aw)
+}
+
+pub(crate) fn build_n_runs(ref_seq: &[u8]) -> Vec<(u32, u32)> {
+    let (mut runs, mut i) = (Vec::new(), 0usize);
+    while i < ref_seq.len() {
+        if is_acgt(ref_seq[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < ref_seq.len() && !is_acgt(ref_seq[i]) {
+            i += 1;
+        }
+        if let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(i)) {
+            runs.push((s, e));
+        }
+    }
+    runs
+}
+
+#[inline]
+pub(crate) fn overlaps_n_run(n_runs: &[(u32, u32)], lo: usize, hi: usize) -> bool {
+    if n_runs.is_empty() {
+        return false;
+    }
+    let (lo_u, hi_u) = (
+        u32::try_from(lo).unwrap_or(u32::MAX),
+        u32::try_from(hi).unwrap_or(u32::MAX),
+    );
+    let idx = n_runs.partition_point(|&(_, end)| end <= lo_u);
+    n_runs.get(idx).is_some_and(|&(start, _)| start < hi_u)
+}
+
+pub(crate) fn project_template_segments(
+    segments: &[TemplateExonSeg],
+    tpl_range: (u16, u16),
+    strand: SpliceStrand,
+) -> (
+    [AlignedSpan; MAX_MATE_SPANS],
+    u8,
+    [CandidateJunction; MAX_MATE_JUNCS],
+    u8,
+) {
+    let (q_s, q_e) = (u32::from(tpl_range.0), u32::from(tpl_range.0 + tpl_range.1));
+    let (mut spans, mut junctions) = (MateAlignment::empty_spans(), MateAlignment::empty_juncs());
+    let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
+    for seg in segments {
+        let (s_s, s_e) = (
+            u32::from(seg.tpl_offset),
+            u32::from(seg.tpl_offset + seg.len),
+        );
+        let (ov_s, ov_e) = (q_s.max(s_s), q_e.min(s_e));
+        if ov_e > ov_s && s_cnt < MAX_MATE_SPANS {
+            let (g_s, len_u16) = (
+                seg.genomic_start + (ov_s - s_s),
+                u16::try_from(ov_e - ov_s).unwrap_or(0),
+            );
+            if s_cnt > 0 && g_s > spans[s_cnt - 1].end && j_cnt < MAX_MATE_JUNCS {
+                let prev = spans[s_cnt - 1];
+                junctions[j_cnt] =
+                    CandidateJunction::new(prev.end, g_s, prev.matched_bases, len_u16, strand);
+                j_cnt += 1;
+            }
+            (spans[s_cnt], s_cnt) = (
+                AlignedSpan::new(g_s, g_s + u32::from(len_u16), len_u16),
+                s_cnt + 1,
+            );
+        }
+    }
+    (
+        spans,
+        u8::try_from(s_cnt).unwrap_or(0),
+        junctions,
+        u8::try_from(j_cnt).unwrap_or(0),
+    )
+}

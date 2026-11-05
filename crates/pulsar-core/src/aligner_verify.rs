@@ -2,22 +2,20 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex, is_acgt};
 use crate::aligner_denovo::{
-    discover_local_indel_diag, project_template_segments, try_banded_single_indel_gapped,
-    try_bridged_indel_softclip,
+    discover_local_indel_diag, try_banded_single_indel_gapped, try_bridged_indel_softclip,
 };
 use crate::aligner_exec::AlignConfig;
+pub(crate) use crate::aligner_mate::compute_template_diff_words;
+pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
+use crate::aligner_mate::{boundary_diff_word, overlaps_n_run, project_template_segments};
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
 use crate::index::RefAltCacheBlock;
 use crate::realign::RealignTier;
 use crate::realign_tier0::try_full_virtual_gapped;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
-use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+use crate::splicing::AlignedSpan;
 
 pub(crate) use crate::aligner_exec::MAX_SEED_OCCURRENCES;
-/// Maximum number of spliced exon spans stored inline per [`MateAlignment`].
-pub const MAX_MATE_SPANS: usize = 6;
-/// Maximum number of splice junctions stored inline per [`MateAlignment`].
-pub const MAX_MATE_JUNCS: usize = 5;
 const XDROP_CUTOFF: i32 = 12;
 
 #[derive(Debug, Copy, Clone)]
@@ -45,166 +43,6 @@ impl GenomicCand {
             anchor1: d1.1,
             diag2: d2.0,
             anchor2: d2.1,
-        }
-    }
-}
-
-/// Zero-allocation stack alignment record for a single oriented mate.
-#[derive(Debug, Copy, Clone)]
-pub struct MateAlignment {
-    pub chrom_id: u8,
-    pub is_rc: bool,
-    pub nh: u8,
-    pub edit_distance: u8,
-    pub core_edits: u8,
-    pub alt_matches: u8,
-    pub soft_clipped: u8,
-    pub r_start: u8,
-    pub r_end: u8,
-    pub indel_r_pos: u8,
-    pub indel_delta: i8,
-    pub tier: RealignTier,
-    pub span_cnt: u8,
-    pub spans: [AlignedSpan; MAX_MATE_SPANS],
-    pub junc_cnt: u8,
-    pub junctions: [CandidateJunction; MAX_MATE_JUNCS],
-}
-
-impl MateAlignment {
-    #[inline]
-    pub(crate) const fn empty_spans() -> [AlignedSpan; MAX_MATE_SPANS] {
-        [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS]
-    }
-
-    #[inline]
-    pub(crate) const fn empty_juncs() -> [CandidateJunction; MAX_MATE_JUNCS] {
-        [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS]
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn single_span(
-        meta: (u8, bool, RealignTier),
-        scores: (u8, u8, u8, u8),
-        r_range: (u8, u8),
-        span: AlignedSpan,
-    ) -> Self {
-        let mut spans = Self::empty_spans();
-        spans[0] = span;
-        Self {
-            chrom_id: meta.0,
-            is_rc: meta.1,
-            nh: 1,
-            edit_distance: scores.0,
-            core_edits: scores.1,
-            alt_matches: scores.2,
-            soft_clipped: scores.3,
-            r_start: r_range.0,
-            r_end: r_range.1,
-            indel_r_pos: 0,
-            indel_delta: 0,
-            tier: meta.2,
-            span_cnt: 1,
-            spans,
-            junc_cnt: 0,
-            junctions: Self::empty_juncs(),
-        }
-    }
-
-    /// `STAR`-compatible `MAPQ` derived from best-tie multiplicity `NH` and alignment score margin.
-    #[inline]
-    #[must_use]
-    pub const fn mapq(&self) -> u8 {
-        match self.nh {
-            0 | 1 => {
-                if self.edit_distance <= 10 {
-                    60
-                } else {
-                    let pen = self.edit_distance.saturating_sub(10).saturating_mul(3);
-                    if pen >= 50 { 10 } else { 60 - pen }
-                }
-            }
-            2 => 3,
-            3 | 4 => 1,
-            _ => 0,
-        }
-    }
-
-    /// Exact `SAM` `NM` edit distance against the linear reference (`core_edits + alt_matches`).
-    #[inline]
-    #[must_use]
-    pub const fn nm(&self) -> u8 {
-        self.core_edits.saturating_add(self.alt_matches & 0x7F)
-    }
-
-    /// Alignment score (`AS:i`) for `SAM`/`BAM` output.
-    #[inline]
-    #[must_use]
-    pub const fn as_score(&self) -> u16 {
-        let span = self.r_end_u16().saturating_sub(self.r_start as u16);
-        span.saturating_sub((self.edit_distance as u16).saturating_mul(2))
-    }
-
-    /// Check inward `FR` proper-pair orientation (allowing `<= 4`-bp 5' dovetails) and span (`<= max_intron_len + 4_000`).
-    #[inline]
-    #[must_use]
-    pub const fn is_proper_pair_with_max(&self, other: &Self, max_intron_len: usize) -> bool {
-        if self.chrom_id != other.chrom_id || self.is_rc == other.is_rc {
-            return false;
-        }
-        let (fwd, rev) = if self.is_rc {
-            (other, self)
-        } else {
-            (self, other)
-        };
-        let max_span = max_intron_len.saturating_add(4_000);
-        let (fs, fe, rs, re) = (
-            fwd.start_pos(),
-            fwd.end_pos(),
-            rev.start_pos(),
-            rev.end_pos(),
-        );
-        let min_s = if fs < rs { fs } else { rs };
-        let max_e = if re > fe { re } else { fe };
-        fs <= rs.saturating_add(4) && fs <= re && (max_e.saturating_sub(min_s) as usize) <= max_span
-    }
-
-    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
-    #[inline]
-    #[must_use]
-    pub const fn is_proper_pair(&self, other: &Self) -> bool {
-        self.is_proper_pair_with_max(other, 500_000)
-    }
-
-    /// Active exonic spans (`0..span_cnt`).
-    #[inline]
-    #[must_use]
-    pub fn spans_slice(&self) -> &[AlignedSpan] {
-        &self.spans[..usize::from(self.span_cnt)]
-    }
-
-    /// Active splice junctions (`0..junc_cnt`).
-    #[inline]
-    #[must_use]
-    pub fn junctions_slice(&self) -> &[CandidateJunction] {
-        &self.junctions[..usize::from(self.junc_cnt)]
-    }
-
-    /// `0`-based genomic start coordinate of the first aligned span.
-    #[inline]
-    #[must_use]
-    pub const fn start_pos(&self) -> u32 {
-        self.spans[0].start
-    }
-
-    /// `0`-based half-open genomic end coordinate of the last aligned span.
-    #[inline]
-    #[must_use]
-    pub const fn end_pos(&self) -> u32 {
-        if self.span_cnt == 0 {
-            0
-        } else {
-            self.spans[(self.span_cnt - 1) as usize].end
         }
     }
 }
@@ -238,12 +76,7 @@ pub(crate) fn update_best_mate(best: &mut Option<MateAlignment>, mut cand: MateA
     let cmp = cmp_mate_quality(&cand, cur);
     if cmp.is_lt() {
         *best = Some(cand);
-    } else if cmp.is_eq()
-        && (cand.chrom_id != cur.chrom_id
-            || cand.is_rc != cur.is_rc
-            || cand.start_pos().abs_diff(cur.start_pos()) > 16
-            || cand.end_pos().abs_diff(cur.end_pos()) > 16)
-    {
+    } else if cmp.is_eq() && !same_locus(locus_key(&cand), locus_key(cur)) {
         cur.nh = cur.nh.max(1).saturating_add(cand.nh);
     }
 }
@@ -575,13 +408,15 @@ pub(crate) fn compute_genomic_diff_words(
             let mut r_ok = valid_mask;
             let mut cand_n =
                 !(rl | rh | read.seq_lo[w] | read.seq_hi[w]) & !read.n_mask[w] & valid_mask;
-            let slice = &chr.ref_seq[gu..gu + valid];
-            while cand_n != 0 {
-                let b = cand_n.trailing_zeros() as usize;
-                if (slice[b] | 0x20) != b'a' {
-                    r_ok &= !(1u64 << b);
+            if cand_n != 0 && overlaps_n_run(&chr.n_runs, gu, gu + valid) {
+                let slice = &chr.ref_seq[gu..gu + valid];
+                while cand_n != 0 {
+                    let b = cand_n.trailing_zeros() as usize;
+                    if (slice[b] | 0x20) != b'a' {
+                        r_ok &= !(1u64 << b);
+                    }
+                    cand_n &= cand_n - 1;
                 }
-                cand_n &= cand_n - 1;
             }
             let valid_both = (!read.n_mask[w]) & r_ok & valid_mask;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);
@@ -589,43 +424,16 @@ pub(crate) fn compute_genomic_diff_words(
             err_words[w] = ((ref_diff & alt_diff) | !valid_both) & valid_mask;
             alt_words[w] = (ref_diff & !alt_diff) & valid_both;
         } else {
-            (err_words[w], alt_words[w]) = boundary_genomic_word(chr, read, w, valid, g_w);
+            (err_words[w], alt_words[w]) = boundary_diff_word(read, w, valid, g_w, |gu| {
+                chr.ref_seq
+                    .get(gu)
+                    .filter(|&&rb| is_acgt(rb))
+                    .map(|_| RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu))
+            });
         }
     }
     (err_words, alt_words)
 }
-
-fn boundary_genomic_word(
-    chr: &IndexedChrom,
-    read: &PackedRead2Bit,
-    w: usize,
-    valid: usize,
-    g_w: i64,
-) -> (u64, u64) {
-    let (mut ew, mut aw) = (0u64, 0u64);
-    let chr_len_i = i64::try_from(chr.ref_seq.len()).unwrap_or(0);
-    for b in 0..valid {
-        let gi = g_w + i64::try_from(b).unwrap_or(0);
-        let q_valid = ((read.n_mask[w] >> b) & 1) == 0;
-        let Ok(gu) = usize::try_from(gi) else {
-            ew |= 1u64 << b;
-            continue;
-        };
-        if !q_valid || gi >= chr_len_i || !is_acgt(chr.ref_seq[gu]) {
-            ew |= 1u64 << b;
-            continue;
-        }
-        let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu);
-        let (ql, qh) = ((read.seq_lo[w] >> b) & 1, (read.seq_hi[w] >> b) & 1);
-        let r_eq = ((rl & 1) == ql) && ((rh & 1) == qh);
-        let a_eq = ((al & 1) == ql) && ((ah & 1) == qh);
-        ew |= u64::from(!r_eq && !a_eq) << b;
-        aw |= u64::from(!r_eq && a_eq) << b;
-    }
-    (ew, aw)
-}
-
-pub(crate) use crate::binning::compute_template_diff_words;
 
 type LocusKey = (u8, bool, u32, u32);
 
@@ -634,6 +442,11 @@ pub(crate) struct BestMateTracker {
     pub(crate) best: Option<MateAlignment>,
     tied: [LocusKey; 4],
     tied_len: usize,
+}
+
+#[inline]
+const fn locus_key(m: &MateAlignment) -> LocusKey {
+    (m.chrom_id, m.is_rc, m.start_pos(), m.end_pos())
 }
 
 #[inline]
@@ -657,8 +470,7 @@ pub(crate) fn observe_mate_cand(
         (*cur, tr.tied_len) = (cand, 0);
         return;
     }
-    let c_loc = (cand.chrom_id, cand.is_rc, cand.start_pos(), cand.end_pos());
-    let b_loc = (cur.chrom_id, cur.is_rc, cur.start_pos(), cur.end_pos());
+    let (c_loc, b_loc) = (locus_key(&cand), locus_key(cur));
     if cmp.is_gt()
         || same_locus(c_loc, b_loc)
         || tr.tied[..tr.tied_len].iter().any(|&t| same_locus(c_loc, t))
@@ -676,5 +488,185 @@ pub(crate) fn observe_mate_cand(
     if swap {
         cand.nh = cur.nh;
         *cur = cand;
+    }
+}
+
+#[inline]
+pub(crate) fn is_redundant_exon_diag(best: Option<&MateAlignment>, gc: &GenomicCand) -> bool {
+    let Some(b) = best else { return false };
+    if b.junc_cnt == 0 || b.soft_clipped > 0 || b.edit_distance > 0 || gc.chrom_id != b.chrom_id {
+        return false;
+    }
+    let diag_5p = i64::from(b.start_pos()) - i64::from(b.r_start);
+    let diag_3p = i64::from(b.end_pos()) - i64::from(b.r_end);
+    (gc.diag1 - diag_5p).abs() <= 2 || (gc.diag1 - diag_3p).abs() <= 2
+}
+
+#[inline]
+pub(crate) const fn is_strong_genomic_cand(cand: &MateAlignment, votes: u16, read_len: u8) -> bool {
+    votes >= 3
+        && cand.core_edits <= 1
+        && cand.soft_clipped < 8
+        && (cand.edit_distance <= 3
+            || (cand.r_end - cand.r_start) as usize * 3 >= read_len as usize * 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{
+        AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
+    };
+    use crate::aligner_denovo::{
+        classify_donor_dinuc, classify_dual_allele_motif, rescue_denovo_split_read,
+        rescue_mate_near_anchor,
+    };
+    use crate::seq::{PackedRead2Bit, mix64};
+    use crate::splicing::{AlignedSpan, SpliceStrand};
+
+    #[test]
+    fn rescue_mate_near_spliced_anchor_skips_intronic_decoy_10mers() {
+        let mut seq: Vec<u8> = (0..25_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xA11C_E001) & 3) as usize])
+            .collect();
+        let mate_seq = seq[21_100..21_200].to_vec();
+        for copy_idx in 0..4usize {
+            let base = 3_000 + copy_idx * 2_000;
+            for &off in &[4usize, 26, 48, 70, 86] {
+                seq[base + off..base + off + 10].copy_from_slice(&mate_seq[off..off + 10]);
+            }
+        }
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq,
+            }],
+            &[],
+            &[],
+        );
+        let mut anchor = MateAlignment::single_span(
+            (0, false, RealignTier::Tier0HammingVcf),
+            (0, 0, 0, 0),
+            (0, 100),
+            AlignedSpan::new(0, 1_000, 1_050),
+        );
+        anchor.spans[1] = AlignedSpan::new(0, 21_000, 21_050);
+        anchor.span_cnt = 2;
+        anchor.junc_cnt = 1;
+        let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
+        let rescued = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
+        assert_eq!(
+            (
+                rescued.start_pos(),
+                rescued.end_pos(),
+                rescued.edit_distance
+            ),
+            (21_100, 21_200, 0)
+        );
+    }
+
+    #[test]
+    fn reanchors_multimapping_r1_on_unique_r2_across_100kb_paralog() {
+        let mut seq: Vec<u8> = (0..110_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xB22D_F002) & 3) as usize])
+            .collect();
+        let paralog = seq[2_000..2_500].to_vec();
+        seq[102_000..102_500].copy_from_slice(&paralog);
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        let r1 = PackedRead2Bit::from_ascii(&seq[102_100..102_200], &[b'I'; 100]);
+        let r2 = PackedRead2Bit::from_ascii(&seq[102_550..102_650], &[b'I'; 100]).revcomp();
+        let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
+        let (a, b) = (m1.unwrap(), m2.unwrap());
+        assert_eq!((a.start_pos(), b.start_pos()), (102_100, 102_550));
+        assert_eq!((a.nh, b.nh), (1, 1));
+    }
+
+    #[test]
+    fn donor_dinuc_strand_mask_preserves_reverse_strand_under_het_snp_and_12_alt() {
+        let mut seq: Vec<u8> = (0..4_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xC33E_1234) & 3) as usize])
+            .collect();
+        seq[1_200..1_202].copy_from_slice(b"CT");
+        seq[2_198..2_200].copy_from_slice(b"AC");
+        seq[500] = b'A';
+        let snps = [
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 1_200,
+                alt_base: b'G',
+            },
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 500,
+                alt_base: b'C',
+            },
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 500,
+                alt_base: b'T',
+            },
+        ];
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &snps,
+            &[],
+        );
+        let chr = &idx.chroms[0];
+        assert_eq!(chr.alt_seq[500], b'C');
+        assert_eq!(classify_donor_dinuc(chr, 1_200), 3);
+        assert_eq!(
+            classify_dual_allele_motif(chr, 1_200, 2_200),
+            Some(SpliceStrand::Reverse)
+        );
+        let r1_seq = [&seq[1_140..1_200], &seq[2_200..2_260]].concat();
+        let r1 = PackedRead2Bit::from_ascii(&r1_seq, &[b'I'; 120]);
+        let r2 = PackedRead2Bit::from_ascii(&seq[2_300..2_400], &[b'I'; 100]).revcomp();
+        let m1 = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
+            .0
+            .unwrap();
+        assert_eq!(m1.junc_cnt, 1);
+        assert_eq!(m1.junctions_slice()[0].strand, SpliceStrand::Reverse);
+    }
+
+    #[test]
+    fn split_read_rescue_ranks_multi_vote_diagonals_above_24_single_vote_decoys() {
+        let mut seq: Vec<u8> = (0..4_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xD44F_5678) & 3) as usize])
+            .collect();
+        seq[1_050..1_052].copy_from_slice(b"GT");
+        seq[1_998..2_000].copy_from_slice(b"AG");
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        let raw = [&seq[1_000..1_050], &seq[2_000..2_060]].concat();
+        let read = PackedRead2Bit::from_ascii(&raw, &[b'I'; 110]);
+        let mut g_hits: Vec<(u8, u16, u32)> = (0..28u32).map(|i| (0, 0, 100 + i * 25)).collect();
+        g_hits.extend([
+            (0, 5, 1_005),
+            (0, 20, 1_020),
+            (0, 60, 2_010),
+            (0, 80, 2_030),
+        ]);
+        let m = rescue_denovo_split_read(&idx, &read, false, &mut g_hits, &AlignConfig::default())
+            .unwrap();
+        assert_eq!(
+            (m.span_cnt, m.junc_cnt, m.start_pos(), m.end_pos()),
+            (2, 1, 1_000, 2_060)
+        );
     }
 }

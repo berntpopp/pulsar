@@ -481,7 +481,10 @@ fn virtual_lq_concordant_mate_tiebreak_and_nh_dedup() {
     let (m1_p, m2_p) = align_pair_mates(&idx, &r1_u, &r2_t, &cfg);
     let (a_p, b_p) = (m1_p.unwrap(), m2_p.unwrap());
     assert_eq!((a_p.start_pos(), b_p.start_pos()), (7_850, 8_100));
-    assert_eq!((a_p.nh, b_p.nh), (2, 2));
+    assert_eq!((a_p.nh, b_p.nh), (1, 1));
+    let r1_t = PackedRead2Bit::from_ascii(&seq[8_000..8_100], &[b'I'; 100]);
+    let (m1_d, m2_d) = align_pair_mates(&idx, &r1_t, &r2_t, &cfg);
+    assert_eq!((m1_d.unwrap().nh, m2_d.unwrap().nh), (2, 2));
 }
 
 #[test]

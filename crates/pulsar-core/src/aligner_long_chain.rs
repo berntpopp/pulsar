@@ -667,6 +667,7 @@ mod tests {
             alt_seq: vec![],
             blocks: vec![],
             het_snps: vec![],
+            n_runs: vec![],
             annotated_donors: vec![(1500, 4000, st)],
             annotated_acceptors: vec![(4000, 1500, st)],
         };

@@ -1,14 +1,13 @@
 //! Zero-allocation two-exon de novo split rescue, local indel bridging, and mate rescue.
 
-use crate::aligner::{IndexedChrom, TemplateExonSeg, VariantSplicedIndex};
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
 use crate::aligner_verify::{
-    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words,
-    count_range_ones, find_xdrop_core, score_with_softclip, update_best_mate,
-    verify_genomic_candidate,
+    GenomicCand, MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words, count_range_ones,
+    find_xdrop_core, score_with_softclip, update_best_mate, verify_genomic_candidate,
 };
 use crate::index::RefAltCacheBlock;
 use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
@@ -71,7 +70,7 @@ fn probe_shifted_10mer(
     rp: usize,
     offsets: (i64, i64),
 ) -> Option<i64> {
-    if !is_informative_10mer(read, rp) {
+    if !is_informative_kmer(read, rp, 10) {
         return None;
     }
     let rp_i64 = i64::try_from(rp).ok()?;
@@ -80,7 +79,7 @@ fn probe_shifted_10mer(
     let s_hi = usize::try_from((g_exp + offsets.1).max(0))
         .unwrap_or(0)
         .min(chr.ref_seq.len());
-    let pat = build_10mer_pattern(read, rp);
+    let pat = build_kmer_pattern(read, rp, 10);
     let mut hits = [0usize; 2];
     let n = scan_bitplane_pattern(&chr.blocks, (s_lo, s_hi), &pat, &mut hits);
     hits[..n]
@@ -168,18 +167,20 @@ pub(crate) fn rescue_mate_near_anchor(
         .ref_seq
         .len();
     let (s, e, w) = (anchor.start_pos(), anchor.end_pos(), MATE_RESCUE_WINDOW);
-    let (a_lo, a_hi) = (
-        (s.saturating_sub(4) as usize).min(n),
-        (e.saturating_add(4) as usize).min(n),
-    );
-    let (w_lo, w_hi) = (
-        (s.saturating_sub(w) as usize).min(n),
+    let first_end = anchor.spans[0].end;
+    let last_start = anchor.spans[usize::from(anchor.span_cnt).saturating_sub(1)].start;
+    let down_win = (
+        (last_start.saturating_sub(4) as usize).min(n),
         (e.saturating_add(w) as usize).min(n),
     );
+    let up_win = (
+        (s.saturating_sub(w) as usize).min(n),
+        (first_end.saturating_add(4) as usize).min(n),
+    );
     let (pri, fb) = if anchor.is_rc {
-        ((w_lo, a_hi), (a_lo, w_hi))
+        (up_win, down_win)
     } else {
-        ((a_lo, w_hi), (w_lo, a_hi))
+        (down_win, up_win)
     };
     rescue_mate_in_window(index, (anchor.chrom_id, want_rc), &mate, pri, cfg)
         .or_else(|| rescue_mate_in_window(index, (anchor.chrom_id, want_rc), &mate, fb, cfg))
@@ -195,6 +196,7 @@ fn rescue_mate_in_window(
     let chr = index.chroms.get(usize::from(meta.0))?;
     let m = usize::from(mate.len);
     let mut best: Option<MateAlignment> = None;
+    let (mut seen_diags, mut n_seen) = ([0i64; 20], 0usize);
     for rp in [
         12.min(m.saturating_sub(10)),
         m >> 2,
@@ -202,10 +204,10 @@ fn rescue_mate_in_window(
         (m * 3) >> 2,
         m.saturating_sub(15),
     ] {
-        if !is_informative_10mer(mate, rp) {
+        if !is_informative_kmer(mate, rp, 10) {
             continue;
         }
-        let pat = build_10mer_pattern(mate, rp);
+        let pat = build_kmer_pattern(mate, rp, 10);
         let mut hits = [0usize; 4];
         let n_hits = scan_bitplane_pattern(&chr.blocks, win, &pat, &mut hits);
         for &g_pos in &hits[..n_hits] {
@@ -213,6 +215,10 @@ fn rescue_mate_in_window(
                 (i64::try_from(g_pos), i64::try_from(rp), u16::try_from(rp))
             {
                 let d = g_i64 - q_pos;
+                if seen_diags[..n_seen].contains(&d) {
+                    continue;
+                }
+                (seen_diags[n_seen], n_seen) = (d, n_seen + 1);
                 let gc = GenomicCand::new(meta.0, meta.1, (d, p_u16), (d, p_u16));
                 if let Some(cand) = verify_genomic_candidate(index, mate, gc, cfg) {
                     let exact = cand.edit_distance == 0;
@@ -275,17 +281,18 @@ pub(crate) fn dedup_mate_ase_spans(
     let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
         return (w, 0);
     };
-    if a1 == 0 || a2 == 0 || chr.alt_seq.is_empty() {
+    if a1 == 0 || a2 == 0 || chr.het_snps.is_empty() {
         return (w, 0);
     }
     let snps_in = |list: &[AlignedSpan]| -> u16 {
-        let mut n = 0u16;
-        for s in list {
-            for p in (s.start as usize)..(s.end as usize).min(chr.alt_seq.len()) {
-                n += u16::from((chr.ref_seq[p] | 0x20) != (chr.alt_seq[p] | 0x20));
-            }
-        }
-        n
+        list.iter()
+            .filter(|s| s.end > s.start)
+            .map(|s| {
+                let hi = chr.het_snps.partition_point(|&p| p < s.end);
+                let lo = chr.het_snps.partition_point(|&p| p < s.start);
+                u16::try_from(hi - lo).unwrap_or(u16::MAX)
+            })
+            .fold(0u16, u16::saturating_add)
     };
     let (s1, s2, s2_rem) = (
         snps_in(m1.spans_slice()),
@@ -299,6 +306,46 @@ pub(crate) fn dedup_mate_ase_spans(
     (w, min_ov_alt.min(ov).min(a1).min(a2))
 }
 
+type SplitDiag = (u8, i64, u16, u16, u16);
+
+fn collect_top_split_diags(g_hits: &mut [(u8, u16, u32)]) -> ([SplitDiag; 24], usize) {
+    g_hits.sort_unstable_by_key(|&(c, rp, gp)| (c, i64::from(gp) - i64::from(rp), rp));
+    let (mut diags, mut n_d, mut i) = ([SplitDiag::default(); 24], 0usize, 0usize);
+    while i < g_hits.len() {
+        let (cid, rp0, gp0) = g_hits[i];
+        let d0 = i64::from(gp0) - i64::from(rp0);
+        let mut cur = (cid, d0, rp0, rp0, 1u16);
+        i += 1;
+        while i < g_hits.len() {
+            let (c, rp, gp) = g_hits[i];
+            let d = i64::from(gp) - i64::from(rp);
+            if c != cid || d - d0 > 4 {
+                break;
+            }
+            cur = (
+                cid,
+                d0,
+                cur.2.min(rp),
+                cur.3.max(rp),
+                cur.4.saturating_add(1),
+            );
+            i += 1;
+        }
+        if n_d < diags.len() {
+            (diags[n_d], n_d) = (cur, n_d + 1);
+        } else if let Some(slot) = diags
+            .iter_mut()
+            .min_by_key(|s| (s.4, s.3.saturating_sub(s.2)))
+            && (cur.4, cur.3.saturating_sub(cur.2)) > (slot.4, slot.3.saturating_sub(slot.2))
+        {
+            *slot = cur;
+        }
+    }
+    diags[..n_d]
+        .sort_unstable_by_key(|s| (core::cmp::Reverse((s.4, s.3.saturating_sub(s.2))), s.0, s.1));
+    (diags, n_d)
+}
+
 pub(crate) fn rescue_denovo_split_read(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
@@ -309,28 +356,10 @@ pub(crate) fn rescue_denovo_split_read(
     if g_hits.len() < 2 {
         return None;
     }
-    g_hits.sort_unstable_by_key(|h| (h.0, h.1, h.2));
-
-    let mut diags = [(0u8, 0i64, 0u16, 0u16, 0u16); 24];
-    let mut n_d = 0usize;
-    for &(cid, rp, gp) in g_hits.iter() {
-        let d = i64::from(gp) - i64::from(rp);
-        if let Some(slot) = diags[..n_d]
-            .iter_mut()
-            .find(|s| s.0 == cid && (s.1 - d).abs() <= 4)
-        {
-            slot.2 = slot.2.min(rp);
-            slot.3 = slot.3.max(rp);
-            slot.4 = slot.4.saturating_add(1);
-        } else if n_d < diags.len() {
-            diags[n_d] = (cid, d, rp, rp, 1);
-            n_d += 1;
-        }
-    }
+    let (diags, n_d) = collect_top_split_diags(g_hits);
     if n_d < 2 {
         return None;
     }
-    diags[..n_d].sort_unstable_by_key(|s| core::cmp::Reverse((s.4, s.3.saturating_sub(s.2))));
 
     let mut best: Option<MateAlignment> = None;
     let mut checked = 0usize;
@@ -511,17 +540,8 @@ pub(crate) fn is_informative_kmer(read: &PackedRead2Bit, start: usize, k: usize)
 }
 
 #[inline]
-pub(crate) fn is_informative_10mer(read: &PackedRead2Bit, start: usize) -> bool {
-    is_informative_kmer(read, start, 10)
-}
-
-#[inline]
 pub(crate) const fn spread_bit(bit: u64) -> u64 {
     0u64.wrapping_sub(bit & 1)
-}
-
-pub(crate) fn build_10mer_pattern(read: &PackedRead2Bit, start: usize) -> BitPattern {
-    build_kmer_pattern(read, start, 10)
 }
 
 pub(crate) fn build_kmer_pattern(read: &PackedRead2Bit, start: usize, k: usize) -> BitPattern {
@@ -578,78 +598,40 @@ pub(crate) fn try_banded_single_indel_gapped(
     }
 }
 
-pub(crate) fn project_template_segments(
-    segments: &[TemplateExonSeg],
-    tpl_range: (u16, u16),
-    strand: SpliceStrand,
-) -> (
-    [AlignedSpan; MAX_MATE_SPANS],
-    u8,
-    [CandidateJunction; MAX_MATE_JUNCS],
-    u8,
-) {
-    let (q_s, q_e) = (u32::from(tpl_range.0), u32::from(tpl_range.0 + tpl_range.1));
-    let (mut spans, mut junctions) = (MateAlignment::empty_spans(), MateAlignment::empty_juncs());
-    let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
-    for seg in segments {
-        let (s_s, s_e) = (
-            u32::from(seg.tpl_offset),
-            u32::from(seg.tpl_offset + seg.len),
-        );
-        let (ov_s, ov_e) = (q_s.max(s_s), q_e.min(s_e));
-        if ov_e > ov_s && s_cnt < MAX_MATE_SPANS {
-            let (g_s, len_u16) = (
-                seg.genomic_start + (ov_s - s_s),
-                u16::try_from(ov_e - ov_s).unwrap_or(0),
-            );
-            if s_cnt > 0 && g_s > spans[s_cnt - 1].end && j_cnt < MAX_MATE_JUNCS {
-                let prev = spans[s_cnt - 1];
-                junctions[j_cnt] =
-                    CandidateJunction::new(prev.end, g_s, prev.matched_bases, len_u16, strand);
-                j_cnt += 1;
-            }
-            (spans[s_cnt], s_cnt) = (
-                AlignedSpan::new(g_s, g_s + u32::from(len_u16), len_u16),
-                s_cnt + 1,
-            );
-        }
-    }
-    (
-        spans,
-        u8::try_from(s_cnt).unwrap_or(0),
-        junctions,
-        u8::try_from(j_cnt).unwrap_or(0),
-    )
-}
-
 #[inline]
 fn matches_chr_at(chr: &IndexedChrom, pos: usize, target: u8) -> bool {
     (chr.ref_seq[pos] | 0x20) == (target | 0x20) || (chr.alt_bytes()[pos] | 0x20) == (target | 0x20)
 }
 
-pub(crate) fn classify_donor_dinuc(chr: &IndexedChrom, donor: usize) -> Option<SpliceStrand> {
+pub(crate) fn classify_donor_dinuc(chr: &IndexedChrom, donor: usize) -> u8 {
     if donor + 2 > chr.ref_seq.len() {
-        return None;
+        return 0;
     }
-    if matches_chr_at(chr, donor, b'G')
-        && (matches_chr_at(chr, donor + 1, b'T') || matches_chr_at(chr, donor + 1, b'C'))
-    {
-        return Some(SpliceStrand::Forward);
-    }
-    (matches_chr_at(chr, donor, b'C') && matches_chr_at(chr, donor + 1, b'T'))
-        .then_some(SpliceStrand::Reverse)
+    let fwd = matches_chr_at(chr, donor, b'G')
+        && (matches_chr_at(chr, donor + 1, b'T') || matches_chr_at(chr, donor + 1, b'C'));
+    let rev = matches_chr_at(chr, donor, b'C') && matches_chr_at(chr, donor + 1, b'T');
+    u8::from(fwd) | (u8::from(rev) << 1)
 }
 
-pub(crate) fn classify_acceptor_dinuc(chr: &IndexedChrom, acceptor: usize) -> Option<SpliceStrand> {
+pub(crate) fn classify_acceptor_dinuc(chr: &IndexedChrom, acceptor: usize) -> u8 {
     if acceptor < 2 || acceptor > chr.ref_seq.len() {
-        return None;
+        return 0;
     }
-    if matches_chr_at(chr, acceptor - 2, b'A') && matches_chr_at(chr, acceptor - 1, b'G') {
-        return Some(SpliceStrand::Forward);
+    let fwd = matches_chr_at(chr, acceptor - 2, b'A') && matches_chr_at(chr, acceptor - 1, b'G');
+    let rev = (matches_chr_at(chr, acceptor - 2, b'A') || matches_chr_at(chr, acceptor - 2, b'G'))
+        && matches_chr_at(chr, acceptor - 1, b'C');
+    u8::from(fwd) | (u8::from(rev) << 1)
+}
+
+#[inline]
+pub(crate) const fn mask_to_strand(mask: u8) -> Option<SpliceStrand> {
+    if (mask & 1) != 0 {
+        Some(SpliceStrand::Forward)
+    } else if (mask & 2) != 0 {
+        Some(SpliceStrand::Reverse)
+    } else {
+        None
     }
-    ((matches_chr_at(chr, acceptor - 2, b'A') || matches_chr_at(chr, acceptor - 2, b'G'))
-        && matches_chr_at(chr, acceptor - 1, b'C'))
-    .then_some(SpliceStrand::Reverse)
 }
 
 pub(crate) fn classify_dual_allele_motif(
@@ -657,8 +639,7 @@ pub(crate) fn classify_dual_allele_motif(
     d: usize,
     a: usize,
 ) -> Option<SpliceStrand> {
-    let d_st = classify_donor_dinuc(chr, d)?;
-    (Some(d_st) == classify_acceptor_dinuc(chr, a)).then_some(d_st)
+    mask_to_strand(classify_donor_dinuc(chr, d) & classify_acceptor_dinuc(chr, a))
 }
 
 #[inline]
