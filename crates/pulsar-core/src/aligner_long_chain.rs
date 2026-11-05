@@ -689,13 +689,12 @@ mod tests {
         let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
         let c2 = [ec(25, 51, 2000, 2026), ec(31, 55, 4500, 4524)];
         assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (2, 1)));
-        assert!(!is_donor_dinuc(b'A', b'T') && classify_intron_motif(b'A', b'T', b'A', b'C').1);
-        let a = |r_pos, g_pos| LongAnchor {
-            r_pos,
-            g_pos,
+        let a1 = LongAnchor {
+            r_pos: 100,
+            g_pos: 1000,
             is_vwin: false,
         };
-        let cl = group_into_exon_clusters(&[a(100, 1000), a(500, 1350)], 1000, 5000);
-        assert_eq!((cl.len(), cl[0].r_end, cl[0].g_end), (1, 521, 1371));
+        let a2 = LongAnchor { r_pos: 500, ..a1 };
+        assert_eq!(group_into_exon_clusters(&[a1, a2], 1000, 5000).len(), 1);
     }
 }

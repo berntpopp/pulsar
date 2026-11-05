@@ -71,13 +71,13 @@ pub fn for_each_paired_fastq_chunk_with_ids<E, F>(
     r1_path: &Path,
     r2_path: &Path,
     chunk_size: usize,
-    on_chunk: F,
+    mut on_chunk: F,
 ) -> Result<(), E>
 where
     E: From<IoError>,
     F: FnMut(&[FastqPair]) -> Result<(), E>,
 {
-    stream_paired_fastq(r1_path, r2_path, chunk_size, None, on_chunk)
+    stream_paired_fastq(r1_path, r2_path, chunk_size, None, |chunk| on_chunk(chunk))
 }
 
 /// Read up to `max_pairs` paired-end records from plain or `.gz` FASTQ files.
@@ -91,7 +91,7 @@ pub fn read_fastq_pairs(
 ) -> Result<Vec<FastqPair>, IoError> {
     let mut out = Vec::with_capacity(max_pairs.unwrap_or(8_192).min(65_536));
     stream_paired_fastq(r1_path, r2_path, FASTQ_PAIR_CHUNK, max_pairs, |chunk| {
-        out.extend_from_slice(chunk);
+        out.append(chunk);
         Ok(())
     })?;
     Ok(out)
@@ -106,7 +106,7 @@ fn stream_paired_fastq<E, F>(
 ) -> Result<(), E>
 where
     E: From<IoError>,
-    F: FnMut(&[FastqPair]) -> Result<(), E>,
+    F: FnMut(&mut Vec<FastqPair>) -> Result<(), E>,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
     let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
@@ -178,7 +178,7 @@ fn pair_r2_with_r1_rx<E, F>(
 ) -> Result<(), E>
 where
     E: From<IoError>,
-    F: FnMut(&[FastqPair]) -> Result<(), E>,
+    F: FnMut(&mut Vec<FastqPair>) -> Result<(), E>,
 {
     let mut rdr2 = open_maybe_gzip(r2_path)?;
     let mut s2 = FastqLineScratch::default();
@@ -207,13 +207,13 @@ where
             )?);
             total += 1;
             if chunk.len() >= cap {
-                on_chunk(&chunk)?;
+                on_chunk(&mut chunk)?;
                 chunk.clear();
             }
         }
     }
     if !chunk.is_empty() {
-        on_chunk(&chunk)?;
+        on_chunk(&mut chunk)?;
     }
     Ok(())
 }

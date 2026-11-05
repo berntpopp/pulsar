@@ -312,7 +312,7 @@ fn eval_block_shift(rt: &[u8], seq: &[u8], q0: usize, s0: isize, d: isize) -> (u
     let Some(qs0) = sl(s0).filter(|_| d != 0) else {
         return (m_full, m_full);
     };
-    let del = usize::try_from((-d).max(0)).unwrap_or(0);
+    let del = usize::try_from((-d).max(0)).unwrap_or(0).min(rt.len());
     let (mut best, mut m) = ((m_full, m_full), count_exact(&rt[del..], &qs1[del..]));
     for s in 0..rt.len().saturating_sub(del + 4) {
         m = m + usize::from(rt[s].eq_ignore_ascii_case(&qs0[s]))

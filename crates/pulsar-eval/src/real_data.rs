@@ -411,6 +411,17 @@ pub(crate) fn filter_bam_summary_to_sampled_ids<'a>(
     let allowed: FxHashSet<&str> = sampled_ids.into_iter().collect();
     bam.frag_loci_by_qname
         .retain(|qname, _| allowed.contains(qname.as_str()));
+    if bam.fragment_qnames.len() == bam.fragments.len() && !bam.fragment_qnames.is_empty() {
+        let mut idx = 0usize;
+        bam.fragments.retain(|_| {
+            let keep = allowed.contains(bam.fragment_qnames[idx].as_str());
+            idx += 1;
+            keep
+        });
+        bam.fragment_qnames
+            .retain(|qname| allowed.contains(qname.as_str()));
+        return;
+    }
     let allowed_loci: FxHashSet<(u8, u32, u32)> =
         bam.frag_loci_by_qname.values().copied().collect();
     bam.fragments.retain(|f| {

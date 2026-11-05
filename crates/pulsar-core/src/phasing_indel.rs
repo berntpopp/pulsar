@@ -182,7 +182,10 @@ fn scan_read_indel_windows(
                 find_shifted_next_anchor(ref_seq, seq, r_cur, q_cur, r_end)
             else {
                 let Some((step, q_sync)) = (1..=4).find_map(|k| {
-                    anchor_start(ref_seq, seq, r_cur + 16 * k, q_cur + 16 * k, false)
+                    let r_try = r_cur + 16 * k;
+                    (r_try + 9 <= r_end)
+                        .then(|| anchor_start(ref_seq, seq, r_try, q_cur + 16 * k, false))
+                        .flatten()
                         .map(|q_sync| (16 * k, q_sync))
                 }) else {
                     break;
@@ -200,7 +203,7 @@ fn scan_read_indel_windows(
             r_cur = r_next;
             q_cur = q_next;
         }
-        q_cursor = (q_cur + (r_end - r_cur)).min(seq.len());
+        q_cursor = (q_cur + r_end.saturating_sub(r_cur)).min(seq.len());
     }
 }
 

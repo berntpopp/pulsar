@@ -570,6 +570,7 @@ fn spliced_and_two_indel_cigar_strings_are_exact() {
 #[test]
 fn cram_roundtrip_eof_two_indels_and_rg() {
     let cram_p = std::env::temp_dir().join(format!("t{}.cram", std::process::id()));
+    let bam_p = std::env::temp_dir().join(format!("t{}.bam", std::process::id()));
     let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".repeat(10);
     let contigs = vec![FastaContig {
         name: "chr1".into(),
@@ -583,28 +584,36 @@ fn cram_roundtrip_eof_two_indels_and_rg() {
     let mut m2 = MateAlignment::single_span(meta, (0, 0, 0, 0), (0, 40), sp(100, 140, 38));
     m2.push_indel_u16(10, -2);
     m2.push_indel_u16(27, 2);
-    let pairs = vec![FastqPair {
-        id: "q1".into(),
-        r1,
-        r2,
-        q1: vec![b'I'; 40],
-        q2: vec![b'I'; 40],
-    }];
+    let pairs: Vec<_> = (0..16)
+        .map(|i| FastqPair {
+            id: format!("q{i}"),
+            r1,
+            r2,
+            q1: vec![b'I'; 40],
+            q2: vec![b'I'; 40],
+        })
+        .collect();
+    let mates: Vec<_> = (0..16).map(|_| (Some(m1), Some(m2))).collect();
     let rg_cl = Some((Some("@RG\tID:rg1\tSM:s1"), Some("pulsar align")));
     assert!(
         pulsar_io::cram::write_paired_cram_file_with_rg_and_cl(
-            &cram_p,
-            &contigs,
-            &pairs,
-            &[(Some(m1), Some(m2))],
-            rg_cl
+            &cram_p, &contigs, &pairs, &mates, rg_cl
         )
         .is_ok()
     );
+    assert!(write_paired_bam_file(&bam_p, &contigs, &pairs, &mates).is_ok());
     let raw = fs::read(&cram_p).unwrap_or_default();
+    let bam_raw = fs::read(&bam_p).unwrap_or_default();
+    let _ = fs::remove_file(&bam_p);
     let s = read_cram_fragments(&cram_p, &contigs).unwrap_or_default();
     let _ = fs::write(&cram_p, &raw[..raw.len() - 4]);
     let truncated_err = read_cram_fragments(&cram_p, &contigs).is_err();
     let _ = fs::remove_file(&cram_p);
-    assert!(raw.starts_with(&CRAM_FILE_DEF) && s.primary_records == 2 && truncated_err);
+    assert!(
+        raw.starts_with(&CRAM_FILE_DEF)
+            && raw.len() < bam_raw.len()
+            && s.primary_records == 32
+            && truncated_err
+            && decode_read_diff(&[1, 40, 2], &mut 0, &contigs, None).is_none()
+    );
 }
