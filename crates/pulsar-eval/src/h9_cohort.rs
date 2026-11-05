@@ -117,13 +117,15 @@ pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBu
         .flatten()
         .filter_map(|e| parse_pe_fastq_entry(h9_dir, e.file_name().to_str()?))
         .collect();
-    for sid in collect_cached_sample_ids(h9_dir) {
-        let r1 = h9_dir.join(format!("{sid}_1.fastq.gz"));
-        let r2 = h9_dir.join(format!("{sid}_2.fastq.gz"));
-        if sid == "HG002_GM24385" && out.is_empty() {
-            out.push((sid, r1, r2));
-        } else if sid != "HG002_GM24385" {
-            cohort_pairs.push((sid, r1, r2));
+    if use_shard_cache_env() || (out.is_empty() && cohort_pairs.is_empty()) {
+        for sid in collect_cached_sample_ids(h9_dir) {
+            let r1 = h9_dir.join(format!("{sid}_1.fastq.gz"));
+            let r2 = h9_dir.join(format!("{sid}_2.fastq.gz"));
+            if sid == "HG002_GM24385" && out.is_empty() {
+                out.push((sid, r1, r2));
+            } else if sid != "HG002_GM24385" && !cohort_pairs.iter().any(|(s, ..)| s == &sid) {
+                cohort_pairs.push((sid, r1, r2));
+            }
         }
     }
     cohort_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

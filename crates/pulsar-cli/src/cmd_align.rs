@@ -438,7 +438,11 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     let args: Vec<String> = std::env::args().collect();
     let mut align_cfg = opts.config.align;
     let out_cfg = opts.config.outlier.to_fraser2_config();
-    align_cfg.jaccard_pseudocount = out_cfg.pseudocount;
+    if (align_cfg.jaccard_pseudocount - pulsar_core::splicing::DEFAULT_JACCARD_PSEUDOCOUNT).abs()
+        < f64::EPSILON
+    {
+        align_cfg.jaccard_pseudocount = out_cfg.pseudocount;
+    }
     if opts.config.splice_tensor.min_anchor
         != pulsar_core::splicing::SpliceTensorConfig::default().min_anchor
     {
@@ -465,11 +469,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     if let Some(fr_p) = &opts.out_fraser
         && opts.config.outlier != pulsar_core::config::OutlierParams::default()
     {
-        records.retain(|r| {
-            r.total_denom >= out_cfg.min_coverage
-                && r.delta_jaccard.abs() >= out_cfg.min_delta_jaccard
-                && r.padj_fdr <= out_cfg.max_fdr
-        });
+        records.retain(|r| r.total_denom >= out_cfg.min_coverage);
         fs::write(fr_p, pulsar_io::ga4gh::format_fraser2_tsv(&records))
             .map_err(|e| map_file_err(fr_p, e))?;
     }

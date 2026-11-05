@@ -589,7 +589,6 @@ fn accumulate_cohort_metrics(
     }
 }
 
-#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
 fn build_single_de_call(
     (gene_id, gene_name, chrom_id, strand): (String, String, u8, SpliceStrand),
     c_tpms: &[f64],
@@ -597,9 +596,8 @@ fn build_single_de_call(
     (dev_sum, ase_dp, case_ase_padj_fdr): (f64, u32, f64),
     has_toxic: bool,
 ) -> DifferentialGeneCall {
-    let control_mean_tpm = c_tpms.iter().sum::<f64>() / (c_tpms.len().max(1) as f64);
-    let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
-    let (log2_fold_change, t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
+    let ((control_mean_tpm, case_mean_tpm), log2_fold_change, t_stat, p_value) =
+        moderated_welch_t_test(c_tpms, k_tpms);
     let ase_dev = if ase_dp > 0 {
         dev_sum / f64::from(ase_dp)
     } else {
@@ -628,12 +626,12 @@ fn build_single_de_call(
 }
 
 #[expect(clippy::cast_precision_loss, reason = "sample counts fit in f64")]
-fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64, f64) {
+fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> ((f64, f64), f64, f64, f64) {
     if c_tpms.iter().sum::<f64>() + k_tpms.iter().sum::<f64>() <= 1e-9 {
-        return (0.0, 0.0, 1.0);
+        return ((0.0, 0.0), 0.0, 0.0, 1.0);
     }
     let log_stats = |xs: &[f64]| {
-        let n = xs.len() as f64;
+        let n = xs.len().max(1) as f64;
         let m = xs.iter().map(|&x| (x + 1.0).log2()).sum::<f64>() / n;
         let ss: f64 = xs.iter().map(|&x| ((x + 1.0).log2() - m).powi(2)).sum();
         let df_g = (n - 1.0).max(0.0) + 2.0;
@@ -645,7 +643,11 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64, f64) {
     let t_stat = log2_fc / (se0 + se1).sqrt().max(1e-6);
     let df_den = se0.powi(2) / df0 + se1.powi(2) / df1;
     let df_ws = ((se0 + se1).powi(2) / df_den.max(f64::MIN_POSITIVE)).max(1.0);
-    (log2_fc, t_stat, student_t_two_sided_p(t_stat, df_ws))
+    let means = (
+        (2.0_f64.powf(m0) - 1.0).max(0.0),
+        (2.0_f64.powf(m1) - 1.0).max(0.0),
+    );
+    (means, log2_fc, t_stat, student_t_two_sided_p(t_stat, df_ws))
 }
 
 fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {

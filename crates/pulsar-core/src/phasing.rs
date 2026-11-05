@@ -400,7 +400,12 @@ fn scan_anchored_exon(
                 ) + usize::from(!seq[q + 1 + i].eq_ignore_ascii_case(&chr.ref_seq[g + 1 + i]))
             })
             .sum();
-        if g >= (sp.start as usize) + lo_m && g + hi_m < g_end && g >= 4 && q >= 4 && mm <= 1 {
+        let in_bounds = g >= (sp.start as usize) + lo_m && g + hi_m < g_end && g >= 4 && q >= 4;
+        let is_1bp_indel = g + 7 <= g_end
+            && q + 7 <= seq.len()
+            && (seq[q..q + 6].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 7])
+                || seq[q + 1..q + 7].eq_ignore_ascii_case(&chr.ref_seq[g..g + 6]));
+        if in_bounds && (mm == 0 || (mm == 1 && !is_1bp_indel)) {
             record_alt_obs(
                 map,
                 (chrom_id, u32::try_from(g).unwrap_or(u32::MAX)),

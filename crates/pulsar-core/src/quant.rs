@@ -131,7 +131,7 @@ impl GeneQuantIndex {
             last >> BIN_SHIFT,
         ];
         let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
-        let mut best: Option<((u32, u32), u32)> = None;
+        let mut best: Option<((u32, u32, u32), u32)> = None;
         for (i, &bin) in probes.iter().enumerate() {
             if probes[..i].contains(&bin) {
                 continue;
@@ -141,21 +141,20 @@ impl GeneQuantIndex {
                     continue;
                 }
                 let ex = &self.genes[g_idx as usize].union_exons;
-                let ov = if (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD)
-                    && span > 2 * ENDPOINT_PROBE_BP
-                {
-                    let ov5 = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP);
-                    let ov3 = exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
-                    ov5 + ov3
-                        + if ov5 + ov3 == 0 {
-                            exon_overlap(ex, loc.start, loc.end)
-                        } else {
-                            0
-                        }
+                let endpoint_mode = (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD)
+                    && span > 2 * ENDPOINT_PROBE_BP;
+                let (has_end, ov) = if endpoint_mode {
+                    let end_ov = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP)
+                        + exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
+                    if end_ov > 0 {
+                        (1u32, end_ov)
+                    } else {
+                        (0u32, exon_overlap(ex, loc.start, loc.end))
+                    }
                 } else {
-                    exon_overlap(ex, loc.start, loc.end)
+                    (1u32, exon_overlap(ex, loc.start, loc.end))
                 };
-                let key = (ov, u32::from(ex.len() > 1));
+                let key = (has_end, ov, u32::from(ex.len() > 1));
                 if ov > 0 && best.is_none_or(|(b_key, _)| key > b_key) {
                     best = Some((key, g_idx));
                 }

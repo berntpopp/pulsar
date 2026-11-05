@@ -132,13 +132,14 @@ fn load_index_from_pidx(
         overflow: ov.to_vec(),
     };
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
+    let pre_blk = snps.is_empty().then_some(blk);
     let index = VariantSplicedIndex::try_from_prebuilt_hash_and_blocks(
         contigs,
         snps,
         txs,
         hash_index,
         total_seeds,
-        Some(blk),
+        pre_blk,
     )?;
     let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
     let stored_vwins = hdr.reserved[0] & !(1u64 << 63);

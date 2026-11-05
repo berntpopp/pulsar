@@ -63,6 +63,14 @@ pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
         }
         parse_vcf_row(trimmed, &mut set);
     }
+    for v in set.hom_alt_by_chrom.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in set.unphased_het_by_chrom.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
     Ok(set)
 }
 

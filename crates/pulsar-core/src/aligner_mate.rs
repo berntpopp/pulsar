@@ -506,24 +506,41 @@ pub(crate) fn slice_window_segments_into(
     }
 }
 
-pub(crate) fn count_overlapped_hom_alt_sites(chr: &IndexedChrom, spans: &[AlignedSpan]) -> u8 {
-    let (n, mut hom_hits) = (chr.ref_seq.len(), 0u8);
-    for sp in spans {
-        let (mut cur, end) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
+pub(crate) fn count_overlapped_hom_alt_sites(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    mate: &MateAlignment,
+) -> u8 {
+    let (chr_len, mut hom_hits) = (chr.ref_seq.len(), 0u8);
+    let rd = if mate.is_rc { read.revcomp() } else { *read };
+    let mut r_off = usize::from(mate.r_start);
+    for sp in mate.spans_slice() {
+        let (mut cur, end) = (
+            (sp.start as usize).min(chr_len),
+            (sp.end as usize).min(chr_len),
+        );
         while cur < end {
-            let k = (end - cur).min(64);
+            let chunk_len = (end - cur).min(64);
             let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
-            let mut diff = ((rl ^ al) | (rh ^ ah)) & (u64::MAX >> (64 - k));
+            let mut diff = ((rl ^ al) | (rh ^ ah)) & (u64::MAX >> (64 - chunk_len));
             while diff != 0 {
-                if let Ok(p_u32) = u32::try_from(cur + diff.trailing_zeros() as usize)
+                let bit = diff.trailing_zeros() as usize;
+                let pos = cur + bit;
+                let q_idx = r_off + (pos - (sp.start as usize));
+                if let Ok(p_u32) = u32::try_from(pos)
                     && chr.het_snps.binary_search(&p_u32).is_err()
+                    && q_idx < usize::from(rd.len)
                 {
-                    hom_hits = hom_hits.saturating_add(1);
+                    let (qw, qb) = (q_idx >> 6, q_idx & 63);
+                    let q_eq_alt = (((rd.seq_lo[qw] >> qb) ^ (al >> bit)) & 1) == 0
+                        && (((rd.seq_hi[qw] >> qb) ^ (ah >> bit)) & 1) == 0;
+                    hom_hits = hom_hits.saturating_add(u8::from(q_eq_alt));
                 }
                 diff &= diff - 1;
             }
-            cur += k;
+            cur += chunk_len;
         }
+        r_off += (sp.end.saturating_sub(sp.start)) as usize;
     }
     hom_hits
 }
@@ -568,16 +585,11 @@ mod tests {
             AlignedSpan::new(1_000, 1_050, 50),
         );
         anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
-        anchor.span_cnt = 2;
-        anchor.junc_cnt = 1;
+        (anchor.span_cnt, anchor.junc_cnt) = (2, 1);
         let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
-        let rescued = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
+        let res = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
         assert_eq!(
-            (
-                rescued.start_pos(),
-                rescued.end_pos(),
-                rescued.edit_distance
-            ),
+            (res.start_pos(), res.end_pos(), res.edit_distance),
             (21_100, 21_200, 0)
         );
     }
@@ -589,20 +601,19 @@ mod tests {
             .collect();
         let paralog = seq[2_000..2_500].to_vec();
         seq[102_000..102_500].copy_from_slice(&paralog);
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq: seq.clone(),
-            }],
-            &[],
-            &[],
-        );
+        let c = IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        };
+        let idx = VariantSplicedIndex::build(&[c], &[], &[]);
         let r1 = PackedRead2Bit::from_ascii(&seq[102_100..102_200], &[b'I'; 100]);
         let r2 = PackedRead2Bit::from_ascii(&seq[102_550..102_650], &[b'I'; 100]).revcomp();
         let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
         let (a, b) = (m1.unwrap(), m2.unwrap());
-        assert_eq!((a.start_pos(), b.start_pos()), (102_100, 102_550));
-        assert_eq!((a.nh, b.nh), (1, 1));
+        assert_eq!(
+            (a.start_pos(), b.start_pos(), a.nh, b.nh),
+            (102_100, 102_550, 1, 1)
+        );
     }
 
     #[test]
@@ -613,34 +624,22 @@ mod tests {
         seq[1_200..1_202].copy_from_slice(b"CT");
         seq[2_198..2_200].copy_from_slice(b"AC");
         seq[500] = b'A';
-        let snps = [
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 1_200,
-                alt_base: b'G',
-            },
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 500,
-                alt_base: b'C',
-            },
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 500,
-                alt_base: b'T',
-            },
-        ];
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq: seq.clone(),
-            }],
-            &snps,
-            &[],
-        );
+        let snp = |pos_0b, alt_base| IndexSnp {
+            chrom_id: 0,
+            pos_0b,
+            alt_base,
+        };
+        let snps = [snp(1_200, b'G'), snp(500, b'C'), snp(500, b'T')];
+        let c = IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        };
+        let idx = VariantSplicedIndex::build(&[c], &snps, &[]);
         let chr = &idx.chroms[0];
-        assert_eq!(chr.alt_seq[500], b'C');
-        assert_eq!(classify_donor_dinuc(chr, 1_200), 3);
+        assert_eq!(
+            (chr.alt_seq[500], classify_donor_dinuc(chr, 1_200)),
+            (b'C', 3)
+        );
         assert_eq!(
             classify_dual_allele_motif(chr, 1_200, 2_200),
             Some(SpliceStrand::Reverse)
@@ -651,8 +650,10 @@ mod tests {
         let m1 = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
             .0
             .unwrap();
-        assert_eq!(m1.junc_cnt, 1);
-        assert_eq!(m1.junctions_slice()[0].strand, SpliceStrand::Reverse);
+        assert_eq!(
+            (m1.junc_cnt, m1.junctions_slice()[0].strand),
+            (1, SpliceStrand::Reverse)
+        );
     }
 
     #[test]

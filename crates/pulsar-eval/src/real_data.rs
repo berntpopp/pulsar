@@ -614,7 +614,8 @@ fn run_geuvadis_chrx_benchmark(
     let (s0, s0_sum) = (&sample_pairs[0], &summaries[0]);
     let mut star_bam = read_bam_fragments(&bam_p, 2)?;
     filter_bam_for_sampled_pairs(&index, s0, max_pairs_per_sample.is_some(), &mut star_bam);
-    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname, false);
+    // ERR188383.Aligned.out.bam is a 4,000-fragment subsample of the 10,000-fragment FASTQ
+    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname, true);
     let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {
         contig_bases: contigs.iter().map(|c| c.seq.len()).sum(),

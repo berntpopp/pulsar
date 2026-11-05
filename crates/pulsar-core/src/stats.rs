@@ -268,16 +268,27 @@ pub(crate) fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
 }
 
 pub(crate) fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
-    let cis_p: Vec<f64> = rows
+    let mut cis_p = vec![1.0; rows.len()];
+    let mut cis_q = vec![1.0; rows.len()];
+    let comp_idx: Vec<usize> = rows
         .iter()
-        .map(|r| {
-            if r.h1_exc + r.h2_exc > 0 {
-                fisher_exact_two_sided_2x2(r.h1_inc, r.h1_exc, r.h2_inc, r.h2_exc)
-            } else {
-                1.0
-            }
+        .enumerate()
+        .filter_map(|(i, r)| (r.h1_exc + r.h2_exc > 0).then_some(i))
+        .collect();
+    let comp_p: Vec<f64> = comp_idx
+        .iter()
+        .map(|&i| {
+            let r = &rows[i];
+            fisher_exact_two_sided_2x2(r.h1_inc, r.h1_exc, r.h2_inc, r.h2_exc)
         })
         .collect();
+    for ((&i, &p), q) in comp_idx
+        .iter()
+        .zip(&comp_p)
+        .zip(benjamini_hochberg_fdr(&comp_p))
+    {
+        (cis_p[i], cis_q[i]) = (p, q);
+    }
     let binom_p: Vec<f64> = rows
         .iter()
         .map(|r| {
@@ -285,7 +296,6 @@ pub(crate) fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
             exact_binomial_two_sided_p(n1, n1 + n2)
         })
         .collect();
-    let cis_q = benjamini_hochberg_fdr(&cis_p);
     let binom_q = benjamini_hochberg_fdr(&binom_p);
     for (i, r) in rows.iter_mut().enumerate() {
         let (n1, n2) = (r.h1_inc + r.h1_exc, r.h2_inc + r.h2_exc);

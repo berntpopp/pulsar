@@ -394,6 +394,25 @@ impl SpliceTensorShard {
             .or_insert_with(|| vec![0i32; TILE_LEN]);
         tile[(pos & TILE_MASK) as usize] += val;
     }
+
+    /// Merge another thread-local [`SpliceTensorShard`] into `self` in place.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        for (&k, &acc) in &other.junctions {
+            let dst = self.junctions.entry(k).or_default();
+            dst.split += acc.split;
+            dst.h1_alt += acc.h1_alt;
+            dst.h2_ref += acc.h2_ref;
+        }
+        for (&tk, src_tile) in &other.delta_tiles {
+            let dst_tile = self
+                .delta_tiles
+                .entry(tk)
+                .or_insert_with(|| vec![0i32; TILE_LEN]);
+            for (d, &s) in dst_tile.iter_mut().zip(src_tile) {
+                *d += s;
+            }
+        }
+    }
 }
 
 /// Reduced genome-wide splice tensor with `O(1)` prefix-summed unspliced coverage tiles.
@@ -420,24 +439,15 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
     let (j_cap, d_cap) = shards.iter().fold((0, 0), |(j, d), s| {
         (j.max(s.junctions.len()), d.max(s.delta_tiles.len()))
     });
-    let mut junctions = FxHashMap::with_capacity_and_hasher(j_cap, FxBuildHasher);
-    let mut merged_deltas = FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher);
+    let mut acc = SpliceTensorShard {
+        cfg: SpliceTensorConfig::default(),
+        junctions: FxHashMap::with_capacity_and_hasher(j_cap, FxBuildHasher),
+        delta_tiles: FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher),
+    };
     for sh in shards {
-        for (&k, &acc) in &sh.junctions {
-            let dst: &mut JunctionAcc = junctions.entry(k).or_default();
-            dst.split += acc.split;
-            dst.h1_alt += acc.h1_alt;
-            dst.h2_ref += acc.h2_ref;
-        }
-        for (&tk, src_tile) in &sh.delta_tiles {
-            let dst_tile = merged_deltas
-                .entry(tk)
-                .or_insert_with(|| vec![0i32; TILE_LEN]);
-            for (d, &s) in dst_tile.iter_mut().zip(src_tile) {
-                *d += s;
-            }
-        }
+        acc.merge_from(sh);
     }
+    let (junctions, mut merged_deltas) = (acc.junctions, acc.delta_tiles);
     let mut tile_keys: Vec<(u8, u32)> = merged_deltas.keys().copied().collect();
     tile_keys.sort_unstable();
     let mut cov_tiles = FxHashMap::with_capacity_and_hasher(tile_keys.len(), FxBuildHasher);
