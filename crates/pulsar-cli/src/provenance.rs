@@ -113,13 +113,31 @@ fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     Ok((out, total_bytes))
 }
 
+#[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
 fn digest_file(path: &Path) -> Option<Value> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "warning: failed to digest provenance input {}: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
     if !meta.file_type().is_file() {
         return None;
     }
-    let file = fs::File::open(path).ok()?;
-    let (sha256, bytes) = sha256_reader(file).ok()?;
+    let (sha256, bytes) = match fs::File::open(path).and_then(sha256_reader) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "warning: failed to digest provenance input {}: {e}",
+                path.display()
+            );
+            return None;
+        }
+    };
     Some(json!({
         "path": path.display().to_string(),
         "sha256": sha256,

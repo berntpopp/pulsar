@@ -376,6 +376,13 @@ fn read_one_fastq_packed(
         })
 }
 
+fn fq_err(path: &Path, detail: &str) -> IoError {
+    IoError::Parse {
+        path: path.to_path_buf(),
+        detail: detail.to_owned(),
+    }
+}
+
 fn read_raw_fastq_block(
     reader: &mut dyn BufRead,
     path: &Path,
@@ -398,16 +405,10 @@ fn read_raw_fastq_block(
     }
     let hdr = trim_ascii_end(&s.hdr);
     if hdr[0] != b'@' {
-        return Err(IoError::Parse {
-            path: path.to_path_buf(),
-            detail: "expected '@' at FASTQ header".to_owned(),
-        });
+        return Err(fq_err(path, "expected '@' at FASTQ header"));
     }
     if normalize_read_id_slice(&hdr[1..]).is_empty() {
-        return Err(IoError::Parse {
-            path: path.to_path_buf(),
-            detail: "FASTQ record has empty read ID after '@'".to_owned(),
-        });
+        return Err(fq_err(path, "FASTQ record has empty read ID after '@'"));
     }
     for buf in [&mut s.seq, &mut s.plus, &mut s.qual] {
         buf.clear();
@@ -418,23 +419,24 @@ fn read_raw_fastq_block(
                 source,
             })?;
         if read_n == 0 {
-            return Err(IoError::Parse {
-                path: path.to_path_buf(),
-                detail: "truncated 4-line FASTQ block".to_owned(),
-            });
+            return Err(fq_err(path, "truncated 4-line FASTQ block"));
         }
     }
     if !trim_ascii_end(&s.plus).starts_with(b"+") {
-        return Err(IoError::Parse {
-            path: path.to_path_buf(),
-            detail: "expected '+' separator line in FASTQ block".to_owned(),
-        });
+        return Err(fq_err(path, "expected '+' separator line in FASTQ block"));
     }
-    if trim_ascii_end(&s.seq).len() != trim_ascii_end(&s.qual).len() {
-        return Err(IoError::Parse {
-            path: path.to_path_buf(),
-            detail: "mismatched FASTQ sequence and quality lengths".to_owned(),
-        });
+    let qual = trim_ascii_end(&s.qual);
+    if trim_ascii_end(&s.seq).len() != qual.len() {
+        return Err(fq_err(
+            path,
+            "mismatched FASTQ sequence and quality lengths",
+        ));
+    }
+    if qual.iter().any(|&q| !matches!(q, b'!'..=b'~')) {
+        return Err(fq_err(
+            path,
+            "FASTQ quality byte outside Phred+33 ASCII range (33..=126)",
+        ));
     }
     Ok(true)
 }
