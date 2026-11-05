@@ -5,8 +5,8 @@
 )]
 
 use crate::aligner::{
-    AlignConfig, IndexLimitError, MAX_INDEX_CONTIGS, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment,
-    VIRTUAL_COORD_BASE, VariantSplicedIndex, align_pair_mates,
+    AlignConfig, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, VariantSplicedIndex,
+    align_pair_mates,
 };
 use crate::index::RefAltCacheBlock;
 pub use crate::realign_myers::{
@@ -326,9 +326,6 @@ const fn base_to_bits(b: u8) -> (u64, u64, bool) {
     }
 }
 
-/// Maximum reference genome length supported by 4-bit shifted `flat_coord` (`53.68 Gbp`, `#39`).
-pub const MAX_SCALED_GENOME_BP: u64 = (VIRTUAL_COORD_BASE as u64) << 4;
-
 /// Split an arbitrary-length read (`PE250`, `PE300`, `AVITI`, `Ultima 400 bp`) into overlapping
 /// `<= 192`-bp [`PackedRead2Bit`] tiles with `SYNCMER_K` (`21 bp`) overlap (`#38`).
 #[must_use]
@@ -356,60 +353,6 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
         start = (start + stride).min(seq.len() - MAX_PACKED_READ_LEN);
     }
     tiles
-}
-
-// ponytail: compute_coord_shift/scale_flat_coord/unscale_flat_coord are not wired into VariantSplicedIndex build/lookup until candidate diagonal verification supports quantization offsets
-/// Compute the minimal coordinate shift `0..=4` so a multi-Gbp reference (`<= 53.68 Gbp`) fits
-/// within 32-bit [`VIRTUAL_COORD_BASE`] inside a 64-byte `PulsarHashBucket` (`#39`).
-///
-/// # Errors
-/// Returns [`IndexLimitError::TooManyContigs`] or [`IndexLimitError::FlatCoordOverflow`] if exceeded.
-pub fn compute_coord_shift(contig_lengths: &[(&str, usize)]) -> Result<u8, IndexLimitError> {
-    if contig_lengths.len() > MAX_INDEX_CONTIGS {
-        return Err(IndexLimitError::TooManyContigs {
-            count: contig_lengths.len(),
-            max: MAX_INDEX_CONTIGS,
-        });
-    }
-    let mut total_bp = 0u64;
-    for &(name, len) in contig_lengths {
-        total_bp = total_bp.saturating_add(len as u64);
-        if total_bp >= MAX_SCALED_GENOME_BP {
-            return Err(IndexLimitError::FlatCoordOverflow {
-                contig: name.to_owned(),
-                next_offset: total_bp,
-                max: VIRTUAL_COORD_BASE,
-            });
-        }
-    }
-    for shift in 0..=4u8 {
-        if (total_bp >> shift) < u64::from(VIRTUAL_COORD_BASE) {
-            return Ok(shift);
-        }
-    }
-    Err(IndexLimitError::FlatCoordOverflow {
-        contig: contig_lengths.last().map_or("", |&(n, _)| n).to_owned(),
-        next_offset: total_bp,
-        max: VIRTUAL_COORD_BASE,
-    })
-}
-
-/// Pack a 64-bit genomic coordinate into a 32-bit `flat_coord` using `coord_shift` (`#39`).
-#[inline]
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "shifted < VIRTUAL_COORD_BASE"
-)]
-pub const fn scale_flat_coord(raw_offset: u64, shift: u8) -> u32 {
-    (raw_offset >> shift) as u32
-}
-
-/// Unpack a 32-bit `flat_coord` back to a 64-bit genomic coordinate using `coord_shift` (`#39`).
-#[inline]
-#[must_use]
-pub const fn unscale_flat_coord(scaled: u32, shift: u8) -> u64 {
-    (scaled as u64) << shift
 }
 
 /// Deduplicate an overlap-scaled edit or ALT-match count across two merged tiles.

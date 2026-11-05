@@ -332,21 +332,12 @@ fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
 }
 
 #[test]
-fn polyploid_coord_shift_and_short_multi_indel_reads() {
+fn short_multi_indel_reads() {
     use pulsar_core::aligner::{
         AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
     };
-    use pulsar_core::realign::{compute_coord_shift, scale_flat_coord, unscale_flat_coord};
     use pulsar_core::seq::mix64;
     use pulsar_core::splicing::SpliceStrand;
-
-    assert_eq!(compute_coord_shift(&[("chr1", 3_088_000_000)]), Ok(0));
-    let wheat = [("chr1A", 8_500_000_000usize), ("chr1B", 8_500_000_000usize)];
-    let shift_wheat = compute_coord_shift(&wheat).unwrap();
-    assert_eq!(shift_wheat, 3);
-    let raw_pos = 16_800_000_000u64;
-    let packed = scale_flat_coord(raw_pos, shift_wheat);
-    assert_eq!(unscale_flat_coord(packed, shift_wheat), raw_pos & !7u64);
 
     let seq: Vec<u8> = (0..1_600u64)
         .map(|i| b"ACGT"[(mix64(i ^ 0x517C_C1B7) & 3) as usize])

@@ -168,23 +168,6 @@ impl RefAltCacheBlock {
         alt_hi: [0; 2],
     };
 
-    /// Pack an ASCII reference chromosome and optional biallelic SNP minor alleles into 64B blocks.
-    #[must_use]
-    pub fn encode_reference_with_snps(ref_seq: &[u8], alt_snps: &[Option<u8>]) -> Vec<Self> {
-        let mut out = vec![Self::ZERO; ref_seq.len().div_ceil(128)];
-        for (pos, &r_base) in ref_seq.iter().enumerate() {
-            let blk = &mut out[pos >> 7];
-            let (w, b) = ((pos & 127) >> 6, pos & 63);
-            let a_base = alt_snps.get(pos).copied().flatten().unwrap_or(r_base);
-            let ((r_lo, r_hi), (a_lo, a_hi)) = (ascii_to_2bit(r_base), ascii_to_2bit(a_base));
-            blk.ref_lo[w] |= r_lo << b;
-            blk.ref_hi[w] |= r_hi << b;
-            blk.alt_lo[w] |= a_lo << b;
-            blk.alt_hi[w] |= a_hi << b;
-        }
-        out
-    }
-
     /// Pack parallel Reference and VCF-ALT ASCII byte slices into 64B blocks across Rayon cores.
     #[must_use]
     pub fn encode_ref_alt_slices(ref_seq: &[u8], alt_seq: &[u8]) -> Vec<Self> {
@@ -233,16 +216,6 @@ impl RefAltCacheBlock {
             (al, ah) = (al | (n.alt_lo[w1] << sh), ah | (n.alt_hi[w1] << sh));
         }
         (rl, rh, al, ah)
-    }
-
-    /// Decode `(ref_ascii, alt_ascii)` at intra-block offset `offset_in_128` (`0..128`).
-    #[must_use]
-    pub const fn base_pair_at(&self, offset_in_128: usize) -> (u8, u8) {
-        let (w, b) = ((offset_in_128 >> 6) & 1, offset_in_128 & 63);
-        (
-            bits_to_ascii((self.ref_lo[w] >> b) & 1, (self.ref_hi[w] >> b) & 1),
-            bits_to_ascii((self.alt_lo[w] >> b) & 1, (self.alt_hi[w] >> b) & 1),
-        )
     }
 }
 
@@ -648,10 +621,6 @@ pub use index_simd::{
     probe_view_coroutined_count, probe_view_sync_count, sa_binary_search_baseline_count,
 };
 
-#[expect(clippy::cast_possible_truncation, reason = "2-bit index < 4")]
-const fn bits_to_ascii(lo: u64, hi: u64) -> u8 {
-    b"ACGT"[((hi << 1) | lo) as usize]
-}
 const fn ascii_to_2bit(b: u8) -> (u64, u64) {
     match b | 0x20 {
         b'c' => (1, 0),

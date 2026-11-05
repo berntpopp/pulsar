@@ -189,13 +189,3 @@ pub(crate) fn harmonic_f1(prec: f64, rec: f64) -> f64 {
         0.0
     }
 }
-
-#[inline]
-pub(crate) fn log_sum_exp(a: f64, b: f64) -> f64 {
-    let hi = a.max(b);
-    if hi == f64::NEG_INFINITY {
-        hi
-    } else {
-        hi + (-(a - b).abs()).exp().ln_1p()
-    }
-}
