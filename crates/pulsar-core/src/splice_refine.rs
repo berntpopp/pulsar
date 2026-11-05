@@ -440,11 +440,14 @@ fn try_rescue_softclip(
     partners_map: &PartnerMap,
     is_right: bool,
 ) -> bool {
-    let Some(&sp) = [aln.spans.first(), aln.spans.last()][usize::from(is_right)] else {
+    let (q_start, q_end) = aln_query_bounds(aln, seq.len());
+    let (base_q, clip) =
+        [(q_start, q_start), (q_end, seq.len().saturating_sub(q_end))][usize::from(is_right)];
+    let Some(&sp) = [aln.spans.first(), aln.spans.last()][usize::from(is_right)]
+        .filter(|_| (5..=24).contains(&clip))
+    else {
         return false;
     };
-    let (q_start, q_end) = aln_query_bounds(aln, seq.len());
-    let base_q = [q_start, q_end][usize::from(is_right)];
     for delta in -4i32..=4i32 {
         let cand = [sp.start, sp.end][usize::from(is_right)].saturating_add_signed(delta);
         let adj_q = base_q.saturating_add_signed(delta as isize);
@@ -532,11 +535,8 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     let (mut fusions, mut bsj_counts) = (Vec::new(), FxHashMap::default());
     for &(r_idx, split_q, seq_len, is_head, ref sub) in &supp_hits {
         if let Some(aln) = alignments.get(r_idx).and_then(Option::as_ref) {
-            let (m, out) = (
-                (r_idx, split_q, seq_len, is_head),
-                (&mut fusions, &mut bsj_counts),
-            );
-            classify_supplementary_split(index, m, (aln, sub), out);
+            let m = (r_idx, split_q, seq_len, is_head);
+            classify_supplementary_split(index, m, (aln, sub), (&mut fusions, &mut bsj_counts));
         }
     }
     let mut circ_rnas: Vec<_> = bsj_counts
@@ -653,11 +653,11 @@ mod tests {
     fn pwm_symmetry_annotated_4bp_microexon_multipass_circrna_and_inverted_supp() {
         let mut fwd = vec![b'C'; 200];
         fwd[58..66].copy_from_slice(b"AGGTAAGT");
-        fwd[124..141].copy_from_slice(b"TTTTTTTCCTCTTAGGA");
+        fwd[125..142].copy_from_slice(b"TTTTTTTCCTCTTAGGA");
         let (rc, st) = (orient_seq(&fwd, true), SpliceStrand::Forward);
         let sf = score_splice_motif_pwm(&fwd, 60, 140, st);
         let sr = score_splice_motif_pwm(&rc, 60, 140, SpliceStrand::Reverse);
-        assert!((sf - sr).abs() < 1e-6);
+        assert!(sf > 10.0 && (sf - sr).abs() < 1e-6);
 
         let r: Vec<u8> = (0..4000).map(|i| b"ACGT"[((i * 997) >> 4) & 3]).collect();
         let exons = vec![(900, 1000), (2000, 2004), (3000, 3100)];
@@ -672,11 +672,12 @@ mod tests {
         }];
         let idx = VariantSplicedIndex::build(&c1, &[], &tx);
         let seq = [&r[900..1000], &r[2000..2004], &r[3000..3100]].concat();
-        let spans = vec![
+        let (s1, s2) = (
             AlignedSpan::new(900, 1000, 100),
             AlignedSpan::new(3000, 3100, 100),
-        ];
-        let junctions = vec![CandidateJunction::new(1000, 3000, 100, 100, st)];
+        );
+        let j1 = CandidateJunction::new(1000, 3000, 100, 100, st);
+        let (spans, junctions) = (vec![s1, s2], vec![j1]);
         let aln = LongReadAlignment {
             spans,
             junctions,
