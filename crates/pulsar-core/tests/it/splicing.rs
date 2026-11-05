@@ -317,6 +317,12 @@ fn f4_editing_filter_ignores_strand() {
         alns.push(Some(s4_aln(vec![s4_sp(2000, 2600)], vec![])));
     }
     let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+    assert_eq!((rep.phase_sets.len(), rep.phased_reads), (0, 0));
+    assert!(
+        alns.iter()
+            .flatten()
+            .all(|a| a.haplotype == HaplotypeTag::Unknown)
+    );
     for pos in [pos_t, pos_c] {
         let p = u32::try_from(pos).unwrap_or(0);
         let v = rep.variants.iter().find(|v| v.pos_0b == p);

@@ -29,3 +29,5 @@ pub mod seq;
 pub mod splice_refine;
 pub mod splicing;
 mod splicing_events;
+pub mod stats;
+pub use stats::*;

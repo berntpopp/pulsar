@@ -258,6 +258,7 @@ fn annotated_cassette_exon_with_skip_reads_and_antisense_juncs_yield_zero_toxic_
     rev_r.key = rev_k;
     let jrows = vec![
         mk_jrow((1_200, 2_500), (20, 10, 10), (30, 20), 0.6),
+        mk_jrow((1_200, 2_480), (8, 4, 4), (30, 8), 0.2),
         mk_jrow((2_600, 5_000), (20, 10, 10), (20, 30), 0.6),
         mk_jrow((1_200, 5_000), (10, 5, 5), (30, 30), 0.2),
         mk_jrow((1_200, 3_000), (12, 1, 0), (30, 12), 0.3),
@@ -267,7 +268,7 @@ fn annotated_cassette_exon_with_skip_reads_and_antisense_juncs_yield_zero_toxic_
     let cands = detect_toxic_exons_and_nmd(&qidx, &jrows, &recs);
     assert!(
         cands.is_empty(),
-        "annotated cassette + antisense pair must be ignored"
+        "annotated cassette (including 20 bp A3SS extension) + antisense pair must be ignored"
     );
 
     // In-frame cryptic candidate with < MIN_ASE_DEPTH on both junc and gene has !nmd_coupled_ase
@@ -370,6 +371,17 @@ fn case_control_nmd_coupled_ase_rejects_upregulated_and_single_low_depth_outlier
         "opposite-phase samples must preserve ASE deviation"
     );
     assert!((calls[2].case_ase_alt_fraction - 0.95).abs() < 1e-9);
+
+    let skew_ctrl: Vec<_> = [0.0, 0.0, 0.0, 100.0]
+        .into_iter()
+        .map(|t| vec![mk_quant_rec("G_SKEW", t, (10, 10), 1.0)])
+        .collect();
+    let skew_case: Vec<_> = [10.0, 10.0, 10.0, 10.0]
+        .into_iter()
+        .map(|t| vec![mk_quant_rec("G_SKEW", t, (10, 10), 1.0)])
+        .collect();
+    let skew_de = compare_case_control_expression(&skew_ctrl, &skew_case);
+    assert!(skew_de[0].log2_fold_change > 0.0 && skew_de[0].t_stat > 0.0);
 }
 
 #[test]
