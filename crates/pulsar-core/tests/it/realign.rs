@@ -121,11 +121,11 @@ fn dual_bitplane_cryptic_splice_detector_finds_patient_vcf_created_gt_ag() {
     ref_seq[40] = b'A';
     ref_seq[41] = b'A';
 
-    let mut snps = vec![None; 128];
-    snps[12] = Some(b'G'); // AT -> GT novel cryptic donor
-    snps[41] = Some(b'G'); // AA -> AG novel cryptic acceptor
+    let mut alt_seq = ref_seq;
+    alt_seq[12] = b'G'; // AT -> GT novel cryptic donor
+    alt_seq[41] = b'G'; // AA -> AG novel cryptic acceptor
 
-    let block = &RefAltCacheBlock::encode_reference_with_snps(&ref_seq, &snps)[0];
+    let block = &RefAltCacheBlock::encode_ref_alt_slices(&ref_seq, &alt_seq)[0];
     let masks = discover_vcf_cryptic_splice_masks(block);
 
     assert_eq!((masks.novel_vcf_donor_gt[0] >> 12) & 1, 1);
@@ -414,4 +414,170 @@ fn oversized_spliced_locus_template_len_clamps_without_oob_panic() {
     let s1 = verify_single_query(&tpl, &q_t1, 0, 10);
     let c1 = verify_bucket_cascade(&tpl, &[q_t1; 8], 0, 10)[0];
     assert_eq!((ora, s1.edit_distance, c1.edit_distance), (1, 1, 1));
+}
+
+#[test]
+fn tiled_short_read_overlap_indel_dedup_unmappable_tile0_and_195bp_tail() {
+    use pulsar_core::aligner::{AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::realign::{align_tiled_short_read, dedup_overlap_u8};
+    use pulsar_core::seq::mix64;
+    use pulsar_core::splicing::SpliceStrand;
+
+    assert_eq!(dedup_overlap_u8(1, 1, 21, 129), 2);
+    assert_eq!(dedup_overlap_u8(1, 1, 189, 192), 1);
+
+    let seq: Vec<u8> = (0..1_600u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x9E37_79B9) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(100, 350), (600, 950)],
+    }];
+    let (idx, cfg) = (
+        VariantSplicedIndex::build(&ctg, &[], &txs),
+        AlignConfig::default(),
+    );
+
+    // #202: 250 bp read with 1 bp deletion in the tile overlap (183) must report r_end_u16() == 250
+    let ov_del_250 = [&seq[600..782], &seq[783..851]].concat();
+    assert_eq!(ov_del_250.len(), 250);
+    let m250 = align_tiled_short_read(&idx, &ov_del_250, &[b'I'; 250], &cfg).unwrap();
+    assert_eq!((m250.indels_u16().0[0], m250.r_end_u16()), ((183, 1), 250));
+
+    // #204: 300 bp read where first 180 bp are N's (Tile 0 unmappable) and Tile 1 maps cleanly
+    let mut unmap_t0 = vec![b'N'; 180];
+    unmap_t0.extend_from_slice(&seq[780..900]);
+    let m_t1 = align_tiled_short_read(&idx, &unmap_t0, &[b'I'; 300], &cfg).unwrap();
+    assert!(m_t1.r_start >= 108);
+    assert_eq!(m_t1.r_end_u16(), 300);
+    assert_eq!(u16::from(m_t1.soft_clipped), u16::from(m_t1.r_start));
+
+    // #204: 400 bp reverse-strand (3-tile) spliced read aligns full-length with r_start == 0, r_end_u16() == 400
+    let fwd_400 = [&seq[150..350], &seq[600..800]].concat();
+    let rc_400: Vec<u8> = fwd_400
+        .iter()
+        .rev()
+        .map(|&b| b"TGAC"[((b >> 1) & 3) as usize])
+        .collect();
+    let m400 = align_tiled_short_read(&idx, &rc_400, &[b'I'; 400], &cfg).unwrap();
+    assert_eq!((m400.is_rc, m400.r_start, m400.r_end_u16()), (true, 0, 400));
+    assert_eq!(m400.soft_clipped, 0);
+
+    // #205: 195 bp read with a mismatch near the 3' end (pos 190) aligns full-length with edit_distance == 1
+    let mut r195 = seq[600..795].to_vec();
+    r195[190] = if r195[190] == b'A' { b'C' } else { b'A' };
+    let m195 = align_tiled_short_read(&idx, &r195, &[b'I'; 195], &cfg).unwrap();
+    assert_eq!(
+        (m195.r_start, m195.r_end_u16(), m195.edit_distance),
+        (0, 195, 1)
+    );
+    assert_eq!(m195.soft_clipped, 0);
+}
+
+#[test]
+fn local_indel_5p_insertion_and_3p_short_tail_probe() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+    };
+    use pulsar_core::seq::mix64;
+
+    let seq: Vec<u8> = (0..1_600u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x517C_C1B7) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &[] as &[IndexTranscript]);
+    let (cfg, empty) = (AlignConfig::default(), PackedRead2Bit::from_ascii(&[], &[]));
+
+    // #206a: 5' insertion of 6 bp at read pos 22 (with 4-bp 3' soft-clip so banded full-read solver defers to 5' probe)
+    let r_ins5 = [&seq[1006..1028], b"ACGTAC", &seq[1028..1146], b"NNNN"].concat();
+    assert_eq!(r_ins5.len(), 150);
+    let m_ins5 = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_ins5, &[b'I'; 150]),
+        &empty,
+        &cfg,
+    )
+    .0
+    .unwrap();
+    assert_eq!(
+        (m_ins5.r_start, m_ins5.r_end, m_ins5.indel_delta),
+        (0, 146, -6)
+    );
+
+    // #206b: 3' 12-bp deletion when m - r1 == 12 (read pos 138 in a 150 bp read)
+    let r_del3 = [&seq[1000..1138], &seq[1150..1162]].concat();
+    assert_eq!(r_del3.len(), 150);
+    let m_del3 = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_del3, &[b'I'; 150]),
+        &empty,
+        &cfg,
+    )
+    .0
+    .unwrap();
+    assert_eq!(
+        (m_del3.r_start, m_del3.r_end, m_del3.indel_delta),
+        (0, 150, 12)
+    );
+}
+
+#[test]
+fn spliced_terminal_overhang_bridge_threshold_and_best_shift() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+    };
+    use pulsar_core::seq::mix64;
+
+    let mut seq: Vec<u8> = (0..1_600u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x517C_C1B7) & 3) as usize])
+        .collect();
+    (seq[350], seq[351], seq[598], seq[599]) = (b'G', b'T', b'A', b'G');
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &[] as &[IndexTranscript]);
+    let (cfg, empty) = (AlignConfig::default(), PackedRead2Bit::from_ascii(&[], &[]));
+
+    // #207: 4-bp random terminal overhang on a de novo spliced read is NOT bridged into a false indel,
+    // while a 12-bp terminal overhang with a real 2-bp deletion IS bridged.
+    let r_overhang = [b"TTTT".as_slice(), &seq[280..350], &seq[600..676]].concat();
+    let m_overhang = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_overhang, &[b'I'; 150]),
+        &empty,
+        &cfg,
+    )
+    .0
+    .unwrap();
+    assert_eq!(
+        (
+            m_overhang.junc_cnt,
+            m_overhang.indel_delta,
+            m_overhang.r_start
+        ),
+        (1, 0, 4)
+    );
+
+    let r_bridged = [&seq[268..280], &seq[282..350], &seq[600..670]].concat();
+    let m_bridged = align_pair_mates(
+        &idx,
+        &PackedRead2Bit::from_ascii(&r_bridged, &[b'I'; 150]),
+        &empty,
+        &cfg,
+    )
+    .0
+    .unwrap();
+    assert_eq!(
+        (m_bridged.junc_cnt, m_bridged.indel_delta, m_bridged.r_start),
+        (1, 2, 0)
+    );
 }

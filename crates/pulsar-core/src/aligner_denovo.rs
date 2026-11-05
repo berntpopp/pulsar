@@ -37,20 +37,24 @@ pub(crate) fn discover_local_indel_diag(
         return None;
     }
     if !is_adapter_3p_at(read, r1) {
+        let mut prev_rp = usize::MAX;
         for off in [4usize, 16] {
-            let rp = r1 + off;
-            if rp + 12 <= m
+            let rp = (r1 + off).min(m.saturating_sub(10));
+            if rp != prev_rp
+                && rp >= r1
+                && rp + 10 <= m
                 && let Some(d2) = probe_shifted_10mer(chr, read, diag1, rp, (-12, 32))
                 && let Ok(rp_u16) = u16::try_from(rp)
             {
                 return Some((d2, rp_u16, true));
             }
+            prev_rp = rp;
         }
     }
     for off in [14usize, 26, 11] {
         if l1 >= off {
             let rp = l1 - off;
-            if let Some(d0) = probe_shifted_10mer(chr, read, diag1, rp, (-32, 12))
+            if let Some(d0) = probe_shifted_10mer(chr, read, diag1, rp, (-32, 22))
                 && let Ok(rp_u16) = u16::try_from(rp)
             {
                 return Some((d0, rp_u16, false));
