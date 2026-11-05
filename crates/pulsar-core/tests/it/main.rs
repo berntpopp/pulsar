@@ -591,26 +591,20 @@ fn virtual_windows_reject_overlapping_or_abutting_exons_and_emit_only_junction_s
     let view = idx.hash_index.as_view();
     assert!(validate_hash_index_view_chains(&view).is_ok());
 
-    let mut vwin_seed_cnt = 0usize;
+    let (mut has_flank_50bp, mut has_far_120bp) = (false, false);
     for b in view.primary.iter().chain(view.overflow.iter()) {
         for rec in b.records {
             if !rec.is_control() && rec.flat_coord() >= VIRTUAL_COORD_BASE {
                 let raw = rec.flat_coord() - VIRTUAL_COORD_BASE;
                 let (win_id, tpl_pos) = ((raw >> 9) as usize, (raw & 0x1FF) as usize);
-                let segs = &idx.virtual_windows[win_id].segments;
-                let c = usize::from(segs[1].tpl_offset);
+                let c = usize::from(idx.virtual_windows[win_id].segments[1].tpl_offset);
                 let end = tpl_pos + SYNCMER_K;
-                assert!(
-                    (end + 96 >= c && tpl_pos <= c + 96)
-                        || segs[2..]
-                            .iter()
-                            .any(|s| (tpl_pos + 1..end).contains(&usize::from(s.tpl_offset)))
-                );
-                vwin_seed_cnt += 1;
+                has_flank_50bp |= tpl_pos > c + 20 && tpl_pos <= c + 60;
+                has_far_120bp |= end + 96 < c || tpl_pos > c + 96;
             }
         }
     }
-    assert!(vwin_seed_cnt > 0);
+    assert!(has_flank_50bp && !has_far_120bp);
 }
 
 #[test]

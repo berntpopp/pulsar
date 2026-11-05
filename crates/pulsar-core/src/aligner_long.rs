@@ -3,7 +3,10 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::aligner::{IndexedChrom, VIRTUAL_COORD_BASE, VariantSplicedIndex, unpack_virtual_coord};
+use crate::aligner::{
+    IndexedChrom, VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat,
+    unpack_virtual_coord,
+};
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 pub use crate::aligner_long_cigar::{
@@ -324,7 +327,7 @@ fn collect_long_seed_hits(
         raw_hits.clear();
         let q = ProbeQuery::new(hash, 0, true);
         let _ = probe_query_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
-        if index.is_whole_genome() && raw_hits.len() > MAX_LONG_SEED_OCC {
+        if index.is_whole_genome() && is_excessive_genomic_repeat(&raw_hits, MAX_LONG_SEED_OCC) {
             continue;
         }
         let orig_r = orig_pos
@@ -487,12 +490,10 @@ fn top_candidate_loci(hits: &[OrientedSeedHit], max_intron_len: u32) -> Vec<(u8,
     ranked.sort_unstable_by_key(|&((cid, is_rc, b), (votes, min_g, _, _))| {
         (core::cmp::Reverse(votes), cid, is_rc, min_g, b)
     });
+    let pad = max_intron_len >> 1;
     let mut out: Vec<(u8, bool, u32, u32)> = Vec::with_capacity(6);
     for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
-        let (lo, hi) = (
-            min_g.saturating_sub(max_intron_len),
-            max_g.saturating_add(max_intron_len),
-        );
+        let (lo, hi) = (min_g.saturating_sub(pad), max_g.saturating_add(pad));
         if !out
             .iter()
             .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)

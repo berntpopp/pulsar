@@ -64,22 +64,18 @@ pub(crate) const fn classify_intron_motif(d0: u8, d1: u8, a0: u8, a1: u8) -> (Sp
     }
 }
 
+/// Single-end donor candidate check (`GT`, `GC`, or reverse-strand `CT`; paired `AT-AC` is checked in [`classify_intron_motif`]).
 #[inline]
 #[must_use]
 pub(crate) const fn is_donor_dinuc(d0: u8, d1: u8) -> bool {
-    matches!(
-        (d0 | 0x20, d1 | 0x20),
-        (b'g', b't' | b'c') | (b'a' | b'c', b't')
-    )
+    matches!((d0 | 0x20, d1 | 0x20), (b'g', b't' | b'c') | (b'c', b't'))
 }
 
+/// Single-end acceptor candidate check (`AG`, `AC`, or reverse-strand `GC`; paired `GT-AT` is checked in [`classify_intron_motif`]).
 #[inline]
 #[must_use]
 pub(crate) const fn is_acceptor_dinuc(a0: u8, a1: u8) -> bool {
-    matches!(
-        (a0 | 0x20, a1 | 0x20),
-        (b'a', b'g' | b'c' | b't') | (b'g', b'c')
-    )
+    matches!((a0 | 0x20, a1 | 0x20), (b'a', b'g' | b'c') | (b'g', b'c'))
 }
 
 /// Haplotype assignment tag from dual-bitplane VCF realignment (`ASE` tracking).

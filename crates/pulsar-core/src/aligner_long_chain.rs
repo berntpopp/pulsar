@@ -688,5 +688,7 @@ mod tests {
         let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
         let c2 = [ec(25, 51, 2000, 2026), ec(31, 55, 4500, 4524)];
         assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (2, 1)));
+        assert!(!is_donor_dinuc(b'A', b'T') && !is_acceptor_dinuc(b'A', b'T'));
+        assert!(classify_intron_motif(b'A', b'T', b'A', b'C').1);
     }
 }
