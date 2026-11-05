@@ -206,15 +206,20 @@ fn pulsar_hash_bucket_64b_layout_mcs_fallback_and_coroutine_parity() {
 fn ref_alt_cache_block_encodes_dual_vcf_alleles_at_half_byte_per_bp() {
     let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\
                     TTTTCCCCGGGGAAAATTTTCCCCGGGGAAAATTTTCCCCGGGGAAAATTTTCCCCGGGGAAAA";
-    let mut snps = vec![None; ref_seq.len()];
-    snps[5] = Some(b'T'); // C -> T SNP at pos 5
-    snps[70] = Some(b'G'); // C -> G SNP at pos 70 (second 64-bp word)
+    let mut alt_seq = ref_seq.to_vec();
+    alt_seq[5] = b'T'; // C -> T SNP at pos 5
+    alt_seq[70] = b'G'; // C -> G SNP at pos 70 (second 64-bp word)
 
-    let blocks = RefAltCacheBlock::encode_reference_with_snps(ref_seq, &snps);
+    let blocks = RefAltCacheBlock::encode_ref_alt_slices(ref_seq, &alt_seq);
     assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].base_pair_at(5), (b'C', b'T'));
-    assert_eq!(blocks[0].base_pair_at(70), (b'C', b'G'));
-    assert_eq!(blocks[0].base_pair_at(0), (b'A', b'A'));
+    let bp_at = |pos: usize| {
+        let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&blocks, pos);
+        let dec = |lo: u64, hi: u64| b"ACGT"[usize::try_from(((hi & 1) << 1) | (lo & 1)).unwrap()];
+        (dec(rl, rh), dec(al, ah))
+    };
+    assert_eq!(bp_at(5), (b'C', b'T'));
+    assert_eq!(bp_at(70), (b'C', b'G'));
+    assert_eq!(bp_at(0), (b'A', b'A'));
 }
 
 #[test]
@@ -543,4 +548,140 @@ fn rna_u_reference_and_windowed_alt_seed_scan_parity() {
     let oracle_hi = build_hash_index_from_seed_chunks(vec![full_seeds], bucket_bits);
     let (v1, v2) = (idx.hash_index.as_view(), oracle_hi.as_view());
     assert_eq!((v1.primary, v1.overflow), (v2.primary, v2.overflow));
+}
+
+#[test]
+fn virtual_windows_reject_overlapping_or_abutting_exons_and_emit_only_junction_seeds() {
+    use pulsar_core::aligner::{
+        IndexContig, IndexTranscript, VIRTUAL_COORD_BASE, VariantSplicedIndex,
+        validate_hash_index_view_chains,
+    };
+    use pulsar_core::seq::{SYNCMER_K, mix64};
+    use pulsar_core::splicing::SpliceStrand;
+
+    let seq: Vec<u8> = (0..4_000u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq,
+    }];
+    let bad_txs = [
+        vec![(500, 1_000), (1_000, 1_500)],
+        vec![(500, 1_100), (1_000, 1_500)],
+    ]
+    .map(|exons| IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons,
+    });
+    assert!(
+        VariantSplicedIndex::build(&ctg, &[], &bad_txs)
+            .virtual_windows
+            .is_empty()
+    );
+
+    let good_tx = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(500, 1_000), (1_500, 2_000)],
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &good_tx);
+    assert_eq!(idx.virtual_windows.len(), 1);
+    let view = idx.hash_index.as_view();
+    assert!(validate_hash_index_view_chains(&view).is_ok());
+
+    let mut vwin_seed_cnt = 0usize;
+    for b in view.primary.iter().chain(view.overflow.iter()) {
+        for rec in b.records {
+            if !rec.is_control() && rec.flat_coord() >= VIRTUAL_COORD_BASE {
+                let raw = rec.flat_coord() - VIRTUAL_COORD_BASE;
+                let (win_id, tpl_pos) = ((raw >> 9) as usize, (raw & 0x1FF) as usize);
+                let segs = &idx.virtual_windows[win_id].segments;
+                assert!(segs[1..].iter().any(|s| {
+                    (tpl_pos + 1..tpl_pos + SYNCMER_K).contains(&usize::from(s.tpl_offset))
+                }));
+                vwin_seed_cnt += 1;
+            }
+        }
+    }
+    assert!(vwin_seed_cnt > 0);
+}
+
+#[test]
+fn validate_hash_index_view_chains_rejects_oob_and_cyclic_overflow() {
+    use pulsar_core::aligner::{
+        IndexLimitError, PulsarHashIndex, VariantSplicedIndex, validate_hash_index_view_chains,
+    };
+
+    let base = PulsarHashIndex {
+        primary: vec![PulsarHashBucket::EMPTY; 64],
+        overflow: vec![PulsarHashBucket::EMPTY; 2],
+    };
+    let mut bad_pri = base.clone();
+    bad_pri.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 2);
+    assert_eq!(
+        validate_hash_index_view_chains(&bad_pri.as_view()),
+        Err(IndexLimitError::OverflowChainExhausted { index: 2, max: 2 })
+    );
+    assert_eq!(
+        VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], bad_pri, 0).unwrap_err(),
+        IndexLimitError::OverflowChainExhausted { index: 2, max: 2 }
+    );
+    let mut cyclic_ov = base;
+    cyclic_ov.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 0);
+    cyclic_ov.overflow[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
+    cyclic_ov.overflow[1].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
+    assert_eq!(
+        validate_hash_index_view_chains(&cyclic_ov.as_view()),
+        Err(IndexLimitError::OverflowChainExhausted { index: 1, max: 2 })
+    );
+    assert_eq!(
+        VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], cyclic_ov, 0).unwrap_err(),
+        IndexLimitError::OverflowChainExhausted { index: 1, max: 2 }
+    );
+}
+
+#[test]
+fn sort_key_low10_encodes_losing_mate_so_distinct_r2_mates_separate() {
+    use pulsar_core::seq::mix64;
+
+    let mk_read = |seed: u64| -> PackedRead2Bit {
+        let seq: Vec<u8> = (0..100u64)
+            .map(|i| b"ACGT"[(mix64(seed * 1_000 + i) & 3) as usize])
+            .collect();
+        PackedRead2Bit::from_ascii(&seq, &[b'I'; 100])
+    };
+    // Pick R1_A with the highest RY pivot hash46 among candidates so it is the winning mate
+    let mut cands: Vec<PackedRead2Bit> = (1..=30).map(mk_read).collect();
+    cands.sort_by_key(|r| extract_fragment_sort_key(r, r, 0).ry_pivot_hash());
+    let r1_a = *cands.last().unwrap();
+    let r2_x = cands[0];
+    let r2_y = cands
+        .iter()
+        .copied()
+        .find(|r| {
+            let kx = extract_fragment_sort_key(&r1_a, &r2_x, 0);
+            let ky = extract_fragment_sort_key(&r1_a, r, 0);
+            kx.ry_pivot_hash() == ky.ry_pivot_hash()
+                && ((kx.flags >> 2) & 0x3FF) != ((ky.flags >> 2) & 0x3FF)
+        })
+        .unwrap();
+
+    let k_ax1 = extract_fragment_sort_key(&r1_a, &r2_x, 1);
+    let k_ay = extract_fragment_sort_key(&r1_a, &r2_y, 2);
+    let k_ax2 = extract_fragment_sort_key(&r1_a, &r2_x, 3);
+    assert_eq!(k_ax1.ry_pivot_hash(), k_ay.ry_pivot_hash());
+    assert_ne!(
+        k_ax1.sort_key, k_ay.sort_key,
+        "distinct losing mates R2_X != R2_Y must produce distinct sort_keys"
+    );
+    assert_eq!(k_ax1.sort_key, k_ax2.sort_key);
+    let mut keys = [k_ax1, k_ay, k_ax2];
+    keys.sort_by_key(|k| (k.sort_key, k.frag_id));
+    assert!(
+        (keys[0].frag_id == 1 && keys[1].frag_id == 3)
+            || (keys[1].frag_id == 1 && keys[2].frag_id == 3),
+        "identical (R1_A, R2_X) duplicates must sort adjacently"
+    );
 }

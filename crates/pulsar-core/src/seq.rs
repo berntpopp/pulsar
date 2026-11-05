@@ -176,7 +176,7 @@ impl PackedRead2Bit {
 #[repr(C, align(16))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BucketSortKey {
-    /// `[63..18]`: 46-bit canonical RY-syncmer hash | `[17..10]`: `stagger_delta` | `[9..0]`: `flank_ry_sketch`.
+    /// `[63..18]`: 46-bit canonical RY-syncmer hash | `[17..10]`: `stagger_delta` | `[9..0]`: `lose_low10`.
     pub sort_key: u64,
     /// Deterministic input-order fragment index.
     pub frag_id: u32,
@@ -229,7 +229,6 @@ pub struct Syncmer2Bit {
 struct RyPivotHit {
     hash46: u64,
     stagger_delta: u8,
-    flank_sketch10: u16,
     is_rc: bool,
 }
 
@@ -248,9 +247,8 @@ pub fn extract_fragment_sort_key(
         (p1, (p2.hash46 & 0x3FFF) as u16, 0u16)
     };
 
-    let sort_key = (win.hash46 << 18)
-        | (u64::from(win.stagger_delta) << 10)
-        | u64::from(win.flank_sketch10 & 0x3FF);
+    let sort_key =
+        (win.hash46 << 18) | (u64::from(win.stagger_delta) << 10) | u64::from(lose_low14 & 0x3FF);
     let flags = (lose_low14 << 2) | (u16::from(win.is_rc) << 1) | is_r2;
 
     BucketSortKey {
@@ -442,7 +440,6 @@ fn fallback_ry_pivot(read: &PackedRead2Bit) -> RyPivotHit {
     RyPivotHit {
         hash46: mix64(canon) & ((1u64 << 46) - 1),
         stagger_delta: 0,
-        flank_sketch10: 0,
         is_rc: false,
     }
 }
@@ -473,7 +470,6 @@ fn eval_ry_syncmer_cand(
     Some(RyPivotHit {
         hash46,
         stagger_delta: canon_pos as u8,
-        flank_sketch10: (mix64(canon ^ (canon_pos as u64)) & 0x3FF) as u16,
         is_rc,
     })
 }
@@ -570,7 +566,6 @@ mod tests {
                 let cand = RyPivotHit {
                     hash46,
                     stagger_delta: canon_pos as u8,
-                    flank_sketch10: (mix64(canon ^ (canon_pos as u64)) & 0x3FF) as u16,
                     is_rc,
                 };
                 if best
@@ -609,16 +604,13 @@ mod tests {
                 let got = best_ry_syncmer_pivot(r);
                 let exp = reference_ry_pivot(r);
                 assert_eq!(
-                    (got.hash46, got.stagger_delta, got.flank_sketch10, got.is_rc),
-                    (exp.hash46, exp.stagger_delta, exp.flank_sketch10, exp.is_rc)
+                    (got.hash46, got.stagger_delta, got.is_rc),
+                    (exp.hash46, exp.stagger_delta, exp.is_rc)
                 );
             }
             let p1 = best_ry_syncmer_pivot(&r1);
             let p2 = best_ry_syncmer_pivot(&r2);
-            assert_eq!(
-                (p1.hash46, p1.stagger_delta, p1.flank_sketch10),
-                (p2.hash46, p2.stagger_delta, p2.flank_sketch10)
-            );
+            assert_eq!((p1.hash46, p1.stagger_delta), (p2.hash46, p2.stagger_delta));
             let k_fwd = extract_fragment_sort_key(&r1, &r2, 42);
             let k_rev = extract_fragment_sort_key(&r2, &r1, 42);
             assert_eq!(k_fwd.sort_key, k_rev.sort_key);
