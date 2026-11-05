@@ -6,9 +6,36 @@
 
 use crate::aligner::IndexLimitError;
 use crate::index::{
-    FULL_TAG_MASK, MCS_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndexView,
-    PulsarHashRecord, SENTINEL_NIBBLE_MASK,
+    FULL_TAG_MASK, MCS_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndex,
+    PulsarHashIndexView, PulsarHashRecord, SENTINEL_NIBBLE_MASK,
 };
+
+/// Probe `queries` synchronously (`MLP = 1` baseline for Smoke Test 2).
+#[must_use]
+pub fn probe_batch_sync(
+    index: &PulsarHashIndex,
+    queries: &[ProbeQuery],
+) -> Vec<Vec<PulsarHashRecord>> {
+    probe_view_sync(index.as_view(), queries)
+}
+
+/// Probe `queries` using an `N`-slot coroutine `_mm_prefetch` state-machine ring + AVX-512 compare.
+#[must_use]
+pub fn probe_batch_coroutined<const RING: usize>(
+    index: &PulsarHashIndex,
+    queries: &[ProbeQuery],
+) -> Vec<Vec<PulsarHashRecord>> {
+    probe_view_coroutined::<RING>(index.as_view(), queries)
+}
+
+/// STAR-style `MLP = 1` sorted suffix-array binary search baseline (14-30 serial DRAM hops/query).
+#[must_use]
+pub fn sa_binary_search_baseline_count(sorted_sa_keys: &[u64], query_hashes: &[u64]) -> usize {
+    query_hashes
+        .iter()
+        .filter(|q| sorted_sa_keys.binary_search(q).is_ok())
+        .count()
+}
 
 /// Result of probing a single 64B `PulsarHashBucket`: bitmask of matching slots (`0..8`) and optional next overflow bucket.
 #[derive(Clone, Copy)]
@@ -306,35 +333,13 @@ unsafe fn probe_view_coroutined_count_avx512<const RING: usize>(
     if view.overflow.is_empty() {
         return probe_primary_pipeline_avx512::<RING>(view.primary, queries);
     }
-    let n_pri = view.primary.len();
     let mut total = 0usize;
-    let mut slots = [EMPTY_SLOT; RING];
-    let (mut next_q, mut active_cnt) = init_coro_ring(view, queries, &mut slots);
-    let mut cursor = 0usize;
-    while active_cnt > 0 {
-        let s = &mut slots[cursor];
-        if s.active {
-            let bi = s.bucket_idx as usize;
-            let bucket = if s.in_overflow {
-                &view.overflow[bi]
-            } else {
-                &view.primary[bi]
-            };
-            // SAFETY: `avx512f` is enabled for this function.
-            let step = unsafe { probe_single_bucket_avx512(bucket, &queries[s.q_idx as usize]) };
-            total += step.match_mask.count_ones() as usize;
-            advance_coro_slot(
-                view,
-                queries,
-                n_pri,
-                step.next_overflow,
-                s,
-                &mut next_q,
-                &mut active_cnt,
-            );
-        }
-        cursor = if cursor + 1 == RING { 0 } else { cursor + 1 };
-    }
+    run_coro_ring::<RING>(view, queries, |_, b, q| {
+        // SAFETY: `avx512f` is enabled for the enclosing function.
+        let step = unsafe { probe_single_bucket_avx512(b, q) };
+        total += step.match_mask.count_ones() as usize;
+        step
+    });
     total
 }
 

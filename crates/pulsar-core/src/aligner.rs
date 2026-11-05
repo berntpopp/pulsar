@@ -13,10 +13,12 @@ pub use crate::aligner_long::{
 };
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 pub use crate::index::{
-    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, RefAltCacheBlock,
-    build_hash_index_from_seed_chunks, probe_query_checked, try_build_hash_index_from_seed_chunks,
+    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, PulsarHashIndexView,
+    RefAltCacheBlock, build_hash_index_from_seed_chunks, compute_num_buckets_log2,
+    probe_query_checked, try_build_hash_index, try_build_hash_index_from_seed_chunks,
     try_cap_high_copy_tag_repeats,
 };
+use crate::index::{finish_hash_index_from_slabs, hash_index_scatter_params, scatter_seed_chunk};
 pub use crate::realign::{
     MAX_SCALED_GENOME_BP, MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read,
     compute_coord_shift, merge_tiled_mate_alignments, scale_flat_coord, split_into_packed_tiles,
@@ -165,15 +167,15 @@ impl VariantSplicedIndex {
         let mut chroms = try_build_indexed_chroms(contigs, snps)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
-        let vwin_seeds = collect_virtual_window_seeds(&virtual_windows);
-        let mut seed_chunks = collect_genomic_syncmer_seeds(&chroms);
-        if !vwin_seeds.is_empty() {
-            seed_chunks.push(vwin_seeds);
-        }
-        let total_seeds: usize = seed_chunks.iter().map(Vec::len).sum();
-        let target_buckets = total_seeds.div_ceil(4).next_power_of_two().max(64);
-        let bucket_bits = target_buckets.trailing_zeros().clamp(6, 28);
-        let hash_index = try_build_hash_index_from_seed_chunks(seed_chunks, bucket_bits)?;
+        let total_seeds: usize = map_seed_batches(&chroms, &virtual_windows, <[RawSeed]>::len)
+            .into_iter()
+            .sum();
+        let bucket_bits = compute_num_buckets_log2(total_seeds);
+        let (mask, local_bits, sharded) = hash_index_scatter_params(total_seeds, bucket_bits);
+        let slabs = map_seed_batches(&chroms, &virtual_windows, |raw| {
+            scatter_seed_chunk(raw, mask, local_bits)
+        });
+        let hash_index = finish_hash_index_from_slabs(slabs, bucket_bits, sharded)?;
         Ok(Self {
             chroms,
             virtual_windows,
@@ -248,15 +250,18 @@ impl VariantSplicedIndex {
     }
 }
 
-fn validate_hash_index_chains(hi: &PulsarHashIndex) -> Result<(), IndexLimitError> {
-    let ov_len = hi.overflow.len();
-    let bad_pri = hi.primary.iter().find_map(|b| {
+/// Validate that all primary and overflow `CHAIN_BLOOM32` indices in `view` are in-bounds and strictly acyclic.
+pub fn validate_hash_index_view_chains(
+    view: &PulsarHashIndexView<'_>,
+) -> Result<(), IndexLimitError> {
+    let ov_len = view.overflow.len();
+    let bad_pri = view.primary.iter().find_map(|b| {
         b.records[7]
             .as_chain_bloom()
             .map(|(_, i)| i)
             .filter(|&i| i >= ov_len)
     });
-    let bad_ov = hi.overflow.iter().enumerate().find_map(|(i, ov)| {
+    let bad_ov = view.overflow.iter().enumerate().find_map(|(i, ov)| {
         ov.records[7]
             .as_chain_bloom()
             .map(|(_, n)| n)
@@ -269,6 +274,10 @@ fn validate_hash_index_chains(hi: &PulsarHashIndex) -> Result<(), IndexLimitErro
         });
     }
     Ok(())
+}
+
+fn validate_hash_index_chains(index: &PulsarHashIndex) -> Result<(), IndexLimitError> {
+    validate_hash_index_view_chains(&index.as_view())
 }
 
 #[inline]
@@ -382,58 +391,63 @@ fn populate_annotated_junction_tables(chroms: &mut [IndexedChrom], txs: &[IndexT
     for chr in chroms {
         chr.annotated_donors
             .sort_unstable_by_key(|&(d, a, s)| (d, a, s as u8));
-        chr.annotated_donors
-            .dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+        chr.annotated_donors.dedup();
         chr.annotated_acceptors
             .sort_unstable_by_key(|&(a, d, s)| (a, d, s as u8));
-        chr.annotated_acceptors
-            .dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+        chr.annotated_acceptors.dedup();
     }
 }
 
 type RawSeed = (u64, u8, u32, bool);
 
-fn collect_genomic_syncmer_seeds(chroms: &[IndexedChrom]) -> Vec<Vec<RawSeed>> {
-    let mut seed_chunks = Vec::with_capacity(chroms.len() + 1);
-    for chr in chroms {
-        if chr.ref_seq.len() < SYNCMER_K {
-            continue;
-        }
-        let max_starts = chr.ref_seq.len() - SYNCMER_K + 1;
-        let n_slabs = max_starts.div_ceil(GENOMIC_SLAB_STRIDE);
-        let slab_vecs: Vec<Vec<RawSeed>> = (0..n_slabs)
+fn map_seed_batches<T: Send>(
+    chroms: &[IndexedChrom],
+    windows: &[VirtualTranscriptWindow],
+    f: impl Fn(&[RawSeed]) -> T + Sync,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for chr in chroms.iter().filter(|c| c.ref_seq.len() >= SYNCMER_K) {
+        let max_s = chr.ref_seq.len() - SYNCMER_K + 1;
+        let n_slabs = max_s.div_ceil(GENOMIC_SLAB_STRIDE);
+        let batch: Vec<T> = (0..n_slabs.div_ceil(64))
             .into_par_iter()
-            .map(|si| extract_slab_seeds(chr, si * GENOMIC_SLAB_STRIDE, max_starts))
+            .map(|bi| {
+                let (s0, s1) = (bi * 64, ((bi + 1) * 64).min(n_slabs));
+                let mut raw = Vec::with_capacity((s1 - s0) * (GENOMIC_SLAB_STRIDE >> 2));
+                for si in s0..s1 {
+                    extract_slab_seeds_into(chr, si * GENOMIC_SLAB_STRIDE, max_s, &mut raw);
+                }
+                f(&raw)
+            })
             .collect();
-        seed_chunks.push(slab_vecs.into_iter().flatten().collect());
+        out.extend(batch);
     }
-    seed_chunks
+    let vwin: Vec<T> = windows
+        .par_chunks(4_096)
+        .enumerate()
+        .map(|(ci, ch)| {
+            let (mut raw, mut sync_buf) = (Vec::with_capacity(ch.len() * 6), Vec::new());
+            for (off, win) in ch.iter().enumerate() {
+                if let Ok(win_id) = u32::try_from(ci * 4_096 + off) {
+                    collect_single_window_seeds(win, win_id, &mut sync_buf, &mut raw);
+                }
+            }
+            f(&raw)
+        })
+        .collect();
+    out.extend(vwin);
+    out
 }
 
-fn extract_slab_seeds(chr: &IndexedChrom, start: usize, max_starts: usize) -> Vec<RawSeed> {
-    let emit_limit = GENOMIC_SLAB_STRIDE.min(max_starts - start);
+fn extract_slab_seeds_into(chr: &IndexedChrom, start: usize, max_s: usize, out: &mut Vec<RawSeed>) {
+    let emit_limit = GENOMIC_SLAB_STRIDE.min(max_s - start);
     let end = (start + emit_limit + SYNCMER_K - 1).min(chr.ref_seq.len());
-    let ref_slice = &chr.ref_seq[start..end];
-    let flat_base = chr
-        .flat_offset
-        .saturating_add(u32::try_from(start).unwrap_or(0));
-
-    let mut out = Vec::with_capacity((emit_limit >> 2) + 16);
-    scan_ascii_syncmers_into(
-        ref_slice,
-        emit_limit,
-        flat_base,
-        VIRTUAL_COORD_BASE,
-        &mut out,
-    );
-
-    if !chr.alt_seq.is_empty() {
-        let alt_slice = &chr.alt_seq[start..end];
-        if alt_slice != ref_slice {
-            scan_alt_diff_windows(ref_slice, alt_slice, emit_limit, flat_base, &mut out);
-        }
+    let ref_s = &chr.ref_seq[start..end];
+    let flat_b = chr.flat_offset + u32::try_from(start).unwrap_or(0);
+    scan_ascii_syncmers_into(ref_s, emit_limit, flat_b, VIRTUAL_COORD_BASE, out);
+    if !chr.alt_seq.is_empty() && chr.alt_seq[start..end] != *ref_s {
+        scan_alt_diff_windows(ref_s, &chr.alt_seq[start..end], emit_limit, flat_b, out);
     }
-    out
 }
 
 fn scan_alt_diff_windows(
@@ -524,6 +538,9 @@ fn append_tx_spliced_windows(
     seg_buf: &mut Vec<TemplateExonSeg>,
     out: &mut Vec<VirtualTranscriptWindow>,
 ) {
+    if tx.exons.len() < 2 || tx.exons.windows(2).any(|w| w[0].1 >= w[1].0) {
+        return;
+    }
     let chr_len = chr.ref_seq.len();
     let mut raw: Vec<(usize, usize)> = tx
         .exons
@@ -607,25 +624,6 @@ fn slice_window_segments_into(
     }
 }
 
-fn collect_virtual_window_seeds(windows: &[VirtualTranscriptWindow]) -> Vec<RawSeed> {
-    let chunk_vecs: Vec<Vec<RawSeed>> = windows
-        .par_chunks(1_024)
-        .enumerate()
-        .map(|(c_idx, chunk)| {
-            let base = c_idx * 1_024;
-            let mut local = Vec::with_capacity(chunk.len() * 6);
-            let mut sync_buf = Vec::new();
-            for (off, win) in chunk.iter().enumerate() {
-                if let Ok(win_id) = u32::try_from(base + off) {
-                    collect_single_window_seeds(win, win_id, &mut sync_buf, &mut local);
-                }
-            }
-            local
-        })
-        .collect();
-    chunk_vecs.into_iter().flatten().collect()
-}
-
 fn collect_single_window_seeds(
     win: &VirtualTranscriptWindow,
     win_id: u32,
@@ -675,16 +673,11 @@ fn append_vwin_chunk_seeds(
 }
 
 fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
-    let Some(s1) = segs.get(1) else { return false };
     let end = pos + k;
-    let c = segs
-        .iter()
-        .find(|s| usize::from(s.tpl_offset) == VWIN_HALF)
-        .map_or(usize::from(s1.tpl_offset), |_| VWIN_HALF);
-    (end + 96 >= c && pos <= c + 96)
-        || segs[1..]
-            .iter()
-            .any(|s| (pos + 1..end).contains(&usize::from(s.tpl_offset)))
+    segs.get(1..).is_some_and(|s| {
+        s.iter()
+            .any(|e| (pos + 1..end).contains(&usize::from(e.tpl_offset)))
+    })
 }
 
 #[inline]
