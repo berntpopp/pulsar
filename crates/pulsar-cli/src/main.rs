@@ -628,9 +628,9 @@ fn exec_h9(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let r: H9LargeCohortReport = run_h9_large_cohort_validation(&opts.repo_root, opts.scale)?;
     let spec = ArtifactSpec {
         stem: "H9_large_scale_cohorts",
-        title: "H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `252K+` Transcripts) & 20-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `Geuvadis`)",
+        title: "H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` Transcripts) & 700-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `1000G` + `Geuvadis` + `MAGE`)",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h9",
-        seed: "Deterministic single-index 20-sample cohort + GIAB HG002 v4.2.1 StrandSeq+Trio truth",
+        seed: "Deterministic single-index 700-sample cohort (3 HG002 dRNA + 100 Long-Read + 595 Short-Read) + GIAB HG002 v4.2.1 StrandSeq+Trio truth",
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };

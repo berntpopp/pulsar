@@ -4,7 +4,9 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::aligner::{VIRTUAL_COORD_BASE, VariantSplicedIndex, unpack_virtual_coord};
+use crate::aligner::{
+    VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
+};
 use crate::aligner_denovo::{
     dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
 };
@@ -527,13 +529,8 @@ fn collect_seed_hits(
     for (sm_idx, sm) in scratch.syncmers.iter().enumerate() {
         scratch.raw_hits.clear();
         let q = ProbeQuery::new(sm.canonical_hash, 0, true);
-        let cnt = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
-        if cnt > MAX_SEED_OCCURRENCES
-            && scratch
-                .raw_hits
-                .get(7)
-                .is_some_and(|r| r.flat_coord() < VIRTUAL_COORD_BASE)
-        {
+        let _ = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
+        if is_excessive_genomic_repeat(&scratch.raw_hits, MAX_SEED_OCCURRENCES) {
             continue;
         }
         #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]

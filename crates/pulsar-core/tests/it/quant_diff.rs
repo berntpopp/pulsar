@@ -519,3 +519,89 @@ fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
     );
     assert!(rep.indels.iter().all(|d| d.strand == SpliceStrand::Forward));
 }
+
+#[test]
+fn close_neighbor_het_snps_3bp_apart_and_multi_isoform_constitutive_exon_seeding() {
+    use crate::aligner_long::{idx as s4_idx, make_aln as s4_aln, sp as s4_sp};
+    use pulsar_core::aligner::{AlignConfig, align_long_read, align_pair_mates};
+    use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
+    use pulsar_core::seq::PackedRead2Bit;
+
+    let mut state = 0x9E37_79B9_usize;
+    let mut r: Vec<u8> = (0..30_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b"ACGT"[state & 3]
+        })
+        .collect();
+    r[1_200..1_215].copy_from_slice(b"ATCGATGCTAGTCGA");
+    r[1_500..1_515].copy_from_slice(b"GCTAGTCATCGATGC");
+    let mut txs = Vec::new();
+    for i in 0..34u32 {
+        let acc = 2_000 + i * 500;
+        r[1_598..1_600].copy_from_slice(b"GT");
+        r[(acc as usize - 2)..acc as usize].copy_from_slice(b"AG");
+        txs.push(vec![(1_000, 1_600), (acc, acc + 300)]);
+    }
+    let mut index = s4_idx(&r, &txs, SpliceStrand::Forward);
+    index.total_seeds = 50_000_001;
+    let r1 = PackedRead2Bit::from_ascii(&r[1_420..1_520], &[b'I'; 100]);
+    let r2 = PackedRead2Bit::from_ascii(&r[1_490..1_590], &[b'I'; 100]).revcomp();
+    let (m1, m2) = align_pair_mates(&index, &r1, &r2, &AlignConfig::default());
+    assert_eq!(m1.map(|m| m.start_pos()), Some(1_420));
+    assert_eq!(m2.map(|m| m.start_pos()), Some(1_490));
+
+    let l_aln = align_long_read(&index, &r[1_460..1_595], &AlignConfig::default());
+    assert_eq!(l_aln.as_ref().map(|a| a.start), Some(1_460));
+    index.total_seeds = 0;
+
+    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    for i in 0..12 {
+        let mut s = r[1_050..1_580].to_vec();
+        if i < 6 {
+            s[1_205 - 1_050] = b'A';
+        } else {
+            s[1_208 - 1_050] = b'C';
+        }
+        if i < 4 {
+            s[1_505 - 1_050] = b'A';
+            if i >= 2 {
+                s[1_507 - 1_050] = if i == 2 { b'G' } else { b'C' };
+            }
+        }
+        let q_len = u32::try_from(s.len()).unwrap_or(0);
+        reads.push(s);
+        let mut a = s4_aln(vec![s4_sp(1_050, 1_580)], vec![]);
+        a.q_end = q_len;
+        alns.push(Some(a));
+    }
+    let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+    let pos_list: Vec<u32> = rep.variants.iter().map(|v| v.pos_0b).collect();
+    assert!(pos_list.contains(&1_205) && pos_list.contains(&1_208));
+    assert!(!pos_list.contains(&1_505));
+}
+
+#[test]
+fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
+    use pulsar_core::aligner::{VIRTUAL_COORD_BASE, is_excessive_genomic_repeat};
+    use pulsar_core::index::PulsarHashRecord;
+    let mk_hits = |n_gen: usize, n_virt: usize| -> Vec<PulsarHashRecord> {
+        (0..n_gen)
+            .map(|i| PulsarHashRecord::new_hit(1, 0, false, u32::try_from(i).unwrap_or(0)))
+            .chain((0..n_virt).map(|i| {
+                PulsarHashRecord::new_hit(
+                    1,
+                    0,
+                    false,
+                    VIRTUAL_COORD_BASE + u32::try_from(i).unwrap_or(0),
+                )
+            }))
+            .collect()
+    };
+    assert!(!is_excessive_genomic_repeat(&mk_hits(0, 33), 32));
+    assert!(!is_excessive_genomic_repeat(&mk_hits(7, 26), 32));
+    assert!(is_excessive_genomic_repeat(&mk_hits(8, 25), 32));
+    assert!(!is_excessive_genomic_repeat(&mk_hits(8, 24), 32));
+}

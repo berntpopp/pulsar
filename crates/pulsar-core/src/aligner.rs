@@ -18,7 +18,9 @@ pub use crate::index::{
     probe_query_checked, try_build_hash_index, try_build_hash_index_from_seed_chunks,
     try_cap_high_copy_tag_repeats,
 };
-use crate::index::{finish_hash_index_from_slabs, hash_index_scatter_params, scatter_seed_chunk};
+use crate::index::{
+    PulsarHashRecord, finish_hash_index_from_slabs, hash_index_scatter_params, scatter_seed_chunk,
+};
 pub use crate::realign::{
     MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
     split_into_packed_tiles,
@@ -637,9 +639,8 @@ fn collect_single_window_seeds(
         win.template.alt_lo != win.template.ref_lo || win.template.alt_hi != win.template.ref_hi;
     let n_chunks = (tpl_len - SYNCMER_K + 1).div_ceil(VWIN_CHUNK_STRIDE);
     for ci in 0..n_chunks {
-        let start = ci * VWIN_CHUNK_STRIDE;
+        let (start, is_last) = (ci * VWIN_CHUNK_STRIDE, ci + 1 == n_chunks);
         let len = (tpl_len - start).min(VWIN_CHUNK_LEN);
-        let is_last = ci + 1 == n_chunks;
         append_vwin_chunk_seeds(win, win_id, (start, len, is_last, false), sync_buf, seeds);
         if has_alt {
             append_vwin_chunk_seeds(win, win_id, (start, len, is_last, true), sync_buf, seeds);
@@ -650,20 +651,17 @@ fn collect_single_window_seeds(
 fn append_vwin_chunk_seeds(
     win: &VirtualTranscriptWindow,
     win_id: u32,
-    chunk: (usize, usize, bool, bool),
+    (start, len, is_last, use_alt): (usize, usize, bool, bool),
     sync_buf: &mut Vec<Syncmer2Bit>,
     seeds: &mut Vec<RawSeed>,
 ) {
-    let (start, len, is_last, use_alt) = chunk;
-    let packed = win.template.decode_chunk(start, len, use_alt);
-    extract_2bit_syncmers_into(&packed, sync_buf);
+    extract_2bit_syncmers_into(&win.template.decode_chunk(start, len, use_alt), sync_buf);
     for &sm in &*sync_buf {
         let r = usize::from(sm.pos);
-        let tpl_pos = start + r;
         if (r < VWIN_CHUNK_STRIDE || is_last)
-            && spans_virtual_junction(&win.segments, tpl_pos, SYNCMER_K)
-            && (!use_alt || win.template.has_snp_in(tpl_pos, SYNCMER_K))
-            && let Ok(tp_u16) = u16::try_from(tpl_pos)
+            && spans_virtual_junction(&win.segments, start + r, SYNCMER_K)
+            && (!use_alt || win.template.has_snp_in(start + r, SYNCMER_K))
+            && let Ok(tp_u16) = u16::try_from(start + r)
             && let Some(coord) = pack_virtual_coord(win_id, tp_u16)
         {
             seeds.push((sm.canonical_hash, 0, coord, sm.is_revcomp));
@@ -671,14 +669,25 @@ fn append_vwin_chunk_seeds(
     }
 }
 
+/// True when a seed exceeds `max_occ` total hits and at least 8 of the probed hits are linear genomic loci.
+/// Genomic contig slabs are scattered before virtual splice windows, so genomic hits precede virtual hits in bucket order.
+#[inline]
+#[must_use]
+pub fn is_excessive_genomic_repeat(hits: &[PulsarHashRecord], max_occ: usize) -> bool {
+    hits.len() > max_occ
+        && hits
+            .iter()
+            .filter(|r| r.flat_coord() < VIRTUAL_COORD_BASE)
+            .count()
+            >= 8
+}
+
 fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
     let end = pos + k;
-    let c = segs.get(1).map_or(200, |e| usize::from(e.tpl_offset));
-    (end + 96 >= c && pos <= c + 96)
-        || segs.get(2..).is_some_and(|s| {
-            s.iter()
-                .any(|e| (pos + 1..end).contains(&usize::from(e.tpl_offset)))
-        })
+    segs.get(1..).is_some_and(|s| {
+        s.iter()
+            .any(|e| end + 96 >= usize::from(e.tpl_offset) && pos <= usize::from(e.tpl_offset) + 96)
+    })
 }
 
 #[inline]
