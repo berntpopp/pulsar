@@ -20,9 +20,8 @@ pub use crate::index::{
 };
 use crate::index::{finish_hash_index_from_slabs, hash_index_scatter_params, scatter_seed_chunk};
 pub use crate::realign::{
-    MAX_SCALED_GENOME_BP, MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read,
-    compute_coord_shift, merge_tiled_mate_alignments, scale_flat_coord, split_into_packed_tiles,
-    unscale_flat_coord,
+    MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
+    split_into_packed_tiles,
 };
 use crate::seq::{SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;

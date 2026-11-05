@@ -18,8 +18,6 @@ pub use crate::phasing_eval::{LocusAgreementMetrics, compute_locus_agreement};
 pub use crate::truth_eval::{JunctionSetComparison, compute_junction_set_comparison};
 pub(crate) use crate::{harmonic_f1, ln_gamma, ratio_f64};
 
-const _: fn(f64, f64) -> f64 = crate::log_sum_exp;
-
 /// Canonical method label for the multi-sample Intron-Jaccard outlier caller (`#10`).
 pub const INTRON_JACCARD_SCREEN_LABEL: &str = "Intron-Jaccard Beta-Binomial Screen";
 

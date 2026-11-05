@@ -98,7 +98,7 @@ During background `zlib-rs` / `zstd` FASTQ ingestion of **in-memory micro-batche
    - Following `strobealign` (`syncmers.rs`), setting $t = (k - s)/2 + 1 = 4$ (requiring the minimum canonical 15-mer among the 7 constituent 15-mers of a 21-mer to sit at center index `3`) guarantees **exact forward/reverse-complement positional symmetry** and uniform $1/7$ density without minimizer clumping.
 3. **Phred-Gated Pivot Selection + Stagger Offset (`Clumpify` + `Chromap` Synthesis)**:
    - Across `[border=8 .. L-8)` of the fragment, select the **extremal canonical syncmer** whose 21-bp span has `(hq_mask & span_mask) == span_mask` (preventing sequencing-error $k$-mers from scattering reads out of hot buckets) and non-homopolymer entropy (`AT-balanced` permutation from `10X rust-pseudoaligner` preventing poly-A bucket overload).
-   - **Mate-Pair Integrity:** Both mates $(R_1, R_2)$ stay together in a single `FragmentDescriptor` routed by $\max(\text{pivot}(R_1), \text{pivot}(R_2))$, recording `anchor_mate` (`0` or `1`), `canonical_flip` (`0` or `1`), `stagger_delta: u8` (offset of the pivot syncmer from the 5' end of the canonicalized anchor mate, $0 \dots 129$), and a **16-bit RY SimHash sketch** of the flanking 64-bp window (`flank_ry_sketch: u16`).
+   - **Mate-Pair Integrity:** Both mates $(R_1, R_2)$ stay together in a single `FragmentDescriptor` routed by $\max(\text{pivot}(R_1), \text{pivot}(R_2))$, recording `anchor_mate` (`0` or `1`), `canonical_flip` (`0` or `1`), `stagger_delta: u8` (offset of the pivot syncmer from the 5' end of the canonicalized anchor mate, $0 \dots 129$), and the **low 10 bits of the losing mate's pivot hash** (`lose_low10: u16`) so identical $(R_1, R_2)$ duplicates sort adjacently.
 
 ### 3.3 Two-Tier CCD-Pinned Lock-Free Radix Scatter (Zero Cross-CCD Atomic Contention)
 Under Zipfian RNA-seq skew, a single ribosomal or mitochondrial bucket can receive $>2\%$ of all reads ($>40,000$ pairs in a 2M batch). Pushing directly into a shared `DashMap` or global atomic ring buffer causes catastrophic **cross-CCD L3 cache-line ping-pong (~80 ns per `LOCK CMPXCHG` over Zen 5's GMI3 Infinity Fabric)**. PULSAR eliminates contention completely via **Two-Stage Radix Scatter + Heavy-Hitter Work-Stealing**:
@@ -109,7 +109,7 @@ Under Zipfian RNA-seq skew, a single ribosomal or mitochondrial bucket can recei
 #[repr(C, align(16))]
 #[derive(Copy, Clone)]
 pub struct BucketSortKey {
-    /// [63..18]: 46-bit canonical RY-Syncmer hash | [17..10]: 8-bit stagger_delta | [9..0]: 10-bit flank_ry_sketch
+    /// [63..18]: 46-bit canonical RY-Syncmer hash | [17..10]: 8-bit stagger_delta | [9..0]: 10-bit lose_low10
     pub sort_key: u64,
     /// [31..0]: batch_fragment_id (preserves deterministic input-order BAM emission!)
     pub frag_id: u32,
@@ -122,13 +122,13 @@ const _: () = assert!(core::mem::size_of::<BucketSortKey>() == 16);
 ```
 
 1. **Phase 1A (Lock-Free Thread-Local Partitioning):** Each ingestion thread $t \in [0..T)$ owns 4,096 ($2^{12}$) private 64B-aligned write cursors buffered in L1d/L2 (`4096 × 64B = 256 KiB` write-combining staging ring in 1 MiB L2, flushed via non-temporal/cache-line block copies), partitioning its chunk of `BucketSortKey`s by `bucket_id = ry_pivot_hash >> 52` with **zero atomic instructions**.
-2. **Phase 1B (Heavy-Hitter Sub-Sharding & CCD Locality):** Each of the 4,096 logical buckets computes total size `N_b = sum_t count[t][b]`. Any **super-hot bucket** (`N_b > 4,096` fragments, e.g., `MT-RNR2` or `EEF1A1`) is **NOT** serialized onto a single victim thread; instead, its secondary radix byte (`flank_ry_sketch` / `mate_pivot_low14`) splits it into virtual sub-buckets distributed across threads **within the same 8-core Zen 5 CCD**, keeping the shared `LocusTemplate` hot in that CCD's 32 MiB L3 slice while eliminating tail-latency stragglers!
+2. **Phase 1B (Heavy-Hitter Sub-Sharding & CCD Locality):** Each of the 4,096 logical buckets computes total size `N_b = sum_t count[t][b]`. Any **super-hot bucket** (`N_b > 4,096` fragments, e.g., `MT-RNR2` or `EEF1A1`) is **NOT** serialized onto a single victim thread; instead, its secondary radix byte (`lose_low10` / `mate_pivot_low14`) splits it into virtual sub-buckets distributed across threads **within the same 8-core Zen 5 CCD**, keeping the shared `LocusTemplate` hot in that CCD's 32 MiB L3 slice while eliminating tail-latency stragglers!
 
 ---
 
 ## 4. Pillar II: Abridged Alignment — Consensus Template + Horizontal Zen 5 AVX-512 Realignment Cascade
 
-Once a bucket (or sub-bucket) is sorted in L2 cache by `sort_key = (ry_pivot_hash, stagger_delta, flank_ry_sketch)`, **identical and staggered quasi-identical reads from the same transcript isoform sit contiguously, phase-aligned by `stagger_delta`**.
+Once a bucket (or sub-bucket) is sorted in L2 cache by `sort_key = (ry_pivot_hash, stagger_delta, lose_low10)`, **identical and staggered quasi-identical reads from the same transcript isoform sit contiguously, phase-aligned by `stagger_delta`**.
 
 ### 4.1 Bucket Anchor Alignment & Post-Chaining Spliced `LocusTemplate` Synthesis
 Instead of caching *pre-DP candidate lists* like `Chromap` (which still runs scalar/Farrar DP on every cached read and invalidates on 1 error), PULSAR executes full global graph/index lookup **ONLY on the first unverified exemplar read of each distinct `ry_pivot_hash` cluster**:
@@ -354,7 +354,7 @@ pub fn two_stage_radix_bin_batch(
     // RY-syncmer pivot + stagger_delta, stages into L2-resident `[CacheAlignedStagingBlock; 4096]`
     // (256 KiB/thread), and flushes full 64B blocks to thread-owned `tl_out[t]` slabs.
     // Barrier 1: Prefix-sum `counts[t][b]` (4096 x 32 u32s = 512 KiB, < 50 us).
-    // Heavy-Hitter Split: Any bucket with `total[b] > 4096` splits on `sort_key[9..0]` (flank_ry_sketch)
+    // Heavy-Hitter Split: Any bucket with `total[b] > 4096` splits on `sort_key[9..0]` (lose_low10)
     // into <= 4,096-item sub-tasks pinned to a single CCD; each thread runs 8-bit LSB radix sort in L2.
     todo!()
 }
