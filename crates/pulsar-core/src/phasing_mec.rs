@@ -71,11 +71,8 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     for obs in read_obs.iter().filter(|o| o.len() >= 2) {
         for i in 0..obs.len() {
             for j in (i + 1)..obs.len().min(i + 12) {
-                let ((u, au), (v, av)) = if obs[i].0 <= obs[j].0 {
-                    (obs[i], obs[j])
-                } else {
-                    (obs[j], obs[i])
-                };
+                let ((u, au), (v, av)) =
+                    [(obs[j], obs[i]), (obs[i], obs[j])][usize::from(obs[i].0 <= obs[j].0)];
                 if variants[u].chrom_id == variants[v].chrom_id
                     && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 100_000
                 {
@@ -114,6 +111,9 @@ fn prune_non_het_edges_and_resolve(
             variants[u].class == VariantClass::GermlineHet
                 && variants[v].class == VariantClass::GermlineHet
         });
+        if neighbors.is_empty() {
+            variants[u].linkage_r2 = 0.0;
+        }
     }
     for v in variants.iter_mut() {
         (v.phase_set_1b, v.alt_on_hap1) = (None, false);
@@ -445,11 +445,7 @@ fn assign_reads_to_phase_sets(
                 continue;
             }
             let (is_m, ps) = v.phase_set_1b.map_or((false, v.pos_0b + 1), |p| (true, p));
-            let m_h1 = if is_m {
-                is_alt == v.alt_on_hap1
-            } else {
-                is_alt
-            };
+            let m_h1 = [is_alt, is_alt == v.alt_on_hap1][usize::from(is_m)];
             if let Some((_, h1, h2)) = ps_votes.iter_mut().find(|(k, _, _)| *k == (is_m, ps)) {
                 (*h1, *h2) = (*h1 + i32::from(m_h1), *h2 + i32::from(!m_h1));
             } else {
@@ -553,7 +549,7 @@ pub(crate) fn compute_asj_table(
                 .min_by_key(|&&p| p.abs_diff(d))
                 .map_or(ps, |&p| p + 1)
         });
-        if d.abs_diff(anchor_snp) > 100_000 {
+        if d.abs_diff(anchor_snp.saturating_sub(1)) > 100_000 {
             continue;
         }
         rows.push(AlleleSpecificJunction {
