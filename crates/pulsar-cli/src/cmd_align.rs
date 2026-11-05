@@ -10,16 +10,16 @@ use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_core::phasing::{NativePhasingReport, phase_long_alignments};
+use pulsar_core::phasing::phase_long_alignments;
 use pulsar_core::splice_refine::refine_long_cohort_splicing;
 use pulsar_eval::load_or_build_spliced_index;
+use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::FastaContig;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 use pulsar_io::hugepage::write_pidx_raw_tables;
-use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
 
 use crate::provenance::{
     format_sam_pg_line, write_provenance_sidecars, write_provenance_sidecars_with_outputs,
@@ -134,18 +134,21 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
                 })
             })?;
         }
-        let blocks: Vec<_> = loaded
+        let block_slices: Vec<&[_]> = loaded
             .index
             .chroms
             .iter()
-            .flat_map(|c| c.blocks.iter().copied())
+            .map(|c| c.blocks.as_slice())
             .collect();
         write_pidx_raw_tables(
             &opts.output,
             &loaded.index.hash_index.primary,
             &loaded.index.hash_index.overflow,
-            &blocks,
-            loaded.index.total_seeds as u64,
+            &block_slices,
+            (
+                loaded.index.total_seeds as u64,
+                loaded.index.virtual_windows.len() as u64,
+            ),
         )
         .map_err(|source| {
             EvalError::Io(IoError::File {
@@ -464,7 +467,13 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
             pcfg.min_alt_count = 1;
         }
         let ph_rep = phase_long_alignments(&loaded.index, &seqs, &mut alns, &pcfg);
-        write_long_phasing_outputs(&loaded.fa_contigs, &ph_rep, opts)?;
+        let contig_names: Vec<String> = loaded.fa_contigs.iter().map(|c| c.name.clone()).collect();
+        write_optional_phasing_outputs(
+            &contig_names,
+            &ph_rep,
+            opts.out_phased_vcf.as_deref(),
+            opts.out_asj.as_deref(),
+        )?;
     }
     if let Some(out_path) = &opts.out_sam {
         write_long_sam_file(out_path, &loaded.fa_contigs, &reads, &alns, opts).map_err(
@@ -475,33 +484,6 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
                 })
             },
         )?;
-    }
-    Ok(())
-}
-
-fn write_long_phasing_outputs(
-    contigs: &[FastaContig],
-    ph_rep: &NativePhasingReport,
-    opts: &AlignOpts,
-) -> Result<(), EvalError> {
-    let contig_names: Vec<String> = contigs.iter().map(|c| c.name.clone()).collect();
-    if let Some(vp) = &opts.out_phased_vcf {
-        let body = format_phased_vcf(&contig_names, "SAMPLE_1", &ph_rep.variants);
-        fs::write(vp, body).map_err(|source| {
-            EvalError::Io(IoError::File {
-                path: vp.clone(),
-                source,
-            })
-        })?;
-    }
-    if let Some(ap) = &opts.out_asj {
-        let body = format_asj_tsv(&contig_names, &ph_rep.asj_rows);
-        fs::write(ap, body).map_err(|source| {
-            EvalError::Io(IoError::File {
-                path: ap.clone(),
-                source,
-            })
-        })?;
     }
     Ok(())
 }

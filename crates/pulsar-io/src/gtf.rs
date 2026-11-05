@@ -52,25 +52,11 @@ pub fn to_quant_transcripts(
         .collect()
 }
 
-/// Deduplicated annotated splice junction `[donor_pos, acceptor_pos)` (0-based half-open).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct AnnotatedJunction {
-    pub chrom: String,
-    pub donor_pos: u32,
-    pub acceptor_pos: u32,
-    pub strand: SpliceStrand,
-}
-
 /// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`).
-///
-/// The second tuple element (`Vec<AnnotatedJunction>`) is always empty and is retained
-/// only for tuple signature compatibility with downstream callers.
 ///
 /// # Errors
 /// Returns [`IoError`] on file I/O failure or malformed coordinate fields.
-pub fn read_gtf_transcripts(
-    path: &Path,
-) -> Result<(Vec<TranscriptModel>, Vec<AnnotatedJunction>), IoError> {
+pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
     let mut by_tx: FxHashMap<String, Vec<TranscriptModel>> = FxHashMap::default();
@@ -105,7 +91,7 @@ pub fn read_gtf_transcripts(
         tx.exons.sort_unstable();
         tx.exons.dedup();
     }
-    Ok((transcripts, Vec::new()))
+    Ok(transcripts)
 }
 
 fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {

@@ -10,7 +10,9 @@ use pulsar_core::splicing::{
     SpliceTensorShard, compute_fraser2_jaccard, reduce_splice_shards,
 };
 use pulsar_io::bam_min::{read_bam_fragments, write_paired_bam_file};
-use pulsar_io::cram::{CRAM_FILE_DEF, read_cram_fragments, write_paired_cram_file};
+use pulsar_io::cram::{
+    CRAM_FILE_DEF, decode_read_diff, encode_read_diff, read_cram_fragments, write_paired_cram_file,
+};
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::ga4gh::{
@@ -35,8 +37,8 @@ fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
     assert_eq!(contigs[0].name, "chr22");
     assert_eq!(contigs[0].seq.len(), 40_001);
 
-    let (txs, juncs) = read_gtf_transcripts(&root.join("genome.gtf")).unwrap_or_default();
-    assert!(txs.len() >= 2 && juncs.is_empty());
+    let txs = read_gtf_transcripts(&root.join("genome.gtf")).unwrap_or_default();
+    assert!(txs.len() >= 2);
 
     let vcf = read_vcf_variants(&root.join("dbsnp_146.hg38.vcf.gz"));
     assert!(vcf.is_ok());
@@ -223,6 +225,30 @@ fn verify_cram_roundtrip(
         cram_parsed.frag_loci_by_qname.get("frag_del_unmapped"),
         Some(&(0, 500, 543))
     );
+    // #226: mate with deletion (indel_delta = -3 at indel_r_pos = 20) where all bases match shifted ref
+    let del_mate = mates[1].0.as_ref();
+    let del_seq = [&contigs[0].seq[500..520], &contigs[0].seq[523..543]].concat();
+    let del_qual = vec![b'I'; 40];
+    let del_r1 = PackedRead2Bit::from_ascii(&del_seq, &del_qual);
+    let mut diff_buf = Vec::new();
+    encode_read_diff(&mut diff_buf, contigs, (&del_r1, &del_qual), del_mate);
+    assert_eq!(diff_buf, vec![1, 40, 0]);
+    let obs_del = pulsar_core::splicing::FragmentObservation {
+        chrom_id: 0,
+        haplotype: pulsar_core::splicing::HaplotypeTag::RefH2,
+        spans: del_mate.map(|m| vec![m.spans[0]]).unwrap_or_default(),
+        junctions: Vec::new(),
+    };
+    let mut cur = 0usize;
+    let dec = decode_read_diff(&diff_buf, &mut cur, contigs, Some(&(obs_del, (0, 20, -3))));
+    assert_eq!(dec, Some((del_seq.clone(), del_qual.clone())));
+    let mut unmapped_buf = Vec::new();
+    encode_read_diff(&mut unmapped_buf, contigs, (&del_r1, &del_qual), None);
+    let mut cur_u = 0usize;
+    assert_eq!(
+        decode_read_diff(&unmapped_buf, &mut cur_u, contigs, None),
+        Some((del_seq, del_qual))
+    );
 }
 
 #[test]
@@ -232,15 +258,18 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);
     let primary = vec![b0; 64];
     let overflow = vec![PulsarHashBucket::EMPTY; 2];
-    let blocks = RefAltCacheBlock::encode_reference_with_snps(&b"ACGT".repeat(32), &[None; 128]);
+    let ref_seq = b"ACGT".repeat(32);
+    let blocks = RefAltCacheBlock::encode_ref_alt_slices(&ref_seq, &ref_seq);
+    let block_slices = [blocks.as_slice()];
 
-    write_pidx_raw_tables(&tmp, &primary, &overflow, &blocks, 42)?;
+    write_pidx_raw_tables(&tmp, &primary, &overflow, &block_slices, (42, 19))?;
     let m = MmapFile::open_huge(&tmp)?;
     assert!(!m.is_empty());
     assert!(m.len() >= 64);
     let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
     assert_eq!(hdr.magic, PIDX_MAGIC);
     assert_eq!(hdr.total_seeds, 42);
+    assert_eq!(hdr.reserved[0], 19);
     assert_eq!(pri.len(), 64);
     assert_eq!(ov.len(), 2);
     assert_eq!(blk.len(), 1);
@@ -263,17 +292,18 @@ fn verify_corrupt_pidx_overflow_chains(
     overflow: &[PulsarHashBucket],
     blocks: &[RefAltCacheBlock],
 ) {
+    let block_slices = [blocks];
     let mut bad_pri = primary.to_vec();
     bad_pri[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 5);
-    let _ = write_pidx_raw_tables(tmp, &bad_pri, overflow, blocks, 42);
+    let _ = write_pidx_raw_tables(tmp, &bad_pri, overflow, &block_slices, 42);
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
 
     let mut bad_ov = overflow.to_vec();
     bad_ov[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 0);
-    let _ = write_pidx_raw_tables(tmp, primary, &bad_ov, blocks, 42);
+    let _ = write_pidx_raw_tables(tmp, primary, &bad_ov, &block_slices, 42);
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
 
-    let _ = write_pidx_raw_tables(tmp, &vec![primary[0]; 100], overflow, blocks, 42);
+    let _ = write_pidx_raw_tables(tmp, &vec![primary[0]; 100], overflow, &block_slices, 42);
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
     let _ = fs::write(tmp, b"short");
     assert!(MmapFile::open_huge(tmp).is_err());
@@ -320,6 +350,7 @@ chr1\t70\t.\tAT\tA,GT\t60\tPASS\t.
 chr1\t80\t.\tAT\tA,CT\t60\tPASS\t.\tGT\t1/2
 chr1\t90\t.\tA\tC,G\t60\tPASS\t.\tGT\t1|2
 chr1\t95\t.\tA\tC\t60\tPASS\t.\tGT\t1|1
+chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
 ";
     fs::write(&tmp, vcf_body)?;
     let vset = read_vcf_variants(&tmp).map_err(std::io::Error::other)?;
@@ -335,6 +366,7 @@ chr1\t95\t.\tA\tC\t60\tPASS\t.\tGT\t1|1
             (89, b'A', b'C'),
             (89, b'A', b'g'),
             (94, b'A', b'C'),
+            (99, b'A', b'G'),
         ]
     );
 
@@ -346,7 +378,7 @@ chrY\tENSEMBL\texon\t1301\t1400\t.\t+\t.\tgene_id \"ENSG001\"; transcript_id \"E
 chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"ENST_PAR1\";
 ";
     fs::write(&tmp, gtf_body)?;
-    let (txs, juncs) = read_gtf_transcripts(&tmp).map_err(std::io::Error::other)?;
+    let txs = read_gtf_transcripts(&tmp).map_err(std::io::Error::other)?;
     let _ = fs::remove_file(&tmp);
     let ids: Vec<(&str, &str)> = txs.iter().map(|t| (&*t.transcript_id, &*t.chrom)).collect();
     assert_eq!(
@@ -357,10 +389,7 @@ chrX\tENSEMBL\texon\t2001\t2100\t.\t-\t.\tgene_id \"ENSG001\"; transcript_id \"E
             ("ENST_PAR1_chrY", "chrY"),
         ]
     );
-    assert_eq!(
-        (txs[0].exons.len(), txs[2].exons.len(), juncs.len()),
-        (2, 2, 0)
-    );
+    assert_eq!((txs[0].exons.len(), txs[2].exons.len()), (2, 2));
     Ok(())
 }
 

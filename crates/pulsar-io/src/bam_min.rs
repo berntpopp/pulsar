@@ -536,7 +536,7 @@ fn compute_bam_core_fields(
     (words, cigar)
 }
 
-fn compute_pair_tlen(
+pub(crate) fn compute_pair_tlen(
     m: &MateAlignment,
     other_mate: Option<&MateAlignment>,
     is_first: bool,
