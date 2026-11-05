@@ -404,19 +404,13 @@ pub fn compare_junction_sets(
     })
 }
 
-fn filter_bam_for_sampled_pairs(
-    index: &VariantSplicedIndex,
-    pairs: &[FastqPair],
-    subsampled: bool,
+pub(crate) fn filter_bam_summary_to_sampled_ids<'a>(
+    sampled_ids: impl IntoIterator<Item = &'a str>,
     bam: &mut pulsar_io::bam_min::BamFragmentSummary,
 ) {
-    crate::long_read::remap_bam_ref_ids(index, bam);
-    if !subsampled {
-        return;
-    }
-    let sampled_ids: FxHashSet<&str> = pairs.iter().map(|p| p.id.as_str()).collect();
+    let allowed: FxHashSet<&str> = sampled_ids.into_iter().collect();
     bam.frag_loci_by_qname
-        .retain(|qname, _| sampled_ids.contains(qname.as_str()));
+        .retain(|qname, _| allowed.contains(qname.as_str()));
     let allowed_loci: FxHashSet<(u8, u32, u32)> =
         bam.frag_loci_by_qname.values().copied().collect();
     bam.fragments.retain(|f| {
@@ -428,6 +422,18 @@ fn filter_bam_for_sampled_pairs(
         };
         allowed_loci.contains(&(f.chrom_id, s, e))
     });
+}
+
+fn filter_bam_for_sampled_pairs(
+    index: &VariantSplicedIndex,
+    pairs: &[FastqPair],
+    subsampled: bool,
+    bam: &mut pulsar_io::bam_min::BamFragmentSummary,
+) {
+    crate::long_read::remap_bam_ref_ids(index, bam);
+    if subsampled {
+        filter_bam_summary_to_sampled_ids(pairs.iter().map(|p| p.id.as_str()), bam);
+    }
 }
 
 #[inline]

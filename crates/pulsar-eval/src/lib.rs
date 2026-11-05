@@ -38,7 +38,6 @@ pub mod truth_eval;
 #[derive(Debug)]
 pub struct LoadedSplicedIndex {
     pub fa_contigs: Vec<FastaContig>,
-    pub contigs: Vec<IndexContig>,
     pub index: VariantSplicedIndex,
     pub txs: Vec<IndexTranscript>,
     pub q_txs: Vec<QuantTranscript>,
@@ -63,11 +62,11 @@ pub fn load_or_build_spliced_index(
     if primary_only {
         fa_contigs.retain(|c| is_primary_contig_name(&c.name));
     }
-    let mut contigs: Vec<IndexContig> = fa_contigs
-        .iter_mut()
+    let contigs: Vec<IndexContig> = fa_contigs
+        .into_iter()
         .map(|c| IndexContig {
-            name: c.name.clone(),
-            seq: std::mem::take(&mut c.seq),
+            name: c.name,
+            seq: c.seq,
         })
         .collect();
     let map = build_chrom_lookup(&contigs);
@@ -78,13 +77,16 @@ pub fn load_or_build_spliced_index(
         Some(pidx) => load_index_from_pidx(pidx, &contigs, &snps, &txs)?,
         None => VariantSplicedIndex::try_build(&contigs, &snps, &txs)?,
     };
-    for (fa, c) in fa_contigs.iter_mut().zip(&mut contigs) {
-        fa.seq = std::mem::take(&mut c.seq);
-    }
+    let fa_contigs = contigs
+        .into_iter()
+        .map(|c| FastaContig {
+            name: c.name,
+            seq: c.seq,
+        })
+        .collect();
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(LoadedSplicedIndex {
         fa_contigs,
-        contigs,
         index,
         txs,
         q_txs,

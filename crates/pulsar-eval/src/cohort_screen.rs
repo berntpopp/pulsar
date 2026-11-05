@@ -26,12 +26,6 @@ const fn pack_splice_site(chrom_id: u8, pos: u32) -> u64 {
     ((chrom_id as u64) << 32) | (pos as u64)
 }
 
-type SampleIndexedRows = (
-    Vec<(PackedJunctionKey, (u32, u32))>,
-    Vec<(u64, (u32, u32, u32))>,
-    Vec<(u64, (u32, u32, u32))>,
-);
-
 struct CsrTable<K, V> {
     keys: Vec<K>,
     offsets: Vec<usize>,
@@ -58,39 +52,6 @@ struct CohortSpliceCsr {
     acceptors: CsrTable<u64, (u32, u32, u32)>,
 }
 
-// shortcut: zero-split reconstruction uses only splice-site coverage from observed junctions in that sample
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "sample and row indices fit in u32"
-)]
-fn index_sample_rows(s_idx: usize, rows: &[Fraser2JaccardRow]) -> SampleIndexedRows {
-    let s_u32 = s_idx as u32;
-    let (mut j_v, mut d_v, mut a_v) = (
-        Vec::with_capacity(rows.len()),
-        Vec::with_capacity(rows.len()),
-        Vec::with_capacity(rows.len()),
-    );
-    for (r_idx, r) in rows.iter().enumerate() {
-        let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
-        j_v.push((r.key, (s_u32, r_idx as u32)));
-        d_v.push((
-            pack_splice_site(cid, d),
-            (s_u32, r.donor_split_sum, r.unsplit_donor),
-        ));
-        a_v.push((
-            pack_splice_site(cid, a),
-            (s_u32, r.acceptor_split_sum, r.unsplit_acceptor),
-        ));
-    }
-    for v in [&mut d_v, &mut a_v] {
-        v.sort_unstable_by_key(|&(k, _)| k);
-        v.dedup_by_key(|(k, _)| *k);
-    }
-    j_v.sort_unstable_by_key(|&(k, _)| k);
-    j_v.dedup_by_key(|(k, _)| *k);
-    (j_v, d_v, a_v)
-}
-
 fn assemble_csr<K: Copy + Ord + Send + Sync, V: Copy + Send + Sync>(
     mut pairs: Vec<(K, V)>,
     sidx: fn(&V) -> u32,
@@ -113,23 +74,70 @@ fn assemble_csr<K: Copy + Ord + Send + Sync, V: Copy + Send + Sync>(
     }
 }
 
-fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
-    let cap: usize = cohort_rows.iter().map(Vec::len).sum();
-    let (mut all_j, mut all_d, mut all_a) = (
-        Vec::with_capacity(cap),
-        Vec::with_capacity(cap),
-        Vec::with_capacity(cap),
-    );
-    for (s_idx, rows) in cohort_rows.iter().enumerate() {
-        let (mut j, mut d, mut a) = index_sample_rows(s_idx, rows);
-        all_j.append(&mut j);
-        all_d.append(&mut d);
-        all_a.append(&mut a);
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "sample and row indices fit in u32"
+)]
+fn build_table_csr<K, V, F>(
+    cohort_rows: &[Vec<Fraser2JaccardRow>],
+    extract: F,
+    sidx: fn(&V) -> u32,
+) -> CsrTable<K, V>
+where
+    K: Copy + Ord + Send + Sync,
+    V: Copy + Send + Sync,
+    F: Fn(u32, u32, &Fraser2JaccardRow) -> (K, V) + Sync,
+{
+    let per_sample: Vec<Vec<(K, V)>> = cohort_rows
+        .par_iter()
+        .enumerate()
+        .map(|(s_idx, rows)| {
+            let s_u32 = s_idx as u32;
+            let mut v: Vec<(K, V)> = rows
+                .iter()
+                .enumerate()
+                .map(|(r_idx, r)| extract(s_u32, r_idx as u32, r))
+                .collect();
+            v.sort_unstable_by_key(|&(k, _)| k);
+            v.dedup_by_key(|(k, _)| *k);
+            v
+        })
+        .collect();
+    let total_len: usize = per_sample.iter().map(Vec::len).sum();
+    let mut all_pairs = Vec::with_capacity(total_len);
+    for mut v in per_sample {
+        all_pairs.append(&mut v);
     }
+    assemble_csr(all_pairs, sidx)
+}
+
+// shortcut: zero-split reconstruction uses only splice-site coverage from observed junctions in that sample
+fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
+    let junctions = build_table_csr(cohort_rows, |s, r_idx, r| (r.key, (s, r_idx)), |v| v.0);
+    let donors = build_table_csr(
+        cohort_rows,
+        |s, _, r| {
+            (
+                pack_splice_site(r.key.chrom_id(), r.key.donor_pos()),
+                (s, r.donor_split_sum, r.unsplit_donor),
+            )
+        },
+        |v| v.0,
+    );
+    let acceptors = build_table_csr(
+        cohort_rows,
+        |s, _, r| {
+            (
+                pack_splice_site(r.key.chrom_id(), r.key.acceptor_pos()),
+                (s, r.acceptor_split_sum, r.unsplit_acceptor),
+            )
+        },
+        |v| v.0,
+    );
     CohortSpliceCsr {
-        junctions: assemble_csr(all_j, |v| v.0),
-        donors: assemble_csr(all_d, |v| v.0),
-        acceptors: assemble_csr(all_a, |v| v.0),
+        junctions,
+        donors,
+        acceptors,
     }
 }
 
