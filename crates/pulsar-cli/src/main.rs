@@ -3,14 +3,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use std::{env, fs};
 
 mod cmd_align;
 mod provenance;
 
 use pulsar_core::config::PulsarConfig;
-use pulsar_core::seq::{PackedRead2Bit, SYNCMER_K};
 use pulsar_eval::h9_cohort::{H9LargeCohortReport, run_h9_large_cohort_validation};
 use pulsar_eval::long_read::{
     H7LongReadReport, H8NativePhasingReport, run_custom_long_benchmark_with_outputs,
@@ -210,6 +209,7 @@ pub(crate) fn parse_bench_args(
                 extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, flag)?);
             }
             "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, flag)?),
+            "--index" => spec.prebuilt_pidx = Some(next_arg_path(args, &mut idx, flag)?),
             "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
             "--json" | "--out-json" | "--output" => {
                 json_out = Some(next_arg_path(args, &mut idx, flag)?);
@@ -239,33 +239,6 @@ pub(crate) fn parse_bench_args(
     Ok((spec, extras, json_out))
 }
 
-fn is_results_path(path: &Path) -> bool {
-    path.components()
-        .any(|c| c.as_os_str() == std::ffi::OsStr::new("results"))
-}
-
-fn write_json_with_sidecars(
-    path: &Path,
-    subcommand: &str,
-    config: &PulsarConfig,
-    wall_s: f64,
-    json_text: &str,
-) -> Result<(), CliError> {
-    if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let started_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    fs::write(path, json_text)?;
-    let mut resolved = config.clone();
-    if resolved.threads == 0 {
-        resolved.threads = pulsar_core::index::rayon::current_num_threads();
-    }
-    provenance::write_provenance_sidecars(path, subcommand, &resolved, started_unix, wall_s)?;
-    Ok(())
-}
-
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
     if args
         .first()
@@ -274,20 +247,25 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         return run_smoke_cmd(args);
     }
     let (spec, extras, json_out) = parse_bench_args(args)?;
-    let out_list = [
-        json_out.as_deref(),
-        spec.out_sam.as_deref(),
-        spec.out_bam.as_deref(),
-        spec.out_cram.as_deref(),
-        spec.out_fraser.as_deref(),
-        spec.out_counts.as_deref(),
-        spec.save_index.as_deref(),
-        extras.out_phased_vcf.as_deref(),
-        extras.out_asj.as_deref(),
-    ];
-    if out_list.into_iter().flatten().any(is_results_path) {
+    let outputs: Vec<PathBuf> = [
+        &json_out,
+        &spec.out_sam,
+        &spec.out_bam,
+        &spec.out_cram,
+        &spec.out_fraser,
+        &spec.out_counts,
+        &spec.save_index,
+        &extras.out_phased_vcf,
+        &extras.out_asj,
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect();
+    if outputs.iter().any(|p| provenance::is_results_path(p)) {
         provenance::enforce_clean_benchmark_tree(extras.allow_dirty)?;
     }
+    let started_unix = provenance::current_unix_secs();
     let t0 = Instant::now();
     let json_text =
         cmd_align::run_with_threads(extras.config.threads, || -> Result<String, CliError> {
@@ -307,7 +285,14 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         })?;
     if let Some(p) = &json_out {
         let elapsed = t0.elapsed().as_secs_f64();
-        write_json_with_sidecars(p, "bench", &extras.config, elapsed, &json_text)?;
+        let inputs = provenance::collect_bench_inputs(&spec, &extras.long_fqs);
+        provenance::write_json_with_sidecars(
+            p,
+            "bench",
+            &extras.config,
+            (started_unix, elapsed, &json_text),
+            (&inputs, &outputs),
+        )?;
     }
     emit_stdout(&json_text);
     Ok(())
@@ -363,24 +348,19 @@ fn run_ga4gh_cmd(args: &[String]) -> Result<(), CliError> {
         ));
     };
     let contigs = read_fasta(Path::new(path_str))?;
-    let mut packed_windows = 0usize;
-    for contig in &contigs {
-        if contig.seq.len() >= SYNCMER_K {
-            let sample = &contig.seq[..contig.seq.len().min(192)];
-            let packed = PackedRead2Bit::from_ascii(sample, &[]);
-            packed_windows += usize::from(packed.len >= 21);
-        }
-    }
     let header = format_sam_header(&contigs, env!("CARGO_PKG_VERSION"));
-    emit_stdout(&format!(
-        "{header}@CO\tpulsar_2bit_verified_contigs:{packed_windows}"
-    ));
+    emit_stdout(header.trim_end());
     Ok(())
 }
 
 fn run_smoke_cmd(args: &[String]) -> Result<(), CliError> {
     let opts = parse_smoke_opts(args)?;
-    if opts.write_results || opts.output.as_deref().is_some_and(is_results_path) {
+    if opts.write_results
+        || opts
+            .output
+            .as_deref()
+            .is_some_and(provenance::is_results_path)
+    {
         provenance::enforce_clean_benchmark_tree(opts.allow_dirty)?;
     }
     let (sha, _) = provenance::detect_git_state();
@@ -679,14 +659,26 @@ fn persist_and_print(
         let json_path = opts
             .repo_root
             .join(format!("results/raw/{}.json", spec.stem));
-        write_json_with_sidecars(&json_path, spec.stem, &opts.config, spec.wall_s, &json_text)?;
+        provenance::write_smoke_json_with_sidecars(
+            &json_path,
+            spec.stem,
+            &opts.config,
+            spec.wall_s,
+            &json_text,
+        )?;
         let md_dir = opts.repo_root.join("results");
         fs::create_dir_all(&md_dir)?;
         fs::write(md_dir.join(format!("{}.md", spec.stem)), &doc)?;
     }
     if let Some(out_p) = &opts.output {
         let dst = resolve_smoke_out_path(out_p, opts.target, spec.stem);
-        write_json_with_sidecars(&dst, spec.stem, &opts.config, spec.wall_s, &json_text)?;
+        provenance::write_smoke_json_with_sidecars(
+            &dst,
+            spec.stem,
+            &opts.config,
+            spec.wall_s,
+            &json_text,
+        )?;
     }
     emit_stdout(&doc);
     if opts.scale == SmokeScale::Full && !spec.gate_passed {

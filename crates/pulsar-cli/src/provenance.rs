@@ -197,40 +197,118 @@ fn collect_pulsar_meta() -> Value {
     })
 }
 
-/// Write `<out>.config.toml` and `<out>.prov.json` sidecar files for a completed run (`#17`, `#19`).
-pub(crate) fn write_provenance_sidecars(
-    out_path: &Path,
-    hypothesis_id: &str,
-    cfg: &PulsarConfig,
-    started_unix_s: u64,
-    wall_s: f64,
+/// Current UNIX timestamp in seconds.
+#[must_use]
+pub(crate) fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// True when `path` contains a `results` directory component.
+#[must_use]
+pub(crate) fn is_results_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("results"))
+}
+
+/// Collect input file paths for a `pulsar bench` run (`#271`).
+pub(crate) fn collect_bench_inputs(
+    spec: &pulsar_eval::real_data::CustomGenomeBenchSpec,
+    long_fqs: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut inputs = vec![spec.fasta.clone()];
+    inputs.extend(
+        [&spec.gtf, &spec.vcf, &spec.prebuilt_pidx]
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    for (r1, r2) in &spec.fastq_pairs {
+        inputs.extend([r1.clone(), r2.clone()]);
+    }
+    inputs.extend(long_fqs.iter().cloned());
+    inputs
+}
+
+/// Write `json_text` to `path` together with `.config.toml` and `.prov.json` sidecar files (`#271`).
+pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
+    path: &Path,
+    subcommand: &str,
+    config: &PulsarConfig,
+    (started_unix, wall_s, json_text): (u64, f64, &str),
+    io_paths: (&[PI], &[PO]),
 ) -> io::Result<()> {
-    write_provenance_sidecars_with_outputs::<&Path>(
-        out_path,
-        &[],
-        hypothesis_id,
-        cfg,
-        (started_unix_s, wall_s),
+    if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, json_text)?;
+    let mut resolved = config.clone();
+    if resolved.threads == 0 {
+        resolved.threads = pulsar_core::index::rayon::current_num_threads();
+    }
+    write_provenance_sidecars_with_io(
+        path,
+        io_paths,
+        subcommand,
+        &resolved,
+        (started_unix, wall_s),
     )
 }
 
-/// Write `<out>.config.toml` and `<out>.prov.json` sidecar files recording all generated `extra_outputs`.
-pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
+/// Write smoke-test `json_text` to `path` with `.config.toml` and `.prov.json` sidecars.
+pub(crate) fn write_smoke_json_with_sidecars(
+    path: &Path,
+    subcommand: &str,
+    config: &PulsarConfig,
+    wall_s: f64,
+    json_text: &str,
+) -> io::Result<()> {
+    write_json_with_sidecars::<&Path, &Path>(
+        path,
+        subcommand,
+        config,
+        (current_unix_secs(), wall_s, json_text),
+        (&[], &[]),
+    )
+}
+
+/// Validate that a `--rg` argument contains a non-empty `ID:` tag and no newline characters (`#271`).
+pub(crate) fn validate_rg_line(rg: &str) -> Result<(), String> {
+    if rg.contains(['\n', '\r']) || rg.contains("\\n") || rg.contains("\\r") {
+        return Err("--rg must not contain newline or carriage-return characters".to_owned());
+    }
+    if pulsar_io::ga4gh::extract_rg_id(rg).is_none() {
+        return Err(
+            "--rg requires a non-empty ID:<id> tag (e.g. --rg '@RG\\tID:rg1\\tSM:s1')".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs` (`#271`).
+pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
-    extra_outputs: &[P],
+    (input_list, extra_outputs): (&[PI], &[PO]),
     hypothesis_id: &str,
     cfg: &PulsarConfig,
-    timing: (u64, f64),
+    (started_unix_s, wall_s): (u64, f64),
 ) -> io::Result<()> {
     if out_path.starts_with("/dev") {
         return Ok(());
     }
-    let (started_unix_s, wall_s) = timing;
     let cfg_toml = cfg.to_toml_string();
     let cfg_sha = sha256_hex(cfg_toml.as_bytes());
     let cfg_path = Path::new(&format!("{}.config.toml", out_path.display())).to_path_buf();
     fs::write(&cfg_path, &cfg_toml)?;
 
+    let mut in_paths: Vec<&Path> = Vec::with_capacity(input_list.len());
+    for p in input_list {
+        let p_ref = p.as_ref();
+        if !p_ref.starts_with("/dev") && !in_paths.contains(&p_ref) {
+            in_paths.push(p_ref);
+        }
+    }
     let mut out_paths: Vec<&Path> = vec![out_path];
     for p in extra_outputs {
         let p_ref = p.as_ref();
@@ -240,14 +318,13 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
     }
     let t_dig = Instant::now();
     // shortcut: revisit with inline write hashing when digest_s > 10% of wall_s.
+    let inputs: Vec<Value> = in_paths.par_iter().filter_map(|p| digest_file(p)).collect();
     let outputs: Vec<Value> = out_paths
         .par_iter()
         .filter_map(|p| digest_file(p))
         .collect();
     let digest_s = t_dig.elapsed().as_secs_f64();
-    let ended_unix_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(started_unix_s, |d| d.as_secs());
+    let ended_unix_s = current_unix_secs().max(started_unix_s);
     let args: Vec<String> = std::env::args().collect();
     let cfg_val = serde_json::to_value(cfg).unwrap_or(Value::Null);
     let rec = json!({
@@ -265,7 +342,7 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
         "config_sha256": cfg_sha,
         "seed": cfg.seed,
         "pulsar": collect_pulsar_meta(),
-        "inputs": [],
+        "inputs": inputs,
         "outputs": outputs,
         "host": collect_host_meta(cfg.threads),
         "scheduler": collect_scheduler_meta()
@@ -292,21 +369,27 @@ mod tests {
     }
 
     #[test]
-    fn provenance_sidecar_hashes_outputs_in_parallel_and_records_digest_s() -> io::Result<()> {
+    fn provenance_sidecar_hashes_inputs_outputs_and_validates_rg() -> io::Result<()> {
+        assert!(validate_rg_line("@RG\tID:rg1\nSM:s1").is_err());
+        assert!(validate_rg_line("@RG\tID:rg1\rSM:s1").is_err());
+        assert!(validate_rg_line("@RG\tID:rg1\tSM:s1").is_ok());
         let dir = std::env::temp_dir().join(format!("pulsar_prov_{}", std::process::id()));
         fs::create_dir_all(&dir)?;
+        let inp1 = dir.join("in1.fa");
         let out1 = dir.join("out1.sam");
         let out2 = dir.join("out2.tsv");
+        fs::write(&inp1, b">chr1\nACGT\n")?;
         fs::write(&out1, b"sam_payload")?;
         fs::write(&out2, b"tsv_payload")?;
         let cfg = PulsarConfig::default();
-        write_provenance_sidecars_with_outputs(&out1, &[&out2], "align", &cfg, (100, 0.25))?;
+        write_provenance_sidecars_with_io(&out1, (&[&inp1], &[&out2]), "align", &cfg, (100, 0.25))?;
         let prov: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("out1.sam.prov.json"))?)
                 .map_err(io::Error::other)?;
         let _ = fs::remove_dir_all(&dir);
         assert!(prov["digest_s"].as_f64().is_some_and(|d| d >= 0.0));
         assert!(prov["ended_at_unix_s"].as_u64().unwrap_or(0) >= 100);
+        assert_eq!(prov["inputs"].as_array().map_or(0, Vec::len), 1);
         assert_eq!(prov["outputs"].as_array().map_or(0, Vec::len), 2);
         assert_ne!(
             prov["pulsar"]["cargo_lock_sha256"].as_str(),

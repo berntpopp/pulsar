@@ -317,15 +317,37 @@ pub fn append_paired_sam_records_with_rg(
     );
 }
 
-fn format_sam_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
-    if qual.len() != read_len || qual.is_empty() {
-        return "*".to_owned();
-    }
-    if is_rc {
-        let rev: Vec<u8> = qual.iter().rev().copied().collect();
-        String::from_utf8_lossy(&rev).into_owned()
+fn push_sam_seq_and_qual(out: &mut String, read: &PackedRead2Bit, qual: &[u8], is_rc: bool) {
+    let r_len = usize::from(read.len);
+    if r_len == 0 {
+        out.push('*');
     } else {
-        String::from_utf8_lossy(qual).into_owned()
+        let oriented = if is_rc { read.revcomp() } else { *read };
+        for i in 0..r_len {
+            let (w, b) = (i >> 6, i & 63);
+            let ch = if ((oriented.n_mask[w] >> b) & 1) != 0 {
+                'N'
+            } else {
+                let idx = (((oriented.seq_hi[w] >> b) & 1) << 1) | ((oriented.seq_lo[w] >> b) & 1);
+                #[expect(clippy::cast_possible_truncation, reason = "idx in 0..4")]
+                char::from(b"ACGT"[idx as usize])
+            };
+            out.push(ch);
+        }
+    }
+    out.push('\t');
+    if qual.len() != r_len || qual.is_empty() {
+        out.push('*');
+    } else if is_rc {
+        for &q in qual.iter().rev() {
+            out.push(char::from(q));
+        }
+    } else if let Ok(s) = std::str::from_utf8(qual) {
+        out.push_str(s);
+    } else {
+        for &q in qual {
+            out.push(char::from(q));
+        }
     }
 }
 
@@ -348,13 +370,15 @@ fn append_one_mate_sam(
             flag |= 0x000C;
             ("*", 0, "*", 0)
         };
-        let seq_bytes = read.to_ascii();
-        let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
-        let qual_str = format_sam_qual(qual, false, read_len);
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{qname}\t{flag}\t{rname}\t{pos}\t0\t*\t{rnext}\t{pnext}\t0\t{seq_str}\t{qual_str}"
+            "{qname}\t{flag}\t{rname}\t{pos}\t0\t*\t{rnext}\t{pnext}\t0\t"
         );
+        push_sam_seq_and_qual(out, read, qual, false);
+        if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
+            let _ = write!(out, "\tRG:Z:{id}");
+        }
+        out.push('\n');
         return;
     };
     if m.is_rc {
@@ -362,19 +386,14 @@ fn append_one_mate_sam(
     }
     let (rnext, pnext, tlen) =
         resolve_mate_sam_fields(m, other_mate, is_first, &mut flag, chrom_names);
-    let oriented = if m.is_rc { read.revcomp() } else { *read };
-    let seq_bytes = oriented.to_ascii();
-    let seq_str = std::str::from_utf8(&seq_bytes).unwrap_or("*");
-    let qual_str = format_sam_qual(qual, m.is_rc, read_len);
     let rname = chrom_names.get(usize::from(m.chrom_id)).map_or("*", |&s| s);
     let pos = m.start_pos() + 1;
     let (mapq, nh) = (m.mapq(), m.nh.max(1));
-    let cigar = build_mate_cigar(m, read_len);
-    let _ = write!(
-        out,
-        "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t{cigar}\t{rnext}\t{pnext}\t{tlen}\t{seq_str}\t{qual_str}\tNH:i:{nh}\tNM:i:{}",
-        m.nm()
-    );
+    let _ = write!(out, "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t");
+    push_mate_cigar(out, m, read_len);
+    let _ = write!(out, "\t{rnext}\t{pnext}\t{tlen}\t");
+    push_sam_seq_and_qual(out, read, qual, m.is_rc);
+    let _ = write!(out, "\tNH:i:{nh}\tNM:i:{}", m.nm());
     append_mate_sam_tags(out, m, rg_id);
     out.push('\n');
 }
@@ -407,13 +426,25 @@ fn resolve_mate_sam_fields<'a>(
     }
 }
 
+fn push_mate_cigar(out: &mut String, m: &MateAlignment, read_len: usize) {
+    let rl_u32 = u32::try_from(read_len).unwrap_or(0);
+    let ops = crate::bam_min::encode_mate_cigar_ops(m, rl_u32);
+    if ops.is_empty() {
+        out.push('*');
+        return;
+    }
+    for op in ops {
+        let ch = char::from(b"MIDNSHP=X"[(op & 0xF).min(8) as usize]);
+        let _ = write!(out, "{}{ch}", op >> 4);
+    }
+}
+
 /// Format the CIGAR string for a short-read [`MateAlignment`] of length `read_len`.
 #[must_use]
 pub fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
-    let rl_u32 = u32::try_from(read_len).unwrap_or(0);
-    pulsar_core::aligner_long_cigar::cigar_to_string(&crate::bam_min::encode_mate_cigar_ops(
-        m, rl_u32,
-    ))
+    let mut s = String::with_capacity(16);
+    push_mate_cigar(&mut s, m, read_len);
+    s
 }
 
 pub(crate) fn push_span_indels(

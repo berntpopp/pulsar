@@ -31,6 +31,7 @@ pub struct BamFragmentSummary {
     pub ref_names: Vec<String>,
     pub primary_records: usize,
     pub fragments: Vec<FragmentObservation>,
+    pub fragment_qnames: Vec<String>,
     pub frag_loci_by_qname: FxHashMap<String, (u8, u32, u32)>,
 }
 
@@ -43,11 +44,12 @@ impl BamFragmentSummary {
     ) -> Self {
         let mut items: Vec<_> = grouped.into_iter().collect();
         items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let fragments = items.into_iter().map(|(_, v)| v).collect();
+        let (fragment_qnames, fragments) = items.into_iter().map(|((q, _), v)| (q, v)).unzip();
         Self {
             ref_names,
             primary_records,
             fragments,
+            fragment_qnames,
             frag_loci_by_qname,
         }
     }
@@ -77,13 +79,19 @@ pub fn read_bam_fragments(
 
 fn read_bam_inner(path: &Path, max_indel_bridge: u32) -> io::Result<BamFragmentSummary> {
     let mut rdr = BufReader::with_capacity(128 * 1024, MultiGzDecoder::new(File::open(path)?));
-    let ref_names = read_bam_header(&mut rdr)?;
-    let mut primary = 0usize;
-    let mut grouped = FxHashMap::default();
-    let mut loci = FxHashMap::default();
+    let hdr_refs = read_bam_header(&mut rdr)?;
+    let (mut ref_names, mut remap) = if hdr_refs.len() <= 256 {
+        (hdr_refs.clone(), Vec::new())
+    } else {
+        (Vec::new(), vec![None; hdr_refs.len()])
+    };
+    let (mut primary, mut grouped, mut loci) = (0usize, FxHashMap::default(), FxHashMap::default());
     let mut rec_buf = Vec::with_capacity(1_024);
     while read_next_record_bytes(&mut rdr, &mut rec_buf)? {
-        if let Some((qname, obs)) = decode_primary_bam_record(&rec_buf, max_indel_bridge) {
+        if let Some((r_idx, qname, mut obs)) = decode_primary_bam_record(&rec_buf, max_indel_bridge)
+            && let Some(cid) = resolve_chrom_id(r_idx, &hdr_refs, &mut ref_names, &mut remap)
+        {
+            obs.chrom_id = cid;
             primary += 1;
             record_mate_observation(&qname, obs, &mut grouped, &mut loci);
         }
@@ -93,22 +101,38 @@ fn read_bam_inner(path: &Path, max_indel_bridge: u32) -> io::Result<BamFragmentS
     ))
 }
 
+fn resolve_chrom_id(
+    r_idx: usize,
+    hdr: &[String],
+    names: &mut Vec<String>,
+    remap: &mut [Option<u8>],
+) -> Option<u8> {
+    let name = hdr.get(r_idx)?;
+    if remap.is_empty() {
+        return u8::try_from(r_idx).ok();
+    }
+    if remap[r_idx].is_none() {
+        remap[r_idx] = Some(u8::try_from(names.len()).ok()?);
+        names.push(name.clone());
+    }
+    remap[r_idx]
+}
+
 pub(crate) fn record_mate_observation(
     qname: &str,
     obs: FragmentObservation,
     grouped: &mut FxHashMap<(String, u8), FragmentObservation>,
     loci: &mut FxHashMap<String, (u8, u32, u32)>,
 ) {
-    if let Some(first) = obs.spans.first() {
-        let last_end = obs.spans.last().map_or(first.end, |s| s.end);
-        if let Some(loc) = loci.get_mut(qname) {
-            if loc.0 == obs.chrom_id {
-                loc.1 = loc.1.min(first.start);
-                loc.2 = loc.2.max(last_end);
-            }
-        } else {
-            loci.insert(qname.to_owned(), (obs.chrom_id, first.start, last_end));
-        }
+    if let Some((first, last)) = obs.spans.first().zip(obs.spans.last()) {
+        loci.entry(qname.to_owned())
+            .and_modify(|loc| {
+                if loc.0 == obs.chrom_id {
+                    loc.1 = loc.1.min(first.start);
+                    loc.2 = loc.2.max(last.end);
+                }
+            })
+            .or_insert((obs.chrom_id, first.start, last.end));
     }
     let entry = grouped
         .entry((qname.to_owned(), obs.chrom_id))
@@ -118,11 +142,10 @@ pub(crate) fn record_mate_observation(
             spans: Vec::new(),
             junctions: Vec::new(),
         });
-    match (entry.haplotype, obs.haplotype) {
-        (_, HaplotypeTag::AltH1) | (HaplotypeTag::Unknown, HaplotypeTag::RefH2) => {
-            entry.haplotype = obs.haplotype;
-        }
-        _ => {}
+    if obs.haplotype == HaplotypeTag::AltH1
+        || (entry.haplotype == HaplotypeTag::Unknown && obs.haplotype == HaplotypeTag::RefH2)
+    {
+        entry.haplotype = obs.haplotype;
     }
     entry.spans.extend(obs.spans);
     entry.junctions.extend(obs.junctions);
@@ -131,10 +154,9 @@ pub(crate) fn record_mate_observation(
 fn read_bam_header(rdr: &mut impl Read) -> io::Result<Vec<String>> {
     let mut magic = [0u8; 4];
     rdr.read_exact(&mut magic)?;
-    if &magic != b"BAM\x01" {
-        return Err(bad_bam("invalid BAM\\1 magic header"));
-    }
-    let l_text = read_u32_le(rdr)? as usize;
+    let l_text = (magic == *b"BAM\x01")
+        .then(|| read_u32_le(rdr))
+        .ok_or_else(|| bad_bam("invalid BAM\\1 magic header"))?? as usize;
     if l_text > 64 * 1024 * 1024 {
         return Err(bad_bam("BAM header l_text > 64 MiB"));
     }
@@ -147,23 +169,20 @@ fn read_bam_header(rdr: &mut impl Read) -> io::Result<Vec<String>> {
     let mut names = Vec::with_capacity(n_ref.min(65_536));
     for _ in 0..n_ref {
         let l_name = read_u32_le(rdr)? as usize;
-        if l_name == 0 || l_name > 65_536 {
+        if !(1..=65_536).contains(&l_name) {
             return Err(bad_bam("invalid BAM reference l_name"));
         }
         let mut name_buf = vec![0u8; l_name];
         rdr.read_exact(&mut name_buf)?;
-        let _l_ref = read_u32_le(rdr)?;
-        if name_buf.last() == Some(&0) {
-            name_buf.pop();
-        }
-        names.push(String::from_utf8_lossy(&name_buf).into_owned());
+        let _ = read_u32_le(rdr)?;
+        let s = name_buf.strip_suffix(&[0]).unwrap_or(&name_buf);
+        names.push(String::from_utf8_lossy(s).into_owned());
     }
     Ok(names)
 }
 
 fn read_next_record_bytes(rdr: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
-    let mut sz = [0u8; 4];
-    let mut n = 0usize;
+    let (mut sz, mut n) = ([0u8; 4], 0usize);
     while n < 4 {
         match rdr.read(&mut sz[n..]) {
             Ok(0) if n == 0 => return Ok(false),
@@ -178,21 +197,27 @@ fn read_next_record_bytes(rdr: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<
         return Err(bad_bam("BAM record block_size out of range"));
     }
     buf.resize(block_size, 0);
-    rdr.read_exact(buf)?;
-    Ok(true)
+    rdr.read_exact(buf).map(|()| true)
 }
 
-fn decode_primary_bam_record(rec: &[u8], max_bridge: u32) -> Option<(String, FragmentObservation)> {
+fn decode_primary_bam_record(
+    rec: &[u8],
+    max_bridge: u32,
+) -> Option<(usize, String, FragmentObservation)> {
     if rec.len() < 32 {
         return None;
     }
     let ref_id = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
     let pos = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-    let l_rn = usize::from(rec[8]);
-    let n_op = usize::from(u16::from_le_bytes([rec[12], rec[13]]));
-    let flag = u16::from_le_bytes([rec[14], rec[15]]);
-    let l_seq = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
-    let (Ok(chrom_id), Ok(pos_u32)) = (u8::try_from(ref_id), u32::try_from(pos)) else {
+    let (l_rn, n_op) = (
+        usize::from(rec[8]),
+        usize::from(u16::from_le_bytes([rec[12], rec[13]])),
+    );
+    let (flag, l_seq) = (
+        u16::from_le_bytes([rec[14], rec[15]]),
+        u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize,
+    );
+    let (Ok(ref_idx), Ok(pos_u32)) = (usize::try_from(ref_id), u32::try_from(pos)) else {
         return None;
     };
     let (c_off, c_end) = (32 + l_rn, (32 + l_rn).checked_add(4 * n_op)?);
@@ -205,12 +230,12 @@ fn decode_primary_bam_record(rec: &[u8], max_bridge: u32) -> Option<(String, Fra
     let (strand, haplotype) = parse_bam_aux_tags(rec.get(aux_off..).unwrap_or(&[]));
     let (spans, junctions) = decode_cigar_blocks(&rec[c_off..c_end], pos_u32, max_bridge, strand);
     let obs = FragmentObservation {
-        chrom_id,
+        chrom_id: 0,
         haplotype,
         spans,
         junctions,
     };
-    Some((qname, obs))
+    Some((ref_idx, qname, obs))
 }
 
 fn parse_bam_aux_tags(mut aux: &[u8]) -> (SpliceStrand, HaplotypeTag) {
@@ -220,21 +245,22 @@ fn parse_bam_aux_tags(mut aux: &[u8]) -> (SpliceStrand, HaplotypeTag) {
             break;
         };
         let val = &rest[..n];
-        if [t0, t1] == *b"XS" && n == 1 {
-            if val[0] == b'+' {
-                strand = SpliceStrand::Forward;
-            } else if val[0] == b'-' {
-                strand = SpliceStrand::Reverse;
-            }
+        if [t0, t1] == *b"XS" && n == 1 && matches!(val[0], b'+' | b'-') {
+            strand = if val[0] == b'+' {
+                SpliceStrand::Forward
+            } else {
+                SpliceStrand::Reverse
+            };
         } else if [t0, t1] == *b"HP"
             && matches!(ty, b'c' | b'C' | b's' | b'S' | b'i' | b'I')
             && val[1..].iter().all(|&b| b == 0)
+            && matches!(val[0], 1 | 2)
         {
-            if val[0] == 1 {
-                hap = HaplotypeTag::AltH1;
-            } else if val[0] == 2 {
-                hap = HaplotypeTag::RefH2;
-            }
+            hap = if val[0] == 1 {
+                HaplotypeTag::AltH1
+            } else {
+                HaplotypeTag::RefH2
+            };
         }
         aux = &rest[n..];
     }
@@ -261,19 +287,17 @@ fn aux_val_len(ty: u8, bytes: &[u8]) -> Option<usize> {
 }
 
 fn flush_cigar_span(
-    st: (u32, u32, u32, SpliceStrand),
+    (rc, bs, bm, strand): (u32, u32, u32, SpliceStrand),
     spans: &mut Vec<AlignedSpan>,
     pending: &mut Vec<(u32, u32, u16)>,
     junctions: &mut Vec<CandidateJunction>,
 ) {
-    let (ref_cursor, blk_start, blk_matched, strand) = st;
-    if blk_matched == 0 || ref_cursor <= blk_start {
-        return;
-    }
-    let m16 = u16::try_from(blk_matched).unwrap_or(u16::MAX);
-    spans.push(AlignedSpan::new(blk_start, ref_cursor, m16));
-    for (d, a, la) in pending.drain(..) {
-        junctions.push(CandidateJunction::new(d, a, la, m16, strand));
+    if bm > 0 && rc > bs {
+        let m16 = u16::try_from(bm).unwrap_or(u16::MAX);
+        spans.push(AlignedSpan::new(bs, rc, m16));
+        for (d, a, la) in pending.drain(..) {
+            junctions.push(CandidateJunction::new(d, a, la, m16, strand));
+        }
     }
 }
 
@@ -290,21 +314,17 @@ fn decode_cigar_blocks(
         let (op, len) = (raw & 0xF, raw >> 4);
         match op {
             0 | 7 | 8 => {
-                if bm == 0 {
-                    bs = rc;
-                }
-                rc = rc.saturating_add(len);
-                bm = bm.saturating_add(len);
+                bs = if bm == 0 { rc } else { bs };
+                (rc, bm) = (rc.saturating_add(len), bm.saturating_add(len));
             }
             2 if bm > 0 && max_indel_bridge > 0 && len <= max_indel_bridge.max(STAR_MAX_D_LEN) => {
                 rc = rc.saturating_add(len);
             }
             2 | 3 => {
-                let la = u16::try_from(bm).unwrap_or(u16::MAX);
                 let next_rc = rc.saturating_add(len);
                 flush_cigar_span((rc, bs, bm, strand), &mut s, &mut p, &mut j);
                 if op == 3 && len > 0 {
-                    p.push((rc, next_rc, la));
+                    p.push((rc, next_rc, u16::try_from(bm).unwrap_or(u16::MAX)));
                 }
                 (rc, bs, bm) = (next_rc, next_rc, 0);
             }
@@ -324,10 +344,7 @@ fn read_u32_le(rdr: &mut impl Read) -> io::Result<u32> {
 /// Compress an uncompressed `<= 65,280`-byte slice into a single RFC 1952 `BGZF` block via `zlib-rs`.
 pub fn compress_bgzf_block(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
     if uncompressed.len() > 65_280 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "BGZF uncompressed block > 65,280 B",
-        ));
+        return Err(io::Error::new(ErrorKind::InvalidInput, "BGZF > 65,280 B"));
     }
     let mut blk = Vec::with_capacity((uncompressed.len() >> 1) + 64);
     blk.extend_from_slice(&[
@@ -384,11 +401,11 @@ pub fn write_paired_bam_file_with_rg_and_cl(
             (locus, i, is_r2)
         });
         for sup in records.chunks(4_096 * 32) {
-            let blocks: Vec<_> = sup
+            for b in sup
                 .par_chunks(4_096)
                 .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id.as_deref()))
-                .collect::<io::Result<_>>()?;
-            for b in blocks {
+                .collect::<io::Result<Vec<_>>>()?
+            {
                 wtr.write_all(&b)?;
             }
         }
@@ -429,12 +446,9 @@ fn encode_and_compress_record_chunk(
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_id: Option<&str>,
 ) -> io::Result<Vec<u8>> {
-    let mut raw = Vec::with_capacity(48 * 1024);
-    let mut rec = Vec::with_capacity(512);
-    let mut out = Vec::with_capacity(24 * 1024);
+    let (mut raw, mut rec, mut out) = (Vec::new(), Vec::new(), Vec::new());
     for &(i, is_r2) in rec_chunk {
-        let p = &pairs[i];
-        let (m1, m2) = &mates[i];
+        let (p, (m1, m2)) = (&pairs[i], &mates[i]);
         let (rq, pair) = if is_r2 {
             ((&p.r2, p.q2.as_slice()), (m2.as_ref(), m1.as_ref()))
         } else {
@@ -456,13 +470,10 @@ fn encode_and_compress_record_chunk(
 
 fn append_bam_mate_record(
     buf: &mut Vec<u8>,
-    meta: (&str, bool, Option<&str>),
-    rq: (&PackedRead2Bit, &[u8]),
-    pair: (Option<&MateAlignment>, Option<&MateAlignment>),
+    (qname, is_first, rg_id): (&str, bool, Option<&str>),
+    (read, raw_qual): (&PackedRead2Bit, &[u8]),
+    (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
 ) {
-    let (qname, is_first, rg_id) = meta;
-    let (read, raw_qual) = rq;
-    let (this_mate, other_mate) = pair;
     let q_bytes = &qname.as_bytes()[..qname.len().min(254)];
     #[expect(clippy::cast_possible_truncation, reason = "q_bytes.len() <= 254")]
     let l_rn = (q_bytes.len() + 1) as u8;
@@ -472,7 +483,12 @@ fn append_bam_mate_record(
     let oriented = if is_rc { read.revcomp() } else { *read };
     let mut aux = Vec::with_capacity(24);
     if let Some(m) = this_mate {
-        append_bam_aux_tags(&mut aux, m, rg_id);
+        append_bam_aux_tags(&mut aux, m);
+    }
+    if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
+        aux.extend_from_slice(b"RGZ");
+        aux.extend_from_slice(id.as_bytes());
+        aux.push(0);
     }
     let seq_b = (usize::from(read.len) + 1) >> 1;
     let bsz = 32 + usize::from(l_rn) + cigar.len() * 4 + seq_b + usize::from(read.len) + aux.len();
@@ -523,17 +539,10 @@ fn compute_bam_core_fields(
     };
     #[expect(clippy::cast_possible_truncation, reason = "cigar ops <= 16")]
     let n_cigar = cigar.len() as u16;
-    let words = [
-        ref_id.cast_unsigned(),
-        pos.cast_unsigned(),
-        u32::from(l_rn) | (u32::from(mapq) << 8) | (u32::from(bin) << 16),
-        u32::from(n_cigar) | (u32::from(flag) << 16),
-        read_len,
-        next_ref.cast_unsigned(),
-        next_pos.cast_unsigned(),
-        tlen.cast_unsigned(),
-    ];
-    (words, cigar)
+    let w2 = u32::from(l_rn) | (u32::from(mapq) << 8) | (u32::from(bin) << 16);
+    let w3 = u32::from(n_cigar) | (u32::from(flag) << 16);
+    let [r, p, nr, np, tl] = [ref_id, pos, next_ref, next_pos, tlen].map(i32::cast_unsigned);
+    ([r, p, w2, w3, read_len, nr, np, tl], cigar)
 }
 
 pub(crate) fn compute_pair_tlen(
@@ -551,11 +560,8 @@ pub(crate) fn compute_pair_tlen(
     let lo = m.start_pos().min(o.start_pos());
     let hi = m.end_pos().max(o.end_pos());
     let span = i32::try_from(hi.saturating_sub(lo)).unwrap_or(0);
-    if (m.start_pos(), !is_first) < (o.start_pos(), is_first) {
-        span
-    } else {
-        -span
-    }
+    let rev = (m.start_pos(), !is_first) >= (o.start_pos(), is_first);
+    if rev { -span } else { span }
 }
 
 pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
@@ -587,11 +593,11 @@ pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32
 }
 
 fn push_cigar_gap(ops: &mut Vec<u32>, spans: &[AlignedSpan], i: usize, has_junc: bool) {
-    if i > 0 {
-        let gap = spans[i].start.saturating_sub(spans[i - 1].end);
-        if gap > 0 {
-            ops.push((gap << 4) | if has_junc || gap > 4 { 3 } else { 2 });
-        }
+    let gap = i
+        .checked_sub(1)
+        .map_or(0, |p| spans[i].start.saturating_sub(spans[p].end));
+    if gap > 0 {
+        ops.push((gap << 4) | if has_junc || gap > 4 { 3 } else { 2 });
     }
 }
 
@@ -635,55 +641,46 @@ fn append_packed_bam_seq_and_qual(
     for i in (0..len).step_by(2) {
         buf.push((bam_nt_code(read, i) << 4) | bam_nt_code(read, i + 1));
     }
-    if raw_qual.len() == len {
-        if is_rc {
-            buf.extend(raw_qual.iter().rev().map(|q| q.saturating_sub(33)));
-        } else {
-            buf.extend(raw_qual.iter().map(|q| q.saturating_sub(33)));
-        }
-    } else {
+    if raw_qual.len() != len {
         for pos in 0..len {
             let hq = ((read.hq_mask[pos >> 6] >> (pos & 63)) & 1) != 0;
             buf.push(if hq { 37 } else { 10 });
         }
+    } else if is_rc {
+        buf.extend(raw_qual.iter().rev().map(|q| q.saturating_sub(33)));
+    } else {
+        buf.extend(raw_qual.iter().map(|q| q.saturating_sub(33)));
     }
 }
 
 #[inline]
 #[expect(clippy::cast_possible_truncation, reason = "2-bit index < 4")]
-const fn bam_nt_code(read: &PackedRead2Bit, pos: usize) -> u8 {
-    if pos >= read.len as usize {
-        return 0;
+const fn bam_nt_code(r: &PackedRead2Bit, p: usize) -> u8 {
+    if p >= r.len as usize {
+        0
+    } else if ((r.n_mask[p >> 6] >> (p & 63)) & 1) != 0 {
+        15
+    } else {
+        let idx =
+            (((r.seq_hi[p >> 6] >> (p & 63)) & 1) << 1) | ((r.seq_lo[p >> 6] >> (p & 63)) & 1);
+        [1, 2, 4, 8][idx as usize]
     }
-    let (w, b) = (pos >> 6, pos & 63);
-    if ((read.n_mask[w] >> b) & 1) != 0 {
-        return 15;
-    }
-    let idx = (((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1);
-    [1, 2, 4, 8][idx as usize]
 }
 
-fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment, rg_id: Option<&str>) {
+fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
     let (nh, nm, [as_lo, as_hi]) = (m.nh.max(1), m.nm(), m.as_score().to_le_bytes());
     aux.extend_from_slice(&[
         b'N', b'H', b'C', nh, b'H', b'I', b'C', 1, b'A', b'S', b'S', as_lo, as_hi, b'N', b'M',
         b'C', nm,
     ]);
-    if let Some(jn) = m.junctions_slice().first() {
-        match jn.strand {
-            SpliceStrand::Forward => aux.extend_from_slice(b"XSA+"),
-            SpliceStrand::Reverse => aux.extend_from_slice(b"XSA-"),
-            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
-        }
+    match m.junctions_slice().first().map(|j| j.strand) {
+        Some(SpliceStrand::Forward) => aux.extend_from_slice(b"XSA+"),
+        Some(SpliceStrand::Reverse) => aux.extend_from_slice(b"XSA-"),
+        _ => {}
     }
     if m.alt_matches > 0 {
         let hp = if (m.alt_matches & 0x7F) > 0 { 1 } else { 2 };
         aux.extend_from_slice(&[b'H', b'P', b'C', hp]);
-    }
-    if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
-        aux.extend_from_slice(b"RGZ");
-        aux.extend_from_slice(id.as_bytes());
-        aux.push(0);
     }
 }
 
