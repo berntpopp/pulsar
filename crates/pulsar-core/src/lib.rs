@@ -7,6 +7,7 @@
 pub mod aligner;
 mod aligner_denovo;
 mod aligner_exec;
+pub use aligner_exec::PairedStreamState;
 pub mod aligner_long;
 mod aligner_long_chain;
 pub mod aligner_long_cigar;

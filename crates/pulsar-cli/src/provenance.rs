@@ -60,25 +60,6 @@ pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String 
     format!("@PG\tID:PULSAR\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
 }
 
-/// Read peak RSS in megabytes from `/proc/self/status` (`VmHWM`).
-#[must_use]
-pub(crate) fn current_peak_rss_mb() -> f64 {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return 0.0;
-    };
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kb = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            return kb / 1024.0;
-        }
-    }
-    0.0
-}
-
 fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     let mut state: [u32; 8] = [
         0x6a09_e667,
@@ -277,7 +258,7 @@ pub(crate) fn write_provenance_sidecars_with_outputs<P: AsRef<Path>>(
         "ended_at_unix_s": ended_unix_s,
         "wall_s": wall_s,
         "digest_s": digest_s,
-        "max_rss_mb": current_peak_rss_mb(),
+        "max_rss_mb": pulsar_eval::h9_cohort::read_peak_rss_mib(),
         "exit_code": 0,
         "command_line": args,
         "config_resolved": cfg_val,

@@ -312,7 +312,7 @@ fn eval_h8_cohort(
     })
 }
 
-pub(crate) fn write_optional_phasing_outputs(
+pub fn write_optional_phasing_outputs(
     contig_names: &[String],
     ph_rep: &NativePhasingReport,
     out_phased_vcf: Option<&Path>,
