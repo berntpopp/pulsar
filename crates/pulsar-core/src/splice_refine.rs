@@ -520,14 +520,14 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
             }
             let _chr = index.chroms.get(usize::from(aln.chrom_id))?;
             let seq = orient_seq(read.as_ref(), aln.is_rc);
-            let (sub_seq, split_q, is_head) = if rem_tail >= 35 {
+            let (sub_seq, split_q, is_head) = if !is_low_complexity_tail(&seq[q_end..]) {
                 (&seq[q_end..], q_end, false)
-            } else {
+            } else if !is_low_complexity_tail(&seq[..q_start]) {
                 (&seq[..q_start], q_start, true)
+            } else {
+                return None;
             };
-            (!is_low_complexity_tail(sub_seq))
-                .then(|| align_long_read(index, sub_seq, cfg))
-                .flatten()
+            align_long_read(index, sub_seq, cfg)
                 .map(|sub_aln| (r_idx, split_q, seq.len(), is_head, sub_aln))
         })
         .collect();
@@ -626,14 +626,9 @@ fn classify_supplementary_split(
 }
 
 fn is_low_complexity_tail(seq: &[u8]) -> bool {
-    let n = seq.len().min(32);
-    let cnt = |c: u8| {
-        seq[..n]
-            .iter()
-            .filter(|b| b.eq_ignore_ascii_case(&c))
-            .count()
-    };
-    n == 0 || cnt(b'A') * 4 >= n * 3 || cnt(b'T') * 4 >= n * 3
+    let n = seq.len();
+    let cnt = |c: u8| seq.iter().filter(|b| b.eq_ignore_ascii_case(&c)).count();
+    n < 35 || cnt(b'A') * 4 >= n * 3 || cnt(b'T') * 4 >= n * 3
 }
 
 #[inline]
