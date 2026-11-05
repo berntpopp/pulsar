@@ -3,7 +3,10 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
-use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
+use crate::splicing::{
+    AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif, is_acceptor_dinuc,
+    is_donor_dinuc,
+};
 
 const MIN_INTRON_BP: u32 = 50;
 const DP_LOOKBACK: usize = 64;
@@ -295,16 +298,16 @@ fn rescue_3p_terminal_splice(chr: &IndexedChrom, seq: &[u8], clusters: &mut Vec<
     }
 }
 
-fn best_shifted_matches(
-    read_seg: &[u8],
-    ref_seq: &[u8],
-    ref_start: usize,
+pub(crate) fn best_shifted_matches(
+    needle: &[u8],
+    hay: &[u8],
+    center: usize,
     max_shift: isize,
 ) -> usize {
     (-max_shift..=max_shift)
-        .filter_map(|sh| ref_start.checked_add_signed(sh))
-        .filter(|&rs| rs + read_seg.len() <= ref_seq.len())
-        .map(|rs| count_exact(read_seg, &ref_seq[rs..rs + read_seg.len()]))
+        .filter_map(|sh| center.checked_add_signed(sh))
+        .filter(|&hs| hs + needle.len() <= hay.len())
+        .map(|hs| count_exact(needle, &hay[hs..hs + needle.len()]))
         .max()
         .unwrap_or(0)
 }
@@ -581,13 +584,7 @@ fn internal_exon_matches_read(
     let Ok(r_ex) = usize::try_from((i64::from(r1) + i64::from(d1) - i64::from(g1)).max(0)) else {
         return false;
     };
-    let matches = (-3isize..=3isize)
-        .filter_map(|sh| r_ex.checked_add_signed(sh))
-        .filter(|&rs| rs + ex_len <= seq.len())
-        .map(|rs| count_exact(&seq[rs..rs + ex_len], &chr.ref_seq[ex_s..ex_e]))
-        .max()
-        .unwrap_or(0);
-    matches * 4 >= ex_len * 3
+    best_shifted_matches(&chr.ref_seq[ex_s..ex_e], seq, r_ex, 3) * 4 >= ex_len * 3
 }
 
 pub(crate) fn collect_motif_sites(
@@ -602,15 +599,10 @@ pub(crate) fn collect_motif_sites(
         let (Ok(gu), Ok(g_u32)) = (usize::try_from(g), u32::try_from(g)) else {
             continue;
         };
-        let di = if is_donor {
-            [ref_seq[gu] | 0x20, ref_seq[gu + 1] | 0x20]
-        } else {
-            [ref_seq[gu - 2] | 0x20, ref_seq[gu - 1] | 0x20]
-        };
         let ok = if is_donor {
-            matches!(di, [b'g', b't' | b'c'] | [b'c', b't'])
+            is_donor_dinuc(ref_seq[gu], ref_seq[gu + 1])
         } else {
-            matches!(di, [b'a', b'g' | b'c'] | [b'g', b'c'])
+            is_acceptor_dinuc(ref_seq[gu - 2], ref_seq[gu - 1])
         };
         if ok || g == center {
             out.push((g_u32, i32::from(ok) * 6));
@@ -628,8 +620,11 @@ pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32,
     if !is_can {
         return (0, SpliceStrand::Unknown);
     }
-    let is_gc = (ref_seq[d + 1] | 0x20) == b'c' || (ref_seq[a - 2] | 0x20) == b'g';
-    (if is_gc { 5 } else { 10 }, strand)
+    let is_minor = (ref_seq[d + 1] | 0x20) == b'c'
+        || (ref_seq[a - 2] | 0x20) == b'g'
+        || (ref_seq[d] | 0x20) == b'a'
+        || (ref_seq[a - 1] | 0x20) == b't';
+    (if is_minor { 5 } else { 10 }, strand)
 }
 
 pub(crate) fn find_exon_a_end_q_offset(
@@ -653,10 +648,7 @@ pub(crate) fn find_exon_a_end_q_offset(
         let du = d as usize;
         let ok = d > span_a.start + 8
             && du + 2 <= ref_seq.len()
-            && matches!(
-                [ref_seq[du] | 0x20, ref_seq[du + 1] | 0x20],
-                [b'g', b't' | b'c'] | [b'c' | b'a', b't']
-            );
+            && is_donor_dinuc(ref_seq[du], ref_seq[du + 1]);
         ok.then(|| match_at(du, q_est.saturating_sub(sh as usize)).map(|q| (q, d)))?
     })
 }

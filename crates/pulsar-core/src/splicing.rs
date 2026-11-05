@@ -53,15 +53,33 @@ impl SpliceStrand {
     }
 }
 
-/// Classify a 4-base intron motif `(d0, d1, a0, a1)` into its [`SpliceStrand`] and canonical U2 status.
+/// Classify a 4-base intron motif `(d0, d1, a0, a1)` into its [`SpliceStrand`] and canonical U2/U12 status.
 #[inline]
 #[must_use]
 pub(crate) const fn classify_intron_motif(d0: u8, d1: u8, a0: u8, a1: u8) -> (SpliceStrand, bool) {
     match (d0 | 0x20, d1 | 0x20, a0 | 0x20, a1 | 0x20) {
-        (b'g', b't' | b'c', b'a', b'g') => (SpliceStrand::Forward, true),
-        (b'c', b't', b'a' | b'g', b'c') => (SpliceStrand::Reverse, true),
+        (b'g', b't' | b'c', b'a', b'g') | (b'a', b't', b'a', b'c') => (SpliceStrand::Forward, true),
+        (b'c', b't', b'a' | b'g', b'c') | (b'g', b't', b'a', b't') => (SpliceStrand::Reverse, true),
         _ => (SpliceStrand::Unknown, false),
     }
+}
+
+#[inline]
+#[must_use]
+pub(crate) const fn is_donor_dinuc(d0: u8, d1: u8) -> bool {
+    matches!(
+        (d0 | 0x20, d1 | 0x20),
+        (b'g', b't' | b'c') | (b'a' | b'c', b't')
+    )
+}
+
+#[inline]
+#[must_use]
+pub(crate) const fn is_acceptor_dinuc(a0: u8, a1: u8) -> bool {
+    matches!(
+        (a0 | 0x20, a1 | 0x20),
+        (b'a', b'g' | b'c' | b't') | (b'g', b'c')
+    )
 }
 
 /// Haplotype assignment tag from dual-bitplane VCF realignment (`ASE` tracking).
@@ -400,12 +418,9 @@ impl ReducedSpliceTensor {
 /// Reduce thread-local [`SpliceTensorShard`]s into a prefix-summed [`ReducedSpliceTensor`].
 #[must_use]
 pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor {
-    let j_cap = shards.iter().map(|s| s.junctions.len()).max().unwrap_or(0);
-    let d_cap = shards
-        .iter()
-        .map(|s| s.delta_tiles.len())
-        .max()
-        .unwrap_or(0);
+    let (j_cap, d_cap) = shards.iter().fold((0, 0), |(j, d), s| {
+        (j.max(s.junctions.len()), d.max(s.delta_tiles.len()))
+    });
     let mut junctions = FxHashMap::with_capacity_and_hasher(j_cap, FxBuildHasher);
     let mut merged_deltas = FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher);
     for sh in shards {
@@ -430,8 +445,7 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
     let (mut cur_chrom, mut running) = (u8::MAX, 0i64);
     for tk in tile_keys {
         if tk.0 != cur_chrom {
-            cur_chrom = tk.0;
-            running = 0;
+            (cur_chrom, running) = (tk.0, 0);
         }
         if let Some(d_tile) = merged_deltas.remove(&tk) {
             let mut c_tile = vec![0u32; TILE_LEN];
@@ -472,13 +486,11 @@ pub struct Fraser2JaccardRow {
 type SiteSplitSums = (FxHashMap<(u8, u32), u32>, FxHashMap<(u8, u32), u32>);
 
 fn build_site_split_sums(tensor: &ReducedSpliceTensor) -> SiteSplitSums {
-    let mut donor_sums: FxHashMap<(u8, u32), u32> = FxHashMap::default();
-    let mut acceptor_sums: FxHashMap<(u8, u32), u32> = FxHashMap::default();
+    let (mut donor_sums, mut acceptor_sums) = (FxHashMap::default(), FxHashMap::default());
     for (&k, acc) in &tensor.junctions {
-        *donor_sums.entry((k.chrom_id(), k.donor_pos())).or_insert(0) += acc.split;
-        *acceptor_sums
-            .entry((k.chrom_id(), k.acceptor_pos()))
-            .or_insert(0) += acc.split;
+        let c = k.chrom_id();
+        *donor_sums.entry((c, k.donor_pos())).or_insert(0) += acc.split;
+        *acceptor_sums.entry((c, k.acceptor_pos())).or_insert(0) += acc.split;
     }
     (donor_sums, acceptor_sums)
 }
@@ -656,14 +668,9 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
 #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
 pub(crate) fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
     let m = p_vals.len();
-    if m == 0 {
-        return Vec::new();
-    }
     let mut order: Vec<usize> = (0..m).collect();
     order.sort_by(|&a, &b| p_vals[a].total_cmp(&p_vals[b]));
-    let m_f = m as f64;
-    let mut prev_q = 1.0_f64;
-    let mut q_vals = vec![1.0_f64; m];
+    let (m_f, mut prev_q, mut q_vals) = (m as f64, 1.0_f64, vec![1.0_f64; m]);
     for (rank_0b, &idx) in order.iter().enumerate().rev() {
         prev_q = prev_q.min((p_vals[idx] * m_f / ((rank_0b + 1) as f64)).min(1.0));
         q_vals[idx] = prev_q;
