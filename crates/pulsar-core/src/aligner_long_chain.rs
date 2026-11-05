@@ -299,15 +299,15 @@ fn rescue_3p_terminal_splice(chr: &IndexedChrom, seq: &[u8], clusters: &mut Vec<
 }
 
 pub(crate) fn best_shifted_matches(
-    read_seg: &[u8],
-    ref_seq: &[u8],
-    ref_start: usize,
+    needle: &[u8],
+    hay: &[u8],
+    center: usize,
     max_shift: isize,
 ) -> usize {
     (-max_shift..=max_shift)
-        .filter_map(|sh| ref_start.checked_add_signed(sh))
-        .filter(|&rs| rs + read_seg.len() <= ref_seq.len())
-        .map(|rs| count_exact(read_seg, &ref_seq[rs..rs + read_seg.len()]))
+        .filter_map(|sh| center.checked_add_signed(sh))
+        .filter(|&hs| hs + needle.len() <= hay.len())
+        .map(|hs| count_exact(needle, &hay[hs..hs + needle.len()]))
         .max()
         .unwrap_or(0)
 }
