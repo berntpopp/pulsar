@@ -181,14 +181,14 @@ fn scan_read_indel_windows(
             let Some((r_next, q_next)) =
                 find_shifted_next_anchor(ref_seq, seq, r_cur, q_cur, r_end)
             else {
-                match anchor_start(ref_seq, seq, r_cur + 16, q_cur + 16, false) {
-                    Some(q_sync) => {
-                        r_cur += 16;
-                        q_cur = q_sync;
-                        continue;
-                    }
-                    None => break,
-                }
+                let Some((step, q_sync)) = (1..=4).find_map(|k| {
+                    anchor_start(ref_seq, seq, r_cur + 16 * k, q_cur + 16 * k, false)
+                        .map(|q_sync| (16 * k, q_sync))
+                }) else {
+                    break;
+                };
+                (r_cur, q_cur) = (r_cur + step, q_sync);
+                continue;
             };
             record_window_event(
                 aln.chrom_id,

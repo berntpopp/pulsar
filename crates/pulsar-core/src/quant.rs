@@ -299,20 +299,9 @@ impl GeneQuantIndex {
     pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
         let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let mut best: Option<(u32, u32)> = None;
-        let (d_start, d_end) = (
-            d.saturating_sub(50) >> BIN_SHIFT,
-            d.saturating_add(50) >> BIN_SHIFT,
-        );
-        let (a_start, a_end) = (
-            a.saturating_sub(50) >> BIN_SHIFT,
-            a.saturating_add(50) >> BIN_SHIFT,
-        );
-        let bins = if d_end >= a_start {
-            [Some(d_start..=a_end), None]
-        } else {
-            [Some(d_start..=d_end), Some(a_start..=a_end)]
-        };
-        for bin in bins.into_iter().flatten().flatten() {
+        let d_bins = (d.saturating_sub(50) >> BIN_SHIFT)..=(d.saturating_add(50) >> BIN_SHIFT);
+        let a_bins = (a.saturating_sub(50) >> BIN_SHIFT)..=(a.saturating_add(50) >> BIN_SHIFT);
+        for bin in d_bins.chain(a_bins) {
             for &g_idx in self.bin_candidates(chrom_id, bin) {
                 if !mark_seen(&mut seen, &mut n_seen, g_idx) {
                     continue;
