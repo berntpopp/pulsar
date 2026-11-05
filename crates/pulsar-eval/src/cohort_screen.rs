@@ -16,7 +16,9 @@ use rayon::prelude::*;
 
 pub use crate::phasing_eval::{LocusAgreementMetrics, compute_locus_agreement};
 pub use crate::truth_eval::{JunctionSetComparison, compute_junction_set_comparison};
-pub(crate) use crate::{harmonic_f1, ln_gamma, log_sum_exp, ratio_f64};
+pub(crate) use crate::{harmonic_f1, ln_gamma, ratio_f64};
+
+const _: fn(f64, f64) -> f64 = crate::log_sum_exp;
 
 /// Canonical method label for the multi-sample Intron-Jaccard outlier caller (`#10`).
 pub const INTRON_JACCARD_SCREEN_LABEL: &str = "Intron-Jaccard Beta-Binomial Screen";
@@ -221,7 +223,6 @@ fn estimate_mle_rho(obs: &[(usize, Fraser2JaccardRow, u32)], j_sum: f64, prior_r
     const RHO_GRID: [f64; 12] = [
         1e-5, 5e-5, 2e-4, 1e-3, 3e-3, 1e-2, 2.5e-2, 5e-2, 0.10, 0.20, 0.40, 0.70,
     ];
-    let _ = log_sum_exp(0.0, 0.0);
     if obs.len() < 4 {
         return prior_rho;
     }
@@ -576,7 +577,6 @@ mod tests {
 
     #[test]
     fn exact_beta_binomial_handles_n_4096_and_n_20000_without_cap_inflation() {
-        assert!((log_sum_exp(0.0, 0.0) - core::f64::consts::LN_2).abs() < 1e-12);
         // #191: symmetry and mode p == 1.0 at n = 4096.
         let p_mid = exact_beta_binomial_two_sided_p(2_048, 4_096, 0.5, 0.05);
         let p_lo = exact_beta_binomial_two_sided_p(1_800, 4_096, 0.5, 0.05);

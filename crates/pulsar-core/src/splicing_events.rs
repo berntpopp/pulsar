@@ -261,7 +261,11 @@ fn emit_common_mxe_acceptors(
             let sum_a = cnt_first + cnt_down_first;
             let sum_b = cnt_alt + cnt_down_alt;
             let denom = f64::from(sum_a) + f64::from(sum_b);
-            let psi = [0.0, f64::from(sum_a) / denom.max(1.0)][usize::from(denom > 0.0)];
+            let psi = if denom > 0.0 {
+                f64::from(sum_a) / denom
+            } else {
+                0.0
+            };
             out.push(MutuallyExclusiveExonEvent {
                 chrom_id: grp.0,
                 strand: grp.1,
@@ -316,7 +320,11 @@ fn build_robust_logit_row(obs: &[(Fraser2JaccardRow, u32)], min_cov: u32) -> Opt
     let mut row: Vec<f64> = obs
         .iter()
         .map(|&(r, d)| {
-            [0.0, (logit_clamped(r.jaccard) - med).clamp(-2.5, 2.5)][usize::from(d >= min_cov)]
+            if d >= min_cov {
+                (logit_clamped(r.jaccard) - med).clamp(-2.5, 2.5)
+            } else {
+                0.0
+            }
         })
         .collect();
     let mean = row.iter().sum::<f64>() / (row.len() as f64);
@@ -646,9 +654,8 @@ mod tests {
         let mut single: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 10];
         for j in 0..10u32 {
             for (s, rows) in single.iter_mut().enumerate() {
-                let sp =
-                    [90 + (u32::try_from(s).unwrap_or(0) & 1), 42][usize::from((s, j) == (0, 0))];
-                rows.push(make_row(j, sp, 100));
+                let b = 90 + (u32::try_from(s).unwrap_or(0) & 1);
+                rows.push(make_row(j, if (s, j) == (0, 0) { 42 } else { b }, 100));
             }
         }
         let mut obs = Vec::new();

@@ -108,10 +108,11 @@ impl CalledVariant {
     /// Convert a [`DiscoveredRnaIndel`] into a unified [`CalledVariant`].
     #[must_use]
     pub fn from_discovered_indel(v: &DiscoveredRnaIndel) -> Self {
-        let classification = [
-            VariantClassification::GermlineIndel,
-            VariantClassification::Other,
-        ][usize::from(v.ref_allele.len() == v.alt_allele.len())];
+        let classification = if v.ref_allele.len() == v.alt_allele.len() {
+            VariantClassification::Other
+        } else {
+            VariantClassification::GermlineIndel
+        };
         Self {
             chrom_id: v.chrom_id,
             pos_0b: v.pos_0b,
@@ -343,6 +344,9 @@ pub(crate) fn accumulate_combined_ase(
     let n_genes = index.genes.len();
     let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
     let mut var_ase = vec![(0u32, 0u32); n_genes];
+    let better = |a: (u32, u32), b: (u32, u32)| {
+        (a.0 + a.1, a.0.abs_diff(a.1)) > (b.0 + b.1, b.0.abs_diff(b.1))
+    };
     for v in variant_calls {
         if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
             && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
@@ -352,27 +356,21 @@ pub(crate) fn accumulate_combined_ase(
                     .entry((g_idx, ps))
                     .or_default()
                     .push((v.pos_0b, h1, h2));
-            } else {
-                let cur = var_ase[g_idx as usize];
-                if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
-                    var_ase[g_idx as usize] = (h1, h2);
-                }
+            } else if better((h1, h2), var_ase[g_idx as usize]) {
+                var_ase[g_idx as usize] = (h1, h2);
             }
         }
     }
     for ((g_idx, _ps), mut sites) in phased_blocks {
-        let (h1, h2) = sum_non_overlapping_phase_block(&mut sites);
-        let cur = var_ase[g_idx as usize];
-        if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
-            var_ase[g_idx as usize] = (h1, h2);
+        let cand = sum_non_overlapping_phase_block(&mut sites);
+        if better(cand, var_ase[g_idx as usize]) {
+            var_ase[g_idx as usize] = cand;
         }
     }
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|(v, j)| {
-            [v, j][usize::from((j.0 + j.1, j.0.abs_diff(j.1)) > (v.0 + v.1, v.0.abs_diff(v.1)))]
-        })
+        .map(|(v, j)| if better(j, v) { j } else { v })
         .collect()
 }
 
@@ -596,7 +594,11 @@ fn build_single_de_call(
     let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
     let log2_fold_change = ((case_mean_tpm + 1.0) / (control_mean_tpm + 1.0)).log2();
     let (t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
-    let ase_dev = [0.0, dev_sum / f64::from(ase_dp.max(1))][usize::from(ase_dp > 0)];
+    let ase_dev = if ase_dp > 0 {
+        dev_sum / f64::from(ase_dp)
+    } else {
+        0.0
+    };
     let case_ase_alt_fraction = 0.5 + ase_dev;
     let nmd_coupled_ase = has_toxic
         || (case_ase_padj_fdr < 0.05 && log2_fold_change <= -0.20)
