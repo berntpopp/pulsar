@@ -9,8 +9,10 @@ use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
     VariantClass,
 };
-use crate::phasing_indel::{exact_binomial_two_sided_p, ln_choose};
-use crate::splicing::{HaplotypeTag, SpliceStrand, benjamini_hochberg_fdr};
+use crate::splicing::{HaplotypeTag, SpliceStrand};
+use crate::stats::{
+    apply_bh_and_classify, compute_hom_alt_gq, exact_binomial_two_sided_p, fisher_or_binomial_p,
+};
 
 pub(crate) fn try_build_hom_alt_variant(
     index: &VariantSplicedIndex,
@@ -44,84 +46,81 @@ pub(crate) fn try_build_hom_alt_variant(
     })
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "GQ clamped to 0..=99"
-)]
-fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
-    let (r, k, eps) = (f64::from(ref_cnt), f64::from(alt_cnt), 0.015_f64);
-    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
-    let ll_het = (k + r) * 0.5_f64.ln();
-    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
-    (((ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0) * 4.342_944_8)
-        .round()
-        .min(99.0)) as u8
-}
-
 pub(crate) fn solve_phase_sets_and_tag_reads(
     index: &VariantSplicedIndex,
     num_reads: usize,
     variants: &mut [DiscoveredRnaVariant],
     read_obs: &ReadVarObs,
-    alignments: &mut [Option<LongReadAlignment>],
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
-    let m = variants.len();
-    let mut edges: FxHashMap<(usize, usize), [u32; 4]> = FxHashMap::default();
-    for obs in read_obs.iter().filter(|o| o.len() >= 2) {
-        for i in 0..obs.len() {
-            for j in (i + 1)..obs.len().min(i + 12) {
-                let ((u, au), (v, av)) =
-                    [(obs[j], obs[i]), (obs[i], obs[j])][usize::from(obs[i].0 <= obs[j].0)];
-                if variants[u].chrom_id == variants[v].chrom_id
-                    && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 100_000
-                {
-                    let cell = (usize::from(au) << 1) | usize::from(av);
-                    edges.entry((u, v)).or_default()[cell] += 1;
-                }
-            }
-        }
-    }
+    let edges = collect_pair_edges(read_obs, variants, false);
     let whole_genome = index.is_whole_genome();
-    let (mut adj, has_co_snp, has_disc_hc) =
-        build_linkage_adjacency(whole_genome, m, &edges, variants);
+    let (adj, has_co_snp, has_disc_hc) =
+        build_linkage_adjacency(whole_genome, variants.len(), &edges, variants);
     for comp in &connected_components(&adj) {
         if comp.len() >= 2 {
             solve_component_mec(comp, &adj, variants);
         }
     }
     classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
-    let het_comps = prune_non_het_edges_and_resolve(whole_genome, &mut adj, variants);
-    let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, alignments);
+    let het_comps = prune_non_het_edges_and_resolve(whole_genome, read_obs, variants);
+    let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs);
+    let ps_counts = accumulate_ps_read_counts(variants, read_obs, &read_tags);
     let phase_sets = het_comps
         .iter()
         .filter(|c| c.len() >= 2)
-        .filter_map(|c| summarize_component(c, variants, read_obs, &read_tags))
+        .filter_map(|c| summarize_component(c, variants, &ps_counts))
         .collect();
     (phase_sets, read_tags)
 }
 
-fn prune_non_het_edges_and_resolve(
-    whole_genome: bool,
-    adj: &mut [Vec<(usize, i32)>],
-    variants: &mut [DiscoveredRnaVariant],
-) -> Vec<Vec<usize>> {
-    for (u, neighbors) in adj.iter_mut().enumerate() {
-        neighbors.retain(|&(v, _)| {
-            variants[u].class == VariantClass::GermlineHet
-                && variants[v].class == VariantClass::GermlineHet
-        });
-        if neighbors.is_empty() {
-            variants[u].linkage_r2 = 0.0;
+fn collect_pair_edges(
+    read_obs: &ReadVarObs,
+    variants: &[DiscoveredRnaVariant],
+    het_only: bool,
+) -> FxHashMap<(usize, usize), [u32; 4]> {
+    let (mut edges, mut buf) = (FxHashMap::default(), Vec::new());
+    for obs in read_obs.iter().filter(|o| o.len() >= 2) {
+        let slice = if het_only {
+            buf.clear();
+            buf.extend(
+                obs.iter()
+                    .copied()
+                    .filter(|&(vi, _)| variants[vi].class == VariantClass::GermlineHet),
+            );
+            &buf[..]
+        } else {
+            obs.as_slice()
+        };
+        for i in 0..slice.len() {
+            for j in (i + 1)..slice.len().min(i + 12) {
+                let ((u, au), (v, av)) = [(slice[j], slice[i]), (slice[i], slice[j])]
+                    [usize::from(slice[i].0 <= slice[j].0)];
+                if variants[u].chrom_id == variants[v].chrom_id
+                    && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 100_000
+                {
+                    edges.entry((u, v)).or_insert([0u32; 4])
+                        [(usize::from(au) << 1) | usize::from(av)] += 1;
+                }
+            }
         }
     }
+    edges
+}
+
+fn prune_non_het_edges_and_resolve(
+    whole_genome: bool,
+    read_obs: &ReadVarObs,
+    variants: &mut [DiscoveredRnaVariant],
+) -> Vec<Vec<usize>> {
+    let het_edges = collect_pair_edges(read_obs, variants, true);
+    let (adj, _, _) = build_linkage_adjacency(whole_genome, variants.len(), &het_edges, variants);
     for v in variants.iter_mut() {
         (v.phase_set_1b, v.alt_on_hap1) = (None, false);
     }
-    let het_comps = connected_components(adj);
+    let het_comps = connected_components(&adj);
     for comp in &het_comps {
         if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 55)) {
-            solve_component_mec(comp, adj, variants);
+            solve_component_mec(comp, &adj, variants);
         }
     }
     for v in variants.iter_mut() {
@@ -429,12 +428,10 @@ fn assign_reads_to_phase_sets(
     num_reads: usize,
     variants: &[DiscoveredRnaVariant],
     read_obs: &ReadVarObs,
-    alignments: &mut [Option<LongReadAlignment>],
 ) -> Vec<Option<(u32, HaplotypeTag)>> {
     let mut tags = vec![None; num_reads];
     let mut ps_votes: Vec<((bool, u32), i32, i32)> = Vec::new();
-    for r_idx in 0..num_reads {
-        let obs = &read_obs[r_idx];
+    for (r_idx, obs) in read_obs.iter().enumerate().take(num_reads) {
         if obs.is_empty() {
             continue;
         }
@@ -462,56 +459,75 @@ fn assign_reads_to_phase_sets(
         if let Some(((_, ps), h1_votes, h2_votes)) = best {
             let htag = [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(h1_votes > h2_votes)];
             tags[r_idx] = Some((ps, htag));
-            if let Some(aln) = &mut alignments[r_idx]
-                && aln.haplotype == HaplotypeTag::Unknown
-            {
-                aln.haplotype = htag;
-            }
         }
     }
     tags
 }
 
-fn summarize_component(
-    comp: &[usize],
-    variants: &[DiscoveredRnaVariant],
-    read_obs: &ReadVarObs,
-    read_tags: &[Option<(u32, HaplotypeTag)>],
-) -> Option<PhaseSetSummary> {
-    let first = &variants[*comp.first()?];
-    let last = &variants[*comp.last()?];
-    let ps_1b = first.phase_set_1b?;
-    let end_1b = last.pos_0b + 1;
-    let (mut h1_reads, mut h2_reads, mut mec) = (0u32, 0u32, 0u32);
-    for (obs, tag) in read_obs.iter().zip(read_tags.iter()) {
-        let Some((rps, htag)) = *tag else { continue };
-        if rps != ps_1b
-            || !obs
-                .iter()
-                .any(|&(vi, _)| variants[vi].chrom_id == first.chrom_id)
-        {
-            continue;
-        }
-        (h1_reads, h2_reads) = (
-            h1_reads + u32::from(htag == HaplotypeTag::AltH1),
-            h2_reads + u32::from(htag != HaplotypeTag::AltH1),
-        );
-        for &(v_idx, is_alt) in obs {
-            let v = &variants[v_idx];
-            if v.chrom_id == first.chrom_id && v.phase_set_1b == Some(ps_1b) {
-                mec += u32::from((htag == HaplotypeTag::AltH1) != (is_alt == v.alt_on_hap1));
+pub(crate) fn prune_unlinked_read_tags(
+    phase_sets: &[PhaseSetSummary],
+    read_tags: &mut [Option<(u32, HaplotypeTag)>],
+    alignments: &mut [Option<LongReadAlignment>],
+) {
+    for (tag, aln_opt) in read_tags.iter_mut().zip(alignments.iter_mut()) {
+        if let Some((ps, htag)) = *tag {
+            let valid = aln_opt.as_ref().is_some_and(|a| {
+                phase_sets
+                    .binary_search_by_key(&(a.chrom_id, ps), |s| (s.chrom_id, s.phase_set_1b))
+                    .is_ok()
+            });
+            if !valid {
+                *tag = None;
+            } else if let Some(a) = aln_opt
+                && a.haplotype == HaplotypeTag::Unknown
+            {
+                a.haplotype = htag;
             }
         }
     }
+}
+
+fn accumulate_ps_read_counts(
+    variants: &[DiscoveredRnaVariant],
+    read_obs: &ReadVarObs,
+    read_tags: &[Option<(u32, HaplotypeTag)>],
+) -> FxHashMap<(u8, u32), (u32, u32, u32)> {
+    let mut counts: FxHashMap<(u8, u32), (u32, u32, u32)> = FxHashMap::default();
+    for (obs, tag) in read_obs.iter().zip(read_tags.iter()) {
+        let (Some((rps, htag)), Some(&(vi0, _))) = (*tag, obs.first()) else {
+            continue;
+        };
+        let (cid, is_h1) = (variants[vi0].chrom_id, htag == HaplotypeTag::AltH1);
+        let entry = counts.entry((cid, rps)).or_default();
+        (entry.0, entry.1) = (entry.0 + u32::from(is_h1), entry.1 + u32::from(!is_h1));
+        for &(v_idx, is_alt) in obs {
+            let v = &variants[v_idx];
+            if v.chrom_id == cid && v.phase_set_1b == Some(rps) {
+                entry.2 += u32::from(is_h1 != (is_alt == v.alt_on_hap1));
+            }
+        }
+    }
+    counts
+}
+
+fn summarize_component(
+    comp: &[usize],
+    variants: &[DiscoveredRnaVariant],
+    ps_counts: &FxHashMap<(u8, u32), (u32, u32, u32)>,
+) -> Option<PhaseSetSummary> {
+    let (first, last) = (&variants[*comp.first()?], &variants[*comp.last()?]);
+    let (cid, ps_1b, end_pos_1b) = (first.chrom_id, first.phase_set_1b?, last.pos_0b + 1);
+    let (h1_reads, h2_reads, mec_conflicts) =
+        ps_counts.get(&(cid, ps_1b)).copied().unwrap_or_default();
     Some(PhaseSetSummary {
-        chrom_id: first.chrom_id,
+        chrom_id: cid,
         phase_set_1b: ps_1b,
-        end_pos_1b: end_1b,
-        genomic_span_bp: end_1b.saturating_sub(ps_1b) + 1,
+        end_pos_1b,
+        genomic_span_bp: end_pos_1b.saturating_sub(ps_1b) + 1,
         num_snps: comp.len(),
         h1_reads,
         h2_reads,
-        mec_conflicts: mec,
+        mec_conflicts,
     })
 }
 
@@ -612,82 +628,67 @@ fn count_exclusion_reads(
     (d, a): (u32, u32),
 ) -> (u32, u32) {
     let (mut h1_exc, mut h2_exc) = (0u32, 0u32);
-    if let Some(rlist) = ps_reads.get(&key) {
-        for (htag, r_start, r_end, jlist) in rlist {
-            if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) {
-                h1_exc += u32::from(*htag == HaplotypeTag::AltH1);
-                h2_exc += u32::from(*htag != HaplotypeTag::AltH1);
-            }
+    for (htag, r_start, r_end, jlist) in ps_reads.get(&key).into_iter().flatten() {
+        if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) {
+            h1_exc += u32::from(*htag == HaplotypeTag::AltH1);
+            h2_exc += u32::from(*htag != HaplotypeTag::AltH1);
         }
     }
     (h1_exc, h2_exc)
-}
-
-fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
-    if h1_exc + h2_exc == 0 {
-        return exact_binomial_two_sided_p(h1_inc, h1_inc + h2_inc);
-    }
-    let (row1, row2, col1) = (h1_inc + h1_exc, h2_inc + h2_exc, h1_inc + h2_inc);
-    let (tot, x_min, x_max) = (row1 + row2, col1.saturating_sub(row2), row1.min(col1));
-    let ln_denom = ln_choose(tot, col1);
-    let ln_p = |x: u32| ln_choose(row1, x) + ln_choose(row2, col1 - x) - ln_denom;
-    let ln_obs = ln_p(h1_inc) + 1e-12;
-    (x_min..=x_max)
-        .map(&ln_p)
-        .filter(|&lp| lp <= ln_obs)
-        .map(f64::exp)
-        .sum::<f64>()
-        .clamp(0.0, 1.0)
-}
-
-fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
-    let p_vals: Vec<f64> = rows.iter().map(|r| r.p_value).collect();
-    for (r, q) in rows.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
-        r.padj_fdr = q;
-        let (n1, n2) = (r.h1_inc + r.h1_exc, r.h2_inc + r.h2_exc);
-        let h1_frac = f64::from(n1) / f64::from((n1 + n2).max(1));
-        let cis =
-            q <= 0.05 && r.delta_psi.abs() >= 0.20 && r.h1_exc + r.h2_exc >= 1 && n1.min(n2) >= 3;
-        let ase = q <= 0.05 && (h1_frac - 0.50).abs() >= 0.20 && n1 + n2 >= 3;
-        r.classification = [
-            AsjClass::BiAllelic,
-            AsjClass::AseDriven,
-            AsjClass::CisAlleleSpecific,
-        ][if cis { 2 } else { usize::from(ase) }];
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn mk_v(
+        pos_0b: u32,
+        (r, a): (u8, u8),
+        (rc, ac): (u32, u32),
+        gq: u8,
+        cls: VariantClass,
+    ) -> DiscoveredRnaVariant {
+        DiscoveredRnaVariant {
+            chrom_id: 0,
+            pos_0b,
+            ref_base: r,
+            alt_base: a,
+            ref_count: rc,
+            alt_count: ac,
+            depth: rc + ac,
+            af: f64::from(ac) / f64::from(rc + ac),
+            gq,
+            strand: SpliceStrand::Forward,
+            class: cls,
+            phase_set_1b: None,
+            alt_on_hap1: false,
+            linkage_r2: 0.0,
+        }
+    }
+
     #[test]
-    fn whole_genome_singleton_keeps_binomial_consistent_hets_and_at_transversions() {
-        let cases = [
+    fn whole_genome_singleton_and_twelve_intervening_editing_sites_preserve_phase_block() {
+        for (r, a, rc, ac, gq, wg) in [
             (b'A', b'G', 21, 17, 99, true),
             (b'C', b'A', 22, 18, 99, true),
             (b'A', b'T', 20, 20, 99, false),
             (b'G', b'T', 10, 8, 45, false),
-        ];
-        for (r, a, rc, ac, gq, wg) in cases {
-            let mut v = DiscoveredRnaVariant {
-                chrom_id: 0,
-                pos_0b: 1_000,
-                ref_base: r,
-                alt_base: a,
-                ref_count: rc,
-                alt_count: ac,
-                depth: rc + ac,
-                af: f64::from(ac) / f64::from(rc + ac),
-                gq,
-                strand: SpliceStrand::Forward,
-                class: VariantClass::GermlineHet,
-                phase_set_1b: None,
-                alt_on_hap1: false,
-                linkage_r2: 0.0,
-            };
+        ] {
+            let mut v = mk_v(1_000, (r, a), (rc, ac), gq, VariantClass::GermlineHet);
             reclassify_unphased_singleton(&mut v, wg);
             assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
         }
+        let (het, edit) = (VariantClass::GermlineHet, VariantClass::RnaEditAtoI);
+        let mut vars = vec![mk_v(100, (b'C', b'A'), (4, 4), 80, het)];
+        vars.extend((0..12u32).map(|k| mk_v(200 + k * 20, (b'A', b'G'), (6, 2), 30, edit)));
+        vars.push(mk_v(600, (b'G', b'T'), (4, 4), 80, het));
+        let obs = (0..8)
+            .map(|r| (0..14).map(|vi| (vi, r < 4)).collect())
+            .collect();
+        let comps = prune_non_het_edges_and_resolve(false, &obs, &mut vars);
+        assert_eq!(
+            (comps.len(), vars[0].phase_set_1b, vars[13].phase_set_1b),
+            (1, Some(101), Some(101))
+        );
     }
 }
