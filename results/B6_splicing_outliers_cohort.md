@@ -1,9 +1,9 @@
 # B6_splicing_outliers_cohort — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `651809b4f753`
-- **Binary SHA-256:** `02f95626e7f7d825074637a9fd33fd496999ca8fb6aee6853443b81770854ea5`
-- **Cluster Node:** `hpc-cpu-3` (`--exclusive`)
+- **Git SHA:** `c3df8499a473`
+- **Binary SHA-256:** `979236137717dad41e73566d4d13745d0a71c89524c8f453aa22ca925add0702`
+- **Cluster Node:** `hpc-cpu-4` (`--exclusive`)
 - **Seed:** `42`
 
 ## Raw Metrics Summary
@@ -12,12 +12,18 @@
 {
   "hypothesis_id": "B6_splicing_outliers_cohort",
   "method_name": "Intron-Jaccard Beta-Binomial Screen",
-  "git_sha": "651809b4f753",
+  "git_sha": "c3df8499a473",
   "seed": 42,
   "gate_passed": true,
-  "threads_16_sec": 0.1027,
-  "threads_32_sec": 0.0969,
+  "threads_16_sec": 0.1081,
+  "threads_32_sec": 0.1084,
   "injected_outlier_events": 48,
+  "outlier_comparison": {
+    "observed_splice_junctions": 32,
+    "truth_outlier_junctions": 6,
+    "truth_outlier_junctions_detected": 6,
+    "truth_junctions_covered_recall": 1.0
+  },
   "alignment_accuracy": {
     "mapping_precision": 0.9994999499949995,
     "mapping_recall": 0.9994,

@@ -1,9 +1,9 @@
 # B1_short_read_truth — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `651809b4f753`
-- **Binary SHA-256:** `02f95626e7f7d825074637a9fd33fd496999ca8fb6aee6853443b81770854ea5`
-- **Cluster Node:** `hpc-cpu-3` (`--exclusive`)
+- **Git SHA:** `c3df8499a473`
+- **Binary SHA-256:** `979236137717dad41e73566d4d13745d0a71c89524c8f453aa22ca925add0702`
+- **Cluster Node:** `hpc-cpu-4` (`--exclusive`)
 - **Seed:** `42`
 
 ## Raw Metrics Summary
@@ -11,23 +11,23 @@
 ```json
 {
   "hypothesis_id": "B1_short_read_truth",
-  "git_sha": "651809b4f753",
+  "git_sha": "c3df8499a473",
   "seed": 42,
   "gate_passed": true,
   "index_build_sec": {
-    "PULSAR_0.10.0": 0.0401,
-    "STAR_2.7.11b": 0.0407,
-    "HISAT2_2.2.1": 0.547
+    "PULSAR_0.10.0": 0.0462,
+    "STAR_2.7.11b": 0.0811,
+    "HISAT2_2.2.1": 0.7959
   },
   "scaling_and_accuracy": {
     "threads_16": {
       "PULSAR_0.10.0": {
-        "cold_s": 0.3606,
-        "warm_median_s": 0.3993,
+        "cold_s": 0.3868,
+        "warm_median_s": 0.4055,
         "repeats_s": [
-          0.3606,
-          0.3993,
-          0.4016
+          0.3868,
+          0.4105,
+          0.4055
         ],
         "accuracy": {
           "mapping_precision": 0.9994398991818527,
@@ -48,12 +48,12 @@
         }
       },
       "STAR_2.7.11b": {
-        "cold_s": 4.4998,
-        "warm_median_s": 4.5266,
+        "cold_s": 4.4457,
+        "warm_median_s": 4.5004,
         "repeats_s": [
-          4.4998,
-          4.536,
-          4.5266
+          4.4457,
+          4.5004,
+          4.5017
         ],
         "accuracy": {
           "mapping_precision": 0.9874389951196095,
@@ -74,12 +74,12 @@
         }
       },
       "HISAT2_2.2.1": {
-        "cold_s": 0.7722,
-        "warm_median_s": 0.8,
+        "cold_s": 0.8039,
+        "warm_median_s": 0.8039,
         "repeats_s": [
-          0.7722,
-          0.8401,
-          0.8
+          0.8039,
+          0.8173,
+          0.7932
         ],
         "accuracy": {
           "mapping_precision": 0.9517609477983098,
@@ -100,12 +100,12 @@
         }
       },
       "minimap2_2.28": {
-        "cold_s": 0.2083,
-        "warm_median_s": 0.2083,
+        "cold_s": 0.2172,
+        "warm_median_s": 0.2098,
         "repeats_s": [
-          0.2083,
-          0.2076,
-          0.215
+          0.2172,
+          0.2098,
+          0.2026
         ],
         "accuracy": {
           "mapping_precision": 0.72834,
@@ -128,12 +128,12 @@
     },
     "threads_32": {
       "PULSAR_0.10.0": {
-        "cold_s": 0.3439,
-        "warm_median_s": 0.3691,
+        "cold_s": 0.3794,
+        "warm_median_s": 0.4054,
         "repeats_s": [
-          0.3439,
-          0.383,
-          0.3691
+          0.3794,
+          0.4054,
+          0.4306
         ],
         "accuracy": {
           "mapping_precision": 0.9994398991818527,
@@ -154,12 +154,12 @@
         }
       },
       "STAR_2.7.11b": {
-        "cold_s": 5.3812,
-        "warm_median_s": 5.417,
+        "cold_s": 5.2996,
+        "warm_median_s": 5.3244,
         "repeats_s": [
-          5.3812,
-          5.4178,
-          5.417
+          5.2996,
+          5.4012,
+          5.3244
         ],
         "accuracy": {
           "mapping_precision": 0.9874389951196095,
@@ -180,12 +180,12 @@
         }
       },
       "HISAT2_2.2.1": {
-        "cold_s": 0.8649,
-        "warm_median_s": 0.9286,
+        "cold_s": 0.8587,
+        "warm_median_s": 0.9144,
         "repeats_s": [
-          0.8649,
-          0.9431,
-          0.9286
+          0.8587,
+          0.9144,
+          0.9145
         ],
         "accuracy": {
           "mapping_precision": 0.9486333933520807,
@@ -206,12 +206,12 @@
         }
       },
       "minimap2_2.28": {
-        "cold_s": 0.2313,
-        "warm_median_s": 0.201,
+        "cold_s": 0.193,
+        "warm_median_s": 0.192,
         "repeats_s": [
-          0.2313,
-          0.201,
-          0.1829
+          0.193,
+          0.192,
+          0.1869
         ],
         "accuracy": {
           "mapping_precision": 0.72834,
@@ -272,7 +272,7 @@
       "mapping_precision": 1.0,
       "mapping_recall": 0.999,
       "mapping_f1": 0.9994997498749374,
-      "base_cigar_accuracy": 0.9980214618164607,
+      "base_cigar_accuracy": 0.9980170173720162,
       "edit_diff": 0.024,
       "junction_f1_0bp": 1.0,
       "junction_f1_10bp": 1.0,
@@ -282,7 +282,7 @@
       "mec_switch_error": 0.464190093708166,
       "phase_block_n50": 11451,
       "ase_spearman_r": -0.8285714285714286,
-      "asj_f1": 0.8551505546751189,
+      "asj_f1": 0.8547875713379834,
       "cohort_outlier_auprc": 1.0
     },
     "adar-editing-strand": {

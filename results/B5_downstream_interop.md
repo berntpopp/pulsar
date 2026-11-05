@@ -1,9 +1,9 @@
 # B5_downstream_interop — Cluster Benchmark Report
 
 - **Gate Verdict:** `PASS`
-- **Git SHA:** `651809b4f753`
-- **Binary SHA-256:** `02f95626e7f7d825074637a9fd33fd496999ca8fb6aee6853443b81770854ea5`
-- **Cluster Node:** `hpc-cpu-4` (`--exclusive`)
+- **Git SHA:** `0bb948eb555b`
+- **Binary SHA-256:** `7216c813ac67f795bc40def5cd6c58022a42d6e778bee447ea1e7ecb04d6e65a`
+- **Cluster Node:** `hpc-cpu-6` (`--exclusive`)
 - **Seed:** `42`
 
 ## Raw Metrics Summary
@@ -11,7 +11,7 @@
 ```json
 {
   "hypothesis_id": "B5_downstream_interop",
-  "git_sha": "651809b4f753",
+  "git_sha": "0bb948eb555b",
   "seed": 42,
   "gate_passed": true,
   "checks": {
@@ -31,13 +31,13 @@
     "bcftools_stats_rc": 0,
     "whatshap_stats_rc": 0,
     "whatshap_stats_summary": [
-      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_174145/HG002_pulsar_germline.vcf",
-      "---------------- Chromosome chr3 ----------------",
-      "      Variants in VCF:        1",
-      "         Heterozygous:        1    (       1    SNVs)",
+      "Phasing statistics for sample HG002 from file /tmp/pulsar_b345_46613/HG002_pulsar_germline.vcf",
+      "---------------- Chromosome chr1 ----------------",
+      "      Variants in VCF:       27",
+      "         Heterozygous:       27    (       0    SNVs)",
       "               Phased:        0    (       0    SNVs)",
       "  Heterozygous phased:        0.0% (       0.0% SNVs)",
-      "             Unphased:        1    (not considered below)",
+      "             Unphased:       27    (not considered below)",
       "           Singletons:        0    (not considered below)",
       "               Blocks:        0",
       "",
