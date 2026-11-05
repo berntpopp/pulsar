@@ -563,7 +563,7 @@ fn classify_long_haplotype(
     seq: &[u8],
     aln: &LongReadAlignment,
 ) -> HaplotypeTag {
-    if chr.alt_seq.is_empty() || chr.het_snps.is_empty() || seq.len() < 11 {
+    if chr.het_snps.is_empty() || seq.len() < 11 {
         return HaplotypeTag::Unknown;
     }
     let (mut h1, mut h2, mut prior_bp) = (0u32, 0u32, aln.q_start as usize);
@@ -573,15 +573,16 @@ fn classify_long_haplotype(
         let e_idx = chr.het_snps.partition_point(|&x| (x as usize) < e);
         for &pos in &chr.het_snps[s_idx..e_idx] {
             let p = pos as usize;
-            if chr.ref_seq[p] != chr.alt_seq[p] && p >= 5 && p + 6 <= chr.alt_seq.len() {
+            if p >= 5 && p + 6 <= chr.alt_seq.len() {
                 let alt_ctx = &chr.alt_seq[p - 5..p + 6];
                 let mut ref_ctx = [0u8; 11];
                 ref_ctx.copy_from_slice(alt_ctx);
                 ref_ctx[5] = chr.ref_seq[p];
                 let q_off = prior_bp + (p - s);
+                let slack = 64 + (q_off >> 4);
                 let (lo, hi) = (
-                    q_off.saturating_sub(64).min(seq.len()),
-                    (q_off + 75).min(seq.len()),
+                    q_off.saturating_sub(slack).min(seq.len()),
+                    (q_off + slack + 11).min(seq.len()),
                 );
                 let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
                 let (alt_m, ref_m) = (has(alt_ctx), has(&ref_ctx));
