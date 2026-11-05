@@ -16,6 +16,7 @@ Updated: 2026-11-05
 | 7 | Deep Audit & Resolution of Issues `#88`–`#130` (`ws-a`..`ws-f`, Claude Opus 5.5 Review, `O(1)` LOO SVD Downdate, `v0.9.0` `b5a7ec7` Zen 5 + `slurm-hpc` Cascade Lake Re-Verification) | DONE |
 | 8 | Deep Ponytail & Understand-Anything Audit + Resolution of Issues `#131`–`#195` (`ws-1`..`ws-5`, Claude Opus 5.5 Mutation Review, `v0.10.0` Zen 5 + `slurm-hpc` Cascade Lake Re-Verification) | DONE |
 | 9 | Fourth-Wave Ponytail & Understand-Anything Audit + Resolution of Issues `#196`–`#231` (`ws-a`..`ws-e`, Claude Opus 5.5 Review, `v0.11.0` `651809b` Zen 5 + `slurm-hpc` Cascade Lake Re-Verification) | DONE |
+| 10 | Fifth-Wave Ponytail & Understand-Anything Audit + Resolution of Issues `#232`–`#280` (`ws1`..`ws5`, Claude Opus 5.5 Review, `v0.12.0` `0bb948e` Zen 5 + `slurm-hpc` Cascade Lake Re-Verification) | DONE |
 
 ---
 
