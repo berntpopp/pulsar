@@ -8,14 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignBatchSummary, AlignConfig, IndexSnp, VariantSplicedIndex, align_pair_mates,
+    AlignBatchSummary, AlignConfig, IndexSnp, PairedStreamState, VariantSplicedIndex,
 };
-use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
-use pulsar_core::splicing::{
-    AlignedSpan, Fraser2CohortOutlier, SpliceTensorConfig, SpliceTensorShard,
-    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
-};
+use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_min::write_paired_bam_file_with_rg_and_cl;
 use pulsar_io::cram::write_paired_cram_file;
 use pulsar_io::error::IoError;
@@ -31,10 +27,10 @@ use serde::{Deserialize, Serialize};
 use crate::cohort_screen::INTRON_JACCARD_SCREEN_LABEL;
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
 use crate::real_data::{EvalError, frags_per_sec};
-use crate::{
-    for_each_paired_fastq_chunk_with_ids, load_or_build_spliced_index, open_sam_writer,
-    record_mates_into_summary, select_chunk_mates,
-};
+use crate::{for_each_paired_fastq_chunk_with_ids, load_or_build_spliced_index, open_sam_writer};
+
+/// Maximum paired-end fragments buffered in RAM for coordinate-sorted BAM/CRAM output (`#228`).
+pub const MAX_IN_MEMORY_BAM_PAIRS: usize = 25_000_000;
 
 /// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,28 +265,26 @@ fn stream_align_and_write_outputs(
         .map(|p| open_sam_writer(p, fa_contigs, rg, pg).map(|w| (p, w)))
         .transpose()?;
     let chr_names: Vec<&str> = fa_contigs.iter().map(|c| c.name.as_str()).collect();
-    // shortcut: BAM/CRAM writers sort all records in memory
-    let (keep_bam, mut bam_pairs, mut bam_mates) = (
-        spec.out_bam.is_some() || spec.out_cram.is_some(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
-        min_anchor: spec.align_cfg.min_splice_anchor,
-    });
-    let (mut summary, mut sam_buf) = (AlignBatchSummary::default(), String::with_capacity(65_536));
+    // shortcut: BAM/CRAM writers sort records in memory up to MAX_IN_MEMORY_BAM_PAIRS (25M pairs)
+    let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
+    let (mut bam_pairs, mut bam_mates) = (Vec::new(), Vec::new());
+    let mut stream = PairedStreamState::new(&spec.align_cfg);
+    let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
+    let mut sam_buf = String::with_capacity(65_536);
     for (r1_p, r2_p) in &spec.fastq_pairs {
         for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, |chunk| {
-            let mates: Vec<_> = chunk
-                .par_iter()
-                .map(|p| align_pair_mates(index, &p.r1, &p.r2, &spec.align_cfg))
-                .collect();
-            summary.total_fragments += chunk.len();
-            for (m1, m2) in &mates {
-                let loc = select_chunk_mates(m1.as_ref(), m2.as_ref(), &spec.align_cfg)
-                    .and_then(|s| record_mates_into_summary(index, s, &mut shard, &mut summary));
-                summary.loci.push(loc);
+            if keep_bam && bam_pairs.len() + chunk.len() > MAX_IN_MEMORY_BAM_PAIRS {
+                let detail = format!(
+                    "in-memory BAM/CRAM sorting cap ({MAX_IN_MEMORY_BAM_PAIRS} pairs) exceeded; stream --out-sam | samtools sort"
+                );
+                return Err(EvalError::Io(IoError::Parse {
+                    path: r1_p.clone(),
+                    detail,
+                }));
             }
+            pairs_2bit.clear();
+            pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
+            stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
             if let Some((sam_p, w)) = &mut sam_writer {
                 sam_buf.clear();
                 for (p, (m1, m2)) in chunk.iter().zip(&mates) {
@@ -317,10 +311,7 @@ fn stream_align_and_write_outputs(
     if let Some(cram_p) = &spec.out_cram {
         write_paired_cram_file(cram_p, fa_contigs, &bam_pairs, &bam_mates)?;
     }
-    let tensor = reduce_splice_shards(std::slice::from_ref(&shard));
-    summary.jaccard_rows = compute_fraser2_jaccard(&tensor, spec.align_cfg.jaccard_pseudocount);
-    summary.outrigger_events = extract_outrigger_se_mxe(&tensor, 5_000);
-    Ok(summary)
+    Ok(stream.finish(index, &spec.align_cfg))
 }
 
 fn build_splicing_records_and_save_index(
@@ -331,17 +322,10 @@ fn build_splicing_records_and_save_index(
     summary: &AlignBatchSummary,
 ) -> Result<Vec<Fraser2SpliceRecord>, EvalError> {
     if let Some(pidx_p) = &spec.save_index {
-        let blocks: Vec<_> = index
-            .chroms
-            .iter()
-            .flat_map(|c| c.blocks.iter().copied())
-            .collect();
-        let (prim, ovf, n_seeds) = (
-            &index.hash_index.primary,
-            &index.hash_index.overflow,
-            index.total_seeds as u64,
-        );
-        write_pidx_raw_tables(pidx_p, prim, ovf, &blocks, n_seeds).map_err(|source| {
+        let block_slices: Vec<&[_]> = index.chroms.iter().map(|c| c.blocks.as_slice()).collect();
+        let (prim, ovf) = (&index.hash_index.primary, &index.hash_index.overflow);
+        let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
+        write_pidx_raw_tables(pidx_p, prim, ovf, &block_slices, counts).map_err(|source| {
             EvalError::Io(IoError::File {
                 path: pidx_p.clone(),
                 source,
@@ -647,5 +631,58 @@ impl H9LargeCohortReport {
             p.align_ms,
             p.fragments_per_sec
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulsar_core::aligner::{IndexContig, align_paired_batch};
+    use pulsar_core::seq::{PackedRead2Bit, mix64};
+
+    #[test]
+    fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() {
+        let ref_seq: Vec<u8> = (0..1_024u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
+            .collect();
+        let snp_pos = 200u32;
+        let alt_b = match ref_seq[snp_pos as usize] {
+            b'A' => b'G',
+            _ => b'A',
+        };
+        let ctg = [IndexContig {
+            name: "chr1".into(),
+            seq: ref_seq.clone(),
+        }];
+        let snps = [IndexSnp {
+            chrom_id: 0,
+            pos_0b: snp_pos,
+            alt_base: alt_b,
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
+        let mut alt_seq = ref_seq.clone();
+        alt_seq[snp_pos as usize] = alt_b;
+        let q = [b'I'; 100];
+        let r1_alt = PackedRead2Bit::from_ascii(&alt_seq[150..250], &q);
+        let r2_ov = PackedRead2Bit::from_ascii(&alt_seq[160..260], &q).revcomp();
+        let r1_ref = PackedRead2Bit::from_ascii(&ref_seq[150..250], &q);
+        let r2_ref = PackedRead2Bit::from_ascii(&ref_seq[160..260], &q).revcomp();
+        let mut pairs = vec![(r1_alt, r2_ov); 8];
+        pairs.extend(std::iter::repeat_n((r1_ref, r2_ref), 8));
+        let cfg = AlignConfig::default();
+        let batch = align_paired_batch(&idx, &pairs, &cfg);
+        let mut stream = PairedStreamState::new(&cfg);
+        let mut mates = Vec::new();
+        stream.align_and_record_chunk(&idx, &pairs[..6], &cfg, &mut mates);
+        stream.align_and_record_chunk(&idx, &pairs[6..], &cfg, &mut mates);
+        let streamed = stream.finish(&idx, &cfg);
+        assert_eq!(batch.variant_calls.len(), 1);
+        assert_eq!(streamed.mapped_fragments, batch.mapped_fragments);
+        assert_eq!(
+            streamed.vcf_alt_phased_fragments,
+            batch.vcf_alt_phased_fragments
+        );
+        assert_eq!(streamed.variant_calls, batch.variant_calls);
+        assert_eq!(streamed.loci, batch.loci);
     }
 }

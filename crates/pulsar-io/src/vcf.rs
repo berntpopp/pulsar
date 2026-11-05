@@ -65,7 +65,12 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     if !matches!(filter_col, "PASS" | "." | "") {
         return;
     }
-    let sample_col = cols.nth(2);
+    let fmt = cols.nth(1);
+    let sample_col = if fmt.is_some_and(|f| f == "GT" || f.starts_with("GT:")) {
+        cols.next()
+    } else {
+        None
+    };
     let Ok(pos_1b) = pos_str.parse::<u32>() else {
         return;
     };

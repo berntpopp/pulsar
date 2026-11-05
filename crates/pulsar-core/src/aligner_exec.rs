@@ -102,7 +102,7 @@ struct AlignScratch {
     opp_hits: Vec<(u16, u16, u32)>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct BatchCounters {
     mapped: usize,
     spliced: usize,
@@ -117,6 +117,49 @@ type WorkerOut = (
     Vec<(usize, FragmentLocus)>,
 );
 
+/// Streaming paired-end alignment accumulator sharing [`align_paired_batch`] ASE-dedup and genotyping.
+#[derive(Debug)]
+pub struct PairedStreamState(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>);
+
+impl PairedStreamState {
+    /// Initialize a streaming paired-end alignment accumulator for `cfg`.
+    #[must_use]
+    pub fn new(cfg: &AlignConfig) -> Self {
+        let min_anchor = cfg.min_splice_anchor;
+        Self(
+            SpliceTensorShard::new(SpliceTensorConfig { min_anchor }),
+            BatchCounters::default(),
+            Vec::new(),
+        )
+    }
+
+    /// Align `pairs` in parallel and record fragment observations into the streaming summary state.
+    pub fn align_and_record_chunk(
+        &mut self,
+        index: &VariantSplicedIndex,
+        pairs: &[(PackedRead2Bit, PackedRead2Bit)],
+        cfg: &AlignConfig,
+        out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
+    ) {
+        let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
+        pairs
+            .par_iter()
+            .map_init(AlignScratch::default, map_pair)
+            .collect_into_vec(out_mates);
+        for (m1, m2) in out_mates.iter() {
+            let loc = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
+                .and_then(|m| record_fragment_into_shard(index, m, &mut self.0, &mut self.1));
+            self.2.push(loc);
+        }
+    }
+
+    /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
+    #[must_use]
+    pub fn finish(self, index: &VariantSplicedIndex, cfg: &AlignConfig) -> AlignBatchSummary {
+        finalize_batch_summary(index, self.2, vec![(self.0, self.1, Vec::new())], cfg)
+    }
+}
+
 /// Align a batch of paired-end fragments `(R1, R2)` end-to-end across Rayon threads.
 #[must_use]
 pub fn align_paired_batch(
@@ -124,13 +167,10 @@ pub fn align_paired_batch(
     pairs: &[(PackedRead2Bit, PackedRead2Bit)],
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
-    let keys: Vec<BucketSortKey> = pairs
-        .par_iter()
-        .enumerate()
-        .map(|(i, (r1, r2))| {
-            extract_fragment_sort_key(r1, r2, u32::try_from(i).unwrap_or(u32::MAX))
-        })
-        .collect();
+    let key_fn = |(i, (r1, r2)): (usize, &_)| {
+        extract_fragment_sort_key(r1, r2, u32::try_from(i).unwrap_or(u32::MAX))
+    };
+    let keys: Vec<BucketSortKey> = pairs.par_iter().enumerate().map(key_fn).collect();
     let binned = two_stage_radix_bin(&keys, BinningConfig::default());
     let threads = rayon::current_num_threads().max(1);
     let chunk_len = binned.work_units.len().div_ceil(threads * 4).max(1);
@@ -139,7 +179,7 @@ pub fn align_paired_batch(
         .par_chunks(chunk_len)
         .map(|u| run_bucket_chunk(index, pairs, &binned.sorted_keys, u, cfg))
         .collect();
-    finalize_batch_summary(index, pairs.len(), shard_results, cfg)
+    finalize_batch_summary(index, vec![None; pairs.len()], shard_results, cfg)
 }
 
 /// Align a single paired-end fragment `(r1, r2)` and return the selected `(m1, m2)` mates.
@@ -150,23 +190,24 @@ pub fn align_pair_mates(
     r2: &PackedRead2Bit,
     cfg: &AlignConfig,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
-    let mut scratch = AlignScratch::default();
-    align_fragment_pair(index, r1, r2, cfg, &mut scratch)
+    align_fragment_pair(index, r1, r2, cfg, &mut AlignScratch::default())
 }
 
 fn finalize_batch_summary(
     index: &VariantSplicedIndex,
-    total_fragments: usize,
+    loci: Vec<Option<FragmentLocus>>,
     workers: Vec<WorkerOut>,
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
     let mut out = AlignBatchSummary {
-        total_fragments,
-        loci: vec![None; total_fragments],
+        total_fragments: loci.len(),
+        loci,
         ..AlignBatchSummary::default()
     };
-    let mut shards = Vec::with_capacity(workers.len());
-    let mut snp_maps = Vec::with_capacity(workers.len());
+    let (mut shards, mut snp_maps) = (
+        Vec::with_capacity(workers.len()),
+        Vec::with_capacity(workers.len()),
+    );
     for (shard, counts, loci) in workers {
         out.mapped_fragments += counts.mapped;
         out.spliced_fragments += counts.spliced;
@@ -198,11 +239,8 @@ fn run_bucket_chunk(
 ) -> WorkerOut {
     let min_anchor = cfg.min_splice_anchor;
     let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
-    let mut scratch = AlignScratch::default();
-    let mut counts = BatchCounters::default();
-    let cap: usize = units.iter().map(|u| u.end - u.start).sum();
-    let mut loci = Vec::with_capacity(cap);
-
+    let (mut scratch, mut counts) = (AlignScratch::default(), BatchCounters::default());
+    let mut loci = Vec::with_capacity(units.iter().map(|u| u.end - u.start).sum());
     let mut prev = None;
     for unit in units {
         for key in &sorted_keys[unit.start..unit.end] {
@@ -259,17 +297,13 @@ fn align_fragment_pair(
 
 fn resolve_discordant_mates(
     index: &VariantSplicedIndex,
-    reads: (&PackedRead2Bit, &PackedRead2Bit),
-    out: (&mut Option<MateAlignment>, &mut Option<MateAlignment>),
-    cur: &(MateAlignment, MateAlignment),
+    (r1, r2): (&PackedRead2Bit, &PackedRead2Bit),
+    (m1_out, m2_out): (&mut Option<MateAlignment>, &mut Option<MateAlignment>),
+    (a, b): &(MateAlignment, MateAlignment),
     cfg: &AlignConfig,
 ) {
-    let (r1, r2) = reads;
-    let (m1_out, m2_out) = out;
-    let (a, b) = cur;
     let r2_near_a = rescue_mate_near_anchor(index, a, r2, cfg);
     let r1_near_b = rescue_mate_near_anchor(index, b, r1, cfg);
-
     let (ea, eb) = (u16::from(a.edit_distance), u16::from(b.edit_distance));
     let single_cost = ea.min(eb) + DISCORDANT_PAIR_PENALTY;
     let cost_a = r2_near_a.map_or(u16::MAX, |m| ea + u16::from(m.edit_distance));
@@ -403,15 +437,13 @@ fn align_single_mate(
 fn try_align_oriented(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
-    ori: (bool, u16, Option<&MateAlignment>),
+    (is_rc, min_votes, anchor): (bool, u16, Option<&MateAlignment>),
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
-    let (is_rc, min_votes, anchor) = ori;
     if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
         return None;
     }
-
     let mut tr = BestMateTracker::default();
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
     for &(wid, diag, ar) in &v_cands[..n_v] {
@@ -419,7 +451,6 @@ fn try_align_oriented(
             observe_mate_cand(&mut tr, c, anchor, cfg);
         }
     }
-
     let (g_cands, n_g) = top_genomic_diagonals(&scratch.g_hits, is_rc);
     let top_votes = g_cands[0].1;
     let mut strong_multi_seed = min_votes > 1
@@ -430,17 +461,13 @@ fn try_align_oriented(
         if strong_multi_seed && votes <= 1 && votes < top_votes {
             break;
         }
-        if is_redundant_exon_diag(tr.best.as_ref(), &gc) {
-            continue;
-        }
-        if let Some(cand) = verify_genomic_candidate(index, read, gc, cfg) {
-            if is_strong_genomic_cand(&cand, votes, read.len) {
-                strong_multi_seed = true;
-            }
+        if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
+            && let Some(cand) = verify_genomic_candidate(index, read, gc, cfg)
+        {
+            strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
             observe_mate_cand(&mut tr, cand, anchor, cfg);
         }
     }
-
     if !strong_multi_seed
         && should_try_denovo_split(tr.best.as_ref(), &scratch.g_hits)
         && let Some(c) = rescue_denovo_split_read(index, read, is_rc, &mut scratch.g_hits, cfg)
@@ -556,12 +583,11 @@ type DiagSlot<Id> = (Id, i64, u16, i64, u16, u16, u16);
 
 fn insert_diag_hit<Id: Copy + Eq>(
     slots: &mut [DiagSlot<Id>; 32],
-    state: &mut (usize, usize),
+    (n, cur): &mut (usize, usize),
     id: Id,
     diag: i64,
     r_pos: u16,
 ) {
-    let (n, cur) = state;
     if let Some(s) = slots[..*n]
         .iter_mut()
         .find(|s| s.0 == id && (s.1 - diag).abs() <= 12)
@@ -588,14 +614,12 @@ fn insert_diag_hit<Id: Copy + Eq>(
 }
 
 fn top_virtual_diagonals(v_hits: &[(u32, i32, u16)]) -> ([(u32, i32, u16); 4], usize) {
-    let mut slots = [DiagSlot::<u32>::default(); 32];
-    let mut state = (0usize, 0usize);
+    let (mut slots, mut state) = ([DiagSlot::<u32>::default(); 32], (0usize, 0usize));
     for &(wid, diag, r_pos) in v_hits {
         insert_diag_hit(&mut slots, &mut state, wid, i64::from(diag), r_pos);
     }
-    let n = state.0;
-    slots[..n].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
-    let take = n.min(4);
+    slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
+    let take = state.0.min(4);
     let mut out = [(0u32, 0i32, 0u16); 4];
     for (dst, s) in out.iter_mut().zip(&slots[..take]) {
         *dst = (s.0, i32::try_from(s.1).unwrap_or(0), s.2);
@@ -607,15 +631,13 @@ fn top_genomic_diagonals(
     g_hits: &[(u8, u16, u32)],
     is_rc: bool,
 ) -> ([(GenomicCand, u16); 6], usize) {
-    let mut slots = [DiagSlot::<u8>::default(); 32];
-    let mut state = (0usize, 0usize);
+    let (mut slots, mut state) = ([DiagSlot::<u8>::default(); 32], (0usize, 0usize));
     for &(cid, r_pos, g_pos) in g_hits {
-        let diag = i64::from(g_pos) - i64::from(r_pos);
-        insert_diag_hit(&mut slots, &mut state, cid, diag, r_pos);
+        let d = i64::from(g_pos) - i64::from(r_pos);
+        insert_diag_hit(&mut slots, &mut state, cid, d, r_pos);
     }
-    let n = state.0;
-    slots[..n].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
-    let take = n.min(6);
+    slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
+    let take = state.0.min(6);
     let mut out = [(GenomicCand::empty(is_rc), 0u16); 6];
     for (dst, s) in out.iter_mut().zip(&slots[..take]) {
         *dst = (GenomicCand::new(s.0, is_rc, (s.1, s.2), (s.3, s.4)), s.6);
@@ -633,22 +655,20 @@ mod tests {
         let seq: Vec<u8> = (0..1_200u64)
             .map(|i| b"ACGT"[(mix64(i ^ 0x1234_5678) & 3) as usize])
             .collect();
-        let ctg = [IndexContig {
+        let ctg = IndexContig {
             name: "c1".into(),
             seq: seq.clone(),
-        }];
-        let tx = [IndexTranscript {
+        };
+        let tx = IndexTranscript {
             chrom_id: 0,
             strand: SpliceStrand::Forward,
             exons: vec![(100, 350), (600, 900)],
-        }];
-        let idx = VariantSplicedIndex::build(&ctg, &[], &tx);
+        };
+        let (ctgs, txs) = (core::slice::from_ref(&ctg), core::slice::from_ref(&tx));
+        let idx = VariantSplicedIndex::build(ctgs, &[], txs);
         let (mut s1, mut s2) = (AlignScratch::default(), AlignScratch::default());
-        for raw in [
-            &seq[120..220],
-            &[&seq[260..350], &seq[600..610]].concat()[..],
-            &seq[620..720],
-        ] {
+        let junc = [&seq[260..350], &seq[600..610]].concat();
+        for raw in [&seq[120..220], &junc[..], &seq[620..720]] {
             let r = PackedRead2Bit::from_ascii(raw, &[b'I'; 100]);
             for (a, b) in [(&r, &r.revcomp()), (&r.revcomp(), &r)] {
                 collect_seed_hits(&idx, a, &mut s1);
@@ -657,16 +677,12 @@ mod tests {
                 assert_eq!((&s1.v_hits, &s1.g_hits), (&s2.v_hits, &s2.g_hits));
             }
         }
-        let g: Vec<_> = (0..40u32)
-            .map(|i| (0, 0, 1_000 + i * 100))
-            .chain([(0, 10, 50_010), (0, 60, 50_060)])
-            .collect();
+        let mut g: Vec<_> = (0..40u32).map(|i| (0, 0, 1_000 + i * 100)).collect();
+        g.extend([(0, 10, 50_010), (0, 60, 50_060)]);
         let (g_top, n_g) = top_genomic_diagonals(&g, false);
         assert_eq!((n_g, g_top[0].0.diag1, g_top[0].1), (6, 50_000, 2));
-        let v: Vec<_> = (0..40i32)
-            .map(|i| (0, i * 30, 0))
-            .chain([(7, 120, 10), (7, 120, 50)])
-            .collect();
+        let mut v: Vec<_> = (0..40i32).map(|i| (0, i * 30, 0)).collect();
+        v.extend([(7, 120, 10), (7, 120, 50)]);
         assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 10));
     }
 }

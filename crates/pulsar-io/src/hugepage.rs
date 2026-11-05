@@ -255,28 +255,31 @@ impl Drop for MmapFile {
     }
 }
 
-/// Write a 64-byte-aligned `.pidx` binary file containing `primary`, `overflow`, and `blocks` tables.
+/// Write a 64-byte-aligned `.pidx` binary file containing `primary`, `overflow`, and `block_slices` tables.
 pub fn write_pidx_raw_tables(
     path: &Path,
     primary: &[PulsarHashBucket],
     overflow: &[PulsarHashBucket],
-    blocks: &[RefAltCacheBlock],
-    total_seeds: u64,
+    block_slices: &[&[RefAltCacheBlock]],
+    (total_seeds, virtual_windows): (u64, u64),
 ) -> io::Result<()> {
+    let num_blocks: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
     let hdr = PidxHeader {
         magic: PIDX_MAGIC,
         num_primary: primary.len() as u64,
         num_overflow: overflow.len() as u64,
-        num_blocks: blocks.len() as u64,
+        num_blocks,
         total_seeds,
         meta_len: 0,
-        reserved: [0; 2],
+        reserved: [virtual_windows | (1u64 << 63), 0],
     };
     let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
     wtr.write_all(hdr.as_bytes())?;
     wtr.write_all(primary.as_bytes())?;
     wtr.write_all(overflow.as_bytes())?;
-    wtr.write_all(blocks.as_bytes())?;
+    for slice in block_slices {
+        wtr.write_all(slice.as_bytes())?;
+    }
     wtr.flush()
 }
 
