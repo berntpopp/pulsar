@@ -15,6 +15,7 @@ Updated: 2026-11-05
 | 6 | Full BIH HPC Cluster Re-Measurement of End-to-End Benchmarks (`H1`–`H9`, `B1`–`B6`) under Corrected Evaluators (`#8`, `#11`, `#12`, `#13`, [`results/SUMMARY.md`](results/SUMMARY.md)) | DONE |
 | 7 | Deep Audit & Resolution of Issues `#88`–`#130` (`ws-a`..`ws-f`, Claude Opus 5.5 Review, `O(1)` LOO SVD Downdate, `v0.9.0` `b5a7ec7` Zen 5 + `bih-hpc` Cascade Lake Re-Verification) | DONE |
 | 8 | Deep Ponytail & Understand-Anything Audit + Resolution of Issues `#131`–`#195` (`ws-1`..`ws-5`, Claude Opus 5.5 Mutation Review, `v0.10.0` Zen 5 + `bih-hpc` Cascade Lake Re-Verification) | DONE |
+| 9 | Fourth-Wave Ponytail & Understand-Anything Audit + Resolution of Issues `#196`–`#231` (`ws-a`..`ws-e`, Claude Opus 5.5 Review, `v0.11.0` `651809b` Zen 5 + `bih-hpc` Cascade Lake Re-Verification) | DONE |
 
 ---
 
