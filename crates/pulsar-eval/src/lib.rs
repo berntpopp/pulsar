@@ -9,7 +9,7 @@ use std::time::Instant;
 use pulsar_core::aligner::{
     IndexContig, IndexSnp, IndexTranscript, PulsarHashIndex, VariantSplicedIndex,
 };
-pub use pulsar_core::phasing_indel::ln_gamma;
+pub(crate) use pulsar_core::phasing_indel::ln_gamma;
 use pulsar_core::quant::QuantTranscript;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::{FastaContig, read_fasta};
@@ -132,7 +132,9 @@ fn load_index_from_pidx(
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
     let index =
         VariantSplicedIndex::try_from_prebuilt_hash(contigs, snps, txs, hash_index, total_seeds)?;
-    if hdr.reserved[0] != 0 && hdr.reserved[0] != index.virtual_windows.len() as u64 {
+    if (hdr.reserved[0] & (1u64 << 63)) != 0
+        && (hdr.reserved[0] & !(1u64 << 63)) != index.virtual_windows.len() as u64
+    {
         return Err(EvalError::Io(IoError::Parse {
             path: pidx.to_path_buf(),
             detail: "pidx virtual_windows mismatch with GTF".to_owned(),

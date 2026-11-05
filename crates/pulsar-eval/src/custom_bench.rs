@@ -7,7 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use pulsar_core::aligner::{AlignBatchSummary, AlignConfig, IndexSnp, VariantSplicedIndex};
+use pulsar_core::aligner::{
+    AlignBatchSummary, AlignConfig, IndexSnp, PairedStreamState, VariantSplicedIndex,
+};
 use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_min::write_paired_bam_file_with_rg_and_cl;
@@ -266,11 +268,20 @@ fn stream_align_and_write_outputs(
     // shortcut: BAM/CRAM writers sort records in memory up to MAX_IN_MEMORY_BAM_PAIRS (25M pairs)
     let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
     let (mut bam_pairs, mut bam_mates) = (Vec::new(), Vec::new());
-    let mut stream = AlignBatchSummary::stream_state();
+    let mut stream = PairedStreamState::new(&spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
     for (r1_p, r2_p) in &spec.fastq_pairs {
         for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, |chunk| {
+            if keep_bam && bam_pairs.len() + chunk.len() > MAX_IN_MEMORY_BAM_PAIRS {
+                let detail = format!(
+                    "in-memory BAM/CRAM sorting cap ({MAX_IN_MEMORY_BAM_PAIRS} pairs) exceeded; stream --out-sam | samtools sort"
+                );
+                return Err(EvalError::Io(IoError::Parse {
+                    path: r1_p.clone(),
+                    detail,
+                }));
+            }
             pairs_2bit.clear();
             pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
             stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
@@ -285,15 +296,6 @@ fn stream_align_and_write_outputs(
                     .map_err(|s| io_file_err(sam_p, s))?;
             }
             if keep_bam {
-                if bam_pairs.len() + chunk.len() > MAX_IN_MEMORY_BAM_PAIRS {
-                    let detail = format!(
-                        "in-memory BAM/CRAM sorting cap ({MAX_IN_MEMORY_BAM_PAIRS} pairs) exceeded; stream --out-sam | samtools sort"
-                    );
-                    return Err(EvalError::Io(IoError::Parse {
-                        path: r1_p.clone(),
-                        detail,
-                    }));
-                }
                 bam_pairs.extend_from_slice(chunk);
                 bam_mates.extend_from_slice(&mates);
             }
@@ -669,7 +671,7 @@ mod tests {
         pairs.extend(std::iter::repeat_n((r1_ref, r2_ref), 8));
         let cfg = AlignConfig::default();
         let batch = align_paired_batch(&idx, &pairs, &cfg);
-        let mut stream = AlignBatchSummary::stream_state();
+        let mut stream = PairedStreamState::new(&cfg);
         let mut mates = Vec::new();
         stream.align_and_record_chunk(&idx, &pairs[..6], &cfg, &mut mates);
         stream.align_and_record_chunk(&idx, &pairs[6..], &cfg, &mut mates);

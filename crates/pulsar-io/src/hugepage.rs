@@ -255,49 +255,23 @@ impl Drop for MmapFile {
     }
 }
 
-/// Seed and virtual-window counts stored in [`PidxHeader`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PidxCounts {
-    pub total_seeds: u64,
-    pub virtual_windows: u64,
-}
-
-impl From<u64> for PidxCounts {
-    fn from(total_seeds: u64) -> Self {
-        Self {
-            total_seeds,
-            virtual_windows: 0,
-        }
-    }
-}
-
-impl From<(u64, u64)> for PidxCounts {
-    fn from((total_seeds, virtual_windows): (u64, u64)) -> Self {
-        Self {
-            total_seeds,
-            virtual_windows,
-        }
-    }
-}
-
 /// Write a 64-byte-aligned `.pidx` binary file containing `primary`, `overflow`, and `block_slices` tables.
 pub fn write_pidx_raw_tables(
     path: &Path,
     primary: &[PulsarHashBucket],
     overflow: &[PulsarHashBucket],
     block_slices: &[&[RefAltCacheBlock]],
-    counts: impl Into<PidxCounts>,
+    (total_seeds, virtual_windows): (u64, u64),
 ) -> io::Result<()> {
-    let counts = counts.into();
     let num_blocks: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
     let hdr = PidxHeader {
         magic: PIDX_MAGIC,
         num_primary: primary.len() as u64,
         num_overflow: overflow.len() as u64,
         num_blocks,
-        total_seeds: counts.total_seeds,
+        total_seeds,
         meta_len: 0,
-        reserved: [counts.virtual_windows, 0],
+        reserved: [virtual_windows | (1u64 << 63), 0],
     };
     let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
     wtr.write_all(hdr.as_bytes())?;
