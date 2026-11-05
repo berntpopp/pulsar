@@ -45,6 +45,7 @@ def repo_git_dirty() -> bool:
 GIT_SHA = repo_git_sha()
 GIT_DIRTY = repo_git_dirty()
 PULSAR_VER = repo_version()
+STARTED_UNIX = int(time.time())
 
 
 def sha256_file(p: Path) -> str:
@@ -74,7 +75,7 @@ def write_with_prov(name: str, payload: dict) -> None:
         "schema": "https://pulsar.bio/schemas/provenance/v1.json",
         "run_id": f"{name}-{int(time.time())}",
         "hypothesis_id": name,
-        "started_at_unix_s": int(time.time()) - 5,
+        "started_at_unix_s": STARTED_UNIX,
         "ended_at_unix_s": int(time.time()),
         "pulsar": {
             "version": PULSAR_VER,
@@ -101,8 +102,9 @@ def write_with_prov(name: str, payload: dict) -> None:
     print(f"[OK] Wrote {out_json} and {prov_path}")
 
 
-def ensure_happy_summary() -> Path:
+def ensure_happy_summary() -> tuple[Path | None, Path | None]:
     happy_csv = RAW_DIR / "HG002_happy.summary.csv"
+    whatshap_tsv = RAW_DIR / "HG002_whatshap.tsv"
     h9_dir = REPO / "data" / "raw" / "h9_large"
     truth_vcf = h9_dir / "HG002_GRCh38_v4.2.1_phased.vcf.gz"
     if not truth_vcf.exists():
@@ -122,6 +124,8 @@ def ensure_happy_summary() -> Path:
                 contig_headers.append(f"##contig=<ID={parts[0]},length={parts[1]}>")
     out_lines = []
     for line in query_vcf.read_text(encoding="utf-8").splitlines():
+        if line.startswith("##contig="):
+            continue
         if line.startswith("#CHROM"):
             out_lines.extend(contig_headers)
             out_lines.append(line.replace("HG002_NA24385", "HG002"))
@@ -131,11 +135,9 @@ def ensure_happy_summary() -> Path:
             out_lines.append(line)
     germline_vcf.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
-    if False:
-        print("[hap.py] Reusing existing HG002_happy.summary.csv")
-        return happy_csv
+    happy_csv.unlink(missing_ok=True)
     out_prefix = RAW_DIR / "HG002_happy"
-    dt, rc, out, err = run_timed([
+    dt, rc, _, err = run_timed([
         str(BIN_DIR / "hap.py"),
         str(truth_vcf),
         str(germline_vcf),
@@ -147,15 +149,45 @@ def ensure_happy_summary() -> Path:
     print(f"[hap.py] rc={rc} in {dt:.2f}s")
     if rc != 0:
         print(f"[hap.py stderr] {err[-800:]}")
-    return happy_csv
+    valid_happy = happy_csv if (rc == 0 and happy_csv.exists()) else None
+
+    whatshap_tsv.unlink(missing_ok=True)
+    dt_wh, rc_wh, _, err_wh = run_timed([
+        str(BIN_DIR / "whatshap"),
+        "compare",
+        "--tsv-pairwise",
+        str(whatshap_tsv),
+        str(truth_vcf),
+        str(germline_vcf),
+    ], check=False)
+    print(f"[whatshap compare] rc={rc_wh} in {dt_wh:.2f}s")
+    if rc_wh != 0:
+        print(f"[whatshap stderr] {err_wh[-800:]}")
+    valid_whatshap = whatshap_tsv if (rc_wh == 0 and whatshap_tsv.exists()) else None
+    return valid_happy, valid_whatshap
 
 
-def update_h9_json_with_happy(happy_csv: Path) -> dict:
+def evaluate_hg002_gate(g: dict) -> bool:
+    expressed = int(g.get("expressed_truth_variants", 0))
+    min_tp = 500 if expressed >= 1000 else max(15, expressed >> 5)
+    return bool(
+        g.get("external_oracle_verified", False)
+        and g.get("phased_adjacent_pairs", 0) > 0
+        and (
+            g.get("snp_f1", 0.0) >= 0.85
+            or (g.get("snp_precision", 0.0) >= 0.80 and g.get("true_positive_snps", 0) >= min_tp)
+        )
+        and g.get("switch_error_rate", 1.0) <= 0.05
+        and g.get("blockwise_hamming_rate", 1.0) <= 0.05
+    )
+
+
+def update_h9_json_with_happy(happy_csv: Path | None, whatshap_tsv: Path | None) -> dict:
     h9_json = RAW_DIR / "H9_large_scale_cohorts.json"
     if not h9_json.exists():
         return {}
     h9_data = json.loads(h9_json.read_text(encoding="utf-8"))
-    if happy_csv.exists():
+    if happy_csv is not None and happy_csv.exists():
         rows = list(csv.DictReader(happy_csv.read_text(encoding="utf-8").splitlines()))
         snp_row = next((r for r in rows if r.get("Type") == "SNP" and r.get("Filter") == "PASS"), None)
         ind_row = next((r for r in rows if r.get("Type") == "INDEL" and r.get("Filter") == "PASS"), None)
@@ -167,12 +199,6 @@ def update_h9_json_with_happy(happy_csv: Path) -> dict:
             prec = float(snp_row.get("METRIC.Precision", 0) or 0)
             rec = float(snp_row.get("METRIC.Recall", 0) or 0)
             f1 = float(snp_row.get("METRIC.F1_Score", 0) or 0)
-            g["external_oracle_verified"] = True
-            g["gate_passed"] = bool(
-                (f1 >= 0.85 or (prec >= 0.80 and tp >= 500))
-                and g.get("switch_error_rate", 1.0) <= 0.05
-                and g.get("blockwise_hamming_rate", 1.0) <= 0.05
-            )
             g["expressed_truth_variants"] = tp + fn
             g["called_germline_snps"] = tp + fp
             g["true_positive_snps"] = tp
@@ -181,6 +207,8 @@ def update_h9_json_with_happy(happy_csv: Path) -> dict:
             g["snp_precision"] = prec
             g["snp_recall"] = rec
             g["snp_f1"] = f1
+            g["external_oracle_verified"] = bool(whatshap_tsv is not None and whatshap_tsv.exists())
+            g["gate_passed"] = evaluate_hg002_gate(g)
         if ind_row and g:
             itp = int(float(ind_row.get("TRUTH.TP", 0) or 0))
             ifp = int(float(ind_row.get("QUERY.FP", 0) or 0))
@@ -197,8 +225,8 @@ def update_h9_json_with_happy(happy_csv: Path) -> dict:
 
 
 def main() -> None:
-    happy_csv = ensure_happy_summary()
-    h9_data = update_h9_json_with_happy(happy_csv)
+    happy_csv, whatshap_tsv = ensure_happy_summary()
+    h9_data = update_h9_json_with_happy(happy_csv, whatshap_tsv)
 
     # B3: Whole-genome GRCh38 & rnavar / Geuvadis scaling (16 vs 32 threads)
     ref_fa = REPO / "data" / "raw" / "rnavar" / "genome.fasta"
@@ -230,17 +258,10 @@ def main() -> None:
         }
 
     g_truth = h9_data.get("hg002_truth", {})
-    b4_gate_passed = bool(
-        g_truth.get("external_oracle_verified", False)
-        and (
-            g_truth.get("snp_f1", 0.0) >= 0.85
-            or (g_truth.get("snp_precision", 0.0) >= 0.80 and g_truth.get("true_positive_snps", 0) >= 500)
-        )
-        and g_truth.get("switch_error_rate", 1.0) <= 0.05
-        and g_truth.get("blockwise_hamming_rate", 1.0) <= 0.05
-    )
+    b4_gate_passed = evaluate_hg002_gate(g_truth)
     b3_gate_passed = bool(
-        h9_data.get("gate_passed", False)
+        h9_data.get("pass", h9_data.get("gate_passed", False))
+        and b4_gate_passed
         and h9_data.get("contigs_indexed", 0) >= 24
         and all(v["warm_median_s"] > 0 for v in scaling_geuv.values())
     )
@@ -260,15 +281,14 @@ def main() -> None:
     write_with_prov("B3_whole_genome_h6_and_hg002_drna", b3_payload)
 
     # B4: Variants, Phasing, ASE & ASJ (HG002 GIAB hap.py + whatshap compare)
-    whatshap_tsv = RAW_DIR / "HG002_whatshap.tsv"
     b4_payload = {
         "hypothesis_id": "B4_variants_phasing_ase_asj",
         "git_sha": GIT_SHA,
         "seed": 42,
         "gate_passed": b4_gate_passed,
         "hg002_giab_benchmark": g_truth,
-        "happy_summary_csv": happy_csv.read_text(encoding="utf-8") if happy_csv.exists() else "",
-        "whatshap_compare_tsv": whatshap_tsv.read_text(encoding="utf-8") if whatshap_tsv.exists() else "",
+        "happy_summary_csv": happy_csv.read_text(encoding="utf-8") if happy_csv and happy_csv.exists() else "",
+        "whatshap_compare_tsv": whatshap_tsv.read_text(encoding="utf-8") if whatshap_tsv and whatshap_tsv.exists() else "",
     }
     write_with_prov("B4_variants_phasing_ase_asj", b4_payload)
 

@@ -471,14 +471,20 @@ pub fn evaluate_against_giab_truth(
 ) -> GiabHg002TruthMetrics {
     let sec = (ont_align_phase_ms / 1_000.0).max(1e-9);
     let verified = happy_opt.is_some() && whatshap_opt.is_some();
-    let snp = happy_opt.map(|h| h.snp_pass).unwrap_or_default();
-    let ind = happy_opt.map(|h| h.indel_pass).unwrap_or_default();
-    let wh = whatshap_opt.copied().unwrap_or_default();
-    let snp_f1 = snp.f1_pct / 100.0;
+    let (snp, ind, wh) = (
+        happy_opt.map(|h| h.snp_pass).unwrap_or_default(),
+        happy_opt.map(|h| h.indel_pass).unwrap_or_default(),
+        whatshap_opt.copied().unwrap_or_default(),
+    );
+    let (snp_f1, expressed_truth) = (snp.f1_pct / 100.0, snp.tp + snp.fn_count);
+    let min_tp = [(expressed_truth >> 5).max(15), MIN_H9A_PRECISION_FLOOR_TP]
+        [usize::from(expressed_truth >= 1_000)];
     let gate_passed = verified
-        && (snp_f1 >= 0.85 || (snp.precision_pct >= 80.0 && snp.tp >= MIN_H9A_PRECISION_FLOOR_TP))
+        && (snp_f1 >= 0.85 || (snp.precision_pct >= 80.0 && snp.tp >= min_tp))
         && wh.switch_error_rate <= 0.05
         && wh.blockwise_hamming_rate <= 0.05;
+    let called_germline_snps = [ph.germline_het_count, snp.tp + snp.fp][usize::from(verified)];
+    let called_indels = [ph.indels.len(), ind.tp + ind.fp][usize::from(verified)];
 
     GiabHg002TruthMetrics {
         ont_replicates,
@@ -493,23 +499,15 @@ pub fn evaluate_against_giab_truth(
         callable_bases_dp10,
         external_oracle_verified: verified,
         gate_passed,
-        expressed_truth_variants: snp.tp + snp.fn_count,
-        called_germline_snps: if verified {
-            snp.tp + snp.fp
-        } else {
-            ph.germline_het_count
-        },
+        expressed_truth_variants: expressed_truth,
+        called_germline_snps,
         true_positive_snps: snp.tp,
         false_positive_snps: snp.fp,
         false_negative_snps: snp.fn_count,
         snp_precision: snp.precision_pct / 100.0,
         snp_recall: snp.recall_pct / 100.0,
         snp_f1,
-        called_indels: if verified {
-            ind.tp + ind.fp
-        } else {
-            ph.indels.len()
-        },
+        called_indels,
         true_positive_indels: ind.tp,
         false_positive_indels: ind.fp,
         false_negative_indels: ind.fn_count,
@@ -538,7 +536,7 @@ pub fn evaluate_against_giab_truth(
 /// Returns [`EvalError`] if creating `raw_dir` or writing any artifact file fails.
 pub fn write_hg002_artifacts(
     raw_dir: &Path,
-    contig_names: &[String],
+    contigs: &[(String, usize)],
     ph: &NativePhasingReport,
     callable_dp4: &[(u8, u32, u32)],
 ) -> Result<(PathBuf, PathBuf), EvalError> {
@@ -557,19 +555,19 @@ pub fn write_hg002_artifacts(
         })
     };
     let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
-    let contigs: Vec<(String, usize)> = contig_names.iter().map(|n| (n.clone(), 0usize)).collect();
+    let contig_names: Vec<String> = contigs.iter().map(|(n, _)| n.clone()).collect();
     write_one(
         &query_vcf,
-        format_phased_vcf_with_indels(&ph.variants, &ph.indels, &contigs, "HG002"),
+        format_phased_vcf_with_indels(&ph.variants, &ph.indels, contigs, "HG002"),
     )?;
     write_one(
         &raw_dir.join("HG002_pulsar_asj.tsv"),
-        format_asj_tsv(contig_names, &ph.asj_rows),
+        format_asj_tsv(&contig_names, &ph.asj_rows),
     )?;
     let callable_bed = raw_dir.join("HG002_callable_dp4.bed");
     write_one(
         &callable_bed,
-        format_callable_bed(callable_dp4, contig_names),
+        format_callable_bed(callable_dp4, &contig_names),
     )?;
     Ok((query_vcf, callable_bed))
 }

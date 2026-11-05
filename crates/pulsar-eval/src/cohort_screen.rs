@@ -2,7 +2,6 @@
 //! per-junction MLE overdispersion, exact log-space Beta-Binomial two-sided tail p-values (`#6`, `#10`),
 //! and locus/junction comparator metrics (`#7`).
 
-pub use pulsar_core::phasing_indel::exact_beta_binomial_two_sided_p;
 use pulsar_core::phasing_indel::{logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq};
 pub use pulsar_core::quant::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
@@ -12,6 +11,7 @@ pub use pulsar_core::quant::{
 use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey,
 };
+pub use pulsar_core::stats::exact_beta_binomial_two_sided_p;
 use rayon::prelude::*;
 
 pub use crate::phasing_eval::{LocusAgreementMetrics, compute_locus_agreement};
