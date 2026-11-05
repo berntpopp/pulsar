@@ -3,8 +3,8 @@ use pulsar_core::aligner::{
     align_long_read,
 };
 use pulsar_core::aligner_long::{
-    CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string,
-    format_long_sam_record, populate_long_alignment_cigar,
+    CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, align_long_batch_with_cigar,
+    cigar_to_string, format_long_sam_record, populate_long_alignment_cigar,
 };
 use pulsar_core::splice_refine::{
     detect_fusions_and_circrna, refine_long_cohort_splicing, resolve_gap_microexons,
@@ -463,28 +463,16 @@ fn terminal_splice_rescue_matches_between_single_and_multi_contig_indexes() {
         strand: SpliceStrand::Forward,
         exons: vec![(1_000, 1_500), (4_000, 4_500), (7_000, 7_500)],
     }];
-    let idx_1 = VariantSplicedIndex::build(
-        &[IndexContig {
-            name: "chr1".into(),
-            seq: r1.clone(),
-        }],
-        &[],
-        &txs,
-    );
-    let idx_2 = VariantSplicedIndex::build(
-        &[
-            IndexContig {
-                name: "chr1".into(),
-                seq: r1.clone(),
-            },
-            IndexContig {
-                name: "chr2".into(),
-                seq: r2,
-            },
-        ],
-        &[],
-        &txs,
-    );
+    let c1 = IndexContig {
+        name: "chr1".into(),
+        seq: r1.clone(),
+    };
+    let c2 = IndexContig {
+        name: "chr2".into(),
+        seq: r2,
+    };
+    let idx_1 = VariantSplicedIndex::build(std::slice::from_ref(&c1), &[], &txs);
+    let idx_2 = VariantSplicedIndex::build(&[c1, c2], &[], &txs);
     let read: Vec<u8> = r1[1_484..1_500]
         .iter()
         .chain(&r1[4_000..4_500])
@@ -682,4 +670,28 @@ fn five_prime_chimera_with_3p_polya_and_templated_polyt_restore() {
     (aln.q_start, aln.q_end) = (15, 315);
     populate_long_alignment_cigar(&ref_t, &polyt_read, &mut aln);
     assert_eq!((aln.start, aln.spans[0].start, aln.q_start), (997, 997, 12));
+
+    // #289: mid-exon cumulative indel drift > 40 bp (50 bp ins + 50 bp del, rows == cols) stays in NW band
+    let mut drift_read = Vec::with_capacity(600);
+    drift_read.extend_from_slice(&r2[1_000..1_150]);
+    drift_read.extend_from_slice(&[b'C'; 50]);
+    drift_read.extend_from_slice(&r2[1_150..1_400]);
+    drift_read.extend_from_slice(&r2[1_450..1_600]);
+    let mut drift_aln = make_aln(vec![sp(1_000, 1_600)], vec![]);
+    (drift_aln.q_start, drift_aln.q_end) = (0, 600);
+    populate_long_alignment_cigar(&r2, &drift_read, &mut drift_aln);
+    assert!(drift_aln.dp_score > 600 && drift_aln.nm == 100);
+    assert!(cigar_to_string(&drift_aln.cigar).contains("50I"));
+    assert!(cigar_to_string(&drift_aln.cigar).contains("50D"));
+
+    // #298: align_long_batch_with_cigar toggles CIGAR DP emission cleanly
+    let (_, no_cig) =
+        align_long_batch_with_cigar(&index, &[&r2[1_000..1_500]], &AlignConfig::default(), false);
+    let (_, with_cig) =
+        align_long_batch_with_cigar(&index, &[&r2[1_000..1_500]], &AlignConfig::default(), true);
+    assert_eq!(cigar_to_string(&no_cig[0].as_ref().unwrap().cigar), "*");
+    assert_eq!(
+        cigar_to_string(&with_cig[0].as_ref().unwrap().cigar),
+        "500M"
+    );
 }

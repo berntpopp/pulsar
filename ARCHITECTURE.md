@@ -329,7 +329,7 @@ Over the ~250k–450k distinct active junctions (taking **<15 milliseconds** in 
 
 # PART II: SCALABILITY & SMOKE TESTING PLAN (Rust Micro-Benchmarks)
 
-Before writing 40,000 LOC of full SAM/BAM plumbing, we validate PULSAR's four highest-risk hardware hypotheses via **four isolated, zero-dependency (or `rayon`/`core_affinity`-only) Rust micro-benchmarks** (`H1`..`H4` in `crates/pulsar-eval/src/smoke.rs`; note that `H2` and `H3` are standalone pillar microbenchmarks measuring 24-slot coroutine `_mm_prefetch` probing in `index_simd.rs` and horizontal AVX-512 bucket realignment in `realign_tier0.rs`/`realign_myers.rs`, whereas end-to-end `align_paired_batch` executes parallel read bucketing and direct `RefAltCacheBlock` verification).
+Before writing 40,000 LOC of full SAM/BAM plumbing, we validate PULSAR's four highest-risk hardware hypotheses via **four isolated, zero-dependency (or `rayon`/`core_affinity`-only) Rust micro-benchmarks** (`H1`..`H4` in `crates/pulsar-eval/src/smoke.rs`; note that `H2` and `H3` are standalone pillar microbenchmarks measuring 24-slot coroutine `_mm_prefetch` probing in `index_simd.rs` and horizontal AVX-512 bucket realignment in `realign_tier0.rs`/`realign_myers.rs`, whereas end-to-end `align_paired_batch` executes parallel read bucketing and direct `RefAltCacheBlock` verification). Specifically, `verify_bucket_cascade` is the standalone Pillar 2 kernel benchmark harness (`H3`), whereas the production short-read aligner dispatches directly from `VariantSplicedIndex::probe_seed_hits` into `verify_genomic_candidate` / `verify_virtual_candidate`.
 
 ---
 
