@@ -147,6 +147,11 @@ impl GeneQuantIndex {
                     let ov5 = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP);
                     let ov3 = exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
                     ov5 + ov3
+                        + if ov5 + ov3 == 0 {
+                            exon_overlap(ex, loc.start, loc.end)
+                        } else {
+                            0
+                        }
                 } else {
                     exon_overlap(ex, loc.start, loc.end)
                 };

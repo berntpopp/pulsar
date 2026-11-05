@@ -80,21 +80,15 @@ fn collect_pair_edges(
 ) -> FxHashMap<(usize, usize), [u32; 4]> {
     let (mut edges, mut buf) = (FxHashMap::default(), Vec::new());
     for obs in read_obs.iter().filter(|o| o.len() >= 2) {
-        let slice = if het_only {
-            buf.clear();
-            buf.extend(
-                obs.iter()
-                    .copied()
-                    .filter(|&(vi, _)| variants[vi].class == VariantClass::GermlineHet),
-            );
-            &buf[..]
-        } else {
-            obs.as_slice()
-        };
-        for i in 0..slice.len() {
-            for j in (i + 1)..slice.len().min(i + 12) {
-                let ((u, au), (v, av)) = [(slice[j], slice[i]), (slice[i], slice[j])]
-                    [usize::from(slice[i].0 <= slice[j].0)];
+        buf.clear();
+        buf.extend(obs.iter().copied().filter(|&(vi, _)| {
+            variants[vi].af >= 0.30
+                && (!het_only || variants[vi].class == VariantClass::GermlineHet)
+        }));
+        for i in 0..buf.len() {
+            for j in (i + 1)..buf.len().min(i + 12) {
+                let ((u, au), (v, av)) =
+                    [(buf[j], buf[i]), (buf[i], buf[j])][usize::from(buf[i].0 <= buf[j].0)];
                 if variants[u].chrom_id == variants[v].chrom_id
                     && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 100_000
                 {
@@ -678,17 +672,27 @@ mod tests {
             reclassify_unphased_singleton(&mut v, wg);
             assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
         }
-        let (het, edit) = (VariantClass::GermlineHet, VariantClass::RnaEditAtoI);
+        let het = VariantClass::GermlineHet;
         let mut vars = vec![mk_v(100, (b'C', b'A'), (4, 4), 80, het)];
-        vars.extend((0..12u32).map(|k| mk_v(200 + k * 20, (b'A', b'G'), (6, 2), 30, edit)));
-        vars.push(mk_v(600, (b'G', b'T'), (4, 4), 80, het));
+        vars.extend((0..12u32).map(|k| mk_v(200 + k * 20, (b'A', b'G'), (6, 2), 30, het)));
+        vars.push(mk_v(600, (b'A', b'G'), (4, 4), 80, het));
         let obs = (0..8)
-            .map(|r| (0..14).map(|vi| (vi, r < 4)).collect())
+            .map(|r| {
+                (0..14)
+                    .map(|vi| (vi, r < if vi == 0 || vi == 13 { 4 } else { 2 }))
+                    .collect()
+            })
             .collect();
-        let comps = prune_non_het_edges_and_resolve(false, &obs, &mut vars);
+        let idx = VariantSplicedIndex::build(&[], &[], &[]);
+        let (ps, _) = solve_phase_sets_and_tag_reads(&idx, 8, &mut vars, &obs);
         assert_eq!(
-            (comps.len(), vars[0].phase_set_1b, vars[13].phase_set_1b),
-            (1, Some(101), Some(101))
+            (
+                ps.len(),
+                vars[0].phase_set_1b,
+                vars[13].phase_set_1b,
+                vars[1].class
+            ),
+            (1, Some(101), Some(101), VariantClass::RnaEditAtoI)
         );
     }
 }

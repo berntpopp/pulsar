@@ -7,6 +7,7 @@ use crate::phasing::{AlleleSpecificJunction, AsjClass};
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey,
 };
+use crate::splicing_events::{logistic, logit_clamped, solve_ridge_qxq};
 
 /// Compute `ln(Gamma(z))` via the 9-term Lanczos approximation with reflection for `z < 0.5`.
 #[must_use]
@@ -52,6 +53,7 @@ pub fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
     if n == 0 {
         return 1.0;
     }
+    let k = k.min(n);
     let k_min = k.min(n - k);
     if 2 * k_min == n {
         return 1.0;
@@ -84,13 +86,27 @@ pub fn beta_binomial_log_pmf(k: u32, n: u32, alpha: f64, beta: f64) -> f64 {
 
 /// Estimate the Beta-Binomial intra-class overdispersion `rho` via grid profile likelihood over inliers.
 #[must_use]
-#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
 pub fn estimate_beta_binomial_rho(bg_obs: &[(u32, u32, f64)], fallback_rho: f64) -> f64 {
+    estimate_beta_binomial_rho_from_slice(bg_obs, None, fallback_rho)
+}
+
+/// Estimate Beta-Binomial overdispersion `rho` from `(k, n, jaccard)` observations, optionally dropping `drop`.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+pub fn estimate_beta_binomial_rho_from_slice(
+    bg_obs: &[(u32, u32, f64)],
+    drop: Option<usize>,
+    fallback_rho: f64,
+) -> f64 {
     let default_rho = fallback_rho.clamp(1e-4, 0.5);
-    if bg_obs.len() < 3 {
+    let mut sorted: Vec<(u32, u32, f64)> = bg_obs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &x)| (Some(i) != drop).then_some(x))
+        .collect();
+    if sorted.len() < 3 {
         return default_rho;
     }
-    let mut sorted = bg_obs.to_vec();
     sorted.sort_by(|a, b| a.2.total_cmp(&b.2));
     let inliers = if sorted.len() >= 5 {
         &sorted[1..sorted.len() - 1]
@@ -192,14 +208,13 @@ pub fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
     (integral * h).clamp(0.0, 1.0)
 }
 
-/// Compute the two-sided Fisher's exact test p-value for a `2x2` contingency table, falling back to
-/// [`exact_binomial_two_sided_p`] when the second column is zero.
+/// Compute the two-sided Fisher's exact test p-value for a `2x2` contingency table.
 #[must_use]
-pub(crate) fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
-    if h1_exc + h2_exc == 0 {
-        return exact_binomial_two_sided_p(h1_inc, h1_inc + h2_inc);
-    }
+pub fn fisher_exact_two_sided_2x2(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
     let (row1, row2, col1) = (h1_inc + h1_exc, h2_inc + h2_exc, h1_inc + h2_inc);
+    if row1 == 0 || row2 == 0 || col1 == 0 || col1 == row1 + row2 {
+        return 1.0;
+    }
     let (tot, x_min, x_max) = (row1 + row2, col1.saturating_sub(row2), row1.min(col1));
     let ln_denom = ln_choose(tot, col1);
     let ln_p = |x: u32| ln_choose(row1, x) + ln_choose(row2, col1 - x) - ln_denom;
@@ -210,6 +225,16 @@ pub(crate) fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc
         .map(f64::exp)
         .sum::<f64>()
         .clamp(0.0, 1.0)
+}
+
+/// Compute the two-sided Fisher's exact test p-value for a `2x2` contingency table, falling back to
+/// [`exact_binomial_two_sided_p`] when the second column is zero.
+#[must_use]
+pub(crate) fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
+    if h1_exc + h2_exc == 0 {
+        return exact_binomial_two_sided_p(h1_inc, h1_inc + h2_inc);
+    }
+    fisher_exact_two_sided_2x2(h1_inc, h1_exc, h2_inc, h2_exc)
 }
 
 #[expect(
@@ -243,19 +268,45 @@ pub(crate) fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
 }
 
 pub(crate) fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
-    let p_vals: Vec<f64> = rows.iter().map(|r| r.p_value).collect();
-    for (r, q) in rows.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
-        r.padj_fdr = q;
+    let cis_p: Vec<f64> = rows
+        .iter()
+        .map(|r| {
+            if r.h1_exc + r.h2_exc > 0 {
+                fisher_exact_two_sided_2x2(r.h1_inc, r.h1_exc, r.h2_inc, r.h2_exc)
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let binom_p: Vec<f64> = rows
+        .iter()
+        .map(|r| {
+            let (n1, n2) = (r.h1_inc + r.h1_exc, r.h2_inc + r.h2_exc);
+            exact_binomial_two_sided_p(n1, n1 + n2)
+        })
+        .collect();
+    let cis_q = benjamini_hochberg_fdr(&cis_p);
+    let binom_q = benjamini_hochberg_fdr(&binom_p);
+    for (i, r) in rows.iter_mut().enumerate() {
         let (n1, n2) = (r.h1_inc + r.h1_exc, r.h2_inc + r.h2_exc);
         let h1_frac = f64::from(n1) / f64::from((n1 + n2).max(1));
-        let cis =
-            q <= 0.05 && r.delta_psi.abs() >= 0.20 && r.h1_exc + r.h2_exc >= 1 && n1.min(n2) >= 3;
-        let ase = q <= 0.05 && (h1_frac - 0.50).abs() >= 0.20 && n1 + n2 >= 3;
-        r.classification = [
-            AsjClass::BiAllelic,
-            AsjClass::AseDriven,
-            AsjClass::CisAlleleSpecific,
-        ][if cis { 2 } else { usize::from(ase) }];
+        let has_comp = r.h1_exc + r.h2_exc >= 1;
+        let cis = has_comp && cis_q[i] <= 0.05 && r.delta_psi.abs() >= 0.20 && n1.min(n2) >= 3;
+        let ase = !cis && binom_q[i] <= 0.05 && (h1_frac - 0.50).abs() >= 0.20 && n1 + n2 >= 3;
+        if cis {
+            (r.p_value, r.padj_fdr, r.classification) =
+                (cis_p[i], cis_q[i], AsjClass::CisAlleleSpecific);
+        } else if ase {
+            (r.p_value, r.padj_fdr, r.classification) =
+                (binom_p[i], binom_q[i], AsjClass::AseDriven);
+        } else {
+            let (p, q) = if has_comp {
+                (cis_p[i], cis_q[i])
+            } else {
+                (binom_p[i], binom_q[i])
+            };
+            (r.p_value, r.padj_fdr, r.classification) = (p, q, AsjClass::BiAllelic);
+        }
     }
 }
 
@@ -265,26 +316,23 @@ pub(crate) fn evaluate_junction_cohort_loo(
     cfg: &Fraser2OutlierConfig,
     tested: &mut Vec<Fraser2CohortOutlier>,
 ) {
-    let valid_cnt = obs.iter().filter(|&&(_, d)| d >= cfg.min_coverage).count();
-    if valid_cnt < 3 {
+    let active: Vec<(usize, Fraser2JaccardRow, u32)> = obs
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &(r, d))| (d >= cfg.min_coverage).then_some((s, r, d)))
+        .collect();
+    if active.len() < 3 {
         return;
     }
-    let mut bg = Vec::with_capacity(valid_cnt);
-    for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
-        if denom < cfg.min_coverage {
-            continue;
-        }
-        bg.clear();
-        for (s_idx, &(r_s, d_s)) in obs.iter().enumerate() {
-            if s_idx != sample_idx && d_s >= cfg.min_coverage {
-                bg.push((r_s.split_count.min(d_s), d_s, r_s.jaccard));
-            }
-        }
-        if bg.len() < 2 {
-            continue;
-        }
-        let mu = bg.iter().map(|&(_, _, j)| j).sum::<f64>() / (bg.len() as f64);
-        let rho = estimate_beta_binomial_rho(&bg, cfg.rho_dispersion);
+    let kdj: Vec<(u32, u32, f64)> = active
+        .iter()
+        .map(|&(_, r, d)| (r.split_count.min(d), d, r.jaccard))
+        .collect();
+    let j_sum: f64 = kdj.iter().map(|&(_, _, j)| j).sum();
+    let bg_n = (active.len() - 1) as f64;
+    for (pos, &(sample_idx, row, denom)) in active.iter().enumerate() {
+        let mu = (j_sum - row.jaccard) / bg_n;
+        let rho = estimate_beta_binomial_rho_from_slice(&kdj, Some(pos), cfg.rho_dispersion);
         let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
         let n_f = f64::from(denom);
         let delta = row.jaccard - mu;
@@ -304,29 +352,87 @@ pub(crate) fn evaluate_junction_cohort_loo(
     }
 }
 
+type SiteCovMap = FxHashMap<(u8, u32), (u32, u32)>;
+
+pub(crate) struct CohortRowCursor<'a> {
+    rows: &'a [Vec<Fraser2JaccardRow>],
+    donor_maps: Vec<SiteCovMap>,
+    acc_maps: Vec<SiteCovMap>,
+    cursors: Vec<usize>,
+    prev_key: Option<PackedJunctionKey>,
+}
+
+impl<'a> CohortRowCursor<'a> {
+    pub(crate) fn new(rows: &'a [Vec<Fraser2JaccardRow>]) -> Self {
+        let mut donor_maps = Vec::with_capacity(rows.len());
+        let mut acc_maps = Vec::with_capacity(rows.len());
+        for s_rows in rows {
+            let mut d_map = SiteCovMap::default();
+            let mut a_map = SiteCovMap::default();
+            for r in s_rows {
+                let cid = r.key.chrom_id();
+                d_map
+                    .entry((cid, r.key.donor_pos()))
+                    .or_insert((r.donor_split_sum, r.unsplit_donor));
+                a_map
+                    .entry((cid, r.key.acceptor_pos()))
+                    .or_insert((r.acceptor_split_sum, r.unsplit_acceptor));
+            }
+            donor_maps.push(d_map);
+            acc_maps.push(a_map);
+        }
+        Self {
+            rows,
+            donor_maps,
+            acc_maps,
+            cursors: vec![0; rows.len()],
+            prev_key: None,
+        }
+    }
+
+    pub(crate) fn fill_at_key(
+        &mut self,
+        key: PackedJunctionKey,
+        pseudocount: f64,
+        buf: &mut Vec<(Fraser2JaccardRow, u32)>,
+    ) {
+        if self.prev_key.is_some_and(|pk| key <= pk) {
+            self.cursors.fill(0);
+        }
+        self.prev_key = Some(key);
+        for (s, s_rows) in self.rows.iter().enumerate() {
+            let cur = &mut self.cursors[s];
+            while *cur < s_rows.len() && s_rows[*cur].key < key {
+                *cur += 1;
+            }
+            if let Some(&r) = s_rows.get(*cur).filter(|r| r.key == key) {
+                let denom_raw = u64::from(r.donor_split_sum) + u64::from(r.acceptor_split_sum)
+                    - u64::from(r.split_count)
+                    + u64::from(r.unsplit_donor)
+                    + u64::from(r.unsplit_acceptor);
+                buf.push((r, u32::try_from(denom_raw).unwrap_or(u32::MAX)));
+            } else {
+                buf.push(zero_split_row_from_maps(
+                    &self.donor_maps[s],
+                    &self.acc_maps[s],
+                    key,
+                    pseudocount,
+                ));
+            }
+        }
+    }
+}
+
 #[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
-pub(crate) fn eval_sample_rows_at_key(
-    rows: &[Fraser2JaccardRow],
-    acc_map: &FxHashMap<(u8, u32), (u32, u32)>,
+fn zero_split_row_from_maps(
+    d_map: &SiteCovMap,
+    a_map: &SiteCovMap,
     key: PackedJunctionKey,
     pseudocount: f64,
 ) -> (Fraser2JaccardRow, u32) {
-    debug_assert!(rows.is_sorted_by_key(|r| r.key));
-    if let Ok(i) = rows.binary_search_by_key(&key, |r| r.key) {
-        let r = rows[i];
-        let denom_raw = u64::from(r.donor_split_sum) + u64::from(r.acceptor_split_sum)
-            - u64::from(r.split_count)
-            + u64::from(r.unsplit_donor)
-            + u64::from(r.unsplit_acceptor);
-        return (r, u32::try_from(denom_raw).unwrap_or(u32::MAX));
-    }
     let (cid, d, a) = (key.chrom_id(), key.donor_pos(), key.acceptor_pos());
-    let d_idx = rows.partition_point(|r| (r.key.chrom_id(), r.key.donor_pos()) < (cid, d));
-    let (d_sum, u_d) = rows
-        .get(d_idx)
-        .filter(|r| (r.key.chrom_id(), r.key.donor_pos()) == (cid, d))
-        .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
-    let (a_sum, u_a) = acc_map.get(&(cid, a)).copied().unwrap_or((0, 0));
+    let (d_sum, u_d) = d_map.get(&(cid, d)).copied().unwrap_or((0, 0));
+    let (a_sum, u_a) = a_map.get(&(cid, a)).copied().unwrap_or((0, 0));
     let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
     let denom = (denom_raw as f64) + 2.0 * pseudocount;
     let jaccard = if denom > 0.0 && denom_raw > 0 {
@@ -349,4 +455,125 @@ pub(crate) fn eval_sample_rows_at_key(
         },
         total_denom,
     )
+}
+
+pub(crate) struct JunctionSvdStats {
+    med: f64,
+    logits: Vec<f64>,
+    sorted: Vec<f64>,
+    y_win: Vec<f64>,
+    sum_y: f64,
+    sv: [f64; 5],
+    svy: [f64; 5],
+    svv: [[f64; 5]; 5],
+}
+
+impl JunctionSvdStats {
+    pub(crate) fn build(active: &[(usize, Fraser2JaccardRow, u32)], basis: &[Vec<f64>]) -> Self {
+        let logits: Vec<f64> = active
+            .iter()
+            .map(|&(_, r, _)| logit_clamped(r.jaccard))
+            .collect();
+        let mut sorted = logits.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() >> 1;
+        let med = f64::midpoint(
+            sorted[mid - usize::from(sorted.len().is_multiple_of(2))],
+            sorted[mid],
+        );
+        let y_win: Vec<f64> = logits.iter().map(|&x| (x - med).clamp(-2.5, 2.5)).collect();
+        let (sum_y, q) = (y_win.iter().sum(), basis.len().min(5));
+        let (mut sv, mut svy, mut svv) = ([0.0_f64; 5], [0.0_f64; 5], [[0.0_f64; 5]; 5]);
+        for (&(s, _, _), &y) in active.iter().zip(&y_win) {
+            for i in 0..q {
+                let vi = basis[i][s];
+                (sv[i], svy[i]) = (sv[i] + vi, svy[i] + vi * y);
+                for j in 0..q {
+                    svv[i][j] += vi * basis[j][s];
+                }
+            }
+        }
+        Self {
+            med,
+            logits,
+            sorted,
+            y_win,
+            sum_y,
+            sv,
+            svy,
+            svv,
+        }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
+    pub(crate) fn fit_loo_model(
+        &self,
+        active: &[(usize, Fraser2JaccardRow, u32)],
+        pos: usize,
+        basis: &[Vec<f64>],
+    ) -> (f64, [f64; 5], [f64; 5]) {
+        let s_target = active[pos].0;
+        let rm = self.sorted.partition_point(|&v| v < self.logits[pos]);
+        let at = |i: usize| self.sorted[i + usize::from(i >= rm)];
+        let m = self.sorted.len() - 1;
+        let mid = m >> 1;
+        let med_loo = f64::midpoint(at(mid - usize::from(m.is_multiple_of(2))), at(mid));
+        let (q, bg_n, y_p) = (basis.len().min(5), m as f64, self.y_win[pos]);
+        let (mut sum_y_bg, mut svy_bg) = (self.sum_y - y_p, self.svy);
+        for i in 0..q {
+            svy_bg[i] -= basis[i][s_target] * y_p;
+        }
+        if (med_loo - self.med).abs() > 1e-12 {
+            for (idx, &(s, _, _)) in active.iter().enumerate() {
+                if idx != pos {
+                    let dy = (self.logits[idx] - med_loo).clamp(-2.5, 2.5) - self.y_win[idx];
+                    sum_y_bg += dy;
+                    for i in 0..q {
+                        svy_bg[i] += basis[i][s] * dy;
+                    }
+                }
+            }
+        }
+        let y_mean = sum_y_bg / bg_n;
+        let (mut v_means, mut rhs, mut mat) = ([0.0_f64; 5], [0.0_f64; 5], [[0.0_f64; 5]; 5]);
+        for i in 0..q {
+            let vp_i = basis[i][s_target];
+            v_means[i] = (self.sv[i] - vp_i) / bg_n;
+            rhs[i] = svy_bg[i] - bg_n * v_means[i] * y_mean;
+            for j in 0..q {
+                let cov =
+                    (self.svv[i][j] - vp_i * basis[j][s_target]) - bg_n * v_means[i] * v_means[j];
+                mat[i][j] = if i == j { 0.05 + cov } else { cov };
+            }
+        }
+        (med_loo + y_mean, solve_ridge_qxq(mat, rhs, q), v_means)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped in 0..=d_s"
+    )]
+    pub(crate) fn adjusted_rho(
+        &self,
+        active: &[(usize, Fraser2JaccardRow, u32)],
+        drop: Option<usize>,
+        (base_int, slopes, v_means): (f64, [f64; 5], [f64; 5]),
+        (basis, pred_i, fallback_rho): (&[Vec<f64>], f64, f64),
+    ) -> f64 {
+        let q = basis.len().min(5);
+        let mut bg_adj = Vec::with_capacity(active.len());
+        for (idx, &(s_idx, _, d_s)) in active.iter().enumerate() {
+            if Some(idx) != drop {
+                let pred_s = base_int
+                    + (0..q)
+                        .map(|k| slopes[k] * (basis[k][s_idx] - v_means[k]))
+                        .sum::<f64>();
+                let adj_j = logistic(pred_i + (self.logits[idx] - pred_s));
+                let adj_k = (adj_j * f64::from(d_s)).round().clamp(0.0, f64::from(d_s)) as u32;
+                bg_adj.push((adj_k, d_s, adj_j));
+            }
+        }
+        estimate_beta_binomial_rho_from_slice(&bg_adj, None, fallback_rho)
+    }
 }

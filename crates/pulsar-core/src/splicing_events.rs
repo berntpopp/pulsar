@@ -8,7 +8,7 @@ use crate::splicing::{
     ReducedSpliceTensor, SpliceStrand,
 };
 use crate::stats::{
-    estimate_beta_binomial_rho, evaluate_junction_cohort_loo, exact_beta_binomial_two_sided_p,
+    JunctionSvdStats, evaluate_junction_cohort_loo, exact_beta_binomial_two_sided_p,
 };
 
 /// `Outrigger` Skipped Exon (`SE`) cassette triad event and inclusion `Psi`.
@@ -245,8 +245,8 @@ fn emit_common_mxe_acceptors(
         }
         if let Ok(pos) = edges_b.binary_search_by_key(&a3, |&(acc, _)| acc) {
             let cnt_down_alt = edges_b[pos].1;
-            let sum_a = cnt_first + cnt_down_first;
-            let sum_b = cnt_alt + cnt_down_alt;
+            let sum_a = cnt_first.saturating_add(cnt_down_first);
+            let sum_b = cnt_alt.saturating_add(cnt_down_alt);
             let denom = f64::from(sum_a) + f64::from(sum_b);
             let psi = if denom > 0.0 {
                 f64::from(sum_a) / denom
@@ -314,9 +314,11 @@ fn build_robust_logit_row(obs: &[(Fraser2JaccardRow, u32)], min_cov: u32) -> Opt
             }
         })
         .collect();
-    let mean = row.iter().sum::<f64>() / (row.len() as f64);
-    for v in &mut row {
-        *v -= mean;
+    let mean = row.iter().sum::<f64>() / (cov_logits.len() as f64);
+    for (v, &(_, d)) in row.iter_mut().zip(obs) {
+        if d >= min_cov {
+            *v -= mean;
+        }
     }
     Some(row)
 }
@@ -443,92 +445,40 @@ pub(crate) fn extract_confounder_basis_streaming(
     basis
 }
 
-#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
-fn predict_loo_svd_logits(
-    bg_logits: &[(usize, f64)],
-    basis: &[Vec<f64>],
-    n_samples: usize,
-) -> Vec<f64> {
-    let mut sorted: Vec<f64> = bg_logits.iter().map(|&(_, x)| x).collect();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() >> 1;
-    let med = f64::midpoint(
-        sorted[mid - usize::from(sorted.len().is_multiple_of(2))],
-        sorted[mid],
-    );
-    let y_win: Vec<(usize, f64)> = bg_logits
-        .iter()
-        .map(|&(idx, x)| (idx, (x - med).clamp(-2.5, 2.5)))
-        .collect();
-    let bg_n = y_win.len() as f64;
-    let y_mean = y_win.iter().map(|&(_, y)| y).sum::<f64>() / bg_n;
-    let (q, mut v_means) = (basis.len().min(5), [0.0_f64; 5]);
-    let (mut gram, mut rhs) = ([[0.0_f64; 5]; 5], [0.0_f64; 5]);
-    for (k, comp) in basis[..q].iter().enumerate() {
-        v_means[k] = y_win.iter().map(|&(idx, _)| comp[idx]).sum::<f64>() / bg_n;
-        gram[k][k] = 0.05;
-    }
-    for &(idx, y) in &y_win {
-        let dy = y - y_mean;
-        for r in 0..q {
-            let dvr = basis[r][idx] - v_means[r];
-            rhs[r] += dvr * dy;
-            for c in 0..q {
-                gram[r][c] += dvr * (basis[c][idx] - v_means[c]);
-            }
-        }
-    }
-    let slopes = solve_ridge_qxq(gram, rhs, q);
-    let mut preds = vec![med + y_mean; n_samples];
-    for (m, p) in preds.iter_mut().enumerate() {
-        for (k, comp) in basis[..q].iter().enumerate() {
-            *p += slopes[k] * (comp[m] - v_means[k]);
-        }
-    }
-    preds
-}
-
-fn evaluate_junction_svd_loo(
+/// Evaluate leave-one-out Beta-Binomial outlier calls for a single junction's sample observations.
+pub fn evaluate_cohort_junction_loo(
     obs: &[(Fraser2JaccardRow, u32)],
     basis: &[Vec<f64>],
     cfg: &Fraser2OutlierConfig,
     tested: &mut Vec<Fraser2CohortOutlier>,
 ) {
-    let valid_cnt = obs.iter().filter(|&&(_, d)| d >= cfg.min_coverage).count();
-    if valid_cnt < 3 {
+    if basis.is_empty() {
+        evaluate_junction_cohort_loo(obs, cfg, tested);
         return;
     }
-    let mut bg_logits = Vec::with_capacity(valid_cnt);
-    let mut bg_adj = Vec::with_capacity(valid_cnt);
-    for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
-        if denom < cfg.min_coverage {
-            continue;
-        }
-        bg_logits.clear();
-        for (s_idx, &(r_s, d_s)) in obs.iter().enumerate() {
-            if s_idx != sample_idx && d_s >= cfg.min_coverage {
-                bg_logits.push((s_idx, logit_clamped(r_s.jaccard)));
-            }
-        }
-        if bg_logits.len() < 2 {
-            continue;
-        }
-        let preds = predict_loo_svd_logits(&bg_logits, basis, obs.len());
-        let pred_i = preds[sample_idx];
+    let active: Vec<(usize, Fraser2JaccardRow, u32)> = obs
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &(r, d))| (d >= cfg.min_coverage).then_some((s, r, d)))
+        .collect();
+    if active.len() < 3 {
+        return;
+    }
+    let stats = JunctionSvdStats::build(&active, basis);
+    let q = basis.len().min(5);
+    for (pos, &(sample_idx, row, denom)) in active.iter().enumerate() {
+        let (base_int, slopes, v_means) = stats.fit_loo_model(&active, pos, basis);
+        let pred_i = base_int
+            + (0..q)
+                .map(|k| slopes[k] * (basis[k][sample_idx] - v_means[k]))
+                .sum::<f64>();
         let mu = logistic(pred_i);
-        bg_adj.clear();
-        for &(s_idx, logit_s) in &bg_logits {
-            let d_s = obs[s_idx].1;
-            let adj_j = logistic(pred_i + (logit_s - preds[s_idx]));
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "clamped in 0..=d_s"
-            )]
-            let adj_k = (adj_j * f64::from(d_s)).round().clamp(0.0, f64::from(d_s)) as u32;
-            bg_adj.push((adj_k, d_s, adj_j));
-        }
-        let rho = estimate_beta_binomial_rho(&bg_adj, cfg.rho_dispersion);
+        let rho = stats.adjusted_rho(
+            &active,
+            Some(pos),
+            (base_int, slopes, v_means),
+            (basis, pred_i, cfg.rho_dispersion),
+        );
         let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
         let n_f = f64::from(denom);
         let delta = row.jaccard - mu;
@@ -568,11 +518,7 @@ pub(crate) fn evaluate_cohort_keys_with_svd(
     for &key in keys {
         obs.clear();
         fill_obs(key, &mut obs);
-        if basis.is_empty() {
-            evaluate_junction_cohort_loo(&obs, cfg, tested);
-        } else {
-            evaluate_junction_svd_loo(&obs, &basis, cfg, tested);
-        }
+        evaluate_cohort_junction_loo(&obs, &basis, cfg, tested);
     }
 }
 
