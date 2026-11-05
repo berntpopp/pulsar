@@ -13,11 +13,13 @@ use crate::phasing_indel::{
     DiscoveredRnaIndel, discover_and_phase_rna_indels, infer_gtf_site_strand, infer_read_tx_strand,
 };
 use crate::phasing_mec::{
-    compute_asj_table, solve_phase_sets_and_tag_reads, try_build_hom_alt_variant,
+    compute_asj_table, prune_unlinked_read_tags, solve_phase_sets_and_tag_reads,
+    try_build_hom_alt_variant,
 };
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
+use crate::stats::compute_het_gq;
 
 /// Mechanistic classification of a discovered transcriptomic variant site.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,10 +196,10 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     } else {
         genotype_and_collect_observations(index, &oriented_cache, alignments, &cand_sites, cfg)
     };
-    let (mut phase_sets, read_ps_tags) = if variants.is_empty() {
+    let (mut phase_sets, mut read_ps_tags) = if variants.is_empty() {
         (Vec::new(), vec![None; reads.len()])
     } else {
-        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs, alignments)
+        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs)
     };
     let mut indels =
         discover_and_phase_rna_indels(index, &oriented_cache, alignments, &read_ps_tags, cfg);
@@ -218,6 +220,7 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
         }
     }
     phase_sets.sort_by_key(|s| (s.chrom_id, s.phase_set_1b));
+    prune_unlinked_read_tags(&phase_sets, &mut read_ps_tags, alignments);
     variants.retain_mut(|v| {
         v.phase_set_1b = v.phase_set_1b.or(v.alt_on_hap1.then_some(v.pos_0b + 1));
         v.gq > 0
@@ -250,23 +253,25 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
 
 fn upsert_singleton_phase_set(
     ps_list: &mut Vec<PhaseSetSummary>,
-    (cid, pos_0b, alt_c, ref_c): (u8, u32, u32, u32),
+    (cid, _pos_0b, alt_c, ref_c): (u8, u32, u32, u32),
     ps: u32,
     indel_1b: u32,
 ) {
-    let end = (pos_0b + 1).max(indel_1b);
-    let idx = ps_list
-        .iter()
-        .position(|s| (s.chrom_id, s.phase_set_1b) == (cid, ps))
-        .unwrap_or_else(|| {
-            let mut s = PhaseSetSummary::default();
-            (s.chrom_id, s.phase_set_1b, s.num_snps) = (cid, ps, 1);
-            (s.h1_reads, s.h2_reads) = (alt_c, ref_c);
-            ps_list.push(s);
-            ps_list.len() - 1
-        });
-    ps_list[idx].end_pos_1b = ps_list[idx].end_pos_1b.max(end);
-    ps_list[idx].genomic_span_bp = ps_list[idx].end_pos_1b.saturating_sub(ps) + 1;
+    if let Some(e) = ps_list
+        .iter_mut()
+        .find(|s| (s.chrom_id, s.phase_set_1b) == (cid, ps))
+    {
+        let start = (e.end_pos_1b + 1 - e.genomic_span_bp).min(ps).min(indel_1b);
+        e.end_pos_1b = e.end_pos_1b.max(ps).max(indel_1b);
+        e.genomic_span_bp = e.end_pos_1b.saturating_sub(start) + 1;
+    } else {
+        let (start, end) = (ps.min(indel_1b), ps.max(indel_1b));
+        let mut s = PhaseSetSummary::default();
+        (s.chrom_id, s.phase_set_1b, s.num_snps) = (cid, ps, 1);
+        (s.end_pos_1b, s.genomic_span_bp) = (end, end.saturating_sub(start) + 1);
+        (s.h1_reads, s.h2_reads) = (alt_c, ref_c);
+        ps_list.push(s);
+    }
 }
 
 fn build_oriented_reads<S: AsRef<[u8]> + Sync>(
@@ -619,7 +624,7 @@ fn probe_read_at_candidates(
             let qc = q_start + (pos - sp.start) as usize;
             let max_mm = usize::from(prev_near || next_near);
             if let Some(a) =
-                probe_7mer_allele(&chr.ref_seq, seq, (pos as usize, qc), (alt_b, max_mm))
+                probe_9mer_allele(&chr.ref_seq, seq, (pos as usize, qc), (alt_b, max_mm))
             {
                 emit(i, a);
             }
@@ -628,7 +633,7 @@ fn probe_read_at_candidates(
     }
 }
 
-fn probe_7mer_allele(
+fn probe_9mer_allele(
     ref_seq: &[u8],
     seq: &[u8],
     (g_pos, q_center): (usize, usize),
@@ -665,36 +670,28 @@ fn probe_7mer_allele(
     best.map(|(_, is_alt)| is_alt)
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "GQ clamped to 0..=99"
-)]
-fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
-    let (r, k) = (f64::from(ref_cnt), f64::from(alt_cnt));
-    let (f_hat, eps) = ((k / (r + k).max(1.0)).clamp(0.20, 0.80), 0.015_f64);
-    let ll_het = k * f_hat.ln() + r * (1.0 - f_hat).ln();
-    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
-    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
-    let llr = (ll_het - ll_hom_ref.max(ll_hom_alt)).max(0.0);
-    (llr * 4.342_944_8).round().min(99.0) as u8
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{probe_7mer_allele, upsert_singleton_phase_set};
+    use super::{probe_9mer_allele, upsert_singleton_phase_set};
 
     #[test]
-    fn probe_7mer_and_singleton_phase_set_summary_work() {
+    fn probe_9mer_and_singleton_phase_set_summary_work() {
         let (r, mut s) = (b"ACGTACGTACGTACGT", *b"ACGTACGTACGTACGT");
         (s[8], s[10]) = (b'G', b'T');
-        assert_eq!(probe_7mer_allele(r, &s, (8, 8), (b'G', 1)), Some(true));
-        assert_eq!(probe_7mer_allele(r, &s, (8, 8), (b'G', 0)), None);
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 1)), Some(true));
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 0)), None);
         s[8] = b'A';
-        assert_eq!(probe_7mer_allele(r, &s, (8, 8), (b'G', 1)), Some(false));
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 1)), Some(false));
         let mut ps = Vec::new();
-        upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 121);
+        upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 81);
+        assert_eq!(
+            (ps.len(), ps[0].end_pos_1b, ps[0].genomic_span_bp),
+            (1, 101, 21)
+        );
         upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 151);
-        assert_eq!((ps.len(), ps[0].genomic_span_bp), (1, 51));
+        assert_eq!(
+            (ps.len(), ps[0].end_pos_1b, ps[0].genomic_span_bp),
+            (1, 151, 71)
+        );
     }
 }

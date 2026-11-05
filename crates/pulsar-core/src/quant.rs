@@ -4,23 +4,17 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{AlignBatchSummary, FragmentLocus};
-use crate::phasing_indel::{
-    estimate_beta_binomial_rho, exact_beta_binomial_two_sided_p, exact_binomial_two_sided_p,
-};
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
     compare_case_control_expression, compare_case_control_with_toxic_exons,
     detect_toxic_exons_and_nmd,
 };
-use crate::splicing::{
-    Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
-    benjamini_hochberg_fdr,
-};
+use crate::splicing::SpliceStrand;
+use crate::stats::{benjamini_hochberg_fdr, exact_binomial_two_sided_p};
 
 const BIN_SHIFT: u32 = 10;
 const SPLICED_SPAN_THRESHOLD: u32 = 400;
@@ -136,12 +130,16 @@ impl GeneQuantIndex {
             loc.end.saturating_sub(ENDPOINT_PROBE_BP).max(loc.start) >> BIN_SHIFT,
             last >> BIN_SHIFT,
         ];
+        let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let mut best: Option<((u32, u32), u32)> = None;
         for (i, &bin) in probes.iter().enumerate() {
             if probes[..i].contains(&bin) {
                 continue;
             }
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
+                if !mark_seen(&mut seen, &mut n_seen, g_idx) {
+                    continue;
+                }
                 let ex = &self.genes[g_idx as usize].union_exons;
                 let ov = if (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD)
                     && span > 2 * ENDPOINT_PROBE_BP
@@ -165,11 +163,15 @@ impl GeneQuantIndex {
     #[must_use]
     pub fn lookup_pos(&self, chrom_id: u8, pos_0b: u32) -> Option<u32> {
         let q_end = pos_0b.saturating_add(1);
+        let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let mut best: Option<((u32, u32, u32), u32)> = None;
         let bins =
             (pos_0b.saturating_sub(50) >> BIN_SHIFT)..=(pos_0b.saturating_add(50) >> BIN_SHIFT);
         for bin in bins {
             for &g_idx in self.bin_candidates(chrom_id, bin) {
+                if !mark_seen(&mut seen, &mut n_seen, g_idx) {
+                    continue;
+                }
                 let g = &self.genes[g_idx as usize];
                 let ex = exon_overlap(&g.union_exons, pos_0b, q_end);
                 let near = exon_overlap(
@@ -295,11 +297,15 @@ impl GeneQuantIndex {
     }
 
     pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
+        let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let mut best: Option<(u32, u32)> = None;
         let d_bins = (d.saturating_sub(50) >> BIN_SHIFT)..=(d.saturating_add(50) >> BIN_SHIFT);
         let a_bins = (a.saturating_sub(50) >> BIN_SHIFT)..=(a.saturating_add(50) >> BIN_SHIFT);
         for bin in d_bins.chain(a_bins) {
             for &g_idx in self.bin_candidates(chrom_id, bin) {
+                if !mark_seen(&mut seen, &mut n_seen, g_idx) {
+                    continue;
+                }
                 let g = &self.genes[g_idx as usize];
                 let ov = exon_overlap(&g.union_exons, d.saturating_sub(50), d)
                     + exon_overlap(&g.union_exons, a, a.saturating_add(50));
@@ -509,102 +515,23 @@ pub fn format_gene_quant_tsv(records: &[GeneQuantRecord], chrom_names: &[String]
     out
 }
 
-#[expect(clippy::cast_precision_loss, reason = "cohort size fits in f64")]
-pub(crate) fn evaluate_junction_cohort_loo(
-    obs: &[(Fraser2JaccardRow, u32)],
-    cfg: &Fraser2OutlierConfig,
-    tested: &mut Vec<Fraser2CohortOutlier>,
-) {
-    let valid_cnt = obs.iter().filter(|&&(_, d)| d >= cfg.min_coverage).count();
-    if valid_cnt < 3 {
-        return;
+#[inline]
+fn mark_seen(seen: &mut [u32; 16], n: &mut usize, g_idx: u32) -> bool {
+    if seen[..*n].contains(&g_idx) {
+        return false;
     }
-    let mut bg = Vec::with_capacity(valid_cnt);
-    for (sample_idx, &(row, denom)) in obs.iter().enumerate() {
-        if denom < cfg.min_coverage {
-            continue;
-        }
-        bg.clear();
-        for (s_idx, &(r_s, d_s)) in obs.iter().enumerate() {
-            if s_idx != sample_idx && d_s >= cfg.min_coverage {
-                bg.push((r_s.split_count.min(d_s), d_s, r_s.jaccard));
-            }
-        }
-        if bg.len() < 2 {
-            continue;
-        }
-        let mu = bg.iter().map(|&(_, _, j)| j).sum::<f64>() / (bg.len() as f64);
-        let rho = estimate_beta_binomial_rho(&bg, cfg.rho_dispersion);
-        let p_hat = mu.clamp(1e-4, 1.0 - 1e-4);
-        let n_f = f64::from(denom);
-        let delta = row.jaccard - mu;
-        let var_bb = p_hat * (1.0 - p_hat) * (1.0 + (n_f - 1.0) * rho) / n_f;
-        let z = delta / var_bb.sqrt().max(1e-9);
-        let p_value = exact_beta_binomial_two_sided_p(row.split_count.min(denom), denom, mu, rho);
-        tested.push(Fraser2CohortOutlier {
-            sample_idx,
-            row,
-            total_denom: denom,
-            cohort_mean_jaccard: mu,
-            delta_jaccard: delta,
-            z_score: z,
-            p_value,
-            padj_fdr: 1.0,
-        });
+    if *n < seen.len() {
+        seen[*n] = g_idx;
+        *n += 1;
     }
-}
-
-#[expect(clippy::cast_precision_loss, reason = "counts <= 2^32 exact in f64")]
-pub(crate) fn eval_sample_rows_at_key(
-    rows: &[Fraser2JaccardRow],
-    acc_map: &FxHashMap<(u8, u32), (u32, u32)>,
-    key: PackedJunctionKey,
-    pseudocount: f64,
-) -> (Fraser2JaccardRow, u32) {
-    debug_assert!(rows.is_sorted_by_key(|r| r.key));
-    if let Ok(i) = rows.binary_search_by_key(&key, |r| r.key) {
-        let r = rows[i];
-        let denom_raw = u64::from(r.donor_split_sum) + u64::from(r.acceptor_split_sum)
-            - u64::from(r.split_count)
-            + u64::from(r.unsplit_donor)
-            + u64::from(r.unsplit_acceptor);
-        return (r, u32::try_from(denom_raw).unwrap_or(u32::MAX));
-    }
-    let (cid, d, a) = (key.chrom_id(), key.donor_pos(), key.acceptor_pos());
-    let d_idx = rows.partition_point(|r| (r.key.chrom_id(), r.key.donor_pos()) < (cid, d));
-    let (d_sum, u_d) = rows
-        .get(d_idx)
-        .filter(|r| (r.key.chrom_id(), r.key.donor_pos()) == (cid, d))
-        .map_or((0, 0), |r| (r.donor_split_sum, r.unsplit_donor));
-    let (a_sum, u_a) = acc_map.get(&(cid, a)).copied().unwrap_or((0, 0));
-    let denom_raw = u64::from(d_sum) + u64::from(a_sum) + u64::from(u_d) + u64::from(u_a);
-    let denom = (denom_raw as f64) + 2.0 * pseudocount;
-    let jaccard = if denom > 0.0 && denom_raw > 0 {
-        pseudocount / denom
-    } else {
-        0.0
-    };
-    let total_denom = u32::try_from(denom_raw).unwrap_or(u32::MAX);
-    (
-        Fraser2JaccardRow {
-            key,
-            split_count: 0,
-            h1_alt_count: 0,
-            h2_ref_count: 0,
-            donor_split_sum: d_sum,
-            acceptor_split_sum: a_sum,
-            unsplit_donor: u_d,
-            unsplit_acceptor: u_a,
-            jaccard,
-        },
-        total_denom,
-    )
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::splicing::{OutriggerEventSummary, PackedJunctionKey};
+    use crate::splicing::{Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
+    use crate::stats::exact_beta_binomial_two_sided_p;
 
     fn fixture_index() -> GeneQuantIndex {
         let t1 = QuantTranscript {

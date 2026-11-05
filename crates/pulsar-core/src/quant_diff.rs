@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::index::RefAltCacheBlock;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
-use crate::phasing_indel::{DiscoveredRnaIndel, ln_gamma};
+use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
-use crate::splicing::{
-    AlignedSpan, Fraser2JaccardRow, HaplotypeTag, SpliceStrand, benjamini_hochberg_fdr,
-};
+use crate::splicing::{AlignedSpan, Fraser2JaccardRow, HaplotypeTag, SpliceStrand};
+use crate::stats::benjamini_hochberg_fdr;
+pub(crate) use crate::stats::student_t_two_sided_p;
 
 const MIN_NON_OVERLAP_DIST_BP: u32 = 300;
 const MIN_PSEUDOEXON_LEN: u32 = 15;
@@ -448,9 +448,10 @@ fn scan_gene_toxic_exon_pairs(
                 && (r.ase_padj_fdr < 0.05 || (r.ase_alt_fraction - 0.5).abs() >= 0.15);
             (r.ase_alt_fraction, r.ase_padj_fdr, sk)
         });
-    for (i, j_l) in juncs.iter().enumerate() {
+    for j_l in juncs {
         let (u_don, p_start) = (j_l.key.donor_pos(), j_l.key.acceptor_pos());
-        for j_r in &juncs[i + 1..] {
+        let start_r = juncs.partition_point(|r| r.key.donor_pos() < p_start + MIN_PSEUDOEXON_LEN);
+        for j_r in &juncs[start_r..] {
             let (p_end, d_acc) = (j_r.key.donor_pos(), j_r.key.acceptor_pos());
             let pseudo_len = p_end.saturating_sub(p_start);
             if pseudo_len > MAX_PSEUDOEXON_LEN {
@@ -458,19 +459,15 @@ fn scan_gene_toxic_exon_pairs(
             }
             if j_r.key.strand() != j_l.key.strand()
                 || pseudo_len < MIN_PSEUDOEXON_LEN
-                || exon_overlap(&gene.union_exons, p_start, p_end) >= pseudo_len
+                || exon_overlap(&gene.union_exons, p_start, p_end) * 2 >= pseudo_len
             {
                 continue;
             }
-            let skip_cnt = skip_map
-                .get(&(gene.chrom_id, u_don, d_acc))
-                .copied()
-                .unwrap_or(0);
+            let c_id = gene.chrom_id;
+            let skip_cnt = skip_map.get(&(c_id, u_don, d_acc)).copied().unwrap_or(0);
             let is_fs = !pseudo_len.is_multiple_of(3);
-            let (h1, h2) = (
-                j_l.h1_alt_count + j_r.h1_alt_count,
-                j_l.h2_ref_count + j_r.h2_ref_count,
-            );
+            let h1 = j_l.h1_alt_count + j_r.h1_alt_count;
+            let h2 = j_l.h2_ref_count + j_r.h2_ref_count;
             let tot = h1 + h2;
             let asj_h1_fraction =
                 [0.5, f64::from(h1) / f64::from(tot.max(1))][usize::from(tot > 0)];
@@ -478,7 +475,7 @@ fn scan_gene_toxic_exon_pairs(
             out.push(ToxicExonCandidate {
                 gene_id: gene.gene_id.clone(),
                 gene_name: gene.gene_name.clone(),
-                chrom_id: gene.chrom_id,
+                chrom_id: c_id,
                 strand: gene.strand,
                 upstream_donor: u_don,
                 pseudoexon_start: p_start,
@@ -592,8 +589,7 @@ fn build_single_de_call(
 ) -> DifferentialGeneCall {
     let control_mean_tpm = c_tpms.iter().sum::<f64>() / (c_tpms.len().max(1) as f64);
     let case_mean_tpm = k_tpms.iter().sum::<f64>() / (k_tpms.len().max(1) as f64);
-    let log2_fold_change = ((case_mean_tpm + 1.0) / (control_mean_tpm + 1.0)).log2();
-    let (t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
+    let (log2_fold_change, t_stat, p_value) = moderated_welch_t_test(c_tpms, k_tpms);
     let ase_dev = if ase_dp > 0 {
         dev_sum / f64::from(ase_dp)
     } else {
@@ -622,9 +618,9 @@ fn build_single_de_call(
 }
 
 #[expect(clippy::cast_precision_loss, reason = "sample counts fit in f64")]
-fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64) {
+fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64, f64) {
     if c_tpms.iter().sum::<f64>() + k_tpms.iter().sum::<f64>() <= 1e-9 {
-        return (0.0, 1.0);
+        return (0.0, 0.0, 1.0);
     }
     let log_stats = |xs: &[f64]| {
         let n = xs.len() as f64;
@@ -635,31 +631,11 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> (f64, f64) {
     };
     let ((n0, m0, var0, df0), (n1, m1, var1, df1)) = (log_stats(c_tpms), log_stats(k_tpms));
     let (se0, se1) = (var0 / n0, var1 / n1);
-    let t_stat = (m1 - m0) / (se0 + se1).sqrt().max(1e-6);
+    let log2_fc = m1 - m0;
+    let t_stat = log2_fc / (se0 + se1).sqrt().max(1e-6);
     let df_den = se0.powi(2) / df0 + se1.powi(2) / df1;
     let df_ws = ((se0 + se1).powi(2) / df_den.max(f64::MIN_POSITIVE)).max(1.0);
-    (t_stat, student_t_two_sided_p(t_stat, df_ws))
-}
-
-#[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
-pub(crate) fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
-    let (t_abs, half_pi) = (t_stat.abs(), core::f64::consts::FRAC_PI_2);
-    let theta_0 = (t_abs / df.sqrt()).atan();
-    if t_abs <= 1e-12 || theta_0 >= half_pi {
-        return f64::from(t_abs <= 1e-12);
-    }
-    let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * theta_0.tan())).min(half_pi);
-    let h = (hi - theta_0) / 128.0;
-    let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
-        - 0.5 * core::f64::consts::PI.ln()
-        - ln_gamma(0.5 * df);
-    let integral: f64 = (0..128usize)
-        .map(|i| {
-            let cos_m = (theta_0 + ((i as f64) + 0.5) * h).cos().max(1e-300);
-            (ln_pref + (df - 1.0) * cos_m.ln()).exp()
-        })
-        .sum();
-    (integral * h).clamp(0.0, 1.0)
+    (log2_fc, t_stat, student_t_two_sided_p(t_stat, df_ws))
 }
 
 fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
@@ -696,5 +672,13 @@ mod tests {
         let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
         let tag = record_vcf_snp_obs(&idx, 0, &spans, 1, &mut counts);
         assert_eq!((tag, counts.is_empty()), (HaplotypeTag::Unknown, true));
+        let call = build_single_de_call(
+            ("G".into(), "G".into(), 0, SpliceStrand::Forward),
+            &[0.0, 0.0, 0.0, 100.0],
+            &[10.0, 10.0, 10.0, 10.0],
+            (0.0, 0, 1.0),
+            false,
+        );
+        assert!(call.log2_fold_change > 0.0 && call.t_stat > 0.0);
     }
 }
