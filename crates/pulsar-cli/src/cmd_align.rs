@@ -26,13 +26,18 @@ use crate::provenance::{
 };
 
 /// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
-pub(crate) fn run_with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-    if threads > 0
-        && let Ok(pool) = ThreadPoolBuilder::new().num_threads(threads).build()
-    {
-        pool.install(f)
+pub(crate) fn run_with_threads<R: Send>(
+    threads: usize,
+    f: impl FnOnce() -> R + Send,
+) -> io::Result<R> {
+    if threads > 0 {
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(pool.install(f))
     } else {
-        f()
+        Ok(f())
     }
 }
 
@@ -164,6 +169,7 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
         .map_err(|e| map_file_err(&opts.output, e))?;
         Ok(())
     })
+    .map_err(|e| map_file_err(&opts.output, e))?
 }
 
 /// Parse CLI arguments for `pulsar align`, applying layered config (`Default` → `--preset` → `--config` → CLI).
@@ -197,7 +203,7 @@ fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) -> Result<(), String> {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("sam");
     let (slot, fmt) = match ext {
         "bam" => (&mut opts.out_bam, "bam"),
-        "cram" => (&mut opts.out_cram, "cram"),
+        "cram" | "pcrm" => (&mut opts.out_cram, "cram"),
         _ => (&mut opts.out_sam, "sam"),
     };
     if slot.is_some() {
@@ -354,11 +360,11 @@ fn apply_one_align_flag(
             .long_fqs
             .push(PathBuf::from(next_val(args, i, "--long")?)),
         "--out" | "-o" => assign_out_by_ext(opts, PathBuf::from(next_val(args, i, "-o")?))?,
-        "--out-sam" | "--out-bam" | "--out-cram" => {
+        "--out-sam" | "--out-bam" | "--out-cram" | "--out-pcrm" => {
             let p = PathBuf::from(next_val(args, i, &flag)?);
             let slot = match flag.as_str() {
                 "--out-bam" => &mut opts.out_bam,
-                "--out-cram" => &mut opts.out_cram,
+                "--out-cram" | "--out-pcrm" => &mut opts.out_cram,
                 _ => &mut opts.out_sam,
             };
             if slot.is_some() {
@@ -389,7 +395,8 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
         } else {
             execute_long_align(opts)
         }
-    })?;
+    })
+    .map_err(|e| map_file_err(&opts.fasta, e))??;
     let mut input_paths: Vec<&Path> = vec![opts.fasta.as_path()];
     input_paths.extend(opts.gtf.as_deref());
     input_paths.extend(opts.vcf.as_deref());
@@ -429,6 +436,14 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
 
 fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     let args: Vec<String> = std::env::args().collect();
+    let mut align_cfg = opts.config.align;
+    let out_cfg = opts.config.outlier.to_fraser2_config();
+    align_cfg.jaccard_pseudocount = out_cfg.pseudocount;
+    if opts.config.splice_tensor.min_anchor
+        != pulsar_core::splicing::SpliceTensorConfig::default().min_anchor
+    {
+        align_cfg.min_splice_anchor = opts.config.splice_tensor.min_anchor;
+    }
     let spec = CustomGenomeBenchSpec {
         fasta: opts.fasta.clone(),
         gtf: opts.gtf.clone(),
@@ -436,7 +451,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         prebuilt_pidx: opts.index.clone(),
         fastq_pairs: opts.pairs.clone(),
         primary_only: opts.primary_only,
-        align_cfg: opts.config.align,
+        align_cfg,
         rg_line: opts.rg_line.clone(),
         pg_line: Some(format_sam_pg_line(&opts.config, &args)),
         out_sam: opts.out_sam.clone(),
@@ -446,7 +461,18 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         out_counts: opts.out_counts.clone(),
         save_index: None,
     };
-    let _ = run_custom_genome_benchmark(&spec)?;
+    let (_, mut records) = run_custom_genome_benchmark(&spec)?;
+    if let Some(fr_p) = &opts.out_fraser
+        && opts.config.outlier != pulsar_core::config::OutlierParams::default()
+    {
+        records.retain(|r| {
+            r.total_denom >= out_cfg.min_coverage
+                && r.delta_jaccard.abs() >= out_cfg.min_delta_jaccard
+                && r.padj_fdr <= out_cfg.max_fdr
+        });
+        fs::write(fr_p, pulsar_io::ga4gh::format_fraser2_tsv(&records))
+            .map_err(|e| map_file_err(fr_p, e))?;
+    }
     Ok(opts.config.clone())
 }
 
@@ -575,10 +601,6 @@ fn write_long_sam_line<W: Write>(
 mod tests {
     use super::*;
 
-    fn to_args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|&s| s.to_owned()).collect()
-    }
-
     #[test]
     fn align_arg_validation_rejects_mismatched_mode_output_flags() {
         let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
@@ -624,52 +646,35 @@ mod tests {
     fn long_align_single_pass_writes_phased_vcf_asj_sam_and_prov_outputs() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("pulsar_long_pass_{}", std::process::id()));
         fs::create_dir_all(&dir)?;
-        let fasta_path = dir.join("ref.fa");
-        let fastq_path = dir.join("reads.fq");
-        let vcf_p = dir.join("phased.vcf");
-        let asj_p = dir.join("asj.tsv");
-        let sam_p = dir.join("out.sam");
-        let seq = b"ACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCA".repeat(4);
+        let (fa, fq) = (dir.join("ref.fa"), dir.join("reads.fq"));
+        let (vcf_p, asj_p, sam_p) = (
+            dir.join("phased.vcf"),
+            dir.join("asj.tsv"),
+            dir.join("out.sam"),
+        );
+        let seq = "ACGTACGTACGTACGTTGCATGCATGCATGCAACGTACGTACGTACGTTGCATGCATGCATGCA".repeat(4);
+        fs::write(&fa, format!(">chr1\n{seq}\n"))?;
+        let (qual, unmapped) = ("I".repeat(seq.len()), "N".repeat(seq.len()));
         fs::write(
-            &fasta_path,
-            format!(">chr1\n{}\n", String::from_utf8_lossy(&seq)),
+            &fq,
+            format!("@r1\n{seq}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual}\n"),
         )?;
-        let qual = "I".repeat(seq.len());
-        let unmapped = "N".repeat(seq.len());
-        fs::write(
-            &fastq_path,
-            format!(
-                "@r1\n{}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual}\n",
-                String::from_utf8_lossy(&seq)
-            ),
-        )?;
-
-        let opts = parse_align_args(&to_args(&[
-            "--preset",
-            "hifi",
-            "--fasta",
-            &fasta_path.display().to_string(),
-            "--long",
-            &fastq_path.display().to_string(),
-            "--rg",
-            "@RG\\tID:rgL1\\tSM:s1",
-            "--out-phased-vcf",
-            &vcf_p.display().to_string(),
-            "--out-asj",
-            &asj_p.display().to_string(),
-            "-o",
-            &sam_p.display().to_string(),
-        ]))
-        .map_err(io::Error::other)?;
+        let raw_args = format!(
+            "--preset hifi --fasta {} --long {} --rg @RG\\tID:rgL1\\tSM:s1 --out-phased-vcf {} --out-asj {} -o {}",
+            fa.display(),
+            fq.display(),
+            vcf_p.display(),
+            asj_p.display(),
+            sam_p.display()
+        );
+        let args: Vec<String> = raw_args.split_whitespace().map(str::to_owned).collect();
+        let opts = parse_align_args(&args).map_err(io::Error::other)?;
         execute_align(&opts).map_err(io::Error::other)?;
-
         assert!(vcf_p.exists() && asj_p.exists() && sam_p.exists());
-        let vcf_txt = fs::read_to_string(&vcf_p)?;
-        assert!(vcf_txt.contains("##contig=<ID=chr1,length=256>"));
+        assert!(fs::read_to_string(&vcf_p)?.contains("##contig=<ID=chr1,length=256>"));
         let sam_txt = fs::read_to_string(&sam_p)?;
         assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
-        assert!(sam_txt.contains("DS:config_sha256="));
-        assert!(sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
+        assert!(sam_txt.contains("DS:config_sha256=") && sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
         assert_eq!(sam_txt.matches("\tRG:Z:rgL1").count(), 2);
         let cfg_txt = fs::read_to_string(format!("{}.config.toml", sam_p.display()))?;
         assert!(cfg_txt.contains("min_depth = 2") && cfg_txt.contains("min_alt_count = 1"));

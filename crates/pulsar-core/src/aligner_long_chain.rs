@@ -364,10 +364,9 @@ fn find_left_indel_hop(seq: &[u8], ref_seq: &[u8], r: usize, g: usize) -> Option
     (1..=4).find_map(|sh| {
         if g >= sh + 5 && r >= 5 && match_win6(seq, r - 5, ref_seq, g - sh - 5) {
             Some((1, 1 + sh))
-        } else if r >= sh + 5 && g >= 5 && match_win6(seq, r - sh - 5, ref_seq, g - 5) {
-            Some((1 + sh, 1))
         } else {
-            None
+            (r >= sh + 5 && g >= 5 && match_win6(seq, r - sh - 5, ref_seq, g - 5))
+                .then_some((1 + sh, 1))
         }
     })
 }
@@ -416,11 +415,10 @@ fn resolve_exon_chain_junctions(
             push_span(&mut spans, cur_g_start, d);
             raw_juncs.push((d, a, st));
             cur_g_start = a;
-        } else if d < a {
-            if let Some(j) = raw_juncs.last_mut() {
-                j.1 = a;
-            }
-            cur_g_start = a;
+        } else if g1 > cur_g_start && g2 > g1 {
+            push_span(&mut spans, cur_g_start, g1);
+            raw_juncs.push((g1, g2, st));
+            cur_g_start = g2;
         }
     }
     if let Some(last) = clusters.last()
@@ -457,10 +455,8 @@ fn snap_or_refine_single_intron(
 ) -> (u32, u32, SpliceStrand) {
     let (r1, g1) = left;
     let (r2, g2) = right;
-    let dr_gap = r2.saturating_sub(r1);
-    let lo_d = g1.saturating_sub(24);
-    let hi_d = g1 + dr_gap + 40;
-    let tol = i64::from(18 + (dr_gap >> 2));
+    let (dr_gap, lo_d) = (r2.saturating_sub(r1), g1.saturating_sub(24));
+    let (hi_d, tol) = (g1 + dr_gap + 40, i64::from(18 + (dr_gap >> 2)));
     let idx = chr.annotated_donors.partition_point(|&(d, _, _)| d < lo_d);
 
     let mut best_gtf: Option<(i64, u32, u32, SpliceStrand)> = None;
@@ -599,11 +595,11 @@ pub(crate) fn collect_motif_sites(
         let (Ok(gu), Ok(g_u32)) = (usize::try_from(g), u32::try_from(g)) else {
             continue;
         };
-        let ok = if is_donor {
-            is_donor_dinuc(ref_seq[gu], ref_seq[gu + 1])
-        } else {
-            is_acceptor_dinuc(ref_seq[gu - 2], ref_seq[gu - 1])
-        };
+        let (d_ok, a_ok) = (
+            is_donor_dinuc(ref_seq[gu], ref_seq[gu + 1]),
+            is_acceptor_dinuc(ref_seq[gu - 2], ref_seq[gu - 1]),
+        );
+        let ok = [a_ok, d_ok][usize::from(is_donor)];
         if ok || g == center {
             out.push((g_u32, i32::from(ok) * 6));
         }
@@ -687,14 +683,18 @@ mod tests {
             (s.len(), j.len())
         };
         let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
-        let c2 = [ec(25, 51, 2000, 2026), ec(31, 55, 4500, 4524)];
-        assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (2, 1)));
-        let a1 = LongAnchor {
-            r_pos: 100,
+        let c2 = [
+            ec(0, 50, 500, 550),
+            ec(50, 76, 2005, 2026),
+            ec(40, 90, 4500, 4550),
+        ];
+        assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (3, 2)));
+        let la = |r_pos| LongAnchor {
+            r_pos,
             g_pos: 1000,
             is_vwin: false,
         };
-        let a2 = LongAnchor { r_pos: 500, ..a1 };
-        assert_eq!(group_into_exon_clusters(&[a1, a2], 1000, 5000).len(), 1);
+        let g = group_into_exon_clusters(&[la(100), la(500)], 1000, 5000);
+        assert_eq!(g.len(), 1);
     }
 }

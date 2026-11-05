@@ -1,9 +1,11 @@
-//! Pure-Rust reference-delta columnar `CRAM` container encoder and decoder for `PULSAR`.
+//! Pure-Rust reference-delta columnar `PCRM` (`.pcrm` / `.cram`) container encoder and decoder for `PULSAR`.
 //!
-//! Implements PULSAR's columnar container framing with a `CRAM 3.0` header preamble and
-//! `samtools`-compatible `@SQ` reference dictionary, organizing coordinate-sorted paired-end
-//! alignments into 4 homogeneous columnar streams (`qname_stream`, `coord_flags_stream`,
-//! `spans_cigar_stream`, `ref_diff_qual_stream`) per slice container before `Deflate` compression.
+//! Implements PULSAR's `PCRM` reference-compressed columnar alignment container with a 27-byte
+//! `PCRM\x01\x00PULSAR_CRAM_CONTAINER` magic preamble and `samtools`-compatible `@SQ` reference
+//! dictionary, organizing coordinate-sorted paired-end alignments into 4 homogeneous columnar
+//! streams (`qname_stream`, `coord_flags_stream`, `spans_cigar_stream`, `ref_diff_qual_stream`)
+//! per slice container before `Deflate` compression. Round-trips via [`read_cram_to_observations`]
+//! / [`read_cram_fragments`].
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -93,10 +95,21 @@ pub fn write_paired_cram_file_with_rg_and_cl(
     wtr.flush().map_err(io_err)
 }
 
-/// Read all primary alignments from a `.cram` v3.0 file and group mates by `(qname, chrom_id)`.
+/// Decode a `PCRM` (`.pcrm` / `.cram`) reference-compressed columnar container into [`BamFragmentSummary`] observations.
 ///
 /// # Errors
-/// Returns [`IoError`] on file I/O failure or invalid `CRAM` v3.0 structure.
+/// Returns [`IoError`] on file I/O failure or invalid `PCRM` container structure.
+pub fn read_cram_to_observations(
+    path: &Path,
+    contigs: &[FastaContig],
+) -> Result<BamFragmentSummary, IoError> {
+    read_cram_fragments(path, contigs)
+}
+
+/// Read all primary alignments from a `PCRM` (`.pcrm` / `.cram`) container and group mates by `(qname, chrom_id)`.
+///
+/// # Errors
+/// Returns [`IoError`] on file I/O failure or invalid `PCRM` container structure.
 pub fn read_cram_fragments(
     path: &Path,
     contigs: &[FastaContig],

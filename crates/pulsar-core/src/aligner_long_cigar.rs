@@ -462,7 +462,7 @@ fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
         *dp_score += 2 * i32::try_from(rows).unwrap_or(0);
         return vec![0u8; rows];
     }
-    let (band, neg_inf) = ((rows.abs_diff(cols) + 40).min(cols + 1), i32::MIN >> 2);
+    let (band, neg_inf) = ((rows.abs_diff(cols) + 64).max(128).min(cols + 1), -1 << 29);
     let b_stride = (2 * band + 3).min(cols + 3);
     let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
     let (mut tb, mut c_los) = (vec![0u8; (rows + 1) * b_stride], vec![0usize; rows + 1]);
@@ -495,7 +495,7 @@ fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
             (curr_dp[c], tb[row_off + c - c_lo]) =
                 if ins >= del && (ins > sub || (ins == sub && prefer_ins)) {
                     (ins, 1)
-                } else if sub >= del {
+                } else if sub > del || (sub == del && !was_del) {
                     (sub, 0)
                 } else {
                     (del, 2)
@@ -624,7 +624,7 @@ fn infer_xs_strand_char(aln: &LongReadAlignment) -> char {
         .find_map(|j| match j.strand {
             SpliceStrand::Forward => Some('+'),
             SpliceStrand::Reverse => Some('-'),
-            SpliceStrand::Unknown | SpliceStrand::NonCanonical => None,
+            _ => None,
         })
         .unwrap_or(['+', '-'][usize::from(aln.is_rc)])
 }
@@ -690,8 +690,8 @@ mod tests {
             annotated_donors: vec![(112, 300, SpliceStrand::Forward)],
             annotated_acceptors: vec![(300, 112, SpliceStrand::Forward)],
         };
-        let mut aln = LongReadAlignment::default();
-        (aln.q_start, aln.q_end, aln.spans) = (10, 100, vec![AlignedSpan::new(350, 440, 90)]);
+        let (mut aln, sp) = (LongReadAlignment::default(), AlignedSpan::new(350, 440, 90));
+        (aln.q_start, aln.q_end, aln.spans) = (10, 100, vec![sp]);
         rescue_terminal_splices(&chr, &[b'C'; 100], &mut aln);
         assert_eq!(aln.spans.len(), 1);
     }

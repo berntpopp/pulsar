@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::splicing_events::evaluate_cohort_keys_with_svd;
 pub use crate::splicing_events::{
-    MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
+    MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent,
+    evaluate_cohort_junction_loo, extract_outrigger_se_mxe, logistic, logit_clamped,
+    power_iter_svd_vec, solve_ridge_qxq,
 };
-use crate::stats::eval_sample_rows_at_key;
+use crate::stats::CohortRowCursor;
 pub use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
@@ -643,19 +645,7 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
     } else {
         cohort_rows
     };
-    let acc_maps: Vec<FxHashMap<(u8, u32), (u32, u32)>> = cohort_rows
-        .iter()
-        .map(|rows| {
-            rows.iter()
-                .map(|r| {
-                    (
-                        (r.key.chrom_id(), r.key.acceptor_pos()),
-                        (r.acceptor_split_sum, r.unsplit_acceptor),
-                    )
-                })
-                .collect()
-        })
-        .collect();
+    let mut cursor = CohortRowCursor::new(cohort_rows);
     let mut keys: Vec<PackedJunctionKey> = cohort_rows
         .iter()
         .flat_map(|rows| rows.iter().map(|r| r.key))
@@ -664,12 +654,7 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
     keys.dedup();
     let mut tested = Vec::new();
     evaluate_cohort_keys_with_svd(&keys, cohort_rows.len(), cfg, &mut tested, |key, buf| {
-        buf.extend(
-            cohort_rows
-                .iter()
-                .zip(&acc_maps)
-                .map(|(rows, acc)| eval_sample_rows_at_key(rows, acc, key, cfg.pseudocount)),
-        );
+        cursor.fill_at_key(key, cfg.pseudocount, buf);
     });
     apply_bh_fdr_and_filter(&mut tested, cfg)
 }

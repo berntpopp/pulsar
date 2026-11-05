@@ -318,10 +318,12 @@ pub fn load_mapped_gtf(
 /// Returns [`EvalError`] if the VCF cannot be read.
 #[expect(
     clippy::implicit_hasher,
-    reason = "FxHashMap is standard across pulsar-eval"
+    clippy::print_stderr,
+    reason = "FxHashMap is standard across pulsar-eval; warn on unmatched VCF contigs"
 )]
 pub fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
+    let has_vcf_chroms = !vcf_set.snps_by_chrom.is_empty();
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
         if let Some(&cid) = map.get(&chrom) {
@@ -331,6 +333,12 @@ pub fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp
                 alt_base,
             }));
         }
+    }
+    if has_vcf_chroms && snps.is_empty() {
+        eprintln!(
+            "warning: VCF {} contained variants on contigs not present in reference FASTA",
+            vcf.display()
+        );
     }
     Ok(snps)
 }
@@ -605,7 +613,7 @@ fn run_geuvadis_chrx_benchmark(
     let (s0, s0_sum) = (&sample_pairs[0], &summaries[0]);
     let mut star_bam = read_bam_fragments(&bam_p, 2)?;
     filter_bam_for_sampled_pairs(&index, s0, max_pairs_per_sample.is_some(), &mut star_bam);
-    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname, true);
+    let loc_m = evaluate_star_concordance(s0, &s0_sum.loci, &star_bam.frag_loci_by_qname, false);
     let junc_m = compare_junction_sets(&s0_sum.jaccard_rows, &star_bam.fragments);
     Ok(GeuvadisChrxMetrics {
         contig_bases: contigs.iter().map(|c| c.seq.len()).sum(),

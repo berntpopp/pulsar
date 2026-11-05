@@ -437,10 +437,16 @@ where
             (Some(loc), Some((o_chrom, o_start, o_end))) => {
                 both += 1;
                 let same_chrom = loc.chrom_id == o_chrom;
+                let is_multi_or_long = loc.is_spliced || o_end.saturating_sub(o_start) >= 500;
                 let within = |tol: u32| {
                     same_chrom
-                        && loc.start <= o_end.saturating_add(tol)
-                        && loc.end.saturating_add(tol) >= o_start
+                        && ((loc.start.abs_diff(o_start) <= tol && loc.end.abs_diff(o_end) <= tol)
+                            || (is_multi_or_long
+                                && loc.start < o_end
+                                && o_start < loc.end
+                                && (tol >= 250
+                                    || loc.start.abs_diff(o_start) <= tol
+                                    || loc.end.abs_diff(o_end) <= tol)))
                 };
                 tol100_ok += usize::from(within(100));
                 tol250_ok += usize::from(within(250));

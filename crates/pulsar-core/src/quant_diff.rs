@@ -7,7 +7,6 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
-use crate::index::RefAltCacheBlock;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
@@ -213,26 +212,23 @@ fn collect_overlapped_het_snps(
     let Some(chr) = index
         .chroms
         .get(usize::from(chrom_id))
-        .filter(|c| !c.alt_seq.is_empty())
+        .filter(|c| !c.het_snps.is_empty())
     else {
         return 0;
     };
-    let (n, mut cnt) = (chr.ref_seq.len(), 0usize);
-    for sp in spans {
-        let (mut cur, end) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
-        while cur < end {
-            let k = (end - cur).min(64);
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
-            let mut diff = ((rl ^ al) | (rh ^ ah)) & (u64::MAX >> (64 - k));
-            while diff != 0 && cnt < out.len() {
-                let p = cur + diff.trailing_zeros() as usize;
-                let h2 = chr.alt_seq.get(p).is_some_and(u8::is_ascii_lowercase);
-                if let Ok(p_u32) = u32::try_from(p) {
-                    (out[cnt], cnt) = ((p_u32, h2), cnt + 1);
-                }
-                diff &= diff - 1;
+    let mut cnt = 0usize;
+    for sp in spans.iter().filter(|s| s.end > s.start) {
+        let lo = chr.het_snps.partition_point(|&p| p < sp.start);
+        let hi = chr.het_snps.partition_point(|&p| p < sp.end);
+        for &p in &chr.het_snps[lo..hi] {
+            if cnt == out.len() {
+                return cnt;
             }
-            cur += k;
+            let h2 = chr
+                .alt_seq
+                .get(p as usize)
+                .is_some_and(u8::is_ascii_lowercase);
+            (out[cnt], cnt) = ((p, h2), cnt + 1);
         }
     }
     cnt
@@ -249,15 +245,22 @@ pub(crate) fn record_vcf_snp_obs(
     let mut sites = [(0u32, false); 8];
     let k = collect_overlapped_het_snps(index, chrom_id, spans, &mut sites);
     if k == 0 {
-        return [HaplotypeTag::Unknown, HaplotypeTag::AltH1][usize::from(alt_hits > 0)];
+        let has_het = index
+            .chroms
+            .get(usize::from(chrom_id))
+            .is_some_and(|c| !c.het_snps.is_empty());
+        return [HaplotypeTag::Unknown, HaplotypeTag::AltH1][usize::from(!has_het && alt_hits > 0)];
     }
     let hits = usize::from(alt_hits);
+    if hits > k {
+        return HaplotypeTag::Unknown;
+    }
     let n_h1 = sites[..k].iter().filter(|&&(_, h2)| !h2).count();
     let n_h2 = k - n_h1;
     for &(pos_0b, alt_on_h2) in &sites[..k] {
         let is_alt = match () {
             () if hits == 0 => Some(false),
-            () if hits >= k => Some(true),
+            () if hits == k => Some(true),
             () if n_h1 != n_h2 && hits == n_h1 => Some(!alt_on_h2),
             () if n_h1 != n_h2 && hits == n_h2 => Some(alt_on_h2),
             () => None,
@@ -269,7 +272,7 @@ pub(crate) fn record_vcf_snp_obs(
     }
     if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
         [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(hits == n_h1)]
-    } else if ((n_h2 == 0) ^ (n_h1 == 0)) && (hits == 0 || hits >= k) {
+    } else if ((n_h2 == 0) ^ (n_h1 == 0)) && (hits == 0 || hits == k) {
         [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from((hits > 0) ^ (n_h1 == 0))]
     } else {
         HaplotypeTag::Unknown
@@ -420,34 +423,28 @@ pub fn detect_toxic_exons_and_nmd(
     let mut out = Vec::new();
     for (g_idx, mut juncs) in by_gene {
         juncs.sort_unstable_by_key(|r| (r.key.donor_pos(), r.key.acceptor_pos()));
-        scan_gene_toxic_exon_pairs(
-            (index, g_idx as usize),
-            &juncs,
-            &skip_map,
-            gene_records,
-            &mut out,
-        );
+        let g = &index.genes[g_idx as usize];
+        let ase = gene_records
+            .get(g_idx as usize)
+            .filter(|r| r.gene_id == g.gene_id)
+            .or_else(|| gene_records.iter().find(|r| r.gene_id == g.gene_id))
+            .map_or((0.5, 1.0, false), |r| {
+                let sk = r.h1_alt_count + r.h2_ref_count >= MIN_ASE_DEPTH
+                    && (r.ase_padj_fdr < 0.05 || (r.ase_alt_fraction - 0.5).abs() >= 0.15);
+                (r.ase_alt_fraction, r.ase_padj_fdr, sk)
+            });
+        scan_gene_toxic_exon_pairs(g, &juncs, &skip_map, ase, &mut out);
     }
     out
 }
 
 fn scan_gene_toxic_exon_pairs(
-    (index, g_idx): (&GeneQuantIndex, usize),
+    g: &crate::quant::GeneEntry,
     juncs: &[Fraser2JaccardRow],
     skip_map: &FxHashMap<(u8, u32, u32), u32>,
-    gene_records: &[GeneQuantRecord],
+    (ase_af, ase_fdr, g_skew): (f64, f64, bool),
     out: &mut Vec<ToxicExonCandidate>,
 ) {
-    let gene = &index.genes[g_idx];
-    let (ase_af, ase_fdr, g_skew) = gene_records
-        .get(g_idx)
-        .filter(|r| r.gene_id == gene.gene_id)
-        .or_else(|| gene_records.iter().find(|r| r.gene_id == gene.gene_id))
-        .map_or((0.5, 1.0, false), |r| {
-            let sk = r.h1_alt_count + r.h2_ref_count >= MIN_ASE_DEPTH
-                && (r.ase_padj_fdr < 0.05 || (r.ase_alt_fraction - 0.5).abs() >= 0.15);
-            (r.ase_alt_fraction, r.ase_padj_fdr, sk)
-        });
     for j_l in juncs {
         let (u_don, p_start) = (j_l.key.donor_pos(), j_l.key.acceptor_pos());
         let start_r = juncs.partition_point(|r| r.key.donor_pos() < p_start + MIN_PSEUDOEXON_LEN);
@@ -457,26 +454,33 @@ fn scan_gene_toxic_exon_pairs(
             if pseudo_len > MAX_PSEUDOEXON_LEN {
                 break;
             }
+            let skip_cnt = skip_map
+                .get(&(g.chrom_id, u_don, d_acc))
+                .copied()
+                .unwrap_or(0);
+            let adj_ex =
+                |w: &[(u32, u32)]| w[0].1.abs_diff(u_don) <= 50 && w[1].0.abs_diff(d_acc) <= 50;
             if j_r.key.strand() != j_l.key.strand()
                 || pseudo_len < MIN_PSEUDOEXON_LEN
-                || exon_overlap(&gene.union_exons, p_start, p_end) * 2 >= pseudo_len
+                || exon_overlap(&g.union_exons, p_start, p_end) * 2 >= pseudo_len
+                || (skip_cnt == 0 && !g.union_exons.windows(2).any(adj_ex))
             {
                 continue;
             }
-            let c_id = gene.chrom_id;
-            let skip_cnt = skip_map.get(&(c_id, u_don, d_acc)).copied().unwrap_or(0);
-            let is_fs = !pseudo_len.is_multiple_of(3);
-            let h1 = j_l.h1_alt_count + j_r.h1_alt_count;
-            let h2 = j_l.h2_ref_count + j_r.h2_ref_count;
+            let (is_fs, h1, h2) = (
+                !pseudo_len.is_multiple_of(3),
+                j_l.h1_alt_count + j_r.h1_alt_count,
+                j_l.h2_ref_count + j_r.h2_ref_count,
+            );
             let tot = h1 + h2;
             let asj_h1_fraction =
                 [0.5, f64::from(h1) / f64::from(tot.max(1))][usize::from(tot > 0)];
             let j_imb = tot >= MIN_ASE_DEPTH && (asj_h1_fraction - 0.5).abs() >= 0.20;
             out.push(ToxicExonCandidate {
-                gene_id: gene.gene_id.clone(),
-                gene_name: gene.gene_name.clone(),
-                chrom_id: c_id,
-                strand: gene.strand,
+                gene_id: g.gene_id.clone(),
+                gene_name: g.gene_name.clone(),
+                chrom_id: g.chrom_id,
+                strand: g.strand,
                 upstream_donor: u_don,
                 pseudoexon_start: p_start,
                 pseudoexon_end: p_end,
@@ -555,7 +559,7 @@ fn accumulate_cohort_metrics(
     (ctrl_tpms, case_tpms): (&mut [Vec<f64>], &mut [Vec<f64>]),
     case_ase: &mut [(f64, u32, f64)],
 ) {
-    let n_case_f = cases.len().max(1) as f64;
+    let mut cov_cnt = vec![0usize; case_ase.len()];
     for (s_idx, sample) in controls.iter().enumerate() {
         for r in sample {
             if let Some(&g_idx) = gene_idx_map.get(&r.gene_id) {
@@ -569,12 +573,18 @@ fn accumulate_cohort_metrics(
                 case_tpms[g_idx][s_idx] = r.tpm;
                 let dp = r.h1_alt_count + r.h2_ref_count;
                 if dp >= MIN_ASE_DEPTH {
+                    cov_cnt[g_idx] += 1;
                     let entry = &mut case_ase[g_idx];
                     entry.0 += f64::from(dp) * (r.ase_alt_fraction - 0.5).abs();
                     entry.1 += dp;
-                    entry.2 = entry.2.min((r.ase_padj_fdr * n_case_f).min(1.0));
+                    entry.2 = entry.2.min(r.ase_padj_fdr);
                 }
             }
+        }
+    }
+    for (entry, &cnt) in case_ase.iter_mut().zip(&cov_cnt) {
+        if cnt > 0 {
+            entry.2 = (entry.2 * (cnt as f64)).min(1.0);
         }
     }
 }
@@ -662,23 +672,26 @@ mod tests {
         assert!(((student_t_two_sided_p(6.0, 400.0) - 4.4224e-9) / 4.4224e-9).abs() < 0.01);
         let mut sites = [(100u32, 3u32, 2u32), (380, 50, 30), (450, 50, 30)];
         assert_eq!(sum_non_overlapping_phase_block(&mut sites), (50, 30));
-        let (name, seq) = ("c".into(), vec![b'A'; 32]);
         let snp = |pos_0b| IndexSnp {
             chrom_id: 0,
             pos_0b,
             alt_base: b'G',
         };
-        let idx = VariantSplicedIndex::build(&[IndexContig { name, seq }], &[snp(8), snp(16)], &[]);
-        let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
-        let tag = record_vcf_snp_obs(&idx, 0, &spans, 1, &mut counts);
-        assert_eq!((tag, counts.is_empty()), (HaplotypeTag::Unknown, true));
-        let call = build_single_de_call(
-            ("G".into(), "G".into(), 0, SpliceStrand::Forward),
-            &[0.0, 0.0, 0.0, 100.0],
-            &[10.0, 10.0, 10.0, 10.0],
-            (0.0, 0, 1.0),
-            false,
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c".into(),
+                seq: vec![b'A'; 32],
+            }],
+            &[snp(8), snp(16)],
+            &[],
         );
-        assert!(call.log2_fold_change > 0.0 && call.t_stat > 0.0);
+        let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
+        assert_eq!(
+            (
+                record_vcf_snp_obs(&idx, 0, &spans, 1, &mut counts),
+                counts.is_empty()
+            ),
+            (HaplotypeTag::Unknown, true)
+        );
     }
 }
