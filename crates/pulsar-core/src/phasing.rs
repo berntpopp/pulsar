@@ -208,13 +208,16 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
             && variants[i].phase_set_1b.is_none()
         {
             if d.pos_0b.abs_diff(variants[i].pos_0b) < 300 && variants[i].gq > 0 {
-                variants[i].alt_on_hap1 = true;
-                upsert_singleton_phase_set(&mut phase_sets, &variants[i], ps, d.pos_0b + 1);
+                let v = &mut variants[i];
+                v.alt_on_hap1 = true;
+                let site = (v.chrom_id, v.pos_0b, v.alt_count, v.ref_count);
+                upsert_singleton_phase_set(&mut phase_sets, site, ps, d.pos_0b + 1);
             } else {
                 (d.phase_set_1b, d.alt_on_hap1) = (None, false);
             }
         }
     }
+    phase_sets.sort_by_key(|s| (s.chrom_id, s.phase_set_1b));
     variants.retain_mut(|v| {
         v.phase_set_1b = v.phase_set_1b.or(v.alt_on_hap1.then_some(v.pos_0b + 1));
         v.gq > 0
@@ -247,22 +250,22 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
 
 fn upsert_singleton_phase_set(
     ps_list: &mut Vec<PhaseSetSummary>,
-    v: &DiscoveredRnaVariant,
+    (chrom_id, pos_0b, alt_count, ref_count): (u8, u32, u32, u32),
     ps: u32,
     indel_1b: u32,
 ) {
-    let end = (v.pos_0b + 1).max(indel_1b);
+    let end = (pos_0b + 1).max(indel_1b);
     if let Some(s) = ps_list
         .iter_mut()
-        .find(|s| (s.chrom_id, s.phase_set_1b) == (v.chrom_id, ps))
+        .find(|s| (s.chrom_id, s.phase_set_1b) == (chrom_id, ps))
     {
         s.end_pos_1b = s.end_pos_1b.max(end);
         s.genomic_span_bp = s.end_pos_1b.saturating_sub(ps) + 1;
     } else {
         let mut s = PhaseSetSummary::default();
-        (s.chrom_id, s.phase_set_1b, s.end_pos_1b) = (v.chrom_id, ps, end);
+        (s.chrom_id, s.phase_set_1b, s.end_pos_1b) = (chrom_id, ps, end);
         (s.genomic_span_bp, s.num_snps) = (end.saturating_sub(ps) + 1, 1);
-        (s.h1_reads, s.h2_reads) = (v.alt_count, v.ref_count);
+        (s.h1_reads, s.h2_reads) = (alt_count, ref_count);
         ps_list.push(s);
     }
 }
@@ -303,11 +306,8 @@ fn discover_candidate_sites(
         .reduce(FxHashMap::default, |mut a, b| {
             for (k, v) in b {
                 let e = a.entry(k).or_default();
-                for i in 0..4 {
-                    e.counts[i] += v.counts[i];
-                }
-                e.fwd_reads += v.fwd_reads;
-                e.rev_reads += v.rev_reads;
+                e.counts = core::array::from_fn(|i| e.counts[i] + v.counts[i]);
+                (e.fwd_reads, e.rev_reads) = (e.fwd_reads + v.fwd_reads, e.rev_reads + v.rev_reads);
             }
             a
         });
@@ -320,8 +320,7 @@ fn discover_candidate_sites(
         let (mut best_b, mut best_cnt) = (b'N', 0u32);
         for (idx, &b) in b"ACGT".iter().enumerate() {
             if b != r_b && ctr.counts[idx] > best_cnt {
-                best_cnt = ctr.counts[idx];
-                best_b = b;
+                (best_cnt, best_b) = (ctr.counts[idx], b);
             }
         }
         if best_cnt >= cfg.min_alt_count && !is_homopolymer_flank(&chr.ref_seq, pos as usize) {
@@ -329,9 +328,10 @@ fn discover_candidate_sites(
                 && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count;
             let st = if low_stranded || ctr.fwd_reads == ctr.rev_reads {
                 infer_gtf_site_strand(index, cid, pos)
+            } else if ctr.fwd_reads > ctr.rev_reads {
+                SpliceStrand::Forward
             } else {
-                [SpliceStrand::Reverse, SpliceStrand::Forward]
-                    [usize::from(ctr.fwd_reads > ctr.rev_reads)]
+                SpliceStrand::Reverse
             };
             out.push((cid, pos, best_b, st));
         }
@@ -347,16 +347,15 @@ fn scan_read_exon_mismatches(
     (strand, sj_margin): (SpliceStrand, u32),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) {
-    let mut q_est = aln.q_start as usize;
-    let n_spans = aln.spans.len();
+    let (mut q_est, n_spans, sj_m) = (aln.q_start as usize, aln.spans.len(), sj_margin as usize);
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let sp_len = sp.end.saturating_sub(sp.start) as usize;
         let Some(q0) = anchor_exon_start(chr, seq, sp, q_est, sp_idx == 0) else {
             q_est = q_est.saturating_add(sp_len);
             continue;
         };
-        let lo_m = [sj_margin as usize, 4][usize::from(sp_idx == 0)];
-        let hi_m = [sj_margin as usize, 4][usize::from(sp_idx + 1 == n_spans)];
+        let lo_m = if sp_idx == 0 { 4 } else { sj_m };
+        let hi_m = if sp_idx + 1 == n_spans { 4 } else { sj_m };
         q_est = scan_anchored_exon(chr, seq, (aln.chrom_id, strand), (sp, q0, lo_m, hi_m), map);
     }
 }
@@ -386,14 +385,12 @@ fn scan_anchored_exon(
             && seq[q - 4..q].eq_ignore_ascii_case(&chr.ref_seq[g - 4..g])
             && seq[q + 1..q + 5].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 5])
         {
-            record_alt_obs(
-                map,
-                (chrom_id, u32::try_from(g).unwrap_or(u32::MAX)),
-                qb,
-                strand,
-            );
+            let pos = u32::try_from(g).unwrap_or(u32::MAX);
+            record_alt_obs(map, (chrom_id, pos), qb, strand);
             (q, g) = (q + 1, g + 1);
-        } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end)
+        } else if let Some((nq, ng)) = (g + 8 <= g_end && q + 8 <= seq.len())
+            .then(|| try_indel_resync(chr, seq, q, g, g_end))
+            .flatten()
             .or_else(|| reanchor_ahead(chr, seq, q, g, g_end))
         {
             (q, g) = (nq, ng);
@@ -433,7 +430,7 @@ fn anchor_exon_start(
         return None;
     }
     let lo = q_est.saturating_sub(96);
-    let hi = (q_est + [160, 320][usize::from(is_first)]).min(seq.len().saturating_sub(8));
+    let hi = (q_est + if is_first { 320 } else { 160 }).min(seq.len().saturating_sub(8));
     if lo > hi {
         return None;
     }
@@ -550,17 +547,18 @@ fn genotype_and_collect_observations(
         collect_site_reads(index, oriented_reads, alignments, cand_sites, cfg.sj_margin);
     let mut variants = Vec::new();
     let mut read_obs: ReadVarObs = vec![Vec::new(); oriented_reads.len()];
-    for (s_idx, &(cid, pos, alt_b, strand)) in cand_sites.iter().enumerate() {
+    for (s_idx, &(chrom_id, pos_0b, alt_base, strand)) in cand_sites.iter().enumerate() {
         let obs = &site_reads[s_idx];
-        let dp = u32::try_from(obs.len()).unwrap_or(u32::MAX);
-        let alt_cnt = u32::try_from(obs.iter().filter(|&&(_, a)| a).count()).unwrap_or(u32::MAX);
-        let ref_cnt = dp.saturating_sub(alt_cnt);
-        let af = f64::from(alt_cnt) / f64::from(dp.max(1));
-        let gq = compute_het_gq(ref_cnt, alt_cnt);
-        let min_af = [cfg.min_af, cfg.min_af.max(0.30)][usize::from(dp >= 12)];
-        let ref_b = index.chroms[cid as usize].ref_seq[pos as usize].to_ascii_uppercase();
-        if dp >= cfg.min_depth
-            && alt_cnt >= cfg.min_alt_count
+        let depth = u32::try_from(obs.len()).unwrap_or(u32::MAX);
+        let alt_count = u32::try_from(obs.iter().filter(|&&(_, a)| a).count()).unwrap_or(u32::MAX);
+        let ref_count = depth.saturating_sub(alt_count);
+        let af = f64::from(alt_count) / f64::from(depth.max(1));
+        let gq = compute_het_gq(ref_count, alt_count);
+        let min_af = cfg.min_af.max(if depth >= 12 { 0.30 } else { 0.0 });
+        let ref_base =
+            index.chroms[chrom_id as usize].ref_seq[pos_0b as usize].to_ascii_uppercase();
+        if depth >= cfg.min_depth
+            && alt_count >= cfg.min_alt_count
             && (min_af..=cfg.max_af).contains(&af)
             && gq >= 14
         {
@@ -568,10 +566,6 @@ fn genotype_and_collect_observations(
             for &(r_idx, is_alt) in obs {
                 read_obs[r_idx].push((v_idx, is_alt));
             }
-            let (chrom_id, pos_0b, ref_base, alt_base) = (cid, pos, ref_b, alt_b);
-            let (ref_count, alt_count, depth, class) =
-                (ref_cnt, alt_cnt, dp, VariantClass::GermlineHet);
-            let (phase_set_1b, alt_on_hap1, linkage_r2) = (None, false, 0.0);
             variants.push(DiscoveredRnaVariant {
                 chrom_id,
                 pos_0b,
@@ -583,15 +577,17 @@ fn genotype_and_collect_observations(
                 af,
                 gq,
                 strand,
-                class,
-                phase_set_1b,
-                alt_on_hap1,
-                linkage_r2,
+                class: VariantClass::GermlineHet,
+                phase_set_1b: None,
+                alt_on_hap1: false,
+                linkage_r2: 0.0,
             });
-        } else if let Some(hom_v) =
-            try_build_hom_alt_variant(index, (cid, pos, ref_b, alt_b), (ref_cnt, alt_cnt), strand)
-        {
-            variants.push(hom_v);
+        } else {
+            let site = (chrom_id, pos_0b, ref_base, alt_base);
+            if let Some(v) = try_build_hom_alt_variant(index, site, (ref_count, alt_count), strand)
+            {
+                variants.push(v);
+            }
         }
     }
     (variants, read_obs)
@@ -611,10 +607,10 @@ fn probe_read_at_candidates(
             q_est = q_est.saturating_add(sp_len);
             continue;
         };
-        let lo_pos = sp.start + [sj_margin, 4][usize::from(sp_idx == 0)];
+        let lo_pos = sp.start + if sp_idx == 0 { 4 } else { sj_margin };
         let hi_pos = sp
             .end
-            .saturating_sub([sj_margin, 4][usize::from(sp_idx + 1 == n_spans)]);
+            .saturating_sub(if sp_idx + 1 == n_spans { 4 } else { sj_margin });
         if lo_pos < hi_pos {
             let i0 = cand_sites.partition_point(|&(c, p, _, _)| (c, p) < (aln.chrom_id, lo_pos));
             for (s_idx, &(cid, pos, alt_b, _)) in cand_sites[i0..].iter().enumerate() {
@@ -686,15 +682,19 @@ fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_7mer_allele;
+    use super::{probe_7mer_allele, upsert_singleton_phase_set};
 
     #[test]
-    fn probe_7mer_recovers_het_snp_with_neighboring_alt_within_4bp() {
-        let ref_seq = b"ACGTACGTACGTACGT";
-        let mut read = *ref_seq;
+    fn probe_7mer_and_singleton_phase_set_summary_work() {
+        let (ref_seq, mut read) = (b"ACGTACGTACGTACGT", *b"ACGTACGTACGTACGT");
         (read[8], read[10]) = (b'G', b'T');
         assert_eq!(probe_7mer_allele(ref_seq, &read, 8, 8, b'G'), Some(true));
         read[8] = b'A';
         assert_eq!(probe_7mer_allele(ref_seq, &read, 8, 8, b'G'), Some(false));
+        let mut ps = Vec::new();
+        upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 121);
+        upsert_singleton_phase_set(&mut ps, (0, 100, 7, 5), 101, 151);
+        assert_eq!((ps.len(), ps[0].end_pos_1b), (1, 151));
+        assert_eq!(ps[0].genomic_span_bp, 51);
     }
 }
