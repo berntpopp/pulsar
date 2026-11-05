@@ -241,7 +241,8 @@ pub fn extract_fragment_sort_key(
 ) -> BucketSortKey {
     let p1 = best_ry_syncmer_pivot(r1);
     let p2 = best_ry_syncmer_pivot(r2);
-    let (win, lose_low14, is_r2) = if p2.hash46 > p1.hash46 {
+    let (win, lose_low14, is_r2) = if (p2.hash46, p2.stagger_delta) > (p1.hash46, p1.stagger_delta)
+    {
         (p2, (p1.hash46 & 0x3FFF) as u16, 1u16)
     } else {
         (p1, (p2.hash46 & 0x3FFF) as u16, 0u16)
@@ -624,6 +625,22 @@ mod tests {
         assert_eq!(
             best_ry_syncmer_pivot(&hp_fwd).hash46,
             best_ry_syncmer_pivot(&hp_rc).hash46
+        );
+    }
+
+    #[test]
+    fn partially_overlapping_mates_preserve_swap_symmetry() {
+        let tpl: Vec<u8> = (0..160u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0x55AA_1234) & 3) as usize])
+            .collect();
+        let r1 = PackedRead2Bit::from_ascii(&tpl[0..120], &[b'I'; 120]);
+        let r2 = PackedRead2Bit::from_ascii(&tpl[16..136], &[b'I'; 120]).revcomp();
+        let (p1, p2) = (best_ry_syncmer_pivot(&r1), best_ry_syncmer_pivot(&r2));
+        assert_eq!(p1.hash46, p2.hash46);
+        assert_ne!(p1.stagger_delta, p2.stagger_delta);
+        assert_eq!(
+            extract_fragment_sort_key(&r1, &r2, 7).sort_key,
+            extract_fragment_sort_key(&r2, &r1, 7).sort_key
         );
     }
 }

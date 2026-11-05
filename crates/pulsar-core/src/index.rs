@@ -592,27 +592,24 @@ fn populate_chained_bucket(
 ) -> Result<(), IndexLimitError> {
     head.records[..7].copy_from_slice(&items[..7]);
     let tail = &items[7..];
-    let mut bloom = 0u32;
-    for &rec in tail {
-        bloom |= 1u32 << rec.bloom_bit();
-    }
     let n_chunks = tail.len().div_ceil(7);
     let base_idx = overflow.len();
     overflow.resize(base_idx + n_chunks, PulsarHashBucket::EMPTY);
-    let base_u32 = u32::try_from(base_idx).unwrap_or(u32::MAX);
-    head.records[7] = PulsarHashRecord::try_new_chain_bloom(bloom, base_u32)?;
-    for (ci, chunk) in tail.chunks(7).enumerate() {
+    let mut rem_bloom = 0u32;
+    for (ci, chunk) in tail.chunks(7).enumerate().rev() {
         let cur_idx = base_idx + ci;
         overflow[cur_idx].records[..chunk.len()].copy_from_slice(chunk);
         if ci + 1 < n_chunks {
-            let rem_bloom = tail[(ci + 1) * 7..]
-                .iter()
-                .fold(0u32, |acc, r| acc | (1u32 << r.bloom_bit()));
             let next_u32 = u32::try_from(cur_idx + 1).unwrap_or(u32::MAX);
             overflow[cur_idx].records[7] =
                 PulsarHashRecord::try_new_chain_bloom(rem_bloom, next_u32)?;
         }
+        for &rec in chunk {
+            rem_bloom |= 1u32 << rec.bloom_bit();
+        }
     }
+    let base_u32 = u32::try_from(base_idx).unwrap_or(u32::MAX);
+    head.records[7] = PulsarHashRecord::try_new_chain_bloom(rem_bloom, base_u32)?;
     Ok(())
 }
 

@@ -11,6 +11,7 @@ pub use crate::aligner_exec::{
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
+use crate::aligner_mate::build_n_runs;
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 pub use crate::index::{
     MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, PulsarHashIndexView,
@@ -134,6 +135,8 @@ pub struct IndexedChrom {
     pub annotated_acceptors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted, deduplicated 0-based heterozygous SNP positions.
     pub het_snps: Vec<u32>,
+    /// Sorted half-open `[start, end)` runs of non-ACGT/N bases in `ref_seq`.
+    pub n_runs: Vec<(u32, u32)>,
 }
 
 impl IndexedChrom {
@@ -196,7 +199,7 @@ impl VariantSplicedIndex {
         if hash_index.primary.len() < 64 || !hash_index.primary.len().is_power_of_two() {
             return Err(IndexLimitError::OverflowChainExhausted { index: 0, max: 64 });
         }
-        validate_hash_index_chains(&hash_index)?;
+        validate_hash_index_view_chains(&hash_index.as_view())?;
         let mut chroms = try_build_indexed_chroms(contigs, snps)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
@@ -277,10 +280,6 @@ pub fn validate_hash_index_view_chains(
     Ok(())
 }
 
-fn validate_hash_index_chains(index: &PulsarHashIndex) -> Result<(), IndexLimitError> {
-    validate_hash_index_view_chains(&index.as_view())
-}
-
 #[inline]
 pub(crate) const fn pack_virtual_coord(win_id: u32, tpl_pos: u16) -> Option<u32> {
     if win_id >= MAX_VIRTUAL_WINDOWS || tpl_pos >= 512 {
@@ -325,10 +324,12 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, V
     let (mut alt, mut het) = (ref_seq.to_vec(), Vec::new());
     for &(pos, alt_b) in list {
         let p = pos as usize;
+        // shortcut: single-ALT bitplane retains first ALT at multiallelic 1/2 sites
         if p < ref_seq.len()
             && is_acgt(ref_seq[p])
             && is_acgt(alt_b)
-            && (ref_seq[p] | 0x20) != (alt_b | 0x20)
+            && !alt_b.eq_ignore_ascii_case(&ref_seq[p])
+            && alt[p].eq_ignore_ascii_case(&ref_seq[p])
         {
             alt[p] = alt_b;
             het.push(pos);
@@ -370,6 +371,7 @@ fn try_build_indexed_chroms(
             annotated_donors: Vec::new(),
             annotated_acceptors: Vec::new(),
             het_snps,
+            n_runs: build_n_runs(&c.seq),
         });
         flat_offset += u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
     }
@@ -692,8 +694,5 @@ fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> boo
 
 #[inline]
 pub(crate) const fn is_acgt(b: u8) -> bool {
-    matches!(
-        b,
-        b'A' | b'C' | b'G' | b'T' | b'U' | b'a' | b'c' | b'g' | b't' | b'u'
-    )
+    matches!(b | 0x20, b'a' | b'c' | b'g' | b't' | b'u')
 }

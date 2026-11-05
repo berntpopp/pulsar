@@ -13,7 +13,8 @@ use crate::aligner_denovo::{
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_verify::{
     BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
-    observe_mate_cand, verify_genomic_candidate, verify_virtual_candidate,
+    is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, verify_genomic_candidate,
+    verify_virtual_candidate,
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
@@ -284,6 +285,13 @@ fn align_fragment_pair(
         (Some(a), Some(b)) if !is_concordant_pair(&a, &b, cfg) => {
             resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
         }
+        (Some(a), Some(b)) => {
+            if let Some(r1_res) = try_reanchor_mate(index, &b, r1, &a, cfg) {
+                m1 = Some(r1_res);
+            } else if let Some(r2_res) = try_reanchor_mate(index, &a, r2, &b, cfg) {
+                m2 = Some(r2_res);
+            }
+        }
         _ => {}
     }
     tag_ref_h2(index, &mut m1);
@@ -295,6 +303,19 @@ fn align_fragment_pair(
         (a.nh, b.nh) = (nh, nh);
     }
     (m1, m2)
+}
+
+fn try_reanchor_mate(
+    index: &VariantSplicedIndex,
+    anchor: &MateAlignment,
+    mate_read: &PackedRead2Bit,
+    cur: &MateAlignment,
+    cfg: &AlignConfig,
+) -> Option<MateAlignment> {
+    (cur.nh > 1 && anchor.nh == 1)
+        .then(|| rescue_mate_near_anchor(index, anchor, mate_read, cfg))
+        .flatten()
+        .filter(|m| m.edit_distance <= cur.edit_distance && is_concordant_pair(anchor, m, cfg))
 }
 
 fn resolve_discordant_mates(
@@ -460,7 +481,7 @@ fn try_align_oriented(
             .best
             .is_some_and(|b| b.junc_cnt > 0 && b.edit_distance <= 2 && b.soft_clipped == 0);
     for &(gc, votes) in &g_cands[..n_g] {
-        if strong_multi_seed && votes <= 1 && votes < top_votes {
+        if votes < min_votes || (strong_multi_seed && votes <= 1 && votes < top_votes) {
             break;
         }
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
@@ -477,26 +498,6 @@ fn try_align_oriented(
         observe_mate_cand(&mut tr, c, anchor, cfg);
     }
     tr.best
-}
-
-#[inline]
-fn is_redundant_exon_diag(best: Option<&MateAlignment>, gc: &GenomicCand) -> bool {
-    let Some(b) = best else { return false };
-    if b.junc_cnt == 0 || b.soft_clipped > 0 || b.edit_distance > 0 || gc.chrom_id != b.chrom_id {
-        return false;
-    }
-    let diag_5p = i64::from(b.start_pos()) - i64::from(b.r_start);
-    let diag_3p = i64::from(b.end_pos()) - i64::from(b.r_end);
-    (gc.diag1 - diag_5p).abs() <= 2 || (gc.diag1 - diag_3p).abs() <= 2
-}
-
-#[inline]
-const fn is_strong_genomic_cand(cand: &MateAlignment, votes: u16, read_len: u8) -> bool {
-    votes >= 3
-        && cand.core_edits <= 1
-        && cand.soft_clipped < 8
-        && (cand.edit_distance <= 3
-            || (cand.r_end - cand.r_start) as usize * 3 >= read_len as usize * 2)
 }
 
 #[inline]

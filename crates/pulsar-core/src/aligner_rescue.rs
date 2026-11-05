@@ -3,7 +3,7 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_denovo::{
     DE_NOVO_INTRON_PENALTY, build_kmer_pattern, classify_acceptor_dinuc, classify_donor_dinuc,
-    is_informative_kmer, is_strict_canonical_gt_ag, scan_bitplane_pattern,
+    is_informative_kmer, is_strict_canonical_gt_ag, mask_to_strand, scan_bitplane_pattern,
 };
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_verify::{MateAlignment, count_range_ones};
@@ -338,16 +338,17 @@ fn try_denovo_right_overhang(
         let Ok(du) = usize::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
             continue;
         };
-        let Some(strand) = classify_donor_dinuc(ctx.chr, du) else {
+        let d_mask = classify_donor_dinuc(ctx.chr, du);
+        if d_mask == 0 {
             continue;
-        };
+        }
         let pat = build_kmer_pattern(ctx.read, b, k);
         let scan_bp = if m - b < 12 { 2_500 } else { DENOVO_SCAN_BP };
         let s_hi = (du + scan_bp).min(ctx.chr.ref_seq.len());
         let mut hits = [0usize; 16];
         let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42, s_hi), &pat, &mut hits);
         for &au in &hits[..n_hits] {
-            if classify_acceptor_dinuc(ctx.chr, au) == Some(strand) {
+            if let Some(strand) = mask_to_strand(d_mask & classify_acceptor_dinuc(ctx.chr, au)) {
                 eval_denovo_right_hit(ctx, (b, du, au), strand, best);
             }
         }
@@ -538,9 +539,10 @@ fn try_denovo_left_overhang(
         let Ok(au) = usize::try_from(a_i) else {
             continue;
         };
-        let Some(strand) = classify_acceptor_dinuc(ctx.chr, au) else {
+        let a_mask = classify_acceptor_dinuc(ctx.chr, au);
+        if a_mask == 0 {
             continue;
-        };
+        }
         let pat = build_kmer_pattern(ctx.read, b - k, k);
         let scan_bp = if k == 8 { 2_500 } else { DENOVO_SCAN_BP };
         let s_lo = au.saturating_sub(scan_bp);
@@ -549,7 +551,7 @@ fn try_denovo_left_overhang(
         let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
         for &h in &hits[..n_hits] {
             let du = h + k;
-            if classify_donor_dinuc(ctx.chr, du) == Some(strand) {
+            if let Some(strand) = mask_to_strand(classify_donor_dinuc(ctx.chr, du) & a_mask) {
                 eval_denovo_left_hit(ctx, (b, du, au), strand, best);
             }
         }
