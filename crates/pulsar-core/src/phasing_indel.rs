@@ -592,4 +592,29 @@ mod tests {
             "must not emit misplaced indel at r_cur + 8 (pos 24): {hits:?}"
         );
     }
+
+    #[test]
+    fn probe_9mer_and_singleton_phase_set_summary_work() {
+        use crate::phasing::{probe_9mer_allele, upsert_singleton_phase_set};
+        let (r, mut s) = (b"ACGTACGTACGTACGT", *b"ACGTACGTACGTACGT");
+        (s[8], s[10]) = (b'G', b'T');
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 1)), Some((true, 0)));
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 0)), None);
+        s[8] = b'A';
+        assert_eq!(
+            probe_9mer_allele(r, &s, (8, 8), (b'G', 1)),
+            Some((false, -4))
+        );
+        let mut p = Vec::new();
+        upsert_singleton_phase_set(&mut p, (0, 7, 5), 101, 81);
+        assert_eq!(
+            (p.len(), p[0].end_pos_1b, p[0].genomic_span_bp),
+            (1, 101, 21)
+        );
+        upsert_singleton_phase_set(&mut p, (0, 7, 5), 101, 151);
+        assert_eq!(
+            (p.len(), p[0].end_pos_1b, p[0].genomic_span_bp),
+            (1, 151, 71)
+        );
+    }
 }
