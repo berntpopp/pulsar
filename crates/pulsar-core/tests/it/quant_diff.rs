@@ -621,6 +621,18 @@ fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
     let tx = mk_tx("G_INT", "GI", SpliceStrand::Forward, vec![(1_200, 1_300)]);
     let qidx = GeneQuantIndex::build(1, &[tx]);
     assert_eq!(qidx.lookup_fragment_gene(&mk_loc(1_000, 1_500, 0)), Some(0));
+    let host = mk_tx(
+        "GH",
+        "GH",
+        SpliceStrand::Forward,
+        vec![(10_000, 10_100), (14_900, 15_000)],
+    );
+    let nest = mk_tx("GN", "GN", SpliceStrand::Forward, vec![(10_050, 14_500)]);
+    let qidx2 = GeneQuantIndex::build(1, &[host, nest]);
+    assert_eq!(
+        qidx2.lookup_fragment_gene(&mk_loc(10_000, 15_000, 0)),
+        Some(0)
+    );
     let ctrl = vec![vec![mk_quant_rec("G_COV", 100.0, (10, 10), 1.0)]; 4];
     let mut cases = vec![vec![mk_quant_rec("G_COV", 20.0, (0, 0), 1.0)]; 4];
     cases[0][0] = mk_quant_rec("G_COV", 20.0, (18, 2), 0.02);

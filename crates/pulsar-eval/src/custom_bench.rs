@@ -12,7 +12,7 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
-use pulsar_io::bam_min::write_paired_bam_file_with_rg_and_cl;
+use pulsar_io::bam_min::{StreamingBamWriter, write_paired_bam_file_with_rg_and_cl};
 use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::FastaContig;
@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Maximum paired-end fragments buffered in RAM per coordinate-sorted BAM/CRAM batch (`#228`, `#296`).
-pub const MAX_IN_MEMORY_BAM_PAIRS: usize = 2_000_000;
+pub const MAX_IN_MEMORY_BAM_PAIRS: usize = 25_000_000;
 
 /// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,38 +259,30 @@ fn flush_bam_batch(
     fa_contigs: &[FastaContig],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    append: bool,
+    bam_stream: &mut Option<StreamingBamWriter<std::io::BufWriter<std::fs::File>>>,
 ) -> Result<(), EvalError> {
     let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     if let Some(bam_p) = &spec.out_bam {
-        if append {
-            let tmp_p = bam_p.with_extension("bam.part");
-            write_paired_bam_file_with_rg_and_cl(&tmp_p, fa_contigs, &[], &[], (rg, pg))?;
-            let hdr_len = usize::try_from(
-                std::fs::metadata(&tmp_p)
-                    .map_err(|s| io_file_err(&tmp_p, s))?
-                    .len()
-                    .saturating_sub(28),
-            )
-            .unwrap_or(0);
-            write_paired_bam_file_with_rg_and_cl(&tmp_p, fa_contigs, pairs, mates, (rg, pg))?;
-            let part = std::fs::read(&tmp_p).map_err(|s| io_file_err(&tmp_p, s))?;
-            let _ = std::fs::remove_file(&tmp_p);
-            let mut f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(bam_p)
+        if let Some(w) = bam_stream {
+            w.write_chunk(pairs, mates)
                 .map_err(|s| io_file_err(bam_p, s))?;
-            let prev_len = f.metadata().map_err(|s| io_file_err(bam_p, s))?.len();
-            f.set_len(prev_len.saturating_sub(28))
-                .and_then(|()| std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)))
-                .and_then(|_| f.write_all(&part[hdr_len..]))
+        } else if pairs.len() >= MAX_IN_MEMORY_BAM_PAIRS {
+            let mut w = StreamingBamWriter::create(bam_p, fa_contigs, Some((rg, pg)))?;
+            w.write_chunk(pairs, mates)
                 .map_err(|s| io_file_err(bam_p, s))?;
+            *bam_stream = Some(w);
         } else {
             write_paired_bam_file_with_rg_and_cl(bam_p, fa_contigs, pairs, mates, (rg, pg))?;
         }
     }
     if let Some(cram_p) = &spec.out_cram {
+        if bam_stream.is_some() {
+            return Err(EvalError::Io(IoError::Parse {
+                path: cram_p.clone(),
+                detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam"
+                    .to_owned(),
+            }));
+        }
         write_paired_cram_file_with_rg_and_cl(cram_p, fa_contigs, pairs, mates, Some((rg, pg)))?;
     }
     Ok(())
@@ -310,7 +302,7 @@ fn stream_align_and_write_outputs(
         .transpose()?;
     let chr_names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
-    let (mut bam_pairs, mut bam_mates, mut bam_flushed) = (Vec::new(), Vec::new(), false);
+    let (mut bam_pairs, mut bam_mates, mut bam_stream) = (Vec::new(), Vec::new(), None);
     let mut stream = PairedStreamState::new(&spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
@@ -338,8 +330,7 @@ fn stream_align_and_write_outputs(
                 bam_pairs.extend_from_slice(chunk);
                 bam_mates.extend_from_slice(&mates);
                 if bam_pairs.len() >= MAX_IN_MEMORY_BAM_PAIRS {
-                    flush_bam_batch(spec, fa_contigs, &bam_pairs, &bam_mates, bam_flushed)?;
-                    bam_flushed = true;
+                    flush_bam_batch(spec, fa_contigs, &bam_pairs, &bam_mates, &mut bam_stream)?;
                     bam_pairs.clear();
                     bam_mates.clear();
                 }
@@ -350,8 +341,11 @@ fn stream_align_and_write_outputs(
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
-    if keep_bam && (!bam_pairs.is_empty() || !bam_flushed) {
-        flush_bam_batch(spec, fa_contigs, &bam_pairs, &bam_mates, bam_flushed)?;
+    if keep_bam && (!bam_pairs.is_empty() || bam_stream.is_none()) {
+        flush_bam_batch(spec, fa_contigs, &bam_pairs, &bam_mates, &mut bam_stream)?;
+    }
+    if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam_stream) {
+        w.finish().map_err(|s| io_file_err(bam_p, s))?;
     }
     Ok(stream.finish(index, &spec.align_cfg))
 }

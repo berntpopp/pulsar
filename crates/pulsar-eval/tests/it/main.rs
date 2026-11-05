@@ -610,7 +610,7 @@ fn regression_tests_for_292_296_299_and_300() {
         jaccard: 0.4,
     };
     assert_eq!(intron_jaccard_denom(&r_dup), 50);
-    assert_eq!(MAX_IN_MEMORY_BAM_PAIRS, 2_000_000);
+    assert_eq!(MAX_IN_MEMORY_BAM_PAIRS, 25_000_000);
 
     let tmp = std::env::temp_dir().join(format!("pulsar_ws5_v13_{}", std::process::id()));
     let _ = std::fs::create_dir_all(tmp.join("samples"));

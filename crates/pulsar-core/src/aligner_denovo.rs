@@ -667,13 +667,17 @@ pub(crate) fn is_strict_canonical_gt_ag(
     clippy::verbose_bit_mask,
     reason = "explicit 0x7F ALT count mask paired with 0x80 RefH2 tag"
 )]
-pub(crate) fn tag_ref_h2(index: &VariantSplicedIndex, best: &mut Option<MateAlignment>) {
+pub(crate) fn tag_ref_h2(
+    index: &VariantSplicedIndex,
+    read: &PackedRead2Bit,
+    best: &mut Option<MateAlignment>,
+) {
     let Some(m) = best else { return };
     let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
         return;
     };
     if (m.alt_matches & 0x7F) > 0 && !chr.alt_seq.is_empty() {
-        let sub = count_overlapped_hom_alt_sites(chr, m.spans_slice()).min(m.alt_matches & 0x7F);
+        let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches & 0x7F);
         m.alt_matches -= sub;
         m.core_edits = m.core_edits.saturating_add(sub);
     }

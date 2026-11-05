@@ -497,7 +497,7 @@ type LocusKey = (u8, bool, u32, u32);
 #[derive(Default)]
 pub(crate) struct BestMateTracker {
     pub(crate) best: Option<MateAlignment>,
-    tied: [LocusKey; 4],
+    tied: [(LocusKey, u8); 4],
     tied_len: usize,
 }
 
@@ -517,6 +517,7 @@ const fn is_near_best_mate(cand: &MateAlignment, best: &MateAlignment) -> bool {
         && cand.soft_clipped <= best.soft_clipped.saturating_add(4)
 }
 
+#[expect(clippy::cast_possible_truncation, reason = "tied_len <= 4 fits in u8")]
 pub(crate) fn observe_mate_cand(
     tr: &mut BestMateTracker,
     mut cand: MateAlignment,
@@ -534,30 +535,29 @@ pub(crate) fn observe_mate_cand(
         locus_key(cur),
     );
     if cmp.is_lt() {
-        if is_near_best_mate(cur, &cand) {
-            if same_locus(c_loc, b_loc) {
-                cand.nh = cur.nh;
-            } else if let Some(i) = tr.tied[..tr.tied_len]
-                .iter()
-                .position(|&t| same_locus(c_loc, t))
-            {
-                cand.nh = cur.nh;
-                tr.tied[i] = b_loc;
-            } else {
-                cand.nh = cur.nh.saturating_add(1);
-                if tr.tied_len < tr.tied.len() {
-                    (tr.tied[tr.tied_len], tr.tied_len) = (b_loc, tr.tied_len + 1);
-                }
+        let max_ed = cand.edit_distance.saturating_add(1);
+        let mut kept = 0usize;
+        for i in 0..tr.tied_len {
+            let (t_loc, t_ed) = tr.tied[i];
+            if t_ed <= max_ed && !same_locus(c_loc, t_loc) {
+                tr.tied[kept] = (t_loc, t_ed);
+                kept += 1;
             }
-        } else {
-            tr.tied_len = 0;
         }
+        if is_near_best_mate(cur, &cand) && !same_locus(c_loc, b_loc) && kept < tr.tied.len() {
+            tr.tied[kept] = (b_loc, cur.edit_distance);
+            kept += 1;
+        }
+        tr.tied_len = kept;
+        cand.nh = 1 + (kept as u8);
         *cur = cand;
         return;
     }
     if (cmp.is_gt() && !is_near_best_mate(&cand, cur))
         || same_locus(c_loc, b_loc)
-        || tr.tied[..tr.tied_len].iter().any(|&t| same_locus(c_loc, t))
+        || tr.tied[..tr.tied_len]
+            .iter()
+            .any(|&(t, _)| same_locus(c_loc, t))
     {
         return;
     }
@@ -569,7 +569,12 @@ pub(crate) fn observe_mate_cand(
                 && !a.is_proper_pair_with_max(cur, max_intron)
         });
     if tr.tied_len < tr.tied.len() {
-        (tr.tied[tr.tied_len], tr.tied_len) = (if swap { b_loc } else { c_loc }, tr.tied_len + 1);
+        let entry = if swap {
+            (b_loc, cur.edit_distance)
+        } else {
+            (c_loc, cand.edit_distance)
+        };
+        (tr.tied[tr.tied_len], tr.tied_len) = (entry, tr.tied_len + 1);
     }
     if swap {
         cand.nh = cur.nh;

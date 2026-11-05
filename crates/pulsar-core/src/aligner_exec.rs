@@ -185,7 +185,7 @@ impl PairedStreamState {
                 })
                 .collect();
         for (shard, counts, sub_loci) in sub_outs {
-            self.0.push(shard);
+            self.0[0].merge_from(&shard);
             self.1.merge_from(counts);
             self.2.extend(sub_loci);
         }
@@ -337,8 +337,8 @@ fn align_fragment_pair(
         }
         _ => {}
     }
-    tag_ref_h2(index, &mut m1);
-    tag_ref_h2(index, &mut m2);
+    tag_ref_h2(index, r1, &mut m1);
+    tag_ref_h2(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {
