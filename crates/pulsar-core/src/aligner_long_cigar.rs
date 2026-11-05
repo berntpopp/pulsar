@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
-use crate::aligner_long_chain::{canonical_motif_score, collect_motif_sites};
+use crate::aligner_long_chain::{best_shifted_matches, canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
@@ -52,12 +52,8 @@ pub fn cigar_to_string(cigar: &[u32]) -> String {
     }
     let mut out = String::with_capacity(cigar.len() * 4);
     for &w in cigar {
-        let _ = write!(
-            out,
-            "{}{}",
-            w >> 4,
-            b"MIDNSH?=X?"[(w as usize & 0xF).min(9)] as char
-        );
+        let op = b"MIDNSH?=X?"[(w as usize & 0xF).min(9)] as char;
+        let _ = write!(out, "{}{op}", w >> 4);
     }
     out
 }
@@ -134,15 +130,13 @@ fn score_denovo_acceptor_cand(
     let sc_r = i32::try_from(m_r * 4).unwrap_or(0) - i32::try_from(kr * 2).unwrap_or(0) + a_bon;
     let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, au);
     let pwm_bon = i32::from(quantize_splice_pwm_i8(&chr.ref_seq, d, a, st)).max(0);
-    Some((
-        sc_l + sc_r + pair_bon + pwm_bon - i32::try_from(r_l.abs_diff(r_r) * 2).unwrap_or(0),
-        st,
-    ))
+    let pen = i32::try_from(r_l.abs_diff(r_r) * 2).unwrap_or(0);
+    Some((sc_l + sc_r + pair_bon + pwm_bon - pen, st))
 }
 
 pub(crate) fn rescue_terminal_splices(chr: &IndexedChrom, seq: &[u8], aln: &mut LongReadAlignment) {
     if !aln.spans.is_empty() && seq.len() >= 24 {
-        let (r_0, r_end) = poly_tail_bounds(seq, aln.is_rc);
+        let (r_0, r_end) = poly_tail_bounds(seq);
         for _ in 0..2 {
             rescue_5p_terminal(chr, seq, r_0, aln);
             rescue_3p_terminal(chr, seq, r_end, aln);
@@ -163,7 +157,7 @@ pub(crate) fn resize_span(sp: &mut AlignedSpan, new_start: u32, new_end: u32) {
     sp.matched_bases = u16::try_from(new_end.saturating_sub(new_start + ed)).unwrap_or(u16::MAX);
 }
 
-fn poly_tail_bounds(seq: &[u8], is_rc: bool) -> (usize, usize) {
+fn poly_tail_bounds(seq: &[u8]) -> (usize, usize) {
     let n = seq.len();
     let lt = seq.iter().take_while(|&&b| (b | 0x20) == b't').count();
     let ta = seq
@@ -171,8 +165,8 @@ fn poly_tail_bounds(seq: &[u8], is_rc: bool) -> (usize, usize) {
         .rev()
         .take_while(|&&b| (b | 0x20) == b'a')
         .count();
-    let r0 = usize::from(is_rc && lt >= 6 && lt + 16 <= n) * lt;
-    let re = n - usize::from(!is_rc && ta >= 6 && ta + 16 <= n) * ta;
+    let r0 = usize::from(lt >= 6 && lt > ta && lt + 16 <= n) * lt;
+    let re = n - usize::from(ta >= 6 && ta >= lt && ta + 16 <= n) * ta;
     if r0 < re { (r0, re) } else { (0, n) }
 }
 
@@ -190,14 +184,16 @@ fn rescue_5p_terminal(chr: &IndexedChrom, seq: &[u8], r_0: usize, aln: &mut Long
         {
             continue;
         }
-        let r_exp =
-            usize::try_from(i64::from(aln.q_start) + i64::from(a) - i64::from(g0)).unwrap_or(0);
-        let hi_r = (r_exp + 20).min(seq.len().saturating_sub(12));
-        for r_j in r_exp.saturating_sub(20).max(r_0 + 4)..=hi_r {
+        let r_exp = i64::from(aln.q_start) + i64::from(a) - i64::from(g0);
+        let lo_r = usize::try_from(r_exp - 20).unwrap_or(0).max(r_0 + 4);
+        let hi_r = usize::try_from(r_exp + 20).map_or(0, |h| h.min(seq.len().saturating_sub(12)));
+        for r_j in lo_r..=hi_r {
             let (over, chk) = (r_j - r_0, (r_j - r_0).min(20));
+            let seg = &seq[r_j - chk..r_j];
             if (d as usize) >= over
                 && count_exact(&seq[r_j..r_j + 12], &chr.ref_seq[au..au + 12]) >= 9
-                && shifted_match(&seq[r_j - chk..r_j], &chr.ref_seq, (d as usize) - chk)
+                && best_shifted_matches(seg, &chr.ref_seq, (d as usize) - chk, 3) * 3
+                    > seg.len() * 2
             {
                 let ov16 = u16::try_from(over).unwrap_or(12);
                 let g_new = d - u32::from(ov16);
@@ -227,14 +223,15 @@ fn rescue_3p_terminal(chr: &IndexedChrom, seq: &[u8], r_end: usize, aln: &mut Lo
         if aln.junctions.last().is_some_and(|j| j.donor_pos == d) || du < 12 {
             continue;
         }
-        let r_exp =
-            usize::try_from(i64::from(aln.q_end) + i64::from(d) - i64::from(g_last)).unwrap_or(0);
-        let hi_r = (r_exp + 20).min(r_end.saturating_sub(4));
-        for r_j in r_exp.saturating_sub(20).max(12)..=hi_r {
+        let r_exp = i64::from(aln.q_end) + i64::from(d) - i64::from(g_last);
+        let lo_r = usize::try_from(r_exp - 20).unwrap_or(0).max(12);
+        let hi_r = usize::try_from(r_exp + 20).map_or(0, |h| h.min(r_end.saturating_sub(4)));
+        for r_j in lo_r..=hi_r {
             let (over, chk) = (r_end - r_j, (r_end - r_j).min(20));
+            let seg = &seq[r_j..r_j + chk];
             if (a as usize) + over <= chr.ref_seq.len()
                 && count_exact(&seq[r_j - 12..r_j], &chr.ref_seq[du - 12..du]) >= 9
-                && shifted_match(&seq[r_j..r_j + chk], &chr.ref_seq, a as usize)
+                && best_shifted_matches(seg, &chr.ref_seq, a as usize, 3) * 3 > seg.len() * 2
             {
                 let ov16 = u16::try_from(over).unwrap_or(12);
                 let g_new = a + u32::from(ov16);
@@ -253,13 +250,6 @@ fn rescue_3p_terminal(chr: &IndexedChrom, seq: &[u8], r_end: usize, aln: &mut Lo
     }
 }
 
-fn shifted_match(seg: &[u8], ref_seq: &[u8], base_g: usize) -> bool {
-    (-3isize..=3)
-        .filter_map(|sh| base_g.checked_add_signed(sh))
-        .filter(|&gs| gs + seg.len() <= ref_seq.len())
-        .any(|gs| count_exact(seg, &ref_seq[gs..gs + seg.len()]) * 3 > seg.len() * 2)
-}
-
 /// Populate `q_start`, `q_end`, `cigar`, `nm`, and `dp_score` on `aln` against `ref_seq` and `oriented_seq`.
 pub fn populate_long_alignment_cigar(
     ref_seq: &[u8],
@@ -271,7 +261,7 @@ pub fn populate_long_alignment_cigar(
         aln.cigar.clear();
         return;
     }
-    let (mut q_start, mut q_end) = poly_tail_bounds(oriented_seq, aln.is_rc);
+    let (mut q_start, mut q_end) = poly_tail_bounds(oriented_seq);
     let t_init = build_spliced_ref_seq(ref_seq, &aln.spans);
     refine_5p_terminal_bound(ref_seq, &oriented_seq[..q_end], &t_init, &mut q_start, aln);
     refine_3p_terminal_bound(ref_seq, oriented_seq, &t_init, (q_start, &mut q_end), aln);
@@ -305,7 +295,10 @@ fn refine_5p_terminal_bound(
     q_start: &mut usize,
     aln: &mut LongReadAlignment,
 ) {
-    let q_h = (aln.q_start as usize).clamp(*q_start, seq.len());
+    let (poly_t, q_h) = (
+        *q_start > 0,
+        (aln.q_start as usize).clamp(*q_start, seq.len()),
+    );
     let Some((qa0, ta0)) = find_edge_anchor(seq, (*q_start, seq.len()), t_concat, q_h, false)
     else {
         *q_start = q_h;
@@ -318,13 +311,15 @@ fn refine_5p_terminal_bound(
     let mut t_left = ref_seq[g_pad_start..sp0_start].to_vec();
     t_left.extend_from_slice(&t_concat[..ta0]);
     let (r_left, c_left) = free_end_extension_len(&seq[q_lo..qa0], &t_left, true);
-    let mut new_qs = qa0.saturating_sub(r_left);
-    let mut g0 = g_pad_start + t_left.len().saturating_sub(c_left);
-    while aln.is_rc
+    let (mut new_qs, mut g0) = (
+        qa0.saturating_sub(r_left),
+        g_pad_start + t_left.len().saturating_sub(c_left),
+    );
+    while poly_t
         && new_qs > 24
         && g0 > 0
-        && ref_seq[g0 - 1].eq_ignore_ascii_case(&b'T')
-        && seq[new_qs - 1].eq_ignore_ascii_case(&b'T')
+        && (ref_seq[g0 - 1] | 0x20) == b't'
+        && (seq[new_qs - 1] | 0x20) == b't'
     {
         (new_qs, g0) = (new_qs - 1, g0 - 1);
     }
@@ -343,11 +338,8 @@ fn refine_3p_terminal_bound(
     (q_start, q_end): (usize, &mut usize),
     aln: &mut LongReadAlignment,
 ) {
-    let q_h = if aln.q_end > 0 {
-        (aln.q_end as usize).clamp(q_start, *q_end)
-    } else {
-        *q_end
-    };
+    let poly_a = *q_end < seq.len();
+    let q_h = [*q_end, (aln.q_end as usize).clamp(q_start, *q_end)][usize::from(aln.q_end > 0)];
     let Some((qa, ta)) = find_edge_anchor(seq, (q_start, *q_end), t_concat, q_h, true) else {
         *q_end = q_h;
         return;
@@ -362,11 +354,11 @@ fn refine_3p_terminal_bound(
     t_right.extend_from_slice(&ref_seq[sp_end..sp_end + pad_r]);
     let (r_right, c_right) = free_end_extension_len(&seq[qa..q_hi], &t_right, false);
     let (mut new_qe, mut g_end) = (qa + r_right, (sp_end + c_right).saturating_sub(rem_t));
-    while !aln.is_rc
+    while poly_a
         && seq.len().saturating_sub(new_qe) > 24
         && g_end < ref_seq.len()
-        && ref_seq[g_end].eq_ignore_ascii_case(&b'A')
-        && seq[new_qe].eq_ignore_ascii_case(&b'A')
+        && (ref_seq[g_end] | 0x20) == b'a'
+        && (seq[new_qe] | 0x20) == b'a'
     {
         (new_qe, g_end) = (new_qe + 1, g_end + 1);
     }
@@ -516,21 +508,15 @@ fn trace_spliced_nw_ops(
 ) -> Vec<u8> {
     let mut ops = Vec::with_capacity(r + c);
     while r > 0 || c > 0 {
-        let dir = if r == 0 {
+        let dir = if r == 0 || (c > c_los[r] && c - c_los[r] >= b_stride) {
             2
         } else if c == 0 || c < c_los[r] {
             1
-        } else if c - c_los[r] >= b_stride {
-            2
         } else {
             tb[r * b_stride + (c - c_los[r])]
         };
         ops.push(dir);
-        match dir {
-            1 => r -= 1,
-            2 => c -= 1,
-            _ => (r, c) = (r - 1, c - 1),
-        }
+        (r, c) = (r - usize::from(dir != 2), c - usize::from(dir != 1));
     }
     ops.reverse();
     ops
@@ -559,23 +545,18 @@ fn project_spliced_ops_to_cigar(
             push_cigar_op(&mut cigar, n_len, CIGAR_OP_N);
             (k, t_in_exon, exon_edits) = (k + 1, 0, 0);
         }
-        let (cigar_op, dq, dt, is_ed) = match op {
-            0 => {
-                let g = (aln.spans[k].start + t_in_exon) as usize;
-                let mm = q_idx < q_core.len()
-                    && g < ref_seq.len()
-                    && !q_core[q_idx].eq_ignore_ascii_case(&ref_seq[g]);
-                (CIGAR_OP_M, 1usize, 1u32, mm)
-            }
-            1 => (CIGAR_OP_I, 1, 0, true),
-            _ => (CIGAR_OP_D, 0, 1, true),
-        };
+        let g = (aln.spans[k].start + t_in_exon) as usize;
+        let mm = q_idx < q_core.len()
+            && g < ref_seq.len()
+            && !q_core[q_idx].eq_ignore_ascii_case(&ref_seq[g]);
+        let (cigar_op, dq, dt, is_ed) = [
+            (CIGAR_OP_M, 1usize, 1u32, mm),
+            (CIGAR_OP_I, 1, 0, true),
+            (CIGAR_OP_D, 0, 1, true),
+        ][(op as usize).min(2)];
         push_cigar_op(&mut cigar, 1, cigar_op);
-        (q_idx, t_in_exon) = (q_idx + dq, t_in_exon + dt);
-        nm += u32::from(is_ed);
-        if op != 1 && is_ed {
-            exon_edits = exon_edits.saturating_add(1);
-        }
+        (q_idx, t_in_exon, nm) = (q_idx + dq, t_in_exon + dt, nm + u32::from(is_ed));
+        exon_edits += u32::from(op != 1 && is_ed);
     }
     let last_len = aln.spans[k].end - aln.spans[k].start;
     aln.spans[k].matched_bases = u16::try_from(last_len - exon_edits).unwrap_or(u16::MAX);
@@ -625,11 +606,10 @@ fn format_long_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
     if qual.len() != read_len || qual.is_empty() {
         return "*".to_owned();
     }
-    let b: Vec<u8> = if is_rc {
-        qual.iter().rev().copied().collect()
-    } else {
-        qual.to_vec()
-    };
+    let mut b = qual.to_vec();
+    if is_rc {
+        b.reverse();
+    }
     String::from_utf8_lossy(&b).into_owned()
 }
 
@@ -648,10 +628,7 @@ pub(crate) fn orient_seq(raw: &[u8], is_rc: bool) -> Vec<u8> {
     if !is_rc {
         return raw
             .iter()
-            .map(|&b| match b {
-                b'u' | b'U' => b'T',
-                _ => b.to_ascii_uppercase(),
-            })
+            .map(|&b| [b.to_ascii_uppercase(), b'T'][usize::from((b | 0x20) == b'u')])
             .collect();
     }
     raw.iter()
@@ -691,4 +668,31 @@ pub(crate) fn count_exact(a: &[u8], b: &[u8]) -> usize {
         .zip(b)
         .filter(|(x, y)| x.eq_ignore_ascii_case(y))
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rescue_5p_terminal_skips_negative_expected_read_offset() {
+        let j = vec![(300, 112, SpliceStrand::Forward)];
+        let chr = IndexedChrom {
+            name: "c".into(),
+            flat_offset: 0,
+            ref_seq: vec![b'C'; 600],
+            alt_seq: vec![],
+            blocks: vec![],
+            het_snps: vec![],
+            annotated_donors: vec![(112, 300, SpliceStrand::Forward)],
+            annotated_acceptors: j,
+        };
+        let mut aln = LongReadAlignment {
+            q_start: 10,
+            q_end: 100,
+            spans: vec![AlignedSpan::new(350, 440, 90)],
+            ..LongReadAlignment::default()
+        };
+        rescue_terminal_splices(&chr, &[b'C'; 100], &mut aln);
+        assert_eq!(aln.spans.len(), 1);
+    }
 }
