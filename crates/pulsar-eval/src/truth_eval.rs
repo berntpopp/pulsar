@@ -28,32 +28,25 @@ pub struct JunctionSetComparison {
     pub relaxed_tol10bp_f1: f64,
 }
 
-fn match_one_junction<C: Ord>(
+fn collect_tol_candidates<C: Ord>(
     targets: &[(C, u32, u32)],
-    matched: &mut [bool],
-    (c, d, a): &(C, u32, u32),
+    matched: &[bool],
+    (qi, (c, d, a)): (usize, &(C, u32, u32)),
     tol_bp: u32,
-) -> bool {
+    cands: &mut Vec<(u32, usize, usize)>,
+) {
     let (lo_d, hi_d) = (d.saturating_sub(tol_bp), d.saturating_add(tol_bp));
     let start = targets.partition_point(|(tc, td, _)| (tc, *td) < (c, lo_d));
-    let mut best: Option<(usize, u32)> = None;
     for (off, (tc, td, ta)) in targets[start..].iter().enumerate() {
         if tc != c || *td > hi_d {
             break;
         }
-        let idx = start + off;
+        let ti = start + off;
         let da = ta.abs_diff(*a);
-        if !matched[idx] && da <= tol_bp {
-            let dist = td.abs_diff(*d) + da;
-            if best.is_none_or(|(_, b)| dist < b) {
-                best = Some((idx, dist));
-            }
+        if !matched[ti] && da <= tol_bp {
+            cands.push((td.abs_diff(*d) + da, qi, ti));
         }
     }
-    best.is_some_and(|(idx, _)| {
-        matched[idx] = true;
-        true
-    })
 }
 
 fn count_1to1_matches<C: Ord>(
@@ -76,9 +69,16 @@ fn count_1to1_matches<C: Ord>(
             (matched[ti], q_done[qi], hits) = (true, true, hits + 1);
         }
     }
+    let mut cands = Vec::new();
     for (qi, q) in queries.iter().enumerate() {
-        if !q_done[qi] && match_one_junction(targets, &mut matched, q, tol_bp) {
-            hits += 1;
+        if !q_done[qi] {
+            collect_tol_candidates(targets, &matched, (qi, q), tol_bp, &mut cands);
+        }
+    }
+    cands.sort_unstable();
+    for (_, qi, ti) in cands {
+        if !q_done[qi] && !matched[ti] {
+            (q_done[qi], matched[ti], hits) = (true, true, hits + 1);
         }
     }
     hits
@@ -461,13 +461,22 @@ fn record_class_and_mapq(
 
 fn lookup_truth_record<'a>(
     truth_map: &'a FxHashMap<(String, u8), &'a TruthReadRecord>,
-    qname: &str,
+    raw_qname: &str,
     flag: u16,
 ) -> Option<&'a TruthReadRecord> {
+    let (qname, mate_from_qname) = if let Some(q) = raw_qname.strip_suffix("/1") {
+        (q, Some(1u8))
+    } else if let Some(q) = raw_qname.strip_suffix("/2") {
+        (q, Some(2u8))
+    } else {
+        (raw_qname, None)
+    };
     let mate = if (flag & 0x80) != 0 {
         2u8
+    } else if (flag & 0x40) != 0 {
+        1u8
     } else {
-        u8::from((flag & 0x40) != 0)
+        mate_from_qname.unwrap_or(0)
     };
     let mut key = (qname.to_owned(), mate);
     if let Some(&t) = truth_map.get(&key) {
@@ -498,11 +507,7 @@ fn observe_sam_record(
         acc.n_sup += usize::from((flag & 2048) != 0);
         return;
     }
-    let qname = cols[0]
-        .strip_suffix("/1")
-        .or_else(|| cols[0].strip_suffix("/2"))
-        .unwrap_or(cols[0]);
-    let Some(t) = lookup_truth_record(truth_map, qname, flag) else {
+    let Some(t) = lookup_truth_record(truth_map, cols[0], flag) else {
         return;
     };
     if !acc.seen.insert((t.name.clone(), t.mate)) {

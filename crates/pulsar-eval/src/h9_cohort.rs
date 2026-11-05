@@ -58,15 +58,46 @@ fn is_valid_fastq_gz(path: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && m.len() > MIN_FASTQ_GZ_BYTES)
 }
 
-fn split_r1_stem(fname: &str) -> Option<(&str, &'static str)> {
-    fname
-        .strip_suffix("_1.fastq.gz")
+fn split_r1_stem(f: &str) -> Option<(&str, &'static str)> {
+    f.strip_suffix("_1.fastq.gz")
         .map(|s| (s, "_2.fastq.gz"))
-        .or_else(|| {
-            fname
-                .strip_suffix("_R1.fastq.gz")
-                .map(|s| (s, "_R2.fastq.gz"))
+        .or_else(|| f.strip_suffix("_R1.fastq.gz").map(|s| (s, "_R2.fastq.gz")))
+}
+
+fn parse_pe_fastq_entry(h9_dir: &Path, fname: &str) -> Option<(String, PathBuf, PathBuf)> {
+    let (stem, r2_suf) = split_r1_stem(fname)?;
+    let sid = if let Some(rest) = stem.strip_prefix("GEUV_") {
+        let indiv = rest.split('_').next().unwrap_or(rest);
+        (!indiv.is_empty()).then(|| format!("GEUV_{indiv}"))?
+    } else {
+        stem.strip_prefix("MAGE_").filter(|r| !r.is_empty())?;
+        stem.to_owned()
+    };
+    let (r1, r2) = (h9_dir.join(fname), h9_dir.join(format!("{stem}{r2_suf}")));
+    (is_valid_fastq_gz(&r1) && is_valid_fastq_gz(&r2)).then_some((sid, r1, r2))
+}
+
+fn collect_cached_sample_ids(h9_dir: &Path) -> Vec<String> {
+    let mut dirs = vec![h9_dir.join("samples")];
+    if use_shard_cache_env() {
+        let gp = h9_dir.parent().and_then(Path::parent);
+        if let Some(root) = gp.and_then(Path::parent) {
+            dirs.push(root.join("results/raw/h9_shards/samples"));
+        }
+        dirs.push(PathBuf::from("results/raw/h9_shards/samples"));
+    }
+    dirs.into_iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let f = e.file_name().into_string().ok()?;
+            let s = f
+                .strip_suffix("_pe.tsv")
+                .or_else(|| f.strip_suffix(".tsv"))?;
+            (!s.is_empty()).then(|| s.to_owned())
         })
+        .collect()
 }
 
 /// Dynamically discover `HG002` + all valid `Geuvadis` / `MAGE` paired-end `FASTQ.gz` samples in `h9_dir`.
@@ -80,30 +111,18 @@ pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBu
     if is_valid_fastq_gz(&hg_r1) && is_valid_fastq_gz(&hg_r2) {
         out.push(("HG002_GM24385".to_owned(), hg_r1, hg_r2));
     }
-    let Ok(entries) = std::fs::read_dir(h9_dir) else {
-        return out;
-    };
-    let mut cohort_pairs = Vec::new();
-    for entry in entries.flatten() {
-        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some((stem, r2_suf)) = split_r1_stem(&fname) else {
-            continue;
-        };
-        let sample_id = if let Some(rest) = stem.strip_prefix("GEUV_") {
-            let indiv = rest.split('_').next().unwrap_or(rest);
-            (!indiv.is_empty()).then(|| format!("GEUV_{indiv}"))
-        } else {
-            stem.strip_prefix("MAGE_")
-                .filter(|r| !r.is_empty())
-                .map(|_| stem.to_owned())
-        };
-        let (r1, r2) = (h9_dir.join(&fname), h9_dir.join(format!("{stem}{r2_suf}")));
-        if let Some(sid) = sample_id
-            && is_valid_fastq_gz(&r1)
-            && is_valid_fastq_gz(&r2)
-        {
+    let mut cohort_pairs: Vec<_> = std::fs::read_dir(h9_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| parse_pe_fastq_entry(h9_dir, e.file_name().to_str()?))
+        .collect();
+    for sid in collect_cached_sample_ids(h9_dir) {
+        let r1 = h9_dir.join(format!("{sid}_1.fastq.gz"));
+        let r2 = h9_dir.join(format!("{sid}_2.fastq.gz"));
+        if sid == "HG002_GM24385" && out.is_empty() {
+            out.push((sid, r1, r2));
+        } else if sid != "HG002_GM24385" {
             cohort_pairs.push((sid, r1, r2));
         }
     }
@@ -116,33 +135,24 @@ pub fn discover_pe_cohort_samples(h9_dir: &Path) -> Vec<(String, PathBuf, PathBu
 /// Dynamically discover all long-read `SG-NEx` / `1000G` / `LONG_*` cohort FASTQ files in `h9_dir`.
 #[must_use]
 pub fn discover_long_cohort_samples(h9_dir: &Path) -> Vec<(String, String, PathBuf)> {
-    let mut out = Vec::new();
-    for (cell, proto, fname) in SGNEX_CELL_LINES {
-        let p = h9_dir.join(fname);
-        if is_valid_fastq_gz(&p) {
-            out.push((cell.to_owned(), proto.to_owned(), p));
-        }
-    }
-    let Ok(entries) = std::fs::read_dir(h9_dir) else {
-        return out;
-    };
-    let mut extra: Vec<(String, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let Some(fname) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(stem) = fname
-            .strip_prefix("LONG_")
-            .and_then(|s| s.strip_suffix(".fastq.gz"))
-        else {
-            continue;
-        };
-        let (cell, proto) = stem.split_once("__").unwrap_or((stem, "ONT long-read"));
-        let p = h9_dir.join(&fname);
-        if !cell.is_empty() && is_valid_fastq_gz(&p) {
-            extra.push((cell.to_owned(), proto.replace('_', " "), p));
-        }
-    }
+    let mut out: Vec<_> = SGNEX_CELL_LINES
+        .into_iter()
+        .map(|(c, pr, f)| (c.to_owned(), pr.to_owned(), h9_dir.join(f)))
+        .filter(|(_, _, p)| is_valid_fastq_gz(p))
+        .collect();
+    let mut extra: Vec<_> = std::fs::read_dir(h9_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let fname = e.file_name().into_string().ok()?;
+            let stem = fname.strip_prefix("LONG_")?.strip_suffix(".fastq.gz")?;
+            let (cell, proto) = stem.split_once("__").unwrap_or((stem, "ONT long-read"));
+            let p = h9_dir.join(&fname);
+            (!cell.is_empty() && is_valid_fastq_gz(&p))
+                .then(|| (cell.to_owned(), proto.replace('_', " "), p))
+        })
+        .collect();
     extra.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     extra.dedup_by(|a, b| a.0 == b.0);
     out.extend(extra);
@@ -257,22 +267,18 @@ pub fn run_h9_large_cohort_validation(
     let idx_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
     drop((contigs, txs));
     let idx_mbps = (genome_bp as f64 / 1_000_000.0) / (idx_ms / 1_000.0).max(1e-9);
-    let (max_long, max_pe) = if scale == SmokeScale::Quick {
-        (Some(128usize), Some(512usize))
-    } else {
-        (None, None)
-    };
+    let (max_long, max_pe) = (scale == SmokeScale::Quick)
+        .then_some((128usize, 512usize))
+        .unzip();
     let is_pe_shard = parse_pe_shard_env().is_some();
+    let (dirs, meta) = (
+        (h9_dir.as_path(), fa_path.as_path()),
+        (&contig_meta[..], &cname_map),
+    );
     let hg002_truth = if is_pe_shard {
         GiabHg002TruthMetrics::default()
     } else {
-        run_h9a_hg002_giab(
-            repo_root,
-            (&h9_dir, &fa_path),
-            &index,
-            (&contig_meta, &cname_map),
-            max_long,
-        )?
+        run_h9a_hg002_giab(repo_root, dirs, &index, meta, max_long)?
     };
     let sgnex_samples = if is_pe_shard {
         Vec::new()
@@ -280,9 +286,10 @@ pub fn run_h9_large_cohort_validation(
         run_h9b_sgnex_cohort(&h9_dir, &index, max_long)?
     };
     let pe_res = run_h9c_pe_cohort(repo_root, &h9_dir, &index, max_pe)?;
+    let idx_stats = (genome_bp, n_tx, idx_ms, idx_mbps);
     Ok(assemble_h9_report(
         &index,
-        (genome_bp, n_tx, idx_ms, idx_mbps),
+        idx_stats,
         hg002_truth,
         sgnex_samples,
         pe_res,
@@ -370,22 +377,24 @@ fn run_h9a_hg002_giab(
     } else {
         h9_dir.join("HG002_GRCh38_v4.2.1.vcf.gz")
     };
-    let happy_res = run_happy_vcfeval(
-        &truth_vcf,
-        &query_vcf,
-        &callable_bed,
-        fa_path,
-        &raw_dir.join("HG002_happy"),
-    )?;
+    let happy_out = raw_dir.join("HG002_happy");
+    let happy_res = run_happy_vcfeval(&truth_vcf, &query_vcf, &callable_bed, fa_path, &happy_out)?;
     let whatshap_res =
         run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
-    let (m_frags, s_frags) = (summary.mapped_fragments, summary.spliced_fragments);
+    let oracles = (happy_res.as_ref(), whatshap_res.as_ref());
+    let dp_bases = (callable.dp4_bases, callable.dp10_bases);
+    let counts = (reps, seqs.len(), total_bases);
+    let align_stats = (
+        summary.mapped_fragments,
+        summary.spliced_fragments,
+        align_ms,
+    );
     Ok(evaluate_against_giab_truth(
         &ph,
-        (happy_res.as_ref(), whatshap_res.as_ref()),
-        (callable.dp4_bases, callable.dp10_bases),
-        (reps, seqs.len(), total_bases),
-        (m_frags, s_frags, align_ms),
+        oracles,
+        dp_bases,
+        counts,
+        align_stats,
     ))
 }
 
@@ -489,11 +498,8 @@ fn align_sgnex_batch(
         })
         .collect();
     let raw_sum: f64 = out.iter().map(|s| s.align_phase_ms).sum();
-    let scale = batch_time_scale(
-        out.len(),
-        raw_sum,
-        t_batch.elapsed().as_secs_f64() * 1_000.0,
-    );
+    let elapsed_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
+    let scale = batch_time_scale(out.len(), raw_sum, elapsed_ms);
     for s in &mut out {
         s.align_phase_ms *= scale;
         let sec = (s.align_phase_ms / 1_000.0).max(1e-9);
@@ -509,12 +515,8 @@ fn run_h9b_sgnex_cohort(
     max_long: Option<usize>,
 ) -> Result<Vec<SgNexWholeGenomeSample>, EvalError> {
     let manifest = discover_long_cohort_samples(h9_dir);
-    let batches = batch_slices(
-        &manifest,
-        LONG_PREFETCH_BATCH,
-        LONG_BYTE_BUDGET,
-        |(_, _, p)| p.metadata().map_or(0, |m| m.len()),
-    );
+    let weight = |(_, _, p): &(String, String, PathBuf)| p.metadata().map_or(0, |m| m.len());
+    let batches = batch_slices(&manifest, LONG_PREFETCH_BATCH, LONG_BYTE_BUDGET, weight);
     let pcfg = PhasingConfig::default();
     run_double_buffered(
         &batches,
@@ -565,11 +567,8 @@ fn align_pe_batch(
         })
         .collect();
     let raw_sum: f64 = batch_out.iter().map(|(s, _)| s.align_ms).sum();
-    let scale = batch_time_scale(
-        batch_out.len(),
-        raw_sum,
-        t_batch.elapsed().as_secs_f64() * 1_000.0,
-    );
+    let elapsed_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
+    let scale = batch_time_scale(batch_out.len(), raw_sum, elapsed_ms);
     for (s, _) in &mut batch_out {
         s.align_ms *= scale;
         s.fragments_per_sec = s.total_fragments as f64 / (s.align_ms / 1_000.0).max(1e-9);
@@ -588,12 +587,10 @@ fn run_h9c_pe_cohort(
     let cache_dir = repo_root.join("results/raw/h9_shards/samples");
     let use_cache = max_pe.is_none() && use_shard_cache_env();
     let (mut combined, uncached) = partition_cached_pe_manifest(&cache_dir, manifest, use_cache);
-    let batches = batch_slices(
-        &uncached,
-        effective_pe_batch_size(PE_PREFETCH_BATCH),
-        PE_BYTE_BUDGET,
-        |(_, r1, _)| r1.metadata().map_or(0, |m| m.len()),
-    );
+    let max_b = effective_pe_batch_size(PE_PREFETCH_BATCH);
+    let batches = batch_slices(&uncached, max_b, PE_BYTE_BUDGET, |(_, r1, _)| {
+        r1.metadata().map_or(0, |m| m.len())
+    });
     let cfg = AlignConfig::default();
     let aligned = run_double_buffered(
         &batches,
@@ -661,12 +658,9 @@ fn assemble_h9_report(
     let pe_spliced_fragments: usize = pe_samples.iter().map(|s| s.spliced_fragments).sum();
     let pe_sec = (pe_samples.iter().map(|s| s.align_ms).sum::<f64>() / 1_000.0).max(1e-9);
     let total_samples = hg002_truth.ont_replicates + sgnex_samples.len() + pe_samples.len();
-    let pass = !index.chroms.is_empty()
-        && evaluate_h9_gate(
-            &hg002_truth,
-            (sgnex_mapped_reads, sgnex_total_reads),
-            (pe_mapped_fragments, pe_total_fragments),
-        );
+    let sgnex_pair = (sgnex_mapped_reads, sgnex_total_reads);
+    let pe_pair = (pe_mapped_fragments, pe_total_fragments);
+    let pass = !index.chroms.is_empty() && evaluate_h9_gate(&hg002_truth, sgnex_pair, pe_pair);
     H9LargeCohortReport {
         contigs_indexed: index.chroms.len(),
         total_genome_bases,

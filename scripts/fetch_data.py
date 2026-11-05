@@ -124,6 +124,8 @@ def verify_or_fetch(
         expected_sha = entry["sha256"]
         expected_size = entry["size"]
         dest = raw_dir / rel_path
+        if not dest.resolve().is_relative_to(raw_dir.resolve()):
+            raise RuntimeError(f"Path traversal detected for {eid}: {rel_path}")
         if dest.exists():
             actual_size = dest.stat().st_size
             actual_sha = sha256_file(dest)
