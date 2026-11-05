@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+import bisect
 import hashlib
 import json
 import platform
@@ -155,10 +156,14 @@ def compare_aligners(
     for c, s, e in sorted(p_juncs):
         candidates = o_by_chr.get(c, [])
         used = used_by_chr[c]
+        lo = bisect.bisect_left(candidates, (s - 10, -1))
         best_idx = None
         best_dist = None
-        for idx, (os_, oe) in enumerate(candidates):
-            if idx not in used and abs(s - os_) <= 10 and abs(e - oe) <= 10:
+        for idx in range(lo, len(candidates)):
+            os_, oe = candidates[idx]
+            if os_ > s + 10:
+                break
+            if idx not in used and abs(e - oe) <= 10:
                 dist = abs(s - os_) + abs(e - oe)
                 if best_dist is None or dist < best_dist:
                     best_dist = dist

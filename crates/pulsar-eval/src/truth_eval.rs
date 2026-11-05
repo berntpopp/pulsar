@@ -469,14 +469,15 @@ fn lookup_truth_record<'a>(
     } else {
         u8::from((flag & 0x40) != 0)
     };
-    truth_map
-        .get(&(qname.to_owned(), mate))
-        .or_else(|| match mate {
-            0 => truth_map.get(&(qname.to_owned(), 1)),
-            1 => truth_map.get(&(qname.to_owned(), 0)),
-            _ => None,
-        })
-        .copied()
+    let mut key = (qname.to_owned(), mate);
+    if let Some(&t) = truth_map.get(&key) {
+        return Some(t);
+    }
+    if mate <= 1 {
+        key.1 = 1 - mate;
+        return truth_map.get(&key).copied();
+    }
+    None
 }
 
 fn observe_sam_record(
