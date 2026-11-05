@@ -59,7 +59,6 @@ pub fn extract_outrigger_se_mxe(
 ) -> OutriggerEventSummary {
     let mut adj_by_group: FxHashMap<(u8, SpliceStrand), FxHashMap<u32, EdgeList>> =
         FxHashMap::default();
-
     for (&k, acc) in &tensor.junctions {
         if acc.split == 0 {
             continue;
@@ -71,11 +70,9 @@ pub fn extract_outrigger_se_mxe(
             .or_default()
             .push((k.acceptor_pos(), acc.split));
     }
-
     let mut summary = OutriggerEventSummary::default();
     let mut groups: Vec<(u8, SpliceStrand)> = adj_by_group.keys().copied().collect();
     groups.sort_unstable();
-
     for grp in groups {
         if let Some(adj) = adj_by_group.get_mut(&grp) {
             let donors = sort_group_adjacency(adj);
@@ -105,26 +102,16 @@ fn scan_group_se(
     grp: (u8, SpliceStrand),
     adj: &FxHashMap<u32, EdgeList>,
     donors: &[u32],
-    max_exon_len: u32,
+    max_len: u32,
     out: &mut Vec<SkippedExonEvent>,
 ) {
     for &d1 in donors {
-        let Some(edges_d1) = adj.get(&d1) else {
+        let Some(edges_d1) = adj.get(&d1).filter(|e| e.len() >= 2) else {
             continue;
         };
-        if edges_d1.len() < 2 {
-            continue;
-        }
-        for (i, &(a1, n_in1)) in edges_d1.iter().enumerate() {
-            for &(a2, n_skip) in &edges_d1[i + 1..] {
-                find_se_cassette_for_pair(
-                    grp,
-                    adj,
-                    donors,
-                    max_exon_len,
-                    (d1, a1, n_in1, a2, n_skip),
-                    out,
-                );
+        for (i, &(a1, n1)) in edges_d1.iter().enumerate() {
+            for &(a2, ns) in &edges_d1[i + 1..] {
+                find_se_cassette_for_pair(grp, adj, donors, max_len, (d1, a1, n1, a2, ns), out);
             }
         }
     }
@@ -176,26 +163,16 @@ fn scan_group_mxe(
     grp: (u8, SpliceStrand),
     adj: &FxHashMap<u32, EdgeList>,
     donors: &[u32],
-    max_exon_len: u32,
+    max_len: u32,
     out: &mut Vec<MutuallyExclusiveExonEvent>,
 ) {
     for &d1 in donors {
-        let Some(edges_d1) = adj.get(&d1) else {
+        let Some(edges_d1) = adj.get(&d1).filter(|e| e.len() >= 2) else {
             continue;
         };
-        if edges_d1.len() < 2 {
-            continue;
-        }
-        for (i, &(a1, cnt_first)) in edges_d1.iter().enumerate() {
-            for &(a2, cnt_alt) in &edges_d1[i + 1..] {
-                find_mxe_for_acceptors(
-                    grp,
-                    adj,
-                    donors,
-                    max_exon_len,
-                    (d1, a1, cnt_first, a2, cnt_alt),
-                    out,
-                );
+        for (i, &(a1, c1)) in edges_d1.iter().enumerate() {
+            for &(a2, ca) in &edges_d1[i + 1..] {
+                find_mxe_for_acceptors(grp, adj, donors, max_len, (d1, a1, c1, a2, ca), out);
             }
         }
     }
@@ -251,14 +228,14 @@ fn find_mxe_for_acceptors(
             continue;
         }
         for &d2p in &donors[idx_b..idx_b + end_b] {
-            let Some(edges_b) = adj.get(&d2p) else {
+            let Some(eb) = adj.get(&d2p) else {
                 continue;
             };
             emit_common_mxe_acceptors(
                 grp,
                 (d1, a1, d1p, a2, d2p),
                 (cnt_first, cnt_alt),
-                (edges_a, edges_b),
+                (edges_a, eb),
                 out,
             );
         }
@@ -306,14 +283,18 @@ fn emit_common_mxe_acceptors(
     }
 }
 
+/// Clamped logit transform `ln(p / (1 - p))` with `p in [1e-3, 1 - 1e-3]`.
 #[inline]
-fn logit_clamped(p: f64) -> f64 {
+#[must_use]
+pub fn logit_clamped(p: f64) -> f64 {
     let c = p.clamp(1e-3, 1.0 - 1e-3);
     (c / (1.0 - c)).ln()
 }
 
+/// Clamped logistic inverse-link `1 / (1 + exp(-x))` with `x in [-12, 12]`.
 #[inline]
-fn logistic(x: f64) -> f64 {
+#[must_use]
+pub fn logistic(x: f64) -> f64 {
     1.0 / (1.0 + (-x.clamp(-12.0, 12.0)).exp())
 }
 
@@ -328,16 +309,14 @@ fn build_robust_logit_row(obs: &[(Fraser2JaccardRow, u32)], min_cov: u32) -> Opt
         return None;
     }
     cov_logits.sort_by(f64::total_cmp);
-    let spread = cov_logits.last().copied().unwrap_or(0.0) - cov_logits[0];
-    if spread < 0.20 {
+    if cov_logits.last().copied().unwrap_or(0.0) - cov_logits[0] < 0.20 {
         return None;
     }
     let mid = cov_logits.len() >> 1;
-    let med = if cov_logits.len().is_multiple_of(2) {
-        f64::midpoint(cov_logits[mid - 1], cov_logits[mid])
-    } else {
-        cov_logits[mid]
-    };
+    let med = f64::midpoint(
+        cov_logits[mid - usize::from(cov_logits.len().is_multiple_of(2))],
+        cov_logits[mid],
+    );
     let mut row: Vec<f64> = obs
         .iter()
         .map(|&(r, d)| {
@@ -355,7 +334,8 @@ fn build_robust_logit_row(obs: &[(Fraser2JaccardRow, u32)], min_cov: u32) -> Opt
     Some(row)
 }
 
-fn power_iter_component(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f64, Vec<f64>) {
+/// Deflate one top eigenvector from `n x n` Gram matrix via 32-step power iteration.
+pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f64, Vec<f64>) {
     let mut v: Vec<f64> = (0..n)
         .map(|i| {
             #[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
@@ -363,12 +343,14 @@ fn power_iter_component(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (
             (idx_f * 1.375).sin() + gram[i * n + i].max(0.0).sqrt()
         })
         .collect();
-    let mut lambda = 0.0_f64;
-    let mut next = vec![0.0_f64; n];
+    let (mut lambda, mut next) = (0.0_f64, vec![0.0_f64; n]);
     for _ in 0..32 {
         for (r, dst) in next.iter_mut().enumerate() {
-            let row = &gram[r * n..(r + 1) * n];
-            *dst = row.iter().zip(&v).map(|(&g, &x)| g * x).sum();
+            *dst = gram[r * n..(r + 1) * n]
+                .iter()
+                .zip(&v)
+                .map(|(&g, &x)| g * x)
+                .sum();
         }
         for pv in prev_vecs {
             let dot: f64 = next.iter().zip(pv).map(|(&a, &b)| a * b).sum();
@@ -392,6 +374,37 @@ fn power_iter_component(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (
         gram[r * n + r] = gram[r * n + r].max(0.0);
     }
     (lambda, v)
+}
+
+/// Solve a `dim x dim` positive-definite ridge linear system (`dim <= N`) via Gaussian elimination.
+#[must_use]
+pub fn solve_ridge_qxq<const N: usize>(
+    mut gram: [[f64; N]; N],
+    mut rhs: [f64; N],
+    dim: usize,
+) -> [f64; N] {
+    let d = dim.min(N);
+    for row in 0..d {
+        let pivot = gram[row][row].max(1e-9);
+        let row_vals = gram[row];
+        for sub in (row + 1)..d {
+            let fac = gram[sub][row] / pivot;
+            rhs[sub] -= fac * rhs[row];
+            for (dst, &rv) in gram[sub][row..d].iter_mut().zip(&row_vals[row..d]) {
+                *dst -= fac * rv;
+            }
+        }
+    }
+    let mut sol = [0.0_f64; N];
+    for row in (0..d).rev() {
+        let dot: f64 = gram[row][(row + 1)..d]
+            .iter()
+            .zip(&sol[(row + 1)..d])
+            .map(|(&m_v, &x_v)| m_v * x_v)
+            .sum();
+        sol[row] = (rhs[row] - dot) / gram[row][row].max(1e-9);
+    }
+    sol
 }
 
 /// Extract FRASER 2.0 low-rank logit-autoencoder / SVD latent batch confounder basis `V_q`
@@ -424,19 +437,15 @@ pub(crate) fn extract_confounder_basis_streaming(
             }
         }
     }
-    if j_used < 6 {
-        return Vec::new();
-    }
     let trace: f64 = (0..n_samples).map(|i| gram[i * n_samples + i]).sum();
-    if trace <= 1e-9 {
+    if j_used < 6 || trace <= 1e-9 {
         return Vec::new();
     }
     let (n_f, j_f) = (n_samples as f64, j_used as f64);
     let mp_edge = (trace / n_f) * (1.0 + (n_f / j_f).sqrt()).powi(2);
-    let max_q = (n_samples >> 2).clamp(1, 5);
     let mut basis = Vec::new();
-    for _ in 0..max_q {
-        let (lambda, vec) = power_iter_component(&mut gram, n_samples, &basis);
+    for _ in 0..(n_samples >> 2).clamp(1, 5) {
+        let (lambda, vec) = power_iter_svd_vec(&mut gram, n_samples, &basis);
         let max_w2 = vec.iter().map(|&x| x * x).fold(0.0_f64, f64::max);
         if lambda > 1.15 * mp_edge && (lambda / trace) >= 0.15 && max_w2 <= 0.45 {
             basis.push(vec);
@@ -456,29 +465,37 @@ fn predict_loo_svd_logits(
     let mut sorted: Vec<f64> = bg_logits.iter().map(|&(_, x)| x).collect();
     sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() >> 1;
-    let med = if sorted.len().is_multiple_of(2) {
-        f64::midpoint(sorted[mid - 1], sorted[mid])
-    } else {
-        sorted[mid]
-    };
+    let med = f64::midpoint(
+        sorted[mid - usize::from(sorted.len().is_multiple_of(2))],
+        sorted[mid],
+    );
     let y_win: Vec<(usize, f64)> = bg_logits
         .iter()
         .map(|&(idx, x)| (idx, (x - med).clamp(-2.5, 2.5)))
         .collect();
     let bg_n = y_win.len() as f64;
     let y_mean = y_win.iter().map(|&(_, y)| y).sum::<f64>() / bg_n;
-    let mut preds = vec![med + y_mean; n_samples];
-    for comp in basis {
-        let v_mean = y_win.iter().map(|&(idx, _)| comp[idx]).sum::<f64>() / bg_n;
-        let (mut num, mut den) = (0.0_f64, 0.05_f64);
-        for &(idx, y) in &y_win {
-            let dv = comp[idx] - v_mean;
-            num += dv * (y - y_mean);
-            den += dv * dv;
+    let (q, mut v_means) = (basis.len().min(5), [0.0_f64; 5]);
+    let (mut gram, mut rhs) = ([[0.0_f64; 5]; 5], [0.0_f64; 5]);
+    for (k, comp) in basis[..q].iter().enumerate() {
+        v_means[k] = y_win.iter().map(|&(idx, _)| comp[idx]).sum::<f64>() / bg_n;
+        gram[k][k] = 0.05;
+    }
+    for &(idx, y) in &y_win {
+        let dy = y - y_mean;
+        for r in 0..q {
+            let dvr = basis[r][idx] - v_means[r];
+            rhs[r] += dvr * dy;
+            for c in 0..q {
+                gram[r][c] += dvr * (basis[c][idx] - v_means[c]);
+            }
         }
-        let slope = num / den;
-        for (m, p) in preds.iter_mut().enumerate() {
-            *p += slope * (comp[m] - v_mean);
+    }
+    let slopes = solve_ridge_qxq(gram, rhs, q);
+    let mut preds = vec![med + y_mean; n_samples];
+    for (m, p) in preds.iter_mut().enumerate() {
+        for (k, comp) in basis[..q].iter().enumerate() {
+            *p += slopes[k] * (comp[m] - v_means[k]);
         }
     }
     preds
@@ -553,21 +570,21 @@ pub(crate) fn evaluate_cohort_keys_with_svd(
     tested: &mut Vec<Fraser2CohortOutlier>,
     mut fill_obs: impl FnMut(PackedJunctionKey, &mut Vec<(Fraser2JaccardRow, u32)>),
 ) {
-    let mut obs_buf = Vec::with_capacity(n_samples);
+    let mut obs = Vec::with_capacity(n_samples);
     let basis = extract_confounder_basis_streaming(
         keys,
         n_samples,
         cfg.min_coverage,
-        &mut obs_buf,
+        &mut obs,
         &mut fill_obs,
     );
     for &key in keys {
-        obs_buf.clear();
-        fill_obs(key, &mut obs_buf);
+        obs.clear();
+        fill_obs(key, &mut obs);
         if basis.is_empty() {
-            evaluate_junction_cohort_loo(&obs_buf, cfg, tested);
+            evaluate_junction_cohort_loo(&obs, cfg, tested);
         } else {
-            evaluate_junction_svd_loo(&obs_buf, &basis, cfg, tested);
+            evaluate_junction_svd_loo(&obs, &basis, cfg, tested);
         }
     }
 }
@@ -581,15 +598,16 @@ mod tests {
         let donor = 1_024 + (junc_idx << 10);
         let key = PackedJunctionKey::new(0, donor, donor + 400, SpliceStrand::Forward)
             .unwrap_or(PackedJunctionKey(0));
+        let (h1_alt_count, h2_ref_count, unsplit_acceptor) = (0, 0, 0);
         Fraser2JaccardRow {
             key,
             split_count: split,
-            h1_alt_count: 0,
-            h2_ref_count: 0,
+            h1_alt_count,
+            h2_ref_count,
             donor_split_sum: split,
             acceptor_split_sum: split,
             unsplit_donor: denom.saturating_sub(split),
-            unsplit_acceptor: 0,
+            unsplit_acceptor,
             jaccard: (f64::from(split) + 0.1) / (f64::from(denom) + 0.2),
         }
     }
@@ -602,8 +620,7 @@ mod tests {
     }
 
     fn unadj_coords(cohort: &[Vec<Fraser2JaccardRow>], n_tests: f64) -> Vec<(usize, u32)> {
-        let cfg = Fraser2OutlierConfig::default();
-        let mut tested = Vec::new();
+        let (cfg, mut tested) = (Fraser2OutlierConfig::default(), Vec::new());
         for j in 0..cohort[0].len() {
             let obs: Vec<_> = cohort.iter().map(|r| (r[j], 100u32)).collect();
             evaluate_junction_cohort_loo(&obs, &cfg, &mut tested);
@@ -615,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn fraser2_svd_confounder_regression_beats_unadjusted_on_multi_batch() {
+    fn fraser2_svd_confounder_regression_and_single_batch() {
         let cfg = Fraser2OutlierConfig::default();
         let mut mb: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 12];
         for j in 0..16u32 {
@@ -633,44 +650,32 @@ mod tests {
         assert!(!unadj_coords(&mb, 192.0).contains(&(7, 1)));
         let svd_hits = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&mb, &cfg));
         assert!(svd_hits.contains(&(0, 0)) && svd_hits.contains(&(7, 1)) && svd_hits.len() == 2);
-    }
 
-    #[test]
-    fn fraser2_svd_preserves_homogeneous_single_batch_cohort() {
-        let cfg = Fraser2OutlierConfig::default();
         let mut single: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 10];
         for j in 0..10u32 {
             for (s, rows) in single.iter_mut().enumerate() {
-                let sp = if (s, j) == (0, 0) {
-                    42
-                } else {
-                    90 + (u32::try_from(s).unwrap_or(0) & 1)
-                };
-                rows.push(make_row(j, sp, 100));
+                let b = 90 + (u32::try_from(s).unwrap_or(0) & 1);
+                rows.push(make_row(j, if (s, j) == (0, 0) { 42 } else { b }, 100));
             }
         }
-        let keys: Vec<_> = single[0].iter().map(|r| r.key).collect();
         let mut obs = Vec::new();
+        let keys: Vec<_> = single[0].iter().map(|r| r.key).collect();
         let mut fill = |k: PackedJunctionKey, buf: &mut Vec<(Fraser2JaccardRow, u32)>| {
-            buf.extend(
-                single
-                    .iter()
-                    .filter_map(|s| s.iter().find(|r| r.key == k).map(|&r| (r, 100))),
-            );
+            for s in &single {
+                if let Some(&r) = s.iter().find(|r| r.key == k) {
+                    buf.push((r, 100));
+                }
+            }
         };
         let b =
             extract_confounder_basis_streaming(&keys, 10, cfg.min_coverage, &mut obs, &mut fill);
-        assert_eq!(b.len(), 0);
-        assert_eq!(
-            recompute_cohort_leave_one_out_beta_binomial(&single, &cfg).len(),
-            1
-        );
+        let single_out = recompute_cohort_leave_one_out_beta_binomial(&single, &cfg);
+        assert_eq!((b.len(), single_out.len()), (0, 1));
     }
 
     #[test]
     fn fraser2_svd_three_regime_benchmark_comparison() {
-        let cfg = Fraser2OutlierConfig::default();
-        let mut cohort: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 30];
+        let (cfg, mut cohort) = (Fraser2OutlierConfig::default(), vec![Vec::new(); 30]);
         let tp = [(0, 0), (8, 1), (15, 2), (22, 3), (4, 4), (27, 5)];
         let tp_sp = [54u32, 52, 36, 94, 55, 93];
         for j in 0..24u32 {
@@ -682,14 +687,12 @@ mod tests {
             }
         }
         let unadj = unadj_coords(&cohort, 720.0);
-        let unadj_tp = tp.iter().filter(|&&x| unadj.contains(&x)).count();
         let svd_calls = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg));
-        assert!(unadj_tp < 6 && svd_calls.len() == 6);
+        assert!(tp.iter().filter(|&&x| unadj.contains(&x)).count() < 6 && svd_calls.len() == 6);
         assert!(tp.iter().all(|x| svd_calls.contains(x)));
         let mut g = vec![4.0, 2.0, 0.0, 2.0, 3.0, 1.0, 0.0, 1.0, 2.0];
-        let (_, v0) = power_iter_component(&mut g, 3, &[]);
-        let (_, v1) = power_iter_component(&mut g, 3, std::slice::from_ref(&v0));
-        let dot: f64 = v0.iter().zip(&v1).map(|(a, b)| a * b).sum();
-        assert!(dot.abs() < 1e-12);
+        let (_, v0) = power_iter_svd_vec(&mut g, 3, &[]);
+        let (_, v1) = power_iter_svd_vec(&mut g, 3, std::slice::from_ref(&v0));
+        assert!(v0.iter().zip(&v1).map(|(a, b)| a * b).sum::<f64>().abs() < 1e-12);
     }
 }

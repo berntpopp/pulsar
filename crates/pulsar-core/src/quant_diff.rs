@@ -269,7 +269,7 @@ pub(crate) fn record_vcf_snp_obs(
     }
     if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
         [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(hits == n_h1)]
-    } else if (n_h2 == 0) ^ (n_h1 == 0) {
+    } else if ((n_h2 == 0) ^ (n_h1 == 0)) && (hits == 0 || hits >= k) {
         [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from((hits > 0) ^ (n_h1 == 0))]
     } else {
         HaplotypeTag::Unknown
@@ -316,14 +316,17 @@ fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)]) -> (u32, u32) 
     sites.sort_unstable_by_key(|&(pos, h1, h2)| (pos, core::cmp::Reverse(h1 + h2)));
     let (mut tot_h1, mut tot_h2, mut idx) = (0u32, 0u32, 0usize);
     while idx < sites.len() {
-        let (anchor_pos, (_, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
+        let (anchor_pos, (mut best_pos, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
         idx += 1;
         while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(MIN_NON_OVERLAP_DIST_BP)
         {
-            let (_, h1, h2) = sites[idx];
+            let (pos, h1, h2) = sites[idx];
             if (h1 + h2, h1.abs_diff(h2)) > (best_h1 + best_h2, best_h1.abs_diff(best_h2)) {
-                (best_h1, best_h2) = (h1, h2);
+                (best_pos, best_h1, best_h2) = (pos, h1, h2);
             }
+            idx += 1;
+        }
+        while idx < sites.len() && sites[idx].0.saturating_sub(best_pos) < MIN_NON_OVERLAP_DIST_BP {
             idx += 1;
         }
         (tot_h1, tot_h2) = (tot_h1 + best_h1, tot_h2 + best_h2);
@@ -341,6 +344,9 @@ pub(crate) fn accumulate_combined_ase(
     let n_genes = index.genes.len();
     let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
     let mut var_ase = vec![(0u32, 0u32); n_genes];
+    let better = |a: (u32, u32), b: (u32, u32)| {
+        (a.0 + a.1, a.0.abs_diff(a.1)) > (b.0 + b.1, b.0.abs_diff(b.1))
+    };
     for v in variant_calls {
         if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
             && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
@@ -350,31 +356,21 @@ pub(crate) fn accumulate_combined_ase(
                     .entry((g_idx, ps))
                     .or_default()
                     .push((v.pos_0b, h1, h2));
-            } else {
-                let cur = var_ase[g_idx as usize];
-                if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
-                    var_ase[g_idx as usize] = (h1, h2);
-                }
+            } else if better((h1, h2), var_ase[g_idx as usize]) {
+                var_ase[g_idx as usize] = (h1, h2);
             }
         }
     }
     for ((g_idx, _ps), mut sites) in phased_blocks {
-        let (h1, h2) = sum_non_overlapping_phase_block(&mut sites);
-        let cur = var_ase[g_idx as usize];
-        if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
-            var_ase[g_idx as usize] = (h1, h2);
+        let cand = sum_non_overlapping_phase_block(&mut sites);
+        if better(cand, var_ase[g_idx as usize]) {
+            var_ase[g_idx as usize] = cand;
         }
     }
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|((v_h1, v_h2), (j_h1, j_h2))| {
-            if (j_h1 + j_h2, j_h1.abs_diff(j_h2)) > (v_h1 + v_h2, v_h1.abs_diff(v_h2)) {
-                (j_h1, j_h2)
-            } else {
-                (v_h1, v_h2)
-            }
-        })
+        .map(|(v, j)| if better(j, v) { j } else { v })
         .collect()
 }
 
@@ -681,13 +677,24 @@ fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
 
 #[cfg(test)]
 mod tests {
-    use super::student_t_two_sided_p;
+    use super::*;
+    use crate::aligner::{IndexContig, IndexSnp};
 
     #[test]
-    fn student_t_quadrature_matches_reference_at_large_df_and_t() {
-        let p2 = student_t_two_sided_p(2.0, 400.0);
-        let p6 = student_t_two_sided_p(6.0, 400.0);
-        assert!(((p2 - 0.046_176) / 0.046_176).abs() < 0.01, "p2={p2}");
-        assert!(((p6 - 4.4224e-9) / 4.4224e-9).abs() < 0.01, "p6={p6}");
+    fn student_t_quadrature_and_phase_block_representative_spacing() {
+        assert!(((student_t_two_sided_p(2.0, 400.0) - 0.046_176) / 0.046_176).abs() < 0.01);
+        assert!(((student_t_two_sided_p(6.0, 400.0) - 4.4224e-9) / 4.4224e-9).abs() < 0.01);
+        let mut sites = [(100u32, 3u32, 2u32), (380, 50, 30), (450, 50, 30)];
+        assert_eq!(sum_non_overlapping_phase_block(&mut sites), (50, 30));
+        let (name, seq) = ("c".into(), vec![b'A'; 32]);
+        let snp = |pos_0b| IndexSnp {
+            chrom_id: 0,
+            pos_0b,
+            alt_base: b'G',
+        };
+        let idx = VariantSplicedIndex::build(&[IndexContig { name, seq }], &[snp(8), snp(16)], &[]);
+        let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
+        let tag = record_vcf_snp_obs(&idx, 0, &spans, 1, &mut counts);
+        assert_eq!((tag, counts.is_empty()), (HaplotypeTag::Unknown, true));
     }
 }
