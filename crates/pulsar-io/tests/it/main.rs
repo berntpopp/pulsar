@@ -240,7 +240,12 @@ fn verify_cram_roundtrip(
         junctions: Vec::new(),
     };
     let mut cur = 0usize;
-    let dec = decode_read_diff(&diff_buf, &mut cur, contigs, Some(&(obs_del, (0, 20, 3))));
+    let dec = decode_read_diff(
+        &diff_buf,
+        &mut cur,
+        contigs,
+        Some(&(obs_del, (0, [(20, 3), (0, 0)]))),
+    );
     assert_eq!(dec, Some((del_seq.clone(), del_qual.clone())));
     let mut unmapped_buf = Vec::new();
     encode_read_diff(&mut unmapped_buf, contigs, (&del_r1, &del_qual), None);
@@ -372,7 +377,6 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
             (89, b'A', b'C'),
             (89, b'A', b'g'),
             (94, b'A', b'C'),
-            (99, b'A', b'G'),
         ]
     );
 
@@ -470,11 +474,49 @@ fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
     append_paired_sam_records_with_rg(
         &mut sam_out,
         pair,
-        (mates[0].0.as_ref(), mates[0].1.as_ref()),
+        (mates[1].0.as_ref(), mates[1].1.as_ref()),
         &["chr1"],
         Some("rg01"),
     );
     assert_eq!(sam_out.matches("\tRG:Z:rg01").count(), 2);
+}
+
+#[test]
+fn bam_reader_compacts_sq_indices_above_255_and_records_qnames() -> std::io::Result<()> {
+    let bam_p = std::env::temp_dir().join(format!("pulsar_sq300_{}.bam", std::process::id()));
+    let mut raw = Vec::from(&b"BAM\x01\x00\x00\x00\x00"[..]);
+    raw.extend_from_slice(&305u32.to_le_bytes());
+    for i in 0..305u32 {
+        let name = format!("contig_{i}\0");
+        let n_len = u32::try_from(name.len()).unwrap_or(0);
+        raw.extend_from_slice(&n_len.to_le_bytes());
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(&1000u32.to_le_bytes());
+    }
+    let qname = b"frag_on_sq300\0";
+    let q_len = u32::try_from(qname.len()).unwrap_or(0);
+    let bsz = 32 + q_len + 4;
+    raw.extend_from_slice(&bsz.to_le_bytes());
+    raw.extend_from_slice(&300i32.to_le_bytes());
+    raw.extend_from_slice(&100i32.to_le_bytes());
+    raw.extend_from_slice(&q_len.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&(-1i32).to_le_bytes());
+    raw.extend_from_slice(&(-1i32).to_le_bytes());
+    raw.extend_from_slice(&0i32.to_le_bytes());
+    raw.extend_from_slice(qname);
+    raw.extend_from_slice(&(50u32 << 4).to_le_bytes());
+    let mut file_bytes = pulsar_io::bam_min::compress_bgzf_block(&raw)?;
+    file_bytes.extend_from_slice(&pulsar_io::bam_min::BGZF_EOF);
+    fs::write(&bam_p, file_bytes)?;
+    let s = read_bam_fragments(&bam_p, 0).map_err(std::io::Error::other)?;
+    let _ = fs::remove_file(&bam_p);
+    assert_eq!(s.primary_records, 1);
+    assert_eq!(s.ref_names, vec!["contig_300".to_owned()]);
+    assert_eq!(s.fragment_qnames, vec!["frag_on_sq300".to_owned()]);
+    assert_eq!(s.fragments[0].chrom_id, 0);
+    Ok(())
 }
 
 #[test]
@@ -523,4 +565,46 @@ fn spliced_and_two_indel_cigar_strings_are_exact() {
     assert_eq!(s2.fragments.len(), 1);
     assert_eq!(s2.fragments[0].junctions.len(), 1);
     assert_eq!(s2.fragments[0].junctions[0].left_anchor, 60);
+}
+
+#[test]
+fn cram_roundtrip_eof_two_indels_and_rg() {
+    let cram_p = std::env::temp_dir().join(format!("t{}.cram", std::process::id()));
+    let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".repeat(10);
+    let contigs = vec![FastaContig {
+        name: "chr1".into(),
+        seq: seq.clone(),
+    }];
+    let r2_seq = [&seq[100..110], b"TT", &seq[110..125], &seq[127..140]].concat();
+    let r1 = PackedRead2Bit::from_ascii(&seq[20..60], &[b'I'; 40]);
+    let r2 = PackedRead2Bit::from_ascii(&r2_seq, &[b'I'; 40]);
+    let (meta, sp) = ((0, false, RealignTier::Tier0HammingVcf), AlignedSpan::new);
+    let m1 = MateAlignment::single_span(meta, (0, 0, 1, 0), (0, 40), sp(20, 60, 40));
+    let mut m2 = MateAlignment::single_span(meta, (0, 0, 0, 0), (0, 40), sp(100, 140, 38));
+    m2.push_indel_u16(10, -2);
+    m2.push_indel_u16(27, 2);
+    let pairs = vec![FastqPair {
+        id: "q1".into(),
+        r1,
+        r2,
+        q1: vec![b'I'; 40],
+        q2: vec![b'I'; 40],
+    }];
+    let rg_cl = Some((Some("@RG\tID:rg1\tSM:s1"), Some("pulsar align")));
+    assert!(
+        pulsar_io::cram::write_paired_cram_file_with_rg_and_cl(
+            &cram_p,
+            &contigs,
+            &pairs,
+            &[(Some(m1), Some(m2))],
+            rg_cl
+        )
+        .is_ok()
+    );
+    let raw = fs::read(&cram_p).unwrap_or_default();
+    let s = read_cram_fragments(&cram_p, &contigs).unwrap_or_default();
+    let _ = fs::write(&cram_p, &raw[..raw.len() - 4]);
+    let truncated_err = read_cram_fragments(&cram_p, &contigs).is_err();
+    let _ = fs::remove_file(&cram_p);
+    assert!(raw.starts_with(&CRAM_FILE_DEF) && s.primary_records == 2 && truncated_err);
 }

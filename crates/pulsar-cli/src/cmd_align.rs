@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
@@ -13,16 +13,16 @@ use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments;
 use pulsar_core::splice_refine::refine_long_cohort_splicing;
 use pulsar_eval::load_or_build_spliced_index;
-use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::FastaContig;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 use pulsar_io::hugepage::write_pidx_raw_tables;
+use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
 
 use crate::provenance::{
-    format_sam_pg_line, write_provenance_sidecars, write_provenance_sidecars_with_outputs,
+    current_unix_secs, format_sam_pg_line, validate_rg_line, write_provenance_sidecars_with_io,
 };
 
 /// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
@@ -108,11 +108,16 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
     })
 }
 
+fn map_file_err(path: &Path, source: io::Error) -> EvalError {
+    EvalError::Io(IoError::File {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Execute `pulsar index` (`#16`, `#17`, `#19`).
 pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
-    let started_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let started_unix = current_unix_secs();
     let t0 = Instant::now();
     run_with_threads(opts.threads, || {
         let cfg = PulsarConfig {
@@ -127,12 +132,7 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             opts.primary_only,
         )?;
         if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|source| {
-                EvalError::Io(IoError::File {
-                    path: parent.to_path_buf(),
-                    source,
-                })
-            })?;
+            fs::create_dir_all(parent).map_err(|e| map_file_err(parent, e))?;
         }
         let block_slices: Vec<&[_]> = loaded
             .index
@@ -150,18 +150,16 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
                 loaded.index.virtual_windows.len() as u64,
             ),
         )
-        .map_err(|source| {
-            EvalError::Io(IoError::File {
-                path: opts.output.clone(),
-                source,
-            })
-        })?;
-        let _ = write_provenance_sidecars(
+        .map_err(|e| map_file_err(&opts.output, e))?;
+        let mut inputs: Vec<&Path> = vec![opts.fasta.as_path()];
+        inputs.extend(opts.gtf.as_deref());
+        inputs.extend(opts.vcf.as_deref());
+        let _ = write_provenance_sidecars_with_io::<&Path, &Path>(
             &opts.output,
+            (&inputs, &[]),
             "index",
             &cfg,
-            started_unix,
-            t0.elapsed().as_secs_f64(),
+            (started_unix, t0.elapsed().as_secs_f64()),
         );
         Ok(())
     })
@@ -194,14 +192,19 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
     parse_align_cli_overrides(args, cfg)
 }
 
-fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) {
+fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) -> Result<(), String> {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("sam");
-    match ext {
-        "bam" => opts.out_bam = Some(p.clone()),
-        "cram" => opts.out_cram = Some(p.clone()),
-        _ => opts.out_sam = Some(p.clone()),
+    let (slot, fmt) = match ext {
+        "bam" => (&mut opts.out_bam, "bam"),
+        "cram" => (&mut opts.out_cram, "cram"),
+        _ => (&mut opts.out_sam, "sam"),
+    };
+    if slot.is_some() {
+        return Err(format!("duplicate {fmt} alignment output specified"));
     }
+    *slot = Some(p.clone());
     opts.out_alignment = Some(p);
+    Ok(())
 }
 
 fn parse_align_cli_overrides(args: &[String], cfg: PulsarConfig) -> Result<AlignOpts, String> {
@@ -269,6 +272,9 @@ pub(crate) fn validate_bench_args(
 fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), String> {
     if !has_fasta {
         return Err("--fasta <ref.fa> is required".to_owned());
+    }
+    if let Some(rg) = opts.rg_line.as_deref() {
+        validate_rg_line(rg)?;
     }
     if !opts.pairs.is_empty() && !opts.long_fqs.is_empty() {
         return Err(
@@ -346,21 +352,19 @@ fn apply_one_align_flag(
         "--long" => opts
             .long_fqs
             .push(PathBuf::from(next_val(args, i, "--long")?)),
-        "--out" | "-o" => assign_out_by_ext(opts, PathBuf::from(next_val(args, i, "-o")?)),
-        "--out-sam" => {
-            let p = PathBuf::from(next_val(args, i, "--out-sam")?);
+        "--out" | "-o" => assign_out_by_ext(opts, PathBuf::from(next_val(args, i, "-o")?))?,
+        "--out-sam" | "--out-bam" | "--out-cram" => {
+            let p = PathBuf::from(next_val(args, i, &flag)?);
+            let slot = match flag.as_str() {
+                "--out-bam" => &mut opts.out_bam,
+                "--out-cram" => &mut opts.out_cram,
+                _ => &mut opts.out_sam,
+            };
+            if slot.is_some() {
+                return Err(format!("duplicate {flag} alignment output specified"));
+            }
             opts.out_alignment.get_or_insert_with(|| p.clone());
-            opts.out_sam = Some(p);
-        }
-        "--out-bam" => {
-            let p = PathBuf::from(next_val(args, i, "--out-bam")?);
-            opts.out_alignment.get_or_insert_with(|| p.clone());
-            opts.out_bam = Some(p);
-        }
-        "--out-cram" => {
-            let p = PathBuf::from(next_val(args, i, "--out-cram")?);
-            opts.out_alignment.get_or_insert_with(|| p.clone());
-            opts.out_cram = Some(p);
+            *slot = Some(p);
         }
         "--out-fraser" => opts.out_fraser = Some(PathBuf::from(next_val(args, i, "--out-fraser")?)),
         "--out-counts" => opts.out_counts = Some(PathBuf::from(next_val(args, i, "--out-counts")?)),
@@ -376,17 +380,25 @@ fn apply_one_align_flag(
 
 /// Execute `pulsar align` (`#16`, `#17`, `#19`).
 pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
-    let started_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let started_unix = current_unix_secs();
     let t0 = Instant::now();
-    run_with_threads(opts.config.threads, || {
+    let eff_cfg = run_with_threads(opts.config.threads, || {
         if opts.long_fqs.is_empty() {
             execute_short_align(opts)
         } else {
             execute_long_align(opts)
         }
     })?;
+    let mut input_paths: Vec<&Path> = vec![opts.fasta.as_path()];
+    input_paths.extend(opts.gtf.as_deref());
+    input_paths.extend(opts.vcf.as_deref());
+    input_paths.extend(opts.index.as_deref());
+    for (r1, r2) in &opts.pairs {
+        input_paths.extend([r1.as_path(), r2.as_path()]);
+    }
+    for fq in &opts.long_fqs {
+        input_paths.push(fq.as_path());
+    }
     let output_paths: Vec<&Path> = [
         opts.out_alignment.as_deref(),
         opts.out_sam.as_deref(),
@@ -402,24 +414,19 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     .filter(|p| !p.starts_with("/dev"))
     .collect();
     if let Some(&out) = output_paths.first() {
-        write_provenance_sidecars_with_outputs(
+        write_provenance_sidecars_with_io(
             out,
-            &output_paths,
+            (&input_paths, &output_paths),
             "align",
-            &opts.config,
+            &eff_cfg,
             (started_unix, t0.elapsed().as_secs_f64()),
         )
-        .map_err(|source| {
-            EvalError::Io(IoError::File {
-                path: out.to_path_buf(),
-                source,
-            })
-        })?;
+        .map_err(|e| map_file_err(out, e))?;
     }
     Ok(())
 }
 
-fn execute_short_align(opts: &AlignOpts) -> Result<(), EvalError> {
+fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     let args: Vec<String> = std::env::args().collect();
     let spec = CustomGenomeBenchSpec {
         fasta: opts.fasta.clone(),
@@ -439,10 +446,10 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(), EvalError> {
         save_index: None,
     };
     let _ = run_custom_genome_benchmark(&spec)?;
-    Ok(())
+    Ok(opts.config.clone())
 }
 
-fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
+fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     let loaded = load_or_build_spliced_index(
         &opts.fasta,
         opts.gtf.as_deref(),
@@ -452,38 +459,66 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(), EvalError> {
     )?;
     let mut reads = Vec::new();
     for fq_path in &opts.long_fqs {
-        reads.extend(read_long_fastq(fq_path, None)?);
+        for mut r in read_long_fastq(fq_path, None)? {
+            if opts.out_sam.is_none() {
+                r.id = String::new();
+                r.qual = Vec::new();
+            }
+            reads.push(r);
+        }
+    }
+    let mut eff_cfg = opts.config.clone();
+    let def_ph = PhasingParams::default();
+    if (opts.out_phased_vcf.is_some() || opts.out_asj.is_some())
+        && reads.len() <= 200
+        && (eff_cfg.phasing.min_depth, eff_cfg.phasing.min_alt_count)
+            == (def_ph.min_depth, def_ph.min_alt_count)
+    {
+        eff_cfg.phasing.min_depth = 2;
+        eff_cfg.phasing.min_alt_count = 1;
     }
     let seqs: Vec<&[u8]> = reads.iter().map(|r| r.seq.as_slice()).collect();
     let mut alns: Vec<Option<LongReadAlignment>> = seqs
         .par_iter()
-        .map(|&s| align_long_read(&loaded.index, s, &opts.config.align))
+        .map(|&s| align_long_read(&loaded.index, s, &eff_cfg.align))
         .collect();
-    let _ = refine_long_cohort_splicing(&loaded.index, &seqs, &mut alns, &opts.config.align);
+    let _ = refine_long_cohort_splicing(&loaded.index, &seqs, &mut alns, &eff_cfg.align);
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
-        let mut pcfg = opts.config.phasing.to_phasing_config();
-        if reads.len() <= 200 && opts.config.phasing == PhasingParams::default() {
-            pcfg.min_depth = 2;
-            pcfg.min_alt_count = 1;
-        }
+        let pcfg = eff_cfg.phasing.to_phasing_config();
         let ph_rep = phase_long_alignments(&loaded.index, &seqs, &mut alns, &pcfg);
-        let contig_names: Vec<String> = loaded.fa_contigs.iter().map(|c| c.name.clone()).collect();
-        write_optional_phasing_outputs(
-            &contig_names,
-            &ph_rep,
-            opts.out_phased_vcf.as_deref(),
-            opts.out_asj.as_deref(),
-        )?;
+        write_long_phasing_files(&loaded.fa_contigs, &ph_rep, opts)?;
     }
     if let Some(out_path) = &opts.out_sam {
-        write_long_sam_file(out_path, &loaded.fa_contigs, &reads, &alns, opts).map_err(
-            |source| {
-                EvalError::Io(IoError::File {
-                    path: out_path.clone(),
-                    source,
-                })
-            },
-        )?;
+        write_long_sam_file(
+            out_path,
+            &loaded.fa_contigs,
+            &reads,
+            &alns,
+            (&eff_cfg, opts.rg_line.as_deref()),
+        )
+        .map_err(|e| map_file_err(out_path, e))?;
+    }
+    Ok(eff_cfg)
+}
+
+fn write_long_phasing_files(
+    fa_contigs: &[FastaContig],
+    ph_rep: &pulsar_core::phasing::NativePhasingReport,
+    opts: &AlignOpts,
+) -> Result<(), EvalError> {
+    if let Some(vp) = &opts.out_phased_vcf {
+        let contigs: Vec<(String, usize)> = fa_contigs
+            .iter()
+            .map(|c| (c.name.clone(), c.seq.len()))
+            .collect();
+        let body =
+            format_phased_vcf_with_indels(&ph_rep.variants, &ph_rep.indels, &contigs, "SAMPLE");
+        fs::write(vp, body).map_err(|e| map_file_err(vp, e))?;
+    }
+    if let Some(ap) = &opts.out_asj {
+        let names: Vec<String> = fa_contigs.iter().map(|c| c.name.clone()).collect();
+        let body = format_asj_tsv(&names, &ph_rep.asj_rows);
+        fs::write(ap, body).map_err(|e| map_file_err(ap, e))?;
     }
     Ok(())
 }
@@ -493,19 +528,19 @@ fn write_long_sam_file(
     contigs: &[FastaContig],
     reads: &[LongFastqRecord],
     alns: &[Option<LongReadAlignment>],
-    opts: &AlignOpts,
+    (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<()> {
     let mut writer = BufWriter::new(File::create(out_path)?);
     let args: Vec<String> = std::env::args().collect();
-    let pg_line = format_sam_pg_line(&opts.config, &args);
+    let pg_line = format_sam_pg_line(cfg, &args);
     let hdr = format_sam_header_with_rg_and_cl(
         contigs,
         env!("CARGO_PKG_VERSION"),
-        opts.rg_line.as_deref(),
+        rg_line,
         Some(&pg_line),
     );
     writer.write_all(hdr.as_bytes())?;
-    let rg_id = opts.rg_line.as_deref().and_then(extract_rg_id);
+    let rg_id = rg_line.and_then(extract_rg_id);
     for (read, aln) in reads.iter().zip(alns.iter()) {
         write_long_sam_line(
             &mut writer,
@@ -526,26 +561,24 @@ fn write_long_sam_line<W: Write>(
     rg_id: Option<&str>,
 ) -> io::Result<()> {
     let (qname, seq, qual) = read;
-    if let Some(a) = aln {
+    let line = if let Some(a) = aln {
         let rname = contigs
             .get(usize::from(a.chrom_id))
             .map_or("*", |c| c.name.as_str());
-        let line = format_long_sam_record(qname, seq, qual, a, rname, 1, 1);
-        return match rg_id.filter(|s| !s.is_empty()) {
-            Some(id) => writeln!(w, "{line}\tRG:Z:{id}"),
-            None => writeln!(w, "{line}"),
-        };
-    }
-    let seq_str = String::from_utf8_lossy(seq);
-    let qual_str = if qual.len() == seq.len() && !qual.is_empty() {
-        String::from_utf8_lossy(qual).into_owned()
+        format_long_sam_record(qname, seq, qual, a, rname, 1, 1)
     } else {
-        "*".to_owned()
+        let seq_str = String::from_utf8_lossy(seq);
+        let qual_str = if qual.len() == seq.len() && !qual.is_empty() {
+            String::from_utf8_lossy(qual).into_owned()
+        } else {
+            "*".to_owned()
+        };
+        format!("{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}\tNH:i:0")
     };
-    writeln!(
-        w,
-        "{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}\tNH:i:0"
-    )
+    match rg_id.filter(|s| !s.is_empty()) {
+        Some(id) => writeln!(w, "{line}\tRG:Z:{id}"),
+        None => writeln!(w, "{line}"),
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +597,9 @@ mod tests {
             "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
             "--fasta r.fa --long l.fq --out-fraser f.tsv",
             "--fasta r.fa --long l.fq --out-counts c.tsv",
+            "--fasta r.fa --pair 1.fq 2.fq -o a.sam --out-sam b.sam",
+            "--fasta r.fa --pair 1.fq 2.fq --out-bam a.bam -o b.bam",
+            "--fasta r.fa --pair 1.fq 2.fq --rg @RG\\tID:rg1\\nSM:s1",
         ] {
             assert!(parse_align_args(&ws(bad_align)).is_err());
         }
@@ -609,9 +645,13 @@ mod tests {
             format!(">chr1\n{}\n", String::from_utf8_lossy(&seq)),
         )?;
         let qual = "I".repeat(seq.len());
+        let unmapped = "N".repeat(seq.len());
         fs::write(
             &fastq_path,
-            format!("@r1\n{}\n+\n{qual}\n", String::from_utf8_lossy(&seq)),
+            format!(
+                "@r1\n{}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual}\n",
+                String::from_utf8_lossy(&seq)
+            ),
         )?;
 
         let opts = parse_align_args(&to_args(&[
@@ -634,13 +674,18 @@ mod tests {
         execute_align(&opts).map_err(io::Error::other)?;
 
         assert!(vcf_p.exists() && asj_p.exists() && sam_p.exists());
+        let vcf_txt = fs::read_to_string(&vcf_p)?;
+        assert!(vcf_txt.contains("##contig=<ID=chr1,length=256>"));
         let sam_txt = fs::read_to_string(&sam_p)?;
         assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
         assert!(sam_txt.contains("DS:config_sha256="));
         assert!(sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
-        assert!(sam_txt.contains("\tRG:Z:rgL1"));
+        assert_eq!(sam_txt.matches("\tRG:Z:rgL1").count(), 2);
+        let cfg_txt = fs::read_to_string(format!("{}.config.toml", sam_p.display()))?;
+        assert!(cfg_txt.contains("min_depth = 2") && cfg_txt.contains("min_alt_count = 1"));
         let prov_txt = fs::read_to_string(format!("{}.prov.json", sam_p.display()))?;
         assert!(prov_txt.contains("phased.vcf") && prov_txt.contains("asj.tsv"));
+        assert!(prov_txt.contains("reads.fq") && prov_txt.contains("ref.fa"));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

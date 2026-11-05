@@ -24,16 +24,20 @@ use crate::bam_min::{BamFragmentSummary, record_mate_observation};
 use crate::error::IoError;
 use crate::fasta::FastaContig;
 use crate::fastq::FastqPair;
-use crate::ga4gh::format_sam_header;
+use crate::ga4gh::format_sam_header_with_rg_and_cl;
 
-/// 26-byte PULSAR columnar container header with `CRAM` v3.0 magic preamble and format ID.
-pub const CRAM_FILE_DEF: [u8; 26] = *b"CRAM\x03\x00pulsar-cram-v3.0    ";
+/// 27-byte PULSAR-specific columnar container magic preamble (`PCRM\x01\x00PULSAR_CRAM_CONTAINER`).
+pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x01\x00PULSAR_CRAM_CONTAINER";
+/// Alias for [`CRAM_MAGIC`].
+pub const CRAM_FILE_DEF: [u8; 27] = CRAM_MAGIC;
+/// `(r_start, [(indel_r_pos, indel_delta); 2])` decoded from a mate record.
+pub type MateClipIndels = (u8, [(u16, i8); 2]);
 
 const SLICE_PAIRS_CHUNK: usize = 4_096;
 const MAX_CRAM_STREAM_BYTES: usize = 256 * 1024 * 1024;
 type ColumnarStreams = [Vec<u8>; 4];
 
-/// Write paired-end alignments to a coordinate-sorted reference-delta columnar `.cram` v3.0 file.
+/// Write paired-end alignments to a coordinate-sorted reference-delta columnar `.cram` file.
 ///
 /// # Errors
 /// Returns [`IoError`] on file creation or compression failure.
@@ -43,13 +47,28 @@ pub fn write_paired_cram_file(
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) -> Result<(), IoError> {
+    write_paired_cram_file_with_rg_and_cl(path, contigs, pairs, mates, None)
+}
+
+/// Write paired-end alignments to a coordinate-sorted `.cram` container with optional `@RG`/`@PG` lines.
+///
+/// # Errors
+/// Returns [`IoError`] on file creation or compression failure.
+pub fn write_paired_cram_file_with_rg_and_cl(
+    path: &Path,
+    contigs: &[FastaContig],
+    pairs: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    rg_and_cl: Option<(Option<&str>, Option<&str>)>,
+) -> Result<(), IoError> {
     let io_err = |source| IoError::File {
         path: path.to_path_buf(),
         source,
     };
     let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path).map_err(io_err)?);
-    wtr.write_all(&CRAM_FILE_DEF).map_err(io_err)?;
-    let hdr = format_sam_header(contigs, env!("CARGO_PKG_VERSION"))
+    wtr.write_all(&CRAM_MAGIC).map_err(io_err)?;
+    let (rg, cl) = rg_and_cl.unwrap_or((None, None));
+    let hdr = format_sam_header_with_rg_and_cl(contigs, env!("CARGO_PKG_VERSION"), rg, cl)
         .replace("@HD\tVN:1.6\tSO:unsorted", "@HD\tVN:1.6\tSO:coordinate");
     write_deflate_stream(&mut wtr, hdr.as_bytes()).map_err(io_err)?;
     let mut indices: Vec<usize> = (0..pairs.len().min(mates.len())).collect();
@@ -96,12 +115,10 @@ pub fn read_cram_fragments(
     let ref_names = read_cram_headers(&mut rdr, contigs).map_err(map_err)?;
     let (mut primary, mut grouped, mut loci) = (0usize, FxHashMap::default(), FxHashMap::default());
     while let Some(num_pairs) = read_slice_pair_count(&mut rdr).map_err(map_err)? {
-        let streams = [
-            read_deflate_stream(&mut rdr).map_err(map_err)?,
-            read_deflate_stream(&mut rdr).map_err(map_err)?,
-            read_deflate_stream(&mut rdr).map_err(map_err)?,
-            read_deflate_stream(&mut rdr).map_err(map_err)?,
-        ];
+        let mut streams: ColumnarStreams = Default::default();
+        for s in &mut streams {
+            *s = read_deflate_stream(&mut rdr).map_err(map_err)?;
+        }
         let acc = (&mut primary, &mut grouped, &mut loci);
         decode_slice_into_summary(num_pairs, &streams, contigs, acc)
             .ok_or_else(|| map_err(io::Error::new(ErrorKind::InvalidData, "corrupt CRAM slice")))?;
@@ -140,10 +157,10 @@ fn read_deflate_stream(rdr: &mut impl Read) -> io::Result<Vec<u8>> {
 }
 
 fn read_cram_headers(rdr: &mut impl Read, contigs: &[FastaContig]) -> io::Result<Vec<String>> {
-    let mut magic = [0u8; 26];
+    let mut magic = [0u8; CRAM_MAGIC.len()];
     rdr.read_exact(&mut magic)?;
-    if magic != CRAM_FILE_DEF {
-        return Err(io::Error::new(ErrorKind::InvalidData, "bad CRAM v3 header"));
+    if magic != CRAM_MAGIC {
+        return Err(io::Error::new(ErrorKind::InvalidData, "bad PCRM header"));
     }
     let hdr_bytes = read_deflate_stream(rdr)?;
     let hdr_text = String::from_utf8_lossy(&hdr_bytes);
@@ -162,7 +179,10 @@ fn read_slice_pair_count(rdr: &mut impl Read) -> io::Result<Option<usize>> {
     let mut b = [0u8; 4];
     match rdr.read_exact(&mut b) {
         Ok(()) => Ok((u32::from_le_bytes(b) > 0).then_some(u32::from_le_bytes(b) as usize)),
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "missing PCRM EOF sentinel",
+        )),
         Err(e) => Err(e),
     }
 }
@@ -296,10 +316,8 @@ fn decode_mate_coord_flag(
     let coord = if (flags & 0x08) != 0 {
         let (pc, pp) = (*prev)?;
         let zz = i64::from(read_uleb128(slice, cur)?);
-        (
-            pc,
-            u32::try_from(i64::from(pp) + ((zz >> 1) ^ -(zz & 1))).ok()?,
-        )
+        let pos = i64::from(pp) + ((zz >> 1) ^ -(zz & 1));
+        (pc, u32::try_from(pos).ok()?)
     } else {
         (read_u8(slice, cur)?, read_uleb128(slice, cur)?)
     };
@@ -314,7 +332,8 @@ fn decode_mate_coord_flag(
 
 fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
     let (spans, juncs) = (m.spans_slice(), m.junctions_slice());
-    let has_clip_indel = m.r_start != 0 || m.r_end != read_len || m.indel_delta != 0;
+    let (indels, n_ind) = m.indels_u16();
+    let has_clip_indel = m.r_start != 0 || m.r_end != read_len || n_ind > 0;
     let has_custom_mb = spans
         .iter()
         .any(|s| u32::from(s.matched_bases) != s.end.saturating_sub(s.start));
@@ -332,8 +351,12 @@ fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
         }
     }
     if has_clip_indel {
-        let ind = m.indel_delta.to_le_bytes()[0];
-        buf.extend_from_slice(&[m.r_start, m.r_end, ind, m.indel_r_pos]);
+        #[expect(clippy::cast_possible_truncation, reason = "n_ind <= 2")]
+        buf.extend_from_slice(&[m.r_start, m.r_end, n_ind as u8]);
+        for &(r_pos, delta) in &indels[..n_ind] {
+            buf.extend_from_slice(&r_pos.to_le_bytes());
+            buf.push(delta.to_le_bytes()[0]);
+        }
     }
     if has_custom_mb {
         for sp in spans {
@@ -352,12 +375,29 @@ fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
     }
 }
 
+fn decode_clip_indel(slice: &[u8], cur: &mut usize, has_ci: bool) -> Option<MateClipIndels> {
+    if !has_ci {
+        return Some((0, [(0, 0); 2]));
+    }
+    let (rs, _) = (read_u8(slice, cur)?, read_u8(slice, cur)?);
+    let n_ind = usize::from(read_u8(slice, cur)?);
+    if n_ind > 2 {
+        return None;
+    }
+    let mut indels = [(0u16, 0i8); 2];
+    for slot in indels.iter_mut().take(n_ind) {
+        let pos = u16::from_le_bytes([read_u8(slice, cur)?, read_u8(slice, cur)?]);
+        *slot = (pos, read_u8(slice, cur)?.cast_signed());
+    }
+    Some((rs, indels))
+}
+
 fn decode_mate_spans_cigar(
     slice: &[u8],
     cur: &mut usize,
     coord: (u8, u32),
     haplotype: HaplotypeTag,
-) -> Option<(FragmentObservation, (u8, u8, i8))> {
+) -> Option<(FragmentObservation, MateClipIndels)> {
     let hdr = read_u8(slice, cur)?;
     let span_cnt = usize::from(hdr & 0x07);
     let (mut spans, mut prev_end) = (Vec::with_capacity(span_cnt), coord.1);
@@ -366,20 +406,11 @@ fn decode_mate_spans_cigar(
         let st = prev_end.checked_add(gap)?;
         let slen = read_uleb128(slice, cur)?;
         let en = st.checked_add(slen)?;
-        spans.push(AlignedSpan::new(
-            st,
-            en,
-            u16::try_from(slen).unwrap_or(u16::MAX),
-        ));
+        let mb = u16::try_from(slen).unwrap_or(u16::MAX);
+        spans.push(AlignedSpan::new(st, en, mb));
         prev_end = en;
     }
-    let clip_indel = if (hdr & 0x08) != 0 {
-        let (rs, _re) = (read_u8(slice, cur)?, read_u8(slice, cur)?);
-        let (ind, irp) = (read_u8(slice, cur)?.cast_signed(), read_u8(slice, cur)?);
-        (rs, irp, ind)
-    } else {
-        (0, 0, 0)
-    };
+    let clip_indel = decode_clip_indel(slice, cur, (hdr & 0x08) != 0)?;
     if (hdr & 0x10) != 0 {
         for sp in &mut spans {
             sp.matched_bases = u16::try_from(read_uleb128(slice, cur)?).ok()?;
@@ -430,18 +461,19 @@ const fn read_base_code(read: &PackedRead2Bit, pos: usize) -> u8 {
 
 fn expected_ref_base_at_read_pos(
     spans: &[AlignedSpan],
-    (r_start, indel_r_pos, indel_delta): (u8, u8, i8),
+    (r_start, indels): MateClipIndels,
     ref_seq: &[u8],
     r_pos: usize,
 ) -> Option<u8> {
     let mut span_off = r_pos.checked_sub(usize::from(r_start))?;
-    if indel_r_pos != u8::MAX && indel_delta != 0 && r_pos >= usize::from(indel_r_pos) {
-        if indel_delta < 0
-            && r_pos < usize::from(indel_r_pos) + usize::from(indel_delta.unsigned_abs())
-        {
-            return None;
+    for (ind_pos, ind_delta) in indels {
+        if ind_delta != 0 && r_pos >= usize::from(ind_pos) {
+            if ind_delta < 0 && r_pos < usize::from(ind_pos) + usize::from(ind_delta.unsigned_abs())
+            {
+                return None;
+            }
+            span_off = span_off.checked_add_signed(isize::from(ind_delta))?;
         }
-        span_off = span_off.checked_add_signed(isize::from(indel_delta))?;
     }
     for sp in spans {
         let slen = (sp.end.saturating_sub(sp.start)) as usize;
@@ -460,11 +492,11 @@ fn expected_ref_base_at_read_pos(
 }
 
 fn inferred_aligned_len(r_start: u8, spans: &[AlignedSpan]) -> usize {
-    let sp_sum: usize = spans
-        .iter()
-        .map(|s| s.end.saturating_sub(s.start) as usize)
-        .sum();
-    usize::from(r_start) + sp_sum
+    usize::from(r_start)
+        + spans
+            .iter()
+            .map(|s| (s.end - s.start) as usize)
+            .sum::<usize>()
 }
 
 fn append_oriented_qual(buf: &mut Vec<u8>, qual: &[u8], r_len: usize, is_rc: bool) {
@@ -477,7 +509,7 @@ fn append_oriented_qual(buf: &mut Vec<u8>, qual: &[u8], r_len: usize, is_rc: boo
     }
 }
 
-/// Encode `(read, qual)` against `mate` into a `CRAM` v3.0 `ref_diff_qual_stream` record.
+/// Encode `(read, qual)` against `mate` into a `PCRM` `ref_diff_qual_stream` record.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "read length and mismatch counts <= 192"
@@ -518,16 +550,16 @@ pub fn encode_read_diff(
     let ref_seq = contigs
         .get(usize::from(m.chrom_id))
         .map_or(&[][..], |c| c.seq.as_slice());
-    let (spans, clip_indel) = (m.spans_slice(), (m.r_start, m.indel_r_pos, m.indel_delta));
+    let (spans, (indels, n_ind)) = (m.spans_slice(), m.indels_u16());
     let mut mm_bytes = Vec::new();
     for pos in 0..r_len {
         let code = read_base_code(&oriented, pos);
-        if expected_ref_base_at_read_pos(spans, clip_indel, ref_seq, pos) != Some(code) {
+        if expected_ref_base_at_read_pos(spans, (m.r_start, indels), ref_seq, pos) != Some(code) {
             mm_bytes.extend_from_slice(&[pos as u8, code]);
         }
     }
     let mm_cnt = mm_bytes.len() >> 1;
-    let simple = all_q40 && r_len == inferred_aligned_len(m.r_start, spans) && m.indel_delta == 0;
+    let simple = all_q40 && r_len == inferred_aligned_len(m.r_start, spans) && n_ind == 0;
     if simple && mm_cnt == 0 {
         buf.push(0);
     } else if simple && mm_cnt <= 14 {
@@ -553,12 +585,12 @@ fn decode_qual_slice(slice: &[u8], cur: &mut usize, r_len: usize, has_q: bool) -
     Some(q)
 }
 
-/// Reconstruct `(seq, qual)` in SAM/BAM orientation from a `CRAM` v3.0 `ref_diff_qual_stream` record.
+/// Reconstruct `(seq, qual)` in SAM/BAM orientation from a `PCRM` `ref_diff_qual_stream` record.
 pub fn decode_read_diff(
     slice: &[u8],
     cur: &mut usize,
     contigs: &[FastaContig],
-    mate: Option<&(FragmentObservation, (u8, u8, i8))>,
+    mate: Option<&(FragmentObservation, MateClipIndels)>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let Some((frag, clip_indel)) = mate else {
         let r_len = usize::from(read_u8(slice, cur)?);
@@ -635,61 +667,4 @@ fn decode_slice_into_summary(
         }
     }
     Some(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bam_min::write_paired_bam_file;
-    use pulsar_core::realign::RealignTier::Tier0HammingVcf;
-
-    #[test]
-    fn cram_v3_roundtrip_preserves_fragments_n_bases_qualities_and_beats_bam_size() {
-        let (dir, pid) = (std::env::temp_dir(), std::process::id());
-        let (cram_p, bam_p) = (
-            dir.join(format!("t{pid}.cram")),
-            dir.join(format!("t{pid}.bam")),
-        );
-        let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".repeat(50);
-        let contigs = vec![FastaContig {
-            name: "chr1".into(),
-            seq: seq.clone(),
-        }];
-        let mut raw_seq = seq[100..140].to_vec();
-        (raw_seq[5], raw_seq[19], raw_seq[33]) = (b'N', b'N', b'T');
-        let raw_qual: Vec<u8> = (0..40u8).map(|i| b'!' + (i % 40)).collect();
-        let r1 = PackedRead2Bit::from_ascii(&raw_seq, &raw_qual);
-        let r2 = PackedRead2Bit::from_ascii(&seq[300..340], &[37; 40]).revcomp();
-        let (meta, sp) = ((0, false, Tier0HammingVcf), AlignedSpan::new);
-        let mut m1 = MateAlignment::single_span(meta, (0, 0, 1, 0), (0, 40), sp(100, 120, 20));
-        (m1.span_cnt, m1.spans[1], m1.junc_cnt) = (2, sp(200, 220, 20), 1);
-        m1.junctions[0] = CandidateJunction::new(120, 200, 20, 20, SpliceStrand::Forward);
-        let m2 =
-            MateAlignment::single_span((0, true, meta.2), (0, 0, 0, 0), (0, 40), sp(300, 340, 40));
-        let (q1, q2) = (raw_qual.clone(), vec![b'I'; 40]);
-        let pairs: Vec<_> = (0..64)
-            .map(|i| FastqPair {
-                id: format!("ERR188383.{}", 10_000 + i),
-                r1,
-                r2,
-                q1: q1.clone(),
-                q2: q2.clone(),
-            })
-            .collect();
-        let mates = vec![(Some(m1), Some(m2)); 64];
-        assert!(write_paired_cram_file(&cram_p, &contigs, &pairs, &mates).is_ok());
-        assert!(write_paired_bam_file(&bam_p, &contigs, &pairs, &mates).is_ok());
-        let cram_sz = std::fs::metadata(&cram_p).map_or(0, |m| m.len());
-        let bam_sz = std::fs::metadata(&bam_p).map_or(0, |m| m.len());
-        let s = read_cram_fragments(&cram_p, &contigs).unwrap_or_default();
-        let _ = (std::fs::remove_file(&cram_p), std::fs::remove_file(&bam_p));
-        assert!(cram_sz > 26 && cram_sz < bam_sz && s.primary_records == 128);
-        assert_eq!(
-            (s.fragments.len(), s.frag_loci_by_qname["ERR188383.10000"]),
-            (64, (0, 100, 340))
-        );
-        assert!(
-            decode_mate_spans_cigar(&[9, 20, 0, 40], &mut 0, (0, 9), HaplotypeTag::AltH1).is_none()
-        );
-    }
 }

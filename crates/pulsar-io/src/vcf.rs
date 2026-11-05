@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use pulsar_core::phasing::{AlleleSpecificJunction, DiscoveredRnaVariant};
+use pulsar_core::phasing::{AlleleSpecificJunction, DiscoveredRnaVariant, VariantClass};
+use pulsar_core::phasing_indel::DiscoveredRnaIndel;
 use pulsar_core::splicing::SpliceStrand;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -51,26 +52,15 @@ pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
 }
 
 fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
-    let mut cols = row.split('\t');
-    let (Some(chrom), Some(pos_str), Some(_id), Some(ref_s), Some(alt_s)) = (
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-        cols.next(),
-    ) else {
+    let cols: Vec<&str> = row.split('\t').collect();
+    if cols.len() < 5 {
         return;
-    };
-    let filter_col = cols.nth(1).unwrap_or(".");
+    }
+    let (chrom, pos_str, ref_s, alt_s) = (cols[0], cols[1], cols[3], cols[4]);
+    let filter_col = cols.get(6).copied().unwrap_or(".");
     if !matches!(filter_col, "PASS" | "." | "") {
         return;
     }
-    let fmt = cols.nth(1);
-    let sample_col = if fmt.is_some_and(|f| f == "GT" || f.starts_with("GT:")) {
-        cols.next()
-    } else {
-        None
-    };
     let Ok(pos_1b) = pos_str.parse::<u32>() else {
         return;
     };
@@ -78,8 +68,18 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
         return;
     }
     let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
-    if let Some(sample) = sample_col.filter(|s| !s.is_empty()) {
-        let gt = sample.split(':').next().unwrap_or("").trim();
+    if cols.len() >= 10 {
+        let Some(gt_idx) = cols[8].split(':').position(|k| k == "GT") else {
+            return;
+        };
+        let Some(gt) = cols[9]
+            .split(':')
+            .nth(gt_idx)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
         let phased = gt.contains('|');
         let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
         let a1 = parts.next().flatten().unwrap_or(0);
@@ -91,7 +91,7 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
                 insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), on_h2));
             }
         }
-    } else {
+    } else if cols.len() < 9 {
         for alt in alt_s.split(',').filter(|a| is_valid_alt(a)) {
             insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes(), false));
         }
@@ -134,15 +134,30 @@ fn insert_vcf_alleles(
     }
 }
 
-/// Format natively discovered & phased RNA-seq variants as a standard VCF v4.3 document.
-#[must_use]
-pub fn format_phased_vcf(
-    contig_names: &[String],
-    sample_name: &str,
-    variants: &[DiscoveredRnaVariant],
-) -> String {
-    let mut s = String::with_capacity(1_024 + variants.len() * 96);
+#[derive(Copy, Clone)]
+enum PhasedVcfRow<'a> {
+    Snv(&'a DiscoveredRnaVariant),
+    Indel(&'a DiscoveredRnaIndel),
+}
+
+impl PhasedVcfRow<'_> {
+    const fn sort_key(self) -> (u8, u32, u8) {
+        match self {
+            Self::Snv(v) => (v.chrom_id, v.pos_0b, 0),
+            Self::Indel(v) => (v.chrom_id, v.pos_0b, 1),
+        }
+    }
+}
+
+fn push_phased_vcf_header(s: &mut String, contigs: &[(String, usize)], sample_name: &str) {
     s.push_str("##fileformat=VCFv4.3\n##source=PULSAR\n");
+    for (name, len) in contigs {
+        if *len > 0 {
+            let _ = writeln!(s, "##contig=<ID={name},length={len}>");
+        } else {
+            let _ = writeln!(s, "##contig=<ID={name}>");
+        }
+    }
     s.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
     s.push_str("##FILTER=<ID=RNA_EDIT,Description=\"Post-transcriptional ADAR A-to-I or APOBEC C-to-U RNA editing site\">\n");
     s.push_str("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Clean exonic read depth\">\n");
@@ -150,7 +165,7 @@ pub fn format_phased_vcf(
         "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
     );
     s.push_str("##INFO=<ID=PS,Number=1,Type=Integer,Description=\"1-based Phase Set anchor coordinate\">\n");
-    s.push_str("##INFO=<ID=VC,Number=1,Type=String,Description=\"Variant class: GERMLINE_HET, RNA_EDIT_ATOI, RNA_EDIT_CTOU\">\n");
+    s.push_str("##INFO=<ID=VC,Number=1,Type=String,Description=\"Variant class: GERMLINE_HET, GERMLINE_INDEL, RNA_EDIT_ATOI, RNA_EDIT_CTOU\">\n");
     s.push_str("##INFO=<ID=R2,Number=1,Type=Float,Description=\"Pairwise haplotype linkage concordance R^2\">\n");
     s.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype (0|1 or 1|0 when phased; 0/1 when singleton)\">\n");
     s.push_str("##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase Set identifier\">\n");
@@ -159,41 +174,98 @@ pub fn format_phased_vcf(
     );
     s.push_str("##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths (ref,alt)\">\n");
     s.push_str(
+        "##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
+    );
+    s.push_str(
         "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Phred-scaled Genotype Quality\">\n",
     );
     let _ = writeln!(
         s,
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}"
     );
-    for v in variants {
-        let cname = contig_names
-            .get(v.chrom_id as usize)
-            .map_or("unknown", String::as_str);
-        let pos_1b = v.pos_0b + 1;
-        let r_ch = v.ref_base as char;
-        let a_ch = v.alt_base as char;
-        let vc_str = v.class.as_vcf_str();
-        let (gt, ps_fmt, ps_info) = if let Some(ps) = v.phase_set_1b {
-            let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
-            (gt_s, ps.to_string(), format!(";PS={ps}"))
-        } else if v.class == pulsar_core::phasing::VariantClass::GermlineHomAlt {
-            ("1/1", ".".to_owned(), String::new())
-        } else {
-            ("0/1", ".".to_owned(), String::new())
-        };
-        let filt = match v.class {
-            pulsar_core::phasing::VariantClass::GermlineHet
-            | pulsar_core::phasing::VariantClass::GermlineHomAlt => "PASS",
-            pulsar_core::phasing::VariantClass::RnaEditAtoI
-            | pulsar_core::phasing::VariantClass::RnaEditCtoU => "RNA_EDIT",
-        };
-        let _ = writeln!(
-            s,
-            "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\t{filt}\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:GQ\t{gt}:{ps_fmt}:{}:{},{}:{}",
-            v.gq, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.gq
-        );
+}
+
+fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &DiscoveredRnaVariant) {
+    let cname = contigs
+        .get(v.chrom_id as usize)
+        .map_or("unknown", |(n, _)| n.as_str());
+    let pos_1b = v.pos_0b + 1;
+    let r_ch = v.ref_base as char;
+    let a_ch = v.alt_base as char;
+    let vc_str = v.class.as_vcf_str();
+    let (gt, ps_fmt, ps_info) = if let Some(ps) = v.phase_set_1b {
+        let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
+        (gt_s, ps.to_string(), format!(";PS={ps}"))
+    } else if v.class == VariantClass::GermlineHomAlt {
+        ("1/1", ".".to_owned(), String::new())
+    } else {
+        ("0/1", ".".to_owned(), String::new())
+    };
+    let filt = match v.class {
+        VariantClass::GermlineHet | VariantClass::GermlineHomAlt => "PASS",
+        VariantClass::RnaEditAtoI | VariantClass::RnaEditCtoU => "RNA_EDIT",
+    };
+    let _ = writeln!(
+        s,
+        "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\t{filt}\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:AF:GQ\t{gt}:{ps_fmt}:{}:{},{}:{:.4}:{}",
+        v.gq, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.af, v.gq
+    );
+}
+
+fn push_phased_indel_row(s: &mut String, contigs: &[(String, usize)], v: &DiscoveredRnaIndel) {
+    let cname = contigs
+        .get(v.chrom_id as usize)
+        .map_or("unknown", |(n, _)| n.as_str());
+    let pos_1b = v.pos_0b + 1;
+    let ref_s = String::from_utf8_lossy(&v.ref_allele);
+    let alt_s = String::from_utf8_lossy(&v.alt_allele);
+    let (gt, ps_fmt, ps_info) = if let Some(ps) = v.phase_set_1b {
+        let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
+        (gt_s, ps.to_string(), format!(";PS={ps}"))
+    } else {
+        ("0/1", ".".to_owned(), String::new())
+    };
+    let _ = writeln!(
+        s,
+        "{cname}\t{pos_1b}\t.\t{ref_s}\t{alt_s}\t{}\tPASS\tDP={};AF={:.4}{ps_info};VC=GERMLINE_INDEL\tGT:PS:DP:AD:AF:GQ\t{gt}:{ps_fmt}:{}:{},{}:{:.4}:{}",
+        v.gq, v.depth, v.af, v.depth, v.ref_count, v.alt_count, v.af, v.gq
+    );
+}
+
+/// Format natively discovered & phased RNA-seq SNVs and indels as a standard VCF v4.3 document.
+#[must_use]
+pub fn format_phased_vcf_with_indels(
+    variants: &[DiscoveredRnaVariant],
+    indels: &[DiscoveredRnaIndel],
+    contigs: &[(String, usize)],
+    sample_name: &str,
+) -> String {
+    let mut s = String::with_capacity(1_024 + (variants.len() + indels.len()) * 96);
+    push_phased_vcf_header(&mut s, contigs, sample_name);
+    let mut rows: Vec<PhasedVcfRow<'_>> = variants
+        .iter()
+        .map(PhasedVcfRow::Snv)
+        .chain(indels.iter().map(PhasedVcfRow::Indel))
+        .collect();
+    rows.sort_by_key(|r| r.sort_key());
+    for row in rows {
+        match row {
+            PhasedVcfRow::Snv(v) => push_phased_snv_row(&mut s, contigs, v),
+            PhasedVcfRow::Indel(v) => push_phased_indel_row(&mut s, contigs, v),
+        }
     }
     s
+}
+
+/// Format natively discovered & phased RNA-seq variants as a standard VCF v4.3 document.
+#[must_use]
+pub fn format_phased_vcf(
+    contig_names: &[String],
+    sample_name: &str,
+    variants: &[DiscoveredRnaVariant],
+) -> String {
+    let contigs: Vec<(String, usize)> = contig_names.iter().map(|n| (n.clone(), 0)).collect();
+    format_phased_vcf_with_indels(variants, &[], &contigs, sample_name)
 }
 
 /// Format Allele-Specific Splicing Junctions (`ASJ`) as a deterministic 16-column TSV.
@@ -230,4 +302,61 @@ pub fn format_asj_tsv(contig_names: &[String], rows: &[AlleleSpecificJunction]) 
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcf_dp_gt_format_and_phased_indels_with_contigs() {
+        let mut set = VcfVariantSet::default();
+        parse_vcf_row("chr1\t10\t.\tA\tG\t60\tPASS\t.\tDP:GT\t12:0/0", &mut set);
+        assert!(set.snps_by_chrom.is_empty());
+        parse_vcf_row("chr1\t20\t.\tC\tT\t60\tPASS\t.\tDP:GT\t12:0/1", &mut set);
+        assert_eq!(set.snps_by_chrom["chr1"], vec![(19, b'C', b'T')]);
+
+        let snv = DiscoveredRnaVariant {
+            chrom_id: 0,
+            pos_0b: 200,
+            ref_base: b'A',
+            alt_base: b'G',
+            ref_count: 6,
+            alt_count: 6,
+            depth: 12,
+            af: 0.5,
+            gq: 99,
+            strand: SpliceStrand::Forward,
+            class: VariantClass::GermlineHet,
+            phase_set_1b: Some(101),
+            alt_on_hap1: true,
+            linkage_r2: 1.0,
+        };
+        let ind = DiscoveredRnaIndel {
+            chrom_id: 0,
+            pos_0b: 100,
+            ref_allele: b"ATG".to_vec(),
+            alt_allele: b"A".to_vec(),
+            delta_len: -2,
+            is_frameshift: true,
+            ref_count: 5,
+            alt_count: 5,
+            depth: 10,
+            af: 0.5,
+            gq: 60,
+            strand: SpliceStrand::Forward,
+            phase_set_1b: Some(101),
+            alt_on_hap1: false,
+        };
+        let contigs = vec![("chr1".to_owned(), 5000), ("chr2".to_owned(), 0)];
+        let vcf = format_phased_vcf_with_indels(&[snv], &[ind], &contigs, "S1");
+        assert!(vcf.contains("##contig=<ID=chr1,length=5000>\n"));
+        assert!(vcf.contains("##contig=<ID=chr2>\n"));
+        let rows: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with("chr1\t101\t.\tATG\tA\t60\tPASS\t"));
+        assert!(rows[0].contains("\tGT:PS:DP:AD:AF:GQ\t0|1:101:10:5,5:0.5000:60"));
+        assert!(rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t"));
+        assert!(rows[1].contains("\tGT:PS:DP:AD:AF:GQ\t1|0:101:12:6,6:0.5000:99"));
+    }
 }
