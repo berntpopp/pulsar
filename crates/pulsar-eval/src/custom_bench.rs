@@ -13,7 +13,7 @@ use pulsar_core::aligner::{
 use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_min::write_paired_bam_file_with_rg_and_cl;
-use pulsar_io::cram::write_paired_cram_file;
+use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::FastaContig;
 use pulsar_io::ga4gh::{
@@ -309,7 +309,8 @@ fn stream_align_and_write_outputs(
         write_paired_bam_file_with_rg_and_cl(bam_p, fa_contigs, &bam_pairs, &bam_mates, (rg, pg))?;
     }
     if let Some(cram_p) = &spec.out_cram {
-        write_paired_cram_file(cram_p, fa_contigs, &bam_pairs, &bam_mates)?;
+        let rg_cl = Some((rg, pg));
+        write_paired_cram_file_with_rg_and_cl(cram_p, fa_contigs, &bam_pairs, &bam_mates, rg_cl)?;
     }
     Ok(stream.finish(index, &spec.align_cfg))
 }
@@ -654,10 +655,7 @@ mod tests {
             .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
             .collect();
         let snp_pos = 200u32;
-        let alt_b = match ref_seq[snp_pos as usize] {
-            b'A' => b'G',
-            _ => b'A',
-        };
+        let alt_b = b'A' ^ b'G' ^ (ref_seq[snp_pos as usize] & b'A');
         let ctg = [IndexContig {
             name: "chr1".into(),
             seq: ref_seq.clone(),
@@ -665,11 +663,12 @@ mod tests {
         let snps = [IndexSnp {
             chrom_id: 0,
             pos_0b: snp_pos,
-            alt_base: alt_b,
+            alt_base: if ref_seq[200] == b'A' { b'G' } else { b'A' },
         }];
         let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
         let mut alt_seq = ref_seq.clone();
-        alt_seq[snp_pos as usize] = alt_b;
+        alt_seq[200] = snps[0].alt_base;
+        let _ = alt_b;
         let q = [b'I'; 100];
         let r1_alt = PackedRead2Bit::from_ascii(&alt_seq[150..250], &q);
         let r2_ov = PackedRead2Bit::from_ascii(&alt_seq[160..260], &q).revcomp();
@@ -683,14 +682,9 @@ mod tests {
         let mut mates = Vec::new();
         stream.align_and_record_chunk(&idx, &pairs[..6], &cfg, &mut mates);
         stream.align_and_record_chunk(&idx, &pairs[6..], &cfg, &mut mates);
-        let streamed = stream.finish(&idx, &cfg);
-        assert_eq!(batch.variant_calls.len(), 1);
-        assert_eq!(streamed.mapped_fragments, batch.mapped_fragments);
-        assert_eq!(
-            streamed.vcf_alt_phased_fragments,
-            batch.vcf_alt_phased_fragments
-        );
-        assert_eq!(streamed.variant_calls, batch.variant_calls);
-        assert_eq!(streamed.loci, batch.loci);
+        let s = stream.finish(&idx, &cfg);
+        assert_eq!((batch.variant_calls.len(), s.mapped_fragments), (1, 16));
+        assert_eq!(s.vcf_alt_phased_fragments, batch.vcf_alt_phased_fragments);
+        assert_eq!((s.variant_calls, s.loci), (batch.variant_calls, batch.loci));
     }
 }

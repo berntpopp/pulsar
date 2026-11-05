@@ -6,7 +6,7 @@ use std::process::Command;
 
 use pulsar_core::phasing::NativePhasingReport;
 use pulsar_io::error::IoError;
-use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
+use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -557,9 +557,10 @@ pub fn write_hg002_artifacts(
         })
     };
     let query_vcf = raw_dir.join("HG002_pulsar_phased.vcf");
+    let contigs: Vec<(String, usize)> = contig_names.iter().map(|n| (n.clone(), 0usize)).collect();
     write_one(
         &query_vcf,
-        format_phased_vcf(contig_names, "HG002", &ph.variants),
+        format_phased_vcf_with_indels(&ph.variants, &ph.indels, &contigs, "HG002"),
     )?;
     write_one(
         &raw_dir.join("HG002_pulsar_asj.tsv"),

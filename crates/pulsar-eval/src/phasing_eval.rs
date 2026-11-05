@@ -9,7 +9,7 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::phasing::{AsjClass, NativePhasingReport, PhasingConfig};
 use pulsar_io::fastq::read_long_fastq;
-use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf};
+use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -319,7 +319,10 @@ pub fn write_optional_phasing_outputs(
     out_asj: Option<&Path>,
 ) -> Result<(), EvalError> {
     if let Some(vp) = out_phased_vcf {
-        let body = format_phased_vcf(contig_names, "SAMPLE_1", &ph_rep.variants);
+        let contigs: Vec<(String, usize)> =
+            contig_names.iter().map(|n| (n.clone(), 0usize)).collect();
+        let body =
+            format_phased_vcf_with_indels(&ph_rep.variants, &ph_rep.indels, &contigs, "SAMPLE_1");
         std::fs::write(vp, body).map_err(|source| pulsar_io::error::IoError::File {
             path: vp.to_path_buf(),
             source,
