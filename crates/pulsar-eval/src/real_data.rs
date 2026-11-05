@@ -284,7 +284,7 @@ pub fn load_transcripts(
     gtf: &Path,
     map: &FxHashMap<String, u8>,
 ) -> Result<(Vec<IndexTranscript>, Vec<QuantTranscript>), EvalError> {
-    let (tx_models, _) = read_gtf_transcripts(gtf)?;
+    let tx_models = read_gtf_transcripts(gtf)?;
     let q_txs = to_quant_transcripts(&tx_models, map);
     let idx_txs = q_txs
         .iter()
@@ -369,11 +369,12 @@ pub fn evaluate_star_concordance(
     compute_locus_agreement(iter, star_loci, 100)
 }
 
-/// Compare PULSAR short-read splice junctions (`Fraser2JaccardRow`) against `STAR` oracle BAM junctions (`#7`).
+/// Compare PULSAR splice junctions (`Fraser2JaccardRow`) against oracle BAM junctions filtered by `keep_oracle`.
 #[must_use]
-pub fn compare_junction_sets(
+pub fn compare_junction_sets_filtered(
     jaccard_rows: &[Fraser2JaccardRow],
     oracle_frags: &[FragmentObservation],
+    mut keep_oracle: impl FnMut(&pulsar_core::splicing::CandidateJunction) -> bool,
 ) -> JunctionSetComparison {
     let mut pulsar_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
     for r in jaccard_rows {
@@ -384,12 +385,23 @@ pub fn compare_junction_sets(
     let mut oracle_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
     for f in oracle_frags {
         for j in &f.junctions {
-            if j.left_anchor >= 5 && j.right_anchor >= 5 {
+            if keep_oracle(j) {
                 oracle_set.insert((f.chrom_id, j.donor_pos, j.acceptor_pos));
             }
         }
     }
     compute_junction_set_comparison(&pulsar_set, &oracle_set)
+}
+
+/// Compare PULSAR short-read splice junctions (`Fraser2JaccardRow`) against `STAR` oracle BAM junctions (`#7`).
+#[must_use]
+pub fn compare_junction_sets(
+    jaccard_rows: &[Fraser2JaccardRow],
+    oracle_frags: &[FragmentObservation],
+) -> JunctionSetComparison {
+    compare_junction_sets_filtered(jaccard_rows, oracle_frags, |j| {
+        j.left_anchor >= 5 && j.right_anchor >= 5
+    })
 }
 
 fn filter_bam_for_sampled_pairs(

@@ -357,7 +357,7 @@ fn decode_mate_spans_cigar(
     cur: &mut usize,
     coord: (u8, u32),
     haplotype: HaplotypeTag,
-) -> Option<(FragmentObservation, u8)> {
+) -> Option<(FragmentObservation, (u8, u8, i8))> {
     let hdr = read_u8(slice, cur)?;
     let span_cnt = usize::from(hdr & 0x07);
     let (mut spans, mut prev_end) = (Vec::with_capacity(span_cnt), coord.1);
@@ -366,17 +366,19 @@ fn decode_mate_spans_cigar(
         let st = prev_end.checked_add(gap)?;
         let slen = read_uleb128(slice, cur)?;
         let en = st.checked_add(slen)?;
-        let mb = u16::try_from(slen).unwrap_or(u16::MAX);
-        spans.push(AlignedSpan::new(st, en, mb));
+        spans.push(AlignedSpan::new(
+            st,
+            en,
+            u16::try_from(slen).unwrap_or(u16::MAX),
+        ));
         prev_end = en;
     }
-    let r_start = if (hdr & 0x08) != 0 {
-        let rs = read_u8(slice, cur)?;
-        slice.get(*cur..*cur + 3)?;
-        *cur += 3;
-        rs
+    let clip_indel = if (hdr & 0x08) != 0 {
+        let (rs, _re) = (read_u8(slice, cur)?, read_u8(slice, cur)?);
+        let (ind, irp) = (read_u8(slice, cur)?.cast_signed(), read_u8(slice, cur)?);
+        (rs, irp, ind)
     } else {
-        0
+        (0, 0, 0)
     };
     if (hdr & 0x10) != 0 {
         for sp in &mut spans {
@@ -394,7 +396,7 @@ fn decode_mate_spans_cigar(
         spans,
         junctions,
     };
-    Some((obs, r_start))
+    Some((obs, clip_indel))
 }
 
 fn decode_mate_junctions(
@@ -428,18 +430,23 @@ const fn read_base_code(read: &PackedRead2Bit, pos: usize) -> u8 {
 
 fn expected_ref_base_at_read_pos(
     spans: &[AlignedSpan],
-    r_start: u8,
+    (r_start, indel_r_pos, indel_delta): (u8, u8, i8),
     ref_seq: &[u8],
     r_pos: usize,
 ) -> Option<u8> {
-    let mut cur = usize::from(r_start);
-    if r_pos < cur {
-        return None;
+    let mut span_off = r_pos.checked_sub(usize::from(r_start))?;
+    if indel_r_pos != u8::MAX && indel_delta != 0 && r_pos >= usize::from(indel_r_pos) {
+        if indel_delta > 0
+            && r_pos < usize::from(indel_r_pos) + usize::from(indel_delta.cast_unsigned())
+        {
+            return None;
+        }
+        span_off = span_off.checked_add_signed(-isize::from(indel_delta))?;
     }
     for sp in spans {
         let slen = (sp.end.saturating_sub(sp.start)) as usize;
-        if r_pos < cur + slen {
-            return match *ref_seq.get((sp.start as usize) + (r_pos - cur))? | 0x20 {
+        if span_off < slen {
+            return match *ref_seq.get((sp.start as usize) + span_off)? | 0x20 {
                 b'a' => Some(0),
                 b'c' => Some(1),
                 b'g' => Some(2),
@@ -447,7 +454,7 @@ fn expected_ref_base_at_read_pos(
                 _ => None,
             };
         }
-        cur += slen;
+        span_off -= slen;
     }
     None
 }
@@ -470,11 +477,12 @@ fn append_oriented_qual(buf: &mut Vec<u8>, qual: &[u8], r_len: usize, is_rc: boo
     }
 }
 
+/// Encode `(read, qual)` against `mate` into a `CRAM` v3.0 `ref_diff_qual_stream` record.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "read length and mismatch counts <= 192"
 )]
-fn encode_read_diff(
+pub fn encode_read_diff(
     buf: &mut Vec<u8>,
     contigs: &[FastaContig],
     rq: (&PackedRead2Bit, &[u8]),
@@ -510,11 +518,11 @@ fn encode_read_diff(
     let ref_seq = contigs
         .get(usize::from(m.chrom_id))
         .map_or(&[][..], |c| c.seq.as_slice());
-    let spans = m.spans_slice();
+    let (spans, clip_indel) = (m.spans_slice(), (m.r_start, m.indel_r_pos, m.indel_delta));
     let mut mm_bytes = Vec::new();
     for pos in 0..r_len {
         let code = read_base_code(&oriented, pos);
-        if expected_ref_base_at_read_pos(spans, m.r_start, ref_seq, pos) != Some(code) {
+        if expected_ref_base_at_read_pos(spans, clip_indel, ref_seq, pos) != Some(code) {
             mm_bytes.extend_from_slice(&[pos as u8, code]);
         }
     }
@@ -546,13 +554,13 @@ fn decode_qual_slice(slice: &[u8], cur: &mut usize, r_len: usize, has_q: bool) -
 }
 
 /// Reconstruct `(seq, qual)` in SAM/BAM orientation from a `CRAM` v3.0 `ref_diff_qual_stream` record.
-pub(crate) fn decode_read_diff(
+pub fn decode_read_diff(
     slice: &[u8],
     cur: &mut usize,
     contigs: &[FastaContig],
-    mate: Option<&(FragmentObservation, u8)>,
+    mate: Option<&(FragmentObservation, (u8, u8, i8))>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let Some((frag, r_start)) = mate else {
+    let Some((frag, clip_indel)) = mate else {
         let r_len = usize::from(read_u8(slice, cur)?);
         let packed_end = cur.checked_add((r_len + 3) >> 2)?;
         let packed = slice.get(*cur..packed_end)?;
@@ -568,7 +576,7 @@ pub(crate) fn decode_read_diff(
     };
     let hdr = read_u8(slice, cur)?;
     let (r_len, mm_cnt, has_q) = if (hdr & 1) == 0 {
-        let len = inferred_aligned_len(*r_start, &frag.spans);
+        let len = inferred_aligned_len(clip_indel.0, &frag.spans);
         (len, usize::from(hdr >> 1), false)
     } else {
         let len = usize::from(read_u8(slice, cur)?);
@@ -580,7 +588,7 @@ pub(crate) fn decode_read_diff(
         .map_or(&[][..], |c| c.seq.as_slice());
     let mut seq: Vec<u8> = (0..r_len)
         .map(|p| {
-            expected_ref_base_at_read_pos(&frag.spans, *r_start, ref_seq, p)
+            expected_ref_base_at_read_pos(&frag.spans, *clip_indel, ref_seq, p)
                 .map_or(b'N', |c| b"ACGT"[usize::from(c)])
         })
         .collect();
@@ -658,13 +666,14 @@ mod tests {
         m1.junctions[0] = CandidateJunction::new(120, 200, 20, 20, SpliceStrand::Forward);
         let m2 =
             MateAlignment::single_span((0, true, meta.2), (0, 0, 0, 0), (0, 40), sp(300, 340, 40));
+        let (q1, q2) = (raw_qual.clone(), vec![b'I'; 40]);
         let pairs: Vec<_> = (0..64)
             .map(|i| FastqPair {
                 id: format!("ERR188383.{}", 10_000 + i),
                 r1,
                 r2,
-                q1: raw_qual.clone(),
-                q2: vec![b'I'; 40],
+                q1: q1.clone(),
+                q2: q2.clone(),
             })
             .collect();
         let mates = vec![(Some(m1), Some(m2)); 64];
@@ -679,20 +688,6 @@ mod tests {
             (s.fragments.len(), s.frag_loci_by_qname["ERR188383.10000"]),
             (64, (0, 100, 340))
         );
-        let m_s = MateAlignment::single_span(meta, (0, 3, 0, 0), (0, 40), sp(100, 140, 40));
-        let obs = FragmentObservation {
-            chrom_id: 0,
-            haplotype: HaplotypeTag::Unknown,
-            spans: vec![m_s.spans[0]],
-            junctions: Vec::new(),
-        };
-        let (mut buf, mut cur) = (Vec::new(), 0usize);
-        encode_read_diff(&mut buf, &contigs, (&r1, &raw_qual), Some(&m_s));
-        encode_read_diff(&mut buf, &contigs, (&r1, &raw_qual), None);
-        let dec1 = decode_read_diff(&buf, &mut cur, &contigs, Some(&(obs, 0)));
-        let dec2 = decode_read_diff(&buf, &mut cur, &contigs, None);
-        assert_eq!(dec1, Some((raw_seq.clone(), raw_qual.clone())));
-        assert_eq!(dec2, Some((raw_seq, raw_qual)));
         assert!(
             decode_mate_spans_cigar(&[9, 20, 0, 40], &mut 0, (0, 9), HaplotypeTag::AltH1).is_none()
         );

@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use pulsar_core::aligner::{IndexSnp, MateAlignment};
+use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{Fraser2CohortOutlier, SpliceStrand};
 use serde::{Deserialize, Serialize};
@@ -253,8 +254,8 @@ pub fn format_sam_header_with_rg_and_cl(
     command_line: Option<&str>,
 ) -> String {
     let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
-    for c in contigs {
-        let curie = ga4gh_sq_curie(&c.seq);
+    let curies: Vec<String> = contigs.par_iter().map(|c| ga4gh_sq_curie(&c.seq)).collect();
+    for (c, curie) in contigs.iter().zip(&curies) {
         let _ = writeln!(out, "@SQ\tSN:{}\tLN:{}\tAN:{curie}", c.name, c.seq.len());
     }
     if let Some(rg) = read_group.map(str::trim).filter(|s| !s.is_empty()) {
@@ -393,16 +394,13 @@ fn resolve_mate_sam_fields<'a>(
         *flag |= 0x0020;
     }
     if m.chrom_id == o.chrom_id {
-        if m.is_proper_pair(o) {
-            *flag |= 0x0002;
-        }
-        let span = i64::from(
-            m.end_pos()
-                .max(o.end_pos())
-                .saturating_sub(m.start_pos().min(o.start_pos())),
-        );
-        let is_left = m.start_pos() < o.start_pos() || (m.start_pos() == o.start_pos() && is_first);
-        ("=", o.start_pos() + 1, if is_left { span } else { -span })
+        let tlen = i64::from(crate::bam_min::compute_pair_tlen(
+            m,
+            Some(o),
+            is_first,
+            flag,
+        ));
+        ("=", o.start_pos() + 1, tlen)
     } else {
         let rnext = chrom_names.get(usize::from(o.chrom_id)).map_or("*", |&s| s);
         (rnext, o.start_pos() + 1, 0)

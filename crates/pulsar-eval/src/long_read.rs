@@ -426,21 +426,9 @@ pub fn compare_junction_sets(
     jaccard_rows: &[Fraser2JaccardRow],
     oracle_frags: &[FragmentObservation],
 ) -> JunctionSetComparison {
-    let mut oracle_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
-    for f in oracle_frags {
-        for j in &f.junctions {
-            if j.acceptor_pos >= j.donor_pos + 50 {
-                oracle_set.insert((f.chrom_id, j.donor_pos, j.acceptor_pos));
-            }
-        }
-    }
-    let mut pulsar_set: FxHashSet<(u8, u32, u32)> = FxHashSet::default();
-    for r in jaccard_rows {
-        if r.split_count > 0 {
-            pulsar_set.insert((r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos()));
-        }
-    }
-    compute_junction_set_comparison(&pulsar_set, &oracle_set)
+    crate::real_data::compare_junction_sets_filtered(jaccard_rows, oracle_frags, |j| {
+        j.acceptor_pos >= j.donor_pos + 50
+    })
 }
 
 #[expect(clippy::cast_precision_loss, reason = "counts fits in f64")]
