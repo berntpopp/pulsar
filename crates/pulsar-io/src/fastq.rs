@@ -61,6 +61,8 @@ pub fn read_long_fastq(
     Ok(out)
 }
 
+type R1Batch = Vec<(String, PackedRead2Bit, Vec<u8>)>;
+
 /// Stream paired-end FASTQ records from `(r1_path, r2_path)` in chunks of at most `chunk_size` pairs.
 ///
 /// # Errors
@@ -69,32 +71,13 @@ pub fn for_each_paired_fastq_chunk_with_ids<E, F>(
     r1_path: &Path,
     r2_path: &Path,
     chunk_size: usize,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<(), E>
 where
     E: From<IoError>,
     F: FnMut(&[FastqPair]) -> Result<(), E>,
 {
-    let (mut rdr1, mut rdr2) = (open_maybe_gzip(r1_path)?, open_maybe_gzip(r2_path)?);
-    let cap = chunk_size.max(1);
-    let mut chunk = Vec::with_capacity(cap);
-    let (mut s1, mut s2) = (FastqLineScratch::default(), FastqLineScratch::default());
-    while let Some(pair) = read_one_fastq_pair(
-        &mut *rdr1,
-        &mut *rdr2,
-        (r1_path, r2_path),
-        (&mut s1, &mut s2),
-    )? {
-        chunk.push(pair);
-        if chunk.len() >= cap {
-            on_chunk(&chunk)?;
-            chunk.clear();
-        }
-    }
-    if !chunk.is_empty() {
-        on_chunk(&chunk)?;
-    }
-    Ok(())
+    stream_paired_fastq(r1_path, r2_path, chunk_size, None, on_chunk)
 }
 
 /// Read up to `max_pairs` paired-end records from plain or `.gz` FASTQ files.
@@ -106,60 +89,162 @@ pub fn read_fastq_pairs(
     r2_path: &Path,
     max_pairs: Option<usize>,
 ) -> Result<Vec<FastqPair>, IoError> {
-    let (mut rdr1, mut rdr2) = (open_maybe_gzip(r1_path)?, open_maybe_gzip(r2_path)?);
     let mut out = Vec::with_capacity(max_pairs.unwrap_or(8_192).min(65_536));
-    let (mut s1, mut s2) = (FastqLineScratch::default(), FastqLineScratch::default());
-    while max_pairs.is_none_or(|limit| out.len() < limit) {
-        let Some(pair) = read_one_fastq_pair(
-            &mut *rdr1,
-            &mut *rdr2,
+    stream_paired_fastq(r1_path, r2_path, FASTQ_PAIR_CHUNK, max_pairs, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn stream_paired_fastq<E, F>(
+    r1_path: &Path,
+    r2_path: &Path,
+    chunk_size: usize,
+    max_pairs: Option<usize>,
+    mut on_chunk: F,
+) -> Result<(), E>
+where
+    E: From<IoError>,
+    F: FnMut(&[FastqPair]) -> Result<(), E>,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
+    let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut rdr1 = match open_maybe_gzip(r1_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let (mut s1, mut seen) = (FastqLineScratch::default(), 0usize);
+            loop {
+                let rem = max_pairs.map_or(batch_cap, |lim| (lim - seen).min(batch_cap));
+                if rem == 0 {
+                    break;
+                }
+                match read_r1_batch(&mut *rdr1, r1_path, &mut s1, rem) {
+                    Ok(batch) => {
+                        let empty = batch.is_empty();
+                        seen += batch.len();
+                        if tx.send(Ok(batch)).is_err() || empty {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        pair_r2_with_r1_rx(
             (r1_path, r2_path),
-            (&mut s1, &mut s2),
-        )?
-        else {
+            chunk_size.max(1),
+            max_pairs,
+            rx,
+            &mut on_chunk,
+        )
+    })
+}
+
+fn read_r1_batch(
+    rdr: &mut dyn BufRead,
+    path: &Path,
+    s: &mut FastqLineScratch,
+    limit: usize,
+) -> Result<R1Batch, IoError> {
+    let mut out = Vec::with_capacity(limit.min(4_096));
+    while out.len() < limit {
+        let Some(r1) = read_one_fastq_packed(rdr, path, s)? else {
             break;
         };
-        out.push(pair);
+        let id = String::from_utf8_lossy(normalize_read_id_slice(&trim_ascii_end(&s.hdr)[1..]))
+            .into_owned();
+        let q = trim_ascii_end(&s.qual);
+        out.push((id, r1, q[..usize::from(r1.len).min(q.len())].to_vec()));
     }
     Ok(out)
 }
 
-fn read_one_fastq_pair(
-    rdr1: &mut dyn BufRead,
+fn pair_r2_with_r1_rx<E, F>(
+    (r1_path, r2_path): (&Path, &Path),
+    cap: usize,
+    max_pairs: Option<usize>,
+    rx: std::sync::mpsc::Receiver<Result<R1Batch, IoError>>,
+    on_chunk: &mut F,
+) -> Result<(), E>
+where
+    E: From<IoError>,
+    F: FnMut(&[FastqPair]) -> Result<(), E>,
+{
+    let mut rdr2 = open_maybe_gzip(r2_path)?;
+    let mut s2 = FastqLineScratch::default();
+    let mut chunk = Vec::with_capacity(cap.min(FASTQ_PAIR_CHUNK));
+    let mut total = 0usize;
+    for res in rx {
+        let batch = res?;
+        if batch.is_empty() {
+            if max_pairs.is_none_or(|lim| total < lim)
+                && read_one_fastq_packed(&mut *rdr2, r2_path, &mut s2)?.is_some()
+            {
+                return Err(IoError::Parse {
+                    path: r1_path.to_path_buf(),
+                    detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
+                }
+                .into());
+            }
+            break;
+        }
+        for r1_rec in batch {
+            chunk.push(read_one_r2_mate(
+                &mut *rdr2,
+                (r1_path, r2_path),
+                &mut s2,
+                r1_rec,
+            )?);
+            total += 1;
+            if chunk.len() >= cap {
+                on_chunk(&chunk)?;
+                chunk.clear();
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        on_chunk(&chunk)?;
+    }
+    Ok(())
+}
+
+fn read_one_r2_mate(
     rdr2: &mut dyn BufRead,
     (r1_path, r2_path): (&Path, &Path),
-    (s1, s2): (&mut FastqLineScratch, &mut FastqLineScratch),
-) -> Result<Option<FastqPair>, IoError> {
-    let p1 = read_one_fastq_packed(rdr1, r1_path, s1)?;
-    let p2 = read_one_fastq_packed(rdr2, r2_path, s2)?;
-    let (Some(r1), Some(r2)) = (p1, p2) else {
-        if p1.is_some() != p2.is_some() {
-            return Err(IoError::Parse {
-                path: r1_path.to_path_buf(),
-                detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
-            });
-        }
-        return Ok(None);
+    s2: &mut FastqLineScratch,
+    (id1, r1, q1): (String, PackedRead2Bit, Vec<u8>),
+) -> Result<FastqPair, IoError> {
+    let Some(r2) = read_one_fastq_packed(rdr2, r2_path, s2)? else {
+        return Err(IoError::Parse {
+            path: r1_path.to_path_buf(),
+            detail: "mismatched R1/R2 FASTQ record counts".to_owned(),
+        });
     };
-    let (hdr1, hdr2) = (trim_ascii_end(&s1.hdr), trim_ascii_end(&s2.hdr));
-    let (id1, id2) = (
-        normalize_read_id_slice(&hdr1[1..]),
-        normalize_read_id_slice(&hdr2[1..]),
-    );
-    if id1 != id2 {
+    let id2 = normalize_read_id_slice(&trim_ascii_end(&s2.hdr)[1..]);
+    if id1.as_bytes() != id2 {
         return Err(IoError::Parse {
             path: r1_path.to_path_buf(),
             detail: "mismatched R1/R2 FASTQ mate IDs".to_owned(),
         });
     }
-    let (q1, q2) = (trim_ascii_end(&s1.qual), trim_ascii_end(&s2.qual));
-    Ok(Some(FastqPair {
-        id: String::from_utf8_lossy(id1).into_owned(),
+    let q2 = trim_ascii_end(&s2.qual);
+    Ok(FastqPair {
+        id: id1,
         r1,
         r2,
-        q1: q1[..usize::from(r1.len).min(q1.len())].to_vec(),
+        q1,
         q2: q2[..usize::from(r2.len).min(q2.len())].to_vec(),
-    }))
+    })
 }
 
 const FASTQ_PAIR_CHUNK: usize = 16_384;
