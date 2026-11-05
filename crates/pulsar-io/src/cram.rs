@@ -436,12 +436,12 @@ fn expected_ref_base_at_read_pos(
 ) -> Option<u8> {
     let mut span_off = r_pos.checked_sub(usize::from(r_start))?;
     if indel_r_pos != u8::MAX && indel_delta != 0 && r_pos >= usize::from(indel_r_pos) {
-        if indel_delta > 0
-            && r_pos < usize::from(indel_r_pos) + usize::from(indel_delta.cast_unsigned())
+        if indel_delta < 0
+            && r_pos < usize::from(indel_r_pos) + usize::from(indel_delta.unsigned_abs())
         {
             return None;
         }
-        span_off = span_off.checked_add_signed(-isize::from(indel_delta))?;
+        span_off = span_off.checked_add_signed(isize::from(indel_delta))?;
     }
     for sp in spans {
         let slen = (sp.end.saturating_sub(sp.start)) as usize;

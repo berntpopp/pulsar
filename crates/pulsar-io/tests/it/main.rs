@@ -131,7 +131,7 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let m3 = MateAlignment {
         alt_matches: 0x80,
         indel_r_pos: 20,
-        indel_delta: -3,
+        indel_delta: 3,
         is_rc: false,
         r_start: 0,
         r_end: 40,
@@ -225,7 +225,7 @@ fn verify_cram_roundtrip(
         cram_parsed.frag_loci_by_qname.get("frag_del_unmapped"),
         Some(&(0, 500, 543))
     );
-    // #226: mate with deletion (indel_delta = -3 at indel_r_pos = 20) where all bases match shifted ref
+    // #226: mate with deletion (indel_delta = 3 at indel_r_pos = 20) where all bases match shifted ref
     let del_mate = mates[1].0.as_ref();
     let del_seq = [&contigs[0].seq[500..520], &contigs[0].seq[523..543]].concat();
     let del_qual = vec![b'I'; 40];
@@ -240,7 +240,7 @@ fn verify_cram_roundtrip(
         junctions: Vec::new(),
     };
     let mut cur = 0usize;
-    let dec = decode_read_diff(&diff_buf, &mut cur, contigs, Some(&(obs_del, (0, 20, -3))));
+    let dec = decode_read_diff(&diff_buf, &mut cur, contigs, Some(&(obs_del, (0, 20, 3))));
     assert_eq!(dec, Some((del_seq.clone(), del_qual.clone())));
     let mut unmapped_buf = Vec::new();
     encode_read_diff(&mut unmapped_buf, contigs, (&del_r1, &del_qual), None);

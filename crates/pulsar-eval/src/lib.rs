@@ -132,8 +132,10 @@ fn load_index_from_pidx(
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
     let index =
         VariantSplicedIndex::try_from_prebuilt_hash(contigs, snps, txs, hash_index, total_seeds)?;
-    if (hdr.reserved[0] & (1u64 << 63)) != 0
-        && (hdr.reserved[0] & !(1u64 << 63)) != index.virtual_windows.len() as u64
+    let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
+    let stored_vwins = hdr.reserved[0] & !(1u64 << 63);
+    if (has_vwin_tag && stored_vwins != index.virtual_windows.len() as u64)
+        || (!has_vwin_tag && !index.virtual_windows.is_empty())
     {
         return Err(EvalError::Io(IoError::Parse {
             path: pidx.to_path_buf(),
