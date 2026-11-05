@@ -8,7 +8,6 @@ use crate::aligner::{
     AlignConfig, IndexLimitError, MAX_INDEX_CONTIGS, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment,
     VIRTUAL_COORD_BASE, VariantSplicedIndex, align_pair_mates,
 };
-use crate::aligner_verify::update_best_mate;
 use crate::index::RefAltCacheBlock;
 pub use crate::realign_myers::{
     GappedIndelHit, PlanePair, best_range_indel_split, realign_abridged_gapped,
@@ -94,30 +93,6 @@ impl SplicedLocusTemplate {
             self.len as usize
         } else {
             MAX_TEMPLATE_LEN
-        }
-    }
-
-    /// Construct a `SplicedLocusTemplate` in `O(1)` word shifts directly from `RefAltCacheBlock`s.
-    #[must_use]
-    pub fn from_cache_blocks(blocks: &[RefAltCacheBlock], bp_start: usize, len: usize) -> Self {
-        let capped = len.min(MAX_TEMPLATE_LEN);
-        let (mut ref_lo, mut ref_hi, mut alt_lo, mut alt_hi, mut valid_mask) =
-            ([0; 5], [0; 5], [0; 5], [0; 5], [0; 5]);
-        for w in 0..capped.div_ceil(64) {
-            let chunk = (capped - w * 64).min(64);
-            let mask = u64::MAX >> (64 - chunk);
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(blocks, bp_start + w * 64);
-            (ref_lo[w], ref_hi[w], alt_lo[w], alt_hi[w], valid_mask[w]) =
-                (rl & mask, rh & mask, al & mask, ah & mask, mask);
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "capped <= 320 fits in u16")]
-        Self {
-            ref_lo,
-            ref_hi,
-            alt_lo,
-            alt_hi,
-            valid_mask,
-            len: capped as u16,
         }
     }
 
@@ -378,7 +353,7 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
         if end == seq.len() {
             break;
         }
-        start += stride;
+        start = (start + stride).min(seq.len() - MAX_PACKED_READ_LEN);
     }
     tiles
 }
@@ -437,18 +412,20 @@ pub const fn unscale_flat_coord(scaled: u32, shift: u8) -> u64 {
     (scaled as u64) << shift
 }
 
+/// Deduplicate an overlap-scaled edit or ALT-match count across two merged tiles.
 #[inline]
+#[must_use]
 #[expect(
     clippy::integer_division,
     clippy::cast_possible_truncation,
-    reason = "proportional overlap scaling <= 255"
+    reason = "nearest-integer proportional overlap scaling <= 255"
 )]
-const fn dedup_overlap_u8(lo_v: u8, hi_v: u8, ov_bp: u32, hi_tot_bp: u32) -> u8 {
+pub const fn dedup_overlap_u8(lo_v: u8, hi_v: u8, ov_bp: u32, hi_tot_bp: u32) -> u8 {
     if lo_v == 0 || hi_v == 0 || ov_bp == 0 || hi_tot_bp == 0 {
         return lo_v.saturating_add(hi_v);
     }
     let non_ov = hi_tot_bp.saturating_sub(ov_bp);
-    lo_v.saturating_add((((hi_v as u32) * non_ov) / hi_tot_bp) as u8)
+    lo_v.saturating_add((((hi_v as u32) * non_ov + (hi_tot_bp / 2)) / hi_tot_bp) as u8)
 }
 
 #[inline]
@@ -563,7 +540,7 @@ impl MateAlignment {
         self.push_indel_u16(r_pos as u16, delta);
     }
 
-    /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
+    /// Compute the 3' aligned read position from `r_start`, exonic spans, and inline indels.
     #[inline]
     #[must_use]
     #[expect(
@@ -571,8 +548,8 @@ impl MateAlignment {
         clippy::cast_sign_loss,
         reason = "clamped >= 0"
     )]
-    pub const fn r_end_u16(&self) -> u16 {
-        if self.r_end < u8::MAX || self.span_cnt == 0 {
+    pub const fn span_read_end(&self) -> u16 {
+        if self.span_cnt == 0 {
             return self.r_end as u16;
         }
         let (mut bp, mut i, n) = (0i32, 0usize, self.span_cnt as usize);
@@ -590,8 +567,19 @@ impl MateAlignment {
             j += 1;
         }
         let end = (self.r_start as i32) + bp;
-        if end > (self.r_end as i32) {
-            end as u16
+        if end > 0 { end as u16 } else { 0 }
+    }
+
+    /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
+    #[inline]
+    #[must_use]
+    pub const fn r_end_u16(&self) -> u16 {
+        if self.r_end < u8::MAX || self.span_cnt == 0 {
+            return self.r_end as u16;
+        }
+        let end = self.span_read_end();
+        if end > (self.r_end as u16) {
+            end
         } else {
             self.r_end as u16
         }
@@ -615,8 +603,10 @@ fn merge_tiled_indels_and_metrics(
         }
     }
     let hi_tot: u32 = hi.spans_slice().iter().map(|s| s.end - s.start).sum();
-    let add_r = u32::from(hi.r_end.saturating_sub(hi.r_start)).saturating_sub(ov_bp);
-    lo.r_end = u8::try_from(u32::from(lo.r_end).saturating_add(add_r).min(255)).unwrap_or(u8::MAX);
+    lo.r_end = u8::try_from(lo.span_read_end()).unwrap_or(u8::MAX);
+    lo.soft_clipped = lo
+        .r_start
+        .saturating_add(hi.soft_clipped.saturating_sub(hi.r_start));
     lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
     lo.core_edits = dedup_overlap_u8(lo.core_edits, hi.core_edits, ov_bp, hi_tot);
     let alt_cnt = dedup_overlap_u8(lo.alt_matches & 0x7F, hi.alt_matches & 0x7F, ov_bp, hi_tot);
@@ -651,7 +641,6 @@ pub fn align_tiled_short_read(
 ) -> Option<MateAlignment> {
     let empty = PackedRead2Bit::from_ascii(&[], &[]);
     let mut stitched: Option<MateAlignment> = None;
-    let mut best_single: Option<MateAlignment> = None;
     for (tile_start, tile) in split_into_packed_tiles(seq, qual) {
         if let Some(mut m) = align_pair_mates(index, &tile, &empty, cfg).0 {
             let tile_end = tile_start + usize::from(tile.len);
@@ -661,12 +650,24 @@ pub fn align_tiled_short_read(
                 tile_start
             };
             shift_mate_indels(&mut m, r_off);
-            update_best_mate(&mut best_single, m);
+            // shortcut: MateAlignment::r_start is u8; tiles starting past 255 with unmapped prefix are skipped until r_start widens to u16
+            let Ok(rs) = u8::try_from(usize::from(m.r_start) + r_off) else {
+                continue;
+            };
+            m.r_start = rs;
+            m.r_end = u8::try_from(m.span_read_end()).unwrap_or(u8::MAX);
             stitched = match stitched {
                 None => Some(m),
                 Some(prev) => merge_tiled_mate_alignments(prev, m).or(Some(prev)),
             };
         }
     }
-    stitched.or(best_single)
+    if let Some(m) = &mut stitched {
+        let clip = u16::from(m.r_start)
+            + u16::try_from(seq.len())
+                .unwrap_or(u16::MAX)
+                .saturating_sub(m.r_end_u16());
+        m.soft_clipped = u8::try_from(clip).unwrap_or(u8::MAX);
+    }
+    stitched
 }

@@ -560,10 +560,6 @@ pub(crate) fn compute_genomic_diff_words(
 ) -> ([u64; 3], [u64; 3]) {
     let (m, chr_len) = (usize::from(read.len), chr.ref_seq.len());
     let (mut err_words, mut alt_words) = ([0u64; 3], [0u64; 3]);
-    let ref_has_n = usize::try_from(diag)
-        .ok()
-        .and_then(|g0| chr.ref_seq.get(g0..g0 + m))
-        .is_none_or(|s| s.iter().any(|&b| !is_acgt(b)));
     for w in 0..3 {
         let base_i = w * 64;
         let valid = m.saturating_sub(base_i).min(64);
@@ -577,16 +573,15 @@ pub(crate) fn compute_genomic_diff_words(
         {
             let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu);
             let mut r_ok = valid_mask;
-            if ref_has_n {
-                let mut cand_n = !(rl | rh) & valid_mask;
-                let slice = &chr.ref_seq[gu..gu + valid];
-                while cand_n != 0 {
-                    let b = cand_n.trailing_zeros() as usize;
-                    if (slice[b] | 0x20) != b'a' {
-                        r_ok &= !(1u64 << b);
-                    }
-                    cand_n &= cand_n - 1;
+            let mut cand_n =
+                !(rl | rh | read.seq_lo[w] | read.seq_hi[w]) & !read.n_mask[w] & valid_mask;
+            let slice = &chr.ref_seq[gu..gu + valid];
+            while cand_n != 0 {
+                let b = cand_n.trailing_zeros() as usize;
+                if (slice[b] | 0x20) != b'a' {
+                    r_ok &= !(1u64 << b);
                 }
+                cand_n &= cand_n - 1;
             }
             let valid_both = (!read.n_mask[w]) & r_ok & valid_mask;
             let ref_diff = (rl ^ read.seq_lo[w]) | (rh ^ read.seq_hi[w]);

@@ -574,8 +574,9 @@ fn eval_mid_two_indels(
 ) -> Option<(usize, GappedIndelHit)> {
     let (m, base_errs, max_edits) = limits;
     let (ew_1, aw_1) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
-    let (s_0, b1, delta1, ins1, p_0) = find_best_left_indel(planes, s_1, m_r, diff_fn)?;
-    let (s_2, b2, delta2, ins2, p_2) = find_best_right_indel(planes, s_1, (b1 + ins1, m), diff_fn)?;
+    let (s_0, b1, delta1, ins1, p_0) = find_best_side_indel(planes, s_1, (0, m_r), true, diff_fn)?;
+    let (s_2, b2, delta2, ins2, p_2) =
+        find_best_side_indel(planes, s_1, (b1 + ins1, m), false, diff_fn)?;
     if b2 < b1 + ins1 + 6 {
         return None;
     }
@@ -609,56 +610,40 @@ fn eval_mid_two_indels(
     ))
 }
 
-fn find_best_left_indel(
-    planes: &[PlanePair; 21],
-    s_1: i8,
-    m_r: usize,
-    diff_fn: &impl Fn(i8) -> PlanePair,
-) -> Option<(i8, usize, i8, usize, PlanePair)> {
-    let (ew_1, _) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
-    let mut best: Option<(usize, u8, i8, usize, i8, usize, PlanePair)> = None;
-    for mag in 1..=10i8 {
-        for delta1 in [-mag, mag] {
-            let s_0 = s_1.saturating_sub(delta1);
-            let ins1 = usize::try_from((-delta1).max(0)).unwrap_or(0);
-            let p_0 = get_plane(planes, s_0, diff_fn);
-            if let Some((b1, ed)) = best_range_indel_split(&p_0.0, ew_1, (0, m_r), ins1)
-                && best.is_none_or(|b| (ed, mag.unsigned_abs()) < (b.0, b.1))
-            {
-                best = Some((ed, mag.unsigned_abs(), s_0, b1, delta1, ins1, p_0));
-            }
-        }
-        if best.is_some_and(|b| b.0 == 0) {
-            break;
-        }
-    }
-    best.map(|(_, _, s_0, b1, delta1, ins1, p_0)| (s_0, b1, delta1, ins1, p_0))
-}
-
-fn find_best_right_indel(
+fn find_best_side_indel(
     planes: &[PlanePair; 21],
     s_1: i8,
     range: (usize, usize),
+    is_left: bool,
     diff_fn: &impl Fn(i8) -> PlanePair,
 ) -> Option<(i8, usize, i8, usize, PlanePair)> {
     let (ew_1, _) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
     let mut best: Option<(usize, u8, i8, usize, i8, usize, PlanePair)> = None;
     for mag in 1..=10i8 {
-        for delta2 in [-mag, mag] {
-            let s_2 = s_1.saturating_add(delta2);
-            let ins2 = usize::try_from((-delta2).max(0)).unwrap_or(0);
-            let p_2 = get_plane(planes, s_2, diff_fn);
-            if let Some((b2, ed)) = best_range_indel_split(ew_1, &p_2.0, range, ins2)
-                && best.is_none_or(|b| (ed, mag.unsigned_abs()) < (b.0, b.1))
+        for delta in [-mag, mag] {
+            let s_o = if is_left {
+                s_1.saturating_sub(delta)
+            } else {
+                s_1.saturating_add(delta)
+            };
+            let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+            let p_o = get_plane(planes, s_o, diff_fn);
+            let (ew_l, ew_r) = if is_left {
+                (&p_o.0, ew_1)
+            } else {
+                (ew_1, &p_o.0)
+            };
+            if let Some((b, ed)) = best_range_indel_split(ew_l, ew_r, range, ins)
+                && best.is_none_or(|cur| (ed, mag.unsigned_abs()) < (cur.0, cur.1))
             {
-                best = Some((ed, mag.unsigned_abs(), s_2, b2, delta2, ins2, p_2));
+                best = Some((ed, mag.unsigned_abs(), s_o, b, delta, ins, p_o));
             }
         }
-        if best.is_some_and(|b| b.0 == 0) {
+        if best.is_some_and(|cur| cur.0 == 0) {
             break;
         }
     }
-    best.map(|(_, _, s_2, b2, delta2, ins2, p_2)| (s_2, b2, delta2, ins2, p_2))
+    best.map(|(_, _, s_o, b, delta, ins, p_o)| (s_o, b, delta, ins, p_o))
 }
 
 #[inline]
