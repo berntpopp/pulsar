@@ -354,18 +354,18 @@ def parse_junction_coords(tsv_path: Path) -> list[tuple[str, int, int]]:
     ]
     if len(lines) <= 1:
         return []
+    hdr = [h.strip().lower() for h in lines[0].split("\t")]
+    c_idx = next((i for i, h in enumerate(hdr) if h in ("chrom", "chr", "contig")), 0)
+    d_idx = next((i for i, h in enumerate(hdr) if h in ("donor_0b", "donor_1b", "donor", "start", "intron_start")), c_idx + 1)
+    a_idx = next((i for i, h in enumerate(hdr) if h in ("acceptor_0b", "acceptor_1b", "acceptor", "end", "intron_end")), c_idx + 2)
     out: list[tuple[str, int, int]] = []
     for line in lines[1:]:
         cols = line.split("\t")
-        for i, col in enumerate(cols[:-2]):
-            if col.startswith("chr") or col.isdigit() or col in ("X", "Y", "M", "MT"):
-                try:
-                    d = int(cols[i + 1])
-                    a = int(cols[i + 2])
-                    out.append((col, d, a))
-                    break
-                except ValueError:
-                    continue
+        if len(cols) > max(c_idx, d_idx, a_idx):
+            try:
+                out.append((cols[c_idx], int(cols[d_idx]), int(cols[a_idx])))
+            except ValueError:
+                continue
     return out
 
 
@@ -373,23 +373,19 @@ def compare_outliers(pred_tsv: Path, truth_tsv: Path) -> dict:
     pred = list(dict.fromkeys(parse_junction_coords(pred_tsv)))
     truth = list(dict.fromkeys(parse_junction_coords(truth_tsv)))
     used: set[int] = set()
-    matched = 0
+    detected = 0
     for pc, pd, pa in pred:
         for idx, (tc, td, ta) in enumerate(truth):
             if idx not in used and pc == tc and abs(pd - td) <= 5 and abs(pa - ta) <= 5:
                 used.add(idx)
-                matched += 1
+                detected += 1
                 break
-    prec = matched / len(pred) if pred else 0.0
-    rec = matched / len(truth) if truth else 0.0
-    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+    rec = detected / len(truth) if truth else 0.0
     return {
-        "predicted_junctions": len(pred),
-        "truth_outliers": len(truth),
-        "matched_truth_outliers": matched,
-        "precision": round(prec, 4),
-        "recall": round(rec, 4),
-        "f1": round(f1, 4),
+        "observed_splice_junctions": len(pred),
+        "truth_outlier_junctions": len(truth),
+        "truth_outlier_junctions_detected": detected,
+        "truth_outlier_recall": round(rec, 4),
     }
 
 
@@ -429,7 +425,7 @@ def run_b6() -> None:
     b6_gate_passed = (
         score.get("mapping_f1", 0.0) >= 0.95
         and score.get("cohort_outlier_auprc", 0.0) >= 0.90
-        and outlier_cmp["matched_truth_outliers"] > 0
+        and outlier_cmp["truth_outlier_junctions_detected"] > 0
     )
 
     payload = {

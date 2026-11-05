@@ -168,6 +168,11 @@ def update_h9_json_with_happy(happy_csv: Path) -> dict:
             rec = float(snp_row.get("METRIC.Recall", 0) or 0)
             f1 = float(snp_row.get("METRIC.F1_Score", 0) or 0)
             g["external_oracle_verified"] = True
+            g["gate_passed"] = bool(
+                (f1 >= 0.85 or (prec >= 0.80 and tp >= 500))
+                and g.get("switch_error_rate", 1.0) <= 0.05
+                and g.get("blockwise_hamming_rate", 1.0) <= 0.05
+            )
             g["expressed_truth_variants"] = tp + fn
             g["called_germline_snps"] = tp + fp
             g["true_positive_snps"] = tp
