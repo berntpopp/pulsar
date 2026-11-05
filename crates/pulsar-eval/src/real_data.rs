@@ -316,29 +316,30 @@ pub fn load_mapped_gtf(
 ///
 /// # Errors
 /// Returns [`EvalError`] if the VCF cannot be read.
-#[expect(
-    clippy::implicit_hasher,
-    clippy::print_stderr,
-    reason = "FxHashMap is standard across pulsar-eval; warn on unmatched VCF contigs"
-)]
+#[expect(clippy::implicit_hasher, clippy::print_stderr, reason = "VCF loader")]
 pub fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
     let has_vcf_chroms = !vcf_set.snps_by_chrom.is_empty();
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
         if let Some(&cid) = map.get(&chrom) {
-            snps.extend(list.into_iter().map(|(pos_0b, _, alt_base)| IndexSnp {
-                chrom_id: cid,
-                pos_0b,
-                alt_base,
+            let hom = vcf_set.hom_alt_by_chrom.get(&chrom);
+            snps.extend(list.into_iter().map(|(pos_0b, _, alt)| {
+                let flag = if hom.is_some_and(|v| v.binary_search(&pos_0b).is_ok()) {
+                    pulsar_core::aligner::HOM_ALT_FLAG
+                } else {
+                    0
+                };
+                IndexSnp {
+                    chrom_id: cid,
+                    pos_0b,
+                    alt_base: alt | flag,
+                }
             }));
         }
     }
     if has_vcf_chroms && snps.is_empty() {
-        eprintln!(
-            "warning: VCF {} contained variants on contigs not present in reference FASTA",
-            vcf.display()
-        );
+        eprintln!("warning: VCF {} had 0 matched FASTA contigs", vcf.display());
     }
     Ok(snps)
 }
