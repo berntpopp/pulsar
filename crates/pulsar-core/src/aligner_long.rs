@@ -18,7 +18,7 @@ use crate::splice_refine::{refine_long_cohort_splicing, score_splice_motif_pwm};
 use crate::splicing::{
     AlignedSpan, CandidateJunction, HaplotypeTag, SpliceStrand, SpliceTensorConfig,
     SpliceTensorShard, classify_intron_motif, compute_fraser2_jaccard, extract_outrigger_se_mxe,
-    reduce_splice_shards,
+    is_acceptor_dinuc, reduce_splice_shards,
 };
 
 const MAX_LONG_SEED_OCC: usize = crate::aligner_verify::MAX_SEED_OCCURRENCES;
@@ -185,7 +185,7 @@ fn align_long_read_core(
         return None;
     }
     let (mut rc_cache, mut best, mut second_score) = (None, None::<LongReadAlignment>, 0i32);
-    for (chrom_id, is_rc, min_g, max_g) in top_candidate_loci(&hits) {
+    for (chrom_id, is_rc, min_g, max_g) in top_candidate_loci(&hits, cfg.max_intron_len) {
         let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
             continue;
         };
@@ -470,7 +470,7 @@ fn append_record_anchors(
 type LocusBinKey = (u8, bool, u32);
 type LocusBinVal = (u32, u32, u32, u32);
 
-fn top_candidate_loci(hits: &[OrientedSeedHit]) -> Vec<(u8, bool, u32, u32)> {
+fn top_candidate_loci(hits: &[OrientedSeedHit], max_intron_len: u32) -> Vec<(u8, bool, u32, u32)> {
     let mut bins: FxHashMap<LocusBinKey, LocusBinVal> = FxHashMap::default();
     for h in hits {
         let (g, r_bin) = (h.anchor.g_pos, (h.anchor.r_pos >> 3).max(1));
@@ -489,7 +489,10 @@ fn top_candidate_loci(hits: &[OrientedSeedHit]) -> Vec<(u8, bool, u32, u32)> {
     });
     let mut out: Vec<(u8, bool, u32, u32)> = Vec::with_capacity(6);
     for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
-        let (lo, hi) = (min_g.saturating_sub(250_000), max_g.saturating_add(250_000));
+        let (lo, hi) = (
+            min_g.saturating_sub(max_intron_len),
+            max_g.saturating_add(max_intron_len),
+        );
         if !out
             .iter()
             .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)
@@ -616,11 +619,6 @@ pub(crate) fn scan_intron_for_microexon(
     if end <= start || end - start > 50_000 || end + m_len + 2 > ref_seq.len() {
         return None;
     }
-    let exp = if strand == SpliceStrand::Reverse {
-        SpliceStrand::Reverse
-    } else {
-        SpliceStrand::Forward
-    };
     for pos in start..=end {
         let (st, is_can) = classify_intron_motif(
             ref_seq[pos + m_len],
@@ -629,7 +627,7 @@ pub(crate) fn scan_intron_for_microexon(
             ref_seq[pos - 1],
         );
         if is_can
-            && st == exp
+            && (st == strand || strand == SpliceStrand::Unknown)
             && crate::aligner_long_cigar::count_exact(&ref_seq[pos..pos + m_len], micro_seq)
                 + usize::from(m_len >= 9)
                 >= m_len
@@ -658,10 +656,7 @@ pub(crate) fn find_exon_b_q_offset(
         let (a, au) = (span_b.start + sh, (span_b.start + sh) as usize);
         let ok = a + 8 < span_b.end
             && (2..=ref_seq.len()).contains(&au)
-            && matches!(
-                [ref_seq[au - 2] | 0x20, ref_seq[au - 1] | 0x20],
-                [b'a', b'g' | b'c' | b't'] | [b'g', b'c']
-            );
+            && is_acceptor_dinuc(ref_seq[au - 2], ref_seq[au - 1]);
         ok.then(|| find_9mer_in_window(ref_seq, seq, au, win).map(|q| (q, a)))?
     })
 }
