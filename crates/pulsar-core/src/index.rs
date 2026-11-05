@@ -372,6 +372,13 @@ pub(crate) struct SeedShardSlab {
     counts: Vec<u32>,
 }
 
+impl SeedShardSlab {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+}
+
 pub(crate) fn hash_index_scatter_params(
     total_seeds: usize,
     bucket_bits: u32,

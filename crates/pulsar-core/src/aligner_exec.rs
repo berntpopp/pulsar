@@ -12,9 +12,9 @@ use crate::aligner_denovo::{
 };
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_verify::{
-    BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
-    is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, verify_genomic_candidate,
-    verify_virtual_candidate,
+    BestMateTracker, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
+    is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
+    top_virtual_diagonals, verify_genomic_candidate, verify_virtual_candidate,
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
@@ -114,6 +114,19 @@ struct BatchCounters {
     snp_counts: FxHashMap<(u8, u32), (u32, u32)>,
 }
 
+impl BatchCounters {
+    fn merge_from(&mut self, other: Self) {
+        self.mapped += other.mapped;
+        self.spliced += other.spliced;
+        self.tier0_hits += other.tier0_hits;
+        self.alt_phased += other.alt_phased;
+        for (k, (r, a)) in other.snp_counts {
+            let e = self.snp_counts.entry(k).or_insert((0, 0));
+            *e = (e.0 + r, e.1 + a);
+        }
+    }
+}
+
 type WorkerOut = (
     SpliceTensorShard,
     BatchCounters,
@@ -122,7 +135,11 @@ type WorkerOut = (
 
 /// Streaming paired-end alignment accumulator sharing [`align_paired_batch`] ASE-dedup and genotyping.
 #[derive(Debug)]
-pub struct PairedStreamState(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>);
+pub struct PairedStreamState(
+    Vec<SpliceTensorShard>,
+    BatchCounters,
+    Vec<Option<FragmentLocus>>,
+);
 
 impl PairedStreamState {
     /// Initialize a streaming paired-end alignment accumulator for `cfg`.
@@ -130,7 +147,7 @@ impl PairedStreamState {
     pub fn new(cfg: &AlignConfig) -> Self {
         let min_anchor = cfg.min_splice_anchor;
         Self(
-            SpliceTensorShard::new(SpliceTensorConfig { min_anchor }),
+            vec![SpliceTensorShard::new(SpliceTensorConfig { min_anchor })],
             BatchCounters::default(),
             Vec::new(),
         )
@@ -149,17 +166,43 @@ impl PairedStreamState {
             .par_iter()
             .map_init(AlignScratch::default, map_pair)
             .collect_into_vec(out_mates);
-        for (m1, m2) in out_mates.iter() {
-            let loc = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-                .and_then(|m| record_fragment_into_shard(index, m, &mut self.0, &mut self.1));
-            self.2.push(loc);
+        let min_anchor = cfg.min_splice_anchor;
+        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> =
+            out_mates
+                .par_chunks(2_048)
+                .map(|chunk| {
+                    let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
+                    let mut counts = BatchCounters::default();
+                    let loci = chunk
+                        .iter()
+                        .map(|(m1, m2)| {
+                            select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
+                                record_fragment_into_shard(index, m, &mut shard, &mut counts)
+                            })
+                        })
+                        .collect();
+                    (shard, counts, loci)
+                })
+                .collect();
+        for (shard, counts, sub_loci) in sub_outs {
+            self.0.push(shard);
+            self.1.merge_from(counts);
+            self.2.extend(sub_loci);
         }
     }
 
     /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
     #[must_use]
     pub fn finish(self, index: &VariantSplicedIndex, cfg: &AlignConfig) -> AlignBatchSummary {
-        finalize_batch_summary(index, self.2, vec![(self.0, self.1, Vec::new())], cfg)
+        let mut workers: Vec<WorkerOut> = self
+            .0
+            .into_iter()
+            .map(|s| (s, BatchCounters::default(), Vec::new()))
+            .collect();
+        if let Some(first) = workers.first_mut() {
+            first.1 = self.1;
+        }
+        finalize_batch_summary(index, self.2, workers, cfg)
     }
 }
 
@@ -387,6 +430,9 @@ fn record_fragment_into_shard(
     })
 }
 
+/// Select which mate alignments contribute to the inline splice tensor and ASE counts.
+/// Concordant proper pairs merge both `(m1, m2)`; discordant pairs contribute only the lower-edit mate
+/// to prevent chimeric double-counting in `SpliceTensorShard`, while [`align_pair_mates`] returns both for SAM/BAM.
 fn select_mates_to_merge<'a>(
     m1: Option<&'a MateAlignment>,
     m2: Option<&'a MateAlignment>,
@@ -469,8 +515,8 @@ fn try_align_oriented(
     }
     let mut tr = BestMateTracker::default();
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
-    for &(wid, diag, ar) in &v_cands[..n_v] {
-        if let Some(c) = verify_virtual_candidate(index, read, (wid, diag, ar, is_rc), cfg) {
+    for &(wid, d1, d2, ar) in &v_cands[..n_v] {
+        if let Some(c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
             observe_mate_cand(&mut tr, c, anchor, cfg);
         }
     }
@@ -527,6 +573,11 @@ fn collect_seed_hits(
         return;
     }
     let view = index.hash_index.as_view();
+    let n_pri = view.primary.len();
+    for sm in &scratch.syncmers {
+        let pq = ProbeQuery::new(sm.canonical_hash, 0, true);
+        crate::index_simd::prefetch_bucket(&view.primary[pq.bucket_index(n_pri)]);
+    }
     for (sm_idx, sm) in scratch.syncmers.iter().enumerate() {
         scratch.raw_hits.clear();
         let q = ProbeQuery::new(sm.canonical_hash, 0, true);
@@ -582,72 +633,6 @@ fn push_seed_hit(
     }
 }
 
-type DiagSlot<Id> = (Id, i64, u16, i64, u16, u16, u16);
-
-fn insert_diag_hit<Id: Copy + Eq>(
-    slots: &mut [DiagSlot<Id>; 32],
-    (n, cur): &mut (usize, usize),
-    id: Id,
-    diag: i64,
-    r_pos: u16,
-) {
-    if let Some(s) = slots[..*n]
-        .iter_mut()
-        .find(|s| s.0 == id && (s.1 - diag).abs() <= 12)
-    {
-        if r_pos > s.5 {
-            (s.5, s.6) = (r_pos, s.6.saturating_add(1));
-            if diag != s.1 {
-                (s.3, s.4) = (diag, r_pos);
-            }
-        } else if r_pos < s.2 {
-            if diag != s.1 && s.3 == s.1 {
-                (s.3, s.4) = (s.1, s.2);
-            }
-            (s.1, s.2, s.6) = (diag, r_pos, s.6.saturating_add(1));
-        }
-        return;
-    }
-    let idx = (0..32)
-        .map(|off| (*cur + off) & 31)
-        .min_by_key(|&i| if i < *n { slots[i].6 } else { 0 })
-        .unwrap_or(0);
-    (*n, *cur) = ((*n + 1).min(32), idx + 1);
-    slots[idx] = (id, diag, r_pos, diag, r_pos, r_pos, 1);
-}
-
-fn top_virtual_diagonals(v_hits: &[(u32, i32, u16)]) -> ([(u32, i32, u16); 4], usize) {
-    let (mut slots, mut state) = ([DiagSlot::<u32>::default(); 32], (0usize, 0usize));
-    for &(wid, diag, r_pos) in v_hits {
-        insert_diag_hit(&mut slots, &mut state, wid, i64::from(diag), r_pos);
-    }
-    slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
-    let take = state.0.min(4);
-    let mut out = [(0u32, 0i32, 0u16); 4];
-    for (dst, s) in out.iter_mut().zip(&slots[..take]) {
-        *dst = (s.0, i32::try_from(s.1).unwrap_or(0), s.2);
-    }
-    (out, take)
-}
-
-fn top_genomic_diagonals(
-    g_hits: &[(u8, u16, u32)],
-    is_rc: bool,
-) -> ([(GenomicCand, u16); 6], usize) {
-    let (mut slots, mut state) = ([DiagSlot::<u8>::default(); 32], (0usize, 0usize));
-    for &(cid, r_pos, g_pos) in g_hits {
-        let d = i64::from(g_pos) - i64::from(r_pos);
-        insert_diag_hit(&mut slots, &mut state, cid, d, r_pos);
-    }
-    slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
-    let take = state.0.min(6);
-    let mut out = [(GenomicCand::empty(is_rc), 0u16); 6];
-    for (dst, s) in out.iter_mut().zip(&slots[..take]) {
-        *dst = (GenomicCand::new(s.0, is_rc, (s.1, s.2), (s.3, s.4)), s.6);
-    }
-    (out, take)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +671,6 @@ mod tests {
         assert_eq!((n_g, g_top[0].0.diag1, g_top[0].1), (6, 50_000, 2));
         let mut v: Vec<_> = (0..40i32).map(|i| (0, i * 30, 0)).collect();
         v.extend([(7, 120, 10), (7, 120, 50)]);
-        assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 10));
+        assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 120, 10));
     }
 }

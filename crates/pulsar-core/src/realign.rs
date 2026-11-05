@@ -465,12 +465,10 @@ impl MateAlignment {
             if r_pos < 255 {
                 (self.indel_r_pos, self.indel_delta) = (r_pos as u8, delta);
             } else {
-                // ponytail: when all 6 spans slots are occupied (span_cnt == 6), an indel at r_pos >= 255 clamps to 255
+                self.ensure_spare_span_slot();
                 (self.indel_r_pos, self.indel_delta) = (u8::MAX, delta);
-                if (self.span_cnt as usize) < MAX_MATE_SPANS {
-                    self.spans[MAX_MATE_SPANS - 1] =
-                        crate::splicing::AlignedSpan::new((r_pos as u32) << 16, 0, EXTRA_INDEL_TAG);
-                }
+                self.spans[MAX_MATE_SPANS - 1] =
+                    crate::splicing::AlignedSpan::new((r_pos as u32) << 16, 0, EXTRA_INDEL_TAG);
             }
         } else {
             self.set_extra_indel(r_pos, delta);
