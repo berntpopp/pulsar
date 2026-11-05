@@ -11,7 +11,9 @@ pub use crate::aligner_exec::{
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
-use crate::aligner_mate::build_n_runs;
+use crate::aligner_mate::{
+    build_n_runs, build_segments_template, slice_window_segments_into, spans_virtual_junction,
+};
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 pub use crate::index::{
     MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, PulsarHashIndexView,
@@ -20,7 +22,8 @@ pub use crate::index::{
     try_cap_high_copy_tag_repeats,
 };
 use crate::index::{
-    PulsarHashRecord, finish_hash_index_from_slabs, hash_index_scatter_params, scatter_seed_chunk,
+    PulsarHashRecord, SeedShardSlab, finish_hash_index_from_slabs, hash_index_scatter_params,
+    scatter_seed_chunk,
 };
 pub use crate::realign::{
     MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
@@ -81,6 +84,11 @@ impl core::fmt::Display for IndexLimitError {
 
 impl core::error::Error for IndexLimitError {}
 
+/// Bit-7 flag (`0x80`) on [`IndexSnp::alt_base`] marking a homozygous-ALT (`1/1`) SNP site.
+pub const HOM_ALT_FLAG: u8 = 0x80;
+/// Bit-6 ASCII letter bit (`0x40`); clearing it (`alt_base & !0x40`) marks an unphased `0/1` het SNP.
+pub const UNPHASED_HET_FLAG: u8 = 0x40;
+
 /// Input reference chromosome for [`VariantSplicedIndex::build`].
 #[derive(Debug, Clone)]
 pub struct IndexContig {
@@ -89,6 +97,7 @@ pub struct IndexContig {
 }
 
 /// Input biallelic VCF SNP (`0`-based coordinate) for [`VariantSplicedIndex::build`].
+/// `alt_base & 0x80 != 0` marks a homozygous-ALT `1/1` SNP; `(alt_base & 0x40) == 0` marks an unphased `0/1` het SNP.
 #[derive(Debug, Copy, Clone)]
 pub struct IndexSnp {
     pub chrom_id: u8,
@@ -168,17 +177,17 @@ impl VariantSplicedIndex {
         snps: &[IndexSnp],
         transcripts: &[IndexTranscript],
     ) -> Result<Self, IndexLimitError> {
-        let mut chroms = try_build_indexed_chroms(contigs, snps)?;
+        let mut chroms = try_build_indexed_chroms(contigs, snps, None)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
-        let total_seeds: usize = map_seed_batches(&chroms, &virtual_windows, <[RawSeed]>::len)
-            .into_iter()
-            .sum();
-        let bucket_bits = compute_num_buckets_log2(total_seeds);
-        let (mask, local_bits, sharded) = hash_index_scatter_params(total_seeds, bucket_bits);
+        let total_ref_bp: usize = chroms.iter().map(|c| c.ref_seq.len()).sum();
+        let est_seeds = total_ref_bp.div_ceil(5) + snps.len() * 4 + virtual_windows.len() * 32;
+        let bucket_bits = compute_num_buckets_log2(est_seeds);
+        let (mask, local_bits, sharded) = hash_index_scatter_params(est_seeds, bucket_bits);
         let slabs = map_seed_batches(&chroms, &virtual_windows, |raw| {
             scatter_seed_chunk(raw, mask, local_bits)
         });
+        let total_seeds: usize = slabs.iter().map(SeedShardSlab::len).sum();
         let hash_index = finish_hash_index_from_slabs(slabs, bucket_bits, sharded)?;
         Ok(Self {
             chroms,
@@ -196,11 +205,34 @@ impl VariantSplicedIndex {
         hash_index: PulsarHashIndex,
         total_seeds: usize,
     ) -> Result<Self, IndexLimitError> {
+        Self::try_from_prebuilt_hash_and_blocks(
+            contigs,
+            snps,
+            transcripts,
+            hash_index,
+            total_seeds,
+            None,
+        )
+    }
+
+    /// Construct a [`VariantSplicedIndex`] from a prebuilt [`PulsarHashIndex`] and optional [`RefAltCacheBlock`]s (`#295`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prebuilt hash + optional mmap blocks constructor"
+    )]
+    pub fn try_from_prebuilt_hash_and_blocks(
+        contigs: &[IndexContig],
+        snps: &[IndexSnp],
+        transcripts: &[IndexTranscript],
+        hash_index: PulsarHashIndex,
+        total_seeds: usize,
+        chrom_blocks: Option<&[RefAltCacheBlock]>,
+    ) -> Result<Self, IndexLimitError> {
         if hash_index.primary.len() < 64 || !hash_index.primary.len().is_power_of_two() {
             return Err(IndexLimitError::OverflowChainExhausted { index: 0, max: 64 });
         }
         validate_hash_index_view_chains(&hash_index.as_view())?;
-        let mut chroms = try_build_indexed_chroms(contigs, snps)?;
+        let mut chroms = try_build_indexed_chroms(contigs, snps, chrom_blocks)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
         Ok(Self {
@@ -321,28 +353,33 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, V
     let Some(list) = list else {
         return (Vec::new(), Vec::new());
     };
-    let (mut alt, mut het) = (ref_seq.to_vec(), Vec::new());
+    let (mut alt, mut het, mut has_alt) = (ref_seq.to_vec(), Vec::new(), false);
     for &(pos, alt_b) in list {
         let p = pos as usize;
+        let is_hom = (alt_b & HOM_ALT_FLAG) != 0;
+        let clean_alt = (alt_b & 0x7F) | 0x40;
         // shortcut: single-ALT bitplane retains first ALT at multiallelic 1/2 sites
         if p < ref_seq.len()
             && is_acgt(ref_seq[p])
-            && is_acgt(alt_b)
-            && !alt_b.eq_ignore_ascii_case(&ref_seq[p])
+            && is_acgt(clean_alt)
+            && !clean_alt.eq_ignore_ascii_case(&ref_seq[p])
             && alt[p].eq_ignore_ascii_case(&ref_seq[p])
         {
-            alt[p] = alt_b;
-            het.push(pos);
+            (alt[p], has_alt) = (clean_alt, true);
+            if !is_hom {
+                het.push(pos);
+            }
         }
     }
     het.sort_unstable();
     het.dedup();
-    (if het.is_empty() { Vec::new() } else { alt }, het)
+    (if has_alt { alt } else { Vec::new() }, het)
 }
 
 fn try_build_indexed_chroms(
     contigs: &[IndexContig],
     snps: &[IndexSnp],
+    chrom_blocks: Option<&[RefAltCacheBlock]>,
 ) -> Result<Vec<IndexedChrom>, IndexLimitError> {
     let specs: Vec<(&str, usize)> = contigs
         .iter()
@@ -356,12 +393,19 @@ fn try_build_indexed_chroms(
             .or_default()
             .push((s.pos_0b, s.alt_base));
     }
-    let (mut out, mut flat_offset) = (Vec::with_capacity(contigs.len()), 0u32);
+    let (mut out, mut flat_offset, mut blk_off) = (Vec::with_capacity(contigs.len()), 0u32, 0usize);
     for (idx, c) in contigs.iter().enumerate() {
         let chrom_id = u8::try_from(idx).unwrap_or(0);
         let (alt_seq, het_snps) = build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
         let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
-        let blocks = RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice);
+        let n_blk = c.seq.len().div_ceil(128);
+        let blocks = chrom_blocks
+            .and_then(|b| b.get(blk_off..blk_off + n_blk))
+            .map_or_else(
+                || RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice),
+                <[RefAltCacheBlock]>::to_vec,
+            );
+        blk_off += n_blk;
         out.push(IndexedChrom {
             name: c.name.clone(),
             flat_offset,
@@ -592,41 +636,6 @@ fn append_tx_spliced_windows(
     }
 }
 
-fn build_segments_template(chr: &IndexedChrom, segs: &[TemplateExonSeg]) -> SplicedLocusTemplate {
-    let mut mrna_ref = [0u8; MAX_TEMPLATE_LEN];
-    let mut mrna_alt = [0u8; MAX_TEMPLATE_LEN];
-    let mut cur = 0usize;
-    for seg in segs {
-        let su = seg.genomic_start as usize;
-        let len = usize::from(seg.len).min(MAX_TEMPLATE_LEN.saturating_sub(cur));
-        let eu = (su + len).min(chr.ref_seq.len());
-        let copy_len = eu.saturating_sub(su);
-        mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
-        mrna_alt[cur..cur + copy_len].copy_from_slice(&chr.alt_bytes()[su..eu]);
-        cur += copy_len;
-    }
-    SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
-}
-
-fn slice_window_segments_into(
-    segs: &[(usize, u32, usize)],
-    w_start: usize,
-    w_end: usize,
-    out: &mut Vec<TemplateExonSeg>,
-) {
-    out.clear();
-    for &(seg_off, g_start, seg_len) in segs {
-        let (ov_s, ov_e) = (seg_off.max(w_start), (seg_off + seg_len).min(w_end));
-        if ov_e > ov_s {
-            out.push(TemplateExonSeg {
-                tpl_offset: u16::try_from(ov_s - w_start).unwrap_or(0),
-                genomic_start: g_start + u32::try_from(ov_s - seg_off).unwrap_or(0),
-                len: u16::try_from(ov_e - ov_s).unwrap_or(0),
-            });
-        }
-    }
-}
-
 fn collect_single_window_seeds(
     win: &VirtualTranscriptWindow,
     win_id: u32,
@@ -682,14 +691,6 @@ pub fn is_excessive_genomic_repeat(hits: &[PulsarHashRecord], max_occ: usize) ->
             .filter(|r| r.flat_coord() < VIRTUAL_COORD_BASE)
             .count()
             >= 8
-}
-
-fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
-    let end = pos + k;
-    segs.get(1..).is_some_and(|s| {
-        s.iter()
-            .any(|e| end + 96 >= usize::from(e.tpl_offset) && pos <= usize::from(e.tpl_offset) + 96)
-    })
 }
 
 #[inline]

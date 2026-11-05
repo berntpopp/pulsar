@@ -1,7 +1,8 @@
 //! Stack mate alignment representation, dual-allele template projection, and N-run helpers.
 
-use crate::aligner::{TemplateExonSeg, is_acgt};
-use crate::realign::{RealignTier, SplicedLocusTemplate};
+use crate::aligner::{IndexedChrom, TemplateExonSeg, is_acgt};
+use crate::index::RefAltCacheBlock;
+use crate::realign::{MAX_TEMPLATE_LEN, RealignTier, SplicedLocusTemplate};
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
@@ -170,10 +171,32 @@ impl MateAlignment {
         }
     }
 
+    /// Ensure at least one spare slot exists at `spans[MAX_MATE_SPANS - 1]` for inline indel metadata.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_MATE_SPANS <= 6 and span len clamped <= 255"
+    )]
+    pub(crate) const fn ensure_spare_span_slot(&mut self) {
+        if (self.span_cnt as usize) >= MAX_MATE_SPANS {
+            let dropped = self.spans[MAX_MATE_SPANS - 1];
+            let drop_bp = dropped.end.saturating_sub(dropped.start);
+            let drop_u8 = if drop_bp > 255 { 255 } else { drop_bp as u8 };
+            self.span_cnt = (MAX_MATE_SPANS - 1) as u8;
+            if self.junc_cnt >= self.span_cnt {
+                self.junc_cnt = self.span_cnt - 1;
+            }
+            self.r_end = self.r_end.saturating_sub(drop_u8);
+            self.soft_clipped = self.soft_clipped.saturating_add(drop_u8);
+            self.spans[MAX_MATE_SPANS - 1] = AlignedSpan::new(0, 0, 0);
+        }
+    }
+
     /// Record a second inline indel (`r_pos`, `delta`) in the spare tail slot of `spans`.
     #[inline]
     pub const fn set_extra_indel(&mut self, r_pos: u16, delta: i8) {
-        if delta != 0 && (self.span_cnt as usize) < MAX_MATE_SPANS {
+        if delta != 0 {
+            self.ensure_spare_span_slot();
             let tail = self.spans[MAX_MATE_SPANS - 1];
             let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
                 tail.start & 0xFFFF_0000
@@ -242,10 +265,19 @@ impl MateAlignment {
     }
 }
 
+#[inline]
+pub(crate) const fn valid_bitmask(valid: usize) -> u64 {
+    if valid >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << valid) - 1
+    }
+}
+
 impl SplicedLocusTemplate {
     #[inline]
     pub(crate) fn has_snp_in(&self, start: usize, len: usize) -> bool {
-        let mask = (1u64 << len) - 1;
+        let mask = valid_bitmask(len);
         let dl = Self::extract_u64(&self.ref_lo, start) ^ Self::extract_u64(&self.alt_lo, start);
         let dh = Self::extract_u64(&self.ref_hi, start) ^ Self::extract_u64(&self.alt_hi, start);
         ((dl | dh) & mask) != 0
@@ -260,7 +292,7 @@ impl SplicedLocusTemplate {
         let (mut seq_lo, mut seq_hi, mut hq_mask, mut n_mask) = ([0; 3], [0; 3], [0; 3], [0; 3]);
         for w in 0..len.div_ceil(64) {
             let valid = (len - w * 64).min(64);
-            let (off, mask) = (start + w * 64, u64::MAX >> (64 - valid));
+            let (off, mask) = (start + w * 64, valid_bitmask(valid));
             (seq_lo[w], seq_hi[w]) = (
                 Self::extract_u64(pl, off) & mask,
                 Self::extract_u64(ph, off) & mask,
@@ -292,11 +324,7 @@ pub(crate) fn compute_template_diff_words(
         if valid == 0 {
             break;
         }
-        let valid_mask = if valid >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << valid) - 1
-        };
+        let valid_mask = valid_bitmask(valid);
         let t_w = diag + i32::try_from(base_i).unwrap_or(0);
         if let Ok(tu) = usize::try_from(t_w)
             && tu + valid <= tpl_len
@@ -430,4 +458,232 @@ pub(crate) fn project_template_segments(
         junctions,
         u8::try_from(j_cnt).unwrap_or(0),
     )
+}
+
+pub(crate) fn build_segments_template(
+    chr: &IndexedChrom,
+    segs: &[TemplateExonSeg],
+) -> SplicedLocusTemplate {
+    let mut mrna_ref = [0u8; MAX_TEMPLATE_LEN];
+    let mut mrna_alt = [0u8; MAX_TEMPLATE_LEN];
+    let mut cur = 0usize;
+    for seg in segs {
+        let su = seg.genomic_start as usize;
+        let len = usize::from(seg.len).min(MAX_TEMPLATE_LEN.saturating_sub(cur));
+        let eu = (su + len).min(chr.ref_seq.len());
+        let copy_len = eu.saturating_sub(su);
+        mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
+        mrna_alt[cur..cur + copy_len].copy_from_slice(&chr.alt_bytes()[su..eu]);
+        cur += copy_len;
+    }
+    SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
+}
+
+pub(crate) fn spans_virtual_junction(segs: &[TemplateExonSeg], pos: usize, k: usize) -> bool {
+    let end = pos + k;
+    segs.get(1..).is_some_and(|s| {
+        s.iter()
+            .any(|e| end + 96 >= usize::from(e.tpl_offset) && pos <= usize::from(e.tpl_offset) + 96)
+    })
+}
+
+pub(crate) fn slice_window_segments_into(
+    segs: &[(usize, u32, usize)],
+    w_start: usize,
+    w_end: usize,
+    out: &mut Vec<TemplateExonSeg>,
+) {
+    out.clear();
+    for &(seg_off, g_start, seg_len) in segs {
+        let (ov_s, ov_e) = (seg_off.max(w_start), (seg_off + seg_len).min(w_end));
+        if ov_e > ov_s {
+            out.push(TemplateExonSeg {
+                tpl_offset: u16::try_from(ov_s - w_start).unwrap_or(0),
+                genomic_start: g_start + u32::try_from(ov_s - seg_off).unwrap_or(0),
+                len: u16::try_from(ov_e - ov_s).unwrap_or(0),
+            });
+        }
+    }
+}
+
+pub(crate) fn count_overlapped_hom_alt_sites(chr: &IndexedChrom, spans: &[AlignedSpan]) -> u8 {
+    let (n, mut hom_hits) = (chr.ref_seq.len(), 0u8);
+    for sp in spans {
+        let (mut cur, end) = ((sp.start as usize).min(n), (sp.end as usize).min(n));
+        while cur < end {
+            let k = (end - cur).min(64);
+            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
+            let mut diff = ((rl ^ al) | (rh ^ ah)) & (u64::MAX >> (64 - k));
+            while diff != 0 {
+                if let Ok(p_u32) = u32::try_from(cur + diff.trailing_zeros() as usize)
+                    && chr.het_snps.binary_search(&p_u32).is_err()
+                {
+                    hom_hits = hom_hits.saturating_add(1);
+                }
+                diff &= diff - 1;
+            }
+            cur += k;
+        }
+    }
+    hom_hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{
+        AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
+    };
+    use crate::aligner_denovo::{
+        classify_donor_dinuc, classify_dual_allele_motif, rescue_denovo_split_read,
+        rescue_mate_near_anchor,
+    };
+    use crate::seq::{PackedRead2Bit, mix64};
+    use crate::splicing::{AlignedSpan, SpliceStrand};
+
+    #[test]
+    fn rescue_mate_near_spliced_anchor_skips_intronic_decoy_10mers() {
+        let mut seq: Vec<u8> = (0..25_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xA11C_E001) & 3) as usize])
+            .collect();
+        let mate_seq = seq[21_100..21_200].to_vec();
+        for copy_idx in 0..4usize {
+            let base = 3_000 + copy_idx * 2_000;
+            for &off in &[12usize, 25, 45, 75, 85] {
+                seq[base + off..base + off + 10].copy_from_slice(&mate_seq[off..off + 10]);
+            }
+        }
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq,
+            }],
+            &[],
+            &[],
+        );
+        let mut anchor = MateAlignment::single_span(
+            (0, false, RealignTier::Tier0HammingVcf),
+            (0, 0, 0, 0),
+            (0, 100),
+            AlignedSpan::new(1_000, 1_050, 50),
+        );
+        anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
+        anchor.span_cnt = 2;
+        anchor.junc_cnt = 1;
+        let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
+        let rescued = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
+        assert_eq!(
+            (
+                rescued.start_pos(),
+                rescued.end_pos(),
+                rescued.edit_distance
+            ),
+            (21_100, 21_200, 0)
+        );
+    }
+
+    #[test]
+    fn reanchors_multimapping_r1_on_unique_r2_across_100kb_paralog() {
+        let mut seq: Vec<u8> = (0..110_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xB22D_F002) & 3) as usize])
+            .collect();
+        let paralog = seq[2_000..2_500].to_vec();
+        seq[102_000..102_500].copy_from_slice(&paralog);
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        let r1 = PackedRead2Bit::from_ascii(&seq[102_100..102_200], &[b'I'; 100]);
+        let r2 = PackedRead2Bit::from_ascii(&seq[102_550..102_650], &[b'I'; 100]).revcomp();
+        let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
+        let (a, b) = (m1.unwrap(), m2.unwrap());
+        assert_eq!((a.start_pos(), b.start_pos()), (102_100, 102_550));
+        assert_eq!((a.nh, b.nh), (1, 1));
+    }
+
+    #[test]
+    fn donor_dinuc_strand_mask_preserves_reverse_strand_under_het_snp_and_12_alt() {
+        let mut seq: Vec<u8> = (0..4_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xC33E_1234) & 3) as usize])
+            .collect();
+        seq[1_200..1_202].copy_from_slice(b"CT");
+        seq[2_198..2_200].copy_from_slice(b"AC");
+        seq[500] = b'A';
+        let snps = [
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 1_200,
+                alt_base: b'G',
+            },
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 500,
+                alt_base: b'C',
+            },
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 500,
+                alt_base: b'T',
+            },
+        ];
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &snps,
+            &[],
+        );
+        let chr = &idx.chroms[0];
+        assert_eq!(chr.alt_seq[500], b'C');
+        assert_eq!(classify_donor_dinuc(chr, 1_200), 3);
+        assert_eq!(
+            classify_dual_allele_motif(chr, 1_200, 2_200),
+            Some(SpliceStrand::Reverse)
+        );
+        let r1_seq = [&seq[1_140..1_200], &seq[2_200..2_260]].concat();
+        let r1 = PackedRead2Bit::from_ascii(&r1_seq, &[b'I'; 120]);
+        let r2 = PackedRead2Bit::from_ascii(&seq[2_300..2_400], &[b'I'; 100]).revcomp();
+        let m1 = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
+            .0
+            .unwrap();
+        assert_eq!(m1.junc_cnt, 1);
+        assert_eq!(m1.junctions_slice()[0].strand, SpliceStrand::Reverse);
+    }
+
+    #[test]
+    fn split_read_rescue_ranks_multi_vote_diagonals_above_24_single_vote_decoys() {
+        let mut seq: Vec<u8> = (0..4_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0xD44F_5678) & 3) as usize])
+            .collect();
+        seq[1_050..1_052].copy_from_slice(b"GT");
+        seq[1_998..2_000].copy_from_slice(b"AG");
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        let raw = [&seq[1_000..1_050], &seq[2_000..2_060]].concat();
+        let read = PackedRead2Bit::from_ascii(&raw, &[b'I'; 110]);
+        let mut g_hits: Vec<(u8, u16, u32)> = (0..28u32).map(|i| (0, 0, 100 + i * 25)).collect();
+        g_hits.extend([
+            (0, 5, 1_005),
+            (0, 20, 1_020),
+            (0, 60, 2_010),
+            (0, 80, 2_030),
+        ]);
+        let m = rescue_denovo_split_read(&idx, &read, false, &mut g_hits, &AlignConfig::default())
+            .unwrap();
+        assert_eq!(
+            (m.span_cnt, m.junc_cnt, m.start_pos(), m.end_pos()),
+            (2, 1, 1_000, 2_060)
+        );
+    }
 }

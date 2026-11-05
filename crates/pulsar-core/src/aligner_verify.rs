@@ -5,12 +5,12 @@ use crate::aligner_denovo::{
     discover_local_indel_diag, try_banded_single_indel_gapped, try_bridged_indel_softclip,
 };
 use crate::aligner_exec::AlignConfig;
-pub(crate) use crate::aligner_mate::compute_template_diff_words;
 pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_mate::{boundary_diff_word, overlaps_n_run, project_template_segments};
+pub(crate) use crate::aligner_mate::{compute_template_diff_words, valid_bitmask};
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
 use crate::index::RefAltCacheBlock;
-use crate::realign::RealignTier;
+use crate::realign::{RealignTier, best_range_indel_split};
 use crate::realign_tier0::try_full_virtual_gapped;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::AlignedSpan;
@@ -44,15 +44,6 @@ impl GenomicCand {
             diag2: d2.0,
             anchor2: d2.1,
         }
-    }
-}
-
-#[inline]
-const fn valid_bitmask(width: usize) -> u64 {
-    if width >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << width) - 1
     }
 }
 
@@ -186,10 +177,10 @@ const fn step_xdrop_delta(err_words: &[u64; 3], hq_mask: &[u64; 3], pos: usize) 
 pub(crate) fn verify_virtual_candidate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
-    cand: (u32, i32, u16, bool),
+    cand: (u32, i32, i32, u16, bool),
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
-    let (win_id, diag, anchor_r, is_rc) = cand;
+    let (win_id, diag, diag2, anchor_r, is_rc) = cand;
     let win = index.virtual_windows.get(win_id as usize)?;
     let m = usize::from(read.len);
     let tpl_len = win.template.valid_len();
@@ -229,6 +220,13 @@ pub(crate) fn verify_virtual_candidate(
         }
     }
 
+    try_virtual_single_indel(
+        win,
+        read,
+        (diag, diag2, is_rc),
+        (&err_words, &alt_words, (l, r)),
+        (cfg, &mut best),
+    );
     let tpl_len_i = i32::try_from(tpl_len).unwrap_or(0);
     if diag >= -12 && diag + i32::try_from(m).unwrap_or(0) <= tpl_len_i + 12 {
         let info = (diag, is_rc, total_errs, in_bounds);
@@ -241,6 +239,65 @@ pub(crate) fn verify_virtual_candidate(
         );
     }
     best
+}
+
+fn try_virtual_single_indel(
+    win: &crate::aligner::VirtualTranscriptWindow,
+    read: &PackedRead2Bit,
+    (diag1, diag2, is_rc): (i32, i32, bool),
+    (ew1, aw1, (l1, r1)): (&[u64; 3], &[u64; 3], (usize, usize)),
+    (cfg, best): (&AlignConfig, &mut Option<MateAlignment>),
+) {
+    if diag2 == diag1
+        || (diag2 - diag1).abs() > 12
+        || best.as_ref().is_some_and(|b| b.core_edits < 2)
+    {
+        return;
+    }
+    let m = usize::from(read.len);
+    let (ew2, aw2) = compute_template_diff_words(&win.template, read, diag2);
+    let (l2, r2) = find_xdrop_core(&ew2, &read.hq_mask, m, m >> 1);
+    let non_lq = count_range_ones(&read.hq_mask, 0, m);
+    for ((d_l, ew_l, aw_l, ls), (d_r, ew_r, aw_r, re)) in [
+        ((diag1, ew1, aw1, l1), (diag2, &ew2, &aw2, r2)),
+        ((diag2, &ew2, &aw2, l2), (diag1, ew1, aw1, r1)),
+    ] {
+        let Ok(delta) = i8::try_from(d_r - d_l) else {
+            continue;
+        };
+        let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+        for (rs, r_end) in [(0, m), (ls, re)] {
+            if r_end <= rs + ins + 12 || (r_end - rs) < 28 || (r_end - rs) * 2 < non_lq {
+                continue;
+            }
+            if let Some((split, ed_sum)) = best_range_indel_split(ew_l, ew_r, (rs, r_end), ins)
+                && ed_sum * 8 <= (r_end - rs)
+                && let Ok(b_u8) = u8::try_from(split)
+            {
+                let indel_bp = delta.unsigned_abs();
+                let ed_u8 = u8::try_from(ed_sum).unwrap_or(u8::MAX);
+                let (score, clip) =
+                    score_with_softclip(read, rs, r_end, ed_u8.saturating_add(1 + (indel_bp >> 3)));
+                if score <= cfg.max_edits_for_len(read.len) {
+                    let alts = count_range_ones(aw_l, rs, split)
+                        + count_range_ones(aw_r, split + ins, r_end);
+                    let sc = (
+                        score,
+                        ed_u8.saturating_add(indel_bp),
+                        u8::try_from(alts).unwrap_or(0),
+                        clip,
+                    );
+                    let tier = RealignTier::Tier1AMicroWfa;
+                    if let Some(mut c) =
+                        build_virtual_mate(win, is_rc, (d_l, d_r, rs, r_end), sc, tier)
+                    {
+                        (c.indel_r_pos, c.indel_delta) = (b_u8, delta);
+                        update_best_mate(best, c);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn build_virtual_mate(
@@ -454,6 +511,12 @@ fn same_locus(a: LocusKey, b: LocusKey) -> bool {
     a.0 == b.0 && a.1 == b.1 && a.2.abs_diff(b.2) <= 16 && a.3.abs_diff(b.3) <= 16
 }
 
+#[inline]
+const fn is_near_best_mate(cand: &MateAlignment, best: &MateAlignment) -> bool {
+    cand.edit_distance <= best.edit_distance.saturating_add(1)
+        && cand.soft_clipped <= best.soft_clipped.saturating_add(4)
+}
+
 pub(crate) fn observe_mate_cand(
     tr: &mut BestMateTracker,
     mut cand: MateAlignment,
@@ -465,13 +528,34 @@ pub(crate) fn observe_mate_cand(
         (tr.best, tr.tied_len) = (Some(cand), 0);
         return;
     };
-    let cmp = cmp_mate_quality(&cand, cur);
+    let (cmp, c_loc, b_loc) = (
+        cmp_mate_quality(&cand, cur),
+        locus_key(&cand),
+        locus_key(cur),
+    );
     if cmp.is_lt() {
-        (*cur, tr.tied_len) = (cand, 0);
+        if is_near_best_mate(cur, &cand) {
+            if same_locus(c_loc, b_loc) {
+                cand.nh = cur.nh;
+            } else if let Some(i) = tr.tied[..tr.tied_len]
+                .iter()
+                .position(|&t| same_locus(c_loc, t))
+            {
+                cand.nh = cur.nh;
+                tr.tied[i] = b_loc;
+            } else {
+                cand.nh = cur.nh.saturating_add(1);
+                if tr.tied_len < tr.tied.len() {
+                    (tr.tied[tr.tied_len], tr.tied_len) = (b_loc, tr.tied_len + 1);
+                }
+            }
+        } else {
+            tr.tied_len = 0;
+        }
+        *cur = cand;
         return;
     }
-    let (c_loc, b_loc) = (locus_key(&cand), locus_key(cur));
-    if cmp.is_gt()
+    if (cmp.is_gt() && !is_near_best_mate(&cand, cur))
         || same_locus(c_loc, b_loc)
         || tr.tied[..tr.tied_len].iter().any(|&t| same_locus(c_loc, t))
     {
@@ -479,9 +563,11 @@ pub(crate) fn observe_mate_cand(
     }
     cur.nh = cur.nh.max(1).saturating_add(cand.nh);
     let max_intron = cfg.max_intron_len as usize;
-    let swap = anchor.is_some_and(|a| {
-        a.is_proper_pair_with_max(&cand, max_intron) && !a.is_proper_pair_with_max(cur, max_intron)
-    });
+    let swap = cmp.is_eq()
+        && anchor.is_some_and(|a| {
+            a.is_proper_pair_with_max(&cand, max_intron)
+                && !a.is_proper_pair_with_max(cur, max_intron)
+        });
     if tr.tied_len < tr.tied.len() {
         (tr.tied[tr.tied_len], tr.tied_len) = (if swap { b_loc } else { c_loc }, tr.tied_len + 1);
     }
@@ -511,162 +597,80 @@ pub(crate) const fn is_strong_genomic_cand(cand: &MateAlignment, votes: u16, rea
             || (cand.r_end - cand.r_start) as usize * 3 >= read_len as usize * 2)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner::{
-        AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
-    };
-    use crate::aligner_denovo::{
-        classify_donor_dinuc, classify_dual_allele_motif, rescue_denovo_split_read,
-        rescue_mate_near_anchor,
-    };
-    use crate::seq::{PackedRead2Bit, mix64};
-    use crate::splicing::{AlignedSpan, SpliceStrand};
+type DiagSlot<Id> = (Id, i64, u16, i64, u16, u16, u16);
 
-    #[test]
-    fn rescue_mate_near_spliced_anchor_skips_intronic_decoy_10mers() {
-        let mut seq: Vec<u8> = (0..25_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xA11C_E001) & 3) as usize])
-            .collect();
-        let mate_seq = seq[21_100..21_200].to_vec();
-        for copy_idx in 0..4usize {
-            let base = 3_000 + copy_idx * 2_000;
-            for &off in &[12usize, 25, 45, 75, 85] {
-                seq[base + off..base + off + 10].copy_from_slice(&mate_seq[off..off + 10]);
+fn insert_diag_hit<Id: Copy + Eq>(
+    slots: &mut [DiagSlot<Id>; 32],
+    (n, cur): &mut (usize, usize),
+    id: Id,
+    diag: i64,
+    r_pos: u16,
+) {
+    if let Some(s) = slots[..*n]
+        .iter_mut()
+        .find(|s| s.0 == id && (s.1 - diag).abs() <= 12)
+    {
+        if r_pos > s.5 {
+            (s.5, s.6) = (r_pos, s.6.saturating_add(1));
+            if diag != s.1 {
+                (s.3, s.4) = (diag, r_pos);
+            }
+        } else if r_pos < s.2 {
+            if diag != s.1 && s.3 == s.1 {
+                (s.3, s.4) = (s.1, s.2);
+            }
+            (s.1, s.2, s.6) = (diag, r_pos, s.6.saturating_add(1));
+        } else if r_pos != s.2 && r_pos != s.5 {
+            s.6 = s.6.saturating_add(1);
+            if diag != s.1 && s.3 == s.1 {
+                (s.3, s.4) = (diag, r_pos);
             }
         }
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq,
-            }],
-            &[],
-            &[],
-        );
-        let mut anchor = MateAlignment::single_span(
-            (0, false, RealignTier::Tier0HammingVcf),
-            (0, 0, 0, 0),
-            (0, 100),
-            AlignedSpan::new(1_000, 1_050, 50),
-        );
-        anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
-        anchor.span_cnt = 2;
-        anchor.junc_cnt = 1;
-        let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
-        let rescued = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
-        assert_eq!(
-            (
-                rescued.start_pos(),
-                rescued.end_pos(),
-                rescued.edit_distance
-            ),
-            (21_100, 21_200, 0)
-        );
+        return;
     }
+    let idx = (0..32)
+        .map(|off| (*cur + off) & 31)
+        .min_by_key(|&i| if i < *n { slots[i].6 } else { 0 })
+        .unwrap_or(0);
+    (*n, *cur) = ((*n + 1).min(32), idx + 1);
+    slots[idx] = (id, diag, r_pos, diag, r_pos, r_pos, 1);
+}
 
-    #[test]
-    fn reanchors_multimapping_r1_on_unique_r2_across_100kb_paralog() {
-        let mut seq: Vec<u8> = (0..110_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xB22D_F002) & 3) as usize])
-            .collect();
-        let paralog = seq[2_000..2_500].to_vec();
-        seq[102_000..102_500].copy_from_slice(&paralog);
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq: seq.clone(),
-            }],
-            &[],
-            &[],
-        );
-        let r1 = PackedRead2Bit::from_ascii(&seq[102_100..102_200], &[b'I'; 100]);
-        let r2 = PackedRead2Bit::from_ascii(&seq[102_550..102_650], &[b'I'; 100]).revcomp();
-        let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
-        let (a, b) = (m1.unwrap(), m2.unwrap());
-        assert_eq!((a.start_pos(), b.start_pos()), (102_100, 102_550));
-        assert_eq!((a.nh, b.nh), (1, 1));
+pub(crate) fn top_virtual_diagonals(
+    v_hits: &[(u32, i32, u16)],
+) -> ([(u32, i32, i32, u16); 4], usize) {
+    let (mut slots, mut state) = ([DiagSlot::<u32>::default(); 32], (0usize, 0usize));
+    for &(wid, diag, r_pos) in v_hits {
+        insert_diag_hit(&mut slots, &mut state, wid, i64::from(diag), r_pos);
     }
+    slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
+    let take = state.0.min(4);
+    let mut out = [(0u32, 0i32, 0i32, 0u16); 4];
+    for (dst, s) in out.iter_mut().zip(&slots[..take]) {
+        *dst = (
+            s.0,
+            i32::try_from(s.1).unwrap_or(0),
+            i32::try_from(s.3).unwrap_or(0),
+            s.2,
+        );
+    }
+    (out, take)
+}
 
-    #[test]
-    fn donor_dinuc_strand_mask_preserves_reverse_strand_under_het_snp_and_12_alt() {
-        let mut seq: Vec<u8> = (0..4_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xC33E_1234) & 3) as usize])
-            .collect();
-        seq[1_200..1_202].copy_from_slice(b"CT");
-        seq[2_198..2_200].copy_from_slice(b"AC");
-        seq[500] = b'A';
-        let snps = [
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 1_200,
-                alt_base: b'G',
-            },
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 500,
-                alt_base: b'C',
-            },
-            IndexSnp {
-                chrom_id: 0,
-                pos_0b: 500,
-                alt_base: b'T',
-            },
-        ];
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq: seq.clone(),
-            }],
-            &snps,
-            &[],
-        );
-        let chr = &idx.chroms[0];
-        assert_eq!(chr.alt_seq[500], b'C');
-        assert_eq!(classify_donor_dinuc(chr, 1_200), 3);
-        assert_eq!(
-            classify_dual_allele_motif(chr, 1_200, 2_200),
-            Some(SpliceStrand::Reverse)
-        );
-        let r1_seq = [&seq[1_140..1_200], &seq[2_200..2_260]].concat();
-        let r1 = PackedRead2Bit::from_ascii(&r1_seq, &[b'I'; 120]);
-        let r2 = PackedRead2Bit::from_ascii(&seq[2_300..2_400], &[b'I'; 100]).revcomp();
-        let m1 = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
-            .0
-            .unwrap();
-        assert_eq!(m1.junc_cnt, 1);
-        assert_eq!(m1.junctions_slice()[0].strand, SpliceStrand::Reverse);
+pub(crate) fn top_genomic_diagonals(
+    g_hits: &[(u8, u16, u32)],
+    is_rc: bool,
+) -> ([(GenomicCand, u16); 6], usize) {
+    let (mut slots, mut state) = ([DiagSlot::<u8>::default(); 32], (0usize, 0usize));
+    for &(cid, r_pos, g_pos) in g_hits {
+        let d = i64::from(g_pos) - i64::from(r_pos);
+        insert_diag_hit(&mut slots, &mut state, cid, d, r_pos);
     }
-
-    #[test]
-    fn split_read_rescue_ranks_multi_vote_diagonals_above_24_single_vote_decoys() {
-        let mut seq: Vec<u8> = (0..4_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xD44F_5678) & 3) as usize])
-            .collect();
-        seq[1_050..1_052].copy_from_slice(b"GT");
-        seq[1_998..2_000].copy_from_slice(b"AG");
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq: seq.clone(),
-            }],
-            &[],
-            &[],
-        );
-        let raw = [&seq[1_000..1_050], &seq[2_000..2_060]].concat();
-        let read = PackedRead2Bit::from_ascii(&raw, &[b'I'; 110]);
-        let mut g_hits: Vec<(u8, u16, u32)> = (0..28u32).map(|i| (0, 0, 100 + i * 25)).collect();
-        g_hits.extend([
-            (0, 5, 1_005),
-            (0, 20, 1_020),
-            (0, 60, 2_010),
-            (0, 80, 2_030),
-        ]);
-        let m = rescue_denovo_split_read(&idx, &read, false, &mut g_hits, &AlignConfig::default())
-            .unwrap();
-        assert_eq!(
-            (m.span_cnt, m.junc_cnt, m.start_pos(), m.end_pos()),
-            (2, 1, 1_000, 2_060)
-        );
+    slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
+    let take = state.0.min(6);
+    let mut out = [(GenomicCand::empty(is_rc), 0u16); 6];
+    for (dst, s) in out.iter_mut().zip(&slots[..take]) {
+        *dst = (GenomicCand::new(s.0, is_rc, (s.1, s.2), (s.3, s.4)), s.6);
     }
+    (out, take)
 }

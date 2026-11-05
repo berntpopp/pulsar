@@ -2,6 +2,7 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_mate::count_overlapped_hom_alt_sites;
 use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
@@ -303,7 +304,12 @@ pub(crate) fn dedup_mate_ase_spans(
     let min_ov_alt = a2
         .saturating_sub(s2_rem)
         .max(a1.saturating_sub(s1.saturating_sub(ov)));
-    (w, min_ov_alt.min(ov).min(a1).min(a2))
+    let max_ov_alt = ov.min(a1).min(a2);
+    if ov > 0 && min_ov_alt != max_ov_alt {
+        ase_spans[..m1_len].copy_from_slice(m1.spans_slice());
+        return (m1_len, a2);
+    }
+    (w, max_ov_alt)
 }
 
 type SplitDiag = (u8, i64, u16, u16, u16);
@@ -662,9 +668,16 @@ pub(crate) fn is_strict_canonical_gt_ag(
     reason = "explicit 0x7F ALT count mask paired with 0x80 RefH2 tag"
 )]
 pub(crate) fn tag_ref_h2(index: &VariantSplicedIndex, best: &mut Option<MateAlignment>) {
-    if let Some(m) = best
-        && (m.alt_matches & 0x7F) == 0
-        && let Some(chr) = index.chroms.get(usize::from(m.chrom_id))
+    let Some(m) = best else { return };
+    let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
+        return;
+    };
+    if (m.alt_matches & 0x7F) > 0 && !chr.alt_seq.is_empty() {
+        let sub = count_overlapped_hom_alt_sites(chr, m.spans_slice()).min(m.alt_matches & 0x7F);
+        m.alt_matches -= sub;
+        m.core_edits = m.core_edits.saturating_add(sub);
+    }
+    if (m.alt_matches & 0x7F) == 0
         && m.spans_slice().iter().any(|sp| {
             let i = chr.het_snps.partition_point(|&p| p < sp.start);
             chr.het_snps.get(i).is_some_and(|&p| p < sp.end)

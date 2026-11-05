@@ -154,7 +154,7 @@ unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) 
 }
 
 #[inline]
-fn prefetch_bucket(bucket: &PulsarHashBucket) {
+pub(crate) fn prefetch_bucket(bucket: &PulsarHashBucket) {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
