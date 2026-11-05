@@ -232,26 +232,26 @@ fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) {
     ) else {
         return;
     };
-    if vcf_txt.contains("##contig=<ID=") {
-        return;
-    }
-    let mut contigs = String::new();
-    for line in fai_txt.lines() {
-        let mut parts = line.split('\t');
-        if let (Some(id), Some(len)) = (parts.next(), parts.next()) {
-            let _ = std::fmt::Write::write_fmt(
-                &mut contigs,
-                format_args!("##contig=<ID={id},length={len}>\n"),
-            );
+    let mut out = String::with_capacity(vcf_txt.len() + 8192);
+    for line in vcf_txt.lines() {
+        if line.starts_with("##contig=") {
+            continue;
         }
+        if line.starts_with("#CHROM\t") {
+            for fai_line in fai_txt.lines() {
+                let mut parts = fai_line.split('\t');
+                if let (Some(id), Some(len)) = (parts.next(), parts.next()) {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!("##contig=<ID={id},length={len}>\n"),
+                    );
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
     }
-    if let Some(idx) = vcf_txt.find("#CHROM\t") {
-        let mut out = String::with_capacity(vcf_txt.len() + contigs.len());
-        out.push_str(&vcf_txt[..idx]);
-        out.push_str(&contigs);
-        out.push_str(&vcf_txt[idx..]);
-        let _ = std::fs::write(query_vcf, out);
-    }
+    let _ = std::fs::write(query_vcf, out);
 }
 
 fn is_fresh_oracle_file(oracle_path: &Path, query_vcf: &Path) -> bool {

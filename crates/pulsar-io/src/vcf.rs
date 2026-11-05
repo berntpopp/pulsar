@@ -251,7 +251,12 @@ pub fn format_phased_vcf_with_indels(
     let mut rows: Vec<PhasedVcfRow<'_>> = variants
         .iter()
         .map(PhasedVcfRow::Snv)
-        .chain(indels.iter().map(PhasedVcfRow::Indel))
+        .chain(
+            indels
+                .iter()
+                .filter(|d| d.delta_len != 0)
+                .map(PhasedVcfRow::Indel),
+        )
         .collect();
     rows.sort_by_key(|r| r.sort_key());
     for row in rows {
