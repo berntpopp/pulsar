@@ -11,9 +11,7 @@ pub use crate::aligner_exec::{
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
 };
-use crate::aligner_mate::{
-    build_n_runs, build_segments_template, slice_window_segments_into, spans_virtual_junction,
-};
+use crate::aligner_mate::{build_n_runs, build_segments_template, slice_window_segments_into};
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 pub use crate::index::{
     MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, PulsarHashIndexView,
@@ -22,14 +20,15 @@ pub use crate::index::{
     try_cap_high_copy_tag_repeats,
 };
 use crate::index::{
-    PulsarHashRecord, SeedShardSlab, finish_hash_index_from_slabs, hash_index_scatter_params,
-    scatter_seed_chunk,
+    PulsarHashRecord, SeedShardSlab, build_merged_exons_by_chrom, finish_hash_index_from_slabs,
+    hash_index_scatter_params, scatter_seed_chunk, thin_non_exonic_seeds,
 };
+use crate::realign::collect_single_window_seeds;
 pub use crate::realign::{
     MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
     split_into_packed_tiles,
 };
-use crate::seq::{SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into, scan_ascii_syncmers_into};
+use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
 
 /// Maximum number of contigs supported by `u8` `chrom_id` indexing (`255`).
@@ -40,8 +39,6 @@ pub const MAX_INDEX_CONTIGS: usize = 255;
 pub const VIRTUAL_COORD_BASE: u32 = 0xC800_0000;
 const MAX_VIRTUAL_WINDOWS: u32 = (0xF000_0000 - VIRTUAL_COORD_BASE) >> 9;
 const GENOMIC_SLAB_STRIDE: usize = 65_536;
-const VWIN_CHUNK_LEN: usize = 192;
-const VWIN_CHUNK_STRIDE: usize = VWIN_CHUNK_LEN - SYNCMER_K;
 const VWIN_HALF: usize = MAX_TEMPLATE_LEN >> 1; // 160-bp canonical flank per junction side
 
 /// Error returned when an index capacity or seed-repeat cap is exceeded.
@@ -177,14 +174,26 @@ impl VariantSplicedIndex {
         snps: &[IndexSnp],
         transcripts: &[IndexTranscript],
     ) -> Result<Self, IndexLimitError> {
+        Self::try_build_owned_with_mode(contigs.to_vec(), snps, transcripts, false)
+    }
+
+    /// Fallibly build a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s with optional `low_mem` seed thinning.
+    pub fn try_build_owned_with_mode(
+        contigs: Vec<IndexContig>,
+        snps: &[IndexSnp],
+        transcripts: &[IndexTranscript],
+        low_mem: bool,
+    ) -> Result<Self, IndexLimitError> {
         let mut chroms = try_build_indexed_chroms(contigs, snps, None)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
         let total_ref_bp: usize = chroms.iter().map(|c| c.ref_seq.len()).sum();
-        let est_seeds = total_ref_bp.div_ceil(5) + snps.len() * 4 + virtual_windows.len() * 32;
+        let div = if low_mem { 14 } else { 7 };
+        let est_seeds = total_ref_bp.div_ceil(div) + snps.len() * 4 + virtual_windows.len() * 6;
         let bucket_bits = compute_num_buckets_log2(est_seeds);
         let (mask, local_bits, sharded) = hash_index_scatter_params(est_seeds, bucket_bits);
-        let slabs = map_seed_batches(&chroms, &virtual_windows, |raw| {
+        let exons_by_chr = build_merged_exons_by_chrom(chroms.len(), transcripts, low_mem);
+        let slabs = map_seed_batches(&chroms, &virtual_windows, &exons_by_chr, |raw| {
             scatter_seed_chunk(raw, mask, local_bits)
         });
         let total_seeds: usize = slabs.iter().map(SeedShardSlab::len).sum();
@@ -226,6 +235,21 @@ impl VariantSplicedIndex {
         transcripts: &[IndexTranscript],
         hash_index: PulsarHashIndex,
         total_seeds: usize,
+        chrom_blocks: Option<&[RefAltCacheBlock]>,
+    ) -> Result<Self, IndexLimitError> {
+        Self::try_from_prebuilt_owned(
+            contigs.to_vec(),
+            (snps, transcripts),
+            (hash_index, total_seeds),
+            chrom_blocks,
+        )
+    }
+
+    /// Construct a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s and a prebuilt [`PulsarHashIndex`].
+    pub fn try_from_prebuilt_owned(
+        contigs: Vec<IndexContig>,
+        (snps, transcripts): (&[IndexSnp], &[IndexTranscript]),
+        (hash_index, total_seeds): (PulsarHashIndex, usize),
         chrom_blocks: Option<&[RefAltCacheBlock]>,
     ) -> Result<Self, IndexLimitError> {
         if hash_index.primary.len() < 64 || !hash_index.primary.len().is_power_of_two() {
@@ -377,7 +401,7 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, V
 }
 
 fn try_build_indexed_chroms(
-    contigs: &[IndexContig],
+    contigs: Vec<IndexContig>,
     snps: &[IndexSnp],
     chrom_blocks: Option<&[RefAltCacheBlock]>,
 ) -> Result<Vec<IndexedChrom>, IndexLimitError> {
@@ -394,11 +418,12 @@ fn try_build_indexed_chroms(
             .push((s.pos_0b, s.alt_base));
     }
     let (mut out, mut flat_offset, mut blk_off) = (Vec::with_capacity(contigs.len()), 0u32, 0usize);
-    for (idx, c) in contigs.iter().enumerate() {
+    for (idx, c) in contigs.into_iter().enumerate() {
         let chrom_id = u8::try_from(idx).unwrap_or(0);
+        let seq_len = c.seq.len();
         let (alt_seq, het_snps) = build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
         let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
-        let n_blk = c.seq.len().div_ceil(128);
+        let n_blk = seq_len.div_ceil(128);
         let blocks = chrom_blocks
             .and_then(|b| b.get(blk_off..blk_off + n_blk))
             .map_or_else(
@@ -406,18 +431,19 @@ fn try_build_indexed_chroms(
                 <[RefAltCacheBlock]>::to_vec,
             );
         blk_off += n_blk;
+        let n_runs = build_n_runs(&c.seq);
         out.push(IndexedChrom {
-            name: c.name.clone(),
+            name: c.name,
             flat_offset,
-            ref_seq: c.seq.clone(),
+            ref_seq: c.seq,
             alt_seq,
             blocks,
             annotated_donors: Vec::new(),
             annotated_acceptors: Vec::new(),
             het_snps,
-            n_runs: build_n_runs(&c.seq),
+            n_runs,
         });
-        flat_offset += u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
+        flat_offset += u32::try_from(seq_len).unwrap_or(VIRTUAL_COORD_BASE);
     }
     Ok(out)
 }
@@ -450,10 +476,16 @@ type RawSeed = (u64, u8, u32, bool);
 fn map_seed_batches<T: Send>(
     chroms: &[IndexedChrom],
     windows: &[VirtualTranscriptWindow],
+    exons_by_chr: &[Vec<(u32, u32)>],
     f: impl Fn(&[RawSeed]) -> T + Sync,
 ) -> Vec<T> {
     let mut out = Vec::new();
-    for chr in chroms.iter().filter(|c| c.ref_seq.len() >= SYNCMER_K) {
+    for (cid, chr) in chroms
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.ref_seq.len() >= SYNCMER_K)
+    {
+        let exons = exons_by_chr.get(cid).map(Vec::as_slice);
         let max_s = chr.ref_seq.len() - SYNCMER_K + 1;
         let n_slabs = max_s.div_ceil(GENOMIC_SLAB_STRIDE);
         let batch: Vec<T> = (0..n_slabs.div_ceil(64))
@@ -462,7 +494,7 @@ fn map_seed_batches<T: Send>(
                 let (s0, s1) = (bi * 64, ((bi + 1) * 64).min(n_slabs));
                 let mut raw = Vec::with_capacity((s1 - s0) * (GENOMIC_SLAB_STRIDE >> 2));
                 for si in s0..s1 {
-                    extract_slab_seeds_into(chr, si * GENOMIC_SLAB_STRIDE, max_s, &mut raw);
+                    extract_slab_seeds_into(chr, si * GENOMIC_SLAB_STRIDE, max_s, exons, &mut raw);
                 }
                 f(&raw)
             })
@@ -486,14 +518,24 @@ fn map_seed_batches<T: Send>(
     out
 }
 
-fn extract_slab_seeds_into(chr: &IndexedChrom, start: usize, max_s: usize, out: &mut Vec<RawSeed>) {
+fn extract_slab_seeds_into(
+    chr: &IndexedChrom,
+    start: usize,
+    max_s: usize,
+    exons: Option<&[(u32, u32)]>,
+    out: &mut Vec<RawSeed>,
+) {
     let emit_limit = GENOMIC_SLAB_STRIDE.min(max_s - start);
     let end = (start + emit_limit + SYNCMER_K - 1).min(chr.ref_seq.len());
     let ref_s = &chr.ref_seq[start..end];
     let flat_b = chr.flat_offset + u32::try_from(start).unwrap_or(0);
+    let n0 = out.len();
     scan_ascii_syncmers_into(ref_s, emit_limit, flat_b, VIRTUAL_COORD_BASE, out);
     if !chr.alt_seq.is_empty() && chr.alt_seq[start..end] != *ref_s {
         scan_alt_diff_windows(ref_s, &chr.alt_seq[start..end], emit_limit, flat_b, out);
+    }
+    if let Some(ex) = exons {
+        thin_non_exonic_seeds(out, n0, chr.flat_offset, ex);
     }
 }
 
@@ -632,50 +674,6 @@ fn append_tx_spliced_windows(
                 template: build_segments_template(chr, &win_segs),
                 segments: win_segs,
             });
-        }
-    }
-}
-
-fn collect_single_window_seeds(
-    win: &VirtualTranscriptWindow,
-    win_id: u32,
-    sync_buf: &mut Vec<Syncmer2Bit>,
-    seeds: &mut Vec<RawSeed>,
-) {
-    let tpl_len = usize::from(win.template.len);
-    if tpl_len < SYNCMER_K {
-        return;
-    }
-    let has_alt =
-        win.template.alt_lo != win.template.ref_lo || win.template.alt_hi != win.template.ref_hi;
-    let n_chunks = (tpl_len - SYNCMER_K + 1).div_ceil(VWIN_CHUNK_STRIDE);
-    for ci in 0..n_chunks {
-        let (start, is_last) = (ci * VWIN_CHUNK_STRIDE, ci + 1 == n_chunks);
-        let len = (tpl_len - start).min(VWIN_CHUNK_LEN);
-        append_vwin_chunk_seeds(win, win_id, (start, len, is_last, false), sync_buf, seeds);
-        if has_alt {
-            append_vwin_chunk_seeds(win, win_id, (start, len, is_last, true), sync_buf, seeds);
-        }
-    }
-}
-
-fn append_vwin_chunk_seeds(
-    win: &VirtualTranscriptWindow,
-    win_id: u32,
-    (start, len, is_last, use_alt): (usize, usize, bool, bool),
-    sync_buf: &mut Vec<Syncmer2Bit>,
-    seeds: &mut Vec<RawSeed>,
-) {
-    extract_2bit_syncmers_into(&win.template.decode_chunk(start, len, use_alt), sync_buf);
-    for &sm in &*sync_buf {
-        let r = usize::from(sm.pos);
-        if (r < VWIN_CHUNK_STRIDE || is_last)
-            && spans_virtual_junction(&win.segments, start + r, SYNCMER_K)
-            && (!use_alt || win.template.has_snp_in(start + r, SYNCMER_K))
-            && let Ok(tp_u16) = u16::try_from(start + r)
-            && let Some(coord) = pack_virtual_coord(win_id, tp_u16)
-        {
-            seeds.push((sm.canonical_hash, 0, coord, sm.is_revcomp));
         }
     }
 }

@@ -147,10 +147,10 @@ fn try_main() -> Result<(), CliError> {
 
 const fn usage_text() -> &'static str {
     "Usage:\n  \
-     pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--primary-only] -o <out.pidx>\n  \
-     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
+     pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--primary-only] [--low-mem] -o <out.pidx>\n  \
+     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--low-mem] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>\n\n\
      Note: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
      (round-tripped via pulsar_io::cram::read_cram_to_observations)."
@@ -229,6 +229,7 @@ pub(crate) fn parse_bench_args(
             "--threads" | "-t" => extras.config.threads = next_parsed(args, &mut idx, flag)?,
             "--allow-dirty" => extras.allow_dirty = true,
             "--primary-only" => spec.primary_only = true,
+            "--low-mem" => spec.low_mem = true,
             other => {
                 return Err(CliError::InvalidArgs(format!(
                     "unrecognized bench argument '{other}'"

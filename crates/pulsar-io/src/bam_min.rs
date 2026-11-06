@@ -15,7 +15,7 @@ use pulsar_core::splicing::{
 use rustc_hash::FxHashMap;
 
 use crate::error::IoError;
-use crate::fasta::FastaContig;
+use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 
@@ -370,9 +370,9 @@ pub struct StreamingBamWriter<W: Write> {
 
 impl StreamingBamWriter<BufWriter<File>> {
     /// Create a buffered streaming BAM file writer and emit the `BGZF`-compressed header.
-    pub fn create(
+    pub fn create<C: ContigView>(
         path: &Path,
-        contigs: &[FastaContig],
+        contigs: &[C],
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<Self, IoError> {
         File::create(path)
@@ -392,9 +392,9 @@ impl StreamingBamWriter<BufWriter<File>> {
 
 impl<W: Write> StreamingBamWriter<W> {
     /// Initialize a streaming BAM writer and emit the `BGZF`-compressed BAM header.
-    pub fn new(
+    pub fn new<C: ContigView>(
         mut wtr: W,
-        contigs: &[FastaContig],
+        contigs: &[C],
         rg_and_cl: (Option<&str>, Option<&str>),
     ) -> io::Result<Self> {
         write_bam_header_to_writer(&mut wtr, contigs, rg_and_cl)?;
@@ -420,9 +420,9 @@ impl<W: Write> StreamingBamWriter<W> {
 }
 
 /// Write the `BGZF`-compressed `BAM\1` header and reference dictionary to `wtr`.
-pub fn write_bam_header_to_writer<W: Write>(
+pub fn write_bam_header_to_writer<W: Write, C: ContigView>(
     wtr: &mut W,
-    contigs: &[FastaContig],
+    contigs: &[C],
     rg_and_cl: (Option<&str>, Option<&str>),
 ) -> io::Result<()> {
     for slice in encode_bam_header_bytes(contigs, rg_and_cl.0, rg_and_cl.1).chunks(60_000) {
@@ -471,9 +471,9 @@ pub fn write_bam_eof_block<W: Write>(wtr: &mut W) -> io::Result<()> {
 }
 
 /// Write paired-end alignments directly to a coordinate-sorted multi-threaded `zlib-rs` `BGZF` `.bam` file.
-pub fn write_paired_bam_file(
+pub fn write_paired_bam_file<C: ContigView>(
     path: &Path,
-    contigs: &[FastaContig],
+    contigs: &[C],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) -> Result<(), IoError> {
@@ -481,9 +481,9 @@ pub fn write_paired_bam_file(
 }
 
 /// Write paired-end alignments to a coordinate-sorted `.bam` file with optional `@RG` and `@PG` headers.
-pub fn write_paired_bam_file_with_rg_and_cl(
+pub fn write_paired_bam_file_with_rg_and_cl<C: ContigView>(
     path: &Path,
-    contigs: &[FastaContig],
+    contigs: &[C],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_and_cl: (Option<&str>, Option<&str>),
@@ -497,8 +497,8 @@ pub fn write_paired_bam_file_with_rg_and_cl(
         })
 }
 
-fn encode_bam_header_bytes(
-    contigs: &[FastaContig],
+fn encode_bam_header_bytes<C: ContigView>(
+    contigs: &[C],
     read_group: Option<&str>,
     command_line: Option<&str>,
 ) -> Vec<u8> {
@@ -511,10 +511,11 @@ fn encode_bam_header_bytes(
     out.extend_from_slice(text.as_bytes());
     out.extend_from_slice(&u32::try_from(contigs.len()).unwrap_or(0).to_le_bytes());
     for c in contigs {
-        out.extend_from_slice(&u32::try_from(c.name.len() + 1).unwrap_or(1).to_le_bytes());
-        out.extend_from_slice(c.name.as_bytes());
+        let (name, slen) = (c.contig_name(), c.contig_seq().len());
+        out.extend_from_slice(&u32::try_from(name.len() + 1).unwrap_or(1).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
         out.push(0);
-        out.extend_from_slice(&u32::try_from(c.seq.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(slen).unwrap_or(0).to_le_bytes());
     }
     out
 }

@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 
 use crate::bam_min::{BamFragmentSummary, record_mate_observation};
 use crate::error::IoError;
-use crate::fasta::FastaContig;
+use crate::fasta::{ContigView, FastaContig};
 use crate::fastq::FastqPair;
 use crate::ga4gh::format_sam_header_with_rg_and_cl;
 
@@ -43,9 +43,9 @@ type ColumnarStreams = [Vec<u8>; 4];
 ///
 /// # Errors
 /// Returns [`IoError`] on file creation or compression failure.
-pub fn write_paired_cram_file(
+pub fn write_paired_cram_file<C: ContigView>(
     path: &Path,
-    contigs: &[FastaContig],
+    contigs: &[C],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) -> Result<(), IoError> {
@@ -56,9 +56,9 @@ pub fn write_paired_cram_file(
 ///
 /// # Errors
 /// Returns [`IoError`] on file creation or compression failure.
-pub fn write_paired_cram_file_with_rg_and_cl(
+pub fn write_paired_cram_file_with_rg_and_cl<C: ContigView>(
     path: &Path,
-    contigs: &[FastaContig],
+    contigs: &[C],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_and_cl: Option<(Option<&str>, Option<&str>)>,
@@ -200,9 +200,9 @@ fn read_slice_pair_count(rdr: &mut impl Read) -> io::Result<Option<usize>> {
     }
 }
 
-fn encode_and_compress_slice(
+fn encode_and_compress_slice<C: ContigView>(
     idx_chunk: &[usize],
-    contigs: &[FastaContig],
+    contigs: &[C],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) -> io::Result<Vec<u8>> {
@@ -527,9 +527,9 @@ fn append_oriented_qual(buf: &mut Vec<u8>, qual: &[u8], r_len: usize, is_rc: boo
     clippy::cast_possible_truncation,
     reason = "read length and mismatch counts <= 192"
 )]
-pub fn encode_read_diff(
+pub fn encode_read_diff<C: ContigView>(
     buf: &mut Vec<u8>,
-    contigs: &[FastaContig],
+    contigs: &[C],
     rq: (&PackedRead2Bit, &[u8]),
     mate: Option<&MateAlignment>,
 ) {
@@ -562,7 +562,7 @@ pub fn encode_read_diff(
     let oriented = if m.is_rc { read.revcomp() } else { *read };
     let ref_seq = contigs
         .get(usize::from(m.chrom_id))
-        .map_or(&[][..], |c| c.seq.as_slice());
+        .map_or(&[][..], ContigView::contig_seq);
     let (spans, (indels, n_ind)) = (m.spans_slice(), m.indels_u16());
     let mut mm_bytes = Vec::new();
     for pos in 0..r_len {
