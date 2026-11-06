@@ -639,13 +639,19 @@ pub(crate) fn build_merged_exons_by_chrom(
     txs: &[crate::aligner::IndexTranscript],
     low_mem: bool,
 ) -> Vec<Vec<(u32, u32)>> {
+    const LOW_MEM_EXON_PAD: u32 = 512;
     if !low_mem {
         return Vec::new();
     }
     let mut by_chr: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_chroms];
     for tx in txs {
         if let Some(v) = by_chr.get_mut(usize::from(tx.chrom_id)) {
-            v.extend(tx.exons.iter().copied().filter(|&(s, e)| s < e));
+            v.extend(tx.exons.iter().filter_map(|&(s, e)| {
+                (s < e).then_some((
+                    s.saturating_sub(LOW_MEM_EXON_PAD),
+                    e.saturating_add(LOW_MEM_EXON_PAD),
+                ))
+            }));
         }
     }
     for v in &mut by_chr {
