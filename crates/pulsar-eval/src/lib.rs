@@ -12,10 +12,10 @@ use pulsar_core::aligner::{
 use pulsar_core::quant::QuantTranscript;
 pub(crate) use pulsar_core::stats::ln_gamma;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::{FastaContig, read_fasta};
+use pulsar_io::fasta::{ContigView, read_fasta};
 pub use pulsar_io::fastq::{FastqPair, for_each_paired_fastq_chunk_with_ids};
 use pulsar_io::ga4gh::format_sam_header_with_rg_and_cl;
-use pulsar_io::hugepage::{MmapFile, view_pidx_tables};
+use pulsar_io::hugepage::read_pidx_tables;
 
 use crate::real_data::{
     EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_snps,
@@ -34,10 +34,9 @@ pub mod smoke;
 mod smoke_realign_splice;
 pub mod truth_eval;
 
-/// Loaded reference contigs, annotations, and [`VariantSplicedIndex`] ready for alignment.
+/// Loaded reference annotations and [`VariantSplicedIndex`] ready for alignment.
 #[derive(Debug)]
 pub struct LoadedSplicedIndex {
-    pub fa_contigs: Vec<FastaContig>,
     pub index: VariantSplicedIndex,
     pub txs: Vec<IndexTranscript>,
     pub q_txs: Vec<QuantTranscript>,
@@ -57,6 +56,20 @@ pub fn load_or_build_spliced_index(
     pidx_path: Option<&Path>,
     primary_only: bool,
 ) -> Result<LoadedSplicedIndex, EvalError> {
+    load_or_build_spliced_index_with_mode(fasta, gtf, vcf, pidx_path, (primary_only, false))
+}
+
+/// Load or build a [`VariantSplicedIndex`] with explicit `(primary_only, low_mem)` flags.
+///
+/// # Errors
+/// Returns [`EvalError`] if any file cannot be read/parsed or if `.pidx` block counts mismatch.
+pub fn load_or_build_spliced_index_with_mode(
+    fasta: &Path,
+    gtf: Option<&Path>,
+    vcf: Option<&Path>,
+    pidx_path: Option<&Path>,
+    (primary_only, low_mem): (bool, bool),
+) -> Result<LoadedSplicedIndex, EvalError> {
     check_exists(fasta)?;
     let mut fa_contigs = read_fasta(fasta)?;
     if primary_only {
@@ -74,19 +87,11 @@ pub fn load_or_build_spliced_index(
     let snps = vcf.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
     let t0 = Instant::now();
     let index = match pidx_path {
-        Some(pidx) => load_index_from_pidx(pidx, &contigs, &snps, &txs)?,
-        None => VariantSplicedIndex::try_build(&contigs, &snps, &txs)?,
+        Some(pidx) => load_index_from_pidx(pidx, contigs, &snps, &txs)?,
+        None => VariantSplicedIndex::try_build_owned_with_mode(contigs, &snps, &txs, low_mem)?,
     };
-    let fa_contigs = contigs
-        .into_iter()
-        .map(|c| FastaContig {
-            name: c.name,
-            seq: c.seq,
-        })
-        .collect();
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(LoadedSplicedIndex {
-        fa_contigs,
         index,
         txs,
         q_txs,
@@ -97,17 +102,11 @@ pub fn load_or_build_spliced_index(
 
 fn load_index_from_pidx(
     pidx: &Path,
-    contigs: &[IndexContig],
+    contigs: Vec<IndexContig>,
     snps: &[IndexSnp],
     txs: &[IndexTranscript],
 ) -> Result<VariantSplicedIndex, EvalError> {
-    let mmap = MmapFile::open_huge(pidx).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: pidx.to_path_buf(),
-            source,
-        })
-    })?;
-    let (hdr, pri, ov, blk) = view_pidx_tables(&mmap).map_err(|source| {
+    let (hdr, primary, overflow, blk) = read_pidx_tables(pidx).map_err(|source| {
         EvalError::Io(IoError::File {
             path: pidx.to_path_buf(),
             source,
@@ -126,21 +125,16 @@ fn load_index_from_pidx(
             ),
         }));
     }
-    // shortcut: copy mmap slices into owned Vecs until PulsarHashIndex supports borrowed storage
-    let hash_index = PulsarHashIndex {
-        primary: pri.to_vec(),
-        overflow: ov.to_vec(),
-    };
+    let hash_index = PulsarHashIndex { primary, overflow };
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
-    let pre_blk = snps.is_empty().then_some(blk);
-    let index = VariantSplicedIndex::try_from_prebuilt_hash_and_blocks(
+    let pre_blk = snps.is_empty().then_some(blk.as_slice());
+    let index = VariantSplicedIndex::try_from_prebuilt_owned(
         contigs,
-        snps,
-        txs,
-        hash_index,
-        total_seeds,
+        (snps, txs),
+        (hash_index, total_seeds),
         pre_blk,
     )?;
+    drop(blk);
     let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
     let stored_vwins = hdr.reserved[0] & !(1u64 << 63);
     if (has_vwin_tag && stored_vwins != index.virtual_windows.len() as u64)
@@ -158,9 +152,9 @@ fn load_index_from_pidx(
 ///
 /// # Errors
 /// Returns [`EvalError`] if creating or writing the SAM header fails.
-pub fn open_sam_writer(
+pub fn open_sam_writer<C: ContigView>(
     sam_p: &Path,
-    fa_contigs: &[FastaContig],
+    fa_contigs: &[C],
     rg_line: Option<&str>,
     pg_line: Option<&str>,
 ) -> Result<BufWriter<File>, EvalError> {

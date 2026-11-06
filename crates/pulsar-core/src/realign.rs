@@ -612,3 +612,53 @@ pub fn align_tiled_short_read(
     }
     stitched
 }
+
+const VWIN_CHUNK_LEN: usize = 192;
+const VWIN_CHUNK_STRIDE: usize = VWIN_CHUNK_LEN - SYNCMER_K;
+
+pub(crate) fn collect_single_window_seeds(
+    win: &crate::aligner::VirtualTranscriptWindow,
+    win_id: u32,
+    sync_buf: &mut Vec<crate::seq::Syncmer2Bit>,
+    seeds: &mut Vec<(u64, u8, u32, bool)>,
+) {
+    let tpl_len = usize::from(win.template.len);
+    if tpl_len < SYNCMER_K {
+        return;
+    }
+    let has_alt =
+        win.template.alt_lo != win.template.ref_lo || win.template.alt_hi != win.template.ref_hi;
+    let n_chunks = (tpl_len - SYNCMER_K + 1).div_ceil(VWIN_CHUNK_STRIDE);
+    for ci in 0..n_chunks {
+        let (start, is_last) = (ci * VWIN_CHUNK_STRIDE, ci + 1 == n_chunks);
+        let len = (tpl_len - start).min(VWIN_CHUNK_LEN);
+        append_vwin_chunk_seeds(win, win_id, (start, len, is_last, false), sync_buf, seeds);
+        if has_alt {
+            append_vwin_chunk_seeds(win, win_id, (start, len, is_last, true), sync_buf, seeds);
+        }
+    }
+}
+
+fn append_vwin_chunk_seeds(
+    win: &crate::aligner::VirtualTranscriptWindow,
+    win_id: u32,
+    (start, len, is_last, use_alt): (usize, usize, bool, bool),
+    sync_buf: &mut Vec<crate::seq::Syncmer2Bit>,
+    seeds: &mut Vec<(u64, u8, u32, bool)>,
+) {
+    crate::seq::extract_2bit_syncmers_into(
+        &win.template.decode_chunk(start, len, use_alt),
+        sync_buf,
+    );
+    for &sm in &*sync_buf {
+        let r = usize::from(sm.pos);
+        if (r < VWIN_CHUNK_STRIDE || is_last)
+            && crate::aligner_mate::spans_virtual_junction(&win.segments, start + r, SYNCMER_K)
+            && (!use_alt || win.template.has_snp_in(start + r, SYNCMER_K))
+            && let Ok(tp_u16) = u16::try_from(start + r)
+            && let Some(coord) = crate::aligner::pack_virtual_coord(win_id, tp_u16)
+        {
+            seeds.push((sm.canonical_hash, 0, coord, sm.is_revcomp));
+        }
+    }
+}

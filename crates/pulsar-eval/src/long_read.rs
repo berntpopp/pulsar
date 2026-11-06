@@ -247,7 +247,7 @@ pub fn run_h7_long_read_validation(
     }];
 
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
+    let index = VariantSplicedIndex::try_build_owned_with_mode(contigs, &[], &txs, false)?;
     let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
 
     let cfg = AlignConfig::default();
@@ -546,7 +546,7 @@ pub fn run_custom_long_benchmark_with_outputs(
         Vec::new()
     };
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
+    let index = VariantSplicedIndex::try_build_owned_with_mode(contigs, &[], &txs, false)?;
     let index_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
 
     let mut all_seqs: Vec<Vec<u8>> = Vec::new();
@@ -572,7 +572,7 @@ pub fn run_custom_long_benchmark_with_outputs(
     let sec = (align_ms / 1_000.0).max(1e-9);
 
     Ok(CustomLongBenchReport {
-        contigs: contigs.len(),
+        contigs: index.chroms.len(),
         gtf_transcripts: txs.len(),
         virtual_windows: index.virtual_windows.len(),
         index_ms,

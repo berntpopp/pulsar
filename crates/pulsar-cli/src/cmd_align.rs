@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use pulsar_core::aligner::IndexedChrom;
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
@@ -12,11 +13,10 @@ use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments;
 use pulsar_core::splice_refine::refine_long_cohort_splicing;
-use pulsar_eval::load_or_build_spliced_index;
+use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::FastaContig;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 use pulsar_io::hugepage::write_pidx_raw_tables;
@@ -48,6 +48,7 @@ pub(crate) struct IndexOpts {
     pub(crate) gtf: Option<PathBuf>,
     pub(crate) vcf: Option<PathBuf>,
     pub(crate) primary_only: bool,
+    pub(crate) low_mem: bool,
     pub(crate) threads: usize,
     pub(crate) output: PathBuf,
 }
@@ -60,6 +61,7 @@ pub(crate) struct AlignOpts {
     pub(crate) gtf: Option<PathBuf>,
     pub(crate) vcf: Option<PathBuf>,
     pub(crate) primary_only: bool,
+    pub(crate) low_mem: bool,
     pub(crate) config: PulsarConfig,
     pub(crate) rg_line: Option<String>,
     pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
@@ -84,7 +86,7 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
 /// Parse CLI arguments for `pulsar index`.
 pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
     let (mut fasta, mut gtf, mut vcf, mut output) = (None, None, None, None);
-    let (mut primary_only, mut threads, mut i) = (false, 0usize, 0usize);
+    let (mut primary_only, mut low_mem, mut threads, mut i) = (false, false, 0usize, 0usize);
     while i < args.len() {
         match args[i].as_str() {
             "--fasta" | "-f" => fasta = Some(PathBuf::from(next_val(args, &mut i, "--fasta")?)),
@@ -99,6 +101,7 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
                 output = Some(PathBuf::from(next_val(args, &mut i, "-o")?));
             }
             "--primary-only" => primary_only = true,
+            "--low-mem" => low_mem = true,
             other => return Err(format!("unknown index argument '{other}'")),
         }
         i += 1;
@@ -108,6 +111,7 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
         gtf,
         vcf,
         primary_only,
+        low_mem,
         threads,
         output: output.ok_or_else(|| "-o <out.pidx> is required".to_owned())?,
     })
@@ -129,12 +133,12 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             threads: pulsar_core::index::rayon::current_num_threads(),
             ..PulsarConfig::default()
         };
-        let loaded = load_or_build_spliced_index(
+        let loaded = load_or_build_spliced_index_with_mode(
             &opts.fasta,
             opts.gtf.as_deref(),
             opts.vcf.as_deref(),
             None,
-            opts.primary_only,
+            (opts.primary_only, opts.low_mem),
         )?;
         if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| map_file_err(parent, e))?;
@@ -380,6 +384,7 @@ fn apply_one_align_flag(
         }
         "--out-asj" => opts.out_asj = Some(PathBuf::from(next_val(args, i, "--out-asj")?)),
         "--primary-only" => opts.primary_only = true,
+        "--low-mem" => opts.low_mem = true,
         other => return Err(format!("unknown align argument '{other}'")),
     }
     Ok(())
@@ -455,6 +460,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         prebuilt_pidx: opts.index.clone(),
         fastq_pairs: opts.pairs.clone(),
         primary_only: opts.primary_only,
+        low_mem: opts.low_mem,
         align_cfg,
         rg_line: opts.rg_line.clone(),
         pg_line: Some(format_sam_pg_line(&opts.config, &args)),
@@ -477,12 +483,12 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
 }
 
 fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
-    let loaded = load_or_build_spliced_index(
+    let loaded = load_or_build_spliced_index_with_mode(
         &opts.fasta,
         opts.gtf.as_deref(),
         opts.vcf.as_deref(),
         opts.index.as_deref(),
-        opts.primary_only,
+        (opts.primary_only, opts.low_mem),
     )?;
     let mut reads = Vec::new();
     for fq_path in &opts.long_fqs {
@@ -513,23 +519,19 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
         let pcfg = eff_cfg.phasing.to_phasing_config();
         let ph_rep = phase_long_alignments(&loaded.index, &seqs, &mut alns, &pcfg);
-        let contigs: Vec<(String, usize)> = loaded
-            .fa_contigs
+        let contigs: Vec<_> = loaded
+            .index
+            .chroms
             .iter()
-            .map(|c| (c.name.clone(), c.seq.len()))
+            .map(|c| (c.name.clone(), c.ref_seq.len()))
             .collect();
-        write_optional_phasing_outputs(
-            &contigs,
-            "SAMPLE",
-            &ph_rep,
-            opts.out_phased_vcf.as_deref(),
-            opts.out_asj.as_deref(),
-        )?;
+        let (vcf_p, asj_p) = (opts.out_phased_vcf.as_deref(), opts.out_asj.as_deref());
+        write_optional_phasing_outputs(&contigs, "SAMPLE", &ph_rep, vcf_p, asj_p)?;
     }
     if let Some(out_path) = &opts.out_sam {
         write_long_sam_file(
             out_path,
-            &loaded.fa_contigs,
+            &loaded.index.chroms,
             &reads,
             &alns,
             (&eff_cfg, opts.rg_line.as_deref()),
@@ -541,7 +543,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
 
 fn write_long_sam_file(
     out_path: &Path,
-    contigs: &[FastaContig],
+    contigs: &[IndexedChrom],
     reads: &[LongFastqRecord],
     alns: &[Option<LongReadAlignment>],
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
@@ -573,7 +575,7 @@ fn write_long_sam_line<W: Write>(
     w: &mut W,
     read: (&str, &[u8], &[u8]),
     aln: Option<&LongReadAlignment>,
-    contigs: &[FastaContig],
+    contigs: &[IndexedChrom],
     rg_id: Option<&str>,
 ) -> io::Result<()> {
     let (qname, seq, qual) = read;
@@ -615,10 +617,15 @@ mod tests {
         ] {
             assert!(parse_align_args(&ws(bad_align)).is_err());
         }
-        let t0_opts = parse_align_args(&ws("--fasta r.fa --pair 1.fq 2.fq -t 0")).expect("t0");
-        assert!(t0_opts.config.threads > 0);
-        let idx_opts = parse_index_args(&ws("--fasta r.fa -t 4 -o o.pidx")).expect("idx -t 4");
-        assert_eq!(idx_opts.threads, 4);
+        let t0_opts = parse_align_args(&ws("--fasta r.fa --pair 1.fq 2.fq -t 0 --low-mem"))
+            .expect("t0 low-mem");
+        assert!(t0_opts.config.threads > 0 && t0_opts.low_mem);
+        let idx_opts =
+            parse_index_args(&ws("--fasta r.fa -t 4 --low-mem -o o.pidx")).expect("idx -t 4");
+        assert_eq!((idx_opts.threads, idx_opts.low_mem), (4, true));
+        let (b_spec, _, _) =
+            crate::parse_bench_args(&ws("--fasta r.fa --low-mem")).expect("bench --low-mem");
+        assert!(b_spec.low_mem);
         for flag in [
             "--out-sam",
             "--out-bam",

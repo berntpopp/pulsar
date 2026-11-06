@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use pulsar_core::aligner::IndexedChrom;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
@@ -11,6 +12,36 @@ use crate::error::{IoError, open_maybe_gzip};
 pub struct FastaContig {
     pub name: String,
     pub seq: Vec<u8>,
+}
+
+/// Borrowed view of a reference chromosome's name and ASCII base sequence.
+pub trait ContigView: Sync {
+    /// Chromosome / contig name (`chr1`, etc.).
+    fn contig_name(&self) -> &str;
+    /// Uppercase ASCII nucleotide sequence (`A`, `C`, `G`, `T`, `N`).
+    fn contig_seq(&self) -> &[u8];
+}
+
+impl ContigView for FastaContig {
+    #[inline]
+    fn contig_name(&self) -> &str {
+        &self.name
+    }
+    #[inline]
+    fn contig_seq(&self) -> &[u8] {
+        &self.seq
+    }
+}
+
+impl ContigView for IndexedChrom {
+    #[inline]
+    fn contig_name(&self) -> &str {
+        &self.name
+    }
+    #[inline]
+    fn contig_seq(&self) -> &[u8] {
+        &self.ref_seq
+    }
 }
 
 /// Read all contigs from a plain or `.gz` FASTA file, normalizing bases to uppercase ASCII.

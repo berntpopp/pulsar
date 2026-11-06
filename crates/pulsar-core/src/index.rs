@@ -362,14 +362,14 @@ pub fn build_hash_index_from_seeds(
     try_build_hash_index(seeds, bucket_bits).expect("index limit exceeded")
 }
 
-const INDEX_SHARDS_LOG2: u32 = 12;
+pub(crate) const INDEX_SHARDS_LOG2: u32 = 12;
 const INDEX_SHARDS: usize = 1 << INDEX_SHARDS_LOG2;
 
 pub(crate) struct SeedShardSlab {
-    local_b: Vec<u16>,
-    records: Vec<PulsarHashRecord>,
-    offsets: Vec<u32>,
-    counts: Vec<u32>,
+    pub(crate) local_b: Vec<u16>,
+    pub(crate) records: Vec<PulsarHashRecord>,
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) counts: Vec<u32>,
 }
 
 impl SeedShardSlab {
@@ -634,33 +634,56 @@ const fn ascii_to_2bit(b: u8) -> (u64, u64) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner::{pack_virtual_coord, unpack_virtual_coord};
-
-    #[test]
-    fn local_bucket_u16_roundtrips_at_bucket_bits_27_and_28() {
-        for bucket_bits in [27u32, 28] {
-            let (local_bits, mask) = (bucket_bits - INDEX_SHARDS_LOG2, (1usize << bucket_bits) - 1);
-            let local_max = (1usize << local_bits) - 1;
-            for (i, s_id, low) in [(1u32, 17usize, 9), (2, 99, 77), (3, 4095, 65_535)] {
-                let b = (s_id << local_bits) | (low & local_max);
-                let slab = scatter_seed_chunk(&[((b as u64) << 34, 0, i, false)], mask, local_bits);
-                let pos = slab.offsets[s_id] as usize;
-                assert_eq!((s_id << local_bits) | usize::from(slab.local_b[pos]), b);
-                assert_eq!(slab.records[pos].flat_coord(), i);
-            }
+pub(crate) fn build_merged_exons_by_chrom(
+    num_chroms: usize,
+    txs: &[crate::aligner::IndexTranscript],
+    low_mem: bool,
+) -> Vec<Vec<(u32, u32)>> {
+    if !low_mem {
+        return Vec::new();
+    }
+    let mut by_chr: Vec<Vec<(u32, u32)>> = vec![Vec::new(); num_chroms];
+    for tx in txs {
+        if let Some(v) = by_chr.get_mut(usize::from(tx.chrom_id)) {
+            v.extend(tx.exons.iter().copied().filter(|&(s, e)| s < e));
         }
     }
-
-    #[test]
-    fn pack_and_unpack_virtual_coord_no_bit18_aliasing() {
-        for win_id in [0u32, 262_143, 262_144, 300_000, 524_287, 1_310_719] {
-            for offset in [0u16, 1, 160, 319, 511] {
-                let packed = pack_virtual_coord(win_id, offset).unwrap();
-                assert_eq!(unpack_virtual_coord(packed), (win_id, offset));
+    for v in &mut by_chr {
+        v.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(v.len());
+        for (s, e) in v.drain(..) {
+            if let Some(last) = out.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                out.push((s, e));
             }
         }
+        *v = out;
     }
+    by_chr
+}
+
+pub(crate) fn thin_non_exonic_seeds(
+    raw: &mut Vec<(u64, u8, u32, bool)>,
+    start_idx: usize,
+    flat_offset: u32,
+    exons: &[(u32, u32)],
+) {
+    let mut write = start_idx;
+    for read in start_idx..raw.len() {
+        let item = raw[read];
+        let keep = (item.0 >> 63) == 0 || {
+            let pos = item.2.saturating_sub(flat_offset);
+            let end = pos.saturating_add(u32::try_from(crate::seq::SYNCMER_K).unwrap_or(21));
+            let i = exons.partition_point(|&(s, _)| s < end);
+            i > 0 && exons[i - 1].1 > pos
+        };
+        if keep {
+            raw[write] = item;
+            write += 1;
+        }
+    }
+    raw.truncate(write);
 }

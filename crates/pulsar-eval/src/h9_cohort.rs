@@ -265,9 +265,9 @@ pub fn run_h9_large_cohort_validation(
     let n_tx = txs.len();
 
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::try_build(&contigs, &[], &txs)?;
+    let index = VariantSplicedIndex::try_build_owned_with_mode(contigs, &[], &txs, false)?;
     let idx_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
-    drop((contigs, txs));
+    drop(txs);
     let idx_mbps = (genome_bp as f64 / 1_000_000.0) / (idx_ms / 1_000.0).max(1e-9);
     let (max_long, max_pe) = (scale == SmokeScale::Quick)
         .then_some((128usize, 512usize))

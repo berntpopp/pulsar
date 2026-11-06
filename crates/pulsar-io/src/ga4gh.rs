@@ -8,7 +8,7 @@ use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, SpliceStrand};
 use serde::{Deserialize, Serialize};
 
-use crate::fasta::FastaContig;
+use crate::fasta::ContigView;
 pub use crate::fastq::{FastqPair, read_fastq_pairs};
 
 /// `SHA-512` round constants from FIPS 180-4.
@@ -183,16 +183,24 @@ pub fn extract_rg_id(read_group: &str) -> Option<String> {
 
 /// Format `GA4GH` `SAM` v1.6 header with optional `@RG` and single merged `@PG` line.
 #[must_use]
-pub fn format_sam_header_with_rg_and_cl(
-    contigs: &[FastaContig],
+pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
+    contigs: &[C],
     program_version: &str,
     read_group: Option<&str>,
     command_line: Option<&str>,
 ) -> String {
     let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
-    let curies: Vec<String> = contigs.par_iter().map(|c| ga4gh_sq_curie(&c.seq)).collect();
+    let curies: Vec<String> = contigs
+        .par_iter()
+        .map(|c| ga4gh_sq_curie(c.contig_seq()))
+        .collect();
     for (c, curie) in contigs.iter().zip(&curies) {
-        let _ = writeln!(out, "@SQ\tSN:{}\tLN:{}\tDS:{curie}", c.name, c.seq.len());
+        let _ = writeln!(
+            out,
+            "@SQ\tSN:{}\tLN:{}\tDS:{curie}",
+            c.contig_name(),
+            c.contig_seq().len()
+        );
     }
     if let Some(rg) = read_group.map(str::trim).filter(|s| !s.is_empty()) {
         let norm = rg.replace("\\t", "\t");
@@ -215,7 +223,7 @@ pub fn format_sam_header_with_rg_and_cl(
 
 /// Format `GA4GH` `SAM` v1.6 header with `AN` tags carrying `ga4gh:SQ.<digest>`.
 #[must_use]
-pub fn format_sam_header(contigs: &[FastaContig], program_version: &str) -> String {
+pub fn format_sam_header<C: ContigView>(contigs: &[C], program_version: &str) -> String {
     format_sam_header_with_rg_and_cl(contigs, program_version, None, None)
         .replace("\tDS:ga4gh:", "\tAN:ga4gh:")
 }
@@ -561,8 +569,8 @@ pub struct Fraser2SpliceRecord {
     pub nearest_variant: Option<PhasedVrsVariant>,
 }
 
-fn find_nearest_vrs_variant(
-    contig: &FastaContig,
+fn find_nearest_vrs_variant<C: ContigView>(
+    contig: &C,
     sq_curie: &str,
     out: &Fraser2CohortOutlier,
     snps: &[IndexSnp],
@@ -588,13 +596,14 @@ fn find_nearest_vrs_variant(
     let use_don = d_don.abs() <= d_acc.abs();
     let dist_i64 = if use_don { d_don } else { d_acc };
     let distance_bp = i32::try_from(dist_i64).unwrap_or(i32::MAX);
-    let ref_b = *contig.seq.get(best.pos_0b as usize).unwrap_or(&b'N');
+    let seq = contig.contig_seq();
+    let name = contig.contig_name();
+    let ref_b = *seq.get(best.pos_0b as usize).unwrap_or(&b'N');
     let alt_up = [best.alt_base.to_ascii_uppercase()];
-    let (norm_pos, r_vec, a_vec) =
-        normalize_vcf_allele(&contig.seq, best.pos_0b, &[ref_b], &alt_up);
+    let (norm_pos, r_vec, a_vec) = normalize_vcf_allele(seq, best.pos_0b, &[ref_b], &alt_up);
     let ref_allele = String::from_utf8_lossy(&r_vec).into_owned();
     let alt_allele = String::from_utf8_lossy(&a_vec).into_owned();
-    let bare_chr = contig.name.strip_prefix("chr").unwrap_or(&contig.name);
+    let bare_chr = name.strip_prefix("chr").unwrap_or(name);
     let pos_1b = norm_pos + 1;
     #[expect(clippy::cast_possible_truncation, reason = "normalized allele < 4Gbp")]
     let end_0b = norm_pos + (r_vec.len() as u32);
@@ -614,9 +623,9 @@ fn find_nearest_vrs_variant(
 
 /// Pair `FRASER 2.0` cohort splice outliers with `GA4GH VRS` v1.3 variants.
 #[must_use]
-pub fn build_fraser2_records(
+pub fn build_fraser2_records<C: ContigView>(
     sample_id: &str,
-    contigs: &[FastaContig],
+    contigs: &[C],
     outliers: &[Fraser2CohortOutlier],
     snps: &[IndexSnp],
 ) -> Vec<Fraser2SpliceRecord> {
@@ -633,9 +642,9 @@ pub fn build_fraser2_records(
             let cid = usize::from(key.chrom_id());
             let chrom = contigs
                 .get(cid)
-                .map_or_else(|| format!("chr{cid}"), |c| c.name.clone());
+                .map_or_else(|| format!("chr{cid}"), |c| c.contig_name().to_owned());
             let nearest_variant = contigs.get(cid).and_then(|c| {
-                let sq = curies[cid].get_or_insert_with(|| ga4gh_sq_curie(&c.seq));
+                let sq = curies[cid].get_or_insert_with(|| ga4gh_sq_curie(c.contig_seq()));
                 find_nearest_vrs_variant(c, sq, o, &sorted_snps)
             });
             let strand = match key.strand() {

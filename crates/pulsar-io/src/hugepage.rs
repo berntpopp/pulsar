@@ -336,10 +336,18 @@ pub type PidxTableViews<'a> = (
     &'a [RefAltCacheBlock],
 );
 
-/// Borrow `(PidxHeader, primary, overflow, blocks)` zero-copy from a memory-mapped `.pidx` file.
-pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
-    let (hdr, rest) = PidxHeader::ref_from_prefix(mmap.as_bytes())
-        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
+/// Owned `.pidx` tables read directly from disk without an intermediate `mmap` copy.
+pub type OwnedPidxTables = (
+    PidxHeader,
+    Vec<PulsarHashBucket>,
+    Vec<PulsarHashBucket>,
+    Vec<RefAltCacheBlock>,
+);
+
+fn parse_pidx_counts(
+    hdr: &PidxHeader,
+    file_len: usize,
+) -> io::Result<(usize, usize, usize, usize)> {
     if hdr.magic != PIDX_MAGIC {
         return Err(invalid_pidx("invalid .pidx magic header"));
     }
@@ -352,6 +360,28 @@ pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
     let n_ov = usize::try_from(hdr.num_overflow).unwrap_or(usize::MAX);
     let n_blk = usize::try_from(hdr.num_blocks).unwrap_or(usize::MAX);
     let meta_len = usize::try_from(hdr.meta_len).unwrap_or(usize::MAX);
+    let expected = size_of::<PidxHeader>()
+        .checked_add(
+            n_pri
+                .checked_mul(size_of::<PulsarHashBucket>())
+                .ok_or_else(|| invalid_pidx(".pidx primary table size overflow"))?,
+        )
+        .and_then(|v| v.checked_add(n_ov.checked_mul(size_of::<PulsarHashBucket>())?))
+        .and_then(|v| v.checked_add(n_blk.checked_mul(size_of::<RefAltCacheBlock>())?))
+        .and_then(|v| v.checked_add(meta_len))
+        .ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
+    if file_len != expected {
+        return Err(invalid_pidx("truncated or mismatched .pidx file length"));
+    }
+    Ok((n_pri, n_ov, n_blk, meta_len))
+}
+
+/// Borrow `(PidxHeader, primary, overflow, blocks)` zero-copy from a memory-mapped `.pidx` file.
+pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
+    let bytes = mmap.as_bytes();
+    let (hdr, rest) = PidxHeader::ref_from_prefix(bytes)
+        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
+    let (n_pri, n_ov, n_blk, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
     let (pri, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_pri)
         .map_err(|_| invalid_pidx("truncated .pidx primary buckets"))?;
     let (ov, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_ov)
@@ -367,6 +397,31 @@ pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
     })
     .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
     Ok((*hdr, pri, ov, blk))
+}
+
+/// Read `(PidxHeader, primary, overflow, blocks)` directly into owned vectors without a transient `mmap` duplicate.
+pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
+    let file = File::open(path)?;
+    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+    if file_len < size_of::<PidxHeader>() {
+        return Err(invalid_pidx("truncated .pidx file"));
+    }
+    let mut rdr = io::BufReader::with_capacity(4 * 1024 * 1024, file);
+    let mut hdr = PidxHeader::new_zeroed();
+    io::Read::read_exact(&mut rdr, hdr.as_mut_bytes())?;
+    let (n_pri, n_ov, n_blk, _) = parse_pidx_counts(&hdr, file_len)?;
+    let mut pri = vec![PulsarHashBucket::new_zeroed(); n_pri];
+    let mut ov = vec![PulsarHashBucket::new_zeroed(); n_ov];
+    let mut blk = vec![RefAltCacheBlock::new_zeroed(); n_blk];
+    io::Read::read_exact(&mut rdr, pri.as_mut_bytes())?;
+    io::Read::read_exact(&mut rdr, ov.as_mut_bytes())?;
+    io::Read::read_exact(&mut rdr, blk.as_mut_bytes())?;
+    validate_hash_index_view_chains(&PulsarHashIndexView {
+        primary: &pri,
+        overflow: &ov,
+    })
+    .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
+    Ok((hdr, pri, ov, blk))
 }
 
 fn invalid_pidx(msg: &'static str) -> io::Error {

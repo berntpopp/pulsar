@@ -409,20 +409,12 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
     );
     let spec = CustomGenomeBenchSpec {
         fasta: fa_p,
-        gtf: None,
-        vcf: None,
-        prebuilt_pidx: None,
         fastq_pairs: vec![(r1_p, r2_p)],
-        primary_only: false,
         align_cfg: AlignConfig::default(),
         rg_line: Some(rg.to_owned()),
         pg_line: Some(pg.to_owned()),
         out_sam: Some(out_sam.clone()),
-        out_bam: None,
-        out_cram: None,
-        out_fraser: None,
-        out_counts: None,
-        save_index: None,
+        ..CustomGenomeBenchSpec::default()
     };
     assert!(run_custom_genome_benchmark(&spec).is_ok());
     let sam_text = std::fs::read_to_string(&out_sam).unwrap_or_default();
@@ -645,4 +637,64 @@ fn regression_tests_for_292_296_299_and_300() {
         let _ = std::fs::set_permissions(&vcf, p.clone());
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn low_mem_mode_thins_non_exonic_seeds_and_preserves_spliced_alignment() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_pair_mates,
+    };
+    use pulsar_core::seq::PackedRead2Bit;
+    use pulsar_core::splicing::SpliceStrand;
+    use pulsar_io::hugepage::{read_pidx_tables, write_pidx_raw_tables};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5EED_2026);
+    let mut seq: Vec<u8> = (0..20_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    seq[1_200..1_202].copy_from_slice(b"GT");
+    seq[2_998..3_000].copy_from_slice(b"AG");
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(800, 1_200), (3_000, 3_400)],
+    }];
+    let ctg = vec![IndexContig {
+        name: "chr1".into(),
+        seq: seq.clone(),
+    }];
+    let idx_std = VariantSplicedIndex::try_build_owned_with_mode(ctg.clone(), &[], &txs, false)
+        .expect("std build");
+    let idx_low =
+        VariantSplicedIndex::try_build_owned_with_mode(ctg, &[], &txs, true).expect("low_mem");
+    assert!(idx_low.total_seeds < idx_std.total_seeds);
+    assert!(idx_low.total_seeds * 10 > idx_std.total_seeds * 4);
+    assert_eq!(idx_low.virtual_windows.len(), idx_std.virtual_windows.len());
+
+    let mut spliced_r1 = seq[1_150..1_200].to_vec();
+    spliced_r1.extend_from_slice(&seq[3_000..3_050]);
+    let r1 = PackedRead2Bit::from_ascii(&spliced_r1, &[b'I'; 100]);
+    let r2 = PackedRead2Bit::from_ascii(&seq[3_100..3_200], &[b'I'; 100]).revcomp();
+    let cfg = AlignConfig::default();
+    let (m_std, m_low) = (
+        align_pair_mates(&idx_std, &r1, &r2, &cfg),
+        align_pair_mates(&idx_low, &r1, &r2, &cfg),
+    );
+    assert_eq!(m_low.0.map(|m| m.spans), m_std.0.map(|m| m.spans));
+    assert!(m_low.0.is_some_and(|m| m.junc_cnt == 1));
+
+    let tmp_pidx = std::env::temp_dir().join(format!("pulsar_lowmem_{}.pidx", std::process::id()));
+    let blks: Vec<&[_]> = idx_low.chroms.iter().map(|c| c.blocks.as_slice()).collect();
+    let counts = (
+        idx_low.total_seeds as u64,
+        idx_low.virtual_windows.len() as u64,
+    );
+    let (pri_ref, ov_ref) = (&idx_low.hash_index.primary, &idx_low.hash_index.overflow);
+    write_pidx_raw_tables(&tmp_pidx, pri_ref, ov_ref, &blks, counts).expect("write pidx");
+    let (hdr, pri, ov, r_blks) = read_pidx_tables(&tmp_pidx).expect("read pidx");
+    assert_eq!(
+        (hdr.total_seeds, &pri, &ov, &r_blks),
+        (counts.0, pri_ref, ov_ref, &idx_low.chroms[0].blocks)
+    );
+    let _ = std::fs::remove_file(&tmp_pidx);
 }
