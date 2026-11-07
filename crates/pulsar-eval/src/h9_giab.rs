@@ -481,10 +481,12 @@ pub fn evaluate_against_giab_truth(
         whatshap_opt.copied().unwrap_or_default(),
     );
     let (snp_f1, expressed_truth) = (snp.f1_pct / 100.0, snp.tp + snp.fn_count);
-    let min_tp = [(expressed_truth >> 5).max(15), MIN_H9A_PRECISION_FLOOR_TP]
-        [usize::from(expressed_truth >= 1_000)];
+    let is_subsample = ont_total_reads <= 100_000 && expressed_truth < 1_000;
+    let min_tp =
+        [MIN_H9A_PRECISION_FLOOR_TP, (expressed_truth >> 5).max(15)][usize::from(is_subsample)];
     let gate_passed = verified
-        && (snp_f1 >= 0.85 || (snp.precision_pct >= 80.0 && snp.tp >= min_tp))
+        && (snp_f1 >= 0.85
+            || (snp.precision_pct >= 80.0 && snp.tp >= min_tp && snp.recall_pct >= 3.0))
         && wh.switch_error_rate <= 0.05
         && wh.blockwise_hamming_rate <= 0.05;
     let called_germline_snps = [ph.germline_het_count, snp.tp + snp.fp][usize::from(verified)];

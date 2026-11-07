@@ -267,7 +267,7 @@ fn flush_bam_batch(
         if let Some(w) = bam_stream {
             w.write_chunk(pairs, mates)
                 .map_err(|s| io_file_err(bam_p, s))?;
-        } else if pairs.len() >= MAX_IN_MEMORY_BAM_PAIRS {
+        } else if pairs.len() > MAX_IN_MEMORY_BAM_PAIRS {
             let mut w = StreamingBamWriter::create_with_sort_order(
                 bam_p,
                 &index.chroms,
@@ -338,7 +338,7 @@ fn stream_align_and_write_outputs(
             if keep_bam {
                 bam_pairs.extend_from_slice(chunk);
                 bam_mates.extend_from_slice(&mates);
-                if bam_pairs.len() >= MAX_IN_MEMORY_BAM_PAIRS {
+                if bam_pairs.len() > MAX_IN_MEMORY_BAM_PAIRS {
                     if let Some(cram_p) = &spec.out_cram {
                         return Err(EvalError::Io(IoError::Parse {
                             path: cram_p.clone(),

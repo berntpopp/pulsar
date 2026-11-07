@@ -430,14 +430,6 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     let output_paths = prepare_align_output_paths(opts)?;
     let started_unix = current_unix_secs();
     let t0 = Instant::now();
-    let eff_cfg = run_with_threads(opts.config.threads, || {
-        if opts.long_fqs.is_empty() {
-            execute_short_align(opts)
-        } else {
-            execute_long_align(opts)
-        }
-    })
-    .map_err(|e| map_file_err(&opts.fasta, e))??;
     let mut input_paths: Vec<&Path> = vec![opts.fasta.as_path()];
     input_paths.extend(opts.gtf.as_deref());
     input_paths.extend(opts.vcf.as_deref());
@@ -448,17 +440,25 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     for fq in &opts.long_fqs {
         input_paths.push(fq.as_path());
     }
-    if let Some(&out) = output_paths.first() {
-        write_provenance_sidecars_with_io(
-            out,
-            (&input_paths, &output_paths),
-            "align",
-            &eff_cfg,
-            (started_unix, t0.elapsed().as_secs_f64()),
-        )
-        .map_err(|e| map_file_err(out, e))?;
-    }
-    Ok(())
+    run_with_threads(opts.config.threads, || {
+        let eff_cfg = if opts.long_fqs.is_empty() {
+            execute_short_align(opts)?
+        } else {
+            execute_long_align(opts)?
+        };
+        if let Some(&out) = output_paths.first() {
+            write_provenance_sidecars_with_io(
+                out,
+                (&input_paths, &output_paths),
+                "align",
+                &eff_cfg,
+                (started_unix, t0.elapsed().as_secs_f64()),
+            )
+            .map_err(|e| map_file_err(out, e))?;
+        }
+        Ok(())
+    })
+    .map_err(|e| map_file_err(&opts.fasta, e))?
 }
 
 fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {

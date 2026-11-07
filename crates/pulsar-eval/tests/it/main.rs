@@ -479,7 +479,7 @@ fn regression_tests_for_h9_gate_and_shard_cache() {
     let cache_file = tmp_dir.join("TEST_S1.tsv");
     let _ = std::fs::write(
         &cache_file,
-        "TEST_S1\t100\t90\t50\t3\t0\t0\t10.0\t10000.0\n",
+        "TEST_S1\t100\t90\t50\t3\t0\t0\t10.0\t10000.0\tunknown\n",
     );
     assert!(load_cached_pe_sample(&tmp_dir, "TEST_S1", false).is_none());
     let _ = std::fs::remove_dir_all(&tmp_dir);
