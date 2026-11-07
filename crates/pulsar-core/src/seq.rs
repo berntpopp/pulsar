@@ -40,6 +40,24 @@ pub struct PackedRead2Bit {
 }
 
 impl PackedRead2Bit {
+    /// Sentinel empty mate used to mark an unpaired single-end fragment (`len == 0` and bit 191 of `n_mask` set).
+    #[must_use]
+    pub const fn unpaired_empty() -> Self {
+        Self {
+            seq_lo: [0; 3],
+            seq_hi: [0; 3],
+            hq_mask: [0; 3],
+            n_mask: [0, 0, 1u64 << 63],
+            len: 0,
+        }
+    }
+
+    /// Return `true` iff this read is the unpaired single-end sentinel ([`Self::unpaired_empty`]).
+    #[must_use]
+    pub const fn is_unpaired(&self) -> bool {
+        self.len == 0 && (self.n_mask[2] & (1u64 << 63)) != 0
+    }
+
     /// Fallibly pack ASCII bases (`<= 192` bp), returning [`IndexLimitError::ReadTooLong`] on overflow.
     ///
     /// # Errors

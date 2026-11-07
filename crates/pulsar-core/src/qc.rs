@@ -16,7 +16,8 @@ use crate::seq::PackedRead2Bit;
 
 /// Maximum sequencing cycle tracked in per-cycle `seqtk fqchk` tables (`256` bp).
 pub const MAX_QC_CYCLES: usize = 256;
-const MAX_INSERT_HIST_BP: usize = 2_048;
+const MAX_INSERT_HIST_BP: usize = 1_000;
+const QC_PAR_CHUNK: usize = 1_024;
 
 /// Per-cycle `seqtk fqchk` base composition and mean Phred quality metrics (`1`-based cycle).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,16 +141,18 @@ impl QcAccumulator {
     {
         let num_chroms = self.chrom_mapped.len();
         let n = len.min(mates.len());
-        let partials: Vec<Self> = (0..n)
-            .into_par_iter()
-            .fold(
-                || Self::new(num_chroms),
-                |mut acc, i| {
-                    let (r1, q1, r2, q2) = get_read(i);
-                    acc.observe_fragment((&r1, q1, &r2, q2), &mates[i]);
-                    acc
-                },
-            )
+        let partials: Vec<Self> = mates[..n]
+            .par_chunks(QC_PAR_CHUNK)
+            .enumerate()
+            .map(|(chunk_idx, m_slice)| {
+                let mut acc = Self::new(num_chroms);
+                let base = chunk_idx * QC_PAR_CHUNK;
+                for (off, m_pair) in m_slice.iter().enumerate() {
+                    let (r1, q1, r2, q2) = get_read(base + off);
+                    acc.observe_fragment((&r1, q1, &r2, q2), m_pair);
+                }
+                acc
+            })
             .collect();
         for p in partials {
             self.merge_from(&p);
@@ -164,7 +167,7 @@ impl QcAccumulator {
         self.total_fragments += 1;
         self.observe_read(r1, q1);
         self.observe_mate(r1, m1.as_ref());
-        if r2.len > 0 {
+        if !r2.is_unpaired() {
             self.observe_read(r2, q2);
             self.observe_mate(r2, m2.as_ref());
         }
@@ -177,23 +180,25 @@ impl QcAccumulator {
             && a.is_proper_pair(b)
         {
             self.concordant_pairs += 1;
-            let span = a
-                .end_pos()
-                .max(b.end_pos())
-                .saturating_sub(a.start_pos().min(b.start_pos())) as usize;
-            self.insert_hist[span.min(MAX_INSERT_HIST_BP)] += 1;
+            let cdna_span = cdna_insert_span(a, b);
+            if cdna_span <= MAX_INSERT_HIST_BP {
+                self.insert_hist[cdna_span] += 1;
+            }
         }
     }
 
     fn observe_read(&mut self, read: &PackedRead2Bit, qual: &[u8]) {
-        let rlen = usize::from(read.len);
-        if rlen == 0 {
+        if read.is_unpaired() {
             return;
         }
+        let rlen = usize::from(read.len);
         self.total_reads += 1;
         let rlen_u32 = u32::from(read.len);
         self.min_len = self.min_len.min(rlen_u32);
         self.max_len = self.max_len.max(rlen_u32);
+        if rlen == 0 {
+            return;
+        }
         let lim = rlen.min(MAX_QC_CYCLES);
         for pos in 0..lim {
             let (w, b) = (pos >> 6, pos & 63);
@@ -224,7 +229,7 @@ impl QcAccumulator {
     }
 
     fn observe_mate(&mut self, read: &PackedRead2Bit, mate: Option<&MateAlignment>) {
-        if read.len == 0 {
+        if read.is_unpaired() {
             return;
         }
         let Some(m) = mate else {
@@ -323,6 +328,24 @@ impl QcAccumulator {
             per_cycle,
         }
     }
+}
+
+fn cdna_insert_span(a: &MateAlignment, b: &MateAlignment) -> usize {
+    let outer = a
+        .end_pos()
+        .max(b.end_pos())
+        .saturating_sub(a.start_pos().min(b.start_pos()));
+    let mut juncs = [(0u32, 0u32); 6];
+    let mut n = 0usize;
+    for jn in a.junctions_slice().iter().chain(b.junctions_slice()) {
+        let pair = (jn.donor_pos, jn.acceptor_pos);
+        if pair.0 < pair.1 && !juncs[..n].contains(&pair) && n < juncs.len() {
+            juncs[n] = pair;
+            n += 1;
+        }
+    }
+    let intron_sum: u32 = juncs[..n].iter().map(|&(d, ac)| ac - d).sum();
+    outer.saturating_sub(intron_sum) as usize
 }
 
 #[expect(clippy::cast_precision_loss, reason = "cycle counters fit in f64")]

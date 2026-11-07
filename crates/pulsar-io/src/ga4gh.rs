@@ -247,7 +247,7 @@ pub fn append_paired_sam_records_with_rg(
     chrom_names: &[&str],
     rg_id: Option<&str>,
 ) {
-    if p.r2.len == 0 && m2.is_none() {
+    if p.r2.is_unpaired() && m2.is_none() {
         append_one_mate_sam(
             out,
             (&p.id, None, rg_id),
