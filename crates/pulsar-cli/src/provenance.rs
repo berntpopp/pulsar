@@ -245,6 +245,7 @@ pub(crate) fn collect_bench_inputs(
     for (r1, r2) in &spec.fastq_pairs {
         inputs.extend([r1.clone(), r2.clone()]);
     }
+    inputs.extend(spec.fastq_singles.iter().cloned());
     inputs.extend(long_fqs.iter().cloned());
     inputs
 }

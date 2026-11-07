@@ -1,5 +1,6 @@
 //! Custom whole-genome benchmark runner, callable RNA-seq BED interval builder,
 //! and `H9` cohort Markdown report formatter.
+// loc-allow: custom genome benchmark runner, Monorail coverage/QC writers, and H9 markdown formatter
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -10,7 +11,11 @@ use std::time::Instant;
 use pulsar_core::aligner::{
     AlignBatchSummary, AlignConfig, IndexSnp, MateAlignment, PairedStreamState, VariantSplicedIndex,
 };
-use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
+use pulsar_core::coverage::{
+    CoverageAccumulator, build_disjoint_exons, format_bedgraph, format_disjoint_exon_tsv,
+};
+use pulsar_core::qc::QcAccumulator;
+use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_min::{StreamingBamWriter, write_paired_bam_file_with_rg_and_cl};
 use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
@@ -27,8 +32,8 @@ use crate::cohort_screen::{INTRON_JACCARD_SCREEN_LABEL, intron_jaccard_denom};
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
 use crate::real_data::{EvalError, frags_per_sec};
 use crate::{
-    FastqPair, for_each_paired_fastq_chunk_with_ids, load_or_build_spliced_index_with_mode,
-    open_sam_writer,
+    FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
+    load_or_build_spliced_index_with_mode, open_sam_writer,
 };
 
 /// Maximum paired-end fragments buffered in RAM per coordinate-sorted BAM/CRAM batch (`#228`, `#296`).
@@ -207,6 +212,7 @@ pub struct CustomGenomeBenchSpec {
     pub vcf: Option<PathBuf>,
     pub prebuilt_pidx: Option<PathBuf>,
     pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
+    pub fastq_singles: Vec<PathBuf>,
     pub primary_only: bool,
     pub low_mem: bool,
     pub align_cfg: AlignConfig,
@@ -217,6 +223,9 @@ pub struct CustomGenomeBenchSpec {
     pub out_cram: Option<PathBuf>,
     pub out_fraser: Option<PathBuf>,
     pub out_counts: Option<PathBuf>,
+    pub out_bedgraph: Option<PathBuf>,
+    pub out_exon_counts: Option<PathBuf>,
+    pub out_qc: Option<PathBuf>,
     pub save_index: Option<PathBuf>,
 }
 
@@ -305,10 +314,49 @@ fn write_chunk_to_sam<W: Write>(
         .map_err(|s| io_file_err(sam_p, s))
 }
 
+type BamBatchState = (
+    Vec<FastqPair>,
+    Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
+    Option<StreamingBamWriter<std::io::BufWriter<std::fs::File>>>,
+);
+
+fn append_to_bam_batch(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    chunk: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    state: &mut BamBatchState,
+) -> Result<(), EvalError> {
+    if spec.out_bam.is_none() && spec.out_cram.is_none() {
+        return Ok(());
+    }
+    state.0.extend_from_slice(chunk);
+    state.1.extend_from_slice(mates);
+    if state.0.len() > MAX_IN_MEMORY_BAM_PAIRS {
+        if let Some(cram_p) = &spec.out_cram {
+            return Err(EvalError::Io(IoError::Parse {
+                path: cram_p.clone(),
+                detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam for streaming multi-batch datasets"
+                    .to_owned(),
+            }));
+        }
+        flush_bam_batch(spec, index, &state.0, &state.1, &mut state.2)?;
+        state.0.clear();
+        state.1.clear();
+    }
+    Ok(())
+}
+
+type StreamOut = (
+    AlignBatchSummary,
+    Option<CoverageAccumulator>,
+    Option<QcAccumulator>,
+);
+
 fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
-) -> Result<AlignBatchSummary, EvalError> {
+) -> Result<StreamOut, EvalError> {
     let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     let rg_id = rg.and_then(extract_rg_id);
     let mut sam_writer = spec
@@ -317,53 +365,95 @@ fn stream_align_and_write_outputs(
         .map(|p| open_sam_writer(p, &index.chroms, rg, pg).map(|w| (p, w)))
         .transpose()?;
     let chr_names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
-    let keep_bam = spec.out_bam.is_some() || spec.out_cram.is_some();
-    let (mut bam_pairs, mut bam_mates, mut bam_stream) = (Vec::new(), Vec::new(), None);
+    let need_cov =
+        spec.out_bedgraph.is_some() || spec.out_exon_counts.is_some() || spec.out_qc.is_some();
+    let mut cov_acc = need_cov.then(|| CoverageAccumulator::new(index.chroms.len()));
+    let mut qc_acc = spec
+        .out_qc
+        .is_some()
+        .then(|| QcAccumulator::new(index.chroms.len()));
+    let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
     let mut stream = PairedStreamState::new(&spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
+    let mut on_chunk = |chunk: &[FastqPair]| -> Result<(), EvalError> {
+        pairs_2bit.clear();
+        pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
+        stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
+        if let Some(c) = &mut cov_acc {
+            c.record_mates(&mates);
+        }
+        if let Some(q) = &mut qc_acc {
+            q.record_chunk(chunk.len(), &mates, |i| {
+                (chunk[i].r1, &chunk[i].q1, chunk[i].r2, &chunk[i].q2)
+            });
+        }
+        let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
+        write_chunk_to_sam(
+            sam_target,
+            &mut sam_buf,
+            chunk,
+            &mates,
+            (&chr_names, rg_id.as_deref()),
+        )?;
+        append_to_bam_batch(spec, index, chunk, &mates, &mut bam_state)
+    };
     for (r1_p, r2_p) in &spec.fastq_pairs {
-        for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, |chunk| {
-            pairs_2bit.clear();
-            pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
-            stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
-            let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
-            write_chunk_to_sam(
-                sam_target,
-                &mut sam_buf,
-                chunk,
-                &mates,
-                (&chr_names, rg_id.as_deref()),
-            )?;
-            if keep_bam {
-                bam_pairs.extend_from_slice(chunk);
-                bam_mates.extend_from_slice(&mates);
-                if bam_pairs.len() > MAX_IN_MEMORY_BAM_PAIRS {
-                    if let Some(cram_p) = &spec.out_cram {
-                        return Err(EvalError::Io(IoError::Parse {
-                            path: cram_p.clone(),
-                            detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam for streaming multi-batch datasets"
-                                .to_owned(),
-                        }));
-                    }
-                    flush_bam_batch(spec, index, &bam_pairs, &bam_mates, &mut bam_stream)?;
-                    bam_pairs.clear();
-                    bam_mates.clear();
-                }
-            }
-            Ok::<(), EvalError>(())
-        })?;
+        for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, &mut on_chunk)?;
+    }
+    for se_p in &spec.fastq_singles {
+        for_each_single_fastq_chunk_with_ids(se_p, 16_384, &mut on_chunk)?;
     }
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
-    if keep_bam && (!bam_pairs.is_empty() || bam_stream.is_none()) {
-        flush_bam_batch(spec, index, &bam_pairs, &bam_mates, &mut bam_stream)?;
+    if (spec.out_bam.is_some() || spec.out_cram.is_some())
+        && (!bam_state.0.is_empty() || bam_state.2.is_none())
+    {
+        flush_bam_batch(spec, index, &bam_state.0, &bam_state.1, &mut bam_state.2)?;
     }
-    if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam_stream) {
+    if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam_state.2) {
         w.finish().map_err(|s| io_file_err(bam_p, s))?;
     }
-    Ok(stream.finish(index, &spec.align_cfg))
+    Ok((stream.finish(index, &spec.align_cfg), cov_acc, qc_acc))
+}
+
+fn write_monorail_coverage_and_qc(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    q_txs: &[QuantTranscript],
+    cov_acc: Option<CoverageAccumulator>,
+    qc_acc: Option<QcAccumulator>,
+) -> Result<(), EvalError> {
+    let Some(c) = cov_acc else {
+        return Ok(());
+    };
+    let chr_names: Vec<&str> = index.chroms.iter().map(|ch| ch.name.as_str()).collect();
+    let disjoint = if spec.out_exon_counts.is_some() || spec.out_qc.is_some() {
+        build_disjoint_exons(index.chroms.len(), q_txs)
+    } else {
+        Vec::new()
+    };
+    let cov = c.finish(&disjoint, spec.out_bedgraph.is_some());
+    if let Some(bg_p) = &spec.out_bedgraph {
+        write_text_file(bg_p, &format_bedgraph(&cov.bedgraph, &chr_names))?;
+    }
+    if let Some(ex_p) = &spec.out_exon_counts {
+        write_text_file(
+            ex_p,
+            &format_disjoint_exon_tsv(&cov.exon_coverage, &chr_names),
+        )?;
+    }
+    if let (Some(qc_p), Some(q)) = (&spec.out_qc, qc_acc) {
+        let meta: Vec<(&str, usize)> = index
+            .chroms
+            .iter()
+            .map(|ch| (ch.name.as_str(), ch.ref_seq.len()))
+            .collect();
+        let rep = q.finish(&meta, &cov);
+        write_text_file(qc_p, &rep.to_pretty_json())?;
+    }
+    Ok(())
 }
 
 fn build_splicing_records_and_save_index(
@@ -463,7 +553,7 @@ pub fn run_custom_genome_benchmark(
         (spec.primary_only, spec.low_mem),
     )?;
     let t1 = Instant::now();
-    let summary = stream_align_and_write_outputs(spec, &loaded.index)?;
+    let (summary, cov_acc, qc_acc) = stream_align_and_write_outputs(spec, &loaded.index)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records =
         build_splicing_records_and_save_index(spec, &loaded.index, &loaded.snps, &summary)?;
@@ -474,6 +564,7 @@ pub fn run_custom_genome_benchmark(
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
     }
+    write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, cov_acc, qc_acc)?;
     Ok((
         build_bench_report(
             &loaded.index,

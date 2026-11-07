@@ -490,8 +490,14 @@ pub fn write_bam_records_chunk<W: Write>(
     sort_chunk: bool,
 ) -> io::Result<()> {
     let n_pairs = pairs.len().min(mates.len());
-    let mut records: Vec<(usize, bool)> =
-        (0..n_pairs).flat_map(|i| [(i, false), (i, true)]).collect();
+    let mut records: Vec<(usize, bool)> = (0..n_pairs)
+        .flat_map(|i| {
+            let is_pe = pairs[i].r2.len > 0 || mates[i].1.is_some();
+            [Some((i, false)), is_pe.then_some((i, true))]
+                .into_iter()
+                .flatten()
+        })
+        .collect();
     if sort_chunk {
         records.sort_unstable_by_key(|&(i, is_r2)| {
             let (a, b) = mates[i];
@@ -592,8 +598,9 @@ fn encode_and_compress_record_chunk(
         } else {
             ((&p.r1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
         };
+        let role = (p.r2.len > 0 || m2.is_some()).then_some(!is_r2);
         rec.clear();
-        append_bam_mate_record(&mut rec, (&p.id, !is_r2, rg_id), rq, pair);
+        append_bam_mate_record(&mut rec, (&p.id, role, rg_id), rq, pair);
         if !raw.is_empty() && raw.len() + rec.len() > 65_280 {
             out.extend_from_slice(&compress_bgzf_block(&raw)?);
             raw.clear();
@@ -608,7 +615,7 @@ fn encode_and_compress_record_chunk(
 
 fn append_bam_mate_record(
     buf: &mut Vec<u8>,
-    (qname, is_first, rg_id): (&str, bool, Option<&str>),
+    (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
     (read, raw_qual): (&PackedRead2Bit, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
 ) {
@@ -616,7 +623,7 @@ fn append_bam_mate_record(
     #[expect(clippy::cast_possible_truncation, reason = "q_bytes.len() <= 254")]
     let l_rn = (q_bytes.len() + 1) as u8;
     let l_seq = u32::from(read.len);
-    let (hdr_words, cigar) = compute_bam_core_fields(this_mate, other_mate, is_first, l_rn, l_seq);
+    let (hdr_words, cigar) = compute_bam_core_fields(this_mate, other_mate, mate_role, l_rn, l_seq);
     let is_rc = this_mate.is_some_and(|m| m.is_rc);
     let oriented = if is_rc { read.revcomp() } else { *read };
     let mut aux = Vec::with_capacity(24);
@@ -643,11 +650,11 @@ fn append_bam_mate_record(
 fn compute_bam_core_fields(
     this_mate: Option<&MateAlignment>,
     other_mate: Option<&MateAlignment>,
-    is_first: bool,
+    mate_role: Option<bool>,
     l_rn: u8,
     read_len: u32,
 ) -> ([u32; 8], Vec<u32>) {
-    let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
+    let mut flag: u16 = mate_role.map_or(0x0000, |f| if f { 0x0041 } else { 0x0081 });
     let (mut next_ref, mut next_pos) = if let Some(o) = other_mate {
         flag |= u16::from(o.is_rc) << 5;
         (
@@ -655,7 +662,9 @@ fn compute_bam_core_fields(
             i32::try_from(o.start_pos()).unwrap_or(0),
         )
     } else {
-        flag |= 0x0008;
+        if mate_role.is_some() {
+            flag |= 0x0008;
+        }
         (-1, -1)
     };
     let (ref_id, pos, mapq, bin, tlen, cigar) = if let Some(m) = this_mate {
@@ -664,10 +673,12 @@ fn compute_bam_core_fields(
             i32::from(m.chrom_id),
             i32::try_from(m.start_pos()).unwrap_or(0),
         );
-        if other_mate.is_none() {
+        if other_mate.is_none() && mate_role.is_some() {
             (next_ref, next_pos) = (r, p);
         }
-        let tl = crate::ga4gh::compute_pair_tlen(m, other_mate, is_first, &mut flag);
+        let tl = mate_role.map_or(0, |is_first| {
+            crate::ga4gh::compute_pair_tlen(m, other_mate, is_first, &mut flag)
+        });
         let b = bam_reg2bin(m.start_pos(), m.end_pos().max(m.start_pos() + 1));
         (
             r,

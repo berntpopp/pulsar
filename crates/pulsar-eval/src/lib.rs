@@ -13,7 +13,9 @@ use pulsar_core::quant::QuantTranscript;
 pub(crate) use pulsar_core::stats::ln_gamma;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::{ContigView, read_fasta};
-pub use pulsar_io::fastq::{FastqPair, for_each_paired_fastq_chunk_with_ids};
+pub use pulsar_io::fastq::{
+    FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
+};
 use pulsar_io::ga4gh::format_sam_header_with_rg_and_cl;
 use pulsar_io::hugepage::read_pidx_tables;
 

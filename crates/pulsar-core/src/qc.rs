@@ -1,0 +1,584 @@
+//! Inline `seqtk fqchk`, `samtools idxstats`, and `Monorail` (`recount3` `PMC8628444 #Sec29`) QC engine.
+//!
+//! Accumulates per-cycle base composition (`%A/%C/%G/%T/%N`), Phred quality distributions
+//! (`mean_q`, `%Q20`, `%Q30`), empirical paired-end insert-size statistics (`mean`, `sd`, `median`),
+//! mitochondrial read fraction (`%chrM`), exonic coverage fraction (`%exonic`), and per-contig
+//! `idxstats` in a single streaming pass over reads and alignments.
+
+use std::fmt::Write as _;
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::aligner_verify::MateAlignment;
+use crate::coverage::CoverageSummary;
+use crate::seq::PackedRead2Bit;
+
+/// Maximum sequencing cycle tracked in per-cycle `seqtk fqchk` tables (`256` bp).
+pub const MAX_QC_CYCLES: usize = 256;
+const MAX_INSERT_HIST_BP: usize = 2_048;
+
+/// Per-cycle `seqtk fqchk` base composition and mean Phred quality metrics (`1`-based cycle).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CycleQcMetrics {
+    pub cycle: usize,
+    pub total_bases: u64,
+    pub pct_a: f64,
+    pub pct_c: f64,
+    pub pct_g: f64,
+    pub pct_t: f64,
+    pub pct_n: f64,
+    pub mean_phred_qual: f64,
+    pub pct_q20: f64,
+    pub pct_q30: f64,
+}
+
+/// Per-contig `samtools idxstats` and `Megadepth` `AUC` summary (`PMC8628444 #Sec29`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContigIdxStat {
+    pub chrom: String,
+    pub length: u64,
+    pub mapped_reads: u64,
+    pub unique_mapped_reads: u64,
+    pub auc_all: u64,
+    pub auc_q10: u64,
+}
+
+/// Complete `Monorail` / `recount3` quality-control report (`seqtk fqchk` + `idxstats` + `Megadepth`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MonorailQcReport {
+    pub total_fragments: u64,
+    pub total_reads: u64,
+    pub total_bases: u64,
+    pub min_read_len: u32,
+    pub max_read_len: u32,
+    pub mean_read_len: f64,
+    pub gc_pct: f64,
+    pub n_pct: f64,
+    pub mean_phred_qual: f64,
+    pub q20_pct: f64,
+    pub q30_pct: f64,
+    pub mapped_fragments: u64,
+    pub mapped_pct: f64,
+    pub mapped_reads: u64,
+    pub unique_mapped_reads: u64,
+    pub multi_mapped_reads: u64,
+    pub unmapped_reads: u64,
+    pub spliced_fragments: u64,
+    pub concordant_pairs: u64,
+    pub mean_insert_size: f64,
+    pub std_insert_size: f64,
+    pub median_insert_size: u32,
+    pub chr_m_mapped_reads: u64,
+    pub chr_m_pct: f64,
+    pub auc_all: u64,
+    pub auc_q10: u64,
+    pub exonic_auc_all: u64,
+    pub exonic_auc_q10: u64,
+    pub exonic_coverage_pct: f64,
+    pub idxstats: Vec<ContigIdxStat>,
+    pub per_cycle: Vec<CycleQcMetrics>,
+}
+
+#[derive(Debug, Copy, Clone, Default)]
+struct CycleRaw {
+    acgtn: [u64; 5],
+    qual_sum: u64,
+    q20: u64,
+    q30: u64,
+}
+
+/// Streaming accumulator for `seqtk fqchk`, `idxstats`, and insert-size distributions.
+#[derive(Debug, Clone)]
+pub struct QcAccumulator {
+    cycles: Vec<CycleRaw>,
+    total_fragments: u64,
+    total_reads: u64,
+    min_len: u32,
+    max_len: u32,
+    mapped_fragments: u64,
+    spliced_fragments: u64,
+    mapped_reads: u64,
+    unique_reads: u64,
+    unmapped_reads: u64,
+    concordant_pairs: u64,
+    chrom_mapped: Vec<u64>,
+    chrom_unique: Vec<u64>,
+    insert_hist: Vec<u64>,
+}
+
+impl QcAccumulator {
+    /// Initialize a streaming QC accumulator for `num_chroms` reference contigs.
+    #[must_use]
+    pub fn new(num_chroms: usize) -> Self {
+        Self {
+            cycles: vec![CycleRaw::default(); MAX_QC_CYCLES],
+            total_fragments: 0,
+            total_reads: 0,
+            min_len: u32::MAX,
+            max_len: 0,
+            mapped_fragments: 0,
+            spliced_fragments: 0,
+            mapped_reads: 0,
+            unique_reads: 0,
+            unmapped_reads: 0,
+            concordant_pairs: 0,
+            chrom_mapped: vec![0; num_chroms],
+            chrom_unique: vec![0; num_chroms],
+            insert_hist: vec![0; MAX_INSERT_HIST_BP + 1],
+        }
+    }
+
+    /// Accumulate a chunk of `(r1, q1, r2, q2)` reads and `(m1, m2)` alignments in parallel.
+    pub fn record_chunk<'a, F>(
+        &mut self,
+        len: usize,
+        mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+        get_read: F,
+    ) where
+        F: Fn(usize) -> (PackedRead2Bit, &'a [u8], PackedRead2Bit, &'a [u8]) + Sync,
+    {
+        let num_chroms = self.chrom_mapped.len();
+        let n = len.min(mates.len());
+        let partials: Vec<Self> = (0..n)
+            .into_par_iter()
+            .fold(
+                || Self::new(num_chroms),
+                |mut acc, i| {
+                    let (r1, q1, r2, q2) = get_read(i);
+                    acc.observe_fragment((&r1, q1, &r2, q2), &mates[i]);
+                    acc
+                },
+            )
+            .collect();
+        for p in partials {
+            self.merge_from(&p);
+        }
+    }
+
+    fn observe_fragment(
+        &mut self,
+        (r1, q1, r2, q2): (&PackedRead2Bit, &[u8], &PackedRead2Bit, &[u8]),
+        (m1, m2): &(Option<MateAlignment>, Option<MateAlignment>),
+    ) {
+        self.total_fragments += 1;
+        self.observe_read(r1, q1);
+        self.observe_mate(r1, m1.as_ref());
+        if r2.len > 0 {
+            self.observe_read(r2, q2);
+            self.observe_mate(r2, m2.as_ref());
+        }
+        let any_map = m1.is_some() || m2.is_some();
+        let any_junc = m1.as_ref().is_some_and(|m| m.junc_cnt > 0)
+            || m2.as_ref().is_some_and(|m| m.junc_cnt > 0);
+        self.mapped_fragments += u64::from(any_map);
+        self.spliced_fragments += u64::from(any_junc);
+        if let (Some(a), Some(b)) = (m1.as_ref(), m2.as_ref())
+            && a.is_proper_pair(b)
+        {
+            self.concordant_pairs += 1;
+            let span = a
+                .end_pos()
+                .max(b.end_pos())
+                .saturating_sub(a.start_pos().min(b.start_pos())) as usize;
+            self.insert_hist[span.min(MAX_INSERT_HIST_BP)] += 1;
+        }
+    }
+
+    fn observe_read(&mut self, read: &PackedRead2Bit, qual: &[u8]) {
+        let rlen = usize::from(read.len);
+        if rlen == 0 {
+            return;
+        }
+        self.total_reads += 1;
+        let rlen_u32 = u32::from(read.len);
+        self.min_len = self.min_len.min(rlen_u32);
+        self.max_len = self.max_len.max(rlen_u32);
+        let lim = rlen.min(MAX_QC_CYCLES);
+        for pos in 0..lim {
+            let (w, b) = (pos >> 6, pos & 63);
+            let nt_idx = if ((read.n_mask[w] >> b) & 1) != 0 {
+                4usize
+            } else {
+                #[expect(clippy::cast_possible_truncation, reason = "2-bit base < 4")]
+                let two_bit =
+                    ((((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1)) as usize;
+                two_bit
+            };
+            let phred = qual.get(pos).map_or_else(
+                || {
+                    if ((read.hq_mask[w] >> b) & 1) != 0 {
+                        37
+                    } else {
+                        10
+                    }
+                },
+                |&q| q.saturating_sub(33),
+            );
+            let cyc = &mut self.cycles[pos];
+            cyc.acgtn[nt_idx] += 1;
+            cyc.qual_sum += u64::from(phred);
+            cyc.q20 += u64::from(phred >= 20);
+            cyc.q30 += u64::from(phred >= 30);
+        }
+    }
+
+    fn observe_mate(&mut self, read: &PackedRead2Bit, mate: Option<&MateAlignment>) {
+        if read.len == 0 {
+            return;
+        }
+        let Some(m) = mate else {
+            self.unmapped_reads += 1;
+            return;
+        };
+        self.mapped_reads += 1;
+        let is_uniq = u64::from(m.nh <= 1);
+        self.unique_reads += is_uniq;
+        let cid = usize::from(m.chrom_id);
+        if let Some(slot) = self.chrom_mapped.get_mut(cid) {
+            *slot += 1;
+            self.chrom_unique[cid] += is_uniq;
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        for (dst, src) in self.cycles.iter_mut().zip(&other.cycles) {
+            for k in 0..5 {
+                dst.acgtn[k] += src.acgtn[k];
+            }
+            dst.qual_sum += src.qual_sum;
+            dst.q20 += src.q20;
+            dst.q30 += src.q30;
+        }
+        self.total_fragments += other.total_fragments;
+        self.total_reads += other.total_reads;
+        self.min_len = self.min_len.min(other.min_len);
+        self.max_len = self.max_len.max(other.max_len);
+        self.mapped_fragments += other.mapped_fragments;
+        self.spliced_fragments += other.spliced_fragments;
+        self.mapped_reads += other.mapped_reads;
+        self.unique_reads += other.unique_reads;
+        self.unmapped_reads += other.unmapped_reads;
+        self.concordant_pairs += other.concordant_pairs;
+        for (d, &s) in self.chrom_mapped.iter_mut().zip(&other.chrom_mapped) {
+            *d += s;
+        }
+        for (d, &s) in self.chrom_unique.iter_mut().zip(&other.chrom_unique) {
+            *d += s;
+        }
+        for (d, &s) in self.insert_hist.iter_mut().zip(&other.insert_hist) {
+            *d += s;
+        }
+    }
+
+    /// Finalize the `MonorailQcReport` combining per-cycle FASTQ stats, `idxstats`, and `CoverageSummary`.
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "QC counters fit in f64")]
+    pub fn finish(self, contigs: &[(&str, usize)], cov: &CoverageSummary) -> MonorailQcReport {
+        let (per_cycle, tot_acgtn, tot_qsum, tot_q20, tot_q30) = build_cycle_metrics(&self.cycles);
+        let total_bases: u64 = tot_acgtn.iter().sum();
+        let b_denom = (total_bases.max(1)) as f64;
+        let (mean_ins, std_ins, med_ins) = compute_insert_stats(&self.insert_hist);
+        let (idxstats, chr_m_reads) =
+            build_idxstats(contigs, &self.chrom_mapped, &self.chrom_unique, cov);
+        let mapped_pct =
+            100.0 * (self.mapped_fragments as f64) / (self.total_fragments.max(1) as f64);
+        let chr_m_pct = 100.0 * (chr_m_reads as f64) / (self.mapped_reads.max(1) as f64);
+        let exonic_pct = 100.0 * (cov.exonic_auc_all as f64) / (cov.auc_all.max(1) as f64);
+        MonorailQcReport {
+            total_fragments: self.total_fragments,
+            total_reads: self.total_reads,
+            total_bases,
+            min_read_len: if self.min_len == u32::MAX {
+                0
+            } else {
+                self.min_len
+            },
+            max_read_len: self.max_len,
+            mean_read_len: (total_bases as f64) / (self.total_reads.max(1) as f64),
+            gc_pct: 100.0 * ((tot_acgtn[1] + tot_acgtn[2]) as f64) / b_denom,
+            n_pct: 100.0 * (tot_acgtn[4] as f64) / b_denom,
+            mean_phred_qual: (tot_qsum as f64) / b_denom,
+            q20_pct: 100.0 * (tot_q20 as f64) / b_denom,
+            q30_pct: 100.0 * (tot_q30 as f64) / b_denom,
+            mapped_fragments: self.mapped_fragments,
+            mapped_pct,
+            mapped_reads: self.mapped_reads,
+            unique_mapped_reads: self.unique_reads,
+            multi_mapped_reads: self.mapped_reads.saturating_sub(self.unique_reads),
+            unmapped_reads: self.unmapped_reads,
+            spliced_fragments: self.spliced_fragments,
+            concordant_pairs: self.concordant_pairs,
+            mean_insert_size: mean_ins,
+            std_insert_size: std_ins,
+            median_insert_size: med_ins,
+            chr_m_mapped_reads: chr_m_reads,
+            chr_m_pct,
+            auc_all: cov.auc_all,
+            auc_q10: cov.auc_q10,
+            exonic_auc_all: cov.exonic_auc_all,
+            exonic_auc_q10: cov.exonic_auc_q10,
+            exonic_coverage_pct: exonic_pct,
+            idxstats,
+            per_cycle,
+        }
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "cycle counters fit in f64")]
+fn build_cycle_metrics(cycles: &[CycleRaw]) -> (Vec<CycleQcMetrics>, [u64; 5], u64, u64, u64) {
+    let mut out = Vec::new();
+    let (mut tot_acgtn, mut tot_qsum, mut tot_q20, mut tot_q30) = ([0u64; 5], 0u64, 0u64, 0u64);
+    for (i, c) in cycles.iter().enumerate() {
+        let sum: u64 = c.acgtn.iter().sum();
+        if sum == 0 {
+            continue;
+        }
+        for (t, &v) in tot_acgtn.iter_mut().zip(&c.acgtn) {
+            *t += v;
+        }
+        tot_qsum += c.qual_sum;
+        tot_q20 += c.q20;
+        tot_q30 += c.q30;
+        let denom = sum as f64;
+        out.push(CycleQcMetrics {
+            cycle: i + 1,
+            total_bases: sum,
+            pct_a: 100.0 * (c.acgtn[0] as f64) / denom,
+            pct_c: 100.0 * (c.acgtn[1] as f64) / denom,
+            pct_g: 100.0 * (c.acgtn[2] as f64) / denom,
+            pct_t: 100.0 * (c.acgtn[3] as f64) / denom,
+            pct_n: 100.0 * (c.acgtn[4] as f64) / denom,
+            mean_phred_qual: (c.qual_sum as f64) / denom,
+            pct_q20: 100.0 * (c.q20 as f64) / denom,
+            pct_q30: 100.0 * (c.q30 as f64) / denom,
+        });
+    }
+    (out, tot_acgtn, tot_qsum, tot_q20, tot_q30)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "histogram counts fit in f64")]
+fn compute_insert_stats(hist: &[u64]) -> (f64, f64, u32) {
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return (0.0, 0.0, 0);
+    }
+    let denom = total as f64;
+    let sum: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(len, &cnt)| (len as f64) * (cnt as f64))
+        .sum();
+    let mean = sum / denom;
+    let var: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(len, &cnt)| {
+            let d = (len as f64) - mean;
+            d * d * (cnt as f64)
+        })
+        .sum::<f64>()
+        / denom;
+    let half = total.div_ceil(2);
+    let mut cum = 0u64;
+    let mut med = 0u32;
+    for (len, &cnt) in hist.iter().enumerate() {
+        cum += cnt;
+        if cum >= half {
+            med = u32::try_from(len).unwrap_or(0);
+            break;
+        }
+    }
+    (mean, var.sqrt(), med)
+}
+
+fn build_idxstats(
+    contigs: &[(&str, usize)],
+    chrom_mapped: &[u64],
+    chrom_unique: &[u64],
+    cov: &CoverageSummary,
+) -> (Vec<ContigIdxStat>, u64) {
+    let mut idxstats = Vec::with_capacity(contigs.len());
+    let mut chr_m_reads = 0u64;
+    for (i, &(name, len)) in contigs.iter().enumerate() {
+        let mapped = chrom_mapped.get(i).copied().unwrap_or(0);
+        let uniq = chrom_unique.get(i).copied().unwrap_or(0);
+        let auc_all = cov.chrom_auc_all.get(i).copied().unwrap_or(0);
+        let auc_q10 = cov.chrom_auc_q10.get(i).copied().unwrap_or(0);
+        if matches!(name, "chrM" | "MT" | "chrMT") {
+            chr_m_reads += mapped;
+        }
+        idxstats.push(ContigIdxStat {
+            chrom: name.to_owned(),
+            length: len as u64,
+            mapped_reads: mapped,
+            unique_mapped_reads: uniq,
+            auc_all,
+            auc_q10,
+        });
+    }
+    (idxstats, chr_m_reads)
+}
+
+impl MonorailQcReport {
+    /// Serialize the `MonorailQcReport` as pretty-printed deterministic JSON.
+    #[must_use]
+    pub fn to_pretty_json(&self) -> String {
+        let mut s = String::with_capacity(4_096);
+        let _ = writeln!(
+            s,
+            "{{\n  \"total_fragments\": {},\n  \"total_reads\": {},\n  \"total_bases\": {},\n  \
+             \"min_read_len\": {},\n  \"max_read_len\": {},\n  \"mean_read_len\": {:.4},\n  \
+             \"gc_pct\": {:.4},\n  \"n_pct\": {:.4},\n  \"mean_phred_qual\": {:.4},\n  \
+             \"q20_pct\": {:.4},\n  \"q30_pct\": {:.4},\n  \"mapped_fragments\": {},\n  \
+             \"mapped_pct\": {:.4},\n  \"mapped_reads\": {},\n  \"unique_mapped_reads\": {},\n  \
+             \"multi_mapped_reads\": {},\n  \"unmapped_reads\": {},\n  \"spliced_fragments\": {},\n  \
+             \"concordant_pairs\": {},\n  \"mean_insert_size\": {:.4},\n  \"std_insert_size\": {:.4},\n  \
+             \"median_insert_size\": {},\n  \"chr_m_mapped_reads\": {},\n  \"chr_m_pct\": {:.4},\n  \
+             \"auc_all\": {},\n  \"auc_q10\": {},\n  \"exonic_auc_all\": {},\n  \
+             \"exonic_auc_q10\": {},\n  \"exonic_coverage_pct\": {:.4},",
+            self.total_fragments,
+            self.total_reads,
+            self.total_bases,
+            self.min_read_len,
+            self.max_read_len,
+            self.mean_read_len,
+            self.gc_pct,
+            self.n_pct,
+            self.mean_phred_qual,
+            self.q20_pct,
+            self.q30_pct,
+            self.mapped_fragments,
+            self.mapped_pct,
+            self.mapped_reads,
+            self.unique_mapped_reads,
+            self.multi_mapped_reads,
+            self.unmapped_reads,
+            self.spliced_fragments,
+            self.concordant_pairs,
+            self.mean_insert_size,
+            self.std_insert_size,
+            self.median_insert_size,
+            self.chr_m_mapped_reads,
+            self.chr_m_pct,
+            self.auc_all,
+            self.auc_q10,
+            self.exonic_auc_all,
+            self.exonic_auc_q10,
+            self.exonic_coverage_pct,
+        );
+        self.write_idxstats_json(&mut s);
+        self.write_cycles_json(&mut s);
+        s.push_str("}\n");
+        s
+    }
+
+    fn write_idxstats_json(&self, s: &mut String) {
+        s.push_str("  \"idxstats\": [\n");
+        for (i, st) in self.idxstats.iter().enumerate() {
+            let sep = if i + 1 < self.idxstats.len() { "," } else { "" };
+            let _ = writeln!(
+                s,
+                "    {{\"chrom\": {:?}, \"length\": {}, \"mapped_reads\": {}, \"unique_mapped_reads\": {}, \"auc_all\": {}, \"auc_q10\": {}}}{sep}",
+                st.chrom,
+                st.length,
+                st.mapped_reads,
+                st.unique_mapped_reads,
+                st.auc_all,
+                st.auc_q10
+            );
+        }
+        s.push_str("  ],\n");
+    }
+
+    fn write_cycles_json(&self, s: &mut String) {
+        s.push_str("  \"per_cycle\": [\n");
+        for (i, c) in self.per_cycle.iter().enumerate() {
+            let sep = if i + 1 < self.per_cycle.len() {
+                ","
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                s,
+                "    {{\"cycle\": {}, \"total_bases\": {}, \"pct_a\": {:.4}, \"pct_c\": {:.4}, \"pct_g\": {:.4}, \"pct_t\": {:.4}, \"pct_n\": {:.4}, \"mean_phred_qual\": {:.4}, \"pct_q20\": {:.4}, \"pct_q30\": {:.4}}}{sep}",
+                c.cycle,
+                c.total_bases,
+                c.pct_a,
+                c.pct_c,
+                c.pct_g,
+                c.pct_t,
+                c.pct_n,
+                c.mean_phred_qual,
+                c.pct_q20,
+                c.pct_q30
+            );
+        }
+        s.push_str("  ]\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS};
+    use crate::coverage::CoverageSummary;
+    use crate::realign::RealignTier;
+    use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+
+    fn mock_mate(chrom_id: u8, start: u32, end: u32, is_rc: bool) -> MateAlignment {
+        let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
+        spans[0] = AlignedSpan::new(start, end, u16::try_from(end - start).unwrap_or(0));
+        MateAlignment {
+            chrom_id,
+            is_rc,
+            edit_distance: 0,
+            core_edits: 0,
+            soft_clipped: 0,
+            alt_matches: 0,
+            nh: 1,
+            r_start: 0,
+            r_end: u8::try_from(end - start).unwrap_or(50),
+            indel_r_pos: 0,
+            indel_delta: 0,
+            tier: RealignTier::Tier0HammingVcf,
+            span_cnt: 1,
+            junc_cnt: 0,
+            spans,
+            junctions: [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Forward); MAX_MATE_JUNCS],
+        }
+    }
+
+    #[test]
+    fn test_qc_accumulator_seqtk_and_idxstats() {
+        let r1 = PackedRead2Bit::from_ascii(b"ACGTN", b"IIIII");
+        let r2 = PackedRead2Bit::from_ascii(b"GGCCT", b"55555");
+        let m1 = mock_mate(0, 100, 105, false);
+        let m2 = mock_mate(0, 200, 205, true);
+        let mates = [(Some(m1), Some(m2))];
+        let mut qc = QcAccumulator::new(2);
+        qc.record_chunk(1, &mates, |_| (r1, b"IIIII", r2, b"55555"));
+        let cov = CoverageSummary {
+            auc_all: 10,
+            auc_q10: 10,
+            exonic_auc_all: 8,
+            exonic_auc_q10: 8,
+            chrom_auc_all: vec![10, 0],
+            chrom_auc_q10: vec![10, 0],
+            bedgraph: Vec::new(),
+            exon_coverage: Vec::new(),
+        };
+        let rep = qc.finish(&[("chr1", 1000), ("chrM", 16569)], &cov);
+        assert_eq!(rep.total_fragments, 1);
+        assert_eq!(rep.total_reads, 2);
+        assert_eq!(rep.total_bases, 10);
+        assert_eq!(rep.concordant_pairs, 1);
+        assert_eq!(rep.median_insert_size, 105);
+        assert!((rep.exonic_coverage_pct - 80.0).abs() < 1e-6);
+        assert_eq!(rep.per_cycle.len(), 5);
+        assert!(
+            rep.to_pretty_json()
+                .contains("\"exonic_coverage_pct\": 80.0000")
+        );
+    }
+}
