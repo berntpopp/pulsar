@@ -18,10 +18,10 @@ import time
 from pathlib import Path
 
 HOME = Path.home()
-REPO = HOME / "work" / "PULSAR"
+REPO = Path(os.environ.get("PULSAR_REPO", Path(__file__).resolve().parents[2]))
 RAW_DIR = REPO / "results" / "raw"
 RAW_DIR.mkdir(parents=True, exist_ok=True)
-BIN_DIR = HOME / "work" / "pulsar_bin"
+BIN_DIR = Path(os.environ.get("PULSAR_BIN_DIR", HOME / "work" / "pulsar_bin"))
 WORK = Path("/tmp") / f"pulsar_b345_{os.getpid()}"
 WORK.mkdir(parents=True, exist_ok=True)
 

@@ -268,7 +268,12 @@ fn flush_bam_batch(
             w.write_chunk(pairs, mates)
                 .map_err(|s| io_file_err(bam_p, s))?;
         } else if pairs.len() >= MAX_IN_MEMORY_BAM_PAIRS {
-            let mut w = StreamingBamWriter::create(bam_p, &index.chroms, Some((rg, pg)))?;
+            let mut w = StreamingBamWriter::create_with_sort_order(
+                bam_p,
+                &index.chroms,
+                Some((rg, pg)),
+                false,
+            )?;
             w.write_chunk(pairs, mates)
                 .map_err(|s| io_file_err(bam_p, s))?;
             *bam_stream = Some(w);
@@ -277,16 +282,27 @@ fn flush_bam_batch(
         }
     }
     if let Some(cram_p) = &spec.out_cram {
-        if bam_stream.is_some() {
-            return Err(EvalError::Io(IoError::Parse {
-                path: cram_p.clone(),
-                detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam"
-                    .to_owned(),
-            }));
-        }
         write_paired_cram_file_with_rg_and_cl(cram_p, &index.chroms, pairs, mates, Some((rg, pg)))?;
     }
     Ok(())
+}
+
+fn write_chunk_to_sam<W: Write>(
+    sam_writer: Option<(&Path, &mut W)>,
+    sam_buf: &mut String,
+    chunk: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    (chr_names, rg_id): (&[&str], Option<&str>),
+) -> Result<(), EvalError> {
+    let Some((sam_p, w)) = sam_writer else {
+        return Ok(());
+    };
+    sam_buf.clear();
+    for (p, (m1, m2)) in chunk.iter().zip(mates) {
+        append_paired_sam_records_with_rg(sam_buf, p, (m1.as_ref(), m2.as_ref()), chr_names, rg_id);
+    }
+    w.write_all(sam_buf.as_bytes())
+        .map_err(|s| io_file_err(sam_p, s))
 }
 
 fn stream_align_and_write_outputs(
@@ -311,25 +327,25 @@ fn stream_align_and_write_outputs(
             pairs_2bit.clear();
             pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
             stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
-            if let Some((sam_p, w)) = &mut sam_writer {
-                sam_buf.clear();
-                for (p, (m1, m2)) in chunk.iter().zip(&mates) {
-                    let pair = (m1.as_ref(), m2.as_ref());
-                    append_paired_sam_records_with_rg(
-                        &mut sam_buf,
-                        p,
-                        pair,
-                        &chr_names,
-                        rg_id.as_deref(),
-                    );
-                }
-                w.write_all(sam_buf.as_bytes())
-                    .map_err(|s| io_file_err(sam_p, s))?;
-            }
+            let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
+            write_chunk_to_sam(
+                sam_target,
+                &mut sam_buf,
+                chunk,
+                &mates,
+                (&chr_names, rg_id.as_deref()),
+            )?;
             if keep_bam {
                 bam_pairs.extend_from_slice(chunk);
                 bam_mates.extend_from_slice(&mates);
                 if bam_pairs.len() >= MAX_IN_MEMORY_BAM_PAIRS {
+                    if let Some(cram_p) = &spec.out_cram {
+                        return Err(EvalError::Io(IoError::Parse {
+                            path: cram_p.clone(),
+                            detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam for streaming multi-batch datasets"
+                                .to_owned(),
+                        }));
+                    }
                     flush_bam_batch(spec, index, &bam_pairs, &bam_mates, &mut bam_stream)?;
                     bam_pairs.clear();
                     bam_mates.clear();

@@ -105,9 +105,24 @@ pub fn partition_cached_pe_manifest(
     (cached, uncached)
 }
 
+fn cached_git_sha() -> &'static str {
+    static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SHA.get_or_init(|| {
+        Command::new("git")
+            .args(["rev-parse", "--short=12", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    })
+    .as_str()
+}
+
 fn parse_pe_header_line(line: &str) -> Option<PeWholeGenomeSample> {
     let mut p = line.split('\t');
-    Some(PeWholeGenomeSample {
+    let sample = PeWholeGenomeSample {
         sample_id: p.next()?.to_owned(),
         total_fragments: p.next()?.parse().ok()?,
         mapped_fragments: p.next()?.parse().ok()?,
@@ -117,7 +132,16 @@ fn parse_pe_header_line(line: &str) -> Option<PeWholeGenomeSample> {
         outrigger_mxe: p.next()?.parse().ok()?,
         align_ms: p.next()?.parse().ok()?,
         fragments_per_sec: p.next()?.parse().ok()?,
-    })
+    };
+    if let Some(file_sha) = p.next().filter(|s| !s.is_empty()) {
+        let allow_stale = std::env::var("PULSAR_H9_ALLOW_STALE_CACHE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let cur_sha = cached_git_sha();
+        if !allow_stale && cur_sha != "unknown" && file_sha != "unknown" && file_sha != cur_sha {
+            return None;
+        }
+    }
+    Some(sample)
 }
 
 fn parse_jaccard_row_line(line: &str) -> Option<Fraser2JaccardRow> {
@@ -160,9 +184,10 @@ pub fn load_cached_pe_sample(
 
 fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardRow]) -> String {
     let mut out = String::with_capacity(128 + rows.len() * 48);
+    let git_sha = cached_git_sha();
     let _ = writeln!(
         out,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}",
         sample.sample_id,
         sample.total_fragments,
         sample.mapped_fragments,
@@ -171,7 +196,8 @@ fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardR
         sample.outrigger_se,
         sample.outrigger_mxe,
         sample.align_ms,
-        sample.fragments_per_sec
+        sample.fragments_per_sec,
+        git_sha
     );
     for r in rows {
         let _ = writeln!(

@@ -1,4 +1,5 @@
 //! Long-read base-level `CIGAR` generation, splice-motif PWM, banded spliced DP, and `SAM` formatting.
+// loc-allow: spliced CIGAR alignment, de novo intron split refinement, and SAM formatting
 
 use std::fmt::Write as _;
 
@@ -81,8 +82,8 @@ pub(crate) fn refine_denovo_intron_split(
 ) -> (u32, u32, SpliceStrand) {
     let (diag_l, diag_r) = (i64::from(g1) - i64::from(r1), i64::from(g2) - i64::from(r2));
     let (r_mid, half_w) = (
-        i64::midpoint(i64::from(r1.min(r2)), i64::from(r2)),
-        i64::from(r2.saturating_sub(r1) >> 1) + 14,
+        i64::midpoint(i64::from(r1), i64::from(r2)),
+        i64::from(r1.abs_diff(r2) >> 1) + 14,
     );
     let d_cands = collect_motif_sites(&chr.ref_seq, diag_l + r_mid, half_w, true);
     let a_cands = collect_motif_sites(&chr.ref_seq, diag_r + r_mid, half_w, false);
@@ -694,5 +695,29 @@ mod tests {
         (aln.q_start, aln.q_end, aln.spans) = (10, 100, vec![sp]);
         rescue_terminal_splices(&chr, &[b'C'; 100], &mut aln);
         assert_eq!(aln.spans.len(), 1);
+    }
+
+    #[test]
+    fn refine_denovo_intron_split_handles_overlapping_anchors_symmetrically() {
+        let mut ref_seq = vec![b'A'; 2000];
+        ref_seq[500..502].copy_from_slice(b"GT");
+        ref_seq[1498..1500].copy_from_slice(b"AG");
+        let chr = IndexedChrom {
+            name: "chr1".into(),
+            flat_offset: 0,
+            ref_seq,
+            alt_seq: vec![],
+            blocks: vec![],
+            het_snps: vec![],
+            n_runs: vec![],
+            annotated_donors: vec![],
+            annotated_acceptors: vec![],
+        };
+        let read = vec![b'A'; 100];
+        // Pass overlapping read anchors: r1 = 60, r2 = 40 (r1 > r2), centered around r_mid = 50
+        let (d, a, st) = refine_denovo_intron_split(&chr, &read, (60, 510), (40, 1490));
+        assert_eq!(d, 500);
+        assert_eq!(a, 1500);
+        assert_eq!(st, SpliceStrand::Forward);
     }
 }

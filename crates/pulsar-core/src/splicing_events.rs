@@ -11,7 +11,21 @@ use crate::stats::{
     JunctionSvdStats, evaluate_junction_cohort_loo, exact_beta_binomial_two_sided_p,
 };
 
-/// `Outrigger` Skipped Exon (`SE`) cassette triad event and inclusion `Psi`.
+/// `Outrigger`-style Skipped Exon (`SE`) cassette triad event and inclusion `Psi`.
+///
+/// # Coordinate Conventions
+/// All coordinates (`upstream_donor`, `cassette_start`, `cassette_end`, `downstream_acceptor`)
+/// are stored in **1-based ascending genomic order** (`upstream_donor < cassette_start <= cassette_end < downstream_acceptor`),
+/// regardless of strand (`+`, `-`, or unknown).
+///
+/// On the minus strand (`SpliceStrand::Minus`), biological transcription proceeds in the
+/// reverse genomic direction: the biological 5' splice site (donor) is at the higher coordinate
+/// and the 3' splice site (acceptor) is at the lower coordinate. Downstream consumers comparing
+/// against transcript-oriented tools (e.g. `Outrigger`, `rMATS`, `SUPPA2`) must account for
+/// this genomic-order convention when mapping donor/acceptor roles on the minus strand.
+///
+/// `psi` is defined as the cassette inclusion ratio:
+/// `inc_mean / (inc_mean + skip_count)`, where `inc_mean = (inc1 + inc2) / 2.0`.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkippedExonEvent {
     pub chrom_id: u8,
@@ -27,6 +41,15 @@ pub struct SkippedExonEvent {
 }
 
 /// `Outrigger` Mutually Exclusive Exons (`MXE`) quartet event and Exon-A `Psi`.
+///
+/// # Coordinate Conventions
+/// Coordinates (`upstream_donor`, `exon_a_*`, `exon_b_*`, `downstream_acceptor`) are stored in
+/// **1-based ascending genomic order** (`upstream_donor < exon_a_start <= exon_a_end < exon_b_start <= exon_b_end < downstream_acceptor`).
+///
+/// On the minus strand (`SpliceStrand::Minus`), Exon A precedes Exon B in ascending genomic
+/// coordinates, which corresponds to the biologically downstream exon in transcript orientation.
+/// `psi` represents the relative inclusion ratio of path A (`exon_a`):
+/// `path_a_count / (path_a_count + path_b_count)`.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MutuallyExclusiveExonEvent {
     pub chrom_id: u8,

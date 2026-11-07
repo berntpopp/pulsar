@@ -1,4 +1,5 @@
 //! Implementation of `pulsar index` and streaming `pulsar align` subcommands (`#16`, `#17`, `#19`).
+// loc-allow: align CLI subcommand and argument parser
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -390,8 +391,43 @@ fn apply_one_align_flag(
     Ok(())
 }
 
+fn prepare_align_output_paths(opts: &AlignOpts) -> Result<Vec<&Path>, EvalError> {
+    let output_paths: Vec<&Path> = [
+        opts.out_alignment.as_deref(),
+        opts.out_sam.as_deref(),
+        opts.out_bam.as_deref(),
+        opts.out_cram.as_deref(),
+        opts.out_phased_vcf.as_deref(),
+        opts.out_fraser.as_deref(),
+        opts.out_counts.as_deref(),
+        opts.out_asj.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|p| !p.starts_with("/dev"))
+    .collect();
+    for &p in &output_paths {
+        if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| map_file_err(parent, e))?;
+        }
+    }
+    #[expect(clippy::print_stderr, reason = "user-facing warning on CLI")]
+    if let Some(cram_p) = &opts.out_cram
+        && cram_p.extension().and_then(|s| s.to_str()) == Some("cram")
+    {
+        eprintln!(
+            "[pulsar::warning] Writing PULSAR PCRM columnar container to '{}'. \
+             Note: PCRM is PULSAR's native reference-compressed format, not GA4GH CRAM 3.0. \
+             Use .pcrm extension or output .bam for standard tools.",
+            cram_p.display()
+        );
+    }
+    Ok(output_paths)
+}
+
 /// Execute `pulsar align` (`#16`, `#17`, `#19`).
 pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
+    let output_paths = prepare_align_output_paths(opts)?;
     let started_unix = current_unix_secs();
     let t0 = Instant::now();
     let eff_cfg = run_with_threads(opts.config.threads, || {
@@ -412,20 +448,6 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     for fq in &opts.long_fqs {
         input_paths.push(fq.as_path());
     }
-    let output_paths: Vec<&Path> = [
-        opts.out_alignment.as_deref(),
-        opts.out_sam.as_deref(),
-        opts.out_bam.as_deref(),
-        opts.out_cram.as_deref(),
-        opts.out_phased_vcf.as_deref(),
-        opts.out_fraser.as_deref(),
-        opts.out_counts.as_deref(),
-        opts.out_asj.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|p| !p.starts_with("/dev"))
-    .collect();
     if let Some(&out) = output_paths.first() {
         write_provenance_sidecars_with_io(
             out,

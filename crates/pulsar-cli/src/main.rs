@@ -438,7 +438,7 @@ fn exec_h1(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         stem: "H1_ccd_skew_binning",
         title: "H1 — Two-Stage CCD Write-Combining Radix Binning",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h1",
-        seed: "ChaCha8Rng(42 / 1337)",
+        seed: "0x5055_4C53_4152_0001",
         gate_passed: gate,
         wall_s,
     };
@@ -449,8 +449,10 @@ fn exec_h2(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let t0 = Instant::now();
     let r: H2GraphMlpReport = run_h2_mlp_graph_traversal(opts.scale);
     let wall_s = t0.elapsed().as_secs_f64();
-    let gate =
-        r.exact_hit_parity && r.speedup_coro_vs_sync >= 2.5 && r.speedup_vs_sa_bsearch >= 8.0;
+    let gate = r.exact_hit_parity
+        && r.speedup_coro_vs_sync >= 2.5
+        && r.speedup_vs_sa_bsearch >= 8.0
+        && (matches!(opts.scale, SmokeScale::Quick) || r.table_bytes > 64 * 1024 * 1024);
     #[expect(clippy::cast_precision_loss, reason = "MiB display conversion")]
     let table_mib = (r.table_bytes as f64) / (1024.0 * 1024.0);
     let body = format!(
@@ -479,7 +481,7 @@ fn exec_h2(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         stem: "H2_mlp_graph_traversal",
         title: "H2 — 64B Cache-Line Bucket + 24-Slot Coroutine Prefetch + HugePages",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h2",
-        seed: "ChaCha8Rng(2026)",
+        seed: "0x5055_4C53_4152_0002",
         gate_passed: gate,
         wall_s,
     };
@@ -515,7 +517,7 @@ fn exec_h3(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         stem: "H3_avx512_abridged_realign",
         title: "H3 — Horizontal Zen 5 AVX-512 Abridged Realignment Cascade",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h3",
-        seed: "ChaCha8Rng(777)",
+        seed: "0x5055_4C53_4152_0003",
         gate_passed: gate,
         wall_s,
     };
@@ -552,7 +554,7 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
         stem: "H4_inline_fraser_jaccard",
         title: "H4 — Streaming Zero-BAM Anchor-Eroded 1D Delta & FRASER 2.0 Jaccard Engine",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h4",
-        seed: "ChaCha8Rng(999)",
+        seed: "0x5055_4C53_4152_0003",
         gate_passed: gate,
         wall_s,
     };

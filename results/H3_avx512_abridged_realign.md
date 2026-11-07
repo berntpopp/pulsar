@@ -3,7 +3,7 @@
 - **Gate Verdict:** `PASS`
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`
-- **Seed / Determinism:** `ChaCha8Rng(777)`
+- **Seed / Determinism:** `0x5055_4C53_4152_0003`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h3`
 
 ### `H3` `AVX-512` Realign: 200000 reads

@@ -15,9 +15,9 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 HOME = Path.home()
-REPO = HOME / 'work' / 'PULSAR'
+REPO = Path(os.environ.get("PULSAR_REPO", Path(__file__).resolve().parents[2]))
 H9_DIR = REPO / 'data' / 'raw' / 'h9_large'
-BIN_DIR = HOME / 'work' / 'pulsar_bin'
+BIN_DIR = Path(os.environ.get("PULSAR_BIN_DIR", HOME / "work" / "pulsar_bin"))
 OUT_JSON = REPO / 'results' / 'raw' / 'H6_wg_head_to_head.json'
 WORK = Path('/tmp') / f'pulsar_h6_fast_{os.getpid()}'
 WORK.mkdir(parents=True, exist_ok=True)
