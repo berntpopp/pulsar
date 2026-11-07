@@ -1,5 +1,6 @@
 //! `pulsar`: Command-line driver for PULSAR hardware smoke tests (`H1`..`H4`),
 //! real human RNA-seq + `VCF` + `FRASER` 2.0 validation (`H5`), and `GA4GH` utilities.
+// loc-allow: CLI entry point and subcommand dispatcher
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -148,9 +149,9 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--primary-only] [--low-mem] -o <out.pidx>\n  \
-     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--low-mem] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
+     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--low-mem] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-qc <out.json>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-qc <out.json>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>\n\n\
      Note: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
      (round-tripped via pulsar_io::cram::read_cram_to_observations)."
@@ -186,6 +187,31 @@ where
         .map_err(|e| CliError::InvalidArgs(format!("invalid {flag}: {e}")))
 }
 
+fn apply_bench_spec_flag(
+    spec: &mut CustomGenomeBenchSpec,
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<bool, CliError> {
+    match flag {
+        "--gtf" => spec.gtf = Some(next_arg_path(args, idx, flag)?),
+        "--vcf" => spec.vcf = Some(next_arg_path(args, idx, flag)?),
+        "--out-sam" => spec.out_sam = Some(next_arg_path(args, idx, flag)?),
+        "--out-bam" => spec.out_bam = Some(next_arg_path(args, idx, flag)?),
+        "--out-cram" | "--out-pcrm" => spec.out_cram = Some(next_arg_path(args, idx, flag)?),
+        "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, idx, flag)?),
+        "--out-counts" => spec.out_counts = Some(next_arg_path(args, idx, flag)?),
+        "--out-bedgraph" => spec.out_bedgraph = Some(next_arg_path(args, idx, flag)?),
+        "--out-exon-counts" => spec.out_exon_counts = Some(next_arg_path(args, idx, flag)?),
+        "--out-qc" => spec.out_qc = Some(next_arg_path(args, idx, flag)?),
+        "--index" => spec.prebuilt_pidx = Some(next_arg_path(args, idx, flag)?),
+        "--save-index" => spec.save_index = Some(next_arg_path(args, idx, flag)?),
+        "--single" | "-U" => spec.fastq_singles.push(next_arg_path(args, idx, flag)?),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 pub(crate) fn parse_bench_args(
     args: &[String],
 ) -> Result<(CustomGenomeBenchSpec, LongBenchExtras, Option<PathBuf>), CliError> {
@@ -194,46 +220,35 @@ pub(crate) fn parse_bench_args(
     extras.config.threads = 0;
     let (mut has_fasta, mut json_out, mut idx) = (false, None, 0usize);
     while idx < args.len() {
-        let flag = args[idx].as_str();
-        match flag {
+        let flag = args[idx].clone();
+        match flag.as_str() {
             "--fasta" => {
-                spec.fasta = next_arg_path(args, &mut idx, flag)?;
+                spec.fasta = next_arg_path(args, &mut idx, &flag)?;
                 has_fasta = true;
             }
-            "--gtf" => spec.gtf = Some(next_arg_path(args, &mut idx, flag)?),
-            "--vcf" => spec.vcf = Some(next_arg_path(args, &mut idx, flag)?),
-            "--out-sam" => spec.out_sam = Some(next_arg_path(args, &mut idx, flag)?),
-            "--out-bam" => spec.out_bam = Some(next_arg_path(args, &mut idx, flag)?),
-            "--out-cram" | "--out-pcrm" => {
-                spec.out_cram = Some(next_arg_path(args, &mut idx, flag)?);
-            }
-            "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, &mut idx, flag)?),
-            "--out-counts" => spec.out_counts = Some(next_arg_path(args, &mut idx, flag)?),
             "--out-phased-vcf" => {
-                extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, flag)?);
+                extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, &flag)?);
             }
-            "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, flag)?),
-            "--index" => spec.prebuilt_pidx = Some(next_arg_path(args, &mut idx, flag)?),
-            "--save-index" => spec.save_index = Some(next_arg_path(args, &mut idx, flag)?),
+            "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, &flag)?),
             "--json" | "--out-json" | "--output" => {
-                json_out = Some(next_arg_path(args, &mut idx, flag)?);
+                json_out = Some(next_arg_path(args, &mut idx, &flag)?);
             }
-            "--long" => extras
-                .long_fqs
-                .push(next_arg_path(args, &mut idx, "--long")?),
+            "--long" => extras.long_fqs.push(next_arg_path(args, &mut idx, &flag)?),
             "--pair" => {
                 let r1 = next_arg_path(args, &mut idx, "--pair <r1>")?;
                 let r2 = next_arg_path(args, &mut idx, "--pair <r2>")?;
                 spec.fastq_pairs.push((r1, r2));
             }
-            "--threads" | "-t" => extras.config.threads = next_parsed(args, &mut idx, flag)?,
+            "--threads" | "-t" => extras.config.threads = next_parsed(args, &mut idx, &flag)?,
             "--allow-dirty" => extras.allow_dirty = true,
             "--primary-only" => spec.primary_only = true,
             "--low-mem" => spec.low_mem = true,
             other => {
-                return Err(CliError::InvalidArgs(format!(
-                    "unrecognized bench argument '{other}'"
-                )));
+                if !apply_bench_spec_flag(&mut spec, args, &mut idx, other)? {
+                    return Err(CliError::InvalidArgs(format!(
+                        "unrecognized bench argument '{other}'"
+                    )));
+                }
             }
         }
         idx += 1;
@@ -259,6 +274,9 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         &spec.out_cram,
         &spec.out_fraser,
         &spec.out_counts,
+        &spec.out_bedgraph,
+        &spec.out_exon_counts,
+        &spec.out_qc,
         &spec.save_index,
         &extras.out_phased_vcf,
         &extras.out_asj,

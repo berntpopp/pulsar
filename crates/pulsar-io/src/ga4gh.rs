@@ -1,4 +1,5 @@
 //! `GA4GH` `refget` v2.0 (`sha512t24u`), `SAM` v1.6, and `VRS` v1.3 / `VCF` v4.3 standards module.
+// loc-allow: GA4GH refget/SAM/VRS/VCF/FRASER formatters and unit tests
 
 use std::fmt::Write;
 
@@ -238,7 +239,7 @@ pub fn append_paired_sam_records(
     append_paired_sam_records_with_rg(out, pair, mates, chrom_names, None);
 }
 
-/// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines with an optional `RG:Z:<id>` tag.
+/// Append `GA4GH` `SAM` v1.6 lines (`R1`+`R2` for paired-end, single record for single-end) with optional `RG:Z:<id>`.
 pub fn append_paired_sam_records_with_rg(
     out: &mut String,
     p: &FastqPair,
@@ -246,16 +247,26 @@ pub fn append_paired_sam_records_with_rg(
     chrom_names: &[&str],
     rg_id: Option<&str>,
 ) {
+    if p.r2.len == 0 && m2.is_none() {
+        append_one_mate_sam(
+            out,
+            (&p.id, None, rg_id),
+            (&p.r1, &p.q1),
+            (m1, None),
+            chrom_names,
+        );
+        return;
+    }
     append_one_mate_sam(
         out,
-        (&p.id, true, rg_id),
+        (&p.id, Some(true), rg_id),
         (&p.r1, &p.q1),
         (m1, m2),
         chrom_names,
     );
     append_one_mate_sam(
         out,
-        (&p.id, false, rg_id),
+        (&p.id, Some(false), rg_id),
         (&p.r2, &p.q2),
         (m2, m1),
         chrom_names,
@@ -298,13 +309,13 @@ fn push_sam_seq_and_qual(out: &mut String, read: &PackedRead2Bit, qual: &[u8], i
 
 fn append_one_mate_sam(
     out: &mut String,
-    (qname, is_first, rg_id): (&str, bool, Option<&str>),
+    (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
     (read, qual): (&PackedRead2Bit, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
     let read_len = usize::from(read.len);
-    let mut flag: u16 = if is_first { 0x0041 } else { 0x0081 };
+    let mut flag: u16 = mate_role.map_or(0x0000, |f| if f { 0x0041 } else { 0x0081 });
     let Some(m) = this_mate else {
         let (rname, pos, rnext, pnext) = if let Some(o) = other_mate {
             flag |= if o.is_rc { 0x0024 } else { 0x0004 };
@@ -312,7 +323,7 @@ fn append_one_mate_sam(
             let p = o.start_pos() + 1;
             (rn, p, "=", p)
         } else {
-            flag |= 0x000C;
+            flag |= if mate_role.is_some() { 0x000C } else { 0x0004 };
             ("*", 0, "*", 0)
         };
         let _ = write!(
@@ -330,7 +341,7 @@ fn append_one_mate_sam(
         flag |= 0x0010;
     }
     let (rnext, pnext, tlen) =
-        resolve_mate_sam_fields(m, other_mate, is_first, &mut flag, chrom_names);
+        resolve_mate_sam_fields(m, other_mate, mate_role, &mut flag, chrom_names);
     let rname = chrom_names.get(usize::from(m.chrom_id)).map_or("*", |&s| s);
     let pos = m.start_pos() + 1;
     let (mapq, nh) = (m.mapq(), m.nh.max(1));
@@ -346,10 +357,13 @@ fn append_one_mate_sam(
 fn resolve_mate_sam_fields<'a>(
     m: &MateAlignment,
     other: Option<&MateAlignment>,
-    is_first: bool,
+    mate_role: Option<bool>,
     flag: &mut u16,
     chrom_names: &[&'a str],
 ) -> (&'a str, u32, i64) {
+    let Some(is_first) = mate_role else {
+        return ("*", 0, 0);
+    };
     let Some(o) = other else {
         *flag |= 0x0008;
         return ("=", m.start_pos() + 1, 0);

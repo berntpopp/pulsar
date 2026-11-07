@@ -97,6 +97,43 @@ pub fn read_fastq_pairs(
     Ok(out)
 }
 
+/// Stream single-end short-read FASTQ records from `path` in chunks of at most `chunk_size` records
+/// wrapped as [`FastqPair`] with an empty `r2` (`r2.len == 0`).
+///
+/// # Errors
+/// Returns `E` if reading or parsing the FASTQ fails, or if `on_chunk` fails.
+pub fn for_each_single_fastq_chunk_with_ids<E, F>(
+    path: &Path,
+    chunk_size: usize,
+    mut on_chunk: F,
+) -> Result<(), E>
+where
+    E: From<IoError>,
+    F: FnMut(&[FastqPair]) -> Result<(), E>,
+{
+    let mut rdr = open_maybe_gzip(path)?;
+    let step = chunk_size.max(1);
+    let mut s = FastqLineScratch::default();
+    let mut chunk = Vec::with_capacity(step.min(FASTQ_PAIR_CHUNK));
+    loop {
+        let batch = read_r1_batch(&mut *rdr, path, &mut s, step)?;
+        if batch.is_empty() {
+            break;
+        }
+        let empty_r2 = PackedRead2Bit::from_ascii(b"", b"");
+        chunk.clear();
+        chunk.extend(batch.into_iter().map(|(id, r1, q1)| FastqPair {
+            id,
+            r1,
+            r2: empty_r2,
+            q1,
+            q2: Vec::new(),
+        }));
+        on_chunk(&chunk)?;
+    }
+    Ok(())
+}
+
 fn stream_paired_fastq<E, F>(
     r1_path: &Path,
     r2_path: &Path,

@@ -320,6 +320,10 @@ fn align_fragment_pair(
     scratch: &mut AlignScratch,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
+    if r2.len == 0 {
+        tag_ref_h2(index, r1, &mut m1);
+        return (m1, None);
+    }
     let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
 
     match (m1, m2) {
