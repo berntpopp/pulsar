@@ -492,7 +492,7 @@ pub fn write_bam_records_chunk<W: Write>(
     let n_pairs = pairs.len().min(mates.len());
     let mut records: Vec<(usize, bool)> = (0..n_pairs)
         .flat_map(|i| {
-            let is_pe = pairs[i].r2.len > 0 || mates[i].1.is_some();
+            let is_pe = !pairs[i].r2.is_unpaired() || mates[i].1.is_some();
             [Some((i, false)), is_pe.then_some((i, true))]
                 .into_iter()
                 .flatten()
@@ -598,7 +598,7 @@ fn encode_and_compress_record_chunk(
         } else {
             ((&p.r1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
         };
-        let role = (p.r2.len > 0 || m2.is_some()).then_some(!is_r2);
+        let role = (!p.r2.is_unpaired() || m2.is_some()).then_some(!is_r2);
         rec.clear();
         append_bam_mate_record(&mut rec, (&p.id, role, rg_id), rq, pair);
         if !raw.is_empty() && raw.len() + rec.len() > 65_280 {

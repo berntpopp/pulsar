@@ -98,7 +98,7 @@ pub fn read_fastq_pairs(
 }
 
 /// Stream single-end short-read FASTQ records from `path` in chunks of at most `chunk_size` records
-/// wrapped as [`FastqPair`] with an empty `r2` (`r2.len == 0`).
+/// wrapped as [`FastqPair`] with [`PackedRead2Bit::unpaired_empty`] `r2`.
 ///
 /// # Errors
 /// Returns `E` if reading or parsing the FASTQ fails, or if `on_chunk` fails.
@@ -111,27 +111,64 @@ where
     E: From<IoError>,
     F: FnMut(&[FastqPair]) -> Result<(), E>,
 {
-    let mut rdr = open_maybe_gzip(path)?;
-    let step = chunk_size.max(1);
-    let mut s = FastqLineScratch::default();
-    let mut chunk = Vec::with_capacity(step.min(FASTQ_PAIR_CHUNK));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
+    let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
+    std::thread::scope(|s| {
+        s.spawn(move || produce_r1_batches(path, batch_cap, None, &tx));
+        let empty_r2 = PackedRead2Bit::unpaired_empty();
+        let mut chunk = Vec::with_capacity(batch_cap);
+        while let Ok(res) = rx.recv() {
+            let batch = res?;
+            if batch.is_empty() {
+                break;
+            }
+            chunk.clear();
+            chunk.extend(batch.into_iter().map(|(id, r1, q1)| FastqPair {
+                id,
+                r1,
+                r2: empty_r2,
+                q1,
+                q2: Vec::new(),
+            }));
+            on_chunk(&chunk)?;
+        }
+        Ok(())
+    })
+}
+
+fn produce_r1_batches(
+    r1_path: &Path,
+    batch_cap: usize,
+    max_pairs: Option<usize>,
+    tx: &std::sync::mpsc::SyncSender<Result<R1Batch, IoError>>,
+) {
+    let mut rdr1 = match open_maybe_gzip(r1_path) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Err(e));
+            return;
+        }
+    };
+    let (mut s1, mut seen) = (FastqLineScratch::default(), 0usize);
     loop {
-        let batch = read_r1_batch(&mut *rdr, path, &mut s, step)?;
-        if batch.is_empty() {
+        let rem = max_pairs.map_or(batch_cap, |lim| (lim - seen).min(batch_cap));
+        if rem == 0 {
             break;
         }
-        let empty_r2 = PackedRead2Bit::from_ascii(b"", b"");
-        chunk.clear();
-        chunk.extend(batch.into_iter().map(|(id, r1, q1)| FastqPair {
-            id,
-            r1,
-            r2: empty_r2,
-            q1,
-            q2: Vec::new(),
-        }));
-        on_chunk(&chunk)?;
+        match read_r1_batch(&mut *rdr1, r1_path, &mut s1, rem) {
+            Ok(batch) => {
+                let empty = batch.is_empty();
+                seen += batch.len();
+                if tx.send(Ok(batch)).is_err() || empty {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                break;
+            }
+        }
     }
-    Ok(())
 }
 
 fn stream_paired_fastq<E, F>(
@@ -148,35 +185,7 @@ where
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
     let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
     std::thread::scope(|s| {
-        s.spawn(move || {
-            let mut rdr1 = match open_maybe_gzip(r1_path) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-            };
-            let (mut s1, mut seen) = (FastqLineScratch::default(), 0usize);
-            loop {
-                let rem = max_pairs.map_or(batch_cap, |lim| (lim - seen).min(batch_cap));
-                if rem == 0 {
-                    break;
-                }
-                match read_r1_batch(&mut *rdr1, r1_path, &mut s1, rem) {
-                    Ok(batch) => {
-                        let empty = batch.is_empty();
-                        seen += batch.len();
-                        if tx.send(Ok(batch)).is_err() || empty {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
-                    }
-                }
-            }
-        });
+        s.spawn(move || produce_r1_batches(r1_path, batch_cap, max_pairs, &tx));
         pair_r2_with_r1_rx(
             (r1_path, r2_path),
             chunk_size.max(1),

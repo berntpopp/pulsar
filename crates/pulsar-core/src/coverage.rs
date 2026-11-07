@@ -149,8 +149,8 @@ impl CoverageAccumulator {
                 let q10 = if mate.mapq() >= 10 { Q10_BIT } else { 0 };
                 for sp in mate.spans_slice() {
                     if sp.start < sp.end {
-                        let packed =
-                            (u64::from(sp.start) << 32) | (u64::from(sp.end) & END_MASK) | q10;
+                        let len = u64::from(sp.end - sp.start) & END_MASK;
+                        let packed = (u64::from(sp.start) << 32) | len | q10;
                         bucket.push(packed);
                     }
                 }
@@ -214,7 +214,8 @@ fn build_sorted_boundary_deltas(spans: &[u64]) -> Vec<(u32, i32, i32)> {
     let mut raw: Vec<(u32, i32, i32)> = Vec::with_capacity(spans.len() * 2);
     for &p in spans {
         let start = u32::try_from(p >> 32).unwrap_or(0);
-        let end = u32::try_from(p & END_MASK).unwrap_or(0);
+        let len = u32::try_from(p & END_MASK).unwrap_or(0);
+        let end = start.saturating_add(len);
         let q10 = i32::from((p & Q10_BIT) != 0);
         raw.push((start, 1, q10));
         raw.push((end, -1, -q10));

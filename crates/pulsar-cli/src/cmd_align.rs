@@ -287,6 +287,9 @@ pub(crate) fn validate_bench_args(
     if long_fqs.is_empty() && has_long_outs {
         return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
     }
+    if (spec.out_counts.is_some() || spec.out_exon_counts.is_some()) && spec.gtf.is_none() {
+        return Err("--out-counts and --out-exon-counts require --gtf <genes.gtf>".to_owned());
+    }
     Ok(())
 }
 
@@ -309,6 +312,9 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
     }
     if has_sr_reads && (opts.out_phased_vcf.is_some() || opts.out_asj.is_some()) {
         return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
+    }
+    if (opts.out_counts.is_some() || opts.out_exon_counts.is_some()) && opts.gtf.is_none() {
+        return Err("--out-counts and --out-exon-counts require --gtf <genes.gtf>".to_owned());
     }
     let has_sr_outs = opts.out_fraser.is_some()
         || opts.out_counts.is_some()
@@ -668,6 +674,8 @@ mod tests {
             "--fasta r.fa --long l.fq --out-exon-counts e.tsv",
             "--fasta r.fa --long l.fq --out-qc q.json",
             "--fasta r.fa --single 1.fq --long l.fq -o a.sam",
+            "--fasta r.fa --pair 1.fq 2.fq --out-counts c.tsv",
+            "--fasta r.fa --single 1.fq --out-exon-counts e.tsv",
             "--fasta r.fa --pair 1.fq 2.fq -o a.sam --out-sam b.sam",
             "--fasta r.fa --pair 1.fq 2.fq --out-bam a.bam -o b.bam",
             "--fasta r.fa --pair 1.fq 2.fq --rg @RG\\tID:rg1\\nSM:s1",
