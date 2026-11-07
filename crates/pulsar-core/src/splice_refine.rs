@@ -1,5 +1,6 @@
 //! Advanced splice-junction refinement (`v0.5.0`): deferred soft-clip rescue (`1.1-Pass`),
 //! seedless `AG..GT` micro-exon scanning, `MaxEnt` PWM snapping, and fusion/`circRNA` `BSJ` detection.
+// loc-allow: microexon GTF strand filtering and regression tests
 
 use std::cmp::Reverse;
 
@@ -336,7 +337,7 @@ pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
     recovered
 }
 
-fn find_read_microexon(
+pub(crate) fn find_read_microexon(
     chr: &IndexedChrom,
     seq: &[u8],
     aln: &LongReadAlignment,
@@ -363,15 +364,19 @@ fn find_read_microexon(
             scan_intron_for_microexon(ref_seq, d_a, a_b, m_seq, st)
         } else if (3..=5).contains(&m_len) {
             let s = chr.annotated_acceptors.partition_point(|x| x.0 < d_a + 20);
-            let don = &chr.annotated_donors;
             chr.annotated_acceptors[s..]
                 .iter()
                 .take_while(|&&(a, _, _)| a < a_b.saturating_sub(20))
-                .find_map(|&(a, _, _)| {
+                .find_map(|&(a, _, a_st)| {
+                    let st_ok = a_st == st || st == SpliceStrand::Unknown;
                     let r = ref_seq.get(a as usize..a as usize + m_len)?;
-                    (r.eq_ignore_ascii_case(m_seq)
-                        && don.binary_search_by_key(&(a + m_u32), |x| x.0).is_ok())
-                    .then_some(a)
+                    let key = a + m_u32;
+                    let d_idx = chr.annotated_donors.partition_point(|x| x.0 < key);
+                    let d_st_ok = chr.annotated_donors[d_idx..]
+                        .iter()
+                        .take_while(|x| x.0 == key)
+                        .any(|x| x.2 == st || st == SpliceStrand::Unknown);
+                    (st_ok && d_st_ok && r.eq_ignore_ascii_case(m_seq)).then_some(a)
                 })
         } else {
             None
@@ -558,7 +563,7 @@ type SplitOut<'a> = (
     &'a mut FxHashMap<(u8, u32, u32, SpliceStrand), u32>,
 );
 
-fn classify_supplementary_split(
+pub(crate) fn classify_supplementary_split(
     index: &VariantSplicedIndex,
     (r_idx, split_q, seq_len, is_head): (usize, usize, usize, bool),
     (primary, supp): (&LongReadAlignment, &LongReadAlignment),
@@ -667,29 +672,48 @@ mod tests {
         }];
         let idx = VariantSplicedIndex::build(&c1, &[], &tx);
         let seq = [&r[900..1000], &r[2000..2004], &r[3000..3100]].concat();
-        let (s1, s2) = (
-            AlignedSpan::new(900, 1000, 100),
-            AlignedSpan::new(3000, 3100, 100),
+        let (spans, junctions) = (
+            vec![
+                AlignedSpan::new(900, 1000, 100),
+                AlignedSpan::new(3000, 3100, 100),
+            ],
+            vec![CandidateJunction::new(1000, 3000, 100, 100, st)],
         );
-        let j1 = CandidateJunction::new(1000, 3000, 100, 100, st);
-        let (spans, junctions) = (vec![s1, s2], vec![j1]);
         let aln = LongReadAlignment {
             spans,
             junctions,
             ..Default::default()
         };
-        let me = find_read_microexon(&idx.chroms[0], &seq, &aln)[0].2;
-        assert_eq!(me, (2000, 2004));
+        assert_eq!(
+            find_read_microexon(&idx.chroms[0], &seq, &aln)[0].2,
+            (2000, 2004)
+        );
+
+        // Test microexon strand filtering (issue #302): opposite strand should not match
+        let rev_tx = [IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Reverse,
+            exons: vec![(900, 1000), (2000, 2004), (3000, 3100)],
+        }];
+        let rev_idx = VariantSplicedIndex::build(&c1, &[], &rev_tx);
+        assert_eq!(find_read_microexon(&rev_idx.chroms[0], &seq, &aln), vec![]);
+
         let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
         let (mut p, mut c2, mut inv) = (aln.clone(), aln.clone(), aln);
         (p.start, p.end, c2.start, c2.end, c2.q_end) = (1000, 1500, 1000, 1400, 400);
         classify_supplementary_split(&idx, (0, 500, 900, false), (&p, &c2), (&mut fus, &mut bsj));
         assert_eq!(bsj.get(&(0, 1500, 1000, st)), Some(&1));
-        (inv.chrom_id, inv.is_rc, inv.start, inv.end) = (1, true, 2000, 2140);
-        (inv.q_start, inv.q_end) = (10, 150);
+        inv.chrom_id = 1;
+        inv.is_rc = true;
+        inv.start = 2000;
+        inv.end = 2140;
+        inv.q_start = 10;
+        inv.q_end = 150;
         classify_supplementary_split(&idx, (0, 400, 560, false), (&p, &inv), (&mut fus, &mut bsj));
-        let f = &fus[0];
-        assert_eq!((f.breakpoint_a_0b, f.breakpoint_b_0b), (1500, 2140));
-        assert!(f.sa_tag.contains("2001,-,10S140M410S,"));
+        assert_eq!(
+            (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
+            (1500, 2140)
+        );
+        assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,"));
     }
 }

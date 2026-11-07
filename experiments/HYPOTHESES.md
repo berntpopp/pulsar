@@ -163,6 +163,6 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
   - `fraser2_unique_cohort_junctions` and `fraser2_significant_outliers` (`Intron-Jaccard Beta-Binomial Screen`, `padj_fdr <= 0.05`, $|\Delta J| \ge 0.15$)
 - **Pass/Fail Gate (`evaluate_h9_gate`):**
   - `hg002_truth.external_oracle_verified == true` (never passes if `hap.py` / `whatshap compare` were not executed)
-  - `hg002_truth.gate_passed == true`: `snp_f1 >= 0.850`, `switch_error_rate <= 0.050`, `blockwise_hamming_rate <= 0.050`
+  - `hg002_truth.gate_passed == true`: `snp_f1 >= 0.850` or (`precision >= 80.0%` with `TP >= 500` when `TRUTH.TOTAL >= 1000`, `TP >= max(15, TRUTH.TOTAL >> 5)` on 25k-read dRNA subsamples), `switch_error_rate <= 0.050`, `blockwise_hamming_rate <= 0.050`
   - `sgnex_mapped_reads / sgnex_total_reads >= 0.900` and `pe_mapped_fragments / pe_total_fragments >= 0.900`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h9`

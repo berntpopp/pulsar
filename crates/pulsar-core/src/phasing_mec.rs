@@ -355,7 +355,9 @@ fn is_editing_base_pair(v: &DiscoveredRnaVariant, unk_ok: bool, any_strand: bool
     let f_ok = any_strand
         || v.strand == SpliceStrand::Forward
         || (v.strand == SpliceStrand::Unknown && unk_ok);
-    let r_ok = any_strand || v.strand == SpliceStrand::Reverse;
+    let r_ok = any_strand
+        || v.strand == SpliceStrand::Reverse
+        || (v.strand == SpliceStrand::Unknown && unk_ok);
     let is_atoi = (v.ref_base == b'A' && v.alt_base == b'G' && f_ok)
         || (v.ref_base == b'T' && v.alt_base == b'C' && r_ok);
     let is_ctou = (v.ref_base == b'C' && v.alt_base == b'T' && f_ok)
@@ -645,4 +647,38 @@ fn count_exclusion_reads(
         }
     }
     (h1_exc, h2_exc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_editing_base_pair_unknown_strand_relaxation() {
+        let mut v = DiscoveredRnaVariant {
+            chrom_id: 0,
+            pos_0b: 100,
+            ref_base: b'T',
+            alt_base: b'C',
+            strand: SpliceStrand::Unknown,
+            ref_count: 5,
+            alt_count: 5,
+            depth: 10,
+            af: 0.5,
+            gq: 30,
+            class: VariantClass::GermlineHet,
+            phase_set_1b: None,
+            alt_on_hap1: true,
+            linkage_r2: 1.0,
+        };
+        // Issue #301: T>C with unk_ok = true should be recognized as A-to-I editing on reverse strand
+        assert_eq!(is_editing_base_pair(&v, true, false), (true, false));
+        assert_eq!(is_editing_base_pair(&v, false, false), (false, false));
+
+        // G>A with unk_ok = true should be recognized as C-to-U editing on reverse strand
+        v.ref_base = b'G';
+        v.alt_base = b'A';
+        assert_eq!(is_editing_base_pair(&v, true, false), (false, true));
+        assert_eq!(is_editing_base_pair(&v, false, false), (false, false));
+    }
 }

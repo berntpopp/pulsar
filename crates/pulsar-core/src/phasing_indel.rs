@@ -13,7 +13,6 @@ use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
-pub use crate::splicing_events::{logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

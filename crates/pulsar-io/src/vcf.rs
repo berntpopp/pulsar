@@ -106,7 +106,10 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
         let phased = gt.contains('|');
         let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
         let a1 = parts.next().flatten().unwrap_or(0);
-        let a2 = parts.next().flatten().unwrap_or(0);
+        let a2 = match parts.next() {
+            Some(opt) => opt.unwrap_or(0),
+            None => a1, // Haploid call (chrX in males, chrY, chrM): map to HomAlt
+        };
         let indices = if a1 == a2 { [a1, 0] } else { [a1, a2] };
         for idx in indices.into_iter().filter(|&i| i > 0) {
             let zyg = if a1 == a2 {
@@ -407,5 +410,15 @@ mod tests {
         assert!(rows[0].contains("\tGT:PS:DP:AD:AF:GQ\t0|1:101:10:5,5:0.5000:60"));
         assert!(rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t"));
         assert!(rows[1].contains("\tGT:PS:DP:AD:AF:GQ\t1|0:101:12:6,6:0.5000:99"));
+    }
+
+    #[test]
+    fn parse_haploid_vcf_gt_produces_hom_alt() {
+        let mut set = VcfVariantSet::default();
+        let row = "chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1";
+        parse_vcf_row(row, &mut set);
+        let hom_alts = set.hom_alt_by_chrom.get("chrY").expect("chrY present");
+        assert_eq!(hom_alts.len(), 1);
+        assert_eq!(hom_alts[0], 499);
     }
 }

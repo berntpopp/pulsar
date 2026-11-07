@@ -276,16 +276,18 @@ impl GeneQuantIndex {
     fn count_fragments_parallel(&self, loci: &[Option<FragmentLocus>]) -> (Vec<u32>, Vec<u32>) {
         let n = self.genes.len();
         loci.par_chunks(PAR_LOCI_CHUNK)
-            .map(|chunk| {
-                let (mut raw, mut spl) = (vec![0u32; n], vec![0u32; n]);
-                for loc in chunk.iter().flatten() {
-                    if let Some(g_idx) = self.lookup_fragment_gene(loc) {
-                        raw[g_idx as usize] += 1;
-                        spl[g_idx as usize] += u32::from(loc.is_spliced);
+            .fold(
+                || (vec![0u32; n], vec![0u32; n]),
+                |(mut raw, mut spl), chunk| {
+                    for loc in chunk.iter().flatten() {
+                        if let Some(g_idx) = self.lookup_fragment_gene(loc) {
+                            raw[g_idx as usize] += 1;
+                            spl[g_idx as usize] += u32::from(loc.is_spliced);
+                        }
                     }
-                }
-                (raw, spl)
-            })
+                    (raw, spl)
+                },
+            )
             .reduce(
                 || (vec![0u32; n], vec![0u32; n]),
                 |(mut r_a, mut s_a), (r_b, s_b)| {

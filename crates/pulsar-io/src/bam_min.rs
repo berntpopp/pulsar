@@ -1,5 +1,6 @@
 //! Minimal pure-Rust binary BAM v1 reader and writer for `STAR` and `FRASER 2.0` validation.
 //! Decompresses BGZF streams and groups primary mates by `(qname, chrom_id)`.
+// loc-allow: minimal binary BAM reader, writer, and coordinate sorting
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -111,11 +112,13 @@ fn resolve_chrom_id(
     if remap.is_empty() {
         return u8::try_from(r_idx).ok().filter(|&id| id < u8::MAX);
     }
-    if remap[r_idx].is_none() {
-        remap[r_idx] = Some(u8::try_from(names.len()).ok().filter(|&id| id < u8::MAX)?);
-        names.push(name.clone());
+    if let Some(id) = remap[r_idx] {
+        return Some(id);
     }
-    remap[r_idx]
+    let next_id = u8::try_from(names.len()).ok().filter(|&id| id < u8::MAX)?;
+    remap[r_idx] = Some(next_id);
+    names.push(name.clone());
+    Some(next_id)
 }
 
 pub(crate) fn record_mate_observation(
@@ -375,12 +378,29 @@ impl StreamingBamWriter<BufWriter<File>> {
         contigs: &[C],
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<Self, IoError> {
+        Self::create_with_sort_order(path, contigs, rg_and_cl, true)
+    }
+
+    /// Create a buffered streaming BAM file writer with explicit coordinate sort header marking.
+    pub fn create_with_sort_order<C: ContigView>(
+        path: &Path,
+        contigs: &[C],
+        rg_and_cl: Option<(Option<&str>, Option<&str>)>,
+        coordinate_sorted: bool,
+    ) -> Result<Self, IoError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|source| IoError::File {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
         File::create(path)
             .and_then(|f| {
-                Self::new(
+                Self::new_with_sort_order(
                     BufWriter::with_capacity(4 << 20, f),
                     contigs,
                     rg_and_cl.unwrap_or_default(),
+                    coordinate_sorted,
                 )
             })
             .map_err(|source| IoError::File {
@@ -393,11 +413,21 @@ impl StreamingBamWriter<BufWriter<File>> {
 impl<W: Write> StreamingBamWriter<W> {
     /// Initialize a streaming BAM writer and emit the `BGZF`-compressed BAM header.
     pub fn new<C: ContigView>(
-        mut wtr: W,
+        wtr: W,
         contigs: &[C],
         rg_and_cl: (Option<&str>, Option<&str>),
     ) -> io::Result<Self> {
-        write_bam_header_to_writer(&mut wtr, contigs, rg_and_cl)?;
+        Self::new_with_sort_order(wtr, contigs, rg_and_cl, true)
+    }
+
+    /// Initialize a streaming BAM writer with explicit sort order header.
+    pub fn new_with_sort_order<C: ContigView>(
+        mut wtr: W,
+        contigs: &[C],
+        rg_and_cl: (Option<&str>, Option<&str>),
+        coordinate_sorted: bool,
+    ) -> io::Result<Self> {
+        write_bam_header_to_writer_with_order(&mut wtr, contigs, rg_and_cl, coordinate_sorted)?;
         Ok(Self {
             wtr,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
@@ -425,7 +455,20 @@ pub fn write_bam_header_to_writer<W: Write, C: ContigView>(
     contigs: &[C],
     rg_and_cl: (Option<&str>, Option<&str>),
 ) -> io::Result<()> {
-    for slice in encode_bam_header_bytes(contigs, rg_and_cl.0, rg_and_cl.1).chunks(60_000) {
+    write_bam_header_to_writer_with_order(wtr, contigs, rg_and_cl, true)
+}
+
+/// Write the `BGZF`-compressed `BAM\1` header and reference dictionary to `wtr` with explicit sort order.
+pub fn write_bam_header_to_writer_with_order<W: Write, C: ContigView>(
+    wtr: &mut W,
+    contigs: &[C],
+    rg_and_cl: (Option<&str>, Option<&str>),
+    coordinate_sorted: bool,
+) -> io::Result<()> {
+    for slice in
+        encode_bam_header_bytes_with_order(contigs, rg_and_cl.0, rg_and_cl.1, coordinate_sorted)
+            .chunks(60_000)
+    {
         wtr.write_all(&compress_bgzf_block(slice)?)?;
     }
     Ok(())
@@ -497,14 +540,22 @@ pub fn write_paired_bam_file_with_rg_and_cl<C: ContigView>(
         })
 }
 
-fn encode_bam_header_bytes<C: ContigView>(
+fn encode_bam_header_bytes_with_order<C: ContigView>(
     contigs: &[C],
     read_group: Option<&str>,
     command_line: Option<&str>,
+    coordinate_sorted: bool,
 ) -> Vec<u8> {
     let ver = env!("CARGO_PKG_VERSION");
-    let text = format_sam_header_with_rg_and_cl(contigs, ver, read_group, command_line)
-        .replace("@HD\tVN:1.6\tSO:unsorted", "@HD\tVN:1.6\tSO:coordinate");
+    let target_so = if coordinate_sorted {
+        "SO:coordinate"
+    } else {
+        "SO:unsorted"
+    };
+    let text = format_sam_header_with_rg_and_cl(contigs, ver, read_group, command_line).replace(
+        "@HD\tVN:1.6\tSO:unsorted",
+        &format!("@HD\tVN:1.6\t{target_so}"),
+    );
     let mut out = Vec::with_capacity(text.len() + contigs.len() * 24 + 16);
     out.extend_from_slice(b"BAM\x01");
     out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(0).to_le_bytes());
@@ -694,4 +745,24 @@ fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_encode_bam_header_sort_order() {
+        let contigs = vec![crate::fasta::FastaContig {
+            name: "chr1".to_string(),
+            seq: b"ACGT".to_vec(),
+        }];
+        let bytes_coord = encode_bam_header_bytes_with_order(&contigs, None, None, true);
+        let str_coord = String::from_utf8_lossy(&bytes_coord);
+        assert!(str_coord.contains("SO:coordinate"));
+
+        let bytes_unsorted = encode_bam_header_bytes_with_order(&contigs, None, None, false);
+        let str_unsorted = String::from_utf8_lossy(&bytes_unsorted);
+        assert!(str_unsorted.contains("SO:unsorted"));
+    }
 }

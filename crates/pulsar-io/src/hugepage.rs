@@ -146,6 +146,16 @@ fn alloc_zeroed_region<T: Copy + FromZeros>(
         return Err(io::Error::last_os_error());
     }
     let align_off = raw_ptr.cast::<u8>().align_offset(HUGE_PAGE_2M);
+    if align_off == usize::MAX {
+        // SAFETY: unmap raw_ptr on error before returning
+        unsafe {
+            libc::munmap(raw_ptr, raw_map_bytes);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to align mmap pointer to 2 MiB boundary",
+        ));
+    }
     let aligned_void = raw_ptr
         .cast::<u8>()
         .wrapping_add(align_off)

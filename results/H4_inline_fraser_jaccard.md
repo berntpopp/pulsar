@@ -3,7 +3,7 @@
 - **Gate Verdict:** `PASS`
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`
-- **Seed / Determinism:** `ChaCha8Rng(999)`
+- **Seed / Determinism:** `0x5055_4C53_4152_0003`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h4`
 
 ### `H4` Inline `FRASER` & `Outrigger`: 4000000 frags (321.1M/s)
