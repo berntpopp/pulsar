@@ -92,7 +92,7 @@ fn read_bam_inner(path: &Path, max_indel_bridge: u32) -> io::Result<BamFragmentS
     let mut buf = Vec::with_capacity(1_024);
     while read_next_record_bytes(&mut rdr, &mut buf)? {
         if let Some((r_idx, qname, mut obs)) = decode_primary_bam_record(&buf, max_indel_bridge)
-            && let Some(cid) = resolve_chrom_id(r_idx, &hdr, &mut names, &mut remap)
+            && let Some(cid) = resolve_chrom_id(r_idx, &hdr, &mut names, &mut remap)?
         {
             obs.chrom_id = cid;
             primary += 1;
@@ -107,18 +107,25 @@ fn resolve_chrom_id(
     hdr: &[String],
     names: &mut Vec<String>,
     remap: &mut [Option<u8>],
-) -> Option<u8> {
-    let name = hdr.get(r_idx)?;
+) -> io::Result<Option<u8>> {
+    let Some(name) = hdr.get(r_idx) else {
+        return Ok(None);
+    };
     if remap.is_empty() {
-        return u8::try_from(r_idx).ok().filter(|&id| id < u8::MAX);
+        return Ok(u8::try_from(r_idx).ok().filter(|&id| id < u8::MAX));
     }
     if let Some(id) = remap[r_idx] {
-        return Some(id);
+        return Ok(Some(id));
     }
-    let next_id = u8::try_from(names.len()).ok().filter(|&id| id < u8::MAX)?;
+    let next_id = u8::try_from(names.len())
+        .ok()
+        .filter(|&id| id < u8::MAX)
+        .ok_or_else(|| {
+            bad_bam("BAM uses >255 contigs with reads (PULSAR supports 255); filter to primary contigs first")
+        })?;
     remap[r_idx] = Some(next_id);
     names.push(name.clone());
-    Some(next_id)
+    Ok(Some(next_id))
 }
 
 pub(crate) fn record_mate_observation(
@@ -764,5 +771,15 @@ mod tests {
         let bytes_unsorted = encode_bam_header_bytes_with_order(&contigs, None, None, false);
         let str_unsorted = String::from_utf8_lossy(&bytes_unsorted);
         assert!(str_unsorted.contains("SO:unsorted"));
+
+        let hdr: Vec<String> = (0..300).map(|i| format!("c{i}")).collect();
+        let (mut names, mut remap) = (Vec::new(), vec![None; 300]);
+        for i in 0..255 {
+            assert_eq!(
+                resolve_chrom_id(i, &hdr, &mut names, &mut remap).ok(),
+                Some(u8::try_from(i).ok())
+            );
+        }
+        assert!(resolve_chrom_id(255, &hdr, &mut names, &mut remap).is_err());
     }
 }

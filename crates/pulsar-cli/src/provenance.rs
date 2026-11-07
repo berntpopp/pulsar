@@ -54,11 +54,7 @@ pub(crate) fn enforce_clean_benchmark_tree(allow_dirty: bool) -> Result<(String,
 /// Format a SAM `@PG` header line containing version, config SHA-256, and full command line (`#17`).
 #[must_use]
 pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String {
-    let cl = args
-        .iter()
-        .map(|a| a.replace(['\r', '\n', '\t'], " "))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cl = args.join(" ").replace(['\r', '\n', '\t'], " ");
     let cfg_sha = cfg.sha256_hex();
     let ver = env!("CARGO_PKG_VERSION");
     format!("@PG\tID:PULSAR\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
@@ -308,27 +304,6 @@ pub(crate) fn validate_rg_line(rg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_provenance_paths<'a, PI: AsRef<Path>, PO: AsRef<Path>>(
-    out_path: &'a Path,
-    (input_list, extra_outputs): (&'a [PI], &'a [PO]),
-) -> (Vec<&'a Path>, Vec<&'a Path>) {
-    let mut in_paths = Vec::with_capacity(input_list.len());
-    for p in input_list {
-        let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !in_paths.contains(&p_ref) {
-            in_paths.push(p_ref);
-        }
-    }
-    let mut out_paths = vec![out_path];
-    for p in extra_outputs {
-        let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !out_paths.contains(&p_ref) {
-            out_paths.push(p_ref);
-        }
-    }
-    (in_paths, out_paths)
-}
-
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs` (`#271`).
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
@@ -345,19 +320,27 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     let cfg_path = Path::new(&format!("{}.config.toml", out_path.display())).to_path_buf();
     fs::write(&cfg_path, &cfg_toml)?;
 
-    let (in_paths, out_paths) = collect_provenance_paths(out_path, (input_list, extra_outputs));
+    let mut in_paths: Vec<&Path> = Vec::with_capacity(input_list.len());
+    for p in input_list {
+        let p_ref = p.as_ref();
+        if !p_ref.starts_with("/dev") && !in_paths.contains(&p_ref) {
+            in_paths.push(p_ref);
+        }
+    }
+    let mut out_paths: Vec<&Path> = vec![out_path];
+    for p in extra_outputs {
+        let p_ref = p.as_ref();
+        if !p_ref.starts_with("/dev") && !out_paths.contains(&p_ref) {
+            out_paths.push(p_ref);
+        }
+    }
     let t_dig = Instant::now();
     // shortcut: revisit with inline write hashing when digest_s > 10% of wall_s.
-    let digest_all = || {
-        let ins: Vec<Value> = in_paths.par_iter().filter_map(|p| digest_file(p)).collect();
-        let outs: Vec<Value> = out_paths
-            .par_iter()
-            .filter_map(|p| digest_file(p))
-            .collect();
-        (ins, outs)
-    };
-    let (inputs, outputs) = crate::cmd_align::run_with_threads(cfg.threads, digest_all)
-        .unwrap_or_else(|_| digest_all());
+    let inputs: Vec<Value> = in_paths.par_iter().filter_map(|p| digest_file(p)).collect();
+    let outputs: Vec<Value> = out_paths
+        .par_iter()
+        .filter_map(|p| digest_file(p))
+        .collect();
     let digest_s = t_dig.elapsed().as_secs_f64();
     let ended_unix_s = current_unix_secs().max(started_unix_s);
     let args: Vec<String> = std::env::args().collect();

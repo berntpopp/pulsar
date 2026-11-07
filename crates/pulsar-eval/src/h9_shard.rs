@@ -133,13 +133,15 @@ fn parse_pe_header_line(line: &str) -> Option<PeWholeGenomeSample> {
         align_ms: p.next()?.parse().ok()?,
         fragments_per_sec: p.next()?.parse().ok()?,
     };
-    if let Some(file_sha) = p.next().filter(|s| !s.is_empty()) {
-        let allow_stale = std::env::var("PULSAR_H9_ALLOW_STALE_CACHE")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
-        let cur_sha = cached_git_sha();
-        if !allow_stale && cur_sha != "unknown" && file_sha != "unknown" && file_sha != cur_sha {
-            return None;
-        }
+    let allow_stale = std::env::var("PULSAR_H9_ALLOW_STALE_CACHE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let cur_sha = cached_git_sha();
+    let file_sha = p.next().map_or("", str::trim);
+    if !allow_stale
+        && cur_sha != "unknown"
+        && (file_sha.is_empty() || (file_sha != "unknown" && file_sha != cur_sha))
+    {
+        return None;
     }
     Some(sample)
 }
@@ -230,8 +232,8 @@ pub fn save_cached_pe_batch(cache_dir: &Path, batch: &[PeSampleAndRows], enabled
             std::process::id()
         ));
         let dst = cache_dir.join(format!("{}.tsv", sample.sample_id));
-        if std::fs::write(&tmp, txt).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
+        if std::fs::write(&tmp, txt).is_err() || std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -448,5 +450,67 @@ mod tests {
         giab.gate_passed = true;
         assert!(!evaluate_h9_gate(&giab, (1, 1_000), (1, 1_000)));
         assert!(evaluate_h9_gate(&giab, (780, 1_000), (950, 1_000)));
+
+        // Legacy 9-column header without git_sha is rejected; current git_sha is accepted.
+        if cached_git_sha() != "unknown" && std::env::var("PULSAR_H9_ALLOW_STALE_CACHE").is_err() {
+            assert!(parse_pe_header_line("S1\t10\t9\t5\t0\t0\t0\t1.0\t100.0").is_none());
+            assert!(
+                parse_pe_header_line("S1\t10\t9\t5\t0\t0\t0\t1.0\t100.0\tdeadbeef0000").is_none()
+            );
+        }
+        let cur = format!("S1\t10\t9\t5\t0\t0\t0\t1.0\t100.0\t{}", cached_git_sha());
+        assert!(parse_pe_header_line(&cur).is_some());
+    }
+
+    #[test]
+    fn giab_subsample_gate_rejects_low_recall_or_full_scale_under_500_tp() {
+        use crate::h9_giab::{
+            GiabVariantMetrics, HappySummaryMetrics, WhatshapCompareMetrics,
+            evaluate_against_giab_truth,
+        };
+        use pulsar_core::phasing::NativePhasingReport;
+        let ph = NativePhasingReport::default();
+        let wh = WhatshapCompareMetrics {
+            all_assessed_pairs: 50,
+            switch_error_rate: 0.01,
+            blockwise_hamming_rate: 0.01,
+            ..WhatshapCompareMetrics::default()
+        };
+        let mut h = HappySummaryMetrics {
+            snp_pass: GiabVariantMetrics {
+                tp: 20,
+                fp: 4,
+                fn_count: 623,
+                precision_pct: 83.33,
+                recall_pct: 2.90,
+                f1_pct: 5.60,
+            },
+            ..HappySummaryMetrics::default()
+        };
+        let r_low_rec = evaluate_against_giab_truth(
+            &ph,
+            (Some(&h), Some(&wh)),
+            (10_000, 5_000),
+            (3, 75_000, 75_000_000),
+            (54_000, 15_000, 350.0),
+        );
+        assert!(!r_low_rec.gate_passed);
+        h.snp_pass.recall_pct = 3.11;
+        let r_pass_sub = evaluate_against_giab_truth(
+            &ph,
+            (Some(&h), Some(&wh)),
+            (10_000, 5_000),
+            (3, 75_000, 75_000_000),
+            (54_000, 15_000, 350.0),
+        );
+        assert!(r_pass_sub.gate_passed);
+        let r_fail_full = evaluate_against_giab_truth(
+            &ph,
+            (Some(&h), Some(&wh)),
+            (10_000, 5_000),
+            (3, 500_000, 500_000_000),
+            (400_000, 150_000, 3500.0),
+        );
+        assert!(!r_fail_full.gate_passed);
     }
 }

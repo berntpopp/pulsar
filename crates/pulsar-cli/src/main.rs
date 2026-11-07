@@ -274,9 +274,9 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
     let t0 = Instant::now();
     let json_text =
         cmd_align::run_with_threads(extras.config.threads, || -> Result<String, CliError> {
-            if extras.long_fqs.is_empty() {
+            let txt = if extras.long_fqs.is_empty() {
                 let (report, _) = run_custom_genome_benchmark(&spec)?;
-                Ok(serde_json::to_string_pretty(&report)?)
+                serde_json::to_string_pretty(&report)?
             } else {
                 let val = run_custom_long_benchmark_with_outputs(
                     &spec.fasta,
@@ -285,20 +285,21 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
                     spec.primary_only,
                     (extras.out_phased_vcf.as_deref(), extras.out_asj.as_deref()),
                 )?;
-                Ok(serde_json::to_string_pretty(&val)?)
+                serde_json::to_string_pretty(&val)?
+            };
+            if let Some(p) = &json_out {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let inputs = provenance::collect_bench_inputs(&spec, &extras.long_fqs);
+                provenance::write_json_with_sidecars(
+                    p,
+                    "bench",
+                    &extras.config,
+                    (started_unix, elapsed, &txt),
+                    (&inputs, &outputs),
+                )?;
             }
+            Ok(txt)
         })??;
-    if let Some(p) = &json_out {
-        let elapsed = t0.elapsed().as_secs_f64();
-        let inputs = provenance::collect_bench_inputs(&spec, &extras.long_fqs);
-        provenance::write_json_with_sidecars(
-            p,
-            "bench",
-            &extras.config,
-            (started_unix, elapsed, &json_text),
-            (&inputs, &outputs),
-        )?;
-    }
     emit_stdout(&json_text);
     Ok(())
 }
@@ -452,7 +453,7 @@ fn exec_h2(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let gate = r.exact_hit_parity
         && r.speedup_coro_vs_sync >= 2.5
         && r.speedup_vs_sa_bsearch >= 8.0
-        && (matches!(opts.scale, SmokeScale::Quick) || r.table_bytes > 64 * 1024 * 1024);
+        && r.table_bytes > 64 * 1024 * 1024;
     #[expect(clippy::cast_precision_loss, reason = "MiB display conversion")]
     let table_mib = (r.table_bytes as f64) / (1024.0 * 1024.0);
     let body = format!(
