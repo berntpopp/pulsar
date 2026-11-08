@@ -648,7 +648,14 @@ pub fn build_fraser2_records<C: ContigView>(
     }
     let mut sorted_snps = snps.to_vec();
     sorted_snps.sort_unstable_by_key(|s| (s.chrom_id, s.pos_0b));
-    let mut curies: Vec<Option<String>> = vec![None; contigs.len()];
+    let curies: Vec<String> = if sorted_snps.is_empty() {
+        Vec::new()
+    } else {
+        contigs
+            .par_iter()
+            .map(|c| ga4gh_sq_curie(c.contig_seq()))
+            .collect()
+    };
     outliers
         .iter()
         .map(|o| {
@@ -657,10 +664,10 @@ pub fn build_fraser2_records<C: ContigView>(
             let chrom = contigs
                 .get(cid)
                 .map_or_else(|| format!("chr{cid}"), |c| c.contig_name().to_owned());
-            let nearest_variant = contigs.get(cid).and_then(|c| {
-                let sq = curies[cid].get_or_insert_with(|| ga4gh_sq_curie(c.contig_seq()));
-                find_nearest_vrs_variant(c, sq, o, &sorted_snps)
-            });
+            let nearest_variant = contigs
+                .get(cid)
+                .zip(curies.get(cid))
+                .and_then(|(c, sq)| find_nearest_vrs_variant(c, sq, o, &sorted_snps));
             let strand = match key.strand() {
                 SpliceStrand::Forward => '+',
                 SpliceStrand::Reverse => '-',

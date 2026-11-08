@@ -14,7 +14,10 @@ pub use crate::quant_diff::{
     detect_toxic_exons_and_nmd,
 };
 use crate::splicing::SpliceStrand;
-use crate::stats::{benjamini_hochberg_fdr, exact_binomial_two_sided_p};
+use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p};
+
+/// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
+pub const DEFAULT_ASE_RHO: f64 = 0.005;
 
 const BIN_SHIFT: u32 = 10;
 const SPLICED_SPAN_THRESHOLD: u32 = 400;
@@ -22,7 +25,14 @@ const ENDPOINT_PROBE_BP: u32 = 75;
 const PAR_LOCI_CHUNK: usize = 8_192;
 const MIN_ASE_DEPTH: u32 = 5;
 
-type GeneGroupVal = (String, SpliceStrand, Vec<(u32, u32)>, u64, u32);
+type GeneGroupVal = (
+    String,
+    SpliceStrand,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32)>,
+    u64,
+    u32,
+);
 type GeneExonGroup = BTreeMap<(u8, String), GeneGroupVal>;
 
 /// Annotated transcript model with `0`-based half-open exon intervals for gene quantification.
@@ -47,6 +57,9 @@ pub struct GeneEntry {
     pub end: u32,
     pub exonic_length: u32,
     pub union_exons: Vec<(u32, u32)>,
+    pub annotated_junctions: Vec<(u32, u32)>,
+    pub annotated_donors: Vec<u32>,
+    pub annotated_acceptors: Vec<u32>,
 }
 
 /// Per-chromosome 1 KiB CSR bin index over union-exon [`GeneEntry`] models.
@@ -76,6 +89,27 @@ pub struct GeneQuantRecord {
     pub ase_padj_fdr: f64,
 }
 
+impl GeneQuantRecord {
+    /// Determine whether this gene exhibits statistically significant Total Monoallelic Expression (`tMAE`).
+    #[must_use]
+    pub fn is_mae(&self) -> bool {
+        self.h1_alt_count + self.h2_ref_count >= 10
+            && self.ase_padj_fdr <= 0.05
+            && (self.ase_alt_fraction - 0.5).abs() >= 0.30
+    }
+
+    /// Compute the two-sided `ANEVA-DOT` dosage outlier p-value given population genetic variance `vg` ($V^G$).
+    #[must_use]
+    pub fn aneva_dot_p(&self, vg: f64) -> f64 {
+        let n = self.h1_alt_count + self.h2_ref_count;
+        if n < 10 || !vg.is_finite() || vg < 0.0 {
+            return 1.0;
+        }
+        let rho_eff = DEFAULT_ASE_RHO + (1.0 - DEFAULT_ASE_RHO) * (vg / (1.0 + vg));
+        exact_beta_binomial_two_sided_p(self.h1_alt_count, n, 0.5, rho_eff)
+    }
+}
+
 impl GeneQuantIndex {
     /// Build a deterministic [`GeneQuantIndex`] from annotated transcripts across `num_chroms`.
     #[must_use]
@@ -83,25 +117,32 @@ impl GeneQuantIndex {
         let mut grouped = GeneExonGroup::new();
         for tx in transcripts {
             if usize::from(tx.chrom_id) < num_chroms && !tx.exons.is_empty() {
-                let tx_len: u32 = tx
-                    .exons
-                    .iter()
-                    .copied()
-                    .filter(|&(s, e)| e > s)
-                    .map(|(s, e)| e - s)
-                    .sum();
+                let mut tx_ex: Vec<(u32, u32)> =
+                    tx.exons.iter().copied().filter(|&(s, e)| e > s).collect();
+                let tx_len: u32 = tx_ex.iter().map(|&(s, e)| e - s).sum();
                 if tx_len == 0 {
                     continue;
                 }
+                tx_ex.sort_unstable();
                 let key = (tx.chrom_id, tx.gene_id.clone());
-                let entry = grouped
-                    .entry(key)
-                    .or_insert_with(|| (tx.gene_name.clone(), tx.strand, Vec::new(), 0, 0));
-                entry
-                    .2
-                    .extend(tx.exons.iter().copied().filter(|&(s, e)| e > s));
-                entry.3 += u64::from(tx_len);
-                entry.4 += 1;
+                let entry = grouped.entry(key).or_insert_with(|| {
+                    (
+                        tx.gene_name.clone(),
+                        tx.strand,
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                        0,
+                    )
+                });
+                for w in tx_ex.windows(2) {
+                    if w[0].1 < w[1].0 {
+                        entry.3.push((w[0].1, w[1].0));
+                    }
+                }
+                entry.2.extend(tx_ex);
+                entry.4 += u64::from(tx_len);
+                entry.5 += 1;
             }
         }
         let mut genes: Vec<GeneEntry> = grouped.into_iter().filter_map(build_gene_entry).collect();
@@ -330,15 +371,23 @@ impl GeneQuantIndex {
 }
 
 fn build_gene_entry(
-    ((chrom_id, gene_id), (gene_name, strand, raw_exons, tx_len_sum, tx_cnt)): (
-        (u8, String),
-        GeneGroupVal,
-    ),
+    (
+        (chrom_id, gene_id),
+        (gene_name, strand, raw_exons, mut annotated_junctions, tx_len_sum, tx_cnt),
+    ): ((u8, String), GeneGroupVal),
 ) -> Option<GeneEntry> {
     let union_exons = merge_intervals(raw_exons);
     let (start, end) = (union_exons.first()?.0, union_exons.last()?.1);
     let mean_tx = tx_len_sum.checked_div(u64::from(tx_cnt)).unwrap_or(1);
     let exonic_length = u32::try_from(mean_tx).unwrap_or(u32::MAX).max(1);
+    annotated_junctions.sort_unstable();
+    annotated_junctions.dedup();
+    let mut annotated_donors: Vec<u32> = annotated_junctions.iter().map(|&(d, _)| d).collect();
+    annotated_donors.sort_unstable();
+    annotated_donors.dedup();
+    let mut annotated_acceptors: Vec<u32> = annotated_junctions.iter().map(|&(_, a)| a).collect();
+    annotated_acceptors.sort_unstable();
+    annotated_acceptors.dedup();
     Some(GeneEntry {
         gene_id,
         gene_name,
@@ -348,6 +397,9 @@ fn build_gene_entry(
         end,
         exonic_length,
         union_exons,
+        annotated_junctions,
+        annotated_donors,
+        annotated_acceptors,
     })
 }
 
@@ -473,7 +525,10 @@ fn compute_ase_binomial(h1: u32, h2: u32) -> (f64, f64) {
     if n < MIN_ASE_DEPTH {
         return (frac, 1.0);
     }
-    (frac, exact_binomial_two_sided_p(h1, n))
+    (
+        frac,
+        exact_beta_binomial_two_sided_p(h1, n, 0.5, DEFAULT_ASE_RHO),
+    )
 }
 
 fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
@@ -537,7 +592,6 @@ fn mark_seen(seen: &mut [u32; 16], n: &mut usize, g_idx: u32) -> bool {
 mod tests {
     use super::*;
     use crate::splicing::{Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
-    use crate::stats::exact_beta_binomial_two_sided_p;
 
     fn fixture_index() -> GeneQuantIndex {
         let t1 = QuantTranscript {
@@ -559,23 +613,20 @@ mod tests {
         GeneQuantIndex::build(1, &[t1, t2])
     }
 
+    fn loc(start: u32, end: u32, is_spliced: bool) -> FragmentLocus {
+        FragmentLocus {
+            chrom_id: 0,
+            start,
+            end,
+            edit_distance: 0,
+            is_spliced,
+        }
+    }
+
     #[test]
     fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
         let qidx = fixture_index();
-        let spl = FragmentLocus {
-            chrom_id: 0,
-            start: 1_100,
-            end: 100_100,
-            edit_distance: 0,
-            is_spliced: true,
-        };
-        let nst = FragmentLocus {
-            chrom_id: 0,
-            start: 3_200,
-            end: 3_450,
-            edit_distance: 0,
-            is_spliced: false,
-        };
+        let (spl, nst) = (loc(1_100, 100_100, true), loc(3_200, 3_450, false));
         assert_eq!(qidx.lookup_fragment_gene(&spl), Some(0));
         assert_eq!(qidx.lookup_fragment_gene(&nst), Some(1));
         let key = PackedJunctionKey::new(0, 1_200, 100_000, SpliceStrand::Forward)
@@ -617,8 +668,8 @@ mod tests {
         assert_eq!((recs[0].raw_fragments, recs[0].h1_alt_count), (3, 18));
         assert!((recs[0].ase_alt_fraction - 0.90).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-3);
         let tsv = format_gene_quant_tsv(&recs, &["chrX".into()]);
-        assert!(tsv.contains("ENSG1\tG1\tchrX\t+\t500\t3\t3"));
-        assert!((exact_binomial_two_sided_p(1_000, 2_000) - 1.0).abs() < 1e-12);
-        assert!((exact_beta_binomial_two_sided_p(1_000, 2_000, 0.5, 0.05) - 1.0).abs() < 1e-12);
+        assert!(tsv.contains("ENSG1\tG1\tchrX\t+\t500\t3\t3") && recs[0].is_mae());
+        let p0 = recs[0].ase_p_value;
+        assert!((p0..p0 * 10.0).contains(&recs[0].aneva_dot_p(0.02)));
     }
 }

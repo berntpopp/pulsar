@@ -76,7 +76,10 @@ pub(crate) struct AlignOpts {
     pub(crate) out_counts: Option<PathBuf>,
     pub(crate) out_bedgraph: Option<PathBuf>,
     pub(crate) out_exon_counts: Option<PathBuf>,
+    pub(crate) out_ir: Option<PathBuf>,
+    pub(crate) out_dog: Option<PathBuf>,
     pub(crate) out_qc: Option<PathBuf>,
+    pub(crate) out_vcf: Option<PathBuf>,
     pub(crate) out_phased_vcf: Option<PathBuf>,
     pub(crate) out_asj: Option<PathBuf>,
 }
@@ -273,24 +276,57 @@ pub(crate) fn validate_bench_args(
         &spec.out_counts,
         &spec.out_bedgraph,
         &spec.out_exon_counts,
+        &spec.out_ir,
+        &spec.out_dog,
         &spec.out_qc,
+        &spec.out_vcf,
         &spec.save_index,
     ]
     .into_iter()
     .any(Option::is_some);
     if !long_fqs.is_empty() && has_sr_only {
         return Err(
-            "--vcf, --out-sam/--out-bam/--out-cram/--out-fraser/--out-counts/--out-bedgraph/--out-exon-counts/--out-qc, and --save-index are not supported with --long"
+            "--vcf, --out-sam/--out-bam/--out-cram/--out-fraser/--out-counts/--out-bedgraph/--out-exon-counts/--out-ir/--out-dog/--out-qc/--out-vcf, and --save-index are not supported with --long"
                 .to_owned(),
         );
     }
     if long_fqs.is_empty() && has_long_outs {
         return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
     }
-    if (spec.out_counts.is_some() || spec.out_exon_counts.is_some()) && spec.gtf.is_none() {
-        return Err("--out-counts and --out-exon-counts require --gtf <genes.gtf>".to_owned());
+    if (spec.out_counts.is_some()
+        || spec.out_exon_counts.is_some()
+        || spec.out_ir.is_some()
+        || spec.out_dog.is_some())
+        && spec.gtf.is_none()
+    {
+        return Err(
+            "--out-counts, --out-exon-counts, --out-ir, and --out-dog require --gtf <genes.gtf>"
+                .to_owned(),
+        );
     }
     Ok(())
+}
+
+fn requires_gtf(opts: &AlignOpts) -> bool {
+    opts.out_counts.is_some()
+        || opts.out_exon_counts.is_some()
+        || opts.out_ir.is_some()
+        || opts.out_dog.is_some()
+}
+
+fn has_sr_outputs(opts: &AlignOpts) -> bool {
+    [
+        &opts.out_fraser,
+        &opts.out_counts,
+        &opts.out_bedgraph,
+        &opts.out_exon_counts,
+        &opts.out_ir,
+        &opts.out_dog,
+        &opts.out_qc,
+        &opts.out_vcf,
+    ]
+    .into_iter()
+    .any(Option::is_some)
 }
 
 fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), String> {
@@ -310,32 +346,34 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
     if !has_sr_reads && opts.long_fqs.is_empty() {
         return Err("at least one --pair <r1> <r2>, --single <reads.fq.gz>, or --long <reads.fq.gz> is required".to_owned());
     }
+    if !opts.long_fqs.is_empty() && opts.out_phased_vcf.is_none() {
+        opts.out_phased_vcf = opts.out_vcf.take();
+    }
     if has_sr_reads && (opts.out_phased_vcf.is_some() || opts.out_asj.is_some()) {
         return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
     }
-    if (opts.out_counts.is_some() || opts.out_exon_counts.is_some()) && opts.gtf.is_none() {
-        return Err("--out-counts and --out-exon-counts require --gtf <genes.gtf>".to_owned());
+    if requires_gtf(opts) && opts.gtf.is_none() {
+        return Err(
+            "--out-counts, --out-exon-counts, --out-ir, and --out-dog require --gtf <genes.gtf>"
+                .to_owned(),
+        );
     }
-    let has_sr_outs = opts.out_fraser.is_some()
-        || opts.out_counts.is_some()
-        || opts.out_bedgraph.is_some()
-        || opts.out_exon_counts.is_some()
-        || opts.out_qc.is_some();
+    let has_sr_outs = has_sr_outputs(opts);
     if !opts.long_fqs.is_empty() && has_sr_outs {
-        return Err("--out-fraser, --out-counts, --out-bedgraph, --out-exon-counts, and --out-qc require short-read (--pair/--single) mode".to_owned());
+        return Err("--out-fraser, --out-counts, --out-bedgraph, --out-exon-counts, --out-ir, --out-dog, and --out-qc require short-read (--pair/--single) mode".to_owned());
     }
     if !opts.long_fqs.is_empty() && (opts.out_bam.is_some() || opts.out_cram.is_some()) {
         return Err(
             "--long alignment emits SAM; .bam/.cram output is not supported for --long".to_owned(),
         );
     }
-    let has_any_out = opts.out_sam.is_some()
+    if !(opts.out_sam.is_some()
         || opts.out_bam.is_some()
         || opts.out_cram.is_some()
         || has_sr_outs
         || opts.out_phased_vcf.is_some()
-        || opts.out_asj.is_some();
-    if !has_any_out {
+        || opts.out_asj.is_some())
+    {
         let stdout_p = PathBuf::from("/dev/stdout");
         opts.out_sam = Some(stdout_p.clone());
         opts.out_alignment = Some(stdout_p);
@@ -405,8 +443,11 @@ fn apply_one_align_flag(
         "--out-exon-counts" => {
             opts.out_exon_counts = Some(PathBuf::from(next_val(args, i, &flag)?));
         }
+        "--out-ir" => opts.out_ir = Some(PathBuf::from(next_val(args, i, &flag)?)),
+        "--out-dog" => opts.out_dog = Some(PathBuf::from(next_val(args, i, &flag)?)),
         "--out-qc" => opts.out_qc = Some(PathBuf::from(next_val(args, i, &flag)?)),
-        "--out-phased-vcf" | "--out-vcf" => {
+        "--out-vcf" => opts.out_vcf = Some(PathBuf::from(next_val(args, i, &flag)?)),
+        "--out-phased-vcf" => {
             opts.out_phased_vcf = Some(PathBuf::from(next_val(args, i, &flag)?));
         }
         "--out-asj" => opts.out_asj = Some(PathBuf::from(next_val(args, i, &flag)?)),
@@ -423,11 +464,14 @@ fn prepare_align_output_paths(opts: &AlignOpts) -> Result<Vec<&Path>, EvalError>
         opts.out_sam.as_deref(),
         opts.out_bam.as_deref(),
         opts.out_cram.as_deref(),
+        opts.out_vcf.as_deref(),
         opts.out_phased_vcf.as_deref(),
         opts.out_fraser.as_deref(),
         opts.out_counts.as_deref(),
         opts.out_bedgraph.as_deref(),
         opts.out_exon_counts.as_deref(),
+        opts.out_ir.as_deref(),
+        opts.out_dog.as_deref(),
         opts.out_qc.as_deref(),
         opts.out_asj.as_deref(),
     ]
@@ -526,7 +570,10 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         out_counts: opts.out_counts.clone(),
         out_bedgraph: opts.out_bedgraph.clone(),
         out_exon_counts: opts.out_exon_counts.clone(),
+        out_ir: opts.out_ir.clone(),
+        out_dog: opts.out_dog.clone(),
         out_qc: opts.out_qc.clone(),
+        out_vcf: opts.out_vcf.clone(),
         save_index: None,
     };
     let (_, mut records) = run_custom_genome_benchmark(&spec)?;
@@ -778,6 +825,7 @@ mod tests {
             dir.join("exons.tsv"),
             dir.join("qc.json"),
         );
+        let (ir_p, dog_p, vcf_p) = (dir.join("ir.tsv"), dir.join("dog.tsv"), dir.join("sr.vcf"));
         let seq = concat!(
             "ACGTTGCAACGTTGCAAGCCGGTTAGCCGGTTAATTCCGGAATTCCGGCTAGCTGACTAGCTGA",
             "TCGATCGATCGATCGAGGCCAATTGGCCAATTCCGGAATTCCGGAATTGCATGCATGCATGCAT",
@@ -793,7 +841,7 @@ mod tests {
         let q1 = "I".repeat(80);
         fs::write(&fq, format!("@se1\n{r1}\n+\n{q1}\n"))?;
         let raw_args = format!(
-            "--fasta {} --gtf {} --single {} --out-sam {} --out-bam {} --out-bedgraph {} --out-exon-counts {} --out-qc {}",
+            "--fasta {} --gtf {} --single {} --out-sam {} --out-bam {} --out-bedgraph {} --out-exon-counts {} --out-ir {} --out-dog {} --out-qc {} --out-vcf {}",
             fa.display(),
             gtf.display(),
             fq.display(),
@@ -801,7 +849,10 @@ mod tests {
             bam_p.display(),
             bg_p.display(),
             ex_p.display(),
-            qc_p.display()
+            ir_p.display(),
+            dog_p.display(),
+            qc_p.display(),
+            vcf_p.display()
         );
         let args: Vec<String> = raw_args.split_whitespace().map(str::to_owned).collect();
         let opts = parse_align_args(&args).map_err(io::Error::other)?;
@@ -809,6 +860,8 @@ mod tests {
         let sam_txt = fs::read_to_string(&sam_p)?;
         assert!(sam_txt.contains("\nse1\t0\tchr1\t1\t"));
         assert!(bam_p.exists() && bg_p.exists() && ex_p.exists() && qc_p.exists());
+        assert!(ir_p.exists() && dog_p.exists() && vcf_p.exists());
+        assert!(fs::read_to_string(&vcf_p)?.contains("##fileformat=VCFv4.2"));
         assert!(fs::read_to_string(&bg_p)?.contains("chr1\t0\t80\t1"));
         assert!(fs::read_to_string(&ex_p)?.contains("chr1\t0\t128\t+\tENSG1\tG1\t128\t80\t80"));
         assert!(fs::read_to_string(&qc_p)?.contains("\"total_reads\": 1"));

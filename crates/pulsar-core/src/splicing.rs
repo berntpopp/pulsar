@@ -105,11 +105,8 @@ impl PackedJunctionKey {
     /// # Examples
     /// ```
     /// use pulsar_core::splicing::{PackedJunctionKey, SpliceStrand};
-    ///
     /// let key = PackedJunctionKey::new(1, 10_000, 12_500, SpliceStrand::Forward).unwrap();
-    /// assert_eq!(key.chrom_id(), 1);
-    /// assert_eq!(key.donor_pos(), 10_000);
-    /// assert_eq!(key.acceptor_pos(), 12_500);
+    /// assert_eq!((key.chrom_id(), key.donor_pos(), key.acceptor_pos()), (1, 10_000, 12_500));
     /// assert_eq!(key.strand(), SpliceStrand::Forward);
     /// ```
     #[inline]
@@ -606,6 +603,13 @@ pub fn call_fraser2_cohort_outliers(
     cohort: &[ReducedSpliceTensor],
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2CohortOutlier> {
+    filter_cohort_outliers(evaluate_cohort_tested_junctions(cohort, cfg), cfg)
+}
+
+pub(crate) fn evaluate_cohort_tested_junctions(
+    cohort: &[ReducedSpliceTensor],
+    cfg: &Fraser2OutlierConfig,
+) -> Vec<Fraser2CohortOutlier> {
     if cohort.len() < 3 {
         return Vec::new();
     }
@@ -625,16 +629,20 @@ pub fn call_fraser2_cohort_outliers(
                 .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount)),
         );
     });
-    apply_bh_fdr_and_filter(&mut tested, cfg)
+    populate_global_bh_fdr(&mut tested);
+    tested
 }
 
 /// Recompute leave-one-out exact Beta-Binomial cohort outliers directly from [`Fraser2JaccardRow`] tables.
-///
-/// Note: zero-split samples can only recover `unsplit_donor`/`unsplit_acceptor` if another junction
-/// in that sample shares the donor or acceptor; use [`call_fraser2_cohort_outliers`] when full
-/// [`ReducedSpliceTensor::unsplit_at`] site coverage is required.
 #[must_use]
 pub fn recompute_cohort_leave_one_out_beta_binomial(
+    cohort_rows: &[Vec<Fraser2JaccardRow>],
+    cfg: &Fraser2Config,
+) -> Vec<Fraser2CohortOutlier> {
+    filter_cohort_outliers(evaluate_cohort_rows_tested_junctions(cohort_rows, cfg), cfg)
+}
+
+pub(crate) fn evaluate_cohort_rows_tested_junctions(
     cohort_rows: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2Config,
 ) -> Vec<Fraser2CohortOutlier> {
@@ -656,36 +664,33 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
         cohort_rows
     };
     let mut cursor = CohortRowCursor::new(cohort_rows);
-    let mut keys: Vec<PackedJunctionKey> = cohort_rows
-        .iter()
-        .flat_map(|rows| rows.iter().map(|r| r.key))
-        .collect();
+    let mut keys: Vec<PackedJunctionKey> = cohort_rows.iter().flatten().map(|r| r.key).collect();
     keys.sort_unstable();
     keys.dedup();
     let mut tested = Vec::new();
     evaluate_cohort_keys_with_svd(&keys, cohort_rows.len(), cfg, &mut tested, |key, buf| {
         cursor.fill_at_key(key, cfg.pseudocount, buf);
     });
-    apply_bh_fdr_and_filter(&mut tested, cfg)
+    populate_global_bh_fdr(&mut tested);
+    tested
 }
 
-fn apply_bh_fdr_and_filter(
-    tested: &mut [Fraser2CohortOutlier],
-    cfg: &Fraser2OutlierConfig,
-) -> Vec<Fraser2CohortOutlier> {
+fn populate_global_bh_fdr(tested: &mut [Fraser2CohortOutlier]) {
     tested.sort_unstable_by(|a, b| {
         a.p_value
             .total_cmp(&b.p_value)
-            .then_with(|| a.sample_idx.cmp(&b.sample_idx))
-            .then_with(|| a.row.key.cmp(&b.row.key))
+            .then_with(|| (a.sample_idx, a.row.key).cmp(&(b.sample_idx, b.row.key)))
     });
     let p_vals: Vec<f64> = tested.iter().map(|o| o.p_value).collect();
     for (item, q) in tested.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
         item.padj_fdr = q;
     }
+}
+
+fn filter_cohort_outliers(
+    mut tested: Vec<Fraser2CohortOutlier>,
+    cfg: &Fraser2OutlierConfig,
+) -> Vec<Fraser2CohortOutlier> {
+    tested.retain(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard);
     tested
-        .iter()
-        .copied()
-        .filter(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard)
-        .collect()
 }

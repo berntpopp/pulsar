@@ -13,9 +13,11 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::coverage::{
     CoverageAccumulator, build_disjoint_exons, format_bedgraph, format_disjoint_exon_tsv,
+    format_region_coverage_tsv,
 };
 use pulsar_core::qc::QcAccumulator;
 use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
+use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig, format_short_read_vcf};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_min::{StreamingBamWriter, write_paired_bam_file_with_rg_and_cl};
 use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
@@ -225,7 +227,10 @@ pub struct CustomGenomeBenchSpec {
     pub out_counts: Option<PathBuf>,
     pub out_bedgraph: Option<PathBuf>,
     pub out_exon_counts: Option<PathBuf>,
+    pub out_ir: Option<PathBuf>,
+    pub out_dog: Option<PathBuf>,
     pub out_qc: Option<PathBuf>,
+    pub out_vcf: Option<PathBuf>,
     pub save_index: Option<PathBuf>,
 }
 
@@ -347,15 +352,66 @@ fn append_to_bam_batch(
     Ok(())
 }
 
-type StreamOut = (
-    AlignBatchSummary,
+type StreamAccumulators = (
     Option<CoverageAccumulator>,
     Option<QcAccumulator>,
+    Option<ShortReadVcfAccumulator>,
 );
+
+type StreamOut = (AlignBatchSummary, StreamAccumulators);
+
+fn init_stream_accumulators(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    snps: &[IndexSnp],
+) -> StreamAccumulators {
+    let need_cov = spec.out_bedgraph.is_some()
+        || spec.out_exon_counts.is_some()
+        || spec.out_ir.is_some()
+        || spec.out_dog.is_some()
+        || spec.out_qc.is_some();
+    let cov_acc = need_cov.then(|| CoverageAccumulator::new(index.chroms.len()));
+    let qc_acc = spec
+        .out_qc
+        .is_some()
+        .then(|| QcAccumulator::new(index.chroms.len()));
+    let vcf_acc = spec
+        .out_vcf
+        .is_some()
+        .then(|| ShortReadVcfAccumulator::from_target_snps(&index.chroms, snps));
+    (cov_acc, qc_acc, vcf_acc)
+}
+
+fn record_stream_chunk(
+    accs: &mut StreamAccumulators,
+    index: &VariantSplicedIndex,
+    chunk: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+) {
+    if let Some(c) = &mut accs.0 {
+        c.record_mates(mates);
+    }
+    if let Some(q) = &mut accs.1 {
+        q.record_chunk(chunk.len(), mates, |i| {
+            (chunk[i].r1, &chunk[i].q1, chunk[i].r2, &chunk[i].q2)
+        });
+    }
+    if let Some(v) = &mut accs.2 {
+        for (p, (m1, m2)) in chunk.iter().zip(mates) {
+            v.observe_pair(
+                &index.chroms,
+                (m1.as_ref(), m2.as_ref()),
+                (&p.r1, &p.r2),
+                (&p.q1, &p.q2),
+            );
+        }
+    }
+}
 
 fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
+    snps: &[IndexSnp],
 ) -> Result<StreamOut, EvalError> {
     let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     let rg_id = rg.and_then(extract_rg_id);
@@ -365,13 +421,7 @@ fn stream_align_and_write_outputs(
         .map(|p| open_sam_writer(p, &index.chroms, rg, pg).map(|w| (p, w)))
         .transpose()?;
     let chr_names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
-    let need_cov =
-        spec.out_bedgraph.is_some() || spec.out_exon_counts.is_some() || spec.out_qc.is_some();
-    let mut cov_acc = need_cov.then(|| CoverageAccumulator::new(index.chroms.len()));
-    let mut qc_acc = spec
-        .out_qc
-        .is_some()
-        .then(|| QcAccumulator::new(index.chroms.len()));
+    let mut accs = init_stream_accumulators(spec, index, snps);
     let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
     let mut stream = PairedStreamState::new(&spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
@@ -380,14 +430,7 @@ fn stream_align_and_write_outputs(
         pairs_2bit.clear();
         pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
         stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
-        if let Some(c) = &mut cov_acc {
-            c.record_mates(&mates);
-        }
-        if let Some(q) = &mut qc_acc {
-            q.record_chunk(chunk.len(), &mates, |i| {
-                (chunk[i].r1, &chunk[i].q1, chunk[i].r2, &chunk[i].q2)
-            });
-        }
+        record_stream_chunk(&mut accs, index, chunk, &mates);
         let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
         write_chunk_to_sam(
             sam_target,
@@ -415,21 +458,33 @@ fn stream_align_and_write_outputs(
     if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam_state.2) {
         w.finish().map_err(|s| io_file_err(bam_p, s))?;
     }
-    Ok((stream.finish(index, &spec.align_cfg), cov_acc, qc_acc))
+    Ok((stream.finish(index, &spec.align_cfg), accs))
 }
 
 fn write_monorail_coverage_and_qc(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     q_txs: &[QuantTranscript],
-    cov_acc: Option<CoverageAccumulator>,
-    qc_acc: Option<QcAccumulator>,
+    (cov_acc, qc_acc, vcf_acc): StreamAccumulators,
 ) -> Result<(), EvalError> {
+    if let (Some(vcf_p), Some(v)) = (&spec.out_vcf, vcf_acc) {
+        let recs = v.finish(&index.chroms, &ShortVcfConfig::default());
+        let contigs: Vec<(String, usize)> = index
+            .chroms
+            .iter()
+            .map(|c| (c.name.clone(), c.ref_seq.len()))
+            .collect();
+        write_text_file(vcf_p, &format_short_read_vcf(&recs, &contigs, "SAMPLE_1"))?;
+    }
     let Some(c) = cov_acc else {
         return Ok(());
     };
     let chr_names: Vec<&str> = index.chroms.iter().map(|ch| ch.name.as_str()).collect();
-    let disjoint = if spec.out_exon_counts.is_some() || spec.out_qc.is_some() {
+    let need_disjoint = spec.out_exon_counts.is_some()
+        || spec.out_ir.is_some()
+        || spec.out_dog.is_some()
+        || spec.out_qc.is_some();
+    let disjoint = if need_disjoint {
         build_disjoint_exons(index.chroms.len(), q_txs)
     } else {
         Vec::new()
@@ -442,6 +497,18 @@ fn write_monorail_coverage_and_qc(
         write_text_file(
             ex_p,
             &format_disjoint_exon_tsv(&cov.exon_coverage, &chr_names),
+        )?;
+    }
+    if let Some(ir_p) = &spec.out_ir {
+        write_text_file(
+            ir_p,
+            &format_region_coverage_tsv(&cov.intron_retention, &chr_names),
+        )?;
+    }
+    if let Some(dog_p) = &spec.out_dog {
+        write_text_file(
+            dog_p,
+            &format_region_coverage_tsv(&cov.dog_readthrough, &chr_names),
         )?;
     }
     if let (Some(qc_p), Some(q)) = (&spec.out_qc, qc_acc) {
@@ -553,7 +620,7 @@ pub fn run_custom_genome_benchmark(
         (spec.primary_only, spec.low_mem),
     )?;
     let t1 = Instant::now();
-    let (summary, cov_acc, qc_acc) = stream_align_and_write_outputs(spec, &loaded.index)?;
+    let (summary, accs) = stream_align_and_write_outputs(spec, &loaded.index, &loaded.snps)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records =
         build_splicing_records_and_save_index(spec, &loaded.index, &loaded.snps, &summary)?;
@@ -564,7 +631,7 @@ pub fn run_custom_genome_benchmark(
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
     }
-    write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, cov_acc, qc_acc)?;
+    write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, accs)?;
     Ok((
         build_bench_report(
             &loaded.index,

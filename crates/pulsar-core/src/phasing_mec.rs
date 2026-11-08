@@ -544,7 +544,7 @@ fn summarize_component(
 }
 
 type JuncIncMap = FxHashMap<(u8, u32, u32, u32), (u32, u32, SpliceStrand)>;
-type PhasedReadSpan = (HaplotypeTag, u32, u32, Vec<(u32, u32)>);
+type PhasedReadSpan = (HaplotypeTag, u32, u32, Vec<(u32, u32)>, Vec<(u32, u32)>);
 type PsReadSpanMap = FxHashMap<(u8, u32), Vec<PhasedReadSpan>>;
 
 pub(crate) fn compute_asj_table(
@@ -626,10 +626,11 @@ fn collect_phased_junction_counts(
             e.0 += u32::from(htag == HaplotypeTag::AltH1);
             e.1 += u32::from(htag != HaplotypeTag::AltH1);
         }
+        let spans: Vec<(u32, u32)> = aln.spans.iter().map(|s| (s.start, s.end)).collect();
         ps_reads
             .entry((aln.chrom_id, ps))
             .or_default()
-            .push((htag, aln.start, aln.end, jlist));
+            .push((htag, aln.start, aln.end, jlist, spans));
     }
     (junc_inc, ps_reads)
 }
@@ -640,8 +641,14 @@ fn count_exclusion_reads(
     (d, a): (u32, u32),
 ) -> (u32, u32) {
     let (mut h1_exc, mut h2_exc) = (0u32, 0u32);
-    for (htag, r_start, r_end, jlist) in ps_reads.get(&key).into_iter().flatten() {
-        if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) {
+    for (htag, r_start, r_end, jlist, spans) in ps_reads.get(&key).into_iter().flatten() {
+        let crosses_boundary = spans
+            .iter()
+            .any(|&(s_start, s_end)| (s_start <= d && s_end > d) || (s_start < a && s_end >= a))
+            || jlist
+                .iter()
+                .any(|&(jd, ja)| (jd <= d && ja >= a) || jd == d || ja == a);
+        if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) && crosses_boundary {
             h1_exc += u32::from(*htag == HaplotypeTag::AltH1);
             h2_exc += u32::from(*htag != HaplotypeTag::AltH1);
         }

@@ -149,9 +149,9 @@ fn try_main() -> Result<(), CliError> {
 const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--primary-only] [--low-mem] -o <out.pidx>\n  \
-     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--low-mem] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-qc <out.json>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
+     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--low-mem] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>]\n  \
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-qc <out.json>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
+     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar ga4gh-header <fasta>\n\n\
      Note: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
      (round-tripped via pulsar_io::cram::read_cram_to_observations)."
@@ -203,7 +203,10 @@ fn apply_bench_spec_flag(
         "--out-counts" => spec.out_counts = Some(next_arg_path(args, idx, flag)?),
         "--out-bedgraph" => spec.out_bedgraph = Some(next_arg_path(args, idx, flag)?),
         "--out-exon-counts" => spec.out_exon_counts = Some(next_arg_path(args, idx, flag)?),
+        "--out-ir" => spec.out_ir = Some(next_arg_path(args, idx, flag)?),
+        "--out-dog" => spec.out_dog = Some(next_arg_path(args, idx, flag)?),
         "--out-qc" => spec.out_qc = Some(next_arg_path(args, idx, flag)?),
+        "--out-vcf" => spec.out_vcf = Some(next_arg_path(args, idx, flag)?),
         "--index" => spec.prebuilt_pidx = Some(next_arg_path(args, idx, flag)?),
         "--save-index" => spec.save_index = Some(next_arg_path(args, idx, flag)?),
         "--single" | "-U" => spec.fastq_singles.push(next_arg_path(args, idx, flag)?),
@@ -259,6 +262,34 @@ pub(crate) fn parse_bench_args(
     Ok((spec, extras, json_out))
 }
 
+fn collect_bench_outputs(
+    spec: &CustomGenomeBenchSpec,
+    extras: &LongBenchExtras,
+    json_out: Option<&PathBuf>,
+) -> Vec<PathBuf> {
+    [
+        json_out,
+        spec.out_sam.as_ref(),
+        spec.out_bam.as_ref(),
+        spec.out_cram.as_ref(),
+        spec.out_fraser.as_ref(),
+        spec.out_counts.as_ref(),
+        spec.out_bedgraph.as_ref(),
+        spec.out_exon_counts.as_ref(),
+        spec.out_ir.as_ref(),
+        spec.out_dog.as_ref(),
+        spec.out_qc.as_ref(),
+        spec.out_vcf.as_ref(),
+        spec.save_index.as_ref(),
+        extras.out_phased_vcf.as_ref(),
+        extras.out_asj.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect()
+}
+
 fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
     if args
         .first()
@@ -267,24 +298,7 @@ fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
         return run_smoke_cmd(args);
     }
     let (spec, extras, json_out) = parse_bench_args(args)?;
-    let outputs: Vec<PathBuf> = [
-        &json_out,
-        &spec.out_sam,
-        &spec.out_bam,
-        &spec.out_cram,
-        &spec.out_fraser,
-        &spec.out_counts,
-        &spec.out_bedgraph,
-        &spec.out_exon_counts,
-        &spec.out_qc,
-        &spec.save_index,
-        &extras.out_phased_vcf,
-        &extras.out_asj,
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .collect();
+    let outputs = collect_bench_outputs(&spec, &extras, json_out.as_ref());
     if outputs.iter().any(|p| provenance::is_results_path(p)) {
         provenance::enforce_clean_benchmark_tree(extras.allow_dirty)?;
     }
