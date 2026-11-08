@@ -682,14 +682,10 @@ mod tests {
     fn rescue_5p_terminal_skips_negative_expected_read_offset() {
         let chr = IndexedChrom {
             name: "c".into(),
-            flat_offset: 0,
             ref_seq: vec![b'C'; 600],
-            alt_seq: vec![],
-            blocks: vec![],
-            het_snps: vec![],
-            n_runs: vec![],
             annotated_donors: vec![(112, 300, SpliceStrand::Forward)],
             annotated_acceptors: vec![(300, 112, SpliceStrand::Forward)],
+            ..IndexedChrom::default()
         };
         let (mut aln, sp) = (LongReadAlignment::default(), AlignedSpan::new(350, 440, 90));
         (aln.q_start, aln.q_end, aln.spans) = (10, 100, vec![sp]);
@@ -704,14 +700,8 @@ mod tests {
         ref_seq[1498..1500].copy_from_slice(b"AG");
         let chr = IndexedChrom {
             name: "chr1".into(),
-            flat_offset: 0,
             ref_seq,
-            alt_seq: vec![],
-            blocks: vec![],
-            het_snps: vec![],
-            n_runs: vec![],
-            annotated_donors: vec![],
-            annotated_acceptors: vec![],
+            ..IndexedChrom::default()
         };
         let read = vec![b'A'; 100];
         // Pass overlapping read anchors: r1 = 60, r2 = 40 (r1 > r2), centered around r_mid = 50

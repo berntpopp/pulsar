@@ -12,6 +12,7 @@ use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
+use crate::phasing_model::{PSEUDO_LONG_STRANDED, is_pseudo_long_score};
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
@@ -162,14 +163,18 @@ fn scan_read_indel_windows(
     let ref_seq = &chr.ref_seq;
     let mut q_cursor = aln.q_start as usize;
     for (s_idx, span) in aln.spans.iter().enumerate() {
-        let exon_len = (span.end - span.start) as usize;
+        let (exon_len, q_next_span) = (
+            (span.end - span.start) as usize,
+            (q_cursor + span.q_len() as usize).min(seq.len()),
+        );
         if exon_len < 28 || q_cursor + 20 >= seq.len() {
-            q_cursor = (q_cursor + exon_len).min(seq.len());
+            q_cursor = q_next_span;
             continue;
         }
-        let Some(mut q_cur) = anchor_start(ref_seq, seq, span.start as usize, q_cursor, s_idx == 0)
+        let is_first = s_idx == 0 && !is_pseudo_long_score(aln.dp_score);
+        let Some(mut q_cur) = anchor_start(ref_seq, seq, span.start as usize, q_cursor, is_first)
         else {
-            q_cursor = (q_cursor + exon_len).min(seq.len());
+            q_cursor = q_next_span;
             continue;
         };
         let mut r_cur = span.start as usize;
@@ -198,10 +203,12 @@ fn scan_read_indel_windows(
                 strand,
                 hits,
             );
-            r_cur = r_next;
-            q_cur = q_next;
+            (r_cur, q_cur) = (r_next, q_next);
         }
-        q_cursor = (q_cur + r_end.saturating_sub(r_cur)).min(seq.len());
+        q_cursor = [
+            (q_cur + r_end.saturating_sub(r_cur)).min(seq.len()),
+            q_next_span,
+        ][usize::from(is_pseudo_long_score(aln.dp_score))];
     }
 }
 
@@ -449,6 +456,12 @@ fn anchor_start(
     q_hint: usize,
     is_first: bool,
 ) -> Option<usize> {
+    if r_start + 9 <= ref_seq.len()
+        && q_hint + 9 <= seq.len()
+        && seq[q_hint..q_hint + 9].eq_ignore_ascii_case(&ref_seq[r_start..r_start + 9])
+    {
+        return Some(q_hint);
+    }
     let lo = q_hint.saturating_sub(20);
     let hi = q_hint + if is_first { 320 } else { 32 };
     find_9mer_in_window(ref_seq, seq, r_start, (lo, hi))
@@ -471,6 +484,9 @@ pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) 
                 return st;
             }
         }
+    }
+    if aln.dp_score == PSEUDO_LONG_STRANDED {
+        return [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(aln.is_rc)];
     }
     SpliceStrand::Unknown
 }

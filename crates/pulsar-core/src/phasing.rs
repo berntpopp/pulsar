@@ -1,11 +1,5 @@
 //! Native VCF-free RNA-seq heterozygous SNP discovery, `ADAR` `A-to-I` editing discrimination,
-//! read-backed bipartite `MEC`/Max-Cut haplotype phasing (`PS:i`, `HP:i`), and Allele-Specific
-//! Splicing (`ASJ`) & Expression (`ASE`) calling.
-
-use rayon::prelude::*;
-use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
-
+//! read-backed bipartite `MEC`/Max-Cut haplotype phasing (`PS:i`, `HP:i`), and `ASJ`/`ASE` calling.
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::{find_9mer_in_window, orient_seq};
@@ -16,11 +10,17 @@ use crate::phasing_mec::{
     compute_asj_table, prune_unlinked_read_tags, solve_phase_sets_and_tag_reads,
     try_build_hom_alt_variant,
 };
+pub use crate::phasing_model::{
+    LearnedVariantModel, PSEUDO_LONG_STRANDED, PSEUDO_LONG_UNSTRANDED, PlatformPreset,
+    VariantFeatureVector, calibrate_phasing_report, is_pseudo_long_score, pair_to_pseudo_long,
+};
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
 use crate::stats::compute_het_gq;
-
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 /// Mechanistic classification of a discovered transcriptomic variant site.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VariantClass {
@@ -279,7 +279,7 @@ fn build_oriented_reads<'a, S: AsRef<[u8]> + Sync + 'a>(
             a.as_ref()
                 .filter(|x| x.mapq >= 15)
                 .map_or(std::borrow::Cow::Borrowed(&[][..]), |x| {
-                    orient_seq(r.as_ref(), x.is_rc)
+                    orient_seq(r.as_ref(), x.is_rc && !is_pseudo_long_score(x.dp_score))
                 })
         })
         .collect()
@@ -358,19 +358,25 @@ fn scan_read_exon_mismatches(
     (strand, sj_margin, allow_pair): (SpliceStrand, u32, bool),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) {
-    let (mut q_est, n_spans, sj_m) = (aln.q_start as usize, aln.spans.len(), sj_margin as usize);
+    let (mut q_est, n_spans, sj_m, pseudo) = (
+        aln.q_start as usize,
+        aln.spans.len(),
+        sj_margin as usize,
+        is_pseudo_long_score(aln.dp_score),
+    );
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
-        let sp_len = sp.end.saturating_sub(sp.start) as usize;
-        let Some(q0) = anchor_exon_start(chr, seq, sp, q_est, sp_idx == 0) else {
+        let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0 && !pseudo);
+        let Some(q0) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
             q_est = q_est.saturating_add(sp_len);
             continue;
         };
         let (lo_m, hi_m) = (
-            if sp_idx == 0 { 4 } else { sj_m },
-            if sp_idx + 1 == n_spans { 4 } else { sj_m },
+            [sj_m, 4][usize::from(sp_idx == 0)],
+            [sj_m, 4][usize::from(sp_idx + 1 == n_spans)],
         );
         let ctx = (aln.chrom_id, strand, allow_pair);
-        q_est = scan_anchored_exon(chr, seq, ctx, (sp, q0, lo_m, hi_m), map);
+        let q_end = scan_anchored_exon(chr, seq, ctx, (sp, q0, lo_m, hi_m), map);
+        q_est = [q_end, q_est.saturating_add(sp_len)][usize::from(pseudo)];
     }
 }
 
@@ -431,13 +437,8 @@ fn reanchor_ahead(
         .step_by(12)
         .take_while(|&s| g + s + 9 <= g_end)
         .find_map(|s| {
-            find_9mer_in_window(
-                &chr.ref_seq,
-                seq,
-                g + s,
-                ((q + s).saturating_sub(24), q + s + 24),
-            )
-            .map(|nq| (nq, g + s))
+            let win = ((q + s).saturating_sub(24), q + s + 24);
+            find_9mer_in_window(&chr.ref_seq, seq, g + s, win).map(|nq| (nq, g + s))
         })
 }
 
@@ -451,7 +452,7 @@ fn anchor_exon_start(
     let (g_start, g_end) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
     let (lo, hi) = (
         q_est.saturating_sub(96),
-        (q_est + if is_first { 320 } else { 160 }).min(seq.len().saturating_sub(8)),
+        (q_est + [160, 320][usize::from(is_first)]).min(seq.len().saturating_sub(8)),
     );
     if g_end.saturating_sub(g_start) < 8 || seq.len() < 8 || lo > hi {
         return None;
@@ -460,7 +461,10 @@ fn anchor_exon_start(
         .step_by(6)
         .take_while(|&d| g_start + d + 8 <= g_end)
     {
-        let target = &chr.ref_seq[g_start + d..g_start + d + 8];
+        let (target, qe) = (&chr.ref_seq[g_start + d..g_start + d + 8], q_est + d);
+        if qe + 8 <= seq.len() && seq[qe..qe + 8].eq_ignore_ascii_case(target) {
+            return Some(q_est);
+        }
         if let Some(q) = (lo..=hi).find(|&q| q >= d && seq[q..q + 8].eq_ignore_ascii_case(target)) {
             return Some(q - d);
         }
@@ -475,26 +479,19 @@ fn try_indel_resync(
     g: usize,
     g_end: usize,
 ) -> Option<(usize, usize)> {
-    let r = &chr.ref_seq;
-    for s in 1..=5usize {
-        if g + s + 5 <= g_end
+    let (r, eq) = (&chr.ref_seq, |a: &[u8], b: &[u8]| a.eq_ignore_ascii_case(b));
+    if let Some(s) = (1..=5usize).find(|&s| {
+        g + s + 5 <= g_end
             && q + s + 5 <= seq.len()
-            && seq[q + s..q + s + 5].eq_ignore_ascii_case(&r[g + s..g + s + 5])
-        {
-            return Some((q + s, g + s));
-        }
+            && eq(&seq[q + s..q + s + 5], &r[g + s..g + s + 5])
+    }) {
+        return Some((q + s, g + s));
     }
     for h in 1..=8usize {
-        if g + h + 6 <= g_end
-            && q + 6 <= seq.len()
-            && seq[q..q + 6].eq_ignore_ascii_case(&r[g + h..g + h + 6])
-        {
+        if g + h + 6 <= g_end && q + 6 <= seq.len() && eq(&seq[q..q + 6], &r[g + h..g + h + 6]) {
             return Some((q, g + h));
         }
-        if q + h + 6 <= seq.len()
-            && g + 6 <= g_end
-            && seq[q + h..q + h + 6].eq_ignore_ascii_case(&r[g..g + 6])
-        {
+        if q + h + 6 <= seq.len() && g + 6 <= g_end && eq(&seq[q + h..q + h + 6], &r[g..g + 6]) {
             return Some((q + h, g));
         }
     }
@@ -620,10 +617,14 @@ fn probe_read_at_candidates(
     (cand_sites, sj_margin): (&[(u8, u32, u8, SpliceStrand)], u32),
     emit: &mut dyn FnMut(usize, bool),
 ) {
-    let (mut q_est, n_spans) = (aln.q_start as usize, aln.spans.len());
+    let (mut q_est, n_spans, pseudo) = (
+        aln.q_start as usize,
+        aln.spans.len(),
+        is_pseudo_long_score(aln.dp_score),
+    );
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
-        let sp_len = sp.end.saturating_sub(sp.start) as usize;
-        let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, sp_idx == 0) else {
+        let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0 && !pseudo);
+        let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
             q_est = q_est.saturating_add(sp_len);
             continue;
         };
@@ -653,7 +654,7 @@ fn probe_read_at_candidates(
                 emit(i, a);
             }
         }
-        q_est = q_start.saturating_add(sp_len);
+        q_est = [q_start, q_est][usize::from(pseudo)].saturating_add(sp_len);
     }
 }
 

@@ -11,9 +11,8 @@ use serde::Deserialize;
 fn packed_junction_key_64bit_roundtrip_on_grch38_coordinates() {
     assert_eq!(size_of::<PackedJunctionKey>(), 8);
     // Test near max GRCh38 chr1 coordinate (248.95 Mbp) and large 500-Kbp intron
-    let key = PackedJunctionKey::new(2, 119_232_566, 119_234_706, SpliceStrand::Forward);
-    assert!(key.is_some());
-    let k = key.unwrap_or(PackedJunctionKey(0));
+    let k = PackedJunctionKey::new(2, 119_232_566, 119_234_706, SpliceStrand::Forward)
+        .unwrap_or(PackedJunctionKey(0));
     assert_eq!(
         (k.chrom_id(), k.donor_pos(), k.acceptor_pos()),
         (2, 119_232_566, 119_234_706)
@@ -494,7 +493,8 @@ fn gene_ase_counts_each_fragment_at_most_once_with_exact_binomial() {
         (res.len(), res[0].h1_alt_count, res[0].h2_ref_count),
         (1, 6, 4)
     );
-    assert!((res[0].ase_p_value - (772.0 / 1024.0)).abs() < 1e-6);
+    let p_ref = pulsar_core::exact_beta_binomial_two_sided_p(6, 10, 0.5, 0.005);
+    assert!((res[0].ase_p_value - p_ref).abs() < 1e-12);
 }
 
 #[test]

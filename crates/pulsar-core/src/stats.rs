@@ -143,6 +143,23 @@ pub fn estimate_beta_binomial_rho_from_slice(
     best_rho.clamp(1e-4, 0.5)
 }
 
+/// Approximate the two-sided standard normal tail probability `erfc(|z| / sqrt(2))`.
+#[inline]
+#[must_use]
+fn normal_two_sided_p(z: f64) -> f64 {
+    let x = z.abs() * core::f64::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.5 * x);
+    let poly = -1.265_512_23
+        + t * (1.000_023_68
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98
+                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+    (t * (-x * x + poly).exp()).clamp(0.0, 1.0)
+}
+
 /// Compute the exact two-sided Beta-Binomial p-value for `k` successes in `n` trials given `(mu, rho)`.
 #[must_use]
 pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
@@ -150,10 +167,33 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
         return 1.0;
     }
     let k_obs = k.min(n);
-    let p = mu.clamp(1e-6, 1.0 - 1e-6);
     let r = rho.clamp(1e-5, 0.99);
+    let nf = f64::from(n);
+    if (mu - 0.5).abs() <= 1e-12 {
+        let k_min = k_obs.min(n - k_obs);
+        if 2 * k_min == n {
+            return 1.0;
+        }
+        if k_min > 1024 && n > 2048 {
+            let var = 0.25 * nf * (1.0 + (nf - 1.0) * r);
+            let z = (f64::from(n - 2 * k_min) - 1.0).max(0.0) / (2.0 * var.sqrt());
+            return normal_two_sided_p(z);
+        }
+        let theta = (1.0 - r) / r;
+        let alpha = 0.5 * theta;
+        let mut lp =
+            ln_gamma(theta) - ln_gamma(alpha) + ln_gamma(nf + alpha) - ln_gamma(nf + theta);
+        let mut p_half = lp.exp();
+        for x in 0..k_min {
+            let xf = f64::from(x);
+            lp += (((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + alpha))).ln();
+            p_half += lp.exp();
+        }
+        return (2.0 * p_half).clamp(0.0, 1.0);
+    }
+    let p = mu.clamp(1e-6, 1.0 - 1e-6);
     let theta = (1.0 - r) / r;
-    let (alpha, beta, nf) = (p * theta, (1.0 - p) * theta, f64::from(n));
+    let (alpha, beta) = (p * theta, (1.0 - p) * theta);
     let ln_obs = beta_binomial_log_pmf(k_obs, n, alpha, beta);
     let tol = 1e-12 + ln_obs.abs() * 1e-9;
     let mut lp = ln_gamma(theta) - ln_gamma(beta) + ln_gamma(nf + beta) - ln_gamma(nf + theta);
@@ -170,19 +210,54 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     p_sum.clamp(0.0, 1.0)
 }
 
-/// Compute Benjamini-Hochberg step-up FDR-adjusted q-values for a slice of raw p-values.
-#[must_use]
 #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
-pub fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
+fn step_up_fdr(p_vals: &[f64], factor: f64) -> Vec<f64> {
     let m = p_vals.len();
     let mut order: Vec<usize> = (0..m).collect();
     order.sort_by(|&a, &b| p_vals[a].total_cmp(&p_vals[b]));
-    let (m_f, mut prev_q, mut q_vals) = (m as f64, 1.0_f64, vec![1.0_f64; m]);
+    let (scale, mut prev_q, mut q_vals) = ((m as f64) * factor, 1.0_f64, vec![1.0_f64; m]);
     for (rank_0b, &idx) in order.iter().enumerate().rev() {
-        prev_q = prev_q.min((p_vals[idx] * m_f / ((rank_0b + 1) as f64)).min(1.0));
+        prev_q = prev_q.min((p_vals[idx] * scale / ((rank_0b + 1) as f64)).min(1.0));
         q_vals[idx] = prev_q;
     }
     q_vals
+}
+
+/// Compute Benjamini-Hochberg step-up FDR-adjusted q-values for a slice of raw p-values.
+#[must_use]
+pub fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
+    step_up_fdr(p_vals, 1.0)
+}
+
+/// Compute Benjamini-Yekutieli step-up FDR-adjusted q-values under arbitrary dependence (`c(M) = sum_{i=1}^M 1/i`).
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
+pub fn benjamini_yekutieli_fdr(p_vals: &[f64]) -> Vec<f64> {
+    let c_m: f64 = (1..=p_vals.len()).map(|i| 1.0 / (i as f64)).sum();
+    step_up_fdr(p_vals, c_m.max(1.0))
+}
+
+/// Compute Holm-Bonferroni step-down FWER-adjusted p-values for a slice of raw p-values.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
+pub fn holm_bonferroni_fwer(p_vals: &[f64]) -> Vec<f64> {
+    let m = p_vals.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| p_vals[a].total_cmp(&p_vals[b]));
+    let (mut prev_p, mut adj) = (0.0_f64, vec![1.0_f64; m]);
+    for (rank_0b, &idx) in order.iter().enumerate() {
+        prev_p = prev_p.max((p_vals[idx] * ((m - rank_0b) as f64)).min(1.0));
+        adj[idx] = prev_p;
+    }
+    adj
+}
+
+/// Compute the `FRASER 2.0` within-gene Holm-Bonferroni minimum adjusted p-value across `k_tested` junctions.
+#[inline]
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "junction count fits in f64")]
+pub fn gene_holm_min_p(min_p: f64, k_tested: usize) -> f64 {
+    (min_p * (k_tested.max(1) as f64)).clamp(0.0, 1.0)
 }
 
 /// Compute the two-sided Student's t-distribution p-value via 128-point midpoint quadrature.
@@ -585,5 +660,29 @@ impl JunctionSvdStats {
             }
         }
         estimate_beta_binomial_rho_from_slice(&bg_adj, None, fallback_rho)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symmetric_beta_binomial_fast_paths_and_fdr_fwer_procedures() {
+        assert!(
+            (exact_beta_binomial_two_sided_p(250_000, 500_000, 0.5, 0.005) - 1.0).abs() < 1e-12
+        );
+        let p_deep = exact_beta_binomial_two_sided_p(500, 500_000, 0.5, 0.005);
+        assert!((0.0..1e-20).contains(&p_deep));
+        let p_norm = exact_beta_binomial_two_sided_p(1_200, 4_000, 0.5, 0.005);
+        assert!((1e-12..1e-6).contains(&p_norm));
+        let raw = [0.001, 0.02, 0.04, 0.50];
+        let bh = benjamini_hochberg_fdr(&raw);
+        let by = benjamini_yekutieli_fdr(&raw);
+        let holm = holm_bonferroni_fwer(&raw);
+        assert!((bh[0] - 0.004).abs() < 1e-12);
+        assert!((by[0] - 0.004 * (25.0 / 12.0)).abs() < 1e-12);
+        assert!((holm[0] - 0.004).abs() < 1e-12 && (holm[1] - 0.06).abs() < 1e-12);
+        assert!((gene_holm_min_p(0.002, 10) - 0.02).abs() < 1e-12);
     }
 }

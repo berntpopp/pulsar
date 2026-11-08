@@ -654,14 +654,10 @@ mod tests {
         let st = SpliceStrand::Forward;
         let chr = IndexedChrom {
             name: "c".into(),
-            flat_offset: 0,
             ref_seq: r.clone(),
-            alt_seq: vec![],
-            blocks: vec![],
-            het_snps: vec![],
-            n_runs: vec![],
             annotated_donors: vec![(1500, 4000, st)],
             annotated_acceptors: vec![(4000, 1500, st)],
+            ..IndexedChrom::default()
         };
         let ec = |r_start, r_end, g_start, g_end| ExonCluster {
             r_start,

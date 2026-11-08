@@ -128,7 +128,7 @@ pub struct VirtualTranscriptWindow {
 }
 
 /// Per-chromosome dual-allele sequence, 64B `RefAltCacheBlock` array, and sorted GTF splice sites.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct IndexedChrom {
     pub name: String,
     pub flat_offset: u32,
@@ -141,6 +141,8 @@ pub struct IndexedChrom {
     pub annotated_acceptors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted, deduplicated 0-based heterozygous SNP positions.
     pub het_snps: Vec<u32>,
+    /// Sorted, deduplicated 0-based homozygous alternate (`1/1`) SNP positions.
+    pub hom_alt_snps: Vec<u32>,
     /// Sorted half-open `[start, end)` runs of non-ACGT/N bases in `ref_seq`.
     pub n_runs: Vec<(u32, u32)>,
 }
@@ -210,16 +212,14 @@ impl VariantSplicedIndex {
     pub fn try_from_prebuilt_hash(
         contigs: &[IndexContig],
         snps: &[IndexSnp],
-        transcripts: &[IndexTranscript],
+        txs: &[IndexTranscript],
         hash_index: PulsarHashIndex,
         total_seeds: usize,
     ) -> Result<Self, IndexLimitError> {
-        Self::try_from_prebuilt_hash_and_blocks(
-            contigs,
-            snps,
-            transcripts,
-            hash_index,
-            total_seeds,
+        Self::try_from_prebuilt_owned(
+            contigs.to_vec(),
+            (snps, txs),
+            (hash_index, total_seeds),
             None,
         )
     }
@@ -232,14 +232,14 @@ impl VariantSplicedIndex {
     pub fn try_from_prebuilt_hash_and_blocks(
         contigs: &[IndexContig],
         snps: &[IndexSnp],
-        transcripts: &[IndexTranscript],
+        txs: &[IndexTranscript],
         hash_index: PulsarHashIndex,
         total_seeds: usize,
         chrom_blocks: Option<&[RefAltCacheBlock]>,
     ) -> Result<Self, IndexLimitError> {
         Self::try_from_prebuilt_owned(
             contigs.to_vec(),
-            (snps, transcripts),
+            (snps, txs),
             (hash_index, total_seeds),
             chrom_blocks,
         )
@@ -373,11 +373,12 @@ pub fn validate_contig_limits(contig_lengths: &[(&str, usize)]) -> Result<(), In
     Ok(())
 }
 
-fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, Vec<u32>) {
+fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
     let Some(list) = list else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
-    let (mut alt, mut het, mut has_alt) = (ref_seq.to_vec(), Vec::new(), false);
+    let (mut alt, mut het, mut hom, mut has_alt) =
+        (ref_seq.to_vec(), Vec::new(), Vec::new(), false);
     for &(pos, alt_b) in list {
         let p = pos as usize;
         let is_hom = (alt_b & HOM_ALT_FLAG) != 0;
@@ -390,14 +391,18 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, V
             && alt[p].eq_ignore_ascii_case(&ref_seq[p])
         {
             (alt[p], has_alt) = (clean_alt, true);
-            if !is_hom {
+            if is_hom {
+                hom.push(pos);
+            } else {
                 het.push(pos);
             }
         }
     }
     het.sort_unstable();
     het.dedup();
-    (if has_alt { alt } else { Vec::new() }, het)
+    hom.sort_unstable();
+    hom.dedup();
+    (if has_alt { alt } else { Vec::new() }, het, hom)
 }
 
 fn try_build_indexed_chroms(
@@ -417,35 +422,42 @@ fn try_build_indexed_chroms(
             .or_default()
             .push((s.pos_0b, s.alt_base));
     }
-    let (mut out, mut flat_offset, mut blk_off) = (Vec::with_capacity(contigs.len()), 0u32, 0usize);
-    for (idx, c) in contigs.into_iter().enumerate() {
-        let chrom_id = u8::try_from(idx).unwrap_or(0);
-        let seq_len = c.seq.len();
-        let (alt_seq, het_snps) = build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
-        let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
-        let n_blk = seq_len.div_ceil(128);
-        let blocks = chrom_blocks
-            .and_then(|b| b.get(blk_off..blk_off + n_blk))
-            .map_or_else(
-                || RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice),
-                <[RefAltCacheBlock]>::to_vec,
-            );
-        blk_off += n_blk;
-        let n_runs = build_n_runs(&c.seq);
-        out.push(IndexedChrom {
-            name: c.name,
-            flat_offset,
-            ref_seq: c.seq,
-            alt_seq,
-            blocks,
-            annotated_donors: Vec::new(),
-            annotated_acceptors: Vec::new(),
-            het_snps,
-            n_runs,
-        });
-        flat_offset += u32::try_from(seq_len).unwrap_or(VIRTUAL_COORD_BASE);
+    let (mut offsets, mut flat_offset, mut blk_off) =
+        (Vec::with_capacity(contigs.len()), 0u32, 0usize);
+    for c in &contigs {
+        offsets.push((flat_offset, blk_off));
+        flat_offset += u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
+        blk_off += c.seq.len().div_ceil(128);
     }
-    Ok(out)
+    Ok(contigs
+        .into_par_iter()
+        .zip(offsets)
+        .enumerate()
+        .map(|(idx, (c, (flat_offset, blk_off)))| {
+            let (chrom_id, n_blk) = (u8::try_from(idx).unwrap_or(0), c.seq.len().div_ceil(128));
+            let (alt_seq, het_snps, hom_alt_snps) = build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
+            let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
+            let blocks = chrom_blocks
+                .and_then(|b| b.get(blk_off..blk_off + n_blk))
+                .map_or_else(
+                    || RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice),
+                    <[RefAltCacheBlock]>::to_vec,
+                );
+            let n_runs = build_n_runs(&c.seq);
+            IndexedChrom {
+                name: c.name,
+                flat_offset,
+                ref_seq: c.seq,
+                alt_seq,
+                blocks,
+                annotated_donors: Vec::new(),
+                annotated_acceptors: Vec::new(),
+                het_snps,
+                hom_alt_snps,
+                n_runs,
+            }
+        })
+        .collect())
 }
 
 fn populate_annotated_junction_tables(chroms: &mut [IndexedChrom], txs: &[IndexTranscript]) {
@@ -600,20 +612,18 @@ fn build_virtual_transcript_windows(
             bucket.push(tx);
         }
     }
-    let chr_wins: Vec<Vec<VirtualTranscriptWindow>> = chroms
+    chroms
         .par_iter()
         .zip(by_chr.par_iter())
         .map(|(chr, txs)| {
-            let mut local = Vec::new();
+            let (mut local, mut seg_buf) = (Vec::new(), Vec::new());
             let mut seen: [FxHashSet<Vec<TemplateExonSeg>>; 4] = Default::default();
-            let mut seg_buf = Vec::new();
             for &tx in txs {
                 append_tx_spliced_windows(chr, tx, &mut seen, &mut seg_buf, &mut local);
             }
             local
         })
-        .collect();
-    chr_wins
+        .collect::<Vec<_>>()
         .into_iter()
         .flatten()
         .take(MAX_VIRTUAL_WINDOWS as usize)
@@ -635,8 +645,8 @@ fn append_tx_spliced_windows(
         .exons
         .iter()
         .filter_map(|&(s, e)| {
-            let (su, eu) = (s as usize, (e as usize).min(chr_len));
-            (eu > su).then_some((su, eu))
+            ((e as usize).min(chr_len) > s as usize)
+                .then_some((s as usize, (e as usize).min(chr_len)))
         })
         .collect();
     if raw.len() < 2 {
@@ -646,24 +656,18 @@ fn append_tx_spliced_windows(
     if let Some(last) = raw.last_mut() {
         last.1 = last.1.max((last.0 + VWIN_HALF).min(chr_len));
     }
-
-    let mut segs: Vec<(usize, u32, usize)> = Vec::with_capacity(raw.len());
-    let mut mrna_len = 0usize;
+    let (mut segs, mut mrna_len) = (Vec::with_capacity(raw.len()), 0usize);
     for (su, eu) in raw {
-        let len = eu - su;
-        segs.push((mrna_len, u32::try_from(su).unwrap_or(0), len));
-        mrna_len += len;
+        segs.push((mrna_len, u32::try_from(su).unwrap_or(0), eu - su));
+        mrna_len += eu - su;
     }
     if mrna_len < SYNCMER_K {
         return;
     }
-
     let strand_set = &mut seen[tx.strand as usize];
     for &(j_off, _, _) in &segs[1..] {
-        let (w_start, w_end) = (
-            j_off.saturating_sub(VWIN_HALF),
-            (j_off + VWIN_HALF).min(mrna_len),
-        );
+        let w_start = j_off.saturating_sub(VWIN_HALF);
+        let w_end = (j_off + VWIN_HALF).min(mrna_len);
         slice_window_segments_into(&segs, w_start, w_end, seg_buf);
         if seg_buf.len() >= 2 && !strand_set.contains(seg_buf.as_slice()) {
             let win_segs = seg_buf.clone();
@@ -679,7 +683,6 @@ fn append_tx_spliced_windows(
 }
 
 /// True when a seed exceeds `max_occ` total hits and at least 8 of the probed hits are linear genomic loci.
-/// Genomic contig slabs are scattered before virtual splice windows, so genomic hits precede virtual hits in bucket order.
 #[inline]
 #[must_use]
 pub fn is_excessive_genomic_repeat(hits: &[PulsarHashRecord], max_occ: usize) -> bool {
