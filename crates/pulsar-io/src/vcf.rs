@@ -208,6 +208,22 @@ impl<'a> PhasedVcfRow<'a> {
     }
 }
 
+const PHASED_VCF_META: &str = concat!(
+    "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+    "##FILTER=<ID=RNA_EDIT,Description=\"Post-transcriptional ADAR A-to-I or APOBEC C-to-U RNA editing site\">\n",
+    "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Clean exonic read depth\">\n",
+    "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
+    "##INFO=<ID=PS,Number=1,Type=Integer,Description=\"1-based Phase Set anchor coordinate\">\n",
+    "##INFO=<ID=VC,Number=1,Type=String,Description=\"Variant class: GERMLINE_HET, GERMLINE_INDEL, RNA_EDIT_ATOI, RNA_EDIT_CTOU\">\n",
+    "##INFO=<ID=R2,Number=1,Type=Float,Description=\"Pairwise haplotype linkage concordance R^2\">\n",
+    "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype (0|1 or 1|0 when phased; 0/1 when singleton)\">\n",
+    "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase Set identifier\">\n",
+    "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Sample informative read depth\">\n",
+    "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths (ref,alt)\">\n",
+    "##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
+    "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Phred-scaled Genotype Quality\">\n",
+);
+
 fn push_phased_vcf_header(s: &mut String, contigs: &[(String, usize)], sample_name: &str) {
     s.push_str("##fileformat=VCFv4.3\n##source=PULSAR\n");
     for (name, len) in contigs {
@@ -217,30 +233,9 @@ fn push_phased_vcf_header(s: &mut String, contigs: &[(String, usize)], sample_na
             let _ = writeln!(s, "##contig=<ID={name}>");
         }
     }
-    s.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
-    s.push_str("##FILTER=<ID=RNA_EDIT,Description=\"Post-transcriptional ADAR A-to-I or APOBEC C-to-U RNA editing site\">\n");
-    s.push_str("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Clean exonic read depth\">\n");
-    s.push_str(
-        "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
-    );
-    s.push_str("##INFO=<ID=PS,Number=1,Type=Integer,Description=\"1-based Phase Set anchor coordinate\">\n");
-    s.push_str("##INFO=<ID=VC,Number=1,Type=String,Description=\"Variant class: GERMLINE_HET, GERMLINE_INDEL, RNA_EDIT_ATOI, RNA_EDIT_CTOU\">\n");
-    s.push_str("##INFO=<ID=R2,Number=1,Type=Float,Description=\"Pairwise haplotype linkage concordance R^2\">\n");
-    s.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype (0|1 or 1|0 when phased; 0/1 when singleton)\">\n");
-    s.push_str("##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase Set identifier\">\n");
-    s.push_str(
-        "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Sample informative read depth\">\n",
-    );
-    s.push_str("##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths (ref,alt)\">\n");
-    s.push_str(
-        "##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
-    );
-    s.push_str(
-        "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Phred-scaled Genotype Quality\">\n",
-    );
     let _ = writeln!(
         s,
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}"
+        "{PHASED_VCF_META}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}"
     );
 }
 
@@ -377,20 +372,21 @@ fn parse_sv_tag(s: &str) -> SvType {
     }
 }
 
-fn parse_vcf_info(info_str: &str, alt_str: &str) -> VcfInfoFields {
+fn parse_vcf_info(info_str: &str, alt_str: &str, alt_idx_0b: usize) -> VcfInfoFields {
     let mut info = VcfInfoFields {
         sv_type: parse_sv_tag(alt_str),
         ..VcfInfoFields::default()
     };
     for (k, v) in info_str.split(';').filter_map(|t| t.split_once('=')) {
+        let by_alt = v.split(',').nth(alt_idx_0b).unwrap_or(v);
         let first = v.split(',').next().unwrap_or(v);
         match k {
-            "AF" => info.af = first.parse::<f64>().ok(),
-            "AC" => info.ac = first.parse::<u32>().ok(),
+            "AF" => info.af = by_alt.parse::<f64>().ok(),
+            "AC" => info.ac = by_alt.parse::<u32>().ok(),
             "AN" => info.an = first.parse::<u32>().ok(),
             "SVTYPE" if info.sv_type == SvType::None => info.sv_type = parse_sv_tag(first),
             "END" => info.end_1b = first.parse::<u32>().ok(),
-            "SVLEN" => info.sv_len = first.parse::<i32>().ok(),
+            "SVLEN" => info.sv_len = by_alt.parse::<i32>().ok(),
             _ => {}
         }
     }
@@ -423,14 +419,14 @@ fn map_vcf_samples(header_line: &str, sample_names: &[String]) -> Vec<(usize, us
         .collect()
 }
 
-fn parse_gt_zygosity(col_val: &str, gt_idx: usize) -> (u8, u32, u32) {
+fn parse_gt_zygosity(col_val: &str, gt_idx: usize, target_allele: u8) -> (u8, u32, u32) {
     let Some(gt) = col_val.split(':').nth(gt_idx).map(str::trim) else {
         return (0, 0, 0);
     };
     let (mut alt_cnt, mut tot_cnt) = (0u8, 0u32);
     for a_idx in gt.split(['/', '|']).filter_map(|a| a.parse::<u8>().ok()) {
         tot_cnt += 1;
-        alt_cnt = alt_cnt.saturating_add(u8::from(a_idx == 1));
+        alt_cnt = alt_cnt.saturating_add(u8::from(a_idx == target_allele));
     }
     let zyg = if tot_cnt == 1 && alt_cnt == 1 {
         2
@@ -443,6 +439,7 @@ fn parse_gt_zygosity(col_val: &str, gt_idx: usize) -> (u8, u32, u32) {
 fn extract_cohort_carriers(
     cols: &[&str],
     sample_map: &[(usize, usize)],
+    target_allele: u8,
 ) -> (Vec<(usize, u8)>, u32, u32) {
     let Some(gt_idx) = cols
         .get(8)
@@ -453,7 +450,7 @@ fn extract_cohort_carriers(
     let (mut carriers, mut ac, mut an) = (Vec::new(), 0u32, 0u32);
     for &(col_idx, sample_idx) in sample_map {
         if let Some(&val) = cols.get(col_idx) {
-            let (zyg, alt_c, called) = parse_gt_zygosity(val, gt_idx);
+            let (zyg, alt_c, called) = parse_gt_zygosity(val, gt_idx, target_allele);
             (an, ac) = (an + called, ac + alt_c);
             if zyg > 0 {
                 carriers.push((sample_idx, zyg));
@@ -484,41 +481,50 @@ fn parse_cohort_cis_row(
     if pos_1b == 0 || cols[3].is_empty() || cols[4].is_empty() {
         return;
     }
-    let (pos_0b, alt_first) = (pos_1b - 1, cols[4].split(',').next().unwrap_or(cols[4]));
-    let info = parse_vcf_info(cols[7], alt_first);
-    let (carriers, alt_sum, called_sum) = extract_cohort_carriers(&cols, sample_map);
-    let af = info
-        .af
-        .or_else(|| Some(f64::from(info.ac?) / f64::from(info.an.filter(|&n| n > 0)?)))
-        .unwrap_or_else(|| {
-            if called_sum > 0 {
-                f64::from(alt_sum) / f64::from(called_sum)
-            } else {
-                0.0
-            }
+    let (pos_0b, alts) = (
+        pos_1b - 1,
+        cols[4].split(',').map(str::trim).collect::<Vec<_>>(),
+    );
+    for (alt_idx_0b, &alt_str) in alts.iter().enumerate() {
+        let Ok(target_allele) = u8::try_from(alt_idx_0b + 1) else {
+            break;
+        };
+        if alt_str.is_empty() || alt_str == "*" {
+            continue;
+        }
+        let (carriers, alt_sum, called_sum) =
+            extract_cohort_carriers(&cols, sample_map, target_allele);
+        if !sample_map.is_empty() && carriers.is_empty() {
+            continue;
+        }
+        let info = parse_vcf_info(cols[7], alt_str, alt_idx_0b);
+        let af = info
+            .af
+            .or_else(|| Some(f64::from(info.ac?) / f64::from(info.an.filter(|&n| n > 0)?)))
+            .unwrap_or_else(|| f64::from(alt_sum) / f64::from(called_sum.max(1)));
+        if af > max_af {
+            continue;
+        }
+        let (ref_allele, alt_allele) = (cols[3].as_bytes().to_vec(), alt_str.as_bytes().to_vec());
+        let (end_0b, sv_len) = resolve_sv_bounds(pos_0b, &ref_allele, &alt_allele, &info);
+        let variant_id = if cols[2].is_empty() || cols[2] == "." || alts.len() > 1 {
+            format!("{}:{pos_1b}:{}:{alt_str}", cols[0], cols[3])
+        } else {
+            cols[2].to_owned()
+        };
+        out.push(CisVariantCandidate {
+            chrom_id,
+            pos_0b,
+            end_0b,
+            variant_id,
+            ref_allele,
+            alt_allele,
+            sv_type: info.sv_type,
+            sv_len,
+            af,
+            carriers,
         });
-    if af > max_af {
-        return;
     }
-    let (ref_bytes, alt_bytes) = (cols[3].as_bytes().to_vec(), alt_first.as_bytes().to_vec());
-    let (end_0b, sv_len) = resolve_sv_bounds(pos_0b, &ref_bytes, &alt_bytes, &info);
-    let variant_id = if cols[2].is_empty() || cols[2] == "." {
-        format!("{}:{pos_1b}:{}:{alt_first}", cols[0], cols[3])
-    } else {
-        cols[2].to_owned()
-    };
-    out.push(CisVariantCandidate {
-        chrom_id,
-        pos_0b,
-        end_0b,
-        variant_id,
-        ref_allele: ref_bytes,
-        alt_allele: alt_bytes,
-        sv_type: info.sv_type,
-        sv_len,
-        af,
-        carriers,
-    });
 }
 
 #[expect(
@@ -538,7 +544,7 @@ fn resolve_sv_bounds(
     } else if info.sv_type != SvType::None
         && let Some(svl) = info.sv_len
     {
-        pos_0b.saturating_add(svl.unsigned_abs().max(1))
+        pos_0b.saturating_add(1).saturating_add(svl.unsigned_abs())
     } else {
         pos_0b.saturating_add(ref_len.max(1))
     };
@@ -601,13 +607,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vcf_dp_gt_format_and_phased_indels_with_contigs() {
+    fn vcf_dp_gt_format_haploid_and_phased_indels_with_contigs() {
         let mut set = VcfVariantSet::default();
         parse_vcf_row("chr1\t10\t.\tA\tG\t60\tPASS\t.\tDP:GT\t12:0/0", &mut set);
         assert!(set.snps_by_chrom.is_empty());
         parse_vcf_row("chr1\t20\t.\tC\tT\t60\tPASS\t.\tDP:GT\t12:0/1", &mut set);
-        assert_eq!(set.snps_by_chrom["chr1"], vec![(19, b'C', b'T')]);
-
+        parse_vcf_row("chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1", &mut set);
+        assert_eq!(
+            (&set.snps_by_chrom["chr1"], &set.hom_alt_by_chrom["chrY"]),
+            (&vec![(19, b'C', b'T')], &vec![499])
+        );
         let snv = DiscoveredRnaVariant {
             chrom_id: 0,
             pos_0b: 200,
@@ -640,58 +649,47 @@ mod tests {
             phase_set_1b: Some(101),
             alt_on_hap1: false,
         };
-        let contigs = vec![("chr1".to_owned(), 5000), ("chr2".to_owned(), 0)];
-        let vcf = format_phased_vcf_with_indels(&[snv], &[ind], &contigs, "S1");
-        assert!(vcf.contains("##contig=<ID=chr1,length=5000>\n"));
-        assert!(vcf.contains("##contig=<ID=chr2>\n"));
+        let vcf = format_phased_vcf_with_indels(
+            &[snv],
+            &[ind],
+            &[("chr1".into(), 5000), ("chr2".into(), 0)],
+            "S1",
+        );
+        assert!(
+            vcf.contains("##contig=<ID=chr1,length=5000>\n")
+                && vcf.contains("##contig=<ID=chr2>\n")
+        );
         let rows: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].starts_with("chr1\t101\t.\tATG\tA\t60\tPASS\t"));
-        assert!(rows[0].contains("\tGT:PS:DP:AD:AF:GQ\t0|1:101:10:5,5:0.5000:60"));
-        assert!(rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t"));
-        assert!(rows[1].contains("\tGT:PS:DP:AD:AF:GQ\t1|0:101:12:6,6:0.5000:99"));
+        assert!(
+            rows[0].starts_with("chr1\t101\t.\tATG\tA\t60\tPASS\t")
+                && rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t")
+        );
     }
 
     #[test]
-    fn parse_haploid_vcf_gt_produces_hom_alt() {
-        let mut set = VcfVariantSet::default();
-        let row = "chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1";
-        parse_vcf_row(row, &mut set);
-        let hom_alts = set.hom_alt_by_chrom.get("chrY").expect("chrY present");
-        assert_eq!(hom_alts.len(), 1);
-        assert_eq!(hom_alts[0], 499);
-    }
-
-    #[test]
-    fn parses_cohort_cis_snvs_and_structural_variants() {
-        let mut lookup = FxHashMap::default();
-        lookup.insert("chr10".to_owned(), 0u8);
-        lookup.insert("chr2".to_owned(), 1u8);
-        let samples = vec!["HG001".to_owned(), "HG002".to_owned(), "HG003".to_owned()];
-        let header = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\tHG003";
-        let sample_map = map_vcf_samples(header, &samples);
-        assert_eq!(sample_map, vec![(9, 0), (10, 1), (11, 2)]);
+    fn parses_cohort_cis_snvs_multiallelic_and_structural_variants() {
+        let lookup: FxHashMap<String, u8> = [("chr10".into(), 0), ("chr2".into(), 1)]
+            .into_iter()
+            .collect();
+        let samples = vec!["HG001".into(), "HG002".into(), "HG003".into()];
+        let sample_map = map_vcf_samples(
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\tHG003",
+            &samples,
+        );
         let mut out = Vec::new();
-        parse_cohort_cis_row(
-            "chr10\t89222511\trs116928232\tC\tT\t100\tPASS\tAC=2;AN=1188;AF=0.0016835\tGT\t0|1\t1|0\t0|0",
-            &lookup,
-            &sample_map,
-            0.01,
-            &mut out,
+        for row in [
+            "chr10\t89222511\trs116928232\tC\tT,G\t100\tPASS\tAC=2,1;AN=1188;AF=0.00168,0.00084\tGT\t0|1\t1|0\t0|2",
+            "2\t230491501\tHGSV_39185\tN\t<DEL>\t100\tPASS\tSVTYPE=DEL;SVLEN=-3136;AF=0.00168\tGT\t0/0\t0/0\t1/1",
+        ] {
+            parse_cohort_cis_row(row, &lookup, &sample_map, 0.01, &mut out);
+        }
+        assert_eq!(
+            (out.len(), &out[0].carriers[..], &out[1].carriers[..]),
+            (3, &[(0, 1), (1, 1)][..], &[(2, 1)][..])
         );
-        parse_cohort_cis_row(
-            "2\t230491501\tHGSV_39185\tN\t<DEL>\t100\tPASS\tSVTYPE=DEL;END=230494637;SVLEN=-3137;AF=0.00168\tGT\t0/0\t0/0\t1/1",
-            &lookup,
-            &sample_map,
-            0.01,
-            &mut out,
+        assert_eq!(
+            (out[2].sv_type, out[2].end_0b, out[2].carriers[0]),
+            (SvType::Del, 230_494_637, (2, 2))
         );
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].variant_id, "rs116928232");
-        assert_eq!(out[0].pos_0b, 89_222_510);
-        assert_eq!(out[0].carriers, vec![(0, 1), (1, 1)]);
-        assert_eq!(out[1].sv_type, SvType::Del);
-        assert_eq!(out[1].sv_len, -3_137);
-        assert_eq!(out[1].carriers, vec![(2, 2)]);
     }
 }

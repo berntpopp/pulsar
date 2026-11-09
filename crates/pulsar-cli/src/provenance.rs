@@ -113,8 +113,38 @@ fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     Ok((out, total_bytes))
 }
 
+type ProvDigestCache = Vec<(String, u64, String, SystemTime)>;
+
+fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
+    let mut cache = Vec::new();
+    for p in in_paths {
+        let prov_p = Path::new(&format!("{}.prov.json", p.display())).to_path_buf();
+        let Some(prov_mtime) = fs::metadata(&prov_p).ok().and_then(|m| m.modified().ok()) else {
+            continue;
+        };
+        let Some(val) = fs::read_to_string(&prov_p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            continue;
+        };
+        for key in ["inputs", "outputs"] {
+            for item in val[key].as_array().into_iter().flatten() {
+                if let (Some(path), Some(bytes), Some(sha)) = (
+                    item["path"].as_str(),
+                    item["bytes"].as_u64(),
+                    item["sha256"].as_str(),
+                ) {
+                    cache.push((path.to_owned(), bytes, sha.to_owned(), prov_mtime));
+                }
+            }
+        }
+    }
+    cache
+}
+
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
-fn digest_file(path: &Path) -> Option<Value> {
+fn digest_file(path: &Path, cache: &[(String, u64, String, SystemTime)]) -> Option<Value> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -128,6 +158,14 @@ fn digest_file(path: &Path) -> Option<Value> {
     if !meta.file_type().is_file() {
         return None;
     }
+    let path_str = path.display().to_string();
+    if let Ok(mtime) = meta.modified()
+        && let Some((_, bytes, sha, _)) = cache
+            .iter()
+            .find(|(p, b, _, pm)| *p == path_str && *b == meta.len() && mtime <= *pm)
+    {
+        return Some(json!({ "path": path_str, "sha256": sha, "bytes": bytes }));
+    }
     let (sha256, bytes) = match fs::File::open(path).and_then(sha256_reader) {
         Ok(v) => v,
         Err(e) => {
@@ -139,7 +177,7 @@ fn digest_file(path: &Path) -> Option<Value> {
         }
     };
     Some(json!({
-        "path": path.display().to_string(),
+        "path": path_str,
         "sha256": sha256,
         "bytes": bytes
     }))
@@ -336,11 +374,14 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         }
     }
     let t_dig = Instant::now();
-    // shortcut: revisit with inline write hashing when digest_s > 10% of wall_s.
-    let inputs: Vec<Value> = in_paths.par_iter().filter_map(|p| digest_file(p)).collect();
+    let cache = load_prov_digest_cache(&in_paths);
+    let inputs: Vec<Value> = in_paths
+        .par_iter()
+        .filter_map(|p| digest_file(p, &cache))
+        .collect();
     let outputs: Vec<Value> = out_paths
         .par_iter()
-        .filter_map(|p| digest_file(p))
+        .filter_map(|p| digest_file(p, &[]))
         .collect();
     let digest_s = t_dig.elapsed().as_secs_f64();
     let ended_unix_s = current_unix_secs().max(started_unix_s);

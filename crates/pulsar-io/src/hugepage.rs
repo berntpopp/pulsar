@@ -425,6 +425,27 @@ pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     Ok((hdr, pri, ov, blk))
 }
 
+/// Read the trailing `.pidx` metadata section directly from disk by seeking past the hash/block tables.
+pub fn read_pidx_meta_from_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+    if file_len < size_of::<PidxHeader>() {
+        return Err(invalid_pidx("truncated .pidx file"));
+    }
+    let mut hdr = PidxHeader::new_zeroed();
+    file.read_exact(hdr.as_mut_bytes())?;
+    let (_, _, _, meta_len) = parse_pidx_counts(&hdr, file_len)?;
+    if meta_len == 0 {
+        return Ok(Vec::new());
+    }
+    let offset = (file_len - meta_len) as u64;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut meta = vec![0u8; meta_len];
+    file.read_exact(&mut meta)?;
+    Ok(meta)
+}
+
 fn invalid_pidx(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }

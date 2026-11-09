@@ -20,7 +20,6 @@ use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
-use pulsar_io::hugepage::write_pidx_raw_tables;
 
 use crate::provenance::{
     current_unix_secs, format_sam_pg_line, validate_rg_line, write_provenance_sidecars_with_io,
@@ -151,21 +150,11 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
         if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| map_file_err(parent, e))?;
         }
-        let block_slices: Vec<&[_]> = loaded
-            .index
-            .chroms
-            .iter()
-            .map(|c| c.blocks.as_slice())
-            .collect();
-        write_pidx_raw_tables(
+        pulsar_eval::save_spliced_index_pidx(
             &opts.output,
-            &loaded.index.hash_index.primary,
-            &loaded.index.hash_index.overflow,
-            &block_slices,
-            (
-                loaded.index.total_seeds as u64,
-                loaded.index.virtual_windows.len() as u64,
-            ),
+            &loaded.index,
+            opts.gtf.as_deref(),
+            &loaded.q_txs,
         )
         .map_err(|e| map_file_err(&opts.output, e))?;
         let mut inputs: Vec<&Path> = vec![opts.fasta.as_path()];

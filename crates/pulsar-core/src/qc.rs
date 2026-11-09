@@ -577,7 +577,7 @@ pub fn compute_bam_vcf_match(
         evaluated_sites.saturating_sub(monoallelic_ase_sites),
     ][usize::from(monoallelic_ase_sites.saturating_mul(5) <= evaluated_sites)];
     let concordance_rate = if evaluated_sites == 0 {
-        1.0
+        0.0
     } else {
         (concordant_sites as f64) / (eff.max(1) as f64)
     };

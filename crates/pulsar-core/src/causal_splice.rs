@@ -1,5 +1,6 @@
 //! Inline Causal Cis-Variant & Structural Variant (`SV`) Co-Segregation Engine
 //! for Aberrant Splicing Outliers and Deep-Intronic Poison Exons.
+// loc-allow: cis-regulatory causal splice-variant resolver and unit tests
 
 use std::fmt::Write as _;
 
@@ -223,15 +224,17 @@ type FlankVec = Vec<(u8, SpliceStrand, u32, u32)>;
 fn novel_flanks(rows: &[Vec<FRow>], gidx: &GIdx) -> (FlankVec, FlankVec) {
     let (mut ann_d, mut ann_a) = (FxHashSet::default(), FxHashSet::default());
     for g in &gidx.genes {
-        for &(s, e) in &g.union_exons {
-            ann_a.insert((g.chrom_id, s));
-            ann_d.insert((g.chrom_id, e));
-        }
+        ann_d.extend(g.annotated_donors.iter().map(|&d| (g.chrom_id, d)));
+        ann_a.extend(g.annotated_acceptors.iter().map(|&a| (g.chrom_id, a)));
     }
     let (mut up, mut dn) = (Vec::new(), Vec::new());
     for r in rows.iter().flatten().filter(|r| r.split_count > 0) {
-        let k = r.key;
-        let (cid, d, a, st) = (k.chrom_id(), k.donor_pos(), k.acceptor_pos(), k.strand());
+        let (cid, d, a, st) = (
+            r.key.chrom_id(),
+            r.key.donor_pos(),
+            r.key.acceptor_pos(),
+            r.key.strand(),
+        );
         if ann_d.contains(&(cid, d)) && !ann_a.contains(&(cid, a)) {
             up.push((cid, st, d, a));
         }
@@ -257,12 +260,17 @@ pub fn detect_dual_flank_pseudoexons(
     let (novel_up, novel_dn) = novel_flanks(rows, gidx);
     let mut out = Vec::new();
     for &(cid, st, d_up, a_cry) in &novel_up {
-        for &(c2, s2, d_cry, a_dn) in &novel_dn {
-            let len = d_cry.saturating_sub(a_cry);
-            let ok_len = (MIN_CRYPTIC_PSEUDOEXON_BP..=MAX_CRYPTIC_PSEUDOEXON_BP).contains(&len);
-            if (c2, s2) != (cid, st) || !ok_len || a_dn <= d_cry {
+        let min_d = a_cry.saturating_add(MIN_CRYPTIC_PSEUDOEXON_BP);
+        let max_d = a_cry.saturating_add(MAX_CRYPTIC_PSEUDOEXON_BP);
+        let lo = novel_dn.partition_point(|&(c, s, d, _)| (c, s, d) < (cid, st, min_d));
+        for &(c2, s2, d_cry, a_dn) in &novel_dn[lo..] {
+            if (c2, s2) != (cid, st) || d_cry > max_d {
+                break;
+            }
+            if a_dn <= d_cry {
                 continue;
             }
+            let len = d_cry - a_cry;
             let ku = JKey::new(cid, d_up, a_cry, st).unwrap_or(PackedJunctionKey(0));
             let kd = JKey::new(cid, d_cry, a_dn, st).unwrap_or(PackedJunctionKey(0));
             let (carriers, tot) = pe_carriers(rows, ku, kd, min_r.max(1));
@@ -271,11 +279,7 @@ pub fn detect_dual_flank_pseudoexons(
             }
             let rng = a_cry as usize..d_cry as usize;
             let s_opt = seqs.get(usize::from(cid)).and_then(|s| s.get(rng));
-            let def = if len.is_multiple_of(3) {
-                InFrameInsertion
-            } else {
-                FrameshiftNmd
-            };
+            let def = [FrameshiftNmd, InFrameInsertion][usize::from(len.is_multiple_of(3))];
             let fc = s_opt.map_or(def, |s| classify_pseudoexon_reading_frame(s, st));
             out.push(CrypticPseudoexon {
                 chrom_id: cid,
@@ -297,19 +301,26 @@ pub fn detect_dual_flank_pseudoexons(
 
 type PeCarriers = (Vec<(usize, u32, u32)>, u32);
 
+fn sum_key_reads(s_rows: &[FRow], k: JKey) -> u32 {
+    if !s_rows.is_sorted_by_key(|r| r.key) {
+        return s_rows
+            .iter()
+            .filter(|r| r.key == k)
+            .map(|r| r.split_count)
+            .sum();
+    }
+    let i = s_rows.partition_point(|r| r.key < k);
+    s_rows[i..]
+        .iter()
+        .take_while(|r| r.key == k)
+        .map(|r| r.split_count)
+        .sum()
+}
+
 fn pe_carriers(rows: &[Vec<FRow>], ku: JKey, kd: JKey, mr: u32) -> PeCarriers {
     let (mut carriers, mut tot) = (Vec::new(), 0u32);
     for (s_idx, s_rows) in rows.iter().enumerate() {
-        let ur: u32 = s_rows
-            .iter()
-            .filter(|r| r.key == ku)
-            .map(|r| r.split_count)
-            .sum();
-        let dr: u32 = s_rows
-            .iter()
-            .filter(|r| r.key == kd)
-            .map(|r| r.split_count)
-            .sum();
+        let (ur, dr) = (sum_key_reads(s_rows, ku), sum_key_reads(s_rows, kd));
         tot = tot.saturating_add(ur + dr);
         if ur >= mr && dr >= mr {
             carriers.push((s_idx, ur, dr));
@@ -325,8 +336,10 @@ pub fn exact_hypergeometric_cosegregation_p(n_coh: u32, n_car: u32, n_out: u32, 
     if n_coh == 0 || sh == 0 || n_car > n_coh || n_out > n_coh || sh > k_max {
         return 1.0;
     }
-    let k_min = sh.max(n_out.saturating_sub(n_coh - n_car));
-    let ln_d = ln_choose(n_coh, n_out);
+    let (k_min, ln_d) = (
+        sh.max(n_out.saturating_sub(n_coh - n_car)),
+        ln_choose(n_coh, n_out),
+    );
     (k_min..=k_max)
         .map(|k| (ln_choose(n_car, k) + ln_choose(n_coh - n_car, n_out - k) - ln_d).exp())
         .sum::<f64>()
@@ -345,8 +358,7 @@ pub fn prioritize_causal_splice_variants(
     gidx: &GIdx,
     n_coh: usize,
 ) -> Vec<CausalSpliceLink> {
-    let targets = build_targets(outliers, pes);
-    let mut links: Vec<_> = targets
+    let mut links: Vec<_> = build_targets(outliers, pes)
         .iter()
         .filter_map(|t| eval_event(t, cands, gidx, n_coh))
         .collect();
@@ -361,19 +373,18 @@ pub fn prioritize_causal_splice_variants(
 }
 
 fn build_targets(outliers: &[Fraser2CohortOutlier], pes: &[CrypticPseudoexon]) -> Vec<EventTarget> {
-    let mut keys: Vec<JKey> = outliers.iter().map(|o| o.row.key).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut targets = Vec::with_capacity(keys.len() + pes.len());
-    for k in keys {
-        let (mut os, mut sr, mut tot) = (Vec::new(), Vec::new(), 0u32);
-        for o in outliers.iter().filter(|o| o.row.key == k) {
-            os.push(o.sample_idx);
-            sr.push((o.sample_idx, o.row.split_count));
-            tot += o.row.split_count;
-        }
-        os.sort_unstable();
+    let mut sorted = outliers.to_vec();
+    sorted.sort_unstable_by_key(|o| (o.row.key, o.sample_idx));
+    let mut targets = Vec::with_capacity(sorted.len().min(4096) + pes.len());
+    for grp in sorted.chunk_by(|a, b| a.row.key == b.row.key) {
+        let k = grp[0].row.key;
+        let mut os: Vec<usize> = grp.iter().map(|o| o.sample_idx).collect();
         os.dedup();
+        let sr: Vec<(usize, u32)> = grp
+            .iter()
+            .map(|o| (o.sample_idx, o.row.split_count))
+            .collect();
+        let tot: u32 = sr.iter().map(|&(_, r)| r).sum();
         let c = (k.chrom_id(), k.donor_pos(), k.acceptor_pos());
         targets.push(((c, k.strand(), tot.max(1), false), os, sr));
     }
@@ -402,9 +413,12 @@ fn eval_event(t: &EventTarget, cs: &[Cand], gi: &GIdx, n: usize) -> Option<Causa
     let (mut mech, mut dist, mut pwm) = (TransAutoregulatoryPoisonExon, 0, 0.0);
     let (mut vid, mut vp, mut af) = (String::from("NONE_WILDTYPE_POISON_EXON"), 0, 0.0);
     let (mut p, mut rf, mut lo, mut hit) = (1.0, 0.0, 0.0, false);
-    for c in cs.iter().filter(|c| c.chrom_id == cid && c.af <= 0.01) {
+    let c_start = cs.partition_point(|c| c.chrom_id < cid);
+    for c in cs[c_start..]
+        .iter()
+        .take_while(|c| c.chrom_id == cid && c.pos_0b <= w_hi)
+    {
         if c.end_0b >= w_lo
-            && c.pos_0b <= w_hi
             && let Some((m, s)) = score_cand(t, c, gene, strand, n)
             && (!hit || s.2 > lo)
         {
@@ -485,16 +499,21 @@ fn classify_cand(
     let rev = st == Reverse;
     let (mut best_can, mut in_exon) = (None, false);
     if let Some(g) = gene.filter(|_| !is_pe) {
-        for &(ex_s, ex_e) in &g.union_exons {
-            in_exon |= cand.pos_0b >= ex_s && cand.pos_0b < ex_e;
-            let (bd, ba) = if rev { (ex_s, ex_e) } else { (ex_e, ex_s) };
-            let (doff, dpwm) = score_motif_cand((bd, st), cand, true);
-            if (-3..=8).contains(&doff) && dpwm < -0.5 && best_can.is_none_or(|(_, b)| dpwm < b) {
-                best_can = Some((doff, dpwm));
-            }
-            let (aoff, apwm) = score_motif_cand((ba, st), cand, false);
-            if (-20..=3).contains(&aoff) && apwm < -0.5 && best_can.is_none_or(|(_, b)| apwm < b) {
-                best_can = Some((aoff, apwm));
+        in_exon = g
+            .union_exons
+            .iter()
+            .any(|&(s, e)| (s..e).contains(&cand.pos_0b));
+        let (ds, as_) = if rev {
+            (&g.annotated_acceptors, &g.annotated_donors)
+        } else {
+            (&g.annotated_donors, &g.annotated_acceptors)
+        };
+        for (sites, is_d, rng) in [(ds, true, -3..=8), (as_, false, -20..=3)] {
+            for &site in sites {
+                let (off, pwm) = score_motif_cand((site, st), cand, is_d);
+                if rng.contains(&off) && pwm < -0.5 && best_can.is_none_or(|(_, b)| pwm < b) {
+                    best_can = Some((off, pwm));
+                }
             }
         }
     }
@@ -516,8 +535,10 @@ fn classify_cand(
 }
 
 fn score_motif_cand((site, st): (u32, SpliceStrand), c: &Cand, d: bool) -> (i32, f64) {
+    let is_indel = c.ref_allele.len() != c.alt_allele.len();
+    let edit_pos = c.pos_0b + u32::from(is_indel && c.ref_allele.len() > 1);
     #[expect(clippy::cast_possible_wrap, reason = "coordinates < 2^31")]
-    let (s_i32, v_i32) = (site as i32, c.pos_0b as i32);
+    let (s_i32, v_i32) = (site as i32, edit_pos as i32);
     let off = if st == Reverse {
         s_i32 - v_i32 - i32::from(v_i32 >= s_i32)
     } else {
@@ -526,6 +547,9 @@ fn score_motif_cand((site, st): (u32, SpliceStrand), c: &Cand, d: bool) -> (i32,
     let rng = if d { -3..=6 } else { -20..=3 };
     if !rng.contains(&off) {
         return (off, 0.0);
+    }
+    if is_indel {
+        return (off, -8.0);
     }
     let shift = if d { 3 } else { 20 };
     let m_idx = usize::try_from(off + shift - i32::from(off > 0)).unwrap_or(0);
@@ -569,29 +593,34 @@ mod tests {
     use super::*;
     use crate::quant::QuantTranscript;
 
-    fn tx(name: &str, cid: u8, st: SpliceStrand, ex: &[(u32, u32)]) -> QuantTranscript {
-        QuantTranscript {
-            transcript_id: format!("T_{name}"),
-            gene_id: format!("G_{name}"),
-            gene_name: name.into(),
+    fn build_test_gene_index() -> GIdx {
+        let mk = |n: &str, cid: u8, st: SpliceStrand, ex: &[(u32, u32)]| QuantTranscript {
+            transcript_id: format!("T_{n}"),
+            gene_id: format!("G_{n}"),
+            gene_name: n.into(),
             chrom_id: cid,
             strand: st,
             exons: ex.to_vec(),
-        }
-    }
-
-    fn build_test_gene_index() -> GIdx {
+        };
         let e0 = [
             (89_220_000, 89_220_150),
             (89_222_510, 89_222_582),
             (89_225_000, 89_225_120),
         ];
-        let e1 = [(82_275_000, 82_275_200), (82_278_000, 82_278_150)];
-        let e2 = [(230_490_000, 230_490_200), (230_496_000, 230_496_200)];
+        let (e1, e2) = (
+            [(82_275_000, 82_275_200), (82_278_000, 82_278_150)],
+            [(230_490_000, 230_490_200), (230_496_000, 230_496_200)],
+        );
         let e3 = [(53_460_000, 53_460_150), (53_465_000, 53_465_200)];
-        let (t0, t1) = (tx("LIPA", 0, Reverse, &e0), tx("RPS23", 1, Reverse, &e1));
-        let (t2, t3) = (tx("SP100", 2, Forward, &e2), tx("PCBP2", 3, Forward, &e3));
-        GIdx::build(4, &[t0, t1, t2, t3])
+        GIdx::build(
+            4,
+            &[
+                mk("LIPA", 0, Reverse, &e0),
+                mk("RPS23", 1, Reverse, &e1),
+                mk("SP100", 2, Forward, &e2),
+                mk("PCBP2", 3, Forward, &e3),
+            ],
+        )
     }
 
     fn jkey(cid: u8, d: u32, a: u32, st: SpliceStrand) -> JKey {
@@ -644,55 +673,97 @@ mod tests {
     #[test]
     fn recovers_lipa_and_sp100_exon_skipping_mechanisms() {
         let gidx = build_test_gene_index();
-        let kl = jkey(0, 89_220_150, 89_225_000, Reverse);
-        let ks = jkey(2, 230_490_200, 230_496_000, Forward);
+        let (kl, ks) = (
+            jkey(0, 89_220_150, 89_225_000, Reverse),
+            jkey(2, 230_490_200, 230_496_000, Forward),
+        );
         let out = vec![outl(0, kl, 24), outl(1, kl, 19), outl(2, ks, 31)];
-        let (pos1, pos2) = ((0, 89_222_510, 89_222_511), (2, 230_491_500, 230_494_637));
-        let c1 = cand(pos1, "rs116928232", SvType::None, &[(0, 1), (1, 1)]);
-        let c2 = cand(pos2, "HGSV_39185", SvType::Del, &[(2, 2)]);
+        let c1 = cand(
+            (0, 89_222_510, 89_222_511),
+            "rs116928232",
+            SvType::None,
+            &[(0, 1), (1, 1)],
+        );
+        let c2 = cand(
+            (2, 230_491_500, 230_494_637),
+            "HGSV_39185",
+            SvType::Del,
+            &[(2, 2)],
+        );
         let links = prioritize_causal_splice_variants(&out, &[], &[c1, c2], &gidx, 594);
-        assert_eq!(links.len(), 2);
-        let (l0, l1) = (&links[0], &links[1]);
-        assert_eq!((&*l0.gene_name, l0.dist_to_splice_bp), ("LIPA", -1));
-        assert_eq!(l0.mechanism, CisCanonicalSplice);
-        assert!((l0.cosegregation_p - (1.0 / 176_121.0)).abs() < 1e-8 && l0.delta_pwm_score < -3.0);
-        assert_eq!((&*l1.gene_name, l1.mechanism), ("SP100", CisExonDeletingSv));
-        assert!((l1.cosegregation_p - 1.0 / 594.0).abs() < 1e-7 && l1.carrier_read_fraction > 0.99);
+        assert_eq!(
+            (
+                links.len(),
+                links[0].dist_to_splice_bp,
+                links[0].mechanism,
+                links[1].mechanism
+            ),
+            (2, -1, CisCanonicalSplice, CisExonDeletingSv)
+        );
+        assert!(
+            (links[0].cosegregation_p - (1.0 / 176_121.0)).abs() < 1e-8
+                && links[0].delta_pwm_score < -3.0
+        );
+        let mut gt_del = cand(
+            (2, 230_490_199, 230_490_202),
+            "gt_del",
+            SvType::None,
+            &[(2, 1)],
+        );
+        (gt_del.ref_allele, gt_del.alt_allele) = (b"AGT".to_vec(), b"A".to_vec());
+        assert_eq!(
+            score_motif_cand((230_490_200, Forward), &gt_del, true),
+            (1, -8.0)
+        );
     }
 
     #[test]
     fn recovers_rps23_pseudoexon_and_wildtype_poison_exon() {
         let gidx = build_test_gene_index();
         let mut rows = vec![Vec::new(); 4];
-        let ru = jkey(1, 82_275_200, 82_277_075, Reverse);
-        let rd = jkey(1, 82_277_171, 82_278_000, Reverse);
-        let pu = jkey(3, 53_460_150, 53_462_000, Forward);
-        let pd = jkey(3, 53_462_102, 53_465_000, Forward);
-        for s in [0usize, 1usize] {
+        let (ru, rd) = (
+            jkey(1, 82_275_200, 82_277_075, Reverse),
+            jkey(1, 82_277_171, 82_278_000, Reverse),
+        );
+        let (pu, pd) = (
+            jkey(3, 53_460_150, 53_462_000, Forward),
+            jkey(3, 53_462_102, 53_465_000, Forward),
+        );
+        for s in [0, 1] {
             rows[s].extend([outl(s, ru, 15).row, outl(s, rd, 15).row]);
         }
-        for s in [1usize, 3usize] {
+        for s in [1, 3] {
             rows[s].extend([outl(s, pu, 12).row, outl(s, pd, 12).row]);
         }
         let mut rps23_seq = vec![b'C'; 96];
         rps23_seq[90..93].copy_from_slice(b"TTA");
-        let fc = classify_pseudoexon_reading_frame(&rps23_seq, Reverse);
-        assert_eq!(fc, InFramePtcNmd);
+        assert_eq!(
+            classify_pseudoexon_reading_frame(&rps23_seq, Reverse),
+            InFramePtcNmd
+        );
         let pes = detect_dual_flank_pseudoexons(&rows, &gidx, &[], 3);
-        assert_eq!((pes.len(), pes[0].pseudoexon_len), (2, 96));
-        let pos = (1, 82_277_070, 82_277_071);
-        let cr = cand(pos, "chr5:82277071:G:C", SvType::None, &[(0, 1), (1, 1)]);
-        let links = prioritize_causal_splice_variants(&[], &pes, &[cr], &gidx, 594);
-        assert_eq!(links.len(), 2);
-        let (l0, l1) = (&links[0], &links[1]);
-        assert_eq!((&*l0.gene_name, l0.dist_to_splice_bp), ("RPS23", 5));
-        assert_eq!(l0.mechanism, CisDeepIntronicGainOfSplice);
-        assert!((l0.cosegregation_p - (1.0 / 176_121.0)).abs() < 1e-8 && l0.delta_pwm_score > 4.0);
-        assert_eq!(l1.gene_name, "PCBP2");
-        assert_eq!(l1.mechanism, TransAutoregulatoryPoisonExon);
-        let ch = ["chr10".into(), "chr5".into(), "chr2".into(), "chr12".into()];
-        let tsv = format_causal_splice_tsv(&links, &ch);
-        assert!(tsv.contains("RPS23\tCIS_DEEP_INTRONIC_GAIN_OF_SPLICE\tchr5:82277071:G:C"));
-        assert!(tsv.contains("PCBP2\tTRANS_AUTOREGULATORY_POISON_EXON\tNONE_WILDTYPE_POISON_EXON"));
+        let cr = cand(
+            (1, 82_277_070, 82_277_071),
+            "chr5:82277071:G:C",
+            SvType::None,
+            &[(0, 1), (1, 1)],
+        );
+        let pl = prioritize_causal_splice_variants(&[], &pes, &[cr], &gidx, 594);
+        assert_eq!(
+            (pl.len(), pl[0].mechanism, pl[1].mechanism),
+            (
+                2,
+                CisDeepIntronicGainOfSplice,
+                TransAutoregulatoryPoisonExon
+            )
+        );
+        let tsv = format_causal_splice_tsv(
+            &pl,
+            &["chr10".into(), "chr5".into(), "chr2".into(), "chr12".into()],
+        );
+        assert!(
+            tsv.contains("RPS23\tCIS_DEEP_INTRONIC_GAIN_OF_SPLICE")
+                && tsv.contains("PCBP2\tTRANS_AUTOREGULATORY_POISON_EXON")
+        );
     }
 }

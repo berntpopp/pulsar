@@ -654,6 +654,14 @@ mod tests {
             (m1.junc_cnt, m1.junctions_slice()[0].strand),
             (1, SpliceStrand::Reverse)
         );
+        let mut alt2_seq = seq[450..550].to_vec();
+        alt2_seq[50] = b'T';
+        let r1_alt2 = PackedRead2Bit::from_ascii(&alt2_seq, &[b'I'; 100]);
+        let r2_alt2 = PackedRead2Bit::from_ascii(&seq[600..700], &[b'I'; 100]).revcomp();
+        let m_alt2 = align_pair_mates(&idx, &r1_alt2, &r2_alt2, &AlignConfig::default())
+            .0
+            .unwrap();
+        assert_eq!((m_alt2.start_pos(), m_alt2.edit_distance), (450, 0));
     }
 
     #[test]

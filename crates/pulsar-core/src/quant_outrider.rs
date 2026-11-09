@@ -85,21 +85,36 @@ pub fn detect_cohort_expression_outliers(
         return Vec::new();
     }
     let basis = extract_latent_basis(&expressed, n_samples, cfg.latent_q);
-    let mut by_sample: Vec<Vec<OutriderOutlierCall>> = vec![Vec::new(); n_samples];
-    for g in &expressed {
-        evaluate_gene_loo(g, &basis, &mut by_sample);
+    let mut by_sample: Vec<Vec<RawOutriderCall>> = vec![Vec::new(); n_samples];
+    for (g_idx, g) in expressed.iter().enumerate() {
+        evaluate_gene_loo(g_idx, g, &basis, &mut by_sample);
     }
     let mut out = Vec::new();
-    for mut sample_calls in by_sample {
-        let p_vals: Vec<f64> = sample_calls.iter().map(|c| c.p_value).collect();
-        for (c, q) in sample_calls.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
-            c.padj_fdr = q;
+    for (s, sample_calls) in by_sample.into_iter().enumerate() {
+        let p_vals: Vec<f64> = sample_calls.iter().map(|c| c.4).collect();
+        for ((g_idx, expected_tpm, log2_fc, z_score, p_value), padj_fdr) in sample_calls
+            .into_iter()
+            .zip(benjamini_hochberg_fdr(&p_vals))
+        {
+            if padj_fdr <= cfg.max_fdr && log2_fc.abs() >= cfg.min_abs_log2_fc {
+                let g = &expressed[g_idx];
+                let nmd_mae_coupled = log2_fc <= -0.50 && (g.ase_fdrs[s] <= 0.05 || g.has_toxic);
+                out.push(OutriderOutlierCall {
+                    sample_idx: s,
+                    gene_id: g.gene_id.clone(),
+                    gene_name: g.gene_name.clone(),
+                    chrom_id: g.chrom_id,
+                    strand: g.strand,
+                    observed_tpm: g.tpms[s],
+                    expected_tpm,
+                    log2_fc,
+                    z_score,
+                    p_value,
+                    padj_fdr,
+                    nmd_mae_coupled,
+                });
+            }
         }
-        out.extend(
-            sample_calls
-                .into_iter()
-                .filter(|c| c.padj_fdr <= cfg.max_fdr && c.log2_fc.abs() >= cfg.min_abs_log2_fc),
-        );
     }
     out.sort_by(|a, b| {
         a.padj_fdr
@@ -221,11 +236,14 @@ fn extract_latent_basis(
     basis
 }
 
+type RawOutriderCall = (usize, f64, f64, f64, f64);
+
 #[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
 fn evaluate_gene_loo(
+    g_idx: usize,
     g: &ExpressedGeneRow,
     basis: &[Vec<f64>],
-    by_sample: &mut [Vec<OutriderOutlierCall>],
+    by_sample: &mut [Vec<RawOutriderCall>],
 ) {
     let n_samples = g.y.len();
     let q = basis.len();
@@ -253,24 +271,10 @@ fn evaluate_gene_loo(
         let expected_tpm = (2.0_f64.powf(g.y[s] - log2_fc) - 1.0).max(0.0);
         let rss_loo = (rss_win - e_win_sq[s]).max(0.0);
         let var_mod = (rss_loo + PRIOR_DF * PRIOR_VAR) / df_mod;
-        let se = (var_mod * (1.0 + h_s)).sqrt().max(1e-9);
+        let se = (var_mod / (1.0 - h_s).max(1e-6)).sqrt().max(1e-9);
         let z_score = log2_fc / se;
         let p_value = student_t_two_sided_p(z_score, df_mod);
-        let nmd_mae_coupled = log2_fc <= -0.50 && (g.ase_fdrs[s] <= 0.05 || g.has_toxic);
-        sample_vec.push(OutriderOutlierCall {
-            sample_idx: s,
-            gene_id: g.gene_id.clone(),
-            gene_name: g.gene_name.clone(),
-            chrom_id: g.chrom_id,
-            strand: g.strand,
-            observed_tpm: g.tpms[s],
-            expected_tpm,
-            log2_fc,
-            z_score,
-            p_value,
-            padj_fdr: 1.0,
-            nmd_mae_coupled,
-        });
+        sample_vec.push((g_idx, expected_tpm, log2_fc, z_score, p_value));
     }
 }
 
