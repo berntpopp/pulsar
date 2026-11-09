@@ -13,7 +13,7 @@ use crate::aligner::{FragmentLocus, MateAlignment};
 use crate::quant::GeneQuantIndex;
 
 const FUSION_BIN_BP: u32 = 10_000;
-const MIN_INTRA_FUSION_DIST_BP: u32 = 1_000_000;
+const MIN_INTRA_FUSION_DIST_BP: u32 = 200_000;
 const MIN_FUSION_MAPQ: u8 = 30;
 
 /// A candidate gene fusion supported by discordant paired-end RNA-seq fragments.
@@ -273,7 +273,7 @@ mod tests {
             mk_tx("ENSG1", "BCR", 0, 10_000),
             mk_tx("ENSG2", "GENE2", 1, 50_000),
             mk_tx("ENSG3", "BCRP1", 1, 90_000),
-            mk_tx("ENSG4", "EML4", 0, 2_500_000),
+            mk_tx("ENSG4", "EML4", 0, 810_000),
         ];
         let gidx = GeneQuantIndex::build(2, &txs);
         let mut pairs = Vec::new();
@@ -286,7 +286,7 @@ mod tests {
         for i in 0..3u32 {
             pairs.push((
                 Some(mk_mate(0, 10_300 + i * 10, false, 1)),
-                Some(mk_mate(0, 2_500_500 + i * 10, true, 1)),
+                Some(mk_mate(0, 810_500 + i * 10, true, 1)),
             ));
             pairs.push((
                 Some(mk_mate(0, 10_300, false, 1)),

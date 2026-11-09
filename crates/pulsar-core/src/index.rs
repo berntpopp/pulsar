@@ -217,6 +217,16 @@ impl RefAltCacheBlock {
         }
         (rl, rh, al, ah)
     }
+
+    /// Overwrite the 2-bit `ref` plane at `bp_offset` (e.g. `ALT2` at multiallelic `1/2` sites).
+    #[inline]
+    pub fn set_ref_base(blocks: &mut [Self], bp_offset: usize, base: u8) {
+        if let Some(dst) = blocks.get_mut(bp_offset >> 7) {
+            let (w, bit, (rl, rh)) = ((bp_offset & 127) >> 6, bp_offset & 63, ascii_to_2bit(base));
+            dst.ref_lo[w] = (dst.ref_lo[w] & !(1u64 << bit)) | (rl << bit);
+            dst.ref_hi[w] = (dst.ref_hi[w] & !(1u64 << bit)) | (rh << bit);
+        }
+    }
 }
 
 /// Borrowed slice view over primary + overflow 64B bucket arrays (supports `Vec` or `HugePageBuffer`).
@@ -333,14 +343,11 @@ fn scatter_slice_slabs(
         .collect()
 }
 
-/// Build a 64B cache-line `PulsarHashIndex` consuming per-contig seed chunks to minimize peak RSS.
-///
-/// # Panics
-/// Panics if index limits are exceeded; use [`try_build_hash_index_from_seed_chunks`] for fallible builds.
+/// Build a 64B cache-line `PulsarHashIndex` consuming per-contig seed chunks.
 #[must_use]
 #[expect(
     clippy::expect_used,
-    reason = "infallible wrapper; use try_build_hash_index_from_seed_chunks"
+    reason = "use try_build_hash_index_from_seed_chunks"
 )]
 pub fn build_hash_index_from_seed_chunks(
     seed_chunks: Vec<Vec<(u64, u8, u32, bool)>>,
@@ -677,16 +684,13 @@ pub(crate) fn thin_non_exonic_seeds(
     flat_offset: u32,
     exons: &[(u32, u32)],
 ) {
+    let k = u32::try_from(crate::seq::SYNCMER_K).unwrap_or(21);
     let mut write = start_idx;
     for read in start_idx..raw.len() {
         let item = raw[read];
-        let keep = (item.0 >> 63) == 0 || {
-            let pos = item.2.saturating_sub(flat_offset);
-            let end = pos.saturating_add(u32::try_from(crate::seq::SYNCMER_K).unwrap_or(21));
-            let i = exons.partition_point(|&(s, _)| s < end);
-            i > 0 && exons[i - 1].1 > pos
-        };
-        if keep {
+        let pos = item.2.saturating_sub(flat_offset);
+        let i = exons.partition_point(|&(s, _)| s < pos.saturating_add(k));
+        if (item.0 >> 63) == 0 || (i > 0 && exons[i - 1].1 > pos) {
             raw[write] = item;
             write += 1;
         }

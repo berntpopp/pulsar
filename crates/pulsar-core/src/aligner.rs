@@ -268,14 +268,8 @@ impl VariantSplicedIndex {
     }
 
     /// Build a [`VariantSplicedIndex`] from reference contigs, VCF SNPs, and GTF transcripts.
-    ///
-    /// # Panics
-    /// Panics if index limits are exceeded; use [`Self::try_build`] for fallible builds.
     #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible convenience wrapper; use try_build for fallible builds"
-    )]
+    #[expect(clippy::expect_used, reason = "infallible convenience wrapper")]
     pub fn build(contigs: &[IndexContig], snps: &[IndexSnp], txs: &[IndexTranscript]) -> Self {
         Self::try_build(contigs, snps, txs).expect("VariantSplicedIndex::build limit exceeded")
     }
@@ -373,28 +367,28 @@ pub fn validate_contig_limits(contig_lengths: &[(&str, usize)]) -> Result<(), In
     Ok(())
 }
 
-fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
+type ChromAltPlan = (Vec<u8>, Vec<u32>, Vec<u32>, Vec<(u32, u8)>);
+
+fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPlan {
     let Some(list) = list else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
-    let (mut alt, mut het, mut hom, mut has_alt) =
-        (ref_seq.to_vec(), Vec::new(), Vec::new(), false);
+    let (mut alt, mut het, mut hom, mut alt2, mut has_alt) =
+        (ref_seq.to_vec(), Vec::new(), Vec::new(), Vec::new(), false);
     for &(pos, alt_b) in list {
         let p = pos as usize;
         let is_hom = (alt_b & HOM_ALT_FLAG) != 0;
         let clean_alt = (alt_b & 0x7F) | 0x40;
-        // shortcut: single-ALT bitplane retains first ALT at multiallelic 1/2 sites
         if p < ref_seq.len()
             && is_acgt(ref_seq[p])
             && is_acgt(clean_alt)
             && !clean_alt.eq_ignore_ascii_case(&ref_seq[p])
-            && alt[p].eq_ignore_ascii_case(&ref_seq[p])
         {
-            (alt[p], has_alt) = (clean_alt, true);
-            if is_hom {
-                hom.push(pos);
-            } else {
-                het.push(pos);
+            if alt[p].eq_ignore_ascii_case(&ref_seq[p]) {
+                (alt[p], has_alt) = (clean_alt, true);
+                if is_hom { hom.push(pos) } else { het.push(pos) }
+            } else if !clean_alt.eq_ignore_ascii_case(&alt[p]) {
+                alt2.push((pos, clean_alt));
             }
         }
     }
@@ -402,7 +396,7 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> (Vec<u8>, V
     het.dedup();
     hom.sort_unstable();
     hom.dedup();
-    (if has_alt { alt } else { Vec::new() }, het, hom)
+    (if has_alt { alt } else { Vec::new() }, het, hom, alt2)
 }
 
 fn try_build_indexed_chroms(
@@ -435,14 +429,18 @@ fn try_build_indexed_chroms(
         .enumerate()
         .map(|(idx, (c, (flat_offset, blk_off)))| {
             let (chrom_id, n_blk) = (u8::try_from(idx).unwrap_or(0), c.seq.len().div_ceil(128));
-            let (alt_seq, het_snps, hom_alt_snps) = build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
+            let (alt_seq, het_snps, hom_alt_snps, alt2) =
+                build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
             let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
-            let blocks = chrom_blocks
+            let mut blocks = chrom_blocks
                 .and_then(|b| b.get(blk_off..blk_off + n_blk))
                 .map_or_else(
                     || RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice),
                     <[RefAltCacheBlock]>::to_vec,
                 );
+            for (pos, b2) in alt2 {
+                RefAltCacheBlock::set_ref_base(&mut blocks, pos as usize, b2);
+            }
             let n_runs = build_n_runs(&c.seq);
             IndexedChrom {
                 name: c.name,

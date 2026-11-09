@@ -173,6 +173,93 @@ fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+const PIDX_TX_MAGIC: &[u8; 8] = b"PTXC0001";
+
+/// Serialize [`QuantTranscript`] records and the source GTF byte length into a `.pidx` metadata trailer.
+#[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "IDs < 64KB, counts < 4B")]
+pub fn encode_quant_transcripts_meta(gtf_len: u64, q_txs: &[QuantTranscript]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + q_txs.len() * 64);
+    out.extend_from_slice(PIDX_TX_MAGIC);
+    out.extend_from_slice(&gtf_len.to_le_bytes());
+    out.extend_from_slice(&(q_txs.len() as u32).to_le_bytes());
+    for q in q_txs {
+        out.push(q.chrom_id);
+        out.push(q.strand as u8);
+        for s in [&q.transcript_id, &q.gene_id, &q.gene_name] {
+            let b = s.as_bytes();
+            let n = b.len().min(usize::from(u16::MAX));
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+            out.extend_from_slice(&b[..n]);
+        }
+        out.extend_from_slice(&(q.exons.len() as u32).to_le_bytes());
+        for &(start, end) in &q.exons {
+            out.extend_from_slice(&start.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Decode [`QuantTranscript`] records from a `.pidx` metadata trailer if `expected_gtf_len` matches.
+#[must_use]
+pub fn decode_quant_transcripts_meta(
+    meta: &[u8],
+    expected_gtf_len: Option<u64>,
+) -> Option<Vec<QuantTranscript>> {
+    if meta.len() < 20 || &meta[..8] != PIDX_TX_MAGIC {
+        return None;
+    }
+    let stored_len = u64::from_le_bytes(meta[8..16].try_into().ok()?);
+    if expected_gtf_len.is_some_and(|exp| exp != stored_len) {
+        return None;
+    }
+    let count = u32::from_le_bytes(meta[16..20].try_into().ok()?) as usize;
+    let mut pos = 20usize;
+    let mut out = Vec::with_capacity(count.min(524_288));
+    for _ in 0..count {
+        let &chrom_id = meta.get(pos)?;
+        let strand = match *meta.get(pos + 1)? {
+            1 => SpliceStrand::Forward,
+            2 => SpliceStrand::Reverse,
+            3 => SpliceStrand::NonCanonical,
+            _ => SpliceStrand::Unknown,
+        };
+        pos += 2;
+        let transcript_id = read_meta_str(meta, &mut pos)?;
+        let gene_id = read_meta_str(meta, &mut pos)?;
+        let gene_name = read_meta_str(meta, &mut pos)?;
+        let n_ex = u32::from_le_bytes(meta.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        let mut exons = Vec::with_capacity(n_ex.min(4_096));
+        for _ in 0..n_ex {
+            let s = u32::from_le_bytes(meta.get(pos..pos + 4)?.try_into().ok()?);
+            let e = u32::from_le_bytes(meta.get(pos + 4..pos + 8)?.try_into().ok()?);
+            pos += 8;
+            exons.push((s, e));
+        }
+        out.push(QuantTranscript {
+            transcript_id,
+            gene_id,
+            gene_name,
+            chrom_id,
+            strand,
+            exons,
+        });
+    }
+    (pos == meta.len()).then_some(out)
+}
+
+fn read_meta_str(meta: &[u8], pos: &mut usize) -> Option<String> {
+    let n = u16::from_le_bytes(meta.get(*pos..*pos + 2)?.try_into().ok()?) as usize;
+    *pos += 2;
+    let s = core::str::from_utf8(meta.get(*pos..*pos + n)?)
+        .ok()?
+        .to_owned();
+    *pos += n;
+    Some(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +287,15 @@ mod tests {
                 },
             ]
         );
+        let mut map = FxHashMap::default();
+        map.insert("chr1".to_owned(), 0u8);
+        let q = to_quant_transcripts(&txs, &map);
+        let meta = encode_quant_transcripts_meta(1_234, &q);
+        assert_eq!(
+            decode_quant_transcripts_meta(&meta, Some(1_234)),
+            Some(q.clone())
+        );
+        assert_eq!(decode_quant_transcripts_meta(&meta, Some(9_999)), None);
+        assert_eq!(decode_quant_transcripts_meta(&meta, None), Some(q));
     }
 }

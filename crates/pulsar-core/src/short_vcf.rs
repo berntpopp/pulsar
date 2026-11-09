@@ -432,20 +432,13 @@ pub fn format_short_read_vcf(
         s,
         "{VCF_HEADER_BODY}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}"
     );
-    let mut order: Vec<usize> = (0..records.len()).collect();
-    order.sort_by_key(|&i| (records[i].chrom_id, records[i].pos_0b, records[i].alt_base));
-    for idx in order {
-        let r = &records[idx];
+    for r in records {
         let cname = contigs
             .get(usize::from(r.chrom_id))
             .map_or("unknown", |(n, _)| n.as_str());
         let ref_c = char::from(r.ref_base.to_ascii_uppercase());
         let alt_c = char::from(r.alt_base.to_ascii_uppercase());
-        let qual = if matches!(r.gt, Het | HomAlt) {
-            r.pl[0].max(r.gq)
-        } else {
-            r.gq
-        };
+        let qual = r.pl[0].min(99);
         let (gt_str, [p0, p1, p2], pos_1b) = (r.gt.as_vcf_str(), r.pl, r.pos_0b + 1);
         let _ = writeln!(
             s,

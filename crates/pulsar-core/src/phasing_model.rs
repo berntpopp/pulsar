@@ -252,6 +252,13 @@ fn junctions_compatible_in_overlap(
     ov_start: u32,
     ov_end: u32,
 ) -> bool {
+    let no_indel = |m: &OrientedMateSlice| {
+        m.spans
+            .iter()
+            .map(|s| (s.end - s.start) as usize)
+            .sum::<usize>()
+            == m.seq.len()
+    };
     let check = |src: &[CandidateJunction], dst: &[CandidateJunction]| {
         src.iter()
             .filter(|j| j.donor_pos >= ov_start && j.acceptor_pos <= ov_end)
@@ -260,7 +267,10 @@ fn junctions_compatible_in_overlap(
                     .any(|o| o.donor_pos == j.donor_pos && o.acceptor_pos == j.acceptor_pos)
             })
     };
-    check(&left.junctions, &right.junctions) && check(&right.junctions, &left.junctions)
+    no_indel(left)
+        && no_indel(right)
+        && check(&left.junctions, &right.junctions)
+        && check(&right.junctions, &left.junctions)
 }
 
 fn merge_junction_lists(
@@ -549,48 +559,29 @@ pub fn extract_indel_features(
     let hp_run = chr.map_or(1, |c| {
         local_homopolymer_run(&c.ref_seq, cand.pos_0b as usize)
     });
-    let r2 = if cand.phase_set_1b.is_some() {
-        0.85
-    } else {
-        0.0
-    };
     VariantFeatureVector {
         af: cand.af,
         ln_depth: f64::from(cand.depth).ln_1p(),
-        strand_balance: if cand.strand == SpliceStrand::Unknown {
-            0.3
-        } else {
-            1.0
-        },
+        strand_balance: [1.0, 0.3][usize::from(cand.strand == SpliceStrand::Unknown)],
         dist_to_splice_junction: dist_sj,
         homopolymer_run_len: hp_run,
-        linkage_r2: r2,
+        linkage_r2: [0.0, 0.85][usize::from(cand.phase_set_1b.is_some())],
         is_transition: false,
         is_indel: true,
     }
 }
 
 fn min_dist_to_annotated_sj(chr: &IndexedChrom, pos: u32) -> u32 {
-    let mut best = 1_000u32;
-    let i_d = chr.annotated_donors.partition_point(|&(d, _, _)| d < pos);
-    for &(d, _, _) in chr
-        .annotated_donors
-        .get(i_d.saturating_sub(1)..(i_d + 1).min(chr.annotated_donors.len()))
-        .unwrap_or(&[])
-    {
-        best = best.min(d.abs_diff(pos));
-    }
-    let i_a = chr
-        .annotated_acceptors
-        .partition_point(|&(a, _, _)| a < pos);
-    for &(a, _, _) in chr
-        .annotated_acceptors
-        .get(i_a.saturating_sub(1)..(i_a + 1).min(chr.annotated_acceptors.len()))
-        .unwrap_or(&[])
-    {
-        best = best.min(a.abs_diff(pos));
-    }
-    best
+    let near = |v: &[(u32, u32, SpliceStrand)]| {
+        let i = v.partition_point(|&(p, _, _)| p < pos);
+        v.get(i.saturating_sub(1)..(i + 1).min(v.len()))
+            .unwrap_or(&[])
+            .iter()
+            .map(|&(p, _, _)| p.abs_diff(pos))
+            .min()
+            .unwrap_or(1_000)
+    };
+    near(&chr.annotated_donors).min(near(&chr.annotated_acceptors))
 }
 
 fn local_homopolymer_run(ref_seq: &[u8], pos: usize) -> u8 {
@@ -651,11 +642,14 @@ mod tests {
             strand: SpliceStrand::Forward,
             exons: vec![(50, 202), (400, 800)],
         };
-        let ctg = IndexContig {
-            name: "chr1".into(),
-            seq: ref_seq,
-        };
-        let idx = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[tx],
+        );
         let good_snp = DiscoveredRnaVariant {
             chrom_id: 0,
             pos_0b: 500,

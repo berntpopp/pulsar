@@ -64,22 +64,21 @@ pub fn annotate_junction_consequence(
     a: u32,
     index: &GeneQuantIndex,
 ) -> JunctionGeneAnnotation {
-    if let (Some(idx_d), Some(idx_a)) = (
-        index.lookup_pos(chrom_id, d.saturating_sub(1)),
-        index.lookup_pos(chrom_id, a),
-    ) && idx_d != idx_a
-    {
-        let (g_d, g_a) = (&index.genes[idx_d as usize], &index.genes[idx_a as usize]);
-        if g_d.end <= g_a.start || g_a.end <= g_d.start {
-            return JunctionGeneAnnotation {
-                gene_id: Some(g_d.gene_id.clone()),
-                gene_name: Some(g_d.gene_name.clone()),
-                partner_gene_id: Some(g_a.gene_id.clone()),
-                consequence: SpliceConsequence::ConjoinedReadThrough,
-            };
-        }
-    }
-    let Some(g_idx) = index.lookup_junc(chrom_id, d, a) else {
+    annotate_junction_consequence_stranded(chrom_id, d, a, SpliceStrand::Unknown, index)
+}
+
+/// Classify the functional [`SpliceConsequence`] of a stranded 0-based half-open intron `[d, a)`.
+#[must_use]
+pub fn annotate_junction_consequence_stranded(
+    chrom_id: u8,
+    d: u32,
+    a: u32,
+    strand: SpliceStrand,
+    index: &GeneQuantIndex,
+) -> JunctionGeneAnnotation {
+    let Some((g_idx, partner_idx, consequence)) =
+        classify_junction_gene_idx(chrom_id, d, a, strand, index)
+    else {
         return JunctionGeneAnnotation {
             gene_id: None,
             gene_name: None,
@@ -87,6 +86,33 @@ pub fn annotate_junction_consequence(
             consequence: SpliceConsequence::Intergenic,
         };
     };
+    let g = &index.genes[g_idx as usize];
+    JunctionGeneAnnotation {
+        gene_id: Some(g.gene_id.clone()),
+        gene_name: Some(g.gene_name.clone()),
+        partner_gene_id: partner_idx.map(|p| index.genes[p as usize].gene_id.clone()),
+        consequence,
+    }
+}
+
+fn classify_junction_gene_idx(
+    chrom_id: u8,
+    d: u32,
+    a: u32,
+    strand: SpliceStrand,
+    index: &GeneQuantIndex,
+) -> Option<(u32, Option<u32>, SpliceConsequence)> {
+    if let (Some(idx_d), Some(idx_a)) = (
+        index.lookup_pos(chrom_id, d.saturating_sub(1)),
+        index.lookup_pos(chrom_id, a),
+    ) && idx_d != idx_a
+    {
+        let (g_d, g_a) = (&index.genes[idx_d as usize], &index.genes[idx_a as usize]);
+        if g_d.end <= g_a.start || g_a.end <= g_d.start {
+            return Some((idx_d, Some(idx_a), SpliceConsequence::ConjoinedReadThrough));
+        }
+    }
+    let g_idx = index.lookup_junc_stranded(chrom_id, d, a, strand)?;
     let g = &index.genes[g_idx as usize];
     let consequence = if g.annotated_junctions.binary_search(&(d, a)).is_ok() {
         SpliceConsequence::Annotated
@@ -101,12 +127,7 @@ pub fn annotate_junction_consequence(
             (false, false, _) => SpliceConsequence::DeepIntronic,
         }
     };
-    JunctionGeneAnnotation {
-        gene_id: Some(g.gene_id.clone()),
-        gene_name: Some(g.gene_name.clone()),
-        partner_gene_id: None,
-        consequence,
-    }
+    Some((g_idx, None, consequence))
 }
 
 /// Call `FRASER 2.0` hierarchical gene-level splicing outliers (`padjustGene`) across a [`ReducedSpliceTensor`] cohort.
@@ -131,59 +152,50 @@ pub fn call_fraser2_gene_outliers_from_rows(
     aggregate_tested_junctions_to_genes(&tested, index, cfg)
 }
 
-type GeneLeadGroup = (
-    String,
-    Option<String>,
-    SpliceConsequence,
-    Fraser2CohortOutlier,
-    usize,
-);
+type GeneLeadGroup = (Option<u32>, SpliceConsequence, Fraser2CohortOutlier, usize);
 
 fn group_tested_junctions_by_sample_gene(
     tested: &[Fraser2CohortOutlier],
     index: &GeneQuantIndex,
 ) -> BTreeMap<usize, Vec<Fraser2GeneOutlier>> {
-    let mut by_sample_gene: BTreeMap<(usize, String), GeneLeadGroup> = BTreeMap::new();
+    let mut by_sample_gene: BTreeMap<(usize, u32), GeneLeadGroup> = BTreeMap::new();
     let mut ann_cache = rustc_hash::FxHashMap::default();
     for &call in tested {
         let k = call.row.key;
-        let ann = ann_cache
-            .entry((k.chrom_id(), k.donor_pos(), k.acceptor_pos()))
-            .or_insert_with(|| {
-                annotate_junction_consequence(k.chrom_id(), k.donor_pos(), k.acceptor_pos(), index)
-            })
-            .clone();
-        let Some(gene_id) = ann
-            .gene_id
-            .filter(|_| ann.consequence != SpliceConsequence::Intergenic)
-        else {
+        let Some((g_idx, partner_idx, consequence)) = *ann_cache.entry(k).or_insert_with(|| {
+            classify_junction_gene_idx(
+                k.chrom_id(),
+                k.donor_pos(),
+                k.acceptor_pos(),
+                k.strand(),
+                index,
+            )
+        }) else {
             continue;
         };
-        let entry = by_sample_gene.entry((call.sample_idx, gene_id)).or_insert((
-            ann.gene_name.unwrap_or_default(),
-            ann.partner_gene_id.clone(),
-            ann.consequence,
+        let entry = by_sample_gene.entry((call.sample_idx, g_idx)).or_insert((
+            partner_idx,
+            consequence,
             call,
             0,
         ));
-        entry.4 += 1;
-        if is_better_lead(&call, &entry.3) {
-            (entry.1, entry.2, entry.3) = (ann.partner_gene_id, ann.consequence, call);
+        entry.3 += 1;
+        if is_better_lead(&call, &entry.2) {
+            (entry.0, entry.1, entry.2) = (partner_idx, consequence, call);
         }
     }
     let mut by_sample: BTreeMap<usize, Vec<Fraser2GeneOutlier>> = BTreeMap::new();
-    for ((sample_idx, gene_id), (gene_name, partner_gene_id, consequence, lead_junction, k_junc)) in
-        by_sample_gene
-    {
+    for ((sample_idx, g_idx), (partner_idx, consequence, lead_junction, k_junc)) in by_sample_gene {
+        let g = &index.genes[g_idx as usize];
         let p_gene_holm = gene_holm_min_p(lead_junction.p_value, k_junc);
         by_sample
             .entry(sample_idx)
             .or_default()
             .push(Fraser2GeneOutlier {
                 sample_idx,
-                gene_id,
-                gene_name,
-                partner_gene_id,
+                gene_id: g.gene_id.clone(),
+                gene_name: g.gene_name.clone(),
+                partner_gene_id: partner_idx.map(|p| index.genes[p as usize].gene_id.clone()),
                 lead_junction,
                 consequence,
                 num_tested_junctions: k_junc,
@@ -260,41 +272,59 @@ mod tests {
     #[test]
     fn annotate_junction_consequence_classifies_all_seven_categories_and_strands() {
         let idx = build_two_gene_index();
-        assert_eq!(
-            annotate_junction_consequence(0, 1_200, 2_000, &idx).consequence,
-            SpliceConsequence::Annotated
-        );
-        assert_eq!(
-            annotate_junction_consequence(0, 1_200, 3_000, &idx).consequence,
-            SpliceConsequence::ExonSkip
-        );
-        assert_eq!(
-            annotate_junction_consequence(0, 1_200, 1_800, &idx).consequence,
-            SpliceConsequence::NovelAcceptor
-        );
-        assert_eq!(
-            annotate_junction_consequence(0, 1_400, 2_000, &idx).consequence,
-            SpliceConsequence::NovelDonor
-        );
-        assert_eq!(
-            annotate_junction_consequence(0, 1_400, 1_800, &idx).consequence,
-            SpliceConsequence::DeepIntronic
-        );
-        // Reverse strand: left coordinate `d` is 3' acceptor, right coordinate `a` is 5' donor
-        assert_eq!(
-            annotate_junction_consequence(0, 10_200, 10_800, &idx).consequence,
-            SpliceConsequence::NovelDonor
-        );
-        assert_eq!(
-            annotate_junction_consequence(0, 10_400, 11_000, &idx).consequence,
-            SpliceConsequence::NovelAcceptor
-        );
+        for (d, a, exp) in [
+            (1_200, 2_000, SpliceConsequence::Annotated),
+            (1_200, 3_000, SpliceConsequence::ExonSkip),
+            (1_200, 1_800, SpliceConsequence::NovelAcceptor),
+            (1_400, 2_000, SpliceConsequence::NovelDonor),
+            (1_400, 1_800, SpliceConsequence::DeepIntronic),
+            (10_200, 10_800, SpliceConsequence::NovelDonor),
+            (10_400, 11_000, SpliceConsequence::NovelAcceptor),
+            (50_000, 51_000, SpliceConsequence::Intergenic),
+        ] {
+            assert_eq!(
+                annotate_junction_consequence(0, d, a, &idx).consequence,
+                exp
+            );
+        }
         let rt = annotate_junction_consequence(0, 3_200, 10_000, &idx);
-        assert_eq!(rt.consequence, SpliceConsequence::ConjoinedReadThrough);
-        assert_eq!(rt.partner_gene_id.as_deref(), Some("ENSG002"));
         assert_eq!(
-            annotate_junction_consequence(0, 50_000, 51_000, &idx).consequence,
-            SpliceConsequence::Intergenic
+            (rt.consequence, rt.partner_gene_id.as_deref()),
+            (SpliceConsequence::ConjoinedReadThrough, Some("ENSG002"))
+        );
+        let mk_tx = |id: &str, st, exons| QuantTranscript {
+            transcript_id: id.into(),
+            gene_id: id.into(),
+            gene_name: id.into(),
+            chrom_id: 0,
+            strand: st,
+            exons,
+        };
+        let anti_idx = GeneQuantIndex::build(
+            1,
+            &[
+                mk_tx(
+                    "GFWD",
+                    SpliceStrand::Forward,
+                    vec![(1_000, 1_500), (2_500, 3_000)],
+                ),
+                mk_tx(
+                    "GREV",
+                    SpliceStrand::Reverse,
+                    vec![(1_150, 1_210), (2_490, 2_550)],
+                ),
+            ],
+        );
+        let rev_ann = annotate_junction_consequence_stranded(
+            0,
+            1_210,
+            2_490,
+            SpliceStrand::Reverse,
+            &anti_idx,
+        );
+        assert_eq!(
+            (rev_ann.gene_id.as_deref(), rev_ann.consequence),
+            (Some("GREV"), SpliceConsequence::Annotated)
         );
     }
 

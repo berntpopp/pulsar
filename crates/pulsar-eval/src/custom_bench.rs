@@ -26,7 +26,6 @@ use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
     format_fraser2_tsv,
 };
-use pulsar_io::hugepage::write_pidx_raw_tables;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -525,15 +524,12 @@ fn write_monorail_coverage_and_qc(
 
 fn build_splicing_records_and_save_index(
     spec: &CustomGenomeBenchSpec,
-    index: &VariantSplicedIndex,
-    snps: &[IndexSnp],
+    loaded: &crate::LoadedSplicedIndex,
     summary: &AlignBatchSummary,
 ) -> Result<Vec<Fraser2SpliceRecord>, EvalError> {
     if let Some(pidx_p) = &spec.save_index {
-        let block_slices: Vec<&[_]> = index.chroms.iter().map(|c| c.blocks.as_slice()).collect();
-        let (prim, ovf) = (&index.hash_index.primary, &index.hash_index.overflow);
-        let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
-        write_pidx_raw_tables(pidx_p, prim, ovf, &block_slices, counts).map_err(|source| {
+        crate::save_spliced_index_pidx(pidx_p, &loaded.index, spec.gtf.as_deref(), &loaded.q_txs)
+            .map_err(|source| {
             EvalError::Io(IoError::File {
                 path: pidx_p.clone(),
                 source,
@@ -557,7 +553,7 @@ fn build_splicing_records_and_save_index(
             padj_fdr: 1.0,
         })
         .collect();
-    let records = build_fraser2_records("SAMPLE_1", &index.chroms, &outliers, snps);
+    let records = build_fraser2_records("SAMPLE_1", &loaded.index.chroms, &outliers, &loaded.snps);
     if let Some(fr_p) = &spec.out_fraser {
         write_text_file(fr_p, &format_fraser2_tsv(&records))?;
     }
@@ -622,8 +618,7 @@ pub fn run_custom_genome_benchmark(
     let t1 = Instant::now();
     let (summary, accs) = stream_align_and_write_outputs(spec, &loaded.index, &loaded.snps)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let gf_records =
-        build_splicing_records_and_save_index(spec, &loaded.index, &loaded.snps, &summary)?;
+    let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
     let q_recs =
         GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs).quantify_batch(&summary);
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();

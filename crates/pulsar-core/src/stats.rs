@@ -143,23 +143,6 @@ pub fn estimate_beta_binomial_rho_from_slice(
     best_rho.clamp(1e-4, 0.5)
 }
 
-/// Approximate the two-sided standard normal tail probability `erfc(|z| / sqrt(2))`.
-#[inline]
-#[must_use]
-fn normal_two_sided_p(z: f64) -> f64 {
-    let x = z.abs() * core::f64::consts::FRAC_1_SQRT_2;
-    let t = 1.0 / (1.0 + 0.5 * x);
-    let poly = -1.265_512_23
-        + t * (1.000_023_68
-            + t * (0.374_091_96
-                + t * (0.096_784_18
-                    + t * (-0.186_288_06
-                        + t * (0.278_868_07
-                            + t * (-1.135_203_98
-                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
-    (t * (-x * x + poly).exp()).clamp(0.0, 1.0)
-}
-
 /// Compute the exact two-sided Beta-Binomial p-value for `k` successes in `n` trials given `(mu, rho)`.
 #[must_use]
 pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
@@ -169,25 +152,21 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     let k_obs = k.min(n);
     let r = rho.clamp(1e-5, 0.99);
     let nf = f64::from(n);
-    if (mu - 0.5).abs() <= 1e-12 {
+    if (mu - 0.5).abs() <= 1e-12 && r < 1.0 / 3.0 {
         let k_min = k_obs.min(n - k_obs);
         if 2 * k_min == n {
             return 1.0;
         }
-        if k_min > 1024 && n > 2048 {
-            let var = 0.25 * nf * (1.0 + (nf - 1.0) * r);
-            let z = (f64::from(n - 2 * k_min) - 1.0).max(0.0) / (2.0 * var.sqrt());
-            return normal_two_sided_p(z);
-        }
-        let theta = (1.0 - r) / r;
-        let alpha = 0.5 * theta;
-        let mut lp =
-            ln_gamma(theta) - ln_gamma(alpha) + ln_gamma(nf + alpha) - ln_gamma(nf + theta);
-        let mut p_half = lp.exp();
-        for x in 0..k_min {
+        let alpha = 0.5 * (1.0 - r) / r;
+        let mut term = beta_binomial_log_pmf(k_min, n, alpha, alpha).exp();
+        let mut p_half = term;
+        for x in (1..=k_min).rev() {
             let xf = f64::from(x);
-            lp += (((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + alpha))).ln();
-            p_half += lp.exp();
+            term *= (xf * (nf - xf + alpha)) / ((nf - xf + 1.0) * (xf - 1.0 + alpha));
+            p_half += term;
+            if term <= p_half * 1e-16 {
+                break;
+            }
         }
         return (2.0 * p_half).clamp(0.0, 1.0);
     }
@@ -672,8 +651,12 @@ mod tests {
         assert!(
             (exact_beta_binomial_two_sided_p(250_000, 500_000, 0.5, 0.005) - 1.0).abs() < 1e-12
         );
-        let p_deep = exact_beta_binomial_two_sided_p(500, 500_000, 0.5, 0.005);
-        assert!((0.0..1e-20).contains(&p_deep));
+        let p_1024 = exact_beta_binomial_two_sided_p(1_024, 500_000, 0.5, 0.005);
+        let p_1025 = exact_beta_binomial_two_sided_p(1_025, 500_000, 0.5, 0.005);
+        assert!(p_1024 <= p_1025 && p_1025 < 1e-20);
+        let p_u_mode = exact_beta_binomial_two_sided_p(0, 20, 0.5, 0.4);
+        let p_u_trough = exact_beta_binomial_two_sided_p(9, 20, 0.5, 0.4);
+        assert!((p_u_mode - 1.0).abs() < 1e-12 && p_u_trough < 0.25);
         let p_norm = exact_beta_binomial_two_sided_p(1_200, 4_000, 0.5, 0.005);
         assert!((1e-12..1e-6).contains(&p_norm));
         let raw = [0.001, 0.02, 0.04, 0.50];

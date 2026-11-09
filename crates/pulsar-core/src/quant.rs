@@ -105,7 +105,8 @@ impl GeneQuantRecord {
         if n < 10 || !vg.is_finite() || vg < 0.0 {
             return 1.0;
         }
-        let rho_eff = DEFAULT_ASE_RHO + (1.0 - DEFAULT_ASE_RHO) * (vg / (1.0 + vg));
+        let rho_eff = (DEFAULT_ASE_RHO + (1.0 - DEFAULT_ASE_RHO) * (vg / (1.0 + vg)))
+            .clamp(DEFAULT_ASE_RHO, 0.30);
         exact_beta_binomial_two_sided_p(self.h1_alt_count, n, 0.5, rho_eff)
     }
 }
@@ -344,8 +345,19 @@ impl GeneQuantIndex {
     }
 
     pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
+        self.lookup_junc_stranded(chrom_id, d, a, SpliceStrand::Unknown)
+    }
+
+    pub(crate) fn lookup_junc_stranded(
+        &self,
+        chrom_id: u8,
+        d: u32,
+        a: u32,
+        strand: SpliceStrand,
+    ) -> Option<u32> {
         let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
-        let mut best: Option<(u32, u32)> = None;
+        let mut best: Option<((u32, u32), u32)> = None;
+        let has_st = matches!(strand, SpliceStrand::Forward | SpliceStrand::Reverse);
         let d_bins = (d.saturating_sub(50) >> BIN_SHIFT)..=(d.saturating_add(50) >> BIN_SHIFT);
         let a_bins = (a.saturating_sub(50) >> BIN_SHIFT)..=(a.saturating_add(50) >> BIN_SHIFT);
         for bin in d_bins.chain(a_bins) {
@@ -361,8 +373,9 @@ impl GeneQuantIndex {
                 } else {
                     u32::from(d >= g.start && a <= g.end)
                 };
-                if sc > 0 && best.is_none_or(|(b_sc, _)| sc > b_sc) {
-                    best = Some((sc, g_idx));
+                let st_ok = u32::from(!has_st || g.strand == strand);
+                if sc > 0 && best.is_none_or(|(b_sc, _)| (st_ok, sc) > b_sc) {
+                    best = Some(((st_ok, sc), g_idx));
                 }
             }
         }

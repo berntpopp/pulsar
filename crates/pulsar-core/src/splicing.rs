@@ -629,7 +629,6 @@ pub(crate) fn evaluate_cohort_tested_junctions(
                 .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount)),
         );
     });
-    populate_global_bh_fdr(&mut tested);
     tested
 }
 
@@ -671,7 +670,6 @@ pub(crate) fn evaluate_cohort_rows_tested_junctions(
     evaluate_cohort_keys_with_svd(&keys, cohort_rows.len(), cfg, &mut tested, |key, buf| {
         cursor.fill_at_key(key, cfg.pseudocount, buf);
     });
-    populate_global_bh_fdr(&mut tested);
     tested
 }
 
@@ -691,6 +689,7 @@ fn filter_cohort_outliers(
     mut tested: Vec<Fraser2CohortOutlier>,
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2CohortOutlier> {
+    populate_global_bh_fdr(&mut tested);
     tested.retain(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard);
     tested
 }

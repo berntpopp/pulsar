@@ -17,7 +17,8 @@ pub use pulsar_io::fastq::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
 };
 use pulsar_io::ga4gh::format_sam_header_with_rg_and_cl;
-use pulsar_io::hugepage::read_pidx_tables;
+use pulsar_io::gtf::{decode_quant_transcripts_meta, encode_quant_transcripts_meta};
+use pulsar_io::hugepage::{read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_meta};
 
 use crate::real_data::{
     EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_snps,
@@ -85,7 +86,24 @@ pub fn load_or_build_spliced_index_with_mode(
         })
         .collect();
     let map = build_chrom_lookup(&contigs);
-    let (txs, q_txs) = gtf.map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?;
+    let cached_q = pidx_path.and_then(|pidx| {
+        let meta = read_pidx_meta_from_file(pidx).ok()?;
+        let exp_len = gtf.and_then(|g| std::fs::metadata(g).ok().map(|m| m.len()));
+        decode_quant_transcripts_meta(&meta, exp_len)
+    });
+    let (txs, q_txs) = if let Some(q_txs) = cached_q {
+        let txs = q_txs
+            .iter()
+            .map(|q| IndexTranscript {
+                chrom_id: q.chrom_id,
+                strand: q.strand,
+                exons: q.exons.clone(),
+            })
+            .collect();
+        (txs, q_txs)
+    } else {
+        gtf.map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?
+    };
     let snps = vcf.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
     let t0 = Instant::now();
     let index = match pidx_path {
@@ -100,6 +118,30 @@ pub fn load_or_build_spliced_index_with_mode(
         snps,
         build_ms,
     })
+}
+
+/// Save a built [`VariantSplicedIndex`] to `.pidx` along with optional cached [`QuantTranscript`] metadata.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if writing the `.pidx` file fails.
+pub fn save_spliced_index_pidx(
+    pidx_p: &Path,
+    index: &VariantSplicedIndex,
+    gtf_p: Option<&Path>,
+    q_txs: &[QuantTranscript],
+) -> std::io::Result<()> {
+    let block_slices: Vec<&[_]> = index.chroms.iter().map(|c| c.blocks.as_slice()).collect();
+    let (prim, ovf) = (&index.hash_index.primary, &index.hash_index.overflow);
+    let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
+    let meta = if q_txs.is_empty() {
+        Vec::new()
+    } else {
+        let gtf_len = gtf_p
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        encode_quant_transcripts_meta(gtf_len, q_txs)
+    };
+    write_pidx_with_meta(pidx_p, (prim, ovf), &block_slices, counts, &meta)
 }
 
 fn load_index_from_pidx(

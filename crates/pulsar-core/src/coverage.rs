@@ -154,17 +154,21 @@ impl CoverageAccumulator {
     /// Record all aligned CIGAR exonic spans from a chunk of mate alignments.
     pub fn record_mates(&mut self, mates: &[(Option<MateAlignment>, Option<MateAlignment>)]) {
         for (m1, m2) in mates {
+            if let (Some(a), Some(b)) = (m1.as_ref(), m2.as_ref())
+                && a.chrom_id == b.chrom_id
+                && a.is_rc != b.is_rc
+                && a.start_pos() < b.end_pos()
+                && b.start_pos() < a.end_pos()
+            {
+                let (pri, sec) = if a.mapq() >= b.mapq() { (a, b) } else { (b, a) };
+                if let Some(bucket) = self.chrom_spans.get_mut(usize::from(pri.chrom_id)) {
+                    push_overlapping_pair(bucket, pri, sec);
+                }
+                continue;
+            }
             for mate in [m1.as_ref(), m2.as_ref()].into_iter().flatten() {
-                let Some(bucket) = self.chrom_spans.get_mut(usize::from(mate.chrom_id)) else {
-                    continue;
-                };
-                let q10 = if mate.mapq() >= 10 { Q10_BIT } else { 0 };
-                for sp in mate.spans_slice() {
-                    if sp.start < sp.end {
-                        let len = u64::from(sp.end - sp.start) & END_MASK;
-                        let packed = (u64::from(sp.start) << 32) | len | q10;
-                        bucket.push(packed);
-                    }
+                if let Some(bucket) = self.chrom_spans.get_mut(usize::from(mate.chrom_id)) {
+                    push_mate_spans(bucket, mate, &[]);
                 }
             }
         }
@@ -191,7 +195,7 @@ impl CoverageAccumulator {
             .enumerate()
             .map(|(cid, (spans, exons))| {
                 #[expect(clippy::cast_possible_truncation, reason = "cid < 255")]
-                sweep_chrom_coverage(cid as u8, &spans, &exons, emit_bedgraph)
+                sweep_chrom_coverage(cid as u8, spans, &exons, emit_bedgraph)
             })
             .collect();
         let mut summary = CoverageSummary {
@@ -227,6 +231,37 @@ struct ChromSweepOut {
     dog_readthrough: Vec<DogReadthroughRecord>,
 }
 
+fn push_overlapping_pair(bucket: &mut Vec<u64>, pri: &MateAlignment, sec: &MateAlignment) {
+    push_mate_spans(bucket, pri, &[]);
+    let mut cuts = [(0u32, 0u32); 4];
+    let mut n_cuts = 0usize;
+    for sp in pri.spans_slice() {
+        if sp.start < sp.end && n_cuts < cuts.len() {
+            cuts[n_cuts] = (sp.start, sp.end);
+            n_cuts += 1;
+        }
+    }
+    push_mate_spans(bucket, sec, &cuts[..n_cuts]);
+}
+
+fn push_mate_spans(bucket: &mut Vec<u64>, mate: &MateAlignment, cuts: &[(u32, u32)]) {
+    let q10 = if mate.mapq() >= 10 { Q10_BIT } else { 0 };
+    for sp in mate.spans_slice() {
+        if sp.start >= sp.end {
+            continue;
+        }
+        if cuts.is_empty() {
+            let len = u64::from(sp.end - sp.start) & END_MASK;
+            bucket.push((u64::from(sp.start) << 32) | len | q10);
+        } else {
+            for (s, e) in subtract_sorted_intervals((sp.start, sp.end), cuts) {
+                let len = u64::from(e - s) & END_MASK;
+                bucket.push((u64::from(s) << 32) | len | q10);
+            }
+        }
+    }
+}
+
 fn build_sorted_boundary_deltas(spans: &[u64]) -> Vec<(u32, i32, i32)> {
     let mut raw: Vec<(u32, i32, i32)> = Vec::with_capacity(spans.len() * 2);
     for &p in spans {
@@ -254,11 +289,12 @@ fn build_sorted_boundary_deltas(spans: &[u64]) -> Vec<(u32, i32, i32)> {
 
 fn sweep_chrom_coverage(
     chrom_id: u8,
-    spans: &[u64],
+    spans: Vec<u64>,
     exons: &[&DisjointExonInterval],
     emit_bedgraph: bool,
 ) -> ChromSweepOut {
-    let deltas = build_sorted_boundary_deltas(spans);
+    let deltas = build_sorted_boundary_deltas(&spans);
+    drop(spans);
     let (reg_targets, reg_pieces) = build_chrom_region_targets(exons);
     let mut exon_sums: Vec<(u64, u64)> = vec![(0, 0); exons.len()];
     let mut reg_sums: Vec<(u64, u64)> = vec![(0, 0); reg_targets.len()];
@@ -604,5 +640,25 @@ mod tests {
         assert_eq!((rev_dog.start, rev_dog.end), (6_000, 10_000));
         assert_eq!(rev_dog.clean_length, 4_000);
         assert_eq!(rev_dog.base_sum_all, 1_000);
+    }
+
+    #[test]
+    fn test_overlapping_inward_mate_pair_not_double_counted() {
+        let m1 = mock_spliced_mate(1, &[(100, 200)]);
+        let mut m2 = mock_spliced_mate(1, &[(150, 250)]);
+        m2.is_rc = true;
+        let mut acc = CoverageAccumulator::new(1);
+        acc.record_mates(&[(Some(m1), Some(m2))]);
+        let cov = acc.finish(&[], true);
+        assert_eq!((cov.auc_all, cov.auc_q10), (150, 150));
+        assert_eq!(cov.bedgraph.len(), 1);
+        assert_eq!(
+            (
+                cov.bedgraph[0].start,
+                cov.bedgraph[0].end,
+                cov.bedgraph[0].depth_all
+            ),
+            (100, 250, 1)
+        );
     }
 }
