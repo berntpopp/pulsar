@@ -8,20 +8,23 @@ use crate::aligner::{
     unpack_virtual_coord,
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
-use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
+use crate::aligner_long_cand::{
+    MIN_WG_ALIGNED_QUERY, chain_candidate, pick_best_candidate, reseed_partial_candidates,
+};
+use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
     format_long_sam_record, populate_long_alignment_cigar, push_cigar_op, quantize_splice_pwm_i8,
 };
-use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, rescue_terminal_splices};
+use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
+use crate::aligner_long_junc::{drop_unsupported_internal_exons, snap_junctions_to_annotation};
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord, probe_query_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
-use crate::splice_refine::{refine_long_cohort_splicing, score_splice_motif_pwm};
+use crate::splice_refine::refine_long_cohort_splicing;
 use crate::splicing::{
-    AlignedSpan, CandidateJunction, HaplotypeTag, SpliceStrand, SpliceTensorConfig,
-    SpliceTensorShard, classify_intron_motif, compute_fraser2_jaccard, extract_outrigger_se_mxe,
-    is_acceptor_dinuc, reduce_splice_shards,
+    AlignedSpan, CandidateJunction, HaplotypeTag, SpliceTensorConfig, SpliceTensorShard,
+    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
 };
 
 const MAX_LONG_SEED_OCC: usize = crate::aligner_verify::MAX_SEED_OCCURRENCES;
@@ -193,40 +196,26 @@ pub(crate) fn align_long_read_core(
     if hits.is_empty() {
         return None;
     }
-    let (mut rc_cache, mut best, mut second_score) = (None, None::<LongReadAlignment>, 0i32);
+    let mut rc_cache = None;
+    let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(6);
     for (chrom_id, is_rc, min_g, max_g) in top_candidate_loci(&hits, cfg.max_intron_len) {
-        let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
-            continue;
-        };
         let anchors = extract_locus_anchors(&hits, (chrom_id, is_rc), (min_g, max_g));
         let oriented = if is_rc {
             rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned())
         } else {
             seq
         };
-        if !anchors.is_empty()
-            && let Some((spans, junctions, (q_start, q_end), score)) =
-                chain_locus_anchors(chr, oriented, &anchors, cfg)
-        {
-            let mut c = LongReadAlignment::default();
-            (c.chrom_id, c.is_rc, c.q_start, c.q_end) =
-                (chrom_id, is_rc, q_start, q_end.max(q_start));
-            (c.start, c.end) = (
-                spans.first().map_or(0, |s| s.start),
-                spans.last().map_or(0, |s| s.end),
-            );
-            (c.chain_score, c.dp_score, c.spans, c.junctions) = (score, score, spans, junctions);
-            if !index.is_whole_genome() {
-                rescue_terminal_splices(chr, oriented, &mut c);
-                c.chain_score += i32::try_from(c.q_end.saturating_sub(c.q_start) >> 4).unwrap_or(0);
-            }
-            if best.as_ref().is_none_or(|b| c.chain_score > b.chain_score) {
-                second_score = best.as_ref().map_or(second_score, |b| b.chain_score);
-                best = Some(c);
-            } else {
-                second_score = second_score.max(c.chain_score);
-            }
+        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc), cfg) {
+            cands.push((c, anchors));
         }
+    }
+    if index.is_whole_genome() {
+        reseed_partial_candidates(index, seq, &mut cands, cfg);
+    }
+    let (mut best, second_score) = pick_best_candidate(cands);
+    // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
+    if index.is_whole_genome() {
+        best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);
     }
     finalize_best_long_cand(
         index,
@@ -258,6 +247,10 @@ fn finalize_best_long_cand(
     };
     if emit_cigar {
         populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
+        if drop_unsupported_internal_exons(chr, win) {
+            populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
+        }
+        snap_junctions_to_annotation(chr, oriented, win);
     } else {
         populate_long_nm_fast(&chr.ref_seq, oriented, win);
     }
@@ -449,6 +442,7 @@ fn append_record_anchors(
             r_pos,
             g_pos,
             is_vwin,
+            len: INDEX_SEED_LEN,
         };
         out.push(OrientedSeedHit {
             chrom_id,
@@ -530,14 +524,19 @@ fn extract_locus_anchors(
         .filter(|h| h.chrom_id == cid && h.is_rc == is_rc && (lo..=hi).contains(&h.anchor.g_pos))
         .map(|h| h.anchor)
         .collect();
+    tidy_locus_anchors(&mut anchors);
+    anchors
+}
+
+/// Sort, merge duplicate `(r_pos, g_pos)` anchors (keeping `is_vwin`), and thin dense diagonals.
+pub(crate) fn tidy_locus_anchors(anchors: &mut Vec<LongAnchor>) {
     anchors.sort_unstable();
     anchors.dedup_by(|a, b| {
         let dup = a.r_pos == b.r_pos && a.g_pos == b.g_pos;
         b.is_vwin |= dup && a.is_vwin;
         dup
     });
-    thin_collinear_anchors(&mut anchors);
-    anchors
+    thin_collinear_anchors(anchors);
 }
 
 fn thin_collinear_anchors(anchors: &mut Vec<LongAnchor>) {
@@ -602,80 +601,6 @@ fn classify_long_haplotype(
     }
 }
 
-pub(crate) fn insert_microexon_into_aln(
-    aln: &mut LongReadAlignment,
-    idx: usize,
-    (d_a, a_b): (u32, u32),
-    (me_pos, me_end): (u32, u32),
-    st: SpliceStrand,
-) {
-    let (s0, s1) = (aln.spans[idx].start, aln.spans[idx + 1].end);
-    crate::aligner_long_cigar::resize_span(&mut aln.spans[idx], s0, d_a);
-    crate::aligner_long_cigar::resize_span(&mut aln.spans[idx + 1], a_b, s1);
-    let m_len = u16::try_from(me_end.saturating_sub(me_pos)).unwrap_or(u16::MAX);
-    let (l_anchor, r_anchor) = (
-        aln.spans[idx].matched_bases,
-        aln.spans[idx + 1].matched_bases,
-    );
-    aln.spans
-        .insert(idx + 1, AlignedSpan::new(me_pos, me_end, m_len));
-    aln.junctions[idx] = CandidateJunction::new(d_a, me_pos, l_anchor, m_len, st);
-    aln.junctions.insert(
-        idx + 1,
-        CandidateJunction::new(me_end, a_b, m_len, r_anchor, st),
-    );
-}
-
-pub(crate) fn scan_intron_for_microexon(
-    ref_seq: &[u8],
-    donor_a: u32,
-    acceptor_b: u32,
-    micro_seq: &[u8],
-    strand: SpliceStrand,
-) -> Option<u32> {
-    let (m_len, start) = (micro_seq.len(), (donor_a as usize) + 20);
-    let end = (acceptor_b as usize).saturating_sub(20 + m_len);
-    if end <= start || end - start > 50_000 || end + m_len + 2 > ref_seq.len() {
-        return None;
-    }
-    for pos in start..=end {
-        let r = &ref_seq[pos - 2..pos + m_len + 2];
-        let (st, is_can) = classify_intron_motif(r[m_len + 2], r[m_len + 3], r[0], r[1]);
-        if is_can
-            && (st == strand || strand == SpliceStrand::Unknown)
-            && crate::aligner_long_cigar::count_exact(&r[2..2 + m_len], micro_seq)
-                + usize::from(m_len >= 9)
-                >= m_len
-            && let (Ok(me_pos), Ok(m_u32)) = (u32::try_from(pos), u32::try_from(m_len))
-            && score_splice_motif_pwm(ref_seq, donor_a, me_pos, strand) > 0.0
-            && score_splice_motif_pwm(ref_seq, me_pos + m_u32, acceptor_b, strand) > 0.0
-        {
-            return Some(me_pos);
-        }
-    }
-    None
-}
-
-pub(crate) fn find_exon_b_q_offset(
-    ref_seq: &[u8],
-    seq: &[u8],
-    span_b: &AlignedSpan,
-    q_min: usize,
-) -> Option<(usize, u32)> {
-    use crate::aligner_long_cigar::find_9mer_in_window;
-    let win = (q_min, q_min + if q_min == 0 { 320 } else { 32 });
-    if let Some(q) = find_9mer_in_window(ref_seq, seq, span_b.start as usize, win) {
-        return Some((q, span_b.start));
-    }
-    (1..=28u32).find_map(|sh| {
-        let (a, au) = (span_b.start + sh, (span_b.start + sh) as usize);
-        let ok = a + 8 < span_b.end
-            && (2..=ref_seq.len()).contains(&au)
-            && is_acceptor_dinuc(ref_seq[au - 2], ref_seq[au - 1]);
-        ok.then(|| find_9mer_in_window(ref_seq, seq, au, win).map(|q| (q, a)))?
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{LongAnchor, OrientedSeedHit, extract_locus_anchors};
@@ -688,6 +613,7 @@ mod tests {
                 r_pos: 10,
                 g_pos: 100,
                 is_vwin,
+                len: 21,
             },
         };
         let out = extract_locus_anchors(&[h(false), h(true)], (0, false), (0, 200));

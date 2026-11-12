@@ -10,14 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{
-    LongReadAlignment, align_long_read_core, find_exon_b_q_offset, insert_microexon_into_aln,
-    populate_long_nm_fast, scan_intron_for_microexon,
-};
+use crate::aligner_long::{LongReadAlignment, align_long_read_core, populate_long_nm_fast};
 use crate::aligner_long_chain::find_exon_a_end_q_offset;
 use crate::aligner_long_cigar::{
     count_exact, is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar, resize_span,
     sync_junction_anchors,
+};
+use crate::splice_motif::{
+    find_exon_b_q_offset, insert_microexon_into_aln, scan_intron_for_microexon,
 };
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 

@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
-use crate::aligner_long_chain::{best_shifted_matches, canonical_motif_score, collect_motif_sites};
+use crate::aligner_long_chain::best_shifted_matches;
+use crate::splice_motif::{canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
