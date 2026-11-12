@@ -11,7 +11,7 @@ use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
 use crate::splice_motif::{
     MIN_NONCANON_ANCHOR, classify_acceptor_dinuc, classify_donor_dinuc, denovo_overhang_penalty,
-    pair_strand,
+    noncanon_motif_cost, pair_strand,
 };
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
@@ -371,8 +371,13 @@ fn commit_denovo_hit(
     let (len, tail_hq, max_tail_hq) = metrics;
     let short_ok = au.saturating_sub(du) <= 2_500 && tail_hq <= max_tail_hq;
     if let Some(pen) = denovo_overhang_penalty(ctx.chr, junc, len, hit.edits, short_ok) {
-        // Any canonical (annotated or de novo) hit outranks every non-canonical one.
-        let nc_rank = 1_000 * i32::from(strand == SpliceStrand::NonCanonical);
+        // Canonical hits outrank all non-canonical ones; among those each implied motif SNV costs
+        // an edit, so a repeat-shifted copy (anchor longer by the shift) loses to the true site.
+        let nc_rank = if strand == SpliceStrand::NonCanonical {
+            1_000 + 4 * i32::from(noncanon_motif_cost(ctx.chr, du, au))
+        } else {
+            0
+        };
         let qual = overhang_qual(len, hit.edits) - nc_rank;
         if best.is_none_or(|(bq, _)| qual > bq) {
             hit.penalty = pen;
