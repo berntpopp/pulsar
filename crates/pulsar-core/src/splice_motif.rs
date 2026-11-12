@@ -73,6 +73,22 @@ fn is_strict_canonical_gt_ag(chr: &IndexedChrom, d: usize, a: usize, st: SpliceS
     matches_chr_at(chr, pos, ch)
 }
 
+/// Substitutions (REF/ALT) separating `d..a` from a `GT-AG` / `CT-AC` intron: `1` for a
+/// variant-created site, more for a repeat-shifted placement of the same half-canonical junction.
+pub(crate) fn noncanon_motif_cost(chr: &IndexedChrom, d: usize, a: usize) -> u8 {
+    if a < 2 || d + 2 > chr.ref_seq.len() || a > chr.ref_seq.len() {
+        return 4;
+    }
+    let cost = |m: &[u8; 4]| {
+        [d, d + 1, a - 2, a - 1]
+            .iter()
+            .zip(m)
+            .map(|(&p, &c)| u8::from(!matches_chr_at(chr, p, c)))
+            .sum::<u8>()
+    };
+    cost(b"GTAG").min(cost(b"CTAC"))
+}
+
 /// De novo pair strand from both site masks; failing that, if `nc_ok` (long overhang) and one
 /// site is still canonical, the junction is tagged [`SpliceStrand::NonCanonical`].
 #[inline]
