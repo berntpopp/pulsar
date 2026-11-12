@@ -6,7 +6,13 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_denovo::DE_NOVO_INTRON_PENALTY;
-use crate::splicing::SpliceStrand;
+use crate::aligner_long::LongReadAlignment;
+use crate::aligner_long_cigar::{count_exact, find_9mer_in_window, resize_span};
+use crate::splice_refine::score_splice_motif_pwm;
+use crate::splicing::{
+    AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif, is_acceptor_dinuc,
+    is_donor_dinuc,
+};
 
 /// Stricter gap penalty for a novel REF-non-canonical junction (canonical de novo: `2..=3`).
 pub(crate) const NONCANON_INTRON_PENALTY: u8 = 4;
@@ -98,5 +104,116 @@ pub(crate) fn denovo_overhang_penalty(
         } else {
             DE_NOVO_INTRON_PENALTY
         }
+    })
+}
+
+pub(crate) fn collect_motif_sites(
+    ref_seq: &[u8],
+    center: i64,
+    half_w: i64,
+    is_donor: bool,
+) -> Vec<(u32, i32)> {
+    let mut out = Vec::with_capacity(8);
+    let max_g = i64::try_from(ref_seq.len().saturating_sub(2)).unwrap_or(0);
+    for g in (center - half_w).max(2)..=(center + half_w).min(max_g) {
+        let (Ok(gu), Ok(g_u32)) = (usize::try_from(g), u32::try_from(g)) else {
+            continue;
+        };
+        let (d_ok, a_ok) = (
+            is_donor_dinuc(ref_seq[gu], ref_seq[gu + 1]),
+            is_acceptor_dinuc(ref_seq[gu - 2], ref_seq[gu - 1]),
+        );
+        let ok = [a_ok, d_ok][usize::from(is_donor)];
+        if ok || g == center {
+            out.push((g_u32, i32::from(ok) * 6));
+        }
+    }
+    out
+}
+
+pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32, SpliceStrand) {
+    if d + 2 > ref_seq.len() || a < 2 || a > ref_seq.len() {
+        return (0, SpliceStrand::Unknown);
+    }
+    let (strand, is_can) =
+        classify_intron_motif(ref_seq[d], ref_seq[d + 1], ref_seq[a - 2], ref_seq[a - 1]);
+    if !is_can {
+        return (0, SpliceStrand::Unknown);
+    }
+    let is_minor = matches!(ref_seq[d + 1] | 0x20, b'c')
+        || matches!(ref_seq[a - 2] | 0x20, b'g')
+        || matches!(ref_seq[d] | 0x20, b'a')
+        || matches!(ref_seq[a - 1] | 0x20, b't');
+    ([10, 5][usize::from(is_minor)], strand)
+}
+
+pub(crate) fn insert_microexon_into_aln(
+    aln: &mut LongReadAlignment,
+    idx: usize,
+    (d_a, a_b): (u32, u32),
+    (me_pos, me_end): (u32, u32),
+    st: SpliceStrand,
+) {
+    let (s0, s1) = (aln.spans[idx].start, aln.spans[idx + 1].end);
+    resize_span(&mut aln.spans[idx], s0, d_a);
+    resize_span(&mut aln.spans[idx + 1], a_b, s1);
+    let m_len = u16::try_from(me_end.saturating_sub(me_pos)).unwrap_or(u16::MAX);
+    let (l_anchor, r_anchor) = (
+        aln.spans[idx].matched_bases,
+        aln.spans[idx + 1].matched_bases,
+    );
+    aln.spans
+        .insert(idx + 1, AlignedSpan::new(me_pos, me_end, m_len));
+    aln.junctions[idx] = CandidateJunction::new(d_a, me_pos, l_anchor, m_len, st);
+    aln.junctions.insert(
+        idx + 1,
+        CandidateJunction::new(me_end, a_b, m_len, r_anchor, st),
+    );
+}
+
+pub(crate) fn scan_intron_for_microexon(
+    ref_seq: &[u8],
+    donor_a: u32,
+    acceptor_b: u32,
+    micro_seq: &[u8],
+    strand: SpliceStrand,
+) -> Option<u32> {
+    let (m_len, start) = (micro_seq.len(), (donor_a as usize) + 20);
+    let end = (acceptor_b as usize).saturating_sub(20 + m_len);
+    if end <= start || end - start > 50_000 || end + m_len + 2 > ref_seq.len() {
+        return None;
+    }
+    for pos in start..=end {
+        let r = &ref_seq[pos - 2..pos + m_len + 2];
+        let (st, is_can) = classify_intron_motif(r[m_len + 2], r[m_len + 3], r[0], r[1]);
+        if is_can
+            && (st == strand || strand == SpliceStrand::Unknown)
+            && count_exact(&r[2..2 + m_len], micro_seq) + usize::from(m_len >= 9) >= m_len
+            && let (Ok(me_pos), Ok(m_u32)) = (u32::try_from(pos), u32::try_from(m_len))
+            && score_splice_motif_pwm(ref_seq, donor_a, me_pos, strand) > 0.0
+            && score_splice_motif_pwm(ref_seq, me_pos + m_u32, acceptor_b, strand) > 0.0
+        {
+            return Some(me_pos);
+        }
+    }
+    None
+}
+
+pub(crate) fn find_exon_b_q_offset(
+    ref_seq: &[u8],
+    seq: &[u8],
+    span_b: &AlignedSpan,
+    q_min: usize,
+) -> Option<(usize, u32)> {
+    let win = (q_min, q_min + if q_min == 0 { 320 } else { 32 });
+    if let Some(q) = find_9mer_in_window(ref_seq, seq, span_b.start as usize, win) {
+        return Some((q, span_b.start));
+    }
+    (1..=28u32).find_map(|sh| {
+        let (a, au) = (span_b.start + sh, (span_b.start + sh) as usize);
+        let ok = a + 8 < span_b.end
+            && (2..=ref_seq.len()).contains(&au)
+            && is_acceptor_dinuc(ref_seq[au - 2], ref_seq[au - 1]);
+        ok.then(|| find_9mer_in_window(ref_seq, seq, au, win).map(|q| (q, a)))?
     })
 }
