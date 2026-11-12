@@ -13,6 +13,10 @@ use crate::aligner_verify::{
 use crate::index::RefAltCacheBlock;
 use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
+pub(crate) use crate::splice_motif::{
+    MIN_NONCANON_ANCHOR, NONCANON_INTRON_PENALTY, classify_acceptor_dinuc, classify_donor_dinuc,
+    classify_dual_allele_motif,
+};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const MATE_RESCUE_WINDOW: u32 = 3_072;
@@ -385,8 +389,15 @@ pub(crate) fn rescue_denovo_split_read(
             let b_left = p1_max.min(p2_min);
             let b_right = p2_min.max(p1_max);
             if let Some(chr) = index.chroms.get(usize::from(c1))
-                && let Some(cand) =
-                    scan_split_breakpoint(chr, (c1, is_rc), read, (b_left, b_right, d1, d2), cfg)
+                && let Some(cand) = [false, true].into_iter().find_map(|nc| {
+                    scan_split_breakpoint(
+                        chr,
+                        (c1, is_rc, nc),
+                        read,
+                        (b_left, b_right, d1, d2),
+                        cfg,
+                    )
+                })
             {
                 update_best_mate(&mut best, cand);
             }
@@ -395,9 +406,10 @@ pub(crate) fn rescue_denovo_split_read(
     best
 }
 
+/// `nc`: half-canonical fallback (one site `GT`/`AG`-like on REF/ALT) for variant-created sites.
 fn scan_split_breakpoint(
     chr: &IndexedChrom,
-    meta: (u8, bool),
+    (cid, is_rc, nc): (u8, bool, bool),
     read: &PackedRead2Bit,
     pair: (u16, u16, i64, i64),
     cfg: &AlignConfig,
@@ -422,8 +434,14 @@ fn scan_split_breakpoint(
         if d_i >= min_a_i64
             && a_i > d_i
             && let (Ok(du), Ok(au)) = (usize::try_from(d_i), usize::try_from(a_i))
-            && let Some(strand) = classify_dual_allele_motif(chr, du, au)
-            && let Some(cand) = evaluate_denovo_junction(chr, meta, read, (du, au, b, strand), cfg)
+            && let Some(strand) = if nc {
+                let half = classify_donor_dinuc(chr, du) | classify_acceptor_dinuc(chr, au);
+                (half != 0).then_some(SpliceStrand::NonCanonical)
+            } else {
+                classify_dual_allele_motif(chr, du, au)
+            }
+            && let Some(cand) =
+                evaluate_denovo_junction(chr, (cid, is_rc), read, (du, au, b, strand), cfg)
         {
             update_best_mate(&mut best, cand);
         }
@@ -440,19 +458,24 @@ fn evaluate_denovo_junction(
 ) -> Option<MateAlignment> {
     let (chrom_id, is_rc) = meta;
     let (du, au, b, strand) = junc;
-    let min_a = usize::from(cfg.min_splice_anchor).max(5);
+    let nc = strand == SpliceStrand::NonCanonical;
+    let min_a = if nc {
+        MIN_NONCANON_ANCHOR
+    } else {
+        usize::from(cfg.min_splice_anchor).max(5)
+    };
     let (r_start, ed1, alt1) = extend_exon_left(chr, read, b, du);
     let (r_end, ed2, alt2) = extend_exon_right(chr, read, b, au);
     let (left_len, right_len) = (b.saturating_sub(r_start), r_end.saturating_sub(b));
     let non_lq = count_range_ones(&read.hq_mask, 0, usize::from(read.len));
-    if left_len >= min_a && right_len >= min_a && (r_end - r_start) * 2 >= non_lq {
-        let raw_ed = ed1.saturating_add(ed2);
-        let (score, clip) = score_with_softclip(
-            read,
-            r_start,
-            r_end,
-            raw_ed.saturating_add(DE_NOVO_INTRON_PENALTY),
-        );
+    let raw_ed = ed1.saturating_add(ed2);
+    if left_len >= min_a
+        && right_len >= min_a
+        && (r_end - r_start) * 2 >= non_lq
+        && (!nc || raw_ed <= 1)
+    {
+        let pen = [DE_NOVO_INTRON_PENALTY, NONCANON_INTRON_PENALTY][usize::from(nc)];
+        let (score, clip) = score_with_softclip(read, r_start, r_end, raw_ed.saturating_add(pen));
         if score <= cfg.max_edits_for_len(read.len) {
             return build_two_exon_mate(
                 (chrom_id, is_rc),
@@ -602,65 +625,6 @@ pub(crate) fn try_banded_single_indel_gapped(
         }
         update_best_mate(best, cand);
     }
-}
-
-#[inline]
-fn matches_chr_at(chr: &IndexedChrom, pos: usize, target: u8) -> bool {
-    (chr.ref_seq[pos] | 0x20) == (target | 0x20) || (chr.alt_bytes()[pos] | 0x20) == (target | 0x20)
-}
-
-pub(crate) fn classify_donor_dinuc(chr: &IndexedChrom, donor: usize) -> u8 {
-    if donor + 2 > chr.ref_seq.len() {
-        return 0;
-    }
-    let fwd = matches_chr_at(chr, donor, b'G')
-        && (matches_chr_at(chr, donor + 1, b'T') || matches_chr_at(chr, donor + 1, b'C'));
-    let rev = matches_chr_at(chr, donor, b'C') && matches_chr_at(chr, donor + 1, b'T');
-    u8::from(fwd) | (u8::from(rev) << 1)
-}
-
-pub(crate) fn classify_acceptor_dinuc(chr: &IndexedChrom, acceptor: usize) -> u8 {
-    if acceptor < 2 || acceptor > chr.ref_seq.len() {
-        return 0;
-    }
-    let fwd = matches_chr_at(chr, acceptor - 2, b'A') && matches_chr_at(chr, acceptor - 1, b'G');
-    let rev = (matches_chr_at(chr, acceptor - 2, b'A') || matches_chr_at(chr, acceptor - 2, b'G'))
-        && matches_chr_at(chr, acceptor - 1, b'C');
-    u8::from(fwd) | (u8::from(rev) << 1)
-}
-
-#[inline]
-pub(crate) const fn mask_to_strand(mask: u8) -> Option<SpliceStrand> {
-    if (mask & 1) != 0 {
-        Some(SpliceStrand::Forward)
-    } else if (mask & 2) != 0 {
-        Some(SpliceStrand::Reverse)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn classify_dual_allele_motif(
-    chr: &IndexedChrom,
-    d: usize,
-    a: usize,
-) -> Option<SpliceStrand> {
-    mask_to_strand(classify_donor_dinuc(chr, d) & classify_acceptor_dinuc(chr, a))
-}
-
-#[inline]
-pub(crate) fn is_strict_canonical_gt_ag(
-    chr: &IndexedChrom,
-    d: usize,
-    a: usize,
-    st: SpliceStrand,
-) -> bool {
-    let (pos, ch) = if st == SpliceStrand::Forward {
-        (d + 1, b'T')
-    } else {
-        (a - 2, b'A')
-    };
-    matches_chr_at(chr, pos, ch)
 }
 
 #[expect(

@@ -1,16 +1,17 @@
 //! Zero-allocation single-anchor GTF and canonical overhang splice rescue.
 
 use crate::aligner::IndexedChrom;
-use crate::aligner_denovo::{
-    DE_NOVO_INTRON_PENALTY, build_kmer_pattern, classify_acceptor_dinuc, classify_donor_dinuc,
-    is_informative_kmer, is_strict_canonical_gt_ag, mask_to_strand, scan_bitplane_pattern,
-};
+use crate::aligner_denovo::{build_kmer_pattern, is_informative_kmer, scan_bitplane_pattern};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
 use crate::realign::RealignTier;
 use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
+use crate::splice_motif::{
+    MIN_NONCANON_ANCHOR, classify_acceptor_dinuc, classify_donor_dinuc, denovo_overhang_penalty,
+    pair_strand,
+};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const OVERHANG_XDROP: i32 = 9;
@@ -339,7 +340,8 @@ fn try_denovo_right_overhang(
             continue;
         };
         let d_mask = classify_donor_dinuc(ctx.chr, du);
-        if d_mask == 0 {
+        let nc_ok = m - b >= MIN_NONCANON_ANCHOR; // e.g. variant-created GT absent from REF
+        if d_mask == 0 && (!nc_ok || best.is_some()) {
             continue;
         }
         let pat = build_kmer_pattern(ctx.read, b, k);
@@ -348,7 +350,7 @@ fn try_denovo_right_overhang(
         let mut hits = [0usize; 16];
         let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42, s_hi), &pat, &mut hits);
         for &au in &hits[..n_hits] {
-            if let Some(strand) = mask_to_strand(d_mask & classify_acceptor_dinuc(ctx.chr, au)) {
+            if let Some(strand) = pair_strand(d_mask, classify_acceptor_dinuc(ctx.chr, au), nc_ok) {
                 eval_denovo_right_hit(ctx, (b, du, au), strand, best);
             }
         }
@@ -364,20 +366,13 @@ fn commit_denovo_hit(
 ) {
     let (du, au, strand) = junc;
     let (len, tail_hq, max_tail_hq) = metrics;
-    let ed = hit.edits;
-    let ok = if len < 12 {
-        ed == 0 && au.saturating_sub(du) <= 2_500 && tail_hq <= max_tail_hq
-    } else {
-        ed <= 1
-    };
-    if ok {
-        let qual = overhang_qual(len, ed);
+    let short_ok = au.saturating_sub(du) <= 2_500 && tail_hq <= max_tail_hq;
+    if let Some(pen) = denovo_overhang_penalty(ctx.chr, junc, len, hit.edits, short_ok) {
+        // Any canonical (annotated or de novo) hit outranks every non-canonical one.
+        let nc_rank = 1_000 * i32::from(strand == SpliceStrand::NonCanonical);
+        let qual = overhang_qual(len, hit.edits) - nc_rank;
         if best.is_none_or(|(bq, _)| qual > bq) {
-            hit.penalty = if ed == 0 && is_strict_canonical_gt_ag(ctx.chr, du, au, strand) {
-                2
-            } else {
-                DE_NOVO_INTRON_PENALTY
-            };
+            hit.penalty = pen;
             *best = Some((qual, hit));
         }
     }
@@ -540,7 +535,8 @@ fn try_denovo_left_overhang(
             continue;
         };
         let a_mask = classify_acceptor_dinuc(ctx.chr, au);
-        if a_mask == 0 {
+        let nc_ok = b >= MIN_NONCANON_ANCHOR;
+        if a_mask == 0 && (!nc_ok || best.is_some()) {
             continue;
         }
         let pat = build_kmer_pattern(ctx.read, b - k, k);
@@ -551,7 +547,7 @@ fn try_denovo_left_overhang(
         let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
         for &h in &hits[..n_hits] {
             let du = h + k;
-            if let Some(strand) = mask_to_strand(classify_donor_dinuc(ctx.chr, du) & a_mask) {
+            if let Some(strand) = pair_strand(a_mask, classify_donor_dinuc(ctx.chr, du), nc_ok) {
                 eval_denovo_left_hit(ctx, (b, du, au), strand, best);
             }
         }
