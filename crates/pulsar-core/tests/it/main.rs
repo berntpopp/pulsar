@@ -1,6 +1,7 @@
 mod aligner;
 mod aligner_long;
 mod noncanonical;
+mod pseudoexon;
 mod quant_diff;
 mod realign;
 mod splicing;

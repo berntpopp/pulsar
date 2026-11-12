@@ -641,7 +641,7 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
     }
 }
 
-fn commit_bridged_indel(
+pub(crate) fn commit_bridged_indel(
     mate: &mut MateAlignment,
     (b_u8, delta): (u8, i8),
     (old_ed, ed_sum): (usize, usize),
