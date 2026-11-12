@@ -3,20 +3,22 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
-use crate::splicing::{
-    AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif, is_acceptor_dinuc,
-    is_donor_dinuc,
-};
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
 const MIN_INTRON_BP: u32 = 50;
 const DP_LOOKBACK: usize = 64;
 const XDROP_EXT_CUTOFF: i32 = 18;
+/// Length of an index syncmer seed anchor.
+pub(crate) const INDEX_SEED_LEN: u8 = 21;
+const _: () = assert!(INDEX_SEED_LEN as usize == crate::seq::SYNCMER_K);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LongAnchor {
     pub(crate) r_pos: u32,
     pub(crate) g_pos: u32,
     pub(crate) is_vwin: bool,
+    /// Exact-match length: `SYNCMER_K` for index seeds, `>= LOCAL_SEED_K` for local window seeds.
+    pub(crate) len: u8,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -66,8 +68,7 @@ fn dp_collinear_chain(
     let mut best_idx = 0usize;
 
     for i in 0..n {
-        let base_w = if anchors[i].is_vwin { 24 } else { 21 };
-        dp[i] = base_w;
+        dp[i] = anchor_weight(anchors[i]) + if anchors[i].is_vwin { 3 } else { 0 };
         let lo = i.saturating_sub(DP_LOOKBACK);
         for j in lo..i {
             if let Some(delta) = score_anchor_transition(chr, anchors[j], anchors[i], cfg) {
@@ -95,6 +96,11 @@ fn dp_collinear_chain(
     Some((chain, dp[best_idx]))
 }
 
+#[inline]
+fn anchor_weight(a: LongAnchor) -> i32 {
+    i32::from(a.len.min(21))
+}
+
 fn score_anchor_transition(
     chr: &IndexedChrom,
     prev: LongAnchor,
@@ -110,8 +116,11 @@ fn score_anchor_transition(
     let bonus = if next.is_vwin { 3 } else { 0 };
 
     if dr <= 2_500 && dg < dr + 45 && diag_diff <= 20 + (dr >> 3) {
-        let step_w = i32::try_from(dr.min(21)).unwrap_or(21) + bonus;
-        let pen = i32::try_from(diag_diff).unwrap_or(100) * 2 + i32::try_from(dr >> 7).unwrap_or(0);
+        let step_w = i32::try_from(dr).map_or(0, |d| d.min(anchor_weight(next))) + bonus;
+        // Affine-log gap cost `0.01*k*|l| + 0.5*log2|l|` (Li 2018, k = 21): noisy ONT cDNA reads drift
+        // ~1 bp per 100 bp of read, which a 2/bp cost broke into fragmentary partial chains.
+        let log_pen = diag_diff.checked_ilog2().map_or(0, |l| l >> 1);
+        let pen = i32::try_from((diag_diff >> 2) + log_pen + (dr >> 7)).unwrap_or(i32::MAX);
         return Some(step_w - pen);
     }
     if dr <= 1_800 && dg >= dr + MIN_INTRON_BP && dg - dr <= cfg.max_intron_len {
@@ -121,7 +130,10 @@ fn score_anchor_transition(
         } else {
             10 + (i32::try_from(intron_est.ilog2()).unwrap_or(12) >> 2)
         };
-        return Some(21 + bonus - pen);
+        // Credit only new read bases (Li 2018 `min(dr, w)`): overlapping anchors hopping between
+        // nearby GTF introns must not out-score a contiguous locus.
+        let step_w = i32::try_from(dr).map_or(0, |d| d.min(anchor_weight(next)));
+        return Some(step_w + bonus - pen);
     }
     None
 }
@@ -148,16 +160,16 @@ fn group_into_exon_clusters(
     let g_lim = u32::try_from(chr_len).unwrap_or(u32::MAX);
     let mut out: Vec<ExonCluster> = Vec::new();
     for &a in chain {
-        let r_stop = (a.r_pos + 21).min(r_lim);
-        let g_stop = (a.g_pos + 21).min(g_lim);
+        let r_stop = (a.r_pos + u32::from(a.len)).min(r_lim);
+        let g_stop = (a.g_pos + u32::from(a.len)).min(g_lim);
         if let Some(last) = out.last_mut() {
             let prev_r = last.r_end.saturating_sub(21);
             let prev_g = last.g_end.saturating_sub(21);
             let dr = a.r_pos.saturating_sub(prev_r);
             let dg = a.g_pos.saturating_sub(prev_g);
             if dg < dr + 45 {
-                last.r_end = r_stop;
-                last.g_end = g_stop;
+                last.r_end = last.r_end.max(r_stop);
+                last.g_end = last.g_end.max(g_stop);
                 continue;
             }
         }
@@ -579,46 +591,6 @@ fn internal_exon_matches_read(
     best_shifted_matches(&chr.ref_seq[ex_s..ex_e], seq, r_ex, 3) * 4 >= ex_len * 3
 }
 
-pub(crate) fn collect_motif_sites(
-    ref_seq: &[u8],
-    center: i64,
-    half_w: i64,
-    is_donor: bool,
-) -> Vec<(u32, i32)> {
-    let mut out = Vec::with_capacity(8);
-    let max_g = i64::try_from(ref_seq.len().saturating_sub(2)).unwrap_or(0);
-    for g in (center - half_w).max(2)..=(center + half_w).min(max_g) {
-        let (Ok(gu), Ok(g_u32)) = (usize::try_from(g), u32::try_from(g)) else {
-            continue;
-        };
-        let (d_ok, a_ok) = (
-            is_donor_dinuc(ref_seq[gu], ref_seq[gu + 1]),
-            is_acceptor_dinuc(ref_seq[gu - 2], ref_seq[gu - 1]),
-        );
-        let ok = [a_ok, d_ok][usize::from(is_donor)];
-        if ok || g == center {
-            out.push((g_u32, i32::from(ok) * 6));
-        }
-    }
-    out
-}
-
-pub(crate) fn canonical_motif_score(ref_seq: &[u8], d: usize, a: usize) -> (i32, SpliceStrand) {
-    if d + 2 > ref_seq.len() || a < 2 || a > ref_seq.len() {
-        return (0, SpliceStrand::Unknown);
-    }
-    let (strand, is_can) =
-        classify_intron_motif(ref_seq[d], ref_seq[d + 1], ref_seq[a - 2], ref_seq[a - 1]);
-    if !is_can {
-        return (0, SpliceStrand::Unknown);
-    }
-    let is_minor = matches!(ref_seq[d + 1] | 0x20, b'c')
-        || matches!(ref_seq[a - 2] | 0x20, b'g')
-        || matches!(ref_seq[d] | 0x20, b'a')
-        || matches!(ref_seq[a - 1] | 0x20, b't');
-    ([10, 5][usize::from(is_minor)], strand)
-}
-
 pub(crate) fn find_exon_a_end_q_offset(
     ref_seq: &[u8],
     seq: &[u8],
@@ -648,6 +620,21 @@ pub(crate) fn find_exon_a_end_q_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drifting_noisy_read_anchors_stay_in_one_chain() {
+        // ONT cDNA: deletions outnumber insertions, so anchors drift ~30 bp over 600 bp of read.
+        let a = |r_pos, g_pos| LongAnchor {
+            r_pos,
+            g_pos,
+            is_vwin: false,
+            len: INDEX_SEED_LEN,
+        };
+        let anchors = [a(0, 1000), a(600, 1630), a(1200, 2260)];
+        let (chain, _) =
+            dp_collinear_chain(&IndexedChrom::default(), &anchors, &AlignConfig::default())
+                .unwrap_or_default();
+        assert_eq!(chain, anchors);
+    }
     #[test]
     fn rescue_5p_3p_7bp_overhangs_and_truncate_dangling_terminal_junction() {
         let r: Vec<u8> = (0..6000).map(|i| b"ACGT"[(i * 29) & 3]).collect();
@@ -685,6 +672,7 @@ mod tests {
             r_pos,
             g_pos: 1000,
             is_vwin: false,
+            len: 21,
         };
         assert_eq!(
             group_into_exon_clusters(&[la(100), la(500)], 1000, 5000).len(),
