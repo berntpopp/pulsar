@@ -6,6 +6,7 @@ use crate::aligner_exec::AlignConfig;
 use crate::aligner_extend::extend_clipped_ends;
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
+use crate::junction_learn::sites_in;
 use crate::realign::RealignTier;
 use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
@@ -210,14 +211,8 @@ pub(crate) fn rescue_right_overhang(
     let b_max = i64::try_from(m.saturating_sub(min_a)).unwrap_or(0);
 
     let mut best: Option<(i32, OverhangHit)> = None;
-    let idx0 = ctx
-        .chr
-        .annotated_donors
-        .partition_point(|&(d, _, _)| d < g_r.saturating_sub(12));
-    for &(d, a, strand) in &ctx.chr.annotated_donors[idx0..] {
-        if d > g_r.saturating_add(4) {
-            break;
-        }
+    let (lo, hi) = (g_r.saturating_sub(12), g_r.saturating_add(4));
+    for (d, a, strand) in sites_in(&ctx.chr.annotated_donors, &ctx.chr.learned_donors, lo, hi) {
         let b_i = i64::from(d) - ctx.diag;
         if a <= d || a - d > ctx.cfg.max_intron_len || b_i < b_min || b_i > b_max {
             continue;
@@ -292,14 +287,8 @@ fn try_chain_second_gtf_donor(
     if min_d2 > g_end1 {
         return None;
     }
-    let idx = ctx
-        .chr
-        .annotated_donors
-        .partition_point(|&(d, _, _)| d < min_d2);
-    for &(d2, a2, st2) in &ctx.chr.annotated_donors[idx..] {
-        if d2 > g_end1 {
-            break;
-        }
+    let (gtf, learned) = (&ctx.chr.annotated_donors, &ctx.chr.learned_donors);
+    for (d2, a2, st2) in sites_in(gtf, learned, min_d2, g_end1) {
         if a2 <= d2 || a2 - d2 > ctx.cfg.max_intron_len {
             continue;
         }
@@ -414,14 +403,13 @@ pub(crate) fn rescue_left_overhang(
     let b_max = i64::try_from(core_r.saturating_sub(min_a)).unwrap_or(0);
 
     let mut best: Option<(i32, OverhangHit)> = None;
-    let idx0 = ctx
-        .chr
-        .annotated_acceptors
-        .partition_point(|&(a, _, _)| a < g_l_u32.saturating_sub(4));
-    for &(a, d, strand) in &ctx.chr.annotated_acceptors[idx0..] {
-        if a > g_l_u32.saturating_add(12) {
-            break;
-        }
+    let (lo, hi) = (g_l_u32.saturating_sub(4), g_l_u32.saturating_add(12));
+    for (a, d, strand) in sites_in(
+        &ctx.chr.annotated_acceptors,
+        &ctx.chr.learned_acceptors,
+        lo,
+        hi,
+    ) {
         let b_i = i64::from(a) - ctx.diag;
         if a <= d || a - d > ctx.cfg.max_intron_len || b_i < b_min || b_i > b_max {
             continue;
@@ -491,14 +479,8 @@ fn try_chain_second_gtf_acceptor(
     if g_start1 > max_a0 {
         return None;
     }
-    let idx = ctx
-        .chr
-        .annotated_acceptors
-        .partition_point(|&(a, _, _)| a < g_start1);
-    for &(a0, d0, st0) in &ctx.chr.annotated_acceptors[idx..] {
-        if a0 > max_a0 {
-            break;
-        }
+    let (gtf, learned) = (&ctx.chr.annotated_acceptors, &ctx.chr.learned_acceptors);
+    for (a0, d0, st0) in sites_in(gtf, learned, g_start1, max_a0) {
         if a0 <= d0 || a0 - d0 > ctx.cfg.max_intron_len {
             continue;
         }
