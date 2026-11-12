@@ -381,6 +381,7 @@ pub(crate) fn verify_genomic_candidate(
         diag,
         err_words,
         alt_words,
+        min_denovo_core: 32,
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
     if !best
