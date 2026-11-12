@@ -9,6 +9,7 @@ use std::time::Instant;
 use pulsar_core::aligner::IndexedChrom;
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
+use pulsar_core::aligner_long_seed::LongSeedIndex;
 use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
@@ -577,13 +578,15 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
 }
 
 fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
-    let loaded = load_or_build_spliced_index_with_mode(
+    let mut loaded = load_or_build_spliced_index_with_mode(
         &opts.fasta,
         opts.gtf.as_deref(),
         opts.vcf.as_deref(),
         opts.index.as_deref(),
         (opts.primary_only, opts.low_mem),
     )?;
+    let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
+    loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
     let mut reads = Vec::new();
     for fq_path in &opts.long_fqs {
         for mut r in read_long_fastq(fq_path, None)? {
