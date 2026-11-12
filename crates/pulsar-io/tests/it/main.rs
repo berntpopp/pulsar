@@ -164,6 +164,7 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
             r2,
             q1: q1.clone(),
             q2: q2.clone(),
+            long_seqs: None,
         },
         FastqPair {
             id: "frag_del_unmapped".to_owned(),
@@ -171,6 +172,7 @@ fn parallel_bgzf_bam_writer_and_reader_roundtrip_spliced_indel_and_phased_mates(
             r2,
             q1,
             q2,
+            long_seqs: None,
         },
     ];
     let mates = build_test_mate_alignments();
@@ -605,6 +607,7 @@ fn spliced_and_two_indel_cigar_strings_are_exact() {
         r2: r,
         q1: q.clone(),
         q2: q,
+        long_seqs: None,
     }];
     assert!(write_paired_bam_file(&bam_p, &contigs, &pairs, &[(Some(sp5d), None)]).is_ok());
     let s2 = read_bam_fragments(&bam_p, 2).unwrap_or_default();
@@ -638,6 +641,7 @@ fn cram_roundtrip_eof_two_indels_and_rg() {
             r2,
             q1: vec![b'I'; 40],
             q2: vec![b'I'; 40],
+            long_seqs: None,
         })
         .collect();
     let mates: Vec<_> = (0..16).map(|_| (Some(m1), Some(m2))).collect();

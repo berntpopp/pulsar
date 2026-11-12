@@ -247,11 +247,12 @@ pub fn append_paired_sam_records_with_rg(
     chrom_names: &[&str],
     rg_id: Option<&str>,
 ) {
+    let (s1, s2) = long_mate_seqs(p);
     if p.r2.is_unpaired() && m2.is_none() {
         append_one_mate_sam(
             out,
             (&p.id, None, rg_id),
-            (&p.r1, &p.q1),
+            (&p.r1, s1, &p.q1),
             (m1, None),
             chrom_names,
         );
@@ -260,23 +261,54 @@ pub fn append_paired_sam_records_with_rg(
     append_one_mate_sam(
         out,
         (&p.id, Some(true), rg_id),
-        (&p.r1, &p.q1),
+        (&p.r1, s1, &p.q1),
         (m1, m2),
         chrom_names,
     );
     append_one_mate_sam(
         out,
         (&p.id, Some(false), rg_id),
-        (&p.r2, &p.q2),
+        (&p.r2, s2, &p.q2),
         (m2, m1),
         chrom_names,
     );
 }
 
-fn push_sam_seq_and_qual(out: &mut String, read: &PackedRead2Bit, qual: &[u8], is_rc: bool) {
-    let r_len = usize::from(read.len);
+/// Over-length ASCII `(R1, R2)` sequences of `p` (`None` when both mates are packed).
+pub(crate) fn long_mate_seqs(p: &FastqPair) -> (Option<&[u8]>, Option<&[u8]>) {
+    p.long_seqs.as_deref().map_or((None, None), |(a, b)| {
+        (Some(a.as_slice()), Some(b.as_slice()))
+    })
+}
+
+/// Uppercase `ACGTN` bases of `seq`, reverse-complemented when `is_rc`.
+pub(crate) fn oriented_ascii(seq: &[u8], is_rc: bool) -> Vec<u8> {
+    if !is_rc {
+        return seq.to_vec();
+    }
+    seq.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            _ => b'N',
+        })
+        .collect()
+}
+
+fn push_sam_seq_and_qual(
+    out: &mut String,
+    (read, raw): (&PackedRead2Bit, Option<&[u8]>),
+    qual: &[u8],
+    is_rc: bool,
+) {
+    let r_len = raw.map_or(usize::from(read.len), <[u8]>::len);
     if r_len == 0 {
         out.push('*');
+    } else if let Some(seq) = raw {
+        out.extend(oriented_ascii(seq, is_rc).into_iter().map(char::from));
     } else {
         let oriented = if is_rc { read.revcomp() } else { *read };
         for i in 0..r_len {
@@ -310,11 +342,11 @@ fn push_sam_seq_and_qual(out: &mut String, read: &PackedRead2Bit, qual: &[u8], i
 fn append_one_mate_sam(
     out: &mut String,
     (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
-    (read, qual): (&PackedRead2Bit, &[u8]),
+    (read, raw, qual): (&PackedRead2Bit, Option<&[u8]>, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    let read_len = usize::from(read.len);
+    let read_len = raw.map_or(usize::from(read.len), <[u8]>::len);
     let mut flag: u16 = mate_role.map_or(0x0000, |f| if f { 0x0041 } else { 0x0081 });
     let Some(m) = this_mate else {
         let (rname, pos, rnext, pnext) = if let Some(o) = other_mate {
@@ -330,7 +362,7 @@ fn append_one_mate_sam(
             out,
             "{qname}\t{flag}\t{rname}\t{pos}\t0\t*\t{rnext}\t{pnext}\t0\t"
         );
-        push_sam_seq_and_qual(out, read, qual, false);
+        push_sam_seq_and_qual(out, (read, raw), qual, false);
         if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
             let _ = write!(out, "\tRG:Z:{id}");
         }
@@ -348,7 +380,7 @@ fn append_one_mate_sam(
     let _ = write!(out, "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t");
     push_mate_cigar(out, m, read_len);
     let _ = write!(out, "\t{rnext}\t{pnext}\t{tlen}\t");
-    push_sam_seq_and_qual(out, read, qual, m.is_rc);
+    push_sam_seq_and_qual(out, (read, raw), qual, m.is_rc);
     let _ = write!(out, "\tNH:i:{nh}\tNM:i:{}", m.nm());
     append_mate_sam_tags(out, m, rg_id);
     out.push('\n');

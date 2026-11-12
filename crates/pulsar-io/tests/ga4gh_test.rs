@@ -162,6 +162,7 @@ fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
         r2,
         q1: q.clone(),
         q2: q,
+        long_seqs: None,
     };
     let mut m1 = MateAlignment::single_span(
         (0, false, RealignTier::Tier0HammingVcf),
@@ -238,6 +239,7 @@ fn test_append_paired_sam_records_emits_indel_i_and_d_cigars() {
         r2,
         q1,
         q2,
+        long_seqs: None,
     };
     let m1 = make_indel_mate(false, 100, 108, 4, -2);
     let mut m2 = make_indel_mate(true, 200, 216, 5, 6);
@@ -379,6 +381,7 @@ fn align_and_format_sam(
         r2: r2.0,
         q1: r1.1,
         q2: r2.1,
+        long_seqs: None,
     };
     let mut out = String::new();
     append_paired_sam_records(&mut out, &pair, (m1.as_ref(), m2.as_ref()), names);

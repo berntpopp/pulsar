@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignBatchSummary, AlignConfig, IndexSnp, MateAlignment, PairedStreamState, VariantSplicedIndex,
+    AlignBatchSummary, AlignConfig, IndexSnp, MateAlignment, PairedStreamState,
+    VariantSplicedIndex, align_pair_mates, align_tiled_short_read,
 };
 use pulsar_core::coverage::{
     CoverageAccumulator, build_disjoint_exons, format_bedgraph, format_disjoint_exon_tsv,
@@ -17,6 +18,7 @@ use pulsar_core::coverage::{
 };
 use pulsar_core::qc::QcAccumulator;
 use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig, format_short_read_vcf};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_min::{StreamingBamWriter, write_paired_bam_file_with_rg_and_cl};
@@ -26,6 +28,7 @@ use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
     format_fraser2_tsv,
 };
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -407,6 +410,64 @@ fn record_stream_chunk(
     }
 }
 
+type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
+
+/// Align one FASTQ chunk: all-packed chunks take the fused paired-end fast path; chunks holding a
+/// `> 192 bp` mate tile those mates via [`align_tiled_short_read`] and record into the same summary.
+fn align_stream_chunk(
+    stream: &mut PairedStreamState,
+    index: &VariantSplicedIndex,
+    chunk: &[FastqPair],
+    cfg: &AlignConfig,
+    (pairs_2bit, mates): (
+        &mut Vec<(PackedRead2Bit, PackedRead2Bit)>,
+        &mut Vec<MatePair>,
+    ),
+) {
+    if chunk.iter().all(|p| p.long_seqs.is_none()) {
+        pairs_2bit.clear();
+        pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
+        stream.align_and_record_chunk(index, pairs_2bit, cfg, mates);
+        return;
+    }
+    let align = |p: &FastqPair| -> MatePair {
+        let Some((s1, s2)) = p.long_seqs.as_deref() else {
+            return align_pair_mates(index, &p.r1, &p.r2, cfg);
+        };
+        // ponytail: over-length mates are tiled and aligned independently (no mate rescue/re-anchoring); add pair-aware tiling if PE250 discordance matters
+        let m2 = (!p.r2.is_unpaired()).then(|| align_tiled_short_read(index, s2, &p.q2, cfg));
+        (align_tiled_short_read(index, s1, &p.q1, cfg), m2.flatten())
+    };
+    chunk.par_iter().map(align).collect_into_vec(mates);
+    stream.record_mates(index, mates, cfg);
+}
+
+/// Fail fast with the limit and workaround when a `> 192 bp` mate meets a packed-read-only output.
+fn reject_long_reads_for_packed_outputs(
+    spec: &CustomGenomeBenchSpec,
+    chunk: &[FastqPair],
+) -> Result<(), EvalError> {
+    if chunk.iter().all(|p| p.long_seqs.is_none()) {
+        return Ok(());
+    }
+    let outs = [
+        (&spec.out_qc, "--out-qc"),
+        (&spec.out_vcf, "--out-vcf"),
+        (&spec.out_cram, "--out-cram"),
+    ];
+    match outs.into_iter().find(|(o, _)| o.is_some()) {
+        Some((Some(path), flag)) => Err(EvalError::Io(IoError::Parse {
+            path: path.clone(),
+            detail: format!(
+                "{flag} supports reads <= 192 bp only (packed short-read limit); drop {flag} \
+                 (--out-sam/--out-bam/--out-counts/--out-fraser/--out-bedgraph support longer reads) \
+                 or trim reads to <= 192 bp"
+            ),
+        })),
+        _ => Ok(()),
+    }
+}
+
 fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
@@ -426,9 +487,9 @@ fn stream_align_and_write_outputs(
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
     let mut on_chunk = |chunk: &[FastqPair]| -> Result<(), EvalError> {
-        pairs_2bit.clear();
-        pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
-        stream.align_and_record_chunk(index, &pairs_2bit, &spec.align_cfg, &mut mates);
+        reject_long_reads_for_packed_outputs(spec, chunk)?;
+        let bufs = (&mut pairs_2bit, &mut mates);
+        align_stream_chunk(&mut stream, index, chunk, &spec.align_cfg, bufs);
         record_stream_chunk(&mut accs, index, chunk, &mates);
         let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
         write_chunk_to_sam(

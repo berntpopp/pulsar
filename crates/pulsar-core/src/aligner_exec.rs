@@ -166,24 +166,33 @@ impl PairedStreamState {
             .par_iter()
             .map_init(AlignScratch::default, map_pair)
             .collect_into_vec(out_mates);
+        self.record_mates(index, out_mates, cfg);
+    }
+
+    /// Record already-aligned fragment `mates` (e.g. tiled `> 192 bp` reads) into the streaming summary state.
+    pub fn record_mates(
+        &mut self,
+        index: &VariantSplicedIndex,
+        mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+        cfg: &AlignConfig,
+    ) {
         let min_anchor = cfg.min_splice_anchor;
-        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> =
-            out_mates
-                .par_chunks(2_048)
-                .map(|chunk| {
-                    let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
-                    let mut counts = BatchCounters::default();
-                    let loci = chunk
-                        .iter()
-                        .map(|(m1, m2)| {
-                            select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
-                                record_fragment_into_shard(index, m, &mut shard, &mut counts)
-                            })
+        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> = mates
+            .par_chunks(2_048)
+            .map(|chunk| {
+                let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
+                let mut counts = BatchCounters::default();
+                let loci = chunk
+                    .iter()
+                    .map(|(m1, m2)| {
+                        select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
+                            record_fragment_into_shard(index, m, &mut shard, &mut counts)
                         })
-                        .collect();
-                    (shard, counts, loci)
-                })
-                .collect();
+                    })
+                    .collect();
+                (shard, counts, loci)
+            })
+            .collect();
         for (shard, counts, sub_loci) in sub_outs {
             self.0[0].merge_from(&shard);
             self.1.merge_from(counts);
