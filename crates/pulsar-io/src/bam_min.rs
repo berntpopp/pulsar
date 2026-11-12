@@ -593,10 +593,11 @@ fn encode_and_compress_record_chunk(
     let (mut raw, mut rec, mut out) = (Vec::new(), Vec::new(), Vec::new());
     for &(i, is_r2) in rec_chunk {
         let (p, (m1, m2)) = (&pairs[i], &mates[i]);
+        let (s1, s2) = crate::ga4gh::long_mate_seqs(p);
         let (rq, pair) = if is_r2 {
-            ((&p.r2, p.q2.as_slice()), (m2.as_ref(), m1.as_ref()))
+            ((&p.r2, s2, p.q2.as_slice()), (m2.as_ref(), m1.as_ref()))
         } else {
-            ((&p.r1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
+            ((&p.r1, s1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
         };
         let role = (!p.r2.is_unpaired() || m2.is_some()).then_some(!is_r2);
         rec.clear();
@@ -616,13 +617,14 @@ fn encode_and_compress_record_chunk(
 fn append_bam_mate_record(
     buf: &mut Vec<u8>,
     (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
-    (read, raw_qual): (&PackedRead2Bit, &[u8]),
+    (read, raw, raw_qual): (&PackedRead2Bit, Option<&[u8]>, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
 ) {
     let q_bytes = &qname.as_bytes()[..qname.len().min(254)];
     #[expect(clippy::cast_possible_truncation, reason = "q_bytes.len() <= 254")]
     let l_rn = (q_bytes.len() + 1) as u8;
-    let l_seq = u32::from(read.len);
+    let r_len = raw.map_or(usize::from(read.len), <[u8]>::len);
+    let l_seq = u32::try_from(r_len).unwrap_or(0);
     let (hdr_words, cigar) = compute_bam_core_fields(this_mate, other_mate, mate_role, l_rn, l_seq);
     let is_rc = this_mate.is_some_and(|m| m.is_rc);
     let oriented = if is_rc { read.revcomp() } else { *read };
@@ -635,15 +637,19 @@ fn append_bam_mate_record(
         aux.extend_from_slice(id.as_bytes());
         aux.push(0);
     }
-    let seq_b = (usize::from(read.len) + 1) >> 1;
-    let bsz = 32 + usize::from(l_rn) + cigar.len() * 4 + seq_b + usize::from(read.len) + aux.len();
+    let seq_b = (r_len + 1) >> 1;
+    let bsz = 32 + usize::from(l_rn) + cigar.len() * 4 + seq_b + r_len + aux.len();
     #[expect(clippy::cast_possible_truncation, reason = "record < 64 KiB")]
     buf.extend_from_slice(&(bsz as u32).to_le_bytes());
     buf.extend(hdr_words.into_iter().flat_map(u32::to_le_bytes));
     buf.extend_from_slice(q_bytes);
     buf.push(0);
     buf.extend(cigar.into_iter().flat_map(u32::to_le_bytes));
-    append_packed_bam_seq_and_qual(buf, &oriented, raw_qual, is_rc);
+    if let Some(seq) = raw {
+        append_ascii_bam_seq_and_qual(buf, seq, raw_qual, is_rc);
+    } else {
+        append_packed_bam_seq_and_qual(buf, &oriented, raw_qual, is_rc);
+    }
     buf.extend_from_slice(&aux);
 }
 
@@ -716,6 +722,32 @@ fn append_packed_bam_seq_and_qual(
             let hq = ((read.hq_mask[pos >> 6] >> (pos & 63)) & 1) != 0;
             if hq { 37 } else { 10 }
         }));
+    } else if is_rc {
+        buf.extend(raw_qual.iter().rev().map(|q| q.saturating_sub(33)));
+    } else {
+        buf.extend(raw_qual.iter().map(|q| q.saturating_sub(33)));
+    }
+}
+
+/// Encode an over-length ASCII mate (`> 192 bp`) as BAM 4-bit `SEQ` nibbles plus Phred `QUAL`.
+fn append_ascii_bam_seq_and_qual(buf: &mut Vec<u8>, seq: &[u8], raw_qual: &[u8], is_rc: bool) {
+    let code = |b: u8| match b {
+        b'A' => 1u8,
+        b'C' => 2,
+        b'G' => 4,
+        b'T' => 8,
+        _ => 15,
+    };
+    let nts: Vec<u8> = crate::ga4gh::oriented_ascii(seq, is_rc)
+        .into_iter()
+        .map(code)
+        .collect();
+    buf.extend(
+        nts.chunks(2)
+            .map(|c| (c[0] << 4) | c.get(1).copied().unwrap_or(0)),
+    );
+    if raw_qual.len() != seq.len() {
+        buf.extend(core::iter::repeat_n(0xFF, seq.len()));
     } else if is_rc {
         buf.extend(raw_qual.iter().rev().map(|q| q.saturating_sub(33)));
     } else {

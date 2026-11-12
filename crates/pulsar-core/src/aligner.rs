@@ -93,8 +93,7 @@ pub struct IndexContig {
     pub seq: Vec<u8>,
 }
 
-/// Input biallelic VCF SNP (`0`-based coordinate) for [`VariantSplicedIndex::build`].
-/// `alt_base & 0x80 != 0` marks a homozygous-ALT `1/1` SNP; `(alt_base & 0x40) == 0` marks an unphased `0/1` het SNP.
+/// Input biallelic VCF SNP (`0`-based coordinate) for [`VariantSplicedIndex::build`]. `alt_base & 0x80 != 0` marks a homozygous-ALT `1/1` SNP; `(alt_base & 0x40) == 0` marks an unphased `0/1` het SNP.
 #[derive(Debug, Copy, Clone)]
 pub struct IndexSnp {
     pub chrom_id: u8,
@@ -167,6 +166,7 @@ pub struct VariantSplicedIndex {
     pub virtual_windows: Vec<VirtualTranscriptWindow>,
     pub hash_index: PulsarHashIndex,
     pub total_seeds: usize,
+    pub long_seeds: Option<crate::aligner_long_seed::LongSeedIndex>,
 }
 
 impl VariantSplicedIndex {
@@ -205,6 +205,7 @@ impl VariantSplicedIndex {
             virtual_windows,
             hash_index,
             total_seeds,
+            long_seeds: None,
         })
     }
 
@@ -264,6 +265,7 @@ impl VariantSplicedIndex {
             virtual_windows,
             hash_index,
             total_seeds,
+            long_seeds: None,
         })
     }
 

@@ -55,7 +55,7 @@ pub fn write_paired_cram_file<C: ContigView>(
 /// Write paired-end alignments to a coordinate-sorted `.cram` container with optional `@RG`/`@PG` lines.
 ///
 /// # Errors
-/// Returns [`IoError`] on file creation or compression failure.
+/// Returns [`IoError`] on file creation or compression failure, or for mates `> 192 bp`.
 pub fn write_paired_cram_file_with_rg_and_cl<C: ContigView>(
     path: &Path,
     contigs: &[C],
@@ -63,6 +63,12 @@ pub fn write_paired_cram_file_with_rg_and_cl<C: ContigView>(
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_and_cl: Option<(Option<&str>, Option<&str>)>,
 ) -> Result<(), IoError> {
+    if pairs.iter().any(|p| p.long_seqs.is_some()) {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: "PCRM/CRAM output supports reads <= 192 bp only; use --out-bam or --out-sam for longer reads".to_owned(),
+        });
+    }
     let io_err = |source| IoError::File {
         path: path.to_path_buf(),
         source,
