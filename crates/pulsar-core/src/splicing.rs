@@ -444,7 +444,9 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
     for sh in shards {
         acc.merge_from(sh);
     }
-    let (junctions, mut merged_deltas) = (acc.junctions, acc.delta_tiles);
+    let (mut junctions, mut merged_deltas) = (acc.junctions, acc.delta_tiles);
+    // STAR-like stricter support: novel REF-non-canonical junctions need >= 3 unique split reads.
+    junctions.retain(|k, a| k.strand() != SpliceStrand::NonCanonical || a.split >= 3);
     let mut tile_keys: Vec<(u8, u32)> = merged_deltas.keys().copied().collect();
     tile_keys.sort_unstable();
     let mut cov_tiles = FxHashMap::with_capacity_and_hasher(tile_keys.len(), FxBuildHasher);
