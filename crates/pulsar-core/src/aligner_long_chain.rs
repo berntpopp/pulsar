@@ -130,7 +130,10 @@ fn score_anchor_transition(
         } else {
             10 + (i32::try_from(intron_est.ilog2()).unwrap_or(12) >> 2)
         };
-        return Some(anchor_weight(next) + bonus - pen);
+        // Credit only new read bases (Li 2018 `min(dr, w)`): overlapping anchors hopping between
+        // nearby GTF introns must not out-score a contiguous locus.
+        let step_w = i32::try_from(dr).map_or(0, |d| d.min(anchor_weight(next)));
+        return Some(step_w + bonus - pen);
     }
     None
 }

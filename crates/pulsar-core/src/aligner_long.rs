@@ -29,7 +29,15 @@ use crate::splicing::{
 
 const MAX_LONG_SEED_OCC: usize = crate::aligner_verify::MAX_SEED_OCCURRENCES;
 const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
-const MAX_LOCUS_ANCHORS: usize = 512;
+/// Anchors kept per candidate locus before same-diagonal thinning; dense `k = 15` seeds put ~1/3
+/// anchor per read base on the true locus, and thinning one locus but not a competing one under-scores
+/// it, so the cap only bites on reads `> ~5 kb`.
+const MAX_LOCUS_ANCHORS: usize = 2048;
+/// Primary seed positions per kb of read below which a read is treated as high-error (~6%
+/// divergence: `1000 / 7 * 0.94^21`) and always seeded densely as well.
+const MIN_PRIMARY_SEEDS_PER_KB: usize = 40;
+/// Weak primary candidate: aligns under this percentage of the non-poly(A/T) read.
+const WEAK_ALIGNED_PCT: usize = 80;
 const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
 
 /// Full multi-exon spliced alignment for a single long RNA-seq read.
@@ -76,10 +84,10 @@ impl Default for LongReadAlignment {
 }
 
 #[derive(Debug, Copy, Clone)]
-struct OrientedSeedHit {
-    chrom_id: u8,
-    is_rc: bool,
-    anchor: LongAnchor,
+pub(crate) struct OrientedSeedHit {
+    pub(crate) chrom_id: u8,
+    pub(crate) is_rc: bool,
+    pub(crate) anchor: LongAnchor,
 }
 
 /// Align a batch of arbitrary-length long RNA-seq reads in parallel and compute inline splicing tensors.
@@ -193,13 +201,42 @@ pub(crate) fn align_long_read_core(
     let seq = norm.as_ref();
     let mut hits = collect_long_seed_hits(index, seq, None, seq.len());
     collect_rescued_seed_hits(index, seq, &mut hits);
-    if hits.is_empty() {
-        return None;
+    let dense = index.long_seeds.as_ref();
+    let noisy = dense.is_some() && is_high_error_read(&hits, seq);
+    if let Some(d) = dense.filter(|_| noisy) {
+        d.collect_hits(index, seq, &mut hits);
     }
     let mut rc_cache = None;
+    let (mut best, mut second_score) = best_from_hits(index, seq, &hits, &mut rc_cache, cfg);
+    if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(best.as_ref(), seq)) {
+        d.collect_hits(index, seq, &mut hits);
+        let (b2, s2) = best_from_hits(index, seq, &hits, &mut rc_cache, cfg);
+        if accept_dense_cand(b2.as_ref(), best.as_ref()) {
+            (best, second_score) = (b2, s2);
+        }
+    }
+    finalize_best_long_cand(
+        index,
+        seq,
+        &mut rc_cache,
+        &mut best,
+        (second_score, emit_cigar),
+    );
+    best
+}
+
+/// Chain the top candidate loci of `hits`, re-seed partial chains locally, and return the best
+/// candidate with the runner-up chain score.
+fn best_from_hits(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    hits: &[OrientedSeedHit],
+    rc_cache: &mut Option<Vec<u8>>,
+    cfg: &AlignConfig,
+) -> (Option<LongReadAlignment>, i32) {
     let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(6);
-    for (chrom_id, is_rc, min_g, max_g) in top_candidate_loci(&hits, cfg.max_intron_len) {
-        let anchors = extract_locus_anchors(&hits, (chrom_id, is_rc), (min_g, max_g));
+    for (chrom_id, is_rc, min_g, max_g) in top_candidate_loci(hits, cfg.max_intron_len) {
+        let anchors = extract_locus_anchors(hits, (chrom_id, is_rc), (min_g, max_g));
         let oriented = if is_rc {
             rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned())
         } else {
@@ -217,14 +254,34 @@ pub(crate) fn align_long_read_core(
     if index.is_whole_genome() {
         best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);
     }
-    finalize_best_long_cand(
-        index,
-        seq,
-        &mut rc_cache,
-        &mut best,
-        (second_score, emit_cigar),
-    );
-    best
+    (best, second_score)
+}
+
+/// `true` when the primary 21-mer syncmers hit fewer than [`MIN_PRIMARY_SEEDS_PER_KB`] distinct read
+/// positions per kb (outside poly(A/T) tails): ~10%-divergence `ONT` reads, not `HiFi` / `RNA004`.
+fn is_high_error_read(hits: &[OrientedSeedHit], seq: &[u8]) -> bool {
+    let (r0, re) = poly_tail_bounds(seq);
+    let max_r = u32::try_from(seq.len().saturating_sub(SYNCMER_K)).unwrap_or(0);
+    let mut pos: Vec<u32> = hits
+        .iter()
+        .map(|h| [h.anchor.r_pos, max_r.saturating_sub(h.anchor.r_pos)][usize::from(h.is_rc)])
+        .collect();
+    pos.sort_unstable();
+    pos.dedup();
+    pos.len() * 1000 < MIN_PRIMARY_SEEDS_PER_KB * re.saturating_sub(r0)
+}
+
+/// A low-error read is re-seeded densely when no candidate aligns `>= WEAK_ALIGNED_PCT` of it.
+fn is_weak_long_cand(best: Option<&LongReadAlignment>, seq: &[u8]) -> bool {
+    let Some(b) = best else { return true };
+    let (r0, re) = poly_tail_bounds(seq);
+    (b.q_end.saturating_sub(b.q_start) as usize) * 100 < WEAK_ALIGNED_PCT * re.saturating_sub(r0)
+}
+
+/// Keep the dense re-chain only if it aligns at least as much of the read.
+fn accept_dense_cand(dense: Option<&LongReadAlignment>, prior: Option<&LongReadAlignment>) -> bool {
+    let span = |a: &LongReadAlignment| a.q_end.saturating_sub(a.q_start);
+    dense.is_some_and(|d| prior.is_none_or(|p| span(d) >= span(p)))
 }
 
 fn finalize_best_long_cand(
