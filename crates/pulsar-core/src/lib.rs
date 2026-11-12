@@ -35,6 +35,7 @@ mod realign_myers;
 mod realign_tier0;
 pub mod seq;
 pub mod short_vcf;
+mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
 mod splicing_events;

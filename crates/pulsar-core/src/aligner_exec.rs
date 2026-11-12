@@ -415,7 +415,11 @@ fn record_fragment_into_shard(
         for &sp in mate.spans_slice() {
             (spans[s_cnt], s_cnt) = (sp, s_cnt + 1);
         }
+        let unique = mate.nh <= 1;
         for &jn in mate.junctions_slice() {
+            if !unique && jn.strand == SpliceStrand::NonCanonical {
+                continue; // multi-mapped reads never support a novel non-canonical junction
+            }
             (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
         }
         alt_hits += u16::from(mate.alt_matches & 0x7F);
