@@ -235,6 +235,8 @@ pub struct CustomGenomeBenchSpec {
     pub out_qc: Option<PathBuf>,
     pub out_vcf: Option<PathBuf>,
     pub save_index: Option<PathBuf>,
+    /// Two-pass: align every read once to learn novel junctions, then align again with that table fixed.
+    pub two_pass: bool,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
@@ -422,7 +424,7 @@ type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
 /// Align one FASTQ chunk: all-packed chunks take the fused paired-end fast path; chunks holding a
 /// `> 192 bp` mate tile those mates via [`align_tiled_short_read`] and record into the same summary.
 fn align_stream_chunk(
-    stream: &mut PairedStreamState,
+    stream: Option<&mut PairedStreamState>,
     index: &VariantSplicedIndex,
     chunk: &[FastqPair],
     cfg: &AlignConfig,
@@ -431,12 +433,6 @@ fn align_stream_chunk(
         &mut Vec<MatePair>,
     ),
 ) {
-    if chunk.iter().all(|p| p.long_seqs.is_none()) {
-        pairs_2bit.clear();
-        pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
-        stream.align_and_record_chunk(index, pairs_2bit, cfg, mates);
-        return;
-    }
     let align = |p: &FastqPair| -> MatePair {
         let Some((s1, s2)) = p.long_seqs.as_deref() else {
             return align_pair_mates(index, &p.r1, &p.r2, cfg);
@@ -445,8 +441,47 @@ fn align_stream_chunk(
         let m2 = (!p.r2.is_unpaired()).then(|| align_tiled_short_read(index, s2, &p.q2, cfg));
         (align_tiled_short_read(index, s1, &p.q1, cfg), m2.flatten())
     };
-    chunk.par_iter().map(align).collect_into_vec(mates);
-    stream.record_mates(index, mates, cfg);
+    if chunk.iter().all(|p| p.long_seqs.is_none()) {
+        pairs_2bit.clear();
+        pairs_2bit.extend(chunk.iter().map(|p| (p.r1, p.r2)));
+        PairedStreamState::align_chunk(index, pairs_2bit, cfg, mates);
+    } else {
+        chunk.par_iter().map(align).collect_into_vec(mates);
+    }
+    if let Some(s) = stream {
+        s.record_mates(index, mates, cfg);
+    }
+}
+
+/// Feed every FASTQ chunk of `spec` (pairs, then singles) to `on_chunk` in input order; `on_chunk`
+/// may move the pairs out of the chunk (the in-memory BAM buffer does).
+fn for_each_spec_chunk(
+    spec: &CustomGenomeBenchSpec,
+    on_chunk: &mut impl FnMut(&mut Vec<FastqPair>) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    for (r1_p, r2_p) in &spec.fastq_pairs {
+        for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, &mut *on_chunk)?;
+    }
+    for se_p in &spec.fastq_singles {
+        for_each_single_fastq_chunk_with_ids(se_p, 16_384, &mut *on_chunk)?;
+    }
+    Ok(())
+}
+
+/// Two-pass, pass 1: align every read (no outputs) only to learn novel junctions, so pass 2 starts
+/// with the final table. Learning stays between chunks, so the table is thread-count independent.
+fn learn_junctions_first_pass(
+    spec: &CustomGenomeBenchSpec,
+    index: &mut VariantSplicedIndex,
+) -> Result<(), EvalError> {
+    let mut learner = JunctionLearner::default();
+    let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
+    for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
+        let bufs = (&mut pairs_2bit, &mut mates);
+        align_stream_chunk(None, index, chunk, &spec.align_cfg, bufs);
+        learner.learn_chunk(&mut index.chroms, &mates);
+        Ok(())
+    })
 }
 
 /// Fail fast with the limit and workaround when a `> 192 bp` mate meets a packed-read-only output.
@@ -485,6 +520,9 @@ fn stream_align_and_write_outputs(
         .transpose()?;
     let chr_names: Vec<String> = index.chroms.iter().map(|c| c.name.clone()).collect();
     let chr_names: Vec<&str> = chr_names.iter().map(String::as_str).collect();
+    if spec.two_pass {
+        learn_junctions_first_pass(spec, index)?;
+    }
     let mut learner = JunctionLearner::default();
     let mut accs = init_stream_accumulators(spec, index, snps);
     let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
@@ -494,7 +532,7 @@ fn stream_align_and_write_outputs(
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
         reject_long_reads_for_packed_outputs(spec, chunk)?;
         let bufs = (&mut pairs_2bit, &mut mates);
-        align_stream_chunk(&mut stream, index, chunk, &spec.align_cfg, bufs);
+        align_stream_chunk(Some(&mut stream), index, chunk, &spec.align_cfg, bufs);
         record_stream_chunk(&mut accs, index, chunk, &mates);
         let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
         write_chunk_to_sam(
@@ -506,15 +544,13 @@ fn stream_align_and_write_outputs(
         )?;
         append_to_bam_batch(spec, index, chunk, &mates, &mut bam_state)?;
         // Junctions learned here help later chunks only, so output is thread-count independent.
-        learner.learn_chunk(&mut index.chroms, &mates);
+        // Two-pass keeps the pass-1 table fixed: re-counting the same fragments would double support.
+        if !spec.two_pass {
+            learner.learn_chunk(&mut index.chroms, &mates);
+        }
         Ok(())
     };
-    for (r1_p, r2_p) in &spec.fastq_pairs {
-        for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, &mut on_chunk)?;
-    }
-    for se_p in &spec.fastq_singles {
-        for_each_single_fastq_chunk_with_ids(se_p, 16_384, &mut on_chunk)?;
-    }
+    for_each_spec_chunk(spec, &mut on_chunk)?;
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }

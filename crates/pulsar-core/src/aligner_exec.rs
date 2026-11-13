@@ -50,7 +50,6 @@ pub struct AlignConfig {
 
 impl AlignConfig {
     /// Length-scaled edit budget (`10` for `<= 119` bp reads; `~9%` for `121..192` bp reads).
-    #[inline]
     #[must_use]
     pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
         let s = read_len.div_euclid(11);
@@ -165,12 +164,20 @@ impl PairedStreamState {
         cfg: &AlignConfig,
         out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
     ) {
-        let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
-        pairs
-            .par_iter()
-            .map_init(AlignScratch::default, map_pair)
-            .collect_into_vec(out_mates);
+        Self::align_chunk(index, pairs, cfg, out_mates);
         self.record_mates(index, out_mates, cfg);
+    }
+
+    /// Align `pairs` in parallel into `out_mates` without recording (e.g. a two-pass learning pass).
+    pub fn align_chunk(
+        index: &VariantSplicedIndex,
+        pairs: &[(PackedRead2Bit, PackedRead2Bit)],
+        cfg: &AlignConfig,
+        out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
+    ) {
+        let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
+        let mates = pairs.par_iter().map_init(AlignScratch::default, map_pair);
+        mates.collect_into_vec(out_mates);
     }
 
     /// Record already-aligned fragment `mates` (e.g. tiled `> 192 bp` reads) into the streaming summary state.
