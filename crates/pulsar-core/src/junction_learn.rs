@@ -17,20 +17,26 @@ use crate::splicing::{CandidateJunction, SpliceStrand};
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
 pub(crate) type Site = (u32, u32, SpliceStrand);
 
-/// Distinct uniquely mapped fragments a novel `(canonical, non-canonical)` junction needs before it
-/// is learned. One long-anchored read suffices for a canonical motif (as STAR's two-pass inserts
-/// every canonical junction seen in one unique read): H13b hidden junctions are mostly covered by
-/// 1-2 fragments, so a 3-fragment rule left their 5-11 bp overhang reads soft-clipped.
-pub const MIN_LEARN_FRAGMENTS: [u16; 2] = [1, 3];
-/// A longer intron needs more fragments: one more beyond each of these lengths (STAR's 1/2/3-read
-/// gap limits), so a paralog read split across a long false intron is not learned alone.
+/// Distinct uniquely mapped fragments a novel junction needs before it is learned (default).
+pub const MIN_LEARN_FRAGMENTS: u16 = 3;
+/// Opt-in single-fragment learning (`--learn-single-fragment`): one long-anchored read suffices for
+/// a canonical motif, as STAR's two-pass inserts every canonical junction seen in one unique read
+/// (H13b hidden junctions are mostly covered by 1-2 fragments). Off by default: it also learns
+/// paralog reads (H7b HLA/CFH), see `results/H13b_denovo.md`.
+const SINGLE_FRAGMENT: [u16; 2] = [1, MIN_LEARN_FRAGMENTS];
+/// With single-fragment learning a longer intron needs more fragments: one more beyond each of
+/// these lengths (STAR's 1/2/3-read gap limits), so a paralog read split across a long false intron
+/// is not learned alone.
 const LEARN_INTRON_TIERS: [u32; 3] = [50_000, 100_000, 200_000];
 
 /// Fragments a novel junction needs before it is learned.
-fn learn_need(j: &CandidateJunction) -> u16 {
+fn learn_need(j: &CandidateJunction, single_fragment: bool) -> u16 {
+    if !single_fragment {
+        return MIN_LEARN_FRAGMENTS;
+    }
     let intron = j.acceptor_pos.saturating_sub(j.donor_pos);
     let tier = 1 + LEARN_INTRON_TIERS.iter().filter(|&&t| intron > t).count();
-    let base = MIN_LEARN_FRAGMENTS[usize::from(j.strand == SpliceStrand::NonCanonical)];
+    let base = SINGLE_FRAGMENT[usize::from(j.strand == SpliceStrand::NonCanonical)];
     base.max(u16::try_from(tier).unwrap_or(u16::MAX))
 }
 
@@ -104,9 +110,19 @@ type JuncKey = (u8, u32, u32, SpliceStrand);
 #[derive(Debug, Default)]
 pub struct JunctionLearner {
     support: FxHashMap<JuncKey, (u16, u16)>,
+    single_fragment: bool,
 }
 
 impl JunctionLearner {
+    /// A learner; `single_fragment` learns canonical junctions from one fragment (opt-in).
+    #[must_use]
+    pub fn new(single_fragment: bool) -> Self {
+        Self {
+            single_fragment,
+            ..Self::default()
+        }
+    }
+
     /// Count the novel junctions of one aligned chunk and add newly qualifying ones to `chroms`.
     /// Returns how many junctions were learned from this chunk.
     pub fn learn_chunk(
@@ -134,7 +150,7 @@ impl JunctionLearner {
                     }
                     e.0 += 1;
                     e.1 = e.1.max(j.left_anchor.min(j.right_anchor));
-                    if e.0 >= learn_need(j) && e.1 >= MIN_LEARN_ANCHOR {
+                    if e.0 >= learn_need(j, self.single_fragment) && e.1 >= MIN_LEARN_ANCHOR {
                         e.0 = u16::MAX;
                         fresh.push(key);
                     }
@@ -280,8 +296,11 @@ mod tests {
     #[test]
     fn one_long_anchored_read_learns_a_canonical_junction() {
         let mut idx = chroms();
-        let mut l = JunctionLearner::default();
         let fwd = SpliceStrand::Forward;
+        let mut off = JunctionLearner::default();
+        let one = (Some(mate_st(300, 700, (40, 36), fwd)), None);
+        assert_eq!(off.learn_chunk(&mut idx, &[one]), 0, "default: 3 fragments");
+        let mut l = JunctionLearner::new(true);
         let short = (Some(mate_st(300, 700, (60, 8), fwd)), None);
         assert_eq!(l.learn_chunk(&mut idx, &[short]), 0, "anchor < 12");
         let long = (Some(mate_st(300, 700, (40, 36), fwd)), None);

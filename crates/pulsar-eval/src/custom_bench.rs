@@ -211,6 +211,10 @@ pub fn format_callable_bed(intervals: &[(u8, u32, u32)], contig_names: &[String]
 
 /// Input specification for [`run_custom_genome_benchmark`].
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off CLI switches"
+)]
 pub struct CustomGenomeBenchSpec {
     pub fasta: PathBuf,
     pub gtf: Option<PathBuf>,
@@ -237,6 +241,8 @@ pub struct CustomGenomeBenchSpec {
     pub save_index: Option<PathBuf>,
     /// Two-pass: align every read once to learn novel junctions, then align again with that table fixed.
     pub two_pass: bool,
+    /// Learn a canonical novel junction from one fragment (`JunctionLearner::new`); off by default.
+    pub learn_single_fragment: bool,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
@@ -474,7 +480,7 @@ fn learn_junctions_first_pass(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
 ) -> Result<(), EvalError> {
-    let mut learner = JunctionLearner::default();
+    let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
         let bufs = (&mut pairs_2bit, &mut mates);
@@ -523,7 +529,7 @@ fn stream_align_and_write_outputs(
     if spec.two_pass {
         learn_junctions_first_pass(spec, index)?;
     }
-    let mut learner = JunctionLearner::default();
+    let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let mut accs = init_stream_accumulators(spec, index, snps);
     let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
     let mut stream = PairedStreamState::new(&spec.align_cfg);
