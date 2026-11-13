@@ -33,6 +33,8 @@ const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
 /// anchor per read base on the true locus, and thinning one locus but not a competing one under-scores
 /// it, so the cap only bites on reads `> ~5 kb`.
 const MAX_LOCUS_ANCHORS: usize = 2048;
+/// Min bases of a virtual-window seed on one segment to anchor the read there (chance match 4^-5).
+const MIN_VWIN_SEG_OVERLAP: u16 = 5;
 /// Primary seed positions per kb of read below which a read is treated as high-error (~6%
 /// divergence: `1000 / 7 * 0.94^21`) and always seeded densely as well.
 const MIN_PRIMARY_SEEDS_PER_KB: usize = 40;
@@ -494,12 +496,12 @@ pub(crate) fn append_record_anchors(
     (r_pos, read_len): (u32, usize),
     out: &mut Vec<OrientedSeedHit>,
 ) {
-    let push = |out: &mut Vec<OrientedSeedHit>, chrom_id, (r_pos, g_pos), is_vwin, len| {
+    let push = |out: &mut Vec<OrientedSeedHit>, chrom_id, r_pos, g_pos, is_vwin| {
         let anchor = LongAnchor {
             r_pos,
             g_pos,
             is_vwin,
-            len,
+            len: INDEX_SEED_LEN,
         };
         out.push(OrientedSeedHit {
             chrom_id,
@@ -509,7 +511,7 @@ pub(crate) fn append_record_anchors(
     };
     if fc < VIRTUAL_COORD_BASE {
         if let Some((chrom_id, g_pos)) = index.resolve_genomic_coord(fc) {
-            push(out, chrom_id, (r_pos, g_pos), false, INDEX_SEED_LEN);
+            push(out, chrom_id, r_pos, g_pos, false);
         }
         return;
     }
@@ -523,10 +525,10 @@ pub(crate) fn append_record_anchors(
         let overlap = seg_end
             .min(tpl_pos.saturating_add(k_u16))
             .saturating_sub(tpl_pos.max(seg.tpl_offset));
-        // A seed spanning a window junction is an exact match of only `overlap` bases on each
-        // segment (`verify_window_anchors` extends or drops the short ones): as a 21-bp anchor, a
-        // chance 1-2 bp spill chained an intronic pseudoexon read onto another transcript's acceptor.
-        if overlap > 0 {
+        // A seed spanning a window junction anchors only the segments holding >= 5 of its bases: a
+        // 1-2 bp spill onto the next exon matches by chance, and as a seed anchor it chained an
+        // intronic pseudoexon read onto another transcript's acceptor.
+        if overlap >= MIN_VWIN_SEG_OVERLAP {
             let t_ref = tpl_pos.clamp(seg.tpl_offset, seg_end.saturating_sub(1));
             let r_ref = i64::from(r_pos) + i64::from(t_ref) - i64::from(tpl_pos);
             if let Ok(r_usize) = usize::try_from(r_ref)
@@ -534,8 +536,7 @@ pub(crate) fn append_record_anchors(
                 && let Ok(r_u32) = u32::try_from(r_usize)
             {
                 let g_pos = seg.genomic_start + u32::from(t_ref - seg.tpl_offset);
-                let len = u8::try_from(overlap).unwrap_or(INDEX_SEED_LEN);
-                push(out, win.chrom_id, (r_u32, g_pos), true, len);
+                push(out, win.chrom_id, r_u32, g_pos, true);
             }
         }
     }
