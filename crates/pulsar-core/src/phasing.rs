@@ -11,8 +11,7 @@ use crate::phasing_mec::{
     try_build_hom_alt_variant,
 };
 pub use crate::phasing_model::{
-    LearnedVariantModel, PSEUDO_LONG_STRANDED, PSEUDO_LONG_UNSTRANDED, PlatformPreset,
-    VariantFeatureVector, calibrate_phasing_report, is_pseudo_long_score, pair_to_pseudo_long,
+    PSEUDO_LONG_STRANDED, PSEUDO_LONG_UNSTRANDED, is_pseudo_long_score, pair_to_pseudo_long,
 };
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::splice_refine::SpliceRefineReport;
