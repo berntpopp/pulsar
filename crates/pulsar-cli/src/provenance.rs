@@ -129,18 +129,32 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
             continue;
         };
         for key in ["inputs", "outputs"] {
-            for item in val[key].as_array().into_iter().flatten() {
-                if let (Some(path), Some(bytes), Some(sha)) = (
-                    item["path"].as_str(),
-                    item["bytes"].as_u64(),
-                    item["sha256"].as_str(),
-                ) {
-                    cache.push((path.to_owned(), bytes, sha.to_owned(), prov_mtime));
-                }
+            for (path, bytes, sha) in val[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(prov_item)
+            {
+                cache.push((path.to_owned(), bytes, sha.to_owned(), prov_mtime));
             }
+        }
+        // `<p>.prov.json` lists `p` as its first output, but under the path its own run used
+        // (e.g. relative `-o x.pidx`); without this, every align re-hashes the 10 GB index.
+        if let Some((path, bytes, sha)) = val["outputs"].get(0).and_then(prov_item)
+            && Path::new(path).file_name() == p.file_name()
+        {
+            cache.push((p.display().to_string(), bytes, sha.to_owned(), prov_mtime));
         }
     }
     cache
+}
+
+fn prov_item(item: &Value) -> Option<(&str, u64, &str)> {
+    Some((
+        item["path"].as_str()?,
+        item["bytes"].as_u64()?,
+        item["sha256"].as_str()?,
+    ))
 }
 
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
@@ -455,6 +469,20 @@ mod tests {
             prov["pulsar"]["cargo_lock_sha256"].as_str(),
             Some("unknown")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn digest_cache_reuses_own_sidecar_recorded_under_a_relative_path() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_prov_rel_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let idx = dir.join("x.pidx");
+        fs::write(&idx, b"index")?;
+        let side = json!({ "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "cached" }] });
+        fs::write(dir.join("x.pidx.prov.json"), side.to_string())?;
+        let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got.map(|v| v["sha256"].clone()), Some(json!("cached")));
         Ok(())
     }
 
