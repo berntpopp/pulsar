@@ -2,6 +2,7 @@ mod aligner;
 mod aligner_long;
 mod long_seed;
 mod noncanonical;
+mod phasing_indel;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
