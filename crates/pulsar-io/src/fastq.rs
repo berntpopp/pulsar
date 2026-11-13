@@ -67,6 +67,7 @@ pub fn read_long_fastq(
 type R1Batch = Vec<ParsedMate>;
 
 /// Stream paired-end FASTQ records from `(r1_path, r2_path)` in chunks of at most `chunk_size` pairs.
+/// `on_chunk` may take the pairs out of the vector (e.g. `Vec::append`); it is cleared afterwards.
 ///
 /// # Errors
 /// Returns `E` if reading or parsing either FASTQ fails, if mate counts or IDs mismatch, or if `on_chunk` fails.
@@ -74,13 +75,13 @@ pub fn for_each_paired_fastq_chunk_with_ids<E, F>(
     r1_path: &Path,
     r2_path: &Path,
     chunk_size: usize,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<(), E>
 where
     E: From<IoError>,
-    F: FnMut(&[FastqPair]) -> Result<(), E>,
+    F: FnMut(&mut Vec<FastqPair>) -> Result<(), E>,
 {
-    stream_paired_fastq(r1_path, r2_path, chunk_size, None, |chunk| on_chunk(chunk))
+    stream_paired_fastq(r1_path, r2_path, chunk_size, None, on_chunk)
 }
 
 /// Read up to `max_pairs` paired-end records from plain or `.gz` FASTQ files.
@@ -104,7 +105,7 @@ pub fn read_fastq_pairs(
 }
 
 /// Stream single-end short-read FASTQ records from `path` in chunks of at most `chunk_size` records
-/// wrapped as [`FastqPair`] with [`PackedRead2Bit::unpaired_empty`] `r2`.
+/// wrapped as [`FastqPair`] with [`PackedRead2Bit::unpaired_empty`] `r2`; `on_chunk` may take them.
 ///
 /// # Errors
 /// Returns `E` if reading or parsing the FASTQ fails, or if `on_chunk` fails.
@@ -115,7 +116,7 @@ pub fn for_each_single_fastq_chunk_with_ids<E, F>(
 ) -> Result<(), E>
 where
     E: From<IoError>,
-    F: FnMut(&[FastqPair]) -> Result<(), E>,
+    F: FnMut(&mut Vec<FastqPair>) -> Result<(), E>,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
     let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
@@ -137,7 +138,7 @@ where
                 q2: Vec::new(),
                 long_seqs: raw1.map(|s| Box::new((s, Vec::new()))),
             }));
-            on_chunk(&chunk)?;
+            on_chunk(&mut chunk)?;
         }
         Ok(())
     })
