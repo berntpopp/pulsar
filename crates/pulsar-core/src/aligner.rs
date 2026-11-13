@@ -1,4 +1,5 @@
 //! End-to-end Variant-Aware Spliced Aligner (`VariantSplicedIndex` + RY-binned execution).
+// loc-allow: core index types; learned junction tables (junction_learn) push it just past 700
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -138,6 +139,9 @@ pub struct IndexedChrom {
     pub annotated_donors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted `(acceptor_pos, donor_pos, strand)` from GTF transcripts.
     pub annotated_acceptors: Vec<(u32, u32, SpliceStrand)>,
+    /// Sample-learned novel junctions, same layout as `annotated_*` (`junction_learn`; never persisted).
+    pub learned_donors: Vec<(u32, u32, SpliceStrand)>,
+    pub learned_acceptors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted, deduplicated 0-based heterozygous SNP positions.
     pub het_snps: Vec<u32>,
     /// Sorted, deduplicated 0-based homozygous alternate (`1/1`) SNP positions.
@@ -452,6 +456,8 @@ fn try_build_indexed_chroms(
                 blocks,
                 annotated_donors: Vec::new(),
                 annotated_acceptors: Vec::new(),
+                learned_donors: Vec::new(),
+                learned_acceptors: Vec::new(),
                 het_snps,
                 hom_alt_snps,
                 n_runs,

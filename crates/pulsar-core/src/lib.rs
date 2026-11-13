@@ -26,6 +26,7 @@ mod coverage_regions;
 pub mod fusion;
 pub mod index;
 mod index_simd;
+pub mod junction_learn;
 pub mod phasing;
 pub mod phasing_indel;
 mod phasing_mec;

@@ -96,3 +96,27 @@ fn whole_pseudoexon_reads_are_split_twice() {
         }
     }
 }
+
+/// REF `CT` donor (variant-created `GT` in the reads) and exon C starting with `C`: the copy
+/// shifted by one (`TC-GC`, also half-canonical, one bp longer anchor) must not win.
+#[test]
+fn variant_created_donor_is_not_repeat_shifted() {
+    let s = reference(*b"CT");
+    let idx = index(&s);
+    let (pe_end, c_start) = (PE.1 as usize, EXON_C.0 as usize);
+    let q = [b'I'; 150];
+    for left in [20usize, 38, 53, 74] {
+        let seq1 = [&s[pe_end - left..pe_end], &s[c_start..c_start + 150 - left]].concat();
+        let r1 = PackedRead2Bit::from_ascii(&seq1, &q);
+        let r2 = PackedRead2Bit::from_ascii(&s[c_start + 200..c_start + 350], &q).revcomp();
+        let m = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
+            .0
+            .unwrap();
+        let got: Vec<_> = m
+            .junctions_slice()
+            .iter()
+            .map(|j| (j.donor_pos, j.acceptor_pos))
+            .collect();
+        assert_eq!(got, vec![(PE.1, EXON_C.0)], "left={left}");
+    }
+}
