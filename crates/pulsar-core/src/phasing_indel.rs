@@ -242,14 +242,23 @@ fn find_shifted_next_anchor(
         if seq[q_expected..q_expected + 9].eq_ignore_ascii_case(probe) {
             return Some((r_target, q_expected));
         }
+        // A shift the reference itself repeats (tandem repeat of period `delta`) is a lock-on onto
+        // the next repeat unit after a read error, not an indel (`#330`).
+        let ref_has = |r: usize| {
+            ref_seq
+                .get(r..r + 9)
+                .is_some_and(|w| w.eq_ignore_ascii_case(probe))
+        };
         for delta in 1..=15usize {
             if q_expected + delta + 9 <= seq.len()
                 && seq[q_expected + delta..q_expected + delta + 9].eq_ignore_ascii_case(probe)
+                && !ref_has(r_target + delta)
             {
                 return Some((r_target, q_expected + delta));
             }
             if q_expected >= delta + q_cur + 9
                 && seq[q_expected - delta..q_expected - delta + 9].eq_ignore_ascii_case(probe)
+                && !ref_has(r_target - delta)
             {
                 return Some((r_target, q_expected - delta));
             }
