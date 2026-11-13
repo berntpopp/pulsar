@@ -10,6 +10,7 @@ use crate::aligner_verify::{
     find_xdrop_core, score_with_softclip, update_best_mate, verify_genomic_candidate,
 };
 use crate::index::RefAltCacheBlock;
+use crate::junction_learn::all_junctions_known;
 use crate::quant_vcf_ase::{count_overlapped_hom_alt_sites, mate_haplotype};
 use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
@@ -242,7 +243,11 @@ fn rescue_mate_in_window(
                     pair_sites: meta.2,
                     ..GenomicCand::new(meta.0, meta.1, (d, p_u16), (d, p_u16))
                 };
-                if let Some(cand) = verify_genomic_candidate(index, mate, gc, cfg) {
+                // A repeat-capped mate placed by its partner alone: a de novo junction there fits a
+                // paralogous exon copy (H7b NBPF reads, source copy never seeded), not a new junction.
+                if let Some(cand) = verify_genomic_candidate(index, mate, gc, cfg)
+                    && (meta.2 || all_junctions_known(chr, &cand))
+                {
                     let exact = cand.edit_distance == 0;
                     update_best_mate(&mut best, cand);
                     if exact {
