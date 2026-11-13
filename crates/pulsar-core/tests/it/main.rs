@@ -4,6 +4,7 @@ mod ase_phase;
 mod long_seed;
 mod noncanonical;
 mod novel_site;
+mod phasing_indel;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
