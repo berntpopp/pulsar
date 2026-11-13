@@ -1,5 +1,5 @@
 //! A learned (sample-novel) junction takes a 3-4 bp overhang (below the 5-bp anchor floor) only
-//! when the overhang is exact and the unspliced read would have >= 2 mismatches there.
+//! when the overhang is exact and the unspliced read would mismatch there.
 //! Annotated junctions already take any overhang through the spliced transcript windows.
 
 use pulsar_core::aligner::{
