@@ -1,0 +1,152 @@
+//! Short reads across novel junctions with no annotation at all (H13b hidden-junction test): the
+//! split must be found from the read and the genome alone, at intron lengths STAR reaches.
+
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, MateAlignment, VariantSplicedIndex, align_pair_mates,
+};
+use pulsar_core::seq::PackedRead2Bit;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+/// A 30 kb canonical intron: beyond the 16 kb near scan.
+const JUNC: (u32, u32) = (20_000, 50_000);
+
+/// Random 80 kb reference with a `GTAAGT..TTTCAG` intron at `[donor, acceptor)`.
+fn reference(donor: usize, acceptor: usize) -> Vec<u8> {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0044_454E_4F56_4F00);
+    let mut s: Vec<u8> = (0..80_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    s[donor..donor + 6].copy_from_slice(b"GTAAGT");
+    s[acceptor - 6..acceptor].copy_from_slice(b"TTTCAG");
+    s
+}
+
+fn unannotated_index(s: &[u8]) -> VariantSplicedIndex {
+    let ctg = IndexContig {
+        name: "c1".into(),
+        seq: s.to_vec(),
+    };
+    VariantSplicedIndex::build(&[ctg], &[], &[])
+}
+
+/// Single-end 76 bp read `s[d - left..d] + s[a..a + 76 - left]`, forward and reverse complement.
+fn align_split(
+    idx: &VariantSplicedIndex,
+    s: &[u8],
+    (d, a): (usize, usize),
+    left: usize,
+) -> [Option<MateAlignment>; 2] {
+    let seq = [&s[d - left..d], &s[a..a + 76 - left]].concat();
+    let r1 = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    let cfg = AlignConfig::default();
+    [r1, r1.revcomp()].map(|r| align_pair_mates(idx, &r, &none, &cfg).0)
+}
+
+fn junctions(m: Option<&MateAlignment>) -> Vec<(u32, u32)> {
+    m.map(|m| {
+        m.junctions_slice()
+            .iter()
+            .map(|j| (j.donor_pos, j.acceptor_pos))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// 30 kb canonical intron, beyond the 16 kb near scan: a 16-60 bp overhang on either side is found.
+#[test]
+fn long_unannotated_intron_split_read() {
+    let junc = (JUNC.0 as usize, JUNC.1 as usize);
+    let s = reference(junc.0, junc.1);
+    let idx = unannotated_index(&s);
+    let want = vec![JUNC];
+    for left in [16usize, 20, 30, 38, 46, 56, 60] {
+        for (strand, m) in align_split(&idx, &s, junc, left).iter().enumerate() {
+            assert_eq!(
+                junctions(m.as_ref()),
+                want,
+                "left={left} strand={strand} {m:?}"
+            );
+        }
+    }
+}
+
+/// A short overhang onto a far intron is ambiguous (a 12-mer hits ~once per 16 Mb by chance): an
+/// 11 bp overhang beyond 16 kb is soft-clipped, never forced onto a junction.
+#[test]
+fn short_far_overhang_is_not_a_junction() {
+    let junc = (JUNC.0 as usize, JUNC.1 as usize);
+    let s = reference(junc.0, junc.1);
+    let idx = unannotated_index(&s);
+    for left in [11usize, 65] {
+        for (strand, m) in align_split(&idx, &s, junc, left).iter().enumerate() {
+            assert!(
+                junctions(m.as_ref()).is_empty(),
+                "left={left} strand={strand}"
+            );
+        }
+    }
+}
+
+/// H13b far-scan false junctions: an unspliced read whose 3' end carries 4 sequencing errors (the
+/// core stops there), with an exact copy of that erroneous end (a repeat) next to an `AG` 40 kb
+/// downstream and a `GT` where the core stops. The end still matches its own locus far better than
+/// intron sequence would, so it stays mismatches (or a clip), never a 40 kb junction.
+#[test]
+fn error_tail_is_not_a_far_junction() {
+    let (start, b, copy) = (10_000usize, 10_056usize, 50_000usize);
+    let mut s = reference(30_000, 31_000);
+    s[b..b + 2].copy_from_slice(b"GT");
+    let mut seq = s[start..start + 76].to_vec();
+    for c in &mut seq[56..60] {
+        *c = if *c == b'A' { b'C' } else { b'A' };
+    }
+    s[copy - 2..copy].copy_from_slice(b"AG");
+    s[copy..copy + 20].copy_from_slice(&seq[56..76]);
+    let idx = unannotated_index(&s);
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    let r1 = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+    for (strand, r) in [r1, r1.revcomp()].iter().enumerate() {
+        let m = align_pair_mates(&idx, r, &none, &AlignConfig::default()).0;
+        assert!(junctions(m.as_ref()).is_empty(), "strand={strand}");
+    }
+}
+
+/// H13b `20M107099N55M` for a `19M1D56M` read: the 20 bp before a 1-bp deletion also occur 50 kb
+/// upstream next to a `GT`, and the deleted base leaves an `AG`. The local deletion explains the
+/// read; the far junction must not pre-empt it.
+#[test]
+fn local_deletion_is_not_a_far_junction() {
+    let (l, x) = (60_000usize, 10_000usize);
+    let mut s = reference(30_000, 31_000);
+    s[l + 19..l + 21].copy_from_slice(b"AG");
+    let (head, tail) = s.split_at_mut(l);
+    head[x..x + 20].copy_from_slice(&tail[..20]);
+    head[x + 20..x + 22].copy_from_slice(b"GT");
+    let seq = [&s[l..l + 20], &s[l + 21..l + 77]].concat();
+    let idx = unannotated_index(&s);
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    let r1 = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+    for (strand, r) in [r1, r1.revcomp()].iter().enumerate() {
+        let m = align_pair_mates(&idx, r, &none, &AlignConfig::default()).0;
+        assert!(junctions(m.as_ref()).is_empty(), "strand={strand}");
+    }
+}
+
+/// H13b `45M30S`: a Q2 base at the start of an overhang too short to hold a seed (20 bp, 2 kb
+/// intron) must not stop the near scan; its k-mer moves past the low-quality base.
+#[test]
+fn low_quality_overhang_start_still_splits() {
+    let junc = (20_000usize, 22_000usize);
+    let s = reference(junc.0, junc.1);
+    let idx = unannotated_index(&s);
+    let seq = [&s[junc.0 - 56..junc.0], &s[junc.1..junc.1 + 20]].concat();
+    let mut qual = [b'I'; 76];
+    qual[56] = b'#';
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    let r1 = PackedRead2Bit::from_ascii(&seq, &qual);
+    let want = vec![(20_000u32, 22_000u32)];
+    for (strand, r) in [r1, r1.revcomp()].iter().enumerate() {
+        let m = align_pair_mates(&idx, r, &none, &AlignConfig::default()).0;
+        assert_eq!(junctions(m.as_ref()), want, "strand={strand}");
+    }
+}

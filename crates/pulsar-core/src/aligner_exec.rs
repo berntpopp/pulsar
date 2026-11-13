@@ -10,6 +10,7 @@ use crate::aligner::{
 use crate::aligner_denovo::{
     dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
 };
+use crate::aligner_overhang_scan::far_rescue;
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
@@ -565,7 +566,7 @@ fn try_align_oriented(
     {
         observe_mate_cand(&mut tr, c, anchor, cfg);
     }
-    tr.best
+    far_rescue(index, read, tr, anchor, cfg)
 }
 
 #[inline]
