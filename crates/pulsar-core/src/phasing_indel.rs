@@ -99,6 +99,10 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
     out
 }
 
+/// Indel-only ALT floor: with honest `DP` (`#331`), `ALT = 2` long-read indels are almost all read
+/// errors (H9A: 0 TP / 80 FP at `ALT >= 3` vs 2 TP / ~2.7k candidates at `ALT >= 2`).
+const MIN_INDEL_ALT: u32 = 3;
+
 fn genotype_indel_candidate(
     key: IndelKey,
     alt_reads: &[(usize, SpliceStrand)],
@@ -107,7 +111,7 @@ fn genotype_indel_candidate(
     cfg: &PhasingConfig,
 ) -> Option<DiscoveredRnaIndel> {
     let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
-    if alt_cnt < cfg.min_alt_count {
+    if alt_cnt < cfg.min_alt_count.max(MIN_INDEL_ALT) {
         return None;
     }
     let (mut fwd, mut rev) = (0u32, 0u32);
@@ -539,10 +543,15 @@ mod tests {
             (&b"CATG"[..], &b"C"[..])
         );
 
-        let alt_reads = [(0usize, SpliceStrand::Unknown), (1, SpliceStrand::Forward)];
+        let alt_reads = [
+            (0usize, SpliceStrand::Unknown),
+            (1, SpliceStrand::Forward),
+            (2, SpliceStrand::Unknown),
+        ];
         let tags = [
             Some((100, HaplotypeTag::AltH1)),
             Some((100, HaplotypeTag::RefH2)),
+            None,
         ];
         let indel = genotype_indel_candidate(key, &alt_reads, 6, &tags, &PhasingConfig::default())
             .expect("indel passes genotype thresholds");
