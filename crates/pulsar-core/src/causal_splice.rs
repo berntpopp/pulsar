@@ -534,29 +534,53 @@ fn classify_cand(
     (m, dh.0.abs().min(ah.0.abs()), 0.0)
 }
 
+/// Drop the shared suffix, then the shared prefix (VCF padding base, multi-allelic shared `REF`).
+fn trim_alleles<'a>(r: &'a [u8], a: &'a [u8]) -> (usize, &'a [u8], &'a [u8]) {
+    let n = r.len().min(a.len());
+    let sfx = (0..n)
+        .take_while(|&i| r[r.len() - 1 - i] == a[a.len() - 1 - i])
+        .count();
+    let (r, a) = (&r[..r.len() - sfx], &a[..a.len() - sfx]);
+    let pfx = (0..n - sfx).take_while(|&i| r[i] == a[i]).count();
+    (pfx, &r[pfx..], &a[pfx..])
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "allele length << 4Gbp")]
 fn score_motif_cand((site, st): (u32, SpliceStrand), c: &Cand, d: bool) -> (i32, f64) {
-    let is_indel = c.ref_allele.len() != c.alt_allele.len();
-    let edit_pos = c.pos_0b + u32::from(is_indel && c.ref_allele.len() > 1);
+    let (pfx, r, a) = trim_alleles(&c.ref_allele, &c.alt_allele);
+    let p0 = c.pos_0b + pfx as u32;
     #[expect(clippy::cast_possible_wrap, reason = "coordinates < 2^31")]
-    let (s_i32, v_i32) = (site as i32, edit_pos as i32);
-    let off = if st == Reverse {
-        s_i32 - v_i32 - i32::from(v_i32 >= s_i32)
-    } else {
-        v_i32 - s_i32 + i32::from(v_i32 >= s_i32)
+    let off = |gp: u32| {
+        let (s_i32, v_i32) = (site as i32, gp as i32);
+        if st == Reverse {
+            s_i32 - v_i32 - i32::from(v_i32 >= s_i32)
+        } else {
+            v_i32 - s_i32 + i32::from(v_i32 >= s_i32)
+        }
     };
     let rng = if d { -3..=6 } else { -20..=3 };
-    if !rng.contains(&off) {
-        return (off, 0.0);
+    if r.len() != a.len() {
+        // An insertion (empty REF) changes the motif only between two motif positions.
+        if r.is_empty() && !rng.contains(&off(p0.saturating_sub(1))) {
+            return (off(p0), 0.0);
+        }
+        let hit = (p0..p0 + r.len().max(1) as u32)
+            .map(off)
+            .find(|o| rng.contains(o));
+        return hit.map_or((off(p0), 0.0), |o| (o, -8.0));
     }
-    if is_indel {
-        return (off, -8.0);
+    let (mut first, mut dl) = (None, 0.0);
+    for (gp, (&rb, &ab)) in (p0..).zip(r.iter().zip(a)).filter(|(_, (x, y))| x != y) {
+        let ofs = off(gp);
+        if rng.contains(&ofs) {
+            let m_idx =
+                usize::try_from(ofs + if d { 3 } else { 20 } - i32::from(ofs > 0)).unwrap_or(0);
+            dl += motif_pos_log2(d, m_idx, orient_base(ab, st))
+                - motif_pos_log2(d, m_idx, orient_base(rb, st));
+            first.get_or_insert(ofs);
+        }
     }
-    let shift = if d { 3 } else { 20 };
-    let m_idx = usize::try_from(off + shift - i32::from(off > 0)).unwrap_or(0);
-    let rb = orient_base(c.ref_allele.first().copied().unwrap_or(b'N'), st);
-    let ab = orient_base(c.alt_allele.first().copied().unwrap_or(b'N'), st);
-    let dl = motif_pos_log2(d, m_idx, ab) - motif_pos_log2(d, m_idx, rb);
-    (off, dl)
+    (first.unwrap_or_else(|| off(p0)), dl)
 }
 
 /// Format prioritized [`CausalSpliceLink`] records as a deterministic 16-column TSV table.
@@ -715,6 +739,35 @@ mod tests {
             score_motif_cand((230_490_200, Forward), &gt_del, true),
             (1, -8.0)
         );
+    }
+
+    #[test]
+    fn motif_scoring_trims_padding_and_scores_every_changed_base() {
+        let mk = |r: &[u8], a: &[u8], pos: u32| {
+            let mut c = cand((0, pos, pos + 1), "v", SvType::None, &[]);
+            (c.ref_allele, c.alt_allele) = (r.to_vec(), a.to_vec());
+            score_motif_cand((1_000, Forward), &c, true)
+        };
+        let snv = mk(b"G", b"A", 1_000);
+        assert_eq!(snv.0, 1);
+        assert!(snv.1 < -5.0);
+        // #334: padded MNV and a multi-allelic row sharing REF=GGT score like the +1 G>A SNV.
+        assert_eq!(mk(b"GG", b"GA", 999), snv);
+        assert_eq!(mk(b"GGT", b"GAT", 999), snv);
+        // GT>CA MNV at +1/+2 sums both changed bases.
+        let mnv = mk(b"GT", b"CA", 1_000);
+        let t2a = mk(b"T", b"A", 1_001).1;
+        assert_eq!(mnv.0, 1);
+        assert!((mnv.1 - (mk(b"G", b"C", 1_000).1 + t2a)).abs() < 1e-12 && mnv.1 < snv.1);
+        // Padded deletion of +1/+2, and a multi-allelic deletion row REF=AGTC ALT=AGC (deletes +2).
+        assert_eq!(mk(b"AGT", b"A", 999), (1, -8.0));
+        assert_eq!(mk(b"AGTC", b"AGC", 999), (2, -8.0));
+        // Insertion between -1/+1 is inside the motif; after +6 or before -3 it is not.
+        assert_eq!(mk(b"A", b"AT", 999), (1, -8.0));
+        assert_eq!(mk(b"A", b"AT", 1_005), (7, 0.0));
+        assert_eq!(mk(b"A", b"AT", 996), (-3, 0.0));
+        // A deletion that starts upstream of the motif and spans into it.
+        assert_eq!(mk(b"ACCCCCC", b"A", 992), (-3, -8.0));
     }
 
     #[test]

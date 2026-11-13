@@ -290,7 +290,11 @@ fn eval_h8_cohort(
         total_reads: seqs.len(),
         mapped_reads: summary.mapped_fragments,
         germline_het_snps: ph.germline_het_count,
-        phased_indels: ph.indels.len(),
+        phased_indels: ph
+            .indels
+            .iter()
+            .filter(|d| d.delta_len != 0 && d.phase_set_1b.is_some())
+            .count(),
         rna_edit_atoi_sites: ph.rna_edit_atoi_count,
         rna_edit_ctou_sites: ph.rna_edit_ctou_count,
         phase_sets: ph.phase_sets.len(),

@@ -7,7 +7,9 @@ mod novel_site;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
+mod short_vcf;
 mod splicing;
+mod splicing_cohort;
 
 use pulsar_core::binning::{BinningConfig, atomic_cursor_bin_baseline, two_stage_radix_bin};
 use pulsar_core::index::{
@@ -104,7 +106,6 @@ fn two_stage_radix_bin_handles_zipfian_heavy_hitters_deterministically() {
     let cfg = BinningConfig {
         num_buckets_log2: 12,
         heavy_hitter_threshold: 4_096,
-        num_threads: 4,
     };
 
     let ws = two_stage_radix_bin(&keys, cfg);

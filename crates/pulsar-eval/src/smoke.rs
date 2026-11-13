@@ -274,7 +274,6 @@ pub fn run_h1_ccd_skew_binning(scale: SmokeScale) -> H1BinningReport {
     let cfg = BinningConfig {
         num_buckets_log2: 12,
         heavy_hitter_threshold: hh,
-        num_threads: 0,
     };
     let u_keys = gen_uniform_keys(num_keys, 0x5055_4C53_4152_0001);
     let z_keys = gen_zipf_keys(num_keys, cfg.num_buckets_log2, 0x5055_4C53_4152_0001 ^ 1);
