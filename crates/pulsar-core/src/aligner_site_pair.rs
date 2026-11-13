@@ -6,13 +6,15 @@
 //! junctions (SQANTI) that STAR reaches through its long-range seed windows. Anchor, edit and
 //! penalty rules are the de novo ones (`>= 12` bp beyond 2.5 kb), so a pairing is only easier to
 //! find, never cheaper to accept. The reverse error, an indel placed at an annotated junction
-//! where a shifted (novel) site explains the read, is priced in [`penalize_boundary_indel`].
+//! where a shifted (novel) site explains the read, is priced in [`price_shift`].
 
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_denovo::DE_NOVO_INTRON_PENALTY;
 use crate::aligner_rescue::{
-    CoreContext, OverhangHit, eval_denovo_left_hit, eval_denovo_right_hit,
+    CoreContext, OverhangHit, base_matches_dual, eval_denovo_left_hit, eval_denovo_right_hit,
 };
 use crate::aligner_verify::MateAlignment;
+use crate::seq::PackedRead2Bit;
 use crate::splice_motif::{classify_acceptor_dinuc, classify_donor_dinuc, pair_strand};
 use crate::splicing::SpliceStrand;
 
@@ -127,24 +129,65 @@ pub(crate) fn try_paired_left_overhang(
     }
 }
 
-/// Charge an inline indel within its own length of a junction (read offsets) as a de novo junction.
-/// There it is indistinguishable from a shifted (novel) splice site or a skipped exon, which the
-/// genomic path represents without the indel (STAR scores a 4-bp insertion like ~10 mismatches and
-/// a novel GT-AG junction at 0); the extra cost also re-opens the genomic de novo split search.
-pub(crate) fn penalize_boundary_indel(m: &mut MateAlignment) {
-    let (indels, n) = m.indels_u16();
-    let mut jr = u16::from(m.r_start);
-    let near = m
-        .spans_slice()
-        .iter()
-        .take(usize::from(m.junc_cnt))
-        .any(|sp| {
-            jr = jr.saturating_add(sp.matched_bases);
-            indels[..n]
-                .iter()
-                .any(|&(r, d)| r.abs_diff(jr) <= u16::from(d.unsigned_abs()))
-        });
-    if near {
+/// Charge an insertion that sits within its own length of a junction and whose bases continue the
+/// exon into the intron onto a canonical motif (donor `+k` or acceptor `-k`): an alternative 5'/3'
+/// splice site that a transcript-space alignment wrote as "annotated junction + insertion". It costs
+/// a de novo junction extra, so the shifted junction (no indel) wins and the split search re-opens.
+/// Deletions are left alone: a germline deletion ending at a donor reads exactly like an inward
+/// site shift, and HG002 carries such deletions (H7b: +337 recurrent false junctions when priced).
+pub(crate) fn price_shift(
+    index: &VariantSplicedIndex,
+    read: &PackedRead2Bit,
+    m: &mut MateAlignment,
+) {
+    if let Some(chr) = index.chroms.get(usize::from(m.chrom_id))
+        && shift_signature(chr, read, m)
+    {
         m.edit_distance = m.edit_distance.saturating_add(DE_NOVO_INTRON_PENALTY);
     }
+}
+
+fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment) -> bool {
+    let (indels, n_ind) = m.indels_u16();
+    let ins: Vec<(u16, usize)> = indels[..n_ind]
+        .iter()
+        .filter(|&&(_, d)| d < 0)
+        .map(|&(r, d)| (r, usize::from(d.unsigned_abs())))
+        .collect();
+    if ins.is_empty() {
+        return false;
+    }
+    let rd = if m.is_rc { read.revcomp() } else { *read };
+    let mut jr = u16::from(m.r_start);
+    m.spans_slice()
+        .iter()
+        .zip(m.junctions_slice())
+        .any(|(sp, jn)| {
+            jr = jr.saturating_add(sp.matched_bases);
+            let (q, don, acc) = (
+                usize::from(jr),
+                jn.donor_pos as usize,
+                jn.acceptor_pos as usize,
+            );
+            ins.iter().any(|&(r, k)| {
+                usize::from(r.abs_diff(jr)) <= k
+                    && ((read_equals_ref(chr, &rd, q, (don, k))
+                        && classify_donor_dinuc(chr, don + k) != 0)
+                        || (acc >= k
+                            && read_equals_ref(chr, &rd, q, (acc - k, k))
+                            && classify_acceptor_dinuc(chr, acc - k) != 0))
+            })
+        })
+}
+
+/// `rd[q..q + k]` equals the reference (or VCF ALT) at `g..g + k`.
+fn read_equals_ref(
+    chr: &IndexedChrom,
+    rd: &PackedRead2Bit,
+    q: usize,
+    (g, k): (usize, usize),
+) -> bool {
+    q + k <= usize::from(rd.len)
+        && g + k <= chr.ref_seq.len()
+        && (0..k).all(|i| base_matches_dual(chr, rd, q + i, g + i).0)
 }

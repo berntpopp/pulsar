@@ -645,7 +645,7 @@ fn step_overhang_base(
 }
 
 #[inline]
-fn base_matches_dual(
+pub(crate) fn base_matches_dual(
     chr: &IndexedChrom,
     read: &PackedRead2Bit,
     rp: usize,

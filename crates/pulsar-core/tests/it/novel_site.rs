@@ -104,3 +104,28 @@ fn far_annotated_site_pair_rescues_short_overhang_skip() {
         }
     }
 }
+
+/// A germline deletion ending at the donor reads exactly like an inward donor shift onto a `GT`
+/// (HG002 chr16:1067030 13-bp deletion; pricing it as a junction added 337 recurrent false
+/// junctions to H7b). Without a VCF the aligner keeps "deletion + annotated junction".
+#[test]
+fn deletion_ending_at_donor_stays_a_deletion() {
+    let mut s = reference();
+    let (d, a) = (EXON_A.1 as usize, EXON_B.0 as usize);
+    s[d - 4..d - 2].copy_from_slice(b"GT"); // a canonical donor 4 bp inside exon A
+    let idx = index(&s);
+    for left in [30usize, 50, 64] {
+        let seq = [&s[d - 4 - left..d - 4], &s[a..a + 100 - left]].concat();
+        let q = [b'I'; 100];
+        let r1 = PackedRead2Bit::from_ascii(&seq, &q);
+        let r2 = PackedRead2Bit::from_ascii(&[], &[]);
+        let m = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
+            .0
+            .unwrap();
+        assert_eq!(
+            summary(&m),
+            (vec![(EXON_A.1, EXON_B.0)], 1, (0, 100)),
+            "left={left}"
+        );
+    }
+}

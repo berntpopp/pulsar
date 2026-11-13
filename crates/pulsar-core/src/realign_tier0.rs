@@ -11,7 +11,6 @@
 use crate::aligner::{IndexedChrom, VirtualTranscriptWindow};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_rescue::{is_adapter_3p_at, is_adapter_5p_at};
-use crate::aligner_site_pair::penalize_boundary_indel;
 use crate::aligner_verify::{
     MateAlignment, build_virtual_mate, compute_genomic_diff_words, compute_template_diff_words,
     count_range_ones, score_with_softclip, update_best_mate,
@@ -507,7 +506,6 @@ pub(crate) fn try_full_virtual_gapped(
             if let Some((r2, d2)) = hit.indel2 {
                 c.set_extra_indel(u16::from(r2), d2);
             }
-            penalize_boundary_indel(&mut c);
             update_best_mate(best, c);
         }
     }
@@ -553,7 +551,6 @@ pub(crate) fn finalize_rescued_mate(
         return None;
     }
     (mate.edit_distance, mate.soft_clipped) = (score, soft_clipped);
-    penalize_boundary_indel(&mut mate);
     Some(mate)
 }
 
