@@ -9,7 +9,8 @@ use crate::aligner::{
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_cand::{
-    MIN_WG_ALIGNED_QUERY, chain_candidate, pick_best_candidate, reseed_partial_candidates,
+    MIN_WG_ALIGNED_QUERY, chain_candidate, pick_best_candidate, rechain_precise,
+    reseed_partial_candidates,
 };
 use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
@@ -33,6 +34,8 @@ const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
 /// anchor per read base on the true locus, and thinning one locus but not a competing one under-scores
 /// it, so the cap only bites on reads `> ~5 kb`.
 const MAX_LOCUS_ANCHORS: usize = 2048;
+/// Min bases of a virtual-window seed on one segment to anchor the read there (chance match 4^-5).
+const MIN_VWIN_SEG_OVERLAP: u16 = 5;
 /// Primary seed positions per kb of read below which a read is treated as high-error (~6%
 /// divergence: `1000 / 7 * 0.94^21`) and always seeded densely as well.
 const MIN_PRIMARY_SEEDS_PER_KB: usize = 40;
@@ -242,14 +245,15 @@ fn best_from_hits(
         } else {
             seq
         };
-        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc), cfg) {
+        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc, false), cfg) {
             cands.push((c, anchors));
         }
     }
     if index.is_whole_genome() {
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
-    let (mut best, second_score) = pick_best_candidate(cands);
+    let (winner, second_score) = pick_best_candidate(cands);
+    let mut best = winner.map(|w| rechain_precise(index, seq, w, cfg));
     // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
     if index.is_whole_genome() {
         best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);
@@ -487,7 +491,7 @@ fn collect_rescued_seed_hits(
     out.extend(collect_long_seed_hits(index, &mutated, None, seq.len()));
 }
 
-fn append_record_anchors(
+pub(crate) fn append_record_anchors(
     index: &VariantSplicedIndex,
     fc: u32,
     is_rc: bool,
@@ -520,7 +524,13 @@ fn append_record_anchors(
     let k_u16 = u16::try_from(SYNCMER_K).unwrap_or(21);
     for seg in &win.segments {
         let seg_end = seg.tpl_offset.saturating_add(seg.len);
-        if tpl_pos < seg_end && tpl_pos.saturating_add(k_u16) > seg.tpl_offset {
+        let overlap = seg_end
+            .min(tpl_pos.saturating_add(k_u16))
+            .saturating_sub(tpl_pos.max(seg.tpl_offset));
+        // A seed spanning a window junction anchors only the segments holding >= 5 of its bases: a
+        // 1-2 bp spill onto the next exon matches by chance, and as a seed anchor it chained an
+        // intronic pseudoexon read onto another transcript's acceptor.
+        if overlap >= MIN_VWIN_SEG_OVERLAP {
             let t_ref = tpl_pos.clamp(seg.tpl_offset, seg_end.saturating_sub(1));
             let r_ref = i64::from(r_pos) + i64::from(t_ref) - i64::from(tpl_pos);
             if let Ok(r_usize) = usize::try_from(r_ref)

@@ -306,4 +306,40 @@ mod tests {
         );
         assert_eq!(m, vec![vec![(10, 30), (40, 50)], vec![(5, 6)]]);
     }
+
+    #[test]
+    fn window_seed_spill_does_not_anchor_the_next_exon() {
+        use crate::aligner::{
+            IndexContig, IndexTranscript, VariantSplicedIndex, pack_virtual_coord,
+        };
+        use crate::aligner_long::append_record_anchors;
+        let g: Vec<u8> = (0..4_000u32)
+            .map(|i| b"ACGT"[((i * 7 + (i >> 2)) & 3) as usize])
+            .collect();
+        let tx = IndexTranscript {
+            chrom_id: 0,
+            strand: crate::splicing::SpliceStrand::Forward,
+            exons: vec![(1_000, 1_300), (3_000, 3_300)],
+        };
+        let contig = IndexContig {
+            name: "c".into(),
+            seq: g,
+        };
+        let index = VariantSplicedIndex::build(&[contig], &[], &[tx]);
+        let Some(seg1) = index.virtual_windows[0].segments.get(1) else {
+            panic!("window has two exon segments");
+        };
+        let anchors = |spill: u16| {
+            let fc = pack_virtual_coord(0, seg1.tpl_offset + spill - 21).unwrap_or(0);
+            let mut out = Vec::new();
+            append_record_anchors(&index, fc, false, (500, 2_000), &mut out);
+            out.iter()
+                .map(|h| (h.anchor.r_pos, h.anchor.g_pos, h.anchor.len))
+                .collect::<Vec<_>>()
+        };
+        // A 2-bp spill past the donor anchors only the first exon.
+        assert_eq!(anchors(2), [(500, 1_281, 21)]);
+        // A 10/11 split anchors both exons.
+        assert_eq!(anchors(10), [(500, 1_289, 21), (511, 3_000, 21)]);
+    }
 }
