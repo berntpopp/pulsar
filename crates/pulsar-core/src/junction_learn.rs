@@ -67,8 +67,9 @@ pub(crate) fn learned_cost(
 pub const MIN_KNOWN_OVERHANG: usize = 3;
 
 /// A known-site overhang shorter than `min_a` must reach the read end exactly, and the unspliced
-/// continuation must have `>= 2` mismatches in it, so a read ending in the intron with a chance
-/// 3-4 bp exon match (1 in 64-256) is not split.
+/// continuation must mismatch it, so a read ending in the intron with a chance 3-4 bp exon match
+/// (1 in 64-256) is not split. One mismatch suffices: an exon ending `AG` before an intron ending
+/// `AG` (the splice consensus) already matches 2 of 4 bases (H7b `CASE_03:R8003915`).
 pub(crate) fn short_overhang_ok(
     hit: &OverhangHit,
     read_end: usize,
@@ -79,7 +80,7 @@ pub(crate) fn short_overhang_ok(
         || (hit.edits == 0
             && hit.chain.is_none()
             && hit.r_outer == read_end
-            && unspliced_mismatches >= 2)
+            && unspliced_mismatches >= 1)
 }
 
 type JuncKey = (u8, u32, u32, SpliceStrand);
