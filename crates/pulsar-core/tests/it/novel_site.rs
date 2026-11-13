@@ -59,6 +59,21 @@ fn align_split(
     align_pair_mates(idx, &r1, &r2, &AlignConfig::default()).0
 }
 
+/// The same read sequenced from the other strand (stranded single-end protocols).
+fn align_split_rc(
+    idx: &VariantSplicedIndex,
+    s: &[u8],
+    junc: (u32, u32),
+    left: usize,
+) -> Option<MateAlignment> {
+    let (d, a) = (junc.0 as usize, junc.1 as usize);
+    let seq = [&s[d - left..d], &s[a..a + 100 - left]].concat();
+    let q = [b'I'; 100];
+    let r1 = PackedRead2Bit::from_ascii(&seq, &q).revcomp();
+    let r2 = PackedRead2Bit::from_ascii(&[], &[]);
+    align_pair_mates(idx, &r1, &r2, &AlignConfig::default()).0
+}
+
 /// `(junctions, inline indel count, aligned read range)`.
 fn summary(m: &MateAlignment) -> (Vec<(u32, u32)>, usize, (u8, u8)) {
     let juncs = m
@@ -83,6 +98,13 @@ fn small_alt_site_shift_is_a_novel_junction_not_an_indel() {
         for left in [30usize, 50, 64, 70] {
             let got = summary(&align_split(&idx, &s, junc, left).unwrap());
             assert_eq!(got, (vec![junc], 0, (0, 100)), "{name} left={left}");
+            let rc = align_split_rc(&idx, &s, junc, left).unwrap();
+            assert_eq!(
+                summary(&rc).0,
+                vec![junc],
+                "{name} reverse strand left={left}"
+            );
+            assert_eq!(summary(&rc).1, 0, "{name} reverse strand left={left}");
         }
     }
 }

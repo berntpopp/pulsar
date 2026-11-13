@@ -147,6 +147,7 @@ pub(crate) fn price_shift(
     }
 }
 
+/// `read` is in alignment orientation (as `try_align_oriented` passes it).
 fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment) -> bool {
     let (indels, n_ind) = m.indels_u16();
     let ins: Vec<(u16, usize)> = indels[..n_ind]
@@ -157,7 +158,6 @@ fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment)
     if ins.is_empty() {
         return false;
     }
-    let rd = if m.is_rc { read.revcomp() } else { *read };
     let mut jr = u16::from(m.r_start);
     m.spans_slice()
         .iter()
@@ -171,10 +171,10 @@ fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment)
             );
             ins.iter().any(|&(r, k)| {
                 usize::from(r.abs_diff(jr)) <= k
-                    && ((read_equals_ref(chr, &rd, q, (don, k))
+                    && ((read_equals_ref(chr, read, q, (don, k))
                         && classify_donor_dinuc(chr, don + k) != 0)
                         || (acc >= k
-                            && read_equals_ref(chr, &rd, q, (acc - k, k))
+                            && read_equals_ref(chr, read, q, (acc - k, k))
                             && classify_acceptor_dinuc(chr, acc - k) != 0))
             })
         })
