@@ -43,6 +43,7 @@ pub mod short_vcf;
 mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
+mod splicing_cohort;
 mod splicing_events;
 pub mod splicing_gene;
 pub mod stats;

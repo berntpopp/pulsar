@@ -7,6 +7,7 @@ mod quant_diff;
 mod realign;
 mod short_vcf;
 mod splicing;
+mod splicing_cohort;
 
 use pulsar_core::binning::{BinningConfig, atomic_cursor_bin_baseline, two_stage_radix_bin};
 use pulsar_core::index::{
