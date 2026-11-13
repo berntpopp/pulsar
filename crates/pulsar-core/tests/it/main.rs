@@ -8,6 +8,7 @@ mod phasing_indel;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
+mod short_overhang;
 mod short_vcf;
 mod splicing;
 mod splicing_cohort;
