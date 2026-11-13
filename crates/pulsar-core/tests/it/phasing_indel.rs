@@ -1,4 +1,4 @@
-//! Native long-read RNA indel discovery regressions (`#330`).
+//! Native long-read RNA indel discovery regressions (`#330`, `#331`).
 use pulsar_core::aligner::{IndexContig, VariantSplicedIndex};
 use pulsar_core::aligner_long::LongReadAlignment;
 use pulsar_core::phasing::PhasingConfig;
@@ -66,3 +66,27 @@ fn true_str_unit_deletion_is_still_called() {
     assert_eq!(called[0].delta_len, -2);
 }
 
+/// Reads that overlap the site but never pass the exact 9-mer anchor walk (here: unanchorable
+/// complement-base garbage) must not count toward `DP`/`REF` (`#331`).
+#[test]
+fn unanchored_reads_do_not_inflate_indel_depth() {
+    let ref_seq = [LEFT, &b"CA".repeat(6), RIGHT].concat();
+    let alt = [LEFT, &b"CA".repeat(5), RIGHT].concat();
+    let junk: Vec<u8> = ref_seq
+        .iter()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect();
+    let mut reads = het(&ref_seq, &alt);
+    reads.extend([junk.clone(), junk.clone(), junk]);
+    let called = call(&ref_seq, &reads);
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(
+        (called[0].depth, called[0].ref_count, called[0].alt_count),
+        (6, 3, 3)
+    );
+}
