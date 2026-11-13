@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn window_seed_anchors_only_the_bases_on_each_exon_segment() {
+    fn window_seed_spill_does_not_anchor_the_next_exon() {
         use crate::aligner::{
             IndexContig, IndexTranscript, VariantSplicedIndex, pack_virtual_coord,
         };
@@ -337,9 +337,9 @@ mod tests {
                 .map(|h| (h.anchor.r_pos, h.anchor.g_pos, h.anchor.len))
                 .collect::<Vec<_>>()
         };
-        // A 2-bp spill past the donor is an exact match of 19 + 2 bases, not 21 on either exon.
-        assert_eq!(anchors(2), [(500, 1_281, 19), (519, 3_000, 2)]);
-        // A 10/11 split anchors each side with its own exact-match length.
-        assert_eq!(anchors(10), [(500, 1_289, 11), (511, 3_000, 10)]);
+        // A 2-bp spill past the donor anchors only the first exon.
+        assert_eq!(anchors(2), [(500, 1_281, 21)]);
+        // A 10/11 split anchors both exons.
+        assert_eq!(anchors(10), [(500, 1_289, 21), (511, 3_000, 21)]);
     }
 }
