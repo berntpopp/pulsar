@@ -93,7 +93,10 @@ fn test_h7_long_read_rnaseq_validation() -> Result<(), Box<dyn std::error::Error
         )?;
         assert_eq!(pb.total_reads, 100);
         assert!(pb.mapped_reads >= 95);
-        assert!(pb.spliced_reads >= 80);
+        // Most alz.ccs reads are not from chr22: minimap2 -ax splice:hq on the whole chromosome
+        // splices only 29/100, mostly with >100 kb introns. a902fb8 cut spurious splices 87 -> 43,
+        // so the old `>= 80` rewarded false splices; this only guards against splicing collapsing.
+        assert!(pb.spliced_reads >= 30, "spliced {}", pb.spliced_reads);
     }
 
     let h8 = run_h8_native_phasing_validation(&repo_root, Some(500))?;
