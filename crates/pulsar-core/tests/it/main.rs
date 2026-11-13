@@ -102,7 +102,6 @@ fn two_stage_radix_bin_handles_zipfian_heavy_hitters_deterministically() {
     let cfg = BinningConfig {
         num_buckets_log2: 12,
         heavy_hitter_threshold: 4_096,
-        num_threads: 4,
     };
 
     let ws = two_stage_radix_bin(&keys, cfg);
