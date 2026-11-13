@@ -11,6 +11,7 @@
 
 use std::fmt::Write as _;
 
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -401,7 +402,9 @@ fn loo_statistics(
 ) -> Vec<Vec<RawOutriderCall>> {
     let gram = sample_gram(expressed, n);
     let q = choose_latent_q(n, latent_q);
+    // Held-out samples are independent: parallel over samples, output in sample order.
     let per: Vec<Vec<LooStat>> = (0..n)
+        .into_par_iter()
         .map(|s| {
             let keep: Vec<usize> = (0..n).filter(|&k| k != s).collect();
             loo_sample(expressed, &gram, s, &keep, q)
