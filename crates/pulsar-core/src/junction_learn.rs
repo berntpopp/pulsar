@@ -43,7 +43,13 @@ pub(crate) fn sites_in<'a>(
 }
 
 /// Charge a rescue hit on a learned junction its gap penalty; non-canonical ones need an exact overhang.
-pub(crate) fn learned_cost(mut hit: OverhangHit, learned: bool) -> Option<OverhangHit> {
+/// An exact overhang shorter than `min_a` (already vetted by [`short_overhang_ok`]) pays one less, so
+/// it beats the 1-point soft clip it replaces (STAR instead adds a bonus for inserted junctions).
+pub(crate) fn learned_cost(
+    mut hit: OverhangHit,
+    learned: bool,
+    min_a: usize,
+) -> Option<OverhangHit> {
     if !learned {
         return Some(hit);
     }
@@ -51,8 +57,30 @@ pub(crate) fn learned_cost(mut hit: OverhangHit, learned: bool) -> Option<Overha
     if nc && hit.edits > 0 {
         return None;
     }
-    hit.penalty = LEARNED_PENALTY[usize::from(nc)];
+    let short = hit.r_outer.abs_diff(hit.r_inner) < min_a;
+    hit.penalty = LEARNED_PENALTY[usize::from(nc)] - u8::from(short);
     Some(hit)
+}
+
+/// Shortest overhang a known (annotated or learned) junction accepts; below the de novo/anchor
+/// floor (`min_splice_anchor`, 5) only under [`short_overhang_ok`] (STAR's `alignSJDBoverhangMin` idea).
+pub const MIN_KNOWN_OVERHANG: usize = 3;
+
+/// A known-site overhang shorter than `min_a` must reach the read end exactly, and the unspliced
+/// continuation must mismatch it, so a read ending in the intron with a chance 3-4 bp exon match
+/// (1 in 64-256) is not split. One mismatch suffices: an exon ending `AG` before an intron ending
+/// `AG` (the splice consensus) already matches 2 of 4 bases (H7b `CASE_03:R8003915`).
+pub(crate) fn short_overhang_ok(
+    hit: &OverhangHit,
+    read_end: usize,
+    unspliced_mismatches: usize,
+    min_a: usize,
+) -> bool {
+    hit.r_outer.abs_diff(hit.r_inner) >= min_a
+        || (hit.edits == 0
+            && hit.chain.is_none()
+            && hit.r_outer == read_end
+            && unspliced_mismatches >= 1)
 }
 
 type JuncKey = (u8, u32, u32, SpliceStrand);
@@ -244,13 +272,26 @@ mod tests {
             penalty: 0,
         };
         let nc = SpliceStrand::NonCanonical;
-        assert_eq!(learned_cost(hit(nc, 1), false).map(|h| h.penalty), Some(0));
-        assert!(learned_cost(hit(nc, 1), true).is_none());
         assert_eq!(
-            learned_cost(hit(nc, 0), true).map(|h| h.penalty),
+            learned_cost(hit(nc, 1), false, 5).map(|h| h.penalty),
+            Some(0)
+        );
+        assert!(learned_cost(hit(nc, 1), true, 5).is_none());
+        assert_eq!(
+            learned_cost(hit(nc, 0), true, 5).map(|h| h.penalty),
             Some(LEARNED_PENALTY[1])
         );
-        let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true);
+        let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true, 5);
         assert_eq!(fwd.map(|h| h.penalty), Some(LEARNED_PENALTY[0]));
+        let short = OverhangHit {
+            r_outer: 4,
+            ..hit(SpliceStrand::Forward, 0)
+        };
+        let short = learned_cost(short, true, 5).map(|h| h.penalty);
+        assert_eq!(
+            short,
+            Some(LEARNED_PENALTY[0] - 1),
+            "a short exact overhang beats a clip"
+        );
     }
 }

@@ -7,7 +7,7 @@ use crate::aligner_extend::extend_clipped_ends;
 use crate::aligner_site_pair::{try_paired_left_overhang, try_paired_right_overhang};
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
-use crate::junction_learn::{learned_cost, sites_in};
+use crate::junction_learn::{MIN_KNOWN_OVERHANG, learned_cost, short_overhang_ok, sites_in};
 use crate::realign::RealignTier;
 use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
@@ -211,7 +211,7 @@ pub(crate) fn rescue_right_overhang(
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_min = i64::try_from(core_l + min_a).unwrap_or(0);
-    let b_max = i64::try_from(m.saturating_sub(min_a)).unwrap_or(0);
+    let b_max = i64::try_from(m.saturating_sub(MIN_KNOWN_OVERHANG)).unwrap_or(0);
 
     let mut best: Option<(i32, OverhangHit)> = None;
     let (lo, hi) = (g_r.saturating_sub(12), g_r.saturating_add(4));
@@ -223,8 +223,9 @@ pub(crate) fn rescue_right_overhang(
             continue;
         }
         if let Ok(b) = usize::try_from(b_i)
-            && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), min_a, true)
-            && let Some(hit) = learned_cost(hit, learned)
+            && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), (m - b).min(min_a), true)
+            && short_overhang_ok(&hit, m, count_range_ones(&ctx.err_words, b, m), min_a)
+            && let Some(hit) = learned_cost(hit, learned, min_a)
         {
             let qual = overhang_qual(hit.r_outer - b, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
@@ -406,7 +407,7 @@ pub(crate) fn rescue_left_overhang(
     let g_l = (ctx.diag + i64::try_from(core_l).ok()?).max(0);
     let g_l_u32 = u32::try_from(g_l).unwrap_or(u32::MAX);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_min = i64::try_from(min_a).unwrap_or(5);
+    let b_min = i64::try_from(MIN_KNOWN_OVERHANG).unwrap_or(3);
     let b_max = i64::try_from(core_r.saturating_sub(min_a)).unwrap_or(0);
 
     let mut best: Option<(i32, OverhangHit)> = None;
@@ -418,8 +419,9 @@ pub(crate) fn rescue_left_overhang(
             continue;
         }
         if let Ok(b) = usize::try_from(b_i)
-            && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), min_a, true)
-            && let Some(hit) = learned_cost(hit, learned)
+            && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), b.min(min_a), true)
+            && short_overhang_ok(&hit, 0, count_range_ones(&ctx.err_words, 0, b), min_a)
+            && let Some(hit) = learned_cost(hit, learned, min_a)
         {
             let qual = overhang_qual(b - hit.r_outer, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
