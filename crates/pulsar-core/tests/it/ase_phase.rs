@@ -1,6 +1,7 @@
 //! Gene ASE from a `--vcf` run must not orient unphased (`0/1`) het SNPs as if their ALT were on H1.
 //! H11/focused NCBP2 (NMD on H2, truth H1 share 0.63 at phased sites): one unphased site added with
 //! the wrong orientation pulled PULSAR's gene count to 62/57 (0.52) and the `PTC_NMD` call was lost.
+//! The same holds for two phased sites in different VCF phase sets (`FORMAT/PS`).
 
 use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
@@ -49,12 +50,12 @@ fn h1_fragments(refs: &[u8], n: usize) -> Vec<(PackedRead2Bit, PackedRead2Bit)> 
     out
 }
 
-#[test]
-fn unphased_het_does_not_cancel_phased_gene_ase() {
+/// Gene ASE of the two-site gene, after `mark` sets the site phasing on the built index.
+fn gene_ase(mark: impl FnOnce(&mut VariantSplicedIndex)) -> (u32, u32, f64) {
     let s = reference();
     let snps = [PHASED, UNPHASED].map(|p| IndexSnp {
         chrom_id: 0,
-        pos_0b: u32::try_from(p).unwrap(),
+        pos_0b: u32::try_from(p).unwrap_or(0),
         alt_base: other(s[p]), // upper case: what the VCF loader stores for `1|0` and for `0/1`
     });
     let tx = IndexTranscript {
@@ -67,7 +68,7 @@ fn unphased_het_does_not_cancel_phased_gene_ase() {
         seq: s.clone(),
     };
     let mut index = VariantSplicedIndex::build(&[ctg], &snps, &[tx]);
-    index.chroms[0].unphased_het_snps = vec![u32::try_from(UNPHASED).unwrap()];
+    mark(&mut index);
     let summary = align_paired_batch(&index, &h1_fragments(&s, 20), &AlignConfig::default());
     let gidx = GeneQuantIndex::build(
         1,
@@ -81,10 +82,29 @@ fn unphased_het_does_not_cancel_phased_gene_ase() {
         }],
     );
     let g = &gidx.quantify_batch(&summary)[0];
-    let (h1, h2) = (g.h1_alt_count, g.h2_ref_count);
+    (g.h1_alt_count, g.h2_ref_count, g.ase_p_value)
+}
+
+#[test]
+fn unphased_het_does_not_cancel_phased_gene_ase() {
+    let unphased = u32::try_from(UNPHASED).unwrap();
+    let (h1, h2, p) = gene_ase(|idx| idx.chroms[0].unphased_het_snps = vec![unphased]);
     assert!(
         h1 + h2 >= 15 && h1.min(h2) == 0,
         "every fragment is H1: got {h1}/{h2}"
     );
-    assert!(g.ase_p_value < 1e-3, "p {}", g.ase_p_value);
+    assert!(p < 1e-3, "p {p}");
+}
+
+/// Both sites `1|0`, but in phase sets whose H1 labels disagree: true H1 carries ALT in set 100 and
+/// REF in set 200. Pooled as one block (or via fragment tags) the gene looks balanced.
+#[test]
+fn phase_sets_with_disagreeing_orientation_are_not_pooled() {
+    let ps = [(PHASED, 100), (UNPHASED, 200)].map(|(p, s)| (u32::try_from(p).unwrap(), s));
+    let (h1, h2, p) = gene_ase(|idx| idx.chroms[0].het_phase_sets = ps.to_vec());
+    assert!(
+        h1 + h2 >= 15 && h1.min(h2) == 0,
+        "one phase set, one haplotype: got {h1}/{h2}"
+    );
+    assert!(p < 1e-3, "p {p}");
 }

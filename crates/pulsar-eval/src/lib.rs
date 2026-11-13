@@ -37,7 +37,7 @@ mod smoke_realign_splice;
 pub mod truth_eval;
 pub mod vcf_snps;
 
-use crate::vcf_snps::{load_snps, set_unphased_hets};
+use crate::vcf_snps::{load_snps, set_het_phasing};
 
 /// Loaded reference annotations and [`VariantSplicedIndex`] ready for alignment.
 #[derive(Debug)]
@@ -106,13 +106,13 @@ pub fn load_or_build_spliced_index_with_mode(
     } else {
         gtf.map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?
     };
-    let (snps, unphased) = vcf.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
+    let (snps, phasing) = vcf.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
     let t0 = Instant::now();
     let mut index = match pidx_path {
         Some(pidx) => load_index_from_pidx(pidx, contigs, &snps, &txs)?,
         None => VariantSplicedIndex::try_build_owned_with_mode(contigs, &snps, &txs, low_mem)?,
     };
-    set_unphased_hets(&mut index, unphased);
+    set_het_phasing(&mut index, phasing);
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(LoadedSplicedIndex {
         index,

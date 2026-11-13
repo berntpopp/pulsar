@@ -29,7 +29,7 @@ use crate::truth_eval::{
     JunctionSetComparison, LocusAgreementMetrics, compute_junction_set_comparison,
     compute_locus_agreement,
 };
-pub use crate::vcf_snps::{load_snps, set_unphased_hets};
+pub use crate::vcf_snps::{load_snps, set_het_phasing};
 
 /// Error during `H5` real data evaluation.
 #[derive(Debug, thiserror::Error)]
@@ -319,11 +319,11 @@ fn load_annotated_index(
 ) -> Result<(VariantSplicedIndex, usize, usize, f64), EvalError> {
     let map = build_chrom_lookup(contigs);
     let (txs, _) = load_transcripts(gtf_p, &map)?;
-    let (snps, unphased) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
+    let (snps, phasing) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
     let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
     let t0 = Instant::now();
     let mut index = VariantSplicedIndex::try_build(contigs, &snps, &txs)?;
-    set_unphased_hets(&mut index, unphased);
+    set_het_phasing(&mut index, phasing);
     Ok((index, tx_cnt, snp_cnt, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
