@@ -89,11 +89,18 @@ fn small_alt_site_shift_is_a_novel_junction_not_an_indel() {
 
 #[test]
 fn far_annotated_site_pair_rescues_short_overhang_skip() {
-    let s = reference();
-    let idx = index(&s);
+    let plain = reference();
+    // Microhomology (H11 ST7 83M|17M -> 87M6I7M): exon C starts like intron A (`GTAA`) and exon A
+    // ends like intron C (`TTAG`), so each exon core extends 4 bp past its annotated site.
+    let mut micro = plain.clone();
+    micro[EXON_C.0 as usize..EXON_C.0 as usize + 4].copy_from_slice(b"GTAA");
+    micro[EXON_A.1 as usize - 4..EXON_A.1 as usize].copy_from_slice(b"TTAG");
     let skip = (EXON_A.1, EXON_C.0); // 62.6 kb: beyond the 16 kb de novo scan
-    for left in [14usize, 17, 20, 80, 83, 86] {
-        let got = summary(&align_split(&idx, &s, skip, left).unwrap());
-        assert_eq!(got, (vec![skip], 0, (0, 100)), "skip left={left}");
+    for (name, s) in [("plain", plain), ("microhomology", micro)] {
+        let idx = index(&s);
+        for left in [14usize, 17, 20, 80, 83, 86] {
+            let got = summary(&align_split(&idx, &s, skip, left).unwrap());
+            assert_eq!(got, (vec![skip], 0, (0, 100)), "{name} skip left={left}");
+        }
     }
 }
