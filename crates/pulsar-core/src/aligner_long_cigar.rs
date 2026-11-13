@@ -454,7 +454,7 @@ fn free_end_extension_len(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, 
     (best.1, best.2)
 }
 
-pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
+fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
     let (rows, cols) = (qm.len(), tm.len());
     if rows == 0 || cols == 0 {
         *dp_score -= 4 + 2 * i32::try_from(rows + cols).unwrap_or(0);
