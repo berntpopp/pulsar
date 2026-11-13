@@ -149,7 +149,7 @@ pub fn read_cram_fragments(
 
 fn write_deflate_stream(wtr: &mut impl Write, raw: &[u8]) -> io::Result<()> {
     let cap = (raw.len() >> 2) + 32;
-    let mut enc = DeflateEncoder::new(Vec::with_capacity(cap), Compression::best());
+    let mut enc = DeflateEncoder::new(Vec::with_capacity(cap), Compression::default());
     enc.write_all(raw)?;
     let z = enc.finish()?;
     wtr.write_all(&u32::try_from(z.len()).unwrap_or(u32::MAX).to_le_bytes())?;
