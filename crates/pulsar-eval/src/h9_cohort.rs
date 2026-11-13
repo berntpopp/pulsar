@@ -485,7 +485,11 @@ fn align_sgnex_batch(
                 mapped_reads: sum.mapped_fragments,
                 spliced_reads: sum.spliced_fragments,
                 germline_het_snps: ph.germline_het_count,
-                phased_indels: ph.indels.len(),
+                phased_indels: ph
+                    .indels
+                    .iter()
+                    .filter(|d| d.delta_len != 0 && d.phase_set_1b.is_some())
+                    .count(),
                 rna_edit_atoi: ph.rna_edit_atoi_count,
                 phase_sets: ph.phase_sets.len(),
                 phased_reads: ph.phased_reads,
