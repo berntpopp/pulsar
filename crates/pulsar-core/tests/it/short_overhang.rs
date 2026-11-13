@@ -16,13 +16,13 @@ const PE: (u32, u32) = (5_000, 5_085); // unannotated pseudoexon; A -> PE and PE
 
 /// Random reference: exon `CCCC|<intron5>..TTAG|TGCA` pseudoexon `ACTC|GTAA..TTAG|CCCC` exon
 /// (pseudoexon edges differ from exon C's, so a short overhang has one exon to match).
-fn reference(intron5: &[u8; 4]) -> Vec<u8> {
+fn reference(intron5: [u8; 4]) -> Vec<u8> {
     let mut rng = ChaCha8Rng::seed_from_u64(0x0BE3_4A26);
     let mut s: Vec<u8> = (0..12_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
-    for (d, a, i5) in [(EXON_A.1, PE.0, intron5), (PE.1, EXON_C.0, b"GTAA")] {
+    for (d, a, i5) in [(EXON_A.1, PE.0, intron5), (PE.1, EXON_C.0, *b"GTAA")] {
         let (d, a) = (d as usize, a as usize);
         s[d - 4..d].copy_from_slice(b"CCCC");
-        s[d..d + 4].copy_from_slice(i5);
+        s[d..d + 4].copy_from_slice(&i5);
         s[a - 4..a].copy_from_slice(b"TTAG");
         s[a..a + 4].copy_from_slice(b"CCCC");
     }
@@ -66,7 +66,7 @@ fn align(idx: &VariantSplicedIndex, s: &[u8], (d, a): (u32, u32), left: usize) -
 
 #[test]
 fn three_and_four_bp_overhangs_use_a_learned_junction() {
-    let s = reference(b"GTAA");
+    let s = reference(*b"GTAA");
     let idx = index(&s);
     // right overhang into the pseudoexon, left overhang from it
     for (j, lefts) in [((EXON_A.1, PE.0), [147, 146]), ((PE.1, EXON_C.0), [3, 4])] {
@@ -85,7 +85,7 @@ fn three_and_four_bp_overhangs_use_a_learned_junction() {
 #[test]
 fn an_intronic_tail_matching_the_pseudoexon_by_chance_stays_unspliced() {
     // The intron after exon A starts `TGCA`, like the pseudoexon: a 3-bp tail matches both.
-    let s = reference(b"TGCA");
+    let s = reference(*b"TGCA");
     let idx = index(&s);
     let got = align(&idx, &s, (EXON_A.1, PE.0), 147);
     assert!(
