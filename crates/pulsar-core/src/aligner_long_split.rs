@@ -25,9 +25,10 @@ const SPLIT_FLANK: u32 = 32;
 const ANNOT_SITE_BONUS: i32 = 8;
 /// Penalty for a minor canonical motif (`GC-AG`, `AT-AC`).
 const MINOR_MOTIF_PENALTY: i32 = 4;
-/// Penalty for a non-canonical motif without annotation: costlier than a 2-bp indel, cheaper than
-/// the deletions needed to force a canonical motif 5 bp away.
-const NONCANON_PENALTY: i32 = 16;
+/// Penalty for a non-canonical motif without annotation, equal to a 3-bp gap: a reference
+/// non-canonical junction (e.g. variant-created) wins only when every canonical alternative needs a
+/// >= 4-bp indel or two more mismatches next to the splice site.
+const NONCANON_PENALTY: i32 = 10;
 const MIN_INTRON_BP: u32 = 50;
 /// Read bases between two chained anchors across an intron that trigger a search for an exon.
 const GAP_EXON_MIN_READ: u32 = 24;
