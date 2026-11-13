@@ -14,7 +14,7 @@ use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments;
-use pulsar_core::splice_refine::refine_long_cohort_splicing;
+use pulsar_core::splice_refine::refine_long_alignments;
 use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
@@ -612,7 +612,8 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         .par_iter()
         .map(|&s| align_long_read(&loaded.index, s, &eff_cfg.align))
         .collect();
-    let _ = refine_long_cohort_splicing(&loaded.index, &seqs, &mut alns, &eff_cfg.align);
+    // Fusion/circRNA calls are not emitted by `align --long`, so skip that read-only re-alignment (#338).
+    let _ = refine_long_alignments(&loaded.index, &seqs, &mut alns);
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
         let pcfg = eff_cfg.phasing.to_phasing_config();
         let ph_rep = phase_long_alignments(&loaded.index, &seqs, &mut alns, &pcfg);
