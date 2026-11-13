@@ -357,6 +357,25 @@ pub(crate) fn validate_rg_line(rg: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// SHA-256 `inputs` (reusing sidecar digests) and `outputs` concurrently; each file is one serial stream.
+fn digest_inputs_and_outputs(in_paths: &[&Path], out_paths: &[&Path]) -> (Vec<Value>, Vec<Value>) {
+    let cache = load_prov_digest_cache(in_paths);
+    pulsar_core::index::rayon::join(
+        || {
+            in_paths
+                .par_iter()
+                .filter_map(|p| digest_file(p, &cache))
+                .collect()
+        },
+        || {
+            out_paths
+                .par_iter()
+                .filter_map(|p| digest_file(p, &[]))
+                .collect()
+        },
+    )
+}
+
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs` (`#271`).
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
@@ -388,15 +407,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         }
     }
     let t_dig = Instant::now();
-    let cache = load_prov_digest_cache(&in_paths);
-    let inputs: Vec<Value> = in_paths
-        .par_iter()
-        .filter_map(|p| digest_file(p, &cache))
-        .collect();
-    let outputs: Vec<Value> = out_paths
-        .par_iter()
-        .filter_map(|p| digest_file(p, &[]))
-        .collect();
+    let (inputs, outputs) = digest_inputs_and_outputs(&in_paths, &out_paths);
     let digest_s = t_dig.elapsed().as_secs_f64();
     let ended_unix_s = current_unix_secs().max(started_unix_s);
     let args: Vec<String> = std::env::args().collect();
