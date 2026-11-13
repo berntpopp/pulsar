@@ -64,6 +64,11 @@ fn true_str_unit_deletion_is_still_called() {
     let called = call(&ref_seq, &het(&ref_seq, &read));
     assert_eq!(called.len(), 1, "{called:?}");
     assert_eq!(called[0].delta_len, -2);
+    let two_alt = [&read, &read, &ref_seq, &ref_seq, &ref_seq].map(Clone::clone);
+    assert!(
+        call(&ref_seq, &two_alt).is_empty(),
+        "ALT = 2 indels are not called (#331)"
+    );
 }
 
 /// Reads that overlap the site but never pass the exact 9-mer anchor walk (here: unanchorable
