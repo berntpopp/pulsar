@@ -68,6 +68,7 @@ pub(crate) struct AlignOpts {
     pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
     pub(crate) singles: Vec<PathBuf>,
     pub(crate) long_fqs: Vec<PathBuf>,
+    pub(crate) two_pass: bool,
     pub(crate) out_alignment: Option<PathBuf>,
     pub(crate) out_sam: Option<PathBuf>,
     pub(crate) out_bam: Option<PathBuf>,
@@ -339,6 +340,9 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
     if !opts.long_fqs.is_empty() && opts.out_phased_vcf.is_none() {
         opts.out_phased_vcf = opts.out_vcf.take();
     }
+    if opts.two_pass && !has_sr_reads {
+        return Err("--two-pass applies to short reads (--pair/--single) only".to_owned());
+    }
     if has_sr_reads && (opts.out_phased_vcf.is_some() || opts.out_asj.is_some()) {
         return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
     }
@@ -443,6 +447,7 @@ fn apply_one_align_flag(
         "--out-asj" => opts.out_asj = Some(PathBuf::from(next_val(args, i, &flag)?)),
         "--primary-only" => opts.primary_only = true,
         "--low-mem" => opts.low_mem = true,
+        "--two-pass" => opts.two_pass = true,
         other => return Err(format!("unknown align argument '{other}'")),
     }
     Ok(())
@@ -565,6 +570,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         out_qc: opts.out_qc.clone(),
         out_vcf: opts.out_vcf.clone(),
         save_index: None,
+        two_pass: opts.two_pass,
     };
     let (_, mut records) = run_custom_genome_benchmark(&spec)?;
     if let Some(fr_p) = &opts.out_fraser
