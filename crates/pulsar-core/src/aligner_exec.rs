@@ -19,6 +19,7 @@ use crate::aligner_verify::{
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::junction_learn::supports_junction;
 use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::quant_vcf_ase::record_vcf_snp_obs;
@@ -417,11 +418,11 @@ fn record_fragment_into_shard(
         for &sp in mate.spans_slice() {
             (spans[s_cnt], s_cnt) = (sp, s_cnt + 1);
         }
-        let unique = mate.nh <= 1;
-        for &jn in mate.junctions_slice() {
-            if !unique && jn.strand == SpliceStrand::NonCanonical {
-                continue; // multi-mapped reads never support a novel non-canonical junction
-            }
+        for &jn in mate
+            .junctions_slice()
+            .iter()
+            .filter(|j| supports_junction(&index.chroms, mate, j))
+        {
             (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
         }
         alt_hits += u16::from(mate.alt_matches & 0x7F);
