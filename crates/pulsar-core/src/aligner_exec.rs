@@ -8,7 +8,7 @@ use crate::aligner::{
     VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
 };
 use crate::aligner_denovo::{
-    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
+    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
 };
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_site_pair::price_shift;
@@ -333,7 +333,7 @@ fn align_fragment_pair(
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
     if r2.len == 0 {
-        tag_ref_h2(index, r1, &mut m1);
+        tag_mate_haplotype(index, r1, &mut m1);
         return (m1, None);
     }
     let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
@@ -353,8 +353,8 @@ fn align_fragment_pair(
         }
         _ => {}
     }
-    tag_ref_h2(index, r1, &mut m1);
-    tag_ref_h2(index, r2, &mut m2);
+    tag_mate_haplotype(index, r1, &mut m1);
+    tag_mate_haplotype(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {

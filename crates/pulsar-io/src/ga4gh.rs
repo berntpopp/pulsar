@@ -574,10 +574,8 @@ fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
         }
     }
-    if (m.alt_matches & 0x7F) > 0 {
-        out.push_str("\tHP:i:1");
-    } else if m.alt_matches == 0x80 {
-        out.push_str("\tHP:i:2");
+    if m.hp != 0 {
+        let _ = write!(out, "\tHP:i:{}\tPS:i:{}", m.hp, m.ps);
     }
     if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
         let _ = write!(out, "\tRG:Z:{id}");

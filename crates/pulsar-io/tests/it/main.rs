@@ -97,6 +97,8 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
         edit_distance: 1,
         core_edits: 0,
         alt_matches: 1,
+        hp: 1,
+        ps: 7,
         soft_clipped: 0,
         r_start: 0,
         r_end: 40,
@@ -111,15 +113,15 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let mut spans2 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans2[0] = AlignedSpan::new(340, 376, 36);
     let m2 = MateAlignment {
-        chrom_id: 0,
         is_rc: true,
         nh: 2,
         edit_distance: 2,
         core_edits: 2,
         alt_matches: 0,
+        hp: 0,
+        ps: 0,
         soft_clipped: 2,
         r_start: 2,
-        r_end: 40,
         indel_r_pos: 18,
         indel_delta: 2,
         tier: RealignTier::Tier1AMicroWfa,
@@ -127,16 +129,17 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
         spans: spans2,
         junc_cnt: 0,
         junctions: [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS],
+        ..m1
     };
     let mut spans3 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans3[0] = AlignedSpan::new(500, 543, 40);
     let m3 = MateAlignment {
-        alt_matches: 0x80,
+        hp: 2,
+        ps: 7,
         indel_r_pos: 20,
         indel_delta: 3,
         is_rc: false,
         r_start: 0,
-        r_end: 40,
         soft_clipped: 0,
         spans: spans3,
         ..m2

@@ -60,6 +60,8 @@ cargo run --release -p pulsar-cli -- align \
   -o /tmp/rnavar.sam
 ```
 
+Short-read SAM/BAM records carry `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced) and, with `--vcf`, `HP:i`/`PS:i` in the WhatsHap/IGV/DeepVariant sense: `HP:i:1`/`2` is the haplotype whose phased het alleles the mate carries, `PS:i` its VCF phase set (`FORMAT/PS`; `1` when the VCF has none). No `HP` is written when the mate covers no informative phased het, carries alleles of both haplotypes, or spans two phase sets; unphased (`0/1`) hets never set `HP`. PULSAR's own `--out-cram` stores `HP` but not `PS`.
+
 ---
 
 ## 4. Benchmark Status & Resolved Audit Contradictions (`#6`–`#12`)
