@@ -21,7 +21,10 @@ use crate::splicing::SpliceStrand;
 pub(crate) type Intron = (u32, u32, SpliceStrand);
 
 /// Read / genome flank (bp) beyond the two cluster ends included in the re-alignment window.
-const SPLIT_FLANK: u32 = 32;
+pub(crate) const SPLIT_FLANK: u32 = 32;
+/// Flank of the indel-free mismatch check: the cluster ends are exact anchors, so a few bases
+/// suffice and a short neighbouring exon does not pollute the count.
+const CLEAN_FLANK: u32 = 8;
 /// Score bonus per annotated splice site (match = +2, so one site is worth four matched bases).
 const ANNOT_SITE_BONUS: i32 = 8;
 /// Penalty for a minor canonical motif (`GC-AG`, `AT-AC`).
@@ -38,15 +41,84 @@ const GAP_EXON_DIAG_TOL: i64 = 16;
 /// Recovered-exon anchors closer than this to a flanking cluster's diagonal are exon continuation.
 const FLANK_DIAG_TOL: i64 = 30;
 
-/// Intron between `left` and `right`: the annotated / known-site candidate `known` when no other
-/// split can out-score it, else the best re-aligned of `known`, the de novo split and the banded
-/// splice-aware split.
-pub(crate) fn pick_intron(
+/// Intron for the read between two clusters: the annotated intron (or known donor / acceptor
+/// pair) whose length fits the read gap is only a candidate for [`pick_intron`].
+pub(crate) fn snap_or_refine_single_intron(
     chr: &IndexedChrom,
     seq: &[u8],
     left: (u32, u32),
     right: (u32, u32),
+    precise: bool,
+) -> (u32, u32, SpliceStrand) {
+    let (r1, g1) = left;
+    let (r2, g2) = right;
+    let (dr_gap, lo_d) = (r2.saturating_sub(r1), g1.saturating_sub(24));
+    let (hi_d, tol) = (g1 + dr_gap + 40, i64::from(18 + (dr_gap >> 2)));
+    let idx = chr.annotated_donors.partition_point(|&(d, _, _)| d < lo_d);
+
+    let mut best_gtf: Option<(i64, u32, u32, SpliceStrand)> = None;
+    for &(d, a, st) in &chr.annotated_donors[idx..] {
+        if d > hi_d {
+            break;
+        }
+        if a < d + MIN_INTRON_BP || a > g2 + 32 || g2 + dr_gap + 40 < a {
+            continue;
+        }
+        let exp_dr = (i64::from(d) - i64::from(g1)) + (i64::from(g2) - i64::from(a));
+        let err = (exp_dr - i64::from(dr_gap)).abs();
+        if err <= tol && best_gtf.is_none_or(|b| err < b.0) {
+            best_gtf = Some((err, d, a, st));
+        }
+    }
+    let known = best_gtf
+        .map(|(_, d, a, st)| (d, a, st))
+        .or_else(|| try_pair_known_splice_sites(chr, left, right));
+    pick_intron(chr, seq, (left, right), known, precise)
+}
+
+fn try_pair_known_splice_sites(
+    chr: &IndexedChrom,
+    (r1, g1): (u32, u32),
+    (r2, g2): (u32, u32),
+) -> Option<(u32, u32, SpliceStrand)> {
+    let dr_gap = r2.saturating_sub(r1);
+    let d_idx = chr
+        .annotated_donors
+        .partition_point(|&(d, _, _)| d < g1.saturating_sub(16));
+    let a_idx = chr
+        .annotated_acceptors
+        .partition_point(|&(a, _, _)| a < g2.saturating_sub(dr_gap + 16));
+    let tol = i64::from(12 + (dr_gap >> 3));
+    let mut best: Option<(i64, u32, u32, SpliceStrand)> = None;
+
+    for &(d, _, st_d) in chr.annotated_donors[d_idx..]
+        .iter()
+        .take_while(|&&(d, _, _)| d <= g1 + dr_gap + 16)
+    {
+        for &(a, _, st_a) in chr.annotated_acceptors[a_idx..]
+            .iter()
+            .take_while(|&&(a, _, _)| a <= g2 + 16)
+        {
+            if a >= d + MIN_INTRON_BP && (st_d == st_a || st_d == SpliceStrand::Unknown) {
+                let exp_dr = (i64::from(d) - i64::from(g1)) + (i64::from(g2) - i64::from(a));
+                let err = (exp_dr - i64::from(dr_gap)).abs();
+                if err <= tol && best.is_none_or(|b| err < b.0) {
+                    best = Some((err, d, a, st_d));
+                }
+            }
+        }
+    }
+    best.map(|(_, d, a, st)| (d, a, st))
+}
+
+/// Intron between `left` and `right`: the annotated / known-site candidate `known` when no other
+/// split can out-score it, else the better re-aligned of `known` and the banded splice-aware split.
+pub(crate) fn pick_intron(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    (left, right): ((u32, u32), (u32, u32)),
     known: Option<Intron>,
+    precise: bool,
 ) -> Intron {
     // Both sites of `known` are annotated (+16); a rival shares at most one (+8) and gains <= 6 per
     // mismatch it removes, so an indel-free `known` with <= 1 mismatch is already optimal.
@@ -55,11 +127,22 @@ pub(crate) fn pick_intron(
     {
         return k;
     }
-    let denovo = refine_denovo_intron_split(chr, seq, left, right);
-    if known.is_some_and(|k| (k.0, k.1) == (denovo.0, denovo.1)) {
-        return denovo;
+    // The banded splice-aware split covers every split near both cluster diagonals. The motif-scan
+    // de novo split (any read offset between the clusters) is consulted only when the banded split
+    // is non-canonical or the window leaves the chromosome.
+    // Candidate loci are only ranked (by chain score): the cheap split suffices until one wins.
+    let dp = precise
+        .then(|| splice_split_dp(chr, seq, left, right))
+        .flatten();
+    let Some(dp) = dp else {
+        return known.unwrap_or_else(|| refine_denovo_intron_split(chr, seq, left, right));
+    };
+    let denovo =
+        (junction_prior(chr, dp) < 0).then(|| refine_denovo_intron_split(chr, seq, left, right));
+    if known.is_none_or(|k| (k.0, k.1) == (dp.0, dp.1)) && denovo.is_none() {
+        return dp;
     }
-    let cands = [known, Some(denovo), splice_split_dp(chr, seq, left, right)];
+    let cands = [known, Some(dp), denovo];
     choose_intron(
         chr,
         seq,
@@ -67,19 +150,19 @@ pub(crate) fn pick_intron(
         right,
         &cands.into_iter().flatten().collect::<Vec<_>>(),
     )
-    .unwrap_or(known.unwrap_or(denovo))
+    .unwrap_or(dp)
 }
 
 /// Read-window mismatches of intron `(d, a)` placed without an indel on the two cluster diagonals;
 /// `None` if `(d, a)` implies an indel or leaves the window.
-fn ungapped_mismatches(
+pub(crate) fn ungapped_mismatches(
     chr: &IndexedChrom,
     seq: &[u8],
     left: (u32, u32),
     right: (u32, u32),
     (donor, acceptor, _): Intron,
 ) -> Option<u32> {
-    let (q0, q1, _, _) = split_window(chr, seq, left, right)?;
+    let (q0, q1, _, _) = split_window(chr, seq, left, right, CLEAN_FLANK)?;
     let (dl, dr) = (diag(left), diag(right));
     let split = usize::try_from(i64::from(donor) - dl).ok()?;
     if i64::from(acceptor) - dr != i64::from(donor) - dl || !(q0..=q1).contains(&split) {
@@ -120,7 +203,7 @@ fn choose_intron(
     if uniq.len() <= 1 {
         return uniq.first().copied();
     }
-    let win = split_window(chr, seq, left, right)?;
+    let win = split_window(chr, seq, left, right, SPLIT_FLANK)?;
     let mut best: Option<(i32, Intron)> = None;
     for &c in &uniq {
         if let Some(s) = window_score(chr, seq, win, c).map(|s| s + junction_prior(chr, c))
@@ -158,10 +241,11 @@ pub(crate) fn split_window(
     seq: &[u8],
     (r1, g1): (u32, u32),
     (r2, g2): (u32, u32),
+    flank: u32,
 ) -> Option<(usize, usize, usize, usize)> {
-    let q0 = r1.min(r2).saturating_sub(SPLIT_FLANK);
+    let q0 = r1.min(r2).saturating_sub(flank);
     let t0 = g1.checked_sub(r1 - q0)?;
-    let q1 = (r1.max(r2) + SPLIT_FLANK).min(u32::try_from(seq.len()).ok()?);
+    let q1 = (r1.max(r2) + flank).min(u32::try_from(seq.len()).ok()?);
     let t1 = g2.checked_add(q1.checked_sub(r2)?)?;
     (t1 as usize <= chr.ref_seq.len() && q0 < q1).then_some((
         q0 as usize,
@@ -333,7 +417,7 @@ mod tests {
     }
 
     fn introns(chr: &IndexedChrom, read: &[u8], blocks: &[(u32, u32, u32)]) -> Vec<(u32, u32)> {
-        chain_locus_anchors(chr, read, &anchors(blocks), &AlignConfig::default())
+        chain_locus_anchors(chr, read, &anchors(blocks), &AlignConfig::default(), true)
             .map(|(_, j, _, _)| j.iter().map(|j| (j.donor_pos, j.acceptor_pos)).collect())
             .unwrap_or_default()
     }

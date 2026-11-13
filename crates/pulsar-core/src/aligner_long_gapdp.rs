@@ -15,11 +15,14 @@ use crate::aligner::IndexedChrom;
 use crate::aligner_long_cand::local_window_runs;
 use crate::aligner_long_chain::LongAnchor;
 use crate::aligner_long_split::{
-    Intron, diag, gap_exon_anchors, junction_prior, pick_intron, split_window, window_score,
+    Intron, SPLIT_FLANK, diag, gap_exon_anchors, junction_prior, pick_intron, split_window,
+    ungapped_mismatches, window_score,
 };
 use crate::splice_motif::canonical_motif_score;
 
 const NEG: i32 = -(1 << 29);
+/// Read flank of the splice search beyond the cluster ends (exact anchors).
+const DP_FLANK: u32 = 6;
 const MIN_INTRON_BP: usize = 50;
 /// Per-site score of an annotated donor or acceptor (the `ANNOT_SITE_BONUS` of the pair prior).
 const SITE_ANNOTATED: i32 = 8;
@@ -28,7 +31,8 @@ const SITE_MINOR: i32 = 2;
 const SITE_NONCANON: i32 = 5;
 /// Read bases in a gap below which no middle exon is searched.
 const PE_MIN_READ: u32 = 20;
-/// Single-intron alignment score below a perfect one (match = 2/base) that triggers the search.
+/// Minimal single-intron alignment score deficit vs a perfect one (match = 2/base) that triggers
+/// the search; it scales to 1.5 per window base for long windows.
 const PE_TRIGGER_DEFICIT: i32 = 24;
 /// Shortest middle exon accepted.
 const PE_MIN_LEN: u32 = 10;
@@ -101,29 +105,39 @@ fn row_maxima(
 ) -> Vec<[(i32, usize); 2]> {
     let mut out = vec![[(NEG, 0usize); 2]; query.len() + 1];
     gotoh_rows(query, target, band, |row, lo, scores| {
-        for (k, &h) in scores.iter().enumerate() {
-            for (s, cell) in out[row].iter_mut().enumerate() {
-                let v = h + site.get(lo + k).map_or(NEG, |x| x[s]);
-                if v > cell.0 {
-                    *cell = (v, lo + k);
-                }
+        let Some(sites) = site.get(lo..lo + scores.len()) else {
+            return;
+        };
+        let (mut b0, mut b1) = ((NEG, 0usize), (NEG, 0usize));
+        for (k, (&h, st)) in scores.iter().zip(sites).enumerate() {
+            if h + st[0] > b0.0 {
+                b0 = (h + st[0], lo + k);
+            }
+            if h + st[1] > b1.0 {
+                b1 = (h + st[1], lo + k);
             }
         }
+        out[row] = [b0, b1];
     });
     out
 }
 
-fn annotated(v: &[Intron], p: u32) -> bool {
-    v.get(v.partition_point(|x| x.0 < p))
-        .is_some_and(|x| x.0 == p)
+/// `mask[p - lo]` = position `p` in `lo..=hi` is an annotated site of `v` (sorted by site).
+fn annotated_mask(v: &[Intron], lo: usize, hi: usize) -> Vec<bool> {
+    let mut mask = vec![false; hi + 1 - lo];
+    let start = v.partition_point(|x| (x.0 as usize) < lo);
+    for x in v[start..].iter().take_while(|x| x.0 as usize <= hi) {
+        mask[x.0 as usize - lo] = true;
+    }
+    mask
 }
 
 /// `[forward, reverse]` score of an intron starting at `d` (`GT` / `CT` canonical).
-fn donor_site(chr: &IndexedChrom, d: usize) -> [i32; 2] {
+fn donor_site(chr: &IndexedChrom, d: usize, is_annotated: bool) -> [i32; 2] {
     let Some(&[x, y]) = chr.ref_seq.get(d..d + 2) else {
         return [NEG; 2];
     };
-    if u32::try_from(d).is_ok_and(|p| annotated(&chr.annotated_donors, p)) {
+    if is_annotated {
         return [SITE_ANNOTATED; 2];
     }
     let pen = |canon: bool, minor: bool| {
@@ -140,11 +154,11 @@ fn donor_site(chr: &IndexedChrom, d: usize) -> [i32; 2] {
 }
 
 /// `[forward, reverse]` score of an intron ending at `a` (`AG` / `AC` canonical).
-fn acceptor_site(chr: &IndexedChrom, a: usize) -> [i32; 2] {
+fn acceptor_site(chr: &IndexedChrom, a: usize, is_annotated: bool) -> [i32; 2] {
     let Some(&[x, y]) = a.checked_sub(2).and_then(|s| chr.ref_seq.get(s..a)) else {
         return [NEG; 2];
     };
-    if u32::try_from(a).is_ok_and(|p| annotated(&chr.annotated_acceptors, p)) {
+    if is_annotated {
         return [SITE_ANNOTATED; 2];
     }
     let pen = |canon: bool, minor: bool| {
@@ -167,34 +181,38 @@ pub(crate) fn splice_split_dp(
     left: (u32, u32),
     right: (u32, u32),
 ) -> Option<Intron> {
-    let (q0, q1, t0, t1) = split_window(chr, seq, left, right)?;
+    let (q0, q1, t0, t1) = split_window(chr, seq, left, right, DP_FLANK)?;
     let n = q1 - q0;
-    let (band, reach) = (16 + (n >> 3), n + 16 + (n >> 3));
+    let band = 8 + (n >> 4);
+    let reach = n + band;
     let ltarget = chr.ref_seq.get(t0..(t0 + reach).min(t1))?;
     let rstart = t1.saturating_sub(reach).max(t0);
     let rtarget: Vec<u8> = chr.ref_seq.get(rstart..t1)?.iter().rev().copied().collect();
     let rquery: Vec<u8> = seq[q0..q1].iter().rev().copied().collect();
+    let dmask = annotated_mask(&chr.annotated_donors, t0, t0 + ltarget.len());
     let dsite: Vec<[i32; 2]> = (0..=ltarget.len())
-        .map(|j| donor_site(chr, t0 + j))
+        .map(|j| donor_site(chr, t0 + j, dmask[j]))
         .collect();
+    let amask = annotated_mask(&chr.annotated_acceptors, rstart, t1);
     let asite: Vec<[i32; 2]> = (0..=rtarget.len())
-        .map(|j| acceptor_site(chr, t1 - j))
+        .map(|j| acceptor_site(chr, t1 - j, amask[t1 - j - rstart]))
         .collect();
     let lm = row_maxima(&seq[q0..q1], ltarget, band, &dsite);
     let rm = row_maxima(&rquery, &rtarget, band, &asite);
-    // The junction lies between the clusters (inside their overlap when anchors overlap it).
+    // The junction lies between the clusters (inside their overlap when anchors overlap it); an
+    // exact anchor can run a few bases past it only where intron and exon bases coincide, so a
+    // split outside costs 1 per base: it breaks such repeat-shift ties, never a motif difference.
     let (lo, hi) = (left.0.min(right.0) as usize, left.0.max(right.0) as usize);
     let mut best: Option<(i32, usize, usize)> = None;
-    for (i, lrow) in lm
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| (lo..=hi).contains(&(q0 + i)))
-    {
+    for (i, lrow) in lm.iter().enumerate() {
+        let q = q0 + i;
+        let outside =
+            i32::try_from(lo.saturating_sub(q) + q.saturating_sub(hi)).unwrap_or(i32::MAX);
         for s in 0..2 {
             let ((ls, lj), (rs, rj)) = (lrow[s], rm[n - i][s]);
-            let (d, a) = (t0 + lj, t1 - rj);
-            if a >= d + MIN_INTRON_BP && best.is_none_or(|b| ls + rs > b.0) {
-                best = Some((ls + rs, d, a));
+            let (d, a, sc) = (t0 + lj, t1 - rj, ls + rs - outside);
+            if a >= d + MIN_INTRON_BP && best.is_none_or(|b| sc > b.0) {
+                best = Some((sc, d, a));
             }
         }
     }
@@ -218,14 +236,22 @@ pub(crate) fn bridge_novel_exon(
     right: (u32, u32),
     one: Intron,
 ) -> Option<(Intron, Intron)> {
-    if right.0 < left.0 + PE_MIN_READ {
+    // An indel-free single intron with <= 1 mismatch explains every read base of the gap.
+    if right.0 < left.0 + PE_MIN_READ
+        || ungapped_mismatches(chr, seq, left, right, one).is_some_and(|m| m <= 1)
+    {
         return None;
     }
-    let win = split_window(chr, seq, left, right)?;
+    let win = split_window(chr, seq, left, right, SPLIT_FLANK)?;
     let (q0, q1, t0, t1) = win;
     let s1 = window_score(chr, seq, win, one)? + junction_prior(chr, one) - intron_cost(one);
-    let perfect = 2 * i32::try_from(q1 - q0).ok()?;
-    if perfect - s1 < PE_TRIGGER_DEFICIT {
+    // A missing exon shows as read bases the single intron cannot place (an insertion), or as a
+    // stretch aligned into the intron at mismatch-level identity (~4.5 points/base, far above
+    // read noise at ~0.6/base).
+    let n = i32::try_from(q1 - q0).ok()?;
+    let placed = (one.0 as usize).saturating_sub(t0) + t1.saturating_sub(one.1 as usize);
+    let excess = (q1 - q0).saturating_sub(placed);
+    if excess < PE_MIN_READ as usize && 2 * n - s1 < PE_TRIGGER_DEFICIT.max((3 * n) >> 1) {
         return None;
     }
     let lo = one.0 + u32::try_from(MIN_INTRON_BP).ok()?;
@@ -244,8 +270,8 @@ pub(crate) fn bridge_novel_exon(
     let group = gap_exon_anchors(chr, seq, runs, (diag(left), diag(right)));
     let (first, last) = (group.first()?, group.last()?);
     let end = |a: &LongAnchor| (a.r_pos + u32::from(a.len), a.g_pos + u32::from(a.len));
-    let j1 = pick_intron(chr, seq, left, (first.r_pos, first.g_pos), None);
-    let j2 = pick_intron(chr, seq, end(last), right, None);
+    let j1 = pick_intron(chr, seq, (left, (first.r_pos, first.g_pos)), None, true);
+    let j2 = pick_intron(chr, seq, (end(last), right), None, true);
     if (j1.0 as usize) < t0 || (j2.1 as usize) > t1 || j1.1 + PE_MIN_LEN > j2.0 || j1.0 >= j1.1 {
         return None;
     }
@@ -309,7 +335,7 @@ mod tests {
             for (aj, &bv) in bwd.iter().enumerate() {
                 let (d, a) = (t0 + dj, t1 - aj);
                 if a >= d + MIN_INTRON_BP {
-                    let (ds, acc) = (donor_site(chr, d), acceptor_site(chr, a));
+                    let (ds, acc) = (donor_site(chr, d, false), acceptor_site(chr, a, false));
                     best = best.max(fv + bv + (ds[0] + acc[0]).max(ds[1] + acc[1]));
                 }
             }
@@ -332,15 +358,16 @@ mod tests {
                 ..IndexedChrom::default()
             };
             let (left, right) = ((30, 370), (88, 830));
-            let (q0, q1, t0, t1) = split_window(&chr, &read, left, right).unwrap_or_default();
+            let (q0, q1, t0, t1) =
+                split_window(&chr, &read, left, right, DP_FLANK).unwrap_or_default();
             let Some(j) = splice_split_dp(&chr, &read, left, right) else {
                 panic!("no split");
             };
             assert_eq!((j.0, j.1), (400, 800));
             // Banded optimum equals the unbanded optimum over every split, donor and acceptor.
             let banded = window_score(&chr, &read, (q0, q1, t0, t1), j).unwrap_or(NEG)
-                + donor_site(&chr, 400)[0]
-                + acceptor_site(&chr, 800)[0];
+                + donor_site(&chr, 400, false)[0]
+                + acceptor_site(&chr, 800, false)[0];
             assert_eq!(banded, full_split(&chr, &read[q0..q1], t0, t1));
             assert_eq!(j.2, SpliceStrand::Forward);
         }

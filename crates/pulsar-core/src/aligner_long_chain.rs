@@ -4,7 +4,7 @@ use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long_cigar::count_exact;
 use crate::aligner_long_gapdp::bridge_novel_exon;
-use crate::aligner_long_split::{fill_intron_gaps, pick_intron};
+use crate::aligner_long_split::{fill_intron_gaps, snap_or_refine_single_intron};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
 const MIN_INTRON_BP: u32 = 50;
@@ -38,6 +38,7 @@ pub(crate) fn chain_locus_anchors(
     oriented_seq: &[u8],
     anchors: &[LongAnchor],
     cfg: &AlignConfig,
+    precise: bool,
 ) -> Option<ChainedLocus> {
     let (mut chain, chain_score) = dp_collinear_chain(chr, anchors, cfg)?;
     fill_intron_gaps(chr, oriented_seq, &mut chain);
@@ -52,7 +53,7 @@ pub(crate) fn chain_locus_anchors(
         extend_3p_exon_end(chr, oriented_seq, last);
     }
     let q_bounds = (clusters[0].r_start, clusters.last().map_or(0, |c| c.r_end));
-    let (spans, junctions) = resolve_exon_chain_junctions(chr, oriented_seq, &clusters);
+    let (spans, junctions) = resolve_exon_chain_junctions(chr, oriented_seq, &clusters, precise);
     let adj_score = chain_score + i32::try_from(junctions.len()).unwrap_or(0) * 6;
     (!spans.is_empty()).then_some((spans, junctions, q_bounds, adj_score))
 }
@@ -401,10 +402,12 @@ fn match_win6(seq: &[u8], r: usize, ref_seq: &[u8], g: usize) -> bool {
         .is_some_and(|(a, b)| count_exact(a, b) >= 5)
 }
 
+/// `precise` adds the banded splice-aware split and middle-exon search (the winning candidate).
 fn resolve_exon_chain_junctions(
     chr: &IndexedChrom,
     seq: &[u8],
     clusters: &[ExonCluster],
+    precise: bool,
 ) -> (Vec<AlignedSpan>, Vec<CandidateJunction>) {
     let mut spans = Vec::with_capacity(clusters.len() + 2);
     let mut raw_juncs: Vec<(u32, u32, SpliceStrand)> = Vec::with_capacity(clusters.len());
@@ -418,21 +421,21 @@ fn resolve_exon_chain_junctions(
             && cur_g_start < d1
             && a1 < d2
         {
-            push_span(&mut spans, cur_g_start, d1);
-            raw_juncs.push((d1, a1, st));
-            push_span(&mut spans, a1, d2);
-            raw_juncs.push((d2, a2, st));
-            cur_g_start = a2;
+            cur_g_start = push_two(
+                &mut spans,
+                &mut raw_juncs,
+                cur_g_start,
+                ((d1, a1, st), (d2, a2, st)),
+            );
             continue;
         }
-        let (d, a, st) = snap_or_refine_single_intron(chr, seq, (r1, g1), (r2, g2));
-        if let Some((j1, j2)) = bridge_novel_exon(chr, seq, (r1, g1), (r2, g2), (d, a, st))
+        let (d, a, st) = snap_or_refine_single_intron(chr, seq, (r1, g1), (r2, g2), precise);
+        if let Some((j1, j2)) = precise
+            .then(|| bridge_novel_exon(chr, seq, (r1, g1), (r2, g2), (d, a, st)))
+            .flatten()
             && cur_g_start < j1.0
         {
-            push_span(&mut spans, cur_g_start, j1.0);
-            push_span(&mut spans, j1.1, j2.0);
-            raw_juncs.extend([j1, j2]);
-            cur_g_start = j2.1;
+            cur_g_start = push_two(&mut spans, &mut raw_juncs, cur_g_start, (j1, j2));
             continue;
         }
         if cur_g_start < d && d < a {
@@ -468,79 +471,25 @@ fn resolve_exon_chain_junctions(
     (spans, junctions)
 }
 
+/// Push the exon up to `j1`, the middle exon and both introns; returns the next exon start.
+fn push_two(
+    spans: &mut Vec<AlignedSpan>,
+    raw_juncs: &mut Vec<(u32, u32, SpliceStrand)>,
+    cur_g_start: u32,
+    (j1, j2): ((u32, u32, SpliceStrand), (u32, u32, SpliceStrand)),
+) -> u32 {
+    push_span(spans, cur_g_start, j1.0);
+    push_span(spans, j1.1, j2.0);
+    raw_juncs.extend([j1, j2]);
+    j2.1
+}
+
 #[inline]
 fn push_span(spans: &mut Vec<AlignedSpan>, start: u32, end: u32) {
     let len = u16::try_from(end.saturating_sub(start)).unwrap_or(u16::MAX);
     if len > 0 {
         spans.push(AlignedSpan::new(start, end, len));
     }
-}
-
-fn snap_or_refine_single_intron(
-    chr: &IndexedChrom,
-    seq: &[u8],
-    left: (u32, u32),
-    right: (u32, u32),
-) -> (u32, u32, SpliceStrand) {
-    let (r1, g1) = left;
-    let (r2, g2) = right;
-    let (dr_gap, lo_d) = (r2.saturating_sub(r1), g1.saturating_sub(24));
-    let (hi_d, tol) = (g1 + dr_gap + 40, i64::from(18 + (dr_gap >> 2)));
-    let idx = chr.annotated_donors.partition_point(|&(d, _, _)| d < lo_d);
-
-    let mut best_gtf: Option<(i64, u32, u32, SpliceStrand)> = None;
-    for &(d, a, st) in &chr.annotated_donors[idx..] {
-        if d > hi_d {
-            break;
-        }
-        if a < d + MIN_INTRON_BP || a > g2 + 32 || g2 + dr_gap + 40 < a {
-            continue;
-        }
-        let exp_dr = (i64::from(d) - i64::from(g1)) + (i64::from(g2) - i64::from(a));
-        let err = (exp_dr - i64::from(dr_gap)).abs();
-        if err <= tol && best_gtf.is_none_or(|b| err < b.0) {
-            best_gtf = Some((err, d, a, st));
-        }
-    }
-    let known = best_gtf
-        .map(|(_, d, a, st)| (d, a, st))
-        .or_else(|| try_pair_known_splice_sites(chr, left, right));
-    pick_intron(chr, seq, left, right, known)
-}
-
-fn try_pair_known_splice_sites(
-    chr: &IndexedChrom,
-    (r1, g1): (u32, u32),
-    (r2, g2): (u32, u32),
-) -> Option<(u32, u32, SpliceStrand)> {
-    let dr_gap = r2.saturating_sub(r1);
-    let d_idx = chr
-        .annotated_donors
-        .partition_point(|&(d, _, _)| d < g1.saturating_sub(16));
-    let a_idx = chr
-        .annotated_acceptors
-        .partition_point(|&(a, _, _)| a < g2.saturating_sub(dr_gap + 16));
-    let tol = i64::from(12 + (dr_gap >> 3));
-    let mut best: Option<(i64, u32, u32, SpliceStrand)> = None;
-
-    for &(d, _, st_d) in chr.annotated_donors[d_idx..]
-        .iter()
-        .take_while(|&&(d, _, _)| d <= g1 + dr_gap + 16)
-    {
-        for &(a, _, st_a) in chr.annotated_acceptors[a_idx..]
-            .iter()
-            .take_while(|&&(a, _, _)| a <= g2 + 16)
-        {
-            if a >= d + MIN_INTRON_BP && (st_d == st_a || st_d == SpliceStrand::Unknown) {
-                let exp_dr = (i64::from(d) - i64::from(g1)) + (i64::from(g2) - i64::from(a));
-                let err = (exp_dr - i64::from(dr_gap)).abs();
-                if err <= tol && best.is_none_or(|b| err < b.0) {
-                    best = Some((err, d, a, st_d));
-                }
-            }
-        }
-    }
-    best.map(|(_, d, a, st)| (d, a, st))
 }
 
 fn try_bridge_internal_gtf_exon(
@@ -670,7 +619,7 @@ mod tests {
         rescue_3p_terminal_splice(&chr, &[&r[1400..1500], &r[4000..4007]].concat(), &mut c3);
         assert_eq!((len(c5[0]), len(c3[1])), ((7, 7), (7, 7)));
         let rj = |cl: &[_]| {
-            let (s, j) = resolve_exon_chain_junctions(&chr, &r, cl);
+            let (s, j) = resolve_exon_chain_junctions(&chr, &r, cl, true);
             (s.len(), j.len())
         };
         let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
