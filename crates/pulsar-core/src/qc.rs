@@ -105,6 +105,10 @@ struct CycleRaw {
     q30: u64,
 }
 
+/// One mate for QC: packed read, ASCII qualities, and the ASCII sequence of a `> 192` bp mate
+/// (whose packed read is empty).
+pub type QcRead<'a> = (PackedRead2Bit, &'a [u8], Option<&'a [u8]>);
+
 /// Streaming accumulator for `seqtk fqchk`, `idxstats`, and insert-size distributions.
 #[derive(Debug, Default, Clone)]
 pub struct QcAccumulator {
@@ -146,7 +150,7 @@ impl QcAccumulator {
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
         get_read: F,
     ) where
-        F: Fn(usize) -> (PackedRead2Bit, &'a [u8], PackedRead2Bit, &'a [u8]) + Sync,
+        F: Fn(usize) -> (QcRead<'a>, QcRead<'a>) + Sync,
     {
         let num_chroms = self.chrom_mapped.len();
         let n = len.min(mates.len());
@@ -157,8 +161,7 @@ impl QcAccumulator {
                 let mut acc = Self::new(num_chroms);
                 let base = chunk_idx * QC_PAR_CHUNK;
                 for (off, m_pair) in m_slice.iter().enumerate() {
-                    let (r1, q1, r2, q2) = get_read(base + off);
-                    acc.observe_fragment((&r1, q1, &r2, q2), m_pair);
+                    acc.observe_fragment(get_read(base + off), m_pair);
                 }
                 acc
             })
@@ -170,15 +173,15 @@ impl QcAccumulator {
 
     fn observe_fragment(
         &mut self,
-        (r1, q1, r2, q2): (&PackedRead2Bit, &[u8], &PackedRead2Bit, &[u8]),
+        (r1, r2): (QcRead<'_>, QcRead<'_>),
         (m1, m2): &(Option<MateAlignment>, Option<MateAlignment>),
     ) {
         self.total_fragments += 1;
-        self.observe_read(r1, q1);
-        self.observe_mate(r1, m1.as_ref());
-        if !r2.is_unpaired() {
-            self.observe_read(r2, q2);
-            self.observe_mate(r2, m2.as_ref());
+        self.observe_read(r1);
+        self.observe_mate(&r1.0, m1.as_ref());
+        if !r2.0.is_unpaired() {
+            self.observe_read(r2);
+            self.observe_mate(&r2.0, m2.as_ref());
         }
         let any_map = m1.is_some() || m2.is_some();
         let any_junc = m1.as_ref().is_some_and(|m| m.junc_cnt > 0)
@@ -198,33 +201,27 @@ impl QcAccumulator {
         }
     }
 
-    fn observe_read(&mut self, read: &PackedRead2Bit, qual: &[u8]) {
+    fn observe_read(&mut self, (read, qual, long): QcRead<'_>) {
         if read.is_unpaired() {
             return;
         }
-        let rlen = usize::from(read.len);
+        let rlen = long.map_or(usize::from(read.len), <[u8]>::len);
         self.total_reads += 1;
-        let rlen_u32 = u32::from(read.len);
+        let rlen_u32 = u32::try_from(rlen).unwrap_or(u32::MAX);
         self.min_len = self.min_len.min(rlen_u32);
         self.max_len = self.max_len.max(rlen_u32);
-        if rlen == 0 {
-            return;
-        }
-        let lim = rlen.min(MAX_QC_CYCLES);
-        for pos in 0..lim {
+        for pos in 0..rlen.min(MAX_QC_CYCLES) {
             let (w, b) = (pos >> 6, pos & 63);
-            let nt_idx = if ((read.n_mask[w] >> b) & 1) != 0 {
-                4usize
-            } else {
+            let nt_idx = match long {
+                Some(seq) => b"ACGT".iter().position(|&c| c == seq[pos]).unwrap_or(4),
+                None if ((read.n_mask[w] >> b) & 1) != 0 => 4usize,
                 #[expect(clippy::cast_possible_truncation, reason = "2-bit base < 4")]
-                let two_bit =
-                    ((((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1)) as usize;
-                two_bit
+                None => ((((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1)) as usize,
             };
-            let phred = qual.get(pos).map_or_else(
-                || [10, 37][usize::from(((read.hq_mask[w] >> b) & 1) != 0)],
-                |&q| q.saturating_sub(33),
-            );
+            let hq = long.is_none() && ((read.hq_mask[w] >> b) & 1) != 0;
+            let phred = qual
+                .get(pos)
+                .map_or_else(|| [10, 37][usize::from(hq)], |&q| q.saturating_sub(33));
             let cyc = &mut self.cycles[pos];
             cyc.acgtn[nt_idx] += 1;
             cyc.qual_sum += u64::from(phred);
@@ -614,7 +611,7 @@ mod tests {
         let (m3, m4) = (mock_mate(0, 100, 105, false), mock_mate(1, 200, 205, true));
         let mates = [(Some(m1), Some(m2)), (Some(m3), Some(m4))];
         let mut qc = QcAccumulator::new(2);
-        qc.record_chunk(2, &mates, |_| (r1, b"IIIII", r2, b"55555"));
+        qc.record_chunk(2, &mates, |_| ((r1, b"IIIII", None), (r2, b"55555", None)));
         let cov = CoverageSummary {
             auc_all: 10,
             auc_q10: 10,

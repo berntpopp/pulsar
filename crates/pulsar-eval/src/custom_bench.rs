@@ -396,7 +396,13 @@ fn record_stream_chunk(
     }
     if let Some(q) = &mut accs.1 {
         q.record_chunk(chunk.len(), mates, |i| {
-            (chunk[i].r1, &chunk[i].q1, chunk[i].r2, &chunk[i].q2)
+            let p = &chunk[i];
+            let long = p.long_seqs.as_deref();
+            let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
+            (
+                (p.r1, &p.q1, s1),
+                (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
+            )
         });
     }
     if let Some(v) = &mut accs.2 {
@@ -451,17 +457,13 @@ fn reject_long_reads_for_packed_outputs(
     if chunk.iter().all(|p| p.long_seqs.is_none()) {
         return Ok(());
     }
-    let outs = [
-        (&spec.out_qc, "--out-qc"),
-        (&spec.out_vcf, "--out-vcf"),
-        (&spec.out_cram, "--out-cram"),
-    ];
+    let outs = [(&spec.out_vcf, "--out-vcf"), (&spec.out_cram, "--out-cram")];
     match outs.into_iter().find(|(o, _)| o.is_some()) {
         Some((Some(path), flag)) => Err(EvalError::Io(IoError::Parse {
             path: path.clone(),
             detail: format!(
                 "{flag} supports reads <= 192 bp only (packed short-read limit); drop {flag} \
-                 (--out-sam/--out-bam/--out-counts/--out-fraser/--out-bedgraph support longer reads) \
+                 (--out-sam/--out-bam/--out-counts/--out-fraser/--out-bedgraph/--out-qc support longer reads) \
                  or trim reads to <= 192 bp"
             ),
         })),
