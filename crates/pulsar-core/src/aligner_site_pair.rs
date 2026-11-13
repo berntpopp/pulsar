@@ -133,8 +133,10 @@ pub(crate) fn try_paired_left_overhang(
 /// exon into the intron onto a canonical motif (donor `+k` or acceptor `-k`): an alternative 5'/3'
 /// splice site that a transcript-space alignment wrote as "annotated junction + insertion". It costs
 /// a de novo junction extra, so the shifted junction (no indel) wins and the split search re-opens.
-/// Deletions are left alone: a germline deletion ending at a donor reads exactly like an inward
-/// site shift, and HG002 carries such deletions (H7b: +337 recurrent false junctions when priced).
+/// A deletion is priced the same way only from [`MIN_SHIFT_DELETION`] bp: a short germline deletion
+/// ending at a donor reads exactly like an inward site shift (HG002: +337 recurrent H7b false
+/// junctions when all deletions were priced, nearly all of them 1-5 bp shifts), while a long one
+/// next to a junction is the outward-intron alternative site (H13b RPS19 A3SS +10: `1M10D`).
 pub(crate) fn price_shift(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
@@ -147,37 +149,67 @@ pub(crate) fn price_shift(
     }
 }
 
+/// Shortest junction-adjacent deletion read as a splice-site shift.
+const MIN_SHIFT_DELETION: usize = 6;
+
 /// `read` is in alignment orientation (as `try_align_oriented` passes it).
 fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment) -> bool {
     let (indels, n_ind) = m.indels_u16();
-    let ins: Vec<(u16, usize)> = indels[..n_ind]
-        .iter()
-        .filter(|&&(_, d)| d < 0)
-        .map(|&(r, d)| (r, usize::from(d.unsigned_abs())))
-        .collect();
-    if ins.is_empty() {
-        return false;
-    }
     let mut jr = u16::from(m.r_start);
-    m.spans_slice()
-        .iter()
-        .zip(m.junctions_slice())
-        .any(|(sp, jn)| {
-            jr = jr.saturating_add(sp.matched_bases);
-            let (q, don, acc) = (
-                usize::from(jr),
-                jn.donor_pos as usize,
-                jn.acceptor_pos as usize,
-            );
-            ins.iter().any(|&(r, k)| {
-                usize::from(r.abs_diff(jr)) <= k
-                    && ((read_equals_ref(chr, read, q, (don, k))
-                        && classify_donor_dinuc(chr, don + k) != 0)
-                        || (acc >= k
-                            && read_equals_ref(chr, read, q, (acc - k, k))
-                            && classify_acceptor_dinuc(chr, acc - k) != 0))
+    n_ind > 0
+        && m.spans_slice()
+            .iter()
+            .zip(m.junctions_slice())
+            .any(|(sp, jn)| {
+                jr = jr.saturating_add(sp.matched_bases);
+                let site = (
+                    usize::from(jr),
+                    jn.donor_pos as usize,
+                    jn.acceptor_pos as usize,
+                );
+                indels[..n_ind].iter().any(|&(r, d)| {
+                    let (r, k) = (usize::from(r), usize::from(d.unsigned_abs()));
+                    if d < 0 {
+                        insertion_shift(chr, read, site, (r, k))
+                    } else {
+                        k >= MIN_SHIFT_DELETION && deletion_shift(chr, read, site, (r, k))
+                    }
+                })
             })
-        })
+}
+
+/// Insertion of `k` bases at read `r` next to the junction at read `q`: the donor moved `+k` or the
+/// acceptor `-k` explains it when the inserted bases match the intron there.
+fn insertion_shift(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    (q, don, acc): (usize, usize, usize),
+    (r, k): (usize, usize),
+) -> bool {
+    r.abs_diff(q) <= k
+        && ((read_equals_ref(chr, read, q, (don, k)) && classify_donor_dinuc(chr, don + k) != 0)
+            || (acc >= k
+                && read_equals_ref(chr, read, q, (acc - k, k))
+                && classify_acceptor_dinuc(chr, acc - k) != 0))
+}
+
+/// Deletion of `k` bases `t <= 2` read bases after the acceptor (before the donor): the acceptor
+/// moved `+k` (the donor `-k`) explains it when those `t` bases also match there.
+fn deletion_shift(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    (q, don, acc): (usize, usize, usize),
+    (r, k): (usize, usize),
+) -> bool {
+    if r >= q && r - q <= 2 {
+        read_equals_ref(chr, read, q, (acc + k, r - q))
+            && classify_acceptor_dinuc(chr, acc + k) != 0
+    } else if r < q && q - r <= 2 && don >= k + (q - r) {
+        read_equals_ref(chr, read, r, (don - k - (q - r), q - r))
+            && classify_donor_dinuc(chr, don - k) != 0
+    } else {
+        false
+    }
 }
 
 /// `rd[q..q + k]` equals the reference (or VCF ALT) at `g..g + k`.
