@@ -231,7 +231,8 @@ fn decode_primary_bam_record(
     let q_raw = &rec[32..c_off];
     let qname = String::from_utf8_lossy(q_raw.strip_suffix(&[0]).unwrap_or(q_raw)).into_owned();
     let (strand, haplotype) = parse_bam_aux_tags(&rec[aux_off..]);
-    let (spans, junctions) = decode_cigar_blocks(&rec[c_off..c_end], pos_u32, max_bridge, strand);
+    let cigar = cg_tag_cigar(&rec[aux_off..]).unwrap_or(&rec[c_off..c_end]);
+    let (spans, junctions) = decode_cigar_blocks(cigar, pos_u32, max_bridge, strand);
     Some((
         ref_idx,
         qname,
@@ -271,6 +272,19 @@ fn parse_bam_aux_tags(mut aux: &[u8]) -> (SpliceStrand, HaplotypeTag) {
         aux = &rest[n..];
     }
     (strand, hap)
+}
+
+/// Raw CIGAR ops from a `CG:B,I` tag (`SAMv1` 4.2.2: CIGARs with more than 65535 ops live there,
+/// behind a `<qlen>S<rlen>N` placeholder in the record's CIGAR field).
+fn cg_tag_cigar(mut aux: &[u8]) -> Option<&[u8]> {
+    while let Some((&[t0, t1, ty], rest)) = aux.split_first_chunk::<3>() {
+        let n = aux_val_len(ty, rest)?;
+        if [t0, t1] == *b"CG" && ty == b'B' && rest.first() == Some(&b'I') {
+            return Some(&rest[5..n]);
+        }
+        aux = &rest[n..];
+    }
+    None
 }
 
 fn aux_val_len(ty: u8, bytes: &[u8]) -> Option<usize> {
@@ -824,5 +838,44 @@ mod tests {
             );
         }
         assert!(resolve_chrom_id(255, &hdr, &mut names, &mut remap).is_err());
+    }
+
+    /// `SAMv1` 4.2.2: a CIGAR with more than 65535 ops is stored in `CG:B,I` behind a
+    /// `<qlen>S<rlen>N` placeholder (minimap2 / samtools on long reads).
+    #[test]
+    fn decode_uses_cg_tag_instead_of_placeholder_cigar() {
+        let op = |len: u32, code: u32| ((len << 4) | code).to_le_bytes();
+        let mut rec = Vec::new();
+        for v in [0i32, 100] {
+            rec.extend(v.to_le_bytes());
+        }
+        rec.extend([2u8, 60, 0, 0]); // l_read_name, mapq, bin
+        rec.extend(2u16.to_le_bytes()); // n_cigar_op (placeholder)
+        rec.extend(0u16.to_le_bytes()); // flag
+        rec.extend(4u32.to_le_bytes()); // l_seq
+        for v in [-1i32, -1, 0] {
+            rec.extend(v.to_le_bytes());
+        }
+        rec.extend(b"r\0");
+        rec.extend(op(4, 4)); // 4S
+        rec.extend(op(34, 3)); // 34N (reference span of the real CIGAR)
+        rec.extend([0x12, 0x48, 30, 30, 30, 30]); // SEQ + QUAL
+        rec.extend(b"CGBI");
+        rec.extend(3u32.to_le_bytes());
+        for (len, code) in [(2, 0), (30, 3), (2, 0)] {
+            rec.extend(op(len, code));
+        }
+        let (_, _, obs) = decode_primary_bam_record(&rec, 0).expect("record");
+        let j: Vec<(u32, u32)> = obs
+            .junctions
+            .iter()
+            .map(|j| (j.donor_pos, j.acceptor_pos))
+            .collect();
+        assert_eq!(
+            j,
+            vec![(102, 132)],
+            "junction from CG, not the placeholder N"
+        );
+        assert_eq!(obs.spans.len(), 2);
     }
 }
