@@ -47,3 +47,5 @@ gate offline. The `3ac6396` gate reproduced offline gives exactly the uninstrume
   are ever emitted (8.6 %).
 - Separate finding: on `3ac6396` the H9A SNP precision is 0.714 (< 0.80 gate); no setting above reaches
   precision `>= 0.80` with `TP >= 20`.
+- Caveat: the 80 % SNP precision gate and these editing thresholds were tuned on H9A itself, so H9A sits at a threshold
+  edge (see `results/H9A_phasing_issues.md`).
