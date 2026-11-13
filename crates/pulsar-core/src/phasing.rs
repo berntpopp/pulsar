@@ -10,9 +10,6 @@ use crate::phasing_mec::{
     compute_asj_table, prune_unlinked_read_tags, solve_phase_sets_and_tag_reads,
     try_build_hom_alt_variant,
 };
-pub use crate::phasing_model::{
-    PSEUDO_LONG_STRANDED, PSEUDO_LONG_UNSTRANDED, is_pseudo_long_score, pair_to_pseudo_long,
-};
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
@@ -278,7 +275,7 @@ fn build_oriented_reads<'a, S: AsRef<[u8]> + Sync + 'a>(
             a.as_ref()
                 .filter(|x| x.mapq >= 15)
                 .map_or(std::borrow::Cow::Borrowed(&[][..]), |x| {
-                    orient_seq(r.as_ref(), x.is_rc && !is_pseudo_long_score(x.dp_score))
+                    orient_seq(r.as_ref(), x.is_rc)
                 })
         })
         .collect()
@@ -357,14 +354,9 @@ fn scan_read_exon_mismatches(
     (strand, sj_margin, allow_pair): (SpliceStrand, u32, bool),
     map: &mut FxHashMap<(u8, u32), RawAltCounter>,
 ) {
-    let (mut q_est, n_spans, sj_m, pseudo) = (
-        aln.q_start as usize,
-        aln.spans.len(),
-        sj_margin as usize,
-        is_pseudo_long_score(aln.dp_score),
-    );
+    let (mut q_est, n_spans, sj_m) = (aln.q_start as usize, aln.spans.len(), sj_margin as usize);
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
-        let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0 && !pseudo);
+        let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0);
         let Some(q0) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
             q_est = q_est.saturating_add(sp_len);
             continue;
@@ -375,7 +367,7 @@ fn scan_read_exon_mismatches(
         );
         let ctx = (aln.chrom_id, strand, allow_pair);
         let q_end = scan_anchored_exon(chr, seq, ctx, (sp, q0, lo_m, hi_m), map);
-        q_est = [q_end, q_est.saturating_add(sp_len)][usize::from(pseudo)];
+        q_est = q_end;
     }
 }
 
@@ -616,13 +608,9 @@ fn probe_read_at_candidates(
     (cand_sites, sj_margin): (&[(u8, u32, u8, SpliceStrand)], u32),
     emit: &mut dyn FnMut(usize, bool),
 ) {
-    let (mut q_est, n_spans, pseudo) = (
-        aln.q_start as usize,
-        aln.spans.len(),
-        is_pseudo_long_score(aln.dp_score),
-    );
+    let (mut q_est, n_spans) = (aln.q_start as usize, aln.spans.len());
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
-        let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0 && !pseudo);
+        let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0);
         let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
             q_est = q_est.saturating_add(sp_len);
             continue;
@@ -653,7 +641,7 @@ fn probe_read_at_candidates(
                 emit(i, a);
             }
         }
-        q_est = [q_start, q_est][usize::from(pseudo)].saturating_add(sp_len);
+        q_est = q_start.saturating_add(sp_len);
     }
 }
 
