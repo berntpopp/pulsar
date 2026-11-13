@@ -36,6 +36,7 @@ pub mod qc;
 pub mod quant;
 pub mod quant_diff;
 pub mod quant_outrider;
+mod quant_vcf_ase;
 pub mod realign;
 mod realign_myers;
 mod realign_tier0;

@@ -1,5 +1,6 @@
 mod aligner;
 mod aligner_long;
+mod ase_phase;
 mod long_seed;
 mod noncanonical;
 mod novel_site;

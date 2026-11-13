@@ -146,6 +146,9 @@ pub struct IndexedChrom {
     pub het_snps: Vec<u32>,
     /// Sorted, deduplicated 0-based homozygous alternate (`1/1`) SNP positions.
     pub hom_alt_snps: Vec<u32>,
+    /// Sorted 0-based unphased (`0/1`) het SNPs: stored ALT-on-H1 for alignment, but their H1/H2
+    /// orientation is unknown, so gene ASE uses them only as single-site evidence.
+    pub unphased_het_snps: Vec<u32>,
     /// Sorted half-open `[start, end)` runs of non-ACGT/N bases in `ref_seq`.
     pub n_runs: Vec<(u32, u32)>,
 }
@@ -460,6 +463,7 @@ fn try_build_indexed_chroms(
                 learned_acceptors: Vec::new(),
                 het_snps,
                 hom_alt_snps,
+                unphased_het_snps: Vec::new(),
                 n_runs,
             }
         })

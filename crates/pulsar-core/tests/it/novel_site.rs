@@ -111,11 +111,11 @@ fn far_annotated_site_pair_rescues_short_overhang_skip() {
 #[test]
 fn deletion_ending_at_donor_stays_a_deletion() {
     let mut s = reference();
-    let (d, a) = (EXON_A.1 as usize, EXON_B.0 as usize);
-    s[d - 4..d - 2].copy_from_slice(b"GT"); // a canonical donor 4 bp inside exon A
+    let (don, acc) = (EXON_A.1 as usize, EXON_B.0 as usize);
+    s[don - 4..don - 2].copy_from_slice(b"GT"); // a canonical donor 4 bp inside exon A
     let idx = index(&s);
     for left in [30usize, 50, 64] {
-        let seq = [&s[d - 4 - left..d - 4], &s[a..a + 100 - left]].concat();
+        let seq = [&s[don - 4 - left..don - 4], &s[acc..acc + 100 - left]].concat();
         let q = [b'I'; 100];
         let r1 = PackedRead2Bit::from_ascii(&seq, &q);
         let r2 = PackedRead2Bit::from_ascii(&[], &[]);
