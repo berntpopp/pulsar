@@ -157,7 +157,7 @@ pub(crate) fn try_bridged_indel_softclip(
 pub(crate) fn rescue_mate_near_anchor(
     index: &VariantSplicedIndex,
     anchor: &MateAlignment,
-    mate_raw: &PackedRead2Bit,
+    (mate_raw, pair_sites): (&PackedRead2Bit, bool),
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
     let want_rc = !anchor.is_rc;
@@ -187,13 +187,27 @@ pub(crate) fn rescue_mate_near_anchor(
     } else {
         (down_win, up_win)
     };
-    rescue_mate_in_window(index, (anchor.chrom_id, want_rc), &mate, pri, cfg)
-        .or_else(|| rescue_mate_in_window(index, (anchor.chrom_id, want_rc), &mate, fb, cfg))
+    rescue_mate_in_window(
+        index,
+        (anchor.chrom_id, want_rc, pair_sites),
+        &mate,
+        pri,
+        cfg,
+    )
+    .or_else(|| {
+        rescue_mate_in_window(
+            index,
+            (anchor.chrom_id, want_rc, pair_sites),
+            &mate,
+            fb,
+            cfg,
+        )
+    })
 }
 
 fn rescue_mate_in_window(
     index: &VariantSplicedIndex,
-    meta: (u8, bool),
+    meta: (u8, bool, bool),
     mate: &PackedRead2Bit,
     win: (usize, usize),
     cfg: &AlignConfig,
@@ -224,7 +238,10 @@ fn rescue_mate_in_window(
                     continue;
                 }
                 (seen_diags[n_seen], n_seen) = (d, n_seen + 1);
-                let gc = GenomicCand::new(meta.0, meta.1, (d, p_u16), (d, p_u16));
+                let gc = GenomicCand {
+                    pair_sites: meta.2,
+                    ..GenomicCand::new(meta.0, meta.1, (d, p_u16), (d, p_u16))
+                };
                 if let Some(cand) = verify_genomic_candidate(index, mate, gc, cfg) {
                     let exact = cand.edit_distance == 0;
                     update_best_mate(&mut best, cand);

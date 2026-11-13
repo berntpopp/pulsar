@@ -553,7 +553,8 @@ mod tests {
         anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
         (anchor.span_cnt, anchor.junc_cnt) = (2, 1);
         let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
-        let res = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
+        let res =
+            rescue_mate_near_anchor(&idx, &anchor, (&r2, true), &AlignConfig::default()).unwrap();
         assert_eq!(
             (res.start_pos(), res.end_pos(), res.edit_distance),
             (21_100, 21_200, 0)
