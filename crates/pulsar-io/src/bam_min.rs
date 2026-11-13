@@ -603,15 +603,22 @@ fn encode_and_compress_record_chunk(
         rec.clear();
         append_bam_mate_record(&mut rec, (&p.id, role, rg_id), rq, pair);
         if !raw.is_empty() && raw.len() + rec.len() > 65_280 {
-            out.extend_from_slice(&compress_bgzf_block(&raw)?);
+            flush_bgzf_blocks(&mut out, &raw)?;
             raw.clear();
         }
         raw.extend_from_slice(&rec);
     }
-    if !raw.is_empty() {
-        out.extend_from_slice(&compress_bgzf_block(&raw)?);
-    }
+    flush_bgzf_blocks(&mut out, &raw)?;
     Ok(out)
+}
+
+/// Compress `raw` as consecutive `<= 65,280`-byte BGZF blocks; one oversized record (a `> ~43 kb`
+/// mate) may span several blocks (`SAMv1` 4.1).
+fn flush_bgzf_blocks(out: &mut Vec<u8>, raw: &[u8]) -> io::Result<()> {
+    for part in raw.chunks(65_280) {
+        out.extend_from_slice(&compress_bgzf_block(part)?);
+    }
+    Ok(())
 }
 
 fn append_bam_mate_record(
@@ -824,5 +831,28 @@ mod tests {
             );
         }
         assert!(resolve_chrom_id(255, &hdr, &mut names, &mut remap).is_err());
+    }
+
+    #[test]
+    fn oversized_unmapped_mate_spans_bgzf_blocks() -> io::Result<()> {
+        let seq = vec![b'A'; 50_000];
+        let pair = FastqPair {
+            id: "long".to_owned(),
+            r1: PackedRead2Bit::from_ascii(&[], &[]),
+            r2: PackedRead2Bit::from_ascii(b"ACGT", b"IIII"),
+            q1: vec![b'I'; seq.len()],
+            q2: b"IIII".to_vec(),
+            long_seqs: Some(Box::new((seq, b"ACGT".to_vec()))),
+        };
+        let mut bam = Vec::new();
+        write_bam_records_chunk(&mut bam, &[pair], &[(None, None)], None, true)?;
+        let mut rdr = MultiGzDecoder::new(bam.as_slice());
+        let mut buf = Vec::new();
+        let mut l_seqs = Vec::new();
+        while read_next_record_bytes(&mut rdr, &mut buf)? {
+            l_seqs.push(u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]));
+        }
+        assert_eq!(l_seqs, vec![50_000, 4]);
+        Ok(())
     }
 }
