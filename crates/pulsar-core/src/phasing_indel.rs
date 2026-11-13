@@ -12,7 +12,6 @@ use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
-use crate::phasing_model::{PSEUDO_LONG_STRANDED, is_pseudo_long_score};
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
@@ -171,7 +170,7 @@ fn scan_read_indel_windows(
             q_cursor = q_next_span;
             continue;
         }
-        let is_first = s_idx == 0 && !is_pseudo_long_score(aln.dp_score);
+        let is_first = s_idx == 0;
         let Some(mut q_cur) = anchor_start(ref_seq, seq, span.start as usize, q_cursor, is_first)
         else {
             q_cursor = q_next_span;
@@ -205,10 +204,7 @@ fn scan_read_indel_windows(
             );
             (r_cur, q_cur) = (r_next, q_next);
         }
-        q_cursor = [
-            (q_cur + r_end.saturating_sub(r_cur)).min(seq.len()),
-            q_next_span,
-        ][usize::from(is_pseudo_long_score(aln.dp_score))];
+        q_cursor = (q_cur + r_end.saturating_sub(r_cur)).min(seq.len());
     }
 }
 
@@ -484,9 +480,6 @@ pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) 
                 return st;
             }
         }
-    }
-    if aln.dp_score == PSEUDO_LONG_STRANDED {
-        return [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(aln.is_rc)];
     }
     SpliceStrand::Unknown
 }

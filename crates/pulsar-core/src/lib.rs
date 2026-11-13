@@ -23,7 +23,6 @@ pub mod causal_splice;
 pub mod config;
 pub mod coverage;
 mod coverage_regions;
-pub mod fusion;
 pub mod index;
 mod index_simd;
 pub mod junction_learn;
