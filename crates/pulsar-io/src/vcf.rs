@@ -25,11 +25,13 @@ pub struct VcfVariantSet {
     pub hom_alt_by_chrom: FxHashMap<String, Vec<u32>>,
     /// Per-chromosome 0-based positions of unphased heterozygous (`0/1`) or site-only SNPs.
     pub unphased_het_by_chrom: FxHashMap<String, Vec<u32>>,
+    /// Per-chromosome (unsorted) `(pos_0b, PS)` of phased het SNPs whose row carries a `FORMAT/PS`.
+    pub phase_set_by_chrom: FxHashMap<String, Vec<(u32, u32)>>,
 }
 
 #[derive(Copy, Clone)]
 enum VcfZygosity {
-    PhasedHet { on_h2: bool },
+    PhasedHet { on_h2: bool, ps: Option<u32> },
     HomAlt,
     UnphasedHet,
 }
@@ -64,11 +66,8 @@ pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
         }
         parse_vcf_row(trimmed, &mut set);
     }
-    for v in set.hom_alt_by_chrom.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    for v in set.unphased_het_by_chrom.values_mut() {
+    let pos_lists = set.hom_alt_by_chrom.values_mut();
+    for v in pos_lists.chain(set.unphased_het_by_chrom.values_mut()) {
         v.sort_unstable();
         v.dedup();
     }
@@ -93,18 +92,11 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     }
     let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
     if cols.len() >= 10 {
-        let Some(gt_idx) = cols[8].split(':').position(|k| k == "GT") else {
-            return;
-        };
-        let Some(gt) = cols[9]
-            .split(':')
-            .nth(gt_idx)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(gt) = sample_field(&cols, "GT").filter(|s| !s.is_empty()) else {
             return;
         };
         let phased = gt.contains('|');
+        let ps = sample_field(&cols, "PS").and_then(|s| s.parse::<u32>().ok());
         let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
         let a1 = parts.next().flatten().unwrap_or(0);
         let a2 = match parts.next() {
@@ -113,10 +105,11 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
         };
         let indices = if a1 == a2 { [a1, 0] } else { [a1, a2] };
         for idx in indices.into_iter().filter(|&i| i > 0) {
+            let on_h2 = idx == a2;
             let zyg = if a1 == a2 {
                 VcfZygosity::HomAlt
             } else if phased {
-                VcfZygosity::PhasedHet { on_h2: idx == a2 }
+                VcfZygosity::PhasedHet { on_h2, ps }
             } else {
                 VcfZygosity::UnphasedHet
             };
@@ -137,6 +130,12 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     }
 }
 
+/// The first sample's `FORMAT` field `key` (`cols.len() >= 10`).
+fn sample_field<'a>(cols: &[&'a str], key: &str) -> Option<&'a str> {
+    let i = cols[8].split(':').position(|k| k == key)?;
+    cols[9].split(':').nth(i).map(str::trim)
+}
+
 fn is_valid_alt(a: &str) -> bool {
     let b = a.as_bytes();
     !b.is_empty() && b != b"*" && b[0] != b'<'
@@ -152,7 +151,7 @@ fn insert_vcf_alleles(
     if r_bytes.len() != a_bytes.len() {
         return;
     }
-    let alt_on_h2 = matches!(zyg, VcfZygosity::PhasedHet { on_h2: true });
+    let alt_on_h2 = matches!(zyg, VcfZygosity::PhasedHet { on_h2: true, .. });
     for (idx, (&r_raw, &a_raw)) in r_bytes.iter().zip(a_bytes.iter()).enumerate() {
         let r_b = r_raw.to_ascii_uppercase();
         let a_up = a_raw.to_ascii_uppercase();
@@ -175,7 +174,10 @@ fn insert_vcf_alleles(
             VcfZygosity::UnphasedHet => {
                 push_unique_pos(&mut set.unphased_het_by_chrom, chrom, snp_pos);
             }
-            VcfZygosity::PhasedHet { .. } => {}
+            VcfZygosity::PhasedHet { ps, .. } => {
+                let sets = set.phase_set_by_chrom.entry(chrom.to_owned()).or_default();
+                sets.extend(ps.map(|ps| (snp_pos, ps)));
+            }
         }
     }
 }

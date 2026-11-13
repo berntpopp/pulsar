@@ -1,7 +1,9 @@
 mod aligner;
 mod aligner_long;
+mod ase_phase;
 mod long_seed;
 mod noncanonical;
+mod novel_site;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
@@ -419,7 +421,9 @@ fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
     let r1_ref = PackedRead2Bit::from_ascii(&seq[1_580..1_680], &[b'I'; 100]);
     let r2_ref = PackedRead2Bit::from_ascii(&seq[1_700..1_800], &[b'I'; 100]).revcomp();
     let m1_ref = align_pair_mates(&idx, &r1_ref, &r2_ref, &cfg).0.unwrap();
-    assert_eq!((m1_ref.alt_matches, m1_ref.nm()), (0x80, 0));
+    // REF at the `1|0` site 1630: the H2 allele, so SAM `HP:i:2` in phase set 1.
+    let tag = (m1_ref.alt_matches, m1_ref.hp, m1_ref.ps, m1_ref.nm());
+    assert_eq!(tag, (0, 2, 1, 0));
 }
 
 #[test]

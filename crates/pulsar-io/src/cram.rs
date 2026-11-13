@@ -307,9 +307,9 @@ fn encode_mate_coord_flag(
     let same_chrom = prev.is_some_and(|(pc, _)| pc == m.chrom_id);
     let flags = 0x01
         | (u8::from(m.is_rc) << 1)
-        | (u8::from((m.alt_matches & 0x7F) > 0) << 2)
+        | (u8::from(m.hp == 1) << 2)
         | (u8::from(same_chrom) << 3)
-        | (u8::from(m.alt_matches == 0x80) << 5);
+        | (u8::from(m.hp == 2) << 5);
     buf.push(flags);
     if same_chrom && let Some((_, pp)) = *prev {
         let diff = i64::from(m.start_pos()) - i64::from(pp);

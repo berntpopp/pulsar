@@ -2,7 +2,6 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_mate::count_overlapped_hom_alt_sites;
 use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
@@ -11,6 +10,7 @@ use crate::aligner_verify::{
     find_xdrop_core, score_with_softclip, update_best_mate, verify_genomic_candidate,
 };
 use crate::index::RefAltCacheBlock;
+use crate::quant_vcf_ase::{count_overlapped_hom_alt_sites, mate_haplotype};
 use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 pub(crate) use crate::splice_motif::{
@@ -627,11 +627,8 @@ pub(crate) fn try_banded_single_indel_gapped(
     }
 }
 
-#[expect(
-    clippy::verbose_bit_mask,
-    reason = "explicit 0x7F ALT count mask paired with 0x80 RefH2 tag"
-)]
-pub(crate) fn tag_ref_h2(
+/// Drop `1/1` matches from the mate's het ALT count and set its SAM `HP`/`PS` haplotype.
+pub(crate) fn tag_mate_haplotype(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     best: &mut Option<MateAlignment>,
@@ -640,17 +637,10 @@ pub(crate) fn tag_ref_h2(
     let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
         return;
     };
-    if (m.alt_matches & 0x7F) > 0 && !chr.alt_seq.is_empty() {
-        let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches & 0x7F);
+    if m.alt_matches > 0 && !chr.alt_seq.is_empty() {
+        let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches);
         m.alt_matches -= sub;
         m.core_edits = m.core_edits.saturating_add(sub);
     }
-    if (m.alt_matches & 0x7F) == 0
-        && m.spans_slice().iter().any(|sp| {
-            let i = chr.het_snps.partition_point(|&p| p < sp.start);
-            chr.het_snps.get(i).is_some_and(|&p| p < sp.end)
-        })
-    {
-        m.alt_matches |= 0x80;
-    }
+    (m.hp, m.ps) = mate_haplotype(chr, read, m);
 }

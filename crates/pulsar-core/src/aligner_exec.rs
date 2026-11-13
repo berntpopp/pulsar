@@ -8,9 +8,10 @@ use crate::aligner::{
     VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
 };
 use crate::aligner_denovo::{
-    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
+    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
 };
 use crate::aligner_rescue::is_adapter_3p_at;
+use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
     BestMateTracker, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
     is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
@@ -18,8 +19,10 @@ use crate::aligner_verify::{
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::junction_learn::supports_junction;
+use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
-use crate::quant_diff::{finalize_vcf_variant_calls, record_vcf_snp_obs};
+use crate::quant_vcf_ase::record_vcf_snp_obs;
 use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into,
@@ -337,7 +340,7 @@ fn align_fragment_pair(
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
     if r2.len == 0 {
-        tag_ref_h2(index, r1, &mut m1);
+        tag_mate_haplotype(index, r1, &mut m1);
         return (m1, None);
     }
     let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
@@ -357,8 +360,8 @@ fn align_fragment_pair(
         }
         _ => {}
     }
-    tag_ref_h2(index, r1, &mut m1);
-    tag_ref_h2(index, r2, &mut m2);
+    tag_mate_haplotype(index, r1, &mut m1);
+    tag_mate_haplotype(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {
@@ -422,11 +425,11 @@ fn record_fragment_into_shard(
         for &sp in mate.spans_slice() {
             (spans[s_cnt], s_cnt) = (sp, s_cnt + 1);
         }
-        let unique = mate.nh <= 1;
-        for &jn in mate.junctions_slice() {
-            if !unique && jn.strand == SpliceStrand::NonCanonical {
-                continue; // multi-mapped reads never support a novel non-canonical junction
-            }
+        for &jn in mate
+            .junctions_slice()
+            .iter()
+            .filter(|j| supports_junction(&index.chroms, mate, j))
+        {
             (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
         }
         alt_hits += u16::from(mate.alt_matches & 0x7F);
@@ -540,7 +543,8 @@ fn try_align_oriented(
     let mut tr = BestMateTracker::default();
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
-        if let Some(c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+        if let Some(mut c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+            price_shift(index, read, &mut c);
             observe_mate_cand(&mut tr, c, anchor, cfg);
         }
     }
@@ -555,8 +559,9 @@ fn try_align_oriented(
             break;
         }
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
-            && let Some(cand) = verify_genomic_candidate(index, read, gc, cfg)
+            && let Some(mut cand) = verify_genomic_candidate(index, read, gc, cfg)
         {
+            price_shift(index, read, &mut cand);
             strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
             observe_mate_cand(&mut tr, cand, anchor, cfg);
         }

@@ -97,6 +97,8 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
         edit_distance: 1,
         core_edits: 0,
         alt_matches: 1,
+        hp: 1,
+        ps: 7,
         soft_clipped: 0,
         r_start: 0,
         r_end: 40,
@@ -111,15 +113,15 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let mut spans2 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans2[0] = AlignedSpan::new(340, 376, 36);
     let m2 = MateAlignment {
-        chrom_id: 0,
         is_rc: true,
         nh: 2,
         edit_distance: 2,
         core_edits: 2,
         alt_matches: 0,
+        hp: 0,
+        ps: 0,
         soft_clipped: 2,
         r_start: 2,
-        r_end: 40,
         indel_r_pos: 18,
         indel_delta: 2,
         tier: RealignTier::Tier1AMicroWfa,
@@ -127,16 +129,17 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
         spans: spans2,
         junc_cnt: 0,
         junctions: [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS],
+        ..m1
     };
     let mut spans3 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans3[0] = AlignedSpan::new(500, 543, 40);
     let m3 = MateAlignment {
-        alt_matches: 0x80,
+        hp: 2,
+        ps: 7,
         indel_r_pos: 20,
         indel_delta: 3,
         is_rc: false,
         r_start: 0,
-        r_end: 40,
         soft_clipped: 0,
         spans: spans3,
         ..m2
@@ -369,12 +372,12 @@ fn offline_vcf_gt_mnp_and_gtf_par_transcript_tests() -> std::io::Result<()> {
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
 chr1\t10\t.\tA\tG\t60\tPASS\t.\tGT\t0/0
 chr1\t20\t.\tC\tT\t60\tPASS\t.\tGT\t./.
-chr1\t30\t.\tG\tA\t60\tPASS\t.\tGT\t0|1
+chr1\t30\t.\tG\tA\t60\tPASS\t.\tGT:PS\t0|1:7
 chr1\t40\t.\tT\t*,C\t60\tPASS\t.\tGT\t1/2
 chr1\t45\t.\tG\tA,*\t60\tPASS\t.\tGT\t0/2
 chr1\t48\t.\tC\tG\t10\tLowQual\t.\tGT\t0/1
 chr1\t49\t.\tA\tG\t60\tRNA_EDIT\t.\tGT\t0/1
-chr1\t50\t.\tACG\tATG\t60\t.\t.\tGT\t1|0
+chr1\t50\t.\tACG\tATG\t60\t.\t.\tGT:PS\t1|0:11
 chr1\t60\t.\tACG\tA\t60\tPASS\t.\tGT\t0/1
 chr1\t70\t.\tAT\tA,GT\t60\tPASS\t.
 chr1\t80\t.\tAT\tA,CT\t60\tPASS\t.\tGT\t1/2
@@ -405,6 +408,7 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
         ),
         (Some(&vec![94]), Some(&vec![39, 69, 79]))
     );
+    assert_eq!(vset.phase_set_by_chrom["chr1"], vec![(29, 7), (50, 11)]);
     verify_gtf_par_transcripts(&tmp)
 }
 

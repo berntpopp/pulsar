@@ -326,6 +326,8 @@ pub(crate) fn build_virtual_mate(
         edit_distance: scores.0,
         core_edits: scores.1,
         alt_matches: scores.2,
+        hp: 0,
+        ps: 0,
         soft_clipped: scores.3,
         r_start: u8::try_from(l).unwrap_or(0),
         r_end: u8::try_from(r).unwrap_or(0),

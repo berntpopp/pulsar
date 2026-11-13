@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::aligner_rescue::OverhangHit;
-use crate::splicing::SpliceStrand;
+use crate::splicing::{CandidateJunction, SpliceStrand};
 
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
 pub(crate) type Site = (u32, u32, SpliceStrand);
@@ -111,6 +111,21 @@ fn is_annotated(chr: &IndexedChrom, (_, d, a, _): JuncKey) -> bool {
         .any(|s| s.1 == a)
 }
 
+/// Whether a mate's junction enters the splice tables: a multi-mapped read never supports a novel
+/// junction (STAR/FRASER count unique reads), else paralog copies become recurrent novel junctions
+/// (H7b NBPF, HLA, 10q11 once annotated sites can pair).
+pub(crate) fn supports_junction(
+    chroms: &[IndexedChrom],
+    m: &MateAlignment,
+    jn: &CandidateJunction,
+) -> bool {
+    let key = (m.chrom_id, jn.donor_pos, jn.acceptor_pos, jn.strand);
+    m.nh <= 1
+        || chroms
+            .get(usize::from(m.chrom_id))
+            .is_some_and(|c| is_annotated(c, key))
+}
+
 fn insert_learned(chroms: &mut [IndexedChrom], fresh: &mut [JuncKey]) {
     fresh.sort_unstable();
     for &(c, d, a, s) in fresh.iter() {
@@ -146,6 +161,8 @@ mod tests {
             edit_distance: 0,
             core_edits: 0,
             alt_matches: 0,
+            hp: 0,
+            ps: 0,
             soft_clipped: 0,
             r_start: 0,
             r_end: 0,
@@ -165,6 +182,19 @@ mod tests {
             annotated_acceptors: vec![(900, 100, SpliceStrand::Forward)],
             ..IndexedChrom::default()
         }]
+    }
+
+    #[test]
+    fn multi_mapped_reads_support_only_annotated_junctions() {
+        let idx = chroms();
+        let (novel, ann) = (mate(300, 700, (60, 40)), mate(100, 900, (60, 40)));
+        let multi = |mut m: MateAlignment| {
+            m.nh = 6;
+            m
+        };
+        assert!(supports_junction(&idx, &novel, &novel.junctions[0]));
+        assert!(!supports_junction(&idx, &multi(novel), &novel.junctions[0]));
+        assert!(supports_junction(&idx, &multi(ann), &ann.junctions[0]));
     }
 
     #[test]

@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::aligner::{IndexedChrom, VariantSplicedIndex};
+use crate::aligner::IndexedChrom;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
-use crate::splicing::{AlignedSpan, Fraser2JaccardRow, HaplotypeTag, SpliceStrand};
+use crate::quant_vcf_ase::phase_set;
+use crate::splicing::{Fraser2JaccardRow, SpliceStrand};
 use crate::stats::benjamini_hochberg_fdr;
 pub(crate) use crate::stats::student_t_two_sided_p;
 
@@ -203,82 +204,6 @@ pub struct DifferentialGeneCall {
     pub is_significant_de: bool,
 }
 
-fn collect_overlapped_het_snps(
-    index: &VariantSplicedIndex,
-    chrom_id: u8,
-    spans: &[AlignedSpan],
-    out: &mut [(u32, bool); 8],
-) -> usize {
-    let Some(chr) = index
-        .chroms
-        .get(usize::from(chrom_id))
-        .filter(|c| !c.het_snps.is_empty())
-    else {
-        return 0;
-    };
-    let mut cnt = 0usize;
-    for sp in spans.iter().filter(|s| s.end > s.start) {
-        let lo = chr.het_snps.partition_point(|&p| p < sp.start);
-        let hi = chr.het_snps.partition_point(|&p| p < sp.end);
-        for &p in &chr.het_snps[lo..hi] {
-            if cnt == out.len() {
-                return cnt;
-            }
-            let h2 = chr
-                .alt_seq
-                .get(p as usize)
-                .is_some_and(u8::is_ascii_lowercase);
-            (out[cnt], cnt) = ((p, h2), cnt + 1);
-        }
-    }
-    cnt
-}
-
-/// Record a fragment's `H1`/`H2` allele observation across overlapped VCF SNP sites.
-pub(crate) fn record_vcf_snp_obs(
-    index: &VariantSplicedIndex,
-    chrom_id: u8,
-    spans: &[AlignedSpan],
-    alt_hits: u16,
-    snp_counts: &mut FxHashMap<(u8, u32), (u32, u32)>,
-) -> HaplotypeTag {
-    let mut sites = [(0u32, false); 8];
-    let k = collect_overlapped_het_snps(index, chrom_id, spans, &mut sites);
-    if k == 0 {
-        let has_het = index
-            .chroms
-            .get(usize::from(chrom_id))
-            .is_some_and(|c| !c.het_snps.is_empty());
-        return [HaplotypeTag::Unknown, HaplotypeTag::AltH1][usize::from(!has_het && alt_hits > 0)];
-    }
-    let hits = usize::from(alt_hits);
-    if hits > k {
-        return HaplotypeTag::Unknown;
-    }
-    let n_h1 = sites[..k].iter().filter(|&&(_, h2)| !h2).count();
-    let n_h2 = k - n_h1;
-    for &(pos_0b, alt_on_h2) in &sites[..k] {
-        let is_alt = match () {
-            () if hits == 0 => Some(false),
-            () if hits == k => Some(true),
-            () if n_h1 != n_h2 && hits == n_h1 => Some(!alt_on_h2),
-            () if n_h1 != n_h2 && hits == n_h2 => Some(alt_on_h2),
-            () => None,
-        };
-        if let Some(a) = is_alt {
-            let e = snp_counts.entry((chrom_id, pos_0b)).or_insert((0, 0));
-            (e.0, e.1) = (e.0 + u32::from(!a), e.1 + u32::from(a));
-        }
-    }
-    if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
-        [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(hits == n_h1)]
-    } else if ((n_h2 == 0) ^ (n_h1 == 0)) && (hits == 0 || hits == k) {
-        [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from((hits > 0) ^ (n_h1 == 0))]
-    } else {
-        HaplotypeTag::Unknown
-    }
-}
-
 /// Convert accumulated per-site `(ref_count, alt_count)` observations into sorted [`CalledVariant`] records.
 #[must_use]
 pub(crate) fn finalize_vcf_variant_calls(
@@ -299,7 +224,11 @@ pub(crate) fn finalize_vcf_variant_calls(
                 .get(usize::from(chrom_id))
                 .and_then(|c| Some((*c.ref_seq.get(p)?, *c.alt_bytes().get(p)?)))
                 .unwrap_or((b'N', b'N'));
-            let gt = ["1|0", "0|1"][usize::from(raw_alt.is_ascii_lowercase())];
+            let unphased = chroms
+                .get(usize::from(chrom_id))
+                .is_some_and(|c| c.unphased_het_snps.binary_search(&pos_0b).is_ok());
+            let gt = ["1|0", "0|1", "0/1"]
+                [usize::from(raw_alt.is_ascii_lowercase()) + 2 * usize::from(unphased)];
             CalledVariant {
                 chrom_id,
                 pos_0b,
@@ -307,7 +236,10 @@ pub(crate) fn finalize_vcf_variant_calls(
                 alt_allele: vec![raw_alt.to_ascii_uppercase()],
                 ref_count,
                 alt_count,
-                phase_set_1b: Some(1),
+                phase_set_1b: chroms
+                    .get(usize::from(chrom_id))
+                    .filter(|_| !unphased)
+                    .map(|c| phase_set(c, pos_0b)),
                 genotype: String::from(gt),
                 ..CalledVariant::default()
             }
@@ -364,6 +296,11 @@ pub(crate) fn accumulate_combined_ase(
             }
         }
     }
+    // Fragment haplotype tags (junction ASE) of a gene over several phase sets mix unrelated H1/H2.
+    let mut multi_ps = vec![false; n_genes];
+    for ((g, _), (g2, _)) in phased_blocks.keys().zip(phased_blocks.keys().skip(1)) {
+        multi_ps[*g as usize] |= g == g2;
+    }
     for ((g_idx, _ps), mut sites) in phased_blocks {
         let cand = sum_non_overlapping_phase_block(&mut sites);
         if better(cand, var_ase[g_idx as usize]) {
@@ -373,7 +310,8 @@ pub(crate) fn accumulate_combined_ase(
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|(v, j)| if better(j, v) { j } else { v })
+        .zip(multi_ps)
+        .map(|((v, j), multi)| if !multi && better(j, v) { j } else { v })
         .collect()
 }
 
@@ -666,7 +604,9 @@ fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligner::{IndexContig, IndexSnp};
+    use crate::aligner::{IndexContig, IndexSnp, VariantSplicedIndex};
+    use crate::quant_vcf_ase::record_vcf_snp_obs;
+    use crate::splicing::{AlignedSpan, HaplotypeTag};
 
     #[test]
     fn student_t_quadrature_and_phase_block_representative_spacing() {
