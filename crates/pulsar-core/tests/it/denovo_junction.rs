@@ -2,9 +2,10 @@
 //! split must be found from the read and the genome alone, at intron lengths STAR reaches.
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, MateAlignment, VariantSplicedIndex, align_pair_mates,
+    AlignConfig, IndexContig, IndexTranscript, MateAlignment, VariantSplicedIndex, align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -84,6 +85,37 @@ fn short_far_overhang_is_not_a_junction() {
                 "left={left} strand={strand}"
             );
         }
+    }
+}
+
+/// H13b `65M47648N5M5S`: a 10 bp overhang onto a novel acceptor 500 bp downstream whose first 5
+/// bases also start a far annotated exon. The partial annotated hit (5 bp + 5 bp clip) must not
+/// stop the de novo search that explains the whole overhang.
+#[test]
+fn partial_annotated_hit_does_not_hide_novel_junction() {
+    let (d, a_near, a_far) = (20_000usize, 20_500usize, 60_000usize);
+    let mut s = reference(d, a_far);
+    s[a_near - 2..a_near].copy_from_slice(b"AG");
+    let (head, tail) = s.split_at_mut(a_far);
+    tail[..5].copy_from_slice(&head[a_near..a_near + 5]);
+    tail[5] = if head[a_near + 5] == b'A' { b'C' } else { b'A' };
+    let ctg = IndexContig {
+        name: "c1".into(),
+        seq: s.clone(),
+    };
+    let to_u32 = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![
+            (to_u32(d - 300), to_u32(d)),
+            (to_u32(a_far), to_u32(a_far + 300)),
+        ],
+    };
+    let idx = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+    let want = vec![(to_u32(d), to_u32(a_near))];
+    for (strand, m) in align_split(&idx, &s, (d, a_near), 66).iter().enumerate() {
+        assert_eq!(junctions(m.as_ref()), want, "strand={strand}");
     }
 }
 

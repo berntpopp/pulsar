@@ -186,15 +186,24 @@ fn overhang_qual(len: usize, edits: u8) -> i32 {
     i32::try_from(len).unwrap_or(0) - 4 * i32::from(edits)
 }
 
+/// Skip the de novo search if a GTF/learned hit explains the whole overhang (a partial one, e.g.
+/// `5M` onto a far annotated acceptor + `5S`, must not hide a full-length novel junction).
 #[inline]
 fn skip_denovo_overhang(
     ctx: &CoreContext<'_>,
     core: (usize, usize),
     rem: usize,
-    best_ed: Option<u8>,
+    best: Option<OverhangHit>,
 ) -> bool {
-    let core_len = core.1 - core.0;
-    best_ed.is_some_and(|e| e <= 1)
+    let (core_len, m) = (core.1 - core.0, usize::from(ctx.read.len));
+    let (lo, hi) = best.map_or((0, 0), |h| {
+        if h.r_outer > h.r_inner {
+            (h.r_outer, m)
+        } else {
+            (0, h.r_outer)
+        }
+    });
+    best.is_some_and(|h| h.edits <= 1 && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
         || rem < 5
         || core_len < ctx.min_denovo_core
         || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + ((core_len * 3) >> 7)
@@ -234,7 +243,7 @@ pub(crate) fn rescue_right_overhang(
         ctx,
         (core_l, core_r),
         m.saturating_sub(core_r),
-        best.map(|(_, h)| h.edits),
+        best.map(|(_, h)| h),
     ) {
         try_near_right_overhang(ctx, core_l, core_r, &mut best);
         try_paired_right_overhang(ctx, core_l, core_r, &mut best);
@@ -387,7 +396,7 @@ pub(crate) fn rescue_left_overhang(
             }
         }
     }
-    if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h.edits)) {
+    if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h)) {
         try_near_left_overhang(ctx, core_l, core_r, &mut best);
         try_paired_left_overhang(ctx, core_l, core_r, &mut best);
         try_far_left_overhang(ctx, (core_l, core_r), &mut best);
