@@ -222,7 +222,7 @@ pub(crate) fn rescue_right_overhang(
         if let Ok(b) = usize::try_from(b_i)
             && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), (m - b).min(min_a), true)
             && short_overhang_ok(&hit, m, count_range_ones(&ctx.err_words, b, m), min_a)
-            && let Some(hit) = learned_cost(hit, learned)
+            && let Some(hit) = learned_cost(hit, learned, min_a)
         {
             let qual = overhang_qual(hit.r_outer - b, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
@@ -417,7 +417,7 @@ pub(crate) fn rescue_left_overhang(
         if let Ok(b) = usize::try_from(b_i)
             && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), b.min(min_a), true)
             && short_overhang_ok(&hit, 0, count_range_ones(&ctx.err_words, 0, b), min_a)
-            && let Some(hit) = learned_cost(hit, learned)
+            && let Some(hit) = learned_cost(hit, learned, min_a)
         {
             let qual = overhang_qual(b - hit.r_outer, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
