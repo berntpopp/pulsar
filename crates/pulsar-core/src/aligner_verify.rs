@@ -347,6 +347,17 @@ pub(crate) fn verify_genomic_candidate(
     cand: GenomicCand,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
+    verify_genomic(index, read, cand, cfg, false)
+}
+
+/// [`verify_genomic_candidate`] with the far-intron overhang scan enabled.
+pub(crate) fn verify_genomic(
+    index: &VariantSplicedIndex,
+    read: &PackedRead2Bit,
+    cand: GenomicCand,
+    cfg: &AlignConfig,
+    far_scan: bool,
+) -> Option<MateAlignment> {
     let (chrom_id, diag, anchor_r, is_rc) = (cand.chrom_id, cand.diag1, cand.anchor1, cand.is_rc);
     let chr = index.chroms.get(usize::from(chrom_id))?;
     let m = usize::from(read.len);
@@ -384,6 +395,7 @@ pub(crate) fn verify_genomic_candidate(
         err_words,
         alt_words,
         min_denovo_core: 32,
+        far_scan,
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
     if !best

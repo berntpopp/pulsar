@@ -87,6 +87,7 @@ fn junction_step(ctx: &CoreContext<'_>, mate: &mut MateAlignment, left: bool) ->
         err_words,
         alt_words,
         min_denovo_core: MIN_CHAIN_CORE,
+        far_scan: false,
         ..*ctx
     };
     let hit = if left {

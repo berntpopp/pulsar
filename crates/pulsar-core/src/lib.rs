@@ -18,6 +18,7 @@ mod aligner_long_junc;
 pub mod aligner_long_seed;
 mod aligner_long_split;
 mod aligner_mate;
+mod aligner_overhang_scan;
 mod aligner_rescue;
 mod aligner_site_pair;
 mod aligner_verify;

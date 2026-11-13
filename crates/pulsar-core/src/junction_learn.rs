@@ -17,8 +17,23 @@ use crate::splicing::{CandidateJunction, SpliceStrand};
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
 pub(crate) type Site = (u32, u32, SpliceStrand);
 
-/// Distinct uniquely mapped fragments a novel junction needs before it is learned.
-pub const MIN_LEARN_FRAGMENTS: u16 = 3;
+/// Distinct uniquely mapped fragments a novel `(canonical, non-canonical)` junction needs before it
+/// is learned. One long-anchored read suffices for a canonical motif (as STAR's two-pass inserts
+/// every canonical junction seen in one unique read): H13b hidden junctions are mostly covered by
+/// 1-2 fragments, so a 3-fragment rule left their 5-11 bp overhang reads soft-clipped.
+pub const MIN_LEARN_FRAGMENTS: [u16; 2] = [1, 3];
+/// A longer intron needs more fragments: one more beyond each of these lengths (STAR's 1/2/3-read
+/// gap limits), so a paralog read split across a long false intron is not learned alone.
+const LEARN_INTRON_TIERS: [u32; 3] = [50_000, 100_000, 200_000];
+
+/// Fragments a novel junction needs before it is learned.
+fn learn_need(j: &CandidateJunction) -> u16 {
+    let intron = j.acceptor_pos.saturating_sub(j.donor_pos);
+    let tier = 1 + LEARN_INTRON_TIERS.iter().filter(|&&t| intron > t).count();
+    let base = MIN_LEARN_FRAGMENTS[usize::from(j.strand == SpliceStrand::NonCanonical)];
+    base.max(u16::try_from(tier).unwrap_or(u16::MAX))
+}
+
 /// At least one supporting fragment must anchor this many bases on both sides.
 pub const MIN_LEARN_ANCHOR: u16 = 12;
 
@@ -119,7 +134,7 @@ impl JunctionLearner {
                     }
                     e.0 += 1;
                     e.1 = e.1.max(j.left_anchor.min(j.right_anchor));
-                    if e.0 >= MIN_LEARN_FRAGMENTS && e.1 >= MIN_LEARN_ANCHOR {
+                    if e.0 >= learn_need(j) && e.1 >= MIN_LEARN_ANCHOR {
                         e.0 = u16::MAX;
                         fresh.push(key);
                     }
@@ -179,9 +194,12 @@ mod tests {
     use crate::splicing::CandidateJunction;
 
     fn mate(d: u32, a: u32, anchors: (u16, u16)) -> MateAlignment {
+        mate_st(d, a, anchors, SpliceStrand::NonCanonical)
+    }
+
+    fn mate_st(d: u32, a: u32, anchors: (u16, u16), st: SpliceStrand) -> MateAlignment {
         let mut junctions = MateAlignment::empty_juncs();
-        junctions[0] =
-            CandidateJunction::new(d, a, anchors.0, anchors.1, SpliceStrand::NonCanonical);
+        junctions[0] = CandidateJunction::new(d, a, anchors.0, anchors.1, st);
         MateAlignment {
             chrom_id: 0,
             is_rc: false,
@@ -257,6 +275,26 @@ mod tests {
         let got: Vec<(Site, bool)> = sites_in(gtf, &idx[0].learned_donors, 90, 310).collect();
         assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), [false, true]);
         assert_eq!(sites_in(gtf, &idx[0].learned_donors, 101, 299).count(), 0);
+    }
+
+    #[test]
+    fn one_long_anchored_read_learns_a_canonical_junction() {
+        let mut idx = chroms();
+        let mut l = JunctionLearner::default();
+        let fwd = SpliceStrand::Forward;
+        let short = (Some(mate_st(300, 700, (60, 8), fwd)), None);
+        assert_eq!(l.learn_chunk(&mut idx, &[short]), 0, "anchor < 12");
+        let long = (Some(mate_st(300, 700, (40, 36), fwd)), None);
+        assert_eq!(l.learn_chunk(&mut idx, &[long]), 1);
+        assert_eq!(idx[0].learned_donors, vec![(300, 700, fwd)]);
+        let far = |anchors| (Some(mate_st(1_000, 120_000, anchors, fwd)), None);
+        let both = [far((60, 40)), far((50, 50))];
+        assert_eq!(
+            l.learn_chunk(&mut idx, &both),
+            0,
+            "119 kb intron: 3 fragments"
+        );
+        assert_eq!(l.learn_chunk(&mut idx, &[far((40, 60))]), 1);
     }
 
     #[test]
