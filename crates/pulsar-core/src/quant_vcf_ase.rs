@@ -1,11 +1,20 @@
 //! Per-fragment allele observations at `--vcf` het SNPs (short reads): site counts for gene ASE and
 //! the fragment haplotype tag for junction ASE. Unphased (`0/1`) sites are counted but never orient
-//! a fragment, because their ALT is stored on H1 only for alignment.
+//! a fragment, because their ALT is stored on H1 only for alignment. Neither do sites from two
+//! different VCF phase sets (`FORMAT/PS`), whose H1/H2 labels are unrelated.
 
 use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::splicing::{AlignedSpan, HaplotypeTag};
+
+/// VCF phase set (`FORMAT/PS`) of a phased het SNP; `1` when the VCF gave none (one shared set).
+pub(crate) fn phase_set(chr: &IndexedChrom, pos_0b: u32) -> u32 {
+    let i = chr
+        .het_phase_sets
+        .binary_search_by_key(&pos_0b, |&(p, _)| p);
+    i.map_or(1, |i| chr.het_phase_sets[i].1)
+}
 
 /// Every `(pos, alt_on_h2)` het SNP the spans overlap; no cap, so the whole-fragment ALT count
 /// is always compared against all of the fragment's sites.
@@ -52,10 +61,12 @@ pub(crate) fn record_vcf_snp_obs(
     }
     let n_h1 = sites.clone().filter(|&(_, h2)| !h2).count();
     let n_h2 = k - n_h1;
-    // A partial ALT count is resolved by haplotype orientation, which unphased sites do not have.
-    let unphased = sites
-        .clone()
-        .any(|(p, _)| chr.unphased_het_snps.binary_search(&p).is_ok());
+    // A partial ALT count is resolved by haplotype orientation, which unphased sites lack, and
+    // which sites from different phase sets do not share.
+    let ps0 = sites.clone().next().map(|(p, _)| phase_set(chr, p));
+    let unphased = sites.clone().any(|(p, _)| {
+        chr.unphased_het_snps.binary_search(&p).is_ok() || Some(phase_set(chr, p)) != ps0
+    });
     if unphased && hits != 0 && hits != k {
         return HaplotypeTag::Unknown;
     }
@@ -224,5 +235,33 @@ mod tests {
             dedup(&[20, 60, 70, 120]),
             (1, 1, AlignedSpan::new(0, 100, 100))
         );
+    }
+
+    #[test]
+    fn partial_alt_count_across_phase_sets_is_not_oriented() {
+        let snp = |pos_0b, alt_base| IndexSnp {
+            chrom_id: 0,
+            pos_0b,
+            alt_base,
+        };
+        let ctg = IndexContig {
+            name: "c".into(),
+            seq: vec![b'A'; 64],
+        };
+        let mut idx =
+            VariantSplicedIndex::build(&[ctg], &[snp(4, b'G'), snp(8, b'G'), snp(40, b'g')], &[]);
+        idx.chroms[0].het_phase_sets = vec![(4, 100), (8, 100), (40, 200)];
+        let (spans, mut c) = ([AlignedSpan::new(0, 64, 64)], FxHashMap::default());
+        // One shared set would read 1 ALT as "the H2 site": RefH2. H2 of set 200 is not H2 of set 100.
+        assert_eq!(
+            record_vcf_snp_obs(&idx, 0, &spans, 1, &mut c),
+            HaplotypeTag::Unknown
+        );
+        assert!(c.is_empty());
+        assert_eq!(
+            record_vcf_snp_obs(&idx, 0, &spans, 0, &mut c),
+            HaplotypeTag::Unknown
+        );
+        assert_eq!(c.len(), 3); // all-REF is unambiguous: counted at every site
     }
 }

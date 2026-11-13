@@ -1,4 +1,5 @@
-//! `--vcf` SNPs for the dual-allele index, and the unphased het sites gene ASE must not orient.
+//! `--vcf` SNPs for the dual-allele index, the unphased het sites gene ASE must not orient, and the
+//! phase sets (`FORMAT/PS`) that bound haplotype orientation.
 
 use std::path::Path;
 
@@ -8,11 +9,12 @@ use rustc_hash::FxHashMap;
 
 use crate::real_data::EvalError;
 
-/// Unphased (`0/1`) het SNP positions per contig id, sorted (see `IndexedChrom::unphased_het_snps`).
-pub type UnphasedHets = Vec<(u8, Vec<u32>)>;
+/// Per contig id: sorted unphased (`0/1`) het positions and sorted `(pos, PS)` of phased hets
+/// (see `IndexedChrom::unphased_het_snps` / `het_phase_sets`).
+pub type HetPhasing = Vec<(u8, Vec<u32>, Vec<(u32, u32)>)>;
 
-/// Load VCF biallelic SNPs mapped onto `map` as [`IndexSnp`]s, plus the unphased het positions,
-/// which gene ASE must not orient.
+/// Load VCF biallelic SNPs mapped onto `map` as [`IndexSnp`]s, plus the unphased het positions
+/// (never oriented by gene ASE) and the phase set of each phased het.
 ///
 /// # Errors
 /// Returns [`EvalError`] if the VCF cannot be read.
@@ -20,19 +22,32 @@ pub type UnphasedHets = Vec<(u8, Vec<u32>)>;
 pub fn load_snps(
     vcf: &Path,
     map: &FxHashMap<String, u8>,
-) -> Result<(Vec<IndexSnp>, UnphasedHets), EvalError> {
+) -> Result<(Vec<IndexSnp>, HetPhasing), EvalError> {
     let vcf_set = read_vcf_variants(vcf)?;
-    let mut unphased: UnphasedHets = vcf_set
-        .unphased_het_by_chrom
-        .iter()
-        .filter_map(|(c, v)| {
-            let mut v = v.clone();
+    let chroms = vcf_set.unphased_het_by_chrom.keys();
+    let mut phasing: HetPhasing = chroms
+        .chain(vcf_set.phase_set_by_chrom.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|c| {
+            let mut v = vcf_set
+                .unphased_het_by_chrom
+                .get(c)
+                .cloned()
+                .unwrap_or_default();
+            let mut ps = vcf_set
+                .phase_set_by_chrom
+                .get(c)
+                .cloned()
+                .unwrap_or_default();
             v.sort_unstable();
             v.dedup();
-            Some((*map.get(c)?, v))
+            ps.sort_unstable();
+            ps.dedup_by_key(|e| e.0);
+            Some((*map.get(c)?, v, ps))
         })
         .collect();
-    unphased.sort_unstable_by_key(|(c, _)| *c);
+    phasing.sort_unstable_by_key(|(c, _, _)| *c);
     let has_vcf_chroms = !vcf_set.snps_by_chrom.is_empty();
     let mut snps = Vec::new();
     for (chrom, list) in vcf_set.snps_by_chrom {
@@ -55,14 +70,14 @@ pub fn load_snps(
     if has_vcf_chroms && snps.is_empty() {
         eprintln!("warning: VCF {} had 0 matched FASTA contigs", vcf.display());
     }
-    Ok((snps, unphased))
+    Ok((snps, phasing))
 }
 
-/// Mark the VCF's unphased het SNPs on the built index.
-pub fn set_unphased_hets(index: &mut VariantSplicedIndex, unphased: UnphasedHets) {
-    for (cid, v) in unphased {
+/// Mark the VCF's unphased het SNPs and het phase sets on the built index.
+pub fn set_het_phasing(index: &mut VariantSplicedIndex, phasing: HetPhasing) {
+    for (cid, v, ps) in phasing {
         if let Some(chr) = index.chroms.get_mut(usize::from(cid)) {
-            chr.unphased_het_snps = v;
+            (chr.unphased_het_snps, chr.het_phase_sets) = (v, ps);
         }
     }
 }

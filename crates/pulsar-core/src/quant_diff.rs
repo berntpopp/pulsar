@@ -10,6 +10,7 @@ use crate::aligner::IndexedChrom;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
+use crate::quant_vcf_ase::phase_set;
 use crate::splicing::{Fraser2JaccardRow, SpliceStrand};
 use crate::stats::benjamini_hochberg_fdr;
 pub(crate) use crate::stats::student_t_two_sided_p;
@@ -235,7 +236,10 @@ pub(crate) fn finalize_vcf_variant_calls(
                 alt_allele: vec![raw_alt.to_ascii_uppercase()],
                 ref_count,
                 alt_count,
-                phase_set_1b: (!unphased).then_some(1),
+                phase_set_1b: chroms
+                    .get(usize::from(chrom_id))
+                    .filter(|_| !unphased)
+                    .map(|c| phase_set(c, pos_0b)),
                 genotype: String::from(gt),
                 ..CalledVariant::default()
             }
@@ -292,6 +296,11 @@ pub(crate) fn accumulate_combined_ase(
             }
         }
     }
+    // Fragment haplotype tags (junction ASE) of a gene over several phase sets mix unrelated H1/H2.
+    let mut multi_ps = vec![false; n_genes];
+    for ((g, _), (g2, _)) in phased_blocks.keys().zip(phased_blocks.keys().skip(1)) {
+        multi_ps[*g as usize] |= g == g2;
+    }
     for ((g_idx, _ps), mut sites) in phased_blocks {
         let cand = sum_non_overlapping_phase_block(&mut sites);
         if better(cand, var_ase[g_idx as usize]) {
@@ -301,7 +310,8 @@ pub(crate) fn accumulate_combined_ase(
     var_ase
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
-        .map(|(v, j)| if better(j, v) { j } else { v })
+        .zip(multi_ps)
+        .map(|((v, j), multi)| if !multi && better(j, v) { j } else { v })
         .collect()
 }
 

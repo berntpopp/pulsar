@@ -369,12 +369,12 @@ fn offline_vcf_gt_mnp_and_gtf_par_transcript_tests() -> std::io::Result<()> {
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
 chr1\t10\t.\tA\tG\t60\tPASS\t.\tGT\t0/0
 chr1\t20\t.\tC\tT\t60\tPASS\t.\tGT\t./.
-chr1\t30\t.\tG\tA\t60\tPASS\t.\tGT\t0|1
+chr1\t30\t.\tG\tA\t60\tPASS\t.\tGT:PS\t0|1:7
 chr1\t40\t.\tT\t*,C\t60\tPASS\t.\tGT\t1/2
 chr1\t45\t.\tG\tA,*\t60\tPASS\t.\tGT\t0/2
 chr1\t48\t.\tC\tG\t10\tLowQual\t.\tGT\t0/1
 chr1\t49\t.\tA\tG\t60\tRNA_EDIT\t.\tGT\t0/1
-chr1\t50\t.\tACG\tATG\t60\t.\t.\tGT\t1|0
+chr1\t50\t.\tACG\tATG\t60\t.\t.\tGT:PS\t1|0:11
 chr1\t60\t.\tACG\tA\t60\tPASS\t.\tGT\t0/1
 chr1\t70\t.\tAT\tA,GT\t60\tPASS\t.
 chr1\t80\t.\tAT\tA,CT\t60\tPASS\t.\tGT\t1/2
@@ -405,6 +405,7 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
         ),
         (Some(&vec![94]), Some(&vec![39, 69, 79]))
     );
+    assert_eq!(vset.phase_set_by_chrom["chr1"], vec![(29, 7), (50, 11)]);
     verify_gtf_par_transcripts(&tmp)
 }
 
