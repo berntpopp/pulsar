@@ -170,6 +170,18 @@ fn is_annotated(chr: &IndexedChrom, (_, d, a, _): JuncKey) -> bool {
         .any(|s| s.1 == a)
 }
 
+/// Every junction of `m` is annotated or learned (no de novo junction).
+pub(crate) fn all_junctions_known(chr: &IndexedChrom, m: &MateAlignment) -> bool {
+    m.junctions_slice().iter().all(|j| {
+        let key = (m.chrom_id, j.donor_pos, j.acceptor_pos, j.strand);
+        is_annotated(chr, key)
+            || chr
+                .learned_donors
+                .binary_search(&(key.1, key.2, key.3))
+                .is_ok()
+    })
+}
+
 /// Whether a mate's junction enters the splice tables: a multi-mapped read never supports a novel
 /// junction (STAR/FRASER count unique reads), else paralog copies become recurrent novel junctions
 /// (H7b NBPF, HLA, 10q11 once annotated sites can pair).
