@@ -63,7 +63,7 @@ pub(crate) fn learned_cost(
 }
 
 /// Shortest overhang a known (annotated or learned) junction accepts; below the de novo/anchor
-/// floor (`min_splice_anchor`, 5) only under [`short_overhang_ok`] (STAR's `alignSJDBoverhangMin` idea).
+/// floor (`min_splice_anchor`, 5) only under `short_overhang_ok` (STAR's `alignSJDBoverhangMin` idea).
 pub const MIN_KNOWN_OVERHANG: usize = 3;
 
 /// A known-site overhang shorter than `min_a` must reach the read end exactly, and the unspliced
