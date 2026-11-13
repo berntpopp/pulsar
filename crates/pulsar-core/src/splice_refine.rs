@@ -137,6 +137,25 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     alignments: &mut [Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> SpliceRefineReport {
+    let (snapped_junctions, recovered_microexons, rescued_softclip_overhangs) =
+        refine_long_alignments(index, reads, alignments);
+    let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
+    SpliceRefineReport {
+        snapped_junctions,
+        rescued_softclip_overhangs,
+        recovered_microexons,
+        fusions,
+        circ_rnas,
+    }
+}
+
+/// Stages 1-3 of [`refine_long_cohort_splicing`] (snapping, micro-exons, soft-clip rescue, CIGAR/NM
+/// refresh) without the read-only fusion/`circRNA` re-alignment; returns `(snapped, microexons, rescued)`.
+pub fn refine_long_alignments<S: AsRef<[u8]> + Sync>(
+    index: &VariantSplicedIndex,
+    reads: &[S],
+    alignments: &mut [Option<LongReadAlignment>],
+) -> (usize, usize, usize) {
     let had_cigar: Vec<bool> = alignments
         .iter()
         .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
@@ -161,14 +180,11 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
                 }
             }
         });
-    let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
-    SpliceRefineReport {
+    (
         snapped_junctions,
-        rescued_softclip_overhangs,
         recovered_microexons,
-        fusions,
-        circ_rnas,
-    }
+        rescued_softclip_overhangs,
+    )
 }
 
 /// Stage 1 (`ESPRESSO_C`-style): Snap low-support (`1`-read) noisy junctions within `±10 bp` of a

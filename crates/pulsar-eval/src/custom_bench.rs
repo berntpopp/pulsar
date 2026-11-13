@@ -331,14 +331,14 @@ type BamBatchState = (
 fn append_to_bam_batch(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
-    chunk: &[FastqPair],
+    chunk: &mut Vec<FastqPair>,
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     state: &mut BamBatchState,
 ) -> Result<(), EvalError> {
     if spec.out_bam.is_none() && spec.out_cram.is_none() {
         return Ok(());
     }
-    state.0.extend_from_slice(chunk);
+    state.0.append(chunk); // move, not clone: the chunk is not used after this
     state.1.extend_from_slice(mates);
     if state.0.len() > MAX_IN_MEMORY_BAM_PAIRS {
         if let Some(cram_p) = &spec.out_cram {
@@ -491,7 +491,7 @@ fn stream_align_and_write_outputs(
     let mut stream = PairedStreamState::new(&spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
-    let mut on_chunk = |chunk: &[FastqPair]| -> Result<(), EvalError> {
+    let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
         reject_long_reads_for_packed_outputs(spec, chunk)?;
         let bufs = (&mut pairs_2bit, &mut mates);
         align_stream_chunk(&mut stream, index, chunk, &spec.align_cfg, bufs);
@@ -526,6 +526,8 @@ fn stream_align_and_write_outputs(
     if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam_state.2) {
         w.finish().map_err(|s| io_file_err(bam_p, s))?;
     }
+    // Freeing up to 25M buffered pairs (3 heap blocks each) takes seconds; do it off the critical path.
+    std::thread::spawn(move || drop((bam_state.0, bam_state.1)));
     Ok((stream.finish(index, &spec.align_cfg), accs))
 }
 

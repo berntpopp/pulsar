@@ -392,15 +392,17 @@ impl SpliceTensorShard {
         tile[(pos & TILE_MASK) as usize] += val;
     }
 
-    /// Merge another thread-local [`SpliceTensorShard`] into `self` in place.
-    pub(crate) fn merge_from(&mut self, other: &Self) {
-        for (&k, &acc) in &other.junctions {
+    /// Merge the keys of `other` with `key % parts == part` into `self` (`(0, 1)` merges all), so
+    /// disjoint partitions of thread-local shards merge in parallel.
+    pub(crate) fn merge_part_from(&mut self, other: &Self, part: u64, parts: u64) {
+        for (&k, &acc) in other.junctions.iter().filter(|(k, _)| k.0 % parts == part) {
             let dst = self.junctions.entry(k).or_default();
             dst.split += acc.split;
             dst.h1_alt += acc.h1_alt;
             dst.h2_ref += acc.h2_ref;
         }
-        for (&tk, src_tile) in &other.delta_tiles {
+        let tiles = other.delta_tiles.iter();
+        for (&tk, src_tile) in tiles.filter(|(tk, _)| u64::from(tk.1) % parts == part) {
             let dst_tile = self
                 .delta_tiles
                 .entry(tk)
@@ -442,7 +444,7 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
         delta_tiles: FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher),
     };
     for sh in shards {
-        acc.merge_from(sh);
+        acc.merge_part_from(sh, 0, 1);
     }
     let (mut junctions, mut merged_deltas) = (acc.junctions, acc.delta_tiles);
     // STAR-like stricter support: novel REF-non-canonical junctions need >= 3 unique split reads.
