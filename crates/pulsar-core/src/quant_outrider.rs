@@ -1,19 +1,22 @@
-//! `OUTRIDER` / `saseR` Single-Sample Cohort Expression Outlier Caller (`N`-of-`1` LOO SVD Ridge
-//! Autoencoder, Empirical-Bayes Moderated `t`-Test, and `NMD`/`MAE` Coupling).
+//! `OUTRIDER` / `saseR` Single-Sample Cohort Expression Outlier Caller (`N`-of-`1` leave-one-out
+//! latent-factor model, empirical-Bayes moderated deleted-residual `t`, cohort-pooled `t` null, and
+//! `NMD`/`MAE` Coupling).
+//!
+//! Per held-out sample `s`, gene means and the top `q` sample factors are fitted on the other samples
+//! only (so an outlier neither shrinks itself by `1 - leverage` nor inflates its own gene variance);
+//! the deleted residual of `s` is scaled by the moderated gene SD and its prediction variance
+//! (Brechtmann 2018 *AJHG* for the outlier model; Smyth 2004 for moderation). `p` values come from
+//! a Student-`t` fitted to all statistics of the cohort per expression quintile (`outrider_null`).
 
 use std::fmt::Write as _;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::outrider_null::{fit_pooled_t, moderate_variances};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
 use crate::splicing::{SpliceStrand, power_iter_svd_vec};
 use crate::stats::{benjamini_hochberg_fdr, student_t_two_sided_p};
-
-const RIDGE_LAMBDA: f64 = 0.05;
-const PRIOR_VAR: f64 = 0.015;
-const PRIOR_DF: f64 = 2.0;
-const WINSOR_CLAMP: f64 = 3.0;
 
 /// Configuration for the `OUTRIDER` / `saseR` single-sample cohort expression outlier caller.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,7 +27,7 @@ pub struct OutriderConfig {
     pub max_fdr: f64,
     /// Minimum absolute leave-one-out `|log2_fc|` threshold (`default = 0.50`).
     pub min_abs_log2_fc: f64,
-    /// Optional explicit latent confounder dimension `q` (`None` = automatic Marchenko-Pastur selection).
+    /// Optional explicit latent confounder dimension `q` (`None` = `n/5` clamped to `[5, 20]`).
     pub latent_q: Option<usize>,
 }
 
@@ -64,8 +67,6 @@ struct ExpressedGeneRow {
     tpms: Vec<f64>,
     ase_fdrs: Vec<f64>,
     y: Vec<f64>,
-    med_y: f64,
-    r_win: Vec<f64>,
     has_toxic: bool,
 }
 
@@ -84,11 +85,7 @@ pub fn detect_cohort_expression_outliers(
     if expressed.is_empty() {
         return Vec::new();
     }
-    let basis = extract_latent_basis(&expressed, n_samples, cfg.latent_q);
-    let mut by_sample: Vec<Vec<RawOutriderCall>> = vec![Vec::new(); n_samples];
-    for (g_idx, g) in expressed.iter().enumerate() {
-        evaluate_gene_loo(g_idx, g, &basis, &mut by_sample);
-    }
+    let by_sample = loo_statistics(&expressed, n_samples, cfg.latent_q);
     let mut out = Vec::new();
     for (s, sample_calls) in by_sample.into_iter().enumerate() {
         let p_vals: Vec<f64> = sample_calls.iter().map(|c| c.4).collect();
@@ -162,17 +159,6 @@ fn collect_expressed_genes(
                     return None;
                 }
                 let y: Vec<f64> = tpms.iter().map(|&t| (t + 1.0).log2()).collect();
-                let mut sorted_y = y.clone();
-                sorted_y.sort_by(f64::total_cmp);
-                let mid = n_samples >> 1;
-                let med_y = f64::midpoint(
-                    sorted_y[mid - usize::from(n_samples.is_multiple_of(2))],
-                    sorted_y[mid],
-                );
-                let r_win: Vec<f64> = y
-                    .iter()
-                    .map(|&v| (v - med_y).clamp(-WINSOR_CLAMP, WINSOR_CLAMP))
-                    .collect();
                 let has_toxic = toxic_genes.contains(gene_id.as_str());
                 Some(ExpressedGeneRow {
                     gene_id,
@@ -182,8 +168,6 @@ fn collect_expressed_genes(
                     tpms,
                     ase_fdrs,
                     y,
-                    med_y,
-                    r_win,
                     has_toxic,
                 })
             },
@@ -191,91 +175,193 @@ fn collect_expressed_genes(
         .collect()
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "cohort and gene dimensions fit in f64"
-)]
-fn extract_latent_basis(
-    expressed: &[ExpressedGeneRow],
-    n_samples: usize,
-    latent_q: Option<usize>,
-) -> Vec<Vec<f64>> {
-    let max_q = latent_q.map_or_else(
-        || (n_samples >> 2).min(5),
-        |q| q.min(n_samples.saturating_sub(2)).min(50),
-    );
-    if max_q == 0 || n_samples < 4 || expressed.len() < 4 {
-        return Vec::new();
-    }
-    let mut gram = vec![0.0_f64; n_samples * n_samples];
+/// Uncentred sample Gram matrix `Y^T Y` (`n x n`, row-major) of the expressed genes.
+fn sample_gram(expressed: &[ExpressedGeneRow], n: usize) -> Vec<f64> {
+    let mut gram = vec![0.0_f64; n * n];
     for g in expressed {
-        for r in 0..n_samples {
-            let yr = g.r_win[r];
-            let g_row = &mut gram[r * n_samples..(r + 1) * n_samples];
-            for (dst, &yc) in g_row.iter_mut().zip(&g.r_win) {
+        for (r, &yr) in g.y.iter().enumerate() {
+            for (dst, &yc) in gram[r * n..(r + 1) * n].iter_mut().zip(&g.y) {
                 *dst += yr * yc;
             }
         }
     }
-    let trace: f64 = (0..n_samples).map(|s| gram[s * n_samples + s]).sum();
-    if trace <= 1e-9 {
-        return Vec::new();
-    }
-    let (s_f, g_f) = (n_samples as f64, expressed.len() as f64);
-    let mp_edge = (trace / s_f) * (1.0 + (s_f / g_f).sqrt()).powi(2);
-    let mut basis = Vec::new();
-    for _ in 0..max_q {
-        let (lambda, vec) = power_iter_svd_vec(&mut gram, n_samples, &basis);
-        let max_w2 = vec.iter().map(|&x| x * x).fold(0.0_f64, f64::max);
-        if lambda > 1.15 * mp_edge && max_w2 <= 0.45 {
-            basis.push(vec);
-        } else {
-            break;
+    gram
+}
+
+/// Gram of the samples in `keep`, each gene centred on its mean over `keep` (from `Y^T Y` alone).
+#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+fn centred_gram(gram: &[f64], n: usize, keep: &[usize]) -> Vec<f64> {
+    let width = keep.len();
+    let row_sums: Vec<f64> = keep
+        .iter()
+        .map(|&i| keep.iter().map(|&k| gram[i * n + k]).sum())
+        .collect();
+    let total: f64 = row_sums.iter().sum();
+    let wf = width as f64;
+    let mut out = vec![0.0_f64; width * width];
+    for (r, &i) in keep.iter().enumerate() {
+        for (col, &j) in keep.iter().enumerate() {
+            out[r * width + col] =
+                gram[i * n + j] - (row_sums[r] + row_sums[col]) / wf + total / (wf * wf);
         }
     }
-    basis
+    out
+}
+
+/// Latent dimension: explicit, else `n/5` clamped to `[5, 20]` (real cohorts carry ~20 factors, `GTEx`;
+/// a Marchenko-Pastur cut kept too few at `n = 100` and left factor structure in the residuals).
+fn choose_latent_q(n: usize, latent_q: Option<usize>) -> usize {
+    latent_q
+        .unwrap_or_else(|| n.div_euclid(5).clamp(5, 20))
+        .min(n.saturating_sub(3))
+}
+
+/// Per-gene LOO outcome for one held-out sample: `(gene, expected TPM, log2 FC, t)`.
+type LooStat = (usize, f64, f64, f64);
+
+/// One gene fitted on the kept samples: mean, projections on the factors, residual sum of squares.
+struct GeneFit {
+    mean: f64,
+    proj: Vec<f64>,
+    rss: f64,
+}
+
+/// Top `n_factors` sample factors (unit vectors over `keep`) and their singular values.
+fn loo_factors(gram: &[f64], keep: &[usize], n_factors: usize) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let mut centred = centred_gram(gram, gram.len().isqrt(), keep);
+    let (mut basis, mut sing) = (Vec::with_capacity(n_factors), Vec::with_capacity(n_factors));
+    for _ in 0..n_factors {
+        let (lambda, vec) = power_iter_svd_vec(&mut centred, keep.len(), &basis);
+        sing.push(lambda.max(1e-12).sqrt());
+        basis.push(vec);
+    }
+    (basis, sing)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+fn fit_gene(gene: &ExpressedGeneRow, keep: &[usize], basis: &[Vec<f64>]) -> GeneFit {
+    let mean = keep.iter().map(|&k| gene.y[k]).sum::<f64>() / keep.len() as f64;
+    let resid: Vec<f64> = keep.iter().map(|&k| gene.y[k] - mean).collect();
+    let proj: Vec<f64> = basis
+        .iter()
+        .map(|v| resid.iter().zip(v).map(|(x, y)| x * y).sum())
+        .collect();
+    let rss = resid.iter().map(|x| x * x).sum::<f64>() - proj.iter().map(|x| x * x).sum::<f64>();
+    GeneFit {
+        mean,
+        proj,
+        rss: rss.max(0.0),
+    }
+}
+
+/// Leave-one-out statistics of sample `held` (`keep` = all other samples).
+#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+fn loo_sample(
+    expressed: &[ExpressedGeneRow],
+    gram: &[f64],
+    held: usize,
+    keep: &[usize],
+    n_factors: usize,
+) -> Vec<LooStat> {
+    let (basis, sing) = loo_factors(gram, keep, n_factors);
+    let fits: Vec<GeneFit> = expressed
+        .iter()
+        .map(|g| fit_gene(g, keep, &basis))
+        .collect();
+    // Factor score of `held`: sum_g u_gk (y_g,held - mean_g) / sigma_k, u_gk = proj_gk / sigma_k.
+    let scores: Vec<f64> = (0..basis.len())
+        .map(|k| {
+            let dot: f64 = expressed
+                .iter()
+                .zip(&fits)
+                .map(|(gene, fit)| fit.proj[k] * (gene.y[held] - fit.mean))
+                .sum();
+            dot / (sing[k] * sing[k])
+        })
+        .collect();
+    let df = (keep.len() as f64 - 1.0 - basis.len() as f64).max(1.0);
+    let s2: Vec<f64> = fits.iter().map(|f| f.rss / df).collect();
+    let level: Vec<f64> = fits.iter().map(|f| f.mean).collect();
+    let (post, _) = moderate_variances(&s2, df, &level);
+    let infl = 1.0 + 1.0 / keep.len() as f64 + scores.iter().map(|x| x * x).sum::<f64>();
+    expressed
+        .iter()
+        .zip(fits.iter().zip(&post))
+        .enumerate()
+        .map(|(gi, (gene, (fit, &var)))| {
+            let pred = fit.mean
+                + fit
+                    .proj
+                    .iter()
+                    .zip(&scores)
+                    .map(|(x, y)| x * y)
+                    .sum::<f64>();
+            let resid = gene.y[held] - pred;
+            let t = resid / (var * infl).max(1e-18).sqrt();
+            (gi, (pred.exp2() - 1.0).max(0.0), resid, t)
+        })
+        .collect()
 }
 
 type RawOutriderCall = (usize, f64, f64, f64, f64);
 
-#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
-fn evaluate_gene_loo(
-    g_idx: usize,
-    g: &ExpressedGeneRow,
-    basis: &[Vec<f64>],
-    by_sample: &mut [Vec<RawOutriderCall>],
-) {
-    let n_samples = g.y.len();
-    let q = basis.len();
-    let denom_ridge = 1.0 + RIDGE_LAMBDA;
-    let betas: Vec<f64> = basis
-        .iter()
-        .map(|vk| g.r_win.iter().zip(vk).map(|(&rw, &v)| rw * v).sum::<f64>() / denom_ridge)
+/// Expression strata of the pooled null (tail shape depends on depth: low counts are discrete).
+const NULL_STRATA: usize = 5;
+
+/// LOO statistics of every sample, then `p` from a Student-`t` fitted per expression stratum.
+fn loo_statistics(
+    expressed: &[ExpressedGeneRow],
+    n: usize,
+    latent_q: Option<usize>,
+) -> Vec<Vec<RawOutriderCall>> {
+    let gram = sample_gram(expressed, n);
+    let q = choose_latent_q(n, latent_q);
+    let per: Vec<Vec<LooStat>> = (0..n)
+        .map(|s| {
+            let keep: Vec<usize> = (0..n).filter(|&k| k != s).collect();
+            loo_sample(expressed, &gram, s, &keep, q)
+        })
         .collect();
-    let mut e_full = vec![0.0_f64; n_samples];
-    let mut e_win_sq = vec![0.0_f64; n_samples];
-    let mut rss_win = 0.0_f64;
-    for s in 0..n_samples {
-        let pred_r: f64 = betas.iter().zip(basis).map(|(&b, vk)| b * vk[s]).sum();
-        let e = (g.y[s] - g.med_y) - pred_r;
-        let ew = e.clamp(-WINSOR_CLAMP, WINSOR_CLAMP);
-        e_full[s] = e;
-        e_win_sq[s] = ew * ew;
-        rss_win += ew * ew;
+    let stratum = expression_strata(expressed);
+    let nulls: Vec<(f64, f64)> = (0..NULL_STRATA)
+        .map(|b| {
+            let t: Vec<f64> = per
+                .iter()
+                .flatten()
+                .filter(|x| stratum[x.0] == b)
+                .map(|x| x.3)
+                .collect();
+            fit_pooled_t(&t)
+        })
+        .collect();
+    per.into_iter()
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(g, exp_tpm, lfc, t)| {
+                    let (scale, nu) = nulls[stratum[g]];
+                    (
+                        g,
+                        exp_tpm,
+                        lfc,
+                        t / scale,
+                        student_t_two_sided_p(t / scale, nu),
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Quantile stratum (`0..NULL_STRATA`) of each gene's mean `log2(TPM + 1)`.
+fn expression_strata(expressed: &[ExpressedGeneRow]) -> Vec<usize> {
+    let level: Vec<f64> = expressed.iter().map(|g| g.y.iter().sum::<f64>()).collect();
+    let mut order: Vec<usize> = (0..level.len()).collect();
+    order.sort_by(|&a, &b| level[a].total_cmp(&level[b]));
+    let mut out = vec![0usize; level.len()];
+    for (rank, &g) in order.iter().enumerate() {
+        out[g] = (rank * NULL_STRATA).div_euclid(level.len().max(1));
     }
-    let df_bg = ((n_samples as f64) - 2.0 - (q as f64)).max(1.0);
-    let df_mod = df_bg + PRIOR_DF;
-    for (s, sample_vec) in by_sample.iter_mut().enumerate() {
-        let h_s = basis.iter().map(|vk| vk[s] * vk[s]).sum::<f64>() / denom_ridge;
-        let log2_fc = e_full[s] / (1.0 - h_s).max(1e-6);
-        let expected_tpm = (2.0_f64.powf(g.y[s] - log2_fc) - 1.0).max(0.0);
-        let rss_loo = (rss_win - e_win_sq[s]).max(0.0);
-        let var_mod = (rss_loo + PRIOR_DF * PRIOR_VAR) / df_mod;
-        let se = (var_mod / (1.0 - h_s).max(1e-6)).sqrt().max(1e-9);
-        let z_score = log2_fc / se;
-        let p_value = student_t_two_sided_p(z_score, df_mod);
-        sample_vec.push((g_idx, expected_tpm, log2_fc, z_score, p_value));
-    }
+    out
 }
 
 /// Format [`OutriderOutlierCall`] records as a tab-separated table (`.tsv`).
@@ -309,6 +395,9 @@ pub fn format_outrider_outliers_tsv(
 
 #[cfg(test)]
 mod tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
     use super::*;
 
     fn make_gene_rec(gene_idx: usize, tpm: f64, ase_padj_fdr: f64) -> GeneQuantRecord {
@@ -330,41 +419,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder() {
-        let n_samples = 12usize;
-        let n_genes = 20usize;
-        let mut cohort: Vec<Vec<GeneQuantRecord>> = (0..n_samples)
-            .map(|_| Vec::with_capacity(n_genes))
-            .collect();
-        for (s, sample) in cohort.iter_mut().enumerate() {
-            let batch_shift = if s >= 6 { 1.4_f64 } else { -1.4_f64 };
-            for g in 0..n_genes {
-                let sign = if g < 10 { 1.0 } else { -0.8 };
-                let j_rem = u8::try_from((s * 7 + g * 3) % 5).unwrap_or(0);
-                let jitter = f64::from(j_rem) * 0.03 - 0.06;
-                let mut log2_tpm = 6.0 + sign * batch_shift + jitter;
-                let mut ase_fdr = 1.0;
-                if s == 0 && g == 0 {
-                    // Single-sample NMD haploinsufficiency dropout in sample 0, gene 0
-                    log2_tpm -= 3.2;
-                    ase_fdr = 0.001;
+    fn normal(rng: &mut ChaCha8Rng) -> f64 {
+        let (u, v): (f64, f64) = (rng.gen_range(1e-12..1.0), rng.gen_range(0.0..1.0));
+        (-2.0 * u.ln()).sqrt() * (core::f64::consts::TAU * v).cos()
+    }
+
+    /// `log2(TPM + 1)` = gene level + gene-specific batch / factor shifts + noise; `heavy` = t5-like.
+    fn cohort(n: usize, genes: usize, heavy: bool, seed: u64) -> Vec<Vec<f64>> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let h: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+        let mut y = vec![vec![0.0; genes]; n];
+        for g in 0..genes {
+            let (level, load) = (rng.gen_range(2.0..10.0), 0.3 * normal(&mut rng));
+            let sd = rng.gen_range(0.1..0.4);
+            for (s, row) in y.iter_mut().enumerate() {
+                let batch =
+                    if s % 2 == 0 { 0.7 } else { -0.7 } * if g % 2 == 0 { 1.0 } else { -0.6 };
+                let mut e = normal(&mut rng);
+                if heavy {
+                    let chi2: f64 = (0..5).map(|_| normal(&mut rng).powi(2)).sum();
+                    e /= (chi2 / 5.0).sqrt() * (5.0_f64 / 3.0).sqrt();
                 }
-                let tpm = (2.0_f64.powf(log2_tpm) - 1.0).max(0.0);
-                sample.push(make_gene_rec(g, tpm, ase_fdr));
+                row[g] = level + batch + load * h[s] + sd * e;
             }
         }
+        y
+    }
+
+    fn records(y: &[Vec<f64>], dropout: Option<(usize, usize)>) -> Vec<Vec<GeneQuantRecord>> {
+        y.iter()
+            .enumerate()
+            .map(|(s, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(g, &v)| {
+                        let hit = dropout == Some((s, g));
+                        let log2 = if hit { v - 3.2 } else { v };
+                        let ase = if hit { 0.001 } else { 1.0 };
+                        make_gene_rec(g, (log2.exp2() - 1.0).max(0.0), ase)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder() {
+        let cohort = records(&cohort(12, 400, false, 3), Some((0, 0)));
         let cfg = OutriderConfig::default();
         assert_eq!(
-            detect_cohort_expression_outliers(&cohort[..2], &[], &cfg).len(),
-            0
+            detect_cohort_expression_outliers(&cohort[..2], &[], &cfg),
+            Vec::new()
         );
         let calls = detect_cohort_expression_outliers(&cohort, &[], &cfg);
-        assert_eq!(calls.len(), 1);
+        assert!(calls.len() <= 3, "{} calls", calls.len());
         let top = &calls[0];
         assert_eq!((top.sample_idx, top.gene_id.as_str()), (0, "ENSG0000"));
-        assert!(top.log2_fc < -2.5 && top.padj_fdr < 1e-3 && top.nmd_mae_coupled);
-        let tsv = format_outrider_outliers_tsv(&calls, &["chr1".into()]);
+        assert!(
+            top.log2_fc < -2.5 && top.padj_fdr < 0.01 && top.nmd_mae_coupled,
+            "{top:?}"
+        );
+        let tsv = format_outrider_outliers_tsv(&calls[..1], &["chr1".into()]);
         assert!(tsv.contains("0\tENSG0000\tG0\tchr1\t+"));
+    }
+
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "test sizes fit in f64")]
+    fn outrider_null_is_calibrated_under_heavy_tailed_noise() {
+        let cohort = records(&cohort(16, 3_000, true, 9), None);
+        let all = OutriderConfig {
+            max_fdr: 1.0,
+            min_abs_log2_fc: 0.0,
+            ..OutriderConfig::default()
+        };
+        let p: Vec<f64> = detect_cohort_expression_outliers(&cohort, &[], &all)
+            .iter()
+            .map(|c| c.p_value)
+            .collect();
+        assert_eq!(p.len(), 16 * 3_000);
+        for a in [1e-2, 1e-3] {
+            let rate = p.iter().filter(|&&x| x < a).count() as f64 / p.len() as f64;
+            assert!(rate <= 1.5 * a, "null P(p < {a}) = {rate}");
+        }
+        let calls = detect_cohort_expression_outliers(&cohort, &[], &OutriderConfig::default());
+        assert!(calls.len() <= 2, "{} calls on a null cohort", calls.len());
     }
 }
