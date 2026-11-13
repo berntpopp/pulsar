@@ -16,6 +16,7 @@ use pulsar_core::coverage::{
     CoverageAccumulator, build_disjoint_exons, format_bedgraph, format_disjoint_exon_tsv,
     format_region_coverage_tsv,
 };
+use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::QcAccumulator;
 use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
@@ -470,7 +471,7 @@ fn reject_long_reads_for_packed_outputs(
 
 fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
-    index: &VariantSplicedIndex,
+    index: &mut VariantSplicedIndex,
     snps: &[IndexSnp],
 ) -> Result<StreamOut, EvalError> {
     let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
@@ -480,7 +481,9 @@ fn stream_align_and_write_outputs(
         .as_deref()
         .map(|p| open_sam_writer(p, &index.chroms, rg, pg).map(|w| (p, w)))
         .transpose()?;
-    let chr_names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
+    let chr_names: Vec<String> = index.chroms.iter().map(|c| c.name.clone()).collect();
+    let chr_names: Vec<&str> = chr_names.iter().map(String::as_str).collect();
+    let mut learner = JunctionLearner::default();
     let mut accs = init_stream_accumulators(spec, index, snps);
     let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
     let mut stream = PairedStreamState::new(&spec.align_cfg);
@@ -499,7 +502,10 @@ fn stream_align_and_write_outputs(
             &mates,
             (&chr_names, rg_id.as_deref()),
         )?;
-        append_to_bam_batch(spec, index, chunk, &mates, &mut bam_state)
+        append_to_bam_batch(spec, index, chunk, &mates, &mut bam_state)?;
+        // Junctions learned here help later chunks only, so output is thread-count independent.
+        learner.learn_chunk(&mut index.chroms, &mates);
+        Ok(())
     };
     for (r1_p, r2_p) in &spec.fastq_pairs {
         for_each_paired_fastq_chunk_with_ids(r1_p, r2_p, 16_384, &mut on_chunk)?;
@@ -669,7 +675,7 @@ fn build_bench_report(
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
-    let loaded = load_or_build_spliced_index_with_mode(
+    let mut loaded = load_or_build_spliced_index_with_mode(
         &spec.fasta,
         spec.gtf.as_deref(),
         spec.vcf.as_deref(),
@@ -677,7 +683,7 @@ pub fn run_custom_genome_benchmark(
         (spec.primary_only, spec.low_mem),
     )?;
     let t1 = Instant::now();
-    let (summary, accs) = stream_align_and_write_outputs(spec, &loaded.index, &loaded.snps)?;
+    let (summary, accs) = stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
     let q_recs =
