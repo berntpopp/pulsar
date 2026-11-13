@@ -26,6 +26,8 @@ pub(crate) struct GenomicCand {
     pub(crate) anchor1: u16,
     pub(crate) diag2: i64,
     pub(crate) anchor2: u16,
+    /// Seeds were complete enough to pair far annotated sites (`aligner_site_pair`).
+    pub(crate) pair_sites: bool,
 }
 
 impl GenomicCand {
@@ -43,6 +45,7 @@ impl GenomicCand {
             anchor1: d1.1,
             diag2: d2.0,
             anchor2: d2.1,
+            pair_sites: true,
         }
     }
 }
@@ -396,6 +399,7 @@ pub(crate) fn verify_genomic(
         alt_words,
         min_denovo_core: 32,
         far_scan,
+        pair_sites: cand.pair_sites,
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
     if !best

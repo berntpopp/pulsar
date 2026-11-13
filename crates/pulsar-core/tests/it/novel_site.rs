@@ -167,3 +167,54 @@ fn deletion_ending_at_donor_stays_a_deletion() {
         );
     }
 }
+
+/// A germline insertion that adds one copy of a tandem repeat running across the donor (HG002
+/// `chr2:189486890 C>CTTTCT` in `(TTTTC)n`) reads like a donor shift onto the next `GT`, but the
+/// exon already ends in that unit: it stays "annotated junction + insertion" (the site shift
+/// signature is evidence only when the exon is not k-periodic there).
+#[test]
+fn tandem_repeat_insertion_at_donor_stays_an_insertion() {
+    let mut s = reference();
+    let (don, acc) = (EXON_A.1 as usize, EXON_B.0 as usize);
+    s[don - 5..don + 12].copy_from_slice(b"GTAAGGTAAGGTAAGTA"); // exon ..GTAAG | GTAAG GTAAG TA..
+    let idx = index(&s);
+    for left in [30usize, 50, 64] {
+        let seq = [&s[don - left..don], b"GTAAG", &s[acc..acc + 95 - left]].concat();
+        let q = [b'I'; 100];
+        for r1 in [
+            PackedRead2Bit::from_ascii(&seq, &q),
+            PackedRead2Bit::from_ascii(&seq, &q).revcomp(),
+        ] {
+            let r2 = PackedRead2Bit::from_ascii(&[], &[]);
+            let m = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
+                .0
+                .unwrap();
+            let (juncs, n_indels, _) = summary(&m);
+            assert_eq!(
+                (juncs, n_indels),
+                (vec![(EXON_A.1, EXON_B.0)], 1),
+                "left={left}"
+            );
+        }
+    }
+}
+
+/// Segmental duplication: when part of the read's exon core is a > 32-copy repeat, its seeds are
+/// dropped and the source copy may be missing from the candidates, so a far annotated-site pairing
+/// must not turn the read into a confident novel junction (H7b NBPF `chr1:145293376-145295566`).
+#[test]
+fn far_site_pairing_is_off_when_seeds_hit_a_high_copy_repeat() {
+    let mut s = reference();
+    let d = EXON_A.1 as usize;
+    let unit = s[d - 70..d - 30].to_vec();
+    for c in 0..40 {
+        let at = 5_000 + c * 300;
+        s[at..at + unit.len()].copy_from_slice(&unit);
+    }
+    let idx = index(&s);
+    let skip = (EXON_A.1, EXON_C.0);
+    for left in [80usize, 83] {
+        let got = align_split(&idx, &s, skip, left).map(|m| summary(&m).0);
+        assert_ne!(got, Some(vec![skip]), "left={left}");
+    }
+}
