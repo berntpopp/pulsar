@@ -19,8 +19,9 @@ use crate::aligner_verify::{
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
-use crate::quant_diff::{finalize_vcf_variant_calls, record_vcf_snp_obs};
+use crate::quant_vcf_ase::record_vcf_snp_obs;
 use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into,

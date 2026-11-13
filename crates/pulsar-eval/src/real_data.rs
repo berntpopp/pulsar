@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexLimitError, IndexSnp, IndexTranscript, VariantSplicedIndex,
+    AlignConfig, IndexContig, IndexLimitError, IndexTranscript, VariantSplicedIndex,
     align_paired_batch,
 };
 use pulsar_core::quant::QuantTranscript;
@@ -19,7 +19,6 @@ use pulsar_io::error::IoError;
 use pulsar_io::fasta::read_fasta;
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
-use pulsar_io::vcf::read_vcf_variants;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +29,7 @@ use crate::truth_eval::{
     JunctionSetComparison, LocusAgreementMetrics, compute_junction_set_comparison,
     compute_locus_agreement,
 };
+pub use crate::vcf_snps::{load_snps, set_unphased_hets};
 
 /// Error during `H5` real data evaluation.
 #[derive(Debug, thiserror::Error)]
@@ -312,38 +312,6 @@ pub fn load_mapped_gtf(
     load_transcripts(gtf_path, cname_map).map(|(txs, _)| txs)
 }
 
-/// Load VCF biallelic SNPs mapped onto `map` as [`IndexSnp`]s.
-///
-/// # Errors
-/// Returns [`EvalError`] if the VCF cannot be read.
-#[expect(clippy::implicit_hasher, clippy::print_stderr, reason = "VCF loader")]
-pub fn load_snps(vcf: &Path, map: &FxHashMap<String, u8>) -> Result<Vec<IndexSnp>, EvalError> {
-    let vcf_set = read_vcf_variants(vcf)?;
-    let has_vcf_chroms = !vcf_set.snps_by_chrom.is_empty();
-    let mut snps = Vec::new();
-    for (chrom, list) in vcf_set.snps_by_chrom {
-        if let Some(&cid) = map.get(&chrom) {
-            let hom = vcf_set.hom_alt_by_chrom.get(&chrom);
-            snps.extend(list.into_iter().map(|(pos_0b, _, alt)| {
-                let flag = if hom.is_some_and(|v| v.binary_search(&pos_0b).is_ok()) {
-                    pulsar_core::aligner::HOM_ALT_FLAG
-                } else {
-                    0
-                };
-                IndexSnp {
-                    chrom_id: cid,
-                    pos_0b,
-                    alt_base: alt | flag,
-                }
-            }));
-        }
-    }
-    if has_vcf_chroms && snps.is_empty() {
-        eprintln!("warning: VCF {} had 0 matched FASTA contigs", vcf.display());
-    }
-    Ok(snps)
-}
-
 fn load_annotated_index(
     contigs: &[IndexContig],
     gtf_p: &Path,
@@ -351,10 +319,11 @@ fn load_annotated_index(
 ) -> Result<(VariantSplicedIndex, usize, usize, f64), EvalError> {
     let map = build_chrom_lookup(contigs);
     let (txs, _) = load_transcripts(gtf_p, &map)?;
-    let snps = vcf_p.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
+    let (snps, unphased) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
     let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
     let t0 = Instant::now();
-    let index = VariantSplicedIndex::try_build(contigs, &snps, &txs)?;
+    let mut index = VariantSplicedIndex::try_build(contigs, &snps, &txs)?;
+    set_unphased_hets(&mut index, unphased);
     Ok((index, tx_cnt, snp_cnt, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
