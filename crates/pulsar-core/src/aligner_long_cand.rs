@@ -15,7 +15,10 @@ use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{LongReadAlignment, tidy_locus_anchors};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
-use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, rescue_terminal_splices};
+use crate::aligner_long_cigar::{
+    count_exact, orient_seq, poly_tail_bounds, rescue_terminal_splices,
+};
+use crate::seq::SYNCMER_K;
 
 /// Minimum aligned query span (bp) of a whole-genome primary alignment.
 pub(crate) const MIN_WG_ALIGNED_QUERY: u32 = 40;
@@ -35,6 +38,9 @@ const SUPPORT_DIAG: i64 = 32;
 const SUPPORT_READ: u32 = 200;
 /// Ambiguous (repeated in the read) k-mer marker.
 const AMBIGUOUS: u32 = u32::MAX;
+/// Read bases compared beyond a short window-seed anchor, and the matches that extend it.
+const VWIN_EXT: usize = 12;
+const VWIN_EXT_MIN: usize = 10;
 
 /// Chain `anchors` on `chrom_id` into a scored candidate (chain score + aligned-span bonus).
 pub(crate) fn chain_candidate(
@@ -45,8 +51,9 @@ pub(crate) fn chain_candidate(
     cfg: &AlignConfig,
 ) -> Option<LongReadAlignment> {
     let chr = index.chroms.get(usize::from(chrom_id))?;
+    let anchors = verify_window_anchors(&chr.ref_seq, oriented, anchors);
     let (spans, junctions, (q_start, q_end), score) =
-        chain_locus_anchors(chr, oriented, anchors, cfg)?;
+        chain_locus_anchors(chr, oriented, &anchors, cfg)?;
     let mut c = LongReadAlignment::default();
     (c.chrom_id, c.is_rc, c.q_start, c.q_end) = (chrom_id, is_rc, q_start, q_end.max(q_start));
     (c.start, c.end) = (
@@ -59,6 +66,41 @@ pub(crate) fn chain_candidate(
     }
     c.chain_score += i32::try_from(c.q_end.saturating_sub(c.q_start) >> 4).unwrap_or(0);
     Some(c)
+}
+
+/// Window-seed anchors are exact only over their exon-segment overlap (`len < 21`): extend each along
+/// its diagonal where the read keeps matching (`>= VWIN_EXT_MIN` of `VWIN_EXT` bases per side), and
+/// drop one still shorter than a majority seed, i.e. a 1-10 bp spill onto an exon the read does not
+/// continue into.
+fn verify_window_anchors(ref_seq: &[u8], read: &[u8], anchors: &[LongAnchor]) -> Vec<LongAnchor> {
+    let fits = |r: usize, g: usize| {
+        read.get(r..r + VWIN_EXT)
+            .zip(ref_seq.get(g..g + VWIN_EXT))
+            .is_some_and(|(x, y)| count_exact(x, y) >= VWIN_EXT_MIN)
+    };
+    let ext = u32::try_from(VWIN_EXT).unwrap_or(0);
+    let verify = |a: LongAnchor| {
+        let (r, g, len) = (a.r_pos as usize, a.g_pos as usize, usize::from(a.len));
+        let right = fits(r + len, g + len);
+        let left = r >= VWIN_EXT && g >= VWIN_EXT && fits(r - VWIN_EXT, g - VWIN_EXT);
+        let total = len + VWIN_EXT * (usize::from(left) + usize::from(right));
+        (total * 2 > SYNCMER_K).then(|| LongAnchor {
+            r_pos: a.r_pos - ext * u32::from(left),
+            g_pos: a.g_pos - ext * u32::from(left),
+            len: u8::try_from(total.min(SYNCMER_K)).unwrap_or(a.len),
+            ..a
+        })
+    };
+    anchors
+        .iter()
+        .filter_map(|&a| {
+            if a.is_vwin && usize::from(a.len) < SYNCMER_K {
+                verify(a)
+            } else {
+                Some(a)
+            }
+        })
+        .collect()
 }
 
 /// Highest chain score (first wins ties) and the runner-up score (`0` floor) for `MAPQ`.
@@ -324,5 +366,26 @@ mod tests {
         let exact = local_window_anchors(&g, &g[100..300], (0, 1_000));
         assert_eq!((exact.len(), exact[0].r_pos, exact[0].g_pos), (1, 0, 100));
         assert_eq!(usize::from(exact[0].len), 200);
+    }
+
+    #[test]
+    fn short_window_anchor_is_kept_only_where_the_read_continues() {
+        let g = pseudo_genome(4_000);
+        // Spliced read: exon 1000..1050, then exon 3000..3050 from read position 50.
+        let read = [&g[1_000..1_050], &g[3_000..3_050]].concat();
+        let a = |r_pos, g_pos, len| LongAnchor {
+            r_pos,
+            g_pos,
+            is_vwin: true,
+            len,
+        };
+        let out = verify_window_anchors(
+            &g,
+            &read,
+            &[a(35, 1_035, 15), a(50, 3_000, 2), a(50, 2_000, 2)],
+        );
+        // The donor-side 15-bp seed extends upstream; a 2-bp spill the read continues into becomes a
+        // 14-bp anchor; a 2-bp chance spill onto another exon is dropped.
+        assert_eq!(out, [a(23, 1_023, 21), a(50, 3_000, 14)]);
     }
 }

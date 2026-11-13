@@ -33,8 +33,6 @@ const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
 /// anchor per read base on the true locus, and thinning one locus but not a competing one under-scores
 /// it, so the cap only bites on reads `> ~5 kb`.
 const MAX_LOCUS_ANCHORS: usize = 2048;
-/// Min bases of a virtual-window seed on one segment to anchor the read there (chance match 4^-5).
-const MIN_VWIN_SEG_OVERLAP: u16 = 5;
 /// Primary seed positions per kb of read below which a read is treated as high-error (~6%
 /// divergence: `1000 / 7 * 0.94^21`) and always seeded densely as well.
 const MIN_PRIMARY_SEEDS_PER_KB: usize = 40;
@@ -526,9 +524,9 @@ pub(crate) fn append_record_anchors(
             .min(tpl_pos.saturating_add(k_u16))
             .saturating_sub(tpl_pos.max(seg.tpl_offset));
         // A seed spanning a window junction is an exact match of only `overlap` bases on each
-        // segment: a 1-2 bp spill onto the next exon matches by chance, and as a 21-bp anchor it
-        // chained an intronic pseudoexon read onto another transcript's acceptor.
-        if overlap >= MIN_VWIN_SEG_OVERLAP {
+        // segment (`verify_window_anchors` extends or drops the short ones): as a 21-bp anchor, a
+        // chance 1-2 bp spill chained an intronic pseudoexon read onto another transcript's acceptor.
+        if overlap > 0 {
             let t_ref = tpl_pos.clamp(seg.tpl_offset, seg_end.saturating_sub(1));
             let r_ref = i64::from(r_pos) + i64::from(t_ref) - i64::from(tpl_pos);
             if let Ok(r_usize) = usize::try_from(r_ref)
