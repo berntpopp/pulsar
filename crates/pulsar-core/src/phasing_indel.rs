@@ -12,7 +12,6 @@ use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
-use crate::phasing_model::{PSEUDO_LONG_STRANDED, is_pseudo_long_score};
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
@@ -55,26 +54,26 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
     cfg: &PhasingConfig,
 ) -> Vec<DiscoveredRnaIndel> {
-    let per_read: Vec<Vec<(IndelKey, SpliceStrand)>> = oriented_reads
+    let per_read: Vec<ReadScan> = oriented_reads
         .par_iter()
         .zip(alignments.par_iter())
         .map(|(read, aln_opt)| {
-            let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15) else {
-                return Vec::new();
-            };
-            let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
-                return Vec::new();
-            };
-            let strand = infer_read_tx_strand(chr, aln);
-            let mut hits = Vec::new();
-            scan_read_indel_windows(chr, read.as_ref(), aln, strand, &mut hits);
-            hits
+            let mut scan = ReadScan::default();
+            if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+                && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
+            {
+                let strand = infer_read_tx_strand(chr, aln);
+                scan_read_indel_windows(chr, read.as_ref(), aln, strand, &mut scan);
+            }
+            scan
         })
         .collect();
 
     let mut raw_events: FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>> = FxHashMap::default();
-    for (r_idx, hits) in per_read.into_iter().enumerate() {
-        for (key, strand) in hits {
+    let mut walked = Vec::with_capacity(per_read.len());
+    for (r_idx, scan) in per_read.into_iter().enumerate() {
+        walked.extend(scan.walked);
+        for (key, strand) in scan.hits {
             let list = raw_events.entry(key).or_default();
             if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
                 list.push((r_idx, strand));
@@ -88,7 +87,7 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
         .filter(|(_, alt_reads)| alt_reads.len() >= min_alt)
         .collect();
     cands.sort_by_key(|(a, _)| (a.chrom_id, a.pos_0b));
-    let covs = compute_candidate_coverages(&cands, alignments);
+    let covs = compute_candidate_coverages(&cands, &walked);
     let mut out: Vec<DiscoveredRnaIndel> = cands
         .into_par_iter()
         .zip(covs)
@@ -100,6 +99,10 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
     out
 }
 
+/// Indel-only ALT floor: with honest `DP` (`#331`), `ALT = 2` long-read indels are almost all read
+/// errors (H9A: 0 TP / 80 FP at `ALT >= 3` vs 2 TP / ~2.7k candidates at `ALT >= 2`).
+const MIN_INDEL_ALT: u32 = 3;
+
 fn genotype_indel_candidate(
     key: IndelKey,
     alt_reads: &[(usize, SpliceStrand)],
@@ -108,7 +111,7 @@ fn genotype_indel_candidate(
     cfg: &PhasingConfig,
 ) -> Option<DiscoveredRnaIndel> {
     let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
-    if alt_cnt < cfg.min_alt_count {
+    if alt_cnt < cfg.min_alt_count.max(MIN_INDEL_ALT) {
         return None;
     }
     let (mut fwd, mut rev) = (0u32, 0u32);
@@ -153,12 +156,19 @@ fn genotype_indel_candidate(
     })
 }
 
+/// Window events plus the `(chrom, start, end)` spans the 9-mer walk verified (`DP`, `#331`).
+#[derive(Default)]
+struct ReadScan {
+    hits: Vec<(IndelKey, SpliceStrand)>,
+    walked: Vec<(u8, usize, usize)>,
+}
+
 fn scan_read_indel_windows(
     chr: &IndexedChrom,
     seq: &[u8],
     aln: &LongReadAlignment,
     strand: SpliceStrand,
-    hits: &mut Vec<(IndelKey, SpliceStrand)>,
+    out: &mut ReadScan,
 ) {
     let ref_seq = &chr.ref_seq;
     let mut q_cursor = aln.q_start as usize;
@@ -171,7 +181,7 @@ fn scan_read_indel_windows(
             q_cursor = q_next_span;
             continue;
         }
-        let is_first = s_idx == 0 && !is_pseudo_long_score(aln.dp_score);
+        let is_first = s_idx == 0;
         let Some(mut q_cur) = anchor_start(ref_seq, seq, span.start as usize, q_cursor, is_first)
         else {
             q_cursor = q_next_span;
@@ -201,14 +211,15 @@ fn scan_read_indel_windows(
                 (ref_seq, seq),
                 ((r_cur + 9, r_next), (q_cur + 9, q_next)),
                 strand,
-                hits,
+                &mut out.hits,
             );
+            match out.walked.last_mut() {
+                Some(w) if w.2 >= r_cur => w.2 = r_next + 9,
+                _ => out.walked.push((aln.chrom_id, r_cur, r_next + 9)),
+            }
             (r_cur, q_cur) = (r_next, q_next);
         }
-        q_cursor = [
-            (q_cur + r_end.saturating_sub(r_cur)).min(seq.len()),
-            q_next_span,
-        ][usize::from(is_pseudo_long_score(aln.dp_score))];
+        q_cursor = (q_cur + r_end.saturating_sub(r_cur)).min(seq.len());
     }
 }
 
@@ -246,14 +257,23 @@ fn find_shifted_next_anchor(
         if seq[q_expected..q_expected + 9].eq_ignore_ascii_case(probe) {
             return Some((r_target, q_expected));
         }
+        // A shift the reference itself repeats (tandem repeat of period `delta`) is a lock-on onto
+        // the next repeat unit after a read error, not an indel (`#330`).
+        let ref_has = |r: usize| {
+            ref_seq
+                .get(r..r + 9)
+                .is_some_and(|w| w.eq_ignore_ascii_case(probe))
+        };
         for delta in 1..=15usize {
             if q_expected + delta + 9 <= seq.len()
                 && seq[q_expected + delta..q_expected + delta + 9].eq_ignore_ascii_case(probe)
+                && !ref_has(r_target + delta)
             {
                 return Some((r_target, q_expected + delta));
             }
             if q_expected >= delta + q_cur + 9
                 && seq[q_expected - delta..q_expected - delta + 9].eq_ignore_ascii_case(probe)
+                && !ref_has(r_target - delta)
             {
                 return Some((r_target, q_expected - delta));
             }
@@ -376,54 +396,23 @@ fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[u8]) -> boo
     false
 }
 
-fn add_aln_cand_cov(
-    cands: &[(IndelKey, Vec<(usize, SpliceStrand)>)],
-    aln: &LongReadAlignment,
-    acc: &mut [u32],
-) {
-    for s in &aln.spans {
-        let (lo, hi) = (s.start.saturating_add(8), s.end.saturating_sub(8));
-        if lo >= hi {
-            continue;
-        }
-        let i0 = cands.partition_point(|(k, _)| (k.chrom_id, k.pos_0b) < (aln.chrom_id, lo));
-        for (off, (k, _)) in cands[i0..].iter().enumerate() {
-            if k.chrom_id != aln.chrom_id || k.pos_0b >= hi {
-                break;
-            }
-            acc[i0 + off] += 1;
-        }
-    }
-}
-
 fn compute_candidate_coverages(
     cands: &[(IndelKey, Vec<(usize, SpliceStrand)>)],
-    alignments: &[Option<LongReadAlignment>],
+    walked: &[(u8, usize, usize)],
 ) -> Vec<u32> {
-    if cands.is_empty() {
-        return Vec::new();
-    }
-    let n = cands.len();
-    alignments
-        .par_iter()
-        .fold(
-            || vec![0u32; n],
-            |mut acc, aln_opt| {
-                if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15) {
-                    add_aln_cand_cov(cands, aln, &mut acc);
-                }
-                acc
-            },
-        )
-        .reduce(
-            || vec![0u32; n],
-            |mut a, b| {
-                for (x, y) in a.iter_mut().zip(b) {
-                    *x += y;
-                }
-                a
-            },
-        )
+    // Intervals covering `p` = starts `<= p` minus ends `<= p` (earlier contigs cancel out).
+    let mut starts: Vec<_> = walked.iter().map(|&(c, lo, _)| (c, lo)).collect();
+    let mut ends: Vec<_> = walked.iter().map(|&(c, _, hi)| (c, hi)).collect();
+    starts.par_sort_unstable();
+    ends.par_sort_unstable();
+    cands
+        .iter()
+        .map(|(k, _)| {
+            let p = (k.chrom_id, k.pos_0b as usize);
+            let n = starts.partition_point(|&s| s <= p) - ends.partition_point(|&e| e <= p);
+            u32::try_from(n).unwrap_or(u32::MAX)
+        })
+        .collect()
 }
 
 fn resolve_indel_phase(
@@ -484,9 +473,6 @@ pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) 
                 return st;
             }
         }
-    }
-    if aln.dp_score == PSEUDO_LONG_STRANDED {
-        return [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(aln.is_rc)];
     }
     SpliceStrand::Unknown
 }
@@ -557,10 +543,15 @@ mod tests {
             (&b"CATG"[..], &b"C"[..])
         );
 
-        let alt_reads = [(0usize, SpliceStrand::Unknown), (1, SpliceStrand::Forward)];
+        let alt_reads = [
+            (0usize, SpliceStrand::Unknown),
+            (1, SpliceStrand::Forward),
+            (2, SpliceStrand::Unknown),
+        ];
         let tags = [
             Some((100, HaplotypeTag::AltH1)),
             Some((100, HaplotypeTag::RefH2)),
+            None,
         ];
         let indel = genotype_indel_candidate(key, &alt_reads, 6, &tags, &PhasingConfig::default())
             .expect("indel passes genotype thresholds");
@@ -600,8 +591,9 @@ mod tests {
             spans: vec![AlignedSpan::new(0, 120, 110)],
             ..LongReadAlignment::default()
         };
-        let mut hits = Vec::new();
-        scan_read_indel_windows(&idx.chroms[0], &seq, &aln, SpliceStrand::Forward, &mut hits);
+        let mut scan = ReadScan::default();
+        scan_read_indel_windows(&idx.chroms[0], &seq, &aln, SpliceStrand::Forward, &mut scan);
+        let hits = scan.hits;
         assert!(
             !hits.iter().any(|(k, _)| k.pos_0b == 24),
             "must not emit misplaced indel at r_cur + 8 (pos 24): {hits:?}"
