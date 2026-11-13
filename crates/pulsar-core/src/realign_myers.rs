@@ -382,7 +382,7 @@ pub fn best_range_indel_split(
 ) -> Option<(usize, usize)> {
     let (r_lo, r_hi) = range;
     if r_hi > 64 * ew_l.len() {
-        return None; // past the read's bitplanes: an inconsistent caller range, never a valid split
+        return None; // past the read's bitplanes (a 192-bp tile with an off-by-indel caller range)
     }
     let b_min = r_lo + 4;
     let b_max = r_hi.checked_sub(ins + 4)?;
