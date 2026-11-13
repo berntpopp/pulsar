@@ -13,6 +13,7 @@ use crate::aligner::IndexedChrom;
 use crate::aligner_long_cand::local_window_anchors;
 use crate::aligner_long_chain::LongAnchor;
 use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
+use crate::aligner_long_gapdp::{global_affine_score, splice_split_dp};
 use crate::splice_motif::canonical_motif_score;
 use crate::splicing::SpliceStrand;
 
@@ -38,7 +39,8 @@ const GAP_EXON_DIAG_TOL: i64 = 16;
 const FLANK_DIAG_TOL: i64 = 30;
 
 /// Intron between `left` and `right`: the annotated / known-site candidate `known` when no other
-/// split can out-score it, else the best re-aligned of `known`, the de novo split and the exact split.
+/// split can out-score it, else the best re-aligned of `known`, the de novo split and the banded
+/// splice-aware split.
 pub(crate) fn pick_intron(
     chr: &IndexedChrom,
     seq: &[u8],
@@ -57,11 +59,7 @@ pub(crate) fn pick_intron(
     if known.is_some_and(|k| (k.0, k.1) == (denovo.0, denovo.1)) {
         return denovo;
     }
-    let cands = [
-        known,
-        Some(denovo),
-        exact_split_candidate(chr, seq, left, right),
-    ];
+    let cands = [known, Some(denovo), splice_split_dp(chr, seq, left, right)];
     choose_intron(
         chr,
         seq,
@@ -144,65 +142,18 @@ fn same_alignment(ref_seq: &[u8], x: Intron, y: Intron) -> bool {
         && ref_seq.get(lo..hi) == ref_seq.get(lo + len..hi + len)
 }
 
-/// Ungapped split between the two cluster diagonals with the best mismatch + motif + annotation
-/// score: the exact junction of a low-error read even when its reference motif is non-canonical.
-fn exact_split_candidate(
-    chr: &IndexedChrom,
-    seq: &[u8],
-    left: (u32, u32),
-    right: (u32, u32),
-) -> Option<Intron> {
-    let (q0, q1, _, _) = split_window(chr, seq, left, right)?;
-    let (dl, dr) = (diag(left), diag(right));
-    if dr - dl < i64::from(MIN_INTRON_BP) {
-        return None;
-    }
-    let mism = |q: usize, dg: i64| {
-        let g = on_diag(q, dg)?;
-        Some(u32::from(!seq[q].eq_ignore_ascii_case(chr.ref_seq.get(g)?)))
-    };
-    // suffix[k] = right-diagonal mismatches of read[q0 + k..q1].
-    let mut suffix = vec![0u32; q1 - q0 + 1];
-    for q in (q0..q1).rev() {
-        suffix[q - q0] = suffix[q - q0 + 1] + mism(q, dr)?;
-    }
-    // The junction lies between the two clusters (inside their overlap when anchors overlap it).
-    let (lo, hi) = (left.0.min(right.0) as usize, left.0.max(right.0) as usize);
-    let (mut left_mm, mut best) = (0u32, None::<(i32, Intron)>);
-    for q in q0..=q1 {
-        if q < lo || q > hi {
-            left_mm += if q < q1 { mism(q, dl)? } else { 0 };
-            continue;
-        }
-        let (d, a) = (
-            u32::try_from(on_diag(q, dl)?).ok()?,
-            u32::try_from(on_diag(q, dr)?).ok()?,
-        );
-        let st = canonical_motif_score(&chr.ref_seq, d as usize, a as usize).1;
-        let mm = i32::try_from(left_mm + suffix[q - q0]).unwrap_or(i32::MAX);
-        let s = junction_prior(chr, (d, a, st)) - 6 * mm;
-        if best.is_none_or(|b| s > b.0) {
-            best = Some((s, (d, a, st)));
-        }
-        if q < q1 {
-            left_mm += mism(q, dl)?;
-        }
-    }
-    best.map(|b| b.1)
-}
-
 /// Genome position of read position `q` on diagonal `d`.
 fn on_diag(q: usize, d: i64) -> Option<usize> {
     usize::try_from(i64::try_from(q).ok()? + d).ok()
 }
 
 #[inline]
-fn diag((r, g): (u32, u32)) -> i64 {
+pub(crate) fn diag((r, g): (u32, u32)) -> i64 {
     i64::from(g) - i64::from(r)
 }
 
 /// `(q0, q1, t0, t1)`: read window around the gap, with genome bounds on the flanking diagonals.
-fn split_window(
+pub(crate) fn split_window(
     chr: &IndexedChrom,
     seq: &[u8],
     (r1, g1): (u32, u32),
@@ -221,7 +172,7 @@ fn split_window(
 }
 
 /// Global banded alignment score of `read[q0..q1]` against `ref[t0..d] + ref[a..t1]`.
-fn window_score(
+pub(crate) fn window_score(
     chr: &IndexedChrom,
     seq: &[u8],
     (q0, q1, t0, t1): (usize, usize, usize, usize),
@@ -235,46 +186,8 @@ fn window_score(
     Some(global_affine_score(&seq[q0..q1], &t))
 }
 
-/// Score-only global Gotoh alignment (match +2, mismatch -4, gap `-4 - 2 * len`), banded to
-/// `|len(q) - len(t)| + 16` around the end-to-end diagonal: both window ends sit on exact anchors.
-fn global_affine_score(query: &[u8], target: &[u8]) -> i32 {
-    const NEG: i32 = -(1 << 29);
-    let (rows, cols) = (query.len(), target.len());
-    let band = rows.abs_diff(cols) + 16;
-    let gap = |len: usize| -4 - 2 * i32::try_from(len).unwrap_or(1 << 27);
-    // `best[col]`: best score of the current row; `vert[col]`: best ending in a query-base gap.
-    let (mut best, mut vert) = (vec![NEG; cols + 1], vec![NEG; cols + 1]);
-    for (col, cell) in best.iter_mut().enumerate().take(band.min(cols) + 1) {
-        *cell = if col == 0 { 0 } else { gap(col) };
-    }
-    for row in 1..=rows {
-        let (lo, hi) = (row.saturating_sub(band), (row + band).min(cols));
-        // `diag` = H[row-1][col-1], `left` = H[row][col-1] (out of band left of `lo`).
-        let mut diag = if lo == 0 { NEG } else { best[lo - 1] };
-        let (mut left, mut horiz) = (NEG, NEG);
-        if lo == 0 {
-            (diag, best[0]) = (best[0], if row <= band { gap(row) } else { NEG });
-            left = best[0];
-        }
-        for col in lo.max(1)..=hi {
-            let up = best[col];
-            vert[col] = (up - 6).max(vert[col] - 2);
-            horiz = (left - 6).max(horiz - 2);
-            let same = query[row - 1].eq_ignore_ascii_case(&target[col - 1]);
-            let sub = diag + if same { 2 } else { -4 };
-            diag = up;
-            best[col] = sub.max(horiz).max(vert[col]);
-            left = best[col];
-        }
-        if hi < cols {
-            best[hi + 1..].fill(NEG);
-        }
-    }
-    best[cols]
-}
-
 /// Annotated-site bonus minus motif penalty (an annotated intron keeps its motif unpenalised).
-fn junction_prior(chr: &IndexedChrom, (d, a, _): Intron) -> i32 {
+pub(crate) fn junction_prior(chr: &IndexedChrom, (d, a, _): Intron) -> i32 {
     let has = |v: &[Intron], p: u32| {
         v.get(v.partition_point(|x| x.0 < p))
             .is_some_and(|x| x.0 == p)
@@ -334,7 +247,7 @@ pub(crate) fn fill_intron_gaps(chr: &IndexedChrom, seq: &[u8], chain: &mut Vec<L
 
 /// The densest same-diagonal group of `local` away from both flank diagonals, kept only if it
 /// matches its read bases better than an ungapped extension of either flanking exon.
-fn gap_exon_anchors(
+pub(crate) fn gap_exon_anchors(
     chr: &IndexedChrom,
     seq: &[u8],
     mut local: Vec<LongAnchor>,

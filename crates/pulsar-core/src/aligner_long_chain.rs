@@ -3,6 +3,7 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long_cigar::count_exact;
+use crate::aligner_long_gapdp::bridge_novel_exon;
 use crate::aligner_long_split::{fill_intron_gaps, pick_intron};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
@@ -425,6 +426,15 @@ fn resolve_exon_chain_junctions(
             continue;
         }
         let (d, a, st) = snap_or_refine_single_intron(chr, seq, (r1, g1), (r2, g2));
+        if let Some((j1, j2)) = bridge_novel_exon(chr, seq, (r1, g1), (r2, g2), (d, a, st))
+            && cur_g_start < j1.0
+        {
+            push_span(&mut spans, cur_g_start, j1.0);
+            push_span(&mut spans, j1.1, j2.0);
+            raw_juncs.extend([j1, j2]);
+            cur_g_start = j2.1;
+            continue;
+        }
         if cur_g_start < d && d < a {
             push_span(&mut spans, cur_g_start, d);
             raw_juncs.push((d, a, st));

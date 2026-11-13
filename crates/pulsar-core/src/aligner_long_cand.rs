@@ -177,7 +177,26 @@ fn for_each_kmer(seq: &[u8], mut f: impl FnMut(usize, u32)) {
 pub(crate) fn local_window_anchors(
     ref_seq: &[u8],
     read: &[u8],
+    window: (u32, u32),
+) -> Vec<LongAnchor> {
+    local_runs(ref_seq, read, window, true)
+}
+
+/// [`local_window_anchors`] without the support filter: every maximal exact run, for callers
+/// that validate candidates by alignment.
+pub(crate) fn local_window_runs(
+    ref_seq: &[u8],
+    read: &[u8],
+    window: (u32, u32),
+) -> Vec<LongAnchor> {
+    local_runs(ref_seq, read, window, false)
+}
+
+fn local_runs(
+    ref_seq: &[u8],
+    read: &[u8],
     (g_lo, g_hi): (u32, u32),
+    supported_only: bool,
 ) -> Vec<LongAnchor> {
     let mut table: FxHashMap<u32, u32> = FxHashMap::default();
     for_each_kmer(read, |r, k| {
@@ -203,7 +222,11 @@ pub(crate) fn local_window_anchors(
     }
     drop_window_repeats(&mut hits, read.len());
     let runs = merge_diagonal_runs(&mut hits);
-    let mut out = keep_supported_runs(&runs);
+    let mut out = if supported_only {
+        keep_supported_runs(&runs)
+    } else {
+        runs.into_iter().map(|r| r.1).collect()
+    };
     out.sort_unstable();
     out
 }

@@ -13,6 +13,7 @@ pub mod aligner_long;
 mod aligner_long_cand;
 mod aligner_long_chain;
 pub mod aligner_long_cigar;
+mod aligner_long_gapdp;
 mod aligner_long_junc;
 pub mod aligner_long_seed;
 mod aligner_long_split;
