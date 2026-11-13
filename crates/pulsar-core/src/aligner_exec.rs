@@ -12,7 +12,7 @@ use crate::aligner_overhang_scan::far_rescue;
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
-    BestMateTracker, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
+    BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
     is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
     top_virtual_diagonals, verify_genomic_candidate, verify_virtual_candidate,
 };
@@ -106,6 +106,9 @@ struct AlignScratch {
     g_hits: Vec<(u8, u16, u32)>,
     v_hits: Vec<(u32, i32, u16)>,
     opp_hits: Vec<(u16, u16, u32)>,
+    /// A seed was dropped as a > `MAX_SEED_OCCURRENCES`-copy repeat: the candidate loci may miss
+    /// the read's source copy.
+    repeat_capped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -565,6 +568,10 @@ fn try_align_oriented(
         if votes < min_votes || (strong_multi_seed && votes <= 1 && votes < top_votes) {
             break;
         }
+        let gc = GenomicCand {
+            pair_sites: !scratch.repeat_capped,
+            ..gc
+        };
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
             && let Some(mut cand) = verify_genomic_candidate(index, read, gc, cfg)
         {

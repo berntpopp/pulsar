@@ -17,6 +17,7 @@ pub(super) fn collect_seed_hits(
     scratch.g_hits.clear();
     scratch.v_hits.clear();
     scratch.opp_hits.clear();
+    scratch.repeat_capped = false;
     if scratch.syncmers.is_empty() {
         return;
     }
@@ -31,6 +32,7 @@ pub(super) fn collect_seed_hits(
         let q = ProbeQuery::new(sm.canonical_hash, 0, true);
         let _ = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
         if is_excessive_genomic_repeat(&scratch.raw_hits, MAX_SEED_OCCURRENCES) {
+            scratch.repeat_capped = true;
             continue;
         }
         #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]

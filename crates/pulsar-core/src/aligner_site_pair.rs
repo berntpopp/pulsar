@@ -7,6 +7,11 @@
 //! penalty rules are the de novo ones (`>= 12` bp beyond 2.5 kb), so a pairing is only easier to
 //! find, never cheaper to accept. The reverse error, an indel placed at an annotated junction
 //! where a shifted (novel) site explains the read, is priced in [`price_shift`].
+//!
+//! Pairing is off for a read with a seed dropped as a high-copy repeat (`CoreContext::pair_sites`):
+//! in segmental duplications (NBPF/chr1q21, chr10q11) its overhang matches a paralogous annotated
+//! exon exactly, and with the source copy missing from the candidates a pairing turned a multi-mapped
+//! read into a unique MAPQ 60 false junction (H7b `chr1:145293376-145295566`, truth NBPF26).
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_denovo::DE_NOVO_INTRON_PENALTY;
@@ -62,6 +67,9 @@ pub(crate) fn try_paired_right_overhang(
     core_r: usize,
     best: &mut Option<(i32, OverhangHit)>,
 ) {
+    if !ctx.pair_sites {
+        return;
+    }
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     // The GTF rescue window: microhomology lets the core run past the annotated donor.
@@ -100,6 +108,9 @@ pub(crate) fn try_paired_left_overhang(
     core_r: usize,
     best: &mut Option<(i32, OverhangHit)>,
 ) {
+    if !ctx.pair_sites {
+        return;
+    }
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_lo = core_l.saturating_sub(4).max(MIN_PAIR_OVERHANG);
     let b_hi = (core_l + SITE_SLACK).min(core_r.saturating_sub(min_a));
@@ -137,6 +148,10 @@ pub(crate) fn try_paired_left_overhang(
 /// ending at a donor reads exactly like an inward site shift (HG002: +337 recurrent H7b false
 /// junctions when all deletions were priced, nearly all of them 1-5 bp shifts), while a long one
 /// next to a junction is the outward-intron alternative site (H13b RPS19 A3SS +10: `1M10D`).
+/// Neither is priced when the indel adds or removes one copy of a k-mer that the reference repeats
+/// in tandem there (`tandem_unit`): a site shift reproduces such a read only if the exon happens
+/// to be k-periodic at the site (4^-k), while repeat-unit gain/loss is the commonest germline and
+/// PCR-slippage indel (H7b HG002 `chr2:189486890` `+TTTCT` in `(TTTTC)n` across a donor).
 pub(crate) fn price_shift(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
@@ -187,10 +202,13 @@ fn insertion_shift(
     (r, k): (usize, usize),
 ) -> bool {
     r.abs_diff(q) <= k
-        && ((read_equals_ref(chr, read, q, (don, k)) && classify_donor_dinuc(chr, don + k) != 0)
+        && ((read_equals_ref(chr, read, q, (don, k))
+            && classify_donor_dinuc(chr, don + k) != 0
+            && !tandem_unit(chr, don.wrapping_sub(k), k))
             || (acc >= k
                 && read_equals_ref(chr, read, q, (acc - k, k))
-                && classify_acceptor_dinuc(chr, acc - k) != 0))
+                && classify_acceptor_dinuc(chr, acc - k) != 0
+                && !tandem_unit(chr, acc - k, k)))
 }
 
 /// Deletion of `k` bases `t <= 2` read bases after the acceptor (before the donor): the acceptor
@@ -204,12 +222,24 @@ fn deletion_shift(
     if r >= q && r - q <= 2 {
         read_equals_ref(chr, read, q, (acc + k, r - q))
             && classify_acceptor_dinuc(chr, acc + k) != 0
+            && !tandem_unit(chr, acc + (r - q), k)
     } else if r < q && q - r <= 2 && don >= k + (q - r) {
         read_equals_ref(chr, read, r, (don - k - (q - r), q - r))
             && classify_donor_dinuc(chr, don - k) != 0
+            && !tandem_unit(chr, (don - (q - r)).wrapping_sub(2 * k), k)
     } else {
         false
     }
+}
+
+/// The reference repeats `ref[g..g + k]` right after itself: an indel of those `k` bases there is a
+/// change in tandem copy number. Insertion: the inserted bases (= the shifted-into intron) also end
+/// the exon (`g = site - k`). Deletion: the deleted exon bases are followed (acceptor side) or
+/// preceded (donor side) by another copy.
+fn tandem_unit(chr: &IndexedChrom, g: usize, k: usize) -> bool {
+    let s = &chr.ref_seq;
+    g.checked_add(2 * k).is_some_and(|e| e <= s.len())
+        && (g..g + k).all(|i| crate::aligner::is_acgt(s[i]) && s[i].eq_ignore_ascii_case(&s[i + k]))
 }
 
 /// `rd[q..q + k]` equals the reference (or VCF ALT) at `g..g + k`.

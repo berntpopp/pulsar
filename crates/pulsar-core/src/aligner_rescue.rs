@@ -30,6 +30,8 @@ pub(crate) struct CoreContext<'a> {
     pub(crate) min_denovo_core: usize,
     /// Run the costly far-intron overhang scan (last-resort re-verification only).
     pub(crate) far_scan: bool,
+    /// Pair far annotated sites; off when a seed of the read was dropped as a high-copy repeat.
+    pub(crate) pair_sites: bool,
 }
 
 #[derive(Copy, Clone)]
