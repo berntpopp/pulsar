@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::aligner_verify::MateAlignment;
+use crate::aligner_verify::{MAX_MATE_SPANS, MateAlignment};
 pub use crate::coverage_regions::{
     DogReadthroughRecord, IntronRetentionRecord, RegionCoverageRecord, compute_ir_ratio,
     format_region_coverage_tsv, subtract_sorted_intervals,
@@ -233,7 +233,7 @@ struct ChromSweepOut {
 
 fn push_overlapping_pair(bucket: &mut Vec<u64>, pri: &MateAlignment, sec: &MateAlignment) {
     push_mate_spans(bucket, pri, &[]);
-    let mut cuts = [(0u32, 0u32); 4];
+    let mut cuts = [(0u32, 0u32); MAX_MATE_SPANS];
     let mut n_cuts = 0usize;
     for sp in pri.spans_slice() {
         if sp.start < sp.end && n_cuts < cuts.len() {
@@ -472,7 +472,7 @@ pub fn format_disjoint_exon_tsv(records: &[DisjointExonCoverage], chrom_names: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS};
+    use crate::aligner_verify::MAX_MATE_JUNCS;
     use crate::realign::RealignTier;
     use crate::splicing::AlignedSpan;
 
@@ -488,6 +488,8 @@ mod tests {
             core_edits: 0,
             soft_clipped: 0,
             alt_matches: 0,
+            hp: 0,
+            ps: 0,
             nh,
             r_start: 0,
             r_end: 100,
@@ -660,5 +662,17 @@ mod tests {
             ),
             (100, 250, 1)
         );
+    }
+
+    #[test]
+    fn overlapping_pair_cuts_every_primary_span() {
+        let five = [(100, 110), (200, 210), (300, 310), (400, 410), (500, 510)];
+        let m1 = mock_spliced_mate(1, &five);
+        let mut m2 = mock_spliced_mate(1, &[(505, 560)]);
+        m2.is_rc = true;
+        let mut acc = CoverageAccumulator::new(1);
+        acc.record_mates(&[(Some(m1), Some(m2))]);
+        // 50 bp of R1 + 50 bp of R2 past R1's 5th span; the 5-bp overlap counted once.
+        assert_eq!(acc.finish(&[], true).auc_all, 100);
     }
 }

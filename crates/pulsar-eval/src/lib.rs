@@ -21,8 +21,7 @@ use pulsar_io::gtf::{decode_quant_transcripts_meta, encode_quant_transcripts_met
 use pulsar_io::hugepage::{read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_meta};
 
 use crate::real_data::{
-    EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_snps,
-    load_transcripts,
+    EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_transcripts,
 };
 
 pub mod cohort_screen;
@@ -36,6 +35,9 @@ pub mod real_data;
 pub mod smoke;
 mod smoke_realign_splice;
 pub mod truth_eval;
+pub mod vcf_snps;
+
+use crate::vcf_snps::{load_snps, set_het_phasing};
 
 /// Loaded reference annotations and [`VariantSplicedIndex`] ready for alignment.
 #[derive(Debug)]
@@ -104,12 +106,13 @@ pub fn load_or_build_spliced_index_with_mode(
     } else {
         gtf.map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?
     };
-    let snps = vcf.map_or(Ok(Vec::new()), |p| load_snps(p, &map))?;
+    let (snps, phasing) = vcf.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
     let t0 = Instant::now();
-    let index = match pidx_path {
+    let mut index = match pidx_path {
         Some(pidx) => load_index_from_pidx(pidx, contigs, &snps, &txs)?,
         None => VariantSplicedIndex::try_build_owned_with_mode(contigs, &snps, &txs, low_mem)?,
     };
+    set_het_phasing(&mut index, phasing);
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(LoadedSplicedIndex {
         index,

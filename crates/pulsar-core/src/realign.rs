@@ -511,6 +511,26 @@ impl MateAlignment {
         if end > 0 { end as u16 } else { 0 }
     }
 
+    /// Map a gap-free read offset (`r_start` + genomic span bases walked) past the inline indels;
+    /// `None` when that genomic base is deleted from the read.
+    pub(crate) fn read_offset_past_indels(&self, mut q: usize) -> Option<usize> {
+        let (inds, n) = self.indels_u16();
+        for &(rp, d) in &inds[..n] {
+            let (rp, len) = (usize::from(rp), usize::from(d.unsigned_abs()));
+            if rp > q {
+                break;
+            }
+            if d > 0 && q < rp + len {
+                return None;
+            } else if d > 0 {
+                q -= len;
+            } else {
+                q += len;
+            }
+        }
+        Some(q)
+    }
+
     /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
     #[inline]
     #[must_use]
@@ -550,11 +570,13 @@ fn merge_tiled_indels_and_metrics(
         .saturating_add(hi.soft_clipped.saturating_sub(hi.r_start));
     lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
     lo.core_edits = dedup_overlap_u8(lo.core_edits, hi.core_edits, ov_bp, hi_tot);
-    let alt_cnt = dedup_overlap_u8(lo.alt_matches & 0x7F, hi.alt_matches & 0x7F, ov_bp, hi_tot);
-    lo.alt_matches = if alt_cnt > 0 {
-        alt_cnt & 0x7F
-    } else {
-        (lo.alt_matches | hi.alt_matches) & 0x80
+    lo.alt_matches = dedup_overlap_u8(lo.alt_matches, hi.alt_matches, ov_bp, hi_tot);
+    // Tiles keep one haplotype only when they agree (or one is untagged).
+    (lo.hp, lo.ps) = match ((lo.hp, lo.ps), (hi.hp, hi.ps)) {
+        (a, (0, _)) => a,
+        ((0, _), b) => b,
+        (a, b) if a == b => a,
+        _ => (0, 0),
     };
 }
 

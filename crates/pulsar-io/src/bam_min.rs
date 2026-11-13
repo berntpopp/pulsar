@@ -804,9 +804,9 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
         Some(SpliceStrand::Reverse) => aux.extend_from_slice(b"XSA-"),
         _ => {}
     }
-    if m.alt_matches > 0 {
-        let hp = if (m.alt_matches & 0x7F) > 0 { 1 } else { 2 };
-        aux.extend_from_slice(&[b'H', b'P', b'C', hp]);
+    if m.hp != 0 {
+        aux.extend_from_slice(&[b'H', b'P', b'C', m.hp, b'P', b'S', b'I']);
+        aux.extend_from_slice(&m.ps.to_le_bytes());
     }
 }
 
