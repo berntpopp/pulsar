@@ -5,6 +5,7 @@ mod noncanonical;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
+mod short_overhang;
 mod splicing;
 
 use pulsar_core::binning::{BinningConfig, atomic_cursor_bin_baseline, two_stage_radix_bin};

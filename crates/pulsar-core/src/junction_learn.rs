@@ -55,6 +55,26 @@ pub(crate) fn learned_cost(mut hit: OverhangHit, learned: bool) -> Option<Overha
     Some(hit)
 }
 
+/// Shortest overhang a known (annotated or learned) junction accepts; below the de novo/anchor
+/// floor (`min_splice_anchor`, 5) only under [`short_overhang_ok`] (STAR's `alignSJDBoverhangMin` idea).
+pub const MIN_KNOWN_OVERHANG: usize = 3;
+
+/// A known-site overhang shorter than `min_a` must reach the read end exactly, and the unspliced
+/// continuation must have `>= 2` mismatches in it, so a read ending in the intron with a chance
+/// 3-4 bp exon match (1 in 64-256) is not split.
+pub(crate) fn short_overhang_ok(
+    hit: &OverhangHit,
+    read_end: usize,
+    unspliced_mismatches: usize,
+    min_a: usize,
+) -> bool {
+    hit.r_outer.abs_diff(hit.r_inner) >= min_a
+        || (hit.edits == 0
+            && hit.chain.is_none()
+            && hit.r_outer == read_end
+            && unspliced_mismatches >= 2)
+}
+
 type JuncKey = (u8, u32, u32, SpliceStrand);
 
 /// Running per-junction support; `count == u16::MAX` marks an already learned junction.
