@@ -34,6 +34,7 @@ use crate::splicing::{
 /// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
 pub const MAX_SEED_OCCURRENCES: usize = 32;
 const DISCORDANT_PAIR_PENALTY: u16 = 12;
+const STREAM_MERGE_PARTS: u64 = 64; // streaming splice accumulator key partitions, merged in parallel
 
 /// Runtime alignment parameters for [`align_paired_batch`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -146,8 +147,9 @@ impl PairedStreamState {
     #[must_use]
     pub fn new(cfg: &AlignConfig) -> Self {
         let min_anchor = cfg.min_splice_anchor;
+        let shard = |_| SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
         Self(
-            vec![SpliceTensorShard::new(SpliceTensorConfig { min_anchor })],
+            (0..STREAM_MERGE_PARTS).map(shard).collect(),
             BatchCounters::default(),
             Vec::new(),
         )
@@ -178,7 +180,7 @@ impl PairedStreamState {
     ) {
         let min_anchor = cfg.min_splice_anchor;
         let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> = mates
-            .par_chunks(2_048)
+            .par_chunks(1_024)
             .map(|chunk| {
                 let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
                 let mut counts = BatchCounters::default();
@@ -193,8 +195,13 @@ impl PairedStreamState {
                 (shard, counts, loci)
             })
             .collect();
-        for (shard, counts, sub_loci) in sub_outs {
-            self.0[0].merge_from(&shard);
+        // Integer sums over disjoint key partitions: same totals as one serial merge, in parallel.
+        self.0.par_iter_mut().enumerate().for_each(|(part, acc)| {
+            for (shard, _, _) in &sub_outs {
+                acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS);
+            }
+        });
+        for (_, counts, sub_loci) in sub_outs {
             self.1.merge_from(counts);
             self.2.extend(sub_loci);
         }
