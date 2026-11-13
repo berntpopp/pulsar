@@ -106,6 +106,8 @@ fn assemble_rescued_mate(
         edit_distance: 0,
         core_edits,
         alt_matches,
+        hp: 0,
+        ps: 0,
         soft_clipped: 0,
         r_start: u8::try_from(r_start).unwrap_or(0),
         r_end: u8::try_from(r_end).unwrap_or(0),

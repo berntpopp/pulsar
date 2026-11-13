@@ -161,6 +161,8 @@ mod tests {
             edit_distance: 0,
             core_edits: 0,
             alt_matches: 0,
+            hp: 0,
+            ps: 0,
             soft_clipped: 0,
             r_start: 0,
             r_end: 0,

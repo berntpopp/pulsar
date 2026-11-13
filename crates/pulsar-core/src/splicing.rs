@@ -87,9 +87,9 @@ pub(crate) const fn is_acceptor_dinuc(a0: u8, a1: u8) -> bool {
 pub enum HaplotypeTag {
     /// No informative heterozygous VCF site overlapped the fragment.
     Unknown = 0,
-    /// Matches patient `ALT` allele (`H1`).
+    /// Haplotype `H1` of the phased VCF (SAM `HP:i:1`).
     AltH1 = 1,
-    /// Matches reference `REF` allele (`H2`).
+    /// Haplotype `H2` of the phased VCF (SAM `HP:i:2`).
     RefH2 = 2,
 }
 

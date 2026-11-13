@@ -488,6 +488,8 @@ mod tests {
             core_edits: 0,
             soft_clipped: 0,
             alt_matches: 0,
+            hp: 0,
+            ps: 0,
             nh,
             r_start: 0,
             r_end: 100,

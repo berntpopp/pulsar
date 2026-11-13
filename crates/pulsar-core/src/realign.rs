@@ -570,11 +570,13 @@ fn merge_tiled_indels_and_metrics(
         .saturating_add(hi.soft_clipped.saturating_sub(hi.r_start));
     lo.edit_distance = dedup_overlap_u8(lo.edit_distance, hi.edit_distance, ov_bp, hi_tot);
     lo.core_edits = dedup_overlap_u8(lo.core_edits, hi.core_edits, ov_bp, hi_tot);
-    let alt_cnt = dedup_overlap_u8(lo.alt_matches & 0x7F, hi.alt_matches & 0x7F, ov_bp, hi_tot);
-    lo.alt_matches = if alt_cnt > 0 {
-        alt_cnt & 0x7F
-    } else {
-        (lo.alt_matches | hi.alt_matches) & 0x80
+    lo.alt_matches = dedup_overlap_u8(lo.alt_matches, hi.alt_matches, ov_bp, hi_tot);
+    // Tiles keep one haplotype only when they agree (or one is untagged).
+    (lo.hp, lo.ps) = match ((lo.hp, lo.ps), (hi.hp, hi.ps)) {
+        (a, (0, _)) => a,
+        ((0, _), b) => b,
+        (a, b) if a == b => a,
+        _ => (0, 0),
     };
 }
 
