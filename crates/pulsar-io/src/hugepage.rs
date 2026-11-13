@@ -187,7 +187,8 @@ fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
     None
 }
 
-/// Read-only `MADV_HUGEPAGE`-advised file mapping for zero-copy `.pidx` index views.
+/// Read-only `MADV_HUGEPAGE`-advised file mapping for zero-copy `.pidx` index views (tests only;
+/// `align` loads through [`read_pidx_tables`]).
 #[derive(Debug)]
 pub struct MmapFile {
     ptr: NonNull<u8>,
@@ -400,7 +401,8 @@ pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
     Ok((*hdr, pri, ov, blk))
 }
 
-/// Read `(PidxHeader, primary, overflow, blocks)` directly into owned vectors without a transient `mmap` duplicate.
+/// Read `(PidxHeader, primary, overflow, blocks)` directly into owned vectors without a transient `mmap`
+/// duplicate; the hash tables are `MADV_HUGEPAGE`-advised before they are first touched.
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     let file = File::open(path)?;
     let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
@@ -411,8 +413,8 @@ pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     let mut hdr = PidxHeader::new_zeroed();
     io::Read::read_exact(&mut rdr, hdr.as_mut_bytes())?;
     let (n_pri, n_ov, n_blk, _) = parse_pidx_counts(&hdr, file_len)?;
-    let mut pri = vec![PulsarHashBucket::new_zeroed(); n_pri];
-    let mut ov = vec![PulsarHashBucket::new_zeroed(); n_ov];
+    let mut pri = huge_advised_zeroed::<PulsarHashBucket>(n_pri);
+    let mut ov = huge_advised_zeroed::<PulsarHashBucket>(n_ov);
     let mut blk = vec![RefAltCacheBlock::new_zeroed(); n_blk];
     io::Read::read_exact(&mut rdr, pri.as_mut_bytes())?;
     io::Read::read_exact(&mut rdr, ov.as_mut_bytes())?;
@@ -423,6 +425,24 @@ pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     })
     .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
     Ok((hdr, pri, ov, blk))
+}
+
+/// `n` zeroed `T`s whose 2 MiB-aligned interior is advised `MADV_HUGEPAGE` before the first touch,
+/// so the randomly probed hash tables fault in as huge pages. A no-op where THP is `never`.
+fn huge_advised_zeroed<T: Copy + FromZeros>(n: usize) -> Vec<T> {
+    let mut v = Vec::<T>::with_capacity(n);
+    let start = v.as_mut_ptr().addr();
+    let lo = start.next_multiple_of(HUGE_PAGE_2M);
+    let hi = (start + n * size_of::<T>()) & !(HUGE_PAGE_2M - 1);
+    if hi > lo {
+        let aligned = v.as_mut_ptr().cast::<u8>().wrapping_add(lo - start);
+        // SAFETY: `aligned .. aligned + (hi - lo)` lies inside the untouched `n * size_of::<T>()`-byte
+        // allocation owned by `v`; `MADV_HUGEPAGE` only changes the page backing, never the contents.
+        let _ =
+            unsafe { libc::madvise(aligned.cast::<libc::c_void>(), hi - lo, libc::MADV_HUGEPAGE) };
+    }
+    v.resize(n, T::new_zeroed());
+    v
 }
 
 /// Read the trailing `.pidx` metadata section directly from disk by seeking past the hash/block tables.
@@ -448,4 +468,14 @@ pub fn read_pidx_meta_from_file(path: &Path) -> io::Result<Vec<u8>> {
 
 fn invalid_pidx(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn huge_advised_zeroed_spans_aligned_interior_and_is_zero() {
+        let v = super::huge_advised_zeroed::<u64>((5 << 17) + 3);
+        assert_eq!(v.len(), (5 << 17) + 3);
+        assert!(v.iter().all(|&x| x == 0));
+    }
 }
