@@ -11,6 +11,7 @@ use crate::aligner_denovo::{
     dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
 };
 use crate::aligner_rescue::is_adapter_3p_at;
+use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
     BestMateTracker, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
     is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
@@ -533,7 +534,8 @@ fn try_align_oriented(
     let mut tr = BestMateTracker::default();
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
-        if let Some(c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+        if let Some(mut c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+            price_shift(index, read, &mut c);
             observe_mate_cand(&mut tr, c, anchor, cfg);
         }
     }
@@ -548,8 +550,9 @@ fn try_align_oriented(
             break;
         }
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
-            && let Some(cand) = verify_genomic_candidate(index, read, gc, cfg)
+            && let Some(mut cand) = verify_genomic_candidate(index, read, gc, cfg)
         {
+            price_shift(index, read, &mut cand);
             strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
             observe_mate_cand(&mut tr, cand, anchor, cfg);
         }
