@@ -2,8 +2,8 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
-use crate::aligner_long_split::{choose_intron, exact_split_candidate, fill_intron_gaps};
+use crate::aligner_long_cigar::count_exact;
+use crate::aligner_long_split::{fill_intron_gaps, pick_intron};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
 const MIN_INTRON_BP: u32 = 50;
@@ -492,26 +492,10 @@ fn snap_or_refine_single_intron(
             best_gtf = Some((err, d, a, st));
         }
     }
-    let denovo = refine_denovo_intron_split(chr, seq, left, right);
     let known = best_gtf
         .map(|(_, d, a, st)| (d, a, st))
         .or_else(|| try_pair_known_splice_sites(chr, left, right));
-    if known.is_some_and(|k| (k.0, k.1) == (denovo.0, denovo.1)) {
-        return denovo;
-    }
-    let cands = [
-        known,
-        Some(denovo),
-        exact_split_candidate(chr, seq, left, right),
-    ];
-    choose_intron(
-        chr,
-        seq,
-        left,
-        right,
-        &cands.into_iter().flatten().collect::<Vec<_>>(),
-    )
-    .unwrap_or(known.unwrap_or(denovo))
+    pick_intron(chr, seq, left, right, known)
 }
 
 fn try_pair_known_splice_sites(
