@@ -27,7 +27,7 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
             "--max-fdr" => cfg.max_fdr = next_parsed(args, &mut idx, flag)?,
             "--min-abs-log2fc" => cfg.min_abs_log2_fc = next_parsed(args, &mut idx, flag)?,
-            "--min-tpm" => cfg.min_tpm = next_parsed(args, &mut idx, flag)?,
+            "--min-median-count" => cfg.min_median_count = next_parsed(args, &mut idx, flag)?,
             "--latent-q" => cfg.latent_q = Some(next_parsed(args, &mut idx, flag)?),
             spec => {
                 let (name, path) = spec.split_once('=').ok_or_else(|| {
