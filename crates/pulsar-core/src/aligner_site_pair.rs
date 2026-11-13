@@ -18,6 +18,8 @@ use crate::splicing::SpliceStrand;
 
 /// Shortest overhang paired with a far annotated site (the de novo anchor rule beyond 2.5 kb).
 const MIN_PAIR_OVERHANG: usize = 12;
+/// How far an exon core may run past the annotated site it ends at (the GTF rescue window).
+const SITE_SLACK: usize = 12;
 /// Introns shorter than this are the de novo scan's job.
 const MIN_PAIR_INTRON: u32 = 42;
 
@@ -37,6 +39,20 @@ fn site_positions(table: &[Site], lo: u32, hi: u32) -> impl Iterator<Item = u32>
         .filter_map(move |s| (last.replace(s.0) != Some(s.0)).then_some(s.0))
 }
 
+/// Overhang below which a pairing must be exact. A pairing tests up to hundreds of partner sites
+/// (a de novo hit needs one exact 10-mer), so a 12-15 bp overhang with a mismatch is too likely to
+/// fit some site by chance (~300 x 37 / 4^12 = 7e-4 per read; exact: 2e-5).
+const MIN_INEXACT_OVERHANG: usize = 16;
+
+fn keep_specific(best: &mut Option<(i32, OverhangHit)>, cand: Option<(i32, OverhangHit)>) {
+    if let Some((q, h)) = cand
+        && (h.edits == 0 || h.r_outer.abs_diff(h.r_inner) >= MIN_INEXACT_OVERHANG)
+        && best.is_none_or(|(bq, _)| q > bq)
+    {
+        *best = cand;
+    }
+}
+
 /// Right overhang at an annotated donor: try every annotated acceptor downstream.
 pub(crate) fn try_paired_right_overhang(
     ctx: &CoreContext<'_>,
@@ -46,8 +62,9 @@ pub(crate) fn try_paired_right_overhang(
 ) {
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_lo = core_r.saturating_sub(3).max(core_l + min_a);
-    let b_hi = core_r.min(m.saturating_sub(MIN_PAIR_OVERHANG));
+    // The GTF rescue window: microhomology lets the core run past the annotated donor.
+    let b_lo = core_r.saturating_sub(SITE_SLACK).max(core_l + min_a);
+    let b_hi = (core_r + 4).min(m.saturating_sub(MIN_PAIR_OVERHANG));
     for b in b_lo..=b_hi {
         let Ok(d) = u32::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
             continue;
@@ -66,7 +83,9 @@ pub(crate) fn try_paired_right_overhang(
                 classify_acceptor_dinuc(ctx.chr, au),
             );
             if let Some(strand) = pair_strand(masks.0, masks.1, false) {
-                eval_denovo_right_hit(ctx, (b, du, au), strand, best);
+                let mut one = None;
+                eval_denovo_right_hit(ctx, (b, du, au), strand, &mut one);
+                keep_specific(best, one);
             }
         }
     }
@@ -80,8 +99,8 @@ pub(crate) fn try_paired_left_overhang(
     best: &mut Option<(i32, OverhangHit)>,
 ) {
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_lo = core_l.max(MIN_PAIR_OVERHANG);
-    let b_hi = (core_l + 3).min(core_r.saturating_sub(min_a));
+    let b_lo = core_l.saturating_sub(4).max(MIN_PAIR_OVERHANG);
+    let b_hi = (core_l + SITE_SLACK).min(core_r.saturating_sub(min_a));
     for b in b_lo..=b_hi {
         let Ok(a) = u32::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
             continue;
@@ -100,7 +119,9 @@ pub(crate) fn try_paired_left_overhang(
                 classify_acceptor_dinuc(ctx.chr, au),
             );
             if let Some(strand) = pair_strand(masks.0, masks.1, false) {
-                eval_denovo_left_hit(ctx, (b, du, au), strand, best);
+                let mut one = None;
+                eval_denovo_left_hit(ctx, (b, du, au), strand, &mut one);
+                keep_specific(best, one);
             }
         }
     }
