@@ -4,6 +4,7 @@ use crate::aligner::IndexedChrom;
 use crate::aligner_denovo::{build_kmer_pattern, is_informative_kmer, scan_bitplane_pattern};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_extend::extend_clipped_ends;
+use crate::aligner_site_pair::{try_paired_left_overhang, try_paired_right_overhang};
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
 use crate::junction_learn::{learned_cost, sites_in};
@@ -236,6 +237,7 @@ pub(crate) fn rescue_right_overhang(
         best.map(|(_, h)| h.edits),
     ) {
         try_denovo_right_overhang(ctx, core_l, core_r, &mut best);
+        try_paired_right_overhang(ctx, core_l, core_r, &mut best);
     }
     best.map(|(_, h)| h)
 }
@@ -378,7 +380,7 @@ fn commit_denovo_hit(
     }
 }
 
-fn eval_denovo_right_hit(
+pub(crate) fn eval_denovo_right_hit(
     ctx: &CoreContext<'_>,
     coords: (usize, usize, usize),
     strand: SpliceStrand,
@@ -425,6 +427,7 @@ pub(crate) fn rescue_left_overhang(
     }
     if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h.edits)) {
         try_denovo_left_overhang(ctx, core_l, core_r, &mut best);
+        try_paired_left_overhang(ctx, core_l, core_r, &mut best);
     }
     best.map(|(_, h)| h)
 }
@@ -544,7 +547,7 @@ fn try_denovo_left_overhang(
     }
 }
 
-fn eval_denovo_left_hit(
+pub(crate) fn eval_denovo_left_hit(
     ctx: &CoreContext<'_>,
     coords: (usize, usize, usize),
     strand: SpliceStrand,
