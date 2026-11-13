@@ -191,8 +191,10 @@ pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
     command_line: Option<&str>,
 ) -> String {
     let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+    // One task per contig: default splitting hashes chr1..chr12 (1.6 Gbp) on one thread for ~7 s.
     let curies: Vec<String> = contigs
         .par_iter()
+        .with_max_len(1)
         .map(|c| ga4gh_sq_curie(c.contig_seq()))
         .collect();
     for (c, curie) in contigs.iter().zip(&curies) {
@@ -685,6 +687,7 @@ pub fn build_fraser2_records<C: ContigView>(
     } else {
         contigs
             .par_iter()
+            .with_max_len(1)
             .map(|c| ga4gh_sq_curie(c.contig_seq()))
             .collect()
     };

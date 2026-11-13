@@ -433,6 +433,7 @@ fn try_build_indexed_chroms(
         .into_par_iter()
         .zip(offsets)
         .enumerate()
+        .with_max_len(1) // one task per contig, not one per run of large chromosomes
         .map(|(idx, (c, (flat_offset, blk_off)))| {
             let (chrom_id, n_blk) = (u8::try_from(idx).unwrap_or(0), c.seq.len().div_ceil(128));
             let (alt_seq, het_snps, hom_alt_snps, alt2) =
@@ -621,6 +622,7 @@ fn build_virtual_transcript_windows(
     chroms
         .par_iter()
         .zip(by_chr.par_iter())
+        .with_max_len(1)
         .map(|(chr, txs)| {
             let (mut local, mut seg_buf) = (Vec::new(), Vec::new());
             let mut seen: [FxHashSet<Vec<TemplateExonSeg>>; 4] = Default::default();
