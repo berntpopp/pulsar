@@ -15,6 +15,7 @@ mod aligner_long_chain;
 pub mod aligner_long_cigar;
 mod aligner_long_junc;
 pub mod aligner_long_seed;
+mod aligner_long_split;
 mod aligner_mate;
 mod aligner_rescue;
 mod aligner_verify;

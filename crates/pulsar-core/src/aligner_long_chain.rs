@@ -3,6 +3,7 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long_cigar::{count_exact, refine_denovo_intron_split};
+use crate::aligner_long_split::{choose_intron, exact_split_candidate, fill_intron_gaps};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
 const MIN_INTRON_BP: u32 = 50;
@@ -37,7 +38,8 @@ pub(crate) fn chain_locus_anchors(
     anchors: &[LongAnchor],
     cfg: &AlignConfig,
 ) -> Option<ChainedLocus> {
-    let (chain, chain_score) = dp_collinear_chain(chr, anchors, cfg)?;
+    let (mut chain, chain_score) = dp_collinear_chain(chr, anchors, cfg)?;
+    fill_intron_gaps(chr, oriented_seq, &mut chain);
     let mut clusters = group_into_exon_clusters(&chain, oriented_seq.len(), chr.ref_seq.len());
     if clusters.is_empty() {
         return None;
@@ -490,10 +492,26 @@ fn snap_or_refine_single_intron(
             best_gtf = Some((err, d, a, st));
         }
     }
-    best_gtf
+    let denovo = refine_denovo_intron_split(chr, seq, left, right);
+    let known = best_gtf
         .map(|(_, d, a, st)| (d, a, st))
-        .or_else(|| try_pair_known_splice_sites(chr, left, right))
-        .unwrap_or_else(|| refine_denovo_intron_split(chr, seq, left, right))
+        .or_else(|| try_pair_known_splice_sites(chr, left, right));
+    if known.is_some_and(|k| (k.0, k.1) == (denovo.0, denovo.1)) {
+        return denovo;
+    }
+    let cands = [
+        known,
+        Some(denovo),
+        exact_split_candidate(chr, seq, left, right),
+    ];
+    choose_intron(
+        chr,
+        seq,
+        left,
+        right,
+        &cands.into_iter().flatten().collect::<Vec<_>>(),
+    )
+    .unwrap_or(known.unwrap_or(denovo))
 }
 
 fn try_pair_known_splice_sites(
