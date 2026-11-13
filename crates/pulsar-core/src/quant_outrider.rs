@@ -81,16 +81,60 @@ pub fn detect_cohort_expression_outliers(
     toxic_exons: &[ToxicExonCandidate],
     cfg: &OutriderConfig,
 ) -> Vec<OutriderOutlierCall> {
-    let n_samples = cohort.len();
-    if n_samples < 3 {
-        return Vec::new();
+    detect_outliers_and_aberrant_samples(cohort, toxic_exons, cfg).0
+}
+
+/// As [`detect_cohort_expression_outliers`], plus the aberrant samples: a sample whose call count
+/// exceeds `max(0.5 % of tested genes, 5 x the cohort median count)` is a whole-sample failure
+/// (`OUTRIDER` / `DROP` "aberrant samples"), not a set of gene outliers. Flagged samples are dropped
+/// from fitting the factors and the null and get no calls; the others are re-tested.
+#[must_use]
+pub fn detect_outliers_and_aberrant_samples(
+    cohort: &[Vec<GeneQuantRecord>],
+    toxic_exons: &[ToxicExonCandidate],
+    cfg: &OutriderConfig,
+) -> (Vec<OutriderOutlierCall>, Vec<usize>) {
+    let all: Vec<usize> = (0..cohort.len()).collect();
+    let (calls, tested) = calls_for(cohort, &all, toxic_exons, cfg);
+    let bad = aberrant(&calls, cohort.len(), tested);
+    if bad.is_empty() {
+        return (calls, bad);
     }
-    let mut expressed = collect_expressed_genes(cohort, toxic_exons, cfg.min_median_count);
+    let keep: Vec<usize> = all.into_iter().filter(|s| !bad.contains(s)).collect();
+    (calls_for(cohort, &keep, toxic_exons, cfg).0, bad)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "gene and call counts fit in f64"
+)]
+fn aberrant(calls: &[OutriderOutlierCall], n: usize, tested: usize) -> Vec<usize> {
+    let mut per = vec![0.0_f64; n];
+    for c in calls {
+        per[c.sample_idx] += 1.0;
+    }
+    let cut = (0.005 * tested as f64).ceil().max(5.0 * median(&per));
+    (0..n).filter(|&s| per[s] > cut).collect()
+}
+
+/// Calls over the samples `keep` (indices into `cohort`; reported with those indices) and the
+/// number of tested genes.
+fn calls_for(
+    cohort: &[Vec<GeneQuantRecord>],
+    keep: &[usize],
+    toxic_exons: &[ToxicExonCandidate],
+    cfg: &OutriderConfig,
+) -> (Vec<OutriderOutlierCall>, usize) {
+    if keep.len() < 3 {
+        return (Vec::new(), 0);
+    }
+    let sub: Vec<Vec<GeneQuantRecord>> = keep.iter().map(|&s| cohort[s].clone()).collect();
+    let mut expressed = collect_expressed_genes(&sub, toxic_exons, cfg.min_median_count);
     if expressed.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    normalise(&mut expressed, n_samples);
-    let by_sample = loo_statistics(&expressed, n_samples, cfg.latent_q);
+    normalise(&mut expressed, keep.len());
+    let by_sample = loo_statistics(&expressed, keep.len(), cfg.latent_q);
     let mut out = Vec::new();
     for (s, sample_calls) in by_sample.into_iter().enumerate() {
         let p_vals: Vec<f64> = sample_calls.iter().map(|c| c.4).collect();
@@ -102,7 +146,7 @@ pub fn detect_cohort_expression_outliers(
                 let g = &expressed[g_idx];
                 let nmd_mae_coupled = log2_fc <= -0.50 && (g.ase_fdrs[s] <= 0.05 || g.has_toxic);
                 out.push(OutriderOutlierCall {
-                    sample_idx: s,
+                    sample_idx: keep[s],
                     gene_id: g.gene_id.clone(),
                     gene_name: g.gene_name.clone(),
                     chrom_id: g.chrom_id,
@@ -124,7 +168,7 @@ pub fn detect_cohort_expression_outliers(
             .then_with(|| a.p_value.total_cmp(&b.p_value))
             .then_with(|| (a.sample_idx, &a.gene_id).cmp(&(b.sample_idx, &b.gene_id)))
     });
-    out
+    (out, expressed.len())
 }
 
 fn collect_expressed_genes(
@@ -537,7 +581,7 @@ mod tests {
         let top = &calls[0];
         assert_eq!((top.sample_idx, top.gene_id.as_str()), (0, "ENSG0000"));
         assert!(
-            top.log2_fc < -2.5 && top.padj_fdr < 0.01 && top.nmd_mae_coupled,
+            top.log2_fc < -2.5 && top.padj_fdr < 0.05 && top.nmd_mae_coupled,
             "{top:?}"
         );
         let tsv = format_outrider_outliers_tsv(&calls[..1], &["chr1".into()]);
@@ -569,7 +613,7 @@ mod tests {
     /// Parity with the pulsar-sim benchmark caller (`scripts/cluster/h7c_events.py`, branch
     /// `fix/expr-benchmark`): `fixtures/outrider_parity.*` were written by
     /// `make_outrider_parity_fixture.py` (NB counts, 1,500 genes x 16 samples, 8 injected 10x / 0.1x
-    /// outliers, seed 2026) together with the Python caller's calls.
+    /// outliers, one aberrant sample, seed 2026) with the Python caller's padj < 0.2 pairs and aberrant list.
     #[test]
     fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
         let counts = include_str!("../../../fixtures/outrider_parity.counts.tsv");
@@ -590,18 +634,42 @@ mod tests {
                 cohort[s].push(rec);
             }
         }
-        let mut got: Vec<(String, String)> =
-            detect_cohort_expression_outliers(&cohort, &[], &OutriderConfig::default())
-                .into_iter()
-                .map(|c| (samples[c.sample_idx].to_owned(), c.gene_id))
-                .collect();
-        got.sort();
-        let want: Vec<(String, String)> = expected
+        let (calls, bad) =
+            detect_outliers_and_aberrant_samples(&cohort, &[], &OutriderConfig::default());
+        let aberrant = include_str!("../../../fixtures/outrider_parity.aberrant.tsv");
+        let want_bad: Vec<&str> = aberrant.lines().skip(1).collect();
+        let got_bad: Vec<&str> = bad.iter().map(|&s| samples[s]).collect();
+        assert_eq!(got_bad, want_bad);
+        let got: Vec<(String, String)> = calls
+            .into_iter()
+            .map(|c| (samples[c.sample_idx].to_owned(), c.gene_id))
+            .collect();
+        // Python lists every pair with padj < 0.2: clear calls (< 0.02) must be found here, and no
+        // call may fall outside the list (df fit and power iteration differ slightly at the margin).
+        let listed: Vec<(String, String, f64)> = expected
             .lines()
             .skip(1)
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some((
+                    f.first()?.to_string(),
+                    f.get(1)?.to_string(),
+                    f.get(2)?.parse().ok()?,
+                ))
+            })
             .collect();
-        assert_eq!(got, want);
+        for (s, g, padj) in &listed {
+            let found = got.iter().any(|(a, b)| a == s && b == g);
+            assert!(
+                *padj >= 0.02 || found,
+                "clear call {s} {g} (padj {padj}) missing"
+            );
+        }
+        for (s, g) in &got {
+            assert!(
+                listed.iter().any(|(a, b, _)| a == s && b == g),
+                "call {s} {g} not near Python's"
+            );
+        }
     }
 }

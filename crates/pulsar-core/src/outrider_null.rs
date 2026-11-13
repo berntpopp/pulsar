@@ -145,9 +145,33 @@ fn t_log_density(x: f64, nu: f64) -> f64 {
         - f64::midpoint(nu, 1.0) * (x * x / nu).ln_1p()
 }
 
-/// Maximum-likelihood `(scale, df)` of a centred Student-`t` over `stats` (`df` on a grid, scale by EM).
-#[must_use]
+/// Profile log-likelihood of `df = nu` (scale by EM) and the scale.
 #[expect(clippy::cast_precision_loss, reason = "sample sizes fit in f64")]
+fn profile(x: &[f64], nu: f64) -> (f64, f64) {
+    let n = x.len() as f64;
+    let mut s2 = x.iter().map(|v| v * v).sum::<f64>() / n;
+    for _ in 0..200 {
+        let next = x
+            .iter()
+            .map(|v| v * v * (nu + 1.0) / (nu + v * v / s2))
+            .sum::<f64>()
+            / n;
+        let done = (next / s2 - 1.0).abs() < 1e-12;
+        s2 = next.max(1e-12);
+        if done {
+            break;
+        }
+    }
+    let sc = s2.sqrt();
+    (
+        x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * sc.ln(),
+        sc,
+    )
+}
+
+/// Maximum-likelihood `(scale, df)` of a centred Student-`t` over `stats`: scale by EM, `df` by a
+/// grid (incl. ~normal) refined by golden-section search on `log df`.
+#[must_use]
 pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     let step = stats.len().div_euclid(FIT_MAX).max(1);
     let x: Vec<f64> = stats
@@ -159,29 +183,26 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     if x.len() < 10 {
         return (1.0, 1e6);
     }
-    let n = x.len() as f64;
-    let mut best = (f64::NEG_INFINITY, 1.0, 1e6);
-    for &nu in &NU_GRID {
-        let mut s2 = x.iter().map(|v| v * v).sum::<f64>() / n;
-        for _ in 0..100 {
-            let next = x
-                .iter()
-                .map(|v| v * v * (nu + 1.0) / (nu + v * v / s2))
-                .sum::<f64>()
-                / n;
-            let done = (next / s2 - 1.0).abs() < 1e-9;
-            s2 = next.max(1e-12);
-            if done {
-                break;
-            }
-        }
-        let sc = s2.sqrt();
-        let ll = x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * sc.ln();
-        if ll > best.0 {
-            best = (ll, sc, nu);
+    let ll = |lnu: f64| profile(&x, lnu.exp()).0;
+    let grid: Vec<f64> = NU_GRID.iter().map(|v| v.ln()).collect();
+    let best = (0..grid.len())
+        .max_by(|&a, &b| ll(grid[a]).total_cmp(&ll(grid[b])))
+        .unwrap_or(0);
+    let (mut lo, mut hi) = (
+        grid[best.saturating_sub(1)],
+        grid[(best + 1).min(grid.len() - 1)],
+    );
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for _ in 0..60 {
+        let (c, d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+        if ll(c) > ll(d) {
+            hi = d;
+        } else {
+            lo = c;
         }
     }
-    (best.1, best.2)
+    let nu = f64::midpoint(lo, hi).exp();
+    (profile(&x, nu).1, nu)
 }
 
 #[cfg(test)]

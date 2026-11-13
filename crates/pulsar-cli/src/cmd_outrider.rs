@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use pulsar_core::quant::GeneQuantRecord;
-use pulsar_core::quant_outrider::{OutriderConfig, detect_cohort_expression_outliers};
+use pulsar_core::quant_outrider::{OutriderConfig, detect_outliers_and_aberrant_samples};
 use pulsar_core::splicing::SpliceStrand;
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -102,7 +102,7 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     for (_, path) in &a.samples {
         cohort.push(parse_genes_tsv(&fs::read_to_string(path)?, &mut chroms)?);
     }
-    let calls = detect_cohort_expression_outliers(&cohort, &[], &a.cfg);
+    let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &a.cfg);
     let mut out = String::from("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr\n");
     for c in &calls {
         let name = a.samples.get(c.sample_idx).map_or("?", |s| s.0.as_str());
@@ -113,5 +113,13 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
         );
     }
     fs::write(&a.out, out)?;
+    // Aberrant samples (no gene calls; excluded from the fit): `<out>.aberrant.tsv`.
+    let mut bad = String::from("sample\n");
+    for s in aberrant {
+        let _ = writeln!(bad, "{}", a.samples.get(s).map_or("?", |x| x.0.as_str()));
+    }
+    let mut path = a.out.clone().into_os_string();
+    path.push(".aberrant.tsv");
+    fs::write(path, bad)?;
     Ok(())
 }
