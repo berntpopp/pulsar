@@ -56,6 +56,10 @@ pub(crate) struct IndexOpts {
 
 /// Parsed CLI options for `pulsar align`.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off CLI switches"
+)]
 pub(crate) struct AlignOpts {
     pub(crate) fasta: PathBuf,
     pub(crate) index: Option<PathBuf>,
@@ -69,6 +73,7 @@ pub(crate) struct AlignOpts {
     pub(crate) singles: Vec<PathBuf>,
     pub(crate) long_fqs: Vec<PathBuf>,
     pub(crate) two_pass: bool,
+    pub(crate) learn_single_fragment: bool,
     pub(crate) out_alignment: Option<PathBuf>,
     pub(crate) out_sam: Option<PathBuf>,
     pub(crate) out_bam: Option<PathBuf>,
@@ -448,6 +453,7 @@ fn apply_one_align_flag(
         "--primary-only" => opts.primary_only = true,
         "--low-mem" => opts.low_mem = true,
         "--two-pass" => opts.two_pass = true,
+        "--learn-single-fragment" => opts.learn_single_fragment = true,
         other => return Err(format!("unknown align argument '{other}'")),
     }
     Ok(())
@@ -571,6 +577,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         out_vcf: opts.out_vcf.clone(),
         save_index: None,
         two_pass: opts.two_pass,
+        learn_single_fragment: opts.learn_single_fragment,
     };
     let (_, mut records) = run_custom_genome_benchmark(&spec)?;
     if let Some(fr_p) = &opts.out_fraser
