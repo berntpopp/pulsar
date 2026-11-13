@@ -499,15 +499,18 @@ pub fn write_bam_records_chunk<W: Write>(
         })
         .collect();
     if sort_chunk {
-        records.sort_unstable_by_key(|&(i, is_r2)| {
-            let (a, b) = mates[i];
-            let m = if is_r2 { b.or(a) } else { a.or(b) };
-            (
-                m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos())),
-                i,
-                is_r2,
-            )
-        });
+        // Keys are unique (`i`, `is_r2`), so the parallel sort gives the same order as a serial one.
+        let mut keyed: Vec<_> = records
+            .par_iter()
+            .map(|&(i, is_r2)| {
+                let (a, b) = (mates[i].0.as_ref(), mates[i].1.as_ref());
+                let m = if is_r2 { b.or(a) } else { a.or(b) };
+                let pos = m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos()));
+                (pos, i, is_r2)
+            })
+            .collect();
+        keyed.par_sort_unstable();
+        records = keyed.into_iter().map(|(_, i, is_r2)| (i, is_r2)).collect();
     }
     for sup in records.chunks(4_096 * 32) {
         for b in sup
