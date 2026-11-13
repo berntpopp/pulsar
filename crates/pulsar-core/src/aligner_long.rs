@@ -9,7 +9,8 @@ use crate::aligner::{
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_cand::{
-    MIN_WG_ALIGNED_QUERY, chain_candidate, pick_best_candidate, reseed_partial_candidates,
+    MIN_WG_ALIGNED_QUERY, chain_candidate, pick_best_candidate, rechain_precise,
+    reseed_partial_candidates,
 };
 use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
@@ -244,14 +245,15 @@ fn best_from_hits(
         } else {
             seq
         };
-        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc), cfg) {
+        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc, false), cfg) {
             cands.push((c, anchors));
         }
     }
     if index.is_whole_genome() {
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
-    let (mut best, second_score) = pick_best_candidate(cands);
+    let (winner, second_score) = pick_best_candidate(cands);
+    let mut best = winner.map(|w| rechain_precise(index, seq, w, cfg));
     // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
     if index.is_whole_genome() {
         best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);

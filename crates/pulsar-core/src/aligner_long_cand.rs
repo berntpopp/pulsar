@@ -41,12 +41,12 @@ pub(crate) fn chain_candidate(
     index: &VariantSplicedIndex,
     oriented: &[u8],
     anchors: &[LongAnchor],
-    (chrom_id, is_rc): (u8, bool),
+    (chrom_id, is_rc, precise): (u8, bool, bool),
     cfg: &AlignConfig,
 ) -> Option<LongReadAlignment> {
     let chr = index.chroms.get(usize::from(chrom_id))?;
     let (spans, junctions, (q_start, q_end), score) =
-        chain_locus_anchors(chr, oriented, anchors, cfg)?;
+        chain_locus_anchors(chr, oriented, anchors, cfg, precise)?;
     let mut c = LongReadAlignment::default();
     (c.chrom_id, c.is_rc, c.q_start, c.q_end) = (chrom_id, is_rc, q_start, q_end.max(q_start));
     (c.start, c.end) = (
@@ -61,17 +61,38 @@ pub(crate) fn chain_candidate(
     Some(c)
 }
 
+/// Re-chain the winning candidate with the banded splice-aware split and middle-exon search, which
+/// the ranking pass skips; its chain score (and so `MAPQ`) stays that of the ranking pass.
+pub(crate) fn rechain_precise(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    (c, anchors): (LongReadAlignment, Vec<LongAnchor>),
+    cfg: &AlignConfig,
+) -> LongReadAlignment {
+    let oriented = orient_seq(seq, c.is_rc);
+    match chain_candidate(index, &oriented, &anchors, (c.chrom_id, c.is_rc, true), cfg) {
+        Some(p) => LongReadAlignment {
+            chain_score: c.chain_score,
+            ..p
+        },
+        None => c,
+    }
+}
+
 /// Highest chain score (first wins ties) and the runner-up score (`0` floor) for `MAPQ`.
 pub(crate) fn pick_best_candidate(
     cands: Vec<(LongReadAlignment, Vec<LongAnchor>)>,
-) -> (Option<LongReadAlignment>, i32) {
-    let (mut best, mut second) = (None::<LongReadAlignment>, 0i32);
-    for (c, _) in cands {
-        if best.as_ref().is_none_or(|b| c.chain_score > b.chain_score) {
-            second = best.as_ref().map_or(second, |b| b.chain_score);
+) -> (Option<(LongReadAlignment, Vec<LongAnchor>)>, i32) {
+    let (mut best, mut second) = (None::<(LongReadAlignment, Vec<LongAnchor>)>, 0i32);
+    for c in cands {
+        if best
+            .as_ref()
+            .is_none_or(|b| c.0.chain_score > b.0.chain_score)
+        {
+            second = best.as_ref().map_or(second, |b| b.0.chain_score);
             best = Some(c);
         } else {
-            second = second.max(c.chain_score);
+            second = second.max(c.0.chain_score);
         }
     }
     (best, second)
@@ -95,7 +116,7 @@ pub(crate) fn reseed_partial_candidates(
     let weak = lead_span * 3 < re.saturating_sub(r0);
     for i in (0..cands.len()).filter(|&i| weak || i == lead) {
         if let Some(n) = reseed_candidate(index, seq, &cands[i], cfg) {
-            cands[i].0 = n;
+            cands[i] = n;
         }
     }
 }
@@ -105,7 +126,7 @@ fn reseed_candidate(
     seq: &[u8],
     (c, anchors): &(LongReadAlignment, Vec<LongAnchor>),
     cfg: &AlignConfig,
-) -> Option<LongReadAlignment> {
+) -> Option<(LongReadAlignment, Vec<LongAnchor>)> {
     let oriented = orient_seq(seq, c.is_rc);
     let chr = index.chroms.get(usize::from(c.chrom_id))?;
     let window = reseed_window(c, &oriented, chr.ref_seq.len())?;
@@ -115,8 +136,9 @@ fn reseed_candidate(
     }
     let mut merged = [anchors.as_slice(), &local].concat();
     tidy_locus_anchors(&mut merged);
-    chain_candidate(index, &oriented, &merged, (c.chrom_id, c.is_rc), cfg)
+    chain_candidate(index, &oriented, &merged, (c.chrom_id, c.is_rc, false), cfg)
         .filter(|n| n.q_end - n.q_start > c.q_end - c.q_start)
+        .map(|n| (n, merged))
 }
 
 fn reseed_window(c: &LongReadAlignment, oriented: &[u8], chr_len: usize) -> Option<(u32, u32)> {
