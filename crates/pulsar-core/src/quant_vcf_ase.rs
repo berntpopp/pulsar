@@ -89,7 +89,8 @@ mod tests {
 
     use super::record_vcf_snp_obs;
     use crate::aligner::{HOM_ALT_FLAG, IndexContig, IndexSnp, VariantSplicedIndex};
-    use crate::aligner_mate::{MateAlignment, count_overlapped_hom_alt_sites};
+    use crate::aligner_denovo::dedup_mate_ase_spans;
+    use crate::aligner_mate::{MAX_MATE_SPANS, MateAlignment, count_overlapped_hom_alt_sites};
     use crate::realign::RealignTier;
     use crate::seq::{PackedRead2Bit, mix64};
     use crate::splicing::{AlignedSpan, HaplotypeTag};
@@ -185,5 +186,43 @@ mod tests {
         assert_eq!((tag, c.is_empty()), (HaplotypeTag::Unknown, true));
         // 40 sites (beyond any fixed buffer), fragment from H2.
         assert_eq!(obs(40, 30, 10).0, HaplotypeTag::RefH2);
+    }
+
+    /// R1 `[0,100)` and R2 `[50,150)`, one ALT hit each, phased hets at `snps`.
+    fn dedup(snps: &[u32]) -> (usize, u16, AlignedSpan) {
+        let snp = |&pos_0b: &u32| IndexSnp {
+            chrom_id: 0,
+            pos_0b,
+            alt_base: b'G',
+        };
+        let snps: Vec<_> = snps.iter().map(snp).collect();
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c".into(),
+                seq: vec![b'A'; 200],
+            }],
+            &snps,
+            &[],
+        );
+        let (m1, m2) = (mate((0, 100), (0, 0)), mate((50, 150), (0, 0)));
+        let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS * 2];
+        (spans[0], spans[1]) = (m1.spans[0], m2.spans[0]);
+        let (n, dup) = dedup_mate_ase_spans(&idx, 0, (Some(&m1), Some(&m2)), &mut spans, 2);
+        (n, dup, spans[n - 1])
+    }
+
+    #[test]
+    fn ambiguous_mate_overlap_keeps_r1_spans_and_drops_all_r2_alt_hits() {
+        // Overlap ALT is pinned (R1's one hit must be in the overlap): R2's tail kept, 1 dup hit.
+        assert_eq!(
+            dedup(&[60, 70, 120]),
+            (2, 1, AlignedSpan::new(100, 150, 50))
+        );
+        // R1-only het makes the overlap ALT 0 or 1: keep R1's spans only and drop R2's ALT hit,
+        // so the numerator never counts an overlap ALT twice nor a tail site without its hit.
+        assert_eq!(
+            dedup(&[20, 60, 70, 120]),
+            (1, 1, AlignedSpan::new(0, 100, 100))
+        );
     }
 }
