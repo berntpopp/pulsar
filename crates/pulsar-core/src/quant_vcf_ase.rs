@@ -4,38 +4,29 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::aligner::VariantSplicedIndex;
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::splicing::{AlignedSpan, HaplotypeTag};
 
-fn collect_overlapped_het_snps(
-    index: &VariantSplicedIndex,
-    chrom_id: u8,
-    spans: &[AlignedSpan],
-    out: &mut [(u32, bool); 8],
-) -> usize {
-    let Some(chr) = index
-        .chroms
-        .get(usize::from(chrom_id))
-        .filter(|c| !c.het_snps.is_empty())
-    else {
-        return 0;
-    };
-    let mut cnt = 0usize;
-    for sp in spans.iter().filter(|s| s.end > s.start) {
-        let lo = chr.het_snps.partition_point(|&p| p < sp.start);
-        let hi = chr.het_snps.partition_point(|&p| p < sp.end);
-        for &p in &chr.het_snps[lo..hi] {
-            if cnt == out.len() {
-                return cnt;
-            }
-            let h2 = chr
-                .alt_seq
-                .get(p as usize)
-                .is_some_and(u8::is_ascii_lowercase);
-            (out[cnt], cnt) = ((p, h2), cnt + 1);
-        }
-    }
-    cnt
+/// Every `(pos, alt_on_h2)` het SNP the spans overlap; no cap, so the whole-fragment ALT count
+/// is always compared against all of the fragment's sites.
+fn overlapped_het_snps<'a>(
+    chr: &'a IndexedChrom,
+    spans: &'a [AlignedSpan],
+) -> impl Iterator<Item = (u32, bool)> + Clone + 'a {
+    spans
+        .iter()
+        .filter(|s| s.end > s.start)
+        .flat_map(move |sp| {
+            let lo = chr.het_snps.partition_point(|&p| p < sp.start);
+            let hi = chr.het_snps.partition_point(|&p| p < sp.end);
+            chr.het_snps[lo..hi].iter().map(|&p| {
+                let h2 = chr
+                    .alt_seq
+                    .get(p as usize)
+                    .is_some_and(u8::is_ascii_lowercase);
+                (p, h2)
+            })
+        })
 }
 
 /// Record a fragment's `H1`/`H2` allele observation across overlapped VCF SNP sites.
@@ -46,31 +37,29 @@ pub(crate) fn record_vcf_snp_obs(
     alt_hits: u16,
     snp_counts: &mut FxHashMap<(u8, u32), (u32, u32)>,
 ) -> HaplotypeTag {
-    let mut sites = [(0u32, false); 8];
-    let k = collect_overlapped_het_snps(index, chrom_id, spans, &mut sites);
+    let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
+        return HaplotypeTag::Unknown;
+    };
+    let sites = overlapped_het_snps(chr, spans);
+    let k = sites.clone().count();
     if k == 0 {
-        let has_het = index
-            .chroms
-            .get(usize::from(chrom_id))
-            .is_some_and(|c| !c.het_snps.is_empty());
+        let has_het = !chr.het_snps.is_empty();
         return [HaplotypeTag::Unknown, HaplotypeTag::AltH1][usize::from(!has_het && alt_hits > 0)];
     }
     let hits = usize::from(alt_hits);
     if hits > k {
         return HaplotypeTag::Unknown;
     }
-    let n_h1 = sites[..k].iter().filter(|&&(_, h2)| !h2).count();
+    let n_h1 = sites.clone().filter(|&(_, h2)| !h2).count();
     let n_h2 = k - n_h1;
     // A partial ALT count is resolved by haplotype orientation, which unphased sites do not have.
-    let unphased = index.chroms.get(usize::from(chrom_id)).is_some_and(|c| {
-        sites[..k]
-            .iter()
-            .any(|&(p, _)| c.unphased_het_snps.binary_search(&p).is_ok())
-    });
+    let unphased = sites
+        .clone()
+        .any(|(p, _)| chr.unphased_het_snps.binary_search(&p).is_ok());
     if unphased && hits != 0 && hits != k {
         return HaplotypeTag::Unknown;
     }
-    for &(pos_0b, alt_on_h2) in &sites[..k] {
+    for (pos_0b, alt_on_h2) in sites {
         let is_alt = match () {
             () if hits == 0 => Some(false),
             () if hits == k => Some(true),
@@ -96,11 +85,14 @@ pub(crate) fn record_vcf_snp_obs(
 
 #[cfg(test)]
 mod tests {
+    use rustc_hash::FxHashMap;
+
+    use super::record_vcf_snp_obs;
     use crate::aligner::{HOM_ALT_FLAG, IndexContig, IndexSnp, VariantSplicedIndex};
     use crate::aligner_mate::{MateAlignment, count_overlapped_hom_alt_sites};
     use crate::realign::RealignTier;
     use crate::seq::{PackedRead2Bit, mix64};
-    use crate::splicing::AlignedSpan;
+    use crate::splicing::{AlignedSpan, HaplotypeTag};
 
     fn mate(span: (u32, u32), indel: (u8, i8)) -> MateAlignment {
         let meta = (0, false, RealignTier::Tier1AMicroWfa);
@@ -156,5 +148,42 @@ mod tests {
         // The hom-ALT base itself deleted from the read is never counted.
         let gone = [&seq[100..170], &seq[172..202]].concat();
         assert_eq!(count(&gone, &mate((100, 202), (70, 2))), 0);
+    }
+
+    type SnpCounts = FxHashMap<(u8, u32), (u32, u32)>;
+
+    /// `n` phased het SNPs, the last `n - n_h1` with ALT on H2, all inside one 128-bp span.
+    fn obs(n: u32, n_h1: u32, alt_hits: u16) -> (HaplotypeTag, SnpCounts) {
+        let snps: Vec<_> = (0..n)
+            .map(|i| IndexSnp {
+                chrom_id: 0,
+                pos_0b: 2 + 2 * i,
+                alt_base: b"Gg"[usize::from(i >= n_h1)],
+            })
+            .collect();
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c".into(),
+                seq: vec![b'A'; 128],
+            }],
+            &snps,
+            &[],
+        );
+        let mut c = FxHashMap::default();
+        let tag = record_vcf_snp_obs(&idx, 0, &[AlignedSpan::new(0, 128, 128)], alt_hits, &mut c);
+        (tag, c)
+    }
+
+    #[test]
+    fn more_than_eight_het_snps_never_flip_the_haplotype() {
+        // 7 H1 + 3 H2 sites, ALT at the 3 H2 sites: RefH2, ALT counted at the H2 sites only.
+        let (tag, c) = obs(10, 7, 3);
+        assert_eq!(tag, HaplotypeTag::RefH2);
+        assert_eq!((c[&(0, 2)], c[&(0, 20)]), ((1, 0), (0, 1)));
+        // 6 H1 + 6 H2 sites, 6 ALT hits: ambiguous, not AltH1 from a truncated 6+2 window.
+        let (tag, c) = obs(12, 6, 6);
+        assert_eq!((tag, c.is_empty()), (HaplotypeTag::Unknown, true));
+        // 40 sites (beyond any fixed buffer), fragment from H2.
+        assert_eq!(obs(40, 30, 10).0, HaplotypeTag::RefH2);
     }
 }
