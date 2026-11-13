@@ -9,6 +9,7 @@ pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_mate::{boundary_diff_word, overlaps_n_run, project_template_segments};
 pub(crate) use crate::aligner_mate::{compute_template_diff_words, valid_bitmask};
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
+use crate::aligner_site_pair::penalize_boundary_indel;
 use crate::index::RefAltCacheBlock;
 use crate::realign::{RealignTier, best_range_indel_split};
 use crate::realign_tier0::try_full_virtual_gapped;
@@ -292,6 +293,7 @@ fn try_virtual_single_indel(
                         build_virtual_mate(win, is_rc, (d_l, d_r, rs, r_end), sc, tier)
                     {
                         (c.indel_r_pos, c.indel_delta) = (b_u8, delta);
+                        penalize_boundary_indel(&mut c);
                         update_best_mate(best, c);
                     }
                 }

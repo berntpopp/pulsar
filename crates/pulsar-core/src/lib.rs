@@ -17,6 +17,7 @@ mod aligner_long_junc;
 pub mod aligner_long_seed;
 mod aligner_mate;
 mod aligner_rescue;
+mod aligner_site_pair;
 mod aligner_verify;
 pub mod binning;
 pub mod causal_splice;
