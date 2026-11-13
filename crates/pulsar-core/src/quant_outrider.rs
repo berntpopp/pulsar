@@ -6,14 +6,15 @@
 //! only (so an outlier neither shrinks itself by `1 - leverage` nor inflates its own gene variance);
 //! the deleted residual of `s` is scaled by the moderated gene SD and its prediction variance
 //! (Brechtmann 2018 *AJHG* for the outlier model; Smyth 2004 for moderation). `p` values come from
-//! a Student-`t` fitted to all statistics of the cohort per expression quintile (`outrider_null`).
+//! a Student-`t` fitted to all statistics of the cohort per stratum (expression quintile x gene-MAD
+//! tercile) and sign (`outrider_null`). Input: raw fragment counts, median-of-ratios size factors.
 
 use std::fmt::Write as _;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::outrider_null::{fit_pooled_t, moderate_variances};
+use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
 use crate::splicing::{SpliceStrand, power_iter_svd_vec};
 use crate::stats::{benjamini_hochberg_fdr, student_t_two_sided_p};
@@ -21,11 +22,11 @@ use crate::stats::{benjamini_hochberg_fdr, student_t_two_sided_p};
 /// Configuration for the `OUTRIDER` / `saseR` single-sample cohort expression outlier caller.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutriderConfig {
-    /// Minimum 90th-percentile cohort `TPM` required for a gene to be tested (`default = 1.0`).
-    pub min_tpm: f64,
+    /// Minimum cohort median of raw fragment counts for a gene to be tested (`default = 10`).
+    pub min_median_count: f64,
     /// Per-sample Benjamini-Hochberg adjusted FDR threshold (`default = 0.05`).
     pub max_fdr: f64,
-    /// Minimum absolute leave-one-out `|log2_fc|` threshold (`default = 0.50`).
+    /// Minimum absolute leave-one-out `|log2_fc|` threshold (`default = 0`, as `OUTRIDER`).
     pub min_abs_log2_fc: f64,
     /// Optional explicit latent confounder dimension `q` (`None` = `n/5` clamped to `[5, 20]`).
     pub latent_q: Option<usize>,
@@ -34,9 +35,9 @@ pub struct OutriderConfig {
 impl Default for OutriderConfig {
     fn default() -> Self {
         Self {
-            min_tpm: 1.0,
+            min_median_count: 10.0,
             max_fdr: 0.05,
-            min_abs_log2_fc: 0.50,
+            min_abs_log2_fc: 0.0,
             latent_q: None,
         }
     }
@@ -66,6 +67,9 @@ struct ExpressedGeneRow {
     strand: SpliceStrand,
     tpms: Vec<f64>,
     ase_fdrs: Vec<f64>,
+    /// Raw fragment counts.
+    counts: Vec<f64>,
+    /// `log2(K / s + 1)` with median-of-ratios size factors `s` (set by `normalise`).
     y: Vec<f64>,
     has_toxic: bool,
 }
@@ -81,10 +85,11 @@ pub fn detect_cohort_expression_outliers(
     if n_samples < 3 {
         return Vec::new();
     }
-    let expressed = collect_expressed_genes(cohort, toxic_exons, cfg.min_tpm);
+    let mut expressed = collect_expressed_genes(cohort, toxic_exons, cfg.min_median_count);
     if expressed.is_empty() {
         return Vec::new();
     }
+    normalise(&mut expressed, n_samples);
     let by_sample = loo_statistics(&expressed, n_samples, cfg.latent_q);
     let mut out = Vec::new();
     for (s, sample_calls) in by_sample.into_iter().enumerate() {
@@ -125,7 +130,7 @@ pub fn detect_cohort_expression_outliers(
 fn collect_expressed_genes(
     cohort: &[Vec<GeneQuantRecord>],
     toxic_exons: &[ToxicExonCandidate],
-    min_tpm: f64,
+    min_median_count: f64,
 ) -> Vec<ExpressedGeneRow> {
     let n_samples = cohort.len();
     let toxic_genes: FxHashSet<&str> = toxic_exons.iter().map(|t| t.gene_id.as_str()).collect();
@@ -137,42 +142,73 @@ fn collect_expressed_genes(
             meta.push((r.gene_id.clone(), r.gene_name.clone(), r.chrom_id, r.strand));
         }
     }
-    let mut tpms_by_g = vec![vec![0.0_f64; n_samples]; meta.len()];
-    let mut ase_by_g = vec![vec![1.0_f64; n_samples]; meta.len()];
+    let mut vals = vec![vec![(0.0_f64, 1.0_f64, 0.0_f64); n_samples]; meta.len()];
     for (s, sample) in cohort.iter().enumerate() {
         for r in sample {
             if let Some(&g_idx) = idx_map.get(&r.gene_id) {
-                tpms_by_g[g_idx][s] = r.tpm.max(0.0);
-                ase_by_g[g_idx][s] = r.ase_padj_fdr;
+                vals[g_idx][s] = (r.tpm.max(0.0), r.ase_padj_fdr, f64::from(r.raw_fragments));
             }
         }
     }
-    let p90_idx = ((n_samples - 1) * 9).div_euclid(10);
     meta.into_iter()
-        .zip(tpms_by_g)
-        .zip(ase_by_g)
-        .filter_map(
-            |(((gene_id, gene_name, chrom_id, strand), tpms), ase_fdrs)| {
-                let mut sorted_tpm = tpms.clone();
-                sorted_tpm.sort_by(f64::total_cmp);
-                if sorted_tpm[p90_idx] < min_tpm {
-                    return None;
-                }
-                let y: Vec<f64> = tpms.iter().map(|&t| (t + 1.0).log2()).collect();
-                let has_toxic = toxic_genes.contains(gene_id.as_str());
-                Some(ExpressedGeneRow {
-                    gene_id,
-                    gene_name,
-                    chrom_id,
-                    strand,
-                    tpms,
-                    ase_fdrs,
-                    y,
-                    has_toxic,
-                })
-            },
-        )
+        .zip(vals)
+        .filter_map(|((gene_id, gene_name, chrom_id, strand), v)| {
+            let counts: Vec<f64> = v.iter().map(|x| x.2).collect();
+            if median(&counts) < min_median_count {
+                return None;
+            }
+            let has_toxic = toxic_genes.contains(gene_id.as_str());
+            Some(ExpressedGeneRow {
+                gene_id,
+                gene_name,
+                chrom_id,
+                strand,
+                tpms: v.iter().map(|x| x.0).collect(),
+                ase_fdrs: v.iter().map(|x| x.1).collect(),
+                counts,
+                y: Vec::new(),
+                has_toxic,
+            })
+        })
         .collect()
+}
+
+/// Median-of-ratios size factors (`DESeq2`, Love 2014) over genes without a zero; `y = log2(K/s + 1)`.
+#[expect(clippy::cast_precision_loss, reason = "gene counts fit in f64")]
+fn normalise(expressed: &mut [ExpressedGeneRow], n: usize) {
+    let mut ratios: Vec<Vec<f64>> = vec![Vec::new(); n];
+    for g in expressed
+        .iter()
+        .filter(|g| g.counts.iter().all(|&c| c > 0.0))
+    {
+        let mean_log = g.counts.iter().map(|c| c.ln()).sum::<f64>() / n as f64;
+        for (dst, c) in ratios.iter_mut().zip(&g.counts) {
+            dst.push(c.ln() - mean_log);
+        }
+    }
+    let sf: Vec<f64> = ratios
+        .iter()
+        .map(|r| if r.is_empty() { 1.0 } else { median(r).exp() })
+        .collect();
+    for g in expressed {
+        g.y = g
+            .counts
+            .iter()
+            .zip(&sf)
+            .map(|(c, s)| (c / s + 1.0).log2())
+            .collect();
+    }
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let mid = s.len() >> 1;
+    if s.len() % 2 == 1 {
+        s[mid]
+    } else {
+        f64::midpoint(s[mid - 1], s[mid])
+    }
 }
 
 /// Uncentred sample Gram matrix `Y^T Y` (`n x n`, row-major) of the expressed genes.
@@ -282,7 +318,7 @@ fn loo_sample(
     let df = (keep.len() as f64 - 1.0 - basis.len() as f64).max(1.0);
     let s2: Vec<f64> = fits.iter().map(|f| f.rss / df).collect();
     let level: Vec<f64> = fits.iter().map(|f| f.mean).collect();
-    let (post, _) = moderate_variances(&s2, df, &level);
+    let (post, dtot, flag) = moderate_variances(&s2, df, &level);
     let infl = 1.0 + 1.0 / keep.len() as f64 + scores.iter().map(|x| x * x).sum::<f64>();
     expressed
         .iter()
@@ -298,6 +334,8 @@ fn loo_sample(
                     .sum::<f64>();
             let resid = gene.y[held] - pred;
             let t = resid / (var * infl).max(1e-18).sqrt();
+            // Unshrunk (hypervariable) genes: t(df) -> t(d + d0) quantile, one reference for all.
+            let t = if flag[gi] { map_t_df(t, df, dtot) } else { t };
             (gi, (pred.exp2() - 1.0).max(0.0), resid, t)
         })
         .collect()
@@ -305,10 +343,13 @@ fn loo_sample(
 
 type RawOutriderCall = (usize, f64, f64, f64, f64);
 
-/// Expression strata of the pooled null (tail shape depends on depth: low counts are discrete).
-const NULL_STRATA: usize = 5;
+/// Null strata: expression quintile x gene-spread (MAD) tercile of `log2(K + 1)`.
+const EXPR_STRATA: usize = 5;
+const SPREAD_STRATA: usize = 3;
 
-/// LOO statistics of every sample, then `p` from a Student-`t` fitted per expression stratum.
+/// LOO statistics of every sample, then `p` from a Student-`t` fitted per stratum and sign: log-scale
+/// NB residuals are skewed (log-Gamma has a heavy lower tail) and their tails depend on depth and
+/// dispersion, so one symmetric reference would over-penalise up-outliers.
 fn loo_statistics(
     expressed: &[ExpressedGeneRow],
     n: usize,
@@ -322,46 +363,61 @@ fn loo_statistics(
             loo_sample(expressed, &gram, s, &keep, q)
         })
         .collect();
-    let stratum = expression_strata(expressed);
-    let nulls: Vec<(f64, f64)> = (0..NULL_STRATA)
+    let stratum = null_strata(expressed);
+    let n_strata = EXPR_STRATA * SPREAD_STRATA;
+    let nulls: Vec<[(f64, f64); 2]> = (0..n_strata)
         .map(|b| {
-            let t: Vec<f64> = per
-                .iter()
-                .flatten()
-                .filter(|x| stratum[x.0] == b)
-                .map(|x| x.3)
-                .collect();
-            fit_pooled_t(&t)
+            [true, false].map(|up| {
+                let half: Vec<f64> = per
+                    .iter()
+                    .flatten()
+                    .filter(|x| stratum[x.0] == b && (x.3 >= 0.0) == up)
+                    .flat_map(|x| [x.3.abs(), -x.3.abs()])
+                    .collect();
+                fit_pooled_t(&half)
+            })
         })
         .collect();
     per.into_iter()
         .map(|rows| {
             rows.into_iter()
                 .map(|(g, exp_tpm, lfc, t)| {
-                    let (scale, nu) = nulls[stratum[g]];
-                    (
-                        g,
-                        exp_tpm,
-                        lfc,
-                        t / scale,
-                        student_t_two_sided_p(t / scale, nu),
-                    )
+                    let (scale, nu) = nulls[stratum[g]][usize::from(t < 0.0)];
+                    let p = student_t_two_sided_p(t / scale, nu).min(1.0);
+                    (g, exp_tpm, lfc, t / scale, p)
                 })
                 .collect()
         })
         .collect()
 }
 
-/// Quantile stratum (`0..NULL_STRATA`) of each gene's mean `log2(TPM + 1)`.
-fn expression_strata(expressed: &[ExpressedGeneRow]) -> Vec<usize> {
-    let level: Vec<f64> = expressed.iter().map(|g| g.y.iter().sum::<f64>()).collect();
-    let mut order: Vec<usize> = (0..level.len()).collect();
-    order.sort_by(|&a, &b| level[a].total_cmp(&level[b]));
-    let mut out = vec![0usize; level.len()];
-    for (rank, &g) in order.iter().enumerate() {
-        out[g] = (rank * NULL_STRATA).div_euclid(level.len().max(1));
-    }
-    out
+/// Stratum of each gene: expression quintile x MAD tercile of `log2(K + 1)` over all samples (the
+/// MAD is robust, so a gene's own outlier does not move it into a heavier-tailed stratum).
+fn null_strata(expressed: &[ExpressedGeneRow]) -> Vec<usize> {
+    let raw: Vec<Vec<f64>> = expressed
+        .iter()
+        .map(|g| g.counts.iter().map(|c| (c + 1.0).log2()).collect())
+        .collect();
+    #[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+    let level: Vec<f64> = raw
+        .iter()
+        .map(|r| r.iter().sum::<f64>() / r.len() as f64)
+        .collect();
+    let spread: Vec<f64> = raw
+        .iter()
+        .map(|r| {
+            let m = median(r);
+            median(&r.iter().map(|x| (x - m).abs()).collect::<Vec<_>>())
+        })
+        .collect();
+    let (e, d) = (
+        rank_bins(&level, EXPR_STRATA),
+        rank_bins(&spread, SPREAD_STRATA),
+    );
+    e.iter()
+        .zip(&d)
+        .map(|(a, b)| a * SPREAD_STRATA + b)
+        .collect()
 }
 
 /// Format [`OutriderOutlierCall`] records as a tab-separated table (`.tsv`).
@@ -407,7 +463,8 @@ mod tests {
             chrom_id: 0,
             strand: SpliceStrand::Forward,
             exonic_length: 1_000,
-            raw_fragments: 100,
+            // Counts follow the expression level (the caller works on raw fragments).
+            raw_fragments: f64_to_u32(tpm.round()),
             spliced_fragments: 50,
             cpm: tpm,
             tpm,
@@ -417,6 +474,10 @@ mod tests {
             ase_p_value: ase_padj_fdr,
             ase_padj_fdr,
         }
+    }
+
+    fn f64_to_u32(x: f64) -> u32 {
+        u32::try_from(format!("{x:.0}").parse::<u64>().unwrap_or(0)).unwrap_or(u32::MAX)
     }
 
     fn normal(rng: &mut ChaCha8Rng) -> f64 {
@@ -430,7 +491,7 @@ mod tests {
         let h: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
         let mut y = vec![vec![0.0; genes]; n];
         for g in 0..genes {
-            let (level, load) = (rng.gen_range(2.0..10.0), 0.3 * normal(&mut rng));
+            let (level, load) = (rng.gen_range(5.0..11.0), 0.3 * normal(&mut rng));
             let sd = rng.gen_range(0.1..0.4);
             for (s, row) in y.iter_mut().enumerate() {
                 let batch =
@@ -503,5 +564,44 @@ mod tests {
         }
         let calls = detect_cohort_expression_outliers(&cohort, &[], &OutriderConfig::default());
         assert!(calls.len() <= 2, "{} calls on a null cohort", calls.len());
+    }
+
+    /// Parity with the pulsar-sim benchmark caller (`scripts/cluster/h7c_events.py`, branch
+    /// `fix/expr-benchmark`): `fixtures/outrider_parity.*` were written by
+    /// `make_outrider_parity_fixture.py` (NB counts, 1,500 genes x 16 samples, 8 injected 10x / 0.1x
+    /// outliers, seed 2026) together with the Python caller's calls.
+    #[test]
+    fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
+        let counts = include_str!("../../../fixtures/outrider_parity.counts.tsv");
+        let expected = include_str!("../../../fixtures/outrider_parity.calls.tsv");
+        let mut lines = counts.lines();
+        let samples: Vec<&str> = lines
+            .next()
+            .unwrap_or_default()
+            .split('\t')
+            .skip(1)
+            .collect();
+        let mut cohort: Vec<Vec<GeneQuantRecord>> = vec![Vec::new(); samples.len()];
+        for (g, line) in lines.enumerate() {
+            for (s, v) in line.split('\t').skip(1).enumerate() {
+                let mut rec = make_gene_rec(g, 1.0, 1.0);
+                rec.gene_id = format!("G{g:04}");
+                rec.raw_fragments = v.parse().unwrap_or(0);
+                cohort[s].push(rec);
+            }
+        }
+        let mut got: Vec<(String, String)> =
+            detect_cohort_expression_outliers(&cohort, &[], &OutriderConfig::default())
+                .into_iter()
+                .map(|c| (samples[c.sample_idx].to_owned(), c.gene_id))
+                .collect();
+        got.sort();
+        let want: Vec<(String, String)> = expected
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .collect();
+        assert_eq!(got, want);
     }
 }
