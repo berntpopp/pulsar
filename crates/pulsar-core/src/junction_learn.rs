@@ -11,6 +11,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, MateAlignment};
+use crate::aligner_rescue::OverhangHit;
 use crate::splicing::SpliceStrand;
 
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
@@ -21,19 +22,37 @@ pub const MIN_LEARN_FRAGMENTS: u16 = 3;
 /// At least one supporting fragment must anchor this many bases on both sides.
 pub const MIN_LEARN_ANCHOR: u16 = 12;
 
-/// Entries with `site` in `[lo, hi]` from the GTF table, then from the learned table (each sorted).
+/// `(canonical, non-canonical)` gap penalty of a read using a learned junction. Learning removes
+/// only the search, not the per-read evidence: a 3-bp insertion next to a repeat copy must not be
+/// pulled onto a learned repeat "junction" (H7b chr14:90266086-90273385) for free.
+pub const LEARNED_PENALTY: [u8; 2] = [1, 2];
+
+/// `(entry, learned)` with `site` in `[lo, hi]` from the GTF table, then the learned table (each sorted).
 pub(crate) fn sites_in<'a>(
     gtf: &'a [Site],
     learned: &'a [Site],
     lo: u32,
     hi: u32,
-) -> impl Iterator<Item = Site> + 'a {
-    let window = move |t: &'a [Site]| {
+) -> impl Iterator<Item = (Site, bool)> + 'a {
+    let window = move |t: &'a [Site], is_learned: bool| {
         let i = t.partition_point(|s| s.0 < lo);
         let j = t.partition_point(|s| s.0 <= hi).max(i);
-        t[i..j].iter().copied()
+        t[i..j].iter().map(move |&s| (s, is_learned))
     };
-    window(gtf).chain(window(learned))
+    window(gtf, false).chain(window(learned, true))
+}
+
+/// Charge a rescue hit on a learned junction its gap penalty; non-canonical ones need an exact overhang.
+pub(crate) fn learned_cost(mut hit: OverhangHit, learned: bool) -> Option<OverhangHit> {
+    if !learned {
+        return Some(hit);
+    }
+    let nc = hit.junc.2 == SpliceStrand::NonCanonical;
+    if nc && hit.edits > 0 {
+        return None;
+    }
+    hit.penalty = LEARNED_PENALTY[usize::from(nc)];
+    Some(hit)
 }
 
 type JuncKey = (u8, u32, u32, SpliceStrand);
@@ -177,8 +196,31 @@ mod tests {
             "learned once"
         );
         let gtf = &idx[0].annotated_donors;
-        let got: Vec<Site> = sites_in(gtf, &idx[0].learned_donors, 90, 310).collect();
-        assert_eq!(got.len(), 2);
+        let got: Vec<(Site, bool)> = sites_in(gtf, &idx[0].learned_donors, 90, 310).collect();
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), [false, true]);
         assert_eq!(sites_in(gtf, &idx[0].learned_donors, 101, 299).count(), 0);
+    }
+
+    #[test]
+    fn learned_hits_pay_a_gap_penalty_and_noncanonical_ones_need_an_exact_overhang() {
+        let hit = |strand, edits| OverhangHit {
+            r_inner: 0,
+            r_outer: 8,
+            junc: (300, 700, strand),
+            span: crate::splicing::AlignedSpan::new(700, 708, 8),
+            chain: None,
+            edits,
+            alt_matches: 0,
+            penalty: 0,
+        };
+        let nc = SpliceStrand::NonCanonical;
+        assert_eq!(learned_cost(hit(nc, 1), false).map(|h| h.penalty), Some(0));
+        assert!(learned_cost(hit(nc, 1), true).is_none());
+        assert_eq!(
+            learned_cost(hit(nc, 0), true).map(|h| h.penalty),
+            Some(LEARNED_PENALTY[1])
+        );
+        let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true);
+        assert_eq!(fwd.map(|h| h.penalty), Some(LEARNED_PENALTY[0]));
     }
 }

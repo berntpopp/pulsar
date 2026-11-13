@@ -6,7 +6,7 @@ use crate::aligner_exec::AlignConfig;
 use crate::aligner_extend::extend_clipped_ends;
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
-use crate::junction_learn::sites_in;
+use crate::junction_learn::{learned_cost, sites_in};
 use crate::realign::RealignTier;
 use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
@@ -212,13 +212,16 @@ pub(crate) fn rescue_right_overhang(
 
     let mut best: Option<(i32, OverhangHit)> = None;
     let (lo, hi) = (g_r.saturating_sub(12), g_r.saturating_add(4));
-    for (d, a, strand) in sites_in(&ctx.chr.annotated_donors, &ctx.chr.learned_donors, lo, hi) {
+    for ((d, a, strand), learned) in
+        sites_in(&ctx.chr.annotated_donors, &ctx.chr.learned_donors, lo, hi)
+    {
         let b_i = i64::from(d) - ctx.diag;
         if a <= d || a - d > ctx.cfg.max_intron_len || b_i < b_min || b_i > b_max {
             continue;
         }
         if let Ok(b) = usize::try_from(b_i)
             && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), min_a, true)
+            && let Some(hit) = learned_cost(hit, learned)
         {
             let qual = overhang_qual(hit.r_outer - b, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
@@ -288,7 +291,7 @@ fn try_chain_second_gtf_donor(
         return None;
     }
     let (gtf, learned) = (&ctx.chr.annotated_donors, &ctx.chr.learned_donors);
-    for (d2, a2, st2) in sites_in(gtf, learned, min_d2, g_end1) {
+    for ((d2, a2, st2), _) in sites_in(gtf, learned, min_d2, g_end1) {
         if a2 <= d2 || a2 - d2 > ctx.cfg.max_intron_len {
             continue;
         }
@@ -404,18 +407,15 @@ pub(crate) fn rescue_left_overhang(
 
     let mut best: Option<(i32, OverhangHit)> = None;
     let (lo, hi) = (g_l_u32.saturating_sub(4), g_l_u32.saturating_add(12));
-    for (a, d, strand) in sites_in(
-        &ctx.chr.annotated_acceptors,
-        &ctx.chr.learned_acceptors,
-        lo,
-        hi,
-    ) {
+    let (gtf, learned_t) = (&ctx.chr.annotated_acceptors, &ctx.chr.learned_acceptors);
+    for ((a, d, strand), learned) in sites_in(gtf, learned_t, lo, hi) {
         let b_i = i64::from(a) - ctx.diag;
         if a <= d || a - d > ctx.cfg.max_intron_len || b_i < b_min || b_i > b_max {
             continue;
         }
         if let Ok(b) = usize::try_from(b_i)
             && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), min_a, true)
+            && let Some(hit) = learned_cost(hit, learned)
         {
             let qual = overhang_qual(b - hit.r_outer, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
@@ -480,7 +480,7 @@ fn try_chain_second_gtf_acceptor(
         return None;
     }
     let (gtf, learned) = (&ctx.chr.annotated_acceptors, &ctx.chr.learned_acceptors);
-    for (a0, d0, st0) in sites_in(gtf, learned, g_start1, max_a0) {
+    for ((a0, d0, st0), _) in sites_in(gtf, learned, g_start1, max_a0) {
         if a0 <= d0 || a0 - d0 > ctx.cfg.max_intron_len {
             continue;
         }
