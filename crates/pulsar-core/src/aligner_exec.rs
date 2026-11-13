@@ -353,18 +353,21 @@ fn align_fragment_pair(
         tag_mate_haplotype(index, r1, &mut m1);
         return (m1, None);
     }
+    // Far-site pairing per mate, also when it is rescued next to the other one (`pair_sites`).
+    let p1 = (r1, !scratch.repeat_capped);
     let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
+    let p2 = (r2, !scratch.repeat_capped);
 
     match (m1, m2) {
-        (Some(a), None) => m2 = rescue_mate_near_anchor(index, &a, r2, cfg),
-        (None, Some(b)) => m1 = rescue_mate_near_anchor(index, &b, r1, cfg),
+        (Some(a), None) => m2 = rescue_mate_near_anchor(index, &a, p2, cfg),
+        (None, Some(b)) => m1 = rescue_mate_near_anchor(index, &b, p1, cfg),
         (Some(a), Some(b)) if !is_concordant_pair(&a, &b, cfg) => {
-            resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
+            resolve_discordant_mates(index, (p1, p2), (&mut m1, &mut m2), &(a, b), cfg);
         }
         (Some(a), Some(b)) => {
-            if let Some(r1_res) = try_reanchor_mate(index, &b, r1, &a, cfg) {
+            if let Some(r1_res) = try_reanchor_mate(index, &b, p1, &a, cfg) {
                 m1 = Some(r1_res);
-            } else if let Some(r2_res) = try_reanchor_mate(index, &a, r2, &b, cfg) {
+            } else if let Some(r2_res) = try_reanchor_mate(index, &a, p2, &b, cfg) {
                 m2 = Some(r2_res);
             }
         }
@@ -384,7 +387,7 @@ fn align_fragment_pair(
 fn try_reanchor_mate(
     index: &VariantSplicedIndex,
     anchor: &MateAlignment,
-    mate_read: &PackedRead2Bit,
+    mate_read: (&PackedRead2Bit, bool),
     cur: &MateAlignment,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
@@ -396,7 +399,7 @@ fn try_reanchor_mate(
 
 fn resolve_discordant_mates(
     index: &VariantSplicedIndex,
-    (r1, r2): (&PackedRead2Bit, &PackedRead2Bit),
+    (r1, r2): ((&PackedRead2Bit, bool), (&PackedRead2Bit, bool)),
     (m1_out, m2_out): (&mut Option<MateAlignment>, &mut Option<MateAlignment>),
     (a, b): &(MateAlignment, MateAlignment),
     cfg: &AlignConfig,
@@ -506,6 +509,7 @@ fn align_single_mate(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
+    scratch.repeat_capped = false;
     if usize::from(read.len) < SYNCMER_K {
         return None;
     }
