@@ -127,6 +127,22 @@ fn far_annotated_site_pair_rescues_short_overhang_skip() {
     }
 }
 
+/// H13b RPS19 A3SS +10 (`33M485N1M10D41M`): an acceptor 10 bp into the annotated exon, whose
+/// first base happens to match the annotated exon start, is a novel junction, not "annotated
+/// junction + 1M + 10-bp deletion".
+#[test]
+fn long_inward_acceptor_shift_is_a_novel_junction_not_a_deletion() {
+    let mut s = reference();
+    let (d, a) = (EXON_A.1, EXON_B.0);
+    let au = a as usize;
+    s[au + 8..au + 11].copy_from_slice(b"AGC"); // canonical acceptor at +10, starting like exon B
+    let idx = index(&s);
+    for left in [30usize, 40, 50, 64] {
+        let got = summary(&align_split(&idx, &s, (d, a + 10), left).unwrap());
+        assert_eq!(got, (vec![(d, a + 10)], 0, (0, 100)), "left={left}");
+    }
+}
+
 /// A germline deletion ending at the donor reads exactly like an inward donor shift onto a `GT`
 /// (HG002 chr16:1067030 13-bp deletion; pricing it as a junction added 337 recurrent false
 /// junctions to H7b). Without a VCF the aligner keeps "deletion + annotated junction".
