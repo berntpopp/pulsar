@@ -67,8 +67,8 @@ fn cigar_of<'a>(sam: &'a str, name: &str) -> Option<&'a str> {
         .and_then(|f| f.get(5).copied())
 }
 
-fn fixture_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pulsar_two_pass_{}", std::process::id()));
+fn fixture_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pulsar_two_pass_{tag}_{}", std::process::id()));
     let s = reference();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(
@@ -81,7 +81,7 @@ fn fixture_dir() -> PathBuf {
 
 #[test]
 fn early_short_overhang_read_gets_the_learned_junction_only_in_pass_two() {
-    let dir = fixture_dir();
+    let dir = fixture_dir("pass");
     let one = run(&dir, false, 4);
     let two = run(&dir, true, 4);
     let intron = format!("{}N", ACCEPTOR - DONOR);
@@ -91,5 +91,34 @@ fn early_short_overhang_read_gets_the_learned_junction_only_in_pass_two() {
     assert_eq!(cigar_of(&two, "short"), Some(&*format!("94M{intron}6M")));
     // Two-pass output does not depend on the thread count.
     assert_eq!(run(&dir, true, 1), two);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two-pass x moved BAM chunks: pass 2 moves each chunk into the in-memory BAM buffer after the
+/// SAM write, so adding `--out-bam` must not change the SAM, and the BAM gets every record.
+#[test]
+fn two_pass_with_bam_buffer_keeps_sam_identical() {
+    let dir = fixture_dir("bam");
+    let sam_only = run(&dir, true, 4);
+    let (sam_path, bam_path) = (dir.join("both.sam"), dir.join("both.bam"));
+    let spec = CustomGenomeBenchSpec {
+        fasta: dir.join("ref.fa"),
+        fastq_singles: vec![dir.join("r.fq")],
+        out_sam: Some(sam_path.clone()),
+        out_bam: Some(bam_path.clone()),
+        two_pass: true,
+        ..CustomGenomeBenchSpec::default()
+    };
+    let pool = ThreadPoolBuilder::new().num_threads(4).build();
+    assert!(pool.is_ok_and(|p| p.install(|| run_custom_genome_benchmark(&spec).is_ok())));
+    assert_eq!(
+        std::fs::read_to_string(&sam_path).unwrap_or_default(),
+        sam_only
+    );
+    let bam_len = std::fs::metadata(&bam_path).map_or(0, |m| m.len());
+    assert!(
+        bam_len > 100_000,
+        "BAM holds the {FILLERS} filler records ({bam_len} B)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
