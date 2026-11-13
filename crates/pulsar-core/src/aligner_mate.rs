@@ -526,9 +526,10 @@ pub(crate) fn count_overlapped_hom_alt_sites(
             while diff != 0 {
                 let bit = diff.trailing_zeros() as usize;
                 let pos = cur + bit;
-                let q_idx = r_off + (pos - (sp.start as usize));
+                let gap_free = r_off + (pos - (sp.start as usize));
                 if let Ok(p_u32) = u32::try_from(pos)
                     && chr.het_snps.binary_search(&p_u32).is_err()
+                    && let Some(q_idx) = mate.read_offset_past_indels(gap_free)
                     && q_idx < usize::from(rd.len)
                 {
                     let (qw, qb) = (q_idx >> 6, q_idx & 63);

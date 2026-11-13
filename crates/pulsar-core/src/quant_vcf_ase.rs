@@ -93,3 +93,68 @@ pub(crate) fn record_vcf_snp_obs(
         HaplotypeTag::Unknown
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::aligner::{HOM_ALT_FLAG, IndexContig, IndexSnp, VariantSplicedIndex};
+    use crate::aligner_mate::{MateAlignment, count_overlapped_hom_alt_sites};
+    use crate::realign::RealignTier;
+    use crate::seq::{PackedRead2Bit, mix64};
+    use crate::splicing::AlignedSpan;
+
+    fn mate(span: (u32, u32), indel: (u8, i8)) -> MateAlignment {
+        let meta = (0, false, RealignTier::Tier1AMicroWfa);
+        let mut m = MateAlignment::single_span(
+            meta,
+            (0, 2, 1, 0),
+            (0, 100),
+            AlignedSpan::new(span.0, span.1, 100),
+        );
+        (m.indel_r_pos, m.indel_delta) = indel;
+        m
+    }
+
+    #[test]
+    fn hom_alt_count_respects_inline_indels() {
+        let seq: Vec<u8> = (0..1_000u64)
+            .map(|i| b"ACGT"[(mix64(i ^ 0x0BAD_5EED) & 3) as usize])
+            .collect();
+        let alt = match seq[170] {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        let snp = IndexSnp {
+            chrom_id: 0,
+            pos_0b: 170,
+            alt_base: alt | HOM_ALT_FLAG,
+        };
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: seq.clone(),
+            }],
+            &[snp],
+            &[],
+        );
+        let count = |raw: &[u8], m: &MateAlignment| {
+            count_overlapped_hom_alt_sites(
+                &idx.chroms[0],
+                &PackedRead2Bit::from_ascii(raw, &[b'I'; 100]),
+                m,
+            )
+        };
+        // 2-bp deletion before read offset 40: g170 sits at read offset 68, not 70.
+        let mut del = [&seq[100..140], &seq[142..202]].concat();
+        del[68] = alt;
+        assert_eq!(count(&del, &mate((100, 202), (40, 2))), 1);
+        // 2-bp insertion at read offset 40: g170 sits at read offset 72.
+        let mut ins = [&seq[100..140], b"AC", &seq[140..198]].concat();
+        ins[72] = alt;
+        assert_eq!(count(&ins, &mate((100, 198), (40, -2))), 1);
+        // The hom-ALT base itself deleted from the read is never counted.
+        let gone = [&seq[100..170], &seq[172..202]].concat();
+        assert_eq!(count(&gone, &mate((100, 202), (70, 2))), 0);
+    }
+}

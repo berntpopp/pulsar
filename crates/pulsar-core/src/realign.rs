@@ -511,6 +511,26 @@ impl MateAlignment {
         if end > 0 { end as u16 } else { 0 }
     }
 
+    /// Map a gap-free read offset (`r_start` + genomic span bases walked) past the inline indels;
+    /// `None` when that genomic base is deleted from the read.
+    pub(crate) fn read_offset_past_indels(&self, mut q: usize) -> Option<usize> {
+        let (inds, n) = self.indels_u16();
+        for &(rp, d) in &inds[..n] {
+            let (rp, len) = (usize::from(rp), usize::from(d.unsigned_abs()));
+            if rp > q {
+                break;
+            }
+            if d > 0 && q < rp + len {
+                return None;
+            } else if d > 0 {
+                q -= len;
+            } else {
+                q += len;
+            }
+        }
+        Some(q)
+    }
+
     /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
     #[inline]
     #[must_use]
