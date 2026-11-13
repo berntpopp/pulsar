@@ -572,3 +572,55 @@ fn spliced_terminal_overhang_bridge_threshold_and_best_shift() {
         (1, 2, 0)
     );
 }
+
+/// H11 PE250 `CTRL_04:R9726234` (R1): its first 192-bp tile is rescued onto the annotated junction
+/// with a 10-bp deletion already in span 0. The splice-indel bridge assumed an ungapped span 0, put
+/// the junction at read position 197 of a 192-bp tile and indexed past the error bitplane (panic).
+/// Reference: `GRCh38` `chr1:32,669,101-32,669,700`; exons from GENCODE v46 `ENST00000414241`.
+#[test]
+fn tiled_250bp_read_with_deletion_before_annotated_junction_does_not_panic() {
+    use pulsar_core::aligner::{AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::realign::align_tiled_short_read;
+    use pulsar_core::splicing::SpliceStrand;
+
+    let seq = [
+        "GGGTCAGTTGCTGATGATCAGAAACTTATGATGTGAGTAGAATCCATTCAGAGTTTCTAAATATCTTGTCTAAGTTTTATGTTTAGTCAC",
+        "CATTTCAAGGTTTTTTTCCTTTGTTTTTTTTTCACTGAAGTTGGGATACTCGTTCAAACAATACTTCCAAACCAAGCCACTCAGTTGATG",
+        "CTCACACTGCTGAAGTGAACTGCCTTTCTTTCAATCCTTATAGTGAGTTCATTCTTGCCACAGGATCAGCTGACAAGGTCAGTTTCGTTT",
+        "ATTTTAATAGAAAACATAATTTCTCTAGGTTTTTTTGAATTGCAGAGATATTTTACTTACAGTATTTTTTTTTTCTTAAAAAATTGATTA",
+        "CTCTTGCTTTTCTTTTTGTACATAGACTGTTGCCTTGTGGGATCTGAGAAATCTGAAACTTAAGTTGCATTCCTTTGAGTCACATAAGGA",
+        "TGAAATATTCCAGGTAAGAGAAACTAATGCTACTATTTTGTTTGTTTTAAGAAAAACCTGCTGGGCGCGGTCGCTCACGCCTGTAATCCC",
+        "AGCACTTTGGGAGGCTGAAGCGGGCGGATCACAAGGTCAGGAGATCGAGACCATCCTGGC",
+    ]
+    .concat();
+    let read = [
+        "ACAGTCTTGTCAGCAGATCCTGTGGCAAGAATGAACTCACTATAAGGATTGAAAGAGAGGCAGCAGTGTGAGCGTCGCTTCAGCAGTGTG",
+        "AGCGTCAACTGAATGGCTTGGTTTGGAAGCACTGTGTGAACAAGTACCCCAAATCATAAGTTTCTGATCACCAGCAACTGACCCAAACAG",
+        "AGACTCATGGAGCAGATGCCAGGAAACATCTACTACTGCTGTATGCCCTGTAAACACGGTCTTCACATCC",
+    ]
+    .concat();
+    let qual = [
+        "@@A??@7@A@D3A@DC?<?ED>FFFFFEDFDC=A=@ADE8DDH@AFGE8FIEEE>@AGA<EIFIFA?8:>CGE;<=/ACB?F2AEDH:GG",
+        "FEHHIGE@GGD5?GIIIG@@:C@;;<:=DB9@II:>IEDC<;CDBDHC<GFA/-,=GEGH=9@:=E@@FHDF>HH;C0<BFF#;DEE<?=",
+        "CHDFHDF@DD?9;##87<>DFHFCEB>:BAAB7#/>C;DADDD>E=:#)7.<7<(>$:=;#<B,;=:>?3",
+    ]
+    .concat();
+    let ctg = IndexContig {
+        name: "w1".into(),
+        seq: seq.into_bytes(),
+    };
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(130, 257), (385, 463)],
+    };
+    let idx = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+    let aln = align_tiled_short_read(
+        &idx,
+        read.as_bytes(),
+        qual.as_bytes(),
+        &AlignConfig::default(),
+    );
+    // The read belongs to chr6 (truth); here it may stay unmapped, but it must not panic.
+    assert!(aln.is_none_or(|m| m.r_end_u16() <= 250));
+}

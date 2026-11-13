@@ -520,7 +520,9 @@ pub(crate) fn finalize_rescued_mate(
     mut mate: MateAlignment,
 ) -> Option<MateAlignment> {
     let m = usize::from(read.len);
-    if mate.junc_cnt > 0 && mate.span_cnt >= 2 {
+    // The bridges place the junction at `r_start + matched_bases` (`r_end - ..`), true only for an
+    // ungapped terminal span: an indel already in the mate would shift it (off the read on 192-bp tiles).
+    if mate.junc_cnt > 0 && mate.span_cnt >= 2 && mate.indel_delta == 0 {
         if mate.r_start >= 8 && !is_adapter_5p_at(read, 0) {
             bridge_left_splice_indel(chr, read, &mut mate);
         }
