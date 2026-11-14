@@ -144,9 +144,10 @@ pub(crate) fn try_far_right_overhang(
         return;
     };
     let max_intron = ctx.cfg.max_intron_len as usize;
+    // `range` bounds whole k-mers (exclusive end), so the last acceptor sits FAR_K before it.
     let range = (
         d_lo + near_bp,
-        (d_lo + (q - b_lo) + max_intron).min(ctx.chr.ref_seq.len()),
+        (d_lo + (q - b_lo) + max_intron + FAR_K).min(ctx.chr.ref_seq.len()),
     );
     let eval = |h: usize, slot: &mut Option<(i32, OverhangHit)>| {
         for b in b_lo..=b_hi {
@@ -181,7 +182,7 @@ pub(crate) fn try_far_left_overhang(
     let max_intron = ctx.cfg.max_intron_len as usize;
     let range = (
         a_lo.saturating_sub(max_intron + FAR_K),
-        a_lo.saturating_sub(near_bp + FAR_K - (b_hi - b_lo)),
+        a_lo.saturating_sub(near_bp),
     );
     let eval = |h: usize, slot: &mut Option<(i32, OverhangHit)>| {
         for b in b_lo..=b_hi {
@@ -242,7 +243,7 @@ pub(crate) fn try_near_right_overhang(
         } else {
             DENOVO_SCAN_BP
         };
-        let s_hi = (du + scan_bp + off).min(ctx.chr.ref_seq.len());
+        let s_hi = (du + scan_bp + off + k).min(ctx.chr.ref_seq.len());
         let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
         let n = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42 + off, s_hi), &pat, &mut hits);
         for au in hits[..n].iter().map(|h| h - off) {
@@ -287,7 +288,7 @@ pub(crate) fn try_near_left_overhang(
         } else {
             DENOVO_SCAN_BP
         };
-        let s_lo = au.saturating_sub(scan_bp + off);
+        let s_lo = au.saturating_sub(scan_bp + k + off);
         let s_hi = au.saturating_sub(40 + off).min(ctx.chr.ref_seq.len());
         let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
         let n = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
