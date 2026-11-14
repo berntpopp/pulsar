@@ -157,6 +157,7 @@ type GeneLeadGroup = (Option<u32>, SpliceConsequence, Fraser2CohortOutlier, usiz
 fn group_tested_junctions_by_sample_gene(
     tested: &[Fraser2CohortOutlier],
     index: &GeneQuantIndex,
+    min_delta: f64,
 ) -> BTreeMap<usize, Vec<Fraser2GeneOutlier>> {
     let mut by_sample_gene: BTreeMap<(usize, u32), GeneLeadGroup> = BTreeMap::new();
     let mut ann_cache = rustc_hash::FxHashMap::default();
@@ -180,7 +181,7 @@ fn group_tested_junctions_by_sample_gene(
             0,
         ));
         entry.3 += 1;
-        if is_better_lead(&call, &entry.2) {
+        if is_better_lead(&call, &entry.2, min_delta) {
             (entry.0, entry.1, entry.2) = (partner_idx, consequence, call);
         }
     }
@@ -211,7 +212,7 @@ fn aggregate_tested_junctions_to_genes(
     index: &GeneQuantIndex,
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2GeneOutlier> {
-    let by_sample = group_tested_junctions_by_sample_gene(tested, index);
+    let by_sample = group_tested_junctions_by_sample_gene(tested, index, cfg.min_delta_jaccard);
     let mut out = Vec::new();
     for (_s, mut genes) in by_sample {
         let p_vals: Vec<f64> = genes.iter().map(|g| g.p_gene_holm).collect();
@@ -232,10 +233,14 @@ fn aggregate_tested_junctions_to_genes(
     out
 }
 
+/// Lead = effect-size-passing junction first (else the gene is dropped by the `min_delta` filter
+/// although it has a passing outlier), then smallest `p`; `k_junc` still counts every junction.
 #[inline]
-fn is_better_lead(cand: &Fraser2CohortOutlier, cur: &Fraser2CohortOutlier) -> bool {
-    cand.p_value
-        .total_cmp(&cur.p_value)
+fn is_better_lead(cand: &Fraser2CohortOutlier, cur: &Fraser2CohortOutlier, min_delta: f64) -> bool {
+    let weak = |c: &Fraser2CohortOutlier| c.delta_jaccard.abs() < min_delta;
+    weak(cand)
+        .cmp(&weak(cur))
+        .then_with(|| cand.p_value.total_cmp(&cur.p_value))
         .then_with(|| cur.delta_jaccard.abs().total_cmp(&cand.delta_jaccard.abs()))
         .then_with(|| cand.row.key.cmp(&cur.row.key))
         .is_lt()
@@ -381,5 +386,52 @@ mod tests {
         );
         assert!(gene_outliers[0].num_tested_junctions >= 4);
         assert!(gene_outliers[0].padjust_gene < 1e-6);
+    }
+
+    /// `#358`: both splice sites > 1 KiB inside an intron still map to the gene (`DeepIntronic`),
+    /// and a sub-`min_delta_jaccard` junction with smaller `p` does not mask the gene's outlier.
+    #[test]
+    fn deep_intronic_gene_span_fallback_and_effect_size_aware_lead() {
+        let tx = QuantTranscript {
+            transcript_id: "T1".into(),
+            gene_id: "ENSG001".into(),
+            gene_name: "GENE1".into(),
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![(1_000, 1_200), (40_000, 40_200)],
+        };
+        let idx = GeneQuantIndex::build(1, &[tx]);
+        let ann = annotate_junction_consequence(0, 15_000, 20_000, &idx);
+        assert_eq!(
+            (ann.gene_id.as_deref(), ann.consequence),
+            (Some("ENSG001"), SpliceConsequence::DeepIntronic)
+        );
+        let cell = |a: u32, p_value: f64, delta_jaccard: f64| Fraser2CohortOutlier {
+            sample_idx: 0,
+            row: Fraser2JaccardRow {
+                key: PackedJunctionKey::new(0, 1_200, a, SpliceStrand::Forward)
+                    .unwrap_or(PackedJunctionKey(0)),
+                split_count: 20,
+                h1_alt_count: 0,
+                h2_ref_count: 0,
+                donor_split_sum: 20,
+                acceptor_split_sum: 20,
+                unsplit_donor: 0,
+                unsplit_acceptor: 0,
+                jaccard: 0.5,
+            },
+            total_denom: 100,
+            cohort_mean_jaccard: 0.5,
+            delta_jaccard,
+            z_score: 6.0,
+            p_value,
+            padj_fdr: 1.0,
+        };
+        let tested = [cell(40_000, 1e-40, -0.04), cell(15_000, 1e-20, 0.45)];
+        let calls =
+            aggregate_tested_junctions_to_genes(&tested, &idx, &Fraser2OutlierConfig::default());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].lead_junction.row.key.acceptor_pos(), 15_000);
+        assert_eq!(calls[0].num_tested_junctions, 2);
     }
 }
