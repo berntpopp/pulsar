@@ -230,15 +230,18 @@ fn tiles_past_read_offset_255_are_kept() {
 #[test]
 fn stitched_alt_allele_counts_once_in_nm_not_edit_distance() {
     let seq = rand_seq(1_200, 0x9E37_79B9);
-    let snp = |p: usize| IndexSnp {
+    // Phased H2 ALT is stored lower case; read offsets 30 and 150 (tile overlap).
+    let snp = |p: usize, h2: bool| IndexSnp {
         chrom_id: 0,
         pos_0b: u32::try_from(p).unwrap(),
-        alt_base: if seq[p] == b'A' { b'C' } else { b'A' },
+        alt_base: (if seq[p] == b'A' { b'C' } else { b'A' }) | (u8::from(h2) << 5),
     };
-    let snps = [snp(650), snp(770)]; // read offsets 30 and 150 (tile overlap)
+    let snps = [snp(650, false), snp(770, true)];
+    let mut soft_masked = seq.clone();
+    soft_masked[700..740].make_ascii_lowercase();
     let ctg = [IndexContig {
         name: "c1".into(),
-        seq: seq.clone(),
+        seq: soft_masked,
     }];
     let txs = [IndexTranscript {
         chrom_id: 0,
@@ -248,7 +251,7 @@ fn stitched_alt_allele_counts_once_in_nm_not_edit_distance() {
     let idx = VariantSplicedIndex::build(&ctg, &snps, &txs);
     let mut r = seq[620..920].to_vec();
     for s in &snps {
-        r[s.pos_0b as usize - 620] = s.alt_base;
+        r[s.pos_0b as usize - 620] = s.alt_base.to_ascii_uppercase();
     }
     for (rc, read) in [(false, r.clone()), (true, revcomp(&r))] {
         let m = align_tiled_short_read(&idx, &read, &[b'I'; 300], &AlignConfig::default()).unwrap();
