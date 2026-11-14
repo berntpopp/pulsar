@@ -143,6 +143,23 @@ fn long_inward_acceptor_shift_is_a_novel_junction_not_a_deletion() {
     }
 }
 
+/// A5SS mirror (#352): a canonical donor 8 or 10 bp inside the annotated exon is a novel junction,
+/// not "kD + annotated junction" (the deletion lies in the pre-junction span).
+#[test]
+fn long_inward_donor_shift_is_a_novel_junction_not_a_deletion() {
+    for k in [8u32, 10] {
+        let junc = (EXON_A.1 - k, EXON_B.0);
+        let mut s = reference();
+        let dk = junc.0 as usize;
+        s[dk..dk + 2].copy_from_slice(b"GT"); // canonical donor k bp inside exon A
+        let idx = index(&s);
+        for left in [30usize, 50, 64] {
+            let got = summary(&align_split(&idx, &s, junc, left).unwrap());
+            assert_eq!(got, (vec![junc], 0, (0, 100)), "k={k} left={left}");
+        }
+    }
+}
+
 /// A germline deletion ending at the donor reads exactly like an inward donor shift onto a `GT`
 /// (HG002 chr16:1067030 13-bp deletion; pricing it as a junction added 337 recurrent false
 /// junctions to H7b). Without a VCF the aligner keeps "deletion + annotated junction".
@@ -216,5 +233,38 @@ fn far_site_pairing_is_off_when_seeds_hit_a_high_copy_repeat() {
     for left in [80usize, 83] {
         let got = align_split(&idx, &s, skip, left).map(|m| summary(&m).0);
         assert_ne!(got, Some(vec![skip]), "left={left}");
+    }
+}
+
+/// #353: a repeat-capped read whose short overhang is left clipped must not get far annotated-site
+/// pairing back through the post-alignment `far_rescue` re-verification.
+#[test]
+fn far_rescue_keeps_site_pairing_off_for_repeat_capped_reads() {
+    let skip = (EXON_A.1, EXON_C.0);
+    let a = skip.1 as usize;
+    for repeat in [false, true] {
+        let mut s = reference();
+        let eb = EXON_B.1 as usize; // exon B must not end like exon A, or the read takes B-C
+        s[eb - 16..eb].copy_from_slice(b"TTGTTGTTGTTGTTGT");
+        if repeat {
+            let unit = s[a + 30..a + 70].to_vec(); // exon C core copied 40x: its seeds are dropped
+            for c in 0..40 {
+                let at = 5_000 + c * 300;
+                s[at..at + unit.len()].copy_from_slice(&unit);
+            }
+        }
+        let idx = index(&s);
+        for left in [14usize, 15] {
+            let got = align_split(&idx, &s, skip, left).map(|m| summary(&m).0);
+            if repeat {
+                assert_ne!(
+                    got,
+                    Some(vec![skip]),
+                    "repeat-capped read paired, left={left}"
+                );
+            } else {
+                assert_eq!(got, Some(vec![skip]), "control left={left}");
+            }
+        }
     }
 }

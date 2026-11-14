@@ -43,6 +43,7 @@ mod quant_vcf_ase;
 pub mod realign;
 mod realign_myers;
 mod realign_tier0;
+mod realign_tiled;
 pub mod seq;
 pub mod short_vcf;
 mod splice_motif;

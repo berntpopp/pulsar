@@ -139,7 +139,7 @@ fn calls_for(
     let mut out = Vec::new();
     for (s, sample_calls) in by_sample.into_iter().enumerate() {
         let p_vals: Vec<f64> = sample_calls.iter().map(|c| c.4).collect();
-        for ((g_idx, expected_tpm, log2_fc, z_score, p_value), padj_fdr) in sample_calls
+        for ((g_idx, expected_count, log2_fc, z_score, p_value), padj_fdr) in sample_calls
             .into_iter()
             .zip(benjamini_hochberg_fdr(&p_vals))
         {
@@ -153,7 +153,7 @@ fn calls_for(
                     chrom_id: g.chrom_id,
                     strand: g.strand,
                     observed_tpm: g.tpms[s],
-                    expected_tpm,
+                    expected_tpm: expected_count * tpm_per_count(g, s),
                     log2_fc,
                     z_score,
                     p_value,
@@ -245,7 +245,23 @@ fn normalise(expressed: &mut [ExpressedGeneRow], n: usize) {
     }
 }
 
+/// TPM per normalised count of `g` in sample `s` (the gene's cohort median if `s` has no count).
+fn tpm_per_count(g: &ExpressedGeneRow, s: usize) -> f64 {
+    let ratio = |i: usize| g.tpms[i] / (g.y[i].exp2() - 1.0);
+    if g.counts[s] > 0.0 {
+        return ratio(s);
+    }
+    let pos: Vec<f64> = (0..g.y.len())
+        .filter(|&i| g.counts[i] > 0.0)
+        .map(ratio)
+        .collect();
+    median(&pos)
+}
+
 fn median(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
     let mut s = v.to_vec();
     s.sort_by(f64::total_cmp);
     let mid = s.len() >> 1;
@@ -297,7 +313,7 @@ fn choose_latent_q(n: usize, latent_q: Option<usize>) -> usize {
         .min(n.saturating_sub(3))
 }
 
-/// Per-gene LOO outcome for one held-out sample: `(gene, expected TPM, log2 FC, t)`.
+/// Per-gene LOO outcome for one held-out sample: `(gene, expected normalised count, log2 FC, t)`.
 type LooStat = (usize, f64, f64, f64);
 
 /// One gene fitted on the kept samples: mean, projections on the factors, residual sum of squares.
@@ -364,21 +380,22 @@ fn loo_sample(
     let s2: Vec<f64> = fits.iter().map(|f| f.rss / df).collect();
     let level: Vec<f64> = fits.iter().map(|f| f.mean).collect();
     let (post, dtot, flag) = moderate_variances(&s2, df, &level);
-    let infl = 1.0 + 1.0 / keep.len() as f64 + scores.iter().map(|x| x * x).sum::<f64>();
+    let infl0 = 1.0 + 1.0 / keep.len() as f64;
     expressed
         .iter()
         .zip(fits.iter().zip(&post))
         .enumerate()
         .map(|(gi, (gene, (fit, &var)))| {
-            let pred = fit.mean
-                + fit
-                    .proj
-                    .iter()
-                    .zip(&scores)
-                    .map(|(x, y)| x * y)
-                    .sum::<f64>();
-            let resid = gene.y[held] - pred;
-            let t = resid / (var * infl).max(1e-18).sqrt();
+            let r = gene.y[held] - fit.mean;
+            // Scores without gene g's own term, else g predicts itself (shrinks by its leverage).
+            let (mut off, mut x2) = (0.0, 0.0);
+            for ((p, x), sg) in fit.proj.iter().zip(&scores).zip(&sing) {
+                let xk = x - p * r / (sg * sg);
+                off += p * xk;
+                x2 += xk * xk;
+            }
+            let (pred, resid) = (fit.mean + off, r - off);
+            let t = resid / (var * (infl0 + x2)).max(1e-18).sqrt();
             // Unshrunk (hypervariable) genes: t(df) -> t(d + d0) quantile, one reference for all.
             let t = if flag[gi] { map_t_df(t, df, dtot) } else { t };
             (gi, (pred.exp2() - 1.0).max(0.0), resid, t)

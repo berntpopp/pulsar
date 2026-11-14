@@ -590,7 +590,7 @@ fn try_align_oriented(
     {
         observe_mate_cand(&mut tr, c, anchor, cfg);
     }
-    far_rescue(index, read, tr, anchor, cfg)
+    far_rescue(index, (read, !scratch.repeat_capped), tr, anchor, cfg)
 }
 
 #[inline]
