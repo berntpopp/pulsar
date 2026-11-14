@@ -618,11 +618,10 @@ fn recount_tiled_edits(
         for g in sp.start as usize..sp.end as usize {
             let q = rd.read_offset_past_indels(gf).filter(|&q| q < len);
             gf += 1;
-            let (rb, qb) = (
-                chr.ref_seq.get(g).copied().unwrap_or(b'N'),
-                q.map_or(0, base),
-            );
-            let hit = q.is_some() && is_acgt(rb) && (qb == rb || Some(&qb) == alt.get(g));
+            // Phased H2 ALT (and soft-masked reference) bases are lower case.
+            let up = |b: Option<&u8>| b.map_or(b'N', u8::to_ascii_uppercase);
+            let (rb, ab, qb) = (up(chr.ref_seq.get(g)), up(alt.get(g)), q.map_or(0, base));
+            let hit = q.is_some() && is_acgt(rb) && (qb == rb || qb == ab);
             subs += u32::from(!hit && q.is_some());
             alts += u32::from(hit && qb != rb);
         }
