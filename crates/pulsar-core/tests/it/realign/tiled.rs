@@ -1,0 +1,222 @@
+//! Reads `> 192` bp: tiled alignment keeps `spans + indels == read_len`, keeps tiles past read
+//! offset `255`, and reports exact stitched edit counts (GH #347); QC totals stay exact (GH #348).
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, IndexSnp, IndexTranscript, MateAlignment, VariantSplicedIndex,
+};
+use pulsar_core::coverage::CoverageSummary;
+use pulsar_core::qc::QcAccumulator;
+use pulsar_core::realign::align_tiled_short_read;
+use pulsar_core::seq::{PackedRead2Bit, mix64};
+use pulsar_core::splicing::SpliceStrand;
+
+fn rand_seq(n: u64, salt: u64) -> Vec<u8> {
+    (0..n)
+        .map(|i| b"ACGT"[(mix64(i ^ salt) & 3) as usize])
+        .collect()
+}
+
+fn revcomp(s: &[u8]) -> Vec<u8> {
+    s.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect()
+}
+
+fn index(seq: &[u8], exons: Vec<(u32, u32)>) -> VariantSplicedIndex {
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.to_vec(),
+    }];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons,
+    }];
+    VariantSplicedIndex::build(&ctg, &[], &txs)
+}
+
+fn query_bases(m: &MateAlignment) -> i64 {
+    let sp: i64 = m
+        .spans_slice()
+        .iter()
+        .map(|s| i64::from(s.end - s.start))
+        .sum();
+    let (ind, n) = m.indels_u16();
+    sp - ind[..n].iter().map(|&(_, d)| i64::from(d)).sum::<i64>()
+}
+
+#[test]
+fn tile_edge_intron_overhang_keeps_span_read_length_invariant() {
+    let seq = rand_seq(1_200, 0x9E37_79B9);
+    let idx = index(&seq, vec![(100, 350), (600, 950)]);
+    let cfg = AlignConfig::default();
+    for len in [250usize, 300] {
+        for j in 12..len - 12 {
+            if j > 250 || len - j > 350 {
+                continue;
+            }
+            let fwd = [&seq[350 - j..350], &seq[600..600 + (len - j)]].concat();
+            for (rc, read) in [(false, fwd.clone()), (true, revcomp(&fwd))] {
+                let m = align_tiled_short_read(&idx, &read, &vec![b'I'; len], &cfg)
+                    .unwrap_or_else(|| panic!("len={len} j={j} rc={rc} unmapped"));
+                let got = (
+                    m.r_start,
+                    usize::from(m.r_end_u16()),
+                    usize::try_from(query_bases(&m)).unwrap(),
+                    m.junc_cnt,
+                );
+                assert_eq!(
+                    got,
+                    (0, len, len, 1),
+                    "len={len} j={j} rc={rc} {:?}",
+                    m.spans_slice()
+                );
+                let sp = (
+                    m.spans[0].start,
+                    m.spans[0].end,
+                    m.spans[1].start,
+                    m.spans[1].end,
+                );
+                let (j32, len32) = (u32::try_from(j).unwrap(), u32::try_from(len).unwrap());
+                let want = (350 - j32, 350, 600, 600 + len32 - j32);
+                assert_eq!(
+                    (sp, m.soft_clipped, m.nm()),
+                    (want, 0, 0),
+                    "len={len} j={j} rc={rc}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tile_merge_edit_distance_matches_truth() {
+    let seq = rand_seq(1_200, 0x9E37_79B9);
+    let idx = index(&seq, vec![(100, 350), (600, 950)]);
+    let cfg = AlignConfig::default();
+    let base = seq[620..920].to_vec();
+    for ps in [
+        vec![120usize, 150, 180],
+        vec![20, 60, 230, 270],
+        vec![186, 188, 190],
+        vec![185, 187, 189, 191],
+    ] {
+        let mut r = base.clone();
+        for &p in &ps {
+            r[p] = if r[p] == b'A' { b'C' } else { b'A' };
+        }
+        let m = align_tiled_short_read(&idx, &r, &[b'I'; 300], &cfg).unwrap();
+        let k = u8::try_from(ps.len()).unwrap();
+        assert_eq!(
+            (
+                m.r_start,
+                m.r_end_u16(),
+                m.soft_clipped,
+                m.edit_distance,
+                m.core_edits,
+                m.nm()
+            ),
+            (0, 300, 0, k, k, k),
+            "ps={ps:?} {:?}",
+            m.spans_slice()
+        );
+    }
+}
+
+#[test]
+fn tiles_past_read_offset_255_are_kept() {
+    let seq = rand_seq(3_000, 0x5151);
+    let idx = index(&seq, vec![(100, 2_500)]);
+    let cfg = AlignConfig::default();
+    for len in [300usize, 400, 450, 480, 512] {
+        let r = seq[1_000..1_000 + len].to_vec();
+        for (rc, read) in [(false, r.clone()), (true, revcomp(&r))] {
+            let m = align_tiled_short_read(&idx, &read, &vec![b'I'; len], &cfg).unwrap();
+            assert_eq!(
+                (
+                    m.r_start,
+                    usize::from(m.r_end_u16()),
+                    m.soft_clipped,
+                    m.edit_distance
+                ),
+                (0, len, 0, 0),
+                "len={len} rc={rc}"
+            );
+            assert_eq!(
+                (m.spans[0].start, m.spans[0].end),
+                (1_000, 1_000 + u32::try_from(len).unwrap())
+            );
+        }
+    }
+}
+
+#[test]
+fn stitched_alt_allele_counts_once_in_nm_not_edit_distance() {
+    let seq = rand_seq(1_200, 0x9E37_79B9);
+    let snp = |p: usize| IndexSnp {
+        chrom_id: 0,
+        pos_0b: u32::try_from(p).unwrap(),
+        alt_base: if seq[p] == b'A' { b'C' } else { b'A' },
+    };
+    let snps = [snp(650), snp(770)]; // read offsets 30 and 150 (tile overlap)
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(100, 350), (600, 950)],
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &txs);
+    let mut r = seq[620..920].to_vec();
+    for s in &snps {
+        r[s.pos_0b as usize - 620] = s.alt_base;
+    }
+    for (rc, read) in [(false, r.clone()), (true, revcomp(&r))] {
+        let m = align_tiled_short_read(&idx, &read, &[b'I'; 300], &AlignConfig::default()).unwrap();
+        let got = (
+            m.r_end_u16(),
+            m.edit_distance,
+            m.core_edits,
+            m.alt_matches,
+            m.nm(),
+        );
+        assert_eq!(got, (300, 0, 0, 2, 2), "rc={rc}");
+    }
+}
+
+/// GH #348: `> 256` bp reads (`PE300`) keep exact read-level totals, including bases past
+/// `MAX_QC_CYCLES`.
+#[test]
+fn qc_300bp_and_600bp_reads_keep_exact_totals() {
+    for (len, tail) in [(300u32, 44u32), (600, 344)] {
+        let head = len - tail;
+        let seq = [vec![b'A'; head as usize], vec![b'G'; tail as usize]].concat();
+        let qual = [vec![b'I'; head as usize], vec![b'#'; tail as usize]].concat();
+        let empty = PackedRead2Bit::from_ascii(&[], &[]);
+        let mut qc = QcAccumulator::new(1);
+        qc.record_chunk(1, &[(None, None)], |_| {
+            (
+                (empty, &qual[..], Some(&seq[..])),
+                (empty, &qual[..], Some(&seq[..])),
+            )
+        });
+        let rep = qc.finish(&[("c1", 1_000)], &CoverageSummary::default());
+        let pct = |n: u32| 100.0 * f64::from(n) / f64::from(len);
+        assert_eq!((rep.min_read_len, rep.max_read_len), (len, len));
+        assert_eq!(rep.total_bases, 2 * u64::from(len), "len={len}");
+        assert!(
+            (rep.mean_read_len - f64::from(len)).abs() < 1e-9,
+            "len={len}"
+        );
+        assert_eq!(rep.per_cycle.len(), len.min(512) as usize, "len={len}");
+        assert!((rep.gc_pct - pct(tail)).abs() < 1e-9, "len={len}");
+        assert!((rep.q30_pct - pct(head)).abs() < 1e-9, "len={len}");
+    }
+}
