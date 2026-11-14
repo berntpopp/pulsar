@@ -307,15 +307,17 @@ fn tiles_past_read_offset_255_are_kept() {
 }
 
 #[test]
-fn stitched_alt_allele_counts_once_in_nm_not_edit_distance() {
+fn stitched_alt_alleles_count_like_single_tile_mates() {
     let seq = rand_seq(1_200, 0x9E37_79B9);
-    // Phased H2 ALT is stored lower case; read offsets 30 and 150 (tile overlap).
-    let snp = |p: usize, h2: bool| IndexSnp {
+    // Het H1 ALT, het H2 ALT (stored lower case, `0x20`) in the tile overlap, and a `1/1` ALT
+    // (`0x80`): read offsets 30, 150, 200. Like single-tile mates (`tag_mate_haplotype`), the
+    // `1/1` match is a core edit (NM) but neither an ASE ALT hit nor an alignment-score edit.
+    let snp = |p: usize, flag: u8| IndexSnp {
         chrom_id: 0,
         pos_0b: u32::try_from(p).unwrap(),
-        alt_base: (if seq[p] == b'A' { b'C' } else { b'A' }) | (u8::from(h2) << 5),
+        alt_base: (if seq[p] == b'A' { b'C' } else { b'A' }) | flag,
     };
-    let snps = [snp(650, false), snp(770, true)];
+    let snps = [snp(650, 0), snp(770, 0x20), snp(820, 0x80)];
     let mut soft_masked = seq.clone();
     soft_masked[700..740].make_ascii_lowercase();
     let ctg = [IndexContig {
@@ -330,7 +332,7 @@ fn stitched_alt_allele_counts_once_in_nm_not_edit_distance() {
     let idx = VariantSplicedIndex::build(&ctg, &snps, &txs);
     let mut r = seq[620..920].to_vec();
     for s in &snps {
-        r[s.pos_0b as usize - 620] = s.alt_base.to_ascii_uppercase();
+        r[s.pos_0b as usize - 620] = (s.alt_base & 0x7F).to_ascii_uppercase();
     }
     for (rc, read) in [(false, r.clone()), (true, revcomp(&r))] {
         let m = align_tiled_short_read(&idx, &read, &[b'I'; 300], &AlignConfig::default()).unwrap();
@@ -341,7 +343,7 @@ fn stitched_alt_allele_counts_once_in_nm_not_edit_distance() {
             m.alt_matches,
             m.nm(),
         );
-        assert_eq!(got, (300, 0, 0, 2, 2), "rc={rc}");
+        assert_eq!(got, (300, 0, 1, 2, 3), "rc={rc}");
     }
 }
 
