@@ -372,8 +372,9 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
         hi_first.start <= sp.end.saturating_add(4) && hi_first.end >= sp.start
     })?;
     let (lo_inds, hi_inds) = (lo.indels_u16(), hi.indels_u16());
-    // A spliced `hi` owns the donor end; `lo` may run 1-2 bp into the intron there.
-    // Short-read `matched_bases` is the span's base length (read cursor of `AlignedSpan::q_len`).
+    // Overlap indels go to the tile they are more interior to (tile edges misplace indels).
+    let cut = u16::midpoint(u16::from(hi.r_start), lo.span_read_end());
+    // A spliced `hi` owns the donor end (`lo` may overhang 1-2 bp); `matched_bases` = span length.
     let sp = &mut lo.spans[lo_idx];
     sp.end = if hi_n > 1 { 0 } else { sp.end }.max(hi_first.end);
     sp.matched_bases = u16::try_from(sp.end - sp.start).unwrap_or(u16::MAX);
@@ -397,7 +398,7 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
             (lo.junctions[j_cnt], lo.junc_cnt) = (jn, lo.junc_cnt + 1);
         }
     }
-    merge_tiled_indels_and_metrics(&mut lo, &hi, lo_inds, hi_inds);
+    merge_tiled_indels_and_metrics(&mut lo, &hi, lo_inds, hi_inds, cut);
     Some(lo)
 }
 
@@ -510,17 +511,18 @@ fn merge_tiled_indels_and_metrics(
     hi: &MateAlignment,
     (lo_inds, lo_ind_n): ([(u16, i8); 2], usize),
     (hi_inds, hi_ind_n): ([(u16, i8); 2], usize),
+    cut: u16,
 ) {
     lo.clear_indels();
-    // `hi` aligned the overlap from its interior: its indels there win over `lo`'s 3'-edge
-    // artefacts (a true indel there is one `hi` also carries).
     for &(r_pos, delta) in &lo_inds[..lo_ind_n] {
-        if r_pos < u16::from(hi.r_start) {
+        if r_pos < cut {
             lo.push_indel_u16(r_pos, delta);
         }
     }
     for &(r_pos, delta) in &hi_inds[..hi_ind_n] {
-        lo.push_indel_u16(r_pos, delta);
+        if r_pos >= cut {
+            lo.push_indel_u16(r_pos, delta);
+        }
     }
     lo.r_end = u8::try_from(lo.span_read_end()).unwrap_or(u8::MAX);
     // Tiles keep one haplotype only when they agree (or one is untagged).
