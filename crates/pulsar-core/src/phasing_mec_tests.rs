@@ -1,0 +1,79 @@
+use super::*;
+use crate::aligner::IndexContig;
+
+#[test]
+fn test_is_editing_base_pair_unknown_strand_relaxation() {
+    let mut v = DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b: 100,
+        ref_base: b'T',
+        alt_base: b'C',
+        strand: SpliceStrand::Unknown,
+        ref_count: 5,
+        alt_count: 5,
+        depth: 10,
+        af: 0.5,
+        gq: 30,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: true,
+        linkage_r2: 1.0,
+    };
+    // Issue #301: T>C with unk_ok = true should be recognized as A-to-I editing on reverse strand
+    assert_eq!(is_editing_base_pair(&v, true, false), (true, false));
+    assert_eq!(is_editing_base_pair(&v, false, false), (false, false));
+
+    // G>A with unk_ok = true should be recognized as C-to-U editing on reverse strand
+    v.ref_base = b'G';
+    v.alt_base = b'A';
+    assert_eq!(is_editing_base_pair(&v, true, false), (false, true));
+    assert_eq!(is_editing_base_pair(&v, false, false), (false, false));
+}
+
+fn all_5mers_index() -> VariantSplicedIndex {
+    let seq: Vec<u8> = (0..1024u32)
+        .flat_map(|k| (0..5).map(move |i| b"ACGT"[((k >> (2 * (4 - i))) & 3) as usize]))
+        .collect();
+    VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "c".into(),
+            seq,
+        }],
+        &[],
+        &[],
+    )
+}
+
+#[test]
+fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
+    // Issue #346: the 5-mer motif guard matches 78 % of contexts, so it must only gate
+    // strand-consistent A-to-I / C-to-U pairs, not transversions or antisense transitions.
+    let idx = all_5mers_index();
+    let pos = 5 * 0b00_01_00_01_00 + 2;
+    assert_eq!(
+        &idx.chroms[0].ref_seq[pos as usize - 2..=pos as usize + 2],
+        b"ACACA"
+    );
+    let call =
+        |alt, strand, n| try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, n), strand);
+    assert!(
+        call(b'C', SpliceStrand::Forward, 30).is_some(),
+        "30/30 A>C must be 1/1"
+    );
+    assert!(
+        call(b'G', SpliceStrand::Reverse, 30).is_some(),
+        "30/30 A>G (-) must be 1/1"
+    );
+    assert!(
+        call(b'C', SpliceStrand::Forward, 8).is_some(),
+        "8/8 A>C must be 1/1"
+    );
+    assert!(call(b'C', SpliceStrand::Forward, 7).is_none());
+    assert!(call(b'C', SpliceStrand::Unknown, 30).is_none());
+    assert!(
+        try_build_hom_alt_variant(&idx, (0, pos, b'A', b'C'), (1, 30), SpliceStrand::Forward)
+            .is_none()
+    );
+    // Strand-consistent A-to-I (A>G on +) in a modification-motif context stays guarded.
+    assert!(call(b'G', SpliceStrand::Forward, 30).is_none());
+}
