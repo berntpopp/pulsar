@@ -326,12 +326,7 @@ fn try_chain_second_gtf_donor(
         }
         let (r_end2, ed2, alt2) = extend_exon_right(ctx.chr, ctx.read, r_pos2, a2 as usize);
         let len2 = r_end2.saturating_sub(r_pos2);
-        let pen2 = if is_learned {
-            learned_penalty(st2, ed2)
-        } else {
-            Some(0)
-        };
-        if let Some(pen2) = pen2
+        if let Some(pen2) = learned_penalty(is_learned, st2, ed2)
             && len2 >= min_req
             && ed2 <= 1
             && count_range_ones(&ctx.read.hq_mask, r_end2, m) <= 6
@@ -488,12 +483,7 @@ fn try_chain_second_gtf_acceptor(
         }
         let (r_start0, ed0, alt0) = extend_exon_left(ctx.chr, ctx.read, r_pos2, d0 as usize);
         let len0 = r_pos2.saturating_sub(r_start0);
-        let pen0 = if is_learned {
-            learned_penalty(st0, ed0)
-        } else {
-            Some(0)
-        };
-        if let Some(pen0) = pen0
+        if let Some(pen0) = learned_penalty(is_learned, st0, ed0)
             && len0 >= min_req
             && ed0 <= 1
             && left_lead_hq(ctx.read, r_start0) <= 6
