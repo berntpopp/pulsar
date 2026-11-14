@@ -24,6 +24,19 @@ const MASK_2K: u64 = (1u64 << (2 * SYNCMER_K)) - 1;
 const SHIFT_TOP_S: usize = 2 * (SYNCMER_S - 1);
 const SHIFT_TOP_K: usize = 2 * (SYNCMER_K - 1);
 
+/// Branch-free base lookup: `A/C/G/T/U` (either case) -> `4 | (hi << 1) | lo`, anything else -> `0` (`N`).
+const BASE_CODE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let pairs: [(u8, u8); 5] = [(b'A', 4), (b'C', 5), (b'G', 6), (b'T', 7), (b'U', 7)];
+    let mut k = 0;
+    while k < pairs.len() {
+        t[pairs[k].0 as usize] = pairs[k].1;
+        t[(pairs[k].0 | 0x20) as usize] = pairs[k].1;
+        k += 1;
+    }
+    t
+};
+
 /// 2-bit dual-bitplane packed short read (up to 192 bp in three `u64` words per plane).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedRead2Bit {
@@ -100,23 +113,14 @@ impl PackedRead2Bit {
         let mut n_mask = [0u64; 3];
 
         for (i, &b) in seq.iter().take(capped).enumerate() {
-            let word = i >> 6;
-            let bit = i & 63;
-            let (lo, hi, valid) = match b | 0x20 {
-                b'a' => (0u64, 0u64, true),
-                b'c' => (1u64, 0u64, true),
-                b'g' => (0u64, 1u64, true),
-                b't' | b'u' => (1u64, 1u64, true),
-                _ => (0u64, 0u64, false),
-            };
-            seq_lo[word] |= lo << bit;
-            seq_hi[word] |= hi << bit;
-            let q_ok = qual.get(i).copied().unwrap_or(b'I') >= MIN_VALID_PHRED_ASCII;
-            if valid && q_ok {
-                hq_mask[word] |= 1u64 << bit;
-            } else if !valid {
-                n_mask[word] |= 1u64 << bit;
-            }
+            let (word, bit) = (i >> 6, i & 63);
+            let code = u64::from(BASE_CODE[usize::from(b)]);
+            let valid = code >> 2;
+            let q_ok = u64::from(qual.get(i).copied().unwrap_or(b'I') >= MIN_VALID_PHRED_ASCII);
+            seq_lo[word] |= (code & 1) << bit;
+            seq_hi[word] |= ((code >> 1) & 1) << bit;
+            hq_mask[word] |= (valid & q_ok) << bit;
+            n_mask[word] |= (valid ^ 1) << bit;
         }
         #[expect(clippy::cast_possible_truncation, reason = "capped <= 192 fits in u8")]
         let len = capped as u8;
@@ -660,5 +664,29 @@ mod tests {
             extract_fragment_sort_key(&r1, &r2, 7).sort_key,
             extract_fragment_sort_key(&r2, &r1, 7).sort_key
         );
+    }
+
+    #[test]
+    fn from_ascii_lookup_matches_per_base_match_for_every_byte() {
+        let seq: Vec<u8> = (0..=255u8).collect();
+        for q in *b"#$I" {
+            for chunk in seq.chunks(MAX_PACKED_READ_LEN) {
+                let r = PackedRead2Bit::from_ascii(chunk, &vec![q; chunk.len()]);
+                for (i, &b) in chunk.iter().enumerate() {
+                    let (w, bit) = (i >> 6, i & 63);
+                    let (lo, hi, ok) = match b | 0x20 {
+                        b'a' => (0, 0, true),
+                        b'c' => (1, 0, true),
+                        b'g' => (0, 1, true),
+                        b't' | b'u' => (1, 1, true),
+                        _ => (0, 0, false),
+                    };
+                    let got = |p: [u64; 3]| (p[w] >> bit) & 1;
+                    assert_eq!((got(r.seq_lo), got(r.seq_hi)), (lo, hi), "byte {b}");
+                    assert_eq!(got(r.n_mask), u64::from(!ok), "byte {b}");
+                    assert_eq!(got(r.hq_mask), u64::from(ok && q >= MIN_VALID_PHRED_ASCII));
+                }
+            }
+        }
     }
 }

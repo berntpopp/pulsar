@@ -26,6 +26,8 @@ pub(crate) struct GenomicCand {
     pub(crate) anchor1: u16,
     pub(crate) diag2: i64,
     pub(crate) anchor2: u16,
+    /// Seeds were complete enough to pair far annotated sites (`aligner_site_pair`).
+    pub(crate) pair_sites: bool,
 }
 
 impl GenomicCand {
@@ -43,6 +45,7 @@ impl GenomicCand {
             anchor1: d1.1,
             diag2: d2.0,
             anchor2: d2.1,
+            pair_sites: true,
         }
     }
 }
@@ -326,6 +329,8 @@ pub(crate) fn build_virtual_mate(
         edit_distance: scores.0,
         core_edits: scores.1,
         alt_matches: scores.2,
+        hp: 0,
+        ps: 0,
         soft_clipped: scores.3,
         r_start: u8::try_from(l).unwrap_or(0),
         r_end: u8::try_from(r).unwrap_or(0),
@@ -344,6 +349,17 @@ pub(crate) fn verify_genomic_candidate(
     read: &PackedRead2Bit,
     cand: GenomicCand,
     cfg: &AlignConfig,
+) -> Option<MateAlignment> {
+    verify_genomic(index, read, cand, cfg, false)
+}
+
+/// [`verify_genomic_candidate`] with the far-intron overhang scan enabled.
+pub(crate) fn verify_genomic(
+    index: &VariantSplicedIndex,
+    read: &PackedRead2Bit,
+    cand: GenomicCand,
+    cfg: &AlignConfig,
+    far_scan: bool,
 ) -> Option<MateAlignment> {
     let (chrom_id, diag, anchor_r, is_rc) = (cand.chrom_id, cand.diag1, cand.anchor1, cand.is_rc);
     let chr = index.chroms.get(usize::from(chrom_id))?;
@@ -382,6 +398,8 @@ pub(crate) fn verify_genomic_candidate(
         err_words,
         alt_words,
         min_denovo_core: 32,
+        far_scan,
+        pair_sites: cand.pair_sites,
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
     if !best

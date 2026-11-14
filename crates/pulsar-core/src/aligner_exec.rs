@@ -4,36 +4,40 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::aligner::{
-    VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
-};
+use crate::aligner::VariantSplicedIndex;
 use crate::aligner_denovo::{
-    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_ref_h2,
+    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
 };
+use crate::aligner_overhang_scan::far_rescue;
 use crate::aligner_rescue::is_adapter_3p_at;
+use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
-    BestMateTracker, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
+    BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
     is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
     top_virtual_diagonals, verify_genomic_candidate, verify_virtual_candidate,
 };
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
-use crate::index::{ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::index::PulsarHashRecord;
+use crate::junction_learn::supports_junction;
+use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
-use crate::quant_diff::{finalize_vcf_variant_calls, record_vcf_snp_obs};
+use crate::quant_vcf_ase::record_vcf_snp_obs;
 use crate::realign::RealignTier;
 use crate::seq::{
-    BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_2bit_syncmers_into,
-    extract_fragment_sort_key,
+    BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_fragment_sort_key,
 };
+mod seed_hits;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2JaccardRow, HaplotypeTag,
     OutriggerEventSummary, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
 };
+use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
 /// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
 pub const MAX_SEED_OCCURRENCES: usize = 32;
 const DISCORDANT_PAIR_PENALTY: u16 = 12;
+const STREAM_MERGE_PARTS: u64 = 64; // streaming splice accumulator key partitions, merged in parallel
 
 /// Runtime alignment parameters for [`align_paired_batch`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -47,7 +51,6 @@ pub struct AlignConfig {
 
 impl AlignConfig {
     /// Length-scaled edit budget (`10` for `<= 119` bp reads; `~9%` for `121..192` bp reads).
-    #[inline]
     #[must_use]
     pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
         let s = read_len.div_euclid(11);
@@ -103,6 +106,9 @@ struct AlignScratch {
     g_hits: Vec<(u8, u16, u32)>,
     v_hits: Vec<(u32, i32, u16)>,
     opp_hits: Vec<(u16, u16, u32)>,
+    /// A seed was dropped as a > `MAX_SEED_OCCURRENCES`-copy repeat: the candidate loci may miss
+    /// the read's source copy.
+    repeat_capped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -146,8 +152,9 @@ impl PairedStreamState {
     #[must_use]
     pub fn new(cfg: &AlignConfig) -> Self {
         let min_anchor = cfg.min_splice_anchor;
+        let shard = |_| SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
         Self(
-            vec![SpliceTensorShard::new(SpliceTensorConfig { min_anchor })],
+            (0..STREAM_MERGE_PARTS).map(shard).collect(),
             BatchCounters::default(),
             Vec::new(),
         )
@@ -161,12 +168,20 @@ impl PairedStreamState {
         cfg: &AlignConfig,
         out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
     ) {
-        let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
-        pairs
-            .par_iter()
-            .map_init(AlignScratch::default, map_pair)
-            .collect_into_vec(out_mates);
+        Self::align_chunk(index, pairs, cfg, out_mates);
         self.record_mates(index, out_mates, cfg);
+    }
+
+    /// Align `pairs` in parallel into `out_mates` without recording (e.g. a two-pass learning pass).
+    pub fn align_chunk(
+        index: &VariantSplicedIndex,
+        pairs: &[(PackedRead2Bit, PackedRead2Bit)],
+        cfg: &AlignConfig,
+        out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
+    ) {
+        let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
+        let mates = pairs.par_iter().map_init(AlignScratch::default, map_pair);
+        mates.collect_into_vec(out_mates);
     }
 
     /// Record already-aligned fragment `mates` (e.g. tiled `> 192 bp` reads) into the streaming summary state.
@@ -178,7 +193,7 @@ impl PairedStreamState {
     ) {
         let min_anchor = cfg.min_splice_anchor;
         let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> = mates
-            .par_chunks(2_048)
+            .par_chunks(1_024)
             .map(|chunk| {
                 let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
                 let mut counts = BatchCounters::default();
@@ -193,8 +208,13 @@ impl PairedStreamState {
                 (shard, counts, loci)
             })
             .collect();
-        for (shard, counts, sub_loci) in sub_outs {
-            self.0[0].merge_from(&shard);
+        // Integer sums over disjoint key partitions: same totals as one serial merge, in parallel.
+        self.0.par_iter_mut().enumerate().for_each(|(part, acc)| {
+            for (shard, _, _) in &sub_outs {
+                acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS);
+            }
+        });
+        for (_, counts, sub_loci) in sub_outs {
             self.1.merge_from(counts);
             self.2.extend(sub_loci);
         }
@@ -330,28 +350,31 @@ fn align_fragment_pair(
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
     if r2.len == 0 {
-        tag_ref_h2(index, r1, &mut m1);
+        tag_mate_haplotype(index, r1, &mut m1);
         return (m1, None);
     }
+    // Far-site pairing per mate, also when it is rescued next to the other one (`pair_sites`).
+    let p1 = (r1, !scratch.repeat_capped);
     let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
+    let p2 = (r2, !scratch.repeat_capped);
 
     match (m1, m2) {
-        (Some(a), None) => m2 = rescue_mate_near_anchor(index, &a, r2, cfg),
-        (None, Some(b)) => m1 = rescue_mate_near_anchor(index, &b, r1, cfg),
+        (Some(a), None) => m2 = rescue_mate_near_anchor(index, &a, p2, cfg),
+        (None, Some(b)) => m1 = rescue_mate_near_anchor(index, &b, p1, cfg),
         (Some(a), Some(b)) if !is_concordant_pair(&a, &b, cfg) => {
-            resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
+            resolve_discordant_mates(index, (p1, p2), (&mut m1, &mut m2), &(a, b), cfg);
         }
         (Some(a), Some(b)) => {
-            if let Some(r1_res) = try_reanchor_mate(index, &b, r1, &a, cfg) {
+            if let Some(r1_res) = try_reanchor_mate(index, &b, p1, &a, cfg) {
                 m1 = Some(r1_res);
-            } else if let Some(r2_res) = try_reanchor_mate(index, &a, r2, &b, cfg) {
+            } else if let Some(r2_res) = try_reanchor_mate(index, &a, p2, &b, cfg) {
                 m2 = Some(r2_res);
             }
         }
         _ => {}
     }
-    tag_ref_h2(index, r1, &mut m1);
-    tag_ref_h2(index, r2, &mut m2);
+    tag_mate_haplotype(index, r1, &mut m1);
+    tag_mate_haplotype(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {
@@ -364,7 +387,7 @@ fn align_fragment_pair(
 fn try_reanchor_mate(
     index: &VariantSplicedIndex,
     anchor: &MateAlignment,
-    mate_read: &PackedRead2Bit,
+    mate_read: (&PackedRead2Bit, bool),
     cur: &MateAlignment,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
@@ -376,7 +399,7 @@ fn try_reanchor_mate(
 
 fn resolve_discordant_mates(
     index: &VariantSplicedIndex,
-    (r1, r2): (&PackedRead2Bit, &PackedRead2Bit),
+    (r1, r2): ((&PackedRead2Bit, bool), (&PackedRead2Bit, bool)),
     (m1_out, m2_out): (&mut Option<MateAlignment>, &mut Option<MateAlignment>),
     (a, b): &(MateAlignment, MateAlignment),
     cfg: &AlignConfig,
@@ -415,11 +438,11 @@ fn record_fragment_into_shard(
         for &sp in mate.spans_slice() {
             (spans[s_cnt], s_cnt) = (sp, s_cnt + 1);
         }
-        let unique = mate.nh <= 1;
-        for &jn in mate.junctions_slice() {
-            if !unique && jn.strand == SpliceStrand::NonCanonical {
-                continue; // multi-mapped reads never support a novel non-canonical junction
-            }
+        for &jn in mate
+            .junctions_slice()
+            .iter()
+            .filter(|j| supports_junction(&index.chroms, mate, j))
+        {
             (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
         }
         alt_hits += u16::from(mate.alt_matches & 0x7F);
@@ -486,6 +509,7 @@ fn align_single_mate(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> Option<MateAlignment> {
+    scratch.repeat_capped = false;
     if usize::from(read.len) < SYNCMER_K {
         return None;
     }
@@ -533,7 +557,8 @@ fn try_align_oriented(
     let mut tr = BestMateTracker::default();
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
-        if let Some(c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+        if let Some(mut c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+            price_shift(index, read, &mut c);
             observe_mate_cand(&mut tr, c, anchor, cfg);
         }
     }
@@ -547,9 +572,14 @@ fn try_align_oriented(
         if votes < min_votes || (strong_multi_seed && votes <= 1 && votes < top_votes) {
             break;
         }
+        let gc = GenomicCand {
+            pair_sites: !scratch.repeat_capped,
+            ..gc
+        };
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
-            && let Some(cand) = verify_genomic_candidate(index, read, gc, cfg)
+            && let Some(mut cand) = verify_genomic_candidate(index, read, gc, cfg)
         {
+            price_shift(index, read, &mut cand);
             strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
             observe_mate_cand(&mut tr, cand, anchor, cfg);
         }
@@ -560,7 +590,7 @@ fn try_align_oriented(
     {
         observe_mate_cand(&mut tr, c, anchor, cfg);
     }
-    tr.best
+    far_rescue(index, read, tr, anchor, cfg)
 }
 
 #[inline]
@@ -575,119 +605,4 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
             || g_hits
                 .iter()
                 .any(|&(_, rp, _)| usize::from(rp) + 10 < r_s || usize::from(rp) + 11 > r_e))
-}
-
-fn collect_seed_hits(
-    index: &VariantSplicedIndex,
-    read: &PackedRead2Bit,
-    scratch: &mut AlignScratch,
-) {
-    extract_2bit_syncmers_into(read, &mut scratch.syncmers);
-    scratch.g_hits.clear();
-    scratch.v_hits.clear();
-    scratch.opp_hits.clear();
-    if scratch.syncmers.is_empty() {
-        return;
-    }
-    let view = index.hash_index.as_view();
-    let n_pri = view.primary.len();
-    for sm in &scratch.syncmers {
-        let pq = ProbeQuery::new(sm.canonical_hash, 0, true);
-        crate::index_simd::prefetch_bucket(&view.primary[pq.bucket_index(n_pri)]);
-    }
-    for (sm_idx, sm) in scratch.syncmers.iter().enumerate() {
-        scratch.raw_hits.clear();
-        let q = ProbeQuery::new(sm.canonical_hash, 0, true);
-        let _ = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
-        if is_excessive_genomic_repeat(&scratch.raw_hits, MAX_SEED_OCCURRENCES) {
-            continue;
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]
-        let idx_u16 = sm_idx as u16;
-        for rec in &scratch.raw_hits {
-            let fc = rec.flat_coord();
-            if rec.is_revcomp() != sm.is_revcomp {
-                scratch.opp_hits.push((idx_u16, sm.pos, fc));
-                continue;
-            }
-            push_seed_hit(index, fc, sm.pos, &mut scratch.v_hits, &mut scratch.g_hits);
-        }
-    }
-}
-
-fn populate_opp_seed_hits(index: &VariantSplicedIndex, read_len: u8, scratch: &mut AlignScratch) {
-    scratch.g_hits.clear();
-    scratch.v_hits.clear();
-    let max_pos = u16::from(read_len).saturating_sub(21);
-    let mut end = scratch.opp_hits.len();
-    while end > 0 {
-        let sm_idx = scratch.opp_hits[end - 1].0;
-        let mut start = end - 1;
-        while start > 0 && scratch.opp_hits[start - 1].0 == sm_idx {
-            start -= 1;
-        }
-        for &(_, sm_pos, fc) in &scratch.opp_hits[start..end] {
-            let rc_pos = max_pos.saturating_sub(sm_pos);
-            push_seed_hit(index, fc, rc_pos, &mut scratch.v_hits, &mut scratch.g_hits);
-        }
-        end = start;
-    }
-}
-
-#[inline]
-fn push_seed_hit(
-    index: &VariantSplicedIndex,
-    fc: u32,
-    r_pos: u16,
-    v_hits: &mut Vec<(u32, i32, u16)>,
-    g_hits: &mut Vec<(u8, u16, u32)>,
-) {
-    if fc >= VIRTUAL_COORD_BASE {
-        let (win_id, tpl_pos) = unpack_virtual_coord(fc);
-        v_hits.push((win_id, i32::from(tpl_pos) - i32::from(r_pos), r_pos));
-    } else if let Some((cid, g_pos)) = index.resolve_genomic_coord(fc) {
-        g_hits.push((cid, r_pos, g_pos));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{aligner::*, seq::mix64};
-
-    #[test]
-    fn opp_hits_and_top_diagonals_invariants() {
-        let seq: Vec<u8> = (0..1_200u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0x1234_5678) & 3) as usize])
-            .collect();
-        let ctg = IndexContig {
-            name: "c1".into(),
-            seq: seq.clone(),
-        };
-        let tx = IndexTranscript {
-            chrom_id: 0,
-            strand: SpliceStrand::Forward,
-            exons: vec![(100, 350), (600, 900)],
-        };
-        let (ctgs, txs) = (core::slice::from_ref(&ctg), core::slice::from_ref(&tx));
-        let idx = VariantSplicedIndex::build(ctgs, &[], txs);
-        let (mut s1, mut s2) = (AlignScratch::default(), AlignScratch::default());
-        let junc = [&seq[260..350], &seq[600..610]].concat();
-        for raw in [&seq[120..220], &junc[..], &seq[620..720]] {
-            let r = PackedRead2Bit::from_ascii(raw, &[b'I'; 100]);
-            for (a, b) in [(&r, &r.revcomp()), (&r.revcomp(), &r)] {
-                collect_seed_hits(&idx, a, &mut s1);
-                populate_opp_seed_hits(&idx, b.len, &mut s1);
-                collect_seed_hits(&idx, b, &mut s2);
-                assert_eq!((&s1.v_hits, &s1.g_hits), (&s2.v_hits, &s2.g_hits));
-            }
-        }
-        let mut g: Vec<_> = (0..40u32).map(|i| (0, 0, 1_000 + i * 100)).collect();
-        g.extend([(0, 10, 50_010), (0, 60, 50_060)]);
-        let (g_top, n_g) = top_genomic_diagonals(&g, false);
-        assert_eq!((n_g, g_top[0].0.diag1, g_top[0].1), (6, 50_000, 2));
-        let mut v: Vec<_> = (0..40i32).map(|i| (0, i * 30, 0)).collect();
-        v.extend([(7, 120, 10), (7, 120, 50)]);
-        assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 120, 10));
-    }
 }

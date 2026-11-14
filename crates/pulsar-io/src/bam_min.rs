@@ -231,7 +231,8 @@ fn decode_primary_bam_record(
     let q_raw = &rec[32..c_off];
     let qname = String::from_utf8_lossy(q_raw.strip_suffix(&[0]).unwrap_or(q_raw)).into_owned();
     let (strand, haplotype) = parse_bam_aux_tags(&rec[aux_off..]);
-    let (spans, junctions) = decode_cigar_blocks(&rec[c_off..c_end], pos_u32, max_bridge, strand);
+    let cigar = cg_tag_cigar(&rec[aux_off..]).unwrap_or(&rec[c_off..c_end]);
+    let (spans, junctions) = decode_cigar_blocks(cigar, pos_u32, max_bridge, strand);
     Some((
         ref_idx,
         qname,
@@ -271,6 +272,19 @@ fn parse_bam_aux_tags(mut aux: &[u8]) -> (SpliceStrand, HaplotypeTag) {
         aux = &rest[n..];
     }
     (strand, hap)
+}
+
+/// Raw CIGAR ops from a `CG:B,I` tag (`SAMv1` 4.2.2: CIGARs with more than 65535 ops live there,
+/// behind a `<qlen>S<rlen>N` placeholder in the record's CIGAR field).
+fn cg_tag_cigar(mut aux: &[u8]) -> Option<&[u8]> {
+    while let Some((&[t0, t1, ty], rest)) = aux.split_first_chunk::<3>() {
+        let n = aux_val_len(ty, rest)?;
+        if [t0, t1] == *b"CG" && ty == b'B' && rest.first() == Some(&b'I') {
+            return Some(&rest[5..n]);
+        }
+        aux = &rest[n..];
+    }
+    None
 }
 
 fn aux_val_len(ty: u8, bytes: &[u8]) -> Option<usize> {
@@ -499,15 +513,18 @@ pub fn write_bam_records_chunk<W: Write>(
         })
         .collect();
     if sort_chunk {
-        records.sort_unstable_by_key(|&(i, is_r2)| {
-            let (a, b) = mates[i];
-            let m = if is_r2 { b.or(a) } else { a.or(b) };
-            (
-                m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos())),
-                i,
-                is_r2,
-            )
-        });
+        // Keys are unique (`i`, `is_r2`), so the parallel sort gives the same order as a serial one.
+        let mut keyed: Vec<_> = records
+            .par_iter()
+            .map(|&(i, is_r2)| {
+                let (a, b) = (mates[i].0.as_ref(), mates[i].1.as_ref());
+                let m = if is_r2 { b.or(a) } else { a.or(b) };
+                let pos = m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos()));
+                (pos, i, is_r2)
+            })
+            .collect();
+        keyed.par_sort_unstable();
+        records = keyed.into_iter().map(|(_, i, is_r2)| (i, is_r2)).collect();
     }
     for sup in records.chunks(4_096 * 32) {
         for b in sup
@@ -603,15 +620,22 @@ fn encode_and_compress_record_chunk(
         rec.clear();
         append_bam_mate_record(&mut rec, (&p.id, role, rg_id), rq, pair);
         if !raw.is_empty() && raw.len() + rec.len() > 65_280 {
-            out.extend_from_slice(&compress_bgzf_block(&raw)?);
+            flush_bgzf_blocks(&mut out, &raw)?;
             raw.clear();
         }
         raw.extend_from_slice(&rec);
     }
-    if !raw.is_empty() {
-        out.extend_from_slice(&compress_bgzf_block(&raw)?);
-    }
+    flush_bgzf_blocks(&mut out, &raw)?;
     Ok(out)
+}
+
+/// Compress `raw` as consecutive `<= 65,280`-byte BGZF blocks; one oversized record (a `> ~43 kb`
+/// mate) may span several blocks (`SAMv1` 4.1).
+fn flush_bgzf_blocks(out: &mut Vec<u8>, raw: &[u8]) -> io::Result<()> {
+    for part in raw.chunks(65_280) {
+        out.extend_from_slice(&compress_bgzf_block(part)?);
+    }
+    Ok(())
 }
 
 fn append_bam_mate_record(
@@ -780,9 +804,9 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
         Some(SpliceStrand::Reverse) => aux.extend_from_slice(b"XSA-"),
         _ => {}
     }
-    if m.alt_matches > 0 {
-        let hp = if (m.alt_matches & 0x7F) > 0 { 1 } else { 2 };
-        aux.extend_from_slice(&[b'H', b'P', b'C', hp]);
+    if m.hp != 0 {
+        aux.extend_from_slice(&[b'H', b'P', b'C', m.hp, b'P', b'S', b'I']);
+        aux.extend_from_slice(&m.ps.to_le_bytes());
     }
 }
 
@@ -824,5 +848,114 @@ mod tests {
             );
         }
         assert!(resolve_chrom_id(255, &hdr, &mut names, &mut remap).is_err());
+    }
+
+    #[test]
+    fn oversized_unmapped_mate_spans_bgzf_blocks() -> io::Result<()> {
+        let seq = vec![b'A'; 50_000];
+        let pair = FastqPair {
+            id: "long".to_owned(),
+            r1: PackedRead2Bit::from_ascii(&[], &[]),
+            r2: PackedRead2Bit::from_ascii(b"ACGT", b"IIII"),
+            q1: vec![b'I'; seq.len()],
+            q2: b"IIII".to_vec(),
+            long_seqs: Some(Box::new((seq, b"ACGT".to_vec()))),
+        };
+        let mut bam = Vec::new();
+        write_bam_records_chunk(&mut bam, &[pair], &[(None, None)], None, true)?;
+        let mut rdr = MultiGzDecoder::new(bam.as_slice());
+        let mut buf = Vec::new();
+        let mut l_seqs = Vec::new();
+        while read_next_record_bytes(&mut rdr, &mut buf)? {
+            l_seqs.push(u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]));
+        }
+        assert_eq!(l_seqs, vec![50_000, 4]);
+        Ok(())
+    }
+
+    /// `SAMv1` 4.2.2: a CIGAR with more than 65535 ops is stored in `CG:B,I` behind a
+    /// `<qlen>S<rlen>N` placeholder (minimap2 / samtools on long reads).
+    #[test]
+    fn decode_uses_cg_tag_instead_of_placeholder_cigar() {
+        let op = |len: u32, code: u32| ((len << 4) | code).to_le_bytes();
+        let mut rec = Vec::new();
+        for v in [0i32, 100] {
+            rec.extend(v.to_le_bytes());
+        }
+        rec.extend([2u8, 60, 0, 0]); // l_read_name, mapq, bin
+        rec.extend(2u16.to_le_bytes()); // n_cigar_op (placeholder)
+        rec.extend(0u16.to_le_bytes()); // flag
+        rec.extend(4u32.to_le_bytes()); // l_seq
+        for v in [-1i32, -1, 0] {
+            rec.extend(v.to_le_bytes());
+        }
+        rec.extend(b"r\0");
+        rec.extend(op(4, 4)); // 4S
+        rec.extend(op(34, 3)); // 34N (reference span of the real CIGAR)
+        rec.extend([0x12, 0x48, 30, 30, 30, 30]); // SEQ + QUAL
+        rec.extend(b"CGBI");
+        rec.extend(3u32.to_le_bytes());
+        for (len, code) in [(2, 0), (30, 3), (2, 0)] {
+            rec.extend(op(len, code));
+        }
+        let (_, _, obs) = decode_primary_bam_record(&rec, 0).expect("record");
+        let j: Vec<(u32, u32)> = obs
+            .junctions
+            .iter()
+            .map(|j| (j.donor_pos, j.acceptor_pos))
+            .collect();
+        assert_eq!(
+            j,
+            vec![(102, 132)],
+            "junction from CG, not the placeholder N"
+        );
+        assert_eq!(obs.spans.len(), 2);
+    }
+
+    /// #332 x `CG:B,I`: a 20,001-op `CG` record (> 65,280 B) split across BGZF blocks by the
+    /// writer's block splitter still reads back whole and decodes every junction from `CG`.
+    #[test]
+    fn cg_record_spanning_bgzf_blocks_decodes_all_junctions() -> io::Result<()> {
+        let op = |len: u32, code: u32| ((len << 4) | code).to_le_bytes();
+        let (n_jx, l_seq) = (10_000u32, 10_001u32);
+        let mut rec = Vec::new();
+        for v in [0i32, 100] {
+            rec.extend(v.to_le_bytes());
+        }
+        rec.extend([2u8, 60, 0, 0]);
+        rec.extend(2u16.to_le_bytes());
+        rec.extend(0u16.to_le_bytes());
+        rec.extend(l_seq.to_le_bytes());
+        for v in [-1i32, -1, 0] {
+            rec.extend(v.to_le_bytes());
+        }
+        rec.extend(b"r\0");
+        rec.extend(op(l_seq, 4));
+        rec.extend(op(l_seq + 100 * n_jx, 3));
+        rec.extend(vec![0x11; 5_001]);
+        rec.extend(vec![30; 10_001]);
+        rec.extend(b"CGBI");
+        rec.extend((2 * n_jx + 1).to_le_bytes());
+        for i in 0..=2 * n_jx {
+            rec.extend(if i % 2 == 0 { op(1, 0) } else { op(100, 3) });
+        }
+        let mut raw = u32::try_from(rec.len())
+            .map_err(io::Error::other)?
+            .to_le_bytes()
+            .to_vec();
+        raw.extend_from_slice(&rec);
+        assert!(raw.len() > 65_280);
+        let mut bgzf = Vec::new();
+        flush_bgzf_blocks(&mut bgzf, &raw)?;
+        let (mut rdr, mut buf) = (MultiGzDecoder::new(bgzf.as_slice()), Vec::new());
+        assert!(read_next_record_bytes(&mut rdr, &mut buf)?);
+        assert_eq!(buf, rec);
+        let (_, _, obs) = decode_primary_bam_record(&buf, 0).expect("record");
+        assert_eq!(obs.junctions.len(), 10_000);
+        assert_eq!(
+            (obs.junctions[0].donor_pos, obs.junctions[0].acceptor_pos),
+            (101, 201)
+        );
+        Ok(())
     }
 }

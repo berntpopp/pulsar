@@ -8,13 +8,12 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
-use crate::splicing_events::evaluate_cohort_keys_with_svd;
+use crate::splicing_cohort::screen_cohort_rows;
+pub use crate::splicing_cohort::{intron_jaccard_denom, recompute_cohort_beta_binomial};
 pub use crate::splicing_events::{
-    MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent,
-    evaluate_cohort_junction_loo, extract_outrigger_se_mxe, logistic, logit_clamped,
-    power_iter_svd_vec, solve_ridge_qxq,
+    MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
+    logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq,
 };
-use crate::stats::CohortRowCursor;
 pub use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
@@ -87,9 +86,9 @@ pub(crate) const fn is_acceptor_dinuc(a0: u8, a1: u8) -> bool {
 pub enum HaplotypeTag {
     /// No informative heterozygous VCF site overlapped the fragment.
     Unknown = 0,
-    /// Matches patient `ALT` allele (`H1`).
+    /// Haplotype `H1` of the phased VCF (SAM `HP:i:1`).
     AltH1 = 1,
-    /// Matches reference `REF` allele (`H2`).
+    /// Haplotype `H2` of the phased VCF (SAM `HP:i:2`).
     RefH2 = 2,
 }
 
@@ -392,15 +391,17 @@ impl SpliceTensorShard {
         tile[(pos & TILE_MASK) as usize] += val;
     }
 
-    /// Merge another thread-local [`SpliceTensorShard`] into `self` in place.
-    pub(crate) fn merge_from(&mut self, other: &Self) {
-        for (&k, &acc) in &other.junctions {
+    /// Merge the keys of `other` with `key % parts == part` into `self` (`(0, 1)` merges all), so
+    /// disjoint partitions of thread-local shards merge in parallel.
+    pub(crate) fn merge_part_from(&mut self, other: &Self, part: u64, parts: u64) {
+        for (&k, &acc) in other.junctions.iter().filter(|(k, _)| k.0 % parts == part) {
             let dst = self.junctions.entry(k).or_default();
             dst.split += acc.split;
             dst.h1_alt += acc.h1_alt;
             dst.h2_ref += acc.h2_ref;
         }
-        for (&tk, src_tile) in &other.delta_tiles {
+        let tiles = other.delta_tiles.iter();
+        for (&tk, src_tile) in tiles.filter(|(tk, _)| u64::from(tk.1) % parts == part) {
             let dst_tile = self
                 .delta_tiles
                 .entry(tk)
@@ -442,7 +443,7 @@ pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor
         delta_tiles: FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher),
     };
     for sh in shards {
-        acc.merge_from(sh);
+        acc.merge_part_from(sh, 0, 1);
     }
     let (mut junctions, mut merged_deltas) = (acc.junctions, acc.delta_tiles);
     // STAR-like stricter support: novel REF-non-canonical junctions need >= 3 unique split reads.
@@ -605,33 +606,26 @@ pub fn call_fraser2_cohort_outliers(
     cohort: &[ReducedSpliceTensor],
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2CohortOutlier> {
-    filter_cohort_outliers(evaluate_cohort_tested_junctions(cohort, cfg), cfg)
+    recompute_cohort_leave_one_out_beta_binomial(&tensor_rows(cohort, cfg), cfg)
+}
+
+// ponytail: zero-split cells take site coverage only from the sample's own junction rows (as the
+// row-table screen), not from unsplit-only tensor coverage; pass that through if a caller needs it.
+fn tensor_rows(
+    cohort: &[ReducedSpliceTensor],
+    cfg: &Fraser2OutlierConfig,
+) -> Vec<Vec<Fraser2JaccardRow>> {
+    cohort
+        .iter()
+        .map(|t| compute_fraser2_jaccard(t, cfg.pseudocount))
+        .collect()
 }
 
 pub(crate) fn evaluate_cohort_tested_junctions(
     cohort: &[ReducedSpliceTensor],
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2CohortOutlier> {
-    if cohort.len() < 3 {
-        return Vec::new();
-    }
-    let site_sums: Vec<SiteSplitSums> = cohort.iter().map(build_site_split_sums).collect();
-    let mut keys: Vec<PackedJunctionKey> = cohort
-        .iter()
-        .flat_map(|t| t.junctions.keys().copied())
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut tested = Vec::new();
-    evaluate_cohort_keys_with_svd(&keys, cohort.len(), cfg, &mut tested, |key, buf| {
-        buf.extend(
-            cohort
-                .iter()
-                .zip(&site_sums)
-                .map(|(t, sums)| eval_sample_jaccard_at(t, sums, key, cfg.pseudocount)),
-        );
-    });
-    tested
+    evaluate_cohort_rows_tested_junctions(&tensor_rows(cohort, cfg), cfg)
 }
 
 /// Recompute leave-one-out exact Beta-Binomial cohort outliers directly from [`Fraser2JaccardRow`] tables.
@@ -640,58 +634,13 @@ pub fn recompute_cohort_leave_one_out_beta_binomial(
     cohort_rows: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2Config,
 ) -> Vec<Fraser2CohortOutlier> {
-    filter_cohort_outliers(evaluate_cohort_rows_tested_junctions(cohort_rows, cfg), cfg)
+    recompute_cohort_beta_binomial(cohort_rows, cfg).1
 }
 
+/// Every tested `(sample, junction)` cell (gene-level aggregation input).
 pub(crate) fn evaluate_cohort_rows_tested_junctions(
     cohort_rows: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2Config,
 ) -> Vec<Fraser2CohortOutlier> {
-    if cohort_rows.len() < 3 {
-        return Vec::new();
-    }
-    let sorted_storage: Vec<Vec<Fraser2JaccardRow>>;
-    let cohort_rows = if cohort_rows.iter().any(|s| !s.is_sorted_by_key(|r| r.key)) {
-        sorted_storage = cohort_rows
-            .iter()
-            .map(|s| {
-                let mut v = s.clone();
-                v.sort_unstable_by_key(|r| r.key);
-                v
-            })
-            .collect();
-        &sorted_storage[..]
-    } else {
-        cohort_rows
-    };
-    let mut cursor = CohortRowCursor::new(cohort_rows);
-    let mut keys: Vec<PackedJunctionKey> = cohort_rows.iter().flatten().map(|r| r.key).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    let mut tested = Vec::new();
-    evaluate_cohort_keys_with_svd(&keys, cohort_rows.len(), cfg, &mut tested, |key, buf| {
-        cursor.fill_at_key(key, cfg.pseudocount, buf);
-    });
-    tested
-}
-
-fn populate_global_bh_fdr(tested: &mut [Fraser2CohortOutlier]) {
-    tested.sort_unstable_by(|a, b| {
-        a.p_value
-            .total_cmp(&b.p_value)
-            .then_with(|| (a.sample_idx, a.row.key).cmp(&(b.sample_idx, b.row.key)))
-    });
-    let p_vals: Vec<f64> = tested.iter().map(|o| o.p_value).collect();
-    for (item, q) in tested.iter_mut().zip(benjamini_hochberg_fdr(&p_vals)) {
-        item.padj_fdr = q;
-    }
-}
-
-fn filter_cohort_outliers(
-    mut tested: Vec<Fraser2CohortOutlier>,
-    cfg: &Fraser2OutlierConfig,
-) -> Vec<Fraser2CohortOutlier> {
-    populate_global_bh_fdr(&mut tested);
-    tested.retain(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard);
-    tested
+    screen_cohort_rows(cohort_rows, cfg, 1.0).2
 }

@@ -191,8 +191,10 @@ pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
     command_line: Option<&str>,
 ) -> String {
     let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+    // One task per contig: default splitting hashes chr1..chr12 (1.6 Gbp) on one thread for ~7 s.
     let curies: Vec<String> = contigs
         .par_iter()
+        .with_max_len(1)
         .map(|c| ga4gh_sq_curie(c.contig_seq()))
         .collect();
     for (c, curie) in contigs.iter().zip(&curies) {
@@ -574,10 +576,8 @@ fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
         }
     }
-    if (m.alt_matches & 0x7F) > 0 {
-        out.push_str("\tHP:i:1");
-    } else if m.alt_matches == 0x80 {
-        out.push_str("\tHP:i:2");
+    if m.hp != 0 {
+        let _ = write!(out, "\tHP:i:{}\tPS:i:{}", m.hp, m.ps);
     }
     if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
         let _ = write!(out, "\tRG:Z:{id}");
@@ -685,6 +685,7 @@ pub fn build_fraser2_records<C: ContigView>(
     } else {
         contigs
             .par_iter()
+            .with_max_len(1)
             .map(|c| ga4gh_sq_curie(c.contig_seq()))
             .collect()
     };

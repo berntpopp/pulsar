@@ -490,7 +490,8 @@ pub fn evaluate_against_giab_truth(
         && wh.switch_error_rate <= 0.05
         && wh.blockwise_hamming_rate <= 0.05;
     let called_germline_snps = [ph.germline_het_count, snp.tp + snp.fp][usize::from(verified)];
-    let called_indels = [ph.indels.len(), ind.tp + ind.fp][usize::from(verified)];
+    // Dense MNPs (`delta_len == 0`) are not written to the VCF, so they are not called indels.
+    let vcf_ind = ph.indels.iter().filter(|d| d.delta_len != 0).count();
 
     GiabHg002TruthMetrics {
         ont_replicates,
@@ -513,7 +514,7 @@ pub fn evaluate_against_giab_truth(
         snp_precision: snp.precision_pct / 100.0,
         snp_recall: snp.recall_pct / 100.0,
         snp_f1,
-        called_indels,
+        called_indels: [vcf_ind, ind.tp + ind.fp][usize::from(verified)],
         true_positive_indels: ind.tp,
         false_positive_indels: ind.fp,
         false_negative_indels: ind.fn_count,

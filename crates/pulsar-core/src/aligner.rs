@@ -146,6 +146,11 @@ pub struct IndexedChrom {
     pub het_snps: Vec<u32>,
     /// Sorted, deduplicated 0-based homozygous alternate (`1/1`) SNP positions.
     pub hom_alt_snps: Vec<u32>,
+    /// Sorted 0-based unphased (`0/1`) het SNPs: stored ALT-on-H1 for alignment, but their H1/H2
+    /// orientation is unknown, so gene ASE uses them only as single-site evidence.
+    pub unphased_het_snps: Vec<u32>,
+    /// Sorted `(pos_0b, PS)` of phased het SNPs with a VCF `FORMAT/PS`; absent = phase set 1.
+    pub het_phase_sets: Vec<(u32, u32)>,
     /// Sorted half-open `[start, end)` runs of non-ACGT/N bases in `ref_seq`.
     pub n_runs: Vec<(u32, u32)>,
 }
@@ -433,6 +438,7 @@ fn try_build_indexed_chroms(
         .into_par_iter()
         .zip(offsets)
         .enumerate()
+        .with_max_len(1) // one task per contig, not one per run of large chromosomes
         .map(|(idx, (c, (flat_offset, blk_off)))| {
             let (chrom_id, n_blk) = (u8::try_from(idx).unwrap_or(0), c.seq.len().div_ceil(128));
             let (alt_seq, het_snps, hom_alt_snps, alt2) =
@@ -460,6 +466,8 @@ fn try_build_indexed_chroms(
                 learned_acceptors: Vec::new(),
                 het_snps,
                 hom_alt_snps,
+                unphased_het_snps: Vec::new(),
+                het_phase_sets: Vec::new(),
                 n_runs,
             }
         })
@@ -621,6 +629,7 @@ fn build_virtual_transcript_windows(
     chroms
         .par_iter()
         .zip(by_chr.par_iter())
+        .with_max_len(1)
         .map(|(chr, txs)| {
             let (mut local, mut seg_buf) = (Vec::new(), Vec::new());
             let mut seen: [FxHashSet<Vec<TemplateExonSeg>>; 4] = Default::default();

@@ -1,23 +1,22 @@
 //! Zero-allocation single-anchor GTF and canonical overhang splice rescue.
 
 use crate::aligner::IndexedChrom;
-use crate::aligner_denovo::{build_kmer_pattern, is_informative_kmer, scan_bitplane_pattern};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_extend::extend_clipped_ends;
+use crate::aligner_overhang_scan::{
+    try_far_left_overhang, try_far_right_overhang, try_near_left_overhang, try_near_right_overhang,
+};
+use crate::aligner_site_pair::{try_paired_left_overhang, try_paired_right_overhang};
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
-use crate::junction_learn::{learned_cost, sites_in};
+use crate::junction_learn::{MIN_KNOWN_OVERHANG, learned_cost, short_overhang_ok, sites_in};
 use crate::realign::RealignTier;
 use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
-use crate::splice_motif::{
-    MIN_NONCANON_ANCHOR, classify_acceptor_dinuc, classify_donor_dinuc, denovo_overhang_penalty,
-    noncanon_motif_cost, pair_strand,
-};
+use crate::splice_motif::{denovo_overhang_penalty, noncanon_motif_cost};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const OVERHANG_XDROP: i32 = 9;
-const DENOVO_SCAN_BP: usize = 16_384;
 
 pub(crate) struct CoreContext<'a> {
     pub(crate) chr: &'a IndexedChrom,
@@ -29,6 +28,10 @@ pub(crate) struct CoreContext<'a> {
     pub(crate) err_words: [u64; 3],
     pub(crate) alt_words: [u64; 3],
     pub(crate) min_denovo_core: usize,
+    /// Run the costly far-intron overhang scan (last-resort re-verification only).
+    pub(crate) far_scan: bool,
+    /// Pair far annotated sites; off when a seed of the read was dropped as a high-copy repeat.
+    pub(crate) pair_sites: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -105,6 +108,8 @@ fn assemble_rescued_mate(
         edit_distance: 0,
         core_edits,
         alt_matches,
+        hp: 0,
+        ps: 0,
         soft_clipped: 0,
         r_start: u8::try_from(r_start).unwrap_or(0),
         r_end: u8::try_from(r_end).unwrap_or(0),
@@ -185,15 +190,24 @@ fn overhang_qual(len: usize, edits: u8) -> i32 {
     i32::try_from(len).unwrap_or(0) - 4 * i32::from(edits)
 }
 
+/// Skip the de novo search if a GTF/learned hit explains the whole overhang (a partial one, e.g.
+/// `5M` onto a far annotated acceptor + `5S`, must not hide a full-length novel junction).
 #[inline]
 fn skip_denovo_overhang(
     ctx: &CoreContext<'_>,
     core: (usize, usize),
     rem: usize,
-    best_ed: Option<u8>,
+    best: Option<OverhangHit>,
 ) -> bool {
-    let core_len = core.1 - core.0;
-    best_ed.is_some_and(|e| e <= 1)
+    let (core_len, m) = (core.1 - core.0, usize::from(ctx.read.len));
+    let (lo, hi) = best.map_or((0, 0), |h| {
+        if h.r_outer > h.r_inner {
+            (h.r_outer, m)
+        } else {
+            (0, h.r_outer)
+        }
+    });
+    best.is_some_and(|h| h.edits <= 1 && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
         || rem < 5
         || core_len < ctx.min_denovo_core
         || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + ((core_len * 3) >> 7)
@@ -208,7 +222,7 @@ pub(crate) fn rescue_right_overhang(
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_min = i64::try_from(core_l + min_a).unwrap_or(0);
-    let b_max = i64::try_from(m.saturating_sub(min_a)).unwrap_or(0);
+    let b_max = i64::try_from(m.saturating_sub(MIN_KNOWN_OVERHANG)).unwrap_or(0);
 
     let mut best: Option<(i32, OverhangHit)> = None;
     let (lo, hi) = (g_r.saturating_sub(12), g_r.saturating_add(4));
@@ -220,8 +234,9 @@ pub(crate) fn rescue_right_overhang(
             continue;
         }
         if let Ok(b) = usize::try_from(b_i)
-            && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), min_a, true)
-            && let Some(hit) = learned_cost(hit, learned)
+            && let Some(hit) = eval_right_splice(ctx, b, (d, a, strand), (m - b).min(min_a), true)
+            && short_overhang_ok(&hit, m, count_range_ones(&ctx.err_words, b, m), min_a)
+            && let Some(hit) = learned_cost(hit, learned, min_a)
         {
             let qual = overhang_qual(hit.r_outer - b, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
@@ -233,9 +248,11 @@ pub(crate) fn rescue_right_overhang(
         ctx,
         (core_l, core_r),
         m.saturating_sub(core_r),
-        best.map(|(_, h)| h.edits),
+        best.map(|(_, h)| h),
     ) {
-        try_denovo_right_overhang(ctx, core_l, core_r, &mut best);
+        try_near_right_overhang(ctx, core_l, core_r, &mut best);
+        try_paired_right_overhang(ctx, core_l, core_r, &mut best);
+        try_far_right_overhang(ctx, (core_l, core_r), &mut best);
     }
     best.map(|(_, h)| h)
 }
@@ -313,45 +330,6 @@ fn try_chain_second_gtf_donor(
     None
 }
 
-fn try_denovo_right_overhang(
-    ctx: &CoreContext<'_>,
-    core_l: usize,
-    core_r: usize,
-    best: &mut Option<(i32, OverhangHit)>,
-) {
-    let m = usize::from(ctx.read.len);
-    let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_lo = core_r.saturating_sub(3).max(core_l + min_a);
-    let b_hi = core_r.min(m.saturating_sub(8));
-    if b_lo > b_hi || is_adapter_3p_at(ctx.read, core_r) {
-        return;
-    }
-    for b in b_lo..=b_hi {
-        let k = (m - b).min(10);
-        if is_adapter_3p_at(ctx.read, b) || !is_informative_kmer(ctx.read, b, k) {
-            continue;
-        }
-        let Ok(du) = usize::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
-            continue;
-        };
-        let d_mask = classify_donor_dinuc(ctx.chr, du);
-        let nc_ok = m - b >= MIN_NONCANON_ANCHOR; // e.g. variant-created GT absent from REF
-        if d_mask == 0 && (!nc_ok || best.is_some()) {
-            continue;
-        }
-        let pat = build_kmer_pattern(ctx.read, b, k);
-        let scan_bp = if m - b < 12 { 2_500 } else { DENOVO_SCAN_BP };
-        let s_hi = (du + scan_bp).min(ctx.chr.ref_seq.len());
-        let mut hits = [0usize; 16];
-        let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42, s_hi), &pat, &mut hits);
-        for &au in &hits[..n_hits] {
-            if let Some(strand) = pair_strand(d_mask, classify_acceptor_dinuc(ctx.chr, au), nc_ok) {
-                eval_denovo_right_hit(ctx, (b, du, au), strand, best);
-            }
-        }
-    }
-}
-
 fn commit_denovo_hit(
     ctx: &CoreContext<'_>,
     junc: (usize, usize, SpliceStrand),
@@ -378,7 +356,7 @@ fn commit_denovo_hit(
     }
 }
 
-fn eval_denovo_right_hit(
+pub(crate) fn eval_denovo_right_hit(
     ctx: &CoreContext<'_>,
     coords: (usize, usize, usize),
     strand: SpliceStrand,
@@ -402,7 +380,7 @@ pub(crate) fn rescue_left_overhang(
     let g_l = (ctx.diag + i64::try_from(core_l).ok()?).max(0);
     let g_l_u32 = u32::try_from(g_l).unwrap_or(u32::MAX);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_min = i64::try_from(min_a).unwrap_or(5);
+    let b_min = i64::try_from(MIN_KNOWN_OVERHANG).unwrap_or(3);
     let b_max = i64::try_from(core_r.saturating_sub(min_a)).unwrap_or(0);
 
     let mut best: Option<(i32, OverhangHit)> = None;
@@ -414,8 +392,9 @@ pub(crate) fn rescue_left_overhang(
             continue;
         }
         if let Ok(b) = usize::try_from(b_i)
-            && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), min_a, true)
-            && let Some(hit) = learned_cost(hit, learned)
+            && let Some(hit) = eval_left_splice(ctx, b, (d, a, strand), b.min(min_a), true)
+            && short_overhang_ok(&hit, 0, count_range_ones(&ctx.err_words, 0, b), min_a)
+            && let Some(hit) = learned_cost(hit, learned, min_a)
         {
             let qual = overhang_qual(b - hit.r_outer, hit.edits);
             if best.is_none_or(|(bq, _)| qual > bq) {
@@ -423,8 +402,10 @@ pub(crate) fn rescue_left_overhang(
             }
         }
     }
-    if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h.edits)) {
-        try_denovo_left_overhang(ctx, core_l, core_r, &mut best);
+    if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h)) {
+        try_near_left_overhang(ctx, core_l, core_r, &mut best);
+        try_paired_left_overhang(ctx, core_l, core_r, &mut best);
+        try_far_left_overhang(ctx, (core_l, core_r), &mut best);
     }
     best.map(|(_, h)| h)
 }
@@ -502,49 +483,7 @@ fn try_chain_second_gtf_acceptor(
     None
 }
 
-fn try_denovo_left_overhang(
-    ctx: &CoreContext<'_>,
-    core_l: usize,
-    core_r: usize,
-    best: &mut Option<(i32, OverhangHit)>,
-) {
-    let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_lo = core_l.max(8);
-    let b_hi = (core_l + 3).min(core_r.saturating_sub(min_a));
-    if b_lo > b_hi || ((9..=11).contains(&core_l) && is_adapter_5p_at(ctx.read, core_l - 9)) {
-        return;
-    }
-    let has_5p = (0..=2).any(|p| is_adapter_5p_at(ctx.read, p));
-    for b in b_lo..=b_hi {
-        let k = if b < 12 || (has_5p && b < 22) { 8 } else { 10 };
-        let a_i = ctx.diag + i64::try_from(b).unwrap_or(0);
-        if a_i < 2 || !is_informative_kmer(ctx.read, b - k, k) {
-            continue;
-        }
-        let Ok(au) = usize::try_from(a_i) else {
-            continue;
-        };
-        let a_mask = classify_acceptor_dinuc(ctx.chr, au);
-        let nc_ok = b >= MIN_NONCANON_ANCHOR;
-        if a_mask == 0 && (!nc_ok || best.is_some()) {
-            continue;
-        }
-        let pat = build_kmer_pattern(ctx.read, b - k, k);
-        let scan_bp = if k == 8 { 2_500 } else { DENOVO_SCAN_BP };
-        let s_lo = au.saturating_sub(scan_bp);
-        let s_hi = au.saturating_sub(40).min(ctx.chr.ref_seq.len());
-        let mut hits = [0usize; 16];
-        let n_hits = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
-        for &h in &hits[..n_hits] {
-            let du = h + k;
-            if let Some(strand) = pair_strand(a_mask, classify_donor_dinuc(ctx.chr, du), nc_ok) {
-                eval_denovo_left_hit(ctx, (b, du, au), strand, best);
-            }
-        }
-    }
-}
-
-fn eval_denovo_left_hit(
+pub(crate) fn eval_denovo_left_hit(
     ctx: &CoreContext<'_>,
     coords: (usize, usize, usize),
     strand: SpliceStrand,
@@ -642,7 +581,7 @@ fn step_overhang_base(
 }
 
 #[inline]
-fn base_matches_dual(
+pub(crate) fn base_matches_dual(
     chr: &IndexedChrom,
     read: &PackedRead2Bit,
     rp: usize,

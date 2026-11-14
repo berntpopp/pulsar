@@ -129,18 +129,32 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
             continue;
         };
         for key in ["inputs", "outputs"] {
-            for item in val[key].as_array().into_iter().flatten() {
-                if let (Some(path), Some(bytes), Some(sha)) = (
-                    item["path"].as_str(),
-                    item["bytes"].as_u64(),
-                    item["sha256"].as_str(),
-                ) {
-                    cache.push((path.to_owned(), bytes, sha.to_owned(), prov_mtime));
-                }
+            for (path, bytes, sha) in val[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(prov_item)
+            {
+                cache.push((path.to_owned(), bytes, sha.to_owned(), prov_mtime));
             }
+        }
+        // `<p>.prov.json` lists `p` as its first output, but under the path its own run used
+        // (e.g. relative `-o x.pidx`); without this, every align re-hashes the 10 GB index.
+        if let Some((path, bytes, sha)) = val["outputs"].get(0).and_then(prov_item)
+            && Path::new(path).file_name() == p.file_name()
+        {
+            cache.push((p.display().to_string(), bytes, sha.to_owned(), prov_mtime));
         }
     }
     cache
+}
+
+fn prov_item(item: &Value) -> Option<(&str, u64, &str)> {
+    Some((
+        item["path"].as_str()?,
+        item["bytes"].as_u64()?,
+        item["sha256"].as_str()?,
+    ))
 }
 
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
@@ -343,6 +357,25 @@ pub(crate) fn validate_rg_line(rg: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// SHA-256 `inputs` (reusing sidecar digests) and `outputs` concurrently; each file is one serial stream.
+fn digest_inputs_and_outputs(in_paths: &[&Path], out_paths: &[&Path]) -> (Vec<Value>, Vec<Value>) {
+    let cache = load_prov_digest_cache(in_paths);
+    pulsar_core::index::rayon::join(
+        || {
+            in_paths
+                .par_iter()
+                .filter_map(|p| digest_file(p, &cache))
+                .collect()
+        },
+        || {
+            out_paths
+                .par_iter()
+                .filter_map(|p| digest_file(p, &[]))
+                .collect()
+        },
+    )
+}
+
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs` (`#271`).
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
@@ -374,15 +407,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         }
     }
     let t_dig = Instant::now();
-    let cache = load_prov_digest_cache(&in_paths);
-    let inputs: Vec<Value> = in_paths
-        .par_iter()
-        .filter_map(|p| digest_file(p, &cache))
-        .collect();
-    let outputs: Vec<Value> = out_paths
-        .par_iter()
-        .filter_map(|p| digest_file(p, &[]))
-        .collect();
+    let (inputs, outputs) = digest_inputs_and_outputs(&in_paths, &out_paths);
     let digest_s = t_dig.elapsed().as_secs_f64();
     let ended_unix_s = current_unix_secs().max(started_unix_s);
     let args: Vec<String> = std::env::args().collect();
@@ -455,6 +480,20 @@ mod tests {
             prov["pulsar"]["cargo_lock_sha256"].as_str(),
             Some("unknown")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn digest_cache_reuses_own_sidecar_recorded_under_a_relative_path() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_prov_rel_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let idx = dir.join("x.pidx");
+        fs::write(&idx, b"index")?;
+        let side = json!({ "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "cached" }] });
+        fs::write(dir.join("x.pidx.prov.json"), side.to_string())?;
+        let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got.map(|v| v["sha256"].clone()), Some(json!("cached")));
         Ok(())
     }
 
