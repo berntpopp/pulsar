@@ -5,6 +5,7 @@
 //! recovering exact retroactive `(u_d, u_a)` unspliced boundary counts in `O(1)` for
 //! both annotated and end-of-stream novel cryptic junctions without writing a BAM.
 
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
@@ -549,11 +550,29 @@ pub fn compute_fraser2_jaccard(
     tensor: &ReducedSpliceTensor,
     pseudocount: f64,
 ) -> Vec<Fraser2JaccardRow> {
+    compute_fraser2_jaccard_with_keys(tensor, pseudocount, &[], 0)
+}
+
+/// As [`compute_fraser2_jaccard`], plus a zero-split row for each `candidate_keys` junction absent
+/// from `tensor` whose Jaccard denominator (site coverage) is at least `min_denom.max(1)`: complete
+/// intron retention keeps its cell (`#357`).
+#[must_use]
+pub fn compute_fraser2_jaccard_with_keys(
+    tensor: &ReducedSpliceTensor,
+    pseudocount: f64,
+    candidate_keys: &[PackedJunctionKey],
+    min_denom: u32,
+) -> Vec<Fraser2JaccardRow> {
     let sums = build_site_split_sums(tensor);
     let mut keys: Vec<PackedJunctionKey> = tensor.junctions.keys().copied().collect();
+    keys.extend_from_slice(candidate_keys);
     keys.sort_unstable();
+    keys.dedup();
     keys.into_iter()
-        .map(|k| eval_sample_jaccard_at(tensor, &sums, k, pseudocount).0)
+        .filter_map(|k| {
+            let (row, denom) = eval_sample_jaccard_at(tensor, &sums, k, pseudocount);
+            (tensor.junctions.contains_key(&k) || denom >= min_denom.max(1)).then_some(row)
+        })
         .collect()
 }
 
@@ -609,15 +628,21 @@ pub fn call_fraser2_cohort_outliers(
     recompute_cohort_leave_one_out_beta_binomial(&tensor_rows(cohort, cfg), cfg)
 }
 
-// ponytail: zero-split cells take site coverage only from the sample's own junction rows (as the
-// row-table screen), not from unsplit-only tensor coverage; pass that through if a caller needs it.
+/// Per-sample rows over the cohort's junction union: a sample without split reads at a junction
+/// keeps its exact zero-split cell (both sites' unsplit coverage) when that cell is testable.
 fn tensor_rows(
     cohort: &[ReducedSpliceTensor],
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Vec<Fraser2JaccardRow>> {
-    cohort
+    let mut keys: Vec<PackedJunctionKey> = cohort
         .iter()
-        .map(|t| compute_fraser2_jaccard(t, cfg.pseudocount))
+        .flat_map(|t| t.junctions.keys().copied())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    cohort
+        .par_iter()
+        .map(|t| compute_fraser2_jaccard_with_keys(t, cfg.pseudocount, &keys, cfg.min_coverage))
         .collect()
 }
 
