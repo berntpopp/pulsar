@@ -147,13 +147,13 @@ fn long_inward_acceptor_shift_is_a_novel_junction_not_a_deletion() {
 /// not "kD + annotated junction" (the deletion lies in the pre-junction span).
 #[test]
 fn long_inward_donor_shift_is_a_novel_junction_not_a_deletion() {
-    let (d, a) = (EXON_A.1 as usize, EXON_B.0 as usize);
-    for k in [8usize, 10] {
+    for k in [8u32, 10] {
+        let junc = (EXON_A.1 - k, EXON_B.0);
         let mut s = reference();
-        s[d - k..d - k + 2].copy_from_slice(b"GT"); // canonical donor k bp inside exon A
+        let dk = junc.0 as usize;
+        s[dk..dk + 2].copy_from_slice(b"GT"); // canonical donor k bp inside exon A
         let idx = index(&s);
         for left in [30usize, 50, 64] {
-            let junc = ((d - k) as u32, a as u32);
             let got = summary(&align_split(&idx, &s, junc, left).unwrap());
             assert_eq!(got, (vec![junc], 0, (0, 100)), "k={k} left={left}");
         }

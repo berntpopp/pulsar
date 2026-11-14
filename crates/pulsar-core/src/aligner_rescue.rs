@@ -297,12 +297,16 @@ fn eval_right_splice(
     })
 }
 
+/// A chained 2nd junction: junction, its span, first-span length, read end, edits, and
+/// `(alt matches, learned penalty)`.
+type ChainedJunction = (CandidateJunction, AlignedSpan, u16, usize, u8, (u8, u8));
+
 fn try_chain_second_gtf_donor(
     ctx: &CoreContext<'_>,
     r_end1: usize,
     mid_exon: (u32, u16),
     min_req: usize,
-) -> Option<(CandidateJunction, AlignedSpan, u16, usize, u8, (u8, u8))> {
+) -> Option<ChainedJunction> {
     let (g_start1, prev_len) = mid_exon;
     let (g_end1, m) = (g_start1 + u32::from(prev_len), usize::from(ctx.read.len));
     let min_d2 = g_start1.saturating_add(8);
@@ -464,7 +468,7 @@ fn try_chain_second_gtf_acceptor(
     r_start1: usize,
     mid_exon: (u32, u16),
     min_req: usize,
-) -> Option<(CandidateJunction, AlignedSpan, u16, usize, u8, (u8, u8))> {
+) -> Option<ChainedJunction> {
     let (g_start1, prev_len) = mid_exon;
     let g_end1 = g_start1 + u32::from(prev_len);
     let max_a0 = g_end1.saturating_sub(8);
