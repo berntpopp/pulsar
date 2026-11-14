@@ -246,7 +246,7 @@ fn stitched_read_drops_5p_tile_edge_insertion() {
 }
 
 /// A mate holds two inline indels: a stitch that would need a third keeps the 5' tile (rest
-/// soft-clipped) instead of silently dropping one and mis-walking every later base.
+/// soft-clipped) instead of silently dropping one and walking every later base off by its length.
 #[test]
 fn stitch_needing_three_indels_keeps_5p_tile() {
     let seq = rand_seq(3_000, 0x5151);
