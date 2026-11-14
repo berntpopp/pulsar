@@ -245,6 +245,40 @@ fn stitched_read_drops_5p_tile_edge_insertion() {
     );
 }
 
+/// A mate holds two inline indels: a stitch that would need a third keeps the 5' tile (rest
+/// soft-clipped) instead of silently dropping one and mis-walking every later base.
+#[test]
+fn stitch_needing_three_indels_keeps_5p_tile() {
+    let seq = rand_seq(3_000, 0x5151);
+    let idx = index(&seq, vec![(100, 2_500)]);
+    // 2D after read offset 30, 1I after 90 (5' tile), 3D after 200 (3' tile only).
+    let read = [
+        &seq[1_000..1_030],
+        &seq[1_032..1_092],
+        b"T",
+        &seq[1_092..1_202],
+        &seq[1_205..1_254],
+    ]
+    .concat();
+    assert_eq!(read.len(), 250);
+    for (rc, r) in [(false, read.clone()), (true, revcomp(&read))] {
+        let m = align_tiled_short_read(&idx, &r, &[b'I'; 250], &AlignConfig::default()).unwrap();
+        let (r0, r1) = (usize::from(m.r_start), usize::from(m.r_end_u16()));
+        let q = usize::try_from(query_bases(&m)).unwrap();
+        assert_eq!(
+            (r0 + q, m.indels_u16().1),
+            (r1, 2),
+            "rc={rc} {:?}",
+            m.spans_slice()
+        );
+        assert!(
+            m.core_edits <= 3 + 6 && r1 < 250,
+            "rc={rc} core={} r_end={r1}",
+            m.core_edits
+        );
+    }
+}
+
 #[test]
 fn tiles_past_read_offset_255_are_kept() {
     let seq = rand_seq(3_000, 0x5151);
@@ -339,4 +373,23 @@ fn qc_300bp_and_600bp_reads_keep_exact_totals() {
         assert!((rep.gc_pct - pct(tail)).abs() < 1e-9, "len={len}");
         assert!((rep.q30_pct - pct(head)).abs() < 1e-9, "len={len}");
     }
+}
+
+/// GH #348 review: `> 192` bp mates reach QC as raw FASTQ bytes, which may be lower case.
+#[test]
+fn qc_long_read_counts_lower_case_bases() {
+    let seq = [vec![b'a'; 125], vec![b'g'; 125]].concat();
+    let qual = vec![b'I'; 250];
+    let empty = PackedRead2Bit::from_ascii(&[], &[]);
+    let mut qc = QcAccumulator::new(1);
+    qc.record_chunk(1, &[(None, None)], |_| {
+        ((empty, &qual[..], Some(&seq[..])), (empty, &[][..], None))
+    });
+    let rep = qc.finish(&[("c1", 1_000)], &CoverageSummary::default());
+    assert!(
+        (rep.gc_pct - 50.0).abs() < 1e-9 && rep.n_pct.abs() < 1e-9,
+        "gc={} n={}",
+        rep.gc_pct,
+        rep.n_pct
+    );
 }
