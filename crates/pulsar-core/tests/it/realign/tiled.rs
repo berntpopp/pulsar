@@ -160,20 +160,29 @@ fn overlap_indel_survives_stitching_at_every_offset() {
     let seq = rand_seq(3_000, 0x5151);
     let idx = index(&seq, vec![(100, 2_500)]);
     let mut bad = Vec::new();
-    for (len, del) in [(250usize, 2usize), (250, 0), (300, 3), (300, 0)] {
+    for (len, d) in [
+        (250usize, 2i8),
+        (250, 13),
+        (250, -1),
+        (250, -10),
+        (300, 3),
+        (300, -1),
+        (300, -8),
+    ] {
+        let k = usize::from(d.unsigned_abs());
         for off in (30..len - 30).step_by(3) {
-            // del > 0: delete `del` reference bases after read offset `off`; else insert one base.
-            let read = if del > 0 {
+            // d > 0: delete `d` reference bases after read offset `off`; d < 0: insert `-d` bases.
+            let read = if d > 0 {
                 [
                     &seq[1_000..1_000 + off],
-                    &seq[1_000 + off + del..1_000 + len + del],
+                    &seq[1_000 + off + k..1_000 + len + k],
                 ]
                 .concat()
             } else {
                 [
                     &seq[1_000..1_000 + off],
-                    b"T",
-                    &seq[1_000 + off..1_000 + len - 1],
+                    &seq[2_900..2_900 + k],
+                    &seq[1_000 + off..1_000 + len - k],
                 ]
                 .concat()
             };
@@ -181,18 +190,13 @@ fn overlap_indel_survives_stitching_at_every_offset() {
                 let m = align_tiled_short_read(&idx, &r, &vec![b'I'; len], &AlignConfig::default());
                 let ok = m.is_some_and(|m| {
                     let (ind, n) = m.indels_u16();
-                    let want = if del > 0 {
-                        i8::try_from(del).unwrap()
-                    } else {
-                        -1
-                    };
                     n == 1
-                        && ind[0].1 == want
+                        && ind[0].1 == d
                         && usize::from(m.r_end_u16()) == len
                         && m.soft_clipped == 0
                 });
                 if !ok {
-                    bad.push((len, del, off, rc));
+                    bad.push((len, d, off, rc));
                 }
             }
         }
