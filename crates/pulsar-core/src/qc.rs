@@ -227,7 +227,10 @@ impl QcAccumulator {
         for pos in 0..rlen {
             let (w, b) = (pos >> 6, pos & 63);
             let nt_idx = match long {
-                Some(seq) => b"ACGT".iter().position(|&c| c == seq[pos]).unwrap_or(4),
+                Some(seq) => {
+                    let c = seq[pos].to_ascii_uppercase(); // raw FASTQ bytes may be lower case
+                    b"ACGT".iter().position(|&x| x == c).unwrap_or(4)
+                }
                 None if ((read.n_mask[w] >> b) & 1) != 0 => 4usize,
                 #[expect(clippy::cast_possible_truncation, reason = "2-bit base < 4")]
                 None => ((((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1)) as usize,
