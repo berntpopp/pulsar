@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -113,7 +113,8 @@ fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     Ok((out, total_bytes))
 }
 
-type ProvDigestCache = Vec<(String, u64, String, SystemTime)>;
+/// Keyed by canonical path, so a sidecar's relative paths never match files in another cwd (#350).
+type ProvDigestCache = Vec<(PathBuf, u64, String, SystemTime)>;
 
 fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
     let mut cache = Vec::new();
@@ -128,6 +129,9 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
         else {
             continue;
         };
+        // Relative entries resolve only against the writer's recorded `cwd`; older sidecars
+        // lack it, so their relative entries are skipped (re-hashed) rather than guessed.
+        let cwd = Path::new(val["cwd"].as_str().unwrap_or_default());
         for key in ["inputs", "outputs"] {
             for (path, bytes, sha) in val[key]
                 .as_array()
@@ -135,15 +139,21 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
                 .flatten()
                 .filter_map(prov_item)
             {
-                cache.push((path.to_owned(), bytes, sha.to_owned(), prov_mtime));
+                let abs = cwd.join(path);
+                if abs.is_absolute()
+                    && let Ok(canon) = fs::canonicalize(&abs)
+                {
+                    cache.push((canon, bytes, sha.to_owned(), prov_mtime));
+                }
             }
         }
         // `<p>.prov.json` lists `p` as its first output, but under the path its own run used
         // (e.g. relative `-o x.pidx`); without this, every align re-hashes the 10 GB index.
         if let Some((path, bytes, sha)) = val["outputs"].get(0).and_then(prov_item)
             && Path::new(path).file_name() == p.file_name()
+            && let Ok(canon) = fs::canonicalize(p)
         {
-            cache.push((p.display().to_string(), bytes, sha.to_owned(), prov_mtime));
+            cache.push((canon, bytes, sha.to_owned(), prov_mtime));
         }
     }
     cache
@@ -158,7 +168,7 @@ fn prov_item(item: &Value) -> Option<(&str, u64, &str)> {
 }
 
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
-fn digest_file(path: &Path, cache: &[(String, u64, String, SystemTime)]) -> Option<Value> {
+fn digest_file(path: &Path, cache: &[(PathBuf, u64, String, SystemTime)]) -> Option<Value> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -174,9 +184,10 @@ fn digest_file(path: &Path, cache: &[(String, u64, String, SystemTime)]) -> Opti
     }
     let path_str = path.display().to_string();
     if let Ok(mtime) = meta.modified()
+        && let Ok(canon) = fs::canonicalize(path)
         && let Some((_, bytes, sha, _)) = cache
             .iter()
-            .find(|(p, b, _, pm)| *p == path_str && *b == meta.len() && mtime <= *pm)
+            .find(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm)
     {
         return Some(json!({ "path": path_str, "sha256": sha, "bytes": bytes }));
     }
@@ -285,8 +296,8 @@ pub(crate) fn is_results_path(path: &Path) -> bool {
 /// Collect input file paths for a `pulsar bench` run (`#271`).
 pub(crate) fn collect_bench_inputs(
     spec: &pulsar_eval::real_data::CustomGenomeBenchSpec,
-    long_fqs: &[std::path::PathBuf],
-) -> Vec<std::path::PathBuf> {
+    long_fqs: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut inputs = vec![spec.fasta.clone()];
     inputs.extend(
         [&spec.gtf, &spec.vcf, &spec.prebuilt_pidx]
@@ -423,6 +434,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         "max_rss_mb": pulsar_eval::h9_cohort::read_peak_rss_mib(),
         "exit_code": 0,
         "command_line": args,
+        "cwd": std::env::current_dir().ok().and_then(|d| d.to_str().map(str::to_owned)),
         "config_resolved": cfg_val,
         "config_sha256": cfg_sha,
         "seed": cfg.seed,
@@ -494,6 +506,44 @@ mod tests {
         let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(got.map(|v| v["sha256"].clone()), Some(json!("cached")));
+        Ok(())
+    }
+
+    /// #350: a foreign sidecar's relative `ref.fa` (written from dir A) must not supply the
+    /// digest of a different same-size `ref.fa` in the current dir B.
+    #[test]
+    fn digest_cache_ignores_relative_paths_from_another_cwd() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("pulsar_prov_cwd_{}", std::process::id()));
+        let (a, b) = (root.join("A"), root.join("B"));
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(&b)?;
+        fs::write(b.join("ref.fa"), b">c\nacgt\n")?;
+        fs::write(a.join("ref.fa"), b">c\nACGT\n")?;
+        fs::write(a.join("x.pidx"), b"index")?;
+        let side = json!({
+            "inputs": [{ "path": "ref.fa", "bytes": 8, "sha256": "a-cached" }],
+            "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "idx" }]
+        });
+        fs::write(a.join("x.pidx.prov.json"), side.to_string())?;
+        std::env::set_current_dir(&b)?; // nextest: one process per test
+        let (idx, rel) = (a.join("x.pidx"), Path::new("ref.fa"));
+        let got = digest_file(rel, &load_prov_digest_cache(&[rel, idx.as_path()]));
+        let mut side = side;
+        side["cwd"] = json!(a);
+        fs::write(a.join("x.pidx.prov.json"), side.to_string())?;
+        let a_ref = a.join("ref.fa");
+        let hit = digest_file(&a_ref, &load_prov_digest_cache(&[a_ref.as_path(), &idx]));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            hit.map(|v| v["sha256"].clone()),
+            Some(json!("a-cached")),
+            "a sidecar's recorded cwd resolves its relative entries"
+        );
+        assert_eq!(
+            got.map(|v| v["sha256"].clone()),
+            Some(json!(sha256_hex(b">c\nacgt\n"))),
+            "B/ref.fa recorded with A/ref.fa's digest"
+        );
         Ok(())
     }
 
