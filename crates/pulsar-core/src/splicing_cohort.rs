@@ -511,6 +511,20 @@ impl JunctionSvdStats {
     }
 }
 
+/// Drop junctions with no split read in any sample (`#359` GTF zero-split rows of single-sample tables): they
+/// cannot reach `|dJ| >= 0.1` and would only enlarge the BH family; the core tensor path never has them.
+pub fn drop_unsplit_junctions(cohort: &mut [Vec<Fraser2JaccardRow>]) {
+    let split: std::collections::BTreeSet<PackedJunctionKey> = cohort
+        .iter()
+        .flatten()
+        .filter(|r| r.split_count > 0)
+        .map(|r| r.key)
+        .collect();
+    for rows in cohort.iter_mut() {
+        rows.retain(|r| split.contains(&r.key));
+    }
+}
+
 /// Run the Intron-Jaccard LOO Beta-Binomial screen; returns `(unique junctions, BH-FDR calls)`.
 #[must_use]
 pub fn recompute_cohort_beta_binomial(

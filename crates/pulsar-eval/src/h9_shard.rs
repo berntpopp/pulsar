@@ -418,6 +418,30 @@ pub fn write_h9_outliers_tsv(
         .map_err(|source| EvalError::Io(pulsar_io::error::IoError::File { path: dst, source }))
 }
 
+/// Split `manifest` into batches of at most `max_b` items and `budget` summed `weight` (>= 1 item each).
+pub(crate) fn batch_slices<T>(
+    manifest: &[T],
+    max_b: usize,
+    budget: u64,
+    weight: impl Fn(&T) -> u64,
+) -> Vec<&[T]> {
+    let (mut batches, mut idx) = (Vec::new(), 0usize);
+    while idx < manifest.len() {
+        let (mut bytes, mut step) = (0u64, 0usize);
+        for item in &manifest[idx..(idx + max_b).min(manifest.len())] {
+            let w = weight(item);
+            if step > 0 && bytes.saturating_add(w) > budget {
+                break;
+            }
+            (bytes, step) = (bytes.saturating_add(w), step + 1);
+        }
+        let step = step.max(1);
+        batches.push(&manifest[idx..idx + step]);
+        idx += step;
+    }
+    batches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

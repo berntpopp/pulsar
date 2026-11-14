@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
-    recompute_cohort_beta_binomial,
+    drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -61,6 +61,16 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
         idx += 1;
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
+    let invalid = |m: String| Err(CliError::InvalidArgs(m));
+    if samples.is_empty() || top_k == 0 {
+        return invalid(String::from(
+            "need >= 1 reported <sample>=<fraser.tsv> and --top-k >= 1",
+        ));
+    }
+    let mut names = BTreeSet::new();
+    if let Some((dup, _)) = samples.iter().chain(&panel).find(|(n, _)| !names.insert(n)) {
+        return invalid(format!("duplicate sample name '{dup}'"));
+    }
     Ok(SpliceScreenArgs {
         samples,
         panel,
@@ -189,20 +199,6 @@ fn screen(
     cells
 }
 
-/// Drop junctions with no split read in any sample (GTF zero-split rows from `--out-fraser`): they
-/// cannot reach `|dJ| >= 0.1` and would only enlarge the BH family; the core tensor path never has them.
-fn drop_unsplit_junctions(cohort: &mut [Vec<Fraser2JaccardRow>]) {
-    let split: BTreeSet<PackedJunctionKey> = cohort
-        .iter()
-        .flatten()
-        .filter(|r| r.split_count > 0)
-        .map(|r| r.key)
-        .collect();
-    for rows in cohort.iter_mut() {
-        rows.retain(|r| split.contains(&r.key));
-    }
-}
-
 fn sample_summary(names: &[String], calls_per_sample: &[usize]) -> String {
     let mut out = String::from("sample\tcalls\tqc\n");
     for (name, &n) in names.iter().zip(calls_per_sample) {
@@ -217,7 +213,13 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
     let mut chroms = Vec::new();
     let mut cohort = Vec::with_capacity(a.samples.len() + a.panel.len());
     for (_, path) in a.samples.iter().chain(&a.panel) {
-        cohort.push(parse_fraser_tsv(&fs::read_to_string(path)?, &mut chroms)?);
+        let at = path.display();
+        let text = fs::read_to_string(path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{at}: {e}")))?;
+        cohort.push(parse_fraser_tsv(&text, &mut chroms).map_err(|e| match e {
+            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+            other => other,
+        })?);
     }
     drop_unsplit_junctions(&mut cohort);
     let cells = screen(&cohort, a.samples.len(), mode, a.top_k);
@@ -309,5 +311,28 @@ mod tests {
         let names = [String::from("a"), String::from("b")];
         let got = sample_summary(&names, &[50, 51]);
         assert_eq!(got, "sample\tcalls\tqc\na\t50\tPASS\nb\t51\tFAIL\n");
+    }
+
+    #[test]
+    fn splice_screen_site_sums_add_junctions_sharing_a_site_across_strands() {
+        let tsv = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
+                   chr1\t100\t200\t+\t3\t0\t0.5\nchr1\t100\t300\t.\t4\t0\t0.5\n";
+        let rows = parse_fraser_tsv(tsv, &mut Vec::new()).unwrap_or_default();
+        let sums: Vec<_> = rows
+            .iter()
+            .map(|r| (r.donor_split_sum, r.acceptor_split_sum))
+            .collect();
+        assert_eq!(sums, [(7, 3), (7, 4)]);
+    }
+
+    #[test]
+    fn splice_screen_rejects_duplicate_names_empty_cohort_and_zero_top_k() {
+        let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
+        let bad = |v: &[&str]| parse_splice_screen_args(&args(v)).is_err();
+        assert!(bad(&["-o", "o.tsv", "a=x.tsv", "a=y.tsv"]));
+        assert!(bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "a=y.tsv"]));
+        assert!(bad(&["-o", "o.tsv", "--panel", "a=y.tsv"]));
+        assert!(bad(&["-o", "o.tsv", "--top-k", "0", "a=x.tsv"]));
+        assert!(!bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "b=y.tsv"]));
     }
 }
