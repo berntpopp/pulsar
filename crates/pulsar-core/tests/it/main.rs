@@ -5,6 +5,7 @@ mod denovo_junction;
 mod long_seed;
 mod noncanonical;
 mod novel_site;
+mod outrider;
 mod phasing_indel;
 mod pseudoexon;
 mod quant_diff;
