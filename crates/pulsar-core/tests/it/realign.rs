@@ -412,12 +412,9 @@ fn oversized_spliced_locus_template_len_clamps_without_oob_panic() {
 #[test]
 fn tiled_short_read_overlap_indel_dedup_unmappable_tile0_and_195bp_tail() {
     use pulsar_core::aligner::{AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex};
-    use pulsar_core::realign::{align_tiled_short_read, dedup_overlap_u8};
+    use pulsar_core::realign::align_tiled_short_read;
     use pulsar_core::seq::mix64;
     use pulsar_core::splicing::SpliceStrand;
-
-    assert_eq!(dedup_overlap_u8(1, 1, 21, 129), 2);
-    assert_eq!(dedup_overlap_u8(1, 1, 189, 192), 1);
 
     let seq: Vec<u8> = (0..1_600u64)
         .map(|i| b"ACGT"[(mix64(i ^ 0x9E37_79B9) & 3) as usize])
