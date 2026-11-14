@@ -272,6 +272,20 @@ mod tests {
     }
 
     #[test]
+    fn rescue_rule_accepts_only_annotated_or_learned_junctions() {
+        let mut idx = chroms();
+        let novel = mate(300, 700, (60, 40));
+        assert!(all_junctions_known(&idx[0], &mate(100, 900, (60, 40))));
+        assert!(!all_junctions_known(&idx[0], &novel), "de novo junction");
+        let mut unspliced = novel;
+        unspliced.junc_cnt = 0;
+        assert!(all_junctions_known(&idx[0], &unspliced));
+        let mut l = JunctionLearner::default();
+        assert_eq!(l.learn_chunk(&mut idx, &[(Some(novel), None); 3]), 1);
+        assert!(all_junctions_known(&idx[0], &novel), "learned");
+    }
+
+    #[test]
     fn learns_only_well_supported_novel_junctions() {
         let mut idx = chroms();
         let mut l = JunctionLearner::default();
