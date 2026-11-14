@@ -1,3 +1,4 @@
+//! Own test binary: `tests/it/main.rs` is at the 700-line cap.
 //! `OUTRIDER` cohort caller regressions (`#356`): held-out gene leakage, Smyth prior bias,
 //! `expected_tpm` units, empty cohort.
 
@@ -87,7 +88,7 @@ fn outrider_expected_tpm_is_in_tpm_units() {
         .map(|c| c.observed_tpm / c.expected_tpm)
         .collect();
     ratios.sort_by(f64::total_cmp);
-    let med = ratios[ratios.len() / 2];
+    let med = ratios[ratios.len() >> 1];
     assert!(
         (med - 1.0).abs() < 0.2,
         "median observed/expected TPM = {med}"
@@ -95,17 +96,15 @@ fn outrider_expected_tpm_is_in_tpm_units() {
 }
 
 #[test]
-#[expect(clippy::cast_precision_loss, reason = "test sizes fit in f64")]
 fn outrider_smyth_prior_variance_is_unbiased() {
     let mut rng = ChaCha8Rng::seed_from_u64(11);
     let (g_cnt, df, d0) = (40_000usize, 6.0_f64, 4.0_f64);
-    let chi2 = |rng: &mut ChaCha8Rng, d: f64| -> f64 {
-        (0..d as usize).map(|_| normal(rng).powi(2)).sum()
-    };
+    let chi2 =
+        |rng: &mut ChaCha8Rng, d: usize| -> f64 { (0..d).map(|_| normal(rng).powi(2)).sum() };
     let level: Vec<f64> = (0..g_cnt).map(|_| rng.gen_range(0.0..1.0)).collect();
     // sigma^2 ~ s0^2 d0 / chi2(d0) with s0^2 = 1; s^2 = sigma^2 chi2(df) / df.
     let s2: Vec<f64> = (0..g_cnt)
-        .map(|_| (d0 / chi2(&mut rng, d0)) * chi2(&mut rng, df) / df)
+        .map(|_| (d0 / chi2(&mut rng, 4)) * chi2(&mut rng, 6) / df)
         .collect();
     let (post, dtot, flag) = moderate_variances(&s2, df, &level);
     let d0_hat = dtot - df;
@@ -114,11 +113,10 @@ fn outrider_smyth_prior_variance_is_unbiased() {
         .map(|i| (post[i] * dtot - df * s2[i]) / d0_hat)
         .collect();
     s0_hat.sort_by(f64::total_cmp);
-    let med = s0_hat[s0_hat.len() / 2];
+    let med = s0_hat[s0_hat.len() >> 1];
     assert!(
         (med - 1.0).abs() < 0.1,
-        "prior s0^2 = {med} (true 1.0, d0_hat {d0_hat:.2}, n {})",
-        g_cnt as f64
+        "prior s0^2 = {med} (true 1.0, d0_hat {d0_hat:.2})"
     );
 }
 
