@@ -5,9 +5,7 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::aligner_long::align_long_batch_with_cigar;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
-use pulsar_core::splice_refine::{
-    detect_fusions_and_circrna, refine_long_alignments, refine_long_cohort_splicing,
-};
+use pulsar_core::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -89,8 +87,6 @@ fn long_batch_alignments_match_stage_1_3_refine_on_chimeric_reads() {
     let rep = refine_long_cohort_splicing(&index, &reads, &mut full, &cfg);
     assert_eq!(rep.fusions.len(), 1, "chimeric read must exercise stage 4");
     assert_eq!(full, stage13, "stage 4 must not touch alignments");
-    let (fusions, _) = detect_fusions_and_circrna(&index, &reads, &stage13, &cfg);
-    assert_eq!(fusions.len(), 1);
 
     let (summary, batch) = align_long_batch_with_cigar(&index, &reads, &cfg, true);
     assert_eq!(batch, stage13);
