@@ -29,8 +29,9 @@ pub struct BamVcfMatchSummary {
     pub swap_suspected: bool,
 }
 
-/// Maximum sequencing cycle tracked in per-cycle `seqtk fqchk` tables (`256` bp).
-pub const MAX_QC_CYCLES: usize = 256;
+/// Maximum sequencing cycle tracked in per-cycle `seqtk fqchk` tables (`512` bp); later cycles
+/// still count toward read-level totals.
+pub const MAX_QC_CYCLES: usize = 512;
 const MAX_INSERT_HIST_BP: usize = 1_000;
 const QC_PAR_CHUNK: usize = 1_024;
 
@@ -105,6 +106,17 @@ struct CycleRaw {
     q30: u64,
 }
 
+impl CycleRaw {
+    fn add(&mut self, src: &Self) {
+        for k in 0..5 {
+            self.acgtn[k] += src.acgtn[k];
+        }
+        self.qual_sum += src.qual_sum;
+        self.q20 += src.q20;
+        self.q30 += src.q30;
+    }
+}
+
 /// One mate for QC: packed read, ASCII qualities, and the ASCII sequence of a `> 192` bp mate
 /// (whose packed read is empty).
 pub type QcRead<'a> = (PackedRead2Bit, &'a [u8], Option<&'a [u8]>);
@@ -113,6 +125,8 @@ pub type QcRead<'a> = (PackedRead2Bit, &'a [u8], Option<&'a [u8]>);
 #[derive(Debug, Default, Clone)]
 pub struct QcAccumulator {
     cycles: Vec<CycleRaw>,
+    /// Cycles past `MAX_QC_CYCLES`, pooled for read-level totals only.
+    beyond: CycleRaw,
     total_fragments: u64,
     total_reads: u64,
     min_len: u32,
@@ -210,10 +224,13 @@ impl QcAccumulator {
         let rlen_u32 = u32::try_from(rlen).unwrap_or(u32::MAX);
         self.min_len = self.min_len.min(rlen_u32);
         self.max_len = self.max_len.max(rlen_u32);
-        for pos in 0..rlen.min(MAX_QC_CYCLES) {
+        for pos in 0..rlen {
             let (w, b) = (pos >> 6, pos & 63);
             let nt_idx = match long {
-                Some(seq) => b"ACGT".iter().position(|&c| c == seq[pos]).unwrap_or(4),
+                Some(seq) => {
+                    let c = seq[pos].to_ascii_uppercase(); // raw FASTQ bytes may be lower case
+                    b"ACGT".iter().position(|&x| x == c).unwrap_or(4)
+                }
                 None if ((read.n_mask[w] >> b) & 1) != 0 => 4usize,
                 #[expect(clippy::cast_possible_truncation, reason = "2-bit base < 4")]
                 None => ((((read.seq_hi[w] >> b) & 1) << 1) | ((read.seq_lo[w] >> b) & 1)) as usize,
@@ -222,7 +239,7 @@ impl QcAccumulator {
             let phred = qual
                 .get(pos)
                 .map_or_else(|| [10, 37][usize::from(hq)], |&q| q.saturating_sub(33));
-            let cyc = &mut self.cycles[pos];
+            let cyc = self.cycles.get_mut(pos).unwrap_or(&mut self.beyond);
             cyc.acgtn[nt_idx] += 1;
             cyc.qual_sum += u64::from(phred);
             cyc.q20 += u64::from(phred >= 20);
@@ -250,13 +267,9 @@ impl QcAccumulator {
 
     fn merge_from(&mut self, other: &Self) {
         for (dst, src) in self.cycles.iter_mut().zip(&other.cycles) {
-            for k in 0..5 {
-                dst.acgtn[k] += src.acgtn[k];
-            }
-            dst.qual_sum += src.qual_sum;
-            dst.q20 += src.q20;
-            dst.q30 += src.q30;
+            dst.add(src);
         }
+        self.beyond.add(&other.beyond);
         self.total_fragments += other.total_fragments;
         self.total_reads += other.total_reads;
         self.min_len = self.min_len.min(other.min_len);
@@ -283,8 +296,9 @@ impl QcAccumulator {
     #[must_use]
     #[expect(clippy::cast_precision_loss, reason = "QC counters fit in f64")]
     pub fn finish(self, contigs: &[(&str, usize)], cov: &CoverageSummary) -> MonorailQcReport {
-        let (per_cycle, tot_acgtn, tot_qsum, tot_q20, tot_q30) = build_cycle_metrics(&self.cycles);
-        let total_bases: u64 = tot_acgtn.iter().sum();
+        let (per_cycle, mut tot) = build_cycle_metrics(&self.cycles);
+        tot.add(&self.beyond);
+        let total_bases: u64 = tot.acgtn.iter().sum();
         let b_denom = (total_bases.max(1)) as f64;
         let (mean_ins, std_ins, med_ins) = compute_insert_stats(&self.insert_hist);
         let (idxstats, chr_m_reads) =
@@ -304,11 +318,11 @@ impl QcAccumulator {
             },
             max_read_len: self.max_len,
             mean_read_len: (total_bases as f64) / (self.total_reads.max(1) as f64),
-            gc_pct: 100.0 * ((tot_acgtn[1] + tot_acgtn[2]) as f64) / b_denom,
-            n_pct: 100.0 * (tot_acgtn[4] as f64) / b_denom,
-            mean_phred_qual: (tot_qsum as f64) / b_denom,
-            q20_pct: 100.0 * (tot_q20 as f64) / b_denom,
-            q30_pct: 100.0 * (tot_q30 as f64) / b_denom,
+            gc_pct: 100.0 * ((tot.acgtn[1] + tot.acgtn[2]) as f64) / b_denom,
+            n_pct: 100.0 * (tot.acgtn[4] as f64) / b_denom,
+            mean_phred_qual: (tot.qual_sum as f64) / b_denom,
+            q20_pct: 100.0 * (tot.q20 as f64) / b_denom,
+            q30_pct: 100.0 * (tot.q30 as f64) / b_denom,
             mapped_fragments: self.mapped_fragments,
             mapped_pct,
             mapped_reads: self.mapped_reads,
@@ -353,20 +367,15 @@ fn cdna_insert_span(a: &MateAlignment, b: &MateAlignment) -> usize {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "cycle counters fit in f64")]
-fn build_cycle_metrics(cycles: &[CycleRaw]) -> (Vec<CycleQcMetrics>, [u64; 5], u64, u64, u64) {
+fn build_cycle_metrics(cycles: &[CycleRaw]) -> (Vec<CycleQcMetrics>, CycleRaw) {
     let mut out = Vec::new();
-    let (mut tot_acgtn, mut tot_qsum, mut tot_q20, mut tot_q30) = ([0u64; 5], 0u64, 0u64, 0u64);
+    let mut tot = CycleRaw::default();
     for (i, c) in cycles.iter().enumerate() {
         let sum: u64 = c.acgtn.iter().sum();
         if sum == 0 {
             continue;
         }
-        for (t, &v) in tot_acgtn.iter_mut().zip(&c.acgtn) {
-            *t += v;
-        }
-        tot_qsum += c.qual_sum;
-        tot_q20 += c.q20;
-        tot_q30 += c.q30;
+        tot.add(c);
         let denom = sum as f64;
         out.push(CycleQcMetrics {
             cycle: i + 1,
@@ -381,7 +390,7 @@ fn build_cycle_metrics(cycles: &[CycleRaw]) -> (Vec<CycleQcMetrics>, [u64; 5], u
             pct_q30: 100.0 * (c.q30 as f64) / denom,
         });
     }
-    (out, tot_acgtn, tot_qsum, tot_q20, tot_q30)
+    (out, tot)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "histogram counts fit in f64")]

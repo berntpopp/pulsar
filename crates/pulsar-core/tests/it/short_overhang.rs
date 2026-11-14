@@ -94,3 +94,50 @@ fn an_intronic_tail_matching_the_pseudoexon_by_chance_stays_unspliced() {
         "{got:?}"
     );
 }
+
+/// #353: a learned junction reached as the second junction of a chained overhang pays its learned
+/// cost: a non-canonical one needs an exact overhang, as when it is reached directly.
+#[test]
+fn chained_learned_second_junction_enforces_learned_cost() {
+    let (b, d_exon, c_acc) = ((5_000u32, 5_030u32), (7_000u32, 7_400u32), 9_000u32);
+    let mut s = reference(*b"GTAA");
+    for (don, acc) in [(EXON_A.1, b.0), (b.1, d_exon.0)] {
+        let (don, acc) = (don as usize, acc as usize);
+        s[don..don + 4].copy_from_slice(b"GTAA");
+        s[acc - 4..acc].copy_from_slice(b"TTAG");
+    }
+    s[c_acc as usize - 2..c_acc as usize].copy_from_slice(b"CC");
+    let ctg = IndexContig {
+        name: "c1".into(),
+        seq: s.clone(),
+    };
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![EXON_A, b, d_exon],
+    };
+    let mut idx = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+    let nc = SpliceStrand::NonCanonical;
+    idx.chroms[0].learned_donors = vec![(b.1, c_acc, nc)];
+    idx.chroms[0].learned_acceptors = vec![(c_acc, b.1, nc)];
+    let (a1, b0, b1, c) = (
+        EXON_A.1 as usize,
+        b.0 as usize,
+        b.1 as usize,
+        c_acc as usize,
+    );
+    let mut seq = [&s[a1 - 60..a1], &s[b0..b1], &s[c..c + 10]].concat();
+    seq[95] = if seq[95] == b'A' { b'C' } else { b'A' }; // 1 mismatch in the 10-bp learned NC tail
+    let r1 = PackedRead2Bit::from_ascii(&seq, &[b'I'; 100]);
+    let empty = PackedRead2Bit::from_ascii(&[], &[]);
+    let m = align_pair_mates(&idx, &r1, &empty, &AlignConfig::default()).0;
+    let js: Vec<_> = m
+        .iter()
+        .flat_map(|m| {
+            m.junctions_slice()
+                .iter()
+                .map(|j| (j.donor_pos, j.acceptor_pos))
+        })
+        .collect();
+    assert!(!js.contains(&(b.1, c_acc)), "{js:?}");
+}

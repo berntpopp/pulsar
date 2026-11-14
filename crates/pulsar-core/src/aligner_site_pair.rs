@@ -170,27 +170,53 @@ const MIN_SHIFT_DELETION: usize = 6;
 /// `read` is in alignment orientation (as `try_align_oriented` passes it).
 fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment) -> bool {
     let (indels, n_ind) = m.indels_u16();
-    let mut jr = u16::from(m.r_start);
+    let inds = &indels[..n_ind];
+    let (mut cur, mut next) = (usize::from(m.r_start), 0);
     n_ind > 0
         && m.spans_slice()
             .iter()
             .zip(m.junctions_slice())
             .any(|(sp, jn)| {
-                jr = jr.saturating_add(sp.matched_bases);
-                let site = (
-                    usize::from(jr),
-                    jn.donor_pos as usize,
-                    jn.acceptor_pos as usize,
-                );
-                indels[..n_ind].iter().any(|&(r, d)| {
+                let pre_del;
+                (cur, pre_del) = span_read_end(inds, &mut next, cur, (sp.end - sp.start) as usize);
+                let site = (cur, jn.donor_pos as usize, jn.acceptor_pos as usize);
+                inds.iter().any(|&(r, d)| {
                     let (r, k) = (usize::from(r), usize::from(d.unsigned_abs()));
                     if d < 0 {
                         insertion_shift(chr, read, site, (r, k))
                     } else {
-                        k >= MIN_SHIFT_DELETION && deletion_shift(chr, read, site, (r, k))
+                        let donor_side = pre_del == Some(r);
+                        k >= MIN_SHIFT_DELETION
+                            && deletion_shift(chr, read, site, (r, k), donor_side)
                     }
                 })
             })
+}
+
+/// Read offset where a span of `g` reference bases starting at read `cur` ends, walking the inline
+/// indels `inds[*next..]` inside it (the span covers `end - start` reference bases; `matched_bases` is not used),
+/// and the read offset of a deletion inside the span. An insertion at the span end belongs to the
+/// next span (`insertion_shift` expects the junction read offset before the inserted bases).
+fn span_read_end(
+    inds: &[(u16, i8)],
+    next: &mut usize,
+    mut cur: usize,
+    mut g: usize,
+) -> (usize, Option<usize>) {
+    let mut del = None;
+    while let Some(&(r, d)) = inds.get(*next) {
+        let (r, k) = (usize::from(r), usize::from(d.unsigned_abs()));
+        let walked = r.saturating_sub(cur);
+        if d > 0 && walked + k <= g {
+            (g, cur, del) = (g - walked - k, r, Some(r));
+        } else if d < 0 && walked < g {
+            (g, cur) = (g - walked, r + k);
+        } else {
+            break;
+        }
+        *next += 1;
+    }
+    (cur + g, del)
 }
 
 /// Insertion of `k` bases at read `r` next to the junction at read `q`: the donor moved `+k` or the
@@ -212,21 +238,26 @@ fn insertion_shift(
 }
 
 /// Deletion of `k` bases `t <= 2` read bases after the acceptor (before the donor): the acceptor
-/// moved `+k` (the donor `-k`) explains it when those `t` bases also match there.
+/// moved `+k` (the donor `-k`) explains it when those `t` bases also match there. `donor_side`: the
+/// deletion lies in the span before the junction (`t = 0` puts both sides at `r == q`).
 fn deletion_shift(
     chr: &IndexedChrom,
     read: &PackedRead2Bit,
     (q, don, acc): (usize, usize, usize),
     (r, k): (usize, usize),
+    donor_side: bool,
 ) -> bool {
-    if r >= q && r - q <= 2 {
+    if donor_side {
+        r <= q
+            && q - r <= 2
+            && don >= k + (q - r)
+            && read_equals_ref(chr, read, r, (don - k - (q - r), q - r))
+            && classify_donor_dinuc(chr, don - k) != 0
+            && !tandem_unit(chr, (don - (q - r)).wrapping_sub(2 * k), k)
+    } else if r >= q && r - q <= 2 {
         read_equals_ref(chr, read, q, (acc + k, r - q))
             && classify_acceptor_dinuc(chr, acc + k) != 0
             && !tandem_unit(chr, acc + (r - q), k)
-    } else if r < q && q - r <= 2 && don >= k + (q - r) {
-        read_equals_ref(chr, read, r, (don - k - (q - r), q - r))
-            && classify_donor_dinuc(chr, don - k) != 0
-            && !tandem_unit(chr, (don - (q - r)).wrapping_sub(2 * k), k)
     } else {
         false
     }

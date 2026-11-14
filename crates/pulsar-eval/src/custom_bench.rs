@@ -474,20 +474,59 @@ fn for_each_spec_chunk(
     Ok(())
 }
 
+fn fastq_inputs(spec: &CustomGenomeBenchSpec) -> impl Iterator<Item = &PathBuf> {
+    let pairs = spec.fastq_pairs.iter().flat_map(|(r1, r2)| [r1, r2]);
+    pairs.chain(&spec.fastq_singles)
+}
+
+/// Pass 2 must stream exactly the fragments pass 1 learned from (inputs changed mid-run otherwise).
+fn check_two_pass_counts(
+    spec: &CustomGenomeBenchSpec,
+    pass1: Option<usize>,
+    pass2: usize,
+) -> Result<(), EvalError> {
+    match pass1 {
+        Some(n1) if n1 != pass2 => Err(EvalError::Io(IoError::Parse {
+            path: fastq_inputs(spec).next().cloned().unwrap_or_default(),
+            detail: format!("--two-pass: pass 1 read {n1} fragments but pass 2 read {pass2}"),
+        })),
+        _ => Ok(()),
+    }
+}
+
+/// Two-pass streams every FASTQ twice: a pipe, FIFO or `<(..)` (`/dev/fd/N`) would be drained by
+/// pass 1 and leave pass 2 with 0 reads, so only regular files (plain or gzip) are accepted.
+fn reject_non_regular_two_pass_inputs(spec: &CustomGenomeBenchSpec) -> Result<(), EvalError> {
+    match fastq_inputs(spec).find(|p| std::fs::metadata(p).is_ok_and(|m| !m.is_file())) {
+        Some(p) => Err(EvalError::Io(IoError::Parse {
+            path: p.clone(),
+            detail: "--two-pass reads each FASTQ twice and needs a regular file, not a pipe, FIFO \
+                     or process substitution; write the reads to a file first"
+                .to_owned(),
+        })),
+        None => Ok(()),
+    }
+}
+
 /// Two-pass, pass 1: align every read (no outputs) only to learn novel junctions, so pass 2 starts
 /// with the final table. Learning stays between chunks, so the table is thread-count independent.
+/// Returns the number of fragments read, which pass 2 must match.
 fn learn_junctions_first_pass(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
-) -> Result<(), EvalError> {
+) -> Result<usize, EvalError> {
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
+    let mut n_frags = 0;
     for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
+        reject_long_reads_for_packed_outputs(spec, chunk)?;
+        n_frags += chunk.len();
         let bufs = (&mut pairs_2bit, &mut mates);
         align_stream_chunk(None, index, chunk, &spec.align_cfg, bufs);
         learner.learn_chunk(&mut index.chroms, &mates);
         Ok(())
-    })
+    })?;
+    Ok(n_frags)
 }
 
 /// Fail fast with the limit and workaround when a `> 192 bp` mate meets a packed-read-only output.
@@ -526,9 +565,11 @@ fn stream_align_and_write_outputs(
         .transpose()?;
     let chr_names: Vec<String> = index.chroms.iter().map(|c| c.name.clone()).collect();
     let chr_names: Vec<&str> = chr_names.iter().map(String::as_str).collect();
-    if spec.two_pass {
-        learn_junctions_first_pass(spec, index)?;
-    }
+    let pass1_frags = spec
+        .two_pass
+        .then(|| learn_junctions_first_pass(spec, index))
+        .transpose()?;
+    let mut n_frags = 0;
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let mut accs = init_stream_accumulators(spec, index, snps);
     let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
@@ -537,6 +578,7 @@ fn stream_align_and_write_outputs(
     let mut sam_buf = String::with_capacity(65_536);
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
         reject_long_reads_for_packed_outputs(spec, chunk)?;
+        n_frags += chunk.len();
         let bufs = (&mut pairs_2bit, &mut mates);
         align_stream_chunk(Some(&mut stream), index, chunk, &spec.align_cfg, bufs);
         record_stream_chunk(&mut accs, index, chunk, &mates);
@@ -557,6 +599,7 @@ fn stream_align_and_write_outputs(
         Ok(())
     };
     for_each_spec_chunk(spec, &mut on_chunk)?;
+    check_two_pass_counts(spec, pass1_frags, n_frags)?;
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
@@ -721,6 +764,9 @@ fn build_bench_report(
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
+    if spec.two_pass {
+        reject_non_regular_two_pass_inputs(spec)?;
+    }
     let mut loaded = load_or_build_spliced_index_with_mode(
         &spec.fasta,
         spec.gtf.as_deref(),
@@ -938,5 +984,18 @@ impl H9LargeCohortReport {
             p.align_ms,
             p.fragments_per_sec
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_pass_count_mismatch_is_an_error() {
+        let spec = CustomGenomeBenchSpec::default();
+        assert!(check_two_pass_counts(&spec, Some(3), 3).is_ok());
+        assert!(check_two_pass_counts(&spec, None, 3).is_ok());
+        assert!(check_two_pass_counts(&spec, Some(3), 0).is_err());
     }
 }

@@ -9,7 +9,9 @@ use crate::aligner_overhang_scan::{
 use crate::aligner_site_pair::{try_paired_left_overhang, try_paired_right_overhang};
 use crate::aligner_verify::{MateAlignment, count_range_ones};
 use crate::index::RefAltCacheBlock;
-use crate::junction_learn::{MIN_KNOWN_OVERHANG, learned_cost, short_overhang_ok, sites_in};
+use crate::junction_learn::{
+    MIN_KNOWN_OVERHANG, learned_cost, learned_penalty, short_overhang_ok, sites_in,
+};
 use crate::realign::RealignTier;
 use crate::realign_tier0::finalize_rescued_mate;
 use crate::seq::PackedRead2Bit;
@@ -272,12 +274,12 @@ fn eval_right_splice(
     if len1 < min_req || edits > 2 {
         return None;
     }
-    let (mut m_len1, mut chain) = (u16::try_from(len1).unwrap_or(0), None);
+    let (mut m_len1, mut chain, mut penalty) = (u16::try_from(len1).unwrap_or(0), None, 0);
     if allow_chain
-        && let Some((j2, sp2, ml1, r_end2, ed2, alt2)) =
+        && let Some((j2, sp2, ml1, r_end2, ed2, (alt2, pen2))) =
             try_chain_second_gtf_donor(ctx, r_outer, (a, m_len1), min_req)
     {
-        (m_len1, r_outer, chain) = (ml1, r_end2, Some((j2, sp2)));
+        (m_len1, r_outer, chain, penalty) = (ml1, r_end2, Some((j2, sp2)), pen2);
         (edits, alt_matches) = (edits.saturating_add(ed2), alt_matches.saturating_add(alt2));
     } else if count_range_ones(&ctx.read.hq_mask, r_outer, m) > 6 && !(len1 >= 18 && edits <= 1) {
         return None;
@@ -291,16 +293,20 @@ fn eval_right_splice(
         chain,
         edits,
         alt_matches,
-        penalty: 0,
+        penalty,
     })
 }
+
+/// A chained 2nd junction: junction, its span, first-span length, read end, edits, and
+/// `(alt matches, learned penalty)`.
+type ChainedJunction = (CandidateJunction, AlignedSpan, u16, usize, u8, (u8, u8));
 
 fn try_chain_second_gtf_donor(
     ctx: &CoreContext<'_>,
     r_end1: usize,
     mid_exon: (u32, u16),
     min_req: usize,
-) -> Option<(CandidateJunction, AlignedSpan, u16, usize, u8, u8)> {
+) -> Option<ChainedJunction> {
     let (g_start1, prev_len) = mid_exon;
     let (g_end1, m) = (g_start1 + u32::from(prev_len), usize::from(ctx.read.len));
     let min_d2 = g_start1.saturating_add(8);
@@ -308,7 +314,7 @@ fn try_chain_second_gtf_donor(
         return None;
     }
     let (gtf, learned) = (&ctx.chr.annotated_donors, &ctx.chr.learned_donors);
-    for ((d2, a2, st2), _) in sites_in(gtf, learned, min_d2, g_end1) {
+    for ((d2, a2, st2), is_learned) in sites_in(gtf, learned, min_d2, g_end1) {
         if a2 <= d2 || a2 - d2 > ctx.cfg.max_intron_len {
             continue;
         }
@@ -320,11 +326,15 @@ fn try_chain_second_gtf_donor(
         }
         let (r_end2, ed2, alt2) = extend_exon_right(ctx.chr, ctx.read, r_pos2, a2 as usize);
         let len2 = r_end2.saturating_sub(r_pos2);
-        if len2 >= min_req && ed2 <= 1 && count_range_ones(&ctx.read.hq_mask, r_end2, m) <= 6 {
+        if let Some(pen2) = learned_penalty(is_learned, st2, ed2)
+            && len2 >= min_req
+            && ed2 <= 1
+            && count_range_ones(&ctx.read.hq_mask, r_end2, m) <= 6
+        {
             let len2_u16 = u16::try_from(len2).unwrap_or(0);
             let j2 = CandidateJunction::new(d2, a2, m_len1, len2_u16, st2);
             let sp2 = AlignedSpan::new(a2, a2 + u32::from(len2_u16), len2_u16);
-            return Some((j2, sp2, m_len1, r_end2, ed2, alt2));
+            return Some((j2, sp2, m_len1, r_end2, ed2, (alt2, pen2)));
         }
     }
     None
@@ -424,13 +434,13 @@ fn eval_left_splice(
     if len < min_req || edits > 2 {
         return None;
     }
-    let (mut m_len1, mut chain) = (u16::try_from(len).unwrap_or(0), None);
+    let (mut m_len1, mut chain, mut penalty) = (u16::try_from(len).unwrap_or(0), None, 0);
     let g_start1 = d.saturating_sub(u32::from(m_len1));
     if allow_chain
-        && let Some((j0, sp0, ml1, r_start0, ed0, alt0)) =
+        && let Some((j0, sp0, ml1, r_start0, ed0, (alt0, pen0))) =
             try_chain_second_gtf_acceptor(ctx, r_outer, (g_start1, m_len1), min_req)
     {
-        (m_len1, r_outer, chain) = (ml1, r_start0, Some((j0, sp0)));
+        (m_len1, r_outer, chain, penalty) = (ml1, r_start0, Some((j0, sp0)), pen0);
         (edits, alt_matches) = (edits.saturating_add(ed0), alt_matches.saturating_add(alt0));
     } else if left_lead_hq(ctx.read, r_outer) > 6 && !(len >= 18 && edits <= 1) {
         return None;
@@ -444,7 +454,7 @@ fn eval_left_splice(
         chain,
         edits,
         alt_matches,
-        penalty: 0,
+        penalty,
     })
 }
 
@@ -453,7 +463,7 @@ fn try_chain_second_gtf_acceptor(
     r_start1: usize,
     mid_exon: (u32, u16),
     min_req: usize,
-) -> Option<(CandidateJunction, AlignedSpan, u16, usize, u8, u8)> {
+) -> Option<ChainedJunction> {
     let (g_start1, prev_len) = mid_exon;
     let g_end1 = g_start1 + u32::from(prev_len);
     let max_a0 = g_end1.saturating_sub(8);
@@ -461,7 +471,7 @@ fn try_chain_second_gtf_acceptor(
         return None;
     }
     let (gtf, learned) = (&ctx.chr.annotated_acceptors, &ctx.chr.learned_acceptors);
-    for ((a0, d0, st0), _) in sites_in(gtf, learned, g_start1, max_a0) {
+    for ((a0, d0, st0), is_learned) in sites_in(gtf, learned, g_start1, max_a0) {
         if a0 <= d0 || a0 - d0 > ctx.cfg.max_intron_len {
             continue;
         }
@@ -473,11 +483,15 @@ fn try_chain_second_gtf_acceptor(
         }
         let (r_start0, ed0, alt0) = extend_exon_left(ctx.chr, ctx.read, r_pos2, d0 as usize);
         let len0 = r_pos2.saturating_sub(r_start0);
-        if len0 >= min_req && ed0 <= 1 && left_lead_hq(ctx.read, r_start0) <= 6 {
+        if let Some(pen0) = learned_penalty(is_learned, st0, ed0)
+            && len0 >= min_req
+            && ed0 <= 1
+            && left_lead_hq(ctx.read, r_start0) <= 6
+        {
             let len0_u16 = u16::try_from(len0).unwrap_or(0);
             let sp0 = AlignedSpan::new(d0 - u32::from(len0_u16), d0, len0_u16);
             let j0 = CandidateJunction::new(d0, a0, len0_u16, m_len1, st0);
-            return Some((j0, sp0, m_len1, r_start0, ed0, alt0));
+            return Some((j0, sp0, m_len1, r_start0, ed0, (alt0, pen0)));
         }
     }
     None

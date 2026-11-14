@@ -32,7 +32,7 @@ const SITE_NONCANON: i32 = 5;
 /// Read bases in a gap below which no middle exon is searched.
 const PE_MIN_READ: u32 = 20;
 /// Minimal single-intron alignment score deficit vs a perfect one (match = 2/base) that triggers
-/// the search; it scales to 1.5 per window base for long windows.
+/// the search; it scales to 1.5 per unanchored gap base for long gaps.
 const PE_TRIGGER_DEFICIT: i32 = 24;
 /// Shortest middle exon accepted.
 const PE_MIN_LEN: u32 = 10;
@@ -70,7 +70,8 @@ pub(crate) fn gotoh_rows(
             let up = best[col];
             vert[col] = (up - 6).max(vert[col] - 2);
             horiz = (left - 6).max(horiz - 2);
-            let same = query[row - 1].eq_ignore_ascii_case(&target[col - 1]);
+            let q = query[row - 1];
+            let same = q | 0x20 != b'n' && q.eq_ignore_ascii_case(&target[col - 1]);
             let sub = diag + if same { 2 } else { -4 };
             diag = up;
             best[col] = sub.max(horiz).max(vert[col]);
@@ -96,28 +97,31 @@ pub(crate) fn global_affine_score(query: &[u8], target: &[u8]) -> i32 {
     last
 }
 
-/// Per row `i`, the best `H[i][j] + site[j][s]` and its `j`, for both strands `s`.
+/// Splice channels: forward / reverse U2 (`GT/GC-AG`, `CT-AC/GC`), forward / reverse U12
+/// (`AT-AC`, `GT-AT`). Separate U12 channels keep a U12 site from pairing with a U2 one as minor.
+const CHANNELS: usize = 4;
+
+/// Per row `i`, the best `H[i][j] + site[j][s]` and its `j`, for every channel `s`.
 fn row_maxima(
     query: &[u8],
     target: &[u8],
     band: usize,
-    site: &[[i32; 2]],
-) -> Vec<[(i32, usize); 2]> {
-    let mut out = vec![[(NEG, 0usize); 2]; query.len() + 1];
+    site: &[[i32; CHANNELS]],
+) -> Vec<[(i32, usize); CHANNELS]> {
+    let mut out = vec![[(NEG, 0usize); CHANNELS]; query.len() + 1];
     gotoh_rows(query, target, band, |row, lo, scores| {
         let Some(sites) = site.get(lo..lo + scores.len()) else {
             return;
         };
-        let (mut b0, mut b1) = ((NEG, 0usize), (NEG, 0usize));
+        let mut b = [(NEG, 0usize); CHANNELS];
         for (k, (&h, st)) in scores.iter().zip(sites).enumerate() {
-            if h + st[0] > b0.0 {
-                b0 = (h + st[0], lo + k);
-            }
-            if h + st[1] > b1.0 {
-                b1 = (h + st[1], lo + k);
+            for (bs, &v) in b.iter_mut().zip(st) {
+                if h + v > bs.0 {
+                    *bs = (h + v, lo + k);
+                }
             }
         }
-        out[row] = [b0, b1];
+        out[row] = b;
     });
     out
 }
@@ -132,45 +136,47 @@ fn annotated_mask(v: &[Intron], lo: usize, hi: usize) -> Vec<bool> {
     mask
 }
 
-/// `[forward, reverse]` score of an intron starting at `d` (`GT` / `CT` canonical).
-fn donor_site(chr: &IndexedChrom, d: usize, is_annotated: bool) -> [i32; 2] {
+/// U2 channel score of a site: canonical 0, minor (`GC` donor) `-SITE_MINOR`, else non-canonical.
+const fn u2_site(canon: bool, minor: bool) -> i32 {
+    -[SITE_NONCANON, SITE_MINOR, 0][minor as usize + 2 * canon as usize]
+}
+
+/// U12 channel score of a site: only its own dinucleotide is a (minor) site.
+const fn u12_site(is_motif: bool) -> i32 {
+    if is_motif { -SITE_MINOR } else { NEG }
+}
+
+/// Channel scores (see [`CHANNELS`]) of an intron starting at `d`.
+fn donor_site(chr: &IndexedChrom, d: usize, is_annotated: bool) -> [i32; CHANNELS] {
     let Some(&[x, y]) = chr.ref_seq.get(d..d + 2) else {
-        return [NEG; 2];
+        return [NEG; CHANNELS];
     };
     if is_annotated {
-        return [SITE_ANNOTATED; 2];
+        return [SITE_ANNOTATED; CHANNELS];
     }
-    let pen = |canon: bool, minor: bool| {
-        -[SITE_NONCANON, SITE_MINOR, 0][usize::from(minor) + 2 * usize::from(canon)]
-    };
-    let (x, y) = (x | 0x20, y | 0x20);
+    let xy = [x | 0x20, y | 0x20];
     [
-        pen(
-            (x, y) == (b'g', b't'),
-            matches!((x, y), (b'g', b'c') | (b'a', b't')),
-        ),
-        pen((x, y) == (b'c', b't'), (x, y) == (b'g', b't')),
+        u2_site(xy == *b"gt", xy == *b"gc"),
+        u2_site(xy == *b"ct", false),
+        u12_site(xy == *b"at"),
+        u12_site(xy == *b"gt"),
     ]
 }
 
-/// `[forward, reverse]` score of an intron ending at `a` (`AG` / `AC` canonical).
-fn acceptor_site(chr: &IndexedChrom, a: usize, is_annotated: bool) -> [i32; 2] {
+/// Channel scores (see [`CHANNELS`]) of an intron ending at `a`.
+fn acceptor_site(chr: &IndexedChrom, a: usize, is_annotated: bool) -> [i32; CHANNELS] {
     let Some(&[x, y]) = a.checked_sub(2).and_then(|s| chr.ref_seq.get(s..a)) else {
-        return [NEG; 2];
+        return [NEG; CHANNELS];
     };
     if is_annotated {
-        return [SITE_ANNOTATED; 2];
+        return [SITE_ANNOTATED; CHANNELS];
     }
-    let pen = |canon: bool, minor: bool| {
-        -[SITE_NONCANON, SITE_MINOR, 0][usize::from(minor) + 2 * usize::from(canon)]
-    };
-    let (x, y) = (x | 0x20, y | 0x20);
+    let xy = [x | 0x20, y | 0x20];
     [
-        pen((x, y) == (b'a', b'g'), (x, y) == (b'a', b'c')),
-        pen(
-            (x, y) == (b'a', b'c'),
-            matches!((x, y), (b'g', b'c') | (b'a', b't')),
-        ),
+        u2_site(xy == *b"ag", false),
+        u2_site(xy == *b"ac", xy == *b"gc"),
+        u12_site(xy == *b"ac"),
+        u12_site(xy == *b"at"),
     ]
 }
 
@@ -190,11 +196,11 @@ pub(crate) fn splice_split_dp(
     let rtarget: Vec<u8> = chr.ref_seq.get(rstart..t1)?.iter().rev().copied().collect();
     let rquery: Vec<u8> = seq[q0..q1].iter().rev().copied().collect();
     let dmask = annotated_mask(&chr.annotated_donors, t0, t0 + ltarget.len());
-    let dsite: Vec<[i32; 2]> = (0..=ltarget.len())
+    let dsite: Vec<[i32; CHANNELS]> = (0..=ltarget.len())
         .map(|j| donor_site(chr, t0 + j, dmask[j]))
         .collect();
     let amask = annotated_mask(&chr.annotated_acceptors, rstart, t1);
-    let asite: Vec<[i32; 2]> = (0..=rtarget.len())
+    let asite: Vec<[i32; CHANNELS]> = (0..=rtarget.len())
         .map(|j| acceptor_site(chr, t1 - j, amask[t1 - j - rstart]))
         .collect();
     let lm = row_maxima(&seq[q0..q1], ltarget, band, &dsite);
@@ -208,8 +214,7 @@ pub(crate) fn splice_split_dp(
         let q = q0 + i;
         let outside =
             i32::try_from(lo.saturating_sub(q) + q.saturating_sub(hi)).unwrap_or(i32::MAX);
-        for s in 0..2 {
-            let ((ls, lj), (rs, rj)) = (lrow[s], rm[n - i][s]);
+        for (&(ls, lj), &(rs, rj)) in lrow.iter().zip(&rm[n - i]) {
             let (d, a, sc) = (t0 + lj, t1 - rj, ls + rs - outside);
             if a >= d + MIN_INTRON_BP && best.is_none_or(|b| sc > b.0) {
                 best = Some((sc, d, a));
@@ -248,10 +253,14 @@ pub(crate) fn bridge_novel_exon(
     // A missing exon shows as read bases the single intron cannot place (an insertion), or as a
     // stretch aligned into the intron at mismatch-level identity (~4.5 points/base, far above
     // read noise at ~0.6/base).
-    let n = i32::try_from(q1 - q0).ok()?;
+    // The deficit threshold scales with the unanchored gap: the exact-anchored flanks add none.
+    let (n, gap) = (
+        i32::try_from(q1 - q0).ok()?,
+        i32::try_from(right.0 - left.0).ok()?,
+    );
     let placed = (one.0 as usize).saturating_sub(t0) + t1.saturating_sub(one.1 as usize);
     let excess = (q1 - q0).saturating_sub(placed);
-    if excess < PE_MIN_READ as usize && 2 * n - s1 < PE_TRIGGER_DEFICIT.max((3 * n) >> 1) {
+    if excess < PE_MIN_READ as usize && 2 * n - s1 < PE_TRIGGER_DEFICIT.max((3 * gap) >> 1) {
         return None;
     }
     let lo = one.0 + u32::try_from(MIN_INTRON_BP).ok()?;
@@ -336,7 +345,8 @@ mod tests {
                 let (d, a) = (t0 + dj, t1 - aj);
                 if a >= d + MIN_INTRON_BP {
                     let (ds, acc) = (donor_site(chr, d, false), acceptor_site(chr, a, false));
-                    best = best.max(fv + bv + (ds[0] + acc[0]).max(ds[1] + acc[1]));
+                    let pair = ds.iter().zip(acc).map(|(x, y)| x + y).max().unwrap_or(NEG);
+                    best = best.max(fv + bv + pair);
                 }
             }
         }
@@ -405,5 +415,55 @@ mod tests {
         // The annotated isoform itself gets no exon.
         let plain = [&g[1_000..1_200], &g[3_000..3_200]].concat();
         assert!(bridge_novel_exon(&chr, &plain, (170, 1_170), (230, 3_030), one).is_none());
+    }
+
+    /// #355: a 19-bp middle exon (below the 20-bp excess trigger) still triggers the search.
+    #[test]
+    fn short_middle_exon_triggers_bridge() {
+        let mut g = genome(5_000, 0x2545_F491_4F6C_DD1D);
+        for (p, m) in [
+            (1_200, b"GT"),
+            (1_998, b"AG"),
+            (2_019, b"GT"),
+            (2_998, b"AG"),
+        ] {
+            g[p..p + 2].copy_from_slice(m);
+        }
+        let chr = IndexedChrom {
+            ref_seq: g.clone(),
+            annotated_donors: vec![(1_200, 3_000, SpliceStrand::Forward)],
+            annotated_acceptors: vec![(3_000, 1_200, SpliceStrand::Forward)],
+            ..IndexedChrom::default()
+        };
+        let read = [&g[1_000..1_200], &g[2_000..2_019], &g[3_000..3_200]].concat();
+        let one = (1_200, 3_000, SpliceStrand::Forward);
+        let got = bridge_novel_exon(&chr, &read, (198, 1_198), (219, 3_000), one);
+        assert_eq!(
+            got.map(|(a, b)| (a.0, a.1, b.0, b.1)),
+            Some((1_200, 2_000, 2_019, 3_000))
+        );
+    }
+
+    /// #355: a U12 donor with a U2 acceptor (`AT-AG`) is not a minor pair: a read error next to a
+    /// `GT-AG` junction must not shift it onto such a chimeric pair.
+    #[test]
+    fn chimeric_u12_u2_pair_does_not_beat_canonical_gt_ag() {
+        let mut g = genome(1_200, 0x9E37_79B9_7F4A_7C15);
+        g[394..404].copy_from_slice(b"CCCCATGTAA");
+        g[794..808].copy_from_slice(b"TTAGAGTTTTAGAA");
+        let mut read = [&g[340..398], b"AG", &g[800..860]].concat();
+        read.drain(45..49);
+        let chr = IndexedChrom {
+            ref_seq: g,
+            ..IndexedChrom::default()
+        };
+        let got = pick_intron(&chr, &read, ((56, 396), (86, 830)), None, true);
+        assert_eq!((got.0, got.1), (400, 800));
+    }
+
+    /// #355: `N` in the read against `N` in the reference is no match.
+    #[test]
+    fn gotoh_rows_does_not_reward_n_vs_n() {
+        assert_eq!(global_affine_score(b"NNNNNNNNNN", b"NNNNNNNNNN"), -40);
     }
 }

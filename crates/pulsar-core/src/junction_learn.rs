@@ -74,13 +74,21 @@ pub(crate) fn learned_cost(
     if !learned {
         return Some(hit);
     }
-    let nc = hit.junc.2 == SpliceStrand::NonCanonical;
-    if nc && hit.edits > 0 {
-        return None;
-    }
     let short = hit.r_outer.abs_diff(hit.r_inner) < min_a;
-    hit.penalty = LEARNED_PENALTY[usize::from(nc)] - u8::from(short);
+    let pen = learned_penalty(true, hit.junc.2, hit.edits)? - u8::from(short);
+    hit.penalty = hit.penalty.saturating_add(pen); // keeps a chained 2nd junction's cost
     Some(hit)
+}
+
+/// Gap penalty of a junction (0 unless `learned`) with an overhang of `edits`; `None` for a learned
+/// non-canonical one whose overhang is inexact. Also charged on the 2nd junction of a chained overhang.
+pub(crate) fn learned_penalty(learned: bool, strand: SpliceStrand, edits: u8) -> Option<u8> {
+    let nc = strand == SpliceStrand::NonCanonical;
+    if learned {
+        (!nc || edits == 0).then_some(LEARNED_PENALTY[usize::from(nc)])
+    } else {
+        Some(0)
+    }
 }
 
 /// Shortest overhang a known (annotated or learned) junction accepts; below the de novo/anchor
@@ -364,6 +372,12 @@ mod tests {
             learned_cost(hit(nc, 0), true, 5).map(|h| h.penalty),
             Some(LEARNED_PENALTY[1])
         );
+        // Chained 2nd junctions share this rule: canonical learned pays 1, annotated 0.
+        assert_eq!(
+            learned_penalty(true, SpliceStrand::Forward, 1),
+            Some(LEARNED_PENALTY[0])
+        );
+        assert_eq!(learned_penalty(false, nc, 3), Some(0));
         let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true, 5);
         assert_eq!(fwd.map(|h| h.penalty), Some(LEARNED_PENALTY[0]));
         let short = OverhangHit {
