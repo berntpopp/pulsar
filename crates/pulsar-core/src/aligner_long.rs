@@ -22,7 +22,7 @@ use crate::aligner_long_junc::{drop_unsupported_internal_exons, snap_junctions_t
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord, probe_query_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
-use crate::splice_refine::refine_long_cohort_splicing;
+use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
 use crate::splicing::{
     AlignedSpan, CandidateJunction, HaplotypeTag, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
@@ -115,7 +115,8 @@ pub fn align_long_batch_with_cigar<S: AsRef<[u8]> + Sync>(
         .par_iter()
         .map(|r| align_long_read_core(index, r.as_ref(), cfg, emit_cigar))
         .collect();
-    let _ = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
+    // The fusion/circRNA report is not returned, so skip its read-only re-alignment (#360, as #338).
+    let _ = refine_long_alignments(index, reads, &mut alignments);
     let summary = summarize_long_alignments(reads.len(), &alignments, cfg);
     (summary, alignments)
 }
