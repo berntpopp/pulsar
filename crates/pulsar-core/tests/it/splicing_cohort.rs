@@ -2,7 +2,8 @@
 
 use pulsar_core::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
-    recompute_cohort_leave_one_out_beta_binomial,
+    SpliceTensorConfig, SpliceTensorShard, call_fraser2_cohort_outliers,
+    recompute_cohort_leave_one_out_beta_binomial, reduce_splice_shards,
 };
 
 fn make_row(junc_idx: u32, split: u32, denom: u32) -> Fraser2JaccardRow {
@@ -82,4 +83,42 @@ fn fraser2_svd_three_regime_benchmark_comparison() {
     }
     let svd_calls = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg));
     assert!(svd_calls.len() == 6 && tp.iter().all(|x| svd_calls.contains(x)));
+}
+
+/// `#357`: 100 % intron retention (split 0, unsplit at both sites, no other junction sharing the
+/// sites) must be tested against the cohort, not dropped for lacking a junction row.
+#[test]
+fn fraser2_complete_intron_retention_split_zero_is_tested_and_called() {
+    let mk = |split: u32, u_d: u32, u_a: u32| {
+        let mut sh = SpliceTensorShard::new(SpliceTensorConfig::default());
+        if let Some(k) = PackedJunctionKey::new(0, 1_200, 2_000, SpliceStrand::Forward) {
+            sh.add_direct_junction_count(k, split);
+        }
+        sh.add_direct_unsplit_site_count(0, 1_200, u_d);
+        sh.add_direct_unsplit_site_count(0, 2_000, u_a);
+        if let Some(k) = PackedJunctionKey::new(0, 5_200, 6_000, SpliceStrand::Forward) {
+            sh.add_direct_junction_count(k, 100);
+        }
+        reduce_splice_shards(&[sh])
+    };
+    let cfg = Fraser2OutlierConfig::default();
+    let mut cohort = vec![mk(0, 25, 25)];
+    cohort.extend((1..10).map(|_| mk(95, 3, 2)));
+    let got = call_fraser2_cohort_outliers(&cohort, &cfg);
+    let s0 = got
+        .iter()
+        .find(|c| c.sample_idx == 0 && c.row.key.donor_pos() == 1_200);
+    assert!(
+        s0.is_some_and(|c| c.delta_jaccard < -0.80 && c.padj_fdr <= cfg.max_fdr),
+        "complete intron retention must be called, got {s0:?}"
+    );
+    // No cliff: the same cells are called as at 98 % retention (split 1).
+    cohort[0] = mk(1, 25, 25);
+    let near = call_fraser2_cohort_outliers(&cohort, &cfg);
+    let called = |v: &[Fraser2CohortOutlier]| {
+        v.iter()
+            .map(|c| (c.sample_idx, c.row.key))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(called(&got), called(&near));
 }

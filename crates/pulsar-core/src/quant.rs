@@ -379,7 +379,18 @@ impl GeneQuantIndex {
                 }
             }
         }
-        best.map(|(_, idx)| idx)
+        // Both sites deep in an intron (no exon bin hit): smallest gene spanning `[d, a]`.
+        best.map(|(_, idx)| idx).or_else(|| {
+            let lo = self.genes.partition_point(|g| g.chrom_id < chrom_id);
+            (lo..self.genes.len())
+                .take_while(|&i| self.genes[i].chrom_id == chrom_id && self.genes[i].start <= d)
+                .filter(|&i| a <= self.genes[i].end)
+                .min_by_key(|&i| {
+                    let g = &self.genes[i];
+                    (has_st && g.strand != strand, g.end - g.start, i)
+                })
+                .and_then(|i| u32::try_from(i).ok())
+        })
     }
 }
 
