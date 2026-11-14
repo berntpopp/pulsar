@@ -268,3 +268,24 @@ fn far_rescue_keeps_site_pairing_off_for_repeat_capped_reads() {
         }
     }
 }
+
+/// H7c `CASE_07` A5SS (`chr20:41363861-41365030`, #361): the 4 extra exon bases end like the exon
+/// before the junction, so the "annotated junction + 4I" alignment left-shifts the insertion one
+/// base into the pre-junction span (`142M4I1M1173N3M`). It must still be priced as a site shift, so
+/// a 7-bp tail (`left = 93`) takes the sample-learned shifted junction.
+#[test]
+fn left_shifted_insertion_before_junction_is_a_site_shift() {
+    let mut s = reference();
+    let (d, a) = (EXON_A.1, EXON_B.0);
+    s[d as usize - 1] = b'G'; // exon A ends like the shifted bases `TTAG`
+    let mut idx = index(&s);
+    let junc = (d, a - 4);
+    idx.chroms[0].learned_donors = vec![(junc.0, junc.1, SpliceStrand::Forward)];
+    idx.chroms[0].learned_acceptors = vec![(junc.1, junc.0, SpliceStrand::Forward)];
+    for left in [30usize, 64, 90, 93, 96] {
+        let got = summary(&align_split(&idx, &s, junc, left).unwrap());
+        assert_eq!(got, (vec![junc], 0, (0, 100)), "left={left}");
+        let rc = summary(&align_split_rc(&idx, &s, junc, left).unwrap());
+        assert_eq!((rc.0, rc.1), (vec![junc], 0), "reverse strand left={left}");
+    }
+}
