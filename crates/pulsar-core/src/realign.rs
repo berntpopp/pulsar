@@ -353,7 +353,7 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
 }
 
 /// Merge two colinear/overlapping tile [`MateAlignment`]s on the same chromosome and strand (`#38`).
-/// Edit counts, `matched_bases`, junction anchors, and `soft_clipped` are left for
+/// Edit counts, junction anchors, and `soft_clipped` are left for
 /// [`align_tiled_short_read`] to recount on the stitched read.
 #[must_use]
 pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option<MateAlignment> {
@@ -373,8 +373,10 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
     })?;
     let (lo_inds, hi_inds) = (lo.indels_u16(), hi.indels_u16());
     // A spliced `hi` owns the donor end; `lo` may run 1-2 bp into the intron there.
-    let lo_end = if hi_n > 1 { 0 } else { lo.spans[lo_idx].end };
-    lo.spans[lo_idx].end = lo_end.max(hi_first.end);
+    // Short-read `matched_bases` is the span's base length (read cursor of `AlignedSpan::q_len`).
+    let sp = &mut lo.spans[lo_idx];
+    sp.end = if hi_n > 1 { 0 } else { sp.end }.max(hi_first.end);
+    sp.matched_bases = u16::try_from(sp.end - sp.start).unwrap_or(u16::MAX);
     #[expect(clippy::cast_possible_truncation, reason = "lo_idx < MAX_MATE_SPANS")]
     {
         (lo.span_cnt, lo.junc_cnt) = ((lo_idx + 1) as u8, lo.junc_cnt.min(lo_idx as u8));
@@ -591,8 +593,8 @@ pub fn align_tiled_short_read(
     stitched
 }
 
-/// Exact edits of a stitched alignment against the dual-allele reference: per-span
-/// `matched_bases`, `core_edits` (substitutions + indel bp), `alt_matches`, and `edit_distance`
+/// Exact edits of a stitched alignment against the dual-allele reference: junction anchors,
+/// `core_edits` (substitutions + indel bp), `alt_matches`, and `edit_distance`
 /// plus the soft-clip penalty `1 + clip_hq / 4` of single-tile scoring.
 fn recount_tiled_edits(
     index: &VariantSplicedIndex,
@@ -610,8 +612,7 @@ fn recount_tiled_edits(
         (false, b) => b,
     };
     let (mut gf, mut subs, mut alts) = (usize::from(m.r_start), 0u32, 0u32);
-    for sp in &mut m.spans[..usize::from(rd.span_cnt)] {
-        let mut miss = 0u32;
+    for sp in rd.spans_slice() {
         for g in sp.start as usize..sp.end as usize {
             let q = rd.read_offset_past_indels(gf).filter(|&q| q < len);
             gf += 1;
@@ -622,9 +623,7 @@ fn recount_tiled_edits(
             let hit = q.is_some() && is_acgt(rb) && (qb == rb || Some(&qb) == alt.get(g));
             subs += u32::from(!hit && q.is_some());
             alts += u32::from(hit && qb != rb);
-            miss += u32::from(!hit);
         }
-        sp.matched_bases = u16::try_from((sp.end - sp.start).saturating_sub(miss)).unwrap_or(0);
     }
     let (s_cnt, j_cnt) = (usize::from(m.span_cnt), usize::from(m.junc_cnt));
     crate::aligner_long_cigar::sync_junction_anchors(&m.spans[..s_cnt], &mut m.junctions[..j_cnt]);

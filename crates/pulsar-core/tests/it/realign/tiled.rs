@@ -128,6 +128,32 @@ fn tile_merge_edit_distance_matches_truth() {
     }
 }
 
+/// Variant/ASE/indel callers walk the read by `AlignedSpan::q_len` (`matched_bases`): on a
+/// stitched short read it must stay the span's base length, not "bases minus mismatches".
+#[test]
+fn stitched_spans_keep_query_length_with_mismatches() {
+    let seq = rand_seq(1_200, 0x9E37_79B9);
+    let idx = index(&seq, vec![(100, 350), (600, 950)]);
+    let mut fwd = [&seq[200..350], &seq[600..750]].concat();
+    for p in [20usize, 60, 100, 140, 170, 230] {
+        fwd[p] = if fwd[p] == b'A' { b'C' } else { b'A' };
+    }
+    for (rc, read) in [(false, fwd.clone()), (true, revcomp(&fwd))] {
+        let m = align_tiled_short_read(&idx, &read, &[b'I'; 300], &AlignConfig::default()).unwrap();
+        let q: Vec<u32> = m
+            .spans_slice()
+            .iter()
+            .map(pulsar_core::splicing::AlignedSpan::q_len)
+            .collect();
+        assert_eq!(
+            (q, m.nm()),
+            (vec![150, 150], 6),
+            "rc={rc} {:?}",
+            m.spans_slice()
+        );
+    }
+}
+
 #[test]
 fn tiles_past_read_offset_255_are_kept() {
     let seq = rand_seq(3_000, 0x5151);
