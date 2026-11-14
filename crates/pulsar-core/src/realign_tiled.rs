@@ -193,7 +193,7 @@ fn recount_tiled_edits(
         (true, b) => b"TGCAN"[b"ACGT".iter().position(|&c| c == b).unwrap_or(4)],
         (false, b) => b,
     };
-    let (mut gf, mut subs, mut alts) = (usize::from(m.r_start), 0u32, 0u32);
+    let (mut gf, mut subs, mut alts, mut homs) = (usize::from(m.r_start), 0u32, 0u32, 0u32);
     for (sp, out) in rd.spans_slice().iter().zip(&mut m.spans) {
         let mut q_first = None;
         for g in sp.start as usize..sp.end as usize {
@@ -208,7 +208,12 @@ fn recount_tiled_edits(
             let (rb, ab, qb) = (up(chr.ref_seq.get(g)), up(alt.get(g)), q.map_or(0, base));
             let hit = q.is_some() && is_acgt(rb) && (qb == rb || qb == ab);
             subs += u32::from(!hit && q.is_some());
-            alts += u32::from(hit && qb != rb);
+            // As in `tag_mate_haplotype`: a `1/1` ALT match is a core edit, not an ASE ALT hit.
+            let hom = hit
+                && qb != rb
+                && u32::try_from(g).is_ok_and(|p| chr.hom_alt_snps.binary_search(&p).is_ok());
+            alts += u32::from(hit && qb != rb && !hom);
+            homs += u32::from(hom);
         }
     }
     let (s_cnt, j_cnt) = (usize::from(m.span_cnt), usize::from(m.junc_cnt));
@@ -218,7 +223,7 @@ fn recount_tiled_edits(
         .iter()
         .map(|&(_, d)| u32::from(d.unsigned_abs()))
         .sum();
-    m.core_edits = u8::try_from(subs + indel_bp).unwrap_or(u8::MAX);
+    m.core_edits = u8::try_from(subs + indel_bp + homs).unwrap_or(u8::MAX);
     m.alt_matches = u8::try_from(alts).unwrap_or(u8::MAX);
     // Clipped bases set in `PackedRead2Bit::hq_mask`: ACGT with Phred >= 3 (`'$'`).
     let hq = (0..usize::from(m.r_start)).chain(usize::from(m.r_end_u16()).min(len)..len);
@@ -228,7 +233,6 @@ fn recount_tiled_edits(
     } else {
         1 + (hq.count() >> 2)
     };
-    m.edit_distance = m
-        .core_edits
-        .saturating_add(u8::try_from(pen).unwrap_or(u8::MAX));
+    m.edit_distance =
+        u8::try_from(subs + indel_bp + u32::try_from(pen).unwrap_or(u32::MAX)).unwrap_or(u8::MAX);
 }
