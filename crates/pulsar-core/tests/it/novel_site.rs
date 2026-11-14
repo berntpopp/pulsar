@@ -241,7 +241,7 @@ fn far_site_pairing_is_off_when_seeds_hit_a_high_copy_repeat() {
 #[test]
 fn far_rescue_keeps_site_pairing_off_for_repeat_capped_reads() {
     let skip = (EXON_A.1, EXON_C.0);
-    let (d, a) = (skip.0 as usize, skip.1 as usize);
+    let a = skip.1 as usize;
     for repeat in [false, true] {
         let mut s = reference();
         let eb = EXON_B.1 as usize; // exon B must not end like exon A, or the read takes B-C
