@@ -122,3 +122,55 @@ fn two_pass_with_bam_buffer_keeps_sam_identical() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #349: pass 1 drains a pipe (`<(zcat ..)` = `/dev/fd/N`), so pass 2 would see 0 reads and
+/// still exit Ok; two-pass must reject non-regular inputs up front instead.
+#[test]
+fn two_pass_rejects_a_pipe_input_instead_of_writing_zero_records() {
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+    let dir = fixture_dir("pipe");
+    let Ok(mut cat) = Command::new("cat")
+        .arg(dir.join("r.fq"))
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    let fd = cat.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let out_sam = dir.join("pipe.sam");
+    let spec = CustomGenomeBenchSpec {
+        fasta: dir.join("ref.fa"),
+        fastq_singles: vec![PathBuf::from(format!("/dev/fd/{fd}"))],
+        out_sam: Some(out_sam.clone()),
+        two_pass: true,
+        ..CustomGenomeBenchSpec::default()
+    };
+    let res = run_custom_genome_benchmark(&spec);
+    // A named FIFO is rejected up front too (pass 2 would otherwise block forever on it).
+    let fifo = dir.join("r.fifo");
+    if Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let fifo_spec = CustomGenomeBenchSpec {
+            fastq_singles: vec![fifo],
+            ..spec.clone()
+        };
+        assert!(run_custom_genome_benchmark(&fifo_spec).is_err());
+    }
+    let _ = cat.kill();
+    let _ = cat.wait();
+    let n = std::fs::read_to_string(&out_sam)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with('@'))
+        .count();
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        err.contains("--two-pass"),
+        "two-pass on a pipe returned {n} SAM records, error: {err:?}"
+    );
+}
