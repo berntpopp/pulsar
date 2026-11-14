@@ -1,3 +1,5 @@
+mod tiled;
+
 use pulsar_core::index::RefAltCacheBlock;
 use pulsar_core::realign::{
     BucketReadQuery, RealignTier, SplicedLocusTemplate, discover_vcf_cryptic_splice_masks,
