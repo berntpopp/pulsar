@@ -231,7 +231,9 @@ fn decode_primary_bam_record(
     let q_raw = &rec[32..c_off];
     let qname = String::from_utf8_lossy(q_raw.strip_suffix(&[0]).unwrap_or(q_raw)).into_owned();
     let (strand, haplotype) = parse_bam_aux_tags(&rec[aux_off..]);
-    let cigar = cg_tag_cigar(&rec[aux_off..]).unwrap_or(&rec[c_off..c_end]);
+    let core = &rec[c_off..c_end];
+    let cg = is_cg_placeholder(core, l_seq).then(|| cg_tag_cigar(&rec[aux_off..]));
+    let cigar = cg.flatten().unwrap_or(core);
     let (spans, junctions) = decode_cigar_blocks(cigar, pos_u32, max_bridge, strand);
     Some((
         ref_idx,
@@ -274,13 +276,25 @@ fn parse_bam_aux_tags(mut aux: &[u8]) -> (SpliceStrand, HaplotypeTag) {
     (strand, hap)
 }
 
-/// Raw CIGAR ops from a `CG:B,I` tag (`SAMv1` 4.2.2: CIGARs with more than 65535 ops live there,
-/// behind a `<qlen>S<rlen>N` placeholder in the record's CIGAR field).
+/// `SAMv1` 4.2.2: the core CIGAR is the 2-op `<l_seq>S<rlen>N` placeholder that defers to `CG`.
+fn is_cg_placeholder(core: &[u8], l_seq: usize) -> bool {
+    let &[a0, a1, a2, a3, b0, _, _, _] = core else {
+        return false;
+    };
+    let op0 = u32::from_le_bytes([a0, a1, a2, a3]);
+    op0 & 0xF == 4 && (op0 >> 4) as usize == l_seq && b0 & 0xF == 3
+}
+
+/// Raw CIGAR ops from a `CG:B,I` (or signed `CG:B,i`, negatives rejected) tag (`SAMv1` 4.2.2:
+/// CIGARs with more than 65535 ops live there, behind a `<qlen>S<rlen>N` placeholder).
 fn cg_tag_cigar(mut aux: &[u8]) -> Option<&[u8]> {
     while let Some((&[t0, t1, ty], rest)) = aux.split_first_chunk::<3>() {
         let n = aux_val_len(ty, rest)?;
-        if [t0, t1] == *b"CG" && ty == b'B' && rest.first() == Some(&b'I') {
-            return Some(&rest[5..n]);
+        if [t0, t1] == *b"CG" && ty == b'B' && matches!(rest.first(), Some(b'I' | b'i')) {
+            let ops = &rest[5..n];
+            let negative =
+                rest[0] == b'i' && ops.as_chunks::<4>().0.iter().any(|w| w[3] & 0x80 != 0);
+            return (!negative).then_some(ops);
         }
         aux = &rest[n..];
     }
@@ -873,31 +887,70 @@ mod tests {
         Ok(())
     }
 
-    /// `SAMv1` 4.2.2: a CIGAR with more than 65535 ops is stored in `CG:B,I` behind a
-    /// `<qlen>S<rlen>N` placeholder (minimap2 / samtools on long reads).
-    #[test]
-    fn decode_uses_cg_tag_instead_of_placeholder_cigar() {
+    /// Record whose core CIGAR is the `4S34N` placeholder (or a real `2M2M`) and whose
+    /// `CG:B,<sub>` tag holds `2M30N2M` encoded as `cg` raw words.
+    fn cg_rec(sub: u8, placeholder: bool, cg: &[u32]) -> Vec<u8> {
         let op = |len: u32, code: u32| ((len << 4) | code).to_le_bytes();
         let mut rec = Vec::new();
         for v in [0i32, 100] {
             rec.extend(v.to_le_bytes());
         }
         rec.extend([2u8, 60, 0, 0]); // l_read_name, mapq, bin
-        rec.extend(2u16.to_le_bytes()); // n_cigar_op (placeholder)
+        rec.extend(2u16.to_le_bytes()); // n_cigar_op
         rec.extend(0u16.to_le_bytes()); // flag
         rec.extend(4u32.to_le_bytes()); // l_seq
         for v in [-1i32, -1, 0] {
             rec.extend(v.to_le_bytes());
         }
         rec.extend(b"r\0");
-        rec.extend(op(4, 4)); // 4S
-        rec.extend(op(34, 3)); // 34N (reference span of the real CIGAR)
-        rec.extend([0x12, 0x48, 30, 30, 30, 30]); // SEQ + QUAL
-        rec.extend(b"CGBI");
-        rec.extend(3u32.to_le_bytes());
-        for (len, code) in [(2, 0), (30, 3), (2, 0)] {
+        let core = if placeholder {
+            [(4, 4), (34, 3)]
+        } else {
+            [(2, 0), (2, 0)]
+        };
+        for (len, code) in core {
             rec.extend(op(len, code));
         }
+        rec.extend([0x12, 0x48, 30, 30, 30, 30]); // SEQ + QUAL
+        rec.extend(b"CGB");
+        rec.push(sub);
+        rec.extend(u32::try_from(cg.len()).unwrap_or(0).to_le_bytes());
+        for w in cg {
+            rec.extend(w.to_le_bytes());
+        }
+        rec
+    }
+
+    const CG_2M30N2M: [u32; 3] = [(2 << 4), (30 << 4) | 3, (2 << 4)];
+
+    /// #351: `CG:B,i` (signed, as htslib also accepts) is read; a negative element is rejected.
+    #[test]
+    fn decode_reads_signed_cg_subtype_and_rejects_negative_ops() {
+        let (_, _, obs) =
+            decode_primary_bam_record(&cg_rec(b'i', true, &CG_2M30N2M), 0).expect("record");
+        assert_eq!(obs.junctions.len(), 1);
+        let neg = [CG_2M30N2M[0], u32::MAX, CG_2M30N2M[2]];
+        let (_, _, obs) = decode_primary_bam_record(&cg_rec(b'i', true, &neg), 0).expect("record");
+        assert!(
+            obs.junctions.is_empty(),
+            "negative CG:B,i op must not be decoded"
+        );
+    }
+
+    /// #351: a stale `CG` tag on a record with a real (non-placeholder) CIGAR is ignored.
+    #[test]
+    fn decode_ignores_cg_without_placeholder_cigar() {
+        let (_, _, obs) =
+            decode_primary_bam_record(&cg_rec(b'I', false, &CG_2M30N2M), 0).expect("record");
+        assert_eq!(obs.junctions.len(), 0);
+        assert_eq!(obs.spans.len(), 1);
+    }
+
+    /// `SAMv1` 4.2.2: a CIGAR with more than 65535 ops is stored in `CG:B,I` behind a
+    /// `<qlen>S<rlen>N` placeholder (minimap2 / samtools on long reads).
+    #[test]
+    fn decode_uses_cg_tag_instead_of_placeholder_cigar() {
+        let rec = cg_rec(b'I', true, &CG_2M30N2M);
         let (_, _, obs) = decode_primary_bam_record(&rec, 0).expect("record");
         let j: Vec<(u32, u32)> = obs
             .junctions
