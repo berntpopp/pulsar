@@ -182,3 +182,36 @@ fn low_quality_overhang_start_still_splits() {
         assert_eq!(junctions(m.as_ref()), want, "strand={strand}");
     }
 }
+
+/// #354: the near (`<= 16_384` bp) and far (`> 16_384` bp) overhang scans meet without a gap, and
+/// the far scan reaches `max_intron_len` from either side.
+#[test]
+fn near_and_far_overhang_scans_leave_no_intron_length_gap() {
+    let d = 20_000usize;
+    let cfg = AlignConfig {
+        max_intron_len: 30_000,
+        ..AlignConfig::default()
+    };
+    for intron in [
+        16_374usize,
+        16_375,
+        16_380,
+        16_384,
+        16_385,
+        16_392,
+        16_393,
+        29_990,
+        30_000,
+    ] {
+        let (a, s) = (d + intron, reference(d, d + intron));
+        let idx = unannotated_index(&s);
+        for left in [16usize, 60] {
+            let seq = [&s[d - left..d], &s[a..a + 76 - left]].concat();
+            let r1 = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+            let none = PackedRead2Bit::from_ascii(&[], &[]);
+            let m = align_pair_mates(&idx, &r1, &none, &cfg).0;
+            let want = vec![(d as u32, a as u32)];
+            assert_eq!(junctions(m.as_ref()), want, "intron={intron} left={left}");
+        }
+    }
+}
