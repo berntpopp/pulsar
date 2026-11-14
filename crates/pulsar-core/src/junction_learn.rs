@@ -372,6 +372,12 @@ mod tests {
             learned_cost(hit(nc, 0), true, 5).map(|h| h.penalty),
             Some(LEARNED_PENALTY[1])
         );
+        // Chained 2nd junctions share this rule: canonical learned pays 1, annotated 0.
+        assert_eq!(
+            learned_penalty(true, SpliceStrand::Forward, 1),
+            Some(LEARNED_PENALTY[0])
+        );
+        assert_eq!(learned_penalty(false, nc, 3), Some(0));
         let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true, 5);
         assert_eq!(fwd.map(|h| h.penalty), Some(LEARNED_PENALTY[0]));
         let short = OverhangHit {
