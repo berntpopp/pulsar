@@ -525,7 +525,8 @@ mod tests {
             "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "idx" }]
         });
         fs::write(a.join("x.pidx.prov.json"), side.to_string())?;
-        std::env::set_current_dir(&b)?; // nextest: one process per test
+        // Process-wide cwd change: safe only under nextest (one process per test), not `cargo test` threads.
+        std::env::set_current_dir(&b)?;
         let (idx, rel) = (a.join("x.pidx"), Path::new("ref.fa"));
         let got = digest_file(rel, &load_prov_digest_cache(&[rel, idx.as_path()]));
         let mut side = side;

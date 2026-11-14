@@ -194,7 +194,7 @@ fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment)
 }
 
 /// Read offset where a span of `g` reference bases starting at read `cur` ends, walking the inline
-/// indels `inds[*next..]` inside it (`matched_bases` is the reference length, not the read length),
+/// indels `inds[*next..]` inside it (the span covers `end - start` reference bases; `matched_bases` is not used),
 /// and the read offset of a deletion inside the span. An insertion at the span end belongs to the
 /// next span (`insertion_shift` expects the junction read offset before the inserted bases).
 fn span_read_end(

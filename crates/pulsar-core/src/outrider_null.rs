@@ -112,7 +112,7 @@ pub fn moderate_variances(s2: &[f64], df: f64, level: &[f64]) -> (Vec<f64>, f64,
         return (post, f64::INFINITY, flag);
     }
     let d0 = 2.0 * trigamma_inverse(v);
-    // E[log s^2] = log s0^2 + digamma(d0/2) - log(d0/2) under the scaled inverse-chi2 prior (Smyth eq. 14).
+    // limma fitFDist: s0^2 = exp(mean e + digamma(d0/2) - ln(d0/2)), e = df-corrected log s^2 (Smyth 2004).
     let bias = digamma(d0 / 2.0) - (d0 / 2.0).ln();
     let post = (0..g)
         .map(|i| keep_own(i, (d0 * (prior[i] + bias).exp() + df * s2[i]) / (d0 + df)))
