@@ -404,14 +404,14 @@ fn cli_align_tiles_2x250_pairs_and_300bp_single_end_reads() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// `n` synthetic `--out-fraser` tables: 6 junctions, sample 0 skips junction 0 (split 15 vs ~90).
+/// `n` synthetic `--out-fraser` tables: 6 junctions, sample 0 skips junctions 0-2 (split 15 vs ~90).
 fn write_fraser_cohort(dir: &Path, n: u32) -> Vec<String> {
     let head = "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\n";
     (0..n)
         .map(|s| {
             let mut tsv = String::from(head);
             for j in 0..6u32 {
-                let split = if (s, j) == (0, 0) {
+                let split = if s == 0 && j < 3 {
                     15
                 } else {
                     88 + (s * 7 + j) % 5
@@ -450,8 +450,10 @@ fn cli_splice_screen_gates_by_cohort_size() {
     assert!(small.is_ok_and(
         |o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--panel")
     ));
-    // N = 40: ranks, not calls.
-    assert!(run(specs[..40].to_vec()).is_ok_and(|o| o.status.success()));
+    // N = 40: ranks, not calls; --top-k 2 keeps 2 of sample 0's 3 outliers.
+    let mut args = specs[..40].to_vec();
+    args.extend([String::from("--top-k"), String::from("2")]);
+    assert!(run(args).is_ok_and(|o| o.status.success()));
     let ranks = fs::read_to_string(&out).unwrap_or_default();
     assert!(
         ranks.starts_with("sample\t")
@@ -463,6 +465,9 @@ fn cli_splice_screen_gates_by_cohort_size() {
             .nth(1)
             .is_some_and(|l| l.starts_with("S000\tchr1\t10000\t10500\t"))
     );
+    let s0: Vec<&str> = ranks.lines().filter(|l| l.starts_with("S000\t")).collect();
+    assert_eq!(s0.len(), 2);
+    assert!(s0[0].ends_with("\t1") && s0[1].ends_with("\t2"));
     // 20 reported + 80 panel = 100: BH-FDR calls on the reported samples only.
     let mut args = specs[..20].to_vec();
     for p in &specs[20..] {
@@ -485,6 +490,6 @@ fn cli_splice_screen_gates_by_cohort_size() {
     assert!(!calls.contains("S020"));
     let summary = fs::read_to_string(tmp.join("screen.tsv.samples.tsv")).unwrap_or_default();
     assert_eq!(summary.lines().count(), 21);
-    assert!(summary.contains("S000\t1\tPASS"));
+    assert!(summary.contains("S000\t3\tPASS"));
     let _ = fs::remove_dir_all(&tmp);
 }

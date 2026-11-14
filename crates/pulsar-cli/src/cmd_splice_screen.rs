@@ -145,8 +145,10 @@ fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
     let (mut donors, mut acceptors) = (BTreeMap::<Site, u32>::new(), BTreeMap::<Site, u32>::new());
     for r in rows.iter() {
         let (c, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
-        *donors.entry((c, d)).or_default() += r.split_count;
-        *acceptors.entry((c, a)).or_default() += r.split_count;
+        let d_sum = donors.entry((c, d)).or_default();
+        *d_sum = d_sum.saturating_add(r.split_count);
+        let a_sum = acceptors.entry((c, a)).or_default();
+        *a_sum = a_sum.saturating_add(r.split_count);
     }
     for r in rows.iter_mut() {
         let c = r.key.chrom_id();
