@@ -12,13 +12,34 @@ use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::aligner_rescue::OverhangHit;
-use crate::splicing::SpliceStrand;
+use crate::splicing::{CandidateJunction, SpliceStrand};
 
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
 pub(crate) type Site = (u32, u32, SpliceStrand);
 
-/// Distinct uniquely mapped fragments a novel junction needs before it is learned.
+/// Distinct uniquely mapped fragments a novel junction needs before it is learned (default).
 pub const MIN_LEARN_FRAGMENTS: u16 = 3;
+/// Opt-in single-fragment learning (`--learn-single-fragment`): one long-anchored read suffices for
+/// a canonical motif, as STAR's two-pass inserts every canonical junction seen in one unique read
+/// (H13b hidden junctions are mostly covered by 1-2 fragments). Off by default: it also learns
+/// paralog reads (H7b HLA/CFH), see `results/H13b_denovo.md`.
+const SINGLE_FRAGMENT: [u16; 2] = [1, MIN_LEARN_FRAGMENTS];
+/// With single-fragment learning a longer intron needs more fragments: one more beyond each of
+/// these lengths (STAR's 1/2/3-read gap limits), so a paralog read split across a long false intron
+/// is not learned alone.
+const LEARN_INTRON_TIERS: [u32; 3] = [50_000, 100_000, 200_000];
+
+/// Fragments a novel junction needs before it is learned.
+fn learn_need(j: &CandidateJunction, single_fragment: bool) -> u16 {
+    if !single_fragment {
+        return MIN_LEARN_FRAGMENTS;
+    }
+    let intron = j.acceptor_pos.saturating_sub(j.donor_pos);
+    let tier = 1 + LEARN_INTRON_TIERS.iter().filter(|&&t| intron > t).count();
+    let base = SINGLE_FRAGMENT[usize::from(j.strand == SpliceStrand::NonCanonical)];
+    base.max(u16::try_from(tier).unwrap_or(u16::MAX))
+}
+
 /// At least one supporting fragment must anchor this many bases on both sides.
 pub const MIN_LEARN_ANCHOR: u16 = 12;
 
@@ -43,7 +64,13 @@ pub(crate) fn sites_in<'a>(
 }
 
 /// Charge a rescue hit on a learned junction its gap penalty; non-canonical ones need an exact overhang.
-pub(crate) fn learned_cost(mut hit: OverhangHit, learned: bool) -> Option<OverhangHit> {
+/// An exact overhang shorter than `min_a` (already vetted by [`short_overhang_ok`]) pays one less, so
+/// it beats the 1-point soft clip it replaces (STAR instead adds a bonus for inserted junctions).
+pub(crate) fn learned_cost(
+    mut hit: OverhangHit,
+    learned: bool,
+    min_a: usize,
+) -> Option<OverhangHit> {
     if !learned {
         return Some(hit);
     }
@@ -51,8 +78,30 @@ pub(crate) fn learned_cost(mut hit: OverhangHit, learned: bool) -> Option<Overha
     if nc && hit.edits > 0 {
         return None;
     }
-    hit.penalty = LEARNED_PENALTY[usize::from(nc)];
+    let short = hit.r_outer.abs_diff(hit.r_inner) < min_a;
+    hit.penalty = LEARNED_PENALTY[usize::from(nc)] - u8::from(short);
     Some(hit)
+}
+
+/// Shortest overhang a known (annotated or learned) junction accepts; below the de novo/anchor
+/// floor (`min_splice_anchor`, 5) only under `short_overhang_ok` (STAR's `alignSJDBoverhangMin` idea).
+pub const MIN_KNOWN_OVERHANG: usize = 3;
+
+/// A known-site overhang shorter than `min_a` must reach the read end exactly, and the unspliced
+/// continuation must mismatch it, so a read ending in the intron with a chance 3-4 bp exon match
+/// (1 in 64-256) is not split. One mismatch suffices: an exon ending `AG` before an intron ending
+/// `AG` (the splice consensus) already matches 2 of 4 bases (H7b `CASE_03:R8003915`).
+pub(crate) fn short_overhang_ok(
+    hit: &OverhangHit,
+    read_end: usize,
+    unspliced_mismatches: usize,
+    min_a: usize,
+) -> bool {
+    hit.r_outer.abs_diff(hit.r_inner) >= min_a
+        || (hit.edits == 0
+            && hit.chain.is_none()
+            && hit.r_outer == read_end
+            && unspliced_mismatches >= 1)
 }
 
 type JuncKey = (u8, u32, u32, SpliceStrand);
@@ -61,9 +110,19 @@ type JuncKey = (u8, u32, u32, SpliceStrand);
 #[derive(Debug, Default)]
 pub struct JunctionLearner {
     support: FxHashMap<JuncKey, (u16, u16)>,
+    single_fragment: bool,
 }
 
 impl JunctionLearner {
+    /// A learner; `single_fragment` learns canonical junctions from one fragment (opt-in).
+    #[must_use]
+    pub fn new(single_fragment: bool) -> Self {
+        Self {
+            single_fragment,
+            ..Self::default()
+        }
+    }
+
     /// Count the novel junctions of one aligned chunk and add newly qualifying ones to `chroms`.
     /// Returns how many junctions were learned from this chunk.
     pub fn learn_chunk(
@@ -91,7 +150,7 @@ impl JunctionLearner {
                     }
                     e.0 += 1;
                     e.1 = e.1.max(j.left_anchor.min(j.right_anchor));
-                    if e.0 >= MIN_LEARN_FRAGMENTS && e.1 >= MIN_LEARN_ANCHOR {
+                    if e.0 >= learn_need(j, self.single_fragment) && e.1 >= MIN_LEARN_ANCHOR {
                         e.0 = u16::MAX;
                         fresh.push(key);
                     }
@@ -109,6 +168,33 @@ fn is_annotated(chr: &IndexedChrom, (_, d, a, _): JuncKey) -> bool {
         .iter()
         .take_while(|s| s.0 == d)
         .any(|s| s.1 == a)
+}
+
+/// Every junction of `m` is annotated or learned (no de novo junction).
+pub(crate) fn all_junctions_known(chr: &IndexedChrom, m: &MateAlignment) -> bool {
+    m.junctions_slice().iter().all(|j| {
+        let key = (m.chrom_id, j.donor_pos, j.acceptor_pos, j.strand);
+        is_annotated(chr, key)
+            || chr
+                .learned_donors
+                .binary_search(&(key.1, key.2, key.3))
+                .is_ok()
+    })
+}
+
+/// Whether a mate's junction enters the splice tables: a multi-mapped read never supports a novel
+/// junction (STAR/FRASER count unique reads), else paralog copies become recurrent novel junctions
+/// (H7b NBPF, HLA, 10q11 once annotated sites can pair).
+pub(crate) fn supports_junction(
+    chroms: &[IndexedChrom],
+    m: &MateAlignment,
+    jn: &CandidateJunction,
+) -> bool {
+    let key = (m.chrom_id, jn.donor_pos, jn.acceptor_pos, jn.strand);
+    m.nh <= 1
+        || chroms
+            .get(usize::from(m.chrom_id))
+            .is_some_and(|c| is_annotated(c, key))
 }
 
 fn insert_learned(chroms: &mut [IndexedChrom], fresh: &mut [JuncKey]) {
@@ -136,9 +222,12 @@ mod tests {
     use crate::splicing::CandidateJunction;
 
     fn mate(d: u32, a: u32, anchors: (u16, u16)) -> MateAlignment {
+        mate_st(d, a, anchors, SpliceStrand::NonCanonical)
+    }
+
+    fn mate_st(d: u32, a: u32, anchors: (u16, u16), st: SpliceStrand) -> MateAlignment {
         let mut junctions = MateAlignment::empty_juncs();
-        junctions[0] =
-            CandidateJunction::new(d, a, anchors.0, anchors.1, SpliceStrand::NonCanonical);
+        junctions[0] = CandidateJunction::new(d, a, anchors.0, anchors.1, st);
         MateAlignment {
             chrom_id: 0,
             is_rc: false,
@@ -146,6 +235,8 @@ mod tests {
             edit_distance: 0,
             core_edits: 0,
             alt_matches: 0,
+            hp: 0,
+            ps: 0,
             soft_clipped: 0,
             r_start: 0,
             r_end: 0,
@@ -165,6 +256,33 @@ mod tests {
             annotated_acceptors: vec![(900, 100, SpliceStrand::Forward)],
             ..IndexedChrom::default()
         }]
+    }
+
+    #[test]
+    fn multi_mapped_reads_support_only_annotated_junctions() {
+        let idx = chroms();
+        let (novel, ann) = (mate(300, 700, (60, 40)), mate(100, 900, (60, 40)));
+        let multi = |mut m: MateAlignment| {
+            m.nh = 6;
+            m
+        };
+        assert!(supports_junction(&idx, &novel, &novel.junctions[0]));
+        assert!(!supports_junction(&idx, &multi(novel), &novel.junctions[0]));
+        assert!(supports_junction(&idx, &multi(ann), &ann.junctions[0]));
+    }
+
+    #[test]
+    fn rescue_rule_accepts_only_annotated_or_learned_junctions() {
+        let mut idx = chroms();
+        let novel = mate(300, 700, (60, 40));
+        assert!(all_junctions_known(&idx[0], &mate(100, 900, (60, 40))));
+        assert!(!all_junctions_known(&idx[0], &novel), "de novo junction");
+        let mut unspliced = novel;
+        unspliced.junc_cnt = 0;
+        assert!(all_junctions_known(&idx[0], &unspliced));
+        let mut l = JunctionLearner::default();
+        assert_eq!(l.learn_chunk(&mut idx, &[(Some(novel), None); 3]), 1);
+        assert!(all_junctions_known(&idx[0], &novel), "learned");
     }
 
     #[test]
@@ -202,6 +320,29 @@ mod tests {
     }
 
     #[test]
+    fn one_long_anchored_read_learns_a_canonical_junction() {
+        let mut idx = chroms();
+        let fwd = SpliceStrand::Forward;
+        let mut off = JunctionLearner::default();
+        let one = (Some(mate_st(300, 700, (40, 36), fwd)), None);
+        assert_eq!(off.learn_chunk(&mut idx, &[one]), 0, "default: 3 fragments");
+        let mut l = JunctionLearner::new(true);
+        let short = (Some(mate_st(300, 700, (60, 8), fwd)), None);
+        assert_eq!(l.learn_chunk(&mut idx, &[short]), 0, "anchor < 12");
+        let long = (Some(mate_st(300, 700, (40, 36), fwd)), None);
+        assert_eq!(l.learn_chunk(&mut idx, &[long]), 1);
+        assert_eq!(idx[0].learned_donors, vec![(300, 700, fwd)]);
+        let far = |anchors| (Some(mate_st(1_000, 120_000, anchors, fwd)), None);
+        let both = [far((60, 40)), far((50, 50))];
+        assert_eq!(
+            l.learn_chunk(&mut idx, &both),
+            0,
+            "119 kb intron: 3 fragments"
+        );
+        assert_eq!(l.learn_chunk(&mut idx, &[far((40, 60))]), 1);
+    }
+
+    #[test]
     fn learned_hits_pay_a_gap_penalty_and_noncanonical_ones_need_an_exact_overhang() {
         let hit = |strand, edits| OverhangHit {
             r_inner: 0,
@@ -214,13 +355,26 @@ mod tests {
             penalty: 0,
         };
         let nc = SpliceStrand::NonCanonical;
-        assert_eq!(learned_cost(hit(nc, 1), false).map(|h| h.penalty), Some(0));
-        assert!(learned_cost(hit(nc, 1), true).is_none());
         assert_eq!(
-            learned_cost(hit(nc, 0), true).map(|h| h.penalty),
+            learned_cost(hit(nc, 1), false, 5).map(|h| h.penalty),
+            Some(0)
+        );
+        assert!(learned_cost(hit(nc, 1), true, 5).is_none());
+        assert_eq!(
+            learned_cost(hit(nc, 0), true, 5).map(|h| h.penalty),
             Some(LEARNED_PENALTY[1])
         );
-        let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true);
+        let fwd = learned_cost(hit(SpliceStrand::Forward, 1), true, 5);
         assert_eq!(fwd.map(|h| h.penalty), Some(LEARNED_PENALTY[0]));
+        let short = OverhangHit {
+            r_outer: 4,
+            ..hit(SpliceStrand::Forward, 0)
+        };
+        let short = learned_cost(short, true, 5).map(|h| h.penalty);
+        assert_eq!(
+            short,
+            Some(LEARNED_PENALTY[0] - 1),
+            "a short exact overhang beats a clip"
+        );
     }
 }

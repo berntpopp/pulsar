@@ -645,8 +645,7 @@ fn internal_exon_fallback_covered_ase_bonferroni_and_cumulative_indel_drift_work
     use crate::aligner_long::{idx as s4_idx, make_aln as s4_aln, sp as s4_sp};
     use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
     use pulsar_core::splicing::{
-        Fraser2OutlierConfig, evaluate_cohort_junction_loo,
-        recompute_cohort_leave_one_out_beta_binomial,
+        Fraser2OutlierConfig, recompute_cohort_leave_one_out_beta_binomial,
     };
 
     let cfg = Fraser2OutlierConfig::default();
@@ -660,11 +659,6 @@ fn internal_exon_fallback_covered_ase_bonferroni_and_cumulative_indel_drift_work
         recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg).len(),
         1
     );
-    let obs: Vec<_> = cohort.iter().map(|v| (v[0], 40u32)).collect();
-    let mut direct = Vec::new();
-    let basis = [vec![0.1; 12]];
-    evaluate_cohort_junction_loo(&obs, &basis, &cfg, &mut direct);
-    assert_eq!(direct.len(), 12);
 
     let (mut st, mut prev) = (1u64, 0usize);
     let r: Vec<u8> = (0..4_000)

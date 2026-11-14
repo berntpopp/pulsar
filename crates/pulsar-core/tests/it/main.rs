@@ -1,11 +1,18 @@
 mod aligner;
 mod aligner_long;
+mod ase_phase;
+mod denovo_junction;
 mod long_seed;
 mod noncanonical;
+mod novel_site;
+mod phasing_indel;
 mod pseudoexon;
 mod quant_diff;
 mod realign;
+mod short_overhang;
+mod short_vcf;
 mod splicing;
+mod splicing_cohort;
 
 use pulsar_core::binning::{BinningConfig, atomic_cursor_bin_baseline, two_stage_radix_bin};
 use pulsar_core::index::{
@@ -102,7 +109,6 @@ fn two_stage_radix_bin_handles_zipfian_heavy_hitters_deterministically() {
     let cfg = BinningConfig {
         num_buckets_log2: 12,
         heavy_hitter_threshold: 4_096,
-        num_threads: 4,
     };
 
     let ws = two_stage_radix_bin(&keys, cfg);
@@ -419,7 +425,9 @@ fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
     let r1_ref = PackedRead2Bit::from_ascii(&seq[1_580..1_680], &[b'I'; 100]);
     let r2_ref = PackedRead2Bit::from_ascii(&seq[1_700..1_800], &[b'I'; 100]).revcomp();
     let m1_ref = align_pair_mates(&idx, &r1_ref, &r2_ref, &cfg).0.unwrap();
-    assert_eq!((m1_ref.alt_matches, m1_ref.nm()), (0x80, 0));
+    // REF at the `1|0` site 1630: the H2 allele, so SAM `HP:i:2` in phase set 1.
+    let tag = (m1_ref.alt_matches, m1_ref.hp, m1_ref.ps, m1_ref.nm());
+    assert_eq!(tag, (0, 2, 1, 0));
 }
 
 #[test]

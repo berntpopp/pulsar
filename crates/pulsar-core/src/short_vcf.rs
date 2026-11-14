@@ -220,24 +220,24 @@ impl ShortReadVcfAccumulator {
         (r1, r2): (&PackedRead2Bit, &PackedRead2Bit),
         (q1, q2): (&[u8], &[u8]),
     ) {
-        let (mut buf1, mut n1, mut cid1) = ([(0u32, 0u8); MAX_PACKED_READ_LEN], 0usize, u8::MAX);
-        if let Some(m) = m1 {
-            cid1 = m.chrom_id;
-            n1 = self.collect_mate_bases(chroms, m, (r1, q1), &mut buf1);
-            for &(pos, b) in &buf1[..n1] {
-                self.site_counts.entry((cid1, pos)).or_insert([0; 4])[usize::from(b)] += 1;
+        let mut b1 = [(0u32, 0u8, 0u8); MAX_PACKED_READ_LEN];
+        let mut b2 = b1;
+        let m2 = m2.filter(|_| !r2.is_unpaired());
+        let (cid1, cid2) = (m1.map_or(0, |m| m.chrom_id), m2.map_or(0, |m| m.chrom_id));
+        let n1 = m1.map_or(0, |m| self.collect_mate_bases(chroms, m, (r1, q1), &mut b1));
+        let n2 = m2.map_or(0, |m| self.collect_mate_bases(chroms, m, (r2, q2), &mut b2));
+        let (s1, s2) = (&b1[..n1], &b2[..n2]);
+        let find = |s: &[(u32, u8, u8)], pos: u32| {
+            let i = s.binary_search_by_key(&pos, |e| e.0).ok()?;
+            (cid1 == cid2).then_some((s[i].1, s[i].2))
+        };
+        for &(pos, b, q) in s1 {
+            if let Some(base) = find(s2, pos).map_or(Some(b), |o| mate_consensus((b, q), o)) {
+                self.site_counts.entry((cid1, pos)).or_insert([0; 4])[usize::from(base)] += 1;
             }
         }
-        if let Some(m) = m2.filter(|_| !r2.is_unpaired()) {
-            let mut buf2 = [(0u32, 0u8); MAX_PACKED_READ_LEN];
-            let n2 = self.collect_mate_bases(chroms, m, (r2, q2), &mut buf2);
-            for &(pos, b) in &buf2[..n2] {
-                if m.chrom_id != cid1 || buf1[..n1].binary_search_by_key(&pos, |&(p, _)| p).is_err()
-                {
-                    self.site_counts.entry((m.chrom_id, pos)).or_insert([0; 4])[usize::from(b)] +=
-                        1;
-                }
-            }
+        for &(pos, b, _) in s2.iter().filter(|e| find(s1, e.0).is_none()) {
+            self.site_counts.entry((cid2, pos)).or_insert([0; 4])[usize::from(b)] += 1;
         }
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
@@ -284,7 +284,7 @@ impl ShortReadVcfAccumulator {
         chroms: &[IndexedChrom],
         mate: &MateAlignment,
         (read, qual): (&PackedRead2Bit, &[u8]),
-        out: &mut [(u32, u8); MAX_PACKED_READ_LEN],
+        out: &mut [(u32, u8, u8); MAX_PACKED_READ_LEN],
     ) -> usize {
         let read_len = usize::from(read.len).min(MAX_PACKED_READ_LEN);
         let Some(chr) = chroms.get(usize::from(mate.chrom_id)) else {
@@ -317,9 +317,10 @@ impl ShortReadVcfAccumulator {
                 let r_ctx = (r_pos, read_len, mate.is_rc);
                 if (g_pos as usize) < chr.ref_seq.len()
                     && !near_sj
-                    && let Some(b) = extract_hq_base(&oriented, qual, r_ctx, self.cfg.min_base_qual)
+                    && let Some((b, q)) =
+                        extract_hq_base(&oriented, qual, r_ctx, self.cfg.min_base_qual)
                 {
-                    (out[count], count) = ((g_pos, b), count + 1);
+                    (out[count], count) = ((g_pos, b, q), count + 1);
                 }
                 (r_pos, g_pos) = (r_pos + 1, g_pos + 1);
             }
@@ -349,7 +350,7 @@ fn extract_hq_base(
     qual: &[u8],
     (r_pos, read_len, is_rc): (usize, usize, bool),
     min_base_qual: u8,
-) -> Option<u8> {
+) -> Option<(u8, u8)> {
     let (w, b) = (r_pos >> 6, r_pos & 63);
     if ((oriented.n_mask[w] >> b) & 1) != 0 {
         return None;
@@ -363,7 +364,14 @@ fn extract_hq_base(
         0
     };
     let bits = (((oriented.seq_hi[w] >> b) & 1) << 1) | ((oriented.seq_lo[w] >> b) & 1);
-    (phred >= min_base_qual).then_some(bits as u8)
+    (phred >= min_base_qual).then_some((bits as u8, phred))
+}
+/// One call per molecule where mates overlap: agreeing bases count once; on disagreement the mate
+/// at least `10` Phred higher wins (>= 90% posterior that it is the correct one), else no call.
+fn mate_consensus((b1, q1): (u8, u8), (b2, q2): (u8, u8)) -> Option<u8> {
+    (b1 == b2 || q1 >= q2.saturating_add(10))
+        .then_some(b1)
+        .or_else(|| (q2 >= q1.saturating_add(10)).then_some(b2))
 }
 fn build_denovo_record(
     chroms: &[IndexedChrom],

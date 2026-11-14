@@ -171,14 +171,16 @@ fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
         AlignedSpan::new(100, 120, 20),
     );
     (m1.span_cnt, m1.spans[1], m1.junc_cnt) = (2, AlignedSpan::new(220, 240, 20), 1);
+    (m1.hp, m1.ps) = (1, 7);
     m1.junctions[0] = CandidateJunction::new(120, 220, 20, 20, SpliceStrand::Forward);
     let mut m2 = MateAlignment::single_span(
         (0, true, RealignTier::Tier0HammingVcf),
-        (0, 0, 0x80, 0),
+        (0, 0, 0, 0),
         (0, 40),
         AlignedSpan::new(300, 320, 20),
     );
     (m2.span_cnt, m2.spans[1], m2.junc_cnt) = (2, AlignedSpan::new(400, 420, 20), 1);
+    (m2.hp, m2.ps) = (2, 7);
     m2.junctions[0] = CandidateJunction::new(320, 400, 20, 20, SpliceStrand::Reverse);
 
     let mut out = String::new();
@@ -191,8 +193,14 @@ fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
     );
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2);
-    assert!(lines[0].contains("\t20M100N20M\t") && lines[0].contains("\tXS:A:+\tHP:i:1\tRG:Z:rg1"));
-    assert!(lines[1].contains("\t20M80N20M\t") && lines[1].contains("\tXS:A:-\tHP:i:2\tRG:Z:rg1"));
+    assert!(
+        lines[0].contains("\t20M100N20M\t")
+            && lines[0].contains("\tXS:A:+\tHP:i:1\tPS:i:7\tRG:Z:rg1")
+    );
+    assert!(
+        lines[1].contains("\t20M80N20M\t")
+            && lines[1].contains("\tXS:A:-\tHP:i:2\tPS:i:7\tRG:Z:rg1")
+    );
 
     let mut unm = String::new();
     append_paired_sam_records(&mut unm, &pair, (None, None), &["chr22"]);
@@ -212,6 +220,8 @@ fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> Mat
         edit_distance: delta.unsigned_abs(),
         core_edits: delta.unsigned_abs(),
         alt_matches: 0,
+        hp: 0,
+        ps: 0,
         soft_clipped: 0,
         r_start: 0,
         r_end: 10,
@@ -585,7 +595,8 @@ fn test_e4_e5_e6_e10_nm_vs_score_and_read_too_long() {
     read5[50] = alt;
     let e5 = align_seqs(&idx, &["c1"], &read5, &rc_seq(&g[6200..6300]));
     assert_eq!(parse_tag_usize(&e5[0], "NM:i:"), Some(1));
-    assert_eq!(parse_tag_usize(&e5[0], "HP:i:"), Some(1));
+    assert_eq!(parse_tag_usize(&e5[0], "HP:i:"), Some(1)); // carries the `1|0` ALT: H1
+    assert_eq!(parse_tag_usize(&e5[0], "PS:i:"), Some(1));
 
     let read6 = [&g[4000..4080], b"AGATCGGAAGAGCACACGTC"].concat();
     let e6 = align_seqs(&idx, &["c1"], &read6, &rc_seq(&g[4150..4250]));

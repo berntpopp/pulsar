@@ -1,7 +1,6 @@
 //! Stack mate alignment representation, dual-allele template projection, and N-run helpers.
 
 use crate::aligner::{IndexedChrom, TemplateExonSeg, is_acgt};
-use crate::index::RefAltCacheBlock;
 use crate::realign::{MAX_TEMPLATE_LEN, RealignTier, SplicedLocusTemplate};
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
@@ -21,6 +20,10 @@ pub struct MateAlignment {
     pub edit_distance: u8,
     pub core_edits: u8,
     pub alt_matches: u8,
+    /// SAM `HP` haplotype (`1`/`2`, `0` = untagged) from the mate's phased `--vcf` het alleles.
+    pub hp: u8,
+    /// SAM `PS` phase set of [`Self::hp`] (`0` when untagged).
+    pub ps: u32,
     pub soft_clipped: u8,
     pub r_start: u8,
     pub r_end: u8,
@@ -61,6 +64,8 @@ impl MateAlignment {
             edit_distance: scores.0,
             core_edits: scores.1,
             alt_matches: scores.2,
+            hp: 0,
+            ps: 0,
             soft_clipped: scores.3,
             r_start: r_range.0,
             r_end: r_range.1,
@@ -506,45 +511,6 @@ pub(crate) fn slice_window_segments_into(
     }
 }
 
-pub(crate) fn count_overlapped_hom_alt_sites(
-    chr: &IndexedChrom,
-    read: &PackedRead2Bit,
-    mate: &MateAlignment,
-) -> u8 {
-    let (chr_len, mut hom_hits) = (chr.ref_seq.len(), 0u8);
-    let rd = if mate.is_rc { read.revcomp() } else { *read };
-    let mut r_off = usize::from(mate.r_start);
-    for sp in mate.spans_slice() {
-        let (mut cur, end) = (
-            (sp.start as usize).min(chr_len),
-            (sp.end as usize).min(chr_len),
-        );
-        while cur < end {
-            let chunk_len = (end - cur).min(64);
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
-            let mut diff = ((rl ^ al) | (rh ^ ah)) & (u64::MAX >> (64 - chunk_len));
-            while diff != 0 {
-                let bit = diff.trailing_zeros() as usize;
-                let pos = cur + bit;
-                let q_idx = r_off + (pos - (sp.start as usize));
-                if let Ok(p_u32) = u32::try_from(pos)
-                    && chr.het_snps.binary_search(&p_u32).is_err()
-                    && q_idx < usize::from(rd.len)
-                {
-                    let (qw, qb) = (q_idx >> 6, q_idx & 63);
-                    let q_eq_alt = (((rd.seq_lo[qw] >> qb) ^ (al >> bit)) & 1) == 0
-                        && (((rd.seq_hi[qw] >> qb) ^ (ah >> bit)) & 1) == 0;
-                    hom_hits = hom_hits.saturating_add(u8::from(q_eq_alt));
-                }
-                diff &= diff - 1;
-            }
-            cur += chunk_len;
-        }
-        r_off += (sp.end.saturating_sub(sp.start)) as usize;
-    }
-    hom_hits
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,7 +553,8 @@ mod tests {
         anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
         (anchor.span_cnt, anchor.junc_cnt) = (2, 1);
         let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
-        let res = rescue_mate_near_anchor(&idx, &anchor, &r2, &AlignConfig::default()).unwrap();
+        let res =
+            rescue_mate_near_anchor(&idx, &anchor, (&r2, true), &AlignConfig::default()).unwrap();
         assert_eq!(
             (res.start_pos(), res.end_pos(), res.edit_distance),
             (21_100, 21_200, 0)

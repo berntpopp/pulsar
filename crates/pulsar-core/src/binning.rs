@@ -25,8 +25,6 @@ pub struct BinningConfig {
     pub num_buckets_log2: u32,
     /// Maximum items per downstream L2-resident `BucketWorkUnit` (`4,096 -> 64 KiB`).
     pub heavy_hitter_threshold: usize,
-    /// Worker thread count (`0` uses global Rayon pool).
-    pub num_threads: usize,
 }
 
 impl Default for BinningConfig {
@@ -34,7 +32,6 @@ impl Default for BinningConfig {
         Self {
             num_buckets_log2: 12,
             heavy_hitter_threshold: 4_096,
-            num_threads: 0,
         }
     }
 }
@@ -73,17 +70,6 @@ const ZERO_KEY: BucketSortKey = BucketSortKey {
     read_len_r2: 0,
 };
 
-fn run_in_thread_pool<T: Send>(num_threads: usize, f: impl FnOnce() -> T + Send) -> T {
-    if num_threads > 0
-        && let Ok(pool) = rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .build()
-    {
-        return pool.install(f);
-    }
-    f()
-}
-
 /// Partition and sort `keys` with zero atomic contention and heavy-hitter sub-sharding.
 #[must_use]
 pub fn two_stage_radix_bin(keys: &[BucketSortKey], cfg: BinningConfig) -> ShardedBucketWorkspace {
@@ -93,7 +79,7 @@ pub fn two_stage_radix_bin(keys: &[BucketSortKey], cfg: BinningConfig) -> Sharde
             work_units: Vec::new(),
         };
     }
-    run_in_thread_pool(cfg.num_threads, || two_stage_radix_bin_in_pool(keys, cfg))
+    two_stage_radix_bin_in_pool(keys, cfg)
 }
 
 fn two_stage_radix_bin_in_pool(
@@ -283,44 +269,42 @@ pub fn atomic_cursor_bin_baseline(
     if keys.is_empty() {
         return Vec::new();
     }
-    run_in_thread_pool(cfg.num_threads, || {
-        let log2 = cfg.num_buckets_log2.clamp(1, 20);
-        let num_buckets = 1usize << log2;
-        let counts: Vec<AtomicUsize> = (0..num_buckets).map(|_| AtomicUsize::new(0)).collect();
-        keys.par_iter().for_each(|k| {
-            counts[k.primary_bucket(log2)].fetch_add(1, Ordering::Relaxed);
-        });
+    let log2 = cfg.num_buckets_log2.clamp(1, 20);
+    let num_buckets = 1usize << log2;
+    let counts: Vec<AtomicUsize> = (0..num_buckets).map(|_| AtomicUsize::new(0)).collect();
+    keys.par_iter().for_each(|k| {
+        counts[k.primary_bucket(log2)].fetch_add(1, Ordering::Relaxed);
+    });
 
-        let mut totals = Vec::with_capacity(num_buckets);
-        let mut offsets = Vec::with_capacity(num_buckets);
-        let mut acc = 0usize;
-        for c in &counts {
-            let n = c.load(Ordering::Relaxed);
-            totals.push(n);
-            offsets.push(acc);
-            acc += n;
-        }
-        let cursors: Vec<AtomicUsize> = offsets.into_iter().map(AtomicUsize::new).collect();
+    let mut totals = Vec::with_capacity(num_buckets);
+    let mut offsets = Vec::with_capacity(num_buckets);
+    let mut acc = 0usize;
+    for c in &counts {
+        let n = c.load(Ordering::Relaxed);
+        totals.push(n);
+        offsets.push(acc);
+        acc += n;
+    }
+    let cursors: Vec<AtomicUsize> = offsets.into_iter().map(AtomicUsize::new).collect();
 
-        // Safe lock-free baseline collection: compute atomic destination index per item, then place.
-        let placed: Vec<(usize, BucketSortKey)> = keys
-            .par_iter()
-            .map(|&k| {
-                let dst = cursors[k.primary_bucket(log2)].fetch_add(1, Ordering::Relaxed);
-                (dst, k)
-            })
-            .collect();
+    // Safe lock-free baseline collection: compute atomic destination index per item, then place.
+    let placed: Vec<(usize, BucketSortKey)> = keys
+        .par_iter()
+        .map(|&k| {
+            let dst = cursors[k.primary_bucket(log2)].fetch_add(1, Ordering::Relaxed);
+            (dst, k)
+        })
+        .collect();
 
-        let mut out = vec![ZERO_KEY; keys.len()];
-        for (dst, k) in placed {
-            out[dst] = k;
-        }
-        // Un-subsharded 1-bucket-per-task sort (demonstrates Zipf tail stall without sub-sharding).
-        split_disjoint_buckets(&mut out, &totals)
-            .into_par_iter()
-            .for_each(|dst| dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id)));
-        out
-    })
+    let mut out = vec![ZERO_KEY; keys.len()];
+    for (dst, k) in placed {
+        out[dst] = k;
+    }
+    // Un-subsharded 1-bucket-per-task sort (demonstrates Zipf tail stall without sub-sharding).
+    split_disjoint_buckets(&mut out, &totals)
+        .into_par_iter()
+        .for_each(|dst| dst.sort_unstable_by_key(|k| (k.sort_key, k.frag_id)));
+    out
 }
 
 #[cfg(test)]
@@ -342,7 +326,6 @@ mod tests {
         let cfg = BinningConfig {
             num_buckets_log2: 4,
             heavy_hitter_threshold: 64,
-            num_threads: 2,
         };
         let ws = two_stage_radix_bin(&keys, cfg);
         assert!(ws.work_units.len() > 1);

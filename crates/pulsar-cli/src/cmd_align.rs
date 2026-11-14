@@ -14,7 +14,7 @@ use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments;
-use pulsar_core::splice_refine::refine_long_cohort_splicing;
+use pulsar_core::splice_refine::refine_long_alignments;
 use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
@@ -56,6 +56,10 @@ pub(crate) struct IndexOpts {
 
 /// Parsed CLI options for `pulsar align`.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off CLI switches"
+)]
 pub(crate) struct AlignOpts {
     pub(crate) fasta: PathBuf,
     pub(crate) index: Option<PathBuf>,
@@ -68,6 +72,8 @@ pub(crate) struct AlignOpts {
     pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
     pub(crate) singles: Vec<PathBuf>,
     pub(crate) long_fqs: Vec<PathBuf>,
+    pub(crate) two_pass: bool,
+    pub(crate) learn_single_fragment: bool,
     pub(crate) out_alignment: Option<PathBuf>,
     pub(crate) out_sam: Option<PathBuf>,
     pub(crate) out_bam: Option<PathBuf>,
@@ -339,6 +345,9 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
     if !opts.long_fqs.is_empty() && opts.out_phased_vcf.is_none() {
         opts.out_phased_vcf = opts.out_vcf.take();
     }
+    if opts.two_pass && !has_sr_reads {
+        return Err("--two-pass applies to short reads (--pair/--single) only".to_owned());
+    }
     if has_sr_reads && (opts.out_phased_vcf.is_some() || opts.out_asj.is_some()) {
         return Err("--out-phased-vcf and --out-asj require --long mode".to_owned());
     }
@@ -443,6 +452,8 @@ fn apply_one_align_flag(
         "--out-asj" => opts.out_asj = Some(PathBuf::from(next_val(args, i, &flag)?)),
         "--primary-only" => opts.primary_only = true,
         "--low-mem" => opts.low_mem = true,
+        "--two-pass" => opts.two_pass = true,
+        "--learn-single-fragment" => opts.learn_single_fragment = true,
         other => return Err(format!("unknown align argument '{other}'")),
     }
     Ok(())
@@ -565,6 +576,8 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         out_qc: opts.out_qc.clone(),
         out_vcf: opts.out_vcf.clone(),
         save_index: None,
+        two_pass: opts.two_pass,
+        learn_single_fragment: opts.learn_single_fragment,
     };
     let (_, mut records) = run_custom_genome_benchmark(&spec)?;
     if let Some(fr_p) = &opts.out_fraser
@@ -612,7 +625,8 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         .par_iter()
         .map(|&s| align_long_read(&loaded.index, s, &eff_cfg.align))
         .collect();
-    let _ = refine_long_cohort_splicing(&loaded.index, &seqs, &mut alns, &eff_cfg.align);
+    // Fusion/circRNA calls are not emitted by `align --long`, so skip that read-only re-alignment (#338).
+    let _ = refine_long_alignments(&loaded.index, &seqs, &mut alns);
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
         let pcfg = eff_cfg.phasing.to_phasing_config();
         let ph_rep = phase_long_alignments(&loaded.index, &seqs, &mut alns, &pcfg);

@@ -1,0 +1,219 @@
+//! Null model of the cohort expression-outlier caller: empirical-Bayes variance moderation with an
+//! expression trend (Smyth 2004 *SAGMB* `10.2202/1544-6115.1027`, method of moments on `log s^2`) and
+//! Student-`t` (scale, `df`) fitted per stratum and sign to all statistics, so skewed, heavy-tailed
+//! log-scale residuals (log-Gamma noise, hypervariable genes, low counts) do not inflate the tails.
+
+use crate::stats::{ln_gamma, student_t_two_sided_p};
+
+/// Expression bins of the variance prior trend.
+const TREND_BINS: usize = 20;
+/// Candidate `df` of the pooled null (`1e6` ~ normal).
+const NU_GRID: [f64; 15] = [
+    2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 50.0, 100.0, 1e6,
+];
+/// Statistics used for the pooled fit (deterministic stride).
+const FIT_MAX: usize = 500_000;
+
+fn shift_up(mut x: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
+    let mut acc = 0.0;
+    while x < 10.0 {
+        acc += f(x);
+        x += 1.0;
+    }
+    (x, acc)
+}
+
+/// Digamma function (recurrence to `x >= 10`, then the asymptotic series).
+#[must_use]
+pub fn digamma(x: f64) -> f64 {
+    let (y, acc) = shift_up(x, |v| -1.0 / v);
+    let y2 = 1.0 / (y * y);
+    acc + y.ln() - 0.5 / y - y2 * (1.0 / 12.0 - y2 * (1.0 / 120.0 - y2 / 252.0))
+}
+
+/// Trigamma function (recurrence to `x >= 10`, then the asymptotic series).
+#[must_use]
+pub fn trigamma(x: f64) -> f64 {
+    let (y, acc) = shift_up(x, |v| 1.0 / (v * v));
+    let y2 = 1.0 / (y * y);
+    acc + 1.0 / y + 0.5 * y2 + y2 / y * (1.0 / 6.0 - y2 * (1.0 / 30.0 - y2 / 42.0))
+}
+
+/// Inverse of the (decreasing) trigamma function by bisection on `log x`.
+fn trigamma_inverse(v: f64) -> f64 {
+    let (mut lo, mut hi) = ((1e-8_f64).ln(), (1e8_f64).ln());
+    for _ in 0..200 {
+        let mid = f64::midpoint(lo, hi);
+        if trigamma(mid.exp()) > v {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi).exp()
+}
+
+/// Bin of each gene by rank of `level` (`0..bins`).
+#[must_use]
+pub fn rank_bins(level: &[f64], bins: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..level.len()).collect();
+    order.sort_by(|&a, &b| level[a].total_cmp(&level[b]));
+    let mut out = vec![0usize; level.len()];
+    for (rank, &i) in order.iter().enumerate() {
+        out[i] = (rank * bins).div_euclid(level.len().max(1)).min(bins - 1);
+    }
+    out
+}
+
+/// Per-bin mean of `e` over unflagged genes.
+fn bin_prior(e: &[f64], bin: &[usize], flag: &[bool]) -> Vec<f64> {
+    let (mut sum, mut cnt) = ([0.0_f64; TREND_BINS], [0.0_f64; TREND_BINS]);
+    for ((&b, &x), &f) in bin.iter().zip(e).zip(flag) {
+        if !f {
+            sum[b] += x;
+            cnt[b] += 1.0;
+        }
+    }
+    bin.iter().map(|&b| sum[b] / cnt[b].max(1.0)).collect()
+}
+
+/// Posterior gene variances `(s^2_post, d + d0, unshrunk)` from residual variances `s2` with `df`
+/// each and an expression-binned prior (`level` = gene mean). Robust: genes more than 3 SD above the
+/// prior (hypervariable) keep their own `s^2` and are flagged, and the prior is re-estimated without
+/// them; `d0 = inf` when no extra spread is left.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "gene counts fit in f64")]
+pub fn moderate_variances(s2: &[f64], df: f64, level: &[f64]) -> (Vec<f64>, f64, Vec<bool>) {
+    let g = s2.len();
+    if g <= TREND_BINS || df <= 0.0 {
+        return (s2.to_vec(), df, vec![false; g]);
+    }
+    let shift = digamma(df / 2.0) - (df / 2.0).ln();
+    let e: Vec<f64> = s2.iter().map(|&v| v.max(1e-12).ln() - shift).collect();
+    let bin = rank_bins(level, TREND_BINS);
+    let (mut flag, mut prior, mut v) = (vec![false; g], Vec::new(), 0.0);
+    for _ in 0..2 {
+        prior = bin_prior(&e, &bin, &flag);
+        let kept = flag.iter().filter(|f| !**f).count();
+        let ss: f64 = e
+            .iter()
+            .zip(&prior)
+            .zip(&flag)
+            .filter(|(_, f)| !**f)
+            .map(|((x, p), _)| (x - p).powi(2))
+            .sum();
+        v = ss / (kept.saturating_sub(TREND_BINS).max(1)) as f64 - trigamma(df / 2.0);
+        let cut = 3.0 * (trigamma(df / 2.0) + v.max(0.0)).sqrt();
+        flag = e.iter().zip(&prior).map(|(x, p)| x - p > cut).collect();
+    }
+    let keep_own = |i: usize, shrunk: f64| if flag[i] { s2[i] } else { shrunk };
+    if v <= 0.0 {
+        let post = (0..g).map(|i| keep_own(i, prior[i].exp())).collect();
+        return (post, f64::INFINITY, flag);
+    }
+    let d0 = 2.0 * trigamma_inverse(v);
+    let post = (0..g)
+        .map(|i| keep_own(i, (d0 * prior[i].exp() + df * s2[i]) / (d0 + df)))
+        .collect();
+    (post, df + d0, flag)
+}
+
+/// `t'` with the same two-sided tail under `t(df_to)` as `t` under `t(df_from)` (sign kept).
+#[must_use]
+pub fn map_t_df(t: f64, df_from: f64, df_to: f64) -> f64 {
+    let target = student_t_two_sided_p(t, df_from);
+    if target >= 1.0 {
+        return 0.0;
+    }
+    let to = df_to.min(1e6);
+    let (mut lo, mut hi) = (0.0_f64, 1e3_f64);
+    for _ in 0..100 {
+        let mid = f64::midpoint(lo, hi);
+        if student_t_two_sided_p(mid, to) > target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi).copysign(t)
+}
+
+fn t_log_density(x: f64, nu: f64) -> f64 {
+    ln_gamma(f64::midpoint(nu, 1.0))
+        - ln_gamma(nu / 2.0)
+        - 0.5 * (nu * core::f64::consts::PI).ln()
+        - f64::midpoint(nu, 1.0) * (x * x / nu).ln_1p()
+}
+
+/// Profile log-likelihood of `df = nu` (scale by EM) and the scale.
+#[expect(clippy::cast_precision_loss, reason = "sample sizes fit in f64")]
+fn profile(x: &[f64], nu: f64) -> (f64, f64) {
+    let n = x.len() as f64;
+    let mut s2 = x.iter().map(|v| v * v).sum::<f64>() / n;
+    for _ in 0..200 {
+        let next = x
+            .iter()
+            .map(|v| v * v * (nu + 1.0) / (nu + v * v / s2))
+            .sum::<f64>()
+            / n;
+        let done = (next / s2 - 1.0).abs() < 1e-12;
+        s2 = next.max(1e-12);
+        if done {
+            break;
+        }
+    }
+    let sc = s2.sqrt();
+    (
+        x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * sc.ln(),
+        sc,
+    )
+}
+
+/// Maximum-likelihood `(scale, df)` of a centred Student-`t` over `stats`: scale by EM, `df` by a
+/// grid (incl. ~normal) refined by golden-section search on `log df`.
+#[must_use]
+pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
+    let step = stats.len().div_euclid(FIT_MAX).max(1);
+    let x: Vec<f64> = stats
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if x.len() < 10 {
+        return (1.0, 1e6);
+    }
+    let ll = |lnu: f64| profile(&x, lnu.exp()).0;
+    let grid: Vec<f64> = NU_GRID.iter().map(|v| v.ln()).collect();
+    let best = (0..grid.len())
+        .max_by(|&a, &b| ll(grid[a]).total_cmp(&ll(grid[b])))
+        .unwrap_or(0);
+    let (mut lo, mut hi) = (
+        grid[best.saturating_sub(1)],
+        grid[(best + 1).min(grid.len() - 1)],
+    );
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for _ in 0..60 {
+        let (c, d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+        if ll(c) > ll(d) {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    let nu = f64::midpoint(lo, hi).exp();
+    (profile(&x, nu).1, nu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_functions_match_known_values() {
+        assert!((digamma(1.0) + core::f64::consts::EULER_GAMMA).abs() < 1e-10);
+        assert!((trigamma(1.0) - core::f64::consts::PI.powi(2) / 6.0).abs() < 1e-10);
+        assert!((trigamma(0.5) - core::f64::consts::PI.powi(2) / 2.0).abs() < 1e-9);
+        assert!((trigamma_inverse(trigamma(3.7)) - 3.7).abs() < 1e-8);
+    }
+}
