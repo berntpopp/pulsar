@@ -104,8 +104,8 @@ fn fraser2_complete_intron_retention_split_zero_is_tested_and_called() {
     let cfg = Fraser2OutlierConfig::default();
     let mut cohort = vec![mk(0, 25, 25)];
     cohort.extend((1..10).map(|_| mk(95, 3, 2)));
-    let calls = call_fraser2_cohort_outliers(&cohort, &cfg);
-    let s0 = calls
+    let got = call_fraser2_cohort_outliers(&cohort, &cfg);
+    let s0 = got
         .iter()
         .find(|c| c.sample_idx == 0 && c.row.key.donor_pos() == 1_200);
     assert!(
@@ -115,10 +115,10 @@ fn fraser2_complete_intron_retention_split_zero_is_tested_and_called() {
     // No cliff: the same cells are called as at 98 % retention (split 1).
     cohort[0] = mk(1, 25, 25);
     let near = call_fraser2_cohort_outliers(&cohort, &cfg);
-    let cells = |v: &[Fraser2CohortOutlier]| {
+    let called = |v: &[Fraser2CohortOutlier]| {
         v.iter()
             .map(|c| (c.sample_idx, c.row.key))
             .collect::<Vec<_>>()
     };
-    assert_eq!(cells(&calls), cells(&near));
+    assert_eq!(called(&got), called(&near));
 }
