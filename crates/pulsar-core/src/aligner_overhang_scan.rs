@@ -306,16 +306,20 @@ const PIVOT_BACK: usize = 21;
 /// or for an unspliced read, past where its exact exon core stops: a junk `56M7I13M` too): re-verify
 /// the diagonal of that end's exon with the far scan on. Scanning inside every candidate's rescue
 /// cost `~0.5` 500 kb scans per read (2.2x CPU on H7b); after alignment only such reads pay.
+/// `pair_sites` is off for a repeat-capped read, as in its main verification.
 pub(crate) fn far_rescue(
     index: &VariantSplicedIndex,
-    read: &PackedRead2Bit,
+    (read, pair_sites): (&PackedRead2Bit, bool),
     mut tr: BestMateTracker,
     anchor: Option<&MateAlignment>,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
     let b = tr.best?;
     if let Some((diag, pivot)) = far_side(index, read, &b) {
-        let gc = GenomicCand::new(b.chrom_id, b.is_rc, (diag, pivot), (diag, pivot));
+        let gc = GenomicCand {
+            pair_sites,
+            ..GenomicCand::new(b.chrom_id, b.is_rc, (diag, pivot), (diag, pivot))
+        };
         if let Some(c) =
             verify_genomic(index, read, gc, cfg, true).filter(|c| c.junc_cnt > b.junc_cnt)
         {
