@@ -7,7 +7,7 @@ use pulsar_core::coverage::CoverageSummary;
 use pulsar_core::qc::QcAccumulator;
 use pulsar_core::realign::align_tiled_short_read;
 use pulsar_core::seq::{PackedRead2Bit, mix64};
-use pulsar_core::splicing::SpliceStrand;
+use pulsar_core::splicing::{AlignedSpan, SpliceStrand};
 
 fn rand_seq(n: u64, salt: u64) -> Vec<u8> {
     (0..n)
@@ -140,11 +140,7 @@ fn stitched_spans_keep_query_length_with_mismatches() {
     }
     for (rc, read) in [(false, fwd.clone()), (true, revcomp(&fwd))] {
         let m = align_tiled_short_read(&idx, &read, &[b'I'; 300], &AlignConfig::default()).unwrap();
-        let q: Vec<u32> = m
-            .spans_slice()
-            .iter()
-            .map(pulsar_core::splicing::AlignedSpan::q_len)
-            .collect();
+        let q: Vec<u32> = m.spans_slice().iter().map(AlignedSpan::q_len).collect();
         assert_eq!(
             (q, m.nm()),
             (vec![150, 150], 6),
@@ -169,7 +165,7 @@ fn overlap_indel_survives_stitching_at_every_offset() {
         (300, -1),
         (300, -8),
     ] {
-        let k = usize::from(d.unsigned_abs());
+        let (k, len32) = (usize::from(d.unsigned_abs()), u32::try_from(len).unwrap());
         for off in (30..len - 30).step_by(3) {
             // d > 0: delete `d` reference bases after read offset `off`; d < 0: insert `-d` bases.
             let read = if d > 0 {
@@ -190,10 +186,13 @@ fn overlap_indel_survives_stitching_at_every_offset() {
                 let m = align_tiled_short_read(&idx, &r, &vec![b'I'; len], &AlignConfig::default());
                 let ok = m.is_some_and(|m| {
                     let (ind, n) = m.indels_u16();
+                    // `matched_bases` (`q_len`) counts the span's read bases, inserted ones included.
+                    let q: u32 = m.spans_slice().iter().map(AlignedSpan::q_len).sum();
                     n == 1
                         && ind[0].1 == d
                         && usize::from(m.r_end_u16()) == len
                         && m.soft_clipped == 0
+                        && q == len32
                 });
                 if !ok {
                     bad.push((len, d, off, rc));
@@ -202,6 +201,48 @@ fn overlap_indel_survives_stitching_at_every_offset() {
         }
     }
     assert!(bad.is_empty(), "{} failures: {bad:?}", bad.len());
+}
+
+/// Simulated H11 PE250 read `CASE_01:R044170/1` (`pulsar-sim`, truth `250M` at `chrX:49877553`) on
+/// `GRCh38` `chrX:49877053-49878053`: the 5' tile ends in a `2I` edge artefact (v0.19.0 emitted
+/// `186M2I62M`), the 3' tile aligns the overlap ungapped; the stitched read follows the 3' tile.
+#[test]
+fn stitched_read_drops_5p_tile_edge_insertion() {
+    let r = b"\
+    TGTGAGGCAGAGATGGTAACATTTGCTAGGATCTGGGTCCAGATCCACATAAGGACAAAGCATCTAAAGATTTTGGTGACACCCTCCACA\
+    CGTGATTCAAAACAAAAGCATCATGTAATCAGGAAATGAATGTAAGGAAGTACAACAAAGTTCTGATTTTTCCCACGAGGACTACTTAAA\
+    AAAAATCAAATGTCAAACTGTTTCTGGTATTTTTTCTTTTTTGATTTTTTGTCTTTGGTGCCTCTTCTCTGCTAGTGACATAGACTTTCC\
+    TTAGTGTGCCTTTTGGGGAAGCCATCCCTGATTTCAGTAGCCCTGGAGTAAGTTGGAGTGCTGTGTCCACAGCTCTTGGTACATCTGGCC\
+    CTCGGTCAGTGCAGAATAAACATTTGTTGAGTGAATGGTGACAGAGCCCTCCATTTTCAGAACACGCTGGCCTGGGCAGAGTCCAGGTGG\
+    ACCTATGGGCTTCTGCAGGAAGTTGATCACTAAGTCAACAAGTTACCATGGCTAATCTTCAATGGTAGACAGTCCCAGGTACACAGAGAT\
+    CTTTAGGTCTTTTTGTTGTCAGTCTGGAGGTGGGATGAGAGTATCCTCCACCCCCTCATCCATGACCTCGGTTGTTTTTAGCAGCAGCAG\
+    CAGCAGCAGGATTCCTTCAGTGAGTGTGCTAGTTGCAGTTCCTCTGGTTGCAGGCCACAAAGGGCAGGCATTTATTGAAAGGATGCTGGG\
+    GTGCTTCAAGGAATTGAAGCAAGAGCTGACTCAGGAAGGGTAGGGCCCAGGGCAACCCTCAGTTTTATGGGAACCACGCATCCTCCTTTC\
+    AAGGGCTCCTGATTCCTGAGGCCCAACTCCTGCTGCTAACCCTAGGAGGCCTCCCCATCCCCTCCCTAGAGGAAGGGGCCAGGTGGAGAG\
+    CTGATGTCCAGTGCTGAGCAAGGAGAATGTTGCTAGGGTATGTATACTCAGGCAGCACAGCCACACAAGCCAGACAGCGTGCACTAGGCT\
+    ACAGCCAGCCA";
+    let q =
+        b"GCTAATCTTCAATGGTAGACAGTCCCAGGTACACGGAGATCTTTAGGTCTTTTTGTTGTCAGTCTGGAGGTGGGATGAGAGTATCC\
+              TCCATCCCCTCATCCATGACCTCGGTTCTTTTTAGCAGCAGCAGCAGCAGCAGGATTCCTTCAGTGAGTGTGCTAGTTGCAGTC\
+              CCTCTGGTTGCAGGCCACACAAGAGAGGCATTTATTGAAAGGATGCTGGGGTCTTTCAAGGAATTGAAGCAACAGCTGAC";
+    let idx = index(r, vec![(0, 1_001)]);
+    let m = align_tiled_short_read(&idx, q, &[b'I'; 250], &AlignConfig::default()).unwrap();
+    let (ind, n) = m.indels_u16();
+    let sp = m.spans_slice();
+    assert_eq!(
+        (
+            n,
+            ind[0],
+            sp.len(),
+            sp[0].start,
+            sp[0].end,
+            sp[0].q_len(),
+            m.r_end_u16()
+        ),
+        (0, (0, 0), 1, 500, 750, 250, 250),
+        "{sp:?} ed={}",
+        m.edit_distance
+    );
 }
 
 #[test]
