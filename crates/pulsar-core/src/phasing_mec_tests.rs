@@ -76,4 +76,17 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     );
     // Strand-consistent A-to-I (A>G on +) in a modification-motif context stays guarded.
     assert!(call(b'G', SpliceStrand::Forward, 30).is_none());
+    // Outside the motif, A-to-I is a 1/1 call from 18 reads on.
+    let free = 5 * 0b11_11_00_11_00 + 2;
+    assert_eq!(
+        &idx.chroms[0].ref_seq[free as usize - 2..=free as usize + 2],
+        b"TTATA"
+    );
+    let edit =
+        |n| try_build_hom_alt_variant(&idx, (0, free, b'A', b'G'), (0, n), SpliceStrand::Forward);
+    assert!(
+        edit(18).is_some(),
+        "18/18 A>G (+) outside the motif must be 1/1"
+    );
+    assert!(edit(17).is_none());
 }
