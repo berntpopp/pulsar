@@ -154,6 +154,52 @@ fn stitched_spans_keep_query_length_with_mismatches() {
     }
 }
 
+/// A true indel anywhere in the tile overlap survives stitching (CIGAR indel recall).
+#[test]
+fn overlap_indel_survives_stitching_at_every_offset() {
+    let seq = rand_seq(3_000, 0x5151);
+    let idx = index(&seq, vec![(100, 2_500)]);
+    let mut bad = Vec::new();
+    for (len, del) in [(250usize, 2usize), (250, 0), (300, 3), (300, 0)] {
+        for off in (30..len - 30).step_by(3) {
+            // del > 0: delete `del` reference bases after read offset `off`; else insert one base.
+            let read = if del > 0 {
+                [
+                    &seq[1_000..1_000 + off],
+                    &seq[1_000 + off + del..1_000 + len + del],
+                ]
+                .concat()
+            } else {
+                [
+                    &seq[1_000..1_000 + off],
+                    b"T",
+                    &seq[1_000 + off..1_000 + len - 1],
+                ]
+                .concat()
+            };
+            for (rc, r) in [(false, read.clone()), (true, revcomp(&read))] {
+                let m = align_tiled_short_read(&idx, &r, &vec![b'I'; len], &AlignConfig::default());
+                let ok = m.is_some_and(|m| {
+                    let (ind, n) = m.indels_u16();
+                    let want = if del > 0 {
+                        i8::try_from(del).unwrap()
+                    } else {
+                        -1
+                    };
+                    n == 1
+                        && ind[0].1 == want
+                        && usize::from(m.r_end_u16()) == len
+                        && m.soft_clipped == 0
+                });
+                if !ok {
+                    bad.push((len, del, off, rc));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} failures: {bad:?}", bad.len());
+}
+
 #[test]
 fn tiles_past_read_offset_255_are_kept() {
     let seq = rand_seq(3_000, 0x5151);
