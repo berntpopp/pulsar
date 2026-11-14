@@ -177,38 +177,38 @@ fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment)
             .iter()
             .zip(m.junctions_slice())
             .any(|(sp, jn)| {
-                let pre_del;
-                (cur, pre_del) = span_read_end(inds, &mut next, cur, (sp.end - sp.start) as usize);
+                let first = next;
+                cur = span_read_end(inds, &mut next, cur, (sp.end - sp.start) as usize);
                 let site = (cur, jn.donor_pos as usize, jn.acceptor_pos as usize);
-                inds.iter().any(|&(r, d)| {
+                inds.iter().enumerate().any(|(i, &(r, d))| {
                     let (r, k) = (usize::from(r), usize::from(d.unsigned_abs()));
+                    let pre_junction = (first..next).contains(&i);
                     if d < 0 {
-                        insertion_shift(chr, read, site, (r, k))
+                        // offset before the inserted bases: a left-shifted `xM kI tM` ends `k` later
+                        let q = if pre_junction {
+                            cur.saturating_sub(k)
+                        } else {
+                            cur
+                        };
+                        insertion_shift(chr, read, (q, site.1, site.2), (r, k))
                     } else {
-                        let donor_side = pre_del == Some(r);
                         k >= MIN_SHIFT_DELETION
-                            && deletion_shift(chr, read, site, (r, k), donor_side)
+                            && deletion_shift(chr, read, site, (r, k), pre_junction)
                     }
                 })
             })
 }
 
-/// Read offset where a span of `g` reference bases starting at read `cur` ends, walking the inline
-/// indels `inds[*next..]` inside it (the span covers `end - start` reference bases; `matched_bases` is not used),
-/// and the read offset of a deletion inside the span. An insertion at the span end belongs to the
-/// next span (`insertion_shift` expects the junction read offset before the inserted bases).
-fn span_read_end(
-    inds: &[(u16, i8)],
-    next: &mut usize,
-    mut cur: usize,
-    mut g: usize,
-) -> (usize, Option<usize>) {
-    let mut del = None;
+/// Read offset where a span of `g` reference bases starting at read `cur` ends, walking (and
+/// consuming, `*next`) the inline indels `inds[*next..]` inside it (the span covers `end - start`
+/// reference bases; `matched_bases` is not used). An insertion at the span end belongs to the next
+/// span (`insertion_shift` expects the junction read offset before the inserted bases).
+fn span_read_end(inds: &[(u16, i8)], next: &mut usize, mut cur: usize, mut g: usize) -> usize {
     while let Some(&(r, d)) = inds.get(*next) {
         let (r, k) = (usize::from(r), usize::from(d.unsigned_abs()));
         let walked = r.saturating_sub(cur);
         if d > 0 && walked + k <= g {
-            (g, cur, del) = (g - walked - k, r, Some(r));
+            (g, cur) = (g - walked - k, r);
         } else if d < 0 && walked < g {
             (g, cur) = (g - walked, r + k);
         } else {
@@ -216,7 +216,7 @@ fn span_read_end(
         }
         *next += 1;
     }
-    (cur + g, del)
+    cur + g
 }
 
 /// Insertion of `k` bases at read `r` next to the junction at read `q`: the donor moved `+k` or the
