@@ -53,6 +53,11 @@ pub fn merge_tiled_mate_alignments(a: MateAlignment, b: MateAlignment) -> Option
     let (lo_inds, hi_inds) = (lo.indels_u16(), hi.indels_u16());
     // Overlap indels go to the tile they are more interior to (tile edges misplace indels).
     let cut = u16::midpoint(u16::from(hi.r_start), lo.span_read_end());
+    let n_kept = lo_inds.0[..lo_inds.1].iter().filter(|x| x.0 < cut).count()
+        + hi_inds.0[..hi_inds.1].iter().filter(|x| x.0 >= cut).count();
+    if n_kept > 2 {
+        return None; // a mate holds two inline indels; the caller keeps `lo`
+    }
     // A spliced `hi` owns the donor end (`lo` may overhang 1-2 bp).
     let sp = &mut lo.spans[lo_idx];
     sp.end = if hi_n > 1 { 0 } else { sp.end }.max(hi_first.end);
