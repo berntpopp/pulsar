@@ -563,7 +563,7 @@ fn align_pe_batch(
                 total_fragments: n_frags,
                 mapped_fragments: sum.mapped_fragments,
                 spliced_fragments: sum.spliced_fragments,
-                jaccard_junctions: sum.jaccard_rows.len(),
+                jaccard_junctions: crate::real_data::split_junctions(&sum.jaccard_rows),
                 outrigger_se: sum.outrigger_events.skipped_exons.len(),
                 outrigger_mxe: sum.outrigger_events.mutually_exclusive_exons.len(),
                 align_ms: ms,
