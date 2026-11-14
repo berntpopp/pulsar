@@ -21,14 +21,10 @@ pub(crate) fn try_build_hom_alt_variant(
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
     let dp = ref_cnt + alt_cnt;
-    if dp < 18
-        || ref_cnt > 0
-        || strand == SpliceStrand::Unknown
-        || is_rna_mod_motif(index, cid, pos)
-    {
+    if dp < 8 || ref_cnt > 0 || strand == SpliceStrand::Unknown {
         return None;
     }
-    Some(DiscoveredRnaVariant {
+    let v = DiscoveredRnaVariant {
         chrom_id: cid,
         pos_0b: pos,
         ref_base: ref_b,
@@ -43,7 +39,10 @@ pub(crate) fn try_build_hom_alt_variant(
         phase_set_1b: None,
         alt_on_hap1: false,
         linkage_r2: 0.0,
-    })
+    };
+    // Only a strand-consistent A-to-I / C-to-U pair can be an editing artefact (#346).
+    let (atoi, ctou) = is_editing_base_pair(&v, false, false);
+    ((!atoi && !ctou) || (dp >= 18 && !is_rna_mod_motif(index, cid, pos))).then_some(v)
 }
 
 pub(crate) fn solve_phase_sets_and_tag_reads(
@@ -657,35 +656,5 @@ fn count_exclusion_reads(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_is_editing_base_pair_unknown_strand_relaxation() {
-        let mut v = DiscoveredRnaVariant {
-            chrom_id: 0,
-            pos_0b: 100,
-            ref_base: b'T',
-            alt_base: b'C',
-            strand: SpliceStrand::Unknown,
-            ref_count: 5,
-            alt_count: 5,
-            depth: 10,
-            af: 0.5,
-            gq: 30,
-            class: VariantClass::GermlineHet,
-            phase_set_1b: None,
-            alt_on_hap1: true,
-            linkage_r2: 1.0,
-        };
-        // Issue #301: T>C with unk_ok = true should be recognized as A-to-I editing on reverse strand
-        assert_eq!(is_editing_base_pair(&v, true, false), (true, false));
-        assert_eq!(is_editing_base_pair(&v, false, false), (false, false));
-
-        // G>A with unk_ok = true should be recognized as C-to-U editing on reverse strand
-        v.ref_base = b'G';
-        v.alt_base = b'A';
-        assert_eq!(is_editing_base_pair(&v, true, false), (false, true));
-        assert_eq!(is_editing_base_pair(&v, false, false), (false, false));
-    }
-}
+#[path = "phasing_mec_tests.rs"]
+mod tests;
