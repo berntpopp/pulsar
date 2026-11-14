@@ -29,8 +29,9 @@ use crate::seq::{
 mod seed_hits;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2JaccardRow, HaplotypeTag,
-    OutriggerEventSummary, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
-    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
+    OutriggerEventSummary, PackedJunctionKey, ReducedSpliceTensor, SpliceStrand,
+    SpliceTensorConfig, SpliceTensorShard, compute_fraser2_jaccard_with_keys,
+    extract_outrigger_se_mxe, reduce_splice_shards,
 };
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
@@ -298,11 +299,37 @@ fn finalize_batch_summary(
     }
     let tensor = reduce_splice_shards(&shards);
     (out.jaccard_rows, out.outrigger_events) = rayon::join(
-        || compute_fraser2_jaccard(&tensor, cfg.jaccard_pseudocount),
+        || {
+            let keys = annotated_intron_keys(index, &tensor);
+            compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1)
+        },
         || extract_outrigger_se_mxe(&tensor, 5_000),
     );
     out.variant_calls = finalize_vcf_variant_calls(&index.chroms, snp_maps);
     out
+}
+
+/// GTF introns with no split row in `tensor` under any strand label: zero-split retention
+/// candidates (`#359`). `annotated_donors` is the sorted `(donor, acceptor, strand)` intron set.
+fn annotated_intron_keys(
+    index: &VariantSplicedIndex,
+    tensor: &ReducedSpliceTensor,
+) -> Vec<PackedJunctionKey> {
+    let split_any_strand = |k: PackedJunctionKey| {
+        (0..4).any(|s| {
+            tensor
+                .junctions
+                .contains_key(&PackedJunctionKey(k.0 & !3 | s))
+        })
+    };
+    (index.chroms.iter().enumerate())
+        .flat_map(|(cid, chr)| {
+            let cid = u8::try_from(cid).ok();
+            (chr.annotated_donors.iter())
+                .filter_map(move |&(d, a, st)| PackedJunctionKey::new(cid?, d, a, st))
+        })
+        .filter(|&k| !split_any_strand(k))
+        .collect()
 }
 
 fn run_bucket_chunk(
@@ -605,4 +632,37 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
             || g_hits
                 .iter()
                 .any(|&(_, rp, _)| usize::from(rp) + 10 < r_s || usize::from(rp) + 11 > r_e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{IndexContig, IndexTranscript};
+    use crate::splicing::JunctionAcc;
+
+    #[test]
+    fn annotated_intron_already_split_under_another_strand_label_is_not_a_candidate() {
+        let ctg = [IndexContig {
+            name: "c1".into(),
+            seq: vec![b'A'; 4_000],
+        }];
+        let exons = |a: u32| vec![(1_000, 1_200), (a, a + 300)];
+        let txs = [1_600, 2_600].map(|a| IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Reverse,
+            exons: exons(a),
+        });
+        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+        let key = |a, st| PackedJunctionKey::new(0, 1_200, a, st);
+        let mut tensor = ReducedSpliceTensor::default();
+        let split = JunctionAcc {
+            split: 3,
+            ..JunctionAcc::default()
+        };
+        tensor
+            .junctions
+            .extend(key(1_600, SpliceStrand::NonCanonical).map(|k| (k, split)));
+        let want: Vec<_> = key(2_600, SpliceStrand::Reverse).into_iter().collect();
+        assert_eq!(annotated_intron_keys(&idx, &tensor), want);
+    }
 }

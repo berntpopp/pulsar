@@ -122,3 +122,53 @@ fn fraser2_complete_intron_retention_split_zero_is_tested_and_called() {
     };
     assert_eq!(called(&got), called(&near));
 }
+
+/// `#359`: single-sample `--out-fraser` keeps the zero-split row of a fully retained GTF intron.
+#[test]
+fn single_sample_keeps_zero_split_row_for_fully_retained_annotated_intron() {
+    use pulsar_core::aligner::{
+        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_paired_batch,
+    };
+    use pulsar_core::seq::{PackedRead2Bit, mix64};
+
+    let mut seq: Vec<u8> = (0..4_000u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x0359_0359) & 3) as usize])
+        .collect();
+    seq[1_200..1_202].copy_from_slice(b"GT");
+    seq[1_598..1_600].copy_from_slice(b"AG");
+    let txs = [IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_000, 1_200), (1_600, 1_900)],
+    }];
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+    let q = [b'I'; 100];
+    let pair = |a: usize, b: usize| {
+        (
+            PackedRead2Bit::from_ascii(&seq[a..a + 100], &q),
+            PackedRead2Bit::from_ascii(&seq[b..b + 100], &q).revcomp(),
+        )
+    };
+    // Unsplit pre-mRNA fragments straddling both intron boundaries; no split read at all.
+    let mut pairs = vec![pair(1_150, 1_300); 4];
+    pairs.extend(vec![pair(1_550, 1_700); 4]);
+    let cfg = AlignConfig::default();
+    let rows = align_paired_batch(&idx, &pairs, &cfg).jaccard_rows;
+    let row = rows
+        .iter()
+        .find(|r| (r.key.donor_pos(), r.key.acceptor_pos()) == (1_200, 1_600))
+        .unwrap_or_else(|| panic!("no zero-split row for retained intron; rows = {rows:?}"));
+    assert_eq!(row.key.strand(), SpliceStrand::Forward);
+    assert_eq!(row.split_count, 0);
+    assert!(
+        row.unsplit_donor >= 1 && row.unsplit_acceptor >= 1,
+        "{row:?}"
+    );
+    let denom = f64::from(row.unsplit_donor + row.unsplit_acceptor);
+    let want = cfg.jaccard_pseudocount / (denom + 2.0 * cfg.jaccard_pseudocount);
+    assert!((row.jaccard - want).abs() < 1e-12, "{row:?} want {want}");
+}
