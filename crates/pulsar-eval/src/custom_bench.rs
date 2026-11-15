@@ -412,32 +412,39 @@ fn init_stream_accumulators(
     (cov_acc, qc_acc, vcf_acc)
 }
 
+/// Record one chunk into the coverage/QC/VCF accumulators. The VCF observation (whose shard
+/// merge is serial) runs here while coverage and QC can run on other threads.
 fn record_stream_chunk(
-    accs: &mut StreamAccumulators,
+    (cov, qc, vcf): &mut StreamAccumulators,
     index: &VariantSplicedIndex,
     chunk: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
 ) {
-    if let Some(c) = &mut accs.0 {
-        c.record_mates(mates);
-    }
-    if let Some(q) = &mut accs.1 {
-        q.record_chunk(chunk.len(), mates, |i| {
-            let p = &chunk[i];
-            let long = p.long_seqs.as_deref();
-            let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
-            (
-                (p.r1, &p.q1, s1),
-                (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
-            )
-        });
-    }
-    if let Some(v) = &mut accs.2 {
-        v.observe_pairs(&index.chroms, chunk.len().min(mates.len()), |i| {
-            let (p, (m1, m2)) = (&chunk[i], &mates[i]);
-            ((m1.as_ref(), m2.as_ref()), (&p.r1, &p.r2), (&p.q1, &p.q2))
-        });
-    }
+    let observe_vcf = || {
+        if let Some(v) = vcf {
+            v.observe_pairs(&index.chroms, chunk.len().min(mates.len()), |i| {
+                let (p, (m1, m2)) = (&chunk[i], &mates[i]);
+                ((m1.as_ref(), m2.as_ref()), (&p.r1, &p.r2), (&p.q1, &p.q2))
+            });
+        }
+    };
+    let record_cov_qc = || {
+        if let Some(c) = cov {
+            c.record_mates(mates);
+        }
+        if let Some(q) = qc {
+            q.record_chunk(chunk.len(), mates, |i| {
+                let p = &chunk[i];
+                let long = p.long_seqs.as_deref();
+                let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
+                (
+                    (p.r1, &p.q1, s1),
+                    (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
+                )
+            });
+        }
+    };
+    rayon::join(observe_vcf, record_cov_qc);
 }
 
 type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
