@@ -18,6 +18,7 @@ pub use crate::coverage_regions::{
 use crate::coverage_regions::{
     accumulate_subinterval_overlaps, build_chrom_region_targets, finalize_region_records,
 };
+use crate::pos_sums::merge_sorted_into;
 use crate::quant::QuantTranscript;
 use crate::splicing::SpliceStrand;
 
@@ -181,12 +182,12 @@ impl CoverageAccumulator {
         }
     }
 
-    /// Fold a chromosome's pending spans once they outnumber its deltas (amortized `O(log B)` per span).
+    /// Fold a chromosome's pending spans once they reach a quarter of its deltas (`O(1)` amortized merge).
     fn compact_if_full(&mut self, cid: usize) {
         if let (Some(spans), Some(deltas)) = (
             self.chrom_spans.get_mut(cid),
             self.chrom_deltas.get_mut(cid),
-        ) && spans.len() >= self.compact_at.max(deltas.len())
+        ) && spans.len() >= self.compact_at.max(deltas.len() >> 2)
         {
             compact_deltas(deltas, spans);
         }
@@ -284,19 +285,18 @@ fn push_mate_spans(bucket: &mut Vec<u64>, mate: &MateAlignment, cuts: &[(u32, u3
 }
 
 /// Drain packed spans into `deltas`, keeping it sorted with one summed entry per boundary position.
-///
 /// Zero-net positions are kept, so any compaction schedule yields the exact one-shot delta list.
 fn compact_deltas(deltas: &mut Vec<(u32, i32, i32)>, spans: &mut Vec<u64>) {
-    deltas.reserve(spans.len() * 2);
+    let mut add = Vec::with_capacity(spans.len() * 2);
     for p in spans.drain(..) {
         let start = u32::try_from(p >> 32).unwrap_or(0);
-        let len = u32::try_from(p & END_MASK).unwrap_or(0);
-        let end = start.saturating_add(len);
+        let end = start.saturating_add(u32::try_from(p & END_MASK).unwrap_or(0));
         let q10 = i32::from((p & Q10_BIT) != 0);
-        deltas.push((start, 1, q10));
-        deltas.push((end, -1, -q10));
+        add.push((start, 1, q10));
+        add.push((end, -1, -q10));
     }
-    deltas.sort_unstable_by_key(|&(pos, _, _)| pos);
+    add.sort_unstable_by_key(|&(pos, _, _)| pos);
+    merge_sorted_into(deltas, &add, |e| e.0);
     deltas.dedup_by(|cur, last| {
         let same = cur.0 == last.0;
         if same {
