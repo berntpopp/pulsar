@@ -588,9 +588,14 @@ fn stream_align_and_write_outputs(
     let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
-    // Coverage/QC/VCF and SAM/BAM output of a chunk read only its pairs, mates and the reference.
+    // Splice/gene/coverage/QC/VCF recording and SAM/BAM output of a chunk read only its pairs, its
+    // mates and the reference and annotation, never the learned junctions, so chunk k-1 can be
+    // recorded while chunk k aligns.
     let mut sink = |index: &VariantSplicedIndex, chunk: &mut Vec<FastqPair>, mates: &[MatePair]| {
-        record_stream_chunk(&mut accs, index, chunk, mates);
+        rayon::join(
+            || stream.record_mates(index, mates, &spec.align_cfg),
+            || record_stream_chunk(&mut accs, index, chunk, mates),
+        );
         let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
         let names = (&chr_names[..], rg_id.as_deref());
         write_chunk_to_sam(sam_target, &mut sam_buf, chunk, mates, names)?;
@@ -607,7 +612,6 @@ fn stream_align_and_write_outputs(
             || align_stream_chunk(idx, chunk, &spec.align_cfg, bufs),
         );
         written?;
-        stream.record_mates(index, &mates, &spec.align_cfg);
         // Junctions learned here help later chunks only, so output is thread-count independent.
         // Two-pass keeps the pass-1 table fixed: re-counting the same fragments would double support.
         if !spec.two_pass {
