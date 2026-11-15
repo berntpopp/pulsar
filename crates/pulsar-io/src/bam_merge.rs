@@ -52,7 +52,7 @@ struct RunBatch {
     keys: Vec<RunKey>,
     recs: Group,
 }
-const RUN_BATCH: usize = 1_024;
+const RUN_BATCH: usize = 256; // x3 in flight per run: ~0.3 MB of 2x150 records
 type BatchRx = Receiver<io::Result<RunBatch>>;
 
 /// Inflate and parse run `path` into [`RunBatch`]es; the last one sent is empty (clean end).
