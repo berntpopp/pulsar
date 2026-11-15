@@ -104,12 +104,13 @@ type Pair = (
     [Vec<u8>; 2],
 );
 const HOT: [u32; 4] = [2_000, 6_000, 11_000, 16_000];
-/// Two random 100 kb contigs (with an `N` run) plus het SNPs inside the expressed "exons".
+/// Two random 100 kb contigs (with an `N` run and a soft-masked lowercase exon) plus het SNPs inside the expressed "exons".
 fn synth_genome(rng: &mut ChaCha8Rng) -> (Vec<IndexedChrom>, Vec<IndexSnp>) {
     let contigs: Vec<IndexContig> = (0..2)
         .map(|c| {
             let mut seq: Vec<u8> = (0..100_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
             seq[9_000..9_040].fill(b'N');
+            seq[6_200..6_600].make_ascii_lowercase();
             let name = format!("chr{c}");
             IndexContig { name, seq }
         })
@@ -123,17 +124,18 @@ fn synth_genome(rng: &mut ChaCha8Rng) -> (Vec<IndexedChrom>, Vec<IndexSnp>) {
         .collect();
     (VariantSplicedIndex::build(&contigs, &[], &[]).chroms, snps)
 }
-/// One mate: ref copy over `spans` with het alleles, 0.2% errors, and 3'-biased low-quality tails.
+/// One mate: ref copy over `spans` with het alleles, 0.2% errors, 3'-biased low-quality tails, and
+/// if `junk`, random soft-clip/indel records (bases then misalign: fine, the oracle shares parsing).
 fn synth_mate(
     rng: &mut ChaCha8Rng,
-    chr: (&IndexedChrom, u8),
+    (chr, is_rc, junk): ((&IndexedChrom, u8), bool, bool),
     spans: &[(u32, u32)],
     het: &[(u32, u8)],
-) -> (MateAlignment, [Vec<u8>; 2]) {
+) -> (MateAlignment, PackedRead2Bit, Vec<u8>) {
     let (mut seq, mut qual) = (Vec::new(), Vec::new());
     for &(s, e) in spans {
         for g in s..e {
-            let mut b = chr.0.ref_seq[g as usize];
+            let mut b = chr.0.ref_seq[g as usize].to_ascii_uppercase();
             if let Some(&(_, alt)) = het.iter().find(|h| h.0 == g) {
                 b = alt;
             } else if rng.gen_bool(0.002) {
@@ -147,17 +149,37 @@ fn synth_mate(
     }
     let sp = |&(s, e): &(u32, u32)| AlignedSpan::new(s, e, u16::try_from(e - s).unwrap());
     let tier = RealignTier::Tier0HammingVcf;
-    let mut m =
-        MateAlignment::single_span((chr.1, false, tier), (1, 1, 1, 0), (0, 150), sp(&spans[0]));
+    let mut clip = || {
+        if junk {
+            rng.gen_range(0..8u8).saturating_sub(5)
+        } else {
+            0
+        }
+    };
+    let clip = (clip(), 150 - clip());
+    let mut m = MateAlignment::single_span((chr.1, is_rc, tier), (1, 1, 1, 0), clip, sp(&spans[0]));
     for (i, s) in spans.iter().enumerate() {
         m.spans[i] = sp(s);
     }
     m.span_cnt = u8::try_from(spans.len()).unwrap();
     m.nh = if rng.gen_bool(0.05) { 2 } else { 1 };
-    (m, [seq, qual])
+    if junk && rng.gen_bool(0.1) {
+        (m.indel_r_pos, m.indel_delta) = (rng.gen_range(20..130), rng.gen_range(-3..=3));
+    }
+    let read = PackedRead2Bit::from_ascii(&seq, &qual);
+    if is_rc {
+        qual.reverse();
+        return (m, read.revcomp(), qual);
+    }
+    (m, read, qual)
 }
 /// A fragment: 70% from hot exons, 15% spliced R1, 5% unpaired, 2% mates on different contigs.
-fn synth_pair(rng: &mut ChaCha8Rng, chroms: &[IndexedChrom], snps: &[IndexSnp]) -> Pair {
+fn synth_pair(
+    rng: &mut ChaCha8Rng,
+    chroms: &[IndexedChrom],
+    snps: &[IndexSnp],
+    junk: bool,
+) -> Pair {
     let cid = rng.gen_range(0..2u8);
     let start = if rng.gen_bool(0.7) {
         HOT[rng.gen_range(0..4)] + rng.gen_range(0..1_200)
@@ -176,16 +198,15 @@ fn synth_pair(rng: &mut ChaCha8Rng, chroms: &[IndexedChrom], snps: &[IndexSnp]) 
     } else {
         vec![(start, start + 150)]
     };
-    let (m1, [s1, q1]) = synth_mate(rng, (&chroms[usize::from(cid)], cid), &r1_spans, &het);
+    let r1_rc = rng.gen_bool(0.5);
+    let chr1 = (&chroms[usize::from(cid)], cid);
+    let (m1, r1, q1) = synth_mate(rng, (chr1, r1_rc, junk), &r1_spans, &het);
     let cid2 = if rng.gen_bool(0.02) { cid ^ 1 } else { cid };
     let st2 = start + rng.gen_range(0..300);
     let chr2 = (&chroms[usize::from(cid2)], cid2);
-    let (mut m2, [s2, mut q2]) = synth_mate(rng, chr2, &[(st2, st2 + 150)], &het);
-    m2.is_rc = true;
-    let r2 = PackedRead2Bit::from_ascii(&s2, &q2).revcomp();
-    q2.reverse();
+    let (m2, r2, q2) = synth_mate(rng, (chr2, !r1_rc, junk), &[(st2, st2 + 150)], &het);
     let m2 = (!rng.gen_bool(0.05)).then_some(m2);
-    (m1, m2, [PackedRead2Bit::from_ascii(&s1, &q1), r2], [q1, q2])
+    (m1, m2, [r1, r2], [q1, q2])
 }
 /// Pre-fix `observe_pair`: hash every HQ base, ref-matching or not (the byte-identity oracle).
 fn oracle_counts(
@@ -273,7 +294,7 @@ fn vcf_is_byte_identical_to_hashing_every_base() {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let (chroms, snps) = synth_genome(&mut rng);
         let pairs: Vec<Pair> = (0..1_500)
-            .map(|_| synth_pair(&mut rng, &chroms, &snps))
+            .map(|_| synth_pair(&mut rng, &chroms, &snps, true))
             .collect();
         let contigs: Vec<(String, usize)> = chroms
             .iter()
@@ -308,7 +329,7 @@ fn denovo_memory_tracks_alt_sites_not_covered_bases() {
     let mut rng = ChaCha8Rng::seed_from_u64(7);
     let (chroms, snps) = synth_genome(&mut rng);
     let pairs: Vec<Pair> = (0..4_000)
-        .map(|_| synth_pair(&mut rng, &chroms, &snps))
+        .map(|_| synth_pair(&mut rng, &chroms, &snps, false))
         .collect();
     let mut acc = ShortReadVcfAccumulator::new();
     observe_all(&mut acc, &chroms, &pairs);
