@@ -114,17 +114,40 @@ impl<V: SumValue> PosSums<V> {
         self.chroms.len()
     }
 
-    /// Non-zero sums of chromosome `cid`, sorted by position (one chromosome is copied at a time).
-    pub(crate) fn chrom_sorted(&self, cid: usize) -> Vec<(u32, V)> {
-        let Some(c) = self.chroms.get(cid) else {
-            return Vec::new();
-        };
-        let mut c = ChromSums {
-            sorted: c.sorted.clone(),
-            pending: c.pending.clone(),
-        };
-        c.fold();
-        c.sorted
+    /// Non-zero sums of chromosome `cid` in position order; copies only the pending buffer
+    /// (at most a quarter of the chromosome), so chromosomes can be walked in parallel.
+    pub(crate) fn chrom_iter(&self, cid: usize) -> impl Iterator<Item = (u32, V)> + '_ {
+        let (run, mut add) = self.chroms.get(cid).map_or((&[][..], Vec::new()), |c| {
+            (&c.sorted[..], c.pending.clone())
+        });
+        add.sort_unstable_by_key(|e| e.0);
+        let (mut run, mut add) = (run.iter().copied().peekable(), add.into_iter().peekable());
+        std::iter::from_fn(move || {
+            loop {
+                let take_add = match (run.peek(), add.peek()) {
+                    (None, None) => return None,
+                    (Some(r), Some(a)) => a.0 < r.0,
+                    (r, _) => r.is_none(),
+                };
+                let mut e = if take_add { add.next() } else { run.next() }?;
+                while let Some(x) = run.next_if(|x| x.0 == e.0) {
+                    e.1.add(x.1);
+                }
+                while let Some(x) = add.next_if(|x| x.0 == e.0) {
+                    e.1.add(x.1);
+                }
+                if e.1 != V::default() {
+                    return Some(e);
+                }
+            }
+        })
+    }
+
+    /// Every stored value of chromosome `cid` (unordered, uncoalesced): for order-free totals.
+    pub(crate) fn raw_values(&self, cid: usize) -> impl Iterator<Item = V> + '_ {
+        let c = self.chroms.get(cid);
+        let (run, add) = c.map_or((&[][..], &[][..]), |c| (&c.sorted[..], &c.pending[..]));
+        run.iter().chain(add).map(|e| e.1)
     }
 
     /// Bytes of the stored entries (sorted + pending).
@@ -166,11 +189,7 @@ mod tests {
         want.retain(|_, v| *v != 0);
         let got: BTreeMap<(u8, u32), i32> = (0..a.n_chroms())
             .zip(0u8..)
-            .flat_map(|(c, c8)| {
-                a.chrom_sorted(c)
-                    .into_iter()
-                    .map(move |(p, v)| ((c8, p), v))
-            })
+            .flat_map(|(c, c8)| a.chrom_iter(c).map(move |(p, v)| ((c8, p), v)))
             .collect();
         assert_eq!(got, want);
     }
