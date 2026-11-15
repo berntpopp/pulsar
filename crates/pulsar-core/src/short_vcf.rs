@@ -307,7 +307,7 @@ impl ShortReadVcfAccumulator {
         for (k, &d) in &self.ref_deltas {
             diff[keys.partition_point(|c| c < k)] += i64::from(d);
         }
-        let (mut out, mut ref_depth) = (Vec::with_capacity(keys.len()), 0i64);
+        let (mut out, mut ref_depth) = (Vec::with_capacity(self.target_sites.len()), 0i64);
         for (&key, d) in keys.iter().zip(diff) {
             ref_depth += d;
             let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
