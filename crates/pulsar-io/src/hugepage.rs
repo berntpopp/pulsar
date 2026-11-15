@@ -436,7 +436,11 @@ fn open_pidx(path: &Path) -> io::Result<(File, PidxHeader, (usize, usize, usize)
 pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
     const PIECE: usize = 1 << 16;
     let (file, _, (n_pri, n_ov, n_blk)) = open_pidx(path)?;
-    if block_counts.iter().sum::<usize>() != n_blk {
+    if block_counts
+        .iter()
+        .try_fold(0usize, |a, &n| a.checked_add(n))
+        != Some(n_blk)
+    {
         return Err(invalid_pidx("mismatched .pidx reference block count"));
     }
     let blk_sz = size_of::<RefAltCacheBlock>();

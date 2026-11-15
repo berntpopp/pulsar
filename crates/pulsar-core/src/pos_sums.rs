@@ -102,7 +102,7 @@ impl<V: SumValue> PosSums<V> {
 
     /// Add every entry of `other`.
     pub(crate) fn merge(&mut self, other: &Self) {
-        for (cid, c) in (0u8..).zip(&other.chroms) {
+        for (cid, c) in (0..=u8::MAX).zip(&other.chroms) {
             for &(pos, v) in c.sorted.iter().chain(&c.pending) {
                 self.add((cid, pos), v);
             }
@@ -143,13 +143,6 @@ impl<V: SumValue> PosSums<V> {
         })
     }
 
-    /// Every stored value of chromosome `cid` (unordered, uncoalesced): for order-free totals.
-    pub(crate) fn raw_values(&self, cid: usize) -> impl Iterator<Item = V> + '_ {
-        let c = self.chroms.get(cid);
-        let (run, add) = c.map_or((&[][..], &[][..]), |c| (&c.sorted[..], &c.pending[..]));
-        run.iter().chain(add).map(|e| e.1)
-    }
-
     /// Bytes of the stored entries (sorted + pending).
     #[cfg(test)]
     pub(crate) fn entry_bytes(&self) -> usize {
@@ -188,9 +181,17 @@ mod tests {
         a.merge(&b);
         want.retain(|_, v| *v != 0);
         let got: BTreeMap<(u8, u32), i32> = (0..a.n_chroms())
-            .zip(0u8..)
+            .zip(0..=u8::MAX)
             .flat_map(|(c, c8)| a.chrom_iter(c).map(move |(p, v)| ((c8, p), v)))
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn merge_reaches_chromosome_255() {
+        let (mut a, mut b) = (PosSums::<i32>::default(), PosSums::default());
+        b.add((u8::MAX, 7), 3);
+        a.merge(&b);
+        assert_eq!(a.chrom_iter(255).collect::<Vec<_>>(), [(7, 3)]);
     }
 }

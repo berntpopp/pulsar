@@ -320,21 +320,12 @@ impl ShortReadVcfAccumulator {
             .map_or(0, |(k, _)| usize::from(k.0) + 1);
         let n = n_target
             .max(self.site_counts.n_chroms())
-            .max(self.ref_deltas.n_chroms())
-            .min(256);
-        // Ref depth entering each chromosome: all deltas of the earlier ones (0 unless a run
-        // spilled past its last site), exactly as one genome-wide prefix sum.
-        let totals: Vec<i64> = (0..n)
-            .into_par_iter()
-            .map(|c| self.ref_deltas.raw_values(c).map(i64::from).sum())
-            .collect();
-        let carry: Vec<i64> = totals
-            .iter()
-            .scan(0i64, |acc, &t| Some(std::mem::replace(acc, *acc + t)))
-            .collect();
+            .max(self.ref_deltas.n_chroms());
+        // A ref run's `+1`/`-1` share one chromosome, so each chromosome starts at ref depth 0
+        // and chromosomes finish independently (concatenated in order).
         let per_chrom: Vec<Vec<ShortVcfRecord>> = (0..n)
             .into_par_iter()
-            .map(|c| self.chrom_records(chroms, c, carry[c], cfg))
+            .map(|c| self.chrom_records(chroms, c, cfg))
             .collect();
         per_chrom.concat()
     }
@@ -342,20 +333,25 @@ impl ShortReadVcfAccumulator {
         &self,
         chroms: &[IndexedChrom],
         cid: usize,
-        mut ref_depth: i64,
         cfg: &ShortVcfConfig,
     ) -> Vec<ShortVcfRecord> {
-        let c8 = u8::try_from(cid).unwrap_or(u8::MAX);
+        let Ok(c8) = u8::try_from(cid) else {
+            return Vec::new();
+        };
         let mut sites = self.site_counts.chrom_iter(cid).peekable();
         let mut deltas = self.ref_deltas.chrom_iter(cid).peekable();
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
-        let targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX));
-        let mut keys: Vec<u32> = targets.map(|(k, _)| k.1).collect();
-        keys.extend(self.site_counts.chrom_iter(cid).map(|e| e.0));
-        keys.sort_unstable();
-        keys.dedup();
-        let mut out = Vec::new();
-        for pos in keys {
+        let mut targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX)).peekable();
+        let (mut out, mut ref_depth) = (Vec::new(), 0i64);
+        loop {
+            // next key: the smaller of the next site and the next target position
+            let pos = match (sites.peek(), targets.peek()) {
+                (None, None) => break,
+                (Some(s), Some((t, _))) => s.0.min(t.1),
+                (Some(s), None) => s.0,
+                (None, Some((t, _))) => t.1,
+            };
+            let _ = targets.next_if(|(t, _)| t.1 == pos);
             // ref depth at `pos` = sum of the ref-run deltas at or before it
             while let Some((_, d)) = deltas.next_if(|e| e.0 <= pos) {
                 ref_depth += i64::from(d);
