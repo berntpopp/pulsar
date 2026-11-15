@@ -42,6 +42,7 @@ pub mod quant_outrider;
 mod quant_vcf_ase;
 pub mod realign;
 mod realign_myers;
+mod realign_split;
 mod realign_tier0;
 mod realign_tiled;
 pub mod seq;

@@ -3,6 +3,7 @@ use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -141,6 +142,12 @@ pub fn compute_diploid_genotype_likelihoods(
     sorted.sort_unstable();
     ([HomRef, Het, HomAlt][best], sorted[1].min(99), pl)
 }
+/// One pair for [`ShortReadVcfAccumulator::observe_pairs`]: `(m1, m2)`, `(r1, r2)`, `(q1, q2)`.
+pub type VcfPairObs<'a> = (
+    (Option<&'a MateAlignment>, Option<&'a MateAlignment>),
+    (&'a PackedRead2Bit, &'a PackedRead2Bit),
+    (&'a [u8], &'a [u8]),
+);
 /// Streaming short-read allele accumulator supporting target SNP panels and de novo SNV discovery.
 #[derive(Debug, Default, Clone)]
 pub struct ShortReadVcfAccumulator {
@@ -248,6 +255,28 @@ impl ShortReadVcfAccumulator {
         }
         self.flush_run(cid2, run);
     }
+    /// [`Self::observe_pair`] for pairs `0..len` (`get(i)` yields pair `i`), in parallel shards of
+    /// 1,024 pairs merged in order; counts are integer sums, so identical to the serial loop.
+    pub fn observe_pairs<'a, F>(&mut self, chroms: &[IndexedChrom], len: usize, get: F)
+    where
+        F: Fn(usize) -> VcfPairObs<'a> + Sync,
+    {
+        const SHARD: usize = 1_024;
+        let shards: Vec<Self> = (0..len.div_ceil(SHARD))
+            .into_par_iter()
+            .map(|k| {
+                let mut s = Self::with_config(&self.cfg);
+                for i in k * SHARD..len.min((k + 1) * SHARD) {
+                    let (m, r, q) = get(i);
+                    s.observe_pair(chroms, m, r, q);
+                }
+                s
+            })
+            .collect();
+        for s in shards {
+            self.merge(s);
+        }
+    }
     /// Count one HQ base: non-ref into `site_counts`; ref extends the ascending run `(first, last)`.
     fn count_base(
         &mut self,
@@ -301,27 +330,32 @@ impl ShortReadVcfAccumulator {
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
         let mut keys = Vec::with_capacity(self.site_counts.len() + self.target_sites.len());
         keys.extend(self.site_counts.keys().chain(self.target_sites.keys()));
-        keys.sort_unstable();
+        keys.par_sort_unstable(); // unique after dedup, so the same order as a serial sort
         keys.dedup();
         // Each ref run's `+1`/`-1` pair lands on the first key at/after its bound, so sums stay exact.
-        let mut diff = vec![0i64; keys.len() + 1];
-        for (k, &d) in &self.ref_deltas {
-            diff[keys.partition_point(|c| c < k)] += i64::from(d);
+        let mut deltas: Vec<_> = self.ref_deltas.iter().map(|(k, d)| (*k, *d)).collect();
+        deltas.par_sort_unstable_by_key(|e| e.0); // unique keys: same order as a serial sort
+        let (mut depth, mut slot) = (vec![0i64; keys.len() + 1], 0usize);
+        for (k, d) in deltas {
+            slot += keys[slot..].partition_point(|c| *c < k); // deltas ascend: walk forward
+            depth[slot] += i64::from(d);
         }
-        let (mut out, mut ref_depth) = (Vec::with_capacity(self.target_sites.len()), 0i64);
-        for (&key, d) in keys.iter().zip(diff) {
-            ref_depth += d;
-            let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
-            if let Some(i) = ref_idx(chroms, key) {
-                counts[i] = u32::try_from(ref_depth).unwrap_or(u32::MAX);
-            }
-            if let Some(&alleles) = self.target_sites.get(&key) {
-                out.push(target_record(key, alleles, counts, cfg));
-            } else if let Some(rec) = build_denovo_record(chroms, key, counts, cfg) {
-                out.push(rec);
-            }
+        for i in 1..depth.len() {
+            depth[i] += depth[i - 1]; // prefix sums: the ref depth at each key
         }
-        out
+        // Sites are independent once their depth is known; `collect` keeps them in key order.
+        (keys.par_iter().zip(&depth[..keys.len()]))
+            .filter_map(|(&key, &depth)| {
+                let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
+                if let Some(i) = ref_idx(chroms, key) {
+                    counts[i] = u32::try_from(depth).unwrap_or(u32::MAX);
+                }
+                match self.target_sites.get(&key) {
+                    Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
+                    None => build_denovo_record(chroms, key, counts, cfg),
+                }
+            })
+            .collect()
     }
     fn collect_mate_bases(
         &self,

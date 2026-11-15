@@ -1,14 +1,14 @@
 //! Per-run provenance sidecar (`<out>.prov.json`), resolved config writer (`<out>.config.toml`),
 //! `@PG` header formatter, and dirty-tree benchmark guard (`#17`, `#19`).
 
-use pulsar_core::config::{PulsarConfig, sha256_compress, sha256_hex};
+use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
 use serde_json::{Value, json};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Return `(git_sha, git_dirty)` from the live repository or compile-time fallback.
@@ -61,60 +61,93 @@ pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String 
 }
 
 fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let mut buf = vec![0u8; 65_536];
-    let mut tail = [0u8; 64];
-    let (mut tail_len, mut total_bytes) = (0usize, 0u64);
+    let (mut sha, mut buf) = (Sha256::default(), vec![0u8; 65_536]);
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match reader.read(&mut buf)? {
+            0 => return Ok(sha.finish()),
+            n => sha.update(&buf[..n]),
         }
-        total_bytes += n as u64;
-        let mut slice = &buf[..n];
-        if tail_len > 0 {
-            let take = (64 - tail_len).min(slice.len());
-            tail[tail_len..tail_len + take].copy_from_slice(&slice[..take]);
-            tail_len += take;
-            slice = &slice[take..];
-            if tail_len < 64 {
-                continue;
-            }
-            sha256_compress(&mut state, &tail);
-        }
-        let (chunks, rem) = slice.as_chunks::<64>();
-        for blk in chunks {
-            sha256_compress(&mut state, blk);
-        }
-        tail[..rem.len()].copy_from_slice(rem);
-        tail_len = rem.len();
     }
-    let mut pad = [0u8; 128];
-    pad[..tail_len].copy_from_slice(&tail[..tail_len]);
-    pad[tail_len] = 0x80;
-    let pad_total = if tail_len < 56 { 64 } else { 128 };
-    pad[pad_total - 8..pad_total].copy_from_slice(&(total_bytes * 8).to_be_bytes());
-    for blk in pad[..pad_total].as_chunks::<64>().0 {
-        sha256_compress(&mut state, blk);
-    }
-    let mut out = String::with_capacity(64);
-    for w in state {
-        let _ = write!(out, "{w:08x}");
-    }
-    Ok((out, total_bytes))
 }
 
-/// Keyed by canonical path, so a sidecar's relative paths never match files in another cwd (#350).
-type ProvDigestCache = Vec<(PathBuf, u64, String, SystemTime)>;
+/// `(canonical path, bytes, sha256, mtime it is valid up to)`; keyed by canonical path, so a
+/// sidecar's relative paths never match files in another cwd (#350).
+pub(crate) type DigestEntry = (PathBuf, u64, String, SystemTime);
+pub(crate) type ProvDigestCache = Vec<DigestEntry>;
+/// Digests computed during the run: `(inputs, outputs)`.
+pub(crate) type PreDigests<'a> = (&'a [DigestEntry], &'a [DigestEntry]);
+
+/// Hash the regular-file `inputs` in the background on up to `workers` OS threads (not the Rayon
+/// pool, which is aligning), so the end-of-run sidecar re-hashes only files that changed since;
+/// this moves a multi-GB index / FASTQ digest off the critical path. `/dev` paths are never read.
+/// `None` if no thread could be started (everything is then hashed at the end, as before).
+pub(crate) fn spawn_input_digests(
+    inputs: &[&Path],
+    workers: usize,
+) -> Option<std::thread::JoinHandle<ProvDigestCache>> {
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(inputs.len());
+    for p in inputs.iter().filter(|p| !p.starts_with("/dev")) {
+        if !paths.iter().any(|q| q == p) {
+            paths.push(p.to_path_buf());
+        }
+    }
+    let job = move || {
+        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let (cache, next) = (load_prov_digest_cache(&refs), AtomicUsize::new(0));
+        let work = || -> ProvDigestCache {
+            let mine = std::iter::from_fn(|| refs.get(next.fetch_add(1, Ordering::Relaxed)));
+            mine.filter_map(|p| prehash_entry(p, &cache)).collect()
+        };
+        std::thread::scope(|s| {
+            let n = workers.clamp(1, refs.len().max(1));
+            let hs: Vec<_> = (1..n)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+                .collect();
+            let mut out = work(); // this thread works too, so a failed spawn only slows hashing
+            out.extend(hs.into_iter().filter_map(|h| h.join().ok()).flatten());
+            out
+        })
+    };
+    std::thread::Builder::new().spawn(job).ok()
+}
+
+/// Keep in-run digest entries only while their file has exactly the size and mtime it was hashed
+/// at (a same-size replacement with an older mtime would pass the sidecar cache's `<=` check).
+pub(crate) fn still_valid(mut entries: ProvDigestCache) -> ProvDigestCache {
+    entries.retain(|(p, bytes, _, mtime)| {
+        fs::metadata(p).is_ok_and(|m| m.len() == *bytes && m.modified().ok() == Some(*mtime))
+    });
+    entries
+}
+
+/// Digest `(sha256, bytes)` of `path` computed while writing it, as a cache entry valid while the
+/// file keeps that size and its current mtime.
+pub(crate) fn written_digest_entry(
+    path: &Path,
+    (sha, bytes): (String, u64),
+) -> Option<DigestEntry> {
+    let meta = fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() == bytes)?;
+    Some((
+        fs::canonicalize(path).ok()?,
+        bytes,
+        sha,
+        meta.modified().ok()?,
+    ))
+}
+
+/// Digest of `path` valid while it keeps its size and pre-hash mtime; `None` when the sidecar
+/// cache already has it, or it is not a regular file (the end-of-run digest then reports it).
+fn prehash_entry(path: &Path, cache: &[DigestEntry]) -> Option<DigestEntry> {
+    let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
+    let (mtime, canon) = (meta.modified().ok()?, fs::canonicalize(path).ok()?);
+    if (cache.iter()).any(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm) {
+        return None;
+    }
+    let (sha, bytes) = fs::File::open(path).and_then(sha256_reader).ok()?;
+    (bytes == meta.len()).then_some((canon, bytes, sha, mtime))
+}
 
 fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
     let mut cache = Vec::new();
@@ -168,7 +201,7 @@ fn prov_item(item: &Value) -> Option<(&str, u64, &str)> {
 }
 
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
-fn digest_file(path: &Path, cache: &[(PathBuf, u64, String, SystemTime)]) -> Option<Value> {
+fn digest_file(path: &Path, cache: &[DigestEntry]) -> Option<Value> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -331,7 +364,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
     }
     write_provenance_sidecars_with_io(
         path,
-        io_paths,
+        (io_paths.0, io_paths.1, (&[], &[])),
         subcommand,
         &resolved,
         (started_unix, wall_s),
@@ -369,8 +402,13 @@ pub(crate) fn validate_rg_line(rg: &str) -> Result<(), String> {
 }
 
 /// SHA-256 `inputs` (reusing sidecar digests) and `outputs` concurrently; each file is one serial stream.
-fn digest_inputs_and_outputs(in_paths: &[&Path], out_paths: &[&Path]) -> (Vec<Value>, Vec<Value>) {
-    let cache = load_prov_digest_cache(in_paths);
+fn digest_inputs_and_outputs(
+    in_paths: &[&Path],
+    out_paths: &[&Path],
+    (in_pre, out_pre): PreDigests<'_>,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut cache = load_prov_digest_cache(in_paths);
+    cache.extend_from_slice(in_pre);
     pulsar_core::index::rayon::join(
         || {
             in_paths
@@ -381,16 +419,17 @@ fn digest_inputs_and_outputs(in_paths: &[&Path], out_paths: &[&Path]) -> (Vec<Va
         || {
             out_paths
                 .par_iter()
-                .filter_map(|p| digest_file(p, &[]))
+                .filter_map(|p| digest_file(p, out_pre))
                 .collect()
         },
     )
 }
 
-/// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs` (`#271`).
+/// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs`
+/// (`#271`); `pre` holds input and output digests already computed (see [`spawn_input_digests`]).
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
-    (input_list, extra_outputs): (&[PI], &[PO]),
+    (input_list, extra_outputs, pre): (&[PI], &[PO], PreDigests<'_>),
     hypothesis_id: &str,
     cfg: &PulsarConfig,
     (started_unix_s, wall_s): (u64, f64),
@@ -418,7 +457,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         }
     }
     let t_dig = Instant::now();
-    let (inputs, outputs) = digest_inputs_and_outputs(&in_paths, &out_paths);
+    let (inputs, outputs) = digest_inputs_and_outputs(&in_paths, &out_paths, pre);
     let digest_s = t_dig.elapsed().as_secs_f64();
     let ended_unix_s = current_unix_secs().max(started_unix_s);
     let args: Vec<String> = std::env::args().collect();
@@ -479,7 +518,8 @@ mod tests {
         fs::write(&out1, b"sam_payload")?;
         fs::write(&out2, b"tsv_payload")?;
         let cfg = PulsarConfig::default();
-        write_provenance_sidecars_with_io(&out1, (&[&inp1], &[&out2]), "align", &cfg, (100, 0.25))?;
+        let io = (&[&inp1][..], &[&out2][..], (&[][..], &[][..]));
+        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25))?;
         let prov: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("out1.sam.prov.json"))?)
                 .map_err(io::Error::other)?;
@@ -492,6 +532,52 @@ mod tests {
             prov["pulsar"]["cargo_lock_sha256"].as_str(),
             Some("unknown")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn background_input_digests_are_reused_until_the_file_changes() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_prov_pre_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let (fa, fifo_like) = (dir.join("ref.fa"), Path::new("/dev/null"));
+        fs::write(&fa, b">c\nacgt\n")?;
+        let pre = spawn_input_digests(&[&fa, &fa, fifo_like], 2)
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let sha = |v: Option<Value>| v.map(|v| v["sha256"].clone());
+        let want = json!(sha256_hex(b">c\nacgt\n"));
+        assert_eq!(pre.len(), 1, "deduplicated, /dev skipped");
+        assert_eq!(sha(digest_file(&fa, &pre)), Some(want));
+        fs::write(&fa, b">c\nacgtacgt\n")?; // changed after the prehash: digested afresh
+        let got = sha(digest_file(&fa, &pre));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(json!(sha256_hex(b">c\nacgtacgt\n"))));
+        Ok(())
+    }
+
+    #[test]
+    fn written_digest_is_trusted_only_for_the_size_it_was_hashed_at() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_prov_out_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let bam = dir.join("x.bam");
+        fs::write(&bam, b"bgzf")?;
+        assert!(
+            written_digest_entry(&bam, ("w".to_owned(), 5)).is_none(),
+            "size mismatch"
+        );
+        let entry = written_digest_entry(&bam, ("w".to_owned(), 4))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let sha = |c: &[DigestEntry]| digest_file(&bam, c).map(|v| v["sha256"].clone());
+        assert_eq!(
+            sha(&entry),
+            Some(json!("w")),
+            "no second pass over the output"
+        );
+        fs::write(&bam, b"bgzf+")?;
+        let got = sha(&entry);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(json!(sha256_hex(b"bgzf+"))));
         Ok(())
     }
 

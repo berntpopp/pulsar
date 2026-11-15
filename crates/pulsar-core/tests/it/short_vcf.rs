@@ -52,3 +52,50 @@ fn overlapping_mates_count_once_and_higher_quality_wins_disagreements() {
     assert_eq!(counts_at_snp(true, false, (37, 37)), (0, 0, 0));
     assert_eq!(counts_at_snp(false, true, (30, 37)), (0, 0, 0));
 }
+
+/// Parallel-shard `observe_pairs` must count exactly what serial `observe_pair` counts.
+#[test]
+fn observe_pairs_matches_serial_observe_pair() {
+    let seq: Vec<u8> = (0..2_000usize)
+        .map(|i| b"ACGT"[(i * 7 + (i >> 2)) % 4])
+        .collect();
+    let contig = IndexContig {
+        name: "chr1".into(),
+        seq: seq.clone(),
+    };
+    let chroms = VariantSplicedIndex::build(&[contig], &[], &[]).chroms;
+    let tier = RealignTier::Tier0HammingVcf;
+    let read = |s: usize, i: usize| {
+        let mut r = seq[s..s + 80].to_vec();
+        for g in (s..s + 80).filter(|g| g.is_multiple_of(97) && !i.is_multiple_of(3)) {
+            r[g - s] = if r[g - s] == b'A' { b'G' } else { b'A' }; // het-like alt sites
+        }
+        let q = vec![b'5' + u8::try_from(i % 21).unwrap_or(0); 80];
+        (PackedRead2Bit::from_ascii(&r, &q), q)
+    };
+    let mate = |s: usize, rc| {
+        let s = u32::try_from(s).unwrap_or(0);
+        let sp = AlignedSpan::new(s, s + 80, 80);
+        MateAlignment::single_span((0, rc, tier), (1, 1, 1, 0), (0, 80), sp)
+    };
+    let pairs: Vec<_> = (0..5_000usize)
+        .map(|i| {
+            let (s1, s2) = ((i * 37) % 1_800, (i * 37 + 40) % 1_800);
+            let ((r1, q1), (r2, q2)) = (read(s1, i), read(s2, i + 1));
+            (mate(s1, false), mate(s2, true), r1, r2.revcomp(), q1, q2)
+        })
+        .collect();
+    let mut serial = ShortReadVcfAccumulator::new();
+    for (m1, m2, r1, r2, q1, q2) in &pairs {
+        serial.observe_pair(&chroms, (Some(m1), Some(m2)), (r1, r2), (q1, q2));
+    }
+    let mut par = ShortReadVcfAccumulator::new();
+    par.observe_pairs(&chroms, pairs.len(), |i| {
+        let (m1, m2, r1, r2, q1, q2) = &pairs[i];
+        ((Some(m1), Some(m2)), (r1, r2), (&q1[..], &q2[..]))
+    });
+    let cfg = ShortVcfConfig::default();
+    let want = serial.finish(&chroms, &cfg);
+    assert!(want.len() > 10, "fixture must produce calls");
+    assert_eq!(par.finish(&chroms, &cfg), want);
+}
