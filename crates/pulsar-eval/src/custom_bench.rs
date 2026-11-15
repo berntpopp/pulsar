@@ -18,7 +18,7 @@ use pulsar_core::coverage::{
 };
 use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::QcAccumulator;
-use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
+use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig, format_short_read_vcf};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
@@ -369,7 +369,10 @@ type StreamAccumulators = (
     Option<ShortReadVcfAccumulator>,
 );
 
-type StreamOut = (AlignBatchSummary, StreamAccumulators);
+type StreamOut = (
+    (AlignBatchSummary, Vec<GeneQuantRecord>),
+    StreamAccumulators,
+);
 
 fn init_stream_accumulators(
     spec: &CustomGenomeBenchSpec,
@@ -555,6 +558,7 @@ fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
     snps: &[IndexSnp],
+    quant: GeneQuantIndex,
 ) -> Result<StreamOut, EvalError> {
     let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     let rg_id = rg.and_then(extract_rg_id);
@@ -573,7 +577,7 @@ fn stream_align_and_write_outputs(
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let mut accs = init_stream_accumulators(spec, index, snps);
     let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
-    let mut stream = PairedStreamState::new(&spec.align_cfg);
+    let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
@@ -613,7 +617,7 @@ fn stream_align_and_write_outputs(
     }
     // Freeing up to 25M buffered pairs (3 heap blocks each) takes seconds; do it off the critical path.
     std::thread::spawn(move || drop((bam_state.0, bam_state.1)));
-    Ok((stream.finish(index, &spec.align_cfg), accs))
+    Ok((stream.finish_with_gene_quant(index, &spec.align_cfg), accs))
 }
 
 fn write_monorail_coverage_and_qc(
@@ -774,12 +778,12 @@ pub fn run_custom_genome_benchmark(
         spec.prebuilt_pidx.as_deref(),
         (spec.primary_only, spec.low_mem),
     )?;
+    let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let (summary, accs) = stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps)?;
+    let ((summary, q_recs), accs) =
+        stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
-    let q_recs =
-        GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs).quantify_batch(&summary);
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
     if let Some(cnt_p) = &spec.out_counts {
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();

@@ -19,6 +19,7 @@ use crate::aligner_verify::{
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
+use crate::quant::{GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::quant_vcf_ase::record_vcf_snp_obs;
@@ -146,6 +147,7 @@ pub struct PairedStreamState(
     Vec<SpliceTensorShard>,
     BatchCounters,
     Vec<Option<FragmentLocus>>,
+    Option<(GeneQuantIndex, GeneFragmentCounts)>, // folds `loci` per chunk instead of buffering
 );
 
 impl PairedStreamState {
@@ -158,7 +160,16 @@ impl PairedStreamState {
             (0..STREAM_MERGE_PARTS).map(shard).collect(),
             BatchCounters::default(),
             Vec::new(),
+            None,
         )
+    }
+
+    /// As [`Self::new`], but fold gene counts per chunk instead of buffering one locus per pair.
+    #[must_use]
+    pub fn with_gene_quant(cfg: &AlignConfig, quant: GeneQuantIndex) -> Self {
+        let mut st = Self::new(cfg);
+        st.3 = Some((quant, GeneFragmentCounts::default()));
+        st
     }
 
     /// Align `pairs` in parallel and record fragment observations into the streaming summary state.
@@ -219,6 +230,10 @@ impl PairedStreamState {
             self.1.merge_from(counts);
             self.2.extend(sub_loci);
         }
+        if let Some((quant, counts)) = &mut self.3 {
+            quant.fold_loci(counts, &self.2);
+            self.2.clear();
+        }
     }
 
     /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
@@ -233,6 +248,22 @@ impl PairedStreamState {
             first.1 = self.1;
         }
         finalize_batch_summary(index, self.2, workers, cfg)
+    }
+
+    /// [`Self::finish`] plus the gene records of [`Self::with_gene_quant`] (empty without it).
+    #[must_use]
+    pub fn finish_with_gene_quant(
+        mut self,
+        index: &VariantSplicedIndex,
+        cfg: &AlignConfig,
+    ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
+        let quant = self.3.take();
+        let mut summary = self.finish(index, cfg);
+        let recs = quant.map_or_else(Vec::new, |(quant, counts)| {
+            summary.total_fragments = counts.fragments;
+            quant.quantify_counts(counts, &summary)
+        });
+        (summary, recs)
     }
 }
 
@@ -297,7 +328,7 @@ fn finalize_batch_summary(
         }
         shards.push(shard);
     }
-    let tensor = reduce_splice_shards(&shards);
+    let tensor = reduce_splice_shards(shards);
     (out.jaccard_rows, out.outrigger_events) = rayon::join(
         || {
             let keys = annotated_intron_keys(index, &tensor);
@@ -636,6 +667,7 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
 
 #[cfg(test)]
 mod tests {
+    mod stream_quant;
     use super::*;
     use crate::aligner::{IndexContig, IndexTranscript};
     use crate::splicing::JunctionAcc;
