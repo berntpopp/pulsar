@@ -167,3 +167,47 @@ fn disjoint_reduce_allocates_no_second_tile_copy() {
     assert_eq!((new.cov_tiles.len(), new_fresh), (in_tiles, 0));
     assert_eq!(old_fresh, in_tiles);
 }
+
+/// `unsplit_at` is the true prefix-summed coverage at every position, whatever `TILE_SHIFT` is:
+/// spans crossing many tiles, tile edges, and untouched tiles all match a flat per-position sum.
+#[test]
+fn unsplit_at_equals_flat_prefix_coverage() {
+    let input = shards(11, false);
+    let mut flat = std::collections::BTreeMap::<(u8, u32), i64>::new();
+    for sh in &input {
+        for (&(c, t), tile) in &sh.delta_tiles {
+            for (i, &d) in (0u32..).zip(tile).filter(|&(_, &d)| d != 0) {
+                *flat.entry((c, (t << TILE_SHIFT) + i)).or_default() += i64::from(d);
+            }
+        }
+    }
+    // (chrom, pos, coverage from pos on) at every delta position, in order
+    let mut run = (u8::MAX, 0i64);
+    let steps: Vec<(u8, u32, i64)> = flat
+        .iter()
+        .map(|(&(c, p), &d)| {
+            run = (c, if run.0 == c { run.1 + d } else { d });
+            (c, p, run.1)
+        })
+        .collect();
+    let red = reduce_splice_shards(input);
+    let mut rng = ChaCha8Rng::seed_from_u64(3);
+    let probes: Vec<(u8, u32)> = flat
+        .keys()
+        .flat_map(|&(c, p)| [(c, p.saturating_sub(1)), (c, p), (c, p + 1)])
+        .chain((0..2_000).map(|_| (rng.gen_range(0..4u8), rng.gen_range(0..320_000u32))))
+        .collect();
+    for (c, p) in probes {
+        let i = steps.partition_point(|&(sc, sp, _)| (sc, sp) <= (c, p));
+        let want = if i > 0 && steps[i - 1].0 == c {
+            steps[i - 1].2
+        } else {
+            0
+        };
+        assert_eq!(
+            i64::from(red.unsplit_at(c, p)),
+            want.max(0),
+            "chrom {c} pos {p}"
+        );
+    }
+}

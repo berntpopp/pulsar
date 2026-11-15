@@ -25,8 +25,9 @@ mod reduce_tests;
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
 
-/// Sparse `unsplit_delta` tile width (`1,024` bp = `4 KiB` L1d-resident slab per active exon cluster).
-const TILE_SHIFT: u32 = 10;
+/// Sparse `unsplit_delta` tile width (`64` bp = `256 B`): small tiles keep sparsely covered loci
+/// cheap (`1,024` bp tiles cost `+1.1 GB` peak at 10M pairs); `unsplit_at` is exact for any width.
+const TILE_SHIFT: u32 = 6;
 const TILE_LEN: usize = 1 << TILE_SHIFT;
 const TILE_MASK: u32 = (1 << TILE_SHIFT) - 1;
 

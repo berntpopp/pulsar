@@ -2,7 +2,8 @@
 # run.sh plus /proc/<pid>/smaps_rollup every 5 s (anon vs file-backed vs THP RSS) and stderr capture
 # (PULSAR_MEM_REPORT=1 prints index component sizes there).
 # Usage: sbatch probe.sh <pulsar bin> <tag> <full|10M> [VAR=value ...]   (extra args go to `env` for pulsar only,
-# e.g. MALLOC_ARENA_MAX=4 or LD_PRELOAD=/usr/lib64/libjemalloc.so.2)
+# e.g. MALLOC_ARENA_MAX=4 or LD_PRELOAD=/usr/lib64/libjemalloc.so.2). DROP="--out-vcf ..." (sbatch env) omits
+# those output flags, to attribute memory to the accumulator behind each output.
 #SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-cpu-43 -o /data/cephfs-1/scratch/groups/scholl/users/poppb_c/memfix/logs/probe_%j.log
 set -euo pipefail
 M=/data/cephfs-1/scratch/groups/scholl/users/poppb_c/memfix
@@ -13,11 +14,15 @@ shift 3
 r=$S
 [[ $depth == 10M ]] && r=$M/sub
 rm -rf "$out"; mkdir -p "$out"
-{ hostname; lscpu | grep 'Model name'; echo "env: $*"; } >"$out/time.log"
+outs=()
+for kv in -o:x.bam --out-fraser:f.tsv --out-counts:c.tsv --out-ir:ir.tsv --out-dog:dog.tsv --out-vcf:v.vcf \
+  --out-qc:qc.json; do
+  [[ " ${DROP:-} " == *" ${kv%%:*} "* ]] || outs+=("${kv%%:*}" "$out/${kv#*:}")
+done
+{ hostname; lscpu | grep 'Model name'; echo "env: $* drop: ${DROP:-}"; } >"$out/time.log"
 /usr/bin/time -v -a -o "$out/time.log" env PULSAR_MEM_REPORT=1 "$@" "$bin" align --preset sr --fasta "$C/reference.fa" \
   --gtf "$C/aligner.gtf" --index "$B/pulsar_idx/sr.pidx" --threads 16 --pair "$r/R1.fq.gz" "$r/R2.fq.gz" \
-  -o "$out/x.bam" --out-fraser "$out/f.tsv" --out-counts "$out/c.tsv" --out-ir "$out/ir.tsv" \
-  --out-dog "$out/dog.tsv" --out-vcf "$out/v.vcf" --out-qc "$out/qc.json" 2>"$out/stderr.txt" &
+  "${outs[@]}" 2>"$out/stderr.txt" &
 tpid=$!
 t0=$(date +%s)
 p=
