@@ -426,6 +426,80 @@ pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     }
 }
 
+/// Streaming SHA-256 over [`sha256_compress`]: `update` with any split of the input, then `finish`.
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    tail: [u8; 64],
+    tail_len: usize,
+    total: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        let state = [
+            0x6a09_e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        Self {
+            state,
+            tail: [0; 64],
+            tail_len: 0,
+            total: 0,
+        }
+    }
+}
+
+impl Sha256 {
+    /// Hash `data` after everything given so far.
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        if self.tail_len > 0 {
+            let take = (64 - self.tail_len).min(data.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&data[..take]);
+            (self.tail_len, data) = (self.tail_len + take, &data[take..]);
+            if self.tail_len < 64 {
+                return;
+            }
+            let tail = self.tail;
+            sha256_compress(&mut self.state, &tail);
+        }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for blk in blocks {
+            sha256_compress(&mut self.state, blk);
+        }
+        self.tail[..rem.len()].copy_from_slice(rem);
+        self.tail_len = rem.len();
+    }
+
+    /// Lowercase hex digest and the number of bytes hashed.
+    #[must_use]
+    pub fn finish(mut self) -> (String, u64) {
+        let mut pad = [0u8; 128];
+        pad[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+        pad[self.tail_len] = 0x80;
+        let pad_total = if self.tail_len < 56 { 64 } else { 128 };
+        pad[pad_total - 8..pad_total].copy_from_slice(&(self.total * 8).to_be_bytes());
+        for blk in pad[..pad_total].as_chunks::<64>().0 {
+            sha256_compress(&mut self.state, blk);
+        }
+        let hex = self
+            .state
+            .iter()
+            .fold(String::with_capacity(64), |mut s, w| {
+                let _ = write!(s, "{w:08x}");
+                s
+            });
+        (hex, self.total)
+    }
+}
+
 /// Compute the FIPS 180-4 SHA-256 digest of a byte slice and return lowercase hex.
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
