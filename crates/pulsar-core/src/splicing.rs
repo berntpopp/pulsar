@@ -19,6 +19,9 @@ pub use crate::splicing_events::{
 };
 pub use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
+#[cfg(test)]
+mod reduce_tests;
+
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
 
@@ -394,6 +397,17 @@ impl SpliceTensorShard {
         tile[(pos & TILE_MASK) as usize] += val;
     }
 
+    /// Merge all of `other` into `self`, moving tiles whose key `self` lacks.
+    fn merge_from(&mut self, mut other: Self) {
+        for (tk, src) in other.delta_tiles.drain() {
+            match self.delta_tiles.get_mut(&tk) {
+                Some(dst) => dst.iter_mut().zip(src).for_each(|(d, s)| *d += s),
+                None => drop(self.delta_tiles.insert(tk, src)),
+            }
+        }
+        self.merge_part_from(&other, 0, 1); // junctions only: `other`'s tiles are drained
+    }
+
     /// Merge the keys of `other` with `key % parts == part` into `self` (`(0, 1)` merges all), so
     /// disjoint partitions of thread-local shards merge in parallel.
     pub(crate) fn merge_part_from(&mut self, other: &Self, part: u64, parts: u64) {
@@ -434,46 +448,42 @@ impl ReducedSpliceTensor {
     }
 }
 
-/// Reduce thread-local [`SpliceTensorShard`]s into a prefix-summed [`ReducedSpliceTensor`].
+/// Reduce thread-local [`SpliceTensorShard`]s into a prefix-summed [`ReducedSpliceTensor`],
+/// consuming them: tiles are moved (and prefix-summed in place), never copied, so key-disjoint
+/// shards peak at one copy of the tensor.
 #[must_use]
-pub fn reduce_splice_shards(shards: &[SpliceTensorShard]) -> ReducedSpliceTensor {
-    let (j_cap, d_cap) = shards.iter().fold((0, 0), |(j, d), s| {
-        (j.max(s.junctions.len()), d.max(s.delta_tiles.len()))
-    });
-    let mut acc = SpliceTensorShard {
-        cfg: SpliceTensorConfig::default(),
-        junctions: FxHashMap::with_capacity_and_hasher(j_cap, FxBuildHasher),
-        delta_tiles: FxHashMap::with_capacity_and_hasher(d_cap, FxBuildHasher),
-    };
+pub fn reduce_splice_shards(
+    shards: impl IntoIterator<Item = SpliceTensorShard>,
+) -> ReducedSpliceTensor {
+    let mut shards = shards.into_iter();
+    let mut acc = shards
+        .next()
+        .unwrap_or_else(|| SpliceTensorShard::new(SpliceTensorConfig::default()));
     for sh in shards {
-        acc.merge_part_from(sh, 0, 1);
+        acc.merge_from(sh);
     }
-    let (mut junctions, mut merged_deltas) = (acc.junctions, acc.delta_tiles);
+    let mut junctions = acc.junctions;
     // STAR-like stricter support: novel REF-non-canonical junctions need >= 3 unique split reads.
     junctions.retain(|k, a| k.strand() != SpliceStrand::NonCanonical || a.split >= 3);
-    let mut tile_keys: Vec<(u8, u32)> = merged_deltas.keys().copied().collect();
-    tile_keys.sort_unstable();
-    let mut cov_tiles = FxHashMap::with_capacity_and_hasher(tile_keys.len(), FxBuildHasher);
+    let mut tiles: Vec<((u8, u32), Vec<i32>)> = acc.delta_tiles.into_iter().collect();
+    tiles.sort_unstable_by_key(|&(tk, _)| tk);
+    let mut cov_tiles = FxHashMap::with_capacity_and_hasher(tiles.len(), FxBuildHasher);
     let (mut cur_chrom, mut running) = (u8::MAX, 0i64);
-    for tk in tile_keys {
+    for (tk, d_tile) in tiles {
         if tk.0 != cur_chrom {
             (cur_chrom, running) = (tk.0, 0);
         }
-        if let Some(d_tile) = merged_deltas.remove(&tk) {
-            let mut c_tile = vec![0u32; TILE_LEN];
-            for (dst, &dv) in c_tile.iter_mut().zip(&d_tile) {
-                running += i64::from(dv);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "coverage prefix sum is non-negative and <= u32::MAX"
-                )]
-                {
-                    *dst = running.max(0) as u32;
-                }
-            }
-            cov_tiles.insert(tk, c_tile);
-        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "coverage prefix sum is non-negative and <= u32::MAX"
+        )]
+        let to_cov = |dv: i32| {
+            running += i64::from(dv);
+            running.max(0) as u32
+        };
+        // Same-layout `i32 -> u32` map-collect reuses the tile's allocation in place.
+        cov_tiles.insert(tk, d_tile.into_iter().map(to_cov).collect());
     }
     ReducedSpliceTensor {
         junctions,

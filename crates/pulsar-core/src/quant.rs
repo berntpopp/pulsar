@@ -70,6 +70,17 @@ pub struct GeneQuantIndex {
     chrom_bin_genes: Vec<Vec<u32>>,
 }
 
+/// Exact per-gene fragment tallies folded chunk by chunk via [`GeneQuantIndex::fold_loci`].
+#[derive(Debug, Clone, Default)]
+pub struct GeneFragmentCounts {
+    raw: Vec<u32>,
+    spliced: Vec<u32>,
+    /// `(sum, count)` of unspliced `50..=800` bp spans for the mean fragment length.
+    fld: (u64, u64),
+    /// Loci folded so far (mapped or not): the run's `total_fragments`.
+    pub fragments: usize,
+}
+
 /// Per-gene fragment counts, `CPM`/`TPM` expression, and phased `H1`/`H2` `ASE` statistics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeneQuantRecord {
@@ -246,15 +257,44 @@ impl GeneQuantIndex {
 
     /// Quantify batch fragment counts, `CPM`, `TPM`, and phased `H1`/`H2` `ASE` across all genes.
     #[must_use]
-    #[expect(clippy::cast_precision_loss, reason = "fragment counts fit in f64")]
     pub fn quantify_batch(&self, summary: &AlignBatchSummary) -> Vec<GeneQuantRecord> {
+        let mut counts = GeneFragmentCounts::default();
+        self.fold_loci(&mut counts, &summary.loci);
+        self.quantify_counts(counts, summary)
+    }
+
+    /// Fold one chunk of `loci` into `acc`: integer sums, so any chunking gives identical totals.
+    pub fn fold_loci(&self, acc: &mut GeneFragmentCounts, loci: &[Option<FragmentLocus>]) {
+        acc.fragments += loci.len();
+        if self.genes.is_empty() {
+            return;
+        }
+        let (raw, spl) = self.count_fragments_parallel(loci);
+        acc.raw.resize(raw.len(), 0);
+        acc.spliced.resize(spl.len(), 0);
+        acc.raw.iter_mut().zip(raw).for_each(|(a, b)| *a += b);
+        acc.spliced.iter_mut().zip(spl).for_each(|(a, b)| *a += b);
+        let (sum, cnt) = fld_sums(loci);
+        acc.fld = (acc.fld.0 + sum, acc.fld.1 + cnt);
+    }
+
+    /// [`Self::quantify_batch`] from pre-folded `counts` (`summary.loci` is not read).
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "fragment counts fit in f64")]
+    pub fn quantify_counts(
+        &self,
+        mut counts: GeneFragmentCounts,
+        summary: &AlignBatchSummary,
+    ) -> Vec<GeneQuantRecord> {
         if self.genes.is_empty() {
             return Vec::new();
         }
-        let (raw_counts, spliced_counts) = self.count_fragments_parallel(&summary.loci);
+        counts.raw.resize(self.genes.len(), 0); // no chunk folded yet: all-zero counts
+        counts.spliced.resize(self.genes.len(), 0);
+        let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
         let ase_counts =
             accumulate_combined_ase(self, &summary.jaccard_rows, &summary.variant_calls);
-        let mean_fld = estimate_mean_fld(&summary.loci);
+        let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
         let sum_rpk: f64 = self
             .genes
@@ -446,9 +486,8 @@ fn merge_intervals(mut ivs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     out
 }
 
-#[inline]
-#[expect(clippy::cast_precision_loss, reason = "fragment spans fit in f64")]
-fn estimate_mean_fld(loci: &[Option<FragmentLocus>]) -> f64 {
+/// `(sum, count)` of unspliced `50..=800` bp fragment spans.
+fn fld_sums(loci: &[Option<FragmentLocus>]) -> (u64, u64) {
     let (mut sum, mut cnt) = (0u64, 0u64);
     for loc in loci.iter().flatten() {
         let sp = loc.end.saturating_sub(loc.start);
@@ -457,6 +496,12 @@ fn estimate_mean_fld(loci: &[Option<FragmentLocus>]) -> f64 {
             cnt += 1;
         }
     }
+    (sum, cnt)
+}
+
+#[inline]
+#[expect(clippy::cast_precision_loss, reason = "fragment spans fit in f64")]
+fn estimate_mean_fld((sum, cnt): (u64, u64)) -> f64 {
     if cnt >= 100 {
         (sum as f64) / (cnt as f64)
     } else {
@@ -613,87 +658,4 @@ fn mark_seen(seen: &mut [u32; 16], n: &mut usize, g_idx: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::splicing::{Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
-
-    fn fixture_index() -> GeneQuantIndex {
-        let t1 = QuantTranscript {
-            transcript_id: "T1".into(),
-            gene_id: "ENSG1".into(),
-            gene_name: "G1".into(),
-            chrom_id: 0,
-            strand: SpliceStrand::Forward,
-            exons: vec![(1_000, 1_200), (100_000, 100_300)],
-        };
-        let t2 = QuantTranscript {
-            transcript_id: "T2".into(),
-            gene_id: "ENSG_I".into(),
-            gene_name: "GI".into(),
-            chrom_id: 0,
-            strand: SpliceStrand::Reverse,
-            exons: vec![(3_000, 4_500)],
-        };
-        GeneQuantIndex::build(1, &[t1, t2])
-    }
-
-    fn loc(start: u32, end: u32, is_spliced: bool) -> FragmentLocus {
-        FragmentLocus {
-            chrom_id: 0,
-            start,
-            end,
-            edit_distance: 0,
-            is_spliced,
-        }
-    }
-
-    #[test]
-    fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
-        let qidx = fixture_index();
-        let (spl, nst) = (loc(1_100, 100_100, true), loc(3_200, 3_450, false));
-        assert_eq!(qidx.lookup_fragment_gene(&spl), Some(0));
-        assert_eq!(qidx.lookup_fragment_gene(&nst), Some(1));
-        let key = PackedJunctionKey::new(0, 1_200, 100_000, SpliceStrand::Forward)
-            .unwrap_or(PackedJunctionKey(0));
-        let jrow = Fraser2JaccardRow {
-            key,
-            split_count: 20,
-            h1_alt_count: 18,
-            h2_ref_count: 2,
-            donor_split_sum: 20,
-            acceptor_split_sum: 20,
-            unsplit_donor: 0,
-            unsplit_acceptor: 0,
-            jaccard: 1.0,
-        };
-        let acc_snp = CalledVariant {
-            pos_0b: 100_100,
-            ref_count: 2,
-            alt_count: 18,
-            genotype: "1|0".into(),
-            phase_set_1b: Some(1),
-            ..CalledVariant::default()
-        };
-        let sum = AlignBatchSummary {
-            total_fragments: 4,
-            mapped_fragments: 4,
-            spliced_fragments: 3,
-            tier0_verifications: 4,
-            vcf_alt_phased_fragments: 3,
-            loci: vec![Some(spl), Some(spl), Some(spl), Some(nst)],
-            jaccard_rows: vec![jrow],
-            outrigger_events: OutriggerEventSummary::default(),
-            variant_calls: vec![acc_snp],
-        };
-        let recs = qidx.quantify_batch(&sum);
-        let cpm_s: f64 = recs.iter().map(|r| r.cpm).sum();
-        let tpm_s: f64 = recs.iter().map(|r| r.tpm).sum();
-        assert!((cpm_s - 1_000_000.0).abs() < 1e-6 && (tpm_s - 1_000_000.0).abs() < 1e-6);
-        assert_eq!((recs[0].raw_fragments, recs[0].h1_alt_count), (3, 18));
-        assert!((recs[0].ase_alt_fraction - 0.90).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-3);
-        let tsv = format_gene_quant_tsv(&recs, &["chrX".into()]);
-        assert!(tsv.contains("ENSG1\tG1\tchrX\t+\t500\t3\t3") && recs[0].is_mae());
-        let p0 = recs[0].ase_p_value;
-        assert!((p0..p0 * 10.0).contains(&recs[0].aneva_dot_p(0.02)));
-    }
-}
+mod tests;

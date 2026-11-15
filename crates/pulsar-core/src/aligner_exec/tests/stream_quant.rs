@@ -1,0 +1,140 @@
+//! Oracle test: folding gene counts per streamed chunk must give byte-identical `--out-counts`
+//! (and summary) to quantifying the buffered whole-run `loci` Vec, while buffering no loci.
+
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use super::*;
+use crate::aligner::{IndexContig, IndexTranscript};
+use crate::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
+
+const CHROM_LEN: usize = 40_000;
+
+fn fixture(rng: &mut ChaCha8Rng) -> (Vec<IndexContig>, Vec<IndexTranscript>, Vec<QuantTranscript>) {
+    let (mut ctgs, mut txs, mut qtxs) = (Vec::new(), Vec::new(), Vec::new());
+    for c in 0..3u8 {
+        let mut seq: Vec<u8> = (0..CHROM_LEN)
+            .map(|_| b"ACGT"[rng.gen_range(0..4)])
+            .collect();
+        for t in 0..3u32 {
+            let base = 2_000 + 12_000 * t + rng.gen_range(0..500);
+            let exons = vec![
+                (base, base + 400),
+                (base + 1_500, base + 1_900),
+                (base + 3_200, base + 3_700),
+            ];
+            for w in exons.windows(2) {
+                seq[w[0].1 as usize..w[0].1 as usize + 2].copy_from_slice(b"GT");
+                seq[w[1].0 as usize - 2..w[1].0 as usize].copy_from_slice(b"AG");
+            }
+            txs.push(IndexTranscript {
+                chrom_id: c,
+                strand: SpliceStrand::Forward,
+                exons: exons.clone(),
+            });
+            qtxs.push(QuantTranscript {
+                transcript_id: format!("T{c}_{t}"),
+                gene_id: format!("G{c}_{t}"),
+                gene_name: format!("N{c}_{t}"),
+                chrom_id: c,
+                strand: SpliceStrand::Forward,
+                exons,
+            });
+        }
+        ctgs.push(IndexContig {
+            name: format!("chr{c}"),
+            seq,
+        });
+    }
+    (ctgs, txs, qtxs)
+}
+
+/// Spliced mRNA pairs and unspliced genomic pairs (for the mean fragment length) across chromosomes.
+fn random_pairs(
+    rng: &mut ChaCha8Rng,
+    ctgs: &[IndexContig],
+    txs: &[IndexTranscript],
+    n: usize,
+) -> Vec<(PackedRead2Bit, PackedRead2Bit)> {
+    let q = [b'I'; 100];
+    (0..n)
+        .map(|_| {
+            let tx = &txs[rng.gen_range(0..txs.len())];
+            let chrom = &ctgs[usize::from(tx.chrom_id)].seq;
+            let src: Vec<u8> = if rng.gen_bool(0.6) {
+                tx.exons
+                    .iter()
+                    .flat_map(|&(s, e)| chrom[s as usize..e as usize].iter().copied())
+                    .collect()
+            } else {
+                let s = rng.gen_range(0..CHROM_LEN - 1_000);
+                chrom[s..s + 1_000].to_vec()
+            };
+            let fl = rng.gen_range(220..360);
+            let s = rng.gen_range(0..src.len() - fl);
+            let r1 = PackedRead2Bit::from_ascii(&src[s..s + 100], &q);
+            (
+                r1,
+                PackedRead2Bit::from_ascii(&src[s + fl - 100..s + fl], &q).revcomp(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5155_414E_5432);
+    let (ctgs, txs, qtxs) = fixture(&mut rng);
+    let idx = VariantSplicedIndex::build(&ctgs, &[], &txs);
+    let pairs = random_pairs(&mut rng, &ctgs, &txs, 3_000);
+    let cfg = AlignConfig::default();
+    let qidx = || GeneQuantIndex::build(ctgs.len(), &qtxs);
+    let run = |mut st: PairedStreamState| {
+        let (mut mates, mut peak_loci) = (Vec::new(), 0);
+        for chunk in [&pairs[..700], &pairs[700..2_200], &pairs[2_200..]] {
+            st.align_and_record_chunk(&idx, chunk, &cfg, &mut mates);
+            peak_loci = peak_loci.max(st.2.len());
+        }
+        (st, peak_loci)
+    };
+    let (old_st, old_peak) = run(PairedStreamState::new(&cfg));
+    let old = old_st.finish(&idx, &cfg);
+    let old_recs = qidx().quantify_batch(&old);
+    let (new_st, new_peak) = run(PairedStreamState::with_gene_quant(&cfg, qidx()));
+    let (new, new_recs): (AlignBatchSummary, Vec<GeneQuantRecord>) =
+        new_st.finish_with_gene_quant(&idx, &cfg);
+    let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(
+        format_gene_quant_tsv(&old_recs, &names),
+        format_gene_quant_tsv(&new_recs, &names)
+    );
+    assert_eq!(format!("{old_recs:?}"), format!("{new_recs:?}"));
+    let stats = |s: &AlignBatchSummary| {
+        (
+            s.total_fragments,
+            s.mapped_fragments,
+            s.spliced_fragments,
+            s.tier0_verifications,
+        )
+    };
+    assert_eq!(stats(&old), stats(&new));
+    assert_eq!(
+        format!("{:?}", old.jaccard_rows),
+        format!("{:?}", new.jaccard_rows)
+    );
+    assert_eq!(
+        format!("{:?}", old.variant_calls),
+        format!("{:?}", new.variant_calls)
+    );
+    eprintln!("peak buffered loci: old {old_peak}, new {new_peak}");
+    assert_eq!((old_peak, new_peak, new.loci.len()), (pairs.len(), 0, 0));
+    let expressed = new_recs
+        .iter()
+        .filter(|r| r.raw_fragments > 0 && r.spliced_fragments > 0)
+        .count();
+    assert!(
+        expressed >= 6 && old.mapped_fragments > 2_000,
+        "{expressed} {}",
+        old.mapped_fragments
+    );
+}

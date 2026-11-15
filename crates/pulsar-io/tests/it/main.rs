@@ -79,7 +79,7 @@ fn parses_real_fraser_clinical_bams_despite_trailing_tab_header() {
     for f in &summary.fragments {
         shard.observe_fragment(f);
     }
-    let tensor = reduce_splice_shards(&[shard]);
+    let tensor = reduce_splice_shards([shard]);
     let rows = compute_fraser2_jaccard(&tensor, DEFAULT_JACCARD_PSEUDOCOUNT);
     assert!(rows.len() >= 5);
 }
