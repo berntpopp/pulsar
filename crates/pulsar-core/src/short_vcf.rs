@@ -320,35 +320,48 @@ impl ShortReadVcfAccumulator {
             .map_or(0, |(k, _)| usize::from(k.0) + 1);
         let n = n_target
             .max(self.site_counts.n_chroms())
-            .max(self.ref_deltas.n_chroms());
-        let (mut out, mut ref_depth) = (Vec::with_capacity(self.target_sites.len()), 0i64);
-        for (cid, c8) in (0..n).zip(0u8..) {
-            let (sites, deltas) = (
-                self.site_counts.chrom_sorted(cid),
-                self.ref_deltas.chrom_sorted(cid),
-            );
-            // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
-            let targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX));
-            let mut keys: Vec<u32> = sites
-                .iter()
-                .map(|e| e.0)
-                .chain(targets.map(|(k, _)| k.1))
-                .collect();
-            keys.sort_unstable();
-            keys.dedup();
-            let (mut di, mut si) = (0usize, 0usize);
-            for pos in keys {
-                // ref depth at `pos` = sum of the ref-run deltas at or before it
-                while let Some(&(_, d)) = deltas.get(di).filter(|e| e.0 <= pos) {
-                    (ref_depth, di) = (ref_depth + i64::from(d), di + 1);
-                }
-                let mut counts = [0; 4];
-                if let Some(&(_, c)) = sites.get(si).filter(|e| e.0 == pos) {
-                    (counts, si) = (c, si + 1);
-                }
-                out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
+            .max(self.ref_deltas.n_chroms())
+            .min(256);
+        // Ref depth entering each chromosome: all deltas of the earlier ones (0 unless a run
+        // spilled past its last site), exactly as one genome-wide prefix sum.
+        let totals: Vec<i64> = (0..n)
+            .into_par_iter()
+            .map(|c| self.ref_deltas.raw_values(c).map(i64::from).sum())
+            .collect();
+        let carry: Vec<i64> = totals
+            .iter()
+            .scan(0i64, |acc, &t| Some(std::mem::replace(acc, *acc + t)))
+            .collect();
+        let per_chrom: Vec<Vec<ShortVcfRecord>> = (0..n)
+            .into_par_iter()
+            .map(|c| self.chrom_records(chroms, c, carry[c], cfg))
+            .collect();
+        per_chrom.concat()
+    }
+    fn chrom_records(
+        &self,
+        chroms: &[IndexedChrom],
+        cid: usize,
+        mut ref_depth: i64,
+        cfg: &ShortVcfConfig,
+    ) -> Vec<ShortVcfRecord> {
+        let c8 = u8::try_from(cid).unwrap_or(u8::MAX);
+        let mut sites = self.site_counts.chrom_iter(cid).peekable();
+        let mut deltas = self.ref_deltas.chrom_iter(cid).peekable();
+        // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
+        let targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX));
+        let mut keys: Vec<u32> = targets.map(|(k, _)| k.1).collect();
+        keys.extend(self.site_counts.chrom_iter(cid).map(|e| e.0));
+        keys.sort_unstable();
+        keys.dedup();
+        let mut out = Vec::new();
+        for pos in keys {
+            // ref depth at `pos` = sum of the ref-run deltas at or before it
+            while let Some((_, d)) = deltas.next_if(|e| e.0 <= pos) {
+                ref_depth += i64::from(d);
             }
-            ref_depth += deltas[di..].iter().map(|e| i64::from(e.1)).sum::<i64>();
+            let counts = sites.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
+            out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
         }
         out
     }
