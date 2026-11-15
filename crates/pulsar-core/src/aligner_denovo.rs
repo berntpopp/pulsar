@@ -9,10 +9,10 @@ use crate::aligner_verify::{
     GenomicCand, MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words, count_range_ones,
     find_xdrop_core, score_with_softclip, update_best_mate, verify_genomic_candidate,
 };
-use crate::index::RefAltCacheBlock;
 use crate::junction_learn::all_junctions_known;
 use crate::quant_vcf_ase::{count_overlapped_hom_alt_sites, mate_haplotype};
 use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
+use crate::ref_planes::ChromPlanes;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 pub(crate) use crate::splice_motif::{
     MIN_NONCANON_ANCHOR, NONCANON_INTRON_PENALTY, classify_acceptor_dinuc, classify_donor_dinuc,
@@ -535,7 +535,7 @@ fn build_two_exon_mate(
 }
 
 pub(crate) fn scan_bitplane_pattern(
-    blocks: &[RefAltCacheBlock],
+    blocks: &ChromPlanes,
     range: (usize, usize),
     pat: &BitPattern,
     out: &mut [usize],
@@ -547,7 +547,7 @@ pub(crate) fn scan_bitplane_pattern(
     let (stride, mut cur, mut found) = (64 - pat.len + 1, s_lo, 0usize);
     while cur + pat.len <= s_hi {
         let mut cand = (1u64 << ((s_hi - cur).min(64) - pat.len + 1)) - 1;
-        let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(blocks, cur);
+        let (rl, rh, al, ah) = blocks.extract_u64_planes(cur);
         let has_snp = (rl != al) || (rh != ah);
         for k in 0..pat.len {
             let m_ref = !(rl ^ pat.lo[k]) & !(rh ^ pat.hi[k]);

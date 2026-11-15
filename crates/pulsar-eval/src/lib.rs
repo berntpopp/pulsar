@@ -17,7 +17,9 @@ pub use pulsar_io::fastq::{
 };
 use pulsar_io::ga4gh::format_sam_header_with_rg_and_cl;
 use pulsar_io::gtf::{decode_quant_transcripts_meta, encode_quant_transcripts_meta};
-use pulsar_io::hugepage::{read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_meta};
+use pulsar_io::hugepage::{
+    read_pidx_chrom_planes, read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_meta,
+};
 
 use crate::real_data::{
     EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_transcripts,
@@ -137,7 +139,9 @@ pub fn save_spliced_index_pidx(
     gtf_p: Option<&Path>,
     q_txs: &[QuantTranscript],
 ) -> std::io::Result<()> {
-    let block_slices: Vec<&[_]> = index.chroms.iter().map(|c| c.blocks.as_slice()).collect();
+    // ponytail: materializes all 64 B blocks (1.55 GB for GRCh38) while saving; stream per contig if index builds get tight
+    let blocks: Vec<Vec<_>> = index.chroms.iter().map(|c| c.blocks.to_blocks()).collect();
+    let block_slices: Vec<&[_]> = blocks.iter().map(Vec::as_slice).collect();
     let (prim, ovf) = (&index.hash_index.primary, &index.hash_index.overflow);
     let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
     let meta = if q_txs.is_empty() {
@@ -157,16 +161,15 @@ fn load_index_from_pidx(
     snps: &[IndexSnp],
     txs: &[IndexTranscript],
 ) -> Result<VariantSplicedIndex, EvalError> {
-    let (hdr, primary, overflow, blk) = read_pidx_tables(pidx).map_err(|source| {
+    let io_err = |source| {
         EvalError::Io(IoError::File {
             path: pidx.to_path_buf(),
             source,
         })
-    })?;
-    let expected_blocks: u64 = contigs
-        .iter()
-        .map(|c| c.seq.len().div_ceil(128) as u64)
-        .sum();
+    };
+    let (hdr, primary, overflow) = read_pidx_tables(pidx).map_err(io_err)?;
+    let block_counts: Vec<usize> = contigs.iter().map(|c| c.seq.len().div_ceil(128)).collect();
+    let expected_blocks = block_counts.iter().sum::<usize>() as u64;
     if hdr.num_blocks != expected_blocks {
         return Err(EvalError::Io(IoError::Parse {
             path: pidx.to_path_buf(),
@@ -178,14 +181,18 @@ fn load_index_from_pidx(
     }
     let hash_index = PulsarHashIndex { primary, overflow };
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
-    let pre_blk = snps.is_empty().then_some(blk.as_slice());
+    // With a VCF the blocks are re-encoded from it, so the stored ones are not even read.
+    let pre_blk = if snps.is_empty() {
+        Some(read_pidx_chrom_planes(pidx, &block_counts).map_err(io_err)?)
+    } else {
+        None
+    };
     let index = VariantSplicedIndex::try_from_prebuilt_owned(
         contigs,
         (snps, txs),
         (hash_index, total_seeds),
         pre_blk,
     )?;
-    drop(blk);
     let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
     let stored_vwins = hdr.reserved[0] & !(1u64 << 63);
     if (has_vwin_tag && stored_vwins != index.virtual_windows.len() as u64)

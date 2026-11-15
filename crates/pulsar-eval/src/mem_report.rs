@@ -62,7 +62,7 @@ pub fn index_component_bytes(l: &LoadedSplicedIndex) -> Vec<(&'static str, usize
             sum(&|c| c.ref_seq.capacity() - c.ref_seq.len()),
         ),
         ("chrom.alt_seq", sum(&|c| c.alt_seq.capacity())),
-        ("chrom.blocks", sum(&|c| vec_bytes(&c.blocks))),
+        ("chrom.blocks", sum(&|c| c.blocks.heap_bytes())),
         (
             "chrom.junctions",
             sum(&|c| (c.annotated_donors.len() + c.annotated_acceptors.len()) * jn),
