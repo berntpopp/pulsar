@@ -750,7 +750,7 @@ fn build_bench_report(
         spliced_fragments: summary.spliced_fragments,
         vcf_alt_phased_fragments: summary.vcf_alt_phased_fragments,
         ase_informative_sites,
-        fraser_junctions: summary.jaccard_rows.len(),
+        fraser_junctions: crate::real_data::split_junctions(&summary.jaccard_rows),
         expressed_genes,
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),

@@ -347,6 +347,11 @@ pub fn evaluate_star_concordance(
     compute_locus_agreement(iter, star_loci, 100)
 }
 
+/// Junctions with split reads (`jaccard_rows` also holds zero-split retention rows, `#359`).
+pub(crate) fn split_junctions(rows: &[Fraser2JaccardRow]) -> usize {
+    rows.iter().filter(|r| r.split_count > 0).count()
+}
+
 /// Compare PULSAR splice junctions (`Fraser2JaccardRow`) against oracle BAM junctions filtered by `keep_oracle`.
 #[must_use]
 pub fn compare_junction_sets_filtered(
@@ -494,7 +499,7 @@ fn run_rnavar_benchmark(
         star_comparable_fragments: loc_m.both_mapped,
         star_locus_concordant: loc_m.concordant_loci,
         star_concordance_rate: loc_m.agree_among_both_mapped_pct / 100.0,
-        discovered_junctions: summary.jaccard_rows.len(),
+        discovered_junctions: split_junctions(&summary.jaccard_rows),
         oracle_unique_junctions: junc_m.oracle_unique_junctions,
         exact_junction_matches: junc_m.exact_junction_matches,
         exact_junction_precision: junc_m.exact_precision,
@@ -550,7 +555,12 @@ fn align_geuvadis_cohort(
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let uniq_juncs: FxHashSet<_> = summaries
         .iter()
-        .flat_map(|s| s.jaccard_rows.iter().map(|r| r.key))
+        .flat_map(|s| {
+            s.jaccard_rows
+                .iter()
+                .filter(|r| r.split_count > 0)
+                .map(|r| r.key)
+        })
         .collect();
     let (se_cnt, mxe_cnt) = summaries.iter().fold((0, 0), |(se, mxe), s| {
         (
