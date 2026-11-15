@@ -2,6 +2,7 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_overhang_scan::mate_partner_bound;
 use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
@@ -188,31 +189,18 @@ pub(crate) fn rescue_mate_near_anchor(
     } else {
         (down_win, up_win)
     };
-    rescue_mate_in_window(
-        index,
-        (anchor.chrom_id, want_rc, pair_sites),
-        &mate,
-        pri,
-        cfg,
-    )
-    .or_else(|| {
-        rescue_mate_in_window(
-            index,
-            (anchor.chrom_id, want_rc, pair_sites),
-            &mate,
-            fb,
-            cfg,
-        )
-    })
+    rescue_mate_in_window(index, (anchor, want_rc, pair_sites), &mate, pri, cfg)
+        .or_else(|| rescue_mate_in_window(index, (anchor, want_rc, pair_sites), &mate, fb, cfg))
 }
 
 fn rescue_mate_in_window(
     index: &VariantSplicedIndex,
-    meta: (u8, bool, bool),
+    (anchor, want_rc, pair_sites): (&MateAlignment, bool, bool),
     mate: &PackedRead2Bit,
     win: (usize, usize),
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
+    let meta = (anchor.chrom_id, want_rc, pair_sites);
     let chr = index.chroms.get(usize::from(meta.0))?;
     let m = usize::from(mate.len);
     let mut best: Option<MateAlignment> = None;
@@ -239,10 +227,11 @@ fn rescue_mate_in_window(
                     continue;
                 }
                 (seen_diags[n_seen], n_seen) = (d, n_seen + 1);
-                let gc = GenomicCand {
+                let mut gc = GenomicCand {
                     pair_sites: meta.2,
                     ..GenomicCand::new(meta.0, meta.1, (d, p_u16), (d, p_u16))
                 };
+                gc.partner_bound = mate_partner_bound(Some(anchor), &gc, mate.len, cfg);
                 // A repeat-capped mate placed by its partner alone: a de novo junction there fits a
                 // paralogous exon copy (H7b NBPF reads, source copy never seeded), not a new junction.
                 if let Some(cand) = verify_genomic_candidate(index, mate, gc, cfg)

@@ -41,6 +41,9 @@ const SHORT_SCAN_BP: usize = 2_500;
 /// How far a near-scan k-mer may move into the overhang to skip low-quality bases.
 const MAX_LQ_SHIFT: usize = 6;
 
+/// Slack (bp) past the placed mate's outer end that a mate-facing overhang partner may reach.
+const MATE_BOUND_SLACK: usize = 1_000;
+
 /// Exact k-mer taken from the overhang, adjacent to the core boundary.
 const FAR_K: usize = 12;
 /// A k-mer hitting more often than this in the far window is a repeat: the placement is ambiguous.
@@ -51,6 +54,34 @@ const LOCAL_INDEL: i64 = 4;
 /// Overhang (bp, exact) a far junction needs for its intron length; one mismatch costs `+4` bp.
 const fn far_min_overhang(intron: usize) -> u16 {
     if intron <= 65_536 { 14 } else { 16 }
+}
+
+/// `(min donor, max acceptor)` for the de novo overhang partners of read candidate `gc`, given its
+/// placed mate (option A, `overhang_mate_bound`). In an inward `FR` pair the fragment ends at the
+/// reverse mate's end and starts at the forward mate's start, so the forward read's right overhang
+/// cannot splice past the mate's end and the reverse read's left overhang not before the mate's
+/// start (`+ MATE_BOUND_SLACK`). Unbounded without a mate, on another chromosome or the same
+/// strand, when the candidate lies past the mate (discordant), and for the side facing away.
+pub(crate) fn mate_partner_bound(
+    anchor: Option<&MateAlignment>,
+    gc: &GenomicCand,
+    read_len: u8,
+    cfg: &AlignConfig,
+) -> (usize, usize) {
+    let open = (0, usize::MAX);
+    let Some(a) = anchor
+        .filter(|a| cfg.overhang_mate_bound && a.chrom_id == gc.chrom_id && a.is_rc != gc.is_rc)
+    else {
+        return open;
+    };
+    let (s, e) = (a.start_pos(), a.end_pos());
+    if !gc.is_rc && gc.diag1 <= i64::from(e) {
+        (0, e as usize + MATE_BOUND_SLACK)
+    } else if gc.is_rc && i64::from(s) <= gc.diag1 + i64::from(read_len) {
+        ((s as usize).saturating_sub(MATE_BOUND_SLACK), usize::MAX)
+    } else {
+        open
+    }
 }
 
 /// Read range `[lo, hi)` of an overhang hit.
@@ -147,7 +178,9 @@ pub(crate) fn try_far_right_overhang(
     // `range` bounds whole k-mers (exclusive end), so the last acceptor sits FAR_K before it.
     let range = (
         d_lo + near_bp,
-        (d_lo + (q - b_lo) + max_intron + FAR_K).min(ctx.chr.ref_seq.len()),
+        (d_lo + (q - b_lo) + max_intron + FAR_K)
+            .min(ctx.chr.ref_seq.len())
+            .min(ctx.partner_bound.1.saturating_add(q - b_lo + FAR_K)),
     );
     let eval = |h: usize, slot: &mut Option<(i32, OverhangHit)>| {
         for b in b_lo..=b_hi {
@@ -181,7 +214,8 @@ pub(crate) fn try_far_left_overhang(
     };
     let max_intron = ctx.cfg.max_intron_len as usize;
     let range = (
-        a_lo.saturating_sub(max_intron + FAR_K),
+        a_lo.saturating_sub(max_intron + FAR_K)
+            .max(ctx.partner_bound.0.saturating_sub(FAR_K + b_hi - q)),
         a_lo.saturating_sub(near_bp),
     );
     let eval = |h: usize, slot: &mut Option<(i32, OverhangHit)>| {
@@ -243,7 +277,9 @@ pub(crate) fn try_near_right_overhang(
         } else {
             DENOVO_SCAN_BP
         };
-        let s_hi = (du + scan_bp + off + k).min(ctx.chr.ref_seq.len());
+        let s_hi = (du + scan_bp + off + k)
+            .min(ctx.chr.ref_seq.len())
+            .min(ctx.partner_bound.1.saturating_add(off + k));
         let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
         let n = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42 + off, s_hi), &pat, &mut hits);
         for au in hits[..n].iter().map(|h| h - off) {
@@ -288,7 +324,9 @@ pub(crate) fn try_near_left_overhang(
         } else {
             DENOVO_SCAN_BP
         };
-        let s_lo = au.saturating_sub(scan_bp + k + off);
+        let s_lo = au
+            .saturating_sub(scan_bp + k + off)
+            .max(ctx.partner_bound.0.saturating_sub(k + off));
         let s_hi = au.saturating_sub(40 + off).min(ctx.chr.ref_seq.len());
         let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
         let n = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
@@ -317,10 +355,11 @@ pub(crate) fn far_rescue(
 ) -> Option<MateAlignment> {
     let b = tr.best?;
     if let Some((diag, pivot)) = far_side(index, read, &b) {
-        let gc = GenomicCand {
+        let mut gc = GenomicCand {
             pair_sites,
             ..GenomicCand::new(b.chrom_id, b.is_rc, (diag, pivot), (diag, pivot))
         };
+        gc.partner_bound = mate_partner_bound(anchor, &gc, read.len, cfg);
         if let Some(c) =
             verify_genomic(index, read, gc, cfg, true).filter(|c| c.junc_cnt > b.junc_cnt)
         {
@@ -375,4 +414,43 @@ fn far_side(
         .max_by_key(|((_, core), _)| *core)?
         .1;
     Some((side.0, u16::try_from(side.1).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realign::RealignTier;
+    use crate::splicing::AlignedSpan;
+
+    #[test]
+    fn mate_partner_bound_only_bounds_the_mate_facing_side_of_a_concordant_pair() {
+        let mate = |is_rc| {
+            let (meta, sp) = (
+                (0, is_rc, RealignTier::Tier0HammingVcf),
+                (5_000, 5_100, 100),
+            );
+            let span = AlignedSpan::new(sp.0, sp.1, sp.2);
+            MateAlignment::single_span(meta, (0, 0, 0, 0), (0, 100), span)
+        };
+        let (fwd, rev) = (mate(false), mate(true));
+        let on = AlignConfig {
+            overhang_mate_bound: true,
+            ..AlignConfig::default()
+        };
+        let gc = |chrom, is_rc, diag| GenomicCand::new(chrom, is_rc, (diag, 0), (diag, 0));
+        let b = |a: Option<&MateAlignment>, g: GenomicCand, c| mate_partner_bound(a, &g, 100, c);
+        let open = (0, usize::MAX);
+        // forward read upstream of a reverse mate: acceptor <= mate end + 1 kb
+        assert_eq!(b(Some(&rev), gc(0, false, 4_000), &on), (0, 6_100));
+        // reverse read downstream of a forward mate: donor >= mate start - 1 kb
+        assert_eq!(b(Some(&fwd), gc(0, true, 6_000), &on), (4_000, usize::MAX));
+        // switch off, no mate, same strand, other chromosome, discordant placement: unbounded
+        let off = AlignConfig::default();
+        assert_eq!(b(Some(&rev), gc(0, false, 4_000), &off), open);
+        assert_eq!(b(None, gc(0, false, 4_000), &on), open);
+        assert_eq!(b(Some(&fwd), gc(0, false, 4_000), &on), open);
+        assert_eq!(b(Some(&rev), gc(1, false, 4_000), &on), open);
+        assert_eq!(b(Some(&rev), gc(0, false, 5_101), &on), open);
+        assert_eq!(b(Some(&fwd), gc(0, true, 4_899), &on), open);
+    }
 }

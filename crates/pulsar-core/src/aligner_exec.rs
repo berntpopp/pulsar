@@ -8,7 +8,7 @@ use crate::aligner::VariantSplicedIndex;
 use crate::aligner_denovo::{
     dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
 };
-use crate::aligner_overhang_scan::far_rescue;
+use crate::aligner_overhang_scan::{far_rescue, mate_partner_bound};
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
@@ -29,10 +29,9 @@ use crate::seq::{
 };
 mod seed_hits;
 use crate::splicing::{
-    AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2JaccardRow, HaplotypeTag,
-    OutriggerEventSummary, PackedJunctionKey, ReducedSpliceTensor, SpliceStrand,
-    SpliceTensorConfig, SpliceTensorShard, compute_fraser2_jaccard_with_keys,
-    extract_outrigger_se_mxe, reduce_splice_shards,
+    AlignedSpan, CandidateJunction, Fraser2JaccardRow, HaplotypeTag, OutriggerEventSummary,
+    PackedJunctionKey, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
+    compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, reduce_splice_shards,
 };
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
@@ -41,40 +40,7 @@ pub const MAX_SEED_OCCURRENCES: usize = 32;
 const DISCORDANT_PAIR_PENALTY: u16 = 12;
 const STREAM_MERGE_PARTS: u64 = 64; // streaming splice accumulator key partitions, merged in parallel
 
-/// Runtime alignment parameters for [`align_paired_batch`].
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
-pub struct AlignConfig {
-    pub max_subs_tier0: u8,
-    pub max_edits: u8,
-    pub max_intron_len: u32,
-    pub min_splice_anchor: u16,
-    pub jaccard_pseudocount: f64,
-}
-
-impl AlignConfig {
-    /// Length-scaled edit budget (`10` for `<= 119` bp reads; `~9%` for `121..192` bp reads).
-    #[must_use]
-    pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
-        let s = read_len.div_euclid(11);
-        if s > self.max_edits {
-            s
-        } else {
-            self.max_edits
-        }
-    }
-}
-
-impl Default for AlignConfig {
-    fn default() -> Self {
-        Self {
-            max_subs_tier0: 2,
-            max_edits: 10,
-            max_intron_len: 500_000,
-            min_splice_anchor: 5,
-            jaccard_pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
-        }
-    }
-}
+pub use crate::config::AlignConfig;
 
 /// Mapped coordinate summary for a single paired-end fragment (`0`-based half-open `[start, end)`).
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -630,6 +596,7 @@ fn try_align_oriented(
         }
         let gc = GenomicCand {
             pair_sites: !scratch.repeat_capped,
+            partner_bound: mate_partner_bound(anchor, &gc, read.len, cfg),
             ..gc
         };
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)

@@ -205,6 +205,9 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
         }
         i += 1;
     }
+    // Opt-in v0.21 overhang approximations (`--config` keys too); recorded in `<out>.config.toml`.
+    let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+    cfg.align.overhang_mate_bound |= on("PULSAR_OVERHANG_MATE_BOUND");
     parse_align_cli_overrides(args, cfg)
 }
 
