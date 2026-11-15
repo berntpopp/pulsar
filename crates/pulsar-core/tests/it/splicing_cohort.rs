@@ -99,7 +99,7 @@ fn fraser2_complete_intron_retention_split_zero_is_tested_and_called() {
         if let Some(k) = PackedJunctionKey::new(0, 5_200, 6_000, SpliceStrand::Forward) {
             sh.add_direct_junction_count(k, 100);
         }
-        reduce_splice_shards(&[sh])
+        reduce_splice_shards([sh])
     };
     let cfg = Fraser2OutlierConfig::default();
     let mut cohort = vec![mk(0, 25, 25)];

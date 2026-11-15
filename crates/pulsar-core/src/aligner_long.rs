@@ -168,7 +168,7 @@ fn summarize_long_alignments(
             is_spliced,
         });
     }
-    let tensor = reduce_splice_shards(&[shard]);
+    let tensor = reduce_splice_shards([shard]);
     AlignBatchSummary {
         total_fragments,
         mapped_fragments,
