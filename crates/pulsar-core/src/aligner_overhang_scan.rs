@@ -77,9 +77,11 @@ pub(crate) fn mate_partner_bound(
         return open;
     };
     let (s, e) = (a.start_pos(), a.end_pos());
-    if !gc.is_rc && gc.diag1 <= i64::from(e) {
+    // A clipped outer mate end may hide an intron (an unspliced 5' overhang): no bound then.
+    let (s_clip, e_clip) = (a.r_start > 0, a.soft_clipped > a.r_start);
+    if !gc.is_rc && !e_clip && gc.diag1 <= i64::from(e) {
         (0, e as usize + MATE_BOUND_SLACK)
-    } else if gc.is_rc && i64::from(s) <= gc.diag1 + i64::from(read_len) {
+    } else if gc.is_rc && !s_clip && i64::from(s) <= gc.diag1 + i64::from(read_len) {
         ((s as usize).saturating_sub(MATE_BOUND_SLACK), usize::MAX)
     } else {
         open
@@ -576,5 +578,17 @@ mod tests {
         assert_eq!(b(Some(&rev), gc(1, false, 4_000), &on), open);
         assert_eq!(b(Some(&rev), gc(0, false, 5_101), &on), open);
         assert_eq!(b(Some(&fwd), gc(0, true, 4_899), &on), open);
+        // the mate's facing end soft-clipped (maybe an unspliced overhang): unbounded
+        let (mut rev_clip, mut fwd_clip) = (rev, fwd);
+        (rev_clip.r_end, rev_clip.soft_clipped) = (92, 8);
+        (fwd_clip.r_start, fwd_clip.soft_clipped) = (8, 8);
+        assert_eq!(b(Some(&rev_clip), gc(0, false, 4_000), &on), open);
+        assert_eq!(b(Some(&fwd_clip), gc(0, true, 6_000), &on), open);
+        // only the end facing away clipped: still bounded
+        (fwd_clip.r_start, fwd_clip.r_end) = (0, 92);
+        assert_eq!(
+            b(Some(&fwd_clip), gc(0, true, 6_000), &on),
+            (4_000, usize::MAX)
+        );
     }
 }
