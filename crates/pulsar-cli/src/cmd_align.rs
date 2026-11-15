@@ -23,8 +23,8 @@ use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 
 use crate::provenance::{
-    current_unix_secs, format_sam_pg_line, spawn_input_digests, validate_rg_line,
-    write_provenance_sidecars_with_io,
+    DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, validate_rg_line,
+    write_provenance_sidecars_with_io, written_digest_entry,
 };
 
 /// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
@@ -520,13 +520,14 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     }
     let pre_digests = spawn_input_digests(&input_paths);
     run_with_threads(opts.config.threads, || {
-        let eff_cfg = if opts.long_fqs.is_empty() {
+        let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
         } else {
-            execute_long_align(opts)?
+            (execute_long_align(opts)?, Vec::new())
         };
         if let Some(&out) = output_paths.first() {
-            let pre = pre_digests.join().unwrap_or_default(); // a panicked prehash: hash at the end
+            let mut pre = pre_digests.join().unwrap_or_default(); // a panicked prehash: hash at the end
+            pre.extend(out_digests);
             write_provenance_sidecars_with_io(
                 out,
                 (&input_paths, &output_paths, &pre),
@@ -541,7 +542,8 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     .map_err(|e| map_file_err(&opts.fasta, e))?
 }
 
-fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
+/// The effective config and, for `-o x.bam`, the BAM's digest entry for the provenance sidecar.
+fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
     let args: Vec<String> = std::env::args().collect();
     let mut align_cfg = opts.config.align;
     let out_cfg = opts.config.outlier.to_fraser2_config();
@@ -582,7 +584,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         two_pass: opts.two_pass,
         learn_single_fragment: opts.learn_single_fragment,
     };
-    let (_, mut records) = run_custom_genome_benchmark(&spec)?;
+    let (report, mut records) = run_custom_genome_benchmark(&spec)?;
     if let Some(fr_p) = &opts.out_fraser
         && opts.config.outlier != pulsar_core::config::OutlierParams::default()
     {
@@ -590,7 +592,9 @@ fn execute_short_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         fs::write(fr_p, pulsar_io::ga4gh::format_fraser2_tsv(&records))
             .map_err(|e| map_file_err(fr_p, e))?;
     }
-    Ok(opts.config.clone())
+    let bam = opts.out_bam.as_deref().zip(report.out_bam_sha256);
+    let bam_digest = bam.and_then(|(p, d)| written_digest_entry(p, d));
+    Ok((opts.config.clone(), bam_digest.into_iter().collect()))
 }
 
 fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {

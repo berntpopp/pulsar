@@ -1,10 +1,9 @@
 //! Per-run provenance sidecar (`<out>.prov.json`), resolved config writer (`<out>.config.toml`),
 //! `@PG` header formatter, and dirty-tree benchmark guard (`#17`, `#19`).
 
-use pulsar_core::config::{PulsarConfig, sha256_compress, sha256_hex};
+use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
 use serde_json::{Value, json};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -61,56 +60,13 @@ pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String 
 }
 
 fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let mut buf = vec![0u8; 65_536];
-    let mut tail = [0u8; 64];
-    let (mut tail_len, mut total_bytes) = (0usize, 0u64);
+    let (mut sha, mut buf) = (Sha256::default(), vec![0u8; 65_536]);
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match reader.read(&mut buf)? {
+            0 => return Ok(sha.finish()),
+            n => sha.update(&buf[..n]),
         }
-        total_bytes += n as u64;
-        let mut slice = &buf[..n];
-        if tail_len > 0 {
-            let take = (64 - tail_len).min(slice.len());
-            tail[tail_len..tail_len + take].copy_from_slice(&slice[..take]);
-            tail_len += take;
-            slice = &slice[take..];
-            if tail_len < 64 {
-                continue;
-            }
-            sha256_compress(&mut state, &tail);
-        }
-        let (chunks, rem) = slice.as_chunks::<64>();
-        for blk in chunks {
-            sha256_compress(&mut state, blk);
-        }
-        tail[..rem.len()].copy_from_slice(rem);
-        tail_len = rem.len();
     }
-    let mut pad = [0u8; 128];
-    pad[..tail_len].copy_from_slice(&tail[..tail_len]);
-    pad[tail_len] = 0x80;
-    let pad_total = if tail_len < 56 { 64 } else { 128 };
-    pad[pad_total - 8..pad_total].copy_from_slice(&(total_bytes * 8).to_be_bytes());
-    for blk in pad[..pad_total].as_chunks::<64>().0 {
-        sha256_compress(&mut state, blk);
-    }
-    let mut out = String::with_capacity(64);
-    for w in state {
-        let _ = write!(out, "{w:08x}");
-    }
-    Ok((out, total_bytes))
 }
 
 /// `(canonical path, bytes, sha256, mtime it is valid up to)`; keyed by canonical path, so a
@@ -140,6 +96,23 @@ pub(crate) fn spawn_input_digests(inputs: &[&Path]) -> std::thread::JoinHandle<P
                 .collect()
         })
     })
+}
+
+/// Digest `(sha256, bytes)` of `path` computed while writing it, as a cache entry valid while the
+/// file keeps that size and its current mtime.
+pub(crate) fn written_digest_entry(
+    path: &Path,
+    (sha, bytes): (String, u64),
+) -> Option<DigestEntry> {
+    let meta = fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() == bytes)?;
+    Some((
+        fs::canonicalize(path).ok()?,
+        bytes,
+        sha,
+        meta.modified().ok()?,
+    ))
 }
 
 /// Digest of `path` valid while it keeps its size and pre-hash mtime; `None` when the sidecar
@@ -424,7 +397,7 @@ fn digest_inputs_and_outputs(
         || {
             out_paths
                 .par_iter()
-                .filter_map(|p| digest_file(p, &[]))
+                .filter_map(|p| digest_file(p, pre))
                 .collect()
         },
     )
@@ -557,6 +530,32 @@ mod tests {
         let got = sha(digest_file(&fa, &pre));
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(got, Some(json!(sha256_hex(b">c\nacgtacgt\n"))));
+        Ok(())
+    }
+
+    #[test]
+    fn written_digest_is_trusted_only_for_the_size_it_was_hashed_at() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_prov_out_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let bam = dir.join("x.bam");
+        fs::write(&bam, b"bgzf")?;
+        assert!(
+            written_digest_entry(&bam, ("w".to_owned(), 5)).is_none(),
+            "size mismatch"
+        );
+        let entry = written_digest_entry(&bam, ("w".to_owned(), 4))
+            .into_iter()
+            .collect::<Vec<_>>();
+        let sha = |c: &[DigestEntry]| digest_file(&bam, c).map(|v| v["sha256"].clone());
+        assert_eq!(
+            sha(&entry),
+            Some(json!("w")),
+            "no second pass over the output"
+        );
+        fs::write(&bam, b"bgzf+")?;
+        let got = sha(&entry);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(json!(sha256_hex(b"bgzf+"))));
         Ok(())
     }
 

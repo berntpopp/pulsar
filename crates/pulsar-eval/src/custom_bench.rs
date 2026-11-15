@@ -268,6 +268,9 @@ pub struct CustomGenomeBenchReport {
     pub expressed_genes: usize,
     pub align_ms: f64,
     pub fragments_per_sec: f64,
+    /// SHA-256 (hex) and size of `--out-bam`, hashed while it was written (for provenance).
+    #[serde(skip)]
+    pub out_bam_sha256: Option<(String, u64)>,
 }
 
 fn io_file_err(path: &Path, source: std::io::Error) -> EvalError {
@@ -351,7 +354,7 @@ fn finish_bam_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     state: BamBatchState,
-) -> Result<(), EvalError> {
+) -> Result<Option<(String, u64)>, EvalError> {
     let (pairs, mates, bam) = state;
     if let Some(cram_p) = &spec.out_cram {
         let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
@@ -363,15 +366,16 @@ fn finish_bam_outputs(
             Some(rg_and_cl),
         )?;
     }
-    if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam) {
-        w.finish().map_err(|s| io_file_err(bam_p, s))?;
-    }
+    let bam_sha = match (&spec.out_bam, bam) {
+        (Some(bam_p), Some(w)) => Some(w.finish().map_err(|s| io_file_err(bam_p, s))?),
+        _ => None,
+    };
     // Freeing up to 25M buffered CRAM pairs (3 heap blocks each) takes seconds; do it off the
     // critical path. If no thread can be spawned the closure is dropped, freeing them here.
     if !pairs.is_empty() {
         let _ = std::thread::Builder::new().spawn(move || drop((pairs, mates)));
     }
-    Ok(())
+    Ok(bam_sha)
 }
 
 type StreamAccumulators = (
@@ -383,6 +387,7 @@ type StreamAccumulators = (
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
     StreamAccumulators,
+    Option<(String, u64)>,
 );
 
 fn init_stream_accumulators(
@@ -618,8 +623,12 @@ fn stream_align_and_write_outputs(
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
-    finish_bam_outputs(spec, index, bam_state)?;
-    Ok((stream.finish_with_gene_quant(index, &spec.align_cfg), accs))
+    let bam_sha = finish_bam_outputs(spec, index, bam_state)?;
+    Ok((
+        stream.finish_with_gene_quant(index, &spec.align_cfg),
+        accs,
+        bam_sha,
+    ))
 }
 
 fn write_monorail_coverage_and_qc(
@@ -760,6 +769,7 @@ fn build_bench_report(
         expressed_genes,
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
+        out_bam_sha256: None,
     }
 }
 
@@ -782,7 +792,7 @@ pub fn run_custom_genome_benchmark(
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let ((summary, q_recs), accs) =
+    let ((summary, q_recs), accs, bam_sha) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
@@ -792,15 +802,14 @@ pub fn run_custom_genome_benchmark(
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
     }
     write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, accs)?;
-    Ok((
-        build_bench_report(
-            &loaded.index,
-            (loaded.txs.len(), loaded.snps.len(), expressed),
-            (loaded.build_ms, align_ms),
-            &summary,
-        ),
-        gf_records,
-    ))
+    let mut report = build_bench_report(
+        &loaded.index,
+        (loaded.txs.len(), loaded.snps.len(), expressed),
+        (loaded.build_ms, align_ms),
+        &summary,
+    );
+    report.out_bam_sha256 = bam_sha;
+    Ok((report, gf_records))
 }
 
 impl H9LargeCohortReport {
