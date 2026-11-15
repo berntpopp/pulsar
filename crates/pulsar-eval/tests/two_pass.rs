@@ -123,6 +123,39 @@ fn two_pass_with_bam_buffer_keeps_sam_identical() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `pulsar bench --out-bam --out-cram`: the CRAM buffer copies each chunk before the BAM writer
+/// moves it, so adding `--out-cram` must not change the BAM, and the CRAM gets every read too.
+#[test]
+fn bam_and_cram_together_both_get_every_read() {
+    let dir = fixture_dir("bam_cram");
+    let one = |bam: &str, cram: Option<&str>| {
+        let spec = CustomGenomeBenchSpec {
+            fasta: dir.join("ref.fa"),
+            fastq_singles: vec![dir.join("r.fq")],
+            out_bam: Some(dir.join(bam)),
+            out_cram: cram.map(|c| dir.join(c)),
+            ..CustomGenomeBenchSpec::default()
+        };
+        let pool = ThreadPoolBuilder::new().num_threads(4).build();
+        assert!(pool.is_ok_and(|p| p.install(|| run_custom_genome_benchmark(&spec).is_ok())));
+        std::fs::read(dir.join(bam)).unwrap_or_default()
+    };
+    let bam_only = one("only.bam", None);
+    assert!(
+        bam_only.len() > 100_000,
+        "BAM holds the {FILLERS} filler reads"
+    );
+    assert_eq!(one("both.bam", Some("both.cram")), bam_only);
+    let contigs = [pulsar_io::fasta::FastaContig {
+        name: "c1".to_owned(),
+        seq: reference(),
+    }];
+    let cram = pulsar_io::cram::read_cram_to_observations(&dir.join("both.cram"), &contigs);
+    let _ = std::fs::remove_dir_all(&dir);
+    let n = cram.map_or(0, |c| c.primary_records);
+    assert!(n > FILLERS, "CRAM holds every read ({n} primary records)");
+}
+
 /// #349: pass 1 drains a pipe (`<(zcat ..)` = `/dev/fd/N`), so pass 2 would see 0 reads and
 /// still exit Ok; two-pass must reject non-regular inputs up front instead.
 #[test]
