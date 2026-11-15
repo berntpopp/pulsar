@@ -20,6 +20,9 @@ use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 
+/// The two mates of one fragment (`None` = unmapped).
+pub type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
+
 /// Mandatory 28-byte RFC 1952 `BGZF` end-of-file marker required by `samtools`.
 pub const BGZF_EOF: [u8; 28] = [
     0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
@@ -478,6 +481,11 @@ impl<W: Write> StreamingBamWriter<W> {
         write_bam_records_chunk(&mut self.wtr, pairs, mates, self.rg_id.as_deref(), true)
     }
 
+    /// Write already-compressed `BGZF` blocks (the external-sort merge in `bam_sort`).
+    pub(crate) fn write_raw(&mut self, blocks: &[u8]) -> io::Result<()> {
+        self.wtr.write_all(blocks)
+    }
+
     /// Emit the mandatory 28-byte `BGZF_EOF` block and flush the underlying writer.
     pub fn finish(mut self) -> io::Result<W> {
         write_bam_eof_block(&mut self.wtr).map(|()| self.wtr)
@@ -517,29 +525,7 @@ pub fn write_bam_records_chunk<W: Write>(
     rg_id: Option<&str>,
     sort_chunk: bool,
 ) -> io::Result<()> {
-    let n_pairs = pairs.len().min(mates.len());
-    let mut records: Vec<(usize, bool)> = (0..n_pairs)
-        .flat_map(|i| {
-            let is_pe = !pairs[i].r2.is_unpaired() || mates[i].1.is_some();
-            [Some((i, false)), is_pe.then_some((i, true))]
-                .into_iter()
-                .flatten()
-        })
-        .collect();
-    if sort_chunk {
-        // Keys are unique (`i`, `is_r2`), so the parallel sort gives the same order as a serial one.
-        let mut keyed: Vec<_> = records
-            .par_iter()
-            .map(|&(i, is_r2)| {
-                let (a, b) = (mates[i].0.as_ref(), mates[i].1.as_ref());
-                let m = if is_r2 { b.or(a) } else { a.or(b) };
-                let pos = m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos()));
-                (pos, i, is_r2)
-            })
-            .collect();
-        keyed.par_sort_unstable();
-        records = keyed.into_iter().map(|(_, i, is_r2)| (i, is_r2)).collect();
-    }
+    let records = chunk_records(pairs, mates, sort_chunk);
     for sup in records.chunks(4_096 * 32) {
         for b in sup
             .par_chunks(4_096)
@@ -550,6 +536,41 @@ pub fn write_bam_records_chunk<W: Write>(
         }
     }
     Ok(())
+}
+
+/// `(pair index, is_r2)` of every BAM record of a batch, in batch order or coordinate order.
+pub(crate) fn chunk_records(
+    pairs: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    sort: bool,
+) -> Vec<(usize, bool)> {
+    let n_pairs = pairs.len().min(mates.len());
+    let records = (0..n_pairs).flat_map(|i| {
+        let is_pe = !pairs[i].r2.is_unpaired() || mates[i].1.is_some();
+        [Some((i, false)), is_pe.then_some((i, true))]
+            .into_iter()
+            .flatten()
+    });
+    if !sort {
+        return records.collect();
+    }
+    // Keys are unique (`i`, `is_r2`), so the parallel sort gives the same order as a serial one.
+    let mut keyed: Vec<_> = records
+        .map(|(i, is_r2)| (record_position(mates, i, is_r2), i, is_r2))
+        .collect();
+    keyed.par_sort_unstable();
+    keyed.into_iter().map(|(_, i, is_r2)| (i, is_r2)).collect()
+}
+
+/// Coordinate sort position `(chrom_id, start)` of one record; unmapped pairs sort last.
+pub(crate) fn record_position(
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    i: usize,
+    is_r2: bool,
+) -> (u8, u32) {
+    let (a, b) = (mates[i].0.as_ref(), mates[i].1.as_ref());
+    let m = if is_r2 { b.or(a) } else { a.or(b) };
+    m.map_or((u8::MAX, u32::MAX), |x| (x.chrom_id, x.start_pos()))
 }
 
 /// Write the 28-byte RFC 1952 `BGZF_EOF` marker and flush `wtr`.
@@ -621,26 +642,57 @@ fn encode_and_compress_record_chunk(
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_id: Option<&str>,
 ) -> io::Result<Vec<u8>> {
-    let (mut raw, mut rec, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    let mut packer = BgzfPacker::default();
+    let mut rec = Vec::new();
     for &(i, is_r2) in rec_chunk {
-        let (p, (m1, m2)) = (&pairs[i], &mates[i]);
-        let (s1, s2) = crate::ga4gh::long_mate_seqs(p);
-        let (rq, pair) = if is_r2 {
-            ((&p.r2, s2, p.q2.as_slice()), (m2.as_ref(), m1.as_ref()))
-        } else {
-            ((&p.r1, s1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
-        };
-        let role = (!p.r2.is_unpaired() || m2.is_some()).then_some(!is_r2);
         rec.clear();
-        append_bam_mate_record(&mut rec, (&p.id, role, rg_id), rq, pair);
-        if !raw.is_empty() && raw.len() + rec.len() > 65_280 {
-            flush_bgzf_blocks(&mut out, &raw)?;
-            raw.clear();
-        }
-        raw.extend_from_slice(&rec);
+        encode_bam_record(&mut rec, (pairs, mates), (i, is_r2), rg_id);
+        packer.push(&rec)?;
     }
-    flush_bgzf_blocks(&mut out, &raw)?;
-    Ok(out)
+    packer.finish()
+}
+
+/// Append the binary BAM record of mate `is_r2` of pair `i` to `rec`.
+pub(crate) fn encode_bam_record(
+    rec: &mut Vec<u8>,
+    (pairs, mates): (&[FastqPair], &[MatePair]),
+    (i, is_r2): (usize, bool),
+    rg_id: Option<&str>,
+) {
+    let (p, (m1, m2)) = (&pairs[i], &mates[i]);
+    let (s1, s2) = crate::ga4gh::long_mate_seqs(p);
+    let (rq, pair) = if is_r2 {
+        ((&p.r2, s2, p.q2.as_slice()), (m2.as_ref(), m1.as_ref()))
+    } else {
+        ((&p.r1, s1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
+    };
+    let role = (!p.r2.is_unpaired() || m2.is_some()).then_some(!is_r2);
+    append_bam_mate_record(rec, (&p.id, role, rg_id), rq, pair);
+}
+
+/// Packs one 4,096-record group into BGZF blocks: a block closes before the record that would
+/// push it past 65,280 bytes. In-memory and merged (external-sort) BAM output share this rule,
+/// so both give the same bytes.
+#[derive(Default)]
+pub(crate) struct BgzfPacker {
+    raw: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl BgzfPacker {
+    pub(crate) fn push(&mut self, rec: &[u8]) -> io::Result<()> {
+        if !self.raw.is_empty() && self.raw.len() + rec.len() > 65_280 {
+            flush_bgzf_blocks(&mut self.out, &self.raw)?;
+            self.raw.clear();
+        }
+        self.raw.extend_from_slice(rec);
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<Vec<u8>> {
+        flush_bgzf_blocks(&mut self.out, &self.raw)?;
+        Ok(self.out)
+    }
 }
 
 /// Compress `raw` as consecutive `<= 65,280`-byte BGZF blocks; one oversized record (a `> ~43 kb`
