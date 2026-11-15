@@ -6,6 +6,7 @@ use crate::stats::beta_binomial_log_pmf;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 const DIPLOID_BB_PARAMS: [(f64, f64); 3] = [(0.005, 0.005), (0.50, 0.02), (0.995, 0.005)];
 const KINSHIP_LABELS: [&str; 5] = [
@@ -273,10 +274,10 @@ impl ShortReadVcfAccumulator {
         }
     }
     fn add_ref_delta(&mut self, key: (u8, u32), d: i32) {
-        let e = self.ref_deltas.entry(key).or_insert(0);
-        *e += d;
-        if *e == 0 {
-            self.ref_deltas.remove(&key);
+        match self.ref_deltas.entry(key) {
+            Entry::Occupied(e) if *e.get() == -d => drop(e.remove()),
+            Entry::Occupied(mut e) => *e.get_mut() += d,
+            Entry::Vacant(e) => drop(e.insert(d)),
         }
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
@@ -298,8 +299,8 @@ impl ShortReadVcfAccumulator {
     #[must_use]
     pub fn finish(&self, chroms: &[IndexedChrom], cfg: &ShortVcfConfig) -> Vec<ShortVcfRecord> {
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
-        let mut keys: Vec<(u8, u32)> = self.site_counts.keys().copied().collect();
-        keys.extend(self.target_sites.keys());
+        let mut keys = Vec::with_capacity(self.site_counts.len() + self.target_sites.len());
+        keys.extend(self.site_counts.keys().chain(self.target_sites.keys()));
         keys.sort_unstable();
         keys.dedup();
         // Each ref run's `+1`/`-1` pair lands on the first key at/after its bound, so sums stay exact.
