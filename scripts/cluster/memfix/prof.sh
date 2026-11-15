@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh plus a per-thread CPU sampler: every 1 s, `t tid utime+stime(ticks)` for each thread of pulsar
-# into threads.txt (main thread tid == pid), to find serial phases. Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M>
+# into threads.txt (main thread tid == pid), to find serial phases. Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M|1M>
 #SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/prof_%j.log
 set -euo pipefail
 M=$SCRATCH/memfix
@@ -9,6 +9,7 @@ C=$B/sim/sr/sim/cohort S=$B/sim/sr/sim/CTRL_02
 bin=$1 tag=$2 depth=$3 out=$M/out/$2-$3
 r=$S
 [[ $depth == 10M ]] && r=$M/sub
+[[ $depth == 1M ]] && r=$M/sub1 # head -n 4000000 of sub/R{1,2}.fq.gz
 rm -rf "$out"; mkdir -p "$out"
 { hostname; lscpu | grep 'Model name'; } >"$out/time.log"
 /usr/bin/time -v -a -o "$out/time.log" "$bin" align --preset sr --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" \
