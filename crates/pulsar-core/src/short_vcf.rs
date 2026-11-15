@@ -3,6 +3,7 @@ use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -141,6 +142,12 @@ pub fn compute_diploid_genotype_likelihoods(
     sorted.sort_unstable();
     ([HomRef, Het, HomAlt][best], sorted[1].min(99), pl)
 }
+/// One pair for [`ShortReadVcfAccumulator::observe_pairs`]: `(m1, m2)`, `(r1, r2)`, `(q1, q2)`.
+pub type VcfPairObs<'a> = (
+    (Option<&'a MateAlignment>, Option<&'a MateAlignment>),
+    (&'a PackedRead2Bit, &'a PackedRead2Bit),
+    (&'a [u8], &'a [u8]),
+);
 /// Streaming short-read allele accumulator supporting target SNP panels and de novo SNV discovery.
 #[derive(Debug, Default, Clone)]
 pub struct ShortReadVcfAccumulator {
@@ -247,6 +254,28 @@ impl ShortReadVcfAccumulator {
             self.count_base(chroms, (cid2, pos, b), &mut run);
         }
         self.flush_run(cid2, run);
+    }
+    /// [`Self::observe_pair`] for pairs `0..len` (`get(i)` yields pair `i`), in parallel shards of
+    /// 1,024 pairs merged in order; counts are integer sums, so identical to the serial loop.
+    pub fn observe_pairs<'a, F>(&mut self, chroms: &[IndexedChrom], len: usize, get: F)
+    where
+        F: Fn(usize) -> VcfPairObs<'a> + Sync,
+    {
+        const SHARD: usize = 1_024;
+        let shards: Vec<Self> = (0..len.div_ceil(SHARD))
+            .into_par_iter()
+            .map(|k| {
+                let mut s = Self::with_config(&self.cfg);
+                for i in k * SHARD..len.min((k + 1) * SHARD) {
+                    let (m, r, q) = get(i);
+                    s.observe_pair(chroms, m, r, q);
+                }
+                s
+            })
+            .collect();
+        for s in shards {
+            self.merge(s);
+        }
     }
     /// Count one HQ base: non-ref into `site_counts`; ref extends the ascending run `(first, last)`.
     fn count_base(
