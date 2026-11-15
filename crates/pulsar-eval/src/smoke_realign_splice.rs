@@ -280,7 +280,7 @@ fn verify_fraser_bams(repo_root: &Path) -> (usize, usize, bool, bool) {
             for f in &s.fragments {
                 sh.observe_fragment(f);
             }
-            let t = reduce_splice_shards(&[sh]);
+            let t = reduce_splice_shards([sh]);
             s_ok &= check_bam_split_parity(&t, &s.fragments);
             u_ok &= check_bam_unsplit_parity(&t, &s.fragments);
         }
@@ -305,7 +305,7 @@ pub fn run_h4_inline_fraser_jaccard(scale: SmokeScale, repo_root: &Path) -> H4Sp
         .par_chunks(chunk_len)
         .map(observe_compact_chunk)
         .collect();
-    let reduced = reduce_splice_shards(&shards);
+    let reduced = reduce_splice_shards(shards);
     let _jaccard = compute_fraser2_jaccard(&reduced, DEFAULT_JACCARD_PSEUDOCOUNT);
     let outrigger = extract_outrigger_se_mxe(&reduced, 5_000);
     let elapsed = t0.elapsed();
