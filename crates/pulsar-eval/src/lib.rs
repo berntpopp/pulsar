@@ -29,6 +29,7 @@ pub mod h9_cohort;
 pub mod h9_giab;
 pub mod h9_shard;
 pub mod long_read;
+pub mod mem_report;
 pub mod phasing_eval;
 pub mod real_data;
 pub mod smoke;
@@ -87,6 +88,7 @@ pub fn load_or_build_spliced_index_with_mode(
         })
         .collect();
     let map = build_chrom_lookup(&contigs);
+    mem_report::log_rss("after fasta");
     let cached_q = pidx_path.and_then(|pidx| {
         let meta = read_pidx_meta_from_file(pidx).ok()?;
         let exp_len = gtf.and_then(|g| std::fs::metadata(g).ok().map(|m| m.len()));
@@ -106,6 +108,7 @@ pub fn load_or_build_spliced_index_with_mode(
         gtf.map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?
     };
     let (snps, phasing) = vcf.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
+    mem_report::log_rss("after gtf/vcf");
     let t0 = Instant::now();
     let mut index = match pidx_path {
         Some(pidx) => load_index_from_pidx(pidx, contigs, &snps, &txs)?,
@@ -113,13 +116,15 @@ pub fn load_or_build_spliced_index_with_mode(
     };
     set_het_phasing(&mut index, phasing);
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok(LoadedSplicedIndex {
+    let loaded = LoadedSplicedIndex {
         index,
         txs,
         q_txs,
         snps,
         build_ms,
-    })
+    };
+    mem_report::log_index(&loaded);
+    Ok(loaded)
 }
 
 /// Save a built [`VariantSplicedIndex`] to `.pidx` along with optional cached [`QuantTranscript`] metadata.
