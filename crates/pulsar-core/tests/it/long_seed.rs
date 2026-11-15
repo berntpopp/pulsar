@@ -1,7 +1,11 @@
 //! Dense exon seed table rescues high-error long reads that carry no error-free primary 21-mer.
 
-use pulsar_core::aligner::{AlignConfig, IndexTranscript, align_long_read};
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_read,
+};
+use pulsar_core::aligner_long::align_long_batch_with_cigar;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
+use pulsar_core::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -55,4 +59,36 @@ fn dense_exon_seeds_map_a_read_without_error_free_21mers_on_both_strands() {
             .collect();
         assert_eq!(jx, vec![(6_000, 12_000)]);
     }
+}
+
+/// #360: `align_long_batch_with_cigar` drops the fusion/circRNA report, so its alignments must equal
+/// stages 1-3 (`refine_long_alignments`) exactly, including on a chimeric read that reaches stage 4.
+#[test]
+fn long_batch_alignments_match_stage_1_3_refine_on_chimeric_reads() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x3601);
+    let mut rand_ref = || -> Vec<u8> { (0..6_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect() };
+    let (r1, r2) = (rand_ref(), rand_ref());
+    let contig = |name: &str, seq: &[u8]| IndexContig {
+        name: name.into(),
+        seq: seq.to_vec(),
+    };
+    let index = VariantSplicedIndex::build(&[contig("chr1", &r1), contig("chr2", &r2)], &[], &[]);
+    let reads = vec![
+        [&r1[1_000..1_400], &r2[2_000..2_150]].concat(),
+        r2[3_000..3_600].to_vec(),
+    ];
+    let cfg = AlignConfig::default();
+    let mut stage13: Vec<_> = reads
+        .iter()
+        .map(|r| align_long_read(&index, r, &cfg))
+        .collect();
+    let mut full = stage13.clone();
+    let _ = refine_long_alignments(&index, &reads, &mut stage13);
+    let rep = refine_long_cohort_splicing(&index, &reads, &mut full, &cfg);
+    assert_eq!(rep.fusions.len(), 1, "chimeric read must exercise stage 4");
+    assert_eq!(full, stage13, "stage 4 must not touch alignments");
+
+    let (summary, batch) = align_long_batch_with_cigar(&index, &reads, &cfg, true);
+    assert_eq!(batch, stage13);
+    assert_eq!(summary.mapped_fragments, 2);
 }

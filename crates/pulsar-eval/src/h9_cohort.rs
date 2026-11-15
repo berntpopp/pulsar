@@ -9,7 +9,7 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::phasing::PhasingConfig;
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
+use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig, drop_unsplit_junctions};
 use pulsar_io::fastq::read_long_fastq;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -21,7 +21,7 @@ use crate::h9_giab::{
     recompute_cohort_beta_binomial, run_happy_vcfeval, run_whatshap_compare, write_hg002_artifacts,
 };
 use crate::h9_shard::{
-    effective_pe_batch_size, filter_pe_manifest_for_shard, parse_pe_shard_env,
+    batch_slices, effective_pe_batch_size, filter_pe_manifest_for_shard, parse_pe_shard_env,
     partition_cached_pe_manifest, read_or_stage_pe_pairs, save_cached_pe_batch,
     use_shard_cache_env, write_h9_outliers_tsv,
 };
@@ -403,29 +403,6 @@ fn run_h9a_hg002_giab(
 type PrefetchedLongSample = (String, String, Vec<Vec<u8>>);
 type PrefetchedPeSample = Vec<(PackedRead2Bit, PackedRead2Bit)>;
 
-fn batch_slices<T>(
-    manifest: &[T],
-    max_b: usize,
-    budget: u64,
-    weight: impl Fn(&T) -> u64,
-) -> Vec<&[T]> {
-    let (mut batches, mut idx) = (Vec::new(), 0usize);
-    while idx < manifest.len() {
-        let (mut bytes, mut step) = (0u64, 0usize);
-        for item in &manifest[idx..(idx + max_b).min(manifest.len())] {
-            let w = weight(item);
-            if step > 0 && bytes.saturating_add(w) > budget {
-                break;
-            }
-            (bytes, step) = (bytes.saturating_add(w), step + 1);
-        }
-        let step = step.max(1);
-        batches.push(&manifest[idx..idx + step]);
-        idx += step;
-    }
-    batches
-}
-
 fn batch_time_scale(n: usize, raw_sum: f64, batch_ms: f64) -> f64 {
     if n > 1 && raw_sum > batch_ms && batch_ms > 0.0 {
         batch_ms / raw_sum
@@ -563,7 +540,7 @@ fn align_pe_batch(
                 total_fragments: n_frags,
                 mapped_fragments: sum.mapped_fragments,
                 spliced_fragments: sum.spliced_fragments,
-                jaccard_junctions: sum.jaccard_rows.len(),
+                jaccard_junctions: crate::real_data::split_junctions(&sum.jaccard_rows),
                 outrigger_se: sum.outrigger_events.skipped_exons.len(),
                 outrigger_mxe: sum.outrigger_events.mutually_exclusive_exons.len(),
                 align_ms: ms,
@@ -613,7 +590,8 @@ fn run_h9c_pe_cohort(
     )?;
     combined.extend(aligned);
     combined.sort_by(|a, b| a.0.sample_id.cmp(&b.0.sample_id));
-    let (samples, cohort_rows): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+    let (samples, mut cohort_rows): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+    drop_unsplit_junctions(&mut cohort_rows);
     if shard.is_some() {
         return Ok((samples, 0, 0));
     }

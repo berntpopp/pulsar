@@ -10,7 +10,9 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::splicing_cohort::screen_cohort_rows;
-pub use crate::splicing_cohort::{intron_jaccard_denom, recompute_cohort_beta_binomial};
+pub use crate::splicing_cohort::{
+    drop_unsplit_junctions, intron_jaccard_denom, recompute_cohort_beta_binomial,
+};
 pub use crate::splicing_events::{
     MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
     logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq,
@@ -563,13 +565,23 @@ pub fn compute_fraser2_jaccard_with_keys(
     candidate_keys: &[PackedJunctionKey],
     min_denom: u32,
 ) -> Vec<Fraser2JaccardRow> {
-    let sums = build_site_split_sums(tensor);
     let mut keys: Vec<PackedJunctionKey> = tensor.junctions.keys().copied().collect();
     keys.extend_from_slice(candidate_keys);
     keys.sort_unstable();
     keys.dedup();
-    keys.into_iter()
-        .filter_map(|k| {
+    jaccard_rows_over_sorted(tensor, pseudocount, &keys, min_denom)
+}
+
+/// Rows over sorted, deduplicated `keys` that already contain every `tensor` junction.
+fn jaccard_rows_over_sorted(
+    tensor: &ReducedSpliceTensor,
+    pseudocount: f64,
+    keys: &[PackedJunctionKey],
+    min_denom: u32,
+) -> Vec<Fraser2JaccardRow> {
+    let sums = build_site_split_sums(tensor);
+    keys.iter()
+        .filter_map(|&k| {
             let (row, denom) = eval_sample_jaccard_at(tensor, &sums, k, pseudocount);
             (tensor.junctions.contains_key(&k) || denom >= min_denom.max(1)).then_some(row)
         })
@@ -642,7 +654,7 @@ fn tensor_rows(
     keys.dedup();
     cohort
         .par_iter()
-        .map(|t| compute_fraser2_jaccard_with_keys(t, cfg.pseudocount, &keys, cfg.min_coverage))
+        .map(|t| jaccard_rows_over_sorted(t, cfg.pseudocount, &keys, cfg.min_coverage))
         .collect()
 }
 

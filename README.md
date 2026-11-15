@@ -60,6 +60,8 @@ cargo run --release -p pulsar-cli -- align \
   -o /tmp/rnavar.sam
 ```
 
+Cohort aberrant-splicing screen over per-sample `--out-fraser` tables (`pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fraser.tsv>]...`): with `N >= 100` samples (reported + panel) it writes beta-binomial BH-FDR calls (`padj <= 0.1`, `|dJ| >= 0.1`, denominator `>= 10`) and `out.tsv.samples.tsv` (calls per sample, `qc = FAIL` above 50); with `25 <= N < 100` it writes only the top `--top-k` (default 10) cells per sample by `p` (`rank` column, not calls); below 25 it refuses. Panel samples join the background and are not reported; they must come from the same tissue and library protocol as the reported samples (FRASER 2.0 guidance; the screen does not correct for batch on real cohorts). Calibration: [`results/v0.20_splice_screen.md`](results/v0.20_splice_screen.md).
+
 Short-read SAM/BAM records carry `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced) and, with `--vcf`, `HP:i`/`PS:i` in the WhatsHap/IGV/DeepVariant sense: `HP:i:1`/`2` is the haplotype whose phased het alleles the mate carries, `PS:i` its VCF phase set (`FORMAT/PS`; `1` when the VCF has none). No `HP` is written when the mate covers no informative phased het, carries alleles of both haplotypes, or spans two phase sets; unphased (`0/1`) hets never set `HP`. PULSAR's own `--out-cram` stores `HP` but not `PS`.
 
 ---

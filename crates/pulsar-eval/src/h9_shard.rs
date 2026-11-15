@@ -181,7 +181,7 @@ pub fn load_cached_pe_sample(
     for l in lines.filter(|l| !l.is_empty()) {
         rows.push(parse_jaccard_row_line(l)?);
     }
-    (rows.len() == sample.jaccard_junctions).then_some((sample, rows))
+    (crate::real_data::split_junctions(&rows) == sample.jaccard_junctions).then_some((sample, rows))
 }
 
 fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardRow]) -> String {
@@ -418,6 +418,30 @@ pub fn write_h9_outliers_tsv(
         .map_err(|source| EvalError::Io(pulsar_io::error::IoError::File { path: dst, source }))
 }
 
+/// Split `manifest` into batches of at most `max_b` items and `budget` summed `weight` (>= 1 item each).
+pub(crate) fn batch_slices<T>(
+    manifest: &[T],
+    max_b: usize,
+    budget: u64,
+    weight: impl Fn(&T) -> u64,
+) -> Vec<&[T]> {
+    let (mut batches, mut idx) = (Vec::new(), 0usize);
+    while idx < manifest.len() {
+        let (mut bytes, mut step) = (0u64, 0usize);
+        for item in &manifest[idx..(idx + max_b).min(manifest.len())] {
+            let w = weight(item);
+            if step > 0 && bytes.saturating_add(w) > budget {
+                break;
+            }
+            (bytes, step) = (bytes.saturating_add(w), step + 1);
+        }
+        let step = step.max(1);
+        batches.push(&manifest[idx..idx + step]);
+        idx += step;
+    }
+    batches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +536,39 @@ mod tests {
             (400_000, 150_000, 3500.0),
         );
         assert!(!r_fail_full.gate_passed);
+    }
+
+    #[test]
+    fn cached_sample_with_zero_split_rows_round_trips() {
+        // #359: rows hold zero-split retention rows; the header counts split junctions only.
+        let row = |split_count: u32, s: u32| Fraser2JaccardRow {
+            key: PackedJunctionKey::new(0, 1_000, 2_000 + s, SpliceStrand::Forward)
+                .unwrap_or(PackedJunctionKey(0)),
+            split_count,
+            h1_alt_count: 0,
+            h2_ref_count: 0,
+            donor_split_sum: split_count,
+            acceptor_split_sum: split_count,
+            unsplit_donor: 4,
+            unsplit_acceptor: 4,
+            jaccard: 0.5,
+        };
+        let rows = vec![row(5, 0), row(0, 100)];
+        let sample = PeWholeGenomeSample {
+            sample_id: "S0".into(),
+            total_fragments: 10,
+            mapped_fragments: 9,
+            spliced_fragments: 5,
+            jaccard_junctions: crate::real_data::split_junctions(&rows),
+            outrigger_se: 0,
+            outrigger_mxe: 0,
+            align_ms: 1.0,
+            fragments_per_sec: 1.0,
+        };
+        let dir = std::env::temp_dir().join(format!("pulsar_h9_zero_split_{}", std::process::id()));
+        save_cached_pe_batch(&dir, &[(sample, rows)], true);
+        let loaded = load_cached_pe_sample(&dir, "S0", false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.map(|(_, r)| r.len()), Some(2));
     }
 }
