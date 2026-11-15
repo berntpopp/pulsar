@@ -6,9 +6,10 @@
 //! both annotated and end-of-stream novel cryptic junctions without writing a BAM.
 
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::pos_sums::PosSums;
 use crate::splicing_cohort::screen_cohort_rows;
 pub use crate::splicing_cohort::{
     drop_unsplit_junctions, intron_jaccard_denom, recompute_cohort_beta_binomial,
@@ -24,11 +25,6 @@ mod reduce_tests;
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
-
-/// Sparse `unsplit_delta` tile width (`1,024` bp = `4 KiB` L1d-resident slab per active exon cluster).
-const TILE_SHIFT: u32 = 10;
-const TILE_LEN: usize = 1 << TILE_SHIFT;
-const TILE_MASK: u32 = (1 << TILE_SHIFT) - 1;
 
 const MAX_DONOR_POS: u32 = (1 << 28) - 1;
 const MAX_INTRON_LEN: u32 = (1 << 26) - 1;
@@ -257,7 +253,8 @@ impl Default for SpliceTensorConfig {
 pub struct SpliceTensorShard {
     cfg: SpliceTensorConfig,
     junctions: FxHashMap<PackedJunctionKey, JunctionAcc>,
-    delta_tiles: FxHashMap<(u8, u32), Vec<i32>>,
+    /// Unsplit-coverage `+1`/`-1` deltas at eroded span bounds; prefix sums give the coverage.
+    deltas: PosSums<i32>,
 }
 
 impl SpliceTensorShard {
@@ -266,7 +263,7 @@ impl SpliceTensorShard {
         Self {
             cfg,
             junctions: FxHashMap::default(),
-            delta_tiles: FxHashMap::default(),
+            deltas: PosSums::default(),
         }
     }
 
@@ -380,77 +377,66 @@ impl SpliceTensorShard {
     #[inline]
     fn record_eroded_span(&mut self, chrom_id: u8, lo: u32, hi: u32) {
         self.add_delta(chrom_id, lo, 1);
-        for t_mid in ((lo >> TILE_SHIFT) + 1)..(hi >> TILE_SHIFT) {
-            self.delta_tiles
-                .entry((chrom_id, t_mid))
-                .or_insert_with(|| vec![0i32; TILE_LEN]);
-        }
         self.add_delta(chrom_id, hi, -1);
     }
 
     #[inline]
     fn add_delta(&mut self, chrom_id: u8, pos: u32, val: i32) {
-        let tile = self
-            .delta_tiles
-            .entry((chrom_id, pos >> TILE_SHIFT))
-            .or_insert_with(|| vec![0i32; TILE_LEN]);
-        tile[(pos & TILE_MASK) as usize] += val;
+        self.deltas.add((chrom_id, pos), val);
     }
 
-    /// Merge all of `other` into `self`, moving tiles whose key `self` lacks.
-    fn merge_from(&mut self, mut other: Self) {
-        for (tk, src) in other.delta_tiles.drain() {
-            match self.delta_tiles.get_mut(&tk) {
-                Some(dst) => dst.iter_mut().zip(src).for_each(|(d, s)| *d += s),
-                None => drop(self.delta_tiles.insert(tk, src)),
-            }
-        }
-        self.merge_part_from(&other, 0, 1); // junctions only: `other`'s tiles are drained
+    /// Merge all of `other` into `self`, moving chromosomes whose deltas `self` lacks.
+    fn merge_from(&mut self, other: Self) {
+        self.merge_part_from(&other, 0, 1, false);
+        self.deltas.absorb(other.deltas);
     }
 
-    /// Merge the keys of `other` with `key % parts == part` into `self` (`(0, 1)` merges all), so
-    /// disjoint partitions of thread-local shards merge in parallel.
-    pub(crate) fn merge_part_from(&mut self, other: &Self, part: u64, parts: u64) {
+    /// Merge the junction keys with `key % parts == part` (and, if `with_deltas`, the deltas of
+    /// chromosomes with `chrom % parts == part`) into `self`, so disjoint partitions of
+    /// thread-local shards merge in parallel.
+    pub(crate) fn merge_part_from(
+        &mut self,
+        other: &Self,
+        part: u64,
+        parts: u64,
+        with_deltas: bool,
+    ) {
         for (&k, &acc) in other.junctions.iter().filter(|(k, _)| k.0 % parts == part) {
             let dst = self.junctions.entry(k).or_default();
             dst.split += acc.split;
             dst.h1_alt += acc.h1_alt;
             dst.h2_ref += acc.h2_ref;
         }
-        let tiles = other.delta_tiles.iter();
-        for (&tk, src_tile) in tiles.filter(|(tk, _)| u64::from(tk.1) % parts == part) {
-            let dst_tile = self
-                .delta_tiles
-                .entry(tk)
-                .or_insert_with(|| vec![0i32; TILE_LEN]);
-            for (d, &s) in dst_tile.iter_mut().zip(src_tile) {
-                *d += s;
-            }
+        if with_deltas {
+            self.deltas.merge_part(&other.deltas, part, parts);
         }
     }
 }
 
-/// Reduced genome-wide splice tensor with `O(1)` prefix-summed unspliced coverage tiles.
+/// Reduced genome-wide splice tensor: junction counts and per-chromosome unsplit coverage steps.
 #[derive(Debug, Default)]
 pub struct ReducedSpliceTensor {
     pub junctions: FxHashMap<PackedJunctionKey, JunctionAcc>,
-    cov_tiles: FxHashMap<(u8, u32), Vec<u32>>,
+    /// Per chromosome, `(pos, coverage from pos on)` at every coverage change, sorted by `pos`.
+    cov_steps: Vec<Vec<(u32, i32)>>,
 }
 
 impl ReducedSpliceTensor {
-    /// Query retroactive unspliced fragment coverage (`u_d` or `u_a`) at 0-based `boundary_pos` in `O(1)`.
+    /// Query retroactive unspliced fragment coverage (`u_d` or `u_a`) at 0-based `boundary_pos` in `O(log n)`.
     #[inline]
     #[must_use]
     pub fn unsplit_at(&self, chrom_id: u8, boundary_pos: u32) -> u32 {
-        self.cov_tiles
-            .get(&(chrom_id, boundary_pos >> TILE_SHIFT))
-            .map_or(0, |t| t[(boundary_pos & TILE_MASK) as usize])
+        let Some(steps) = self.cov_steps.get(usize::from(chrom_id)) else {
+            return 0;
+        };
+        let i = steps.partition_point(|e| e.0 <= boundary_pos);
+        i.checked_sub(1)
+            .map_or(0, |i| u32::try_from(steps[i].1.max(0)).unwrap_or(0))
     }
 }
 
-/// Reduce thread-local [`SpliceTensorShard`]s into a prefix-summed [`ReducedSpliceTensor`],
-/// consuming them: tiles are moved (and prefix-summed in place), never copied, so key-disjoint
-/// shards peak at one copy of the tensor.
+/// Reduce thread-local [`SpliceTensorShard`]s into a [`ReducedSpliceTensor`], consuming them
+/// (chromosome delta runs are moved, not copied, when shards hold disjoint chromosomes).
 #[must_use]
 pub fn reduce_splice_shards(
     shards: impl IntoIterator<Item = SpliceTensorShard>,
@@ -465,29 +451,22 @@ pub fn reduce_splice_shards(
     let mut junctions = acc.junctions;
     // STAR-like stricter support: novel REF-non-canonical junctions need >= 3 unique split reads.
     junctions.retain(|k, a| k.strand() != SpliceStrand::NonCanonical || a.split >= 3);
-    let mut tiles: Vec<((u8, u32), Vec<i32>)> = acc.delta_tiles.into_iter().collect();
-    tiles.sort_unstable_by_key(|&(tk, _)| tk);
-    let mut cov_tiles = FxHashMap::with_capacity_and_hasher(tiles.len(), FxBuildHasher);
-    let (mut cur_chrom, mut running) = (u8::MAX, 0i64);
-    for (tk, d_tile) in tiles {
-        if tk.0 != cur_chrom {
-            (cur_chrom, running) = (tk.0, 0);
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "coverage prefix sum is non-negative and <= u32::MAX"
-        )]
-        let to_cov = |dv: i32| {
-            running += i64::from(dv);
-            running.max(0) as u32
-        };
-        // Same-layout `i32 -> u32` map-collect reuses the tile's allocation in place.
-        cov_tiles.insert(tk, d_tile.into_iter().map(to_cov).collect());
-    }
+    let cov_steps = (0..acc.deltas.n_chroms())
+        .into_par_iter()
+        .map(|c| {
+            let mut running = 0i32;
+            acc.deltas
+                .chrom_iter(c)
+                .map(|(pos, d)| {
+                    running += d;
+                    (pos, running)
+                })
+                .collect()
+        })
+        .collect();
     ReducedSpliceTensor {
         junctions,
-        cov_tiles,
+        cov_steps,
     }
 }
 

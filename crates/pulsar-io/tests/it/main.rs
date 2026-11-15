@@ -22,8 +22,8 @@ use pulsar_io::ga4gh::{
 };
 use pulsar_io::gtf::read_gtf_transcripts;
 use pulsar_io::hugepage::{
-    HugePageBuffer, MmapFile, PIDX_MAGIC, PageMode, read_pidx_meta, view_pidx_tables,
-    write_pidx_raw_tables, write_pidx_with_meta,
+    HugePageBuffer, MmapFile, PIDX_MAGIC, PageMode, read_pidx_chrom_planes, read_pidx_meta,
+    view_pidx_tables, write_pidx_raw_tables, write_pidx_with_meta,
 };
 use pulsar_io::vcf::read_vcf_variants;
 
@@ -310,6 +310,32 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
     assert!(!hbuf.is_empty());
     hbuf.as_mut_slice()[0] = b0;
     assert_eq!(hbuf.as_slice()[0].records[0].flat_coord(), 123_456);
+    Ok(())
+}
+
+#[test]
+fn pidx_blocks_stream_into_per_contig_planes() -> std::io::Result<()> {
+    let tmp = std::env::temp_dir().join(format!("pulsar_planes_{}.pidx", std::process::id()));
+    let r1 = b"ACGTN".repeat(1_700_000); // 66,407 blocks: more than one 65,536-block read piece
+    let mut a2 = b"TTGCA".repeat(41);
+    let r2 = a2.clone();
+    a2[150] = b'A';
+    let (b1, b2) = (
+        RefAltCacheBlock::encode_ref_alt_slices(&r1, &r1),
+        RefAltCacheBlock::encode_ref_alt_slices(&r2, &a2),
+    );
+    let primary = vec![PulsarHashBucket::EMPTY; 64];
+    write_pidx_raw_tables(&tmp, &primary, &[], &[&b1, &b2], (0, 0))?;
+    let planes = read_pidx_chrom_planes(&tmp, &[b1.len(), b2.len()])?;
+    assert!(read_pidx_chrom_planes(&tmp, &[b1.len(), b2.len() + 1]).is_err());
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(planes.len(), 2);
+    assert_eq!(
+        (planes[0].to_blocks(), planes[1].to_blocks()),
+        (b1.clone(), b2.clone())
+    );
+    assert_eq!(planes[0].heap_bytes(), b1.len() * 32); // no ALT planes stored for an ALT-free contig
+    assert_eq!(planes[1].heap_bytes(), b2.len() * 64);
     Ok(())
 }
 

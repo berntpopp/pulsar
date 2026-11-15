@@ -223,7 +223,7 @@ impl PairedStreamState {
         // Integer sums over disjoint key partitions: same totals as one serial merge, in parallel.
         self.0.par_iter_mut().enumerate().for_each(|(part, acc)| {
             for (shard, _, _) in &sub_outs {
-                acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS);
+                acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS, true);
             }
         });
         for (_, counts, sub_loci) in sub_outs {

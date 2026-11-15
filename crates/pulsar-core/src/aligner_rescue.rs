@@ -8,7 +8,6 @@ use crate::aligner_overhang_scan::{
 };
 use crate::aligner_site_pair::{try_paired_left_overhang, try_paired_right_overhang};
 use crate::aligner_verify::{MateAlignment, count_range_ones};
-use crate::index::RefAltCacheBlock;
 use crate::junction_learn::{
     MIN_KNOWN_OVERHANG, learned_cost, learned_penalty, short_overhang_ok, sites_in,
 };
@@ -604,7 +603,7 @@ pub(crate) fn base_matches_dual(
     if !crate::aligner::is_acgt(chr.ref_seq[gp]) {
         return (false, false);
     }
-    let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gp);
+    let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(gp);
     let ql = (read.seq_lo[rp >> 6] >> (rp & 63)) & 1;
     let qh = (read.seq_hi[rp >> 6] >> (rp & 63)) & 1;
     let r_eq = ((rl & 1) == ql) && ((rh & 1) == qh);

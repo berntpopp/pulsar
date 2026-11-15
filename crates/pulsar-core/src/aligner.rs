@@ -29,6 +29,7 @@ pub use crate::realign::{
     MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
     split_into_packed_tiles,
 };
+use crate::ref_planes::ChromPlanes;
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splicing::SpliceStrand;
 
@@ -127,14 +128,14 @@ pub struct VirtualTranscriptWindow {
     pub segments: Vec<TemplateExonSeg>,
 }
 
-/// Per-chromosome dual-allele sequence, 64B `RefAltCacheBlock` array, and sorted GTF splice sites.
+/// Per-chromosome dual-allele sequence, 2-bit [`ChromPlanes`], and sorted GTF splice sites.
 #[derive(Debug, Default, Clone)]
 pub struct IndexedChrom {
     pub name: String,
     pub flat_offset: u32,
     pub ref_seq: Vec<u8>,
     pub alt_seq: Vec<u8>,
-    pub blocks: Vec<RefAltCacheBlock>,
+    pub blocks: ChromPlanes,
     /// Sorted `(donor_pos, acceptor_pos, strand)` from GTF transcripts.
     pub annotated_donors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted `(acceptor_pos, donor_pos, strand)` from GTF transcripts.
@@ -247,20 +248,33 @@ impl VariantSplicedIndex {
         total_seeds: usize,
         chrom_blocks: Option<&[RefAltCacheBlock]>,
     ) -> Result<Self, IndexLimitError> {
+        let planes = chrom_blocks.map(|b| {
+            let mut off = 0;
+            contigs
+                .iter()
+                .map(|c| {
+                    let n = c.seq.len().div_ceil(128);
+                    off += n;
+                    b.get(off - n..off)
+                        .map_or_else(ChromPlanes::default, ChromPlanes::from_blocks)
+                })
+                .collect()
+        });
         Self::try_from_prebuilt_owned(
             contigs.to_vec(),
             (snps, txs),
             (hash_index, total_seeds),
-            chrom_blocks,
+            planes,
         )
     }
 
-    /// Construct a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s and a prebuilt [`PulsarHashIndex`].
+    /// Construct a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s and a prebuilt [`PulsarHashIndex`],
+    /// with optional per-contig prebuilt [`ChromPlanes`] (a contig whose block count mismatches is re-encoded).
     pub fn try_from_prebuilt_owned(
         contigs: Vec<IndexContig>,
         (snps, transcripts): (&[IndexSnp], &[IndexTranscript]),
         (hash_index, total_seeds): (PulsarHashIndex, usize),
-        chrom_blocks: Option<&[RefAltCacheBlock]>,
+        chrom_blocks: Option<Vec<ChromPlanes>>,
     ) -> Result<Self, IndexLimitError> {
         if hash_index.primary.len() < 64 || !hash_index.primary.len().is_power_of_two() {
             return Err(IndexLimitError::OverflowChainExhausted { index: 0, max: 64 });
@@ -413,7 +427,7 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPla
 fn try_build_indexed_chroms(
     contigs: Vec<IndexContig>,
     snps: &[IndexSnp],
-    chrom_blocks: Option<&[RefAltCacheBlock]>,
+    chrom_blocks: Option<Vec<ChromPlanes>>,
 ) -> Result<Vec<IndexedChrom>, IndexLimitError> {
     let specs: Vec<(&str, usize)> = contigs
         .iter()
@@ -427,31 +441,30 @@ fn try_build_indexed_chroms(
             .or_default()
             .push((s.pos_0b, s.alt_base));
     }
-    let (mut offsets, mut flat_offset, mut blk_off) =
-        (Vec::with_capacity(contigs.len()), 0u32, 0usize);
+    let (mut offsets, mut flat_offset) = (Vec::with_capacity(contigs.len()), 0u32);
     for c in &contigs {
-        offsets.push((flat_offset, blk_off));
+        offsets.push(flat_offset);
         flat_offset += u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
-        blk_off += c.seq.len().div_ceil(128);
     }
+    let mut pre: Vec<Option<ChromPlanes>> =
+        chrom_blocks.map_or_else(Vec::new, |v| v.into_iter().map(Some).collect());
+    pre.resize(contigs.len(), None);
     Ok(contigs
         .into_par_iter()
         .zip(offsets)
+        .zip(pre)
         .enumerate()
         .with_max_len(1) // one task per contig, not one per run of large chromosomes
-        .map(|(idx, (c, (flat_offset, blk_off)))| {
+        .map(|(idx, ((c, flat_offset), pre))| {
             let (chrom_id, n_blk) = (u8::try_from(idx).unwrap_or(0), c.seq.len().div_ceil(128));
             let (alt_seq, het_snps, hom_alt_snps, alt2) =
                 build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
             let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
-            let mut blocks = chrom_blocks
-                .and_then(|b| b.get(blk_off..blk_off + n_blk))
-                .map_or_else(
-                    || RefAltCacheBlock::encode_ref_alt_slices(&c.seq, alt_slice),
-                    <[RefAltCacheBlock]>::to_vec,
-                );
+            let mut blocks = pre
+                .filter(|p| p.len() == n_blk)
+                .unwrap_or_else(|| ChromPlanes::encode(&c.seq, alt_slice));
             for (pos, b2) in alt2 {
-                RefAltCacheBlock::set_ref_base(&mut blocks, pos as usize, b2);
+                blocks.set_ref_base(pos as usize, b2);
             }
             let n_runs = build_n_runs(&c.seq);
             IndexedChrom {
