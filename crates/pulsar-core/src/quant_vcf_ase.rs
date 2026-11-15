@@ -7,7 +7,6 @@ use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_mate::MateAlignment;
-use crate::index::RefAltCacheBlock;
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, HaplotypeTag};
 
@@ -57,7 +56,7 @@ pub(crate) fn count_overlapped_hom_alt_sites(
         );
         while cur < end {
             let chunk_len = (end - cur).min(64);
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, cur);
+            let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(cur);
             let mut diff = ((rl ^ al) | (rh ^ ah)) & (u64::MAX >> (64 - chunk_len));
             while diff != 0 {
                 let bit = diff.trailing_zeros() as usize;

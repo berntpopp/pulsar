@@ -45,6 +45,7 @@ mod realign_myers;
 mod realign_split;
 mod realign_tier0;
 mod realign_tiled;
+pub mod ref_planes;
 pub mod seq;
 pub mod short_vcf;
 mod splice_motif;
