@@ -1,22 +1,14 @@
 //! Native inline short-read VCF 4.2 genotyper (`--out-vcf`) and `KING-robust` cohort kinship engine.
 use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
+use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 const DIPLOID_BB_PARAMS: [(f64, f64); 3] = [(0.005, 0.005), (0.50, 0.02), (0.995, 0.005)];
-const KINSHIP_LABELS: [&str; 5] = [
-    "DUPLICATE_OR_MZ",
-    "FIRST_DEGREE",
-    "SECOND_DEGREE",
-    "THIRD_DEGREE",
-    "UNRELATED",
-];
 /// Configuration thresholds for streaming short-read VCF genotyping (`--out-vcf`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortVcfConfig {
@@ -153,9 +145,9 @@ pub type VcfPairObs<'a> = (
 pub struct ShortReadVcfAccumulator {
     target_sites: BTreeMap<(u8, u32), (u8, u8)>,
     /// HQ counts of non-reference bases only (ref slot stays `0`), so size tracks alt sites, not covered bp.
-    site_counts: FxHashMap<(u8, u32), [u32; 4]>,
+    site_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
-    ref_deltas: FxHashMap<(u8, u32), i32>,
+    ref_deltas: PosSums<i32>,
     cfg: ShortVcfConfig,
 }
 impl ShortReadVcfAccumulator {
@@ -169,8 +161,8 @@ impl ShortReadVcfAccumulator {
     pub fn with_config(cfg: &ShortVcfConfig) -> Self {
         Self {
             target_sites: BTreeMap::new(),
-            site_counts: FxHashMap::default(),
-            ref_deltas: FxHashMap::default(),
+            site_counts: PosSums::default(),
+            ref_deltas: PosSums::default(),
             cfg: *cfg,
         }
     }
@@ -285,7 +277,9 @@ impl ShortReadVcfAccumulator {
         run: &mut Option<(u32, u32)>,
     ) {
         if ref_idx(chroms, (cid, pos)) != Some(usize::from(base)) {
-            self.site_counts.entry((cid, pos)).or_insert([0; 4])[usize::from(base)] += 1;
+            let mut one = [0; 4];
+            one[usize::from(base)] = 1;
+            self.site_counts.add((cid, pos), one);
             return;
         }
         match run {
@@ -298,15 +292,8 @@ impl ShortReadVcfAccumulator {
     }
     fn flush_run(&mut self, cid: u8, run: Option<(u32, u32)>) {
         if let Some((first, last)) = run {
-            self.add_ref_delta((cid, first), 1);
-            self.add_ref_delta((cid, last.saturating_add(1)), -1);
-        }
-    }
-    fn add_ref_delta(&mut self, key: (u8, u32), d: i32) {
-        match self.ref_deltas.entry(key) {
-            Entry::Occupied(e) if *e.get() == -d => drop(e.remove()),
-            Entry::Occupied(mut e) => *e.get_mut() += d,
-            Entry::Vacant(e) => drop(e.insert(d)),
+            self.ref_deltas.add((cid, first), 1);
+            self.ref_deltas.add((cid, last.saturating_add(1)), -1);
         }
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
@@ -314,48 +301,73 @@ impl ShortReadVcfAccumulator {
         for (k, v) in other.target_sites {
             self.target_sites.entry(k).or_insert(v);
         }
-        for (k, counts) in other.site_counts {
-            let dst = self.site_counts.entry(k).or_insert([0; 4]);
-            for (d, s) in dst.iter_mut().zip(counts) {
-                *d = d.saturating_add(s);
-            }
-        }
-        for (k, d) in other.ref_deltas {
-            self.add_ref_delta(k, d);
-        }
+        self.site_counts.merge(&other.site_counts);
+        self.ref_deltas.merge(&other.ref_deltas);
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
     #[must_use]
     pub fn finish(&self, chroms: &[IndexedChrom], cfg: &ShortVcfConfig) -> Vec<ShortVcfRecord> {
+        let n_target = self
+            .target_sites
+            .last_key_value()
+            .map_or(0, |(k, _)| usize::from(k.0) + 1);
+        let n = n_target
+            .max(self.site_counts.n_chroms())
+            .max(self.ref_deltas.n_chroms());
+        // A ref run's `+1`/`-1` share one chromosome, so each chromosome starts at ref depth 0
+        // and chromosomes finish independently (concatenated in order).
+        let per_chrom: Vec<Vec<ShortVcfRecord>> = (0..n)
+            .into_par_iter()
+            .map(|c| self.chrom_records(chroms, c, cfg))
+            .collect();
+        per_chrom.concat()
+    }
+    fn chrom_records(
+        &self,
+        chroms: &[IndexedChrom],
+        cid: usize,
+        cfg: &ShortVcfConfig,
+    ) -> Vec<ShortVcfRecord> {
+        let Ok(c8) = u8::try_from(cid) else {
+            return Vec::new();
+        };
+        let mut sites = self.site_counts.chrom_iter(cid).peekable();
+        let mut deltas = self.ref_deltas.chrom_iter(cid).peekable();
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
-        let mut keys = Vec::with_capacity(self.site_counts.len() + self.target_sites.len());
-        keys.extend(self.site_counts.keys().chain(self.target_sites.keys()));
-        keys.par_sort_unstable(); // unique after dedup, so the same order as a serial sort
-        keys.dedup();
-        // Each ref run's `+1`/`-1` pair lands on the first key at/after its bound, so sums stay exact.
-        let mut deltas: Vec<_> = self.ref_deltas.iter().map(|(k, d)| (*k, *d)).collect();
-        deltas.par_sort_unstable_by_key(|e| e.0); // unique keys: same order as a serial sort
-        let (mut depth, mut slot) = (vec![0i64; keys.len() + 1], 0usize);
-        for (k, d) in deltas {
-            slot += keys[slot..].partition_point(|c| *c < k); // deltas ascend: walk forward
-            depth[slot] += i64::from(d);
+        let mut targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX)).peekable();
+        let (mut out, mut ref_depth) = (Vec::new(), 0i64);
+        loop {
+            // next key: the smaller of the next site and the next target position
+            let pos = match (sites.peek(), targets.peek()) {
+                (None, None) => break,
+                (Some(s), Some((t, _))) => s.0.min(t.1),
+                (Some(s), None) => s.0,
+                (None, Some((t, _))) => t.1,
+            };
+            let _ = targets.next_if(|(t, _)| t.1 == pos);
+            // ref depth at `pos` = sum of the ref-run deltas at or before it
+            while let Some((_, d)) = deltas.next_if(|e| e.0 <= pos) {
+                ref_depth += i64::from(d);
+            }
+            let counts = sites.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
+            out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
         }
-        for i in 1..depth.len() {
-            depth[i] += depth[i - 1]; // prefix sums: the ref depth at each key
+        out
+    }
+    fn record_at(
+        &self,
+        chroms: &[IndexedChrom],
+        key: (u8, u32),
+        (mut counts, ref_depth): ([u32; 4], i64),
+        cfg: &ShortVcfConfig,
+    ) -> Option<ShortVcfRecord> {
+        if let Some(i) = ref_idx(chroms, key) {
+            counts[i] = u32::try_from(ref_depth).unwrap_or(u32::MAX);
         }
-        // Sites are independent once their depth is known; `collect` keeps them in key order.
-        (keys.par_iter().zip(&depth[..keys.len()]))
-            .filter_map(|(&key, &depth)| {
-                let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
-                if let Some(i) = ref_idx(chroms, key) {
-                    counts[i] = u32::try_from(depth).unwrap_or(u32::MAX);
-                }
-                match self.target_sites.get(&key) {
-                    Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
-                    None => build_denovo_record(chroms, key, counts, cfg),
-                }
-            })
-            .collect()
+        match self.target_sites.get(&key) {
+            Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
+            None => build_denovo_record(chroms, key, counts, cfg),
+        }
     }
     fn collect_mate_bases(
         &self,
@@ -554,146 +566,9 @@ pub fn format_short_read_vcf(
     }
     s
 }
-/// Categorical degree of relatedness inferred from `KING-robust` kinship coefficient $\hat{\phi}_{ij}$.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum KinshipRelation {
-    DuplicateOrMonozygotic = 0,
-    FirstDegree = 1,
-    SecondDegree = 2,
-    ThirdDegree = 3,
-    Unrelated = 4,
-}
-impl KinshipRelation {
-    /// Classify a `KING-robust` kinship coefficient $\hat{\phi}$ using standard Manichaikul et al. (2010) cutoffs.
-    #[must_use]
-    pub fn from_kinship(phi: f64) -> Self {
-        match () {
-            () if phi >= 0.354 => Self::DuplicateOrMonozygotic,
-            () if phi >= 0.177 => Self::FirstDegree,
-            () if phi >= 0.0884 => Self::SecondDegree,
-            () if phi >= 0.0442 => Self::ThirdDegree,
-            () => Self::Unrelated,
-        }
-    }
-    /// Standard TSV string label for `--out-kinship`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        KINSHIP_LABELS[self as usize]
-    }
-}
-/// Pairwise `KING-robust` cohort kinship and `IBS0` relatedness summary between two samples.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KingKinshipPair {
-    pub sample_a: String,
-    pub sample_b: String,
-    pub shared_sites: u32,
-    pub n_het_a: u32,
-    pub n_het_b: u32,
-    pub n_both_het: u32,
-    pub n_ibs0: u32,
-    pub ibs0_rate: f64,
-    pub kinship: f64,
-    pub relation: KinshipRelation,
-}
-type SiteKey = (u8, u32, u8, u8);
-fn index_called_sites(records: &[ShortVcfRecord], min_depth: u32) -> Vec<(SiteKey, GenotypeCall)> {
-    let mut sites: Vec<(SiteKey, GenotypeCall)> = records
-        .iter()
-        .filter(|r| r.is_target_site && r.depth >= min_depth && r.gt.is_called())
-        .map(|r| {
-            let (rb, ab) = (
-                r.ref_base.to_ascii_uppercase(),
-                r.alt_base.to_ascii_uppercase(),
-            );
-            ((r.chrom_id, r.pos_0b, rb, ab), r.gt)
-        })
-        .collect();
-    sites.sort_unstable_by_key(|&(k, _)| k);
-    sites.dedup_by_key(|&mut (k, _)| k);
-    sites
-}
-fn compute_pair_kinship(
-    name_a: &str,
-    sites_a: &[(SiteKey, GenotypeCall)],
-    name_b: &str,
-    sites_b: &[(SiteKey, GenotypeCall)],
-) -> KingKinshipPair {
-    let (mut ia, mut ib) = (0usize, 0usize);
-    let (mut shared, mut het_a, mut het_b, mut both_het, mut ibs0) = (0u32, 0u32, 0u32, 0u32, 0u32);
-    while ia < sites_a.len() && ib < sites_b.len() {
-        let ((ka, ga), (kb, gb)) = (sites_a[ia], sites_b[ib]);
-        match ka.cmp(&kb) {
-            core::cmp::Ordering::Less => ia += 1,
-            core::cmp::Ordering::Greater => ib += 1,
-            core::cmp::Ordering::Equal => {
-                let (a_het, b_het) = (ga == Het, gb == Het);
-                let opp = (ga == HomRef && gb == HomAlt) || (ga == HomAlt && gb == HomRef);
-                shared += 1;
-                (het_a, het_b) = (het_a + u32::from(a_het), het_b + u32::from(b_het));
-                (both_het, ibs0) = (both_het + u32::from(a_het && b_het), ibs0 + u32::from(opp));
-                (ia, ib) = (ia + 1, ib + 1);
-            }
-        }
-    }
-    let denom = het_a.saturating_add(het_b);
-    let kinship = if denom > 0 {
-        (f64::from(both_het) - 2.0 * f64::from(ibs0)) / f64::from(denom)
-    } else {
-        0.0
-    };
-    let ibs0_rate = if shared > 0 {
-        f64::from(ibs0) / f64::from(shared)
-    } else {
-        0.0
-    };
-    KingKinshipPair {
-        sample_a: name_a.to_owned(),
-        sample_b: name_b.to_owned(),
-        shared_sites: shared,
-        n_het_a: het_a,
-        n_het_b: het_b,
-        n_both_het: both_het,
-        n_ibs0: ibs0,
-        ibs0_rate,
-        kinship,
-        relation: KinshipRelation::from_kinship(kinship),
-    }
-}
-/// Compute pairwise Manichaikul et al. (*Bioinformatics* 2010) `KING-robust` kinship across a cohort.
-#[must_use]
-pub fn compute_king_kinship(
-    samples: &[(String, Vec<ShortVcfRecord>)],
-    min_depth: u32,
-) -> Vec<KingKinshipPair> {
-    let indexed: Vec<(&str, Vec<(SiteKey, GenotypeCall)>)> = samples
-        .iter()
-        .map(|(name, recs)| (name.as_str(), index_called_sites(recs, min_depth)))
-        .collect();
-    let mut pairs = Vec::with_capacity((samples.len().saturating_sub(1) * samples.len()) >> 1);
-    for i in 0..indexed.len() {
-        for j in (i + 1)..indexed.len() {
-            let (na, sa) = (indexed[i].0, &indexed[i].1);
-            pairs.push(compute_pair_kinship(na, sa, indexed[j].0, &indexed[j].1));
-        }
-    }
-    pairs
-}
-/// Format pairwise `KING-robust` cohort kinship results as a tab-separated table.
-#[must_use]
-pub fn format_kinship_tsv(pairs: &[KingKinshipPair]) -> String {
-    let mut out = String::with_capacity(pairs.len() * 80 + 96);
-    out.push_str("sample_a\tsample_b\tshared_sites\tn_het_a\tn_het_b\tn_both_het\tn_ibs0\tibs0_rate\tkinship\trelation\n");
-    for p in pairs {
-        let (sa, sb, rel) = (&p.sample_a, &p.sample_b, p.relation.as_str());
-        let (sh, ha, hb, bh, ib) = (p.shared_sites, p.n_het_a, p.n_het_b, p.n_both_het, p.n_ibs0);
-        let _ = writeln!(
-            out,
-            "{sa}\t{sb}\t{sh}\t{ha}\t{hb}\t{bh}\t{ib}\t{:.6}\t{:.6}\t{rel}",
-            p.ibs0_rate, p.kinship
-        );
-    }
-    out
-}
+pub use crate::short_vcf_kinship::{
+    KingKinshipPair, KinshipRelation, compute_king_kinship, format_kinship_tsv,
+};
 #[cfg(test)]
 #[path = "short_vcf_tests.rs"]
 mod tests;

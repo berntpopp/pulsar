@@ -18,6 +18,7 @@ use pulsar_core::index::{
     PulsarHashBucket, PulsarHashIndexView, RefAltCacheBlock, validate_hash_index_view_chains,
     zerocopy::{FromBytes, FromZeros, IntoBytes},
 };
+use pulsar_core::ref_planes::ChromPlanes;
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
@@ -340,13 +341,8 @@ pub type PidxTableViews<'a> = (
     &'a [RefAltCacheBlock],
 );
 
-/// Owned `.pidx` tables read directly from disk without an intermediate `mmap` copy.
-pub type OwnedPidxTables = (
-    PidxHeader,
-    Vec<PulsarHashBucket>,
-    Vec<PulsarHashBucket>,
-    Vec<RefAltCacheBlock>,
-);
+/// Owned `.pidx` hash tables read directly from disk without an intermediate `mmap` copy.
+pub type OwnedPidxTables = (PidxHeader, Vec<PulsarHashBucket>, Vec<PulsarHashBucket>);
 
 fn parse_pidx_counts(
     hdr: &PidxHeader,
@@ -403,22 +399,15 @@ pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
     Ok((*hdr, pri, ov, blk))
 }
 
-/// Read `(PidxHeader, primary, overflow, blocks)` directly into owned vectors without a transient `mmap`
-/// duplicate; the hash tables are `MADV_HUGEPAGE`-advised before they are first touched.
+/// Read `(PidxHeader, primary, overflow)` directly into owned vectors without a transient `mmap`
+/// duplicate; the hash tables are `MADV_HUGEPAGE`-advised before they are first touched. The
+/// reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
-    let file = File::open(path)?;
-    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
-    if file_len < size_of::<PidxHeader>() {
-        return Err(invalid_pidx("truncated .pidx file"));
-    }
-    let mut hdr = PidxHeader::new_zeroed();
-    file.read_exact_at(hdr.as_mut_bytes(), 0)?;
-    let (n_pri, n_ov, n_blk, _) = parse_pidx_counts(&hdr, file_len)?;
+    let (file, hdr, (n_pri, n_ov, _)) = open_pidx(path)?;
     let mut pri = huge_advised_zeroed::<PulsarHashBucket>(n_pri);
     let mut ov = huge_advised_zeroed::<PulsarHashBucket>(n_ov);
-    let mut blk = vec![RefAltCacheBlock::new_zeroed(); n_blk];
     let mut off = size_of::<PidxHeader>() as u64;
-    for table in [pri.as_mut_bytes(), ov.as_mut_bytes(), blk.as_mut_bytes()] {
+    for table in [pri.as_mut_bytes(), ov.as_mut_bytes()] {
         read_exact_at_par(&file, table, off)?;
         off += table.len() as u64;
     }
@@ -427,7 +416,59 @@ pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
         overflow: &ov,
     })
     .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
-    Ok((hdr, pri, ov, blk))
+    Ok((hdr, pri, ov))
+}
+
+fn open_pidx(path: &Path) -> io::Result<(File, PidxHeader, (usize, usize, usize))> {
+    let file = File::open(path)?;
+    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+    if file_len < size_of::<PidxHeader>() {
+        return Err(invalid_pidx("truncated .pidx file"));
+    }
+    let mut hdr = PidxHeader::new_zeroed();
+    file.read_exact_at(hdr.as_mut_bytes(), 0)?;
+    let (n_pri, n_ov, n_blk, _) = parse_pidx_counts(&hdr, file_len)?;
+    Ok((file, hdr, (n_pri, n_ov, n_blk)))
+}
+
+/// Read the `.pidx` reference blocks as one [`ChromPlanes`] per contig of `block_counts[i]` blocks,
+/// in 4 MiB pieces, so the 64 B block table (`1.55 GB` for `GRCh38`) is never held whole.
+pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
+    const PIECE: usize = 1 << 16;
+    let (file, _, (n_pri, n_ov, n_blk)) = open_pidx(path)?;
+    if block_counts
+        .iter()
+        .try_fold(0usize, |a, &n| a.checked_add(n))
+        != Some(n_blk)
+    {
+        return Err(invalid_pidx("mismatched .pidx reference block count"));
+    }
+    let blk_sz = size_of::<RefAltCacheBlock>();
+    let mut start = size_of::<PidxHeader>() + (n_pri + n_ov) * size_of::<PulsarHashBucket>();
+    let starts: Vec<usize> = block_counts
+        .iter()
+        .map(|&n| {
+            start += n * blk_sz;
+            start - n * blk_sz
+        })
+        .collect();
+    block_counts
+        .par_iter()
+        .zip(starts)
+        .with_max_len(1)
+        .map(|(&n, off)| {
+            let (mut planes, mut buf) = (
+                ChromPlanes::with_capacity(n),
+                vec![RefAltCacheBlock::ZERO; PIECE.min(n)],
+            );
+            for done in (0..n).step_by(PIECE) {
+                let piece = &mut buf[..PIECE.min(n - done)];
+                file.read_exact_at(piece.as_mut_bytes(), (off + done * blk_sz) as u64)?;
+                planes.extend_from_blocks(piece);
+            }
+            Ok(planes)
+        })
+        .collect()
 }
 
 /// Fill `buf` from `file` at byte `off` with parallel 64 MiB positional reads (page faults and

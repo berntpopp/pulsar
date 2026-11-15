@@ -580,14 +580,14 @@ fn v13_hom_alt_ase_dedup_and_prebuilt_blocks() {
     }];
     let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
     assert_eq!(idx.chroms[0].het_snps, vec![6_005, 6_010, 6_050, 6_110]);
-    let blocks = &idx.chroms[0].blocks;
+    let blocks = idx.chroms[0].blocks.to_blocks();
     let pre = VariantSplicedIndex::try_from_prebuilt_hash_and_blocks(
         &ctg,
         &snps,
         &[],
         idx.hash_index.clone(),
         idx.total_seeds,
-        Some(blocks),
+        Some(&blocks),
     )
     .unwrap();
     assert_eq!(

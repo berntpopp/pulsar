@@ -9,7 +9,6 @@ pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_mate::{boundary_diff_word, overlaps_n_run, project_template_segments};
 pub(crate) use crate::aligner_mate::{compute_template_diff_words, valid_bitmask};
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
-use crate::index::RefAltCacheBlock;
 use crate::realign::{RealignTier, best_range_indel_split};
 use crate::realign_tier0::try_full_virtual_gapped;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
@@ -480,7 +479,7 @@ pub(crate) fn compute_genomic_diff_words(
         if let Ok(gu) = usize::try_from(g_w)
             && gu + valid <= chr_len
         {
-            let (rl, rh, al, ah) = RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu);
+            let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(gu);
             let mut r_ok = valid_mask;
             let mut cand_n =
                 !(rl | rh | read.seq_lo[w] | read.seq_hi[w]) & !read.n_mask[w] & valid_mask;
@@ -504,7 +503,7 @@ pub(crate) fn compute_genomic_diff_words(
                 chr.ref_seq
                     .get(gu)
                     .filter(|&&rb| is_acgt(rb))
-                    .map(|_| RefAltCacheBlock::extract_u64_planes(&chr.blocks, gu))
+                    .map(|_| chr.blocks.extract_u64_planes(gu))
             });
         }
     }

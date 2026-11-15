@@ -4,6 +4,7 @@ use crate::realign::RealignTier;
 use KinshipRelation::{DuplicateOrMonozygotic, FirstDegree, Unrelated};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use rustc_hash::FxHashMap;
 fn make_test_chroms() -> (Vec<IndexedChrom>, Vec<IndexSnp>) {
     let mut seq: Vec<u8> = (0..400).map(|i| b"ACGT"[i & 3]).collect();
     (seq[50], seq[100], seq[150]) = (b'A', b'C', b'G');
@@ -334,13 +335,10 @@ fn denovo_memory_tracks_alt_sites_not_covered_bases() {
     let mut acc = ShortReadVcfAccumulator::new();
     observe_all(&mut acc, &chroms, &pairs);
     // hashbrown: one control byte per slot on top of the `(key, value)` tuple.
-    let entry = |kv: usize, n: usize| n * (kv + 1);
     let old = oracle_counts(&acc, &chroms, &pairs).len();
-    let old_bytes = entry(size_of::<((u8, u32), [u32; 4])>(), old);
-    let (alt, deltas) = (acc.site_counts.len(), acc.ref_deltas.len());
-    let new_bytes = entry(size_of::<((u8, u32), [u32; 4])>(), alt)
-        + entry(size_of::<((u8, u32), i32)>(), deltas);
-    eprintln!("covered {old}, alt {alt}, deltas {deltas}: old {old_bytes} B, new {new_bytes} B");
+    let old_bytes = old * (size_of::<((u8, u32), [u32; 4])>() + 1);
+    let new_bytes = acc.site_counts.entry_bytes() + acc.ref_deltas.entry_bytes();
+    eprintln!("covered {old}: old {old_bytes} B, new {new_bytes} B");
     assert!(
         new_bytes * 3 < old_bytes,
         "old {old_bytes} B, new {new_bytes} B"

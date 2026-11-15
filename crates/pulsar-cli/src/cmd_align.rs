@@ -591,6 +591,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
         learn_single_fragment: opts.learn_single_fragment,
     };
     let (report, mut records) = run_custom_genome_benchmark(&spec)?;
+    pulsar_eval::mem_report::log_rss("after align");
     if let Some(fr_p) = &opts.out_fraser
         && opts.config.outlier != pulsar_core::config::OutlierParams::default()
     {
