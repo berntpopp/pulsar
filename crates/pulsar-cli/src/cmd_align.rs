@@ -23,8 +23,8 @@ use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 
 use crate::provenance::{
-    DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, validate_rg_line,
-    write_provenance_sidecars_with_io, written_digest_entry,
+    DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, still_valid,
+    validate_rg_line, write_provenance_sidecars_with_io, written_digest_entry,
 };
 
 /// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
@@ -170,7 +170,7 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
         inputs.extend(opts.vcf.as_deref());
         write_provenance_sidecars_with_io::<&Path, &Path>(
             &opts.output,
-            (&inputs, &[], &[]),
+            (&inputs, &[], (&[], &[])),
             "index",
             &cfg,
             (started_unix, t0.elapsed().as_secs_f64()),
@@ -518,8 +518,11 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     for fq in &opts.long_fqs {
         input_paths.push(fq.as_path());
     }
-    // No output means no sidecar, so nothing to hash.
-    let pre_digests = (!output_paths.is_empty()).then(|| spawn_input_digests(&input_paths));
+    // No output means no sidecar, so nothing to hash; a quarter of --threads hashes (1..=4).
+    let workers = opts.config.threads.div_ceil(4).clamp(1, 4);
+    let pre_digests = (!output_paths.is_empty())
+        .then(|| spawn_input_digests(&input_paths, workers))
+        .flatten();
     run_with_threads(opts.config.threads, || {
         let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
@@ -527,15 +530,16 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
             (execute_long_align(opts)?, Vec::new())
         };
         if let Some(&out) = output_paths.first() {
+            let wall_s = t0.elapsed().as_secs_f64(); // before waiting for any unfinished prehash
             // A panicked prehash leaves its inputs to the end-of-run digest.
-            let mut pre = pre_digests.and_then(|h| h.join().ok()).unwrap_or_default();
-            pre.extend(out_digests);
+            let pre = pre_digests.and_then(|h| h.join().ok()).unwrap_or_default();
+            let pre = (&still_valid(pre)[..], &still_valid(out_digests)[..]);
             write_provenance_sidecars_with_io(
                 out,
-                (&input_paths, &output_paths, &pre),
+                (&input_paths, &output_paths, pre),
                 "align",
                 &eff_cfg,
-                (started_unix, t0.elapsed().as_secs_f64()),
+                (started_unix, wall_s),
             )
             .map_err(|e| map_file_err(out, e))?;
         }
