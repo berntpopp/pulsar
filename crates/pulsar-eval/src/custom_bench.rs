@@ -580,6 +580,7 @@ fn stream_align_and_write_outputs(
         .transpose()?;
     let chr_names: Vec<String> = index.chroms.iter().map(|c| c.name.clone()).collect();
     let chr_names: Vec<&str> = chr_names.iter().map(String::as_str).collect();
+    let mut bam_state = open_bam_outputs(spec, index)?; // before pass 1: a bad -o fails fast
     let pass1_frags = spec
         .two_pass
         .then(|| learn_junctions_first_pass(spec, index))
@@ -587,7 +588,6 @@ fn stream_align_and_write_outputs(
     let mut n_frags = 0;
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let mut accs = init_stream_accumulators(spec, index, snps);
-    let mut bam_state = open_bam_outputs(spec, index)?;
     let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
