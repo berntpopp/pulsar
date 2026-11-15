@@ -313,7 +313,7 @@ fn with_path(path: &Path, e: &io::Error) -> io::Error {
 /// `/dev/stdout` redirected to a file, a FIFO, a device): written in place through the path,
 /// never renamed over it, and its runs go under the system temp dir.
 fn is_special_file(out: &Path) -> bool {
-    out.starts_with("/dev")
+    (out.starts_with("/dev") && !out.starts_with("/dev/shm")) // /dev/shm is a normal tmpfs
         || out.starts_with("/proc")
         || std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file())
 }
@@ -505,6 +505,10 @@ mod tests {
             assert!(is_special_file(special), "{}", special.display());
             assert!(spill_dir_for(special).starts_with(std::env::temp_dir()));
         }
+        assert!(
+            !is_special_file(Path::new("/dev/shm/x.bam")),
+            "tmpfs paths are regular outputs"
+        );
         // `-o link.bam` with link.bam -> real.bam: written through the link, never renamed over it.
         let (real, link) = (tmp("real"), tmp("link"));
         std::fs::write(&real, b"")?;
