@@ -75,10 +75,13 @@ pub struct CoverageSummary {
     pub dog_readthrough: Vec<DogReadthroughRecord>,
 }
 
-/// Streaming accumulator of packed 8-byte aligned exon blocks per chromosome.
+/// Streaming per-chromosome coverage: packed 8-byte exon spans, periodically folded into sorted
+/// per-position depth deltas so memory is bounded by distinct span boundaries, not read count.
 #[derive(Debug, Clone, Default)]
 pub struct CoverageAccumulator {
     chrom_spans: Vec<Vec<u64>>,
+    chrom_deltas: Vec<Vec<(u32, i32, i32)>>,
+    compact_at: usize,
 }
 
 type GeneExonMap = BTreeMap<(u8, String), (String, SpliceStrand, Vec<(u32, u32)>)>;
@@ -148,6 +151,8 @@ impl CoverageAccumulator {
     pub fn new(num_chroms: usize) -> Self {
         Self {
             chrom_spans: vec![Vec::new(); num_chroms],
+            chrom_deltas: vec![Vec::new(); num_chroms],
+            compact_at: 1 << 18,
         }
     }
 
@@ -164,13 +169,26 @@ impl CoverageAccumulator {
                 if let Some(bucket) = self.chrom_spans.get_mut(usize::from(pri.chrom_id)) {
                     push_overlapping_pair(bucket, pri, sec);
                 }
+                self.compact_if_full(usize::from(pri.chrom_id));
                 continue;
             }
             for mate in [m1.as_ref(), m2.as_ref()].into_iter().flatten() {
                 if let Some(bucket) = self.chrom_spans.get_mut(usize::from(mate.chrom_id)) {
                     push_mate_spans(bucket, mate, &[]);
                 }
+                self.compact_if_full(usize::from(mate.chrom_id));
             }
+        }
+    }
+
+    /// Fold a chromosome's pending spans once they outnumber its deltas (amortized `O(log B)` per span).
+    fn compact_if_full(&mut self, cid: usize) {
+        if let (Some(spans), Some(deltas)) = (
+            self.chrom_spans.get_mut(cid),
+            self.chrom_deltas.get_mut(cid),
+        ) && spans.len() >= self.compact_at.max(deltas.len())
+        {
+            compact_deltas(deltas, spans);
         }
     }
 
@@ -191,11 +209,14 @@ impl CoverageAccumulator {
         let per_chrom: Vec<ChromSweepOut> = self
             .chrom_spans
             .into_par_iter()
+            .zip(self.chrom_deltas)
             .zip(exons_by_chrom)
             .enumerate()
-            .map(|(cid, (spans, exons))| {
+            .map(|(cid, ((mut spans, mut deltas), exons))| {
+                compact_deltas(&mut deltas, &mut spans);
+                drop(spans);
                 #[expect(clippy::cast_possible_truncation, reason = "cid < 255")]
-                sweep_chrom_coverage(cid as u8, spans, &exons, emit_bedgraph)
+                sweep_chrom_coverage(cid as u8, &deltas, &exons, emit_bedgraph)
             })
             .collect();
         let mut summary = CoverageSummary {
@@ -262,39 +283,36 @@ fn push_mate_spans(bucket: &mut Vec<u64>, mate: &MateAlignment, cuts: &[(u32, u3
     }
 }
 
-fn build_sorted_boundary_deltas(spans: &[u64]) -> Vec<(u32, i32, i32)> {
-    let mut raw: Vec<(u32, i32, i32)> = Vec::with_capacity(spans.len() * 2);
-    for &p in spans {
+/// Drain packed spans into `deltas`, keeping it sorted with one summed entry per boundary position.
+///
+/// Zero-net positions are kept, so any compaction schedule yields the exact one-shot delta list.
+fn compact_deltas(deltas: &mut Vec<(u32, i32, i32)>, spans: &mut Vec<u64>) {
+    deltas.reserve(spans.len() * 2);
+    for p in spans.drain(..) {
         let start = u32::try_from(p >> 32).unwrap_or(0);
         let len = u32::try_from(p & END_MASK).unwrap_or(0);
         let end = start.saturating_add(len);
         let q10 = i32::from((p & Q10_BIT) != 0);
-        raw.push((start, 1, q10));
-        raw.push((end, -1, -q10));
+        deltas.push((start, 1, q10));
+        deltas.push((end, -1, -q10));
     }
-    raw.sort_unstable_by_key(|&(pos, _, _)| pos);
-    let mut coalesced: Vec<(u32, i32, i32)> = Vec::with_capacity(raw.len());
-    for (pos, da, dq) in raw {
-        if let Some(last) = coalesced.last_mut()
-            && last.0 == pos
-        {
-            last.1 += da;
-            last.2 += dq;
-        } else {
-            coalesced.push((pos, da, dq));
+    deltas.sort_unstable_by_key(|&(pos, _, _)| pos);
+    deltas.dedup_by(|cur, last| {
+        let same = cur.0 == last.0;
+        if same {
+            last.1 += cur.1;
+            last.2 += cur.2;
         }
-    }
-    coalesced
+        same
+    });
 }
 
 fn sweep_chrom_coverage(
     chrom_id: u8,
-    spans: Vec<u64>,
+    deltas: &[(u32, i32, i32)],
     exons: &[&DisjointExonInterval],
     emit_bedgraph: bool,
 ) -> ChromSweepOut {
-    let deltas = build_sorted_boundary_deltas(&spans);
-    drop(spans);
     let (reg_targets, reg_pieces) = build_chrom_region_targets(exons);
     let mut exon_sums: Vec<(u64, u64)> = vec![(0, 0); exons.len()];
     let mut reg_sums: Vec<(u64, u64)> = vec![(0, 0); reg_targets.len()];
@@ -470,13 +488,17 @@ pub fn format_disjoint_exon_tsv(records: &[DisjointExonCoverage], chrom_names: &
 }
 
 #[cfg(test)]
+#[path = "coverage_compact_tests.rs"]
+mod compact_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::aligner_verify::MAX_MATE_JUNCS;
     use crate::realign::RealignTier;
     use crate::splicing::AlignedSpan;
 
-    fn mock_spliced_mate(nh: u8, spans: &[(u32, u32)]) -> MateAlignment {
+    pub(super) fn mock_spliced_mate(nh: u8, spans: &[(u32, u32)]) -> MateAlignment {
         let mut sp_arr = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
         for (i, &(s, e)) in spans.iter().enumerate() {
             sp_arr[i] = AlignedSpan::new(s, e, u16::try_from(e - s).unwrap_or(0));
