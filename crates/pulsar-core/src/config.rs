@@ -19,6 +19,10 @@ pub struct AlignConfig {
     /// mate's outer end (+1 kb) — TOML `align.overhang_mate_bound`, env `PULSAR_OVERHANG_MATE_BOUND=1`.
     #[serde(default)]
     pub overhang_mate_bound: bool,
+    /// v0.21 option D (off by default): one near-overhang k-mer scan per call, each breakpoint
+    /// verified at its hits — TOML `align.overhang_single_scan`, env `PULSAR_OVERHANG_SINGLE_SCAN=1`.
+    #[serde(default)]
+    pub overhang_single_scan: bool,
 }
 
 impl AlignConfig {
@@ -43,6 +47,7 @@ impl Default for AlignConfig {
             min_splice_anchor: 5,
             jaccard_pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
             overhang_mate_bound: false,
+            overhang_single_scan: false,
         }
     }
 }
@@ -245,6 +250,9 @@ impl PulsarConfig {
         if self.align.overhang_mate_bound {
             let _ = writeln!(out, "overhang_mate_bound = true\n");
         }
+        if self.align.overhang_single_scan {
+            let _ = writeln!(out, "overhang_single_scan = true\n");
+        }
 
         let _ = writeln!(out, "[splice_tensor]");
         let _ = writeln!(out, "min_anchor = {}\n", self.splice_tensor.min_anchor);
@@ -355,6 +363,7 @@ impl PulsarConfig {
             "min_splice_anchor" => self.align.min_splice_anchor = parse_u16(val, line)?,
             "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
             "overhang_mate_bound" => self.align.overhang_mate_bound = parse_bool(val, line)?,
+            "overhang_single_scan" => self.align.overhang_single_scan = parse_bool(val, line)?,
             _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
         }
         Ok(())
@@ -624,13 +633,13 @@ mod tests {
         assert!(!off.contains("overhang"));
         let mut on = PulsarConfig::default();
         assert!(
-            on.apply_toml_str("[align]\noverhang_mate_bound = true\n")
+            on.apply_toml_str("[align]\noverhang_mate_bound = true\noverhang_single_scan = true\n")
                 .is_ok()
         );
-        assert!(on.align.overhang_mate_bound);
+        assert!(on.align.overhang_mate_bound && on.align.overhang_single_scan);
         let mut back = PulsarConfig::default();
         assert!(back.apply_toml_str(&on.to_toml_string()).is_ok());
-        assert!(back.align.overhang_mate_bound);
+        assert!(back.align.overhang_mate_bound && back.align.overhang_single_scan);
         assert!(
             back.apply_toml_str("[align]\noverhang_mate_bound = 1\n")
                 .is_err()

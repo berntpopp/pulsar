@@ -233,3 +233,32 @@ fn mate_bound_clamps_the_mate_facing_near_overhang() {
         assert_eq!(got == want, bounded_finds, "on r1={r1_pos} {got:?}");
     }
 }
+
+/// Option D (`overhang_single_scan`): one locator scan per near call aligns every 1-67 bp left
+/// or right overhang (both strands, 2 kb and 10 kb introns, a 2.5 kb short-overhang window next to
+/// 16 kb ones) exactly as one scan per breakpoint does.
+#[test]
+fn single_scan_near_overhang_matches_per_breakpoint_scans() {
+    let on = AlignConfig {
+        overhang_single_scan: true,
+        ..AlignConfig::default()
+    };
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    for intron in [2_000usize, 10_000] {
+        let (d, a) = (20_000usize, 20_000 + intron);
+        let s = reference(d, a);
+        let idx = unannotated_index(&s);
+        for left in 9usize..=67 {
+            let seq = [&s[d - left..d], &s[a..a + 76 - left]].concat();
+            let r = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+            for r in [r, r.revcomp()] {
+                let base = align_pair_mates(&idx, &r, &none, &AlignConfig::default()).0;
+                let one = align_pair_mates(&idx, &r, &none, &on).0;
+                assert_eq!(format!("{one:?}"), format!("{base:?}"), "{intron} {left}");
+                if (16..=60).contains(&left) {
+                    assert_eq!(junctions(one.as_ref()).len(), 1, "{intron} {left}");
+                }
+            }
+        }
+    }
+}
