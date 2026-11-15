@@ -138,7 +138,7 @@ pub(crate) fn merge_runs(runs: &[PathBuf], out: &mut BamOut) -> io::Result<()> {
         let mut cursors = Vec::with_capacity(runs.len());
         for p in runs {
             let (tx, rx) = sync_channel(2);
-            s.spawn(move || decode_run(p, &tx));
+            std::thread::Builder::new().spawn_scoped(s, move || decode_run(p, &tx))?;
             cursors.push(RunCursor::new(rx)?);
         }
         let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())

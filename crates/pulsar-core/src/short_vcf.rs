@@ -333,12 +333,12 @@ impl ShortReadVcfAccumulator {
         keys.par_sort_unstable(); // unique after dedup, so the same order as a serial sort
         keys.dedup();
         // Each ref run's `+1`/`-1` pair lands on the first key at/after its bound, so sums stay exact.
-        let deltas: Vec<_> = self.ref_deltas.iter().collect();
-        let slot = |(k, _): &(&(u8, u32), _)| keys.partition_point(|c| c < *k);
-        let slots: Vec<usize> = deltas.par_iter().map(slot).collect();
-        let mut depth = vec![0i64; keys.len() + 1];
-        for (s, (_, d)) in slots.into_iter().zip(&deltas) {
-            depth[s] += i64::from(**d);
+        let mut deltas: Vec<_> = self.ref_deltas.iter().map(|(k, d)| (*k, *d)).collect();
+        deltas.par_sort_unstable_by_key(|e| e.0); // unique keys: same order as a serial sort
+        let (mut depth, mut slot) = (vec![0i64; keys.len() + 1], 0usize);
+        for (k, d) in deltas {
+            slot += keys[slot..].partition_point(|c| *c < k); // deltas ascend: walk forward
+            depth[slot] += i64::from(d);
         }
         for i in 1..depth.len() {
             depth[i] += depth[i - 1]; // prefix sums: the ref depth at each key
