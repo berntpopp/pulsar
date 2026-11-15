@@ -13,6 +13,7 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::bufread::MultiGzDecoder;
@@ -129,6 +130,7 @@ impl SortingBamWriter {
             self.out.write_chunk(&self.pairs, &self.mates)?;
         } else {
             self.spill_run()?;
+            (self.pairs, self.mates) = (Vec::new(), Vec::new()); // free the buffer before the merge
             merge_runs(&self.spill.runs, &mut self.out)?;
         }
         let Self {
@@ -307,19 +309,29 @@ fn with_path(path: &Path, e: &io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// `/dev/stdout`, `/dev/null`, a pipe: an existing output that is not a regular file.
+/// `/dev/*`, `/proc/*` or an existing path that is not itself a regular file (a symlink such as
+/// `/dev/stdout` redirected to a file, a FIFO, a device): written in place through the path,
+/// never renamed over it, and its runs go under the system temp dir.
 fn is_special_file(out: &Path) -> bool {
-    std::fs::metadata(out).is_ok_and(|m| !m.is_file())
+    out.starts_with("/dev")
+        || out.starts_with("/proc")
+        || std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file())
 }
 
-/// `<out>.pulsar-sort.<pid>`: the spill directory of the BAM at `out`, or under the system temp
-/// dir when `out` is not a regular file (`/dev/stdout`, `/dev/null`, a pipe).
+/// `<out>.pulsar-sort.<pid>.<n>` (or `<temp dir>/pulsar-sort.<pid>.<n>` for a special output):
+/// the spill directory; `n` counts writers in this process, so concurrent writers never share one.
 fn spill_dir_for(out: &Path) -> PathBuf {
+    static WRITERS: AtomicU64 = AtomicU64::new(0);
+    let tag = format!(
+        "pulsar-sort.{}.{}",
+        std::process::id(),
+        WRITERS.fetch_add(1, Ordering::Relaxed)
+    );
     if is_special_file(out) {
-        return std::env::temp_dir().join(format!("pulsar-sort.{}", std::process::id()));
+        return std::env::temp_dir().join(tag);
     }
     let mut name = out.as_os_str().to_owned();
-    name.push(format!(".pulsar-sort.{}", std::process::id()));
+    name.push(format!(".{tag}"));
     PathBuf::from(name)
 }
 
@@ -484,11 +496,41 @@ mod tests {
     fn non_file_output_spills_under_temp_dir_and_mismatched_batches_are_rejected() -> io::Result<()>
     {
         let dev_null = Path::new("/dev/null");
-        assert!(spill_dir_for(dev_null).starts_with(std::env::temp_dir()));
+        // `-o /dev/stdout > x.bam`: the symlink resolves to a regular file, still not ours to rename.
+        for special in [
+            dev_null,
+            Path::new("/dev/stdout"),
+            Path::new("/proc/self/fd/1"),
+        ] {
+            assert!(is_special_file(special), "{}", special.display());
+            assert!(spill_dir_for(special).starts_with(std::env::temp_dir()));
+        }
+        // `-o link.bam` with link.bam -> real.bam: written through the link, never renamed over it.
+        let (real, link) = (tmp("real"), tmp("link"));
+        std::fs::write(&real, b"")?;
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(
+            is_special_file(&link),
+            "symlinked output is written in place"
+        );
+        let _ = (std::fs::remove_file(&link), std::fs::remove_file(&real));
         let (pairs, mates) = fixture();
-        let mut w = SortingBamWriter::create(dev_null, &contigs(), (None, None), 2)
-            .map_err(io::Error::other)?;
+        let open = || {
+            SortingBamWriter::create(dev_null, &contigs(), (None, None), 2)
+                .map_err(io::Error::other)
+        };
+        let (mut w, other) = (open()?, open()?);
+        assert_ne!(
+            w.spill.dir, other.spill.dir,
+            "concurrent writers get their own runs"
+        );
         w.push(&mut pairs.clone(), &mates)?;
+        drop(other);
+        assert!(
+            w.spill.dir.exists(),
+            "dropping another writer keeps these runs"
+        );
         assert!(w.push(&mut pairs.clone(), &mates[..1]).is_err());
         w.finish()
     }
@@ -497,8 +539,13 @@ mod tests {
     fn spill_directory_is_removed_after_finish_and_after_drop() -> io::Result<()> {
         let p = tmp("cleanup");
         write_sorted(&p, 2)?;
-        let (dir, partial) = (spill_dir_for(&p), partial_path(&p));
-        assert!(!dir.exists(), "{} left behind", dir.display());
+        let partial = partial_path(&p);
+        let prefix = format!("{}.pulsar-sort.", p.display());
+        let leftovers = std::fs::read_dir(std::env::temp_dir())?
+            .flatten()
+            .filter(|e| e.path().display().to_string().starts_with(&prefix))
+            .count();
+        assert_eq!(leftovers, 0, "finish removes its runs");
         assert!(
             p.exists() && !partial.exists(),
             "finish renames the partial BAM"
@@ -508,6 +555,7 @@ mod tests {
         let mut w =
             SortingBamWriter::create(&p, &contigs(), (None, None), 2).map_err(io::Error::other)?;
         w.push(&mut pairs.clone(), &mates)?;
+        let dir = w.spill.dir.clone();
         assert!(dir.exists(), "runs spilled");
         assert!(
             !p.exists() && partial.exists(),
