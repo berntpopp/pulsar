@@ -8,8 +8,9 @@
     reason = "standard Myers 1999 VP/VN/HP/HN and lo/hi dual-bitplane notation"
 )]
 
-use crate::aligner_verify::{bit_at, count_range_ones, find_xdrop_core};
+use crate::aligner_verify::{count_range_ones, find_xdrop_core};
 use crate::realign::{BucketReadQuery, BucketVerifyResult, RealignTier, SplicedLocusTemplate};
+use crate::realign_split::{best_range_indel_split, every_split_exceeds};
 use crate::seq::PackedRead2Bit;
 
 #[cfg(target_arch = "x86_64")]
@@ -372,42 +373,6 @@ pub struct GappedIndelHit {
     pub alt_matches: u8,
 }
 
-/// Find the minimum-mismatch indel split `b` inside `r_lo..r_hi` between `ew_l` and `ew_r`.
-#[must_use]
-pub fn best_range_indel_split(
-    ew_l: &[u64; 3],
-    ew_r: &[u64; 3],
-    range: (usize, usize),
-    ins: usize,
-) -> Option<(usize, usize)> {
-    let (r_lo, r_hi) = range;
-    if r_hi > 64 * ew_l.len() {
-        return None; // past the read's bitplanes (a 192-bp tile with an off-by-indel caller range)
-    }
-    let b_min = r_lo + 4;
-    let b_max = r_hi.checked_sub(ins + 4)?;
-    if b_min > b_max {
-        return None;
-    }
-    let mut cur = count_range_ones(ew_l, r_lo, b_min) + count_range_ones(ew_r, b_min + ins, r_hi);
-    let (mut best_b, mut best_ed) = (b_min, cur);
-    for b in b_min..b_max {
-        cur = cur + usize::from(bit_at(ew_l, b)) - usize::from(bit_at(ew_r, b + ins));
-        if cur < best_ed {
-            (best_b, best_ed) = (b + 1, cur);
-        }
-    }
-    let mut tie_run = 0usize;
-    while best_b + tie_run < b_max
-        && !bit_at(ew_l, best_b + tie_run)
-        && !bit_at(ew_r, best_b + tie_run + ins)
-    {
-        tie_run += 1;
-    }
-    best_b += tie_run;
-    Some((best_b, best_ed))
-}
-
 /// Banded 1- and 2-indel bitplane solver (`|delta| <= 10 bp`) over a genomic or spliced locus.
 pub fn realign_abridged_gapped(
     read: &PackedRead2Bit,
@@ -474,6 +439,14 @@ fn eval_one_indel_pair(
     let (s_r, (ew_r, aw_r)) = right;
     let delta = s_r.saturating_sub(s_l);
     let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
+    // The checks below accept only `ed_sum <= t` (`t <= 24`, so `score` cannot saturate). If no
+    // split keeps both the left prefix and the right suffix at `<= t` edits, none is accepted:
+    // an exact early exit (it skips ~90 % of calls on 2x150 SR data).
+    let t = (base_errs.checked_sub(2)?).min(m >> 3);
+    let t = t.min(usize::from(max_edits).checked_sub(1 + usize::from(delta.unsigned_abs() >> 3))?);
+    if every_split_exceeds(ew_l, ew_r, (m, ins), t) {
+        return None;
+    }
     let (split, ed_sum) = best_range_indel_split(ew_l, ew_r, (0, m), ins)?;
     if ed_sum + 2 > base_errs || ed_sum * 8 > m {
         return None;
