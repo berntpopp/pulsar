@@ -330,27 +330,32 @@ impl ShortReadVcfAccumulator {
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
         let mut keys = Vec::with_capacity(self.site_counts.len() + self.target_sites.len());
         keys.extend(self.site_counts.keys().chain(self.target_sites.keys()));
-        keys.sort_unstable();
+        keys.par_sort_unstable(); // unique after dedup, so the same order as a serial sort
         keys.dedup();
         // Each ref run's `+1`/`-1` pair lands on the first key at/after its bound, so sums stay exact.
-        let mut diff = vec![0i64; keys.len() + 1];
-        for (k, &d) in &self.ref_deltas {
-            diff[keys.partition_point(|c| c < k)] += i64::from(d);
+        let deltas: Vec<_> = self.ref_deltas.iter().collect();
+        let slot = |(k, _): &(&(u8, u32), _)| keys.partition_point(|c| c < *k);
+        let slots: Vec<usize> = deltas.par_iter().map(slot).collect();
+        let mut depth = vec![0i64; keys.len() + 1];
+        for (s, (_, d)) in slots.into_iter().zip(&deltas) {
+            depth[s] += i64::from(**d);
         }
-        let (mut out, mut ref_depth) = (Vec::with_capacity(self.target_sites.len()), 0i64);
-        for (&key, d) in keys.iter().zip(diff) {
-            ref_depth += d;
-            let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
-            if let Some(i) = ref_idx(chroms, key) {
-                counts[i] = u32::try_from(ref_depth).unwrap_or(u32::MAX);
-            }
-            if let Some(&alleles) = self.target_sites.get(&key) {
-                out.push(target_record(key, alleles, counts, cfg));
-            } else if let Some(rec) = build_denovo_record(chroms, key, counts, cfg) {
-                out.push(rec);
-            }
+        for i in 1..depth.len() {
+            depth[i] += depth[i - 1]; // prefix sums: the ref depth at each key
         }
-        out
+        // Sites are independent once their depth is known; `collect` keeps them in key order.
+        (keys.par_iter().zip(&depth[..keys.len()]))
+            .filter_map(|(&key, &depth)| {
+                let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
+                if let Some(i) = ref_idx(chroms, key) {
+                    counts[i] = u32::try_from(depth).unwrap_or(u32::MAX);
+                }
+                match self.target_sites.get(&key) {
+                    Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
+                    None => build_denovo_record(chroms, key, counts, cfg),
+                }
+            })
+            .collect()
     }
     fn collect_mate_bases(
         &self,
