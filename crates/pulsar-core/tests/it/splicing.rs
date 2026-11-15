@@ -77,7 +77,7 @@ fn inline_splice_tensor_satisfies_all_five_adversarial_pe_invariants() {
         [&mut shard_a, &mut shard_b][i & 1].observe_fragment(f);
     }
 
-    let tensor = reduce_splice_shards(&[shard_a, shard_b]);
+    let tensor = reduce_splice_shards([shard_a, shard_b]);
     let rows = compute_fraser2_jaccard(&tensor, 0.0);
     let find = |d, a| {
         rows.iter()
@@ -179,7 +179,7 @@ fn tensor_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> ReducedSp
             shard.add_direct_unsplit_site_count(chrom_id, s.start_1b, u);
         }
     }
-    reduce_splice_shards(&[shard])
+    reduce_splice_shards([shard])
 }
 
 fn jaccard_for_fixture_sample(fx: &FraserFixture, sample_idx: usize) -> f64 {
@@ -244,7 +244,7 @@ fn verify_outrigger_se_mxe_motifs() {
             shard.add_direct_junction_count(k, c);
         }
     }
-    let tensor = reduce_splice_shards(&[shard]);
+    let tensor = reduce_splice_shards([shard]);
     let events = extract_outrigger_se_mxe(&tensor, 5_000);
     assert_eq!(events.skipped_exons.len(), 1);
     assert!((events.skipped_exons[0].psi - (2.0 / 3.0)).abs() < 1e-12);
@@ -260,7 +260,7 @@ fn outrigger_se_and_mxe_reject_multi_exon_skip_with_internal_intron() {
             shard.add_direct_junction_count(k, 10);
         }
     }
-    let tensor = reduce_splice_shards(&[shard]);
+    let tensor = reduce_splice_shards([shard]);
     let events = extract_outrigger_se_mxe(&tensor, 5_000);
     assert!(
         !events
@@ -552,7 +552,7 @@ fn cohort_leave_one_out_beta_binomial_exact_tail_and_low_coverage_filter() {
             sh.add_direct_junction_count(k, split);
         }
         sh.add_direct_unsplit_site_count(0, 1000, unsplit);
-        reduce_splice_shards(&[sh])
+        reduce_splice_shards([sh])
     };
     let mut cohort = vec![make_sample(95, 5)];
     for _ in 0..10 {

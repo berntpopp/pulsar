@@ -372,7 +372,7 @@ mod tests {
                     }
                 }
             }
-            cohort.push(reduce_splice_shards(&[sh]));
+            cohort.push(reduce_splice_shards([sh]));
         }
         let cfg = Fraser2OutlierConfig::default();
         let gene_outliers = call_fraser2_gene_outliers(&cohort, &idx, &cfg);
