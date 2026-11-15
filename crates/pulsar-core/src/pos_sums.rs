@@ -109,6 +109,39 @@ impl<V: SumValue> PosSums<V> {
         }
     }
 
+    /// Add the entries of `other`'s chromosomes with `cid % parts == part`.
+    pub(crate) fn merge_part(&mut self, other: &Self, part: u64, parts: u64) {
+        let picked = (0..=u8::MAX)
+            .zip(&other.chroms)
+            .filter(|(c, _)| u64::from(*c) % parts == part);
+        for (cid, c) in picked {
+            for &(pos, v) in c.sorted.iter().chain(&c.pending) {
+                self.add((cid, pos), v);
+            }
+        }
+    }
+
+    /// Add all of `other`, moving each chromosome that `self` does not hold yet.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        for (cid, c) in (0..=u8::MAX).zip(other.chroms) {
+            let i = usize::from(cid);
+            if self
+                .chroms
+                .get(i)
+                .is_none_or(|s| s.sorted.is_empty() && s.pending.is_empty())
+            {
+                if self.chroms.len() <= i {
+                    self.chroms.resize_with(i + 1, ChromSums::default);
+                }
+                self.chroms[i] = c;
+            } else {
+                for (pos, v) in c.sorted.into_iter().chain(c.pending) {
+                    self.add((cid, pos), v);
+                }
+            }
+        }
+    }
+
     /// Number of chromosome slots (`cid < n_chroms()`).
     pub(crate) fn n_chroms(&self) -> usize {
         self.chroms.len()
