@@ -327,6 +327,7 @@ fn pidx_blocks_stream_into_per_contig_planes() -> std::io::Result<()> {
     let primary = vec![PulsarHashBucket::EMPTY; 64];
     write_pidx_raw_tables(&tmp, &primary, &[], &[&b1, &b2], (0, 0))?;
     let planes = read_pidx_chrom_planes(&tmp, &[b1.len(), b2.len()])?;
+    assert!(read_pidx_chrom_planes(&tmp, &[b1.len(), b2.len() + 1]).is_err());
     let _ = fs::remove_file(&tmp);
     assert_eq!(planes.len(), 2);
     assert_eq!(
