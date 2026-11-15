@@ -1,13 +1,12 @@
 //! Native inline short-read VCF 4.2 genotyper (`--out-vcf`) and `KING-robust` cohort kinship engine.
 use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
+use crate::short_vcf_sums::PosSums;
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 const DIPLOID_BB_PARAMS: [(f64, f64); 3] = [(0.005, 0.005), (0.50, 0.02), (0.995, 0.005)];
 const KINSHIP_LABELS: [&str; 5] = [
@@ -153,9 +152,9 @@ pub type VcfPairObs<'a> = (
 pub struct ShortReadVcfAccumulator {
     target_sites: BTreeMap<(u8, u32), (u8, u8)>,
     /// HQ counts of non-reference bases only (ref slot stays `0`), so size tracks alt sites, not covered bp.
-    site_counts: FxHashMap<(u8, u32), [u32; 4]>,
+    site_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
-    ref_deltas: FxHashMap<(u8, u32), i32>,
+    ref_deltas: PosSums<i32>,
     cfg: ShortVcfConfig,
 }
 impl ShortReadVcfAccumulator {
@@ -169,8 +168,8 @@ impl ShortReadVcfAccumulator {
     pub fn with_config(cfg: &ShortVcfConfig) -> Self {
         Self {
             target_sites: BTreeMap::new(),
-            site_counts: FxHashMap::default(),
-            ref_deltas: FxHashMap::default(),
+            site_counts: PosSums::default(),
+            ref_deltas: PosSums::default(),
             cfg: *cfg,
         }
     }
@@ -285,7 +284,9 @@ impl ShortReadVcfAccumulator {
         run: &mut Option<(u32, u32)>,
     ) {
         if ref_idx(chroms, (cid, pos)) != Some(usize::from(base)) {
-            self.site_counts.entry((cid, pos)).or_insert([0; 4])[usize::from(base)] += 1;
+            let mut one = [0; 4];
+            one[usize::from(base)] = 1;
+            self.site_counts.add((cid, pos), one);
             return;
         }
         match run {
@@ -303,59 +304,71 @@ impl ShortReadVcfAccumulator {
         }
     }
     fn add_ref_delta(&mut self, key: (u8, u32), d: i32) {
-        match self.ref_deltas.entry(key) {
-            Entry::Occupied(e) if *e.get() == -d => drop(e.remove()),
-            Entry::Occupied(mut e) => *e.get_mut() += d,
-            Entry::Vacant(e) => drop(e.insert(d)),
-        }
+        self.ref_deltas.add(key, d);
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
     pub fn merge(&mut self, other: Self) {
         for (k, v) in other.target_sites {
             self.target_sites.entry(k).or_insert(v);
         }
-        for (k, counts) in other.site_counts {
-            let dst = self.site_counts.entry(k).or_insert([0; 4]);
-            for (d, s) in dst.iter_mut().zip(counts) {
-                *d = d.saturating_add(s);
-            }
-        }
-        for (k, d) in other.ref_deltas {
-            self.add_ref_delta(k, d);
-        }
+        self.site_counts.merge(&other.site_counts);
+        self.ref_deltas.merge(&other.ref_deltas);
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
     #[must_use]
     pub fn finish(&self, chroms: &[IndexedChrom], cfg: &ShortVcfConfig) -> Vec<ShortVcfRecord> {
-        // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
-        let mut keys = Vec::with_capacity(self.site_counts.len() + self.target_sites.len());
-        keys.extend(self.site_counts.keys().chain(self.target_sites.keys()));
-        keys.par_sort_unstable(); // unique after dedup, so the same order as a serial sort
-        keys.dedup();
-        // Each ref run's `+1`/`-1` pair lands on the first key at/after its bound, so sums stay exact.
-        let mut deltas: Vec<_> = self.ref_deltas.iter().map(|(k, d)| (*k, *d)).collect();
-        deltas.par_sort_unstable_by_key(|e| e.0); // unique keys: same order as a serial sort
-        let (mut depth, mut slot) = (vec![0i64; keys.len() + 1], 0usize);
-        for (k, d) in deltas {
-            slot += keys[slot..].partition_point(|c| *c < k); // deltas ascend: walk forward
-            depth[slot] += i64::from(d);
-        }
-        for i in 1..depth.len() {
-            depth[i] += depth[i - 1]; // prefix sums: the ref depth at each key
-        }
-        // Sites are independent once their depth is known; `collect` keeps them in key order.
-        (keys.par_iter().zip(&depth[..keys.len()]))
-            .filter_map(|(&key, &depth)| {
-                let mut counts = self.site_counts.get(&key).copied().unwrap_or([0; 4]);
-                if let Some(i) = ref_idx(chroms, key) {
-                    counts[i] = u32::try_from(depth).unwrap_or(u32::MAX);
+        let n_target = self
+            .target_sites
+            .last_key_value()
+            .map_or(0, |(k, _)| usize::from(k.0) + 1);
+        let n = n_target
+            .max(self.site_counts.n_chroms())
+            .max(self.ref_deltas.n_chroms());
+        let (mut out, mut ref_depth) = (Vec::with_capacity(self.target_sites.len()), 0i64);
+        for (cid, c8) in (0..n).zip(0u8..) {
+            let (sites, deltas) = (
+                self.site_counts.chrom_sorted(cid),
+                self.ref_deltas.chrom_sorted(cid),
+            );
+            // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
+            let targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX));
+            let mut keys: Vec<u32> = sites
+                .iter()
+                .map(|e| e.0)
+                .chain(targets.map(|(k, _)| k.1))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let (mut di, mut si) = (0usize, 0usize);
+            for pos in keys {
+                // ref depth at `pos` = sum of the ref-run deltas at or before it
+                while let Some(&(_, d)) = deltas.get(di).filter(|e| e.0 <= pos) {
+                    (ref_depth, di) = (ref_depth + i64::from(d), di + 1);
                 }
-                match self.target_sites.get(&key) {
-                    Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
-                    None => build_denovo_record(chroms, key, counts, cfg),
+                let mut counts = [0; 4];
+                if let Some(&(_, c)) = sites.get(si).filter(|e| e.0 == pos) {
+                    (counts, si) = (c, si + 1);
                 }
-            })
-            .collect()
+                out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
+            }
+            ref_depth += deltas[di..].iter().map(|e| i64::from(e.1)).sum::<i64>();
+        }
+        out
+    }
+    fn record_at(
+        &self,
+        chroms: &[IndexedChrom],
+        key: (u8, u32),
+        (mut counts, ref_depth): ([u32; 4], i64),
+        cfg: &ShortVcfConfig,
+    ) -> Option<ShortVcfRecord> {
+        if let Some(i) = ref_idx(chroms, key) {
+            counts[i] = u32::try_from(ref_depth).unwrap_or(u32::MAX);
+        }
+        match self.target_sites.get(&key) {
+            Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
+            None => build_denovo_record(chroms, key, counts, cfg),
+        }
     }
     fn collect_mate_bases(
         &self,

@@ -48,6 +48,7 @@ mod realign_tiled;
 pub mod ref_planes;
 pub mod seq;
 pub mod short_vcf;
+mod short_vcf_sums;
 mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
