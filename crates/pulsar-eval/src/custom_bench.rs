@@ -428,14 +428,10 @@ fn record_stream_chunk(
         });
     }
     if let Some(v) = &mut accs.2 {
-        for (p, (m1, m2)) in chunk.iter().zip(mates) {
-            v.observe_pair(
-                &index.chroms,
-                (m1.as_ref(), m2.as_ref()),
-                (&p.r1, &p.r2),
-                (&p.q1, &p.q2),
-            );
-        }
+        v.observe_pairs(&index.chroms, chunk.len().min(mates.len()), |i| {
+            let (p, (m1, m2)) = (&chunk[i], &mates[i]);
+            ((m1.as_ref(), m2.as_ref()), (&p.r1, &p.r2), (&p.q1, &p.q2))
+        });
     }
 }
 
