@@ -202,7 +202,9 @@ where
         s.spawn(move || produce_r1_batches(r2_path, batch_cap, max_pairs, &tx2));
         s.spawn(move || {
             let mut send = |c: &mut Vec<FastqPair>| -> Result<(), IoError> {
-                let mut full = rx_back.try_recv().unwrap_or_default();
+                let mut full = rx_back
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(batch_cap));
                 full.clear(); // drops the pairs of a used chunk here
                 std::mem::swap(c, &mut full);
                 tx_c.send(Ok(full))
