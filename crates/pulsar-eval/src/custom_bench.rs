@@ -22,7 +22,7 @@ use pulsar_core::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv}
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig, format_short_read_vcf};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
-use pulsar_io::bam_min::{StreamingBamWriter, write_paired_bam_file_with_rg_and_cl};
+use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
 use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
 use pulsar_io::error::IoError;
 use pulsar_io::ga4gh::{
@@ -41,7 +41,8 @@ use crate::{
     load_or_build_spliced_index_with_mode, open_sam_writer,
 };
 
-/// Maximum paired-end fragments buffered in RAM per coordinate-sorted BAM/CRAM batch (`#228`, `#296`).
+/// Maximum paired-end fragments buffered in RAM for PCRM/CRAM output (`#228`, `#296`). BAM output
+/// is an external merge sort whose memory is bounded by [`DEFAULT_SPILL_PAIRS`].
 pub const MAX_IN_MEMORY_BAM_PAIRS: usize = 25_000_000;
 
 /// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
@@ -280,38 +281,6 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
     std::fs::write(path, text).map_err(|s| io_file_err(path, s))
 }
 
-fn flush_bam_batch(
-    spec: &CustomGenomeBenchSpec,
-    index: &VariantSplicedIndex,
-    pairs: &[FastqPair],
-    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    bam_stream: &mut Option<StreamingBamWriter<std::io::BufWriter<std::fs::File>>>,
-) -> Result<(), EvalError> {
-    let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
-    if let Some(bam_p) = &spec.out_bam {
-        if let Some(w) = bam_stream {
-            w.write_chunk(pairs, mates)
-                .map_err(|s| io_file_err(bam_p, s))?;
-        } else if pairs.len() > MAX_IN_MEMORY_BAM_PAIRS {
-            let mut w = StreamingBamWriter::create_with_sort_order(
-                bam_p,
-                &index.chroms,
-                Some((rg, pg)),
-                false,
-            )?;
-            w.write_chunk(pairs, mates)
-                .map_err(|s| io_file_err(bam_p, s))?;
-            *bam_stream = Some(w);
-        } else {
-            write_paired_bam_file_with_rg_and_cl(bam_p, &index.chroms, pairs, mates, (rg, pg))?;
-        }
-    }
-    if let Some(cram_p) = &spec.out_cram {
-        write_paired_cram_file_with_rg_and_cl(cram_p, &index.chroms, pairs, mates, Some((rg, pg)))?;
-    }
-    Ok(())
-}
-
 fn write_chunk_to_sam<W: Write>(
     sam_writer: Option<(&Path, &mut W)>,
     sam_buf: &mut String,
@@ -330,36 +299,75 @@ fn write_chunk_to_sam<W: Write>(
         .map_err(|s| io_file_err(sam_p, s))
 }
 
+/// The PCRM/CRAM pair buffer and the sorting BAM writer.
 type BamBatchState = (
     Vec<FastqPair>,
     Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
-    Option<StreamingBamWriter<std::io::BufWriter<std::fs::File>>>,
+    Option<SortingBamWriter>,
 );
+
+fn open_bam_outputs(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+) -> Result<BamBatchState, EvalError> {
+    let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+    let bam = spec
+        .out_bam
+        .as_deref()
+        .map(|p| SortingBamWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS))
+        .transpose()?;
+    Ok((Vec::new(), Vec::new(), bam))
+}
 
 fn append_to_bam_batch(
     spec: &CustomGenomeBenchSpec,
-    index: &VariantSplicedIndex,
     chunk: &mut Vec<FastqPair>,
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     state: &mut BamBatchState,
 ) -> Result<(), EvalError> {
-    if spec.out_bam.is_none() && spec.out_cram.is_none() {
-        return Ok(());
-    }
-    state.0.append(chunk); // move, not clone: the chunk is not used after this
-    state.1.extend_from_slice(mates);
-    if state.0.len() > MAX_IN_MEMORY_BAM_PAIRS {
-        if let Some(cram_p) = &spec.out_cram {
+    if let Some(cram_p) = &spec.out_cram {
+        // ponytail: PCRM/CRAM is written from one in-memory batch (<= 25M pairs); give it BAM's external sort if larger CRAMs are needed.
+        if state.2.is_some() {
+            state.0.extend_from_slice(chunk);
+        } else {
+            state.0.append(chunk); // move, not clone: the chunk is not used after this
+        }
+        state.1.extend_from_slice(mates);
+        if state.0.len() > MAX_IN_MEMORY_BAM_PAIRS {
             return Err(EvalError::Io(IoError::Parse {
                 path: cram_p.clone(),
                 detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam for streaming multi-batch datasets"
                     .to_owned(),
             }));
         }
-        flush_bam_batch(spec, index, &state.0, &state.1, &mut state.2)?;
-        state.0.clear();
-        state.1.clear();
     }
+    if let (Some(bam_p), Some(w)) = (&spec.out_bam, &mut state.2) {
+        w.push(chunk, mates).map_err(|s| io_file_err(bam_p, s))?;
+    }
+    Ok(())
+}
+
+fn finish_bam_outputs(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    state: BamBatchState,
+) -> Result<(), EvalError> {
+    let (pairs, mates, bam) = state;
+    if let Some(cram_p) = &spec.out_cram {
+        let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+        write_paired_cram_file_with_rg_and_cl(
+            cram_p,
+            &index.chroms,
+            &pairs,
+            &mates,
+            Some(rg_and_cl),
+        )?;
+    }
+    if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam) {
+        w.finish().map_err(|s| io_file_err(bam_p, s))?;
+    }
+    // Freeing up to 25M buffered CRAM pairs (3 heap blocks each) takes seconds; do it off the critical path.
+    std::thread::spawn(move || drop((pairs, mates)));
     Ok(())
 }
 
@@ -572,7 +580,7 @@ fn stream_align_and_write_outputs(
     let mut n_frags = 0;
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let mut accs = init_stream_accumulators(spec, index, snps);
-    let mut bam_state: BamBatchState = (Vec::new(), Vec::new(), None);
+    let mut bam_state = open_bam_outputs(spec, index)?;
     let mut stream = PairedStreamState::new(&spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
@@ -590,7 +598,7 @@ fn stream_align_and_write_outputs(
             &mates,
             (&chr_names, rg_id.as_deref()),
         )?;
-        append_to_bam_batch(spec, index, chunk, &mates, &mut bam_state)?;
+        append_to_bam_batch(spec, chunk, &mates, &mut bam_state)?;
         // Junctions learned here help later chunks only, so output is thread-count independent.
         // Two-pass keeps the pass-1 table fixed: re-counting the same fragments would double support.
         if !spec.two_pass {
@@ -603,16 +611,7 @@ fn stream_align_and_write_outputs(
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
     }
-    if (spec.out_bam.is_some() || spec.out_cram.is_some())
-        && (!bam_state.0.is_empty() || bam_state.2.is_none())
-    {
-        flush_bam_batch(spec, index, &bam_state.0, &bam_state.1, &mut bam_state.2)?;
-    }
-    if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam_state.2) {
-        w.finish().map_err(|s| io_file_err(bam_p, s))?;
-    }
-    // Freeing up to 25M buffered pairs (3 heap blocks each) takes seconds; do it off the critical path.
-    std::thread::spawn(move || drop((bam_state.0, bam_state.1)));
+    finish_bam_outputs(spec, index, bam_state)?;
     Ok((stream.finish(index, &spec.align_cfg), accs))
 }
 
