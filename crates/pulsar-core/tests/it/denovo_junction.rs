@@ -208,3 +208,28 @@ fn near_and_far_overhang_scans_leave_no_intron_length_gap() {
         }
     }
 }
+
+/// Option A (`overhang_mate_bound`): R2's right overhang (R2 forward, R1 reverse) may splice only
+/// up to R1's end + 1 kb. With R1 downstream of the acceptor the junction is found either way; with
+/// R1 inside the intron, > 1 kb before the acceptor, only the unbounded scan reaches it.
+#[test]
+fn mate_bound_clamps_the_mate_facing_near_overhang() {
+    let (d, a) = (20_000u32, 30_000u32);
+    let s = reference(d as usize, a as usize);
+    let (d, a, want) = (d as usize, a as usize, vec![(d, a)]);
+    let idx = unannotated_index(&s);
+    let r2_seq = [&s[d - 56..d], &s[a..a + 20]].concat();
+    let r2 = PackedRead2Bit::from_ascii(&r2_seq, &[b'I'; 76]);
+    let mate_at = |p: usize| PackedRead2Bit::from_ascii(&s[p..p + 76], &[b'I'; 76]).revcomp();
+    let on = AlignConfig {
+        overhang_mate_bound: true,
+        ..AlignConfig::default()
+    };
+    for (r1_pos, bounded_finds) in [(a + 300, true), (a - 1_100, false)] {
+        let r1 = mate_at(r1_pos);
+        let off = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
+        assert_eq!(junctions(off.1.as_ref()), want, "off r1={r1_pos}");
+        let got = junctions(align_pair_mates(&idx, &r1, &r2, &on).1.as_ref());
+        assert_eq!(got == want, bounded_finds, "on r1={r1_pos} {got:?}");
+    }
+}
