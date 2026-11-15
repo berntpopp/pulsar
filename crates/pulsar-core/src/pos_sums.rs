@@ -1,9 +1,32 @@
-//! Per-chromosome sorted `(pos, value)` sums for [`crate::short_vcf::ShortReadVcfAccumulator`].
+//! Sorted per-chromosome position sums (`--out-vcf` accumulator) and the in-place sorted merge
+//! shared with the coverage delta compaction.
 //!
 //! Appends go to a buffer that is folded into the sorted run once it reaches a quarter of it, so a
 //! distinct position costs about `1.25` entries of `4 + size_of::<V>()` bytes. The hash maps this
 //! replaces cost 2-4x that (load-factor slack, power-of-two growth, a transient copy per rehash)
 //! and a random cache miss per base.
+
+/// Merge the position-sorted `add` into the position-sorted `run` in place (back to front, no
+/// second copy of `run`); equal positions stay adjacent for the caller to coalesce.
+pub(crate) fn merge_sorted_into<T: Copy>(run: &mut Vec<T>, add: &[T], pos: impl Fn(&T) -> u32) {
+    let (mut n_run, mut n_add) = (run.len(), add.len());
+    let Some(&fill) = add.first() else {
+        return;
+    };
+    run.resize(n_run + n_add, fill);
+    for dst in (0..run.len()).rev() {
+        if n_add == 0 {
+            break; // the rest of `run` is already in place
+        }
+        if n_run > 0 && pos(&run[n_run - 1]) > pos(&add[n_add - 1]) {
+            n_run -= 1;
+            run[dst] = run[n_run];
+        } else {
+            n_add -= 1;
+            run[dst] = add[n_add];
+        }
+    }
+}
 
 /// A summable value; entries summing to `Default` are dropped.
 pub(crate) trait SumValue: Copy + Default + PartialEq {
@@ -39,21 +62,8 @@ impl<V: SumValue> ChromSums<V> {
             return;
         }
         self.pending.sort_unstable_by_key(|e| e.0);
-        let (run, add) = (&mut self.sorted, &self.pending);
-        let (mut n_run, mut n_add) = (run.len(), add.len());
-        run.resize(n_run + n_add, (0, V::default()));
-        for dst in (0..run.len()).rev() {
-            if n_add == 0 {
-                break; // the rest of `run` is already in place
-            }
-            if n_run > 0 && run[n_run - 1].0 > add[n_add - 1].0 {
-                n_run -= 1;
-                run[dst] = run[n_run];
-            } else {
-                n_add -= 1;
-                run[dst] = add[n_add];
-            }
-        }
+        let run = &mut self.sorted;
+        merge_sorted_into(run, &self.pending, |e| e.0);
         let mut kept = 0usize;
         for src in 0..run.len() {
             let e = run[src];

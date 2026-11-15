@@ -1,7 +1,7 @@
 //! Native inline short-read VCF 4.2 genotyper (`--out-vcf`) and `KING-robust` cohort kinship engine.
 use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
+use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
-use crate::short_vcf_sums::PosSums;
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
 use rayon::prelude::*;
