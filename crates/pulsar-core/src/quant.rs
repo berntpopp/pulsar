@@ -78,7 +78,7 @@ pub struct GeneFragmentCounts {
     /// `(sum, count)` of unspliced `50..=800` bp spans for the mean fragment length.
     fld: (u64, u64),
     /// Loci folded so far (mapped or not): the run's `total_fragments`.
-    pub fragments: usize,
+    pub(crate) fragments: usize,
 }
 
 /// Per-gene fragment counts, `CPM`/`TPM` expression, and phased `H1`/`H2` `ASE` statistics.

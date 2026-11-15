@@ -239,26 +239,24 @@ impl PairedStreamState {
     /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
     #[must_use]
     pub fn finish(self, index: &VariantSplicedIndex, cfg: &AlignConfig) -> AlignBatchSummary {
-        let mut workers: Vec<WorkerOut> = self
-            .0
-            .into_iter()
-            .map(|s| (s, BatchCounters::default(), Vec::new()))
-            .collect();
-        if let Some(first) = workers.first_mut() {
-            first.1 = self.1;
-        }
-        finalize_batch_summary(index, self.2, workers, cfg)
+        self.finish_with_gene_quant(index, cfg).0
     }
 
     /// [`Self::finish`] plus the gene records of [`Self::with_gene_quant`] (empty without it).
     #[must_use]
     pub fn finish_with_gene_quant(
-        mut self,
+        self,
         index: &VariantSplicedIndex,
         cfg: &AlignConfig,
     ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
-        let quant = self.3.take();
-        let mut summary = self.finish(index, cfg);
+        let Self(shards, counters, loci, quant) = self;
+        let mut workers: Vec<WorkerOut> = (shards.into_iter())
+            .map(|s| (s, BatchCounters::default(), Vec::new()))
+            .collect();
+        if let Some(first) = workers.first_mut() {
+            first.1 = counters;
+        }
+        let mut summary = finalize_batch_summary(index, loci, workers, cfg);
         let recs = quant.map_or_else(Vec::new, |(quant, counts)| {
             summary.total_fragments = counts.fragments;
             quant.quantify_counts(counts, &summary)

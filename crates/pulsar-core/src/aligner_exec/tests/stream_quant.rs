@@ -118,6 +118,10 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
         )
     };
     assert_eq!(stats(&old), stats(&new));
+    let plain = run(PairedStreamState::with_gene_quant(&cfg, qidx()))
+        .0
+        .finish(&idx, &cfg);
+    assert_eq!(stats(&old), stats(&plain)); // plain `finish` keeps `total_fragments`
     assert_eq!(
         format!("{:?}", old.jaccard_rows),
         format!("{:?}", new.jaccard_rows)
