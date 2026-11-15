@@ -438,9 +438,8 @@ fn record_stream_chunk(
 type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
 
 /// Align one FASTQ chunk: all-packed chunks take the fused paired-end fast path; chunks holding a
-/// `> 192 bp` mate tile those mates via [`align_tiled_short_read`] and record into the same summary.
+/// `> 192 bp` mate tile those mates via [`align_tiled_short_read`].
 fn align_stream_chunk(
-    stream: Option<&mut PairedStreamState>,
     index: &VariantSplicedIndex,
     chunk: &[FastqPair],
     cfg: &AlignConfig,
@@ -463,9 +462,6 @@ fn align_stream_chunk(
         PairedStreamState::align_chunk(index, pairs_2bit, cfg, mates);
     } else {
         chunk.par_iter().map(align).collect_into_vec(mates);
-    }
-    if let Some(s) = stream {
-        s.record_mates(index, mates, cfg);
     }
 }
 
@@ -532,7 +528,7 @@ fn learn_junctions_first_pass(
         reject_long_reads_for_packed_outputs(spec, chunk)?;
         n_frags += chunk.len();
         let bufs = (&mut pairs_2bit, &mut mates);
-        align_stream_chunk(None, index, chunk, &spec.align_cfg, bufs);
+        align_stream_chunk(index, chunk, &spec.align_cfg, bufs);
         learner.learn_chunk(&mut index.chroms, &mates);
         Ok(())
     })?;
@@ -587,29 +583,37 @@ fn stream_align_and_write_outputs(
     let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut sam_buf = String::with_capacity(65_536);
+    // Coverage/QC/VCF and SAM/BAM output of a chunk read only its pairs, mates and the reference.
+    let mut sink = |index: &VariantSplicedIndex, chunk: &mut Vec<FastqPair>, mates: &[MatePair]| {
+        record_stream_chunk(&mut accs, index, chunk, mates);
+        let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
+        let names = (&chr_names[..], rg_id.as_deref());
+        write_chunk_to_sam(sam_target, &mut sam_buf, chunk, mates, names)?;
+        append_to_bam_batch(spec, chunk, mates, &mut bam_state)
+    };
+    let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
         reject_long_reads_for_packed_outputs(spec, chunk)?;
         n_frags += chunk.len();
-        let bufs = (&mut pairs_2bit, &mut mates);
-        align_stream_chunk(Some(&mut stream), index, chunk, &spec.align_cfg, bufs);
-        record_stream_chunk(&mut accs, index, chunk, &mates);
-        let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
-        write_chunk_to_sam(
-            sam_target,
-            &mut sam_buf,
-            chunk,
-            &mates,
-            (&chr_names, rg_id.as_deref()),
-        )?;
-        append_to_bam_batch(spec, chunk, &mates, &mut bam_state)?;
+        // Chunk k-1's outputs are written while chunk k aligns; each output still sees the chunks in order.
+        let (idx, bufs) = (&*index, (&mut pairs_2bit, &mut mates));
+        let (written, ()) = rayon::join(
+            || sink(idx, &mut prev.0, &prev.1),
+            || align_stream_chunk(idx, chunk, &spec.align_cfg, bufs),
+        );
+        written?;
+        stream.record_mates(index, &mates, &spec.align_cfg);
         // Junctions learned here help later chunks only, so output is thread-count independent.
         // Two-pass keeps the pass-1 table fixed: re-counting the same fragments would double support.
         if !spec.two_pass {
             learner.learn_chunk(&mut index.chroms, &mates);
         }
+        std::mem::swap(&mut prev.0, chunk); // the reader clears the returned (old) chunk
+        std::mem::swap(&mut prev.1, &mut mates);
         Ok(())
     };
     for_each_spec_chunk(spec, &mut on_chunk)?;
+    sink(index, &mut prev.0, &prev.1)?;
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
     if let Some((sam_p, mut w)) = sam_writer {
         w.flush().map_err(|s| io_file_err(sam_p, s))?;
