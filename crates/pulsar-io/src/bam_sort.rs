@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use flate2::Compression;
 use flate2::bufread::MultiGzDecoder;
@@ -240,50 +241,150 @@ struct Group {
     ends: Vec<usize>,
 }
 
-/// K-way merge of sorted runs into `out`, packed in 4,096-record groups like the in-memory path.
-// ponytail: one open file + 1 MiB buffer per run (one run per 1M pairs); past ~1,000 runs (1B
-// pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
-fn merge_runs(runs: &[PathBuf], out: &mut StreamingBamWriter<BufWriter<File>>) -> io::Result<()> {
-    let mut readers = runs
-        .iter()
-        .map(|p| open_run(p).map_err(|e| with_path(p, &e)))
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut heads = vec![Vec::new(); readers.len()];
-    let mut heap = BinaryHeap::with_capacity(readers.len());
-    let next = |k: usize, readers: &mut [RunReader], heads: &mut [Vec<u8>]| {
-        next_record(&mut readers[k], &mut heads[k]).map_err(|e| with_path(&runs[k], &e))
-    };
-    for k in 0..readers.len() {
-        if let Some(key) = next(k, &mut readers, &mut heads)? {
-            heap.push(Reverse((key, k)));
-        }
-    }
-    let (mut groups, mut cur) = (Vec::with_capacity(GROUPS_PER_WRITE), Group::default());
-    while let Some(Reverse((_, k))) = heap.pop() {
-        cur.bytes.extend_from_slice(&heads[k]);
-        cur.ends.push(cur.bytes.len());
-        if cur.ends.len() == GROUP {
-            groups.push(std::mem::take(&mut cur));
-            if groups.len() == GROUPS_PER_WRITE {
-                write_groups(&mut groups, out)?;
+/// Up to [`RUN_BATCH`] records of one run, decoded on that run's thread; empty at end of run.
+#[derive(Default)]
+struct RunBatch {
+    keys: Vec<RunKey>,
+    recs: Group,
+}
+const RUN_BATCH: usize = 1_024;
+type BatchRx = Receiver<io::Result<RunBatch>>;
+
+/// Inflate and parse run `path` into [`RunBatch`]es; the last one sent is empty (clean end).
+fn decode_run(path: &Path, tx: &SyncSender<io::Result<RunBatch>>) {
+    let res = open_run(path).and_then(|mut r| {
+        let mut rec = Vec::new();
+        loop {
+            let mut b = RunBatch::default();
+            while b.keys.len() < RUN_BATCH {
+                let Some(key) = next_record(&mut r, &mut rec)? else {
+                    break;
+                };
+                b.keys.push(key);
+                b.recs.bytes.extend_from_slice(&rec);
+                b.recs.ends.push(b.recs.bytes.len());
+            }
+            let done = b.keys.is_empty();
+            if tx.send(Ok(b)).is_err() || done {
+                return Ok(()); // receiver gone: the merge failed elsewhere
             }
         }
-        if let Some(key) = next(k, &mut readers, &mut heads)? {
+    });
+    if let Err(e) = res {
+        let _ = tx.send(Err(with_path(path, &e)));
+    }
+}
+
+/// The merge's view of one run: its current batch and the next record in it.
+struct RunCursor {
+    rx: BatchRx,
+    batch: RunBatch,
+    i: usize,
+}
+
+impl RunCursor {
+    fn new(rx: BatchRx) -> io::Result<Self> {
+        let mut c = Self {
+            rx,
+            batch: RunBatch::default(),
+            i: 0,
+        };
+        c.refill()?;
+        Ok(c)
+    }
+
+    /// Next batch; a decoder that hung up without its empty end batch (it panicked) is an error.
+    fn refill(&mut self) -> io::Result<()> {
+        self.batch = self.rx.recv().map_err(|_| {
+            io::Error::other("BAM merge: a run decoder stopped before the end of its run")
+        })??;
+        self.i = 0;
+        Ok(())
+    }
+
+    fn head(&self) -> Option<(RunKey, &[u8])> {
+        let (b, i) = (&self.batch, self.i);
+        let start = i
+            .checked_sub(1)
+            .map_or(Some(0), |j| b.recs.ends.get(j).copied())?;
+        Some((
+            *b.keys.get(i)?,
+            b.recs.bytes.get(start..*b.recs.ends.get(i)?)?,
+        ))
+    }
+
+    fn advance(&mut self) -> io::Result<()> {
+        self.i += 1;
+        if self.i == self.batch.keys.len() {
+            self.refill()?;
+        }
+        Ok(())
+    }
+}
+
+/// K-way merge of sorted runs into `out`, packed in 4,096-record groups like the in-memory path.
+/// Each run is inflated on its own thread, and each batch of groups is BGZF-compressed while the
+/// next one is merged; groups are packed and written in order, so the bytes do not change.
+// ponytail: one open file + 1 MiB buffer + thread per run (one run per 1M pairs); past ~1,000 runs
+// (1B pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
+fn merge_runs(runs: &[PathBuf], out: &mut StreamingBamWriter<BufWriter<File>>) -> io::Result<()> {
+    std::thread::scope(|s| {
+        let mut cursors = Vec::with_capacity(runs.len());
+        for p in runs {
+            let (tx, rx) = sync_channel(2);
+            s.spawn(move || decode_run(p, &tx));
+            cursors.push(RunCursor::new(rx)?);
+        }
+        let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
+            .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
+            .collect();
+        let mut pending = Vec::new();
+        loop {
+            let (batch, blocks) = pulsar_core::index::rayon::join(
+                || fill_groups(&mut heap, &mut cursors),
+                || compress_groups(&pending),
+            );
+            blocks?.iter().try_for_each(|b| out.write_raw(b))?;
+            pending = batch?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+        }
+    })
+}
+
+/// Pop records in key order into up to [`GROUPS_PER_WRITE`] full groups (fewer, plus the partial
+/// last group, once the runs are exhausted).
+fn fill_groups(
+    heap: &mut BinaryHeap<Reverse<(RunKey, usize)>>,
+    cursors: &mut [RunCursor],
+) -> io::Result<Vec<Group>> {
+    let (mut groups, mut cur) = (Vec::with_capacity(GROUPS_PER_WRITE), Group::default());
+    while groups.len() < GROUPS_PER_WRITE
+        && let Some(Reverse((_, k))) = heap.pop()
+    {
+        let c = &mut cursors[k];
+        if let Some((_, rec)) = c.head() {
+            cur.bytes.extend_from_slice(rec);
+            cur.ends.push(cur.bytes.len());
+        }
+        c.advance()?;
+        if let Some((key, _)) = c.head() {
             heap.push(Reverse((key, k)));
+        }
+        if cur.ends.len() == GROUP {
+            groups.push(std::mem::take(&mut cur));
         }
     }
     if !cur.ends.is_empty() {
         groups.push(cur);
     }
-    write_groups(&mut groups, out)
+    Ok(groups)
 }
 
-/// Compress `groups` in parallel and write them in order.
-fn write_groups(
-    groups: &mut Vec<Group>,
-    out: &mut StreamingBamWriter<BufWriter<File>>,
-) -> io::Result<()> {
-    let blocks = groups
+/// BGZF-compress `groups` in parallel, one block list per group, in order.
+fn compress_groups(groups: &[Group]) -> io::Result<Vec<Vec<u8>>> {
+    groups
         .par_iter()
         .map(|g| {
             let mut packer = BgzfPacker::default();
@@ -294,9 +395,7 @@ fn write_groups(
             }
             packer.finish()
         })
-        .collect::<io::Result<Vec<_>>>()?;
-    groups.clear();
-    blocks.iter().try_for_each(|b| out.write_raw(b))
+        .collect()
 }
 
 fn open_run(path: &Path) -> io::Result<RunReader> {
@@ -537,6 +636,24 @@ mod tests {
         );
         assert!(w.push(&mut pairs.clone(), &mates[..1]).is_err());
         w.finish()
+    }
+
+    #[test]
+    fn a_truncated_run_fails_the_merge_instead_of_truncating_the_bam() -> io::Result<()> {
+        let p = tmp("truncated");
+        let (pairs, mates) = fixture();
+        let mut w =
+            SortingBamWriter::create(&p, &contigs(), (None, None), 4).map_err(io::Error::other)?;
+        for (p, m) in pairs.chunks(4).zip(mates.chunks(4)) {
+            w.push(&mut p.to_vec(), m)?;
+        }
+        let run = w.spill.dir.join("run_1");
+        let bytes = std::fs::read(&run)?;
+        std::fs::write(&run, &bytes[..bytes.len() >> 1])?;
+        let res = w.finish();
+        assert!(res.is_err(), "merge must fail on a truncated run");
+        assert!(!p.exists(), "no BAM is published");
+        Ok(())
     }
 
     #[test]
