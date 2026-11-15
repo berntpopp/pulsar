@@ -518,7 +518,8 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     for fq in &opts.long_fqs {
         input_paths.push(fq.as_path());
     }
-    let pre_digests = spawn_input_digests(&input_paths);
+    // No output means no sidecar, so nothing to hash.
+    let pre_digests = (!output_paths.is_empty()).then(|| spawn_input_digests(&input_paths));
     run_with_threads(opts.config.threads, || {
         let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
@@ -526,7 +527,8 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
             (execute_long_align(opts)?, Vec::new())
         };
         if let Some(&out) = output_paths.first() {
-            let mut pre = pre_digests.join().unwrap_or_default(); // a panicked prehash: hash at the end
+            // A panicked prehash leaves its inputs to the end-of-run digest.
+            let mut pre = pre_digests.and_then(|h| h.join().ok()).unwrap_or_default();
             pre.extend(out_digests);
             write_provenance_sidecars_with_io(
                 out,
