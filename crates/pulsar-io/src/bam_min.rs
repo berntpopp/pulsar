@@ -416,16 +416,6 @@ impl StreamingBamWriter<BufWriter<File>> {
         contigs: &[C],
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<Self, IoError> {
-        Self::create_with_sort_order(path, contigs, rg_and_cl, true)
-    }
-
-    /// Create a buffered streaming BAM file writer with explicit coordinate sort header marking.
-    pub fn create_with_sort_order<C: ContigView>(
-        path: &Path,
-        contigs: &[C],
-        rg_and_cl: Option<(Option<&str>, Option<&str>)>,
-        coordinate_sorted: bool,
-    ) -> Result<Self, IoError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| IoError::File {
                 path: parent.to_path_buf(),
@@ -434,11 +424,10 @@ impl StreamingBamWriter<BufWriter<File>> {
         }
         File::create(path)
             .and_then(|f| {
-                Self::new_with_sort_order(
+                Self::new(
                     BufWriter::with_capacity(4 << 20, f),
                     contigs,
                     rg_and_cl.unwrap_or_default(),
-                    coordinate_sorted,
                 )
             })
             .map_err(|source| IoError::File {
@@ -449,23 +438,13 @@ impl StreamingBamWriter<BufWriter<File>> {
 }
 
 impl<W: Write> StreamingBamWriter<W> {
-    /// Initialize a streaming BAM writer and emit the `BGZF`-compressed BAM header.
+    /// Initialize a streaming BAM writer and emit the `BGZF`-compressed `SO:coordinate` header.
     pub fn new<C: ContigView>(
-        wtr: W,
-        contigs: &[C],
-        rg_and_cl: (Option<&str>, Option<&str>),
-    ) -> io::Result<Self> {
-        Self::new_with_sort_order(wtr, contigs, rg_and_cl, true)
-    }
-
-    /// Initialize a streaming BAM writer with explicit sort order header.
-    pub fn new_with_sort_order<C: ContigView>(
         mut wtr: W,
         contigs: &[C],
         rg_and_cl: (Option<&str>, Option<&str>),
-        coordinate_sorted: bool,
     ) -> io::Result<Self> {
-        write_bam_header_to_writer_with_order(&mut wtr, contigs, rg_and_cl, coordinate_sorted)?;
+        write_bam_header_to_writer(&mut wtr, contigs, rg_and_cl)?;
         Ok(Self {
             wtr,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
@@ -478,7 +457,7 @@ impl<W: Write> StreamingBamWriter<W> {
         pairs: &[FastqPair],
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     ) -> io::Result<()> {
-        write_bam_records_chunk(&mut self.wtr, pairs, mates, self.rg_id.as_deref(), true)
+        write_bam_records_chunk(&mut self.wtr, pairs, mates, self.rg_id.as_deref())
     }
 
     /// Write already-compressed `BGZF` blocks (the external-sort merge in `bam_sort`).
@@ -492,40 +471,26 @@ impl<W: Write> StreamingBamWriter<W> {
     }
 }
 
-/// Write the `BGZF`-compressed `BAM\1` header and reference dictionary to `wtr`.
+/// Write the `BGZF`-compressed `SO:coordinate` `BAM\1` header and reference dictionary to `wtr`.
 pub fn write_bam_header_to_writer<W: Write, C: ContigView>(
     wtr: &mut W,
     contigs: &[C],
     rg_and_cl: (Option<&str>, Option<&str>),
 ) -> io::Result<()> {
-    write_bam_header_to_writer_with_order(wtr, contigs, rg_and_cl, true)
-}
-
-/// Write the `BGZF`-compressed `BAM\1` header and reference dictionary to `wtr` with explicit sort order.
-pub fn write_bam_header_to_writer_with_order<W: Write, C: ContigView>(
-    wtr: &mut W,
-    contigs: &[C],
-    rg_and_cl: (Option<&str>, Option<&str>),
-    coordinate_sorted: bool,
-) -> io::Result<()> {
-    for slice in
-        encode_bam_header_bytes_with_order(contigs, rg_and_cl.0, rg_and_cl.1, coordinate_sorted)
-            .chunks(60_000)
-    {
+    for slice in encode_bam_header_bytes(contigs, rg_and_cl.0, rg_and_cl.1).chunks(60_000) {
         wtr.write_all(&compress_bgzf_block(slice)?)?;
     }
     Ok(())
 }
 
-/// Compress and write a batch of paired-end alignments as `BGZF` BAM blocks to `wtr`.
+/// Coordinate-sort a batch of paired-end alignments and write it as `BGZF` BAM blocks to `wtr`.
 pub fn write_bam_records_chunk<W: Write>(
     wtr: &mut W,
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_id: Option<&str>,
-    sort_chunk: bool,
 ) -> io::Result<()> {
-    let records = chunk_records(pairs, mates, sort_chunk);
+    let records = chunk_records(pairs, mates);
     for sup in records.chunks(4_096 * 32) {
         for b in sup
             .par_chunks(4_096)
@@ -538,11 +503,10 @@ pub fn write_bam_records_chunk<W: Write>(
     Ok(())
 }
 
-/// `(pair index, is_r2)` of every BAM record of a batch, in batch order or coordinate order.
+/// `(pair index, is_r2)` of every BAM record of a batch, in coordinate order.
 pub(crate) fn chunk_records(
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    sort: bool,
 ) -> Vec<(usize, bool)> {
     let n_pairs = pairs.len().min(mates.len());
     let records = (0..n_pairs).flat_map(|i| {
@@ -551,9 +515,6 @@ pub(crate) fn chunk_records(
             .into_iter()
             .flatten()
     });
-    if !sort {
-        return records.collect();
-    }
     // Keys are unique (`i`, `is_r2`), so the parallel sort gives the same order as a serial one.
     let mut keyed: Vec<_> = records
         .map(|(i, is_r2)| (record_position(mates, i, is_r2), i, is_r2))
@@ -605,22 +566,14 @@ pub fn write_paired_bam_file_with_rg_and_cl<C: ContigView>(
         })
 }
 
-fn encode_bam_header_bytes_with_order<C: ContigView>(
+fn encode_bam_header_bytes<C: ContigView>(
     contigs: &[C],
     read_group: Option<&str>,
     command_line: Option<&str>,
-    coordinate_sorted: bool,
 ) -> Vec<u8> {
     let ver = env!("CARGO_PKG_VERSION");
-    let target_so = if coordinate_sorted {
-        "SO:coordinate"
-    } else {
-        "SO:unsorted"
-    };
-    let text = format_sam_header_with_rg_and_cl(contigs, ver, read_group, command_line).replace(
-        "@HD\tVN:1.6\tSO:unsorted",
-        &format!("@HD\tVN:1.6\t{target_so}"),
-    );
+    let text = format_sam_header_with_rg_and_cl(contigs, ver, read_group, command_line)
+        .replace("@HD\tVN:1.6\tSO:unsorted", "@HD\tVN:1.6\tSO:coordinate");
     let mut out = Vec::with_capacity(text.len() + contigs.len() * 24 + 16);
     out.extend_from_slice(b"BAM\x01");
     out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(0).to_le_bytes());
@@ -897,13 +850,9 @@ mod tests {
             name: "chr1".to_string(),
             seq: b"ACGT".to_vec(),
         }];
-        let bytes_coord = encode_bam_header_bytes_with_order(&contigs, None, None, true);
+        let bytes_coord = encode_bam_header_bytes(&contigs, None, None);
         let str_coord = String::from_utf8_lossy(&bytes_coord);
-        assert!(str_coord.contains("SO:coordinate"));
-
-        let bytes_unsorted = encode_bam_header_bytes_with_order(&contigs, None, None, false);
-        let str_unsorted = String::from_utf8_lossy(&bytes_unsorted);
-        assert!(str_unsorted.contains("SO:unsorted"));
+        assert!(str_coord.contains("SO:coordinate") && !str_coord.contains("SO:unsorted"));
 
         let hdr: Vec<String> = (0..300).map(|i| format!("c{i}")).collect();
         let (mut names, mut remap) = (Vec::new(), vec![None; 300]);
@@ -928,7 +877,7 @@ mod tests {
             long_seqs: Some(Box::new((seq, b"ACGT".to_vec()))),
         };
         let mut bam = Vec::new();
-        write_bam_records_chunk(&mut bam, &[pair], &[(None, None)], None, true)?;
+        write_bam_records_chunk(&mut bam, &[pair], &[(None, None)], None)?;
         let mut rdr = MultiGzDecoder::new(bam.as_slice());
         let mut buf = Vec::new();
         let mut l_seqs = Vec::new();
