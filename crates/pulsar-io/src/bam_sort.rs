@@ -53,9 +53,7 @@ struct SpillDir {
 
 impl Drop for SpillDir {
     fn drop(&mut self) {
-        if !self.runs.is_empty() {
-            let _ = std::fs::remove_dir_all(&self.dir); // best effort: a leftover temp dir is not data loss
-        }
+        let _ = std::fs::remove_dir_all(&self.dir); // best effort; NotFound when nothing spilled
     }
 }
 
@@ -84,6 +82,12 @@ impl SortingBamWriter {
 
     /// Move `pairs` (and copy their `mates`) into the buffer, spilling a sorted run when full.
     pub fn push(&mut self, pairs: &mut Vec<FastqPair>, mates: &[MatePair]) -> io::Result<()> {
+        if pairs.len() != mates.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BAM batch: pairs and mates differ in length",
+            ));
+        }
         self.pairs.append(pairs);
         self.mates.extend_from_slice(mates);
         if self.pairs.len() >= self.spill_pairs {
@@ -116,7 +120,6 @@ impl SortingBamWriter {
             .spill
             .dir
             .join(format!("run_{}", self.spill.runs.len()));
-        self.spill.runs.push(path.clone());
         let mut w = BufWriter::with_capacity(4 << 20, File::create(&path)?);
         let data = (self.pairs.as_slice(), self.mates.as_slice());
         let (base, rg) = (self.spill.next_index, self.rg_id.as_deref());
@@ -130,6 +133,8 @@ impl SortingBamWriter {
             }
         }
         w.flush()?;
+        // Listed only once complete: a failed spill keeps its pairs buffered, so a retry cannot duplicate them.
+        self.spill.runs.push(path);
         self.spill.next_index += u64::try_from(self.pairs.len()).map_err(io::Error::other)?;
         self.pairs.clear();
         self.mates.clear();
@@ -191,6 +196,8 @@ struct Group {
 }
 
 /// K-way merge of sorted runs into `out`, packed in 4,096-record groups like the in-memory path.
+// ponytail: one open file + 1 MiB buffer per run (one run per 1M pairs); past ~1,000 runs (1B
+// pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
 fn merge_runs(runs: &[PathBuf], out: &mut StreamingBamWriter<BufWriter<File>>) -> io::Result<()> {
     let mut readers = runs
         .iter()
@@ -244,8 +251,12 @@ fn write_groups(
     blocks.iter().try_for_each(|b| out.write_raw(b))
 }
 
-/// `<out>.pulsar-sort.<pid>`: the spill directory of the BAM at `out`.
+/// `<out>.pulsar-sort.<pid>`: the spill directory of the BAM at `out`, or under the system temp
+/// dir when `out` is not a regular file (`/dev/stdout`, `/dev/null`, a pipe).
 fn spill_dir_for(out: &Path) -> PathBuf {
+    if std::fs::metadata(out).is_ok_and(|m| !m.is_file()) {
+        return std::env::temp_dir().join(format!("pulsar-sort.{}", std::process::id()));
+    }
     let mut name = out.as_os_str().to_owned();
     name.push(format!(".pulsar-sort.{}", std::process::id()));
     PathBuf::from(name)
@@ -399,6 +410,19 @@ mod tests {
             "coordinate order: {keys:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn non_file_output_spills_under_temp_dir_and_mismatched_batches_are_rejected() -> io::Result<()>
+    {
+        let dev_null = Path::new("/dev/null");
+        assert!(spill_dir_for(dev_null).starts_with(std::env::temp_dir()));
+        let (pairs, mates) = fixture();
+        let mut w = SortingBamWriter::create(dev_null, &contigs(), (None, None), 2)
+            .map_err(io::Error::other)?;
+        w.push(&mut pairs.clone(), &mates)?;
+        assert!(w.push(&mut pairs.clone(), &mates[..1]).is_err());
+        w.finish()
     }
 
     #[test]

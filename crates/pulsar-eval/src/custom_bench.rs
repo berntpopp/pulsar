@@ -366,8 +366,11 @@ fn finish_bam_outputs(
     if let (Some(bam_p), Some(w)) = (&spec.out_bam, bam) {
         w.finish().map_err(|s| io_file_err(bam_p, s))?;
     }
-    // Freeing up to 25M buffered CRAM pairs (3 heap blocks each) takes seconds; do it off the critical path.
-    std::thread::spawn(move || drop((pairs, mates)));
+    // Freeing up to 25M buffered CRAM pairs (3 heap blocks each) takes seconds; do it off the
+    // critical path. If no thread can be spawned the closure is dropped, freeing them here.
+    if !pairs.is_empty() {
+        let _ = std::thread::Builder::new().spawn(move || drop((pairs, mates)));
+    }
     Ok(())
 }
 
