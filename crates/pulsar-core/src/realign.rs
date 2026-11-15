@@ -6,9 +6,8 @@
 
 use crate::aligner::{MAX_MATE_SPANS, MateAlignment};
 use crate::index::RefAltCacheBlock;
-pub use crate::realign_myers::{
-    GappedIndelHit, PlanePair, best_range_indel_split, realign_abridged_gapped,
-};
+pub use crate::realign_myers::{GappedIndelHit, PlanePair, realign_abridged_gapped};
+pub use crate::realign_split::best_range_indel_split;
 pub use crate::realign_tiled::{
     align_tiled_short_read, merge_tiled_mate_alignments, split_into_packed_tiles,
 };
