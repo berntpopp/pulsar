@@ -14,10 +14,11 @@ use pulsar_core::index::rayon::prelude::*;
 
 use crate::bam_min::BgzfPacker;
 use crate::bam_sort::{BamOut, GROUP, GROUPS_PER_WRITE, with_path};
+use crate::retry_io::RetryIo;
 
 /// `(chrom, start, global pair index, is_r2)`: the in-memory writer's sort key, made global.
 type RunKey = (u8, u32, u64, bool);
-type RunReader = BufReader<MultiGzDecoder<BufReader<File>>>;
+type RunReader = BufReader<MultiGzDecoder<BufReader<RetryIo<File>>>>;
 
 /// Read the next `[key][len][record]` of a run into `rec`; `None` at a clean end of file.
 fn next_record(r: &mut impl BufRead, rec: &mut Vec<u8>) -> io::Result<Option<RunKey>> {
@@ -204,6 +205,6 @@ fn compress_groups(groups: &[Group]) -> io::Result<Vec<Vec<u8>>> {
 }
 
 fn open_run(path: &Path) -> io::Result<RunReader> {
-    let file = BufReader::with_capacity(256 << 10, File::open(path)?);
+    let file = BufReader::with_capacity(256 << 10, RetryIo::new(File::open(path)?));
     Ok(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(file)))
 }

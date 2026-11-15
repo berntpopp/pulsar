@@ -26,9 +26,10 @@ use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::extract_rg_id;
+use crate::retry_io::RetryIo;
 use crate::sha_writer::Sha256Writer;
 
-pub(crate) type BamOut = StreamingBamWriter<Sha256Writer<BufWriter<File>>>;
+pub(crate) type BamOut = StreamingBamWriter<Sha256Writer<BufWriter<RetryIo<File>>>>;
 
 /// Pairs buffered in RAM before a sorted run is spilled to disk (~1.1 GB for 2x150 PE).
 pub const DEFAULT_SPILL_PAIRS: usize = 1_000_000;
@@ -89,8 +90,9 @@ impl SortingBamWriter {
             target: path.to_path_buf(),
         });
         let write_to = partial.as_ref().map_or(path, |p| p.partial.as_path());
-        let out =
-            StreamingBamWriter::create_with(write_to, contigs, Some(rg_and_cl), Sha256Writer::new)?;
+        let out = StreamingBamWriter::create_with(write_to, contigs, Some(rg_and_cl), |f| {
+            Sha256Writer::new(BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
+        })?;
         Ok(Self {
             out,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
@@ -166,7 +168,7 @@ impl SortingBamWriter {
 
     fn write_run(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir_all(&self.spill.dir)?;
-        let mut w = BufWriter::with_capacity(4 << 20, File::create(path)?);
+        let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(File::create(path)?));
         let data = (self.pairs.as_slice(), self.mates.as_slice());
         let (base, rg) = (self.spill.next_index, self.rg_id.as_deref());
         for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
