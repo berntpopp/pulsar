@@ -416,17 +416,19 @@ impl StreamingBamWriter<BufWriter<File>> {
         contigs: &[C],
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<Self, IoError> {
-        Self::create_with(path, contigs, rg_and_cl, Ok)
+        Self::create_with(path, contigs, rg_and_cl, |f| {
+            Ok(BufWriter::with_capacity(4 << 20, f))
+        })
     }
 }
 
 impl<W: Write> StreamingBamWriter<W> {
-    /// As `create`, writing through `wrap(file)` (e.g. a hashing writer).
+    /// As `create`, writing through `wrap(file)` (e.g. a buffered hashing writer).
     pub fn create_with<C: ContigView>(
         path: &Path,
         contigs: &[C],
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
-        wrap: impl FnOnce(BufWriter<File>) -> io::Result<W>,
+        wrap: impl FnOnce(File) -> io::Result<W>,
     ) -> Result<Self, IoError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| IoError::File {
@@ -435,7 +437,7 @@ impl<W: Write> StreamingBamWriter<W> {
             })?;
         }
         File::create(path)
-            .and_then(|f| wrap(BufWriter::with_capacity(4 << 20, f)))
+            .and_then(wrap)
             .and_then(|w| Self::new(w, contigs, rg_and_cl.unwrap_or_default()))
             .map_err(|source| IoError::File {
                 path: path.to_path_buf(),

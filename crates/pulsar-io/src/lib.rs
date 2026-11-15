@@ -11,5 +11,6 @@ pub mod fastq;
 pub mod ga4gh;
 pub mod gtf;
 pub mod hugepage;
+pub mod retry_io;
 pub mod sha_writer;
 pub mod vcf;
