@@ -1,0 +1,327 @@
+use super::*;
+use crate::aligner::{IndexContig, VariantSplicedIndex};
+use crate::realign::RealignTier;
+use KinshipRelation::{DuplicateOrMonozygotic, FirstDegree, Unrelated};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+fn make_test_chroms() -> (Vec<IndexedChrom>, Vec<IndexSnp>) {
+    let mut seq: Vec<u8> = (0..400).map(|i| b"ACGT"[i & 3]).collect();
+    (seq[50], seq[100], seq[150]) = (b'A', b'C', b'G');
+    let s = |pos_0b, alt_base| IndexSnp {
+        chrom_id: 0,
+        pos_0b,
+        alt_base,
+    };
+    let snps = vec![s(50, b'G'), s(100, b'T'), s(150, b'A')];
+    let c = IndexContig {
+        name: "chr1".into(),
+        seq,
+    };
+    (VariantSplicedIndex::build(&[c], &snps, &[]).chroms, snps)
+}
+#[test]
+fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
+    let (chroms, snps) = make_test_chroms();
+    let mut shard_a = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
+    let mut shard_b = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
+    assert_eq!(shard_a.target_site_count(), 3);
+    let (ref_slice, qual) = (&chroms[0].ref_seq[40..120], vec![b'I'; 80]);
+    let (sp, tier) = (AlignedSpan::new(40, 120, 80), RealignTier::Tier0HammingVcf);
+    let m1 = MateAlignment::single_span((0, false, tier), (1, 1, 1, 0), (0, 80), sp);
+    let m2 = MateAlignment::single_span((0, true, tier), (1, 1, 1, 0), (0, 80), sp);
+    for i in 0..12u8 {
+        let mut read_seq = ref_slice.to_vec();
+        if i < 5 {
+            read_seq[50 - 40] = b'G';
+        }
+        if i < 7 {
+            read_seq[72 - 40] = b'C';
+        }
+        let r1 = PackedRead2Bit::from_ascii(&read_seq, &qual);
+        let r2 = r1.revcomp();
+        if i < 6 {
+            shard_a.observe_pair(&chroms, (Some(&m1), Some(&m2)), (&r1, &r2), (&qual, &qual));
+        } else {
+            shard_b.observe_mate_ascii(&chroms, &m1, &read_seq, &qual);
+        }
+    }
+    shard_a.merge(shard_b);
+    let recs = shard_a.finish(&chroms, &ShortVcfConfig::default());
+    assert_eq!(
+        (recs.len(), recs[0].gt, recs[0].ref_count, recs[0].alt_count),
+        (4, Het, 7, 5)
+    );
+    assert_eq!(
+        (recs[1].gt, recs[1].pos_0b, recs[2].gt, recs[3].gt),
+        (Het, 72, HomRef, Missing)
+    );
+    let vcf = format_short_read_vcf(&recs, &[("chr1".into(), 400)], "HG002");
+    assert!(vcf.starts_with("##fileformat=VCFv4.2\n") && vcf.contains("0/1:12:7,5:"));
+    assert!(vcf.contains(
+        "chr1\t151\t.\tG\tA\t0\tPASS\tDP=0;AF=0.0000\tGT:DP:AD:GQ:PL\t./.:0:0,0:0:0,0,0"
+    ));
+}
+fn build_simulated_trio_cohort() -> Vec<(String, Vec<ShortVcfRecord>)> {
+    let (gts, hwe) = ([HomRef, Het, HomAlt], [HomRef, Het, Het, HomAlt]);
+    let tx = |g: GenotypeCall, b: u32| [0, (b & 1) as u8, 1, 0][g as usize];
+    let synth = |pos: u32, gt: GenotypeCall| {
+        let (rc, ac) = [(20, 0), (10, 10), (0, 20), (0, 0)][gt as usize];
+        let (loc, gq_pl) = (
+            (0, pos, b'A', b'G'),
+            compute_diploid_genotype_likelihoods(rc, ac),
+        );
+        ShortVcfRecord::new(loc, (rc, ac, rc + ac), (gt, gq_pl.1, gq_pl.2), true)
+    };
+    let mut v: [Vec<ShortVcfRecord>; 4] = Default::default();
+    for idx in 0..200u32 {
+        let (g1, g2) = (hwe[(idx as usize) & 3], hwe[((idx as usize) >> 2) & 3]);
+        let gc = gts[usize::from(tx(g1, idx >> 4) + tx(g2, idx >> 5))];
+        for (dst, g) in v.iter_mut().zip([g1, g1, gc, g2]) {
+            dst.push(synth(idx * 10, g));
+        }
+    }
+    ["P1", "P1_REP", "CHILD", "P2_UNREL"]
+        .into_iter()
+        .map(String::from)
+        .zip(v)
+        .collect()
+}
+#[test]
+fn king_robust_discriminates_duplicate_parent_offspring_and_unrelated() {
+    let pairs = compute_king_kinship(&build_simulated_trio_cohort(), 8);
+    let (dup, po1, unrel, po2) = (&pairs[0], &pairs[1], &pairs[2], &pairs[5]);
+    assert!((dup.kinship - 0.50).abs() < 1e-6 && dup.relation == DuplicateOrMonozygotic);
+    assert!((po1.kinship - 0.25).abs() < 0.03 && po1.n_ibs0 == 0 && po1.relation == FirstDegree);
+    assert!((po2.kinship - 0.25).abs() < 0.03 && po2.relation == FirstDegree);
+    assert!(unrel.kinship.abs() < 0.03 && unrel.relation == Unrelated);
+    let tsv = format_kinship_tsv(&pairs);
+    assert!(tsv.contains("P1\tP1_REP\t200\t") && tsv.contains("DUPLICATE_OR_MZ"));
+}
+type Pair = (
+    MateAlignment,
+    Option<MateAlignment>,
+    [PackedRead2Bit; 2],
+    [Vec<u8>; 2],
+);
+const HOT: [u32; 4] = [2_000, 6_000, 11_000, 16_000];
+/// Two random 100 kb contigs (with an `N` run) plus het SNPs inside the expressed "exons".
+fn synth_genome(rng: &mut ChaCha8Rng) -> (Vec<IndexedChrom>, Vec<IndexSnp>) {
+    let contigs: Vec<IndexContig> = (0..2)
+        .map(|c| {
+            let mut seq: Vec<u8> = (0..100_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            seq[9_000..9_040].fill(b'N');
+            let name = format!("chr{c}");
+            IndexContig { name, seq }
+        })
+        .collect();
+    let snps = (0..48u8)
+        .map(|i| IndexSnp {
+            chrom_id: i & 1,
+            pos_0b: HOT[usize::from(i >> 1) & 3] + rng.gen_range(0..1_200),
+            alt_base: b"ACGT"[rng.gen_range(0..4)],
+        })
+        .collect();
+    (VariantSplicedIndex::build(&contigs, &[], &[]).chroms, snps)
+}
+/// One mate: ref copy over `spans` with het alleles, 0.2% errors, and 3'-biased low-quality tails.
+fn synth_mate(
+    rng: &mut ChaCha8Rng,
+    chr: (&IndexedChrom, u8),
+    spans: &[(u32, u32)],
+    het: &[(u32, u8)],
+) -> (MateAlignment, [Vec<u8>; 2]) {
+    let (mut seq, mut qual) = (Vec::new(), Vec::new());
+    for &(s, e) in spans {
+        for g in s..e {
+            let mut b = chr.0.ref_seq[g as usize];
+            if let Some(&(_, alt)) = het.iter().find(|h| h.0 == g) {
+                b = alt;
+            } else if rng.gen_bool(0.002) {
+                b = b"ACGT"[rng.gen_range(0..4)];
+            }
+            let tail = f64::from(u8::try_from(seq.len()).unwrap_or(u8::MAX)) / 150.0;
+            let low = rng.gen_bool(0.02 + 0.2 * tail.powi(4));
+            seq.push(b);
+            qual.push(if low { rng.gen_range(2..20) } else { 37 } + 33);
+        }
+    }
+    let sp = |&(s, e): &(u32, u32)| AlignedSpan::new(s, e, u16::try_from(e - s).unwrap());
+    let tier = RealignTier::Tier0HammingVcf;
+    let mut m =
+        MateAlignment::single_span((chr.1, false, tier), (1, 1, 1, 0), (0, 150), sp(&spans[0]));
+    for (i, s) in spans.iter().enumerate() {
+        m.spans[i] = sp(s);
+    }
+    m.span_cnt = u8::try_from(spans.len()).unwrap();
+    m.nh = if rng.gen_bool(0.05) { 2 } else { 1 };
+    (m, [seq, qual])
+}
+/// A fragment: 70% from hot exons, 15% spliced R1, 5% unpaired, 2% mates on different contigs.
+fn synth_pair(rng: &mut ChaCha8Rng, chroms: &[IndexedChrom], snps: &[IndexSnp]) -> Pair {
+    let cid = rng.gen_range(0..2u8);
+    let start = if rng.gen_bool(0.7) {
+        HOT[rng.gen_range(0..4)] + rng.gen_range(0..1_200)
+    } else {
+        rng.gen_range(0..98_000)
+    };
+    let alt_hap = rng.gen_bool(0.5);
+    let het: Vec<(u32, u8)> = snps
+        .iter()
+        .filter(|s| alt_hap && s.chrom_id == cid)
+        .map(|s| (s.pos_0b, s.alt_base))
+        .collect();
+    let r1_spans: Vec<(u32, u32)> = if rng.gen_bool(0.15) {
+        let gap = start + 70 + rng.gen_range(200..800);
+        vec![(start, start + 70), (gap, gap + 80)]
+    } else {
+        vec![(start, start + 150)]
+    };
+    let (m1, [s1, q1]) = synth_mate(rng, (&chroms[usize::from(cid)], cid), &r1_spans, &het);
+    let cid2 = if rng.gen_bool(0.02) { cid ^ 1 } else { cid };
+    let st2 = start + rng.gen_range(0..300);
+    let chr2 = (&chroms[usize::from(cid2)], cid2);
+    let (mut m2, [s2, mut q2]) = synth_mate(rng, chr2, &[(st2, st2 + 150)], &het);
+    m2.is_rc = true;
+    let r2 = PackedRead2Bit::from_ascii(&s2, &q2).revcomp();
+    q2.reverse();
+    let m2 = (!rng.gen_bool(0.05)).then_some(m2);
+    (m1, m2, [PackedRead2Bit::from_ascii(&s1, &q1), r2], [q1, q2])
+}
+/// Pre-fix `observe_pair`: hash every HQ base, ref-matching or not (the byte-identity oracle).
+fn oracle_counts(
+    acc: &ShortReadVcfAccumulator,
+    chroms: &[IndexedChrom],
+    pairs: &[Pair],
+) -> FxHashMap<(u8, u32), [u32; 4]> {
+    let mut map: FxHashMap<(u8, u32), [u32; 4]> = FxHashMap::default();
+    for (m1, m2, [r1, r2], [q1, q2]) in pairs {
+        let (mut b1, mut b2) = (
+            [(0u32, 0u8, 0u8); MAX_PACKED_READ_LEN],
+            [(0, 0, 0); MAX_PACKED_READ_LEN],
+        );
+        let n1 = acc.collect_mate_bases(chroms, m1, (r1, q1), &mut b1);
+        let n2 = m2.map_or(0, |m| acc.collect_mate_bases(chroms, &m, (r2, q2), &mut b2));
+        let (cid1, cid2) = (m1.chrom_id, m2.map_or(0, |m| m.chrom_id));
+        let (s1, s2) = (&b1[..n1], &b2[..n2]);
+        let find = |s: &[(u32, u8, u8)], pos: u32| {
+            let i = s.binary_search_by_key(&pos, |e| e.0).ok()?;
+            (cid1 == cid2).then_some((s[i].1, s[i].2))
+        };
+        for &(pos, b, q) in s1 {
+            if let Some(base) = find(s2, pos).map_or(Some(b), |o| mate_consensus((b, q), o)) {
+                map.entry((cid1, pos)).or_insert([0; 4])[usize::from(base)] += 1;
+            }
+        }
+        for &(pos, b, _) in s2.iter().filter(|e| find(s1, e.0).is_none()) {
+            map.entry((cid2, pos)).or_insert([0; 4])[usize::from(b)] += 1;
+        }
+    }
+    map
+}
+/// Pre-fix `finish` over the full per-base count map.
+fn oracle_finish(
+    acc: &ShortReadVcfAccumulator,
+    counts_map: &FxHashMap<(u8, u32), [u32; 4]>,
+    chroms: &[IndexedChrom],
+    cfg: &ShortVcfConfig,
+) -> Vec<ShortVcfRecord> {
+    let mut out = Vec::new();
+    for (&(cid, pos), &(rb, ab)) in &acc.target_sites {
+        let counts = counts_map.get(&(cid, pos)).copied().unwrap_or([0; 4]);
+        let rc = base_to_idx(rb).map_or(0, |i| counts[i]);
+        let ac = base_to_idx(ab).map_or(0, |i| counts[i]);
+        let dp: u32 = counts.iter().sum();
+        let (gt, gq, pl) = if dp < cfg.min_depth || rc + ac == 0 {
+            (Missing, 0, [0, 0, 0])
+        } else {
+            compute_diploid_genotype_likelihoods(rc, ac)
+        };
+        out.push(ShortVcfRecord::new(
+            (cid, pos, rb, ab),
+            (rc, ac, dp),
+            (gt, gq, pl),
+            true,
+        ));
+    }
+    for (&loc, &counts) in counts_map {
+        if !acc.target_sites.contains_key(&loc)
+            && let Some(rec) = build_denovo_record(chroms, loc, counts, cfg)
+        {
+            out.push(rec);
+        }
+    }
+    out.sort_unstable_by_key(|r| (r.chrom_id, r.pos_0b, r.ref_base, r.alt_base));
+    out
+}
+fn observe_all(acc: &mut ShortReadVcfAccumulator, chroms: &[IndexedChrom], pairs: &[Pair]) {
+    for (m1, m2, [r1, r2], [q1, q2]) in pairs {
+        acc.observe_pair(chroms, (Some(m1), m2.as_ref()), (r1, r2), (q1, q2));
+    }
+}
+#[test]
+fn vcf_is_byte_identical_to_hashing_every_base() {
+    let (dflt, loose) = (
+        ShortVcfConfig::default(),
+        ShortVcfConfig {
+            min_depth: 1,
+            min_alt_count: 1,
+            min_gq: 0,
+            ..ShortVcfConfig::default()
+        },
+    );
+    for seed in 0..6u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (chroms, snps) = synth_genome(&mut rng);
+        let pairs: Vec<Pair> = (0..1_500)
+            .map(|_| synth_pair(&mut rng, &chroms, &snps))
+            .collect();
+        let contigs: Vec<(String, usize)> = chroms
+            .iter()
+            .map(|c| (c.name.clone(), c.ref_seq.len()))
+            .collect();
+        for (targeted, cfg) in [(false, dflt), (true, dflt), (false, loose), (true, loose)] {
+            let fresh = || {
+                if targeted {
+                    ShortReadVcfAccumulator::from_target_snps(&chroms, &snps)
+                } else {
+                    ShortReadVcfAccumulator::new()
+                }
+            };
+            let (mut a, mut b) = (fresh(), fresh());
+            let (left, right) = pairs.split_at(500);
+            observe_all(&mut a, &chroms, right);
+            observe_all(&mut b, &chroms, left);
+            a.merge(b);
+            let want = oracle_finish(&a, &oracle_counts(&a, &chroms, &pairs), &chroms, &cfg);
+            assert!(
+                want.iter().filter(|r| matches!(r.gt, Het | HomAlt)).count() > 5,
+                "seed {seed}"
+            );
+            let got = format_short_read_vcf(&a.finish(&chroms, &cfg), &contigs, "S");
+            let want = format_short_read_vcf(&want, &contigs, "S");
+            assert_eq!(got, want, "seed {seed} targeted={targeted}");
+        }
+    }
+}
+#[test]
+fn denovo_memory_tracks_alt_sites_not_covered_bases() {
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let (chroms, snps) = synth_genome(&mut rng);
+    let pairs: Vec<Pair> = (0..4_000)
+        .map(|_| synth_pair(&mut rng, &chroms, &snps))
+        .collect();
+    let mut acc = ShortReadVcfAccumulator::new();
+    observe_all(&mut acc, &chroms, &pairs);
+    // hashbrown: one control byte per slot on top of the `(key, value)` tuple.
+    let entry = |kv: usize, n: usize| n * (kv + 1);
+    let old = oracle_counts(&acc, &chroms, &pairs).len();
+    let old_bytes = entry(size_of::<((u8, u32), [u32; 4])>(), old);
+    let (alt, deltas) = (acc.site_counts.len(), acc.ref_deltas.len());
+    let new_bytes = entry(size_of::<((u8, u32), [u32; 4])>(), alt)
+        + entry(size_of::<((u8, u32), i32)>(), deltas);
+    eprintln!("covered {old}, alt {alt}, deltas {deltas}: old {old_bytes} B, new {new_bytes} B");
+    assert!(
+        new_bytes * 3 < old_bytes,
+        "old {old_bytes} B, new {new_bytes} B"
+    );
+}
