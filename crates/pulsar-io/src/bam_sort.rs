@@ -8,41 +8,39 @@
 //! written to `<out>.partial` and renamed to `<out>` by `finish`; the partial file and the runs are
 //! removed on error or drop.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
-use flate2::bufread::MultiGzDecoder;
 use flate2::write::GzEncoder;
 
 use pulsar_core::index::rayon::prelude::*;
 
+use crate::bam_merge::merge_runs;
 use crate::bam_min::{
-    BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record, record_position,
+    MatePair, StreamingBamWriter, chunk_records, encode_bam_record, record_position,
 };
 use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::extract_rg_id;
+use crate::retry_io::RetryIo;
+use crate::sha_writer::Sha256Writer;
 
-/// `(chrom, start, global pair index, is_r2)`: the in-memory writer's sort key, made global.
-type RunKey = (u8, u32, u64, bool);
-type RunReader = BufReader<MultiGzDecoder<BufReader<File>>>;
+pub(crate) type BamOut = StreamingBamWriter<Sha256Writer<BufWriter<RetryIo<File>>>>;
 
 /// Pairs buffered in RAM before a sorted run is spilled to disk (~1.1 GB for 2x150 PE).
 pub const DEFAULT_SPILL_PAIRS: usize = 1_000_000;
 /// Records per BGZF packing group and groups compressed in parallel, as in `write_bam_records_chunk`.
-const GROUP: usize = 4_096;
-const GROUPS_PER_WRITE: usize = 32;
+pub(crate) const GROUP: usize = 4_096;
+pub(crate) const GROUPS_PER_WRITE: usize = 32;
 
 /// Coordinate-sorted BAM writer whose memory is bounded by `spill_pairs`, not by input size.
 #[derive(Debug)]
 pub struct SortingBamWriter {
-    out: StreamingBamWriter<BufWriter<File>>,
+    out: BamOut,
     rg_id: Option<String>,
     spill_pairs: usize,
     pairs: Vec<FastqPair>,
@@ -92,7 +90,9 @@ impl SortingBamWriter {
             target: path.to_path_buf(),
         });
         let write_to = partial.as_ref().map_or(path, |p| p.partial.as_path());
-        let out = StreamingBamWriter::create(write_to, contigs, Some(rg_and_cl))?;
+        let out = StreamingBamWriter::create_with(write_to, contigs, Some(rg_and_cl), |f| {
+            Sha256Writer::new(BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
+        })?;
         Ok(Self {
             out,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
@@ -124,8 +124,9 @@ impl SortingBamWriter {
         Ok(())
     }
 
-    /// Write every record in coordinate order plus the `BGZF` EOF block.
-    pub fn finish(mut self) -> io::Result<()> {
+    /// Write every record in coordinate order plus the `BGZF` EOF block; returns the BAM's
+    /// SHA-256 (hex) and size, hashed as it was written.
+    pub fn finish(mut self) -> io::Result<(String, u64)> {
         if self.spill.runs.is_empty() {
             self.out.write_chunk(&self.pairs, &self.mates)?;
         } else {
@@ -139,12 +140,12 @@ impl SortingBamWriter {
             partial,
             ..
         } = self;
-        drop(out.finish()?); // flushed and closed before the rename
-        drop(spill);
+        let (file, sha, bytes) = out.finish()?.finish()?;
+        drop((file, spill)); // flushed and closed before the rename
         if let Some(p) = partial {
             std::fs::rename(&p.partial, &p.target).map_err(|e| with_path(&p.partial, &e))?;
         }
-        Ok(())
+        Ok((sha, bytes))
     }
 
     /// Sort the buffer, write it as run `k` (`[key][len][BAM record]` per record) and clear it.
@@ -167,7 +168,7 @@ impl SortingBamWriter {
 
     fn write_run(&self, path: &Path) -> io::Result<()> {
         std::fs::create_dir_all(&self.spill.dir)?;
-        let mut w = BufWriter::with_capacity(4 << 20, File::create(path)?);
+        let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(File::create(path)?));
         let data = (self.pairs.as_slice(), self.mates.as_slice());
         let (base, rg) = (self.spill.next_index, self.rg_id.as_deref());
         for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
@@ -213,99 +214,8 @@ fn encode_run_group(
     gz.finish()
 }
 
-/// Read the next `[key][len][record]` of a run into `rec`; `None` at a clean end of file.
-fn next_record(r: &mut impl BufRead, rec: &mut Vec<u8>) -> io::Result<Option<RunKey>> {
-    if r.fill_buf()?.is_empty() {
-        return Ok(None);
-    }
-    let mut h = [0u8; 18];
-    r.read_exact(&mut h)?;
-    let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-    let mut index = [0u8; 8];
-    index.copy_from_slice(&h[5..13]);
-    rec.resize(usize::try_from(u32_at(14)).map_err(io::Error::other)?, 0);
-    r.read_exact(rec)?;
-    Ok(Some((
-        h[0],
-        u32_at(1),
-        u64::from_le_bytes(index),
-        h[13] != 0,
-    )))
-}
-
-/// Records of one packing group, concatenated, with each record's end offset.
-#[derive(Default)]
-struct Group {
-    bytes: Vec<u8>,
-    ends: Vec<usize>,
-}
-
-/// K-way merge of sorted runs into `out`, packed in 4,096-record groups like the in-memory path.
-// ponytail: one open file + 1 MiB buffer per run (one run per 1M pairs); past ~1,000 runs (1B
-// pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
-fn merge_runs(runs: &[PathBuf], out: &mut StreamingBamWriter<BufWriter<File>>) -> io::Result<()> {
-    let mut readers = runs
-        .iter()
-        .map(|p| open_run(p).map_err(|e| with_path(p, &e)))
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut heads = vec![Vec::new(); readers.len()];
-    let mut heap = BinaryHeap::with_capacity(readers.len());
-    let next = |k: usize, readers: &mut [RunReader], heads: &mut [Vec<u8>]| {
-        next_record(&mut readers[k], &mut heads[k]).map_err(|e| with_path(&runs[k], &e))
-    };
-    for k in 0..readers.len() {
-        if let Some(key) = next(k, &mut readers, &mut heads)? {
-            heap.push(Reverse((key, k)));
-        }
-    }
-    let (mut groups, mut cur) = (Vec::with_capacity(GROUPS_PER_WRITE), Group::default());
-    while let Some(Reverse((_, k))) = heap.pop() {
-        cur.bytes.extend_from_slice(&heads[k]);
-        cur.ends.push(cur.bytes.len());
-        if cur.ends.len() == GROUP {
-            groups.push(std::mem::take(&mut cur));
-            if groups.len() == GROUPS_PER_WRITE {
-                write_groups(&mut groups, out)?;
-            }
-        }
-        if let Some(key) = next(k, &mut readers, &mut heads)? {
-            heap.push(Reverse((key, k)));
-        }
-    }
-    if !cur.ends.is_empty() {
-        groups.push(cur);
-    }
-    write_groups(&mut groups, out)
-}
-
-/// Compress `groups` in parallel and write them in order.
-fn write_groups(
-    groups: &mut Vec<Group>,
-    out: &mut StreamingBamWriter<BufWriter<File>>,
-) -> io::Result<()> {
-    let blocks = groups
-        .par_iter()
-        .map(|g| {
-            let mut packer = BgzfPacker::default();
-            let mut start = 0;
-            for &end in &g.ends {
-                packer.push(&g.bytes[start..end])?;
-                start = end;
-            }
-            packer.finish()
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    groups.clear();
-    blocks.iter().try_for_each(|b| out.write_raw(b))
-}
-
-fn open_run(path: &Path) -> io::Result<RunReader> {
-    let file = BufReader::with_capacity(256 << 10, File::open(path)?);
-    Ok(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(file)))
-}
-
 /// `e` with `path` in its message (spill I/O errors name the temp file, not only the BAM).
-fn with_path(path: &Path, e: &io::Error) -> io::Error {
+pub(crate) fn with_path(path: &Path, e: &io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
@@ -348,6 +258,7 @@ mod tests {
     use crate::bam_min::write_paired_bam_file_with_rg_and_cl;
     use crate::fasta::FastaContig;
     use pulsar_core::aligner::MateAlignment;
+    use pulsar_core::config::sha256_hex;
     use pulsar_core::realign::RealignTier;
     use pulsar_core::seq::PackedRead2Bit;
     use pulsar_core::splicing::AlignedSpan;
@@ -426,8 +337,14 @@ mod tests {
         for (p, m) in pairs.chunks(3).zip(mates.chunks(3)) {
             w.push(&mut p.to_vec(), m)?;
         }
-        w.finish()?;
-        std::fs::read(path)
+        let (sha, n) = w.finish()?;
+        let bam = std::fs::read(path)?;
+        assert_eq!(
+            (sha, n),
+            (sha256_hex(&bam), bam.len() as u64),
+            "digest of the file"
+        );
+        Ok(bam)
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -536,7 +453,25 @@ mod tests {
             "dropping another writer keeps these runs"
         );
         assert!(w.push(&mut pairs.clone(), &mates[..1]).is_err());
-        w.finish()
+        w.finish().map(drop)
+    }
+
+    #[test]
+    fn a_truncated_run_fails_the_merge_instead_of_truncating_the_bam() -> io::Result<()> {
+        let p = tmp("truncated");
+        let (pairs, mates) = fixture();
+        let mut w =
+            SortingBamWriter::create(&p, &contigs(), (None, None), 4).map_err(io::Error::other)?;
+        for (p, m) in pairs.chunks(4).zip(mates.chunks(4)) {
+            w.push(&mut p.to_vec(), m)?;
+        }
+        let run = w.spill.dir.join("run_1");
+        let bytes = std::fs::read(&run)?;
+        std::fs::write(&run, &bytes[..bytes.len() >> 1])?;
+        let res = w.finish();
+        assert!(res.is_err(), "merge must fail on a truncated run");
+        assert!(!p.exists(), "no BAM is published");
+        Ok(())
     }
 
     #[test]
