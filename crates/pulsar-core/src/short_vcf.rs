@@ -299,12 +299,9 @@ impl ShortReadVcfAccumulator {
     }
     fn flush_run(&mut self, cid: u8, run: Option<(u32, u32)>) {
         if let Some((first, last)) = run {
-            self.add_ref_delta((cid, first), 1);
-            self.add_ref_delta((cid, last.saturating_add(1)), -1);
+            self.ref_deltas.add((cid, first), 1);
+            self.ref_deltas.add((cid, last.saturating_add(1)), -1);
         }
-    }
-    fn add_ref_delta(&mut self, key: (u8, u32), d: i32) {
-        self.ref_deltas.add(key, d);
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
     pub fn merge(&mut self, other: Self) {

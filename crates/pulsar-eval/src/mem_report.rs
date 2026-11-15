@@ -15,10 +15,6 @@ pub fn enabled() -> bool {
     std::env::var("PULSAR_MEM_REPORT").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-fn vec_bytes<T>(v: &[T]) -> usize {
-    size_of_val(v)
-}
-
 /// Print `VmRSS`/`VmHWM`/`RssAnon`/`RssFile` from `/proc/self/status` under `label`.
 pub fn log_rss(label: &str) {
     if !enabled() {
@@ -45,16 +41,21 @@ pub fn index_component_bytes(l: &LoadedSplicedIndex) -> Vec<(&'static str, usize
     let vw_heap: usize = ix
         .virtual_windows
         .iter()
-        .map(|w| vec_bytes(&w.segments))
+        .map(|w| size_of_val::<[_]>(&w.segments))
         .sum();
     let q_heap: usize = l
         .q_txs
         .iter()
-        .map(|q| q.transcript_id.len() + q.gene_id.len() + q.gene_name.len() + vec_bytes(&q.exons))
+        .map(|q| {
+            q.transcript_id.len()
+                + q.gene_id.len()
+                + q.gene_name.len()
+                + size_of_val::<[_]>(&q.exons)
+        })
         .sum();
     vec![
-        ("hash.primary", vec_bytes(&ix.hash_index.primary)),
-        ("hash.overflow", vec_bytes(&ix.hash_index.overflow)),
+        ("hash.primary", size_of_val::<[_]>(&ix.hash_index.primary)),
+        ("hash.overflow", size_of_val::<[_]>(&ix.hash_index.overflow)),
         ("chrom.ref_seq", sum(&|c| c.ref_seq.len())),
         // virtual only: untouched spare capacity is not resident
         (
@@ -67,14 +68,21 @@ pub fn index_component_bytes(l: &LoadedSplicedIndex) -> Vec<(&'static str, usize
             "chrom.junctions",
             sum(&|c| (c.annotated_donors.len() + c.annotated_acceptors.len()) * jn),
         ),
-        ("chrom.n_runs", sum(&|c| vec_bytes(&c.n_runs))),
-        ("virtual_windows", vec_bytes(&ix.virtual_windows) + vw_heap),
+        ("chrom.n_runs", sum(&|c| size_of_val::<[_]>(&c.n_runs))),
+        (
+            "virtual_windows",
+            size_of_val::<[_]>(&ix.virtual_windows) + vw_heap,
+        ),
         (
             "txs",
-            l.txs.iter().map(|t| vec_bytes(&t.exons)).sum::<usize>() + vec_bytes(&l.txs),
+            l.txs
+                .iter()
+                .map(|t| size_of_val::<[_]>(&t.exons))
+                .sum::<usize>()
+                + size_of_val::<[_]>(&l.txs),
         ),
-        ("q_txs", vec_bytes(&l.q_txs) + q_heap),
-        ("snps", vec_bytes(&l.snps)),
+        ("q_txs", size_of_val::<[_]>(&l.q_txs) + q_heap),
+        ("snps", size_of_val::<[_]>(&l.snps)),
     ]
 }
 
