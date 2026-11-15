@@ -1,17 +1,22 @@
 //! Bounded-memory coordinate-sorted BAM writer (external merge sort).
 //!
 //! Pairs are buffered up to `spill_pairs`; each full buffer is coordinate-sorted, encoded and
-//! written as a sorted run to `<out>.pulsar-sort.<pid>/`. `finish` k-way merges the runs into the
-//! BAM. Records sort by `(chrom, start, global pair index, is_r2)`, the same key the in-memory
-//! writer uses, and are packed into BGZF blocks by the same rule, so the BAM is byte-identical to
-//! one written from a single in-memory batch. Temp disk: about 0.35 KB per record (0.7 GB per
-//! million 2x150 pairs), uncompressed, removed on finish or drop.
+//! written as a sorted run (one fast gzip member per 4,096 records) to `<out>.pulsar-sort.<pid>/`.
+//! `finish` k-way merges the runs into the BAM. Records sort by `(chrom, start, global pair index,
+//! is_r2)`, the same key the in-memory writer uses, and are packed into BGZF blocks by the same
+//! rule, so the BAM is byte-identical to one written from a single in-memory batch. The BAM is
+//! written to `<out>.partial` and renamed to `<out>` by `finish`; the partial file and the runs are
+//! removed on error or drop.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+use flate2::Compression;
+use flate2::bufread::MultiGzDecoder;
+use flate2::write::GzEncoder;
 
 use pulsar_core::index::rayon::prelude::*;
 
@@ -25,6 +30,7 @@ use crate::ga4gh::extract_rg_id;
 
 /// `(chrom, start, global pair index, is_r2)`: the in-memory writer's sort key, made global.
 type RunKey = (u8, u32, u64, bool);
+type RunReader = BufReader<MultiGzDecoder<BufReader<File>>>;
 
 /// Pairs buffered in RAM before a sorted run is spilled to disk (~1.1 GB for 2x150 PE).
 pub const DEFAULT_SPILL_PAIRS: usize = 1_000_000;
@@ -41,6 +47,20 @@ pub struct SortingBamWriter {
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
     spill: SpillDir,
+    partial: Option<PartialBam>,
+}
+
+/// The BAM being written to `partial`; removed on drop unless `finish` renamed it to `target`.
+#[derive(Debug)]
+struct PartialBam {
+    partial: PathBuf,
+    target: PathBuf,
+}
+
+impl Drop for PartialBam {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.partial); // best effort; NotFound after the rename
+    }
 }
 
 /// Sorted runs on disk; the directory is removed when this is dropped (finish, error or panic).
@@ -58,14 +78,20 @@ impl Drop for SpillDir {
 }
 
 impl SortingBamWriter {
-    /// Create `path` and write the `SO:coordinate` BAM header.
+    /// Create `<path>.partial` (or `path` itself for `/dev/stdout`, a pipe, ...) and write the
+    /// `SO:coordinate` BAM header.
     pub fn create<C: ContigView>(
         path: &Path,
         contigs: &[C],
         rg_and_cl: (Option<&str>, Option<&str>),
         spill_pairs: usize,
     ) -> Result<Self, IoError> {
-        let out = StreamingBamWriter::create(path, contigs, Some(rg_and_cl))?;
+        let partial = (!is_special_file(path)).then(|| PartialBam {
+            partial: partial_path(path),
+            target: path.to_path_buf(),
+        });
+        let write_to = partial.as_ref().map_or(path, |p| p.partial.as_path());
+        let out = StreamingBamWriter::create(write_to, contigs, Some(rg_and_cl))?;
         Ok(Self {
             out,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
@@ -77,6 +103,7 @@ impl SortingBamWriter {
                 runs: Vec::new(),
                 next_index: 0,
             },
+            partial,
         })
     }
 
@@ -104,9 +131,17 @@ impl SortingBamWriter {
             self.spill_run()?;
             merge_runs(&self.spill.runs, &mut self.out)?;
         }
-        let Self { out, spill, .. } = self;
-        out.finish()?;
+        let Self {
+            out,
+            spill,
+            partial,
+            ..
+        } = self;
+        drop(out.finish()?); // flushed and closed before the rename
         drop(spill);
+        if let Some(p) = partial {
+            std::fs::rename(&p.partial, &p.target).map_err(|e| with_path(&p.partial, &e))?;
+        }
         Ok(())
     }
 
@@ -115,15 +150,25 @@ impl SortingBamWriter {
         if self.pairs.is_empty() {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.spill.dir)?;
         let path = self
             .spill
             .dir
             .join(format!("run_{}", self.spill.runs.len()));
-        let mut w = BufWriter::with_capacity(4 << 20, File::create(&path)?);
+        self.write_run(&path).map_err(|e| with_path(&path, &e))?;
+        // Listed only once complete: a failed spill keeps its pairs buffered, so a retry cannot duplicate them.
+        self.spill.runs.push(path);
+        self.spill.next_index += u64::try_from(self.pairs.len()).map_err(io::Error::other)?;
+        self.pairs.clear();
+        self.mates.clear();
+        Ok(())
+    }
+
+    fn write_run(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(&self.spill.dir)?;
+        let mut w = BufWriter::with_capacity(4 << 20, File::create(path)?);
         let data = (self.pairs.as_slice(), self.mates.as_slice());
         let (base, rg) = (self.spill.next_index, self.rg_id.as_deref());
-        for sup in chunk_records(data.0, data.1, true).chunks(GROUP * GROUPS_PER_WRITE) {
+        for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
             for bytes in sup
                 .par_chunks(GROUP)
                 .map(|c| encode_run_group(c, data, base, rg))
@@ -132,16 +177,12 @@ impl SortingBamWriter {
                 w.write_all(&bytes)?;
             }
         }
-        w.flush()?;
-        // Listed only once complete: a failed spill keeps its pairs buffered, so a retry cannot duplicate them.
-        self.spill.runs.push(path);
-        self.spill.next_index += u64::try_from(self.pairs.len()).map_err(io::Error::other)?;
-        self.pairs.clear();
-        self.mates.clear();
-        Ok(())
+        w.flush()
     }
 }
 
+/// Encode one group of records as `[key][len][BAM record]`s in a fast gzip member (the runs
+/// are ~3x smaller than raw; a run file is a concatenation of these members).
 fn encode_run_group(
     recs: &[(usize, bool)],
     data: (&[FastqPair], &[MatePair]),
@@ -165,7 +206,9 @@ fn encode_run_group(
         );
         out.extend_from_slice(&rec);
     }
-    Ok(out)
+    let mut gz = GzEncoder::new(Vec::with_capacity(out.len() >> 1), Compression::fast());
+    gz.write_all(&out)?;
+    gz.finish()
 }
 
 /// Read the next `[key][len][record]` of a run into `rec`; `None` at a clean end of file.
@@ -201,12 +244,15 @@ struct Group {
 fn merge_runs(runs: &[PathBuf], out: &mut StreamingBamWriter<BufWriter<File>>) -> io::Result<()> {
     let mut readers = runs
         .iter()
-        .map(|p| File::open(p).map(|f| BufReader::with_capacity(1 << 20, f)))
+        .map(|p| open_run(p).map_err(|e| with_path(p, &e)))
         .collect::<io::Result<Vec<_>>>()?;
     let mut heads = vec![Vec::new(); readers.len()];
     let mut heap = BinaryHeap::with_capacity(readers.len());
-    for (k, r) in readers.iter_mut().enumerate() {
-        if let Some(key) = next_record(r, &mut heads[k])? {
+    let next = |k: usize, readers: &mut [RunReader], heads: &mut [Vec<u8>]| {
+        next_record(&mut readers[k], &mut heads[k]).map_err(|e| with_path(&runs[k], &e))
+    };
+    for k in 0..readers.len() {
+        if let Some(key) = next(k, &mut readers, &mut heads)? {
             heap.push(Reverse((key, k)));
         }
     }
@@ -220,7 +266,7 @@ fn merge_runs(runs: &[PathBuf], out: &mut StreamingBamWriter<BufWriter<File>>) -
                 write_groups(&mut groups, out)?;
             }
         }
-        if let Some(key) = next_record(&mut readers[k], &mut heads[k])? {
+        if let Some(key) = next(k, &mut readers, &mut heads)? {
             heap.push(Reverse((key, k)));
         }
     }
@@ -251,14 +297,36 @@ fn write_groups(
     blocks.iter().try_for_each(|b| out.write_raw(b))
 }
 
+fn open_run(path: &Path) -> io::Result<RunReader> {
+    let file = BufReader::with_capacity(256 << 10, File::open(path)?);
+    Ok(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(file)))
+}
+
+/// `e` with `path` in its message (spill I/O errors name the temp file, not only the BAM).
+fn with_path(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// `/dev/stdout`, `/dev/null`, a pipe: an existing output that is not a regular file.
+fn is_special_file(out: &Path) -> bool {
+    std::fs::metadata(out).is_ok_and(|m| !m.is_file())
+}
+
 /// `<out>.pulsar-sort.<pid>`: the spill directory of the BAM at `out`, or under the system temp
 /// dir when `out` is not a regular file (`/dev/stdout`, `/dev/null`, a pipe).
 fn spill_dir_for(out: &Path) -> PathBuf {
-    if std::fs::metadata(out).is_ok_and(|m| !m.is_file()) {
+    if is_special_file(out) {
         return std::env::temp_dir().join(format!("pulsar-sort.{}", std::process::id()));
     }
     let mut name = out.as_os_str().to_owned();
     name.push(format!(".pulsar-sort.{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// `<out>.partial`: the BAM is written here and renamed to `out` by `finish`.
+fn partial_path(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".partial");
     PathBuf::from(name)
 }
 
@@ -429,16 +497,34 @@ mod tests {
     fn spill_directory_is_removed_after_finish_and_after_drop() -> io::Result<()> {
         let p = tmp("cleanup");
         write_sorted(&p, 2)?;
-        let dir = spill_dir_for(&p);
+        let (dir, partial) = (spill_dir_for(&p), partial_path(&p));
         assert!(!dir.exists(), "{} left behind", dir.display());
+        assert!(
+            p.exists() && !partial.exists(),
+            "finish renames the partial BAM"
+        );
+        std::fs::remove_file(&p)?;
         let (pairs, mates) = fixture();
         let mut w =
             SortingBamWriter::create(&p, &contigs(), (None, None), 2).map_err(io::Error::other)?;
         w.push(&mut pairs.clone(), &mates)?;
         assert!(dir.exists(), "runs spilled");
+        assert!(
+            !p.exists() && partial.exists(),
+            "no complete-looking BAM before finish"
+        );
+        let run = std::fs::read(dir.join("run_0"))?;
+        assert_eq!(
+            run.get(..2),
+            Some(&[0x1f, 0x8b][..]),
+            "runs are gzip members"
+        );
         drop(w);
         assert!(!dir.exists(), "dropped writer removes its runs");
-        let _ = std::fs::remove_file(&p);
+        assert!(
+            !p.exists() && !partial.exists(),
+            "dropped writer removes its partial BAM"
+        );
         Ok(())
     }
 }
