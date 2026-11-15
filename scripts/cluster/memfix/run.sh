@@ -21,7 +21,7 @@ t0=$(date +%s)
 while kill -0 "$tpid" 2>/dev/null; do
   p=$(pgrep -P "$tpid" -n || true)
   rss=$([[ -n $p ]] && awk '/^VmRSS/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0)
-  spill=$(du -sb "$out"/x.bam.pulsar-sort.* 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  spill=$({ du -sb "$out"/x.bam.pulsar-sort.* 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')
   echo "$(($(date +%s) - t0)) ${rss:-0} $spill" >>"$out/rss.txt"
   sleep 2
 done
