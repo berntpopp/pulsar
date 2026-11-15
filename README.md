@@ -70,7 +70,7 @@ Short-read SAM/BAM records carry `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced
 
 > [!NOTE]
 > **Verified BIH Cluster & Local Benchmarks (`slurm-hpc` SLURM `--exclusive` + `Ryzen 9 9950X`, `v0.15.0`):**
-> All synthetic truth benchmarks (`B1`–`B6` via `pulsar-sim`) and real-data/whole-genome suites (`H1`–`H9`) have been executed on exclusive 32–96-core `slurm-hpc` Cascade Lake nodes and verified with `.prov.json` provenance sidecars and [`results/ro-crate-metadata.json`](results/ro-crate-metadata.json). See [`results/SUMMARY.md`](results/SUMMARY.md) for the complete generated ledger.
+> All synthetic truth benchmarks (`B1`–`B6` via [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim); score PULSAR v0.20+ output with pulsar-sim v0.2.1 or newer) and real-data/whole-genome suites (`H1`–`H9`) have been executed on exclusive 32–96-core `slurm-hpc` Cascade Lake nodes and verified with `.prov.json` provenance sidecars and [`results/ro-crate-metadata.json`](results/ro-crate-metadata.json). See [`results/SUMMARY.md`](results/SUMMARY.md) for the complete generated ledger.
 
 | ID | Pillar / Benchmark | Status & Verified Cluster Result | Report |
 |---|---|---|---|
