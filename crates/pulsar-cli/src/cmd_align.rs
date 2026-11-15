@@ -23,7 +23,8 @@ use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 
 use crate::provenance::{
-    current_unix_secs, format_sam_pg_line, validate_rg_line, write_provenance_sidecars_with_io,
+    current_unix_secs, format_sam_pg_line, spawn_input_digests, validate_rg_line,
+    write_provenance_sidecars_with_io,
 };
 
 /// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
@@ -169,7 +170,7 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
         inputs.extend(opts.vcf.as_deref());
         write_provenance_sidecars_with_io::<&Path, &Path>(
             &opts.output,
-            (&inputs, &[]),
+            (&inputs, &[], &[]),
             "index",
             &cfg,
             (started_unix, t0.elapsed().as_secs_f64()),
@@ -517,6 +518,7 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     for fq in &opts.long_fqs {
         input_paths.push(fq.as_path());
     }
+    let pre_digests = spawn_input_digests(&input_paths);
     run_with_threads(opts.config.threads, || {
         let eff_cfg = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
@@ -524,9 +526,10 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
             execute_long_align(opts)?
         };
         if let Some(&out) = output_paths.first() {
+            let pre = pre_digests.join().unwrap_or_default(); // a panicked prehash: hash at the end
             write_provenance_sidecars_with_io(
                 out,
-                (&input_paths, &output_paths),
+                (&input_paths, &output_paths, &pre),
                 "align",
                 &eff_cfg,
                 (started_unix, t0.elapsed().as_secs_f64()),
