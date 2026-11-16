@@ -29,6 +29,7 @@ pub mod causal_splice;
 pub mod config;
 pub mod coverage;
 mod coverage_regions;
+pub mod fmath;
 pub mod fusion_flank;
 pub mod index;
 pub mod index_dense;

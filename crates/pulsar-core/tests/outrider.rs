@@ -11,9 +11,11 @@ use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+use pulsar_core::fmath;
+
 fn normal(rng: &mut ChaCha8Rng) -> f64 {
     let (u, v): (f64, f64) = (rng.gen_range(1e-12..1.0), rng.gen_range(0.0..1.0));
-    (-2.0 * u.ln()).sqrt() * (core::f64::consts::TAU * v).cos()
+    (-2.0 * fmath::ln(u)).sqrt() * fmath::cos(core::f64::consts::TAU * v)
 }
 
 fn record(g: usize, count: f64, tpm_scale: f64) -> GeneQuantRecord {
@@ -57,7 +59,7 @@ fn mk_cohort(
         .map(|r| {
             r.iter()
                 .enumerate()
-                .map(|(g, v)| record(g, v.exp2().round().max(0.0), tpm_scale))
+                .map(|(g, v)| record(g, fmath::exp2(*v).round().max(0.0), tpm_scale))
                 .collect()
         })
         .collect()

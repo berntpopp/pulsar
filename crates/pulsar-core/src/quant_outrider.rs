@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::fmath;
 use crate::outrider_ae::fit_nb_autoencoder;
 use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
@@ -265,21 +266,27 @@ fn normalise(expressed: &mut [ExpressedGeneRow], n: usize) -> Vec<f64> {
         .iter()
         .filter(|g| g.counts.iter().all(|&c| c > 0.0))
     {
-        let mean_log = g.counts.iter().map(|c| c.ln()).sum::<f64>() / n as f64;
+        let mean_log = g.counts.iter().copied().map(fmath::ln).sum::<f64>() / n as f64;
         for (dst, c) in ratios.iter_mut().zip(&g.counts) {
-            dst.push(c.ln() - mean_log);
+            dst.push(fmath::ln(*c) - mean_log);
         }
     }
     let sf: Vec<f64> = ratios
         .iter()
-        .map(|r| if r.is_empty() { 1.0 } else { median(r).exp() })
+        .map(|r| {
+            if r.is_empty() {
+                1.0
+            } else {
+                fmath::exp(median(r))
+            }
+        })
         .collect();
     for g in expressed {
         g.y = g
             .counts
             .iter()
             .zip(&sf)
-            .map(|(c, s)| (c / s + 1.0).log2())
+            .map(|(c, s)| fmath::log2(c / s + 1.0))
             .collect();
     }
     sf
@@ -287,7 +294,7 @@ fn normalise(expressed: &mut [ExpressedGeneRow], n: usize) -> Vec<f64> {
 
 /// TPM per normalised count of `g` in sample `s` (the gene's cohort median if `s` has no count).
 fn tpm_per_count(g: &ExpressedGeneRow, s: usize) -> f64 {
-    let ratio = |i: usize| g.tpms[i] / (g.y[i].exp2() - 1.0);
+    let ratio = |i: usize| g.tpms[i] / (fmath::exp2(g.y[i]) - 1.0);
     if g.counts[s] > 0.0 {
         return ratio(s);
     }
@@ -438,7 +445,7 @@ fn loo_sample(
             let t = resid / (var * (infl0 + x2)).max(1e-18).sqrt();
             // Unshrunk (hypervariable) genes: t(df) -> t(d + d0) quantile, one reference for all.
             let t = if flag[gi] { map_t_df(t, df, dtot) } else { t };
-            (gi, (pred.exp2() - 1.0).max(0.0), resid, t)
+            (gi, (fmath::exp2(pred) - 1.0).max(0.0), resid, t)
         })
         .collect()
 }
@@ -480,7 +487,7 @@ fn nbae_statistics(
             let l: Vec<f64> = k
                 .iter()
                 .zip(mu)
-                .map(|(k, m)| ((k + 1.0) / (m + 1.0)).log2())
+                .map(|(k, m)| fmath::log2((k + 1.0) / (m + 1.0)))
                 .collect();
             let mean = l.iter().sum::<f64>() / n;
             let sd = (l.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
@@ -557,7 +564,7 @@ fn loo_statistics(
 fn null_strata(expressed: &[ExpressedGeneRow]) -> Vec<usize> {
     let raw: Vec<Vec<f64>> = expressed
         .iter()
-        .map(|g| g.counts.iter().map(|c| (c + 1.0).log2()).collect())
+        .map(|g| g.counts.iter().map(|c| fmath::log2(c + 1.0)).collect())
         .collect();
     #[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
     let level: Vec<f64> = raw

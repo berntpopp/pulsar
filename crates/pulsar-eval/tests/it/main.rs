@@ -300,7 +300,7 @@ fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
         .iter()
         .find(|o| o.sample_idx == 11 && o.row.key == keys[0])
         .map_or(1.0, |o| o.p_value);
-    assert!((orig_p.ln() - rev_p.ln()).abs() < 1e-9);
+    assert!((pulsar_core::fmath::ln(orig_p) - pulsar_core::fmath::ln(rev_p)).abs() < 1e-9);
 }
 
 #[test]

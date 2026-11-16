@@ -7,6 +7,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::IndexedChrom;
+use crate::fmath;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
@@ -571,8 +572,8 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> ((f64, f64), f64, f
     }
     let log_stats = |xs: &[f64]| {
         let n = xs.len().max(1) as f64;
-        let m = xs.iter().map(|&x| (x + 1.0).log2()).sum::<f64>() / n;
-        let ss: f64 = xs.iter().map(|&x| ((x + 1.0).log2() - m).powi(2)).sum();
+        let m = xs.iter().map(|&x| fmath::log2(x + 1.0)).sum::<f64>() / n;
+        let ss: f64 = xs.iter().map(|&x| (fmath::log2(x + 1.0) - m).powi(2)).sum();
         let df_g = (n - 1.0).max(0.0) + 2.0;
         (n, m, (ss + 2.0 * 0.015) / df_g, df_g)
     };
@@ -583,8 +584,8 @@ fn moderated_welch_t_test(c_tpms: &[f64], k_tpms: &[f64]) -> ((f64, f64), f64, f
     let df_den = se0.powi(2) / df0 + se1.powi(2) / df1;
     let df_ws = ((se0 + se1).powi(2) / df_den.max(f64::MIN_POSITIVE)).max(1.0);
     let means = (
-        (2.0_f64.powf(m0) - 1.0).max(0.0),
-        (2.0_f64.powf(m1) - 1.0).max(0.0),
+        (fmath::powf(2.0_f64, m0) - 1.0).max(0.0),
+        (fmath::powf(2.0_f64, m1) - 1.0).max(0.0),
     );
     (means, log2_fc, t_stat, student_t_two_sided_p(t_stat, df_ws))
 }

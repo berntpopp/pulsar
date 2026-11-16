@@ -1,5 +1,6 @@
 //! Shared statistical distributions, exact tail tests and multiple-testing correction (`BH-FDR`).
 
+use crate::fmath;
 use crate::phasing::{AlleleSpecificJunction, AsjClass};
 
 /// Compute `ln(Gamma(z))` via the 9-term Lanczos approximation with reflection for `z < 0.5`.
@@ -19,7 +20,7 @@ pub fn ln_gamma(z: f64) -> f64 {
     ];
     if z < 0.5 {
         let pi = std::f64::consts::PI;
-        return pi.ln() - (pi * z).sin().abs().ln() - ln_gamma(1.0 - z);
+        return fmath::ln(pi) - fmath::ln(fmath::sin(pi * z).abs()) - ln_gamma(1.0 - z);
     }
     let x = z - 1.0;
     let mut sum = COEFFS[0];
@@ -27,7 +28,7 @@ pub fn ln_gamma(z: f64) -> f64 {
         sum += c / (x + (i as f64) + 1.0);
     }
     let t = x + 7.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+    0.5 * fmath::ln(2.0 * std::f64::consts::PI) + (x + 0.5) * fmath::ln(t) - t + fmath::ln(sum)
 }
 
 /// Compute `ln(n choose k)` using [`ln_gamma`].
@@ -52,10 +53,10 @@ pub fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
         return 1.0;
     }
     let mut lp = -f64::from(n) * std::f64::consts::LN_2;
-    let mut p_tail = lp.exp();
+    let mut p_tail = fmath::exp(lp);
     for x in 0..k_min {
-        lp += (f64::from(n - x) / f64::from(x + 1)).ln();
-        p_tail += lp.exp();
+        lp += fmath::ln(f64::from(n - x) / f64::from(x + 1));
+        p_tail += fmath::exp(lp);
     }
     (2.0 * p_tail).clamp(0.0, 1.0)
 }
@@ -92,7 +93,7 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
             return 1.0;
         }
         let alpha = 0.5 * (1.0 - r) / r;
-        let mut term = beta_binomial_log_pmf(k_min, n, alpha, alpha).exp();
+        let mut term = fmath::exp(beta_binomial_log_pmf(k_min, n, alpha, alpha));
         let mut p_half = term;
         for x in (1..=k_min).rev() {
             let xf = f64::from(x);
@@ -113,11 +114,11 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     let mut p_sum = 0.0_f64;
     for x in 0..=n {
         if x == k_obs || lp <= ln_obs + tol {
-            p_sum += lp.exp();
+            p_sum += fmath::exp(lp);
         }
         if x < n {
             let xf = f64::from(x);
-            lp += (((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta))).ln();
+            lp += fmath::ln(((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta)));
         }
     }
     p_sum.clamp(0.0, 1.0)
@@ -232,19 +233,19 @@ pub fn gene_holm_min_p(min_p: f64, k_tested: usize) -> f64 {
 #[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
 pub fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
     let (t_abs, half_pi) = (t_stat.abs(), core::f64::consts::FRAC_PI_2);
-    let theta_0 = (t_abs / df.sqrt()).atan();
+    let theta_0 = fmath::atan(t_abs / df.sqrt());
     if t_abs <= 1e-12 || theta_0 >= half_pi {
         return f64::from(t_abs <= 1e-12);
     }
-    let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * theta_0.tan())).min(half_pi);
+    let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * fmath::tan(theta_0))).min(half_pi);
     let h = (hi - theta_0) / 128.0;
     let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
-        - 0.5 * core::f64::consts::PI.ln()
+        - 0.5 * fmath::ln(core::f64::consts::PI)
         - ln_gamma(0.5 * df);
     let integral: f64 = (0..128usize)
         .map(|i| {
-            let cos_m = (theta_0 + ((i as f64) + 0.5) * h).cos().max(1e-300);
-            (ln_pref + (df - 1.0) * cos_m.ln()).exp()
+            let cos_m = fmath::cos(theta_0 + ((i as f64) + 0.5) * h).max(1e-300);
+            fmath::exp(ln_pref + (df - 1.0) * fmath::ln(cos_m))
         })
         .sum();
     (integral * h).clamp(0.0, 1.0)
@@ -259,11 +260,12 @@ fn reg_inc_beta(a: f64, b: f64, x: f64) -> f64 {
     if x >= 1.0 {
         return 1.0;
     }
-    let ln_front = a * x.ln() + b * (-x).ln_1p() - (ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b));
+    let ln_front =
+        a * fmath::ln(x) + b * fmath::ln_1p(-x) - (ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b));
     if x < (a + 1.0) / (a + b + 2.0) {
-        (ln_front.exp() * beta_cf(a, b, x) / a).clamp(0.0, 1.0)
+        (fmath::exp(ln_front) * beta_cf(a, b, x) / a).clamp(0.0, 1.0)
     } else {
-        (1.0 - ln_front.exp() * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+        (1.0 - fmath::exp(ln_front) * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
     }
 }
 
@@ -317,7 +319,7 @@ pub fn fisher_exact_two_sided_2x2(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc:
     (x_min..=x_max)
         .map(&ln_p)
         .filter(|&lp| lp <= ln_obs)
-        .map(f64::exp)
+        .map(fmath::exp)
         .sum::<f64>()
         .clamp(0.0, 1.0)
 }
@@ -340,9 +342,9 @@ pub(crate) fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc
 pub(crate) fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     let (r, k) = (f64::from(ref_cnt), f64::from(alt_cnt));
     let (f_hat, eps) = ((k / (r + k).max(1.0)).clamp(0.20, 0.80), 0.015_f64);
-    let ll_het = k * f_hat.ln() + r * (1.0 - f_hat).ln();
-    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
-    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
+    let ll_het = k * fmath::ln(f_hat) + r * fmath::ln(1.0 - f_hat);
+    let ll_hom_ref = k * fmath::ln(eps) + r * fmath::ln(1.0 - eps);
+    let ll_hom_alt = k * fmath::ln(1.0 - eps) + r * fmath::ln(eps);
     let llr = (ll_het - ll_hom_ref.max(ll_hom_alt)).max(0.0);
     (llr * 4.342_944_8).round().min(99.0) as u8
 }
@@ -354,9 +356,9 @@ pub(crate) fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
 )]
 pub(crate) fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     let (r, k, eps) = (f64::from(ref_cnt), f64::from(alt_cnt), 0.015_f64);
-    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
-    let ll_het = (k + r) * 0.5_f64.ln();
-    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
+    let ll_hom_alt = k * fmath::ln(1.0 - eps) + r * fmath::ln(eps);
+    let ll_het = (k + r) * fmath::ln(0.5_f64);
+    let ll_hom_ref = k * fmath::ln(eps) + r * fmath::ln(1.0 - eps);
     (((ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0) * 4.342_944_8)
         .round()
         .min(99.0)) as u8
@@ -460,7 +462,10 @@ mod tests {
         let up = negative_binomial_two_sided_p(30.0, 10.0, 1e-7);
         assert!((up / 5.019_902_403_055_816e-7 - 1.0).abs() < 1e-4, "{up}");
         let lo = negative_binomial_two_sided_p(1.0, 10.0, 1e-7);
-        assert!((lo / (22.0 * (-10.0_f64).exp()) - 1.0).abs() < 1e-4, "{lo}");
+        assert!(
+            (lo / (22.0 * fmath::exp(-10.0_f64)) - 1.0).abs() < 1e-4,
+            "{lo}"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use rayon::prelude::*;
 
+use crate::fmath;
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, logistic,
     logit_clamped, power_iter_svd_vec, solve_ridge_qxq,
@@ -248,7 +249,7 @@ fn estimate_mle_rho(obs: &[(usize, Fraser2JaccardRow, u32)], j_sum: f64, prior_r
         let theta = (1.0 - rho) / rho;
         let (a, b) = (mu_bg * theta, (1.0 - mu_bg) * theta);
         let base_c = ln_gamma(theta) - ln_gamma(a) - ln_gamma(b);
-        let mut ll = -0.5 * ((rho.ln() - prior_rho.ln()).powi(2));
+        let mut ll = -0.5 * ((fmath::ln(rho) - fmath::ln(prior_rho)).powi(2));
         for (idx, &(_, row, denom)) in obs.iter().enumerate() {
             if idx != max_idx {
                 let k = f64::from(row.split_count.min(denom));

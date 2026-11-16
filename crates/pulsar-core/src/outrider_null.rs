@@ -3,6 +3,7 @@
 //! Student-`t` (scale, `df`) fitted per stratum and sign to all statistics, so skewed, heavy-tailed
 //! log-scale residuals (log-Gamma noise, hypervariable genes, low counts) do not inflate the tails.
 
+use crate::fmath;
 use crate::stats::{ln_gamma, student_t_two_sided_p};
 
 /// Expression bins of the variance prior trend.
@@ -28,7 +29,7 @@ fn shift_up(mut x: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
 pub fn digamma(x: f64) -> f64 {
     let (y, acc) = shift_up(x, |v| -1.0 / v);
     let y2 = 1.0 / (y * y);
-    acc + y.ln() - 0.5 / y - y2 * (1.0 / 12.0 - y2 * (1.0 / 120.0 - y2 / 252.0))
+    acc + fmath::ln(y) - 0.5 / y - y2 * (1.0 / 12.0 - y2 * (1.0 / 120.0 - y2 / 252.0))
 }
 
 /// Trigamma function (recurrence to `x >= 10`, then the asymptotic series).
@@ -41,16 +42,16 @@ pub fn trigamma(x: f64) -> f64 {
 
 /// Inverse of the (decreasing) trigamma function by bisection on `log x`.
 fn trigamma_inverse(v: f64) -> f64 {
-    let (mut lo, mut hi) = ((1e-8_f64).ln(), (1e8_f64).ln());
+    let (mut lo, mut hi) = (fmath::ln(1e-8_f64), fmath::ln(1e8_f64));
     for _ in 0..200 {
         let mid = f64::midpoint(lo, hi);
-        if trigamma(mid.exp()) > v {
+        if trigamma(fmath::exp(mid)) > v {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    f64::midpoint(lo, hi).exp()
+    fmath::exp(f64::midpoint(lo, hi))
 }
 
 /// Bin of each gene by rank of `level` (`0..bins`).
@@ -88,8 +89,11 @@ pub fn moderate_variances(s2: &[f64], df: f64, level: &[f64]) -> (Vec<f64>, f64,
     if g <= TREND_BINS || df <= 0.0 {
         return (s2.to_vec(), df, vec![false; g]);
     }
-    let shift = digamma(df / 2.0) - (df / 2.0).ln();
-    let e: Vec<f64> = s2.iter().map(|&v| v.max(1e-12).ln() - shift).collect();
+    let shift = digamma(df / 2.0) - fmath::ln(df / 2.0);
+    let e: Vec<f64> = s2
+        .iter()
+        .map(|&v| fmath::ln(v.max(1e-12)) - shift)
+        .collect();
     let bin = rank_bins(level, TREND_BINS);
     let (mut flag, mut prior, mut v) = (vec![false; g], Vec::new(), 0.0);
     for _ in 0..2 {
@@ -108,14 +112,19 @@ pub fn moderate_variances(s2: &[f64], df: f64, level: &[f64]) -> (Vec<f64>, f64,
     }
     let keep_own = |i: usize, shrunk: f64| if flag[i] { s2[i] } else { shrunk };
     if v <= 0.0 {
-        let post = (0..g).map(|i| keep_own(i, prior[i].exp())).collect();
+        let post = (0..g).map(|i| keep_own(i, fmath::exp(prior[i]))).collect();
         return (post, f64::INFINITY, flag);
     }
     let d0 = 2.0 * trigamma_inverse(v);
     // limma fitFDist: s0^2 = exp(mean e + digamma(d0/2) - ln(d0/2)), e = df-corrected log s^2 (Smyth 2004).
-    let bias = digamma(d0 / 2.0) - (d0 / 2.0).ln();
+    let bias = digamma(d0 / 2.0) - fmath::ln(d0 / 2.0);
     let post = (0..g)
-        .map(|i| keep_own(i, (d0 * (prior[i] + bias).exp() + df * s2[i]) / (d0 + df)))
+        .map(|i| {
+            keep_own(
+                i,
+                (d0 * fmath::exp(prior[i] + bias) + df * s2[i]) / (d0 + df),
+            )
+        })
         .collect();
     (post, df + d0, flag)
 }
@@ -143,8 +152,8 @@ pub fn map_t_df(t: f64, df_from: f64, df_to: f64) -> f64 {
 fn t_log_density(x: f64, nu: f64) -> f64 {
     ln_gamma(f64::midpoint(nu, 1.0))
         - ln_gamma(nu / 2.0)
-        - 0.5 * (nu * core::f64::consts::PI).ln()
-        - f64::midpoint(nu, 1.0) * (x * x / nu).ln_1p()
+        - 0.5 * fmath::ln(nu * core::f64::consts::PI)
+        - f64::midpoint(nu, 1.0) * fmath::ln_1p(x * x / nu)
 }
 
 /// Profile log-likelihood of `df = nu` (scale by EM) and the scale.
@@ -166,7 +175,7 @@ fn profile(x: &[f64], nu: f64) -> (f64, f64) {
     }
     let sc = s2.sqrt();
     (
-        x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * sc.ln(),
+        x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * fmath::ln(sc),
         sc,
     )
 }
@@ -185,8 +194,8 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     if x.len() < 10 {
         return (1.0, 1e6);
     }
-    let ll = |lnu: f64| profile(&x, lnu.exp()).0;
-    let grid: Vec<f64> = NU_GRID.iter().map(|v| v.ln()).collect();
+    let ll = |lnu: f64| profile(&x, fmath::exp(lnu)).0;
+    let grid: Vec<f64> = NU_GRID.iter().copied().map(fmath::ln).collect();
     let best = (0..grid.len())
         .max_by(|&a, &b| ll(grid[a]).total_cmp(&ll(grid[b])))
         .unwrap_or(0);
@@ -203,7 +212,7 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
             lo = c;
         }
     }
-    let nu = f64::midpoint(lo, hi).exp();
+    let nu = fmath::exp(f64::midpoint(lo, hi));
     (profile(&x, nu).1, nu)
 }
 
@@ -214,7 +223,8 @@ fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
     k.iter()
         .zip(mu)
         .map(|(&k, &m)| {
-            ln_gamma(k + theta) - lg - theta * (m / theta).ln_1p() + k * (m / (theta + m)).ln()
+            ln_gamma(k + theta) - lg - theta * fmath::ln_1p(m / theta)
+                + k * fmath::ln(m / (theta + m))
         })
         .sum()
 }
@@ -223,8 +233,8 @@ fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
 /// search on `log theta` over `[1e-2, 1e3]` (OUTRIDER's per-gene dispersion, Brechtmann 2018).
 #[must_use]
 pub fn fit_nb_theta(k: &[f64], mu: &[f64]) -> f64 {
-    let ll = |lt: f64| nb_log_likelihood(k, mu, lt.exp());
-    let (mut lo, mut hi) = (1e-2_f64.ln(), 1e3_f64.ln());
+    let ll = |lt: f64| nb_log_likelihood(k, mu, fmath::exp(lt));
+    let (mut lo, mut hi) = (fmath::ln(1e-2_f64), fmath::ln(1e3_f64));
     let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
     let (mut c, mut d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
     let (mut fc, mut fd) = (ll(c), ll(d));
@@ -239,7 +249,7 @@ pub fn fit_nb_theta(k: &[f64], mu: &[f64]) -> f64 {
             fd = ll(d);
         }
     }
-    f64::midpoint(lo, hi).exp()
+    fmath::exp(f64::midpoint(lo, hi))
 }
 
 #[cfg(test)]
