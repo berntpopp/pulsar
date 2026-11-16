@@ -4,6 +4,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
+use crate::outrider_null::fit_nb_theta;
 
 fn make_gene_rec(gene_idx: usize, tpm: f64, ase_padj_fdr: f64) -> GeneQuantRecord {
     GeneQuantRecord {
@@ -213,71 +214,6 @@ fn nb_theta_mle_recovers_simulated_dispersion() {
     assert!(fit_nb_theta(&wild, &mu) < 0.2);
 }
 
-/// NB counts (`theta = 20`): gene means `2^U(5, 11)` x sample size factors, as `log2(K + 1)` rows.
-fn nb_cohort(n: usize, genes: usize, seed: u64) -> Vec<Vec<f64>> {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let sf: Vec<f64> = (0..n).map(|_| (0.2 * normal(&mut rng)).exp()).collect();
-    let level: Vec<f64> = (0..genes)
-        .map(|_| rng.gen_range(5.0..11.0_f64).exp2())
-        .collect();
-    sf.iter()
-        .map(|s| {
-            level
-                .iter()
-                .map(|m| (nb_draw(&mut rng, s * m, 20) + 1.0).log2())
-                .collect()
-        })
-        .collect()
-}
-
-#[test]
-fn nb_ml_calls_the_planted_outlier_and_keeps_z_and_default_t() {
-    let data = records(&nb_cohort(40, 800, 5), Some((0, 0)));
-    let all = OutriderConfig {
-        max_fdr: 1.0,
-        ..OutriderConfig::default()
-    };
-    let key = |c: &OutriderOutlierCall| (c.sample_idx, c.gene_id.clone());
-    let sorted = |cfg: &OutriderConfig| {
-        let mut v = detect_cohort_expression_outliers(&data, &[], cfg);
-        v.sort_by_key(key);
-        v
-    };
-    let t = sorted(&all);
-    assert_eq!(all.null, OutriderNull::T);
-    let nb_cfg = OutriderConfig {
-        null: OutriderNull::NbMl,
-        ..all
-    };
-    let nb = sorted(&nb_cfg);
-    let guard = sorted(&OutriderConfig {
-        null: OutriderNull::NbMlGuard,
-        ..all
-    });
-    assert_eq!(t.len(), nb.len());
-    for ((a, b), c) in t.iter().zip(&nb).zip(&guard) {
-        assert_eq!(c.p_value, a.p_value.max(b.p_value), "{c:?}");
-    }
-    for (a, b) in t.iter().zip(&nb) {
-        assert_eq!(
-            (key(a), a.z_score, a.log2_fc),
-            (key(b), b.z_score, b.log2_fc)
-        );
-    }
-    let calls = detect_cohort_expression_outliers(
-        &data,
-        &[],
-        &OutriderConfig {
-            max_fdr: 0.05,
-            ..nb_cfg
-        },
-    );
-    assert!(calls.len() <= 3, "{} calls", calls.len());
-    let top = &calls[0];
-    assert_eq!((top.sample_idx, top.gene_id.as_str()), (0, "ENSG0000"));
-    assert!(top.padj_fdr < 0.01 && top.log2_fc < -2.5, "{top:?}");
-}
-
 /// Injected outliers `(sample, gene, fold)` of [`low_rank_nb`].
 const PLANTED: [(usize, usize, f64); 5] = [
     (3, 10, 6.0),
@@ -344,12 +280,12 @@ fn nb_ae_recovers_planted_means_better_than_the_loo_back_transform() {
             loo_sample(&expressed, &gram, s, &keep, 2)
         })
         .collect();
-    let c = nb_thetas(&expressed, &sf, &per);
+    // LOO count means `sf * exp_count` (floored at 0.5), rescaled per gene to the observed total.
     let loo: Vec<Vec<f64>> = (0..600)
         .map(|g| {
-            (0..40)
-                .map(|s| c[g].1 * nb_mean(sf[s], per[s][g].1))
-                .collect()
+            let mu: Vec<f64> = (0..40).map(|s| (sf[s] * per[s][g].1).max(0.5)).collect();
+            let c = expressed[g].counts.iter().sum::<f64>() / mu.iter().sum::<f64>();
+            mu.iter().map(|m| c * m).collect()
         })
         .collect();
     let (e_ae, e_loo) = (log_rmse(&ae.mu, &truth), log_rmse(&loo, &truth));

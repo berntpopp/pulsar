@@ -20,7 +20,6 @@ use crate::fusion_flank::partner_flanks_similar;
 use crate::splice_motif::{
     find_exon_b_q_offset, insert_microexon_into_aln, scan_intron_for_microexon,
 };
-use crate::splice_refine_lone::drop_lone_noncanonical_junctions;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
 /// Chimeric gene fusion alignment candidate with `GA4GH` `SA:Z` supplementary tag metadata.
@@ -140,7 +139,7 @@ pub fn refine_long_cohort_splicing<S: AsRef<[u8]> + Sync>(
     cfg: &AlignConfig,
 ) -> SpliceRefineReport {
     let (snapped_junctions, recovered_microexons, rescued_softclip_overhangs) =
-        refine_long_alignments(index, reads, alignments, cfg);
+        refine_long_alignments(index, reads, alignments);
     let (fusions, circ_rnas) = detect_fusions_and_circrna(index, reads, alignments, cfg);
     SpliceRefineReport {
         snapped_junctions,
@@ -157,16 +156,12 @@ pub fn refine_long_alignments<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
-    cfg: &AlignConfig,
 ) -> (usize, usize, usize) {
     let had_cigar: Vec<bool> = alignments
         .iter()
         .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
         .collect();
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
-    if cfg.junction.drop_lone_noncanon {
-        drop_lone_noncanonical_junctions(index, alignments);
-    }
     let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
     // Modified stages mark dirty alignments with `aln.nm = u32::MAX` and `aln.cigar.clear()`.
@@ -262,7 +257,7 @@ fn should_keep_unsnapped(
     is_can && (3..=15).contains(&dist) && own_pwm > 0.0 && own_pwm + 4.0 >= strong_pwm
 }
 
-pub(crate) type JuncCountMap = FxHashMap<(u8, u32, u32), (u32, SpliceStrand)>;
+type JuncCountMap = FxHashMap<(u8, u32, u32), (u32, SpliceStrand)>;
 
 fn count_cohort_junctions(alignments: &[Option<LongReadAlignment>]) -> JuncCountMap {
     let mut junc_counts: JuncCountMap = FxHashMap::default();
@@ -277,7 +272,7 @@ fn count_cohort_junctions(alignments: &[Option<LongReadAlignment>]) -> JuncCount
     junc_counts
 }
 
-pub(crate) fn build_consensus_junctions(
+fn build_consensus_junctions(
     index: &VariantSplicedIndex,
     alignments: &[Option<LongReadAlignment>],
 ) -> (JuncCountMap, Vec<(u8, u32, u32, SpliceStrand)>) {
