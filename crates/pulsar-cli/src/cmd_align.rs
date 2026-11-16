@@ -250,7 +250,16 @@ fn apply_env_switch(key: &str, raw: Option<&str>, v: &mut bool) -> Result<(), St
     Ok(())
 }
 
-/// `--library-strand` (`#368`), `--ase-overlap` and `--ase-from-calls` (`#370`).
+const QUANT_FLAGS: [&str; 5] = [
+    "--library-strand",
+    "--ase-overlap",
+    "--ase-from-calls",
+    "--count-ambiguous",
+    "--count-multimappers",
+];
+
+/// [`QUANT_FLAGS`]: `--library-strand`, `--count-ambiguous`, `--count-multimappers` (`#368`),
+/// `--ase-overlap` and `--ase-from-calls` (`#370`).
 fn apply_quant_flag(args: &[String], i: &mut usize, cfg: &mut AlignConfig) -> Result<(), String> {
     let flag = args[*i].clone();
     if flag == "--ase-from-calls" {
@@ -262,6 +271,13 @@ fn apply_quant_flag(args: &[String], i: &mut usize, cfg: &mut AlignConfig) -> Re
         ("--ase-overlap", "best" | "all") => cfg.ase_overlap_all = v == "all",
         ("--ase-overlap", _) => {
             return Err(format!("invalid --ase-overlap '{v}' (expected best|all)"));
+        }
+        ("--count-ambiguous", "assign" | "drop") => cfg.count_drop_ambiguous = v == "drop",
+        ("--count-multimappers", "all" | "unique") => cfg.count_unique_only = v == "unique",
+        ("--count-ambiguous" | "--count-multimappers", _) => {
+            return Err(format!(
+                "invalid {flag} '{v}' (expected assign|drop or all|unique)"
+            ));
         }
         _ => {
             cfg.library_strand = LibraryStrand::parse(&v).ok_or_else(|| {
@@ -498,9 +514,7 @@ fn apply_one_align_flag(
                 .map_err(|e| format!("invalid --seed: {e}"))?;
         }
         "--rg" => opts.rg_line = Some(next_val(args, i, "--rg")?),
-        "--library-strand" | "--ase-overlap" | "--ase-from-calls" => {
-            apply_quant_flag(args, i, &mut opts.config.align)?;
-        }
+        f if QUANT_FLAGS.contains(&f) => apply_quant_flag(args, i, &mut opts.config.align)?,
         "--pair" => {
             let r1 = PathBuf::from(next_val(args, i, "--pair <r1>")?);
             let r2 = PathBuf::from(next_val(args, i, "--pair <r2>")?);
@@ -1011,6 +1025,19 @@ mod tests {
             Ok(LibraryStrand::Reverse)
         );
         assert!(strand("--library-strand 2").is_err());
+        let counts = |extra: &str| {
+            parse_align_args(&ws(&format!("{base} {extra}"))).map(|o| {
+                let a = o.config.align;
+                (a.count_drop_ambiguous, a.count_unique_only)
+            })
+        };
+        assert_eq!(counts(""), Ok((false, false)));
+        let both = "--count-ambiguous drop --count-multimappers unique";
+        assert_eq!(counts(both), Ok((true, true)));
+        let defaults = "--count-ambiguous assign --count-multimappers all";
+        assert_eq!(counts(defaults), Ok((false, false)));
+        assert!(counts("--count-ambiguous unique").is_err());
+        assert!(counts("--count-multimappers drop").is_err());
     }
 
     #[test]

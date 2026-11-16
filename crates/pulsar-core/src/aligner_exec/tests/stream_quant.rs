@@ -6,6 +6,7 @@ use rand_chacha::ChaCha8Rng;
 
 use super::*;
 use crate::aligner::{IndexContig, IndexTranscript};
+use crate::config::LibraryStrand;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 
 const CHROM_LEN: usize = 40_000;
@@ -182,4 +183,51 @@ fn library_strand_sets_locus_strand_and_skips_antisense_genes() {
     assert_eq!(fwd_tsv, none_tsv);
     let (rev, _, rev_total) = run(LibraryStrand::Reverse);
     assert!(rev.iter().all(|&s| s == SpliceStrand::Reverse) && rev_total == 0);
+}
+
+/// `#368` `--count-multimappers unique`: `chr3` is a copy of `chr0`, so `chr0` reads align with
+/// `NH > 1` and are no longer counted, while `chr1`/`chr2` counts and the mapping stats stay as by
+/// default. `--count-ambiguous drop` is wired through [`PairedStreamState::with_gene_quant`] and
+/// changes nothing here (no two fixture genes overlap).
+#[test]
+fn unique_only_drops_multimapped_fragments_from_gene_counts() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0368_0002);
+    let (mut ctgs, txs, qtxs) = fixture(&mut rng);
+    ctgs.push(IndexContig {
+        name: "chr3".into(),
+        seq: ctgs[0].seq.clone(),
+    });
+    let idx = VariantSplicedIndex::build(&ctgs, &[], &txs);
+    let pairs = random_pairs(&mut rng, &ctgs, &txs, 900);
+    let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
+    let run = |count_unique_only, count_drop_ambiguous| {
+        let cfg = AlignConfig {
+            count_drop_ambiguous,
+            count_unique_only,
+            ..AlignConfig::default()
+        };
+        let quant = GeneQuantIndex::build(ctgs.len(), &qtxs);
+        let mut st = PairedStreamState::with_gene_quant(&cfg, quant);
+        st.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
+        let (sum, recs) = st.finish_with_gene_quant(&idx, &cfg, &[]);
+        let per_chrom = |c: u8| -> Vec<u32> {
+            recs.iter()
+                .filter(|r| r.chrom_id == c)
+                .map(|r| r.raw_fragments)
+                .collect()
+        };
+        let chr0: u32 = per_chrom(0).iter().sum();
+        let rest = (per_chrom(1), per_chrom(2));
+        let tsv = format_gene_quant_tsv(&recs, &names);
+        ((sum.total_fragments, sum.mapped_fragments), chr0, rest, tsv)
+    };
+    let (stats, chr0, rest, tsv) = run(false, false);
+    let (u_stats, u_chr0, u_rest, _) = run(true, false);
+    assert!(
+        chr0 > 50 && rest.0.iter().sum::<u32>() > 50,
+        "{chr0} {rest:?}"
+    );
+    assert!(u_chr0 * 2 < chr0, "{u_chr0} vs {chr0}"); // some chr0 reads still align with NH = 1
+    assert_eq!((u_stats, u_rest), (stats, rest));
+    assert_eq!(run(false, true).3, tsv);
 }
