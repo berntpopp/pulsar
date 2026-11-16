@@ -320,13 +320,27 @@ fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
 #[must_use]
 pub fn negative_binomial_two_sided_p(k: f64, mu: f64, alpha: f64) -> f64 {
     let r = 1.0 / alpha;
-    let lower = reg_inc_beta(r, k + 1.0, r / (r + mu));
-    let upper = if k <= 0.0 {
-        1.0
-    } else {
-        reg_inc_beta(k, r, mu / (r + mu))
+    let lower = || reg_inc_beta(r, k + 1.0, r / (r + mu));
+    let upper = || {
+        if k <= 0.0 {
+            1.0
+        } else {
+            reg_inc_beta(k, r, mu / (r + mu))
+        }
     };
-    (2.0 * lower.min(upper)).min(1.0)
+    // lower + upper = 1 + P(X = k) >= 1: a tail below 0.4 is the smaller one (skip the other).
+    let (first, second): (&dyn Fn() -> f64, &dyn Fn() -> f64) = if k < mu {
+        (&lower, &upper)
+    } else {
+        (&upper, &lower)
+    };
+    let small = first();
+    let tail = if small < 0.4 {
+        small
+    } else {
+        small.min(second())
+    };
+    (2.0 * tail).min(1.0)
 }
 
 /// Compute the two-sided Fisher's exact test p-value for a `2x2` contingency table.

@@ -223,7 +223,8 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
 
 /// Negative-binomial log-likelihood of counts `k` under means `mu` and size `theta`
 /// (`Var = mu + mu^2 / theta`), dropping the `-ln k!` term that does not depend on `theta`.
-fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
+#[cfg(test)]
+pub(crate) fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
     let lg = ln_gamma(theta);
     k.iter()
         .zip(mu)
@@ -234,27 +235,59 @@ fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
         .sum()
 }
 
-/// Maximum-likelihood NB size `theta` of counts `k` given per-sample means `mu`: golden-section
-/// search on `log theta` over `[1e-2, 1e3]` (OUTRIDER's per-gene dispersion, Brechtmann 2018).
+/// `theta` bounds of [`fit_nb_theta`] and its stop on the `ln theta` step.
+const LN_THETA: (f64, f64) = (-4.605_170_185_988_091, 6.907_755_278_982_137);
+const THETA_TOL: f64 = 1e-11;
+
+/// Score and curvature in `t = ln theta` of the NB log-likelihood without its `-ln k!` term,
+/// `sum ln Gamma(k + theta) - ln Gamma(theta) - theta ln(1 + mu / theta) + k ln(mu / (theta + mu))`.
+pub(crate) fn nb_theta_score(k: &[f64], mu: &[f64], t: f64) -> (f64, f64) {
+    let th = fmath::exp(t);
+    let (psi0, psi1) = (digamma(th), trigamma(th));
+    let (mut s, mut ds) = (0.0, 0.0);
+    for (&k, &m) in k.iter().zip(mu) {
+        let inv = 1.0 / (th + m);
+        s += digamma(k + th) - psi0 - fmath::ln_1p(m / th) + (m - k) * inv;
+        ds += trigamma(k + th) - psi1 + 1.0 / th + (k - th - 2.0 * m) * inv * inv;
+    }
+    (th * s, th * s + th * th * ds)
+}
+
+/// Maximum-likelihood NB size `theta` of counts `k` given per-sample means `mu` (OUTRIDER's
+/// per-gene dispersion, Brechtmann 2018), bounded to `[1e-2, 1e3]`: the root of the score in
+/// `ln theta` by Newton steps from the moment estimate, safeguarded by bisection of the bracket.
 #[must_use]
 pub fn fit_nb_theta(k: &[f64], mu: &[f64]) -> f64 {
-    let ll = |lt: f64| nb_log_likelihood(k, mu, fmath::exp(lt));
-    let (mut lo, mut hi) = (fmath::ln(1e-2_f64), fmath::ln(1e3_f64));
-    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
-    let (mut c, mut d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
-    let (mut fc, mut fd) = (ll(c), ll(d));
-    for _ in 0..50 {
-        if fc > fd {
-            (hi, d, fd) = (d, c, fc);
-            c = hi - phi * (hi - lo);
-            fc = ll(c);
+    let (mut lo, mut hi) = LN_THETA;
+    // Bracket ends become `true` once the score there is known (bisection only between known ends).
+    let mut known = (false, false);
+    let (var, mean2) = k.iter().zip(mu).fold((0.0, 0.0), |(v, q), (&k, &m)| {
+        (v + (k - m) * (k - m) - k, q + m * m)
+    });
+    let mut t = fmath::ln(mean2 / var.max(1e-300)).clamp(lo, hi);
+    for _ in 0..200 {
+        let (g, h) = nb_theta_score(k, mu, t);
+        if g > 0.0 {
+            (lo, known.0) = (t, true);
         } else {
-            (lo, c, fc) = (c, d, fd);
-            d = lo + phi * (hi - lo);
-            fd = ll(d);
+            (hi, known.1) = (t, true);
         }
+        let newton = t - g / h;
+        let next = if h < 0.0 && newton > lo && newton < hi {
+            newton
+        } else if !known.1 && g > 0.0 {
+            hi
+        } else if !known.0 && g <= 0.0 {
+            lo
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if (next - t).abs() <= THETA_TOL || (hi - lo) <= THETA_TOL {
+            return fmath::exp(next.clamp(LN_THETA.0, LN_THETA.1));
+        }
+        t = next;
     }
-    fmath::exp(f64::midpoint(lo, hi))
+    fmath::exp(t)
 }
 
 #[cfg(test)]
