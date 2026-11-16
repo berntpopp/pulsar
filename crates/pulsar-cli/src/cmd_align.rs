@@ -232,6 +232,10 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
     ] {
         apply_env_switch(k, std::env::var(k).ok().as_deref(), v)?;
     }
+    // #365 junction-recall switches (off by default), same `0|1` contract.
+    for (_, k, v) in cfg.align.junction.slots() {
+        apply_env_switch(k, std::env::var(k).ok().as_deref(), v)?;
+    }
     parse_align_cli_overrides(args, cfg)
 }
 

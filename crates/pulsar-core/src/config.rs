@@ -7,7 +7,9 @@ use std::fmt::Write as _;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceTensorConfig};
 
+mod junction_switches;
 mod library_strand;
+pub use junction_switches::JunctionSwitches;
 pub use library_strand::LibraryStrand;
 
 /// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
@@ -43,6 +45,9 @@ pub struct AlignConfig {
     /// dropped) as unphased gene-ASE sites. TOML `align.ase_from_calls`, CLI `--ase-from-calls`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ase_from_calls: bool,
+    /// `#365` junction-recall switches (`align.junction_*`, env `PULSAR_JUNCTION_*`), off by default.
+    #[serde(flatten)]
+    pub junction: JunctionSwitches,
 }
 
 const fn default_on() -> bool {
@@ -75,6 +80,7 @@ impl Default for AlignConfig {
             library_strand: LibraryStrand::Unstranded,
             ase_overlap_all: false,
             ase_from_calls: false,
+            junction: JunctionSwitches::default(),
         }
     }
 }
@@ -294,6 +300,7 @@ impl PulsarConfig {
         for (key, _) in ase.iter().filter(|(_, on)| *on) {
             let _ = writeln!(out, "{key} = true");
         }
+        self.align.junction.write_toml(&mut out);
         let _ = writeln!(out);
 
         let _ = writeln!(out, "[splice_tensor]");
@@ -413,6 +420,7 @@ impl PulsarConfig {
                     format!("line {line}: library_strand must be none|forward|reverse")
                 })?;
             }
+            _ if self.align.junction.apply_kv(key, val, line)? => {}
             _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
         }
         Ok(())

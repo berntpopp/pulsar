@@ -1,0 +1,82 @@
+//! `#365` junction-recall switches: each changes the targeted case and is a no-op when off.
+
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_read,
+};
+use pulsar_core::splicing::SpliceStrand;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+fn rand_seq(seed: u64, n: usize) -> Vec<u8> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    (0..n).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect()
+}
+
+fn on(f: impl FnOnce(&mut AlignConfig)) -> AlignConfig {
+    let mut c = AlignConfig::default();
+    f(&mut c);
+    c
+}
+
+const EXONS: [(u32, u32); 5] = [
+    (1_000, 1_200),
+    (2_200, 2_400),
+    (3_400, 3_600),
+    (4_600, 4_800),
+    (5_800, 6_000),
+];
+
+/// A 5-exon gene on `chr1` (true source, unannotated) and its annotated paralog on `chr2`, identical
+/// except `paralog_snvs` exon substitutions; returns the index and the true transcript.
+fn paralog_fixture(paralog_snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
+    let mut gene = rand_seq(0x3651, 7_000);
+    for w in EXONS.windows(2) {
+        gene[w[0].1 as usize..w[0].1 as usize + 2].copy_from_slice(b"GT");
+        gene[w[1].0 as usize - 2..w[1].0 as usize].copy_from_slice(b"AG");
+    }
+    let mut paralog = gene.clone();
+    for &p in paralog_snvs {
+        paralog[p] = if paralog[p] == b'A' { b'C' } else { b'A' };
+    }
+    let read: Vec<u8> = EXONS
+        .iter()
+        .flat_map(|&(s, e)| gene[s as usize..e as usize].to_vec())
+        .collect();
+    let contig = |name: &str, seq: Vec<u8>| IndexContig {
+        name: name.into(),
+        seq,
+    };
+    let tx = IndexTranscript {
+        chrom_id: 1,
+        strand: SpliceStrand::Forward,
+        exons: EXONS.to_vec(),
+    };
+    let ctgs = [contig("chr1", gene), contig("chr2", paralog)];
+    (VariantSplicedIndex::build(&ctgs, &[], &[tx]), read)
+}
+
+/// Long reads: the annotation bonus (transcript-window anchors, GTF intron discount) puts a read
+/// from an unannotated gene on its annotated paralog despite 3 mismatches; `neutral_rank` ranks loci
+/// and sets `MAPQ` without it.
+#[test]
+fn neutral_rank_prefers_better_aligning_unannotated_locus() {
+    let (index, read) = paralog_fixture(&[1_100, 3_500, 5_900]);
+    let off = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
+    assert_eq!(
+        (off.chrom_id, off.mapq),
+        (1, 60),
+        "off: annotated paralog wins (#365)"
+    );
+    let cfg = on(|c| c.junction.neutral_rank = true);
+    let fixed = align_long_read(&index, &read, &cfg).expect("maps");
+    assert_eq!(
+        (fixed.chrom_id, fixed.nm),
+        (0, 0),
+        "on: the exact unannotated copy wins"
+    );
+    assert_eq!(fixed.junctions.len(), 4);
+    // Identical copies: the annotated one still wins (junction-spanning window anchors), at lower MAPQ.
+    let (index, read) = paralog_fixture(&[]);
+    let same = align_long_read(&index, &read, &cfg).expect("maps");
+    assert!(same.chrom_id == 1 && same.mapq < 60, "{same:?}");
+}
