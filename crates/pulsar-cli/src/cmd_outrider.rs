@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
-    OutriderConfig, OutriderNull, detect_outliers_and_aberrant_samples,
+    FdrMethod, OutriderConfig, OutriderNull, detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
 
@@ -37,9 +37,21 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
                     "t" => OutriderNull::T,
                     "nb-ml" => OutriderNull::NbMl,
                     "nb-ml-guard" => OutriderNull::NbMlGuard,
+                    "nb-ae" => OutriderNull::NbAe,
                     v => {
                         return Err(CliError::InvalidArgs(format!(
-                            "invalid --null '{v}' (expected t | nb-ml | nb-ml-guard)"
+                            "invalid --null '{v}' (expected t | nb-ml | nb-ml-guard | nb-ae)"
+                        )));
+                    }
+                }
+            }
+            "--fdr-method" => {
+                cfg.fdr_method = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
+                    "bh" => FdrMethod::Bh,
+                    "by" => FdrMethod::By,
+                    v => {
+                        return Err(CliError::InvalidArgs(format!(
+                            "invalid --fdr-method '{v}' (expected bh | by)"
                         )));
                     }
                 }
@@ -212,6 +224,20 @@ mod tests {
             guard.ok().map(|a| a.cfg.null),
             Some(OutriderNull::NbMlGuard)
         );
+        assert_eq!(c.fdr_method, FdrMethod::Bh);
+        let ae = parse_outrider_args(&args(&[
+            "--null",
+            "nb-ae",
+            "--fdr-method",
+            "by",
+            "-o",
+            "o",
+            "a=a.tsv",
+        ]));
+        assert_eq!(
+            ae.ok().map(|a| (a.cfg.null, a.cfg.fdr_method)),
+            Some((OutriderNull::NbAe, FdrMethod::By))
+        );
     }
 
     #[test]
@@ -222,6 +248,7 @@ mod tests {
         assert!(err(&["-o", "o.tsv", "--latent-q", "-1"]).contains("invalid --latent-q"));
         assert!(err(&["-o", "o.tsv", "--min-median-count"]).contains("missing path after"));
         assert!(err(&["-o", "o.tsv", "--null", "nb"]).contains("invalid --null 'nb'"));
+        assert!(err(&["-o", "o.tsv", "--fdr-method", "x"]).contains("invalid --fdr-method 'x'"));
         let bad_spec = err(&["-o", "o.tsv", "a.tsv"]);
         assert!(bad_spec.contains("expected <sample>=<genes.tsv>, got 'a.tsv'"));
     }

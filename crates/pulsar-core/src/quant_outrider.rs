@@ -10,8 +10,9 @@
 //! tercile) and sign (`outrider_null`). With `--null nb-ml` ([`OutriderNull::NbMl`]) `p` is instead
 //! the two-sided negative-binomial tail of the raw count under the LOO mean, with a per-gene
 //! dispersion fitted by maximum likelihood (Brechtmann 2018, #367); `--null nb-ml-guard` reports
-//! `max(p_t, p_nb-ml)`. Input: raw fragment counts,
-//! median-of-ratios size factors.
+//! `max(p_t, p_nb-ml)`. `--null nb-ae` replaces the LOO model with an in-sample count-scale NB
+//! autoencoder mean (`outrider_ae`, Brechtmann 2018). Per-sample BH or BY (`--fdr-method`; OUTRIDER
+//! uses BY). Input: raw fragment counts, median-of-ratios size factors.
 
 use std::fmt::Write as _;
 
@@ -19,10 +20,14 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::outrider_ae::fit_nb_autoencoder;
 use crate::outrider_null::{fit_nb_theta, fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
 use crate::splicing::{SpliceStrand, power_iter_svd_vec};
-use crate::stats::{benjamini_hochberg_fdr, negative_binomial_two_sided_p, student_t_two_sided_p};
+use crate::stats::{
+    benjamini_hochberg_fdr, benjamini_yekutieli_fdr, negative_binomial_two_sided_p,
+    student_t_two_sided_p,
+};
 
 /// Configuration for the `OUTRIDER` / `saseR` single-sample cohort expression outlier caller.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +43,20 @@ pub struct OutriderConfig {
     /// Null for the reported `p` (`default = t`).
     #[serde(default)]
     pub null: OutriderNull,
+    /// Per-sample multiple-testing adjustment (`default = bh`).
+    #[serde(default)]
+    pub fdr_method: FdrMethod,
+}
+
+/// Per-sample `p`-value adjustment.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FdrMethod {
+    /// Benjamini-Hochberg.
+    #[default]
+    Bh,
+    /// Benjamini-Yekutieli (arbitrary dependence; `OUTRIDER`'s default).
+    By,
 }
 
 /// Null distribution of the reported `p` value.
@@ -52,6 +71,9 @@ pub enum OutriderNull {
     NbMl,
     /// `max(p_t, p_nb-ml)`: a call needs both the count model and the empirical `t` null (#367).
     NbMlGuard,
+    /// Two-sided NB tail under an in-sample count-scale NB autoencoder mean and ML `theta`
+    /// (Brechtmann 2018; `outrider_ae`), no `t` guard (#367).
+    NbAe,
 }
 
 impl Default for OutriderConfig {
@@ -62,6 +84,7 @@ impl Default for OutriderConfig {
             min_abs_log2_fc: 0.0,
             latent_q: None,
             null: OutriderNull::T,
+            fdr_method: FdrMethod::Bh,
         }
     }
 }
@@ -157,13 +180,13 @@ fn calls_for(
         return (Vec::new(), 0);
     }
     let sf = normalise(&mut expressed, keep.len());
-    let by_sample = loo_statistics(&expressed, &sf, cfg);
+    let by_sample = sample_statistics(&expressed, &sf, cfg);
     let mut out = Vec::new();
     for (s, sample_calls) in by_sample.into_iter().enumerate() {
         let p_vals: Vec<f64> = sample_calls.iter().map(|c| c.4).collect();
         for ((g_idx, expected_count, log2_fc, z_score, p_value), padj_fdr) in sample_calls
             .into_iter()
-            .zip(benjamini_hochberg_fdr(&p_vals))
+            .zip(adjust_p(&p_vals, cfg.fdr_method))
         {
             if padj_fdr <= cfg.max_fdr && log2_fc.abs() >= cfg.min_abs_log2_fc {
                 let g = &expressed[g_idx];
@@ -428,6 +451,62 @@ fn loo_sample(
 }
 
 type RawOutriderCall = (usize, f64, f64, f64, f64);
+
+fn adjust_p(p: &[f64], method: FdrMethod) -> Vec<f64> {
+    match method {
+        FdrMethod::Bh => benjamini_hochberg_fdr(p),
+        FdrMethod::By => benjamini_yekutieli_fdr(p),
+    }
+}
+
+fn sample_statistics(
+    expressed: &[ExpressedGeneRow],
+    sf: &[f64],
+    cfg: &OutriderConfig,
+) -> Vec<Vec<RawOutriderCall>> {
+    match cfg.null {
+        OutriderNull::NbAe => nbae_statistics(expressed, sf, cfg),
+        _ => loo_statistics(expressed, sf, cfg),
+    }
+}
+
+/// `--null nb-ae`: NB autoencoder mean `mu` and `theta`; `p` = two-sided NB tail, log2 FC
+/// `l = log2((K + 1) / (mu + 1))`, `z` = `l` standardised per gene (Brechtmann 2018).
+#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+fn nbae_statistics(
+    expressed: &[ExpressedGeneRow],
+    sf: &[f64],
+    cfg: &OutriderConfig,
+) -> Vec<Vec<RawOutriderCall>> {
+    let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
+    let fit = fit_nb_autoencoder(&counts, sf, choose_latent_q(sf.len(), cfg.latent_q));
+    let n = sf.len() as f64;
+    let per_gene: Vec<Vec<(f64, f64, f64, f64)>> = (counts.par_iter().zip(&fit.mu))
+        .zip(&fit.theta)
+        .map(|((k, mu), &th)| {
+            let l: Vec<f64> = k
+                .iter()
+                .zip(mu)
+                .map(|(k, m)| ((k + 1.0) / (m + 1.0)).log2())
+                .collect();
+            let mean = l.iter().sum::<f64>() / n;
+            let sd = (l.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+            (k.iter().zip(mu).zip(sf).zip(&l))
+                .map(|(((&k, &m), &s), &lf)| {
+                    let p = negative_binomial_two_sided_p(k, m, 1.0 / th);
+                    (m / s, lf, (lf - mean) / sd.max(1e-12), p)
+                })
+                .collect()
+        })
+        .collect();
+    (0..sf.len())
+        .map(|s| {
+            (per_gene.iter().enumerate())
+                .map(|(g, row)| (g, row[s].0, row[s].1, row[s].2, row[s].3))
+                .collect()
+        })
+        .collect()
+}
 
 /// Null strata: expression quintile x gene-spread (MAD) tercile of `log2(K + 1)`.
 const EXPR_STRATA: usize = 5;
