@@ -547,8 +547,7 @@ fn regression_tests_for_291_locus_agreement_mate_suffix_and_pass2_dist() {
         chrom_id: 0,
         start: 100,
         end: 200,
-        is_spliced: false,
-        edit_distance: 0,
+        ..FragmentLocus::default()
     };
     let mut o_bad = FxHashMap::default();
     o_bad.insert("r1".to_owned(), (0u8, 100u32, 110u32));

@@ -46,6 +46,7 @@ fn mk_loc(start: u32, end: u32, edit_distance: u8) -> FragmentLocus {
         end,
         edit_distance,
         is_spliced: false,
+        ..FragmentLocus::default()
     }
 }
 
@@ -407,6 +408,7 @@ fn gene_quant_index_cross_bin_lookup_and_short_spliced_span_are_exact() {
         end: 250,
         edit_distance: 0,
         is_spliced: true,
+        ..FragmentLocus::default()
     };
     assert_eq!(qidx.lookup_fragment_gene(&short_spl), Some(0));
 }

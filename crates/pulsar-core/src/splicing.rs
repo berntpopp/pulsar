@@ -31,9 +31,12 @@ const MAX_INTRON_LEN: u32 = (1 << 26) - 1;
 
 /// Canonical splice-motif strand tag (`2` bits in [`PackedJunctionKey`]).
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub enum SpliceStrand {
     /// Unstranded or ambiguous motif (`*`).
+    #[default]
     Unknown = 0,
     /// Forward strand (`+`, e.g. `GT-AG` / `GC-AG`).
     Forward = 1,

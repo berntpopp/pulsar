@@ -10,7 +10,7 @@ use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
-use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
+use pulsar_core::config::{LibraryStrand, PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_in_place;
@@ -235,6 +235,11 @@ fn apply_env_switch(key: &str, raw: Option<&str>, v: &mut bool) -> Result<(), St
     Ok(())
 }
 
+fn parse_library_strand(v: &str) -> Result<LibraryStrand, String> {
+    LibraryStrand::parse(v)
+        .ok_or_else(|| format!("invalid --library-strand '{v}' (expected none|forward|reverse)"))
+}
+
 fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) -> Result<(), String> {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("sam");
     let (slot, fmt) = match ext {
@@ -451,6 +456,9 @@ fn apply_one_align_flag(
                 .map_err(|e| format!("invalid --seed: {e}"))?;
         }
         "--rg" => opts.rg_line = Some(next_val(args, i, "--rg")?),
+        "--library-strand" => {
+            opts.config.align.library_strand = parse_library_strand(&next_val(args, i, &flag)?)?;
+        }
         "--pair" => {
             let r1 = PathBuf::from(next_val(args, i, "--pair <r1>")?);
             let r2 = PathBuf::from(next_val(args, i, "--pair <r2>")?);
@@ -883,6 +891,21 @@ mod tests {
             assert!(e.contains("K must be 0 or 1"), "{bad:?}: {e}");
             assert!(v, "a rejected value must not change the switch");
         }
+    }
+
+    #[test]
+    fn library_strand_flag_defaults_to_none_and_rejects_unknown_values() {
+        let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let base = "--fasta r.fa --single 1.fq -o a.sam";
+        let strand = |extra: &str| {
+            parse_align_args(&ws(&format!("{base} {extra}"))).map(|o| o.config.align.library_strand)
+        };
+        assert_eq!(strand(""), Ok(LibraryStrand::Unstranded));
+        assert_eq!(
+            strand("--library-strand reverse"),
+            Ok(LibraryStrand::Reverse)
+        );
+        assert!(strand("--library-strand 2").is_err());
     }
 
     #[test]

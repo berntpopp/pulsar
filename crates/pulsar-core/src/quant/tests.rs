@@ -28,7 +28,44 @@ fn loc(start: u32, end: u32, is_spliced: bool) -> FragmentLocus {
         end,
         edit_distance: 0,
         is_spliced,
+        strand: SpliceStrand::Unknown,
     }
+}
+
+/// `#368`: `GA` (`+`, `10_000..11_000`) and `GB` (`-`, `10_200..11_500`) overlap. A stranded
+/// fragment goes to the same-strand gene even when the antisense one overlaps more, and is
+/// unassigned where only the antisense gene lies; an unstranded fragment keeps max overlap.
+#[test]
+fn stranded_fragment_skips_overlapping_antisense_gene() {
+    let tx = |id: &str, strand, exons| QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons,
+    };
+    let qidx = GeneQuantIndex::build(
+        1,
+        &[
+            tx("GA", SpliceStrand::Forward, vec![(10_000, 11_000)]),
+            tx("GB", SpliceStrand::Reverse, vec![(10_200, 11_500)]),
+        ],
+    );
+    let gene = |start, end, strand| {
+        let l = FragmentLocus {
+            strand,
+            ..loc(start, end, false)
+        };
+        qidx.lookup_fragment_gene(&l)
+            .map(|g| qidx.genes[g as usize].gene_id.as_str())
+    };
+    // 10_900..11_200: 100 bp on GA, 300 bp on GB.
+    assert_eq!(gene(10_900, 11_200, SpliceStrand::Unknown), Some("GB"));
+    assert_eq!(gene(10_900, 11_200, SpliceStrand::Forward), Some("GA"));
+    assert_eq!(gene(10_900, 11_200, SpliceStrand::Reverse), Some("GB"));
+    assert_eq!(gene(11_100, 11_400, SpliceStrand::Unknown), Some("GB"));
+    assert_eq!(gene(11_100, 11_400, SpliceStrand::Forward), None);
 }
 
 #[test]
