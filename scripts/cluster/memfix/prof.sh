@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # run.sh plus a per-thread CPU sampler: every 1 s, `t tid utime+stime(ticks)` for each thread of pulsar
-# into threads.txt (main thread tid == pid), to find serial phases. Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M|1M> (THREADS=n overrides 16, PIDX=<file> the index)
+# into threads.txt (main thread tid == pid), to find serial phases.
+# Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M|1M|deep|ont_cdna|hifi> (THREADS=n overrides 16, PIDX=<file> the index)
+#   deep = CTRL_02..CTRL_05 in one align (~120M pairs); ont_cdna / hifi = that preset's B7 CTRL_01 long reads
 #SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-cpu-43 -o /data/cephfs-1/scratch/groups/scholl/users/poppb_c/memfix/logs/prof_%j.log
 set -euo pipefail
 M=/data/cephfs-1/scratch/groups/scholl/users/poppb_c/memfix
@@ -10,12 +12,20 @@ bin=$1 tag=$2 depth=$3 out=$M/out/$2-$3
 r=$S
 [[ $depth == 10M ]] && r=$M/sub
 [[ $depth == 1M ]] && r=$M/sub1 # head -n 4000000 of sub/R{1,2}.fq.gz
+pairs=(--pair "$r/R1.fq.gz" "$r/R2.fq.gz")
+if [[ $depth == deep ]]; then
+  pairs=()
+  for s in CTRL_02 CTRL_03 CTRL_04 CTRL_05; do pairs+=(--pair "$B/sim/sr/sim/$s/R1.fq.gz" "$B/sim/sr/sim/$s/R2.fq.gz"); done
+fi
+out_sr=(-o "$out/x.bam" --out-fraser "$out/f.tsv" --out-counts "$out/c.tsv" --out-ir "$out/ir.tsv" --out-dog "$out/dog.tsv"
+  --out-vcf "$out/v.vcf" --out-qc "$out/qc.json")
+args=(--preset sr "${pairs[@]}" "${out_sr[@]}")
+[[ $depth == ont_cdna || $depth == hifi ]] && args=(--preset "${depth/_/-}" --long "$B/sim/$depth/sim/CTRL_01/R1.fq.gz"
+  -o "$out/x.sam" --out-phased-vcf "$out/p.vcf" --out-asj "$out/asj.tsv") # same reference and GTF as sr
 rm -rf "$out"; mkdir -p "$out"
 { hostname; lscpu | grep 'Model name'; } >"$out/time.log"
-/usr/bin/time -v -a -o "$out/time.log" "$bin" align --preset sr --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" \
-  --index "${PIDX:-$B/pulsar_idx/sr.pidx}" --threads "${THREADS:-16}" --pair "$r/R1.fq.gz" "$r/R2.fq.gz" -o "$out/x.bam" \
-  --out-fraser "$out/f.tsv" --out-counts "$out/c.tsv" --out-ir "$out/ir.tsv" --out-dog "$out/dog.tsv" \
-  --out-vcf "$out/v.vcf" --out-qc "$out/qc.json" 2>"$out/stderr.txt" &
+/usr/bin/time -v -a -o "$out/time.log" "$bin" align --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" \
+  --index "${PIDX:-$B/pulsar_idx/sr.pidx}" --threads "${THREADS:-16}" "${args[@]}" 2>"$out/stderr.txt" &
 tpid=$!
 t0=$(date +%s.%N)
 p=
