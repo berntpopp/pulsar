@@ -291,16 +291,17 @@ fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
 #[test]
 fn streamed_long_fastq_chunks_match_the_whole_file_and_surface_errors() -> std::io::Result<()> {
     use pulsar_io::{error::IoError, fastq};
+    use std::fmt::Write as _;
     let fq = std::env::temp_dir().join(format!("pulsar_long_stream_{}.fastq", std::process::id()));
-    let body: String = (0..7)
-        .map(|i| {
-            format!(
-                "@r{i}\n{}\n+\n{}\n",
-                "ACGU".repeat(i + 1),
-                "I".repeat(4 * i + 4)
-            )
-        })
-        .collect();
+    let mut body = String::new();
+    for i in 0..7 {
+        let _ = writeln!(
+            body,
+            "@r{i}\n{}\n+\n{}",
+            "ACGU".repeat(i + 1),
+            "I".repeat(4 * i + 4)
+        );
+    }
     fs::write(&fq, &body)?;
     let whole = fastq::read_long_fastq(&fq, None).map_err(std::io::Error::other)?;
     let mut sizes = Vec::new();
