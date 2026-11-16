@@ -7,7 +7,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use pulsar_core::quant::GeneQuantRecord;
-use pulsar_core::quant_outrider::{OutriderConfig, detect_outliers_and_aberrant_samples};
+use pulsar_core::quant_outrider::{
+    OutriderConfig, OutriderNull, detect_outliers_and_aberrant_samples,
+};
 use pulsar_core::splicing::SpliceStrand;
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -30,6 +32,18 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "--min-abs-log2fc" => cfg.min_abs_log2_fc = next_parsed(args, &mut idx, flag)?,
             "--min-median-count" => cfg.min_median_count = next_parsed(args, &mut idx, flag)?,
             "--latent-q" => cfg.latent_q = Some(next_parsed(args, &mut idx, flag)?),
+            "--null" => {
+                cfg.null = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
+                    "t" => OutriderNull::T,
+                    "nb-ml" => OutriderNull::NbMl,
+                    "nb-ml-guard" => OutriderNull::NbMlGuard,
+                    v => {
+                        return Err(CliError::InvalidArgs(format!(
+                            "invalid --null '{v}' (expected t | nb-ml | nb-ml-guard)"
+                        )));
+                    }
+                }
+            }
             spec => {
                 let (name, path) = spec.split_once('=').ok_or_else(|| {
                     CliError::InvalidArgs(format!("expected <sample>=<genes.tsv>, got '{spec}'"))
@@ -190,6 +204,14 @@ mod tests {
             "{got:?}"
         );
         assert_eq!(c.latent_q, Some(4));
+        assert_eq!(c.null, OutriderNull::T);
+        let nb = parse_outrider_args(&args(&["--null", "nb-ml", "-o", "o", "a=a.tsv"]));
+        assert_eq!(nb.ok().map(|a| a.cfg.null), Some(OutriderNull::NbMl));
+        let guard = parse_outrider_args(&args(&["--null", "nb-ml-guard", "-o", "o", "a=a.tsv"]));
+        assert_eq!(
+            guard.ok().map(|a| a.cfg.null),
+            Some(OutriderNull::NbMlGuard)
+        );
     }
 
     #[test]
@@ -199,6 +221,7 @@ mod tests {
         assert!(err(&["-o", "o.tsv", "--max-fdr", "x"]).contains("invalid --max-fdr"));
         assert!(err(&["-o", "o.tsv", "--latent-q", "-1"]).contains("invalid --latent-q"));
         assert!(err(&["-o", "o.tsv", "--min-median-count"]).contains("missing path after"));
+        assert!(err(&["-o", "o.tsv", "--null", "nb"]).contains("invalid --null 'nb'"));
         let bad_spec = err(&["-o", "o.tsv", "a.tsv"]);
         assert!(bad_spec.contains("expected <sample>=<genes.tsv>, got 'a.tsv'"));
     }

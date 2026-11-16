@@ -196,6 +196,59 @@ pub fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
     (integral * h).clamp(0.0, 1.0)
 }
 
+/// Regularized incomplete beta `I_x(a, b)` (DLMF 8.17.22 continued fraction, modified Lentz),
+/// evaluated on the side where the fraction converges fast so small tails keep full precision.
+fn reg_inc_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_front = a * x.ln() + b * (-x).ln_1p() - (ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b));
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (ln_front.exp() * beta_cf(a, b, x) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - ln_front.exp() * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Continued fraction of [`reg_inc_beta`]: `1 / (1 + d1 / (1 + d2 / ...))`, DLMF 8.17.22.
+fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
+    let guard = |val: f64| if val.abs() < 1e-300 { 1e-300 } else { val };
+    let (mut num, mut den) = (1.0, 1.0 / guard(1.0 - (a + b) * x / (a + 1.0)));
+    let mut frac = den;
+    for step in 1..=10_000_u32 {
+        let mf = f64::from(step);
+        let even = mf * (b - mf) * x / ((a + 2.0 * mf - 1.0) * (a + 2.0 * mf));
+        let odd = -(a + mf) * (a + b + mf) * x / ((a + 2.0 * mf) * (a + 2.0 * mf + 1.0));
+        for coef in [even, odd] {
+            den = 1.0 / guard(1.0 + coef * den);
+            num = guard(1.0 + coef / num);
+            frac *= num * den;
+        }
+        if (num * den - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    frac
+}
+
+/// Two-sided negative-binomial tail `min(1, 2 min(P(X <= k), P(X >= k)))` of count `k` under
+/// mean `mu` and dispersion `alpha` (`Var = mu + alpha mu^2`), via `P(X <= k) = I_p(1/alpha, k + 1)`
+/// and `P(X >= k) = I_{1-p}(k, 1/alpha)` with `p = 1 / (1 + alpha mu)`.
+#[must_use]
+pub fn negative_binomial_two_sided_p(k: f64, mu: f64, alpha: f64) -> f64 {
+    let r = 1.0 / alpha;
+    let lower = reg_inc_beta(r, k + 1.0, r / (r + mu));
+    let upper = if k <= 0.0 {
+        1.0
+    } else {
+        reg_inc_beta(k, r, mu / (r + mu))
+    };
+    (2.0 * lower.min(upper)).min(1.0)
+}
+
 /// Compute the two-sided Fisher's exact test p-value for a `2x2` contingency table.
 #[must_use]
 pub fn fisher_exact_two_sided_2x2(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc: u32) -> f64 {
@@ -333,5 +386,26 @@ mod tests {
         assert!((by[0] - 0.004 * (25.0 / 12.0)).abs() < 1e-12);
         assert!((holm[0] - 0.004).abs() < 1e-12 && (holm[1] - 0.06).abs() < 1e-12);
         assert!((gene_holm_min_p(0.002, 10) - 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn negative_binomial_tail_matches_closed_forms() {
+        let close = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-10;
+        // alpha = 1 is geometric: P(X <= k) = 1 - q^(k+1), P(X >= k) = q^k, q = mu / (1 + mu).
+        assert!(close(negative_binomial_two_sided_p(3.0, 1.0, 1.0), 0.25));
+        assert!(close(negative_binomial_two_sided_p(0.0, 1.0, 1.0), 1.0));
+        let far = negative_binomial_two_sided_p(60.0, 1.0, 1.0);
+        assert!(close(far, 2.0_f64.powi(-59)), "{far}");
+        assert!(close(negative_binomial_two_sided_p(0.0, 999.0, 1.0), 2e-3));
+        // r = 2, p = 1/2: P(X = j) = (j + 1) / 2^(j + 2), so P(X >= 5) = 7/64.
+        assert!(close(
+            negative_binomial_two_sided_p(5.0, 2.0, 0.5),
+            14.0 / 64.0
+        ));
+        // alpha -> 0 is Poisson: P(X >= 30 | 10) = 2.509951201527908e-7, P(X <= 1 | 10) = 11 e^-10.
+        let up = negative_binomial_two_sided_p(30.0, 10.0, 1e-7);
+        assert!((up / 5.019_902_403_055_816e-7 - 1.0).abs() < 1e-4, "{up}");
+        let lo = negative_binomial_two_sided_p(1.0, 10.0, 1e-7);
+        assert!((lo / (22.0 * (-10.0_f64).exp()) - 1.0).abs() < 1e-4, "{lo}");
     }
 }
