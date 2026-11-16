@@ -99,6 +99,7 @@ dependencies = [
 name = "pulsar-cli"
 version = "0.21.0"
 dependencies = [
+ "flate2",
  "pulsar-core",
  "pulsar-eval",
  "pulsar-io",

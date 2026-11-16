@@ -122,3 +122,25 @@ fn cli_splice_screen_all_writes_every_tested_cell() {
     assert!(calls.lines().all(|c| all.lines().any(|l| l == c)), "{all}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_splice_screen_gz_output_decompresses_to_the_plain_bytes() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_gz_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_fraser_cohort(&tmp, 100);
+    let run = |name: &str| {
+        let out = tmp.join(name);
+        let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+            .arg("splice-screen")
+            .args(["--all", "-o", &out.display().to_string()])
+            .args(&specs)
+            .output();
+        assert!(o.is_ok_and(|o| o.status.success()));
+        fs::read(&out).unwrap_or_default()
+    };
+    let gz = run("a.tsv.gz");
+    let mut text = Vec::new();
+    let read = std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut text);
+    assert!(read.is_ok() && text == run("a.tsv"));
+    let _ = fs::remove_dir_all(&tmp);
+}
