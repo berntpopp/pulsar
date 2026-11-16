@@ -256,7 +256,7 @@ pub struct CustomGenomeBenchReport {
     pub virtual_windows: usize,
     pub total_seeds: usize,
     pub primary_buckets: usize,
-    pub overflow_buckets: usize,
+    pub hash_records: usize,
     pub index_build_ms: f64,
     pub index_mbp_per_sec: f64,
     pub total_fragments: usize,
@@ -827,8 +827,8 @@ fn build_bench_report(
         vcf_snps,
         virtual_windows: index.virtual_windows.len(),
         total_seeds: index.total_seeds,
-        primary_buckets: index.hash_index.primary.len(),
-        overflow_buckets: index.hash_index.overflow.len(),
+        primary_buckets: index.hash_index.num_buckets(),
+        hash_records: index.hash_index.records.len(),
         index_build_ms,
         index_mbp_per_sec,
         total_fragments: summary.total_fragments,
@@ -903,7 +903,7 @@ impl H9LargeCohortReport {
             s,
             "## 1. Whole-Genome `GRCh38` (`24` Primary Chromosomes) + `GENCODE v46` Index\n\n\
              - **Reference:** `{}` chromosomes (`{}` bp), `{}` GTF transcripts, `{}` virtual splice windows\n\
-             - **Hash Table:** `{}` syncmer seeds (`{}` primary 64B buckets, `{}` overflow buckets)\n\
+             - **Hash Table:** `{}` syncmer seeds (`{}` buckets, `{}` dense records)\n\
              - **Build Speed & Memory:** `{:.2} ms` (`{:.2} Mbp/s`), Peak RSS `{:.1} MiB`\n\n\
              ## 2. `H9A` — NIST GIAB `HG002` (`NA24385`) v4.2.1 `hap.py` + `whatshap compare` Benchmark (`{}` ONT dRNA Replicates)\n\n\
              | Metric | Value |\n|---|---:|\n\
@@ -919,7 +919,7 @@ impl H9LargeCohortReport {
              | `whatshap compare` Switch Errors (`SER`) | `{} / {}` (`{ser:.2}%`) |\n\
              | `ESPRESSO_C` Snapped / `1.1-Pass` Rescued / `ASJ` | `{}` / `{}` / `{}` |\n",
             self.contigs_indexed, self.total_genome_bases, self.gtf_transcripts, self.virtual_windows,
-            self.total_seeds, self.primary_buckets, self.overflow_buckets,
+            self.total_seeds, self.primary_buckets, self.hash_records,
             self.index_build_ms, self.index_mbp_per_sec, self.peak_rss_mib, g.ont_replicates,
             g.ont_total_reads, g.ont_mapped_reads, g.ont_spliced_reads,
             g.external_oracle_verified, g.gate_passed,

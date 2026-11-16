@@ -2,6 +2,7 @@ mod aligner;
 mod aligner_long;
 mod ase_phase;
 mod denovo_junction;
+mod dense_index;
 mod long_seed;
 mod noncanonical;
 mod novel_site;
@@ -558,17 +559,16 @@ fn rna_u_reference_and_windowed_alt_seed_scan_parity() {
         let r = s.2 as usize;
         alt_seq[r..r + 21] != ref_seq[r..r + 21]
     }));
-    let bucket_bits = idx.hash_index.as_view().primary.len().trailing_zeros();
+    let bucket_bits = idx.hash_index.num_buckets().trailing_zeros();
     let oracle_hi = build_hash_index_from_seed_chunks(vec![full_seeds], bucket_bits);
-    let (v1, v2) = (idx.hash_index.as_view(), oracle_hi.as_view());
-    assert_eq!((v1.primary, v1.overflow), (v2.primary, v2.overflow));
+    let oracle = pulsar_core::index_dense::DenseHashIndex::try_from_buckets(oracle_hi.as_view());
+    assert_eq!(Ok(&idx.hash_index), oracle.as_ref());
 }
 
 #[test]
 fn virtual_windows_reject_overlapping_or_abutting_exons_and_emit_only_junction_seeds() {
     use pulsar_core::aligner::{
         IndexContig, IndexTranscript, VIRTUAL_COORD_BASE, VariantSplicedIndex,
-        validate_hash_index_view_chains,
     };
     use pulsar_core::seq::{SYNCMER_K, mix64};
     use pulsar_core::splicing::SpliceStrand;
@@ -602,57 +602,19 @@ fn virtual_windows_reject_overlapping_or_abutting_exons_and_emit_only_junction_s
     }];
     let idx = VariantSplicedIndex::build(&ctg, &[], &good_tx);
     assert_eq!(idx.virtual_windows.len(), 1);
-    let view = idx.hash_index.as_view();
-    assert!(validate_hash_index_view_chains(&view).is_ok());
 
     let (mut has_flank_50bp, mut has_far_120bp) = (false, false);
-    for b in view.primary.iter().chain(view.overflow.iter()) {
-        for rec in b.records {
-            if !rec.is_control() && rec.flat_coord() >= VIRTUAL_COORD_BASE {
-                let raw = rec.flat_coord() - VIRTUAL_COORD_BASE;
-                let (win_id, tpl_pos) = ((raw >> 9) as usize, (raw & 0x1FF) as usize);
-                let c = usize::from(idx.virtual_windows[win_id].segments[1].tpl_offset);
-                let end = tpl_pos + SYNCMER_K;
-                has_flank_50bp |= tpl_pos > c + 20 && tpl_pos <= c + 60;
-                has_far_120bp |= end + 96 < c || tpl_pos > c + 96;
-            }
+    for &rec in &idx.hash_index.records {
+        if rec.flat_coord() >= VIRTUAL_COORD_BASE {
+            let raw = rec.flat_coord() - VIRTUAL_COORD_BASE;
+            let (win_id, tpl_pos) = ((raw >> 9) as usize, (raw & 0x1FF) as usize);
+            let c = usize::from(idx.virtual_windows[win_id].segments[1].tpl_offset);
+            let end = tpl_pos + SYNCMER_K;
+            has_flank_50bp |= tpl_pos > c + 20 && tpl_pos <= c + 60;
+            has_far_120bp |= end + 96 < c || tpl_pos > c + 96;
         }
     }
     assert!(has_flank_50bp && !has_far_120bp);
-}
-
-#[test]
-fn validate_hash_index_view_chains_rejects_oob_and_cyclic_overflow() {
-    use pulsar_core::aligner::{
-        IndexLimitError, PulsarHashIndex, VariantSplicedIndex, validate_hash_index_view_chains,
-    };
-
-    let base = PulsarHashIndex {
-        primary: vec![PulsarHashBucket::EMPTY; 64],
-        overflow: vec![PulsarHashBucket::EMPTY; 2],
-    };
-    let mut bad_pri = base.clone();
-    bad_pri.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 2);
-    assert_eq!(
-        validate_hash_index_view_chains(&bad_pri.as_view()),
-        Err(IndexLimitError::OverflowChainExhausted { index: 2, max: 2 })
-    );
-    assert_eq!(
-        VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], bad_pri, 0).unwrap_err(),
-        IndexLimitError::OverflowChainExhausted { index: 2, max: 2 }
-    );
-    let mut cyclic_ov = base;
-    cyclic_ov.primary[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 0);
-    cyclic_ov.overflow[0].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
-    cyclic_ov.overflow[1].records[7] = PulsarHashRecord::new_chain_bloom(1, 1);
-    assert_eq!(
-        validate_hash_index_view_chains(&cyclic_ov.as_view()),
-        Err(IndexLimitError::OverflowChainExhausted { index: 1, max: 2 })
-    );
-    assert_eq!(
-        VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], cyclic_ov, 0).unwrap_err(),
-        IndexLimitError::OverflowChainExhausted { index: 1, max: 2 }
-    );
 }
 
 #[test]

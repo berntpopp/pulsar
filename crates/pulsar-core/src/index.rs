@@ -10,12 +10,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 pub use crate::aligner::{IndexLimitError, validate_hash_index_view_chains};
 use crate::index_simd;
 
-/// Magic bytes (`"PULSAR\x02\x00"`), 24-bit overflow index limit, and tag repeat cap (`34`).
-pub const PIDX_MAGIC: [u8; 8] = *b"PULSAR\x02\x00";
+/// `.pidx` v3 magic (dense table), legacy v2 magic (64 B buckets), 24-bit overflow limit, tag cap.
+pub const PIDX_MAGIC: [u8; 8] = *b"PULSAR\x03\x00";
+pub const PIDX_MAGIC_V2: [u8; 8] = *b"PULSAR\x02\x00";
 pub const MAX_OVERFLOW_INDEX: u32 = 0x00FF_FFFF;
 pub const MAX_TAG_REPEAT_COPIES: usize = 34;
 
-/// 64-byte cache-line-aligned header for zero-copy `.pidx` memory-mapped index files.
+/// 64 B `.pidx` header; `num_overflow` counts overflow buckets (v2) or dense records (v3).
 #[repr(C, align(64))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct PidxHeader {

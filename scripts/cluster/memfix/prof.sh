@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh plus a per-thread CPU sampler: every 1 s, `t tid utime+stime(ticks)` for each thread of pulsar
-# into threads.txt (main thread tid == pid), to find serial phases. Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M|1M> (THREADS=n overrides 16)
+# into threads.txt (main thread tid == pid), to find serial phases. Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M|1M> (THREADS=n overrides 16, PIDX=<file> the index)
 #SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/prof_%j.log
 set -euo pipefail
 M=$SCRATCH/memfix
@@ -13,7 +13,7 @@ r=$S
 rm -rf "$out"; mkdir -p "$out"
 { hostname; lscpu | grep 'Model name'; } >"$out/time.log"
 /usr/bin/time -v -a -o "$out/time.log" "$bin" align --preset sr --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" \
-  --index "$B/pulsar_idx/sr.pidx" --threads "${THREADS:-16}" --pair "$r/R1.fq.gz" "$r/R2.fq.gz" -o "$out/x.bam" \
+  --index "${PIDX:-$B/pulsar_idx/sr.pidx}" --threads "${THREADS:-16}" --pair "$r/R1.fq.gz" "$r/R2.fq.gz" -o "$out/x.bam" \
   --out-fraser "$out/f.tsv" --out-counts "$out/c.tsv" --out-ir "$out/ir.tsv" --out-dog "$out/dog.tsv" \
   --out-vcf "$out/v.vcf" --out-qc "$out/qc.json" 2>"$out/stderr.txt" &
 tpid=$!

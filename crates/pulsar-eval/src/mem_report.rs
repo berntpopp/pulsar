@@ -54,8 +54,8 @@ pub fn index_component_bytes(l: &LoadedSplicedIndex) -> Vec<(&'static str, usize
         })
         .sum();
     vec![
-        ("hash.primary", size_of_val::<[_]>(&ix.hash_index.primary)),
-        ("hash.overflow", size_of_val::<[_]>(&ix.hash_index.overflow)),
+        ("hash.offsets", size_of_val::<[_]>(&ix.hash_index.offsets)),
+        ("hash.records", size_of_val::<[_]>(&ix.hash_index.records)),
         ("chrom.ref_seq", sum(&|c| c.ref_seq.len())),
         // virtual only: untouched spare capacity is not resident
         (
