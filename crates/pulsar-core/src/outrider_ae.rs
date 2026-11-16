@@ -132,7 +132,7 @@ fn fisher_step(beta: &mut [f64], ridge_dims: usize, obs: &[Obs<'_>]) {
 
 /// Centred `x = ln((k + 1) / s)` rows and their gene means.
 #[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
-fn centred_log(counts: &[Vec<f64>], ln_sf: &[f64]) -> (Vec<Vec<f64>>, Vec<f64>) {
+pub(crate) fn centred_log(counts: &[Vec<f64>], ln_sf: &[f64]) -> (Vec<Vec<f64>>, Vec<f64>) {
     counts
         .par_iter()
         .map(|row| {
@@ -148,7 +148,7 @@ fn centred_log(counts: &[Vec<f64>], ln_sf: &[f64]) -> (Vec<Vec<f64>>, Vec<f64>) 
 }
 
 /// Sample Gram `X^T X` (`n x n`, row-major), summed over fixed gene blocks in block order.
-fn gram(x: &[Vec<f64>], n: usize) -> Vec<f64> {
+pub(crate) fn gram(x: &[Vec<f64>], n: usize) -> Vec<f64> {
     let parts: Vec<Vec<f64>> = x
         .par_chunks(GRAM_BLOCK)
         .map(|block| {
