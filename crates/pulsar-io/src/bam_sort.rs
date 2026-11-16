@@ -1,7 +1,8 @@
 //! Bounded-memory coordinate-sorted BAM writer (external merge sort).
 //!
 //! Pairs are buffered up to `spill_pairs`; each full buffer is coordinate-sorted, encoded and
-//! written as a sorted run (one fast gzip member per 4,096 records) to `<out>.pulsar-sort.<pid>/`.
+//! written as a sorted run (one fast gzip member per 4,096 records) to `<out>.pulsar-sort.<pid>/`
+//! by a Rayon task, while the caller keeps pushing (at most one run in flight).
 //! `finish` k-way merges the runs into the BAM. Records sort by `(chrom, start, global pair index,
 //! is_r2)`, the same key the in-memory writer uses, and are packed into BGZF blocks by the same
 //! rule, so the BAM is byte-identical to one written from a single in-memory batch. The BAM is
@@ -12,11 +13,13 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::index::rayon::{self, Yield, prelude::*};
 
 use crate::bam_merge::merge_runs;
 use crate::bam_min::{
@@ -62,18 +65,54 @@ impl Drop for PartialBam {
     }
 }
 
-/// Sorted runs on disk; the directory is removed when this is dropped (finish, error or panic).
+/// Sorted runs on disk; the directory is removed when this is dropped (finish, error or panic),
+/// after the run still being written (if any) is done.
 #[derive(Debug)]
 struct SpillDir {
     dir: PathBuf,
     runs: Vec<PathBuf>,
     next_index: u64,
+    in_flight: Option<Receiver<io::Result<()>>>,
+}
+
+impl SpillDir {
+    /// Wait for the run being written; a worker thread runs other Rayon jobs meanwhile (the run's
+    /// own task among them, so this cannot deadlock a 1-thread pool).
+    fn wait(&mut self) -> io::Result<()> {
+        let Some(rx) = self.in_flight.take() else {
+            return Ok(());
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(res) => return res,
+                Err(TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("BAM spill: the run writer stopped"));
+                }
+                Err(TryRecvError::Empty) => {
+                    if rayon::yield_now() != Some(Yield::Executed) {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for SpillDir {
     fn drop(&mut self) {
+        let _ = self.wait();
         let _ = std::fs::remove_dir_all(&self.dir); // best effort; NotFound when nothing spilled
     }
+}
+
+/// One full buffer on its way to run file `path`, starting at global pair index `base`.
+struct RunJob {
+    pairs: Vec<FastqPair>,
+    mates: Vec<MatePair>,
+    base: u64,
+    rg_id: Option<String>,
+    dir: PathBuf,
+    path: PathBuf,
 }
 
 impl SortingBamWriter {
@@ -103,6 +142,7 @@ impl SortingBamWriter {
                 dir: spill_dir_for(path),
                 runs: Vec::new(),
                 next_index: 0,
+                in_flight: None,
             },
             partial,
         })
@@ -119,7 +159,7 @@ impl SortingBamWriter {
         self.pairs.append(pairs);
         self.mates.extend_from_slice(mates);
         if self.pairs.len() >= self.spill_pairs {
-            self.spill_run()?;
+            self.spill_run(true)?;
         }
         Ok(())
     }
@@ -130,8 +170,8 @@ impl SortingBamWriter {
         if self.spill.runs.is_empty() {
             self.out.write_chunk(&self.pairs, &self.mates)?;
         } else {
-            self.spill_run()?;
-            (self.pairs, self.mates) = (Vec::new(), Vec::new()); // free the buffer before the merge
+            self.spill_run(false)?;
+            self.spill.wait()?;
             merge_runs(&self.spill.runs, &mut self.out)?;
         }
         let Self {
@@ -148,39 +188,57 @@ impl SortingBamWriter {
         Ok((sha, bytes))
     }
 
-    /// Sort the buffer, write it as run `k` (`[key][len][BAM record]` per record) and clear it.
-    fn spill_run(&mut self) -> io::Result<()> {
+    /// Move the buffer out as run `k` (`[key][len][BAM record]` per record): written by a Rayon
+    /// task (`background`) or here. A failed run fails `finish` (its merge cannot open or decode it).
+    fn spill_run(&mut self, background: bool) -> io::Result<()> {
         if self.pairs.is_empty() {
             return Ok(());
         }
-        let path = self
-            .spill
-            .dir
-            .join(format!("run_{}", self.spill.runs.len()));
-        self.write_run(&path).map_err(|e| with_path(&path, &e))?;
-        // Listed only once complete: a failed spill keeps its pairs buffered, so a retry cannot duplicate them.
-        self.spill.runs.push(path);
-        self.spill.next_index += u64::try_from(self.pairs.len()).map_err(io::Error::other)?;
-        self.pairs.clear();
-        self.mates.clear();
+        self.spill.wait()?; // one run in flight: at most one extra buffer in memory
+        let cap = if background { self.spill_pairs } else { 0 };
+        let job = RunJob {
+            pairs: std::mem::replace(&mut self.pairs, Vec::with_capacity(cap)),
+            mates: std::mem::replace(&mut self.mates, Vec::with_capacity(cap)),
+            base: self.spill.next_index,
+            rg_id: self.rg_id.clone(),
+            dir: self.spill.dir.clone(),
+            path: self
+                .spill
+                .dir
+                .join(format!("run_{}", self.spill.runs.len())),
+        };
+        self.spill.next_index += u64::try_from(job.pairs.len()).map_err(io::Error::other)?;
+        self.spill.runs.push(job.path.clone());
+        if !background {
+            return job.write();
+        }
+        let (tx, rx) = sync_channel(1);
+        rayon::spawn(move || drop(tx.send(job.write())));
+        self.spill.in_flight = Some(rx);
         Ok(())
     }
+}
 
-    fn write_run(&self, path: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(&self.spill.dir)?;
-        let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(File::create(path)?));
-        let data = (self.pairs.as_slice(), self.mates.as_slice());
-        let (base, rg) = (self.spill.next_index, self.rg_id.as_deref());
-        for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
-            for bytes in sup
-                .par_chunks(GROUP)
-                .map(|c| encode_run_group(c, data, base, rg))
-                .collect::<io::Result<Vec<_>>>()?
-            {
-                w.write_all(&bytes)?;
+impl RunJob {
+    /// Sort, encode and write the run; the buffer is freed here, off the caller's thread.
+    fn write(self) -> io::Result<()> {
+        let res = (|| {
+            std::fs::create_dir_all(&self.dir)?;
+            let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(File::create(&self.path)?));
+            let data = (self.pairs.as_slice(), self.mates.as_slice());
+            let (base, rg) = (self.base, self.rg_id.as_deref());
+            for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
+                for bytes in sup
+                    .par_chunks(GROUP)
+                    .map(|c| encode_run_group(c, data, base, rg))
+                    .collect::<io::Result<Vec<_>>>()?
+                {
+                    w.write_all(&bytes)?;
+                }
             }
-        }
-        w.flush()
+            w.flush()
+        })();
+        res.map_err(|e| with_path(&self.path, &e))
     }
 }
 
@@ -370,6 +428,21 @@ mod tests {
     }
 
     #[test]
+    fn background_runs_finish_in_a_one_thread_pool() -> io::Result<()> {
+        // The only worker waits for its own spawned run task: it must run it, not block on it.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .map_err(io::Error::other)?;
+        let (a, b) = (tmp("pool1"), tmp("pool1_ref"));
+        let got = pool.install(|| write_sorted(&a, 3))?;
+        let want = write_sorted(&b, 1_000)?;
+        let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
+        assert_eq!(got, want);
+        Ok(())
+    }
+
+    #[test]
     fn spilled_output_is_coordinate_sorted_with_so_coordinate_header() -> io::Result<()> {
         let p = tmp("order");
         let bam = write_sorted(&p, 2)?;
@@ -447,6 +520,7 @@ mod tests {
             "concurrent writers get their own runs"
         );
         w.push(&mut pairs.clone(), &mates)?;
+        w.spill.wait()?; // the run is written by a Rayon task
         drop(other);
         assert!(
             w.spill.dir.exists(),
@@ -465,6 +539,7 @@ mod tests {
         for (p, m) in pairs.chunks(4).zip(mates.chunks(4)) {
             w.push(&mut p.to_vec(), m)?;
         }
+        w.spill.wait()?;
         let run = w.spill.dir.join("run_1");
         let bytes = std::fs::read(&run)?;
         std::fs::write(&run, &bytes[..bytes.len() >> 1])?;
@@ -494,6 +569,7 @@ mod tests {
         let mut w =
             SortingBamWriter::create(&p, &contigs(), (None, None), 2).map_err(io::Error::other)?;
         w.push(&mut pairs.clone(), &mates)?;
+        w.spill.wait()?;
         let dir = w.spill.dir.clone();
         assert!(dir.exists(), "runs spilled");
         assert!(

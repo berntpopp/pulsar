@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use flate2::bufread::MultiGzDecoder;
 
-use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::index::rayon::{self, prelude::*};
 
 use crate::bam_min::BgzfPacker;
 use crate::bam_sort::{BamOut, GROUP, GROUPS_PER_WRITE, with_path};
@@ -129,8 +129,8 @@ impl RunCursor {
 }
 
 /// K-way merge of sorted runs into `out`, packed in 4,096-record groups like the in-memory path.
-/// Each run is inflated on its own thread, and each batch of groups is BGZF-compressed while the
-/// next one is merged; groups are packed and written in order, so the bytes do not change.
+/// Each run is inflated on its own thread; batch k+1 is merged while batch k is BGZF-compressed and
+/// batch k-1 is written. Groups are packed and written in order, so the bytes do not change.
 // ponytail: one open file + 1 MiB buffer + thread per run (one run per 1M pairs); past ~1,000 runs
 // (1B pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
 pub(crate) fn merge_runs(runs: &[PathBuf], out: &mut BamOut) -> io::Result<()> {
@@ -144,29 +144,38 @@ pub(crate) fn merge_runs(runs: &[PathBuf], out: &mut BamOut) -> io::Result<()> {
         let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
             .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
             .collect();
-        let mut pending = Vec::new();
+        // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
+        let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
+        let (mut pending, mut compressed): (_, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
         loop {
-            let (batch, blocks) = pulsar_core::index::rayon::join(
-                || fill_groups(&mut heap, &mut cursors),
-                || compress_groups(&pending),
+            let (batch, (blocks, written)) = rayon::join(
+                || fill_groups(&mut heap, &mut cursors, n_groups),
+                || {
+                    rayon::join(
+                        || compress_groups(&pending),
+                        || compressed.iter().try_for_each(|b| out.write_raw(b)),
+                    )
+                },
             );
-            blocks?.iter().try_for_each(|b| out.write_raw(b))?;
+            written?;
+            compressed = blocks?;
             pending = batch?;
             if pending.is_empty() {
-                return Ok(());
+                return compressed.iter().try_for_each(|b| out.write_raw(b));
             }
         }
     })
 }
 
-/// Pop records in key order into up to [`GROUPS_PER_WRITE`] full groups (fewer, plus the partial
-/// last group, once the runs are exhausted).
+/// Pop records in key order into up to `n_groups` full groups (fewer, plus the partial last group,
+/// once the runs are exhausted).
 fn fill_groups(
     heap: &mut BinaryHeap<Reverse<(RunKey, usize)>>,
     cursors: &mut [RunCursor],
+    n_groups: usize,
 ) -> io::Result<Vec<Group>> {
-    let (mut groups, mut cur) = (Vec::with_capacity(GROUPS_PER_WRITE), Group::default());
-    while groups.len() < GROUPS_PER_WRITE
+    let (mut groups, mut cur) = (Vec::with_capacity(n_groups), Group::default());
+    while groups.len() < n_groups
         && let Some(Reverse((_, k))) = heap.pop()
     {
         let c = &mut cursors[k];

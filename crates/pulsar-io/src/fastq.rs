@@ -192,13 +192,48 @@ where
 {
     let (tx1, rx1) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
     let (tx2, rx2) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
+    let (tx_c, rx_c) = std::sync::mpsc::sync_channel::<Result<Vec<FastqPair>, IoError>>(1);
+    let (tx_back, rx_back) = std::sync::mpsc::sync_channel::<Vec<FastqPair>>(2);
     let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
     std::thread::scope(|s| {
-        // R1 and R2 are inflated and parsed on their own threads so reading overlaps alignment.
+        // R1 and R2 are inflated and parsed on their own threads, and paired into chunks on a
+        // third, so reading (and freeing used chunks) overlaps alignment.
         s.spawn(move || produce_r1_batches(r1_path, batch_cap, max_pairs, &tx1));
         s.spawn(move || produce_r1_batches(r2_path, batch_cap, max_pairs, &tx2));
-        pair_mate_batches(r1_path, chunk_size.max(1), (rx1, rx2), &mut on_chunk)
+        s.spawn(move || {
+            let mut send = |c: &mut Vec<FastqPair>| -> Result<(), IoError> {
+                let mut full = rx_back
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(batch_cap));
+                full.clear(); // drops the pairs of a used chunk here
+                std::mem::swap(c, &mut full);
+                tx_c.send(Ok(full))
+                    .map_err(|_| fq_err(r1_path, "FASTQ consumer stopped"))
+            };
+            if let Err(e) = pair_mate_batches(r1_path, chunk_size.max(1), (rx1, rx2), &mut send) {
+                let _ = tx_c.send(Err(e)); // nobody listens if the consumer stopped first
+            }
+        });
+        consume_chunks(rx_c, &tx_back, &mut on_chunk)
     })
+}
+
+/// Hand each paired chunk to `on_chunk` in order and return its buffer to the pairing thread.
+fn consume_chunks<E, F>(
+    rx: std::sync::mpsc::Receiver<Result<Vec<FastqPair>, IoError>>,
+    back: &std::sync::mpsc::SyncSender<Vec<FastqPair>>,
+    on_chunk: &mut F,
+) -> Result<(), E>
+where
+    E: From<IoError>,
+    F: FnMut(&mut Vec<FastqPair>) -> Result<(), E>,
+{
+    for res in rx {
+        let mut chunk = res?;
+        on_chunk(&mut chunk)?;
+        let _ = back.try_send(chunk); // full or closed: drop it here instead
+    }
+    Ok(())
 }
 
 fn read_r1_batch(
