@@ -1,6 +1,7 @@
 //! Implementation of `pulsar index` and streaming `pulsar align` subcommands (`#16`, `#17`, `#19`).
 // loc-allow: align CLI subcommand and argument parser
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,9 @@ use pulsar_core::config::{LibraryStrand, PhasingParams, PulsarConfig, PulsarPres
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_in_place;
-use pulsar_core::splice_refine::refine_long_alignments;
+use pulsar_core::splice_refine::{
+    FusionCandidate, refine_long_alignments, refine_long_cohort_splicing,
+};
 use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
@@ -23,6 +26,10 @@ use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 use pulsar_io::partial_file::PartialFile;
 use pulsar_io::sha_writer::Sha256Writer;
+
+use crate::cmd_align_fusion::{
+    FUSION_BP_TOL, cluster_fusions, format_fusion_tsv, format_supplementary, sa_tags_by_read,
+};
 
 use crate::provenance::{
     DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, still_valid,
@@ -91,6 +98,9 @@ pub(crate) struct AlignOpts {
     pub(crate) out_vcf: Option<PathBuf>,
     pub(crate) out_phased_vcf: Option<PathBuf>,
     pub(crate) out_asj: Option<PathBuf>,
+    pub(crate) out_fusions: Option<PathBuf>,
+    /// `--fusion-min-reads` (default 2 when unset).
+    pub(crate) fusion_min_reads: Option<usize>,
 }
 
 fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -390,6 +400,12 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
                 .to_owned(),
         );
     }
+    if opts.out_fusions.is_some() && opts.long_fqs.is_empty() {
+        return Err("--out-fusions requires --long mode".to_owned());
+    }
+    if opts.fusion_min_reads.is_some() && opts.out_fusions.is_none() {
+        return Err("--fusion-min-reads requires --out-fusions <out.tsv>".to_owned());
+    }
     let has_sr_outs = has_sr_outputs(opts);
     if !opts.long_fqs.is_empty() && has_sr_outs {
         return Err("--out-fraser, --out-counts, --out-bedgraph, --out-exon-counts, --out-ir, --out-dog, and --out-qc require short-read (--pair/--single) mode".to_owned());
@@ -404,7 +420,8 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
         || opts.out_cram.is_some()
         || has_sr_outs
         || opts.out_phased_vcf.is_some()
-        || opts.out_asj.is_some())
+        || opts.out_asj.is_some()
+        || opts.out_fusions.is_some())
     {
         let stdout_p = PathBuf::from("/dev/stdout");
         opts.out_sam = Some(stdout_p.clone());
@@ -427,6 +444,12 @@ fn assign_explicit_align_out(opts: &mut AlignOpts, flag: &str, p: PathBuf) -> Re
     opts.out_alignment.get_or_insert_with(|| p.clone());
     *slot = Some(p);
     Ok(())
+}
+
+fn min_reads_arg(args: &[String], i: &mut usize) -> Result<usize, String> {
+    let v = next_val(args, i, "--fusion-min-reads")?;
+    let n = v.parse::<usize>().ok().filter(|&n| n >= 1);
+    n.ok_or_else(|| "--fusion-min-reads must be an integer >= 1".to_owned())
 }
 
 fn apply_one_align_flag(
@@ -486,6 +509,8 @@ fn apply_one_align_flag(
             opts.out_phased_vcf = Some(PathBuf::from(next_val(args, i, &flag)?));
         }
         "--out-asj" => opts.out_asj = Some(PathBuf::from(next_val(args, i, &flag)?)),
+        "--out-fusions" => opts.out_fusions = Some(PathBuf::from(next_val(args, i, &flag)?)),
+        "--fusion-min-reads" => opts.fusion_min_reads = Some(min_reads_arg(args, i)?),
         "--primary-only" => opts.primary_only = true,
         "--low-mem" => opts.low_mem = true,
         "--two-pass" => opts.two_pass = true,
@@ -511,6 +536,7 @@ fn prepare_align_output_paths(opts: &AlignOpts) -> Result<Vec<&Path>, EvalError>
         opts.out_dog.as_deref(),
         opts.out_qc.as_deref(),
         opts.out_asj.as_deref(),
+        opts.out_fusions.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -649,7 +675,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
     )?;
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
-    let (mut reads, mut alns, spill) = read_and_align_long(opts, &loaded.index)?;
+    let (mut reads, mut alns, mut spill) = read_and_align_long(opts, &loaded.index)?;
     if pulsar_eval::mem_report::enabled() {
         let held = long_retained_bytes(&reads, &alns);
         pulsar_eval::mem_report::log_rss(&format!("long: after align ({held} B reads+alns)"));
@@ -665,8 +691,8 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         eff_cfg.phasing.min_alt_count = 1;
     }
     let seqs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
-    // Fusion/circRNA calls are not emitted by `align --long`, so skip that read-only re-alignment (#338).
-    let _ = refine_long_alignments(&loaded.index, &seqs, &mut alns);
+    let fusions =
+        refine_long_and_call_fusions(opts, &loaded.index, &seqs, &mut alns, spill.as_mut())?;
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
         let pcfg = eff_cfg.phasing.to_phasing_config();
         let ph_rep = phase_long_alignments_in_place(&loaded.index, &mut reads, &mut alns, &pcfg);
@@ -686,13 +712,59 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
             out_path,
             &loaded.index.chroms,
             (&reads, spill),
-            &alns,
+            (&alns, &sa_tags_by_read(&fusions, reads.len())),
             (&eff_cfg, opts.rg_line.as_deref()),
         )
         .map_err(|e| map_file_err(out_path, e))?;
         sam_digest = written_digest_entry(out_path, digest);
     }
     Ok((eff_cfg, sam_digest.into_iter().collect()))
+}
+
+/// Stages 1-3 of the long-read refinement; with `--out-fusions` also the fusion detector (#364),
+/// whose clustered calls go to the TSV; returns the calls of reads in a reported row (for `SA:Z`).
+fn refine_long_and_call_fusions(
+    opts: &AlignOpts,
+    index: &VariantSplicedIndex,
+    seqs: &[&[u8]],
+    alns: &mut [Option<LongReadAlignment>],
+    spill: Option<&mut File>,
+) -> Result<Vec<FusionCandidate>, EvalError> {
+    let (Some(tsv_p), Some(spill)) = (&opts.out_fusions, spill) else {
+        // Without --out-fusions skip the read-only fusion re-alignment (#338).
+        let _ = refine_long_alignments(index, seqs, alns);
+        return Ok(Vec::new());
+    };
+    let mut fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
+    let rows = cluster_fusions(&fusions, FUSION_BP_TOL, opts.fusion_min_reads.unwrap_or(2));
+    let wanted: BTreeSet<usize> = rows.iter().flat_map(|r| r.reads.iter().copied()).collect();
+    let ids = read_spill_ids(spill, &wanted).map_err(|e| map_file_err(tsv_p, e))?;
+    let tsv = format_fusion_tsv(&rows, &index.chroms, &ids);
+    fs::write(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
+    fusions.retain(|f| wanted.contains(&f.read_idx));
+    Ok(fusions)
+}
+
+/// Ids of the `wanted` reads (by input index) from one pass over the id/quality spill.
+fn read_spill_ids(
+    spill: &mut File,
+    wanted: &BTreeSet<usize>,
+) -> io::Result<BTreeMap<usize, String>> {
+    let mut out = BTreeMap::new();
+    let Some(&last) = wanted.last() else {
+        return Ok(out);
+    };
+    spill.rewind()?;
+    let mut r = BufReader::with_capacity(1 << 20, &mut *spill);
+    let (mut id, mut qual) = (Vec::new(), Vec::new());
+    for i in 0..=last {
+        next_spill_field(&mut r, &mut id)?;
+        next_spill_field(&mut r, &mut qual)?;
+        if wanted.contains(&i) {
+            out.insert(i, String::from_utf8_lossy(&id).into_owned());
+        }
+    }
+    Ok(out)
 }
 
 type LongAligned = (Vec<Vec<u8>>, Vec<Option<LongReadAlignment>>, Option<File>);
@@ -705,7 +777,8 @@ fn read_and_align_long(
     index: &VariantSplicedIndex,
 ) -> Result<LongAligned, EvalError> {
     let (mut reads, mut alns) = (Vec::new(), Vec::new());
-    let sam = opts.out_sam.as_deref();
+    // The spill also serves the --out-fusions read ids (#364).
+    let sam = opts.out_sam.as_deref().or(opts.out_fusions.as_deref());
     let spill_err = |e| map_file_err(sam.unwrap_or(Path::new("-")), e);
     let mut spill = sam.map(open_id_qual_spill).transpose().map_err(spill_err)?;
     for fq_path in &opts.long_fqs {
@@ -786,7 +859,7 @@ fn write_long_sam_file(
     out_path: &Path,
     contigs: &[IndexedChrom],
     (reads, mut spill): (&[Vec<u8>], File),
-    alns: &[Option<LongReadAlignment>],
+    (alns, sa_tags): (&[Option<LongReadAlignment>], &[Option<&str>]),
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<(String, u64)> {
     // Written to `<out>.partial` and renamed when complete, so a failed run leaves no SAM (#371).
@@ -807,15 +880,15 @@ fn write_long_sam_file(
     writer.write_all(hdr.as_bytes())?;
     let rg_id = rg_line.and_then(extract_rg_id);
     let (mut id, mut qual) = (Vec::new(), Vec::new());
-    for (seq, aln) in reads.iter().zip(alns.iter()) {
+    for (i, (seq, aln)) in reads.iter().zip(alns.iter()).enumerate() {
         next_spill_field(&mut spill, &mut id)?;
         next_spill_field(&mut spill, &mut qual)?;
         write_long_sam_line(
             &mut writer,
             (&String::from_utf8_lossy(&id), seq, &qual),
             aln.as_ref(),
-            contigs,
-            rg_id.as_deref(),
+            (contigs, rg_id.as_deref()),
+            sa_tags.get(i).copied().flatten(),
         )?;
     }
     let (file, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
@@ -830,8 +903,8 @@ fn write_long_sam_line<W: Write>(
     w: &mut W,
     read: (&str, &[u8], &[u8]),
     aln: Option<&LongReadAlignment>,
-    contigs: &[IndexedChrom],
-    rg_id: Option<&str>,
+    (contigs, rg_id): (&[IndexedChrom], Option<&str>),
+    sa_tag: Option<&str>,
 ) -> io::Result<()> {
     let (qname, seq, qual) = read;
     let line = if let Some(a) = aln {
@@ -848,10 +921,17 @@ fn write_long_sam_line<W: Write>(
         };
         format!("{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}\tNH:i:0")
     };
-    match rg_id.filter(|s| !s.is_empty()) {
-        Some(id) => writeln!(w, "{line}\tRG:Z:{id}"),
-        None => writeln!(w, "{line}"),
+    let rg = rg_id
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("\tRG:Z:{id}"))
+        .unwrap_or_default();
+    if let Some(sa) = sa_tag
+        && let Some(supp) = format_supplementary(&line, sa)
+    {
+        writeln!(w, "{line}\t{sa}{rg}")?;
+        return writeln!(w, "{supp}{rg}");
     }
+    writeln!(w, "{line}{rg}")
 }
 
 #[cfg(test)]
@@ -868,7 +948,7 @@ mod tests {
             &out,
             &[],
             (&[], spill),
-            &[],
+            (&[], &[]),
             (&PulsarConfig::default(), None),
         )?;
         let partial = PathBuf::from(format!("{}.partial", out.display()));
@@ -915,6 +995,9 @@ mod tests {
             "--fasta r.fa --pair 1.fq 2.fq --out-phased-vcf p.vcf",
             "--fasta r.fa --single 1.fq --out-phased-vcf p.vcf",
             "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
+            "--fasta r.fa --single 1.fq --out-fusions f.tsv",
+            "--fasta r.fa --long l.fq --fusion-min-reads 2",
+            "--fasta r.fa --long l.fq --out-fusions f.tsv --fusion-min-reads 0",
             "--fasta r.fa --long l.fq --out-fraser f.tsv",
             "--fasta r.fa --long l.fq --out-counts c.tsv",
             "--fasta r.fa --long l.fq --out-bedgraph b.bg",

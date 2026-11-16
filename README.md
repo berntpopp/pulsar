@@ -68,6 +68,8 @@ Short-read `.bam` output is always coordinate-sorted (`SO:coordinate`) with boun
 
 Short-read SAM/BAM records carry `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced) and, with `--vcf`, `HP:i`/`PS:i` in the WhatsHap/IGV/DeepVariant sense: `HP:i:1`/`2` is the haplotype whose phased het alleles the mate carries, `PS:i` its VCF phase set (`FORMAT/PS`; `1` when the VCF has none). No `HP` is written when the mate covers no informative phased het, carries alleles of both haplotypes, or spans two phase sets; unphased (`0/1`) hets never set `HP`. PULSAR's own `--out-cram` stores `HP` but not `PS`.
 
+Long-read fusion calls (`#364`, opt-in): `pulsar align --long <reads.fq> --out-fusions <out.tsv> [--fusion-min-reads <N>]` runs the split-read fusion detector (off by default to save CPU). A read is a candidate when its clipped tail (`>= 35` bp, not poly-A/T) re-aligns with MAPQ `>= 20` within 30 bp of the split to another contig, the opposite strand, or `> 500` kb away. Candidates with the same contigs and strands whose breakpoints are within 10 bp on both sides are joined by single linkage into one call, and calls with fewer than `--fusion-min-reads` reads (default 2) are dropped. The TSV has one row per call, sorted by contig index and position: `chrom_a  bp_a_0b  strand_a  chrom_b  bp_b_0b  strand_b  n_reads  read_ids` (0-based lower-median breakpoints, `a` = 5' partner, `read_ids` comma-separated in input order). With a SAM output, the primary of each read in a reported call gets `SA:Z` and is followed by one supplementary record (flag `0x800`, `SEQ`/`QUAL` `*`) whose `SA:Z` points back at the primary. Without `--out-fusions` the SAM is unchanged.
+
 ---
 
 ## 4. Benchmark Status & Resolved Audit Contradictions (`#6`–`#12`)
