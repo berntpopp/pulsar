@@ -1,11 +1,15 @@
 //! `#365` junction-recall switches: each changes the targeted case and is a no-op when off.
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_read,
+    AlignConfig, IndexContig, IndexTranscript, LongReadAlignment, VariantSplicedIndex,
+    align_long_read,
 };
+use pulsar_core::splice_refine::refine_long_alignments;
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+
+use crate::aligner_long::{jn, make_aln, sp};
 
 fn rand_seq(seed: u64, n: usize) -> Vec<u8> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -79,4 +83,48 @@ fn neutral_rank_prefers_better_aligning_unannotated_locus() {
     let (index, read) = paralog_fixture(&[]);
     let same = align_long_read(&index, &read, &cfg).expect("maps");
     assert!(same.chrom_id == 1 && same.mapq < 60, "{same:?}");
+}
+
+/// 12 kb reference: `(1_600, 9_000)` is non-canonical (`AA..CC`), `(1_500, 9_500)` canonical.
+fn lone_fixture() -> (VariantSplicedIndex, Vec<u8>) {
+    let mut r = rand_seq(0x3653, 12_000);
+    r[1_600..1_602].copy_from_slice(b"AA");
+    r[8_998..9_000].copy_from_slice(b"CC");
+    r[1_500..1_502].copy_from_slice(b"GT");
+    r[9_498..9_500].copy_from_slice(b"AG");
+    let ctg = IndexContig {
+        name: "chr1".into(),
+        seq: r.clone(),
+    };
+    (VariantSplicedIndex::build(&[ctg], &[], &[]), r)
+}
+
+fn refine(cfg: &AlignConfig, reads: &[Vec<u8>], alns: &[LongReadAlignment]) -> Vec<usize> {
+    let (index, _) = lone_fixture();
+    let mut alns: Vec<Option<LongReadAlignment>> = alns.iter().cloned().map(Some).collect();
+    let _ = refine_long_alignments(&index, reads, &mut alns, cfg);
+    alns.iter().flatten().map(|a| a.junctions.len()).collect()
+}
+
+/// Long reads: a 1-read non-canonical junction with nothing within 10 bp is soft-clipped away; a
+/// canonical one, a 2-read one, and everything when off are kept.
+#[test]
+fn drop_lone_noncanon_clips_only_unsupported_noncanonical_junctions() {
+    let (_, r) = lone_fixture();
+    let read = |d: usize, a: usize| [&r[1_000..d], &r[a..a + 120]].concat();
+    let lone = make_aln(
+        vec![sp(1_000, 1_600), sp(9_000, 9_120)],
+        vec![jn(1_600, 9_000)],
+    );
+    let canon = make_aln(
+        vec![sp(1_000, 1_500), sp(9_500, 9_620)],
+        vec![jn(1_500, 9_500)],
+    );
+    let cfg = on(|c| c.junction.drop_lone_noncanon = true);
+    let reads = [read(1_600, 9_000), read(1_500, 9_500)];
+    let alns = [lone.clone(), canon];
+    assert_eq!(refine(&AlignConfig::default(), &reads, &alns), [1, 1]);
+    assert_eq!(refine(&cfg, &reads, &alns), [0, 1]);
+    let pair = [read(1_600, 9_000), read(1_600, 9_000)];
+    assert_eq!(refine(&cfg, &pair, &[lone.clone(), lone]), [1, 1]);
 }

@@ -117,7 +117,7 @@ pub fn align_long_batch_with_cigar<S: AsRef<[u8]> + Sync>(
         .map(|r| align_long_read_core(index, r.as_ref(), cfg, emit_cigar))
         .collect();
     // The fusion/circRNA report is not returned, so skip its read-only re-alignment (#360, as #338).
-    let _ = refine_long_alignments(index, reads, &mut alignments);
+    let _ = refine_long_alignments(index, reads, &mut alignments, cfg);
     let summary = summarize_long_alignments(reads.len(), &alignments, cfg);
     (summary, alignments)
 }
