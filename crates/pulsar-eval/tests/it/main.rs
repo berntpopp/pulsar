@@ -646,7 +646,7 @@ fn low_mem_mode_thins_non_exonic_seeds_and_preserves_spliced_alignment() {
     };
     use pulsar_core::seq::PackedRead2Bit;
     use pulsar_core::splicing::SpliceStrand;
-    use pulsar_io::hugepage::{read_pidx_chrom_planes, read_pidx_tables, write_pidx_raw_tables};
+    use pulsar_io::hugepage::{read_pidx_chrom_planes, read_pidx_tables, write_pidx_with_meta};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -688,13 +688,13 @@ fn low_mem_mode_thins_non_exonic_seeds_and_preserves_spliced_alignment() {
         idx_low.total_seeds as u64,
         idx_low.virtual_windows.len() as u64,
     );
-    let (pri_ref, ov_ref) = (&idx_low.hash_index.primary, &idx_low.hash_index.overflow);
-    write_pidx_raw_tables(&tmp_pidx, pri_ref, ov_ref, &[&blk0], counts).expect("write pidx");
-    let (hdr, pri, ov) = read_pidx_tables(&tmp_pidx).expect("read pidx");
+    let view = idx_low.hash_index.as_view();
+    write_pidx_with_meta(&tmp_pidx, view, &[&blk0], counts, &[]).expect("write pidx");
+    let (hdr, dense) = read_pidx_tables(&tmp_pidx).expect("read pidx");
     let r_planes = read_pidx_chrom_planes(&tmp_pidx, &[blk0.len()]).expect("read planes");
     assert_eq!(
-        (hdr.total_seeds, &pri, &ov, &r_planes[0]),
-        (counts.0, pri_ref, ov_ref, &idx_low.chroms[0].blocks)
+        (hdr.total_seeds, &dense, &r_planes[0]),
+        (counts.0, &idx_low.hash_index, &idx_low.chroms[0].blocks)
     );
     let _ = std::fs::remove_file(&tmp_pidx);
 }

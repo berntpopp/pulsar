@@ -5,7 +5,8 @@ use super::{AlignScratch, MAX_SEED_OCCURRENCES};
 use crate::aligner::{
     VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
 };
-use crate::index::{ProbeQuery, probe_query_into};
+use crate::index::ProbeQuery;
+use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
 use crate::seq::{PackedRead2Bit, extract_2bit_syncmers_into};
 
 pub(super) fn collect_seed_hits(
@@ -22,15 +23,24 @@ pub(super) fn collect_seed_hits(
         return;
     }
     let view = index.hash_index.as_view();
-    let n_pri = view.primary.len();
+    let n_b = view.num_buckets();
+    // Two dependent loads per seed (offsets, then records): prefetch each level for all seeds.
     for sm in &scratch.syncmers {
-        let pq = ProbeQuery::new(sm.canonical_hash, 0, true);
-        crate::index_simd::prefetch_bucket(&view.primary[pq.bucket_index(n_pri)]);
+        prefetch_dense_offsets(
+            view,
+            ProbeQuery::new(sm.canonical_hash, 0, true).bucket_index(n_b),
+        );
+    }
+    for sm in &scratch.syncmers {
+        prefetch_dense_run(
+            view,
+            ProbeQuery::new(sm.canonical_hash, 0, true).bucket_index(n_b),
+        );
     }
     for (sm_idx, sm) in scratch.syncmers.iter().enumerate() {
         scratch.raw_hits.clear();
         let q = ProbeQuery::new(sm.canonical_hash, 0, true);
-        let _ = probe_query_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
+        let _ = probe_dense_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
         if is_excessive_genomic_repeat(&scratch.raw_hits, MAX_SEED_OCCURRENCES) {
             scratch.repeat_capped = true;
             continue;

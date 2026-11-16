@@ -19,7 +19,8 @@ pub use crate::aligner_long_cigar::{
 };
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
 use crate::aligner_long_junc::{drop_unsupported_internal_exons, snap_junctions_to_annotation};
-use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord, probe_query_into};
+use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
+use crate::index_dense::probe_dense_into;
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
@@ -406,7 +407,7 @@ fn collect_long_seed_hits(
     for &(hash, _, k_pos, sm_rc) in &raw_sm {
         raw_hits.clear();
         let q = ProbeQuery::new(hash, 0, true);
-        let _ = probe_query_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
+        let _ = probe_dense_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
         if index.is_whole_genome() && is_excessive_genomic_repeat(&raw_hits, MAX_LONG_SEED_OCC) {
             continue;
         }

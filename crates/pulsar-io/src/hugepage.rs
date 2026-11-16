@@ -13,11 +13,12 @@ use std::path::Path;
 use std::ptr::NonNull;
 
 use pulsar_core::index::rayon::{self, prelude::*};
-pub use pulsar_core::index::{PIDX_MAGIC, PidxHeader};
+pub use pulsar_core::index::{PIDX_MAGIC, PIDX_MAGIC_V2, PidxHeader};
 use pulsar_core::index::{
-    PulsarHashBucket, PulsarHashIndexView, RefAltCacheBlock, validate_hash_index_view_chains,
+    PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, RefAltCacheBlock,
     zerocopy::{FromBytes, FromZeros, IntoBytes},
 };
+use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView, validate_dense_hash_index};
 use pulsar_core::ref_planes::ChromPlanes;
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
@@ -229,10 +230,7 @@ impl MmapFile {
         let mmap = Self { ptr, len };
         let willneed_len = PidxHeader::ref_from_prefix(mmap.as_bytes())
             .ok()
-            .and_then(|(hdr, _)| {
-                let n = usize::try_from(hdr.num_primary.checked_add(hdr.num_overflow)?).ok()?;
-                size_of::<PidxHeader>().checked_add(n.checked_mul(size_of::<PulsarHashBucket>())?)
-            })
+            .and_then(|(hdr, _)| size_of::<PidxHeader>().checked_add(pidx_hash_bytes(hdr)?))
             .map_or(len, |off| off.min(len));
         // SAFETY: `raw .. raw + len` is a valid mapped range; advise THP across mapping.
         let _ = unsafe { libc::madvise(raw, len, libc::MADV_HUGEPAGE) };
@@ -273,36 +271,55 @@ impl Drop for MmapFile {
     }
 }
 
-/// Write a 64-byte-aligned `.pidx` binary file containing `primary`, `overflow`, and `block_slices` tables.
+/// Write a legacy v2 `.pidx` (64 B bucket tables, no metadata); kept to test the v2 -> v3 migration.
 pub fn write_pidx_raw_tables(
     path: &Path,
     primary: &[PulsarHashBucket],
     overflow: &[PulsarHashBucket],
     block_slices: &[&[RefAltCacheBlock]],
-    (total_seeds, virtual_windows): (u64, u64),
+    counts: (u64, u64),
 ) -> io::Result<()> {
-    write_pidx_with_meta(
-        path,
-        (primary, overflow),
-        block_slices,
-        (total_seeds, virtual_windows),
-        &[],
-    )
+    let tables: [&[u8]; 2] = [primary.as_bytes(), overflow.as_bytes()];
+    let hash = (PIDX_MAGIC_V2, primary.len() as u64, overflow.len() as u64);
+    write_pidx_file(path, (hash, &tables), block_slices, counts, &[])
 }
 
-/// Write a 64-byte-aligned `.pidx` binary file with trailing fingerprint/metadata `meta` bytes.
+/// Write a v3 `.pidx`: header, the dense `offsets` and `records` tables (each zero-padded to 64 B),
+/// the `RefAltCacheBlock` table, then the trailing fingerprint/metadata `meta` bytes.
 pub fn write_pidx_with_meta(
     path: &Path,
-    (primary, overflow): (&[PulsarHashBucket], &[PulsarHashBucket]),
+    index: DenseHashIndexView<'_>,
+    block_slices: &[&[RefAltCacheBlock]],
+    counts: (u64, u64),
+    meta: &[u8],
+) -> io::Result<()> {
+    let (o, r) = (index.offsets.as_bytes(), index.records.as_bytes());
+    let (o_len, r_len) = dense_table_bytes(index.num_buckets(), index.records.len())
+        .ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
+    let pad = [0u8; 64];
+    let tables = [o, &pad[..o_len - o.len()], r, &pad[..r_len - r.len()]];
+    let hash = (
+        PIDX_MAGIC,
+        index.num_buckets() as u64,
+        index.records.len() as u64,
+    );
+    write_pidx_file(path, (hash, &tables), block_slices, counts, meta)
+}
+
+type PidxHashTables<'a> = (([u8; 8], u64, u64), &'a [&'a [u8]]);
+
+fn write_pidx_file(
+    path: &Path,
+    ((magic, num_primary, num_overflow), tables): PidxHashTables<'_>,
     block_slices: &[&[RefAltCacheBlock]],
     (total_seeds, virtual_windows): (u64, u64),
     meta: &[u8],
 ) -> io::Result<()> {
     let num_blocks: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
     let hdr = PidxHeader {
-        magic: PIDX_MAGIC,
-        num_primary: primary.len() as u64,
-        num_overflow: overflow.len() as u64,
+        magic,
+        num_primary,
+        num_overflow,
         num_blocks,
         total_seeds,
         meta_len: meta.len() as u64,
@@ -310,45 +327,58 @@ pub fn write_pidx_with_meta(
     };
     let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
     wtr.write_all(hdr.as_bytes())?;
-    wtr.write_all(primary.as_bytes())?;
-    wtr.write_all(overflow.as_bytes())?;
+    for t in tables {
+        wtr.write_all(t)?;
+    }
     for slice in block_slices {
         wtr.write_all(slice.as_bytes())?;
     }
-    if !meta.is_empty() {
-        wtr.write_all(meta)?;
-    }
+    wtr.write_all(meta)?;
     wtr.flush()
+}
+
+/// Padded byte lengths of the v3 `offsets` (`n_buckets + 1` x `u32`) and `records` tables.
+fn dense_table_bytes(n_buckets: usize, n_records: usize) -> Option<(usize, usize)> {
+    let pad = |b: usize| b.checked_next_multiple_of(64);
+    Some((
+        pad(n_buckets.checked_add(1)?.checked_mul(4)?)?,
+        pad(n_records.checked_mul(size_of::<PulsarHashRecord>())?)?,
+    ))
+}
+
+/// Byte length of the hash tables between the header and the reference blocks.
+fn pidx_hash_bytes(hdr: &PidxHeader) -> Option<usize> {
+    let n_pri = usize::try_from(hdr.num_primary).ok()?;
+    let n_ov = usize::try_from(hdr.num_overflow).ok()?;
+    if hdr.magic == PIDX_MAGIC_V2 {
+        return n_pri
+            .checked_add(n_ov)?
+            .checked_mul(size_of::<PulsarHashBucket>());
+    }
+    let (o, r) = dense_table_bytes(n_pri, n_ov)?;
+    o.checked_add(r)
 }
 
 /// Borrow the trailing metadata bytes appended after the `RefAltCacheBlock` table in a `.pidx` file.
 pub fn read_pidx_meta(mmap: &MmapFile) -> io::Result<&[u8]> {
-    let (hdr, _, _, _) = view_pidx_tables(mmap)?;
-    let meta_len = usize::try_from(hdr.meta_len).unwrap_or(0);
     let bytes = mmap.as_bytes();
-    let start = bytes
-        .len()
-        .checked_sub(meta_len)
-        .ok_or_else(|| invalid_pidx("truncated .pidx metadata section"))?;
-    Ok(&bytes[start..])
+    let (hdr, _) = PidxHeader::ref_from_prefix(bytes)
+        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
+    let (_, _, _, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
+    Ok(&bytes[bytes.len() - meta_len..])
 }
 
-/// Borrowed zero-copy slices of a memory-mapped `.pidx` index file.
-pub type PidxTableViews<'a> = (
-    PidxHeader,
-    &'a [PulsarHashBucket],
-    &'a [PulsarHashBucket],
-    &'a [RefAltCacheBlock],
-);
+/// Borrowed zero-copy slices of a memory-mapped v3 `.pidx` index file.
+pub type PidxTableViews<'a> = (PidxHeader, DenseHashIndexView<'a>, &'a [RefAltCacheBlock]);
 
-/// Owned `.pidx` hash tables read directly from disk without an intermediate `mmap` copy.
-pub type OwnedPidxTables = (PidxHeader, Vec<PulsarHashBucket>, Vec<PulsarHashBucket>);
+/// Owned `.pidx` hash table read directly from disk without an intermediate `mmap` copy.
+pub type OwnedPidxTables = (PidxHeader, DenseHashIndex);
 
 fn parse_pidx_counts(
     hdr: &PidxHeader,
     file_len: usize,
 ) -> io::Result<(usize, usize, usize, usize)> {
-    if hdr.magic != PIDX_MAGIC {
+    if hdr.magic != PIDX_MAGIC && hdr.magic != PIDX_MAGIC_V2 {
         return Err(invalid_pidx("invalid .pidx magic header"));
     }
     let n_pri = usize::try_from(hdr.num_primary).unwrap_or(usize::MAX);
@@ -360,13 +390,8 @@ fn parse_pidx_counts(
     let n_ov = usize::try_from(hdr.num_overflow).unwrap_or(usize::MAX);
     let n_blk = usize::try_from(hdr.num_blocks).unwrap_or(usize::MAX);
     let meta_len = usize::try_from(hdr.meta_len).unwrap_or(usize::MAX);
-    let expected = size_of::<PidxHeader>()
-        .checked_add(
-            n_pri
-                .checked_mul(size_of::<PulsarHashBucket>())
-                .ok_or_else(|| invalid_pidx(".pidx primary table size overflow"))?,
-        )
-        .and_then(|v| v.checked_add(n_ov.checked_mul(size_of::<PulsarHashBucket>())?))
+    let expected = pidx_hash_bytes(hdr)
+        .and_then(|v| v.checked_add(size_of::<PidxHeader>()))
         .and_then(|v| v.checked_add(n_blk.checked_mul(size_of::<RefAltCacheBlock>())?))
         .and_then(|v| v.checked_add(meta_len))
         .ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
@@ -376,47 +401,80 @@ fn parse_pidx_counts(
     Ok((n_pri, n_ov, n_blk, meta_len))
 }
 
-/// Borrow `(PidxHeader, primary, overflow, blocks)` zero-copy from a memory-mapped `.pidx` file.
+/// Borrow `(PidxHeader, dense table, blocks)` zero-copy from a memory-mapped v3 `.pidx` file
+/// (a legacy v2 file is refused: load it with [`read_pidx_tables`], which converts it).
 pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
     let bytes = mmap.as_bytes();
     let (hdr, rest) = PidxHeader::ref_from_prefix(bytes)
         .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
     let (n_pri, n_ov, n_blk, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
-    let (pri, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_pri)
-        .map_err(|_| invalid_pidx("truncated .pidx primary buckets"))?;
-    let (ov, rest) = <[PulsarHashBucket]>::ref_from_prefix_with_elems(rest, n_ov)
-        .map_err(|_| invalid_pidx("truncated .pidx overflow buckets"))?;
+    if hdr.magic != PIDX_MAGIC {
+        return Err(invalid_pidx(
+            "legacy v2 .pidx has no zero-copy view; rebuild it",
+        ));
+    }
+    let truncated = || invalid_pidx("truncated .pidx tables");
+    let (o_len, r_len) = dense_table_bytes(n_pri, n_ov).ok_or_else(truncated)?;
+    let (o_bytes, rest) = rest.split_at_checked(o_len).ok_or_else(truncated)?;
+    let (r_bytes, rest) = rest.split_at_checked(r_len).ok_or_else(truncated)?;
+    let (offsets, _) =
+        <[u32]>::ref_from_prefix_with_elems(o_bytes, n_pri + 1).map_err(|_| truncated())?;
+    let (records, _) =
+        <[PulsarHashRecord]>::ref_from_prefix_with_elems(r_bytes, n_ov).map_err(|_| truncated())?;
     let (blk, rest) = <[RefAltCacheBlock]>::ref_from_prefix_with_elems(rest, n_blk)
         .map_err(|_| invalid_pidx("truncated .pidx reference blocks"))?;
     if rest.len() != meta_len {
         return Err(invalid_pidx("mismatched .pidx trailing metadata length"));
     }
-    validate_hash_index_view_chains(&PulsarHashIndexView {
-        primary: pri,
-        overflow: ov,
-    })
-    .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
-    Ok((*hdr, pri, ov, blk))
+    let view = DenseHashIndexView { offsets, records };
+    validate_dense_hash_index(&view).map_err(|_| invalid_pidx("corrupt .pidx dense offsets"))?;
+    Ok((*hdr, view, blk))
 }
 
-/// Read `(PidxHeader, primary, overflow)` directly into owned vectors without a transient `mmap`
-/// duplicate; the hash tables are `MADV_HUGEPAGE`-advised before they are first touched. The
-/// reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
+/// Read `(PidxHeader, dense table)` directly into owned vectors without a transient `mmap`
+/// duplicate; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
+/// file is converted exactly. The reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     let (file, hdr, (n_pri, n_ov, _)) = open_pidx(path)?;
-    let mut pri = huge_advised_zeroed::<PulsarHashBucket>(n_pri);
-    let mut ov = huge_advised_zeroed::<PulsarHashBucket>(n_ov);
-    let mut off = size_of::<PidxHeader>() as u64;
-    for table in [pri.as_mut_bytes(), ov.as_mut_bytes()] {
-        read_exact_at_par(&file, table, off)?;
-        off += table.len() as u64;
+    let off = size_of::<PidxHeader>() as u64;
+    if hdr.magic == PIDX_MAGIC_V2 {
+        return Ok((hdr, read_v2_as_dense(&file, (n_pri, n_ov), off)?));
     }
-    validate_hash_index_view_chains(&PulsarHashIndexView {
+    let (o_len, _) =
+        dense_table_bytes(n_pri, n_ov).ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
+    let mut offsets = huge_advised_zeroed::<u32>(n_pri + 1);
+    let mut records = huge_advised_zeroed::<PulsarHashRecord>(n_ov);
+    read_exact_at_par(&file, offsets.as_mut_bytes(), off)?;
+    read_exact_at_par(&file, records.as_mut_bytes(), off + o_len as u64)?;
+    let dense = DenseHashIndex { offsets, records };
+    validate_dense_hash_index(&dense.as_view())
+        .map_err(|_| invalid_pidx("corrupt .pidx dense offsets"))?;
+    Ok((hdr, dense))
+}
+
+/// ponytail: a v2 file holds its 64 B bucket tables (8.4 GiB for `GRCh38`) while it is converted;
+/// rebuild it with `pulsar index` to load a v3 file without that peak.
+fn read_v2_as_dense(
+    file: &File,
+    (n_pri, n_ov): (usize, usize),
+    off: u64,
+) -> io::Result<DenseHashIndex> {
+    let mut pri = vec![PulsarHashBucket::EMPTY; n_pri];
+    let mut ov = vec![PulsarHashBucket::EMPTY; n_ov];
+    read_exact_at_par(file, pri.as_mut_bytes(), off)?;
+    read_exact_at_par(file, ov.as_mut_bytes(), off + pri.as_bytes().len() as u64)?;
+    let view = PulsarHashIndexView {
         primary: &pri,
         overflow: &ov,
-    })
-    .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
-    Ok((hdr, pri, ov))
+    };
+    let dense = DenseHashIndex::try_from_buckets(view)
+        .map_err(|_| invalid_pidx("corrupt .pidx overflow chain"))?;
+    drop((pri, ov));
+    let mut offsets = huge_advised_zeroed::<u32>(dense.offsets.len());
+    let mut records = huge_advised_zeroed::<PulsarHashRecord>(dense.records.len());
+    offsets.copy_from_slice(&dense.offsets);
+    records.copy_from_slice(&dense.records);
+    Ok(DenseHashIndex { offsets, records })
 }
 
 fn open_pidx(path: &Path) -> io::Result<(File, PidxHeader, (usize, usize, usize))> {
@@ -435,7 +493,7 @@ fn open_pidx(path: &Path) -> io::Result<(File, PidxHeader, (usize, usize, usize)
 /// in 4 MiB pieces, so the 64 B block table (`1.55 GB` for `GRCh38`) is never held whole.
 pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
     const PIECE: usize = 1 << 16;
-    let (file, _, (n_pri, n_ov, n_blk)) = open_pidx(path)?;
+    let (file, hdr, (_, _, n_blk)) = open_pidx(path)?;
     if block_counts
         .iter()
         .try_fold(0usize, |a, &n| a.checked_add(n))
@@ -444,7 +502,7 @@ pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result
         return Err(invalid_pidx("mismatched .pidx reference block count"));
     }
     let blk_sz = size_of::<RefAltCacheBlock>();
-    let mut start = size_of::<PidxHeader>() + (n_pri + n_ov) * size_of::<PulsarHashBucket>();
+    let mut start = size_of::<PidxHeader>() + pidx_hash_bytes(&hdr).unwrap_or(0);
     let starts: Vec<usize> = block_counts
         .iter()
         .map(|&n| {
