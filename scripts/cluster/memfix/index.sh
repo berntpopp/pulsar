@@ -11,7 +11,7 @@ bin=$1 out=$2
   grep -E 'Elapsed \(wall|Maximum resident|User time|System time|Exit status'
 ls -l "$out"
 mkdir -p "$M/tiny"
-[[ -s $M/tiny/R2.fq.gz ]] || for r in 1 2; do zcat "$M/sub1/R$r.fq.gz" | head -n 8 | gzip >"$M/tiny/R$r.fq.gz"; done
+[[ -s $M/tiny/R2.fq.gz ]] || for r in 1 2; do (set +o pipefail; zcat "$M/sub1/R$r.fq.gz" | head -n 8 | gzip >"$M/tiny/R$r.fq.gz"); done
 PULSAR_MEM_REPORT=1 /usr/bin/time -v "$bin" align --preset sr --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" \
   --index "$out" --threads 16 --pair "$M/tiny/R1.fq.gz" "$M/tiny/R2.fq.gz" -o "$M/tiny/x-$SLURM_JOB_ID.bam" 2>&1 |
   grep -E 'mem|hash|index|Elapsed \(wall|Maximum resident|Exit status' | head -40
