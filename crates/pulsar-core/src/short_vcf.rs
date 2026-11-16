@@ -253,8 +253,19 @@ impl ShortReadVcfAccumulator {
     where
         F: Fn(usize) -> VcfPairObs<'a> + Sync,
     {
+        for s in self.observe_shards(chroms, len, get) {
+            self.merge(s);
+        }
+    }
+    /// The shards of [`Self::observe_pairs`] (empty accumulators with `self`'s config), for the
+    /// caller to [`Self::merge`] in order, e.g. while it observes the next batch.
+    #[must_use]
+    pub fn observe_shards<'a, F>(&self, chroms: &[IndexedChrom], len: usize, get: F) -> Vec<Self>
+    where
+        F: Fn(usize) -> VcfPairObs<'a> + Sync,
+    {
         const SHARD: usize = 1_024;
-        let shards: Vec<Self> = (0..len.div_ceil(SHARD))
+        (0..len.div_ceil(SHARD))
             .into_par_iter()
             .map(|k| {
                 let mut s = Self::with_config(&self.cfg);
@@ -264,10 +275,7 @@ impl ShortReadVcfAccumulator {
                 }
                 s
             })
-            .collect();
-        for s in shards {
-            self.merge(s);
-        }
+            .collect()
     }
     /// Count one HQ base: non-ref into `site_counts`; ref extends the ascending run `(first, last)`.
     fn count_base(
@@ -295,6 +303,11 @@ impl ShortReadVcfAccumulator {
             self.ref_deltas.add((cid, first), 1);
             self.ref_deltas.add((cid, last.saturating_add(1)), -1);
         }
+    }
+    /// The filtering thresholds this accumulator counts with.
+    #[must_use]
+    pub const fn config(&self) -> &ShortVcfConfig {
+        &self.cfg
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
     pub fn merge(&mut self, other: Self) {
