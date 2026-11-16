@@ -35,6 +35,8 @@ pub(crate) struct SpliceScreenArgs {
     panel: Vec<(String, PathBuf)>,
     out: PathBuf,
     top_k: usize,
+    /// `--all`: write every tested cell with its `padj_fdr` (no FDR, `|dJ|` or top-k cut).
+    all: bool,
 }
 
 fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
@@ -46,12 +48,14 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
 
 pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenArgs, CliError> {
     let (mut samples, mut panel, mut out, mut top_k) = (Vec::new(), Vec::new(), None, 10);
+    let mut all = false;
     let mut idx = 0;
     while idx < args.len() {
         let flag = args[idx].as_str();
         match flag {
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
             "--top-k" => top_k = next_parsed(args, &mut idx, flag)?,
+            "--all" => all = true,
             "--panel" => {
                 let spec = next_arg_path(args, &mut idx, flag)?;
                 panel.push(sample_spec(&spec.to_string_lossy())?);
@@ -76,6 +80,7 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
         panel,
         out,
         top_k,
+        all,
     })
 }
 
@@ -170,15 +175,18 @@ fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
     }
 }
 
-/// Reported cells: BH-FDR calls, or the `top_k` smallest-`p` cells per sample with `|dJ| >= 0.1`.
+/// Reported cells: BH-FDR calls, or the `top_k` smallest-`p` cells per sample with `|dJ| >= 0.1`;
+/// `top_k = None` (`--all`) keeps every tested cell.
 fn screen(
     cohort: &[Vec<Fraser2JaccardRow>],
     n_reported: usize,
     mode: Mode,
-    top_k: usize,
+    top_k: Option<usize>,
 ) -> Vec<Fraser2CohortOutlier> {
     let mut cfg = Fraser2OutlierConfig::default();
-    if mode == Mode::Rank {
+    if top_k.is_none() {
+        (cfg.max_fdr, cfg.min_delta_jaccard) = (1.0, 0.0);
+    } else if mode == Mode::Rank {
         cfg.max_fdr = 1.0; // keep every tested cell passing |dJ|; ranks come from p, not padj
     }
     let mut cells = recompute_cohort_beta_binomial(cohort, &cfg).1;
@@ -189,7 +197,7 @@ fn screen(
             .then(a.p_value.total_cmp(&b.p_value))
             .then(a.row.key.cmp(&b.row.key))
     });
-    if mode == Mode::Rank {
+    if let (Mode::Rank, Some(top_k)) = (mode, top_k) {
         let mut seen = vec![0usize; n_reported];
         cells.retain(|c| {
             seen[c.sample_idx] += 1;
@@ -222,12 +230,9 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         })?);
     }
     drop_unsplit_junctions(&mut cohort);
-    let cells = screen(&cohort, a.samples.len(), mode, a.top_k);
-    let last = if mode == Mode::Calls {
-        "padj_fdr"
-    } else {
-        "rank"
-    };
+    let cells = screen(&cohort, a.samples.len(), mode, (!a.all).then_some(a.top_k));
+    let padj = mode == Mode::Calls || a.all;
+    let last = if padj { "padj_fdr" } else { "rank" };
     let mut out = format!(
         "sample\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\ttotal_denom\tjaccard\tdelta_jaccard\tp_value\t{last}\n"
     );
@@ -255,14 +260,14 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
             c.delta_jaccard,
             c.p_value
         );
-        let _ = if mode == Mode::Calls {
+        let _ = if padj {
             writeln!(out, "{:.6e}", c.padj_fdr)
         } else {
             writeln!(out, "{}", per_sample[c.sample_idx])
         };
     }
     fs::write(&a.out, out)?;
-    if mode == Mode::Calls {
+    if mode == Mode::Calls && !a.all {
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let mut path = a.out.clone().into_os_string();
         path.push(".samples.tsv");
