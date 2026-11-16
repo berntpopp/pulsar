@@ -21,6 +21,7 @@ use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
+use pulsar_io::partial_file::PartialFile;
 use pulsar_io::sha_writer::Sha256Writer;
 
 use crate::provenance::{
@@ -711,8 +712,11 @@ fn write_long_sam_file(
     alns: &[Option<LongReadAlignment>],
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<(String, u64)> {
+    // Written to `<out>.partial` and renamed when complete, so a failed run leaves no SAM (#371).
+    let partial = PartialFile::for_output(out_path);
+    let write_to = partial.as_ref().map_or(out_path, PartialFile::path);
     // Hashed while written, so the provenance sidecar does not re-read a multi-GB SAM.
-    let mut writer = Sha256Writer::new(BufWriter::new(File::create(out_path)?))?;
+    let mut writer = Sha256Writer::new(BufWriter::new(File::create(write_to)?))?;
     let args: Vec<String> = std::env::args().collect();
     let pg_line = format_sam_pg_line(cfg, &args);
     let hdr = format_sam_header_with_rg_and_cl(
@@ -732,7 +736,11 @@ fn write_long_sam_file(
             rg_id.as_deref(),
         )?;
     }
-    let (_, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
+    let (file, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
+    drop(file); // closed before the rename
+    if let Some(p) = partial {
+        p.commit()?;
+    }
     Ok((sha, bytes))
 }
 
@@ -767,6 +775,18 @@ fn write_long_sam_line<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_sam_is_published_only_when_complete() -> io::Result<()> {
+        let out = std::env::temp_dir().join(format!("pulsar-lr-{}.sam", std::process::id()));
+        let (sha, bytes) =
+            write_long_sam_file(&out, &[], &[], &[], (&PulsarConfig::default(), None))?;
+        let partial = PathBuf::from(format!("{}.partial", out.display()));
+        assert!(out.exists() && !partial.exists(), "SAM renamed into place");
+        assert_eq!(sha, pulsar_core::config::sha256_hex(&fs::read(&out)?));
+        assert_eq!(bytes, fs::metadata(&out)?.len());
+        fs::remove_file(&out)
+    }
 
     #[test]
     fn env_switch_accepts_only_0_and_1() {

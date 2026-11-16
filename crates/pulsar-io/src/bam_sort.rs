@@ -29,6 +29,7 @@ use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::extract_rg_id;
+use crate::partial_file::{PartialFile, is_special_file};
 use crate::retry_io::RetryIo;
 use crate::sha_writer::Sha256Writer;
 
@@ -49,20 +50,7 @@ pub struct SortingBamWriter {
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
     spill: SpillDir,
-    partial: Option<PartialBam>,
-}
-
-/// The BAM being written to `partial`; removed on drop unless `finish` renamed it to `target`.
-#[derive(Debug)]
-struct PartialBam {
-    partial: PathBuf,
-    target: PathBuf,
-}
-
-impl Drop for PartialBam {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.partial); // best effort; NotFound after the rename
-    }
+    partial: Option<PartialFile>,
 }
 
 /// Sorted runs on disk; the directory is removed when this is dropped (finish, error or panic),
@@ -124,11 +112,8 @@ impl SortingBamWriter {
         rg_and_cl: (Option<&str>, Option<&str>),
         spill_pairs: usize,
     ) -> Result<Self, IoError> {
-        let partial = (!is_special_file(path)).then(|| PartialBam {
-            partial: partial_path(path),
-            target: path.to_path_buf(),
-        });
-        let write_to = partial.as_ref().map_or(path, |p| p.partial.as_path());
+        let partial = PartialFile::for_output(path);
+        let write_to = partial.as_ref().map_or(path, PartialFile::path);
         let out = StreamingBamWriter::create_with(write_to, contigs, Some(rg_and_cl), |f| {
             Sha256Writer::new(BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
         })?;
@@ -183,7 +168,7 @@ impl SortingBamWriter {
         let (file, sha, bytes) = out.finish()?.finish()?;
         drop((file, spill)); // flushed and closed before the rename
         if let Some(p) = partial {
-            std::fs::rename(&p.partial, &p.target).map_err(|e| with_path(&p.partial, &e))?;
+            p.commit()?;
         }
         Ok((sha, bytes))
     }
@@ -277,15 +262,6 @@ pub(crate) fn with_path(path: &Path, e: &io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// `/dev/*`, `/proc/*` or an existing path that is not itself a regular file (a symlink such as
-/// `/dev/stdout` redirected to a file, a FIFO, a device): written in place through the path,
-/// never renamed over it, and its runs go under the system temp dir.
-fn is_special_file(out: &Path) -> bool {
-    (out.starts_with("/dev") && !out.starts_with("/dev/shm")) // /dev/shm is a normal tmpfs
-        || out.starts_with("/proc")
-        || std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file())
-}
-
 /// `<out>.pulsar-sort.<pid>.<n>` (or `<temp dir>/pulsar-sort.<pid>.<n>` for a special output):
 /// the spill directory; `n` counts writers in this process, so concurrent writers never share one.
 fn spill_dir_for(out: &Path) -> PathBuf {
@@ -300,13 +276,6 @@ fn spill_dir_for(out: &Path) -> PathBuf {
     }
     let mut name = out.as_os_str().to_owned();
     name.push(format!(".{tag}"));
-    PathBuf::from(name)
-}
-
-/// `<out>.partial`: the BAM is written here and renamed to `out` by `finish`.
-fn partial_path(out: &Path) -> PathBuf {
-    let mut name = out.as_os_str().to_owned();
-    name.push(".partial");
     PathBuf::from(name)
 }
 
@@ -553,7 +522,7 @@ mod tests {
     fn spill_directory_is_removed_after_finish_and_after_drop() -> io::Result<()> {
         let p = tmp("cleanup");
         write_sorted(&p, 2)?;
-        let partial = partial_path(&p);
+        let partial = PathBuf::from(format!("{}.partial", p.display()));
         let prefix = format!("{}.pulsar-sort.", p.display());
         let leftovers = std::fs::read_dir(std::env::temp_dir())?
             .flatten()
