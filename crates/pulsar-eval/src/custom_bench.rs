@@ -1024,4 +1024,49 @@ mod tests {
         assert!(check_two_pass_counts(&spec, None, 3).is_ok());
         assert!(check_two_pass_counts(&spec, Some(3), 0).is_err());
     }
+
+    #[test]
+    fn callable_bed_is_highconf_intersected_with_rna_depth() {
+        let names: FxHashMap<String, u8> = [("c1".to_owned(), 0)].into_iter().collect();
+        let hc = parse_bed_intervals(
+            "track x\n# c\n\nc1\t0\t50\nc1\t40\t100\nc9\t0\t9\nc1\t5\t5\nbad\n",
+            &names,
+        );
+        assert_eq!(
+            hc,
+            [(0, 0, 100)],
+            "merged, unknown contig and empty dropped"
+        );
+        let span = |s: u32, e: u32| AlignedSpan::new(s, e, 0);
+        let mut spans = spans_to_bed_tuples(0, &[span(10, 60), span(70, 70)]);
+        spans.extend(std::iter::repeat_n((0, 20, 40), 9));
+        let bed = build_callable_rna_bed(&hc, &spans);
+        assert_eq!(bed.dp4_intervals, [(0, 20, 40)]);
+        assert_eq!(bed.dp10_intervals, [(0, 20, 40)]);
+        assert_eq!((bed.dp4_bases, bed.dp10_bases), (20, 20));
+        let text = format_callable_bed(&[(0, 20, 40), (5, 1, 2)], &["c1".to_owned()]);
+        assert_eq!(text, "c1\t20\t40\n");
+    }
+
+    #[test]
+    fn h9_markdown_lists_strata_and_trims_long_sample_tables() {
+        let pe = |id: String| PeWholeGenomeSample {
+            sample_id: id,
+            total_fragments: 10,
+            align_ms: 5.0,
+            ..PeWholeGenomeSample::default()
+        };
+        let mut r = H9LargeCohortReport {
+            sgnex_samples: vec![crate::h9_cohort::SgNexWholeGenomeSample::default()],
+            ..H9LargeCohortReport::default()
+        };
+        for p in ["HG002", "MAGE_FULL-1", "MAGE_A", "GEUV_HG1", "GEUV_NA1"] {
+            r.pe_samples.extend((0..6).map(|i| pe(format!("{p}_{i}"))));
+        }
+        let md = r.markdown_summary();
+        assert!(md.contains("## 4. `H9C`") && md.contains("**All PE Cohort Total** | 30 |"));
+        assert!(md.contains("_Showing 20 representative samples out of 30"));
+        r.pe_samples.truncate(3);
+        assert!(!r.markdown_summary().contains("_Showing"));
+    }
 }

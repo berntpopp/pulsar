@@ -162,7 +162,7 @@ pub fn discover_long_cohort_samples(h9_dir: &Path) -> Vec<(String, String, PathB
 }
 
 /// Whole-genome `SG-NEx` single cell-line long-read alignment & phasing metrics (`H9B`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SgNexWholeGenomeSample {
     pub cell_line: String,
     pub protocol: String,
@@ -185,7 +185,7 @@ pub struct SgNexWholeGenomeSample {
 }
 
 /// Paired-end `Geuvadis` / `MAGE` / `HG002` single-sample whole-genome alignment metrics (`H9C`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeWholeGenomeSample {
     pub sample_id: String,
     pub total_fragments: usize,
@@ -199,7 +199,7 @@ pub struct PeWholeGenomeSample {
 }
 
 /// Complete `H9` Whole-Human-Genome & Open RNA-seq Cohort Benchmark report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct H9LargeCohortReport {
     pub contigs_indexed: usize,
     pub total_genome_bases: usize,
