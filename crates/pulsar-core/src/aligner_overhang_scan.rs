@@ -402,15 +402,16 @@ fn single_scan_near(
     let range = (lo, hi.min(ctx.chr.ref_seq.len()));
     let n = scan_bitplane_pattern(&ctx.chr.blocks, range, &loc.pat, &mut hits);
     for p in probes.iter().flatten() {
+        // Decided once per breakpoint, before its hits, as the per-breakpoint (v0.20) path does.
+        if p.skip(best.is_some()) {
+            continue;
+        }
         let same = p.k_pos == loc.k_pos && p.pat.len == lk;
         for &h in &hits[..n] {
             let Some(hb) = (h + p.k_pos).checked_sub(loc.k_pos) else {
                 continue;
             };
-            if !p.skip(best.is_some())
-                && hb >= p.range.0
-                && hb + p.pat.len <= p.range.1
-                && (same || kmer_at(ctx, &p.pat, hb))
+            if hb >= p.range.0 && hb + p.pat.len <= p.range.1 && (same || kmer_at(ctx, &p.pat, hb))
             {
                 p.eval(ctx, hb, best);
             }
