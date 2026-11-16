@@ -493,3 +493,189 @@ fn cli_splice_screen_gates_by_cohort_size() {
     assert!(summary.contains("S000\t3\tPASS"));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn run_pulsar(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+        .args(args)
+        .output();
+    out.map_or((None, String::new(), String::new()), |o| {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.code(), text(&o.stdout), text(&o.stderr))
+    })
+}
+
+#[test]
+fn cli_usage_help_version_and_bad_invocations_set_exit_codes() {
+    for args in [&[][..], &["help"], &["-h"], &["--help"]] {
+        let (code, out, _) = run_pulsar(args);
+        assert_eq!(code, Some(0), "{args:?}");
+        assert!(
+            out.starts_with("Usage:\n") && out.contains("pulsar outrider"),
+            "{args:?}"
+        );
+    }
+    for v in ["version", "-V"] {
+        let (code, out, _) = run_pulsar(&[v]);
+        let want = concat!("pulsar ", env!("CARGO_PKG_VERSION"));
+        assert_eq!((code, out.trim()), (Some(0), want));
+    }
+    let missing_fa = std::env::temp_dir().join("pulsar_cli_no_such.fa");
+    let missing_fa = missing_fa.display().to_string();
+    for (args, want) in [
+        (
+            &["frobnicate"][..],
+            "unknown subcommand 'frobnicate'\nUsage:",
+        ),
+        (
+            &["smoke", "h1", "--bogus"],
+            "unrecognized smoke argument '--bogus'",
+        ),
+        (&["smoke", "--threads", "many"], "invalid --threads"),
+        (
+            &["bench", "--bogus"],
+            "unrecognized bench argument '--bogus'",
+        ),
+        (&["bench", "--fasta"], "missing path after --fasta"),
+        (&["ga4gh-header"], "expected <fasta> path"),
+        (&["ga4gh-header", &missing_fa], &missing_fa),
+        (&["outrider", "a=a.tsv"], "missing -o <out.tsv>"),
+        (&["splice-screen", "-o", "x.tsv"], "need >= 1 reported"),
+    ] {
+        let (code, out, err) = run_pulsar(args);
+        assert_eq!(code, Some(1), "{args:?}");
+        assert!(
+            out.is_empty() && err.starts_with("pulsar error: "),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn cli_index_and_align_reject_bad_arguments_and_name_unusable_paths() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_cli_badargs_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let blocker = tmp.join("a_file");
+    let _ = fs::write(&blocker, "not a directory");
+    let p = |name: &str| tmp.join(name).display().to_string();
+    let (no_cfg, no_fa, nested) = (p("none.toml"), p("none.fa"), p("a_file/sub/o.sam"));
+    for (args, want) in [
+        (
+            &["index", "--bogus"][..],
+            "unknown index argument '--bogus'",
+        ),
+        (&["index", "--fasta", "r.fa"], "-o <out.pidx> is required"),
+        (
+            &["index", "-t", "x", "--fasta", "r.fa"],
+            "invalid --threads",
+        ),
+        (&["index", "--fasta", &no_fa, "-o", &p("o.pidx")], &no_fa),
+        (&["align", "--preset", "nope"], "unknown preset 'nope'"),
+        (&["align", "--config", &no_cfg], &no_cfg),
+        (
+            &["align", "--fasta", "r.fa", "--fq1", "a.fq"],
+            "equal number of times",
+        ),
+        (
+            &["align", "--pair", "a.fq", "b.fq"],
+            "--fasta <ref.fa> is required",
+        ),
+        (&["align", "--fasta", "r.fa"], "at least one --pair"),
+        (
+            &["align", "--fasta", "r.fa", "--long", "l.fq", "--two-pass"],
+            "--two-pass applies",
+        ),
+        (&["align", "--seed", "x"], "invalid --seed"),
+        (&["align", "--bogus"], "unknown align argument '--bogus'"),
+        (
+            &[
+                "align", "--fasta", "r.fa", "--single", "s.fq", "-o", &nested,
+            ],
+            "a_file/sub",
+        ),
+        (
+            &["bench", "--pair", "a.fq", "b.fq"],
+            "--fasta <ref.fa> is required",
+        ),
+    ] {
+        let (code, _, err) = run_pulsar(args);
+        assert_eq!(code, Some(1), "{args:?}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The 16-sample parity cohort (`fixtures/outrider_parity.counts.tsv`) as per-sample genes tables.
+fn write_outrider_cohort(dir: &Path) -> Vec<String> {
+    let counts = include_str!("../../../fixtures/outrider_parity.counts.tsv");
+    let mut lines = counts.lines();
+    let names: Vec<&str> = lines
+        .next()
+        .unwrap_or_default()
+        .split('\t')
+        .skip(1)
+        .collect();
+    let head = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\n";
+    let mut tables = vec![String::from(head); names.len()];
+    for line in lines {
+        let mut f = line.split('\t');
+        let gene = f.next().unwrap_or_default();
+        for (t, count) in tables.iter_mut().zip(f) {
+            let _ = writeln!(t, "{gene}\t{gene}\tchr1\t+\t{count}\t1.0\tNA");
+        }
+    }
+    names
+        .iter()
+        .zip(tables)
+        .map(|(name, t)| {
+            let path = dir.join(format!("{name}.genes.tsv"));
+            let _ = fs::write(&path, t);
+            format!("{name}={}", path.display())
+        })
+        .collect()
+}
+
+#[test]
+fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_outrider_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_outrider_cohort(&tmp);
+    let run = |out: &Path| {
+        let mut args = vec![String::from("outrider"), String::from("-o")];
+        args.push(out.display().to_string());
+        args.extend(specs.iter().cloned());
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_pulsar(&a).0
+    };
+    let (o1, o2) = (tmp.join("o1.tsv"), tmp.join("o2.tsv"));
+    assert_eq!((run(&o1), run(&o2)), (Some(0), Some(0)));
+    let calls = fs::read_to_string(&o1).unwrap_or_default();
+    assert_eq!(fs::read_to_string(&o2).ok(), Some(calls.clone()));
+    let mut rows = calls.lines();
+    assert_eq!(
+        rows.next(),
+        Some("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr")
+    );
+    let rows: Vec<Vec<&str>> = rows.map(|l| l.split('\t').collect()).collect();
+    for r in &rows {
+        let num: Vec<f64> = r[2..].iter().filter_map(|v| v.parse().ok()).collect();
+        assert!(r.len() == 6 && num.len() == 4 && num[3] <= 0.05, "{r:?}");
+    }
+    // The Python reference's clear calls (padj < 0.02); the aberrant sample S15 gets none.
+    for (s, g) in [("S08", "G0546"), ("S09", "G0634")] {
+        let found = rows.iter().any(|r| r[0] == s && r[1] == g);
+        assert!(found, "{s} {g} missing:\n{calls}");
+    }
+    assert!(rows.iter().all(|r| r[0] != "S15"));
+    let aberrant = fs::read_to_string(tmp.join("o1.tsv.aberrant.tsv")).unwrap_or_default();
+    assert_eq!(aberrant, "sample\nS15\n");
+    // A table without a required column fails the run instead of being skipped.
+    let broken = tmp.join("broken.tsv");
+    let _ = fs::write(&broken, "gene_id\tchrom\nG1\tchr1\n");
+    let out = tmp.join("o3.tsv").display().to_string();
+    let spec = format!("X={}", broken.display());
+    let (code, _, err) = run_pulsar(&["outrider", "-o", &out, &spec]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("lacks column 'gene_name'"), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
+}

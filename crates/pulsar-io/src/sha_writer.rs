@@ -93,4 +93,57 @@ mod tests {
         assert_eq!(inner, data);
         Ok(())
     }
+
+    #[test]
+    fn empty_output_hashes_to_the_empty_digest() -> io::Result<()> {
+        let mut w = Sha256Writer::new(Vec::new())?;
+        assert_eq!(w.write(&[])?, 0);
+        let (inner, hex, bytes) = w.finish()?;
+        assert_eq!((inner.len(), bytes), (0, 0));
+        assert_eq!(hex, sha256_hex(&[]));
+        Ok(())
+    }
+
+    /// Fails the first write with `WouldBlock`, then accepts at most 7 bytes per call.
+    #[derive(Default)]
+    struct Flaky {
+        out: Vec<u8>,
+        failed: bool,
+        flushes: u32,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.failed {
+                self.failed = true;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(7);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_and_short_writes_hash_only_the_bytes_the_inner_writer_took() -> io::Result<()> {
+        let data: Vec<u8> = (0..=255).collect();
+        let mut w = Sha256Writer::new(Flaky::default())?;
+        let err = w.write(&data).err().map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::WouldBlock));
+        w.write_all(&data)?; // the caller's retry, split into 7-byte short writes
+        w.flush()?;
+        let (inner, hex, bytes) = w.finish()?;
+        assert_eq!(
+            inner.flushes, 2,
+            "flush and finish both reach the inner writer"
+        );
+        assert_eq!(inner.out, data);
+        assert_eq!((hex, bytes), (sha256_hex(&data), data.len() as u64));
+        Ok(())
+    }
 }
