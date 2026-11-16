@@ -63,11 +63,11 @@ pub fn stream_long_fastq<E: From<IoError>>(
 ) -> Result<(), E> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|s| {
-        s.spawn(move || {
+        spawn_in(s, path, move || {
             if let Err(e) = send_long_chunks(path, chunk.max(1), &tx) {
                 let _ = tx.send(Err(e));
             }
-        });
+        })?;
         for batch in rx {
             on_chunk(batch?)?;
         }
@@ -173,7 +173,9 @@ where
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<R1Batch, IoError>>(2);
     let batch_cap = chunk_size.clamp(1, FASTQ_PAIR_CHUNK);
     std::thread::scope(|s| {
-        s.spawn(move || produce_r1_batches(path, batch_cap, None, &tx));
+        spawn_in(s, path, move || {
+            produce_r1_batches(path, batch_cap, None, &tx);
+        })?;
         let empty_r2 = PackedRead2Bit::unpaired_empty();
         let mut chunk = Vec::with_capacity(batch_cap);
         while let Ok(res) = rx.recv() {
@@ -250,9 +252,13 @@ where
     std::thread::scope(|s| {
         // R1 and R2 are inflated and parsed on their own threads, and paired into chunks on a
         // third, so reading (and freeing used chunks) overlaps alignment.
-        s.spawn(move || produce_r1_batches(r1_path, batch_cap, max_pairs, &tx1));
-        s.spawn(move || produce_r1_batches(r2_path, batch_cap, max_pairs, &tx2));
-        s.spawn(move || {
+        spawn_in(s, r1_path, move || {
+            produce_r1_batches(r1_path, batch_cap, max_pairs, &tx1);
+        })?;
+        spawn_in(s, r2_path, move || {
+            produce_r1_batches(r2_path, batch_cap, max_pairs, &tx2);
+        })?;
+        spawn_in(s, r1_path, move || {
             let mut send = |c: &mut Vec<FastqPair>| -> Result<(), IoError> {
                 let mut full = rx_back
                     .try_recv()
@@ -265,7 +271,7 @@ where
             if let Err(e) = pair_mate_batches(r1_path, chunk_size.max(1), (rx1, rx2), &mut send) {
                 let _ = tx_c.send(Err(e)); // nobody listens if the consumer stopped first
             }
-        });
+        })?;
         consume_chunks(rx_c, &tx_back, &mut on_chunk)
     })
 }
@@ -384,7 +390,7 @@ pub fn read_fastq_pairs_2bit(
     let (tx_buf, rx_buf) = std::sync::mpsc::sync_channel::<MateChunk>(1);
     let _ = tx_buf.send(Vec::with_capacity(FASTQ_PAIR_CHUNK));
     std::thread::scope(|s| {
-        let r1_worker = s.spawn(move || -> Result<(), IoError> {
+        let r1_worker = spawn_in(s, r1_path, move || -> Result<(), IoError> {
             let mut rdr1 = open_maybe_gzip(r1_path)?;
             let mut s1 = FastqLineScratch::default();
             let mut seen = 0usize;
@@ -399,7 +405,7 @@ pub fn read_fastq_pairs_2bit(
                 }
             }
             Ok(())
-        });
+        })?;
         let r2_res = collect_paired_2bit_chunks((r1_path, r2_path), max_pairs, &rx_c1, &tx_buf);
         drop((rx_c1, tx_buf));
         r1_worker.join().map_err(|_| IoError::Parse {
@@ -535,6 +541,20 @@ fn mate_qual(s: &FastqLineScratch, read: PackedRead2Bit, raw: Option<&[u8]>) -> 
     let q = trim_ascii_end(&s.qual);
     let n = raw.map_or(usize::from(read.len), <[u8]>::len);
     q[..n.min(q.len())].to_vec()
+}
+
+/// `s.spawn(f)`, but an OS refusal to start a thread is an error naming `path`, not a panic.
+fn spawn_in<'s, T: Send + 's>(
+    s: &'s std::thread::Scope<'s, '_>,
+    path: &Path,
+    f: impl FnOnce() -> T + Send + 's,
+) -> Result<std::thread::ScopedJoinHandle<'s, T>, IoError> {
+    std::thread::Builder::new()
+        .spawn_scoped(s, f)
+        .map_err(|source| IoError::File {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn fq_err(path: &Path, detail: &str) -> IoError {
