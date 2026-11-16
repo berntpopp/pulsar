@@ -15,14 +15,19 @@ pub struct AlignConfig {
     pub max_intron_len: u32,
     pub min_splice_anchor: u16,
     pub jaccard_pseudocount: f64,
-    /// v0.21 option A (off by default): a mate-facing overhang may only splice up to the placed
-    /// mate's outer end (+1 kb) — TOML `align.overhang_mate_bound`, env `PULSAR_OVERHANG_MATE_BOUND=1`.
-    #[serde(default)]
+    /// v0.21 option A (on by default, `results/v0.21_overhang_approx.md`): a mate-facing overhang
+    /// may only splice up to the placed mate's outer end (+1 kb). TOML `align.overhang_mate_bound`,
+    /// env `PULSAR_OVERHANG_MATE_BOUND=0|1`; off = v0.20 scans.
+    #[serde(default = "default_on")]
     pub overhang_mate_bound: bool,
-    /// v0.21 option D (off by default): one near-overhang k-mer scan per call, each breakpoint
-    /// verified at its hits — TOML `align.overhang_single_scan`, env `PULSAR_OVERHANG_SINGLE_SCAN=1`.
-    #[serde(default)]
+    /// v0.21 option D (on by default): one near-overhang k-mer scan per call, each breakpoint
+    /// verified at its hits. TOML `align.overhang_single_scan`, env `PULSAR_OVERHANG_SINGLE_SCAN=0|1`.
+    #[serde(default = "default_on")]
     pub overhang_single_scan: bool,
+}
+
+const fn default_on() -> bool {
+    true
 }
 
 impl AlignConfig {
@@ -46,8 +51,8 @@ impl Default for AlignConfig {
             max_intron_len: 500_000,
             min_splice_anchor: 5,
             jaccard_pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
-            overhang_mate_bound: false,
-            overhang_single_scan: false,
+            overhang_mate_bound: true,
+            overhang_single_scan: true,
         }
     }
 }
@@ -243,16 +248,19 @@ impl PulsarConfig {
         let _ = writeln!(out, "min_splice_anchor = {}", self.align.min_splice_anchor);
         let _ = writeln!(
             out,
-            "jaccard_pseudocount = {:.6}\n",
+            "jaccard_pseudocount = {:.6}",
             self.align.jaccard_pseudocount
         );
-        // Opt-in switches are written only when on, so the default digest stays the v0.20 one.
-        if self.align.overhang_mate_bound {
-            let _ = writeln!(out, "overhang_mate_bound = true\n");
-        }
-        if self.align.overhang_single_scan {
-            let _ = writeln!(out, "overhang_single_scan = true\n");
-        }
+        let _ = writeln!(
+            out,
+            "overhang_mate_bound = {}",
+            self.align.overhang_mate_bound
+        );
+        let _ = writeln!(
+            out,
+            "overhang_single_scan = {}\n",
+            self.align.overhang_single_scan
+        );
 
         let _ = writeln!(out, "[splice_tensor]");
         let _ = writeln!(out, "min_anchor = {}\n", self.splice_tensor.min_anchor);
@@ -625,21 +633,19 @@ mod tests {
         assert_eq!(parsed.align.max_intron_len, 123_456);
     }
 
-    /// Off (default), the opt-in overhang switches leave the canonical TOML (and its digest) as in
-    /// v0.20; on, they round-trip.
+    /// The v0.21 overhang switches are on by default, written to the canonical TOML, and turn off
+    /// (v0.20 scans) from it.
     #[test]
-    fn overhang_switches_are_opt_in_and_round_trip() {
-        let off = PulsarConfig::default().to_toml_string();
-        assert!(!off.contains("overhang"));
-        let mut on = PulsarConfig::default();
-        assert!(
-            on.apply_toml_str("[align]\noverhang_mate_bound = true\noverhang_single_scan = true\n")
-                .is_ok()
-        );
+    fn overhang_switches_default_on_and_round_trip_off() {
+        let on = PulsarConfig::default();
         assert!(on.align.overhang_mate_bound && on.align.overhang_single_scan);
+        let mut off = PulsarConfig::default();
+        let toml = "[align]\noverhang_mate_bound = false\noverhang_single_scan = false\n";
+        assert!(off.apply_toml_str(toml).is_ok());
+        assert!(!off.align.overhang_mate_bound && !off.align.overhang_single_scan);
         let mut back = PulsarConfig::default();
-        assert!(back.apply_toml_str(&on.to_toml_string()).is_ok());
-        assert!(back.align.overhang_mate_bound && back.align.overhang_single_scan);
+        assert!(back.apply_toml_str(&off.to_toml_string()).is_ok());
+        assert!(!back.align.overhang_mate_bound && !back.align.overhang_single_scan);
         assert!(
             back.apply_toml_str("[align]\noverhang_mate_bound = 1\n")
                 .is_err()
