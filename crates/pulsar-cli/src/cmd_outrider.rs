@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
-    FdrMethod, OutriderConfig, OutriderNull, detect_outliers_and_aberrant_samples,
+    FdrMethod, OutriderConfig, OutriderNull, auto_nb_ae_latent_q,
+    detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
 
@@ -139,6 +140,32 @@ fn parse_genes_tsv(text: &str, chroms: &mut Vec<String>) -> Result<Vec<GeneQuant
     Ok(out)
 }
 
+/// `--null nb-ae` without `--latent-q`: choose `q` automatically, log it, and set it in `cfg` (the
+/// aberrant-sample refit reuses it). Returns the `<out>.latent_q.tsv` row.
+#[expect(clippy::print_stderr, reason = "user-facing log of the chosen q")]
+fn resolve_latent_q(cohort: &[Vec<GeneQuantRecord>], cfg: &mut OutriderConfig) -> Option<String> {
+    if let Some(q) = cfg.latent_q {
+        return Some(format!("{q}\tcli\n"));
+    }
+    if cfg.null != OutriderNull::NbAe {
+        return None;
+    }
+    let c = auto_nb_ae_latent_q(cohort, cfg)?;
+    let tried: Vec<String> = c
+        .scores
+        .iter()
+        .map(|(q, a)| format!("q{q}={a:.4}"))
+        .collect();
+    let how = format!(
+        "Gavish-Donoho rank {}; injected-outlier AUPRC {}",
+        c.gd_rank,
+        tried.join(" ")
+    );
+    eprintln!("pulsar outrider: nb-ae latent q = {} (auto: {how})", c.q);
+    cfg.latent_q = Some(c.q);
+    Some(format!("{}\tauto ({how})\n", c.q))
+}
+
 pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     let mut chroms = Vec::new();
     let mut cohort = Vec::with_capacity(a.samples.len());
@@ -151,7 +178,9 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
             other => other,
         })?);
     }
-    let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &a.cfg);
+    let mut cfg = a.cfg;
+    let q_line = resolve_latent_q(&cohort, &mut cfg);
+    let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &cfg);
     let mut out = String::from("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr\n");
     for c in &calls {
         let name = a.samples.get(c.sample_idx).map_or("?", |s| s.0.as_str());
@@ -170,6 +199,12 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     let mut path = a.out.clone().into_os_string();
     path.push(".aberrant.tsv");
     fs::write(path, bad)?;
+    // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
+    if let Some(line) = q_line {
+        let mut path = a.out.clone().into_os_string();
+        path.push(".latent_q.tsv");
+        fs::write(path, format!("latent_q\tsource\n{line}"))?;
+    }
     Ok(())
 }
 
@@ -331,5 +366,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(m1.contains("missing.genes.tsv"), "{m1}");
         assert!(m2.contains("bad.genes.tsv") && m2.contains("'abc'"), "{m2}");
+    }
+
+    #[test]
+    fn latent_q_row_records_cli_q_and_skips_the_t_default() {
+        let mut cfg = OutriderConfig {
+            latent_q: Some(7),
+            null: OutriderNull::NbAe,
+            ..OutriderConfig::default()
+        };
+        assert_eq!(resolve_latent_q(&[], &mut cfg).as_deref(), Some("7\tcli\n"));
+        let mut t = OutriderConfig::default();
+        assert_eq!(resolve_latent_q(&[], &mut t), None);
+        // nb-ae without --latent-q and no testable cohort: nothing chosen, q stays unset.
+        cfg.latent_q = None;
+        assert_eq!(resolve_latent_q(&[], &mut cfg), None);
+        assert_eq!(cfg.latent_q, None);
     }
 }

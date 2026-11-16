@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::fmath;
 use crate::outrider_ae::fit_nb_autoencoder;
 use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
+use crate::outrider_qsel::{LatentQChoice, select_latent_q};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
 use crate::splicing::{SpliceStrand, power_iter_svd_vec};
 use crate::stats::{
@@ -37,7 +38,8 @@ pub struct OutriderConfig {
     pub max_fdr: f64,
     /// Minimum absolute leave-one-out `|log2_fc|` threshold (`default = 0`, as `OUTRIDER`).
     pub min_abs_log2_fc: f64,
-    /// Optional explicit latent confounder dimension `q` (`None` = `n/5` clamped to `[5, 20]`).
+    /// Optional explicit latent confounder dimension `q` (`None`: `--null t` uses `n/5` clamped to
+    /// `[5, 20]`, `--null nb-ae` the automatic choice of `outrider_qsel`).
     pub latent_q: Option<usize>,
     /// Null for the reported `p` (`default = t`).
     #[serde(default)]
@@ -479,7 +481,10 @@ fn nbae_statistics(
     cfg: &OutriderConfig,
 ) -> Vec<Vec<RawOutriderCall>> {
     let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
-    let fit = fit_nb_autoencoder(&counts, sf, choose_latent_q(sf.len(), cfg.latent_q));
+    let q = cfg
+        .latent_q
+        .unwrap_or_else(|| select_latent_q(&counts, sf).q);
+    let fit = fit_nb_autoencoder(&counts, sf, q);
     let n = sf.len() as f64;
     let per_gene: Vec<Vec<(f64, f64, f64, f64)>> = (counts.par_iter().zip(&fit.mu))
         .zip(&fit.theta)
@@ -506,6 +511,22 @@ fn nbae_statistics(
                 .collect()
         })
         .collect()
+}
+
+/// The automatic `--null nb-ae` latent dimension on the genes `cohort` would test (`None` with
+/// fewer than 3 samples or no tested gene). Passing its `q` as `latent_q` reproduces the run.
+#[must_use]
+pub fn auto_nb_ae_latent_q(
+    cohort: &[Vec<GeneQuantRecord>],
+    cfg: &OutriderConfig,
+) -> Option<LatentQChoice> {
+    let mut expressed = collect_expressed_genes(cohort, &[], cfg.min_median_count);
+    if cohort.len() < 3 || expressed.is_empty() {
+        return None;
+    }
+    let sf = normalise(&mut expressed, cohort.len());
+    let counts: Vec<Vec<f64>> = expressed.into_iter().map(|g| g.counts).collect();
+    Some(select_latent_q(&counts, &sf))
 }
 
 /// Null strata: expression quintile x gene-spread (MAD) tercile of `log2(K + 1)`.

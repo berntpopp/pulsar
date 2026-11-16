@@ -37,6 +37,7 @@ mod index_simd;
 pub mod junction_learn;
 pub mod outrider_ae;
 pub mod outrider_null;
+pub mod outrider_qsel;
 pub mod phasing;
 pub mod phasing_indel;
 mod phasing_mec;
