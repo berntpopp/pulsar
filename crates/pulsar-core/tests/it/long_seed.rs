@@ -83,7 +83,7 @@ fn long_batch_alignments_match_stage_1_3_refine_on_chimeric_reads() {
         .map(|r| align_long_read(&index, r, &cfg))
         .collect();
     let mut full = stage13.clone();
-    let _ = refine_long_alignments(&index, &reads, &mut stage13);
+    let _ = refine_long_alignments(&index, &reads, &mut stage13, &cfg);
     let rep = refine_long_cohort_splicing(&index, &reads, &mut full, &cfg);
     assert_eq!(rep.fusions.len(), 1, "chimeric read must exercise stage 4");
     assert_eq!(full, stage13, "stage 4 must not touch alignments");

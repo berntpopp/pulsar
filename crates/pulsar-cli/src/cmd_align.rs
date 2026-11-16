@@ -756,7 +756,7 @@ fn refine_long_and_call_fusions(
 ) -> Result<Vec<FusionCandidate>, EvalError> {
     let (Some(tsv_p), Some(spill)) = (&opts.out_fusions, spill) else {
         // Without --out-fusions skip the read-only fusion re-alignment (#338).
-        let _ = refine_long_alignments(index, seqs, alns);
+        let _ = refine_long_alignments(index, seqs, alns, &opts.config.align);
         return Ok(Vec::new());
     };
     let mut fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
