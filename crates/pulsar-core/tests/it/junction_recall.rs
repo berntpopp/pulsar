@@ -2,8 +2,9 @@
 
 use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexTranscript, LongReadAlignment, VariantSplicedIndex,
-    align_long_read,
+    align_long_read, align_pair_mates,
 };
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splice_refine::refine_long_alignments;
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
@@ -127,4 +128,45 @@ fn drop_lone_noncanon_clips_only_unsupported_noncanonical_junctions() {
     assert_eq!(refine(&cfg, &reads, &alns), [0, 1]);
     let pair = [read(1_600, 9_000), read(1_600, 9_000)];
     assert_eq!(refine(&cfg, &pair, &[lone.clone(), lone]), [1, 1]);
+}
+
+/// Short reads: annotated intron `[20_000, 30_000)`; the read splices to an exact canonical acceptor
+/// 6 bp downstream inside a 6-mer tandem repeat, so the annotated acceptor explains its overhang with
+/// 1 mismatch.
+fn sr_near_annot_junction(cfg: &AlignConfig) -> Option<(u32, u32)> {
+    let mut s = rand_seq(0x365, 40_000);
+    s[20_000..20_006].copy_from_slice(b"GTAAGT");
+    s[29_994..30_000].copy_from_slice(b"TTTCAG");
+    for k in 0..4 {
+        s[30_000 + 6 * k..30_006 + 6 * k].copy_from_slice(b"TCCTAG");
+    }
+    s[30_001] = b'G';
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(19_000, 20_000), (30_000, 31_000)],
+    };
+    let ctg = IndexContig {
+        name: "c1".into(),
+        seq: s.clone(),
+    };
+    let index = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+    let seq = [&s[19_938..20_000], &s[30_006..30_020]].concat();
+    let r1 = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+    let r2 = PackedRead2Bit::from_ascii(&[], &[]);
+    let m = align_pair_mates(&index, &r1, &r2, cfg).0?;
+    let j = m.junctions_slice().first()?;
+    Some((j.donor_pos, j.acceptor_pos))
+}
+
+/// `exact_annot`: the exact novel junction ties the 1-mismatch annotated one on edit distance and
+/// wins on substitutions; off keeps the annotated one.
+#[test]
+fn exact_annot_prefers_exact_novel_junction_over_one_mismatch_annotated() {
+    assert_eq!(
+        sr_near_annot_junction(&AlignConfig::default()),
+        Some((20_000, 30_000))
+    );
+    let cfg = on(|c| c.junction.exact_annot = true);
+    assert_eq!(sr_near_annot_junction(&cfg), Some((20_000, 30_006)));
 }
