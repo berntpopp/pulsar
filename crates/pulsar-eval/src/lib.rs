@@ -6,9 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use pulsar_core::aligner::{
-    IndexContig, IndexSnp, IndexTranscript, PulsarHashIndex, VariantSplicedIndex,
-};
+use pulsar_core::aligner::{IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex};
 use pulsar_core::quant::QuantTranscript;
 use pulsar_io::error::IoError;
 use pulsar_io::fasta::{ContigView, read_fasta};
@@ -142,7 +140,6 @@ pub fn save_spliced_index_pidx(
     // ponytail: materializes all 64 B blocks (1.55 GB for GRCh38) while saving; stream per contig if index builds get tight
     let blocks: Vec<Vec<_>> = index.chroms.iter().map(|c| c.blocks.to_blocks()).collect();
     let block_slices: Vec<&[_]> = blocks.iter().map(Vec::as_slice).collect();
-    let (prim, ovf) = (&index.hash_index.primary, &index.hash_index.overflow);
     let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
     let meta = if q_txs.is_empty() {
         Vec::new()
@@ -152,7 +149,13 @@ pub fn save_spliced_index_pidx(
             .map_or(0, |m| m.len());
         encode_quant_transcripts_meta(gtf_len, q_txs)
     };
-    write_pidx_with_meta(pidx_p, (prim, ovf), &block_slices, counts, &meta)
+    write_pidx_with_meta(
+        pidx_p,
+        index.hash_index.as_view(),
+        &block_slices,
+        counts,
+        &meta,
+    )
 }
 
 fn load_index_from_pidx(
@@ -167,7 +170,7 @@ fn load_index_from_pidx(
             source,
         })
     };
-    let (hdr, primary, overflow) = read_pidx_tables(pidx).map_err(io_err)?;
+    let (hdr, hash_index) = read_pidx_tables(pidx).map_err(io_err)?;
     let block_counts: Vec<usize> = contigs.iter().map(|c| c.seq.len().div_ceil(128)).collect();
     let expected_blocks = block_counts.iter().sum::<usize>() as u64;
     if hdr.num_blocks != expected_blocks {
@@ -179,7 +182,6 @@ fn load_index_from_pidx(
             ),
         }));
     }
-    let hash_index = PulsarHashIndex { primary, overflow };
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
     // With a VCF the blocks are re-encoded from it, so the stored ones are not even read.
     let pre_blk = if snps.is_empty() {

@@ -1,8 +1,9 @@
+mod pidx;
+
 use std::fs;
 use std::path::Path;
 
 use pulsar_core::aligner::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
-use pulsar_core::index::{PulsarHashBucket, PulsarHashRecord, RefAltCacheBlock};
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{
@@ -21,10 +22,6 @@ use pulsar_io::ga4gh::{
     format_sam_header_with_rg_and_cl,
 };
 use pulsar_io::gtf::read_gtf_transcripts;
-use pulsar_io::hugepage::{
-    HugePageBuffer, MmapFile, PIDX_MAGIC, PageMode, read_pidx_chrom_planes, read_pidx_meta,
-    view_pidx_tables, write_pidx_raw_tables, write_pidx_with_meta,
-};
 use pulsar_io::vcf::read_vcf_variants;
 
 #[test]
@@ -272,105 +269,6 @@ fn verify_cram_roundtrip(
 }
 
 #[test]
-fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> {
-    let tmp = std::env::temp_dir().join(format!("pulsar_idx_rt_{}.pidx", std::process::id()));
-    let mut b0 = PulsarHashBucket::EMPTY;
-    b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);
-    let primary = vec![b0; 64];
-    let overflow = vec![PulsarHashBucket::EMPTY; 2];
-    let ref_seq = b"ACGT".repeat(32);
-    let blocks = RefAltCacheBlock::encode_ref_alt_slices(&ref_seq, &ref_seq);
-    let block_slices = [blocks.as_slice()];
-
-    write_pidx_with_meta(
-        &tmp,
-        (&primary, &overflow),
-        &block_slices,
-        (42, 19),
-        b"pidx-fp-v1",
-    )?;
-    let m = MmapFile::open_huge(&tmp)?;
-    assert!(!m.is_empty());
-    assert!(m.len() >= 64);
-    assert_eq!(read_pidx_meta(&m)?, b"pidx-fp-v1");
-    let (hdr, pri, ov, blk) = view_pidx_tables(&m)?;
-    assert_eq!(hdr.magic, PIDX_MAGIC);
-    assert_eq!(hdr.total_seeds, 42);
-    assert_eq!(hdr.reserved[0], (1u64 << 63) + 19);
-    assert_eq!(pri.len(), 64);
-    assert_eq!(ov.len(), 2);
-    assert_eq!(blk.len(), 1);
-    assert_eq!(pri[0].records[0].flat_coord(), 123_456);
-    verify_corrupt_pidx_overflow_chains(&tmp, &primary, &overflow, &blocks);
-    let _ = fs::remove_file(&tmp);
-
-    assert!(HugePageBuffer::<u64>::new_zeroed(usize::MAX, PageMode::Standard4K).is_err());
-    let mut hbuf = HugePageBuffer::<PulsarHashBucket>::new_zeroed(8, PageMode::Standard4K)?;
-    assert_eq!(hbuf.len(), 8);
-    assert!(!hbuf.is_empty());
-    hbuf.as_mut_slice()[0] = b0;
-    assert_eq!(hbuf.as_slice()[0].records[0].flat_coord(), 123_456);
-    Ok(())
-}
-
-#[test]
-fn pidx_blocks_stream_into_per_contig_planes() -> std::io::Result<()> {
-    let tmp = std::env::temp_dir().join(format!("pulsar_planes_{}.pidx", std::process::id()));
-    let r1 = b"ACGTN".repeat(1_700_000); // 66,407 blocks: more than one 65,536-block read piece
-    let mut a2 = b"TTGCA".repeat(41);
-    let r2 = a2.clone();
-    a2[150] = b'A';
-    let (b1, b2) = (
-        RefAltCacheBlock::encode_ref_alt_slices(&r1, &r1),
-        RefAltCacheBlock::encode_ref_alt_slices(&r2, &a2),
-    );
-    let primary = vec![PulsarHashBucket::EMPTY; 64];
-    write_pidx_raw_tables(&tmp, &primary, &[], &[&b1, &b2], (0, 0))?;
-    let planes = read_pidx_chrom_planes(&tmp, &[b1.len(), b2.len()])?;
-    assert!(read_pidx_chrom_planes(&tmp, &[b1.len(), b2.len() + 1]).is_err());
-    let _ = fs::remove_file(&tmp);
-    assert_eq!(planes.len(), 2);
-    assert_eq!(
-        (planes[0].to_blocks(), planes[1].to_blocks()),
-        (b1.clone(), b2.clone())
-    );
-    assert_eq!(planes[0].heap_bytes(), b1.len() * 32); // no ALT planes stored for an ALT-free contig
-    assert_eq!(planes[1].heap_bytes(), b2.len() * 64);
-    Ok(())
-}
-
-fn verify_corrupt_pidx_overflow_chains(
-    tmp: &Path,
-    primary: &[PulsarHashBucket],
-    overflow: &[PulsarHashBucket],
-    blocks: &[RefAltCacheBlock],
-) {
-    let block_slices = [blocks];
-    let mut bad_pri = primary.to_vec();
-    bad_pri[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 5);
-    let _ = write_pidx_raw_tables(tmp, &bad_pri, overflow, &block_slices, (42, 0));
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
-
-    let mut bad_ov = overflow.to_vec();
-    bad_ov[0].records[7] = PulsarHashRecord::new_chain_bloom(0, 0);
-    let _ = write_pidx_raw_tables(tmp, primary, &bad_ov, &block_slices, (42, 0));
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
-
-    let _ = write_pidx_raw_tables(
-        tmp,
-        &vec![primary[0]; 100],
-        overflow,
-        &block_slices,
-        (42, 0),
-    );
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
-    let _ = fs::write(tmp, b"short");
-    assert!(MmapFile::open_huge(tmp).is_err());
-    let _ = fs::write(tmp, [0u8; 128]);
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
-}
-
-#[test]
 fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
     let fq_tmp = std::env::temp_dir().join(format!("pulsar_long_{}.fastq", std::process::id()));
     let long_seq = b"ACGT".repeat(250);
@@ -387,6 +285,51 @@ fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
     assert_eq!(long_recs.len(), 1);
     assert_eq!(long_recs[0].id, "long_read_1");
     assert_eq!(long_recs[0].seq.len(), 1_000);
+    Ok(())
+}
+
+#[test]
+fn streamed_long_fastq_chunks_match_the_whole_file_and_surface_errors() -> std::io::Result<()> {
+    use pulsar_io::{error::IoError, fastq};
+    use std::fmt::Write as _;
+    let fq = std::env::temp_dir().join(format!("pulsar_long_stream_{}.fastq", std::process::id()));
+    let mut body = String::new();
+    for i in 0..7 {
+        let _ = writeln!(
+            body,
+            "@r{i}\n{}\n+\n{}",
+            "ACGU".repeat(i + 1),
+            "I".repeat(4 * i + 4)
+        );
+    }
+    fs::write(&fq, &body)?;
+    let whole = fastq::read_long_fastq(&fq, None).map_err(std::io::Error::other)?;
+    let mut sizes = Vec::new();
+    let mut streamed = Vec::new();
+    fastq::stream_long_fastq(&fq, 3, |c| -> Result<(), IoError> {
+        sizes.push(c.len());
+        streamed.extend(c);
+        Ok(())
+    })
+    .map_err(std::io::Error::other)?;
+    assert_eq!(sizes, [3, 3, 1]);
+    let ids = |v: &[fastq::LongFastqRecord]| {
+        v.iter()
+            .map(|r| (r.id.clone(), r.seq.clone(), r.qual.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&streamed), ids(&whole));
+    fs::write(&fq, format!("{body}@bad\nACGT\n+\nII\n"))?;
+    let mut n = 0;
+    let res = fastq::stream_long_fastq(&fq, 3, |c| -> Result<(), IoError> {
+        n += c.len();
+        Ok(())
+    });
+    let _ = fs::remove_file(&fq);
+    assert!(
+        res.is_err() && n == 6,
+        "truncated record must fail after the full chunks: {n}"
+    );
     Ok(())
 }
 

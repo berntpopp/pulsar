@@ -24,6 +24,7 @@ use crate::index::{
     PulsarHashRecord, SeedShardSlab, build_merged_exons_by_chrom, finish_hash_index_from_slabs,
     hash_index_scatter_params, scatter_seed_chunk, thin_non_exonic_seeds,
 };
+use crate::index_dense::{DenseHashIndex, validate_dense_hash_index};
 use crate::realign::collect_single_window_seeds;
 pub use crate::realign::{
     MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
@@ -174,7 +175,7 @@ impl IndexedChrom {
 pub struct VariantSplicedIndex {
     pub chroms: Vec<IndexedChrom>,
     pub virtual_windows: Vec<VirtualTranscriptWindow>,
-    pub hash_index: PulsarHashIndex,
+    pub hash_index: DenseHashIndex,
     pub total_seeds: usize,
     pub long_seeds: Option<crate::aligner_long_seed::LongSeedIndex>,
 }
@@ -209,7 +210,8 @@ impl VariantSplicedIndex {
             scatter_seed_chunk(raw, mask, local_bits)
         });
         let total_seeds: usize = slabs.iter().map(SeedShardSlab::len).sum();
-        let hash_index = finish_hash_index_from_slabs(slabs, bucket_bits, sharded)?;
+        let buckets = finish_hash_index_from_slabs(slabs, bucket_bits, sharded)?;
+        let hash_index = DenseHashIndex::try_from_buckets(buckets.as_view())?;
         Ok(Self {
             chroms,
             virtual_windows,
@@ -219,12 +221,12 @@ impl VariantSplicedIndex {
         })
     }
 
-    /// Construct a [`VariantSplicedIndex`] from a prebuilt [`PulsarHashIndex`] without re-indexing (`#81`).
+    /// Construct a [`VariantSplicedIndex`] from a prebuilt [`DenseHashIndex`] without re-indexing (`#81`).
     pub fn try_from_prebuilt_hash(
         contigs: &[IndexContig],
         snps: &[IndexSnp],
         txs: &[IndexTranscript],
-        hash_index: PulsarHashIndex,
+        hash_index: DenseHashIndex,
         total_seeds: usize,
     ) -> Result<Self, IndexLimitError> {
         Self::try_from_prebuilt_owned(
@@ -235,7 +237,7 @@ impl VariantSplicedIndex {
         )
     }
 
-    /// Construct a [`VariantSplicedIndex`] from a prebuilt [`PulsarHashIndex`] and optional [`RefAltCacheBlock`]s (`#295`).
+    /// Construct a [`VariantSplicedIndex`] from a prebuilt [`DenseHashIndex`] and optional [`RefAltCacheBlock`]s (`#295`).
     #[expect(
         clippy::too_many_arguments,
         reason = "prebuilt hash + optional mmap blocks constructor"
@@ -244,7 +246,7 @@ impl VariantSplicedIndex {
         contigs: &[IndexContig],
         snps: &[IndexSnp],
         txs: &[IndexTranscript],
-        hash_index: PulsarHashIndex,
+        hash_index: DenseHashIndex,
         total_seeds: usize,
         chrom_blocks: Option<&[RefAltCacheBlock]>,
     ) -> Result<Self, IndexLimitError> {
@@ -268,18 +270,15 @@ impl VariantSplicedIndex {
         )
     }
 
-    /// Construct a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s and a prebuilt [`PulsarHashIndex`],
+    /// Construct a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s and a prebuilt [`DenseHashIndex`],
     /// with optional per-contig prebuilt [`ChromPlanes`] (a contig whose block count mismatches is re-encoded).
     pub fn try_from_prebuilt_owned(
         contigs: Vec<IndexContig>,
         (snps, transcripts): (&[IndexSnp], &[IndexTranscript]),
-        (hash_index, total_seeds): (PulsarHashIndex, usize),
+        (hash_index, total_seeds): (DenseHashIndex, usize),
         chrom_blocks: Option<Vec<ChromPlanes>>,
     ) -> Result<Self, IndexLimitError> {
-        if hash_index.primary.len() < 64 || !hash_index.primary.len().is_power_of_two() {
-            return Err(IndexLimitError::OverflowChainExhausted { index: 0, max: 64 });
-        }
-        validate_hash_index_view_chains(&hash_index.as_view())?;
+        validate_dense_hash_index(&hash_index.as_view())?;
         let mut chroms = try_build_indexed_chroms(contigs, snps, chrom_blocks)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);

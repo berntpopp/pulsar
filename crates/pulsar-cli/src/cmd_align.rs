@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use pulsar_core::aligner::IndexedChrom;
+use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
@@ -19,8 +19,9 @@ use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::error::IoError;
-use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
+use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
+use pulsar_io::sha_writer::Sha256Writer;
 
 use crate::provenance::{
     DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, still_valid,
@@ -205,7 +206,32 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
         }
         i += 1;
     }
+    // v0.21 overhang approximations (`--config` keys too; env overrides `--config`), `0` = v0.20
+    // scans; the effective values land in `<out>.config.toml`.
+    for (k, v) in [
+        (
+            "PULSAR_OVERHANG_MATE_BOUND",
+            &mut cfg.align.overhang_mate_bound,
+        ),
+        (
+            "PULSAR_OVERHANG_SINGLE_SCAN",
+            &mut cfg.align.overhang_single_scan,
+        ),
+    ] {
+        apply_env_switch(k, std::env::var(k).ok().as_deref(), v)?;
+    }
     parse_align_cli_overrides(args, cfg)
+}
+
+/// `0` / `1` sets the switch, unset leaves it; anything else is an error, not a silent no-op.
+fn apply_env_switch(key: &str, raw: Option<&str>, v: &mut bool) -> Result<(), String> {
+    match raw {
+        None => {}
+        Some("0") => *v = false,
+        Some("1") => *v = true,
+        Some(other) => return Err(format!("{key} must be 0 or 1, got '{other}'")),
+    }
+    Ok(())
 }
 
 fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) -> Result<(), String> {
@@ -527,7 +553,7 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
         let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
         } else {
-            (execute_long_align(opts)?, Vec::new())
+            execute_long_align(opts)?
         };
         if let Some(&out) = output_paths.first() {
             let wall_s = t0.elapsed().as_secs_f64(); // before waiting for any unfinished prehash
@@ -604,7 +630,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
     Ok((opts.config.clone(), bam_digest.into_iter().collect()))
 }
 
-fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
+fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
     let mut loaded = load_or_build_spliced_index_with_mode(
         &opts.fasta,
         opts.gtf.as_deref(),
@@ -614,16 +640,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
     )?;
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
-    let mut reads = Vec::new();
-    for fq_path in &opts.long_fqs {
-        for mut r in read_long_fastq(fq_path, None)? {
-            if opts.out_sam.is_none() {
-                r.id = String::new();
-                r.qual = Vec::new();
-            }
-            reads.push(r);
-        }
-    }
+    let (reads, mut alns) = read_and_align_long(opts, &loaded.index)?;
     let mut eff_cfg = opts.config.clone();
     let def_ph = PhasingParams::default();
     if (opts.out_phased_vcf.is_some() || opts.out_asj.is_some())
@@ -635,10 +652,6 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         eff_cfg.phasing.min_alt_count = 1;
     }
     let seqs: Vec<&[u8]> = reads.iter().map(|r| r.seq.as_slice()).collect();
-    let mut alns: Vec<Option<LongReadAlignment>> = seqs
-        .par_iter()
-        .map(|&s| align_long_read(&loaded.index, s, &eff_cfg.align))
-        .collect();
     // Fusion/circRNA calls are not emitted by `align --long`, so skip that read-only re-alignment (#338).
     let _ = refine_long_alignments(&loaded.index, &seqs, &mut alns);
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
@@ -653,8 +666,9 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         let (vcf_p, asj_p) = (opts.out_phased_vcf.as_deref(), opts.out_asj.as_deref());
         write_optional_phasing_outputs(&contigs, "SAMPLE", &ph_rep, vcf_p, asj_p)?;
     }
+    let mut sam_digest = None;
     if let Some(out_path) = &opts.out_sam {
-        write_long_sam_file(
+        let digest = write_long_sam_file(
             out_path,
             &loaded.index.chroms,
             &reads,
@@ -662,8 +676,32 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
             (&eff_cfg, opts.rg_line.as_deref()),
         )
         .map_err(|e| map_file_err(out_path, e))?;
+        sam_digest = written_digest_entry(out_path, digest);
     }
-    Ok(eff_cfg)
+    Ok((eff_cfg, sam_digest.into_iter().collect()))
+}
+
+/// Read the long-read FASTQs in chunks, aligning each chunk while the next one is parsed (the
+/// alignment does not depend on the read count; only the phasing thresholds do).
+fn read_and_align_long(
+    opts: &AlignOpts,
+    index: &VariantSplicedIndex,
+) -> Result<(Vec<LongFastqRecord>, Vec<Option<LongReadAlignment>>), EvalError> {
+    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    for fq_path in &opts.long_fqs {
+        stream_long_fastq(fq_path, 16_384, |mut chunk| -> Result<(), EvalError> {
+            let align = |r: &LongFastqRecord| align_long_read(index, &r.seq, &opts.config.align);
+            alns.par_extend(chunk.par_iter().map(align));
+            if opts.out_sam.is_none() {
+                for r in &mut chunk {
+                    (r.id, r.qual) = (String::new(), Vec::new());
+                }
+            }
+            reads.append(&mut chunk);
+            Ok(())
+        })?;
+    }
+    Ok((reads, alns))
 }
 
 fn write_long_sam_file(
@@ -672,8 +710,9 @@ fn write_long_sam_file(
     reads: &[LongFastqRecord],
     alns: &[Option<LongReadAlignment>],
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
-) -> io::Result<()> {
-    let mut writer = BufWriter::new(File::create(out_path)?);
+) -> io::Result<(String, u64)> {
+    // Hashed while written, so the provenance sidecar does not re-read a multi-GB SAM.
+    let mut writer = Sha256Writer::new(BufWriter::new(File::create(out_path)?))?;
     let args: Vec<String> = std::env::args().collect();
     let pg_line = format_sam_pg_line(cfg, &args);
     let hdr = format_sam_header_with_rg_and_cl(
@@ -693,7 +732,8 @@ fn write_long_sam_file(
             rg_id.as_deref(),
         )?;
     }
-    writer.flush()
+    let (_, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
+    Ok((sha, bytes))
 }
 
 fn write_long_sam_line<W: Write>(
@@ -727,6 +767,21 @@ fn write_long_sam_line<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_switch_accepts_only_0_and_1() {
+        let mut v = true;
+        assert!(apply_env_switch("K", None, &mut v).is_ok() && v);
+        assert!(apply_env_switch("K", Some("0"), &mut v).is_ok() && !v);
+        assert!(apply_env_switch("K", Some("1"), &mut v).is_ok() && v);
+        for bad in ["false", "off", " 0", ""] {
+            let e = apply_env_switch("K", Some(bad), &mut v)
+                .err()
+                .unwrap_or_default();
+            assert!(e.contains("K must be 0 or 1"), "{bad:?}: {e}");
+            assert!(v, "a rejected value must not change the switch");
+        }
+    }
 
     #[test]
     fn align_arg_validation_rejects_mismatched_mode_output_flags() {
@@ -829,6 +884,12 @@ mod tests {
         let prov_txt = fs::read_to_string(format!("{}.prov.json", sam_p.display()))?;
         assert!(prov_txt.contains("phased.vcf") && prov_txt.contains("asj.tsv"));
         assert!(prov_txt.contains("reads.fq") && prov_txt.contains("ref.fa"));
+        // The SAM digest is hashed while writing (v0.21); it must equal the file's sha256.
+        let sam_digest = pulsar_core::config::sha256_hex(sam_txt.as_bytes());
+        assert!(
+            prov_txt.contains(&sam_digest),
+            "prov.json lacks the SAM sha256"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

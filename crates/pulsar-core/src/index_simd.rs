@@ -9,6 +9,7 @@ use crate::index::{
     FULL_TAG_MASK, MCS_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndex,
     PulsarHashIndexView, PulsarHashRecord, SENTINEL_NIBBLE_MASK,
 };
+use crate::index_dense::DenseHashIndexView;
 
 /// Probe `queries` synchronously (`MLP = 1` baseline for Smoke Test 2).
 #[must_use]
@@ -69,32 +70,28 @@ pub(crate) fn probe_single_bucket_scalar(
     bucket: &PulsarHashBucket,
     q: &ProbeQuery,
 ) -> BucketProbeStep {
-    let mut full_mask = 0u8;
-    let q_full = q.query_tag_word & FULL_TAG_MASK;
-
-    for (i, &rec) in bucket.records.iter().enumerate() {
-        if !rec.is_control() && (rec.0 & FULL_TAG_MASK) == q_full {
-            full_mask |= 1u8 << i;
-        }
-    }
-    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
-    let match_mask =
-        if full_mask == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
-            let mut mcs_mask = 0u8;
-            let q_mcs = q.query_tag_word & MCS_TAG_MASK;
-            for (i, &rec) in bucket.records.iter().enumerate() {
-                if !rec.is_control() && (rec.0 & MCS_TAG_MASK) == q_mcs {
-                    mcs_mask |= 1u8 << i;
-                }
-            }
-            mcs_mask
-        } else {
-            full_mask
-        };
-
     BucketProbeStep {
-        match_mask,
+        match_mask: tag_match_mask_scalar(&bucket.records, q),
         next_overflow: next_bloom_overflow(bucket, q.bloom_bit),
+    }
+}
+
+/// Scalar reference: lanes of `recs` (`<= 8`) whose full tag matches `q`, else (only when `q`
+/// carries a non-zero `strobe2`) whose MCS tag matches.
+#[inline]
+fn tag_match_mask_scalar(recs: &[PulsarHashRecord], q: &ProbeQuery) -> u8 {
+    let lanes = |mask: u64| {
+        let q_tag = q.query_tag_word & mask;
+        recs.iter().enumerate().fold(0u8, |m, (i, rec)| {
+            m | (u8::from(!rec.is_control() && (rec.0 & mask) == q_tag) << i)
+        })
+    };
+    let full_mask = lanes(FULL_TAG_MASK);
+    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
+    if full_mask == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
+        lanes(MCS_TAG_MASK)
+    } else {
+        full_mask
     }
 }
 
@@ -102,74 +99,133 @@ pub(crate) fn probe_single_bucket_scalar(
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) -> BucketProbeStep {
-    use core::arch::x86_64::{
-        _mm512_and_si512, _mm512_cmpeq_epi64_mask, _mm512_load_si512, _mm512_set1_epi64,
-    };
-
+    use core::arch::x86_64::_mm512_load_si512;
     let ptr = core::ptr::from_ref(bucket).cast();
     // SAFETY: `PulsarHashBucket` is `#[repr(C, align(64))]` and exactly 64 bytes wide.
     let v = unsafe { _mm512_load_si512(ptr) };
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "bit-exact u64->i64 SIMD broadcast"
-    )]
-    let sentinel = _mm512_set1_epi64(SENTINEL_NIBBLE_MASK as i64);
-    let is_ctrl = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, sentinel), sentinel);
-    let valid_lanes = !is_ctrl;
-
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "bit-exact u64->i64 SIMD broadcast"
-    )]
-    let full_mask_vec = _mm512_set1_epi64(FULL_TAG_MASK as i64);
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "bit-exact u64->i64 SIMD broadcast"
-    )]
-    let q_full = _mm512_set1_epi64((q.query_tag_word & FULL_TAG_MASK) as i64);
-    let full_eq = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, full_mask_vec), q_full) & valid_lanes;
-
-    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
-    let match_mask =
-        if full_eq == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
-            #[expect(
-                clippy::cast_possible_wrap,
-                reason = "bit-exact u64->i64 SIMD broadcast"
-            )]
-            let mcs_mask_vec = _mm512_set1_epi64(MCS_TAG_MASK as i64);
-            #[expect(
-                clippy::cast_possible_wrap,
-                reason = "bit-exact u64->i64 SIMD broadcast"
-            )]
-            let q_mcs = _mm512_set1_epi64((q.query_tag_word & MCS_TAG_MASK) as i64);
-            _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, mcs_mask_vec), q_mcs) & valid_lanes
-        } else {
-            full_eq
-        };
-
     BucketProbeStep {
-        match_mask,
+        match_mask: tag_match_mask_avx512(v, 0xFF, q),
         next_overflow: next_bloom_overflow(bucket, q.bloom_bit),
     }
 }
 
+/// AVX-512 twin of [`tag_match_mask_scalar`] over the `lanes` of `v` (8 records).
+#[cfg(target_arch = "x86_64")]
 #[inline]
-pub(crate) fn prefetch_bucket(bucket: &PulsarHashBucket) {
+#[target_feature(enable = "avx512f")]
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "bit-exact u64->i64 SIMD broadcasts"
+)]
+fn tag_match_mask_avx512(v: core::arch::x86_64::__m512i, lanes: u8, q: &ProbeQuery) -> u8 {
+    use core::arch::x86_64::{_mm512_and_si512, _mm512_cmpeq_epi64_mask, _mm512_set1_epi64};
+    let eq = |mask: u64| {
+        let q_tag = _mm512_set1_epi64((q.query_tag_word & mask) as i64);
+        _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, _mm512_set1_epi64(mask as i64)), q_tag)
+    };
+    let sentinel = _mm512_set1_epi64(SENTINEL_NIBBLE_MASK as i64);
+    let valid_lanes = lanes & !_mm512_cmpeq_epi64_mask(_mm512_and_si512(v, sentinel), sentinel);
+    let full_eq = eq(FULL_TAG_MASK) & valid_lanes;
+    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
+    if full_eq == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
+        eq(MCS_TAG_MASK) & valid_lanes
+    } else {
+        full_eq
+    }
+}
+
+#[inline]
+fn prefetch<T>(r: &T) {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        let ptr = core::ptr::from_ref(bucket).cast::<i8>();
+        let ptr = core::ptr::from_ref(r).cast::<i8>();
         // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint on any pointer.
         unsafe { _mm_prefetch(ptr, _MM_HINT_T0) };
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = bucket;
+        let _ = r;
     }
 }
 
-/// Zero-allocation single-query probe appending up to `max_hits` into `out` (returns count found).
+/// Stage 1 of a dense probe: prefetch the `offsets[b]..=offsets[b + 1]` pair of bucket `b`.
 #[inline]
+pub fn prefetch_dense_offsets(view: DenseHashIndexView<'_>, b: usize) {
+    prefetch(&view.offsets[b]);
+    prefetch(&view.offsets[b + 1]);
+}
+
+/// Stage 2 of a dense probe: read bucket `b`'s offsets and prefetch its first and last record line.
+#[inline]
+pub fn prefetch_dense_run(view: DenseHashIndexView<'_>, b: usize) {
+    let run = view.bucket(b);
+    if let (Some(first), Some(last)) = (run.first(), run.last()) {
+        prefetch(first);
+        prefetch(last);
+    }
+}
+
+/// Dense-table twin of [`probe_query_into`]: the same hits in the same order with the same
+/// `max_hits` cut-off, by walking the run in the 64 B layout's chunks (8 slots for a run of
+/// `<= 8`, else 7 primary slots + chain record, then 7 per overflow bucket).
+#[inline]
+pub fn probe_dense_into(
+    view: DenseHashIndexView<'_>,
+    q: &ProbeQuery,
+    max_hits: usize,
+    out: &mut Vec<PulsarHashRecord>,
+) -> usize {
+    let start_len = out.len();
+    let run = view.bucket(q.bucket_index(view.num_buckets()));
+    let (head, mut tail) = run.split_at(if run.len() <= 8 { run.len() } else { 7 });
+    append_chunk_hits(out, head, q);
+    // Bloom gating in the bucket layout only skips chunks without a match, so scan every chunk.
+    while !tail.is_empty() && out.len() - start_len <= max_hits {
+        let (chunk, rest) = tail.split_at(tail.len().min(7));
+        append_chunk_hits(out, chunk, q);
+        tail = rest;
+    }
+    out.len() - start_len
+}
+
+#[inline]
+fn append_chunk_hits(dst: &mut Vec<PulsarHashRecord>, chunk: &[PulsarHashRecord], q: &ProbeQuery) {
+    let mut mask = chunk_match_mask(chunk, q);
+    while mask != 0 {
+        dst.push(chunk[mask.trailing_zeros() as usize]);
+        mask &= mask - 1;
+    }
+}
+
+/// Match mask of a `<= 8`-record dense chunk (AVX-512 masked load when available).
+#[inline]
+fn chunk_match_mask(chunk: &[PulsarHashRecord], q: &ProbeQuery) -> u8 {
+    debug_assert!(chunk.len() <= 8);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: `avx512f` support was verified via `is_x86_feature_detected!`.
+            return unsafe { chunk_match_mask_avx512(chunk, q) };
+        }
+    }
+    tag_match_mask_scalar(chunk, q)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn chunk_match_mask_avx512(chunk: &[PulsarHashRecord], q: &ProbeQuery) -> u8 {
+    use core::arch::x86_64::_mm512_maskz_loadu_epi64;
+    #[expect(clippy::cast_possible_truncation, reason = "chunk.len() <= 8")]
+    let lanes = ((1u16 << chunk.len()) - 1) as u8;
+    // SAFETY: lanes `0..chunk.len()` are in bounds of `chunk`; AVX-512 masked loads suppress
+    // faults on masked-off lanes, which load as zero and are cleared from the result by `lanes`.
+    let v = unsafe { _mm512_maskz_loadu_epi64(lanes, chunk.as_ptr().cast()) };
+    tag_match_mask_avx512(v, lanes, q)
+}
+
+/// Zero-allocation single-query probe appending up to `max_hits` into `out` (returns count found).
 pub fn probe_query_into(
     view: PulsarHashIndexView<'_>,
     q: &ProbeQuery,
@@ -192,7 +248,6 @@ pub fn probe_query_into(
 }
 
 /// Probe `view` for `q`, returning [`IndexLimitError::SeedOccurrenceCapExceeded`] if hits exceed `max_hits`.
-#[inline]
 pub fn probe_query_checked(
     view: PulsarHashIndexView<'_>,
     q: &ProbeQuery,
@@ -352,12 +407,12 @@ fn probe_primary_pipeline_avx512<const RING: usize>(
     let n_pri = primary.len();
     let n_q = queries.len();
     for q in queries.iter().take(RING.min(n_q)) {
-        prefetch_bucket(&primary[q.bucket_index(n_pri)]);
+        prefetch(&primary[q.bucket_index(n_pri)]);
     }
     let mut total = 0usize;
     for (i, q) in queries.iter().enumerate() {
         if i + RING < n_q {
-            prefetch_bucket(&primary[queries[i + RING].bucket_index(n_pri)]);
+            prefetch(&primary[queries[i + RING].bucket_index(n_pri)]);
         }
         // SAFETY: `avx512f` is enabled on this function and `bucket_index` is masked `< n_pri`.
         let step = unsafe { probe_single_bucket_avx512(&primary[q.bucket_index(n_pri)], q) };
@@ -390,7 +445,7 @@ fn init_coro_ring<const RING: usize>(
     for slot in slots.iter_mut() {
         if next_q < queries.len() {
             let b_idx = queries[next_q].bucket_index(n_pri);
-            prefetch_bucket(&view.primary[b_idx]);
+            prefetch(&view.primary[b_idx]);
             #[expect(clippy::cast_possible_truncation, reason = "query & bucket < 2^32")]
             {
                 *slot = CoroSlot {
@@ -422,7 +477,7 @@ fn advance_coro_slot(
     active_cnt: &mut usize,
 ) {
     if let Some(ov_idx) = next_ov {
-        prefetch_bucket(&view.overflow[ov_idx]);
+        prefetch(&view.overflow[ov_idx]);
         #[expect(clippy::cast_possible_truncation, reason = "overflow < 2^32")]
         {
             s.bucket_idx = ov_idx as u32;
@@ -430,7 +485,7 @@ fn advance_coro_slot(
         s.in_overflow = true;
     } else if *next_q < queries.len() {
         let b_idx = queries[*next_q].bucket_index(n_pri);
-        prefetch_bucket(&view.primary[b_idx]);
+        prefetch(&view.primary[b_idx]);
         #[expect(clippy::cast_possible_truncation, reason = "query & bucket < 2^32")]
         {
             *s = CoroSlot {
@@ -455,3 +510,7 @@ fn append_hits(dst: &mut Vec<PulsarHashRecord>, bucket: &PulsarHashBucket, mut m
         mask &= mask - 1;
     }
 }
+
+#[cfg(test)]
+#[path = "index_simd_tests.rs"]
+mod tests;

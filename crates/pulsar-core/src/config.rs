@@ -4,9 +4,58 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
-use crate::aligner::AlignConfig;
 use crate::phasing::PhasingConfig;
-use crate::splicing::{Fraser2OutlierConfig, SpliceTensorConfig};
+use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceTensorConfig};
+
+/// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+pub struct AlignConfig {
+    pub max_subs_tier0: u8,
+    pub max_edits: u8,
+    pub max_intron_len: u32,
+    pub min_splice_anchor: u16,
+    pub jaccard_pseudocount: f64,
+    /// v0.21 option A (on by default, `results/v0.21_overhang_approx.md`): a mate-facing overhang
+    /// may only splice up to the placed mate's outer end (+1 kb). TOML `align.overhang_mate_bound`,
+    /// env `PULSAR_OVERHANG_MATE_BOUND=0|1`; off = v0.20 scans.
+    #[serde(default = "default_on")]
+    pub overhang_mate_bound: bool,
+    /// v0.21 option D (on by default): one near-overhang k-mer scan per call, each breakpoint
+    /// verified at its hits. TOML `align.overhang_single_scan`, env `PULSAR_OVERHANG_SINGLE_SCAN=0|1`.
+    #[serde(default = "default_on")]
+    pub overhang_single_scan: bool,
+}
+
+const fn default_on() -> bool {
+    true
+}
+
+impl AlignConfig {
+    /// Length-scaled edit budget (`10` for `<= 119` bp reads; `~9%` for `121..192` bp reads).
+    #[must_use]
+    pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
+        let s = read_len.div_euclid(11);
+        if s > self.max_edits {
+            s
+        } else {
+            self.max_edits
+        }
+    }
+}
+
+impl Default for AlignConfig {
+    fn default() -> Self {
+        Self {
+            max_subs_tier0: 2,
+            max_edits: 10,
+            max_intron_len: 500_000,
+            min_splice_anchor: 5,
+            jaccard_pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
+            overhang_mate_bound: true,
+            overhang_single_scan: true,
+        }
+    }
+}
 
 /// Named alignment and calling presets (`--preset <sr|ont-drna|ont-cdna|hifi>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,8 +248,18 @@ impl PulsarConfig {
         let _ = writeln!(out, "min_splice_anchor = {}", self.align.min_splice_anchor);
         let _ = writeln!(
             out,
-            "jaccard_pseudocount = {:.6}\n",
+            "jaccard_pseudocount = {:.6}",
             self.align.jaccard_pseudocount
+        );
+        let _ = writeln!(
+            out,
+            "overhang_mate_bound = {}",
+            self.align.overhang_mate_bound
+        );
+        let _ = writeln!(
+            out,
+            "overhang_single_scan = {}\n",
+            self.align.overhang_single_scan
         );
 
         let _ = writeln!(out, "[splice_tensor]");
@@ -311,6 +370,8 @@ impl PulsarConfig {
             "max_intron_len" => self.align.max_intron_len = parse_u32(val, line)?,
             "min_splice_anchor" => self.align.min_splice_anchor = parse_u16(val, line)?,
             "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
+            "overhang_mate_bound" => self.align.overhang_mate_bound = parse_bool(val, line)?,
+            "overhang_single_scan" => self.align.overhang_single_scan = parse_bool(val, line)?,
             _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
         }
         Ok(())
@@ -364,6 +425,10 @@ fn parse_u64(v: &str, line: usize) -> Result<u64, String> {
 fn parse_usize(v: &str, line: usize) -> Result<usize, String> {
     v.parse::<usize>()
         .map_err(|e| format!("line {line}: invalid usize '{v}': {e}"))
+}
+fn parse_bool(v: &str, line: usize) -> Result<bool, String> {
+    v.parse::<bool>()
+        .map_err(|e| format!("line {line}: invalid bool '{v}': {e}"))
 }
 fn parse_f64(v: &str, line: usize) -> Result<f64, String> {
     v.parse::<f64>()
@@ -566,5 +631,24 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(parsed.align.max_intron_len, 123_456);
+    }
+
+    /// The v0.21 overhang switches are on by default, written to the canonical TOML, and turn off
+    /// (v0.20 scans) from it.
+    #[test]
+    fn overhang_switches_default_on_and_round_trip_off() {
+        let on = PulsarConfig::default();
+        assert!(on.align.overhang_mate_bound && on.align.overhang_single_scan);
+        let mut off = PulsarConfig::default();
+        let toml = "[align]\noverhang_mate_bound = false\noverhang_single_scan = false\n";
+        assert!(off.apply_toml_str(toml).is_ok());
+        assert!(!off.align.overhang_mate_bound && !off.align.overhang_single_scan);
+        let mut back = PulsarConfig::default();
+        assert!(back.apply_toml_str(&off.to_toml_string()).is_ok());
+        assert!(!back.align.overhang_mate_bound && !back.align.overhang_single_scan);
+        assert!(
+            back.apply_toml_str("[align]\noverhang_mate_bound = 1\n")
+                .is_err()
+        );
     }
 }

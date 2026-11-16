@@ -19,7 +19,9 @@
 //! read whose best alignment leaves an end unexplained.
 
 use crate::aligner::VariantSplicedIndex;
-use crate::aligner_denovo::{build_kmer_pattern, is_informative_kmer, scan_bitplane_pattern};
+use crate::aligner_denovo::{
+    BitPattern, build_kmer_pattern, is_informative_kmer, scan_bitplane_pattern,
+};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_rescue::{
     CoreContext, OverhangHit, eval_denovo_left_hit, eval_denovo_right_hit, is_adapter_3p_at,
@@ -41,6 +43,9 @@ const SHORT_SCAN_BP: usize = 2_500;
 /// How far a near-scan k-mer may move into the overhang to skip low-quality bases.
 const MAX_LQ_SHIFT: usize = 6;
 
+/// Slack (bp) past the placed mate's outer end that a mate-facing overhang partner may reach.
+const MATE_BOUND_SLACK: usize = 1_000;
+
 /// Exact k-mer taken from the overhang, adjacent to the core boundary.
 const FAR_K: usize = 12;
 /// A k-mer hitting more often than this in the far window is a repeat: the placement is ambiguous.
@@ -51,6 +56,36 @@ const LOCAL_INDEL: i64 = 4;
 /// Overhang (bp, exact) a far junction needs for its intron length; one mismatch costs `+4` bp.
 const fn far_min_overhang(intron: usize) -> u16 {
     if intron <= 65_536 { 14 } else { 16 }
+}
+
+/// `(min donor, max acceptor)` for the de novo overhang partners of read candidate `gc`, given its
+/// placed mate (option A, `overhang_mate_bound`). In an inward `FR` pair the fragment ends at the
+/// reverse mate's end and starts at the forward mate's start, so the forward read's right overhang
+/// cannot splice past the mate's end and the reverse read's left overhang not before the mate's
+/// start (`+ MATE_BOUND_SLACK`). Unbounded without a mate, on another chromosome or the same
+/// strand, when the candidate lies past the mate (discordant), and for the side facing away.
+pub(crate) fn mate_partner_bound(
+    anchor: Option<&MateAlignment>,
+    gc: &GenomicCand,
+    read_len: u8,
+    cfg: &AlignConfig,
+) -> (usize, usize) {
+    let open = (0, usize::MAX);
+    let Some(a) = anchor
+        .filter(|a| cfg.overhang_mate_bound && a.chrom_id == gc.chrom_id && a.is_rc != gc.is_rc)
+    else {
+        return open;
+    };
+    let (s, e) = (a.start_pos(), a.end_pos());
+    // A clipped outer mate end may hide an intron (an unspliced 5' overhang): no bound then.
+    let (s_clip, e_clip) = (a.r_start > 0, a.soft_clipped > a.r_start);
+    if !gc.is_rc && !e_clip && gc.diag1 <= i64::from(e) {
+        (0, e as usize + MATE_BOUND_SLACK)
+    } else if gc.is_rc && !s_clip && i64::from(s) <= gc.diag1 + i64::from(read_len) {
+        ((s as usize).saturating_sub(MATE_BOUND_SLACK), usize::MAX)
+    } else {
+        open
+    }
 }
 
 /// Read range `[lo, hi)` of an overhang hit.
@@ -147,7 +182,9 @@ pub(crate) fn try_far_right_overhang(
     // `range` bounds whole k-mers (exclusive end), so the last acceptor sits FAR_K before it.
     let range = (
         d_lo + near_bp,
-        (d_lo + (q - b_lo) + max_intron + FAR_K).min(ctx.chr.ref_seq.len()),
+        (d_lo + (q - b_lo) + max_intron + FAR_K)
+            .min(ctx.chr.ref_seq.len())
+            .min(ctx.partner_bound.1.saturating_add(q - b_lo + FAR_K)),
     );
     let eval = |h: usize, slot: &mut Option<(i32, OverhangHit)>| {
         for b in b_lo..=b_hi {
@@ -181,7 +218,8 @@ pub(crate) fn try_far_left_overhang(
     };
     let max_intron = ctx.cfg.max_intron_len as usize;
     let range = (
-        a_lo.saturating_sub(max_intron + FAR_K),
+        a_lo.saturating_sub(max_intron + FAR_K)
+            .max(ctx.partner_bound.0.saturating_sub(FAR_K + b_hi - q)),
         a_lo.saturating_sub(near_bp),
     );
     let eval = |h: usize, slot: &mut Option<(i32, OverhangHit)>| {
@@ -210,6 +248,182 @@ fn informative_shift(
         .find(|&off| start(off).is_some_and(|p| p + k <= m && is_informative_kmer(ctx.read, p, k)))
 }
 
+/// One breakpoint `b` of a near overhang scan: the exact `pat` k-mer at read `k_pos` is searched
+/// over genome `range` (k-mer starts, exclusive end); a hit `h` puts the partner site at
+/// `h + b - k_pos`. `fixed` is the core-side site (`du` of a right overhang, `au` of a left one).
+struct NearProbe {
+    right: bool,
+    b: usize,
+    fixed: usize,
+    mask: u8,
+    nc_ok: bool,
+    k_pos: usize,
+    pat: BitPattern,
+    range: (usize, usize),
+}
+
+impl NearProbe {
+    /// No motif at the core-side site: only a non-canonical pair could follow, and only while
+    /// nothing better is found (a variant-created `GT` absent from REF, say).
+    const fn skip(&self, best_some: bool) -> bool {
+        self.mask == 0 && (!self.nc_ok || best_some)
+    }
+
+    fn eval(&self, ctx: &CoreContext<'_>, h: usize, best: &mut Option<(i32, OverhangHit)>) {
+        let partner = h + self.b - self.k_pos;
+        if self.right {
+            let other = classify_acceptor_dinuc(ctx.chr, partner);
+            if let Some(strand) = pair_strand(self.mask, other, self.nc_ok) {
+                eval_denovo_right_hit(ctx, (self.b, self.fixed, partner), strand, best);
+            }
+        } else if let Some(strand) = pair_strand(
+            self.mask,
+            classify_donor_dinuc(ctx.chr, partner),
+            self.nc_ok,
+        ) {
+            eval_denovo_left_hit(ctx, (self.b, partner, self.fixed), strand, best);
+        }
+    }
+}
+
+/// Probe of breakpoint `b` of a near right overhang (read `b..`): acceptor `42..16_384` bp
+/// downstream of the donor.
+fn near_right_probe(ctx: &CoreContext<'_>, b: usize) -> Option<NearProbe> {
+    let m = usize::from(ctx.read.len);
+    let k = (m - b).min(10);
+    let off = informative_shift(ctx, k, |o| Some(b + o))?;
+    let du = usize::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)).ok()?;
+    if is_adapter_3p_at(ctx.read, b) {
+        return None;
+    }
+    let scan_bp = if m - b < 12 {
+        SHORT_SCAN_BP
+    } else {
+        DENOVO_SCAN_BP
+    };
+    let s_hi = (du + scan_bp + off + k)
+        .min(ctx.chr.ref_seq.len())
+        .min(ctx.partner_bound.1.saturating_add(off + k));
+    Some(NearProbe {
+        right: true,
+        b,
+        fixed: du,
+        mask: classify_donor_dinuc(ctx.chr, du),
+        nc_ok: m - b >= MIN_NONCANON_ANCHOR,
+        k_pos: b + off,
+        pat: build_kmer_pattern(ctx.read, b + off, k),
+        range: (du + 42 + off, s_hi),
+    })
+}
+
+/// Probe of breakpoint `b` of a near left overhang (read `..b`): donor `40..16_384` bp upstream
+/// of the acceptor.
+fn near_left_probe(ctx: &CoreContext<'_>, b: usize, has_5p: bool) -> Option<NearProbe> {
+    let k = if b < 12 || (has_5p && b < 22) { 8 } else { 10 };
+    let a_i = ctx.diag + i64::try_from(b).unwrap_or(0);
+    let off = informative_shift(ctx, k, |o| b.checked_sub(k + o))?;
+    let au = usize::try_from(a_i).ok().filter(|_| a_i >= 2)?;
+    let scan_bp = if k == 8 {
+        SHORT_SCAN_BP
+    } else {
+        DENOVO_SCAN_BP
+    };
+    let s_lo = au
+        .saturating_sub(scan_bp + k + off)
+        .max(ctx.partner_bound.0.saturating_sub(k + off));
+    let s_hi = au.saturating_sub(40 + off).min(ctx.chr.ref_seq.len());
+    Some(NearProbe {
+        right: false,
+        b,
+        fixed: au,
+        mask: classify_acceptor_dinuc(ctx.chr, au),
+        nc_ok: b >= MIN_NONCANON_ANCHOR,
+        k_pos: b - k - off,
+        pat: build_kmer_pattern(ctx.read, b - k - off, k),
+        range: (s_lo, s_hi),
+    })
+}
+
+/// Scan each breakpoint's k-mer over its window and test every hit, in breakpoint order.
+fn run_near_probes(
+    ctx: &CoreContext<'_>,
+    probes: &[Option<NearProbe>],
+    best: &mut Option<(i32, OverhangHit)>,
+) {
+    if ctx.cfg.overhang_single_scan {
+        return single_scan_near(ctx, probes, best);
+    }
+    for p in probes.iter().flatten() {
+        if p.skip(best.is_some()) {
+            continue;
+        }
+        let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
+        let n = scan_bitplane_pattern(&ctx.chr.blocks, p.range, &p.pat, &mut hits);
+        for &h in &hits[..n] {
+            p.eval(ctx, h, best);
+        }
+    }
+}
+
+/// Option D (`overhang_single_scan`): one scan, with the k-mer lying farthest into the overhang
+/// (past every breakpoint, so on the partner exon whichever breakpoint is true), over the union of
+/// the breakpoints' windows on the overhang diagonal. Each breakpoint then checks its own k-mer
+/// only at the hits' diagonals. A hit whose locator k-mer mismatches (read error, SNV) is missed.
+fn single_scan_near(
+    ctx: &CoreContext<'_>,
+    probes: &[Option<NearProbe>],
+    best: &mut Option<(i32, OverhangHit)>,
+) {
+    let all = probes.iter().flatten();
+    let loc = if probes.iter().flatten().any(|p| p.right) {
+        all.max_by_key(|p| p.k_pos)
+    } else {
+        all.min_by_key(|p| p.k_pos + p.pat.len) // left k-mers differ in length (8 / 10)
+    };
+    let Some(loc) = loc else { return };
+    let lk = loc.pat.len;
+    // each active probe's window, moved onto the locator k-mer
+    let (lo, hi) = probes
+        .iter()
+        .flatten()
+        .filter(|p| !p.skip(best.is_some()))
+        .map(|p| {
+            let lo = (p.range.0 + loc.k_pos).saturating_sub(p.k_pos);
+            (
+                lo,
+                (p.range.1 + loc.k_pos + lk).saturating_sub(p.k_pos + p.pat.len),
+            )
+        })
+        .fold((usize::MAX, 0), |(a, b), (l, h)| (a.min(l), b.max(h)));
+    if lo >= hi {
+        return; // no active breakpoint (or empty windows)
+    }
+    let mut hits = [0usize; 64];
+    let range = (lo, hi.min(ctx.chr.ref_seq.len()));
+    let n = scan_bitplane_pattern(&ctx.chr.blocks, range, &loc.pat, &mut hits);
+    for p in probes.iter().flatten() {
+        // Decided once per breakpoint, before its hits, as the per-breakpoint (v0.20) path does.
+        if p.skip(best.is_some()) {
+            continue;
+        }
+        let same = p.k_pos == loc.k_pos && p.pat.len == lk;
+        for &h in &hits[..n] {
+            let Some(hb) = (h + p.k_pos).checked_sub(loc.k_pos) else {
+                continue;
+            };
+            if hb >= p.range.0 && hb + p.pat.len <= p.range.1 && (same || kmer_at(ctx, &p.pat, hb))
+            {
+                p.eval(ctx, hb, best);
+            }
+        }
+    }
+}
+
+/// Whether `pat` matches the genome (REF or ALT per base) exactly at `pos`.
+fn kmer_at(ctx: &CoreContext<'_>, pat: &BitPattern, pos: usize) -> bool {
+    scan_bitplane_pattern(&ctx.chr.blocks, (pos, pos + pat.len), pat, &mut [0usize; 1]) == 1
+}
+
 /// Near right overhang (read `b..`): acceptor partner `42..16_384` bp downstream of the donor.
 pub(crate) fn try_near_right_overhang(
     ctx: &CoreContext<'_>,
@@ -224,34 +438,12 @@ pub(crate) fn try_near_right_overhang(
     if b_lo > b_hi || is_adapter_3p_at(ctx.read, core_r) {
         return;
     }
-    for b in b_lo..=b_hi {
-        let k = (m - b).min(10);
-        let Some(off) = informative_shift(ctx, k, |o| Some(b + o)) else {
-            continue;
-        };
-        let Ok(du) = usize::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
-            continue;
-        };
-        let d_mask = classify_donor_dinuc(ctx.chr, du);
-        let nc_ok = m - b >= MIN_NONCANON_ANCHOR; // e.g. variant-created GT absent from REF
-        if is_adapter_3p_at(ctx.read, b) || (d_mask == 0 && (!nc_ok || best.is_some())) {
-            continue;
-        }
-        let pat = build_kmer_pattern(ctx.read, b + off, k);
-        let scan_bp = if m - b < 12 {
-            SHORT_SCAN_BP
-        } else {
-            DENOVO_SCAN_BP
-        };
-        let s_hi = (du + scan_bp + off + k).min(ctx.chr.ref_seq.len());
-        let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
-        let n = scan_bitplane_pattern(&ctx.chr.blocks, (du + 42 + off, s_hi), &pat, &mut hits);
-        for au in hits[..n].iter().map(|h| h - off) {
-            if let Some(strand) = pair_strand(d_mask, classify_acceptor_dinuc(ctx.chr, au), nc_ok) {
-                eval_denovo_right_hit(ctx, (b, du, au), strand, best);
-            }
-        }
-    }
+    let probes: [_; 4] = core::array::from_fn(|i| {
+        (b_lo + i <= b_hi)
+            .then(|| near_right_probe(ctx, b_lo + i))
+            .flatten()
+    });
+    run_near_probes(ctx, &probes, best);
 }
 
 /// Near left overhang (read `..b`): donor partner `40..16_384` bp upstream of the acceptor.
@@ -268,36 +460,12 @@ pub(crate) fn try_near_left_overhang(
         return;
     }
     let has_5p = (0..=2).any(|p| is_adapter_5p_at(ctx.read, p));
-    for b in b_lo..=b_hi {
-        let k = if b < 12 || (has_5p && b < 22) { 8 } else { 10 };
-        let a_i = ctx.diag + i64::try_from(b).unwrap_or(0);
-        let Some(off) = informative_shift(ctx, k, |o| b.checked_sub(k + o)) else {
-            continue;
-        };
-        let (Ok(au), true) = (usize::try_from(a_i), a_i >= 2) else {
-            continue;
-        };
-        let a_mask = classify_acceptor_dinuc(ctx.chr, au);
-        let nc_ok = b >= MIN_NONCANON_ANCHOR;
-        if a_mask == 0 && (!nc_ok || best.is_some()) {
-            continue;
-        }
-        let pat = build_kmer_pattern(ctx.read, b - k - off, k);
-        let scan_bp = if k == 8 {
-            SHORT_SCAN_BP
-        } else {
-            DENOVO_SCAN_BP
-        };
-        let s_lo = au.saturating_sub(scan_bp + k + off);
-        let s_hi = au.saturating_sub(40 + off).min(ctx.chr.ref_seq.len());
-        let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
-        let n = scan_bitplane_pattern(&ctx.chr.blocks, (s_lo, s_hi), &pat, &mut hits);
-        for du in hits[..n].iter().map(|h| h + k + off) {
-            if let Some(strand) = pair_strand(a_mask, classify_donor_dinuc(ctx.chr, du), nc_ok) {
-                eval_denovo_left_hit(ctx, (b, du, au), strand, best);
-            }
-        }
-    }
+    let probes: [_; 4] = core::array::from_fn(|i| {
+        (b_lo + i <= b_hi)
+            .then(|| near_left_probe(ctx, b_lo + i, has_5p))
+            .flatten()
+    });
+    run_near_probes(ctx, &probes, best);
 }
 
 /// Read bases before a clipped 3' end where the exon core search starts (one syncmer length).
@@ -317,10 +485,11 @@ pub(crate) fn far_rescue(
 ) -> Option<MateAlignment> {
     let b = tr.best?;
     if let Some((diag, pivot)) = far_side(index, read, &b) {
-        let gc = GenomicCand {
+        let mut gc = GenomicCand {
             pair_sites,
             ..GenomicCand::new(b.chrom_id, b.is_rc, (diag, pivot), (diag, pivot))
         };
+        gc.partner_bound = mate_partner_bound(anchor, &gc, read.len, cfg);
         if let Some(c) =
             verify_genomic(index, read, gc, cfg, true).filter(|c| c.junc_cnt > b.junc_cnt)
         {
@@ -375,4 +544,58 @@ fn far_side(
         .max_by_key(|((_, core), _)| *core)?
         .1;
     Some((side.0, u16::try_from(side.1).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realign::RealignTier;
+    use crate::splicing::AlignedSpan;
+
+    #[test]
+    fn mate_partner_bound_only_bounds_the_mate_facing_side_of_a_concordant_pair() {
+        let mate = |is_rc| {
+            let (meta, sp) = (
+                (0, is_rc, RealignTier::Tier0HammingVcf),
+                (5_000, 5_100, 100),
+            );
+            let span = AlignedSpan::new(sp.0, sp.1, sp.2);
+            MateAlignment::single_span(meta, (0, 0, 0, 0), (0, 100), span)
+        };
+        let (fwd, rev) = (mate(false), mate(true));
+        let on = AlignConfig {
+            overhang_mate_bound: true,
+            ..AlignConfig::default()
+        };
+        let gc = |chrom, is_rc, diag| GenomicCand::new(chrom, is_rc, (diag, 0), (diag, 0));
+        let b = |a: Option<&MateAlignment>, g: GenomicCand, c| mate_partner_bound(a, &g, 100, c);
+        let open = (0, usize::MAX);
+        // forward read upstream of a reverse mate: acceptor <= mate end + 1 kb
+        assert_eq!(b(Some(&rev), gc(0, false, 4_000), &on), (0, 6_100));
+        // reverse read downstream of a forward mate: donor >= mate start - 1 kb
+        assert_eq!(b(Some(&fwd), gc(0, true, 6_000), &on), (4_000, usize::MAX));
+        // switch off, no mate, same strand, other chromosome, discordant placement: unbounded
+        let off = AlignConfig {
+            overhang_mate_bound: false,
+            ..AlignConfig::default()
+        };
+        assert_eq!(b(Some(&rev), gc(0, false, 4_000), &off), open);
+        assert_eq!(b(None, gc(0, false, 4_000), &on), open);
+        assert_eq!(b(Some(&fwd), gc(0, false, 4_000), &on), open);
+        assert_eq!(b(Some(&rev), gc(1, false, 4_000), &on), open);
+        assert_eq!(b(Some(&rev), gc(0, false, 5_101), &on), open);
+        assert_eq!(b(Some(&fwd), gc(0, true, 4_899), &on), open);
+        // the mate's facing end soft-clipped (maybe an unspliced overhang): unbounded
+        let (mut rev_clip, mut fwd_clip) = (rev, fwd);
+        (rev_clip.r_end, rev_clip.soft_clipped) = (92, 8);
+        (fwd_clip.r_start, fwd_clip.soft_clipped) = (8, 8);
+        assert_eq!(b(Some(&rev_clip), gc(0, false, 4_000), &on), open);
+        assert_eq!(b(Some(&fwd_clip), gc(0, true, 6_000), &on), open);
+        // only the end facing away clipped: still bounded
+        (fwd_clip.r_start, fwd_clip.r_end) = (0, 92);
+        assert_eq!(
+            b(Some(&fwd_clip), gc(0, true, 6_000), &on),
+            (4_000, usize::MAX)
+        );
+    }
 }

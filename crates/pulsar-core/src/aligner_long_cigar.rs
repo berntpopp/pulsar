@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_chain::best_shifted_matches;
+use crate::aligner_long_nw::banded_spliced_nw;
 use crate::splice_motif::{canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
@@ -452,81 +453,6 @@ fn free_end_extension_len(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, 
         std::mem::swap(&mut prev_dp, &mut curr_dp);
     }
     (best.1, best.2)
-}
-
-fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
-    let (rows, cols) = (qm.len(), tm.len());
-    if rows == 0 || cols == 0 {
-        *dp_score -= 4 + 2 * i32::try_from(rows + cols).unwrap_or(0);
-        return vec![if rows > 0 { 1u8 } else { 2u8 }; rows + cols];
-    }
-    if rows == cols && qm.eq_ignore_ascii_case(tm) {
-        *dp_score += 2 * i32::try_from(rows).unwrap_or(0);
-        return vec![0u8; rows];
-    }
-    let (band, neg_inf) = ((rows.abs_diff(cols) + 64).max(128).min(cols + 1), -1 << 29);
-    let b_stride = (2 * band + 3).min(cols + 3);
-    let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
-    let (mut tb, mut c_los) = (vec![0u8; (rows + 1) * b_stride], vec![0usize; rows + 1]);
-    prev_dp[0] = 0;
-    for c in 1..=cols.min(band) {
-        (prev_dp[c], tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
-    }
-    for r in 1..=rows {
-        #[expect(clippy::integer_division, reason = "band center interpolation")]
-        let center = (r * cols) / rows;
-        let (c_lo, c_hi) = (center.saturating_sub(band), (center + band).min(cols));
-        if c_lo > c_hi {
-            break;
-        }
-        c_los[r] = c_lo;
-        curr_dp[c_lo.saturating_sub(1)..=c_hi].fill(neg_inf);
-        let (row_off, prev_lo) = (r * b_stride, c_los[r - 1]);
-        if c_lo == 0 {
-            (curr_dp[0], tb[row_off]) = (-4 - 2 * i32::try_from(r).unwrap_or(0), 1);
-        }
-        for c in c_lo.max(1)..=c_hi {
-            let eq = qm[r - 1].eq_ignore_ascii_case(&tm[c - 1]);
-            let sub = prev_dp[c - 1] + if eq { 2 } else { -4 };
-            let was_ins =
-                c >= prev_lo && c - prev_lo < b_stride && tb[(r - 1) * b_stride + c - prev_lo] == 1;
-            let ins = prev_dp[c] - if was_ins { 2 } else { 6 };
-            let was_del = c > c_lo && tb[row_off + c - 1 - c_lo] == 2;
-            let del = curr_dp[c - 1] - if was_del { 2 } else { 6 };
-            let prefer_ins = was_ins || r < 3 || !qm[r - 1].eq_ignore_ascii_case(&qm[r - 3]);
-            (curr_dp[c], tb[row_off + c - c_lo]) =
-                if ins >= del && (ins > sub || (ins == sub && prefer_ins)) {
-                    (ins, 1)
-                } else if sub > del || (sub == del && !was_del) {
-                    (sub, 0)
-                } else {
-                    (del, 2)
-                };
-        }
-        std::mem::swap(&mut prev_dp, &mut curr_dp);
-    }
-    *dp_score += prev_dp[cols];
-    trace_spliced_nw_ops((rows, cols), (&tb, &c_los, b_stride))
-}
-
-fn trace_spliced_nw_ops(
-    (mut r, mut c): (usize, usize),
-    (tb, c_los, b_stride): (&[u8], &[usize], usize),
-) -> Vec<u8> {
-    let mut ops = Vec::with_capacity(r + c);
-    while r > 0 || c > 0 {
-        let dir = if r == 0 || (c > c_los[r] && c - c_los[r] >= b_stride) {
-            2
-        } else if c == 0 || c < c_los[r] {
-            1
-        } else {
-            tb[r * b_stride + (c - c_los[r])]
-        };
-        ops.push(dir);
-        (r, c) = (r - usize::from(dir != 2), c - usize::from(dir != 1));
-    }
-    ops.reverse();
-    ops
 }
 
 fn project_spliced_ops_to_cigar(

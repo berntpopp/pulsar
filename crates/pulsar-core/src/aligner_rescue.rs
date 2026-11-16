@@ -33,6 +33,8 @@ pub(crate) struct CoreContext<'a> {
     pub(crate) far_scan: bool,
     /// Pair far annotated sites; off when a seed of the read was dropped as a high-copy repeat.
     pub(crate) pair_sites: bool,
+    /// `(min donor, max acceptor)` a de novo overhang partner may take (`mate_partner_bound`).
+    pub(crate) partner_bound: (usize, usize),
 }
 
 #[derive(Copy, Clone)]
