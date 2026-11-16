@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
     FdrMethod, OutriderConfig, OutriderNull, detect_outliers_and_aberrant_samples,
@@ -64,6 +65,10 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
         idx += 1;
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
+    if cfg.null == OutriderNull::NbAe && cfg.latent_q.is_some_and(|q| q > MAX_Q) {
+        let msg = format!("--latent-q must be <= {MAX_Q} with --null nb-ae");
+        return Err(CliError::InvalidArgs(msg));
+    }
     if samples.is_empty() {
         return Err(CliError::InvalidArgs(String::from(
             "need >= 1 <sample>=<genes.tsv>",
@@ -240,6 +245,12 @@ mod tests {
         assert!(err(&["-o", "o.tsv", "--latent-q", "-1"]).contains("invalid --latent-q"));
         assert!(err(&["-o", "o.tsv", "--min-median-count"]).contains("missing path after"));
         assert!(err(&["-o", "o.tsv", "--null", "nb"]).contains("invalid --null 'nb'"));
+        let q32 = ["--latent-q", "32", "-o", "o", "a=a.tsv", "--null", "nb-ae"];
+        assert!(err(&q32).contains("--latent-q must be <= 31 with --null nb-ae"));
+        assert!(
+            parse_outrider_args(&args(&q32[..5])).is_ok(),
+            "the t null ignores q"
+        );
         assert!(err(&["-o", "o.tsv", "--fdr-method", "x"]).contains("invalid --fdr-method 'x'"));
         let bad_spec = err(&["-o", "o.tsv", "a.tsv"]);
         assert!(bad_spec.contains("expected <sample>=<genes.tsv>, got 'a.tsv'"));

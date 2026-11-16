@@ -158,3 +158,50 @@ fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
     let p0 = recs[0].ase_p_value;
     assert!((p0..p0 * 10.0).contains(&recs[0].aneva_dot_p(0.02)));
 }
+
+fn tx_on(id: &str, strand: SpliceStrand, exons: Vec<(u32, u32)>) -> QuantTranscript {
+    QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons,
+    }
+}
+
+/// More than 16 genes in the probe bins: the one gene the fragment overlaps, seen again in a later
+/// bin after the `seen` buffer is full, is still a single gene (not ambiguous).
+#[test]
+fn drop_ambiguous_keeps_single_gene_fragment_among_many_bin_genes() {
+    let mut txs: Vec<QuantTranscript> = (0..20)
+        .map(|i| {
+            let s = 9_300 + i * 10;
+            tx_on(&format!("D{i:02}"), SpliceStrand::Forward, vec![(s, s + 5)])
+        })
+        .collect();
+    txs.push(tx_on(
+        "TARGET",
+        SpliceStrand::Forward,
+        vec![(10_000, 12_500)],
+    ));
+    let mut qidx = GeneQuantIndex::build(1, &txs);
+    qidx.drop_ambiguous = true;
+    let g = qidx.lookup_fragment_gene(&loc(10_100, 12_200, false));
+    assert_eq!(
+        g.map(|g| qidx.genes[g as usize].gene_id.as_str()),
+        Some("TARGET")
+    );
+}
+
+/// A gene of unknown strand (`.` in the GTF) still counts stranded fragments.
+#[test]
+fn stranded_fragment_counts_for_unknown_strand_gene() {
+    let txs = [tx_on("GU", SpliceStrand::Unknown, vec![(10_000, 11_000)])];
+    let qidx = GeneQuantIndex::build(1, &txs);
+    let l = FragmentLocus {
+        strand: SpliceStrand::Reverse,
+        ..loc(10_100, 10_400, false)
+    };
+    assert_eq!(qidx.lookup_fragment_gene(&l), Some(0));
+}
