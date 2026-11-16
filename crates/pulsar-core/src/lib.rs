@@ -16,6 +16,7 @@ pub mod aligner_long_cigar;
 mod aligner_long_gapdp;
 mod aligner_long_junc;
 mod aligner_long_nw;
+mod aligner_long_nw_simd;
 pub mod aligner_long_seed;
 mod aligner_long_split;
 mod aligner_mate;
