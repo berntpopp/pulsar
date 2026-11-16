@@ -3,6 +3,7 @@ mod aligner_long;
 mod ase_phase;
 mod denovo_junction;
 mod dense_index;
+mod junction_recall;
 mod long_seed;
 mod noncanonical;
 mod novel_site;
