@@ -155,6 +155,8 @@ pub struct IndexedChrom {
     pub het_phase_sets: Vec<(u32, u32)>,
     /// Sorted half-open `[start, end)` runs of non-ACGT/N bases in `ref_seq`.
     pub n_runs: Vec<(u32, u32)>,
+    /// `GA4GH` `@SQ DS:` curie stored in the `.pidx` metadata; `None` = compute from `ref_seq`.
+    pub sq_curie: Option<String>,
 }
 
 impl IndexedChrom {
@@ -481,6 +483,7 @@ fn try_build_indexed_chroms(
                 unphased_het_snps: Vec::new(),
                 het_phase_sets: Vec::new(),
                 n_runs,
+                sq_curie: None,
             }
         })
         .collect())
