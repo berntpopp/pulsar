@@ -855,7 +855,7 @@ mod tests {
         let out = std::env::temp_dir().join(format!("pulsar-lr-{}.sam", std::process::id()));
         let spill = open_id_qual_spill(&out)?
             .into_inner()
-            .map_err(|e| e.into_error())?;
+            .map_err(io::IntoInnerError::into_error)?;
         let (sha, bytes) = write_long_sam_file(
             &out,
             &[],
