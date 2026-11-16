@@ -38,6 +38,7 @@ pub mod phasing_eval;
 pub mod real_data;
 pub mod smoke;
 mod smoke_realign_splice;
+pub mod sr_fusion;
 pub mod truth_eval;
 pub mod vcf_snps;
 

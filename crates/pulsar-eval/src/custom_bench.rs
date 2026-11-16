@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::cohort_screen::{INTRON_JACCARD_SCREEN_LABEL, intron_jaccard_denom};
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
 use crate::real_data::{EvalError, frags_per_sec};
+use crate::sr_fusion::SrFusionEvidence;
 use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
     load_or_build_spliced_index_with_mode, open_sam_writer,
@@ -244,6 +245,8 @@ pub struct CustomGenomeBenchSpec {
     pub two_pass: bool,
     /// Learn a canonical novel junction from one fragment (`JunctionLearner::new`); off by default.
     pub learn_single_fragment: bool,
+    /// Collect short-read fusion evidence into [`CustomGenomeBenchReport::sr_fusions`] (#364).
+    pub fusions: bool,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
@@ -271,6 +274,9 @@ pub struct CustomGenomeBenchReport {
     /// SHA-256 (hex) and size of `--out-bam`, hashed while it was written (for provenance).
     #[serde(skip)]
     pub out_bam_sha256: Option<(String, u64)>,
+    /// Split-read and discordant-pair fusion evidence, set when [`CustomGenomeBenchSpec::fusions`].
+    #[serde(skip)]
+    pub sr_fusions: Option<SrFusionEvidence>,
 }
 
 fn io_file_err(path: &Path, source: std::io::Error) -> EvalError {
@@ -388,6 +394,7 @@ type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
     StreamAccumulators,
     Option<(String, u64)>,
+    Option<SrFusionEvidence>,
 );
 
 fn init_stream_accumulators(
@@ -653,6 +660,7 @@ fn stream_align_and_write_outputs(
         .map(|v| ShortReadVcfAccumulator::with_config(v.config()));
     let mut vcf_pending = Vec::new();
     let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
+    let mut fusions = spec.fusions.then(|| SrFusionEvidence::new(index));
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     // Splice/gene/coverage/QC/VCF recording and SAM/BAM output of a chunk read only its pairs, its
     // mates and the reference and annotation, never the learned junctions, so chunk k-1 can be
@@ -662,6 +670,9 @@ fn stream_align_and_write_outputs(
             || stream.record_mates(index, mates, &spec.align_cfg),
             || record_stream_chunk((&mut cov, &mut qc), vcf_empty.as_ref(), index, chunk, mates),
         );
+        if let Some(f) = fusions.as_mut() {
+            f.record_chunk(index, chunk, mates, &spec.align_cfg);
+        }
         writers.write(spec, chunk, mates).map(|()| shards)
     };
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
@@ -699,6 +710,7 @@ fn stream_align_and_write_outputs(
         stream.finish_with_gene_quant(index, &spec.align_cfg),
         (cov, qc, vcf),
         bam_sha,
+        fusions,
     ))
 }
 
@@ -841,6 +853,7 @@ fn build_bench_report(
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
         out_bam_sha256: None,
+        sr_fusions: None,
     }
 }
 
@@ -863,7 +876,7 @@ pub fn run_custom_genome_benchmark(
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let ((summary, q_recs), accs, bam_sha) =
+    let ((summary, q_recs), accs, bam_sha, sr_fusions) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
@@ -880,6 +893,7 @@ pub fn run_custom_genome_benchmark(
         &summary,
     );
     report.out_bam_sha256 = bam_sha;
+    report.sr_fusions = sr_fusions;
     Ok((report, gf_records))
 }
 

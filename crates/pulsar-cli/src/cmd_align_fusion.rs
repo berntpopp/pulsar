@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
+use std::{fs, io};
 
-use pulsar_core::aligner::IndexedChrom;
 use pulsar_core::splice_refine::FusionCandidate;
 use pulsar_core::splicing::SpliceStrand;
+use pulsar_eval::sr_fusion::{DiscordantPair, MatePlace, SrFusionEvidence};
 
 /// `--out-fusions` columns; breakpoints are 0-based (`a` = 5' partner, `b` = 3' partner), the
 /// lower median over the row's reads; `read_ids` are in input order.
@@ -113,10 +115,10 @@ fn single_linkage(c: &[(u32, u32, usize)], tol: u32) -> Vec<Vec<usize>> {
 /// The TSV for `rows`; `ids` maps read index to read name (comma-joined in index order).
 pub(crate) fn format_fusion_tsv(
     rows: &[FusionRow],
-    contigs: &[IndexedChrom],
+    contigs: &[&str],
     ids: &BTreeMap<usize, String>,
 ) -> String {
-    let name = |c: u8| contigs.get(usize::from(c)).map_or("*", |c| c.name.as_str());
+    let name = |c: u8| contigs.get(usize::from(c)).copied().unwrap_or("*");
     let mut out = FUSION_TSV_HEADER.to_owned();
     for r in rows {
         let (na, nb, n) = (name(r.chrom_a), name(r.chrom_b), r.reads.len());
@@ -129,6 +131,60 @@ pub(crate) fn format_fusion_tsv(
         let _ = writeln!(out, "{na}\t{pa}\t{sa}\t{nb}\t{pb}\t{sb}\t{n}\t{names}");
     }
     out
+}
+
+/// A discordant mate may lie this far from its breakpoint (introns between it and the junction).
+const DISC_WINDOW: u32 = 100_000;
+
+/// `true` when one mate of `mates` lies on the 5' side of the row's `a` breakpoint and the other on
+/// the 3' side of `b`, each within [`DISC_WINDOW`] and oriented as a fragment of the fused transcript
+/// (either strand: the `a` mate has `is_rc == minus_a`, the `b` mate `is_rc == !minus_b`).
+fn supports(row: &FusionRow, [x, y]: [MatePlace; 2]) -> bool {
+    let side = |(c, s, e, rc): MatePlace, (chrom, bp, minus): (u8, u32, bool), five: bool| {
+        let left = five != minus; // the mate lies before `bp` on the genome
+        let near = if left {
+            e <= bp.saturating_add(FUSION_BP_TOL) && s.saturating_add(DISC_WINDOW) >= bp
+        } else {
+            s.saturating_add(FUSION_BP_TOL) >= bp && e <= bp.saturating_add(DISC_WINDOW)
+        };
+        c == chrom && rc == (minus == five) && near
+    };
+    let a = (row.chrom_a, row.bp_a, row.strand_a == '-');
+    let b = (row.chrom_b, row.bp_b, row.strand_b == '-');
+    (side(x, a, true) && side(y, b, false)) || (side(y, a, true) && side(x, b, false))
+}
+
+/// Short-read `--out-fusions` TSV: split-read rows (any count) plus the consistent discordant pairs,
+/// counted per fragment, keeping rows with `>= min_reads` fragments.
+pub(crate) fn write_sr_fusions(
+    path: &Path,
+    ev: &SrFusionEvidence,
+    min_reads: usize,
+) -> io::Result<()> {
+    let mut by_contigs: BTreeMap<(u8, u8), Vec<&DiscordantPair>> = BTreeMap::new();
+    for d in &ev.discordant {
+        let (c0, c1) = (d.mates[0].0, d.mates[1].0);
+        by_contigs
+            .entry((c0.min(c1), c0.max(c1)))
+            .or_default()
+            .push(d);
+    }
+    let mut rows = cluster_fusions(&ev.splits, FUSION_BP_TOL, 1);
+    for r in &mut rows {
+        let key = (r.chrom_a.min(r.chrom_b), r.chrom_a.max(r.chrom_b));
+        let disc = by_contigs.get(&key).map_or(&[][..], Vec::as_slice);
+        let more: Vec<usize> = disc
+            .iter()
+            .filter(|d| supports(r, d.mates))
+            .map(|d| d.frag_idx)
+            .collect();
+        r.reads.extend(more);
+        r.reads.sort_unstable();
+        r.reads.dedup(); // both mates split, or split and discordant: one fragment
+    }
+    rows.retain(|r| r.reads.len() >= min_reads);
+    let names: Vec<&str> = ev.contigs.iter().map(String::as_str).collect();
+    fs::write(path, format_fusion_tsv(&rows, &names, &ev.ids))
 }
 
 /// Per-read `SA:Z` tag (indexed like `reads`); empty when there are no fusion calls.
@@ -273,6 +329,80 @@ mod tests {
             })
             .collect();
         assert_eq!(stripped, records(&base));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn revcomp(s: &str) -> String {
+        let c = |b: char| match b {
+            'A' => 'T',
+            'C' => 'G',
+            'G' => 'C',
+            _ => 'A',
+        };
+        s.chars().rev().map(c).collect()
+    }
+
+    /// `chr1`/`chr2`; fusion transcript `chr1[1000..1300) + chr2[2000..2300)` (junction at 300).
+    /// PE100 fragments `(name, start, len)` on it: R1 split 70/30, 50/50 (unmapped by the aligner),
+    /// 35/65, 26/74 and 21/79 (clip below `MIN_CLIP`, proper pair: no evidence), two spanning
+    /// pairs, then two plain pairs on chr1/chr2. `c1[1299] == c2[1999]`: the aligner extends the
+    /// chr2 part by that base, so `1299/1999` is the same junction and the 26 bp clip is 25 bp.
+    fn write_pe_fixture(dir: &Path) -> io::Result<()> {
+        let (c1, c2) = (
+            pseudo_random_seq(5000, 0x9E37),
+            pseudo_random_seq(5000, 0x51ED),
+        );
+        fs::write(dir.join("ref.fa"), format!(">chr1\n{c1}\n>chr2\n{c2}\n"))?;
+        let t = format!("{}{}", &c1[1000..1300], &c2[2000..2300]);
+        let frags = [
+            ("split70", &t, 230, 250),
+            ("split50", &t, 250, 250),
+            ("split35", &t, 265, 235),
+            ("split26", &t, 274, 226),
+            ("split21", &t, 279, 221),
+            ("span1", &t, 120, 300),
+            ("span2", &t, 150, 280),
+            ("norm1", &c1, 3000, 250),
+            ("norm2", &c2, 500, 300),
+        ];
+        let (mut r1, mut r2) = (String::new(), String::new());
+        for (n, s, f, l) in frags {
+            let q = "I".repeat(100);
+            let _ = write!(r1, "@{n}\n{}\n+\n{q}\n", &s[f..f + 100]);
+            let _ = write!(r2, "@{n}\n{}\n+\n{q}\n", revcomp(&s[f + l - 100..f + l]));
+        }
+        fs::write(dir.join("r1.fq"), r1)?;
+        fs::write(dir.join("r2.fq"), r2)
+    }
+
+    #[test]
+    fn short_read_out_fusions_counts_split_and_spanning_fragments_sam_unchanged() -> io::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("pulsar_sr_fusion_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        write_pe_fixture(&dir)?;
+        let d = dir.display();
+        let common = format!("--fasta {d}/ref.fa --pair {d}/r1.fq {d}/r2.fq");
+        run(&format!("{common} -o {d}/b.sam"))?;
+        run(&format!("{common} -o {d}/f.sam --out-fusions {d}/f.tsv"))?;
+        run(&format!(
+            "{common} --out-fusions {d}/g.tsv --fusion-min-reads 7"
+        ))?;
+        let tsv = fs::read_to_string(dir.join("f.tsv"))?;
+        let rows: Vec<&str> = tsv.lines().collect();
+        assert_eq!(rows.len(), 2, "{tsv}");
+        assert_eq!(
+            rows[1],
+            "chr1\t1299\t+\tchr2\t1999\t+\t6\tsplit70,split50,split35,split26,span1,span2"
+        );
+        // TSV-only: the SAM is byte-identical with and without --out-fusions.
+        assert_eq!(fs::read(dir.join("b.sam"))?, fs::read(dir.join("f.sam"))?);
+        // 6 supporting fragments < 7: header only.
+        assert_eq!(
+            fs::read_to_string(dir.join("g.tsv"))?,
+            super::FUSION_TSV_HEADER
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
