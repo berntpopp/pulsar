@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use pulsar_core::aligner::IndexedChrom;
+use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
@@ -19,7 +19,7 @@ use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::error::IoError;
-use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
+use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
 use pulsar_io::sha_writer::Sha256Writer;
 
@@ -640,16 +640,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
     )?;
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
-    let mut reads = Vec::new();
-    for fq_path in &opts.long_fqs {
-        for mut r in read_long_fastq(fq_path, None)? {
-            if opts.out_sam.is_none() {
-                r.id = String::new();
-                r.qual = Vec::new();
-            }
-            reads.push(r);
-        }
-    }
+    let (reads, mut alns) = read_and_align_long(opts, &loaded.index)?;
     let mut eff_cfg = opts.config.clone();
     let def_ph = PhasingParams::default();
     if (opts.out_phased_vcf.is_some() || opts.out_asj.is_some())
@@ -661,10 +652,6 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         eff_cfg.phasing.min_alt_count = 1;
     }
     let seqs: Vec<&[u8]> = reads.iter().map(|r| r.seq.as_slice()).collect();
-    let mut alns: Vec<Option<LongReadAlignment>> = seqs
-        .par_iter()
-        .map(|&s| align_long_read(&loaded.index, s, &eff_cfg.align))
-        .collect();
     // Fusion/circRNA calls are not emitted by `align --long`, so skip that read-only re-alignment (#338).
     let _ = refine_long_alignments(&loaded.index, &seqs, &mut alns);
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
@@ -692,6 +679,29 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         sam_digest = written_digest_entry(out_path, digest);
     }
     Ok((eff_cfg, sam_digest.into_iter().collect()))
+}
+
+/// Read the long-read FASTQs in chunks, aligning each chunk while the next one is parsed (the
+/// alignment does not depend on the read count; only the phasing thresholds do).
+fn read_and_align_long(
+    opts: &AlignOpts,
+    index: &VariantSplicedIndex,
+) -> Result<(Vec<LongFastqRecord>, Vec<Option<LongReadAlignment>>), EvalError> {
+    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    for fq_path in &opts.long_fqs {
+        stream_long_fastq(fq_path, 16_384, |mut chunk| -> Result<(), EvalError> {
+            let align = |r: &LongFastqRecord| align_long_read(index, &r.seq, &opts.config.align);
+            alns.par_extend(chunk.par_iter().map(align));
+            if opts.out_sam.is_none() {
+                for r in &mut chunk {
+                    (r.id, r.qual) = (String::new(), Vec::new());
+                }
+            }
+            reads.append(&mut chunk);
+            Ok(())
+        })?;
+    }
+    Ok((reads, alns))
 }
 
 fn write_long_sam_file(

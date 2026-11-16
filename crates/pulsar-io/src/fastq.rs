@@ -43,25 +43,77 @@ pub fn read_long_fastq(
     let cap = max_reads.unwrap_or(2_048).min(65_536);
     let mut out = Vec::with_capacity(cap);
     let mut bufs = FastqLineScratch::default();
-
-    while max_reads.is_none_or(|limit| out.len() < limit) {
-        if !read_raw_fastq_block(&mut *rdr, path, &mut bufs)? {
-            break;
-        }
-        let hdr = trim_ascii_end(&bufs.hdr);
-        let id = normalize_read_id(&hdr[1..]);
-        let seq: Vec<u8> = trim_ascii_end(&bufs.seq)
-            .iter()
-            .map(|&b| match b {
-                b'U' => b'T',
-                b'u' => b't',
-                other => other,
-            })
-            .collect();
-        let qual = trim_ascii_end(&bufs.qual).to_vec();
-        out.push(LongFastqRecord { id, seq, qual });
+    while max_reads.is_none_or(|limit| out.len() < limit)
+        && let Some(r) = next_long_record(&mut *rdr, path, &mut bufs)?
+    {
+        out.push(r);
     }
     Ok(out)
+}
+
+/// All records of [`read_long_fastq`] in input order, `chunk` at a time, parsed on a reader
+/// thread while `on_chunk` handles the previous chunk.
+///
+/// # Errors
+/// The first [`IoError`] of the file (after the chunks before it), or the first error of `on_chunk`.
+pub fn stream_long_fastq<E: From<IoError>>(
+    path: &Path,
+    chunk: usize,
+    mut on_chunk: impl FnMut(Vec<LongFastqRecord>) -> Result<(), E>,
+) -> Result<(), E> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            if let Err(e) = send_long_chunks(path, chunk.max(1), &tx) {
+                let _ = tx.send(Err(e));
+            }
+        });
+        for batch in rx {
+            on_chunk(batch?)?;
+        }
+        Ok(())
+    })
+}
+
+type LongChunkTx = std::sync::mpsc::SyncSender<Result<Vec<LongFastqRecord>, IoError>>;
+
+/// Parse `path` into `chunk`-record batches for [`stream_long_fastq`]; stops early if it hung up.
+fn send_long_chunks(path: &Path, chunk: usize, tx: &LongChunkTx) -> Result<(), IoError> {
+    let (mut rdr, mut bufs) = (open_maybe_gzip(path)?, FastqLineScratch::default());
+    let mut batch = Vec::with_capacity(chunk);
+    while let Some(r) = next_long_record(&mut *rdr, path, &mut bufs)? {
+        batch.push(r);
+        if batch.len() >= chunk {
+            let full = std::mem::replace(&mut batch, Vec::with_capacity(chunk));
+            if tx.send(Ok(full)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    let _ = tx.send(Ok(batch));
+    Ok(())
+}
+
+fn next_long_record(
+    rdr: &mut dyn BufRead,
+    path: &Path,
+    bufs: &mut FastqLineScratch,
+) -> Result<Option<LongFastqRecord>, IoError> {
+    if !read_raw_fastq_block(rdr, path, bufs)? {
+        return Ok(None);
+    }
+    let hdr = trim_ascii_end(&bufs.hdr);
+    let id = normalize_read_id(&hdr[1..]);
+    let seq: Vec<u8> = trim_ascii_end(&bufs.seq)
+        .iter()
+        .map(|&b| match b {
+            b'U' => b'T',
+            b'u' => b't',
+            other => other,
+        })
+        .collect();
+    let qual = trim_ascii_end(&bufs.qual).to_vec();
+    Ok(Some(LongFastqRecord { id, seq, qual }))
 }
 
 type R1Batch = Vec<ParsedMate>;
