@@ -207,6 +207,41 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     (profile(&x, nu).1, nu)
 }
 
+/// Negative-binomial log-likelihood of counts `k` under means `mu` and size `theta`
+/// (`Var = mu + mu^2 / theta`), dropping the `-ln k!` term that does not depend on `theta`.
+fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
+    let lg = ln_gamma(theta);
+    k.iter()
+        .zip(mu)
+        .map(|(&k, &m)| {
+            ln_gamma(k + theta) - lg - theta * (m / theta).ln_1p() + k * (m / (theta + m)).ln()
+        })
+        .sum()
+}
+
+/// Maximum-likelihood NB size `theta` of counts `k` given per-sample means `mu`: golden-section
+/// search on `log theta` over `[1e-2, 1e3]` (OUTRIDER's per-gene dispersion, Brechtmann 2018).
+#[must_use]
+pub fn fit_nb_theta(k: &[f64], mu: &[f64]) -> f64 {
+    let ll = |lt: f64| nb_log_likelihood(k, mu, lt.exp());
+    let (mut lo, mut hi) = (1e-2_f64.ln(), 1e3_f64.ln());
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let (mut c, mut d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+    let (mut fc, mut fd) = (ll(c), ll(d));
+    for _ in 0..50 {
+        if fc > fd {
+            (hi, d, fd) = (d, c, fc);
+            c = hi - phi * (hi - lo);
+            fc = ll(c);
+        } else {
+            (lo, c, fc) = (c, d, fd);
+            d = lo + phi * (hi - lo);
+            fd = ll(d);
+        }
+    }
+    f64::midpoint(lo, hi).exp()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
