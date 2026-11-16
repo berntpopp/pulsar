@@ -2,7 +2,7 @@
 // loc-allow: align CLI subcommand and argument parser
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use pulsar_core::aligner_long_seed::LongSeedIndex;
 use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_core::phasing::phase_long_alignments;
+use pulsar_core::phasing::phase_long_alignments_in_place;
 use pulsar_core::splice_refine::refine_long_alignments;
 use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
@@ -641,7 +641,11 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
     )?;
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
-    let (reads, mut alns) = read_and_align_long(opts, &loaded.index)?;
+    let (mut reads, mut alns, spill) = read_and_align_long(opts, &loaded.index)?;
+    if pulsar_eval::mem_report::enabled() {
+        let held = long_retained_bytes(&reads, &alns);
+        pulsar_eval::mem_report::log_rss(&format!("long: after align ({held} B reads+alns)"));
+    }
     let mut eff_cfg = opts.config.clone();
     let def_ph = PhasingParams::default();
     if (opts.out_phased_vcf.is_some() || opts.out_asj.is_some())
@@ -652,12 +656,13 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         eff_cfg.phasing.min_depth = 2;
         eff_cfg.phasing.min_alt_count = 1;
     }
-    let seqs: Vec<&[u8]> = reads.iter().map(|r| r.seq.as_slice()).collect();
+    let seqs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
     // Fusion/circRNA calls are not emitted by `align --long`, so skip that read-only re-alignment (#338).
     let _ = refine_long_alignments(&loaded.index, &seqs, &mut alns);
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
         let pcfg = eff_cfg.phasing.to_phasing_config();
-        let ph_rep = phase_long_alignments(&loaded.index, &seqs, &mut alns, &pcfg);
+        let ph_rep = phase_long_alignments_in_place(&loaded.index, &mut reads, &mut alns, &pcfg);
+        pulsar_eval::mem_report::log_rss("long: after phasing");
         let contigs: Vec<_> = loaded
             .index
             .chroms
@@ -668,11 +673,11 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         write_optional_phasing_outputs(&contigs, "SAMPLE", &ph_rep, vcf_p, asj_p)?;
     }
     let mut sam_digest = None;
-    if let Some(out_path) = &opts.out_sam {
+    if let (Some(out_path), Some(spill)) = (&opts.out_sam, spill) {
         let digest = write_long_sam_file(
             out_path,
             &loaded.index.chroms,
-            &reads,
+            (&reads, spill),
             &alns,
             (&eff_cfg, opts.rg_line.as_deref()),
         )
@@ -682,39 +687,105 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
     Ok((eff_cfg, sam_digest.into_iter().collect()))
 }
 
+type LongAligned = (Vec<Vec<u8>>, Vec<Option<LongReadAlignment>>, Option<File>);
+
 /// Read the long-read FASTQs in chunks, aligning each chunk while the next one is parsed (the
-/// alignment does not depend on the read count; only the phasing thresholds do).
+/// alignment does not depend on the read count; only the phasing thresholds do). Only the
+/// sequences stay in memory; with `--out-sam` the ids and qualities go to a spill file (#369).
 fn read_and_align_long(
     opts: &AlignOpts,
     index: &VariantSplicedIndex,
-) -> Result<(Vec<LongFastqRecord>, Vec<Option<LongReadAlignment>>), EvalError> {
+) -> Result<LongAligned, EvalError> {
     let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    let sam = opts.out_sam.as_deref();
+    let spill_err = |e| map_file_err(sam.unwrap_or(Path::new("-")), e);
+    let mut spill = sam.map(open_id_qual_spill).transpose().map_err(spill_err)?;
     for fq_path in &opts.long_fqs {
-        stream_long_fastq(fq_path, 16_384, |mut chunk| -> Result<(), EvalError> {
-            let align = |r: &LongFastqRecord| align_long_read(index, &r.seq, &opts.config.align);
-            alns.par_extend(chunk.par_iter().map(align));
-            if opts.out_sam.is_none() {
-                for r in &mut chunk {
-                    (r.id, r.qual) = (String::new(), Vec::new());
+        stream_long_fastq(fq_path, 16_384, |chunk| -> Result<(), EvalError> {
+            let align = |r: &LongFastqRecord| {
+                let mut aln = align_long_read(index, &r.seq, &opts.config.align);
+                // held to the end of the run: drop the ~200 B/read of Vec growth slack (#369)
+                if let Some(a) = aln.as_mut() {
+                    a.cigar.shrink_to_fit();
+                    a.spans.shrink_to_fit();
+                    a.junctions.shrink_to_fit();
                 }
+                aln
+            };
+            alns.par_extend(chunk.par_iter().map(align));
+            for r in chunk {
+                if let Some(w) = spill.as_mut() {
+                    let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
+                    rec.iter()
+                        .try_for_each(|b| w.write_all(b))
+                        .map_err(spill_err)?;
+                }
+                reads.push(r.seq);
             }
-            reads.append(&mut chunk);
             Ok(())
         })?;
     }
-    Ok((reads, alns))
+    let spill = spill.map(BufWriter::into_inner).transpose();
+    let spill = spill.map_err(|e| spill_err(e.into_error()))?;
+    Ok((reads, alns, spill))
+}
+
+/// An unlinked read-write spill file for the SAM-only read ids and qualities, next to the SAM so
+/// a multi-GB spill lands on the output's filesystem (the temp dir for `/dev/stdout`).
+fn open_id_qual_spill(out_sam: &Path) -> io::Result<BufWriter<File>> {
+    let base = if out_sam.starts_with("/dev") {
+        std::env::temp_dir().join("pulsar")
+    } else {
+        out_sam.to_path_buf()
+    };
+    let mut p = base.into_os_string();
+    p.push(format!(".{}.idqual.tmp", std::process::id()));
+    let f = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&p)?;
+    fs::remove_file(&p)?; // the open handle keeps the data; nothing is left behind on exit
+    Ok(BufWriter::with_capacity(1 << 20, f))
+}
+
+/// The next `\n`-terminated spill field into `buf` (without the `\n`).
+fn next_spill_field(r: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<()> {
+    buf.clear();
+    if r.read_until(b'\n', buf)? == 0 || buf.pop() != Some(b'\n') {
+        let msg = "truncated read id/quality spill file";
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, msg));
+    }
+    Ok(())
+}
+
+/// Heap and inline bytes held by the long reads and their alignments until SAM output
+/// (`PULSAR_MEM_REPORT`, #369).
+fn long_retained_bytes(reads: &[Vec<u8>], alns: &[Option<LongReadAlignment>]) -> usize {
+    use pulsar_core::splicing::{AlignedSpan, CandidateJunction};
+    let aln_heap = |a: &LongReadAlignment| {
+        a.cigar.capacity() * size_of::<u32>()
+            + a.spans.capacity() * size_of::<AlignedSpan>()
+            + a.junctions.capacity() * size_of::<CandidateJunction>()
+    };
+    size_of_val(reads)
+        + reads.iter().map(Vec::capacity).sum::<usize>()
+        + size_of_val(alns)
+        + alns.iter().flatten().map(aln_heap).sum::<usize>()
 }
 
 fn write_long_sam_file(
     out_path: &Path,
     contigs: &[IndexedChrom],
-    reads: &[LongFastqRecord],
+    (reads, mut spill): (&[Vec<u8>], File),
     alns: &[Option<LongReadAlignment>],
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<(String, u64)> {
     // Written to `<out>.partial` and renamed when complete, so a failed run leaves no SAM (#371).
     let partial = PartialFile::for_output(out_path);
     let write_to = partial.as_ref().map_or(out_path, PartialFile::path);
+    spill.rewind()?;
+    let mut spill = BufReader::with_capacity(1 << 20, spill);
     // Hashed while written, so the provenance sidecar does not re-read a multi-GB SAM.
     let mut writer = Sha256Writer::new(BufWriter::new(File::create(write_to)?))?;
     let args: Vec<String> = std::env::args().collect();
@@ -727,10 +798,13 @@ fn write_long_sam_file(
     );
     writer.write_all(hdr.as_bytes())?;
     let rg_id = rg_line.and_then(extract_rg_id);
-    for (read, aln) in reads.iter().zip(alns.iter()) {
+    let (mut id, mut qual) = (Vec::new(), Vec::new());
+    for (seq, aln) in reads.iter().zip(alns.iter()) {
+        next_spill_field(&mut spill, &mut id)?;
+        next_spill_field(&mut spill, &mut qual)?;
         write_long_sam_line(
             &mut writer,
-            (&read.id, &read.seq, &read.qual),
+            (&String::from_utf8_lossy(&id), seq, &qual),
             aln.as_ref(),
             contigs,
             rg_id.as_deref(),
@@ -779,8 +853,16 @@ mod tests {
     #[test]
     fn long_sam_is_published_only_when_complete() -> io::Result<()> {
         let out = std::env::temp_dir().join(format!("pulsar-lr-{}.sam", std::process::id()));
-        let (sha, bytes) =
-            write_long_sam_file(&out, &[], &[], &[], (&PulsarConfig::default(), None))?;
+        let spill = open_id_qual_spill(&out)?
+            .into_inner()
+            .map_err(|e| e.into_error())?;
+        let (sha, bytes) = write_long_sam_file(
+            &out,
+            &[],
+            (&[], spill),
+            &[],
+            (&PulsarConfig::default(), None),
+        )?;
         let partial = PathBuf::from(format!("{}.partial", out.display()));
         assert!(out.exists() && !partial.exists(), "SAM renamed into place");
         assert_eq!(sha, pulsar_core::config::sha256_hex(&fs::read(&out)?));
@@ -878,9 +960,10 @@ mod tests {
         );
         fs::write(&fa, format!(">chr1\n{seq}\n"))?;
         let (qual, unmapped) = ("I".repeat(seq.len()), "N".repeat(seq.len()));
+        let qual2 = "5".repeat(seq.len());
         fs::write(
             &fq,
-            format!("@r1\n{seq}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual}\n"),
+            format!("@r1\n{seq}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual2}\n"),
         )?;
         let raw_args = format!(
             "--preset hifi --fasta {} --long {} --rg @RG\\tID:rgL1\\tSM:s1 --out-phased-vcf {} --out-asj {} -o {}",
@@ -899,6 +982,15 @@ mod tests {
         assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
         assert!(sam_txt.contains("DS:config_sha256=") && sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
         assert_eq!(sam_txt.matches("\tRG:Z:rgL1").count(), 2);
+        // ids and qualities come back from the unlinked spill file (#369), which leaves no file
+        let r2 = format!("r2_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\t{unmapped}\t{qual2}\tNH:i:0");
+        let r1_ok = |l: &str| l.starts_with("r1\t") && l.contains(&qual);
+        assert!(sam_txt.contains(&r2) && sam_txt.lines().any(r1_ok));
+        let names: Vec<_> = fs::read_dir(&dir)?
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(!names.iter().any(|n| n.to_string_lossy().contains("idqual")));
         let cfg_txt = fs::read_to_string(format!("{}.config.toml", sam_p.display()))?;
         assert!(cfg_txt.contains("min_depth = 2") && cfg_txt.contains("min_alt_count = 1"));
         let prov_txt = fs::read_to_string(format!("{}.prov.json", sam_p.display()))?;
