@@ -142,3 +142,44 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
         old.mapped_fragments
     );
 }
+
+/// `#368`: by default loci carry no strand, so gene lookup is unchanged. Every read 1 here is sense
+/// to a `+` gene (20 pairs keep only read 2: read 1 is unalignable junk), so `forward` loci are
+/// all `+` and count exactly as by default, and `reverse` loci are all `-` and count for no gene.
+#[test]
+fn library_strand_sets_locus_strand_and_skips_antisense_genes() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0368);
+    let (ctgs, txs, qtxs) = fixture(&mut rng);
+    let idx = VariantSplicedIndex::build(&ctgs, &[], &txs);
+    let mut pairs = random_pairs(&mut rng, &ctgs, &txs, 600);
+    for p in &mut pairs[..20] {
+        let junk: Vec<u8> = (0..100).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+        p.0 = PackedRead2Bit::from_ascii(&junk, &[b'I'; 100]);
+    }
+    let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
+    let run = |library_strand| {
+        let cfg = AlignConfig {
+            library_strand,
+            ..AlignConfig::default()
+        };
+        let mut st = PairedStreamState::new(&cfg);
+        st.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
+        let sum = st.finish(&idx, &cfg);
+        let recs = GeneQuantIndex::build(ctgs.len(), &qtxs).quantify_batch(&sum);
+        let strands: Vec<SpliceStrand> = sum.loci.iter().flatten().map(|l| l.strand).collect();
+        let total: u32 = recs.iter().map(|r| r.raw_fragments).sum();
+        (strands, format_gene_quant_tsv(&recs, &names), total)
+    };
+    let (none, none_tsv, none_total) = run(LibraryStrand::Unstranded);
+    assert!(
+        none.len() > 500 && none_total > 300,
+        "{} {none_total}",
+        none.len()
+    );
+    assert!(none.iter().all(|&s| s == SpliceStrand::Unknown));
+    let (fwd, fwd_tsv, _) = run(LibraryStrand::Forward);
+    assert!(fwd.len() == none.len() && fwd.iter().all(|&s| s == SpliceStrand::Forward));
+    assert_eq!(fwd_tsv, none_tsv);
+    let (rev, _, rev_total) = run(LibraryStrand::Reverse);
+    assert!(rev.iter().all(|&s| s == SpliceStrand::Reverse) && rev_total == 0);
+}

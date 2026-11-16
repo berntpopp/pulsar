@@ -169,7 +169,8 @@ impl GeneQuantIndex {
         }
     }
 
-    /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`].
+    /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`] on the
+    /// fragment's strand (any strand when `loc.strand` is `Unknown`).
     #[must_use]
     pub fn lookup_fragment_gene(&self, loc: &FragmentLocus) -> Option<u32> {
         if loc.end <= loc.start {
@@ -190,10 +191,14 @@ impl GeneQuantIndex {
                 continue;
             }
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
-                if !mark_seen(&mut seen, &mut n_seen, g_idx) {
+                let gene = &self.genes[g_idx as usize];
+                // `--library-strand` (#368): a stranded fragment never counts for an antisense gene.
+                if !mark_seen(&mut seen, &mut n_seen, g_idx)
+                    || (loc.strand != SpliceStrand::Unknown && gene.strand != loc.strand)
+                {
                     continue;
                 }
-                let ex = &self.genes[g_idx as usize].union_exons;
+                let ex = &gene.union_exons;
                 let endpoint_mode = (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD)
                     && span > 2 * ENDPOINT_PROBE_BP;
                 let (has_end, ov) = if endpoint_mode {

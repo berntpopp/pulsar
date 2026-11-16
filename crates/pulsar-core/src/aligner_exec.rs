@@ -41,6 +41,7 @@ const DISCORDANT_PAIR_PENALTY: u16 = 12;
 const STREAM_MERGE_PARTS: u64 = 64; // streaming splice accumulator key partitions, merged in parallel
 
 pub use crate::config::AlignConfig;
+use crate::config::LibraryStrand;
 
 /// Mapped coordinate summary for a single paired-end fragment (`0`-based half-open `[start, end)`).
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +51,12 @@ pub struct FragmentLocus {
     pub end: u32,
     pub edit_distance: u8,
     pub is_spliced: bool,
+    /// Transcript strand under `--library-strand forward|reverse` (`Unknown` when unstranded); sits
+    /// in former padding, the struct stays 12 bytes.
+    #[serde(default)]
+    pub strand: SpliceStrand,
 }
+const _: () = assert!(size_of::<FragmentLocus>() == 12);
 
 /// Complete batch alignment, genotyping, and inline `FRASER 2.0` / `Outrigger` output.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,7 +185,13 @@ impl PairedStreamState {
                     .iter()
                     .map(|(m1, m2)| {
                         select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
-                            record_fragment_into_shard(index, m, &mut shard, &mut counts)
+                            record_fragment_into_shard(
+                                index,
+                                m,
+                                &mut shard,
+                                &mut counts,
+                                cfg.library_strand,
+                            )
                         })
                     })
                     .collect();
@@ -354,7 +366,13 @@ fn run_bucket_chunk(
                 }
             };
             if let Some(mates) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-                && let Some(loc) = record_fragment_into_shard(index, mates, &mut shard, &mut counts)
+                && let Some(loc) = record_fragment_into_shard(
+                    index,
+                    mates,
+                    &mut shard,
+                    &mut counts,
+                    cfg.library_strand,
+                )
             {
                 loci.push((fid, loc));
             }
@@ -449,6 +467,7 @@ fn record_fragment_into_shard(
     mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     shard: &mut SpliceTensorShard,
     stats: &mut BatchCounters,
+    library: LibraryStrand,
 ) -> Option<FragmentLocus> {
     let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS * 2];
     let mut juncs = [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS * 2];
@@ -483,12 +502,17 @@ fn record_fragment_into_shard(
     stats.spliced += usize::from(j_cnt > 0);
     stats.alt_phased += usize::from(hap == HaplotypeTag::AltH1);
     shard.observe_raw(chrom_id, hap, &spans[..s_cnt], &juncs[..j_cnt]);
+    // `mates` is positional `(read1, read2)`; a lone read 2 of an FR pair has read 1 opposite it.
+    let read1_rc = mates
+        .0
+        .map_or(mates.1.is_some_and(|m2| !m2.is_rc), |m1| m1.is_rc);
     Some(FragmentLocus {
         chrom_id,
         start,
         end,
         edit_distance: best_ed,
         is_spliced: j_cnt > 0,
+        strand: library.transcript_strand(read1_rc),
     })
 }
 

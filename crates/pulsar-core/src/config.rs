@@ -7,6 +7,9 @@ use std::fmt::Write as _;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceTensorConfig};
 
+mod library_strand;
+pub use library_strand::LibraryStrand;
+
 /// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub struct AlignConfig {
@@ -24,6 +27,10 @@ pub struct AlignConfig {
     /// verified at its hits. TOML `align.overhang_single_scan`, env `PULSAR_OVERHANG_SINGLE_SCAN=0|1`.
     #[serde(default = "default_on")]
     pub overhang_single_scan: bool,
+    /// Library strandedness for `--out-counts` (`#368`): TOML `align.library_strand`, CLI
+    /// `--library-strand`. `none` (default) leaves every output unchanged and is not written out.
+    #[serde(default, skip_serializing_if = "LibraryStrand::is_unstranded")]
+    pub library_strand: LibraryStrand,
 }
 
 const fn default_on() -> bool {
@@ -53,6 +60,7 @@ impl Default for AlignConfig {
             jaccard_pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
             overhang_mate_bound: true,
             overhang_single_scan: true,
+            library_strand: LibraryStrand::Unstranded,
         }
     }
 }
@@ -258,9 +266,14 @@ impl PulsarConfig {
         );
         let _ = writeln!(
             out,
-            "overhang_single_scan = {}\n",
+            "overhang_single_scan = {}",
             self.align.overhang_single_scan
         );
+        if !self.align.library_strand.is_unstranded() {
+            let strand = self.align.library_strand.as_str();
+            let _ = writeln!(out, "library_strand = {strand:?}");
+        }
+        let _ = writeln!(out);
 
         let _ = writeln!(out, "[splice_tensor]");
         let _ = writeln!(out, "min_anchor = {}\n", self.splice_tensor.min_anchor);
@@ -372,6 +385,11 @@ impl PulsarConfig {
             "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
             "overhang_mate_bound" => self.align.overhang_mate_bound = parse_bool(val, line)?,
             "overhang_single_scan" => self.align.overhang_single_scan = parse_bool(val, line)?,
+            "library_strand" => {
+                self.align.library_strand = LibraryStrand::parse(val).ok_or_else(|| {
+                    format!("line {line}: library_strand must be none|forward|reverse")
+                })?;
+            }
             _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
         }
         Ok(())
