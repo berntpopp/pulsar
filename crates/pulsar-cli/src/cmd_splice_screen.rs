@@ -6,11 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::splicing::{
-    Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
-    drop_unsplit_junctions, recompute_cohort_beta_binomial,
+    BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
+    PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -21,6 +25,9 @@ const MIN_RANK_N: usize = 25;
 const MIN_CALL_N: usize = 100;
 /// Samples with more calls than this are flagged `FAIL` in `<out>.samples.tsv`.
 const QC_MAX_CALLS: usize = 50;
+/// Samples scored per `--all` write batch: one batch's cells are held at a time (~0.27 GB per
+/// sample at 2.6 M cells) and each batch re-gathers every junction (~25 s at N = 100).
+const ALL_BATCH: usize = 16;
 
 /// Output mode chosen from the cohort size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,28 +182,39 @@ fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
     }
 }
 
-/// Reported cells: BH-FDR calls, or the `top_k` smallest-`p` cells per sample with `|dJ| >= 0.1`;
-/// `top_k = None` (`--all`) keeps every tested cell.
-fn screen(
-    cohort: &[Vec<Fraser2JaccardRow>],
-    n_reported: usize,
-    mode: Mode,
-    top_k: Option<usize>,
-) -> Vec<Fraser2CohortOutlier> {
+fn screen_cfg(mode: Mode, all: bool) -> Fraser2OutlierConfig {
     let mut cfg = Fraser2OutlierConfig::default();
-    if top_k.is_none() {
+    if all {
         (cfg.max_fdr, cfg.min_delta_jaccard) = (1.0, 0.0);
     } else if mode == Mode::Rank {
         cfg.max_fdr = 1.0; // keep every tested cell passing |dJ|; ranks come from p, not padj
     }
-    let mut cells = recompute_cohort_beta_binomial(cohort, &cfg).1;
-    cells.retain(|c| c.sample_idx < n_reported);
-    cells.sort_by(|a, b| {
+    cfg
+}
+
+/// Output order: sample, then `p`, then junction.
+fn sort_cells(cells: &mut [Fraser2CohortOutlier]) {
+    // (sample, key) is unique, so the unstable sort is deterministic
+    cells.par_sort_unstable_by(|a, b| {
         a.sample_idx
             .cmp(&b.sample_idx)
             .then(a.p_value.total_cmp(&b.p_value))
             .then(a.row.key.cmp(&b.row.key))
     });
+}
+
+/// Reported cells: BH-FDR calls, or the `top_k` smallest-`p` cells per sample with `|dJ| >= 0.1`;
+/// `top_k = None` keeps every tested cell (the materialised `--all`; the CLI streams it instead).
+fn screen(
+    cohort: &[Vec<Fraser2JaccardRow>],
+    cfg: &Fraser2OutlierConfig,
+    n_reported: usize,
+    mode: Mode,
+    top_k: Option<usize>,
+) -> Vec<Fraser2CohortOutlier> {
+    let mut cells = recompute_cohort_beta_binomial(cohort, cfg).1;
+    cells.retain(|c| c.sample_idx < n_reported);
+    sort_cells(&mut cells);
     if let (Mode::Rank, Some(top_k)) = (mode, top_k) {
         let mut seen = vec![0usize; n_reported];
         cells.retain(|c| {
@@ -216,42 +234,37 @@ fn sample_summary(names: &[String], calls_per_sample: &[usize]) -> String {
     out
 }
 
-pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError> {
-    let mode = screen_mode(a.samples.len() + a.panel.len())?;
-    let mut chroms = Vec::new();
-    let mut cohort = Vec::with_capacity(a.samples.len() + a.panel.len());
-    for (_, path) in a.samples.iter().chain(&a.panel) {
-        let at = path.display();
-        let text = fs::read_to_string(path)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{at}: {e}")))?;
-        cohort.push(parse_fraser_tsv(&text, &mut chroms).map_err(|e| match e {
-            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
-            other => other,
-        })?);
+/// Row formatting context shared by the default and `--all` writers.
+struct RowFmt<'a> {
+    samples: &'a [(String, PathBuf)],
+    chroms: &'a [String],
+    padj: bool,
+}
+
+impl RowFmt<'_> {
+    fn header(&self, w: &mut dyn Write) -> io::Result<()> {
+        let last = if self.padj { "padj_fdr" } else { "rank" };
+        writeln!(
+            w,
+            "sample\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\ttotal_denom\tjaccard\tdelta_jaccard\tp_value\t{last}"
+        )
     }
-    drop_unsplit_junctions(&mut cohort);
-    let cells = screen(&cohort, a.samples.len(), mode, (!a.all).then_some(a.top_k));
-    let padj = mode == Mode::Calls || a.all;
-    let last = if padj { "padj_fdr" } else { "rank" };
-    let mut out = format!(
-        "sample\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\ttotal_denom\tjaccard\tdelta_jaccard\tp_value\t{last}\n"
-    );
-    let mut per_sample = vec![0usize; a.samples.len()];
-    for c in &cells {
-        per_sample[c.sample_idx] += 1;
+
+    fn row(&self, w: &mut dyn Write, c: &Fraser2CohortOutlier, rank: usize) -> io::Result<()> {
         let k = c.row.key;
         let strand = match k.strand() {
             SpliceStrand::Forward => '+',
             SpliceStrand::Reverse => '-',
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => '.',
         };
-        let chrom = chroms
+        let chrom = self
+            .chroms
             .get(usize::from(k.chrom_id()))
             .map_or("?", String::as_str);
-        let _ = write!(
-            out,
+        write!(
+            w,
             "{}\t{chrom}\t{}\t{}\t{strand}\t{}\t{}\t{:.6}\t{:.6}\t{:.6e}\t",
-            a.samples[c.sample_idx].0,
+            self.samples[c.sample_idx].0,
             k.donor_pos(),
             k.acceptor_pos(),
             c.row.split_count,
@@ -259,14 +272,115 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
             c.row.jaccard,
             c.delta_jaccard,
             c.p_value
-        );
-        let _ = if padj {
-            writeln!(out, "{:.6e}", c.padj_fdr)
+        )?;
+        if self.padj {
+            writeln!(w, "{:.6e}", c.padj_fdr)
         } else {
-            writeln!(out, "{}", per_sample[c.sample_idx])
-        };
+            writeln!(w, "{rank}")
+        }
     }
-    fs::write(&a.out, out)?;
+}
+
+/// `--all` without holding every cell: pass 1 keeps only each tested cell's `p` (BH needs the
+/// whole family; one sweep), pass 2 rescores `batch` samples at a time and writes them in the materialised
+/// (sample, `p`, junction) order with `padj` looked up from pass 1.
+fn write_all(
+    cohort: &[Vec<Fraser2JaccardRow>],
+    cfg: &Fraser2OutlierConfig,
+    fmt: &RowFmt<'_>,
+    w: &mut dyn Write,
+    batch: usize,
+) -> io::Result<()> {
+    let screen = CohortScreen::new(cohort, cfg);
+    let (tested, p_vals) = screen.cells(0..cohort.len(), cfg.max_fdr, |c| c.p_value);
+    let m = tested.max(p_vals.len());
+    let bh = BhPadj::new(p_vals, m);
+    let n_reported = fmt.samples.len();
+    for lo in (0..n_reported).step_by(batch) {
+        let samples = lo..(lo + batch).min(n_reported);
+        let mut cells = screen.cells(samples, cfg.max_fdr, |c| *c).1;
+        sort_cells(&mut cells);
+        for window in cells.chunks(1 << 20) {
+            let bufs: Vec<io::Result<Vec<u8>>> = window
+                .par_chunks(1 << 14)
+                .map(|part| {
+                    let mut buf = Vec::with_capacity(part.len() * 96);
+                    for &(mut c) in part {
+                        c.padj_fdr = bh.padj(c.p_value);
+                        fmt.row(&mut buf, &c, 0)?;
+                    }
+                    Ok(buf)
+                })
+                .collect();
+            for buf in bufs {
+                w.write_all(&buf?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write through a 1 MiB buffer, gzip (fast level) when `path` ends in `.gz`.
+fn with_output<T>(
+    path: &Path,
+    body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
+) -> io::Result<T> {
+    let file = fs::File::create(path)?;
+    if path.extension().is_some_and(|e| e == "gz") {
+        let mut w = BufWriter::with_capacity(1 << 20, GzEncoder::new(file, Compression::fast()));
+        let out = body(&mut w)?;
+        w.into_inner()
+            .map_err(io::IntoInnerError::into_error)?
+            .finish()?;
+        Ok(out)
+    } else {
+        let mut w = BufWriter::with_capacity(1 << 20, file);
+        let out = body(&mut w)?;
+        w.flush()?;
+        Ok(out)
+    }
+}
+
+type Cohort = (Vec<Vec<Fraser2JaccardRow>>, Vec<String>);
+
+fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
+    let mut chroms = Vec::new();
+    let mut cohort = Vec::with_capacity(a.samples.len() + a.panel.len());
+    for (_, path) in a.samples.iter().chain(&a.panel) {
+        let at = path.display();
+        let text =
+            fs::read_to_string(path).map_err(|e| io::Error::new(e.kind(), format!("{at}: {e}")))?;
+        cohort.push(parse_fraser_tsv(&text, &mut chroms).map_err(|e| match e {
+            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+            other => other,
+        })?);
+    }
+    drop_unsplit_junctions(&mut cohort);
+    Ok((cohort, chroms))
+}
+
+pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError> {
+    let mode = screen_mode(a.samples.len() + a.panel.len())?;
+    let (cohort, chroms) = load_cohort(a)?;
+    let cfg = screen_cfg(mode, a.all);
+    let fmt = RowFmt {
+        samples: &a.samples,
+        chroms: &chroms,
+        padj: mode == Mode::Calls || a.all,
+    };
+    let per_sample = with_output(&a.out, |w| {
+        fmt.header(w)?;
+        let mut per_sample = vec![0usize; a.samples.len()];
+        if a.all {
+            write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
+            return Ok(per_sample);
+        }
+        for c in &screen(&cohort, &cfg, a.samples.len(), mode, Some(a.top_k)) {
+            per_sample[c.sample_idx] += 1;
+            fmt.row(w, c, per_sample[c.sample_idx])?;
+        }
+        Ok(per_sample)
+    })?;
     if mode == Mode::Calls && !a.all {
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let mut path = a.out.clone().into_os_string();
@@ -339,5 +453,71 @@ mod tests {
         assert!(bad(&["-o", "o.tsv", "--panel", "a=y.tsv"]));
         assert!(bad(&["-o", "o.tsv", "--top-k", "0", "a=x.tsv"]));
         assert!(!bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "b=y.tsv"]));
+    }
+
+    /// 30 samples x 40 junctions on 2 contigs (pairs share a donor), LCG counts with ~20 % zero
+    /// splits and planted low-split outliers in samples 0-1.
+    fn synthetic_cohort() -> (Vec<Vec<Fraser2JaccardRow>>, Vec<String>) {
+        let (mut chroms, mut cohort, mut x) = (Vec::new(), Vec::new(), 0x5eed_u64);
+        let mut next = |m: u32| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((x >> 33) % u64::from(m)).unwrap_or(0)
+        };
+        for s in 0..30u32 {
+            let mut tsv = String::from(
+                "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n",
+            );
+            for j in 0..40u32 {
+                let base = if s < 2 && j % 9 == 0 { 0 } else { 30 };
+                let split = if next(5) == 0 { 0 } else { base + next(60) };
+                let u = next(25);
+                let (chrom, don) = (1 + u32::from(j % 5 == 0), 1_000 + (j >> 1) * 1_000);
+                let acc = don + 300 + (j % 2) * 200;
+                let jac = f64::from(split) / f64::from((split + u).max(1));
+                let _ = writeln!(tsv, "chr{chrom}\t{don}\t{acc}\t+\t{split}\t{u}\t{jac:.6}");
+            }
+            cohort.push(parse_fraser_tsv(&tsv, &mut chroms).unwrap_or_default());
+        }
+        drop_unsplit_junctions(&mut cohort);
+        (cohort, chroms)
+    }
+
+    #[test]
+    fn splice_screen_streamed_all_equals_materialised_all_bytes() {
+        let (cohort, chroms) = synthetic_cohort();
+        let samples: Vec<(String, PathBuf)> =
+            (0..20).map(|s| (format!("S{s}"), PathBuf::new())).collect();
+        let fmt = RowFmt {
+            samples: &samples,
+            chroms: &chroms,
+            padj: true,
+        };
+        let cfg = screen_cfg(Mode::Rank, true);
+        let mut want = Vec::new();
+        for c in &screen(&cohort, &cfg, 20, Mode::Rank, None) {
+            assert!(fmt.row(&mut want, c, 0).is_ok());
+        }
+        assert!(want.split(|&b| b == b'\n').count() > 20 * 30);
+        for batch in [1, 7, 64] {
+            let mut got = Vec::new();
+            assert!(write_all(&cohort, &cfg, &fmt, &mut got, batch).is_ok());
+            assert!(got == want, "batch {batch}");
+        }
+    }
+
+    #[test]
+    fn splice_screen_gz_output_round_trips() {
+        let dir = std::env::temp_dir().join(format!("pulsar_ss_gz_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("o.tsv.gz");
+        assert!(with_output(&path, |w| w.write_all(b"a\tb\n")).is_ok());
+        let mut text = String::new();
+        let read = fs::File::open(&path).and_then(|f| {
+            io::Read::read_to_string(&mut flate2::read::GzDecoder::new(f), &mut text)
+        });
+        assert!(read.is_ok() && text == "a\tb\n", "{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

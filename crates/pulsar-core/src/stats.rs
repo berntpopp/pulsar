@@ -142,6 +142,60 @@ pub fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
     step_up_fdr(p_vals, 1.0)
 }
 
+/// BH-FDR adjusted value as a function of `p`, from the sorted `p` values alone (`8` bytes per test
+/// plus a block suffix minimum): the streamed `splice-screen --all` writer looks each cell up after
+/// pass 1 instead of holding every cell. Equal `p` share one adjusted value, as in the full sort.
+#[derive(Debug)]
+pub struct BhPadj {
+    sorted: Vec<f64>,
+    block_min: Vec<f64>,
+    m: f64,
+}
+
+const BH_SHIFT: u32 = 6;
+const BH_BLOCK: usize = 1 << BH_SHIFT;
+
+impl BhPadj {
+    /// `p_vals` are the tested cells' `p`; `m >= p_vals.len()` is the BH family size.
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
+    pub fn new(mut p_vals: Vec<f64>, m: usize) -> Self {
+        use rayon::slice::ParallelSliceMut as _;
+        p_vals.par_sort_unstable_by(f64::total_cmp);
+        let mut me = Self {
+            sorted: p_vals,
+            block_min: Vec::new(),
+            m: m.max(1) as f64,
+        };
+        let mut acc = 1.0_f64;
+        me.block_min = vec![1.0; me.sorted.len().div_ceil(BH_BLOCK) + 1];
+        for r in (0..me.sorted.len()).rev() {
+            acc = acc.min(me.q(r));
+            if r.is_multiple_of(BH_BLOCK) {
+                me.block_min[r >> BH_SHIFT] = acc;
+            }
+        }
+        me
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "rank fits in f64")]
+    fn q(&self, r: usize) -> f64 {
+        (self.sorted[r] * self.m / ((r + 1) as f64)).min(1.0)
+    }
+
+    /// Adjusted value of a tested `p` (`1.0` for a `p` below every stored value).
+    #[must_use]
+    pub fn padj(&self, p: f64) -> f64 {
+        let last = self.sorted.partition_point(|x| x.total_cmp(&p).is_le());
+        let Some(i) = last.checked_sub(1) else {
+            return 1.0;
+        };
+        let next_block = (i >> BH_SHIFT) + 1;
+        let end = (next_block * BH_BLOCK).min(self.sorted.len());
+        (i..end).fold(self.block_min[next_block], |acc, r| acc.min(self.q(r)))
+    }
+}
+
 /// Compute Benjamini-Yekutieli step-up FDR-adjusted q-values under arbitrary dependence (`c(M) = sum_{i=1}^M 1/i`).
 #[must_use]
 #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
@@ -407,5 +461,24 @@ mod tests {
         assert!((up / 5.019_902_403_055_816e-7 - 1.0).abs() < 1e-4, "{up}");
         let lo = negative_binomial_two_sided_p(1.0, 10.0, 1e-7);
         assert!((lo / (22.0 * (-10.0_f64).exp()) - 1.0).abs() < 1e-4, "{lo}");
+    }
+
+    #[test]
+    fn bh_padj_lookup_equals_full_bh_on_every_p() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(366);
+        for len in [0usize, 1, 63, 64, 65, 1_000] {
+            // coarse values force ties; some exact 1.0 and 0.0
+            let p: Vec<f64> = (0..len)
+                .map(|_| f64::from(rng.gen_range(0..=200u32)) / 200.0 * rng.r#gen::<f64>().max(0.5))
+                .collect();
+            let full = benjamini_hochberg_fdr(&p);
+            let table = BhPadj::new(p.clone(), len);
+            for (x, want) in p.iter().zip(&full) {
+                assert_eq!(table.padj(*x).to_bits(), want.to_bits(), "len {len} p {x}");
+            }
+        }
+        let wider = BhPadj::new(vec![0.01, 0.02], 10);
+        assert!((wider.padj(0.01) - 0.1).abs() < 1e-15 && (wider.padj(0.02) - 0.1).abs() < 1e-15);
     }
 }

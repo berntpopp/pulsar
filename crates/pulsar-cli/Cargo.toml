@@ -11,6 +11,7 @@ name = "pulsar"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 pulsar-core.workspace = true
 pulsar-eval.workspace = true
 pulsar-io.workspace = true

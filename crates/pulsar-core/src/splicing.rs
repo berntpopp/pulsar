@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::pos_sums::PosSums;
 use crate::splicing_cohort::screen_cohort_rows;
 pub use crate::splicing_cohort::{
-    drop_unsplit_junctions, intron_jaccard_denom, recompute_cohort_beta_binomial,
+    CohortScreen, drop_unsplit_junctions, intron_jaccard_denom, recompute_cohort_beta_binomial,
 };
 pub use crate::splicing_events::{
     MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
     logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq,
 };
-pub use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
+pub use crate::stats::{BhPadj, benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 #[cfg(test)]
 mod reduce_tests;
