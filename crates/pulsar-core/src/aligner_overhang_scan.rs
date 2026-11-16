@@ -395,6 +395,9 @@ fn single_scan_near(
             )
         })
         .fold((usize::MAX, 0), |(a, b), (l, h)| (a.min(l), b.max(h)));
+    if lo >= hi {
+        return; // no active breakpoint (or empty windows)
+    }
     let mut hits = [0usize; 64];
     let range = (lo, hi.min(ctx.chr.ref_seq.len()));
     let n = scan_bitplane_pattern(&ctx.chr.blocks, range, &loc.pat, &mut hits);
