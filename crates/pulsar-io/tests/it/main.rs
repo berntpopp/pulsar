@@ -289,6 +289,51 @@ fn long_fastq_reader_parses_single_end_records() -> std::io::Result<()> {
 }
 
 #[test]
+fn streamed_long_fastq_chunks_match_the_whole_file_and_surface_errors() -> std::io::Result<()> {
+    use pulsar_io::{error::IoError, fastq};
+    use std::fmt::Write as _;
+    let fq = std::env::temp_dir().join(format!("pulsar_long_stream_{}.fastq", std::process::id()));
+    let mut body = String::new();
+    for i in 0..7 {
+        let _ = writeln!(
+            body,
+            "@r{i}\n{}\n+\n{}",
+            "ACGU".repeat(i + 1),
+            "I".repeat(4 * i + 4)
+        );
+    }
+    fs::write(&fq, &body)?;
+    let whole = fastq::read_long_fastq(&fq, None).map_err(std::io::Error::other)?;
+    let mut sizes = Vec::new();
+    let mut streamed = Vec::new();
+    fastq::stream_long_fastq(&fq, 3, |c| -> Result<(), IoError> {
+        sizes.push(c.len());
+        streamed.extend(c);
+        Ok(())
+    })
+    .map_err(std::io::Error::other)?;
+    assert_eq!(sizes, [3, 3, 1]);
+    let ids = |v: &[fastq::LongFastqRecord]| {
+        v.iter()
+            .map(|r| (r.id.clone(), r.seq.clone(), r.qual.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&streamed), ids(&whole));
+    fs::write(&fq, format!("{body}@bad\nACGT\n+\nII\n"))?;
+    let mut n = 0;
+    let res = fastq::stream_long_fastq(&fq, 3, |c| -> Result<(), IoError> {
+        n += c.len();
+        Ok(())
+    });
+    let _ = fs::remove_file(&fq);
+    assert!(
+        res.is_err() && n == 6,
+        "truncated record must fail after the full chunks: {n}"
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_vcf_gt_mnp_and_gtf_par_transcript_tests() -> std::io::Result<()> {
     let tmp = std::env::temp_dir().join(format!("pulsar_unit_{}.tmp", std::process::id()));
     let vcf_body = "\
