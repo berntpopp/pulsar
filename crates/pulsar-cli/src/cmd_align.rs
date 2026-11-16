@@ -884,6 +884,12 @@ mod tests {
         let prov_txt = fs::read_to_string(format!("{}.prov.json", sam_p.display()))?;
         assert!(prov_txt.contains("phased.vcf") && prov_txt.contains("asj.tsv"));
         assert!(prov_txt.contains("reads.fq") && prov_txt.contains("ref.fa"));
+        // The SAM digest is hashed while writing (v0.21); it must equal the file's sha256.
+        let sam_digest = pulsar_core::config::sha256_hex(sam_txt.as_bytes());
+        assert!(
+            prov_txt.contains(&sam_digest),
+            "prov.json lacks the SAM sha256"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
