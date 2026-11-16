@@ -29,6 +29,7 @@ use pulsar_io::sha_writer::Sha256Writer;
 
 use crate::cmd_align_fusion::{
     FUSION_BP_TOL, cluster_fusions, format_fusion_tsv, format_supplementary, sa_tags_by_read,
+    write_sr_fusions,
 };
 
 use crate::provenance::{
@@ -400,9 +401,6 @@ fn validate_align_opts(opts: &mut AlignOpts, has_fasta: bool) -> Result<(), Stri
                 .to_owned(),
         );
     }
-    if opts.out_fusions.is_some() && opts.long_fqs.is_empty() {
-        return Err("--out-fusions requires --long mode".to_owned());
-    }
     if opts.fusion_min_reads.is_some() && opts.out_fusions.is_none() {
         return Err("--fusion-min-reads requires --out-fusions <out.tsv>".to_owned());
     }
@@ -650,9 +648,14 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
         save_index: None,
         two_pass: opts.two_pass,
         learn_single_fragment: opts.learn_single_fragment,
+        fusions: opts.out_fusions.is_some(),
     };
     let (report, mut records) = run_custom_genome_benchmark(&spec)?;
     pulsar_eval::mem_report::log_rss("after align");
+    if let (Some(p), Some(ev)) = (&opts.out_fusions, &report.sr_fusions) {
+        let min_reads = opts.fusion_min_reads.unwrap_or(2);
+        write_sr_fusions(p, ev, min_reads).map_err(|e| map_file_err(p, e))?;
+    }
     if let Some(fr_p) = &opts.out_fraser
         && opts.config.outlier != pulsar_core::config::OutlierParams::default()
     {
@@ -739,7 +742,8 @@ fn refine_long_and_call_fusions(
     let rows = cluster_fusions(&fusions, FUSION_BP_TOL, opts.fusion_min_reads.unwrap_or(2));
     let wanted: BTreeSet<usize> = rows.iter().flat_map(|r| r.reads.iter().copied()).collect();
     let ids = read_spill_ids(spill, &wanted).map_err(|e| map_file_err(tsv_p, e))?;
-    let tsv = format_fusion_tsv(&rows, &index.chroms, &ids);
+    let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
+    let tsv = format_fusion_tsv(&rows, &names, &ids);
     fs::write(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
     fusions.retain(|f| wanted.contains(&f.read_idx));
     Ok(fusions)
@@ -995,7 +999,6 @@ mod tests {
             "--fasta r.fa --pair 1.fq 2.fq --out-phased-vcf p.vcf",
             "--fasta r.fa --single 1.fq --out-phased-vcf p.vcf",
             "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
-            "--fasta r.fa --single 1.fq --out-fusions f.tsv",
             "--fasta r.fa --long l.fq --fusion-min-reads 2",
             "--fasta r.fa --long l.fq --out-fusions f.tsv --fusion-min-reads 0",
             "--fasta r.fa --long l.fq --out-fraser f.tsv",
