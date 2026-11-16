@@ -48,6 +48,14 @@ pub struct AlignConfig {
     /// `#365` junction-recall switches (`align.junction_*`, env `PULSAR_JUNCTION_*`), off by default.
     #[serde(flatten)]
     pub junction: JunctionSwitches,
+    /// `--count-ambiguous drop` (`#368`, TOML `align.count_drop_ambiguous`): `--out-counts` leaves
+    /// a fragment on exons of two or more genes unassigned. Off: the max-overlap gene gets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_drop_ambiguous: bool,
+    /// `--count-multimappers unique` (`#368`, TOML `align.count_unique_only`): `--out-counts` skips
+    /// short-read fragments with `NH > 1`. Off: a multi-mapper counts once at its primary locus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_unique_only: bool,
 }
 
 const fn default_on() -> bool {
@@ -81,6 +89,8 @@ impl Default for AlignConfig {
             ase_overlap_all: false,
             ase_from_calls: false,
             junction: JunctionSwitches::default(),
+            count_drop_ambiguous: false,
+            count_unique_only: false,
         }
     }
 }
@@ -298,6 +308,8 @@ impl PulsarConfig {
             [
                 ("ase_overlap_all", self.align.ase_overlap_all),
                 ("ase_from_calls", self.align.ase_from_calls),
+                ("count_drop_ambiguous", self.align.count_drop_ambiguous),
+                ("count_unique_only", self.align.count_unique_only),
             ],
         );
         self.align.junction.write_toml(&mut out);
@@ -420,6 +432,8 @@ impl PulsarConfig {
                     format!("line {line}: library_strand must be none|forward|reverse")
                 })?;
             }
+            "count_drop_ambiguous" => self.align.count_drop_ambiguous = parse_bool(val, line)?,
+            "count_unique_only" => self.align.count_unique_only = parse_bool(val, line)?,
             _ if self.align.junction.apply_kv(key, val, line)? => {}
             _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
         }

@@ -68,6 +68,47 @@ fn stranded_fragment_skips_overlapping_antisense_gene() {
     assert_eq!(gene(11_100, 11_400, SpliceStrand::Forward), None);
 }
 
+/// `#368` `--count-ambiguous drop`: a fragment on exons of two genes (after the strand filter) is
+/// unassigned; one gene left after the strand filter, or a gene only in a spliced fragment's
+/// intron (no endpoint overlap), keeps the fragment assigned.
+#[test]
+fn drop_ambiguous_unassigns_fragments_on_two_genes_only() {
+    let tx = |id: &str, strand, exons| QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons,
+    };
+    let mut qidx = GeneQuantIndex::build(
+        1,
+        &[
+            tx("GA", SpliceStrand::Forward, vec![(10_000, 11_000)]),
+            tx("GB", SpliceStrand::Reverse, vec![(10_200, 11_500)]),
+        ],
+    );
+    let both = loc(10_900, 11_200, false);
+    let fwd = FragmentLocus {
+        strand: SpliceStrand::Forward,
+        ..both
+    };
+    assert_eq!(qidx.lookup_fragment_gene(&both), Some(1));
+    qidx.drop_ambiguous = true;
+    assert_eq!(qidx.lookup_fragment_gene(&both), None);
+    assert_eq!(qidx.lookup_fragment_gene(&fwd), Some(0));
+    assert_eq!(
+        qidx.lookup_fragment_gene(&loc(11_100, 11_400, false)),
+        Some(1)
+    );
+    let mut nested = fixture_index();
+    nested.drop_ambiguous = true;
+    assert_eq!(
+        nested.lookup_fragment_gene(&loc(1_100, 100_100, true)),
+        Some(0)
+    );
+}
+
 #[test]
 fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
     let qidx = fixture_index();

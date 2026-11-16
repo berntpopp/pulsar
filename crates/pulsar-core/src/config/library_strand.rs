@@ -69,17 +69,18 @@ mod tests {
     #[test]
     fn library_strand_default_is_invisible_and_reverse_round_trips() {
         let def = PulsarConfig::default();
-        assert!(!def.to_toml_string().contains("library_strand"));
+        let def_toml = def.to_toml_string();
+        assert!(!def_toml.contains("library_strand") && !def_toml.contains("count_"));
         let json = serde_json::to_string(&def).unwrap_or_default();
         assert!(!json.contains("library_strand") && json.contains("overhang_single_scan"));
+        assert!(!json.contains("count_"));
         let mut rev = PulsarConfig::default();
-        assert!(
-            rev.apply_toml_str("[align]\nlibrary_strand = \"reverse\"\n")
-                .is_ok()
-        );
+        let toml = "[align]\nlibrary_strand = \"reverse\"\ncount_unique_only = true\n";
+        assert!(rev.apply_toml_str(toml).is_ok());
         let mut back = PulsarConfig::default();
         assert!(back.apply_toml_str(&rev.to_toml_string()).is_ok());
         assert_eq!(back.align.library_strand, LibraryStrand::Reverse);
+        assert!(back.align.count_unique_only && !back.align.count_drop_ambiguous);
         assert!(
             back.apply_toml_str("[align]\nlibrary_strand = both\n")
                 .is_err()
