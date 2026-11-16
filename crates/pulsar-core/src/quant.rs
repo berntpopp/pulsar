@@ -19,7 +19,7 @@ use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p};
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
 
-const BIN_SHIFT: u32 = 10;
+pub(crate) const BIN_SHIFT: u32 = 10;
 const SPLICED_SPAN_THRESHOLD: u32 = 400;
 const ENDPOINT_PROBE_BP: u32 = 75;
 const PAR_LOCI_CHUNK: usize = 8_192;
@@ -68,6 +68,8 @@ pub struct GeneQuantIndex {
     pub genes: Vec<GeneEntry>,
     chrom_bin_offsets: Vec<Vec<u32>>,
     chrom_bin_genes: Vec<Vec<u32>>,
+    /// `align.ase_overlap_all` (`#370`): credit a het site to every gene with an exon over it.
+    pub(crate) ase_overlap_all: bool,
 }
 
 /// Exact per-gene fragment tallies folded chunk by chunk via [`GeneQuantIndex::fold_loci`].
@@ -166,6 +168,7 @@ impl GeneQuantIndex {
             genes,
             chrom_bin_offsets,
             chrom_bin_genes,
+            ase_overlap_all: false,
         }
     }
 
@@ -349,7 +352,7 @@ impl GeneQuantIndex {
     }
 
     #[inline]
-    fn bin_candidates(&self, chrom_id: u8, bin: u32) -> &[u32] {
+    pub(crate) fn bin_candidates(&self, chrom_id: u8, bin: u32) -> &[u32] {
         let (cid, b) = (usize::from(chrom_id), bin as usize);
         let Some(offsets) = self.chrom_bin_offsets.get(cid) else {
             return &[];

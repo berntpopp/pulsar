@@ -12,6 +12,10 @@ pub use library_strand::LibraryStrand;
 
 /// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, one TOML key each"
+)]
 pub struct AlignConfig {
     pub max_subs_tier0: u8,
     pub max_edits: u8,
@@ -31,6 +35,14 @@ pub struct AlignConfig {
     /// `--library-strand`. `none` (default) leaves every output unchanged and is not written out.
     #[serde(default, skip_serializing_if = "LibraryStrand::is_unstranded")]
     pub library_strand: LibraryStrand,
+    /// `#370`: credit a gene-ASE het site to every gene with an exon over it, not one best gene.
+    /// TOML `align.ase_overlap_all`, CLI `--ase-overlap all`; off by default and then not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ase_overlap_all: bool,
+    /// `#370`: without `--vcf`, use the inline genotyper's `0/1` SNV calls (editing-pattern sites
+    /// dropped) as unphased gene-ASE sites. TOML `align.ase_from_calls`, CLI `--ase-from-calls`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ase_from_calls: bool,
 }
 
 const fn default_on() -> bool {
@@ -61,6 +73,8 @@ impl Default for AlignConfig {
             overhang_mate_bound: true,
             overhang_single_scan: true,
             library_strand: LibraryStrand::Unstranded,
+            ase_overlap_all: false,
+            ase_from_calls: false,
         }
     }
 }
@@ -273,6 +287,13 @@ impl PulsarConfig {
             let strand = self.align.library_strand.as_str();
             let _ = writeln!(out, "library_strand = {strand:?}");
         }
+        let ase = [
+            ("ase_overlap_all", self.align.ase_overlap_all),
+            ("ase_from_calls", self.align.ase_from_calls),
+        ];
+        for (key, _) in ase.iter().filter(|(_, on)| *on) {
+            let _ = writeln!(out, "{key} = true");
+        }
         let _ = writeln!(out);
 
         let _ = writeln!(out, "[splice_tensor]");
@@ -385,6 +406,8 @@ impl PulsarConfig {
             "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
             "overhang_mate_bound" => self.align.overhang_mate_bound = parse_bool(val, line)?,
             "overhang_single_scan" => self.align.overhang_single_scan = parse_bool(val, line)?,
+            "ase_overlap_all" => self.align.ase_overlap_all = parse_bool(val, line)?,
+            "ase_from_calls" => self.align.ase_from_calls = parse_bool(val, line)?,
             "library_strand" => {
                 self.align.library_strand = LibraryStrand::parse(val).ok_or_else(|| {
                     format!("line {line}: library_strand must be none|forward|reverse")

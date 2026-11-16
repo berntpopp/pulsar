@@ -27,6 +27,7 @@ use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_fragment_sort_key,
 };
+use crate::short_vcf::ShortVcfRecord;
 mod seed_hits;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, Fraser2JaccardRow, HaplotypeTag, OutriggerEventSummary,
@@ -138,7 +139,8 @@ impl PairedStreamState {
 
     /// As [`Self::new`], but fold gene counts per chunk instead of buffering one locus per pair.
     #[must_use]
-    pub fn with_gene_quant(cfg: &AlignConfig, quant: GeneQuantIndex) -> Self {
+    pub fn with_gene_quant(cfg: &AlignConfig, mut quant: GeneQuantIndex) -> Self {
+        quant.ase_overlap_all = cfg.ase_overlap_all;
         let mut st = Self::new(cfg);
         st.3 = Some((quant, GeneFragmentCounts::default()));
         st
@@ -217,15 +219,17 @@ impl PairedStreamState {
     /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
     #[must_use]
     pub fn finish(self, index: &VariantSplicedIndex, cfg: &AlignConfig) -> AlignBatchSummary {
-        self.finish_with_gene_quant(index, cfg).0
+        self.finish_with_gene_quant(index, cfg, &[]).0
     }
 
-    /// [`Self::finish`] plus the gene records of [`Self::with_gene_quant`] (empty without it).
+    /// [`Self::finish`] plus the gene records of [`Self::with_gene_quant`] (empty without it);
+    /// `genotyped` het SNV calls join gene ASE as unphased sites (`align.ase_from_calls`, `#370`).
     #[must_use]
     pub fn finish_with_gene_quant(
         self,
         index: &VariantSplicedIndex,
         cfg: &AlignConfig,
+        genotyped: &[ShortVcfRecord],
     ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
         let Self(shards, counters, loci, quant) = self;
         let mut workers: Vec<WorkerOut> = (shards.into_iter())
@@ -237,6 +241,7 @@ impl PairedStreamState {
         let mut summary = finalize_batch_summary(index, loci, workers, cfg);
         let recs = quant.map_or_else(Vec::new, |(quant, counts)| {
             summary.total_fragments = counts.fragments;
+            (summary.variant_calls).extend(quant.ase_calls_from_genotyper(genotyped));
             quant.quantify_counts(counts, &summary)
         });
         (summary, recs)

@@ -11,7 +11,7 @@ use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
-use pulsar_core::config::{LibraryStrand, PhasingParams, PulsarConfig, PulsarPreset};
+use pulsar_core::config::{AlignConfig, LibraryStrand, PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_in_place;
@@ -246,9 +246,26 @@ fn apply_env_switch(key: &str, raw: Option<&str>, v: &mut bool) -> Result<(), St
     Ok(())
 }
 
-fn parse_library_strand(v: &str) -> Result<LibraryStrand, String> {
-    LibraryStrand::parse(v)
-        .ok_or_else(|| format!("invalid --library-strand '{v}' (expected none|forward|reverse)"))
+/// `--library-strand` (`#368`), `--ase-overlap` and `--ase-from-calls` (`#370`).
+fn apply_quant_flag(args: &[String], i: &mut usize, cfg: &mut AlignConfig) -> Result<(), String> {
+    let flag = args[*i].clone();
+    if flag == "--ase-from-calls" {
+        cfg.ase_from_calls = true;
+        return Ok(());
+    }
+    let v = next_val(args, i, &flag)?;
+    match (flag.as_str(), v.as_str()) {
+        ("--ase-overlap", "best" | "all") => cfg.ase_overlap_all = v == "all",
+        ("--ase-overlap", _) => {
+            return Err(format!("invalid --ase-overlap '{v}' (expected best|all)"));
+        }
+        _ => {
+            cfg.library_strand = LibraryStrand::parse(&v).ok_or_else(|| {
+                format!("invalid --library-strand '{v}' (expected none|forward|reverse)")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) -> Result<(), String> {
@@ -477,8 +494,8 @@ fn apply_one_align_flag(
                 .map_err(|e| format!("invalid --seed: {e}"))?;
         }
         "--rg" => opts.rg_line = Some(next_val(args, i, "--rg")?),
-        "--library-strand" => {
-            opts.config.align.library_strand = parse_library_strand(&next_val(args, i, &flag)?)?;
+        "--library-strand" | "--ase-overlap" | "--ase-from-calls" => {
+            apply_quant_flag(args, i, &mut opts.config.align)?;
         }
         "--pair" => {
             let r1 = PathBuf::from(next_val(args, i, "--pair <r1>")?);
@@ -993,6 +1010,24 @@ mod tests {
     }
 
     #[test]
+    fn ase_flags_default_off_and_parse() {
+        let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let base = "--fasta r.fa --single 1.fq -o a.sam";
+        let ase = |extra: &str| {
+            parse_align_args(&ws(&format!("{base} {extra}"))).map(|o| {
+                (
+                    o.config.align.ase_overlap_all,
+                    o.config.align.ase_from_calls,
+                )
+            })
+        };
+        assert_eq!(ase(""), Ok((false, false)));
+        assert_eq!(ase("--ase-overlap all --ase-from-calls"), Ok((true, true)));
+        assert_eq!(ase("--ase-overlap best"), Ok((false, false)));
+        assert!(ase("--ase-overlap any").is_err());
+    }
+
+    #[test]
     fn align_arg_validation_rejects_mismatched_mode_output_flags() {
         let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
         for bad_align in [
@@ -1167,6 +1202,65 @@ mod tests {
         assert!(fs::read_to_string(&bg_p)?.contains("chr1\t0\t80\t1"));
         assert!(fs::read_to_string(&ex_p)?.contains("chr1\t0\t128\t+\tENSG1\tG1\t128\t80\t80"));
         assert!(fs::read_to_string(&qc_p)?.contains("\"total_reads\": 1"));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `#370`: `--ase-overlap best` (default) writes byte-identical counts; `--ase-from-calls`
+    /// without `--vcf` (and without `--out-vcf`) feeds the genotyper's A>C het into gene ASE.
+    #[test]
+    fn ase_from_calls_feeds_genotyper_het_into_counts_and_defaults_are_unchanged() -> io::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("pulsar_ase370_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let (fa, gtf, fq) = (dir.join("ref.fa"), dir.join("genes.gtf"), dir.join("se.fq"));
+        let seq = concat!(
+            "ACGTTGCAACGTTGCAAGCCGGTTAGCCGGTTAATTCCGGAATTCCGGCTAGCTGACTAGCTGA",
+            "TCGATCGATCGATCGAGGCCAATTGGCCAATTCCGGAATTCCGGAATTGCATGCATGCATGCAT",
+            "TATATATACGCGCGCGCTCTCTCTAGAGAGAGGTGTGTGTACACACACCACACACAGTGAGTGA",
+            "CAACCAACTGGTTGGTCCATCCAAGGTTGGAAGCTAGCTTTGCATGCAACGTTGCAAGCCGGTT"
+        );
+        fs::write(&fa, format!(">chr1\n{seq}\n"))?;
+        fs::write(
+            &gtf,
+            "chr1\tENSEMBL\texon\t1\t200\t.\t+\t.\tgene_id \"ENSG1\"; transcript_id \"ENST1\"; gene_name \"G1\";\n",
+        )?;
+        // 12 reads over chr1:41 (A); the odd ones carry C there: a 6/6 het.
+        let mut fq_txt = String::new();
+        for i in 0..12usize {
+            let mut r = seq.as_bytes()[i..i + 80].to_vec();
+            if i % 2 == 1 {
+                r[40 - i] = b'C';
+            }
+            let r = String::from_utf8_lossy(&r).into_owned();
+            let _ = std::fmt::Write::write_fmt(
+                &mut fq_txt,
+                format_args!("@r{i}\n{r}\n+\n{}\n", "I".repeat(80)),
+            );
+        }
+        fs::write(&fq, fq_txt)?;
+        let counts = |name: &str, extra: &str| -> io::Result<String> {
+            let out = dir.join(name);
+            let raw = format!(
+                "--fasta {} --gtf {} --single {} --out-counts {} {extra}",
+                fa.display(),
+                gtf.display(),
+                fq.display(),
+                out.display()
+            );
+            let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            let opts = parse_align_args(&args).map_err(io::Error::other)?;
+            execute_align(&opts).map_err(io::Error::other)?;
+            fs::read_to_string(out)
+        };
+        let def = counts("def.tsv", "")?;
+        assert_eq!(counts("best.tsv", "--ase-overlap best")?, def);
+        assert!(
+            def.contains("\t12\t0\t") && def.contains("\t0\t0\t"),
+            "{def}"
+        );
+        let calls = counts("calls.tsv", "--ase-from-calls --ase-overlap all")?;
+        assert!(calls.contains("\t6\t6\t0.5000\t"), "{calls}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

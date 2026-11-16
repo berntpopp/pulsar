@@ -102,7 +102,7 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
     let old_recs = qidx().quantify_batch(&old);
     let (new_st, new_peak) = run(PairedStreamState::with_gene_quant(&cfg, qidx()));
     let (new, new_recs): (AlignBatchSummary, Vec<GeneQuantRecord>) =
-        new_st.finish_with_gene_quant(&idx, &cfg);
+        new_st.finish_with_gene_quant(&idx, &cfg, &[]);
     let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
     assert_eq!(
         format_gene_quant_tsv(&old_recs, &names),

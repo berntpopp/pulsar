@@ -42,6 +42,7 @@ mod phasing_sites;
 mod pos_sums;
 pub mod qc;
 pub mod quant;
+mod quant_ase_calls;
 pub mod quant_diff;
 pub mod quant_outrider;
 mod quant_vcf_ase;
