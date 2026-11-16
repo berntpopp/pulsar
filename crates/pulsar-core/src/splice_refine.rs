@@ -529,6 +529,11 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     alignments: &[Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
+    // Partners are annotated genes: without the annotation bonus a spliced partner segment loses
+    // to its processed pseudogene or falls below the `MAPQ` 20 gate (RPS27, #364/#365).
+    let mut cfg = *cfg;
+    cfg.junction.neutral_rank = false;
+    let cfg = &cfg;
     let supp_hits: Vec<(usize, usize, usize, bool, LongReadAlignment)> = reads
         .par_iter()
         .zip(alignments.par_iter())

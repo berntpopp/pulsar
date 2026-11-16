@@ -5,6 +5,7 @@ use pulsar_core::aligner::{
     align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::splice_refine::detect_fusions_and_circrna;
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -122,4 +123,63 @@ fn exact_annot_prefers_exact_novel_junction_over_one_mismatch_annotated() {
     );
     let cfg = on(|c| c.junction.exact_annot = true);
     assert_eq!(sr_near_annot_junction(&cfg), Some((20_000, 30_006)));
+}
+
+/// Fusion partner (`chr3`) joined to a 2-exon annotated gene (`chr1`, 400 bp intron) that has an
+/// unspliced processed copy with `pseudo_snvs` substitutions on `chr2` (RPS27-like, #364/#365).
+fn fusion_pseudogene_fixture(pseudo_snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
+    const EX: [(usize, usize); 2] = [(1_000, 1_110), (1_510, 1_600)];
+    let mut gene = rand_seq(0x3641, 3_000);
+    gene[EX[0].1..EX[0].1 + 2].copy_from_slice(b"GT");
+    gene[EX[1].0 - 2..EX[1].0].copy_from_slice(b"AG");
+    let mrna: Vec<u8> = EX.iter().flat_map(|&(s, e)| gene[s..e].to_vec()).collect();
+    let mut pseudo = [
+        &rand_seq(0x3642, 1_000)[..],
+        &mrna,
+        &rand_seq(0x3643, 1_000),
+    ]
+    .concat();
+    for &p in pseudo_snvs {
+        pseudo[1_000 + p] = if pseudo[1_000 + p] == b'A' {
+            b'C'
+        } else {
+            b'A'
+        };
+    }
+    let partner = rand_seq(0x3644, 3_000);
+    let read = [&partner[1_000..2_000], &mrna[..]].concat();
+    let contig = |name: &str, seq: Vec<u8>| IndexContig {
+        name: name.into(),
+        seq,
+    };
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(1_000, 1_110), (1_510, 1_600)],
+    };
+    let ctgs = [
+        contig("chr1", gene),
+        contig("chr2", pseudo),
+        contig("chr3", partner),
+    ];
+    (VariantSplicedIndex::build(&ctgs, &[], &[tx]), read)
+}
+
+/// `neutral_rank` must not move a fusion's spliced 3' partner onto its processed pseudogene (or
+/// below the supplementary `MAPQ` gate): the partner re-alignment keeps the annotation-aware rank.
+#[test]
+fn neutral_rank_keeps_spliced_fusion_partner_off_its_pseudogene() {
+    for snvs in [&[][..], &[50], &[30, 150]] {
+        let (index, read) = fusion_pseudogene_fixture(snvs);
+        for cfg in [
+            AlignConfig::default(),
+            on(|c| c.junction.neutral_rank = true),
+        ] {
+            let pri = align_long_read(&index, &read, &cfg).expect("maps");
+            assert_eq!(pri.chrom_id, 2, "{snvs:?} {:?}", cfg.junction);
+            let (fus, _) = detect_fusions_and_circrna(&index, &[&read], &[Some(pri)], &cfg);
+            let got: Vec<_> = fus.iter().map(|f| (f.chrom_a, f.chrom_b)).collect();
+            assert_eq!(got, [(2, 0)], "{snvs:?} {:?}", cfg.junction);
+        }
+    }
 }
