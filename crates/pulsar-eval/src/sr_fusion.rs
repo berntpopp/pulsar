@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use pulsar_core::aligner::{
     AlignConfig, MateAlignment, VariantSplicedIndex, align_tiled_short_read,
 };
+use pulsar_core::fusion_flank::partner_flanks_similar;
 use pulsar_core::splice_refine::FusionCandidate;
-use pulsar_core::splicing::SpliceStrand;
+use pulsar_core::splicing::{AlignedSpan, SpliceStrand};
 use rayon::prelude::*;
 
 use crate::FastqPair;
+use crate::fusion_annot::FusionAnnot;
 
 /// Shortest soft clip re-aligned: the seeder needs a `k = 21` syncmer in the clip, and `>= 25` bp
 /// leaves several k-mer positions for one (a 21-24 bp clip usually has none) while keeping the
@@ -22,6 +24,12 @@ pub const MIN_CLIP: usize = 25;
 pub const FAR_BP: u32 = 200_000;
 /// The clip's re-alignment may start at most this many bp past the split (microhomology, mismatches).
 const MAX_SPLIT_GAP: usize = 10;
+/// A clipped primary may tie with one other placement (#364): a read split near its middle ties
+/// with the alignment of its other half, and a paralogous partner (ribosomal proteins) doubles the
+/// primary. The clip itself must still be unique.
+const MAX_PRIMARY_NH: u8 = 2;
+/// Longest spliced end block treated as a stray anchor by [`junction_bounds`].
+const MAX_STRAY_ANCHOR: u32 = 8;
 
 /// One mate placement: `(chrom, start_0b, end_0b, is_rc)`.
 pub type MatePlace = (u8, u32, u32, bool);
@@ -41,6 +49,8 @@ pub struct SrFusionEvidence {
     pub discordant: Vec<DiscordantPair>,
     pub ids: BTreeMap<usize, String>,
     pub contigs: Vec<String>,
+    /// GTF genes of the run (set after alignment; empty without `--gtf`).
+    pub annot: FusionAnnot,
     next_frag: usize,
 }
 
@@ -136,10 +146,10 @@ fn mate_split(
     cfg: &AlignConfig,
 ) -> Option<FusionCandidate> {
     if let Some(m) = m {
-        if m.nh > 1 {
+        if m.nh > MAX_PRIMARY_NH {
             return None;
         }
-        if let Some(c) = far_intron(m) {
+        if let Some(c) = far_intron(m).filter(|_| m.nh <= 1) {
             return Some(c);
         }
         let packed_len = usize::from([p.r1.len, p.r2.len][usize::from(second)]);
@@ -232,20 +242,42 @@ fn clip_split(
     if gap > MAX_SPLIT_GAP {
         return None;
     }
-    let pick =
-        |m: &MateAlignment, end_side: bool| [m.start_pos(), m.end_pos()][usize::from(end_side)];
+    let pick = |m: &MateAlignment, end_side: bool| {
+        let (start, end) = junction_bounds(m);
+        [start, end][usize::from(end_side)]
+    };
     let (a, b) = if tail {
         (
-            (m.chrom_id, m.end_pos(), false),
+            (m.chrom_id, pick(m, true), false),
             (s.chrom_id, pick(&s, s.is_rc), s.is_rc),
         )
     } else {
         (
             (s.chrom_id, pick(&s, !s.is_rc), s.is_rc),
-            (m.chrom_id, m.start_pos(), false),
+            (m.chrom_id, pick(m, false), false),
         )
     };
+    if partner_flanks_similar(index, a, b) {
+        return None;
+    }
     chimeric(a, b)
+}
+
+/// Genomic `(start, end)` of `m` without a spliced end block of `<= MAX_STRAY_ANCHOR` bp: next to
+/// a fusion junction the aligner may splice a few bases into the neighbouring annotated exon
+/// (`45S1M2234N104M`); the junction is then at the adjacent block.
+fn junction_bounds(m: &MateAlignment) -> (u32, u32) {
+    let short = |s: &AlignedSpan| s.end.saturating_sub(s.start) <= MAX_STRAY_ANCHOR;
+    let sp = m.spans_slice();
+    let start = match sp {
+        [first, next, ..] if short(first) => next.start,
+        _ => m.start_pos(),
+    };
+    let end = match sp {
+        [.., prev, last] if short(last) => prev.end,
+        _ => m.end_pos(),
+    };
+    (start, end)
 }
 
 /// A primary intron longer than [`FAR_BP`] (same contig and strand) is a split read already.
@@ -302,5 +334,30 @@ mod tests {
         // Same contig/strand within FAR_BP is a splice, not a fusion; opposite strand is.
         assert!(chimeric((0, 100, false), (0, 5_000, false)).is_none());
         assert!(chimeric((0, 100, false), (0, 5_000, true)).is_some());
+    }
+
+    #[test]
+    fn stray_spliced_anchor_next_to_the_clip_is_not_the_junction() {
+        use pulsar_core::aligner::MateAlignment;
+        use pulsar_core::realign::RealignTier;
+        use pulsar_core::splicing::AlignedSpan;
+        let mate = |spans: &[(u32, u32)]| {
+            let sp = |&(s, e): &(u32, u32)| AlignedSpan::new(s, e, 0);
+            let tier = (0, false, RealignTier::Tier0HammingVcf);
+            let mut m = MateAlignment::single_span(tier, (0, 0, 0, 0), (0, 100), sp(&spans[0]));
+            for (i, s) in spans.iter().enumerate() {
+                m.spans[i] = sp(s);
+            }
+            m.span_cnt = u8::try_from(spans.len()).unwrap_or(0);
+            m
+        };
+        // 45S1M2234N104M: the 1 bp block is a stray anchor; the junction is at 2235.
+        let m = mate(&[(1000, 1001), (3235, 3339)]);
+        assert_eq!(super::junction_bounds(&m), (3235, 3339));
+        // 4 bp at the end, and a 9 bp (real) first block kept.
+        let m = mate(&[(1000, 1009), (2000, 2100), (5000, 5004)]);
+        assert_eq!(super::junction_bounds(&m), (1000, 2100));
+        // A single block is never trimmed.
+        assert_eq!(super::junction_bounds(&mate(&[(10, 14)])), (10, 14));
     }
 }

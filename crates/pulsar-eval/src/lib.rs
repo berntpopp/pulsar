@@ -29,6 +29,7 @@ use crate::real_data::{
 
 pub mod cohort_screen;
 pub mod custom_bench;
+pub mod fusion_annot;
 pub mod h9_cohort;
 pub mod h9_giab;
 pub mod h9_shard;

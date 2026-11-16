@@ -15,9 +15,11 @@ use pulsar_core::config::{AlignConfig, LibraryStrand, PhasingParams, PulsarConfi
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_in_place;
+use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splice_refine::{
     FusionCandidate, refine_long_alignments, refine_long_cohort_splicing,
 };
+use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_mode;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
@@ -28,8 +30,8 @@ use pulsar_io::partial_file::PartialFile;
 use pulsar_io::sha_writer::Sha256Writer;
 
 use crate::cmd_align_fusion::{
-    FUSION_BP_TOL, cluster_fusions, format_fusion_tsv, format_supplementary, sa_tags_by_read,
-    write_sr_fusions,
+    FUSION_BP_TOL, cluster_fusions, finalize_rows, format_fusion_tsv, format_supplementary,
+    sa_tags_by_read, write_sr_fusions,
 };
 
 use crate::provenance::{
@@ -729,8 +731,13 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         eff_cfg.phasing.min_alt_count = 1;
     }
     let seqs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
-    let fusions =
-        refine_long_and_call_fusions(opts, &loaded.index, &seqs, &mut alns, spill.as_mut())?;
+    let fusions = refine_long_and_call_fusions(
+        opts,
+        (&loaded.index, &loaded.q_txs),
+        &seqs,
+        &mut alns,
+        spill.as_mut(),
+    )?;
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
         let pcfg = eff_cfg.phasing.to_phasing_config();
         let ph_rep = phase_long_alignments_in_place(&loaded.index, &mut reads, &mut alns, &pcfg);
@@ -763,7 +770,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
 /// whose clustered calls go to the TSV; returns the calls of reads in a reported row (for `SA:Z`).
 fn refine_long_and_call_fusions(
     opts: &AlignOpts,
-    index: &VariantSplicedIndex,
+    (index, q_txs): (&VariantSplicedIndex, &[QuantTranscript]),
     seqs: &[&[u8]],
     alns: &mut [Option<LongReadAlignment>],
     spill: Option<&mut File>,
@@ -774,11 +781,13 @@ fn refine_long_and_call_fusions(
         return Ok(Vec::new());
     };
     let mut fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
-    let rows = cluster_fusions(&fusions, FUSION_BP_TOL, opts.fusion_min_reads.unwrap_or(2));
+    let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
+    let annot = FusionAnnot::new(names.len(), q_txs);
+    let rows = cluster_fusions(&fusions, FUSION_BP_TOL, 1);
+    let rows = finalize_rows(&rows, &annot, &names, opts.fusion_min_reads.unwrap_or(2));
     let wanted: BTreeSet<usize> = rows.iter().flat_map(|r| r.reads.iter().copied()).collect();
     let ids = read_spill_ids(spill, &wanted).map_err(|e| map_file_err(tsv_p, e))?;
-    let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
-    let tsv = format_fusion_tsv(&rows, &names, &ids);
+    let tsv = format_fusion_tsv(&rows, &names, &ids, &annot);
     fs::write(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
     fusions.retain(|f| wanted.contains(&f.read_idx));
     Ok(fusions)
