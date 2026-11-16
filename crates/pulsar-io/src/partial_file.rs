@@ -42,10 +42,20 @@ impl Drop for PartialFile {
     }
 }
 
+/// Write `contents` to `out` through `<out>.partial` (in place for a special output).
+pub fn write_output(out: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let Some(p) = PartialFile::for_output(out) else {
+        return std::fs::write(out, contents);
+    };
+    std::fs::write(p.path(), contents)?;
+    p.commit()
+}
+
 /// `/dev/*`, `/proc/*` or an existing path that is not itself a regular file (a symlink such as
 /// `/dev/stdout` redirected to a file, a FIFO, a device): written in place through the path,
 /// never renamed over it.
-pub(crate) fn is_special_file(out: &Path) -> bool {
+#[must_use]
+pub fn is_special_file(out: &Path) -> bool {
     (out.starts_with("/dev") && !out.starts_with("/dev/shm")) // /dev/shm is a normal tmpfs
         || out.starts_with("/proc")
         || std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file())
@@ -73,6 +83,9 @@ mod tests {
             out.exists() && !partial.exists(),
             "commit renames to the target"
         );
+        std::fs::remove_file(&out)?;
+        write_output(&out, b"y")?;
+        assert!(std::fs::read(&out)? == b"y" && !partial.exists());
         std::fs::remove_file(&out)?;
         assert!(PartialFile::for_output(Path::new("/dev/stdout")).is_none());
         Ok(())

@@ -1,0 +1,461 @@
+use pulsar_core::splice_refine::FusionCandidate;
+use pulsar_core::splicing::SpliceStrand;
+use pulsar_eval::fusion_annot::FusionAnnot;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use crate::cmd_align::{execute_align, parse_align_args};
+
+fn pseudo_random_seq(len: usize, mut x: u64) -> String {
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b"ACGT"[usize::try_from(x >> 62).unwrap_or(0)])
+        })
+        .collect()
+}
+
+fn run(args: &str) -> io::Result<()> {
+    let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+    let opts = parse_align_args(&args).map_err(io::Error::other)?;
+    execute_align(&opts).map_err(io::Error::other)
+}
+
+fn records(sam: &str) -> Vec<&str> {
+    sam.lines().filter(|l| !l.starts_with('@')).collect()
+}
+
+/// `chr1`/`chr2`, two chimeric reads with breakpoints jittered by a few bp (chr1:..900 or
+/// ..904 joined to chr2:1500.. or 1497..), and a `plain` read.
+fn write_fixture(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let (fa, fq) = (dir.join("ref.fa"), dir.join("reads.fq"));
+    let (c1, c2) = (
+        pseudo_random_seq(3000, 0x9E37),
+        pseudo_random_seq(3000, 0x51ED),
+    );
+    fs::write(&fa, format!(">chr1\n{c1}\n>chr2\n{c2}\n"))?;
+    let reads = [
+        ("chim1", format!("{}{}", &c1[500..900], &c2[1500..1900])),
+        ("chim2", format!("{}{}", &c1[520..904], &c2[1497..1880])),
+        ("plain", c1[1500..2300].to_owned()),
+    ];
+    let mut fq_txt = String::new();
+    for (n, s) in &reads {
+        let _ = write!(fq_txt, "@{n}\n{s}\n+\n{}\n", "I".repeat(s.len()));
+    }
+    fs::write(&fq, fq_txt)?;
+    Ok((fa, fq))
+}
+
+#[test]
+fn out_fusions_writes_tsv_row_sa_tags_and_supplementary_only_when_set() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pulsar_lr_fusion_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let (fa, fq) = write_fixture(&dir)?;
+    let (base_sam, fus_sam, tsv) = (dir.join("b.sam"), dir.join("f.sam"), dir.join("f.tsv"));
+    let common = format!(
+        "--preset hifi --fasta {} --long {}",
+        fa.display(),
+        fq.display()
+    );
+    run(&format!("{common} -o {}", base_sam.display()))?;
+    run(&format!(
+        "{common} -o {} --out-fusions {}",
+        fus_sam.display(),
+        tsv.display()
+    ))?;
+
+    let tsv_txt = fs::read_to_string(&tsv)?;
+    let rows: Vec<&str> = tsv_txt.lines().collect();
+    assert_eq!(rows.len(), 2, "{tsv_txt}");
+    assert_eq!(rows[0], super::FUSION_TSV_HEADER.trim_end());
+    let cols: Vec<&str> = rows[1].split('\t').collect();
+    assert_eq!(
+        (cols[0], cols[3], cols[6], cols[7]),
+        ("chr1", "chr2", "2", "chim1,chim2")
+    );
+
+    let (base, fus) = (
+        fs::read_to_string(&base_sam)?,
+        fs::read_to_string(&fus_sam)?,
+    );
+    assert!(!base.contains("SA:Z:"));
+    let supp: Vec<&str> = records(&fus)
+        .into_iter()
+        .filter(|l| l.contains("\t2048\t") || l.contains("\t2064\t"))
+        .collect();
+    assert_eq!(supp.len(), 2, "{fus}");
+    // Each chimeric read's primary and supplementary point at each other (chr1 <-> chr2).
+    assert!(
+        supp.iter()
+            .all(|l| l.starts_with("chim") && l.contains("\tSA:Z:chr"))
+    );
+    let sa_lines = records(&fus)
+        .into_iter()
+        .filter(|l| l.contains("\tSA:Z:chr"));
+    assert_eq!(sa_lines.count(), 4);
+    // Removing what --out-fusions adds gives back the flag-less records byte for byte.
+    let stripped: Vec<String> = records(&fus)
+        .into_iter()
+        .filter(|l| !supp.contains(l))
+        .map(|l| {
+            l.split('\t')
+                .filter(|t| !t.starts_with("SA:Z:"))
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect();
+    assert_eq!(stripped, records(&base));
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn revcomp(s: &str) -> String {
+    let c = |b: char| match b {
+        'A' => 'T',
+        'C' => 'G',
+        'G' => 'C',
+        _ => 'A',
+    };
+    s.chars().rev().map(c).collect()
+}
+
+/// `chr1`/`chr2`; fusion transcript `chr1[1000..1300) + chr2[2000..2300)` (junction at 300).
+/// PE100 fragments `(name, start, len)` on it: R1 split 70/30, 50/50 (unmapped by the aligner),
+/// 35/65, 26/74 and 21/79 (clip below `MIN_CLIP`, proper pair: no evidence), two spanning
+/// pairs, then two plain pairs on chr1/chr2. `c1[1299] == c2[1999]`: the aligner extends the
+/// chr2 part by that base, so `1299/1999` is the same junction and the 26 bp clip is 25 bp.
+fn write_pe_fixture(dir: &Path) -> io::Result<()> {
+    let (c1, c2) = (
+        pseudo_random_seq(5000, 0x9E37),
+        pseudo_random_seq(5000, 0x51ED),
+    );
+    fs::write(dir.join("ref.fa"), format!(">chr1\n{c1}\n>chr2\n{c2}\n"))?;
+    let t = format!("{}{}", &c1[1000..1300], &c2[2000..2300]);
+    let frags = [
+        ("split70", &t, 230, 250),
+        ("split50", &t, 250, 250),
+        ("split35", &t, 265, 235),
+        ("split26", &t, 274, 226),
+        ("split21", &t, 279, 221),
+        ("span1", &t, 120, 300),
+        ("span2", &t, 150, 280),
+        ("norm1", &c1, 3000, 250),
+        ("norm2", &c2, 500, 300),
+    ];
+    let (mut r1, mut r2) = (String::new(), String::new());
+    for (n, s, f, l) in frags {
+        let q = "I".repeat(100);
+        let _ = write!(r1, "@{n}\n{}\n+\n{q}\n", &s[f..f + 100]);
+        let _ = write!(r2, "@{n}\n{}\n+\n{q}\n", revcomp(&s[f + l - 100..f + l]));
+    }
+    fs::write(dir.join("r1.fq"), r1)?;
+    fs::write(dir.join("r2.fq"), r2)
+}
+
+#[test]
+fn short_read_out_fusions_counts_split_and_spanning_fragments_sam_unchanged() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pulsar_sr_fusion_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    write_pe_fixture(&dir)?;
+    let d = dir.display();
+    let common = format!("--fasta {d}/ref.fa --pair {d}/r1.fq {d}/r2.fq");
+    run(&format!("{common} -o {d}/b.sam"))?;
+    run(&format!("{common} -o {d}/f.sam --out-fusions {d}/f.tsv"))?;
+    run(&format!(
+        "{common} --out-fusions {d}/g.tsv --fusion-min-reads 7"
+    ))?;
+    let tsv = fs::read_to_string(dir.join("f.tsv"))?;
+    let rows: Vec<&str> = tsv.lines().collect();
+    assert_eq!(rows.len(), 2, "{tsv}");
+    assert_eq!(
+        rows[1],
+        "chr1\t1299\t+\tchr2\t1999\t+\t6\tsplit70,split50,split35,split26,span1,span2\t.\t."
+    );
+    // TSV-only: the SAM is byte-identical with and without --out-fusions.
+    assert_eq!(fs::read(dir.join("b.sam"))?, fs::read(dir.join("f.sam"))?);
+    // 6 supporting fragments < 7: header only.
+    assert_eq!(
+        fs::read_to_string(dir.join("g.tsv"))?,
+        super::FUSION_TSV_HEADER
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn jittered_breakpoints_collapse_into_one_row_and_min_reads_filters() {
+    use pulsar_core::splicing::SpliceStrand::Forward;
+    let cand = |read_idx, chrom_b, bp_a, bp_b| FusionCandidate {
+        read_idx,
+        chrom_a: 0,
+        breakpoint_a_0b: bp_a,
+        strand_a: Forward,
+        chrom_b,
+        breakpoint_b_0b: bp_b,
+        strand_b: Forward,
+        split_query_offset: 0,
+        sa_tag: String::new(),
+    };
+    // 0-1-2 chain within 10 bp on both sides (0 and 2 are 12 bp apart: single linkage).
+    let fus = [
+        cand(2, 1, 912, 1505),
+        cand(0, 1, 900, 1500),
+        cand(1, 1, 904, 1497),
+        cand(3, 1, 2000, 1500),
+        cand(4, 2, 901, 1500),
+    ];
+    let rows = super::cluster_fusions(&fus, super::FUSION_BP_TOL, 2);
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(
+        (r.chrom_b, r.bp_a, r.bp_b, r.reads.clone()),
+        (1, 904, 1500, vec![0, 1, 2])
+    );
+    assert_eq!(
+        super::cluster_fusions(&fus, super::FUSION_BP_TOL, 1).len(),
+        3
+    );
+}
+
+fn row(a: (u8, u32, char), b: (u8, u32, char), reads: Vec<usize>) -> super::FusionRow {
+    super::FusionRow {
+        chrom_a: a.0,
+        bp_a: a.1,
+        strand_a: a.2,
+        chrom_b: b.0,
+        bp_b: b.1,
+        strand_b: b.2,
+        reads,
+        cands: Vec::new(),
+    }
+}
+
+#[test]
+fn reciprocal_orientations_merge_into_the_larger_row() {
+    let rows = [
+        // Long-read cDNA: one junction from both strands (same coordinates, strands flipped).
+        row((0, 900, '+'), (1, 1500, '+'), vec![0, 1, 2]),
+        row((0, 902, '-'), (1, 1499, '-'), vec![3, 4]),
+        // Short-read reverse complement: a/b swapped, both strands flipped.
+        row((1, 1501, '-'), (0, 899, '-'), vec![9]),
+        // Same breakpoints, opposite relative orientation: another junction.
+        row((0, 900, '+'), (1, 1500, '-'), vec![5]),
+    ];
+    let merged = super::merge_reciprocal(&rows, super::FUSION_BP_TOL);
+    assert_eq!(
+        merged,
+        vec![
+            row((0, 900, '+'), (1, 1500, '+'), vec![0, 1, 2, 3, 4, 9]),
+            row((0, 900, '+'), (1, 1500, '-'), vec![5]),
+        ]
+    );
+}
+
+#[test]
+fn annotation_filters_keep_exon_joining_fusions_only() {
+    use pulsar_core::quant::QuantTranscript;
+    use pulsar_core::splicing::SpliceStrand::Forward;
+    let tx = |gene: &str, chrom_id: u8, exons: Vec<(u32, u32)>| QuantTranscript {
+        transcript_id: format!("{gene}.1"),
+        gene_id: gene.to_owned(),
+        gene_name: gene.to_owned(),
+        chrom_id,
+        strand: Forward,
+        exons,
+    };
+    // Splice sites: A 1000/2000 (chr0), B 5000/6000 (chr1), C 2_400_000/2_401_000 (chr0),
+    // D 1_500_000/1_501_000 (chr0); chr2 is chrM.
+    let annot = FusionAnnot::new(
+        3,
+        &[
+            tx("A", 0, vec![(500, 1000), (2000, 2500)]),
+            tx("B", 1, vec![(4000, 5000), (6000, 7000)]),
+            tx("C", 0, vec![(2_399_000, 2_400_000), (2_401_000, 2_402_000)]),
+            tx("D", 0, vec![(1_499_000, 1_500_000), (1_501_000, 1_502_000)]),
+            tx("M", 2, vec![(0, 500)]),
+        ],
+    );
+    let contigs = ["chr1", "chr2", "chrM"];
+    let keep = |a, b, n: usize| {
+        let rows = [row(a, b, (0..n).collect())];
+        super::finalize_rows(&rows, &annot, &contigs, 1).len() == 1
+    };
+    assert!(keep((0, 1000, '+'), (1, 6000, '+'), 2), "exon A -> exon B");
+    assert!(
+        keep((0, 1000, '+'), (1, 6800, '+'), 2),
+        "one side at a splice site"
+    );
+    assert!(
+        !keep((0, 700, '+'), (1, 6800, '+'), 2),
+        "neither side at a splice site"
+    );
+    assert!(!keep((0, 1000, '+'), (0, 2000, '-'), 2), "same gene");
+    assert!(
+        !keep((0, 1000, '+'), (1, 9000, '+'), 2),
+        "intergenic partner"
+    );
+    assert!(
+        !keep((0, 1000, '+'), (2, 100, '+'), 2),
+        "mitochondrial partner"
+    );
+    // Same strand within 1 Mb: both ends at splice sites, else read-through/long intron.
+    assert!(keep((0, 1_500_000, '+'), (0, 2_401_000, '+'), 2));
+    assert!(!keep((0, 1_500_000, '+'), (0, 2_401_500, '+'), 2));
+    assert!(keep((0, 1000, '+'), (0, 1_500_800, '+'), 2), "> 1 Mb apart");
+    // Without GTF genes only the mitochondrial filter applies.
+    let bare = FusionAnnot::default();
+    let rows = [row((0, 700, '+'), (0, 900, '-'), vec![0])];
+    assert_eq!(super::finalize_rows(&rows, &bare, &contigs, 1).len(), 1);
+    // A gene in 3 calls of >= 2 reads is a hub: its calls need 5 reads.
+    let hub = [
+        row((0, 1000, '+'), (1, 6000, '+'), vec![0, 1]),
+        row((0, 1000, '+'), (1, 6000, '-'), vec![2, 3, 4, 5, 6]),
+        row((0, 1000, '+'), (0, 2_401_000, '-'), vec![7, 8]),
+    ];
+    let kept = super::finalize_rows(&hub, &annot, &contigs, 1);
+    assert_eq!(kept, vec![hub[1].clone()]);
+}
+
+fn xorshift(x: &mut u64) -> u64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    *x
+}
+
+fn cand(read_idx: usize, chrom_b: u8, bp_a: u32, bp_b: u32) -> FusionCandidate {
+    FusionCandidate {
+        read_idx,
+        chrom_a: 0,
+        breakpoint_a_0b: bp_a,
+        strand_a: SpliceStrand::Forward,
+        chrom_b,
+        breakpoint_b_0b: bp_b,
+        strand_b: SpliceStrand::Forward,
+        split_query_offset: 0,
+        sa_tag: format!("SA:Z:{read_idx},{chrom_b},{bp_a};"),
+    }
+}
+
+/// The pre-review clustering: single linkage over every candidate (no point merging).
+fn cluster_reference(fus: &[FusionCandidate], min_reads: usize) -> Vec<super::FusionRow> {
+    let mut rows = Vec::new();
+    for chrom_b in 0..3 {
+        let mut c: Vec<(u32, u32, usize)> = (fus.iter().enumerate())
+            .filter(|(_, f)| f.chrom_b == chrom_b)
+            .map(|(k, f)| (f.breakpoint_a_0b, f.breakpoint_b_0b, k))
+            .collect();
+        c.sort_unstable();
+        for m in super::single_linkage(&c, super::FUSION_BP_TOL) {
+            if m.len() < min_reads {
+                continue;
+            }
+            let med = |mut v: Vec<u32>| {
+                v.sort_unstable();
+                v[(v.len() - 1) >> 1]
+            };
+            let mut reads: Vec<usize> = m.iter().map(|&k| fus[c[k].2].read_idx).collect();
+            reads.sort_unstable();
+            rows.push(super::FusionRow {
+                bp_a: med(m.iter().map(|&k| c[k].0).collect()),
+                bp_b: med(m.iter().map(|&k| c[k].1).collect()),
+                reads,
+                cands: m.iter().map(|&k| c[k].2).collect(),
+                ..row((0, 0, '+'), (chrom_b, 0, '+'), Vec::new())
+            });
+        }
+    }
+    rows.sort_by_key(|r| (r.chrom_a, r.bp_a, r.chrom_b, r.bp_b));
+    rows
+}
+
+#[test]
+fn point_merged_clustering_equals_per_candidate_single_linkage() {
+    let mut x = 0x5EED_u64;
+    // Hotspots: many candidates share a breakpoint pair; others are jittered around it.
+    let fus: Vec<FusionCandidate> = (0..600)
+        .map(|i| {
+            let r = xorshift(&mut x);
+            let hot = u32::try_from(r % 4).unwrap_or(0) * 40;
+            let jit =
+                |s: u64| u32::try_from((r >> s) % 7).unwrap_or(0) * u32::from(r.is_multiple_of(3));
+            let cb = u8::try_from((r >> 20) % 3).unwrap_or(0);
+            cand(i % 97, cb, 1000 + hot + jit(8), 5000 + hot + jit(12))
+        })
+        .collect();
+    for min_reads in [1, 2, 5] {
+        let mut got = super::cluster_fusions(&fus, super::FUSION_BP_TOL, min_reads);
+        for r in &mut got {
+            r.cands.sort_unstable();
+        }
+        let mut want = cluster_reference(&fus, min_reads);
+        for r in &mut want {
+            r.cands.sort_unstable();
+        }
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn sa_tags_describe_only_candidates_of_reported_rows() {
+    let fus = [
+        cand(0, 1, 900, 1500), // read 0: reported (with read 1)
+        cand(1, 1, 902, 1501),
+        cand(0, 2, 300, 7000), // read 0's second split: a 1-read cluster, filtered
+    ];
+    let rows = super::cluster_fusions(&fus, super::FUSION_BP_TOL, 1);
+    let rows = super::finalize_rows(&rows, &FusionAnnot::default(), &["c0", "c1", "c2"], 2);
+    let kept = super::reported_candidates(fus.to_vec(), &rows);
+    assert_eq!(kept, fus[..2].to_vec());
+    let tags = super::sa_tags_by_read(&kept);
+    assert_eq!(tags.get(&0).copied(), Some(fus[0].sa_tag.as_str()));
+}
+
+#[test]
+fn windowed_discordant_matching_equals_brute_force() {
+    use pulsar_eval::sr_fusion::DiscordantPair;
+    let mut x = 0xD15C_u64;
+    let place = |x: &mut u64| {
+        let r = xorshift(x);
+        let s = u32::try_from(r % 400_000).unwrap_or(0);
+        (
+            u8::try_from((r >> 30) % 2).unwrap_or(0),
+            s,
+            s + 100,
+            (r >> 40).is_multiple_of(2),
+        )
+    };
+    let disc: Vec<DiscordantPair> = (0..3000)
+        .map(|frag_idx| DiscordantPair {
+            frag_idx,
+            mates: [place(&mut x), place(&mut x)],
+        })
+        .collect();
+    let rows: Vec<super::FusionRow> = (0..200)
+        .map(|i| {
+            let r = xorshift(&mut x);
+            let p = |s: u64| u32::try_from((r >> s) % 400_000).unwrap_or(0);
+            let st = |s: u64| ['+', '-'][usize::from((r >> s).is_multiple_of(2))];
+            let (ca, cb) = (u8::from(r.is_multiple_of(3)), u8::from(r % 5 < 3));
+            row((ca, p(4), st(50)), (cb, p(24), st(51)), vec![10_000 + i])
+        })
+        .collect();
+    let mut got = rows.clone();
+    super::add_discordant(&mut got, &disc);
+    let mut want = rows;
+    for r in &mut want {
+        let more: Vec<usize> = (disc.iter())
+            .filter(|d| super::supports(r, d.mates))
+            .map(|d| d.frag_idx)
+            .collect();
+        r.reads.extend(more);
+        r.reads.sort_unstable();
+        r.reads.dedup();
+    }
+    assert!(want.iter().map(|r| r.reads.len()).sum::<usize>() > 2 * want.len());
+    assert_eq!(got, want);
+}
