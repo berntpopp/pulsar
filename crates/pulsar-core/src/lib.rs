@@ -28,6 +28,7 @@ pub mod config;
 pub mod coverage;
 mod coverage_regions;
 pub mod index;
+pub mod index_dense;
 mod index_simd;
 pub mod junction_learn;
 pub mod outrider_null;

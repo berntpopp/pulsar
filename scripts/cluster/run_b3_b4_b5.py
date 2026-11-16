@@ -271,7 +271,7 @@ def main() -> None:
         "seed": 42,
         "gate_passed": b3_gate_passed,
         "h9_whole_genome_and_cohorts": {
-            "grch38_index": {k: h9_data.get(k) for k in ("contigs_indexed", "total_genome_bases", "gtf_transcripts", "virtual_windows", "total_seeds", "overflow_buckets", "index_build_ms", "index_mbp_per_sec", "peak_rss_mib")},
+            "grch38_index": {k: h9_data.get(k) for k in ("contigs_indexed", "total_genome_bases", "gtf_transcripts", "virtual_windows", "total_seeds", "hash_records", "index_build_ms", "index_mbp_per_sec", "peak_rss_mib")},
             "hg002_giab": g_truth,
             "sgnex_cohort": h9_data.get("sgnex_samples", []),
             "pe_cohort_total_samples": len(h9_data.get("pe_samples", [])),

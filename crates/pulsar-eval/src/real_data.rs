@@ -123,7 +123,7 @@ pub struct Grch38Chr22IndexMetrics {
     pub acgt_bases: usize,
     pub total_seeds: usize,
     pub primary_buckets: usize,
-    pub overflow_buckets: usize,
+    pub hash_records: usize,
     pub index_build_ms: f64,
     pub mbp_per_sec: f64,
 }
@@ -184,13 +184,13 @@ impl H5RealDataReport {
         if let Some(c) = &self.grch38_chr22 {
             let _ = write!(
                 s,
-                "\n## `GRCh38` Chr22 Index\n- `{}`: {} bp ({} ACGT), {} seeds, {} / {} buckets, {:.1} ms ({:.2} Mbp/sec)\n",
+                "\n## `GRCh38` Chr22 Index\n- `{}`: {} bp ({} ACGT), {} seeds, {} buckets / {} records, {:.1} ms ({:.2} Mbp/sec)\n",
                 c.contig_name,
                 c.total_bases,
                 c.acgt_bases,
                 c.total_seeds,
                 c.primary_buckets,
-                c.overflow_buckets,
+                c.hash_records,
                 c.index_build_ms,
                 c.mbp_per_sec
             );
@@ -669,8 +669,8 @@ fn run_grch38_chr22_benchmark(root: &Path) -> Result<Grch38Chr22IndexMetrics, Ev
         total_bases,
         acgt_bases,
         total_seeds: index.total_seeds,
-        primary_buckets: index.hash_index.primary.len(),
-        overflow_buckets: index.hash_index.overflow.len(),
+        primary_buckets: index.hash_index.num_buckets(),
+        hash_records: index.hash_index.records.len(),
         index_build_ms,
         mbp_per_sec,
     })
