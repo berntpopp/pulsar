@@ -3,7 +3,7 @@
 # `score` (mapping, CIGAR, junction, per-read junction, SNP/indel), `score-junction-counts` with the
 # cohort's FRASER splicing outliers, and overhang_score.py (novel / hidden-isoform junctions, bootstrap CIs).
 # Usage: sbatch overhang_score.sh <label>   (copy this dir to $M/scripts/v021/ first)
-#SBATCH -p short -c 4 --mem=48G -t 2:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/ovhscore_%j.log
+#SBATCH -p short -c 4 --mem=160G -t 3:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/ovhscore_%j.log
 set -euo pipefail
 M=$SCRATCH/memfix
 B=$SCRATCH/b7
