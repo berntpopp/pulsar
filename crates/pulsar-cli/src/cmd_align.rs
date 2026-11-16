@@ -21,6 +21,7 @@ use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
+use pulsar_io::sha_writer::Sha256Writer;
 
 use crate::provenance::{
     DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, still_valid,
@@ -552,7 +553,7 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
         let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
         } else {
-            (execute_long_align(opts)?, Vec::new())
+            execute_long_align(opts)?
         };
         if let Some(&out) = output_paths.first() {
             let wall_s = t0.elapsed().as_secs_f64(); // before waiting for any unfinished prehash
@@ -629,7 +630,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
     Ok((opts.config.clone(), bam_digest.into_iter().collect()))
 }
 
-fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
+fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
     let mut loaded = load_or_build_spliced_index_with_mode(
         &opts.fasta,
         opts.gtf.as_deref(),
@@ -678,8 +679,9 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
         let (vcf_p, asj_p) = (opts.out_phased_vcf.as_deref(), opts.out_asj.as_deref());
         write_optional_phasing_outputs(&contigs, "SAMPLE", &ph_rep, vcf_p, asj_p)?;
     }
+    let mut sam_digest = None;
     if let Some(out_path) = &opts.out_sam {
-        write_long_sam_file(
+        let digest = write_long_sam_file(
             out_path,
             &loaded.index.chroms,
             &reads,
@@ -687,8 +689,9 @@ fn execute_long_align(opts: &AlignOpts) -> Result<PulsarConfig, EvalError> {
             (&eff_cfg, opts.rg_line.as_deref()),
         )
         .map_err(|e| map_file_err(out_path, e))?;
+        sam_digest = written_digest_entry(out_path, digest);
     }
-    Ok(eff_cfg)
+    Ok((eff_cfg, sam_digest.into_iter().collect()))
 }
 
 fn write_long_sam_file(
@@ -697,8 +700,9 @@ fn write_long_sam_file(
     reads: &[LongFastqRecord],
     alns: &[Option<LongReadAlignment>],
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
-) -> io::Result<()> {
-    let mut writer = BufWriter::new(File::create(out_path)?);
+) -> io::Result<(String, u64)> {
+    // Hashed while written, so the provenance sidecar does not re-read a multi-GB SAM.
+    let mut writer = Sha256Writer::new(BufWriter::new(File::create(out_path)?))?;
     let args: Vec<String> = std::env::args().collect();
     let pg_line = format_sam_pg_line(cfg, &args);
     let hdr = format_sam_header_with_rg_and_cl(
@@ -718,7 +722,8 @@ fn write_long_sam_file(
             rg_id.as_deref(),
         )?;
     }
-    writer.flush()
+    let (_, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
+    Ok((sha, bytes))
 }
 
 fn write_long_sam_line<W: Write>(
