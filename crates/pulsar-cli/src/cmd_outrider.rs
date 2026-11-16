@@ -1,6 +1,7 @@
 //! `pulsar outrider`: cohort expression-outlier calls (`pulsar_core::quant_outrider`) from per-sample
 //! `--out-counts` gene tables.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -39,6 +40,17 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
         idx += 1;
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
+    if samples.is_empty() {
+        return Err(CliError::InvalidArgs(String::from(
+            "need >= 1 <sample>=<genes.tsv>",
+        )));
+    }
+    let mut names = BTreeSet::new();
+    if let Some((dup, _)) = samples.iter().find(|(n, _)| !names.insert(n)) {
+        return Err(CliError::InvalidArgs(format!(
+            "duplicate sample name '{dup}'"
+        )));
+    }
     Ok(OutriderArgs { samples, out, cfg })
 }
 
@@ -82,7 +94,9 @@ fn parse_genes_tsv(text: &str, chroms: &mut Vec<String>) -> Result<Vec<GeneQuant
                 SpliceStrand::Forward
             },
             exonic_length: 0,
-            raw_fragments: get(raw).parse().unwrap_or(0),
+            raw_fragments: get(raw)
+                .parse()
+                .map_err(|e| CliError::InvalidArgs(format!("'{}': {e}", get(raw))))?,
             spliced_fragments: 0,
             cpm: 0.0,
             tpm: num(get(tpm))?,
@@ -100,7 +114,13 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     let mut chroms = Vec::new();
     let mut cohort = Vec::with_capacity(a.samples.len());
     for (_, path) in &a.samples {
-        cohort.push(parse_genes_tsv(&fs::read_to_string(path)?, &mut chroms)?);
+        let at = path.display();
+        let text = fs::read_to_string(path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{at}: {e}")))?;
+        cohort.push(parse_genes_tsv(&text, &mut chroms).map_err(|e| match e {
+            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+            other => other,
+        })?);
     }
     let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &a.cfg);
     let mut out = String::from("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr\n");
@@ -225,5 +245,38 @@ mod tests {
         assert!(msg(&HEAD.replace("\ttpm", "\tTPM")).contains("lacks column 'tpm'"));
         assert!(msg("").contains("lacks column 'gene_id'"));
         assert!(msg(&format!("{HEAD}G1\tA\tchr1\t+\t4\tlots\t1\n")).contains("'lots'"));
+        // A corrupt count must not read as a 0-count dropout.
+        assert!(msg(&format!("{HEAD}G1\tA\tchr1\t+\tabc\t1\t1\n")).contains("'abc'"));
+    }
+
+    #[test]
+    fn outrider_args_reject_empty_cohort_and_duplicate_names() {
+        assert!(err(&["-o", "o.tsv"]).contains("need >= 1"));
+        let dup = err(&["-o", "o.tsv", "a=x.tsv", "b=y.tsv", "a=z.tsv"]);
+        assert!(dup.contains("duplicate sample name 'a'"), "{dup}");
+    }
+
+    #[test]
+    fn outrider_errors_name_the_failing_file() {
+        let dir = std::env::temp_dir().join(format!("pulsar_outrider_err_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("bad.genes.tsv");
+        let _ = fs::write(&bad, format!("{HEAD}G1\tA\tchr1\t+\tabc\t1\t1\n"));
+        let missing = dir.join("missing.genes.tsv");
+        let run = |p: &std::path::Path| {
+            let a = OutriderArgs {
+                samples: vec![(String::from("s"), p.to_path_buf())],
+                out: dir.join("o.tsv"),
+                cfg: OutriderConfig::default(),
+            };
+            execute_outrider(&a)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        let (m1, m2) = (run(&missing), run(&bad));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(m1.contains("missing.genes.tsv"), "{m1}");
+        assert!(m2.contains("bad.genes.tsv") && m2.contains("'abc'"), "{m2}");
     }
 }
