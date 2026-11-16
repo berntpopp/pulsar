@@ -25,7 +25,7 @@ const MIN_RANK_N: usize = 25;
 const MIN_CALL_N: usize = 100;
 /// Samples with more calls than this are flagged `FAIL` in `<out>.samples.tsv`.
 const QC_MAX_CALLS: usize = 50;
-/// Samples scored per `--all` write batch: one batch's cells are held at a time (~0.27 GB per
+/// Samples scored per `--all` write batch: one batch's cells are held at a time (~0.13 GB per
 /// sample at 2.6 M cells) and each batch re-gathers every junction (~25 s at N = 100).
 const ALL_BATCH: usize = 16;
 
@@ -194,8 +194,7 @@ fn screen_cfg(mode: Mode, all: bool) -> Fraser2OutlierConfig {
 
 /// Output order: sample, then `p`, then junction.
 fn sort_cells(cells: &mut [Fraser2CohortOutlier]) {
-    // (sample, key) is unique, so the unstable sort is deterministic
-    cells.par_sort_unstable_by(|a, b| {
+    cells.sort_by(|a, b| {
         a.sample_idx
             .cmp(&b.sample_idx)
             .then(a.p_value.total_cmp(&b.p_value))
@@ -281,6 +280,55 @@ impl RowFmt<'_> {
     }
 }
 
+/// The fields an `--all` row prints (48 bytes instead of the 104-byte outlier record).
+struct AllCell {
+    sample: u32,
+    split: u32,
+    denom: u32,
+    key: PackedJunctionKey,
+    p: f64,
+    jaccard: f64,
+    delta: f64,
+}
+
+impl AllCell {
+    fn new(c: &Fraser2CohortOutlier) -> Self {
+        Self {
+            sample: u32::try_from(c.sample_idx).unwrap_or(u32::MAX),
+            split: c.row.split_count,
+            denom: c.total_denom,
+            key: c.row.key,
+            p: c.p_value,
+            jaccard: c.row.jaccard,
+            delta: c.delta_jaccard,
+        }
+    }
+
+    /// Back to an outlier record carrying every printed field.
+    fn expand(&self, padj_fdr: f64) -> Fraser2CohortOutlier {
+        Fraser2CohortOutlier {
+            sample_idx: self.sample as usize,
+            row: Fraser2JaccardRow {
+                key: self.key,
+                split_count: self.split,
+                h1_alt_count: 0,
+                h2_ref_count: 0,
+                donor_split_sum: 0,
+                acceptor_split_sum: 0,
+                unsplit_donor: 0,
+                unsplit_acceptor: 0,
+                jaccard: self.jaccard,
+            },
+            total_denom: self.denom,
+            cohort_mean_jaccard: 0.0,
+            delta_jaccard: self.delta,
+            z_score: 0.0,
+            p_value: self.p,
+            padj_fdr,
+        }
+    }
+}
+
 /// `--all` without holding every cell: pass 1 keeps only each tested cell's `p` (BH needs the
 /// whole family; one sweep), pass 2 rescores `batch` samples at a time and writes them in the materialised
 /// (sample, `p`, junction) order with `padj` looked up from pass 1.
@@ -298,16 +346,21 @@ fn write_all(
     let n_reported = fmt.samples.len();
     for lo in (0..n_reported).step_by(batch) {
         let samples = lo..(lo + batch).min(n_reported);
-        let mut cells = screen.cells(samples, cfg.max_fdr, |c| *c).1;
-        sort_cells(&mut cells);
+        let mut cells = screen.cells(samples, cfg.max_fdr, AllCell::new).1;
+        // (sample, key) is unique, so the unstable sort is deterministic
+        cells.par_sort_unstable_by(|a, b| {
+            a.sample
+                .cmp(&b.sample)
+                .then(a.p.total_cmp(&b.p))
+                .then(a.key.cmp(&b.key))
+        });
         for window in cells.chunks(1 << 20) {
             let bufs: Vec<io::Result<Vec<u8>>> = window
                 .par_chunks(1 << 14)
                 .map(|part| {
                     let mut buf = Vec::with_capacity(part.len() * 96);
-                    for &(mut c) in part {
-                        c.padj_fdr = bh.padj(c.p_value);
-                        fmt.row(&mut buf, &c, 0)?;
+                    for c in part {
+                        fmt.row(&mut buf, &c.expand(bh.padj(c.p)), 0)?;
                     }
                     Ok(buf)
                 })
