@@ -26,12 +26,12 @@ use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
-use pulsar_io::partial_file::PartialFile;
+use pulsar_io::partial_file::{PartialFile, is_special_file, write_output};
 use pulsar_io::sha_writer::Sha256Writer;
 
 use crate::cmd_align_fusion::{
     FUSION_BP_TOL, cluster_fusions, finalize_rows, format_fusion_tsv, format_supplementary,
-    sa_tags_by_read, write_sr_fusions,
+    reported_candidates, sa_tags_by_read, write_sr_fusions,
 };
 
 use crate::provenance::{
@@ -757,7 +757,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
             out_path,
             &loaded.index.chroms,
             (&reads, spill),
-            (&alns, &sa_tags_by_read(&fusions, reads.len())),
+            (&alns, &sa_tags_by_read(&fusions)),
             (&eff_cfg, opts.rg_line.as_deref()),
         )
         .map_err(|e| map_file_err(out_path, e))?;
@@ -780,7 +780,7 @@ fn refine_long_and_call_fusions(
         let _ = refine_long_alignments(index, seqs, alns);
         return Ok(Vec::new());
     };
-    let mut fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
+    let fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
     let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     let annot = FusionAnnot::new(names.len(), q_txs);
     let rows = cluster_fusions(&fusions, FUSION_BP_TOL, 1);
@@ -788,9 +788,8 @@ fn refine_long_and_call_fusions(
     let wanted: BTreeSet<usize> = rows.iter().flat_map(|r| r.reads.iter().copied()).collect();
     let ids = read_spill_ids(spill, &wanted).map_err(|e| map_file_err(tsv_p, e))?;
     let tsv = format_fusion_tsv(&rows, &names, &ids, &annot);
-    fs::write(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
-    fusions.retain(|f| wanted.contains(&f.read_idx));
-    Ok(fusions)
+    write_output(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
+    Ok(reported_candidates(fusions, &rows))
 }
 
 /// Ids of the `wanted` reads (by input index) from one pass over the id/quality spill.
@@ -862,7 +861,7 @@ fn read_and_align_long(
 /// An unlinked read-write spill file for the SAM-only read ids and qualities, next to the SAM so
 /// a multi-GB spill lands on the output's filesystem (the temp dir for `/dev/stdout`).
 fn open_id_qual_spill(out_sam: &Path) -> io::Result<BufWriter<File>> {
-    let base = if out_sam.starts_with("/dev") {
+    let base = if is_special_file(out_sam) {
         std::env::temp_dir().join("pulsar")
     } else {
         out_sam.to_path_buf()
@@ -907,7 +906,7 @@ fn write_long_sam_file(
     out_path: &Path,
     contigs: &[IndexedChrom],
     (reads, mut spill): (&[Vec<u8>], File),
-    (alns, sa_tags): (&[Option<LongReadAlignment>], &[Option<&str>]),
+    (alns, sa_tags): (&[Option<LongReadAlignment>], &BTreeMap<usize, &str>),
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<(String, u64)> {
     // Written to `<out>.partial` and renamed when complete, so a failed run leaves no SAM (#371).
@@ -936,7 +935,7 @@ fn write_long_sam_file(
             (&String::from_utf8_lossy(&id), seq, &qual),
             aln.as_ref(),
             (contigs, rg_id.as_deref()),
-            sa_tags.get(i).copied().flatten(),
+            sa_tags.get(&i).copied(),
         )?;
     }
     let (file, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
@@ -996,7 +995,7 @@ mod tests {
             &out,
             &[],
             (&[], spill),
-            (&[], &[]),
+            (&[], &BTreeMap::new()),
             (&PulsarConfig::default(), None),
         )?;
         let partial = PathBuf::from(format!("{}.partial", out.display()));
