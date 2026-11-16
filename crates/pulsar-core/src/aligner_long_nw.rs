@@ -2,7 +2,7 @@
 //! (`+2` match, `-4` mismatch, `-6` gap open, `-2` gap extend), returning per-column ops
 //! (`0` diagonal, `1` insertion, `2` deletion).
 
-use crate::aligner_long_nw_simd::deletion_chunks;
+use crate::aligner_long_nw_simd::{deletion_chunks, fill_row};
 
 /// Align `qm` to `tm` in a band around the main diagonal; adds the end score to `dp_score`.
 pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
@@ -58,7 +58,7 @@ pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec
     trace_spliced_nw_ops((rows, cols), (&tb, &c_los, b_stride))
 }
 
-struct Row {
+pub(crate) struct Row {
     q: u8,
     prefer_ins: bool,
     prev_lo: usize,
@@ -69,7 +69,13 @@ struct Row {
 /// extending an insertion or `prefer_ins`, and a diagonal beats a deletion unless it extends one.
 /// Two passes with the same result: the diagonal/insertion choice depends only on the previous
 /// row (a branch-free loop the compiler vectorises), then a deletion overrides it where it wins.
-fn fill_row(
+/// Inlined into the AVX2 copy in `aligner_long_nw_simd` (same code, wider vectors).
+#[expect(
+    clippy::inline_always,
+    reason = "multiversioned by its AVX2 target_feature caller"
+)]
+#[inline(always)]
+pub(crate) fn fill_row_body(
     row: &Row,
     (prev_dp, curr_dp): (&[i32], &mut [i32]),
     (prev_tb, row_tb): (&[u8], &mut [u8]),
@@ -96,6 +102,11 @@ fn fill_row(
 
 /// Best of diagonal and insertion for cells `range` (`tb_off` = `range.start - c_lo`); a cell
 /// extends an insertion when its `ins_ops` entry is `1` (`ins_ops` empty: never).
+#[expect(
+    clippy::inline_always,
+    reason = "vectorised inside the AVX2 `fill_row` copy"
+)]
+#[inline(always)]
 fn diag_or_ins(
     row: &Row,
     (prev_dp, curr_dp, row_tb): (&[i32], &mut [i32], &mut [u8]),

@@ -1,5 +1,6 @@
-//! AVX2 deletion pass of the banded long-read NW row: 8 cells per step as a prefix scan over
-//! deletion runs, bit-identical to the scalar `apply_deletions` (its oracle and fallback).
+//! AVX2 for the banded long-read NW: the row multiversioned for AVX2 (`fill_row`), and its
+//! deletion pass as an 8-cell prefix scan over deletion runs, bit-identical to the scalar
+//! `apply_deletions` (its oracle and fallback).
 //!
 //! A run opened at cell `s` (left cell not a deletion, `w[s-1] - 6 > w[s]`) has key
 //! `K = w[s-1] - 6 + 2s` and scores `K - 2j` at cell `j`; it lives while `K - 2j > w[j]`, or
@@ -15,9 +16,27 @@
     reason = "AVX2 unaligned loads/stores of the 8-lane banded-NW deletion scan"
 )]
 
+use crate::aligner_long_nw::{Row, fill_row_body};
+
 /// No live run (below every doubled key and threshold); also the `max` identity.
 #[cfg(target_arch = "x86_64")]
 const NO_RUN: i32 = i32::MIN;
+
+/// One NW row (`fill_row_body`), compiled for AVX2 when the CPU has it: the same safe code,
+/// auto-vectorised 8 lanes wide instead of SSE2's 4.
+pub(crate) fn fill_row(
+    row: &Row,
+    dp: (&[i32], &mut [i32]),
+    tb: (&[u8], &mut [u8]),
+    target: (&[u8], usize),
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was verified at runtime just above.
+        return unsafe { avx2::fill_row(row, dp, tb, target) };
+    }
+    fill_row_body(row, dp, tb, target);
+}
 
 /// Deletion pass over whole 8-cell chunks from `c0`: returns the first unprocessed cell and
 /// whether the cell before it is a deletion (`(c0, false)` without AVX2).
@@ -37,7 +56,7 @@ pub(crate) fn deletion_chunks(
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::NO_RUN;
+    use super::{NO_RUN, Row, fill_row_body};
     use std::arch::x86_64::{
         __m256i, _mm_cvtsi128_si32, _mm_set1_epi64x, _mm256_add_epi32, _mm256_blend_epi32,
         _mm256_blendv_epi8, _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
@@ -46,6 +65,16 @@ mod avx2 {
         _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_slli_epi32,
         _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
     };
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn fill_row(
+        row: &Row,
+        dp: (&[i32], &mut [i32]),
+        tb: (&[u8], &mut [u8]),
+        target: (&[u8], usize),
+    ) {
+        fill_row_body(row, dp, tb, target);
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) fn chunks(
