@@ -37,6 +37,7 @@ fn in_place_phasing_matches_copying_phasing() {
         match i {
             1 => seq[10..40].make_ascii_lowercase(),
             2 => seq[50] = b'U',
+            3 => seq[20..30].make_ascii_lowercase(), // forward read: the forward rewrite path
             4 => seq[60] = b'R',
             5 => aln.mapq = 5,
             _ => {}

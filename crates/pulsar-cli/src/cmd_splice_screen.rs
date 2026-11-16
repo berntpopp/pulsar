@@ -16,6 +16,7 @@ use pulsar_core::splicing::{
     BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
     PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
+use pulsar_io::partial_file::{PartialFile, write_output};
 
 use crate::{CliError, next_arg_path, next_parsed};
 
@@ -373,25 +374,29 @@ fn write_all(
     Ok(())
 }
 
-/// Write through a 1 MiB buffer, gzip (fast level) when `path` ends in `.gz`.
+/// Write through a 1 MiB buffer, gzip (fast level) when `path` ends in `.gz`; via `<path>.partial`,
+/// renamed when complete, so a failed run leaves no output.
 fn with_output<T>(
     path: &Path,
     body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
 ) -> io::Result<T> {
-    let file = fs::File::create(path)?;
-    if path.extension().is_some_and(|e| e == "gz") {
+    let partial = PartialFile::for_output(path);
+    let file = fs::File::create(partial.as_ref().map_or(path, PartialFile::path))?;
+    let out = if path.extension().is_some_and(|e| e == "gz") {
         let mut w = BufWriter::with_capacity(1 << 20, GzEncoder::new(file, Compression::fast()));
         let out = body(&mut w)?;
         w.into_inner()
             .map_err(io::IntoInnerError::into_error)?
             .finish()?;
-        Ok(out)
+        out
     } else {
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let out = body(&mut w)?;
         w.flush()?;
-        Ok(out)
-    }
+        out
+    };
+    partial.map_or(Ok(()), PartialFile::commit)?;
+    Ok(out)
 }
 
 type Cohort = (Vec<Vec<Fraser2JaccardRow>>, Vec<String>);
@@ -438,7 +443,7 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let mut path = a.out.clone().into_os_string();
         path.push(".samples.tsv");
-        fs::write(path, sample_summary(&names, &per_sample))?;
+        write_output(Path::new(&path), sample_summary(&names, &per_sample))?;
     }
     Ok(())
 }
@@ -571,6 +576,14 @@ mod tests {
             io::Read::read_to_string(&mut flate2::read::GzDecoder::new(f), &mut text)
         });
         assert!(read.is_ok() && text == "a\tb\n", "{text}");
+        let failed = dir.join("failed.tsv");
+        assert!(with_output(&failed, |_| Err::<(), _>(io::Error::other("boom"))).is_err());
+        let partial = dir.join("failed.tsv.partial");
+        assert!(
+            !failed.exists() && !partial.exists(),
+            "a failed write leaves no output"
+        );
+        assert!(!dir.join("o.tsv.gz.partial").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
