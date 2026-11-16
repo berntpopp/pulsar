@@ -278,12 +278,15 @@ fn gene_mu(m: &Model, g: usize) -> Vec<f64> {
     (0..m.h.len()).map(|s| fmath::exp(m.ln_mu(g, s))).collect()
 }
 
+/// Per-gene `theta` estimator `(counts, means) -> theta`.
+type ThetaFit = fn(&[f64], &[f64]) -> f64;
+
 /// Step 3: per gene ML `theta` given the means.
-fn update_theta(m: &mut Model, counts: &[Vec<f64>]) {
+fn update_theta(m: &mut Model, counts: &[Vec<f64>], fit: ThetaFit) {
     let model = &*m;
     m.theta = (0..counts.len())
         .into_par_iter()
-        .map(|g| fit_nb_theta(&counts[g], &gene_mu(model, g)))
+        .map(|g| fit(&counts[g], &gene_mu(model, g)))
         .collect();
 }
 
@@ -309,15 +312,19 @@ fn total_loss(m: &Model, counts: &[Vec<f64>]) -> f64 {
 /// dimension `q` (clamped to `[1, min(MAX_Q, n - 2)]`).
 #[must_use]
 pub fn fit_nb_autoencoder(counts: &[Vec<f64>], sf: &[f64], q: usize) -> NbAeFit {
+    fit_with(counts, sf, q, fit_nb_theta)
+}
+
+fn fit_with(counts: &[Vec<f64>], sf: &[f64], q: usize, theta_fit: ThetaFit) -> NbAeFit {
     let q = q.min(MAX_Q).min(sf.len().saturating_sub(2)).max(1);
     let mut m = init_model(counts, sf, q);
-    update_theta(&mut m, counts);
+    update_theta(&mut m, counts, theta_fit);
     let (mut prev, mut rounds) = (total_loss(&m, counts), 0);
     while rounds < ROUNDS {
         rounds += 1;
         update_decoder(&mut m, counts);
         update_latent(&mut m, counts);
-        update_theta(&mut m, counts);
+        update_theta(&mut m, counts, theta_fit);
         let loss = total_loss(&m, counts);
         let done = (prev - loss).abs() <= TOL * loss.abs().max(1.0);
         prev = loss;
@@ -332,3 +339,7 @@ pub fn fit_nb_autoencoder(counts: &[Vec<f64>], sf: &[f64], q: usize) -> NbAeFit 
         rounds,
     }
 }
+
+#[cfg(test)]
+#[path = "outrider_ae_tests.rs"]
+mod tests;
