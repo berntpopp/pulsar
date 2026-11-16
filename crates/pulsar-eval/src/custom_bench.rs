@@ -36,6 +36,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cohort_screen::{INTRON_JACCARD_SCREEN_LABEL, intron_jaccard_denom};
+use crate::fusion_annot::FusionAnnot;
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
 use crate::real_data::{EvalError, frags_per_sec};
 use crate::sr_fusion::SrFusionEvidence;
@@ -902,7 +903,10 @@ pub fn run_custom_genome_benchmark(
         &summary,
     );
     report.out_bam_sha256 = bam_sha;
-    report.sr_fusions = sr_fusions;
+    report.sr_fusions = sr_fusions.map(|mut f| {
+        f.annot = FusionAnnot::new(loaded.index.chroms.len(), &loaded.q_txs);
+        f
+    });
     Ok((report, gf_records))
 }
 
