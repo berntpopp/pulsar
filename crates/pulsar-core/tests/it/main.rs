@@ -6,6 +6,7 @@ mod dense_index;
 mod long_seed;
 mod noncanonical;
 mod novel_site;
+mod phasing_in_place;
 mod phasing_indel;
 mod pseudoexon;
 mod quant_diff;

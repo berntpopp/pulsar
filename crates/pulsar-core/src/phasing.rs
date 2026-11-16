@@ -179,19 +179,58 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     cfg: &PhasingConfig,
 ) -> NativePhasingReport {
     let oriented = build_oriented_reads(reads, alignments);
-    let cands = discover_candidate_sites(index, &oriented, alignments, cfg);
+    phase_oriented_reads(index, &oriented, alignments, cfg)
+}
+
+/// [`phase_long_alignments`] without a reverse-complemented copy of each reverse-strand read
+/// (#369): the phased reads are oriented in place and turned back afterwards. A read may come
+/// back case- and `IUPAC`-normalised (`U`->`T`, lowercase -> uppercase, other codes -> `N`), but
+/// `orient_seq(read, aln.is_rc)` (the SAM `SEQ`) is unchanged for every read.
+pub fn phase_long_alignments_in_place(
+    index: &VariantSplicedIndex,
+    reads: &mut [Vec<u8>],
+    alignments: &mut [Option<LongReadAlignment>],
+    cfg: &PhasingConfig,
+) -> NativePhasingReport {
+    let phased: Vec<Option<bool>> = alignments
+        .iter()
+        .map(|a| a.as_ref().filter(|x| x.mapq >= 15).map(|x| x.is_rc))
+        .collect();
+    let orient = |reads: &mut [Vec<u8>]| {
+        reads.par_iter_mut().zip(&phased).for_each(|(r, p)| {
+            if let Some(std::borrow::Cow::Owned(o)) = p.map(|rc| orient_seq(r, rc)) {
+                r.copy_from_slice(&o);
+            }
+        });
+    };
+    orient(reads);
+    let oriented: Vec<std::borrow::Cow<'_, [u8]>> = (reads.iter().zip(&phased))
+        .map(|(r, p)| std::borrow::Cow::Borrowed(if p.is_some() { &r[..] } else { &[][..] }))
+        .collect();
+    let rep = phase_oriented_reads(index, &oriented, alignments, cfg);
+    drop(oriented);
+    orient(reads); // reverse-complementing twice restores the (normalised) read
+    rep
+}
+
+fn phase_oriented_reads(
+    index: &VariantSplicedIndex,
+    oriented: &[std::borrow::Cow<'_, [u8]>],
+    alignments: &mut [Option<LongReadAlignment>],
+    cfg: &PhasingConfig,
+) -> NativePhasingReport {
+    let cands = discover_candidate_sites(index, oriented, alignments, cfg);
     let (mut variants, read_obs) = if cands.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        genotype_and_collect_observations(index, &oriented, alignments, &cands, cfg)
+        genotype_and_collect_observations(index, oriented, alignments, &cands, cfg)
     };
     let (mut phase_sets, mut read_ps_tags) = if variants.is_empty() {
-        (Vec::new(), vec![None; reads.len()])
+        (Vec::new(), vec![None; oriented.len()])
     } else {
-        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs)
+        solve_phase_sets_and_tag_reads(index, oriented.len(), &mut variants, &read_obs)
     };
-    let mut indels =
-        discover_and_phase_rna_indels(index, &oriented, alignments, &read_ps_tags, cfg);
+    let mut indels = discover_and_phase_rna_indels(index, oriented, alignments, &read_ps_tags, cfg);
     for d in &mut indels {
         if let Some(ps) = d.phase_set_1b
             && let Ok(i) =
