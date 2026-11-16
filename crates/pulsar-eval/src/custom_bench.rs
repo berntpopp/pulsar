@@ -412,21 +412,22 @@ fn init_stream_accumulators(
     (cov_acc, qc_acc, vcf_acc)
 }
 
-/// Record one chunk into the coverage/QC/VCF accumulators. The VCF observation (whose shard
-/// merge is serial) runs here while coverage and QC can run on other threads.
+/// Record one chunk into the coverage/QC accumulators and return its VCF shards (observed with
+/// `vcf`'s config) for the caller to merge in chunk order; VCF, coverage and QC run in parallel.
 fn record_stream_chunk(
-    (cov, qc, vcf): &mut StreamAccumulators,
+    (cov, qc): (&mut Option<CoverageAccumulator>, &mut Option<QcAccumulator>),
+    vcf: Option<&ShortReadVcfAccumulator>,
     index: &VariantSplicedIndex,
     chunk: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-) {
+) -> Vec<ShortReadVcfAccumulator> {
     let observe_vcf = || {
-        if let Some(v) = vcf {
-            v.observe_pairs(&index.chroms, chunk.len().min(mates.len()), |i| {
+        vcf.map_or_else(Vec::new, |v| {
+            v.observe_shards(&index.chroms, chunk.len().min(mates.len()), |i| {
                 let (p, (m1, m2)) = (&chunk[i], &mates[i]);
                 ((m1.as_ref(), m2.as_ref()), (&p.r1, &p.r2), (&p.q1, &p.q2))
-            });
-        }
+            })
+        })
     };
     let record_cov_qc = || {
         if let Some(c) = cov {
@@ -444,7 +445,17 @@ fn record_stream_chunk(
             });
         }
     };
-    rayon::join(observe_vcf, record_cov_qc);
+    rayon::join(observe_vcf, record_cov_qc).0
+}
+
+/// Merge pending VCF shards into `vcf`, in order.
+fn merge_vcf_shards(
+    vcf: &mut Option<ShortReadVcfAccumulator>,
+    shards: &mut Vec<ShortReadVcfAccumulator>,
+) {
+    if let Some(v) = vcf {
+        shards.drain(..).for_each(|s| v.merge(s));
+    }
 }
 
 type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
@@ -569,44 +580,89 @@ fn reject_long_reads_for_packed_outputs(
     }
 }
 
+/// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
+struct ChunkWriters<'a> {
+    sam: Option<(&'a Path, std::io::BufWriter<std::fs::File>)>,
+    sam_buf: String,
+    chr_names: Vec<String>,
+    rg_id: Option<String>,
+    bam: BamBatchState,
+}
+
+impl<'a> ChunkWriters<'a> {
+    fn open(
+        spec: &'a CustomGenomeBenchSpec,
+        index: &VariantSplicedIndex,
+    ) -> Result<Self, EvalError> {
+        let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+        let sam = (spec.out_sam.as_deref())
+            .map(|p| open_sam_writer(p, &index.chroms, rg, pg).map(|w| (p, w)))
+            .transpose()?;
+        Ok(Self {
+            sam,
+            sam_buf: String::with_capacity(65_536),
+            chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
+            rg_id: rg.and_then(extract_rg_id),
+            bam: open_bam_outputs(spec, index)?,
+        })
+    }
+
+    fn write(
+        &mut self,
+        spec: &CustomGenomeBenchSpec,
+        chunk: &mut Vec<FastqPair>,
+        mates: &[MatePair],
+    ) -> Result<(), EvalError> {
+        let names: Vec<&str> = self.chr_names.iter().map(String::as_str).collect();
+        let sam_target = self.sam.as_mut().map(|(p, w)| (*p, w));
+        let names = (&names[..], self.rg_id.as_deref());
+        write_chunk_to_sam(sam_target, &mut self.sam_buf, chunk, mates, names)?;
+        append_to_bam_batch(spec, chunk, mates, &mut self.bam)
+    }
+
+    fn finish(
+        self,
+        spec: &CustomGenomeBenchSpec,
+        index: &VariantSplicedIndex,
+    ) -> Result<Option<(String, u64)>, EvalError> {
+        if let Some((sam_p, mut w)) = self.sam {
+            w.flush().map_err(|s| io_file_err(sam_p, s))?;
+        }
+        finish_bam_outputs(spec, index, self.bam)
+    }
+}
+
 fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
     snps: &[IndexSnp],
     quant: GeneQuantIndex,
 ) -> Result<StreamOut, EvalError> {
-    let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
-    let rg_id = rg.and_then(extract_rg_id);
-    let mut sam_writer = spec
-        .out_sam
-        .as_deref()
-        .map(|p| open_sam_writer(p, &index.chroms, rg, pg).map(|w| (p, w)))
-        .transpose()?;
-    let chr_names: Vec<String> = index.chroms.iter().map(|c| c.name.clone()).collect();
-    let chr_names: Vec<&str> = chr_names.iter().map(String::as_str).collect();
-    let mut bam_state = open_bam_outputs(spec, index)?; // before pass 1: a bad -o fails fast
+    let mut writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
     let pass1_frags = spec
         .two_pass
         .then(|| learn_junctions_first_pass(spec, index))
         .transpose()?;
     let mut n_frags = 0;
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
-    let mut accs = init_stream_accumulators(spec, index, snps);
+    let (mut cov, mut qc, mut vcf) = init_stream_accumulators(spec, index, snps);
+    // Shards are observed with an empty copy of the VCF config; chunk k-2's shards merge into
+    // `vcf` while chunk k-1 is recorded and chunk k aligns (the merge needs no index).
+    let vcf_empty = vcf
+        .as_ref()
+        .map(|v| ShortReadVcfAccumulator::with_config(v.config()));
+    let mut vcf_pending = Vec::new();
     let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
-    let mut sam_buf = String::with_capacity(65_536);
     // Splice/gene/coverage/QC/VCF recording and SAM/BAM output of a chunk read only its pairs, its
     // mates and the reference and annotation, never the learned junctions, so chunk k-1 can be
     // recorded while chunk k aligns.
     let mut sink = |index: &VariantSplicedIndex, chunk: &mut Vec<FastqPair>, mates: &[MatePair]| {
-        rayon::join(
+        let ((), shards) = rayon::join(
             || stream.record_mates(index, mates, &spec.align_cfg),
-            || record_stream_chunk(&mut accs, index, chunk, mates),
+            || record_stream_chunk((&mut cov, &mut qc), vcf_empty.as_ref(), index, chunk, mates),
         );
-        let sam_target = sam_writer.as_mut().map(|(p, w)| (*p, w as &mut _));
-        let names = (&chr_names[..], rg_id.as_deref());
-        write_chunk_to_sam(sam_target, &mut sam_buf, chunk, mates, names)?;
-        append_to_bam_batch(spec, chunk, mates, &mut bam_state)
+        writers.write(spec, chunk, mates).map(|()| shards)
     };
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
@@ -614,11 +670,16 @@ fn stream_align_and_write_outputs(
         n_frags += chunk.len();
         // Chunk k-1's outputs are written while chunk k aligns; each output still sees the chunks in order.
         let (idx, bufs) = (&*index, (&mut pairs_2bit, &mut mates));
-        let (written, ()) = rayon::join(
+        let (written, ((), ())) = rayon::join(
             || sink(idx, &mut prev.0, &prev.1),
-            || align_stream_chunk(idx, chunk, &spec.align_cfg, bufs),
+            || {
+                rayon::join(
+                    || align_stream_chunk(idx, chunk, &spec.align_cfg, bufs),
+                    || merge_vcf_shards(&mut vcf, &mut vcf_pending),
+                )
+            },
         );
-        written?;
+        vcf_pending = written?;
         // Junctions learned here help later chunks only, so output is thread-count independent.
         // Two-pass keeps the pass-1 table fixed: re-counting the same fragments would double support.
         if !spec.two_pass {
@@ -629,15 +690,14 @@ fn stream_align_and_write_outputs(
         Ok(())
     };
     for_each_spec_chunk(spec, &mut on_chunk)?;
-    sink(index, &mut prev.0, &prev.1)?;
+    merge_vcf_shards(&mut vcf, &mut vcf_pending);
+    vcf_pending = sink(index, &mut prev.0, &prev.1)?;
+    merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
-    if let Some((sam_p, mut w)) = sam_writer {
-        w.flush().map_err(|s| io_file_err(sam_p, s))?;
-    }
-    let bam_sha = finish_bam_outputs(spec, index, bam_state)?;
+    let bam_sha = writers.finish(spec, index)?;
     Ok((
         stream.finish_with_gene_quant(index, &spec.align_cfg),
-        accs,
+        (cov, qc, vcf),
         bam_sha,
     ))
 }
