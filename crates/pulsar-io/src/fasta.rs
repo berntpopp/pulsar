@@ -20,6 +20,10 @@ pub trait ContigView: Sync {
     fn contig_name(&self) -> &str;
     /// Uppercase ASCII nucleotide sequence (`A`, `C`, `G`, `T`, `N`).
     fn contig_seq(&self) -> &[u8];
+    /// Precomputed `GA4GH` `@SQ DS:` curie, if any (`None` = hash `contig_seq`).
+    fn contig_sq_curie(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl ContigView for FastaContig {
@@ -41,6 +45,10 @@ impl ContigView for IndexedChrom {
     #[inline]
     fn contig_seq(&self) -> &[u8] {
         &self.ref_seq
+    }
+    #[inline]
+    fn contig_sq_curie(&self) -> Option<&str> {
+        self.sq_curie.as_deref()
     }
 }
 
