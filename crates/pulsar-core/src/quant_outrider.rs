@@ -7,11 +7,9 @@
 //! the deleted residual of `s` is scaled by the moderated gene SD and its prediction variance
 //! (Brechtmann 2018 *AJHG* for the outlier model; Smyth 2004 for moderation). `p` values come from
 //! a Student-`t` fitted to all statistics of the cohort per stratum (expression quintile x gene-MAD
-//! tercile) and sign (`outrider_null`). With `--null nb-ml` ([`OutriderNull::NbMl`]) `p` is instead
-//! the two-sided negative-binomial tail of the raw count under the LOO mean, with a per-gene
-//! dispersion fitted by maximum likelihood (Brechtmann 2018, #367); `--null nb-ml-guard` reports
-//! `max(p_t, p_nb-ml)`. `--null nb-ae` replaces the LOO model with an in-sample count-scale NB
-//! autoencoder mean (`outrider_ae`, Brechtmann 2018). Per-sample BH or BY (`--fdr-method`; OUTRIDER
+//! tercile) and sign (`outrider_null`). `--null nb-ae` ([`OutriderNull::NbAe`]) replaces the LOO model
+//! with an in-sample count-scale NB autoencoder mean and per-gene ML dispersion, `p` the two-sided
+//! negative-binomial tail of the raw count (`outrider_ae`, Brechtmann 2018, #367). Per-sample BH or BY (`--fdr-method`; OUTRIDER
 //! uses BY). Input: raw fragment counts, median-of-ratios size factors.
 
 use std::fmt::Write as _;
@@ -21,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::outrider_ae::fit_nb_autoencoder;
-use crate::outrider_null::{fit_nb_theta, fit_pooled_t, map_t_df, moderate_variances, rank_bins};
+use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
 use crate::splicing::{SpliceStrand, power_iter_svd_vec};
 use crate::stats::{
@@ -66,11 +64,6 @@ pub enum OutriderNull {
     /// Stratum-pooled Student-`t` on the moderated LOO statistic.
     #[default]
     T,
-    /// Two-sided negative-binomial tail of the raw count under the LOO mean `sf * (2^pred - 1)`,
-    /// with a per-gene maximum-likelihood dispersion over all samples (#367).
-    NbMl,
-    /// `max(p_t, p_nb-ml)`: a call needs both the count model and the empirical `t` null (#367).
-    NbMlGuard,
     /// Two-sided NB tail under an in-sample count-scale NB autoencoder mean and ML `theta`
     /// (Brechtmann 2018; `outrider_ae`), no `t` guard (#367).
     NbAe,
@@ -466,7 +459,7 @@ fn sample_statistics(
 ) -> Vec<Vec<RawOutriderCall>> {
     match cfg.null {
         OutriderNull::NbAe => nbae_statistics(expressed, sf, cfg),
-        _ => loo_statistics(expressed, sf, cfg),
+        OutriderNull::T => loo_statistics(expressed, sf, cfg),
     }
 }
 
@@ -546,56 +539,15 @@ fn loo_statistics(
             })
         })
         .collect();
-    let theta = if cfg.null == OutriderNull::T {
-        Vec::new()
-    } else {
-        nb_thetas(expressed, sf, &per)
-    };
     per.into_iter()
-        .enumerate()
-        .map(|(s, rows)| {
+        .map(|rows| {
             rows.into_iter()
                 .map(|(g, exp_count, lfc, t)| {
                     let (scale, nu) = nulls[stratum[g]][usize::from(t < 0.0)];
-                    let p_t = student_t_two_sided_p(t / scale, nu).min(1.0);
-                    let p = theta.get(g).map_or(p_t, |&(th, c)| {
-                        let mu = c * nb_mean(sf[s], exp_count);
-                        let p_nb =
-                            negative_binomial_two_sided_p(expressed[g].counts[s], mu, 1.0 / th);
-                        if cfg.null == OutriderNull::NbMlGuard {
-                            p_nb.max(p_t)
-                        } else {
-                            p_nb
-                        }
-                    });
+                    let p = student_t_two_sided_p(t / scale, nu).min(1.0);
                     (g, exp_count, lfc, t / scale, p)
                 })
                 .collect()
-        })
-        .collect()
-}
-
-/// NB mean of a raw count: size factor x LOO expected normalised count, floored at half a count.
-fn nb_mean(sf: f64, exp_count: f64) -> f64 {
-    (sf * exp_count).max(0.5)
-}
-
-/// Per gene `(theta, c)`: `c = sum K / sum mu` rescales the LOO means (back-transformed log-scale
-/// fits sit below the count mean by the log-scale variance, which inflates up-tails), then the ML NB
-/// size `theta` over all samples given `c mu` (parallel over genes).
-fn nb_thetas(expressed: &[ExpressedGeneRow], sf: &[f64], per: &[Vec<LooStat>]) -> Vec<(f64, f64)> {
-    expressed
-        .par_iter()
-        .enumerate()
-        .map(|(g, gene)| {
-            let mu: Vec<f64> = per
-                .iter()
-                .zip(sf)
-                .map(|(rows, &s)| nb_mean(s, rows[g].1))
-                .collect();
-            let c = gene.counts.iter().sum::<f64>() / mu.iter().sum::<f64>();
-            let mu: Vec<f64> = mu.iter().map(|m| c * m).collect();
-            (fit_nb_theta(&gene.counts, &mu), c)
         })
         .collect()
 }

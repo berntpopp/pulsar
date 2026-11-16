@@ -35,12 +35,10 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "--null" => {
                 cfg.null = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
                     "t" => OutriderNull::T,
-                    "nb-ml" => OutriderNull::NbMl,
-                    "nb-ml-guard" => OutriderNull::NbMlGuard,
                     "nb-ae" => OutriderNull::NbAe,
                     v => {
                         return Err(CliError::InvalidArgs(format!(
-                            "invalid --null '{v}' (expected t | nb-ml | nb-ml-guard | nb-ae)"
+                            "invalid --null '{v}' (expected t | nb-ae)"
                         )));
                     }
                 }
@@ -217,13 +215,7 @@ mod tests {
         );
         assert_eq!(c.latent_q, Some(4));
         assert_eq!(c.null, OutriderNull::T);
-        let nb = parse_outrider_args(&args(&["--null", "nb-ml", "-o", "o", "a=a.tsv"]));
-        assert_eq!(nb.ok().map(|a| a.cfg.null), Some(OutriderNull::NbMl));
-        let guard = parse_outrider_args(&args(&["--null", "nb-ml-guard", "-o", "o", "a=a.tsv"]));
-        assert_eq!(
-            guard.ok().map(|a| a.cfg.null),
-            Some(OutriderNull::NbMlGuard)
-        );
+        assert!(err(&["--null", "nb-ml", "-o", "o", "a=a.tsv"]).contains("invalid --null"));
         assert_eq!(c.fdr_method, FdrMethod::Bh);
         let ae = parse_outrider_args(&args(&[
             "--null",

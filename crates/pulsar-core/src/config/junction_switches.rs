@@ -26,14 +26,6 @@ pub struct JunctionSwitches {
         skip_serializing_if = "is_off"
     )]
     pub exact_annot: bool,
-    /// Long reads: soft-clip the shorter side of a 1-read non-canonical novel junction with no
-    /// supported or annotated junction within 10 bp. `align.junction_drop_lone_noncanon`.
-    #[serde(
-        rename = "junction_drop_lone_noncanon",
-        default,
-        skip_serializing_if = "is_off"
-    )]
-    pub drop_lone_noncanon: bool,
 }
 
 #[expect(
@@ -46,7 +38,7 @@ const fn is_off(v: &bool) -> bool {
 
 impl JunctionSwitches {
     /// `(TOML key, env var, slot)` of every switch.
-    pub fn slots(&mut self) -> [(&'static str, &'static str, &mut bool); 3] {
+    pub fn slots(&mut self) -> [(&'static str, &'static str, &mut bool); 2] {
         [
             (
                 "junction_neutral_rank",
@@ -57,11 +49,6 @@ impl JunctionSwitches {
                 "junction_exact_annot",
                 "PULSAR_JUNCTION_EXACT_ANNOT",
                 &mut self.exact_annot,
-            ),
-            (
-                "junction_drop_lone_noncanon",
-                "PULSAR_JUNCTION_DROP_LONE_NONCANON",
-                &mut self.drop_lone_noncanon,
             ),
         ]
     }
@@ -104,11 +91,10 @@ mod tests {
         let json = serde_json::to_string(&def.align).unwrap_or_default();
         assert!(!def.to_toml_string().contains("junction_") && !json.contains("junction_"));
         let mut on = PulsarConfig::default();
-        let toml = "[align]\njunction_neutral_rank = true\njunction_exact_annot = true\n\
-                    junction_drop_lone_noncanon = true\n";
+        let toml = "[align]\njunction_neutral_rank = true\njunction_exact_annot = true\n";
         assert!(on.apply_toml_str(toml).is_ok());
         let j = on.align.junction;
-        assert!(j.neutral_rank && j.exact_annot && j.drop_lone_noncanon);
+        assert!(j.neutral_rank && j.exact_annot);
         let mut back = PulsarConfig::default();
         assert!(back.apply_toml_str(&on.to_toml_string()).is_ok());
         assert_eq!(back.align.junction, j);
