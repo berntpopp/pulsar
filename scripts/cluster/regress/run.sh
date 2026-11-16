@@ -4,9 +4,11 @@
 #   scripts/cluster/regress/run.sh <old pulsar bin> <new pulsar bin> <label> [cell ...]
 #   -> $R/out/<label>/{a,b}/<cell>/ outputs, <cell>.log/.rc; $R/out/<label>/verdict.tsv; exit status of cmp job
 # Binaries: copy the tags' `git archive` tars to $R/src/ and `sbatch build.sh <tag>` -> $R/bin/pulsar-<tag>.
-# Inputs: B7 pilot (chr21+22) + full-genome samples, v0.20 H13b fixture, memfix/sub 10M pairs, PE250 sim (prep.sh).
+# Inputs: B7 pilot (chr21+22) + full-genome samples, v0.20 H13b fixture, memfix/sub 10M pairs, PE250 sim (prep.sh),
+# all under $PULSAR_GATE (default cephfs-2 unmirrored, not purged; fill it once with `sbatch stage.sh`).
 set -euo pipefail
-R=/data/cephfs-1/scratch/groups/scholl/users/poppb_c/regress
+R=/data/cephfs-1/scratch/groups/scholl/users/poppb_c/regress # outputs, logs, bins (scratch)
+export PULSAR_GATE=${PULSAR_GATE:-/data/cephfs-2/unmirrored/groups/scholl/users/poppb_c/pulsar-gate} # inputs (stage.sh); cell/prep jobs inherit it
 here=$(cd "$(dirname "$0")" && pwd)
 export RG_SCRIPTS=$here # cmp.sh finds smoke_norm.py here (sbatch exports the environment)
 a=$(readlink -f "${1:?old bin}") b=$(readlink -f "${2:?new bin}") label=${3:?label}
@@ -19,7 +21,7 @@ mkdir -p "$L/a" "$L/b" "$R/logs"
 printf '%s\n' "${cells[@]}" >"$L/cells"
 printf 'a %s %s\nb %s %s\n' "$a" "$(md5sum <"$a" | cut -c1-32)" "$b" "$(md5sum <"$b" | cut -c1-32)" >"$L/bins"
 dep=""
-[[ -s $R/in/pe250/R2.fq.gz && -s $R/in/q/CASE_04_q3/R2.fq.gz ]] || dep=--dependency=afterok:$(sbatch --parsable -o "$R/logs/prep_%j.log" "$here/prep.sh")
+[[ -s $PULSAR_GATE/in/pe250/R2.fq.gz && -s $PULSAR_GATE/in/q/CASE_04_q3/R2.fq.gz ]] || dep=--dependency=afterok:$(sbatch --parsable -o "$R/logs/prep_%j.log" "$here/prep.sh")
 jobs=()
 for c in "${cells[@]}"; do
   res=(); [[ $c == *full* || $c == h13b ]] && res=(-p medium --mem=128G -t 12:00:00)

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # One regression-matrix cell: run <pulsar bin> on cell <name> into <side dir>/<name>/ (outputs only;
 # log -> <side dir>/<name>.log, exit code -> <side dir>/<name>.rc). Submitted by run.sh.
-# Usage: sbatch cell.sh <pulsar bin> <side dir> <cell>
+# Usage: sbatch cell.sh <pulsar bin> <side dir> <cell>   (inputs under $PULSAR_GATE, see stage.sh)
 #SBATCH -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-cpu-43
 set -uo pipefail
-SCR=/data/cephfs-1/scratch/groups/scholl/users/poppb_c
-R=$SCR/regress B=$SCR/b7 I=$SCR/b7/pulsar_idx H=$SCR/v020/h13b
+G=${PULSAR_GATE:-/data/cephfs-2/unmirrored/groups/scholl/users/poppb_c/pulsar-gate} # inputs (stage.sh), unpurged
+B=$G/b7 I=$G/b7/pulsar_idx H=$G/v020/h13b
 P=$B/pilot/sr/sim C=$B/pilot/sr/sim/cohort
 bin=$1 side=$2 cell=$3 o=$2/$3
 rm -rf "$o" "$o.rc"; mkdir -p "$o" # no stale .rc if this job dies before writing one
@@ -21,7 +21,7 @@ lr() { # lr <mode>: pilot CTRL_01 long reads of one preset
 }
 cohort() { # 32 pilot SR quarter-samples (prep.sh; splice-screen needs >= 25) -> fraser + counts, then both cohort commands
   local d s ss=() sc=()
-  for d in "$R"/in/q/*_q?; do
+  for d in "$G"/in/q/*_q?; do
     s=${d##*/}
     "$bin" "${sr[@]}" --pair "$d/R1.fq.gz" "$d/R2.fq.gz" --out-fraser "$o/$s.f.tsv" --out-counts "$o/$s.c.tsv" || return 1
     ss+=("$s=$o/$s.f.tsv") sc+=("$s=$o/$s.c.tsv")
@@ -35,17 +35,17 @@ run() {
     sr_panel) "$bin" "${sr[@]}" $(pe CTRL_02) --vcf "$B/geno/panel_pilot.vcf.gz" -o "$o/x.bam" "${all[@]}" ;;
     sr_se) "$bin" "${sr[@]}" --single "$P/CTRL_01/R1.fq.gz" -o "$o/x.bam" "${all[@]}" ;;
     sr_pe250) # --out-vcf rejects > 192 bp reads (packed short-read limit), so all outputs bar that one
-      "$bin" "${sr[@]}" --pair "$R/in/pe250/R1.fq.gz" "$R/in/pe250/R2.fq.gz" -o "$o/x.bam" "${all[@]:0:${#all[@]}-2}" ;;
+      "$bin" "${sr[@]}" --pair "$G/in/pe250/R1.fq.gz" "$G/in/pe250/R2.fq.gz" -o "$o/x.bam" "${all[@]:0:${#all[@]}-2}" ;;
     sr_2pass) "$bin" "${sr[@]}" $(pe CASE_03) --two-pass -o "$o/x.bam" "${all[@]}" ;;
     sr_cram) "$bin" "${sr[@]}" $(pe CTRL_01) -o "$o/x.cram" ;;
     sr_sam) "$bin" "${sr[@]}" $(pe CTRL_01) -o "$o/x.sam" ;;
     sr_full10m_vcf) # B7 full-genome CTRL_02, first 10M pairs (memfix/sub.sh), its truth VCF
       local S=$B/sim/sr/sim
       "$bin" align --preset sr --fasta "$S/cohort/reference.fa" --gtf "$S/cohort/aligner.gtf" --index "$I/sr.pidx" \
-        --threads "$t" --pair "$SCR/memfix/sub/R1.fq.gz" "$SCR/memfix/sub/R2.fq.gz" \
+        --threads "$t" --pair "$G/memfix/sub/R1.fq.gz" "$G/memfix/sub/R2.fq.gz" \
         --vcf "$S/CTRL_02/truth_variants.vcf" -o "$o/x.bam" "${all[@]}" ;;
     h13b) # v0.20 H13b hidden-junction fixture: 2M 2x75 GRCh38 pairs, reduced GTF
-      "$bin" align --preset sr --fasta "$HOME/work/PULSAR/data/raw/h9_large/GRCh38.fa" --gtf "$H/reduced.gtf" \
+      "$bin" align --preset sr --fasta "$G/ref/GRCh38.fa" --gtf "$H/reduced.gtf" \
         --index "$H/pulsar_reduced.pidx" --threads "$t" --fq1 "$H/sim/pulsar/R1.fq.gz" --fq2 "$H/sim/pulsar/R2.fq.gz" \
         -o "$o/x.bam" --out-fraser "$o/f.tsv" --out-counts "$o/c.tsv" --out-qc "$o/qc.json" ;;
     lr_drna) lr ont_drna ;;
