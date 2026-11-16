@@ -3,6 +3,7 @@
 #
 #   scripts/check.sh            # = fast: fmt lint loc test (pre-push, seconds when warm)
 #   scripts/check.sh full       # fast + doctest docs shear typos deny (before PR / merge)
+#   scripts/check.sh release    # full + cov (>= 90 % lines) — run before every release tag
 #   scripts/check.sh lint test  # any subset of steps, in order
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,6 +48,7 @@ steps=("$@")
 case "${1:-fast}" in
   fast) (($# <= 1)) || { echo "use 'fast' alone" >&2; exit 2; }; steps=(fmt lint loc test) ;;
   full) (($# <= 1)) || { echo "use 'full' alone" >&2; exit 2; }; steps=(fmt lint loc test doctest docs shear typos deny) ;;
+  release) (($# <= 1)) || { echo "use 'release' alone" >&2; exit 2; }; steps=(fmt lint loc test doctest docs shear typos deny cov) ;;
 esac
 
 for s in "${steps[@]}"; do
