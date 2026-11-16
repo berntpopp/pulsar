@@ -2,6 +2,8 @@
 //! (`+2` match, `-4` mismatch, `-6` gap open, `-2` gap extend), returning per-column ops
 //! (`0` diagonal, `1` insertion, `2` deletion).
 
+use crate::aligner_long_nw_simd::deletion_chunks;
+
 /// Align `qm` to `tm` in a band around the main diagonal; adds the end score to `dp_score`.
 pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
     let (rows, cols) = (qm.len(), tm.len());
@@ -87,7 +89,9 @@ fn fill_row(
         cells,
         ins_ops.unwrap_or(&[]),
     );
-    apply_deletions(&mut curr_dp[..=c_hi], row_tb, (c0, row.c_lo));
+    let curr_dp = &mut curr_dp[..=c_hi];
+    let (c, extend) = deletion_chunks(curr_dp, row_tb, (c0, row.c_lo));
+    apply_deletions(curr_dp, row_tb, (c, row.c_lo), extend);
 }
 
 /// Best of diagonal and insertion for cells `range` (`tb_off` = `range.start - c_lo`); a cell
@@ -124,11 +128,15 @@ fn diag_or_ins(
 
 /// Deletions from the left: an opening one (`-6`) wins only when strictly better than the
 /// cell's diagonal/insertion pick; an extending one (`-2`) also wins a tie with a diagonal.
-fn apply_deletions(curr_dp: &mut [i32], row_tb: &mut [u8], (c0, c_lo): (usize, usize)) {
-    let mut c = c0; // cell c0 - 1 is never a deletion
+/// Cells from `c` on; `extend`: cell `c - 1` is a deletion. Also the SIMD scan's oracle.
+pub(crate) fn apply_deletions(
+    curr_dp: &mut [i32],
+    row_tb: &mut [u8],
+    (mut c, c_lo): (usize, usize),
+    mut extend: bool,
+) {
     while c < curr_dp.len() {
-        // Only a non-deletion left cell reaches here: test the opening, then extend the run.
-        let (mut del, mut extend) = (curr_dp[c - 1] - 6, false);
+        let mut del = curr_dp[c - 1] - if extend { 2 } else { 6 };
         while del > curr_dp[c] || (extend && del == curr_dp[c] && row_tb[c - c_lo] == 0) {
             (curr_dp[c], row_tb[c - c_lo]) = (del, 2);
             (c, del, extend) = (c + 1, del - 2, true);
@@ -136,7 +144,7 @@ fn apply_deletions(curr_dp: &mut [i32], row_tb: &mut [u8], (c0, c_lo): (usize, u
                 return;
             }
         }
-        c += 1;
+        (c, extend) = (c + 1, false);
     }
 }
 
