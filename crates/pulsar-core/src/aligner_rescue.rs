@@ -363,7 +363,9 @@ fn commit_denovo_hit(
         };
         let qual = overhang_qual(len, hit.edits) - nc_rank;
         if best.is_none_or(|(bq, _)| qual > bq) {
-            hit.penalty = pen;
+            // `#365`: an exact strict-canonical overhang (penalty 2) ties a 1-mismatch annotated one
+            // on edit distance and wins on substitutions.
+            hit.penalty = pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2);
             *best = Some((qual, hit));
         }
     }

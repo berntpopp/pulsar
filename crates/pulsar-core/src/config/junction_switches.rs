@@ -17,7 +17,9 @@ pub struct JunctionSwitches {
     )]
     pub neutral_rank: bool,
     /// Short reads: an annotated/learned overhang hit blocks the de novo junction search only when
-    /// it has 0 edits (1 otherwise). `align.junction_exact_annot`.
+    /// it has 0 edits (1 otherwise), and an exact strict-canonical de novo overhang pays a penalty of
+    /// 1 (2 otherwise), so it ties a 1-mismatch annotated one and wins on substitutions.
+    /// `align.junction_exact_annot`.
     #[serde(
         rename = "junction_exact_annot",
         default,
