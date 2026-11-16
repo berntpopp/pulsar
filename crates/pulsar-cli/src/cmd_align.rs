@@ -205,6 +205,20 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
         }
         i += 1;
     }
+    // v0.21 overhang approximations (`--config` keys too), `0` = v0.20 scans; in `<out>.config.toml`.
+    let env = |k: &str, v: &mut bool| match std::env::var(k).as_deref() {
+        Ok("0") => *v = false,
+        Ok("1") => *v = true,
+        _ => {}
+    };
+    env(
+        "PULSAR_OVERHANG_MATE_BOUND",
+        &mut cfg.align.overhang_mate_bound,
+    );
+    env(
+        "PULSAR_OVERHANG_SINGLE_SCAN",
+        &mut cfg.align.overhang_single_scan,
+    );
     parse_align_cli_overrides(args, cfg)
 }
 

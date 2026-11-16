@@ -27,6 +27,8 @@ pub(crate) struct GenomicCand {
     pub(crate) anchor2: u16,
     /// Seeds were complete enough to pair far annotated sites (`aligner_site_pair`).
     pub(crate) pair_sites: bool,
+    /// `(min donor, max acceptor)` for de novo overhang partners (`mate_partner_bound`).
+    pub(crate) partner_bound: (usize, usize),
 }
 
 impl GenomicCand {
@@ -45,6 +47,7 @@ impl GenomicCand {
             diag2: d2.0,
             anchor2: d2.1,
             pair_sites: true,
+            partner_bound: (0, usize::MAX),
         }
     }
 }
@@ -130,7 +133,6 @@ pub(crate) fn find_xdrop_core(
     let pivot = (anchor_r..scan_end)
         .find(|&i| !bit_at(err_words, i))
         .unwrap_or_else(|| anchor_r.min(len - 1));
-
     let best_r = if count_range_ones(err_words, pivot, len) == 0 {
         len
     } else {
@@ -146,7 +148,6 @@ pub(crate) fn find_xdrop_core(
         }
         r
     };
-
     let best_l = if count_range_ones(err_words, 0, pivot) == 0 {
         0
     } else {
@@ -189,7 +190,6 @@ pub(crate) fn verify_virtual_candidate(
     let (err_words, alt_words) = compute_template_diff_words(&win.template, read, diag);
     let total_errs = count_range_ones(&err_words, 0, m);
     let in_bounds = usize::try_from(diag).is_ok_and(|du| du + m <= tpl_len);
-
     if in_bounds && is_fast_tier0_hit(&err_words, total_errs, m, cfg.max_subs_tier0) {
         let (ed, alts) = (
             u8::try_from(total_errs).unwrap_or(0),
@@ -203,7 +203,6 @@ pub(crate) fn verify_virtual_candidate(
             RealignTier::Tier0HammingVcf,
         );
     }
-
     let mut best: Option<MateAlignment> = None;
     let non_lq = count_range_ones(&read.hq_mask, 0, m);
     let (l, r) = find_xdrop_core(&err_words, &read.hq_mask, m, usize::from(anchor_r));
@@ -399,6 +398,7 @@ pub(crate) fn verify_genomic(
         min_denovo_core: 32,
         far_scan,
         pair_sites: cand.pair_sites,
+        partner_bound: cand.partner_bound,
     };
     let mut best = build_core_or_spliced_candidate(&ctx, core);
     if !best
