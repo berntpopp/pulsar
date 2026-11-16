@@ -574,7 +574,10 @@ mod tests {
         // reverse read downstream of a forward mate: donor >= mate start - 1 kb
         assert_eq!(b(Some(&fwd), gc(0, true, 6_000), &on), (4_000, usize::MAX));
         // switch off, no mate, same strand, other chromosome, discordant placement: unbounded
-        let off = AlignConfig::default();
+        let off = AlignConfig {
+            overhang_mate_bound: false,
+            ..AlignConfig::default()
+        };
         assert_eq!(b(Some(&rev), gc(0, false, 4_000), &off), open);
         assert_eq!(b(None, gc(0, false, 4_000), &on), open);
         assert_eq!(b(Some(&fwd), gc(0, false, 4_000), &on), open);
