@@ -32,7 +32,7 @@ fn f64_to_u32(x: f64) -> u32 {
 
 fn normal(rng: &mut ChaCha8Rng) -> f64 {
     let (u, v): (f64, f64) = (rng.gen_range(1e-12..1.0), rng.gen_range(0.0..1.0));
-    (-2.0 * u.ln()).sqrt() * (core::f64::consts::TAU * v).cos()
+    (-2.0 * fmath::ln(u)).sqrt() * fmath::cos(core::f64::consts::TAU * v)
 }
 
 /// `log2(TPM + 1)` = gene level + gene-specific batch / factor shifts + noise; `heavy` = t5-like.
@@ -66,7 +66,7 @@ fn records(y: &[Vec<f64>], dropout: Option<(usize, usize)>) -> Vec<Vec<GeneQuant
                     let hit = dropout == Some((s, g));
                     let log2 = if hit { v - 3.2 } else { v };
                     let ase = if hit { 0.001 } else { 1.0 };
-                    make_gene_rec(g, (log2.exp2() - 1.0).max(0.0), ase)
+                    make_gene_rec(g, (fmath::exp2(log2) - 1.0).max(0.0), ase)
                 })
                 .collect()
         })
@@ -181,14 +181,14 @@ fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
 /// `NB(mu, theta)` as Poisson(Gamma(theta, mu / theta)); integer `theta` = sum of exponentials.
 fn nb_draw(rng: &mut ChaCha8Rng, mu: f64, theta: u32) -> f64 {
     let rate: f64 = (0..theta)
-        .map(|_| -rng.gen_range(1e-12..1.0_f64).ln())
+        .map(|_| -fmath::ln(rng.gen_range(1e-12..1.0_f64)))
         .sum::<f64>()
         * mu
         / f64::from(theta);
-    let (mut k, mut acc) = (0.0, -rng.gen_range(1e-12..1.0_f64).ln());
+    let (mut k, mut acc) = (0.0, -fmath::ln(rng.gen_range(1e-12..1.0_f64)));
     while acc < rate {
         k += 1.0;
-        acc -= rng.gen_range(1e-12..1.0_f64).ln();
+        acc -= fmath::ln(rng.gen_range(1e-12..1.0_f64));
     }
     k
 }
@@ -227,7 +227,9 @@ const PLANTED: [(usize, usize, f64); 5] = [
 /// plus [`PLANTED`] outliers. Returns `(cohort records, true means [gene][sample])`.
 fn low_rank_nb(n: usize, genes: usize, seed: u64) -> (Vec<Vec<GeneQuantRecord>>, Vec<Vec<f64>>) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let sf: Vec<f64> = (0..n).map(|_| (0.25 * normal(&mut rng)).exp()).collect();
+    let sf: Vec<f64> = (0..n)
+        .map(|_| fmath::exp(0.25 * normal(&mut rng)))
+        .collect();
     let latent: Vec<[f64; 2]> = (0..n)
         .map(|_| [normal(&mut rng), normal(&mut rng)])
         .collect();
@@ -242,7 +244,7 @@ fn low_rank_nb(n: usize, genes: usize, seed: u64) -> (Vec<Vec<GeneQuantRecord>>,
         let load = [0.35 * normal(&mut rng), 0.35 * normal(&mut rng)];
         let theta = [5_u32, 10, 20, 40][g % 4];
         for (s, m) in row.iter_mut().enumerate() {
-            *m = sf[s] * (level + latent[s][0] * load[0] + latent[s][1] * load[1]).exp();
+            *m = sf[s] * fmath::exp(level + latent[s][0] * load[0] + latent[s][1] * load[1]);
             let mut k = nb_draw(&mut rng, *m, theta);
             if let Some(&(_, _, fold)) = PLANTED.iter().find(|p| (p.0, p.1) == (s, g)) {
                 k = (*m * fold).round();
@@ -258,7 +260,7 @@ fn log_rmse(est: &[Vec<f64>], truth: &[Vec<f64>]) -> f64 {
     for (g, (e, t)) in est.iter().zip(truth).enumerate() {
         for (s, (a, b)) in e.iter().zip(t).enumerate() {
             if !PLANTED.iter().any(|p| (p.0, p.1) == (s, g)) {
-                acc = (acc.0 + (a / b).ln().powi(2), acc.1 + 1.0);
+                acc = (acc.0 + fmath::ln(a / b).powi(2), acc.1 + 1.0);
             }
         }
     }
@@ -304,7 +306,7 @@ fn nb_ae_recovers_planted_means_better_than_the_loo_back_transform() {
         })
         .collect();
     for (got, want) in fit_theta.iter().zip([5.0, 10.0, 20.0, 40.0]) {
-        assert!((got / want).ln().abs() < 0.4, "theta {fit_theta:?}");
+        assert!(fmath::ln(got / want).abs() < 0.4, "theta {fit_theta:?}");
     }
 }
 

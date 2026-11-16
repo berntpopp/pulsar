@@ -8,6 +8,28 @@ avoid-breaking-exported-api = false
 disallowed-methods = [
   { path = "std::env::set_var", reason = "not thread-safe in Rust 2024; pass configuration explicitly" },
   { path = "std::env::remove_var", reason = "not thread-safe in Rust 2024; pass configuration explicitly" },
+  { path = "f64::exp", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::exp2", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::exp_m1", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::ln", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::ln_1p", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::log", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::log2", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::log10", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::powf", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::sin", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::cos", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::tan", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::sin_cos", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::asin", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::acos", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::atan", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::atan2", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::sinh", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::cosh", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::tanh", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::cbrt", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
+  { path = "f64::hypot", reason = "system libm is CPU-dispatched (glibc FMA/non-FMA); use pulsar_core::fmath" },
 ]
 
 # Size & complexity budgets (matching ../ferrogram-decon & ../ferrogram).

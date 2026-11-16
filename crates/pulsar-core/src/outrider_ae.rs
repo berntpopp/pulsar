@@ -19,6 +19,7 @@
 
 use rayon::prelude::*;
 
+use crate::fmath;
 use crate::outrider_null::fit_nb_theta;
 use crate::splicing::{power_iter_svd_vec, solve_ridge_qxq};
 use crate::stats::ln_gamma;
@@ -75,7 +76,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 /// `mu`-dependent NB negative log-likelihood of one count.
 fn nll_mu(k: f64, ln_mu: f64, theta: f64) -> f64 {
-    (k + theta) * (theta + ln_mu.exp()).ln() - k * ln_mu
+    (k + theta) * fmath::ln(theta + fmath::exp(ln_mu)) - k * ln_mu
 }
 
 fn penalised(beta: &[f64], ridge_dims: usize, obs: &[Obs<'_>]) -> f64 {
@@ -98,7 +99,7 @@ fn fisher_step(beta: &mut [f64], ridge_dims: usize, obs: &[Obs<'_>]) {
     let dim = beta.len();
     let (mut info, mut score) = ([[0.0_f64; DIM]; DIM], [0.0_f64; DIM]);
     for o in obs {
-        let mu = (dot(o.x, beta) + o.off).clamp(LN_MU.0, LN_MU.1).exp();
+        let mu = fmath::exp((dot(o.x, beta) + o.off).clamp(LN_MU.0, LN_MU.1));
         let weight = mu * o.theta / (o.theta + mu);
         let resid = o.theta * (o.k - mu) / (o.theta + mu);
         for (row, (&xr, sc)) in info.iter_mut().zip(o.x.iter().zip(&mut score)) {
@@ -138,7 +139,7 @@ fn centred_log(counts: &[Vec<f64>], ln_sf: &[f64]) -> (Vec<Vec<f64>>, Vec<f64>) 
             let x: Vec<f64> = row
                 .iter()
                 .zip(ln_sf)
-                .map(|(k, l)| (k + 1.0).ln() - l)
+                .map(|(k, l)| fmath::ln(k + 1.0) - l)
                 .collect();
             let mean = x.iter().sum::<f64>() / x.len() as f64;
             (x.iter().map(|v| v - mean).collect(), mean)
@@ -173,7 +174,7 @@ fn gram(x: &[Vec<f64>], n: usize) -> Vec<f64> {
 
 /// PCA initialisation: `h_j = sqrt(sigma_k) v_jk`, `d_ik = (X v_k)_i / sqrt(sigma_k)`, `b = mean x`.
 fn init_model(counts: &[Vec<f64>], sf: &[f64], q: usize) -> Model {
-    let (n, ln_sf): (usize, Vec<f64>) = (sf.len(), sf.iter().map(|s| s.ln()).collect());
+    let (n, ln_sf): (usize, Vec<f64>) = (sf.len(), sf.iter().copied().map(fmath::ln).collect());
     let (xc, bias) = centred_log(counts, &ln_sf);
     let mut gram_x = gram(&xc, n);
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(q);
@@ -274,7 +275,7 @@ fn update_latent(m: &mut Model, counts: &[Vec<f64>]) {
 }
 
 fn gene_mu(m: &Model, g: usize) -> Vec<f64> {
-    (0..m.h.len()).map(|s| m.ln_mu(g, s).exp()).collect()
+    (0..m.h.len()).map(|s| fmath::exp(m.ln_mu(g, s))).collect()
 }
 
 /// Step 3: per gene ML `theta` given the means.
@@ -292,7 +293,7 @@ fn total_loss(m: &Model, counts: &[Vec<f64>]) -> f64 {
         .into_par_iter()
         .map(|g| {
             let th = m.theta[g];
-            let lg = ln_gamma(th) - th * th.ln();
+            let lg = ln_gamma(th) - th * fmath::ln(th);
             (0..m.h.len())
                 .map(|s| {
                     lg + ln_gamma(counts[g][s] + 1.0) - ln_gamma(counts[g][s] + th)

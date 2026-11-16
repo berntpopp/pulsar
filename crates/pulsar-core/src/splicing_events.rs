@@ -3,6 +3,7 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::fmath;
 use crate::splicing::{ReducedSpliceTensor, SpliceStrand};
 
 /// `Outrigger`-style Skipped Exon (`SE`) cassette triad event and inclusion `Psi`.
@@ -292,14 +293,14 @@ fn emit_common_mxe_acceptors(
 #[must_use]
 pub fn logit_clamped(p: f64) -> f64 {
     let c = p.clamp(1e-3, 1.0 - 1e-3);
-    (c / (1.0 - c)).ln()
+    fmath::ln(c / (1.0 - c))
 }
 
 /// Clamped logistic inverse-link `1 / (1 + exp(-x))` with `x in [-12, 12]`.
 #[inline]
 #[must_use]
 pub fn logistic(x: f64) -> f64 {
-    1.0 / (1.0 + (-x.clamp(-12.0, 12.0)).exp())
+    1.0 / (1.0 + fmath::exp(-x.clamp(-12.0, 12.0)))
 }
 
 /// Deflate one top eigenvector from `n x n` Gram matrix via 32-step power iteration.
@@ -308,7 +309,7 @@ pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) ->
         .map(|i| {
             #[expect(clippy::cast_precision_loss, reason = "index fits in f64")]
             let idx_f = (i + 1) as f64;
-            (idx_f * 1.375).sin() + gram[i * n + i].max(0.0).sqrt()
+            fmath::sin(idx_f * 1.375) + gram[i * n + i].max(0.0).sqrt()
         })
         .collect();
     let (mut lambda, mut next) = (0.0_f64, vec![0.0_f64; n]);
