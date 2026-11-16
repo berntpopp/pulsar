@@ -4,7 +4,7 @@
 //! log-scale residuals (log-Gamma noise, hypervariable genes, low counts) do not inflate the tails.
 
 use crate::fmath;
-use crate::stats::{ln_gamma, student_t_two_sided_p};
+use crate::stats::{StudentT, ln_gamma, student_t_two_sided_p};
 
 /// Expression bins of the variance prior trend.
 const TREND_BINS: usize = 20;
@@ -136,15 +136,20 @@ pub fn map_t_df(t: f64, df_from: f64, df_to: f64) -> f64 {
     if target >= 1.0 {
         return 0.0;
     }
-    let to = df_to.min(1e6);
+    let to = StudentT::new(df_to.min(1e6));
     let (mut lo, mut hi) = (0.0_f64, 1e3_f64);
     for _ in 0..100 {
         let mid = f64::midpoint(lo, hi);
-        if student_t_two_sided_p(mid, to) > target {
-            lo = mid;
+        let next = if to.tail(mid, target) > target {
+            (mid, hi)
         } else {
-            hi = mid;
+            (lo, mid)
+        };
+        // A step that leaves the state unchanged repeats forever: the remaining steps are no-ops.
+        if next.0.to_bits() == lo.to_bits() && next.1.to_bits() == hi.to_bits() {
+            break;
         }
+        (lo, hi) = next;
     }
     f64::midpoint(lo, hi).copysign(t)
 }
@@ -262,5 +267,85 @@ mod tests {
         assert!((trigamma(1.0) - core::f64::consts::PI.powi(2) / 6.0).abs() < 1e-10);
         assert!((trigamma(0.5) - core::f64::consts::PI.powi(2) / 2.0).abs() < 1e-9);
         assert!((trigamma_inverse(trigamma(3.7)) - 3.7).abs() < 1e-8);
+    }
+
+    /// Pre-optimisation `map_t_df`, the bit-identity reference.
+    fn map_t_df_ref(t: f64, df_from: f64, df_to: f64) -> f64 {
+        let target = student_t_two_sided_p(t, df_from);
+        if target >= 1.0 {
+            return 0.0;
+        }
+        let to = df_to.min(1e6);
+        let (mut lo, mut hi) = (0.0_f64, 1e3_f64);
+        for _ in 0..100 {
+            let mid = f64::midpoint(lo, hi);
+            if student_t_two_sided_p(mid, to) > target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        f64::midpoint(lo, hi).copysign(t)
+    }
+
+    fn map_grid() -> Vec<(f64, f64, f64)> {
+        let ts = (0..=120).map(|i| f64::from(i - 60) / 4.0).chain([
+            1e-13,
+            1e-9,
+            1e-4,
+            40.0,
+            1e3,
+            1e5,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+        ]);
+        let dfs = [
+            0.5, 1.0, 1.5, 2.0, 3.0, 4.5, 7.0, 12.0, 30.0, 97.0, 1e3, 1e7,
+        ];
+        let mut out = Vec::new();
+        for t in ts {
+            for a in dfs {
+                out.extend(dfs.iter().map(|&b| (t, a, a + b)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn map_t_df_is_bit_identical_to_reference() {
+        for (t, a, b) in map_grid() {
+            let (got, want) = (map_t_df(t, a, b), map_t_df_ref(t, a, b));
+            assert_eq!(got.to_bits(), want.to_bits(), "t={t} df_from={a} df_to={b}");
+        }
+    }
+
+    /// `cargo test --release -p pulsar-core map_t_df_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn map_t_df_bench() {
+        // Production-like: hypervariable-gene t over ~100 samples, df ~ 80 -> d + d0.
+        let grid: Vec<_> = (0..4000)
+            .map(|i| {
+                (
+                    f64::from(i - 2000) / 250.0,
+                    80.0,
+                    80.0 + f64::from(i % 7) * 20.0,
+                )
+            })
+            .collect();
+        let time = |f: fn(f64, f64, f64) -> f64| {
+            let start = std::time::Instant::now();
+            let acc: f64 = grid.iter().map(|&(t, a, b)| f(t, a, b)).sum();
+            (start.elapsed(), acc)
+        };
+        let (old, a0) = time(map_t_df_ref);
+        let (new, a1) = time(map_t_df);
+        assert_eq!(a0.to_bits(), a1.to_bits());
+        println!(
+            "map_t_df {} calls: old {old:?}, new {new:?}, speedup {:.2}x",
+            grid.len(),
+            old.as_secs_f64() / new.as_secs_f64()
+        );
     }
 }

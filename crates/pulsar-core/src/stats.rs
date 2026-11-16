@@ -230,25 +230,49 @@ pub fn gene_holm_min_p(min_p: f64, k_tested: usize) -> f64 {
 
 /// Compute the two-sided Student's t-distribution p-value via 128-point midpoint quadrature.
 #[must_use]
-#[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
 pub fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
-    let (t_abs, half_pi) = (t_stat.abs(), core::f64::consts::FRAC_PI_2);
-    let theta_0 = fmath::atan(t_abs / df.sqrt());
-    if t_abs <= 1e-12 || theta_0 >= half_pi {
-        return f64::from(t_abs <= 1e-12);
+    StudentT::new(df).tail(t_stat, f64::INFINITY)
+}
+
+/// [`student_t_two_sided_p`] at one `df` with the `df`-only terms hoisted (repeated tails).
+#[derive(Debug, Clone, Copy)]
+pub struct StudentT {
+    df: f64,
+    ln_pref: f64,
+}
+
+impl StudentT {
+    /// Precompute the `df`-only normalising constant.
+    #[must_use]
+    pub fn new(df: f64) -> Self {
+        let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
+            - 0.5 * fmath::ln(core::f64::consts::PI)
+            - ln_gamma(0.5 * df);
+        Self { df, ln_pref }
     }
-    let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * fmath::tan(theta_0))).min(half_pi);
-    let h = (hi - theta_0) / 128.0;
-    let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
-        - 0.5 * fmath::ln(core::f64::consts::PI)
-        - ln_gamma(0.5 * df);
-    let integral: f64 = (0..128usize)
-        .map(|i| {
+
+    /// Two-sided tail of `t_stat`, bit-equal to [`student_t_two_sided_p`] unless it exceeds `stop`:
+    /// the nonnegative partial sums only grow, so once one exceeds `stop` that partial is returned.
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
+    pub fn tail(&self, t_stat: f64, stop: f64) -> f64 {
+        let (df, t_abs, half_pi) = (self.df, t_stat.abs(), core::f64::consts::FRAC_PI_2);
+        let theta_0 = fmath::atan(t_abs / df.sqrt());
+        if t_abs <= 1e-12 || theta_0 >= half_pi {
+            return f64::from(t_abs <= 1e-12);
+        }
+        let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * fmath::tan(theta_0))).min(half_pi);
+        let h = (hi - theta_0) / 128.0;
+        let mut integral = 0.0_f64;
+        for i in 0..128usize {
             let cos_m = fmath::cos(theta_0 + ((i as f64) + 0.5) * h).max(1e-300);
-            fmath::exp(ln_pref + (df - 1.0) * fmath::ln(cos_m))
-        })
-        .sum();
-    (integral * h).clamp(0.0, 1.0)
+            integral += fmath::exp(self.ln_pref + (df - 1.0) * fmath::ln(cos_m));
+            if (integral * h).clamp(0.0, 1.0) > stop {
+                break;
+            }
+        }
+        (integral * h).clamp(0.0, 1.0)
+    }
 }
 
 /// Regularized incomplete beta `I_x(a, b)` (DLMF 8.17.22 continued fraction, modified Lentz),
