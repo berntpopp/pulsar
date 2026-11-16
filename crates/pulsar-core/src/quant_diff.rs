@@ -283,9 +283,10 @@ pub(crate) fn accumulate_combined_ase(
         (a.0 + a.1, a.0.abs_diff(a.1)) > (b.0 + b.1, b.0.abs_diff(b.1))
     };
     for v in variant_calls {
-        if let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts()
-            && let Some(g_idx) = index.lookup_pos(v.chrom_id, v.pos_0b)
-        {
+        let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts() else {
+            continue;
+        };
+        for g_idx in index.ase_site_genes(v.chrom_id, v.pos_0b) {
             if let Some(ps) = ps_opt {
                 phased_blocks
                     .entry((g_idx, ps))

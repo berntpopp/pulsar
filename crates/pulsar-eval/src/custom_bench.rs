@@ -20,7 +20,9 @@ use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::QcAccumulator;
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig, format_short_read_vcf};
+use pulsar_core::short_vcf::{
+    ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord, format_short_read_vcf,
+};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
 use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
@@ -390,12 +392,24 @@ type StreamAccumulators = (
     Option<ShortReadVcfAccumulator>,
 );
 
+/// [`StreamAccumulators`] with the VCF accumulator finished into its records.
+type FinishedAccumulators = (
+    Option<CoverageAccumulator>,
+    Option<QcAccumulator>,
+    Option<Vec<ShortVcfRecord>>,
+);
+
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
-    StreamAccumulators,
+    FinishedAccumulators,
     Option<(String, u64)>,
     Option<SrFusionEvidence>,
 );
+
+/// `align.ase_from_calls` (`#370`) applies only without `--vcf` het sites.
+fn ase_from_calls(spec: &CustomGenomeBenchSpec, snps: &[IndexSnp]) -> bool {
+    spec.align_cfg.ase_from_calls && snps.is_empty()
+}
 
 fn init_stream_accumulators(
     spec: &CustomGenomeBenchSpec,
@@ -412,9 +426,7 @@ fn init_stream_accumulators(
         .out_qc
         .is_some()
         .then(|| QcAccumulator::new(index.chroms.len()));
-    let vcf_acc = spec
-        .out_vcf
-        .is_some()
+    let vcf_acc = (spec.out_vcf.is_some() || ase_from_calls(spec, snps))
         .then(|| ShortReadVcfAccumulator::from_target_snps(&index.chroms, snps));
     (cov_acc, qc_acc, vcf_acc)
 }
@@ -706,22 +718,19 @@ fn stream_align_and_write_outputs(
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
     let bam_sha = writers.finish(spec, index)?;
-    Ok((
-        stream.finish_with_gene_quant(index, &spec.align_cfg),
-        (cov, qc, vcf),
-        bam_sha,
-        fusions,
-    ))
+    let vcf_recs = vcf.map(|v| v.finish(&index.chroms, &ShortVcfConfig::default()));
+    let genotyped = (vcf_recs.as_deref()).filter(|_| ase_from_calls(spec, snps));
+    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, genotyped.unwrap_or(&[]));
+    Ok((quant_out, (cov, qc, vcf_recs), bam_sha, fusions))
 }
 
 fn write_monorail_coverage_and_qc(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     q_txs: &[QuantTranscript],
-    (cov_acc, qc_acc, vcf_acc): StreamAccumulators,
+    (cov_acc, qc_acc, vcf_recs): FinishedAccumulators,
 ) -> Result<(), EvalError> {
-    if let (Some(vcf_p), Some(v)) = (&spec.out_vcf, vcf_acc) {
-        let recs = v.finish(&index.chroms, &ShortVcfConfig::default());
+    if let (Some(vcf_p), Some(recs)) = (&spec.out_vcf, vcf_recs) {
         let contigs: Vec<(String, usize)> = index
             .chroms
             .iter()
