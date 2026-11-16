@@ -205,21 +205,32 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
         }
         i += 1;
     }
-    // v0.21 overhang approximations (`--config` keys too), `0` = v0.20 scans; in `<out>.config.toml`.
-    let env = |k: &str, v: &mut bool| match std::env::var(k).as_deref() {
-        Ok("0") => *v = false,
-        Ok("1") => *v = true,
-        _ => {}
-    };
-    env(
-        "PULSAR_OVERHANG_MATE_BOUND",
-        &mut cfg.align.overhang_mate_bound,
-    );
-    env(
-        "PULSAR_OVERHANG_SINGLE_SCAN",
-        &mut cfg.align.overhang_single_scan,
-    );
+    // v0.21 overhang approximations (`--config` keys too; env overrides `--config`), `0` = v0.20
+    // scans; the effective values land in `<out>.config.toml`.
+    for (k, v) in [
+        (
+            "PULSAR_OVERHANG_MATE_BOUND",
+            &mut cfg.align.overhang_mate_bound,
+        ),
+        (
+            "PULSAR_OVERHANG_SINGLE_SCAN",
+            &mut cfg.align.overhang_single_scan,
+        ),
+    ] {
+        apply_env_switch(k, std::env::var(k).ok().as_deref(), v)?;
+    }
     parse_align_cli_overrides(args, cfg)
+}
+
+/// `0` / `1` sets the switch, unset leaves it; anything else is an error, not a silent no-op.
+fn apply_env_switch(key: &str, raw: Option<&str>, v: &mut bool) -> Result<(), String> {
+    match raw {
+        None => {}
+        Some("0") => *v = false,
+        Some("1") => *v = true,
+        Some(other) => return Err(format!("{key} must be 0 or 1, got '{other}'")),
+    }
+    Ok(())
 }
 
 fn assign_out_by_ext(opts: &mut AlignOpts, p: PathBuf) -> Result<(), String> {
@@ -741,6 +752,21 @@ fn write_long_sam_line<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_switch_accepts_only_0_and_1() {
+        let mut v = true;
+        assert!(apply_env_switch("K", None, &mut v).is_ok() && v);
+        assert!(apply_env_switch("K", Some("0"), &mut v).is_ok() && !v);
+        assert!(apply_env_switch("K", Some("1"), &mut v).is_ok() && v);
+        for bad in ["false", "off", " 0", ""] {
+            let e = apply_env_switch("K", Some(bad), &mut v)
+                .err()
+                .unwrap_or_default();
+            assert!(e.contains("K must be 0 or 1"), "{bad:?}: {e}");
+            assert!(v, "a rejected value must not change the switch");
+        }
+    }
 
     #[test]
     fn align_arg_validation_rejects_mismatched_mode_output_flags() {
