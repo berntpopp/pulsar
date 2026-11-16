@@ -193,7 +193,9 @@ impl GeneQuantIndex {
         ];
         let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let mut best: Option<((u32, u32, u32), u32)> = None;
-        let mut hits = [0u32; 2]; // overlapping genes per `has_end` level, for `drop_ambiguous`
+        // first overlapping gene and "a different gene overlaps too" per `has_end` level, for
+        // `drop_ambiguous` (a gene revisited past the full `seen` buffer is still one gene)
+        let (mut first, mut amb) = ([None::<u32>; 2], [false; 2]);
         for (i, &bin) in probes.iter().enumerate() {
             if probes[..i].contains(&bin) {
                 continue;
@@ -202,7 +204,9 @@ impl GeneQuantIndex {
                 let gene = &self.genes[g_idx as usize];
                 // `--library-strand` (#368): a stranded fragment never counts for an antisense gene.
                 if !mark_seen(&mut seen, &mut n_seen, g_idx)
-                    || (loc.strand != SpliceStrand::Unknown && gene.strand != loc.strand)
+                    || (loc.strand != SpliceStrand::Unknown
+                        && gene.strand != SpliceStrand::Unknown
+                        && gene.strand != loc.strand)
                 {
                     continue;
                 }
@@ -211,7 +215,8 @@ impl GeneQuantIndex {
                 if ov == 0 {
                     continue;
                 }
-                hits[has_end as usize] += 1;
+                let l = has_end as usize;
+                amb[l] |= *first[l].get_or_insert(g_idx) != g_idx;
                 let key = (has_end, ov, u32::from(ex.len() > 1));
                 if best.is_none_or(|(b_key, _)| key > b_key) {
                     best = Some((key, g_idx));
@@ -219,7 +224,7 @@ impl GeneQuantIndex {
             }
         }
         // Ambiguous = another gene's exons overlap at the winner's level (endpoint vs span only).
-        best.filter(|&((has_end, ..), _)| !self.drop_ambiguous || hits[has_end as usize] < 2)
+        best.filter(|&((has_end, ..), _)| !self.drop_ambiguous || !amb[has_end as usize])
             .map(|(_, idx)| idx)
     }
 

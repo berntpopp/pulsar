@@ -355,3 +355,23 @@ fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
         "BH {loose} BY {strict}"
     );
 }
+
+#[test]
+fn nb_ae_fit_is_bit_identical_across_rayon_pool_sizes() {
+    let (recs, _) = low_rank_nb(40, 300, 369);
+    let mut expressed = collect_expressed_genes(&recs, &[], 0.0);
+    let sf = normalise(&mut expressed, 40);
+    let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
+    let bits = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let fit = pool.install(|| fit_nb_autoencoder(&counts, &sf, 2));
+        let mu: Vec<u64> = fit.mu.iter().flatten().map(|m| m.to_bits()).collect();
+        let theta: Vec<u64> = fit.theta.iter().map(|t| t.to_bits()).collect();
+        Ok::<_, String>((mu, theta))
+    };
+    assert_eq!(bits(1), bits(4));
+    assert!(bits(1).is_ok_and(|(mu, _)| mu.len() == 40 * expressed.len()));
+}
