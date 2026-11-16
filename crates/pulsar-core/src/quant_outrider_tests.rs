@@ -277,3 +277,145 @@ fn nb_ml_calls_the_planted_outlier_and_keeps_z_and_default_t() {
     assert_eq!((top.sample_idx, top.gene_id.as_str()), (0, "ENSG0000"));
     assert!(top.padj_fdr < 0.01 && top.log2_fc < -2.5, "{top:?}");
 }
+
+/// Injected outliers `(sample, gene, fold)` of [`low_rank_nb`].
+const PLANTED: [(usize, usize, f64); 5] = [
+    (3, 10, 6.0),
+    (7, 25, 0.05),
+    (12, 42, 5.0),
+    (21, 77, 0.04),
+    (30, 101, 8.0),
+];
+
+/// NB counts (`theta` 5-40) with a planted rank-2 log mean `b_i + h_j . d_i` and size factors,
+/// plus [`PLANTED`] outliers. Returns `(cohort records, true means [gene][sample])`.
+fn low_rank_nb(n: usize, genes: usize, seed: u64) -> (Vec<Vec<GeneQuantRecord>>, Vec<Vec<f64>>) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let sf: Vec<f64> = (0..n).map(|_| (0.25 * normal(&mut rng)).exp()).collect();
+    let latent: Vec<[f64; 2]> = (0..n)
+        .map(|_| [normal(&mut rng), normal(&mut rng)])
+        .collect();
+    let mut mu = vec![vec![0.0; n]; genes];
+    let mut recs = vec![Vec::with_capacity(genes); n];
+    for (g, row) in mu.iter_mut().enumerate() {
+        let level = if PLANTED.iter().any(|p| p.1 == g) {
+            6.0
+        } else {
+            rng.gen_range(2.0..6.0_f64)
+        };
+        let load = [0.35 * normal(&mut rng), 0.35 * normal(&mut rng)];
+        let theta = [5_u32, 10, 20, 40][g % 4];
+        for (s, m) in row.iter_mut().enumerate() {
+            *m = sf[s] * (level + latent[s][0] * load[0] + latent[s][1] * load[1]).exp();
+            let mut k = nb_draw(&mut rng, *m, theta);
+            if let Some(&(_, _, fold)) = PLANTED.iter().find(|p| (p.0, p.1) == (s, g)) {
+                k = (*m * fold).round();
+            }
+            recs[s].push(make_gene_rec(g, k, 1.0));
+        }
+    }
+    (recs, mu)
+}
+
+fn log_rmse(est: &[Vec<f64>], truth: &[Vec<f64>]) -> f64 {
+    let mut acc = (0.0, 0.0);
+    for (g, (e, t)) in est.iter().zip(truth).enumerate() {
+        for (s, (a, b)) in e.iter().zip(t).enumerate() {
+            if !PLANTED.iter().any(|p| (p.0, p.1) == (s, g)) {
+                acc = (acc.0 + (a / b).ln().powi(2), acc.1 + 1.0);
+            }
+        }
+    }
+    (acc.0 / acc.1).sqrt()
+}
+
+#[test]
+fn nb_ae_recovers_planted_means_better_than_the_loo_back_transform() {
+    let (recs, truth) = low_rank_nb(40, 600, 367);
+    let mut expressed = collect_expressed_genes(&recs, &[], 0.0);
+    assert_eq!(expressed.len(), 600);
+    let sf = normalise(&mut expressed, 40);
+    let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
+    let ae = fit_nb_autoencoder(&counts, &sf, 2);
+    let gram = sample_gram(&expressed, 40);
+    let per: Vec<Vec<LooStat>> = (0..40)
+        .map(|s| {
+            let keep: Vec<usize> = (0..40).filter(|&k| k != s).collect();
+            loo_sample(&expressed, &gram, s, &keep, 2)
+        })
+        .collect();
+    let c = nb_thetas(&expressed, &sf, &per);
+    let loo: Vec<Vec<f64>> = (0..600)
+        .map(|g| {
+            (0..40)
+                .map(|s| c[g].1 * nb_mean(sf[s], per[s][g].1))
+                .collect()
+        })
+        .collect();
+    let (e_ae, e_loo) = (log_rmse(&ae.mu, &truth), log_rmse(&loo, &truth));
+    assert!(e_ae < 0.92 * e_loo, "nb-ae {e_ae} vs loo {e_loo}");
+    assert!(ae.rounds >= 2 && ae.rounds <= crate::outrider_ae::ROUNDS);
+    let fit_theta: Vec<f64> = (0..4)
+        .map(|r| {
+            median(
+                &ae.theta
+                    .iter()
+                    .skip(r)
+                    .step_by(4)
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    for (got, want) in fit_theta.iter().zip([5.0, 10.0, 20.0, 40.0]) {
+        assert!((got / want).ln().abs() < 0.4, "theta {fit_theta:?}");
+    }
+}
+
+#[test]
+fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
+    let (recs, _) = low_rank_nb(40, 600, 368);
+    let all = OutriderConfig {
+        max_fdr: 1.0,
+        min_median_count: 0.0,
+        latent_q: Some(2),
+        null: OutriderNull::NbAe,
+        ..OutriderConfig::default()
+    };
+    let key = |c: &OutriderOutlierCall| (c.sample_idx, c.gene_id.clone());
+    let mut bh = detect_cohort_expression_outliers(&recs, &[], &all);
+    assert_eq!(bh.len(), 40 * 600);
+    let mut want: Vec<_> = PLANTED
+        .iter()
+        .map(|p| (p.0, format!("ENSG{:04}", p.1)))
+        .collect();
+    let mut top: Vec<_> = bh[..5].iter().map(key).collect();
+    want.sort();
+    top.sort();
+    assert_eq!(top, want);
+    assert!(bh[..5].iter().all(|c| c.padj_fdr < 0.05), "{:?}", &bh[..5]);
+    let by_cfg = OutriderConfig {
+        fdr_method: FdrMethod::By,
+        ..all
+    };
+    let mut by = detect_cohort_expression_outliers(&recs, &[], &by_cfg);
+    bh.sort_by_key(key);
+    by.sort_by_key(key);
+    for (a, b) in bh.iter().zip(&by) {
+        assert_eq!((key(a), a.p_value), (key(b), b.p_value));
+        assert!(b.padj_fdr >= a.padj_fdr, "{a:?} {b:?}");
+    }
+    let calls = |f| {
+        let cfg = OutriderConfig {
+            max_fdr: 0.05,
+            fdr_method: f,
+            ..all
+        };
+        detect_cohort_expression_outliers(&recs, &[], &cfg).len()
+    };
+    let (loose, strict) = (calls(FdrMethod::Bh), calls(FdrMethod::By));
+    assert!(
+        strict < loose && strict >= 3 && (5..=8).contains(&loose),
+        "BH {loose} BY {strict}"
+    );
+}

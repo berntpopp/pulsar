@@ -34,6 +34,7 @@ pub mod index;
 pub mod index_dense;
 mod index_simd;
 pub mod junction_learn;
+pub mod outrider_ae;
 pub mod outrider_null;
 pub mod phasing;
 pub mod phasing_indel;
