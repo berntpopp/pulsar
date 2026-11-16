@@ -77,11 +77,17 @@ impl JunctionSwitches {
 
     /// Append the switches that are on (`key = true`) to the canonical TOML.
     pub(super) fn write_toml(mut self, out: &mut String) {
-        for (k, _, slot) in self.slots() {
-            if *slot {
-                let _ = writeln!(out, "{k} = true");
-            }
-        }
+        write_true_keys(out, self.slots().map(|(k, _, slot)| (k, *slot)));
+    }
+}
+
+/// Append `key = true` for each switch that is on; switches that are off are not written.
+pub(super) fn write_true_keys<'a>(
+    out: &mut String,
+    keys: impl IntoIterator<Item = (&'a str, bool)>,
+) {
+    for (k, _) in keys.into_iter().filter(|&(_, on)| on) {
+        let _ = writeln!(out, "{k} = true");
     }
 }
 
