@@ -208,3 +208,60 @@ fn near_and_far_overhang_scans_leave_no_intron_length_gap() {
         }
     }
 }
+
+/// Both v0.21 overhang approximations off: the v0.20 per-breakpoint, mate-blind scans.
+fn v020_scans() -> AlignConfig {
+    AlignConfig {
+        overhang_mate_bound: false,
+        overhang_single_scan: false,
+        ..AlignConfig::default()
+    }
+}
+
+/// Option A (`overhang_mate_bound`, default on): R2's right overhang (R2 forward, R1 reverse) may splice only
+/// up to R1's end + 1 kb. With R1 downstream of the acceptor the junction is found either way; with
+/// R1 inside the intron, > 1 kb before the acceptor, only the unbounded scan reaches it.
+#[test]
+fn mate_bound_clamps_the_mate_facing_near_overhang() {
+    let (d, a) = (20_000u32, 30_000u32);
+    let s = reference(d as usize, a as usize);
+    let (d, a, want) = (d as usize, a as usize, vec![(d, a)]);
+    let idx = unannotated_index(&s);
+    let r2_seq = [&s[d - 56..d], &s[a..a + 20]].concat();
+    let r2 = PackedRead2Bit::from_ascii(&r2_seq, &[b'I'; 76]);
+    let mate_at = |p: usize| PackedRead2Bit::from_ascii(&s[p..p + 76], &[b'I'; 76]).revcomp();
+    let (on, v020) = (AlignConfig::default(), v020_scans());
+    for (r1_pos, bounded_finds) in [(a + 300, true), (a - 1_100, false)] {
+        let r1 = mate_at(r1_pos);
+        let off = align_pair_mates(&idx, &r1, &r2, &v020);
+        assert_eq!(junctions(off.1.as_ref()), want, "off r1={r1_pos}");
+        let got = junctions(align_pair_mates(&idx, &r1, &r2, &on).1.as_ref());
+        assert_eq!(got == want, bounded_finds, "on r1={r1_pos} {got:?}");
+    }
+}
+
+/// Option D (`overhang_single_scan`, default on): one locator scan per near call aligns every 1-67 bp left
+/// or right overhang (both strands, 2 kb and 10 kb introns, a 2.5 kb short-overhang window next to
+/// 16 kb ones) exactly as one scan per breakpoint does.
+#[test]
+fn single_scan_near_overhang_matches_per_breakpoint_scans() {
+    let (on, v020) = (AlignConfig::default(), v020_scans());
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    for intron in [2_000usize, 10_000] {
+        let (d, a) = (20_000usize, 20_000 + intron);
+        let s = reference(d, a);
+        let idx = unannotated_index(&s);
+        for left in 9usize..=67 {
+            let seq = [&s[d - left..d], &s[a..a + 76 - left]].concat();
+            let r = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+            for r in [r, r.revcomp()] {
+                let base = align_pair_mates(&idx, &r, &none, &v020).0;
+                let one = align_pair_mates(&idx, &r, &none, &on).0;
+                assert_eq!(format!("{one:?}"), format!("{base:?}"), "{intron} {left}");
+                if (16..=60).contains(&left) {
+                    assert_eq!(junctions(one.as_ref()).len(), 1, "{intron} {left}");
+                }
+            }
+        }
+    }
+}
