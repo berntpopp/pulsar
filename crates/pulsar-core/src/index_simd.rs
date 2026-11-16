@@ -226,7 +226,6 @@ unsafe fn chunk_match_mask_avx512(chunk: &[PulsarHashRecord], q: &ProbeQuery) ->
 }
 
 /// Zero-allocation single-query probe appending up to `max_hits` into `out` (returns count found).
-#[inline]
 pub fn probe_query_into(
     view: PulsarHashIndexView<'_>,
     q: &ProbeQuery,
@@ -249,7 +248,6 @@ pub fn probe_query_into(
 }
 
 /// Probe `view` for `q`, returning [`IndexLimitError::SeedOccurrenceCapExceeded`] if hits exceed `max_hits`.
-#[inline]
 pub fn probe_query_checked(
     view: PulsarHashIndexView<'_>,
     q: &ProbeQuery,
