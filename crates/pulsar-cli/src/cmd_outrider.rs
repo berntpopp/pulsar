@@ -123,3 +123,107 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     fs::write(path, bad)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn err(v: &[&str]) -> String {
+        parse_outrider_args(&args(v))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn outrider_args_set_thresholds_and_keep_sample_order() {
+        let a = parse_outrider_args(&args(&[
+            "b=x/b.tsv",
+            "--max-fdr",
+            "0.1",
+            "--min-abs-log2fc",
+            "1.5",
+            "--min-median-count",
+            "3",
+            "--latent-q",
+            "4",
+            "-o",
+            "out.tsv",
+            "a=a.tsv",
+        ]));
+        let Ok(a) = a else {
+            panic!("valid args rejected");
+        };
+        let names: Vec<&str> = a.samples.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["b", "a"]);
+        assert_eq!(a.samples[0].1, PathBuf::from("x/b.tsv"));
+        assert_eq!(a.out, PathBuf::from("out.tsv"));
+        let c = &a.cfg;
+        let got = [c.max_fdr, c.min_abs_log2_fc, c.min_median_count];
+        let want = [0.1, 1.5, 3.0];
+        assert!(
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12),
+            "{got:?}"
+        );
+        assert_eq!(c.latent_q, Some(4));
+    }
+
+    #[test]
+    fn outrider_args_reject_missing_output_values_and_bad_numbers() {
+        assert!(err(&["a=a.tsv"]).contains("missing -o"));
+        assert!(err(&["a=a.tsv", "-o"]).contains("missing path after -o"));
+        assert!(err(&["-o", "o.tsv", "--max-fdr", "x"]).contains("invalid --max-fdr"));
+        assert!(err(&["-o", "o.tsv", "--latent-q", "-1"]).contains("invalid --latent-q"));
+        assert!(err(&["-o", "o.tsv", "--min-median-count"]).contains("missing path after"));
+        let bad_spec = err(&["-o", "o.tsv", "a.tsv"]);
+        assert!(bad_spec.contains("expected <sample>=<genes.tsv>, got 'a.tsv'"));
+    }
+
+    const HEAD: &str = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\n";
+
+    #[test]
+    fn genes_table_maps_columns_by_name_and_shares_chromosome_ids() {
+        // Columns in another order than `--out-counts` writes them: lookup is by header name.
+        let one = "tpm\tgene_id\tase_padj_fdr\tstrand\traw_fragments\tchrom\tgene_name\n\
+                   2.5\tG1\tNA\t-\t40\tchr2\tA1\n\n";
+        let two = format!("{HEAD}G2\tB2\tchr7\t+\t9\t1\t0.01\nG3\tB3\tchr2\t+\t5\t1\t0.5\n");
+        let mut chroms = Vec::new();
+        let a = parse_genes_tsv(one, &mut chroms).unwrap_or_default();
+        let b = parse_genes_tsv(&two, &mut chroms).unwrap_or_default();
+        assert_eq!(chroms, ["chr2", "chr7"]);
+        assert_eq!((a.len(), b.len()), (1, 2), "blank lines are skipped");
+        let g1 = &a[0];
+        assert_eq!((g1.gene_id.as_str(), g1.gene_name.as_str()), ("G1", "A1"));
+        assert_eq!(
+            (g1.chrom_id, g1.strand, g1.raw_fragments),
+            (0, SpliceStrand::Reverse, 40)
+        );
+        assert!((g1.tpm - 2.5).abs() < 1e-12);
+        assert!(
+            (g1.ase_padj_fdr - 1.0).abs() < 1e-12,
+            "NA ASE FDR reads as 1"
+        );
+        assert_eq!(
+            (b[0].chrom_id, b[1].chrom_id, b[0].strand),
+            (1, 0, SpliceStrand::Forward)
+        );
+        assert!((b[0].ase_padj_fdr - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn genes_table_rejects_missing_columns_and_non_numeric_tpm() {
+        let msg = |t: &str| {
+            parse_genes_tsv(t, &mut Vec::new())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        assert!(msg(&HEAD.replace("\ttpm", "\tTPM")).contains("lacks column 'tpm'"));
+        assert!(msg("").contains("lacks column 'gene_id'"));
+        assert!(msg(&format!("{HEAD}G1\tA\tchr1\t+\t4\tlots\t1\n")).contains("'lots'"));
+    }
+}
