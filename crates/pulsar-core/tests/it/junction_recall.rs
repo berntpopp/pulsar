@@ -59,26 +59,22 @@ fn paralog_fixture(paralog_snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
     (VariantSplicedIndex::build(&ctgs, &[], &[tx]), read)
 }
 
-/// Long reads: the annotation bonus (transcript-window anchors, GTF intron discount) puts a read
-/// from an unannotated gene on its annotated paralog despite 3 mismatches; `neutral_rank` ranks loci
-/// and sets `MAPQ` without it.
+/// Long reads: the annotation bonus (transcript-window anchors, GTF intron discount) ranks a read
+/// from an unannotated gene onto its annotated paralog despite 3 mismatches. The annotation-blind
+/// second opinion (#365) keeps the exact unannotated copy whether `neutral_rank` is on or off.
 #[test]
 fn neutral_rank_prefers_better_aligning_unannotated_locus() {
     let (index, read) = paralog_fixture(&[1_100, 3_500, 5_900]);
-    let off = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
-    assert_eq!(
-        (off.chrom_id, off.mapq),
-        (1, 60),
-        "off: annotated paralog wins (#365)"
-    );
     let cfg = on(|c| c.junction.neutral_rank = true);
-    let fixed = align_long_read(&index, &read, &cfg).expect("maps");
-    assert_eq!(
-        (fixed.chrom_id, fixed.nm),
-        (0, 0),
-        "on: the exact unannotated copy wins"
-    );
-    assert_eq!(fixed.junctions.len(), 4);
+    for c in [AlignConfig::default(), cfg] {
+        let got = align_long_read(&index, &read, &c).expect("maps");
+        assert_eq!(
+            (got.chrom_id, got.nm, got.junctions.len()),
+            (0, 0, 4),
+            "{:?}: the exact unannotated copy wins",
+            c.junction
+        );
+    }
     // Identical copies: the annotated one still wins (junction-spanning window anchors), at lower MAPQ.
     let (index, read) = paralog_fixture(&[]);
     let same = align_long_read(&index, &read, &cfg).expect("maps");
@@ -182,5 +178,46 @@ fn neutral_rank_keeps_spliced_fusion_partner_off_its_pseudogene() {
             let got: Vec<_> = fus.iter().map(|f| (f.chrom_a, f.chrom_b)).collect();
             assert_eq!(got, [(2, 0)], "{snvs:?} {:?}", cfg.junction);
         }
+    }
+}
+
+/// The `paralog_fixture` gene on `chr1`, annotated, and its processed (intronless) copy on `chr2`,
+/// also annotated as a single-exon transcript, with `snvs` substitutions; index and mRNA.
+fn processed_copy_fixture(snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
+    let (index, mrna) = paralog_fixture(&[]);
+    let mut copy = [&rand_seq(0x3652, 1_000)[..], &mrna, &rand_seq(0x3653, 1_000)].concat();
+    for &p in snvs {
+        copy[1_000 + p] = if copy[1_000 + p] == b'A' { b'C' } else { b'A' };
+    }
+    let contig = |name: &str, seq: Vec<u8>| IndexContig {
+        name: name.into(),
+        seq,
+    };
+    let tx = |chrom_id: u8, exons: Vec<(u32, u32)>| IndexTranscript {
+        chrom_id,
+        strand: SpliceStrand::Forward,
+        exons,
+    };
+    let end = 1_000 + u32::try_from(mrna.len()).expect("len");
+    let txs = [tx(0, EXONS.to_vec()), tx(1, vec![(1_000, end)])];
+    let gene = index.chroms[0].ref_seq.clone();
+    let ctgs = [contig("chr1", gene), contig("chr2", copy)];
+    (VariantSplicedIndex::build(&ctgs, &[], &txs), mrna)
+}
+
+/// Item 6 (#365): with `neutral_rank` every intron of the true gene pays the novel-intron cost, so
+/// its processed copy (no introns) won despite 3 mismatches; the re-ranking with the annotation is
+/// arbitrated on edits and keeps the exact spliced locus, with `neutral_rank` on or off.
+#[test]
+fn exact_spliced_locus_beats_processed_copy_with_mismatches() {
+    let (index, read) = processed_copy_fixture(&[150, 450, 750]);
+    for c in [AlignConfig::default(), on(|c| c.junction.neutral_rank = true)] {
+        let got = align_long_read(&index, &read, &c).expect("maps");
+        assert_eq!(
+            (got.chrom_id, got.nm, got.junctions.len()),
+            (0, 0, 4),
+            "{:?}: {got:?}",
+            c.junction
+        );
     }
 }
