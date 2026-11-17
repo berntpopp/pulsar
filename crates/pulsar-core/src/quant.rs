@@ -19,7 +19,7 @@ use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p};
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
 
-const BIN_SHIFT: u32 = 10;
+pub(crate) const BIN_SHIFT: u32 = 10;
 const SPLICED_SPAN_THRESHOLD: u32 = 400;
 const ENDPOINT_PROBE_BP: u32 = 75;
 const PAR_LOCI_CHUNK: usize = 8_192;
@@ -68,6 +68,11 @@ pub struct GeneQuantIndex {
     pub genes: Vec<GeneEntry>,
     chrom_bin_offsets: Vec<Vec<u32>>,
     chrom_bin_genes: Vec<Vec<u32>>,
+    /// `align.ase_overlap_all` (`#370`): credit a het site to every gene with an exon over it.
+    pub(crate) ase_overlap_all: bool,
+    /// `--count-ambiguous drop` (`#368`): [`Self::lookup_fragment_gene`] leaves a fragment on
+    /// exons of two or more genes unassigned instead of giving it to the max-overlap gene.
+    pub drop_ambiguous: bool,
 }
 
 /// Exact per-gene fragment tallies folded chunk by chunk via [`GeneQuantIndex::fold_loci`].
@@ -166,16 +171,19 @@ impl GeneQuantIndex {
             genes,
             chrom_bin_offsets,
             chrom_bin_genes,
+            ase_overlap_all: false,
+            drop_ambiguous: false,
         }
     }
 
-    /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`].
+    /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`] on the
+    /// fragment's strand (any strand when `loc.strand` is `Unknown`); `None` for an ambiguous
+    /// fragment under [`Self::drop_ambiguous`].
     #[must_use]
     pub fn lookup_fragment_gene(&self, loc: &FragmentLocus) -> Option<u32> {
         if loc.end <= loc.start {
             return None;
         }
-        let span = loc.end - loc.start;
         let last = loc.end - 1;
         let probes = [
             loc.start >> BIN_SHIFT,
@@ -185,35 +193,39 @@ impl GeneQuantIndex {
         ];
         let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let mut best: Option<((u32, u32, u32), u32)> = None;
+        // first overlapping gene and "a different gene overlaps too" per `has_end` level, for
+        // `drop_ambiguous` (a gene revisited past the full `seen` buffer is still one gene)
+        let (mut first, mut amb) = ([None::<u32>; 2], [false; 2]);
         for (i, &bin) in probes.iter().enumerate() {
             if probes[..i].contains(&bin) {
                 continue;
             }
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
-                if !mark_seen(&mut seen, &mut n_seen, g_idx) {
+                let gene = &self.genes[g_idx as usize];
+                // `--library-strand` (#368): a stranded fragment never counts for an antisense gene.
+                if !mark_seen(&mut seen, &mut n_seen, g_idx)
+                    || (loc.strand != SpliceStrand::Unknown
+                        && gene.strand != SpliceStrand::Unknown
+                        && gene.strand != loc.strand)
+                {
                     continue;
                 }
-                let ex = &self.genes[g_idx as usize].union_exons;
-                let endpoint_mode = (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD)
-                    && span > 2 * ENDPOINT_PROBE_BP;
-                let (has_end, ov) = if endpoint_mode {
-                    let end_ov = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP)
-                        + exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
-                    if end_ov > 0 {
-                        (1u32, end_ov)
-                    } else {
-                        (0u32, exon_overlap(ex, loc.start, loc.end))
-                    }
-                } else {
-                    (1u32, exon_overlap(ex, loc.start, loc.end))
-                };
+                let ex = &gene.union_exons;
+                let (has_end, ov) = fragment_exon_overlap(ex, loc);
+                if ov == 0 {
+                    continue;
+                }
+                let l = has_end as usize;
+                amb[l] |= *first[l].get_or_insert(g_idx) != g_idx;
                 let key = (has_end, ov, u32::from(ex.len() > 1));
-                if ov > 0 && best.is_none_or(|(b_key, _)| key > b_key) {
+                if best.is_none_or(|(b_key, _)| key > b_key) {
                     best = Some((key, g_idx));
                 }
             }
         }
-        best.map(|(_, idx)| idx)
+        // Ambiguous = another gene's exons overlap at the winner's level (endpoint vs span only).
+        best.filter(|&((has_end, ..), _)| !self.drop_ambiguous || !amb[has_end as usize])
+            .map(|(_, idx)| idx)
     }
 
     /// Map a `0`-based genomic coordinate `(chrom_id, pos_0b)` to its containing [`GeneEntry`].
@@ -344,7 +356,7 @@ impl GeneQuantIndex {
     }
 
     #[inline]
-    fn bin_candidates(&self, chrom_id: u8, bin: u32) -> &[u32] {
+    pub(crate) fn bin_candidates(&self, chrom_id: u8, bin: u32) -> &[u32] {
         let (cid, b) = (usize::from(chrom_id), bin as usize);
         let Some(offsets) = self.chrom_bin_offsets.get(cid) else {
             return &[];
@@ -497,6 +509,21 @@ fn fld_sums(loci: &[Option<FragmentLocus>]) -> (u64, u64) {
         }
     }
     (sum, cnt)
+}
+
+/// `(has_end, overlap)` of a fragment with union exons `ex`: a spliced or long fragment scores its
+/// two `ENDPOINT_PROBE_BP` ends (`has_end = 1`) and falls back to its whole span (`has_end = 0`).
+fn fragment_exon_overlap(ex: &[(u32, u32)], loc: &FragmentLocus) -> (u32, u32) {
+    let span = loc.end - loc.start;
+    if (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD) && span > 2 * ENDPOINT_PROBE_BP {
+        let end_ov = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP)
+            + exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
+        if end_ov > 0 {
+            return (1, end_ov);
+        }
+        return (0, exon_overlap(ex, loc.start, loc.end));
+    }
+    (1, exon_overlap(ex, loc.start, loc.end))
 }
 
 #[inline]

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
+use crate::fmath;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
@@ -510,8 +511,8 @@ fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     let dp = f64::from(ref_cnt + alt_cnt);
     let ll_het = -dp * std::f64::consts::LN_2;
     let e = 0.025_f64;
-    let ll_hom_ref = f64::from(ref_cnt) * (1.0 - e).ln() + f64::from(alt_cnt) * e.ln();
-    let ll_hom_alt = f64::from(alt_cnt) * (1.0 - e).ln() + f64::from(ref_cnt) * e.ln();
+    let ll_hom_ref = f64::from(ref_cnt) * fmath::ln(1.0 - e) + f64::from(alt_cnt) * fmath::ln(e);
+    let ll_hom_alt = f64::from(alt_cnt) * fmath::ln(1.0 - e) + f64::from(ref_cnt) * fmath::ln(e);
     let delta = (ll_het - ll_hom_ref.max(ll_hom_alt)).max(0.0);
     let phred = (delta * 10.0 / std::f64::consts::LN_10).round();
     #[expect(

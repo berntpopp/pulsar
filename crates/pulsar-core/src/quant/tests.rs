@@ -28,7 +28,85 @@ fn loc(start: u32, end: u32, is_spliced: bool) -> FragmentLocus {
         end,
         edit_distance: 0,
         is_spliced,
+        strand: SpliceStrand::Unknown,
     }
+}
+
+/// `#368`: `GA` (`+`, `10_000..11_000`) and `GB` (`-`, `10_200..11_500`) overlap. A stranded
+/// fragment goes to the same-strand gene even when the antisense one overlaps more, and is
+/// unassigned where only the antisense gene lies; an unstranded fragment keeps max overlap.
+#[test]
+fn stranded_fragment_skips_overlapping_antisense_gene() {
+    let tx = |id: &str, strand, exons| QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons,
+    };
+    let qidx = GeneQuantIndex::build(
+        1,
+        &[
+            tx("GA", SpliceStrand::Forward, vec![(10_000, 11_000)]),
+            tx("GB", SpliceStrand::Reverse, vec![(10_200, 11_500)]),
+        ],
+    );
+    let gene = |start, end, strand| {
+        let l = FragmentLocus {
+            strand,
+            ..loc(start, end, false)
+        };
+        qidx.lookup_fragment_gene(&l)
+            .map(|g| qidx.genes[g as usize].gene_id.as_str())
+    };
+    // 10_900..11_200: 100 bp on GA, 300 bp on GB.
+    assert_eq!(gene(10_900, 11_200, SpliceStrand::Unknown), Some("GB"));
+    assert_eq!(gene(10_900, 11_200, SpliceStrand::Forward), Some("GA"));
+    assert_eq!(gene(10_900, 11_200, SpliceStrand::Reverse), Some("GB"));
+    assert_eq!(gene(11_100, 11_400, SpliceStrand::Unknown), Some("GB"));
+    assert_eq!(gene(11_100, 11_400, SpliceStrand::Forward), None);
+}
+
+/// `#368` `--count-ambiguous drop`: a fragment on exons of two genes (after the strand filter) is
+/// unassigned; one gene left after the strand filter, or a gene only in a spliced fragment's
+/// intron (no endpoint overlap), keeps the fragment assigned.
+#[test]
+fn drop_ambiguous_unassigns_fragments_on_two_genes_only() {
+    let tx = |id: &str, strand, exons| QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons,
+    };
+    let mut qidx = GeneQuantIndex::build(
+        1,
+        &[
+            tx("GA", SpliceStrand::Forward, vec![(10_000, 11_000)]),
+            tx("GB", SpliceStrand::Reverse, vec![(10_200, 11_500)]),
+        ],
+    );
+    let both = loc(10_900, 11_200, false);
+    let fwd = FragmentLocus {
+        strand: SpliceStrand::Forward,
+        ..both
+    };
+    assert_eq!(qidx.lookup_fragment_gene(&both), Some(1));
+    qidx.drop_ambiguous = true;
+    assert_eq!(qidx.lookup_fragment_gene(&both), None);
+    assert_eq!(qidx.lookup_fragment_gene(&fwd), Some(0));
+    assert_eq!(
+        qidx.lookup_fragment_gene(&loc(11_100, 11_400, false)),
+        Some(1)
+    );
+    let mut nested = fixture_index();
+    nested.drop_ambiguous = true;
+    assert_eq!(
+        nested.lookup_fragment_gene(&loc(1_100, 100_100, true)),
+        Some(0)
+    );
 }
 
 #[test]
@@ -79,4 +157,51 @@ fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
     assert!(tsv.contains("ENSG1\tG1\tchrX\t+\t500\t3\t3") && recs[0].is_mae());
     let p0 = recs[0].ase_p_value;
     assert!((p0..p0 * 10.0).contains(&recs[0].aneva_dot_p(0.02)));
+}
+
+fn tx_on(id: &str, strand: SpliceStrand, exons: Vec<(u32, u32)>) -> QuantTranscript {
+    QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons,
+    }
+}
+
+/// More than 16 genes in the probe bins: the one gene the fragment overlaps, seen again in a later
+/// bin after the `seen` buffer is full, is still a single gene (not ambiguous).
+#[test]
+fn drop_ambiguous_keeps_single_gene_fragment_among_many_bin_genes() {
+    let mut txs: Vec<QuantTranscript> = (0..20)
+        .map(|i| {
+            let s = 9_300 + i * 10;
+            tx_on(&format!("D{i:02}"), SpliceStrand::Forward, vec![(s, s + 5)])
+        })
+        .collect();
+    txs.push(tx_on(
+        "TARGET",
+        SpliceStrand::Forward,
+        vec![(10_000, 12_500)],
+    ));
+    let mut qidx = GeneQuantIndex::build(1, &txs);
+    qidx.drop_ambiguous = true;
+    let g = qidx.lookup_fragment_gene(&loc(10_100, 12_200, false));
+    assert_eq!(
+        g.map(|g| qidx.genes[g as usize].gene_id.as_str()),
+        Some("TARGET")
+    );
+}
+
+/// A gene of unknown strand (`.` in the GTF) still counts stranded fragments.
+#[test]
+fn stranded_fragment_counts_for_unknown_strand_gene() {
+    let txs = [tx_on("GU", SpliceStrand::Unknown, vec![(10_000, 11_000)])];
+    let qidx = GeneQuantIndex::build(1, &txs);
+    let l = FragmentLocus {
+        strand: SpliceStrand::Reverse,
+        ..loc(10_100, 10_400, false)
+    };
+    assert_eq!(qidx.lookup_fragment_gene(&l), Some(0));
 }

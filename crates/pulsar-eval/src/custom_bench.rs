@@ -20,7 +20,9 @@ use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::QcAccumulator;
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig, format_short_read_vcf};
+use pulsar_core::short_vcf::{
+    ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord, format_short_read_vcf,
+};
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
 use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
@@ -34,8 +36,10 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cohort_screen::{INTRON_JACCARD_SCREEN_LABEL, intron_jaccard_denom};
+use crate::fusion_annot::FusionAnnot;
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
 use crate::real_data::{EvalError, frags_per_sec};
+use crate::sr_fusion::SrFusionEvidence;
 use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
     load_or_build_spliced_index_with_mode, open_sam_writer,
@@ -244,6 +248,8 @@ pub struct CustomGenomeBenchSpec {
     pub two_pass: bool,
     /// Learn a canonical novel junction from one fragment (`JunctionLearner::new`); off by default.
     pub learn_single_fragment: bool,
+    /// Collect short-read fusion evidence into [`CustomGenomeBenchReport::sr_fusions`] (#364).
+    pub fusions: bool,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
@@ -271,6 +277,9 @@ pub struct CustomGenomeBenchReport {
     /// SHA-256 (hex) and size of `--out-bam`, hashed while it was written (for provenance).
     #[serde(skip)]
     pub out_bam_sha256: Option<(String, u64)>,
+    /// Split-read and discordant-pair fusion evidence, set when [`CustomGenomeBenchSpec::fusions`].
+    #[serde(skip)]
+    pub sr_fusions: Option<SrFusionEvidence>,
 }
 
 fn io_file_err(path: &Path, source: std::io::Error) -> EvalError {
@@ -384,11 +393,24 @@ type StreamAccumulators = (
     Option<ShortReadVcfAccumulator>,
 );
 
+/// [`StreamAccumulators`] with the VCF accumulator finished into its records.
+type FinishedAccumulators = (
+    Option<CoverageAccumulator>,
+    Option<QcAccumulator>,
+    Option<Vec<ShortVcfRecord>>,
+);
+
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
-    StreamAccumulators,
+    FinishedAccumulators,
     Option<(String, u64)>,
+    Option<SrFusionEvidence>,
 );
+
+/// `align.ase_from_calls` (`#370`) applies only without `--vcf` het sites.
+fn ase_from_calls(spec: &CustomGenomeBenchSpec, snps: &[IndexSnp]) -> bool {
+    spec.align_cfg.ase_from_calls && snps.is_empty()
+}
 
 fn init_stream_accumulators(
     spec: &CustomGenomeBenchSpec,
@@ -405,9 +427,7 @@ fn init_stream_accumulators(
         .out_qc
         .is_some()
         .then(|| QcAccumulator::new(index.chroms.len()));
-    let vcf_acc = spec
-        .out_vcf
-        .is_some()
+    let vcf_acc = (spec.out_vcf.is_some() || ase_from_calls(spec, snps))
         .then(|| ShortReadVcfAccumulator::from_target_snps(&index.chroms, snps));
     (cov_acc, qc_acc, vcf_acc)
 }
@@ -653,6 +673,7 @@ fn stream_align_and_write_outputs(
         .map(|v| ShortReadVcfAccumulator::with_config(v.config()));
     let mut vcf_pending = Vec::new();
     let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
+    let mut fusions = spec.fusions.then(|| SrFusionEvidence::new(index));
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     // Splice/gene/coverage/QC/VCF recording and SAM/BAM output of a chunk read only its pairs, its
     // mates and the reference and annotation, never the learned junctions, so chunk k-1 can be
@@ -662,6 +683,9 @@ fn stream_align_and_write_outputs(
             || stream.record_mates(index, mates, &spec.align_cfg),
             || record_stream_chunk((&mut cov, &mut qc), vcf_empty.as_ref(), index, chunk, mates),
         );
+        if let Some(f) = fusions.as_mut() {
+            f.record_chunk(index, chunk, mates, &spec.align_cfg);
+        }
         writers.write(spec, chunk, mates).map(|()| shards)
     };
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
@@ -695,21 +719,19 @@ fn stream_align_and_write_outputs(
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
     let bam_sha = writers.finish(spec, index)?;
-    Ok((
-        stream.finish_with_gene_quant(index, &spec.align_cfg),
-        (cov, qc, vcf),
-        bam_sha,
-    ))
+    let vcf_recs = vcf.map(|v| v.finish(&index.chroms, &ShortVcfConfig::default()));
+    let genotyped = (vcf_recs.as_deref()).filter(|_| ase_from_calls(spec, snps));
+    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, genotyped.unwrap_or(&[]));
+    Ok((quant_out, (cov, qc, vcf_recs), bam_sha, fusions))
 }
 
 fn write_monorail_coverage_and_qc(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     q_txs: &[QuantTranscript],
-    (cov_acc, qc_acc, vcf_acc): StreamAccumulators,
+    (cov_acc, qc_acc, vcf_recs): FinishedAccumulators,
 ) -> Result<(), EvalError> {
-    if let (Some(vcf_p), Some(v)) = (&spec.out_vcf, vcf_acc) {
-        let recs = v.finish(&index.chroms, &ShortVcfConfig::default());
+    if let (Some(vcf_p), Some(recs)) = (&spec.out_vcf, vcf_recs) {
         let contigs: Vec<(String, usize)> = index
             .chroms
             .iter()
@@ -841,6 +863,7 @@ fn build_bench_report(
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
         out_bam_sha256: None,
+        sr_fusions: None,
     }
 }
 
@@ -863,7 +886,7 @@ pub fn run_custom_genome_benchmark(
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let ((summary, q_recs), accs, bam_sha) =
+    let ((summary, q_recs), accs, bam_sha, sr_fusions) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
@@ -880,6 +903,10 @@ pub fn run_custom_genome_benchmark(
         &summary,
     );
     report.out_bam_sha256 = bam_sha;
+    report.sr_fusions = sr_fusions.map(|mut f| {
+        f.annot = FusionAnnot::new(loaded.index.chroms.len(), &loaded.q_txs);
+        f
+    });
     Ok((report, gf_records))
 }
 

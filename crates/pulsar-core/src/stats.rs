@@ -1,5 +1,6 @@
 //! Shared statistical distributions, exact tail tests and multiple-testing correction (`BH-FDR`).
 
+use crate::fmath;
 use crate::phasing::{AlleleSpecificJunction, AsjClass};
 
 /// Compute `ln(Gamma(z))` via the 9-term Lanczos approximation with reflection for `z < 0.5`.
@@ -19,7 +20,7 @@ pub fn ln_gamma(z: f64) -> f64 {
     ];
     if z < 0.5 {
         let pi = std::f64::consts::PI;
-        return pi.ln() - (pi * z).sin().abs().ln() - ln_gamma(1.0 - z);
+        return fmath::ln(pi) - fmath::ln(fmath::sin(pi * z).abs()) - ln_gamma(1.0 - z);
     }
     let x = z - 1.0;
     let mut sum = COEFFS[0];
@@ -27,7 +28,7 @@ pub fn ln_gamma(z: f64) -> f64 {
         sum += c / (x + (i as f64) + 1.0);
     }
     let t = x + 7.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+    0.5 * fmath::ln(2.0 * std::f64::consts::PI) + (x + 0.5) * fmath::ln(t) - t + fmath::ln(sum)
 }
 
 /// Compute `ln(n choose k)` using [`ln_gamma`].
@@ -52,10 +53,10 @@ pub fn exact_binomial_two_sided_p(k: u32, n: u32) -> f64 {
         return 1.0;
     }
     let mut lp = -f64::from(n) * std::f64::consts::LN_2;
-    let mut p_tail = lp.exp();
+    let mut p_tail = fmath::exp(lp);
     for x in 0..k_min {
-        lp += (f64::from(n - x) / f64::from(x + 1)).ln();
-        p_tail += lp.exp();
+        lp += fmath::ln(f64::from(n - x) / f64::from(x + 1));
+        p_tail += fmath::exp(lp);
     }
     (2.0 * p_tail).clamp(0.0, 1.0)
 }
@@ -92,7 +93,7 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
             return 1.0;
         }
         let alpha = 0.5 * (1.0 - r) / r;
-        let mut term = beta_binomial_log_pmf(k_min, n, alpha, alpha).exp();
+        let mut term = fmath::exp(beta_binomial_log_pmf(k_min, n, alpha, alpha));
         let mut p_half = term;
         for x in (1..=k_min).rev() {
             let xf = f64::from(x);
@@ -113,11 +114,11 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     let mut p_sum = 0.0_f64;
     for x in 0..=n {
         if x == k_obs || lp <= ln_obs + tol {
-            p_sum += lp.exp();
+            p_sum += fmath::exp(lp);
         }
         if x < n {
             let xf = f64::from(x);
-            lp += (((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta))).ln();
+            lp += fmath::ln(((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta)));
         }
     }
     p_sum.clamp(0.0, 1.0)
@@ -140,6 +141,60 @@ fn step_up_fdr(p_vals: &[f64], factor: f64) -> Vec<f64> {
 #[must_use]
 pub fn benjamini_hochberg_fdr(p_vals: &[f64]) -> Vec<f64> {
     step_up_fdr(p_vals, 1.0)
+}
+
+/// BH-FDR adjusted value as a function of `p`, from the sorted `p` values alone (`8` bytes per test
+/// plus a block suffix minimum): the streamed `splice-screen --all` writer looks each cell up after
+/// pass 1 instead of holding every cell. Equal `p` share one adjusted value, as in the full sort.
+#[derive(Debug)]
+pub struct BhPadj {
+    sorted: Vec<f64>,
+    block_min: Vec<f64>,
+    m: f64,
+}
+
+const BH_SHIFT: u32 = 6;
+const BH_BLOCK: usize = 1 << BH_SHIFT;
+
+impl BhPadj {
+    /// `p_vals` are the tested cells' `p`; `m >= p_vals.len()` is the BH family size.
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
+    pub fn new(mut p_vals: Vec<f64>, m: usize) -> Self {
+        use rayon::slice::ParallelSliceMut as _;
+        p_vals.par_sort_unstable_by(f64::total_cmp);
+        let mut me = Self {
+            sorted: p_vals,
+            block_min: Vec::new(),
+            m: m.max(1) as f64,
+        };
+        let mut acc = 1.0_f64;
+        me.block_min = vec![1.0; me.sorted.len().div_ceil(BH_BLOCK) + 1];
+        for r in (0..me.sorted.len()).rev() {
+            acc = acc.min(me.q(r));
+            if r.is_multiple_of(BH_BLOCK) {
+                me.block_min[r >> BH_SHIFT] = acc;
+            }
+        }
+        me
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "rank fits in f64")]
+    fn q(&self, r: usize) -> f64 {
+        (self.sorted[r] * self.m / ((r + 1) as f64)).min(1.0)
+    }
+
+    /// Adjusted value of a tested `p` (`1.0` for a `p` below every stored value).
+    #[must_use]
+    pub fn padj(&self, p: f64) -> f64 {
+        let last = self.sorted.partition_point(|x| x.total_cmp(&p).is_le());
+        let Some(i) = last.checked_sub(1) else {
+            return 1.0;
+        };
+        let next_block = (i >> BH_SHIFT) + 1;
+        let end = (next_block * BH_BLOCK).min(self.sorted.len());
+        (i..end).fold(self.block_min[next_block], |acc, r| acc.min(self.q(r)))
+    }
 }
 
 /// Compute Benjamini-Yekutieli step-up FDR-adjusted q-values under arbitrary dependence (`c(M) = sum_{i=1}^M 1/i`).
@@ -175,25 +230,117 @@ pub fn gene_holm_min_p(min_p: f64, k_tested: usize) -> f64 {
 
 /// Compute the two-sided Student's t-distribution p-value via 128-point midpoint quadrature.
 #[must_use]
-#[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
 pub fn student_t_two_sided_p(t_stat: f64, df: f64) -> f64 {
-    let (t_abs, half_pi) = (t_stat.abs(), core::f64::consts::FRAC_PI_2);
-    let theta_0 = (t_abs / df.sqrt()).atan();
-    if t_abs <= 1e-12 || theta_0 >= half_pi {
-        return f64::from(t_abs <= 1e-12);
+    StudentT::new(df).tail(t_stat, f64::INFINITY)
+}
+
+/// [`student_t_two_sided_p`] at one `df` with the `df`-only terms hoisted (repeated tails).
+#[derive(Debug, Clone, Copy)]
+pub struct StudentT {
+    df: f64,
+    ln_pref: f64,
+}
+
+impl StudentT {
+    /// Precompute the `df`-only normalising constant.
+    #[must_use]
+    pub fn new(df: f64) -> Self {
+        let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
+            - 0.5 * fmath::ln(core::f64::consts::PI)
+            - ln_gamma(0.5 * df);
+        Self { df, ln_pref }
     }
-    let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * theta_0.tan())).min(half_pi);
-    let h = (hi - theta_0) / 128.0;
-    let ln_pref = std::f64::consts::LN_2 + ln_gamma(f64::midpoint(df, 1.0))
-        - 0.5 * core::f64::consts::PI.ln()
-        - ln_gamma(0.5 * df);
-    let integral: f64 = (0..128usize)
-        .map(|i| {
-            let cos_m = (theta_0 + ((i as f64) + 0.5) * h).cos().max(1e-300);
-            (ln_pref + (df - 1.0) * cos_m.ln()).exp()
-        })
-        .sum();
-    (integral * h).clamp(0.0, 1.0)
+
+    /// Two-sided tail of `t_stat`, bit-equal to [`student_t_two_sided_p`] unless it exceeds `stop`:
+    /// the nonnegative partial sums only grow, so once one exceeds `stop` that partial is returned.
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "quadrature index fits in f64")]
+    pub fn tail(&self, t_stat: f64, stop: f64) -> f64 {
+        let (df, t_abs, half_pi) = (self.df, t_stat.abs(), core::f64::consts::FRAC_PI_2);
+        let theta_0 = fmath::atan(t_abs / df.sqrt());
+        if t_abs <= 1e-12 || theta_0 >= half_pi {
+            return f64::from(t_abs <= 1e-12);
+        }
+        let hi = (theta_0 + 30.0 / df.sqrt().max((df - 1.0) * fmath::tan(theta_0))).min(half_pi);
+        let h = (hi - theta_0) / 128.0;
+        let mut integral = 0.0_f64;
+        for i in 0..128usize {
+            let cos_m = fmath::cos(theta_0 + ((i as f64) + 0.5) * h).max(1e-300);
+            integral += fmath::exp(self.ln_pref + (df - 1.0) * fmath::ln(cos_m));
+            if (integral * h).clamp(0.0, 1.0) > stop {
+                break;
+            }
+        }
+        (integral * h).clamp(0.0, 1.0)
+    }
+}
+
+/// Regularized incomplete beta `I_x(a, b)` (DLMF 8.17.22 continued fraction, modified Lentz),
+/// evaluated on the side where the fraction converges fast so small tails keep full precision.
+fn reg_inc_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_front =
+        a * fmath::ln(x) + b * fmath::ln_1p(-x) - (ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b));
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (fmath::exp(ln_front) * beta_cf(a, b, x) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - fmath::exp(ln_front) * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Continued fraction of [`reg_inc_beta`]: `1 / (1 + d1 / (1 + d2 / ...))`, DLMF 8.17.22.
+fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
+    let guard = |val: f64| if val.abs() < 1e-300 { 1e-300 } else { val };
+    let (mut num, mut den) = (1.0, 1.0 / guard(1.0 - (a + b) * x / (a + 1.0)));
+    let mut frac = den;
+    for step in 1..=10_000_u32 {
+        let mf = f64::from(step);
+        let even = mf * (b - mf) * x / ((a + 2.0 * mf - 1.0) * (a + 2.0 * mf));
+        let odd = -(a + mf) * (a + b + mf) * x / ((a + 2.0 * mf) * (a + 2.0 * mf + 1.0));
+        for coef in [even, odd] {
+            den = 1.0 / guard(1.0 + coef * den);
+            num = guard(1.0 + coef / num);
+            frac *= num * den;
+        }
+        if (num * den - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    frac
+}
+
+/// Two-sided negative-binomial tail `min(1, 2 min(P(X <= k), P(X >= k)))` of count `k` under
+/// mean `mu` and dispersion `alpha` (`Var = mu + alpha mu^2`), via `P(X <= k) = I_p(1/alpha, k + 1)`
+/// and `P(X >= k) = I_{1-p}(k, 1/alpha)` with `p = 1 / (1 + alpha mu)`.
+#[must_use]
+pub fn negative_binomial_two_sided_p(k: f64, mu: f64, alpha: f64) -> f64 {
+    let r = 1.0 / alpha;
+    let lower = || reg_inc_beta(r, k + 1.0, r / (r + mu));
+    let upper = || {
+        if k <= 0.0 {
+            1.0
+        } else {
+            reg_inc_beta(k, r, mu / (r + mu))
+        }
+    };
+    // lower + upper = 1 + P(X = k) >= 1: a tail below 0.4 is the smaller one (skip the other).
+    let (first, second): (&dyn Fn() -> f64, &dyn Fn() -> f64) = if k < mu {
+        (&lower, &upper)
+    } else {
+        (&upper, &lower)
+    };
+    let small = first();
+    let tail = if small < 0.4 {
+        small
+    } else {
+        small.min(second())
+    };
+    (2.0 * tail).min(1.0)
 }
 
 /// Compute the two-sided Fisher's exact test p-value for a `2x2` contingency table.
@@ -210,7 +357,7 @@ pub fn fisher_exact_two_sided_2x2(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc:
     (x_min..=x_max)
         .map(&ln_p)
         .filter(|&lp| lp <= ln_obs)
-        .map(f64::exp)
+        .map(fmath::exp)
         .sum::<f64>()
         .clamp(0.0, 1.0)
 }
@@ -233,9 +380,9 @@ pub(crate) fn fisher_or_binomial_p(h1_inc: u32, h1_exc: u32, h2_inc: u32, h2_exc
 pub(crate) fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     let (r, k) = (f64::from(ref_cnt), f64::from(alt_cnt));
     let (f_hat, eps) = ((k / (r + k).max(1.0)).clamp(0.20, 0.80), 0.015_f64);
-    let ll_het = k * f_hat.ln() + r * (1.0 - f_hat).ln();
-    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
-    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
+    let ll_het = k * fmath::ln(f_hat) + r * fmath::ln(1.0 - f_hat);
+    let ll_hom_ref = k * fmath::ln(eps) + r * fmath::ln(1.0 - eps);
+    let ll_hom_alt = k * fmath::ln(1.0 - eps) + r * fmath::ln(eps);
     let llr = (ll_het - ll_hom_ref.max(ll_hom_alt)).max(0.0);
     (llr * 4.342_944_8).round().min(99.0) as u8
 }
@@ -247,9 +394,9 @@ pub(crate) fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
 )]
 pub(crate) fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     let (r, k, eps) = (f64::from(ref_cnt), f64::from(alt_cnt), 0.015_f64);
-    let ll_hom_alt = k * (1.0 - eps).ln() + r * eps.ln();
-    let ll_het = (k + r) * 0.5_f64.ln();
-    let ll_hom_ref = k * eps.ln() + r * (1.0 - eps).ln();
+    let ll_hom_alt = k * fmath::ln(1.0 - eps) + r * fmath::ln(eps);
+    let ll_het = (k + r) * fmath::ln(0.5_f64);
+    let ll_hom_ref = k * fmath::ln(eps) + r * fmath::ln(1.0 - eps);
     (((ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0) * 4.342_944_8)
         .round()
         .min(99.0)) as u8
@@ -333,5 +480,48 @@ mod tests {
         assert!((by[0] - 0.004 * (25.0 / 12.0)).abs() < 1e-12);
         assert!((holm[0] - 0.004).abs() < 1e-12 && (holm[1] - 0.06).abs() < 1e-12);
         assert!((gene_holm_min_p(0.002, 10) - 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn negative_binomial_tail_matches_closed_forms() {
+        let close = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-10;
+        // alpha = 1 is geometric: P(X <= k) = 1 - q^(k+1), P(X >= k) = q^k, q = mu / (1 + mu).
+        assert!(close(negative_binomial_two_sided_p(3.0, 1.0, 1.0), 0.25));
+        assert!(close(negative_binomial_two_sided_p(0.0, 1.0, 1.0), 1.0));
+        let far = negative_binomial_two_sided_p(60.0, 1.0, 1.0);
+        assert!(close(far, 2.0_f64.powi(-59)), "{far}");
+        assert!(close(negative_binomial_two_sided_p(0.0, 999.0, 1.0), 2e-3));
+        // r = 2, p = 1/2: P(X = j) = (j + 1) / 2^(j + 2), so P(X >= 5) = 7/64.
+        assert!(close(
+            negative_binomial_two_sided_p(5.0, 2.0, 0.5),
+            14.0 / 64.0
+        ));
+        // alpha -> 0 is Poisson: P(X >= 30 | 10) = 2.509951201527908e-7, P(X <= 1 | 10) = 11 e^-10.
+        let up = negative_binomial_two_sided_p(30.0, 10.0, 1e-7);
+        assert!((up / 5.019_902_403_055_816e-7 - 1.0).abs() < 1e-4, "{up}");
+        let lo = negative_binomial_two_sided_p(1.0, 10.0, 1e-7);
+        assert!(
+            (lo / (22.0 * fmath::exp(-10.0_f64)) - 1.0).abs() < 1e-4,
+            "{lo}"
+        );
+    }
+
+    #[test]
+    fn bh_padj_lookup_equals_full_bh_on_every_p() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(366);
+        for len in [0usize, 1, 63, 64, 65, 1_000] {
+            // coarse values force ties; some exact 1.0 and 0.0
+            let p: Vec<f64> = (0..len)
+                .map(|_| f64::from(rng.gen_range(0..=200u32)) / 200.0 * rng.r#gen::<f64>().max(0.5))
+                .collect();
+            let full = benjamini_hochberg_fdr(&p);
+            let table = BhPadj::new(p.clone(), len);
+            for (x, want) in p.iter().zip(&full) {
+                assert_eq!(table.padj(*x).to_bits(), want.to_bits(), "len {len} p {x}");
+            }
+        }
+        let wider = BhPadj::new(vec![0.01, 0.02], 10);
+        assert!((wider.padj(0.01) - 0.1).abs() < 1e-15 && (wider.padj(0.02) - 0.1).abs() < 1e-15);
     }
 }

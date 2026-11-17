@@ -125,6 +125,64 @@ pub fn ga4gh_sq_curie(seq: &[u8]) -> String {
     format!("ga4gh:SQ.{}", ga4gh_sha512t24u(seq))
 }
 
+/// The contig's stored `@SQ` curie, else [`ga4gh_sq_curie`] of its sequence.
+fn contig_curie<C: ContigView>(c: &C) -> String {
+    c.contig_sq_curie()
+        .map_or_else(|| ga4gh_sq_curie(c.contig_seq()), str::to_owned)
+}
+
+const PIDX_SQ_MAGIC: &[u8; 8] = b"PSQC0001";
+
+/// Per-contig `(LN, @SQ curie)` records stored in a `.pidx` metadata trailer.
+pub type SqCurieRecords = Vec<(u64, String)>;
+
+/// Append a `.pidx` metadata trailer of per-contig `(LN, @SQ curie)` records, then the section
+/// byte length (`u64` LE) and the `PSQC0001` magic; earlier metadata stays an untouched prefix.
+#[expect(clippy::cast_possible_truncation, reason = "curies are 41 bytes")]
+pub fn append_sq_curies_meta<C: ContigView>(meta: &mut Vec<u8>, contigs: &[C]) {
+    let curies: Vec<String> = contigs
+        .par_iter()
+        .with_max_len(1)
+        .map(contig_curie)
+        .collect();
+    let start = meta.len();
+    for (c, curie) in contigs.iter().zip(&curies) {
+        meta.extend_from_slice(&(c.contig_seq().len() as u64).to_le_bytes());
+        meta.push(curie.len() as u8);
+        meta.extend_from_slice(curie.as_bytes());
+    }
+    meta.extend_from_slice(&((meta.len() - start) as u64).to_le_bytes());
+    meta.extend_from_slice(PIDX_SQ_MAGIC);
+}
+
+/// Split `.pidx` metadata into the leading bytes and the stored `(LN, curie)` records
+/// (`None` when there is no valid trailer, e.g. a `.pidx` from before `#371`).
+#[must_use]
+pub fn split_sq_curies_meta(meta: &[u8]) -> (&[u8], Option<SqCurieRecords>) {
+    parse_sq_trailer(meta).map_or((meta, None), |(head, v)| (head, Some(v)))
+}
+
+fn parse_sq_trailer(meta: &[u8]) -> Option<(&[u8], SqCurieRecords)> {
+    let (rest, magic) = meta.split_last_chunk::<8>()?;
+    if magic != PIDX_SQ_MAGIC {
+        return None;
+    }
+    let (rest, len) = rest.split_last_chunk::<8>()?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+    let (head, mut sec) = rest.split_at_checked(rest.len().checked_sub(len)?)?;
+    let mut out = Vec::new();
+    while let Some((ln, tail)) = sec.split_first_chunk::<8>() {
+        let (&n, tail) = tail.split_first()?;
+        let (s, tail) = tail.split_at_checked(usize::from(n))?;
+        out.push((
+            u64::from_le_bytes(*ln),
+            core::str::from_utf8(s).ok()?.to_owned(),
+        ));
+        sec = tail;
+    }
+    sec.is_empty().then_some((head, out))
+}
+
 /// `GA4GH` `VRS` v1.3 0-based interbase `SequenceLocation`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VrsSequenceLocation {
@@ -195,7 +253,7 @@ pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
     let curies: Vec<String> = contigs
         .par_iter()
         .with_max_len(1)
-        .map(|c| ga4gh_sq_curie(c.contig_seq()))
+        .map(contig_curie)
         .collect();
     for (c, curie) in contigs.iter().zip(&curies) {
         let _ = writeln!(
@@ -686,7 +744,7 @@ pub fn build_fraser2_records<C: ContigView>(
         contigs
             .par_iter()
             .with_max_len(1)
-            .map(|c| ga4gh_sq_curie(c.contig_seq()))
+            .map(contig_curie)
             .collect()
     };
     outliers

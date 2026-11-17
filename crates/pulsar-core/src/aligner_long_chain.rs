@@ -72,7 +72,7 @@ fn dp_collinear_chain(
     let mut best_idx = 0usize;
 
     for i in 0..n {
-        dp[i] = anchor_weight(anchors[i]) + if anchors[i].is_vwin { 3 } else { 0 };
+        dp[i] = anchor_weight(anchors[i]) + if anchors[i].is_vwin { VWIN_BONUS } else { 0 };
         let lo = i.saturating_sub(DP_LOOKBACK);
         for j in lo..i {
             if let Some(delta) = score_anchor_transition(chr, anchors[j], anchors[i], cfg) {
@@ -97,7 +97,44 @@ fn dp_collinear_chain(
         cur = prev[cur];
     }
     chain.reverse();
-    Some((chain, dp[best_idx]))
+    let discount = if cfg.junction.neutral_rank {
+        annotation_discount(chr, &chain, cfg)
+    } else {
+        0
+    };
+    Some((chain, dp[best_idx] - discount))
+}
+
+/// Score the chained path gained from the annotation (`#365`): the GTF intron discount and the
+/// transcript-window anchor bonus. Subtracting it ranks loci and sets `MAPQ` as if the locus were
+/// unannotated, while both still picked the path within it.
+fn annotation_discount(chr: &IndexedChrom, chain: &[LongAnchor], cfg: &AlignConfig) -> i32 {
+    let introns: i32 = chain
+        .windows(2)
+        .filter_map(|w| intron_step(w[0], w[1], cfg).map(|(dr, est)| (w[0].g_pos, dr, est)))
+        .filter(|&(g, dr, est)| has_gtf_intron_near(&chr.annotated_donors, g, dr, est))
+        .map(|(_, _, est)| novel_intron_pen(est) - ANNOTATED_INTRON_PEN)
+        .sum();
+    let vwin = chain.iter().filter(|a| a.is_vwin).count();
+    introns.saturating_add(VWIN_BONUS.saturating_mul(i32::try_from(vwin).unwrap_or(i32::MAX)))
+}
+
+/// `(read gap, intron length)` when `prev -> next` is an intron transition of the chain DP.
+fn intron_step(prev: LongAnchor, next: LongAnchor, cfg: &AlignConfig) -> Option<(u32, u32)> {
+    let dr = next.r_pos.checked_sub(prev.r_pos).filter(|&d| d > 0)?;
+    let dg = next.g_pos.checked_sub(prev.g_pos).filter(|&d| d > 0)?;
+    (dr <= 1_800 && dg >= dr + MIN_INTRON_BP && dg - dr <= cfg.max_intron_len)
+        .then(|| (dr, dg - dr))
+}
+
+/// Chain bonus of an anchor from an annotated transcript window.
+const VWIN_BONUS: i32 = 3;
+/// Intron cost near a GTF intron.
+const ANNOTATED_INTRON_PEN: i32 = 2;
+
+/// Intron cost elsewhere: `10 + log2(len) / 4`.
+fn novel_intron_pen(intron_est: u32) -> i32 {
+    10 + (i32::try_from(intron_est.ilog2()).unwrap_or(12) >> 2)
 }
 
 #[inline]
@@ -117,7 +154,7 @@ fn score_anchor_transition(
     let dr = next.r_pos - prev.r_pos;
     let dg = next.g_pos - prev.g_pos;
     let diag_diff = dg.abs_diff(dr);
-    let bonus = if next.is_vwin { 3 } else { 0 };
+    let bonus = if next.is_vwin { VWIN_BONUS } else { 0 };
 
     if dr <= 2_500 && dg < dr + 45 && diag_diff <= 20 + (dr >> 3) {
         let step_w = i32::try_from(dr).map_or(0, |d| d.min(anchor_weight(next))) + bonus;
@@ -127,12 +164,11 @@ fn score_anchor_transition(
         let pen = i32::try_from((diag_diff >> 2) + log_pen + (dr >> 7)).unwrap_or(i32::MAX);
         return Some(step_w - pen);
     }
-    if dr <= 1_800 && dg >= dr + MIN_INTRON_BP && dg - dr <= cfg.max_intron_len {
-        let intron_est = dg - dr;
+    if let Some((_, intron_est)) = intron_step(prev, next, cfg) {
         let pen = if has_gtf_intron_near(&chr.annotated_donors, prev.g_pos, dr, intron_est) {
-            2
+            ANNOTATED_INTRON_PEN
         } else {
-            10 + (i32::try_from(intron_est.ilog2()).unwrap_or(12) >> 2)
+            novel_intron_pen(intron_est)
         };
         // Credit only new read bases (Li 2018 `min(dr, w)`): overlapping anchors hopping between
         // nearby GTF introns must not out-score a contiguous locus.

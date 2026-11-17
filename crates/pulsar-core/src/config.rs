@@ -7,8 +7,17 @@ use std::fmt::Write as _;
 use crate::phasing::PhasingConfig;
 use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceTensorConfig};
 
+mod junction_switches;
+mod library_strand;
+pub use junction_switches::JunctionSwitches;
+pub use library_strand::LibraryStrand;
+
 /// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, one TOML key each"
+)]
 pub struct AlignConfig {
     pub max_subs_tier0: u8,
     pub max_edits: u8,
@@ -24,6 +33,29 @@ pub struct AlignConfig {
     /// verified at its hits. TOML `align.overhang_single_scan`, env `PULSAR_OVERHANG_SINGLE_SCAN=0|1`.
     #[serde(default = "default_on")]
     pub overhang_single_scan: bool,
+    /// Library strandedness for `--out-counts` (`#368`): TOML `align.library_strand`, CLI
+    /// `--library-strand`. `none` (default) leaves every output unchanged and is not written out.
+    #[serde(default, skip_serializing_if = "LibraryStrand::is_unstranded")]
+    pub library_strand: LibraryStrand,
+    /// `#370`: credit a gene-ASE het site to every gene with an exon over it, not one best gene.
+    /// TOML `align.ase_overlap_all`, CLI `--ase-overlap all`; off by default and then not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ase_overlap_all: bool,
+    /// `#370`: without `--vcf`, use the inline genotyper's `0/1` SNV calls (editing-pattern sites
+    /// dropped) as unphased gene-ASE sites. TOML `align.ase_from_calls`, CLI `--ase-from-calls`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ase_from_calls: bool,
+    /// `#365` junction-recall switches (`align.junction_*`, env `PULSAR_JUNCTION_*`); `exact_annot` on.
+    #[serde(flatten)]
+    pub junction: JunctionSwitches,
+    /// `--count-ambiguous drop` (`#368`, TOML `align.count_drop_ambiguous`): `--out-counts` leaves
+    /// a fragment on exons of two or more genes unassigned. Off: the max-overlap gene gets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_drop_ambiguous: bool,
+    /// `--count-multimappers unique` (`#368`, TOML `align.count_unique_only`): `--out-counts` skips
+    /// short-read fragments with `NH > 1`. Off: a multi-mapper counts once at its primary locus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_unique_only: bool,
 }
 
 const fn default_on() -> bool {
@@ -53,6 +85,12 @@ impl Default for AlignConfig {
             jaccard_pseudocount: DEFAULT_JACCARD_PSEUDOCOUNT,
             overhang_mate_bound: true,
             overhang_single_scan: true,
+            library_strand: LibraryStrand::Unstranded,
+            ase_overlap_all: false,
+            ase_from_calls: false,
+            junction: JunctionSwitches::default(),
+            count_drop_ambiguous: false,
+            count_unique_only: false,
         }
     }
 }
@@ -258,9 +296,24 @@ impl PulsarConfig {
         );
         let _ = writeln!(
             out,
-            "overhang_single_scan = {}\n",
+            "overhang_single_scan = {}",
             self.align.overhang_single_scan
         );
+        if !self.align.library_strand.is_unstranded() {
+            let strand = self.align.library_strand.as_str();
+            let _ = writeln!(out, "library_strand = {strand:?}");
+        }
+        junction_switches::write_true_keys(
+            &mut out,
+            [
+                ("ase_overlap_all", self.align.ase_overlap_all),
+                ("ase_from_calls", self.align.ase_from_calls),
+                ("count_drop_ambiguous", self.align.count_drop_ambiguous),
+                ("count_unique_only", self.align.count_unique_only),
+            ],
+        );
+        self.align.junction.write_toml(&mut out);
+        let _ = writeln!(out);
 
         let _ = writeln!(out, "[splice_tensor]");
         let _ = writeln!(out, "min_anchor = {}\n", self.splice_tensor.min_anchor);
@@ -372,6 +425,16 @@ impl PulsarConfig {
             "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
             "overhang_mate_bound" => self.align.overhang_mate_bound = parse_bool(val, line)?,
             "overhang_single_scan" => self.align.overhang_single_scan = parse_bool(val, line)?,
+            "ase_overlap_all" => self.align.ase_overlap_all = parse_bool(val, line)?,
+            "ase_from_calls" => self.align.ase_from_calls = parse_bool(val, line)?,
+            "library_strand" => {
+                self.align.library_strand = LibraryStrand::parse(val).ok_or_else(|| {
+                    format!("line {line}: library_strand must be none|forward|reverse")
+                })?;
+            }
+            "count_drop_ambiguous" => self.align.count_drop_ambiguous = parse_bool(val, line)?,
+            "count_unique_only" => self.align.count_unique_only = parse_bool(val, line)?,
+            _ if self.align.junction.apply_kv(key, val, line)? => {}
             _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
         }
         Ok(())
@@ -574,81 +637,4 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sha256_nist_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn test_config_roundtrip_and_unknown_field_rejection() {
-        let cfg = PulsarConfig::from_preset(PulsarPreset::OntDrna);
-        assert_eq!(cfg.align.max_edits, 24);
-        let toml_text = cfg.to_toml_string();
-        let mut parsed = PulsarConfig::default();
-        assert!(parsed.apply_toml_str(&toml_text).is_ok());
-        assert_eq!(cfg.to_toml_string(), parsed.to_toml_string());
-        assert!(
-            parsed
-                .apply_toml_str("[phasing]\nunknown_knob = 123\n")
-                .is_err()
-        );
-
-        let mut reordered = PulsarConfig::default();
-        assert!(
-            reordered
-                .apply_toml_str("seed = 99\nthreads = 4\npreset = 'grch38_strict'\n")
-                .is_ok()
-        );
-        assert_eq!(reordered.seed, 99);
-        assert_eq!(reordered.threads, 4);
-        assert_eq!(
-            PulsarConfig::from_preset(PulsarPreset::Hifi)
-                .align
-                .max_edits,
-            8
-        );
-        for bad in ["NaN", "inf", "-inf", "-1.0"] {
-            assert!(
-                parsed
-                    .apply_toml_str(&format!("[outlier]\nfdr_alpha = {bad}\n"))
-                    .is_err(),
-                "expected {bad} to be rejected by parse_f64"
-            );
-        }
-        assert!(
-            parsed
-                .apply_toml_str("[ align ]\nmax_intron_len = 123456\n")
-                .is_ok()
-        );
-        assert_eq!(parsed.align.max_intron_len, 123_456);
-    }
-
-    /// The v0.21 overhang switches are on by default, written to the canonical TOML, and turn off
-    /// (v0.20 scans) from it.
-    #[test]
-    fn overhang_switches_default_on_and_round_trip_off() {
-        let on = PulsarConfig::default();
-        assert!(on.align.overhang_mate_bound && on.align.overhang_single_scan);
-        let mut off = PulsarConfig::default();
-        let toml = "[align]\noverhang_mate_bound = false\noverhang_single_scan = false\n";
-        assert!(off.apply_toml_str(toml).is_ok());
-        assert!(!off.align.overhang_mate_bound && !off.align.overhang_single_scan);
-        let mut back = PulsarConfig::default();
-        assert!(back.apply_toml_str(&off.to_toml_string()).is_ok());
-        assert!(!back.align.overhang_mate_bound && !back.align.overhang_single_scan);
-        assert!(
-            back.apply_toml_str("[align]\noverhang_mate_bound = 1\n")
-                .is_err()
-        );
-    }
-}
+mod tests;

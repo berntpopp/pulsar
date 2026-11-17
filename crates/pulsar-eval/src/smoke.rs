@@ -23,6 +23,8 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use pulsar_core::fmath;
+
 pub use crate::smoke_realign_splice::{
     run_h3_avx512_abridged_realign, run_h4_inline_fraser_jaccard,
 };
@@ -225,7 +227,7 @@ fn gen_zipf_keys(n: usize, num_buckets_log2: u32, seed: u64) -> Vec<BucketSortKe
     for i in 1..=num_buckets {
         #[expect(clippy::cast_precision_loss, reason = "bucket rank fits in f64")]
         let rank = i as f64;
-        sum += rank.powf(-1.35);
+        sum += fmath::powf(rank, -1.35);
         cdf.push(sum);
     }
     for c in &mut cdf {

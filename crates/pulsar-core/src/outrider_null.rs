@@ -3,7 +3,8 @@
 //! Student-`t` (scale, `df`) fitted per stratum and sign to all statistics, so skewed, heavy-tailed
 //! log-scale residuals (log-Gamma noise, hypervariable genes, low counts) do not inflate the tails.
 
-use crate::stats::{ln_gamma, student_t_two_sided_p};
+use crate::fmath;
+use crate::stats::{StudentT, ln_gamma, student_t_two_sided_p};
 
 /// Expression bins of the variance prior trend.
 const TREND_BINS: usize = 20;
@@ -28,7 +29,7 @@ fn shift_up(mut x: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
 pub fn digamma(x: f64) -> f64 {
     let (y, acc) = shift_up(x, |v| -1.0 / v);
     let y2 = 1.0 / (y * y);
-    acc + y.ln() - 0.5 / y - y2 * (1.0 / 12.0 - y2 * (1.0 / 120.0 - y2 / 252.0))
+    acc + fmath::ln(y) - 0.5 / y - y2 * (1.0 / 12.0 - y2 * (1.0 / 120.0 - y2 / 252.0))
 }
 
 /// Trigamma function (recurrence to `x >= 10`, then the asymptotic series).
@@ -41,16 +42,16 @@ pub fn trigamma(x: f64) -> f64 {
 
 /// Inverse of the (decreasing) trigamma function by bisection on `log x`.
 fn trigamma_inverse(v: f64) -> f64 {
-    let (mut lo, mut hi) = ((1e-8_f64).ln(), (1e8_f64).ln());
+    let (mut lo, mut hi) = (fmath::ln(1e-8_f64), fmath::ln(1e8_f64));
     for _ in 0..200 {
         let mid = f64::midpoint(lo, hi);
-        if trigamma(mid.exp()) > v {
+        if trigamma(fmath::exp(mid)) > v {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    f64::midpoint(lo, hi).exp()
+    fmath::exp(f64::midpoint(lo, hi))
 }
 
 /// Bin of each gene by rank of `level` (`0..bins`).
@@ -88,8 +89,11 @@ pub fn moderate_variances(s2: &[f64], df: f64, level: &[f64]) -> (Vec<f64>, f64,
     if g <= TREND_BINS || df <= 0.0 {
         return (s2.to_vec(), df, vec![false; g]);
     }
-    let shift = digamma(df / 2.0) - (df / 2.0).ln();
-    let e: Vec<f64> = s2.iter().map(|&v| v.max(1e-12).ln() - shift).collect();
+    let shift = digamma(df / 2.0) - fmath::ln(df / 2.0);
+    let e: Vec<f64> = s2
+        .iter()
+        .map(|&v| fmath::ln(v.max(1e-12)) - shift)
+        .collect();
     let bin = rank_bins(level, TREND_BINS);
     let (mut flag, mut prior, mut v) = (vec![false; g], Vec::new(), 0.0);
     for _ in 0..2 {
@@ -108,14 +112,19 @@ pub fn moderate_variances(s2: &[f64], df: f64, level: &[f64]) -> (Vec<f64>, f64,
     }
     let keep_own = |i: usize, shrunk: f64| if flag[i] { s2[i] } else { shrunk };
     if v <= 0.0 {
-        let post = (0..g).map(|i| keep_own(i, prior[i].exp())).collect();
+        let post = (0..g).map(|i| keep_own(i, fmath::exp(prior[i]))).collect();
         return (post, f64::INFINITY, flag);
     }
     let d0 = 2.0 * trigamma_inverse(v);
     // limma fitFDist: s0^2 = exp(mean e + digamma(d0/2) - ln(d0/2)), e = df-corrected log s^2 (Smyth 2004).
-    let bias = digamma(d0 / 2.0) - (d0 / 2.0).ln();
+    let bias = digamma(d0 / 2.0) - fmath::ln(d0 / 2.0);
     let post = (0..g)
-        .map(|i| keep_own(i, (d0 * (prior[i] + bias).exp() + df * s2[i]) / (d0 + df)))
+        .map(|i| {
+            keep_own(
+                i,
+                (d0 * fmath::exp(prior[i] + bias) + df * s2[i]) / (d0 + df),
+            )
+        })
         .collect();
     (post, df + d0, flag)
 }
@@ -127,15 +136,20 @@ pub fn map_t_df(t: f64, df_from: f64, df_to: f64) -> f64 {
     if target >= 1.0 {
         return 0.0;
     }
-    let to = df_to.min(1e6);
+    let to = StudentT::new(df_to.min(1e6));
     let (mut lo, mut hi) = (0.0_f64, 1e3_f64);
     for _ in 0..100 {
         let mid = f64::midpoint(lo, hi);
-        if student_t_two_sided_p(mid, to) > target {
-            lo = mid;
+        let next = if to.tail(mid, target) > target {
+            (mid, hi)
         } else {
-            hi = mid;
+            (lo, mid)
+        };
+        // A step that leaves the state unchanged repeats forever: the remaining steps are no-ops.
+        if next.0.to_bits() == lo.to_bits() && next.1.to_bits() == hi.to_bits() {
+            break;
         }
+        (lo, hi) = next;
     }
     f64::midpoint(lo, hi).copysign(t)
 }
@@ -143,8 +157,8 @@ pub fn map_t_df(t: f64, df_from: f64, df_to: f64) -> f64 {
 fn t_log_density(x: f64, nu: f64) -> f64 {
     ln_gamma(f64::midpoint(nu, 1.0))
         - ln_gamma(nu / 2.0)
-        - 0.5 * (nu * core::f64::consts::PI).ln()
-        - f64::midpoint(nu, 1.0) * (x * x / nu).ln_1p()
+        - 0.5 * fmath::ln(nu * core::f64::consts::PI)
+        - f64::midpoint(nu, 1.0) * fmath::ln_1p(x * x / nu)
 }
 
 /// Profile log-likelihood of `df = nu` (scale by EM) and the scale.
@@ -166,7 +180,7 @@ fn profile(x: &[f64], nu: f64) -> (f64, f64) {
     }
     let sc = s2.sqrt();
     (
-        x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * sc.ln(),
+        x.iter().map(|v| t_log_density(v / sc, nu)).sum::<f64>() - n * fmath::ln(sc),
         sc,
     )
 }
@@ -185,8 +199,8 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     if x.len() < 10 {
         return (1.0, 1e6);
     }
-    let ll = |lnu: f64| profile(&x, lnu.exp()).0;
-    let grid: Vec<f64> = NU_GRID.iter().map(|v| v.ln()).collect();
+    let ll = |lnu: f64| profile(&x, fmath::exp(lnu)).0;
+    let grid: Vec<f64> = NU_GRID.iter().copied().map(fmath::ln).collect();
     let best = (0..grid.len())
         .max_by(|&a, &b| ll(grid[a]).total_cmp(&ll(grid[b])))
         .unwrap_or(0);
@@ -203,8 +217,77 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
             lo = c;
         }
     }
-    let nu = f64::midpoint(lo, hi).exp();
+    let nu = fmath::exp(f64::midpoint(lo, hi));
     (profile(&x, nu).1, nu)
+}
+
+/// Negative-binomial log-likelihood of counts `k` under means `mu` and size `theta`
+/// (`Var = mu + mu^2 / theta`), dropping the `-ln k!` term that does not depend on `theta`.
+#[cfg(test)]
+pub(crate) fn nb_log_likelihood(k: &[f64], mu: &[f64], theta: f64) -> f64 {
+    let lg = ln_gamma(theta);
+    k.iter()
+        .zip(mu)
+        .map(|(&k, &m)| {
+            ln_gamma(k + theta) - lg - theta * fmath::ln_1p(m / theta)
+                + k * fmath::ln(m / (theta + m))
+        })
+        .sum()
+}
+
+/// `theta` bounds of [`fit_nb_theta`] and its stop on the `ln theta` step.
+const LN_THETA: (f64, f64) = (-4.605_170_185_988_091, 6.907_755_278_982_137);
+const THETA_TOL: f64 = 1e-11;
+
+/// Score and curvature in `t = ln theta` of the NB log-likelihood without its `-ln k!` term,
+/// `sum ln Gamma(k + theta) - ln Gamma(theta) - theta ln(1 + mu / theta) + k ln(mu / (theta + mu))`.
+pub(crate) fn nb_theta_score(k: &[f64], mu: &[f64], t: f64) -> (f64, f64) {
+    let th = fmath::exp(t);
+    let (psi0, psi1) = (digamma(th), trigamma(th));
+    let (mut s, mut ds) = (0.0, 0.0);
+    for (&k, &m) in k.iter().zip(mu) {
+        let inv = 1.0 / (th + m);
+        s += digamma(k + th) - psi0 - fmath::ln_1p(m / th) + (m - k) * inv;
+        ds += trigamma(k + th) - psi1 + 1.0 / th + (k - th - 2.0 * m) * inv * inv;
+    }
+    (th * s, th * s + th * th * ds)
+}
+
+/// Maximum-likelihood NB size `theta` of counts `k` given per-sample means `mu` (OUTRIDER's
+/// per-gene dispersion, Brechtmann 2018), bounded to `[1e-2, 1e3]`: the root of the score in
+/// `ln theta` by Newton steps from the moment estimate, safeguarded by bisection of the bracket.
+#[must_use]
+pub fn fit_nb_theta(k: &[f64], mu: &[f64]) -> f64 {
+    let (mut lo, mut hi) = LN_THETA;
+    // Bracket ends become `true` once the score there is known (bisection only between known ends).
+    let mut known = (false, false);
+    let (var, mean2) = k.iter().zip(mu).fold((0.0, 0.0), |(v, q), (&k, &m)| {
+        (v + (k - m) * (k - m) - k, q + m * m)
+    });
+    let mut t = fmath::ln(mean2 / var.max(1e-300)).clamp(lo, hi);
+    for _ in 0..200 {
+        let (g, h) = nb_theta_score(k, mu, t);
+        if g > 0.0 {
+            (lo, known.0) = (t, true);
+        } else {
+            (hi, known.1) = (t, true);
+        }
+        let newton = t - g / h;
+        let next = if h < 0.0 && newton > lo && newton < hi {
+            newton
+        } else if !known.1 && g > 0.0 {
+            hi
+        } else if !known.0 && g <= 0.0 {
+            lo
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if (next - t).abs() <= THETA_TOL || (hi - lo) <= THETA_TOL {
+            return fmath::exp(next.clamp(LN_THETA.0, LN_THETA.1));
+        }
+        t = next;
+    }
+    fmath::exp(t)
 }
 
 #[cfg(test)]
@@ -217,5 +300,85 @@ mod tests {
         assert!((trigamma(1.0) - core::f64::consts::PI.powi(2) / 6.0).abs() < 1e-10);
         assert!((trigamma(0.5) - core::f64::consts::PI.powi(2) / 2.0).abs() < 1e-9);
         assert!((trigamma_inverse(trigamma(3.7)) - 3.7).abs() < 1e-8);
+    }
+
+    /// Pre-optimisation `map_t_df`, the bit-identity reference.
+    fn map_t_df_ref(t: f64, df_from: f64, df_to: f64) -> f64 {
+        let target = student_t_two_sided_p(t, df_from);
+        if target >= 1.0 {
+            return 0.0;
+        }
+        let to = df_to.min(1e6);
+        let (mut lo, mut hi) = (0.0_f64, 1e3_f64);
+        for _ in 0..100 {
+            let mid = f64::midpoint(lo, hi);
+            if student_t_two_sided_p(mid, to) > target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        f64::midpoint(lo, hi).copysign(t)
+    }
+
+    fn map_grid() -> Vec<(f64, f64, f64)> {
+        let ts = (0..=120).map(|i| f64::from(i - 60) / 4.0).chain([
+            1e-13,
+            1e-9,
+            1e-4,
+            40.0,
+            1e3,
+            1e5,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+        ]);
+        let dfs = [
+            0.5, 1.0, 1.5, 2.0, 3.0, 4.5, 7.0, 12.0, 30.0, 97.0, 1e3, 1e7,
+        ];
+        let mut out = Vec::new();
+        for t in ts {
+            for a in dfs {
+                out.extend(dfs.iter().map(|&b| (t, a, a + b)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn map_t_df_is_bit_identical_to_reference() {
+        for (t, a, b) in map_grid() {
+            let (got, want) = (map_t_df(t, a, b), map_t_df_ref(t, a, b));
+            assert_eq!(got.to_bits(), want.to_bits(), "t={t} df_from={a} df_to={b}");
+        }
+    }
+
+    /// `cargo test --release -p pulsar-core map_t_df_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn map_t_df_bench() {
+        // Production-like: hypervariable-gene t over ~100 samples, df ~ 80 -> d + d0.
+        let grid: Vec<_> = (0..4000)
+            .map(|i| {
+                (
+                    f64::from(i - 2000) / 250.0,
+                    80.0,
+                    80.0 + f64::from(i % 7) * 20.0,
+                )
+            })
+            .collect();
+        let time = |f: fn(f64, f64, f64) -> f64| {
+            let start = std::time::Instant::now();
+            let acc: f64 = grid.iter().map(|&(t, a, b)| f(t, a, b)).sum();
+            (start.elapsed(), acc)
+        };
+        let (old, a0) = time(map_t_df_ref);
+        let (new, a1) = time(map_t_df);
+        assert_eq!(a0.to_bits(), a1.to_bits());
+        println!(
+            "map_t_df {} calls: old {old:?}, new {new:?}, speedup {:.2}x",
+            grid.len(),
+            old.as_secs_f64() / new.as_secs_f64()
+        );
     }
 }

@@ -1,0 +1,398 @@
+//! Opt-in long-read fusion output for `pulsar align --long --out-fusions <tsv>` (#364): a sorted
+//! breakpoint-pair TSV plus, in the SAM, reciprocal `SA:Z` tags and one supplementary (`0x800`) record.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io;
+use std::path::Path;
+
+use pulsar_core::splice_refine::FusionCandidate;
+use pulsar_core::splicing::SpliceStrand;
+use pulsar_eval::fusion_annot::FusionAnnot;
+use pulsar_eval::sr_fusion::{DiscordantPair, MatePlace, SrFusionEvidence};
+use pulsar_io::partial_file::write_output;
+
+/// `--out-fusions` columns; breakpoints are 0-based (`a` = 5' partner, `b` = 3' partner), the
+/// lower median over the row's reads; `read_ids` are in input order; `gene_a`/`gene_b` are the
+/// GTF genes at the breakpoints (comma-joined, `.` for none).
+pub(crate) const FUSION_TSV_HEADER: &str =
+    "chrom_a\tbp_a_0b\tstrand_a\tchrom_b\tbp_b_0b\tstrand_b\tn_reads\tread_ids\tgene_a\tgene_b\n";
+
+const fn strand_char(s: SpliceStrand) -> char {
+    match s {
+        SpliceStrand::Forward => '+',
+        SpliceStrand::Reverse => '-',
+        SpliceStrand::Unknown | SpliceStrand::NonCanonical => '.',
+    }
+}
+
+/// Breakpoints within this many bp on both sides (same contigs and strands) are one fusion call.
+pub(crate) const FUSION_BP_TOL: u32 = 10;
+
+/// One `--out-fusions` row: lower-median breakpoints of a cluster and its supporting reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FusionRow {
+    pub(crate) chrom_a: u8,
+    pub(crate) bp_a: u32,
+    pub(crate) strand_a: char,
+    pub(crate) chrom_b: u8,
+    pub(crate) bp_b: u32,
+    pub(crate) strand_b: char,
+    pub(crate) reads: Vec<usize>,
+    /// Indices of the clustered [`FusionCandidate`]s (empty for rows not built from candidates).
+    pub(crate) cands: Vec<usize>,
+}
+
+/// Single-linkage clusters of candidates (same contigs/strands, both breakpoints within `tol`),
+/// keeping those with `>= min_reads` reads; sorted by `(chrom_a, bp_a, strand_a, chrom_b, bp_b)`.
+pub(crate) fn cluster_fusions(
+    fusions: &[FusionCandidate],
+    tol: u32,
+    min_reads: usize,
+) -> Vec<FusionRow> {
+    let mut by_pair: BTreeMap<_, Vec<(u32, u32, usize)>> = BTreeMap::new();
+    for (k, f) in fusions.iter().enumerate() {
+        let (sa, sb) = (strand_char(f.strand_a), strand_char(f.strand_b));
+        let bp = (f.breakpoint_a_0b, f.breakpoint_b_0b, k);
+        by_pair
+            .entry((f.chrom_a, sa, f.chrom_b, sb))
+            .or_default()
+            .push(bp);
+    }
+    let mut rows = Vec::new();
+    for ((chrom_a, strand_a, chrom_b, strand_b), mut c) in by_pair {
+        c.sort_unstable();
+        // Identical breakpoint pairs always link: one point each keeps hotspots near-linear.
+        let mut points: Vec<(u32, u32, usize)> = Vec::new();
+        let mut cands: Vec<Vec<usize>> = Vec::new();
+        for &(a, b, k) in &c {
+            if points.last().is_none_or(|p| (p.0, p.1) != (a, b)) {
+                points.push((a, b, cands.len()));
+                cands.push(Vec::new());
+            }
+            if let Some(v) = cands.last_mut() {
+                v.push(k);
+            }
+        }
+        for members in single_linkage(&points, tol) {
+            let cands: Vec<usize> = members
+                .iter()
+                .flat_map(|&p| cands[p].iter().copied())
+                .collect();
+            if cands.len() < min_reads {
+                continue;
+            }
+            let med = |mut v: Vec<u32>| {
+                v.sort_unstable();
+                v[(v.len() - 1) >> 1]
+            };
+            let bp_a = med(cands.iter().map(|&k| fusions[k].breakpoint_a_0b).collect());
+            let bp_b = med(cands.iter().map(|&k| fusions[k].breakpoint_b_0b).collect());
+            let mut reads: Vec<usize> = cands.iter().map(|&k| fusions[k].read_idx).collect();
+            reads.sort_unstable();
+            rows.push(FusionRow {
+                chrom_a,
+                bp_a,
+                strand_a,
+                chrom_b,
+                bp_b,
+                strand_b,
+                reads,
+                cands,
+            });
+        }
+    }
+    rows.sort_by_key(|r| (r.chrom_a, r.bp_a, r.strand_a, r.chrom_b, r.bp_b, r.strand_b));
+    rows
+}
+
+/// Index groups of `c` (sorted by `.0`) linked when both coordinates differ by `<= tol`.
+fn single_linkage(c: &[(u32, u32, usize)], tol: u32) -> Vec<Vec<usize>> {
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..c.len()).collect();
+    for i in 0..c.len() {
+        for j in i + 1..c.len() {
+            if c[j].0 - c[i].0 > tol {
+                break;
+            }
+            if c[j].1.abs_diff(c[i].1) <= tol {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..c.len() {
+        groups.entry(root(&mut parent, i)).or_default().push(i);
+    }
+    groups.into_values().collect()
+}
+
+/// Rows of one junction seen from both strands become one: the reverse complement swaps `a`/`b`
+/// (short reads, flipped strands) or, for long reads oriented to their primary, keeps the
+/// coordinates and flips both strand columns (unstranded cDNA). Rows match on unordered
+/// breakpoints within `tol` and the same relative orientation (`strand_a == strand_b`); the row
+/// with the most reads gives the merged row's breakpoints and strands.
+pub(crate) fn merge_reciprocal(rows: &[FusionRow], tol: u32) -> Vec<FusionRow> {
+    let mut by_key: BTreeMap<_, Vec<(u32, u32, usize)>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        let (mut lo, mut hi) = ((r.chrom_a, r.bp_a), (r.chrom_b, r.bp_b));
+        if hi < lo {
+            (lo, hi) = (hi, lo);
+        }
+        let key = (lo.0, hi.0, r.strand_a == r.strand_b);
+        by_key.entry(key).or_default().push((lo.1, hi.1, i));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for mut c in by_key.into_values() {
+        c.sort_unstable();
+        for members in single_linkage(&c, tol) {
+            let idx = members.iter().map(|&k| c[k].2);
+            let Some(best) = idx
+                .clone()
+                .max_by_key(|&i| (rows[i].reads.len(), Reverse(i)))
+            else {
+                continue;
+            };
+            let idx2 = idx.clone();
+            let mut reads: Vec<usize> = idx.flat_map(|i| rows[i].reads.iter().copied()).collect();
+            reads.sort_unstable();
+            reads.dedup();
+            let mut cands: Vec<usize> = idx2.flat_map(|i| rows[i].cands.iter().copied()).collect();
+            cands.sort_unstable();
+            out.push(FusionRow {
+                reads,
+                cands,
+                ..rows[best].clone()
+            });
+        }
+    }
+    out.sort_by_key(|r| (r.chrom_a, r.bp_a, r.strand_a, r.chrom_b, r.bp_b, r.strand_b));
+    out
+}
+
+/// A breakpoint this close to an annotated splice site counts as at an exon boundary (fusion
+/// transcripts join exons; long-read breakpoints shift a few bp in repeats/microhomology).
+const SPLICE_SITE_TOL: u32 = 10;
+/// Same contig and strand closer than this is a read-through/long-intron candidate (#364).
+const READ_THROUGH_BP: u32 = 1_000_000;
+/// A gene in this many calls (of `>= 2` reads) is a promiscuous artefact hub (chimeric library
+/// molecules, repeats) ...
+const HUB_CALLS: usize = 3;
+/// ... whose calls need this many reads.
+const HUB_MIN_READS: usize = 5;
+
+/// Filters of a call (#364): no mitochondrial partner and, with GTF genes, both breakpoints in
+/// genes, no gene shared by the two sides, at least one breakpoint at a splice site, a same-strand
+/// pair within [`READ_THROUGH_BP`] only with both at splice sites, and [`HUB_MIN_READS`] reads
+/// when a side's gene is one of the `hubs`.
+fn keep_fusion(r: &FusionRow, annot: &FusionAnnot, contigs: &[&str], hubs: &[usize]) -> bool {
+    let mito = |c: u8| {
+        let n = contigs.get(usize::from(c)).copied().unwrap_or("");
+        matches!(n.strip_prefix("chr").unwrap_or(n), "M" | "MT")
+    };
+    if mito(r.chrom_a) || mito(r.chrom_b) {
+        return false;
+    }
+    if annot.is_empty() {
+        return true;
+    }
+    let (ga, gb) = (
+        annot.genes_at(r.chrom_a, r.bp_a),
+        annot.genes_at(r.chrom_b, r.bp_b),
+    );
+    if ga.is_empty() || gb.is_empty() || ga.iter().any(|g| gb.contains(g)) {
+        return false;
+    }
+    if r.reads.len() < HUB_MIN_READS && ga.iter().chain(&gb).any(|g| hubs.binary_search(g).is_ok())
+    {
+        return false;
+    }
+    let at_site = |c: u8, p: u32| annot.splice_site_dist(c, p) <= SPLICE_SITE_TOL;
+    let (sa, sb) = (at_site(r.chrom_a, r.bp_a), at_site(r.chrom_b, r.bp_b));
+    let read_through = r.chrom_a == r.chrom_b
+        && r.strand_a == r.strand_b
+        && r.bp_a.abs_diff(r.bp_b) < READ_THROUGH_BP;
+    (sa || sb) && (!read_through || (sa && sb))
+}
+
+/// Sorted genes in [`HUB_CALLS`] or more of the `rows` with `>= 2` reads.
+fn hub_genes(rows: &[FusionRow], annot: &FusionAnnot) -> Vec<usize> {
+    let mut calls: BTreeMap<usize, usize> = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.reads.len() >= 2) {
+        let mut g = annot.genes_at(r.chrom_a, r.bp_a);
+        g.extend(annot.genes_at(r.chrom_b, r.bp_b));
+        g.sort_unstable();
+        g.dedup();
+        for g in g {
+            *calls.entry(g).or_default() += 1;
+        }
+    }
+    (calls.into_iter())
+        .filter_map(|(g, n)| (n >= HUB_CALLS).then_some(g))
+        .collect()
+}
+
+/// `rows` after [`merge_reciprocal`] and [`keep_fusion`], keeping those with `>= min_reads` reads.
+pub(crate) fn finalize_rows(
+    rows: &[FusionRow],
+    annot: &FusionAnnot,
+    contigs: &[&str],
+    min_reads: usize,
+) -> Vec<FusionRow> {
+    let mut rows = merge_reciprocal(rows, FUSION_BP_TOL);
+    let hubs = hub_genes(&rows, annot);
+    rows.retain(|r| r.reads.len() >= min_reads && keep_fusion(r, annot, contigs, &hubs));
+    rows
+}
+
+/// The TSV for `rows`; `ids` maps read index to read name (comma-joined in index order).
+pub(crate) fn format_fusion_tsv(
+    rows: &[FusionRow],
+    contigs: &[&str],
+    ids: &BTreeMap<usize, String>,
+    annot: &FusionAnnot,
+) -> String {
+    let name = |c: u8| contigs.get(usize::from(c)).copied().unwrap_or("*");
+    let genes = |c: u8, p: u32| {
+        let g: Vec<&str> = (annot.genes_at(c, p).into_iter())
+            .map(|g| annot.name(g))
+            .collect();
+        if g.is_empty() {
+            ".".to_owned()
+        } else {
+            g.join(",")
+        }
+    };
+    let mut out = FUSION_TSV_HEADER.to_owned();
+    for r in rows {
+        let (na, nb, n) = (name(r.chrom_a), name(r.chrom_b), r.reads.len());
+        let names: Vec<&str> = r
+            .reads
+            .iter()
+            .map(|i| ids.get(i).map_or("*", String::as_str))
+            .collect();
+        let (pa, sa, pb, sb, names) = (r.bp_a, r.strand_a, r.bp_b, r.strand_b, names.join(","));
+        let (ga, gb) = (genes(r.chrom_a, pa), genes(r.chrom_b, pb));
+        let _ = writeln!(
+            out,
+            "{na}\t{pa}\t{sa}\t{nb}\t{pb}\t{sb}\t{n}\t{names}\t{ga}\t{gb}"
+        );
+    }
+    out
+}
+
+/// A discordant mate may lie this far from its breakpoint (introns between it and the junction).
+const DISC_WINDOW: u32 = 100_000;
+
+/// `true` when one mate of `mates` lies on the 5' side of the row's `a` breakpoint and the other on
+/// the 3' side of `b`, each within [`DISC_WINDOW`] and oriented as a fragment of the fused transcript
+/// (either strand: the `a` mate has `is_rc == minus_a`, the `b` mate `is_rc == !minus_b`).
+fn supports(row: &FusionRow, [x, y]: [MatePlace; 2]) -> bool {
+    let side = |(c, s, e, rc): MatePlace, (chrom, bp, minus): (u8, u32, bool), five: bool| {
+        let left = five != minus; // the mate lies before `bp` on the genome
+        let near = if left {
+            e <= bp.saturating_add(FUSION_BP_TOL) && s.saturating_add(DISC_WINDOW) >= bp
+        } else {
+            s.saturating_add(FUSION_BP_TOL) >= bp && e <= bp.saturating_add(DISC_WINDOW)
+        };
+        c == chrom && rc == (minus == five) && near
+    };
+    let a = (row.chrom_a, row.bp_a, row.strand_a == '-');
+    let b = (row.chrom_b, row.bp_b, row.strand_b == '-');
+    (side(x, a, true) && side(y, b, false)) || (side(y, a, true) && side(x, b, false))
+}
+
+/// Adds to each row the fragments of the `discordant` pairs that [`supports`] it. A supporting `a`
+/// mate starts within [`DISC_WINDOW`] of `bp_a`, so only those mates (sorted by start) are tested.
+fn add_discordant(rows: &mut [FusionRow], discordant: &[DiscordantPair]) {
+    // (contig of this mate, contig of the other) -> (this mate's start, pair), sorted by start
+    let mut by_mate: BTreeMap<(u8, u8), Vec<(u32, &DiscordantPair)>> = BTreeMap::new();
+    for d in discordant {
+        let [x, y] = d.mates;
+        by_mate.entry((x.0, y.0)).or_default().push((x.1, d));
+        by_mate.entry((y.0, x.0)).or_default().push((y.1, d));
+    }
+    for v in by_mate.values_mut() {
+        v.sort_unstable_by_key(|&(s, d)| (s, d.frag_idx));
+    }
+    for r in rows {
+        let disc = by_mate
+            .get(&(r.chrom_a, r.chrom_b))
+            .map_or(&[][..], Vec::as_slice);
+        let lo = disc.partition_point(|&(s, _)| s < r.bp_a.saturating_sub(DISC_WINDOW));
+        let hi = disc.partition_point(|&(s, _)| s <= r.bp_a.saturating_add(DISC_WINDOW));
+        let more: Vec<usize> = disc[lo..hi]
+            .iter()
+            .filter(|(_, d)| supports(r, d.mates))
+            .map(|(_, d)| d.frag_idx)
+            .collect();
+        r.reads.extend(more);
+        r.reads.sort_unstable();
+        r.reads.dedup(); // both mates split, or split and discordant: one fragment
+    }
+}
+
+/// Short-read `--out-fusions` TSV: split-read rows (any count) plus the consistent discordant pairs,
+/// counted per fragment, keeping rows with `>= min_reads` fragments.
+pub(crate) fn write_sr_fusions(
+    path: &Path,
+    ev: &SrFusionEvidence,
+    min_reads: usize,
+) -> io::Result<()> {
+    let mut rows = cluster_fusions(&ev.splits, FUSION_BP_TOL, 1);
+    add_discordant(&mut rows, &ev.discordant);
+    let names: Vec<&str> = ev.contigs.iter().map(String::as_str).collect();
+    let rows = finalize_rows(&rows, &ev.annot, &names, min_reads);
+    write_output(path, format_fusion_tsv(&rows, &names, &ev.ids, &ev.annot))
+}
+
+/// The `fusions` of reported `rows` (so a read's `SA:Z` never describes a filtered candidate).
+pub(crate) fn reported_candidates(
+    fusions: Vec<FusionCandidate>,
+    rows: &[FusionRow],
+) -> Vec<FusionCandidate> {
+    let keep: BTreeSet<usize> = rows.iter().flat_map(|r| r.cands.iter().copied()).collect();
+    (fusions.into_iter().enumerate())
+        .filter_map(|(k, f)| keep.contains(&k).then_some(f))
+        .collect()
+}
+
+/// Per-read `SA:Z` tag by read index; empty when there are no fusion calls.
+pub(crate) fn sa_tags_by_read(fusions: &[FusionCandidate]) -> BTreeMap<usize, &str> {
+    (fusions.iter())
+        .map(|f| (f.read_idx, f.sa_tag.as_str()))
+        .collect()
+}
+
+/// Supplementary record described by the primary's `sa_tag`, with the reciprocal `SA:Z` back to the
+/// primary line. ponytail: `SEQ`/`QUAL` are `*` and the CIGAR is the detector's ungapped `SA` CIGAR.
+pub(crate) fn format_supplementary(primary_line: &str, sa_tag: &str) -> Option<String> {
+    let f: Vec<&str> = primary_line.split('\t').collect();
+    let (qname, rname, pos, mapq, cigar) = (f.first()?, f.get(2)?, f.get(3)?, f.get(4)?, f.get(5)?);
+    let flag = f.get(1)?.parse::<u16>().ok()?;
+    let nm = f
+        .iter()
+        .find_map(|t| t.strip_prefix("NM:i:"))
+        .unwrap_or("0");
+    let sa = sa_tag.strip_prefix("SA:Z:")?.trim_end_matches(';');
+    let s: Vec<&str> = sa.split(',').collect();
+    let (chr_b, pos_b, strand_b, cig_b, mq_b) =
+        (s.first()?, s.get(1)?, s.get(2)?, s.get(3)?, s.get(4)?);
+    let p_strand = ['+', '-'][usize::from(flag & 0x10 != 0)];
+    let s_flag = 0x800 | [0, 0x10][usize::from(*strand_b == "-")];
+    Some(format!(
+        "{qname}\t{s_flag}\t{chr_b}\t{pos_b}\t{mq_b}\t{cig_b}\t*\t0\t0\t*\t*\tSA:Z:{rname},{pos},{p_strand},{cigar},{mapq},{nm};"
+    ))
+}
+
+#[cfg(test)]
+#[path = "cmd_align_fusion_tests.rs"]
+mod tests;

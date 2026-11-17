@@ -27,6 +27,7 @@ use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_fragment_sort_key,
 };
+use crate::short_vcf::ShortVcfRecord;
 mod seed_hits;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, Fraser2JaccardRow, HaplotypeTag, OutriggerEventSummary,
@@ -50,7 +51,12 @@ pub struct FragmentLocus {
     pub end: u32,
     pub edit_distance: u8,
     pub is_spliced: bool,
+    /// Transcript strand under `--library-strand forward|reverse` (`Unknown` when unstranded); sits
+    /// in former padding, the struct stays 12 bytes.
+    #[serde(default)]
+    pub strand: SpliceStrand,
 }
+const _: () = assert!(size_of::<FragmentLocus>() == 12);
 
 /// Complete batch alignment, genotyping, and inline `FRASER 2.0` / `Outrigger` output.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,7 +138,9 @@ impl PairedStreamState {
 
     /// As [`Self::new`], but fold gene counts per chunk instead of buffering one locus per pair.
     #[must_use]
-    pub fn with_gene_quant(cfg: &AlignConfig, quant: GeneQuantIndex) -> Self {
+    pub fn with_gene_quant(cfg: &AlignConfig, mut quant: GeneQuantIndex) -> Self {
+        quant.ase_overlap_all = cfg.ase_overlap_all;
+        quant.drop_ambiguous = cfg.count_drop_ambiguous;
         let mut st = Self::new(cfg);
         st.3 = Some((quant, GeneFragmentCounts::default()));
         st
@@ -179,7 +187,7 @@ impl PairedStreamState {
                     .iter()
                     .map(|(m1, m2)| {
                         select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
-                            record_fragment_into_shard(index, m, &mut shard, &mut counts)
+                            record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)
                         })
                     })
                     .collect();
@@ -205,15 +213,17 @@ impl PairedStreamState {
     /// Finalize inline `FRASER 2.0` / `Outrigger` splicing and `VCF` genotyping summaries.
     #[must_use]
     pub fn finish(self, index: &VariantSplicedIndex, cfg: &AlignConfig) -> AlignBatchSummary {
-        self.finish_with_gene_quant(index, cfg).0
+        self.finish_with_gene_quant(index, cfg, &[]).0
     }
 
-    /// [`Self::finish`] plus the gene records of [`Self::with_gene_quant`] (empty without it).
+    /// [`Self::finish`] plus the gene records of [`Self::with_gene_quant`] (empty without it);
+    /// `genotyped` het SNV calls join gene ASE as unphased sites (`align.ase_from_calls`, `#370`).
     #[must_use]
     pub fn finish_with_gene_quant(
         self,
         index: &VariantSplicedIndex,
         cfg: &AlignConfig,
+        genotyped: &[ShortVcfRecord],
     ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
         let Self(shards, counters, loci, quant) = self;
         let mut workers: Vec<WorkerOut> = (shards.into_iter())
@@ -225,6 +235,7 @@ impl PairedStreamState {
         let mut summary = finalize_batch_summary(index, loci, workers, cfg);
         let recs = quant.map_or_else(Vec::new, |(quant, counts)| {
             summary.total_fragments = counts.fragments;
+            (summary.variant_calls).extend(quant.ase_calls_from_genotyper(genotyped));
             quant.quantify_counts(counts, &summary)
         });
         (summary, recs)
@@ -354,7 +365,8 @@ fn run_bucket_chunk(
                 }
             };
             if let Some(mates) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-                && let Some(loc) = record_fragment_into_shard(index, mates, &mut shard, &mut counts)
+                && let Some(loc) =
+                    record_fragment_into_shard(index, mates, &mut shard, &mut counts, cfg)
             {
                 loci.push((fid, loc));
             }
@@ -449,6 +461,7 @@ fn record_fragment_into_shard(
     mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     shard: &mut SpliceTensorShard,
     stats: &mut BatchCounters,
+    cfg: &AlignConfig,
 ) -> Option<FragmentLocus> {
     let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS * 2];
     let mut juncs = [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS * 2];
@@ -483,12 +496,22 @@ fn record_fragment_into_shard(
     stats.spliced += usize::from(j_cnt > 0);
     stats.alt_phased += usize::from(hap == HaplotypeTag::AltH1);
     shard.observe_raw(chrom_id, hap, &spans[..s_cnt], &juncs[..j_cnt]);
+    // `--count-multimappers unique` (#368): an `NH > 1` fragment keeps its splice/ASE evidence and
+    // stats but gets no locus, so `--out-counts` (and the mean fragment length) skip it.
+    if cfg.count_unique_only && [mates.0, mates.1].into_iter().flatten().any(|m| m.nh > 1) {
+        return None;
+    }
+    // `mates` is positional `(read1, read2)`; a lone read 2 of an FR pair has read 1 opposite it.
+    let read1_rc = mates
+        .0
+        .map_or(mates.1.is_some_and(|m2| !m2.is_rc), |m1| m1.is_rc);
     Some(FragmentLocus {
         chrom_id,
         start,
         end,
         edit_distance: best_ed,
         is_spliced: j_cnt > 0,
+        strand: cfg.library_strand.transcript_strand(read1_rc),
     })
 }
 
