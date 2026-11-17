@@ -91,22 +91,25 @@ fn median_sorted(v: &[f64]) -> f64 {
 
 /// Gavish-Donoho rank of the gene-centred `ln((k + 1) / s)` (`counts[gene][sample]`).
 #[must_use]
+pub fn gavish_donoho_rank(counts: &[Vec<f64>], sf: &[f64]) -> usize {
+    let ln_sf: Vec<f64> = sf.iter().copied().map(fmath::ln).collect();
+    gavish_donoho_rank_centred(&centred_log(counts, &ln_sf).0, sf.len())
+}
+
+/// Gavish-Donoho rank of row-centred `xc` (rows x `n`).
 #[expect(
     clippy::cast_precision_loss,
-    reason = "gene and sample counts fit in f64"
+    reason = "row and sample counts fit in f64"
 )]
-pub fn gavish_donoho_rank(counts: &[Vec<f64>], sf: &[f64]) -> usize {
-    let n = sf.len();
-    let ln_sf: Vec<f64> = sf.iter().copied().map(fmath::ln).collect();
-    let (xc, _) = centred_log(counts, &ln_sf);
-    let mut sv: Vec<f64> = sym_eigenvalues(gram(&xc, n), n)
+pub(crate) fn gavish_donoho_rank_centred(xc: &[Vec<f64>], n: usize) -> usize {
+    let mut sv: Vec<f64> = sym_eigenvalues(gram(xc, n), n)
         .into_iter()
         .map(|e| e.max(0.0).sqrt())
         .collect();
     sv.sort_by(|a, b| b.total_cmp(a));
-    // Centring removes one dimension; with fewer genes than samples the rank is the gene count.
-    sv.truncate(n.saturating_sub(1).min(counts.len()));
-    let (lo, hi) = (n.min(counts.len()) as f64, n.max(counts.len()) as f64);
+    // Centring removes one dimension; with fewer rows than samples the rank is the row count.
+    sv.truncate(n.saturating_sub(1).min(xc.len()));
+    let (lo, hi) = (n.min(xc.len()) as f64, n.max(xc.len()) as f64);
     let beta = lo / hi.max(1.0);
     let omega = 0.56 * beta.powi(3) - 0.95 * beta.powi(2) + 1.82 * beta + 1.43;
     let mut asc = sv.clone();
@@ -115,7 +118,7 @@ pub fn gavish_donoho_rank(counts: &[Vec<f64>], sf: &[f64]) -> usize {
     sv.iter().filter(|&&v| v > tau).count()
 }
 
-fn std_normal(rng: &mut ChaCha8Rng) -> f64 {
+pub(crate) fn std_normal(rng: &mut ChaCha8Rng) -> f64 {
     let (u, v): (f64, f64) = (rng.gen_range(1e-12..1.0), rng.r#gen());
     (-2.0 * fmath::ln(u)).sqrt() * fmath::cos(core::f64::consts::TAU * v)
 }
@@ -160,7 +163,7 @@ pub fn inject_outliers(
 
 /// Average precision of ranking cells by ascending `p` against `y` (step-wise over `p` ties).
 #[expect(clippy::cast_precision_loss, reason = "cell counts fit in f64")]
-fn auprc(p: &[f64], y: &[bool]) -> f64 {
+pub(crate) fn auprc(p: &[f64], y: &[bool]) -> f64 {
     let npos = y.iter().filter(|&&v| v).count() as f64;
     let mut order: Vec<usize> = (0..p.len()).collect();
     order.sort_by(|&a, &b| p[a].total_cmp(&p[b]));
@@ -211,14 +214,20 @@ pub fn select_latent_q(counts: &[Vec<f64>], sf: &[f64]) -> LatentQChoice {
             scores: Vec::new(),
         };
     }
+    search_q(gd_rank, hi, |q| injected_auprc(&inj, &hit, sf, q))
+}
+
+/// The `q` in `{gd - 1, gd, gd + 1}` (clamped to `[1, hi]`) with the highest `score` (ties: smaller).
+pub(crate) fn search_q(
+    gd_rank: usize,
+    hi: usize,
+    score: impl Fn(usize) -> f64 + Sync,
+) -> LatentQChoice {
     let mut cands: Vec<usize> = (gd_rank.saturating_sub(1)..=gd_rank + 1)
         .map(|q| q.clamp(1, hi))
         .collect();
     cands.dedup();
-    let scores: Vec<(usize, f64)> = cands
-        .par_iter()
-        .map(|&q| (q, injected_auprc(&inj, &hit, sf, q)))
-        .collect();
+    let scores: Vec<(usize, f64)> = cands.par_iter().map(|&q| (q, score(q))).collect();
     let q = scores
         .iter()
         .fold((cands[0], f64::NEG_INFINITY), |best, &(q, a)| {

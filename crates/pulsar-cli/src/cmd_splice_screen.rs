@@ -2,6 +2,8 @@
 //! `recompute_cohort_beta_binomial`, the H14 "Rust default") over per-sample `--out-fraser` tables.
 //! Gates by cohort size `N` (reported + `--panel` samples; H14 calibration, `results/v0.20_splice_screen.md`):
 //! `N >= 100` BH-FDR calls, `25 <= N < 100` top-k ranks per sample (not calls), `N < 25` refused.
+//! `--null bb-ae` (opt-in, #363) replaces the LOO null by the cohort beta-binomial autoencoder of
+//! `pulsar_core::splicing_ae` (per-sample BY by default, `--fdr-method bh`; `--latent-q`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -12,10 +14,13 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::outrider_ae::MAX_Q;
+use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{
     BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
     PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
+use pulsar_core::splicing_ae::{SpliceAeConfig, screen_bb_ae};
 use pulsar_io::partial_file::{PartialFile, write_output};
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -45,6 +50,8 @@ pub(crate) struct SpliceScreenArgs {
     top_k: usize,
     /// `--all`: write every tested cell with its `padj_fdr` (no FDR, `|dJ|` or top-k cut).
     all: bool,
+    /// `--null bb-ae` options; `None` = the default LOO beta-binomial null.
+    bb_ae: Option<SpliceAeConfig>,
 }
 
 fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
@@ -56,7 +63,8 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
 
 pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenArgs, CliError> {
     let (mut samples, mut panel, mut out, mut top_k) = (Vec::new(), Vec::new(), None, 10);
-    let mut all = false;
+    let (mut all, mut null, mut ae) = (false, String::from("loo-bb"), SpliceAeConfig::default());
+    let mut fdr = None;
     let mut idx = 0;
     while idx < args.len() {
         let flag = args[idx].as_str();
@@ -64,6 +72,9 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
             "--top-k" => top_k = next_parsed(args, &mut idx, flag)?,
             "--all" => all = true,
+            "--null" => null = next_parsed(args, &mut idx, flag)?,
+            "--latent-q" => ae.latent_q = Some(next_parsed(args, &mut idx, flag)?),
+            "--fdr-method" => fdr = Some(next_parsed::<String>(args, &mut idx, flag)?),
             "--panel" => {
                 let spec = next_arg_path(args, &mut idx, flag)?;
                 panel.push(sample_spec(&spec.to_string_lossy())?);
@@ -89,7 +100,32 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
         out,
         top_k,
         all,
+        bb_ae: bb_ae_opts(&null, ae, fdr.as_deref())?,
     })
+}
+
+/// `--null loo-bb | bb-ae`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
+fn bb_ae_opts(
+    null: &str,
+    mut ae: SpliceAeConfig,
+    fdr: Option<&str>,
+) -> Result<Option<SpliceAeConfig>, CliError> {
+    let bad = |m: &str| Err(CliError::InvalidArgs(m.to_owned()));
+    match null {
+        "loo-bb" if ae.latent_q.is_none() && fdr.is_none() => return Ok(None),
+        "loo-bb" => return bad("--latent-q and --fdr-method need --null bb-ae"),
+        "bb-ae" => {}
+        _ => return bad("invalid --null (expected loo-bb | bb-ae)"),
+    }
+    ae.fdr_method = match fdr {
+        None | Some("by") => FdrMethod::By,
+        Some("bh") => FdrMethod::Bh,
+        Some(_) => return bad("invalid --fdr-method (expected bh | by)"),
+    };
+    if ae.latent_q.is_some_and(|q| q == 0 || q > MAX_Q) {
+        return bad(&format!("--latent-q must be in 1..={MAX_Q}"));
+    }
+    Ok(Some(ae))
 }
 
 pub(crate) fn screen_mode(n: usize) -> Result<Mode, CliError> {
@@ -330,6 +366,40 @@ impl AllCell {
     }
 }
 
+/// `--null bb-ae` cells to print: `padj <= max_fdr` and `|dJ| >= min` under `cfg` (every tested
+/// cell with `--all`), and in rank mode the `top_k` smallest-`p` cells per sample.
+#[expect(clippy::print_stderr, reason = "user-facing log of the bb-ae fit")]
+fn bb_ae_cells(
+    a: &SpliceScreenArgs,
+    ae: &SpliceAeConfig,
+    cohort: &[Vec<Fraser2JaccardRow>],
+    cfg: &Fraser2OutlierConfig,
+    mode: Mode,
+) -> Vec<Fraser2CohortOutlier> {
+    let res = screen_bb_ae(cohort, cfg, ae, a.samples.len());
+    let how = res.q_choice.as_ref().map_or_else(
+        || String::from("--latent-q"),
+        |c| format!("Gavish-Donoho {}, injected AUPRC {:?}", c.gd_rank, c.scores),
+    );
+    eprintln!(
+        "pulsar splice-screen: bb-ae q = {} ({how}), {} junctions, {} rounds, {} tested cells",
+        res.q,
+        res.junctions,
+        res.rounds,
+        res.cells.len()
+    );
+    let mut cells = res.cells;
+    cells.retain(|c| c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard);
+    if mode == Mode::Rank && !a.all {
+        let mut seen = vec![0usize; a.samples.len()];
+        cells.retain(|c| {
+            seen[c.sample_idx] += 1;
+            seen[c.sample_idx] <= a.top_k
+        });
+    }
+    cells
+}
+
 /// `--all` without holding every cell: pass 1 keeps only each tested cell's `p` (BH needs the
 /// whole family; one sweep), pass 2 rescores `batch` samples at a time and writes them in the materialised
 /// (sample, `p`, junction) order with `padj` looked up from pass 1.
@@ -426,14 +496,17 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         chroms: &chroms,
         padj: mode == Mode::Calls || a.all,
     };
+    let ae_cells = a.bb_ae.map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode));
     let per_sample = with_output(&a.out, |w| {
         fmt.header(w)?;
         let mut per_sample = vec![0usize; a.samples.len()];
-        if a.all {
+        if a.all && ae_cells.is_none() {
             write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
             return Ok(per_sample);
         }
-        for c in &screen(&cohort, &cfg, a.samples.len(), mode, Some(a.top_k)) {
+        let cells =
+            ae_cells.unwrap_or_else(|| screen(&cohort, &cfg, a.samples.len(), mode, Some(a.top_k)));
+        for c in &cells {
             per_sample[c.sample_idx] += 1;
             fmt.row(w, c, per_sample[c.sample_idx])?;
         }
@@ -511,6 +584,40 @@ mod tests {
         assert!(bad(&["-o", "o.tsv", "--panel", "a=y.tsv"]));
         assert!(bad(&["-o", "o.tsv", "--top-k", "0", "a=x.tsv"]));
         assert!(!bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "b=y.tsv"]));
+        assert!(bad(&["-o", "o.tsv", "--latent-q", "3", "a=x.tsv"]));
+        assert!(bad(&["-o", "o.tsv", "--null", "bb", "a=x.tsv"]));
+        assert!(bad(&[
+            "-o",
+            "o.tsv",
+            "--null",
+            "bb-ae",
+            "--latent-q",
+            "0",
+            "a=x.tsv"
+        ]));
+        assert!(bad(&[
+            "-o",
+            "o.tsv",
+            "--null",
+            "bb-ae",
+            "--fdr-method",
+            "x",
+            "a=x.tsv"
+        ]));
+        let ok = parse_splice_screen_args(&args(&[
+            "-o",
+            "o",
+            "--null",
+            "bb-ae",
+            "--fdr-method",
+            "bh",
+            "a=x",
+        ]));
+        let ae = ok.ok().and_then(|a| a.bb_ae);
+        assert_eq!(
+            ae.map(|c| (c.latent_q, c.fdr_method)),
+            Some((None, FdrMethod::Bh))
+        );
     }
 
     /// 30 samples x 40 junctions on 2 contigs (pairs share a donor), LCG counts with ~20 % zero
