@@ -6,6 +6,7 @@ use rand_chacha::ChaCha8Rng;
 
 use super::*;
 use crate::aligner::{IndexContig, IndexTranscript};
+use crate::config::LibraryStrand;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 
 const CHROM_LEN: usize = 40_000;
@@ -102,7 +103,7 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
     let old_recs = qidx().quantify_batch(&old);
     let (new_st, new_peak) = run(PairedStreamState::with_gene_quant(&cfg, qidx()));
     let (new, new_recs): (AlignBatchSummary, Vec<GeneQuantRecord>) =
-        new_st.finish_with_gene_quant(&idx, &cfg);
+        new_st.finish_with_gene_quant(&idx, &cfg, &[]);
     let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
     assert_eq!(
         format_gene_quant_tsv(&old_recs, &names),
@@ -141,4 +142,92 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
         "{expressed} {}",
         old.mapped_fragments
     );
+}
+
+/// `#368`: by default loci carry no strand, so gene lookup is unchanged. Every read 1 here is sense
+/// to a `+` gene (20 pairs keep only read 2: read 1 is unalignable junk), so `forward` loci are
+/// all `+` and count exactly as by default, and `reverse` loci are all `-` and count for no gene.
+#[test]
+fn library_strand_sets_locus_strand_and_skips_antisense_genes() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0368);
+    let (ctgs, txs, qtxs) = fixture(&mut rng);
+    let idx = VariantSplicedIndex::build(&ctgs, &[], &txs);
+    let mut pairs = random_pairs(&mut rng, &ctgs, &txs, 600);
+    for p in &mut pairs[..20] {
+        let junk: Vec<u8> = (0..100).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+        p.0 = PackedRead2Bit::from_ascii(&junk, &[b'I'; 100]);
+    }
+    let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
+    let run = |library_strand| {
+        let cfg = AlignConfig {
+            library_strand,
+            ..AlignConfig::default()
+        };
+        let mut st = PairedStreamState::new(&cfg);
+        st.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
+        let sum = st.finish(&idx, &cfg);
+        let recs = GeneQuantIndex::build(ctgs.len(), &qtxs).quantify_batch(&sum);
+        let strands: Vec<SpliceStrand> = sum.loci.iter().flatten().map(|l| l.strand).collect();
+        let total: u32 = recs.iter().map(|r| r.raw_fragments).sum();
+        (strands, format_gene_quant_tsv(&recs, &names), total)
+    };
+    let (none, none_tsv, none_total) = run(LibraryStrand::Unstranded);
+    assert!(
+        none.len() > 500 && none_total > 300,
+        "{} {none_total}",
+        none.len()
+    );
+    assert!(none.iter().all(|&s| s == SpliceStrand::Unknown));
+    let (fwd, fwd_tsv, _) = run(LibraryStrand::Forward);
+    assert!(fwd.len() == none.len() && fwd.iter().all(|&s| s == SpliceStrand::Forward));
+    assert_eq!(fwd_tsv, none_tsv);
+    let (rev, _, rev_total) = run(LibraryStrand::Reverse);
+    assert!(rev.iter().all(|&s| s == SpliceStrand::Reverse) && rev_total == 0);
+}
+
+/// `#368` `--count-multimappers unique`: `chr3` is a copy of `chr0`, so `chr0` reads align with
+/// `NH > 1` and are no longer counted, while `chr1`/`chr2` counts and the mapping stats stay as by
+/// default. `--count-ambiguous drop` is wired through [`PairedStreamState::with_gene_quant`] and
+/// changes nothing here (no two fixture genes overlap).
+#[test]
+fn unique_only_drops_multimapped_fragments_from_gene_counts() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0368_0002);
+    let (mut ctgs, txs, qtxs) = fixture(&mut rng);
+    ctgs.push(IndexContig {
+        name: "chr3".into(),
+        seq: ctgs[0].seq.clone(),
+    });
+    let idx = VariantSplicedIndex::build(&ctgs, &[], &txs);
+    let pairs = random_pairs(&mut rng, &ctgs, &txs, 900);
+    let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
+    let run = |count_unique_only, count_drop_ambiguous| {
+        let cfg = AlignConfig {
+            count_drop_ambiguous,
+            count_unique_only,
+            ..AlignConfig::default()
+        };
+        let quant = GeneQuantIndex::build(ctgs.len(), &qtxs);
+        let mut st = PairedStreamState::with_gene_quant(&cfg, quant);
+        st.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
+        let (sum, recs) = st.finish_with_gene_quant(&idx, &cfg, &[]);
+        let per_chrom = |c: u8| -> Vec<u32> {
+            recs.iter()
+                .filter(|r| r.chrom_id == c)
+                .map(|r| r.raw_fragments)
+                .collect()
+        };
+        let chr0: u32 = per_chrom(0).iter().sum();
+        let rest = (per_chrom(1), per_chrom(2));
+        let tsv = format_gene_quant_tsv(&recs, &names);
+        ((sum.total_fragments, sum.mapped_fragments), chr0, rest, tsv)
+    };
+    let (stats, chr0, rest, tsv) = run(false, false);
+    let (u_stats, u_chr0, u_rest, _) = run(true, false);
+    assert!(
+        chr0 > 50 && rest.0.iter().sum::<u32>() > 50,
+        "{chr0} {rest:?}"
+    );
+    assert!(u_chr0 * 2 < chr0, "{u_chr0} vs {chr0}"); // some chr0 reads still align with NH = 1
+    assert_eq!((u_stats, u_rest), (stats, rest));
+    assert_eq!(run(false, true).3, tsv);
 }

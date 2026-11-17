@@ -167,6 +167,7 @@ fn summarize_long_alignments(
             end: aln.end,
             edit_distance: u8::try_from(aln.nm).unwrap_or(u8::MAX),
             is_spliced,
+            strand: crate::splicing::SpliceStrand::Unknown,
         });
     }
     let tensor = reduce_splice_shards([shard]);

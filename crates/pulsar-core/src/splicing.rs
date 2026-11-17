@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::pos_sums::PosSums;
 use crate::splicing_cohort::screen_cohort_rows;
 pub use crate::splicing_cohort::{
-    drop_unsplit_junctions, intron_jaccard_denom, recompute_cohort_beta_binomial,
+    CohortScreen, drop_unsplit_junctions, intron_jaccard_denom, recompute_cohort_beta_binomial,
 };
 pub use crate::splicing_events::{
     MutuallyExclusiveExonEvent, OutriggerEventSummary, SkippedExonEvent, extract_outrigger_se_mxe,
     logistic, logit_clamped, power_iter_svd_vec, solve_ridge_qxq,
 };
-pub use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
+pub use crate::stats::{BhPadj, benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 #[cfg(test)]
 mod reduce_tests;
@@ -31,9 +31,12 @@ const MAX_INTRON_LEN: u32 = (1 << 26) - 1;
 
 /// Canonical splice-motif strand tag (`2` bits in [`PackedJunctionKey`]).
 #[repr(u8)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub enum SpliceStrand {
     /// Unstranded or ambiguous motif (`*`).
+    #[default]
     Unknown = 0,
     /// Forward strand (`+`, e.g. `GT-AG` / `GC-AG`).
     Forward = 1,

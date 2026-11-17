@@ -616,6 +616,7 @@ mod tests {
             end,
             edit_distance: 0,
             is_spliced: false,
+            ..FragmentLocus::default()
         }
     }
 

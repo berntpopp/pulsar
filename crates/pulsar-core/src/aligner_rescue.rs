@@ -194,7 +194,8 @@ fn overhang_qual(len: usize, edits: u8) -> i32 {
 }
 
 /// Skip the de novo search if a GTF/learned hit explains the whole overhang (a partial one, e.g.
-/// `5M` onto a far annotated acceptor + `5S`, must not hide a full-length novel junction).
+/// `5M` onto a far annotated acceptor + `5S`, must not hide a full-length novel junction) with `<= 1`
+/// edit, or 0 under `junction.exact_annot` (`#365`: an exact novel site near an annotated one).
 #[inline]
 fn skip_denovo_overhang(
     ctx: &CoreContext<'_>,
@@ -210,7 +211,8 @@ fn skip_denovo_overhang(
             (0, h.r_outer)
         }
     });
-    best.is_some_and(|h| h.edits <= 1 && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
+    let max_edits = u8::from(!ctx.cfg.junction.exact_annot);
+    best.is_some_and(|h| h.edits <= max_edits && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
         || rem < 5
         || core_len < ctx.min_denovo_core
         || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + ((core_len * 3) >> 7)
@@ -361,7 +363,8 @@ fn commit_denovo_hit(
         };
         let qual = overhang_qual(len, hit.edits) - nc_rank;
         if best.is_none_or(|(bq, _)| qual > bq) {
-            hit.penalty = pen;
+            // `#365`: exact strict-canonical (penalty 2) ties a 1-mismatch annotated overhang
+            hit.penalty = pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2);
             *best = Some((qual, hit));
         }
     }
@@ -633,4 +636,65 @@ pub(crate) fn is_adapter_5p_at(read: &PackedRead2Bit, pos: usize) -> bool {
     let lo = PackedRead2Bit::slice_plane(&read.seq_lo, pos, 9);
     let hi = PackedRead2Bit::slice_plane(&read.seq_hi, pos, 9);
     (lo == 0x1CF && hi == 0x153) || (lo == 0x1E2 && hi == 0x0AA) || (lo == 0x0F1 && hi == 0x155)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CoreContext, rescue_right_overhang};
+    use crate::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
+    use crate::aligner_exec::AlignConfig;
+    use crate::seq::PackedRead2Bit;
+    use rand::{Rng, SeedableRng};
+
+    /// `#365`: annotated intron `[20_000, 30_000)`; the read splices 6 bp downstream inside a 6-mer
+    /// tandem repeat, so the annotated acceptor explains its 14 bp overhang with 1 mismatch.
+    fn right_junction(cfg: &AlignConfig) -> Option<(u32, u32)> {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x365);
+        let mut s: Vec<u8> = (0..40_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+        s[20_000..20_006].copy_from_slice(b"GTAAGT");
+        s[29_994..30_000].copy_from_slice(b"TTTCAG");
+        for k in 0..4 {
+            s[30_000 + 6 * k..30_006 + 6 * k].copy_from_slice(b"TCCTAG");
+        }
+        s[30_001] = b'G';
+        let tx = IndexTranscript {
+            chrom_id: 0,
+            strand: crate::splicing::SpliceStrand::Forward,
+            exons: vec![(19_000, 20_000), (30_000, 31_000)],
+        };
+        let ctg = IndexContig {
+            name: "c1".into(),
+            seq: s.clone(),
+        };
+        let index = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
+        let seq = [&s[19_938..20_000], &s[30_006..30_020]].concat();
+        let read = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
+        let mut err_words = [0u64; 3];
+        for i in (0..seq.len()).filter(|&i| seq[i] != s[19_938 + i]) {
+            err_words[i >> 6] |= 1 << (i & 63);
+        }
+        let ctx = CoreContext {
+            chr: index.chroms.first()?,
+            read: &read,
+            cfg,
+            chrom_id: 0,
+            is_rc: false,
+            diag: 19_938,
+            err_words,
+            alt_words: [0; 3],
+            min_denovo_core: 32,
+            far_scan: false,
+            pair_sites: true,
+            partner_bound: (0, usize::MAX),
+        };
+        rescue_right_overhang(&ctx, 0, 62).map(|h| (h.junc.0, h.junc.1))
+    }
+
+    #[test]
+    fn exact_annot_searches_de_novo_past_a_one_edit_annotated_hit() {
+        let mut cfg = AlignConfig::default();
+        assert_eq!(right_junction(&cfg), Some((20_000, 30_006)));
+        cfg.junction.exact_annot = false;
+        assert_eq!(right_junction(&cfg), Some((20_000, 30_000)));
+    }
 }

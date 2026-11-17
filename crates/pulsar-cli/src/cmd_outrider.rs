@@ -6,8 +6,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant::GeneQuantRecord;
-use pulsar_core::quant_outrider::{OutriderConfig, detect_outliers_and_aberrant_samples};
+use pulsar_core::quant_outrider::{
+    FdrMethod, OutriderConfig, OutriderNull, auto_nb_ae_latent_q,
+    detect_outliers_and_aberrant_samples,
+};
 use pulsar_core::splicing::SpliceStrand;
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -30,6 +34,28 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "--min-abs-log2fc" => cfg.min_abs_log2_fc = next_parsed(args, &mut idx, flag)?,
             "--min-median-count" => cfg.min_median_count = next_parsed(args, &mut idx, flag)?,
             "--latent-q" => cfg.latent_q = Some(next_parsed(args, &mut idx, flag)?),
+            "--null" => {
+                cfg.null = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
+                    "t" => OutriderNull::T,
+                    "nb-ae" => OutriderNull::NbAe,
+                    v => {
+                        return Err(CliError::InvalidArgs(format!(
+                            "invalid --null '{v}' (expected t | nb-ae)"
+                        )));
+                    }
+                }
+            }
+            "--fdr-method" => {
+                cfg.fdr_method = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
+                    "bh" => FdrMethod::Bh,
+                    "by" => FdrMethod::By,
+                    v => {
+                        return Err(CliError::InvalidArgs(format!(
+                            "invalid --fdr-method '{v}' (expected bh | by)"
+                        )));
+                    }
+                }
+            }
             spec => {
                 let (name, path) = spec.split_once('=').ok_or_else(|| {
                     CliError::InvalidArgs(format!("expected <sample>=<genes.tsv>, got '{spec}'"))
@@ -40,6 +66,10 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
         idx += 1;
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
+    if cfg.null == OutriderNull::NbAe && cfg.latent_q.is_some_and(|q| q > MAX_Q) {
+        let msg = format!("--latent-q must be <= {MAX_Q} with --null nb-ae");
+        return Err(CliError::InvalidArgs(msg));
+    }
     if samples.is_empty() {
         return Err(CliError::InvalidArgs(String::from(
             "need >= 1 <sample>=<genes.tsv>",
@@ -110,6 +140,32 @@ fn parse_genes_tsv(text: &str, chroms: &mut Vec<String>) -> Result<Vec<GeneQuant
     Ok(out)
 }
 
+/// `--null nb-ae` without `--latent-q`: choose `q` automatically, log it, and set it in `cfg` (the
+/// aberrant-sample refit reuses it). Returns the `<out>.latent_q.tsv` row.
+#[expect(clippy::print_stderr, reason = "user-facing log of the chosen q")]
+fn resolve_latent_q(cohort: &[Vec<GeneQuantRecord>], cfg: &mut OutriderConfig) -> Option<String> {
+    if let Some(q) = cfg.latent_q {
+        return Some(format!("{q}\tcli\n"));
+    }
+    if cfg.null != OutriderNull::NbAe {
+        return None;
+    }
+    let c = auto_nb_ae_latent_q(cohort, cfg)?;
+    let tried: Vec<String> = c
+        .scores
+        .iter()
+        .map(|(q, a)| format!("q{q}={a:.4}"))
+        .collect();
+    let how = format!(
+        "Gavish-Donoho rank {}; injected-outlier AUPRC {}",
+        c.gd_rank,
+        tried.join(" ")
+    );
+    eprintln!("pulsar outrider: nb-ae latent q = {} (auto: {how})", c.q);
+    cfg.latent_q = Some(c.q);
+    Some(format!("{}\tauto ({how})\n", c.q))
+}
+
 pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     let mut chroms = Vec::new();
     let mut cohort = Vec::with_capacity(a.samples.len());
@@ -122,7 +178,9 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
             other => other,
         })?);
     }
-    let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &a.cfg);
+    let mut cfg = a.cfg;
+    let q_line = resolve_latent_q(&cohort, &mut cfg);
+    let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &cfg);
     let mut out = String::from("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr\n");
     for c in &calls {
         let name = a.samples.get(c.sample_idx).map_or("?", |s| s.0.as_str());
@@ -141,6 +199,12 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     let mut path = a.out.clone().into_os_string();
     path.push(".aberrant.tsv");
     fs::write(path, bad)?;
+    // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
+    if let Some(line) = q_line {
+        let mut path = a.out.clone().into_os_string();
+        path.push(".latent_q.tsv");
+        fs::write(path, format!("latent_q\tsource\n{line}"))?;
+    }
     Ok(())
 }
 
@@ -190,6 +254,22 @@ mod tests {
             "{got:?}"
         );
         assert_eq!(c.latent_q, Some(4));
+        assert_eq!(c.null, OutriderNull::NbAe, "nb-ae is the default");
+        assert!(err(&["--null", "nb-ml", "-o", "o", "a=a.tsv"]).contains("invalid --null"));
+        assert_eq!(c.fdr_method, FdrMethod::Bh);
+        let t = parse_outrider_args(&args(&[
+            "--null",
+            "t",
+            "--fdr-method",
+            "by",
+            "-o",
+            "o",
+            "a=a.tsv",
+        ]));
+        assert_eq!(
+            t.ok().map(|a| (a.cfg.null, a.cfg.fdr_method)),
+            Some((OutriderNull::T, FdrMethod::By))
+        );
     }
 
     #[test]
@@ -199,6 +279,14 @@ mod tests {
         assert!(err(&["-o", "o.tsv", "--max-fdr", "x"]).contains("invalid --max-fdr"));
         assert!(err(&["-o", "o.tsv", "--latent-q", "-1"]).contains("invalid --latent-q"));
         assert!(err(&["-o", "o.tsv", "--min-median-count"]).contains("missing path after"));
+        assert!(err(&["-o", "o.tsv", "--null", "nb"]).contains("invalid --null 'nb'"));
+        let q32 = ["--latent-q", "32", "-o", "o", "a=a.tsv", "--null", "t"];
+        assert!(err(&q32[..5]).contains("--latent-q must be <= 31 with --null nb-ae"));
+        assert!(
+            parse_outrider_args(&args(&q32)).is_ok(),
+            "the t null ignores q"
+        );
+        assert!(err(&["-o", "o.tsv", "--fdr-method", "x"]).contains("invalid --fdr-method 'x'"));
         let bad_spec = err(&["-o", "o.tsv", "a.tsv"]);
         assert!(bad_spec.contains("expected <sample>=<genes.tsv>, got 'a.tsv'"));
     }
@@ -278,5 +366,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(m1.contains("missing.genes.tsv"), "{m1}");
         assert!(m2.contains("bad.genes.tsv") && m2.contains("'abc'"), "{m2}");
+    }
+
+    #[test]
+    fn latent_q_row_records_cli_q_and_skips_the_t_default() {
+        let mut cfg = OutriderConfig {
+            latent_q: Some(7),
+            null: OutriderNull::NbAe,
+            ..OutriderConfig::default()
+        };
+        assert_eq!(resolve_latent_q(&[], &mut cfg).as_deref(), Some("7\tcli\n"));
+        let mut t = OutriderConfig {
+            null: OutriderNull::T,
+            ..OutriderConfig::default()
+        };
+        assert_eq!(resolve_latent_q(&[], &mut t), None);
+        // nb-ae without --latent-q and no testable cohort: nothing chosen, q stays unset.
+        cfg.latent_q = None;
+        assert_eq!(resolve_latent_q(&[], &mut cfg), None);
+        assert_eq!(cfg.latent_q, None);
     }
 }

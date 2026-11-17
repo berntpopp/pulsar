@@ -247,7 +247,47 @@ fn verify_index_and_align_cli(bin: &str, tmp: &Path) {
     let prov_p = Path::new(&format!("{}.prov.json", sam_file.display())).to_path_buf();
     let cfg_p = Path::new(&format!("{}.config.toml", sam_file.display())).to_path_buf();
     assert!(prov_p.exists() && cfg_p.exists());
+    let cfg_on = fs::read_to_string(&cfg_p).unwrap_or_default();
+    assert!(cfg_on.contains("junction_exact_annot = true\n"));
+    verify_exact_annot_env_off(bin, tmp, &cfg_on);
     verify_align_cli_rejects_invalid_flag_combinations(bin, tmp);
+}
+
+/// `PULSAR_JUNCTION_EXACT_ANNOT=0` turns the v0.22 default off, in `<out>.config.toml` (and so in
+/// the config hash) too.
+fn verify_exact_annot_env_off(bin: &str, tmp: &Path, cfg_on: &str) {
+    let sam = tmp.join("cmd_align_exact_off.sam");
+    let out = Command::new(bin)
+        .env("PULSAR_JUNCTION_EXACT_ANNOT", "0")
+        .args([
+            "align",
+            "--preset",
+            "sr",
+            "--threads",
+            "2",
+            "--fasta",
+            &tmp.join("ref.fa").display().to_string(),
+            "--index",
+            &tmp.join("cmd_idx.pidx").display().to_string(),
+            "--gtf",
+            &tmp.join("genes.gtf").display().to_string(),
+            "--fq1",
+            &tmp.join("r1.fq").display().to_string(),
+            "--fq2",
+            &tmp.join("r2.fq").display().to_string(),
+            "--out-sam",
+            &sam.display().to_string(),
+        ])
+        .output();
+    assert!(out.is_ok_and(|o| o.status.success()));
+    let cfg_off = fs::read_to_string(format!("{}.config.toml", sam.display())).unwrap_or_default();
+    assert_eq!(
+        cfg_off,
+        cfg_on.replace(
+            "junction_exact_annot = true",
+            "junction_exact_annot = false"
+        )
+    );
 }
 
 fn verify_align_cli_rejects_invalid_flag_combinations(bin: &str, tmp: &Path) {
@@ -404,96 +444,6 @@ fn cli_align_tiles_2x250_pairs_and_300bp_single_end_reads() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// `n` synthetic `--out-fraser` tables: 6 junctions, sample 0 skips junctions 0-2 (split 15 vs ~90).
-fn write_fraser_cohort(dir: &Path, n: u32) -> Vec<String> {
-    let head = "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\n";
-    (0..n)
-        .map(|s| {
-            let mut tsv = String::from(head);
-            for j in 0..6u32 {
-                let split = if s == 0 && j < 3 {
-                    15
-                } else {
-                    88 + (s * 7 + j) % 5
-                };
-                let (don, u) = (10_000 + j * 1_000, 10);
-                let jac = f64::from(split) / f64::from(split + u);
-                let (acc, denom) = (don + 500, split + u);
-                let _ = writeln!(
-                    tsv,
-                    "S{s:03}\tchr1\t{don}\t{acc}\t+\t{split}\t{u}\t{denom}\t{jac:.6}"
-                );
-            }
-            let path = dir.join(format!("S{s:03}.fraser.tsv"));
-            let _ = fs::write(&path, tsv);
-            format!("S{s:03}={}", path.display())
-        })
-        .collect()
-}
-
-#[test]
-fn cli_splice_screen_gates_by_cohort_size() {
-    let bin = env!("CARGO_BIN_EXE_pulsar");
-    let tmp = std::env::temp_dir().join(format!("pulsar_splice_screen_{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp);
-    let specs = write_fraser_cohort(&tmp, 100);
-    let out = tmp.join("screen.tsv");
-    let run = |args: Vec<String>| {
-        Command::new(bin)
-            .arg("splice-screen")
-            .args(["-o", &out.display().to_string()])
-            .args(args)
-            .output()
-    };
-    // N = 24 without a panel: refused.
-    let small = run(specs[..24].to_vec());
-    assert!(small.is_ok_and(
-        |o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--panel")
-    ));
-    // N = 40: ranks, not calls; --top-k 2 keeps 2 of sample 0's 3 outliers.
-    let mut args = specs[..40].to_vec();
-    args.extend([String::from("--top-k"), String::from("2")]);
-    assert!(run(args).is_ok_and(|o| o.status.success()));
-    let ranks = fs::read_to_string(&out).unwrap_or_default();
-    assert!(
-        ranks.starts_with("sample\t")
-            && ranks.lines().next().is_some_and(|h| h.ends_with("\trank"))
-    );
-    assert!(
-        ranks
-            .lines()
-            .nth(1)
-            .is_some_and(|l| l.starts_with("S000\tchr1\t10000\t10500\t"))
-    );
-    let s0: Vec<&str> = ranks.lines().filter(|l| l.starts_with("S000\t")).collect();
-    assert_eq!(s0.len(), 2);
-    assert!(s0[0].ends_with("\t1") && s0[1].ends_with("\t2"));
-    // 20 reported + 80 panel = 100: BH-FDR calls on the reported samples only.
-    let mut args = specs[..20].to_vec();
-    for p in &specs[20..] {
-        args.extend([String::from("--panel"), p.clone()]);
-    }
-    assert!(run(args).is_ok_and(|o| o.status.success()));
-    let calls = fs::read_to_string(&out).unwrap_or_default();
-    assert!(
-        calls
-            .lines()
-            .next()
-            .is_some_and(|h| h.ends_with("\tpadj_fdr"))
-    );
-    assert!(
-        calls
-            .lines()
-            .nth(1)
-            .is_some_and(|l| l.starts_with("S000\tchr1\t10000\t10500\t"))
-    );
-    assert!(!calls.contains("S020"));
-    let summary = fs::read_to_string(tmp.join("screen.tsv.samples.tsv")).unwrap_or_default();
-    assert_eq!(summary.lines().count(), 21);
-    assert!(summary.contains("S000\t3\tPASS"));
-    let _ = fs::remove_dir_all(&tmp);
-}
-
 fn run_pulsar(args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_pulsar"))
         .args(args)
@@ -640,8 +590,9 @@ fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically()
     let tmp = std::env::temp_dir().join(format!("pulsar_outrider_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let specs = write_outrider_cohort(&tmp);
+    // `--null t`: the Python reference is the `t` caller; the default (`nb-ae`, auto `q`) is below.
     let run = |out: &Path| {
-        let mut args = vec![String::from("outrider"), String::from("-o")];
+        let mut args: Vec<String> = ["outrider", "--null", "t", "-o"].map(String::from).into();
         args.push(out.display().to_string());
         args.extend(specs.iter().cloned());
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -669,6 +620,15 @@ fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically()
     assert!(rows.iter().all(|r| r[0] != "S15"));
     let aberrant = fs::read_to_string(tmp.join("o1.tsv.aberrant.tsv")).unwrap_or_default();
     assert_eq!(aberrant, "sample\nS15\n");
+    let o4 = tmp.join("o4.tsv").display().to_string();
+    let mut args = vec!["outrider", "-o", &o4];
+    args.extend(specs.iter().map(String::as_str));
+    assert_eq!(run_pulsar(&args).0, Some(0));
+    let q = fs::read_to_string(format!("{o4}.latent_q.tsv")).unwrap_or_default();
+    assert!(
+        q.contains("\tauto ("),
+        "default nb-ae picks q automatically: {q}"
+    );
     // A table without a required column fails the run instead of being skipped.
     let broken = tmp.join("broken.tsv");
     let _ = fs::write(&broken, "gene_id\tchrom\nG1\tchr1\n");

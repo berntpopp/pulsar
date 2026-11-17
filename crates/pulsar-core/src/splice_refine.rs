@@ -16,6 +16,7 @@ use crate::aligner_long_cigar::{
     count_exact, is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar, resize_span,
     sync_junction_anchors,
 };
+use crate::fusion_flank::partner_flanks_similar;
 use crate::splice_motif::{
     find_exon_b_q_offset, insert_microexon_into_aln, scan_intron_for_microexon,
 };
@@ -528,6 +529,11 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     alignments: &[Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
+    // Partners are annotated genes: without the annotation bonus a spliced partner segment loses
+    // to its processed pseudogene or falls below the `MAPQ` 20 gate (RPS27, #364/#365).
+    let mut cfg = *cfg;
+    cfg.junction.neutral_rank = false;
+    let cfg = &cfg;
     let supp_hits: Vec<(usize, usize, usize, bool, LongReadAlignment)> = reads
         .par_iter()
         .zip(alignments.par_iter())
@@ -617,20 +623,17 @@ pub(crate) fn classify_supplementary_split(
     }
     let bp_supp = [supp.start, supp.end][usize::from(supp.is_rc != is_head)];
     let (bp_a, bp_b) = [(primary.end, bp_supp), (bp_supp, primary.start)][usize::from(is_head)];
-    if supp.chrom_id != primary.chrom_id || supp.is_rc || bp_b.abs_diff(bp_a) > 500_000 {
-        let chr_b = index
-            .chroms
-            .get(usize::from(supp.chrom_id))
-            .map_or("chr?", |c| c.name.as_str());
-        let st_c = ['+', '-'][usize::from(actual_supp_rc)];
+    // Junction ends in the primary-forward frame (the supplementary may be reverse-complemented).
+    let (p_end, s_end) = (
+        (primary.chrom_id, [bp_a, bp_b][usize::from(is_head)], false),
+        (supp.chrom_id, bp_supp, supp.is_rc),
+    );
+    let (end_a, end_b) = [(p_end, s_end), (s_end, p_end)][usize::from(is_head)];
+    if (supp.chrom_id != primary.chrom_id || supp.is_rc || bp_b.abs_diff(bp_a) > 500_000)
+        && !partner_flanks_similar(index, end_a, end_b)
+    {
         let lead = [split_q, 0][usize::from(is_head)] + supp_lead;
-        let tail = seq_len.saturating_sub(lead + m);
-        let (l_c, r_c) = [(lead, tail), (tail, lead)][usize::from(supp.is_rc)];
-        let (mut ls, mut rs) = (format!("{l_c}S"), format!("{r_c}S"));
-        ls.truncate(usize::from(l_c > 0) * ls.len());
-        rs.truncate(usize::from(r_c > 0) * rs.len());
-        let (pos_b, mq) = (supp.start + 1, supp.mapq);
-        let sa_tag = format!("SA:Z:{chr_b},{pos_b},{st_c},{ls}{m}M{rs},{mq},0;");
+        let sa_tag = supp_sa_tag(index, supp, actual_supp_rc, (lead, seq_len, m));
         let st = |rc: bool| [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(rc)];
         fusions.push(FusionCandidate {
             read_idx: r_idx,
@@ -644,6 +647,27 @@ pub(crate) fn classify_supplementary_split(
             sa_tag,
         });
     }
+}
+
+/// `SA:Z` tag of the supplementary part of a read: `lead` query bases before its `m` aligned ones.
+fn supp_sa_tag(
+    index: &VariantSplicedIndex,
+    supp: &LongReadAlignment,
+    actual_supp_rc: bool,
+    (lead, seq_len, m): (usize, usize, usize),
+) -> String {
+    let chr_b = index
+        .chroms
+        .get(usize::from(supp.chrom_id))
+        .map_or("chr?", |c| c.name.as_str());
+    let st_c = ['+', '-'][usize::from(actual_supp_rc)];
+    let tail = seq_len.saturating_sub(lead + m);
+    let (l_c, r_c) = [(lead, tail), (tail, lead)][usize::from(supp.is_rc)];
+    let (mut ls, mut rs) = (format!("{l_c}S"), format!("{r_c}S"));
+    ls.truncate(usize::from(l_c > 0) * ls.len());
+    rs.truncate(usize::from(r_c > 0) * rs.len());
+    let (pos_b, mq) = (supp.start + 1, supp.mapq);
+    format!("SA:Z:{chr_b},{pos_b},{st_c},{ls}{m}M{rs},{mq},0;")
 }
 
 fn is_low_complexity_tail(seq: &[u8]) -> bool {

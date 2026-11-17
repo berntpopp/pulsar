@@ -2,6 +2,8 @@
 //! (`+2` match, `-4` mismatch, `-6` gap open, `-2` gap extend), returning per-column ops
 //! (`0` diagonal, `1` insertion, `2` deletion).
 
+use crate::aligner_long_nw_simd::{deletion_chunks, fill_row};
+
 /// Align `qm` to `tm` in a band around the main diagonal; adds the end score to `dp_score`.
 pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
     let (rows, cols) = (qm.len(), tm.len());
@@ -56,7 +58,7 @@ pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec
     trace_spliced_nw_ops((rows, cols), (&tb, &c_los, b_stride))
 }
 
-struct Row {
+pub(crate) struct Row {
     q: u8,
     prefer_ins: bool,
     prev_lo: usize,
@@ -65,29 +67,95 @@ struct Row {
 
 /// Cells `max(c_lo, 1)..=c_hi` of one row: on equal scores insertion beats a diagonal only when
 /// extending an insertion or `prefer_ins`, and a diagonal beats a deletion unless it extends one.
-fn fill_row(
+/// Two passes with the same result: the diagonal/insertion choice depends only on the previous
+/// row (a branch-free loop the compiler vectorises), then a deletion overrides it where it wins.
+/// Inlined into the AVX2 copy in `aligner_long_nw_simd` (same code, wider vectors).
+#[expect(
+    clippy::inline_always,
+    reason = "multiversioned by its AVX2 target_feature caller"
+)]
+#[inline(always)]
+pub(crate) fn fill_row_body(
     row: &Row,
     (prev_dp, curr_dp): (&[i32], &mut [i32]),
     (prev_tb, row_tb): (&[u8], &mut [u8]),
     (tm, c_hi): (&[u8], usize),
 ) {
-    let (c0, b_stride) = (row.c_lo.max(1), prev_tb.len().min(row_tb.len()));
-    let (mut left, mut was_del) = (curr_dp[c0 - 1], false); // cell c0 - 1 is never a deletion
-    for c in c0..=c_hi {
-        let sub = prev_dp[c - 1] + if row.q == tm[c - 1] { 2 } else { -4 };
-        let was_ins =
-            c >= row.prev_lo && c - row.prev_lo < b_stride && prev_tb[c - row.prev_lo] == 1;
-        let ins = prev_dp[c] - if was_ins { 2 } else { 6 };
-        let del = left - if was_del { 2 } else { 6 };
-        let (v, dir) = if ins >= del && (ins > sub || (ins == sub && (was_ins || row.prefer_ins))) {
-            (ins, 1)
-        } else if sub > del || (sub == del && !was_del) {
-            (sub, 0)
-        } else {
-            (del, 2)
-        };
-        (curr_dp[c], row_tb[c - row.c_lo]) = (v, dir);
-        (left, was_del) = (v, dir == 2);
+    let c0 = row.c_lo.max(1);
+    // Previous-row ops exist for `prev_lo..prev_lo + b_stride` (`prev_lo <= c_lo` as the band
+    // centre never moves left); cells past that read "not an insertion", like the bounds check.
+    let tb_end = (c_hi + 1).min(row.prev_lo + prev_tb.len()).max(c0);
+    let ins_ops = prev_tb.get(c0.saturating_sub(row.prev_lo)..tb_end.saturating_sub(row.prev_lo));
+    let row_tb = &mut row_tb[..=c_hi - row.c_lo];
+    let cells = (c0..c_hi + 1, c0 - row.c_lo);
+    diag_or_ins(
+        row,
+        (prev_dp, &mut *curr_dp, &mut *row_tb),
+        tm,
+        cells,
+        ins_ops.unwrap_or(&[]),
+    );
+    let curr_dp = &mut curr_dp[..=c_hi];
+    let (c, extend) = deletion_chunks(curr_dp, row_tb, (c0, row.c_lo));
+    apply_deletions(curr_dp, row_tb, (c, row.c_lo), extend);
+}
+
+/// Best of diagonal and insertion for cells `range` (`tb_off` = `range.start - c_lo`); a cell
+/// extends an insertion when its `ins_ops` entry is `1` (`ins_ops` empty: never).
+#[expect(
+    clippy::inline_always,
+    reason = "vectorised inside the AVX2 `fill_row` copy"
+)]
+#[inline(always)]
+fn diag_or_ins(
+    row: &Row,
+    (prev_dp, curr_dp, row_tb): (&[i32], &mut [i32], &mut [u8]),
+    tm: &[u8],
+    (range, tb_off): (std::ops::Range<usize>, usize),
+    ins_ops: &[u8],
+) {
+    let (lo, hi) = (range.start, range.end);
+    let n = hi - lo;
+    let (v, dirs) = (&mut curr_dp[lo..hi], &mut row_tb[tb_off..tb_off + n]);
+    let (diag, up, t) = (
+        &prev_dp[lo - 1..hi - 1],
+        &prev_dp[lo..hi],
+        &tm[lo - 1..hi - 1],
+    );
+    let pick = |i: usize, was_ins: bool| {
+        let sub = diag[i] + if row.q == t[i] { 2 } else { -4 };
+        let ins = up[i] - if was_ins { 2 } else { 6 };
+        let take_ins = ins > sub || (ins == sub && (was_ins || row.prefer_ins));
+        if take_ins { (ins, 1) } else { (sub, 0) }
+    };
+    let k = ins_ops.len().min(n);
+    for (i, &op) in ins_ops[..k].iter().enumerate() {
+        (v[i], dirs[i]) = pick(i, op == 1);
+    }
+    for i in k..n {
+        (v[i], dirs[i]) = pick(i, false);
+    }
+}
+
+/// Deletions from the left: an opening one (`-6`) wins only when strictly better than the
+/// cell's diagonal/insertion pick; an extending one (`-2`) also wins a tie with a diagonal.
+/// Cells from `c` on; `extend`: cell `c - 1` is a deletion. Also the SIMD scan's oracle.
+pub(crate) fn apply_deletions(
+    curr_dp: &mut [i32],
+    row_tb: &mut [u8],
+    (mut c, c_lo): (usize, usize),
+    mut extend: bool,
+) {
+    while c < curr_dp.len() {
+        let mut del = curr_dp[c - 1] - if extend { 2 } else { 6 };
+        while del > curr_dp[c] || (extend && del == curr_dp[c] && row_tb[c - c_lo] == 0) {
+            (curr_dp[c], row_tb[c - c_lo]) = (del, 2);
+            (c, del, extend) = (c + 1, del - 2, true);
+            if c == curr_dp.len() {
+                return;
+            }
+        }
+        (c, extend) = (c + 1, false);
     }
 }
 
@@ -188,25 +256,75 @@ mod tests {
         q
     }
 
+    /// A target and read pair: random, noisy copy, spliced (an "intron" of the target missing
+    /// from the read, or extra sequence in the read), or tie-heavy repeats.
+    fn fuzz_case(rng: &mut ChaCha8Rng, i: usize) -> (Vec<u8>, Vec<u8>) {
+        let n = rng.gen_range(1..[40, 400, 1500][i % 3]);
+        let alphabet: &[u8] = if i % 4 == 3 { b"ACac" } else { b"ACGTacgtN" };
+        let tgt: Vec<u8> = (0..n)
+            .map(|_| alphabet[rng.gen_range(0..alphabet.len())])
+            .collect();
+        let rate = rng.gen_range(0..150);
+        let read = match rng.gen_range(0..10) {
+            0 => (0..rng.gen_range(1..n + 300))
+                .map(|_| b"ACGT"[rng.gen_range(0..4)])
+                .collect(),
+            1 | 2 => {
+                let (a, b) = (rng.gen_range(0..n), rng.gen_range(0..n));
+                let (lo, hi) = (a.min(b), a.max(b));
+                let mut spliced = tgt[..lo].to_vec();
+                if rng.gen_bool(0.5) {
+                    spliced.extend((0..hi - lo).map(|_| b"ACGT"[rng.gen_range(0..4)]));
+                    spliced.extend_from_slice(&tgt[lo..]);
+                } else {
+                    spliced.extend_from_slice(&tgt[hi..]);
+                }
+                mutate(rng, &spliced, rate >> 2)
+            }
+            _ => mutate(rng, &tgt, rate),
+        };
+        (read, tgt)
+    }
+
     #[test]
     fn row_loop_matches_the_per_cell_loop() {
         let mut rng = ChaCha8Rng::seed_from_u64(31);
-        for i in 0..400 {
-            let n = rng.gen_range(1..[40, 400, 1500][i % 3]);
-            let tgt: Vec<u8> = (0..n).map(|_| b"ACGTacgtN"[rng.gen_range(0..9)]).collect();
-            let read = if rng.gen_bool(0.1) {
-                (0..rng.gen_range(1..n + 300))
-                    .map(|_| b"ACGT"[rng.gen_range(0..4)])
-                    .collect()
-            } else {
-                let rate = rng.gen_range(0..150);
-                mutate(&mut rng, &tgt, rate)
-            };
+        for i in 0..800 {
+            let (read, tgt) = fuzz_case(&mut rng, i);
             let mut score = rng.gen_range(-50..50);
             let mut oracle = score;
             let ops = banded_spliced_nw(&read, &tgt, &mut score);
             assert_eq!(ops, per_cell(&read, &tgt, &mut oracle), "case {i}");
             assert_eq!(score, oracle, "case {i}");
         }
+    }
+
+    /// Micro-benchmark (`cargo test --release -p pulsar-core --lib nw_ns_per_cell -- --ignored
+    /// --nocapture`): 1.5 kb noisy reads, approximate ns per band cell.
+    #[test]
+    #[ignore = "timing only"]
+    fn nw_ns_per_cell() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let cases: Vec<(Vec<u8>, Vec<u8>)> = (0..300)
+            .map(|_| {
+                let tgt: Vec<u8> = (0..1500).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+                (mutate(&mut rng, &tgt, 30), tgt)
+            })
+            .collect();
+        let cells: usize = cases
+            .iter()
+            .map(|(q, t)| q.len() * (2 * (q.len().abs_diff(t.len()) + 64).max(128) + 1))
+            .sum();
+        let (mut best, mut sink) = (f64::MAX, 0i32);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for (q, t) in &cases {
+                sink += i32::from(banded_spliced_nw(q, t, &mut sink)[0]);
+            }
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        #[expect(clippy::cast_precision_loss, reason = "timing report")]
+        let ns = best * 1e9 / cells as f64;
+        println!("banded_spliced_nw: {ns:.3} ns/cell ({cells} cells, sink {sink})");
     }
 }

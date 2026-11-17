@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
+use crate::fmath;
 use crate::quant::{GeneEntry, GeneQuantIndex};
 use crate::splicing::{Fraser2CohortOutlier, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand};
 use crate::stats::ln_choose;
@@ -166,7 +167,7 @@ fn motif_pos_log2(is_d: bool, m_idx: usize, ob: u8) -> f64 {
             _ => [0.22, 0.23, 0.20, 0.35][bi],
         }
     };
-    (p / 0.25).log2()
+    fmath::log2(p / 0.25)
 }
 
 fn pwm_delta(s: &[u8], (sp, st): (u32, SpliceStrand), (vp, a): (u32, &[u8]), d: bool) -> f64 {
@@ -341,7 +342,7 @@ pub fn exact_hypergeometric_cosegregation_p(n_coh: u32, n_car: u32, n_out: u32, 
         ln_choose(n_coh, n_out),
     );
     (k_min..=k_max)
-        .map(|k| (ln_choose(n_car, k) + ln_choose(n_coh - n_car, n_out - k) - ln_d).exp())
+        .map(|k| fmath::exp(ln_choose(n_car, k) + ln_choose(n_coh - n_car, n_out - k) - ln_d))
         .sum::<f64>()
         .clamp(0.0, 1.0)
 }
@@ -477,7 +478,7 @@ fn score_cand(
     let rf = (f64::from(cr) / f64::from(t.0.2.max(1))).clamp(0.0, 1.0);
     let (mech, dist, pwm) = classify_cand(t.0, cand, gene, st);
     let sv_b = f64::from(u8::from(mech == CisExonDeletingSv) * 4);
-    let lo = (-p.clamp(1e-300, 1.0).ln() + pwm.abs() * 0.5 + sv_b) * rf.max(0.1);
+    let lo = (-fmath::ln(p.clamp(1e-300, 1.0)) + pwm.abs() * 0.5 + sv_b) * rf.max(0.1);
     Some(((mech, dist, pwm), (p, rf, lo)))
 }
 
