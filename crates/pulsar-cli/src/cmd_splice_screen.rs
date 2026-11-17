@@ -14,16 +14,18 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_core::outrider_ae::MAX_Q;
-use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{
     BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
     PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
-use pulsar_core::splicing_ae::{SpliceAeConfig, screen_bb_ae};
+use pulsar_core::splicing_ae::SpliceAeConfig;
 use pulsar_io::partial_file::{PartialFile, write_output};
 
 use crate::{CliError, next_arg_path, next_parsed};
+
+#[path = "cmd_splice_screen_ae.rs"]
+mod ae;
+use ae::{bb_ae_cells, bb_ae_opts};
 
 /// Smallest cohort (reported + panel) that gets any output; below it the null is uncalibrated.
 const MIN_RANK_N: usize = 25;
@@ -102,30 +104,6 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
         all,
         bb_ae: bb_ae_opts(&null, ae, fdr.as_deref())?,
     })
-}
-
-/// `--null loo-bb | bb-ae`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
-fn bb_ae_opts(
-    null: &str,
-    mut ae: SpliceAeConfig,
-    fdr: Option<&str>,
-) -> Result<Option<SpliceAeConfig>, CliError> {
-    let bad = |m: &str| Err(CliError::InvalidArgs(m.to_owned()));
-    match null {
-        "loo-bb" if ae.latent_q.is_none() && fdr.is_none() => return Ok(None),
-        "loo-bb" => return bad("--latent-q and --fdr-method need --null bb-ae"),
-        "bb-ae" => {}
-        _ => return bad("invalid --null (expected loo-bb | bb-ae)"),
-    }
-    ae.fdr_method = match fdr {
-        None | Some("by") => FdrMethod::By,
-        Some("bh") => FdrMethod::Bh,
-        Some(_) => return bad("invalid --fdr-method (expected bh | by)"),
-    };
-    if ae.latent_q.is_some_and(|q| q == 0 || q > MAX_Q) {
-        return bad(&format!("--latent-q must be in 1..={MAX_Q}"));
-    }
-    Ok(Some(ae))
 }
 
 pub(crate) fn screen_mode(n: usize) -> Result<Mode, CliError> {
@@ -366,40 +344,6 @@ impl AllCell {
     }
 }
 
-/// `--null bb-ae` cells to print: `padj <= max_fdr` and `|dJ| >= min` under `cfg` (every tested
-/// cell with `--all`), and in rank mode the `top_k` smallest-`p` cells per sample.
-#[expect(clippy::print_stderr, reason = "user-facing log of the bb-ae fit")]
-fn bb_ae_cells(
-    a: &SpliceScreenArgs,
-    ae: &SpliceAeConfig,
-    cohort: &[Vec<Fraser2JaccardRow>],
-    cfg: &Fraser2OutlierConfig,
-    mode: Mode,
-) -> Vec<Fraser2CohortOutlier> {
-    let res = screen_bb_ae(cohort, cfg, ae, a.samples.len());
-    let how = res.q_choice.as_ref().map_or_else(
-        || String::from("--latent-q"),
-        |c| format!("Gavish-Donoho {}, injected AUPRC {:?}", c.gd_rank, c.scores),
-    );
-    eprintln!(
-        "pulsar splice-screen: bb-ae q = {} ({how}), {} junctions, {} rounds, {} tested cells",
-        res.q,
-        res.junctions,
-        res.rounds,
-        res.cells.len()
-    );
-    let mut cells = res.cells;
-    cells.retain(|c| c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard);
-    if mode == Mode::Rank && !a.all {
-        let mut seen = vec![0usize; a.samples.len()];
-        cells.retain(|c| {
-            seen[c.sample_idx] += 1;
-            seen[c.sample_idx] <= a.top_k
-        });
-    }
-    cells
-}
-
 /// `--all` without holding every cell: pass 1 keeps only each tested cell's `p` (BH needs the
 /// whole family; one sweep), pass 2 rescores `batch` samples at a time and writes them in the materialised
 /// (sample, `p`, junction) order with `padj` looked up from pass 1.
@@ -496,10 +440,11 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         chroms: &chroms,
         padj: mode == Mode::Calls || a.all,
     };
-    let ae_cells = a.bb_ae.map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode));
     let per_sample = with_output(&a.out, |w| {
         fmt.header(w)?;
         let mut per_sample = vec![0usize; a.samples.len()];
+        // fitted after the output is open, so a bad `-o` fails before the fit
+        let ae_cells = a.bb_ae.map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode));
         if a.all && ae_cells.is_none() {
             write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
             return Ok(per_sample);
@@ -524,6 +469,7 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulsar_core::quant_outrider::FdrMethod;
 
     #[test]
     fn splice_screen_drops_junctions_without_split_reads_in_any_sample() {

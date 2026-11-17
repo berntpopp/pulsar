@@ -16,10 +16,14 @@
 //! weight `n mu (1 - mu) / (1 + (n - 1) rho)`, step halving on the exact loss), the per-sample step
 //! of `h_j` (re-centred into `b`, as in `outrider_ae`), and the per-junction ML `rho_i` (golden
 //! section on `ln rho` in `[1e-5, 0.99]`). `q`: Gavish-Donoho rank of the centred logits, then the
-//! injected-outlier search of [`crate::outrider_qsel`] over `{GD - 1, GD, GD + 1}`.
+//! injected-outlier search of [`crate::outrider_qsel`] over `{GD - 1, GD, GD + 1}` (GD is kept when
+//! within `0.005` AUPRC of the best: the search scores are noisy). Rounds stop at `ROUNDS` or when
+//! the total loss moves by less than `1e-5` nats per observed cell.
 //!
 //! Cells with `n >= min_coverage` are tested with the exact two-sided beta-binomial `p` against the
-//! fitted `(mu_ij, rho_i)`; `padj` is BH or BY within each sample. Deterministic: parallel over
+//! fitted `(mu_ij, rho_i)`; `padj` is BH or BY within each sample; `delta = k / n - mu`.
+//! Every tested cell is held for the per-sample FDR (about 104 B per cell, ~1.5 GB at 15 M cells),
+//! also with `--all`. Deterministic: parallel over
 //! junctions or samples, reductions in a fixed order.
 
 use rand::{Rng, SeedableRng};
@@ -47,7 +51,10 @@ pub const MIN_SPLIT_ONE: f64 = 20.0;
 /// Junction filter: 25 % quantile of the denominator.
 pub const MIN_Q25_DENOM: f64 = 10.0;
 const RHO: (f64, f64) = (1e-5, 0.99);
-const TOL: f64 = 1e-4;
+/// Stop when the total loss changes by less than this per observed cell (nats).
+const TOL_PER_CELL: f64 = 1e-5;
+/// Injected-outlier AUPRC margin within which the Gavish-Donoho rank is kept (search noise).
+const Q_TIE: f64 = 5e-3;
 const GOLDEN_STEPS: usize = 24;
 const INJECT_FREQ: f64 = 1e-2;
 
@@ -67,11 +74,27 @@ pub struct BbAeFit {
 }
 
 /// Options of the `bb-ae` screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpliceAeConfig {
     /// Fixed latent dimension; `None` = Gavish-Donoho + injected-outlier search.
     pub latent_q: Option<usize>,
+    /// Per-sample adjustment (default BY, as FRASER).
     pub fdr_method: FdrMethod,
+}
+
+impl Default for SpliceAeConfig {
+    fn default() -> Self {
+        Self {
+            latent_q: None,
+            fdr_method: FdrMethod::By,
+        }
+    }
+}
+
+/// Latent dimension actually fitted for `q` with `samples` samples: `[1, min(MAX_Q, samples - 2)]`.
+#[must_use]
+pub fn effective_q(q: usize, samples: usize) -> usize {
+    q.min(MAX_Q).min(samples.saturating_sub(2)).max(1)
 }
 
 /// Tested cells of the reported samples, sorted by (sample, `p`, junction), and fit diagnostics.
@@ -276,9 +299,12 @@ fn update_rho(m: &mut Model, c: &JunctionCounts) -> f64 {
 #[must_use]
 pub fn fit_bb_autoencoder(c: &JunctionCounts, q: usize) -> BbAeFit {
     let n = c.n.first().map_or(0, Vec::len);
-    let q = q.min(MAX_Q).min(n.saturating_sub(2)).max(1);
+    let q = effective_q(q, n);
     let (xc, bias) = centred_logit(c);
     let (latent, decoder) = pca_init(&xc, n, q);
+    drop(xc);
+    #[expect(clippy::cast_precision_loss, reason = "cell count fits in f64")]
+    let tol = TOL_PER_CELL * c.n.iter().flatten().filter(|&&v| v > 0.0).count().max(1) as f64;
     let mut m = Model {
         h: latent,
         d: decoder,
@@ -291,7 +317,7 @@ pub fn fit_bb_autoencoder(c: &JunctionCounts, q: usize) -> BbAeFit {
         update_decoder(&mut m, c);
         update_latent(&mut m, c);
         let loss = update_rho(&mut m, c);
-        let done = (prev - loss).abs() <= TOL * loss.abs().max(1.0);
+        let done = (prev - loss).abs() <= tol;
         prev = loss;
         if done {
             break;
@@ -386,7 +412,15 @@ pub fn select_splice_latent_q(c: &JunctionCounts, min_n: f64) -> LatentQChoice {
             scores: Vec::new(),
         };
     }
-    search_q(gd_rank, hi, |q| injected_auprc(&inj, &hit, min_n, q))
+    let mut choice = search_q(gd_rank, hi, |q| injected_auprc(&inj, &hit, min_n, q));
+    let score = |q: usize| choice.scores.iter().find(|s| s.0 == q).map(|s| s.1);
+    let gd_q = gd_rank.clamp(1, hi);
+    if let (Some(gd), Some(best)) = (score(gd_q), score(choice.q))
+        && best - gd <= Q_TIE
+    {
+        choice.q = gd_q;
+    }
+    choice
 }
 
 /// FRASER 2.0 expression filter (module docs).
@@ -439,14 +473,15 @@ fn test_cells(
     (keys, fit): (&[usize], &BbAeFit),
     n_reported: usize,
 ) -> Vec<Fraser2CohortOutlier> {
-    let per: Vec<Vec<Fraser2CohortOutlier>> = (keys.par_iter().zip(&fit.mu).zip(&fit.rho))
-        .map_init(Vec::new, |obs, ((&idx, mu), &rho)| {
-            collect_active_samples_for_junction(rows, csr, idx, cfg, obs);
-            obs.iter()
-                .filter(|o| o.0 < n_reported)
-                .map(|&(sample_idx, row, total_denom)| {
+    (keys.par_iter().zip(&fit.mu).zip(&fit.rho))
+        .flat_map_iter(|((&idx, mu), &rho)| {
+            let mut obs = Vec::new();
+            collect_active_samples_for_junction(rows, csr, idx, cfg, &mut obs);
+            obs.into_iter().filter(|o| o.0 < n_reported).map(
+                move |(sample_idx, row, total_denom)| {
                     let (m, d) = (mu[sample_idx], f64::from(total_denom));
-                    let delta = row.jaccard - m;
+                    // the model's k / n scale (the file `jaccard` has a pseudocount at zero splits)
+                    let delta = f64::from(row.split_count.min(total_denom)) / d - m;
                     let sd = (m * (1.0 - m) * (1.0 + (d - 1.0) * rho) / d).sqrt();
                     let k = row.split_count.min(total_denom);
                     Fraser2CohortOutlier {
@@ -459,11 +494,10 @@ fn test_cells(
                         p_value: exact_beta_binomial_two_sided_p(k, total_denom, m, rho),
                         padj_fdr: 1.0,
                     }
-                })
-                .collect()
+                },
+            )
         })
-        .collect();
-    per.into_iter().flatten().collect()
+        .collect()
 }
 
 /// Sort by (sample, `p`, junction) and set `padj` within each sample.
@@ -498,10 +532,12 @@ pub fn screen_bb_ae(
     let min_n = f64::from(cfg.min_coverage);
     let q_choice = (ae.latent_q.is_none() && !keys.is_empty() && rows.len() >= 4)
         .then(|| select_splice_latent_q(&counts, min_n));
-    let q = ae
-        .latent_q
-        .or_else(|| q_choice.as_ref().map(|c| c.q))
-        .unwrap_or(1);
+    let q = effective_q(
+        ae.latent_q
+            .or_else(|| q_choice.as_ref().map(|c| c.q))
+            .unwrap_or(1),
+        rows.len(),
+    );
     let mut res = SpliceAeResult {
         cells: Vec::new(),
         q,
