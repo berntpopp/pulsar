@@ -18,7 +18,8 @@
 //! section on `ln rho` in `[1e-5, 0.99]`). `q`: Gavish-Donoho rank of the centred logits, then the
 //! injected-outlier search of [`crate::outrider_qsel`] over `{GD - 1, GD, GD + 1}` (GD is kept when
 //! within `0.005` AUPRC of the best: the search scores are noisy). Rounds stop at `ROUNDS` or when
-//! the total loss moves by less than `1e-5` nats per observed cell.
+//! the total loss changes by less than `1e-4` relative (a `1e-5` nats-per-cell rule ran 11 rounds
+//! with no AUPRC gain on B7, `results/v0.23_splice_bbae.md`).
 //!
 //! Cells with `n >= min_coverage` are tested with the exact two-sided beta-binomial `p` against the
 //! fitted `(mu_ij, rho_i)`; `padj` is BH or BY within each sample; `delta = k / n - mu`.
@@ -51,8 +52,8 @@ pub const MIN_SPLIT_ONE: f64 = 20.0;
 /// Junction filter: 25 % quantile of the denominator.
 pub const MIN_Q25_DENOM: f64 = 10.0;
 const RHO: (f64, f64) = (1e-5, 0.99);
-/// Stop when the total loss changes by less than this per observed cell (nats).
-const TOL_PER_CELL: f64 = 1e-5;
+/// Relative total-loss change that stops the rounds.
+const TOL: f64 = 1e-4;
 /// Injected-outlier AUPRC margin within which the Gavish-Donoho rank is kept (search noise).
 const Q_TIE: f64 = 5e-3;
 const GOLDEN_STEPS: usize = 24;
@@ -303,8 +304,6 @@ pub fn fit_bb_autoencoder(c: &JunctionCounts, q: usize) -> BbAeFit {
     let (xc, bias) = centred_logit(c);
     let (latent, decoder) = pca_init(&xc, n, q);
     drop(xc);
-    #[expect(clippy::cast_precision_loss, reason = "cell count fits in f64")]
-    let tol = TOL_PER_CELL * c.n.iter().flatten().filter(|&&v| v > 0.0).count().max(1) as f64;
     let mut m = Model {
         h: latent,
         d: decoder,
@@ -317,7 +316,7 @@ pub fn fit_bb_autoencoder(c: &JunctionCounts, q: usize) -> BbAeFit {
         update_decoder(&mut m, c);
         update_latent(&mut m, c);
         let loss = update_rho(&mut m, c);
-        let done = (prev - loss).abs() <= tol;
+        let done = (prev - loss).abs() <= TOL * loss.abs().max(1.0);
         prev = loss;
         if done {
             break;
