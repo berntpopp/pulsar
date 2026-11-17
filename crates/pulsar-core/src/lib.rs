@@ -10,6 +10,7 @@ mod aligner_exec;
 mod aligner_extend;
 pub use aligner_exec::PairedStreamState;
 pub mod aligner_long;
+mod aligner_long_blind;
 mod aligner_long_cand;
 mod aligner_long_chain;
 pub mod aligner_long_cigar;

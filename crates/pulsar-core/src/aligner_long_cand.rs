@@ -79,25 +79,6 @@ pub(crate) fn rechain_precise(
     }
 }
 
-/// Highest chain score (first wins ties) and the runner-up score (`0` floor) for `MAPQ`.
-pub(crate) fn pick_best_candidate(
-    cands: Vec<(LongReadAlignment, Vec<LongAnchor>)>,
-) -> (Option<(LongReadAlignment, Vec<LongAnchor>)>, i32) {
-    let (mut best, mut second) = (None::<(LongReadAlignment, Vec<LongAnchor>)>, 0i32);
-    for c in cands {
-        if best
-            .as_ref()
-            .is_none_or(|b| c.0.chain_score > b.0.chain_score)
-        {
-            second = best.as_ref().map_or(second, |b| b.0.chain_score);
-            best = Some(c);
-        } else {
-            second = second.max(c.0.chain_score);
-        }
-    }
-    (best, second)
-}
-
 /// Re-chain the best candidate if it leaves `>= RESEED_MIN_UNALIGNED` read bases (outside poly(A/T)
 /// tails) unaligned, adding local `k = 15` anchors; keep a re-chain only if it aligns more of the
 /// read. Denser local anchors inflate a chain score, so a runner-up is re-seeded only when the leader

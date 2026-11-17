@@ -8,10 +8,8 @@ use crate::aligner::{
     unpack_virtual_coord,
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
-use crate::aligner_long_cand::{
-    MIN_WG_ALIGNED_QUERY, chain_candidate, pick_best_candidate, rechain_precise,
-    reseed_partial_candidates,
-};
+use crate::aligner_long_blind::{add_uncovered_loci, annotation_blind_hits, pick_with_blind_check};
+use crate::aligner_long_cand::{MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates};
 use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
@@ -209,14 +207,16 @@ pub(crate) fn align_long_read_core(
     collect_rescued_seed_hits(index, seq, &mut hits);
     let dense = index.long_seeds.as_ref();
     let noisy = dense.is_some() && is_high_error_read(&hits, seq);
+    let n_pri = hits.len();
     if let Some(d) = dense.filter(|_| noisy) {
         d.collect_hits(index, seq, &mut hits);
     }
     let mut rc_cache = None;
-    let (mut best, mut second_score) = best_from_hits(index, seq, &hits, &mut rc_cache, cfg);
+    let (mut best, mut second_score) =
+        best_from_hits(index, seq, (&hits, n_pri), &mut rc_cache, cfg);
     if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(best.as_ref(), seq)) {
         d.collect_hits(index, seq, &mut hits);
-        let (b2, s2) = best_from_hits(index, seq, &hits, &mut rc_cache, cfg);
+        let (b2, s2) = best_from_hits(index, seq, (&hits, n_pri), &mut rc_cache, cfg);
         if accept_dense_cand(b2.as_ref(), best.as_ref()) {
             (best, second_score) = (b2, s2);
         }
@@ -236,12 +236,15 @@ pub(crate) fn align_long_read_core(
 fn best_from_hits(
     index: &VariantSplicedIndex,
     seq: &[u8],
-    hits: &[OrientedSeedHit],
+    (hits, n_pri): (&[OrientedSeedHit], usize),
     rc_cache: &mut Option<Vec<u8>>,
     cfg: &AlignConfig,
 ) -> (Option<LongReadAlignment>, i32) {
-    let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(6);
-    for (chrom_id, is_rc, min_g, max_g) in top_candidate_loci(hits, cfg.max_intron_len) {
+    let mut loci = top_candidate_loci(hits, cfg.max_intron_len);
+    let blind = annotation_blind_hits(hits, n_pri);
+    add_uncovered_loci(&mut loci, &top_candidate_loci(&blind, cfg.max_intron_len));
+    let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(loci.len());
+    for (chrom_id, is_rc, min_g, max_g) in loci {
         let anchors = extract_locus_anchors(hits, (chrom_id, is_rc), (min_g, max_g));
         let oriented = if is_rc {
             rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned())
@@ -255,8 +258,8 @@ fn best_from_hits(
     if index.is_whole_genome() {
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
-    let (winner, second_score) = pick_best_candidate(cands);
-    let mut best = winner.map(|w| rechain_precise(index, seq, w, cfg));
+    let dense = hits.get(n_pri..).unwrap_or_default();
+    let (mut best, second_score) = pick_with_blind_check(index, seq, cands, dense, cfg);
     // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
     if index.is_whole_genome() {
         best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);
