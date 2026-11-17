@@ -178,7 +178,7 @@ impl GeneQuantIndex {
     /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`] on the
     /// fragment's strand (any strand when `loc.strand` is `Unknown`); `None` for an ambiguous
     /// fragment under [`Self::drop_ambiguous`]. Span-only: spliced or long fragments score their
-    /// ends; a streamed run with aligned blocks uses [`Self::lookup_blocks_gene`] instead.
+    /// ends; a streamed run with aligned blocks assigns genes from aligned blocks instead (`quant::blocks`).
     #[must_use]
     pub fn lookup_fragment_gene(&self, loc: &FragmentLocus) -> Option<u32> {
         if loc.end <= loc.start {

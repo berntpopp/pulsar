@@ -8,7 +8,7 @@ use rand_chacha::ChaCha8Rng;
 use super::*;
 use crate::aligner::{IndexContig, IndexTranscript};
 use crate::config::LibraryStrand;
-use crate::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
+use crate::quant::{GeneQuantIndex, QuantTranscript, format_gene_quant_tsv};
 
 const CHROM_LEN: usize = 40_000;
 
@@ -102,14 +102,11 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
     let run = |st| run_cuts(st, &[0, 700, 2_200, pairs.len()]);
     let (old_st, old_peak) = run(PairedStreamState::new(&cfg));
     let old = old_st.finish(&idx, &cfg);
-    let one = run_cuts(
-        PairedStreamState::with_gene_quant(&cfg, qidx()),
-        &[0, pairs.len()],
-    );
-    let old_recs = one.0.finish_with_gene_quant(&idx, &cfg, &[]).1;
-    let (new_st, new_peak) = run(PairedStreamState::with_gene_quant(&cfg, qidx()));
-    let (new, new_recs): (AlignBatchSummary, Vec<GeneQuantRecord>) =
-        new_st.finish_with_gene_quant(&idx, &cfg, &[]);
+    let quant = || PairedStreamState::with_gene_quant(&cfg, qidx());
+    let old_recs = run_cuts(quant(), &[0, pairs.len()]).0;
+    let old_recs = old_recs.finish_with_gene_quant(&idx, &cfg, &[]).1;
+    let (new_st, new_peak) = run(quant());
+    let (new, new_recs) = new_st.finish_with_gene_quant(&idx, &cfg, &[]);
     let names: Vec<String> = ctgs.iter().map(|c| c.name.clone()).collect();
     assert_eq!(
         format_gene_quant_tsv(&old_recs, &names),
@@ -125,9 +122,7 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
         )
     };
     assert_eq!(stats(&old), stats(&new));
-    let plain = run(PairedStreamState::with_gene_quant(&cfg, qidx()))
-        .0
-        .finish(&idx, &cfg);
+    let plain = run(quant()).0.finish(&idx, &cfg);
     assert_eq!(stats(&old), stats(&plain)); // plain `finish` keeps `total_fragments`
     assert_eq!(
         format!("{:?}", old.jaccard_rows),
