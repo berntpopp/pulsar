@@ -1,7 +1,8 @@
 //! Gene ASE site options (`#370`): credit a het site to every gene with an exon over it
 //! (`align.ase_overlap_all`), and turn inline-genotyper `0/1` SNV calls into unphased ASE sites
-//! when no `--vcf` is given (`align.ase_from_calls`), minus RNA-editing-pattern (ADAR, APOBEC) sites.
+//! when no `--vcf` is given (`align.ase_from_calls`), minus RNA-editing-pattern sites (ADAR; APOBEC1 in its `WCA` context).
 
+use crate::aligner::VariantSplicedIndex;
 use crate::quant::{BIN_SHIFT, GeneQuantIndex, exon_overlap};
 use crate::quant_diff::CalledVariant;
 use crate::short_vcf::{GenotypeCall, ShortVcfRecord};
@@ -29,16 +30,25 @@ impl GeneQuantIndex {
         genes
     }
 
-    /// A>G / C>T are the `+`-strand ADAR A-to-I / APOBEC C-to-U editing signatures and T>C / G>A
-    /// their `-`-strand mirrors: such a site is kept only when every gene credited with it lies on
-    /// the other strand.
-    fn is_editing_pattern(&self, r: &ShortVcfRecord) -> bool {
+    /// A>G is the `+`-strand ADAR A-to-I editing signature and T>C its `-`-strand mirror; C>T / G>A
+    /// is the APOBEC1 C-to-U one, but only in its preferred `WCA` context on that strand (5' A/U,
+    /// 3' A; Rosenberg et al. 2011), since same-strand C>T is also the commonest true het. Such a
+    /// site is kept only when every gene credited with it lies on the other strand.
+    fn is_editing_pattern(&self, r: &ShortVcfRecord, seq: &[u8]) -> bool {
+        let base = |p: Option<u32>| {
+            p.and_then(|p| seq.get(p as usize))
+                .map(u8::to_ascii_uppercase)
+        };
+        let (prev, next) = (base(r.pos_0b.checked_sub(1)), base(r.pos_0b.checked_add(1)));
+        let w = |b: Option<u8>| matches!(b, Some(b'A' | b'T'));
         let safe_strand = match (
             r.ref_base.to_ascii_uppercase(),
             r.alt_base.to_ascii_uppercase(),
         ) {
-            (b'A', b'G') | (b'C', b'T') => SpliceStrand::Reverse,
-            (b'T', b'C') | (b'G', b'A') => SpliceStrand::Forward,
+            (b'A', b'G') => SpliceStrand::Reverse,
+            (b'T', b'C') => SpliceStrand::Forward,
+            (b'C', b'T') if w(prev) && next == Some(b'A') => SpliceStrand::Reverse,
+            (b'G', b'A') if w(next) && prev == Some(b'T') => SpliceStrand::Forward,
             _ => return false,
         };
         let genes = self.ase_site_genes(r.chrom_id, r.pos_0b);
@@ -48,11 +58,22 @@ impl GeneQuantIndex {
                 .any(|&g| self.genes[g as usize].strand != safe_strand)
     }
 
-    /// Unphased (`0/1`) ASE sites from inline-genotyper het SNV calls, editing-pattern sites dropped.
+    /// Unphased (`0/1`) ASE sites from inline-genotyper het SNV calls, editing-pattern sites dropped
+    /// (`index` gives the reference context of each site).
     #[must_use]
-    pub fn ase_calls_from_genotyper(&self, recs: &[ShortVcfRecord]) -> Vec<CalledVariant> {
+    pub fn ase_calls_from_genotyper(
+        &self,
+        index: &VariantSplicedIndex,
+        recs: &[ShortVcfRecord],
+    ) -> Vec<CalledVariant> {
+        let seq = |c: u8| {
+            index
+                .chroms
+                .get(usize::from(c))
+                .map_or(&[][..], |c| &c.ref_seq[..])
+        };
         recs.iter()
-            .filter(|r| r.gt == GenotypeCall::Het && !self.is_editing_pattern(r))
+            .filter(|r| r.gt == GenotypeCall::Het && !self.is_editing_pattern(r, seq(r.chrom_id)))
             .map(|r| CalledVariant {
                 chrom_id: r.chrom_id,
                 pos_0b: r.pos_0b,
@@ -70,6 +91,7 @@ impl GeneQuantIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aligner::IndexContig;
     use crate::quant::QuantTranscript;
     use crate::quant_diff::accumulate_combined_ase;
 
@@ -135,13 +157,38 @@ mod tests {
         );
     }
 
-    /// A>G and C>T are dropped on a `+` gene and kept on a `-` gene; T>C and G>A the reverse; all
-    /// are dropped where genes of both strands (or no gene) cover the site; transversions pass.
+    /// Reference `G` everywhere except `WCA` / `TGW` (APOBEC1 C-to-U on `+` / `-`) contexts around
+    /// the sites at `20_200` and `11_300` / `10_710`.
+    fn context_index() -> VariantSplicedIndex {
+        let mut seq = vec![b'G'; 51_000];
+        for (p, b) in [
+            (20_199, b'A'),
+            (20_201, b'A'),
+            (11_299, b'T'),
+            (11_301, b'A'),
+        ] {
+            seq[p] = b;
+        }
+        (seq[10_709], seq[10_711]) = (b'T', b'A');
+        VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c".into(),
+                seq,
+            }],
+            &[],
+            &[],
+        )
+    }
+
+    /// A>G is dropped on a `+` gene and kept on a `-` gene, T>C the reverse; C>T / G>A likewise but
+    /// only in the APOBEC1 `WCA` context of that strand; all are dropped where genes of both strands
+    /// (or no gene) cover the site; transversions pass.
     #[test]
     fn genotyper_calls_drop_editing_pattern_by_gene_strand() {
+        let ctx = context_index();
         let kept = |all, recs: &[ShortVcfRecord]| -> Vec<u32> {
             let idx = overlapping(all);
-            idx.ase_calls_from_genotyper(recs)
+            idx.ase_calls_from_genotyper(&ctx, recs)
                 .iter()
                 .map(|c| c.pos_0b)
                 .collect()
@@ -155,27 +202,29 @@ mod tests {
             het(10_101, b'T', b'C'), // GA (+): kept
             het(11_200, b'A', b'G'), // GB (-): kept
             het(11_201, b'T', b'C'), // GB (-): editing, dropped
-            het(20_200, b'C', b'T'), // GC (+): APOBEC C-to-U, dropped
-            het(20_201, b'G', b'A'), // GC (+): kept
-            het(11_202, b'G', b'A'), // GB (-): APOBEC C-to-U, dropped
-            het(11_203, b'C', b'T'), // GB (-): kept
-            het(20_202, b'C', b'G'), // transversion, not an editing pattern: kept
+            het(20_200, b'C', b'T'), // GC (+): APOBEC1 C-to-U in ACA, dropped
+            het(20_204, b'C', b'T'), // GC (+): C>T in GCG, kept
+            het(20_206, b'G', b'A'), // GC (+): kept
+            het(11_300, b'G', b'A'), // GB (-): APOBEC1 in TGA = UCA on `-`, dropped
+            het(11_310, b'G', b'A'), // GB (-): G>A in GGG, kept
+            het(11_320, b'C', b'T'), // GB (-): kept
+            het(20_208, b'C', b'G'), // transversion, not an editing pattern: kept
             het(50_000, b'T', b'C'), // no gene, strand unknown: dropped
             hom,
         ];
         assert_eq!(
             kept(false, &recs),
-            vec![10_101, 11_200, 20_201, 11_203, 20_202]
+            vec![10_101, 11_200, 20_204, 20_206, 11_310, 11_320, 20_208]
         );
         // Shared exon: under overlap-all both strands cover it, so every pattern is dropped.
         let shared = [
             het(10_700, b'A', b'G'),
             het(10_701, b'T', b'C'),
             het(10_702, b'G', b'A'),
-            het(10_703, b'G', b'C'),
+            het(10_710, b'G', b'A'),
         ];
-        assert_eq!(kept(true, &shared), vec![10_703]);
-        let calls = overlapping(false).ase_calls_from_genotyper(&recs[1..2]);
+        assert_eq!(kept(true, &shared), vec![10_702]);
+        let calls = overlapping(false).ase_calls_from_genotyper(&ctx, &recs[1..2]);
         assert_eq!(calls[0].phased_h1_h2_counts(), Some((30, 4, None)));
         assert_eq!((calls[0].genotype.as_str(), calls[0].gq), ("0/1", 50));
     }

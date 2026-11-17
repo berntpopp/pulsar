@@ -235,7 +235,7 @@ impl PairedStreamState {
         let mut summary = finalize_batch_summary(index, loci, workers, cfg);
         let recs = quant.map_or_else(Vec::new, |(quant, counts)| {
             summary.total_fragments = counts.fragments;
-            (summary.variant_calls).extend(quant.ase_calls_from_genotyper(genotyped));
+            (summary.variant_calls).extend(quant.ase_calls_from_genotyper(index, genotyped));
             quant.quantify_counts(counts, &summary)
         });
         (summary, recs)
