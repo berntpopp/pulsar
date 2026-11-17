@@ -62,6 +62,7 @@ mod short_vcf_kinship;
 mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
+pub mod splicing_ae;
 mod splicing_cohort;
 mod splicing_events;
 pub mod splicing_gene;
