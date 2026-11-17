@@ -1,6 +1,6 @@
 //! Gene ASE site options (`#370`): credit a het site to every gene with an exon over it
 //! (`align.ase_overlap_all`), and turn inline-genotyper `0/1` SNV calls into unphased ASE sites
-//! when no `--vcf` is given (`align.ase_from_calls`), minus RNA-editing-pattern sites.
+//! when no `--vcf` is given (`align.ase_from_calls`), minus RNA-editing-pattern (ADAR, APOBEC) sites.
 
 use crate::quant::{BIN_SHIFT, GeneQuantIndex, exon_overlap};
 use crate::quant_diff::CalledVariant;
@@ -29,15 +29,16 @@ impl GeneQuantIndex {
         genes
     }
 
-    /// A>G is the `+`-strand A-to-I editing signature and T>C its `-`-strand mirror: such a site
-    /// is kept only when every gene credited with it lies on the other strand.
+    /// A>G / C>T are the `+`-strand ADAR A-to-I / APOBEC C-to-U editing signatures and T>C / G>A
+    /// their `-`-strand mirrors: such a site is kept only when every gene credited with it lies on
+    /// the other strand.
     fn is_editing_pattern(&self, r: &ShortVcfRecord) -> bool {
         let safe_strand = match (
             r.ref_base.to_ascii_uppercase(),
             r.alt_base.to_ascii_uppercase(),
         ) {
-            (b'A', b'G') => SpliceStrand::Reverse,
-            (b'T', b'C') => SpliceStrand::Forward,
+            (b'A', b'G') | (b'C', b'T') => SpliceStrand::Reverse,
+            (b'T', b'C') | (b'G', b'A') => SpliceStrand::Forward,
             _ => return false,
         };
         let genes = self.ase_site_genes(r.chrom_id, r.pos_0b);
@@ -134,8 +135,8 @@ mod tests {
         );
     }
 
-    /// A>G is dropped on a `+` gene and kept on a `-` gene; T>C the reverse; both are dropped where
-    /// genes of both strands (or no gene) cover the site; other SNVs and non-het calls pass/drop as usual.
+    /// A>G and C>T are dropped on a `+` gene and kept on a `-` gene; T>C and G>A the reverse; all
+    /// are dropped where genes of both strands (or no gene) cover the site; transversions pass.
     #[test]
     fn genotyper_calls_drop_editing_pattern_by_gene_strand() {
         let kept = |all, recs: &[ShortVcfRecord]| -> Vec<u32> {
@@ -154,18 +155,26 @@ mod tests {
             het(10_101, b'T', b'C'), // GA (+): kept
             het(11_200, b'A', b'G'), // GB (-): kept
             het(11_201, b'T', b'C'), // GB (-): editing, dropped
-            het(20_200, b'C', b'T'), // not an editing pattern: kept
+            het(20_200, b'C', b'T'), // GC (+): APOBEC C-to-U, dropped
+            het(20_201, b'G', b'A'), // GC (+): kept
+            het(11_202, b'G', b'A'), // GB (-): APOBEC C-to-U, dropped
+            het(11_203, b'C', b'T'), // GB (-): kept
+            het(20_202, b'C', b'G'), // transversion, not an editing pattern: kept
             het(50_000, b'T', b'C'), // no gene, strand unknown: dropped
             hom,
         ];
-        assert_eq!(kept(false, &recs), vec![10_101, 11_200, 20_200]);
-        // Shared exon: under overlap-all both strands cover it, so both patterns are dropped.
+        assert_eq!(
+            kept(false, &recs),
+            vec![10_101, 11_200, 20_201, 11_203, 20_202]
+        );
+        // Shared exon: under overlap-all both strands cover it, so every pattern is dropped.
         let shared = [
             het(10_700, b'A', b'G'),
             het(10_701, b'T', b'C'),
             het(10_702, b'G', b'A'),
+            het(10_703, b'G', b'C'),
         ];
-        assert_eq!(kept(true, &shared), vec![10_702]);
+        assert_eq!(kept(true, &shared), vec![10_703]);
         let calls = overlapping(false).ase_calls_from_genotyper(&recs[1..2]);
         assert_eq!(calls[0].phased_h1_h2_counts(), Some((30, 4, None)));
         assert_eq!((calls[0].genotype.as_str(), calls[0].gq), ("0/1", 50));
