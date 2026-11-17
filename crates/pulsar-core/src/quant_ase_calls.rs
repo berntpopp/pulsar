@@ -36,7 +36,7 @@ impl GeneQuantIndex {
     /// when every gene credited with it lies on the other strand. Same-strand C>T outside `WCA`
     /// is kept, as it is mostly a true het (B7: 64,623 of 71,647 true same-strand C>T hets).
     // ponytail: motif-only APOBEC1 rule. APOBEC1 editing is tissue-specific (small intestine), so
-    // elsewhere the dropped WCA sites are mostly true hets; add a cohort/allele-fraction editing
+    // elsewhere the dropped WCA sites are mostly true hets (HG002 LCL: 6 of 6); add a cohort/AF editing
     // model if real data needs either more editing removed or fewer hets lost.
     fn is_editing_pattern(&self, r: &ShortVcfRecord, seq: &[u8]) -> bool {
         let base = |p: Option<u32>| {
