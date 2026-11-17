@@ -12,10 +12,10 @@ use rustc_hash::FxHashSet;
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, populate_long_nm_fast};
+use crate::aligner_long::{LongReadAlignment, OrientedSeedHit};
 use crate::aligner_long_cand::{chain_candidate, rechain_precise};
 use crate::aligner_long_chain::LongAnchor;
-use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
+use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, populate_long_alignment_cigar};
 
 type Cand = (LongReadAlignment, Vec<LongAnchor>);
 type AnchorKey = (u8, bool, u32, u32);
@@ -86,7 +86,8 @@ fn rescore(
         .map(|x| x.chain_score)
 }
 
-/// Edits plus read bases left unaligned outside poly(A/T) tails.
+/// Edits of the exact (`CIGAR`) alignment plus read bases left unaligned outside poly(A/T) tails;
+/// the fast `NM` estimate mis-ordered near-equal copies (segmental duplications).
 fn base_cost(index: &VariantSplicedIndex, seq: &[u8], aln: &LongReadAlignment) -> u64 {
     let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
         return u64::MAX;
@@ -94,7 +95,7 @@ fn base_cost(index: &VariantSplicedIndex, seq: &[u8], aln: &LongReadAlignment) -
     let oriented = orient_seq(seq, aln.is_rc);
     let (r0, re) = poly_tail_bounds(&oriented);
     let mut a = aln.clone();
-    populate_long_nm_fast(&chr.ref_seq, &oriented, &mut a);
+    populate_long_alignment_cigar(&chr.ref_seq, &oriented, &mut a);
     let clip = (a.q_start as usize).saturating_sub(r0) + re.saturating_sub(a.q_end as usize);
     u64::from(a.nm) + clip as u64
 }
