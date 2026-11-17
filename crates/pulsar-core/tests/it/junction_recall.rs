@@ -203,7 +203,7 @@ fn processed_copy_fixture(snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
         strand: SpliceStrand::Forward,
         exons,
     };
-    let end = 1_000 + u32::try_from(mrna.len()).expect("len");
+    let end = 2_000; // 1_000 bp flank + the 5 x 200 bp mRNA
     let txs = [tx(0, EXONS.to_vec()), tx(1, vec![(1_000, end)])];
     let gene = index.chroms[0].ref_seq.clone();
     let ctgs = [contig("chr1", gene), contig("chr2", copy)];

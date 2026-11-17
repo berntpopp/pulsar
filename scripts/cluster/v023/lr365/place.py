@@ -122,10 +122,10 @@ def at_locus(c_pos, cig, a, b):
     return "unspliced through intron", None
 
 
-def classify(plat, out, sam):
+def classify(plat, out, sam, tset="truth"):
     out = Path(out)
     truth = {}
-    for l in open(out / f"{plat}.truth.tsv"):
+    for l in open(out / f"{plat}.{tset}.tsv"):
         f = l.rstrip("\n").split("\t")
         truth[f[0]] = (f[1], int(f[2]), int(f[3]), f[4], int(f[5]), f[6])
     by, bio, ann = genes(plat)
@@ -137,14 +137,14 @@ def classify(plat, out, sam):
             f = l.split("\t", 6)
             if int(f[1]) & 0x900 or f[0] not in truth:
                 continue
-            c, a, b, ab, tpos, tcig = truth[f[0]]
+            c, a, b, ab, truth_pos, tcig = truth[f[0]]
             gcls = "gene absent" if ab == "1" else "gene in aligner.gtf"
             if int(f[1]) & 4:
                 cls, sub = "(c) unmapped", "-"
             else:
                 pos, cig = int(f[3]) - 1, f[5]
-                end, tend = blocks_end(pos, cig), blocks_end(tpos, tcig)
-                if f[2] != c or not (pos < tend and tpos < end):
+                end, truth_end = blocks_end(pos, cig), blocks_end(truth_pos, tcig)
+                if f[2] != c or not (pos < truth_end and truth_pos < end):
                     cls, sub = "(a) other locus", kind(by, bio, ann, f[2], aligned_blocks(pos, cig))
                 else:
                     sub, n = at_locus(pos, cig, a, b)
@@ -153,7 +153,7 @@ def classify(plat, out, sam):
                         ndist[(gcls, "1" if n <= 1 else "2-3" if n <= 3 else "4-10" if n <= 10 else "11-30")] += 1
             tab[(gcls, cls, sub)] += 1
             rows.append((f[0], gcls, cls, sub))
-    with open(out / f"{plat}.class.tsv", "w") as fh:
+    with open(Path(sam).with_suffix(".class.tsv"), "w") as fh:
         fh.writelines("\t".join(r) + "\n" for r in sorted(rows))
     tot = Counter(g for g, _, _ in tab.elements())
     print(f"\n### {plat}\n\n| gene | class | kind | reads | % of gene class |\n|---|---|---|---|---|")
