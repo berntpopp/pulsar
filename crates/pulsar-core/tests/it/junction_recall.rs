@@ -185,7 +185,12 @@ fn neutral_rank_keeps_spliced_fusion_partner_off_its_pseudogene() {
 /// also annotated as a single-exon transcript, with `snvs` substitutions; index and mRNA.
 fn processed_copy_fixture(snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
     let (index, mrna) = paralog_fixture(&[]);
-    let mut copy = [&rand_seq(0x3652, 1_000)[..], &mrna, &rand_seq(0x3653, 1_000)].concat();
+    let mut copy = [
+        &rand_seq(0x3652, 1_000)[..],
+        &mrna,
+        &rand_seq(0x3653, 1_000),
+    ]
+    .concat();
     for &p in snvs {
         copy[1_000 + p] = if copy[1_000 + p] == b'A' { b'C' } else { b'A' };
     }
@@ -211,7 +216,10 @@ fn processed_copy_fixture(snvs: &[usize]) -> (VariantSplicedIndex, Vec<u8>) {
 #[test]
 fn exact_spliced_locus_beats_processed_copy_with_mismatches() {
     let (index, read) = processed_copy_fixture(&[150, 450, 750]);
-    for c in [AlignConfig::default(), on(|c| c.junction.neutral_rank = true)] {
+    for c in [
+        AlignConfig::default(),
+        on(|c| c.junction.neutral_rank = true),
+    ] {
         let got = align_long_read(&index, &read, &c).expect("maps");
         assert_eq!(
             (got.chrom_id, got.nm, got.junctions.len()),
