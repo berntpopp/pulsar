@@ -1,7 +1,7 @@
-//! `pulsar splice-screen`: cohort aberrant-splicing screen (`pulsar_core::splicing`
-//! `recompute_cohort_beta_binomial`, the H14 "Rust default") over per-sample `--out-fraser` tables.
+//! `pulsar splice-screen`: cohort aberrant-splicing screen over per-sample `--out-fraser` tables.
 //! Gates by cohort size `N` (reported + `--panel` samples; H14 calibration, `results/v0.20_splice_screen.md`):
-//! `N >= 100` BH-FDR calls, `25 <= N < 100` top-k ranks per sample (not calls), `N < 25` refused.
+//! `N >= 100` FDR calls (per-sample BY under bb-ae, pooled BH under loo-bb), `25 <= N < 100` top-k
+//! ranks per sample (not calls), `N < 25` refused.
 //! The default null (`--null bb-ae`, #363) is the cohort beta-binomial autoencoder of
 //! `pulsar_core::splicing_ae` (per-sample BY by default, `--fdr-method bh`; `--latent-q`);
 //! `--null loo-bb` keeps the v0.22 leave-one-out beta-binomial null (pooled BH).
@@ -30,7 +30,7 @@ use ae::{bb_ae_cells, bb_ae_opts};
 
 /// Smallest cohort (reported + panel) that gets any output; below it the null is uncalibrated.
 const MIN_RANK_N: usize = 25;
-/// Smallest cohort whose BH-FDR calls are calibrated (H14: default calls inflate below 100).
+/// Smallest cohort whose FDR calls are calibrated (H14 on the LOO null: calls inflate below 100).
 const MIN_CALL_N: usize = 100;
 /// Samples with more calls than this are flagged `FAIL` in `<out>.samples.tsv`.
 const QC_MAX_CALLS: usize = 50;
@@ -218,7 +218,8 @@ fn sort_cells(cells: &mut [Fraser2CohortOutlier]) {
     });
 }
 
-/// Reported cells: BH-FDR calls, or the `top_k` smallest-`p` cells per sample with `|dJ| >= 0.1`;
+/// `--null loo-bb` reported cells: pooled BH-FDR calls, or the `top_k` smallest-`p` cells per
+/// sample with `|dJ| >= 0.1`;
 /// `top_k = None` keeps every tested cell (the materialised `--all`; the CLI streams it instead).
 fn screen(
     cohort: &[Vec<Fraser2JaccardRow>],
@@ -445,7 +446,10 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         fmt.header(w)?;
         let mut per_sample = vec![0usize; a.samples.len()];
         // fitted after the output is open, so a bad `-o` fails before the fit
-        let ae_cells = a.bb_ae.map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode));
+        let ae_cells = a
+            .bb_ae
+            .map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode))
+            .transpose()?;
         if a.all && ae_cells.is_none() {
             write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
             return Ok(per_sample);
@@ -457,6 +461,10 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
             fmt.row(w, c, per_sample[c.sample_idx])?;
         }
         Ok(per_sample)
+    })
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => CliError::InvalidArgs(e.to_string()),
+        _ => CliError::Fs(e),
     })?;
     if mode == Mode::Calls && !a.all {
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
