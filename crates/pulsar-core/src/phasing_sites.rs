@@ -220,7 +220,9 @@ mod tests {
 
     fn pack(obs: &[u64]) -> Vec<u8> {
         let (mut buf, mut prev) = (Vec::new(), 0);
-        obs.iter().for_each(|&o| push_obs(&mut buf, &mut prev, o));
+        for &o in obs {
+            push_obs(&mut buf, &mut prev, o);
+        }
         buf
     }
 
