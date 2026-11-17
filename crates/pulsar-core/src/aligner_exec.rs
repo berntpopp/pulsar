@@ -191,11 +191,7 @@ impl PairedStreamState {
                         let loc =
                             record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)?;
                         // `#368`: the merged mates' aligned blocks, not the span, pick the gene.
-                        let blocks =
-                            m.0.into_iter()
-                                .chain(m.1)
-                                .flat_map(MateAlignment::spans_slice);
-                        Some((loc, quant.and_then(|q| q.lookup_blocks_gene(&loc, &blocks))))
+                        Some((loc, quant.and_then(|q| q.lookup_mates_gene(&loc, m))))
                     })
                     .collect();
                 (shard, counts, loci)
@@ -207,18 +203,12 @@ impl PairedStreamState {
                 acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS, true);
             }
         });
-        let mut assigned = Vec::with_capacity(if self.3.is_some() { mates.len() } else { 0 });
         for (_, counts, sub_loci) in sub_outs {
             self.1.merge_from(counts);
-            if self.3.is_some() {
-                assigned.extend(sub_loci);
-            } else {
-                self.2
-                    .extend(sub_loci.into_iter().map(|f| f.map(|(loc, _)| loc)));
+            match &mut self.3 {
+                Some((quant, acc)) => quant.fold_assigned(acc, sub_loci), // no loci buffered
+                None => (self.2).extend(sub_loci.into_iter().map(|f| f.map(|(loc, _)| loc))),
             }
-        }
-        if let Some((quant, counts)) = &mut self.3 {
-            quant.fold_assigned(counts, &assigned);
         }
     }
 
@@ -667,6 +657,7 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
 
 #[cfg(test)]
 mod tests {
+    mod stream_blocks;
     mod stream_quant;
     use super::*;
     use crate::aligner::{IndexContig, IndexTranscript};

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::{AlignBatchSummary, FragmentLocus};
@@ -20,8 +19,6 @@ use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p};
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
 
 pub(crate) const BIN_SHIFT: u32 = 10;
-const SPLICED_SPAN_THRESHOLD: u32 = 400;
-const ENDPOINT_PROBE_BP: u32 = 75;
 const MIN_ASE_DEPTH: u32 = 5;
 
 type GeneGroupVal = (
@@ -74,7 +71,8 @@ pub struct GeneQuantIndex {
     pub drop_ambiguous: bool,
 }
 
-/// Exact per-gene fragment tallies folded chunk by chunk via [`GeneQuantIndex::fold_loci`].
+/// Exact per-gene fragment tallies, folded chunk by chunk ([`GeneQuantIndex::fold_loci`], or
+/// per recorded chunk under `--out-counts`).
 #[derive(Debug, Clone, Default)]
 pub struct GeneFragmentCounts {
     raw: Vec<u32>,
@@ -175,54 +173,12 @@ impl GeneQuantIndex {
         }
     }
 
-    /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`] on the
-    /// fragment's strand (any strand when `loc.strand` is `Unknown`); `None` for an ambiguous
-    /// fragment under [`Self::drop_ambiguous`]. Span-only: spliced or long fragments score their
-    /// ends; a streamed run with aligned blocks assigns genes from aligned blocks instead (`quant::blocks`).
+    /// Gene of a stored locus, its span `[loc.start, loc.end)` taken as one aligned block
+    /// ([`Self::lookup_blocks_gene`]): a `loci` Vec keeps no blocks. `--out-counts` assigns genes
+    /// from the merged mates' blocks as they are recorded.
     #[must_use]
     pub fn lookup_fragment_gene(&self, loc: &FragmentLocus) -> Option<u32> {
-        if loc.end <= loc.start {
-            return None;
-        }
-        let last = loc.end - 1;
-        let probes = [
-            loc.start >> BIN_SHIFT,
-            loc.start.saturating_add(ENDPOINT_PROBE_BP).min(last) >> BIN_SHIFT,
-            loc.end.saturating_sub(ENDPOINT_PROBE_BP).max(loc.start) >> BIN_SHIFT,
-            last >> BIN_SHIFT,
-        ];
-        let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
-        let mut best: Option<((u32, u32, u32), u32)> = None;
-        // first overlapping gene and "a different gene overlaps too" per `has_end` level, for
-        // `drop_ambiguous` (a gene revisited past the full `seen` buffer is still one gene)
-        let (mut first, mut amb) = ([None::<u32>; 2], [false; 2]);
-        for (i, &bin) in probes.iter().enumerate() {
-            if probes[..i].contains(&bin) {
-                continue;
-            }
-            for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
-                let gene = &self.genes[g_idx as usize];
-                if !mark_seen(&mut seen, &mut n_seen, g_idx)
-                    || !blocks::strand_compatible(loc.strand, gene.strand)
-                {
-                    continue;
-                }
-                let ex = &gene.union_exons;
-                let (has_end, ov) = fragment_exon_overlap(ex, loc);
-                if ov == 0 {
-                    continue;
-                }
-                let l = has_end as usize;
-                amb[l] |= *first[l].get_or_insert(g_idx) != g_idx;
-                let key = (has_end, ov, u32::from(ex.len() > 1));
-                if best.is_none_or(|(b_key, _)| key > b_key) {
-                    best = Some((key, g_idx));
-                }
-            }
-        }
-        // Ambiguous = another gene's exons overlap at the winner's level (endpoint vs span only).
-        best.filter(|&((has_end, ..), _)| !self.drop_ambiguous || !amb[has_end as usize])
-            .map(|(_, idx)| idx)
+        self.lookup_blocks_gene(loc, &[(loc.start, loc.end)])
     }
 
     /// Map a `0`-based genomic coordinate `(chrom_id, pos_0b)` to its containing [`GeneEntry`].
@@ -272,13 +228,11 @@ impl GeneQuantIndex {
         self.quantify_counts(counts, summary)
     }
 
-    /// Fold one chunk of `loci` into `acc` by span-only gene lookup ([`Self::lookup_fragment_gene`];
-    /// the streamed `--out-counts` path assigns genes from aligned blocks instead).
+    /// Fold one chunk of `loci` into `acc` ([`Self::lookup_fragment_gene`] per locus): integer
+    /// sums, so any chunking gives identical totals.
     pub fn fold_loci(&self, acc: &mut GeneFragmentCounts, loci: &[Option<FragmentLocus>]) {
-        let frags: Vec<_> = (loci.par_iter())
-            .map(|l| l.map(|l| (l, self.lookup_fragment_gene(&l))))
-            .collect();
-        self.fold_assigned(acc, &frags);
+        let gene = |l: &FragmentLocus| (*l, self.lookup_fragment_gene(l));
+        self.fold_assigned(acc, loci.iter().map(|l| l.as_ref().map(gene)));
     }
 
     /// [`Self::quantify_batch`] from pre-folded `counts` (`summary.loci` is not read).
@@ -458,21 +412,6 @@ fn merge_intervals(mut ivs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     }
     out.push((cur_s, cur_e));
     out
-}
-
-/// `(has_end, overlap)` of a fragment with union exons `ex`: a spliced or long fragment scores its
-/// two `ENDPOINT_PROBE_BP` ends (`has_end = 1`) and falls back to its whole span (`has_end = 0`).
-fn fragment_exon_overlap(ex: &[(u32, u32)], loc: &FragmentLocus) -> (u32, u32) {
-    let span = loc.end - loc.start;
-    if (loc.is_spliced || span > SPLICED_SPAN_THRESHOLD) && span > 2 * ENDPOINT_PROBE_BP {
-        let end_ov = exon_overlap(ex, loc.start, loc.start + ENDPOINT_PROBE_BP)
-            + exon_overlap(ex, loc.end.saturating_sub(ENDPOINT_PROBE_BP), loc.end);
-        if end_ov > 0 {
-            return (1, end_ov);
-        }
-        return (0, exon_overlap(ex, loc.start, loc.end));
-    }
-    (1, exon_overlap(ex, loc.start, loc.end))
 }
 
 #[inline]
