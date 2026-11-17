@@ -41,7 +41,7 @@ fn cli_splice_screen_gates_by_cohort_size() {
     let out = tmp.join("screen.tsv");
     let run = |args: Vec<String>| {
         Command::new(bin)
-            .arg("splice-screen")
+            .args(["splice-screen", "--null", "loo-bb"])
             .args(["-o", &out.display().to_string()])
             .args(args)
             .output()
@@ -100,7 +100,8 @@ fn cli_splice_screen_all_writes_every_tested_cell() {
     let tmp = std::env::temp_dir().join(format!("pulsar_splice_all_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let out = tmp.join("o.tsv");
-    let mut args = vec![String::from("-o"), out.display().to_string()];
+    let mut args = ["--null", "loo-bb", "-o"].map(String::from).to_vec();
+    args.push(out.display().to_string());
     for (i, p) in write_fraser_cohort(&tmp, 100).into_iter().enumerate() {
         args.extend((i >= 20).then(|| String::from("--panel")));
         args.push(p);
@@ -132,7 +133,13 @@ fn cli_splice_screen_gz_output_decompresses_to_the_plain_bytes() {
         let out = tmp.join(name);
         let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
             .arg("splice-screen")
-            .args(["--all", "-o", &out.display().to_string()])
+            .args([
+                "--null",
+                "loo-bb",
+                "--all",
+                "-o",
+                &out.display().to_string(),
+            ])
             .args(&specs)
             .output();
         assert!(o.is_ok_and(|o| o.status.success()));
@@ -182,7 +189,8 @@ fn cli_splice_screen_bb_ae_calls_the_planted_skips_deterministically() {
     let tmp = std::env::temp_dir().join(format!("pulsar_splice_bbae_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let out = tmp.join("o.tsv");
-    let mut args = vec![String::from("-o"), out.display().to_string()];
+    let mut args = ["--null", "loo-bb", "-o"].map(String::from).to_vec();
+    args.push(out.display().to_string());
     args.extend(["--null", "bb-ae", "--latent-q", "2"].map(String::from));
     for (i, p) in write_noisy_cohort(&tmp, 100, 200).into_iter().enumerate() {
         args.extend((i >= 20).then(|| String::from("--panel")));

@@ -2,8 +2,9 @@
 //! `recompute_cohort_beta_binomial`, the H14 "Rust default") over per-sample `--out-fraser` tables.
 //! Gates by cohort size `N` (reported + `--panel` samples; H14 calibration, `results/v0.20_splice_screen.md`):
 //! `N >= 100` BH-FDR calls, `25 <= N < 100` top-k ranks per sample (not calls), `N < 25` refused.
-//! `--null bb-ae` (opt-in, #363) replaces the LOO null by the cohort beta-binomial autoencoder of
-//! `pulsar_core::splicing_ae` (per-sample BY by default, `--fdr-method bh`; `--latent-q`).
+//! The default null (`--null bb-ae`, #363) is the cohort beta-binomial autoencoder of
+//! `pulsar_core::splicing_ae` (per-sample BY by default, `--fdr-method bh`; `--latent-q`);
+//! `--null loo-bb` keeps the v0.22 leave-one-out beta-binomial null (pooled BH).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -52,7 +53,7 @@ pub(crate) struct SpliceScreenArgs {
     top_k: usize,
     /// `--all`: write every tested cell with its `padj_fdr` (no FDR, `|dJ|` or top-k cut).
     all: bool,
-    /// `--null bb-ae` options; `None` = the default LOO beta-binomial null.
+    /// `--null bb-ae` (default) options; `None` = `--null loo-bb`, the LOO beta-binomial null.
     bb_ae: Option<SpliceAeConfig>,
 }
 
@@ -65,7 +66,7 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
 
 pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenArgs, CliError> {
     let (mut samples, mut panel, mut out, mut top_k) = (Vec::new(), Vec::new(), None, 10);
-    let (mut all, mut null, mut ae) = (false, String::from("loo-bb"), SpliceAeConfig::default());
+    let (mut all, mut null, mut ae) = (false, String::from("bb-ae"), SpliceAeConfig::default());
     let mut fdr = None;
     let mut idx = 0;
     while idx < args.len() {
@@ -530,7 +531,23 @@ mod tests {
         assert!(bad(&["-o", "o.tsv", "--panel", "a=y.tsv"]));
         assert!(bad(&["-o", "o.tsv", "--top-k", "0", "a=x.tsv"]));
         assert!(!bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "b=y.tsv"]));
-        assert!(bad(&["-o", "o.tsv", "--latent-q", "3", "a=x.tsv"]));
+        assert!(bad(&[
+            "-o",
+            "o.tsv",
+            "--null",
+            "loo-bb",
+            "--latent-q",
+            "3",
+            "a=x.tsv"
+        ]));
+        let default = parse_splice_screen_args(&args(&["-o", "o", "--latent-q", "3", "a=x"]));
+        assert_eq!(
+            default.ok().and_then(|a| a.bb_ae).and_then(|c| c.latent_q),
+            Some(3),
+            "bb-ae is the default null"
+        );
+        let loo = parse_splice_screen_args(&args(&["-o", "o", "--null", "loo-bb", "a=x"]));
+        assert!(loo.is_ok_and(|a| a.bb_ae.is_none()));
         assert!(bad(&["-o", "o.tsv", "--null", "bb", "a=x.tsv"]));
         assert!(bad(&[
             "-o",

@@ -1,4 +1,4 @@
-//! `splice-screen --null bb-ae` (#363): argument checks and the printed cells of the
+//! `splice-screen --null bb-ae` (the default null, #363): argument checks and the printed cells of the
 //! `pulsar_core::splicing_ae` screen.
 
 use pulsar_core::outrider_ae::MAX_Q;
@@ -9,7 +9,7 @@ use pulsar_core::splicing_ae::{SpliceAeConfig, screen_bb_ae};
 use super::{Mode, SpliceScreenArgs};
 use crate::CliError;
 
-/// `--null loo-bb | bb-ae`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
+/// `--null bb-ae` (default) `| loo-bb`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
 pub(super) fn bb_ae_opts(
     null: &str,
     mut ae: SpliceAeConfig,
