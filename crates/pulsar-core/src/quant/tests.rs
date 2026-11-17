@@ -1,5 +1,5 @@
 use super::*;
-use crate::splicing::{Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
+use crate::splicing::{AlignedSpan, Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
 
 fn fixture_index() -> GeneQuantIndex {
     let t1 = QuantTranscript {
@@ -204,4 +204,46 @@ fn stranded_fragment_counts_for_unknown_strand_gene() {
         ..loc(10_100, 10_400, false)
     };
     assert_eq!(qidx.lookup_fragment_gene(&l), Some(0));
+}
+
+/// `#368`: block lookup. `GA` has exons `1_000..1_200` / `5_000..5_200`, `GN` sits in its intron
+/// (`3_000..3_100`) and `GO` overlaps its first exon (`1_150..1_400`). A spliced fragment on both
+/// `GA` exons is `GA`'s alone; a block reaching into `GO` is ambiguous (`GA` wins on overlap
+/// unless `--count-ambiguous drop`); intron-only blocks hit `GN` alone.
+#[test]
+fn block_lookup_ignores_intron_and_flags_block_overlap() {
+    let tx = |id: &str, exons| QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand: SpliceStrand::Unknown,
+        exons,
+    };
+    let mut qidx = GeneQuantIndex::build(
+        1,
+        &[
+            tx("GA", vec![(1_000, 1_200), (5_000, 5_200)]),
+            tx("GN", vec![(3_000, 3_100)]),
+            tx("GO", vec![(1_150, 1_400)]),
+        ],
+    );
+    let sp = |s, e| AlignedSpan::new(s, e, 0);
+    let spliced = [sp(1_050, 1_140), sp(5_000, 5_060)];
+    let into_go = [sp(1_100, 1_190), sp(5_000, 5_010)];
+    let intronic = [sp(3_010, 3_090)];
+    let look = |q: &GeneQuantIndex, b: &[AlignedSpan]| {
+        let l = loc(b[0].start, b[b.len() - 1].end, b.len() > 1);
+        let g = q.lookup_blocks_gene(&l, &b.iter());
+        g.map(|g| q.genes[g as usize].gene_id.clone())
+    };
+    let ga = Some("GA".to_string());
+    assert_eq!(look(&qidx, &spliced), ga);
+    assert_eq!(look(&qidx, &into_go), ga);
+    assert_eq!(look(&qidx, &intronic).as_deref(), Some("GN"));
+    qidx.drop_ambiguous = true;
+    assert_eq!(look(&qidx, &spliced), ga);
+    assert_eq!(look(&qidx, &into_go), None);
+    assert_eq!(look(&qidx, &intronic).as_deref(), Some("GN"));
+    assert_eq!(look(&qidx, &[sp(2_000, 2_500)]), None); // no exon at all
 }

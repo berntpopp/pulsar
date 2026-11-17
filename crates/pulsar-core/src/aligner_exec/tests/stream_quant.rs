@@ -1,5 +1,6 @@
 //! Oracle test: folding gene counts per streamed chunk must give byte-identical `--out-counts`
-//! (and summary) to quantifying the buffered whole-run `loci` Vec, while buffering no loci.
+//! under any chunking (and the same summary as the buffered whole-run `loci` Vec), while
+//! buffering no loci.
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -90,17 +91,22 @@ fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
     let pairs = random_pairs(&mut rng, &ctgs, &txs, 3_000);
     let cfg = AlignConfig::default();
     let qidx = || GeneQuantIndex::build(ctgs.len(), &qtxs);
-    let run = |mut st: PairedStreamState| {
+    let run_cuts = |mut st: PairedStreamState, cuts: &[usize]| {
         let (mut mates, mut peak_loci) = (Vec::new(), 0);
-        for chunk in [&pairs[..700], &pairs[700..2_200], &pairs[2_200..]] {
-            st.align_and_record_chunk(&idx, chunk, &cfg, &mut mates);
+        for w in cuts.windows(2) {
+            st.align_and_record_chunk(&idx, &pairs[w[0]..w[1]], &cfg, &mut mates);
             peak_loci = peak_loci.max(st.2.len());
         }
         (st, peak_loci)
     };
+    let run = |st| run_cuts(st, &[0, 700, 2_200, pairs.len()]);
     let (old_st, old_peak) = run(PairedStreamState::new(&cfg));
     let old = old_st.finish(&idx, &cfg);
-    let old_recs = qidx().quantify_batch(&old);
+    let one = run_cuts(
+        PairedStreamState::with_gene_quant(&cfg, qidx()),
+        &[0, pairs.len()],
+    );
+    let old_recs = one.0.finish_with_gene_quant(&idx, &cfg, &[]).1;
     let (new_st, new_peak) = run(PairedStreamState::with_gene_quant(&cfg, qidx()));
     let (new, new_recs): (AlignBatchSummary, Vec<GeneQuantRecord>) =
         new_st.finish_with_gene_quant(&idx, &cfg, &[]);
@@ -230,4 +236,59 @@ fn unique_only_drops_multimapped_fragments_from_gene_counts() {
     assert!(u_chr0 * 2 < chr0, "{u_chr0} vs {chr0}"); // some chr0 reads still align with NH = 1
     assert_eq!((u_stats, u_rest), (stats, rest));
     assert_eq!(run(false, true).3, tsv);
+}
+
+/// `#368` block-level ambiguity: gene `GB` (`1_250..1_350`) nests inside gene `GA`'s exon
+/// (`1_000..1_600`), and every pair here has one mate on each side of `GB`, so `GB` lies only in
+/// the unsequenced insert. Spans overlap both genes (span lookup drops every pair under
+/// `--count-ambiguous drop`); aligned blocks overlap only `GA`, which keeps every pair.
+#[test]
+fn insert_gap_over_nested_gene_is_not_ambiguous() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0368_0003);
+    let seq: Vec<u8> = (0..5_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    let ctgs = [IndexContig {
+        name: "chr0".into(),
+        seq: seq.clone(),
+    }];
+    let qtx = |id: &str, strand, exon| QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand,
+        exons: vec![exon],
+    };
+    let qtxs = [
+        qtx("GA", SpliceStrand::Forward, (1_000, 1_600)),
+        qtx("GB", SpliceStrand::Reverse, (1_250, 1_350)),
+    ];
+    let idx = VariantSplicedIndex::build(&ctgs, &[], &[]);
+    let q = [b'I'; 100];
+    let pairs: Vec<_> = (1_000..=1_150usize)
+        .step_by(5)
+        .flat_map(|s| [300usize, 350, 400].map(|fl| (s, s + fl)))
+        .filter(|&(s, e)| e <= 1_600 && e - 100 >= 1_350 && s + 100 <= 1_250)
+        .map(|(s, e)| {
+            let r1 = PackedRead2Bit::from_ascii(&seq[s..s + 100], &q);
+            (
+                r1,
+                PackedRead2Bit::from_ascii(&seq[e - 100..e], &q).revcomp(),
+            )
+        })
+        .collect();
+    let cfg = AlignConfig {
+        count_drop_ambiguous: true,
+        ..AlignConfig::default()
+    };
+    let mut st = PairedStreamState::with_gene_quant(&cfg, GeneQuantIndex::build(1, &qtxs));
+    st.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
+    let (sum, recs) = st.finish_with_gene_quant(&idx, &cfg, &[]);
+    let counts: Vec<(&str, u32)> = (recs.iter())
+        .map(|r| (r.gene_id.as_str(), r.raw_fragments))
+        .collect();
+    assert!(pairs.len() >= 20 && sum.mapped_fragments == pairs.len());
+    assert_eq!(
+        counts,
+        [("GA", u32::try_from(pairs.len()).unwrap_or(0)), ("GB", 0)]
+    );
 }

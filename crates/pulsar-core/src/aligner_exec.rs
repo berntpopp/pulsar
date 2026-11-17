@@ -19,7 +19,7 @@ use crate::aligner_verify::{
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
-use crate::quant::{GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
+use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::quant_vcf_ase::record_vcf_snp_obs;
@@ -178,7 +178,8 @@ impl PairedStreamState {
         cfg: &AlignConfig,
     ) {
         let min_anchor = cfg.min_splice_anchor;
-        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> = mates
+        let quant = self.3.as_ref().map(|(q, _)| q);
+        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<AssignedLocus>>)> = mates
             .par_chunks(1_024)
             .map(|chunk| {
                 let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
@@ -186,9 +187,15 @@ impl PairedStreamState {
                 let loci = chunk
                     .iter()
                     .map(|(m1, m2)| {
-                        select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
-                            record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)
-                        })
+                        let m = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)?;
+                        let loc =
+                            record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)?;
+                        // `#368`: the merged mates' aligned blocks, not the span, pick the gene.
+                        let blocks =
+                            m.0.into_iter()
+                                .chain(m.1)
+                                .flat_map(MateAlignment::spans_slice);
+                        Some((loc, quant.and_then(|q| q.lookup_blocks_gene(&loc, &blocks))))
                     })
                     .collect();
                 (shard, counts, loci)
@@ -200,13 +207,18 @@ impl PairedStreamState {
                 acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS, true);
             }
         });
+        let mut assigned = Vec::with_capacity(if self.3.is_some() { mates.len() } else { 0 });
         for (_, counts, sub_loci) in sub_outs {
             self.1.merge_from(counts);
-            self.2.extend(sub_loci);
+            if self.3.is_some() {
+                assigned.extend(sub_loci);
+            } else {
+                self.2
+                    .extend(sub_loci.into_iter().map(|f| f.map(|(loc, _)| loc)));
+            }
         }
         if let Some((quant, counts)) = &mut self.3 {
-            quant.fold_loci(counts, &self.2);
-            self.2.clear();
+            quant.fold_assigned(counts, &assigned);
         }
     }
 
