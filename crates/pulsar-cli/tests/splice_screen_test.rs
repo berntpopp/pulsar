@@ -144,3 +144,141 @@ fn cli_splice_screen_gz_output_decompresses_to_the_plain_bytes() {
     assert!(read.is_ok() && text == run("a.tsv"));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// `n` noisy `--out-fraser` tables with `junctions` junctions (LCG split ~U[60, 100), `u` ~U[5, 25));
+/// sample 0 skips junctions 0-2 (split 15).
+fn write_noisy_cohort(dir: &Path, n: u32, junctions: u32) -> Vec<String> {
+    let head = "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\n";
+    let mut x = 0x5eed_u64;
+    let mut next = |m: u64| {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u32::try_from((x >> 33) % m).unwrap_or(0)
+    };
+    (0..n)
+        .map(|s| {
+            let mut tsv = String::from(head);
+            for j in 0..junctions {
+                let (noise, u) = (next(40), 5 + next(20));
+                let split = if s == 0 && j < 3 { 15 } else { 60 + noise };
+                let (don, denom) = (10_000 + j * 1_000, split + u);
+                let jac = f64::from(split) / f64::from(denom);
+                let _ = writeln!(
+                    tsv,
+                    "S{s:03}\tchr1\t{don}\t{}\t+\t{split}\t{u}\t{denom}\t{jac:.6}",
+                    don + 500
+                );
+            }
+            let path = dir.join(format!("S{s:03}.fraser.tsv"));
+            let _ = fs::write(&path, tsv);
+            format!("S{s:03}={}", path.display())
+        })
+        .collect()
+}
+
+#[test]
+fn cli_splice_screen_bb_ae_calls_the_planted_skips_deterministically() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_bbae_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let out = tmp.join("o.tsv");
+    let mut args = vec![String::from("-o"), out.display().to_string()];
+    args.extend(["--null", "bb-ae", "--latent-q", "2"].map(String::from));
+    for (i, p) in write_noisy_cohort(&tmp, 100, 200).into_iter().enumerate() {
+        args.extend((i >= 20).then(|| String::from("--panel")));
+        args.push(p);
+    }
+    let run = |args: &[String]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+            .arg("splice-screen")
+            .args(args)
+            .output();
+        assert!(o.is_ok_and(|o| o.status.success()));
+        fs::read_to_string(&out).unwrap_or_default()
+    };
+    let calls = run(&args);
+    assert_eq!(calls, run(&args));
+    // Calls are planted cells only (sample S000, donors 10000-12000), at least two of the three.
+    let called: Vec<(&str, &str)> = calls
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split('\t').next().zip(l.split('\t').nth(2)))
+        .collect();
+    let planted = |c: &(&str, &str)| c.0 == "S000" && ["10000", "11000", "12000"].contains(&c.1);
+    assert!(called.len() >= 2 && called.iter().all(planted), "{calls}");
+    args.push(String::from("--all"));
+    assert_eq!(run(&args).lines().count(), 1 + 20 * 200);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// `pulsar splice-screen --null bb-ae <extra> -o <out>` over the noisy cohort (`n` samples, the
+/// first `reported` reported); returns the output text.
+fn run_bb_ae(tmp: &Path, (n, reported): (u32, usize), extra: &[&str]) -> String {
+    let out = tmp.join("o.tsv");
+    let mut args: Vec<String> = ["--null", "bb-ae", "--latent-q", "2", "-o"]
+        .map(String::from)
+        .to_vec();
+    args.push(out.display().to_string());
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    for (i, p) in write_noisy_cohort(tmp, n, 200).into_iter().enumerate() {
+        args.extend((i >= reported).then(|| String::from("--panel")));
+        args.push(p);
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+        .arg("splice-screen")
+        .args(&args)
+        .output();
+    assert!(o.is_ok_and(|o| o.status.success()));
+    fs::read_to_string(&out).unwrap_or_default()
+}
+
+#[test]
+fn cli_splice_screen_bb_ae_rank_mode_keeps_top_k_per_sample() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_bbrank_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let text = run_bb_ae(&tmp, (40, 10), &["--top-k", "3"]);
+    let mut lines = text.lines();
+    assert!(
+        lines.next().is_some_and(|h| h.ends_with("\trank")),
+        "{text}"
+    );
+    let mut per = std::collections::BTreeMap::new();
+    for l in lines {
+        let f: Vec<&str> = l.split('\t').collect();
+        let n = per.entry(f[0].to_owned()).or_insert(0usize);
+        *n += 1;
+        assert_eq!(f.last().copied(), Some(n.to_string().as_str()), "{l}");
+    }
+    assert!(
+        per.values().all(|&n| n <= 3) && per.contains_key("S000"),
+        "{per:?}"
+    );
+    assert!(
+        per.keys().all(|s| s.as_str() < "S010"),
+        "panel samples are not reported"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_splice_screen_bb_ae_bh_calls_include_the_by_calls() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_bbbh_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let by = run_bb_ae(&tmp, (100, 20), &["--all"]);
+    let bh = run_bb_ae(&tmp, (100, 20), &["--all", "--fdr-method", "bh"]);
+    let padj = |text: &str| -> Vec<(String, f64)> {
+        text.lines()
+            .skip(1)
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some((f[..10].join("\t"), f.get(10)?.parse().ok()?))
+            })
+            .collect()
+    };
+    let (by, bh) = (padj(&by), padj(&bh));
+    assert_eq!(by.len(), 20 * 200);
+    // Same cells and p; BH padj <= BY padj, with at least one strictly smaller.
+    assert!(by.iter().zip(&bh).all(|(y, h)| y.0 == h.0 && h.1 <= y.1));
+    assert!(by.iter().zip(&bh).any(|(y, h)| h.1 < y.1));
+    let _ = fs::remove_dir_all(&tmp);
+}

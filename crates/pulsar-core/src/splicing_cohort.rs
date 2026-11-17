@@ -18,8 +18,8 @@ const fn pack_splice_site(chrom_id: u8, pos: u32) -> u64 {
 }
 
 #[derive(Debug)]
-struct CsrTable<K, V> {
-    keys: Vec<K>,
+pub(crate) struct CsrTable<K, V> {
+    pub(crate) keys: Vec<K>,
     offsets: Vec<usize>,
     postings: Vec<V>,
 }
@@ -39,8 +39,8 @@ impl<K: Ord, V> CsrTable<K, V> {
 }
 
 #[derive(Debug)]
-struct CohortSpliceCsr {
-    junctions: CsrTable<PackedJunctionKey, (u32, u32)>,
+pub(crate) struct CohortSpliceCsr {
+    pub(crate) junctions: CsrTable<PackedJunctionKey, (u32, u32)>,
     donors: CsrTable<u64, (u32, u32, u32)>,
     acceptors: CsrTable<u64, (u32, u32, u32)>,
 }
@@ -105,7 +105,7 @@ where
 }
 
 // shortcut: zero-split reconstruction uses only splice-site coverage from observed junctions in that sample
-fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
+pub(crate) fn build_cohort_csr(cohort_rows: &[Vec<Fraser2JaccardRow>]) -> CohortSpliceCsr {
     let junctions = build_table_csr(cohort_rows, |s, r_idx, r| (r.key, (s, r_idx)), |v| v.0);
     let donors = build_table_csr(
         cohort_rows,
@@ -186,7 +186,7 @@ fn zero_split_row(
     )
 }
 
-fn collect_active_samples_for_junction(
+pub(crate) fn collect_active_samples_for_junction(
     cohort_rows: &[Vec<Fraser2JaccardRow>],
     csr: &CohortSpliceCsr,
     k_idx: usize,

@@ -62,6 +62,17 @@ impl Model {
     }
 }
 
+/// One observation of a GLM with linear predictor `eta = x . beta + off` (shared with the
+/// splicing beta-binomial autoencoder).
+pub(crate) trait GlmObs {
+    fn x(&self) -> &[f64];
+    fn off(&self) -> f64;
+    /// `(Fisher weight, score)` of `eta`.
+    fn weight_score(&self, eta: f64) -> (f64, f64);
+    /// `eta`-dependent negative log-likelihood.
+    fn nll(&self, eta: f64) -> f64;
+}
+
 /// One observation of an NB log-link regression.
 struct Obs<'a> {
     x: &'a [f64],
@@ -70,7 +81,27 @@ struct Obs<'a> {
     theta: f64,
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+impl GlmObs for Obs<'_> {
+    fn x(&self) -> &[f64] {
+        self.x
+    }
+
+    fn off(&self) -> f64 {
+        self.off
+    }
+
+    fn weight_score(&self, eta: f64) -> (f64, f64) {
+        let mu = fmath::exp(eta.clamp(LN_MU.0, LN_MU.1));
+        let weight = mu * self.theta / (self.theta + mu);
+        (weight, self.theta * (self.k - mu) / (self.theta + mu))
+    }
+
+    fn nll(&self, eta: f64) -> f64 {
+        nll_mu(self.k, eta.clamp(LN_MU.0, LN_MU.1), self.theta)
+    }
+}
+
+pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -79,32 +110,24 @@ fn nll_mu(k: f64, ln_mu: f64, theta: f64) -> f64 {
     (k + theta) * fmath::ln(theta + fmath::exp(ln_mu)) - k * ln_mu
 }
 
-fn penalised(beta: &[f64], ridge_dims: usize, obs: &[Obs<'_>]) -> f64 {
+fn penalised<O: GlmObs>(beta: &[f64], ridge_dims: usize, obs: &[O]) -> f64 {
     let pen = 0.5 * RIDGE * beta[..ridge_dims].iter().map(|v| v * v).sum::<f64>();
     obs.iter()
-        .map(|o| {
-            nll_mu(
-                o.k,
-                (dot(o.x, beta) + o.off).clamp(LN_MU.0, LN_MU.1),
-                o.theta,
-            )
-        })
+        .map(|o| o.nll(dot(o.x(), beta) + o.off()))
         .sum::<f64>()
         + pen
 }
 
 /// One Fisher-scoring step of `beta` (ridge on its first `ridge_dims` entries), halved until the
 /// penalised loss decreases (kept unchanged if it never does).
-fn fisher_step(beta: &mut [f64], ridge_dims: usize, obs: &[Obs<'_>]) {
+pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge_dims: usize, obs: &[O]) {
     let dim = beta.len();
     let (mut info, mut score) = ([[0.0_f64; DIM]; DIM], [0.0_f64; DIM]);
     for o in obs {
-        let mu = fmath::exp((dot(o.x, beta) + o.off).clamp(LN_MU.0, LN_MU.1));
-        let weight = mu * o.theta / (o.theta + mu);
-        let resid = o.theta * (o.k - mu) / (o.theta + mu);
-        for (row, (&xr, sc)) in info.iter_mut().zip(o.x.iter().zip(&mut score)) {
+        let (weight, resid) = o.weight_score(dot(o.x(), beta) + o.off());
+        for (row, (&xr, sc)) in info.iter_mut().zip(o.x().iter().zip(&mut score)) {
             *sc += resid * xr;
-            for (dst, &xc) in row.iter_mut().zip(o.x) {
+            for (dst, &xc) in row.iter_mut().zip(o.x()) {
                 *dst += weight * xr * xc;
             }
         }
@@ -172,11 +195,10 @@ pub(crate) fn gram(x: &[Vec<f64>], n: usize) -> Vec<f64> {
     total
 }
 
-/// PCA initialisation: `h_j = sqrt(sigma_k) v_jk`, `d_ik = (X v_k)_i / sqrt(sigma_k)`, `b = mean x`.
-fn init_model(counts: &[Vec<f64>], sf: &[f64], q: usize) -> Model {
-    let (n, ln_sf): (usize, Vec<f64>) = (sf.len(), sf.iter().copied().map(fmath::ln).collect());
-    let (xc, bias) = centred_log(counts, &ln_sf);
-    let mut gram_x = gram(&xc, n);
+/// Top-`q` PCA of the centred rows `xc` (`n` columns): latent `h_j = sqrt(sigma_k) v_jk` and
+/// decoder `d_ik = (X v_k)_i / sqrt(sigma_k)`.
+pub(crate) fn pca_init(xc: &[Vec<f64>], n: usize, q: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let mut gram_x = gram(xc, n);
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(q);
     let mut root_sigma = Vec::with_capacity(q);
     for _ in 0..q {
@@ -203,9 +225,17 @@ fn init_model(counts: &[Vec<f64>], sf: &[f64], q: usize) -> Model {
                 .collect()
         })
         .collect();
+    (latent, decoder)
+}
+
+/// PCA initialisation ([`pca_init`]) and `b = mean x`.
+fn init_model(counts: &[Vec<f64>], sf: &[f64], q: usize) -> Model {
+    let (n, ln_sf): (usize, Vec<f64>) = (sf.len(), sf.iter().copied().map(fmath::ln).collect());
+    let (xc, bias) = centred_log(counts, &ln_sf);
+    let (h, d) = pca_init(&xc, n, q);
     Model {
-        h: latent,
-        d: decoder,
+        h,
+        d,
         b: bias,
         theta: vec![1.0; counts.len()],
         ln_sf,
