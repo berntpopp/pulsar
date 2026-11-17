@@ -210,3 +210,75 @@ fn cli_splice_screen_bb_ae_calls_the_planted_skips_deterministically() {
     assert_eq!(run(&args).lines().count(), 1 + 20 * 200);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// `pulsar splice-screen --null bb-ae <extra> -o <out>` over the noisy cohort (`n` samples, the
+/// first `reported` reported); returns the output text.
+fn run_bb_ae(tmp: &Path, (n, reported): (u32, usize), extra: &[&str]) -> String {
+    let out = tmp.join("o.tsv");
+    let mut args: Vec<String> = ["--null", "bb-ae", "--latent-q", "2", "-o"]
+        .map(String::from)
+        .to_vec();
+    args.push(out.display().to_string());
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    for (i, p) in write_noisy_cohort(tmp, n, 200).into_iter().enumerate() {
+        args.extend((i >= reported).then(|| String::from("--panel")));
+        args.push(p);
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+        .arg("splice-screen")
+        .args(&args)
+        .output();
+    assert!(o.is_ok_and(|o| o.status.success()));
+    fs::read_to_string(&out).unwrap_or_default()
+}
+
+#[test]
+fn cli_splice_screen_bb_ae_rank_mode_keeps_top_k_per_sample() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_bbrank_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let text = run_bb_ae(&tmp, (40, 10), &["--top-k", "3"]);
+    let mut lines = text.lines();
+    assert!(
+        lines.next().is_some_and(|h| h.ends_with("\trank")),
+        "{text}"
+    );
+    let mut per = std::collections::BTreeMap::new();
+    for l in lines {
+        let f: Vec<&str> = l.split('\t').collect();
+        let n = per.entry(f[0].to_owned()).or_insert(0usize);
+        *n += 1;
+        assert_eq!(f.last().copied(), Some(n.to_string().as_str()), "{l}");
+    }
+    assert!(
+        per.values().all(|&n| n <= 3) && per.contains_key("S000"),
+        "{per:?}"
+    );
+    assert!(
+        per.keys().all(|s| s.as_str() < "S010"),
+        "panel samples are not reported"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_splice_screen_bb_ae_bh_calls_include_the_by_calls() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_bbbh_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let by = run_bb_ae(&tmp, (100, 20), &["--all"]);
+    let bh = run_bb_ae(&tmp, (100, 20), &["--all", "--fdr-method", "bh"]);
+    let padj = |text: &str| -> Vec<(String, f64)> {
+        text.lines()
+            .skip(1)
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some((f[..10].join("\t"), f.get(10)?.parse().ok()?))
+            })
+            .collect()
+    };
+    let (by, bh) = (padj(&by), padj(&bh));
+    assert_eq!(by.len(), 20 * 200);
+    // Same cells and p; BH padj <= BY padj, with at least one strictly smaller.
+    assert!(by.iter().zip(&bh).all(|(y, h)| y.0 == h.0 && h.1 <= y.1));
+    assert!(by.iter().zip(&bh).any(|(y, h)| h.1 < y.1));
+    let _ = fs::remove_dir_all(&tmp);
+}

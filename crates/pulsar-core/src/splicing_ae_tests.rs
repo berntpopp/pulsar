@@ -184,3 +184,80 @@ fn screen_reports_the_planted_cell_first_with_per_sample_fdr() {
             .all(|w| { (w[0].sample_idx, w[0].p_value) <= (w[1].sample_idx, w[1].p_value) })
     );
 }
+
+#[test]
+fn bb_score_matches_the_finite_difference_of_the_loss() {
+    let x = [1.0];
+    for (k, n, t, eta) in [
+        (3.0, 40.0, 99.0, -1.2),
+        (40.0, 40.0, 5.0, 2.0),
+        (0.0, 15.0, 1e4, 0.3),
+        (7.0, 200.0, 0.5, -3.0),
+    ] {
+        let o = BbObs {
+            x: &x,
+            off: 0.0,
+            k,
+            n,
+            t,
+        };
+        let h = 1e-5;
+        let fd = -(o.nll(eta + h) - o.nll(eta - h)) / (2.0 * h);
+        let (weight, score) = o.weight_score(eta);
+        assert!(weight > 0.0, "weight {weight}");
+        assert!(
+            (score - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+            "k {k} n {n} t {t}: score {score} vs {fd}"
+        );
+    }
+}
+
+#[test]
+fn bb_ae_fit_is_bit_identical_across_rayon_pool_sizes() {
+    let c = cohort((30, 300, 2), 15, &[(9, 4)]);
+    let bits = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let fit = pool.install(|| fit_bb_autoencoder(&c, 2));
+        let mut out: Vec<u64> = fit.mu.iter().flatten().map(|m| m.to_bits()).collect();
+        out.extend(fit.rho.iter().map(|r| r.to_bits()));
+        out.extend(all_p(&c, &fit).iter().flatten().map(|p| p.to_bits()));
+        Ok::<_, String>(out)
+    };
+    assert_eq!(bits(1), bits(4));
+}
+
+#[test]
+fn fit_stays_finite_with_a_constant_psi_junction_and_an_uncovered_sample() {
+    let mut c = cohort((30, 200, 2), 16, &[]);
+    c.k[0].clone_from(&c.n[0]);
+    for (k, n) in c.k.iter_mut().zip(&mut c.n) {
+        (k[5], n[5]) = (0.0, 0.0);
+    }
+    let fit = fit_bb_autoencoder(&c, 2);
+    assert!(
+        fit.mu
+            .iter()
+            .flatten()
+            .all(|m| m.is_finite() && *m > 0.0 && *m < 1.0)
+    );
+    assert!(fit.rho.iter().all(|r| (RHO.0..=RHO.1).contains(r)));
+    assert!(fit.mu[0].iter().all(|&m| m > 0.9), "{:?}", fit.mu[0]);
+    let p = all_p(&c, &fit);
+    assert!(p.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
+    assert!(
+        p.iter().all(|row| (row[5] - 1.0).abs() < 1e-12),
+        "n = 0 cells have p = 1"
+    );
+}
+
+#[test]
+fn latent_q_is_capped_by_the_cohort_size() {
+    assert_eq!(
+        (effective_q(31, 10), effective_q(0, 10), effective_q(5, 3)),
+        (8, 1, 1)
+    );
+    assert_eq!(SpliceAeConfig::default().fdr_method, FdrMethod::By);
+}
