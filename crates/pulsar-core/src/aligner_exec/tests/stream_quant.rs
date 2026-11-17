@@ -84,7 +84,7 @@ fn random_pairs(
 }
 
 #[test]
-fn per_chunk_gene_fold_matches_buffered_loci_quant_and_buffers_no_loci() {
+fn per_chunk_gene_fold_is_chunking_invariant_and_buffers_no_loci() {
     let mut rng = ChaCha8Rng::seed_from_u64(0x5155_414E_5432);
     let (ctgs, txs, qtxs) = fixture(&mut rng);
     let idx = VariantSplicedIndex::build(&ctgs, &[], &txs);
