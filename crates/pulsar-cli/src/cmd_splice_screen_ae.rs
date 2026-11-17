@@ -1,6 +1,8 @@
 //! `splice-screen --null bb-ae` (the default null, #363): argument checks and the printed cells of the
 //! `pulsar_core::splicing_ae` screen.
 
+use std::io;
+
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig};
@@ -34,7 +36,8 @@ pub(super) fn bb_ae_opts(
 }
 
 /// `--null bb-ae` cells to print: `padj <= max_fdr` and `|dJ| >= min` under `cfg` (every tested
-/// cell with `--all`), and in rank mode the `top_k` smallest-`p` cells per sample.
+/// cell with `--all`), and in rank mode the `top_k` smallest-`p` cells per sample. An
+/// `InvalidInput` error when no junction passes the bb-ae filter (nothing would be tested).
 #[expect(clippy::print_stderr, reason = "user-facing log of the bb-ae fit")]
 pub(super) fn bb_ae_cells(
     a: &SpliceScreenArgs,
@@ -42,8 +45,15 @@ pub(super) fn bb_ae_cells(
     cohort: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2OutlierConfig,
     mode: Mode,
-) -> Vec<Fraser2CohortOutlier> {
+) -> io::Result<Vec<Fraser2CohortOutlier>> {
     let res = screen_bb_ae(cohort, cfg, ae, a.samples.len());
+    if res.junctions == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--null bb-ae: no junction has >= 20 split reads in a sample and a 25 % quantile \
+             denominator >= 10, so nothing can be tested; use --null loo-bb for shallow cohorts",
+        ));
+    }
     let how = res.q_choice.as_ref().map_or_else(
         || String::from("--latent-q"),
         |c| format!("Gavish-Donoho {}, injected AUPRC {:?}", c.gd_rank, c.scores),
@@ -64,5 +74,5 @@ pub(super) fn bb_ae_cells(
             seen[c.sample_idx] <= a.top_k
         });
     }
-    cells
+    Ok(cells)
 }
