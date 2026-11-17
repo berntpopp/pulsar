@@ -58,6 +58,16 @@ pub(crate) fn chain_locus_anchors(
     (!spans.is_empty()).then_some((spans, junctions, q_bounds, adj_score))
 }
 
+/// Collinear-chain DP score of `anchors` alone (no gap filling or exon resolution): the cheap
+/// re-ranking score of [`crate::aligner_long_blind`].
+pub(crate) fn chain_dp_score(
+    chr: &IndexedChrom,
+    anchors: &[LongAnchor],
+    cfg: &AlignConfig,
+) -> Option<i32> {
+    dp_collinear_chain(chr, anchors, cfg).map(|(_, s)| s)
+}
+
 fn dp_collinear_chain(
     chr: &IndexedChrom,
     anchors: &[LongAnchor],

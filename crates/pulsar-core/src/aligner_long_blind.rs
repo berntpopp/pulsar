@@ -13,8 +13,8 @@ use rustc_hash::FxHashSet;
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{LongReadAlignment, OrientedSeedHit};
-use crate::aligner_long_cand::{chain_candidate, rechain_precise};
-use crate::aligner_long_chain::LongAnchor;
+use crate::aligner_long_cand::rechain_precise;
+use crate::aligner_long_chain::{LongAnchor, chain_dp_score};
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, populate_long_alignment_cigar};
 
 type Cand = (LongReadAlignment, Vec<LongAnchor>);
@@ -61,11 +61,10 @@ fn arg_max(scores: impl Iterator<Item = Option<i32>>) -> Option<usize> {
     best.map(|(i, _)| i)
 }
 
-/// Chain score of `c` re-ranked: `blind` drops annotation-derived anchors and uses
+/// Chain DP score of `c` re-ranked: `blind` drops annotation-derived anchors and uses
 /// annotation-neutral intron costs; otherwise every anchor with the full annotation discount.
 fn rescore(
     index: &VariantSplicedIndex,
-    seq: &[u8],
     c: &Cand,
     blind: Option<&FxHashSet<AnchorKey>>,
     cfg: &AlignConfig,
@@ -81,9 +80,7 @@ fn rescore(
         .collect();
     let mut c2 = *cfg;
     c2.junction.neutral_rank = blind.is_some();
-    let oriented = orient_seq(seq, a.is_rc);
-    chain_candidate(index, &oriented, &kept, (a.chrom_id, a.is_rc, false), &c2)
-        .map(|x| x.chain_score)
+    chain_dp_score(index.chroms.get(usize::from(a.chrom_id))?, &kept, &c2)
 }
 
 /// Edits of the exact (`CIGAR`) alignment plus read bases left unaligned outside poly(A/T) tails;
@@ -124,7 +121,7 @@ pub(crate) fn pick_with_blind_check(
         .map(|h| (h.chrom_id, h.is_rc, h.anchor.r_pos, h.anchor.g_pos))
         .collect();
     let rank = |blind: Option<&FxHashSet<AnchorKey>>| {
-        arg_max(cands.iter().map(|c| rescore(index, seq, c, blind, cfg)))
+        arg_max(cands.iter().map(|c| rescore(index, c, blind, cfg)))
     };
     let mut alts = vec![rank(Some(&dense))];
     if cfg.junction.neutral_rank {
