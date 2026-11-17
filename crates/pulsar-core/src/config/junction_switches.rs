@@ -1,11 +1,12 @@
-//! Junction-recall switches (`#365`), all off by default: off leaves every output byte-identical,
-//! and a switch is written to `<out>.config.toml` / the provenance only when on.
+//! Junction-recall switches (`#365`). `junction_neutral_rank` is off by default and written to
+//! `<out>.config.toml` / the provenance only when on; `junction_exact_annot` is on by default
+//! (v0.22) and always written, so an explicit `false` round-trips and changes the config hash.
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
 /// TOML `align.<key>`, env `PULSAR_<KEY>=0|1` (env overrides `--config`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JunctionSwitches {
     /// Long reads: rank candidate loci and compute `MAPQ` with every intron at the novel cost, so an
     /// annotated paralog no longer out-scores the true unannotated gene; the GTF discount still
@@ -19,13 +20,18 @@ pub struct JunctionSwitches {
     /// Short reads: an annotated/learned overhang hit blocks the de novo junction search only when
     /// it has 0 edits (1 otherwise), and an exact strict-canonical de novo overhang pays a penalty of
     /// 1 (2 otherwise), so it ties a 1-mismatch annotated one and wins on substitutions.
-    /// `align.junction_exact_annot`.
-    #[serde(
-        rename = "junction_exact_annot",
-        default,
-        skip_serializing_if = "is_off"
-    )]
+    /// `align.junction_exact_annot`, on by default (v0.22).
+    #[serde(rename = "junction_exact_annot", default = "super::default_on")]
     pub exact_annot: bool,
+}
+
+impl Default for JunctionSwitches {
+    fn default() -> Self {
+        Self {
+            neutral_rank: false,
+            exact_annot: true,
+        }
+    }
 }
 
 #[expect(
@@ -64,9 +70,10 @@ impl JunctionSwitches {
         Ok(false)
     }
 
-    /// Append the switches that are on (`key = true`) to the canonical TOML.
-    pub(super) fn write_toml(mut self, out: &mut String) {
-        write_true_keys(out, self.slots().map(|(k, _, slot)| (k, *slot)));
+    /// Append the switches to the canonical TOML: `neutral_rank` only when on, `exact_annot` always.
+    pub(super) fn write_toml(self, out: &mut String) {
+        write_true_keys(out, [("junction_neutral_rank", self.neutral_rank)]);
+        let _ = writeln!(out, "junction_exact_annot = {}", self.exact_annot);
     }
 }
 
@@ -84,26 +91,38 @@ pub(super) fn write_true_keys<'a>(
 mod tests {
     use crate::config::PulsarConfig;
 
-    /// Off by default and absent from the canonical TOML and JSON; on round-trips through both.
+    /// `neutral_rank` is off by default and absent from the canonical TOML and JSON; `exact_annot`
+    /// is on by default and always written; both settings of each round-trip through both.
     #[test]
-    fn junction_switches_default_off_and_round_trip_on() {
+    fn junction_switches_defaults_and_round_trip() {
         let def = PulsarConfig::default();
         let json = serde_json::to_string(&def.align).unwrap_or_default();
-        assert!(!def.to_toml_string().contains("junction_") && !json.contains("junction_"));
-        let mut on = PulsarConfig::default();
-        let toml = "[align]\njunction_neutral_rank = true\njunction_exact_annot = true\n";
-        assert!(on.apply_toml_str(toml).is_ok());
-        let j = on.align.junction;
-        assert!(j.neutral_rank && j.exact_annot);
-        let mut back = PulsarConfig::default();
-        assert!(back.apply_toml_str(&on.to_toml_string()).is_ok());
-        assert_eq!(back.align.junction, j);
-        let json = serde_json::to_string(&on.align).unwrap_or_default();
+        let toml = def.to_toml_string();
+        assert!(!toml.contains("junction_neutral_rank") && !json.contains("junction_neutral"));
+        assert!(toml.contains("junction_exact_annot = true\n"));
         assert!(json.contains("\"junction_exact_annot\":true"));
-        assert!(
-            serde_json::from_str::<crate::config::AlignConfig>(&json)
-                .is_ok_and(|a| a.junction == j)
-        );
+        for (nr, ea) in [(true, true), (false, false), (true, false)] {
+            let mut cfg = PulsarConfig::default();
+            let src =
+                format!("[align]\njunction_neutral_rank = {nr}\njunction_exact_annot = {ea}\n");
+            assert!(cfg.apply_toml_str(&src).is_ok());
+            let j = cfg.align.junction;
+            assert!(j.neutral_rank == nr && j.exact_annot == ea);
+            let mut back = PulsarConfig::default();
+            assert!(back.apply_toml_str(&cfg.to_toml_string()).is_ok());
+            assert_eq!(back.align.junction, j);
+            assert_ne!(
+                cfg.to_toml_string(),
+                toml,
+                "the config hash must see the setting"
+            );
+            let json = serde_json::to_string(&cfg.align).unwrap_or_default();
+            assert!(
+                serde_json::from_str::<crate::config::AlignConfig>(&json)
+                    .is_ok_and(|a| a.junction == j)
+            );
+        }
+        let mut back = PulsarConfig::default();
         assert!(
             back.apply_toml_str("[align]\njunction_exact_annot = 1\n")
                 .is_err()

@@ -5,11 +5,20 @@
 use pulsar_core::outrider_null::moderate_variances;
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
-    OutriderConfig, detect_cohort_expression_outliers, detect_outliers_and_aberrant_samples,
+    OutriderConfig, OutriderNull, detect_cohort_expression_outliers,
+    detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+
+/// The v0.21 default (`--null t`): these tests pin the `t` caller, not the v0.22 `nb-ae` default.
+fn t_null() -> OutriderConfig {
+    OutriderConfig {
+        null: OutriderNull::T,
+        ..OutriderConfig::default()
+    }
+}
 
 use pulsar_core::fmath;
 
@@ -68,13 +77,13 @@ fn mk_cohort(
 fn all_calls() -> OutriderConfig {
     OutriderConfig {
         max_fdr: 1.0,
-        ..OutriderConfig::default()
+        ..t_null()
     }
 }
 
 #[test]
 fn outrider_empty_cohort_returns_no_calls() {
-    let (calls, bad) = detect_outliers_and_aberrant_samples(&[], &[], &OutriderConfig::default());
+    let (calls, bad) = detect_outliers_and_aberrant_samples(&[], &[], &t_null());
     assert!(calls.is_empty() && bad.is_empty());
 }
 

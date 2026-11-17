@@ -6,6 +6,14 @@ use rand_chacha::ChaCha8Rng;
 use super::*;
 use crate::outrider_null::fit_nb_theta;
 
+/// The v0.21 default (`--null t`): these tests pin the `t` caller, not the v0.22 `nb-ae` default.
+fn t_null() -> OutriderConfig {
+    OutriderConfig {
+        null: OutriderNull::T,
+        ..OutriderConfig::default()
+    }
+}
+
 fn make_gene_rec(gene_idx: usize, tpm: f64, ase_padj_fdr: f64) -> GeneQuantRecord {
     GeneQuantRecord {
         gene_id: format!("ENSG{gene_idx:04}"),
@@ -76,7 +84,7 @@ fn records(y: &[Vec<f64>], dropout: Option<(usize, usize)>) -> Vec<Vec<GeneQuant
 #[test]
 fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder() {
     let cohort = records(&cohort(12, 400, false, 3), Some((0, 0)));
-    let cfg = OutriderConfig::default();
+    let cfg = t_null();
     assert_eq!(
         detect_cohort_expression_outliers(&cohort[..2], &[], &cfg),
         Vec::new()
@@ -100,7 +108,7 @@ fn outrider_null_is_calibrated_under_heavy_tailed_noise() {
     let all = OutriderConfig {
         max_fdr: 1.0,
         min_abs_log2_fc: 0.0,
-        ..OutriderConfig::default()
+        ..t_null()
     };
     let p: Vec<f64> = detect_cohort_expression_outliers(&cohort, &[], &all)
         .iter()
@@ -111,7 +119,7 @@ fn outrider_null_is_calibrated_under_heavy_tailed_noise() {
         let rate = p.iter().filter(|&&x| x < a).count() as f64 / p.len() as f64;
         assert!(rate <= 1.5 * a, "null P(p < {a}) = {rate}");
     }
-    let calls = detect_cohort_expression_outliers(&cohort, &[], &OutriderConfig::default());
+    let calls = detect_cohort_expression_outliers(&cohort, &[], &t_null());
     assert!(calls.len() <= 2, "{} calls on a null cohort", calls.len());
 }
 
@@ -139,8 +147,7 @@ fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
             cohort[s].push(rec);
         }
     }
-    let (calls, bad) =
-        detect_outliers_and_aberrant_samples(&cohort, &[], &OutriderConfig::default());
+    let (calls, bad) = detect_outliers_and_aberrant_samples(&cohort, &[], &t_null());
     let aberrant = include_str!("../../../fixtures/outrider_parity.aberrant.tsv");
     let want_bad: Vec<&str> = aberrant.lines().skip(1).collect();
     let got_bad: Vec<&str> = bad.iter().map(|&s| samples[s]).collect();
@@ -318,7 +325,7 @@ fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
         min_median_count: 0.0,
         latent_q: Some(2),
         null: OutriderNull::NbAe,
-        ..OutriderConfig::default()
+        ..t_null()
     };
     let key = |c: &OutriderOutlierCall| (c.sample_idx, c.gene_id.clone());
     let mut bh = detect_cohort_expression_outliers(&recs, &[], &all);

@@ -41,7 +41,7 @@ pub struct OutriderConfig {
     /// Optional explicit latent confounder dimension `q` (`None`: `--null t` uses `n/5` clamped to
     /// `[5, 20]`, `--null nb-ae` the automatic choice of `outrider_qsel`).
     pub latent_q: Option<usize>,
-    /// Null for the reported `p` (`default = t`).
+    /// Null for the reported `p` (`default = nb-ae` since v0.22).
     #[serde(default)]
     pub null: OutriderNull,
     /// Per-sample multiple-testing adjustment (`default = bh`).
@@ -64,11 +64,11 @@ pub enum FdrMethod {
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutriderNull {
-    /// Stratum-pooled Student-`t` on the moderated LOO statistic.
-    #[default]
+    /// Stratum-pooled Student-`t` on the moderated LOO statistic (the v0.21 default).
     T,
     /// Two-sided NB tail under an in-sample count-scale NB autoencoder mean and ML `theta`
-    /// (Brechtmann 2018; `outrider_ae`), no `t` guard (#367).
+    /// (Brechtmann 2018; `outrider_ae`), no `t` guard (#367). The default since v0.22.
+    #[default]
     NbAe,
 }
 
@@ -79,7 +79,7 @@ impl Default for OutriderConfig {
             max_fdr: 0.05,
             min_abs_log2_fc: 0.0,
             latent_q: None,
-            null: OutriderNull::T,
+            null: OutriderNull::NbAe,
             fdr_method: FdrMethod::Bh,
         }
     }

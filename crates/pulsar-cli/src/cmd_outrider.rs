@@ -254,12 +254,12 @@ mod tests {
             "{got:?}"
         );
         assert_eq!(c.latent_q, Some(4));
-        assert_eq!(c.null, OutriderNull::T);
+        assert_eq!(c.null, OutriderNull::NbAe, "nb-ae is the default");
         assert!(err(&["--null", "nb-ml", "-o", "o", "a=a.tsv"]).contains("invalid --null"));
         assert_eq!(c.fdr_method, FdrMethod::Bh);
-        let ae = parse_outrider_args(&args(&[
+        let t = parse_outrider_args(&args(&[
             "--null",
-            "nb-ae",
+            "t",
             "--fdr-method",
             "by",
             "-o",
@@ -267,8 +267,8 @@ mod tests {
             "a=a.tsv",
         ]));
         assert_eq!(
-            ae.ok().map(|a| (a.cfg.null, a.cfg.fdr_method)),
-            Some((OutriderNull::NbAe, FdrMethod::By))
+            t.ok().map(|a| (a.cfg.null, a.cfg.fdr_method)),
+            Some((OutriderNull::T, FdrMethod::By))
         );
     }
 
@@ -280,10 +280,10 @@ mod tests {
         assert!(err(&["-o", "o.tsv", "--latent-q", "-1"]).contains("invalid --latent-q"));
         assert!(err(&["-o", "o.tsv", "--min-median-count"]).contains("missing path after"));
         assert!(err(&["-o", "o.tsv", "--null", "nb"]).contains("invalid --null 'nb'"));
-        let q32 = ["--latent-q", "32", "-o", "o", "a=a.tsv", "--null", "nb-ae"];
-        assert!(err(&q32).contains("--latent-q must be <= 31 with --null nb-ae"));
+        let q32 = ["--latent-q", "32", "-o", "o", "a=a.tsv", "--null", "t"];
+        assert!(err(&q32[..5]).contains("--latent-q must be <= 31 with --null nb-ae"));
         assert!(
-            parse_outrider_args(&args(&q32[..5])).is_ok(),
+            parse_outrider_args(&args(&q32)).is_ok(),
             "the t null ignores q"
         );
         assert!(err(&["-o", "o.tsv", "--fdr-method", "x"]).contains("invalid --fdr-method 'x'"));
@@ -376,7 +376,10 @@ mod tests {
             ..OutriderConfig::default()
         };
         assert_eq!(resolve_latent_q(&[], &mut cfg).as_deref(), Some("7\tcli\n"));
-        let mut t = OutriderConfig::default();
+        let mut t = OutriderConfig {
+            null: OutriderNull::T,
+            ..OutriderConfig::default()
+        };
         assert_eq!(resolve_latent_q(&[], &mut t), None);
         // nb-ae without --latent-q and no testable cohort: nothing chosen, q stays unset.
         cfg.latent_q = None;

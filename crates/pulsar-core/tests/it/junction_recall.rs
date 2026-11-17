@@ -1,4 +1,5 @@
-//! `#365` junction-recall switches: each changes the targeted case and is a no-op when off.
+//! `#365` junction-recall switches: each changes the targeted case and is a no-op when off
+//! (`exact_annot` is on by default since v0.22).
 
 use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_read,
@@ -114,15 +115,15 @@ fn sr_near_annot_junction(cfg: &AlignConfig) -> Option<(u32, u32)> {
 }
 
 /// `exact_annot`: the exact novel junction ties the 1-mismatch annotated one on edit distance and
-/// wins on substitutions; off keeps the annotated one.
+/// wins on substitutions (on by default since v0.22); off keeps the annotated one.
 #[test]
 fn exact_annot_prefers_exact_novel_junction_over_one_mismatch_annotated() {
     assert_eq!(
         sr_near_annot_junction(&AlignConfig::default()),
-        Some((20_000, 30_000))
+        Some((20_000, 30_006))
     );
-    let cfg = on(|c| c.junction.exact_annot = true);
-    assert_eq!(sr_near_annot_junction(&cfg), Some((20_000, 30_006)));
+    let cfg = on(|c| c.junction.exact_annot = false);
+    assert_eq!(sr_near_annot_junction(&cfg), Some((20_000, 30_000)));
 }
 
 /// Fusion partner (`chr3`) joined to a 2-exon annotated gene (`chr1`, 400 bp intron) that has an
