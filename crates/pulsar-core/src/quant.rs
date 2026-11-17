@@ -22,7 +22,6 @@ pub const DEFAULT_ASE_RHO: f64 = 0.005;
 pub(crate) const BIN_SHIFT: u32 = 10;
 const SPLICED_SPAN_THRESHOLD: u32 = 400;
 const ENDPOINT_PROBE_BP: u32 = 75;
-const PAR_LOCI_CHUNK: usize = 8_192;
 const MIN_ASE_DEPTH: u32 = 5;
 
 type GeneGroupVal = (
@@ -70,7 +69,7 @@ pub struct GeneQuantIndex {
     chrom_bin_genes: Vec<Vec<u32>>,
     /// `align.ase_overlap_all` (`#370`): credit a het site to every gene with an exon over it.
     pub(crate) ase_overlap_all: bool,
-    /// `--count-ambiguous drop` (`#368`): [`Self::lookup_fragment_gene`] leaves a fragment on
+    /// `--count-ambiguous drop` (`#368`): gene lookup leaves a fragment on
     /// exons of two or more genes unassigned instead of giving it to the max-overlap gene.
     pub drop_ambiguous: bool,
 }
@@ -178,7 +177,8 @@ impl GeneQuantIndex {
 
     /// Assign a mapped fragment `[loc.start, loc.end)` to the highest-overlap [`GeneEntry`] on the
     /// fragment's strand (any strand when `loc.strand` is `Unknown`); `None` for an ambiguous
-    /// fragment under [`Self::drop_ambiguous`].
+    /// fragment under [`Self::drop_ambiguous`]. Span-only: spliced or long fragments score their
+    /// ends; a streamed run with aligned blocks uses [`Self::lookup_blocks_gene`] instead.
     #[must_use]
     pub fn lookup_fragment_gene(&self, loc: &FragmentLocus) -> Option<u32> {
         if loc.end <= loc.start {
@@ -202,11 +202,8 @@ impl GeneQuantIndex {
             }
             for &g_idx in self.bin_candidates(loc.chrom_id, bin) {
                 let gene = &self.genes[g_idx as usize];
-                // `--library-strand` (#368): a stranded fragment never counts for an antisense gene.
                 if !mark_seen(&mut seen, &mut n_seen, g_idx)
-                    || (loc.strand != SpliceStrand::Unknown
-                        && gene.strand != SpliceStrand::Unknown
-                        && gene.strand != loc.strand)
+                    || !blocks::strand_compatible(loc.strand, gene.strand)
                 {
                     continue;
                 }
@@ -275,19 +272,13 @@ impl GeneQuantIndex {
         self.quantify_counts(counts, summary)
     }
 
-    /// Fold one chunk of `loci` into `acc`: integer sums, so any chunking gives identical totals.
+    /// Fold one chunk of `loci` into `acc` by span-only gene lookup ([`Self::lookup_fragment_gene`];
+    /// the streamed `--out-counts` path assigns genes from aligned blocks instead).
     pub fn fold_loci(&self, acc: &mut GeneFragmentCounts, loci: &[Option<FragmentLocus>]) {
-        acc.fragments += loci.len();
-        if self.genes.is_empty() {
-            return;
-        }
-        let (raw, spl) = self.count_fragments_parallel(loci);
-        acc.raw.resize(raw.len(), 0);
-        acc.spliced.resize(spl.len(), 0);
-        acc.raw.iter_mut().zip(raw).for_each(|(a, b)| *a += b);
-        acc.spliced.iter_mut().zip(spl).for_each(|(a, b)| *a += b);
-        let (sum, cnt) = fld_sums(loci);
-        acc.fld = (acc.fld.0 + sum, acc.fld.1 + cnt);
+        let frags: Vec<_> = (loci.par_iter())
+            .map(|l| l.map(|l| (l, self.lookup_fragment_gene(&l))))
+            .collect();
+        self.fold_assigned(acc, &frags);
     }
 
     /// [`Self::quantify_batch`] from pre-folded `counts` (`summary.loci` is not read).
@@ -365,35 +356,6 @@ impl GeneQuantIndex {
             return &[];
         }
         &self.chrom_bin_genes[cid][offsets[b] as usize..offsets[b + 1] as usize]
-    }
-
-    fn count_fragments_parallel(&self, loci: &[Option<FragmentLocus>]) -> (Vec<u32>, Vec<u32>) {
-        let n = self.genes.len();
-        loci.par_chunks(PAR_LOCI_CHUNK)
-            .fold(
-                || (vec![0u32; n], vec![0u32; n]),
-                |(mut raw, mut spl), chunk| {
-                    for loc in chunk.iter().flatten() {
-                        if let Some(g_idx) = self.lookup_fragment_gene(loc) {
-                            raw[g_idx as usize] += 1;
-                            spl[g_idx as usize] += u32::from(loc.is_spliced);
-                        }
-                    }
-                    (raw, spl)
-                },
-            )
-            .reduce(
-                || (vec![0u32; n], vec![0u32; n]),
-                |(mut r_a, mut s_a), (r_b, s_b)| {
-                    for (a, b) in r_a.iter_mut().zip(r_b) {
-                        *a += b;
-                    }
-                    for (a, b) in s_a.iter_mut().zip(s_b) {
-                        *a += b;
-                    }
-                    (r_a, s_a)
-                },
-            )
     }
 
     pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
@@ -496,19 +458,6 @@ fn merge_intervals(mut ivs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     }
     out.push((cur_s, cur_e));
     out
-}
-
-/// `(sum, count)` of unspliced `50..=800` bp fragment spans.
-fn fld_sums(loci: &[Option<FragmentLocus>]) -> (u64, u64) {
-    let (mut sum, mut cnt) = (0u64, 0u64);
-    for loc in loci.iter().flatten() {
-        let sp = loc.end.saturating_sub(loc.start);
-        if !loc.is_spliced && (50..=800).contains(&sp) {
-            sum += u64::from(sp);
-            cnt += 1;
-        }
-    }
-    (sum, cnt)
 }
 
 /// `(has_end, overlap)` of a fragment with union exons `ex`: a spliced or long fragment scores its
@@ -683,6 +632,9 @@ fn mark_seen(seen: &mut [u32; 16], n: &mut usize, g_idx: u32) -> bool {
     }
     true
 }
+
+mod blocks;
+pub(crate) use blocks::AssignedLocus;
 
 #[cfg(test)]
 mod tests;
