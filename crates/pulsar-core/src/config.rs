@@ -45,7 +45,7 @@ pub struct AlignConfig {
     /// dropped) as unphased gene-ASE sites. TOML `align.ase_from_calls`, CLI `--ase-from-calls`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ase_from_calls: bool,
-    /// `#365` junction-recall switches (`align.junction_*`, env `PULSAR_JUNCTION_*`), off by default.
+    /// `#365` junction-recall switches (`align.junction_*`, env `PULSAR_JUNCTION_*`); `exact_annot` on.
     #[serde(flatten)]
     pub junction: JunctionSwitches,
     /// `--count-ambiguous drop` (`#368`, TOML `align.count_drop_ambiguous`): `--out-counts` leaves

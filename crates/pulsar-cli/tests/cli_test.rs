@@ -247,7 +247,47 @@ fn verify_index_and_align_cli(bin: &str, tmp: &Path) {
     let prov_p = Path::new(&format!("{}.prov.json", sam_file.display())).to_path_buf();
     let cfg_p = Path::new(&format!("{}.config.toml", sam_file.display())).to_path_buf();
     assert!(prov_p.exists() && cfg_p.exists());
+    let cfg_on = fs::read_to_string(&cfg_p).unwrap_or_default();
+    assert!(cfg_on.contains("junction_exact_annot = true\n"));
+    verify_exact_annot_env_off(bin, tmp, &cfg_on);
     verify_align_cli_rejects_invalid_flag_combinations(bin, tmp);
+}
+
+/// `PULSAR_JUNCTION_EXACT_ANNOT=0` turns the v0.22 default off, in `<out>.config.toml` (and so in
+/// the config hash) too.
+fn verify_exact_annot_env_off(bin: &str, tmp: &Path, cfg_on: &str) {
+    let sam = tmp.join("cmd_align_exact_off.sam");
+    let out = Command::new(bin)
+        .env("PULSAR_JUNCTION_EXACT_ANNOT", "0")
+        .args([
+            "align",
+            "--preset",
+            "sr",
+            "--threads",
+            "2",
+            "--fasta",
+            &tmp.join("ref.fa").display().to_string(),
+            "--index",
+            &tmp.join("cmd_idx.pidx").display().to_string(),
+            "--gtf",
+            &tmp.join("genes.gtf").display().to_string(),
+            "--fq1",
+            &tmp.join("r1.fq").display().to_string(),
+            "--fq2",
+            &tmp.join("r2.fq").display().to_string(),
+            "--out-sam",
+            &sam.display().to_string(),
+        ])
+        .output();
+    assert!(out.is_ok_and(|o| o.status.success()));
+    let cfg_off = fs::read_to_string(format!("{}.config.toml", sam.display())).unwrap_or_default();
+    assert_eq!(
+        cfg_off,
+        cfg_on.replace(
+            "junction_exact_annot = true",
+            "junction_exact_annot = false"
+        )
+    );
 }
 
 fn verify_align_cli_rejects_invalid_flag_combinations(bin: &str, tmp: &Path) {
@@ -550,8 +590,9 @@ fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically()
     let tmp = std::env::temp_dir().join(format!("pulsar_outrider_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let specs = write_outrider_cohort(&tmp);
+    // `--null t`: the Python reference is the `t` caller; the default (`nb-ae`, auto `q`) is below.
     let run = |out: &Path| {
-        let mut args = vec![String::from("outrider"), String::from("-o")];
+        let mut args: Vec<String> = ["outrider", "--null", "t", "-o"].map(String::from).into();
         args.push(out.display().to_string());
         args.extend(specs.iter().cloned());
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -579,6 +620,15 @@ fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically()
     assert!(rows.iter().all(|r| r[0] != "S15"));
     let aberrant = fs::read_to_string(tmp.join("o1.tsv.aberrant.tsv")).unwrap_or_default();
     assert_eq!(aberrant, "sample\nS15\n");
+    let o4 = tmp.join("o4.tsv").display().to_string();
+    let mut args = vec!["outrider", "-o", &o4];
+    args.extend(specs.iter().map(String::as_str));
+    assert_eq!(run_pulsar(&args).0, Some(0));
+    let q = fs::read_to_string(format!("{o4}.latent_q.tsv")).unwrap_or_default();
+    assert!(
+        q.contains("\tauto ("),
+        "default nb-ae picks q automatically: {q}"
+    );
     // A table without a required column fails the run instead of being skipped.
     let broken = tmp.join("broken.tsv");
     let _ = fs::write(&broken, "gene_id\tchrom\nG1\tchr1\n");

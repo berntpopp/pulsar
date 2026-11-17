@@ -692,9 +692,9 @@ mod tests {
 
     #[test]
     fn exact_annot_searches_de_novo_past_a_one_edit_annotated_hit() {
-        let mut on = AlignConfig::default();
-        assert_eq!(right_junction(&on), Some((20_000, 30_000)));
-        on.junction.exact_annot = true;
-        assert_eq!(right_junction(&on), Some((20_000, 30_006)));
+        let mut cfg = AlignConfig::default();
+        assert_eq!(right_junction(&cfg), Some((20_000, 30_006)));
+        cfg.junction.exact_annot = false;
+        assert_eq!(right_junction(&cfg), Some((20_000, 30_000)));
     }
 }
