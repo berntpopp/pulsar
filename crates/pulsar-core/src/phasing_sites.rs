@@ -10,29 +10,64 @@ use crate::splicing::SpliceStrand;
 use crate::stats::compute_het_gq;
 use rayon::prelude::*;
 
-/// Each read's candidate-site observations, `site << 1 | is_alt`, in probe order.
+/// Each read's candidate-site observations, `site << 1 | is_alt`, in probe order, packed by
+/// [`push_obs`] (#369: a B7 `HiFi` sample has 1.98e9 of them, 16 GB as `u64`; mostly 1 B packed).
 fn probe_reads(
     index: &VariantSplicedIndex,
     oriented_reads: &[std::borrow::Cow<'_, [u8]>],
     alignments: &[Option<LongReadAlignment>],
     cand_sites: &[(u8, u32, u8, SpliceStrand)],
     sj_margin: u32,
-) -> Vec<Vec<u64>> {
+) -> Vec<Vec<u8>> {
     oriented_reads
         .par_iter()
         .zip(alignments.par_iter())
         .map(|(seq, aln_opt)| {
-            let mut obs = Vec::new();
+            let (mut obs, mut prev) = (Vec::new(), 0);
             if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
                 && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
             {
                 probe_read_at_candidates(chr, seq, aln, (cand_sites, sj_margin), &mut |s, alt| {
-                    obs.push((s as u64) << 1 | u64::from(alt));
+                    push_obs(&mut obs, &mut prev, (s as u64) << 1 | u64::from(alt));
                 });
             }
+            obs.shrink_to_fit(); // every read's buffer is held until genotyping ends
             obs
         })
         .collect()
+}
+
+/// Append observation `o` (`site << 1 | is_alt`) as a LEB128 varint of the zigzag site delta to
+/// the previous one, shifted left by one, plus the alt bit. A read's next observation is
+/// usually the next candidate site, so most take one byte.
+fn push_obs(buf: &mut Vec<u8>, prev: &mut u64, o: u64) {
+    let d = (o >> 1).wrapping_sub(*prev);
+    *prev = o >> 1;
+    let mut v = ((d << 1) ^ 0u64.wrapping_sub(d >> 63)) << 1 | (o & 1);
+    while v >= 0x80 {
+        buf.push(u8::try_from(v & 0x7f).unwrap_or(0) | 0x80);
+        v >>= 7;
+    }
+    buf.push(u8::try_from(v).unwrap_or(0));
+}
+
+/// The observations of one [`push_obs`]-packed buffer, in push order.
+fn decode_obs(buf: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    let (mut bytes, mut prev) = (buf.iter(), 0u64);
+    std::iter::from_fn(move || {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let b = *bytes.next()?;
+            v |= u64::from(b & 0x7f) << shift;
+            shift += 7;
+            if b < 0x80 {
+                break;
+            }
+        }
+        let z = v >> 1;
+        prev = prev.wrapping_add((z >> 1) ^ 0u64.wrapping_sub(z & 1));
+        Some(prev << 1 | (v & 1))
+    })
 }
 
 pub(crate) fn genotype_and_collect_observations(
@@ -65,7 +100,7 @@ pub(crate) fn genotype_and_collect_observations(
 
 /// `[depth, alt count]` per site, saturating at `u32::MAX`: summed over 32 read blocks in
 /// parallel (per-observation atomic adds on shared counters cost ~1,200 CPU-s on ONT cDNA).
-fn site_counts(per_read: &[Vec<u64>], n_sites: usize) -> Vec<[u32; 2]> {
+fn site_counts(per_read: &[Vec<u8>], n_sites: usize) -> Vec<[u32; 2]> {
     let add = |mut a: Vec<[u32; 2]>, b: Vec<[u32; 2]>| {
         for (x, y) in a.iter_mut().zip(&b) {
             *x = [x[0].saturating_add(y[0]), x[1].saturating_add(y[1])];
@@ -75,7 +110,7 @@ fn site_counts(per_read: &[Vec<u64>], n_sites: usize) -> Vec<[u32; 2]> {
     (per_read.par_chunks(per_read.len().div_ceil(32).max(1)))
         .map(|reads| {
             let mut c = vec![[0u32; 2]; n_sites];
-            for &o in reads.iter().flatten() {
+            for o in reads.iter().flat_map(|r| decode_obs(r)) {
                 let e = &mut c[(o >> 1) as usize];
                 *e = [
                     e[0].saturating_add(1),
@@ -89,13 +124,14 @@ fn site_counts(per_read: &[Vec<u64>], n_sites: usize) -> Vec<[u32; 2]> {
 
 /// Each read's `(variant, is_alt)` at het sites (`het_idx[site]`, `usize::MAX` if none), in the
 /// order a walk over the sites, each over its reads in read order, pushes them: a stable sort
-/// of the read's observations by site.
-fn het_read_obs(per_read: Vec<Vec<u64>>, het_idx: &[usize]) -> ReadVarObs {
+/// of the read's het-site observations by site.
+fn het_read_obs(per_read: Vec<Vec<u8>>, het_idx: &[usize]) -> ReadVarObs {
     per_read
         .into_par_iter()
-        .map(|mut obs| {
-            obs.sort_by_key(|o| o >> 1);
+        .map(|packed| {
             let het = |o: u64| Some(het_idx[(o >> 1) as usize]).filter(|&v| v != usize::MAX);
+            let mut obs: Vec<u64> = decode_obs(&packed).filter(|&o| het(o).is_some()).collect();
+            obs.sort_by_key(|o| o >> 1);
             obs.into_iter()
                 .filter_map(|o| Some((het(o)?, o & 1 == 1)))
                 .collect()
@@ -178,6 +214,37 @@ mod tests {
                 }
             }
         }
-        assert_eq!(het_read_obs(per_read, &het_idx), want);
+        let packed: Vec<Vec<u8>> = per_read.iter().map(|r| pack(r)).collect();
+        assert_eq!(het_read_obs(packed, &het_idx), want);
+    }
+
+    fn pack(obs: &[u64]) -> Vec<u8> {
+        let (mut buf, mut prev) = (Vec::new(), 0);
+        obs.iter().for_each(|&o| push_obs(&mut buf, &mut prev, o));
+        buf
+    }
+
+    #[test]
+    fn packed_observations_round_trip_in_push_order() {
+        let mut rng = ChaCha8Rng::seed_from_u64(369);
+        let big = 1u64 << 40;
+        for _ in 0..200 {
+            let n = rng.gen_range(0..50);
+            // ascending runs, repeats, backward jumps and huge indices
+            let obs: Vec<u64> = (0..n)
+                .map(|_| {
+                    let hi = [64, big][usize::from(rng.gen_bool(0.1))];
+                    rng.gen_range(0..hi) << 1 | rng.gen_range(0..2)
+                })
+                .collect();
+            assert_eq!(decode_obs(&pack(&obs)).collect::<Vec<_>>(), obs);
+        }
+        let run: Vec<u64> = (1_000..1_500).map(|s| s << 1 | (s & 1)).collect();
+        // site +1 steps after the first: one byte per observation
+        assert_eq!(pack(&run).len(), 2 + 499);
+        assert_eq!(
+            site_counts(&[pack(&[4, 5, 5]), pack(&[5])], 3),
+            vec![[0, 0], [0, 0], [4, 3]]
+        );
     }
 }
