@@ -84,7 +84,7 @@ fn rescore(
 }
 
 /// Edits of the exact (`CIGAR`) alignment plus read bases left unaligned outside poly(A/T) tails;
-/// the fast `NM` estimate mis-ordered near-equal copies (segmental duplications).
+/// the fast `NM` estimate wrongly ordered near-equal copies (segmental duplications).
 fn base_cost(index: &VariantSplicedIndex, seq: &[u8], aln: &LongReadAlignment) -> u64 {
     let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
         return u64::MAX;
@@ -104,7 +104,7 @@ pub(crate) fn pick_with_blind_check(
     index: &VariantSplicedIndex,
     seq: &[u8],
     mut cands: Vec<Cand>,
-    dense: &[OrientedSeedHit],
+    dense: Option<&[OrientedSeedHit]>,
     cfg: &AlignConfig,
 ) -> (Option<LongReadAlignment>, i32) {
     let Some(w) = arg_max(cands.iter().map(|c| Some(c.0.chain_score))) else {
@@ -116,6 +116,17 @@ pub(crate) fn pick_with_blind_check(
         .filter(|&(i, _)| i != w)
         .map(|(_, c)| c.0.chain_score)
         .fold(0, i32::max);
+    let Some(dense) = dense else {
+        return (
+            Some(rechain_precise(
+                index,
+                seq,
+                core::mem::take(&mut cands[w]),
+                cfg,
+            )),
+            second,
+        );
+    };
     let dense: FxHashSet<AnchorKey> = dense
         .iter()
         .map(|h| (h.chrom_id, h.is_rc, h.anchor.r_pos, h.anchor.g_pos))
@@ -127,14 +138,15 @@ pub(crate) fn pick_with_blind_check(
     if cfg.junction.neutral_rank {
         alts.push(rank(None));
     }
+    alts.retain(|&b| b.is_some_and(|b| b != w));
+    alts.dedup();
     let win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
+    if alts.is_empty() {
+        return (Some(win), second);
+    }
+    // Exact costs only when a re-ranking disagrees (the common case pays nothing extra).
     let (mut best, mut cost) = (None, base_cost(index, seq, &win));
-    let mut tried = vec![w];
     for b in alts.into_iter().flatten() {
-        if tried.contains(&b) {
-            continue;
-        }
-        tried.push(b);
         let alt = rechain_precise(index, seq, core::mem::take(&mut cands[b]), cfg);
         let c = base_cost(index, seq, &alt);
         if c < cost {

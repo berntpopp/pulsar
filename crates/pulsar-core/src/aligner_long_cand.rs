@@ -13,9 +13,53 @@ use rustc_hash::FxHashMap;
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{LongReadAlignment, tidy_locus_anchors};
+use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, tidy_locus_anchors};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, rescue_terminal_splices};
+
+const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
+
+type LocusBinKey = (u8, bool, u32);
+type LocusBinVal = (u32, u32, u32, u32);
+
+/// Up to 6 candidate loci `(chrom, is_rc, lo, hi)`: 16 kb density bins ranked by read-distinct seed
+/// votes (transcript-window seeds count twice), padded by half the max intron.
+pub(crate) fn top_candidate_loci(
+    hits: &[OrientedSeedHit],
+    max_intron_len: u32,
+) -> Vec<(u8, bool, u32, u32)> {
+    let mut bins: FxHashMap<LocusBinKey, LocusBinVal> = FxHashMap::default();
+    for h in hits {
+        let (g, r_bin) = (h.anchor.g_pos, (h.anchor.r_pos >> 3).max(1));
+        let b0 = g >> LOCUS_BIN_SHIFT;
+        for b in [b0.saturating_sub(1), b0] {
+            let e = bins.entry((h.chrom_id, h.is_rc, b)).or_insert((0, g, g, 0));
+            (e.1, e.2) = (e.1.min(g), e.2.max(g));
+            if e.3 != r_bin {
+                (e.0, e.3) = (e.0 + if h.anchor.is_vwin { 2 } else { 1 }, r_bin);
+            }
+        }
+    }
+    let mut ranked: Vec<(LocusBinKey, LocusBinVal)> = bins.into_iter().collect();
+    ranked.sort_unstable_by_key(|&((cid, is_rc, b), (votes, min_g, _, _))| {
+        (Reverse(votes), cid, is_rc, min_g, b)
+    });
+    let pad = max_intron_len >> 1;
+    let mut out: Vec<(u8, bool, u32, u32)> = Vec::with_capacity(6);
+    for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
+        let (lo, hi) = (min_g.saturating_sub(pad), max_g.saturating_add(pad));
+        if !out
+            .iter()
+            .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)
+        {
+            out.push((cid, is_rc, lo, hi));
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// Minimum aligned query span (bp) of a whole-genome primary alignment.
 pub(crate) const MIN_WG_ALIGNED_QUERY: u32 = 40;
