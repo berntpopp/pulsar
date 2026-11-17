@@ -1,7 +1,6 @@
 //! Native Long-Read RNA-seq (`ONT directRNA`, `ONT directcDNA`, `PacBio Iso-Seq`) spliced aligner.
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
 use crate::aligner::{
     IndexedChrom, VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat,
@@ -9,7 +8,9 @@ use crate::aligner::{
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_blind::{add_uncovered_loci, annotation_blind_hits, pick_with_blind_check};
-use crate::aligner_long_cand::{MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates};
+use crate::aligner_long_cand::{
+    MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates, top_candidate_loci,
+};
 use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
@@ -40,7 +41,6 @@ const MIN_VWIN_SEG_OVERLAP: u16 = 5;
 const MIN_PRIMARY_SEEDS_PER_KB: usize = 40;
 /// Weak primary candidate: aligns under this percentage of the non-poly(A/T) read.
 const WEAK_ALIGNED_PCT: usize = 80;
-const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
 
 /// Full multi-exon spliced alignment for a single long RNA-seq read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +112,7 @@ pub fn align_long_batch_with_cigar<S: AsRef<[u8]> + Sync>(
 ) -> (AlignBatchSummary, Vec<Option<LongReadAlignment>>) {
     let mut alignments: Vec<Option<LongReadAlignment>> = reads
         .par_iter()
-        .map(|r| align_long_read_core(index, r.as_ref(), cfg, emit_cigar))
+        .map(|r| align_long_read_core(index, r.as_ref(), cfg, (emit_cigar, true)))
         .collect();
     // The fusion/circRNA report is not returned, so skip its read-only re-alignment (#360, as #338).
     let _ = refine_long_alignments(index, reads, &mut alignments);
@@ -132,7 +132,7 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
 ) -> (AlignBatchSummary, NativePhasingReport) {
     let mut alignments: Vec<Option<LongReadAlignment>> = reads
         .par_iter()
-        .map(|r| align_long_read_core(index, r.as_ref(), cfg, false))
+        .map(|r| align_long_read_core(index, r.as_ref(), cfg, (false, true)))
         .collect();
     let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
@@ -189,14 +189,15 @@ pub fn align_long_read(
     seq: &[u8],
     cfg: &AlignConfig,
 ) -> Option<LongReadAlignment> {
-    align_long_read_core(index, seq, cfg, true)
+    align_long_read_core(index, seq, cfg, (true, true))
 }
 
+/// `second_opinion`: arbitrate the locus choice against the annotation-blind re-ranking (#365).
 pub(crate) fn align_long_read_core(
     index: &VariantSplicedIndex,
     seq: &[u8],
     cfg: &AlignConfig,
-    emit_cigar: bool,
+    (emit_cigar, second_opinion): (bool, bool),
 ) -> Option<LongReadAlignment> {
     if seq.len() < SYNCMER_K || index.chroms.is_empty() {
         return None;
@@ -212,11 +213,22 @@ pub(crate) fn align_long_read_core(
         d.collect_hits(index, seq, &mut hits);
     }
     let mut rc_cache = None;
-    let (mut best, mut second_score) =
-        best_from_hits(index, seq, (&hits, n_pri), &mut rc_cache, cfg);
+    let (mut best, mut second_score) = best_from_hits(
+        index,
+        seq,
+        (&hits, n_pri, second_opinion),
+        &mut rc_cache,
+        cfg,
+    );
     if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(best.as_ref(), seq)) {
         d.collect_hits(index, seq, &mut hits);
-        let (b2, s2) = best_from_hits(index, seq, (&hits, n_pri), &mut rc_cache, cfg);
+        let (b2, s2) = best_from_hits(
+            index,
+            seq,
+            (&hits, n_pri, second_opinion),
+            &mut rc_cache,
+            cfg,
+        );
         if accept_dense_cand(b2.as_ref(), best.as_ref()) {
             (best, second_score) = (b2, s2);
         }
@@ -236,13 +248,15 @@ pub(crate) fn align_long_read_core(
 fn best_from_hits(
     index: &VariantSplicedIndex,
     seq: &[u8],
-    (hits, n_pri): (&[OrientedSeedHit], usize),
+    (hits, n_pri, second_opinion): (&[OrientedSeedHit], usize, bool),
     rc_cache: &mut Option<Vec<u8>>,
     cfg: &AlignConfig,
 ) -> (Option<LongReadAlignment>, i32) {
     let mut loci = top_candidate_loci(hits, cfg.max_intron_len);
-    let blind = annotation_blind_hits(hits, n_pri);
-    add_uncovered_loci(&mut loci, &top_candidate_loci(&blind, cfg.max_intron_len));
+    if second_opinion {
+        let blind = annotation_blind_hits(hits, n_pri);
+        add_uncovered_loci(&mut loci, &top_candidate_loci(&blind, cfg.max_intron_len));
+    }
     let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(loci.len());
     for (chrom_id, is_rc, min_g, max_g) in loci {
         let anchors = extract_locus_anchors(hits, (chrom_id, is_rc), (min_g, max_g));
@@ -258,7 +272,7 @@ fn best_from_hits(
     if index.is_whole_genome() {
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
-    let dense = hits.get(n_pri..).unwrap_or_default();
+    let dense = second_opinion.then(|| hits.get(n_pri..).unwrap_or_default());
     let (mut best, second_score) = pick_with_blind_check(index, seq, cands, dense, cfg);
     // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
     if index.is_whole_genome() {
@@ -548,43 +562,6 @@ pub(crate) fn append_record_anchors(
             }
         }
     }
-}
-
-type LocusBinKey = (u8, bool, u32);
-type LocusBinVal = (u32, u32, u32, u32);
-
-fn top_candidate_loci(hits: &[OrientedSeedHit], max_intron_len: u32) -> Vec<(u8, bool, u32, u32)> {
-    let mut bins: FxHashMap<LocusBinKey, LocusBinVal> = FxHashMap::default();
-    for h in hits {
-        let (g, r_bin) = (h.anchor.g_pos, (h.anchor.r_pos >> 3).max(1));
-        let b0 = g >> LOCUS_BIN_SHIFT;
-        for b in [b0.saturating_sub(1), b0] {
-            let e = bins.entry((h.chrom_id, h.is_rc, b)).or_insert((0, g, g, 0));
-            (e.1, e.2) = (e.1.min(g), e.2.max(g));
-            if e.3 != r_bin {
-                (e.0, e.3) = (e.0 + if h.anchor.is_vwin { 2 } else { 1 }, r_bin);
-            }
-        }
-    }
-    let mut ranked: Vec<(LocusBinKey, LocusBinVal)> = bins.into_iter().collect();
-    ranked.sort_unstable_by_key(|&((cid, is_rc, b), (votes, min_g, _, _))| {
-        (core::cmp::Reverse(votes), cid, is_rc, min_g, b)
-    });
-    let pad = max_intron_len >> 1;
-    let mut out: Vec<(u8, bool, u32, u32)> = Vec::with_capacity(6);
-    for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
-        let (lo, hi) = (min_g.saturating_sub(pad), max_g.saturating_add(pad));
-        if !out
-            .iter()
-            .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)
-        {
-            out.push((cid, is_rc, lo, hi));
-            if out.len() >= 6 {
-                break;
-            }
-        }
-    }
-    out
 }
 
 fn extract_locus_anchors(
