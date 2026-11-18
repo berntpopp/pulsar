@@ -261,3 +261,13 @@ fn latent_q_is_capped_by_the_cohort_size() {
     );
     assert_eq!(SpliceAeConfig::default().fdr_method, FdrMethod::By);
 }
+
+#[test]
+fn latent_q_falls_back_to_gavish_donoho_when_no_cell_can_be_injected() {
+    // Every denominator is below `min_n`, so the injection search has nothing to score.
+    let c = cohort((40, 300, 3), 17, &[]);
+    let choice = select_splice_latent_q(&c, 1e9);
+    assert!(choice.scores.is_empty(), "{choice:?}");
+    assert_eq!(choice.q, choice.gd_rank.clamp(1, MAX_Q.min(38)));
+    assert!((2..=4).contains(&choice.gd_rank), "{choice:?}");
+}
