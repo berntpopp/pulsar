@@ -31,5 +31,9 @@ for q, (fa, sa, ea) in a.items():
     elif fa[:4] + fa[5:] == fb[:4] + fb[5:]:
         t["MAPQ only"] += 1
     else:
-        t["other fields"] += 1
+        ta = {x[:2]: x for x in fa[11:]}
+        tb = {x[:2]: x for x in fb[11:]}
+        diff = [n for n, i in (("POS", 3), ("FLAG", 1), ("CIGAR", 5)) if fa[i] != fb[i]]
+        diff += sorted(k for k in set(ta) | set(tb) if ta.get(k) != tb.get(k))
+        t["other: " + "+".join(diff or ["SEQ/QUAL"])] += 1
 print(sys.argv[2], len(a), dict(sorted(t.items())))
