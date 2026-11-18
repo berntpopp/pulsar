@@ -183,3 +183,11 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 - **Gate:** gate 5 (TPR `>=` best `- 0.02`, FDR `<= 0.075`); counts byte-identical at 16 and 3 threads; peak RSS within 1 %.
 - **Command:** `scripts/cluster/v023/de368/arm.sh` (per-sample `pulsar align --preset sr ... --out-counts`) and `de.sh` (DESeq2 + `score.py run --sections de`), `fc_concord.py`, regression gate `scripts/cluster/regress/run.sh` label `de368`. Summary: [`results/v0.23_de_block_ambiguity.md`](../results/v0.23_de_block_ambiguity.md).
 - **Result (2026-11-17):** refuted. With the gate flags, TPR/FDR moved from 0.586/0.156 to 0.584/0.160; with the default flags, from 0.613/0.274 to 0.615/0.261. Gate 5 still fails. The change is kept as a correctness fix (one block rule for every gene lookup).
+
+## H12 — Gene ASE recall and VCF-free precision (`#370`, gate 6)
+- **Hypothesis:** PULSAR's gate-6 allelic-imbalance recall gap to GATK (0.750 vs 0.917) and the VCF-free ASE (`--ase-from-calls`) precision of 0.60 have identifiable causes; fixing the dominant one reaches AI recall `>= 0.85` with precision `>= 0.8`.
+- **Dataset:** B7 SR simulation (100 samples, `pulsar-sim` seed 42); HG002 GM24385 Illumina PE RNA-seq (first 200k pairs) with GIAB v4.2.1 for the real-data cost of the editing rule.
+- **Competitor / oracle:** GATK ASEReadCounter on the same panel het SNPs (B7 `gatk_ase`); B7 scorer `score.py --sections ase`; GIAB v4.2.1 high-confidence calls.
+- **Gate:** AI recall `>= 0.85` and precision `>= 0.8` (panel arm); VCF-free precision `>= 0.8`; byte-identical output at 16 and 3 threads; regression gate vs `8889a50` explained.
+- **Result:** AI recall target missed, accepted for v0.23 (0.750 = 9/12, unchanged). AI_181: one het site, untestable for both tools; AI_009: GATK's hit is gene-span sites against the truth direction; AI_122: only gene-span site crediting recovers it, which (emulated on 100 samples) loses AI_063 and drops panel precision 0.839 -> 0.755, so rejected. VCF-free precision 0.594 -> 0.800 by dropping APOBEC1 `WCA`-context C>T / G>A sites (HG002: the rule drops 6 sites, all truth hets).
+- **Command:** `scripts/cluster/ase370/` (`arm370f.sh`, `det370.sh`, `diag_ai.py`, `diag_fp.py`, `emu.py`, `lost.py`, `motif.py`, `hg002.sh`). Summary: [`results/v0.23_ase.md`](../results/v0.23_ase.md).

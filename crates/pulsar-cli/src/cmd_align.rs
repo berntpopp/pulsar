@@ -261,7 +261,8 @@ const QUANT_FLAGS: [&str; 5] = [
 ];
 
 /// [`QUANT_FLAGS`]: `--library-strand`, `--count-ambiguous`, `--count-multimappers` (`#368`),
-/// `--ase-overlap` and `--ase-from-calls` (`#370`).
+/// `--ase-overlap` and `--ase-from-calls` (`#370`; genotyper hets minus ADAR and `WCA` APOBEC1
+/// editing-pattern sites).
 fn apply_quant_flag(args: &[String], i: &mut usize, cfg: &mut AlignConfig) -> Result<(), String> {
     let flag = args[*i].clone();
     if flag == "--ase-from-calls" {
