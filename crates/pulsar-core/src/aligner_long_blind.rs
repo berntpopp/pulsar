@@ -53,16 +53,13 @@ fn top_with_runner_up(cands: Vec<(Cand, i32)>) -> Option<Alt> {
     })
 }
 
-/// Winner of the loci (`loci` plus the top loci of the genomic seeds) chained on genomic seeds only
-/// (`hits[..n_primary]` without transcript-window hits) with annotation-neutral intron costs; `None`
-/// when the read touched no annotation-derived seed or only one locus is in play.
-pub(crate) fn blind_proposal(
-    index: &VariantSplicedIndex,
-    oriented: [&[u8]; 2],
+/// Genomic seeds without transcript-window hits and the loci they rank (`loci` plus their top loci);
+/// `None` when the read touched no annotation-derived seed or only one locus is in play.
+pub(crate) fn blind_loci(
     (hits, n_primary): (&[OrientedSeedHit], usize),
     loci: &[Locus],
     cfg: &AlignConfig,
-) -> Option<Alt> {
+) -> Option<(Vec<OrientedSeedHit>, Vec<Locus>)> {
     let genomic = hits.get(..n_primary).unwrap_or(hits);
     if n_primary >= hits.len() && !genomic.iter().any(|h| h.anchor.is_vwin) {
         return None;
@@ -73,9 +70,16 @@ pub(crate) fn blind_proposal(
         .copied()
         .collect();
     let all = extend_candidate_loci(loci.to_vec(), &blind, cfg.max_intron_len);
-    if all.len() < 2 {
-        return None;
-    }
+    (all.len() >= 2).then_some((blind, all))
+}
+
+/// Winner of the [`blind_loci`] chained on those seeds with annotation-neutral intron costs.
+pub(crate) fn blind_proposal(
+    index: &VariantSplicedIndex,
+    oriented: [&[u8]; 2],
+    (blind, all): (Vec<OrientedSeedHit>, Vec<Locus>),
+    cfg: &AlignConfig,
+) -> Option<Alt> {
     let mut neutral = *cfg;
     neutral.junction.neutral_rank = true;
     let ranked = all
@@ -96,6 +100,14 @@ pub(crate) fn blind_proposal(
     top_with_runner_up(ranked)
 }
 
+/// `true` when [`annotated_proposal`] can propose: `neutral_rank`, two or more candidates, and
+/// some candidate carries transcript-window anchors.
+pub(crate) fn annotated_ready(cands: &[Cand], cfg: &AlignConfig) -> bool {
+    cfg.junction.neutral_rank
+        && cands.len() >= 2
+        && cands.iter().any(|(_, a)| a.iter().any(|x| x.is_vwin))
+}
+
 /// Under `neutral_rank`: the winner of the same candidates scored with the full annotation discount
 /// (`None` unless some candidate carries transcript-window anchors).
 pub(crate) fn annotated_proposal(
@@ -104,8 +116,7 @@ pub(crate) fn annotated_proposal(
     cands: &[Cand],
     cfg: &AlignConfig,
 ) -> Option<Alt> {
-    let annotated = cands.iter().any(|(_, a)| a.iter().any(|x| x.is_vwin));
-    if !cfg.junction.neutral_rank || cands.len() < 2 || !annotated {
+    if !annotated_ready(cands, cfg) {
         return None;
     }
     let mut full = *cfg;

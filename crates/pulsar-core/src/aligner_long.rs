@@ -8,7 +8,7 @@ use crate::aligner::{
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_blind::{
-    Picked, annotated_proposal, blind_proposal, pick_with_blind_check,
+    Picked, annotated_proposal, annotated_ready, blind_loci, blind_proposal, pick_with_blind_check,
 };
 use crate::aligner_long_cand::{
     MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates, top_candidate_loci,
@@ -290,10 +290,13 @@ fn best_from_hits(
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
     let mut alts = Vec::new();
-    if second_opinion {
+    let blind = second_opinion
+        .then(|| blind_loci((hits, n_pri), &loci, cfg))
+        .flatten();
+    if blind.is_some() || (second_opinion && annotated_ready(&cands, cfg)) {
         let rev = rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned());
         let oriented = [seq, rev.as_slice()];
-        alts.extend(blind_proposal(index, oriented, (hits, n_pri), &loci, cfg));
+        alts.extend(blind.and_then(|b| blind_proposal(index, oriented, b, cfg)));
         alts.extend(annotated_proposal(index, oriented, &cands, cfg));
     }
     let (mut best, second_score, mut span) = pick_with_blind_check(index, seq, cands, alts, cfg);
