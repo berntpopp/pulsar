@@ -40,23 +40,35 @@ fn probe_reads(
 /// Append observation `o` (`site << 1 | is_alt`) as a LEB128 varint of the zigzag site delta to
 /// the previous one, shifted left by one, plus the alt bit. A read's next observation is
 /// usually the next candidate site, so most take one byte.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "LEB128: each byte keeps only the low 7 bits"
+)]
 fn push_obs(buf: &mut Vec<u8>, prev: &mut u64, o: u64) {
     let d = (o >> 1).wrapping_sub(*prev);
     *prev = o >> 1;
-    let mut v = ((d << 1) ^ 0u64.wrapping_sub(d >> 63)) << 1 | (o & 1);
+    let z = (d << 1) ^ 0u64.wrapping_sub(d >> 63);
+    // ponytail: the alt-bit shift drops zigzag bit 63, so |site delta| must be < 2^62 (site
+    // indices index a candidate Vec, far below that); widen to u128 if that ever changes.
+    debug_assert!(z >> 63 == 0, "site delta {d} too large to pack");
+    let mut v = z << 1 | (o & 1);
     while v >= 0x80 {
-        buf.push(u8::try_from(v & 0x7f).unwrap_or(0) | 0x80);
+        buf.push((v & 0x7f) as u8 | 0x80);
         v >>= 7;
     }
-    buf.push(u8::try_from(v).unwrap_or(0));
+    buf.push(v as u8);
 }
 
-/// The observations of one [`push_obs`]-packed buffer, in push order.
+/// The observations of one [`push_obs`]-packed buffer, in push order; stops at a truncated or
+/// over-long (> 10 byte) varint instead of panicking.
 fn decode_obs(buf: &[u8]) -> impl Iterator<Item = u64> + '_ {
     let (mut bytes, mut prev) = (buf.iter(), 0u64);
     std::iter::from_fn(move || {
         let (mut v, mut shift) = (0u64, 0);
         loop {
+            if shift >= 64 {
+                return None;
+            }
             let b = *bytes.next()?;
             v |= u64::from(b & 0x7f) << shift;
             shift += 7;
@@ -248,5 +260,9 @@ mod tests {
             site_counts(&[pack(&[4, 5, 5]), pack(&[5])], 3),
             vec![[0, 0], [0, 0], [4, 3]]
         );
+        // a corrupt over-long varint (11 continuation bytes) ends the stream, no shift overflow
+        let mut bad = pack(&[6]);
+        bad.extend([0x80; 11]);
+        assert_eq!(decode_obs(&bad).collect::<Vec<_>>(), vec![6]);
     }
 }
