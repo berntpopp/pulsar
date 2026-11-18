@@ -38,7 +38,8 @@ PULSAR v0.23.0 makes the cohort beta-binomial autoencoder the default splicing-o
 - **ADAR filter on real data:** on HG002 the existing VCF-free ADAR strand rule drops 59 truth hets against 15 non-truth sites; follow-up.
 
 ## Gates
-- `scripts/check.sh release`: 452 tests passed (3 skipped), 93.90 % line coverage on `ed80e00` (v0.22.0: 93.75 %). Measured with `data/` present: without it the real-data eval tests return early and coverage reads about 3 points lower, which `check.sh` now warns about.
+- `scripts/check.sh release`: 452 tests passed (3 skipped), 93.91 % line coverage on `2526924` (v0.22.0: 93.75 %). Measured with `data/` present: without it the real-data eval tests return early and coverage reads about 3 points lower, which `check.sh` now warns about.
 - Regression gate v0.22 main `8889a50` vs integration `ed80e00` (label `v0230integ2`, Broadwell): byte-identical in `sr_cram`, `sr_sam`, `idx`, `idx_lowmem`, `idx_vcf` and all four 16 vs 3 thread checks; `smoke` differs only in `smoke_H7_long_read_rnaseq.json` (minimap2 locus concordance 219 → 218 of 254 reads, plus timing fields; no pass/fail field changes); the other cells differ only where intended: `c.tsv` gene counts in every SR cell and `h13b` (#368), `x.sam` / `p.vcf` / `asj.tsv` in the five long-read cells (#365), and in `cohort` the 32 `c.tsv`, `outrider.tsv.latent_q.tsv` (q-search AUPRCs from the new counts; q unchanged) and `screen.tsv` (bb-ae, #363).
+- Final review fixes (`5d33e33`, `7f79278`, `2526924`): regression gate `ed80e00` vs `2526924` (label `v0230final`, Broadwell) is byte-identical in all 21 cells and all four 16 vs 3 thread checks.
 
 Details: `results/v0.23_bbae_default.md`, `results/v0.23_splice_bbae.md`, `results/v0.23_de_block_ambiguity.md`, `results/v0.23_ase.md`, `results/v0.23_lr_ram.md`, `results/v0.23_lr_junction_seed.md`; hypotheses H10–H14 in `experiments/HYPOTHESES.md`.
