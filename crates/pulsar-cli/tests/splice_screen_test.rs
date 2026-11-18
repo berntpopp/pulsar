@@ -313,6 +313,10 @@ fn cli_splice_screen_bb_ae_without_testable_junctions_fails_naming_loo_bb() {
         |o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--null loo-bb")
     ));
     assert!(!out.exists(), "no header-only output");
+    assert!(
+        !tmp.join("o.tsv.partial").exists(),
+        "checked before the output is opened"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 
