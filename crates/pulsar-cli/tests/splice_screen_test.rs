@@ -315,3 +315,57 @@ fn cli_splice_screen_bb_ae_without_testable_junctions_fails_naming_loo_bb() {
     assert!(!out.exists(), "no header-only output");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// Runs `pulsar splice-screen <args>`; returns (exit success, stderr).
+fn run_screen(args: &[String]) -> (bool, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+        .arg("splice-screen")
+        .args(args)
+        .output();
+    o.map_or((false, String::new()), |o| {
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    })
+}
+
+#[test]
+fn cli_splice_screen_default_picks_latent_q_automatically() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_autoq_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let out = tmp.join("o.tsv");
+    let mut args: Vec<String> = ["--top-k", "1", "-o"].map(String::from).to_vec();
+    args.push(out.display().to_string());
+    args.extend(write_noisy_cohort(&tmp, 40, 200));
+    let (ok, err) = run_screen(&args);
+    assert!(
+        ok && err.contains("Gavish-Donoho"),
+        "q comes from the search: {err}"
+    );
+    // S000's top-ranked cell is one of its three planted skips (donors 10000-12000).
+    let text = fs::read_to_string(&out).unwrap_or_default();
+    let top: Vec<&str> = text.lines().filter(|l| l.starts_with("S000\t")).collect();
+    let donor = top.first().and_then(|l| l.split('\t').nth(2)).unwrap_or("");
+    assert!(
+        top.len() == 1 && ["10000", "11000", "12000"].contains(&donor),
+        "{text}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_splice_screen_errors_name_the_bad_spec_and_the_bad_table() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_errs_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let out = [String::from("-o"), tmp.join("o.tsv").display().to_string()];
+    let (ok, err) = run_screen(&[&out[..], &[String::from("no_equals.tsv")]].concat());
+    assert!(!ok && err.contains("got 'no_equals.tsv'"), "{err}");
+    let bad = tmp.join("BAD.fraser.tsv");
+    let _ = fs::write(&bad, "sample_id\tchrom\tdonor_0b\nBAD\tchr1\t10\n");
+    let mut specs = write_fraser_cohort(&tmp, 30);
+    specs.push(format!("BAD={}", bad.display()));
+    let (ok, err) = run_screen(&[&out[..], &specs].concat());
+    assert!(!ok && err.contains(&bad.display().to_string()), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
+}
