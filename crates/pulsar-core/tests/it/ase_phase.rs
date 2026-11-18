@@ -6,7 +6,7 @@
 use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
 };
-use pulsar_core::quant::{GeneQuantIndex, QuantTranscript};
+use pulsar_core::quant::{GeneFragmentCounts, GeneQuantIndex, QuantTranscript};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
@@ -81,7 +81,7 @@ fn gene_ase(mark: impl FnOnce(&mut VariantSplicedIndex)) -> (u32, u32, f64) {
             exons: vec![EXON_A, EXON_B],
         }],
     );
-    let g = &gidx.quantify_batch(&summary)[0];
+    let g = &gidx.quantify_counts(GeneFragmentCounts::default(), &summary)[0];
     (g.h1_alt_count, g.h2_ref_count, g.ase_p_value)
 }
 

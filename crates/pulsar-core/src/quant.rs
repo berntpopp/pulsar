@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::aligner::{AlignBatchSummary, FragmentLocus};
+use crate::aligner::AlignBatchSummary;
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
@@ -71,8 +71,7 @@ pub struct GeneQuantIndex {
     pub drop_ambiguous: bool,
 }
 
-/// Exact per-gene fragment tallies, folded chunk by chunk ([`GeneQuantIndex::fold_loci`], or
-/// per recorded chunk under `--out-counts`).
+/// Exact per-gene fragment tallies, folded per recorded chunk under `--out-counts`.
 #[derive(Debug, Clone, Default)]
 pub struct GeneFragmentCounts {
     raw: Vec<u32>,
@@ -173,14 +172,6 @@ impl GeneQuantIndex {
         }
     }
 
-    /// Gene of a stored locus, its span `[loc.start, loc.end)` taken as one aligned block
-    /// ([`Self::lookup_blocks_gene`]): a `loci` Vec keeps no blocks. `--out-counts` assigns genes
-    /// from the merged mates' blocks as they are recorded.
-    #[must_use]
-    pub fn lookup_fragment_gene(&self, loc: &FragmentLocus) -> Option<u32> {
-        self.lookup_blocks_gene(loc, &[(loc.start, loc.end)])
-    }
-
     /// Map a `0`-based genomic coordinate `(chrom_id, pos_0b)` to its containing [`GeneEntry`].
     #[must_use]
     pub fn lookup_pos(&self, chrom_id: u8, pos_0b: u32) -> Option<u32> {
@@ -220,22 +211,8 @@ impl GeneQuantIndex {
         })
     }
 
-    /// Quantify batch fragment counts, `CPM`, `TPM`, and phased `H1`/`H2` `ASE` across all genes.
-    #[must_use]
-    pub fn quantify_batch(&self, summary: &AlignBatchSummary) -> Vec<GeneQuantRecord> {
-        let mut counts = GeneFragmentCounts::default();
-        self.fold_loci(&mut counts, &summary.loci);
-        self.quantify_counts(counts, summary)
-    }
-
-    /// Fold one chunk of `loci` into `acc` ([`Self::lookup_fragment_gene`] per locus): integer
-    /// sums, so any chunking gives identical totals.
-    pub fn fold_loci(&self, acc: &mut GeneFragmentCounts, loci: &[Option<FragmentLocus>]) {
-        let gene = |l: &FragmentLocus| (*l, self.lookup_fragment_gene(l));
-        self.fold_assigned(acc, loci.iter().map(|l| l.as_ref().map(gene)));
-    }
-
-    /// [`Self::quantify_batch`] from pre-folded `counts` (`summary.loci` is not read).
+    /// Fragment counts, `CPM`, `TPM`, and phased `H1`/`H2` `ASE` across all genes from pre-folded
+    /// `counts` (`summary.loci` is not read).
     #[must_use]
     #[expect(clippy::cast_precision_loss, reason = "fragment counts fit in f64")]
     pub fn quantify_counts(

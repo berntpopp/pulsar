@@ -448,7 +448,7 @@ fn f7_hp_votes_mixed_across_phase_sets() {
 #[test]
 fn gene_ase_counts_each_fragment_at_most_once_with_exact_binomial() {
     use pulsar_core::aligner::AlignBatchSummary;
-    use pulsar_core::quant::{GeneQuantIndex, QuantTranscript};
+    use pulsar_core::quant::{GeneFragmentCounts, GeneQuantIndex, QuantTranscript};
     use pulsar_core::splicing::{Fraser2JaccardRow, OutriggerEventSummary};
     let gidx = GeneQuantIndex::build(
         1,
@@ -488,7 +488,7 @@ fn gene_ase_counts_each_fragment_at_most_once_with_exact_binomial() {
         outrigger_events: OutriggerEventSummary::default(),
         variant_calls: Vec::new(),
     };
-    let res = gidx.quantify_batch(&summary);
+    let res = gidx.quantify_counts(GeneFragmentCounts::default(), &summary);
     assert_eq!(
         (res.len(), res[0].h1_alt_count, res[0].h2_ref_count),
         (1, 6, 4)
