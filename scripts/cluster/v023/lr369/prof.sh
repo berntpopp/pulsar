@@ -20,10 +20,12 @@ cd "$out"
 } >time.log
 t0=$(date +%s.%N)
 stamp() { while IFS= read -r l; do awk -v a="$t0" -v b="$(date +%s.%N)" -v l="$l" 'BEGIN{printf "%.1f %s\n", b - a, l}'; done; }
+exec 3> >(stamp >mem.txt) # its own fd, so the stamper can be waited for once pulsar exits
+sp=$!
 PULSAR_MEM_REPORT=1 RAYON_NUM_THREADS=$thr /usr/bin/time -v -a -o time.log "$bin" align --preset "${plat/_/-}" \
   --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" --index "$B/pulsar_idx/sr_v3_rel21.pidx" --threads "$thr" \
   --long "$B/sim/$plat/sim/$s/R1.fq.gz" -o x.sam --out-phased-vcf p.vcf --out-asj asj.tsv \
-  --out-fusions fus.tsv 2> >(stamp >mem.txt) &
+  --out-fusions fus.tsv 2>&3 &
 tpid=$!
 p=
 while kill -0 "$tpid" 2>/dev/null; do
@@ -36,7 +38,8 @@ while kill -0 "$tpid" 2>/dev/null; do
   sleep 2
 done
 wait "$tpid"
-sleep 2
+exec 3>&-
+wait "$sp" # flush the last time-stamped stderr lines before reading mem.txt
 grep -v '^@PG' x.sam | md5sum >x.sam.md5
 md5sum p.vcf asj.tsv fus.tsv >outs.md5
 rm -f x.sam # 10+ GB; only its md5 is kept
