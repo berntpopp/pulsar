@@ -8,7 +8,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 B = Path("$SCRATCH/b7")
-TXFA = Path("$SCRATCH/pulsar_h9/salmon_bench/gencode.v46.transcripts.fa.gz")
+# GENCODE v46 (the sim annotation source): transcript biotypes per gene.
+GENCODE = Path("$HOME/work/PULSAR/data/raw/h9_large/gencode.v46.gtf.gz")
 sys.path.insert(0, str(B / "scripts/score"))
 import b7lib as L  # noqa: E402
 
@@ -54,11 +55,12 @@ def pick(plat, mdir, out, mx="20000"):
 
 def genes(plat):
     bio = defaultdict(set)
-    with gzip.open(TXFA, "rt") as fh:
+    with gzip.open(GENCODE, "rt") as fh:
         for l in fh:
-            if l[0] == ">":
-                f = l[1:].split("|")
-                bio[L.gid(f[1])].add(f[7])
+            f = l.split("\t", 9)
+            if len(f) > 8 and f[2] == "transcript":
+                g = L.gid(f[8].split('gene_id "')[1].split('"')[0])
+                bio[g].add(f[8].split('transcript_type "')[1].split('"')[0])
     co = B / f"sim/{plat}/sim/cohort"
     ann = {L.gid(l.split('gene_id "')[1].split('"')[0]) for l in open(co / "aligner.gtf") if "\texon\t" in l}
     by = defaultdict(list)
