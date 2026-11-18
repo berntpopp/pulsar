@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{LongReadAlignment, align_long_read_core, populate_long_nm_fast};
+use crate::aligner_long::{
+    LongCoreOpts, LongReadAlignment, align_long_read_core, populate_long_nm_fast,
+};
 use crate::aligner_long_chain::find_exon_a_end_q_offset;
 use crate::aligner_long_cigar::{
     count_exact, is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar, resize_span,
@@ -535,6 +537,10 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     let mut cfg = *cfg;
     cfg.junction.neutral_rank = false;
     let cfg = &cfg;
+    let opts = LongCoreOpts {
+        emit_cigar: false,
+        second_opinion: false,
+    };
     let supp_hits: Vec<(usize, usize, usize, bool, LongReadAlignment)> = reads
         .par_iter()
         .zip(alignments.par_iter())
@@ -555,7 +561,7 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
             } else {
                 return None;
             };
-            align_long_read_core(index, sub_seq, cfg, (false, false))
+            align_long_read_core(index, sub_seq, cfg, opts)
                 .map(|sub_aln| (r_idx, split_q, seq.len(), is_head, sub_aln))
         })
         .collect();

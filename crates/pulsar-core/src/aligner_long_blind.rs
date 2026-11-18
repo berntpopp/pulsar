@@ -1,86 +1,134 @@
 //! Annotation-blind second opinion on the long-read locus choice (`#365`).
 //!
 //! Annotation adds seed evidence only at annotated loci: transcript-window anchors (and their chain
-//! bonus), the GTF intron discount, and the exon-only dense `k = 15` table. A read from a gene missing
-//! from the GTF, or from a gene with an annotated processed pseudogene, can then lose its true locus
-//! to an annotated copy that aligns worse. The candidates are re-ranked without that evidence; when
-//! the annotation-blind winner differs, both are aligned and the blind one is kept only if it has
-//! strictly fewer edits plus unaligned read bases. Annotation stays a tie-breaker, never outweighs
-//! base-level evidence.
-
-use rustc_hash::FxHashSet;
+//! bonus), the GTF intron discount, and the exon-only dense `k = 15` table; `junction_neutral_rank`
+//! instead charges every true intron the novel cost, which favours an intronless processed copy. A
+//! read can then lose its true locus to a copy that aligns worse. The loci are re-ranked on genomic
+//! seeds alone with annotation-neutral costs (and, under `neutral_rank`, with the full annotation);
+//! when a re-ranking winner lies elsewhere, both are aligned and it replaces the winner only with
+//! strictly fewer exact edits plus unaligned read bases. Annotation stays a tie-breaker.
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{LongReadAlignment, OrientedSeedHit};
-use crate::aligner_long_cand::rechain_precise;
-use crate::aligner_long_chain::{LongAnchor, chain_dp_score};
+use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, extract_locus_anchors};
+use crate::aligner_long_cand::{chain_candidate, rechain_precise, top_candidate_loci};
+use crate::aligner_long_chain::LongAnchor;
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, populate_long_alignment_cigar};
 
 type Cand = (LongReadAlignment, Vec<LongAnchor>);
-type AnchorKey = (u8, bool, u32, u32);
+/// Candidate locus window `(chrom, is_rc, lo, hi)`.
+pub(crate) type Locus = (u8, bool, u32, u32);
+/// Largest edit advantage credited to `MAPQ` (2 x 30 = the `MAPQ` cap of 60).
+const MAX_EDIT_GAP: u64 = 30;
 
-/// Seed hits without annotation-derived anchors: transcript-window hits and the dense exon-table
-/// hits `hits[n_primary..]`.
-pub(crate) fn annotation_blind_hits(
-    hits: &[OrientedSeedHit],
-    n_primary: usize,
-) -> Vec<OrientedSeedHit> {
-    hits.iter()
-        .take(n_primary)
+/// Score gap within which a re-ranking's runner-up still counts as a near tie of its winner.
+const NEAR_TIE: i32 = 30;
+
+/// A re-ranking's winner with its score, the runner-up score of that ranking, and the runner-up
+/// candidate itself (compared when the winner is the chain-score winner's locus).
+pub(crate) struct Alt {
+    cand: Cand,
+    score: i32,
+    runner_up: i32,
+    next: Option<Cand>,
+}
+
+/// Highest-scoring candidate (first wins ties) with the best other score (`0` floor) and candidate.
+fn top_with_runner_up(cands: Vec<(Cand, i32)>) -> Option<Alt> {
+    let mut ranked: Vec<(i32, usize, Cand)> = cands
+        .into_iter()
+        .enumerate()
+        .map(|(i, (c, s))| (s, i, c))
+        .collect();
+    ranked.sort_unstable_by_key(|&(s, i, _)| (core::cmp::Reverse(s), i));
+    let mut it = ranked.into_iter();
+    let (score, _, cand) = it.next()?;
+    let next = it.next();
+    let runner_up = next.as_ref().map_or(0, |n| n.0.max(0));
+    Some(Alt {
+        cand,
+        score,
+        runner_up,
+        next: next.map(|n| n.2),
+    })
+}
+
+/// Winner of the loci (`loci` plus the top loci of the genomic seeds) chained on genomic seeds only
+/// (`hits[..n_primary]` without transcript-window hits) with annotation-neutral intron costs; `None`
+/// when the read touched no annotation-derived seed or only one locus is in play.
+pub(crate) fn blind_proposal(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    (hits, n_primary): (&[OrientedSeedHit], usize),
+    loci: &[Locus],
+    cfg: &AlignConfig,
+) -> Option<Alt> {
+    let genomic = hits.get(..n_primary).unwrap_or(hits);
+    if n_primary >= hits.len() && !genomic.iter().any(|h| h.anchor.is_vwin) {
+        return None;
+    }
+    let blind: Vec<OrientedSeedHit> = genomic
+        .iter()
         .filter(|h| !h.anchor.is_vwin)
         .copied()
-        .collect()
-}
-
-/// Append the `extra` loci not contained in any of `loci`.
-pub(crate) fn add_uncovered_loci(
-    loci: &mut Vec<(u8, bool, u32, u32)>,
-    extra: &[(u8, bool, u32, u32)],
-) {
-    for &(c, r, lo, hi) in extra {
-        if !loci
-            .iter()
-            .any(|&(c2, r2, l2, h2)| c2 == c && r2 == r && lo >= l2 && hi <= h2)
-        {
-            loci.push((c, r, lo, hi));
-        }
-    }
-}
-
-/// Index of the highest score (first wins ties).
-fn arg_max(scores: impl Iterator<Item = Option<i32>>) -> Option<usize> {
-    let mut best: Option<(usize, i32)> = None;
-    for (i, s) in scores.enumerate() {
-        if let Some(s) = s
-            && best.is_none_or(|(_, b)| s > b)
-        {
-            best = Some((i, s));
-        }
-    }
-    best.map(|(i, _)| i)
-}
-
-/// Chain DP score of `c` re-ranked: `blind` drops annotation-derived anchors and uses
-/// annotation-neutral intron costs; otherwise every anchor with the full annotation discount.
-fn rescore(
-    index: &VariantSplicedIndex,
-    c: &Cand,
-    blind: Option<&FxHashSet<AnchorKey>>,
-    cfg: &AlignConfig,
-) -> Option<i32> {
-    let (a, anchors) = c;
-    let kept: Vec<LongAnchor> = anchors
-        .iter()
-        .filter(|x| {
-            blind
-                .is_none_or(|d| !x.is_vwin && !d.contains(&(a.chrom_id, a.is_rc, x.r_pos, x.g_pos)))
-        })
-        .copied()
         .collect();
-    let mut c2 = *cfg;
-    c2.junction.neutral_rank = blind.is_some();
-    chain_dp_score(index.chroms.get(usize::from(a.chrom_id))?, &kept, &c2)
+    let mut all = loci.to_vec();
+    for l in top_candidate_loci(&blind, cfg.max_intron_len) {
+        if !all
+            .iter()
+            .any(|&(c, r, lo, hi)| c == l.0 && r == l.1 && l.2 >= lo && l.3 <= hi)
+        {
+            all.push(l);
+        }
+    }
+    if all.len() < 2 {
+        return None;
+    }
+    let mut neutral = *cfg;
+    neutral.junction.neutral_rank = true;
+    let ranked = all
+        .iter()
+        .filter_map(|&(c, r, lo, hi)| {
+            let anchors = extract_locus_anchors(&blind, (c, r), (lo, hi));
+            let oriented = orient_seq(seq, r);
+            let x = chain_candidate(index, &oriented, &anchors, (c, r, false), &neutral)?;
+            let s = x.chain_score;
+            Some(((x, anchors), s))
+        })
+        .collect();
+    top_with_runner_up(ranked)
+}
+
+/// Under `neutral_rank`: the winner of the same candidates scored with the full annotation discount
+/// (`None` unless some candidate carries transcript-window anchors).
+pub(crate) fn annotated_proposal(
+    index: &VariantSplicedIndex,
+    seq: &[u8],
+    cands: &[Cand],
+    cfg: &AlignConfig,
+) -> Option<Alt> {
+    let annotated = cands.iter().any(|(_, a)| a.iter().any(|x| x.is_vwin));
+    if !cfg.junction.neutral_rank || cands.len() < 2 || !annotated {
+        return None;
+    }
+    let mut full = *cfg;
+    full.junction.neutral_rank = false;
+    let ranked = cands
+        .iter()
+        .filter_map(|(a, anchors)| {
+            let oriented = orient_seq(seq, a.is_rc);
+            let x = chain_candidate(
+                index,
+                &oriented,
+                anchors,
+                (a.chrom_id, a.is_rc, false),
+                &full,
+            )?;
+            let s = x.chain_score;
+            Some(((x, anchors.clone()), s))
+        })
+        .collect();
+    top_with_runner_up(ranked)
 }
 
 /// Edits of the exact (`CIGAR`) alignment plus read bases left unaligned outside poly(A/T) tails;
@@ -97,72 +145,80 @@ fn base_cost(index: &VariantSplicedIndex, seq: &[u8], aln: &LongReadAlignment) -
     u64::from(a.nm) + clip as u64
 }
 
-/// The chain-score winner (precisely re-chained) and the runner-up score, unless the winner of a
-/// re-ranking (annotation-blind; with `neutral_rank` also full-annotation) aligns with strictly lower
-/// [`base_cost`]: then that one, with the old winner's score as runner-up (low `MAPQ`).
+fn same_locus(a: &LongReadAlignment, b: &LongReadAlignment) -> bool {
+    a.chrom_id == b.chrom_id && a.is_rc == b.is_rc && a.start < b.end && b.start < a.end
+}
+
+/// `true` when `aln`'s span carries indexed (VCF) variants: the reference-only [`base_cost`] would
+/// then favour a paralog matching the ALT allele (allelic reference bias).
+fn has_variants(index: &VariantSplicedIndex, aln: &LongReadAlignment) -> bool {
+    index
+        .chroms
+        .get(usize::from(aln.chrom_id))
+        .is_some_and(|chr| {
+            let (s, e) = (aln.start as usize, aln.end as usize);
+            !chr.alt_seq.is_empty() && chr.alt_seq.get(s..e) != chr.ref_seq.get(s..e)
+        })
+}
+
+/// The chain-score winner of `cands` (precisely re-chained) and the runner-up score for `MAPQ`
+/// (`2 x` score gap), arbitrated against `alts`: an alternative on another locus replaces the winner
+/// only with strictly lower [`base_cost`], its `MAPQ` gap then being the smaller of its edit advantage
+/// and its lead in its own ranking; when an alternative ties or nearly ties on cost, the winner's
+/// `MAPQ` gap is capped at that cost difference.
 pub(crate) fn pick_with_blind_check(
     index: &VariantSplicedIndex,
     seq: &[u8],
     mut cands: Vec<Cand>,
-    dense: Option<&[OrientedSeedHit]>,
+    alts: Vec<Alt>,
     cfg: &AlignConfig,
 ) -> (Option<LongReadAlignment>, i32) {
-    let Some(w) = arg_max(cands.iter().map(|c| Some(c.0.chain_score))) else {
-        return (None, 0);
-    };
-    let second = cands
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != w)
-        .map(|(_, c)| c.0.chain_score)
-        .fold(0, i32::max);
-    let Some(dense) = dense else {
-        return (
-            Some(rechain_precise(
-                index,
-                seq,
-                core::mem::take(&mut cands[w]),
-                cfg,
-            )),
-            second,
-        );
-    };
-    let dense: FxHashSet<AnchorKey> = dense
-        .iter()
-        .map(|h| (h.chrom_id, h.is_rc, h.anchor.r_pos, h.anchor.g_pos))
-        .collect();
-    let rank = |blind: Option<&FxHashSet<AnchorKey>>| {
-        arg_max(cands.iter().map(|c| rescore(index, c, blind, cfg)))
-    };
-    let mut alts = vec![rank(Some(&dense))];
-    if cfg.junction.neutral_rank {
-        alts.push(rank(None));
+    let mut w: Option<usize> = None;
+    for (i, c) in cands.iter().enumerate() {
+        if w.is_none_or(|j| c.0.chain_score > cands[j].0.chain_score) {
+            w = Some(i);
+        }
     }
-    alts.retain(|&b| b.is_some_and(|b| b != w));
-    alts.dedup();
+    let Some(w) = w else { return (None, 0) };
+    let second = (0..cands.len())
+        .filter(|&i| i != w)
+        .map(|i| cands[i].0.chain_score)
+        .fold(0, i32::max);
     let win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
-    if alts.is_empty() {
+    // (candidate, its lead in its ranking): the re-ranking winner if it lies elsewhere, else its
+    // runner-up when that nearly ties (the winner's MAPQ must reflect it).
+    let others: Vec<(Cand, i32)> = alts
+        .into_iter()
+        .filter_map(|a| {
+            let lead = a.score.saturating_sub(a.runner_up);
+            if !same_locus(&a.cand.0, &win) {
+                return Some((a.cand, lead));
+            }
+            a.next
+                .filter(|n| lead <= NEAR_TIE && !same_locus(&n.0, &win))
+                .map(|n| (n, 0))
+        })
+        .filter(|(c, _)| !has_variants(index, &c.0))
+        .collect();
+    if others.is_empty() || has_variants(index, &win) {
         return (Some(win), second);
     }
-    // Exact costs only when a re-ranking disagrees (the common case pays nothing extra).
     let win_cost = base_cost(index, seq, &win);
-    let (mut best, mut cost) = (None, win_cost);
-    for b in alts.into_iter().flatten() {
-        let alt = rechain_precise(index, seq, core::mem::take(&mut cands[b]), cfg);
-        let c = base_cost(index, seq, &alt);
-        if c < cost {
-            (best, cost) = (Some(alt), c);
+    let (mut best, mut min_cost) = (None::<(LongReadAlignment, u64, i32)>, u64::MAX);
+    for (cand, lead) in others {
+        let aln = rechain_precise(index, seq, cand, cfg);
+        let c = base_cost(index, seq, &aln);
+        min_cost = min_cost.min(c);
+        if c < win_cost && best.as_ref().is_none_or(|b| c < b.1) {
+            best = Some((aln, c, lead));
         }
     }
-    // A switched winner's MAPQ (2 x score gap, see `finalize_best_long_cand`) comes from its edit
-    // advantage, not from the chain scores that ranked it lower (MAPQ 1 dropped it from fusions).
-    let won = win_cost.saturating_sub(cost);
-    match best {
-        Some(alt) => {
-            let gap = i32::try_from(won).unwrap_or(i32::MAX);
-            let runner_up = alt.chain_score.saturating_sub(gap);
-            (Some(alt), runner_up)
-        }
-        None => (Some(win), second),
+    let gap = |d: u64| i32::try_from(d.min(MAX_EDIT_GAP)).unwrap_or(0);
+    if let Some((aln, c, lead)) = best {
+        let margin = gap(win_cost - c).min(lead).max(0);
+        let runner_up = aln.chain_score.saturating_sub(margin);
+        return (Some(aln), runner_up);
     }
+    let runner_up = second.max(win.chain_score.saturating_sub(gap(min_cost - win_cost)));
+    (Some(win), runner_up)
 }

@@ -2,7 +2,7 @@
 //! (`exact_annot` is on by default since v0.22).
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_long_read,
+    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_long_read,
     align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
@@ -74,13 +74,14 @@ fn neutral_rank_prefers_better_aligning_unannotated_locus() {
             "{:?}: the exact unannotated copy wins",
             c.junction
         );
-        // Off: switched, MAPQ from the 3-edit advantage (2 x 3), not 1 from the chain scores.
-        assert!(got.mapq >= 6, "{:?}: MAPQ {}", c.junction, got.mapq);
+        // MAPQ 2 x the 3-edit advantage over the annotated paralog: off it is the switch margin, on
+        // the cap from the full-annotation re-ranking (not 1, nor the chain-score gap).
+        assert_eq!(got.mapq, 6, "{:?}", c.junction);
     }
     // Identical copies: the annotated one still wins (junction-spanning window anchors), at lower MAPQ.
     let (index, read) = paralog_fixture(&[]);
     let same = align_long_read(&index, &read, &cfg).expect("maps");
-    assert!(same.chrom_id == 1 && same.mapq < 60, "{same:?}");
+    assert_eq!((same.chrom_id, same.mapq), (1, 1), "{same:?}");
 }
 
 /// Short reads: annotated intron `[20_000, 30_000)`; the read splices to an exact canonical acceptor
@@ -229,5 +230,129 @@ fn exact_spliced_locus_beats_processed_copy_with_mismatches() {
             "{:?}: {got:?}",
             c.junction
         );
+    }
+}
+
+/// Copies of the `paralog_fixture` gene, one contig each (`chr1`..): `(substitutions, annotated)`,
+/// plus VCF `snps`; returns the index and the gene's mRNA.
+fn copies_fixture(
+    copies: &[(&[usize], bool)],
+    snps: &[IndexSnp],
+) -> (VariantSplicedIndex, Vec<u8>) {
+    let (index, mrna) = paralog_fixture(&[]);
+    let gene = index.chroms[0].ref_seq.clone();
+    let mut ctgs = Vec::new();
+    let mut txs = Vec::new();
+    for (i, &(snvs, annotated)) in copies.iter().enumerate() {
+        let mut seq = gene.clone();
+        for &p in snvs {
+            seq[p] = if seq[p] == b'A' { b'C' } else { b'A' };
+        }
+        let chrom_id = u8::try_from(i).unwrap_or(u8::MAX);
+        if annotated {
+            txs.push(IndexTranscript {
+                chrom_id,
+                strand: SpliceStrand::Forward,
+                exons: EXONS.to_vec(),
+            });
+        }
+        ctgs.push(IndexContig {
+            name: format!("chr{}", i + 1),
+            seq,
+        });
+    }
+    (VariantSplicedIndex::build(&ctgs, snps, &txs), mrna)
+}
+
+/// 30 exon substitutions of the annotated copy (6 per exon).
+fn thirty_snvs() -> Vec<usize> {
+    EXONS
+        .iter()
+        .flat_map(|&(s, _)| (0..6).map(move |k| s as usize + 15 + 30 * k))
+        .collect()
+}
+
+/// Review #1: two identical unannotated copies and an annotated one with 30 mismatches. The read
+/// switches to an unannotated copy, but its MAPQ must reflect the tie with the other one.
+#[test]
+fn switched_winner_with_an_identical_copy_gets_mapq_1() {
+    let snvs = thirty_snvs();
+    let (index, read) = copies_fixture(&[(&[], false), (&[], false), (&snvs, true)], &[]);
+    let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
+    assert_eq!(
+        (got.chrom_id < 2, got.nm, got.mapq),
+        (true, 0, 1),
+        "{got:?}"
+    );
+}
+
+/// Review #8: identical annotated and unannotated copies, default mode: the annotation keeps the
+/// read, but the equal-cost alternative caps its MAPQ (was 60).
+#[test]
+fn equal_cost_alternative_caps_the_winners_mapq() {
+    let (index, read) = paralog_fixture(&[]);
+    let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
+    assert_eq!((got.chrom_id, got.nm, got.mapq), (1, 0, 1), "{got:?}");
+}
+
+/// Review #7: a read carrying the ALT of a VCF SNP of the annotated true gene must not move to an
+/// unannotated paralog that happens to match the ALT (reference-only edit counts would favour it).
+#[test]
+fn alt_carrying_read_stays_on_its_variant_locus() {
+    const P: usize = 3_500;
+    let (index0, mut read) = paralog_fixture(&[]);
+    let gene = &index0.chroms[0].ref_seq;
+    let alt = if gene[P] == b'A' { b'C' } else { b'A' };
+    read[2 * 200 + (P - 3_400)] = alt;
+    let snp = IndexSnp {
+        chrom_id: 0,
+        pos_0b: u32::try_from(P).unwrap_or(0),
+        alt_base: alt,
+    };
+    let (index, _) = copies_fixture(&[(&[], true), (&[P], false)], &[snp]);
+    assert_eq!(
+        index.chroms[1].ref_seq[P], alt,
+        "paralog carries the ALT base"
+    );
+    let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
+    assert_eq!(got.chrom_id, 0, "{got:?}");
+}
+
+/// Review #9 (B7 cDNA `FUSION_DELETION_073` / `_178` shape): the 3' partner is an annotated spliced
+/// gene (`chr1`) with an identical unannotated genomic copy (`chr2`). The fusion-partner
+/// re-alignment ranks with the annotation and no second opinion; with it, the tie with the copy
+/// caps the partner's MAPQ below the supplementary gate and the fusion is lost.
+#[test]
+fn fusion_partner_with_an_unannotated_copy_is_still_called() {
+    let (index, mrna) = copies_fixture(&[(&[], true), (&[], false)], &[]);
+    let partner = rand_seq(0x3654, 3_000);
+    let read = [&partner[1_000..2_000], &mrna[..]].concat();
+    let ctgs: Vec<IndexContig> = index
+        .chroms
+        .iter()
+        .map(|c| IndexContig {
+            name: c.name.clone(),
+            seq: c.ref_seq.clone(),
+        })
+        .chain([IndexContig {
+            name: "chr3".into(),
+            seq: partner,
+        }])
+        .collect();
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: EXONS.to_vec(),
+    };
+    let index = VariantSplicedIndex::build(&ctgs, &[], &[tx]);
+    for cfg in [
+        AlignConfig::default(),
+        on(|c| c.junction.neutral_rank = true),
+    ] {
+        let pri = align_long_read(&index, &read, &cfg).expect("maps");
+        assert_eq!(pri.chrom_id, 2, "{:?}", cfg.junction);
+        let (fus, _) = detect_fusions_and_circrna(&index, &[&read], &[Some(pri)], &cfg);
+        let got: Vec<_> = fus.iter().map(|f| (f.chrom_a, f.chrom_b)).collect();
+        assert_eq!(got, [(2, 0)], "{:?}", cfg.junction);
     }
 }
