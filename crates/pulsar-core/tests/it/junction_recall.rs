@@ -74,6 +74,8 @@ fn neutral_rank_prefers_better_aligning_unannotated_locus() {
             "{:?}: the exact unannotated copy wins",
             c.junction
         );
+        // Off: switched, MAPQ from the 3-edit advantage (2 x 3), not 1 from the chain scores.
+        assert!(got.mapq >= 6, "{:?}: MAPQ {}", c.junction, got.mapq);
     }
     // Identical copies: the annotated one still wins (junction-spanning window anchors), at lower MAPQ.
     let (index, read) = paralog_fixture(&[]);

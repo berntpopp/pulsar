@@ -145,7 +145,8 @@ pub(crate) fn pick_with_blind_check(
         return (Some(win), second);
     }
     // Exact costs only when a re-ranking disagrees (the common case pays nothing extra).
-    let (mut best, mut cost) = (None, base_cost(index, seq, &win));
+    let win_cost = base_cost(index, seq, &win);
+    let (mut best, mut cost) = (None, win_cost);
     for b in alts.into_iter().flatten() {
         let alt = rechain_precise(index, seq, core::mem::take(&mut cands[b]), cfg);
         let c = base_cost(index, seq, &alt);
@@ -153,8 +154,15 @@ pub(crate) fn pick_with_blind_check(
             (best, cost) = (Some(alt), c);
         }
     }
+    // A switched winner's MAPQ (2 x score gap, see `finalize_best_long_cand`) comes from its edit
+    // advantage, not from the chain scores that ranked it lower (MAPQ 1 dropped it from fusions).
+    let won = win_cost.saturating_sub(cost);
     match best {
-        Some(alt) => (Some(alt), win.chain_score),
+        Some(alt) => {
+            let gap = i32::try_from(won).unwrap_or(i32::MAX);
+            let runner_up = alt.chain_score.saturating_sub(gap);
+            (Some(alt), runner_up)
+        }
         None => (Some(win), second),
     }
 }
