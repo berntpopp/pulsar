@@ -19,7 +19,7 @@ use crate::aligner_verify::{
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
-use crate::quant::{GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
+use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::quant_vcf_ase::record_vcf_snp_obs;
@@ -178,7 +178,8 @@ impl PairedStreamState {
         cfg: &AlignConfig,
     ) {
         let min_anchor = cfg.min_splice_anchor;
-        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<FragmentLocus>>)> = mates
+        let quant = self.3.as_ref().map(|(q, _)| q);
+        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<AssignedLocus>>)> = mates
             .par_chunks(1_024)
             .map(|chunk| {
                 let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
@@ -186,9 +187,11 @@ impl PairedStreamState {
                 let loci = chunk
                     .iter()
                     .map(|(m1, m2)| {
-                        select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg).and_then(|m| {
-                            record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)
-                        })
+                        let m = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)?;
+                        let loc =
+                            record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)?;
+                        // `#368`: the merged mates' aligned blocks, not the span, pick the gene.
+                        Some((loc, quant.and_then(|q| q.lookup_mates_gene(&loc, m))))
                     })
                     .collect();
                 (shard, counts, loci)
@@ -202,11 +205,10 @@ impl PairedStreamState {
         });
         for (_, counts, sub_loci) in sub_outs {
             self.1.merge_from(counts);
-            self.2.extend(sub_loci);
-        }
-        if let Some((quant, counts)) = &mut self.3 {
-            quant.fold_loci(counts, &self.2);
-            self.2.clear();
+            match &mut self.3 {
+                Some((quant, acc)) => quant.fold_assigned(acc, sub_loci), // no loci buffered
+                None => (self.2).extend(sub_loci.into_iter().map(|f| f.map(|(loc, _)| loc))),
+            }
         }
     }
 
@@ -655,6 +657,7 @@ fn should_try_denovo_split(best: Option<&MateAlignment>, g_hits: &[(u8, u16, u32
 
 #[cfg(test)]
 mod tests {
+    mod stream_blocks;
     mod stream_quant;
     use super::*;
     use crate::aligner::{IndexContig, IndexTranscript};

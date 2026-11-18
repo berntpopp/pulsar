@@ -1,5 +1,6 @@
 use super::*;
-use crate::splicing::{Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
+use crate::aligner_mate::MateAlignment;
+use crate::splicing::{AlignedSpan, Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
 
 fn fixture_index() -> GeneQuantIndex {
     let t1 = QuantTranscript {
@@ -103,17 +104,19 @@ fn drop_ambiguous_unassigns_fragments_on_two_genes_only() {
     );
     let mut nested = fixture_index();
     nested.drop_ambiguous = true;
-    assert_eq!(
-        nested.lookup_fragment_gene(&loc(1_100, 100_100, true)),
-        Some(0)
-    );
+    // a spliced fragment's blocks miss `GI` in its intron (#368: blocks, not the span)
+    let blocks = [(1_100, 1_200), (100_000, 100_100)];
+    let spl = loc(1_100, 100_100, true);
+    assert_eq!(nested.lookup_blocks_gene(&spl, &blocks), Some(0));
+    assert_eq!(nested.lookup_fragment_gene(&spl), None); // the bare span hits both
 }
 
 #[test]
-fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
+fn tpm_cpm_spliced_blocks_and_ase_fdr_are_exact() {
     let qidx = fixture_index();
     let (spl, nst) = (loc(1_100, 100_100, true), loc(3_200, 3_450, false));
-    assert_eq!(qidx.lookup_fragment_gene(&spl), Some(0));
+    let blocks = [(1_100, 1_200), (100_000, 100_100)];
+    assert_eq!(qidx.lookup_blocks_gene(&spl, &blocks), Some(0));
     assert_eq!(qidx.lookup_fragment_gene(&nst), Some(1));
     let key = PackedJunctionKey::new(0, 1_200, 100_000, SpliceStrand::Forward)
         .unwrap_or(PackedJunctionKey(0));
@@ -147,7 +150,17 @@ fn tpm_cpm_spliced_endpoint_and_ase_fdr_are_exact() {
         outrigger_events: OutriggerEventSummary::default(),
         variant_calls: vec![acc_snp],
     };
-    let recs = qidx.quantify_batch(&sum);
+    // a stored locus keeps only its span, which also covers `GI`: fold the blocks' genes instead
+    let mut counts = GeneFragmentCounts::default();
+    let g_spl = qidx.lookup_blocks_gene(&spl, &blocks);
+    let frags = [
+        (spl, g_spl),
+        (spl, g_spl),
+        (spl, g_spl),
+        (nst, qidx.lookup_fragment_gene(&nst)),
+    ];
+    qidx.fold_assigned(&mut counts, frags.map(Some));
+    let recs = qidx.quantify_counts(counts, &sum);
     let cpm_s: f64 = recs.iter().map(|r| r.cpm).sum();
     let tpm_s: f64 = recs.iter().map(|r| r.tpm).sum();
     assert!((cpm_s - 1_000_000.0).abs() < 1e-6 && (tpm_s - 1_000_000.0).abs() < 1e-6);
@@ -204,4 +217,101 @@ fn stranded_fragment_counts_for_unknown_strand_gene() {
         ..loc(10_100, 10_400, false)
     };
     assert_eq!(qidx.lookup_fragment_gene(&l), Some(0));
+}
+
+/// `#368`: block lookup. `GA` has exons `1_000..1_200` / `5_000..5_200`, `GN` sits in its intron
+/// (`3_000..3_100`) and `GO` overlaps its first exon (`1_150..1_400`). A spliced fragment on both
+/// `GA` exons is `GA`'s alone; a block reaching into `GO` is ambiguous (`GA` wins on overlap
+/// unless `--count-ambiguous drop`); intron-only blocks hit `GN` alone.
+#[test]
+fn block_lookup_ignores_intron_and_flags_block_overlap() {
+    let mut qidx = GeneQuantIndex::build(
+        1,
+        &[
+            utx("GA", vec![(1_000, 1_200), (5_000, 5_200)]),
+            utx("GN", vec![(3_000, 3_100)]),
+            utx("GO", vec![(1_150, 1_400)]),
+        ],
+    );
+    let spliced = [(1_050, 1_140), (5_000, 5_060)];
+    let into_go = [(1_100, 1_190), (5_000, 5_010)];
+    let intronic = [(3_010, 3_090)];
+    let look = |q: &GeneQuantIndex, b: &[(u32, u32)]| {
+        let l = loc(b[0].0, b[b.len() - 1].1, b.len() > 1);
+        gene_id(q, q.lookup_blocks_gene(&l, b))
+    };
+    assert_eq!(look(&qidx, &spliced).as_deref(), Some("GA"));
+    assert_eq!(look(&qidx, &into_go).as_deref(), Some("GA"));
+    assert_eq!(look(&qidx, &intronic).as_deref(), Some("GN"));
+    qidx.drop_ambiguous = true;
+    assert_eq!(look(&qidx, &spliced).as_deref(), Some("GA"));
+    assert_eq!(look(&qidx, &into_go), None);
+    assert_eq!(look(&qidx, &intronic).as_deref(), Some("GN"));
+    assert_eq!(look(&qidx, &[(2_000, 2_500)]), None); // no exon at all
+}
+
+fn utx(id: &str, exons: Vec<(u32, u32)>) -> QuantTranscript {
+    QuantTranscript {
+        transcript_id: format!("T{id}"),
+        gene_id: id.into(),
+        gene_name: id.into(),
+        chrom_id: 0,
+        strand: SpliceStrand::Unknown,
+        exons,
+    }
+}
+
+fn gene_id(q: &GeneQuantIndex, g: Option<u32>) -> Option<String> {
+    g.map(|g| q.genes[g as usize].gene_id.clone())
+}
+
+fn mate(start: u32, end: u32) -> MateAlignment {
+    let tier = crate::realign::RealignTier::Tier0HammingVcf;
+    MateAlignment::single_span(
+        (0, false, tier),
+        (0, 0, 0, 0),
+        (0, 100),
+        AlignedSpan::new(start, end, 0),
+    )
+}
+
+/// `#368` review: overlapping mates `1_000..1_100` / `1_050..1_150` cover `GX`'s `1_050..1_100`
+/// twice. Scored on the union of the blocks, `GX` has 50 bases and `GY` (`1_000..1_049` +
+/// `1_101..1_150`) 98, so `GY` wins; counting each mate's overlap would give `GX` 100.
+#[test]
+fn overlapping_mates_score_union_of_blocks() {
+    let qidx = GeneQuantIndex::build(
+        1,
+        &[
+            utx("GX", vec![(1_050, 1_100)]),
+            utx("GY", vec![(1_000, 1_049), (1_101, 1_150)]),
+        ],
+    );
+    let (r1, r2) = (mate(1_000, 1_100), mate(1_050, 1_150));
+    let l = loc(1_000, 1_150, false);
+    let g = qidx.lookup_mates_gene(&l, (Some(&r1), Some(&r2)));
+    assert_eq!(gene_id(&qidx, g).as_deref(), Some("GY"));
+}
+
+/// `#368` review: a pair with 50 bases on each of `GA` and `GB` is a tie, broken towards the lower
+/// gene index (`GA`) whichever mate is read 1, and is ambiguous under `--count-ambiguous drop`.
+#[test]
+fn tied_pair_picks_same_gene_for_either_read_order() {
+    let mut qidx = GeneQuantIndex::build(
+        1,
+        &[
+            utx("GA", vec![(1_000, 1_100)]),
+            utx("GB", vec![(1_200, 1_300)]),
+        ],
+    );
+    let (ma, mb) = (mate(1_050, 1_100), mate(1_200, 1_250));
+    let l = loc(1_050, 1_250, false);
+    for pair in [(Some(&ma), Some(&mb)), (Some(&mb), Some(&ma))] {
+        assert_eq!(
+            gene_id(&qidx, qidx.lookup_mates_gene(&l, pair)).as_deref(),
+            Some("GA")
+        );
+    }
+    qidx.drop_ambiguous = true;
+    assert_eq!(qidx.lookup_mates_gene(&l, (Some(&mb), Some(&ma))), None);
 }
