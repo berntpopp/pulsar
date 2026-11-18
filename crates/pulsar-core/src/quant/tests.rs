@@ -1,4 +1,5 @@
 use super::*;
+use crate::aligner::FragmentLocus;
 use crate::aligner_mate::MateAlignment;
 use crate::splicing::{AlignedSpan, Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey};
 
@@ -58,8 +59,7 @@ fn stranded_fragment_skips_overlapping_antisense_gene() {
             strand,
             ..loc(start, end, false)
         };
-        qidx.lookup_fragment_gene(&l)
-            .map(|g| qidx.genes[g as usize].gene_id.as_str())
+        unspliced_gene(&qidx, &l).map(|g| qidx.genes[g as usize].gene_id.as_str())
     };
     // 10_900..11_200: 100 bp on GA, 300 bp on GB.
     assert_eq!(gene(10_900, 11_200, SpliceStrand::Unknown), Some("GB"));
@@ -94,21 +94,17 @@ fn drop_ambiguous_unassigns_fragments_on_two_genes_only() {
         strand: SpliceStrand::Forward,
         ..both
     };
-    assert_eq!(qidx.lookup_fragment_gene(&both), Some(1));
+    assert_eq!(unspliced_gene(&qidx, &both), Some(1));
     qidx.drop_ambiguous = true;
-    assert_eq!(qidx.lookup_fragment_gene(&both), None);
-    assert_eq!(qidx.lookup_fragment_gene(&fwd), Some(0));
-    assert_eq!(
-        qidx.lookup_fragment_gene(&loc(11_100, 11_400, false)),
-        Some(1)
-    );
+    assert_eq!(unspliced_gene(&qidx, &both), None);
+    assert_eq!(unspliced_gene(&qidx, &fwd), Some(0));
+    assert_eq!(unspliced_gene(&qidx, &loc(11_100, 11_400, false)), Some(1));
     let mut nested = fixture_index();
     nested.drop_ambiguous = true;
     // a spliced fragment's blocks miss `GI` in its intron (#368: blocks, not the span)
     let blocks = [(1_100, 1_200), (100_000, 100_100)];
     let spl = loc(1_100, 100_100, true);
     assert_eq!(nested.lookup_blocks_gene(&spl, &blocks), Some(0));
-    assert_eq!(nested.lookup_fragment_gene(&spl), None); // the bare span hits both
 }
 
 #[test]
@@ -117,7 +113,7 @@ fn tpm_cpm_spliced_blocks_and_ase_fdr_are_exact() {
     let (spl, nst) = (loc(1_100, 100_100, true), loc(3_200, 3_450, false));
     let blocks = [(1_100, 1_200), (100_000, 100_100)];
     assert_eq!(qidx.lookup_blocks_gene(&spl, &blocks), Some(0));
-    assert_eq!(qidx.lookup_fragment_gene(&nst), Some(1));
+    assert_eq!(unspliced_gene(&qidx, &nst), Some(1));
     let key = PackedJunctionKey::new(0, 1_200, 100_000, SpliceStrand::Forward)
         .unwrap_or(PackedJunctionKey(0));
     let jrow = Fraser2JaccardRow {
@@ -157,7 +153,7 @@ fn tpm_cpm_spliced_blocks_and_ase_fdr_are_exact() {
         (spl, g_spl),
         (spl, g_spl),
         (spl, g_spl),
-        (nst, qidx.lookup_fragment_gene(&nst)),
+        (nst, unspliced_gene(&qidx, &nst)),
     ];
     qidx.fold_assigned(&mut counts, frags.map(Some));
     let recs = qidx.quantify_counts(counts, &sum);
@@ -200,7 +196,7 @@ fn drop_ambiguous_keeps_single_gene_fragment_among_many_bin_genes() {
     ));
     let mut qidx = GeneQuantIndex::build(1, &txs);
     qidx.drop_ambiguous = true;
-    let g = qidx.lookup_fragment_gene(&loc(10_100, 12_200, false));
+    let g = unspliced_gene(&qidx, &loc(10_100, 12_200, false));
     assert_eq!(
         g.map(|g| qidx.genes[g as usize].gene_id.as_str()),
         Some("TARGET")
@@ -216,7 +212,7 @@ fn stranded_fragment_counts_for_unknown_strand_gene() {
         strand: SpliceStrand::Reverse,
         ..loc(10_100, 10_400, false)
     };
-    assert_eq!(qidx.lookup_fragment_gene(&l), Some(0));
+    assert_eq!(unspliced_gene(&qidx, &l), Some(0));
 }
 
 /// `#368`: block lookup. `GA` has exons `1_000..1_200` / `5_000..5_200`, `GN` sits in its intron
@@ -314,4 +310,10 @@ fn tied_pair_picks_same_gene_for_either_read_order() {
     }
     qidx.drop_ambiguous = true;
     assert_eq!(qidx.lookup_mates_gene(&l, (Some(&mb), Some(&ma))), None);
+}
+
+/// What `--out-counts` assigns an unspliced fragment: its span is its one aligned block.
+fn unspliced_gene(q: &GeneQuantIndex, l: &FragmentLocus) -> Option<u32> {
+    assert!(!l.is_spliced, "a spliced fragment needs its real blocks");
+    q.lookup_blocks_gene(l, &[(l.start, l.end)])
 }

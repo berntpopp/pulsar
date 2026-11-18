@@ -167,7 +167,11 @@ fn library_strand_sets_locus_strand_and_skips_antisense_genes() {
         let mut st = PairedStreamState::new(&cfg);
         st.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
         let sum = st.finish(&idx, &cfg);
-        let recs = GeneQuantIndex::build(ctgs.len(), &qtxs).quantify_batch(&sum);
+        // counts as `--out-counts` folds them: from the merged mates' blocks while recording
+        let quant = GeneQuantIndex::build(ctgs.len(), &qtxs);
+        let mut qst = PairedStreamState::with_gene_quant(&cfg, quant);
+        qst.align_and_record_chunk(&idx, &pairs, &cfg, &mut Vec::new());
+        let recs = qst.finish_with_gene_quant(&idx, &cfg, &[]).1;
         let strands: Vec<SpliceStrand> = sum.loci.iter().flatten().map(|l| l.strand).collect();
         let total: u32 = recs.iter().map(|r| r.raw_fragments).sum();
         (strands, format_gene_quant_tsv(&recs, &names), total)
