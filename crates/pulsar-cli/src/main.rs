@@ -162,7 +162,7 @@ const fn usage_text() -> &'static str {
      pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
      pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar outrider [--max-fdr <f>] [--min-abs-log2fc <f>] [--min-median-count <f>] [--latent-q <n>] [--null <nb-ae|t>] [--fdr-method <bh|by>] -o <out.tsv> <sample>=<--out-counts tsv>...\n  \
-     pulsar splice-screen [--top-k <n>] [--all] [--null <loo-bb|bb-ae>] [--latent-q <n>] [--fdr-method <bh|by>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...\n  \
+     pulsar splice-screen [--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...\n  \
      pulsar ga4gh-header <fasta>\n\n\
      Note: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
      (round-tripped via pulsar_io::cram::read_cram_to_observations)."

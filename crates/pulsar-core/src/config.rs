@@ -41,8 +41,9 @@ pub struct AlignConfig {
     /// TOML `align.ase_overlap_all`, CLI `--ase-overlap all`; off by default and then not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ase_overlap_all: bool,
-    /// `#370`: without `--vcf`, use the inline genotyper's `0/1` SNV calls (editing-pattern sites
-    /// dropped) as unphased gene-ASE sites. TOML `align.ase_from_calls`, CLI `--ase-from-calls`.
+    /// `#370`: without `--vcf`, use the inline genotyper's `0/1` SNV calls as unphased gene-ASE
+    /// sites, minus editing-pattern sites (ADAR A>G by gene strand; APOBEC1 C>T only in its `WCA`
+    /// context). TOML `align.ase_from_calls`, CLI `--ase-from-calls`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ase_from_calls: bool,
     /// `#365` junction-recall switches (`align.junction_*`, env `PULSAR_JUNCTION_*`); `exact_annot` on.
