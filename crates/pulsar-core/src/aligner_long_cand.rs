@@ -28,6 +28,16 @@ pub(crate) fn top_candidate_loci(
     hits: &[OrientedSeedHit],
     max_intron_len: u32,
 ) -> Vec<(u8, bool, u32, u32)> {
+    extend_candidate_loci(Vec::new(), hits, max_intron_len)
+}
+
+/// Append to `out` up to 6 [`top_candidate_loci`] of `hits` whose unpadded extent no window of `out`
+/// already contains (a 16 kb bin shift of a known locus is not a new locus).
+pub(crate) fn extend_candidate_loci(
+    mut out: Vec<(u8, bool, u32, u32)>,
+    hits: &[OrientedSeedHit],
+    max_intron_len: u32,
+) -> Vec<(u8, bool, u32, u32)> {
     let mut bins: FxHashMap<LocusBinKey, LocusBinVal> = FxHashMap::default();
     for h in hits {
         let (g, r_bin) = (h.anchor.g_pos, (h.anchor.r_pos >> 3).max(1));
@@ -45,7 +55,7 @@ pub(crate) fn top_candidate_loci(
         (Reverse(votes), cid, is_rc, min_g, b)
     });
     let pad = max_intron_len >> 1;
-    let mut out: Vec<(u8, bool, u32, u32)> = Vec::with_capacity(6);
+    let cap = out.len() + 6;
     for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
         let (lo, hi) = (min_g.saturating_sub(pad), max_g.saturating_add(pad));
         if !out
@@ -53,7 +63,7 @@ pub(crate) fn top_candidate_loci(
             .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)
         {
             out.push((cid, is_rc, lo, hi));
-            if out.len() >= 6 {
+            if out.len() >= cap {
                 break;
             }
         }
@@ -338,6 +348,32 @@ fn merge_diagonal_runs(hits: &mut [(i64, u32, u32)]) -> Vec<(i64, LongAnchor)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hit(g_pos: u32) -> OrientedSeedHit {
+        let anchor = LongAnchor {
+            r_pos: g_pos % 1_000,
+            g_pos,
+            is_vwin: false,
+            len: 21,
+        };
+        OrientedSeedHit {
+            chrom_id: 0,
+            is_rc: false,
+            anchor,
+        }
+    }
+
+    /// Re-review #3: a locus already proposed (padded window around `15_000..18_000`) is not re-added
+    /// when its seeds reach 1 kb further, past a 16 kb bin boundary (unpadded extent inside the
+    /// window); a padded-window containment test re-added it and tied the locus with itself.
+    #[test]
+    fn extend_candidate_loci_skips_a_bin_shifted_known_locus() {
+        let known = vec![(0u8, false, 15_000 - 1_000, 18_000 + 1_000)];
+        let hits: Vec<OrientedSeedHit> = (15_200..18_800).step_by(100).map(hit).collect();
+        assert_eq!(extend_candidate_loci(known.clone(), &hits, 2_000), known);
+        let far: Vec<OrientedSeedHit> = (40_000..41_000).step_by(100).map(hit).collect();
+        assert_eq!(extend_candidate_loci(known.clone(), &far, 2_000).len(), 2);
+    }
 
     fn pseudo_genome(n: usize) -> Vec<u8> {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;

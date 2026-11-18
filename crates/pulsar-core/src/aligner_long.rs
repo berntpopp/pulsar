@@ -7,7 +7,9 @@ use crate::aligner::{
     unpack_virtual_coord,
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
-use crate::aligner_long_blind::{annotated_proposal, blind_proposal, pick_with_blind_check};
+use crate::aligner_long_blind::{
+    Picked, annotated_proposal, blind_proposal, pick_with_blind_check,
+};
 use crate::aligner_long_cand::{
     MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates, top_candidate_loci,
 };
@@ -231,23 +233,24 @@ pub(crate) fn align_long_read_core(
         d.collect_hits(index, seq, &mut hits);
     }
     let mut rc_cache = None;
-    let (mut best, mut second_score) = best_from_hits(
+    // The dense re-seed decisions use the chain-score winner's span (`span`), not a switched one.
+    let (mut best, mut second_score, span) = best_from_hits(
         index,
         seq,
         (&hits, n_pri, opts.second_opinion),
         &mut rc_cache,
         cfg,
     );
-    if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(best.as_ref(), seq)) {
+    if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(span, seq)) {
         d.collect_hits(index, seq, &mut hits);
-        let (b2, s2) = best_from_hits(
+        let (b2, s2, span2) = best_from_hits(
             index,
             seq,
             (&hits, n_pri, opts.second_opinion),
             &mut rc_cache,
             cfg,
         );
-        if accept_dense_cand(b2.as_ref(), best.as_ref()) {
+        if accept_dense_cand(span2, span) {
             (best, second_score) = (b2, s2);
         }
     }
@@ -269,7 +272,7 @@ fn best_from_hits(
     (hits, n_pri, second_opinion): (&[OrientedSeedHit], usize, bool),
     rc_cache: &mut Option<Vec<u8>>,
     cfg: &AlignConfig,
-) -> (Option<LongReadAlignment>, i32) {
+) -> Picked {
     let loci = top_candidate_loci(hits, cfg.max_intron_len);
     let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(loci.len());
     for &(chrom_id, is_rc, min_g, max_g) in &loci {
@@ -288,15 +291,18 @@ fn best_from_hits(
     }
     let mut alts = Vec::new();
     if second_opinion {
-        alts.extend(blind_proposal(index, seq, (hits, n_pri), &loci, cfg));
-        alts.extend(annotated_proposal(index, seq, &cands, cfg));
+        let rev = rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned());
+        let oriented = [seq, rev.as_slice()];
+        alts.extend(blind_proposal(index, oriented, (hits, n_pri), &loci, cfg));
+        alts.extend(annotated_proposal(index, oriented, &cands, cfg));
     }
-    let (mut best, second_score) = pick_with_blind_check(index, seq, cands, alts, cfg);
+    let (mut best, second_score, mut span) = pick_with_blind_check(index, seq, cands, alts, cfg);
     // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
     if index.is_whole_genome() {
         best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);
+        span.take_if(|&mut (q0, q1)| q1.saturating_sub(q0) < MIN_WG_ALIGNED_QUERY);
     }
-    (best, second_score)
+    (best, second_score, span)
 }
 
 /// `true` when the primary 21-mer syncmers hit fewer than [`MIN_PRIMARY_SEEDS_PER_KB`] distinct read
@@ -313,17 +319,18 @@ fn is_high_error_read(hits: &[OrientedSeedHit], seq: &[u8]) -> bool {
     pos.len() * 1000 < MIN_PRIMARY_SEEDS_PER_KB * re.saturating_sub(r0)
 }
 
-/// A low-error read is re-seeded densely when no candidate aligns `>= WEAK_ALIGNED_PCT` of it.
-fn is_weak_long_cand(best: Option<&LongReadAlignment>, seq: &[u8]) -> bool {
-    let Some(b) = best else { return true };
+/// A low-error read is re-seeded densely when no candidate aligns `>= WEAK_ALIGNED_PCT` of it
+/// (`best` = the winner's query span `(q_start, q_end)`).
+fn is_weak_long_cand(best: Option<(u32, u32)>, seq: &[u8]) -> bool {
+    let Some((q0, q1)) = best else { return true };
     let (r0, re) = poly_tail_bounds(seq);
-    (b.q_end.saturating_sub(b.q_start) as usize) * 100 < WEAK_ALIGNED_PCT * re.saturating_sub(r0)
+    (q1.saturating_sub(q0) as usize) * 100 < WEAK_ALIGNED_PCT * re.saturating_sub(r0)
 }
 
-/// Keep the dense re-chain only if it aligns at least as much of the read.
-fn accept_dense_cand(dense: Option<&LongReadAlignment>, prior: Option<&LongReadAlignment>) -> bool {
-    let span = |a: &LongReadAlignment| a.q_end.saturating_sub(a.q_start);
-    dense.is_some_and(|d| prior.is_none_or(|p| span(d) >= span(p)))
+/// Keep the dense re-chain only if it aligns at least as much of the read (query spans).
+fn accept_dense_cand(dense: Option<(u32, u32)>, prior: Option<(u32, u32)>) -> bool {
+    let len = |(q0, q1): (u32, u32)| q1.saturating_sub(q0);
+    dense.is_some_and(|d| prior.is_none_or(|p| len(d) >= len(p)))
 }
 
 fn finalize_best_long_cand(
