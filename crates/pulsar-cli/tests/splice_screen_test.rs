@@ -41,7 +41,7 @@ fn cli_splice_screen_gates_by_cohort_size() {
     let out = tmp.join("screen.tsv");
     let run = |args: Vec<String>| {
         Command::new(bin)
-            .arg("splice-screen")
+            .args(["splice-screen", "--null", "loo-bb"])
             .args(["-o", &out.display().to_string()])
             .args(args)
             .output()
@@ -100,7 +100,8 @@ fn cli_splice_screen_all_writes_every_tested_cell() {
     let tmp = std::env::temp_dir().join(format!("pulsar_splice_all_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let out = tmp.join("o.tsv");
-    let mut args = vec![String::from("-o"), out.display().to_string()];
+    let mut args = ["--null", "loo-bb", "-o"].map(String::from).to_vec();
+    args.push(out.display().to_string());
     for (i, p) in write_fraser_cohort(&tmp, 100).into_iter().enumerate() {
         args.extend((i >= 20).then(|| String::from("--panel")));
         args.push(p);
@@ -132,7 +133,13 @@ fn cli_splice_screen_gz_output_decompresses_to_the_plain_bytes() {
         let out = tmp.join(name);
         let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
             .arg("splice-screen")
-            .args(["--all", "-o", &out.display().to_string()])
+            .args([
+                "--null",
+                "loo-bb",
+                "--all",
+                "-o",
+                &out.display().to_string(),
+            ])
             .args(&specs)
             .output();
         assert!(o.is_ok_and(|o| o.status.success()));
@@ -211,13 +218,11 @@ fn cli_splice_screen_bb_ae_calls_the_planted_skips_deterministically() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// `pulsar splice-screen --null bb-ae <extra> -o <out>` over the noisy cohort (`n` samples, the
-/// first `reported` reported); returns the output text.
+/// `pulsar splice-screen --latent-q 2 <extra> -o <out>` (the default bb-ae null) over the noisy
+/// cohort (`n` samples, the first `reported` reported); returns the output text.
 fn run_bb_ae(tmp: &Path, (n, reported): (u32, usize), extra: &[&str]) -> String {
     let out = tmp.join("o.tsv");
-    let mut args: Vec<String> = ["--null", "bb-ae", "--latent-q", "2", "-o"]
-        .map(String::from)
-        .to_vec();
+    let mut args: Vec<String> = ["--latent-q", "2", "-o"].map(String::from).to_vec();
     args.push(out.display().to_string());
     args.extend(extra.iter().map(|s| (*s).to_owned()));
     for (i, p) in write_noisy_cohort(tmp, n, 200).into_iter().enumerate() {
@@ -280,5 +285,33 @@ fn cli_splice_screen_bb_ae_bh_calls_include_the_by_calls() {
     // Same cells and p; BH padj <= BY padj, with at least one strictly smaller.
     assert!(by.iter().zip(&bh).all(|(y, h)| y.0 == h.0 && h.1 <= y.1));
     assert!(by.iter().zip(&bh).any(|(y, h)| h.1 < y.1));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_splice_screen_bb_ae_without_testable_junctions_fails_naming_loo_bb() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_shallow_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let head = "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\n";
+    // 30 shallow samples: 12 split reads per junction, below the bb-ae `k >= 20` filter.
+    let specs: Vec<String> = (0..30)
+        .map(|s| {
+            let path = tmp.join(format!("S{s:02}.fraser.tsv"));
+            let _ = fs::write(
+                &path,
+                format!("{head}S{s:02}\tchr1\t1000\t1500\t+\t12\t4\t16\t0.75\n"),
+            );
+            format!("S{s:02}={}", path.display())
+        })
+        .collect();
+    let out = tmp.join("o.tsv");
+    let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+        .args(["splice-screen", "-o", &out.display().to_string()])
+        .args(&specs)
+        .output();
+    assert!(o.is_ok_and(
+        |o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--null loo-bb")
+    ));
+    assert!(!out.exists(), "no header-only output");
     let _ = fs::remove_dir_all(&tmp);
 }
