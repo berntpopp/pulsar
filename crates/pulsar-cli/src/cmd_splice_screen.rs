@@ -442,14 +442,14 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         chroms: &chroms,
         padj: mode == Mode::Calls || a.all,
     };
+    // fitted before the output is opened, so an untestable cohort writes no `.partial`
+    let ae_cells = a
+        .bb_ae
+        .map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode))
+        .transpose()?;
     let per_sample = with_output(&a.out, |w| {
         fmt.header(w)?;
         let mut per_sample = vec![0usize; a.samples.len()];
-        // fitted after the output is open, so a bad `-o` fails before the fit
-        let ae_cells = a
-            .bb_ae
-            .map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode))
-            .transpose()?;
         if a.all && ae_cells.is_none() {
             write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
             return Ok(per_sample);
@@ -462,10 +462,7 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         }
         Ok(per_sample)
     })
-    .map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidInput => CliError::InvalidArgs(e.to_string()),
-        _ => CliError::Fs(e),
-    })?;
+    .map_err(CliError::Fs)?;
     if mode == Mode::Calls && !a.all {
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let mut path = a.out.clone().into_os_string();
