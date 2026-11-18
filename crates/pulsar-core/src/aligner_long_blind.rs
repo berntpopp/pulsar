@@ -165,10 +165,13 @@ fn has_variants(index: &VariantSplicedIndex, aln: &LongReadAlignment) -> bool {
 pub(crate) type Picked = (Option<LongReadAlignment>, i32, Option<(u32, u32)>);
 
 /// The chain-score winner of `cands` (precisely re-chained) and the runner-up score for `MAPQ`
-/// (`2 x` score gap), arbitrated against `alts`: an alternative on another locus replaces the winner
-/// only with strictly lower [`base_cost`], its `MAPQ` gap then being the smaller of its edit advantage
-/// and its lead in its own ranking; when an alternative ties or nearly ties on cost, the winner's
-/// `MAPQ` gap is capped at that cost difference.
+/// (`2 x` score gap), arbitrated against `alts`. Two switch paths, both only with strictly lower
+/// [`base_cost`] and no indexed VCF variant in the aligned spans of either locus:
+/// 1. a re-ranking winner on another locus; `MAPQ` gap = min(edit advantage, its ranking lead);
+/// 2. when the re-ranking winner is the chain-score winner's own locus, that ranking's runner-up if it
+///    trails by `<= NEAR_TIE`; `MAPQ` gap 0 (`MAPQ` 1), as the ranking itself preferred the old winner.
+///
+/// An alternative that ties or loses on cost caps the winner's `MAPQ` gap at the cost difference.
 pub(crate) fn pick_with_blind_check(
     index: &VariantSplicedIndex,
     seq: &[u8],
@@ -191,18 +194,17 @@ pub(crate) fn pick_with_blind_check(
         .fold(0, i32::max);
     let win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
     let span = Some((win.q_start, win.q_end));
-    // (candidate, its lead in its ranking, may it switch): the re-ranking winner if it lies elsewhere,
-    // else its near-tie runner-up, which only caps the winner's MAPQ.
-    let others: Vec<(Cand, i32, bool)> = alts
+    // (candidate, its lead in its ranking): switch path 1, else path 2 (lead 0).
+    let others: Vec<(Cand, i32)> = alts
         .into_iter()
         .filter_map(|a| {
             let lead = a.score.saturating_sub(a.runner_up);
             if !same_locus(&a.cand.0, &win) {
-                return Some((a.cand, lead, true));
+                return Some((a.cand, lead));
             }
             a.next
                 .filter(|n| lead <= NEAR_TIE && !same_locus(&n.0, &win))
-                .map(|n| (n, 0, false))
+                .map(|n| (n, 0))
         })
         .collect();
     if others.is_empty() || has_variants(index, &win) {
@@ -210,14 +212,14 @@ pub(crate) fn pick_with_blind_check(
     }
     let win_cost = base_cost(index, seq, &win);
     let (mut best, mut min_cost) = (None::<(LongReadAlignment, u64, i32)>, u64::MAX);
-    for (cand, lead, can_switch) in others {
+    for (cand, lead) in others {
         let aln = rechain_precise(index, seq, cand, cfg);
         if has_variants(index, &aln) {
             continue;
         }
         let c = base_cost(index, seq, &aln);
         min_cost = min_cost.min(c);
-        if can_switch && c < win_cost && best.as_ref().is_none_or(|b| c < b.1) {
+        if c < win_cost && best.as_ref().is_none_or(|b| c < b.1) {
             best = Some((aln, c, lead));
         }
     }

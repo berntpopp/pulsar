@@ -357,14 +357,15 @@ fn fusion_partner_with_an_unannotated_copy_is_still_called() {
     }
 }
 
-/// Re-review #2: the annotated copy (1 mismatch near an exon end) wins both the chain-score and the
-/// annotation-blind ranking; the blind runner-up (exact, unannotated) only caps the MAPQ and never
-/// switches the read (a runner-up switch would carry MAPQ 1, an undocumented path).
+/// Switch path 2: the annotated copy (1 mismatch near an exon end) wins both the chain-score and the
+/// annotation-blind ranking, whose near-tie runner-up is the exact unannotated copy: strictly fewer
+/// edits, so it replaces the winner, at MAPQ 1 (the ranking itself preferred the annotated copy).
+/// An equal-cost runner-up only caps MAPQ: `equal_cost_alternative_caps_the_winners_mapq`.
 #[test]
-fn near_tie_blind_runner_up_caps_mapq_but_never_switches() {
+fn near_tie_runner_up_with_fewer_edits_switches_at_mapq_1() {
     let (index, read) = copies_fixture(&[(&[3_595], true), (&[], false)], &[]);
     let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
-    assert_eq!((got.chrom_id, got.nm, got.mapq), (0, 1, 1), "{got:?}");
+    assert_eq!((got.chrom_id, got.nm, got.mapq), (1, 0, 1), "{got:?}");
 }
 
 /// Re-review #4: a VCF SNP inside an intron of the annotated paralog (never aligned) must not block
