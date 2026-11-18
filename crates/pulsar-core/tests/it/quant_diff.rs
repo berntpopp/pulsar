@@ -1,7 +1,7 @@
 use pulsar_core::aligner::{AlignBatchSummary, FragmentLocus};
 use pulsar_core::quant::{
-    CalledVariant, GeneQuantIndex, GeneQuantRecord, QuantTranscript, VariantClassification,
-    compare_case_control_expression, detect_toxic_exons_and_nmd,
+    CalledVariant, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord, QuantTranscript,
+    VariantClassification, compare_case_control_expression, detect_toxic_exons_and_nmd,
 };
 use pulsar_core::splicing::{
     Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey, SpliceStrand,
@@ -113,7 +113,7 @@ fn exonic_phased_snp_and_indel_ase_and_monoallelic_without_junction_counts() {
     assert_eq!(qidx.lookup_pos(0, 5_200), Some(1));
     assert_eq!(qidx.lookup_pos(0, 9_400), Some(2));
 
-    let recs = qidx.quantify_batch(&summary);
+    let recs = qidx.quantify_counts(GeneFragmentCounts::default(), &summary);
     assert_eq!(recs.len(), 3);
     assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (49, 1));
     assert!((recs[0].ase_alt_fraction - 0.98).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-6);
@@ -152,7 +152,7 @@ fn detect_toxic_exons_and_nmd_recovers_79bp_frameshift_cryptic_pseudoexon() {
         ..AlignBatchSummary::default()
     };
 
-    let gene_records = qidx.quantify_batch(&summary);
+    let gene_records = qidx.quantify_counts(GeneFragmentCounts::default(), &summary);
     let toxic = detect_toxic_exons_and_nmd(&qidx, &jaccard_rows, &gene_records);
     assert_eq!(toxic.len(), 1);
     let c = &toxic[0];
@@ -322,7 +322,7 @@ fn combined_ase_does_not_double_count_non_overlapping_snp_and_junction() {
         variant_calls: vec![snp_phased],
         ..AlignBatchSummary::default()
     };
-    let recs = qidx.quantify_batch(&sum);
+    let recs = qidx.quantify_counts(GeneFragmentCounts::default(), &sum);
     assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (18, 2));
 }
 
@@ -410,7 +410,8 @@ fn gene_quant_index_cross_bin_lookup_and_short_spliced_span_are_exact() {
         is_spliced: true,
         ..FragmentLocus::default()
     };
-    assert_eq!(qidx.lookup_fragment_gene(&short_spl), Some(0));
+    // #368: blocks replace the endpoint rule; the 100 bp fragment as one block is still gene 0
+    assert_eq!(qidx.lookup_blocks_gene(&short_spl, &[(150, 250)]), Some(0));
 }
 
 fn mk_ref(n: usize) -> Vec<u8> {
@@ -464,10 +465,11 @@ fn phasing_single_exon_on_gtf_chrom_5p_clip_and_singleton_linked_indel_work() {
     let qidx = GeneQuantIndex::build(1, &[tx_s]);
     let mut calls = vec![CalledVariant::from_discovered_snp(snp)];
     calls.extend(rep.indels.iter().map(CalledVariant::from_discovered_indel));
-    let recs = qidx.quantify_batch(&AlignBatchSummary {
+    let sum = AlignBatchSummary {
         variant_calls: calls,
         ..AlignBatchSummary::default()
-    });
+    };
+    let recs = qidx.quantify_counts(GeneFragmentCounts::default(), &sum);
     assert_eq!(recs[0].h1_alt_count + recs[0].h2_ref_count, 8);
 }
 
@@ -622,7 +624,8 @@ fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
     assert!(fisher_exact_two_sided_2x2(10, 0, 0, 10) < 1e-4);
     let tx = mk_tx("G_INT", "GI", SpliceStrand::Forward, vec![(1_200, 1_300)]);
     let qidx = GeneQuantIndex::build(1, &[tx]);
-    assert_eq!(qidx.lookup_fragment_gene(&mk_loc(1_000, 1_500, 0)), Some(0));
+    let l = mk_loc(1_000, 1_500, 0);
+    assert_eq!(qidx.lookup_blocks_gene(&l, &[(l.start, l.end)]), Some(0));
     let host = mk_tx(
         "GH",
         "GH",
@@ -631,8 +634,9 @@ fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
     );
     let nest = mk_tx("GN", "GN", SpliceStrand::Forward, vec![(10_050, 14_500)]);
     let qidx2 = GeneQuantIndex::build(1, &[host, nest]);
+    let blocks = [(10_000, 10_100), (14_900, 15_000)]; // #368: a spliced host read's blocks
     assert_eq!(
-        qidx2.lookup_fragment_gene(&mk_loc(10_000, 15_000, 0)),
+        qidx2.lookup_blocks_gene(&mk_loc(10_000, 15_000, 0), &blocks),
         Some(0)
     );
     let ctrl = vec![vec![mk_quant_rec("G_COV", 100.0, (10, 10), 1.0)]; 4];

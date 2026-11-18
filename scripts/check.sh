@@ -27,6 +27,8 @@ step_typos() { need typos typos-cli; typos; }
 step_deny() { need cargo-deny cargo-deny; cargo deny check; }
 step_cov() {
   need cargo-llvm-cov cargo-llvm-cov
+  # Real-data tests return early without data/ (e.g. a fresh worktree): v0.23 reads 90.5 % then, 93.9 % with it.
+  [[ -d data/raw ]] || echo "    warning: data/raw absent, real-data tests skip; coverage not comparable to release numbers" >&2
   cargo llvm-cov --workspace --all-features --locked --summary-only --fail-under-lines 90
   rm -rf target/llvm-cov-target
 }
