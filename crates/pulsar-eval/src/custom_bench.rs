@@ -29,7 +29,7 @@ use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
 use pulsar_io::error::IoError;
 use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
-    format_fraser2_tsv,
+    extract_rg_sample, format_fraser2_tsv,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -42,7 +42,7 @@ use crate::real_data::{EvalError, frags_per_sec};
 use crate::sr_fusion::SrFusionEvidence;
 use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
-    load_or_build_spliced_index_with_mode, open_sam_writer,
+    load_or_build_spliced_index_with_vcf_sample, open_sam_writer,
 };
 
 /// Maximum paired-end fragments buffered in RAM for PCRM/CRAM output (`#228`, `#296`). BAM output
@@ -224,6 +224,7 @@ pub struct CustomGenomeBenchSpec {
     pub fasta: PathBuf,
     pub gtf: Option<PathBuf>,
     pub vcf: Option<PathBuf>,
+    pub vcf_sample: Option<String>,
     pub prebuilt_pidx: Option<PathBuf>,
     pub fastq_pairs: Vec<(PathBuf, PathBuf)>,
     pub fastq_singles: Vec<PathBuf>,
@@ -745,6 +746,13 @@ fn stream_align_and_write_outputs(
     Ok((quant_out, (cov, qc, vcf_recs), bam_sha, fusions))
 }
 
+fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
+    spec.rg_line
+        .as_deref()
+        .and_then(extract_rg_sample)
+        .unwrap_or_else(|| "SAMPLE_1".to_owned())
+}
+
 fn write_monorail_coverage_and_qc(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
@@ -757,7 +765,8 @@ fn write_monorail_coverage_and_qc(
             .iter()
             .map(|c| (c.name.clone(), c.ref_seq.len()))
             .collect();
-        write_text_file(vcf_p, &format_short_read_vcf(&recs, &contigs, "SAMPLE_1"))?;
+        let sample = bench_sample_name(spec);
+        write_text_file(vcf_p, &format_short_read_vcf(&recs, &contigs, &sample))?;
     }
     let Some(c) = cov_acc else {
         return Ok(());
@@ -837,7 +846,8 @@ fn build_splicing_records_and_save_index(
             padj_fdr: 1.0,
         })
         .collect();
-    let records = build_fraser2_records("SAMPLE_1", &loaded.index.chroms, &outliers, &loaded.snps);
+    let sample = bench_sample_name(spec);
+    let records = build_fraser2_records(&sample, &loaded.index.chroms, &outliers, &loaded.snps);
     if let Some(fr_p) = &spec.out_fraser {
         write_text_file(fr_p, &format_fraser2_tsv(&records))?;
     }
@@ -897,12 +907,12 @@ pub fn run_custom_genome_benchmark(
     if spec.two_pass {
         reject_non_regular_two_pass_inputs(spec)?;
     }
-    let mut loaded = load_or_build_spliced_index_with_mode(
+    let mut loaded = load_or_build_spliced_index_with_vcf_sample(
         &spec.fasta,
         spec.gtf.as_deref(),
-        spec.vcf.as_deref(),
+        spec.vcf.as_deref().map(|p| (p, spec.vcf_sample.as_deref())),
         spec.prebuilt_pidx.as_deref(),
-        (spec.primary_only, spec.low_mem),
+        (spec.primary_only, spec.low_mem, false),
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
@@ -1215,5 +1225,17 @@ mod tests {
         assert!(md.contains("_Showing 20 representative samples out of 30"));
         r.pe_samples.truncate(3);
         assert!(!r.markdown_summary().contains("_Showing"));
+    }
+
+    #[test]
+    fn bench_sample_name_uses_rg_sm_or_falls_back_to_sample_1() {
+        let mut spec = CustomGenomeBenchSpec::default();
+        assert_eq!(bench_sample_name(&spec), "SAMPLE_1");
+        spec.rg_line = Some("ID:rg1\tPL:ILLUMINA".to_owned());
+        assert_eq!(bench_sample_name(&spec), "SAMPLE_1");
+        spec.rg_line = Some("@RG\\tID:rg1\\tSM:PROBAND_1".to_owned());
+        assert_eq!(bench_sample_name(&spec), "PROBAND_1");
+        spec.rg_line = Some("ID:rg1 SM:PROBAND_2".to_owned());
+        assert_eq!(bench_sample_name(&spec), "PROBAND_2");
     }
 }
