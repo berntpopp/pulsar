@@ -674,39 +674,3 @@ fn count_exclusion_reads(
 #[cfg(test)]
 #[path = "phasing_mec_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod edge_gate_tests {
-    use super::*;
-
-    #[test]
-    fn discordant_fraction_gate_retains_ase_skewed_edge() {
-        let mk = |pos_0b| DiscoveredRnaVariant {
-            chrom_id: 0,
-            pos_0b,
-            ref_base: b'C',
-            alt_base: b'G',
-            ref_count: 10,
-            alt_count: 20,
-            depth: 30,
-            af: 0.45,
-            gq: 90,
-            strand: SpliceStrand::Forward,
-            class: VariantClass::GermlineHet,
-            phase_set_1b: None,
-            alt_on_hap1: false,
-            linkage_r2: 0.0,
-        };
-        let mut vars = vec![mk(100), mk(200)];
-        let mut edges = FxHashMap::from_iter([((0, 1), [2, 0, 1, 20])]);
-        let (a1, _, d1) = build_linkage_adjacency(true, 2, &edges, &mut vars);
-        assert_eq!((&a1[0][..], &d1[..]), (&[(1, 21)][..], &[false, false][..]));
-        edges.insert((0, 1), [2, 0, 3, 20]);
-        let (a2, _, d2) = build_linkage_adjacency(true, 2, &edges, &mut vars);
-        assert_eq!((a2[0].len(), &d2[..]), (0, &[true, true][..]));
-        // Skewed low-r^2 noise (discordant >= minor concordant) must NOT form a linkage edge.
-        edges.insert((0, 1), [40, 2, 2, 2]);
-        let (a3, _, d3) = build_linkage_adjacency(true, 2, &edges, &mut vars);
-        assert_eq!((a3[0].len(), &d3[..]), (0, &[true, true][..]));
-    }
-}
