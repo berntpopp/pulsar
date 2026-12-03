@@ -70,8 +70,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" artifacts/pulsar-*.tar.gz artifacts/SHA256SUMS --clobber
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" artifacts/pulsar-*.tar.gz artifacts/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" artifacts/pulsar-*.tar.gz artifacts/SHA256SUMS --generate-notes
+            gh release create "$tag" artifacts/pulsar-*.tar.gz artifacts/SHA256SUMS --generate-notes --repo "$GITHUB_REPOSITORY"
           fi
