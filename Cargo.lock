@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -45,6 +54,7 @@ version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
 dependencies = [
+ "crc32fast",
  "zlib-rs",
 ]
 
@@ -103,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-cli"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "flate2",
  "pulsar-core",
@@ -115,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-core"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "libm",
  "rand",
@@ -129,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-eval"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "pulsar-core",
  "pulsar-io",
@@ -143,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-io"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "flate2",
  "libc",

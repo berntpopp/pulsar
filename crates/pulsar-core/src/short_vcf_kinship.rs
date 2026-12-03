@@ -60,7 +60,13 @@ fn index_called_sites(
 ) -> Vec<(SiteKey, GenotypeCall)> {
     let mut sites: Vec<(SiteKey, GenotypeCall)> = records
         .iter()
-        .filter(|r| r.is_target_site && r.depth >= min_depth && r.gq >= min_gq && r.gt.is_called())
+        .filter(|r| {
+            r.is_target_site
+                && r.ref_allele.is_empty()
+                && r.depth >= min_depth
+                && r.gq >= min_gq
+                && r.gt.is_called()
+        })
         .map(|r| {
             let (rb, ab) = (
                 r.ref_base.to_ascii_uppercase(),
@@ -185,6 +191,9 @@ mod tests {
             gq,
             pl: [0; 3],
             is_target_site: true,
+            ref_allele: Vec::new(),
+            alt_allele: Vec::new(),
+            is_rna_edit: false,
         }
     }
 

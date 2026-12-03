@@ -14,10 +14,11 @@ use pulsar_core::aligner_long_seed::LongSeedIndex;
 use pulsar_core::config::{AlignConfig, LibraryStrand, PhasingParams, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_core::phasing::phase_long_alignments_in_place;
+use pulsar_core::phasing::phase_long_alignments_store;
 use pulsar_core::quant::QuantTranscript;
+use pulsar_core::seq_flat::FlatSeqStore;
 use pulsar_core::splice_refine::{
-    FusionCandidate, detect_fusions_and_circrna_with_spans, refine_long_alignments,
+    FusionCandidate, detect_fusions_and_circrna_store, refine_long_alignments_store,
 };
 use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
@@ -748,28 +749,26 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
     loaded.txs = Vec::new();
-    let (mut reads, mut alns, mut spill) = read_and_align_long(opts, &loaded.index)?;
+    let (reads, mut alns, mut spill) = read_and_align_long(opts, &loaded.index)?;
     if pulsar_eval::mem_report::enabled() {
         let held = long_retained_bytes(&reads, &alns);
         pulsar_eval::mem_report::log_rss(&format!("long: after align ({held} B reads+alns)"));
     }
     let eff_cfg = effective_long_config(opts, reads.len());
-    let fusions = {
-        let seqs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
-        refine_long_and_call_fusions(
-            opts,
-            (&loaded.index, &loaded.q_txs),
-            &seqs,
-            &mut alns,
-            spill.as_mut(),
-        )?
-    };
+    let fusions = refine_long_and_call_fusions(
+        opts,
+        (&loaded.index, &loaded.q_txs),
+        &reads,
+        &mut alns,
+        spill.as_mut(),
+    )?;
     loaded.q_txs = Vec::new();
     loaded.index.release_search_tables();
     pulsar_eval::mem_report::log_rss("long: after release_search_tables");
     if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
-        let pcfg = eff_cfg.phasing.to_phasing_config();
-        let ph_rep = phase_long_alignments_in_place(&loaded.index, &mut reads, &mut alns, &pcfg);
+        let mut pcfg = eff_cfg.phasing.to_phasing_config();
+        pcfg.allow_homopolymer_indels = eff_cfg.preset == PulsarPreset::Hifi.as_str();
+        let ph_rep = phase_long_alignments_store(&loaded.index, &reads, &mut alns, &pcfg);
         pulsar_eval::mem_report::log_rss("long: after phasing");
         let contigs: Vec<_> = loaded
             .index
@@ -805,20 +804,20 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
 fn refine_long_and_call_fusions(
     opts: &AlignOpts,
     (index, q_txs): (&VariantSplicedIndex, &[QuantTranscript]),
-    seqs: &[&[u8]],
+    reads: &FlatSeqStore,
     alns: &mut [Option<LongReadAlignment>],
     spill: Option<&mut File>,
 ) -> Result<Vec<FusionCandidate>, EvalError> {
     let (Some(tsv_p), Some(spill)) = (&opts.out_fusions, spill) else {
         // Without --out-fusions skip the read-only fusion re-alignment (#338).
-        let _ = refine_long_alignments(index, seqs, alns);
+        let _ = refine_long_alignments_store(index, reads, alns);
         return Ok(Vec::new());
     };
-    let _ = refine_long_alignments(index, seqs, alns);
+    let _ = refine_long_alignments_store(index, reads, alns);
     let spans = transcript_spans_by_chrom(index.chroms.len(), q_txs);
     let spans_opt = (!q_txs.is_empty()).then_some(spans.as_slice());
     let (fusions, _) =
-        detect_fusions_and_circrna_with_spans(index, seqs, alns, &opts.config.align, spans_opt);
+        detect_fusions_and_circrna_store(index, reads, alns, &opts.config.align, spans_opt);
     let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     let annot = FusionAnnot::new(names.len(), q_txs);
     let rows = cluster_fusions(&fusions, FUSION_BP_TOL, 1);
@@ -869,16 +868,16 @@ fn read_spill_ids(
     Ok(out)
 }
 
-type LongAligned = (Vec<Vec<u8>>, Vec<Option<LongReadAlignment>>, Option<File>);
+type LongAligned = (FlatSeqStore, Vec<Option<LongReadAlignment>>, Option<File>);
 
 /// Read the long-read FASTQs in chunks, aligning each chunk while the next one is parsed (the
-/// alignment does not depend on the read count; only the phasing thresholds do). Only the
-/// sequences stay in memory; with `--out-sam` the ids and qualities go to a spill file (#369).
+/// alignment does not depend on the read count; only the phasing thresholds do). Sequences are
+/// 4-bit packed in a flat store (#378); with `--out-sam` ids and qualities go to a spill file (#369).
 fn read_and_align_long(
     opts: &AlignOpts,
     index: &VariantSplicedIndex,
 ) -> Result<LongAligned, EvalError> {
-    let (mut reads, mut alns) = (Vec::new(), Vec::new());
+    let (mut reads, mut alns) = (FlatSeqStore::new(), Vec::new());
     // The spill also serves the --out-fusions read ids (#364).
     let sam = opts.out_sam.as_deref().or(opts.out_fusions.as_deref());
     let spill_err = |e| map_file_err(sam.unwrap_or(Path::new("-")), e);
@@ -903,7 +902,7 @@ fn read_and_align_long(
                         .try_for_each(|b| w.write_all(b))
                         .map_err(spill_err)?;
                 }
-                reads.push(r.seq);
+                reads.push(&r.seq);
             }
             Ok(())
         })?;
@@ -944,23 +943,20 @@ fn next_spill_field(r: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<()> {
 
 /// Heap and inline bytes held by the long reads and their alignments until SAM output
 /// (`PULSAR_MEM_REPORT`, #369).
-fn long_retained_bytes(reads: &[Vec<u8>], alns: &[Option<LongReadAlignment>]) -> usize {
+fn long_retained_bytes(reads: &FlatSeqStore, alns: &[Option<LongReadAlignment>]) -> usize {
     use pulsar_core::splicing::{AlignedSpan, CandidateJunction};
     let aln_heap = |a: &LongReadAlignment| {
         a.cigar.capacity() * size_of::<u32>()
             + a.spans.capacity() * size_of::<AlignedSpan>()
             + a.junctions.capacity() * size_of::<CandidateJunction>()
     };
-    size_of_val(reads)
-        + reads.iter().map(Vec::capacity).sum::<usize>()
-        + size_of_val(alns)
-        + alns.iter().flatten().map(aln_heap).sum::<usize>()
+    reads.heap_bytes() + size_of_val(alns) + alns.iter().flatten().map(aln_heap).sum::<usize>()
 }
 
 fn write_long_sam_file(
     out_path: &Path,
     contigs: &[IndexedChrom],
-    (reads, mut spill): (&[Vec<u8>], File),
+    (reads, mut spill): (&FlatSeqStore, File),
     (alns, sa_tags): (&[Option<LongReadAlignment>], &BTreeMap<usize, &str>),
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<(String, u64)> {
@@ -988,14 +984,20 @@ fn write_long_sam_file(
         .filter(|s| !s.is_empty())
         .map(|id| format!("\tRG:Z:{id}"))
         .unwrap_or_default();
-    let (mut id, mut qual, mut line) = (Vec::new(), Vec::new(), String::with_capacity(4096));
-    for (i, (seq, aln)) in reads.iter().zip(alns.iter()).enumerate() {
+    let (mut id, mut qual, mut seq, mut line) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        String::with_capacity(4096),
+    );
+    for (i, aln) in alns.iter().enumerate() {
         next_spill_field(&mut spill, &mut id)?;
         next_spill_field(&mut spill, &mut qual)?;
+        reads.decode_into(i, &mut seq);
         write_long_sam_line(
             &mut writer,
             &mut line,
-            (&String::from_utf8_lossy(&id), seq, &qual),
+            (&String::from_utf8_lossy(&id), &seq, &qual),
             aln.as_ref(),
             (contigs, &rg, sa_tags.get(&i).copied()),
         )?;
@@ -1058,7 +1060,7 @@ mod tests {
         let (sha, bytes) = write_long_sam_file(
             &out,
             &[],
-            (&[], spill),
+            (&FlatSeqStore::new(), spill),
             (&[], &BTreeMap::new()),
             (&PulsarConfig::default(), None),
         )?;

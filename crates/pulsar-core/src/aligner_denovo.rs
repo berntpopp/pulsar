@@ -640,7 +640,7 @@ pub(crate) fn tag_mate_haplotype(
     let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
         return;
     };
-    if m.alt_matches > 0 && !chr.alt_seq.is_empty() {
+    if m.alt_matches > 0 && chr.has_alt() {
         let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches);
         m.alt_matches -= sub;
         m.core_edits = m.core_edits.saturating_add(sub);

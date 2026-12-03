@@ -83,7 +83,11 @@ impl GeneQuantIndex {
                 .map_or(&[][..], |c| &c.ref_seq[..])
         };
         recs.iter()
-            .filter(|r| r.gt == GenotypeCall::Het && !self.is_editing_pattern(r, seq(r.chrom_id)))
+            .filter(|r| {
+                r.ref_allele.is_empty()
+                    && r.gt == GenotypeCall::Het
+                    && !self.is_editing_pattern(r, seq(r.chrom_id))
+            })
             .map(|r| CalledVariant {
                 chrom_id: r.chrom_id,
                 pos_0b: r.pos_0b,
@@ -142,6 +146,9 @@ mod tests {
             gq: 50,
             pl: [99, 0, 99],
             is_target_site: false,
+            ref_allele: Vec::new(),
+            alt_allele: Vec::new(),
+            is_rna_edit: false,
         }
     }
 

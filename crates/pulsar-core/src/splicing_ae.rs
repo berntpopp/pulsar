@@ -473,7 +473,7 @@ fn gather(
     let dense: Vec<Option<(Vec<f64>, Vec<f64>)>> = (0..csr.junctions.keys.len())
         .into_par_iter()
         .map_init(Vec::new, |obs, idx| {
-            collect_active_samples_for_junction(rows, csr, idx, &all, obs);
+            collect_active_samples_for_junction((rows, csr), idx, &all, (0, usize::MAX), obs);
             // Pre-filter before allocating dense rows: >q25_idx missing samples forces q25 == 0.
             if obs.len() < min_cov_n
                 || !obs
@@ -500,37 +500,80 @@ fn gather(
     out
 }
 
-/// Tested cells (`n >= min_coverage`) of the reported samples against the fit.
-fn test_cells(
+/// Batch size of reported samples evaluated and FDR-adjusted together (`#377`): bounds peak cell
+/// buffer RAM to `<= BB_AE_SAMPLE_BATCH` samples instead of materializing all `J x N` cells at once.
+const BB_AE_SAMPLE_BATCH: usize = 8;
+
+/// Fitted `bb-ae` cohort model ready to stream per-sample FDR-adjusted cells (`#377`).
+#[derive(Debug)]
+pub struct PreparedBbAe<'a> {
+    rows: &'a [Vec<Fraser2JaccardRow>],
+    csr: CohortSpliceCsr,
+    keys: Vec<usize>,
+    fit: Option<BbAeFit>,
+    pub q: usize,
+    pub q_choice: Option<LatentQChoice>,
+    pub junctions: usize,
+    pub rounds: usize,
+}
+
+impl PreparedBbAe<'_> {
+    /// Evaluate and FDR-adjust reported samples `0..n_reported` in small batches, calling
+    /// `on_sample(sample_idx, cells)` in ascending `sample_idx` order. Returns total tested cells.
+    pub fn stream_samples<E>(
+        &self,
+        cfg: &Fraser2OutlierConfig,
+        method: FdrMethod,
+        n_reported: usize,
+        mut on_sample: impl FnMut(usize, &[Fraser2CohortOutlier]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let Some(fit) = &self.fit else {
+            return Ok(0);
+        };
+        let mut total = 0usize;
+        for s_lo in (0..n_reported).step_by(BB_AE_SAMPLE_BATCH) {
+            let s_hi = (s_lo + BB_AE_SAMPLE_BATCH).min(n_reported);
+            let mut batch =
+                test_cells_range(self.rows, &self.csr, cfg, (&self.keys, fit), (s_lo, s_hi));
+            adjust_per_sample(&mut batch, method);
+            total += batch.len();
+            for block in batch.chunk_by(|a, b| a.sample_idx == b.sample_idx) {
+                on_sample(block[0].sample_idx, block)?;
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Tested cells (`n >= min_coverage`) of reported samples in `s_lo..s_hi` against the fit.
+fn test_cells_range(
     rows: &[Vec<Fraser2JaccardRow>],
     csr: &CohortSpliceCsr,
     cfg: &Fraser2OutlierConfig,
     (keys, fit): (&[usize], &BbAeFit),
-    n_reported: usize,
+    range: (usize, usize),
 ) -> Vec<Fraser2CohortOutlier> {
     (keys.par_iter().zip(&fit.mu).zip(&fit.rho))
         .flat_map_iter(|((&idx, mu), &rho)| {
             let mut obs = Vec::new();
-            collect_active_samples_for_junction(rows, csr, idx, cfg, &mut obs);
-            obs.into_iter().filter(|o| o.0 < n_reported).map(
-                move |(sample_idx, row, total_denom)| {
-                    let (m, d) = (mu[sample_idx], f64::from(total_denom));
-                    // the model's k / n scale (the file `jaccard` has a pseudocount at zero splits)
-                    let delta = f64::from(row.split_count.min(total_denom)) / d - m;
-                    let sd = (m * (1.0 - m) * (1.0 + (d - 1.0) * rho) / d).sqrt();
-                    let k = row.split_count.min(total_denom);
-                    Fraser2CohortOutlier {
-                        sample_idx,
-                        row,
-                        total_denom,
-                        cohort_mean_jaccard: m,
-                        delta_jaccard: delta,
-                        z_score: delta / sd.max(1e-9),
-                        p_value: exact_beta_binomial_two_sided_p(k, total_denom, m, rho),
-                        padj_fdr: 1.0,
-                    }
-                },
-            )
+            collect_active_samples_for_junction((rows, csr), idx, cfg, range, &mut obs);
+            obs.into_iter().map(move |(sample_idx, row, total_denom)| {
+                let (m, d) = (mu[sample_idx], f64::from(total_denom));
+                // the model's k / n scale (the file `jaccard` has a pseudocount at zero splits)
+                let delta = f64::from(row.split_count.min(total_denom)) / d - m;
+                let sd = (m * (1.0 - m) * (1.0 + (d - 1.0) * rho) / d).sqrt();
+                let k = row.split_count.min(total_denom);
+                Fraser2CohortOutlier {
+                    sample_idx,
+                    row,
+                    total_denom,
+                    cohort_mean_jaccard: m,
+                    delta_jaccard: delta,
+                    z_score: delta / sd.max(1e-9),
+                    p_value: exact_beta_binomial_two_sided_p(k, total_denom, m, rho),
+                    padj_fdr: 1.0,
+                }
+            })
         })
         .collect()
 }
@@ -554,14 +597,13 @@ fn adjust_per_sample(cells: &mut [Fraser2CohortOutlier], method: FdrMethod) {
     }
 }
 
-/// Run the `bb-ae` screen over the cohort (reported samples first, `n_reported` of them).
+/// Fit the `bb-ae` model without materializing all `J x N` cells yet (`#377`).
 #[must_use]
-pub fn screen_bb_ae(
-    rows: &[Vec<Fraser2JaccardRow>],
+pub fn prepare_bb_ae<'a>(
+    rows: &'a [Vec<Fraser2JaccardRow>],
     cfg: &Fraser2OutlierConfig,
     ae: &SpliceAeConfig,
-    n_reported: usize,
-) -> SpliceAeResult {
+) -> PreparedBbAe<'a> {
     let csr = build_cohort_csr(rows);
     let (keys, counts) = gather(rows, &csr, cfg);
     let min_n = f64::from(cfg.min_coverage);
@@ -573,21 +615,43 @@ pub fn screen_bb_ae(
             .unwrap_or(1),
         rows.len(),
     );
-    let mut res = SpliceAeResult {
-        cells: Vec::new(),
+    let junctions = keys.len();
+    let fit = (!keys.is_empty() && rows.len() >= 4).then(|| fit_bb_autoencoder(&counts, q));
+    let rounds = fit.as_ref().map_or(0, |f| f.rounds);
+    PreparedBbAe {
+        rows,
+        csr,
+        keys,
+        fit,
         q,
         q_choice,
-        junctions: keys.len(),
-        rounds: 0,
-    };
-    if keys.is_empty() || rows.len() < 4 {
-        return res;
+        junctions,
+        rounds,
     }
-    let fit = fit_bb_autoencoder(&counts, q);
-    res.cells = test_cells(rows, &csr, cfg, (&keys, &fit), n_reported);
-    adjust_per_sample(&mut res.cells, ae.fdr_method);
-    res.rounds = fit.rounds;
-    res
+}
+
+/// Run the `bb-ae` screen over the cohort (reported samples first, `n_reported` of them).
+#[must_use]
+pub fn screen_bb_ae(
+    rows: &[Vec<Fraser2JaccardRow>],
+    cfg: &Fraser2OutlierConfig,
+    ae: &SpliceAeConfig,
+    n_reported: usize,
+) -> SpliceAeResult {
+    let prep = prepare_bb_ae(rows, cfg, ae);
+    let mut cells = Vec::new();
+    let _ =
+        prep.stream_samples::<core::convert::Infallible>(cfg, ae.fdr_method, n_reported, |_, s| {
+            cells.extend_from_slice(s);
+            Ok(())
+        });
+    SpliceAeResult {
+        cells,
+        q: prep.q,
+        q_choice: prep.q_choice,
+        junctions: prep.junctions,
+        rounds: prep.rounds,
+    }
 }
 
 #[cfg(test)]

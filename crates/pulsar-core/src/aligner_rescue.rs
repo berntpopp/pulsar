@@ -312,7 +312,8 @@ fn try_chain_second_gtf_donor(
 ) -> Option<ChainedJunction> {
     let (g_start1, prev_len) = mid_exon;
     let (g_end1, m) = (g_start1 + u32::from(prev_len), usize::from(ctx.read.len));
-    let min_d2 = g_start1.saturating_add(8);
+    // Annotated middle micro-exons can be as short as 3 bp (#393).
+    let min_d2 = g_start1.saturating_add(3);
     if min_d2 > g_end1 {
         return None;
     }
@@ -324,7 +325,7 @@ fn try_chain_second_gtf_donor(
         let trim = (g_end1 - d2) as usize;
         let m_len1 = u16::try_from(d2 - g_start1).unwrap_or(0);
         let r_pos2 = r_end1.saturating_sub(trim);
-        if usize::from(m_len1) < min_req || m.saturating_sub(r_pos2) < min_req {
+        if usize::from(m_len1) < 3 || m.saturating_sub(r_pos2) < min_req {
             continue;
         }
         let (r_end2, ed2, alt2) = extend_exon_right(ctx.chr, ctx.read, r_pos2, a2 as usize);
@@ -470,7 +471,8 @@ fn try_chain_second_gtf_acceptor(
 ) -> Option<ChainedJunction> {
     let (g_start1, prev_len) = mid_exon;
     let g_end1 = g_start1 + u32::from(prev_len);
-    let max_a0 = g_end1.saturating_sub(8);
+    // Annotated middle micro-exons can be as short as 3 bp (#393).
+    let max_a0 = g_end1.saturating_sub(3);
     if g_start1 > max_a0 {
         return None;
     }
@@ -482,7 +484,7 @@ fn try_chain_second_gtf_acceptor(
         let trim = (a0 - g_start1) as usize;
         let m_len1 = u16::try_from(g_end1 - a0).unwrap_or(0);
         let r_pos2 = r_start1 + trim;
-        if usize::from(m_len1) < min_req || r_pos2 < min_req {
+        if usize::from(m_len1) < 3 || r_pos2 < min_req {
             continue;
         }
         let (r_start0, ed0, alt0) = extend_exon_left(ctx.chr, ctx.read, r_pos2, d0 as usize);
@@ -639,62 +641,5 @@ pub(crate) fn is_adapter_5p_at(read: &PackedRead2Bit, pos: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{CoreContext, rescue_right_overhang};
-    use crate::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
-    use crate::aligner_exec::AlignConfig;
-    use crate::seq::PackedRead2Bit;
-    use rand::{Rng, SeedableRng};
-
-    /// `#365`: annotated intron `[20_000, 30_000)`; the read splices 6 bp downstream inside a 6-mer
-    /// tandem repeat, so the annotated acceptor explains its 14 bp overhang with 1 mismatch.
-    fn right_junction(cfg: &AlignConfig) -> Option<(u32, u32)> {
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x365);
-        let mut s: Vec<u8> = (0..40_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
-        s[20_000..20_006].copy_from_slice(b"GTAAGT");
-        s[29_994..30_000].copy_from_slice(b"TTTCAG");
-        for k in 0..4 {
-            s[30_000 + 6 * k..30_006 + 6 * k].copy_from_slice(b"TCCTAG");
-        }
-        s[30_001] = b'G';
-        let tx = IndexTranscript {
-            chrom_id: 0,
-            strand: crate::splicing::SpliceStrand::Forward,
-            exons: vec![(19_000, 20_000), (30_000, 31_000)],
-        };
-        let ctg = IndexContig {
-            name: "c1".into(),
-            seq: s.clone(),
-        };
-        let index = VariantSplicedIndex::build(&[ctg], &[], &[tx]);
-        let seq = [&s[19_938..20_000], &s[30_006..30_020]].concat();
-        let read = PackedRead2Bit::from_ascii(&seq, &[b'I'; 76]);
-        let mut err_words = [0u64; 3];
-        for i in (0..seq.len()).filter(|&i| seq[i] != s[19_938 + i]) {
-            err_words[i >> 6] |= 1 << (i & 63);
-        }
-        let ctx = CoreContext {
-            chr: index.chroms.first()?,
-            read: &read,
-            cfg,
-            chrom_id: 0,
-            is_rc: false,
-            diag: 19_938,
-            err_words,
-            alt_words: [0; 3],
-            min_denovo_core: 32,
-            far_scan: false,
-            pair_sites: true,
-            partner_bound: (0, usize::MAX),
-        };
-        rescue_right_overhang(&ctx, 0, 62).map(|h| (h.junc.0, h.junc.1))
-    }
-
-    #[test]
-    fn exact_annot_searches_de_novo_past_a_one_edit_annotated_hit() {
-        let mut cfg = AlignConfig::default();
-        assert_eq!(right_junction(&cfg), Some((20_000, 30_006)));
-        cfg.junction.exact_annot = false;
-        assert_eq!(right_junction(&cfg), Some((20_000, 30_000)));
-    }
-}
+#[path = "aligner_rescue_tests.rs"]
+mod tests;

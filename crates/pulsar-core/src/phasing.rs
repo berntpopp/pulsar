@@ -2,15 +2,20 @@
 //! read-backed bipartite `MEC`/Max-Cut haplotype phasing (`PS:i`, `HP:i`), and `ASJ`/`ASE` calling.
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
-use crate::aligner_long_cigar::{find_9mer_in_window, orient_seq};
+use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing_indel::{
-    DiscoveredRnaIndel, discover_and_phase_rna_indels, infer_gtf_site_strand, infer_read_tx_strand,
+    DiscoveredRnaIndel, discover_and_phase_rna_indels_store, infer_gtf_site_strand,
+    infer_read_tx_strand,
 };
+#[cfg(test)]
+pub(crate) use crate::phasing_indel_cigar::upsert_singleton_phase_set;
+use crate::phasing_indel_cigar::{link_indel_phase_sets, mask_indel_adjacent_snps};
 use crate::phasing_mec::{
     compute_asj_table, prune_unlinked_read_tags, solve_phase_sets_and_tag_reads,
 };
 use crate::phasing_sites::genotype_and_collect_observations;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
+use crate::seq_flat::ReadSeqs;
 use crate::splice_refine::SpliceRefineReport;
 use crate::splicing::{AlignedSpan, SpliceStrand};
 use rayon::prelude::*;
@@ -73,6 +78,8 @@ pub struct PhasingConfig {
     pub min_af: f64,
     pub max_af: f64,
     pub sj_margin: u32,
+    /// Allow calling indels inside homopolymer runs (`true` on `PacBio` `HiFi`, `false` on ONT; `#381`).
+    pub allow_homopolymer_indels: bool,
 }
 
 impl Default for PhasingConfig {
@@ -83,6 +90,7 @@ impl Default for PhasingConfig {
             min_af: 0.25,
             max_af: 0.78,
             sj_margin: 5,
+            allow_homopolymer_indels: false,
         }
     }
 }
@@ -178,76 +186,42 @@ pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     alignments: &mut [Option<LongReadAlignment>],
     cfg: &PhasingConfig,
 ) -> NativePhasingReport {
-    let oriented = build_oriented_reads(reads, alignments);
-    phase_oriented_reads(index, &oriented, alignments, cfg)
+    phase_long_alignments_store(index, reads, alignments, cfg)
 }
 
-/// [`phase_long_alignments`] without a reverse-complemented copy of each reverse-strand read
-/// (#369): the phased reads are oriented in place and turned back afterwards. A read may come
-/// back case- and `IUPAC`-normalised (`U`->`T`, lowercase -> uppercase, other codes -> `N`), but
-/// `orient_seq(read, aln.is_rc)` (the SAM `SEQ`) is unchanged for every read.
-pub fn phase_long_alignments_in_place(
+/// [`phase_long_alignments`] over any [`ReadSeqs`] store (including [`crate::seq_flat::FlatSeqStore`])
+/// without holding a reverse-complemented copy of every read (`#369`, `#378`).
+pub fn phase_long_alignments_store<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
-    reads: &mut [Vec<u8>],
+    reads: &R,
     alignments: &mut [Option<LongReadAlignment>],
     cfg: &PhasingConfig,
 ) -> NativePhasingReport {
-    let phased: Vec<Option<bool>> = alignments
-        .iter()
-        .map(|a| a.as_ref().filter(|x| x.mapq >= 15).map(|x| x.is_rc))
-        .collect();
-    let orient = |reads: &mut [Vec<u8>]| {
-        reads.par_iter_mut().zip(&phased).for_each(|(r, p)| {
-            if let Some(std::borrow::Cow::Owned(o)) = p.map(|rc| orient_seq(r, rc)) {
-                r.copy_from_slice(&o);
-            }
-        });
-    };
-    orient(reads);
-    let oriented: Vec<std::borrow::Cow<'_, [u8]>> = (reads.iter().zip(&phased))
-        .map(|(r, p)| std::borrow::Cow::Borrowed(if p.is_some() { &r[..] } else { &[][..] }))
-        .collect();
-    let rep = phase_oriented_reads(index, &oriented, alignments, cfg);
-    drop(oriented);
-    orient(reads); // reverse-complementing twice restores the (normalised) read
-    rep
-}
-
-fn phase_oriented_reads(
-    index: &VariantSplicedIndex,
-    oriented: &[std::borrow::Cow<'_, [u8]>],
-    alignments: &mut [Option<LongReadAlignment>],
-    cfg: &PhasingConfig,
-) -> NativePhasingReport {
-    let cands = discover_candidate_sites(index, oriented, alignments, cfg);
+    let mut reads_by_chrom = vec![Vec::<u32>::new(); index.chroms.len()];
+    for (r_idx, aln_opt) in alignments.iter().enumerate() {
+        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+            && let Some(slot) = reads_by_chrom.get_mut(usize::from(aln.chrom_id))
+            && let Ok(ri) = u32::try_from(r_idx)
+        {
+            slot.push(ri);
+        }
+    }
+    let cands = discover_candidate_sites(index, reads, alignments, &reads_by_chrom, cfg);
     let (mut variants, read_obs) = if cands.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        genotype_and_collect_observations(index, oriented, alignments, &cands, cfg)
+        genotype_and_collect_observations(index, reads, alignments, (&cands, &reads_by_chrom), cfg)
     };
     let (mut phase_sets, mut read_ps_tags) = if variants.is_empty() {
-        (Vec::new(), vec![None; oriented.len()])
+        (Vec::new(), vec![None; reads.len()])
     } else {
-        solve_phase_sets_and_tag_reads(index, oriented.len(), &mut variants, &read_obs)
+        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs)
     };
     drop(read_obs);
-    let mut indels = discover_and_phase_rna_indels(index, oriented, alignments, &read_ps_tags, cfg);
-    for d in &mut indels {
-        if let Some(ps) = d.phase_set_1b
-            && let Ok(i) =
-                variants.binary_search_by_key(&(d.chrom_id, ps - 1), |v| (v.chrom_id, v.pos_0b))
-            && variants[i].phase_set_1b.is_none()
-        {
-            let v = &mut variants[i];
-            if d.pos_0b.abs_diff(v.pos_0b) < 300 && v.gq > 0 {
-                v.alt_on_hap1 = true;
-                let site = (v.chrom_id, v.alt_count, v.ref_count);
-                upsert_singleton_phase_set(&mut phase_sets, site, ps, d.pos_0b + 1);
-            } else {
-                (d.phase_set_1b, d.alt_on_hap1) = (None, false);
-            }
-        }
-    }
+    let mut indels =
+        discover_and_phase_rna_indels_store(index, reads, alignments, &read_ps_tags, cfg);
+    mask_indel_adjacent_snps(&mut variants, &indels);
+    link_indel_phase_sets(&mut variants, &mut indels, &mut phase_sets);
     phase_sets.sort_by_key(|s| (s.chrom_id, s.phase_set_1b));
     prune_unlinked_read_tags(&phase_sets, &mut read_ps_tags, alignments);
     variants.retain_mut(|v| {
@@ -280,90 +254,108 @@ fn phase_oriented_reads(
     }
 }
 
-pub(crate) fn upsert_singleton_phase_set(
-    ps_list: &mut Vec<PhaseSetSummary>,
-    (cid, alt_c, ref_c): (u8, u32, u32),
-    ps: u32,
-    indel_1b: u32,
-) {
-    if let Some(e) = ps_list
-        .iter_mut()
-        .find(|s| (s.chrom_id, s.phase_set_1b) == (cid, ps))
-    {
-        let start = (e.end_pos_1b + 1 - e.genomic_span_bp).min(ps).min(indel_1b);
-        e.end_pos_1b = e.end_pos_1b.max(ps).max(indel_1b);
-        e.genomic_span_bp = e.end_pos_1b.saturating_sub(start) + 1;
-    } else {
-        let (start, end) = (ps.min(indel_1b), ps.max(indel_1b));
-        let mut s = PhaseSetSummary::default();
-        (s.chrom_id, s.phase_set_1b, s.num_snps) = (cid, ps, 1);
-        (s.end_pos_1b, s.genomic_span_bp) = (end, end.saturating_sub(start) + 1);
-        (s.h1_reads, s.h2_reads) = (alt_c, ref_c);
-        ps_list.push(s);
-    }
-}
-
-fn build_oriented_reads<'a, S: AsRef<[u8]> + Sync + 'a>(
-    reads: &'a [S],
-    alignments: &[Option<LongReadAlignment>],
-) -> Vec<std::borrow::Cow<'a, [u8]>> {
-    reads
-        .par_iter()
-        .zip(alignments.par_iter())
-        .map(|(r, a)| {
-            a.as_ref()
-                .filter(|x| x.mapq >= 15)
-                .map_or(std::borrow::Cow::Borrowed(&[][..]), |x| {
-                    orient_seq(r.as_ref(), x.is_rc)
-                })
-        })
-        .collect()
-}
-
-fn discover_candidate_sites(
+/// Legacy alias kept for tests; [`phase_long_alignments_store`] now orients per-read in scratch.
+pub fn phase_long_alignments_in_place(
     index: &VariantSplicedIndex,
-    oriented_reads: &[std::borrow::Cow<'_, [u8]>],
+    reads: &mut [Vec<u8>],
+    alignments: &mut [Option<LongReadAlignment>],
+    cfg: &PhasingConfig,
+) -> NativePhasingReport {
+    phase_long_alignments_store(index, reads, alignments, cfg)
+}
+
+/// Per-chromosome candidate discovery (`#378`): builds one `FxHashMap<u32, RawAltCounter>` per
+/// chromosome instead of duplicating full-genome maps across all Rayon threads.
+fn discover_candidate_sites<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
     alignments: &[Option<LongReadAlignment>],
+    reads_by_chrom: &[Vec<u32>],
     cfg: &PhasingConfig,
 ) -> Vec<(u8, u32, u8, SpliceStrand)> {
-    let wg = index.is_whole_genome();
-    let map: FxHashMap<(u8, u32), RawAltCounter> = oriented_reads
-        .par_iter()
-        .zip(alignments.par_iter())
-        .fold(FxHashMap::default, |mut acc, (seq, aln_opt)| {
-            if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
-                && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
-            {
-                let strand = infer_read_tx_strand(chr, aln);
-                scan_read_exon_mismatches(chr, seq, aln, (strand, cfg.sj_margin, !wg), &mut acc);
+    // Process one chromosome at a time (bounded RAM) while parallelizing read chunks inside each
+    // chromosome so 2-chrom pilots and large chromosomes (`chr1`) use all threads without stragglers.
+    let mut out = Vec::new();
+    for (cid, r_list) in reads_by_chrom.iter().enumerate() {
+        out.extend(discover_chrom_candidates(
+            index,
+            (reads, alignments),
+            (cid, r_list),
+            cfg,
+        ));
+    }
+    out
+}
+
+fn collect_chrom_alt_map<R: ReadSeqs + ?Sized>(
+    chr: &IndexedChrom,
+    (reads, alignments): (&R, &[Option<LongReadAlignment>]),
+    r_list: &[u32],
+    (sj_margin, allow_pairs): (u32, bool),
+) -> FxHashMap<u32, RawAltCounter> {
+    let chunk_size = r_list.len().div_ceil(32).max(4_096);
+    let maps: Vec<FxHashMap<u32, RawAltCounter>> = r_list
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let (mut local, mut seq_buf) = (FxHashMap::<u32, RawAltCounter>::default(), Vec::new());
+            for &r_u32 in chunk {
+                let r_idx = r_u32 as usize;
+                if let Some(aln) = alignments[r_idx].as_ref() {
+                    let st = infer_read_tx_strand(chr, aln);
+                    reads.with_oriented_seq(r_idx, aln.is_rc, &mut seq_buf, |seq| {
+                        scan_read_exon_mismatches(
+                            chr,
+                            seq,
+                            aln,
+                            (st, sj_margin, allow_pairs),
+                            &mut local,
+                        );
+                    });
+                }
             }
-            acc
+            local
         })
-        .reduce(FxHashMap::default, |a, b| {
-            let (mut big, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-            for (k, v) in small {
-                let e = big.entry(k).or_default();
-                e.counts = core::array::from_fn(|i| e.counts[i] + v.counts[i]);
-                e.pair_counts = core::array::from_fn(|i| e.pair_counts[i] + v.pair_counts[i]);
-                (e.fwd_reads, e.rev_reads) = (e.fwd_reads + v.fwd_reads, e.rev_reads + v.rev_reads);
+        .collect();
+    let mut map = FxHashMap::<u32, RawAltCounter>::default();
+    for part in maps {
+        for (pos, c) in part {
+            let e = map.entry(pos).or_default();
+            for i in 0..4 {
+                (e.counts[i], e.pair_counts[i]) = (
+                    e.counts[i] + c.counts[i],
+                    e.pair_counts[i] + c.pair_counts[i],
+                );
             }
-            big
-        });
-    let has_pair = |cid: u8, pos: u32, d: u32| {
+            (e.fwd_reads, e.rev_reads) = (e.fwd_reads + c.fwd_reads, e.rev_reads + c.rev_reads);
+        }
+    }
+    map
+}
+
+fn discover_chrom_candidates<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    (reads, alignments): (&R, &[Option<LongReadAlignment>]),
+    (cid_us, r_list): (usize, &[u32]),
+    cfg: &PhasingConfig,
+) -> Vec<(u8, u32, u8, SpliceStrand)> {
+    let Ok(cid) = u8::try_from(cid_us) else {
+        return Vec::new();
+    };
+    let Some(chr) = index.chroms.get(cid_us).filter(|_| !r_list.is_empty()) else {
+        return Vec::new();
+    };
+    let wg = index.is_whole_genome();
+    let map = collect_chrom_alt_map(chr, (reads, alignments), r_list, (cfg.sj_margin, !wg));
+    let has_pair = |pos: u32, d: u32| {
         !wg && [pos.wrapping_sub(d), pos.saturating_add(d)]
             .into_iter()
-            .filter_map(|p| map.get(&(cid, p)))
+            .filter_map(|p| map.get(&p))
             .any(|c| (0..4).any(|i| c.counts[i] + c.pair_counts[i] >= cfg.min_alt_count))
     };
     let mut out = Vec::new();
-    for (&(cid, pos), ctr) in &map {
-        let Some(chr) = index.chroms.get(cid as usize) else {
-            continue;
-        };
-        let (r_b, near) = (
-            chr.ref_seq[pos as usize].to_ascii_uppercase(),
-            (3..=4).any(|d| has_pair(cid, pos, d)),
-        );
+    for (&pos, ctr) in &map {
+        let r_b = chr.ref_seq[pos as usize].to_ascii_uppercase();
+        let near = (3..=4).any(|d| has_pair(pos, d));
         let (mut best_b, mut best_cnt) = (b'N', 0u32);
         for (idx, &b) in b"ACGT".iter().enumerate() {
             let cnt = ctr.counts[idx] + if near { ctr.pair_counts[idx] } else { 0 };
@@ -383,7 +375,7 @@ fn discover_candidate_sites(
             out.push((cid, pos, best_b, st));
         }
     }
-    out.sort_unstable_by_key(|&(cid, pos, _, _)| (cid, pos));
+    out.sort_unstable_by_key(|&(_, pos, _, _)| pos);
     out
 }
 
@@ -392,7 +384,7 @@ fn scan_read_exon_mismatches(
     seq: &[u8],
     aln: &LongReadAlignment,
     (strand, sj_margin, allow_pair): (SpliceStrand, u32, bool),
-    map: &mut FxHashMap<(u8, u32), RawAltCounter>,
+    map: &mut FxHashMap<u32, RawAltCounter>,
 ) {
     let (mut q_est, n_spans, sj_m) = (aln.q_start as usize, aln.spans.len(), sj_margin as usize);
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
@@ -405,8 +397,7 @@ fn scan_read_exon_mismatches(
             [sj_m, 4][usize::from(sp_idx == 0)],
             [sj_m, 4][usize::from(sp_idx + 1 == n_spans)],
         );
-        let ctx = (aln.chrom_id, strand, allow_pair);
-        let q_end = scan_anchored_exon(chr, seq, ctx, (sp, q0, lo_m, hi_m), map);
+        let q_end = scan_anchored_exon(chr, seq, (strand, allow_pair), (sp, q0, lo_m, hi_m), map);
         q_est = q_end;
     }
 }
@@ -414,9 +405,9 @@ fn scan_read_exon_mismatches(
 fn scan_anchored_exon(
     chr: &IndexedChrom,
     seq: &[u8],
-    (chrom_id, strand, allow_pair): (u8, SpliceStrand, bool),
+    (strand, allow_pair): (SpliceStrand, bool),
     (sp, q_start, lo_m, hi_m): (&AlignedSpan, usize, usize, usize),
-    map: &mut FxHashMap<(u8, u32), RawAltCounter>,
+    map: &mut FxHashMap<u32, RawAltCounter>,
 ) -> usize {
     let (mut q, mut g, g_end) = (
         q_start,
@@ -444,7 +435,7 @@ fn scan_anchored_exon(
             && (seq[q..q + 6].eq_ignore_ascii_case(&chr.ref_seq[g + 1..g + 7])
                 || seq[q + 1..q + 7].eq_ignore_ascii_case(&chr.ref_seq[g..g + 6]));
         if in_bounds && (mm == 0 || (allow_pair && mm == 1 && !is_1bp_indel)) {
-            record_alt_obs(map, (chrom_id, g), (qb, mm == 1), strand);
+            record_alt_obs(map, g, (qb, mm == 1), strand);
             (q, g) = (q + 1, g + 1);
         } else if let Some((nq, ng)) = try_indel_resync(chr, seq, q, g, g_end)
             .or_else(|| reanchor_ahead(chr, seq, q, g, g_end))
@@ -530,13 +521,13 @@ fn try_indel_resync(
 }
 
 fn record_alt_obs(
-    map: &mut FxHashMap<(u8, u32), RawAltCounter>,
-    (cid, g): (u8, usize),
+    map: &mut FxHashMap<u32, RawAltCounter>,
+    g: usize,
     (qb, is_pair): (u8, bool),
     strand: SpliceStrand,
 ) {
     if let (Some(idx), Ok(pos)) = (b"ACGT".iter().position(|&b| b == qb), u32::try_from(g)) {
-        let e = map.entry((cid, pos)).or_default();
+        let e = map.entry(pos).or_default();
         (e.counts[idx], e.pair_counts[idx]) = (
             e.counts[idx] + u32::from(!is_pair),
             e.pair_counts[idx] + u32::from(is_pair),

@@ -9,9 +9,10 @@
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::{
-    CIGAR_OP_D, CIGAR_OP_M, CIGAR_OP_N, populate_long_alignment_cigar, resize_span,
+    CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, populate_long_alignment_cigar,
+    resize_span,
 };
-use crate::splicing::{AlignedSpan, CandidateJunction};
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
 
 /// Internal exons (between two introns) with fewer aligned `M` bases are dropped and their flanking
 /// introns merged: on simulated truth, >95% of junctions next to such exons are false, and the
@@ -72,6 +73,153 @@ pub(crate) fn drop_unsupported_internal_exons(
     true
 }
 
+/// Per-span CIGAR statistics `(m_bases, q_bases, edits)` for terminal-exon hygiene (`#379`).
+fn span_cigar_stats(
+    chr: &IndexedChrom,
+    oriented: &[u8],
+    aln: &LongReadAlignment,
+) -> Vec<(u32, u32, u32)> {
+    let mut stats = vec![(0u32, 0u32, 0u32); 1];
+    let (mut q_idx, mut span_idx) = (0usize, 0usize);
+    let mut g_pos = aln.spans.first().map_or(0, |s| s.start) as usize;
+    for &word in &aln.cigar {
+        let (len, op) = (word >> 4, word & 0xF);
+        let Some(cur) = stats.last_mut() else {
+            continue;
+        };
+        match op {
+            CIGAR_OP_S => q_idx += len as usize,
+            CIGAR_OP_I => {
+                cur.1 += len;
+                cur.2 += len;
+                q_idx += len as usize;
+            }
+            CIGAR_OP_D => {
+                cur.2 += len;
+                g_pos += len as usize;
+            }
+            CIGAR_OP_N => {
+                span_idx += 1;
+                g_pos = aln
+                    .spans
+                    .get(span_idx)
+                    .map_or(g_pos + len as usize, |s| s.start as usize);
+                stats.push((0, 0, 0));
+            }
+            CIGAR_OP_M => {
+                let mut mm = 0u32;
+                for off in 0..len as usize {
+                    if let (Some(&qb), Some(&rb)) =
+                        (oriented.get(q_idx + off), chr.ref_seq.get(g_pos + off))
+                        && !qb.eq_ignore_ascii_case(&rb)
+                    {
+                        mm += 1;
+                    }
+                }
+                cur.0 += len;
+                cur.1 += len;
+                cur.2 += mm;
+                q_idx += len as usize;
+                g_pos += len as usize;
+            }
+            _ => {}
+        }
+    }
+    stats
+}
+
+fn is_annotated_intron(chr: &IndexedChrom, d: u32, a: u32) -> bool {
+    let lo = chr.annotated_donors.partition_point(|&(x, _, _)| x < d);
+    chr.annotated_donors[lo..]
+        .iter()
+        .take_while(|&&(x, _, _)| x == d)
+        .any(|&(_, acc, _)| acc == a)
+}
+
+/// Iteratively prune `0M`/deletion-only or high-error chimeric terminal exons across bogus
+/// unannotated introns (`#379`), converting them to soft clips. Returns `true` if spans changed.
+pub(crate) fn drop_unsupported_terminal_exons(
+    chr: &IndexedChrom,
+    oriented: &[u8],
+    aln: &mut LongReadAlignment,
+) -> bool {
+    let n_spans = aln.spans.len();
+    if n_spans < 2 || aln.junctions.len() + 1 != n_spans {
+        return false;
+    }
+    // O(terminal ops) fast skip: 90 %+ of reads have annotated terminal introns and non-empty
+    // terminal `M` runs, avoiding a full-read `span_cigar_stats` walk.
+    let (first_j, last_j) = (aln.junctions[0], aln.junctions[n_spans - 2]);
+    if is_annotated_intron(chr, first_j.donor_pos, first_j.acceptor_pos)
+        && is_annotated_intron(chr, last_j.donor_pos, last_j.acceptor_pos)
+        && !has_zero_m_terminal_span(&aln.cigar)
+    {
+        return false;
+    }
+    let stats = span_cigar_stats(chr, oriented, aln);
+    if stats.len() != n_spans {
+        return false;
+    }
+    let bad_terminal = |sp_idx: usize, j_idx: usize| -> bool {
+        let (m_bases, _q, ed) = stats[sp_idx];
+        if m_bases == 0 {
+            return true;
+        }
+        let junc = aln.junctions[j_idx];
+        if is_annotated_intron(chr, junc.donor_pos, junc.acceptor_pos) {
+            return false;
+        }
+        let (donor, acc) = (junc.donor_pos as usize, junc.acceptor_pos as usize);
+        let canon = acc >= 2
+            && donor + 2 <= chr.ref_seq.len()
+            && acc <= chr.ref_seq.len()
+            && classify_intron_motif(
+                chr.ref_seq[donor],
+                chr.ref_seq[donor + 1],
+                chr.ref_seq[acc - 2],
+                chr.ref_seq[acc - 1],
+            )
+            .1;
+        if canon {
+            ed.saturating_mul(3) > m_bases.saturating_add(ed) || (m_bases < 8 && ed >= 2)
+        } else {
+            m_bases < 15 || ed.saturating_mul(4) > m_bases.saturating_add(ed)
+        }
+    };
+    let (mut lo, mut hi, mut trim_l, mut trim_r) = (0usize, n_spans, 0u32, 0u32);
+    while lo + 1 < hi && bad_terminal(lo, lo) {
+        trim_l = trim_l.saturating_add(stats[lo].1);
+        lo += 1;
+    }
+    while lo + 1 < hi && bad_terminal(hi - 1, hi - 2) {
+        trim_r = trim_r.saturating_add(stats[hi - 1].1);
+        hi -= 1;
+    }
+    if lo == 0 && hi == n_spans {
+        return false;
+    }
+    aln.spans = aln.spans[lo..hi].to_vec();
+    aln.junctions = aln.junctions[lo..hi - 1].to_vec();
+    aln.start = aln.spans[0].start;
+    aln.end = aln.spans[aln.spans.len() - 1].end;
+    aln.q_start = aln.q_start.saturating_add(trim_l);
+    aln.q_end = aln.q_end.saturating_sub(trim_r).max(aln.q_start);
+    true
+}
+
+fn has_zero_m_terminal_span(cigar: &[u32]) -> bool {
+    let first_has_m = cigar
+        .iter()
+        .take_while(|&&w| (w & 0xF) != CIGAR_OP_N)
+        .any(|&w| (w & 0xF) == CIGAR_OP_M && (w >> 4) > 0);
+    let last_has_m = cigar
+        .iter()
+        .rev()
+        .take_while(|&&w| (w & 0xF) != CIGAR_OP_N)
+        .any(|&w| (w & 0xF) == CIGAR_OP_M && (w >> 4) > 0);
+    !first_has_m || !last_has_m
+}
+
 /// Snap every unannotated junction to the closest annotated intron within `SNAP_BP` (plus any `D` run
 /// flanking its `N`), re-align once, and keep the result only if the DP score does not drop.
 pub(crate) fn snap_junctions_to_annotation(
@@ -112,7 +260,7 @@ pub(crate) fn snap_junctions_to_annotation(
 }
 
 fn is_annotated_exon(chr: &IndexedChrom, sp: AlignedSpan) -> bool {
-    let has = |sites: &[(u32, u32, crate::splicing::SpliceStrand)], pos: u32| {
+    let has = |sites: &[(u32, u32, SpliceStrand)], pos: u32| {
         sites[sites.partition_point(|&(x, _, _)| x < pos)..]
             .first()
             .is_some_and(|&(x, _, _)| x == pos)
@@ -120,7 +268,7 @@ fn is_annotated_exon(chr: &IndexedChrom, sp: AlignedSpan) -> bool {
     has(&chr.annotated_acceptors, sp.start) && has(&chr.annotated_donors, sp.end)
 }
 
-type SnapHit = (u32, u32, crate::splicing::SpliceStrand);
+type SnapHit = (u32, u32, SpliceStrand);
 
 /// Closest annotated `(donor, acceptor)` to an unannotated `(d, a)`; `None` if `(d, a)` is annotated.
 fn nearest_annotated_intron(
@@ -266,5 +414,88 @@ mod tests {
         );
         // Already annotated: nothing to snap.
         assert!(!snap_junctions_to_annotation(&chr, &read, &mut aln));
+    }
+
+    #[test]
+    fn zero_m_and_chimeric_terminal_exons_are_pruned() {
+        let mut ref_seq = vec![b'A'; 10_000];
+        for (i, b) in ref_seq.iter_mut().enumerate() {
+            *b = b"ACGT"[i & 3];
+        }
+        let read: Vec<u8> = ref_seq[1_000..1_106]
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(b'A', 12))
+            .collect();
+        let st = SpliceStrand::Unknown;
+        let mut aln = LongReadAlignment {
+            start: 1_000,
+            end: 5_285,
+            q_start: 0,
+            q_end: 106,
+            spans: vec![
+                AlignedSpan::new(1_000, 1_111, 106),
+                AlignedSpan::new(5_278, 5_285, 0),
+            ],
+            junctions: vec![CandidateJunction::new(1_111, 5_278, 106, 0, st)],
+            cigar: vec![
+                encode_cigar_op(106, CIGAR_OP_M),
+                encode_cigar_op(5, CIGAR_OP_D),
+                encode_cigar_op(4_167, CIGAR_OP_N),
+                encode_cigar_op(7, CIGAR_OP_D),
+                encode_cigar_op(12, CIGAR_OP_S),
+            ],
+            ..LongReadAlignment::default()
+        };
+        let chr = IndexedChrom {
+            ref_seq: ref_seq.clone(),
+            ..IndexedChrom::default()
+        };
+        assert!(drop_unsupported_terminal_exons(&chr, &read, &mut aln));
+        assert_eq!((aln.spans.len(), aln.junctions.len()), (1, 0));
+        assert_eq!((aln.start, aln.end), (1_000, 1_111));
+    }
+
+    #[test]
+    fn chimeric_high_error_terminal_exon_is_pruned() {
+        let ref_seq: Vec<u8> = (0..10_000).map(|i| b"ACGT"[i & 3]).collect();
+        let chr = IndexedChrom {
+            ref_seq: ref_seq.clone(),
+            ..IndexedChrom::default()
+        };
+        let mut chim_read = ref_seq[1_000..1_100].to_vec();
+        chim_read.extend(
+            ref_seq[6_000..6_040]
+                .iter()
+                .map(|&b| if b == b'A' { b'T' } else { b'A' }),
+        );
+        let mut chim = LongReadAlignment {
+            start: 1_000,
+            end: 6_040,
+            q_start: 0,
+            q_end: 140,
+            spans: vec![
+                AlignedSpan::new(1_000, 1_100, 100),
+                AlignedSpan::new(6_000, 6_040, 20),
+            ],
+            junctions: vec![CandidateJunction::new(
+                1_100,
+                6_000,
+                100,
+                20,
+                SpliceStrand::Unknown,
+            )],
+            cigar: vec![
+                encode_cigar_op(100, CIGAR_OP_M),
+                encode_cigar_op(4_900, CIGAR_OP_N),
+                encode_cigar_op(40, CIGAR_OP_M),
+            ],
+            ..LongReadAlignment::default()
+        };
+        assert!(drop_unsupported_terminal_exons(&chr, &chim_read, &mut chim));
+        assert_eq!(
+            (chim.spans.len(), chim.junctions.len(), chim.q_end),
+            (1, 0, 100)
+        );
     }
 }
