@@ -182,26 +182,31 @@ fn update_decoder(m: &mut Model, c: &JunctionCounts) {
         m.h.iter()
             .map(|h| [h.as_slice(), &[1.0]].concat())
             .collect();
-    let q = m.h.first().map_or(0, Vec::len);
     let fitted: Vec<(Vec<f64>, f64)> = (m.d.par_iter().zip(&m.b).zip(&m.t))
         .zip(c.k.par_iter().zip(&c.n))
-        .map(|(((d, &b), &t), (k, n))| {
-            let obs: Vec<BbObs<'_>> = (design.iter().zip(k).zip(n))
-                .filter(|(_, n)| **n > 0.0)
-                .map(|((x, &k), &n)| BbObs {
-                    x,
-                    off: 0.0,
-                    k,
-                    n,
-                    t,
-                })
-                .collect();
-            let mut beta = [d.as_slice(), &[b]].concat();
-            fisher_step(&mut beta, q, &obs);
-            let b_new = beta[q];
-            beta.truncate(q);
-            (beta, b_new)
-        })
+        .map_init(
+            || Vec::with_capacity(design.len()),
+            |obs, (((d, &b), &t), (k, n))| {
+                obs.clear();
+                obs.extend(
+                    (design.iter().zip(k).zip(n))
+                        .filter(|(_, n)| **n > 0.0)
+                        .map(|((x, &k), &n)| BbObs {
+                            x,
+                            off: 0.0,
+                            k,
+                            n,
+                            t,
+                        }),
+                );
+                let dq = d.len();
+                let mut beta = [0.0_f64; MAX_Q + 1];
+                beta[..dq].copy_from_slice(d);
+                beta[dq] = b;
+                fisher_step(&mut beta[..=dq], dq, obs);
+                (beta[..dq].to_vec(), beta[dq])
+            },
+        )
         .collect();
     (m.d, m.b) = fitted.into_iter().unzip();
 }
@@ -281,15 +286,20 @@ fn update_rho(m: &mut Model, c: &JunctionCounts) -> f64 {
     let (lo, hi) = (fmath::ln(RHO.0), fmath::ln(RHO.1));
     let fits: Vec<(f64, f64)> = (0..c.k.len())
         .into_par_iter()
-        .map(|i| {
-            let cells: Vec<(f64, f64, f64)> = (0..model.h.len())
-                .filter(|&s| c.n[i][s] > 0.0)
-                .map(|s| (c.k[i][s], c.n[i][s], model.mu(i, s)))
-                .collect();
-            let ln_rho = golden_min(lo, hi, |r| bb_nll(&cells, r));
-            let rho = fmath::exp(ln_rho);
-            ((1.0 - rho) / rho, bb_nll(&cells, ln_rho))
-        })
+        .map_init(
+            || Vec::with_capacity(model.h.len()),
+            |cells, i| {
+                cells.clear();
+                cells.extend(
+                    (0..model.h.len())
+                        .filter(|&s| c.n[i][s] > 0.0)
+                        .map(|s| (c.k[i][s], c.n[i][s], model.mu(i, s))),
+                );
+                let ln_rho = golden_min(lo, hi, |r| bb_nll(cells, r));
+                let rho = fmath::exp(ln_rho);
+                ((1.0 - rho) / rho, bb_nll(cells, ln_rho))
+            },
+        )
         .collect();
     m.t = fits.iter().map(|f| f.0).collect();
     fits.iter().map(|f| f.1).sum()
@@ -442,11 +452,22 @@ fn gather(
         min_coverage: 0,
         ..*cfg
     };
+    let n_samples = rows.len();
+    let q25_idx = n_samples.saturating_sub(1) >> 2;
+    let min_cov_n = n_samples.saturating_sub(q25_idx);
     let dense: Vec<Option<(Vec<f64>, Vec<f64>)>> = (0..csr.junctions.keys.len())
         .into_par_iter()
         .map_init(Vec::new, |obs, idx| {
             collect_active_samples_for_junction(rows, csr, idx, &all, obs);
-            let (mut k, mut n) = (vec![0.0; rows.len()], vec![0.0; rows.len()]);
+            // Pre-filter before allocating dense rows: >q25_idx missing samples forces q25 == 0.
+            if obs.len() < min_cov_n
+                || !obs
+                    .iter()
+                    .any(|&(_, row, denom)| f64::from(row.split_count.min(denom)) >= MIN_SPLIT_ONE)
+            {
+                return None;
+            }
+            let (mut k, mut n) = (vec![0.0; n_samples], vec![0.0; n_samples]);
             for &(s, row, denom) in obs.iter() {
                 (k[s], n[s]) = (f64::from(row.split_count.min(denom)), f64::from(denom));
             }

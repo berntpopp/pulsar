@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use crate::aligner::{IndexTranscript, VariantSplicedIndex};
 use crate::aligner_long::OrientedSeedHit;
 use crate::aligner_long_chain::LongAnchor;
+use crate::index_simd::prefetch;
 
 /// Seed (`k`-mer) length.
 pub(crate) const DENSE_K: usize = 15;
@@ -66,6 +67,7 @@ impl LongSeedIndex {
                 v
             })
             .collect();
+        entries.shrink_to_fit();
         entries.par_sort_unstable();
         let bucket_bits = entries
             .len()
@@ -111,11 +113,27 @@ impl LongSeedIndex {
             return &[];
         };
         let bucket = self.entries.get(lo as usize..hi as usize).unwrap_or(&[]);
-        let first = bucket.partition_point(|&e| e >> 33 < h);
-        let n = bucket[first..]
-            .iter()
-            .take_while(|&&e| e >> 33 == h)
-            .count();
+        let first = if bucket.len() <= 8 {
+            bucket.iter().take_while(|&&e| e >> 33 < h).count()
+        } else {
+            bucket.partition_point(|&e| e >> 33 < h)
+        };
+        if bucket.get(first).is_none_or(|&e| e >> 33 != h) {
+            return &[];
+        }
+        // Reject > MAX_DENSE_OCC repeats in O(1) without scanning thousands of entries.
+        if bucket
+            .get(first + MAX_DENSE_OCC)
+            .is_some_and(|&e| e >> 33 == h)
+        {
+            return &[];
+        }
+        let mut n = 1;
+        while let Some(&e) = bucket.get(first + n)
+            && e >> 33 == h
+        {
+            n += 1;
+        }
         &bucket[first..first + n]
     }
 
@@ -128,13 +146,33 @@ impl LongSeedIndex {
         out: &mut Vec<OrientedSeedHit>,
     ) {
         let max_r = u32::try_from(seq.len().saturating_sub(DENSE_K)).unwrap_or(0);
+        let mut seeds: Vec<(u32, u64, bool)> = Vec::with_capacity(seq.len() >> 1);
         for_each_closed_syncmer(seq, |p, h, read_st| {
-            let hits = self.lookup(h);
-            if hits.len() > MAX_DENSE_OCC {
-                return;
+            seeds.push((u32::try_from(p).unwrap_or(0), h, read_st));
+        });
+        // Two-stage prefetch: warm `offsets[b]`, then `entries[lo]` across all seeds of the read.
+        for &(_, h, _) in &seeds {
+            if let Some(off) = self.offsets.get(bucket_of(h, self.bucket_bits)) {
+                prefetch(off);
             }
-            let r = u32::try_from(p).unwrap_or(0);
-            for &e in hits {
+        }
+        for &(_, h, _) in &seeds {
+            let b = bucket_of(h, self.bucket_bits);
+            if let (Some(&lo), Some(&hi)) = (self.offsets.get(b), self.offsets.get(b + 1))
+                && lo < hi
+            {
+                if let Some(e) = self.entries.get(lo as usize) {
+                    prefetch(e);
+                }
+                if hi - lo > 8
+                    && let Some(e) = self.entries.get(u32::midpoint(lo, hi) as usize)
+                {
+                    prefetch(e);
+                }
+            }
+        }
+        for (r, h, read_st) in seeds {
+            for &e in self.lookup(h) {
                 let is_rc = ((e >> 32) & 1 == 1) != read_st;
                 let flat = u32::try_from(e & 0xFFFF_FFFF).unwrap_or(u32::MAX);
                 if let Some((chrom_id, g_pos)) = index.resolve_genomic_coord(flat) {
@@ -152,7 +190,7 @@ impl LongSeedIndex {
                     });
                 }
             }
-        });
+        }
     }
 }
 
@@ -172,15 +210,15 @@ const fn inv_hash(mut x: u64, mask: u64) -> u64 {
     x.wrapping_add(x << 31) & mask
 }
 
-const fn base2(b: u8) -> Option<u64> {
-    match b | 0x20 {
-        b'a' => Some(0),
-        b'c' => Some(1),
-        b'g' => Some(2),
-        b't' | b'u' => Some(3),
-        _ => None,
-    }
-}
+pub(crate) const BASE2_LUT: [u8; 256] = {
+    let mut lut = [4u8; 256];
+    (lut[b'A' as usize], lut[b'a' as usize]) = (0, 0);
+    (lut[b'C' as usize], lut[b'c' as usize]) = (1, 1);
+    (lut[b'G' as usize], lut[b'g' as usize]) = (2, 2);
+    (lut[b'T' as usize], lut[b't' as usize]) = (3, 3);
+    (lut[b'U' as usize], lut[b'u' as usize]) = (3, 3);
+    lut
+};
 
 /// Call `f(pos, hash, is_rev)` for each canonical closed syncmer of `seq` free of non-`ACGT` bases:
 /// `hash` is the hashed canonical `k`-mer, `is_rev` whether the reverse complement is canonical.
@@ -189,10 +227,12 @@ fn for_each_closed_syncmer(seq: &[u8], mut f: impl FnMut(usize, u64, bool)) {
     let (mut kf, mut kr, mut sf, mut sr, mut run) = (0u64, 0u64, 0u64, 0u64, 0usize);
     let mut ring = [0u64; 8];
     for (i, &b) in seq.iter().enumerate() {
-        let Some(v) = base2(b) else {
+        let v_u8 = BASE2_LUT[usize::from(b)];
+        if v_u8 >= 4 {
             run = 0;
             continue;
-        };
+        }
+        let v = u64::from(v_u8);
         kf = ((kf << 2) | v) & K_MASK;
         kr = (kr >> 2) | ((3 - v) << (K_BITS - 2));
         sf = ((sf << 2) | v) & S_MASK;
@@ -341,5 +381,44 @@ mod tests {
         assert_eq!(anchors(2), [(500, 1_281, 21)]);
         // A 10/11 split anchors both exons.
         assert_eq!(anchors(10), [(500, 1_289, 21), (511, 3_000, 21)]);
+    }
+
+    #[test]
+    fn lookup_enforces_exact_max_dense_occ_and_linear_vs_binary_buckets() {
+        let bucket_bits = 8u32;
+        let mk = |h: u64, flat: u64| (h << 33) | flat;
+        // Bucket 0: empty. Bucket 1 (small <= 8): 5 entries. Bucket 2 (large > 8):
+        // h_exact has MAX_DENSE_OCC (32) copies -> kept; h_over has MAX_DENSE_OCC + 1 (33) -> dropped.
+        let shift = K_BITS - bucket_bits;
+        let (h_small, h_miss) = (1u64 << shift, (1u64 << shift) | 5);
+        let (h_exact, h_over) = (2u64 << shift, (2u64 << shift) | 7);
+        let mut entries = Vec::new();
+        for i in 0..5u64 {
+            entries.push(mk(h_small, i));
+        }
+        for i in 0..MAX_DENSE_OCC as u64 {
+            entries.push(mk(h_exact, 100 + i));
+        }
+        for i in 0..=MAX_DENSE_OCC as u64 {
+            entries.push(mk(h_over, 200 + i));
+        }
+        entries.sort_unstable();
+        let mut offsets = vec![0u32; (1usize << bucket_bits) + 1];
+        for &e in &entries {
+            offsets[bucket_of(e >> 33, bucket_bits) + 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let idx = LongSeedIndex {
+            entries,
+            offsets,
+            bucket_bits,
+        };
+        assert_eq!(idx.lookup(0), [0u64; 0]);
+        assert_eq!(idx.lookup(h_small).len(), 5);
+        assert_eq!(idx.lookup(h_miss), [0u64; 0]);
+        assert_eq!(idx.lookup(h_exact).len(), MAX_DENSE_OCC);
+        assert_eq!(idx.lookup(h_over), [0u64; 0]);
     }
 }

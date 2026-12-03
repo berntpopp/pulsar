@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use flate2::bufread::MultiGzDecoder;
 
+use crate::retry_io::RetryIo;
+
 /// Unified error type for `pulsar-io` parsers and memory loaders.
 #[derive(Debug, thiserror::Error)]
 pub enum IoError {
@@ -28,10 +30,10 @@ pub enum IoError {
 /// # Errors
 /// Returns [`IoError::File`] if the path cannot be opened or read.
 pub fn open_maybe_gzip(path: &Path) -> Result<Box<dyn BufRead>, IoError> {
-    let mut file = File::open(path).map_err(|source| IoError::File {
+    let mut file = RetryIo::new(File::open(path).map_err(|source| IoError::File {
         path: path.to_path_buf(),
         source,
-    })?;
+    })?);
     let mut magic = [0u8; 2];
     let mut n = 0usize;
     while n < 2 {

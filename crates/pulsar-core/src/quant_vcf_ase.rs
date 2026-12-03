@@ -29,14 +29,16 @@ fn overlapped_het_snps<'a>(
         .filter(|s| s.end > s.start)
         .flat_map(move |sp| {
             let lo = chr.het_snps.partition_point(|&p| p < sp.start);
-            let hi = chr.het_snps.partition_point(|&p| p < sp.end);
-            chr.het_snps[lo..hi].iter().map(|&p| {
-                let h2 = chr
-                    .alt_seq
-                    .get(p as usize)
-                    .is_some_and(u8::is_ascii_lowercase);
-                (p, h2)
-            })
+            chr.het_snps[lo..]
+                .iter()
+                .take_while(move |&&p| p < sp.end)
+                .map(|&p| {
+                    let h2 = chr
+                        .alt_seq
+                        .get(p as usize)
+                        .is_some_and(u8::is_ascii_lowercase);
+                    (p, h2)
+                })
         })
 }
 
@@ -98,15 +100,18 @@ pub(crate) fn mate_haplotype(
     read: &PackedRead2Bit,
     mate: &MateAlignment,
 ) -> (u8, u32) {
-    let rd = if mate.is_rc { read.revcomp() } else { *read };
+    if chr.het_snps.is_empty() {
+        return (0, 0);
+    }
+    let mut rd = None;
     let (mut votes, mut ps, mut r_off) = ([0u32; 2], None, usize::from(mate.r_start));
     for sp in mate.spans_slice() {
         let lo = chr.het_snps.partition_point(|&p| p < sp.start);
-        let hi = chr.het_snps.partition_point(|&p| p < sp.end);
-        for &p in &chr.het_snps[lo..hi] {
+        for &p in chr.het_snps[lo..].iter().take_while(|&&p| p < sp.end) {
+            let rd = rd.get_or_insert_with(|| if mate.is_rc { read.revcomp() } else { *read });
             let q = mate.read_offset_past_indels(r_off + (p - sp.start) as usize);
             let (Some(base), Some(&r), Some(&a)) = (
-                q.and_then(|q| read_base(&rd, q)),
+                q.and_then(|q| read_base(rd, q)),
                 chr.ref_seq.get(p as usize),
                 chr.alt_seq.get(p as usize),
             ) else {

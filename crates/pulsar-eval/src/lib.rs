@@ -20,8 +20,9 @@ use pulsar_io::ga4gh::{
 };
 use pulsar_io::gtf::{decode_quant_transcripts_meta, encode_quant_transcripts_meta};
 use pulsar_io::hugepage::{
-    read_pidx_chrom_planes, read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_meta,
+    read_pidx_chrom_planes, read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_planes,
 };
+use pulsar_io::retry_io::RetryIo;
 
 use crate::real_data::{
     EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_transcripts,
@@ -81,6 +82,31 @@ pub fn load_or_build_spliced_index_with_mode(
     pidx_path: Option<&Path>,
     (primary_only, low_mem): (bool, bool),
 ) -> Result<LoadedSplicedIndex, EvalError> {
+    load_or_build_spliced_index_inner(fasta, gtf, vcf, pidx_path, (primary_only, low_mem, false))
+}
+
+/// Load or build a long-read [`VariantSplicedIndex`], skipping unused short-read 2-bit planes
+/// (`~775 MiB` RAM / `1.55 GB` `.pidx` read on `GRCh38`).
+///
+/// # Errors
+/// Returns [`EvalError`] if any file cannot be read/parsed or if `.pidx` block counts mismatch.
+pub fn load_or_build_long_spliced_index(
+    fasta: &Path,
+    gtf: Option<&Path>,
+    vcf: Option<&Path>,
+    pidx_path: Option<&Path>,
+    (primary_only, low_mem): (bool, bool),
+) -> Result<LoadedSplicedIndex, EvalError> {
+    load_or_build_spliced_index_inner(fasta, gtf, vcf, pidx_path, (primary_only, low_mem, true))
+}
+
+fn load_or_build_spliced_index_inner(
+    fasta: &Path,
+    gtf: Option<&Path>,
+    vcf: Option<&Path>,
+    pidx_path: Option<&Path>,
+    (primary_only, low_mem, skip_blocks): (bool, bool, bool),
+) -> Result<LoadedSplicedIndex, EvalError> {
     check_exists(fasta)?;
     let mut fa_contigs = read_fasta(fasta)?;
     if primary_only {
@@ -117,9 +143,12 @@ pub fn load_or_build_spliced_index_with_mode(
     let (snps, phasing) = vcf.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
     mem_report::log_rss("after gtf/vcf");
     let t0 = Instant::now();
-    let mut index = match pidx_path {
-        Some(pidx) => load_index_from_pidx(pidx, contigs, &snps, &txs)?,
-        None => VariantSplicedIndex::try_build_owned_with_mode(contigs, &snps, &txs, low_mem)?,
+    let mut index = match (pidx_path, skip_blocks) {
+        (Some(pidx), _) => load_index_from_pidx(pidx, contigs, (&snps, &txs), skip_blocks)?,
+        (None, true) => VariantSplicedIndex::try_build_owned_long(contigs, &snps, &txs, low_mem)?,
+        (None, false) => {
+            VariantSplicedIndex::try_build_owned_with_mode(contigs, &snps, &txs, low_mem)?
+        }
     };
     set_het_phasing(&mut index, phasing);
     apply_sq_curies(&mut index.chroms, sq_curies.unwrap_or_default());
@@ -145,9 +174,7 @@ pub fn save_spliced_index_pidx(
     gtf_p: Option<&Path>,
     q_txs: &[QuantTranscript],
 ) -> std::io::Result<()> {
-    // ponytail: materializes all 64 B blocks (1.55 GB for GRCh38) while saving; stream per contig if index builds get tight
-    let blocks: Vec<Vec<_>> = index.chroms.iter().map(|c| c.blocks.to_blocks()).collect();
-    let block_slices: Vec<&[_]> = blocks.iter().map(Vec::as_slice).collect();
+    let planes: Vec<_> = index.chroms.iter().map(|c| &c.blocks).collect();
     let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
     let mut meta = if q_txs.is_empty() {
         Vec::new()
@@ -159,13 +186,7 @@ pub fn save_spliced_index_pidx(
     };
     // Hash each contig once here so `align` does not re-digest the genome for `@SQ DS:` (#371).
     append_sq_curies_meta(&mut meta, &index.chroms);
-    write_pidx_with_meta(
-        pidx_p,
-        index.hash_index.as_view(),
-        &block_slices,
-        counts,
-        &meta,
-    )
+    write_pidx_with_planes(pidx_p, index.hash_index.as_view(), &planes, counts, &meta)
 }
 
 /// Attach stored `@SQ` curies only when every contig's length matches (else headers recompute).
@@ -185,8 +206,8 @@ fn apply_sq_curies(chroms: &mut [IndexedChrom], stored: Vec<(u64, String)>) {
 fn load_index_from_pidx(
     pidx: &Path,
     contigs: Vec<IndexContig>,
-    snps: &[IndexSnp],
-    txs: &[IndexTranscript],
+    (snps, txs): (&[IndexSnp], &[IndexTranscript]),
+    skip_blocks: bool,
 ) -> Result<VariantSplicedIndex, EvalError> {
     let io_err = |source| {
         EvalError::Io(IoError::File {
@@ -207,18 +228,26 @@ fn load_index_from_pidx(
         }));
     }
     let total_seeds = usize::try_from(hdr.total_seeds).unwrap_or(usize::MAX);
-    // With a VCF the blocks are re-encoded from it, so the stored ones are not even read.
-    let pre_blk = if snps.is_empty() {
-        Some(read_pidx_chrom_planes(pidx, &block_counts).map_err(io_err)?)
+    let index = if skip_blocks {
+        VariantSplicedIndex::try_from_prebuilt_owned_long(
+            contigs,
+            (snps, txs),
+            (hash_index, total_seeds),
+        )?
     } else {
-        None
+        // With a VCF the blocks are re-encoded from it, so the stored ones are not even read.
+        let pre_blk = if snps.is_empty() {
+            Some(read_pidx_chrom_planes(pidx, &block_counts).map_err(io_err)?)
+        } else {
+            None
+        };
+        VariantSplicedIndex::try_from_prebuilt_owned(
+            contigs,
+            (snps, txs),
+            (hash_index, total_seeds),
+            pre_blk,
+        )?
     };
-    let index = VariantSplicedIndex::try_from_prebuilt_owned(
-        contigs,
-        (snps, txs),
-        (hash_index, total_seeds),
-        pre_blk,
-    )?;
     let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
     let stored_vwins = hdr.reserved[0] & !(1u64 << 63);
     if (has_vwin_tag && stored_vwins != index.virtual_windows.len() as u64)
@@ -241,14 +270,14 @@ pub fn open_sam_writer<C: ContigView>(
     fa_contigs: &[C],
     rg_line: Option<&str>,
     pg_line: Option<&str>,
-) -> Result<BufWriter<File>, EvalError> {
+) -> Result<BufWriter<RetryIo<File>>, EvalError> {
     let f = File::create(sam_p).map_err(|source| {
         EvalError::Io(IoError::File {
             path: sam_p.to_path_buf(),
             source,
         })
     })?;
-    let mut w = BufWriter::new(f);
+    let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(f));
     let hdr =
         format_sam_header_with_rg_and_cl(fa_contigs, env!("CARGO_PKG_VERSION"), rg_line, pg_line);
     w.write_all(hdr.as_bytes()).map_err(|source| {
@@ -345,7 +374,9 @@ mod sq_curie_tests {
         let slices: Vec<&[_]> = blocks.iter().map(Vec::as_slice).collect();
         let counts = (built.total_seeds as u64, built.virtual_windows.len() as u64);
         let view = built.hash_index.as_view();
-        assert!(write_pidx_with_meta(&pidx, view, &slices, counts, &[]).is_ok());
+        assert!(
+            pulsar_io::hugepage::write_pidx_with_meta(&pidx, view, &slices, counts, &[]).is_ok()
+        );
         let loaded = load_or_build_spliced_index(&fa, None, None, Some(&pidx), false)?;
         assert!(loaded.index.chroms.iter().all(|c| c.sq_curie.is_none()));
         assert_eq!(

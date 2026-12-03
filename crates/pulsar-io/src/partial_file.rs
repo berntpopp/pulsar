@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::bam_sort::with_path;
+use crate::retry_io::write_file;
 
 /// `<out>.partial`; removed on drop unless `commit` renamed it to `target`.
 #[derive(Debug)]
@@ -42,12 +43,13 @@ impl Drop for PartialFile {
     }
 }
 
-/// Write `contents` to `out` through `<out>.partial` (in place for a special output).
+/// Write `contents` to `out` through `<out>.partial` (in place for a special output), retrying
+/// transient `WouldBlock` (`EAGAIN`) errors on network filesystems.
 pub fn write_output(out: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     let Some(p) = PartialFile::for_output(out) else {
-        return std::fs::write(out, contents);
+        return write_file(out, contents);
     };
-    std::fs::write(p.path(), contents)?;
+    write_file(p.path(), contents)?;
     p.commit()
 }
 

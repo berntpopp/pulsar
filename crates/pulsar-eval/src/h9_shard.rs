@@ -232,7 +232,9 @@ pub fn save_cached_pe_batch(cache_dir: &Path, batch: &[PeSampleAndRows], enabled
             std::process::id()
         ));
         let dst = cache_dir.join(format!("{}.tsv", sample.sample_id));
-        if std::fs::write(&tmp, txt).is_err() || std::fs::rename(&tmp, &dst).is_err() {
+        if pulsar_io::retry_io::write_file(&tmp, txt).is_err()
+            || std::fs::rename(&tmp, &dst).is_err()
+        {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -414,7 +416,7 @@ pub fn write_h9_outliers_tsv(
             o.padj_fdr
         );
     }
-    std::fs::write(&dst, out)
+    pulsar_io::partial_file::write_output(&dst, out)
         .map_err(|source| EvalError::Io(pulsar_io::error::IoError::File { path: dst, source }))
 }
 

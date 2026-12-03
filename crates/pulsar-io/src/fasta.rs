@@ -88,6 +88,9 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
                     detail: "empty contig name in FASTA '>' header".to_owned(),
                 });
             }
+            if let Some(prev) = contigs.last_mut() {
+                prev.seq.shrink_to_fit();
+            }
             let name = String::from_utf8_lossy(&header[..name_end]).into_owned();
             contigs.push(FastaContig {
                 name,
@@ -101,6 +104,9 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
                 detail: "FASTA sequence line encountered before first '>' header".to_owned(),
             });
         }
+    }
+    if let Some(last) = contigs.last_mut() {
+        last.seq.shrink_to_fit();
     }
     if contigs.is_empty() {
         return Err(IoError::Parse {

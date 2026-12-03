@@ -290,7 +290,7 @@ fn io_file_err(path: &Path, source: std::io::Error) -> EvalError {
 }
 
 fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
-    std::fs::write(path, text).map_err(|s| io_file_err(path, s))
+    pulsar_io::partial_file::write_output(path, text).map_err(|s| io_file_err(path, s))
 }
 
 fn write_chunk_to_sam<W: Write>(
@@ -563,12 +563,13 @@ fn reject_non_regular_two_pass_inputs(spec: &CustomGenomeBenchSpec) -> Result<()
 fn learn_junctions_first_pass(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
+    ase_calls: bool,
 ) -> Result<usize, EvalError> {
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut n_frags = 0;
     for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
-        reject_long_reads_for_packed_outputs(spec, chunk)?;
+        reject_long_reads_for_packed_outputs(spec, chunk, ase_calls)?;
         n_frags += chunk.len();
         let bufs = (&mut pairs_2bit, &mut mates);
         align_stream_chunk(index, chunk, &spec.align_cfg, bufs);
@@ -582,27 +583,45 @@ fn learn_junctions_first_pass(
 fn reject_long_reads_for_packed_outputs(
     spec: &CustomGenomeBenchSpec,
     chunk: &[FastqPair],
+    ase_calls: bool,
 ) -> Result<(), EvalError> {
     if chunk.iter().all(|p| p.long_seqs.is_none()) {
         return Ok(());
     }
     let outs = [(&spec.out_vcf, "--out-vcf"), (&spec.out_cram, "--out-cram")];
-    match outs.into_iter().find(|(o, _)| o.is_some()) {
-        Some((Some(path), flag)) => Err(EvalError::Io(IoError::Parse {
+    if let Some((Some(path), flag)) = outs.into_iter().find(|(o, _)| o.is_some()) {
+        return Err(EvalError::Io(IoError::Parse {
             path: path.clone(),
             detail: format!(
                 "{flag} supports reads <= 192 bp only (packed short-read limit); drop {flag} \
                  (--out-sam/--out-bam/--out-counts/--out-fraser/--out-bedgraph/--out-qc support longer reads) \
                  or trim reads to <= 192 bp"
             ),
-        })),
-        _ => Ok(()),
+        }));
     }
+    if ase_calls {
+        let path = spec
+            .out_counts
+            .as_ref()
+            .or_else(|| fastq_inputs(spec).next())
+            .cloned()
+            .unwrap_or_default();
+        return Err(EvalError::Io(IoError::Parse {
+            path,
+            detail: "--ase-from-calls supports reads <= 192 bp only (packed short-read limit); \
+                     drop --ase-from-calls, pass --vcf for pre-called SNPs, or trim reads to <= 192 bp"
+                .to_owned(),
+        }));
+    }
+    Ok(())
 }
 
 /// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
 struct ChunkWriters<'a> {
-    sam: Option<(&'a Path, std::io::BufWriter<std::fs::File>)>,
+    sam: Option<(
+        &'a Path,
+        std::io::BufWriter<pulsar_io::retry_io::RetryIo<std::fs::File>>,
+    )>,
     sam_buf: String,
     chr_names: Vec<String>,
     rg_id: Option<String>,
@@ -658,10 +677,11 @@ fn stream_align_and_write_outputs(
     snps: &[IndexSnp],
     quant: GeneQuantIndex,
 ) -> Result<StreamOut, EvalError> {
+    let ase_calls = ase_from_calls(spec, snps);
     let mut writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
     let pass1_frags = spec
         .two_pass
-        .then(|| learn_junctions_first_pass(spec, index))
+        .then(|| learn_junctions_first_pass(spec, index, ase_calls))
         .transpose()?;
     let mut n_frags = 0;
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
@@ -690,7 +710,7 @@ fn stream_align_and_write_outputs(
     };
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
-        reject_long_reads_for_packed_outputs(spec, chunk)?;
+        reject_long_reads_for_packed_outputs(spec, chunk, ase_calls)?;
         n_frags += chunk.len();
         // Chunk k-1's outputs are written while chunk k aligns; each output still sees the chunks in order.
         let (idx, bufs) = (&*index, (&mut pairs_2bit, &mut mates));
@@ -1103,6 +1123,46 @@ impl H9LargeCohortReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_long_reads_for_ase_from_calls_without_vcf() {
+        let mut spec = CustomGenomeBenchSpec::default();
+        spec.align_cfg.ase_from_calls = true;
+        spec.out_counts = Some(PathBuf::from("counts.tsv"));
+        let long_pair = FastqPair {
+            id: "r1".to_owned(),
+            r1: PackedRead2Bit::unpaired_empty(),
+            r2: PackedRead2Bit::unpaired_empty(),
+            q1: vec![b'I'; 250],
+            q2: Vec::new(),
+            long_seqs: Some(Box::new((vec![b'A'; 250], Vec::new()))),
+        };
+        let short_pair = FastqPair {
+            id: "r2".to_owned(),
+            r1: PackedRead2Bit::from_ascii(&[b'A'; 100], &[b'I'; 100]),
+            r2: PackedRead2Bit::unpaired_empty(),
+            q1: vec![b'I'; 100],
+            q2: Vec::new(),
+            long_seqs: None,
+        };
+        let dummy_snp = IndexSnp {
+            chrom_id: 0,
+            pos_0b: 10,
+            alt_base: b'G',
+        };
+        let no_vcf = ase_from_calls(&spec, &[]);
+        let with_vcf = ase_from_calls(&spec, &[dummy_snp]);
+        assert!(no_vcf && !with_vcf);
+        let err =
+            reject_long_reads_for_packed_outputs(&spec, std::slice::from_ref(&long_pair), no_vcf)
+                .expect_err("> 192 bp read with --ase-from-calls (no --vcf) must fail fast");
+        assert!(err.to_string().contains("--ase-from-calls"));
+        assert!(
+            reject_long_reads_for_packed_outputs(&spec, std::slice::from_ref(&long_pair), with_vcf)
+                .is_ok()
+        );
+        assert!(reject_long_reads_for_packed_outputs(&spec, &[short_pair], no_vcf).is_ok());
+    }
 
     #[test]
     fn two_pass_count_mismatch_is_an_error() {

@@ -127,8 +127,9 @@ pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge_dims: usize, obs: &
         let (weight, resid) = o.weight_score(dot(o.x(), beta) + o.off());
         for (row, (&xr, sc)) in info.iter_mut().zip(o.x().iter().zip(&mut score)) {
             *sc += resid * xr;
+            let wxr = weight * xr;
             for (dst, &xc) in row.iter_mut().zip(o.x()) {
-                *dst += weight * xr * xc;
+                *dst += wxr * xc;
             }
         }
     }
@@ -138,15 +139,13 @@ pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge_dims: usize, obs: &
     }
     let step = solve_ridge_qxq(info, score, dim);
     let base = penalised(beta, ridge_dims, obs);
-    let mut frac = 1.0;
+    let (mut frac, mut trial) = (1.0, [0.0_f64; DIM]);
     for _ in 0..HALVINGS {
-        let trial: Vec<f64> = beta
-            .iter()
-            .zip(&step)
-            .map(|(old, st)| old + frac * st)
-            .collect();
-        if penalised(&trial, ridge_dims, obs) < base {
-            beta.copy_from_slice(&trial);
+        for (dst, (&old, &st)) in trial[..dim].iter_mut().zip(beta.iter().zip(&step)) {
+            *dst = old + frac * st;
+        }
+        if penalised(&trial[..dim], ridge_dims, obs) < base {
+            beta.copy_from_slice(&trial[..dim]);
             return;
         }
         frac *= 0.5;
@@ -248,25 +247,29 @@ fn update_decoder(m: &mut Model, counts: &[Vec<f64>]) {
         m.h.iter()
             .map(|h| [h.as_slice(), &[1.0]].concat())
             .collect();
-    let q = m.h.first().map_or(0, Vec::len);
     let (ln_sf, theta) = (&m.ln_sf, &m.theta);
     let fitted: Vec<(Vec<f64>, f64)> = (m.d.par_iter().zip(&m.b))
         .zip(counts.par_iter().zip(theta))
-        .map(|((d, &b), (row, &th))| {
-            let obs: Vec<Obs<'_>> = (design.iter().zip(ln_sf).zip(row))
-                .map(|((x, &off), &k)| Obs {
-                    x,
-                    off,
-                    k,
-                    theta: th,
-                })
-                .collect();
-            let mut beta = [d.as_slice(), &[b]].concat();
-            fisher_step(&mut beta, q, &obs);
-            let b_new = beta[q];
-            beta.truncate(q);
-            (beta, b_new)
-        })
+        .map_init(
+            || Vec::with_capacity(design.len()),
+            |obs, ((d, &b), (row, &th))| {
+                obs.clear();
+                obs.extend(
+                    (design.iter().zip(ln_sf).zip(row)).map(|((x, &off), &k)| Obs {
+                        x,
+                        off,
+                        k,
+                        theta: th,
+                    }),
+                );
+                let dq = d.len();
+                let mut beta = [0.0_f64; DIM];
+                beta[..dq].copy_from_slice(d);
+                beta[dq] = b;
+                fisher_step(&mut beta[..=dq], dq, obs);
+                (beta[..dq].to_vec(), beta[dq])
+            },
+        )
         .collect();
     (m.d, m.b) = fitted.into_iter().unzip();
 }
