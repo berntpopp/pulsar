@@ -159,6 +159,16 @@ pub(crate) fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_
 
 type LinkageGraph = (Vec<Vec<(usize, i32)>>, Vec<bool>, Vec<bool>);
 
+fn edge_linkage_stats([n00, n01, n10, n11]: [u32; 4]) -> (f64, f64, i32, bool) {
+    let (tot, cis, trans) = (n00 + n01 + n10 + n11, n00 + n11, n01 + n10);
+    let denom =
+        f64::from(n10 + n11) * f64::from(n00 + n01) * f64::from(n01 + n11) * f64::from(n00 + n10);
+    let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
+    let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
+    let disc_ok = cis.min(trans) * 10 <= tot && cis.max(trans) >= 2;
+    (d, r2, cis.cast_signed() - trans.cast_signed(), disc_ok)
+}
+
 fn build_linkage_adjacency(
     whole_genome: bool,
     m: usize,
@@ -169,18 +179,15 @@ fn build_linkage_adjacency(
     let mut best_r2 = vec![0.0_f64; m];
     let mut has_co_snp = vec![false; m];
     let mut has_disc_hc = vec![false; m];
-    for (&(u, v), &[n00, n01, n10, n11]) in edges {
+    for (&(u, v), &counts) in edges {
+        let [n00, n01, n10, n11] = counts;
         let tot = n00 + n01 + n10 + n11;
         if tot < 2 {
             continue;
         }
         has_co_snp[u] = true;
         has_co_snp[v] = true;
-        let (r1, r0) = (f64::from(n10 + n11), f64::from(n00 + n01));
-        let (c1, c0) = (f64::from(n01 + n11), f64::from(n00 + n10));
-        let denom = r1 * r0 * c1 * c0;
-        let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
-        let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
+        let (d, r2, j_uv, disc_ok) = edge_linkage_stats(counts);
         let mid_disc = variants[u].depth >= 12
             && variants[v].depth >= 12
             && variants[u].gq < 95
@@ -191,7 +198,7 @@ fn build_linkage_adjacency(
             && variants[v].depth >= 25
             && variants[v].pos_0b.saturating_sub(variants[u].pos_0b) <= 250
             && tot >= 15
-            && r2 < 0.65;
+            && !disc_ok;
         has_disc_hc[u] |= mid_disc || (hi_disc && variants[u].af < 0.50);
         has_disc_hc[v] |= mid_disc || (hi_disc && variants[v].af < 0.50);
         let valid_pair = variants[u].gq >= 20
@@ -203,10 +210,9 @@ fn build_linkage_adjacency(
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
         let u_ok = variants[u].depth < 12 || strong_hap;
         let v_ok = variants[v].depth < 12 || strong_hap;
-        if r2 >= 0.65 && bi_hap && (!whole_genome || (u_ok && v_ok)) {
+        if disc_ok && bi_hap && (!whole_genome || (u_ok && v_ok)) {
             best_r2[u] = best_r2[u].max(if u_ok { r2 } else { 0.0 });
             best_r2[v] = best_r2[v].max(if v_ok { r2 } else { 0.0 });
-            let j_uv = (n00 + n11).cast_signed() - (n10 + n01).cast_signed();
             adj[u].push((v, j_uv));
             adj[v].push((u, j_uv));
         }
@@ -493,6 +499,7 @@ pub(crate) fn prune_unlinked_read_tags(
                 && a.haplotype == HaplotypeTag::Unknown
             {
                 a.haplotype = htag;
+                a.phase_set = ps;
             }
         }
     }
@@ -658,3 +665,35 @@ fn count_exclusion_reads(
 #[cfg(test)]
 #[path = "phasing_mec_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod edge_gate_tests {
+    use super::*;
+
+    #[test]
+    fn discordant_fraction_gate_retains_ase_skewed_edge() {
+        let mk = |pos_0b| DiscoveredRnaVariant {
+            chrom_id: 0,
+            pos_0b,
+            ref_base: b'C',
+            alt_base: b'G',
+            ref_count: 10,
+            alt_count: 20,
+            depth: 30,
+            af: 0.45,
+            gq: 90,
+            strand: SpliceStrand::Forward,
+            class: VariantClass::GermlineHet,
+            phase_set_1b: None,
+            alt_on_hap1: false,
+            linkage_r2: 0.0,
+        };
+        let mut vars = vec![mk(100), mk(200)];
+        let mut edges = FxHashMap::from_iter([((0, 1), [2, 0, 1, 20])]);
+        let (a1, _, d1) = build_linkage_adjacency(true, 2, &edges, &mut vars);
+        assert_eq!((&a1[0][..], &d1[..]), (&[(1, 21)][..], &[false, false][..]));
+        edges.insert((0, 1), [2, 0, 3, 20]);
+        let (a2, _, d2) = build_linkage_adjacency(true, 2, &edges, &mut vars);
+        assert_eq!((a2[0].len(), &d2[..]), (0, &[true, true][..]));
+    }
+}

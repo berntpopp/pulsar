@@ -531,7 +531,7 @@ fn same_locus(a: LocusKey, b: LocusKey) -> bool {
 
 #[inline]
 const fn is_near_best_mate(cand: &MateAlignment, best: &MateAlignment) -> bool {
-    cand.edit_distance <= best.edit_distance.saturating_add(1)
+    cand.edit_distance == best.edit_distance
         && cand.soft_clipped <= best.soft_clipped.saturating_add(4)
 }
 
@@ -553,7 +553,7 @@ pub(crate) fn observe_mate_cand(
         locus_key(cur),
     );
     if cmp.is_lt() {
-        let max_ed = cand.edit_distance.saturating_add(1);
+        let max_ed = cand.edit_distance;
         let mut kept = 0usize;
         for i in 0..tr.tied_len {
             let (t_loc, t_ed) = tr.tied[i];

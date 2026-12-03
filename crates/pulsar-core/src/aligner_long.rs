@@ -21,7 +21,7 @@ pub use crate::aligner_long_cigar::{
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
 use crate::aligner_long_junc::{drop_unsupported_internal_exons, snap_junctions_to_annotation};
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
-use crate::index_dense::probe_dense_into;
+use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
@@ -59,6 +59,7 @@ pub struct LongReadAlignment {
     pub nm: u32,
     pub is_secondary: bool,
     pub haplotype: HaplotypeTag,
+    pub phase_set: u32,
     pub cigar: Vec<u32>,
     pub spans: Vec<AlignedSpan>,
     pub junctions: Vec<CandidateJunction>,
@@ -66,7 +67,6 @@ pub struct LongReadAlignment {
 
 impl Default for LongReadAlignment {
     fn default() -> Self {
-        let (cigar, spans, junctions) = (Vec::new(), Vec::new(), Vec::new());
         Self {
             chrom_id: 0,
             is_rc: false,
@@ -80,9 +80,10 @@ impl Default for LongReadAlignment {
             nm: 0,
             is_secondary: false,
             haplotype: HaplotypeTag::Unknown,
-            cigar,
-            spans,
-            junctions,
+            phase_set: 0,
+            cigar: Vec::new(),
+            spans: Vec::new(),
+            junctions: Vec::new(),
         }
     }
 }
@@ -337,7 +338,7 @@ fn finalize_best_long_cand(
 ) {
     let Some(win) = best else { return };
     win.mapq =
-        u8::try_from(((win.chain_score - second_score).max(0) * 2).clamp(1, 60)).unwrap_or(60);
+        u8::try_from(((win.chain_score - second_score).max(0) * 2).clamp(0, 60)).unwrap_or(60);
     let Some(chr) = index.chroms.get(usize::from(win.chrom_id)) else {
         return;
     };
@@ -369,14 +370,10 @@ pub(crate) fn populate_long_nm_fast(ref_seq: &[u8], oriented: &[u8], aln: &mut L
             (sp.end as usize).min(ref_seq.len()),
         );
         let len = ge.saturating_sub(gs);
-        q_cur = find_9mer_in_window(
-            ref_seq,
-            oriented,
-            gs,
-            (q_cur.saturating_sub(16), q_cur + 16),
-        )
-        .unwrap_or(q_cur)
-        .min(oriented.len());
+        let q_win = (q_cur.saturating_sub(16), q_cur + 16);
+        q_cur = find_9mer_in_window(ref_seq, oriented, gs, q_win)
+            .unwrap_or(q_cur)
+            .min(oriented.len());
         let (mut shift, mut matched, mut ins_bp) = (0isize, 0usize, 0usize);
         for off in (0..len).step_by(32) {
             let rt = &ref_seq[gs + off..(gs + off + 32).min(ge)];
@@ -433,18 +430,28 @@ fn collect_long_seed_hits(
     orig_pos: Option<&[u32]>,
     orig_len: usize,
 ) -> Vec<OrientedSeedHit> {
-    if seq.len() < SYNCMER_K {
+    let view = index.hash_index.as_view();
+    let n_b = view.num_buckets();
+    if seq.len() < SYNCMER_K || n_b == 0 {
         return Vec::new();
     }
     let emit_limit = seq.len() - SYNCMER_K + 1;
     let mut raw_sm = Vec::with_capacity((emit_limit >> 2) + 8);
     scan_ascii_syncmers_into(seq, emit_limit, 0, u32::MAX, &mut raw_sm);
-    let view = index.hash_index.as_view();
+    let bkt = |h| ProbeQuery::new(h, 0, true).bucket_index(n_b);
+    let pf = |i: usize, f: fn(crate::index_dense::DenseHashIndexView<'_>, usize)| {
+        if let Some(&(h, ..)) = raw_sm.get(i) {
+            f(view, bkt(h));
+        }
+    };
+    (0..16).for_each(|j| pf(j, prefetch_dense_offsets));
+    (0..8).for_each(|j| pf(j, prefetch_dense_run));
     let mut raw_hits: Vec<PulsarHashRecord> = Vec::with_capacity(MAX_TAG_REPEAT_COPIES + 8);
     let mut out = Vec::with_capacity(raw_sm.len() * 2);
     let max_r = u32::try_from(orig_len.saturating_sub(SYNCMER_K)).unwrap_or(0);
-
-    for &(hash, _, k_pos, sm_rc) in &raw_sm {
+    for (i, &(hash, _, k_pos, sm_rc)) in raw_sm.iter().enumerate() {
+        pf(i + 16, prefetch_dense_offsets);
+        pf(i + 8, prefetch_dense_run);
         raw_hits.clear();
         let q = ProbeQuery::new(hash, 0, true);
         let _ = probe_dense_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
@@ -512,12 +519,8 @@ fn collect_rescued_seed_hits(
                 }
                 i += run;
             }
-            out.extend(collect_long_seed_hits(
-                index,
-                &mut_seq,
-                Some(&orig_pos),
-                seq.len(),
-            ));
+            let n = seq.len();
+            out.extend(collect_long_seed_hits(index, &mut_seq, Some(&orig_pos), n));
         }
     }
     let mut mutated = seq.to_vec();
