@@ -280,8 +280,17 @@ fn bb_nll(cells: &[(f64, f64, f64)], ln_rho: f64) -> f64 {
         .sum::<f64>()
 }
 
-/// Per junction ML `rho` given the means; returns the total negative log-likelihood.
-fn update_rho(m: &mut Model, c: &JunctionCounts) -> f64 {
+/// Constant `sum ln C(n, k)` over covered samples of one junction, so total loss is true NLL.
+fn junction_ln_choose_sum(k: &[f64], n: &[f64]) -> f64 {
+    k.iter()
+        .zip(n)
+        .filter(|(_, n)| **n > 0.0)
+        .map(|(&k, &n)| ln_gamma(n + 1.0) - ln_gamma(k + 1.0) - ln_gamma((n - k).max(0.0) + 1.0))
+        .sum()
+}
+
+/// Per junction ML `rho` given the means; returns the exact total negative log-likelihood.
+fn update_rho(m: &mut Model, c: &JunctionCounts, ln_c: &[f64]) -> f64 {
     let model = &*m;
     let (lo, hi) = (fmath::ln(RHO.0), fmath::ln(RHO.1));
     let fits: Vec<(f64, f64)> = (0..c.k.len())
@@ -297,7 +306,7 @@ fn update_rho(m: &mut Model, c: &JunctionCounts) -> f64 {
                 );
                 let ln_rho = golden_min(lo, hi, |r| bb_nll(cells, r));
                 let rho = fmath::exp(ln_rho);
-                ((1.0 - rho) / rho, bb_nll(cells, ln_rho))
+                ((1.0 - rho) / rho, bb_nll(cells, ln_rho) - ln_c[i])
             },
         )
         .collect();
@@ -314,18 +323,23 @@ pub fn fit_bb_autoencoder(c: &JunctionCounts, q: usize) -> BbAeFit {
     let (xc, bias) = centred_logit(c);
     let (latent, decoder) = pca_init(&xc, n, q);
     drop(xc);
+    let ln_c: Vec<f64> =
+        c.k.par_iter()
+            .zip(&c.n)
+            .map(|(k, n)| junction_ln_choose_sum(k, n))
+            .collect();
     let mut m = Model {
         h: latent,
         d: decoder,
         b: bias,
         t: vec![99.0; c.k.len()],
     };
-    let (mut prev, mut rounds) = (update_rho(&mut m, c), 0);
+    let (mut prev, mut rounds) = (update_rho(&mut m, c, &ln_c), 0);
     while rounds < ROUNDS {
         rounds += 1;
         update_decoder(&mut m, c);
         update_latent(&mut m, c);
-        let loss = update_rho(&mut m, c);
+        let loss = update_rho(&mut m, c, &ln_c);
         let done = (prev - loss).abs() <= TOL * loss.abs().max(1.0);
         prev = loss;
         if done {
@@ -418,6 +432,7 @@ pub fn select_splice_latent_q(c: &JunctionCounts, min_n: f64) -> LatentQChoice {
         return LatentQChoice {
             q: gd_rank.clamp(1, hi),
             gd_rank,
+            capped: gd_rank > MAX_Q,
             scores: Vec::new(),
         };
     }
@@ -578,3 +593,35 @@ pub fn screen_bb_ae(
 #[cfg(test)]
 #[path = "splicing_ae_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod exact_nll_tests {
+    use super::*;
+    use crate::stats::beta_binomial_log_pmf;
+
+    #[test]
+    fn update_rho_returns_exact_beta_binomial_nll() {
+        let c = JunctionCounts {
+            k: vec![vec![50.0, 48.0, 52.0, 45.0, 55.0]],
+            n: vec![vec![100.0, 100.0, 100.0, 100.0, 100.0]],
+        };
+        let ln_c = vec![junction_ln_choose_sum(&c.k[0], &c.n[0])];
+        let mut m = Model {
+            h: vec![vec![0.0]; 5],
+            d: vec![vec![0.0]],
+            b: vec![0.0],
+            t: vec![99.0],
+        };
+        let loss = update_rho(&mut m, &c, &ln_c);
+        let t = m.t[0];
+        let want: f64 = [50u32, 48, 52, 45, 55]
+            .into_iter()
+            .map(|k| -beta_binomial_log_pmf(k, 100, 0.5 * t, 0.5 * t))
+            .sum();
+        assert!((loss - want).abs() < 1e-9, "loss={loss} vs want={want}");
+        assert!(
+            loss < 25.0,
+            "true NLL must exclude ln C(100, 50) offset: {loss}"
+        );
+    }
+}

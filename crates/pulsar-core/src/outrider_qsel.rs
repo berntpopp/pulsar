@@ -29,12 +29,27 @@ const INJECT_FREQ: f64 = 1e-2;
 pub const SEARCH_GENES: usize = 10_000;
 const JACOBI_SWEEPS: usize = 60;
 
-/// The chosen `q`, the Gavish-Donoho start and the injected-outlier AUPRC of each tried `q`.
+/// The chosen `q`, the Gavish-Donoho start, whether `gd_rank` exceeded [`MAX_Q`], and the
+/// injected-outlier AUPRC of each tried `q`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatentQChoice {
     pub q: usize,
     pub gd_rank: usize,
+    pub capped: bool,
     pub scores: Vec<(usize, f64)>,
+}
+
+impl LatentQChoice {
+    /// Human-readable warning when the Gavish-Donoho rank exceeded [`MAX_Q`] and was capped.
+    #[must_use]
+    pub fn cap_warning(&self) -> Option<String> {
+        self.capped.then(|| {
+            format!(
+                "Gavish-Donoho rank {} exceeded MAX_Q={MAX_Q}; latent dimension capped at {}",
+                self.gd_rank, self.q
+            )
+        })
+    }
 }
 
 /// Eigenvalues of the symmetric `n x n` row-major `a` (cyclic Jacobi rotations).
@@ -211,6 +226,7 @@ pub fn select_latent_q(counts: &[Vec<f64>], sf: &[f64]) -> LatentQChoice {
         return LatentQChoice {
             q: gd_rank.clamp(1, hi),
             gd_rank,
+            capped: gd_rank > MAX_Q,
             scores: Vec::new(),
         };
     }
@@ -234,9 +250,31 @@ pub(crate) fn search_q(
             if a > best.1 { (q, a) } else { best }
         })
         .0;
-    LatentQChoice { q, gd_rank, scores }
+    LatentQChoice {
+        q,
+        gd_rank,
+        capped: gd_rank > MAX_Q,
+        scores,
+    }
 }
 
 #[cfg(test)]
 #[path = "outrider_qsel_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn gavish_donoho_rank_above_max_q_records_cap_warning() {
+        let capped = search_q(MAX_Q + 5, MAX_Q, |_| 0.5);
+        assert!(capped.capped);
+        assert_eq!((capped.gd_rank, capped.q), (MAX_Q + 5, MAX_Q));
+        let msg = capped.cap_warning().expect("cap warning");
+        assert!(msg.contains("MAX_Q") && msg.contains(&(MAX_Q + 5).to_string()));
+
+        let uncapped = search_q(4, MAX_Q, |_| 0.5);
+        assert!(!uncapped.capped && uncapped.cap_warning().is_none());
+    }
+}
