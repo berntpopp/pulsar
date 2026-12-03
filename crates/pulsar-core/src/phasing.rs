@@ -230,6 +230,7 @@ fn phase_oriented_reads(
     } else {
         solve_phase_sets_and_tag_reads(index, oriented.len(), &mut variants, &read_obs)
     };
+    drop(read_obs);
     let mut indels = discover_and_phase_rna_indels(index, oriented, alignments, &read_ps_tags, cfg);
     for d in &mut indels {
         if let Some(ps) = d.phase_set_1b
@@ -338,14 +339,15 @@ fn discover_candidate_sites(
             }
             acc
         })
-        .reduce(FxHashMap::default, |mut a, b| {
-            for (k, v) in b {
-                let e = a.entry(k).or_default();
+        .reduce(FxHashMap::default, |a, b| {
+            let (mut big, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+            for (k, v) in small {
+                let e = big.entry(k).or_default();
                 e.counts = core::array::from_fn(|i| e.counts[i] + v.counts[i]);
                 e.pair_counts = core::array::from_fn(|i| e.pair_counts[i] + v.pair_counts[i]);
                 (e.fwd_reads, e.rev_reads) = (e.fwd_reads + v.fwd_reads, e.rev_reads + v.rev_reads);
             }
-            a
+            big
         });
     let has_pair = |cid: u8, pos: u32, d: u32| {
         !wg && [pos.wrapping_sub(d), pos.saturating_add(d)]
@@ -597,6 +599,45 @@ pub(crate) fn probe_read_at_candidates(
     }
 }
 
+fn pack_acgt4(s: &[u8]) -> Option<u32> {
+    let b = [s[0] & 0xDF, s[1] & 0xDF, s[2] & 0xDF, s[3] & 0xDF];
+    b.iter()
+        .all(|c| matches!(c, b'A' | b'C' | b'G' | b'T'))
+        .then(|| u32::from_ne_bytes(b))
+}
+
+#[inline]
+fn probe_9mer_at(
+    seq: &[u8],
+    q_pos: usize,
+    (l_flank, r_flank, fast): (&[u8], &[u8], Option<(u32, u32)>),
+    (ref_b, alt_b, max_mm): (u8, u8, usize),
+) -> Option<(usize, bool)> {
+    let base = seq[q_pos].to_ascii_uppercase();
+    if base != alt_b && base != ref_b {
+        return None;
+    }
+    if let Some((lf, rf)) = fast {
+        let u4 = |s: &[u8]| u32::from_ne_bytes([s[0], s[1], s[2], s[3]]) & 0xDFDF_DFDF;
+        if u4(&seq[q_pos - 4..q_pos]) == lf && u4(&seq[q_pos + 1..q_pos + 5]) == rf {
+            return Some((0, base == alt_b));
+        }
+        if max_mm == 0 {
+            return None;
+        }
+    }
+    let mm: usize = (0..4)
+        .map(|i| {
+            let (lb, rb) = (seq[q_pos - 4 + i], seq[q_pos + 1 + i]);
+            let has_n = lb.eq_ignore_ascii_case(&b'N') || rb.eq_ignore_ascii_case(&b'N');
+            usize::from(!lb.eq_ignore_ascii_case(&l_flank[i]))
+                + usize::from(!rb.eq_ignore_ascii_case(&r_flank[i]))
+                + 2 * usize::from(has_n)
+        })
+        .sum();
+    (mm <= max_mm).then_some((mm, base == alt_b))
+}
+
 pub(crate) fn probe_9mer_allele(
     ref_seq: &[u8],
     seq: &[u8],
@@ -606,30 +647,45 @@ pub(crate) fn probe_9mer_allele(
     if g_pos < 4 || g_pos + 5 > ref_seq.len() || seq.len() < 9 {
         return None;
     }
-    let (l_flank, r_flank) = (&ref_seq[g_pos - 4..g_pos], &ref_seq[g_pos + 1..g_pos + 5]);
-    let (ref_b, lo, hi) = (
-        ref_seq[g_pos].to_ascii_uppercase(),
+    let (lo, hi) = (
         q_center.saturating_sub(48).max(4),
         (q_center + 48).min(seq.len() - 5),
     );
+    if lo > hi {
+        return None;
+    }
+    let (l_flank, r_flank) = (&ref_seq[g_pos - 4..g_pos], &ref_seq[g_pos + 1..g_pos + 5]);
+    let flanks = (
+        l_flank,
+        r_flank,
+        pack_acgt4(l_flank).zip(pack_acgt4(r_flank)),
+    );
+    let alleles = (ref_seq[g_pos].to_ascii_uppercase(), alt_b, max_mm);
     let mut best: Option<((usize, usize), (bool, isize))> = None;
-    for q in lo..=hi {
-        let b = seq[q].to_ascii_uppercase();
-        if b != alt_b && b != ref_b {
-            continue;
+    let mut step = |q: usize| -> Option<(bool, isize)> {
+        let (mm, is_alt) = probe_9mer_at(seq, q, flanks, alleles)?;
+        if mm == 0 {
+            return Some((is_alt, q.cast_signed() - q_center.cast_signed()));
         }
-        let mm: usize = (0..4)
-            .map(|i| {
-                let (l, r) = (seq[q - 4 + i], seq[q + 1 + i]);
-                let n = l.eq_ignore_ascii_case(&b'N') || r.eq_ignore_ascii_case(&b'N');
-                usize::from(!l.eq_ignore_ascii_case(&l_flank[i]))
-                    + usize::from(!r.eq_ignore_ascii_case(&r_flank[i]))
-                    + 2 * usize::from(n)
-            })
-            .sum();
-        let dq = [0, q.cast_signed() - q_center.cast_signed()][usize::from(mm == 0)];
-        if mm <= max_mm && best.is_none_or(|(k, _)| (mm, q.abs_diff(q_center)) < k) {
-            best = Some(((mm, q.abs_diff(q_center)), (b == alt_b, dq)));
+        let key = (mm, q.abs_diff(q_center));
+        if best.is_none_or(|(k, _)| key < k) {
+            best = Some((key, (is_alt, 0)));
+        }
+        None
+    };
+    let qc = q_center.clamp(lo, hi);
+    let (dl, dr) = (qc - lo, hi - qc);
+    for d in 0..=dl.max(dr) {
+        if d <= dl
+            && let Some(h) = step(qc - d)
+        {
+            return Some(h);
+        }
+        if d > 0
+            && d <= dr
+            && let Some(h) = step(qc + d)
+        {
+            return Some(h);
         }
     }
     best.map(|(_, hit)| hit)

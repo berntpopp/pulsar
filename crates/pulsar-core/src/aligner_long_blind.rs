@@ -139,17 +139,15 @@ pub(crate) fn annotated_proposal(
 }
 
 /// Edits of the exact (`CIGAR`) alignment plus read bases left unaligned outside poly(A/T) tails;
-/// the fast `NM` estimate wrongly ordered near-equal copies (segmental duplications).
-fn base_cost(index: &VariantSplicedIndex, seq: &[u8], aln: &LongReadAlignment) -> u64 {
+/// populates `a` in place when `chr` exists so the winner can skip a second `CIGAR` DP pass.
+fn base_cost(index: &VariantSplicedIndex, oriented: &[u8], aln: &mut LongReadAlignment) -> u64 {
     let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
         return u64::MAX;
     };
-    let oriented = orient_seq(seq, aln.is_rc);
-    let (r0, re) = poly_tail_bounds(&oriented);
-    let mut a = aln.clone();
-    populate_long_alignment_cigar(&chr.ref_seq, &oriented, &mut a);
-    let clip = (a.q_start as usize).saturating_sub(r0) + re.saturating_sub(a.q_end as usize);
-    u64::from(a.nm) + clip as u64
+    let (r0, re) = poly_tail_bounds(oriented);
+    populate_long_alignment_cigar(&chr.ref_seq, oriented, aln);
+    let clip = (aln.q_start as usize).saturating_sub(r0) + re.saturating_sub(aln.q_end as usize);
+    u64::from(aln.nm) + clip as u64
 }
 
 fn same_locus(a: &LongReadAlignment, b: &LongReadAlignment) -> bool {
@@ -171,9 +169,13 @@ fn has_variants(index: &VariantSplicedIndex, aln: &LongReadAlignment) -> bool {
     })
 }
 
-/// Picked alignment, runner-up score for `MAPQ`, and the query span `(q_start, q_end)` of the
-/// chain-score winner before any switch (the dense re-seed decisions use it, as without the switch).
-pub(crate) type Picked = (Option<LongReadAlignment>, i32, Option<(u32, u32)>);
+/// Picked alignment (`(aln, pre_cigar_q_len, cigar_ready)`), runner-up score for `MAPQ`, and the
+/// query span `(q_start, q_end)` of the chain-score winner before any switch.
+pub(crate) type Picked = (
+    Option<(LongReadAlignment, u32, bool)>,
+    i32,
+    Option<(u32, u32)>,
+);
 
 /// The chain-score winner of `cands` (precisely re-chained) and the runner-up score for `MAPQ`
 /// (`2 x` score gap), arbitrated against `alts`. Two switch paths, both only with strictly lower
@@ -185,10 +187,10 @@ pub(crate) type Picked = (Option<LongReadAlignment>, i32, Option<(u32, u32)>);
 /// An alternative that ties or loses on cost caps the winner's `MAPQ` gap at the cost difference.
 pub(crate) fn pick_with_blind_check(
     index: &VariantSplicedIndex,
-    seq: &[u8],
+    (seq, rc_cache): (&[u8], &mut Option<Vec<u8>>),
     mut cands: Vec<Cand>,
     alts: Vec<Alt>,
-    cfg: &AlignConfig,
+    (cfg, emit_cigar): (&AlignConfig, bool),
 ) -> Picked {
     let mut w: Option<usize> = None;
     for (i, c) in cands.iter().enumerate() {
@@ -204,7 +206,10 @@ pub(crate) fn pick_with_blind_check(
         .map(|i| cands[i].0.chain_score)
         .fold(0, i32::max);
     let win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
-    let span = Some((win.q_start, win.q_end));
+    let (span, win_qlen) = (
+        Some((win.q_start, win.q_end)),
+        win.q_end.saturating_sub(win.q_start),
+    );
     // (candidate, its lead in its ranking): switch path 1, else path 2 (lead 0).
     let others: Vec<(Cand, i32)> = alts
         .into_iter()
@@ -219,33 +224,218 @@ pub(crate) fn pick_with_blind_check(
         })
         .collect();
     if others.is_empty() || has_variants(index, &win) {
-        return (Some(win), second, span);
+        return (Some((win, win_qlen, false)), second, span);
     }
-    let win_cost = base_cost(index, seq, &win);
-    let (mut best, mut min_cost) = (None::<(LongReadAlignment, u64, i32)>, u64::MAX);
+    let rev = rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned());
+    let oriented = [seq, rev.as_slice()];
+    arbitrate_others(
+        index,
+        oriented,
+        (win, win_qlen, second, span),
+        others,
+        (cfg, emit_cigar),
+    )
+}
+
+fn arbitrate_others(
+    index: &VariantSplicedIndex,
+    oriented: [&[u8]; 2],
+    (win, win_qlen, second, span): (LongReadAlignment, u32, i32, Option<(u32, u32)>),
+    others: Vec<(Cand, i32)>,
+    (cfg, emit_cigar): (&AlignConfig, bool),
+) -> Picked {
+    let (mut win_pop, mut win_cost) = (None::<LongReadAlignment>, None::<u64>);
+    let (mut best, mut min_cost) = (None::<(LongReadAlignment, u32, u64, i32)>, u64::MAX);
     for (cand, lead) in others {
-        let aln = rechain_precise(index, seq, cand, cfg);
+        let mut aln = rechain_precise(index, oriented[0], cand, cfg);
         if has_variants(index, &aln) {
             continue;
         }
-        let c = base_cost(index, seq, &aln);
+        let wc = *win_cost.get_or_insert_with(|| {
+            let dst = win_pop.insert(win.clone());
+            base_cost(index, oriented[usize::from(dst.is_rc)], dst)
+        });
+        let qlen = aln.q_end.saturating_sub(aln.q_start);
+        let c = if emit_cigar {
+            base_cost(index, oriented[usize::from(aln.is_rc)], &mut aln)
+        } else {
+            base_cost(index, oriented[usize::from(aln.is_rc)], &mut aln.clone())
+        };
         min_cost = min_cost.min(c);
-        if c < win_cost && best.as_ref().is_none_or(|b| c < b.1) {
-            best = Some((aln, c, lead));
+        if c < wc && best.as_ref().is_none_or(|b| c < b.2) {
+            best = Some((aln, qlen, c, lead));
         }
     }
-    if min_cost == u64::MAX {
-        return (Some(win), second, span);
-    }
+    let Some(wc) = win_cost.filter(|_| min_cost != u64::MAX) else {
+        return (Some((win, win_qlen, false)), second, span);
+    };
     let gap = |d: u64| i32::try_from(d.min(MAX_EDIT_GAP)).unwrap_or(0);
-    if let Some((aln, c, lead)) = best {
-        let margin = gap(win_cost - c).min(lead).max(0);
+    if let Some((aln, qlen, c, lead)) = best {
+        let margin = gap(wc - c).min(lead).max(0);
         let runner_up = aln.chain_score.saturating_sub(margin);
-        return (Some(aln), runner_up, span);
+        return (Some((aln, qlen, emit_cigar)), runner_up, span);
     }
     let runner_up = second.max(
         win.chain_score
-            .saturating_sub(gap(min_cost.saturating_sub(win_cost))),
+            .saturating_sub(gap(min_cost.saturating_sub(wc))),
     );
-    (Some(win), runner_up, span)
+    let (out_win, ready) = win_pop
+        .filter(|_| emit_cigar)
+        .map_or((win, false), |w_p| (w_p, true));
+    (Some((out_win, win_qlen, ready)), runner_up, span)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::IndexContig;
+    use crate::splicing::AlignedSpan;
+
+    fn make_cand(start: u32, end: u32, score: i32, is_rc: bool) -> Cand {
+        let len = u16::try_from(end - start).unwrap_or(0);
+        let aln = LongReadAlignment {
+            chrom_id: 0,
+            is_rc,
+            start,
+            end,
+            q_start: 0,
+            q_end: end - start,
+            chain_score: score,
+            spans: vec![AlignedSpan::new(start, end, len)],
+            ..LongReadAlignment::default()
+        };
+        let anchor = LongAnchor {
+            r_pos: 0,
+            g_pos: start,
+            is_vwin: false,
+            len: 21,
+        };
+        (aln, vec![anchor])
+    }
+
+    fn check_arbitration(
+        idx: &VariantSplicedIndex,
+        read: &[u8],
+        (win_pos, alt_pos): (u32, u32),
+        is_rc: bool,
+    ) {
+        let cfg = AlignConfig::default();
+        let run = |emit_cigar: bool| {
+            let mut rc = None;
+            let alt = Alt {
+                cand: make_cand(alt_pos, alt_pos + 120, 40, is_rc),
+                score: 40,
+                runner_up: 10,
+                next: None,
+            };
+            pick_with_blind_check(
+                idx,
+                (read, &mut rc),
+                vec![make_cand(win_pos, win_pos + 120, 50, is_rc)],
+                vec![alt],
+                (&cfg, emit_cigar),
+            )
+        };
+        let (p_on, ru_on, sp_on) = run(true);
+        let (p_off, ru_off, sp_off) = run(false);
+        assert_eq!((ru_on, sp_on), (ru_off, sp_off));
+        let (aln_on, q_on, ready_on) = p_on.expect("emit_cigar=true winner");
+        let (mut aln_off, q_off, ready_off) = p_off.expect("emit_cigar=false winner");
+        assert_eq!((aln_on.start, q_on, ready_on), (600, 120, true));
+        assert_eq!((aln_off.start, q_off, ready_off), (600, 120, false));
+        assert_eq!(aln_off.cigar.len(), 0);
+        let oriented = orient_seq(read, is_rc);
+        populate_long_alignment_cigar(&idx.chroms[0].ref_seq, &oriented, &mut aln_off);
+        assert_eq!(aln_on, aln_off);
+    }
+
+    #[test]
+    fn cigar_ready_matches_fresh_populate_for_kept_and_switched_winners() {
+        let mut ref_seq = vec![b'A'; 1_200];
+        let pat = b"ACGTACGTACGTTGCATGCATGCA";
+        for i in 0..120 {
+            ref_seq[100 + i] = pat[i % pat.len()];
+            ref_seq[600 + i] = pat[i % pat.len()];
+        }
+        let read = ref_seq[600..720].to_vec();
+        let rc_read = orient_seq(&read, true).into_owned();
+        for off in [10, 40, 70, 100] {
+            ref_seq[100 + off] = if ref_seq[100 + off] == b'A' {
+                b'C'
+            } else {
+                b'A'
+            };
+        }
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[],
+        );
+        check_arbitration(&idx, &read, (100, 600), false); // fwd: alt switches in
+        check_arbitration(&idx, &read, (600, 100), false); // fwd: chain winner kept
+        check_arbitration(&idx, &rc_read, (100, 600), true); // rev: alt switches in
+        check_arbitration(&idx, &rc_read, (600, 100), true); // rev: chain winner kept
+    }
+
+    #[test]
+    fn mixed_strand_and_variant_skip_arbitration_match_fresh_populate() {
+        let mut ref_seq = vec![b'A'; 1_200];
+        let pat = b"ACGTACGTACGTTGCATGCATGCA";
+        for i in 0..120 {
+            (ref_seq[100 + i], ref_seq[600 + i]) = (pat[i % pat.len()], pat[i % pat.len()]);
+        }
+        let fwd_read = ref_seq[600..720].to_vec();
+        let rc_copy = orient_seq(&fwd_read, true).into_owned();
+        ref_seq[600..720].copy_from_slice(&rc_copy);
+        for off in [10, 40, 70] {
+            ref_seq[100 + off] = if ref_seq[100 + off] == b'A' {
+                b'C'
+            } else {
+                b'A'
+            };
+        }
+        let mut idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[],
+        );
+        let cfg = AlignConfig::default();
+        let run = |index: &VariantSplicedIndex, emit_cigar: bool| {
+            let mut cache = None;
+            let alt = Alt {
+                cand: make_cand(600, 720, 40, true),
+                score: 40,
+                runner_up: 10,
+                next: None,
+            };
+            pick_with_blind_check(
+                index,
+                (&fwd_read, &mut cache),
+                vec![make_cand(100, 220, 50, false)],
+                vec![alt],
+                (&cfg, emit_cigar),
+            )
+        };
+        let ((p_on, ru_on, _), (p_off, ru_off, _)) = (run(&idx, true), run(&idx, false));
+        assert_eq!(ru_on, ru_off);
+        let (aln_on, _, ready_on) = p_on.expect("mixed-strand winner");
+        let (mut aln_off, _, ready_off) = p_off.expect("mixed-strand unpopulated winner");
+        assert!(aln_on.is_rc && ready_on && !ready_off && aln_on.start == 600);
+        populate_long_alignment_cigar(&idx.chroms[0].ref_seq, &rc_copy, &mut aln_off);
+        assert_eq!(aln_on, aln_off);
+
+        // Variant inside alt triggers lazy win_cost skip -> keeps unpopulated win (`ready = false`).
+        idx.chroms[0].het_snps.push(650);
+        let (aln_var, _, ready_var) = run(&idx, true).0.expect("variant-skipped winner");
+        assert_eq!(
+            (aln_var.start, ready_var, aln_var.cigar.len()),
+            (100, false, 0)
+        );
+    }
 }

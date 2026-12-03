@@ -50,15 +50,20 @@ pub fn push_cigar_op(cigar: &mut Vec<u32>, len: u32, op: u32) {
 /// Format a slice of BAM-encoded CIGAR words (`(len << 4) | op_code`) into a SAM CIGAR string.
 #[must_use]
 pub fn cigar_to_string(cigar: &[u32]) -> String {
+    let mut out = String::with_capacity(cigar.len().max(1) * 4);
+    append_cigar(&mut out, cigar);
+    out
+}
+
+fn append_cigar(out: &mut String, cigar: &[u32]) {
     if cigar.is_empty() {
-        return "*".to_owned();
+        out.push('*');
+        return;
     }
-    let mut out = String::with_capacity(cigar.len() * 4);
     for &w in cigar {
         let op = b"MIDNSH?=X?"[(w as usize & 0xF).min(9)] as char;
         let _ = write!(out, "{}{op}", w >> 4);
     }
-    out
 }
 
 /// Quantize the `5'ss` + `3'ss` `MaxEnt`-lite splice-motif PWM log-odds score into a compact `i8`.
@@ -498,6 +503,70 @@ fn project_spliced_ops_to_cigar(
     (aln.cigar, aln.nm) = (cigar, nm);
 }
 
+/// Format one long-read `SAM` v1.6 record into `out` (after clearing `out`) without per-record
+/// heap allocations on valid ASCII reads.
+pub fn format_long_sam_record_into(
+    out: &mut String,
+    (qname, seq, qual): (&str, &[u8], &[u8]),
+    aln: &LongReadAlignment,
+    chrom_name: &str,
+    (nh, hi): (u8, u8),
+) {
+    out.clear();
+    if aln.spans.is_empty() {
+        let _ = write!(out, "{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t");
+        append_oriented_seq(out, seq, aln.is_rc);
+        out.push('\t');
+        append_long_qual(out, qual, aln.is_rc, seq.len());
+        return;
+    }
+    let flag: u16 = (if aln.is_rc { 16 } else { 0 }) | (if aln.is_secondary { 0x0100 } else { 0 });
+    let (pos, xs, tp) = (
+        aln.start + 1,
+        infer_xs_strand_char(aln),
+        if aln.is_secondary { 'S' } else { 'P' },
+    );
+    let (mapq, nm, sc, nh_v, hi_v) = (aln.mapq, aln.nm, aln.dp_score, nh.max(1), hi.max(1));
+    let _ = write!(out, "{qname}\t{flag}\t{chrom_name}\t{pos}\t{mapq}\t");
+    append_cigar(out, &aln.cigar);
+    out.push_str("\t*\t0\t0\t");
+    append_oriented_seq(out, seq, aln.is_rc);
+    out.push('\t');
+    append_long_qual(out, qual, aln.is_rc, seq.len());
+    let _ = write!(
+        out,
+        "\tNM:i:{nm}\tAS:i:{sc}\tXS:A:{xs}\tNH:i:{nh_v}\tHI:i:{hi_v}\ttp:A:{tp}"
+    );
+}
+
+fn append_oriented_seq(out: &mut String, seq: &[u8], is_rc: bool) {
+    if seq.is_empty() {
+        out.push('*');
+        return;
+    }
+    if is_rc {
+        out.reserve(seq.len());
+        out.extend(seq.iter().rev().map(|&b| match b | 0x20 {
+            b'a' => 'T',
+            b'c' => 'G',
+            b'g' => 'C',
+            b't' | b'u' => 'A',
+            _ => 'N',
+        }));
+        return;
+    }
+    if seq
+        .iter()
+        .all(|&b| b.is_ascii() && !b.is_ascii_lowercase() && b != b'U')
+        && let Ok(s) = std::str::from_utf8(seq)
+    {
+        out.push_str(s);
+        return;
+    }
+    let oriented = orient_seq(seq, false);
+    out.push_str(std::str::from_utf8(&oriented).unwrap_or("*"));
+}
+
 /// Format a single long-read alignment as a spec-compliant `GA4GH` `SAM` v1.6 record line.
 #[expect(
     clippy::too_many_arguments,
@@ -513,37 +582,30 @@ pub fn format_long_sam_record(
     nh: u8,
     hi: u8,
 ) -> String {
-    let oriented_seq = orient_seq(seq, aln.is_rc);
-    let seq_str = std::str::from_utf8(&oriented_seq)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("*");
-    let qual_str = format_long_qual(qual, aln.is_rc, seq.len());
-    if aln.spans.is_empty() {
-        return format!("{qname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq_str}\t{qual_str}");
-    }
-    let flag: u16 = (if aln.is_rc { 16 } else { 0 }) | (if aln.is_secondary { 0x0100 } else { 0 });
-    let (pos, cig, xs, tp) = (
-        aln.start + 1,
-        cigar_to_string(&aln.cigar),
-        infer_xs_strand_char(aln),
-        if aln.is_secondary { 'S' } else { 'P' },
-    );
-    let (mapq, nm, sc, nh_v, hi_v) = (aln.mapq, aln.nm, aln.dp_score, nh.max(1), hi.max(1));
-    format!(
-        "{qname}\t{flag}\t{chrom_name}\t{pos}\t{mapq}\t{cig}\t*\t0\t0\t{seq_str}\t{qual_str}\tNM:i:{nm}\tAS:i:{sc}\tXS:A:{xs}\tNH:i:{nh_v}\tHI:i:{hi_v}\ttp:A:{tp}"
-    )
+    let mut out = String::with_capacity(seq.len() * 2 + 128);
+    format_long_sam_record_into(&mut out, (qname, seq, qual), aln, chrom_name, (nh, hi));
+    out
 }
 
-fn format_long_qual(qual: &[u8], is_rc: bool, read_len: usize) -> String {
+fn append_long_qual(out: &mut String, qual: &[u8], is_rc: bool, read_len: usize) {
     if qual.len() != read_len || qual.is_empty() {
-        return "*".to_owned();
+        out.push('*');
+        return;
+    }
+    if qual.is_ascii() {
+        out.reserve(qual.len());
+        if is_rc {
+            out.extend(qual.iter().rev().map(|&b| b as char));
+        } else if let Ok(s) = std::str::from_utf8(qual) {
+            out.push_str(s);
+        }
+        return;
     }
     let mut b = qual.to_vec();
     if is_rc {
         b.reverse();
     }
-    String::from_utf8_lossy(&b).into_owned()
+    out.push_str(&String::from_utf8_lossy(&b));
 }
 
 fn infer_xs_strand_char(aln: &LongReadAlignment) -> char {
@@ -636,5 +698,22 @@ mod tests {
         assert_eq!(d, 500);
         assert_eq!(a, 1500);
         assert_eq!(st, SpliceStrand::Forward);
+    }
+
+    #[test]
+    fn append_oriented_seq_matches_orient_seq_across_edge_cases() {
+        let cases: &[&[u8]] = &[b"", b"ACGTN", b"acgtUuRr!", b"ACGTU", &[0xFF, b'A', b'C']];
+        for &raw in cases {
+            for is_rc in [false, true] {
+                let mut got = String::new();
+                append_oriented_seq(&mut got, raw, is_rc);
+                let oriented = orient_seq(raw, is_rc);
+                let want = std::str::from_utf8(&oriented)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("*");
+                assert_eq!(got, want, "raw={raw:?} is_rc={is_rc}");
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ fn revcomp(s: &[u8]) -> Vec<u8> {
 fn in_place_phasing_matches_copying_phasing() {
     let mut rng = ChaCha8Rng::seed_from_u64(369);
     let refs: Vec<u8> = (0..6_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
-    let index = idx(&refs, &[vec![(1_900, 2_700)]], SpliceStrand::Forward);
+    let mut index = idx(&refs, &[vec![(1_900, 2_700)]], SpliceStrand::Forward);
     let alt = |b: u8| if b == b'A' { b'C' } else { b'A' };
     let (mut reads, mut alns) = (Vec::new(), Vec::new());
     for i in 0..16 {
@@ -52,6 +52,7 @@ fn in_place_phasing_matches_copying_phasing() {
     };
     let (mut alns_copy, mut reads_ip) = (alns.clone(), reads.clone());
     let rep = phase_long_alignments(&index, &reads, &mut alns_copy, &cfg);
+    index.release_search_tables();
     let rep_ip = phase_long_alignments_in_place(&index, &mut reads_ip, &mut alns, &cfg);
     assert_ne!(rep.variants.len(), 0);
     assert_eq!(format!("{rep:?}"), format!("{rep_ip:?}"));
@@ -65,4 +66,50 @@ fn in_place_phasing_matches_copying_phasing() {
             None => assert_eq!(raw, now),
         }
     }
+}
+
+#[test]
+fn release_search_tables_preserves_whole_genome_flag() {
+    let refs = vec![b'A'; 4_000];
+    let mut index = idx(&refs, &[vec![(1_000, 2_000)]], SpliceStrand::Forward);
+    index.total_seeds = 60_000_000;
+    index.release_search_tables();
+    assert!(index.is_whole_genome());
+    assert_eq!(index.hash_index.records.len(), 0);
+    assert_eq!(index.virtual_windows.len(), 0);
+    assert!(index.long_seeds.is_none());
+    assert_eq!(index.chroms[0].blocks.len(), 0);
+    assert_eq!(index.chroms[0].ref_seq.len(), 4_000);
+}
+
+#[test]
+fn long_index_without_bitplanes_matches_full_index() {
+    use pulsar_core::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::aligner_long::align_long_read;
+    use pulsar_core::config::AlignConfig;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(404);
+    let refs: Vec<u8> = (0..5_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    let contigs = vec![IndexContig {
+        name: "c1".into(),
+        seq: refs.clone(),
+    }];
+    let txs = vec![IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(500, 1_500), (2_500, 3_500)],
+    }];
+    let full = VariantSplicedIndex::try_build_owned_with_mode(contigs.clone(), &[], &txs, false)
+        .expect("full build");
+    let long_only =
+        VariantSplicedIndex::try_build_owned_long(contigs, &[], &txs, false).expect("long build");
+    assert_eq!(long_only.chroms[0].blocks.len(), 0);
+    assert_ne!(full.chroms[0].blocks.len(), 0);
+    let mut read = refs[700..1_500].to_vec();
+    read.extend_from_slice(&refs[2_500..3_200]);
+    let cfg = AlignConfig::default();
+    assert_eq!(
+        align_long_read(&full, &read, &cfg),
+        align_long_read(&long_only, &read, &cfg)
+    );
 }

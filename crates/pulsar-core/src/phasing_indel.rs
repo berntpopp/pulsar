@@ -71,9 +71,14 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
         .collect();
 
     let mut raw_events: FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>> = FxHashMap::default();
-    let mut walked = Vec::with_capacity(per_read.len());
+    let (mut starts, mut ends) = (
+        Vec::with_capacity(per_read.len()),
+        Vec::with_capacity(per_read.len()),
+    );
     for (r_idx, scan) in per_read.into_iter().enumerate() {
-        walked.extend(scan.walked);
+        let hi_bits = u64::from(scan.chrom_id) << 32;
+        starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
+        ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
         for (key, strand) in scan.hits {
             let list = raw_events.entry(key).or_default();
             if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
@@ -82,13 +87,13 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
         }
     }
 
-    let min_alt = cfg.min_alt_count as usize;
+    let min_alt = cfg.min_alt_count.max(MIN_INDEL_ALT) as usize;
     let mut cands: Vec<(IndelKey, Vec<(usize, SpliceStrand)>)> = raw_events
         .into_iter()
         .filter(|(_, alt_reads)| alt_reads.len() >= min_alt)
         .collect();
     cands.sort_by_key(|(a, _)| (a.chrom_id, a.pos_0b));
-    let covs = compute_candidate_coverages(&cands, &walked);
+    let covs = compute_candidate_coverages(&cands, starts, ends);
     let mut out: Vec<DiscoveredRnaIndel> = cands
         .into_par_iter()
         .zip(covs)
@@ -157,11 +162,12 @@ fn genotype_indel_candidate(
     })
 }
 
-/// Window events plus the `(chrom, start, end)` spans the 9-mer walk verified (`DP`, `#331`).
+/// Window events plus the `(start, end)` spans on `chrom_id` the 9-mer walk verified (`DP`, `#331`).
 #[derive(Default)]
 struct ReadScan {
+    chrom_id: u8,
     hits: Vec<(IndelKey, SpliceStrand)>,
-    walked: Vec<(u8, usize, usize)>,
+    walked: Vec<(u32, u32)>,
 }
 
 fn scan_read_indel_windows(
@@ -171,6 +177,7 @@ fn scan_read_indel_windows(
     strand: SpliceStrand,
     out: &mut ReadScan,
 ) {
+    out.chrom_id = aln.chrom_id;
     let ref_seq = &chr.ref_seq;
     let mut q_cursor = aln.q_start as usize;
     for (s_idx, span) in aln.spans.iter().enumerate() {
@@ -214,9 +221,11 @@ fn scan_read_indel_windows(
                 strand,
                 &mut out.hits,
             );
+            #[expect(clippy::cast_possible_truncation, reason = "genomic coords < 4Gbp")]
+            let (lo_u32, hi_u32) = (r_cur as u32, (r_next + 9) as u32);
             match out.walked.last_mut() {
-                Some(w) if w.2 >= r_cur => w.2 = r_next + 9,
-                _ => out.walked.push((aln.chrom_id, r_cur, r_next + 9)),
+                Some(w) if w.1 >= lo_u32 => w.1 = hi_u32,
+                _ => out.walked.push((lo_u32, hi_u32)),
             }
             (r_cur, q_cur) = (r_next, q_next);
         }
@@ -344,18 +353,20 @@ fn extract_dense_mnp(
     }
     let r_mid = &ref_seq[r_s..r_e];
     let q_mid = &seq[q_s..q_e];
-    let diffs: Vec<usize> = r_mid
-        .iter()
-        .zip(q_mid.iter())
-        .enumerate()
-        .filter_map(|(i, (a, b))| (!a.eq_ignore_ascii_case(b)).then_some(i))
-        .collect();
-    if !(2..=3).contains(&diffs.len()) {
-        return None;
+    let (mut n_diff, mut first, mut last) = (0usize, 0usize, 0usize);
+    for (i, (a, b)) in r_mid.iter().zip(q_mid.iter()).enumerate() {
+        if !a.eq_ignore_ascii_case(b) {
+            if n_diff == 0 {
+                first = i;
+            }
+            last = i;
+            n_diff += 1;
+            if n_diff > 3 {
+                return None;
+            }
+        }
     }
-    let first = diffs[0];
-    let last = *diffs.last()?;
-    if last - first > 3 || first < 2 || last + 2 >= r_mid.len() {
+    if n_diff < 2 || last - first > 3 || first < 2 || last + 2 >= r_mid.len() {
         return None;
     }
     let pos = r_s + first;
@@ -399,17 +410,16 @@ fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[u8]) -> boo
 
 fn compute_candidate_coverages(
     cands: &[(IndelKey, Vec<(usize, SpliceStrand)>)],
-    walked: &[(u8, usize, usize)],
+    mut starts: Vec<u64>,
+    mut ends: Vec<u64>,
 ) -> Vec<u32> {
     // Intervals covering `p` = starts `<= p` minus ends `<= p` (earlier contigs cancel out).
-    let mut starts: Vec<_> = walked.iter().map(|&(c, lo, _)| (c, lo)).collect();
-    let mut ends: Vec<_> = walked.iter().map(|&(c, _, hi)| (c, hi)).collect();
     starts.par_sort_unstable();
     ends.par_sort_unstable();
     cands
         .iter()
         .map(|(k, _)| {
-            let p = (k.chrom_id, k.pos_0b as usize);
+            let p = (u64::from(k.chrom_id) << 32) | u64::from(k.pos_0b);
             let n = starts.partition_point(|&s| s <= p) - ends.partition_point(|&e| e <= p);
             u32::try_from(n).unwrap_or(u32::MAX)
         })

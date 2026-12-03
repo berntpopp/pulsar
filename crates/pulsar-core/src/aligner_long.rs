@@ -234,32 +234,22 @@ pub(crate) fn align_long_read_core(
     }
     let mut rc_cache = None;
     // The dense re-seed decisions use the chain-score winner's span (`span`), not a switched one.
-    let (mut best, mut second_score, span) = best_from_hits(
-        index,
-        seq,
-        (&hits, n_pri, opts.second_opinion),
-        &mut rc_cache,
-        cfg,
-    );
+    let (mut best, mut second_score, span) =
+        best_from_hits(index, seq, (&hits, n_pri, opts), &mut rc_cache, cfg);
     if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(span, seq)) {
         d.collect_hits(index, seq, &mut hits);
-        let (b2, s2, span2) = best_from_hits(
-            index,
-            seq,
-            (&hits, n_pri, opts.second_opinion),
-            &mut rc_cache,
-            cfg,
-        );
+        let (b2, s2, span2) = best_from_hits(index, seq, (&hits, n_pri, opts), &mut rc_cache, cfg);
         if accept_dense_cand(span2, span) {
             (best, second_score) = (b2, s2);
         }
     }
+    let (mut best, cigar_ready) = best.map_or((None, false), |(a, _, r)| (Some(a), r));
     finalize_best_long_cand(
         index,
         seq,
         &mut rc_cache,
         &mut best,
-        (second_score, opts.emit_cigar),
+        (second_score, opts.emit_cigar, cigar_ready),
     );
     best
 }
@@ -269,7 +259,7 @@ pub(crate) fn align_long_read_core(
 fn best_from_hits(
     index: &VariantSplicedIndex,
     seq: &[u8],
-    (hits, n_pri, second_opinion): (&[OrientedSeedHit], usize, bool),
+    (hits, n_pri, opts): (&[OrientedSeedHit], usize, LongCoreOpts),
     rc_cache: &mut Option<Vec<u8>>,
     cfg: &AlignConfig,
 ) -> Picked {
@@ -290,19 +280,21 @@ fn best_from_hits(
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
     let mut alts = Vec::new();
-    let blind = second_opinion
+    let blind = opts
+        .second_opinion
         .then(|| blind_loci((hits, n_pri), &loci, cfg))
         .flatten();
-    if blind.is_some() || (second_opinion && annotated_ready(&cands, cfg)) {
+    if blind.is_some() || (opts.second_opinion && annotated_ready(&cands, cfg)) {
         let rev = rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned());
         let oriented = [seq, rev.as_slice()];
         alts.extend(blind.and_then(|b| blind_proposal(index, oriented, b, cfg)));
         alts.extend(annotated_proposal(index, oriented, &cands, cfg));
     }
-    let (mut best, second_score, mut span) = pick_with_blind_check(index, seq, cands, alts, cfg);
+    let (mut best, second_score, mut span) =
+        pick_with_blind_check(index, (seq, rc_cache), cands, alts, (cfg, opts.emit_cigar));
     // A lone ~21-mer hit with no extendable flank is genome-wide noise, not evidence of origin.
     if index.is_whole_genome() {
-        best.take_if(|b| b.q_end.saturating_sub(b.q_start) < MIN_WG_ALIGNED_QUERY);
+        best.take_if(|&mut (_, q_len, _)| q_len < MIN_WG_ALIGNED_QUERY);
         span.take_if(|&mut (q0, q1)| q1.saturating_sub(q0) < MIN_WG_ALIGNED_QUERY);
     }
     (best, second_score, span)
@@ -341,7 +333,7 @@ fn finalize_best_long_cand(
     seq: &[u8],
     rc_cache: &mut Option<Vec<u8>>,
     best: &mut Option<LongReadAlignment>,
-    (second_score, emit_cigar): (i32, bool),
+    (second_score, emit_cigar, cigar_ready): (i32, bool, bool),
 ) {
     let Some(win) = best else { return };
     win.mapq =
@@ -355,7 +347,9 @@ fn finalize_best_long_cand(
         seq
     };
     if emit_cigar {
-        populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
+        if !cigar_ready {
+            populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
+        }
         if drop_unsupported_internal_exons(chr, win) {
             populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
         }
@@ -648,8 +642,10 @@ fn classify_long_haplotype(
     for sp in &aln.spans {
         let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
         let s_idx = chr.het_snps.partition_point(|&x| (x as usize) < s);
-        let e_idx = chr.het_snps.partition_point(|&x| (x as usize) < e);
-        for &pos in &chr.het_snps[s_idx..e_idx] {
+        for &pos in chr.het_snps[s_idx..]
+            .iter()
+            .take_while(|&&x| (x as usize) < e)
+        {
             let p = pos as usize;
             if p >= 5 && p + 6 <= chr.alt_seq.len() {
                 let alt_ctx = &chr.alt_seq[p - 5..p + 6];

@@ -27,6 +27,7 @@ use crate::error::IoError;
 use crate::fasta::{ContigView, FastaContig};
 use crate::fastq::FastqPair;
 use crate::ga4gh::format_sam_header_with_rg_and_cl;
+use crate::retry_io::RetryIo;
 
 /// 27-byte PULSAR-specific columnar container magic preamble (`PCRM\x01\x00PULSAR_CRAM_CONTAINER`).
 pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x01\x00PULSAR_CRAM_CONTAINER";
@@ -73,7 +74,10 @@ pub fn write_paired_cram_file_with_rg_and_cl<C: ContigView>(
         path: path.to_path_buf(),
         source,
     };
-    let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path).map_err(io_err)?);
+    let mut wtr = BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        RetryIo::new(File::create(path).map_err(io_err)?),
+    );
     wtr.write_all(&CRAM_MAGIC).map_err(io_err)?;
     let (rg, cl) = rg_and_cl.unwrap_or((None, None));
     let hdr = format_sam_header_with_rg_and_cl(contigs, env!("CARGO_PKG_VERSION"), rg, cl)

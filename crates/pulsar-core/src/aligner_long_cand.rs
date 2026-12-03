@@ -9,13 +9,14 @@
 
 use std::cmp::Reverse;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, tidy_locus_anchors};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, rescue_terminal_splices};
+use crate::aligner_long_seed::BASE2_LUT;
 
 const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
 
@@ -198,30 +199,27 @@ fn reseed_window(c: &LongReadAlignment, oriented: &[u8], chr_len: usize) -> Opti
     Some((lo, hi.min(chr_len)))
 }
 
+/// 15-bit L1-resident Bloom index (4 KiB = `[u64; 512]`, 32,768 bits) for local 15-mer filtering.
+const LOCAL_BLOOM_WORDS: usize = 512;
+
 #[inline]
-const fn base2(b: u8) -> Option<u32> {
-    match b | 0x20 {
-        b'a' => Some(0),
-        b'c' => Some(1),
-        b'g' => Some(2),
-        b't' | b'u' => Some(3),
-        _ => None,
-    }
+const fn bloom_bit(k: u32) -> usize {
+    (k.wrapping_mul(0x9E37_79B9) >> 17) as usize
 }
 
 /// Call `f(pos, kmer)` for every `LOCAL_SEED_K`-mer of `seq` free of non-`ACGT` bases.
 fn for_each_kmer(seq: &[u8], mut f: impl FnMut(usize, u32)) {
     let (mut k, mut run) = (0u32, 0usize);
     for (i, &b) in seq.iter().enumerate() {
-        match base2(b) {
-            Some(v) => {
-                k = ((k << 2) | v) & KMER_MASK;
-                run += 1;
+        let v = BASE2_LUT[usize::from(b)];
+        if v < 4 {
+            k = ((k << 2) | u32::from(v)) & KMER_MASK;
+            run += 1;
+            if run >= LOCAL_SEED_K {
+                f(i + 1 - LOCAL_SEED_K, k);
             }
-            None => run = 0,
-        }
-        if run >= LOCAL_SEED_K {
-            f(i + 1 - LOCAL_SEED_K, k);
+        } else {
+            run = 0;
         }
     }
 }
@@ -249,13 +247,51 @@ pub(crate) fn local_window_runs(
     local_runs(ref_seq, read, window, false)
 }
 
+fn scan_window_kmer_hits(
+    window: &[u8],
+    lo: usize,
+    bloom: &[u64; LOCAL_BLOOM_WORDS],
+    table: &FxHashMap<u32, u32>,
+    cap: usize,
+) -> Option<Vec<(i64, u32, u32)>> {
+    let mut hits: Vec<(i64, u32, u32)> = Vec::new();
+    let (mut k, mut run) = (0u32, 0usize);
+    for (i, &b) in window.iter().enumerate() {
+        let v = BASE2_LUT[usize::from(b)];
+        if v >= 4 {
+            run = 0;
+            continue;
+        }
+        k = ((k << 2) | u32::from(v)) & KMER_MASK;
+        run += 1;
+        if run < LOCAL_SEED_K {
+            continue;
+        }
+        let bit = bloom_bit(k);
+        if ((bloom[bit >> 6] >> (bit & 63)) & 1) == 0 {
+            continue;
+        }
+        if let Some(&r) = table.get(&k)
+            && r != AMBIGUOUS
+            && let Ok(g) = u32::try_from(lo + i + 1 - LOCAL_SEED_K)
+        {
+            if hits.len() == cap {
+                return None;
+            }
+            hits.push((i64::from(g) - i64::from(r), r, g));
+        }
+    }
+    Some(hits)
+}
+
 fn local_runs(
     ref_seq: &[u8],
     read: &[u8],
     (g_lo, g_hi): (u32, u32),
     supported_only: bool,
 ) -> Vec<LongAnchor> {
-    let mut table: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut table: FxHashMap<u32, u32> =
+        FxHashMap::with_capacity_and_hasher(read.len(), FxBuildHasher);
     for_each_kmer(read, |r, k| {
         let r = u32::try_from(r).unwrap_or(AMBIGUOUS);
         table.entry(k).and_modify(|v| *v = AMBIGUOUS).or_insert(r);
@@ -264,19 +300,23 @@ fn local_runs(
     if table.is_empty() || lo >= hi {
         return Vec::new();
     }
-    let cap = read.len() * 4;
-    let mut hits: Vec<(i64, u32, u32)> = Vec::new();
-    for_each_kmer(&ref_seq[lo..hi], |g_off, k| {
-        if hits.len() <= cap
-            && let Some(&r) = table.get(&k).filter(|&&r| r != AMBIGUOUS)
-            && let Ok(g) = u32::try_from(lo + g_off)
-        {
-            hits.push((i64::from(g) - i64::from(r), r, g));
+    let mut bloom = [0u64; LOCAL_BLOOM_WORDS];
+    let mut has_unique = false;
+    for (&k, &r) in &table {
+        if r != AMBIGUOUS {
+            let bit = bloom_bit(k);
+            bloom[bit >> 6] |= 1u64 << (bit & 63);
+            has_unique = true;
         }
-    });
-    if hits.len() > cap {
+    }
+    if !has_unique {
         return Vec::new();
     }
+    let Some(mut hits) =
+        scan_window_kmer_hits(&ref_seq[lo..hi], lo, &bloom, &table, read.len() * 4)
+    else {
+        return Vec::new();
+    };
     drop_window_repeats(&mut hits, read.len());
     let runs = merge_diagonal_runs(&mut hits);
     let mut out = if supported_only {
@@ -430,5 +470,54 @@ mod tests {
         let exact = local_window_anchors(&g, &g[100..300], (0, 1_000));
         assert_eq!((exact.len(), exact[0].r_pos, exact[0].g_pos), (1, 0, 100));
         assert_eq!(usize::from(exact[0].len), 200);
+    }
+
+    #[test]
+    fn local_runs_bloom_handles_exact_cap_overflow_all_n_and_case_u() {
+        // Unique 15-mer repeated exactly `cap = read.len() * 4` times vs `cap + 1` times.
+        let read = b"ACGTACGTACGTTGA".to_vec(); // 15 bp -> cap = 60
+        let cap = read.len() * 4;
+        let sep = b"N";
+        let at_cap: Vec<u8> = (0..cap).flat_map(|_| [&read[..], sep].concat()).collect();
+        let over_cap: Vec<u8> = (0..=cap).flat_map(|_| [&read[..], sep].concat()).collect();
+        // `at_cap` passes the cap check (though `drop_window_repeats` drops > MAX_WINDOW_OCC);
+        // verify `scan_window_kmer_hits` directly at exact `cap` vs `cap + 1`.
+        let mut table: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut bloom = [0u64; LOCAL_BLOOM_WORDS];
+        for_each_kmer(&read, |r, k| {
+            table.insert(k, u32::try_from(r).unwrap_or(AMBIGUOUS));
+            let bit = bloom_bit(k);
+            bloom[bit >> 6] |= 1u64 << (bit & 63);
+        });
+        assert_eq!(
+            scan_window_kmer_hits(&at_cap, 0, &bloom, &table, cap).map(|v| v.len()),
+            Some(cap)
+        );
+        assert_eq!(
+            scan_window_kmer_hits(&over_cap, 0, &bloom, &table, cap),
+            None
+        );
+        // All-N window yields nothing; lowercase + U read matches uppercase T genome.
+        let g = pseudo_genome(500);
+        assert_eq!(
+            local_window_runs(&vec![b'N'; 500], &g[50..120], (0, 500)),
+            Vec::new()
+        );
+        let rna: Vec<u8> = g[50..120]
+            .iter()
+            .map(|&b| {
+                if b == b'T' {
+                    b'u'
+                } else {
+                    b.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        let got = local_window_runs(&g, &rna, (0, 500));
+        assert_eq!(got, local_window_runs(&g, &g[50..120], (0, 500)));
+        assert_eq!(
+            (got.len(), got[0].g_pos, usize::from(got[0].len)),
+            (1, 50, 70)
+        );
     }
 }

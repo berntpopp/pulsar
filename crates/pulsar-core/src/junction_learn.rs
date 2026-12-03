@@ -57,8 +57,10 @@ pub(crate) fn sites_in<'a>(
 ) -> impl Iterator<Item = (Site, bool)> + 'a {
     let window = move |t: &'a [Site], is_learned: bool| {
         let i = t.partition_point(|s| s.0 < lo);
-        let j = t.partition_point(|s| s.0 <= hi).max(i);
-        t[i..j].iter().map(move |&s| (s, is_learned))
+        t[i..]
+            .iter()
+            .take_while(move |s| s.0 <= hi)
+            .map(move |&s| (s, is_learned))
     };
     window(gtf, false).chain(window(learned, true))
 }

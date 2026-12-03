@@ -8,11 +8,10 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::ptr::NonNull;
 
-use pulsar_core::index::rayon::{self, prelude::*};
+use pulsar_core::index::rayon::prelude::*;
 pub use pulsar_core::index::{PIDX_MAGIC, PIDX_MAGIC_V2, PidxHeader};
 use pulsar_core::index::{
     PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, RefAltCacheBlock,
@@ -20,6 +19,8 @@ use pulsar_core::index::{
 };
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView, validate_dense_hash_index};
 use pulsar_core::ref_planes::ChromPlanes;
+
+use crate::retry_io::{RetryIo, retry_read_exact_at};
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
@@ -281,7 +282,12 @@ pub fn write_pidx_raw_tables(
 ) -> io::Result<()> {
     let tables: [&[u8]; 2] = [primary.as_bytes(), overflow.as_bytes()];
     let hash = (PIDX_MAGIC_V2, primary.len() as u64, overflow.len() as u64);
-    write_pidx_file(path, (hash, &tables), block_slices, counts, &[])
+    let n: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
+    write_pidx_stream(path, (hash, &tables), (n, counts.0, counts.1), &[], |w| {
+        block_slices
+            .iter()
+            .try_for_each(|s| w.write_all(s.as_bytes()))
+    })
 }
 
 /// Write a v3 `.pidx`: header, the dense `offsets` and `records` tables (each zero-padded to 64 B),
@@ -293,6 +299,49 @@ pub fn write_pidx_with_meta(
     counts: (u64, u64),
     meta: &[u8],
 ) -> io::Result<()> {
+    let n: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
+    write_pidx_v3(path, index, (n, counts.0, counts.1), meta, |w| {
+        block_slices
+            .iter()
+            .try_for_each(|s| w.write_all(s.as_bytes()))
+    })
+}
+
+/// Write a v3 `.pidx` streaming `ChromPlanes` directly (no 1.55 GiB full-genome `RefAltCacheBlock`
+/// materialization for `REF`-only contigs); output is byte-identical to [`write_pidx_with_meta`].
+pub fn write_pidx_with_planes(
+    path: &Path,
+    index: DenseHashIndexView<'_>,
+    planes: &[&ChromPlanes],
+    counts: (u64, u64),
+    meta: &[u8],
+) -> io::Result<()> {
+    let n: u64 = planes.iter().map(|p| p.len() as u64).sum();
+    write_pidx_v3(path, index, (n, counts.0, counts.1), meta, |wtr| {
+        let mut scratch = Vec::new();
+        for p in planes {
+            match p {
+                ChromPlanes::Dual(v) => wtr.write_all(v.as_bytes())?,
+                ChromPlanes::RefOnly(refs) => {
+                    for chunk in refs.chunks(1 << 16) {
+                        scratch.clear();
+                        scratch.extend(chunk.iter().map(|r| r.to_dual()));
+                        wtr.write_all(scratch.as_bytes())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn write_pidx_v3(
+    path: &Path,
+    index: DenseHashIndexView<'_>,
+    counts: (u64, u64, u64),
+    meta: &[u8],
+    write_blocks: impl FnOnce(&mut BufWriter<RetryIo<File>>) -> io::Result<()>,
+) -> io::Result<()> {
     let (o, r) = (index.offsets.as_bytes(), index.records.as_bytes());
     let (o_len, r_len) = dense_table_bytes(index.num_buckets(), index.records.len())
         .ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
@@ -303,19 +352,18 @@ pub fn write_pidx_with_meta(
         index.num_buckets() as u64,
         index.records.len() as u64,
     );
-    write_pidx_file(path, (hash, &tables), block_slices, counts, meta)
+    write_pidx_stream(path, (hash, &tables), counts, meta, write_blocks)
 }
 
 type PidxHashTables<'a> = (([u8; 8], u64, u64), &'a [&'a [u8]]);
 
-fn write_pidx_file(
+fn write_pidx_stream(
     path: &Path,
     ((magic, num_primary, num_overflow), tables): PidxHashTables<'_>,
-    block_slices: &[&[RefAltCacheBlock]],
-    (total_seeds, virtual_windows): (u64, u64),
+    (num_blocks, total_seeds, virtual_windows): (u64, u64, u64),
     meta: &[u8],
+    write_blocks: impl FnOnce(&mut BufWriter<RetryIo<File>>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let num_blocks: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
     let hdr = PidxHeader {
         magic,
         num_primary,
@@ -325,14 +373,12 @@ fn write_pidx_file(
         meta_len: meta.len() as u64,
         reserved: [virtual_windows | (1u64 << 63), 0],
     };
-    let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, File::create(path)?);
+    let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, RetryIo::new(File::create(path)?));
     wtr.write_all(hdr.as_bytes())?;
     for t in tables {
         wtr.write_all(t)?;
     }
-    for slice in block_slices {
-        wtr.write_all(slice.as_bytes())?;
-    }
+    write_blocks(&mut wtr)?;
     wtr.write_all(meta)?;
     wtr.flush()
 }
@@ -491,7 +537,7 @@ fn open_pidx(path: &Path) -> io::Result<(File, PidxHeader, (usize, usize, usize)
         return Err(invalid_pidx("truncated .pidx file"));
     }
     let mut hdr = PidxHeader::new_zeroed();
-    file.read_exact_at(hdr.as_mut_bytes(), 0)?;
+    retry_read_exact_at(&file, hdr.as_mut_bytes(), 0)?;
     let (n_pri, n_ov, n_blk, _) = parse_pidx_counts(&hdr, file_len)?;
     Ok((file, hdr, (n_pri, n_ov, n_blk)))
 }
@@ -528,7 +574,7 @@ pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result
             );
             for done in (0..n).step_by(PIECE) {
                 let piece = &mut buf[..PIECE.min(n - done)];
-                file.read_exact_at(piece.as_mut_bytes(), (off + done * blk_sz) as u64)?;
+                retry_read_exact_at(&file, piece.as_mut_bytes(), (off + done * blk_sz) as u64)?;
                 planes.extend_from_blocks(piece);
             }
             Ok(planes)
@@ -542,45 +588,56 @@ fn read_exact_at_par(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     const PIECE: usize = 64 << 20;
     buf.par_chunks_mut(PIECE)
         .enumerate()
-        .try_for_each(|(i, c)| file.read_exact_at(c, off + (i * PIECE) as u64))
+        .try_for_each(|(i, c)| retry_read_exact_at(file, c, off + (i * PIECE) as u64))
 }
 
 /// `n` zeroed `T`s whose 2 MiB-aligned interior is advised `MADV_HUGEPAGE` before the first touch,
-/// so the randomly probed hash tables fault in as huge pages. A no-op where THP is `never`.
-fn huge_advised_zeroed<T: Copy + FromZeros + Send + Sync>(n: usize) -> Vec<T> {
-    let mut v = Vec::<T>::with_capacity(n);
-    let start = v.as_mut_ptr().addr();
+/// so the randomly probed hash tables fault in as huge pages. Uses `alloc_zeroed` (`calloc`) so
+/// the kernel supplies anonymous zero pages without a redundant 3.6 GiB zero-fill pass before disk
+/// reads overwrite them. A no-op where THP is `never`.
+fn huge_advised_zeroed<T: Copy + FromZeros>(n: usize) -> Vec<T> {
+    use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
+    if n == 0 || size_of::<T>() == 0 {
+        return vec![T::new_zeroed(); n];
+    }
+    let Ok(layout) = Layout::array::<T>(n) else {
+        return vec![T::new_zeroed(); n];
+    };
+    // SAFETY: `layout.size() > 0` (checked above); `T: FromZeros` permits an all-zero bit pattern.
+    let raw = unsafe { alloc_zeroed(layout) };
+    if raw.is_null() {
+        handle_alloc_error(layout);
+    }
+    let start = raw.addr();
     let lo = start.next_multiple_of(HUGE_PAGE_2M);
-    let hi = (start + n * size_of::<T>()) & !(HUGE_PAGE_2M - 1);
+    let hi = (start + layout.size()) & !(HUGE_PAGE_2M - 1);
     if hi > lo {
-        let aligned = v.as_mut_ptr().cast::<u8>().wrapping_add(lo - start);
-        // SAFETY: `aligned .. aligned + (hi - lo)` lies inside the untouched `n * size_of::<T>()`-byte
-        // allocation owned by `v`; `MADV_HUGEPAGE` only changes the page backing, never the contents.
+        let aligned = raw.wrapping_add(lo - start);
+        // SAFETY: `aligned .. aligned + (hi - lo)` lies inside the untouched `layout.size()`-byte
+        // allocation at `raw`; `MADV_HUGEPAGE` only changes the page backing, never the contents.
         let _ =
             unsafe { libc::madvise(aligned.cast::<libc::c_void>(), hi - lo, libc::MADV_HUGEPAGE) };
     }
-    v.par_extend(rayon::iter::repeat_n(T::new_zeroed(), n)); // first touch on every core
-    v
+    // SAFETY: `raw` was allocated by the global allocator with `Layout::array::<T>(n)` and holds
+    // `n` zero-initialized `T` values (`T: FromZeros`).
+    unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw.cast::<T>(), n)) }.into_vec()
 }
 
 /// Read the trailing `.pidx` metadata section directly from disk by seeking past the hash/block tables.
 pub fn read_pidx_meta_from_file(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
     if file_len < size_of::<PidxHeader>() {
         return Err(invalid_pidx("truncated .pidx file"));
     }
     let mut hdr = PidxHeader::new_zeroed();
-    file.read_exact(hdr.as_mut_bytes())?;
+    retry_read_exact_at(&file, hdr.as_mut_bytes(), 0)?;
     let (_, _, _, meta_len) = parse_pidx_counts(&hdr, file_len)?;
     if meta_len == 0 {
         return Ok(Vec::new());
     }
-    let offset = (file_len - meta_len) as u64;
-    file.seek(SeekFrom::Start(offset))?;
     let mut meta = vec![0u8; meta_len];
-    file.read_exact(&mut meta)?;
+    retry_read_exact_at(&file, &mut meta, (file_len - meta_len) as u64)?;
     Ok(meta)
 }
 
@@ -591,10 +648,14 @@ fn invalid_pidx(msg: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn huge_advised_zeroed_spans_aligned_interior_and_is_zero() {
-        let v = super::huge_advised_zeroed::<u64>((5 << 17) + 3);
-        assert_eq!(v.len(), (5 << 17) + 3);
-        assert!(v.iter().all(|&x| x == 0));
+    fn huge_advised_zeroed_handles_zero_zst_small_exact_2m_and_large() {
+        assert_eq!(super::huge_advised_zeroed::<u64>(0), [0u64; 0]);
+        assert_eq!(super::huge_advised_zeroed::<()>(5).len(), 5);
+        for n in [17usize, 1 << 18, (5 << 17) + 3] {
+            let v = super::huge_advised_zeroed::<u64>(n);
+            assert_eq!(v.len(), n);
+            assert!(v.iter().all(|&x| x == 0));
+        }
     }
 
     #[test]

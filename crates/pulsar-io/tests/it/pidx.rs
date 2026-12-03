@@ -7,10 +7,11 @@ use pulsar_core::index::{
     PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, RefAltCacheBlock,
 };
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView};
+use pulsar_core::ref_planes::ChromPlanes;
 use pulsar_io::hugepage::{
     HugePageBuffer, MmapFile, PIDX_MAGIC, PIDX_MAGIC_V2, PageMode, read_pidx_chrom_planes,
     read_pidx_meta, read_pidx_tables, view_pidx_tables, write_pidx_raw_tables,
-    write_pidx_with_meta,
+    write_pidx_with_meta, write_pidx_with_planes,
 };
 
 #[test]
@@ -158,4 +159,44 @@ fn verify_corrupt_pidx_tables(
     assert!(MmapFile::open_huge(tmp).is_err());
     let _ = fs::write(tmp, [0u8; 128]);
     assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
+}
+
+#[test]
+fn write_pidx_with_planes_matches_write_pidx_with_meta_byte_for_byte() -> std::io::Result<()> {
+    let pid = std::process::id();
+    let p_meta = std::env::temp_dir().join(format!("pulsar_pidx_meta_{pid}.pidx"));
+    let p_planes = std::env::temp_dir().join(format!("pulsar_pidx_planes_{pid}.pidx"));
+    let mut b0 = PulsarHashBucket::EMPTY;
+    b0.records[0] = PulsarHashRecord::new_hit(11, 5, true, 98_765);
+    let primary = vec![b0; 64];
+    let dense = DenseHashIndex::try_from_buckets(PulsarHashIndexView {
+        primary: &primary,
+        overflow: &[],
+    })
+    .expect("valid buckets");
+    // Mix a large RefOnly contig (> 65,536-block streaming chunk) with a Dual (ALT != REF) contig.
+    let r1 = b"ACGTN".repeat(1_700_000);
+    let mut a2 = b"TTGCA".repeat(41);
+    let r2 = a2.clone();
+    a2[150] = b'A';
+    let b1 = RefAltCacheBlock::encode_ref_alt_slices(&r1, &r1);
+    let b2 = RefAltCacheBlock::encode_ref_alt_slices(&r2, &a2);
+    let pl1 = ChromPlanes::from_blocks(&b1);
+    let pl2 = ChromPlanes::from_blocks(&b2);
+    assert!(matches!(pl1, ChromPlanes::RefOnly(_)));
+    assert!(matches!(pl2, ChromPlanes::Dual(_)));
+
+    write_pidx_with_meta(&p_meta, dense.as_view(), &[&b1, &b2], (123, 7), b"meta-v3")?;
+    write_pidx_with_planes(
+        &p_planes,
+        dense.as_view(),
+        &[&pl1, &pl2],
+        (123, 7),
+        b"meta-v3",
+    )?;
+    let (bytes_meta, bytes_planes) = (fs::read(&p_meta)?, fs::read(&p_planes)?);
+    let _ = fs::remove_file(&p_meta);
+    let _ = fs::remove_file(&p_planes);
+    assert_eq!(bytes_planes, bytes_meta);
+    Ok(())
 }
