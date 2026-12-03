@@ -40,6 +40,8 @@ use crate::splicing::SpliceStrand;
 /// Near-scan window (bp) for overhangs of `>= 12` bp; shorter ones scan [`SHORT_SCAN_BP`].
 const DENOVO_SCAN_BP: usize = 16_384;
 const SHORT_SCAN_BP: usize = 2_500;
+/// Breakpoint search slack (bp) inward from the X-drop exon core end for de novo splice sites.
+const DE_NOVO_SITE_SLACK: usize = 6;
 /// How far a near-scan k-mer may move into the overhang to skip low-quality bases.
 const MAX_LQ_SHIFT: usize = 6;
 
@@ -164,7 +166,12 @@ pub(crate) fn try_far_right_overhang(
     let near_bp = DENOVO_SCAN_BP;
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let (b_lo, b_hi) = (core_r.saturating_sub(3).max(core_l + min_a), core_r);
+    let (b_lo, b_hi) = (
+        core_r
+            .saturating_sub(DE_NOVO_SITE_SLACK)
+            .max(core_l + min_a),
+        core_r,
+    );
     let q = b_hi; // the k-mer lies right of every breakpoint
     if !ctx.far_scan
         || best.is_some()
@@ -208,7 +215,10 @@ pub(crate) fn try_far_left_overhang(
 ) {
     let near_bp = DENOVO_SCAN_BP;
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let (b_lo, b_hi) = (core_l, (core_l + 3).min(core_r.saturating_sub(min_a)));
+    let (b_lo, b_hi) = (
+        core_l,
+        (core_l + DE_NOVO_SITE_SLACK).min(core_r.saturating_sub(min_a)),
+    );
     let q = b_lo; // the k-mer `q - FAR_K..q` lies left of every breakpoint
     if !ctx.far_scan || best.is_some() || b_lo > b_hi || q < usize::from(far_min_overhang(0)) {
         return;
@@ -433,12 +443,14 @@ pub(crate) fn try_near_right_overhang(
 ) {
     let m = usize::from(ctx.read.len);
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
-    let b_lo = core_r.saturating_sub(3).max(core_l + min_a);
+    let b_lo = core_r
+        .saturating_sub(DE_NOVO_SITE_SLACK)
+        .max(core_l + min_a);
     let b_hi = core_r.min(m.saturating_sub(8));
     if b_lo > b_hi || is_adapter_3p_at(ctx.read, core_r) {
         return;
     }
-    let probes: [_; 4] = core::array::from_fn(|i| {
+    let probes: [_; DE_NOVO_SITE_SLACK + 1] = core::array::from_fn(|i| {
         (b_lo + i <= b_hi)
             .then(|| near_right_probe(ctx, b_lo + i))
             .flatten()
@@ -455,12 +467,12 @@ pub(crate) fn try_near_left_overhang(
 ) {
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_lo = core_l.max(8);
-    let b_hi = (core_l + 3).min(core_r.saturating_sub(min_a));
+    let b_hi = (core_l + DE_NOVO_SITE_SLACK).min(core_r.saturating_sub(min_a));
     if b_lo > b_hi || ((9..=11).contains(&core_l) && is_adapter_5p_at(ctx.read, core_l - 9)) {
         return;
     }
     let has_5p = (0..=2).any(|p| is_adapter_5p_at(ctx.read, p));
-    let probes: [_; 4] = core::array::from_fn(|i| {
+    let probes: [_; DE_NOVO_SITE_SLACK + 1] = core::array::from_fn(|i| {
         (b_lo + i <= b_hi)
             .then(|| near_left_probe(ctx, b_lo + i, has_5p))
             .flatten()

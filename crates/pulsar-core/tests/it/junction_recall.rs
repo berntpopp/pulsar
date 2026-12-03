@@ -78,10 +78,10 @@ fn neutral_rank_prefers_better_aligning_unannotated_locus() {
         // the cap from the full-annotation re-ranking (not 1, nor the chain-score gap).
         assert_eq!(got.mapq, 6, "{:?}", c.junction);
     }
-    // Identical copies: the annotated one still wins (junction-spanning window anchors), at lower MAPQ.
+    // Identical copies: the annotated one still wins (junction-spanning window anchors), at MAPQ 0.
     let (index, read) = paralog_fixture(&[]);
     let same = align_long_read(&index, &read, &cfg).expect("maps");
-    assert_eq!((same.chrom_id, same.mapq), (1, 1), "{same:?}");
+    assert_eq!((same.chrom_id, same.mapq), (1, 0), "{same:?}");
 }
 
 /// Short reads: annotated intron `[20_000, 30_000)`; the read splices to an exact canonical acceptor
@@ -273,26 +273,26 @@ fn thirty_snvs() -> Vec<usize> {
 }
 
 /// Review #1: two identical unannotated copies and an annotated one with 30 mismatches. The read
-/// switches to an unannotated copy, but its MAPQ must reflect the tie with the other one.
+/// switches to an unannotated copy, and its MAPQ reflects the exact score tie (`MAPQ = 0`).
 #[test]
-fn switched_winner_with_an_identical_copy_gets_mapq_1() {
+fn switched_winner_with_an_identical_copy_gets_mapq_0() {
     let snvs = thirty_snvs();
     let (index, read) = copies_fixture(&[(&[], false), (&[], false), (&snvs, true)], &[]);
     let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
     assert_eq!(
         (got.chrom_id < 2, got.nm, got.mapq),
-        (true, 0, 1),
+        (true, 0, 0),
         "{got:?}"
     );
 }
 
 /// Review #8: identical annotated and unannotated copies, default mode: the annotation keeps the
-/// read, but the equal-cost alternative caps its MAPQ (was 60).
+/// read, but the equal-cost alternative caps its MAPQ at 0 (was 60).
 #[test]
 fn equal_cost_alternative_caps_the_winners_mapq() {
     let (index, read) = paralog_fixture(&[]);
     let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
-    assert_eq!((got.chrom_id, got.nm, got.mapq), (1, 0, 1), "{got:?}");
+    assert_eq!((got.chrom_id, got.nm, got.mapq), (1, 0, 0), "{got:?}");
 }
 
 /// Review #7: a read carrying the ALT of a VCF SNP of the annotated true gene must not move to an
@@ -359,13 +359,13 @@ fn fusion_partner_with_an_unannotated_copy_is_still_called() {
 
 /// Switch path 2: the annotated copy (1 mismatch near an exon end) wins both the chain-score and the
 /// annotation-blind ranking, whose near-tie runner-up is the exact unannotated copy: strictly fewer
-/// edits, so it replaces the winner, at MAPQ 1 (the ranking itself preferred the annotated copy).
+/// edits, so it replaces the winner, at MAPQ 0 (the ranking itself preferred the old winner).
 /// An equal-cost runner-up only caps MAPQ: `equal_cost_alternative_caps_the_winners_mapq`.
 #[test]
-fn near_tie_runner_up_with_fewer_edits_switches_at_mapq_1() {
+fn near_tie_runner_up_with_fewer_edits_switches_at_mapq_0() {
     let (index, read) = copies_fixture(&[(&[3_595], true), (&[], false)], &[]);
     let got = align_long_read(&index, &read, &AlignConfig::default()).expect("maps");
-    assert_eq!((got.chrom_id, got.nm, got.mapq), (1, 0, 1), "{got:?}");
+    assert_eq!((got.chrom_id, got.nm, got.mapq), (1, 0, 0), "{got:?}");
 }
 
 /// Re-review #4: a VCF SNP inside an intron of the annotated paralog (never aligned) must not block

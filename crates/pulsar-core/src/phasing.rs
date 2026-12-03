@@ -171,7 +171,7 @@ struct RawAltCounter {
 pub(crate) type ReadVarObs = Vec<Vec<(usize, bool)>>;
 
 /// Execute native VCF-free variant discovery, `ADAR` `A-to-I` filtering, bipartite `MEC` phasing,
-/// read haplotagging (updating `aln.haplotype` in-place), and `ASJ`/`ASE` calling.
+/// read haplotagging (updating `aln.haplotype` and `aln.phase_set` in-place), and `ASJ`/`ASE` calling.
 pub fn phase_long_alignments<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
     reads: &[S],

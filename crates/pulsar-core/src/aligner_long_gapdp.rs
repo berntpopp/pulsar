@@ -19,6 +19,7 @@ use crate::aligner_long_split::{
     ungapped_mismatches, window_score,
 };
 use crate::splice_motif::canonical_motif_score;
+use crate::splicing::SpliceStrand;
 
 const NEG: i32 = -(1 << 29);
 /// Read flank of the splice search beyond the cluster ends (exact anchors).
@@ -124,12 +125,18 @@ fn row_maxima(
     out
 }
 
-/// `mask[p - lo]` = position `p` in `lo..=hi` is an annotated site of `v` (sorted by site).
-fn annotated_mask(v: &[Intron], lo: usize, hi: usize) -> Vec<bool> {
-    let mut mask = vec![false; hi + 1 - lo];
+/// `mask[p - lo]` = strand bitmask of annotated sites in `v` (sorted by site) at `p in lo..=hi`:
+/// bit 0 = forward (`+`), bit 1 = reverse (`-`), both = unknown/unstranded.
+fn annotated_mask(v: &[Intron], lo: usize, hi: usize) -> Vec<u8> {
+    let mut mask = vec![0u8; hi + 1 - lo];
     let start = v.partition_point(|x| (x.0 as usize) < lo);
     for x in v[start..].iter().take_while(|x| x.0 as usize <= hi) {
-        mask[x.0 as usize - lo] = true;
+        let bit = match x.2 {
+            SpliceStrand::Forward => 1,
+            SpliceStrand::Reverse => 2,
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => 3,
+        };
+        mask[x.0 as usize - lo] |= bit;
     }
     mask
 }
@@ -145,36 +152,64 @@ const fn u12_site(is_motif: bool) -> i32 {
 }
 
 /// Channel scores (see [`CHANNELS`]) of an intron starting at `d`.
-fn donor_site(chr: &IndexedChrom, d: usize, is_annotated: bool) -> [i32; CHANNELS] {
+fn donor_site(chr: &IndexedChrom, d: usize, annot_mask: u8) -> [i32; CHANNELS] {
     let Some(&[x, y]) = chr.ref_seq.get(d..d + 2) else {
         return [NEG; CHANNELS];
     };
-    if is_annotated {
-        return [SITE_ANNOTATED; CHANNELS];
-    }
     let xy = [x | 0x20, y | 0x20];
+    let (fwd, rev) = ((annot_mask & 1) != 0, (annot_mask & 2) != 0);
     [
-        u2_site(xy == *b"gt", xy == *b"gc"),
-        u2_site(xy == *b"ct", false),
-        u12_site(xy == *b"at"),
-        u12_site(xy == *b"gt"),
+        if fwd {
+            SITE_ANNOTATED
+        } else {
+            u2_site(xy == *b"gt", xy == *b"gc")
+        },
+        if rev {
+            SITE_ANNOTATED
+        } else {
+            u2_site(xy == *b"ct", false)
+        },
+        if fwd {
+            SITE_ANNOTATED
+        } else {
+            u12_site(xy == *b"at")
+        },
+        if rev {
+            SITE_ANNOTATED
+        } else {
+            u12_site(xy == *b"gt")
+        },
     ]
 }
 
 /// Channel scores (see [`CHANNELS`]) of an intron ending at `a`.
-fn acceptor_site(chr: &IndexedChrom, a: usize, is_annotated: bool) -> [i32; CHANNELS] {
+fn acceptor_site(chr: &IndexedChrom, a: usize, annot_mask: u8) -> [i32; CHANNELS] {
     let Some(&[x, y]) = a.checked_sub(2).and_then(|s| chr.ref_seq.get(s..a)) else {
         return [NEG; CHANNELS];
     };
-    if is_annotated {
-        return [SITE_ANNOTATED; CHANNELS];
-    }
     let xy = [x | 0x20, y | 0x20];
+    let (fwd, rev) = ((annot_mask & 1) != 0, (annot_mask & 2) != 0);
     [
-        u2_site(xy == *b"ag", false),
-        u2_site(xy == *b"ac", xy == *b"gc"),
-        u12_site(xy == *b"ac"),
-        u12_site(xy == *b"at"),
+        if fwd {
+            SITE_ANNOTATED
+        } else {
+            u2_site(xy == *b"ag", false)
+        },
+        if rev {
+            SITE_ANNOTATED
+        } else {
+            u2_site(xy == *b"ac", xy == *b"gc")
+        },
+        if fwd {
+            SITE_ANNOTATED
+        } else {
+            u12_site(xy == *b"ac")
+        },
+        if rev {
+            SITE_ANNOTATED
+        } else {
+            u12_site(xy == *b"at")
+        },
     ]
 }
 
@@ -342,7 +377,7 @@ mod tests {
             for (aj, &bv) in bwd.iter().enumerate() {
                 let (d, a) = (t0 + dj, t1 - aj);
                 if a >= d + MIN_INTRON_BP {
-                    let (ds, acc) = (donor_site(chr, d, false), acceptor_site(chr, a, false));
+                    let (ds, acc) = (donor_site(chr, d, 0), acceptor_site(chr, a, 0));
                     let pair = ds.iter().zip(acc).map(|(x, y)| x + y).max().unwrap_or(NEG);
                     best = best.max(fv + bv + pair);
                 }
@@ -374,8 +409,8 @@ mod tests {
             assert_eq!((j.0, j.1), (400, 800));
             // Banded optimum equals the unbanded optimum over every split, donor and acceptor.
             let banded = window_score(&chr, &read, (q0, q1, t0, t1), j).unwrap_or(NEG)
-                + donor_site(&chr, 400, false)[0]
-                + acceptor_site(&chr, 800, false)[0];
+                + donor_site(&chr, 400, 0)[0]
+                + acceptor_site(&chr, 800, 0)[0];
             assert_eq!(banded, full_split(&chr, &read[q0..q1], t0, t1));
             assert_eq!(j.2, SpliceStrand::Forward);
         }
@@ -463,5 +498,39 @@ mod tests {
     #[test]
     fn gotoh_rows_does_not_reward_n_vs_n() {
         assert_eq!(global_affine_score(b"NNNNNNNNNN", b"NNNNNNNNNN"), -40);
+    }
+
+    /// #394: a `+` annotated donor gets `SITE_ANNOTATED` on forward channels `{0, 2}` only, never
+    /// on reverse channels `{1, 3}` (and symmetrically for `-` annotated sites).
+    #[test]
+    fn annotated_site_bonus_is_strand_specific() {
+        let mut g = vec![b'A'; 100];
+        g[20..22].copy_from_slice(b"GT");
+        g[78..80].copy_from_slice(b"AC");
+        let chr = IndexedChrom {
+            ref_seq: g,
+            annotated_donors: vec![(20, 80, SpliceStrand::Forward)],
+            annotated_acceptors: vec![(80, 20, SpliceStrand::Reverse)],
+            ..IndexedChrom::default()
+        };
+        let dm = annotated_mask(&chr.annotated_donors, 10, 30);
+        assert_eq!(dm[10], 1);
+        let ds = donor_site(&chr, 20, dm[10]);
+        assert_eq!(ds[0], SITE_ANNOTATED);
+        assert_eq!(ds[2], SITE_ANNOTATED);
+        assert_ne!(ds[1], SITE_ANNOTATED);
+        assert_ne!(ds[3], SITE_ANNOTATED);
+        assert_eq!(ds[1], -SITE_NONCANON);
+        assert_eq!(ds[3], -SITE_MINOR);
+
+        let am = annotated_mask(&chr.annotated_acceptors, 70, 90);
+        assert_eq!(am[10], 2);
+        let acc = acceptor_site(&chr, 80, am[10]);
+        assert_eq!(acc[1], SITE_ANNOTATED);
+        assert_eq!(acc[3], SITE_ANNOTATED);
+        assert_ne!(acc[0], SITE_ANNOTATED);
+        assert_ne!(acc[2], SITE_ANNOTATED);
+        assert_eq!(acc[0], -SITE_NONCANON);
+        assert_eq!(acc[2], -SITE_MINOR);
     }
 }
