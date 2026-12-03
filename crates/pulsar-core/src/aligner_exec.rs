@@ -492,8 +492,14 @@ fn record_fragment_into_shard(
     let end = spans[..s_cnt].iter().map(|s| s.end).max().unwrap_or(start);
     let mut ase_spans = spans;
     let (ase_cnt, dup) = dedup_mate_ase_spans(index, chrom_id, mates, &mut ase_spans, s_cnt);
-    let snps = &mut stats.snp_counts;
-    let hap = record_vcf_snp_obs(index, chrom_id, &ase_spans[..ase_cnt], alt_hits - dup, snps);
+    let (snps, obs) = (
+        &mut stats.snp_counts,
+        (
+            alt_hits - dup,
+            crate::quant_vcf_ase::fragment_mate_hp(mates),
+        ),
+    );
+    let hap = record_vcf_snp_obs(index, chrom_id, &ase_spans[..ase_cnt], obs, snps);
     stats.mapped += 1;
     stats.spliced += usize::from(j_cnt > 0);
     stats.alt_phased += usize::from(hap == HaplotypeTag::AltH1);

@@ -108,20 +108,22 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     let p = mu.clamp(1e-6, 1.0 - 1e-6);
     let theta = (1.0 - r) / r;
     let (alpha, beta) = (p * theta, (1.0 - p) * theta);
-    let ln_obs = beta_binomial_log_pmf(k_obs, n, alpha, beta);
-    let tol = 1e-12 + ln_obs.abs() * 1e-9;
     let mut lp = ln_gamma(theta) - ln_gamma(beta) + ln_gamma(nf + beta) - ln_gamma(nf + theta);
-    let mut p_sum = 0.0_f64;
+    let (mut lower, mut upper) = (0.0_f64, 0.0_f64);
     for x in 0..=n {
-        if x == k_obs || lp <= ln_obs + tol {
-            p_sum += fmath::exp(lp);
+        let pmf = fmath::exp(lp);
+        if x <= k_obs {
+            lower += pmf;
+        }
+        if x >= k_obs {
+            upper += pmf;
         }
         if x < n {
             let xf = f64::from(x);
             lp += fmath::ln(((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta)));
         }
     }
-    p_sum.clamp(0.0, 1.0)
+    (2.0 * lower.min(upper)).clamp(0.0, 1.0)
 }
 
 #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
@@ -467,9 +469,9 @@ mod tests {
         let p_1024 = exact_beta_binomial_two_sided_p(1_024, 500_000, 0.5, 0.005);
         let p_1025 = exact_beta_binomial_two_sided_p(1_025, 500_000, 0.5, 0.005);
         assert!(p_1024 <= p_1025 && p_1025 < 1e-20);
-        let p_u_mode = exact_beta_binomial_two_sided_p(0, 20, 0.5, 0.4);
-        let p_u_trough = exact_beta_binomial_two_sided_p(9, 20, 0.5, 0.4);
-        assert!((p_u_mode - 1.0).abs() < 1e-12 && p_u_trough < 0.25);
+        let p_u_edge = exact_beta_binomial_two_sided_p(0, 20, 0.5, 0.4);
+        let p_u_mid = exact_beta_binomial_two_sided_p(10, 20, 0.5, 0.4);
+        assert!(p_u_mid >= 0.9 && p_u_edge < 0.25);
         let p_norm = exact_beta_binomial_two_sided_p(1_200, 4_000, 0.5, 0.005);
         assert!((1e-12..1e-6).contains(&p_norm));
         let raw = [0.001, 0.02, 0.04, 0.50];
@@ -523,5 +525,42 @@ mod tests {
         }
         let wider = BhPadj::new(vec![0.01, 0.02], 10);
         assert!((wider.padj(0.01) - 0.1).abs() < 1e-15 && (wider.padj(0.02) - 0.1).abs() < 1e-15);
+    }
+
+    #[test]
+    fn beta_binomial_doubled_tail_handles_u_and_j_shapes() {
+        let ref_p = |k: u32, n: u32, mu: f64, rho: f64| {
+            let theta = (1.0 - rho) / rho;
+            let (a, b) = (mu * theta, (1.0 - mu) * theta);
+            let lo: f64 = (0..=k)
+                .map(|x| fmath::exp(beta_binomial_log_pmf(x, n, a, b)))
+                .sum();
+            let hi: f64 = (k..=n)
+                .map(|x| fmath::exp(beta_binomial_log_pmf(x, n, a, b)))
+                .sum();
+            (2.0 * lo.min(hi)).clamp(0.0, 1.0)
+        };
+        // U-shaped (alpha = beta = 0.75 < 1): center k=10 gets p >= 0.9, extreme k=0 gets small p.
+        let p_mid = exact_beta_binomial_two_sided_p(10, 20, 0.5, 0.4);
+        let p_zero = exact_beta_binomial_two_sided_p(0, 20, 0.5, 0.4);
+        let p_twenty = exact_beta_binomial_two_sided_p(20, 20, 0.5, 0.4);
+        assert!((p_mid - 1.0).abs() < 1e-12 && p_zero < 0.2);
+        assert!((p_zero - ref_p(0, 20, 0.5, 0.4)).abs() < 1e-11);
+        assert!((p_zero - p_twenty).abs() < 1e-11);
+        // J-shaped (alpha = 0.2 < 1, beta = 3.8 > 1): doubled upper tail, no 2x FPR collapse.
+        for k in [0u32, 1, 5, 10, 20] {
+            let got = exact_beta_binomial_two_sided_p(k, 20, 0.05, 0.2);
+            let want = ref_p(k, 20, 0.05, 0.2);
+            assert!(
+                (got - want).abs() <= 1e-11 * want.max(1.0),
+                "k={k}: {got} vs {want}"
+            );
+        }
+        let upper_10: f64 = (10..=20)
+            .map(|x| fmath::exp(beta_binomial_log_pmf(x, 20, 0.2, 3.8)))
+            .sum();
+        assert!(
+            (exact_beta_binomial_two_sided_p(10, 20, 0.05, 0.2) - 2.0 * upper_10).abs() < 1e-11
+        );
     }
 }
