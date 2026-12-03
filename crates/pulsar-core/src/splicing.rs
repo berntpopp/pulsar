@@ -251,6 +251,8 @@ impl Default for SpliceTensorConfig {
     }
 }
 
+type JunctionEntry = (PackedJunctionKey, JunctionAcc);
+
 /// Thread-local lock-free splicing accumulator shard (zero atomics in alignment hot loop).
 #[derive(Debug)]
 pub struct SpliceTensorShard {
@@ -388,29 +390,49 @@ impl SpliceTensorShard {
         self.deltas.add((chrom_id, pos), val);
     }
 
-    /// Merge all of `other` into `self`, moving chromosomes whose deltas `self` lacks.
-    fn merge_from(&mut self, other: Self) {
-        self.merge_part_from(&other, 0, 1, false);
-        self.deltas.absorb(other.deltas);
-    }
-
-    /// Merge the junction keys with `key % parts == part` (and, if `with_deltas`, the deltas of
-    /// chromosomes with `chrom % parts == part`) into `self`, so disjoint partitions of
-    /// thread-local shards merge in parallel.
-    pub(crate) fn merge_part_from(
-        &mut self,
-        other: &Self,
-        part: u64,
-        parts: u64,
-        with_deltas: bool,
-    ) {
-        for (&k, &acc) in other.junctions.iter().filter(|(k, _)| k.0 % parts == part) {
+    fn add_junctions(&mut self, entries: impl IntoIterator<Item = JunctionEntry>) {
+        for (k, acc) in entries {
             let dst = self.junctions.entry(k).or_default();
             dst.split += acc.split;
             dst.h1_alt += acc.h1_alt;
             dst.h2_ref += acc.h2_ref;
         }
-        if with_deltas {
+    }
+
+    /// Merge all of `other` into `self`, moving chromosomes whose deltas `self` lacks.
+    fn merge_from(&mut self, other: Self) {
+        self.add_junctions(other.junctions);
+        self.deltas.absorb(other.deltas);
+    }
+
+    /// Drain junctions into `parts` buckets (`key % parts`) in one pass for parallel merges.
+    pub(crate) fn take_bucketed_junctions(&mut self, parts: u64) -> Vec<Vec<JunctionEntry>> {
+        let p = parts.max(1);
+        let mut buckets = vec![Vec::new(); usize::try_from(p).unwrap_or(1)];
+        for (k, acc) in std::mem::take(&mut self.junctions) {
+            buckets[usize::try_from(k.0 % p).unwrap_or(0)].push((k, acc));
+        }
+        buckets
+    }
+
+    /// Merge pre-bucketed `jx` and `other`'s deltas for `part` (`chrom % parts == part`).
+    pub(crate) fn merge_part_bucket(
+        &mut self,
+        other: &Self,
+        jx: &[JunctionEntry],
+        (part, parts): (u64, u64),
+    ) {
+        self.add_junctions(jx.iter().copied());
+        self.deltas.merge_part(&other.deltas, part, parts);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn merge_part_from(&mut self, other: &Self, part: u64, parts: u64, deltas: bool) {
+        let mut c = Self::new(other.cfg);
+        c.junctions = other.junctions.clone();
+        let b = &c.take_bucketed_junctions(parts)[usize::try_from(part).unwrap_or(0)];
+        self.add_junctions(b.iter().copied());
+        if deltas {
             self.deltas.merge_part(&other.deltas, part, parts);
         }
     }

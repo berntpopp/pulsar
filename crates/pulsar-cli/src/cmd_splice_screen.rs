@@ -1,4 +1,5 @@
 //! `pulsar splice-screen`: cohort aberrant-splicing screen over per-sample `--out-fraser` tables.
+// loc-allow: splice-screen CLI subcommand, FRASER/gzip cohort loader, streamed writer, and unit tests
 //! Gates by cohort size `N` (reported + `--panel` samples; H14 calibration, `results/v0.20_splice_screen.md`):
 //! `N >= 100` FDR calls (per-sample BY under bb-ae, pooled BH under loo-bb), `25 <= N < 100` top-k
 //! ranks per sample (not calls), `N < 25` refused.
@@ -9,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
@@ -20,6 +21,7 @@ use pulsar_core::splicing::{
     PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
 use pulsar_core::splicing_ae::SpliceAeConfig;
+use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::{PartialFile, write_output};
 use pulsar_io::retry_io::RetryIo;
 
@@ -122,7 +124,8 @@ pub(crate) fn screen_mode(n: usize) -> Result<Mode, CliError> {
 type Site = (u8, u32);
 
 /// One `--out-fraser` table as screen rows; site split sums are rebuilt from the sample's rows
-/// (the file has no per-site columns) and `u_nonsplit` goes to the donor side, as in H14.
+/// (the file has no per-site columns). When `u_donor` and `u_acceptor` columns are present they
+/// populate `unsplit_donor`/`unsplit_acceptor`; legacy files fall back to `(u_nonsplit, 0)`.
 fn parse_fraser_tsv(
     text: &str,
     chroms: &mut Vec<String>,
@@ -134,50 +137,78 @@ fn parse_fraser_tsv(
             .position(|h| *h == name)
             .ok_or_else(|| CliError::InvalidArgs(format!("fraser table lacks column '{name}'")))
     };
+    let split_u = head
+        .iter()
+        .position(|h| *h == "u_donor")
+        .zip(head.iter().position(|h| *h == "u_acceptor"));
+    let u_cols = match split_u {
+        Some((ud, ua)) => Ok((ud, Some(ua))),
+        None => col("u_nonsplit").map(|u| (u, None)),
+    }?;
     let cols = [
         col("chrom")?,
         col("donor_0b")?,
         col("acceptor_0b")?,
         col("strand")?,
         col("n_split")?,
-        col("u_nonsplit")?,
         col("jaccard")?,
     ];
     let mut rows = Vec::new();
     for line in lines.filter(|l| !l.is_empty()) {
-        let f: Vec<&str> = line.split('\t').collect();
-        let get = |i: usize| f.get(cols[i]).copied().unwrap_or_default();
-        let bad = |what: &str| CliError::InvalidArgs(format!("bad {what} in fraser row '{line}'"));
-        let chrom = chroms.iter().position(|c| c == get(0)).unwrap_or_else(|| {
-            chroms.push(get(0).to_owned());
-            chroms.len() - 1
-        });
-        let strand = match get(3) {
-            "+" => SpliceStrand::Forward,
-            "-" => SpliceStrand::Reverse,
-            _ => SpliceStrand::Unknown,
-        };
-        let chrom = u8::try_from(chrom).map_err(|_| bad("chrom (more than 256 contigs)"))?;
-        let num = |i: usize, what: &str| get(i).parse::<u32>().map_err(|_| bad(what));
-        let key =
-            PackedJunctionKey::new(chrom, num(1, "donor_0b")?, num(2, "acceptor_0b")?, strand)
-                .ok_or_else(|| bad("junction coordinates"))?;
-        rows.push(Fraser2JaccardRow {
-            key,
-            split_count: num(4, "n_split")?,
-            h1_alt_count: 0,
-            h2_ref_count: 0,
-            donor_split_sum: 0,
-            acceptor_split_sum: 0,
-            unsplit_donor: num(5, "u_nonsplit")?,
-            unsplit_acceptor: 0,
-            jaccard: get(6).parse().map_err(|_| bad("jaccard"))?,
-        });
+        rows.push(parse_fraser_row(line, &cols, u_cols, chroms)?);
     }
     rows.sort_unstable_by_key(|r| r.key);
     rows.dedup_by_key(|r| r.key);
     fill_site_sums(&mut rows);
     Ok(rows)
+}
+
+fn parse_fraser_row(
+    line: &str,
+    cols: &[usize; 6],
+    u_cols: (usize, Option<usize>),
+    chroms: &mut Vec<String>,
+) -> Result<Fraser2JaccardRow, CliError> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let at = |idx: usize| f.get(idx).copied().unwrap_or_default();
+    let bad = |what: &str| CliError::InvalidArgs(format!("bad {what} in fraser row '{line}'"));
+    let chr_name = at(cols[0]);
+    let chrom = chroms
+        .iter()
+        .position(|c| c == chr_name)
+        .unwrap_or_else(|| {
+            chroms.push(chr_name.to_owned());
+            chroms.len() - 1
+        });
+    let strand = match at(cols[3]) {
+        "+" => SpliceStrand::Forward,
+        "-" => SpliceStrand::Reverse,
+        _ => SpliceStrand::Unknown,
+    };
+    let chrom = u8::try_from(chrom).map_err(|_| bad("chrom (more than 256 contigs)"))?;
+    let u32_at = |idx: usize, what: &str| at(idx).parse::<u32>().map_err(|_| bad(what));
+    let key = PackedJunctionKey::new(
+        chrom,
+        u32_at(cols[1], "donor_0b")?,
+        u32_at(cols[2], "acceptor_0b")?,
+        strand,
+    )
+    .ok_or_else(|| bad("junction coordinates"))?;
+    let (unsplit_donor, unsplit_acceptor) = match u_cols {
+        (ud, Some(ua)) => (u32_at(ud, "u_donor")?, u32_at(ua, "u_acceptor")?),
+        (u_non, None) => (u32_at(u_non, "u_nonsplit")?, 0),
+    };
+    Ok(Fraser2JaccardRow {
+        key,
+        split_count: u32_at(cols[4], "n_split")?,
+        h1_alt_count: 0,
+        h2_ref_count: 0,
+        donor_split_sum: 0,
+        acceptor_split_sum: 0,
+        unsplit_donor,
+        unsplit_acceptor,
+        jaccard: at(cols[5]).parse().map_err(|_| bad("jaccard"))?,
+    })
 }
 
 fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
@@ -425,8 +456,14 @@ fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
     let mut cohort = Vec::with_capacity(a.samples.len() + a.panel.len());
     for (_, path) in a.samples.iter().chain(&a.panel) {
         let at = path.display();
-        let text =
-            fs::read_to_string(path).map_err(|e| io::Error::new(e.kind(), format!("{at}: {e}")))?;
+        let mut reader = open_maybe_gzip(path)?;
+        let mut text = String::new();
+        reader
+            .read_to_string(&mut text)
+            .map_err(|source| IoError::File {
+                path: path.clone(),
+                source,
+            })?;
         cohort.push(parse_fraser_tsv(&text, &mut chroms).map_err(|e| match e {
             CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
             other => other,
@@ -662,6 +699,68 @@ mod tests {
             "a failed write leaves no output"
         );
         assert!(!dir.join("o.tsv.gz.partial").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fraser_tsv_round_trips_u_donor_u_acceptor_falls_back_and_reads_gz() {
+        let key = PackedJunctionKey::new(0, 100, 250, SpliceStrand::Forward).expect("key");
+        let outlier = Fraser2CohortOutlier {
+            sample_idx: 0,
+            row: Fraser2JaccardRow {
+                key,
+                split_count: 20,
+                h1_alt_count: 0,
+                h2_ref_count: 0,
+                donor_split_sum: 20,
+                acceptor_split_sum: 20,
+                unsplit_donor: 6,
+                unsplit_acceptor: 9,
+                jaccard: 20.0 / 35.0,
+            },
+            total_denom: 35,
+            cohort_mean_jaccard: 0.5,
+            delta_jaccard: 0.0,
+            z_score: 0.0,
+            p_value: 1.0,
+            padj_fdr: 1.0,
+        };
+        let contig = pulsar_io::fasta::FastaContig {
+            name: "chr1".into(),
+            seq: b"ACGT".to_vec(),
+        };
+        let recs = pulsar_io::ga4gh::build_fraser2_records("S1", &[contig], &[outlier], &[]);
+        let tsv = pulsar_io::ga4gh::format_fraser2_tsv(&recs);
+
+        let mut chroms = Vec::new();
+        let parsed = parse_fraser_tsv(&tsv, &mut chroms).expect("round-trip parse");
+        assert_eq!(
+            (parsed[0].unsplit_donor, parsed[0].unsplit_acceptor),
+            (6, 9)
+        );
+
+        let legacy = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
+                      chr1\t100\t250\t+\t20\t15\t0.571429\n";
+        let leg = parse_fraser_tsv(legacy, &mut Vec::new()).expect("legacy parse");
+        assert_eq!((leg[0].unsplit_donor, leg[0].unsplit_acceptor), (15, 0));
+
+        let dir = std::env::temp_dir().join(format!("pulsar_ss_gz_in_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let gz_p = dir.join("s1.fraser.tsv.gz");
+        assert!(with_output(&gz_p, |w| w.write_all(tsv.as_bytes())).is_ok());
+        let args = SpliceScreenArgs {
+            samples: vec![("S1".into(), gz_p)],
+            panel: Vec::new(),
+            out: dir.join("out.tsv"),
+            top_k: 10,
+            all: false,
+            bb_ae: None,
+        };
+        let (cohort, _) = load_cohort(&args).expect("load gzipped fraser tsv");
+        assert_eq!(
+            (cohort[0][0].unsplit_donor, cohort[0][0].unsplit_acceptor),
+            (6, 9)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

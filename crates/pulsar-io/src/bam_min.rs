@@ -2,11 +2,12 @@
 //! Decompresses BGZF streams and groups primary mates by `(qname, chrom_id)`.
 // loc-allow: minimal binary BAM reader, writer, and coordinate sorting
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
-use flate2::{Compression, Crc, read::MultiGzDecoder, write::DeflateEncoder};
+use flate2::{Compress, Compression, Crc, FlushCompress, Status, read::MultiGzDecoder};
 use pulsar_core::aligner::MateAlignment;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
@@ -378,17 +379,49 @@ fn read_u32_le(rdr: &mut impl Read) -> io::Result<u32> {
     rdr.read_exact(&mut b).map(|()| u32::from_le_bytes(b))
 }
 
+thread_local! {
+    static BGZF_COMPRESS: RefCell<Compress> =
+        RefCell::new(Compress::new(Compression::default(), false));
+}
+
+fn deflate_into(uncompressed: &[u8], blk: &mut Vec<u8>) -> io::Result<()> {
+    BGZF_COMPRESS.with(|cell| {
+        let mut comp = cell.borrow_mut();
+        comp.reset();
+        loop {
+            let off = usize::try_from(comp.total_in()).unwrap_or(uncompressed.len());
+            let prev_len = blk.len();
+            match comp
+                .compress_vec(&uncompressed[off..], blk, FlushCompress::Finish)
+                .map_err(io::Error::other)?
+            {
+                Status::StreamEnd => return Ok(()),
+                Status::Ok | Status::BufError => {
+                    let extra = uncompressed.len().saturating_sub(off).max(4_096);
+                    let stalled = blk.len() == prev_len
+                        && usize::try_from(comp.total_in()).unwrap_or(0) == off;
+                    let grow = if stalled {
+                        (blk.capacity() - blk.len()).saturating_add(extra)
+                    } else {
+                        extra
+                    };
+                    blk.reserve(grow);
+                }
+            }
+        }
+    })
+}
+
 /// Compress an uncompressed `<= 65,280`-byte slice into a single RFC 1952 `BGZF` block via `zlib-rs`.
 pub fn compress_bgzf_block(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
     if uncompressed.len() > 65_280 {
         return Err(io::Error::new(ErrorKind::InvalidInput, "BGZF > 65,280 B"));
     }
-    let mut blk = Vec::with_capacity((uncompressed.len() >> 1) + 64);
+    let mut blk = Vec::with_capacity((uncompressed.len() >> 1) + 82);
     blk.extend_from_slice(&[
         0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0x00, 0xff, 0x06, 0x00, b'B', b'C', 0x02, 0x00, 0, 0,
     ]);
-    let mut enc = DeflateEncoder::new(&mut blk, Compression::default());
-    enc.write_all(uncompressed).and_then(|()| enc.finish())?;
+    deflate_into(uncompressed, &mut blk)?;
     let mut crc = Crc::new();
     crc.update(uncompressed);
     blk.extend_from_slice(&crc.sum().to_le_bytes());
@@ -1018,6 +1051,66 @@ mod tests {
             (obs.junctions[0].donor_pos, obs.junctions[0].acceptor_pos),
             (101, 201)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compress_bgzf_block_matches_fresh_deflate_encoder_byte_for_byte() -> io::Result<()> {
+        use flate2::write::DeflateEncoder;
+
+        fn ref_bgzf(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
+            let mut blk = Vec::with_capacity((uncompressed.len() >> 1) + 64);
+            blk.extend_from_slice(&[
+                0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0x00, 0xff, 0x06, 0x00, b'B', b'C', 0x02, 0x00,
+                0, 0,
+            ]);
+            let mut enc = DeflateEncoder::new(&mut blk, Compression::default());
+            enc.write_all(uncompressed).and_then(|()| enc.finish())?;
+            let mut crc = Crc::new();
+            crc.update(uncompressed);
+            blk.extend_from_slice(&crc.sum().to_le_bytes());
+            #[expect(clippy::cast_possible_truncation, reason = "BGZF block <= 65280 B")]
+            blk.extend_from_slice(&(uncompressed.len() as u32).to_le_bytes());
+            #[expect(clippy::cast_possible_truncation, reason = "total BGZF block <= 65536")]
+            let bsize = (blk.len() - 1) as u16;
+            blk[16..18].copy_from_slice(&bsize.to_le_bytes());
+            Ok(blk)
+        }
+
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut pseudo_random = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 56) as u8
+                })
+                .collect()
+        };
+        let blocks: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"A".to_vec(),
+            b"ACGTACGTACGT".repeat(100),
+            (0..32_768).map(|i| b"ACGTN"[i % 5]).collect(),
+            b"BAM\x01@HD\tVN:1.6\tSO:coordinate\n".repeat(2_000),
+            pseudo_random(1_024),
+            pseudo_random(65_280),
+            b"ACGT".repeat(16_320),
+        ];
+        // Run twice consecutively on the same thread to exercise `Compress::reset()` across blocks.
+        for round in 0..2 {
+            for (idx, payload) in blocks.iter().enumerate() {
+                let got = compress_bgzf_block(payload)?;
+                let want = ref_bgzf(payload)?;
+                assert_eq!(
+                    got,
+                    want,
+                    "round {round} block {idx} (len {})",
+                    payload.len()
+                );
+            }
+        }
         Ok(())
     }
 }

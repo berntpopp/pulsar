@@ -8,7 +8,9 @@ use crate::aligner_long_split::{fill_intron_gaps, snap_or_refine_single_intron};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
 const MIN_INTRON_BP: u32 = 50;
-const DP_LOOKBACK: usize = 64;
+const DP_MIN_LOOKBACK: usize = 64;
+const DP_LOOKBACK: usize = 256;
+const DP_STAGNATION: usize = 25;
 const XDROP_EXT_CUTOFF: i32 = 18;
 /// Length of an index syncmer seed anchor.
 pub(crate) const INDEX_SEED_LEN: u8 = 21;
@@ -74,12 +76,19 @@ fn dp_collinear_chain(
     for i in 0..n {
         dp[i] = anchor_weight(anchors[i]) + if anchors[i].is_vwin { VWIN_BONUS } else { 0 };
         let lo = i.saturating_sub(DP_LOOKBACK);
-        for j in lo..i {
+        let mut stagnant = 0usize;
+        for j in (lo..i).rev() {
             if let Some(delta) = score_anchor_transition(chr, anchors[j], anchors[i], cfg) {
                 let cand = dp[j] + delta;
                 if cand > dp[i] {
                     dp[i] = cand;
                     prev[i] = j;
+                    stagnant = 0;
+                } else if i - j >= DP_MIN_LOOKBACK {
+                    stagnant += 1;
+                    if stagnant >= DP_STAGNATION {
+                        break;
+                    }
                 }
             }
         }
@@ -631,6 +640,13 @@ mod tests {
             dp_collinear_chain(&IndexedChrom::default(), &anchors, &AlignConfig::default())
                 .unwrap_or_default();
         assert_eq!(chain, anchors);
+        // #394: DP_LOOKBACK = 256 bridges > 64 intervening non-collinear repeat anchors.
+        let mut wide = vec![a(0, 1_000)];
+        wide.extend((0..80u32).map(|k| a(100 + k, 9_000 - k)));
+        wide.push(a(250, 2_250));
+        let (c2, _) = dp_collinear_chain(&IndexedChrom::default(), &wide, &AlignConfig::default())
+            .unwrap_or_default();
+        assert_eq!(c2, [a(0, 1_000), a(250, 2_250)]);
     }
     #[test]
     fn rescue_5p_3p_7bp_overhangs_and_truncate_dangling_terminal_junction() {

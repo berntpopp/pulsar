@@ -9,7 +9,9 @@ use crate::aligner_long_chain::best_shifted_matches;
 use crate::aligner_long_nw::banded_spliced_nw;
 use crate::splice_motif::{canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
-use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
+use crate::splicing::{
+    AlignedSpan, CandidateJunction, HaplotypeTag, SpliceStrand, classify_intron_motif,
+};
 
 /// Standard BAM CIGAR op code `0` (`M`: alignment match / sequence match or mismatch).
 pub const CIGAR_OP_M: u32 = 0;
@@ -537,6 +539,17 @@ pub fn format_long_sam_record_into(
         out,
         "\tNM:i:{nm}\tAS:i:{sc}\tXS:A:{xs}\tNH:i:{nh_v}\tHI:i:{hi_v}\ttp:A:{tp}"
     );
+    let hp: u8 = match aln.haplotype {
+        HaplotypeTag::AltH1 => 1,
+        HaplotypeTag::RefH2 => 2,
+        HaplotypeTag::Unknown => 0,
+    };
+    if hp > 0 {
+        let _ = write!(out, "\tHP:i:{hp}");
+        if aln.phase_set > 0 {
+            let _ = write!(out, "\tPS:i:{}", aln.phase_set);
+        }
+    }
 }
 
 fn append_oriented_seq(out: &mut String, seq: &[u8], is_rc: bool) {
@@ -715,5 +728,34 @@ mod tests {
                 assert_eq!(got, want, "raw={raw:?} is_rc={is_rc}");
             }
         }
+    }
+
+    #[test]
+    fn format_long_sam_emits_hp_and_ps_tags_when_phased() {
+        let mut aln = LongReadAlignment {
+            start: 100,
+            end: 110,
+            q_end: 10,
+            cigar: vec![encode_cigar_op(10, CIGAR_OP_M)],
+            spans: vec![AlignedSpan::new(100, 110, 10)],
+            haplotype: HaplotypeTag::AltH1,
+            phase_set: 101,
+            ..LongReadAlignment::default()
+        };
+        let sam = format_long_sam_record("r1", b"ACGTACGTAC", &[], &aln, "chr1", 1, 1);
+        assert!(sam.ends_with("\tHP:i:1\tPS:i:101"), "{sam}");
+        aln.haplotype = HaplotypeTag::RefH2;
+        let sam2 = format_long_sam_record("r2", b"ACGTACGTAC", &[], &aln, "chr1", 1, 1);
+        assert!(sam2.ends_with("\tHP:i:2\tPS:i:101"), "{sam2}");
+        aln.phase_set = 0;
+        let sam3 = format_long_sam_record("r3", b"ACGTACGTAC", &[], &aln, "chr1", 1, 1);
+        assert!(
+            sam3.ends_with("\tHP:i:2") && !sam3.contains("PS:i:"),
+            "{sam3}"
+        );
+        aln.haplotype = HaplotypeTag::Unknown;
+        aln.phase_set = 101;
+        let sam4 = format_long_sam_record("r4", b"ACGTACGTAC", &[], &aln, "chr1", 1, 1);
+        assert!(!sam4.contains("HP:i:") && !sam4.contains("PS:i:"), "{sam4}");
     }
 }

@@ -531,46 +531,53 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     alignments: &[Option<LongReadAlignment>],
     cfg: &AlignConfig,
 ) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
+    detect_fusions_and_circrna_with_spans(index, reads, alignments, cfg, None)
+}
+
+/// Stage 4 with optional per-chrom sorted transcript spans (`(start_0b, end_0b)`):
+/// when spans are available for a contig, `circRNA` requires a single span covering both
+/// breakpoints, and same-strand `< 500 kb` splits in distinct spans are accepted as fusions.
+#[must_use]
+pub fn detect_fusions_and_circrna_with_spans<S: AsRef<[u8]> + Sync>(
+    index: &VariantSplicedIndex,
+    reads: &[S],
+    alignments: &[Option<LongReadAlignment>],
+    cfg: &AlignConfig,
+    tx_spans: Option<&[Vec<(u32, u32)>]>,
+) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
     // Partners are annotated genes: without the annotation bonus a spliced partner segment loses
     // to its processed pseudogene or falls below the `MAPQ` 20 gate (RPS27, #364/#365); for the same
     // reason no annotation-blind second opinion (it lost 2 B7 cDNA fusions, #365).
     let mut cfg = *cfg;
     cfg.junction.neutral_rank = false;
-    let cfg = &cfg;
     let opts = LongCoreOpts {
         emit_cigar: false,
         second_opinion: false,
     };
-    let supp_hits: Vec<(usize, usize, usize, bool, LongReadAlignment)> = reads
+    let supp_hits: Vec<_> = reads
         .par_iter()
         .zip(alignments.par_iter())
         .enumerate()
         .filter_map(|(r_idx, (read, aln_opt))| {
-            let (aln, r_len) = (aln_opt.as_ref()?, read.as_ref().len());
-            let (q_start, q_end) = aln_query_bounds(aln, r_len);
-            let rem_tail = r_len.saturating_sub(q_end);
-            if q_end.saturating_sub(q_start) + 45 >= r_len || (rem_tail < 35 && q_start < 35) {
-                return None;
-            }
-            let _chr = index.chroms.get(usize::from(aln.chrom_id))?;
-            let seq = orient_seq(read.as_ref(), aln.is_rc);
-            let (sub_seq, split_q, is_head) = if !is_low_complexity_tail(&seq[q_end..]) {
-                (&seq[q_end..], q_end, false)
-            } else if !is_low_complexity_tail(&seq[..q_start]) {
-                (&seq[..q_start], q_start, true)
-            } else {
-                return None;
-            };
-            align_long_read_core(index, sub_seq, cfg, opts)
-                .map(|sub_aln| (r_idx, split_q, seq.len(), is_head, sub_aln))
+            align_best_clip(index, read.as_ref(), aln_opt.as_ref()?, &cfg, opts)
+                .map(|(split_q, len, is_head, sub)| (r_idx, split_q, len, is_head, sub))
         })
         .collect();
 
     let (mut fusions, mut bsj_counts) = (Vec::new(), FxHashMap::default());
     for &(r_idx, split_q, seq_len, is_head, ref sub) in &supp_hits {
         if let Some(aln) = alignments.get(r_idx).and_then(Option::as_ref) {
+            let spans = tx_spans
+                .and_then(|s| s.get(usize::from(aln.chrom_id)))
+                .map_or(&[][..], Vec::as_slice);
             let m = (r_idx, split_q, seq_len, is_head);
-            classify_supplementary_split(index, m, (aln, sub), (&mut fusions, &mut bsj_counts));
+            classify_supplementary_split(
+                index,
+                spans,
+                m,
+                (aln, sub),
+                (&mut fusions, &mut bsj_counts),
+            );
         }
     }
     let mut circ_rnas: Vec<_> = bsj_counts
@@ -587,6 +594,57 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
     (fusions, circ_rnas)
 }
 
+fn align_best_clip(
+    index: &VariantSplicedIndex,
+    raw_read: &[u8],
+    aln: &LongReadAlignment,
+    cfg: &AlignConfig,
+    opts: LongCoreOpts,
+) -> Option<(usize, usize, bool, LongReadAlignment)> {
+    let r_len = raw_read.len();
+    let (q_start, q_end) = aln_query_bounds(aln, r_len);
+    let rem_tail = r_len.saturating_sub(q_end);
+    if q_end.saturating_sub(q_start) + 45 >= r_len || (rem_tail < 35 && q_start < 35) {
+        return None;
+    }
+    let _chr = index.chroms.get(usize::from(aln.chrom_id))?;
+    let seq = orient_seq(raw_read, aln.is_rc);
+    let (tail, head) = (
+        (&seq[q_end..], q_end, false),
+        (&seq[..q_start], q_start, true),
+    );
+    let order = if q_start > rem_tail {
+        [head, tail]
+    } else {
+        [tail, head]
+    };
+    order.into_iter().find_map(|(sub_seq, split_q, is_head)| {
+        (!is_low_complexity_tail(sub_seq))
+            .then(|| align_long_read_core(index, sub_seq, cfg, opts))
+            .flatten()
+            .filter(|s| s.mapq >= 20)
+            .map(|sub| (split_q, seq.len(), is_head, sub))
+    })
+}
+
+fn span_relation(spans: &[(u32, u32)], a: u32, b: u32) -> (bool, bool, bool) {
+    if spans.is_empty() {
+        return (false, false, false);
+    }
+    let in_span = |p: u32| {
+        let hi = spans.partition_point(|&(s, _)| s <= p);
+        spans[..hi].iter().any(|&(_, e)| p <= e)
+    };
+    let (in_a, in_b) = (in_span(a), in_span(b));
+    let (lo, hi_p) = (a.min(b), a.max(b));
+    let same = in_a
+        && in_b
+        && spans[..spans.partition_point(|&(s, _)| s <= lo)]
+            .iter()
+            .any(|&(_, e)| hi_p <= e);
+    (same, !same && in_a && in_b, in_a || in_b)
+}
+
 type SplitOut<'a> = (
     &'a mut Vec<FusionCandidate>,
     &'a mut FxHashMap<(u8, u32, u32, SpliceStrand), u32>,
@@ -594,16 +652,17 @@ type SplitOut<'a> = (
 
 pub(crate) fn classify_supplementary_split(
     index: &VariantSplicedIndex,
+    chrom_spans: &[(u32, u32)],
     (r_idx, split_q, seq_len, is_head): (usize, usize, usize, bool),
     (primary, supp): (&LongReadAlignment, &LongReadAlignment),
     (fusions, bsj_counts): SplitOut<'_>,
 ) {
-    let (sub_len, qe) = (
-        [seq_len - split_q, split_q][usize::from(is_head)],
-        supp.q_end as usize,
-    );
+    let sub_len = [seq_len - split_q, split_q][usize::from(is_head)];
     let m = (supp.q_end.saturating_sub(supp.q_start) as usize).max(1);
-    let supp_lead = [supp.q_start as usize, sub_len.saturating_sub(qe)][usize::from(supp.is_rc)];
+    let supp_lead = [
+        supp.q_start as usize,
+        sub_len.saturating_sub(supp.q_end as usize),
+    ][usize::from(supp.is_rc)];
     let split_gap = [supp_lead, sub_len.saturating_sub(supp_lead + m)][usize::from(is_head)];
     if supp.mapq < 20 || split_gap > 30 {
         return;
@@ -613,10 +672,14 @@ pub(crate) fn classify_supplementary_split(
         ((primary, primary.is_rc), (supp, actual_supp_rc)),
         ((supp, actual_supp_rc), (primary, primary.is_rc)),
     ][usize::from(is_head)];
-    if supp.chrom_id == primary.chrom_id
-        && !supp.is_rc
+    let bp_supp = [supp.start, supp.end][usize::from(supp.is_rc != is_head)];
+    let (bp_a, bp_b) = [(primary.end, bp_supp), (bp_supp, primary.start)][usize::from(is_head)];
+    let same_cs = supp.chrom_id == primary.chrom_id && !supp.is_rc;
+    let (same_span, distinct_spans, any_in_span) = span_relation(chrom_spans, bp_a, bp_b);
+    if same_cs
         && s3.start <= s5.start
         && s5.end.saturating_sub(s3.start) <= 100_000
+        && (chrom_spans.is_empty() || same_span || !any_in_span)
     {
         let st = primary
             .junctions
@@ -628,15 +691,12 @@ pub(crate) fn classify_supplementary_split(
             .or_insert(0) += 1;
         return;
     }
-    let bp_supp = [supp.start, supp.end][usize::from(supp.is_rc != is_head)];
-    let (bp_a, bp_b) = [(primary.end, bp_supp), (bp_supp, primary.start)][usize::from(is_head)];
-    // Junction ends in the primary-forward frame (the supplementary may be reverse-complemented).
     let (p_end, s_end) = (
         (primary.chrom_id, [bp_a, bp_b][usize::from(is_head)], false),
         (supp.chrom_id, bp_supp, supp.is_rc),
     );
     let (end_a, end_b) = [(p_end, s_end), (s_end, p_end)][usize::from(is_head)];
-    if (supp.chrom_id != primary.chrom_id || supp.is_rc || bp_b.abs_diff(bp_a) > 500_000)
+    if (!same_cs || distinct_spans || bp_b.abs_diff(bp_a) > 500_000)
         && !partner_flanks_similar(index, end_a, end_b)
     {
         let lead = [split_q, 0][usize::from(is_head)] + supp_lead;
@@ -696,6 +756,22 @@ mod tests {
     use super::*;
     use crate::aligner::{IndexContig, IndexTranscript};
 
+    type SplitRes = (
+        Vec<FusionCandidate>,
+        FxHashMap<(u8, u32, u32, SpliceStrand), u32>,
+    );
+
+    fn run_split(
+        idx: &VariantSplicedIndex,
+        spans: &[(u32, u32)],
+        meta: (usize, usize, usize, bool),
+        pair: (&LongReadAlignment, &LongReadAlignment),
+    ) -> SplitRes {
+        let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
+        classify_supplementary_split(idx, spans, meta, pair, (&mut fus, &mut bsj));
+        (fus, bsj)
+    }
+
     #[test]
     fn pwm_symmetry_annotated_4bp_microexon_multipass_circrna_and_inverted_supp() {
         let mut fwd = vec![b'C'; 200];
@@ -719,24 +795,19 @@ mod tests {
         }];
         let idx = VariantSplicedIndex::build(&c1, &[], &tx);
         let seq = [&r[900..1000], &r[2000..2004], &r[3000..3100]].concat();
-        let (spans, junctions) = (
-            vec![
-                AlignedSpan::new(900, 1000, 100),
-                AlignedSpan::new(3000, 3100, 100),
-            ],
-            vec![CandidateJunction::new(1000, 3000, 100, 100, st)],
-        );
+        let spans = vec![
+            AlignedSpan::new(900, 1000, 100),
+            AlignedSpan::new(3000, 3100, 100),
+        ];
         let aln = LongReadAlignment {
             spans,
-            junctions,
+            junctions: vec![CandidateJunction::new(1000, 3000, 100, 100, st)],
             ..Default::default()
         };
         assert_eq!(
             find_read_microexon(&idx.chroms[0], &seq, &aln)[0].2,
             (2000, 2004)
         );
-
-        // Test microexon strand filtering (issue #302): opposite strand should not match
         let rev_tx = [IndexTranscript {
             chrom_id: 0,
             strand: SpliceStrand::Reverse,
@@ -745,22 +816,149 @@ mod tests {
         let rev_idx = VariantSplicedIndex::build(&c1, &[], &rev_tx);
         assert_eq!(find_read_microexon(&rev_idx.chroms[0], &seq, &aln), vec![]);
 
-        let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
         let (mut p, mut c2, mut inv) = (aln.clone(), aln.clone(), aln);
         (p.start, p.end, c2.start, c2.end, c2.q_end) = (1000, 1500, 1000, 1400, 400);
-        classify_supplementary_split(&idx, (0, 500, 900, false), (&p, &c2), (&mut fus, &mut bsj));
+        let (_, bsj) = run_split(&idx, &[], (0, 500, 900, false), (&p, &c2));
         assert_eq!(bsj.get(&(0, 1500, 1000, st)), Some(&1));
-        inv.chrom_id = 1;
-        inv.is_rc = true;
-        inv.start = 2000;
-        inv.end = 2140;
-        inv.q_start = 10;
-        inv.q_end = 150;
-        classify_supplementary_split(&idx, (0, 400, 560, false), (&p, &inv), (&mut fus, &mut bsj));
+        (inv.chrom_id, inv.is_rc, inv.start, inv.end) = (1, true, 2000, 2140);
+        (inv.q_start, inv.q_end) = (10, 150);
+        let (fus, _) = run_split(&idx, &[], (0, 400, 560, false), (&p, &inv));
         assert_eq!(
             (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
             (1500, 2140)
         );
         assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,"));
+    }
+
+    /// #395: with per-chrom transcript spans, accept < 500 kb same-strand clinical fusions
+    /// (DNAJB1-PRKACA-like 400 kb del, FGFR3-TACC3-like 70 kb tandem dup) across distinct spans,
+    /// while classifying back-splices inside a single span as circRNA.
+    #[test]
+    fn transcript_spans_separate_clinical_fusions_from_circrna() {
+        let mut x = 0x517C_C1B7_2722_0A95u64;
+        let seq: Vec<u8> = (0..450_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x & 3) as usize]
+            })
+            .collect();
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq,
+            }],
+            &[],
+            &[],
+        );
+        let mk = |start: u32, end: u32| LongReadAlignment {
+            start,
+            end,
+            q_end: end - start,
+            mapq: 60,
+            ..Default::default()
+        };
+        let spans = [(10_000, 20_000), (80_000, 90_000), (410_000, 420_000)];
+        // 1. DNAJB1-PRKACA-like 400 kb deletion across distinct spans (10-20k -> 410-420k).
+        let (fus, bsj) = run_split(
+            &idx,
+            &spans,
+            (0, 500, 900, false),
+            (&mk(12_000, 12_500), &mk(412_000, 412_400)),
+        );
+        assert_eq!((fus.len(), bsj.len()), (1, 0));
+        assert_eq!(
+            (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
+            (12_500, 412_000)
+        );
+        // 2. FGFR3-TACC3-like 70 kb tandem duplication (80-90k -> 10-20k; s3 < s5, <= 100 kb).
+        let (fus, bsj) = run_split(
+            &idx,
+            &spans,
+            (1, 500, 900, false),
+            (&mk(82_000, 82_500), &mk(12_000, 12_400)),
+        );
+        assert_eq!((fus.len(), bsj.len()), (1, 0));
+        assert_eq!(
+            (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
+            (82_500, 12_000)
+        );
+        // 3. True same-gene circRNA (both breakpoints inside 10_000..=20_000).
+        let (fus, bsj) = run_split(
+            &idx,
+            &spans,
+            (2, 500, 900, false),
+            (&mk(15_000, 15_500), &mk(12_000, 12_400)),
+        );
+        assert_eq!((fus.len(), bsj.len()), (0, 1));
+        assert_eq!(
+            bsj.get(&(0, 15_500, 12_000, SpliceStrand::Forward)),
+            Some(&1)
+        );
+    }
+
+    /// #395: longer non-low-complexity clip is aligned first (5' vs 3'), falling back to the
+    /// shorter clip if the longer one fails to map with `MAPQ >= 20`.
+    #[test]
+    fn clip_selector_prefers_longer_clip_and_falls_back_on_unmapped() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut mk_seq = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    b"ACGT"[(x & 3) as usize]
+                })
+                .collect()
+        };
+        let (c1, c2) = (mk_seq(2_000), mk_seq(2_000));
+        let idx = VariantSplicedIndex::build(
+            &[
+                IndexContig {
+                    name: "chr1".into(),
+                    seq: c1.clone(),
+                },
+                IndexContig {
+                    name: "chr2".into(),
+                    seq: c2.clone(),
+                },
+            ],
+            &[],
+            &[],
+        );
+        let junk_3p = mk_seq(45); // non-low-complexity 3' clip that does not map
+        let read = [&c2[400..700], &c1[500..1_000], &junk_3p[..]].concat();
+        let pri = LongReadAlignment {
+            chrom_id: 0,
+            start: 500,
+            end: 1_000,
+            q_start: 300,
+            q_end: 800,
+            mapq: 60,
+            spans: vec![AlignedSpan::new(500, 1_000, 500)],
+            ..Default::default()
+        };
+        let (fus, _) =
+            detect_fusions_and_circrna(&idx, &[read], &[Some(pri)], &AlignConfig::default());
+        assert_eq!(fus.len(), 1);
+        assert_eq!((fus[0].chrom_a, fus[0].chrom_b), (1, 0));
+        // Fallback: longer 5' clip (200 bp) is unmapped junk -> falls back to shorter 3' clip (120 bp).
+        let read2 = [&mk_seq(200)[..], &c1[500..1_000], &c2[800..920]].concat();
+        let pri2 = LongReadAlignment {
+            chrom_id: 0,
+            start: 500,
+            end: 1_000,
+            q_start: 200,
+            q_end: 700,
+            mapq: 60,
+            spans: vec![AlignedSpan::new(500, 1_000, 500)],
+            ..Default::default()
+        };
+        let (fus2, _) =
+            detect_fusions_and_circrna(&idx, &[read2], &[Some(pri2)], &AlignConfig::default());
+        assert_eq!(fus2.len(), 1);
+        assert_eq!((fus2[0].chrom_a, fus2[0].chrom_b), (0, 1));
     }
 }

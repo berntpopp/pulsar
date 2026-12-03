@@ -649,7 +649,8 @@ fn v13_near_best_mapq_vwin_indel_and_span6_slot() {
     )
     .0
     .unwrap();
-    assert_eq!((m_nb.nh, m_nb.mapq()), (2, 3));
+    // #393: exact-edit-distance tie gate no longer penalizes a unique 0-edit hit for a 1-edit copy.
+    assert_eq!((m_nb.nh, m_nb.mapq()), (1, 60));
 
     let v_indel = [&seq[2_430..2_465], &seq[2_468..2_500], &seq[4_100..4_153]].concat();
     let mv = align_pair_mates(

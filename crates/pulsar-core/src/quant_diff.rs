@@ -16,7 +16,7 @@ use crate::splicing::{Fraser2JaccardRow, SpliceStrand};
 use crate::stats::benjamini_hochberg_fdr;
 pub(crate) use crate::stats::student_t_two_sided_p;
 
-const MIN_NON_OVERLAP_DIST_BP: u32 = 300;
+pub(crate) const MIN_NON_OVERLAP_DIST_BP: u32 = 300;
 const MIN_PSEUDOEXON_LEN: u32 = 15;
 const MAX_PSEUDOEXON_LEN: u32 = 300;
 const MIN_ASE_DEPTH: u32 = 5;
@@ -248,21 +248,27 @@ pub(crate) fn finalize_vcf_variant_calls(
         .collect()
 }
 
-fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)]) -> (u32, u32) {
+fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)], min_dist: u32) -> (u32, u32) {
     sites.sort_unstable_by_key(|&(pos, h1, h2)| (pos, core::cmp::Reverse(h1 + h2)));
+    if min_dist == u32::MAX {
+        return sites
+            .iter()
+            .copied()
+            .max_by_key(|&(pos, h1, h2)| (h1 + h2, h1.abs_diff(h2), core::cmp::Reverse(pos)))
+            .map_or((0, 0), |(_, h1, h2)| (h1, h2));
+    }
     let (mut tot_h1, mut tot_h2, mut idx) = (0u32, 0u32, 0usize);
     while idx < sites.len() {
         let (anchor_pos, (mut best_pos, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
         idx += 1;
-        while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(MIN_NON_OVERLAP_DIST_BP)
-        {
+        while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(min_dist) {
             let (pos, h1, h2) = sites[idx];
             if (h1 + h2, h1.abs_diff(h2)) > (best_h1 + best_h2, best_h1.abs_diff(best_h2)) {
                 (best_pos, best_h1, best_h2) = (pos, h1, h2);
             }
             idx += 1;
         }
-        while idx < sites.len() && sites[idx].0.saturating_sub(best_pos) < MIN_NON_OVERLAP_DIST_BP {
+        while idx < sites.len() && sites[idx].0.saturating_sub(best_pos) < min_dist {
             idx += 1;
         }
         (tot_h1, tot_h2) = (tot_h1 + best_h1, tot_h2 + best_h2);
@@ -276,6 +282,24 @@ pub(crate) fn accumulate_combined_ase(
     index: &GeneQuantIndex,
     jaccard_rows: &[Fraser2JaccardRow],
     variant_calls: &[CalledVariant],
+) -> Vec<(u32, u32)> {
+    accumulate_combined_ase_with_spacing(
+        index,
+        jaccard_rows,
+        variant_calls,
+        MIN_NON_OVERLAP_DIST_BP,
+    )
+}
+
+/// Combine phased exonic [`CalledVariant`] counts and splice-junction `ASE` counts per gene
+/// with configurable `min_dist_bp` spacing within a `(gene, phase_set)` block (`u32::MAX` keeps
+/// one highest-depth representative site per block to prevent long-read molecule double-counting).
+#[must_use]
+pub(crate) fn accumulate_combined_ase_with_spacing(
+    index: &GeneQuantIndex,
+    jaccard_rows: &[Fraser2JaccardRow],
+    variant_calls: &[CalledVariant],
+    min_dist_bp: u32,
 ) -> Vec<(u32, u32)> {
     let n_genes = index.genes.len();
     let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
@@ -304,7 +328,7 @@ pub(crate) fn accumulate_combined_ase(
         multi_ps[*g as usize] |= g == g2;
     }
     for ((g_idx, _ps), mut sites) in phased_blocks {
-        let cand = sum_non_overlapping_phase_block(&mut sites);
+        let cand = sum_non_overlapping_phase_block(&mut sites, min_dist_bp);
         if better(cand, var_ase[g_idx as usize]) {
             var_ase[g_idx as usize] = cand;
         }
@@ -615,7 +639,20 @@ mod tests {
         assert!(((student_t_two_sided_p(2.0, 400.0) - 0.046_176) / 0.046_176).abs() < 0.01);
         assert!(((student_t_two_sided_p(6.0, 400.0) - 4.4224e-9) / 4.4224e-9).abs() < 0.01);
         let mut sites = [(100u32, 3u32, 2u32), (380, 50, 30), (450, 50, 30)];
-        assert_eq!(sum_non_overlapping_phase_block(&mut sites), (50, 30));
+        assert_eq!(
+            sum_non_overlapping_phase_block(&mut sites, MIN_NON_OVERLAP_DIST_BP),
+            (50, 30)
+        );
+        // Long-read mode (`u32::MAX`) picks a single highest-depth representative per phase block.
+        let mut lr_sites = [(1_000u32, 18u32, 2u32), (2_500, 25, 5), (5_000, 19, 1)];
+        assert_eq!(
+            sum_non_overlapping_phase_block(&mut lr_sites, MIN_NON_OVERLAP_DIST_BP),
+            (62, 8)
+        );
+        assert_eq!(
+            sum_non_overlapping_phase_block(&mut lr_sites, u32::MAX),
+            (25, 5)
+        );
         let snp = |pos_0b| IndexSnp {
             chrom_id: 0,
             pos_0b,
@@ -632,7 +669,7 @@ mod tests {
         let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
         assert_eq!(
             (
-                record_vcf_snp_obs(&idx, 0, &spans, 1, &mut counts),
+                record_vcf_snp_obs(&idx, 0, &spans, (1, 0), &mut counts),
                 counts.is_empty()
             ),
             (HaplotypeTag::Unknown, true)

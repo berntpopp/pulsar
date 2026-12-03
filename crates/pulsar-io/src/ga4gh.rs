@@ -240,6 +240,26 @@ pub fn extract_rg_id(read_group: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Extract the sample name (`SM:<sample>`) from an `@RG` line or tag specification.
+///
+/// Accepts tab-delimited (`@RG\tID:S1\tSM:PROBAND_1`), literal-escaped (`ID:S1\tSM:PROBAND_1`),
+/// or space-delimited (`ID:S1 SM:PROBAND_1`) tag strings.
+#[must_use]
+pub fn extract_rg_sample(read_group: &str) -> Option<String> {
+    let norm = read_group.replace("\\t", "\t");
+    let from_tabs = norm
+        .split('\t')
+        .find_map(|tok| tok.strip_prefix("SM:").map(str::trim))
+        .filter(|sm| !sm.is_empty());
+    from_tabs
+        .or_else(|| {
+            norm.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("SM:"))
+                .filter(|sm| !sm.is_empty())
+        })
+        .map(str::to_owned)
+}
+
 /// Format `GA4GH` `SAM` v1.6 header with optional `@RG` and single merged `@PG` line.
 #[must_use]
 pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
@@ -663,6 +683,10 @@ pub struct Fraser2SpliceRecord {
     pub strand: char,
     pub n_split: u32,
     pub u_nonsplit: u32,
+    #[serde(default)]
+    pub u_donor: u32,
+    #[serde(default)]
+    pub u_acceptor: u32,
     pub total_denom: u32,
     pub jaccard: f64,
     pub cohort_mean_jaccard: f64,
@@ -772,6 +796,8 @@ pub fn build_fraser2_records<C: ContigView>(
                 strand,
                 n_split: o.row.split_count,
                 u_nonsplit: o.row.unsplit_donor.saturating_add(o.row.unsplit_acceptor),
+                u_donor: o.row.unsplit_donor,
+                u_acceptor: o.row.unsplit_acceptor,
                 total_denom: o.total_denom,
                 jaccard: o.row.jaccard,
                 cohort_mean_jaccard: o.cohort_mean_jaccard,
@@ -789,7 +815,7 @@ pub fn build_fraser2_records<C: ContigView>(
 #[must_use]
 pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
     let mut out = String::from(
-        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\n",
+        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\n",
     );
     for r in records {
         let (vcf_id, vrs_sq) = r.nearest_variant.as_ref().map_or((".", "."), |v| {
@@ -800,10 +826,76 @@ pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
         let (ns, un, td) = (r.n_split, r.u_nonsplit, r.total_denom);
         let (jac, cm, dj) = (r.jaccard, r.cohort_mean_jaccard, r.delta_jaccard);
         let (zs, pv, fdr) = (r.z_score, r.p_value, r.padj_fdr);
+        let (ud, ua) = (r.u_donor, r.u_acceptor);
         let _ = writeln!(
             out,
-            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}"
+            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}"
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulsar_core::splicing::{Fraser2JaccardRow, PackedJunctionKey};
+
+    #[test]
+    fn extract_rg_sample_parses_tab_escaped_and_space_forms() {
+        assert_eq!(
+            extract_rg_sample("@RG\tID:S1\tSM:PROBAND_1\tPL:ILLUMINA").as_deref(),
+            Some("PROBAND_1")
+        );
+        assert_eq!(
+            extract_rg_sample("ID:S1\\tSM:PROBAND_1").as_deref(),
+            Some("PROBAND_1")
+        );
+        assert_eq!(
+            extract_rg_sample("ID:S1 SM:PROBAND_1").as_deref(),
+            Some("PROBAND_1")
+        );
+        assert_eq!(extract_rg_sample("ID:S1\tPL:ILLUMINA"), None);
+        assert_eq!(extract_rg_sample("ID:S1\tSM:   "), None);
+    }
+
+    #[test]
+    fn format_fraser2_tsv_emits_u_donor_and_u_acceptor_alongside_u_nonsplit() {
+        let key = PackedJunctionKey::new(0, 100, 200, SpliceStrand::Forward).expect("key");
+        let out = Fraser2CohortOutlier {
+            sample_idx: 0,
+            row: Fraser2JaccardRow {
+                key,
+                split_count: 10,
+                h1_alt_count: 0,
+                h2_ref_count: 0,
+                donor_split_sum: 10,
+                acceptor_split_sum: 10,
+                unsplit_donor: 4,
+                unsplit_acceptor: 7,
+                jaccard: 10.0 / 21.0,
+            },
+            total_denom: 21,
+            cohort_mean_jaccard: 0.5,
+            delta_jaccard: 0.0,
+            z_score: 0.0,
+            p_value: 1.0,
+            padj_fdr: 1.0,
+        };
+        let contig = crate::fasta::FastaContig {
+            name: "chr1".into(),
+            seq: b"ACGT".to_vec(),
+        };
+        let recs = build_fraser2_records("PROBAND_1", &[contig], &[out], &[]);
+        assert_eq!(
+            (recs[0].u_nonsplit, recs[0].u_donor, recs[0].u_acceptor),
+            (11, 4, 7)
+        );
+        let tsv = format_fraser2_tsv(&recs);
+        let mut lines = tsv.lines();
+        let hdr = lines.next().unwrap_or_default();
+        assert!(hdr.ends_with("\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor"));
+        let row = lines.next().unwrap_or_default();
+        assert!(row.starts_with("PROBAND_1\tchr1\t100\t200\t+\t10\t11\t21\t"));
+        assert!(row.ends_with("\t.\t.\t4\t7"));
+    }
 }
