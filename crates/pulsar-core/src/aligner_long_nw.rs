@@ -2,7 +2,27 @@
 //! (`+2` match, `-4` mismatch, `-6` gap open, `-2` gap extend), returning per-column ops
 //! (`0` diagonal, `1` insertion, `2` deletion).
 
+use std::cell::RefCell;
+
 use crate::aligner_long_nw_simd::{deletion_chunks, fill_row};
+
+/// Reusable per-thread DP buffers across reads (capped at [`MAX_RETAINED_TB_BYTES`]).
+#[derive(Default)]
+struct NwScratch {
+    qm: Vec<u8>,
+    tm: Vec<u8>,
+    prev_dp: Vec<i32>,
+    curr_dp: Vec<i32>,
+    tb: Vec<u8>,
+    c_los: Vec<usize>,
+}
+
+/// Cap retained `tb` buffer per worker thread so giant outlier reads do not pin RAM.
+const MAX_RETAINED_TB_BYTES: usize = 4 << 20;
+
+thread_local! {
+    static NW_SCRATCH: RefCell<NwScratch> = RefCell::new(NwScratch::default());
+}
 
 /// Align `qm` to `tm` in a band around the main diagonal; adds the end score to `dp_score`.
 pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
@@ -15,15 +35,38 @@ pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec
         *dp_score += 2 * i32::try_from(rows).unwrap_or(0);
         return vec![0u8; rows];
     }
+    NW_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        banded_spliced_nw_with_scratch(qm, tm, dp_score, &mut s)
+    })
+}
+
+fn banded_spliced_nw_with_scratch(
+    qm_in: &[u8],
+    tm_in: &[u8],
+    dp_score: &mut i32,
+    s: &mut NwScratch,
+) -> Vec<u8> {
+    let (rows, cols) = (qm_in.len(), tm_in.len());
     // Case folded once: `a.eq_ignore_ascii_case(b)` is `a.to_ascii_uppercase() == b.to_ascii_uppercase()`.
-    let (qm, tm) = (qm.to_ascii_uppercase(), tm.to_ascii_uppercase());
+    s.qm.clear();
+    s.qm.extend(qm_in.iter().map(u8::to_ascii_uppercase));
+    s.tm.clear();
+    s.tm.extend(tm_in.iter().map(u8::to_ascii_uppercase));
     let (band, neg_inf) = ((rows.abs_diff(cols) + 64).max(128).min(cols + 1), -1 << 29);
     let b_stride = (2 * band + 3).min(cols + 3);
-    let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
-    let (mut tb, mut c_los) = (vec![0u8; (rows + 1) * b_stride], vec![0usize; rows + 1]);
-    prev_dp[0] = 0;
+    let tb_len = (rows + 1) * b_stride;
+    s.prev_dp.clear();
+    s.prev_dp.resize(cols + 1, neg_inf);
+    s.curr_dp.clear();
+    s.curr_dp.resize(cols + 1, neg_inf);
+    s.tb.clear();
+    s.tb.resize(tb_len, 0);
+    s.c_los.clear();
+    s.c_los.resize(rows + 1, 0);
+    s.prev_dp[0] = 0;
     for c in 1..=cols.min(band) {
-        (prev_dp[c], tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
+        (s.prev_dp[c], s.tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
     }
     for r in 1..=rows {
         #[expect(clippy::integer_division, reason = "band center interpolation")]
@@ -32,30 +75,34 @@ pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec
         if c_lo > c_hi {
             break;
         }
-        c_los[r] = c_lo;
-        curr_dp[c_lo.saturating_sub(1)..=c_hi].fill(neg_inf);
-        let (prev_rows, row_tb) = tb.split_at_mut(r * b_stride);
+        s.c_los[r] = c_lo;
+        // Left sentinel for `deletion_chunks`, `apply_deletions`, and the next row's diagonal.
+        s.curr_dp[c_lo.saturating_sub(1)] = neg_inf;
+        let (prev_rows, row_tb) = s.tb.split_at_mut(r * b_stride);
         let (prev_tb, row_tb) = (&prev_rows[(r - 1) * b_stride..], &mut row_tb[..b_stride]);
         if c_lo == 0 {
-            (curr_dp[0], row_tb[0]) = (-4 - 2 * i32::try_from(r).unwrap_or(0), 1);
+            (s.curr_dp[0], row_tb[0]) = (-4 - 2 * i32::try_from(r).unwrap_or(0), 1);
         }
-        // Row constants of the insertion tie-break, and the left cell carried in registers.
         let row = Row {
-            q: qm[r - 1],
-            prefer_ins: r < 3 || qm[r - 1] != qm[r - 3],
-            prev_lo: c_los[r - 1],
+            q: s.qm[r - 1],
+            prefer_ins: r < 3 || s.qm[r - 1] != s.qm[r - 3],
+            prev_lo: s.c_los[r - 1],
             c_lo,
         };
         fill_row(
             &row,
-            (&prev_dp, &mut curr_dp),
+            (&s.prev_dp, &mut s.curr_dp),
             (prev_tb, row_tb),
-            (&tm, c_hi),
+            (&s.tm, c_hi),
         );
-        std::mem::swap(&mut prev_dp, &mut curr_dp);
+        std::mem::swap(&mut s.prev_dp, &mut s.curr_dp);
     }
-    *dp_score += prev_dp[cols];
-    trace_spliced_nw_ops((rows, cols), (&tb, &c_los, b_stride))
+    *dp_score += s.prev_dp[cols];
+    let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
+    if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
+        *s = NwScratch::default();
+    }
+    ops
 }
 
 pub(crate) struct Row {

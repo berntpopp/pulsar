@@ -250,7 +250,8 @@ fn inject_fai_contig_headers(query_vcf: &Path, ref_fasta: &Path) -> Result<(), E
         out.push_str(line);
         out.push('\n');
     }
-    std::fs::write(query_vcf, out).map_err(|source| {
+    // In-place write (not rename-over) so read-only `query_vcf` fails with PermissionDenied.
+    pulsar_io::retry_io::write_file(query_vcf, out).map_err(|source| {
         EvalError::Io(IoError::File {
             path: query_vcf.to_path_buf(),
             source,
@@ -554,7 +555,7 @@ pub fn write_hg002_artifacts(
         })
     })?;
     let write_one = |p: &Path, data: String| -> Result<(), EvalError> {
-        std::fs::write(p, data).map_err(|source| {
+        pulsar_io::partial_file::write_output(p, data).map_err(|source| {
             EvalError::Io(IoError::File {
                 path: p.to_path_buf(),
                 source,

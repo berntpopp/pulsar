@@ -371,7 +371,7 @@ pub fn build_hash_index_from_seeds(
 }
 
 pub(crate) const INDEX_SHARDS_LOG2: u32 = 12;
-const INDEX_SHARDS: usize = 1 << INDEX_SHARDS_LOG2;
+pub(crate) const INDEX_SHARDS: usize = 1 << INDEX_SHARDS_LOG2;
 
 pub(crate) struct SeedShardSlab {
     pub(crate) local_b: Vec<u16>,

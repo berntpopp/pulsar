@@ -10,7 +10,9 @@
 
 use crate::aligner_verify::{count_range_ones, find_xdrop_core};
 use crate::realign::{BucketReadQuery, BucketVerifyResult, RealignTier, SplicedLocusTemplate};
-use crate::realign_split::{best_range_indel_split, every_split_exceeds};
+use crate::realign_split::{
+    best_range_indel_split, every_range_split_exceeds, every_split_exceeds,
+};
 use crate::seq::PackedRead2Bit;
 
 #[cfg(target_arch = "x86_64")]
@@ -398,9 +400,10 @@ pub fn realign_abridged_gapped(
         for s in [-mag, mag] {
             let p_s = diff_fn(s);
             planes[usize::try_from(s + 10).unwrap_or(10)] = p_s;
+            let cap = best1.map_or(usize::MAX, |(ed, _)| ed.saturating_sub(1));
             for cand in [
-                eval_one_indel_pair((0, &base_pair), (s, &p_s), m, base_errs, max_edits),
-                eval_one_indel_pair((s, &p_s), (0, &base_pair), m, base_errs, max_edits),
+                eval_one_indel_pair((0, &base_pair), (s, &p_s), (m, base_errs, max_edits), cap),
+                eval_one_indel_pair((s, &p_s), (0, &base_pair), (m, base_errs, max_edits), cap),
             ]
             .into_iter()
             .flatten()
@@ -411,15 +414,29 @@ pub fn realign_abridged_gapped(
                     best1 = Some(cand);
                 }
             }
-        }
-        if best1.is_some_and(|(ed, _)| ed == 0) {
-            return best1.map(|(_, h)| h);
+            if best1.is_some_and(|(ed, _)| ed == 0) {
+                return best1.map(|(_, h)| h);
+            }
         }
     }
     if best1.is_some_and(|(ed, _)| ed <= 1) {
         return best1.map(|(_, h)| h);
     }
-    let best2 = solve_two_indels(read, &planes, core, (m, base_errs, max_edits), &diff_fn);
+    let Some(max_ed2) = base_errs.checked_sub(3).and_then(|a| {
+        usize::from(max_edits)
+            .checked_sub(2)
+            .map(|b| a.min(b).min(m >> 3))
+    }) else {
+        return best1.map(|(_, h)| h);
+    };
+    let max_ed2 = best1.map_or(max_ed2, |(ed1, _)| max_ed2.min(ed1.saturating_sub(2)));
+    let best2 = solve_two_indels(
+        read,
+        &planes,
+        core,
+        (m, base_errs, max_edits, max_ed2),
+        &diff_fn,
+    );
     match (best1, best2) {
         (Some((ed1, _)), Some((ed2, h2))) if ed2 + 2 <= ed1 => Some(h2),
         (None, Some((_, h2))) => Some(h2),
@@ -431,9 +448,8 @@ pub fn realign_abridged_gapped(
 fn eval_one_indel_pair(
     left: (i8, &PlanePair),
     right: (i8, &PlanePair),
-    m: usize,
-    base_errs: usize,
-    max_edits: u8,
+    (m, base_errs, max_edits): (usize, usize, u8),
+    best_cap: usize,
 ) -> Option<(usize, GappedIndelHit)> {
     let (s_l, (ew_l, aw_l)) = left;
     let (s_r, (ew_r, aw_r)) = right;
@@ -442,7 +458,7 @@ fn eval_one_indel_pair(
     // The checks below accept only `ed_sum <= t` (`t <= 24`, so `score` cannot saturate). If no
     // split keeps both the left prefix and the right suffix at `<= t` edits, none is accepted:
     // an exact early exit (it skips ~90 % of calls on 2x150 SR data).
-    let t = (base_errs.checked_sub(2)?).min(m >> 3);
+    let t = (base_errs.checked_sub(2)?).min(m >> 3).min(best_cap);
     let t = t.min(usize::from(max_edits).checked_sub(1 + usize::from(delta.unsigned_abs() >> 3))?);
     if every_split_exceeds(ew_l, ew_r, (m, ins), t) {
         return None;
@@ -477,7 +493,7 @@ fn solve_two_indels(
     read: &PackedRead2Bit,
     planes: &[PlanePair; 21],
     core: (usize, usize),
-    limits: (usize, usize, u8),
+    limits: (usize, usize, u8, usize),
     diff_fn: &impl Fn(i8) -> PlanePair,
 ) -> Option<(usize, GappedIndelHit)> {
     let m = limits.0;
@@ -545,20 +561,22 @@ fn eval_mid_two_indels(
     s_1: i8,
     m_r: usize,
     planes: &[PlanePair; 21],
-    limits: (usize, usize, u8),
+    limits: (usize, usize, u8, usize),
     diff_fn: &impl Fn(i8) -> PlanePair,
 ) -> Option<(usize, GappedIndelHit)> {
-    let (m, base_errs, max_edits) = limits;
+    let (m, base_errs, max_edits, max_ed2) = limits;
     let (ew_1, aw_1) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
-    let (s_0, b1, delta1, ins1, p_0) = find_best_side_indel(planes, s_1, (0, m_r), true, diff_fn)?;
+    let (s_0, b1, delta1, ins1, p_0) =
+        find_best_side_indel(planes, s_1, (0, m_r), (true, usize::MAX), diff_fn)?;
+    let left_p0_ed = count_range_ones(&p_0.0, 0, b1);
+    let right_cap = max_ed2.checked_sub(left_p0_ed)?;
     let (s_2, b2, delta2, ins2, p_2) =
-        find_best_side_indel(planes, s_1, (b1 + ins1, m), false, diff_fn)?;
+        find_best_side_indel(planes, s_1, (b1 + ins1, m), (false, right_cap), diff_fn)?;
     if b2 < b1 + ins1 + 6 {
         return None;
     }
-    let ed_total = count_range_ones(&p_0.0, 0, b1)
-        + count_range_ones(ew_1, b1 + ins1, b2)
-        + count_range_ones(&p_2.0, b2 + ins2, m);
+    let ed_total =
+        left_p0_ed + count_range_ones(ew_1, b1 + ins1, b2) + count_range_ones(&p_2.0, b2 + ins2, m);
     if ed_total + 3 > base_errs || ed_total * 8 > m {
         return None;
     }
@@ -590,7 +608,7 @@ fn find_best_side_indel(
     planes: &[PlanePair; 21],
     s_1: i8,
     range: (usize, usize),
-    is_left: bool,
+    (is_left, max_ed): (bool, usize),
     diff_fn: &impl Fn(i8) -> PlanePair,
 ) -> Option<(i8, usize, i8, usize, PlanePair)> {
     let (ew_1, _) = &planes[usize::try_from(s_1 + 10).unwrap_or(10)];
@@ -609,10 +627,18 @@ fn find_best_side_indel(
             } else {
                 (ew_1, &p_o.0)
             };
+            let cap = best.map_or(max_ed, |cur| max_ed.min(cur.0.saturating_sub(1)));
+            if cap < usize::MAX && every_range_split_exceeds(ew_l, ew_r, range, ins, cap) {
+                continue;
+            }
             if let Some((b, ed)) = best_range_indel_split(ew_l, ew_r, range, ins)
+                && ed <= max_ed
                 && best.is_none_or(|cur| (ed, mag.unsigned_abs()) < (cur.0, cur.1))
             {
                 best = Some((ed, mag.unsigned_abs(), s_o, b, delta, ins, p_o));
+                if ed == 0 {
+                    break;
+                }
             }
         }
         if best.is_some_and(|cur| cur.0 == 0) {

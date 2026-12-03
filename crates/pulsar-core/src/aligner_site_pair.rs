@@ -32,17 +32,13 @@ const MIN_PAIR_INTRON: u32 = 42;
 
 type Site = (u32, u32, SpliceStrand);
 
-fn is_site(table: &[Site], pos: u32) -> bool {
-    table.binary_search_by_key(&pos, |s| s.0).is_ok()
-}
-
 /// Distinct site positions of `table` in `[lo, hi]`.
 fn site_positions(table: &[Site], lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
     let i = table.partition_point(|s| s.0 < lo);
-    let j = table.partition_point(|s| s.0 <= hi).max(i);
     let mut last = None;
-    table[i..j]
+    table[i..]
         .iter()
+        .take_while(move |s| s.0 <= hi)
         .filter_map(move |s| (last.replace(s.0) != Some(s.0)).then_some(s.0))
 }
 
@@ -75,11 +71,25 @@ pub(crate) fn try_paired_right_overhang(
     // The GTF rescue window: microhomology lets the core run past the annotated donor.
     let b_lo = core_r.saturating_sub(SITE_SLACK).max(core_l + min_a);
     let b_hi = (core_r + 4).min(m.saturating_sub(MIN_PAIR_OVERHANG));
-    for b in b_lo..=b_hi {
-        let Ok(d) = u32::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
+    if b_lo > b_hi {
+        return;
+    }
+    let d_lo_i = ctx.diag + i64::try_from(b_lo).unwrap_or(0);
+    let d_hi_i = ctx.diag + i64::try_from(b_hi).unwrap_or(0);
+    if d_hi_i < 0 {
+        return;
+    }
+    let Ok(d_lo) = u32::try_from(d_lo_i.max(0)) else {
+        return;
+    };
+    let d_hi = u32::try_from(d_hi_i).unwrap_or(u32::MAX);
+    for d in site_positions(&ctx.chr.annotated_donors, d_lo, d_hi) {
+        let Ok(b) = usize::try_from(i64::from(d) - ctx.diag) else {
             continue;
         };
-        if !is_site(&ctx.chr.annotated_donors, d) {
+        let du = d as usize;
+        let d_mask = classify_donor_dinuc(ctx.chr, du);
+        if d_mask == 0 {
             continue;
         }
         let (lo, hi) = (
@@ -87,12 +97,9 @@ pub(crate) fn try_paired_right_overhang(
             d.saturating_add(ctx.cfg.max_intron_len),
         );
         for a in site_positions(&ctx.chr.annotated_acceptors, lo, hi) {
-            let (du, au) = (d as usize, a as usize);
-            let masks = (
-                classify_donor_dinuc(ctx.chr, du),
-                classify_acceptor_dinuc(ctx.chr, au),
-            );
-            if let Some(strand) = pair_strand(masks.0, masks.1, false) {
+            let au = a as usize;
+            let a_mask = classify_acceptor_dinuc(ctx.chr, au);
+            if let Some(strand) = pair_strand(d_mask, a_mask, false) {
                 let mut one = None;
                 eval_denovo_right_hit(ctx, (b, du, au), strand, &mut one);
                 keep_specific(best, one);
@@ -114,11 +121,25 @@ pub(crate) fn try_paired_left_overhang(
     let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
     let b_lo = core_l.saturating_sub(4).max(MIN_PAIR_OVERHANG);
     let b_hi = (core_l + SITE_SLACK).min(core_r.saturating_sub(min_a));
-    for b in b_lo..=b_hi {
-        let Ok(a) = u32::try_from(ctx.diag + i64::try_from(b).unwrap_or(0)) else {
+    if b_lo > b_hi {
+        return;
+    }
+    let a_lo_i = ctx.diag + i64::try_from(b_lo).unwrap_or(0);
+    let a_hi_i = ctx.diag + i64::try_from(b_hi).unwrap_or(0);
+    if a_hi_i < i64::from(MIN_PAIR_INTRON) {
+        return;
+    }
+    let Ok(a_lo) = u32::try_from(a_lo_i.max(i64::from(MIN_PAIR_INTRON))) else {
+        return;
+    };
+    let a_hi = u32::try_from(a_hi_i).unwrap_or(u32::MAX);
+    for a in site_positions(&ctx.chr.annotated_acceptors, a_lo, a_hi) {
+        let Ok(b) = usize::try_from(i64::from(a) - ctx.diag) else {
             continue;
         };
-        if !is_site(&ctx.chr.annotated_acceptors, a) || a < MIN_PAIR_INTRON {
+        let au = a as usize;
+        let a_mask = classify_acceptor_dinuc(ctx.chr, au);
+        if a_mask == 0 {
             continue;
         }
         let (lo, hi) = (
@@ -126,12 +147,9 @@ pub(crate) fn try_paired_left_overhang(
             a - MIN_PAIR_INTRON,
         );
         for d in site_positions(&ctx.chr.annotated_donors, lo, hi) {
-            let (du, au) = (d as usize, a as usize);
-            let masks = (
-                classify_donor_dinuc(ctx.chr, du),
-                classify_acceptor_dinuc(ctx.chr, au),
-            );
-            if let Some(strand) = pair_strand(masks.0, masks.1, false) {
+            let du = d as usize;
+            let d_mask = classify_donor_dinuc(ctx.chr, du);
+            if let Some(strand) = pair_strand(d_mask, a_mask, false) {
                 let mut one = None;
                 eval_denovo_left_hit(ctx, (b, du, au), strand, &mut one);
                 keep_specific(best, one);
@@ -283,4 +301,95 @@ fn read_equals_ref(
     q + k <= usize::from(rd.len)
         && g + k <= chr.ref_seq.len()
         && (0..k).all(|i| base_matches_dual(chr, rd, q + i, g + i).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{IndexContig, VariantSplicedIndex};
+    use crate::aligner_exec::AlignConfig;
+    use crate::aligner_verify::compute_genomic_diff_words;
+
+    fn mk_ctx<'a>(
+        chr: &'a IndexedChrom,
+        read: &'a PackedRead2Bit,
+        cfg: &'a AlignConfig,
+        diag: i64,
+    ) -> CoreContext<'a> {
+        let (err_words, alt_words) = compute_genomic_diff_words(chr, read, diag);
+        CoreContext {
+            chr,
+            read,
+            cfg,
+            chrom_id: 0,
+            is_rc: false,
+            diag,
+            err_words,
+            alt_words,
+            min_denovo_core: 32,
+            far_scan: false,
+            pair_sites: true,
+            partner_bound: (0, usize::MAX),
+        }
+    }
+
+    #[test]
+    fn paired_overhang_handles_clamping_min_intron_duplicates_and_no_motif() {
+        let mut ref_seq: Vec<u8> = (0..600u32)
+            .map(|i| b"ACGT"[((i * 7 + (i >> 2)) & 3) as usize])
+            .collect();
+        ref_seq[198..200].copy_from_slice(b"AA");
+        ref_seq[200..202].copy_from_slice(b"GT");
+        ref_seq[398..400].copy_from_slice(b"AG");
+        let mut idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        idx.chroms[0].annotated_donors = vec![
+            (198, 300, SpliceStrand::Forward),
+            (200, 300, SpliceStrand::Forward),
+            (200, 350, SpliceStrand::Forward),
+        ];
+        idx.chroms[0].annotated_acceptors = vec![
+            (MIN_PAIR_INTRON - 1, 0, SpliceStrand::Forward),
+            (MIN_PAIR_INTRON, 0, SpliceStrand::Forward),
+            (400, 100, SpliceStrand::Forward),
+            (400, 150, SpliceStrand::Forward),
+        ];
+        let (chr, cfg) = (&idx.chroms[0], AlignConfig::default());
+
+        let read_r = PackedRead2Bit::from_ascii(
+            &[&ref_seq[160..200], &ref_seq[400..420]].concat(),
+            &[b'I'; 60],
+        );
+        let mut best_r = None;
+        try_paired_right_overhang(&mk_ctx(chr, &read_r, &cfg, 160), 0, 40, &mut best_r);
+        let hr = best_r.expect("right paired overhang should rescue").1;
+        assert_eq!(
+            (hr.junc.0, hr.junc.1, hr.r_inner, hr.r_outer),
+            (200, 400, 40, 60)
+        );
+
+        let read_l = PackedRead2Bit::from_ascii(
+            &[&ref_seq[180..200], &ref_seq[400..440]].concat(),
+            &[b'I'; 60],
+        );
+        let mut best_l = None;
+        try_paired_left_overhang(&mk_ctx(chr, &read_l, &cfg, 380), 20, 60, &mut best_l);
+        let hl = best_l.expect("left paired overhang should rescue").1;
+        assert_eq!(
+            (hl.junc.0, hl.junc.1, hl.r_inner, hl.r_outer),
+            (200, 400, 20, 0)
+        );
+
+        let ctx_neg = mk_ctx(chr, &read_l, &cfg, -30);
+        let mut best_neg = None;
+        try_paired_right_overhang(&ctx_neg, 0, 20, &mut best_neg);
+        try_paired_left_overhang(&ctx_neg, 20, 60, &mut best_neg);
+        assert!(best_neg.is_none());
+    }
 }

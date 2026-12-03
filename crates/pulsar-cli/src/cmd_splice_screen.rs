@@ -21,6 +21,7 @@ use pulsar_core::splicing::{
 };
 use pulsar_core::splicing_ae::SpliceAeConfig;
 use pulsar_io::partial_file::{PartialFile, write_output};
+use pulsar_io::retry_io::RetryIo;
 
 use crate::{CliError, next_arg_path, next_parsed};
 
@@ -397,7 +398,9 @@ fn with_output<T>(
     body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
 ) -> io::Result<T> {
     let partial = PartialFile::for_output(path);
-    let file = fs::File::create(partial.as_ref().map_or(path, PartialFile::path))?;
+    let file = RetryIo::new(fs::File::create(
+        partial.as_ref().map_or(path, PartialFile::path),
+    )?);
     let out = if path.extension().is_some_and(|e| e == "gz") {
         let mut w = BufWriter::with_capacity(1 << 20, GzEncoder::new(file, Compression::fast()));
         let out = body(&mut w)?;

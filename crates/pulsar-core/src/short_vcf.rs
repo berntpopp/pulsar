@@ -231,21 +231,45 @@ impl ShortReadVcfAccumulator {
         let n1 = m1.map_or(0, |m| self.collect_mate_bases(chroms, m, (r1, q1), &mut b1));
         let n2 = m2.map_or(0, |m| self.collect_mate_bases(chroms, m, (r2, q2), &mut b2));
         let (s1, s2) = (&b1[..n1], &b2[..n2]);
-        let find = |s: &[(u32, u8, u8)], pos: u32| {
-            let i = s.binary_search_by_key(&pos, |e| e.0).ok()?;
-            (cid1 == cid2).then_some((s[i].1, s[i].2))
-        };
-        let mut run = None;
-        for &(pos, b, q) in s1 {
-            if let Some(base) = find(s2, pos).map_or(Some(b), |o| mate_consensus((b, q), o)) {
-                self.count_base(chroms, (cid1, pos, base), &mut run);
+        let ref1 = chroms
+            .get(usize::from(cid1))
+            .map_or(&[][..], |c| c.ref_seq.as_slice());
+        let ref2 = chroms
+            .get(usize::from(cid2))
+            .map_or(&[][..], |c| c.ref_seq.as_slice());
+        let overlap = cid1 == cid2
+            && !s1.is_empty()
+            && !s2.is_empty()
+            && s1[0].0 <= s2[n2 - 1].0
+            && s2[0].0 <= s1[n1 - 1].0;
+        if !overlap {
+            self.count_mate_bases(cid1, ref1, s1);
+            self.count_mate_bases(cid2, ref2, s2);
+            return;
+        }
+        let (mut i, mut j, mut run) = (0usize, 0usize, None);
+        while i < n1 || j < n2 {
+            if j == n2 || (i < n1 && s1[i].0 < s2[j].0) {
+                self.count_base_ref(cid1, ref1, (s1[i].0, s1[i].1), &mut run);
+                i += 1;
+            } else if i == n1 || s2[j].0 < s1[i].0 {
+                self.count_base_ref(cid1, ref1, (s2[j].0, s2[j].1), &mut run);
+                j += 1;
+            } else {
+                if let Some(base) = mate_consensus((s1[i].1, s1[i].2), (s2[j].1, s2[j].2)) {
+                    self.count_base_ref(cid1, ref1, (s1[i].0, base), &mut run);
+                }
+                (i, j) = (i + 1, j + 1);
             }
         }
-        self.flush_run(cid1, run.take());
-        for &(pos, b, _) in s2.iter().filter(|e| find(s1, e.0).is_none()) {
-            self.count_base(chroms, (cid2, pos, b), &mut run);
+        self.flush_run(cid1, run);
+    }
+    fn count_mate_bases(&mut self, cid: u8, ref_seq: &[u8], bases: &[(u32, u8, u8)]) {
+        let mut run = None;
+        for &(pos, b, _) in bases {
+            self.count_base_ref(cid, ref_seq, (pos, b), &mut run);
         }
-        self.flush_run(cid2, run);
+        self.flush_run(cid, run);
     }
     /// [`Self::observe_pair`] for pairs `0..len` (`get(i)` yields pair `i`), in parallel shards of
     /// 1,024 pairs merged in order; counts are integer sums, so identical to the serial loop.
@@ -277,14 +301,21 @@ impl ShortReadVcfAccumulator {
             })
             .collect()
     }
-    /// Count one HQ base: non-ref into `site_counts`; ref extends the ascending run `(first, last)`.
-    fn count_base(
+    /// Count one HQ base against a pre-fetched `ref_seq`: non-ref into `site_counts`; ref extends
+    /// the ascending run `(first, last)`.
+    #[inline]
+    fn count_base_ref(
         &mut self,
-        chroms: &[IndexedChrom],
-        (cid, pos, base): (u8, u32, u8),
+        cid: u8,
+        ref_seq: &[u8],
+        (pos, base): (u32, u8),
         run: &mut Option<(u32, u32)>,
     ) {
-        if ref_idx(chroms, (cid, pos)) != Some(usize::from(base)) {
+        const BASES: [u8; 4] = *b"ACGT";
+        let is_ref = ref_seq
+            .get(pos as usize)
+            .is_some_and(|&rb| rb.to_ascii_uppercase() == BASES[usize::from(base)]);
+        if !is_ref {
             let mut one = [0; 4];
             one[usize::from(base)] = 1;
             self.site_counts.add((cid, pos), one);

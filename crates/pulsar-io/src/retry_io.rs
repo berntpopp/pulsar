@@ -22,6 +22,12 @@ impl<T> RetryIo<T> {
             pause: backoff,
         }
     }
+
+    /// Consume the wrapper and return the underlying stream.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
 }
 
 fn backoff(attempt: u32) {
@@ -55,6 +61,47 @@ impl<R: Read> Read for RetryIo<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         retry(self.pause, || self.inner.read(buf))
     }
+}
+
+fn retry_read_exact_at_with(
+    pause: fn(u32),
+    mut buf: &mut [u8],
+    mut off: u64,
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = retry(pause, || {
+            loop {
+                match read_at(buf, off) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    res => break res,
+                }
+            }
+        })?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        buf = &mut buf[n..];
+        off = off.saturating_add(n as u64);
+    }
+    Ok(())
+}
+
+/// Positional `read_exact_at` retrying transient `WouldBlock` (`EAGAIN`) and `Interrupted` errors.
+#[cfg(unix)]
+pub fn retry_read_exact_at(file: &std::fs::File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    retry_read_exact_at_with(backoff, buf, off, |b, o| file.read_at(b, o))
+}
+
+/// Create `path` and write all `contents` with [`RetryIo`] retry on transient `WouldBlock` errors.
+pub fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut w = RetryIo::new(std::fs::File::create(path)?);
+    w.write_all(contents.as_ref())?;
+    w.flush()
 }
 
 #[cfg(test)]
@@ -109,5 +156,39 @@ mod tests {
         let err = w.write_all(b"x").err().map(|e| e.kind());
         assert_eq!(err, Some(io::ErrorKind::WouldBlock));
         assert_eq!(w.inner.fail, u32::MAX - TRIES, "exactly TRIES attempts");
+    }
+
+    #[test]
+    fn retry_read_exact_at_handles_would_block_interrupted_short_reads_and_eof() -> io::Result<()> {
+        let src: Vec<u8> = (0..=255).collect();
+        let (mut wb, mut intr, mut dst) = (TRIES - 1, 2u32, vec![0u8; 40]);
+        retry_read_exact_at_with(
+            |_| {},
+            &mut dst,
+            10,
+            |b, o| {
+                if wb > 0 {
+                    wb -= 1;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if intr > 0 {
+                    intr -= 1;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let pos = usize::try_from(o).unwrap_or(src.len());
+                let avail = src.len().saturating_sub(pos);
+                let n = b.len().min(7).min(avail);
+                b[..n].copy_from_slice(&src[pos..pos + n]);
+                Ok(n)
+            },
+        )?;
+        assert_eq!(dst, &src[10..50]);
+        let mut eof_buf = [0u8; 4];
+        let eof = retry_read_exact_at_with(|_| {}, &mut eof_buf, 0, |_, _| Ok(0));
+        assert_eq!(
+            eof.err().map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        Ok(())
     }
 }

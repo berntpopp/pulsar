@@ -66,19 +66,17 @@ pub(crate) fn gotoh_rows(
             (diag, best[0]) = (best[0], if row <= band { gap(row) } else { NEG });
             left = best[0];
         }
+        let q = query[row - 1];
+        let (q_ok, q_up) = (q | 0x20 != b'n', q.to_ascii_uppercase());
         for col in lo.max(1)..=hi {
             let up = best[col];
             vert[col] = (up - 6).max(vert[col] - 2);
             horiz = (left - 6).max(horiz - 2);
-            let q = query[row - 1];
-            let same = q | 0x20 != b'n' && q.eq_ignore_ascii_case(&target[col - 1]);
+            let same = q_ok && target[col - 1].to_ascii_uppercase() == q_up;
             let sub = diag + if same { 2 } else { -4 };
             diag = up;
             best[col] = sub.max(horiz).max(vert[col]);
             left = best[col];
-        }
-        if hi < cols {
-            best[hi + 1..].fill(NEG);
         }
         on_row(row, lo, &best[lo..=hi]);
     }
