@@ -32,7 +32,10 @@ run() {
   case $cell in
     sr_pe | sr_pe_t3) "$bin" "${sr[@]}" $(pe CTRL_01) -o "$o/x.bam" "${all[@]}" ;;
     sr_vcf) "$bin" "${sr[@]}" $(pe CASE_01) --vcf "$P/CASE_01/truth_variants.vcf" -o "$o/x.bam" "${all[@]}" ;;
-    sr_panel) "$bin" "${sr[@]}" $(pe CTRL_02) --vcf "$B/geno/panel_pilot.vcf.gz" -o "$o/x.bam" "${all[@]}" ;;
+    sr_panel)
+      local vs=()
+      "$bin" --help 2>&1 | grep -q -- '--vcf-sample' && vs=(--vcf-sample HG02870)
+      "$bin" "${sr[@]}" $(pe CTRL_02) --vcf "$B/geno/panel_pilot.vcf.gz" "${vs[@]}" -o "$o/x.bam" "${all[@]}" ;;
     sr_se) "$bin" "${sr[@]}" --single "$P/CTRL_01/R1.fq.gz" -o "$o/x.bam" "${all[@]}" ;;
     sr_pe250) # --out-vcf rejects > 192 bp reads (packed short-read limit), so all outputs bar that one
       "$bin" "${sr[@]}" --pair "$G/in/pe250/R1.fq.gz" "$G/in/pe250/R2.fq.gz" -o "$o/x.bam" "${all[@]:0:${#all[@]}-2}" ;;
