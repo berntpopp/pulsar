@@ -165,8 +165,17 @@ fn edge_linkage_stats([n00, n01, n10, n11]: [u32; 4]) -> (f64, f64, i32, bool) {
         f64::from(n10 + n11) * f64::from(n00 + n01) * f64::from(n01 + n11) * f64::from(n00 + n10);
     let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
     let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
-    let disc_ok = cis.min(trans) * 10 <= tot && cis.max(trans) >= 2;
-    (d, r2, cis.cast_signed() - trans.cast_signed(), disc_ok)
+    let disc = cis.min(trans);
+    let minor_conc = if cis >= trans {
+        n00.min(n11)
+    } else {
+        n01.min(n10)
+    };
+    // Retain standard r^2 >= 0.65 edges plus ASE-skewed diploid edges where discordant reads stay
+    // <= 10% of total AND strictly below the minor concordant haplotype count (>= 2, r^2 >= 0.35).
+    let ase_skew_ok = r2 >= 0.35 && minor_conc >= 2 && disc < minor_conc && disc * 10 <= tot;
+    let edge_ok = r2 >= 0.65 || ase_skew_ok;
+    (d, r2, cis.cast_signed() - trans.cast_signed(), edge_ok)
 }
 
 fn build_linkage_adjacency(
@@ -695,5 +704,9 @@ mod edge_gate_tests {
         edges.insert((0, 1), [2, 0, 3, 20]);
         let (a2, _, d2) = build_linkage_adjacency(true, 2, &edges, &mut vars);
         assert_eq!((a2[0].len(), &d2[..]), (0, &[true, true][..]));
+        // Skewed low-r^2 noise (discordant >= minor concordant) must NOT form a linkage edge.
+        edges.insert((0, 1), [40, 2, 2, 2]);
+        let (a3, _, d3) = build_linkage_adjacency(true, 2, &edges, &mut vars);
+        assert_eq!((a3[0].len(), &d3[..]), (0, &[true, true][..]));
     }
 }

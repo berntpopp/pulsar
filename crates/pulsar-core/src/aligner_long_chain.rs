@@ -8,6 +8,7 @@ use crate::aligner_long_split::{fill_intron_gaps, snap_or_refine_single_intron};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, is_donor_dinuc};
 
 const MIN_INTRON_BP: u32 = 50;
+const DP_MIN_LOOKBACK: usize = 64;
 const DP_LOOKBACK: usize = 256;
 const DP_STAGNATION: usize = 25;
 const XDROP_EXT_CUTOFF: i32 = 18;
@@ -83,7 +84,7 @@ fn dp_collinear_chain(
                     dp[i] = cand;
                     prev[i] = j;
                     stagnant = 0;
-                } else {
+                } else if i - j >= DP_MIN_LOOKBACK {
                     stagnant += 1;
                     if stagnant >= DP_STAGNATION {
                         break;
