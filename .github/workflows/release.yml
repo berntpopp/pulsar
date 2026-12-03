@@ -43,7 +43,8 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           name="pulsar-${tag}-${{ matrix.label }}"
           mkdir -p "dist/${name}"
-          cp target/release/pulsar LICENSE-MIT LICENSE-APACHE README.md "dist/${name}/"
+          cp target/release/pulsar README.md CITATION.cff "dist/${name}/"
+          for f in LICENSE*; do [[ -f "$f" ]] && cp "$f" "dist/${name}/"; done
           tar -C dist -czf "${name}.tar.gz" "${name}"
       - uses: actions/upload-artifact@v4
         with:
