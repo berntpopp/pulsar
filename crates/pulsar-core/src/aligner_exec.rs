@@ -179,12 +179,12 @@ impl PairedStreamState {
     ) {
         let min_anchor = cfg.min_splice_anchor;
         let quant = self.3.as_ref().map(|(q, _)| q);
-        let sub_outs: Vec<(SpliceTensorShard, BatchCounters, Vec<Option<AssignedLocus>>)> = mates
+        let sub_outs: Vec<_> = mates
             .par_chunks(1_024)
             .map(|chunk| {
                 let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
                 let mut counts = BatchCounters::default();
-                let loci = chunk
+                let loci: Vec<Option<AssignedLocus>> = chunk
                     .iter()
                     .map(|(m1, m2)| {
                         let m = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)?;
@@ -194,16 +194,17 @@ impl PairedStreamState {
                         Some((loc, quant.and_then(|q| q.lookup_mates_gene(&loc, m))))
                     })
                     .collect();
-                (shard, counts, loci)
+                let buckets = shard.take_bucketed_junctions(STREAM_MERGE_PARTS);
+                (shard, buckets, counts, loci)
             })
             .collect();
         // Integer sums over disjoint key partitions: same totals as one serial merge, in parallel.
         self.0.par_iter_mut().enumerate().for_each(|(part, acc)| {
-            for (shard, _, _) in &sub_outs {
-                acc.merge_part_from(shard, part as u64, STREAM_MERGE_PARTS, true);
+            for (shard, buckets, _, _) in &sub_outs {
+                acc.merge_part_bucket(shard, &buckets[part], (part as u64, STREAM_MERGE_PARTS));
             }
         });
-        for (_, counts, sub_loci) in sub_outs {
+        for (_, _, counts, sub_loci) in sub_outs {
             self.1.merge_from(counts);
             match &mut self.3 {
                 Some((quant, acc)) => quant.fold_assigned(acc, sub_loci), // no loci buffered

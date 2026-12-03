@@ -63,7 +63,7 @@ mod avx2 {
         _mm256_cvtepu8_epi32, _mm256_extract_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
         _mm256_max_epi32, _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permutevar8x32_epi32,
         _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_slli_epi32,
-        _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
+        _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_testz_si256,
     };
 
     #[target_feature(enable = "avx2")]
@@ -110,10 +110,6 @@ mod avx2 {
         carry: i32,
         prev_w: __m256i,
     ) -> (i32, __m256i) {
-        let (lane2, none) = (
-            _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14),
-            _mm256_set1_epi32(NO_RUN),
-        );
         // SAFETY: `cells` holds 8 i32.
         let w = unsafe { _mm256_loadu_si256(cells.as_ptr().cast()) };
         let rotate = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
@@ -121,11 +117,19 @@ mod avx2 {
             _mm256_permutevar8x32_epi32(w, rotate),
             _mm256_permutevar8x32_epi32(prev_w, rotate),
         );
+        let open = _mm256_sub_epi32(left, _mm256_set1_epi32(6));
+        let opens = _mm256_cmpgt_epi32(open, w);
+        if carry == NO_RUN && _mm256_testz_si256(opens, opens) != 0 {
+            return (NO_RUN, w);
+        }
+        let (lane2, none) = (
+            _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14),
+            _mm256_set1_epi32(NO_RUN),
+        );
         let op_lanes = _mm256_cvtepu8_epi32(_mm_set1_epi64x(i64::from_le_bytes(*ops)));
         let diag = _mm256_cmpeq_epi32(op_lanes, _mm256_setzero_si256());
-        let open = _mm256_sub_epi32(left, _mm256_set1_epi32(6));
         let key = _mm256_slli_epi32::<1>(_mm256_add_epi32(open, lane2));
-        let mut a = _mm256_blendv_epi8(none, key, _mm256_cmpgt_epi32(open, w));
+        let mut a = _mm256_blendv_epi8(none, key, opens);
         let mut t = _mm256_add_epi32(_mm256_slli_epi32::<1>(_mm256_add_epi32(w, lane2)), diag);
         for (idx, fill) in [
             (_mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6), 0b1),
