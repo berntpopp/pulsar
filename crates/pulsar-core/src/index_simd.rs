@@ -135,7 +135,7 @@ fn tag_match_mask_avx512(v: core::arch::x86_64::__m512i, lanes: u8, q: &ProbeQue
 }
 
 #[inline]
-fn prefetch<T>(r: &T) {
+pub(crate) fn prefetch<T>(r: &T) {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};

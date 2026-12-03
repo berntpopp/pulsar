@@ -19,6 +19,7 @@ use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
+use crate::retry_io::RetryIo;
 
 /// The two mates of one fragment (`None` = unmapped).
 pub type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
@@ -409,7 +410,7 @@ pub struct StreamingBamWriter<W: Write> {
     rg_id: Option<String>,
 }
 
-impl StreamingBamWriter<BufWriter<File>> {
+impl StreamingBamWriter<BufWriter<RetryIo<File>>> {
     /// Create a buffered streaming BAM file writer and emit the `BGZF`-compressed header.
     pub fn create<C: ContigView>(
         path: &Path,
@@ -417,7 +418,7 @@ impl StreamingBamWriter<BufWriter<File>> {
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<Self, IoError> {
         Self::create_with(path, contigs, rg_and_cl, |f| {
-            Ok(BufWriter::with_capacity(4 << 20, f))
+            Ok(BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
         })
     }
 }

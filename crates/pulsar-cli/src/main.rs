@@ -719,7 +719,7 @@ fn persist_and_print(
         )?;
         let md_dir = opts.repo_root.join("results");
         fs::create_dir_all(&md_dir)?;
-        fs::write(md_dir.join(format!("{}.md", spec.stem)), &doc)?;
+        pulsar_io::partial_file::write_output(&md_dir.join(format!("{}.md", spec.stem)), &doc)?;
     }
     if let Some(out_p) = &opts.output {
         let dst = resolve_smoke_out_path(out_p, opts.target, spec.stem);

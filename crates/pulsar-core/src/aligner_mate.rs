@@ -1,6 +1,7 @@
 //! Stack mate alignment representation, dual-allele template projection, and N-run helpers.
 
-use crate::aligner::{IndexedChrom, TemplateExonSeg, is_acgt};
+use crate::aligner::{IndexedChrom, TemplateExonSeg};
+use crate::aligner_long_seed::BASE2_LUT;
 use crate::realign::{MAX_TEMPLATE_LEN, RealignTier, SplicedLocusTemplate};
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
@@ -391,14 +392,25 @@ pub(crate) fn boundary_diff_word(
 }
 
 pub(crate) fn build_n_runs(ref_seq: &[u8]) -> Vec<(u32, u32)> {
-    let (mut runs, mut i) = (Vec::new(), 0usize);
-    while i < ref_seq.len() {
-        if is_acgt(ref_seq[i]) {
+    let (mut runs, mut i, len) = (Vec::new(), 0usize, ref_seq.len());
+    while i < len {
+        while i + 8 <= len
+            && (ref_seq[i..i + 8]
+                .iter()
+                .fold(0u8, |a, &b| a | BASE2_LUT[usize::from(b)])
+                & 4)
+                == 0
+        {
+            i += 8;
+        }
+        while i < len && (BASE2_LUT[usize::from(ref_seq[i])] & 4) == 0 {
             i += 1;
-            continue;
+        }
+        if i >= len {
+            break;
         }
         let start = i;
-        while i < ref_seq.len() && !is_acgt(ref_seq[i]) {
+        while i < len && (BASE2_LUT[usize::from(ref_seq[i])] & 4) != 0 {
             i += 1;
         }
         if let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(i)) {
@@ -661,5 +673,12 @@ mod tests {
             (m.span_cnt, m.junc_cnt, m.start_pos(), m.end_pos()),
             (2, 1, 1_000, 2_060)
         );
+    }
+
+    #[test]
+    fn build_n_runs_matches_is_acgt_across_8_byte_boundaries_and_u() {
+        let seq = b"ACGTUacgtuNNACGTACGTNRACGTu";
+        let got = build_n_runs(seq);
+        assert_eq!(got, vec![(10, 12), (20, 22)]);
     }
 }

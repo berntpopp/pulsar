@@ -2,6 +2,7 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_mate::overlaps_n_run;
 use crate::aligner_overhang_scan::mate_partner_bound;
 use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
@@ -304,9 +305,12 @@ pub(crate) fn dedup_mate_ase_spans(
         list.iter()
             .filter(|s| s.end > s.start)
             .map(|s| {
-                let hi = chr.het_snps.partition_point(|&p| p < s.end);
                 let lo = chr.het_snps.partition_point(|&p| p < s.start);
-                u16::try_from(hi - lo).unwrap_or(u16::MAX)
+                let n = chr.het_snps[lo..]
+                    .iter()
+                    .take_while(|&&p| p < s.end)
+                    .count();
+                u16::try_from(n).unwrap_or(u16::MAX)
             })
             .fold(0u16, u16::saturating_add)
     };
@@ -529,37 +533,7 @@ pub(crate) fn scan_bitplane_pattern(
     pat: &BitPattern,
     out: &mut [usize],
 ) -> usize {
-    let (s_lo, s_hi) = range;
-    if s_hi < s_lo + pat.len || out.is_empty() {
-        return 0;
-    }
-    let (stride, mut cur, mut found) = (64 - pat.len + 1, s_lo, 0usize);
-    while cur + pat.len <= s_hi {
-        let mut cand = (1u64 << ((s_hi - cur).min(64) - pat.len + 1)) - 1;
-        let (rl, rh, al, ah) = blocks.extract_u64_planes(cur);
-        let has_snp = (rl != al) || (rh != ah);
-        for k in 0..pat.len {
-            let m_ref = !(rl ^ pat.lo[k]) & !(rh ^ pat.hi[k]);
-            let m_both = if has_snp {
-                m_ref | (!(al ^ pat.lo[k]) & !(ah ^ pat.hi[k]))
-            } else {
-                m_ref
-            };
-            cand &= m_both >> k;
-            if cand == 0 {
-                break;
-            }
-        }
-        while cand != 0 {
-            (out[found], found) = (cur + (cand.trailing_zeros() as usize), found + 1);
-            if found == out.len() {
-                return found;
-            }
-            cand &= cand - 1;
-        }
-        cur += stride;
-    }
-    found
+    blocks.scan_pattern(range, (&pat.lo[..pat.len], &pat.hi[..pat.len]), out)
 }
 
 pub(crate) fn is_informative_kmer(read: &PackedRead2Bit, start: usize, k: usize) -> bool {
@@ -609,12 +583,30 @@ pub(crate) fn try_banded_single_indel_gapped(
         return;
     }
     let max_ed = ctx.cfg.max_edits_for_len(ctx.read.len);
+    let win = usize::try_from(ctx.diag - 20)
+        .ok()
+        .filter(|&g_lo| {
+            g_lo + 40 + m <= ctx.chr.ref_seq.len()
+                && !overlaps_n_run(&ctx.chr.n_runs, g_lo, g_lo + 40 + m)
+        })
+        .map(|g_lo| (g_lo, ctx.chr.blocks.load_window(g_lo)));
     let Some(hit) = realign_abridged_gapped(
         ctx.read,
         (&ctx.err_words, &ctx.alt_words),
         core,
         max_ed,
-        |s| compute_genomic_diff_words(ctx.chr, ctx.read, ctx.diag + i64::from(s)),
+        |s| {
+            let d = ctx.diag + i64::from(s);
+            if let Some((g_lo, ref w)) = win
+                && let Ok(gu) = usize::try_from(d)
+                && gu >= g_lo
+                && gu <= g_lo + 40
+            {
+                w.diff_words(ctx.read, gu)
+            } else {
+                compute_genomic_diff_words(ctx.chr, ctx.read, d)
+            }
+        },
     ) else {
         return;
     };

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant::GeneQuantRecord;
@@ -13,6 +13,7 @@ use pulsar_core::quant_outrider::{
     detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
+use pulsar_io::partial_file::write_output;
 
 use crate::{CliError, next_arg_path, next_parsed};
 
@@ -190,7 +191,7 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
             c.gene_id, c.log2_fc, c.z_score, c.p_value, c.padj_fdr
         );
     }
-    fs::write(&a.out, out)?;
+    write_output(&a.out, out)?;
     // Aberrant samples (no gene calls; excluded from the fit): `<out>.aberrant.tsv`.
     let mut bad = String::from("sample\n");
     for s in aberrant {
@@ -198,12 +199,12 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     }
     let mut path = a.out.clone().into_os_string();
     path.push(".aberrant.tsv");
-    fs::write(path, bad)?;
+    write_output(Path::new(&path), bad)?;
     // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
     if let Some(line) = q_line {
         let mut path = a.out.clone().into_os_string();
         path.push(".latent_q.tsv");
-        fs::write(path, format!("latent_q\tsource\n{line}"))?;
+        write_output(Path::new(&path), format!("latent_q\tsource\n{line}"))?;
     }
     Ok(())
 }
@@ -351,7 +352,7 @@ mod tests {
         let bad = dir.join("bad.genes.tsv");
         let _ = fs::write(&bad, format!("{HEAD}G1\tA\tchr1\t+\tabc\t1\t1\n"));
         let missing = dir.join("missing.genes.tsv");
-        let run = |p: &std::path::Path| {
+        let run = |p: &Path| {
             let a = OutriderArgs {
                 samples: vec![(String::from("s"), p.to_path_buf())],
                 out: dir.join("o.tsv"),

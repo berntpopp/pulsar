@@ -21,10 +21,12 @@ pub use crate::index::{
     try_cap_high_copy_tag_repeats,
 };
 use crate::index::{
-    PulsarHashRecord, SeedShardSlab, build_merged_exons_by_chrom, finish_hash_index_from_slabs,
-    hash_index_scatter_params, scatter_seed_chunk, thin_non_exonic_seeds,
+    PulsarHashRecord, SeedShardSlab, build_merged_exons_by_chrom, hash_index_scatter_params,
+    scatter_seed_chunk, thin_non_exonic_seeds,
 };
-use crate::index_dense::{DenseHashIndex, validate_dense_hash_index};
+use crate::index_dense::{
+    DenseHashIndex, finish_dense_hash_index_from_slabs, validate_dense_hash_index,
+};
 use crate::realign::collect_single_window_seeds;
 pub use crate::realign::{
     MAX_TEMPLATE_LEN, SplicedLocusTemplate, align_tiled_short_read, merge_tiled_mate_alignments,
@@ -199,7 +201,31 @@ impl VariantSplicedIndex {
         transcripts: &[IndexTranscript],
         low_mem: bool,
     ) -> Result<Self, IndexLimitError> {
-        let mut chroms = try_build_indexed_chroms(contigs, snps, None)?;
+        Self::try_build_owned_inner(contigs, snps, transcripts, (low_mem, false))
+    }
+
+    /// Fallibly build a long-read [`VariantSplicedIndex`] skipping short-read 2-bit reference planes.
+    pub fn try_build_owned_long(
+        contigs: Vec<IndexContig>,
+        snps: &[IndexSnp],
+        transcripts: &[IndexTranscript],
+        low_mem: bool,
+    ) -> Result<Self, IndexLimitError> {
+        Self::try_build_owned_inner(contigs, snps, transcripts, (low_mem, true))
+    }
+
+    fn try_build_owned_inner(
+        contigs: Vec<IndexContig>,
+        snps: &[IndexSnp],
+        transcripts: &[IndexTranscript],
+        (low_mem, skip_blocks): (bool, bool),
+    ) -> Result<Self, IndexLimitError> {
+        let plan = if skip_blocks {
+            BlockPlan::Skip
+        } else {
+            BlockPlan::Encode
+        };
+        let mut chroms = try_build_indexed_chroms(contigs, snps, plan)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
         let total_ref_bp: usize = chroms.iter().map(|c| c.ref_seq.len()).sum();
@@ -212,8 +238,7 @@ impl VariantSplicedIndex {
             scatter_seed_chunk(raw, mask, local_bits)
         });
         let total_seeds: usize = slabs.iter().map(SeedShardSlab::len).sum();
-        let buckets = finish_hash_index_from_slabs(slabs, bucket_bits, sharded)?;
-        let hash_index = DenseHashIndex::try_from_buckets(buckets.as_view())?;
+        let hash_index = finish_dense_hash_index_from_slabs(slabs, bucket_bits, sharded)?;
         Ok(Self {
             chroms,
             virtual_windows,
@@ -280,8 +305,38 @@ impl VariantSplicedIndex {
         (hash_index, total_seeds): (DenseHashIndex, usize),
         chrom_blocks: Option<Vec<ChromPlanes>>,
     ) -> Result<Self, IndexLimitError> {
+        let plan = chrom_blocks.map_or(BlockPlan::Encode, BlockPlan::Prebuilt);
+        Self::try_from_prebuilt_inner(
+            contigs,
+            (snps, transcripts),
+            (hash_index, total_seeds),
+            plan,
+        )
+    }
+
+    /// Construct a long-read [`VariantSplicedIndex`] from a prebuilt [`DenseHashIndex`], skipping
+    /// short-read 2-bit reference planes (`~775 MiB` on `GRCh38`).
+    pub fn try_from_prebuilt_owned_long(
+        contigs: Vec<IndexContig>,
+        (snps, transcripts): (&[IndexSnp], &[IndexTranscript]),
+        (hash_index, total_seeds): (DenseHashIndex, usize),
+    ) -> Result<Self, IndexLimitError> {
+        Self::try_from_prebuilt_inner(
+            contigs,
+            (snps, transcripts),
+            (hash_index, total_seeds),
+            BlockPlan::Skip,
+        )
+    }
+
+    fn try_from_prebuilt_inner(
+        contigs: Vec<IndexContig>,
+        (snps, transcripts): (&[IndexSnp], &[IndexTranscript]),
+        (hash_index, total_seeds): (DenseHashIndex, usize),
+        plan: BlockPlan,
+    ) -> Result<Self, IndexLimitError> {
         validate_dense_hash_index(&hash_index.as_view())?;
-        let mut chroms = try_build_indexed_chroms(contigs, snps, chrom_blocks)?;
+        let mut chroms = try_build_indexed_chroms(contigs, snps, plan)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
         let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
         Ok(Self {
@@ -305,6 +360,22 @@ impl VariantSplicedIndex {
     #[must_use]
     pub const fn is_whole_genome(&self) -> bool {
         self.total_seeds > 50_000_000
+    }
+
+    /// Release seed and virtual-window search tables no longer needed after long-read alignment
+    /// and fusion calling (~4.5-5.3 GiB on `GRCh38`), preserving `chroms` (`ref_seq`, names,
+    /// annotations) and `total_seeds` (used by [`Self::is_whole_genome`] during phasing).
+    /// Alignment/seed lookups and bitplane readers must not be called on this index afterward.
+    pub fn release_search_tables(&mut self) {
+        self.hash_index = DenseHashIndex {
+            offsets: Vec::new(),
+            records: Vec::new(),
+        };
+        self.virtual_windows = Vec::new();
+        self.long_seeds = None;
+        for chr in &mut self.chroms {
+            chr.blocks = ChromPlanes::default();
+        }
     }
 
     /// Resolve a genomic `flat_coord` (`< VIRTUAL_COORD_BASE`) into `(chrom_id, pos_0b)`.
@@ -425,10 +496,39 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPla
     (if has_alt { alt } else { Vec::new() }, het, hom, alt2)
 }
 
+enum BlockPlan {
+    Encode,
+    Prebuilt(Vec<ChromPlanes>),
+    Skip,
+}
+
+fn build_chrom_blocks(
+    skip: bool,
+    pre: Option<ChromPlanes>,
+    ref_seq: &[u8],
+    alt_seq: &[u8],
+    alt2: Vec<(u32, u8)>,
+) -> ChromPlanes {
+    if skip {
+        return ChromPlanes::default();
+    }
+    let (n_blk, alt_slice) = (
+        ref_seq.len().div_ceil(128),
+        if alt_seq.is_empty() { ref_seq } else { alt_seq },
+    );
+    let mut blocks = pre
+        .filter(|p| p.len() == n_blk)
+        .unwrap_or_else(|| ChromPlanes::encode(ref_seq, alt_slice));
+    for (pos, b2) in alt2 {
+        blocks.set_ref_base(pos as usize, b2);
+    }
+    blocks
+}
+
 fn try_build_indexed_chroms(
     contigs: Vec<IndexContig>,
     snps: &[IndexSnp],
-    chrom_blocks: Option<Vec<ChromPlanes>>,
+    plan: BlockPlan,
 ) -> Result<Vec<IndexedChrom>, IndexLimitError> {
     let specs: Vec<(&str, usize)> = contigs
         .iter()
@@ -447,8 +547,11 @@ fn try_build_indexed_chroms(
         offsets.push(flat_offset);
         flat_offset += u32::try_from(c.seq.len()).unwrap_or(VIRTUAL_COORD_BASE);
     }
-    let mut pre: Vec<Option<ChromPlanes>> =
-        chrom_blocks.map_or_else(Vec::new, |v| v.into_iter().map(Some).collect());
+    let skip_blocks = matches!(plan, BlockPlan::Skip);
+    let mut pre: Vec<Option<ChromPlanes>> = match plan {
+        BlockPlan::Prebuilt(v) => v.into_iter().map(Some).collect(),
+        BlockPlan::Encode | BlockPlan::Skip => Vec::new(),
+    };
     pre.resize(contigs.len(), None);
     Ok(contigs
         .into_par_iter()
@@ -457,16 +560,10 @@ fn try_build_indexed_chroms(
         .enumerate()
         .with_max_len(1) // one task per contig, not one per run of large chromosomes
         .map(|(idx, ((c, flat_offset), pre))| {
-            let (chrom_id, n_blk) = (u8::try_from(idx).unwrap_or(0), c.seq.len().div_ceil(128));
+            let chrom_id = u8::try_from(idx).unwrap_or(0);
             let (alt_seq, het_snps, hom_alt_snps, alt2) =
                 build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
-            let alt_slice = if alt_seq.is_empty() { &c.seq } else { &alt_seq };
-            let mut blocks = pre
-                .filter(|p| p.len() == n_blk)
-                .unwrap_or_else(|| ChromPlanes::encode(&c.seq, alt_slice));
-            for (pos, b2) in alt2 {
-                blocks.set_ref_base(pos as usize, b2);
-            }
+            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_seq, alt2);
             let n_runs = build_n_runs(&c.seq);
             IndexedChrom {
                 name: c.name,

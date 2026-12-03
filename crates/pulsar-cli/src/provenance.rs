@@ -3,6 +3,8 @@
 
 use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
+use pulsar_io::partial_file::write_output;
+use pulsar_io::retry_io::RetryIo;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
@@ -145,7 +147,10 @@ fn prehash_entry(path: &Path, cache: &[DigestEntry]) -> Option<DigestEntry> {
     if (cache.iter()).any(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm) {
         return None;
     }
-    let (sha, bytes) = fs::File::open(path).and_then(sha256_reader).ok()?;
+    let (sha, bytes) = fs::File::open(path)
+        .map(RetryIo::new)
+        .and_then(sha256_reader)
+        .ok()?;
     (bytes == meta.len()).then_some((canon, bytes, sha, mtime))
 }
 
@@ -224,7 +229,10 @@ fn digest_file(path: &Path, cache: &[DigestEntry]) -> Option<Value> {
     {
         return Some(json!({ "path": path_str, "sha256": sha, "bytes": bytes }));
     }
-    let (sha256, bytes) = match fs::File::open(path).and_then(sha256_reader) {
+    let (sha256, bytes) = match fs::File::open(path)
+        .map(RetryIo::new)
+        .and_then(sha256_reader)
+    {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
@@ -357,7 +365,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
     if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, json_text)?;
+    write_output(path, json_text)?;
     let mut resolved = config.clone();
     if resolved.threads == 0 {
         resolved.threads = pulsar_core::index::rayon::current_num_threads();
@@ -440,7 +448,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     let cfg_toml = cfg.to_toml_string();
     let cfg_sha = sha256_hex(cfg_toml.as_bytes());
     let cfg_path = Path::new(&format!("{}.config.toml", out_path.display())).to_path_buf();
-    fs::write(&cfg_path, &cfg_toml)?;
+    write_output(&cfg_path, &cfg_toml)?;
 
     let mut in_paths: Vec<&Path> = Vec::with_capacity(input_list.len());
     for p in input_list {
@@ -485,7 +493,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     });
     let prov_path = Path::new(&format!("{}.prov.json", out_path.display())).to_path_buf();
     let json_str = serde_json::to_string_pretty(&rec).map_err(io::Error::other)?;
-    fs::write(prov_path, format!("{json_str}\n"))
+    write_output(&prov_path, format!("{json_str}\n"))
 }
 
 #[cfg(test)]
