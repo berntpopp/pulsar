@@ -221,8 +221,11 @@ fn oracle_counts(
             [(0u32, 0u8, 0u8); MAX_PACKED_READ_LEN],
             [(0, 0, 0); MAX_PACKED_READ_LEN],
         );
-        let n1 = acc.collect_mate_bases(chroms, m1, (r1, q1), &mut b1);
-        let n2 = m2.map_or(0, |m| acc.collect_mate_bases(chroms, &m, (r2, q2), &mut b2));
+        let mut ind = Vec::new();
+        let n1 = acc.collect_mate_bases(chroms, m1, (r1, q1), (&mut b1, &mut ind));
+        let n2 = m2.map_or(0, |m| {
+            acc.collect_mate_bases(chroms, &m, (r2, q2), (&mut b2, &mut ind))
+        });
         let (cid1, cid2) = (m1.chrom_id, m2.map_or(0, |m| m.chrom_id));
         let (s1, s2) = (&b1[..n1], &b2[..n2]);
         let find = |s: &[(u32, u8, u8)], pos: u32| {
@@ -273,6 +276,11 @@ fn oracle_finish(
         }
     }
     out.sort_unstable_by_key(|r| (r.chrom_id, r.pos_0b, r.ref_base, r.alt_base));
+    for block in out.chunk_by_mut(|a, b| a.chrom_id == b.chrom_id) {
+        if let Some(chr) = chroms.get(usize::from(block[0].chrom_id)) {
+            flag_chrom_rna_editing(chr, block);
+        }
+    }
     out
 }
 fn observe_all(acc: &mut ShortReadVcfAccumulator, chroms: &[IndexedChrom], pairs: &[Pair]) {
@@ -319,7 +327,12 @@ fn vcf_is_byte_identical_to_hashing_every_base() {
                 want.iter().filter(|r| matches!(r.gt, Het | HomAlt)).count() > 5,
                 "seed {seed}"
             );
-            let got = format_short_read_vcf(&a.finish(&chroms, &cfg), &contigs, "S");
+            let finished = a.finish(&chroms, &cfg);
+            let called_snvs: Vec<ShortVcfRecord> = finished
+                .into_iter()
+                .filter(|r| r.ref_allele.is_empty())
+                .collect();
+            let got = format_short_read_vcf(&called_snvs, &contigs, "S");
             let want = format_short_read_vcf(&want, &contigs, "S");
             assert_eq!(got, want, "seed {seed} targeted={targeted}");
         }

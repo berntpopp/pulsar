@@ -35,9 +35,8 @@ fn overlapped_het_snps<'a>(
                 .take_while(move |&&p| p < sp.end)
                 .map(|&p| {
                     let h2 = chr
-                        .alt_seq
-                        .get(p as usize)
-                        .is_some_and(u8::is_ascii_lowercase);
+                        .alt_base_at(p as usize)
+                        .is_some_and(|b| b.is_ascii_lowercase());
                     (p, h2)
                 })
         })
@@ -111,10 +110,10 @@ pub(crate) fn mate_haplotype(
         for &p in chr.het_snps[lo..].iter().take_while(|&&p| p < sp.end) {
             let rd = rd.get_or_insert_with(|| if mate.is_rc { read.revcomp() } else { *read });
             let q = mate.read_offset_past_indels(r_off + (p - sp.start) as usize);
-            let (Some(base), Some(&r), Some(&a)) = (
+            let (Some(base), Some(&r), Some(a)) = (
                 q.and_then(|q| read_base(rd, q)),
                 chr.ref_seq.get(p as usize),
-                chr.alt_seq.get(p as usize),
+                chr.alt_base_at(p as usize),
             ) else {
                 continue;
             };
@@ -232,10 +231,10 @@ pub(crate) fn classify_long_haplotype(
                 continue;
             }
             let p = pos as usize;
-            if p >= 5 && p + 6 <= chr.alt_seq.len() {
-                let alt_ctx = &chr.alt_seq[p - 5..p + 6];
-                let mut ref_ctx = [0u8; 11];
-                ref_ctx.copy_from_slice(alt_ctx);
+            if p >= 5 && p + 6 <= chr.ref_seq.len() {
+                let mut alt_ctx = [0u8; 11];
+                chr.copy_alt_slice(p - 5, &mut alt_ctx);
+                let mut ref_ctx = alt_ctx;
                 ref_ctx[5] = chr.ref_seq[p];
                 let q_off = prior_bp + (p - s);
                 let slack = 64 + (q_off >> 4);
@@ -244,7 +243,7 @@ pub(crate) fn classify_long_haplotype(
                     (q_off + slack + 11).min(seq.len()),
                 );
                 let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
-                let (alt_m, ref_m) = (has(alt_ctx), has(&ref_ctx));
+                let (alt_m, ref_m) = (has(&alt_ctx), has(&ref_ctx));
                 if alt_m != ref_m {
                     let cur_ps = phase_set(chr, pos);
                     if let Some(prev) = ps_id
@@ -253,7 +252,7 @@ pub(crate) fn classify_long_haplotype(
                         return (HaplotypeTag::Unknown, 0);
                     }
                     ps_id = Some(cur_ps);
-                    let is_h1 = alt_m ^ chr.alt_seq[p].is_ascii_lowercase();
+                    let is_h1 = alt_m ^ alt_ctx[5].is_ascii_lowercase();
                     (h1, h2) = (h1 + u32::from(is_h1), h2 + u32::from(!is_h1));
                 }
             }

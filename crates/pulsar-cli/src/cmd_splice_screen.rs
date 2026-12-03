@@ -29,7 +29,7 @@ use crate::{CliError, next_arg_path, next_parsed};
 
 #[path = "cmd_splice_screen_ae.rs"]
 mod ae;
-use ae::{bb_ae_cells, bb_ae_opts};
+use ae::{bb_ae_opts, bb_ae_prepare, bb_ae_write};
 
 /// Smallest cohort (reported + panel) that gets any output; below it the null is uncalibrated.
 const MIN_RANK_N: usize = 25;
@@ -483,19 +483,21 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         padj: mode == Mode::Calls || a.all,
     };
     // fitted before the output is opened, so an untestable cohort writes no `.partial`
-    let ae_cells = a
+    let ae_prep = a
         .bb_ae
-        .map(|ae| bb_ae_cells(a, &ae, &cohort, &cfg, mode))
+        .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg).map(|p| (ae, p)))
         .transpose()?;
     let per_sample = with_output(&a.out, |w| {
         fmt.header(w)?;
+        if let Some((ae, prep)) = &ae_prep {
+            return bb_ae_write(prep, a, ae, (&cfg, mode), (&fmt, w));
+        }
         let mut per_sample = vec![0usize; a.samples.len()];
-        if a.all && ae_cells.is_none() {
+        if a.all {
             write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
             return Ok(per_sample);
         }
-        let cells =
-            ae_cells.unwrap_or_else(|| screen(&cohort, &cfg, a.samples.len(), mode, Some(a.top_k)));
+        let cells = screen(&cohort, &cfg, a.samples.len(), mode, Some(a.top_k));
         for c in &cells {
             per_sample[c.sample_idx] += 1;
             fmt.row(w, c, per_sample[c.sample_idx])?;

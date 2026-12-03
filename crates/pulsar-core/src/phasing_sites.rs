@@ -6,35 +6,82 @@ use crate::phasing::{
     DiscoveredRnaVariant, PhasingConfig, ReadVarObs, VariantClass, probe_read_at_candidates,
 };
 use crate::phasing_mec::try_build_hom_alt_variant;
+use crate::seq_flat::ReadSeqs;
 use crate::splicing::SpliceStrand;
 use crate::stats::compute_het_gq;
 use rayon::prelude::*;
 
-/// Each read's candidate-site observations, `site << 1 | is_alt`, in probe order, packed by
-/// [`push_obs`] (#369: a B7 `HiFi` sample has 1.98e9 of them, 16 GB as `u64`; mostly 1 B packed).
-fn probe_reads(
+/// Flat varint-packed candidate observations across all reads (`#378`): one contiguous buffer +
+/// `offsets` instead of millions of per-read heap `Vec<u8>` allocations.
+struct FlatReadObs {
+    data: Vec<u8>,
+    offsets: Vec<u64>,
+}
+
+impl FlatReadObs {
+    #[inline]
+    fn slice(&self, r_idx: usize) -> &[u8] {
+        let s = usize::try_from(self.offsets[r_idx]).unwrap_or(0);
+        let e = usize::try_from(self.offsets[r_idx + 1]).unwrap_or(s);
+        &self.data[s..e]
+    }
+}
+
+/// Each read's candidate-site observations, `site << 1 | is_alt`, in probe order, packed into a
+/// flat buffer in parallel read chunks (`#369`, `#378`).
+fn probe_reads<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
-    oriented_reads: &[std::borrow::Cow<'_, [u8]>],
+    reads: &R,
     alignments: &[Option<LongReadAlignment>],
     cand_sites: &[(u8, u32, u8, SpliceStrand)],
     sj_margin: u32,
-) -> Vec<Vec<u8>> {
-    oriented_reads
-        .par_iter()
-        .zip(alignments.par_iter())
-        .map(|(seq, aln_opt)| {
-            let (mut obs, mut prev) = (Vec::new(), 0);
-            if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
-                && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
-            {
-                probe_read_at_candidates(chr, seq, aln, (cand_sites, sj_margin), &mut |s, alt| {
-                    push_obs(&mut obs, &mut prev, (s as u64) << 1 | u64::from(alt));
-                });
+) -> FlatReadObs {
+    const CHUNK: usize = 8_192;
+    let n = alignments.len();
+    let chunks: Vec<(Vec<u8>, Vec<u32>)> = (0..n.div_ceil(CHUNK))
+        .into_par_iter()
+        .map(|ci| {
+            let (lo, hi) = (ci * CHUNK, ((ci + 1) * CHUNK).min(n));
+            let (mut data, mut lens, mut seq_buf) = (
+                Vec::with_capacity((hi - lo) * 8),
+                Vec::with_capacity(hi - lo),
+                Vec::new(),
+            );
+            for (r_idx, aln_opt) in alignments.iter().enumerate().take(hi).skip(lo) {
+                let start = data.len();
+                if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+                    && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
+                {
+                    let mut prev = 0u64;
+                    reads.with_oriented_seq(r_idx, aln.is_rc, &mut seq_buf, |seq| {
+                        probe_read_at_candidates(
+                            chr,
+                            seq,
+                            aln,
+                            (cand_sites, sj_margin),
+                            &mut |s, alt| {
+                                push_obs(&mut data, &mut prev, (s as u64) << 1 | u64::from(alt));
+                            },
+                        );
+                    });
+                }
+                lens.push(u32::try_from(data.len() - start).unwrap_or(u32::MAX));
             }
-            obs.shrink_to_fit(); // every read's buffer is held until genotyping ends
-            obs
+            (data, lens)
         })
-        .collect()
+        .collect();
+    let total_bytes: usize = chunks.iter().map(|(d, _)| d.len()).sum();
+    let mut data = Vec::with_capacity(total_bytes);
+    let mut offsets = Vec::with_capacity(n + 1);
+    offsets.push(0u64);
+    for (d, lens) in chunks {
+        data.extend_from_slice(&d);
+        for len in lens {
+            let next = offsets.last().copied().unwrap_or(0) + u64::from(len);
+            offsets.push(next);
+        }
+    }
+    FlatReadObs { data, offsets }
 }
 
 /// Append observation `o` (`site << 1 | is_alt`) as a LEB128 varint of the zigzag site delta to
@@ -82,15 +129,17 @@ fn decode_obs(buf: &[u8]) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-pub(crate) fn genotype_and_collect_observations(
+pub(crate) type CandSite = (u8, u32, u8, SpliceStrand);
+
+pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
-    oriented_reads: &[std::borrow::Cow<'_, [u8]>],
+    reads: &R,
     alignments: &[Option<LongReadAlignment>],
-    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    (cand_sites, reads_by_chrom): (&[CandSite], &[Vec<u32>]),
     cfg: &PhasingConfig,
 ) -> (Vec<DiscoveredRnaVariant>, ReadVarObs) {
-    let per_read = probe_reads(index, oriented_reads, alignments, cand_sites, cfg.sj_margin);
-    let counts = site_counts(&per_read, cand_sites.len());
+    let per_read = probe_reads(index, reads, alignments, cand_sites, cfg.sj_margin);
+    let counts = site_counts_by_chrom(&per_read, cand_sites, reads_by_chrom);
     // A site's call depends only on its own counts: judged in parallel, kept in site order.
     let judged: Vec<Option<(DiscoveredRnaVariant, bool)>> = (0..cand_sites.len())
         .into_par_iter()
@@ -107,42 +156,72 @@ pub(crate) fn genotype_and_collect_observations(
         }
         variants.push(v);
     }
-    (variants, het_read_obs(per_read, &het_idx))
+    (variants, het_read_obs(&per_read, &het_idx))
 }
 
-/// `[depth, alt count]` per site, saturating at `u32::MAX`: summed over 32 read blocks in
-/// parallel (per-observation atomic adds on shared counters cost ~1,200 CPU-s on ONT cDNA).
-fn site_counts(per_read: &[Vec<u8>], n_sites: usize) -> Vec<[u32; 2]> {
-    let add = |mut a: Vec<[u32; 2]>, b: Vec<[u32; 2]>| {
-        for (x, y) in a.iter_mut().zip(&b) {
-            *x = [x[0].saturating_add(y[0]), x[1].saturating_add(y[1])];
+/// `[depth, alt count]` per site, computed one chromosome per task (`#378`): allocates one total
+/// site-count array across all chromosomes instead of duplicating `n_sites` 32x across threads.
+fn site_counts_by_chrom(
+    per_read: &FlatReadObs,
+    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    reads_by_chrom: &[Vec<u32>],
+) -> Vec<[u32; 2]> {
+    let n_chroms = reads_by_chrom.len();
+    let mut ranges = vec![(0usize, 0usize); n_chroms];
+    let mut i = 0usize;
+    while i < cand_sites.len() {
+        let cid = usize::from(cand_sites[i].0);
+        let lo = i;
+        while i < cand_sites.len() && usize::from(cand_sites[i].0) == cid {
+            i += 1;
         }
-        a
-    };
-    (per_read.par_chunks(per_read.len().div_ceil(32).max(1)))
-        .map(|reads| {
-            let mut c = vec![[0u32; 2]; n_sites];
-            for o in reads.iter().flat_map(|r| decode_obs(r)) {
-                let e = &mut c[(o >> 1) as usize];
-                *e = [
-                    e[0].saturating_add(1),
-                    e[1].saturating_add(u32::from(o & 1 == 1)),
-                ];
+        if cid < n_chroms {
+            ranges[cid] = (lo, i);
+        }
+    }
+    let per_chr: Vec<Vec<[u32; 2]>> = (0..n_chroms)
+        .into_par_iter()
+        .map(|cid| {
+            let (lo, hi) = ranges[cid];
+            let mut c = vec![[0u32; 2]; hi - lo];
+            if c.is_empty() {
+                return c;
+            }
+            for &r_idx in &reads_by_chrom[cid] {
+                for o in decode_obs(per_read.slice(r_idx as usize)) {
+                    let s = (o >> 1) as usize;
+                    if s >= lo && s < hi {
+                        let e = &mut c[s - lo];
+                        *e = [
+                            e[0].saturating_add(1),
+                            e[1].saturating_add(u32::from(o & 1 == 1)),
+                        ];
+                    }
+                }
             }
             c
         })
-        .reduce(|| vec![[0u32; 2]; n_sites], add)
+        .collect();
+    let mut out = vec![[0u32; 2]; cand_sites.len()];
+    for (cid, counts) in per_chr.into_iter().enumerate() {
+        let (lo, hi) = ranges[cid];
+        out[lo..hi].copy_from_slice(&counts);
+    }
+    out
 }
 
 /// Each read's `(variant, is_alt)` at het sites (`het_idx[site]`, `usize::MAX` if none), in the
 /// order a walk over the sites, each over its reads in read order, pushes them: a stable sort
 /// of the read's het-site observations by site.
-fn het_read_obs(per_read: Vec<Vec<u8>>, het_idx: &[usize]) -> ReadVarObs {
-    per_read
+fn het_read_obs(per_read: &FlatReadObs, het_idx: &[usize]) -> ReadVarObs {
+    let n = per_read.offsets.len().saturating_sub(1);
+    (0..n)
         .into_par_iter()
-        .map(|packed| {
+        .map(|r_idx| {
             let het = |o: u64| Some(het_idx[(o >> 1) as usize]).filter(|&v| v != usize::MAX);
-            let mut obs: Vec<u64> = decode_obs(&packed).filter(|&o| het(o).is_some()).collect();
+            let mut obs: Vec<u64> = decode_obs(per_read.slice(r_idx))
+                .filter(|&o| het(o).is_some())
+                .collect();
             obs.sort_by_key(|o| o >> 1);
             obs.into_iter()
                 .filter_map(|o| Some((het(o)?, o & 1 == 1)))
@@ -226,8 +305,15 @@ mod tests {
                 }
             }
         }
-        let packed: Vec<Vec<u8>> = per_read.iter().map(|r| pack(r)).collect();
-        assert_eq!(het_read_obs(packed, &het_idx), want);
+        let mut flat = FlatReadObs {
+            data: Vec::new(),
+            offsets: vec![0],
+        };
+        for r in &per_read {
+            flat.data.extend_from_slice(&pack(r));
+            flat.offsets.push(flat.data.len() as u64);
+        }
+        assert_eq!(het_read_obs(&flat, &het_idx), want);
     }
 
     fn pack(obs: &[u64]) -> Vec<u8> {
@@ -256,8 +342,21 @@ mod tests {
         let run: Vec<u64> = (1_000..1_500).map(|s| s << 1 | (s & 1)).collect();
         // site +1 steps after the first: one byte per observation
         assert_eq!(pack(&run).len(), 2 + 499);
+        let mut flat = FlatReadObs {
+            data: Vec::new(),
+            offsets: vec![0],
+        };
+        for r in [&[4u64, 5, 5][..], &[5u64][..]] {
+            flat.data.extend_from_slice(&pack(r));
+            flat.offsets.push(flat.data.len() as u64);
+        }
+        let cands = [
+            (0u8, 10u32, b'A', SpliceStrand::Forward),
+            (0u8, 20u32, b'C', SpliceStrand::Forward),
+            (0u8, 30u32, b'G', SpliceStrand::Forward),
+        ];
         assert_eq!(
-            site_counts(&[pack(&[4, 5, 5]), pack(&[5])], 3),
+            site_counts_by_chrom(&flat, &cands, &[vec![0, 1]]),
             vec![[0, 0], [0, 0], [4, 3]]
         );
         // a corrupt over-long varint (11 continuation bytes) ends the stream, no shift overflow

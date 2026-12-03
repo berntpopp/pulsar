@@ -169,6 +169,7 @@ impl PhasingParams {
             min_af: self.min_af,
             max_af: self.max_af,
             sj_margin: self.sj_margin,
+            allow_homopolymer_indels: false,
         }
     }
 }

@@ -31,14 +31,32 @@ pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec
         *dp_score -= 4 + 2 * i32::try_from(rows + cols).unwrap_or(0);
         return vec![if rows > 0 { 1u8 } else { 2u8 }; rows + cols];
     }
-    if rows == cols && qm.eq_ignore_ascii_case(tm) {
-        *dp_score += 2 * i32::try_from(rows).unwrap_or(0);
-        return vec![0u8; rows];
+    if rows == cols
+        && let Some(ops) = try_diag_fast_path(qm, tm, dp_score)
+    {
+        return ops;
     }
     NW_SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
         banded_spliced_nw_with_scratch(qm, tm, dp_score, &mut s)
     })
+}
+
+/// Equal-length indel-free fast path (`#375`): any gapped path on `rows == cols` opens at least
+/// one insertion and one deletion (`<= 2L - 14`), so an all-diagonal path with `m <= 2` mismatches
+/// (`2L - 6m >= 2L - 12`) is strictly the unique global optimum.
+fn try_diag_fast_path(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Option<Vec<u8>> {
+    let mut mm = 0u32;
+    for (&q, &t) in qm.iter().zip(tm) {
+        if !q.eq_ignore_ascii_case(&t) {
+            mm += 1;
+            if mm > 2 {
+                return None;
+            }
+        }
+    }
+    *dp_score += 2 * i32::try_from(qm.len()).unwrap_or(0) - 6 * mm.cast_signed();
+    Some(vec![0u8; qm.len()])
 }
 
 fn banded_spliced_nw_with_scratch(
@@ -343,6 +361,33 @@ mod tests {
             let ops = banded_spliced_nw(&read, &tgt, &mut score);
             assert_eq!(ops, per_cell(&read, &tgt, &mut oracle), "case {i}");
             assert_eq!(score, oracle, "case {i}");
+        }
+    }
+
+    #[test]
+    fn diag_fast_path_matches_full_dp_up_to_two_mismatches() {
+        let mut rng = ChaCha8Rng::seed_from_u64(375);
+        for n in [1usize, 2, 3, 5, 16, 64, 250] {
+            for mm in 0..=4usize {
+                for rep in 0..25 {
+                    let tgt: Vec<u8> = (0..n).map(|_| b"ACGTacgt"[rng.gen_range(0..8)]).collect();
+                    let mut q = tgt.clone();
+                    for _ in 0..mm {
+                        let p = rng.gen_range(0..n);
+                        q[p] = match q[p].to_ascii_uppercase() {
+                            b'A' => b'C',
+                            b'C' => b'G',
+                            b'G' => b'T',
+                            _ => b'A',
+                        };
+                    }
+                    let (mut s_fast, mut s_ref) = (0i32, 0i32);
+                    let ops = banded_spliced_nw(&q, &tgt, &mut s_fast);
+                    let want = per_cell(&q, &tgt, &mut s_ref);
+                    assert_eq!(ops, want, "n={n} mm={mm} rep={rep}");
+                    assert_eq!(s_fast, s_ref, "n={n} mm={mm} rep={rep}");
+                }
+            }
         }
     }
 

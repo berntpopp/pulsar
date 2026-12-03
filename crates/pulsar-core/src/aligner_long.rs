@@ -18,7 +18,9 @@ pub use crate::aligner_long_cigar::{
     format_long_sam_record, populate_long_alignment_cigar, push_cigar_op, quantize_splice_pwm_i8,
 };
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
-use crate::aligner_long_junc::{drop_unsupported_internal_exons, snap_junctions_to_annotation};
+use crate::aligner_long_junc::{
+    drop_unsupported_internal_exons, drop_unsupported_terminal_exons, snap_junctions_to_annotation,
+};
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
 use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
@@ -355,6 +357,9 @@ fn finalize_best_long_cand(
             populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
         }
         snap_junctions_to_annotation(chr, oriented, win);
+        if drop_unsupported_terminal_exons(chr, oriented, win) {
+            populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
+        }
     } else {
         populate_long_nm_fast(&chr.ref_seq, oriented, win);
     }

@@ -165,6 +165,27 @@ impl ChromPlanes {
         }
     }
 
+    /// Overwrite the 2-bit `ALT` base at `bp_offset` and keep `REF` (`#376`); a `REF`-only
+    /// chromosome becomes dual first so sparse ALT patching never materializes a dense `alt_seq`.
+    pub fn set_alt_base(&mut self, bp_offset: usize, base: u8) {
+        if bp_offset >> 7 < self.len() {
+            self.make_dual();
+        }
+        if let Self::Dual(v) = self
+            && let Some(dst) = v.get_mut(bp_offset >> 7)
+        {
+            let (w, bit) = ((bp_offset & 127) >> 6, bp_offset & 63);
+            let (al, ah) = match base {
+                b'C' | b'c' => (1u64, 0u64),
+                b'G' | b'g' => (0, 1),
+                b'T' | b't' | b'U' | b'u' => (1, 1),
+                _ => (0, 0),
+            };
+            dst.alt_lo[w] = (dst.alt_lo[w] & !(1u64 << bit)) | (al << bit);
+            dst.alt_hi[w] = (dst.alt_hi[w] & !(1u64 << bit)) | (ah << bit);
+        }
+    }
+
     /// Find up to `out.len()` exact dual-allele matches of `(pat_lo, pat_hi)` (`1..=64` bp) inside
     /// `s_lo..s_hi` by stepping aligned 64-bp bitplane words (eliminating per-step unaligned shifts).
     pub(crate) fn scan_pattern(

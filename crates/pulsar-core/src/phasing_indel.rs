@@ -13,6 +13,8 @@ use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::fmath;
 use crate::phasing::PhasingConfig;
+use crate::phasing_indel_cigar::scan_chrom_indels;
+use crate::seq_flat::ReadSeqs;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
 /// A natively discovered and haplotype-phased exonic small indel (`1..=15 bp`) or dense MNP (`2..=3 bp`).
@@ -39,11 +41,11 @@ pub struct DiscoveredRnaIndel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct IndelKey {
-    chrom_id: u8,
-    pos_0b: u32,
-    ref_allele: Vec<u8>,
-    alt_allele: Vec<u8>,
+pub(crate) struct IndelKey {
+    pub(crate) chrom_id: u8,
+    pub(crate) pos_0b: u32,
+    pub(crate) ref_allele: Vec<u8>,
+    pub(crate) alt_allele: Vec<u8>,
 }
 
 /// Discover, genotype, and phase `1..=15 bp` exonic indels and dense MNPs across oriented long reads.
@@ -55,52 +57,71 @@ pub fn discover_and_phase_rna_indels<S: AsRef<[u8]> + Sync>(
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
     cfg: &PhasingConfig,
 ) -> Vec<DiscoveredRnaIndel> {
-    let per_read: Vec<ReadScan> = oriented_reads
-        .par_iter()
-        .zip(alignments.par_iter())
-        .map(|(read, aln_opt)| {
-            let mut scan = ReadScan::default();
-            if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
-                && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
-            {
-                let strand = infer_read_tx_strand(chr, aln);
-                scan_read_indel_windows(chr, read.as_ref(), aln, strand, &mut scan);
-            }
-            scan
-        })
-        .collect();
+    discover_and_phase_rna_indels_inner(
+        index,
+        oriented_reads,
+        alignments,
+        read_ps_tags,
+        (cfg, true),
+    )
+}
 
-    let mut raw_events: FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>> = FxHashMap::default();
-    let (mut starts, mut ends) = (
-        Vec::with_capacity(per_read.len()),
-        Vec::with_capacity(per_read.len()),
-    );
-    for (r_idx, scan) in per_read.into_iter().enumerate() {
-        let hi_bits = u64::from(scan.chrom_id) << 32;
-        starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
-        ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
-        for (key, strand) in scan.hits {
-            let list = raw_events.entry(key).or_default();
-            if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
-                list.push((r_idx, strand));
-            }
+/// [`discover_and_phase_rna_indels`] over any [`ReadSeqs`] store (orienting reads on the fly).
+#[must_use]
+pub(crate) fn discover_and_phase_rna_indels_store<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &[Option<LongReadAlignment>],
+    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
+    cfg: &PhasingConfig,
+) -> Vec<DiscoveredRnaIndel> {
+    discover_and_phase_rna_indels_inner(index, reads, alignments, read_ps_tags, (cfg, false))
+}
+
+fn discover_and_phase_rna_indels_inner<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &[Option<LongReadAlignment>],
+    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
+    (cfg, pre_oriented): (&PhasingConfig, bool),
+) -> Vec<DiscoveredRnaIndel> {
+    let mut by_chrom = vec![Vec::<u32>::new(); index.chroms.len()];
+    for (r_idx, aln_opt) in alignments.iter().enumerate() {
+        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+            && let Some(slot) = by_chrom.get_mut(usize::from(aln.chrom_id))
+            && let Ok(ri) = u32::try_from(r_idx)
+        {
+            slot.push(ri);
         }
     }
-
     let min_alt = cfg.min_alt_count.max(MIN_INDEL_ALT) as usize;
-    let mut cands: Vec<(IndelKey, Vec<(usize, SpliceStrand)>)> = raw_events
-        .into_iter()
-        .filter(|(_, alt_reads)| alt_reads.len() >= min_alt)
-        .collect();
-    cands.sort_by_key(|(a, _)| (a.chrom_id, a.pos_0b));
-    let covs = compute_candidate_coverages(&cands, starts, ends);
-    let mut out: Vec<DiscoveredRnaIndel> = cands
-        .into_par_iter()
-        .zip(covs)
-        .filter_map(|((key, alt_reads), total_cov)| {
-            genotype_indel_candidate(key, &alt_reads, total_cov, read_ps_tags, cfg)
-        })
-        .collect();
+    let mut out = Vec::new();
+    for (cid_us, r_list) in by_chrom.into_iter().enumerate() {
+        let Some(chr) = index.chroms.get(cid_us).filter(|_| !r_list.is_empty()) else {
+            continue;
+        };
+        let (mut cands, starts, ends) = scan_chrom_indels(
+            chr,
+            (reads, alignments),
+            (cid_us, &r_list),
+            (cfg, pre_oriented),
+            min_alt,
+        );
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_by_key(|(a, _)| (a.chrom_id, a.pos_0b));
+        let covs = compute_candidate_coverages(&cands, starts, ends);
+        out.extend(
+            cands
+                .into_par_iter()
+                .zip(covs)
+                .filter_map(|((key, alt_reads), total_cov)| {
+                    genotype_indel_candidate(key, &alt_reads, total_cov, read_ps_tags, cfg)
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
     out.sort_by_key(|v| (v.chrom_id, v.pos_0b));
     out
 }
@@ -162,19 +183,19 @@ fn genotype_indel_candidate(
     })
 }
 
-/// Window events plus the `(start, end)` spans on `chrom_id` the 9-mer walk verified (`DP`, `#331`).
+/// Window events plus the `(start, end)` spans on `chrom_id` verified for honest `DP` (`#331`).
 #[derive(Default)]
-struct ReadScan {
-    chrom_id: u8,
-    hits: Vec<(IndelKey, SpliceStrand)>,
-    walked: Vec<(u32, u32)>,
+pub(crate) struct ReadScan {
+    pub(crate) chrom_id: u8,
+    pub(crate) hits: Vec<(IndelKey, SpliceStrand)>,
+    pub(crate) walked: Vec<(u32, u32)>,
 }
 
-fn scan_read_indel_windows(
+pub(crate) fn scan_read_indel_windows(
     chr: &IndexedChrom,
     seq: &[u8],
     aln: &LongReadAlignment,
-    strand: SpliceStrand,
+    (strand, allow_homopolymer): (SpliceStrand, bool),
     out: &mut ReadScan,
 ) {
     out.chrom_id = aln.chrom_id;
@@ -218,7 +239,7 @@ fn scan_read_indel_windows(
                 aln.chrom_id,
                 (ref_seq, seq),
                 ((r_cur + 9, r_next), (q_cur + 9, q_next)),
-                strand,
+                (strand, allow_homopolymer),
                 &mut out.hits,
             );
             #[expect(clippy::cast_possible_truncation, reason = "genomic coords < 4Gbp")]
@@ -237,13 +258,19 @@ fn record_window_event(
     chrom_id: u8,
     (ref_seq, seq): (&[u8], &[u8]),
     ((r_s, r_e), (q_s, q_e)): ((usize, usize), (usize, usize)),
-    strand: SpliceStrand,
+    (strand, allow_homopolymer): (SpliceStrand, bool),
     hits: &mut Vec<(IndelKey, SpliceStrand)>,
 ) {
     let key_opt = if r_e.saturating_sub(r_s) == q_e.saturating_sub(q_s) {
         extract_dense_mnp(chrom_id, ref_seq, seq, (r_s, r_e), (q_s, q_e))
     } else {
-        extract_normalized_indel(chrom_id, ref_seq, seq, (r_s, r_e), (q_s, q_e))
+        extract_normalized_indel(
+            chrom_id,
+            (ref_seq, seq),
+            (r_s, r_e),
+            (q_s, q_e),
+            allow_homopolymer,
+        )
     };
     if let Some(key) = key_opt {
         hits.push((key, strand));
@@ -294,10 +321,10 @@ fn find_shifted_next_anchor(
 
 fn extract_normalized_indel(
     chrom_id: u8,
-    ref_seq: &[u8],
-    seq: &[u8],
+    (ref_seq, seq): (&[u8], &[u8]),
     (r_s, r_e): (usize, usize),
     (q_s, q_e): (usize, usize),
+    allow_homopolymer: bool,
 ) -> Option<IndelKey> {
     if r_e < r_s || q_e < q_s || r_s == 0 {
         return None;
@@ -324,7 +351,7 @@ fn extract_normalized_indel(
     }
     let anchor_pos = r_s + lcp - 1;
     let indel_bases = if r_core.is_empty() { q_core } else { r_core };
-    if is_homopolymer_context(ref_seq, anchor_pos, indel_bases) {
+    if !allow_homopolymer && is_homopolymer_context(ref_seq, anchor_pos, indel_bases) {
         return None;
     }
     let anchor_base = ref_seq[anchor_pos].to_ascii_uppercase();
@@ -387,7 +414,7 @@ fn extract_dense_mnp(
     })
 }
 
-fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[u8]) -> bool {
+pub(crate) fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[u8]) -> bool {
     let Some(&b0) = indel_bases.first() else {
         return true;
     };
@@ -546,7 +573,7 @@ mod tests {
     fn repeat_indel_is_left_normalized_and_tied_hap_stays_unphased() {
         let ref_seq = b"ACGTACGTAGCTCCATGATGGGTTACGTACGT";
         let seq = b"ACGTACGTAGCTCCATGGGTTACGTACGT";
-        let key = extract_normalized_indel(0, ref_seq, seq, (12, 22), (12, 19))
+        let key = extract_normalized_indel(0, (ref_seq, seq), (12, 22), (12, 19), false)
             .expect("repeat deletion must normalize");
         assert_eq!(key.pos_0b, 13);
         assert_eq!(
@@ -603,7 +630,13 @@ mod tests {
             ..LongReadAlignment::default()
         };
         let mut scan = ReadScan::default();
-        scan_read_indel_windows(&idx.chroms[0], &seq, &aln, SpliceStrand::Forward, &mut scan);
+        scan_read_indel_windows(
+            &idx.chroms[0],
+            &seq,
+            &aln,
+            (SpliceStrand::Forward, false),
+            &mut scan,
+        );
         let hits = scan.hits;
         assert!(
             !hits.iter().any(|(k, _)| k.pos_0b == 24),
@@ -633,68 +666,6 @@ mod tests {
         assert_eq!(
             (p.len(), p[0].end_pos_1b, p[0].genomic_span_bp),
             (1, 151, 71)
-        );
-    }
-
-    #[test]
-    fn whole_genome_singleton_and_twelve_intervening_editing_sites_preserve_phase_block() {
-        use crate::aligner::VariantSplicedIndex;
-        use crate::phasing::{DiscoveredRnaVariant, VariantClass};
-        use crate::phasing_mec::{reclassify_unphased_singleton, solve_phase_sets_and_tag_reads};
-        let mk_v = |pos_0b: u32, (r, a): (u8, u8), (rc, ac): (u32, u32), gq: u8, class| {
-            let (depth, af) = (rc + ac, f64::from(ac) / f64::from(rc + ac));
-            DiscoveredRnaVariant {
-                chrom_id: 0,
-                pos_0b,
-                ref_base: r,
-                alt_base: a,
-                ref_count: rc,
-                alt_count: ac,
-                depth,
-                af,
-                gq,
-                strand: SpliceStrand::Forward,
-                class,
-                phase_set_1b: None,
-                alt_on_hap1: false,
-                linkage_r2: 0.0,
-            }
-        };
-        for (r, a, rc, ac, gq, wg) in [
-            (b'A', b'G', 21, 17, 99, true),
-            (b'C', b'A', 22, 18, 99, true),
-            (b'A', b'T', 20, 20, 99, false),
-            (b'G', b'T', 10, 8, 45, false),
-        ] {
-            let mut v = mk_v(1_000, (r, a), (rc, ac), gq, VariantClass::GermlineHet);
-            reclassify_unphased_singleton(&mut v, wg);
-            assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
-        }
-        let het = VariantClass::GermlineHet;
-        let mut vars = vec![mk_v(100, (b'C', b'A'), (4, 4), 80, het)];
-        vars.extend((0..12u32).map(|k| mk_v(200 + k * 20, (b'A', b'G'), (6, 2), 30, het)));
-        vars.push(mk_v(600, (b'A', b'G'), (4, 4), 80, het));
-        let obs = (0..8)
-            .map(|r| {
-                (0..14)
-                    .map(|vi| (vi, r < [2, 4][usize::from(vi == 0 || vi == 13)]))
-                    .collect()
-            })
-            .collect();
-        let (ps, _) = solve_phase_sets_and_tag_reads(
-            &VariantSplicedIndex::build(&[], &[], &[]),
-            8,
-            &mut vars,
-            &obs,
-        );
-        assert_eq!(
-            (
-                ps.len(),
-                vars[0].phase_set_1b,
-                vars[13].phase_set_1b,
-                vars[1].class
-            ),
-            (1, Some(101), Some(101), VariantClass::RnaEditAtoI)
         );
     }
 }

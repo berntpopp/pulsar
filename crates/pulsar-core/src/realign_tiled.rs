@@ -187,7 +187,7 @@ fn recount_tiled_edits(
     let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
         return;
     };
-    let (len, alt, rd) = (seq.len(), chr.alt_bytes(), *m);
+    let (len, rd) = (seq.len(), *m);
     let at = |q: usize| if rd.is_rc { len - 1 - q } else { q };
     let base = |q: usize| match (rd.is_rc, seq[at(q)].to_ascii_uppercase()) {
         (true, b) => b"TGCAN"[b"ACGT".iter().position(|&c| c == b).unwrap_or(4)],
@@ -204,8 +204,12 @@ fn recount_tiled_edits(
                 out.matched_bases = u16::try_from(q + 1 - q0).unwrap_or(u16::MAX);
             }
             // Phased H2 ALT (and soft-masked reference) bases are lower case.
-            let up = |b: Option<&u8>| b.map_or(b'N', u8::to_ascii_uppercase);
-            let (rb, ab, qb) = (up(chr.ref_seq.get(g)), up(alt.get(g)), q.map_or(0, base));
+            let up = |b: Option<u8>| b.map_or(b'N', |c| c.to_ascii_uppercase());
+            let (rb, ab, qb) = (
+                up(chr.ref_seq.get(g).copied()),
+                up(chr.alt_base_at(g)),
+                q.map_or(0, base),
+            );
             let hit = q.is_some() && is_acgt(rb) && (qb == rb || qb == ab);
             subs += u32::from(!hit && q.is_some());
             // As in `tag_mate_haplotype`: a `1/1` ALT match is a core edit, not an ASE ALT hit.

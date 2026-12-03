@@ -2,6 +2,9 @@
 use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
+use crate::short_vcf_indel::{
+    SrIndelKey, build_sr_indel_record, extract_mate_indels, flag_chrom_rna_editing,
+};
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
 use rayon::prelude::*;
@@ -67,10 +70,18 @@ pub struct ShortVcfRecord {
     pub gq: u8,
     pub pl: [u8; 3],
     pub is_target_site: bool,
+    /// Full REF/ALT alleles for indels (`#380`); empty for SNVs (which use `ref_base`/`alt_base`).
+    #[serde(default)]
+    pub ref_allele: Vec<u8>,
+    #[serde(default)]
+    pub alt_allele: Vec<u8>,
+    /// Non-destructive `FILTER=RNA_EDIT` annotation (`#382`).
+    #[serde(default)]
+    pub is_rna_edit: bool,
 }
 impl ShortVcfRecord {
     #[must_use]
-    fn new(
+    pub(crate) fn new(
         (chrom_id, pos_0b, ref_base, alt_base): (u8, u32, u8, u8),
         (ref_count, alt_count, depth): (u32, u32, u32),
         (gt, gq, pl): (GenotypeCall, u8, [u8; 3]),
@@ -95,6 +106,9 @@ impl ShortVcfRecord {
             gq,
             pl,
             is_target_site,
+            ref_allele: Vec::new(),
+            alt_allele: Vec::new(),
+            is_rna_edit: false,
         }
     }
 }
@@ -148,6 +162,8 @@ pub struct ShortReadVcfAccumulator {
     site_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
     ref_deltas: PosSums<i32>,
+    /// Left-normalized CIGAR indels (`#380`) counted once per fragment.
+    indel_counts: BTreeMap<SrIndelKey, u32>,
     cfg: ShortVcfConfig,
 }
 impl ShortReadVcfAccumulator {
@@ -163,6 +179,7 @@ impl ShortReadVcfAccumulator {
             target_sites: BTreeMap::new(),
             site_counts: PosSums::default(),
             ref_deltas: PosSums::default(),
+            indel_counts: BTreeMap::new(),
             cfg: *cfg,
         }
     }
@@ -228,8 +245,20 @@ impl ShortReadVcfAccumulator {
         let mut b2 = b1;
         let m2 = m2.filter(|_| !r2.is_unpaired());
         let (cid1, cid2) = (m1.map_or(0, |m| m.chrom_id), m2.map_or(0, |m| m.chrom_id));
-        let n1 = m1.map_or(0, |m| self.collect_mate_bases(chroms, m, (r1, q1), &mut b1));
-        let n2 = m2.map_or(0, |m| self.collect_mate_bases(chroms, m, (r2, q2), &mut b2));
+        let mut pair_indels = Vec::new();
+        let n1 = m1.map_or(0, |m| {
+            self.collect_mate_bases(chroms, m, (r1, q1), (&mut b1, &mut pair_indels))
+        });
+        let n2 = m2.map_or(0, |m| {
+            self.collect_mate_bases(chroms, m, (r2, q2), (&mut b2, &mut pair_indels))
+        });
+        if !pair_indels.is_empty() {
+            pair_indels.sort_unstable();
+            pair_indels.dedup();
+            for key in pair_indels {
+                *self.indel_counts.entry(key).or_insert(0) += 1;
+            }
+        }
         let (s1, s2) = (&b1[..n1], &b2[..n2]);
         let ref1 = chroms
             .get(usize::from(cid1))
@@ -347,6 +376,9 @@ impl ShortReadVcfAccumulator {
         }
         self.site_counts.merge(&other.site_counts);
         self.ref_deltas.merge(&other.ref_deltas);
+        for (k, c) in other.indel_counts {
+            *self.indel_counts.entry(k).or_insert(0) += c;
+        }
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
     #[must_use]
@@ -355,7 +387,12 @@ impl ShortReadVcfAccumulator {
             .target_sites
             .last_key_value()
             .map_or(0, |(k, _)| usize::from(k.0) + 1);
+        let n_ind = self
+            .indel_counts
+            .last_key_value()
+            .map_or(0, |(k, _)| usize::from(k.0) + 1);
         let n = n_target
+            .max(n_ind)
             .max(self.site_counts.n_chroms())
             .max(self.ref_deltas.n_chroms());
         // A ref run's `+1`/`-1` share one chromosome, so each chromosome starts at ref depth 0
@@ -379,22 +416,44 @@ impl ShortReadVcfAccumulator {
         let mut deltas = self.ref_deltas.chrom_iter(cid).peekable();
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
         let mut targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX)).peekable();
+        let lo_ind = (c8, 0, Vec::new(), Vec::new());
+        let hi_ind = (c8, u32::MAX, vec![u8::MAX], vec![u8::MAX]);
+        let mut indels = self.indel_counts.range(lo_ind..=hi_ind).peekable();
         let (mut out, mut ref_depth) = (Vec::new(), 0i64);
         loop {
-            // next key: the smaller of the next site and the next target position
-            let pos = match (sites.peek(), targets.peek()) {
-                (None, None) => break,
-                (Some(s), Some((t, _))) => s.0.min(t.1),
-                (Some(s), None) => s.0,
-                (None, Some((t, _))) => t.1,
-            };
+            let mut pos = u32::MAX;
+            if let Some(s) = sites.peek() {
+                pos = pos.min(s.0);
+            }
+            if let Some((t, _)) = targets.peek() {
+                pos = pos.min(t.1);
+            }
+            if let Some((k, _)) = indels.peek() {
+                pos = pos.min(k.1);
+            }
+            if pos == u32::MAX
+                && sites.peek().is_none()
+                && targets.peek().is_none()
+                && indels.peek().is_none()
+            {
+                break;
+            }
             let _ = targets.next_if(|(t, _)| t.1 == pos);
-            // ref depth at `pos` = sum of the ref-run deltas at or before it
             while let Some((_, d)) = deltas.next_if(|e| e.0 <= pos) {
                 ref_depth += i64::from(d);
             }
             let counts = sites.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
             out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
+            while let Some((k, &alt_c)) = indels.next_if(|(k, _)| k.1 == pos) {
+                let next_d = deltas
+                    .peek()
+                    .filter(|&&(dp, _)| dp == pos.saturating_add(1))
+                    .map_or(0i64, |&(_, dd)| i64::from(dd));
+                out.extend(build_sr_indel_record(k, alt_c, (ref_depth, next_d), cfg));
+            }
+        }
+        if let Some(chr) = chroms.get(cid) {
+            flag_chrom_rna_editing(chr, &mut out);
         }
         out
     }
@@ -418,7 +477,10 @@ impl ShortReadVcfAccumulator {
         chroms: &[IndexedChrom],
         mate: &MateAlignment,
         (read, qual): (&PackedRead2Bit, &[u8]),
-        out: &mut [(u32, u8, u8); MAX_PACKED_READ_LEN],
+        (out, indels_out): (
+            &mut [(u32, u8, u8); MAX_PACKED_READ_LEN],
+            &mut Vec<SrIndelKey>,
+        ),
     ) -> usize {
         let read_len = usize::from(read.len).min(MAX_PACKED_READ_LEN);
         let Some(chr) = chroms.get(usize::from(mate.chrom_id)) else {
@@ -428,6 +490,7 @@ impl ShortReadVcfAccumulator {
             return 0;
         }
         let oriented = if mate.is_rc { read.revcomp() } else { *read };
+        extract_mate_indels(chr, mate, (&oriented, qual), &self.cfg, indels_out);
         let spans = mate.spans_slice();
         let mut r_pos = usize::from(mate.r_start).min(read_len);
         let r_end = usize::from(mate.r_end_u16()).min(read_len);
@@ -463,7 +526,7 @@ impl ShortReadVcfAccumulator {
     }
 }
 #[inline]
-fn is_near_sj(
+pub(crate) fn is_near_sj(
     mate: &MateAlignment,
     (s_idx, n_spans, sp): (usize, usize, AlignedSpan),
     g_pos: u32,
@@ -479,7 +542,7 @@ fn is_near_sj(
 }
 #[inline]
 #[expect(clippy::cast_possible_truncation, reason = "2-bit base index in 0..4")]
-fn extract_hq_base(
+pub(crate) fn extract_hq_base(
     oriented: &PackedRead2Bit,
     qual: &[u8],
     (r_pos, read_len, is_rc): (usize, usize, bool),
@@ -561,6 +624,7 @@ fn build_denovo_record(
 }
 const VCF_HEADER_BODY: &str = concat!(
     "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
+    "##FILTER=<ID=RNA_EDIT,Description=\"Suspected APOBEC/ADAR RNA-editing site\">\n",
     "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Informative read depth\">\n",
     "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
     "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
@@ -598,13 +662,22 @@ pub fn format_short_read_vcf(
         let cname = contigs
             .get(usize::from(r.chrom_id))
             .map_or("unknown", |(n, _)| n.as_str());
-        let ref_c = char::from(r.ref_base.to_ascii_uppercase());
-        let alt_c = char::from(r.alt_base.to_ascii_uppercase());
+        let ref_s = if r.ref_allele.is_empty() {
+            String::from(char::from(r.ref_base.to_ascii_uppercase()))
+        } else {
+            String::from_utf8_lossy(&r.ref_allele).into_owned()
+        };
+        let alt_s = if r.alt_allele.is_empty() {
+            String::from(char::from(r.alt_base.to_ascii_uppercase()))
+        } else {
+            String::from_utf8_lossy(&r.alt_allele).into_owned()
+        };
+        let flt = if r.is_rna_edit { "RNA_EDIT" } else { "PASS" };
         let qual = r.pl[0].min(99);
         let (gt_str, [p0, p1, p2], pos_1b) = (r.gt.as_vcf_str(), r.pl, r.pos_0b + 1);
         let _ = writeln!(
             s,
-            "{cname}\t{pos_1b}\t.\t{ref_c}\t{alt_c}\t{qual}\tPASS\tDP={};AF={:.4}\tGT:DP:AD:GQ:PL\t{gt_str}:{}:{},{}:{}:{p0},{p1},{p2}",
+            "{cname}\t{pos_1b}\t.\t{ref_s}\t{alt_s}\t{qual}\t{flt}\tDP={};AF={:.4}\tGT:DP:AD:GQ:PL\t{gt_str}:{}:{},{}:{}:{p0},{p1},{p2}",
             r.depth, r.af, r.depth, r.ref_count, r.alt_count, r.gq,
         );
     }

@@ -19,6 +19,7 @@ use crate::aligner_long_cigar::{
     sync_junction_anchors,
 };
 use crate::fusion_flank::partner_flanks_similar;
+use crate::seq_flat::ReadSeqs;
 use crate::splice_motif::{
     find_exon_b_q_offset, insert_microexon_into_aln, scan_intron_for_microexon,
 };
@@ -159,28 +160,38 @@ pub fn refine_long_alignments<S: AsRef<[u8]> + Sync>(
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
 ) -> (usize, usize, usize) {
+    refine_long_alignments_store(index, reads, alignments)
+}
+
+/// [`refine_long_alignments`] over any [`ReadSeqs`] store (including [`crate::seq_flat::FlatSeqStore`]).
+pub fn refine_long_alignments_store<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &mut [Option<LongReadAlignment>],
+) -> (usize, usize, usize) {
     let had_cigar: Vec<bool> = alignments
         .iter()
         .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
         .collect();
     let snapped_junctions = snap_noisy_long_junctions(index, alignments);
-    let recovered_microexons = resolve_gap_microexons(index, reads, alignments);
-    let rescued_softclip_overhangs = rescue_deferred_softclips_long(index, reads, alignments);
+    let recovered_microexons = resolve_gap_microexons_store(index, reads, alignments);
+    let rescued_softclip_overhangs = rescue_deferred_softclips_long_store(index, reads, alignments);
     // Modified stages mark dirty alignments with `aln.nm = u32::MAX` and `aln.cigar.clear()`.
-    reads
-        .par_iter()
-        .zip(alignments.par_iter_mut())
+    alignments
+        .par_iter_mut()
         .zip(&had_cigar)
-        .for_each(|((read, aln_opt), &had)| {
+        .enumerate()
+        .for_each_init(Vec::new, |seq_buf, (r_idx, (aln_opt, &had))| {
             if let Some(aln) = aln_opt.as_mut().filter(|a| a.nm == u32::MAX)
                 && let Some(chr) = index.chroms.get(usize::from(aln.chrom_id))
             {
-                let seq = orient_seq(read.as_ref(), aln.is_rc);
-                if had {
-                    populate_long_alignment_cigar(&chr.ref_seq, &seq, aln);
-                } else {
-                    populate_long_nm_fast(&chr.ref_seq, &seq, aln);
-                }
+                reads.with_oriented_seq(r_idx, aln.is_rc, seq_buf, |seq| {
+                    if had {
+                        populate_long_alignment_cigar(&chr.ref_seq, seq, aln);
+                    } else {
+                        populate_long_nm_fast(&chr.ref_seq, seq, aln);
+                    }
+                });
             }
         });
     (
@@ -310,14 +321,23 @@ pub fn resolve_gap_microexons<S: AsRef<[u8]> + Sync>(
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
-    let cands: Vec<Option<Vec<MicroExonCand>>> = reads
+    resolve_gap_microexons_store(index, reads, alignments)
+}
+
+fn resolve_gap_microexons_store<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &mut [Option<LongReadAlignment>],
+) -> usize {
+    let cands: Vec<Option<Vec<MicroExonCand>>> = alignments
         .par_iter()
-        .zip(alignments.par_iter())
-        .map(|(read, aln_opt)| {
+        .enumerate()
+        .map_init(Vec::new, |seq_buf, (r_idx, aln_opt)| {
             let aln = aln_opt.as_ref().filter(|a| !a.junctions.is_empty())?;
             let chr = index.chroms.get(usize::from(aln.chrom_id))?;
-            let seq = orient_seq(read.as_ref(), aln.is_rc);
-            Some(find_read_microexon(chr, &seq, aln))
+            Some(reads.with_oriented_seq(r_idx, aln.is_rc, seq_buf, |seq| {
+                find_read_microexon(chr, seq, aln)
+            }))
         })
         .collect();
     let mut counts: FxHashMap<(u8, u32, u32), u32> = FxHashMap::default();
@@ -417,6 +437,14 @@ pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
     reads: &[S],
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
+    rescue_deferred_softclips_long_store(index, reads, alignments)
+}
+
+fn rescue_deferred_softclips_long_store<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &mut [Option<LongReadAlignment>],
+) -> usize {
     let junc_counts = count_cohort_junctions(alignments);
     let (mut novel_donors, mut novel_acceptors) = (PartnerMap::default(), PartnerMap::default());
     for (&(cid, don, acc), &(cnt, st)) in &junc_counts {
@@ -435,25 +463,28 @@ pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
     {
         v.sort_unstable_by_key(|&(p, _, cnt)| (Reverse(cnt), p));
     }
-    reads
-        .par_iter()
-        .zip(alignments.par_iter_mut())
-        .filter_map(|(read, aln_opt)| {
-            let (aln, r_len) = (aln_opt.as_mut()?, read.as_ref().len());
+    alignments
+        .par_iter_mut()
+        .enumerate()
+        .map_init(Vec::new, |seq_buf, (r_idx, aln_opt)| {
+            let aln = aln_opt.as_mut()?;
+            let r_len = reads.seq_len(r_idx);
             let (q_start, q_end) = aln_query_bounds(aln, r_len);
             if !(5..=24).contains(&q_start) && !(5..=24).contains(&r_len.saturating_sub(q_end)) {
                 return None;
             }
             let chr = index.chroms.get(usize::from(aln.chrom_id))?;
-            let seq = orient_seq(read.as_ref(), aln.is_rc);
             let (d_map, a_map) = (&novel_donors, &novel_acceptors);
-            let rescued = try_rescue_softclip(&chr.ref_seq, &seq, aln, d_map, true)
-                | try_rescue_softclip(&chr.ref_seq, &seq, aln, a_map, false);
+            let rescued = reads.with_oriented_seq(r_idx, aln.is_rc, seq_buf, |seq| {
+                try_rescue_softclip(&chr.ref_seq, seq, aln, d_map, true)
+                    | try_rescue_softclip(&chr.ref_seq, seq, aln, a_map, false)
+            });
             if rescued {
                 (aln.cigar, aln.nm) = (Vec::new(), u32::MAX);
             }
             rescued.then_some(1usize)
         })
+        .flatten()
         .sum()
 }
 
@@ -545,6 +576,18 @@ pub fn detect_fusions_and_circrna_with_spans<S: AsRef<[u8]> + Sync>(
     cfg: &AlignConfig,
     tx_spans: Option<&[Vec<(u32, u32)>]>,
 ) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
+    detect_fusions_and_circrna_store(index, reads, alignments, cfg, tx_spans)
+}
+
+/// [`detect_fusions_and_circrna_with_spans`] over any [`ReadSeqs`] store.
+#[must_use]
+pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &[Option<LongReadAlignment>],
+    cfg: &AlignConfig,
+    tx_spans: Option<&[Vec<(u32, u32)>]>,
+) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
     // Partners are annotated genes: without the annotation bonus a spliced partner segment loses
     // to its processed pseudogene or falls below the `MAPQ` 20 gate (RPS27, #364/#365); for the same
     // reason no annotation-blind second opinion (it lost 2 B7 cDNA fusions, #365).
@@ -554,14 +597,18 @@ pub fn detect_fusions_and_circrna_with_spans<S: AsRef<[u8]> + Sync>(
         emit_cigar: false,
         second_opinion: false,
     };
-    let supp_hits: Vec<_> = reads
+    let supp_hits: Vec<_> = alignments
         .par_iter()
-        .zip(alignments.par_iter())
         .enumerate()
-        .filter_map(|(r_idx, (read, aln_opt))| {
-            align_best_clip(index, read.as_ref(), aln_opt.as_ref()?, &cfg, opts)
+        .map_init(Vec::new, |seq_buf, (r_idx, aln_opt)| {
+            let aln = aln_opt.as_ref()?;
+            reads
+                .with_seq(r_idx, seq_buf, |raw| {
+                    align_best_clip(index, raw, aln, &cfg, opts)
+                })
                 .map(|(split_q, len, is_head, sub)| (r_idx, split_q, len, is_head, sub))
         })
+        .flatten()
         .collect();
 
     let (mut fusions, mut bsj_counts) = (Vec::new(), FxHashMap::default());

@@ -12,7 +12,7 @@ pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fras
 
 - **Sample-size tiers:** `N >= 100` (reported + panel) emits FDR calls (`padj <= 0.1`, `|dJ| >= 0.1`, denominator `>= 10`) plus `out.tsv.samples.tsv` (calls per sample, `qc = FAIL` above 50); `25 <= N < 100` emits the top `--top-k` (default `10`) cells per sample by `p` (`rank` column, not calls); `N < 25` is rejected.
 - **`--all`:** Writes every tested cell (`denom >= 10`) with `p_value` and `padj_fdr` without FDR/`|dJ|`/`top-k` cuts (for AUPRC ranking). Outputs ending in `.gz` are gzip-compressed automatically.
-- **Default null (`--null bb-ae`, since v0.23, #363):** FRASER-style beta-binomial denoising autoencoder on Intron-Jaccard ratios (`k >= 20` in ≥ 1 sample and 25 % quantile denominator `>= 10`; latent `q` via Gavish–Donoho + injected-outlier search unless `--latent-q`; per-junction ML `rho`; per-sample BY FDR, or `--fdr-method bh`). Peaks at ~`6.4 GiB` at `N = 100` (15 M cells). A cohort where no junction passes the filter returns an error naming `--null loo-bb`.
+- **Default null (`--null bb-ae`, since v0.23, #363; streamed in v0.24, #377):** FRASER-style beta-binomial denoising autoencoder on Intron-Jaccard ratios (`k >= 20` in ≥ 1 sample and 25 % quantile denominator `>= 10`; latent `q` via Gavish–Donoho + injected-outlier search unless `--latent-q`; per-junction ML `rho`; per-sample BY FDR, or `--fdr-method bh`). Streams 8 samples per batch without materializing a global `J x N` cell table. A cohort where no junction passes the filter returns an error naming `--null loo-bb`.
 - **Legacy null (`--null loo-bb`, v0.22):** Leave-one-out beta-binomial with pooled BH-FDR (~`4.3 GiB` at `N = 100`; `--all` streams in sample batches; rejects `--latent-q` and `--fdr-method`).
 - **Panel samples:** Joined to the background and not reported; must match tissue and library protocol (no cross-batch correction on real cohorts). See [`results/v0.20_splice_screen.md`](../results/v0.20_splice_screen.md) and [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md).
 
@@ -38,7 +38,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 ## Splice Junction & Long-Read Locus Rules (`#365`)
 
 - **Short-read `align.junction_exact_annot` (default on since v0.22):** Annotated/learned overhang hits block de novo junction search only at 0 edits; disable with `PULSAR_JUNCTION_EXACT_ANNOT=0`.
-- **Long-read annotation-blind second opinion (since v0.23):** Compares genomic-seed ranking against the normal winner and switches only on strictly lower exact alignment cost (edits + unaligned bases outside poly(A/T)); skipped if either locus carries an indexed VCF SNP.
+- **Long-read annotation-blind second opinion (since v0.23; dual-allele in v0.24, #383):** Compares genomic-seed ranking against the normal winner and switches only on strictly lower exact dual-allele alignment cost (scoring both reference and indexed VCF SNP alleles outside poly(A/T)).
 
 ## BAM Sorting, Tags & `.pidx` Notes
 
