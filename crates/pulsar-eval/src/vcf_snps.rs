@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use pulsar_core::aligner::{IndexSnp, VariantSplicedIndex};
-use pulsar_io::vcf::read_vcf_variants;
+use pulsar_io::vcf::read_vcf_variants_for_sample;
 use rustc_hash::FxHashMap;
 
 use crate::real_data::EvalError;
@@ -18,12 +18,25 @@ pub type HetPhasing = Vec<(u8, Vec<u32>, Vec<(u32, u32)>)>;
 ///
 /// # Errors
 /// Returns [`EvalError`] if the VCF cannot be read.
-#[expect(clippy::implicit_hasher, clippy::print_stderr, reason = "VCF loader")]
+#[expect(clippy::implicit_hasher, reason = "VCF loader")]
 pub fn load_snps(
     vcf: &Path,
     map: &FxHashMap<String, u8>,
 ) -> Result<(Vec<IndexSnp>, HetPhasing), EvalError> {
-    let vcf_set = read_vcf_variants(vcf)?;
+    load_snps_for_sample(vcf, None, map)
+}
+
+/// Load VCF biallelic SNPs for an optional `sample` column (`--vcf-sample <SM>`).
+///
+/// # Errors
+/// Returns [`EvalError`] if the VCF cannot be read or the requested sample is absent/ambiguous.
+#[expect(clippy::implicit_hasher, clippy::print_stderr, reason = "VCF loader")]
+pub fn load_snps_for_sample(
+    vcf: &Path,
+    sample: Option<&str>,
+    map: &FxHashMap<String, u8>,
+) -> Result<(Vec<IndexSnp>, HetPhasing), EvalError> {
+    let vcf_set = read_vcf_variants_for_sample(vcf, sample)?;
     let chroms = vcf_set.unphased_het_by_chrom.keys();
     let mut phasing: HetPhasing = chroms
         .chain(vcf_set.phase_set_by_chrom.keys())

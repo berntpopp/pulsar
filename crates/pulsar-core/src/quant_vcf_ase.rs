@@ -6,6 +6,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
+use crate::aligner_long::LongReadAlignment;
 use crate::aligner_mate::MateAlignment;
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, HaplotypeTag};
@@ -140,12 +141,26 @@ pub(crate) fn mate_haplotype(
     }
 }
 
+/// Combine base-derived mate `(hp, ps)` tags into a fragment haplotype (`1`/`2`, `0` if absent or
+/// conflicting across mates/phase sets).
+pub(crate) fn fragment_mate_hp(mates: (Option<&MateAlignment>, Option<&MateAlignment>)) -> u8 {
+    let (h1, p1) = mates.0.map_or((0, 0), |m| (m.hp, m.ps));
+    let (h2, p2) = mates.1.map_or((0, 0), |m| (m.hp, m.ps));
+    match (h1, h2) {
+        (0, h) | (h, 0) => h,
+        (a, b) if a == b && p1 == p2 => a,
+        _ => 0,
+    }
+}
+
 /// Record a fragment's `H1`/`H2` allele observation across overlapped VCF SNP sites.
+/// `alt_hits_hp` carries `(alt_hits, frag_hp)` where `frag_hp` (`0`/`1`/`2`) comes from
+/// [`fragment_mate_hp`] (derived directly from read bases by [`mate_haplotype`]).
 pub(crate) fn record_vcf_snp_obs(
     index: &VariantSplicedIndex,
     chrom_id: u8,
     spans: &[AlignedSpan],
-    alt_hits: u16,
+    (alt_hits, frag_hp): (u16, u8),
     snp_counts: &mut FxHashMap<(u8, u32), (u32, u32)>,
 ) -> HaplotypeTag {
     let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
@@ -161,38 +176,94 @@ pub(crate) fn record_vcf_snp_obs(
     if hits > k {
         return HaplotypeTag::Unknown;
     }
-    let n_h1 = sites.clone().filter(|&(_, h2)| !h2).count();
-    let n_h2 = k - n_h1;
-    // A partial ALT count is resolved by haplotype orientation, which unphased sites lack, and
-    // which sites from different phase sets do not share.
     let ps0 = sites.clone().next().map(|(p, _)| phase_set(chr, p));
     let unphased = sites.clone().any(|(p, _)| {
         chr.unphased_het_snps.binary_search(&p).is_ok() || Some(phase_set(chr, p)) != ps0
     });
-    if unphased && hits != 0 && hits != k {
+    if unphased {
+        if hits == 0 || hits == k {
+            let is_alt = hits == k;
+            for (pos_0b, _) in sites {
+                let e = snp_counts.entry((chrom_id, pos_0b)).or_insert((0, 0));
+                (e.0, e.1) = (e.0 + u32::from(!is_alt), e.1 + u32::from(is_alt));
+            }
+        }
         return HaplotypeTag::Unknown;
     }
+    let n_h1 = sites.clone().filter(|&(_, h2)| !h2).count();
+    let n_h2 = k - n_h1;
+    let is_h1 = match frag_hp {
+        1 if hits == n_h1 => Some(true),
+        2 if hits == n_h2 => Some(false),
+        0 if n_h1 != n_h2 && hits == n_h1 => Some(true),
+        0 if n_h1 != n_h2 && hits == n_h2 => Some(false),
+        _ => None,
+    };
+    let Some(is_h1) = is_h1 else {
+        return HaplotypeTag::Unknown;
+    };
     for (pos_0b, alt_on_h2) in sites {
-        let is_alt = match () {
-            () if hits == 0 => Some(false),
-            () if hits == k => Some(true),
-            () if n_h1 != n_h2 && hits == n_h1 => Some(!alt_on_h2),
-            () if n_h1 != n_h2 && hits == n_h2 => Some(alt_on_h2),
-            () => None,
-        };
-        if let Some(a) = is_alt {
-            let e = snp_counts.entry((chrom_id, pos_0b)).or_insert((0, 0));
-            (e.0, e.1) = (e.0 + u32::from(!a), e.1 + u32::from(a));
-        }
+        let is_alt = is_h1 ^ alt_on_h2;
+        let e = snp_counts.entry((chrom_id, pos_0b)).or_insert((0, 0));
+        (e.0, e.1) = (e.0 + u32::from(!is_alt), e.1 + u32::from(is_alt));
     }
-    if unphased {
-        HaplotypeTag::Unknown // site counts above, but no haplotype for the fragment
-    } else if k > 1 && n_h1 != n_h2 && (hits == n_h1 || hits == n_h2) {
-        [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(hits == n_h1)]
-    } else if ((n_h2 == 0) ^ (n_h1 == 0)) && (hits == 0 || hits == k) {
-        [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from((hits > 0) ^ (n_h1 == 0))]
-    } else {
-        HaplotypeTag::Unknown
+    [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(is_h1)]
+}
+
+/// Classify a VCF-guided long read into `(HaplotypeTag, phase_set)` without mixing phase blocks.
+pub(crate) fn classify_long_haplotype(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    aln: &LongReadAlignment,
+) -> (HaplotypeTag, u32) {
+    if chr.het_snps.is_empty() || seq.len() < 11 {
+        return (HaplotypeTag::Unknown, 0);
+    }
+    let (mut h1, mut h2, mut prior_bp) = (0u32, 0u32, aln.q_start as usize);
+    let mut ps_id: Option<u32> = None;
+    for sp in &aln.spans {
+        let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
+        let s_idx = chr.het_snps.partition_point(|&x| (x as usize) < s);
+        for &pos in chr.het_snps[s_idx..]
+            .iter()
+            .take_while(|&&x| (x as usize) < e)
+        {
+            if chr.unphased_het_snps.binary_search(&pos).is_ok() {
+                continue;
+            }
+            let p = pos as usize;
+            if p >= 5 && p + 6 <= chr.alt_seq.len() {
+                let alt_ctx = &chr.alt_seq[p - 5..p + 6];
+                let mut ref_ctx = [0u8; 11];
+                ref_ctx.copy_from_slice(alt_ctx);
+                ref_ctx[5] = chr.ref_seq[p];
+                let q_off = prior_bp + (p - s);
+                let slack = 64 + (q_off >> 4);
+                let (lo, hi) = (
+                    q_off.saturating_sub(slack).min(seq.len()),
+                    (q_off + slack + 11).min(seq.len()),
+                );
+                let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
+                let (alt_m, ref_m) = (has(alt_ctx), has(&ref_ctx));
+                if alt_m != ref_m {
+                    let cur_ps = phase_set(chr, pos);
+                    if let Some(prev) = ps_id
+                        && prev != cur_ps
+                    {
+                        return (HaplotypeTag::Unknown, 0);
+                    }
+                    ps_id = Some(cur_ps);
+                    let is_h1 = alt_m ^ chr.alt_seq[p].is_ascii_lowercase();
+                    (h1, h2) = (h1 + u32::from(is_h1), h2 + u32::from(!is_h1));
+                }
+            }
+        }
+        prior_bp += e.saturating_sub(s);
+    }
+    match (h1.cmp(&h2), ps_id) {
+        (core::cmp::Ordering::Greater, Some(ps)) => (HaplotypeTag::AltH1, ps),
+        (core::cmp::Ordering::Less, Some(ps)) => (HaplotypeTag::RefH2, ps),
+        _ => (HaplotypeTag::Unknown, 0),
     }
 }
 
@@ -201,7 +272,7 @@ mod tests {
     use rustc_hash::FxHashMap;
 
     use super::record_vcf_snp_obs;
-    use super::{count_overlapped_hom_alt_sites, mate_haplotype};
+    use super::{count_overlapped_hom_alt_sites, fragment_mate_hp, mate_haplotype};
     use crate::aligner::{HOM_ALT_FLAG, IndexContig, IndexSnp, VariantSplicedIndex};
     use crate::aligner_denovo::dedup_mate_ase_spans;
     use crate::aligner_mate::{MAX_MATE_SPANS, MateAlignment};
@@ -268,7 +339,7 @@ mod tests {
     type SnpCounts = FxHashMap<(u8, u32), (u32, u32)>;
 
     /// `n` phased het SNPs, the last `n - n_h1` with ALT on H2, all inside one 128-bp span.
-    fn obs(n: u32, n_h1: u32, alt_hits: u16) -> (HaplotypeTag, SnpCounts) {
+    fn obs(n: u32, n_h1: u32, alt_hits: u16, frag_hp: u8) -> (HaplotypeTag, SnpCounts) {
         let snps: Vec<_> = (0..n)
             .map(|i| IndexSnp {
                 chrom_id: 0,
@@ -285,21 +356,30 @@ mod tests {
             &[],
         );
         let mut c = FxHashMap::default();
-        let tag = record_vcf_snp_obs(&idx, 0, &[AlignedSpan::new(0, 128, 128)], alt_hits, &mut c);
+        let tag = record_vcf_snp_obs(
+            &idx,
+            0,
+            &[AlignedSpan::new(0, 128, 128)],
+            (alt_hits, frag_hp),
+            &mut c,
+        );
         (tag, c)
     }
 
     #[test]
     fn more_than_eight_het_snps_never_flip_the_haplotype() {
         // 7 H1 + 3 H2 sites, ALT at the 3 H2 sites: RefH2, ALT counted at the H2 sites only.
-        let (tag, c) = obs(10, 7, 3);
+        let (tag, c) = obs(10, 7, 3, 0);
         assert_eq!(tag, HaplotypeTag::RefH2);
         assert_eq!((c[&(0, 2)], c[&(0, 20)]), ((1, 0), (0, 1)));
-        // 6 H1 + 6 H2 sites, 6 ALT hits: ambiguous, not AltH1 from a truncated 6+2 window.
-        let (tag, c) = obs(12, 6, 6);
+        // 6 H1 + 6 H2 sites, 6 ALT hits: ambiguous without hp, resolved via base-derived hp = 2.
+        let (tag, c) = obs(12, 6, 6, 0);
         assert_eq!((tag, c.is_empty()), (HaplotypeTag::Unknown, true));
+        let (tag, c) = obs(12, 6, 6, 2);
+        assert_eq!((tag, c.len()), (HaplotypeTag::RefH2, 12));
+        assert_eq!((c[&(0, 2)], c[&(0, 24)]), ((1, 0), (0, 1)));
         // 40 sites (beyond any fixed buffer), fragment from H2.
-        assert_eq!(obs(40, 30, 10).0, HaplotypeTag::RefH2);
+        assert_eq!(obs(40, 30, 10, 2).0, HaplotypeTag::RefH2);
     }
 
     /// R1 `[0,100)` and R2 `[50,150)`, one ALT hit each, phased hets at `snps`.
@@ -357,12 +437,12 @@ mod tests {
         let (spans, mut c) = ([AlignedSpan::new(0, 64, 64)], FxHashMap::default());
         // One shared set would read 1 ALT as "the H2 site": RefH2. H2 of set 200 is not H2 of set 100.
         assert_eq!(
-            record_vcf_snp_obs(&idx, 0, &spans, 1, &mut c),
+            record_vcf_snp_obs(&idx, 0, &spans, (1, 0), &mut c),
             HaplotypeTag::Unknown
         );
         assert!(c.is_empty());
         assert_eq!(
-            record_vcf_snp_obs(&idx, 0, &spans, 0, &mut c),
+            record_vcf_snp_obs(&idx, 0, &spans, (0, 0), &mut c),
             HaplotypeTag::Unknown
         );
         assert_eq!(c.len(), 3); // all-REF is unambiguous: counted at every site
@@ -403,5 +483,110 @@ mod tests {
         assert_eq!(hp(&idx, &[30, 50]), (2, 500)); // unphased ALT never votes
         idx.chroms[0].het_phase_sets = vec![(10, 500), (30, 900)];
         assert_eq!(hp(&idx, &[10]), (0, 0)); // two phase sets
+    }
+
+    #[test]
+    fn two_snp_trans_pe_fragments_count_both_haplotypes_and_drop_errors() {
+        let snp = |pos_0b, alt_base| IndexSnp {
+            chrom_id: 0,
+            pos_0b,
+            alt_base,
+        };
+        let ctg = IndexContig {
+            name: "c".into(),
+            seq: vec![b'A'; 200],
+        };
+        // Trans pair in one phase set: pos 20 is `1|0` (ALT on H1), pos 140 is `0|1` (ALT on H2).
+        let idx = VariantSplicedIndex::build(&[ctg], &[snp(20, b'G'), snp(140, b'g')], &[]);
+        let run_pe = |r1_alt: bool, r2_alt: bool, counts: &mut SnpCounts| -> HaplotypeTag {
+            let (mut s1, mut s2) = (vec![b'A'; 100], vec![b'A'; 100]);
+            if r1_alt {
+                s1[20] = b'G';
+            }
+            if r2_alt {
+                s2[40] = b'G';
+            }
+            let (p1, p2) = (
+                PackedRead2Bit::from_ascii(&s1, &[b'I'; 100]),
+                PackedRead2Bit::from_ascii(&s2, &[b'I'; 100]),
+            );
+            let (mut m1, mut m2) = (mate((0, 100), (0, 0)), mate((100, 200), (0, 0)));
+            (m1.hp, m1.ps) = mate_haplotype(&idx.chroms[0], &p1, &m1);
+            (m2.hp, m2.ps) = mate_haplotype(&idx.chroms[0], &p2, &m2);
+            let hp = fragment_mate_hp((Some(&m1), Some(&m2)));
+            let hits = u16::from(r1_alt) + u16::from(r2_alt);
+            let spans = [m1.spans[0], m2.spans[0]];
+            record_vcf_snp_obs(&idx, 0, &spans, (hits, hp), counts)
+        };
+        let mut c = FxHashMap::default();
+        // H1 PE fragment (ALT at 20, REF at 140) and H2 PE fragment (REF at 20, ALT at 140).
+        assert_eq!(run_pe(true, false, &mut c), HaplotypeTag::AltH1);
+        assert_eq!((c[&(0, 20)], c[&(0, 140)]), ((0, 1), (1, 0)));
+        assert_eq!(run_pe(false, true, &mut c), HaplotypeTag::RefH2);
+        assert_eq!((c[&(0, 20)], c[&(0, 140)]), ((1, 1), (1, 1)));
+        // Discordant 0-ALT and 2-ALT error fragments must be dropped without altering counts.
+        assert_eq!(run_pe(false, false, &mut c), HaplotypeTag::Unknown);
+        assert_eq!(run_pe(true, true, &mut c), HaplotypeTag::Unknown);
+        assert_eq!((c[&(0, 20)], c[&(0, 140)]), ((1, 1), (1, 1)));
+    }
+
+    #[test]
+    fn classify_long_haplotype_tracks_phase_set_and_rejects_cross_block_reads() {
+        let mut ref_seq = Vec::with_capacity(200);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0usize..200 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ref_seq.push(b"ACGT"[usize::try_from((s >> 32) & 3).unwrap_or(0)]);
+        }
+        let alt_at = |b: u8| if b == b'A' { b'G' } else { b'A' };
+        let snp = |pos: u32| IndexSnp {
+            chrom_id: 0,
+            pos_0b: pos,
+            alt_base: alt_at(ref_seq[pos as usize]),
+        };
+        let mk_aln = |end: u32| crate::aligner_long::LongReadAlignment {
+            chrom_id: 0,
+            start: 0,
+            end,
+            q_start: 0,
+            q_end: end,
+            is_rc: false,
+            chain_score: 100,
+            dp_score: 100,
+            mapq: 60,
+            nm: 1,
+            is_secondary: false,
+            haplotype: HaplotypeTag::Unknown,
+            phase_set: 0,
+            spans: vec![AlignedSpan {
+                start: 0,
+                end,
+                matched_bases: u16::try_from(end).unwrap_or(u16::MAX),
+            }],
+            junctions: Vec::new(),
+            cigar: Vec::new(),
+        };
+        let mut idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: ref_seq.clone(),
+            }],
+            &[snp(30), snp(120)],
+            &[],
+        );
+        idx.chroms[0].het_phase_sets = vec![(30, 500), (120, 900)];
+        let mut h1_read = ref_seq;
+        h1_read[30] = alt_at(h1_read[30]);
+        h1_read[120] = alt_at(h1_read[120]);
+        // Covering only SNP at 30 -> single phase block 500.
+        assert_eq!(
+            super::classify_long_haplotype(&idx.chroms[0], &h1_read[..80], &mk_aln(80)),
+            (HaplotypeTag::AltH1, 500)
+        );
+        // Spanning both SNP 30 (PS=500) and SNP 120 (PS=900) -> Unknown, PS=0.
+        assert_eq!(
+            super::classify_long_haplotype(&idx.chroms[0], &h1_read, &mk_aln(200)),
+            (HaplotypeTag::Unknown, 0)
+        );
     }
 }

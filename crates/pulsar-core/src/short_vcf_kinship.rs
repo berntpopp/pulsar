@@ -51,11 +51,16 @@ pub struct KingKinshipPair {
     pub kinship: f64,
     pub relation: KinshipRelation,
 }
+const MIN_KINSHIP_GQ: u8 = 20;
 type SiteKey = (u8, u32, u8, u8);
-fn index_called_sites(records: &[ShortVcfRecord], min_depth: u32) -> Vec<(SiteKey, GenotypeCall)> {
+fn index_called_sites(
+    records: &[ShortVcfRecord],
+    min_depth: u32,
+    min_gq: u8,
+) -> Vec<(SiteKey, GenotypeCall)> {
     let mut sites: Vec<(SiteKey, GenotypeCall)> = records
         .iter()
-        .filter(|r| r.is_target_site && r.depth >= min_depth && r.gt.is_called())
+        .filter(|r| r.is_target_site && r.depth >= min_depth && r.gq >= min_gq && r.gt.is_called())
         .map(|r| {
             let (rb, ab) = (
                 r.ref_base.to_ascii_uppercase(),
@@ -123,7 +128,12 @@ pub fn compute_king_kinship(
 ) -> Vec<KingKinshipPair> {
     let indexed: Vec<(&str, Vec<(SiteKey, GenotypeCall)>)> = samples
         .iter()
-        .map(|(name, recs)| (name.as_str(), index_called_sites(recs, min_depth)))
+        .map(|(name, recs)| {
+            (
+                name.as_str(),
+                index_called_sites(recs, min_depth, MIN_KINSHIP_GQ),
+            )
+        })
         .collect();
     let mut pairs = Vec::with_capacity((samples.len().saturating_sub(1) * samples.len()) >> 1);
     for i in 0..indexed.len() {
@@ -149,4 +159,49 @@ pub fn format_kinship_tsv(pairs: &[KingKinshipPair]) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_rec(pos: u32, gt: GenotypeCall, gq: u8) -> ShortVcfRecord {
+        let (rc, ac) = match gt {
+            HomRef => (20, 0),
+            Het => (10, 10),
+            HomAlt => (0, 20),
+            GenotypeCall::Missing => (0, 0),
+        };
+        ShortVcfRecord {
+            chrom_id: 0,
+            pos_0b: pos,
+            ref_base: b'A',
+            alt_base: b'G',
+            ref_count: rc,
+            alt_count: ac,
+            depth: rc + ac,
+            af: f64::from(ac) / f64::from((rc + ac).max(1)),
+            gt,
+            gq,
+            pl: [0; 3],
+            is_target_site: true,
+        }
+    }
+
+    #[test]
+    fn low_gq_opposing_homozygote_is_filtered_from_ibs0() {
+        let mut a: Vec<ShortVcfRecord> = (0..10u32).map(|i| mk_rec(i * 100, Het, 40)).collect();
+        let mut b = a.clone();
+        // Low-GQ opposite homozygote must be excluded so IBS0 stays 0.
+        a.push(mk_rec(2_000, HomRef, 10));
+        b.push(mk_rec(2_000, HomAlt, 40));
+        let pairs = compute_king_kinship(&[("A".into(), a.clone()), ("B".into(), b.clone())], 8);
+        assert_eq!((pairs[0].shared_sites, pairs[0].n_ibs0), (10, 0));
+        assert!((pairs[0].kinship - 0.5).abs() < 1e-12);
+        // High-GQ opposite homozygote is retained and counted in IBS0.
+        a.push(mk_rec(3_000, HomRef, 30));
+        b.push(mk_rec(3_000, HomAlt, 30));
+        let pairs = compute_king_kinship(&[("A".into(), a), ("B".into(), b)], 8);
+        assert_eq!((pairs[0].shared_sites, pairs[0].n_ibs0), (11, 1));
+    }
 }

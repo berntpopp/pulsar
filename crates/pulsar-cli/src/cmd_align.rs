@@ -17,15 +17,15 @@ use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_in_place;
 use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splice_refine::{
-    FusionCandidate, refine_long_alignments, refine_long_cohort_splicing,
+    FusionCandidate, detect_fusions_and_circrna_with_spans, refine_long_alignments,
 };
 use pulsar_eval::fusion_annot::FusionAnnot;
+use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
-use pulsar_eval::{load_or_build_long_spliced_index, load_or_build_spliced_index_with_mode};
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
-use pulsar_io::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
+use pulsar_io::ga4gh::{extract_rg_id, extract_rg_sample, format_sam_header_with_rg_and_cl};
 use pulsar_io::partial_file::{PartialFile, is_special_file, write_output};
 use pulsar_io::retry_io::RetryIo;
 use pulsar_io::sha_writer::Sha256Writer;
@@ -62,6 +62,8 @@ pub(crate) struct IndexOpts {
     pub(crate) fasta: PathBuf,
     pub(crate) gtf: Option<PathBuf>,
     pub(crate) vcf: Option<PathBuf>,
+    /// Sample column (`SM`) to load from a multi-sample `--vcf` (`--vcf-sample <SM>`).
+    pub(crate) vcf_sample: Option<String>,
     pub(crate) primary_only: bool,
     pub(crate) low_mem: bool,
     pub(crate) threads: usize,
@@ -79,6 +81,8 @@ pub(crate) struct AlignOpts {
     pub(crate) index: Option<PathBuf>,
     pub(crate) gtf: Option<PathBuf>,
     pub(crate) vcf: Option<PathBuf>,
+    /// Sample column (`SM`) to load from a multi-sample `--vcf` (`--vcf-sample <SM>`).
+    pub(crate) vcf_sample: Option<String>,
     pub(crate) primary_only: bool,
     pub(crate) low_mem: bool,
     pub(crate) config: PulsarConfig,
@@ -114,15 +118,24 @@ fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value after {flag}"))
 }
 
+fn next_non_empty_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    let val = next_val(args, idx, flag)?;
+    if val.trim().is_empty() {
+        return Err(format!("{flag} requires a non-empty value"));
+    }
+    Ok(val)
+}
+
 /// Parse CLI arguments for `pulsar index`.
 pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
-    let (mut fasta, mut gtf, mut vcf, mut output) = (None, None, None, None);
+    let (mut fasta, mut gtf, mut vcf, mut vcf_sample, mut output) = (None, None, None, None, None);
     let (mut primary_only, mut low_mem, mut threads, mut i) = (false, false, 0usize, 0usize);
     while i < args.len() {
         match args[i].as_str() {
             "--fasta" | "-f" => fasta = Some(PathBuf::from(next_val(args, &mut i, "--fasta")?)),
             "--gtf" | "-g" => gtf = Some(PathBuf::from(next_val(args, &mut i, "--gtf")?)),
             "--vcf" | "-v" => vcf = Some(PathBuf::from(next_val(args, &mut i, "--vcf")?)),
+            "--vcf-sample" => vcf_sample = Some(next_non_empty_val(args, &mut i, "--vcf-sample")?),
             "--threads" | "-t" => {
                 threads = next_val(args, &mut i, "--threads")?
                     .parse::<usize>()
@@ -141,6 +154,7 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
         fasta: fasta.ok_or_else(|| "--fasta <ref.fa> is required".to_owned())?,
         gtf,
         vcf,
+        vcf_sample,
         primary_only,
         low_mem,
         threads,
@@ -164,12 +178,12 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             threads: pulsar_core::index::rayon::current_num_threads(),
             ..PulsarConfig::default()
         };
-        let loaded = load_or_build_spliced_index_with_mode(
+        let loaded = load_or_build_spliced_index_with_vcf_sample(
             &opts.fasta,
             opts.gtf.as_deref(),
-            opts.vcf.as_deref(),
+            opts.vcf.as_deref().map(|p| (p, opts.vcf_sample.as_deref())),
             None,
-            (opts.primary_only, opts.low_mem),
+            (opts.primary_only, opts.low_mem, false),
         )?;
         if let Some(parent) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| map_file_err(parent, e))?;
@@ -507,6 +521,7 @@ fn apply_one_align_flag(
         "--index" => opts.index = Some(PathBuf::from(next_val(args, i, "--index")?)),
         "--gtf" | "-g" => opts.gtf = Some(PathBuf::from(next_val(args, i, "--gtf")?)),
         "--vcf" | "-v" => opts.vcf = Some(PathBuf::from(next_val(args, i, "--vcf")?)),
+        "--vcf-sample" => opts.vcf_sample = Some(next_non_empty_val(args, i, "--vcf-sample")?),
         "--threads" | "-t" => {
             opts.config.threads = next_val(args, i, "--threads")?
                 .parse::<usize>()
@@ -665,6 +680,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
         fasta: opts.fasta.clone(),
         gtf: opts.gtf.clone(),
         vcf: opts.vcf.clone(),
+        vcf_sample: opts.vcf_sample.clone(),
         prebuilt_pidx: opts.index.clone(),
         fastq_pairs: opts.pairs.clone(),
         fastq_singles: opts.singles.clone(),
@@ -684,10 +700,10 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
         out_dog: opts.out_dog.clone(),
         out_qc: opts.out_qc.clone(),
         out_vcf: opts.out_vcf.clone(),
-        save_index: None,
         two_pass: opts.two_pass,
         learn_single_fragment: opts.learn_single_fragment,
         fusions: opts.out_fusions.is_some(),
+        ..CustomGenomeBenchSpec::default()
     };
     let (report, mut records) = run_custom_genome_benchmark(&spec)?;
     pulsar_eval::mem_report::log_rss("after align");
@@ -722,12 +738,12 @@ fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
 }
 
 fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
-    let mut loaded = load_or_build_long_spliced_index(
+    let mut loaded = load_or_build_spliced_index_with_vcf_sample(
         &opts.fasta,
         opts.gtf.as_deref(),
-        opts.vcf.as_deref(),
+        opts.vcf.as_deref().map(|p| (p, opts.vcf_sample.as_deref())),
         opts.index.as_deref(),
-        (opts.primary_only, opts.low_mem),
+        (opts.primary_only, opts.low_mem, true),
     )?;
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
@@ -762,7 +778,12 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
             .map(|c| (c.name.clone(), c.ref_seq.len()))
             .collect();
         let (vcf_p, asj_p) = (opts.out_phased_vcf.as_deref(), opts.out_asj.as_deref());
-        write_optional_phasing_outputs(&contigs, "SAMPLE", &ph_rep, vcf_p, asj_p)?;
+        let sample = opts
+            .rg_line
+            .as_deref()
+            .and_then(extract_rg_sample)
+            .unwrap_or_else(|| "SAMPLE".to_owned());
+        write_optional_phasing_outputs(&contigs, &sample, &ph_rep, vcf_p, asj_p)?;
     }
     let mut sam_digest = None;
     if let (Some(out_path), Some(spill)) = (&opts.out_sam, spill) {
@@ -793,7 +814,11 @@ fn refine_long_and_call_fusions(
         let _ = refine_long_alignments(index, seqs, alns);
         return Ok(Vec::new());
     };
-    let fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
+    let _ = refine_long_alignments(index, seqs, alns);
+    let spans = transcript_spans_by_chrom(index.chroms.len(), q_txs);
+    let spans_opt = (!q_txs.is_empty()).then_some(spans.as_slice());
+    let (fusions, _) =
+        detect_fusions_and_circrna_with_spans(index, seqs, alns, &opts.config.align, spans_opt);
     let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     let annot = FusionAnnot::new(names.len(), q_txs);
     let rows = cluster_fusions(&fusions, FUSION_BP_TOL, 1);
@@ -803,6 +828,23 @@ fn refine_long_and_call_fusions(
     let tsv = format_fusion_tsv(&rows, &names, &ids, &annot);
     write_output(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
     Ok(reported_candidates(fusions, &rows))
+}
+
+fn transcript_spans_by_chrom(n_chroms: usize, q_txs: &[QuantTranscript]) -> Vec<Vec<(u32, u32)>> {
+    let mut by_chrom = vec![Vec::new(); n_chroms];
+    for tx in q_txs {
+        let (Some(&(first_s, _)), Some(&(_, last_e))) = (tx.exons.first(), tx.exons.last()) else {
+            continue;
+        };
+        if let Some(list) = by_chrom.get_mut(usize::from(tx.chrom_id)) {
+            list.push((first_s, last_e));
+        }
+    }
+    for list in &mut by_chrom {
+        list.sort_unstable();
+        list.dedup();
+    }
+    by_chrom
 }
 
 /// Ids of the `wanted` reads (by input index) from one pass over the id/quality spill.
@@ -1182,7 +1224,9 @@ mod tests {
         let opts = parse_align_args(&args).map_err(io::Error::other)?;
         execute_align(&opts).map_err(io::Error::other)?;
         assert!(vcf_p.exists() && asj_p.exists() && sam_p.exists());
-        assert!(fs::read_to_string(&vcf_p)?.contains("##contig=<ID=chr1,length=256>"));
+        let vcf_txt = fs::read_to_string(&vcf_p)?;
+        assert!(vcf_txt.contains("##contig=<ID=chr1,length=256>"));
+        assert!(vcf_txt.contains("\tFORMAT\ts1\n"), "{vcf_txt}");
         let sam_txt = fs::read_to_string(&sam_p)?;
         assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
         assert!(sam_txt.contains("DS:config_sha256=") && sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
@@ -1322,6 +1366,51 @@ mod tests {
         );
         let calls = counts("calls.tsv", "--ase-from-calls --ase-overlap all")?;
         assert!(calls.contains("\t6\t6\t0.5000\t"), "{calls}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn vcf_sample_flag_and_rg_sm_propagate_to_vcf_and_fraser_outputs() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_w1_sm_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let (fa, fq, multi_vcf) = (dir.join("ref.fa"), dir.join("se.fq"), dir.join("multi.vcf"));
+        let (out_vcf, out_fraser) = (dir.join("calls.vcf"), dir.join("fraser.tsv"));
+        let seq = concat!(
+            "ACGTTGCAACGTTGCAAGCCGGTTAGCCGGTTAATTCCGGAATTCCGGCTAGCTGACTAGCTGA",
+            "TCGATCGATCGATCGAGGCCAATTGGCCAATTCCGGAATTCCGGAATTGCATGCATGCATGCAT",
+            "TATATATACGCGCGCGCTCTCTCTAGAGAGAGGTGTGTGTACACACACCACACACAGTGAGTGA",
+            "CAACCAACTGGTTGGTCCATCCAAGGTTGGAAGCTAGCTTTGCATGCAACGTTGCAAGCCGGTT"
+        );
+        fs::write(&fa, format!(">chr1\n{seq}\n"))?;
+        fs::write(
+            &fq,
+            format!("@r1\n{}\n+\n{}\n", &seq[0..80], "I".repeat(80)),
+        )?;
+        fs::write(
+            &multi_vcf,
+            "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+             chr1\t20\t.\tG\tA\t60\tPASS\t.\tGT\t0/0\t0/1\n",
+        )?;
+        let base = format!(
+            "--fasta {} --single {} --vcf {} --rg @RG\\tID:rg1\\tSM:PROBAND_1 --out-vcf {} --out-fraser {}",
+            fa.display(),
+            fq.display(),
+            multi_vcf.display(),
+            out_vcf.display(),
+            out_fraser.display()
+        );
+        let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let opts_no_sm = parse_align_args(&ws(&base)).map_err(io::Error::other)?;
+        let err = execute_align(&opts_no_sm).expect_err("multi-sample VCF without --vcf-sample");
+        assert!(err.to_string().contains("--vcf-sample"), "{err}");
+
+        let opts =
+            parse_align_args(&ws(&format!("{base} --vcf-sample S2"))).map_err(io::Error::other)?;
+        assert_eq!(opts.vcf_sample.as_deref(), Some("S2"));
+        execute_align(&opts).map_err(io::Error::other)?;
+        assert!(fs::read_to_string(&out_vcf)?.contains("\tFORMAT\tPROBAND_1\n"));
+        assert!(fs::read_to_string(&out_fraser)?.contains("\tu_donor\tu_acceptor\n"));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

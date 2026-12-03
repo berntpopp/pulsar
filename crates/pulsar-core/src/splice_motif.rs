@@ -199,6 +199,7 @@ pub(crate) fn scan_intron_for_microexon(
     if end <= start || end - start > 50_000 || end + m_len + 2 > ref_seq.len() {
         return None;
     }
+    let mut best: Option<(f32, u32, bool)> = None;
     for pos in start..=end {
         let r = &ref_seq[pos - 2..pos + m_len + 2];
         let (st, is_can) = classify_intron_motif(r[m_len + 2], r[m_len + 3], r[0], r[1]);
@@ -206,13 +207,21 @@ pub(crate) fn scan_intron_for_microexon(
             && (st == strand || strand == SpliceStrand::Unknown)
             && count_exact(&r[2..2 + m_len], micro_seq) + usize::from(m_len >= 9) >= m_len
             && let (Ok(me_pos), Ok(m_u32)) = (u32::try_from(pos), u32::try_from(m_len))
-            && score_splice_motif_pwm(ref_seq, donor_a, me_pos, strand) > 0.0
-            && score_splice_motif_pwm(ref_seq, me_pos + m_u32, acceptor_b, strand) > 0.0
         {
-            return Some(me_pos);
+            let p1 = score_splice_motif_pwm(ref_seq, donor_a, me_pos, strand);
+            let p2 = score_splice_motif_pwm(ref_seq, me_pos + m_u32, acceptor_b, strand);
+            if p1 > 0.0 && p2 > 0.0 {
+                let sc = p1 + p2;
+                match best {
+                    None => best = Some((sc, me_pos, false)),
+                    Some((b_sc, _, _)) if sc > b_sc + 1e-6 => best = Some((sc, me_pos, false)),
+                    Some((b_sc, _, ref mut tied)) if (sc - b_sc).abs() <= 1e-6 => *tied = true,
+                    Some(_) => {}
+                }
+            }
         }
     }
-    None
+    best.and_then(|(_, pos, tied)| (!(tied && m_len < 9)).then_some(pos))
 }
 
 pub(crate) fn find_exon_b_q_offset(
@@ -232,4 +241,40 @@ pub(crate) fn find_exon_b_q_offset(
             && is_acceptor_dinuc(ref_seq[au - 2], ref_seq[au - 1]);
         ok.then(|| find_9mer_in_window(ref_seq, seq, au, win).map(|q| (q, a)))?
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #394: `scan_intron_for_microexon` scans all candidates and picks the highest combined
+    /// donor+acceptor PWM score (strong downstream consensus beats weak upstream `GT-AG`), while
+    /// rejecting exact PWM ties for `< 9 bp` micro-exons.
+    #[test]
+    fn microexon_scan_picks_strongest_pwm_and_rejects_short_ties() {
+        let mut r = vec![b'A'; 600];
+        // Outer intron donor at 100 (`GT`) and acceptor at 500 (`AG`).
+        r[98..106].copy_from_slice(b"AGGTAAGT");
+        r[484..501].copy_from_slice(b"TTTTTTTTTTTTTCAGG");
+        let micro = b"CGTCGA"; // 6 bp (< 9 bp)
+        // Upstream candidate at 200: weak `AG..GT` surrounded by purines (no PPT, no consensus).
+        r[198..200].copy_from_slice(b"AG");
+        r[200..206].copy_from_slice(micro);
+        r[206..208].copy_from_slice(b"GT");
+        // Downstream candidate at 350: strong polypyrimidine tract + `AGGTAAGT` consensus.
+        r[334..350].copy_from_slice(b"TTTTTTTTTTTTTCAG");
+        r[350..356].copy_from_slice(micro);
+        r[356..362].copy_from_slice(b"GTAAGT");
+        assert_eq!(
+            scan_intron_for_microexon(&r, 100, 500, micro, SpliceStrand::Forward),
+            Some(350)
+        );
+        // Make upstream equally strong -> exact PWM tie for 6-bp (< 9 bp) micro-exon is rejected.
+        r[184..200].copy_from_slice(b"TTTTTTTTTTTTTCAG");
+        r[206..212].copy_from_slice(b"GTAAGT");
+        assert_eq!(
+            scan_intron_for_microexon(&r, 100, 500, micro, SpliceStrand::Forward),
+            None
+        );
+    }
 }

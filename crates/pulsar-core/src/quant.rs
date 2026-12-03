@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::AlignBatchSummary;
+use crate::fmath;
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
@@ -13,13 +14,18 @@ pub use crate::quant_diff::{
     detect_toxic_exons_and_nmd,
 };
 use crate::splicing::SpliceStrand;
-use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p};
+use crate::splicing_ae::golden_min;
+use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
+/// Upper cap for sample-level Beta-Binomial `ASE` overdispersion MLE.
+pub const MAX_ASE_RHO: f64 = 0.25;
 
 pub(crate) const BIN_SHIFT: u32 = 10;
 const MIN_ASE_DEPTH: u32 = 5;
+const MIN_RHO_EST_DEPTH: u32 = 20;
+const MIN_RHO_EST_SITES: usize = 5;
 
 type GeneGroupVal = (
     String,
@@ -226,8 +232,9 @@ impl GeneQuantIndex {
         counts.raw.resize(self.genes.len(), 0); // no chunk folded yet: all-zero counts
         counts.spliced.resize(self.genes.len(), 0);
         let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
-        let ase_counts =
-            accumulate_combined_ase(self, &summary.jaccard_rows, &summary.variant_calls);
+        let (jrows, vcalls) = (&summary.jaccard_rows, &summary.variant_calls);
+        let ase_counts = accumulate_combined_ase(self, jrows, vcalls);
+        let ase_rho = estimate_sample_ase_rho(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
         let sum_rpk: f64 = self
@@ -236,14 +243,13 @@ impl GeneQuantIndex {
             .zip(&raw_counts)
             .map(|(g, &c)| f64::from(c) / effective_gene_len(g.exonic_length, mean_fld))
             .sum();
-
         let mut records: Vec<GeneQuantRecord> = self
             .genes
             .iter()
             .enumerate()
             .map(|(i, g)| {
                 let (raw, (h1, h2)) = (raw_counts[i], ase_counts[i]);
-                let (ase_alt_fraction, ase_p_value) = compute_ase_binomial(h1, h2);
+                let (ase_alt_fraction, ase_p_value) = compute_ase_binomial(h1, h2, ase_rho);
                 let rpk = f64::from(raw) / effective_gene_len(g.exonic_length, mean_fld);
                 let cpm = if tot > 0.0 {
                     f64::from(raw) / tot * 1e6
@@ -476,8 +482,42 @@ pub(crate) fn exon_overlap(exons: &[(u32, u32)], q_start: u32, q_end: u32) -> u3
     total
 }
 
+/// Estimate sample-level Beta-Binomial overdispersion `\rho` by 1D golden-section MLE over
+/// expressed heterozygous sites (`h1 + h2 >= 20`), floored at [`DEFAULT_ASE_RHO`] and capped at
+/// [`MAX_ASE_RHO`]. Falls back to [`DEFAULT_ASE_RHO`] when fewer than 5 expressed sites exist.
+#[must_use]
+pub fn estimate_sample_ase_rho(sites: &[(u32, u32)]) -> f64 {
+    let expressed: Vec<(f64, f64)> = sites
+        .iter()
+        .filter_map(|&(h1, h2)| {
+            let n = h1.saturating_add(h2);
+            (n >= MIN_RHO_EST_DEPTH).then(|| (f64::from(h1), f64::from(n)))
+        })
+        .collect();
+    if expressed.len() < MIN_RHO_EST_SITES {
+        return DEFAULT_ASE_RHO;
+    }
+    let nll = |ln_rho: f64| -> f64 {
+        let rho = fmath::exp(ln_rho);
+        let theta = (1.0 - rho) / rho;
+        let a = 0.5 * theta;
+        let c = ln_gamma(theta) - 2.0 * ln_gamma(a);
+        -expressed
+            .iter()
+            .map(|&(k, n)| ln_gamma(k + a) + ln_gamma(n - k + a) + c - ln_gamma(n + theta))
+            .sum::<f64>()
+    };
+    let (lo, hi) = (fmath::ln(DEFAULT_ASE_RHO), fmath::ln(MAX_ASE_RHO));
+    let mid = golden_min(lo, hi, nll);
+    let best = [(mid, nll(mid)), (lo, nll(lo)), (hi, nll(hi))]
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(lo, |(x, _)| x);
+    fmath::exp(best).clamp(DEFAULT_ASE_RHO, MAX_ASE_RHO)
+}
+
 #[inline]
-fn compute_ase_binomial(h1: u32, h2: u32) -> (f64, f64) {
+fn compute_ase_binomial(h1: u32, h2: u32, rho: f64) -> (f64, f64) {
     let n = h1 + h2;
     if n == 0 {
         return (0.5, 1.0);
@@ -486,10 +526,7 @@ fn compute_ase_binomial(h1: u32, h2: u32) -> (f64, f64) {
     if n < MIN_ASE_DEPTH {
         return (frac, 1.0);
     }
-    (
-        frac,
-        exact_beta_binomial_two_sided_p(h1, n, 0.5, DEFAULT_ASE_RHO),
-    )
+    (frac, exact_beta_binomial_two_sided_p(h1, n, 0.5, rho))
 }
 
 fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
@@ -554,3 +591,44 @@ pub(crate) use blocks::AssignedLocus;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ase_rho_tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::*;
+
+    fn polya_draw(rng: &mut ChaCha8Rng, n: u32, rho: f64) -> (u32, u32) {
+        let a = 0.5 * (1.0 - rho) / rho;
+        let (mut w, mut tot, mut h1) = (a, 2.0 * a, 0u32);
+        for _ in 0..n {
+            if rng.r#gen::<f64>() * tot < w {
+                w += 1.0;
+                h1 += 1;
+            }
+            tot += 1.0;
+        }
+        (h1, n - h1)
+    }
+
+    #[test]
+    fn sample_ase_rho_mle_recovers_overdispersion_and_falls_back_for_small_samples() {
+        // Fewer than 5 expressed het sites (depth >= 20) falls back to DEFAULT_ASE_RHO.
+        let small = [(90, 10), (10, 90), (85, 15), (15, 85), (10, 9)];
+        assert!((estimate_sample_ase_rho(&small) - DEFAULT_ASE_RHO).abs() < 1e-12);
+        // Perfectly balanced sites hit the DEFAULT_ASE_RHO floor.
+        let bal = vec![(50, 50); 20];
+        assert!((estimate_sample_ase_rho(&bal) - DEFAULT_ASE_RHO).abs() < 1e-12);
+        // Extreme overdispersion hits the 0.25 cap.
+        let extreme: Vec<(u32, u32)> = (0..20)
+            .map(|i| if i % 2 == 0 { (100, 0) } else { (0, 100) })
+            .collect();
+        assert!((estimate_sample_ase_rho(&extreme) - MAX_ASE_RHO).abs() < 1e-12);
+        // High overdispersion (true rho = 0.08) is recovered accurately.
+        let mut rng = ChaCha8Rng::seed_from_u64(390);
+        let sites: Vec<(u32, u32)> = (0..250).map(|_| polya_draw(&mut rng, 100, 0.08)).collect();
+        let rho_hat = estimate_sample_ase_rho(&sites);
+        assert!((0.05..=0.12).contains(&rho_hat), "rho_hat={rho_hat}");
+    }
+}

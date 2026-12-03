@@ -605,12 +605,17 @@ fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically()
     let mut rows = calls.lines();
     assert_eq!(
         rows.next(),
-        Some("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr")
+        Some(
+            "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled"
+        )
     );
     let rows: Vec<Vec<&str>> = rows.map(|l| l.split('\t').collect()).collect();
     for r in &rows {
-        let num: Vec<f64> = r[2..].iter().filter_map(|v| v.parse().ok()).collect();
-        assert!(r.len() == 6 && num.len() == 4 && num[3] <= 0.05, "{r:?}");
+        let num: Vec<f64> = r[3..9].iter().filter_map(|v| v.parse().ok()).collect();
+        assert!(
+            r.len() == 10 && num.len() == 6 && num[5] <= 0.05 && matches!(r[9], "true" | "false"),
+            "{r:?}"
+        );
     }
     // The Python reference's clear calls (padj < 0.02); the aberrant sample S15 gets none.
     for (s, g) in [("S08", "G0546"), ("S09", "G0634")] {
