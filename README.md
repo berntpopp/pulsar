@@ -60,7 +60,7 @@ Fetch public test fixtures and run workspace checks:
 
 ```bash
 python3 scripts/fetch_data.py
-./scripts/check.sh full    # fmt, clippy, <=700 LOC, nextest, doctest, docs, shear, typos, deny
+./scripts/check.sh full    # fmt, clippy, <=700 LOC, nextest, doctest, docs, shear, typos, deny, meta
 ```
 
 ---
@@ -84,11 +84,11 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 ## Performance & Benchmark Highlights (`v0.24.1`)
 
 ### Whole-genome `v0.24.0` / `v0.24.1` vs `v0.23.2` (`bih-hpc` 21-cell gate + 4-platform `pulsar-sim v0.2.5`)
-- **10M `GRCh38` PE + VCF (`sr_full10m_vcf`, `bih-hpc` 16T):** **`14.76–15.41 GiB` peak RSS (`-54.3 %` / `-18.32 GiB` vs `33.73 GiB` in `v0.23.2`)** via sparse VCF alt index, `02:27` wall (`-8.1 %`); `v0.24.1` left-normalized deletion ref-depth fix lifted `1/1` homozygous deletions `103 -> 427` (`4.15x`).
+- **10M `GRCh38` PE + VCF (`sr_full10m_vcf`, `bih-hpc` 16T):** **`14.76 GiB` peak RSS in `v0.24.1` (`-56.2 %` / `-18.97 GiB`)** and **`15.41 GiB` in `v0.24.0` (`-54.3 %` / `-18.32 GiB` vs `33.73 GiB` in `v0.23.2`)** via sparse VCF alt index, `02:27` wall (`-8.1 %` in `v0.24.0`); `v0.24.1` left-normalized deletion ref-depth fix lifted `1/1` homozygous deletions `103 -> 427` (`4.15x`).
 - **Full-genome `GRCh38` ONT cDNA (`lr_cdna_full`, `bih-hpc` 16T):** **`31.42 GiB` peak RSS (`-2.55 GiB` / `-7.5 %` vs `33.97 GiB` in `v0.23.2`)** via `FlatSeqStore` 4-bit nibble packing and per-chromosome chunked phasing/indel scanning.
-- **Same-node PacBio HiFi (`lr_hifi`, `bih-hpc` 16T, 497k reads):** **`3206.6 s` user CPU (`-9.0 %` vs `v0.23.2`, `-8.1 %` vs `v0.24.0`)**, `4:06.6` wall, **`1302 MB` peak RSS (`-22.6 %` vs `v0.23.2`)**, `100 %` deterministic (`16T == 4T`) and byte-identical to `v0.24.0`.
-- **4-platform accuracy (`pulsar-sim v0.2.5`, 40k reads/pairs, `seed = 42`):** Illumina SR `indel_f1` **`0.0000 -> 0.9333`**, `editing_fpr` **`1.0000 -> 0.6000`** (`94.5 %` flagged sites on real `GIAB HG002` are true FPs); PacBio HiFi `indel_f1` **`0.5000 -> 0.8571`**, `junction_f1_0bp` **`0.4581 -> 0.5622`** (`+0.1041`); ONT cDNA `indel_f1` **`0.0000 -> 0.4000`**; ONT dRNA `indel_f1` **`0.2000 -> 0.4000`**, `junction_f1_0bp` **`0.7345 -> 0.7558`**.
-- **Quality & regression gates:** `./scripts/check.sh full` `9/9 PASS`, Tier-0 offline golden gate `./scripts/golden_gate.sh` `16/16 PASS` (`144 KiB`, `1T == 4T`), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
+- **Same-node PacBio HiFi (`lr_hifi`, `bih-hpc` 16T, 497k reads):** **`3206.6 s` user CPU (`-9.0 %` vs `v0.23.2`, `-8.1 %` vs `v0.24.0`)**, `4:06.6` wall, **`1302 MB` peak RSS (`-22.6 %` vs `v0.23.2`)**; 100k-read HiFi check `100 %` deterministic (`16T == 4T`) and byte-identical to `v0.24.0` (excluding `@PG`).
+- **4-platform accuracy (`v0.24.0` vs `v0.23.2`, `pulsar-sim v0.2.5`, 40k reads/pairs, `seed = 42`):** Illumina SR `indel_f1` **`0.0000 -> 0.9333`**, `editing_fpr` **`1.0000 -> 0.6000`** (`94.5 %` flagged sites on real `GIAB HG002` are true FPs); PacBio HiFi `indel_f1` **`0.5000 -> 0.8571`**, `junction_f1_0bp` **`0.4581 -> 0.5622`** (`+0.1041`); ONT cDNA `indel_f1` **`0.0000 -> 0.4000`**; ONT dRNA `indel_f1` **`0.2000 -> 0.4000`**, `junction_f1_0bp` **`0.7345 -> 0.7558`**.
+- **Quality & regression gates:** `./scripts/check.sh full` `10/10 PASS`, Tier-0 offline golden gate `./scripts/golden_gate.sh` `16/16 PASS` (`144 KiB`, `1T == 4T`), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
 
 ### Head-to-Head & Cohort Verification Ledger (`results/SUMMARY.md`)
 | Suite | Scope | Verified Result | Report |
@@ -97,7 +97,7 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 | **H5–H6** | Real `GRCh38` SR (`GM12878`, `Geuvadis`) vs `STAR 2.7.11b` & `HISAT2 2.2.1` | **PASS** — `6.2x–7.2x` faster align vs `STAR`, `2.3x–2.5x` vs `HISAT2`, `96.4 %` exact SJ F1, `99.5 %` `STAR` genes recovered | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
 | **H7–H8** | Real `SG-NEx` ONT `dRNA`/`cDNA` vs `minimap2 2.28` + VCF-free RNA phasing | **PASS** — `95.4 %` locus concordance, `2x` less CPU-h than `minimap2`, `2.94 %` MEC conflict | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
 | **H9 & B7** | `GRCh38` cohort (`GIAB HG002`, `724` PE samples / `4.12B` frags, `B7` `N=100` `pulsar-sim` cohorts) | **PASS** — `bb-ae` splicing outliers, `nb-ae` OUTRIDER, VCF-free ASE `0.80` precision, fusion filters (`results/v022_fusion_precision.md`) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
-| **v0.24.0 / v0.24.1** | Full 21-cell `bih-hpc` gate, same-node `lr_hifi` & `sr_full10m_vcf`, 4-platform `pulsar-sim v0.2.5`, Tier-0 golden gate | **PASS** — `-54.3 %` SR+VCF RSS, `-9.0 %` HiFi CPU, SR `indel_f1` `0.9333`, HiFi `indel_f1` `0.8571`, `16/16` Tier-0 golden gate | [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md), [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md) |
+| **v0.24.0 / v0.24.1** | Full 21-cell `bih-hpc` gate, same-node `lr_hifi` & `sr_full10m_vcf`, 4-platform `pulsar-sim v0.2.5`, Tier-0 golden gate | **PASS** — `-56.2 %` SR+VCF RSS (`v0.24.1`), `-9.0 %` HiFi CPU, SR `indel_f1` `0.9333`, HiFi `indel_f1` `0.8571`, `16/16` Tier-0 golden gate | [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md), [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md) |
 
 ---
 
