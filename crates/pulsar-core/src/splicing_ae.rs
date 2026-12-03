@@ -247,7 +247,7 @@ fn update_latent(m: &mut Model, c: &JunctionCounts) {
 }
 
 /// Minimiser of `f` on `[lo, hi]` by golden-section search.
-fn golden_min(lo: f64, hi: f64, func: impl Fn(f64) -> f64) -> f64 {
+pub(crate) fn golden_min(lo: f64, hi: f64, func: impl Fn(f64) -> f64) -> f64 {
     let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
     let (mut left, mut right) = (lo, hi);
     let mut inner = (

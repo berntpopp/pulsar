@@ -627,19 +627,22 @@ fn align_best_clip(
     })
 }
 
-fn span_relation(spans: &[(u32, u32)], a: u32, b: u32) -> (bool, bool) {
+fn span_relation(spans: &[(u32, u32)], a: u32, b: u32) -> (bool, bool, bool) {
     if spans.is_empty() {
-        return (false, false);
+        return (false, false, false);
     }
     let in_span = |p: u32| {
         let hi = spans.partition_point(|&(s, _)| s <= p);
         spans[..hi].iter().any(|&(_, e)| p <= e)
     };
+    let (in_a, in_b) = (in_span(a), in_span(b));
     let (lo, hi_p) = (a.min(b), a.max(b));
-    let same = spans[..spans.partition_point(|&(s, _)| s <= lo)]
-        .iter()
-        .any(|&(_, e)| hi_p <= e);
-    (same, !same && in_span(a) && in_span(b))
+    let same = in_a
+        && in_b
+        && spans[..spans.partition_point(|&(s, _)| s <= lo)]
+            .iter()
+            .any(|&(_, e)| hi_p <= e);
+    (same, !same && in_a && in_b, in_a || in_b)
 }
 
 type SplitOut<'a> = (
@@ -672,11 +675,11 @@ pub(crate) fn classify_supplementary_split(
     let bp_supp = [supp.start, supp.end][usize::from(supp.is_rc != is_head)];
     let (bp_a, bp_b) = [(primary.end, bp_supp), (bp_supp, primary.start)][usize::from(is_head)];
     let same_cs = supp.chrom_id == primary.chrom_id && !supp.is_rc;
-    let (same_span, distinct_spans) = span_relation(chrom_spans, bp_a, bp_b);
+    let (same_span, distinct_spans, any_in_span) = span_relation(chrom_spans, bp_a, bp_b);
     if same_cs
         && s3.start <= s5.start
         && s5.end.saturating_sub(s3.start) <= 100_000
-        && (chrom_spans.is_empty() || same_span)
+        && (chrom_spans.is_empty() || same_span || !any_in_span)
     {
         let st = primary
             .junctions

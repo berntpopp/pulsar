@@ -6,6 +6,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
+use crate::aligner_long::LongReadAlignment;
 use crate::aligner_mate::MateAlignment;
 use crate::seq::PackedRead2Bit;
 use crate::splicing::{AlignedSpan, HaplotypeTag};
@@ -207,6 +208,63 @@ pub(crate) fn record_vcf_snp_obs(
         (e.0, e.1) = (e.0 + u32::from(!is_alt), e.1 + u32::from(is_alt));
     }
     [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(is_h1)]
+}
+
+/// Classify a VCF-guided long read into `(HaplotypeTag, phase_set)` without mixing phase blocks.
+pub(crate) fn classify_long_haplotype(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    aln: &LongReadAlignment,
+) -> (HaplotypeTag, u32) {
+    if chr.het_snps.is_empty() || seq.len() < 11 {
+        return (HaplotypeTag::Unknown, 0);
+    }
+    let (mut h1, mut h2, mut prior_bp) = (0u32, 0u32, aln.q_start as usize);
+    let mut ps_id: Option<u32> = None;
+    for sp in &aln.spans {
+        let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
+        let s_idx = chr.het_snps.partition_point(|&x| (x as usize) < s);
+        for &pos in chr.het_snps[s_idx..]
+            .iter()
+            .take_while(|&&x| (x as usize) < e)
+        {
+            if chr.unphased_het_snps.binary_search(&pos).is_ok() {
+                continue;
+            }
+            let p = pos as usize;
+            if p >= 5 && p + 6 <= chr.alt_seq.len() {
+                let alt_ctx = &chr.alt_seq[p - 5..p + 6];
+                let mut ref_ctx = [0u8; 11];
+                ref_ctx.copy_from_slice(alt_ctx);
+                ref_ctx[5] = chr.ref_seq[p];
+                let q_off = prior_bp + (p - s);
+                let slack = 64 + (q_off >> 4);
+                let (lo, hi) = (
+                    q_off.saturating_sub(slack).min(seq.len()),
+                    (q_off + slack + 11).min(seq.len()),
+                );
+                let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
+                let (alt_m, ref_m) = (has(alt_ctx), has(&ref_ctx));
+                if alt_m != ref_m {
+                    let cur_ps = phase_set(chr, pos);
+                    if let Some(prev) = ps_id
+                        && prev != cur_ps
+                    {
+                        return (HaplotypeTag::Unknown, 0);
+                    }
+                    ps_id = Some(cur_ps);
+                    let is_h1 = alt_m ^ chr.alt_seq[p].is_ascii_lowercase();
+                    (h1, h2) = (h1 + u32::from(is_h1), h2 + u32::from(!is_h1));
+                }
+            }
+        }
+        prior_bp += e.saturating_sub(s);
+    }
+    match (h1.cmp(&h2), ps_id) {
+        (core::cmp::Ordering::Greater, Some(ps)) => (HaplotypeTag::AltH1, ps),
+        (core::cmp::Ordering::Less, Some(ps)) => (HaplotypeTag::RefH2, ps),
+        _ => (HaplotypeTag::Unknown, 0),
+    }
 }
 
 #[cfg(test)]
@@ -470,5 +528,65 @@ mod tests {
         assert_eq!(run_pe(false, false, &mut c), HaplotypeTag::Unknown);
         assert_eq!(run_pe(true, true, &mut c), HaplotypeTag::Unknown);
         assert_eq!((c[&(0, 20)], c[&(0, 140)]), ((1, 1), (1, 1)));
+    }
+
+    #[test]
+    fn classify_long_haplotype_tracks_phase_set_and_rejects_cross_block_reads() {
+        let mut ref_seq = Vec::with_capacity(200);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0usize..200 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ref_seq.push(b"ACGT"[usize::try_from((s >> 32) & 3).unwrap_or(0)]);
+        }
+        let alt_at = |b: u8| if b == b'A' { b'G' } else { b'A' };
+        let snp = |pos: u32| IndexSnp {
+            chrom_id: 0,
+            pos_0b: pos,
+            alt_base: alt_at(ref_seq[pos as usize]),
+        };
+        let mk_aln = |end: u32| crate::aligner_long::LongReadAlignment {
+            chrom_id: 0,
+            start: 0,
+            end,
+            q_start: 0,
+            q_end: end,
+            is_rc: false,
+            chain_score: 100,
+            dp_score: 100,
+            mapq: 60,
+            nm: 1,
+            is_secondary: false,
+            haplotype: HaplotypeTag::Unknown,
+            phase_set: 0,
+            spans: vec![AlignedSpan {
+                start: 0,
+                end,
+                matched_bases: u16::try_from(end).unwrap_or(u16::MAX),
+            }],
+            junctions: Vec::new(),
+            cigar: Vec::new(),
+        };
+        let mut idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: ref_seq.clone(),
+            }],
+            &[snp(30), snp(120)],
+            &[],
+        );
+        idx.chroms[0].het_phase_sets = vec![(30, 500), (120, 900)];
+        let mut h1_read = ref_seq;
+        h1_read[30] = alt_at(h1_read[30]);
+        h1_read[120] = alt_at(h1_read[120]);
+        // Covering only SNP at 30 -> single phase block 500.
+        assert_eq!(
+            super::classify_long_haplotype(&idx.chroms[0], &h1_read[..80], &mk_aln(80)),
+            (HaplotypeTag::AltH1, 500)
+        );
+        // Spanning both SNP 30 (PS=500) and SNP 120 (PS=900) -> Unknown, PS=0.
+        assert_eq!(
+            super::classify_long_haplotype(&idx.chroms[0], &h1_read, &mk_aln(200)),
+            (HaplotypeTag::Unknown, 0)
+        );
     }
 }

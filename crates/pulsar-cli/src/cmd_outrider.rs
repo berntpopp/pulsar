@@ -175,6 +175,9 @@ fn resolve_latent_q(cohort: &[Vec<GeneQuantRecord>], cfg: &mut OutriderConfig) -
         tried.join(" ")
     );
     eprintln!("pulsar outrider: nb-ae latent q = {} (auto: {how})", c.q);
+    if let Some(warn) = c.cap_warning() {
+        eprintln!("pulsar outrider: {warn}");
+    }
     cfg.latent_q = Some(c.q);
     Some(format!("{}\tauto ({how})\n", c.q))
 }

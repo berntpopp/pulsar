@@ -277,7 +277,6 @@ fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)], min_dist: u32)
 }
 
 /// Combine phased exonic [`CalledVariant`] counts and splice-junction `ASE` counts per gene.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn accumulate_combined_ase(
     index: &GeneQuantIndex,

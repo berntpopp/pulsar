@@ -3,8 +3,7 @@
 use rayon::prelude::*;
 
 use crate::aligner::{
-    IndexedChrom, VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat,
-    unpack_virtual_coord,
+    VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
 };
 use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
 use crate::aligner_long_blind::{
@@ -23,6 +22,7 @@ use crate::aligner_long_junc::{drop_unsupported_internal_exons, snap_junctions_t
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
 use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
+use crate::quant_vcf_ase::classify_long_haplotype;
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
 use crate::splicing::{
@@ -358,7 +358,7 @@ fn finalize_best_long_cand(
     } else {
         populate_long_nm_fast(&chr.ref_seq, oriented, win);
     }
-    win.haplotype = classify_long_haplotype(chr, oriented, win);
+    (win.haplotype, win.phase_set) = classify_long_haplotype(chr, oriented, win);
 }
 
 pub(crate) fn populate_long_nm_fast(ref_seq: &[u8], oriented: &[u8], aln: &mut LongReadAlignment) {
@@ -631,51 +631,6 @@ fn thin_collinear_anchors(anchors: &mut Vec<LongAnchor>) {
         }
     }
     *anchors = out;
-}
-
-fn classify_long_haplotype(
-    chr: &IndexedChrom,
-    seq: &[u8],
-    aln: &LongReadAlignment,
-) -> HaplotypeTag {
-    if chr.het_snps.is_empty() || seq.len() < 11 {
-        return HaplotypeTag::Unknown;
-    }
-    let (mut h1, mut h2, mut prior_bp) = (0u32, 0u32, aln.q_start as usize);
-    for sp in &aln.spans {
-        let (s, e) = (sp.start as usize, (sp.end as usize).min(chr.ref_seq.len()));
-        let s_idx = chr.het_snps.partition_point(|&x| (x as usize) < s);
-        for &pos in chr.het_snps[s_idx..]
-            .iter()
-            .take_while(|&&x| (x as usize) < e)
-        {
-            let p = pos as usize;
-            if p >= 5 && p + 6 <= chr.alt_seq.len() {
-                let alt_ctx = &chr.alt_seq[p - 5..p + 6];
-                let mut ref_ctx = [0u8; 11];
-                ref_ctx.copy_from_slice(alt_ctx);
-                ref_ctx[5] = chr.ref_seq[p];
-                let q_off = prior_bp + (p - s);
-                let slack = 64 + (q_off >> 4);
-                let (lo, hi) = (
-                    q_off.saturating_sub(slack).min(seq.len()),
-                    (q_off + slack + 11).min(seq.len()),
-                );
-                let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
-                let (alt_m, ref_m) = (has(alt_ctx), has(&ref_ctx));
-                if alt_m != ref_m {
-                    let is_h1 = alt_m ^ chr.alt_seq[p].is_ascii_lowercase();
-                    (h1, h2) = (h1 + u32::from(is_h1), h2 + u32::from(!is_h1));
-                }
-            }
-        }
-        prior_bp += e.saturating_sub(s);
-    }
-    match h1.cmp(&h2) {
-        core::cmp::Ordering::Greater => HaplotypeTag::AltH1,
-        core::cmp::Ordering::Less => HaplotypeTag::RefH2,
-        core::cmp::Ordering::Equal => HaplotypeTag::Unknown,
-    }
 }
 
 #[cfg(test)]

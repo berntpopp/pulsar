@@ -7,13 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::AlignBatchSummary;
 use crate::fmath;
+use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
     compare_case_control_expression, compare_case_control_with_toxic_exons,
     detect_toxic_exons_and_nmd,
 };
-use crate::quant_diff::{MIN_NON_OVERLAP_DIST_BP, accumulate_combined_ase_with_spacing};
 use crate::splicing::SpliceStrand;
+use crate::splicing_ae::golden_min;
 use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
@@ -25,7 +26,6 @@ pub(crate) const BIN_SHIFT: u32 = 10;
 const MIN_ASE_DEPTH: u32 = 5;
 const MIN_RHO_EST_DEPTH: u32 = 20;
 const MIN_RHO_EST_SITES: usize = 5;
-const RHO_GOLDEN_STEPS: usize = 32;
 
 type GeneGroupVal = (
     String,
@@ -75,9 +75,6 @@ pub struct GeneQuantIndex {
     /// `--count-ambiguous drop` (`#368`): gene lookup leaves a fragment on
     /// exons of two or more genes unassigned instead of giving it to the max-overlap gene.
     pub drop_ambiguous: bool,
-    /// Long-read mode: keep one highest-depth site per `(gene, phase_set)` block to avoid
-    /// double-counting molecules that span multiple phased SNPs.
-    pub long_read: bool,
 }
 
 /// Exact per-gene fragment tallies, folded per recorded chunk under `--out-counts`.
@@ -178,7 +175,6 @@ impl GeneQuantIndex {
             chrom_bin_genes,
             ase_overlap_all: false,
             drop_ambiguous: false,
-            long_read: false,
         }
     }
 
@@ -236,13 +232,8 @@ impl GeneQuantIndex {
         counts.raw.resize(self.genes.len(), 0); // no chunk folded yet: all-zero counts
         counts.spliced.resize(self.genes.len(), 0);
         let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
-        let min_dist = if self.long_read || is_long_read_summary(summary) {
-            u32::MAX
-        } else {
-            MIN_NON_OVERLAP_DIST_BP
-        };
         let (jrows, vcalls) = (&summary.jaccard_rows, &summary.variant_calls);
-        let ase_counts = accumulate_combined_ase_with_spacing(self, jrows, vcalls, min_dist);
+        let ase_counts = accumulate_combined_ase(self, jrows, vcalls);
         let ase_rho = estimate_sample_ase_rho(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
@@ -491,18 +482,6 @@ pub(crate) fn exon_overlap(exons: &[(u32, u32)], q_start: u32, q_end: u32) -> u3
     total
 }
 
-fn is_long_read_summary(summary: &AlignBatchSummary) -> bool {
-    let (mut long_n, mut short_n) = (0usize, 0usize);
-    for loc in summary.loci.iter().flatten().filter(|l| !l.is_spliced) {
-        if loc.end.saturating_sub(loc.start) > 800 {
-            long_n += 1;
-        } else {
-            short_n += 1;
-        }
-    }
-    long_n > short_n
-}
-
 /// Estimate sample-level Beta-Binomial overdispersion `\rho` by 1D golden-section MLE over
 /// expressed heterozygous sites (`h1 + h2 >= 20`), floored at [`DEFAULT_ASE_RHO`] and capped at
 /// [`MAX_ASE_RHO`]. Falls back to [`DEFAULT_ASE_RHO`] when fewer than 5 expressed sites exist.
@@ -529,25 +508,7 @@ pub fn estimate_sample_ase_rho(sites: &[(u32, u32)]) -> f64 {
             .sum::<f64>()
     };
     let (lo, hi) = (fmath::ln(DEFAULT_ASE_RHO), fmath::ln(MAX_ASE_RHO));
-    let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
-    let (mut left, mut right) = (lo, hi);
-    let mut inner = (
-        right - ratio * (right - left),
-        left + ratio * (right - left),
-    );
-    let mut vals = (nll(inner.0), nll(inner.1));
-    for _ in 0..RHO_GOLDEN_STEPS {
-        if vals.0 < vals.1 {
-            right = inner.1;
-            inner = (right - ratio * (right - left), inner.0);
-            vals = (nll(inner.0), vals.0);
-        } else {
-            left = inner.0;
-            inner = (inner.1, left + ratio * (right - left));
-            vals = (vals.1, nll(inner.1));
-        }
-    }
-    let mid = f64::midpoint(left, right);
+    let mid = golden_min(lo, hi, nll);
     let best = [(mid, nll(mid)), (lo, nll(lo)), (hi, nll(hi))]
         .into_iter()
         .min_by(|a, b| a.1.total_cmp(&b.1))
