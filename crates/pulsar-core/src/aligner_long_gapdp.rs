@@ -157,29 +157,14 @@ fn donor_site(chr: &IndexedChrom, d: usize, annot_mask: u8) -> [i32; CHANNELS] {
         return [NEG; CHANNELS];
     };
     let xy = [x | 0x20, y | 0x20];
-    let (fwd, rev) = ((annot_mask & 1) != 0, (annot_mask & 2) != 0);
-    [
-        if fwd {
-            SITE_ANNOTATED
-        } else {
-            u2_site(xy == *b"gt", xy == *b"gc")
-        },
-        if rev {
-            SITE_ANNOTATED
-        } else {
-            u2_site(xy == *b"ct", false)
-        },
-        if fwd {
-            SITE_ANNOTATED
-        } else {
-            u12_site(xy == *b"at")
-        },
-        if rev {
-            SITE_ANNOTATED
-        } else {
-            u12_site(xy == *b"gt")
-        },
-    ]
+    let mut sc = [
+        u2_site(xy == *b"gt", xy == *b"gc"),
+        u2_site(xy == *b"ct", false),
+        u12_site(xy == *b"at"),
+        u12_site(xy == *b"gt"),
+    ];
+    apply_annot_mask(&mut sc, annot_mask);
+    sc
 }
 
 /// Channel scores (see [`CHANNELS`]) of an intron ending at `a`.
@@ -188,29 +173,23 @@ fn acceptor_site(chr: &IndexedChrom, a: usize, annot_mask: u8) -> [i32; CHANNELS
         return [NEG; CHANNELS];
     };
     let xy = [x | 0x20, y | 0x20];
-    let (fwd, rev) = ((annot_mask & 1) != 0, (annot_mask & 2) != 0);
-    [
-        if fwd {
-            SITE_ANNOTATED
-        } else {
-            u2_site(xy == *b"ag", false)
-        },
-        if rev {
-            SITE_ANNOTATED
-        } else {
-            u2_site(xy == *b"ac", xy == *b"gc")
-        },
-        if fwd {
-            SITE_ANNOTATED
-        } else {
-            u12_site(xy == *b"ac")
-        },
-        if rev {
-            SITE_ANNOTATED
-        } else {
-            u12_site(xy == *b"at")
-        },
-    ]
+    let mut sc = [
+        u2_site(xy == *b"ag", false),
+        u2_site(xy == *b"ac", xy == *b"gc"),
+        u12_site(xy == *b"ac"),
+        u12_site(xy == *b"at"),
+    ];
+    apply_annot_mask(&mut sc, annot_mask);
+    sc
+}
+
+fn apply_annot_mask(sc: &mut [i32; CHANNELS], annot_mask: u8) {
+    if (annot_mask & 1) != 0 {
+        (sc[0], sc[2]) = (SITE_ANNOTATED, SITE_ANNOTATED);
+    }
+    if (annot_mask & 2) != 0 {
+        (sc[1], sc[3]) = (SITE_ANNOTATED, SITE_ANNOTATED);
+    }
 }
 
 /// Best single intron for the read between `left` and `right`, by the two-sided banded search.

@@ -141,23 +141,21 @@ fn parse_fraser_tsv(
         .iter()
         .position(|h| *h == "u_donor")
         .zip(head.iter().position(|h| *h == "u_acceptor"));
-    let u_non = if split_u.is_some() {
-        head.iter().position(|h| *h == "u_nonsplit").unwrap_or(0)
-    } else {
-        col("u_nonsplit")?
-    };
+    let u_cols = match split_u {
+        Some((ud, ua)) => Ok((ud, Some(ua))),
+        None => col("u_nonsplit").map(|u| (u, None)),
+    }?;
     let cols = [
         col("chrom")?,
         col("donor_0b")?,
         col("acceptor_0b")?,
         col("strand")?,
         col("n_split")?,
-        u_non,
         col("jaccard")?,
     ];
     let mut rows = Vec::new();
     for line in lines.filter(|l| !l.is_empty()) {
-        rows.push(parse_fraser_row(line, &cols, split_u, chroms)?);
+        rows.push(parse_fraser_row(line, &cols, u_cols, chroms)?);
     }
     rows.sort_unstable_by_key(|r| r.key);
     rows.dedup_by_key(|r| r.key);
@@ -167,8 +165,8 @@ fn parse_fraser_tsv(
 
 fn parse_fraser_row(
     line: &str,
-    cols: &[usize; 7],
-    split_u: Option<(usize, usize)>,
+    cols: &[usize; 6],
+    u_cols: (usize, Option<usize>),
     chroms: &mut Vec<String>,
 ) -> Result<Fraser2JaccardRow, CliError> {
     let f: Vec<&str> = line.split('\t').collect();
@@ -196,9 +194,9 @@ fn parse_fraser_row(
         strand,
     )
     .ok_or_else(|| bad("junction coordinates"))?;
-    let (unsplit_donor, unsplit_acceptor) = match split_u {
-        Some((ud, ua)) => (u32_at(ud, "u_donor")?, u32_at(ua, "u_acceptor")?),
-        None => (u32_at(cols[5], "u_nonsplit")?, 0),
+    let (unsplit_donor, unsplit_acceptor) = match u_cols {
+        (ud, Some(ua)) => (u32_at(ud, "u_donor")?, u32_at(ua, "u_acceptor")?),
+        (u_non, None) => (u32_at(u_non, "u_nonsplit")?, 0),
     };
     Ok(Fraser2JaccardRow {
         key,
@@ -209,7 +207,7 @@ fn parse_fraser_row(
         acceptor_split_sum: 0,
         unsplit_donor,
         unsplit_acceptor,
-        jaccard: at(cols[6]).parse().map_err(|_| bad("jaccard"))?,
+        jaccard: at(cols[5]).parse().map_err(|_| bad("jaccard"))?,
     })
 }
 
