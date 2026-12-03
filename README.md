@@ -5,7 +5,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-dea584?logo=rust&logoColor=white" alt="Rust 1.99.1"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/edition-2024-dea584?logo=rust&logoColor=white" alt="Edition 2024"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe-isolated%20SIMD%2Fhugepage-brightgreen" alt="unsafe isolated"></a>
-  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.23.1"><img src="https://img.shields.io/badge/version-v0.23.1-informational" alt="Version v0.23.1"></a>
+  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.24.1"><img src="https://img.shields.io/badge/version-v0.24.1-informational" alt="Version v0.24.1"></a>
 </p>
 
 **PULSAR** is a clean-room, deterministic short-read (`Illumina PE/SE`, up to `250 bp`) and long-read (`ONT directRNA`, `ONT cDNA`, `PacBio HiFi / Iso-Seq`) RNA-seq aligner, quantifier, and aberrant-splicing / expression-outlier caller written in Rust (`MIT OR Apache-2.0`).
@@ -20,7 +20,7 @@
 - **Inline quantification & outputs in one pass:** Coordinate-sorted BGZF `.bam` (`SO:coordinate`), `.sam`, columnar `.cram`, gene/exon counts + `TPM`/`CPM` + `H1`/`H2` `ASE` (`--out-counts`), `BedGraph` coverage (`--out-bedgraph`), QC (`--out-qc`), and Intron-Jaccard splice tables (`--out-fraser`).
 - **Cohort outlier screens (zero-BAM):** `pulsar splice-screen` (FRASER 2.0-style Intron-Jaccard Beta-Binomial denoising autoencoder `--null bb-ae`, or legacy `--null loo-bb`) and `pulsar outrider` (OUTRIDER-style Negative-Binomial denoising autoencoder `--null nb-ae` with automatic latent `q` selection).
 - **Variant-aware alignment, native RNA phasing & fusions:** Indexed VCF SNP-aware alignment (`HP`/`PS` tagging), VCF-free short- and long-read RNA variant + indel discovery + bipartite `MEC` haplotype phasing (`--out-phased-vcf`, `--out-asj`), and opt-in split/discordant RNA fusion calling (`--out-fusions`).
-- **Deterministic & HPC-hardened (`v0.23.1`):** Fixed seeds (`ChaCha8Rng`/`ChaCha20Rng`), thread-count-independent output (`--threads 3` == `--threads 16` byte-identical across 242 cluster files), atomic `.partial` publishing, and bounded `RetryIo` retries against CephFS `EAGAIN` on inputs, `.pidx` reads, and all outputs.
+- **Deterministic & HPC-hardened (`v0.24.1`):** Fixed seeds (`ChaCha8Rng`/`ChaCha20Rng`), thread-count-independent output (`--threads 3` == `--threads 16` exact on `bih-hpc`, Tier-0 offline golden gate `1T == 4T`), atomic `.partial` publishing, and bounded `RetryIo` retries against CephFS `EAGAIN` on inputs, `.pidx` reads, and all outputs.
 
 ---
 
@@ -81,14 +81,14 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 
 ---
 
-## Performance & Benchmark Highlights (`v0.23.1`)
+## Performance & Benchmark Highlights (`v0.24.1`)
 
-### Whole-genome `v0.23.1` vs `v0.23.0` (`bih-hpc` 21-cell gate + 16T Ryzen 9 9950X, 100 % byte-identical)
-- **Full `GRCh38` + `GENCODE v46` index build (16T):** `23.0 s` wall (`-24.4 %`), **`15.49 GiB` peak RSS (`-4.03 GiB`)**, `5.24 GB` `.pidx` v3.
-- **Full-genome `GRCh38` ONT cDNA (`lr_cdna_full`, `bih-hpc` 16T):** `09:51` wall (`-25.7 %`), `-28.5 %` CPU, **`33.91 GiB` peak RSS (`-5.19 GiB`)**.
-- **Long-read pilot (`bih-hpc`):** `lr_drna` `-36.1 %` CPU, `lr_cdna` `-27.4 %` CPU, `lr_hifi` / `lr_hifi_t3` `-36.2 %` CPU; local 6-library `SG-NEx` `GRCh38` cDNA `-48.3 %` wall / `-50.7 %` CPU / `-852 MiB` RSS.
-- **Short-read & cohort (`bih-hpc`):** `-7.4 %` to `-12.1 %` CPU across SR PE/SE/2-pass/VCF/panel/10M-pair runs; 32-sample `cohort` (`align` + `splice-screen` + `outrider`) `-10.3 %` CPU.
-- **Accuracy (`pulsar-sim score` + `bih-hpc` 21-cell gate):** `25 / 25 PASS` (`242` files byte-identical, `16T == 3T` exact), `0.0` delta across all `17` simulated accuracy metrics (`SR`, `ONT cDNA`, `PacBio HiFi`). Full tables: [`results/v0.23.1_ponytail_perf_and_io.md`](results/v0.23.1_ponytail_perf_and_io.md).
+### Whole-genome `v0.24.0` / `v0.24.1` vs `v0.23.2` (`bih-hpc` 21-cell gate + 4-platform `pulsar-sim v0.2.5`)
+- **10M `GRCh38` PE + VCF (`sr_full10m_vcf`, `bih-hpc` 16T):** **`14.76–15.41 GiB` peak RSS (`-54.3 %` / `-18.32 GiB` vs `33.73 GiB` in `v0.23.2`)** via sparse VCF alt index, `02:27` wall (`-8.1 %`); `v0.24.1` left-normalized deletion ref-depth fix lifted `1/1` homozygous deletions `103 -> 427` (`4.15x`).
+- **Full-genome `GRCh38` ONT cDNA (`lr_cdna_full`, `bih-hpc` 16T):** **`31.42 GiB` peak RSS (`-2.55 GiB` / `-7.5 %` vs `33.97 GiB` in `v0.23.2`)** via `FlatSeqStore` 4-bit nibble packing and per-chromosome chunked phasing/indel scanning.
+- **Same-node PacBio HiFi (`lr_hifi`, `bih-hpc` 16T, 497k reads):** **`3206.6 s` user CPU (`-9.0 %` vs `v0.23.2`, `-8.1 %` vs `v0.24.0`)**, `4:06.6` wall, **`1302 MB` peak RSS (`-22.6 %` vs `v0.23.2`)**, `100 %` deterministic (`16T == 4T`) and byte-identical to `v0.24.0`.
+- **4-platform accuracy (`pulsar-sim v0.2.5`, 40k reads/pairs, `seed = 42`):** Illumina SR `indel_f1` **`0.0000 -> 0.9333`**, `editing_fpr` **`1.0000 -> 0.6000`** (`94.5 %` flagged sites on real `GIAB HG002` are true FPs); PacBio HiFi `indel_f1` **`0.5000 -> 0.8571`**, `junction_f1_0bp` **`0.4581 -> 0.5622`** (`+0.1041`); ONT cDNA `indel_f1` **`0.0000 -> 0.4000`**; ONT dRNA `indel_f1` **`0.2000 -> 0.4000`**, `junction_f1_0bp` **`0.7345 -> 0.7558`**.
+- **Quality & regression gates:** `./scripts/check.sh full` `9/9 PASS`, Tier-0 offline golden gate `./scripts/golden_gate.sh` `16/16 PASS` (`144 KiB`, `1T == 4T`), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
 
 ### Head-to-Head & Cohort Verification Ledger (`results/SUMMARY.md`)
 | Suite | Scope | Verified Result | Report |
@@ -97,7 +97,7 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 | **H5–H6** | Real `GRCh38` SR (`GM12878`, `Geuvadis`) vs `STAR 2.7.11b` & `HISAT2 2.2.1` | **PASS** — `6.2x–7.2x` faster align vs `STAR`, `2.3x–2.5x` vs `HISAT2`, `96.4 %` exact SJ F1, `99.5 %` `STAR` genes recovered | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
 | **H7–H8** | Real `SG-NEx` ONT `dRNA`/`cDNA` vs `minimap2 2.28` + VCF-free RNA phasing | **PASS** — `95.4 %` locus concordance, `2x` less CPU-h than `minimap2`, `2.94 %` MEC conflict | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
 | **H9 & B7** | `GRCh38` cohort (`GIAB HG002`, `724` PE samples / `4.12B` frags, `B7` `N=100` `pulsar-sim` cohorts) | **PASS** — `bb-ae` splicing outliers, `nb-ae` OUTRIDER, VCF-free ASE `0.80` precision, fusion filters (`results/v022_fusion_precision.md`) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
-| **v0.23.1 Gate** | Full 21-cell `bih-hpc` regression matrix (`sr_*`, `h13b`, `lr_*`, `idx*`, `cohort`, `smoke`, `16T` vs `3T`) | **PASS (25 / 25)** — `242 / 242` files byte-identical vs `v0.23.0` | [`results/v0.23.1_ponytail_perf_and_io.md`](results/v0.23.1_ponytail_perf_and_io.md) |
+| **v0.24.0 / v0.24.1** | Full 21-cell `bih-hpc` gate, same-node `lr_hifi` & `sr_full10m_vcf`, 4-platform `pulsar-sim v0.2.5`, Tier-0 golden gate | **PASS** — `-54.3 %` SR+VCF RSS, `-9.0 %` HiFi CPU, SR `indel_f1` `0.9333`, HiFi `indel_f1` `0.8571`, `16/16` Tier-0 golden gate | [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md), [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md) |
 
 ---
 
@@ -112,7 +112,8 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 | **[`STATUS.md`](STATUS.md)** | Workstream status and audit ledger |
 | **[`experiments/HYPOTHESES.md`](experiments/HYPOTHESES.md)** | Pre-registered falsifiable hypotheses (`H1`–`H9`), thresholds, and competitor settings |
 | **[`data_manifest.toml`](data_manifest.toml)** | SHA-256-pinned public datasets (`GIAB`, `Geuvadis`, `FRASER 2.0`, `SG-NEx`, `PacBio Iso-Seq`) |
-| **[`results/v0.23.1_ponytail_perf_and_io.md`](results/v0.23.1_ponytail_perf_and_io.md)** | Latest release speed, RSS, accuracy, and 21-cell cluster regression report |
+| **[`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md)** | `v0.24.0` deep audit, optimization, 4-platform accuracy, and 21-cell cluster gate report |
+| **[`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md)** | `v0.24.1` review fixes, same-node `lr_hifi`, and `sr_full10m_vcf` verification report |
 
 ---
 
