@@ -8,6 +8,38 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
+## Release `v0.24.1` (vs `v0.24.0`)
+
+### 1. Exact short-read indel `ref_count` across left-normalized deletions and adjacent SNPs (`#380`)
+- **Affected outputs:** `--out-vcf` (short-read `DP`, `AF`, `AD`, `GT`, `GQ`, `PL` on indels).
+- **Rationale:** `v0.24.0` computed short-read deletion `ref_count` directly from
+  `ref_deltas` at `pos + 1` without subtracting left-normalized deletion reads
+  whose original CIGAR aligned across `pos + 1`, double-counting homopolymer
+  and tandem-repeat deletion reads as both REF and ALT (collapsing `1/1`
+  homozygous deletions to `0/1`) and omitting non-ref bases at `pos + 1` from
+  non-deletion depth. `v0.24.1` tracks exact per-indel probe overlap
+  `(alt_fragments, fragments_counted_at_probe)` in `ShortReadVcfAccumulator` and
+  includes non-ref depth at the probe coordinate.
+
+### 2. True `3–4 bp` annotated middle micro-exon rescue (`#393`)
+- **Affected outputs:** short-read SAM/BAM (`CIGAR`/`NH` only on reads spanning
+  annotated `3–4 bp` middle micro-exons).
+- **Rationale:** `v0.24.0` lowered the inner chaining floor in
+  `try_chain_second_gtf_{donor,acceptor}` to `3 bp`, but left the outer
+  `eval_{right,left}_splice` length guard at `min_req` (`5 bp`), rejecting
+  `3–4 bp` micro-exons before chaining ran. `v0.24.1` relaxes the outer guard to
+  `min_req.min(3)` when chaining is enabled while keeping `min_req` for
+  unchained overhangs.
+
+### 3. Direct-RNA `U`/`u` forward-strand normalization in `FlatSeqStore` (`#378`)
+- **Affected outputs:** `--long` phasing/indel/refinement on forward-strand
+  direct-RNA FASTQs containing `U`/`u` (or lowercase) bases.
+- **Rationale:** `FlatSeqStore::with_oriented_seq` now folds `U`/`u -> T` and
+  uppercases ASCII on the `!is_rc` strand, restoring exact parity with
+  `orient_seq(raw, false)`.
+
+---
+
 ## Release `v0.24.0` (vs `v0.23.2`)
 
 ### 1. Short-read inline indel genotyping (`#380`)
@@ -36,10 +68,10 @@ biological/mathematical rationale and measured metric delta.
 ### 3. Long-read chimeric terminal exon pruning (`#379`)
 - **Affected outputs:** `--long` SAM/BAM, `--out-asj`, `--out-phased-vcf`.
 - **Rationale:** Long-read DP chains occasionally attached `0M` (deletion-only)
-  or short, high-error terminal exons across unannotated introns (`<= 30 bp`
-  with error rate `> 20%`, or `<= 15 bp` with error rate `> 10%` across
-  non-canonical motifs). `drop_unsupported_terminal_exons` prunes these
-  artifacts to soft clips.
+  or short, high-error terminal exons across unannotated introns (canonical
+  motifs with `edits / (M + edits) > 1/3` or `M < 8` with `edits >= 2`;
+  non-canonical motifs with `M < 15` or `edits / (M + edits) > 1/4`).
+  `drop_unsupported_terminal_exons` prunes these artifacts to soft clips.
 - **Measured delta (`pulsar-sim` 40k):**
   - HiFi `junction_f1_0bp`: `0.4581 -> 0.5622` (`+0.1041`), `edit_diff`: `44.74 -> 43.49`,
     `read_junction_recall_0bp`: `0.9961` (unchanged).

@@ -84,9 +84,9 @@ fn dp_collinear_chain(
                     dp[i] = cand;
                     prev[i] = j;
                     stagnant = 0;
-                } else if i - j >= DP_MIN_LOOKBACK {
+                } else {
                     stagnant += 1;
-                    if stagnant >= DP_STAGNATION {
+                    if i - j >= DP_MIN_LOOKBACK && stagnant >= DP_STAGNATION {
                         break;
                     }
                 }

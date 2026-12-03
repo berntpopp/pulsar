@@ -18,7 +18,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
           if echo "$changed" | grep -qx 'fixtures/golden/manifest.tsv'; then
             echo "Detected change to fixtures/golden/manifest.tsv"
             if [[ "$PR_TITLE" != *"(OUTPUT-CHANGING)"* ]]; then

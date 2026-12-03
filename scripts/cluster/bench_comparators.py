@@ -78,16 +78,16 @@ def dir_size_mib(path: Path) -> float:
 
 
 def parse_gnu_time_v(stderr_text: str) -> tuple[float | None, float | None]:
-    """Extract (cpu_s, max_rss_mib) from `/usr/bin/time -v` output if present."""
-    user_m = re.search(r"User time \(seconds\):\s*([0-9.]+)", stderr_text)
-    sys_m = re.search(r"System time \(seconds\):\s*([0-9.]+)", stderr_text)
-    rss_m = re.search(r"Maximum resident set size \(kbytes\):\s*([0-9]+)", stderr_text)
+    """Extract (cpu_s, max_rss_mib) from the trailing `/usr/bin/time -v` stanza if present."""
+    user_m = re.findall(r"User time \(seconds\):\s*([0-9.]+)", stderr_text)
+    sys_m = re.findall(r"System time \(seconds\):\s*([0-9.]+)", stderr_text)
+    rss_m = re.findall(r"Maximum resident set size \(kbytes\):\s*([0-9]+)", stderr_text)
     cpu_s = (
-        round(float(user_m.group(1)) + float(sys_m.group(1)), 3)
+        round(float(user_m[-1]) + float(sys_m[-1]), 3)
         if (user_m and sys_m)
         else None
     )
-    rss_mib = round(int(rss_m.group(1)) / 1024.0, 2) if rss_m else None
+    rss_mib = round(int(rss_m[-1]) / 1024.0, 2) if rss_m else None
     return cpu_s, rss_mib
 
 

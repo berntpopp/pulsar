@@ -274,7 +274,8 @@ fn eval_right_splice(
     let (mut r_outer, mut edits, mut alt_matches) =
         extend_exon_right(ctx.chr, ctx.read, b, a as usize);
     let len1 = r_outer.saturating_sub(b);
-    if len1 < min_req || edits > 2 {
+    let min_mid = if allow_chain { min_req.min(3) } else { min_req };
+    if len1 < min_mid || edits > 2 {
         return None;
     }
     let (mut m_len1, mut chain, mut penalty) = (u16::try_from(len1).unwrap_or(0), None, 0);
@@ -284,7 +285,9 @@ fn eval_right_splice(
     {
         (m_len1, r_outer, chain, penalty) = (ml1, r_end2, Some((j2, sp2)), pen2);
         (edits, alt_matches) = (edits.saturating_add(ed2), alt_matches.saturating_add(alt2));
-    } else if count_range_ones(&ctx.read.hq_mask, r_outer, m) > 6 && !(len1 >= 18 && edits <= 1) {
+    } else if len1 < min_req
+        || (count_range_ones(&ctx.read.hq_mask, r_outer, m) > 6 && !(len1 >= 18 && edits <= 1))
+    {
         return None;
     }
     let span = AlignedSpan::new(a, a + u32::from(m_len1), m_len1);
@@ -436,7 +439,8 @@ fn eval_left_splice(
     let (mut r_outer, mut edits, mut alt_matches) =
         extend_exon_left(ctx.chr, ctx.read, b, d as usize);
     let len = b.saturating_sub(r_outer);
-    if len < min_req || edits > 2 {
+    let min_mid = if allow_chain { min_req.min(3) } else { min_req };
+    if len < min_mid || edits > 2 {
         return None;
     }
     let (mut m_len1, mut chain, mut penalty) = (u16::try_from(len).unwrap_or(0), None, 0);
@@ -447,7 +451,7 @@ fn eval_left_splice(
     {
         (m_len1, r_outer, chain, penalty) = (ml1, r_start0, Some((j0, sp0)), pen0);
         (edits, alt_matches) = (edits.saturating_add(ed0), alt_matches.saturating_add(alt0));
-    } else if left_lead_hq(ctx.read, r_outer) > 6 && !(len >= 18 && edits <= 1) {
+    } else if len < min_req || (left_lead_hq(ctx.read, r_outer) > 6 && !(len >= 18 && edits <= 1)) {
         return None;
     }
     let span = AlignedSpan::new(d.saturating_sub(u32::from(m_len1)), d, m_len1);
