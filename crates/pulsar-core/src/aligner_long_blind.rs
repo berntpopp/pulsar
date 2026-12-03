@@ -8,12 +8,15 @@
 //! when a re-ranking winner lies elsewhere, both are aligned and it replaces the winner only with
 //! strictly fewer exact edits plus unaligned read bases. Annotation stays a tie-breaker.
 
-use crate::aligner::VariantSplicedIndex;
+use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, extract_locus_anchors};
 use crate::aligner_long_cand::{chain_candidate, extend_candidate_loci, rechain_precise};
 use crate::aligner_long_chain::LongAnchor;
-use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, populate_long_alignment_cigar};
+use crate::aligner_long_cigar::{
+    CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, orient_seq, poly_tail_bounds,
+    populate_long_alignment_cigar,
+};
 
 type Cand = (LongReadAlignment, Vec<LongAnchor>);
 /// Candidate locus window `(chrom, is_rc, lo, hi)`.
@@ -138,35 +141,65 @@ pub(crate) fn annotated_proposal(
     top_with_runner_up(ranked)
 }
 
-/// Edits of the exact (`CIGAR`) alignment plus read bases left unaligned outside poly(A/T) tails;
-/// populates `a` in place when `chr` exists so the winner can skip a second `CIGAR` DP pass.
+/// Edits of the exact (`CIGAR`) alignment (crediting indexed VCF ALT alleles, `#383`) plus read
+/// bases left unaligned outside poly(A/T) tails; populates `aln` in place so the winner can skip
+/// a second `CIGAR` DP pass.
 fn base_cost(index: &VariantSplicedIndex, oriented: &[u8], aln: &mut LongReadAlignment) -> u64 {
     let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
         return u64::MAX;
     };
     let (r0, re) = poly_tail_bounds(oriented);
     populate_long_alignment_cigar(&chr.ref_seq, oriented, aln);
+    let alt_credit = count_cigar_alt_matches(chr, oriented, aln);
     let clip = (aln.q_start as usize).saturating_sub(r0) + re.saturating_sub(aln.q_end as usize);
-    u64::from(aln.nm) + clip as u64
+    u64::from(aln.nm.saturating_sub(alt_credit)) + clip as u64
+}
+
+/// Count CIGAR `M` mismatches against `ref_seq` that match an indexed VCF ALT base (`#383`).
+fn count_cigar_alt_matches(chr: &IndexedChrom, oriented: &[u8], aln: &LongReadAlignment) -> u32 {
+    if !chr.has_alt() || aln.spans.is_empty() {
+        return 0;
+    }
+    let (mut credit, mut q_idx, mut span_idx) = (0u32, 0usize, 0usize);
+    let mut g_pos = aln.spans[0].start;
+    for &word in &aln.cigar {
+        let (len, op) = (word >> 4, word & 0xF);
+        match op {
+            CIGAR_OP_S | CIGAR_OP_I => q_idx += len as usize,
+            CIGAR_OP_D => g_pos = g_pos.saturating_add(len),
+            CIGAR_OP_N => {
+                span_idx += 1;
+                g_pos = aln
+                    .spans
+                    .get(span_idx)
+                    .map_or(g_pos.saturating_add(len), |s| s.start);
+            }
+            CIGAR_OP_M => {
+                let end = g_pos.saturating_add(len);
+                let lo = chr.alt_bases.partition_point(|&(p, _)| p < g_pos);
+                for &(p, ab) in &chr.alt_bases[lo..] {
+                    if p >= end {
+                        break;
+                    }
+                    let q = q_idx + (p - g_pos) as usize;
+                    if let (Some(&qb), Some(&rb)) = (oriented.get(q), chr.ref_seq.get(p as usize))
+                        && !qb.eq_ignore_ascii_case(&rb)
+                        && qb.eq_ignore_ascii_case(&ab)
+                    {
+                        credit += 1;
+                    }
+                }
+                q_idx += len as usize;
+                g_pos = end;
+            }
+            _ => {}
+        }
+    }
+    credit
 }
 
 fn same_locus(a: &LongReadAlignment, b: &LongReadAlignment) -> bool {
     a.chrom_id == b.chrom_id && a.is_rc == b.is_rc && a.start < b.end && b.start < a.end
-}
-
-/// `true` when an aligned span of `aln` carries an indexed (VCF) variant: the reference-only
-/// [`base_cost`] would then favour a paralog matching the ALT allele (allelic reference bias).
-fn has_variants(index: &VariantSplicedIndex, aln: &LongReadAlignment) -> bool {
-    let Some(chr) = index.chroms.get(usize::from(aln.chrom_id)) else {
-        return false;
-    };
-    let lists = [&chr.het_snps, &chr.hom_alt_snps, &chr.unphased_het_snps];
-    aln.spans.iter().any(|sp| {
-        lists.iter().any(|v| {
-            let i = v.partition_point(|&p| p < sp.start);
-            v.get(i).is_some_and(|&p| p < sp.end)
-        })
-    })
 }
 
 /// Picked alignment (`(aln, pre_cigar_q_len, cigar_ready)`), runner-up score for `MAPQ`, and the
@@ -223,7 +256,7 @@ pub(crate) fn pick_with_blind_check(
                 .map(|n| (n, 0))
         })
         .collect();
-    if others.is_empty() || has_variants(index, &win) {
+    if others.is_empty() {
         return (Some((win, win_qlen, false)), second, span);
     }
     let rev = rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned());
@@ -248,9 +281,6 @@ fn arbitrate_others(
     let (mut best, mut min_cost) = (None::<(LongReadAlignment, u32, u64, i32)>, u64::MAX);
     for (cand, lead) in others {
         let mut aln = rechain_precise(index, oriented[0], cand, cfg);
-        if has_variants(index, &aln) {
-            continue;
-        }
         let wc = *win_cost.get_or_insert_with(|| {
             let dst = win_pop.insert(win.clone());
             base_cost(index, oriented[usize::from(dst.is_rc)], dst)
@@ -397,7 +427,7 @@ mod tests {
                 b'A'
             };
         }
-        let mut idx = VariantSplicedIndex::build(
+        let idx = VariantSplicedIndex::build(
             &[IndexContig {
                 name: "c1".into(),
                 seq: ref_seq,
@@ -429,13 +459,55 @@ mod tests {
         assert!(aln_on.is_rc && ready_on && !ready_off && aln_on.start == 600);
         populate_long_alignment_cigar(&idx.chroms[0].ref_seq, &rc_copy, &mut aln_off);
         assert_eq!(aln_on, aln_off);
+    }
 
-        // Variant inside alt triggers lazy win_cost skip -> keeps unpopulated win (`ready = false`).
-        idx.chroms[0].het_snps.push(650);
-        let (aln_var, _, ready_var) = run(&idx, true).0.expect("variant-skipped winner");
-        assert_eq!(
-            (aln_var.start, ready_var, aln_var.cigar.len()),
-            (100, false, 0)
+    #[test]
+    fn dual_allele_base_cost_wins_arbitration_with_indexed_vcf_snps() {
+        let mut ref_seq = vec![b'A'; 1_200];
+        let pat = b"ACGTACGTACGTTGCATGCATGCA";
+        for i in 0..120 {
+            (ref_seq[100 + i], ref_seq[600 + i]) = (pat[i % pat.len()], pat[i % pat.len()]);
+        }
+        let mut alt_read = ref_seq[600..720].to_vec();
+        let rc_copy = orient_seq(&alt_read, true).into_owned();
+        ref_seq[600..720].copy_from_slice(&rc_copy);
+        let flip = |b: u8| if b == b'A' { b'T' } else { b'A' };
+        let mut alt_bases = Vec::new();
+        for off in [15usize, 45, 75] {
+            let g_pos = 600 + (119 - off);
+            let snp_alt = flip(ref_seq[g_pos]);
+            alt_bases.push((u32::try_from(g_pos).unwrap_or(0), snp_alt));
+            alt_read[off] = orient_seq(&[snp_alt], true)[0];
+        }
+        alt_bases.sort_unstable_by_key(|&(p, _)| p);
+        ref_seq[100..220].copy_from_slice(&alt_read);
+        ref_seq[130] = flip(ref_seq[130]);
+        let mut idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[],
         );
+        idx.chroms[0].alt_bases = alt_bases;
+        let cfg = AlignConfig::default();
+        let mut cache = None;
+        let alt = Alt {
+            cand: make_cand(600, 720, 40, true),
+            score: 40,
+            runner_up: 10,
+            next: None,
+        };
+        let (aln_var, _, ready_var) = pick_with_blind_check(
+            &idx,
+            (&alt_read, &mut cache),
+            vec![make_cand(100, 220, 50, false)],
+            vec![alt],
+            (&cfg, true),
+        )
+        .0
+        .expect("dual-allele winner");
+        assert_eq!((aln_var.start, ready_var), (600, true));
     }
 }

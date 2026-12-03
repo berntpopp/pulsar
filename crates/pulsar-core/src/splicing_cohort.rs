@@ -1,4 +1,5 @@
 //! `FRASER 2.0`-style Intron-Jaccard leave-one-out (`LOO`) Beta-Binomial cohort outlier screen
+// loc-allow: LOO Beta-Binomial cohort CSR screen; ranged sample batching (#377) pushes it just past 700
 //! (one implementation for `pulsar-core` and `pulsar-eval`, `#339`): CSR cohort gather, logit-SVD
 //! latent confounder basis (`q <= 4`), per-junction overdispersion `rho` (grid MLE, most extreme
 //! sample dropped, log-normal prior at `rho_dispersion`), exact two-sided Beta-Binomial `p`, BH FDR.
@@ -187,33 +188,49 @@ fn zero_split_row(
 }
 
 pub(crate) fn collect_active_samples_for_junction(
-    cohort_rows: &[Vec<Fraser2JaccardRow>],
-    csr: &CohortSpliceCsr,
+    (cohort_rows, csr): (&[Vec<Fraser2JaccardRow>], &CohortSpliceCsr),
     k_idx: usize,
     cfg: &Fraser2OutlierConfig,
+    (s_lo, s_hi): (usize, usize),
     obs: &mut Vec<(usize, Fraser2JaccardRow, u32)>,
 ) -> f64 {
     obs.clear();
+    let (lo, hi) = (
+        u32::try_from(s_lo).unwrap_or(u32::MAX),
+        u32::try_from(s_hi).unwrap_or(u32::MAX),
+    );
     let key = csr.junctions.keys[k_idx];
-    let d_k = pack_splice_site(key.chrom_id(), key.donor_pos());
-    let a_k = pack_splice_site(key.chrom_id(), key.acceptor_pos());
-    let mut j_s = csr.junctions.slice_at(k_idx);
-    let (mut d_s, mut a_s) = (
+    let (d_k, a_k) = (
+        pack_splice_site(key.chrom_id(), key.donor_pos()),
+        pack_splice_site(key.chrom_id(), key.acceptor_pos()),
+    );
+    let (mut j_s, mut d_s, mut a_s) = (
+        csr.junctions.slice_at(k_idx),
         csr.donors.slice_for_key(&d_k),
         csr.acceptors.slice_for_key(&a_k),
     );
+    if lo > 0 {
+        j_s = &j_s[j_s.partition_point(|p| p.0 < lo)..];
+        d_s = &d_s[d_s.partition_point(|p| p.0 < lo)..];
+        a_s = &a_s[a_s.partition_point(|p| p.0 < lo)..];
+    }
     let mut j_sum = 0.0_f64;
     while !j_s.is_empty() || !d_s.is_empty() || !a_s.is_empty() {
         let s_j = j_s.first().map_or(u32::MAX, |p| p.0);
-        let s_d = d_s.first().map_or(u32::MAX, |p| p.0);
-        let s_a = a_s.first().map_or(u32::MAX, |p| p.0);
-        let s_u32 = s_j.min(s_d).min(s_a);
-        let d_pair = pop_site_posting(&mut d_s, s_u32);
-        let a_pair = pop_site_posting(&mut a_s, s_u32);
+        let s_u32 = s_j
+            .min(d_s.first().map_or(u32::MAX, |p| p.0))
+            .min(a_s.first().map_or(u32::MAX, |p| p.0));
+        if s_u32 >= hi {
+            break;
+        }
+        let (d_pair, a_pair) = (
+            pop_site_posting(&mut d_s, s_u32),
+            pop_site_posting(&mut a_s, s_u32),
+        );
         let (row, denom) = if s_j == s_u32 {
-            let (sample_idx, row_idx) = j_s[0];
-            let r = cohort_rows[sample_idx as usize][row_idx as usize];
+            let (s_idx, r_idx) = j_s[0];
             j_s = &j_s[1..];
+            let r = cohort_rows[s_idx as usize][r_idx as usize];
             (r, intron_jaccard_denom(&r))
         } else {
             zero_split_row(key, d_pair, a_pair, cfg.pseudocount)
@@ -319,7 +336,13 @@ fn extract_csr_confounder_basis(
         0usize,
     );
     for &k_idx in eligible.iter().step_by(step) {
-        collect_active_samples_for_junction(cohort_rows, csr, k_idx, cfg, &mut obs);
+        collect_active_samples_for_junction(
+            (cohort_rows, csr),
+            k_idx,
+            cfg,
+            (0, usize::MAX),
+            &mut obs,
+        );
         if !fill_centered_logit_row(&obs, &mut row) {
             continue;
         }
@@ -621,8 +644,13 @@ fn eval_key_chunk(
     let (mut tested_cnt, mut candidates, mut obs) =
         (0usize, Vec::new(), Vec::with_capacity(screen.rows.len()));
     for k_idx in k_range {
-        let j_sum =
-            collect_active_samples_for_junction(screen.rows, &screen.csr, k_idx, cfg, &mut obs);
+        let j_sum = collect_active_samples_for_junction(
+            (screen.rows, &screen.csr),
+            k_idx,
+            cfg,
+            (0, usize::MAX),
+            &mut obs,
+        );
         if obs.len() < 3 || !obs.iter().any(|o| samples.contains(&o.0)) {
             continue;
         }

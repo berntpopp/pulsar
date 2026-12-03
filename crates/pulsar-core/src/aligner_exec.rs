@@ -415,7 +415,9 @@ fn align_fragment_pair(
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {
-        let nh = a.nh.max(b.nh).max(1);
+        // Unique mate + >3kb concordant span cannot be a paralog (#393); preserve NH=1.
+        let far_unique = (a.nh == 1 || b.nh == 1) && a.start_pos().abs_diff(b.start_pos()) > 3_072;
+        let nh = if far_unique { 1 } else { a.nh.max(b.nh).max(1) };
         (a.nh, b.nh) = (nh, nh);
     }
     (m1, m2)

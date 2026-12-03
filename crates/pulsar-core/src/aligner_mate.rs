@@ -490,7 +490,7 @@ pub(crate) fn build_segments_template(
         let eu = (su + len).min(chr.ref_seq.len());
         let copy_len = eu.saturating_sub(su);
         mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
-        mrna_alt[cur..cur + copy_len].copy_from_slice(&chr.alt_bytes()[su..eu]);
+        chr.copy_alt_slice(su, &mut mrna_alt[cur..cur + copy_len]);
         cur += copy_len;
     }
     SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
@@ -616,7 +616,10 @@ mod tests {
         let idx = VariantSplicedIndex::build(&[c], &snps, &[]);
         let chr = &idx.chroms[0];
         assert_eq!(
-            (chr.alt_seq[500], classify_donor_dinuc(chr, 1_200)),
+            (
+                chr.alt_base_at(500).unwrap_or(0),
+                classify_donor_dinuc(chr, 1_200)
+            ),
             (b'C', 3)
         );
         assert_eq!(

@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Quality Gate & Tier-0 Golden Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-shear,typos,cargo-deny
+      - name: Run full verification gate
+        run: ./scripts/check.sh full
+      - name: Build release binary
+        run: cargo build --release --locked -p pulsar-cli
+      - name: Run Tier-0 offline golden gate
+        run: ./scripts/golden_gate.sh
+      - name: Selftest comparator benchmark scripts
+        run: |
+          python3 scripts/cluster/bench_comparators.py --selftest
+          python3 scripts/render_comparator_report.py --selftest

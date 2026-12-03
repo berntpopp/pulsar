@@ -1,12 +1,14 @@
-//! `splice-screen --null bb-ae` (the default null, #363): argument checks and the printed cells of the
-//! `pulsar_core::splicing_ae` screen.
+//! `splice-screen --null bb-ae` (the default null, #363): argument checks and streaming per-sample
+//! output of the `pulsar_core::splicing_ae` screen (#377).
+
+use std::io::{self, Write};
 
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant_outrider::FdrMethod;
-use pulsar_core::splicing::{Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig};
-use pulsar_core::splicing_ae::{SpliceAeConfig, screen_bb_ae};
+use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
+use pulsar_core::splicing_ae::{PreparedBbAe, SpliceAeConfig, prepare_bb_ae};
 
-use super::{Mode, SpliceScreenArgs};
+use super::{Mode, RowFmt, SpliceScreenArgs};
 use crate::CliError;
 
 /// `--null bb-ae` (default) `| loo-bb`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
@@ -33,44 +35,53 @@ pub(super) fn bb_ae_opts(
     Ok(Some(ae))
 }
 
-/// `--null bb-ae` cells to print: `padj <= max_fdr` and `|dJ| >= min` under `cfg` (every tested
-/// cell with `--all`), and in rank mode the `top_k` smallest-`p` cells per sample. An
-/// `InvalidArgs` error when no junction passes the bb-ae filter (nothing would be tested).
-#[expect(clippy::print_stderr, reason = "user-facing log of the bb-ae fit")]
-pub(super) fn bb_ae_cells(
-    a: &SpliceScreenArgs,
+/// Fit the `bb-ae` model before opening output files; returns `InvalidArgs` when zero junctions pass.
+pub(super) fn bb_ae_prepare<'a>(
     ae: &SpliceAeConfig,
-    cohort: &[Vec<Fraser2JaccardRow>],
+    cohort: &'a [Vec<Fraser2JaccardRow>],
     cfg: &Fraser2OutlierConfig,
-    mode: Mode,
-) -> Result<Vec<Fraser2CohortOutlier>, CliError> {
-    let res = screen_bb_ae(cohort, cfg, ae, a.samples.len());
-    if res.junctions == 0 {
+) -> Result<PreparedBbAe<'a>, CliError> {
+    let prep = prepare_bb_ae(cohort, cfg, ae);
+    if prep.junctions == 0 {
         return Err(CliError::InvalidArgs(
             "--null bb-ae: no junction has >= 20 split reads in a sample and a 25 % quantile \
              denominator >= 10, so nothing can be tested; use --null loo-bb for shallow cohorts"
                 .to_owned(),
         ));
     }
-    let how = res.q_choice.as_ref().map_or_else(
+    Ok(prep)
+}
+
+/// Stream per-sample `bb-ae` rows directly to `w` without materializing all `J x N` cells (#377).
+#[expect(clippy::print_stderr, reason = "user-facing log of the bb-ae fit")]
+pub(super) fn bb_ae_write(
+    prep: &PreparedBbAe<'_>,
+    a: &SpliceScreenArgs,
+    ae: &SpliceAeConfig,
+    (cfg, mode): (&Fraser2OutlierConfig, Mode),
+    (fmt, w): (&RowFmt<'_>, &mut dyn Write),
+) -> io::Result<Vec<usize>> {
+    let mut per_sample = vec![0usize; a.samples.len()];
+    let tested =
+        prep.stream_samples(cfg, ae.fdr_method, a.samples.len(), |sample_idx, cells| {
+            for c in cells {
+                if c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard {
+                    if mode == Mode::Rank && !a.all && per_sample[sample_idx] >= a.top_k {
+                        break;
+                    }
+                    per_sample[sample_idx] += 1;
+                    fmt.row(w, c, per_sample[sample_idx])?;
+                }
+            }
+            Ok::<(), io::Error>(())
+        })?;
+    let how = prep.q_choice.as_ref().map_or_else(
         || String::from("--latent-q"),
         |c| format!("Gavish-Donoho {}, injected AUPRC {:?}", c.gd_rank, c.scores),
     );
     eprintln!(
-        "pulsar splice-screen: bb-ae q = {} ({how}), {} junctions, {} rounds, {} tested cells",
-        res.q,
-        res.junctions,
-        res.rounds,
-        res.cells.len()
+        "pulsar splice-screen: bb-ae q = {} ({how}), {} junctions, {} rounds, {tested} tested cells",
+        prep.q, prep.junctions, prep.rounds
     );
-    let mut cells = res.cells;
-    cells.retain(|c| c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard);
-    if mode == Mode::Rank && !a.all {
-        let mut seen = vec![0usize; a.samples.len()];
-        cells.retain(|c| {
-            seen[c.sample_idx] += 1;
-            seen[c.sample_idx] <= a.top_k
-        });
-    }
-    Ok(cells)
+    Ok(per_sample)
 }

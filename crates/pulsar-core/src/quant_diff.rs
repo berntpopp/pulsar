@@ -223,7 +223,7 @@ pub(crate) fn finalize_vcf_variant_calls(
             let p = pos_0b as usize;
             let (ref_b, raw_alt) = chroms
                 .get(usize::from(chrom_id))
-                .and_then(|c| Some((*c.ref_seq.get(p)?, *c.alt_bytes().get(p)?)))
+                .and_then(|c| Some((*c.ref_seq.get(p)?, c.alt_base_at(p)?)))
                 .unwrap_or((b'N', b'N'));
             let unphased = chroms
                 .get(usize::from(chrom_id))

@@ -21,7 +21,8 @@ pub(crate) const MIN_NONCANON_ANCHOR: usize = 12;
 
 #[inline]
 fn matches_chr_at(chr: &IndexedChrom, pos: usize, target: u8) -> bool {
-    (chr.ref_seq[pos] | 0x20) == (target | 0x20) || (chr.alt_bytes()[pos] | 0x20) == (target | 0x20)
+    (chr.ref_seq[pos] | 0x20) == (target | 0x20)
+        || (chr.alt_base_at(pos).unwrap_or(0) | 0x20) == (target | 0x20)
 }
 
 pub(crate) fn classify_donor_dinuc(chr: &IndexedChrom, donor: usize) -> u8 {

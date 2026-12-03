@@ -137,7 +137,8 @@ pub struct IndexedChrom {
     pub name: String,
     pub flat_offset: u32,
     pub ref_seq: Vec<u8>,
-    pub alt_seq: Vec<u8>,
+    /// Sorted `(pos_0b, alt_base)` sparse VCF ALT bases (lowercase marks H2 phased ALT).
+    pub alt_bases: Vec<(u32, u8)>,
     pub blocks: ChromPlanes,
     /// Sorted `(donor_pos, acceptor_pos, strand)` from GTF transcripts.
     pub annotated_donors: Vec<(u32, u32, SpliceStrand)>,
@@ -162,15 +163,68 @@ pub struct IndexedChrom {
 }
 
 impl IndexedChrom {
-    /// Borrow the VCF-ALT sequence bytes (falling back to `ref_seq` when `alt_seq` is empty).
+    /// Return `true` iff this contig carries at least one indexed VCF ALT base.
     #[inline]
     #[must_use]
-    pub(crate) fn alt_bytes(&self) -> &[u8] {
-        if self.alt_seq.is_empty() {
-            &self.ref_seq
-        } else {
-            &self.alt_seq
+    pub const fn has_alt(&self) -> bool {
+        !self.alt_bases.is_empty()
+    }
+
+    /// Return the VCF ALT byte at `pos` (preserving H2 lowercase phase bit), falling back to `ref_seq[pos]`.
+    #[inline]
+    #[must_use]
+    pub fn alt_base_at(&self, pos: usize) -> Option<u8> {
+        let rb = *self.ref_seq.get(pos)?;
+        if self.alt_bases.is_empty() {
+            return Some(rb);
         }
+        let Ok(p) = u32::try_from(pos) else {
+            return Some(rb);
+        };
+        match self.alt_bases.binary_search_by_key(&p, |&(x, _)| x) {
+            Ok(i) => Some(self.alt_bases[i].1),
+            Err(_) => Some(rb),
+        }
+    }
+
+    /// Copy `ref_seq[start..start + dst.len()]` into `dst` and overlay any sparse VCF ALT bases.
+    #[inline]
+    pub(crate) fn copy_alt_slice(&self, start: usize, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.ref_seq[start..start + dst.len()]);
+        self.patch_alt_slice(start, dst);
+    }
+
+    /// Overlay sparse VCF ALT bases in `[start, start + dst.len())` onto `dst` (initialized to `ref_seq`).
+    #[inline]
+    pub(crate) fn patch_alt_slice(&self, start: usize, dst: &mut [u8]) {
+        if self.alt_bases.is_empty() || dst.is_empty() {
+            return;
+        }
+        let Ok(lo_p) = u32::try_from(start) else {
+            return;
+        };
+        let hi_p = lo_p.saturating_add(u32::try_from(dst.len()).unwrap_or(u32::MAX));
+        let idx = self.alt_bases.partition_point(|&(p, _)| p < lo_p);
+        for &(p, b) in &self.alt_bases[idx..] {
+            if p >= hi_p {
+                break;
+            }
+            dst[(p - lo_p) as usize] = b;
+        }
+    }
+
+    /// Return `true` iff any sparse VCF ALT base falls in `[start, end)`.
+    #[inline]
+    pub(crate) fn alt_window_has_diff(&self, start: usize, end: usize) -> bool {
+        if self.alt_bases.is_empty() || start >= end {
+            return false;
+        }
+        let Ok(lo_p) = u32::try_from(start) else {
+            return false;
+        };
+        let hi_p = u32::try_from(end).unwrap_or(u32::MAX);
+        let idx = self.alt_bases.partition_point(|&(p, _)| p < lo_p);
+        self.alt_bases.get(idx).is_some_and(|&(p, _)| p < hi_p)
     }
 }
 
@@ -464,14 +518,14 @@ pub fn validate_contig_limits(contig_lengths: &[(&str, usize)]) -> Result<(), In
     Ok(())
 }
 
-type ChromAltPlan = (Vec<u8>, Vec<u32>, Vec<u32>, Vec<(u32, u8)>);
+type ChromAltPlan = (Vec<(u32, u8)>, Vec<u32>, Vec<u32>, Vec<(u32, u8)>);
 
 fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPlan {
     let Some(list) = list else {
         return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
-    let (mut alt, mut het, mut hom, mut alt2, mut has_alt) =
-        (ref_seq.to_vec(), Vec::new(), Vec::new(), Vec::new(), false);
+    let mut primary: FxHashMap<u32, u8> = FxHashMap::default();
+    let (mut het, mut hom, mut alt2) = (Vec::new(), Vec::new(), Vec::new());
     for &(pos, alt_b) in list {
         let p = pos as usize;
         let is_hom = (alt_b & HOM_ALT_FLAG) != 0;
@@ -481,19 +535,23 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPla
             && is_acgt(clean_alt)
             && !clean_alt.eq_ignore_ascii_case(&ref_seq[p])
         {
-            if alt[p].eq_ignore_ascii_case(&ref_seq[p]) {
-                (alt[p], has_alt) = (clean_alt, true);
-                if is_hom { hom.push(pos) } else { het.push(pos) }
-            } else if !clean_alt.eq_ignore_ascii_case(&alt[p]) {
-                alt2.push((pos, clean_alt));
+            match primary.get(&pos).copied() {
+                None => {
+                    primary.insert(pos, clean_alt);
+                    if is_hom { hom.push(pos) } else { het.push(pos) }
+                }
+                Some(prev) if !clean_alt.eq_ignore_ascii_case(&prev) => alt2.push((pos, clean_alt)),
+                Some(_) => {}
             }
         }
     }
+    let mut alt_bases: Vec<(u32, u8)> = primary.into_iter().collect();
+    alt_bases.sort_unstable_by_key(|&(p, _)| p);
     het.sort_unstable();
     het.dedup();
     hom.sort_unstable();
     hom.dedup();
-    (if has_alt { alt } else { Vec::new() }, het, hom, alt2)
+    (alt_bases, het, hom, alt2)
 }
 
 enum BlockPlan {
@@ -506,19 +564,20 @@ fn build_chrom_blocks(
     skip: bool,
     pre: Option<ChromPlanes>,
     ref_seq: &[u8],
-    alt_seq: &[u8],
+    alt_bases: &[(u32, u8)],
     alt2: Vec<(u32, u8)>,
 ) -> ChromPlanes {
     if skip {
         return ChromPlanes::default();
     }
-    let (n_blk, alt_slice) = (
-        ref_seq.len().div_ceil(128),
-        if alt_seq.is_empty() { ref_seq } else { alt_seq },
-    );
-    let mut blocks = pre
-        .filter(|p| p.len() == n_blk)
-        .unwrap_or_else(|| ChromPlanes::encode(ref_seq, alt_slice));
+    let n_blk = ref_seq.len().div_ceil(128);
+    let mut blocks = pre.filter(|p| p.len() == n_blk).unwrap_or_else(|| {
+        let mut b = ChromPlanes::encode(ref_seq, ref_seq);
+        for &(p, ab) in alt_bases {
+            b.set_alt_base(p as usize, ab);
+        }
+        b
+    });
     for (pos, b2) in alt2 {
         blocks.set_ref_base(pos as usize, b2);
     }
@@ -561,15 +620,15 @@ fn try_build_indexed_chroms(
         .with_max_len(1) // one task per contig, not one per run of large chromosomes
         .map(|(idx, ((c, flat_offset), pre))| {
             let chrom_id = u8::try_from(idx).unwrap_or(0);
-            let (alt_seq, het_snps, hom_alt_snps, alt2) =
+            let (alt_bases, het_snps, hom_alt_snps, alt2) =
                 build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
-            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_seq, alt2);
+            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_bases, alt2);
             let n_runs = build_n_runs(&c.seq);
             IndexedChrom {
                 name: c.name,
                 flat_offset,
                 ref_seq: c.seq,
-                alt_seq,
+                alt_bases,
                 blocks,
                 annotated_donors: Vec::new(),
                 annotated_acceptors: Vec::new(),
@@ -669,8 +728,10 @@ fn extract_slab_seeds_into(
     let flat_b = chr.flat_offset + u32::try_from(start).unwrap_or(0);
     let n0 = out.len();
     scan_ascii_syncmers_into(ref_s, emit_limit, flat_b, VIRTUAL_COORD_BASE, out);
-    if !chr.alt_seq.is_empty() && chr.alt_seq[start..end] != *ref_s {
-        scan_alt_diff_windows(ref_s, &chr.alt_seq[start..end], emit_limit, flat_b, out);
+    if chr.alt_window_has_diff(start, end) {
+        let mut alt_s = ref_s.to_vec();
+        chr.patch_alt_slice(start, &mut alt_s);
+        scan_alt_diff_windows(ref_s, &alt_s, emit_limit, flat_b, out);
     }
     if let Some(ex) = exons {
         thin_non_exonic_seeds(out, n0, chr.flat_offset, ex);
