@@ -44,7 +44,7 @@ pub mod sr_fusion;
 pub mod truth_eval;
 pub mod vcf_snps;
 
-use crate::vcf_snps::{load_snps, set_het_phasing};
+use crate::vcf_snps::{load_snps_for_sample, set_het_phasing};
 
 /// Loaded reference annotations and [`VariantSplicedIndex`] ready for alignment.
 #[derive(Debug)]
@@ -82,7 +82,13 @@ pub fn load_or_build_spliced_index_with_mode(
     pidx_path: Option<&Path>,
     (primary_only, low_mem): (bool, bool),
 ) -> Result<LoadedSplicedIndex, EvalError> {
-    load_or_build_spliced_index_inner(fasta, gtf, vcf, pidx_path, (primary_only, low_mem, false))
+    load_or_build_spliced_index_inner(
+        fasta,
+        gtf,
+        vcf.map(|p| (p, None)),
+        pidx_path,
+        (primary_only, low_mem, false),
+    )
 }
 
 /// Load or build a long-read [`VariantSplicedIndex`], skipping unused short-read 2-bit planes
@@ -97,13 +103,33 @@ pub fn load_or_build_long_spliced_index(
     pidx_path: Option<&Path>,
     (primary_only, low_mem): (bool, bool),
 ) -> Result<LoadedSplicedIndex, EvalError> {
-    load_or_build_spliced_index_inner(fasta, gtf, vcf, pidx_path, (primary_only, low_mem, true))
+    load_or_build_spliced_index_inner(
+        fasta,
+        gtf,
+        vcf.map(|p| (p, None)),
+        pidx_path,
+        (primary_only, low_mem, true),
+    )
+}
+
+/// Load or build a [`VariantSplicedIndex`] with an optional VCF sample column (`--vcf-sample`).
+///
+/// # Errors
+/// Returns [`EvalError`] if any file cannot be read/parsed or the VCF sample is absent/ambiguous.
+pub fn load_or_build_spliced_index_with_vcf_sample(
+    fasta: &Path,
+    gtf: Option<&Path>,
+    vcf: Option<(&Path, Option<&str>)>,
+    pidx_path: Option<&Path>,
+    flags: (bool, bool, bool),
+) -> Result<LoadedSplicedIndex, EvalError> {
+    load_or_build_spliced_index_inner(fasta, gtf, vcf, pidx_path, flags)
 }
 
 fn load_or_build_spliced_index_inner(
     fasta: &Path,
     gtf: Option<&Path>,
-    vcf: Option<&Path>,
+    vcf: Option<(&Path, Option<&str>)>,
     pidx_path: Option<&Path>,
     (primary_only, low_mem, skip_blocks): (bool, bool, bool),
 ) -> Result<LoadedSplicedIndex, EvalError> {
@@ -140,7 +166,9 @@ fn load_or_build_spliced_index_inner(
     } else {
         gtf.map_or(Ok((Vec::new(), Vec::new())), |p| load_transcripts(p, &map))?
     };
-    let (snps, phasing) = vcf.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
+    let (snps, phasing) = vcf.map_or(Ok(Default::default()), |(p, sm)| {
+        load_snps_for_sample(p, sm, &map)
+    })?;
     mem_report::log_rss("after gtf/vcf");
     let t0 = Instant::now();
     let mut index = match (pidx_path, skip_blocks) {

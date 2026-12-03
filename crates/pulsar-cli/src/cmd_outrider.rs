@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use pulsar_core::outrider_ae::MAX_Q;
@@ -13,6 +13,7 @@ use pulsar_core::quant_outrider::{
     detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
+use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::write_output;
 
 use crate::{CliError, next_arg_path, next_parsed};
@@ -22,10 +23,33 @@ pub(crate) struct OutriderArgs {
     samples: Vec<(String, PathBuf)>,
     out: PathBuf,
     cfg: OutriderConfig,
+    /// `--all`: emit every tested `(sample, gene)` cell without FDR or `|log2_fc|` cuts.
+    all: bool,
+}
+
+fn parse_null_arg(v: &str) -> Result<OutriderNull, CliError> {
+    match v {
+        "t" => Ok(OutriderNull::T),
+        "nb-ae" => Ok(OutriderNull::NbAe),
+        _ => Err(CliError::InvalidArgs(format!(
+            "invalid --null '{v}' (expected t | nb-ae)"
+        ))),
+    }
+}
+
+fn parse_fdr_arg(v: &str) -> Result<FdrMethod, CliError> {
+    match v {
+        "bh" => Ok(FdrMethod::Bh),
+        "by" => Ok(FdrMethod::By),
+        _ => Err(CliError::InvalidArgs(format!(
+            "invalid --fdr-method '{v}' (expected bh | by)"
+        ))),
+    }
 }
 
 pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliError> {
-    let (mut samples, mut out, mut cfg) = (Vec::new(), None, OutriderConfig::default());
+    let (mut samples, mut out, mut cfg, mut all) =
+        (Vec::new(), None, OutriderConfig::default(), false);
     let mut idx = 0;
     while idx < args.len() {
         let flag = args[idx].as_str();
@@ -35,28 +59,11 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "--min-abs-log2fc" => cfg.min_abs_log2_fc = next_parsed(args, &mut idx, flag)?,
             "--min-median-count" => cfg.min_median_count = next_parsed(args, &mut idx, flag)?,
             "--latent-q" => cfg.latent_q = Some(next_parsed(args, &mut idx, flag)?),
-            "--null" => {
-                cfg.null = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
-                    "t" => OutriderNull::T,
-                    "nb-ae" => OutriderNull::NbAe,
-                    v => {
-                        return Err(CliError::InvalidArgs(format!(
-                            "invalid --null '{v}' (expected t | nb-ae)"
-                        )));
-                    }
-                }
-            }
+            "--null" => cfg.null = parse_null_arg(&next_parsed::<String>(args, &mut idx, flag)?)?,
             "--fdr-method" => {
-                cfg.fdr_method = match next_parsed::<String>(args, &mut idx, flag)?.as_str() {
-                    "bh" => FdrMethod::Bh,
-                    "by" => FdrMethod::By,
-                    v => {
-                        return Err(CliError::InvalidArgs(format!(
-                            "invalid --fdr-method '{v}' (expected bh | by)"
-                        )));
-                    }
-                }
+                cfg.fdr_method = parse_fdr_arg(&next_parsed::<String>(args, &mut idx, flag)?)?;
             }
+            "--all" => all = true,
             spec => {
                 let (name, path) = spec.split_once('=').ok_or_else(|| {
                     CliError::InvalidArgs(format!("expected <sample>=<genes.tsv>, got '{spec}'"))
@@ -82,7 +89,12 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "duplicate sample name '{dup}'"
         )));
     }
-    Ok(OutriderArgs { samples, out, cfg })
+    Ok(OutriderArgs {
+        samples,
+        out,
+        cfg,
+        all,
+    })
 }
 
 fn parse_genes_tsv(text: &str, chroms: &mut Vec<String>) -> Result<Vec<GeneQuantRecord>, CliError> {
@@ -172,23 +184,43 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     let mut cohort = Vec::with_capacity(a.samples.len());
     for (_, path) in &a.samples {
         let at = path.display();
-        let text = fs::read_to_string(path)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{at}: {e}")))?;
+        let mut reader = open_maybe_gzip(path)?;
+        let mut text = String::new();
+        reader
+            .read_to_string(&mut text)
+            .map_err(|source| IoError::File {
+                path: path.clone(),
+                source,
+            })?;
         cohort.push(parse_genes_tsv(&text, &mut chroms).map_err(|e| match e {
             CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
             other => other,
         })?);
     }
     let mut cfg = a.cfg;
+    if a.all {
+        cfg.max_fdr = 1.0;
+        cfg.min_abs_log2_fc = 0.0;
+    }
     let q_line = resolve_latent_q(&cohort, &mut cfg);
     let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &cfg);
-    let mut out = String::from("sample\tgene_id\tlog2_fc\tz_score\tp_value\tpadj_fdr\n");
+    let mut out = String::from(
+        "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled\n",
+    );
     for c in &calls {
         let name = a.samples.get(c.sample_idx).map_or("?", |s| s.0.as_str());
         let _ = writeln!(
             out,
-            "{name}\t{}\t{:.6}\t{:.6}\t{:.6e}\t{:.6e}",
-            c.gene_id, c.log2_fc, c.z_score, c.p_value, c.padj_fdr
+            "{name}\t{}\t{}\t{:.4}\t{:.4}\t{:.6}\t{:.6}\t{:.6e}\t{:.6e}\t{}",
+            c.gene_id,
+            c.gene_name,
+            c.observed_tpm,
+            c.expected_tpm,
+            c.log2_fc,
+            c.z_score,
+            c.p_value,
+            c.padj_fdr,
+            c.nmd_mae_coupled
         );
     }
     write_output(&a.out, out)?;
@@ -212,6 +244,8 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write as _;
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
@@ -357,6 +391,7 @@ mod tests {
                 samples: vec![(String::from("s"), p.to_path_buf())],
                 out: dir.join("o.tsv"),
                 cfg: OutriderConfig::default(),
+                all: false,
             };
             execute_outrider(&a)
                 .err()
@@ -386,5 +421,61 @@ mod tests {
         cfg.latent_q = None;
         assert_eq!(resolve_latent_q(&[], &mut cfg), None);
         assert_eq!(cfg.latent_q, None);
+    }
+
+    #[test]
+    fn outrider_reads_tsv_gz_and_all_emits_full_columns() {
+        let dir = std::env::temp_dir().join(format!("pulsar_outrider_gz_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut samples = Vec::new();
+        for s in 0..6usize {
+            let mut body = String::from(HEAD);
+            for g in 0..4usize {
+                let (cnt, tpm, fdr) = if s == 0 && g == 0 {
+                    (5, 0.5, "0.001")
+                } else {
+                    (100 + s * 2 + g, 10.0, "NA")
+                };
+                let _ = writeln!(body, "G{g}\tSYM{g}\tchr1\t+\t{cnt}\t{tpm}\t{fdr}");
+            }
+            let p = dir.join(format!("S{s}.genes.tsv.gz"));
+            let mut enc = flate2::write::GzEncoder::new(
+                fs::File::create(&p).expect("create gz"),
+                flate2::Compression::fast(),
+            );
+            enc.write_all(body.as_bytes()).expect("write gz");
+            enc.finish().expect("finish gz");
+            samples.push(format!("S{s}={}", p.display()));
+        }
+        let out = dir.join("all.tsv");
+        let mut argv = vec![
+            String::from("--null"),
+            String::from("t"),
+            String::from("--all"),
+            String::from("-o"),
+            out.display().to_string(),
+        ];
+        argv.extend(samples);
+        let parsed = parse_outrider_args(&argv).expect("parse --all");
+        assert!(parsed.all);
+        execute_outrider(&parsed).expect("execute outrider on .tsv.gz");
+        let txt = fs::read_to_string(&out).expect("read out");
+        let mut lines = txt.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled"
+            )
+        );
+        let rows: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 6 * 4, "all 24 (sample, gene) cells emitted");
+        let s0g0 = rows
+            .iter()
+            .find(|r| r[0] == "S0" && r[1] == "G0")
+            .expect("S0 G0 present");
+        assert_eq!(s0g0[2], "SYM0");
+        assert_eq!(s0g0[3], "0.5000");
+        assert_eq!(s0g0[9], "true");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

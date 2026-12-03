@@ -1,4 +1,5 @@
 //! Plain and `.vcf.gz` variant loader and phased VCF v4.3 / `ASJ` TSV emitters.
+// loc-allow: plain/gzip VCF variant/cohort reader, phased VCF/ASJ emitters, and unit tests
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -36,18 +37,35 @@ enum VcfZygosity {
     UnphasedHet,
 }
 
-/// Load SNPs from a plain or `.vcf.gz` file.
+/// Load SNPs from a plain or `.vcf.gz` file (single-sample or site-only).
 ///
-/// For multi-sample VCFs, only the first sample column's `GT` field is inspected so that
-/// single-sample haplotype phasing (`alt_on_h2` lowercase encoding) remains consistent.
+/// Errors if the `#CHROM` header has more than one sample column; call
+/// [`read_vcf_variants_for_sample`] to select a sample from a multi-sample VCF.
 /// On site-only rows (no sample column), all valid `ALT` alleles are inserted.
 ///
 /// # Errors
-/// Returns [`IoError`] on file I/O failure.
+/// Returns [`IoError`] on file I/O failure or multi-sample ambiguity.
 pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
+    read_vcf_variants_for_sample(path, None)
+}
+
+/// Load SNPs from a plain or `.vcf.gz` file for an optional `sample` column (`--vcf-sample <SM>`).
+///
+/// When `sample` is `None`, single-sample and site-only VCFs work as before while multi-sample
+/// VCFs (`#CHROM` with >10 tab-separated columns) return [`IoError::Parse`] directing the user to
+/// pass `--vcf-sample <SM>`. When `sample` is `Some(sm)`, the matching `#CHROM` sample column is
+/// selected or [`IoError::Parse`] is returned if absent.
+///
+/// # Errors
+/// Returns [`IoError`] on file I/O failure, missing sample column, or multi-sample ambiguity.
+pub fn read_vcf_variants_for_sample(
+    path: &Path,
+    sample: Option<&str>,
+) -> Result<VcfVariantSet, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
     let mut set = VcfVariantSet::default();
+    let (mut sample_col, mut saw_chrom_hdr) = (9usize, false);
 
     loop {
         line.clear();
@@ -61,10 +79,23 @@ pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
             break;
         }
         let trimmed = line.trim();
+        if trimmed.starts_with("#CHROM") {
+            saw_chrom_hdr = true;
+            sample_col = resolve_vcf_sample_col(path, trimmed, sample)?;
+            continue;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        parse_vcf_row(trimmed, &mut set);
+        parse_vcf_row(trimmed, sample_col, &mut set);
+    }
+    if let Some(sm) = sample
+        && !saw_chrom_hdr
+    {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: format!("VCF lacks #CHROM header; cannot select --vcf-sample '{sm}'"),
+        });
     }
     let pos_lists = set.hom_alt_by_chrom.values_mut();
     for v in pos_lists.chain(set.unphased_het_by_chrom.values_mut()) {
@@ -74,7 +105,34 @@ pub fn read_vcf_variants(path: &Path) -> Result<VcfVariantSet, IoError> {
     Ok(set)
 }
 
-fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
+fn resolve_vcf_sample_col(
+    path: &Path,
+    header_line: &str,
+    sample: Option<&str>,
+) -> Result<usize, IoError> {
+    if let Some(sm) = sample {
+        let wanted = [sm.to_owned()];
+        return map_vcf_samples(header_line, &wanted)
+            .first()
+            .map(|&(col_idx, _)| col_idx)
+            .ok_or_else(|| IoError::Parse {
+                path: path.to_path_buf(),
+                detail: format!("VCF sample '{sm}' not found in #CHROM header"),
+            });
+    }
+    let n_samples = map_vcf_samples(header_line, &[]).len();
+    if n_samples > 1 {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: format!(
+                "multi-sample VCF has {n_samples} sample columns; pass --vcf-sample <SM> to select one"
+            ),
+        });
+    }
+    Ok(9)
+}
+
+fn parse_vcf_row(row: &str, sample_col: usize, set: &mut VcfVariantSet) {
     let cols: Vec<&str> = row.split('\t').collect();
     if cols.len() < 5 {
         return;
@@ -92,11 +150,11 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     }
     let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
     if cols.len() >= 10 {
-        let Some(gt) = sample_field(&cols, "GT").filter(|s| !s.is_empty()) else {
+        let Some(gt) = sample_field(&cols, sample_col, "GT").filter(|s| !s.is_empty()) else {
             return;
         };
         let phased = gt.contains('|');
-        let ps = sample_field(&cols, "PS").and_then(|s| s.parse::<u32>().ok());
+        let ps = sample_field(&cols, sample_col, "PS").and_then(|s| s.parse::<u32>().ok());
         let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
         let a1 = parts.next().flatten().unwrap_or(0);
         let a2 = match parts.next() {
@@ -130,10 +188,10 @@ fn parse_vcf_row(row: &str, set: &mut VcfVariantSet) {
     }
 }
 
-/// The first sample's `FORMAT` field `key` (`cols.len() >= 10`).
-fn sample_field<'a>(cols: &[&'a str], key: &str) -> Option<&'a str> {
+/// The `sample_col`-th column's `FORMAT` field `key` (`cols.len() >= 10`).
+fn sample_field<'a>(cols: &[&'a str], sample_col: usize, key: &str) -> Option<&'a str> {
     let i = cols[8].split(':').position(|k| k == key)?;
-    cols[9].split(':').nth(i).map(str::trim)
+    cols.get(sample_col)?.split(':').nth(i).map(str::trim)
 }
 
 fn is_valid_alt(a: &str) -> bool {
@@ -611,10 +669,10 @@ mod tests {
     #[test]
     fn vcf_dp_gt_format_haploid_and_phased_indels_with_contigs() {
         let mut set = VcfVariantSet::default();
-        parse_vcf_row("chr1\t10\t.\tA\tG\t60\tPASS\t.\tDP:GT\t12:0/0", &mut set);
+        parse_vcf_row("chr1\t10\t.\tA\tG\t60\tPASS\t.\tDP:GT\t12:0/0", 9, &mut set);
         assert!(set.snps_by_chrom.is_empty());
-        parse_vcf_row("chr1\t20\t.\tC\tT\t60\tPASS\t.\tDP:GT\t12:0/1", &mut set);
-        parse_vcf_row("chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1", &mut set);
+        parse_vcf_row("chr1\t20\t.\tC\tT\t60\tPASS\t.\tDP:GT\t12:0/1", 9, &mut set);
+        parse_vcf_row("chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1", 9, &mut set);
         assert_eq!(
             (&set.snps_by_chrom["chr1"], &set.hom_alt_by_chrom["chrY"]),
             (&vec![(19, b'C', b'T')], &vec![499])
@@ -693,5 +751,46 @@ mod tests {
             (out[2].sv_type, out[2].end_0b, out[2].carriers[0]),
             (SvType::Del, 230_494_637, (2, 2))
         );
+    }
+
+    #[test]
+    fn multisample_vcf_requires_sample_and_selects_requested_column() {
+        let dir = std::env::temp_dir().join(format!("pulsar_vcf_ms_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("multi.vcf");
+        let body = concat!(
+            "##fileformat=VCFv4.3\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPROBAND\tMOTHER\tFATHER\n",
+            "chr1\t10\t.\tA\tG\t60\tPASS\t.\tGT:PS\t0/0:.\t0|1:10\t1/1:.\n",
+            "chr1\t20\t.\tC\tT\t60\tPASS\t.\tGT:PS\t1|0:20\t0/0:.\t0/1:.\n",
+        );
+        std::fs::write(&p, body).expect("write multi.vcf");
+
+        let err = read_vcf_variants(&p).expect_err("multi-sample without --vcf-sample must fail");
+        assert!(err.to_string().contains("--vcf-sample"), "{err}");
+
+        let miss = read_vcf_variants_for_sample(&p, Some("UNKNOWN"))
+            .expect_err("unknown sample must fail");
+        assert!(miss.to_string().contains("UNKNOWN"), "{miss}");
+
+        let mom = read_vcf_variants_for_sample(&p, Some("MOTHER")).expect("MOTHER");
+        assert_eq!(mom.snps_by_chrom.get("chr1"), Some(&vec![(9, b'A', b'g')]));
+        assert_eq!(mom.phase_set_by_chrom.get("chr1"), Some(&vec![(9, 10)]));
+
+        let dad = read_vcf_variants_for_sample(&p, Some("FATHER")).expect("FATHER");
+        assert_eq!(
+            dad.snps_by_chrom.get("chr1"),
+            Some(&vec![(9, b'A', b'G'), (19, b'C', b'T')])
+        );
+        assert_eq!(dad.hom_alt_by_chrom.get("chr1"), Some(&vec![9]));
+        assert_eq!(dad.unphased_het_by_chrom.get("chr1"), Some(&vec![19]));
+
+        let single_p = dir.join("single.vcf");
+        let single = "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\nchr1\t10\t.\tA\tG\t60\tPASS\t.\tGT\t0/1\n";
+        std::fs::write(&single_p, single).expect("write single.vcf");
+        let s_none = read_vcf_variants(&single_p).expect("single default");
+        let s_named = read_vcf_variants_for_sample(&single_p, Some("S1")).expect("single named");
+        assert_eq!(s_none.snps_by_chrom, s_named.snps_by_chrom);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
