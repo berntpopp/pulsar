@@ -17,7 +17,7 @@ use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_in_place;
 use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splice_refine::{
-    FusionCandidate, refine_long_alignments, refine_long_cohort_splicing,
+    FusionCandidate, detect_fusions_and_circrna_with_spans, refine_long_alignments,
 };
 use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
@@ -814,7 +814,11 @@ fn refine_long_and_call_fusions(
         let _ = refine_long_alignments(index, seqs, alns);
         return Ok(Vec::new());
     };
-    let fusions = refine_long_cohort_splicing(index, seqs, alns, &opts.config.align).fusions;
+    let _ = refine_long_alignments(index, seqs, alns);
+    let spans = transcript_spans_by_chrom(index.chroms.len(), q_txs);
+    let spans_opt = (!q_txs.is_empty()).then_some(spans.as_slice());
+    let (fusions, _) =
+        detect_fusions_and_circrna_with_spans(index, seqs, alns, &opts.config.align, spans_opt);
     let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     let annot = FusionAnnot::new(names.len(), q_txs);
     let rows = cluster_fusions(&fusions, FUSION_BP_TOL, 1);
@@ -824,6 +828,23 @@ fn refine_long_and_call_fusions(
     let tsv = format_fusion_tsv(&rows, &names, &ids, &annot);
     write_output(tsv_p, tsv).map_err(|e| map_file_err(tsv_p, e))?;
     Ok(reported_candidates(fusions, &rows))
+}
+
+fn transcript_spans_by_chrom(n_chroms: usize, q_txs: &[QuantTranscript]) -> Vec<Vec<(u32, u32)>> {
+    let mut by_chrom = vec![Vec::new(); n_chroms];
+    for tx in q_txs {
+        let (Some(&(first_s, _)), Some(&(_, last_e))) = (tx.exons.first(), tx.exons.last()) else {
+            continue;
+        };
+        if let Some(list) = by_chrom.get_mut(usize::from(tx.chrom_id)) {
+            list.push((first_s, last_e));
+        }
+    }
+    for list in &mut by_chrom {
+        list.sort_unstable();
+        list.dedup();
+    }
+    by_chrom
 }
 
 /// Ids of the `wanted` reads (by input index) from one pass over the id/quality spill.
