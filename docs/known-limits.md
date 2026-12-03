@@ -1,4 +1,4 @@
-# Known Limits (`v0.24.0`)
+# Known Limits (`v0.24.1`)
 
 Plain-English ledger of what PULSAR currently leaves out, restricts, or handles
 imperfectly (`#384`). Every item is measured and tracked rather than hidden.
@@ -17,8 +17,8 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   shorter than the seed length remain unrescued.
 - **Long-read chimeric/poly(A) terminal noise:** `drop_unsupported_terminal_exons`
   (`#379`) removes low-support chimeric terminal exons, but valid very short
-  terminal exons (`<= 15 bp`) across non-canonical splice motifs with `> 10%`
-  sequencing error can be soft-clipped.
+  terminal exons (`< 15 bp`) across unannotated non-canonical splice motifs can
+  be soft-clipped.
 
 ## Variant Calling & Phasing
 - **Short-read indels capped at `1..=15 bp` (`#380`):** Indels `> 15 bp`,

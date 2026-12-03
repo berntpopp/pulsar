@@ -4,6 +4,7 @@ use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::short_vcf_indel::{
     SrIndelKey, build_sr_indel_record, extract_mate_indels, flag_chrom_rna_editing,
+    record_pair_indels,
 };
 use crate::splicing::AlignedSpan;
 use crate::stats::beta_binomial_log_pmf;
@@ -162,8 +163,8 @@ pub struct ShortReadVcfAccumulator {
     site_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
     ref_deltas: PosSums<i32>,
-    /// Left-normalized CIGAR indels (`#380`) counted once per fragment.
-    indel_counts: BTreeMap<SrIndelKey, u32>,
+    /// Left-normalized CIGAR indels (`#380`): `(alt_fragments, fragments_counted_at_probe)`.
+    indel_counts: BTreeMap<SrIndelKey, (u32, u32)>,
     cfg: ShortVcfConfig,
 }
 impl ShortReadVcfAccumulator {
@@ -252,14 +253,10 @@ impl ShortReadVcfAccumulator {
         let n2 = m2.map_or(0, |m| {
             self.collect_mate_bases(chroms, m, (r2, q2), (&mut b2, &mut pair_indels))
         });
-        if !pair_indels.is_empty() {
-            pair_indels.sort_unstable();
-            pair_indels.dedup();
-            for key in pair_indels {
-                *self.indel_counts.entry(key).or_insert(0) += 1;
-            }
-        }
         let (s1, s2) = (&b1[..n1], &b2[..n2]);
+        if !pair_indels.is_empty() {
+            record_pair_indels(&mut self.indel_counts, pair_indels, (cid1, s1), (cid2, s2));
+        }
         let ref1 = chroms
             .get(usize::from(cid1))
             .map_or(&[][..], |c| c.ref_seq.as_slice());
@@ -376,8 +373,9 @@ impl ShortReadVcfAccumulator {
         }
         self.site_counts.merge(&other.site_counts);
         self.ref_deltas.merge(&other.ref_deltas);
-        for (k, c) in other.indel_counts {
-            *self.indel_counts.entry(k).or_insert(0) += c;
+        for (k, (a, ov)) in other.indel_counts {
+            let e = self.indel_counts.entry(k).or_insert((0, 0));
+            (e.0, e.1) = (e.0 + a, e.1 + ov);
         }
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
@@ -444,12 +442,22 @@ impl ShortReadVcfAccumulator {
             }
             let counts = sites.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
             out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
-            while let Some((k, &alt_c)) = indels.next_if(|(k, _)| k.1 == pos) {
-                let next_d = deltas
-                    .peek()
-                    .filter(|&&(dp, _)| dp == pos.saturating_add(1))
-                    .map_or(0i64, |&(_, dd)| i64::from(dd));
-                out.extend(build_sr_indel_record(k, alt_c, (ref_depth, next_d), cfg));
+            while let Some((k, &cnts)) = indels.next_if(|(k, _)| k.1 == pos) {
+                let next_p = pos.saturating_add(1);
+                let probe = if k.2.len() > k.3.len() {
+                    let nd = deltas
+                        .peek()
+                        .filter(|&&(p, _)| p == next_p)
+                        .map_or(0, |d| i64::from(d.1));
+                    let na = sites
+                        .peek()
+                        .filter(|e| e.0 == next_p)
+                        .map_or(0, |e| e.1.iter().sum());
+                    (ref_depth + nd, na)
+                } else {
+                    (ref_depth, counts.iter().sum())
+                };
+                out.extend(build_sr_indel_record(k, cnts, probe, cfg));
             }
         }
         if let Some(chr) = chroms.get(cid) {
