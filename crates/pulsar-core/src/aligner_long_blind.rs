@@ -212,7 +212,7 @@ pub(crate) type Picked = (
 
 /// The chain-score winner of `cands` (precisely re-chained) and the runner-up score for `MAPQ`
 /// (`2 x` score gap), arbitrated against `alts`. Two switch paths, both only with strictly lower
-/// [`base_cost`] and no indexed VCF variant in the aligned spans of either locus:
+/// [`base_cost`] (dual-allele aware for indexed VCF SNPs, `#383`):
 /// 1. a re-ranking winner on another locus; `MAPQ` gap = min(edit advantage, its ranking lead);
 /// 2. when the re-ranking winner is the chain-score winner's own locus, that ranking's runner-up if it
 ///    trails by `<= NEAR_TIE`; `MAPQ` gap 0 (`MAPQ` 1), as the ranking itself preferred the old winner.

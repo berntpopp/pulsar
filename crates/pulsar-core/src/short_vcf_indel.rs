@@ -161,25 +161,67 @@ fn build_normalized_mate_indel(
     Some((mate.chrom_id, norm_pos, nr, na))
 }
 
+/// Deduplicate `pair_indels` and accumulate `(alt_fragments, fragments_counted_at_probe)`.
+pub(crate) fn record_pair_indels(
+    indel_counts: &mut std::collections::BTreeMap<SrIndelKey, (u32, u32)>,
+    mut pair_indels: Vec<SrIndelKey>,
+    m1: (u8, &[(u32, u8, u8)]),
+    m2: (u8, &[(u32, u8, u8)]),
+) {
+    pair_indels.sort_unstable();
+    pair_indels.dedup();
+    for key in pair_indels {
+        let probe = if key.2.len() > key.3.len() {
+            key.1.saturating_add(1)
+        } else {
+            key.1
+        };
+        let ov = u32::from(fragment_counted_at(m1, m2, (key.0, probe)));
+        let e = indel_counts.entry(key).or_insert((0, 0));
+        (e.0, e.1) = (e.0 + 1, e.1 + ov);
+    }
+}
+
+/// Return `true` iff a fragment whose deduplicated mate bases are `(s1, s2)` emitted an HQ base
+/// count (ref or non-ref) at `(chrom_id, probe_pos)`.
+fn fragment_counted_at(
+    (cid1, s1): (u8, &[(u32, u8, u8)]),
+    (cid2, s2): (u8, &[(u32, u8, u8)]),
+    (chrom_id, probe_pos): (u8, u32),
+) -> bool {
+    let find = |cid: u8, s: &[(u32, u8, u8)]| {
+        (cid == chrom_id)
+            .then(|| {
+                s.binary_search_by_key(&probe_pos, |x| x.0)
+                    .ok()
+                    .map(|i| (s[i].1, s[i].2))
+            })
+            .flatten()
+    };
+    match (find(cid1, s1), find(cid2, s2)) {
+        (Some((b1, q1)), Some((b2, q2))) => {
+            b1 == b2 || q1 >= q2.saturating_add(10) || q2 >= q1.saturating_add(10)
+        }
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
 /// Build a genotyped short-read indel VCF record (`#380`) when it passes depth/ALT/GQ gates.
+/// `ref_d` and `alt_d` are the ref and non-ref HQ base depths at `pos + 1` (deletions) or `pos`
+/// (insertions); `overlap_c` is the subset of `alt_c` fragments that emitted a base count there
+/// (e.g. left-normalized deletions whose original CIGAR aligned across `pos + 1`, or insertions
+/// whose anchor base passed HQ).
 pub(crate) fn build_sr_indel_record(
     key: &SrIndelKey,
-    alt_c: u32,
-    (ref_depth, next_delta): (i64, i64),
+    (alt_c, overlap_c): (u32, u32),
+    (ref_d, alt_d): (i64, u32),
     cfg: &ShortVcfConfig,
 ) -> Option<ShortVcfRecord> {
-    let is_del = key.2.len() > key.3.len();
-    let d_next = if is_del {
-        ref_depth + next_delta
-    } else {
-        ref_depth
-    };
-    let rc_raw = u32::try_from(d_next.max(0)).unwrap_or(u32::MAX);
-    let ref_c = if is_del {
-        rc_raw
-    } else {
-        rc_raw.saturating_sub(alt_c)
-    };
+    let probe_depth = u32::try_from(ref_d.max(0))
+        .unwrap_or(u32::MAX)
+        .saturating_add(alt_d);
+    let ref_c = probe_depth.saturating_sub(overlap_c);
     let dp = ref_c.saturating_add(alt_c);
     let (gt, gq, pl) = crate::short_vcf::compute_diploid_genotype_likelihoods(ref_c, alt_c);
     if dp < cfg.min_depth
@@ -386,5 +428,72 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].0, out[0].2.len(), out[0].3.len()), (0, 3, 1));
+    }
+
+    #[test]
+    fn left_shifted_homopolymer_del_is_hom_alt_and_snp_at_pos1_counts_as_non_del() {
+        use crate::aligner::{IndexContig, VariantSplicedIndex};
+        use crate::realign::RealignTier;
+        use crate::short_vcf::ShortReadVcfAccumulator;
+        use crate::splicing::AlignedSpan;
+        // Homopolymer TTTTTT at 15..21 (anchor C at 14): 1-bp T del placed at g_pos=20 left-shifts to pos 14 (CT->C).
+        let mut ref_seq = b"ACGTACGTACGTAGCTTTTTTACGTACGTACGTACGTACGTACGTACG".to_vec();
+        ref_seq[14] = b'C';
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: ref_seq.clone(),
+            }],
+            &[],
+            &[],
+        );
+        let del_seq = [&ref_seq[..20], &ref_seq[21..41]].concat();
+        let qual = vec![b'I'; del_seq.len()];
+        let del_read = PackedRead2Bit::from_ascii(&del_seq, &qual);
+        let mut del_mate = MateAlignment::single_span(
+            (0, false, RealignTier::Tier1AMicroWfa),
+            (1, 0, 0, 0),
+            (0, u8::try_from(del_seq.len()).unwrap_or(0)),
+            AlignedSpan::new(0, 41, 40),
+        );
+        (del_mate.indel_r_pos, del_mate.indel_delta) = (20, 1);
+
+        let mut acc = ShortReadVcfAccumulator::new();
+        for _ in 0..12 {
+            acc.observe_mate(&idx.chroms, &del_mate, &del_read, &qual);
+        }
+        let recs = acc.finish(&idx.chroms, &ShortVcfConfig::default());
+        let d = recs.iter().find(|r| !r.ref_allele.is_empty()).expect("del");
+        assert_eq!(
+            (d.pos_0b, d.ref_allele.as_slice(), d.alt_allele.as_slice()),
+            (14, b"CT".as_slice(), b"C".as_slice())
+        );
+        assert_eq!(
+            (d.ref_count, d.alt_count, d.depth, d.gt),
+            (0, 12, 12, GenotypeCall::HomAlt)
+        );
+
+        // Add 12 non-deletion reads carrying a SNP (T->A) at pos 15 (norm_pos + 1): must yield Het 12/12.
+        let mut snp_seq = ref_seq[..40].to_vec();
+        snp_seq[15] = b'A';
+        let snp_read = PackedRead2Bit::from_ascii(&snp_seq, &qual);
+        let snp_mate = MateAlignment::single_span(
+            (0, false, RealignTier::Tier0HammingVcf),
+            (1, 0, 0, 0),
+            (0, u8::try_from(snp_seq.len()).unwrap_or(0)),
+            AlignedSpan::new(0, 40, 40),
+        );
+        for _ in 0..12 {
+            acc.observe_mate(&idx.chroms, &snp_mate, &snp_read, &qual);
+        }
+        let recs2 = acc.finish(&idx.chroms, &ShortVcfConfig::default());
+        let d2 = recs2
+            .iter()
+            .find(|r| !r.ref_allele.is_empty())
+            .expect("het del");
+        assert_eq!(
+            (d2.ref_count, d2.alt_count, d2.depth, d2.gt),
+            (12, 12, 24, GenotypeCall::Het)
+        );
     }
 }

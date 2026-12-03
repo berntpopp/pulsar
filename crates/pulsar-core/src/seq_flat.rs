@@ -224,6 +224,15 @@ impl ReadSeqs for FlatSeqStore {
                     _ => b'N',
                 };
             }
+        } else {
+            // Match `orient_seq(raw, false)` byte-for-byte: uppercase ASCII and fold RNA `U`/`u` -> `T`.
+            for b in buf.iter_mut() {
+                if (*b | 0x20) == b'u' {
+                    *b = b'T';
+                } else if b.is_ascii_lowercase() {
+                    *b = b.to_ascii_uppercase();
+                }
+            }
         }
         f(buf)
     }
@@ -257,8 +266,23 @@ mod tests {
             assert_eq!(buf.as_slice(), *want, "mismatch at read {i}");
         }
         let mut oriented = Vec::new();
-        store.with_oriented_seq(3, true, &mut oriented, |s| {
-            assert_eq!(s, b"CGT");
+        for (i, raw) in inputs.iter().enumerate() {
+            for is_rc in [false, true] {
+                let want = orient_seq(raw, is_rc);
+                store.with_oriented_seq(i, is_rc, &mut oriented, |s| {
+                    assert_eq!(
+                        s,
+                        want.as_ref(),
+                        "orient parity mismatch at read {i} rc={is_rc}"
+                    );
+                });
+            }
+        }
+        // Direct-RNA U/u bases fold to T on the forward strand identically to orient_seq.
+        let mut rna = FlatSeqStore::new();
+        rna.push(b"ACGUacguNn");
+        rna.with_oriented_seq(0, false, &mut oriented, |s| {
+            assert_eq!(s, b"ACGTACGTNN");
         });
     }
 }
