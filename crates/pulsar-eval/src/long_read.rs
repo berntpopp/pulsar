@@ -421,6 +421,11 @@ pub fn compare_junction_sets(
     })
 }
 
+/// Splice-junction part of the pre-registered `H7` gate (`experiments/HYPOTHESES.md`).
+fn h7_junction_gate(exact_f1: f64, relaxed_tol10bp_f1: f64) -> bool {
+    exact_f1 >= 0.70 || relaxed_tol10bp_f1 >= 0.80
+}
+
 #[expect(clippy::cast_precision_loss, reason = "counts and ms fit in f64")]
 fn aggregate_h7_report(
     (contig_name, contig_bases, gtf_transcripts, virtual_windows): (String, usize, usize, usize),
@@ -451,10 +456,11 @@ fn aggregate_h7_report(
         samples.iter().map(|s| s.relaxed_tol10bp_f1).sum::<f64>() / n_s;
     let strict_accuracy_gate_passed =
         agree_union_pct >= 95.0 && overall_exact_junction_f1 >= 0.90 && exact_boundary_pct >= 80.0;
-    let pass = mapped_reads * 10 >= total_reads * 9
+    let pass = total_reads > 0
+        && mapped_reads * 10 >= total_reads * 9
         && agree_union_pct >= 90.0
         && agree_both_pct >= 90.0
-        && overall_relaxed_tol10bp_f1 >= 0.30;
+        && h7_junction_gate(overall_exact_junction_f1, overall_relaxed_tol10bp_f1);
     H7LongReadReport {
         contig_name,
         contig_bases,
@@ -618,6 +624,16 @@ mod tests {
             is_spliced: false,
             ..FragmentLocus::default()
         }
+    }
+
+    /// Only the registered thresholds pass; the measured values reported so far do not.
+    #[test]
+    fn h7_junction_gate_uses_the_registered_thresholds() {
+        assert!(h7_junction_gate(0.70, 0.0));
+        assert!(h7_junction_gate(0.0, 0.80));
+        assert!(!h7_junction_gate(0.3480, 0.3858), "results/H7_*.md");
+        assert!(!h7_junction_gate(0.5511, 0.6314), "results/v0.23.2_*.md");
+        assert!(!h7_junction_gate(f64::NAN, f64::NAN));
     }
 
     #[test]
