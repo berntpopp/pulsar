@@ -280,7 +280,7 @@ fn recount_tiled_edits(
         (true, b) => b"TGCAN"[b"ACGT".iter().position(|&c| c == b).unwrap_or(4)],
         (false, b) => b,
     };
-    let (mut gf, mut subs, mut alts, mut homs) = (usize::from(m.r_start), 0u32, 0u32, 0u32);
+    let (mut gf, mut subs, mut alts, mut free) = (usize::from(m.r_start), 0u32, 0u32, 0u32);
     for (sp, out) in rd.spans_slice().iter().zip(&mut m.spans) {
         let mut q_first = None;
         for g in sp.start as usize..sp.end as usize {
@@ -297,14 +297,16 @@ fn recount_tiled_edits(
                 up(chr.alt_base_at(g)),
                 q.map_or(0, base),
             );
-            let hit = q.is_some() && is_acgt(rb) && (qb == rb || qb == ab);
+            let p = u32::try_from(g).unwrap_or(u32::MAX);
+            let is_alt2 = (chr.alt2_bases.binary_search_by_key(&p, |s| s.0))
+                .is_ok_and(|i| up(Some(chr.alt2_bases[i].1)) == qb);
+            let hit = q.is_some() && is_acgt(rb) && (qb == rb || qb == ab || is_alt2);
             subs += u32::from(!hit && q.is_some());
-            // As in `tag_mate_haplotype`: a `1/1` ALT match is a core edit, not an ASE ALT hit.
-            let hom = hit
-                && qb != rb
-                && u32::try_from(g).is_ok_and(|p| chr.hom_alt_snps.binary_search(&p).is_ok());
-            alts += u32::from(hit && qb != rb && !hom);
-            homs += u32::from(hom);
+            // As in `finish_mate`: a `1/1` ALT or the second ALT of a `1/2` site is a core edit
+            // (`NM`) without a penalty, not an ASE ALT hit.
+            let core = hit && qb != rb && (is_alt2 || chr.hom_alt_snps.binary_search(&p).is_ok());
+            alts += u32::from(hit && qb != rb && !core);
+            free += u32::from(core);
         }
     }
     let (s_cnt, j_cnt) = (usize::from(m.span_cnt), usize::from(m.junc_cnt));
@@ -315,7 +317,7 @@ fn recount_tiled_edits(
         .iter()
         .map(|&(_, d)| u32::from(d.unsigned_abs()))
         .sum();
-    m.core_edits = u8::try_from(subs + indel_bp + homs).unwrap_or(u8::MAX);
+    m.core_edits = u8::try_from(subs + indel_bp + free).unwrap_or(u8::MAX);
     m.alt_matches = u8::try_from(alts).unwrap_or(u8::MAX);
     // Clipped bases set in `PackedRead2Bit::hq_mask`: ACGT with Phred >= 3 (`'$'`).
     let hq = (0..usize::from(m.r_start)).chain(usize::from(m.r_end_u16()).min(len)..len);

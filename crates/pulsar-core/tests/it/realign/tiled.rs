@@ -463,7 +463,7 @@ fn stitched_reads_stay_on_their_diagonal() {
 fn stitched_alt_alleles_count_like_single_tile_mates() {
     let seq = rand_seq(1_200, 0x9E37_79B9);
     // Het H1 ALT, het H2 ALT (stored lower case, `0x20`) in the tile overlap, and a `1/1` ALT
-    // (`0x80`): read offsets 30, 150, 200. Like single-tile mates (`tag_mate_haplotype`), the
+    // (`0x80`): read offsets 30, 150, 200. Like single-tile mates (`finish_mate`), the
     // `1/1` match is a core edit (NM) but neither an ASE ALT hit nor an alignment-score edit.
     let snp = |p: usize, flag: u8| IndexSnp {
         chrom_id: 0,
@@ -497,6 +497,34 @@ fn stitched_alt_alleles_count_like_single_tile_mates() {
             m.nm(),
         );
         assert_eq!(got, (300, 0, 1, 2, 3), "rc={rc}");
+    }
+}
+
+/// A `1/2` site in the tile overlap: like in single-tile mates, either ALT counts in `NM` and costs
+/// nothing in the score.
+#[test]
+fn stitched_reads_pay_for_neither_alt_of_a_triallelic_site() {
+    let mut seq = rand_seq(1_200, 0x9E37_79B9);
+    seq[770] = b'G';
+    let snps = b"AT".map(|alt_base| IndexSnp {
+        chrom_id: 0,
+        pos_0b: 770,
+        alt_base,
+    });
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
+    for (base, nm, score) in [(b'G', 0, 0), (b'A', 1, 0), (b'T', 1, 0), (b'C', 1, 1)] {
+        let mut r = seq[620..870].to_vec();
+        r[150] = base;
+        for read in [r.clone(), revcomp(&r)] {
+            let cfg = AlignConfig::default();
+            let m = align_tiled_short_read(&idx, &read, &[b'I'; 250], &cfg).unwrap();
+            let got = (m.r_end_u16(), m.nm(), m.edit_distance);
+            assert_eq!(got, (250, nm, score), "{}", base as char);
+        }
     }
 }
 
