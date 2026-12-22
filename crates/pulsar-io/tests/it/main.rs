@@ -1,4 +1,3 @@
-mod pidx;
 mod record_invariants;
 #[path = "../support/mod.rs"]
 mod support;

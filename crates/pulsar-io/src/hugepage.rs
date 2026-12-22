@@ -196,24 +196,6 @@ fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
     None
 }
 
-/// Write a legacy v2 `.pidx` (64 B bucket tables, no metadata); kept to test the v2 -> v3 migration.
-pub fn write_pidx_raw_tables(
-    path: &Path,
-    primary: &[PulsarHashBucket],
-    overflow: &[PulsarHashBucket],
-    block_slices: &[&[RefAltCacheBlock]],
-    counts: (u64, u64),
-) -> io::Result<()> {
-    let tables: [&[u8]; 2] = [primary.as_bytes(), overflow.as_bytes()];
-    let hash = (PIDX_MAGIC_V2, primary.len() as u64, overflow.len() as u64);
-    let n: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
-    write_pidx_stream(path, (hash, &tables), (n, counts.0, counts.1), &[], |w| {
-        block_slices
-            .iter()
-            .try_for_each(|s| w.write_all(s.as_bytes()))
-    })
-}
-
 /// Write a v3 `.pidx`: header, the dense `offsets` and `records` tables (each zero-padded to 64 B),
 /// the `RefAltCacheBlock` table, then the trailing fingerprint/metadata `meta` bytes.
 pub fn write_pidx_with_meta(
@@ -674,3 +656,7 @@ mod tests {
         assert!(msg(*b"NOTPIDX\x00").contains("invalid .pidx magic header"));
     }
 }
+
+#[cfg(test)]
+#[path = "hugepage_pidx_tests.rs"]
+mod pidx_tests;
