@@ -6,8 +6,8 @@
 
 use crate::aligner::IndexLimitError;
 use crate::index::{
-    FULL_TAG_MASK, MCS_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndex,
-    PulsarHashIndexView, PulsarHashRecord, SENTINEL_NIBBLE_MASK,
+    FULL_TAG_MASK, ProbeQuery, PulsarHashBucket, PulsarHashIndex, PulsarHashIndexView,
+    PulsarHashRecord, SENTINEL_NIBBLE_MASK,
 };
 use crate::index_dense::DenseHashIndexView;
 
@@ -76,23 +76,13 @@ pub(crate) fn probe_single_bucket_scalar(
     }
 }
 
-/// Scalar reference: lanes of `recs` (`<= 8`) whose full tag matches `q`, else (only when `q`
-/// carries a non-zero `strobe2`) whose MCS tag matches.
+/// Scalar reference: lanes of `recs` (`<= 8`) whose full tag matches `q`.
 #[inline]
 fn tag_match_mask_scalar(recs: &[PulsarHashRecord], q: &ProbeQuery) -> u8 {
-    let lanes = |mask: u64| {
-        let q_tag = q.query_tag_word & mask;
-        recs.iter().enumerate().fold(0u8, |m, (i, rec)| {
-            m | (u8::from(!rec.is_control() && (rec.0 & mask) == q_tag) << i)
-        })
-    };
-    let full_mask = lanes(FULL_TAG_MASK);
-    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
-    if full_mask == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
-        lanes(MCS_TAG_MASK)
-    } else {
-        full_mask
-    }
+    recs.iter().enumerate().fold(0u8, |m, (i, rec)| {
+        let hit = !rec.is_control() && (rec.0 & FULL_TAG_MASK) == q.query_tag_word;
+        m | (u8::from(hit) << i)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -119,19 +109,11 @@ unsafe fn probe_single_bucket_avx512(bucket: &PulsarHashBucket, q: &ProbeQuery) 
 )]
 fn tag_match_mask_avx512(v: core::arch::x86_64::__m512i, lanes: u8, q: &ProbeQuery) -> u8 {
     use core::arch::x86_64::{_mm512_and_si512, _mm512_cmpeq_epi64_mask, _mm512_set1_epi64};
-    let eq = |mask: u64| {
-        let q_tag = _mm512_set1_epi64((q.query_tag_word & mask) as i64);
-        _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, _mm512_set1_epi64(mask as i64)), q_tag)
-    };
     let sentinel = _mm512_set1_epi64(SENTINEL_NIBBLE_MASK as i64);
-    let valid_lanes = lanes & !_mm512_cmpeq_epi64_mask(_mm512_and_si512(v, sentinel), sentinel);
-    let full_eq = eq(FULL_TAG_MASK) & valid_lanes;
-    // shortcut: strobe2 is 0 for all current seeds; if non-zero strobe2 seeds are added, query strobe2=0 must still run the MCS_TAG_MASK fallback
-    if full_eq == 0 && q.allow_mcs_fallback && (q.query_tag_word & !MCS_TAG_MASK) != 0 {
-        eq(MCS_TAG_MASK) & valid_lanes
-    } else {
-        full_eq
-    }
+    let control = _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, sentinel), sentinel);
+    let tag = _mm512_and_si512(v, _mm512_set1_epi64(FULL_TAG_MASK as i64));
+    let hit = _mm512_cmpeq_epi64_mask(tag, _mm512_set1_epi64(q.query_tag_word as i64));
+    hit & lanes & !control
 }
 
 #[inline]

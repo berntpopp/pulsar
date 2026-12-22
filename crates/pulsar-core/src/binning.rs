@@ -70,7 +70,38 @@ const ZERO_KEY: BucketSortKey = BucketSortKey {
     read_len_r2: 0,
 };
 
-/// Partition and sort `keys` with zero atomic contention and heavy-hitter sub-sharding.
+/// Sort `keys` by `(sort_key, frag_id)` and cut them into work units: the production twin of
+/// [`two_stage_radix_bin`] with an equal result. The bucket is the top bits of `sort_key`, so
+/// one parallel sort partitions as well.
+#[must_use]
+pub fn sort_into_work_units(
+    mut keys: Vec<BucketSortKey>,
+    cfg: BinningConfig,
+) -> ShardedBucketWorkspace {
+    keys.par_sort_unstable_by_key(|k| (k.sort_key, k.frag_id));
+    let bucket = |k: &BucketSortKey| k.primary_bucket(cfg.num_buckets_log2.clamp(1, 20));
+    let (mut work_units, mut start) = (Vec::new(), 0usize);
+    for run in keys.chunk_by(|a, b| bucket(a) == bucket(b)) {
+        #[expect(clippy::cast_possible_truncation, reason = "bucket < 2^20 fits in u32")]
+        let primary_bucket = bucket(&run[0]) as u32;
+        for unit in run.chunks(cfg.heavy_hitter_threshold.max(1)) {
+            let end = start + unit.len();
+            work_units.push(BucketWorkUnit {
+                start,
+                end,
+                primary_bucket,
+            });
+            start = end;
+        }
+    }
+    ShardedBucketWorkspace {
+        sorted_keys: keys,
+        work_units,
+    }
+}
+
+/// Partition and sort `keys` with zero atomic contention and heavy-hitter sub-sharding (the `H1`
+/// benchmark kernel; the aligner uses [`sort_into_work_units`]).
 #[must_use]
 pub fn two_stage_radix_bin(keys: &[BucketSortKey], cfg: BinningConfig) -> ShardedBucketWorkspace {
     if keys.is_empty() {
@@ -340,6 +371,42 @@ mod tests {
             },
         );
         assert_eq!(clamped.sorted_keys.len(), 16);
+    }
+
+    #[test]
+    fn sort_into_work_units_equals_radix_binning() {
+        use crate::seq::mix64;
+        for (n, log2, cap) in [
+            (0u32, 12, 64),
+            (1, 12, 64),
+            (20_000, 12, 256),
+            (20_000, 4, 64),
+            (3_000, 40, 0),
+        ] {
+            let keys: Vec<BucketSortKey> = (0..n)
+                .map(|i| {
+                    let h = mix64(u64::from(i));
+                    BucketSortKey {
+                        // 40 % in one heavy bucket, with duplicated sort keys.
+                        sort_key: if i % 5 < 2 { h & 0xFFF } else { h & !0xFF },
+                        frag_id: i,
+                        flags: 0,
+                        read_len_r1: 100,
+                        read_len_r2: 90,
+                    }
+                })
+                .collect();
+            let cfg = BinningConfig {
+                num_buckets_log2: log2,
+                heavy_hitter_threshold: cap,
+            };
+            let (radix, sorted) = (
+                two_stage_radix_bin(&keys, cfg),
+                sort_into_work_units(keys.clone(), cfg),
+            );
+            assert_eq!(sorted.sorted_keys, radix.sorted_keys, "n={n} log2={log2}");
+            assert_eq!(sorted.work_units, radix.work_units, "n={n} log2={log2}");
+        }
     }
 
     #[test]

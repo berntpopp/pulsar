@@ -306,6 +306,159 @@ fn tiles_past_read_offset_255_are_kept() {
     }
 }
 
+/// `spans - indels == aligned read bases`, inside the read, every indel with an aligned base
+/// on both sides.
+fn assert_stitch_invariants(m: &MateAlignment, len: usize, ctx: &str) {
+    let (rs, re) = (i64::from(m.r_start), i64::from(m.r_end_u16()));
+    let (ind, n) = m.indels_u16();
+    let inside = ind[..n].iter().all(|&(p, d)| {
+        let ins = i64::from(d.min(0).unsigned_abs());
+        rs < i64::from(p) && i64::from(p) + ins < re
+    });
+    let clip = usize::from(m.r_start) + len.saturating_sub(usize::from(m.r_end_u16()));
+    let clip = u8::try_from(clip).unwrap_or(u8::MAX);
+    let sums = query_bases(m) == re - rs && usize::from(m.r_end_u16()) <= len;
+    assert!(
+        inside && sums && m.soft_clipped == clip && m.spans_slice().iter().all(|s| s.end > s.start),
+        "{ctx}: r={rs}..{re} len={len} clip={} {:?} {:?}",
+        m.soft_clipped,
+        m.spans_slice(),
+        &ind[..n]
+    );
+}
+
+/// A tile past read offset 255 (reads `> 447` bp) used to enter the merge with `r_start` clamped
+/// to 255: indels of the tile before it were dropped and every later base compared off-diagonal.
+#[test]
+fn indels_survive_stitching_past_read_offset_255() {
+    let seq = rand_seq(6_000, 0x5151);
+    let idx = index(&seq, vec![(100, 5_900)]);
+    let mut bad = Vec::new();
+    for (len, step) in [
+        (460usize, 7usize),
+        (512, 7),
+        (600, 11),
+        (800, 13),
+        (1_500, 37),
+        (2_000, 41),
+    ] {
+        for (case, off) in (30..len - 30).step_by(step).enumerate() {
+            let d = [1i8, -1, 3, -4, 13, -10][case % 6];
+            let indel_bp = usize::from(d.unsigned_abs());
+            let (at, tail) = (1_000 + off, len - off);
+            let read = if d > 0 {
+                [&seq[1_000..at], &seq[at + indel_bp..at + indel_bp + tail]].concat()
+            } else {
+                [
+                    &seq[1_000..at],
+                    &seq[5_000..5_000 + indel_bp],
+                    &seq[at..at + tail - indel_bp],
+                ]
+                .concat()
+            };
+            for (rc, r) in [(false, read.clone()), (true, revcomp(&read))] {
+                let m = align_tiled_short_read(&idx, &r, &vec![b'I'; len], &AlignConfig::default())
+                    .unwrap();
+                assert_stitch_invariants(&m, len, &format!("len={len} off={off} d={d} rc={rc}"));
+                let (ind, n) = m.indels_u16();
+                let near = usize::from(ind[0].0).abs_diff(off) <= 8;
+                // An inserted base can equal the reference base it displaces: `NM <= indel_bp`.
+                if (n, ind[0].1, m.r_start, m.soft_clipped) != (1, d, 0, 0)
+                    || !near
+                    || usize::from(m.nm()) > indel_bp
+                {
+                    bad.push((len, off, d, rc, m.nm()));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} lost: {bad:?}", bad.len());
+}
+
+/// Two indels in tiles past offset 255 are both kept, on both strands.
+#[test]
+fn two_indels_survive_stitching_past_read_offset_255() {
+    let seq = rand_seq(6_000, 0x5151);
+    let idx = index(&seq, vec![(100, 5_900)]);
+    for (a, b, tail) in [
+        (300usize, 40usize, 200usize),
+        (310, 330, 400),
+        (700, 600, 650),
+    ] {
+        // 2D after `a` bases, 1I another `b` bases later.
+        let (g1, g2) = (1_002 + a, 1_002 + a + b);
+        let ins = if seq[g2] == b'A' { b"C" } else { b"A" };
+        let read = [
+            &seq[1_000..1_000 + a],
+            &seq[g1..g2],
+            ins,
+            &seq[g2..g2 + tail],
+        ]
+        .concat();
+        for (rc, r) in [(false, read.clone()), (true, revcomp(&read))] {
+            let len = r.len();
+            let m = align_tiled_short_read(&idx, &r, &vec![b'I'; len], &AlignConfig::default())
+                .unwrap();
+            assert_stitch_invariants(&m, len, &format!("a={a} b={b} rc={rc}"));
+            let (ind, n) = m.indels_u16();
+            let got = (n, ind[0].1, ind[1].1, m.soft_clipped, m.nm());
+            assert_eq!(got, (2, 2, -1, 0, 3), "a={a} b={b} rc={rc} {ind:?}");
+        }
+    }
+}
+
+/// Random indels (0-6 per read) in unique, tandem-repeat and many-exon sequence: a stitch that
+/// cannot be placed is soft-clipped, never emitted off-diagonal.
+#[test]
+fn stitched_reads_stay_on_their_diagonal() {
+    let mut state = 0x1D1D_u64;
+    let mut below = |n: usize| {
+        state = state.wrapping_add(1);
+        usize::try_from(mix64(state) % (n as u64)).unwrap()
+    };
+    let mut seq = rand_seq(60_000, 0x7777);
+    // 20 kb of tandem repeats (1-59 bp units), 30 kb onwards in short exons.
+    let mut at = 10_000;
+    while at < 29_000 {
+        let (unit, l) = (1 + below(59), 20 + below(230));
+        (at + unit..at + unit + l).for_each(|i| seq[i] = seq[i - unit]);
+        at += unit + l + 50 + below(400);
+    }
+    let exons: Vec<(u32, u32)> = (0..90)
+        .map(|i| (30_000 + i * 330, 30_100 + i * 330))
+        .collect();
+    let idx = index(&seq, exons.clone());
+    let spliced: Vec<usize> = exons
+        .iter()
+        .flat_map(|&(s, e)| s as usize..e as usize)
+        .collect();
+    for it in 0..6_000 {
+        let len = [200usize, 250, 300, 400, 480, 512, 800, 2_000][it % 8];
+        let (k, span) = (below(7), len + 60);
+        let path: Vec<usize> = match it % 3 {
+            0 => (100..100 + span).map(|g| g + (it * 7) % 7_000).collect(),
+            1 => (10_000..10_000 + span)
+                .map(|g| g + (it * 13) % 17_000)
+                .collect(),
+            _ => spliced[(it * 5) % 6_900..][..span].to_vec(),
+        };
+        let (mut read, mut g) = (Vec::with_capacity(len + 60), 0);
+        for _ in 0..=k {
+            let run = len.div_ceil(k + 1);
+            read.extend(path[g..g + run].iter().map(|&x| seq[x]));
+            g += run + below(6);
+            (0..below(6)).for_each(|_| read.push(b"ACGT"[below(4)]));
+        }
+        read.truncate(len);
+        let r = if it % 2 == 0 { read } else { revcomp(&read) };
+        let qual = vec![b'I'; r.len()];
+        if let Some(m) = align_tiled_short_read(&idx, &r, &qual, &AlignConfig::default()) {
+            assert_stitch_invariants(&m, r.len(), &format!("it={it} k={k}"));
+            assert!(m.nm() <= 40, "it={it} k={k} nm={}", m.nm());
+        }
+    }
+}
+
 #[test]
 fn stitched_alt_alleles_count_like_single_tile_mates() {
     let seq = rand_seq(1_200, 0x9E37_79B9);

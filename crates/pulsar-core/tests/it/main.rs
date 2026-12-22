@@ -149,7 +149,7 @@ fn two_stage_radix_bin_handles_zipfian_heavy_hitters_deterministically() {
 }
 
 #[test]
-fn pulsar_hash_bucket_64b_layout_mcs_fallback_and_coroutine_parity() {
+fn pulsar_hash_bucket_64b_layout_strict_tag_and_coroutine_parity() {
     assert_eq!(size_of::<PulsarHashBucket>(), 64);
     assert_eq!(align_of::<PulsarHashBucket>(), 64);
     assert_eq!(size_of::<RefAltCacheBlock>(), 64);
@@ -169,22 +169,21 @@ fn pulsar_hash_bucket_64b_layout_mcs_fallback_and_coroutine_parity() {
 
     let index = build_hash_index_from_seeds(&seeds, 10); // 1,024 primary 64B buckets
 
-    // Query all seeds + 200 missing seeds + 20 MCS single-syncmer fallback queries (wrong strobe2_tag!)
+    // Query all seeds + 200 missing seeds + one query with the wrong strobe2 tag
     let mut queries = Vec::with_capacity(2_240);
     for &(h, s2, _, _) in &seeds {
-        queries.push(ProbeQuery::new(h, s2, true));
+        queries.push(ProbeQuery::new(h, s2));
     }
     for m in 0..200u64 {
         queries.push(ProbeQuery::new(
             m.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0xDEAD,
             9,
-            false,
         ));
     }
-    // MCS fallback: query seed[0] with wrong strobe2_tag ((s2 + 1) & 31) and allow_mcs = true
+    // Same syncmer as seed[0], other strobe2 tag: no hit
     let (h0, s2_0, coord0, _) = seeds[0];
-    let mcs_q = ProbeQuery::new(h0, (s2_0 + 1) & 31, true);
-    queries.push(mcs_q);
+    let other_strobe = ProbeQuery::new(h0, (s2_0 + 1) & 31);
+    queries.push(other_strobe);
 
     let sync_hits = probe_batch_sync(&index, &queries);
     let coro_hits = probe_batch_coroutined::<24>(&index, &queries);
@@ -202,15 +201,8 @@ fn pulsar_hash_bucket_64b_layout_mcs_fallback_and_coroutine_parity() {
             "Seed {idx} at coord {expected_coord} missing from probe results"
         );
     }
-    // Verify zero-load MCS single-syncmer fallback recovered coord0 even when strobe2 mismatched
-    assert!(
-        coro_hits
-            .last()
-            .unwrap()
-            .iter()
-            .any(|r| r.flat_coord() == coord0),
-        "Single-syncmer MCS mask fallback must recover primary syncmer hit in same 64B bucket"
-    );
+    let last = coro_hits.last().unwrap();
+    assert!(last.iter().all(|r| r.flat_coord() != coord0));
     assert!(PulsarHashRecord::EMPTY.is_empty());
 }
 
@@ -301,7 +293,7 @@ fn seed_repeat_caps_return_err_when_crossed() {
         .map(|i| (0xCAFE_BABE_1234_5678, 0, i * 8, false))
         .collect();
     let hi = build_hash_index_from_seeds(&seeds, 8);
-    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0, true);
+    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0);
     let mut out = Vec::new();
     assert_eq!(
         probe_query_checked(hi.as_view(), &q, MAX_SEED_OCCURRENCES, &mut out),

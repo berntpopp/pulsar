@@ -4,10 +4,11 @@
 //! The 64 B layout keeps 2^b buckets of 8 slots; at 3.3 seeds per bucket on `GRCh38` 59 % of its
 //! 8 GiB is empty. The dense table holds the same records in about 3.8 GiB. A probe reads the
 //! offset pair, then the run; [`probe_dense_into`] replays the bucket layout's chunking (8 or
-//! 7 + chain slots, then 7 per overflow bucket) so hits, their order, the per-chunk MCS fallback
-//! and the `max_hits` cut-off are identical.
+//! 7 + chain slots, then 7 per overflow bucket) so hits, their order and the `max_hits` cut-off are
+//! identical.
 
 use rayon::prelude::*;
+use zerocopy::FromZeros;
 
 use crate::aligner::{IndexLimitError, validate_hash_index_view_chains};
 use crate::index::{
@@ -162,95 +163,99 @@ pub(crate) fn finish_dense_hash_index_from_slabs(
     } else {
         (1usize, 1usize << bucket_bits)
     };
-    let shards: Vec<(Vec<u32>, Vec<PulsarHashRecord>)> = (0..n_shards)
-        .into_par_iter()
-        .map(|s| build_dense_shard(s, &slabs, local_buckets))
+    let raw_lens: Vec<usize> = (0..n_shards)
+        .map(|s| slabs.iter().map(|sl| sl.counts[s] as usize).sum())
         .collect();
-    drop(slabs);
-    let num_primary = 1usize << bucket_bits;
-    let mut offsets = Vec::with_capacity(num_primary + 1);
-    let mut shard_lens = Vec::with_capacity(n_shards);
-    let mut acc = 0u32;
-    for (lens, recs) in &shards {
-        for &c in lens {
-            offsets.push(acc);
-            acc = acc
-                .checked_add(c)
-                .ok_or(IndexLimitError::OverflowChainExhausted {
-                    index: u32::MAX,
-                    max: u32::MAX,
-                })?;
-        }
-        shard_lens.push(recs.len());
-    }
-    offsets.push(acc);
-    let mut records = vec![PulsarHashRecord::EMPTY; acc as usize];
+    let limit = || IndexLimitError::OverflowChainExhausted {
+        index: u32::MAX,
+        max: u32::MAX,
+    };
+    // One zeroed (untouched) table: every shard is sorted into its own slice of it, so the
+    // records never exist twice.
+    let mut records =
+        PulsarHashRecord::new_vec_zeroed(raw_lens.iter().sum()).map_err(|_| limit())?;
+    let mut offsets = vec![0u32; (1usize << bucket_bits) + 1];
     let mut slices = Vec::with_capacity(n_shards);
     let mut rest = records.as_mut_slice();
-    for len in shard_lens {
+    for &len in &raw_lens {
         let (head, tail) = core::mem::take(&mut rest).split_at_mut(len);
         slices.push(head);
         rest = tail;
     }
-    shards
-        .into_par_iter()
+    let kept_lens: Vec<usize> = offsets[..1usize << bucket_bits]
+        .par_chunks_mut(local_buckets)
         .zip(slices)
-        .for_each(|((_, recs), dst)| dst.copy_from_slice(&recs));
+        .enumerate()
+        .map(|(s, (counts, dst))| fill_dense_shard(s, &slabs, counts, dst))
+        .collect();
+    drop(slabs);
+    // Close the gaps left by the repeat cap.
+    let (mut src, mut dst) = (0usize, 0usize);
+    for (raw, kept) in raw_lens.into_iter().zip(kept_lens) {
+        if src != dst {
+            records.copy_within(src..src + kept, dst);
+        }
+        (src, dst) = (src + raw, dst + kept);
+    }
+    records.truncate(dst);
+    records.shrink_to_fit();
+    let mut acc = 0u32;
+    for o in &mut offsets {
+        let c = core::mem::replace(o, acc);
+        acc = acc.checked_add(c).ok_or_else(limit)?;
+    }
     Ok(DenseHashIndex { offsets, records })
 }
 
-fn build_dense_shard(
+/// Counting-sort shard `s` of `slabs` by bucket into `dst` (stable, slab order), then apply the
+/// repeat cap in place. `counts` (zeroed) receives the kept records per bucket; returns their sum.
+fn fill_dense_shard(
     s: usize,
     slabs: &[SeedShardSlab],
-    local_buckets: usize,
-) -> (Vec<u32>, Vec<PulsarHashRecord>) {
-    let tot: usize = slabs.iter().map(|sl| sl.counts[s] as usize).sum();
-    if tot == 0 {
-        return (vec![0u32; local_buckets], Vec::new());
+    counts: &mut [u32],
+    dst: &mut [PulsarHashRecord],
+) -> usize {
+    let runs = || {
+        slabs.iter().map(move |sl| {
+            let st = sl.offsets[s] as usize;
+            let end = st + (sl.counts[s] as usize);
+            (&sl.local_b[st..end], &sl.records[st..end])
+        })
+    };
+    for &b in runs().flat_map(|(local_b, _)| local_b) {
+        counts[usize::from(b)] += 1;
     }
-    let mut counts = vec![0u32; local_buckets];
-    for sl in slabs {
-        let st = sl.offsets[s] as usize;
-        let end = st + (sl.counts[s] as usize);
-        for &b in &sl.local_b[st..end] {
-            counts[usize::from(b)] += 1;
+    let mut cursor = Vec::with_capacity(counts.len());
+    let mut acc = 0u32;
+    for &c in counts.iter() {
+        cursor.push(acc);
+        acc += c;
+    }
+    for (local_b, recs) in runs() {
+        for (&b, &rec) in local_b.iter().zip(recs) {
+            let cur = &mut cursor[usize::from(b)];
+            dst[*cur as usize] = rec;
+            *cur += 1;
         }
     }
-    let mut csr_off = Vec::with_capacity(local_buckets + 1);
-    let mut acc = 0usize;
-    for &c in &counts {
-        csr_off.push(acc);
-        acc += c as usize;
+    if counts.iter().all(|&c| c as usize <= MAX_TAG_REPEAT_COPIES) {
+        return dst.len();
     }
-    csr_off.push(acc);
-    let mut cursor = csr_off[..local_buckets].to_vec();
-    let mut sorted = vec![PulsarHashRecord::EMPTY; acc];
-    for sl in slabs {
-        let st = sl.offsets[s] as usize;
-        let end = st + (sl.counts[s] as usize);
-        for (&b, &rec) in sl.local_b[st..end].iter().zip(&sl.records[st..end]) {
-            let idx = usize::from(b);
-            sorted[cursor[idx]] = rec;
-            cursor[idx] += 1;
-        }
-    }
-    let has_heavy = counts.iter().any(|&c| c as usize > MAX_TAG_REPEAT_COPIES);
-    if !has_heavy {
-        return (counts, sorted);
-    }
-    let mut out = Vec::with_capacity(acc);
+    let (mut read, mut write) = (0usize, 0usize);
     let mut capped = Vec::new();
-    for (b, len_slot) in counts.iter_mut().enumerate() {
-        let raw = &sorted[csr_off[b]..csr_off[b + 1]];
-        if raw.len() > MAX_TAG_REPEAT_COPIES {
-            let _ = try_cap_high_copy_tag_repeats(raw, &mut capped);
-            *len_slot = u32::try_from(capped.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&capped);
+    for count in counts {
+        let run = read..read + *count as usize;
+        read = run.end;
+        if run.len() > MAX_TAG_REPEAT_COPIES {
+            let _ = try_cap_high_copy_tag_repeats(&dst[run], &mut capped);
+            dst[write..write + capped.len()].copy_from_slice(&capped);
+            *count = u32::try_from(capped.len()).unwrap_or(u32::MAX);
         } else {
-            out.extend_from_slice(raw);
+            dst.copy_within(run, write);
         }
+        write += *count as usize;
     }
-    (counts, out)
+    write
 }
 
 #[cfg(test)]
@@ -261,7 +266,7 @@ mod tests {
     #[test]
     fn finish_dense_from_slabs_matches_bucket_roundtrip() {
         // Test both unsharded (bucket_bits = 8) and sharded (bucket_bits = 17) paths with
-        // single hits, multi-hit collisions (> 8 per bucket), and repeat capping (> 12 copies).
+        // single hits, multi-hit collisions (> 8 per bucket), and repeat capping (> 34 copies).
         for (bucket_bits, sharded) in [(8u32, false), (17u32, true)] {
             let mask = (1usize << bucket_bits) - 1;
             let local_bits = if sharded {
@@ -280,10 +285,11 @@ mod tests {
                 let h = (u64::from(i) << 20) | 7;
                 seeds.push((h, (i & 7) as u8, 10_000 + i, false));
             }
-            // Force repeat capping > MAX_TAG_REPEAT_COPIES (identical hash + tag).
-            let rep_h = (0x55AAu64 << 20) | 0x13;
-            for i in 0u32..20 {
-                seeds.push((rep_h, 3, 20_000 + i, (i & 1) != 0));
+            // Force repeat capping > MAX_TAG_REPEAT_COPIES (identical hash + tag) in several
+            // buckets and shards, so later runs move down over the gaps the cap leaves.
+            for i in 0u32..240 {
+                let rep_h = ((u64::from(i & 3) * 0x5AA5) << 34) | (0x13 << 9);
+                seeds.push((rep_h, 3, 20_000 + i, (i & 4) != 0));
             }
             let mid = seeds.len() >> 1;
             let make_slabs = || {
@@ -300,6 +306,7 @@ mod tests {
             .expect("dense from buckets");
             let direct = finish_dense_hash_index_from_slabs(make_slabs(), bucket_bits, sharded)
                 .expect("direct dense index");
+            assert_eq!(direct.records.len(), 500 + 14 + 4 * MAX_TAG_REPEAT_COPIES);
             assert_eq!(direct.offsets, via_buckets.offsets);
             assert_eq!(direct.records, via_buckets.records);
         }

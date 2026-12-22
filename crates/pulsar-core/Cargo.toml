@@ -13,7 +13,7 @@ rand_chacha.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-zerocopy = { version = "0.8", features = ["derive"] }
+zerocopy = { version = "0.8", features = ["alloc", "derive"] }
 
 [dev-dependencies]
 serde_json.workspace = true

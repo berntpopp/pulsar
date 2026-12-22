@@ -37,7 +37,6 @@ pub const OPCODE_MASK: u64 = 0xFF00_0000;
 pub const OPCODE_EMPTY: u64 = 0xF000_0000;
 pub const OPCODE_CHAIN_BLOOM32: u64 = 0xF400_0000;
 pub const FULL_TAG_MASK: u64 = 0xFFFF_FFFC_0000_0000;
-pub const MCS_TAG_MASK: u64 = 0xFFFF_FF80_0000_0000;
 
 /// 64-bit multiplexed seed/control record inside a `PulsarHashBucket`.
 #[repr(transparent)]
@@ -262,20 +261,19 @@ pub struct ProbeQuery {
     pub hash: u64,
     pub query_tag_word: u64,
     pub bloom_bit: u8,
-    pub allow_mcs_fallback: bool,
 }
 
 impl ProbeQuery {
-    /// Build a `ProbeQuery` from a 64-bit syncmer hash and 5-bit `strobe2` tag.
+    /// Build a `ProbeQuery` from a 64-bit syncmer hash and 5-bit `strobe2` tag (`0` in every
+    /// seed the aligners write; the `.pidx` record layout keeps the field).
     #[inline]
     #[must_use]
-    pub const fn new(hash: u64, strobe2: u8, allow_mcs_fallback: bool) -> Self {
+    pub const fn new(hash: u64, strobe2: u8) -> Self {
         let tag25 = (hash >> 9) & 0x01FF_FFFF;
         Self {
             hash,
             query_tag_word: (tag25 << 39) | (((strobe2 & 31) as u64) << 34),
             bloom_bit: (tag25 & 31) as u8,
-            allow_mcs_fallback,
         }
     }
 

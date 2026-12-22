@@ -16,7 +16,7 @@ use crate::aligner_verify::{
     is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
     top_virtual_diagonals, verify_genomic_candidate, verify_virtual_candidate,
 };
-use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
+use crate::binning::{BinningConfig, BucketWorkUnit, sort_into_work_units};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
 use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
@@ -256,7 +256,7 @@ pub fn align_paired_batch(
         extract_fragment_sort_key(r1, r2, u32::try_from(i).unwrap_or(u32::MAX))
     };
     let keys: Vec<BucketSortKey> = pairs.par_iter().enumerate().map(key_fn).collect();
-    let binned = two_stage_radix_bin(&keys, BinningConfig::default());
+    let binned = sort_into_work_units(keys, BinningConfig::default());
     let threads = rayon::current_num_threads().max(1);
     let chunk_len = binned.work_units.len().div_ceil(threads * 4).max(1);
     let shard_results: Vec<WorkerOut> = binned
