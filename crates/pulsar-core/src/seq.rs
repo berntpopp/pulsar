@@ -283,18 +283,6 @@ pub fn extract_fragment_sort_key(
     }
 }
 
-/// Extract all quality-gated centered open 2-bit syncmers (`k = 21, s = 15, t = 4`) from a read.
-#[must_use]
-pub fn extract_2bit_syncmers(read: &PackedRead2Bit) -> Vec<Syncmer2Bit> {
-    let len = usize::from(read.len);
-    if len < SYNCMER_K {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity((len - SYNCMER_K + 1).div_ceil(3));
-    extract_2bit_syncmers_into(read, &mut out);
-    out
-}
-
 /// Zero-allocation rolling 2-bit open syncmer extractor appending into reusable `out`.
 pub fn extract_2bit_syncmers_into(read: &PackedRead2Bit, out: &mut Vec<Syncmer2Bit>) {
     out.clear();
