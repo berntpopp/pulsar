@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use pulsar_core::aligner::IndexedChrom;
+use pulsar_core::aligner::{IndexContig, IndexedChrom};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
@@ -37,6 +38,17 @@ impl ContigView for FastaContig {
     }
 }
 
+impl ContigView for IndexContig {
+    #[inline]
+    fn contig_name(&self) -> &str {
+        &self.name
+    }
+    #[inline]
+    fn contig_seq(&self) -> &[u8] {
+        &self.seq
+    }
+}
+
 impl ContigView for IndexedChrom {
     #[inline]
     fn contig_name(&self) -> &str {
@@ -55,7 +67,7 @@ impl ContigView for IndexedChrom {
 /// Read all contigs from a plain or `.gz` FASTA file, normalizing bases to uppercase ASCII.
 ///
 /// # Errors
-/// Returns [`IoError`] on file I/O failure or malformed FASTA header.
+/// Returns [`IoError`] on file I/O failure, a malformed FASTA header, or an empty or repeated contig.
 pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = Vec::with_capacity(256);
@@ -108,13 +120,30 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
     if let Some(last) = contigs.last_mut() {
         last.seq.shrink_to_fit();
     }
-    if contigs.is_empty() {
-        return Err(IoError::Parse {
+    match contig_error(&contigs) {
+        Some(detail) => Err(IoError::Parse {
             path: path.to_path_buf(),
-            detail: "FASTA file contains no contigs".to_owned(),
-        });
+            detail,
+        }),
+        None => Ok(contigs),
     }
-    Ok(contigs)
+}
+
+/// Why the contigs cannot be written as a SAM header: `SN` must be unique and `LN` at least 1.
+fn contig_error(contigs: &[FastaContig]) -> Option<String> {
+    if contigs.is_empty() {
+        return Some("FASTA file contains no contigs".to_owned());
+    }
+    let mut seen = FxHashSet::default();
+    contigs.iter().find_map(|c| {
+        if !seen.insert(c.name.as_str()) {
+            Some(format!("two contigs are named '{}'", c.name))
+        } else if c.seq.is_empty() {
+            Some(format!("contig '{}' has no sequence", c.name))
+        } else {
+            None
+        }
+    })
 }
 
 #[inline]
@@ -127,4 +156,25 @@ pub(crate) fn trim_ascii_end(mut buf: &[u8]) -> &[u8] {
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IO-14: both gave an invalid SAM header (`SN` twice, `LN:0`).
+    #[test]
+    fn repeated_and_empty_contigs_are_refused() {
+        let p = std::env::temp_dir().join(format!("pulsar_fa_{}.fa", std::process::id()));
+        for (text, want) in [
+            (">a\nAC\n>a x\nGT\n", "two contigs are named 'a'"),
+            (">a\nAC\n>b\n>c\nGT\n", "contig 'b' has no sequence"),
+            ("\n", "contains no contigs"),
+        ] {
+            let _ = std::fs::write(&p, text);
+            let err = read_fasta(&p).err().map(|e| e.to_string());
+            assert!(err.is_some_and(|e| e.contains(want)), "{want}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
 }

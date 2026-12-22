@@ -89,6 +89,7 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
             "duplicate sample name '{dup}'"
         )));
     }
+    crate::align_args::check_cohort_paths(&samples, &out, &[".aberrant.tsv", ".latent_q.tsv"])?;
     Ok(OutriderArgs {
         samples,
         out,

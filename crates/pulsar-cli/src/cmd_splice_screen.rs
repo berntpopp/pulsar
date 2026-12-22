@@ -100,6 +100,8 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
     if let Some((dup, _)) = samples.iter().chain(&panel).find(|(n, _)| !names.insert(n)) {
         return invalid(format!("duplicate sample name '{dup}'"));
     }
+    let inputs = samples.iter().chain(&panel);
+    crate::align_args::check_cohort_paths(inputs, &out, &[".samples.tsv"])?;
     Ok(SpliceScreenArgs {
         samples,
         panel,
@@ -428,7 +430,7 @@ fn with_output<T>(
     path: &Path,
     body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
 ) -> io::Result<T> {
-    let partial = PartialFile::for_output(path);
+    let partial = PartialFile::for_output(path)?;
     let file = RetryIo::new(fs::File::create(
         partial.as_ref().map_or(path, PartialFile::path),
     )?);

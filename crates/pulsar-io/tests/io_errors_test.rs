@@ -63,6 +63,36 @@ fn open_maybe_gzip_reads_plain_short_and_multi_member_gzip_files() -> io::Result
     Ok(())
 }
 
+/// IO-14, P10: zero padding after the last member is fine (as for `gzip -t`); other trailing
+/// bytes, a cut member and an empty `.gz` are not.
+#[test]
+fn gzip_padding_is_accepted_and_damaged_or_empty_gz_files_are_not() -> io::Result<()> {
+    let p = tmp("pad.gz");
+    let good = [gz(b"first\n")?, gz(b"second\n")?].concat();
+    for zeros in [1, 9, 10, 512, 300_000] {
+        fs::write(&p, [&good[..], &vec![0; zeros]].concat())?;
+        assert_eq!(
+            read_all(&p).ok().as_deref(),
+            Some("first\nsecond\n"),
+            "{zeros}"
+        );
+    }
+    let garbage = [&good[..], &[0, 0, 7]].concat();
+    for bad in [
+        &garbage[..],
+        &[&good[..], b"x"].concat(),
+        &good[..good.len() - 3],
+        b"",
+        b"\x1f",
+    ] {
+        fs::write(&p, bad)?;
+        assert!(read_all(&p).is_err(), "{} bytes", bad.len());
+    }
+    fs::write(&p, "plain text\n")?; // wrongly named, but complete
+    assert_eq!(read_all(&p).ok().as_deref(), Some("plain text\n"));
+    fs::remove_file(&p)
+}
+
 #[test]
 fn open_maybe_gzip_errors_name_the_path() {
     let missing = tmp("does_not_exist.vcf");

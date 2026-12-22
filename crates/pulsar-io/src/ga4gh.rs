@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fasta::ContigView;
 pub use crate::fastq::{FastqPair, read_fastq_pairs};
+use crate::pidx_meta::split_section;
 
 /// `SHA-512` round constants from FIPS 180-4.
 #[rustfmt::skip]
@@ -163,13 +164,7 @@ pub fn split_sq_curies_meta(meta: &[u8]) -> (&[u8], Option<SqCurieRecords>) {
 }
 
 fn parse_sq_trailer(meta: &[u8]) -> Option<(&[u8], SqCurieRecords)> {
-    let (rest, magic) = meta.split_last_chunk::<8>()?;
-    if magic != PIDX_SQ_MAGIC {
-        return None;
-    }
-    let (rest, len) = rest.split_last_chunk::<8>()?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
-    let (head, mut sec) = rest.split_at_checked(rest.len().checked_sub(len)?)?;
+    let (head, mut sec) = split_section(meta, *PIDX_SQ_MAGIC)?;
     let mut out = Vec::new();
     while let Some((ln, tail)) = sec.split_first_chunk::<8>() {
         let (&n, tail) = tail.split_first()?;
@@ -229,35 +224,51 @@ pub fn normalize_vcf_allele(
     (pos_0b, r, a)
 }
 
-/// Extract the read-group identifier (`ID:<id>`) from an `@RG` line or tag specification.
+/// `--rg` as a header line: `@RG` and tab-separated tags. Accepts tabs, literal `\\t` or, when there
+/// are neither, spaces before each `XX:` tag (`ID:a SM:b DS:two words`), with or without `@RG`.
 #[must_use]
-pub fn extract_rg_id(read_group: &str) -> Option<String> {
-    read_group
-        .replace("\\t", "\t")
+pub fn normalize_rg_line(read_group: &str) -> String {
+    let mut line = read_group.trim().replace("\\t", "\t");
+    if !line.contains('\t') {
+        let is_tag = |w: &str| {
+            let b = w.as_bytes();
+            b.len() > 2
+                && b[0].is_ascii_alphabetic()
+                && b[1].is_ascii_alphanumeric()
+                && b[2] == b':'
+        };
+        let words = line.split(' ').filter(|w| !w.is_empty());
+        line = words.fold(String::new(), |mut out, w| {
+            if !out.is_empty() {
+                out.push(if is_tag(w) { '\t' } else { ' ' });
+            }
+            out + w
+        });
+    }
+    if !line.starts_with("@RG\t") {
+        line.insert_str(0, "@RG\t");
+    }
+    line
+}
+
+fn rg_tag(read_group: &str, tag: &str) -> Option<String> {
+    normalize_rg_line(read_group)
         .split('\t')
-        .find_map(|tok| tok.strip_prefix("ID:").map(str::trim))
-        .filter(|id| !id.is_empty())
+        .find_map(|tok| tok.strip_prefix(tag).map(str::trim))
+        .filter(|v| !v.is_empty())
         .map(str::to_owned)
 }
 
-/// Extract the sample name (`SM:<sample>`) from an `@RG` line or tag specification.
-///
-/// Accepts tab-delimited (`@RG\tID:S1\tSM:PROBAND_1`), literal-escaped (`ID:S1\tSM:PROBAND_1`),
-/// or space-delimited (`ID:S1 SM:PROBAND_1`) tag strings.
+/// The read-group identifier (`ID:<id>`) of an `@RG` line in any form of [`normalize_rg_line`].
+#[must_use]
+pub fn extract_rg_id(read_group: &str) -> Option<String> {
+    rg_tag(read_group, "ID:")
+}
+
+/// The sample name (`SM:<sample>`) of an `@RG` line in any form of [`normalize_rg_line`].
 #[must_use]
 pub fn extract_rg_sample(read_group: &str) -> Option<String> {
-    let norm = read_group.replace("\\t", "\t");
-    let from_tabs = norm
-        .split('\t')
-        .find_map(|tok| tok.strip_prefix("SM:").map(str::trim))
-        .filter(|sm| !sm.is_empty());
-    from_tabs
-        .or_else(|| {
-            norm.split_whitespace()
-                .find_map(|tok| tok.strip_prefix("SM:"))
-                .filter(|sm| !sm.is_empty())
-        })
-        .map(str::to_owned)
+    rg_tag(read_group, "SM:")
 }
 
 /// Format `GA4GH` `SAM` v1.6 header with optional `@RG` and single merged `@PG` line.
@@ -283,11 +294,8 @@ pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
             c.contig_seq().len()
         );
     }
-    if let Some(rg) = read_group.map(str::trim).filter(|s| !s.is_empty()) {
-        let norm = rg.replace("\\t", "\t");
-        let is_hdr = norm.starts_with("@RG\t");
-        let pfx = if is_hdr { "" } else { "@RG\t" };
-        let _ = writeln!(out, "{pfx}{norm}");
+    if let Some(rg) = read_group.filter(|s| !s.trim().is_empty()) {
+        let _ = writeln!(out, "{}", normalize_rg_line(rg));
     }
     match command_line.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cl) if cl.starts_with("@PG\t") => _ = writeln!(out, "{cl}"),
@@ -855,6 +863,17 @@ mod tests {
             Some("PROBAND_1")
         );
         assert_eq!(extract_rg_sample("ID:S1\tPL:ILLUMINA"), None);
+        // IO-14: the header, the `RG:Z` tags and the sample name read the space form alike.
+        let line = "@RG\tID:a\tSM:b\tDS:two words";
+        for form in [
+            line,
+            "ID:a SM:b DS:two words",
+            "@RG ID:a  SM:b DS:two words",
+        ] {
+            assert_eq!(normalize_rg_line(form), line, "{form}");
+            assert_eq!(extract_rg_id(form).as_deref(), Some("a"), "{form}");
+        }
+        assert_eq!(extract_rg_id("ID:a b\tSM:s").as_deref(), Some("a b"));
         assert_eq!(extract_rg_sample("ID:S1\tSM:   "), None);
     }
 
