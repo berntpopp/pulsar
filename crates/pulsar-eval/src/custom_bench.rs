@@ -14,8 +14,7 @@ use pulsar_core::aligner::{
     VariantSplicedIndex, align_pair_mates, align_tiled_short_read,
 };
 use pulsar_core::coverage::{
-    CoverageAccumulator, build_disjoint_exons, format_bedgraph, format_disjoint_exon_tsv,
-    format_region_coverage_tsv,
+    CoverageAccumulator, build_disjoint_exons, format_disjoint_exon_tsv, format_region_coverage_tsv,
 };
 use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::{FragmentReads, QcAccumulator};
@@ -816,7 +815,7 @@ fn write_monorail_coverage_and_qc(
     q_txs: &[QuantTranscript],
     (cov_acc, qc_acc): FinishedAccumulators,
 ) -> Result<(), EvalError> {
-    let Some(c) = cov_acc else {
+    let Some(mut c) = cov_acc else {
         return Ok(());
     };
     let chr_names: Vec<&str> = index.chroms.iter().map(|ch| ch.name.as_str()).collect();
@@ -829,10 +828,11 @@ fn write_monorail_coverage_and_qc(
     } else {
         Vec::new()
     };
-    let cov = c.finish(&disjoint, spec.out_bedgraph.is_some());
     if let Some(bg_p) = &spec.out_bedgraph {
-        write_text_file(bg_p, &format_bedgraph(&cov.bedgraph, &chr_names))?;
+        stream_text_file(bg_p, |w| c.write_bedgraph(&chr_names, w))?;
     }
+    let contig_lens: Vec<usize> = index.chroms.iter().map(|ch| ch.ref_seq.len()).collect();
+    let cov = c.finish(&disjoint, &contig_lens);
     if let Some(ex_p) = &spec.out_exon_counts {
         write_text_file(
             ex_p,

@@ -100,6 +100,7 @@ fn coalesce_intervals(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 pub(crate) fn build_chrom_region_targets(
     exons: &[&DisjointExonInterval],
+    contig_len: u32,
 ) -> (Vec<RegionTarget>, Vec<(u32, u32, usize)>) {
     let mut by_gene = GeneChromMap::new();
     let mut all_exons = Vec::with_capacity(exons.len());
@@ -137,7 +138,7 @@ pub(crate) fn build_chrom_region_targets(
             }
         }
         let dog = match strand {
-            SpliceStrand::Forward => Some((ge, ge.saturating_add(4_000))),
+            SpliceStrand::Forward => Some((ge, ge.saturating_add(4_000).min(contig_len).max(ge))),
             SpliceStrand::Reverse => Some((gs.saturating_sub(4_000), gs)),
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => None,
         };
