@@ -31,7 +31,9 @@ const DIM: usize = MAX_Q + 1;
 pub const ROUNDS: usize = 15;
 const TOL: f64 = 1e-4;
 /// Ridge on the decoder and latent coordinates (numerical stability and scale balance only).
-const RIDGE: f64 = 1e-6;
+pub(crate) const RIDGE: f64 = 1e-6;
+/// Fisher steps of the latent scores of a sample outside the fit.
+const PROJECT_STEPS: usize = 25;
 const HALVINGS: usize = 8;
 const LN_MU: (f64, f64) = (-20.0, 25.0);
 /// Genes per block of the deterministic parallel Gram reduction.
@@ -110,17 +112,17 @@ fn nll_mu(k: f64, ln_mu: f64, theta: f64) -> f64 {
     (k + theta) * fmath::ln(theta + fmath::exp(ln_mu)) - k * ln_mu
 }
 
-fn penalised<O: GlmObs>(beta: &[f64], ridge_dims: usize, obs: &[O]) -> f64 {
-    let pen = 0.5 * RIDGE * beta[..ridge_dims].iter().map(|v| v * v).sum::<f64>();
+fn penalised<O: GlmObs>(beta: &[f64], (ridge_dims, ridge): (usize, f64), obs: &[O]) -> f64 {
+    let pen = 0.5 * ridge * beta[..ridge_dims].iter().map(|v| v * v).sum::<f64>();
     obs.iter()
         .map(|o| o.nll(dot(o.x(), beta) + o.off()))
         .sum::<f64>()
         + pen
 }
 
-/// One Fisher-scoring step of `beta` (ridge on its first `ridge_dims` entries), halved until the
-/// penalised loss decreases (kept unchanged if it never does).
-pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge_dims: usize, obs: &[O]) {
+/// One Fisher-scoring step of `beta` (`ridge = (dims, weight)` on its first `dims` entries), halved
+/// until the penalised loss decreases (kept unchanged if it never does).
+pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge: (usize, f64), obs: &[O]) {
     let dim = beta.len();
     let (mut info, mut score) = ([[0.0_f64; DIM]; DIM], [0.0_f64; DIM]);
     for o in obs {
@@ -133,18 +135,18 @@ pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge_dims: usize, obs: &
             }
         }
     }
-    for (i, (row, sc)) in info.iter_mut().zip(&mut score).take(ridge_dims).enumerate() {
-        row[i] += RIDGE;
-        *sc -= RIDGE * beta[i];
+    for (i, (row, sc)) in info.iter_mut().zip(&mut score).take(ridge.0).enumerate() {
+        row[i] += ridge.1;
+        *sc -= ridge.1 * beta[i];
     }
     let step = solve_ridge_qxq(info, score, dim);
-    let base = penalised(beta, ridge_dims, obs);
+    let base = penalised(beta, ridge, obs);
     let (mut frac, mut trial) = (1.0, [0.0_f64; DIM]);
     for _ in 0..HALVINGS {
         for (dst, (&old, &st)) in trial[..dim].iter_mut().zip(beta.iter().zip(&step)) {
             *dst = old + frac * st;
         }
-        if penalised(&trial[..dim], ridge_dims, obs) < base {
+        if penalised(&trial[..dim], ridge, obs) < base {
             beta.copy_from_slice(&trial[..dim]);
             return;
         }
@@ -266,7 +268,7 @@ fn update_decoder(m: &mut Model, counts: &[Vec<f64>]) {
                 let mut beta = [0.0_f64; DIM];
                 beta[..dq].copy_from_slice(d);
                 beta[dq] = b;
-                fisher_step(&mut beta[..=dq], dq, obs);
+                fisher_step(&mut beta[..=dq], (dq, RIDGE), obs);
                 (beta[..dq].to_vec(), beta[dq])
             },
         )
@@ -291,7 +293,7 @@ fn update_latent(m: &mut Model, counts: &[Vec<f64>]) {
                 })
                 .collect();
             let mut beta = model.h[s].clone();
-            fisher_step(&mut beta, q, &obs);
+            fisher_step(&mut beta, (q, RIDGE), &obs);
             beta
         })
         .collect();
@@ -348,7 +350,94 @@ pub fn fit_nb_autoencoder(counts: &[Vec<f64>], sf: &[f64], q: usize) -> NbAeFit 
     fit_with(counts, sf, q, fit_nb_theta)
 }
 
+/// As [`fit_nb_autoencoder`] on the samples not in `left_out`; the means of the left-out samples
+/// come from their own latent scores under the model of the others.
+#[must_use]
+pub(crate) fn fit_nb_autoencoder_without(
+    counts: &[Vec<f64>],
+    sf: &[f64],
+    q: usize,
+    left_out: &[usize],
+) -> NbAeFit {
+    if left_out.is_empty() {
+        return fit_nb_autoencoder(counts, sf, q);
+    }
+    let keep: Vec<usize> = (0..sf.len()).filter(|s| !left_out.contains(s)).collect();
+    let (sub, sub_sf) = (
+        columns(counts, &keep),
+        keep.iter().map(|&s| sf[s]).collect::<Vec<_>>(),
+    );
+    let (m, rounds) = fit_model(&sub, &sub_sf, q, fit_nb_theta);
+    let projected: Vec<Vec<f64>> = (left_out.par_iter())
+        .map(|&s| project_sample(&m, counts, s, fmath::ln(sf[s])))
+        .collect();
+    let mu = (0..counts.len())
+        .map(|g| {
+            let mut row = vec![0.0; sf.len()];
+            for (&s, v) in keep.iter().zip(gene_mu(&m, g)) {
+                row[s] = v;
+            }
+            for (&s, v) in left_out.iter().zip(&projected) {
+                row[s] = v[g];
+            }
+            row
+        })
+        .collect();
+    NbAeFit {
+        mu,
+        theta: m.theta,
+        rounds,
+    }
+}
+
+/// The columns (samples) `keep` of `counts[gene][sample]`.
+pub(crate) fn columns(counts: &[Vec<f64>], keep: &[usize]) -> Vec<Vec<f64>> {
+    let pick = |row: &Vec<f64>| keep.iter().map(|&s| row[s]).collect();
+    counts.iter().map(pick).collect()
+}
+
+/// Means of sample `s`, not in the fit of `m`: latent scores by Fisher scoring from zero, with the
+/// spread of the fitted samples' scores as prior.
+fn project_sample(m: &Model, counts: &[Vec<f64>], s: usize, ln_sf: f64) -> Vec<f64> {
+    let obs: Vec<Obs<'_>> = (0..counts.len())
+        .map(|g| Obs {
+            x: &m.d[g],
+            off: m.b[g] + ln_sf,
+            k: counts[g][s],
+            theta: m.theta[g],
+        })
+        .collect();
+    let h = project_scores(&m.h, &obs);
+    (obs.iter())
+        .map(|o| fmath::exp((o.off + dot(&h, o.x)).clamp(LN_MU.0, LN_MU.1)))
+        .collect()
+}
+
+/// Latent scores of a sample outside the fit from its observations, with a normal prior of the
+/// spread of the fitted samples' `latent` scores.
+#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+pub(crate) fn project_scores<O: GlmObs>(latent: &[Vec<f64>], obs: &[O]) -> Vec<f64> {
+    let q = latent.first().map_or(0, Vec::len);
+    let spread = (0..q)
+        .map(|c| latent.iter().map(|h| h[c] * h[c]).sum::<f64>() / latent.len() as f64)
+        .fold(0.0, f64::max);
+    let mut h = vec![0.0; q];
+    for _ in 0..PROJECT_STEPS {
+        fisher_step(&mut h, (q, 1.0 / spread.max(1e-9)), obs);
+    }
+    h
+}
+
 fn fit_with(counts: &[Vec<f64>], sf: &[f64], q: usize, theta_fit: ThetaFit) -> NbAeFit {
+    let (m, rounds) = fit_model(counts, sf, q, theta_fit);
+    NbAeFit {
+        mu: (0..counts.len()).map(|g| gene_mu(&m, g)).collect(),
+        theta: m.theta,
+        rounds,
+    }
+}
+
+fn fit_model(counts: &[Vec<f64>], sf: &[f64], q: usize, theta_fit: ThetaFit) -> (Model, usize) {
     let q = q.min(MAX_Q).min(sf.len().saturating_sub(2)).max(1);
     let mut m = init_model(counts, sf, q);
     update_theta(&mut m, counts, theta_fit);
@@ -365,12 +454,7 @@ fn fit_with(counts: &[Vec<f64>], sf: &[f64], q: usize, theta_fit: ThetaFit) -> N
             break;
         }
     }
-    let mu = (0..counts.len()).map(|g| gene_mu(&m, g)).collect();
-    NbAeFit {
-        mu,
-        theta: m.theta,
-        rounds,
-    }
+    (m, rounds)
 }
 
 #[cfg(test)]

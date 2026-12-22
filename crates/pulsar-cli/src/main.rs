@@ -11,6 +11,7 @@ mod cmd_align;
 mod cmd_align_fusion;
 mod cmd_outrider;
 mod cmd_splice_screen;
+mod cohort_out;
 mod provenance;
 
 use pulsar_core::config::PulsarConfig;

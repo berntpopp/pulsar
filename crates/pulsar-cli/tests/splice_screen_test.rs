@@ -373,3 +373,43 @@ fn cli_splice_screen_errors_name_the_bad_spec_and_the_bad_table() {
     assert!(!ok && err.contains(&bad.display().to_string()), "{err}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_splice_screen_calls_a_private_junction_and_flags_an_empty_sample() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_private_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let mut specs = write_noisy_cohort(&tmp, 100, 60);
+    // Junction 1 kb upstream of the others: 60 of 70 reads in S005, no split read elsewhere.
+    for s in 0..100 {
+        let path = tmp.join(format!("S{s:03}.fraser.tsv"));
+        let (split, unsplit) = if s == 5 { (60, 10) } else { (0, 70) };
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = writeln!(
+            text,
+            "S{s:03}\tchr1\t9000\t9500\t+\t{split}\t{unsplit}\t70\t{:.6}",
+            f64::from(split) / 70.0
+        );
+        let _ = fs::write(&path, text);
+    }
+    // S007: a header-only table.
+    let head = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n";
+    let _ = fs::write(tmp.join("S007.fraser.tsv"), head);
+    // The output directory is created.
+    let out = tmp.join("new/dir/o.tsv");
+    let mut args = vec![String::from("-o"), out.display().to_string()];
+    args.append(&mut specs);
+    let (ok, err) = run_screen(&args);
+    assert!(ok, "{err}");
+    assert!(err.contains("sample 'S007' is NO_DATA"), "{err}");
+    let calls = fs::read_to_string(&out).unwrap_or_default();
+    let private = |l: &str| l.starts_with("S005\tchr1\t9000\t9500\t+\t60\t70\t");
+    assert!(calls.lines().any(private), "{calls}");
+    let summary = fs::read_to_string(tmp.join("new/dir/o.tsv.samples.tsv")).unwrap_or_default();
+    assert!(
+        summary.starts_with("sample\tcalls\tqc\ttested\n"),
+        "{summary}"
+    );
+    assert!(summary.contains("\nS007\t0\tNO_DATA\t0\n"), "{summary}");
+    assert!(summary.contains("\nS005\t1\tPASS\t61\n"), "{summary}");
+    let _ = fs::remove_dir_all(&tmp);
+}

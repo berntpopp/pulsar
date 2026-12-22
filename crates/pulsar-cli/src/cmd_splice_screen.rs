@@ -20,19 +20,18 @@ use pulsar_core::splicing::{
     BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
     PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
 };
-use pulsar_core::splicing_ae::SpliceAeConfig;
+use pulsar_core::splicing_ae_screen::SpliceAeConfig;
 use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::{PartialFile, write_output};
 use pulsar_io::retry_io::RetryIo;
 
+use crate::cohort_out::{MIN_COHORT, check_output, file_err};
 use crate::{CliError, next_arg_path, next_parsed};
 
 #[path = "cmd_splice_screen_ae.rs"]
 mod ae;
 use ae::{bb_ae_opts, bb_ae_prepare, bb_ae_write};
 
-/// Smallest cohort (reported + panel) that gets any output; below it the null is uncalibrated.
-const MIN_RANK_N: usize = 25;
 /// Smallest cohort whose FDR calls are calibrated (H14 on the LOO null: calls inflate below 100).
 const MIN_CALL_N: usize = 100;
 /// Samples with more calls than this are flagged `FAIL` in `<out>.samples.tsv`.
@@ -112,11 +111,11 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
 
 pub(crate) fn screen_mode(n: usize) -> Result<Mode, CliError> {
     match n {
-        0..MIN_RANK_N => Err(CliError::InvalidArgs(format!(
-            "splice-screen needs >= {MIN_RANK_N} samples (got {n}); add reference samples with \
+        0..MIN_COHORT => Err(CliError::InvalidArgs(format!(
+            "splice-screen needs >= {MIN_COHORT} samples (got {n}); add reference samples with \
              --panel <sample>=<fraser.tsv> (they join the background but are not reported)"
         ))),
-        MIN_RANK_N..MIN_CALL_N => Ok(Mode::Rank),
+        MIN_COHORT..MIN_CALL_N => Ok(Mode::Rank),
         _ => Ok(Mode::Calls),
     }
 }
@@ -273,13 +272,51 @@ fn screen(
     cells
 }
 
-fn sample_summary(names: &[String], calls_per_sample: &[usize]) -> String {
-    let mut out = String::from("sample\tcalls\tqc\n");
-    for (name, &n) in names.iter().zip(calls_per_sample) {
-        let qc = if n > QC_MAX_CALLS { "FAIL" } else { "PASS" };
-        let _ = writeln!(out, "{name}\t{n}\t{qc}");
+/// Data state of a sample from its tested cells and the cohort median: a failed library has nothing
+/// to call, which must not read as a clean one.
+fn data_state(tested: usize, median: usize) -> Option<&'static str> {
+    match tested {
+        0 => Some("NO_DATA"),
+        t if 2 * t < median => Some("LOW_DATA"),
+        _ => None,
+    }
+}
+
+/// Upper median of the tested cells per sample.
+fn median_tested(tested: &[usize]) -> usize {
+    let mut sorted = tested.to_vec();
+    sorted.sort_unstable();
+    sorted.get(sorted.len() >> 1).copied().unwrap_or(0)
+}
+
+/// `<out>.samples.tsv`; `tested` covers the whole cohort, reported samples first.
+fn sample_summary(names: &[String], calls_per_sample: &[usize], tested: &[usize]) -> String {
+    let median = median_tested(tested);
+    let mut out = String::from("sample\tcalls\tqc\ttested\n");
+    for ((name, &n), &t) in names.iter().zip(calls_per_sample).zip(tested) {
+        let qc = if n > QC_MAX_CALLS {
+            "FAIL"
+        } else {
+            data_state(t, median).unwrap_or("PASS")
+        };
+        let _ = writeln!(out, "{name}\t{n}\t{qc}\t{t}");
     }
     out
+}
+
+/// Name reported samples with too little data: only `<out>.samples.tsv` shows them otherwise, and
+/// the ranks and `--all` modes do not write it.
+#[expect(clippy::print_stderr, reason = "user-facing warning")]
+fn warn_untestable(samples: &[(String, PathBuf)], tested: &[usize]) {
+    let median = median_tested(tested);
+    for ((name, _), &t) in samples.iter().zip(tested) {
+        if let Some(state) = data_state(t, median) {
+            eprintln!(
+                "pulsar splice-screen: warning: sample '{name}' is {state}: {t} tested cells \
+                 (cohort median {median}); missing calls are not evidence of normal splicing"
+            );
+        }
+    }
 }
 
 /// Row formatting context shared by the default and `--all` writers.
@@ -475,6 +512,7 @@ fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
 
 pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError> {
     let mode = screen_mode(a.samples.len() + a.panel.len())?;
+    check_output(&a.out)?;
     let (cohort, chroms) = load_cohort(a)?;
     let cfg = screen_cfg(mode, a.all);
     let fmt = RowFmt {
@@ -485,8 +523,13 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
     // fitted before the output is opened, so an untestable cohort writes no `.partial`
     let ae_prep = a
         .bb_ae
-        .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg).map(|p| (ae, p)))
+        .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg, a).map(|p| (ae, p)))
         .transpose()?;
+    let tested = ae_prep.as_ref().map_or_else(
+        || CohortScreen::new(&cohort, &cfg).tested_per_sample(),
+        |(_, prep)| prep.tested.clone(),
+    );
+    warn_untestable(&a.samples, &tested);
     let per_sample = with_output(&a.out, |w| {
         fmt.header(w)?;
         if let Some((ae, prep)) = &ae_prep {
@@ -504,12 +547,14 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         }
         Ok(per_sample)
     })
-    .map_err(CliError::Fs)?;
+    .map_err(|e| file_err(&a.out, e))?;
     if mode == Mode::Calls && !a.all {
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let mut path = a.out.clone().into_os_string();
         path.push(".samples.tsv");
-        write_output(Path::new(&path), sample_summary(&names, &per_sample))?;
+        let path = Path::new(&path);
+        write_output(path, sample_summary(&names, &per_sample, &tested))
+            .map_err(|e| file_err(path, e))?;
     }
     Ok(())
 }
@@ -553,8 +598,41 @@ mod tests {
     #[test]
     fn splice_screen_flags_samples_with_more_than_50_calls() {
         let names = [String::from("a"), String::from("b")];
-        let got = sample_summary(&names, &[50, 51]);
-        assert_eq!(got, "sample\tcalls\tqc\na\t50\tPASS\nb\t51\tFAIL\n");
+        let got = sample_summary(&names, &[50, 51], &[900, 1_000]);
+        assert_eq!(
+            got,
+            "sample\tcalls\tqc\ttested\na\t50\tPASS\t900\nb\t51\tFAIL\t1000\n"
+        );
+    }
+
+    #[test]
+    fn splice_screen_flags_samples_without_enough_tested_cells() {
+        let names = ["empty", "half", "ok"].map(String::from);
+        // The panel (last three) sets the cohort median of 1000 too.
+        let got = sample_summary(
+            &names,
+            &[0, 1, 2],
+            &[0, 499, 500, 1_000, 1_000, 1_000, 1_000],
+        );
+        assert_eq!(
+            got,
+            "sample\tcalls\tqc\ttested\nempty\t0\tNO_DATA\t0\nhalf\t1\tLOW_DATA\t499\n\
+             ok\t2\tPASS\t500\n"
+        );
+    }
+
+    #[test]
+    fn loo_bb_tested_counts_match_the_tested_cells() {
+        let (mut cohort, _) = synthetic_cohort();
+        cohort[3].clear();
+        let cfg = screen_cfg(Mode::Rank, true);
+        let screen = CohortScreen::new(&cohort, &cfg);
+        let (total, cells) = screen.cells(0..cohort.len(), 1.0, |c| c.sample_idx);
+        let per = screen.tested_per_sample();
+        assert_eq!(per.iter().sum::<usize>(), total);
+        for (s, &n) in per.iter().enumerate() {
+            assert_eq!(n, cells.iter().filter(|&&c| c == s).count(), "sample {s}");
+        }
     }
 
     #[test]
