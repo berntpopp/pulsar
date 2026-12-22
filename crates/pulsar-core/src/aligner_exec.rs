@@ -1,5 +1,7 @@
 //! Multi-threaded RY-binned zero-allocation execution engine for [`VariantSplicedIndex`].
 
+use std::cell::RefCell;
+
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -277,7 +279,15 @@ pub fn align_pair_mates(
     r2: &PackedRead2Bit,
     cfg: &AlignConfig,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
-    align_fragment_pair(index, r1, r2, cfg, &mut AlignScratch::default())
+    // Callers align many pairs or tiles per thread; the buffers only grow, so one set per thread
+    // serves all of them. Alignment never re-enters (no nested parallelism), else use fresh ones.
+    thread_local! {
+        static SCRATCH: RefCell<AlignScratch> = RefCell::default();
+    }
+    SCRATCH.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => align_fragment_pair(index, r1, r2, cfg, &mut s),
+        Err(_) => align_fragment_pair(index, r1, r2, cfg, &mut AlignScratch::default()),
+    })
 }
 
 fn finalize_batch_summary(
