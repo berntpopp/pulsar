@@ -5,6 +5,7 @@ use crate::splicing::{PackedJunctionKey, SpliceStrand, logistic};
 use crate::splicing_ae::tests::{cohort, polya};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::ops::Range;
 
 #[test]
 fn expression_filter_needs_one_deep_sample_and_a_covered_quartile() {
@@ -142,10 +143,15 @@ fn held_out_p_values_stay_calibrated_without_outliers() {
     }
 }
 
-/// Outlier-free cohort of 100 samples: share of each junction uniform in 2 % to 98 %, 30 to 300 reads,
+/// Outlier-free cohort of 100 samples: share of each junction uniform in 2 % to 98 %, `depth` reads,
 /// `ln rho ~ N(ln 0.01, 1)`. The over-dispersion is beta-binomial, or normal on the logit scale with
 /// the same variance of the share.
-fn null_cohort(junctions: usize, logit_normal: bool, seed: u64) -> JunctionCounts {
+fn null_cohort(
+    junctions: usize,
+    depth: Range<u32>,
+    logit_normal: bool,
+    seed: u64,
+) -> JunctionCounts {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut c = JunctionCounts::default();
     for _ in 0..junctions {
@@ -155,7 +161,7 @@ fn null_cohort(junctions: usize, logit_normal: bool, seed: u64) -> JunctionCount
         let sd = (rho / var).sqrt().min(1.5);
         let (k, n) = (0..100)
             .map(|_| {
-                let reads: u32 = rng.gen_range(30..300);
+                let reads: u32 = rng.gen_range(depth.clone());
                 let (mu, t) = if logit_normal {
                     (logistic(eta + sd * std_normal(&mut rng)), 1e9)
                 } else {
@@ -177,7 +183,7 @@ fn null_cohort(junctions: usize, logit_normal: bool, seed: u64) -> JunctionCount
 #[expect(clippy::cast_precision_loss, reason = "cell counts fit in f64")]
 fn far_tail_of_the_held_out_p_values_is_calibrated_for_two_families() {
     for logit_normal in [false, true] {
-        let rows = rows_of(&null_cohort(1_000, logit_normal, 1));
+        let rows = rows_of(&null_cohort(1_000, 30..300, logit_normal, 1));
         // No search for `q`: it takes most of the time.
         let ae = SpliceAeConfig {
             latent_q: Some(1),
@@ -191,6 +197,60 @@ fn far_tail_of_the_held_out_p_values_is_calibrated_for_two_families() {
             cells > 90_000 && rate <= 1.5e-4,
             "logit-normal {logit_normal}: P(p <= 1e-4) = {rate} ({hits} of {cells})"
         );
+    }
+}
+
+/// Of twelve junctions used by at least `min_share` in the first `samples` samples of an outlier-free cohort
+/// with `depth` reads, `carriers` samples each keep `kept` of their split reads, in cells `deeper`
+/// times as deep: how many of these cells are called.
+fn called_losses(
+    (samples, depth): (usize, Range<u32>),
+    carriers: usize,
+    (min_share, kept, deeper): (f64, f64, f64),
+) -> usize {
+    let mut c = null_cohort(500, depth, true, 7);
+    for row in c.k.iter_mut().chain(&mut c.n) {
+        row.truncate(samples);
+    }
+    let share = |i: usize| c.k[i].iter().sum::<f64>() / c.n[i].iter().sum::<f64>();
+    let used: Vec<usize> = (0..500)
+        .filter(|&i| share(i) >= min_share)
+        .take(12)
+        .collect();
+    let mut planted = Vec::new();
+    for (x, &i) in used.iter().enumerate() {
+        for carrier in 0..carriers {
+            let s = (x + 13 * carrier) % samples;
+            c.k[i][s] = (kept * deeper * c.k[i][s]).round();
+            c.n[i][s] *= deeper;
+            planted.push((i, s));
+        }
+    }
+    assert_eq!(planted.len(), 12 * carriers);
+    let ae = SpliceAeConfig {
+        latent_q: Some(1),
+        ..SpliceAeConfig::default()
+    };
+    let res = screen_bb_ae(&rows_of(&c), &Fraser2OutlierConfig::default(), &ae, samples);
+    let hit = |x: &Fraser2CohortOutlier| x.padj_fdr <= 0.1 && x.delta_jaccard.abs() >= 0.1;
+    (planted.iter())
+        .filter(|&&(i, s)| cell(&res, i, s).is_some_and(hit))
+        .count()
+}
+
+/// The other two carriers must not widen the background so far that none of the three is found.
+#[test]
+fn a_loss_shared_by_three_of_a_hundred_samples_is_called() {
+    let called = called_losses((100, 30..300), 3, (0.6, 0.1, 1.0));
+    assert!(called >= 30, "{called} of 36");
+}
+
+/// Also in a sample much deeper than its background.
+#[test]
+fn a_complete_loss_of_a_constitutive_junction_is_called() {
+    for (samples, deeper) in [(40, 1.0), (40, 6.0), (100, 10.0)] {
+        let called = called_losses((samples, 20..80), 1, (0.9, 0.0, deeper));
+        assert!(called >= 11, "N {samples}, {deeper} x: {called} of 12");
     }
 }
 
@@ -237,7 +297,11 @@ fn failed_samples_that_a_latent_factor_absorbs_are_named() {
                 ..SpliceAeConfig::default()
             };
             let prep = prepare_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 40);
-            assert_eq!(prep.standing_apart, [failed.as_slice()], "q {latent_q:?}");
+            assert_eq!(
+                prep.standing_apart,
+                [failed.as_slice()],
+                "q {latent_q:?}"
+            );
         }
     }
 }
