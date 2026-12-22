@@ -2,7 +2,7 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_exon_skip::try_exon_skip_overhang;
+use crate::aligner_exon_skip::{prefer_known_to_skip, try_exon_skip_overhang};
 use crate::aligner_extend::extend_clipped_ends;
 use crate::aligner_overhang_scan::{
     try_far_left_overhang, try_far_right_overhang, try_near_left_overhang, try_near_right_overhang,
@@ -257,10 +257,12 @@ pub(crate) fn rescue_right_overhang(
         m.saturating_sub(core_r),
         best.map(|(_, h)| h),
     ) {
+        let known = best;
         try_near_right_overhang(ctx, core_l, core_r, &mut best);
         try_paired_right_overhang(ctx, core_l, core_r, &mut best);
         try_exon_skip_overhang(ctx, (core_l, core_r), true, &mut best);
         try_far_right_overhang(ctx, (core_l, core_r), &mut best);
+        prefer_known_to_skip(ctx, known, true, &mut best);
     }
     best.map(|(_, h)| h)
 }
@@ -309,7 +311,7 @@ pub(crate) fn eval_right_splice(
 
 /// Edits and ALT matches of the ungapped block of `len` bp at read offset `r` and position `g`: a
 /// middle exon trimmed back to its chained junction no longer holds what its extension counted.
-fn count_block_edits(ctx: &CoreContext<'_>, r: usize, g: usize, len: usize) -> (u8, u8) {
+pub(crate) fn count_block_edits(ctx: &CoreContext<'_>, r: usize, g: usize, len: usize) -> (u8, u8) {
     let mut state = (0, 0, 0);
     for k in 0..len {
         step_overhang_base(ctx.chr, ctx.read, r + k, g + k, &mut state);
@@ -435,10 +437,12 @@ pub(crate) fn rescue_left_overhang(
         }
     }
     if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h)) {
+        let known = best;
         try_near_left_overhang(ctx, core_l, core_r, &mut best);
         try_paired_left_overhang(ctx, core_l, core_r, &mut best);
         try_exon_skip_overhang(ctx, (core_l, core_r), false, &mut best);
         try_far_left_overhang(ctx, (core_l, core_r), &mut best);
+        prefer_known_to_skip(ctx, known, false, &mut best);
     }
     best.map(|(_, h)| h)
 }

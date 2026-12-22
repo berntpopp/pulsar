@@ -6,7 +6,7 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_rescue::{
-    CoreContext, OverhangHit, eval_left_splice, eval_right_splice, overhang_qual,
+    CoreContext, OverhangHit, count_block_edits, eval_left_splice, eval_right_splice, overhang_qual,
 };
 use crate::aligner_site_pair::{MIN_PAIR_OVERHANG, SITE_SLACK, Site, site_positions};
 use crate::aligner_virtual::MIN_SKIP_OVERHANG;
@@ -47,6 +47,46 @@ fn skip_partners(chr: &IndexedChrom, site: u32, right: bool) -> Vec<u32> {
     let mut out: Vec<u32> = path[first..].iter().map(|s| s.1).collect();
     out.truncate(MAX_SKIP_PARTNERS);
     out
+}
+
+/// Whether the annotated junction of `hit` explains the overhang up to the read end with at most one
+/// mismatch, also where the extension stopped at a mismatch 1-3 bp before the end.
+fn known_explains_end(ctx: &CoreContext<'_>, hit: &OverhangHit, right: bool) -> bool {
+    let outer = hit.chain.map_or(hit.span, |(_, s)| s);
+    let rest = if right {
+        let len = usize::from(ctx.read.len).saturating_sub(hit.r_outer);
+        Some((hit.r_outer, outer.end as usize, len))
+    } else {
+        let g = (outer.start as usize).checked_sub(hit.r_outer);
+        g.map(|g| (0, g, hit.r_outer))
+    };
+    let on_contig = |&(_, g, len): &(usize, usize, usize)| g + len <= ctx.chr.ref_seq.len();
+    hit.penalty == 0
+        && rest.filter(on_contig).is_some_and(|(r, g, len)| {
+            (hit.edits).saturating_add(count_block_edits(ctx, r, g, len).0) <= 1
+        })
+}
+
+/// Go back to the annotated junction (`known`) if it explains the overhang with at most one mismatch
+/// and the de novo search came up with a skip of annotated exons instead. An exon further on that
+/// starts like the next one fits a read with a variant there without a mismatch: no evidence for a
+/// skip, whatever the length of the overhang.
+pub(crate) fn prefer_known_to_skip(
+    ctx: &CoreContext<'_>,
+    known: Option<(i32, OverhangHit)>,
+    right: bool,
+    best: &mut Option<(i32, OverhangHit)>,
+) {
+    let is_skip = |h: &OverhangHit| {
+        h.penalty > 0
+            && !at_site(&ctx.chr.annotated_donors, h.junc.0).is_empty()
+            && !at_site(&ctx.chr.annotated_acceptors, h.junc.1).is_empty()
+    };
+    if best.is_some_and(|(_, h)| is_skip(&h))
+        && known.is_some_and(|(_, h)| known_explains_end(ctx, &h, right))
+    {
+        *best = known;
+    }
 }
 
 /// Try the exon-skipping junctions of an annotated site at which the exon core ends (`right`) or
