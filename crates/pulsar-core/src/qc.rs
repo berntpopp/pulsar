@@ -117,9 +117,11 @@ impl CycleRaw {
     }
 }
 
-/// One mate for QC: packed read, ASCII qualities, and the ASCII sequence of a `> 192` bp mate
-/// (whose packed read is empty).
+/// One mate's read for QC and ASE: packed read, ASCII qualities, and the ASCII sequence of a
+/// `> 192` bp mate (whose packed read is empty).
 pub type QcRead<'a> = (PackedRead2Bit, &'a [u8], Option<&'a [u8]>);
+/// One fragment's reads, as `(read 1, read 2)`.
+pub type FragmentReads<'a> = (QcRead<'a>, QcRead<'a>);
 
 /// Streaming accumulator for `seqtk fqchk`, `idxstats`, and insert-size distributions.
 #[derive(Debug, Default, Clone)]
@@ -164,7 +166,7 @@ impl QcAccumulator {
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
         get_read: F,
     ) where
-        F: Fn(usize) -> (QcRead<'a>, QcRead<'a>) + Sync,
+        F: Fn(usize) -> FragmentReads<'a> + Sync,
     {
         let num_chroms = self.chrom_mapped.len();
         let n = len.min(mates.len());
@@ -187,7 +189,7 @@ impl QcAccumulator {
 
     fn observe_fragment(
         &mut self,
-        (r1, r2): (QcRead<'_>, QcRead<'_>),
+        (r1, r2): FragmentReads<'_>,
         (m1, m2): &(Option<MateAlignment>, Option<MateAlignment>),
     ) {
         self.total_fragments += 1;

@@ -11,17 +11,14 @@ use crate::fmath;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::{GeneQuantIndex, GeneQuantRecord, exon_overlap};
-use crate::quant_vcf_ase::phase_set;
+use crate::quant_vcf_ase::{GenePhaseCounts, SiteCounts, phase_set};
 use crate::splicing::{Fraser2JaccardRow, SpliceStrand};
 use crate::stats::benjamini_hochberg_fdr;
 pub(crate) use crate::stats::student_t_two_sided_p;
 
-pub(crate) const MIN_NON_OVERLAP_DIST_BP: u32 = 300;
 const MIN_PSEUDOEXON_LEN: u32 = 15;
 const MAX_PSEUDOEXON_LEN: u32 = 300;
 const MIN_ASE_DEPTH: u32 = 5;
-
-type PhasedSiteList = Vec<(u32, u32, u32)>;
 
 /// Classification of a called transcriptomic variant site.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -205,131 +202,112 @@ pub struct DifferentialGeneCall {
     pub is_significant_de: bool,
 }
 
-/// Convert accumulated per-site `(ref_count, alt_count)` observations into sorted [`CalledVariant`] records.
+/// The two alleles counted at a het SNP: `((other, ALT) counts, (other, ALT) bases)`. `other` is
+/// REF, or the second ALT of a `1|2` site. An unphased site with two ALTs keeps its two best
+/// supported alleles, because a site-only VCF does not say which two of the three are carried.
+fn het_allele_pair(
+    [r, a, a2]: [u32; 3],
+    (rb, ab, second): (u8, u8, Option<u8>),
+    unphased: bool,
+) -> ((u32, u32), (u8, u8)) {
+    match second {
+        Some(b2) if !unphased || r <= a.min(a2) => ((a2, a), (b2, ab)),
+        Some(b2) if a < a2 => ((r, a2), (rb, b2)),
+        _ => ((r, a), (rb, ab)),
+    }
+}
+
+/// Convert accumulated per-site allele observations into sorted [`CalledVariant`] records.
 #[must_use]
 pub(crate) fn finalize_vcf_variant_calls(
     chroms: &[IndexedChrom],
-    shard_maps: Vec<FxHashMap<(u8, u32), (u32, u32)>>,
+    shard_maps: Vec<SiteCounts>,
 ) -> Vec<CalledVariant> {
-    let mut merged: BTreeMap<(u8, u32), (u32, u32)> = BTreeMap::new();
-    for (key, (r_cnt, a_cnt)) in shard_maps.into_iter().flatten() {
-        let e = merged.entry(key).or_insert((0, 0));
-        (e.0, e.1) = (e.0 + r_cnt, e.1 + a_cnt);
+    let mut merged: BTreeMap<(u8, u32), [u32; 3]> = BTreeMap::new();
+    for (key, c) in shard_maps.into_iter().flatten() {
+        let e = merged.entry(key).or_insert([0; 3]);
+        e.iter_mut().zip(c).for_each(|(d, s)| *d += s);
     }
-    merged
-        .into_iter()
-        .filter(|&(_, (r, a))| r + a > 0)
-        .map(|((chrom_id, pos_0b), (ref_count, alt_count))| {
+    (merged.into_iter())
+        .filter_map(|((chrom_id, pos_0b), counts)| {
+            let chr = chroms.get(usize::from(chrom_id))?;
             let p = pos_0b as usize;
-            let (ref_b, raw_alt) = chroms
-                .get(usize::from(chrom_id))
-                .and_then(|c| Some((*c.ref_seq.get(p)?, c.alt_base_at(p)?)))
-                .unwrap_or((b'N', b'N'));
-            let unphased = chroms
-                .get(usize::from(chrom_id))
-                .is_some_and(|c| c.unphased_het_snps.binary_search(&pos_0b).is_ok());
-            let gt = ["1|0", "0|1", "0/1"]
-                [usize::from(raw_alt.is_ascii_lowercase()) + 2 * usize::from(unphased)];
-            CalledVariant {
+            let (ref_b, raw_alt) = (*chr.ref_seq.get(p)?, chr.alt_base_at(p)?);
+            let second = chr.het_second_alts.binary_search_by_key(&pos_0b, |e| e.0);
+            let second = second.ok().map(|i| chr.het_second_alts[i].1);
+            let unphased = chr.unphased_het_snps.binary_search(&pos_0b).is_ok();
+            let bases = (ref_b, raw_alt.to_ascii_uppercase(), second);
+            let ((ref_count, alt_count), (other, alt)) = het_allele_pair(counts, bases, unphased);
+            if ref_count + alt_count == 0 {
+                return None; // REF reads only, at a site where the sample carries no REF
+            }
+            let gt = match (unphased, raw_alt.is_ascii_lowercase()) {
+                (true, _) => "0/1",
+                (false, true) => "0|1",
+                (false, false) => "1|0",
+            };
+            Some(CalledVariant {
                 chrom_id,
                 pos_0b,
-                ref_allele: vec![ref_b],
-                alt_allele: vec![raw_alt.to_ascii_uppercase()],
+                ref_allele: vec![other],
+                alt_allele: vec![alt],
                 ref_count,
                 alt_count,
-                phase_set_1b: chroms
-                    .get(usize::from(chrom_id))
-                    .filter(|_| !unphased)
-                    .map(|c| phase_set(c, pos_0b)),
+                phase_set_1b: (!unphased).then(|| phase_set(chr, pos_0b)),
                 genotype: String::from(gt),
                 ..CalledVariant::default()
-            }
+            })
         })
         .collect()
 }
 
-fn sum_non_overlapping_phase_block(sites: &mut [(u32, u32, u32)], min_dist: u32) -> (u32, u32) {
-    sites.sort_unstable_by_key(|&(pos, h1, h2)| (pos, core::cmp::Reverse(h1 + h2)));
-    if min_dist == u32::MAX {
-        return sites
-            .iter()
-            .copied()
-            .max_by_key(|&(pos, h1, h2)| (h1 + h2, h1.abs_diff(h2), core::cmp::Reverse(pos)))
-            .map_or((0, 0), |(_, h1, h2)| (h1, h2));
-    }
-    let (mut tot_h1, mut tot_h2, mut idx) = (0u32, 0u32, 0usize);
-    while idx < sites.len() {
-        let (anchor_pos, (mut best_pos, mut best_h1, mut best_h2)) = (sites[idx].0, sites[idx]);
-        idx += 1;
-        while idx < sites.len() && sites[idx].0 < anchor_pos.saturating_add(min_dist) {
-            let (pos, h1, h2) = sites[idx];
-            if (h1 + h2, h1.abs_diff(h2)) > (best_h1 + best_h2, best_h1.abs_diff(best_h2)) {
-                (best_pos, best_h1, best_h2) = (pos, h1, h2);
-            }
-            idx += 1;
-        }
-        while idx < sites.len() && sites[idx].0.saturating_sub(best_pos) < min_dist {
-            idx += 1;
-        }
-        (tot_h1, tot_h2) = (tot_h1 + best_h1, tot_h2 + best_h2);
-    }
-    (tot_h1, tot_h2)
+/// `a` replaces `b` as a gene's ASE evidence only with more fragments. Depth carries no
+/// information on the imbalance, so picking by it keeps the ASE p-value calibrated.
+const fn deeper(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 + a.1 > b.0 + b.1
 }
 
-/// Combine phased exonic [`CalledVariant`] counts and splice-junction `ASE` counts per gene.
+/// Haplotype `(H1, H2)` fragment counts per gene from the deepest single source, so no fragment
+/// counts twice: a phase set's fragments (`fragment_ase`, each counted once per gene), a single
+/// het site of `variant_calls` (unphased, or phased without fragment counts: one read can cover
+/// several sites), or a splice site's haplotype-tagged junction reads.
 #[must_use]
 pub(crate) fn accumulate_combined_ase(
     index: &GeneQuantIndex,
     jaccard_rows: &[Fraser2JaccardRow],
     variant_calls: &[CalledVariant],
-) -> Vec<(u32, u32)> {
-    accumulate_combined_ase_with_spacing(
-        index,
-        jaccard_rows,
-        variant_calls,
-        MIN_NON_OVERLAP_DIST_BP,
-    )
-}
-
-/// Combine phased exonic [`CalledVariant`] counts and splice-junction `ASE` counts per gene
-/// with configurable `min_dist_bp` spacing within a `(gene, phase_set)` block (`u32::MAX` keeps
-/// one highest-depth representative site per block to prevent long-read molecule double-counting).
-#[must_use]
-pub(crate) fn accumulate_combined_ase_with_spacing(
-    index: &GeneQuantIndex,
-    jaccard_rows: &[Fraser2JaccardRow],
-    variant_calls: &[CalledVariant],
-    min_dist_bp: u32,
+    fragment_ase: &GenePhaseCounts,
 ) -> Vec<(u32, u32)> {
     let n_genes = index.genes.len();
-    let mut phased_blocks: BTreeMap<(u32, u32), PhasedSiteList> = BTreeMap::new();
     let mut var_ase = vec![(0u32, 0u32); n_genes];
-    let better = |a: (u32, u32), b: (u32, u32)| {
-        (a.0 + a.1, a.0.abs_diff(a.1)) > (b.0 + b.1, b.0.abs_diff(b.1))
-    };
+    let mut phased: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
     for v in variant_calls {
         let Some((h1, h2, ps_opt)) = v.phased_h1_h2_counts() else {
             continue;
         };
         for g_idx in index.ase_site_genes(v.chrom_id, v.pos_0b) {
-            if let Some(ps) = ps_opt {
-                phased_blocks
-                    .entry((g_idx, ps))
-                    .or_default()
-                    .push((v.pos_0b, h1, h2));
-            } else if better((h1, h2), var_ase[g_idx as usize]) {
-                var_ase[g_idx as usize] = (h1, h2);
+            let best = match ps_opt {
+                Some(ps) => phased.entry((g_idx, ps)).or_default(),
+                None => &mut var_ase[g_idx as usize],
+            };
+            if deeper((h1, h2), *best) {
+                *best = (h1, h2);
             }
+        }
+    }
+    for (&key, &cnt) in fragment_ase {
+        let best = phased.entry(key).or_default();
+        if !deeper(*best, cnt) {
+            *best = cnt;
         }
     }
     // Fragment haplotype tags (junction ASE) of a gene over several phase sets mix unrelated H1/H2.
     let mut multi_ps = vec![false; n_genes];
-    for ((g, _), (g2, _)) in phased_blocks.keys().zip(phased_blocks.keys().skip(1)) {
+    for ((g, _), (g2, _)) in phased.keys().zip(phased.keys().skip(1)) {
         multi_ps[*g as usize] |= g == g2;
     }
-    for ((g_idx, _ps), mut sites) in phased_blocks {
-        let cand = sum_non_overlapping_phase_block(&mut sites, min_dist_bp);
-        if better(cand, var_ase[g_idx as usize]) {
+    for ((g_idx, _ps), cand) in phased {
+        if !deeper(var_ase[g_idx as usize], cand) {
             var_ase[g_idx as usize] = cand;
         }
     }
@@ -337,7 +315,7 @@ pub(crate) fn accumulate_combined_ase_with_spacing(
         .into_iter()
         .zip(accumulate_best_junction_ase(index, jaccard_rows))
         .zip(multi_ps)
-        .map(|((v, j), multi)| if !multi && better(j, v) { j } else { v })
+        .map(|((v, j), multi)| if !multi && deeper(j, v) { j } else { v })
         .collect()
 }
 
@@ -360,8 +338,7 @@ fn accumulate_best_junction_ase(
     }
     let mut ase = vec![(0u32, 0u32); index.genes.len()];
     for ((g, _, _), (h1, h2)) in by_site {
-        let cur = ase[g as usize];
-        if (h1 + h2, h1.abs_diff(h2)) > (cur.0 + cur.1, cur.0.abs_diff(cur.1)) {
+        if deeper((h1, h2), ase[g as usize]) {
             ase[g as usize] = (h1, h2);
         }
     }
@@ -630,49 +607,10 @@ fn apply_de_bh_fdr(calls: &mut [DifferentialGeneCall]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligner::{IndexContig, IndexSnp, VariantSplicedIndex};
-    use crate::quant_vcf_ase::record_vcf_snp_obs;
-    use crate::splicing::{AlignedSpan, HaplotypeTag};
 
     #[test]
-    fn student_t_quadrature_and_phase_block_representative_spacing() {
+    fn student_t_tail_matches_published_quantiles() {
         assert!(((student_t_two_sided_p(2.0, 400.0) - 0.046_176) / 0.046_176).abs() < 0.01);
         assert!(((student_t_two_sided_p(6.0, 400.0) - 4.4224e-9) / 4.4224e-9).abs() < 0.01);
-        let mut sites = [(100u32, 3u32, 2u32), (380, 50, 30), (450, 50, 30)];
-        assert_eq!(
-            sum_non_overlapping_phase_block(&mut sites, MIN_NON_OVERLAP_DIST_BP),
-            (50, 30)
-        );
-        // Long-read mode (`u32::MAX`) picks a single highest-depth representative per phase block.
-        let mut lr_sites = [(1_000u32, 18u32, 2u32), (2_500, 25, 5), (5_000, 19, 1)];
-        assert_eq!(
-            sum_non_overlapping_phase_block(&mut lr_sites, MIN_NON_OVERLAP_DIST_BP),
-            (62, 8)
-        );
-        assert_eq!(
-            sum_non_overlapping_phase_block(&mut lr_sites, u32::MAX),
-            (25, 5)
-        );
-        let snp = |pos_0b| IndexSnp {
-            chrom_id: 0,
-            pos_0b,
-            alt_base: b'G',
-        };
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c".into(),
-                seq: vec![b'A'; 32],
-            }],
-            &[snp(8), snp(16)],
-            &[],
-        );
-        let (mut counts, spans) = (FxHashMap::default(), [AlignedSpan::new(0, 32, 32)]);
-        assert_eq!(
-            (
-                record_vcf_snp_obs(&idx, 0, &spans, (1, 0), &mut counts),
-                counts.is_empty()
-            ),
-            (HaplotypeTag::Unknown, true)
-        );
     }
 }

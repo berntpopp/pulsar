@@ -573,7 +573,7 @@ pub(crate) fn extract_hq_base(
 }
 /// One call per molecule where mates overlap: agreeing bases count once; on disagreement the mate
 /// at least `10` Phred higher wins (>= 90% posterior that it is the correct one), else no call.
-fn mate_consensus((b1, q1): (u8, u8), (b2, q2): (u8, u8)) -> Option<u8> {
+pub(crate) fn mate_consensus((b1, q1): (u8, u8), (b2, q2): (u8, u8)) -> Option<u8> {
     (b1 == b2 || q1 >= q2.saturating_add(10))
         .then_some(b1)
         .or_else(|| (q2 >= q1.saturating_add(10)).then_some(b2))

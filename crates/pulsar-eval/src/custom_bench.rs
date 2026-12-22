@@ -17,7 +17,7 @@ use pulsar_core::coverage::{
     format_region_coverage_tsv,
 };
 use pulsar_core::junction_learn::JunctionLearner;
-use pulsar_core::qc::QcAccumulator;
+use pulsar_core::qc::{FragmentReads, QcAccumulator};
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{
@@ -433,6 +433,16 @@ fn init_stream_accumulators(
     (cov_acc, qc_acc, vcf_acc)
 }
 
+/// The reads of `p` for QC and ASE.
+fn fragment_reads(p: &FastqPair) -> FragmentReads<'_> {
+    let long = p.long_seqs.as_deref();
+    let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
+    (
+        (p.r1, &p.q1, s1),
+        (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
+    )
+}
+
 /// Record one chunk into the coverage/QC accumulators and return its VCF shards (observed with
 /// `vcf`'s config) for the caller to merge in chunk order; VCF, coverage and QC run in parallel.
 fn record_stream_chunk(
@@ -455,15 +465,7 @@ fn record_stream_chunk(
             c.record_mates(mates);
         }
         if let Some(q) = qc {
-            q.record_chunk(chunk.len(), mates, |i| {
-                let p = &chunk[i];
-                let long = p.long_seqs.as_deref();
-                let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
-                (
-                    (p.r1, &p.q1, s1),
-                    (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
-                )
-            });
+            q.record_chunk(chunk.len(), mates, |i| fragment_reads(&chunk[i]));
         }
     };
     rayon::join(observe_vcf, record_cov_qc).0
@@ -701,7 +703,7 @@ fn stream_align_and_write_outputs(
     // recorded while chunk k aligns.
     let mut sink = |index: &VariantSplicedIndex, chunk: &mut Vec<FastqPair>, mates: &[MatePair]| {
         let ((), shards) = rayon::join(
-            || stream.record_mates(index, mates, &spec.align_cfg),
+            || stream.record_mates(index, mates, &spec.align_cfg, |i| fragment_reads(&chunk[i])),
             || record_stream_chunk((&mut cov, &mut qc), vcf_empty.as_ref(), index, chunk, mates),
         );
         if let Some(f) = fusions.as_mut() {

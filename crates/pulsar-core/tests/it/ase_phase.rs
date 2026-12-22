@@ -4,7 +4,8 @@
 //! The same holds for two phased sites in different VCF phase sets (`FORMAT/PS`).
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_paired_batch,
+    AlignConfig, IndexContig, IndexSnp, IndexTranscript, PairedStreamState, VariantSplicedIndex,
+    align_paired_batch,
 };
 use pulsar_core::quant::{GeneFragmentCounts, GeneQuantIndex, QuantTranscript};
 use pulsar_core::seq::PackedRead2Bit;
@@ -107,4 +108,90 @@ fn phase_sets_with_disagreeing_orientation_are_not_pooled() {
         "one phase set, one haplotype: got {h1}/{h2}"
     );
     assert!(p < 1e-3, "p {p}");
+}
+
+/// `n` pairs of the gene whose mates sit in one exon each and cover the het
+/// SNPs of both; 3 of 5 are H1.
+fn two_exon_pairs(hap1: &[u8], hap2: &[u8], n: usize) -> Vec<(PackedRead2Bit, PackedRead2Bit)> {
+    let q = [b'I'; 100];
+    (0..n)
+        .map(|i| {
+            let h = if i % 5 < 3 { hap1 } else { hap2 };
+            let read = |at: usize| PackedRead2Bit::from_ascii(&h[at..at + 100], &q);
+            (read(2_290 + i % 7), read(9_020 + i % 9).revcomp())
+        })
+        .collect()
+}
+
+/// Q1/Q2: 100 fragments (60 H1, 40 H2) that each cover a het in both exons, 6.7 kb apart on the
+/// genome. `trans` puts the exon-B ALT on H2, `phased` says whether the index knows it.
+fn two_het_gene(
+    (trans, phased): (bool, bool),
+    mark: impl FnOnce(&mut VariantSplicedIndex),
+) -> (u32, u32) {
+    let s = reference();
+    let (mut h1, mut h2) = (s.clone(), s.clone());
+    h1[PHASED] = other(s[PHASED]);
+    let on_b = if trans { &mut h2 } else { &mut h1 };
+    on_b[UNPHASED] = other(s[UNPHASED]);
+    let snp = |p: usize, h2: bool| IndexSnp {
+        chrom_id: 0,
+        pos_0b: u32::try_from(p).unwrap_or(0),
+        alt_base: if h2 {
+            other(s[p]).to_ascii_lowercase()
+        } else {
+            other(s[p])
+        },
+    };
+    let exons = vec![EXON_A, EXON_B];
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: exons.clone(),
+    };
+    let ctg = IndexContig {
+        name: "c1".into(),
+        seq: s.clone(),
+    };
+    let snps = [snp(PHASED, false), snp(UNPHASED, trans && phased)];
+    let mut index = VariantSplicedIndex::build(&[ctg], &snps, &[tx]);
+    mark(&mut index);
+    let quant = GeneQuantIndex::build(
+        1,
+        &[QuantTranscript {
+            transcript_id: "T1".into(),
+            gene_id: "G1".into(),
+            gene_name: "G1".into(),
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons,
+        }],
+    );
+    let cfg = AlignConfig::default();
+    let mut st = PairedStreamState::with_gene_quant(&cfg, quant);
+    st.align_and_record_chunk(
+        &index,
+        &two_exon_pairs(&h1, &h2, 100),
+        &cfg,
+        &mut Vec::new(),
+    );
+    let g = &st.finish_with_gene_quant(&index, &cfg, &[]).1[0];
+    (g.h1_alt_count, g.h2_ref_count)
+}
+
+#[test]
+fn a_fragment_over_two_phased_hets_counts_once() {
+    assert_eq!(two_het_gene((false, true), |_| {}), (60, 40));
+    assert_eq!(two_het_gene((true, true), |_| {}), (60, 40));
+}
+
+/// Unphased hets in trans: each site is counted from its own bases; the ALT (H1) count of the
+/// deepest site is the gene's.
+#[test]
+fn unphased_trans_hets_do_not_cancel() {
+    let sites = [PHASED, UNPHASED].map(|p| u32::try_from(p).unwrap());
+    let got = two_het_gene((true, false), |idx| {
+        idx.chroms[0].unphased_het_snps = sites.to_vec();
+    });
+    assert_eq!(got, (60, 40));
 }

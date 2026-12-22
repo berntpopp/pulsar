@@ -162,7 +162,12 @@ mod tests {
             ..CalledVariant::default()
         };
         let credited = |all| {
-            let ase = accumulate_combined_ase(&overlapping(all), &[], std::slice::from_ref(&call));
+            let ase = accumulate_combined_ase(
+                &overlapping(all),
+                &[],
+                std::slice::from_ref(&call),
+                &crate::quant_vcf_ase::GenePhaseCounts::default(),
+            );
             ase.iter().filter(|&&c| c == (30, 4)).count()
         };
         assert_eq!(credited(false), 1);

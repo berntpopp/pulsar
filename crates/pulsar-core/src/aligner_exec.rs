@@ -1,12 +1,11 @@
 //! Multi-threaded RY-binned zero-allocation execution engine for [`VariantSplicedIndex`].
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_denovo::{
-    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
+    rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
 };
 use crate::aligner_overhang_scan::{far_rescue, mate_partner_bound};
 use crate::aligner_rescue::is_adapter_3p_at;
@@ -19,10 +18,11 @@ use crate::aligner_verify::{
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
+use crate::qc::FragmentReads;
 use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
-use crate::quant_vcf_ase::record_vcf_snp_obs;
+use crate::quant_vcf_ase::{AseCounts, MergedFragment, packed_reads};
 use crate::realign::RealignTier;
 use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_fragment_sort_key,
@@ -91,7 +91,7 @@ struct BatchCounters {
     spliced: usize,
     tier0_hits: usize,
     alt_phased: usize,
-    snp_counts: FxHashMap<(u8, u32), (u32, u32)>,
+    ase: AseCounts,
 }
 
 impl BatchCounters {
@@ -100,10 +100,7 @@ impl BatchCounters {
         self.spliced += other.spliced;
         self.tier0_hits += other.tier0_hits;
         self.alt_phased += other.alt_phased;
-        for (k, (r, a)) in other.snp_counts {
-            let e = self.snp_counts.entry(k).or_insert((0, 0));
-            *e = (e.0 + r, e.1 + a);
-        }
+        self.ase.merge(other.ase);
     }
 }
 
@@ -155,7 +152,7 @@ impl PairedStreamState {
         out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
     ) {
         Self::align_chunk(index, pairs, cfg, out_mates);
-        self.record_mates(index, out_mates, cfg);
+        self.record_mates(index, out_mates, cfg, |i| packed_reads(&pairs[i]));
     }
 
     /// Align `pairs` in parallel into `out_mates` without recording (e.g. a two-pass learning pass).
@@ -170,26 +167,31 @@ impl PairedStreamState {
         mates.collect_into_vec(out_mates);
     }
 
-    /// Record already-aligned fragment `mates` (e.g. tiled `> 192 bp` reads) into the streaming summary state.
-    pub fn record_mates(
+    /// Record already-aligned fragment `mates` (e.g. tiled `> 192 bp` reads) into the streaming
+    /// summary state; `reads(i)` are the reads of `mates[i]` (their bases at `--vcf` het SNPs).
+    pub fn record_mates<'a>(
         &mut self,
         index: &VariantSplicedIndex,
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
         cfg: &AlignConfig,
+        reads: impl Fn(usize) -> FragmentReads<'a> + Sync,
     ) {
         let min_anchor = cfg.min_splice_anchor;
         let quant = self.3.as_ref().map(|(q, _)| q);
+        let ctx = (index, quant, cfg);
         let sub_outs: Vec<_> = mates
             .par_chunks(1_024)
-            .map(|chunk| {
+            .enumerate()
+            .map(|(k, chunk)| {
                 let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
                 let mut counts = BatchCounters::default();
                 let loci: Vec<Option<AssignedLocus>> = chunk
                     .iter()
-                    .map(|(m1, m2)| {
+                    .enumerate()
+                    .map(|(i, (m1, m2))| {
                         let m = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)?;
-                        let loc =
-                            record_fragment_into_shard(index, m, &mut shard, &mut counts, cfg)?;
+                        let frag = (m, reads(k * 1_024 + i));
+                        let loc = record_fragment_into_shard(ctx, &frag, &mut shard, &mut counts)?;
                         // `#368`: the merged mates' aligned blocks, not the span, pick the gene.
                         Some((loc, quant.and_then(|q| q.lookup_mates_gene(&loc, m))))
                     })
@@ -228,7 +230,8 @@ impl PairedStreamState {
         cfg: &AlignConfig,
         genotyped: &[ShortVcfRecord],
     ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
-        let Self(shards, counters, loci, quant) = self;
+        let Self(shards, mut counters, loci, quant) = self;
+        let gene_ase = std::mem::take(&mut counters.ase.genes);
         let mut workers: Vec<WorkerOut> = (shards.into_iter())
             .map(|s| (s, BatchCounters::default(), Vec::new()))
             .collect();
@@ -236,7 +239,8 @@ impl PairedStreamState {
             first.1 = counters;
         }
         let mut summary = finalize_batch_summary(index, loci, workers, cfg);
-        let recs = quant.map_or_else(Vec::new, |(quant, counts)| {
+        let recs = quant.map_or_else(Vec::new, |(quant, mut counts)| {
+            counts.ase = gene_ase;
             summary.total_fragments = counts.fragments;
             (summary.variant_calls).extend(quant.ase_calls_from_genotyper(index, genotyped));
             quant.quantify_counts(counts, &summary)
@@ -298,7 +302,7 @@ fn finalize_batch_summary(
         out.spliced_fragments += counts.spliced;
         out.tier0_verifications += counts.tier0_hits;
         out.vcf_alt_phased_fragments += counts.alt_phased;
-        snp_maps.push(counts.snp_counts);
+        snp_maps.push(counts.ase.sites);
         for (fid, loc) in loci {
             if let Some(slot) = out.loci.get_mut(fid) {
                 *slot = Some(loc);
@@ -368,8 +372,12 @@ fn run_bucket_chunk(
                 }
             };
             if let Some(mates) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-                && let Some(loc) =
-                    record_fragment_into_shard(index, mates, &mut shard, &mut counts, cfg)
+                && let Some(loc) = record_fragment_into_shard(
+                    (index, None, cfg),
+                    &(mates, packed_reads(&(r1, r2))),
+                    &mut shard,
+                    &mut counts,
+                )
             {
                 loci.push((fid, loc));
             }
@@ -462,16 +470,15 @@ fn is_concordant_pair(a: &MateAlignment, b: &MateAlignment, cfg: &AlignConfig) -
 }
 
 fn record_fragment_into_shard(
-    index: &VariantSplicedIndex,
-    mates: (Option<&MateAlignment>, Option<&MateAlignment>),
+    (index, quant, cfg): (&VariantSplicedIndex, Option<&GeneQuantIndex>, &AlignConfig),
+    (mates, reads): &MergedFragment<'_, '_>,
     shard: &mut SpliceTensorShard,
     stats: &mut BatchCounters,
-    cfg: &AlignConfig,
 ) -> Option<FragmentLocus> {
     let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS * 2];
     let mut juncs = [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS * 2];
     let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
-    let (mut alt_hits, mut best_ed, mut chrom_id) = (0u16, u8::MAX, 0u8);
+    let (mut best_ed, mut chrom_id) = (u8::MAX, 0u8);
     for mate in [mates.0, mates.1].into_iter().flatten() {
         chrom_id = mate.chrom_id;
         stats.tier0_hits += usize::from(mate.tier == RealignTier::Tier0HammingVcf);
@@ -485,7 +492,6 @@ fn record_fragment_into_shard(
         {
             (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
         }
-        alt_hits += u16::from(mate.alt_matches & 0x7F);
         best_ed = best_ed.min(mate.edit_distance);
     }
     if s_cnt == 0 {
@@ -493,16 +499,7 @@ fn record_fragment_into_shard(
     }
     let start = spans[..s_cnt].iter().map(|s| s.start).min().unwrap_or(0);
     let end = spans[..s_cnt].iter().map(|s| s.end).max().unwrap_or(start);
-    let mut ase_spans = spans;
-    let (ase_cnt, dup) = dedup_mate_ase_spans(index, chrom_id, mates, &mut ase_spans, s_cnt);
-    let (snps, obs) = (
-        &mut stats.snp_counts,
-        (
-            alt_hits - dup,
-            crate::quant_vcf_ase::fragment_mate_hp(mates),
-        ),
-    );
-    let hap = record_vcf_snp_obs(index, chrom_id, &ase_spans[..ase_cnt], obs, snps);
+    let hap = stats.ase.observe((index, quant), *mates, reads);
     stats.mapped += 1;
     stats.spliced += usize::from(j_cnt > 0);
     stats.alt_phased += usize::from(hap == HaplotypeTag::AltH1);
