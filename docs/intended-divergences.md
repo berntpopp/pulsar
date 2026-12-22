@@ -99,17 +99,20 @@ All deltas below were measured on simulated data unless stated otherwise.
 ### 7. `splice-screen` and `outrider`: outliers no longer hide in their own model
 - **Affected outputs:** `splice-screen` table (`p_value`, FDR, ranks, calls),
   `.samples.tsv` (now in every mode; new last column `tested`, new `qc` values,
-  `calls = NA` without FDR calls), cohort size without empty samples; `outrider`
+  `calls = NA` without FDR calls), cohort size without samples that have no tested
+  junction in common with the cohort (empty tables, other contig names; reported
+  and panel); `outrider`
   `.aberrant.tsv` (new columns `reason`, `calls`; samples that stand apart are
   listed, their calls stay in the table) and calls in cohorts with an empty
   sample. `outrider` with fewer than `25` samples is an error. Golden:
   `cohort.splice_screen*.tsv`.
 - **Rationale:** The fit contained the tested cell and the failed sample, so a
   private junction or a failed library raised its own expectation and was
-  reported as normal. Unusual cells are now refitted without themselves. Samples
+  reported as normal. Unusual cells are now refitted without themselves
+  and get the larger `p` of a beta-binomial and a logit-normal background. Samples
   whose profile no other sample shares are named but stay in the model: leaving
   them out also removed normal samples and their calls in cohorts with many
-  latent factors.
+  latent factors. In a cohort of replicates nobody is marked.
 - **Measured delta:** the two planted outliers of the golden cohort: `p = 1.0 ->
   5.7e-23` and `1.9e-23`. The cohort numbers in
   [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md) come from the
