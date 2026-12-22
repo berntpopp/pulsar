@@ -7,7 +7,7 @@ use crate::aligner_exec::AlignConfig;
 use crate::aligner_mate::MateAlignment;
 use crate::aligner_verify::cmp_mate_quality;
 use crate::junction_learn::MIN_KNOWN_OVERHANG;
-use crate::qc_insert::min_cdna_gap;
+use crate::qc_insert::cdna_gap_within;
 use crate::splicing::AlignedSpan;
 
 /// Two placements that differ by at most this many bases at one read end can be the same locus.
@@ -252,7 +252,7 @@ fn in_reach(chr: &IndexedChrom, mate: &MateAlignment, m: &MateAlignment) -> bool
         to.saturating_add(SAME_LOCUS_SLACK),
     );
     to.saturating_sub(from) <= MATE_RESCUE_WINDOW
-        || min_cdna_gap(&chr.annotated_donors, gap) <= MATE_RESCUE_WINDOW
+        || cdna_gap_within(&chr.annotated_donors, gap, MATE_RESCUE_WINDOW)
 }
 
 #[cfg(test)]
