@@ -32,7 +32,7 @@ pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x01\x00PULSAR_CRAM_CONTAINER";
 /// Alias for [`CRAM_MAGIC`].
 pub const CRAM_FILE_DEF: [u8; 27] = CRAM_MAGIC;
 /// `(r_start, [(indel_r_pos, indel_delta); 2])` decoded from a mate record.
-pub type MateClipIndels = (u8, [(u16, i8); 2]);
+pub type MateClipIndels = (u16, [(u16, i8); 2]);
 
 const MAX_CRAM_STREAM_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) type ColumnarStreams = [Vec<u8>; 4];
@@ -295,7 +295,7 @@ fn decode_mate_coord_flag(
 pub(crate) fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
     let (spans, juncs) = (m.spans_slice(), m.junctions_slice());
     let (indels, n_ind) = m.indels_u16();
-    let has_clip_indel = m.r_start != 0 || m.r_end != read_len || n_ind > 0;
+    let has_clip_indel = m.r_start != 0 || m.r_end != u16::from(read_len) || n_ind > 0;
     let has_custom_mb = spans
         .iter()
         .any(|s| u32::from(s.matched_bases) != s.end.saturating_sub(s.start));
@@ -313,8 +313,10 @@ pub(crate) fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read
         }
     }
     if has_clip_indel {
+        // One byte each: `SortingPcrmWriter::push` refuses reads > 192 bp.
+        let byte = |v: u16| u8::try_from(v).unwrap_or(u8::MAX);
         #[expect(clippy::cast_possible_truncation, reason = "n_ind <= 2")]
-        buf.extend_from_slice(&[m.r_start, m.r_end, n_ind as u8]);
+        buf.extend_from_slice(&[byte(m.r_start), byte(m.r_end), n_ind as u8]);
         for &(r_pos, delta) in &indels[..n_ind] {
             buf.extend_from_slice(&r_pos.to_le_bytes());
             buf.push(delta.to_le_bytes()[0]);
@@ -351,7 +353,7 @@ fn decode_clip_indel(slice: &[u8], cur: &mut usize, has_ci: bool) -> Option<Mate
         let pos = u16::from_le_bytes([read_u8(slice, cur)?, read_u8(slice, cur)?]);
         *slot = (pos, read_u8(slice, cur)?.cast_signed());
     }
-    Some((rs, indels))
+    Some((u16::from(rs), indels))
 }
 
 fn decode_mate_spans_cigar(
@@ -453,7 +455,7 @@ fn expected_ref_base_at_read_pos(
     None
 }
 
-fn inferred_aligned_len(r_start: u8, spans: &[AlignedSpan]) -> usize {
+fn inferred_aligned_len(r_start: u16, spans: &[AlignedSpan]) -> usize {
     usize::from(r_start)
         + spans
             .iter()

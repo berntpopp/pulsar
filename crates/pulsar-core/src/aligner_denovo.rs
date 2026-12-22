@@ -138,12 +138,12 @@ pub(crate) fn try_bridged_indel_softclip(
     if score <= ctx.cfg.max_edits_for_len(ctx.read.len) && ed_sum * 8 <= aligned_len {
         let alts = count_range_ones(aw_l, l1, split) + count_range_ones(aw_r, split + ins, r2);
         let alt_cnt = u8::try_from(alts).unwrap_or(0);
-        let (Ok(start_u32), Ok(stop_u32), Ok(l_u8), Ok(r_u8), Ok(b_u8), Ok(del_i8)) = (
+        let (Ok(start_u32), Ok(stop_u32), Ok(l_u16), Ok(r_u16), Ok(b_u16), Ok(del_i8)) = (
             u32::try_from(g_start),
             u32::try_from(g_stop),
-            u8::try_from(l1),
-            u8::try_from(r2),
-            u8::try_from(split),
+            u16::try_from(l1),
+            u16::try_from(r2),
+            u16::try_from(split),
             i8::try_from(delta),
         ) else {
             return;
@@ -151,8 +151,8 @@ pub(crate) fn try_bridged_indel_softclip(
         let span = AlignedSpan::new(start_u32, stop_u32, u16::try_from(aligned_len).unwrap_or(0));
         let meta = (ctx.chrom_id, ctx.is_rc, RealignTier::Tier1BHorizontalMyers);
         let mut cand =
-            MateAlignment::single_span(meta, (score, core_ed, alt_cnt, clip), (l_u8, r_u8), span);
-        (cand.indel_r_pos, cand.indel_delta) = (b_u8, del_i8);
+            MateAlignment::single_span(meta, (score, core_ed, alt_cnt, clip), (l_u16, r_u16), span);
+        (cand.indel_r_pos, cand.indel_delta) = (b_u16, del_i8);
         update_best_mate(best, cand);
     }
 }
@@ -437,9 +437,9 @@ fn build_two_exon_mate(
         u16::try_from(right_len).ok()?,
     );
     let sp0 = AlignedSpan::new(d_u32 - u32::from(l_u16), d_u32, l_u16);
-    #[expect(clippy::cast_possible_truncation, reason = "r_range <= 192 fits in u8")]
-    let r_u8 = (r_range.0 as u8, r_range.1 as u8);
-    let mut m = MateAlignment::single_span((meta.0, meta.1, tier), scores, r_u8, sp0);
+    #[expect(clippy::cast_possible_truncation, reason = "r_range <= 192")]
+    let r_range = (r_range.0 as u16, r_range.1 as u16);
+    let mut m = MateAlignment::single_span((meta.0, meta.1, tier), scores, r_range, sp0);
     (m.span_cnt, m.junc_cnt) = (2, 1);
     m.spans[1] = AlignedSpan::new(a_u32, a_u32 + u32::from(r_u16), r_u16);
     m.junctions[0] = CandidateJunction::new(d_u32, a_u32, l_u16, r_u16, strand);
@@ -540,8 +540,8 @@ pub(crate) fn try_banded_single_indel_gapped(
         let span = AlignedSpan::new(s_u32, e_u32, u16::from(ctx.read.len));
         let meta = (ctx.chrom_id, ctx.is_rc, RealignTier::Tier1AMicroWfa);
         let sc = (hit.score, hit.core_edits, hit.alt_matches, 0);
-        let mut cand = MateAlignment::single_span(meta, sc, (0, ctx.read.len), span);
-        (cand.indel_r_pos, cand.indel_delta) = hit.indel1;
+        let mut cand = MateAlignment::single_span(meta, sc, (0, u16::from(ctx.read.len)), span);
+        (cand.indel_r_pos, cand.indel_delta) = (u16::from(hit.indel1.0), hit.indel1.1);
         if let Some((r2, d2)) = hit.indel2 {
             cand.set_extra_indel(u16::from(r2), d2);
         }
