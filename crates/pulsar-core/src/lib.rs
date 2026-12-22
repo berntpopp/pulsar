@@ -78,6 +78,7 @@ mod short_vcf_indel;
 mod short_vcf_kinship;
 mod short_vcf_span;
 mod size_factors;
+mod splice_fusion;
 mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
