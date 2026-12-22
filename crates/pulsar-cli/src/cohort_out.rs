@@ -21,6 +21,21 @@ pub(crate) fn file_err(path: &Path, source: io::Error) -> CliError {
     })
 }
 
+/// Warning for samples (`names`, one to three) whose profile no other sample of the cohort shares.
+pub(crate) fn stands_apart_message(names: &[&str]) -> String {
+    let (who, model) = if let [one] = names {
+        (format!("sample '{one}' stands apart from the cohort"), "it")
+    } else {
+        let all = names.join("', '");
+        let who = format!("samples '{all}' share a profile found in no other sample");
+        (who, "them")
+    };
+    format!(
+        "{who}: failed or swapped libraries, or another tissue or batch? The model can adapt to \
+         {model}, so few calls there are not evidence of a normal sample"
+    )
+}
+
 /// Create the parent directory of `out` and check that `out` can be written, before a cohort is
 /// loaded and fitted for minutes.
 pub(crate) fn check_output(out: &Path) -> Result<(), CliError> {

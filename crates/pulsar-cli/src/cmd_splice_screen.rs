@@ -18,7 +18,8 @@ use flate2::write::GzEncoder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::splicing::{
     BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
-    PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, recompute_cohort_beta_binomial,
+    PackedJunctionKey, SpliceStrand, drop_unsplit_junctions, intron_jaccard_denom,
+    recompute_cohort_beta_binomial,
 };
 use pulsar_core::splicing_ae_screen::SpliceAeConfig;
 use pulsar_io::error::{IoError, open_maybe_gzip};
@@ -291,23 +292,35 @@ fn median_tested(tested: &[usize]) -> usize {
     sorted.get(sorted.len() >> 1).copied().unwrap_or(0)
 }
 
-/// `<out>.samples.tsv`; `tested` covers the whole cohort, reported samples first.
-fn sample_summary(names: &[String], calls_per_sample: &[usize], tested: &[usize]) -> String {
+/// `<out>.samples.tsv`; `tested` covers the whole cohort, reported samples first. Without FDR calls
+/// (ranks, `--all`) `calls_per_sample` is `None` and the column is `NA`. `apart`: samples whose
+/// profile no other sample shares; the model may have adapted to them.
+fn sample_summary(
+    names: &[String],
+    calls_per_sample: Option<&[usize]>,
+    tested: &[usize],
+    apart: &[usize],
+) -> String {
     let median = median_tested(tested);
     let mut out = String::from("sample\tcalls\tqc\ttested\n");
-    for ((name, &n), &t) in names.iter().zip(calls_per_sample).zip(tested) {
-        let qc = if n > QC_MAX_CALLS {
+    for (s, (name, &t)) in names.iter().zip(tested).enumerate() {
+        let calls = calls_per_sample.and_then(|c| c.get(s).copied());
+        let qc = if calls.is_some_and(|n| n > QC_MAX_CALLS) {
             "FAIL"
+        } else if let Some(state) = data_state(t, median) {
+            state
+        } else if apart.contains(&s) {
+            "STANDS_APART"
         } else {
-            data_state(t, median).unwrap_or("PASS")
+            "PASS"
         };
-        let _ = writeln!(out, "{name}\t{n}\t{qc}\t{t}");
+        let calls = calls.map_or_else(|| String::from("NA"), |n| n.to_string());
+        let _ = writeln!(out, "{name}\t{calls}\t{qc}\t{t}");
     }
     out
 }
 
-/// Name reported samples with too little data: only `<out>.samples.tsv` shows them otherwise, and
-/// the ranks and `--all` modes do not write it.
+/// Name reported samples with too little data.
 #[expect(clippy::print_stderr, reason = "user-facing warning")]
 fn warn_untestable(samples: &[(String, PathBuf)], tested: &[usize]) {
     let median = median_tested(tested);
@@ -512,10 +525,42 @@ fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
     Ok((cohort, chroms))
 }
 
+/// Samples (reported, then panel) without a single cell deep enough to be tested.
+fn no_data_names<'a>(cohort: &[Vec<Fraser2JaccardRow>], a: &'a SpliceScreenArgs) -> Vec<&'a str> {
+    let min = Fraser2OutlierConfig::default().min_coverage;
+    (a.samples.iter().chain(&a.panel).zip(cohort))
+        .filter(|(_, rows)| rows.iter().all(|r| intron_jaccard_denom(r) < min))
+        .map(|(s, _)| s.0.as_str())
+        .collect()
+}
+
+/// The output mode for the samples that have data: an empty table adds nothing to the background.
+#[expect(clippy::print_stderr, reason = "user-facing warning")]
+fn usable_mode(cohort: &[Vec<Fraser2JaccardRow>], a: &SpliceScreenArgs) -> Result<Mode, CliError> {
+    let empty = no_data_names(cohort, a);
+    if empty.is_empty() {
+        return screen_mode(cohort.len());
+    }
+    let (total, list) = (cohort.len(), empty.join(", "));
+    let mode = screen_mode(total - empty.len()).map_err(|e| {
+        CliError::InvalidArgs(format!(
+            "{e}; {} of {total} samples have no data: {list}",
+            empty.len()
+        ))
+    })?;
+    eprintln!(
+        "pulsar splice-screen: warning: {} of {total} samples have no data and do not count towards \
+         the cohort size: {list}",
+        empty.len()
+    );
+    Ok(mode)
+}
+
 pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError> {
-    let mode = screen_mode(a.samples.len() + a.panel.len())?;
+    screen_mode(a.samples.len() + a.panel.len())?;
     check_output(&a.out)?;
     let (cohort, chroms) = load_cohort(a)?;
+    let mode = usable_mode(&cohort, a)?;
     let cfg = screen_cfg(mode, a.all);
     let fmt = RowFmt {
         samples: &a.samples,
@@ -550,15 +595,16 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         Ok(per_sample)
     })
     .map_err(|e| file_err(&a.out, e))?;
-    if mode == Mode::Calls && !a.all {
-        let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
-        let mut path = a.out.clone().into_os_string();
-        path.push(".samples.tsv");
-        let path = Path::new(&path);
-        write_output(path, sample_summary(&names, &per_sample, &tested))
-            .map_err(|e| file_err(path, e))?;
-    }
-    Ok(())
+    let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
+    let calls = (mode == Mode::Calls && !a.all).then_some(per_sample.as_slice());
+    let apart: Vec<usize> = (ae_prep.iter())
+        .flat_map(|(_, prep)| prep.standing_apart.iter().flatten().copied())
+        .collect();
+    let mut path = a.out.clone().into_os_string();
+    path.push(".samples.tsv");
+    let path = Path::new(&path);
+    write_output(path, sample_summary(&names, calls, &tested, &apart))
+        .map_err(|e| file_err(path, e))
 }
 
 #[cfg(test)]
@@ -600,7 +646,7 @@ mod tests {
     #[test]
     fn splice_screen_flags_samples_with_more_than_50_calls() {
         let names = [String::from("a"), String::from("b")];
-        let got = sample_summary(&names, &[50, 51], &[900, 1_000]);
+        let got = sample_summary(&names, Some(&[50, 51]), &[900, 1_000], &[]);
         assert_eq!(
             got,
             "sample\tcalls\tqc\ttested\na\t50\tPASS\t900\nb\t51\tFAIL\t1000\n"
@@ -613,8 +659,9 @@ mod tests {
         // The panel (last three) sets the cohort median of 1000 too.
         let got = sample_summary(
             &names,
-            &[0, 1, 2],
+            Some(&[0, 1, 2]),
             &[0, 499, 500, 1_000, 1_000, 1_000, 1_000],
+            &[],
         );
         assert_eq!(
             got,

@@ -16,9 +16,9 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::cohort_guard::{centred_gram, dominating_samples};
+use crate::cohort_guard::samples_standing_apart;
 use crate::fmath;
-use crate::outrider_ae::{centred_log, columns, fit_nb_autoencoder_without};
+use crate::outrider_ae::{centred_log, fit_nb_autoencoder};
 use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::outrider_qsel::{LatentQChoice, select_latent_q};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
@@ -123,51 +123,61 @@ pub fn detect_cohort_expression_outliers(
     toxic_exons: &[ToxicExonCandidate],
     cfg: &OutriderConfig,
 ) -> Vec<OutriderOutlierCall> {
-    detect_outliers_and_aberrant_samples(cohort, toxic_exons, cfg).0
+    detect_outliers_and_aberrant_samples(cohort, toxic_exons, cfg).calls
 }
 
 /// Adjusted `p` at or below which a gene counts towards an aberrant sample, whatever is reported.
 const ABERRANT_FDR: f64 = 0.05;
 
-/// As [`detect_cohort_expression_outliers`], plus the aberrant samples (ascending): a sample without
-/// reads in the tested genes, or with more outlying genes (adjusted `p <= 0.05`, independent of the
-/// output filters `max_fdr` and `min_abs_log2_fc`) than `max(0.5 % of tested genes, 5 x the cohort
-/// median count)`. That is a whole-sample failure (`OUTRIDER` / `DROP` "aberrant samples"), not a
-/// set of gene outliers. Flagged samples are dropped from fitting the factors and the null and get
-/// no calls; the others are re-tested.
-///
-/// Under `nb-ae` a failed sample can own a latent factor, which then explains it away. Samples that
-/// might (`cohort_guard`) are judged against a model fitted without them; the ones that are not
-/// aberrant are put back, because `p` values are only calibrated for fitted samples.
+/// Calls and sample QC of an expression cohort.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutriderScreen {
+    pub calls: Vec<OutriderOutlierCall>,
+    /// Aberrant samples, ascending: without reads in the tested genes, or with more outlying genes
+    /// (adjusted `p <= 0.05`, whatever the output filters) than `max(0.5 % of tested genes, 5 x the
+    /// cohort median count)`. That is a whole-sample failure (`OUTRIDER` / `DROP` "aberrant
+    /// samples"), not a set of gene outliers: they are left out of the factors and the null, have no
+    /// calls, and the others are re-tested.
+    pub aberrant: Vec<usize>,
+    /// Those of `aberrant` that have no reads in the tested genes.
+    pub no_reads: Vec<usize>,
+    /// Groups of one to three other samples whose profile no other sample shares (`cohort_guard`):
+    /// probably failed, but hidden by a latent factor of their own. They stay in the model and keep
+    /// their calls; few calls there are no evidence of normal expression.
+    pub standing_apart: Vec<Vec<usize>>,
+}
+
+/// As [`detect_cohort_expression_outliers`], plus the sample QC of [`OutriderScreen`].
 #[must_use]
 pub fn detect_outliers_and_aberrant_samples(
     cohort: &[Vec<GeneQuantRecord>],
     toxic_exons: &[ToxicExonCandidate],
     cfg: &OutriderConfig,
-) -> (Vec<OutriderOutlierCall>, Vec<usize>) {
+) -> OutriderScreen {
     let first = Tested::new(cohort, (0..cohort.len()).collect(), toxic_exons, cfg);
-    let (mut cfg, mut suspects) = (*cfg, Vec::new());
-    if cfg.null == OutriderNull::NbAe && first.testable() {
-        let counts = first.counts();
-        suspects = left_out_of_fit(&counts, &first.sf, &cfg);
+    let mut cfg = *cfg;
+    if cfg.null == OutriderNull::NbAe && cfg.latent_q.is_none() && first.testable() {
         // One `q` for both rounds.
-        let auto = || select_q_without(&counts, &first.sf, &suspects).q;
-        cfg.latent_q = Some(cfg.latent_q.unwrap_or_else(auto));
+        cfg.latent_q = Some(select_latent_q(&first.counts(), &first.sf).q);
     }
-    let (calls, outlying) = first.calls(&cfg, &suspects);
-    let mut bad: Vec<usize> = (aberrant(&outlying, first.expressed.len()).into_iter())
+    let (calls, outlying) = first.calls(&cfg);
+    let failed: Vec<usize> = (aberrant(&outlying, first.expressed.len()).into_iter())
         .map(|s| first.keep[s])
         .collect();
-    let mut keep = first.keep;
-    keep.retain(|s| !bad.contains(s));
-    let retest = !bad.is_empty() || !suspects.is_empty();
-    bad.extend(first.empty);
-    bad.sort_unstable();
-    if !retest {
-        return (calls, bad);
+    let mut out = OutriderScreen {
+        calls,
+        aberrant: [failed.as_slice(), &first.empty].concat(),
+        standing_apart: first.standing_apart(&failed),
+        no_reads: first.empty,
+    };
+    out.aberrant.sort_unstable();
+    out.no_reads.sort_unstable();
+    if !failed.is_empty() {
+        let mut keep = first.keep;
+        keep.retain(|s| !failed.contains(s));
+        out.calls = Tested::new(cohort, keep, toxic_exons, &cfg).calls(&cfg).0;
     }
-    let second = Tested::new(cohort, keep, toxic_exons, &cfg);
-    (second.calls(&cfg, &[]).0, bad)
+    out
 }
 
 /// Samples (positions in `outlying`, their numbers of outlying genes) above the aberrant cut.
@@ -230,19 +240,28 @@ impl Tested {
         self.expressed.iter().map(|g| g.counts.clone()).collect()
     }
 
-    /// Calls passing the output filters, and the number of outlying genes of each kept sample;
-    /// the `nb-ae` model is fitted without the samples `left_out` (positions in `keep`).
-    fn calls(
-        &self,
-        cfg: &OutriderConfig,
-        left_out: &[usize],
-    ) -> (Vec<OutriderOutlierCall>, Vec<usize>) {
+    /// Groups of kept samples that stand apart (cohort indices), without those already `failed`.
+    fn standing_apart(&self, failed: &[usize]) -> Vec<Vec<usize>> {
+        let ln_sf: Vec<f64> = self.sf.iter().copied().map(fmath::ln).collect();
+        let rows = centred_log(&self.counts(), &ln_sf).0;
+        (samples_standing_apart(&rows, self.keep.len()).into_iter())
+            .map(|g| {
+                (g.into_iter().map(|s| self.keep[s]))
+                    .filter(|s| !failed.contains(s))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|g| !g.is_empty())
+            .collect()
+    }
+
+    /// Calls passing the output filters, and the number of outlying genes of each kept sample.
+    fn calls(&self, cfg: &OutriderConfig) -> (Vec<OutriderOutlierCall>, Vec<usize>) {
         if !self.testable() {
             return (Vec::new(), Vec::new());
         }
         let (mut out, mut outlying) = (Vec::new(), Vec::with_capacity(self.keep.len()));
         for (s, stats) in
-            (sample_statistics(&self.expressed, &self.sf, cfg, left_out).into_iter()).enumerate()
+            (sample_statistics(&self.expressed, &self.sf, cfg).into_iter()).enumerate()
         {
             let p_vals: Vec<f64> = stats.iter().map(|c| c.4).collect();
             let padj = adjust_p(&p_vals, cfg.fdr_method);
@@ -369,6 +388,26 @@ fn sample_gram(expressed: &[ExpressedGeneRow], n: usize) -> Vec<f64> {
     gram
 }
 
+/// Gram of the samples in `keep`, each row centred on its mean over `keep` (from `Y^T Y` alone).
+#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+fn centred_gram(gram: &[f64], n: usize, keep: &[usize]) -> Vec<f64> {
+    let width = keep.len();
+    let row_sums: Vec<f64> = keep
+        .iter()
+        .map(|&i| keep.iter().map(|&k| gram[i * n + k]).sum())
+        .collect();
+    let total: f64 = row_sums.iter().sum();
+    let wf = width as f64;
+    let mut out = vec![0.0_f64; width * width];
+    for (r, &i) in keep.iter().enumerate() {
+        for (col, &j) in keep.iter().enumerate() {
+            out[r * width + col] =
+                gram[i * n + j] - (row_sums[r] + row_sums[col]) / wf + total / (wf * wf);
+        }
+    }
+    out
+}
+
 /// Latent dimension: explicit, else `n/5` clamped to `[5, 20]` (real cohorts carry ~20 factors, `GTEx`;
 /// a Marchenko-Pastur cut kept too few at `n = 100` and left factor structure in the residuals).
 fn choose_latent_q(n: usize, latent_q: Option<usize>) -> usize {
@@ -480,10 +519,9 @@ fn sample_statistics(
     expressed: &[ExpressedGeneRow],
     sf: &[f64],
     cfg: &OutriderConfig,
-    left_out: &[usize],
 ) -> Vec<Vec<RawOutriderCall>> {
     match cfg.null {
-        OutriderNull::NbAe => nbae_statistics(expressed, sf, cfg.latent_q.unwrap_or(1), left_out),
+        OutriderNull::NbAe => nbae_statistics(expressed, sf, cfg.latent_q.unwrap_or(1)),
         OutriderNull::T => loo_statistics(expressed, sf, cfg),
     }
 }
@@ -495,10 +533,9 @@ fn nbae_statistics(
     expressed: &[ExpressedGeneRow],
     sf: &[f64],
     q: usize,
-    left_out: &[usize],
 ) -> Vec<Vec<RawOutriderCall>> {
     let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
-    let fit = fit_nb_autoencoder_without(&counts, sf, q, left_out);
+    let fit = fit_nb_autoencoder(&counts, sf, q);
     let n = sf.len() as f64;
     let per_gene: Vec<Vec<(f64, f64, f64, f64)>> = (counts.par_iter().zip(&fit.mu))
         .zip(&fit.theta)
@@ -527,25 +564,6 @@ fn nbae_statistics(
         .collect()
 }
 
-/// Samples one latent factor might describe alone (`cohort_guard`).
-fn left_out_of_fit(counts: &[Vec<f64>], sf: &[f64], cfg: &OutriderConfig) -> Vec<usize> {
-    let ln_sf: Vec<f64> = sf.iter().copied().map(fmath::ln).collect();
-    dominating_samples(
-        &centred_log(counts, &ln_sf).0,
-        sf.len(),
-        cfg.latent_q.unwrap_or(1),
-    )
-}
-
-fn select_q_without(counts: &[Vec<f64>], sf: &[f64], left_out: &[usize]) -> LatentQChoice {
-    if left_out.is_empty() {
-        return select_latent_q(counts, sf);
-    }
-    let keep: Vec<usize> = (0..sf.len()).filter(|s| !left_out.contains(s)).collect();
-    let sub_sf: Vec<f64> = keep.iter().map(|&s| sf[s]).collect();
-    select_latent_q(&columns(counts, &keep), &sub_sf)
-}
-
 /// The automatic `--null nb-ae` latent dimension on the genes `cohort` would test (`None` with
 /// fewer than 3 samples or no tested gene). Passing its `q` as `latent_q` reproduces the run.
 #[must_use]
@@ -557,9 +575,7 @@ pub fn auto_nb_ae_latent_q(
     if !t.testable() {
         return None;
     }
-    let counts = t.counts();
-    let left_out = left_out_of_fit(&counts, &t.sf, cfg);
-    Some(select_q_without(&counts, &t.sf, &left_out))
+    Some(select_latent_q(&t.counts(), &t.sf))
 }
 
 /// Null strata: expression quintile x gene-spread (MAD) tercile of `log2(K + 1)`.

@@ -1,133 +1,212 @@
-//! Samples that would own a latent factor of a cohort autoencoder (`outrider --null nb-ae`,
-//! `splice-screen --null bb-ae`).
+//! Samples that stand apart from their cohort (`outrider`, `splice-screen --null bb-ae`).
 //!
 //! Both autoencoders fit every sample. A failed or swapped library differs from all others in many
-//! genes at once, which is the strongest factor of the cohort: one latent dimension then describes
-//! that single sample, its expected values equal its observed ones, and it is reported as clean.
-//! In sample space such a factor is the sample itself, so the sample's leverage `sum_k v_jk^2` over
-//! the leading factors `v_k` is close to 1 (it averages `q / N`, and a confounder shared by several
-//! samples spreads over them). Leverage does not depend on how the factors are rotated. The samples
-//! found here are left out of the fit and compared with the model of the others.
+//! genes at once; a latent factor then describes that sample alone, its expected values equal its
+//! observed ones, and it is reported without a call, as if it were clean. Two or three libraries that
+//! failed the same way share such a factor. This module names them. It changes nothing in the model
+//! and removes no call, because a patient's sample can be unusual without having failed.
+//!
+//! What matters is whether the *other* samples explain a sample, not how much of the leading factors
+//! it carries: with many real factors in a small cohort every normal sample has a high leverage. Each
+//! row is centred on its median, scaled by its MAD and clipped, so that a few lost genes cannot make
+//! a sample unusual. With the Gram matrix `G` of the samples and `M = (G + lambda I)^-1`, the ridge
+//! regression of the sample group `S` on all other samples leaves the residual products
+//! `(M_SS)^-1 - lambda I`, with the weights `M_.S (M_SS)^-1` (block inverse). `lambda` is the residual
+//! sum of squares of the median sample, i.e. the noise of a sample; residuals are divided by
+//! `1 + 2 |w|^2`, the noise the regression adds. A sample stands apart when that ratio exceeds
+//! `omega(beta)^2` (Gavish & Donoho 2014): alone, it would hold a factor above the noise threshold.
+//! Members of a group must each exceed it when the whole group is predicted from the others.
 
-use crate::outrider_ae::{MAX_Q, gram};
-use crate::outrider_qsel::gavish_donoho_rank_of_gram;
-use crate::splicing::power_iter_svd_vec;
+use rayon::prelude::*;
 
-/// PCA leverage above which a sample is left out of the fit.
-const MAX_LEVERAGE: f64 = 0.75;
-/// Smallest cohort in which samples are left out.
+use crate::outrider_ae::gram;
+use crate::outrider_qsel::{gavish_donoho_omega, sym_eigenvalues};
+use crate::size_factors::median;
+
+/// Clipping of the standardised rows, in MAD-based SDs.
+const CLIP: f64 = 5.0;
+/// Smallest cohort examined; also at least two rows per sample.
 const MIN_SAMPLES: usize = 8;
+/// Closest samples tried as partners of each sample.
+const PARTNERS: usize = 4;
+const MAX_ROUNDS: usize = 30;
+const TOL: f64 = 1e-3;
+/// Rows standardised at a time.
+const BLOCK: usize = 512;
 
-/// Gram of the samples in `keep`, each row centred on its mean over `keep` (from `Y^T Y` alone).
-#[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
-pub(crate) fn centred_gram(gram: &[f64], n: usize, keep: &[usize]) -> Vec<f64> {
-    let width = keep.len();
-    let row_sums: Vec<f64> = keep
-        .iter()
-        .map(|&i| keep.iter().map(|&k| gram[i * n + k]).sum())
-        .collect();
-    let total: f64 = row_sums.iter().sum();
-    let wf = width as f64;
-    let mut out = vec![0.0_f64; width * width];
-    for (r, &i) in keep.iter().enumerate() {
-        for (col, &j) in keep.iter().enumerate() {
-            out[r * width + col] =
-                gram[i * n + j] - (row_sums[r] + row_sums[col]) / wf + total / (wf * wf);
-        }
+/// Median-centred, MAD-scaled and clipped copy of a row (zeros if it has no spread).
+fn standardise(row: &[f64], keep: &[usize]) -> Vec<f64> {
+    let x: Vec<f64> = keep.iter().map(|&s| row[s]).collect();
+    let mid = median(&x);
+    let dev: Vec<f64> = x.iter().map(|v| (v - mid).abs()).collect();
+    let sd = 1.4826 * median(&dev);
+    if sd <= 1e-9 {
+        return vec![0.0; x.len()];
     }
-    out
-}
-
-/// Leverage of each sample on the top `rank` factors of the centred Gram matrix.
-fn leverages(mut gram: Vec<f64>, n: usize, rank: usize) -> Vec<f64> {
-    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(rank);
-    for _ in 0..rank {
-        let vec = power_iter_svd_vec(&mut gram, n, &basis).1;
-        basis.push(vec);
-    }
-    (0..n)
-        .map(|s| basis.iter().map(|v| v[s] * v[s]).sum())
+    x.iter()
+        .map(|v| ((v - mid) / sd).clamp(-CLIP, CLIP))
         .collect()
 }
 
-/// Samples of the log-scale rows `xc` (rows x `n`) to leave out of an autoencoder fit, ascending.
-/// Factors considered: one more than the Gavish-Donoho rank (the largest automatic choice), or `q`
-/// if larger. The worst sample goes first and the factors are recomputed without it; at most a
-/// quarter of the cohort is left out.
-#[must_use]
-pub(crate) fn dominating_samples(xc: &[Vec<f64>], n: usize, q: usize) -> Vec<usize> {
-    let full = gram(xc, n);
-    // Samples without data are all-zero columns: no factor can load on them.
-    let mut keep: Vec<usize> = (0..n).filter(|&s| full[s * n + s] > 0.0).collect();
-    let mut out = Vec::new();
-    while keep.len() >= MIN_SAMPLES && out.len() < n >> 2 {
-        let sub = centred_gram(&full, n, &keep);
-        let rank = (gavish_donoho_rank_of_gram(sub.clone(), keep.len(), xc.len()) + 1)
-            .max(q)
-            .min(MAX_Q.min(keep.len() - 2));
-        let lev = leverages(sub, keep.len(), rank);
-        let worst = (0..keep.len())
-            .filter(|&i| lev[i] > MAX_LEVERAGE)
-            .max_by(|&a, &b| lev[a].total_cmp(&lev[b]).then(b.cmp(&a)));
-        let Some(worst) = worst else {
-            break;
-        };
-        out.push(keep.remove(worst));
+/// `X^T X` of the standardised rows over the samples `keep`.
+fn standardised_gram(rows: &[Vec<f64>], keep: &[usize]) -> Vec<f64> {
+    let mut total = vec![0.0; keep.len() * keep.len()];
+    for block in rows.chunks(BLOCK) {
+        let z: Vec<Vec<f64>> = block.par_iter().map(|r| standardise(r, keep)).collect();
+        for (t, v) in total.iter_mut().zip(gram(&z, keep.len())) {
+            *t += v;
+        }
     }
-    out.sort_unstable();
+    total
+}
+
+/// Inverse of the symmetric positive-definite `n x n` matrix `a + ridge I` (Gauss-Jordan; the pivots
+/// of such a matrix are positive in any order).
+fn inverse(a: &[f64], n: usize, ridge: f64) -> Vec<f64> {
+    let mut m = a.to_vec();
+    for i in 0..n {
+        m[i * n + i] += ridge;
+    }
+    for p in 0..n {
+        let pivot = 1.0 / m[p * n + p];
+        m[p * n + p] = 1.0;
+        for v in &mut m[p * n..(p + 1) * n] {
+            *v *= pivot;
+        }
+        let row = m[p * n..(p + 1) * n].to_vec();
+        m.par_chunks_mut(n)
+            .enumerate()
+            .filter(|(i, _)| *i != p)
+            .for_each(|(_, other)| {
+                let fac = std::mem::take(&mut other[p]);
+                for (dst, v) in other.iter_mut().zip(&row) {
+                    *dst -= fac * v;
+                }
+            });
+    }
+    m
+}
+
+/// Every sample against the others at one noise level `lambda`.
+struct Unshared {
+    m: Vec<f64>,
+    n: usize,
+    lambda: f64,
+}
+
+impl Unshared {
+    fn at(gram: &[f64], n: usize, lambda: f64) -> Self {
+        Self {
+            m: inverse(gram, n, lambda),
+            n,
+            lambda,
+        }
+    }
+
+    /// Residual sum of squares of each member of `group` given all samples outside it, over the noise
+    /// the prediction adds; the smallest one.
+    fn residual(&self, group: &[usize]) -> f64 {
+        let g = group.len();
+        let block: Vec<f64> = (group.iter())
+            .flat_map(|&a| group.iter().map(move |&b| self.m[a * self.n + b]))
+            .collect();
+        let joint = inverse(&block, g, 0.0);
+        (0..g)
+            .map(|c| {
+                // Column `c` of `M_.S (M_SS)^-1` is 1 in row `group[c]`, 0 in the others of the group.
+                let norm: f64 = (0..self.n)
+                    .map(|i| {
+                        (group.iter().enumerate())
+                            .map(|(b, &s)| self.m[s * self.n + i] * joint[b * g + c])
+                            .sum::<f64>()
+                            .powi(2)
+                    })
+                    .sum();
+                (joint[c * g + c] - self.lambda) / 2.0_f64.mul_add(norm, -1.0).max(1.0)
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The samples most predictive of `s`, closest first.
+    fn partners(&self, s: usize) -> Vec<usize> {
+        let near = |i: &usize| self.m[s * self.n + i].powi(2) / self.m[i * self.n + i];
+        let mut others: Vec<usize> = (0..self.n).filter(|&i| i != s).collect();
+        others.sort_by(|a, b| near(b).total_cmp(&near(a)).then(a.cmp(b)));
+        others.truncate(PARTNERS);
+        others
+    }
+
+    /// Pairs and triples of `s` with its closest samples.
+    fn groups(&self, s: usize) -> Vec<Vec<usize>> {
+        let near = self.partners(s);
+        let mut out = Vec::new();
+        for (i, &a) in near.iter().enumerate() {
+            out.push(vec![s, a]);
+            out.extend(near[i + 1..].iter().map(|&b| vec![s, a, b]));
+        }
+        for g in &mut out {
+            g.sort_unstable();
+        }
+        out
+    }
+}
+
+/// Noise level at which the median sample's residual equals it, and the regressions there.
+fn at_noise_level(gram: &[f64], n: usize) -> Option<Unshared> {
+    let mut lambda = median(&sym_eigenvalues(gram.to_vec(), n));
+    for _ in 0..MAX_ROUNDS {
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return None;
+        }
+        let fit = Unshared::at(gram, n, lambda);
+        let resid: Vec<f64> = (0..n).map(|s| fit.residual(&[s])).collect();
+        let next = median(&resid);
+        if (next / lambda - 1.0).abs() <= TOL {
+            return Some(fit);
+        }
+        lambda = next;
+    }
+    Some(Unshared::at(gram, n, lambda)).filter(|_| lambda > 0.0)
+}
+
+/// Groups of one to three samples (ascending, no sample twice) whose profile over the log-scale
+/// `rows` (rows x `n`) no other sample shares. Samples without data (all-zero columns) are skipped.
+#[must_use]
+pub(crate) fn samples_standing_apart(rows: &[Vec<f64>], n: usize) -> Vec<Vec<usize>> {
+    let keep: Vec<usize> = (0..n)
+        .filter(|&s| rows.iter().any(|r| r[s].abs() > 0.0))
+        .collect();
+    if keep.len() < MIN_SAMPLES || rows.len() < 2 * keep.len() {
+        return Vec::new();
+    }
+    let width = keep.len();
+    let Some(fit) = at_noise_level(&standardised_gram(rows, &keep), width) else {
+        return Vec::new();
+    };
+    let cut = fit.lambda * gavish_donoho_omega(width, rows.len()).powi(2);
+    let mut out: Vec<Vec<usize>> = (0..width)
+        .filter(|&s| fit.residual(&[s]) > cut)
+        .map(|s| vec![s])
+        .collect();
+    let mut together: Vec<(f64, Vec<usize>)> = (0..width)
+        .into_par_iter()
+        .flat_map_iter(|s| fit.groups(s))
+        .map(|g| (fit.residual(&g), g))
+        .filter(|(resid, _)| *resid > cut)
+        .collect();
+    together.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, group) in together {
+        if !out.iter().flatten().any(|s| group.contains(s)) {
+            out.push(group);
+        }
+    }
+    for s in out.iter_mut().flatten() {
+        *s = keep[*s];
+    }
+    out.sort();
     out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::outrider_qsel::std_normal;
-    use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
-
-    /// `rows x n` noise (SD 0.2) with two cohort factors; `odd(row, sample)` is added.
-    fn matrix(n: usize, rows: usize, odd: impl Fn(usize, usize) -> f64) -> Vec<Vec<f64>> {
-        let mut rng = ChaCha8Rng::seed_from_u64(45);
-        let h: Vec<[f64; 2]> = (0..n)
-            .map(|_| [std_normal(&mut rng), std_normal(&mut rng)])
-            .collect();
-        (0..rows)
-            .map(|r| {
-                let d = [0.3 * std_normal(&mut rng), 0.3 * std_normal(&mut rng)];
-                (0..n)
-                    .map(|s| {
-                        d[0] * h[s][0] + d[1] * h[s][1] + 0.2 * std_normal(&mut rng) + odd(r, s)
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_sample_with_its_own_factor_is_found_and_shared_factors_are_not() {
-        let none = Vec::<usize>::new();
-        assert_eq!(
-            dominating_samples(&matrix(40, 800, |_, _| 0.0), 40, 1),
-            none
-        );
-        // 30 % of the rows shifted in sample 7 only.
-        let shift = |r: usize| if r.is_multiple_of(2) { 1.5 } else { -1.5 };
-        let one = |r: usize, s: usize| if s == 7 && r % 10 < 3 { shift(r) } else { 0.0 };
-        assert_eq!(
-            dominating_samples(&matrix(40, 800, one), 40, 1),
-            [7],
-            "automatic rank"
-        );
-        assert_eq!(dominating_samples(&matrix(40, 800, one), 40, 3), [7]);
-        // A batch of four samples with the same shift is a confounder, not a bad sample.
-        let batch = |r: usize, s: usize| if s < 4 && r % 10 < 3 { shift(r) } else { 0.0 };
-        assert_eq!(dominating_samples(&matrix(40, 800, batch), 40, 1), none);
-        // Two different failures are both found.
-        let two = |r: usize, s: usize| match s {
-            3 if r % 10 < 3 => shift(r),
-            9 if r % 10 > 6 => shift(r >> 1),
-            _ => 0.0,
-        };
-        assert_eq!(dominating_samples(&matrix(40, 800, two), 40, 1), [3, 9]);
-    }
-}
+#[path = "cohort_guard_tests.rs"]
+mod tests;

@@ -30,7 +30,7 @@ use rayon::prelude::*;
 
 use crate::fmath;
 use crate::ln_gamma_lanes::bb_cell_lls;
-use crate::outrider_ae::{GlmObs, MAX_Q, RIDGE, ROUNDS, dot, fisher_step, pca_init};
+use crate::outrider_ae::{GlmObs, MAX_Q, ROUNDS, dot, fisher_step, pca_init};
 use crate::outrider_null::digamma;
 use crate::outrider_qsel::{
     INJECT_SEED, LatentQChoice, SEARCH_GENES, auprc, gavish_donoho_rank_centred, search_q,
@@ -178,7 +178,7 @@ fn update_decoder(m: &mut Model, c: &JunctionCounts) {
                 let mut beta = [0.0_f64; MAX_Q + 1];
                 beta[..dq].copy_from_slice(d);
                 beta[dq] = b;
-                fisher_step(&mut beta[..=dq], (dq, RIDGE), obs);
+                fisher_step(&mut beta[..=dq], dq, obs);
                 (beta[..dq].to_vec(), beta[dq])
             },
         )
@@ -205,7 +205,7 @@ fn update_latent(m: &mut Model, c: &JunctionCounts) {
                 })
                 .collect();
             let mut beta = model.h[s].clone();
-            fisher_step(&mut beta, (q, RIDGE), &obs);
+            fisher_step(&mut beta, q, &obs);
             beta
         })
         .collect();

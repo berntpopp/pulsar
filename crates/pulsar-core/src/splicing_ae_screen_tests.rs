@@ -160,34 +160,55 @@ fn held_out_screen_is_identical_for_every_thread_count_and_for_all_cells() {
     assert_eq!(one, run(2, &all), "--all changes the filters, not the p");
 }
 
-#[test]
-fn a_failed_sample_is_not_absorbed_by_a_latent_factor() {
-    let mut c = cohort((40, 500, 1), 47, &[]);
-    // Sample 6: a third of the junctions swapped to their complement.
-    for i in (0..500).step_by(3) {
-        c.k[i][6] = c.n[i][6] - c.k[i][6];
+/// A third of the junctions of `samples` swapped to their complement.
+fn fail(c: &mut JunctionCounts, samples: &[usize]) {
+    for i in (0..c.k.len()).step_by(3) {
+        for &s in samples {
+            c.k[i][s] = c.n[i][s] - c.k[i][s];
+        }
     }
-    let rows = rows_of(&c);
-    let calls = |ae: SpliceAeConfig| {
-        let cfg = Fraser2OutlierConfig::default();
-        let prep = prepare_bb_ae(&rows, &cfg, &ae, 40);
-        let mut per = vec![0; 40];
-        let _ = prep.stream_samples::<()>(&cfg, ae.fdr_method, |s, cells| {
-            per[s] = (cells.iter())
-                .filter(|x| x.padj_fdr <= 0.1 && x.delta_jaccard.abs() >= 0.1)
-                .count();
-            Ok(())
-        });
-        (prep.dominating, per)
-    };
-    for latent_q in [None, Some(3)] {
-        let (dominating, per) = calls(SpliceAeConfig {
+}
+
+#[test]
+fn failed_samples_that_a_latent_factor_absorbs_are_named() {
+    for failed in [vec![6], vec![6, 20], vec![6, 20, 31]] {
+        let mut c = cohort((40, 500, 1), 47, &[]);
+        fail(&mut c, &failed);
+        let rows = rows_of(&c);
+        for latent_q in [None, Some(3)] {
+            let ae = SpliceAeConfig {
+                latent_q,
+                ..SpliceAeConfig::default()
+            };
+            let prep = prepare_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 40);
+            assert_eq!(prep.standing_apart, [failed.as_slice()], "q {latent_q:?}");
+        }
+    }
+}
+
+/// With a large `--latent-q` the former guard left normal samples out and called cells in them.
+#[test]
+fn normal_samples_keep_their_place_whatever_q_is_asked_for() {
+    for (seed, latent_q) in [(51, Some(15)), (52, Some(20)), (53, None)] {
+        let c = cohort((25, 400, 3), seed, &[]);
+        let ae = SpliceAeConfig {
             latent_q,
             ..SpliceAeConfig::default()
-        });
-        assert_eq!(dominating, [6], "q {latent_q:?}");
-        assert!(per[6] > 50, "q {latent_q:?}: {per:?}");
-        assert!(per.iter().sum::<usize>() - per[6] <= 6, "{per:?}");
+        };
+        let (rows, cfg) = (rows_of(&c), Fraser2OutlierConfig::default());
+        let prep = prepare_bb_ae(&rows, &cfg, &ae, 25);
+        assert_eq!(
+            prep.standing_apart,
+            Vec::<Vec<usize>>::new(),
+            "{latent_q:?}"
+        );
+        let cells = screen_bb_ae(&rows, &cfg, &ae, 25).cells;
+        let called = |x: &&Fraser2CohortOutlier| x.padj_fdr <= 0.05 && x.delta_jaccard.abs() >= 0.1;
+        let calls = cells.iter().filter(called).count();
+        assert!(
+            calls <= 2,
+            "q {latent_q:?}: {calls} calls without an outlier"
+        );
     }
 }
 

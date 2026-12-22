@@ -146,7 +146,8 @@ fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
             cohort[s].push(rec);
         }
     }
-    let (calls, bad) = detect_outliers_and_aberrant_samples(&cohort, &[], &t_null());
+    let screen = detect_outliers_and_aberrant_samples(&cohort, &[], &t_null());
+    let (calls, bad) = (screen.calls, screen.aberrant);
     let aberrant = include_str!("../../../fixtures/outrider_parity.aberrant.tsv");
     let want_bad: Vec<&str> = aberrant.lines().skip(1).collect();
     let got_bad: Vec<&str> = bad.iter().map(|&s| samples[s]).collect();
@@ -398,10 +399,11 @@ fn with_failed_sample(sample: usize, seed: u64) -> Vec<Vec<GeneQuantRecord>> {
 }
 
 #[test]
-fn a_failed_sample_is_aberrant_whatever_q_and_output_filters() {
+fn a_failed_sample_is_named_whatever_q_and_output_filters() {
     let recs = with_failed_sample(9, 371);
     let run = |cfg: &OutriderConfig| detect_outliers_and_aberrant_samples(&recs, &[], cfg);
     let default = OutriderConfig::default();
+    let qc = |s: &OutriderScreen| (s.aberrant.clone(), s.standing_apart.clone());
     for null in [OutriderNull::NbAe, OutriderNull::T] {
         for latent_q in [None, Some(3)] {
             let base = OutriderConfig {
@@ -417,26 +419,111 @@ fn a_failed_sample_is_aberrant_whatever_q_and_output_filters() {
                 min_abs_log2_fc: 4.0,
                 ..base
             };
-            let (calls, bad) = run(&base);
-            assert_eq!(bad, [9], "{null:?} q {latent_q:?}");
-            assert_eq!(run(&all).1, bad, "--all: {null:?} q {latent_q:?}");
-            assert_eq!(run(&strong).1, bad, "|log2 FC|: {null:?} q {latent_q:?}");
-            assert!(calls.iter().all(|c| c.sample_idx != 9));
+            let got = run(&base);
+            // Under `nb-ae` a latent factor describes the sample: no outlying genes, so it is only
+            // named. The leave-one-out model sees them and removes it.
+            let want = match null {
+                OutriderNull::NbAe => (vec![], vec![vec![9]]),
+                OutriderNull::T => (vec![9], vec![]),
+            };
+            assert_eq!(qc(&got), want, "{null:?} q {latent_q:?}");
+            assert_eq!(qc(&run(&all)), want, "--all: {null:?} q {latent_q:?}");
+            assert_eq!(
+                qc(&run(&strong)),
+                want,
+                "|log2 FC|: {null:?} q {latent_q:?}"
+            );
         }
     }
-    let q = auto_nb_ae_latent_q(&recs, &default).map(|c| c.q);
-    assert!(
-        q.is_some_and(|q| q <= 3),
-        "the failed sample adds no factor: {q:?}"
-    );
 }
 
 #[test]
-fn no_sample_is_left_out_or_aberrant_in_a_cohort_without_failures() {
+fn two_samples_that_failed_the_same_way_are_named_together() {
+    let mut recs = with_failed_sample(9, 371);
+    for (g, r) in recs[23].iter_mut().enumerate() {
+        r.raw_fragments = match g % 20 {
+            0..3 => r.raw_fragments * 6,
+            10..13 => r.raw_fragments.div_euclid(6),
+            _ => r.raw_fragments,
+        };
+    }
+    let cfg = OutriderConfig::default();
+    let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
+    assert_eq!(got.aberrant, Vec::<usize>::new());
+    assert_eq!(got.standing_apart, [[9, 23]]);
+    // One of the two has too many outliers and is removed: the other one is still named.
+    let first = Tested::new(&recs, (0..recs.len()).collect(), &[], &cfg);
+    assert_eq!(first.standing_apart(&[9]), [[23]]);
+}
+
+/// `n x 600` cohort with `factors` latent factors (log SD 0.6 together), NB noise.
+fn many_factors(n: usize, factors: usize, seed: u64) -> Vec<Vec<GeneQuantRecord>> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut draw = |len: usize| -> Vec<f64> { (0..len).map(|_| normal(&mut rng)).collect() };
+    let h: Vec<Vec<f64>> = (0..n).map(|_| draw(factors)).collect();
+    let d: Vec<Vec<f64>> = (0..600).map(|_| draw(factors)).collect();
+    let mut noise = ChaCha8Rng::seed_from_u64(seed + 1_000);
+    (h.iter())
+        .map(|h| {
+            (d.iter().enumerate())
+                .map(|(g, d)| {
+                    let dot: f64 = h.iter().zip(d).map(|(a, b)| a * b).sum();
+                    let mu = 200.0 * fmath::exp(0.6 * dot / f64_len(factors).sqrt());
+                    let mut r = make_gene_rec(g, 10.0, 1.0);
+                    r.raw_fragments = f64_to_u32(nb_draw(&mut noise, mu, 40));
+                    r
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[expect(clippy::cast_precision_loss, reason = "small test sizes")]
+fn f64_len(n: usize) -> f64 {
+    n as f64
+}
+
+/// Leaving normal samples out of the fit (many factors, small cohort, or a large `--latent-q`)
+/// removed them with all their calls. How many losses are found is asked with the automatic `q`:
+/// 10 factors for 25 samples absorb half of them whatever happens to the samples.
+#[test]
+fn a_lost_gene_is_called_and_no_normal_sample_is_flagged_with_many_factors() {
+    for (n, factors, latent_q) in [(25, 8, None), (30, 6, None), (25, 3, Some(10))] {
+        let mut recs = many_factors(n, factors, 380);
+        let lost: Vec<(usize, usize)> = (0..8).map(|i| (3 * i, 40 + 60 * i)).collect();
+        for &(s, g) in &lost {
+            recs[s][g].raw_fragments = 0;
+        }
+        let cfg = OutriderConfig {
+            latent_q,
+            ..OutriderConfig::default()
+        };
+        let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
+        assert_eq!(got.aberrant, Vec::<usize>::new(), "{n} x {factors}");
+        assert_eq!(
+            got.standing_apart,
+            Vec::<Vec<usize>>::new(),
+            "{n} x {factors}"
+        );
+        let found = (lost.iter())
+            .filter(|&&(s, g)| {
+                (got.calls.iter()).any(|c| c.sample_idx == s && c.gene_id == recs[s][g].gene_id)
+            })
+            .count();
+        assert!(
+            found >= 7 || latent_q.is_some(),
+            "{n} x {factors} q {latent_q:?}: {found} of 8 found"
+        );
+    }
+}
+
+#[test]
+fn no_sample_is_flagged_in_a_cohort_without_failures() {
     for seed in [372, 373, 374] {
         let (recs, _) = low_rank_nb(40, 600, seed);
-        let (_, bad) = detect_outliers_and_aberrant_samples(&recs, &[], &OutriderConfig::default());
-        assert_eq!(bad, Vec::<usize>::new(), "seed {seed}");
+        let got = detect_outliers_and_aberrant_samples(&recs, &[], &OutriderConfig::default());
+        assert_eq!(got.aberrant, Vec::<usize>::new(), "seed {seed}");
+        assert_eq!(got.standing_apart, Vec::<Vec<usize>>::new(), "seed {seed}");
     }
 }
 
@@ -460,6 +547,10 @@ fn samples_without_reads_are_aberrant_and_do_not_change_the_others() {
     with_empty.push(empty);
     with_empty.push(Vec::new());
     let got = detect_outliers_and_aberrant_samples(&with_empty, &[], &all);
-    assert_eq!((clean.1.len(), got.1.as_slice()), (0, [40, 41].as_slice()));
-    assert_eq!(got.0, clean.0);
+    assert_eq!(clean.aberrant, Vec::<usize>::new());
+    assert_eq!(
+        (got.aberrant.as_slice(), &got.no_reads),
+        ([40, 41].as_slice(), &got.aberrant)
+    );
+    assert_eq!(got.calls, clean.calls);
 }
