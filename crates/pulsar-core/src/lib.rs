@@ -61,6 +61,8 @@ pub mod ref_planes;
 pub mod seq;
 pub mod seq_flat;
 pub mod short_vcf;
+mod short_vcf_format;
+mod short_vcf_genotype;
 mod short_vcf_indel;
 mod short_vcf_kinship;
 mod splice_motif;

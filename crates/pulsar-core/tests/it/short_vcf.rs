@@ -20,7 +20,8 @@ fn counts_at_snp(r1_alt: bool, r2_alt: bool, (q1, q2): (u8, u8)) -> (u32, u32, u
         seq: seq.clone(),
     };
     let chroms = VariantSplicedIndex::build(&[contig], &snps, &[]).chroms;
-    let mut acc = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
+    let mut acc =
+        ShortReadVcfAccumulator::from_target_snps(&chroms, &snps).with_uncovered_targets();
     let (sp, tier) = (AlignedSpan::new(40, 120, 80), RealignTier::Tier0HammingVcf);
     let m1 = MateAlignment::single_span((0, false, tier), (1, 1, 1, 0), (0, 80), sp);
     let m2 = MateAlignment::single_span((0, true, tier), (1, 1, 1, 0), (0, 80), sp);

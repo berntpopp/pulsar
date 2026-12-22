@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -21,7 +22,8 @@ use pulsar_core::qc::{FragmentReads, QcAccumulator};
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{
-    ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord, format_short_read_vcf,
+    GenotypeCall, ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord,
+    append_short_read_vcf_rows, short_read_vcf_header,
 };
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
@@ -31,6 +33,8 @@ use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
     extract_rg_sample, format_fraser2_tsv,
 };
+use pulsar_io::partial_file::PartialFile;
+use pulsar_io::retry_io::RetryIo;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -294,6 +298,21 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
     pulsar_io::partial_file::write_output(path, text).map_err(|s| io_file_err(path, s))
 }
 
+/// [`write_text_file`] for a text produced in pieces: `body` hands them to its argument.
+fn stream_text_file(
+    path: &Path,
+    body: impl FnOnce(&mut dyn FnMut(&str) -> Result<(), EvalError>) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    let err = |s| io_file_err(path, s);
+    let partial = PartialFile::for_output(path);
+    let file = File::create(partial.as_ref().map_or(path, PartialFile::path)).map_err(err)?;
+    let mut w = BufWriter::with_capacity(1 << 20, RetryIo::new(file));
+    body(&mut |text| w.write_all(text.as_bytes()).map_err(err))?;
+    w.flush().map_err(err)?;
+    drop(w);
+    partial.map_or(Ok(()), |p| p.commit().map_err(err))
+}
+
 fn write_chunk_to_sam<W: Write>(
     sam_writer: Option<(&Path, &mut W)>,
     sam_buf: &mut String,
@@ -394,12 +413,8 @@ type StreamAccumulators = (
     Option<ShortReadVcfAccumulator>,
 );
 
-/// [`StreamAccumulators`] with the VCF accumulator finished into its records.
-type FinishedAccumulators = (
-    Option<CoverageAccumulator>,
-    Option<QcAccumulator>,
-    Option<Vec<ShortVcfRecord>>,
-);
+/// [`StreamAccumulators`] after the VCF is written.
+type FinishedAccumulators = (Option<CoverageAccumulator>, Option<QcAccumulator>);
 
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
@@ -621,10 +636,7 @@ fn reject_long_reads_for_packed_outputs(
 
 /// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
 struct ChunkWriters<'a> {
-    sam: Option<(
-        &'a Path,
-        std::io::BufWriter<pulsar_io::retry_io::RetryIo<std::fs::File>>,
-    )>,
+    sam: Option<(&'a Path, BufWriter<RetryIo<File>>)>,
     sam_buf: String,
     chr_names: Vec<String>,
     rg_id: Option<String>,
@@ -742,10 +754,12 @@ fn stream_align_and_write_outputs(
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
     let bam_sha = writers.finish(spec, index)?;
-    let vcf_recs = vcf.map(|v| v.finish(&index.chroms, &ShortVcfConfig::default()));
-    let genotyped = (vcf_recs.as_deref()).filter(|_| ase_from_calls(spec, snps));
-    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, genotyped.unwrap_or(&[]));
-    Ok((quant_out, (cov, qc, vcf_recs), bam_sha, fusions))
+    let genotyped = match vcf {
+        Some(v) => finish_vcf(spec, index, &v, ase_calls)?,
+        None => Vec::new(),
+    };
+    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, &genotyped);
+    Ok((quant_out, (cov, qc), bam_sha, fusions))
 }
 
 fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
@@ -755,21 +769,51 @@ fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
         .unwrap_or_else(|| "SAMPLE_1".to_owned())
 }
 
+/// Genotype `acc` and write `--out-vcf` chromosome by chromosome, so that a run never holds all
+/// records or the whole text. Returns the records `--ase-from-calls` uses (none unless `keep`).
+fn finish_vcf(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    acc: &ShortReadVcfAccumulator,
+    keep: bool,
+) -> Result<Vec<ShortVcfRecord>, EvalError> {
+    let mut ase = Vec::new();
+    let mut each_chrom = |write: &mut dyn FnMut(&[ShortVcfRecord]) -> Result<(), EvalError>| {
+        acc.finish_chroms(&index.chroms, &ShortVcfConfig::default(), |recs| {
+            write(&recs)?;
+            let het =
+                |r: &ShortVcfRecord| matches!(r.gt, GenotypeCall::Het | GenotypeCall::HetAlts);
+            ase.extend(recs.into_iter().filter(|r| keep && het(r)));
+            Ok(())
+        })
+    };
+    let Some(vcf_p) = &spec.out_vcf else {
+        each_chrom(&mut |_| Ok(()))?;
+        return Ok(ase);
+    };
+    let contigs: Vec<(String, usize)> = (index.chroms.iter())
+        .map(|c| (c.name.clone(), c.ref_seq.len()))
+        .collect();
+    stream_text_file(vcf_p, |w| {
+        w(&short_read_vcf_header(&contigs, &bench_sample_name(spec)))?;
+        each_chrom(&mut |recs| {
+            // one bounded buffer per slice of rows, not per chromosome
+            recs.chunks(16_384).try_for_each(|part| {
+                let mut text = String::new();
+                append_short_read_vcf_rows(&mut text, part, &contigs);
+                w(&text)
+            })
+        })
+    })?;
+    Ok(ase)
+}
+
 fn write_monorail_coverage_and_qc(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     q_txs: &[QuantTranscript],
-    (cov_acc, qc_acc, vcf_recs): FinishedAccumulators,
+    (cov_acc, qc_acc): FinishedAccumulators,
 ) -> Result<(), EvalError> {
-    if let (Some(vcf_p), Some(recs)) = (&spec.out_vcf, vcf_recs) {
-        let contigs: Vec<(String, usize)> = index
-            .chroms
-            .iter()
-            .map(|c| (c.name.clone(), c.ref_seq.len()))
-            .collect();
-        let sample = bench_sample_name(spec);
-        write_text_file(vcf_p, &format_short_read_vcf(&recs, &contigs, &sample))?;
-    }
     let Some(c) = cov_acc else {
         return Ok(());
     };

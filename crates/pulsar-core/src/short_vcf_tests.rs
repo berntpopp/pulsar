@@ -1,6 +1,7 @@
 use super::*;
 use crate::aligner::{IndexContig, VariantSplicedIndex};
 use crate::realign::RealignTier;
+use GenotypeCall::HomRef;
 use KinshipRelation::{DuplicateOrMonozygotic, FirstDegree, Unrelated};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -23,7 +24,8 @@ fn make_test_chroms() -> (Vec<IndexedChrom>, Vec<IndexSnp>) {
 #[test]
 fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
     let (chroms, snps) = make_test_chroms();
-    let mut shard_a = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
+    let mut shard_a =
+        ShortReadVcfAccumulator::from_target_snps(&chroms, &snps).with_uncovered_targets();
     let mut shard_b = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
     assert_eq!(shard_a.target_site_count(), 3);
     let (ref_slice, qual) = (&chroms[0].ref_seq[40..120], vec![b'I'; 80]);
@@ -61,6 +63,10 @@ fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
     assert!(vcf.contains(
         "chr1\t151\t.\tG\tA\t0\tPASS\tDP=0;AF=0.0000\tGT:DP:AD:GQ:PL\t./.:0:0,0:0:0,0,0"
     ));
+    // By default a target site without a read is not written.
+    shard_a.uncovered_targets = false;
+    let covered = shard_a.finish(&chroms, &ShortVcfConfig::default());
+    assert_eq!(covered, recs[..3]);
 }
 fn build_simulated_trio_cohort() -> Vec<(String, Vec<ShortVcfRecord>)> {
     let (gts, hwe) = ([HomRef, Het, HomAlt], [HomRef, Het, Het, HomAlt]);
@@ -251,8 +257,14 @@ fn oracle_finish(
     cfg: &ShortVcfConfig,
 ) -> Vec<ShortVcfRecord> {
     let mut out = Vec::new();
-    for (&(cid, pos), &(rb, ab)) in &acc.target_sites {
-        let counts = counts_map.get(&(cid, pos)).copied().unwrap_or([0; 4]);
+    let mut targets = BTreeMap::new();
+    for (cid, sites) in (0u8..).zip(&acc.target_sites) {
+        targets.extend(sites.iter().map(|&(pos, r, a)| ((cid, pos), (r, a))));
+    }
+    for (&(cid, pos), &(rb, ab)) in &targets {
+        let Some(&counts) = counts_map.get(&(cid, pos)) else {
+            continue;
+        };
         let rc = base_to_idx(rb).map_or(0, |i| counts[i]);
         let ac = base_to_idx(ab).map_or(0, |i| counts[i]);
         let dp: u32 = counts.iter().sum();
@@ -261,15 +273,17 @@ fn oracle_finish(
         } else {
             compute_diploid_genotype_likelihoods(rc, ac)
         };
-        out.push(ShortVcfRecord::new(
-            (cid, pos, rb, ab),
-            (rc, ac, dp),
-            (gt, gq, pl),
-            true,
-        ));
+        let mut rec = ShortVcfRecord::new((cid, pos, rb, ab), (rc, ac, dp), (gt, gq, pl), true);
+        let other = (0..4).filter(|&i| ![rb, ab].contains(&b"ACGT"[i]));
+        let third = other.max_by_key(|&i| counts[i]).unwrap();
+        let call = triallelic_call([rc, ac, counts[third]]);
+        if dp >= cfg.min_depth && counts[third] >= cfg.min_alt_count && call.0.has_second_alt() {
+            rec.set_second_alt(vec![b"ACGT"[third]], counts[third], call);
+        }
+        out.push(rec);
     }
     for (&loc, &counts) in counts_map {
-        if !acc.target_sites.contains_key(&loc)
+        if !targets.contains_key(&loc)
             && let Some(rec) = build_denovo_record(chroms, loc, counts, cfg)
         {
             out.push(rec);
@@ -356,4 +370,110 @@ fn denovo_memory_tracks_alt_sites_not_covered_bases() {
         new_bytes * 3 < old_bytes,
         "old {old_bytes} B, new {new_bytes} B"
     );
+}
+
+/// Q3 likelihood model: with no second-ALT read it is the biallelic model (up to rounding), and
+/// clear mixtures give their genotype.
+#[test]
+fn triallelic_call_extends_the_biallelic_model() {
+    for (r, a) in [(30, 0), (0, 30), (15, 15), (40, 8), (3, 60)] {
+        let ((gt, _, pl), (gt3, _, pl3)) = (
+            compute_diploid_genotype_likelihoods(r, a),
+            triallelic_call([r, a, 0]),
+        );
+        assert_eq!(gt, gt3, "{r},{a}");
+        assert!(
+            (0..3).all(|i| pl[i].abs_diff(pl3[i]) <= 1),
+            "{pl:?} {pl3:?}"
+        );
+    }
+    let gt = |c| triallelic_call(c).0;
+    assert_eq!(gt([0, 30, 30]), GenotypeCall::HetAlts);
+    assert_eq!(gt([1, 20, 9]), GenotypeCall::HetAlts);
+    assert_eq!(gt([30, 1, 30]), GenotypeCall::HetAlt2);
+    assert_eq!(gt([0, 1, 60]), GenotypeCall::HomAlt2);
+    assert_eq!(gt([0, 200, 3]), HomAlt);
+    assert_eq!(gt([100, 100, 4]), Het);
+    assert_eq!(triallelic_call([20, 10, 10]).1, 0); // three equal alleles: no diploid genotype
+}
+
+fn site_record(counts: [u32; 4], cfg: &ShortVcfConfig) -> Option<ShortVcfRecord> {
+    build_denovo_record(&make_test_chroms().0, (0, 50), counts, cfg) // REF A
+}
+
+#[test]
+fn compound_het_snv_is_one_multiallelic_record() {
+    let cfg = ShortVcfConfig::default();
+    let rec = site_record([0, 30, 0, 28], &cfg).unwrap();
+    let row = format_short_read_vcf(&[rec], &[("chr1".into(), 400)], "S");
+    let row: Vec<&str> = row.lines().last().unwrap().split('\t').collect();
+    assert_eq!((row[3], row[4]), ("A", "C,T"));
+    assert_eq!(row[7], "DP=58;AF=0.5172,0.4828");
+    let f: Vec<&str> = row[9].split(':').collect();
+    assert_eq!((f[0], f[1], f[2]), ("1/2", "58", "0,30,28"));
+    let pl: Vec<u32> = f[4].split(',').map(|p| p.parse().unwrap()).collect();
+    assert!(pl.len() == 6 && pl[4] == 0 && pl.iter().filter(|&&p| p >= 20).count() == 5);
+    // Errors do not make a site multi-allelic, and three real alleles are no call.
+    assert_eq!(site_record([0, 200, 0, 3], &cfg).unwrap().gt, HomAlt);
+    assert_eq!(
+        site_record([100, 100, 0, 4], &cfg).unwrap().second_alt,
+        None
+    );
+    assert_eq!(site_record([20, 10, 0, 10], &cfg), None);
+}
+
+/// Two indels at one position: one record with a shared REF, `1/2`, `AD` summing to the depth.
+#[test]
+fn compound_het_indels_are_one_multiallelic_record() {
+    let cfg = ShortVcfConfig::default();
+    let key = |r: &str, a: &str| (0u8, 90u32, r.as_bytes().to_vec(), a.as_bytes().to_vec());
+    let (d3, d6, i2) = (key("TCCC", "T"), key("TCCCGCC", "T"), key("T", "TAA"));
+    let run = |keys: &[(&SrIndelKey, (u32, u32))], ins, del| {
+        let r = build_indel_site(&mut keys.to_vec(), (ins, del), &cfg)?;
+        let alt = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        let ad = (
+            r.ref_count,
+            r.alt_count,
+            r.second_alt.as_ref().map(|b| b.count),
+        );
+        let alts = (
+            alt(&r.alt_allele),
+            r.second_alt.as_ref().map(|b| alt(&b.allele)),
+        );
+        Some((r.gt.as_vcf_str(), alt(&r.ref_allele), alts, ad))
+    };
+    let tri = |r: &str, a: &str, b: &str, ad: (u32, u32, u32)| {
+        let alts = (a.to_owned(), Some(b.to_owned()));
+        Some(("1/2", r.to_owned(), alts, (ad.0, ad.1, Some(ad.2))))
+    };
+    assert_eq!(
+        run(&[(&d3, (30, 0)), (&d6, (28, 0))], (58, 0), (0, 0)),
+        tri("TCCCGCC", "TGCC", "T", (0, 30, 28))
+    );
+    // All insertion fragments cover the base after the anchor, no deletion fragment does.
+    assert_eq!(
+        run(&[(&i2, (30, 30)), (&d3, (28, 0))], (58, 0), (30, 0)),
+        tri("TCCC", "TAACCC", "T", (0, 30, 28))
+    );
+    // Stutter next to a homozygous or heterozygous deletion does not add a record.
+    let one = |r: &str, gt, ad: (u32, u32)| {
+        Some((gt, r.to_owned(), ("T".to_owned(), None), (ad.0, ad.1, None)))
+    };
+    let hom = [(&d3, (120, 0)), (&d6, (3, 0))];
+    assert_eq!(run(&hom, (123, 0), (0, 0)), one("TCCC", "1/1", (0, 120)));
+    let het = [(&d3, (30, 0)), (&d6, (3, 0))];
+    assert_eq!(run(&het, (63, 0), (30, 0)), one("TCCC", "0/1", (30, 30)));
+}
+
+/// A target site whose reads carry another ALT reports it instead of a confident `1/1` or `./.`.
+#[test]
+fn target_site_reports_a_supported_other_alt() {
+    let cfg = ShortVcfConfig::default();
+    let run = |counts| {
+        let r = target_record((0, 50), (b'A', b'G'), counts, &cfg);
+        (r.gt.as_vcf_str(), r.second_alt.map(|b| (b.allele, b.count)))
+    };
+    assert_eq!(run([0, 0, 20, 20]), ("1/2", Some((b"T".to_vec(), 20))));
+    assert_eq!(run([0, 0, 0, 20]), ("2/2", Some((b"T".to_vec(), 20))));
+    assert_eq!(run([20, 0, 20, 1]), ("0/1", None));
 }
