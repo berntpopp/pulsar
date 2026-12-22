@@ -30,6 +30,11 @@ struct Sim {
 
 /// [`GENES`] genes with a `k`-bp middle exon on random sequence, alternating strands.
 fn sim(k: usize) -> Sim {
+    sim_with(k, |_, _| ())
+}
+
+/// [`sim`] with the exon bases edited before the index is built.
+fn sim_with(k: usize, edit: impl Fn(&mut [u8], &Gene)) -> Sim {
     let mut rng = ChaCha8Rng::seed_from_u64(0x5352_3100 + k as u64);
     let (mut genes, mut txs, mut pos) = (Vec::new(), Vec::new(), 1_000usize);
     for i in 0..GENES {
@@ -52,6 +57,7 @@ fn sim(k: usize) -> Sim {
             seq[d..d + 2].copy_from_slice([b"GT", b"CT"][i % 2]);
             seq[a - 2..a].copy_from_slice([b"AG", b"AC"][i % 2]);
         }
+        edit(&mut seq, g);
     }
     let ctg = IndexContig {
         name: "c".into(),
@@ -291,6 +297,74 @@ fn clipped_reads_have_no_stub_blocks_across_a_junction() {
                 let bp = |s: &AlignedSpan| s.end - s.start;
                 assert!(m.r_start == 0 || bp(&sp[0]) >= 5, "{at}");
                 assert!(m.r_end == 100 || bp(&sp[sp.len() - 1]) >= 5, "{at}");
+            }
+        }
+    }
+}
+
+/// The next exon and the one behind it agree in the 8-16 bp a read reaches into them, but for the
+/// base of a variant: the annotated junction with that mismatch, not a skip, at both read ends.
+#[test]
+fn variant_at_an_exon_edge_is_not_an_exon_skip() {
+    let (mut n, mut other) = (0, 0);
+    let flip = |b: u8| b"CGTA"[b"ACGT".iter().position(|&x| x == b).unwrap()];
+    for over in [8, 9, 11, 13, 16] {
+        for at in 0..over {
+            // Exon 3 starts and exon 1 ends like the middle exon.
+            let s = sim_with(100, |seq, g| {
+                let (head, tail) = (g[1].0..g[1].0 + over, g[1].1 - over..g[1].1);
+                let (mut head, mut tail) = (seq[head].to_vec(), seq[tail].to_vec());
+                head[at] = flip(head[at]);
+                tail[over - 1 - at] = flip(tail[over - 1 - at]);
+                seq[g[2].0..g[2].0 + over].copy_from_slice(&head);
+                seq[g[0].1 - over..g[0].1].copy_from_slice(&tail);
+            });
+            for (i, g) in s.genes.iter().enumerate() {
+                let e = |x: usize| &s.seq[g[x].0..g[x].1];
+                let right = [&e(0)[200 + over - LEN..], &e(2)[..over]].concat();
+                let left = [&e(0)[200 - over..], &e(2)[..LEN - over]].concat();
+                for (r, known) in [(right, (g[0].1, g[1].0)), (left, (g[1].1, g[2].0))] {
+                    let m = align(&s, &r, i % 3 == 0);
+                    let got = (junctions(&m), m.nm(), m.soft_clipped);
+                    let what = format!("gene {i}, {over} bp, base {at}: {got:?}");
+                    assert_ne!(got.0, [(g[0].1, g[2].0)], "{what}");
+                    n += 1;
+                    other += usize::from(got != (vec![known], 1, 0));
+                }
+            }
+        }
+    }
+    // Three bases of random sequence may move the skip to two other canonical sites.
+    assert!(other * 1_000 < n, "{other} of {n} elsewhere");
+}
+
+/// A 61-66 bp fragment, the rest adapter, with up to 4 bp in the neighbouring exon: those are clipped,
+/// and the read stays mapped although the longer clip alone would cost more than its edits may.
+#[test]
+fn short_fragments_with_a_stub_stay_mapped() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5354_5542);
+    let s = sim(100);
+    for (i, g) in s.genes.iter().enumerate() {
+        for (n, len) in (0..=4).flat_map(|n| (61..=66).map(move |len| (n, len))) {
+            let junk: Vec<u8> = (len..LEN).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            let r = [
+                &junk[..],
+                &s.seq[g[0].1 - n..g[0].1],
+                &s.seq[g[1].0..g[1].0 + len - n],
+            ]
+            .concat();
+            let l = [
+                &s.seq[g[1].1 + n - len..g[1].1],
+                &s.seq[g[2].0..g[2].0 + n],
+                &junk,
+            ]
+            .concat();
+            for r in [r, l] {
+                let m = align(&s, &r, i % 3 == 0);
+                assert!(
+                    usize::from(m.soft_clipped) <= LEN - len + n,
+                    "gene {i}, {n} of {len}: {m:?}"
+                );
             }
         }
     }

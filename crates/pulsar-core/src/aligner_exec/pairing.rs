@@ -22,16 +22,28 @@ pub(super) fn place_pair(
 ) -> Mates {
     let (a, b) = match (t1.best, t2.best) {
         (Some(a), Some(b)) => (a, b),
-        (Some(a), None) => return (Some(a), rescue_mate_near_anchor(index, &a, r2, cfg)),
-        (None, Some(b)) => return (rescue_mate_near_anchor(index, &b, r1, cfg), Some(b)),
+        (Some(a), None) => {
+            return (
+                t1.finish(&index.chroms),
+                rescue_mate_near_anchor(index, &a, r2, cfg),
+            );
+        }
+        (None, Some(b)) => {
+            return (
+                rescue_mate_near_anchor(index, &b, r1, cfg),
+                t2.finish(&index.chroms),
+            );
+        }
         (None, None) => return (None, None),
     };
-    if a.nh > 1 && b.nh <= 1 {
+    let (n1, n2) = (t1.loci(&index.chroms), t2.loci(&index.chroms));
+    if a.nh > 1 && n2 <= 1 {
         settle_by_mate(index, &mut t1, (r1, &b), cfg);
-    } else if b.nh > 1 && a.nh <= 1 {
-        settle_by_mate(index, &mut t2, (r2, &a), cfg);
     }
-    let (mut m1, mut m2) = (t1.best, t2.best);
+    if b.nh > 1 && n1 <= 1 {
+        settle_by_mate(index, &mut t2, (r2, &t1.best.unwrap_or(a)), cfg);
+    }
+    let (mut m1, mut m2) = (t1.finish(&index.chroms), t2.finish(&index.chroms));
     if let (Some(a), Some(b)) = (m1, m2)
         && !is_concordant_pair(&a, &b, cfg)
     {
@@ -57,6 +69,7 @@ fn settle_by_mate(
     if let Some(cur) = tr.best
         && let Some(m) = try_reanchor_mate(index, mate, read, &cur, cfg)
     {
+        *tr = BestMateTracker::default();
         tr.best = Some(m);
     }
 }

@@ -26,13 +26,24 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   partial skip of a `3–4 bp` exon looks complete in the splice table.
 - **Identical exons:** A read that fits two exon copies equally well has `NH 2`
   and `MAPQ 3` unless its mate lies within `3 kb` of only one of them (annotated
-  introns not counted). It is written, and counted in the splice table, at the
-  copy with the lower coordinate: for copies identical over their whole length
-  the split counts of the two exons are not meaningful. `1–2` bases past a
-  junction are no evidence for either copy; such a read keeps `NH 1`.
+  introns not counted; a gap over more than `1024` annotated introns counts as
+  longer). Of several copies within reach it is written, and counted in the
+  splice table, at the one next to the mate; if the mate does not decide, at the
+  first. Neither is evidence: for copies identical over their whole length the
+  split counts of the two exons are not meaningful. `1–2` bases past a junction
+  are no evidence for either copy; such a read keeps `NH 1`. So do `3–5` bases
+  that fit two exons by chance (exons that agree in fewer than `12` of their
+  first `16` bases); the exon is then a guess at `MAPQ 60`. At most five equal
+  placements are compared.
 - **Clipped ends:** A block of `1–4 bp` between a clip and a junction is clipped
   too. Where a `4 bp` end block with a `4–10 bp` insertion scores better than
   the longer clip, that is written instead (6 of 12000 records in one test set).
+- **`--low-mem` changes some alignments:** It leaves out about half of the seeds
+  more than `512 bp` from an annotated exon (everywhere without a GTF), so other
+  candidates are found in repeats. In simulated genes with `99 %` identical
+  tandem copies `913` of `40000` records differed from a run without it (none
+  with a GTF); with other repeats `762` of `60000` without a GTF and `254` with
+  one. Accuracy was about the same. Do not mix the two modes in a cohort.
 - **Reference size:** At most `255` contigs, `3.355 Gbp` and `1,310,720` distinct
   exon-junction windows from the GTF; more is an error. `--primary-only` drops
   contigs named with `_`, `HLA-` or `EBV` and keeps scaffolds named like

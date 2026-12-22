@@ -285,7 +285,9 @@ impl VariantSplicedIndex {
         Self::try_build_owned_with_mode(contigs.to_vec(), snps, transcripts, false)
     }
 
-    /// Fallibly build a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s with optional `low_mem` seed thinning.
+    /// Fallibly build a [`VariantSplicedIndex`] consuming owned [`IndexContig`]s with optional `low_mem` seed thinning:
+    /// about half the seeds more than 512 bp from an annotated exon are left out, so reads there, above
+    /// all in repeats, can align differently than with the full index.
     pub fn try_build_owned_with_mode(
         contigs: Vec<IndexContig>,
         snps: &[IndexSnp],

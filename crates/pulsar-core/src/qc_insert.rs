@@ -43,22 +43,59 @@ pub(crate) fn cdna_insert_span(
     Some(outer.saturating_sub(seen.saturating_add(hidden)) as usize)
 }
 
-/// Shortest cDNA distance across the genomic gap `(from, to)` when the best set of disjoint annotated
-/// introns (`introns`: sorted `(donor, acceptor, strand)`) inside it is spliced out.
-pub(crate) fn min_cdna_gap(introns: &[(u32, u32, SpliceStrand)], (from, to): (u32, u32)) -> u32 {
+/// Most annotated introns between two mates that [`cdna_gap_within`] weighs against each other.
+const MAX_GAP_INTRONS: usize = 1_024;
+
+/// Whether the genomic gap `(from, to)` is at most `max` bases of cDNA when the best set of disjoint
+/// annotated introns (`introns`: sorted `(donor, acceptor, strand)`) inside it is spliced out. Most
+/// long gaps end at the first `max` bases outside every intron. One over more than
+/// [`MAX_GAP_INTRONS`] introns counts as longer: a gap of up to 500 kb is measured for every
+/// fragment of a gene with a second copy.
+pub(crate) fn cdna_gap_within(
+    introns: &[(u32, u32, SpliceStrand)],
+    (from, to): (u32, u32),
+    max: u32,
+) -> bool {
     let i0 = introns.partition_point(|i| i.0 < from);
-    let inside = &introns[i0..i0 + introns[i0..].partition_point(|i| i.0 < to)];
+    let inside = &introns[i0..];
+    let usable = |d: u32, ac: u32| d < ac && ac <= to;
+    let (mut end, mut exonic, mut n) = (from, 0, 0);
+    for &(d, ac, _) in inside.iter().take_while(|i| i.0 < to) {
+        n += 1;
+        if usable(d, ac) {
+            exonic += d.saturating_sub(end);
+            end = end.max(ac);
+        }
+        if exonic > max || n > MAX_GAP_INTRONS {
+            return false;
+        }
+    }
+    if exonic + to.saturating_sub(end) > max {
+        return false;
+    }
+    let inside = &inside[..n];
     // `saved[k]`: most intron bases that introns `k..` can remove (weighted interval scheduling).
-    let mut saved = vec![0u32; inside.len() + 1];
+    let mut saved = [0u32; MAX_GAP_INTRONS + 1];
     for (k, &(d, ac, _)) in inside.iter().enumerate().rev() {
-        let take = if d < ac && ac <= to {
-            ac - d + saved[inside.partition_point(|i| i.0 < ac)]
+        let take = if usable(d, ac) {
+            ac - d + saved[first_from(inside, k, ac)]
         } else {
             0
         };
         saved[k] = saved[k + 1].max(take);
     }
-    to.saturating_sub(from).saturating_sub(saved[0])
+    to.saturating_sub(from).saturating_sub(saved[0]) <= max
+}
+
+/// First of `introns[k..]` that starts at or after `pos`; near `k` for all but the longest introns.
+fn first_from(introns: &[(u32, u32, SpliceStrand)], k: usize, pos: u32) -> usize {
+    let (mut lo, mut step) = (k, 1);
+    while lo + step < introns.len() && introns[lo + step].0 < pos {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(introns.len());
+    lo + introns[lo..hi].partition_point(|i| i.0 < pos)
 }
 
 #[cfg(test)]
@@ -66,6 +103,8 @@ mod tests {
     use super::*;
     use crate::realign::RealignTier;
     use crate::splicing::{AlignedSpan, CandidateJunction};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
 
     fn mate(start: u32, is_rc: bool) -> MateAlignment {
         MateAlignment::single_span(
@@ -98,7 +137,14 @@ mod tests {
     #[test]
     fn shortest_gap_splices_out_the_best_disjoint_introns() {
         let i = |d, ac| (d, ac, SpliceStrand::Forward);
-        assert_eq!(min_cdna_gap(&[], (100, 1_000)), 900);
+        let is_gap = |introns: &[_], range, gap: u32| {
+            assert!(cdna_gap_within(introns, range, gap), "{range:?} {gap}");
+            assert!(
+                gap == 0 || !cdna_gap_within(introns, range, gap - 1),
+                "{range:?} {gap}"
+            );
+        };
+        is_gap(&[], (100, 1_000), 900);
         let tab = [
             i(50, 900),
             i(110, 400),
@@ -106,9 +152,48 @@ mod tests {
             i(420, 980),
             i(500, 1_200),
         ];
-        assert_eq!(min_cdna_gap(&tab, (100, 1_000)), 900 - 290 - 560);
-        assert_eq!(min_cdna_gap(&tab, (120, 1_000)), 880 - 560);
-        assert_eq!(min_cdna_gap(&tab, (1_000, 900)), 0);
+        is_gap(&tab, (100, 1_000), 900 - 290 - 560);
+        is_gap(&tab, (120, 1_000), 880 - 560);
+        is_gap(&tab, (1_000, 900), 0);
+    }
+
+    /// Against every choice of disjoint introns, for small random tables.
+    #[test]
+    fn cdna_gap_agrees_with_trying_every_chain() {
+        fn shortest(introns: &[(u32, u32, SpliceStrand)], (from, to): (u32, u32)) -> u32 {
+            let fits = introns
+                .iter()
+                .filter(|i| from <= i.0 && i.0 < i.1 && i.1 <= to);
+            fits.map(|i| i.0 - from + shortest(introns, (i.1, to)))
+                .fold(to - from, u32::min)
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(4);
+        for _ in 0..300 {
+            let mut tab: Vec<_> = (0..12)
+                .map(|_| {
+                    let d = rng.gen_range(0..900);
+                    (d, d + rng.gen_range(1..400), SpliceStrand::Forward)
+                })
+                .collect();
+            tab.sort_unstable_by_key(|i| (i.0, i.1));
+            let want = shortest(&tab, (100, 1_000));
+            assert!(cdna_gap_within(&tab, (100, 1_000), want), "{tab:?}");
+            assert!(
+                want > 0 && !cdna_gap_within(&tab, (100, 1_000), want - 1),
+                "{tab:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gap_over_too_many_introns_is_long() {
+        let n = u32::try_from(MAX_GAP_INTRONS).unwrap();
+        let tab: Vec<_> = (0..=n)
+            .map(|k| (100 * k, 100 * k + 99, SpliceStrand::Forward))
+            .collect();
+        assert!(cdna_gap_within(&tab, (0, 100 * n), n));
+        assert!(!cdna_gap_within(&tab, (0, 100 * n), n - 1));
+        assert!(!cdna_gap_within(&tab, (0, 100 * (n + 1)), n + 1));
     }
 
     /// Two mates can cross five junctions each.
