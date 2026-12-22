@@ -2,30 +2,7 @@ mod indel_split;
 mod stitch;
 mod tiled;
 
-use pulsar_core::index::RefAltCacheBlock;
-use pulsar_core::realign::discover_vcf_cryptic_splice_masks;
 use pulsar_core::seq::PackedRead2Bit;
-
-#[test]
-fn dual_bitplane_cryptic_splice_detector_finds_patient_vcf_created_gt_ag() {
-    let mut ref_seq = [b'C'; 128];
-    ref_seq[12] = b'A';
-    ref_seq[13] = b'T';
-    ref_seq[40] = b'A';
-    ref_seq[41] = b'A';
-
-    let mut alt_seq = ref_seq;
-    alt_seq[12] = b'G'; // AT -> GT novel cryptic donor
-    alt_seq[41] = b'G'; // AA -> AG novel cryptic acceptor
-
-    let block = &RefAltCacheBlock::encode_ref_alt_slices(&ref_seq, &alt_seq)[0];
-    let masks = discover_vcf_cryptic_splice_masks(block);
-
-    assert_eq!((masks.novel_vcf_donor_gt[0] >> 12) & 1, 1);
-    assert_eq!((masks.ref_donor_gt[0] >> 12) & 1, 0);
-    assert_eq!((masks.novel_vcf_acceptor_ag[0] >> 40) & 1, 1);
-    assert_eq!((masks.ref_acceptor_ag[0] >> 40) & 1, 0);
-}
 
 #[test]
 fn tiled_300bp_read_with_splice_junction_in_overlap_preserves_both_exons() {

@@ -1,13 +1,12 @@
-//! Abridged alignment: `SplicedLocusTemplate`, cryptic VCF splice masks, inline indels and virtual-window seeds.
+//! Abridged alignment: `SplicedLocusTemplate`, inline indels and virtual-window seeds.
 #![allow(
     clippy::similar_names,
-    reason = "canonical lo/hi dual-bitplane and donor/acceptor dinucleotide variable names"
+    reason = "canonical lo/hi dual-bitplane variable names"
 )]
 
 use crate::aligner::{MAX_MATE_SPANS, MateAlignment};
 #[doc(hidden)]
 pub use crate::aligner_mate::compute_template_diff_words;
-use crate::index::RefAltCacheBlock;
 pub use crate::realign_myers::{GappedIndelHit, PlanePair, realign_abridged_gapped};
 pub use crate::realign_split::best_range_indel_split;
 pub use crate::realign_tiled::{
@@ -128,74 +127,6 @@ impl SplicedLocusTemplate {
         let r_eq = (((self.ref_lo[w] >> b) & 1) == q_lo) && (((self.ref_hi[w] >> b) & 1) == q_hi);
         let a_eq = (((self.alt_lo[w] >> b) & 1) == q_lo) && (((self.alt_hi[w] >> b) & 1) == q_hi);
         r_eq || a_eq
-    }
-}
-
-/// Bitmasks of canonical `GT` donors and `AG` acceptors across a 128-bp `RefAltCacheBlock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CrypticSpliceMasks {
-    /// Canonical `GT` donor start bits present in primary `GRCh38` reference.
-    pub ref_donor_gt: [u64; 2],
-    /// Novel canonical `GT` donor start bits created exclusively by a patient VCF ALT allele.
-    pub novel_vcf_donor_gt: [u64; 2],
-    /// Canonical `AG` acceptor start bits present in primary `GRCh38` reference.
-    pub ref_acceptor_ag: [u64; 2],
-    /// Novel canonical `AG` acceptor start bits created exclusively by a patient VCF ALT allele.
-    pub novel_vcf_acceptor_ag: [u64; 2],
-}
-
-/// Discover canonical `GT` donors and `AG` acceptors across both Reference and VCF-ALT bitplanes in `O(1)`.
-#[must_use]
-pub const fn discover_vcf_cryptic_splice_masks(block: &RefAltCacheBlock) -> CrypticSpliceMasks {
-    let (mut r_d, mut n_d, mut r_a, mut n_a) = ([0u64; 2], [0u64; 2], [0u64; 2], [0u64; 2]);
-    let mut w = 0usize;
-    while w < 2 {
-        let (rl, rh, al, ah) = (
-            block.ref_lo[w],
-            block.ref_hi[w],
-            block.alt_lo[w],
-            block.alt_hi[w],
-        );
-        let (is_g_ref, is_t_ref, is_a_ref) = (!rl & rh, rl & rh, !rl & !rh);
-        let (is_g_any, is_t_any, is_a_any) = (
-            is_g_ref | (!al & ah),
-            is_t_ref | (al & ah),
-            is_a_ref | (!al & !ah),
-        );
-        let (rl1, rh1, al1, ah1) = (
-            block.ref_lo[1],
-            block.ref_hi[1],
-            block.alt_lo[1],
-            block.alt_hi[1],
-        );
-        let next_t_ref = if w == 0 { (rl1 & rh1) << 63 } else { 0 };
-        let next_t_any = if w == 0 {
-            ((rl1 & rh1) | (al1 & ah1)) << 63
-        } else {
-            0
-        };
-        let next_g_ref = if w == 0 { (!rl1 & rh1) << 63 } else { 0 };
-        let next_g_any = if w == 0 {
-            ((!rl1 & rh1) | (!al1 & ah1)) << 63
-        } else {
-            0
-        };
-        let (d_ref, d_any) = (
-            is_g_ref & ((is_t_ref >> 1) | next_t_ref),
-            is_g_any & ((is_t_any >> 1) | next_t_any),
-        );
-        let (a_ref, a_any) = (
-            is_a_ref & ((is_g_ref >> 1) | next_g_ref),
-            is_a_any & ((is_g_any >> 1) | next_g_any),
-        );
-        (r_d[w], n_d[w], r_a[w], n_a[w]) = (d_ref, d_any & !d_ref, a_ref, a_any & !a_ref);
-        w += 1;
-    }
-    CrypticSpliceMasks {
-        ref_donor_gt: r_d,
-        novel_vcf_donor_gt: n_d,
-        ref_acceptor_ag: r_a,
-        novel_vcf_acceptor_ag: n_a,
     }
 }
 
