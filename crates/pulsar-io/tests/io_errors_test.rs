@@ -242,10 +242,17 @@ chr3\t5\t.\tA\tG\t.\tPASS\t.\tGT\t1/1
     let _ = fs::remove_file(&p);
     let mut chr1 = set.snps_by_chrom.get("chr1").cloned().unwrap_or_default();
     chr1.sort_unstable();
-    // Only the 0|1 SNV (ALT on H2, lowercase) and the unphased 1/2 multi-allelic row survive.
-    assert_eq!(chr1, [(19, b'G', b'A'), (19, b'G', b'C'), (29, b'C', b't')]);
+    // The 0|1 SNV (ALT on H2, lowercase), the unphased 1/2 multi-allelic row, and the two rows
+    // without a genotype, which are ungenotyped sites.
+    let genotyped = [(19, b'G', b'A'), (19, b'G', b'C'), (29, b'C', b't')];
+    assert_eq!(chr1[..2], [(10, b'A', b'G'), (11, b'A', b'G')]);
+    assert_eq!(chr1[2..], genotyped);
+    assert_eq!(set.ungenotyped_by_chrom.get("chr1"), Some(&vec![10, 11]));
     assert_eq!(set.phase_set_by_chrom.get("chr1"), Some(&vec![(29, 77)]));
-    assert_eq!(set.unphased_het_by_chrom.get("chr1"), Some(&vec![19]));
+    assert_eq!(
+        set.unphased_het_by_chrom.get("chr1"),
+        Some(&vec![10, 11, 19])
+    );
     // Site-only rows: every ALT is an unphased het; positions 9, 5, 9 come out sorted and unique.
     assert_eq!(set.snps_by_chrom.get("chr2").map(Vec::len), Some(4));
     assert_eq!(set.unphased_het_by_chrom.get("chr2"), Some(&vec![4, 8]));
