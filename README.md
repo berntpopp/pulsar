@@ -124,7 +124,7 @@ H1–H9 numbers were measured at `f34e0e08808f` unless a row says otherwise.
 ## Workspace & Safety Discipline
 
 ```text
-pulsar-core  (pure, sync, zero filesystem I/O: seq, binning, index, realign, splicing, aligner, aligner_long, phasing)
+pulsar-core  (pure, sync, zero filesystem I/O: seq, index, realign, splicing, aligner, aligner_long, phasing)
     ▲
 pulsar-io    (streaming FASTA/FASTQ.gz/GTF/VCF.gz/BAM, parallel BGZF merge, HugePages/.pidx, RetryIo, GA4GH headers)
     ▲
@@ -133,7 +133,7 @@ pulsar-eval  (H1–H4 microbenchmarks, real-data evaluators, cohort/fusion/phasi
 pulsar-cli   (`pulsar` binary: `index`, `align`, `splice-screen`, `outrider`, `smoke`, `bench`, `ga4gh-header`)
 ```
 
-`unsafe_code = "deny"` is enforced workspace-wide via [`Cargo.toml`](Cargo.toml). Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in isolated SIMD (`index_simd.rs`, `realign_tier0.rs`, `realign_myers.rs`, `aligner_long_nw_simd.rs`) and Linux HugePage/mmap (`hugepage.rs`) modules, each with per-block `// SAFETY:` proofs and scalar reference parity tests.
+`unsafe_code = "deny"` is enforced workspace-wide via [`Cargo.toml`](Cargo.toml). Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in isolated SIMD (`index_simd.rs`, `aligner_long_nw_simd.rs`, and the benchmark-only `pulsar-eval/src/kernels/{probe,tier0,myers}_simd.rs`) and Linux HugePage/mmap (`hugepage.rs`) modules, each with per-block `// SAFETY:` proofs and scalar reference parity tests.
 
 ---
 

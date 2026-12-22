@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::seq::BucketSortKey;
+use crate::kernels::sort_key::BucketSortKey;
 
 const STAGING_SLOTS: usize = 4; // 4 * 16 B = 64 B exact hardware cache line
 
@@ -70,38 +70,8 @@ const ZERO_KEY: BucketSortKey = BucketSortKey {
     read_len_r2: 0,
 };
 
-/// Sort `keys` by `(sort_key, frag_id)` and cut them into work units: the production twin of
-/// [`two_stage_radix_bin`] with an equal result. The bucket is the top bits of `sort_key`, so
-/// one parallel sort partitions as well.
-#[must_use]
-pub fn sort_into_work_units(
-    mut keys: Vec<BucketSortKey>,
-    cfg: BinningConfig,
-) -> ShardedBucketWorkspace {
-    keys.par_sort_unstable_by_key(|k| (k.sort_key, k.frag_id));
-    let bucket = |k: &BucketSortKey| k.primary_bucket(cfg.num_buckets_log2.clamp(1, 20));
-    let (mut work_units, mut start) = (Vec::new(), 0usize);
-    for run in keys.chunk_by(|a, b| bucket(a) == bucket(b)) {
-        #[expect(clippy::cast_possible_truncation, reason = "bucket < 2^20 fits in u32")]
-        let primary_bucket = bucket(&run[0]) as u32;
-        for unit in run.chunks(cfg.heavy_hitter_threshold.max(1)) {
-            let end = start + unit.len();
-            work_units.push(BucketWorkUnit {
-                start,
-                end,
-                primary_bucket,
-            });
-            start = end;
-        }
-    }
-    ShardedBucketWorkspace {
-        sorted_keys: keys,
-        work_units,
-    }
-}
-
 /// Partition and sort `keys` with zero atomic contention and heavy-hitter sub-sharding (the `H1`
-/// benchmark kernel; the aligner uses [`sort_into_work_units`]).
+/// benchmark kernel).
 #[must_use]
 pub fn two_stage_radix_bin(keys: &[BucketSortKey], cfg: BinningConfig) -> ShardedBucketWorkspace {
     if keys.is_empty() {
@@ -373,9 +343,38 @@ mod tests {
         assert_eq!(clamped.sorted_keys.len(), 16);
     }
 
+    /// Sort `keys` by `(sort_key, frag_id)` and cut them into work units: the oracle of
+    /// [`two_stage_radix_bin`]. The bucket is the top bits of `sort_key`, so
+    /// one parallel sort partitions as well.
+    fn sort_into_work_units(
+        mut keys: Vec<BucketSortKey>,
+        cfg: BinningConfig,
+    ) -> ShardedBucketWorkspace {
+        keys.par_sort_unstable_by_key(|k| (k.sort_key, k.frag_id));
+        let bucket = |k: &BucketSortKey| k.primary_bucket(cfg.num_buckets_log2.clamp(1, 20));
+        let (mut work_units, mut start) = (Vec::new(), 0usize);
+        for run in keys.chunk_by(|a, b| bucket(a) == bucket(b)) {
+            #[expect(clippy::cast_possible_truncation, reason = "bucket < 2^20 fits in u32")]
+            let primary_bucket = bucket(&run[0]) as u32;
+            for unit in run.chunks(cfg.heavy_hitter_threshold.max(1)) {
+                let end = start + unit.len();
+                work_units.push(BucketWorkUnit {
+                    start,
+                    end,
+                    primary_bucket,
+                });
+                start = end;
+            }
+        }
+        ShardedBucketWorkspace {
+            sorted_keys: keys,
+            work_units,
+        }
+    }
+
     #[test]
     fn sort_into_work_units_equals_radix_binning() {
-        use crate::seq::mix64;
+        use pulsar_core::seq::mix64;
         for (n, log2, cap) in [
             (0u32, 12, 64),
             (1, 12, 64),
@@ -407,49 +406,5 @@ mod tests {
             assert_eq!(sorted.sorted_keys, radix.sorted_keys, "n={n} log2={log2}");
             assert_eq!(sorted.work_units, radix.work_units, "n={n} log2={log2}");
         }
-    }
-
-    #[test]
-    fn local_bucket_u16_and_virtual_coord_roundtrip() {
-        use crate::aligner::{pack_virtual_coord, unpack_virtual_coord};
-        use crate::index::{INDEX_SHARDS_LOG2, compute_num_buckets_log2, scatter_seed_chunk};
-        for bucket_bits in [27u32, 28] {
-            let (local_bits, mask) = (bucket_bits - INDEX_SHARDS_LOG2, (1usize << bucket_bits) - 1);
-            let local_max = (1usize << local_bits) - 1;
-            for (i, s_id, low) in [(1u32, 17usize, 9), (2, 99, 77), (3, 4095, 65_535)] {
-                let b = (s_id << local_bits) | (low & local_max);
-                let slab = scatter_seed_chunk(&[((b as u64) << 34, 0, i, false)], mask, local_bits);
-                let pos = slab.offsets[s_id] as usize;
-                assert_eq!((s_id << local_bits) | usize::from(slab.local_b[pos]), b);
-                assert_eq!(slab.records[pos].flat_coord(), i);
-            }
-        }
-        for win_id in [0u32, 262_143, 262_144, 300_000, 524_287, 1_310_719] {
-            for offset in [0u16, 1, 160, 319, 511] {
-                let packed = pack_virtual_coord(win_id, offset).unwrap();
-                assert_eq!(unpack_virtual_coord(packed), (win_id, offset));
-            }
-        }
-        // Pin GRCh38 bucket sizing: standard mode -> 2^27 (8 GiB), low_mem -> 2^26 (4 GiB)
-        let grch38_bp = 3_088_286_401usize;
-        let vwins = 611_826usize;
-        assert_eq!(
-            compute_num_buckets_log2(grch38_bp.div_ceil(7) + vwins * 6),
-            27
-        );
-        assert_eq!(
-            compute_num_buckets_log2(grch38_bp.div_ceil(14) + vwins * 6),
-            26
-        );
-        let odd_hash = 1u64 << 63;
-        let mut raw = vec![
-            (odd_hash, 0u8, 100u32 + 79, false), // [79, 100) ends at exon start 100 -> dropped
-            (odd_hash, 0u8, 100u32 + 80, false), // [80, 101) overlaps exon [100, 200) by 1bp -> kept
-            (odd_hash, 0u8, 100u32 + 199, false), // [199, 220) overlaps exon [100, 200) by 1bp -> kept
-            (odd_hash, 0u8, 100u32 + 200, false), // [200, 221) starts at exon end 200 -> dropped
-        ];
-        crate::index::thin_non_exonic_seeds(&mut raw, 0, 100, &[(100, 200)]);
-        assert_eq!(raw.len(), 2);
-        assert_eq!((raw[0].2, raw[1].2), (180, 299));
     }
 }

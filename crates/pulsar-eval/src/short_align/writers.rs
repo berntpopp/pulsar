@@ -1,0 +1,140 @@
+//! The SAM, BAM and PCRM/CRAM outputs of the short-read align stream.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use pulsar_core::aligner::{MateAlignment, VariantSplicedIndex};
+use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
+use pulsar_io::cram_sort::SortingPcrmWriter;
+use pulsar_io::ga4gh::{append_paired_sam_records_with_rg, extract_rg_id};
+use pulsar_io::partial_file::OutputFile;
+
+use super::CustomGenomeBenchSpec;
+use super::stream::MatePair;
+use crate::real_data::EvalError;
+use crate::{FastqPair, io_file_err, open_sam_writer};
+
+fn write_chunk_to_sam<W: Write>(
+    sam_writer: Option<(&Path, &mut W)>,
+    sam_buf: &mut String,
+    chunk: &[FastqPair],
+    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+    (chr_names, rg_id): (&[&str], Option<&str>),
+) -> Result<(), EvalError> {
+    let Some((sam_p, w)) = sam_writer else {
+        return Ok(());
+    };
+    sam_buf.clear();
+    for (p, (m1, m2)) in chunk.iter().zip(mates) {
+        append_paired_sam_records_with_rg(sam_buf, p, (m1.as_ref(), m2.as_ref()), chr_names, rg_id);
+    }
+    w.write_all(sam_buf.as_bytes())
+        .map_err(|s| io_file_err(sam_p, s))
+}
+
+/// SHA-256 (hex) and size of a file, hashed while it was written.
+pub type WrittenDigest = Option<(String, u64)>;
+
+/// The coordinate-sorted outputs; both sort externally in bounded memory.
+type SortedWriters = (Option<SortingPcrmWriter>, Option<SortingBamWriter>);
+
+fn open_sorted_outputs(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+) -> Result<SortedWriters, EvalError> {
+    let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+    let cram = (spec.out_cram.as_deref())
+        .map(|p| {
+            SortingPcrmWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS)
+                .map_err(|e| io_file_err(p, e))
+        })
+        .transpose()?;
+    let bam = (spec.out_bam.as_deref())
+        .map(|p| SortingBamWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS))
+        .transpose()?;
+    Ok((cram, bam))
+}
+
+/// Feed one chunk to the sorted outputs; the BAM writer takes the pairs out of `chunk`.
+fn push_sorted_outputs(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    (chunk, mates): (&mut Vec<FastqPair>, &[MatePair]),
+    (cram, bam): &mut SortedWriters,
+) -> Result<(), EvalError> {
+    if let (Some(p), Some(w)) = (&spec.out_cram, cram) {
+        w.push(&index.chroms, chunk, mates)
+            .map_err(|s| io_file_err(p, s))?;
+    }
+    if let (Some(p), Some(w)) = (&spec.out_bam, bam) {
+        w.push(chunk, mates).map_err(|s| io_file_err(p, s))?;
+    }
+    Ok(())
+}
+
+/// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
+pub(super) struct ChunkWriters<'a> {
+    sam: Option<(&'a Path, OutputFile)>,
+    sam_buf: String,
+    chr_names: Vec<String>,
+    rg_id: Option<String>,
+    pub(super) sorted: SortedWriters,
+}
+
+impl<'a> ChunkWriters<'a> {
+    pub(super) fn open(
+        spec: &'a CustomGenomeBenchSpec,
+        index: &VariantSplicedIndex,
+    ) -> Result<Self, EvalError> {
+        let (rg, pg) = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
+        let sam = (spec.out_sam.as_deref())
+            .map(|p| open_sam_writer(p, &index.chroms, rg, pg).map(|w| (p, w)))
+            .transpose()?;
+        Ok(Self {
+            sam,
+            sam_buf: String::with_capacity(65_536),
+            chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
+            rg_id: rg.and_then(extract_rg_id),
+            sorted: open_sorted_outputs(spec, index)?,
+        })
+    }
+
+    pub(super) fn write(
+        &mut self,
+        spec: &CustomGenomeBenchSpec,
+        index: &VariantSplicedIndex,
+        chunk: &mut Vec<FastqPair>,
+        mates: &[MatePair],
+    ) -> Result<(), EvalError> {
+        let names: Vec<&str> = self.chr_names.iter().map(String::as_str).collect();
+        let sam_target = self.sam.as_mut().map(|(p, w)| (*p, w));
+        let names = (&names[..], self.rg_id.as_deref());
+        write_chunk_to_sam(sam_target, &mut self.sam_buf, chunk, mates, names)?;
+        push_sorted_outputs(spec, index, (chunk, mates), &mut self.sorted)
+    }
+
+    /// Complete and publish every output.
+    pub(super) fn finish(self, spec: &CustomGenomeBenchSpec) -> Result<OutputDigests, EvalError> {
+        let (cram, bam) = self.sorted;
+        let err = |p: &Option<PathBuf>, e| io_file_err(p.as_deref().unwrap_or(Path::new("-")), e);
+        Ok(OutputDigests {
+            sam: (self.sam.map(|(_, w)| w.finish()).transpose())
+                .map_err(|e| err(&spec.out_sam, e))?
+                .flatten(),
+            cram: (cram.map(SortingPcrmWriter::finish).transpose())
+                .map_err(|e| err(&spec.out_cram, e))?
+                .flatten(),
+            bam: (bam.map(SortingBamWriter::finish).transpose())
+                .map_err(|e| err(&spec.out_bam, e))?
+                .flatten(),
+        })
+    }
+}
+
+/// SHA-256 (hex) and size of the alignment outputs, hashed while they were written (for provenance).
+#[derive(Debug, Clone, Default)]
+pub struct OutputDigests {
+    pub sam: WrittenDigest,
+    pub bam: WrittenDigest,
+    pub cram: WrittenDigest,
+}

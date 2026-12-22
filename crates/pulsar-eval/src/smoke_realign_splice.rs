@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use pulsar_core::realign::{
-    BucketReadQuery, RealignTier, SplicedLocusTemplate, verify_bucket_cascade,
-    verify_read_banded_edit_oracle,
-};
+use pulsar_core::realign::{RealignTier, SplicedLocusTemplate};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{
     AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, FragmentObservation, HaplotypeTag,
@@ -19,6 +16,9 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::kernels::realign_cascade::{
+    BucketReadQuery, verify_bucket_cascade, verify_read_banded_edit_oracle,
+};
 use crate::smoke::{H3RealignReport, H4SplicingReport, SmokeScale, throughput_mitems};
 
 fn build_smoke_template() -> (SplicedLocusTemplate, [u8; 320]) {

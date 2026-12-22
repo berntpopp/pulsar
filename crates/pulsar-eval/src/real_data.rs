@@ -9,10 +9,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexLimitError, IndexTranscript, VariantSplicedIndex,
-    align_paired_batch,
+    AlignBatchSummary, AlignConfig, IndexContig, IndexLimitError, IndexTranscript,
+    PairedStreamState, VariantSplicedIndex,
 };
 use pulsar_core::quant::QuantTranscript;
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::error::IoError;
@@ -22,7 +23,7 @@ use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-pub use crate::custom_bench::{
+pub use crate::short_align::{
     CustomGenomeBenchReport, CustomGenomeBenchSpec, run_custom_genome_benchmark,
 };
 use crate::truth_eval::{
@@ -427,6 +428,20 @@ fn filter_bam_for_sampled_pairs(
     }
 }
 
+/// Align `pairs` through the streaming path of `pulsar align`, in its chunk size, and summarise them.
+#[must_use]
+pub fn align_pairs(
+    index: &VariantSplicedIndex,
+    pairs: &[(PackedRead2Bit, PackedRead2Bit)],
+    cfg: &AlignConfig,
+) -> AlignBatchSummary {
+    let (mut stream, mut mates) = (PairedStreamState::new(cfg), Vec::new());
+    for chunk in pairs.chunks(16_384) {
+        stream.align_and_record_chunk(index, chunk, cfg, &mut mates);
+    }
+    stream.finish(index, cfg)
+}
+
 #[inline]
 pub(crate) fn frags_per_sec(count: usize, ms: f64) -> f64 {
     #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
@@ -474,7 +489,7 @@ fn run_rnavar_benchmark(
     let pairs = read_fastq_pairs(&r1_p, &r2_p, max_pairs)?;
     let pairs_2bit: Vec<_> = pairs.iter().map(|p| (p.r1, p.r2)).collect();
     let t1 = Instant::now();
-    let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
+    let summary = align_pairs(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let mut bam = read_bam_fragments(&bam_p, 2)?;
     filter_bam_for_sampled_pairs(&index, &pairs, max_pairs.is_some(), &mut bam);
@@ -538,18 +553,14 @@ fn load_geuvadis_sample_pairs(
 fn align_geuvadis_cohort(
     index: &VariantSplicedIndex,
     sample_pairs: &[Vec<FastqPair>],
-) -> (
-    Vec<pulsar_core::aligner::AlignBatchSummary>,
-    f64,
-    (usize, usize, usize),
-) {
+) -> (Vec<AlignBatchSummary>, f64, (usize, usize, usize)) {
     let cfg = AlignConfig::default();
     let t1 = Instant::now();
     let summaries: Vec<_> = sample_pairs
         .iter()
         .map(|pairs| {
             let p2: Vec<_> = pairs.iter().map(|p| (p.r1, p.r2)).collect();
-            align_paired_batch(index, &p2, &cfg)
+            align_pairs(index, &p2, &cfg)
         })
         .collect();
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;

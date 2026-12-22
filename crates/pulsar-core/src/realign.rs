@@ -1,18 +1,18 @@
-//! Abridged alignment: `SplicedLocusTemplate`, cryptic VCF splice masks, and horizontal AVX-512 cascade.
+//! Abridged alignment: `SplicedLocusTemplate`, inline indels and virtual-window seeds.
 #![allow(
     clippy::similar_names,
-    reason = "canonical lo/hi dual-bitplane and donor/acceptor dinucleotide variable names"
+    reason = "canonical lo/hi dual-bitplane variable names"
 )]
 
 use crate::aligner::{MAX_MATE_SPANS, MateAlignment};
-use crate::index::RefAltCacheBlock;
+#[doc(hidden)]
+pub use crate::aligner_mate::compute_template_diff_words;
 pub use crate::realign_myers::{GappedIndelHit, PlanePair, realign_abridged_gapped};
 pub use crate::realign_split::best_range_indel_split;
 pub use crate::realign_tiled::{
     align_tiled_short_read, merge_tiled_mate_alignments, split_into_packed_tiles,
 };
-use crate::seq::{PackedRead2Bit, SYNCMER_K};
-use crate::{realign_myers, realign_tier0};
+use crate::seq::SYNCMER_K;
 
 /// Maximum concatenated exonic bases stored in an L1d-resident `SplicedLocusTemplate` (`5 * 64 = 320` bp).
 pub const MAX_TEMPLATE_LEN: usize = 320;
@@ -128,191 +128,6 @@ impl SplicedLocusTemplate {
         let a_eq = (((self.alt_lo[w] >> b) & 1) == q_lo) && (((self.alt_hi[w] >> b) & 1) == q_hi);
         r_eq || a_eq
     }
-}
-
-/// Bucketed read paired with its anchor-derived 5' stagger offset on `SplicedLocusTemplate`.
-#[derive(Debug, Clone, Copy)]
-pub struct BucketReadQuery {
-    /// Dual-bitplane packed query read (`<= 192` bp).
-    pub read: PackedRead2Bit,
-    /// Expected 0-based start offset on `SplicedLocusTemplate`.
-    pub stagger_offset: u16,
-}
-
-/// Verification outcome for a single bucketed read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BucketVerifyResult {
-    /// Non-VCF edit distance (`0` at both Ref and known VCF SNP alleles).
-    pub edit_distance: u8,
-    /// Count of known VCF ALT-allele bases observed (recorded on Tier-0 direct hits).
-    pub vcf_alt_matches: u8,
-    /// Cascade tier that solved this read.
-    pub tier: RealignTier,
-}
-
-/// Bitmasks of canonical `GT` donors and `AG` acceptors across a 128-bp `RefAltCacheBlock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CrypticSpliceMasks {
-    /// Canonical `GT` donor start bits present in primary `GRCh38` reference.
-    pub ref_donor_gt: [u64; 2],
-    /// Novel canonical `GT` donor start bits created exclusively by a patient VCF ALT allele.
-    pub novel_vcf_donor_gt: [u64; 2],
-    /// Canonical `AG` acceptor start bits present in primary `GRCh38` reference.
-    pub ref_acceptor_ag: [u64; 2],
-    /// Novel canonical `AG` acceptor start bits created exclusively by a patient VCF ALT allele.
-    pub novel_vcf_acceptor_ag: [u64; 2],
-}
-
-/// Discover canonical `GT` donors and `AG` acceptors across both Reference and VCF-ALT bitplanes in `O(1)`.
-#[must_use]
-pub const fn discover_vcf_cryptic_splice_masks(block: &RefAltCacheBlock) -> CrypticSpliceMasks {
-    let (mut r_d, mut n_d, mut r_a, mut n_a) = ([0u64; 2], [0u64; 2], [0u64; 2], [0u64; 2]);
-    let mut w = 0usize;
-    while w < 2 {
-        let (rl, rh, al, ah) = (
-            block.ref_lo[w],
-            block.ref_hi[w],
-            block.alt_lo[w],
-            block.alt_hi[w],
-        );
-        let (is_g_ref, is_t_ref, is_a_ref) = (!rl & rh, rl & rh, !rl & !rh);
-        let (is_g_any, is_t_any, is_a_any) = (
-            is_g_ref | (!al & ah),
-            is_t_ref | (al & ah),
-            is_a_ref | (!al & !ah),
-        );
-        let (rl1, rh1, al1, ah1) = (
-            block.ref_lo[1],
-            block.ref_hi[1],
-            block.alt_lo[1],
-            block.alt_hi[1],
-        );
-        let next_t_ref = if w == 0 { (rl1 & rh1) << 63 } else { 0 };
-        let next_t_any = if w == 0 {
-            ((rl1 & rh1) | (al1 & ah1)) << 63
-        } else {
-            0
-        };
-        let next_g_ref = if w == 0 { (!rl1 & rh1) << 63 } else { 0 };
-        let next_g_any = if w == 0 {
-            ((!rl1 & rh1) | (!al1 & ah1)) << 63
-        } else {
-            0
-        };
-        let (d_ref, d_any) = (
-            is_g_ref & ((is_t_ref >> 1) | next_t_ref),
-            is_g_any & ((is_t_any >> 1) | next_t_any),
-        );
-        let (a_ref, a_any) = (
-            is_a_ref & ((is_g_ref >> 1) | next_g_ref),
-            is_a_any & ((is_g_any >> 1) | next_g_any),
-        );
-        (r_d[w], n_d[w], r_a[w], n_a[w]) = (d_ref, d_any & !d_ref, a_ref, a_any & !a_ref);
-        w += 1;
-    }
-    CrypticSpliceMasks {
-        ref_donor_gt: r_d,
-        novel_vcf_donor_gt: n_d,
-        ref_acceptor_ag: r_a,
-        novel_vcf_acceptor_ag: n_a,
-    }
-}
-
-/// Run PULSAR's 3-tier horizontal Zen 5 AVX-512 abridged verification cascade over a bucket.
-#[must_use]
-pub fn verify_bucket_cascade(
-    tpl: &SplicedLocusTemplate,
-    queries: &[BucketReadQuery],
-    max_tier0_subs: u8,
-    band: u8,
-) -> Vec<BucketVerifyResult> {
-    let mut out = vec![
-        BucketVerifyResult {
-            edit_distance: u8::MAX,
-            vcf_alt_matches: 0,
-            tier: RealignTier::Tier2DivergentTail,
-        };
-        queries.len()
-    ];
-    realign_tier0::run_tier0_batches(tpl, queries, max_tier0_subs, &mut out);
-    let pending = realign_tier0::run_tier1a_pending(tpl, queries, band, &mut out);
-    realign_myers::run_tier1b_batches(tpl, queries, &pending, band, &mut out);
-    out
-}
-
-/// Zero-allocation stack verification of a single candidate [`BucketReadQuery`].
-#[inline]
-#[must_use]
-pub fn verify_single_query(
-    tpl: &SplicedLocusTemplate,
-    query: &BucketReadQuery,
-    max_tier0_subs: u8,
-    band: u8,
-) -> BucketVerifyResult {
-    let mut res = BucketVerifyResult {
-        edit_distance: u8::MAX,
-        vcf_alt_matches: 0,
-        tier: RealignTier::Tier2DivergentTail,
-    };
-    realign_tier0::tier0_scalar_one(tpl, query, max_tier0_subs, &mut res);
-    if res.edit_distance != u8::MAX {
-        return res;
-    }
-    if let Some(d) = realign_tier0::try_tier1a_microwfa_k3(tpl, query, band) {
-        res.edit_distance = d;
-        res.tier = RealignTier::Tier1AMicroWfa;
-        return res;
-    }
-    realign_myers::solve_tier1b_scalar(tpl, query, band, &mut res);
-    res
-}
-
-/// Exact scalar semi-global dual-allele DP oracle over `tpl[delta - band .. delta + m + band)` (Smoke Test 3).
-#[must_use]
-pub fn verify_read_banded_edit_oracle(
-    tpl: &SplicedLocusTemplate,
-    query: &BucketReadQuery,
-    band: u8,
-) -> u8 {
-    let m = usize::from(query.read.len);
-    if m == 0 {
-        return 0;
-    }
-    let delta = usize::from(query.stagger_offset);
-    let b = usize::from(band);
-    let t_start = delta.saturating_sub(b);
-    let t_end = (delta + m + b).min(tpl.valid_len());
-    if t_start >= t_end {
-        #[expect(clippy::cast_possible_truncation, reason = "m <= 192 fits in u8")]
-        return m as u8;
-    }
-
-    let mut prev: Vec<u16> = (0..=u16::from(query.read.len)).collect();
-    let mut curr = vec![0u16; m + 1];
-    let mut best = prev[m];
-
-    for t_pos in t_start..t_end {
-        curr[0] = 0; // Free leading gap inside `[delta - band .. delta + m + band)`
-        for i in 1..=m {
-            let qi = i - 1;
-            let q_valid = ((query.read.n_mask[qi >> 6] >> (qi & 63)) & 1) == 0;
-            let q_lo = (query.read.seq_lo[qi >> 6] >> (qi & 63)) & 1;
-            let q_hi = (query.read.seq_hi[qi >> 6] >> (qi & 63)) & 1;
-            let sub_cost = u16::from(!q_valid || !tpl.matches_at(t_pos, q_lo, q_hi));
-            let diag = prev[i - 1] + sub_cost;
-            let up = curr[i - 1] + 1;
-            let left = prev[i] + 1;
-            curr[i] = diag.min(up).min(left);
-        }
-        best = best.min(curr[m]);
-        core::mem::swap(&mut prev, &mut curr);
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "best <= m <= 192 fits in u8"
-    )]
-    let out = best as u8;
-    out
 }
 
 const fn base_to_bits(b: u8) -> (u64, u64, bool) {

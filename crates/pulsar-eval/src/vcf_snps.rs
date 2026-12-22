@@ -217,7 +217,7 @@ pub fn set_het_phasing(index: &mut VariantSplicedIndex, phasing: HetPhasing) {
 mod tests {
     use std::fmt::Write as _;
 
-    use pulsar_core::aligner::{AlignConfig, PairedStreamState, align_paired_batch};
+    use pulsar_core::aligner::{AlignConfig, PairedStreamState};
     use pulsar_core::quant::{GeneFragmentCounts, GeneQuantIndex, QuantTranscript};
     use pulsar_core::seq::PackedRead2Bit;
     use pulsar_core::splicing::SpliceStrand;
@@ -285,7 +285,7 @@ mod tests {
         let cfg = AlignConfig::default();
         let mut mates = Vec::new();
         PairedStreamState::align_chunk(&index, &pairs, &cfg, &mut mates);
-        let summary = align_paired_batch(&index, &pairs, &cfg);
+        let summary = crate::real_data::align_pairs(&index, &pairs, &cfg);
         let genes = GeneQuantIndex::build(
             1,
             &[QuantTranscript {

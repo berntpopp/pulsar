@@ -1,21 +1,42 @@
 //! `.pidx` v3 / legacy v2 file round trips, corruption guards and `HugePageBuffer`.
 
-use std::fs;
+use std::io::Write as _;
 use std::path::Path;
+use std::{fs, io};
 
+use pulsar_core::index::zerocopy::IntoBytes;
 use pulsar_core::index::{
     PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, RefAltCacheBlock,
 };
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView};
 use pulsar_core::ref_planes::ChromPlanes;
-use pulsar_io::hugepage::{
+
+use super::{
     HugePageBuffer, PIDX_MAGIC, PIDX_MAGIC_V2, PageMode, read_pidx_chrom_planes,
-    read_pidx_meta_from_file, read_pidx_tables, write_pidx_raw_tables, write_pidx_with_meta,
+    read_pidx_meta_from_file, read_pidx_tables, write_pidx_stream, write_pidx_with_meta,
     write_pidx_with_planes,
 };
 
+/// Write a legacy v2 `.pidx` (64 B bucket tables, no metadata); kept to test the v2 -> v3 migration.
+fn write_pidx_raw_tables(
+    path: &Path,
+    primary: &[PulsarHashBucket],
+    overflow: &[PulsarHashBucket],
+    block_slices: &[&[RefAltCacheBlock]],
+    counts: (u64, u64),
+) -> io::Result<()> {
+    let tables: [&[u8]; 2] = [primary.as_bytes(), overflow.as_bytes()];
+    let hash = (PIDX_MAGIC_V2, primary.len() as u64, overflow.len() as u64);
+    let n: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
+    write_pidx_stream(path, (hash, &tables), (n, counts.0, counts.1), &[], |w| {
+        block_slices
+            .iter()
+            .try_for_each(|s| w.write_all(s.as_bytes()))
+    })
+}
+
 #[test]
-fn pidx_roundtrip_and_corruption_guards() -> std::io::Result<()> {
+fn pidx_roundtrip_and_corruption_guards() -> io::Result<()> {
     let tmp = std::env::temp_dir().join(format!("pulsar_idx_rt_{}.pidx", std::process::id()));
     let mut b0 = PulsarHashBucket::EMPTY;
     b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);
@@ -53,7 +74,7 @@ fn pidx_roundtrip_and_corruption_guards() -> std::io::Result<()> {
 }
 
 #[test]
-fn hugepage_buffer_rejects_overflow_and_roundtrips_buckets() -> std::io::Result<()> {
+fn hugepage_buffer_rejects_overflow_and_roundtrips_buckets() -> io::Result<()> {
     let mut b0 = PulsarHashBucket::EMPTY;
     b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);
     assert!(HugePageBuffer::<u64>::new_zeroed(usize::MAX, PageMode::Standard4K).is_err());
@@ -66,7 +87,7 @@ fn hugepage_buffer_rejects_overflow_and_roundtrips_buckets() -> std::io::Result<
 }
 
 #[test]
-fn pidx_blocks_stream_into_per_contig_planes() -> std::io::Result<()> {
+fn pidx_blocks_stream_into_per_contig_planes() -> io::Result<()> {
     let tmp = std::env::temp_dir().join(format!("pulsar_planes_{}.pidx", std::process::id()));
     let r1 = b"ACGTN".repeat(1_700_000); // 66,407 blocks: more than one 65,536-block read piece
     let mut a2 = b"TTGCA".repeat(41);
@@ -97,7 +118,7 @@ fn check_v2_migration(
     (primary, overflow): (&[PulsarHashBucket], &[PulsarHashBucket]),
     blocks: &[RefAltCacheBlock],
     dense: &DenseHashIndex,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let block_slices = [blocks];
     write_pidx_raw_tables(tmp, primary, overflow, &block_slices, (42, 19))?;
     let (hdr2, dense2) = read_pidx_tables(tmp)?;
@@ -152,7 +173,7 @@ fn verify_corrupt_pidx_tables(
 }
 
 #[test]
-fn write_pidx_with_planes_matches_write_pidx_with_meta_byte_for_byte() -> std::io::Result<()> {
+fn write_pidx_with_planes_matches_write_pidx_with_meta_byte_for_byte() -> io::Result<()> {
     let pid = std::process::id();
     let p_meta = std::env::temp_dir().join(format!("pulsar_pidx_meta_{pid}.pidx"));
     let p_planes = std::env::temp_dir().join(format!("pulsar_pidx_planes_{pid}.pidx"));
@@ -193,7 +214,7 @@ fn write_pidx_with_planes_matches_write_pidx_with_meta_byte_for_byte() -> std::i
 
 /// IO-8: a flipped bit anywhere in the file fails the load instead of changing alignments.
 #[test]
-fn every_flipped_bit_of_a_pidx_is_refused() -> std::io::Result<()> {
+fn every_flipped_bit_of_a_pidx_is_refused() -> io::Result<()> {
     let tmp = std::env::temp_dir().join(format!("pulsar_pidx_flip_{}.pidx", std::process::id()));
     let mut b0 = PulsarHashBucket::EMPTY;
     b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);

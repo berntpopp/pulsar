@@ -312,7 +312,8 @@ impl SplicedLocusTemplate {
     }
 }
 
-pub(crate) fn compute_template_diff_words(
+#[must_use]
+pub fn compute_template_diff_words(
     tpl: &SplicedLocusTemplate,
     read: &PackedRead2Bit,
     diag: i32,

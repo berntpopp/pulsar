@@ -10,6 +10,7 @@ use std::{env, fs};
 mod align_args;
 mod cmd_align;
 mod cmd_align_fusion;
+mod cmd_align_long;
 mod cmd_bench;
 mod cmd_outrider;
 mod cmd_splice_screen;

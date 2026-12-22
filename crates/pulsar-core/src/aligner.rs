@@ -1,5 +1,5 @@
-//! End-to-end Variant-Aware Spliced Aligner (`VariantSplicedIndex` + RY-binned execution).
-// loc-allow: core index types; learned junction tables (junction_learn) push it just past 700
+//! End-to-end Variant-Aware Spliced Aligner (`VariantSplicedIndex` + streaming execution).
+// loc-allow: index types and limits, and the variant-aware index build
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::aligner_exec::{
     AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus, MAX_SEED_OCCURRENCES,
-    PairedStreamState, VariantClassification, align_pair_mates, align_paired_batch,
+    PairedStreamState, VariantClassification, align_pair_mates,
 };
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,
@@ -15,10 +15,8 @@ pub use crate::aligner_long::{
 use crate::aligner_mate::{build_n_runs, build_segments_template, slice_window_segments_into};
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 pub use crate::index::{
-    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, PulsarHashIndexView,
-    RefAltCacheBlock, build_hash_index_from_seed_chunks, compute_num_buckets_log2,
-    probe_query_checked, try_build_hash_index, try_build_hash_index_from_seed_chunks,
-    try_cap_high_copy_tag_repeats,
+    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndexView, RefAltCacheBlock,
+    compute_num_buckets_log2, try_cap_high_copy_tag_repeats,
 };
 use crate::index::{
     PulsarHashRecord, SeedShardSlab, build_merged_exons_by_chrom, hash_index_scatter_params,

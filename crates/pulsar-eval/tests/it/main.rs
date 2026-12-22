@@ -1,8 +1,12 @@
-//! Integration and unit tests for `pulsar-eval` (`cohort_screen`, `h9_*`, `custom_bench`).
+//! Integration and unit tests for `pulsar-eval` (`cohort_screen`, `h9_*`, `short_align`).
+
+mod binning;
+mod dense_index;
+mod probe;
+mod realign_cascade;
 
 use pulsar_core::aligner::{
     AlignConfig, FragmentLocus, IndexContig, IndexSnp, PairedStreamState, VariantSplicedIndex,
-    align_paired_batch,
 };
 use pulsar_core::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use pulsar_core::seq::{PackedRead2Bit, mix64};
@@ -21,7 +25,7 @@ use pulsar_eval::h9_giab::{
 use pulsar_eval::h9_shard::load_cached_pe_sample;
 use pulsar_eval::long_read::count_differential_junctions;
 use pulsar_eval::phasing_eval::compute_locus_agreement;
-use pulsar_eval::real_data::{CustomGenomeBenchSpec, run_custom_genome_benchmark};
+use pulsar_eval::real_data::{CustomGenomeBenchSpec, align_pairs, run_custom_genome_benchmark};
 use pulsar_eval::{load_or_build_spliced_index, open_sam_writer};
 use pulsar_io::fasta::FastaContig;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -354,7 +358,7 @@ fn truncated_shard_cache_file_is_rejected() {
 }
 
 #[test]
-fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() {
+fn paired_stream_state_calls_and_ase_dedup_do_not_depend_on_the_chunks() {
     let ref_seq: Vec<u8> = (0..1_024u64)
         .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
         .collect();
@@ -378,7 +382,7 @@ fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() 
     let mut pairs = vec![(r1_alt, r2_ov); 8];
     pairs.extend(std::iter::repeat_n((r1_ref, r2_ref), 8));
     let cfg = AlignConfig::default();
-    let batch = align_paired_batch(&idx, &pairs, &cfg);
+    let batch = align_pairs(&idx, &pairs, &cfg);
     let mut stream = PairedStreamState::new(&cfg);
     let mut mates = Vec::new();
     stream.align_and_record_chunk(&idx, &pairs[..6], &cfg, &mut mates);

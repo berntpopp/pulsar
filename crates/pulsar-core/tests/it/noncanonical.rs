@@ -1,7 +1,7 @@
 //! Variant-created (REF-non-canonical) splice junctions without a VCF: STAR-like strict admission.
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates, align_paired_batch,
+    AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::SpliceStrand;
@@ -56,7 +56,7 @@ fn split_count(
     idx: &VariantSplicedIndex,
     (d, a): (usize, usize),
 ) -> Option<(u32, SpliceStrand)> {
-    let rows = align_paired_batch(idx, pairs, &AlignConfig::default()).jaccard_rows;
+    let rows = crate::align_pairs(idx, pairs, &AlignConfig::default()).jaccard_rows;
     rows.iter()
         .find(|r| (r.key.donor_pos() as usize, r.key.acceptor_pos() as usize) == (d, a))
         .map(|r| (r.split_count, r.key.strand()))

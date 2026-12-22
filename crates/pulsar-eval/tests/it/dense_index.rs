@@ -2,19 +2,21 @@
 //! cut-off, overflow chains, tag-repeat cap) for random and genome-like keys.
 
 use pulsar_core::aligner::{
-    IndexContig, IndexLimitError, MAX_SEED_OCCURRENCES, PulsarHashIndex, VIRTUAL_COORD_BASE,
-    VariantSplicedIndex, validate_hash_index_view_chains,
+    IndexContig, IndexLimitError, MAX_SEED_OCCURRENCES, VIRTUAL_COORD_BASE, VariantSplicedIndex,
+    validate_hash_index_view_chains,
 };
-use pulsar_core::index::{
-    MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashBucket, PulsarHashRecord,
-    build_hash_index_from_seed_chunks, build_hash_index_from_seeds, probe_batch_coroutined,
-    probe_batch_sync, probe_query_checked, probe_query_into, probe_view_coroutined_count,
-    probe_view_sync_count,
-};
+use pulsar_core::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashBucket, PulsarHashRecord};
 use pulsar_core::index_dense::{
     DenseHashIndex, DenseHashIndexView, probe_dense_into, validate_dense_hash_index,
 };
-use pulsar_core::seq::scan_ascii_syncmers_into;
+use pulsar_core::seq::{PackedRead2Bit, mix64, scan_ascii_syncmers_into};
+use pulsar_eval::kernels::bucket_index::{
+    PulsarHashIndex, build_hash_index_from_seed_chunks, build_hash_index_from_seeds,
+};
+use pulsar_eval::kernels::probe_simd::{
+    probe_batch_coroutined, probe_batch_sync, probe_query_checked, probe_query_into,
+    probe_view_coroutined_count, probe_view_sync_count,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -209,4 +211,66 @@ fn bucket_chain_and_dense_offset_validation_reject_corrupt_tables() {
         let r = VariantSplicedIndex::try_from_prebuilt_hash(&[], &[], &[], bad, 0);
         assert!(r.is_err());
     }
+}
+
+#[test]
+fn rna_u_reference_and_windowed_alt_seed_scan_parity() {
+    use pulsar_core::aligner::{AlignConfig, IndexSnp, align_pair_mates};
+
+    let rna_ref: Vec<u8> = (0..600u64)
+        .map(|i| match b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize] {
+            b'T' if i % 2 == 0 => b'U',
+            b'T' => b'u',
+            b => b,
+        })
+        .collect();
+    let rna_ctg = [IndexContig {
+        name: "rna".into(),
+        seq: rna_ref.clone(),
+    }];
+    let rna_idx = VariantSplicedIndex::build(&rna_ctg, &[], &[]);
+    let (u1, u2) = (
+        PackedRead2Bit::from_ascii(&rna_ref[20..120], &[b'I'; 100]),
+        PackedRead2Bit::from_ascii(&rna_ref[200..300], &[b'I'; 100]).revcomp(),
+    );
+    let (mu1, mu2) = align_pair_mates(&rna_idx, &u1, &u2, &AlignConfig::default());
+    assert_eq!(
+        (mu1.unwrap().edit_distance, mu2.unwrap().edit_distance),
+        (0, 0)
+    );
+
+    // #137: Verify windowed ALT scan produces identical hash-index buckets to full-slab scan
+    let ref_seq: Vec<u8> = (0..1_000u64)
+        .map(|i| b"ACGT"[(mix64(i ^ 0x1357_9BDF) & 3) as usize])
+        .collect();
+    let mut alt_seq = ref_seq.clone();
+    let snps: Vec<IndexSnp> = [150u32, 162, 600]
+        .into_iter()
+        .map(|pos_0b| {
+            let p = pos_0b as usize;
+            alt_seq[p] = if ref_seq[p] == b'A' { b'G' } else { b'A' };
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b,
+                alt_base: alt_seq[p],
+            }
+        })
+        .collect();
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: ref_seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
+    let mut full_seeds = Vec::new();
+    let mut alt_all = Vec::new();
+    scan_ascii_syncmers_into(&ref_seq, 980, 0, VIRTUAL_COORD_BASE, &mut full_seeds);
+    scan_ascii_syncmers_into(&alt_seq, 980, 0, VIRTUAL_COORD_BASE, &mut alt_all);
+    full_seeds.extend(alt_all.into_iter().filter(|s| {
+        let r = s.2 as usize;
+        alt_seq[r..r + 21] != ref_seq[r..r + 21]
+    }));
+    let bucket_bits = idx.hash_index.num_buckets().trailing_zeros();
+    let oracle_hi = build_hash_index_from_seed_chunks(vec![full_seeds], bucket_bits);
+    let oracle = DenseHashIndex::try_from_buckets(oracle_hi.as_view());
+    assert_eq!(Ok(&idx.hash_index), oracle.as_ref());
 }

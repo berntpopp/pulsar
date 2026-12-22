@@ -22,18 +22,21 @@ use pulsar_io::pidx_meta::{
 
 use crate::real_data::{EvalError, build_chrom_lookup, check_exists, is_primary_contig_name};
 
+pub mod callable_bed;
 pub mod cohort_screen;
-pub mod custom_bench;
 pub mod fusion_annot;
 pub mod h9_cohort;
 pub mod h9_giab;
+mod h9_report;
 pub mod h9_shard;
+pub mod kernels;
 pub mod long_read;
 pub mod mem_report;
 pub mod packed_limit;
 pub mod phasing_eval;
 mod pidx_check;
 pub mod real_data;
+pub mod short_align;
 pub mod smoke;
 mod smoke_realign_splice;
 pub mod sr_fusion;

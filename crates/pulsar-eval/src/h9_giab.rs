@@ -9,12 +9,12 @@ use pulsar_io::error::IoError;
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
 use serde::{Deserialize, Serialize};
 
-pub use crate::cohort_screen::{
-    INTRON_JACCARD_SCREEN_LABEL, exact_beta_binomial_two_sided_p, recompute_cohort_beta_binomial,
-};
-pub use crate::custom_bench::{
+pub use crate::callable_bed::{
     CallableRnaBed, build_callable_rna_bed, format_callable_bed, parse_bed_intervals,
     spans_to_bed_tuples,
+};
+pub use crate::cohort_screen::{
+    INTRON_JACCARD_SCREEN_LABEL, exact_beta_binomial_two_sided_p, recompute_cohort_beta_binomial,
 };
 use crate::ratio_f64;
 use crate::real_data::EvalError;
