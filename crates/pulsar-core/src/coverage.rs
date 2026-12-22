@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner_verify::{MAX_MATE_SPANS, MateAlignment};
 pub use crate::coverage_regions::{
-    DogReadthroughRecord, IntronRetentionRecord, RegionCoverageRecord, compute_ir_ratio,
-    format_region_coverage_tsv, subtract_sorted_intervals,
+    DogReadthroughRecord, IntronRetentionRecord, RegionCoverageRecord, format_region_coverage_tsv,
+    subtract_sorted_intervals,
 };
 use crate::coverage_regions::{
     accumulate_subinterval_overlaps, build_chrom_region_targets, finalize_region_records,
@@ -608,7 +608,6 @@ mod tests {
         assert_eq!(ir.clean_length, 140);
         assert_eq!(ir.base_sum_all, 140);
         assert_eq!(ir.base_sum_q10, 140);
-        assert!((compute_ir_ratio(ir.mean_depth_all, 1.0) - 0.5).abs() < 1e-6);
         let tsv = format_region_coverage_tsv(&cov.intron_retention, &["chr1"]);
         assert!(tsv.contains("chr1\t200\t400\t+\tENSG_HOST\tHOST\t140\t140\t140\t1.0000\t1.0000"));
     }

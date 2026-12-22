@@ -70,16 +70,6 @@ pub fn subtract_sorted_intervals(target: (u32, u32), cuts: &[(u32, u32)]) -> Vec
     out
 }
 
-/// Compute `IRFinder-S` intron retention ratio (`IRratio = d_I / (d_I + d_E)`).
-#[must_use]
-pub fn compute_ir_ratio(intron_depth: f64, flank_exon_depth: f64) -> f64 {
-    if intron_depth + flank_exon_depth > 0.0 {
-        intron_depth / (intron_depth + flank_exon_depth)
-    } else {
-        0.0
-    }
-}
-
 fn coalesce_intervals(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     raw.sort_unstable();
     let mut out: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
