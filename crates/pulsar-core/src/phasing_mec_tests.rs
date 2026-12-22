@@ -55,7 +55,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
         b"ACACA"
     );
     let call =
-        |alt, strand, n| try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, n), strand);
+        |alt, strand, n| try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, n, 0.78), strand);
     assert!(
         call(b'C', SpliceStrand::Forward, 30).is_some(),
         "30/30 A>C must be 1/1"
@@ -69,11 +69,16 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
         "8/8 A>C must be 1/1"
     );
     assert!(call(b'C', SpliceStrand::Forward, 7).is_none());
-    assert!(call(b'C', SpliceStrand::Unknown, 30).is_none());
-    assert!(
-        try_build_hom_alt_variant(&idx, (0, pos, b'A', b'C'), (1, 30), SpliceStrand::Forward)
-            .is_none()
-    );
+    // LR-3: a transversion needs no strand, and one REF read error in 31 is no evidence for a het.
+    assert!(call(b'C', SpliceStrand::Unknown, 30).is_some());
+    let with_ref = |r| {
+        let site = (0, pos, b'A', b'C');
+        try_build_hom_alt_variant(&idx, site, (r, 30, 0.78), SpliceStrand::Forward)
+    };
+    assert!(with_ref(1).is_some_and(|v| v.af < 1.0));
+    assert!(with_ref(4).is_none());
+    // A transition of unknown strand may be editing on either strand: the motif guard applies.
+    assert!(call(b'G', SpliceStrand::Unknown, 30).is_none());
     // Strand-consistent A-to-I (A>G on +) in a modification-motif context stays guarded.
     assert!(call(b'G', SpliceStrand::Forward, 30).is_none());
     // Outside the motif, A-to-I is a 1/1 call from 18 reads on.
@@ -82,8 +87,10 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
         &idx.chroms[0].ref_seq[free as usize - 2..=free as usize + 2],
         b"TTATA"
     );
-    let edit =
-        |n| try_build_hom_alt_variant(&idx, (0, free, b'A', b'G'), (0, n), SpliceStrand::Forward);
+    let edit = |n| {
+        let site = (0, free, b'A', b'G');
+        try_build_hom_alt_variant(&idx, site, (0, n, 0.78), SpliceStrand::Forward)
+    };
     assert!(
         edit(18).is_some(),
         "18/18 A>G (+) outside the motif must be 1/1"

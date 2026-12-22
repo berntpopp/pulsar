@@ -4,6 +4,7 @@ mod ase_phase;
 mod denovo_junction;
 mod dense_index;
 mod junction_recall;
+mod long_genotype;
 mod long_locus;
 mod long_seed;
 mod noncanonical;

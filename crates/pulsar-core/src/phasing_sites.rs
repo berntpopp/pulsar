@@ -266,7 +266,8 @@ fn genotype_site(
         };
         return Some((v, true));
     }
-    try_build_hom_alt_variant(index, site, (ref_count, alt_count), strand).map(|v| (v, false))
+    let counts = (ref_count, alt_count, cfg.max_af);
+    try_build_hom_alt_variant(index, site, counts, strand).map(|v| (v, false))
 }
 
 #[cfg(test)]

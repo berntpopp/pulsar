@@ -9,6 +9,7 @@ use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
     VariantClass,
 };
+use crate::phasing_model::{SNV_ERROR, hom_alt_supported};
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 use crate::stats::{
     apply_bh_and_classify, compute_hom_alt_gq, exact_binomial_two_sided_p, fisher_or_binomial_p,
@@ -17,11 +18,11 @@ use crate::stats::{
 pub(crate) fn try_build_hom_alt_variant(
     index: &VariantSplicedIndex,
     (cid, pos, ref_b, alt_b): (u8, u32, u8, u8),
-    (ref_cnt, alt_cnt): (u32, u32),
+    (ref_cnt, alt_cnt, max_af): (u32, u32, f64),
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
     let dp = ref_cnt + alt_cnt;
-    if dp < 8 || ref_cnt > 0 || strand == SpliceStrand::Unknown {
+    if !hom_alt_supported(ref_cnt, alt_cnt, SNV_ERROR, max_af) {
         return None;
     }
     let v = DiscoveredRnaVariant {
@@ -32,7 +33,7 @@ pub(crate) fn try_build_hom_alt_variant(
         ref_count: ref_cnt,
         alt_count: alt_cnt,
         depth: dp,
-        af: 1.0,
+        af: f64::from(alt_cnt) / f64::from(dp),
         gq: compute_hom_alt_gq(ref_cnt, alt_cnt),
         strand,
         class: VariantClass::GermlineHomAlt,
@@ -40,8 +41,9 @@ pub(crate) fn try_build_hom_alt_variant(
         alt_on_hap1: false,
         linkage_r2: 0.0,
     };
-    // Only a strand-consistent A-to-I / C-to-U pair can be an editing artefact (#346).
-    let (atoi, ctou) = is_editing_base_pair(&v, false, false);
+    // Only a strand-consistent A-to-I / C-to-U pair can be an editing artefact (#346); where the
+    // strand is unknown (unspliced reads of a single-exon gene), a transition of either strand can.
+    let (atoi, ctou) = is_editing_base_pair(&v, true, false);
     ((!atoi && !ctou) || (dp >= 18 && !is_rna_mod_motif(index, cid, pos))).then_some(v)
 }
 
