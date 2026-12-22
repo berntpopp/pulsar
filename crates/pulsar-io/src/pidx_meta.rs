@@ -47,7 +47,8 @@ pub struct IndexSources {
 }
 
 /// Number and CRC-32 of the SNP alleles in an index: sorted `(contig, position, ALT)`, so VCF row
-/// order, compression, headers, phase and zygosity do not matter (seeds do not depend on them).
+/// order (that of the two ALTs of a site included), compression, headers, phase and zygosity do not
+/// matter (seeds do not depend on them).
 #[must_use]
 pub fn variants_id(chroms: &[IndexedChrom]) -> FileId {
     let n: usize = (chroms.iter())
@@ -57,12 +58,17 @@ pub fn variants_id(chroms: &[IndexedChrom]) -> FileId {
         .map(|(i, c)| {
             let mut buf = Vec::with_capacity(6 * (c.alt_bases.len() + c.alt2_bases.len()));
             for (nth, list) in [&c.alt_bases, &c.alt2_bases].into_iter().enumerate() {
+                let others = [&c.alt2_bases, &c.alt_bases][nth];
                 for &(pos, alt) in list {
+                    // The smaller ALT of a site goes with the first list, whichever row came first.
+                    let mut alts = [alt.to_ascii_uppercase(); 2];
+                    if let Ok(o) = others.binary_search_by_key(&pos, |e| e.0) {
+                        alts[1] = others[o].1.to_ascii_uppercase();
+                        alts.sort_unstable();
+                    }
+                    let alt = alts[nth];
                     #[expect(clippy::cast_possible_truncation, reason = "<= 255 contigs, 2 lists")]
-                    buf.extend_from_slice(&[
-                        i as u8,
-                        alt.to_ascii_uppercase() | ((nth as u8) << 7),
-                    ]);
+                    buf.extend_from_slice(&[i as u8, alt | ((nth as u8) << 7)]);
                     buf.extend_from_slice(&pos.to_le_bytes());
                 }
             }
@@ -334,6 +340,10 @@ mod tests {
         ] {
             assert_ne!(variants_id(&other), id);
         }
+        // R2Q-5: a `1/2` site split over two rows, in either row order.
+        let split = |a: u8, b: u8| variants_id(&[chrom(&[(5, a), (9, b'C')], &[(5, b)])]);
+        assert_eq!(split(b'A', b'g'), split(b'G', b'a'));
+        assert_ne!(split(b'A', b'G'), split(b'A', b'T'));
     }
 
     #[test]
