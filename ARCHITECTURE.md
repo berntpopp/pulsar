@@ -184,16 +184,8 @@ For reads exceeding $s = 3$ edits ($4 \le k \le 15$, e.g. larger indels or hyper
 #### Tier 2: Residual Divergence, Alternative-Isoform Branching & VCF-Induced Cryptic Splice Discovery (<3% of Reads)
 What if two reads in the same bucket share 85 bp in Exon $A$ (same `ry_pivot_hash`), **but** Read #2 splices into an *alternative* downstream Exon $C$ (or a **novel rare-disease cryptic splice site**)?
 1. Tier 0's `tzcnt(true_err)` immediately pinpoints the exact divergence breakpoint $q_{\text{break}} \approx 85$ on Read #2 in **1 cycle**!
-2. Read #2 keeps the verified $[0 .. q_{\text{break}})$ anchor on Exon $A$ and invokes **Prefix–Suffix Myers Meet-in-the-Middle + Transposed Cryptic Dinucleotide Bitmasks**:
-   - **First-Class VCF-Induced Cryptic Splice Discovery:** On the 64-byte `RefAltCacheBlock` (§5.3), PULSAR computes canonical donor/acceptor masks across **both Reference and VCF Alt bitplanes simultaneously** in 6 bitwise ops:
-     ```rust
-     let is_g_any = (!ref_lo & ref_hi) | (!alt_lo & alt_hi);
-     let is_t_any = ( ref_lo & ref_hi) | ( alt_lo & alt_hi);
-     let is_a_any = (!ref_lo & !ref_hi) | (!alt_lo & !alt_hi);
-     let donor_gt_any = is_g_any & (is_t_any >> 1); // Catches patient SNV-created cryptic GT donors!
-     let acc_ag_any   = is_a_any & (is_g_any >> 1); // Catches patient SNV-created cryptic AG acceptors!
-     ```
-     Whereas `STAR` penalizes a patient's heterozygous `AT -> GT` cryptic donor by `-8` (non-canonical in GRCh38!) and drops short-overhang aberrant reads, PULSAR aligns it with full canonical `GT-AG` priority and phases it directly to the causal `ALT` allele!
+2. Read #2 keeps the verified $[0 .. q_{\text{break}})$ anchor on Exon $A$ and invokes **Prefix–Suffix Myers Meet-in-the-Middle** with a splice-dinucleotide check:
+   - **VCF-Induced Cryptic Splice Sites:** The design specified precomputed donor/acceptor bitmasks over the REF and VCF ALT bitplanes of a whole 64-byte `RefAltCacheBlock`. The aligner never used them, and the unused code (`discover_vcf_cryptic_splice_masks`) is removed. Instead, the de novo junction search tests the dinucleotides of each candidate site on its own, and either the REF or the indexed VCF ALT base may match (`classify_dual_allele_motif` in `splice_motif.rs`): a site that a known SNV turns into `GT` or `AG` counts as canonical, whereas `STAR` sees only the reference and penalizes the same junction by `-8`. A site created by a variant that is not in the VCF is accepted only as a last resort, with a long exact anchor and a stricter penalty.
    - **Internal Micro-Exon (`3–100 bp`) Gap Solver:** Whenever flanking exons $(E_1, E_3)$ leave an unaligned read gap $w_e = q_2 - q_1 \in [3, 100]\text{ bp}$ (`Rail-RNA` / `Subjunc` blind zone), PULSAR searches `[d_1 .. a_2]` (prioritizing within 2 kb of `d_1`/`a_2` + CSR exon table) for `AG` + $R[q_1..q_2]$ + `GT/GC` using a 5-bit `u8` Hyyrö band (<10 cycles/candidate).
    - **Large Frameshift / Complex SV Fallback (<0.2% of reads):** Adaptive SIMD affine X-drop via `block-aligner` (`i16x32` Kogge-Stone prefix scan).
 
