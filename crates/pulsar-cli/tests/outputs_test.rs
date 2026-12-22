@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -328,5 +329,20 @@ fn an_input_is_recognised_behind_proc_and_stdin() -> io::Result<()> {
     let (code, err) = t.run(&format!("{single} r1.fq -o /proc/self/cwd/p.sam"))?;
     assert_eq!(code, Some(0), "{err}");
     assert!(t.p("p.sam").is_file() && t.p("p.sam.prov.json").is_file());
+    Ok(())
+}
+
+/// IO-P4: an argument that is not UTF-8 is an error message, not an abort.
+#[test]
+fn a_non_utf8_argument_is_a_clean_error() -> io::Result<()> {
+    let name = std::ffi::OsStr::from_bytes(b"r\xff.fa");
+    let (code, err) = ran(Command::new(bin())
+        .args(["index", "-o", "x", "--fasta"])
+        .arg(name))?;
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("pulsar error") && err.contains("not valid UTF-8"),
+        "{err}"
+    );
     Ok(())
 }
