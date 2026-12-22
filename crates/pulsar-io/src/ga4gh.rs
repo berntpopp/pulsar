@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use pulsar_core::aligner::{IndexSnp, MateAlignment};
+use pulsar_core::aligner::{HOM_ALT_FLAG, IndexSnp, MateAlignment};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{Fraser2CohortOutlier, SpliceStrand};
@@ -637,7 +637,7 @@ fn find_nearest_vrs_variant<C: ContigView>(
     let seq = contig.contig_seq();
     let name = contig.contig_name();
     let ref_b = *seq.get(best.pos_0b as usize).unwrap_or(&b'N');
-    let alt_up = [best.alt_base.to_ascii_uppercase()];
+    let alt_up = [(best.alt_base & !HOM_ALT_FLAG).to_ascii_uppercase()];
     let (norm_pos, r_vec, a_vec) = normalize_vcf_allele(seq, best.pos_0b, &[ref_b], &alt_up);
     let ref_allele = String::from_utf8_lossy(&r_vec).into_owned();
     let alt_allele = String::from_utf8_lossy(&a_vec).into_owned();

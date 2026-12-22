@@ -58,13 +58,16 @@ All deltas below were measured on simulated data unless stated otherwise.
   and bias the p-values. Alignment and `--out-vcf` targets are unchanged. Rows with a
   missing genotype were skipped without a message and are now treated the same way.
 
-### 3. `--out-dog` windows and `--out-qc` insert size
+### 3. `--out-dog` windows, `--out-qc` insert size, variant names in the splice table
+- **Affected outputs:** `--out-dog`, `--out-qc`, `vcf_variant` of `--out-fraser`.
 - **Rationale:** Read-through windows end at the contig end. Annotated introns
-  between the mates are subtracted from the insert size.
+  between the mates are subtracted from the insert size. The ALT base of a homozygous
+  `--vcf` variant was written as an unreadable character (`chr1-11113-C-�`).
 
 ### 4. Short-read alignment: skipped micro-exons, mate placement, `NH`, `NM`
-- **Affected outputs:** SAM/BAM/PCRM, splice table, counts, VCF. Golden: 5 records
-  of `sr.sam`.
+- **Affected outputs:** SAM/BAM/PCRM, splice table, counts, VCF, and the
+  `q10` columns of `--out-exon-counts` (reads that are no longer `MAPQ 3` count).
+  Golden: 5 records of `sr.sam`.
 - **Rationale:** Unannotated skipping of a `3–7 bp` exon was forced into the
   inclusion isoform; a diverged copy on the wrong side could replace an exact
   mate; a read ending `1–16 bp` past a junction, in the next exon or in the

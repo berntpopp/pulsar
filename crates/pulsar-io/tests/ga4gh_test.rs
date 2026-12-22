@@ -2,7 +2,7 @@ mod support;
 
 use std::path::Path;
 
-use pulsar_core::aligner::{IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
+use pulsar_core::aligner::{HOM_ALT_FLAG, IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{AlignedSpan, CandidateJunction, Fraser2CohortOutlier, SpliceStrand};
@@ -309,6 +309,26 @@ fn sample_fraser_outlier() -> Fraser2CohortOutlier {
         p_value: 1.0e-18,
         padj_fdr: 2.0e-18,
     }
+}
+
+/// The flag that marks a homozygous site in the index must not reach the ALT base of the table.
+#[test]
+fn fraser2_table_names_the_alt_base_of_a_homozygous_variant() {
+    let contigs = [FastaContig {
+        name: String::from("chr3"),
+        seq: b"ACGTACGTACGTACGT".to_vec(),
+    }];
+    let snp = |alt_base| IndexSnp {
+        chrom_id: 0,
+        pos_0b: 6,
+        alt_base,
+    };
+    let table = |alt| {
+        let recs = build_fraser2_records("S", &contigs, &[sample_fraser_outlier()], &[snp(alt)]);
+        format_fraser2_tsv(&recs)
+    };
+    assert!(table(b'A').contains("\tchr3-7-G-A\t"));
+    assert_eq!(table(b'A' | HOM_ALT_FLAG), table(b'A'));
 }
 
 #[test]
