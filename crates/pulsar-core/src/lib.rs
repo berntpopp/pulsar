@@ -36,6 +36,7 @@ pub mod index;
 pub mod index_dense;
 mod index_simd;
 pub mod junction_learn;
+mod ln_gamma_lanes;
 pub mod outrider_ae;
 pub mod outrider_null;
 pub mod outrider_qsel;
