@@ -100,6 +100,8 @@ fn an_interrupted_index_rebuild_keeps_the_old_index() -> io::Result<()> {
     let script = "ulimit -f 16; trap '' XFSZ; exec \"$0\" index --fasta \"$1\" -o \"$2\"";
     let st = Command::new("bash")
         .args(["-c", script, &bin(), &fa, &idx])
+        // The limit would also truncate this child's coverage profile and break `check.sh cov`.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .output()?;
     assert!(!st.status.success());
     assert!(fs::read(&idx)? == good, "the old index must survive");
