@@ -1,6 +1,6 @@
 # H8 — Native VCF-Free RNA-seq Variant Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE`
 
-- **Gate Verdict:** `PASS`
+- **Gate Verdict:** `PASS` (note of 2026-12-22: internal consistency only, no external truth was scored)
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`
 - **Seed / Determinism:** `Deterministic 2-stage 7-mer local probe + MaxST/1-flip MEC + BH-FDR`
