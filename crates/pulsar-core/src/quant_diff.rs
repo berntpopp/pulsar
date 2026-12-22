@@ -182,6 +182,9 @@ pub(crate) fn finalize_vcf_variant_calls(
     (merged.into_iter())
         .filter_map(|((chrom_id, pos_0b), counts)| {
             let chr = chroms.get(usize::from(chrom_id))?;
+            if chr.ungenotyped_snps.binary_search(&pos_0b).is_ok() {
+                return None; // not known to be het
+            }
             let p = pos_0b as usize;
             let (ref_b, raw_alt) = (*chr.ref_seq.get(p)?, chr.alt_base_at(p)?);
             let second = chr.het_second_alts.binary_search_by_key(&pos_0b, |e| e.0);

@@ -75,6 +75,7 @@ mod short_vcf_format;
 mod short_vcf_genotype;
 mod short_vcf_indel;
 mod short_vcf_kinship;
+mod short_vcf_span;
 mod size_factors;
 mod splice_motif;
 pub mod splice_refine;
