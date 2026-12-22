@@ -12,8 +12,9 @@ pub type Named<'a> = (&'a str, &'a Path);
 const MAX_LINKS: usize = 40;
 
 /// Check every path in `outputs` (with the sidecars derived from it) against `inputs`, the other
-/// outputs, and the `<output>.partial` files used while writing. Devices, FIFOs and `/dev/stdout`
-/// are never compared. An output named `-` or an existing directory is refused as well.
+/// outputs, and the `<output>.partial` files used while writing. Devices and FIFOs are never compared;
+/// `/dev/stdin`, `/dev/stdout` and the like only as the regular file they are redirected to, and only
+/// input against output (several outputs may share the standard output). An output named `-` or an existing directory is refused as well.
 ///
 /// # Errors
 /// A message that names both flags and the path.
@@ -38,6 +39,9 @@ pub fn check_paths(inputs: &[Named<'_>], outputs: &[Named<'_>]) -> Result<(), St
                 input.flag,
                 input.path.display()
             ));
+        }
+        if is_device_path(path) {
+            continue;
         }
         // Outputs are published by rename, so two hard links stay two files; only paths matter.
         if let Some(other) = outs
@@ -64,16 +68,17 @@ struct Id<'a> {
 }
 
 impl<'a> Id<'a> {
-    /// `None` for a path that is not a file: a device, a FIFO, `/dev/stdout`, a process substitution.
+    /// `None` for a path that is not a file: a device, a FIFO, a process substitution.
     fn new(&(flag, path): &Named<'a>) -> Option<Self> {
         let meta = std::fs::metadata(path).ok();
-        if is_device_path(path) || meta.as_ref().is_some_and(|m| !m.is_file()) {
+        let is_file = meta.as_ref().map(std::fs::Metadata::is_file);
+        if !is_file.unwrap_or_else(|| !is_device_path(path)) {
             return None;
         }
         Some(Self {
             flag,
             path,
-            resolved: resolve(path, MAX_LINKS),
+            resolved: resolve(path),
             inode: meta.as_ref().and_then(inode),
         })
     }
@@ -105,7 +110,11 @@ fn inode(_: &std::fs::Metadata) -> Option<(u64, u64)> {
 }
 
 /// The absolute path without symlinks or `..`, also when the file or its directory does not exist yet.
-fn resolve(path: &Path, links: usize) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
+    resolve_links(path, MAX_LINKS)
+}
+
+fn resolve_links(path: &Path, links: usize) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(real) = path.canonicalize() {
         return real;
@@ -116,9 +125,9 @@ fn resolve(path: &Path, links: usize) -> PathBuf {
     if links > 0
         && let Ok(target) = std::fs::read_link(&path)
     {
-        return resolve(&parent.join(target), links - 1);
+        return resolve_links(&parent.join(target), links - 1);
     }
-    let dir = resolve(parent, links);
+    let dir = resolve_links(parent, links);
     match path.components().next_back() {
         Some(Component::Normal(name)) => dir.join(name),
         Some(Component::ParentDir) => dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf),
@@ -198,6 +207,9 @@ mod tests {
             check_paths(&[("i", dev)], &[("a", dev), ("b", dev)]),
             Ok(())
         );
+        // Several outputs may share the standard output, wherever it goes.
+        let stdout = Path::new("/dev/stdout");
+        assert_eq!(check_paths(&[], &[("a", stdout), ("b", stdout)]), Ok(()));
         let e = check_paths(&[], &[("-o", Path::new("-"))]);
         assert!(e.is_err_and(|e| e.contains("/dev/stdout")));
         fs::remove_dir_all(&dir)

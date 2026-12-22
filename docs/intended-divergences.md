@@ -48,7 +48,8 @@ All deltas below were measured on simulated data unless stated otherwise.
 
 ### 5. Short reads `> 192 bp` keep their indels
 - **Affected outputs:** SAM/BAM and everything derived from tiled reads.
-- **Rationale:** Tiles were stitched without the indel between them.
+- **Rationale:** Tiles were stitched without the indel between them, and reads
+  whose first aligned base lay past offset `255` were reported unmapped.
 - **Measured delta:** `512 / 600 / 800 bp` reads with one deletion that lost it:
   `86 / 231 / 671 -> 0` of 2000.
 

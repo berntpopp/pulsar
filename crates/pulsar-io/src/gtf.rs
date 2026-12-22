@@ -165,11 +165,18 @@ fn parse_gtf_exon_row(
     Some(())
 }
 
+/// The value of `key`. A `;` inside quotes belongs to the value; a quote opens a value only after a
+/// blank or `=`, so the name `5" end` hides nothing. If the quotes do not pair up, every `;` ends an
+/// attribute.
 fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
-    let mut quoted = false;
+    let paired = attrs.matches('"').count() & 1 == 0;
+    let (mut quoted, mut prev) = (false, ' ');
     let ends = |c: char| {
-        quoted ^= c == '"';
-        c == ';' && !quoted // a `;` inside quotes belongs to the value
+        if c == '"' {
+            quoted = !quoted && matches!(prev, ' ' | '\t' | '=');
+        }
+        prev = c;
+        c == ';' && !(quoted && paired)
     };
     for part in attrs.split(ends) {
         let p = part.trim();
@@ -278,6 +285,25 @@ mod tests {
             extract_gtf_attr("transcript_id=T2;x=1", "transcript_id"),
             Some("T2")
         );
+    }
+
+    /// IO-R5: these rows were dropped, as their `transcript_id` seemed to be inside quotes.
+    #[test]
+    fn stray_quotes_do_not_hide_the_attributes_after_them() {
+        let tx = |a: &str| extract_gtf_attr(a, "transcript_id").map(str::to_owned);
+        for attrs in [
+            r#"gene_name "5" end"; transcript_id "T1""#,
+            r#"gene_name "5" end"; transcript_id "T1"; product "3" end";"#,
+            r#"note 5" a; transcript_id "T1"; x 3";"#,
+            r#"gene_name "abc; transcript_id "T1";"#,
+            r#"note "say "x; y" now" ; transcript_id "T1" ;"#,
+            r#"note "é;"; transcript_id "T1""#,
+        ] {
+            assert_eq!(tx(attrs).as_deref(), Some("T1"), "{attrs}");
+        }
+        let name = r#"gene_name "5" end"; transcript_id "T1"; x "3" end";"#;
+        assert_eq!(extract_gtf_attr(name, "gene_name"), Some("5\" end"));
+        assert_eq!(tx(r#"note "x; transcript_id T0"; gene_id "G";"#), None);
     }
 
     #[test]

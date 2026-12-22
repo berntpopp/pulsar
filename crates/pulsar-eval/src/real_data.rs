@@ -16,7 +16,7 @@ use pulsar_core::quant::QuantTranscript;
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::read_fasta;
+use pulsar_io::fasta::{read_fasta, read_fasta_where};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -264,10 +264,7 @@ pub fn load_bench_contigs(
     fasta: &Path,
     primary_only: bool,
 ) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
-    let mut contigs = load_fasta_contigs(fasta)?;
-    if primary_only {
-        contigs.retain(|c| is_primary_contig_name(&c.name));
-    }
+    let contigs = load_fasta_contigs(fasta, |c| !primary_only || is_primary_contig_name(c))?;
     let cname_map = build_chrom_lookup(&contigs);
     Ok((contigs, cname_map))
 }
@@ -440,8 +437,11 @@ pub(crate) fn frags_per_sec(count: usize, ms: f64) -> f64 {
     }
 }
 
-pub(crate) fn load_fasta_contigs(path: &Path) -> Result<Vec<IndexContig>, EvalError> {
-    Ok(read_fasta(path)?
+fn load_fasta_contigs(
+    path: &Path,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<IndexContig>, EvalError> {
+    Ok(read_fasta_where(path, keep)?
         .into_iter()
         .map(|c| IndexContig {
             name: c.name,
@@ -468,7 +468,7 @@ fn run_rnavar_benchmark(
     for p in [&fa_p, &gtf_p, &vcf_p, &r1_p, &r2_p, &bam_p] {
         check_exists(p)?;
     }
-    let contigs = load_fasta_contigs(&fa_p)?;
+    let contigs = load_fasta_contigs(&fa_p, |_| true)?;
     let (index, gtf_transcripts, vcf_snps_loaded, index_ms) =
         load_annotated_index(&contigs, &gtf_p, Some(&vcf_p))?;
     let pairs = read_fastq_pairs(&r1_p, &r2_p, max_pairs)?;
@@ -585,7 +585,7 @@ fn run_geuvadis_chrx_benchmark(
         .and(check_exists(&gtf_p))
         .and(check_exists(&bam_p))?;
     let sample_pairs = load_geuvadis_sample_pairs(&dir, max_pairs_per_sample)?;
-    let contigs = load_fasta_contigs(&fa_p)?;
+    let contigs = load_fasta_contigs(&fa_p, |_| true)?;
     let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
     let (summaries, align_ms, (uniq_j, se_cnt, mxe_cnt)) =
         align_geuvadis_cohort(&index, &sample_pairs);

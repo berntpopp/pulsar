@@ -9,7 +9,7 @@ use crate::realign::RealignTier;
 use crate::seq::{PackedRead2Bit, mix64};
 use crate::splicing::{AlignedSpan, HaplotypeTag, SpliceStrand};
 
-fn mate(span: (u32, u32), indel: (u8, i8)) -> MateAlignment {
+fn mate(span: (u32, u32), indel: (u16, i8)) -> MateAlignment {
     let meta = (0, false, RealignTier::Tier1AMicroWfa);
     let mut m = MateAlignment::single_span(
         meta,

@@ -3,7 +3,7 @@
 
 use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_io::partial_file::write_output;
+use pulsar_io::partial_file::{is_device_path, write_output};
 use pulsar_io::retry_io::RetryIo;
 use serde_json::{Value, json};
 use std::fs;
@@ -88,14 +88,14 @@ pub(crate) type PreDigests<'a> = (&'a [DigestEntry], &'a [DigestEntry]);
 
 /// Hash the regular-file `inputs` in the background on up to `workers` OS threads (not the Rayon
 /// pool, which is aligning), so the end-of-run sidecar re-hashes only files that changed since;
-/// this moves a multi-GB index / FASTQ digest off the critical path. `/dev` paths are never read.
+/// this moves a multi-GB index / FASTQ digest off the critical path. Devices and streams are never read.
 /// `None` if no thread could be started (everything is then hashed at the end, as before).
 pub(crate) fn spawn_input_digests(
     inputs: &[&Path],
     workers: usize,
 ) -> Option<std::thread::JoinHandle<ProvDigestCache>> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(inputs.len());
-    for p in inputs.iter().filter(|p| !p.starts_with("/dev")) {
+    for p in inputs.iter().filter(|p| !is_device_path(p)) {
         if !paths.iter().any(|q| q == p) {
             paths.push(p.to_path_buf());
         }
@@ -336,7 +336,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
     path: &Path,
     subcommand: &str,
     config: &PulsarConfig,
-    (started_unix, wall_s, json_text): (u64, f64, &str),
+    (run, json_text): ((u64, f64, i32), &str),
     io_paths: (&[PI], &[PO]),
 ) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -352,7 +352,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
         (io_paths.0, io_paths.1, (&[], &[])),
         subcommand,
         &resolved,
-        (started_unix, wall_s),
+        run,
     )
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn write_smoke_json_with_sidecars(
         path,
         subcommand,
         config,
-        (current_unix_secs(), wall_s, json_text),
+        ((current_unix_secs(), wall_s, 0), json_text),
         (&[], &[]),
     )
 }
@@ -412,14 +412,15 @@ fn digest_inputs_and_outputs(
 
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs`
 /// (`#271`); `pre` holds input and output digests already computed (see [`spawn_input_digests`]).
+/// The last argument is the start time, the wall time and the exit code of the run.
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
     (input_list, extra_outputs, pre): (&[PI], &[PO], PreDigests<'_>),
     hypothesis_id: &str,
     cfg: &PulsarConfig,
-    (started_unix_s, wall_s): (u64, f64),
+    (started_unix_s, wall_s, exit_code): (u64, f64, i32),
 ) -> io::Result<()> {
-    if out_path.starts_with("/dev") {
+    if is_device_path(out_path) {
         return Ok(());
     }
     let cfg_toml = cfg.to_toml_string();
@@ -430,14 +431,14 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     let mut in_paths: Vec<&Path> = Vec::with_capacity(input_list.len());
     for p in input_list {
         let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !in_paths.contains(&p_ref) {
+        if !is_device_path(p_ref) && !in_paths.contains(&p_ref) {
             in_paths.push(p_ref);
         }
     }
     let mut out_paths: Vec<&Path> = vec![out_path];
     for p in extra_outputs {
         let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !out_paths.contains(&p_ref) {
+        if !is_device_path(p_ref) && !out_paths.contains(&p_ref) {
             out_paths.push(p_ref);
         }
     }
@@ -456,7 +457,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         "wall_s": wall_s,
         "digest_s": digest_s,
         "max_rss_mb": pulsar_eval::h9_cohort::read_peak_rss_mib(),
-        "exit_code": 0,
+        "exit_code": exit_code,
         "command_line": args,
         "cwd": std::env::current_dir().ok().and_then(|d| d.to_str().map(str::to_owned)),
         "config_resolved": cfg_val,
@@ -510,7 +511,7 @@ mod tests {
         fs::write(&out2, b"tsv_payload")?;
         let cfg = PulsarConfig::default();
         let io = (&[&inp1][..], &[&out2][..], (&[][..], &[][..]));
-        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25))?;
+        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25, 0))?;
         let prov: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("out1.sam.prov.json"))?)
                 .map_err(io::Error::other)?;

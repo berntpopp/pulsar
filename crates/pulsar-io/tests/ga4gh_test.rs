@@ -216,7 +216,7 @@ fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
     assert!(unm_lines[1].starts_with("read_001\t141\t*\t0\t0\t*\t*\t0\t0\t"));
 }
 
-fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> MateAlignment {
+fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u16, delta: i8) -> MateAlignment {
     let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans[0] = AlignedSpan::new(g_s, g_e, 10);
     MateAlignment {

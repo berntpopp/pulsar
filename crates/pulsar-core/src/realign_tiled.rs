@@ -33,8 +33,7 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
 }
 
 /// Merge the next colinear tile `hi`, whose first aligned base is read offset `hi_rs`, onto the
-/// stitched prefix `lo` (`#38`). `hi` keeps tile-local `r_start`, `r_end` and indel offsets: a
-/// tile of a `> 447` bp read starts past offset 255, which the `u8` `r_start` cannot hold.
+/// stitched prefix `lo` (`#38`). `hi` keeps tile-local `r_start`, `r_end` and indel offsets.
 ///
 /// `None` when the two do not overlap on one strand and locus in read order, need more than two
 /// inline indels, or cannot be joined with `spans - indels == aligned read bases`.
@@ -117,7 +116,7 @@ fn stitched_indels(
     let ref_bp = bp(&lo.spans[..lo_idx]) + i64::from(join_end) - i64::from(lo.spans[lo_idx].start)
         + bp(&hi.spans_slice()[1..]);
     let ((lo_inds, lo_k), (hi_inds, hi_k)) = (lo.indels_u16(), hi.indels_u16());
-    let (lo_read_end, hi_off) = (lo.span_read_end(), hi_rs - u16::from(hi.r_start));
+    let (lo_read_end, hi_off) = (lo.span_read_end(), hi_rs - hi.r_start);
     let pick = |cut: u16| -> (InlineIndels, usize, i64) {
         let lo_part = lo_inds[..lo_k].iter().copied().filter(|x| x.0 < cut);
         let hi_part = hi_inds[..hi_k].iter().map(|x| (x.0 + hi_off, x.1));
@@ -141,11 +140,11 @@ fn stitched_indels(
 }
 
 /// Replace the inline indels of `m` (its `r_start` and `inds` are read offsets) and refresh
-/// `r_end`. A second indel, or one at offset `>= 255`, takes the 6th span slot; indels of a
-/// dropped span go with it (an indel stays only with an aligned base behind it).
+/// `r_end`. A second indel takes the 6th span slot; indels of a dropped span go with it (an indel
+/// stays only with an aligned base behind it).
 fn set_read_indels(m: &mut MateAlignment, inds: &[(u16, i8)]) {
     m.clear_indels();
-    if inds.len() > 1 || inds.iter().any(|x| x.0 >= u16::from(u8::MAX)) {
+    if inds.len() > 1 {
         m.ensure_spare_span_slot();
     }
     for &(r_pos, delta) in inds {
@@ -160,17 +159,16 @@ fn set_read_indels(m: &mut MateAlignment, inds: &[(u16, i8)]) {
             *m = next;
         }
     }
-    m.r_end = u8::try_from(m.span_read_end()).unwrap_or(u8::MAX);
+    m.r_end = m.span_read_end();
 }
 
 /// First tile of a stitched read, moved to read offsets.
-// ponytail: u8 `r_start`; a read whose first mapped base lies past 255 stays unmapped.
-fn leading_tile(rs: u16, mut m: MateAlignment) -> Option<MateAlignment> {
-    let (off, (mut inds, n)) = (rs - u16::from(m.r_start), m.indels_u16());
-    m.r_start = u8::try_from(rs).ok()?;
+fn leading_tile(rs: u16, mut m: MateAlignment) -> MateAlignment {
+    let (off, (mut inds, n)) = (rs - m.r_start, m.indels_u16());
+    m.r_start = rs;
     inds[..n].iter_mut().for_each(|x| x.0 += off);
     set_read_indels(&mut m, &inds[..n]);
-    Some(m)
+    m
 }
 
 /// Align an arbitrary-length short/medium read (`PE250`, `PE300`, `Ultima 400 bp`, up to 65 kb)
@@ -194,16 +192,16 @@ pub fn align_tiled_short_read(
             };
             // Tile-local offsets are `<= 255`: every read offset of a kept tile fits in `u16`.
             if let Some(off) = u16::try_from(r_off).ok().filter(|o| *o <= u16::MAX - 255) {
-                tiles.push((off + u16::from(m.r_start), m));
+                tiles.push((off + m.r_start, m));
             }
         }
     }
-    // Stitch 5'->3' in alignment orientation so only a leading tile needs `r_start <= 255`.
+    // Stitch 5'->3' in alignment orientation.
     tiles.sort_by_key(|&(rs, _)| rs);
     let mut stitched: Option<MateAlignment> = None;
     for &(rs, m) in &tiles {
         stitched = match stitched {
-            None => leading_tile(rs, m),
+            None => Some(leading_tile(rs, m)),
             Some(prev) => merge_tiled_mate_alignments(prev, (rs, &m)).or(Some(prev)),
         };
     }
@@ -213,7 +211,7 @@ pub fn align_tiled_short_read(
         "stitched past read end"
     );
     let clip = usize::from(m.r_start) + seq.len().saturating_sub(usize::from(m.r_end_u16()));
-    m.soft_clipped = u8::try_from(clip).unwrap_or(u8::MAX);
+    m.soft_clipped = u16::try_from(clip).unwrap_or(u16::MAX);
     if tiles.len() > 1 {
         recount_tiled_edits(index, seq, qual, m);
     }
