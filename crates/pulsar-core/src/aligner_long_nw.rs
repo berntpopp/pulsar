@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 
+use crate::aligner_long_cand::local_window_anchors;
 use crate::aligner_long_nw_simd::{deletion_chunks, fill_row};
 
 /// Reusable per-thread DP buffers across reads (capped at [`MAX_RETAINED_TB_BYTES`]).
@@ -36,9 +37,59 @@ pub(crate) fn banded_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec
     {
         return ops;
     }
+    if traceback_cells(rows, cols) > MAX_TB_CELLS {
+        return split_spliced_nw(qm, tm, dp_score);
+    }
     NW_SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
         banded_spliced_nw_with_scratch(qm, tm, dp_score, &mut s)
+    })
+}
+
+/// Largest traceback (one byte per band cell) of a single DP. Reads up to ~100 kb of a few percent
+/// error stay below it; ultra-long reads, whose band widens with `|rows - cols|`, are split.
+const MAX_TB_CELLS: usize = 128 << 20;
+
+fn band_width(rows: usize, cols: usize) -> usize {
+    (rows.abs_diff(cols) + 64).max(128).min(cols + 1)
+}
+
+fn traceback_cells(rows: usize, cols: usize) -> usize {
+    (rows + 1).saturating_mul((2 * band_width(rows, cols) + 3).min(cols + 3))
+}
+
+/// Align an over-long pair piecewise: cut it at an exact match near the middle of the read and
+/// align both halves (whose bands are narrower). A pair without such a match in five places is
+/// unrelated sequence and becomes one insertion plus one deletion, so no read can exhaust memory.
+fn split_spliced_nw(qm: &[u8], tm: &[u8], dp_score: &mut i32) -> Vec<u8> {
+    let (rows, cols) = (qm.len(), tm.len());
+    let Some((r, c)) = find_split_point(qm, tm) else {
+        *dp_score -= 8 + 2 * i32::try_from(rows + cols).unwrap_or(0);
+        return [vec![1u8; rows], vec![2u8; cols]].concat();
+    };
+    let mut ops = banded_spliced_nw(&qm[..r], &tm[..c], dp_score);
+    ops.extend(banded_spliced_nw(&qm[r..], &tm[c..], dp_score));
+    ops
+}
+
+/// Middle of the longest corroborated exact run between a slice of `qm` and the band of `tm`
+/// around it, trying the read's middle first.
+fn find_split_point(qm: &[u8], tm: &[u8]) -> Option<(usize, usize)> {
+    const SLICE: usize = 4_096;
+    let (rows, cols) = (qm.len(), tm.len());
+    let band = band_width(rows, cols);
+    [4usize, 3, 5, 2, 6].iter().find_map(|&k| {
+        let q_lo = (rows >> 3) * k;
+        let read = &qm[q_lo..(q_lo + SLICE).min(rows)];
+        #[expect(clippy::integer_division, reason = "band center interpolation")]
+        let center = q_lo * cols / rows;
+        let t_lo = u32::try_from(center.saturating_sub(band)).ok()?;
+        let t_hi = u32::try_from((center + band + SLICE).min(cols)).ok()?;
+        let run = local_window_anchors(tm, read, (t_lo, t_hi))
+            .into_iter()
+            .max_by_key(|a| (a.len, std::cmp::Reverse(a.r_pos)))?;
+        let mid = usize::from(run.len >> 1);
+        Some((q_lo + run.r_pos as usize + mid, run.g_pos as usize + mid))
     })
 }
 
@@ -71,7 +122,7 @@ fn banded_spliced_nw_with_scratch(
     s.qm.extend(qm_in.iter().map(u8::to_ascii_uppercase));
     s.tm.clear();
     s.tm.extend(tm_in.iter().map(u8::to_ascii_uppercase));
-    let (band, neg_inf) = ((rows.abs_diff(cols) + 64).max(128).min(cols + 1), -1 << 29);
+    let (band, neg_inf) = (band_width(rows, cols), -1 << 29);
     let b_stride = (2 * band + 3).min(cols + 3);
     let tb_len = (rows + 1) * b_stride;
     s.prev_dp.clear();
@@ -362,6 +413,43 @@ mod tests {
             assert_eq!(ops, per_cell(&read, &tgt, &mut oracle), "case {i}");
             assert_eq!(score, oracle, "case {i}");
         }
+    }
+
+    /// LR-7: a pair whose traceback would exceed the cap is split at exact matches; the result must
+    /// consume both sequences and score close to the single DP. Unrelated sequence must not abort.
+    #[test]
+    fn oversized_pair_is_split_and_stays_a_valid_alignment() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let tgt: Vec<u8> = (0..60_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+        let mut read = mutate(&mut rng, &tgt, 25);
+        for at in [50_000, 30_000, 10_000] {
+            read.drain(at..at + 700);
+        }
+        assert!(traceback_cells(read.len(), tgt.len()) > MAX_TB_CELLS);
+        let score_of = |ops: &[u8]| {
+            let (mut r, mut c, mut last, mut sc) = (0usize, 0usize, 0u8, 0i32);
+            for &op in ops {
+                sc += match op {
+                    0 if read[r].eq_ignore_ascii_case(&tgt[c]) => 2,
+                    0 => -4,
+                    _ if op == last => -2,
+                    _ => -6,
+                };
+                (r, c, last) = (r + usize::from(op != 2), c + usize::from(op != 1), op);
+            }
+            assert_eq!((r, c), (read.len(), tgt.len()));
+            sc
+        };
+        let (mut split, mut full) = (0, 0);
+        let ops = banded_spliced_nw(&read, &tgt, &mut split);
+        let one = banded_spliced_nw_with_scratch(&read, &tgt, &mut full, &mut NwScratch::default());
+        assert!(score_of(&ops) >= score_of(&one) - 50, "{split} vs {full}");
+        assert!(split.abs_diff(full) <= 50, "{split} vs {full}");
+        // Nothing in common: one insertion and one deletion.
+        let junk: Vec<u8> = (0..60_000).map(|_| b"AC"[rng.gen_range(0..2)]).collect();
+        let other = vec![b'G'; 57_000];
+        let ops = banded_spliced_nw(&junk, &other, &mut split);
+        assert_eq!(ops, [vec![1u8; 60_000], vec![2u8; 57_000]].concat());
     }
 
     #[test]
