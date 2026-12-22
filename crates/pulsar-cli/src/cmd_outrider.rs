@@ -16,6 +16,7 @@ use pulsar_core::splicing::SpliceStrand;
 use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::write_output;
 
+use crate::cohort_out::{MIN_COHORT, check_output, file_err};
 use crate::{CliError, next_arg_path, next_parsed};
 
 /// Parsed `pulsar outrider` arguments.
@@ -47,6 +48,22 @@ fn parse_fdr_arg(v: &str) -> Result<FdrMethod, CliError> {
     }
 }
 
+/// The next value of `flag`, a finite number accepted by `ok` (NaN would silently drop every call).
+fn next_number(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    (range, ok): (&str, fn(f64) -> bool),
+) -> Result<f64, CliError> {
+    let v: f64 = next_parsed(args, idx, flag)?;
+    if v.is_finite() && ok(v) {
+        return Ok(v);
+    }
+    Err(CliError::InvalidArgs(format!(
+        "{flag} must be {range} (got {v})"
+    )))
+}
+
 pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliError> {
     let (mut samples, mut out, mut cfg, mut all) =
         (Vec::new(), None, OutriderConfig::default(), false);
@@ -55,9 +72,16 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
         let flag = args[idx].as_str();
         match flag {
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
-            "--max-fdr" => cfg.max_fdr = next_parsed(args, &mut idx, flag)?,
-            "--min-abs-log2fc" => cfg.min_abs_log2_fc = next_parsed(args, &mut idx, flag)?,
-            "--min-median-count" => cfg.min_median_count = next_parsed(args, &mut idx, flag)?,
+            "--max-fdr" => {
+                let range = ("> 0 and <= 1", (|v| v > 0.0 && v <= 1.0) as fn(f64) -> bool);
+                cfg.max_fdr = next_number(args, &mut idx, flag, range)?;
+            }
+            "--min-abs-log2fc" => {
+                cfg.min_abs_log2_fc = next_number(args, &mut idx, flag, (">= 0", |v| v >= 0.0))?;
+            }
+            "--min-median-count" => {
+                cfg.min_median_count = next_number(args, &mut idx, flag, (">= 0", |v| v >= 0.0))?;
+            }
             "--latent-q" => cfg.latent_q = Some(next_parsed(args, &mut idx, flag)?),
             "--null" => cfg.null = parse_null_arg(&next_parsed::<String>(args, &mut idx, flag)?)?,
             "--fdr-method" => {
@@ -183,7 +207,18 @@ fn resolve_latent_q(cohort: &[Vec<GeneQuantRecord>], cfg: &mut OutriderConfig) -
     Some(format!("{}\tauto ({how})\n", c.q))
 }
 
-pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
+fn check_cohort_size(n: usize) -> Result<(), CliError> {
+    if n >= MIN_COHORT {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgs(format!(
+        "outrider needs >= {MIN_COHORT} samples (got {n}): in smaller cohorts even a complete loss \
+         of expression is not significant, so an empty table would not mean \"no outliers\"; add \
+         samples of the same tissue and protocol"
+    )))
+}
+
+fn load_cohort(a: &OutriderArgs) -> Result<Vec<Vec<GeneQuantRecord>>, CliError> {
     let mut chroms = Vec::new();
     let mut cohort = Vec::with_capacity(a.samples.len());
     for (_, path) in &a.samples {
@@ -201,6 +236,31 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
             other => other,
         })?);
     }
+    Ok(cohort)
+}
+
+/// Warn when too few samples are left without the aberrant ones.
+#[expect(clippy::print_stderr, reason = "user-facing warning")]
+fn warn_aberrant(a: &OutriderArgs, aberrant: &[usize]) {
+    let left = a.samples.len() - aberrant.len();
+    if left < MIN_COHORT {
+        eprintln!(
+            "pulsar outrider: warning: {} aberrant samples (see {}.aberrant.tsv) leave only {left} \
+             of >= {MIN_COHORT} needed samples; missing calls are not evidence of normal expression",
+            aberrant.len(),
+            a.out.display()
+        );
+    }
+}
+
+fn write_table(path: &Path, text: String) -> Result<(), CliError> {
+    write_output(path, text).map_err(|e| file_err(path, e))
+}
+
+pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
+    check_cohort_size(a.samples.len())?;
+    check_output(&a.out)?;
+    let cohort = load_cohort(a)?;
     let mut cfg = a.cfg;
     if a.all {
         cfg.max_fdr = 1.0;
@@ -227,7 +287,8 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
             c.nmd_mae_coupled
         );
     }
-    write_output(&a.out, out)?;
+    write_table(&a.out, out)?;
+    warn_aberrant(a, &aberrant);
     // Aberrant samples (no gene calls; excluded from the fit): `<out>.aberrant.tsv`.
     let mut bad = String::from("sample\n");
     for s in aberrant {
@@ -235,12 +296,12 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     }
     let mut path = a.out.clone().into_os_string();
     path.push(".aberrant.tsv");
-    write_output(Path::new(&path), bad)?;
+    write_table(Path::new(&path), bad)?;
     // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
     if let Some(line) = q_line {
         let mut path = a.out.clone().into_os_string();
         path.push(".latent_q.tsv");
-        write_output(Path::new(&path), format!("latent_q\tsource\n{line}"))?;
+        write_table(Path::new(&path), format!("latent_q\tsource\n{line}"))?;
     }
     Ok(())
 }
@@ -384,6 +445,38 @@ mod tests {
     }
 
     #[test]
+    fn outrider_args_reject_thresholds_that_would_drop_every_call() {
+        for (flag, bad) in [
+            ("--max-fdr", ["NaN", "-1", "0", "1.5"]),
+            ("--min-abs-log2fc", ["NaN", "-0.5", "inf", "-inf"]),
+            ("--min-median-count", ["NaN", "-1", "inf", "-inf"]),
+        ] {
+            for v in bad {
+                let msg = err(&["-o", "o.tsv", flag, v, "a=a.tsv"]);
+                assert!(
+                    msg.contains(&format!("{flag} must be")),
+                    "{flag} {v}: {msg}"
+                );
+            }
+        }
+        for ok in [["--max-fdr", "1"], ["--min-abs-log2fc", "0"]] {
+            assert_eq!(err(&["-o", "o.tsv", ok[0], ok[1], "a=a.tsv"]), "");
+        }
+    }
+
+    #[test]
+    fn outrider_refuses_cohorts_without_power() {
+        for n in [1, 3, 24] {
+            let msg = check_cohort_size(n).err().map(|e| e.to_string());
+            assert!(
+                msg.is_some_and(|m| m.contains("needs >= 25 samples")),
+                "{n}"
+            );
+        }
+        assert!(check_cohort_size(25).is_ok());
+    }
+
+    #[test]
     fn outrider_errors_name_the_failing_file() {
         let dir = std::env::temp_dir().join(format!("pulsar_outrider_err_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -392,7 +485,9 @@ mod tests {
         let missing = dir.join("missing.genes.tsv");
         let run = |p: &Path| {
             let a = OutriderArgs {
-                samples: vec![(String::from("s"), p.to_path_buf())],
+                samples: (0..MIN_COHORT)
+                    .map(|i| (format!("s{i}"), p.to_path_buf()))
+                    .collect(),
                 out: dir.join("o.tsv"),
                 cfg: OutriderConfig::default(),
                 all: false,
@@ -432,7 +527,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pulsar_outrider_gz_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let mut samples = Vec::new();
-        for s in 0..6usize {
+        for s in 0..25usize {
             let mut body = String::from(HEAD);
             for g in 0..4usize {
                 let (cnt, tpm, fdr) = if s == 0 && g == 0 {
@@ -472,7 +567,7 @@ mod tests {
             )
         );
         let rows: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
-        assert_eq!(rows.len(), 6 * 4, "all 24 (sample, gene) cells emitted");
+        assert_eq!(rows.len(), 25 * 4, "all 100 (sample, gene) cells emitted");
         let s0g0 = rows
             .iter()
             .find(|r| r[0] == "S0" && r[1] == "G0")

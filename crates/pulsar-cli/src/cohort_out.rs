@@ -1,0 +1,63 @@
+//! Checks shared by the cohort commands (`splice-screen`, `outrider`).
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use pulsar_io::error::IoError;
+use pulsar_io::partial_file::PartialFile;
+
+use crate::CliError;
+
+/// Smallest cohort (reported + panel) that gets any output; below it no null is calibrated and a
+/// lost gene or junction cannot reach significance.
+pub(crate) const MIN_COHORT: usize = 25;
+
+/// A filesystem error naming `path`.
+pub(crate) fn file_err(path: &Path, source: io::Error) -> CliError {
+    CliError::PulsarIo(IoError::File {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Create the parent directory of `out` and check that `out` can be written, before a cohort is
+/// loaded and fitted for minutes.
+pub(crate) fn check_output(out: &Path) -> Result<(), CliError> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| file_err(parent, e))?;
+    }
+    if out.is_dir() {
+        let is_dir = io::Error::new(io::ErrorKind::IsADirectory, "is a directory");
+        return Err(file_err(out, is_dir));
+    }
+    // Removed again when dropped.
+    if let Some(probe) = PartialFile::for_output(out).map_err(|e| file_err(out, e))? {
+        fs::File::create(probe.path()).map_err(|e| file_err(out, e))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_check_creates_parents_and_names_the_failing_path() {
+        let dir = std::env::temp_dir().join(format!("pulsar_check_out_{}", std::process::id()));
+        let out = dir.join("a/b/o.tsv");
+        assert!(check_output(&out).is_ok());
+        assert!(out.parent().is_some_and(Path::is_dir));
+        assert!(!out.exists() && !dir.join("a/b/o.tsv.partial").exists());
+        // A file where a directory is needed, and a directory where a file is needed.
+        assert!(fs::write(dir.join("file"), b"x").is_ok());
+        for bad in [dir.join("file/o.tsv"), dir.join("a")] {
+            let msg = check_output(&bad)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(msg.contains(&dir.display().to_string()), "{bad:?}: {msg}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

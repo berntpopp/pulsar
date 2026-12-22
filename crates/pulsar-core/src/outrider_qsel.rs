@@ -27,7 +27,6 @@ pub const INJECT_SEED: u64 = 367;
 const INJECT_FREQ: f64 = 1e-2;
 /// Genes kept (evenly strided) for the injected-outlier search fits.
 pub const SEARCH_GENES: usize = 10_000;
-const JACOBI_SWEEPS: usize = 60;
 
 /// The chosen `q`, the Gavish-Donoho start, whether `gd_rank` exceeded [`MAX_Q`], and the
 /// injected-outlier AUPRC of each tried `q`.
@@ -52,48 +51,91 @@ impl LatentQChoice {
     }
 }
 
-/// Eigenvalues of the symmetric `n x n` row-major `a` (cyclic Jacobi rotations).
-// ponytail: O(n^3) per sweep; fine for cohorts up to ~1000 samples, use a tridiagonal QR beyond.
-fn sym_eigenvalues(mut a: Vec<f64>, n: usize) -> Vec<f64> {
-    let scale: f64 = a.iter().map(|v| v * v).sum::<f64>().max(f64::MIN_POSITIVE);
-    for _ in 0..JACOBI_SWEEPS {
-        let off: f64 = (0..n)
-            .flat_map(|p| (p + 1..n).map(move |q| (p, q)))
-            .map(|(p, q)| a[p * n + q] * a[p * n + q])
-            .sum();
-        if off <= 1e-24 * scale {
-            break;
+/// Eigenvalues (ascending) of the symmetric `n x n` row-major `a`: Householder reduction to
+/// tridiagonal form, `O(n^3)` once, then bisection on the Sturm sequence of each eigenvalue, `O(n)`
+/// per step (Golub & Van Loan, *Matrix Computations*, 8.3 and 8.4).
+fn sym_eigenvalues(a: Vec<f64>, n: usize) -> Vec<f64> {
+    let (diag, off) = tridiagonalise(a, n);
+    // Gershgorin bound of the spectrum.
+    let radius = |i: usize| {
+        let left = if i > 0 { off[i - 1].abs() } else { 0.0 };
+        left + off.get(i).map_or(0.0, |v| v.abs())
+    };
+    let bound = (0..n).fold(0.0_f64, |m, i| m.max(diag[i].abs() + radius(i)));
+    let off2: Vec<f64> = off.iter().map(|v| v * v).collect();
+    (0..n)
+        .into_par_iter()
+        .map(|rank| {
+            let (mut lo, mut hi) = (-bound, bound);
+            loop {
+                let mid = f64::midpoint(lo, hi);
+                if mid <= lo || mid >= hi || hi - lo <= f64::EPSILON * bound {
+                    return mid;
+                }
+                if eigenvalues_below(&diag, &off2, mid) > rank {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+        })
+        .collect()
+}
+
+/// Number of eigenvalues below `x` of the tridiagonal matrix (`off2` = squared off-diagonal): the
+/// negative pivots of `T - x I = L D L^T` (Sylvester's law of inertia).
+fn eigenvalues_below(diag: &[f64], off2: &[f64], x: f64) -> usize {
+    let (mut count, mut pivot) = (0, 1.0_f64);
+    for (i, d) in diag.iter().enumerate() {
+        let coupling = if i > 0 { off2[i - 1] / pivot } else { 0.0 };
+        pivot = d - x - coupling;
+        if pivot.abs() < 1e-300 {
+            pivot = -1e-300;
         }
-        for p in 0..n {
-            for q in p + 1..n {
-                rotate(&mut a, n, p, q);
+        count += usize::from(pivot < 0.0);
+    }
+    count
+}
+
+/// Diagonal and off-diagonal of the tridiagonal matrix orthogonally similar to the symmetric `a`:
+/// for each column a reflection `I - 2 v v^T` that clears it below the off-diagonal, applied from
+/// both sides as `A - v w^T - w v^T` with `p = 2 A v`, `w = p - (v . p) v`.
+fn tridiagonalise(mut a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut off = vec![0.0; n.saturating_sub(1)];
+    let (mut v, mut w) = (vec![0.0; n], vec![0.0; n]);
+    for col in 0..n.saturating_sub(1) {
+        let lo = col + 1;
+        // Row `col` right of the diagonal (equal to the column below it by symmetry).
+        v[lo..].copy_from_slice(&a[col * n + lo..(col + 1) * n]);
+        let norm = v[lo..].iter().map(|x| x * x).sum::<f64>().sqrt();
+        let alpha = if v[lo] > 0.0 { -norm } else { norm };
+        off[col] = alpha;
+        v[lo] -= alpha;
+        let len = v[lo..].iter().map(|x| x * x).sum::<f64>().sqrt();
+        if len <= f64::MIN_POSITIVE {
+            continue; // the column is already zero there
+        }
+        v[lo..].iter_mut().for_each(|x| *x /= len);
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+        for r in lo..n {
+            w[r] = 2.0 * dot(&a[r * n + lo..(r + 1) * n], &v[lo..]);
+        }
+        let proj = dot(&v[lo..], &w[lo..]);
+        for (wi, vi) in w[lo..].iter_mut().zip(&v[lo..]) {
+            *wi -= proj * vi;
+        }
+        for r in lo..n {
+            let (vr, wr) = (v[r], w[r]);
+            for ((dst, vc), wc) in a[r * n + lo..(r + 1) * n]
+                .iter_mut()
+                .zip(&v[lo..])
+                .zip(&w[lo..])
+            {
+                *dst -= vr * wc + wr * vc;
             }
         }
     }
-    (0..n).map(|i| a[i * n + i]).collect()
-}
-
-/// One Jacobi rotation `J^T A J` zeroing `mat[ip][iq]`.
-fn rotate(mat: &mut [f64], dim: usize, ip: usize, iq: usize) {
-    let apq = mat[ip * dim + iq];
-    if apq == 0.0 {
-        return;
-    }
-    let theta = (mat[iq * dim + iq] - mat[ip * dim + ip]) / (2.0 * apq);
-    let sign = if theta >= 0.0 { 1.0 } else { -1.0 };
-    let tan = sign / (theta.abs() + theta.mul_add(theta, 1.0).sqrt());
-    let cs = 1.0 / tan.mul_add(tan, 1.0).sqrt();
-    let sn = tan * cs;
-    for k in 0..dim {
-        let (akp, akq) = (mat[k * dim + ip], mat[k * dim + iq]);
-        mat[k * dim + ip] = cs * akp - sn * akq;
-        mat[k * dim + iq] = sn * akp + cs * akq;
-    }
-    for k in 0..dim {
-        let (apk, aqk) = (mat[ip * dim + k], mat[iq * dim + k]);
-        mat[ip * dim + k] = cs * apk - sn * aqk;
-        mat[iq * dim + k] = sn * apk + cs * aqk;
-    }
+    ((0..n).map(|i| a[i * n + i]).collect(), off)
 }
 
 fn median_sorted(v: &[f64]) -> f64 {
@@ -111,20 +153,27 @@ pub fn gavish_donoho_rank(counts: &[Vec<f64>], sf: &[f64]) -> usize {
     gavish_donoho_rank_centred(&centred_log(counts, &ln_sf).0, sf.len())
 }
 
-/// Gavish-Donoho rank of row-centred `xc` (rows x `n`).
+/// Gavish-Donoho rank of row-centred `xc` (rows x `n`); all-zero columns (samples without data) do
+/// not count as samples.
+pub(crate) fn gavish_donoho_rank_centred(xc: &[Vec<f64>], n: usize) -> usize {
+    gavish_donoho_rank_of_gram(gram(xc, n), n, xc.len())
+}
+
+/// Gavish-Donoho rank from the Gram matrix `X^T X` (`n x n`) of `rows` centred rows.
 #[expect(
     clippy::cast_precision_loss,
     reason = "row and sample counts fit in f64"
 )]
-pub(crate) fn gavish_donoho_rank_centred(xc: &[Vec<f64>], n: usize) -> usize {
-    let mut sv: Vec<f64> = sym_eigenvalues(gram(xc, n), n)
+pub(crate) fn gavish_donoho_rank_of_gram(gram: Vec<f64>, n: usize, rows: usize) -> usize {
+    let samples = (0..n).filter(|&s| gram[s * n + s] > 0.0).count();
+    let mut sv: Vec<f64> = sym_eigenvalues(gram, n)
         .into_iter()
         .map(|e| e.max(0.0).sqrt())
         .collect();
     sv.sort_by(|a, b| b.total_cmp(a));
     // Centring removes one dimension; with fewer rows than samples the rank is the row count.
-    sv.truncate(n.saturating_sub(1).min(xc.len()));
-    let (lo, hi) = (n.min(xc.len()) as f64, n.max(xc.len()) as f64);
+    sv.truncate(samples.saturating_sub(1).min(rows));
+    let (lo, hi) = (samples.min(rows) as f64, samples.max(rows) as f64);
     let beta = lo / hi.max(1.0);
     let omega = 0.56 * beta.powi(3) - 0.95 * beta.powi(2) + 1.82 * beta + 1.43;
     let mut asc = sv.clone();

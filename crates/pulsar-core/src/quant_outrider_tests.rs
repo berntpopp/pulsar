@@ -4,6 +4,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
+use crate::outrider_ae::fit_nb_autoencoder;
 use crate::outrider_null::fit_nb_theta;
 
 /// The v0.21 default (`--null t`): these tests pin the `t` caller, not the v0.22 `nb-ae` default.
@@ -381,4 +382,84 @@ fn nb_ae_fit_is_bit_identical_across_rayon_pool_sizes() {
     };
     assert_eq!(bits(1), bits(4));
     assert!(bits(1).is_ok_and(|(mu, _)| mu.len() == 40 * expressed.len()));
+}
+
+/// `low_rank_nb` cohort where 30 % of the genes of `sample` are shifted 6-fold up or down.
+fn with_failed_sample(sample: usize, seed: u64) -> Vec<Vec<GeneQuantRecord>> {
+    let (mut recs, _) = low_rank_nb(40, 600, seed);
+    for (g, r) in recs[sample].iter_mut().enumerate() {
+        r.raw_fragments = match g % 20 {
+            0..3 => r.raw_fragments * 6,
+            10..13 => r.raw_fragments.div_euclid(6),
+            _ => r.raw_fragments,
+        };
+    }
+    recs
+}
+
+#[test]
+fn a_failed_sample_is_aberrant_whatever_q_and_output_filters() {
+    let recs = with_failed_sample(9, 371);
+    let run = |cfg: &OutriderConfig| detect_outliers_and_aberrant_samples(&recs, &[], cfg);
+    let default = OutriderConfig::default();
+    for null in [OutriderNull::NbAe, OutriderNull::T] {
+        for latent_q in [None, Some(3)] {
+            let base = OutriderConfig {
+                latent_q,
+                null,
+                ..default
+            };
+            let all = OutriderConfig {
+                max_fdr: 1.0,
+                ..base
+            };
+            let strong = OutriderConfig {
+                min_abs_log2_fc: 4.0,
+                ..base
+            };
+            let (calls, bad) = run(&base);
+            assert_eq!(bad, [9], "{null:?} q {latent_q:?}");
+            assert_eq!(run(&all).1, bad, "--all: {null:?} q {latent_q:?}");
+            assert_eq!(run(&strong).1, bad, "|log2 FC|: {null:?} q {latent_q:?}");
+            assert!(calls.iter().all(|c| c.sample_idx != 9));
+        }
+    }
+    let q = auto_nb_ae_latent_q(&recs, &default).map(|c| c.q);
+    assert!(
+        q.is_some_and(|q| q <= 3),
+        "the failed sample adds no factor: {q:?}"
+    );
+}
+
+#[test]
+fn no_sample_is_left_out_or_aberrant_in_a_cohort_without_failures() {
+    for seed in [372, 373, 374] {
+        let (recs, _) = low_rank_nb(40, 600, seed);
+        let (_, bad) = detect_outliers_and_aberrant_samples(&recs, &[], &OutriderConfig::default());
+        assert_eq!(bad, Vec::<usize>::new(), "seed {seed}");
+    }
+}
+
+#[test]
+fn samples_without_reads_are_aberrant_and_do_not_change_the_others() {
+    let (recs, _) = low_rank_nb(40, 600, 375);
+    let cfg = OutriderConfig {
+        latent_q: Some(2),
+        ..OutriderConfig::default()
+    };
+    let all = OutriderConfig {
+        max_fdr: 1.0,
+        ..cfg
+    };
+    let clean = detect_outliers_and_aberrant_samples(&recs, &[], &all);
+    let mut with_empty = recs;
+    let mut empty = with_empty[0].clone();
+    for r in &mut empty {
+        r.raw_fragments = 0;
+    }
+    with_empty.push(empty);
+    with_empty.push(Vec::new());
+    let got = detect_outliers_and_aberrant_samples(&with_empty, &[], &all);
+    assert_eq!((clean.1.len(), got.1.as_slice()), (0, [40, 41].as_slice()));
+    assert_eq!(got.0, clean.0);
 }

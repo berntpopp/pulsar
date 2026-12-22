@@ -7,11 +7,12 @@
 use rayon::prelude::*;
 
 use crate::fmath;
+use crate::ln_gamma_lanes::add_bb_lls;
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, PackedJunctionKey, logistic,
     logit_clamped, power_iter_svd_vec, solve_ridge_qxq,
 };
-use crate::stats::{exact_beta_binomial_two_sided_p, ln_gamma};
+use crate::stats::exact_beta_binomial_two_sided_p;
 
 #[inline]
 const fn pack_splice_site(chrom_id: u8, pos: u32) -> u64 {
@@ -243,10 +244,13 @@ pub(crate) fn collect_active_samples_for_junction(
     j_sum
 }
 
+/// Smallest `rho` of the grid and of the prior.
+const MIN_RHO: f64 = 1e-5;
+
 #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
 fn estimate_mle_rho(obs: &[(usize, Fraser2JaccardRow, u32)], j_sum: f64, prior_rho: f64) -> f64 {
     const RHO_GRID: [f64; 12] = [
-        1e-5, 5e-5, 2e-4, 1e-3, 3e-3, 1e-2, 2.5e-2, 5e-2, 0.10, 0.20, 0.40, 0.70,
+        MIN_RHO, 5e-5, 2e-4, 1e-3, 3e-3, 1e-2, 2.5e-2, 5e-2, 0.10, 0.20, 0.40, 0.70,
     ];
     if obs.len() < 4 {
         return prior_rho;
@@ -261,19 +265,16 @@ fn estimate_mle_rho(obs: &[(usize, Fraser2JaccardRow, u32)], j_sum: f64, prior_r
     }
     let mu_bg =
         ((j_sum - obs[max_idx].1.jaccard) / ((obs.len() - 1) as f64)).clamp(1e-5, 1.0 - 1e-5);
+    let cells: Vec<(f64, f64)> = (obs.iter().enumerate())
+        .filter(|(idx, _)| *idx != max_idx)
+        .map(|(_, &(_, row, d))| (f64::from(row.split_count.min(d)), f64::from(d)))
+        .collect();
     let (mut best_rho, mut best_ll) = (prior_rho, f64::NEG_INFINITY);
     for &rho in &RHO_GRID {
         let theta = (1.0 - rho) / rho;
-        let (a, b) = (mu_bg * theta, (1.0 - mu_bg) * theta);
-        let base_c = ln_gamma(theta) - ln_gamma(a) - ln_gamma(b);
-        let mut ll = -0.5 * ((fmath::ln(rho) - fmath::ln(prior_rho)).powi(2));
-        for (idx, &(_, row, denom)) in obs.iter().enumerate() {
-            if idx != max_idx {
-                let k = f64::from(row.split_count.min(denom));
-                let n = f64::from(denom);
-                ll += base_c + ln_gamma(k + a) + ln_gamma(n - k + b) - ln_gamma(n + theta);
-            }
-        }
+        let shapes = (mu_bg * theta, (1.0 - mu_bg) * theta);
+        let prior = -0.5 * ((fmath::ln(rho) - fmath::ln(prior_rho)).powi(2));
+        let ll = add_bb_lls(prior, &cells, shapes, theta);
         if ll > best_ll {
             (best_rho, best_ll) = (rho, ll);
         }
@@ -604,6 +605,28 @@ impl<'a> CohortScreen<'a> {
         }
     }
 
+    /// Number of tested cells of each cohort sample.
+    #[must_use]
+    pub fn tested_per_sample(&self) -> Vec<usize> {
+        let n = self.rows.len();
+        let mut out = vec![0; n];
+        if n < 3 {
+            return out;
+        }
+        let mut obs = Vec::with_capacity(n);
+        for k_idx in 0..self.csr.junctions.keys.len() {
+            let all = (0, usize::MAX);
+            let at = (self.rows, &self.csr);
+            collect_active_samples_for_junction(at, k_idx, &self.cfg, all, &mut obs);
+            if obs.len() >= 3 {
+                for o in &obs {
+                    out[o.0] += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// `map` of each unsorted cell of the samples in `samples` with `p <= keep_p`, and how many
     /// of their cells were tested; a cell's values do not depend on how the samples are batched.
     #[must_use]
@@ -632,6 +655,13 @@ impl<'a> CohortScreen<'a> {
     }
 }
 
+/// Beta-binomial z-score of a deviation `delta` from the mean `mu` over `denom` reads.
+fn cell_z(delta: f64, mu: f64, denom: u32, rho: f64) -> f64 {
+    let d_f = f64::from(denom);
+    let var_bb = mu * (1.0 - mu) * (1.0 + (d_f - 1.0) * rho) / d_f;
+    delta / var_bb.sqrt().max(1e-9)
+}
+
 #[expect(clippy::cast_precision_loss, reason = "cohort counts fit in f64")]
 fn eval_key_chunk(
     screen: &CohortScreen<'_>,
@@ -640,7 +670,7 @@ fn eval_key_chunk(
     keep_p: f64,
 ) -> (usize, Vec<Fraser2CohortOutlier>) {
     let (cfg, basis) = (&screen.cfg, screen.basis.as_slice());
-    let prior_rho = cfg.rho_dispersion.clamp(1e-5, 0.99);
+    let prior_rho = cfg.rho_dispersion.clamp(MIN_RHO, 0.99);
     let (mut tested_cnt, mut candidates, mut obs) =
         (0usize, Vec::new(), Vec::with_capacity(screen.rows.len()));
     for k_idx in k_range {
@@ -663,18 +693,24 @@ fn eval_key_chunk(
                 continue;
             }
             tested_cnt += 1;
-            let (mu_loo, rho) = if let Some(st) = &svd_stats {
-                let rho = st.adjusted_rho(&obs, Some((sample_idx, pos)), basis, prior_rho);
-                (st.eval_loo(sample_idx, pos, basis), rho)
-            } else {
-                let rho = *cached_base_rho
-                    .get_or_insert_with(|| estimate_mle_rho(&obs, j_sum, prior_rho));
-                (((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5), rho)
-            };
+            let mu_loo = svd_stats.as_ref().map_or_else(
+                || ((j_sum - row.jaccard) / n_loo).clamp(1e-5, 1.0 - 1e-5),
+                |st| st.eval_loo(sample_idx, pos, basis),
+            );
             let delta = row.jaccard - mu_loo;
-            let d_f = f64::from(total_denom);
-            let var_bb = mu_loo * (1.0 - mu_loo) * (1.0 + (d_f - 1.0) * rho) / d_f;
-            let z_score = delta / var_bb.sqrt().max(1e-9);
+            // `|z|` falls with `rho`: below 2 at the smallest one, `p` is 1 and the cell is dropped.
+            if keep_p < 1.0
+                && delta.abs() < cfg.min_delta_jaccard
+                && cell_z(delta, mu_loo, total_denom, MIN_RHO).abs() < 2.0
+            {
+                continue;
+            }
+            // O(samples) per cell with a confounder basis, so quadratic per junction.
+            let rho = svd_stats.as_ref().map_or_else(
+                || *cached_base_rho.get_or_insert_with(|| estimate_mle_rho(&obs, j_sum, prior_rho)),
+                |st| st.adjusted_rho(&obs, Some((sample_idx, pos)), basis, prior_rho),
+            );
+            let z_score = cell_z(delta, mu_loo, total_denom, rho);
             let p_value = if delta.abs() < cfg.min_delta_jaccard && z_score.abs() < 2.0 {
                 1.0
             } else {

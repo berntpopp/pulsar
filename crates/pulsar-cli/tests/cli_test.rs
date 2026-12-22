@@ -597,7 +597,10 @@ fn cli_index_and_align_reject_bad_arguments_and_name_unusable_paths() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// The 16-sample parity cohort (`fixtures/outrider_parity.counts.tsv`) as per-sample genes tables.
+/// The 16-sample parity cohort (`fixtures/outrider_parity.counts.tsv`) as per-sample genes tables,
+/// plus 15 background samples `B00..` (`outrider` needs >= 25): for each gene the counts of the 15
+/// normal samples shifted by `s + 1 + gene % 7`, with counts more than 5-fold off the gene median
+/// (the planted outliers) replaced by the median. The 16-sample parity itself is a core test.
 fn write_outrider_cohort(dir: &Path) -> Vec<String> {
     let counts = include_str!("../../../fixtures/outrider_parity.counts.tsv");
     let mut lines = counts.lines();
@@ -608,11 +611,26 @@ fn write_outrider_cohort(dir: &Path) -> Vec<String> {
         .skip(1)
         .collect();
     let head = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\n";
+    let names: Vec<String> = (names.iter().map(|&n| n.to_owned()))
+        .chain((0..15).map(|s| format!("B{s:02}")))
+        .collect();
     let mut tables = vec![String::from(head); names.len()];
-    for line in lines {
-        let mut f = line.split('\t');
-        let gene = f.next().unwrap_or_default();
-        for (t, count) in tables.iter_mut().zip(f) {
+    for (g, line) in lines.enumerate() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let (gene, counts) = (f[0], &f[1..]);
+        let normal: Vec<u32> = (counts[..15].iter())
+            .map(|c| c.parse().unwrap_or(0))
+            .collect();
+        let mut sorted = normal.clone();
+        sorted.sort_unstable();
+        let median = sorted[7];
+        let background = (0..15).map(|s| {
+            let count = normal[(s + 1 + g % 7) % 15];
+            let planted = count > 5 * median || 5 * count < median;
+            if planted { median } else { count }.to_string()
+        });
+        let all = counts.iter().map(|&c| c.to_owned()).chain(background);
+        for (t, count) in tables.iter_mut().zip(all) {
             let _ = writeln!(t, "{gene}\t{gene}\tchr1\t+\t{count}\t1.0\tNA");
         }
     }
@@ -676,13 +694,39 @@ fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically()
         q.contains("\tauto ("),
         "default nb-ae picks q automatically: {q}"
     );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_outrider_refuses_broken_tables_small_cohorts_and_bad_outputs() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_outrider_bad_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_outrider_cohort(&tmp);
+    let run = |out: &Path, specs: &[String]| {
+        let out = out.display().to_string();
+        let mut args = vec!["outrider", "-o", &out];
+        args.extend(specs.iter().map(String::as_str));
+        let (code, _, err) = run_pulsar(&args);
+        assert_eq!(code, Some(1), "{err}");
+        err
+    };
     // A table without a required column fails the run instead of being skipped.
     let broken = tmp.join("broken.tsv");
     let _ = fs::write(&broken, "gene_id\tchrom\nG1\tchr1\n");
-    let out = tmp.join("o3.tsv").display().to_string();
-    let spec = format!("X={}", broken.display());
-    let (code, _, err) = run_pulsar(&["outrider", "-o", &out, &spec]);
-    assert_eq!(code, Some(1));
+    let mut with_broken = specs.clone();
+    with_broken.push(format!("X={}", broken.display()));
+    let out = tmp.join("o.tsv");
+    let err = run(&out, &with_broken);
     assert!(err.contains("lacks column 'gene_name'"), "{err}");
+    // Too few samples: refused instead of an empty table.
+    let err = run(&out, &specs[..24]);
+    assert!(err.contains("needs >= 25 samples (got 24)"), "{err}");
+    // An output that cannot be written is found before the (here broken) cohort is read.
+    let err = run(&broken.join("o.tsv"), &with_broken);
+    assert!(
+        err.contains("broken.tsv") && !err.contains("lacks column"),
+        "{err}"
+    );
+    assert!(!out.exists() && !tmp.join("o.tsv.partial").exists());
     let _ = fs::remove_dir_all(&tmp);
 }

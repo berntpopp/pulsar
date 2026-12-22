@@ -3,28 +3,30 @@
 use crate::fmath;
 use crate::phasing::{AlleleSpecificJunction, AsjClass};
 
+/// Lanczos `g = 7`, 9-term coefficients of [`ln_gamma`].
+pub(crate) const LANCZOS: [f64; 9] = [
+    0.999_999_999_999_809_9,
+    676.520_368_121_885_1,
+    -1_259.139_216_722_402_8,
+    771.323_428_777_653_1,
+    -176.615_029_162_140_6,
+    12.507_343_278_686_905,
+    -0.138_571_095_265_720_12,
+    9.984_369_578_019_572e-6,
+    1.505_632_735_149_311_6e-7,
+];
+
 /// Compute `ln(Gamma(z))` via the 9-term Lanczos approximation with reflection for `z < 0.5`.
 #[must_use]
 #[expect(clippy::cast_precision_loss, reason = "Lanczos index fits in f64")]
 pub fn ln_gamma(z: f64) -> f64 {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
     if z < 0.5 {
         let pi = std::f64::consts::PI;
         return fmath::ln(pi) - fmath::ln(fmath::sin(pi * z).abs()) - ln_gamma(1.0 - z);
     }
     let x = z - 1.0;
-    let mut sum = COEFFS[0];
-    for (i, &c) in COEFFS[1..].iter().enumerate() {
+    let mut sum = LANCZOS[0];
+    for (i, &c) in LANCZOS[1..].iter().enumerate() {
         sum += c / (x + (i as f64) + 1.0);
     }
     let t = x + 7.5;
@@ -108,22 +110,36 @@ pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64
     let p = mu.clamp(1e-6, 1.0 - 1e-6);
     let theta = (1.0 - r) / r;
     let (alpha, beta) = (p * theta, (1.0 - p) * theta);
-    let mut lp = ln_gamma(theta) - ln_gamma(beta) + ln_gamma(nf + beta) - ln_gamma(nf + theta);
-    let (mut lower, mut upper) = (0.0_f64, 0.0_f64);
-    for x in 0..=n {
-        let pmf = fmath::exp(lp);
-        if x <= k_obs {
-            lower += pmf;
-        }
-        if x >= k_obs {
-            upper += pmf;
-        }
-        if x < n {
-            let xf = f64::from(x);
-            lp += fmath::ln(((nf - xf) * (xf + alpha)) / ((xf + 1.0) * (nf - 1.0 - xf + beta)));
+    let start = fmath::exp(beta_binomial_log_pmf(k_obs, n, alpha, beta));
+    let kf = f64::from(k_obs);
+    let lower = || pmf_tail_sum(start, (kf, nf), (alpha, beta));
+    let upper = || pmf_tail_sum(start, (nf - kf, nf), (beta, alpha));
+    // lower + upper = 1 + P(X = k) >= 1: a tail below 0.5 is the smaller one (skip the other).
+    let tail = if kf <= nf * p {
+        let lo = lower();
+        if lo < 0.5 { lo } else { lo.min(upper()) }
+    } else {
+        let up = upper();
+        if up < 0.5 { up } else { up.min(lower()) }
+    };
+    (2.0 * tail).clamp(0.0, 1.0)
+}
+
+/// `P(X <= from)` for `X ~ BetaBin(nf, sa, sb)` by the term ratio
+/// `P(x - 1) / P(x) = x (nf - x + sb) / ((nf - x + 1) (x - 1 + sa))`, starting at `start = P(from)`.
+/// With `sa >= 1` the terms rise at most once and then fall towards `x = 0`, so a term below `1e-17`
+/// of the sum ends the walk; with `sa < 1` they can rise again at `0` and every term is added.
+fn pmf_tail_sum(start: f64, (from, nf): (f64, f64), (sa, sb): (f64, f64)) -> f64 {
+    let (mut term, mut sum, mut x) = (start, start, from);
+    while x >= 1.0 {
+        term *= (x * (nf - x + sb)) / ((nf - x + 1.0) * (x - 1.0 + sa));
+        sum += term;
+        x -= 1.0;
+        if sa >= 1.0 && term <= sum * 1e-17 {
+            break;
         }
     }
-    (2.0 * lower.min(upper)).clamp(0.0, 1.0)
+    sum
 }
 
 #[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
@@ -545,5 +561,88 @@ mod tests {
         assert!(
             (exact_beta_binomial_two_sided_p(10, 20, 0.05, 0.2) - 2.0 * upper_10).abs() < 1e-11
         );
+    }
+
+    /// The former O(n) `exp` / `ln` sum over every count (oracle of the outward walk).
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "names of the published formula"
+    )]
+    fn bb_two_sided_full_sum(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
+        let (k_obs, r) = (k.min(n), rho.clamp(1e-5, 0.99));
+        let p = mu.clamp(1e-6, 1.0 - 1e-6);
+        let theta = (1.0 - r) / r;
+        let (a, b) = (p * theta, (1.0 - p) * theta);
+        let (mut lower, mut upper) = (0.0_f64, 0.0_f64);
+        for x in 0..=n {
+            let pmf = fmath::exp(beta_binomial_log_pmf(x, n, a, b));
+            lower += if x <= k_obs { pmf } else { 0.0 };
+            upper += if x >= k_obs { pmf } else { 0.0 };
+        }
+        (2.0 * lower.min(upper)).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn beta_binomial_outward_walk_equals_the_full_sum() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(113);
+        for i in 0..20_000 {
+            let n: u32 = rng.gen_range(0..=600);
+            let mu = match i % 4 {
+                0 => rng.r#gen::<f64>(),
+                1 => rng.r#gen::<f64>() * 1e-3,
+                2 => 1.0 - rng.r#gen::<f64>() * 1e-3,
+                _ => [0.0, 1e-6, 0.5, 1.0][rng.gen_range(0..4usize)],
+            };
+            let rho = match i % 3 {
+                0 => fmath::exp(rng.r#gen::<f64>() * -11.5),
+                1 => 0.99,
+                _ => 1e-5,
+            };
+            let k = match i % 5 {
+                0 => 0,
+                1 => n,
+                _ => rng.gen_range(0..=n),
+            };
+            let got = exact_beta_binomial_two_sided_p(k, n, mu, rho);
+            let want = if n == 0 {
+                1.0
+            } else {
+                bb_two_sided_full_sum(k, n, mu, rho)
+            };
+            assert!(
+                (got - want).abs() <= 1e-9 * want + 1e-290,
+                "k={k} n={n} mu={mu} rho={rho}: {got:e} vs {want:e}"
+            );
+        }
+    }
+
+    /// Reference values from exact rational arithmetic (python `fractions.Fraction`, all terms).
+    const BB_EXACT: [(u32, u32, f64, f64, f64); 14] = [
+        (93, 100, 0.000_15, 0.02, 1.720_582_755_569_558_3e-35),
+        (20, 100, 0.000_2, 0.02, 4.858_498_575_720_8e-07),
+        (0, 80, 0.97, 0.02, 4.098_006_550_775_452e-35),
+        (80, 80, 0.03, 0.01, 6.471_473_163_354_59e-49),
+        (0, 150, 0.6, 1e-05, 4.816_164_627_893_309e-60),
+        (150, 150, 0.4, 0.0, 4.816_164_627_893_309e-60),
+        (30, 60, 0.01, 0.6, 0.016_858_798_015_022_512),
+        (5, 120, 0.9, 0.99, 0.194_561_728_621_393_26),
+        (0, 40, 0.02, 0.99, 1.0e+00),
+        (40, 40, 1.0, 0.3, 1.0e+00),
+        (1, 200, 0.999, 0.001, 1.429_502_925_675_742_6e-230),
+        (100, 200, 0.0, 0.05, 1.897_385_347_533_765_4e-11),
+        (7, 9, 0.3, 0.4, 0.284_500_844_051_087_5),
+        (150, 200, 0.2, 0.003, 8.067_210_290_856_305e-37),
+    ];
+
+    #[test]
+    fn beta_binomial_p_matches_exact_rational_references() {
+        for (k, n, mu, rho, want) in BB_EXACT {
+            let got = exact_beta_binomial_two_sided_p(k, n, mu, rho);
+            assert!(
+                (got / want - 1.0).abs() < 1e-9,
+                "k={k} n={n} mu={mu} rho={rho}: {got:e} vs {want:e}"
+            );
+        }
     }
 }

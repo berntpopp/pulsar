@@ -2,7 +2,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
-use crate::splicing::{PackedJunctionKey, SpliceStrand};
+use crate::stats::beta_binomial_log_pmf;
 
 /// Beta-binomial draw by the Polya urn (`a` white, `b` black balls, one ball added per draw).
 fn polya(rng: &mut ChaCha8Rng, draws: u32, white: f64, black: f64) -> f64 {
@@ -18,7 +18,7 @@ fn polya(rng: &mut ChaCha8Rng, draws: u32, white: f64, black: f64) -> f64 {
 
 /// Rank-`rank` logit-mean cohort (`samples` x `junctions`, `n ~ U[20, 200)`, `rho = 0.02`) and
 /// the true `logit mu`; `planted` cells get `logit mu + 4` (or `- 4` above `0`).
-fn cohort(
+pub(crate) fn cohort(
     (samples, junctions, rank): (usize, usize, usize),
     seed: u64,
     planted: &[(usize, usize)],
@@ -49,11 +49,17 @@ fn cohort(
     c
 }
 
+fn all_mu(c: &JunctionCounts, fit: &BbAeFit) -> Vec<Vec<f64>> {
+    (0..c.k.len())
+        .map(|i| (0..c.k[i].len()).map(|s| fit.mu(i, s)).collect())
+        .collect()
+}
+
 fn all_p(c: &JunctionCounts, fit: &BbAeFit) -> Vec<Vec<f64>> {
     (0..c.k.len())
         .map(|i| {
             (0..c.k[i].len())
-                .map(|s| cell_p(c.k[i][s], c.n[i][s], fit.mu[i][s], fit.rho[i]))
+                .map(|s| cell_p(c.k[i][s], c.n[i][s], fit.mu(i, s), fit.rho[i]))
                 .collect()
         })
         .collect()
@@ -116,76 +122,6 @@ fn latent_q_search_starts_at_the_planted_rank() {
 }
 
 #[test]
-fn expression_filter_needs_one_deep_sample_and_a_covered_quartile() {
-    let k = [20.0, 0.0, 0.0, 0.0, 0.0];
-    assert!(keep_junction(&k, &[30.0, 10.0, 10.0, 10.0, 0.0]));
-    assert!(!keep_junction(
-        &[19.0, 0.0, 0.0, 0.0, 0.0],
-        &[30.0, 10.0, 10.0, 10.0, 0.0]
-    ));
-    assert!(!keep_junction(&k, &[30.0, 10.0, 10.0, 0.0, 0.0]));
-}
-
-/// Cohort rows with one private junction per site: `denominator = k + u_nonsplit`.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "test counts are small non-negative integers"
-)]
-fn rows_of(c: &JunctionCounts) -> Vec<Vec<Fraser2JaccardRow>> {
-    (0..c.k[0].len())
-        .map(|s| {
-            (0..c.k.len())
-                .filter_map(|i| {
-                    let don = 1_000 + 1_000 * u32::try_from(i).ok()?;
-                    let key = PackedJunctionKey::new(0, don, don + 500, SpliceStrand::Forward)?;
-                    let (k, n) = (c.k[i][s] as u32, c.n[i][s] as u32);
-                    Some(Fraser2JaccardRow {
-                        key,
-                        split_count: k,
-                        h1_alt_count: 0,
-                        h2_ref_count: 0,
-                        donor_split_sum: k,
-                        acceptor_split_sum: k,
-                        unsplit_donor: n - k,
-                        unsplit_acceptor: 0,
-                        jaccard: f64::from(k) / f64::from(n),
-                    })
-                })
-                .collect()
-        })
-        .collect()
-}
-
-#[test]
-fn screen_reports_the_planted_cell_first_with_per_sample_fdr() {
-    let c = cohort((40, 300, 2), 14, &[(17, 2)]);
-    let rows = rows_of(&c);
-    let ae = SpliceAeConfig {
-        latent_q: Some(2),
-        fdr_method: FdrMethod::By,
-    };
-    let res = screen_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 10);
-    assert_eq!((res.q, res.q_choice.is_none()), (2, true));
-    assert!(res.junctions > 250 && res.rounds >= 1, "{}", res.junctions);
-    assert!(res.cells.iter().all(|x| x.sample_idx < 10));
-    let s2: Vec<_> = res.cells.iter().filter(|x| x.sample_idx == 2).collect();
-    assert_eq!(s2[0].row.key.donor_pos(), 18_000);
-    assert!(
-        s2[0].padj_fdr < 0.01 && s2[0].delta_jaccard.abs() > 0.2,
-        "{:?}",
-        s2[0]
-    );
-    let calls = res.cells.iter().filter(|x| x.padj_fdr <= 0.1).count();
-    assert!(calls <= 3, "{calls} calls at FDR 0.1");
-    assert!(
-        res.cells
-            .windows(2)
-            .all(|w| { (w[0].sample_idx, w[0].p_value) <= (w[1].sample_idx, w[1].p_value) })
-    );
-}
-
-#[test]
 fn bb_score_matches_the_finite_difference_of_the_loss() {
     let x = [1.0];
     for (k, n, t, eta) in [
@@ -221,7 +157,11 @@ fn bb_ae_fit_is_bit_identical_across_rayon_pool_sizes() {
             .build()
             .map_err(|e| e.to_string())?;
         let fit = pool.install(|| fit_bb_autoencoder(&c, 2));
-        let mut out: Vec<u64> = fit.mu.iter().flatten().map(|m| m.to_bits()).collect();
+        let mut out: Vec<u64> = all_mu(&c, &fit)
+            .iter()
+            .flatten()
+            .map(|m| m.to_bits())
+            .collect();
         out.extend(fit.rho.iter().map(|r| r.to_bits()));
         out.extend(all_p(&c, &fit).iter().flatten().map(|p| p.to_bits()));
         Ok::<_, String>(out)
@@ -237,14 +177,14 @@ fn fit_stays_finite_with_a_constant_psi_junction_and_an_uncovered_sample() {
         (k[5], n[5]) = (0.0, 0.0);
     }
     let fit = fit_bb_autoencoder(&c, 2);
+    let mu = all_mu(&c, &fit);
     assert!(
-        fit.mu
-            .iter()
+        mu.iter()
             .flatten()
             .all(|m| m.is_finite() && *m > 0.0 && *m < 1.0)
     );
     assert!(fit.rho.iter().all(|r| (RHO.0..=RHO.1).contains(r)));
-    assert!(fit.mu[0].iter().all(|&m| m > 0.9), "{:?}", fit.mu[0]);
+    assert!(mu[0].iter().all(|&m| m > 0.9), "{:?}", mu[0]);
     let p = all_p(&c, &fit);
     assert!(p.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
     assert!(
@@ -259,7 +199,6 @@ fn latent_q_is_capped_by_the_cohort_size() {
         (effective_q(31, 10), effective_q(0, 10), effective_q(5, 3)),
         (8, 1, 1)
     );
-    assert_eq!(SpliceAeConfig::default().fdr_method, FdrMethod::By);
 }
 
 #[test]
@@ -270,4 +209,30 @@ fn latent_q_falls_back_to_gavish_donoho_when_no_cell_can_be_injected() {
     assert!(choice.scores.is_empty(), "{choice:?}");
     assert_eq!(choice.q, choice.gd_rank.clamp(1, MAX_Q.min(38)));
     assert!((2..=4).contains(&choice.gd_rank), "{choice:?}");
+}
+
+#[test]
+fn update_rho_returns_exact_beta_binomial_nll() {
+    let c = JunctionCounts {
+        k: vec![vec![50.0, 48.0, 52.0, 45.0, 55.0]],
+        n: vec![vec![100.0, 100.0, 100.0, 100.0, 100.0]],
+    };
+    let ln_c = vec![junction_ln_choose_sum(&c.k[0], &c.n[0])];
+    let mut m = Model {
+        h: vec![vec![0.0]; 5],
+        d: vec![vec![0.0]],
+        b: vec![0.0],
+        t: vec![99.0],
+    };
+    let loss = update_rho(&mut m, &c, &ln_c);
+    let t = m.t[0];
+    let want: f64 = [50u32, 48, 52, 45, 55]
+        .into_iter()
+        .map(|k| -beta_binomial_log_pmf(k, 100, 0.5 * t, 0.5 * t))
+        .sum();
+    assert!((loss - want).abs() < 1e-9, "loss={loss} vs want={want}");
+    assert!(
+        loss < 25.0,
+        "true NLL must exclude ln C(100, 50) offset: {loss}"
+    );
 }
