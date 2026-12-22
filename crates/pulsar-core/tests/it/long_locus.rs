@@ -238,3 +238,29 @@ fn a_growing_window_does_not_take_an_exon_of_a_better_locus() {
         assert_eq!(range, Some((380_200, 383_400)), "gtf {gtf}");
     }
 }
+
+/// R2L-7: a read that skips an exon between two long introns reaches the exon behind it. Before,
+/// the window grew by one annotated intron only, found no anchors in the skipped exon, and clipped
+/// the rest of the read.
+#[test]
+fn window_growth_passes_a_skipped_exon() {
+    let mut rng = ChaCha8Rng::seed_from_u64(12);
+    let starts = [20_000u32, 170_000, 340_000, 540_000, 740_000, 745_000];
+    let exons: Vec<(u32, u32)> = starts.iter().map(|&s| (s, s + 200)).collect();
+    let mut genome = dna(&mut rng, 780_000);
+    plant_introns(&mut genome, &exons);
+    let index = idx(&genome, std::slice::from_ref(&exons), SpliceStrand::Forward);
+    let mut kept = exons;
+    kept.remove(3);
+    for per_mille in [0, 40] {
+        let read = noisy(&mut rng, &transcript(&genome, &kept), per_mille);
+        for read in [revcomp(&read), read] {
+            let aln = align_long_read(&index, &read, &AlignConfig::default());
+            assert_eq!(
+                aln.map(|a| introns_found(&a, &kept)),
+                Some(4),
+                "{per_mille}"
+            );
+        }
+    }
+}
