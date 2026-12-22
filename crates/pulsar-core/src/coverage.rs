@@ -494,7 +494,6 @@ mod compact_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligner_verify::MAX_MATE_JUNCS;
     use crate::realign::RealignTier;
     use crate::splicing::AlignedSpan;
 
@@ -504,25 +503,15 @@ mod tests {
             sp_arr[i] = AlignedSpan::new(s, e, u16::try_from(e - s).unwrap_or(0));
         }
         MateAlignment {
-            chrom_id: 0,
-            is_rc: false,
-            edit_distance: 0,
-            core_edits: 0,
-            soft_clipped: 0,
-            alt_matches: 0,
-            hp: 0,
-            ps: 0,
             nh,
-            r_start: 0,
-            r_end: 100,
-            indel_r_pos: 0,
-            indel_delta: 0,
-            tier: RealignTier::Tier0HammingVcf,
             span_cnt: u8::try_from(spans.len()).unwrap_or(0),
-            junc_cnt: 0,
             spans: sp_arr,
-            junctions: [crate::splicing::CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Forward);
-                MAX_MATE_JUNCS],
+            ..MateAlignment::single_span(
+                (0, false, RealignTier::Tier0HammingVcf),
+                (0, 0, 0, 0),
+                (0, 100),
+                sp_arr[0],
+            )
         }
     }
 

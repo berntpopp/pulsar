@@ -248,6 +248,7 @@ mod tests {
             hp: 0,
             ps: 0,
             soft_clipped: 0,
+            concordant: None,
             r_start: 0,
             r_end: 0,
             indel_r_pos: 0,

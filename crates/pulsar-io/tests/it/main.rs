@@ -88,24 +88,18 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let mut juncs1 = [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS];
     juncs1[0] = CandidateJunction::new(120, 300, 20, 20, SpliceStrand::Forward);
     let m1 = MateAlignment {
-        chrom_id: 0,
-        is_rc: false,
-        nh: 1,
-        edit_distance: 1,
-        core_edits: 0,
-        alt_matches: 1,
         hp: 1,
         ps: 7,
-        soft_clipped: 0,
-        r_start: 0,
-        r_end: 40,
-        indel_r_pos: 0,
-        indel_delta: 0,
-        tier: RealignTier::Tier0HammingVcf,
         span_cnt: 2,
         spans: spans1,
         junc_cnt: 1,
         junctions: juncs1,
+        ..MateAlignment::single_span(
+            (0, false, RealignTier::Tier0HammingVcf),
+            (1, 0, 1, 0),
+            (0, 40),
+            spans1[0],
+        )
     };
     let mut spans2 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans2[0] = AlignedSpan::new(340, 376, 36);

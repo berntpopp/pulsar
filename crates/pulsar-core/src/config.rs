@@ -9,8 +9,10 @@ use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceT
 
 mod junction_switches;
 mod library_strand;
+mod linked_keys;
 pub use junction_switches::JunctionSwitches;
 pub use library_strand::LibraryStrand;
+use linked_keys::LinkedKeys;
 
 /// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -64,14 +66,33 @@ const fn default_on() -> bool {
 }
 
 impl AlignConfig {
-    /// Length-scaled edit budget (`10` for `<= 119` bp reads; `~9%` for `121..192` bp reads).
+    /// Edit budget of a read of `read_len` bases. `max_edits` is the budget of a read of up to 110 bp;
+    /// it grows with the read length beyond that, at most to `read_len / 11` (the default 10 gives
+    /// 13 at 150 bp), so a small value stays a cap and `0` admits exact alignments only.
     #[must_use]
     pub const fn max_edits_for_len(&self, read_len: u8) -> u8 {
-        let s = read_len.div_euclid(11);
-        if s > self.max_edits {
-            s
+        let base = if self.max_edits < 10 {
+            self.max_edits
+        } else {
+            10
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "<= 10 * 255 / 110 = 23")]
+        let scaled = (base as u16 * read_len as u16).div_euclid(110) as u8;
+        if scaled > self.max_edits {
+            scaled
         } else {
             self.max_edits
+        }
+    }
+
+    /// Substitutions the ungapped fast path accepts: `max_subs_tier0`, within the edit budget.
+    #[must_use]
+    pub(crate) const fn fast_subs_for_len(&self, read_len: u8) -> u8 {
+        let cap = self.max_edits_for_len(read_len);
+        if self.max_subs_tier0 < cap {
+            self.max_subs_tier0
+        } else {
+            cap
         }
     }
 }
@@ -255,7 +276,8 @@ impl PulsarConfig {
                 align.max_edits = 20;
             }
             PulsarPreset::Hifi => {
-                // `aligner_long` controls full-length long-read chaining; `max_edits` applies to short/tiled verification.
+                // `aligner_long` controls full-length long-read chaining; `max_edits` applies to
+                // short/tiled verification (see `AlignConfig::max_edits_for_len`).
                 align.max_edits = 8;
                 phasing.min_af = 0.20;
                 phasing.max_af = 0.80;
@@ -365,6 +387,7 @@ impl PulsarConfig {
             }
         }
         section = "";
+        let mut linked = LinkedKeys::default();
         for (line_idx, raw_line) in toml_text.lines().enumerate() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -384,8 +407,9 @@ impl PulsarConfig {
                 return Err(format!("line {}: expected key = value", line_idx + 1));
             };
             self.apply_toml_kv(section, k.trim(), unquote_toml_str(v), line_idx + 1)?;
+            linked.note(section, k.trim());
         }
-        Ok(())
+        linked.resolve(self)
     }
 
     fn apply_toml_kv(

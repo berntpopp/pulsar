@@ -26,6 +26,9 @@ pub struct MateAlignment {
     /// SAM `PS` phase set of [`Self::hp`] (`0` when untagged).
     pub ps: u32,
     pub soft_clipped: u8,
+    /// Whether the pair is concordant under the run's `max_intron_len` ([`Self::mark_pair`]);
+    /// `None` when no aligner judged it. Drives SAM `FLAG 0x2` and the QC pair counts.
+    pub concordant: Option<bool>,
     pub r_start: u8,
     pub r_end: u8,
     pub indel_r_pos: u8,
@@ -68,6 +71,7 @@ impl MateAlignment {
             hp: 0,
             ps: 0,
             soft_clipped: scores.3,
+            concordant: None,
             r_start: r_range.0,
             r_end: r_range.1,
             indel_r_pos: 0,
@@ -138,11 +142,22 @@ impl MateAlignment {
         fs <= rs.saturating_add(4) && fs <= re && (max_e.saturating_sub(min_s) as usize) <= max_span
     }
 
-    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
+    /// Whether the pair is proper: as judged by the aligner ([`Self::mark_pair`]), else inward `FR`
+    /// orientation and span (`<= 504_000` bp) on the same chromosome.
     #[inline]
     #[must_use]
     pub const fn is_proper_pair(&self, other: &Self) -> bool {
-        self.is_proper_pair_with_max(other, 500_000)
+        match (self.concordant, other.concordant) {
+            (Some(a), Some(b)) => a && b,
+            _ => self.is_proper_pair_with_max(other, 500_000),
+        }
+    }
+
+    /// Judge the pair under the run's `max_intron_len`, record it on both mates and return it.
+    pub const fn mark_pair(&mut self, other: &mut Self, max_intron_len: u32) -> bool {
+        let ok = self.is_proper_pair_with_max(other, max_intron_len as usize);
+        (self.concordant, other.concordant) = (Some(ok), Some(ok));
+        ok
     }
 
     /// Active exonic spans (`0..span_cnt`).

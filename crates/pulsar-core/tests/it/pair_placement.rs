@@ -92,6 +92,23 @@ fn mates_of_a_fusion_stay_on_their_own_contigs() {
     assert_eq!((place(m1), place(m2)), ((0, 6_000, 1), (1, 8_000, 2)));
 }
 
+/// `FLAG 0x2` follows the run's `align.max_intron_len`, not a fixed span.
+#[test]
+fn proper_pair_follows_max_intron_len() {
+    let a = random_seq(5, 60_000);
+    let idx = build(&[&a], &[], &[]);
+    let (r1, r2) = (&a[6_000..6_100], &a[36_000..36_100]);
+    for (max_intron_len, want) in [(500_000, true), (10_000, false)] {
+        let cfg = AlignConfig {
+            max_intron_len,
+            ..AlignConfig::default()
+        };
+        let (m1, m2) = align(&idx, r1, r2, &cfg);
+        let (m1, m2) = (m1.unwrap(), m2.unwrap());
+        assert_eq!(m1.is_proper_pair(&m2), want, "{max_intron_len}");
+    }
+}
+
 fn two_exon_gene(last: (u32, u32)) -> IndexTranscript {
     IndexTranscript {
         chrom_id: 0,

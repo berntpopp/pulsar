@@ -201,7 +201,7 @@ pub(crate) fn verify_genomic(
     let total_errs = count_range_ones(&err_words, 0, m);
     let in_bounds = usize::try_from(diag).is_ok_and(|du| du + m <= chr_len);
 
-    if in_bounds && is_fast_tier0_hit(&err_words, total_errs, m, cfg.max_subs_tier0) {
+    if in_bounds && is_fast_tier0_hit(&err_words, total_errs, m, cfg.fast_subs_for_len(read.len)) {
         let ed = u8::try_from(total_errs).unwrap_or(0);
         let alts = u8::try_from(count_range_ones(&alt_words, 0, m)).unwrap_or(0);
         #[expect(

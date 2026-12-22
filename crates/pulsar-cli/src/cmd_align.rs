@@ -665,18 +665,8 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
 /// The effective config and, for `-o x.bam`, the BAM's digest entry for the provenance sidecar.
 fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
     let args: Vec<String> = std::env::args().collect();
-    let mut align_cfg = opts.config.align;
+    let align_cfg = opts.config.align;
     let out_cfg = opts.config.outlier.to_fraser2_config();
-    if (align_cfg.jaccard_pseudocount - pulsar_core::splicing::DEFAULT_JACCARD_PSEUDOCOUNT).abs()
-        < f64::EPSILON
-    {
-        align_cfg.jaccard_pseudocount = out_cfg.pseudocount;
-    }
-    if opts.config.splice_tensor.min_anchor
-        != pulsar_core::splicing::SpliceTensorConfig::default().min_anchor
-    {
-        align_cfg.min_splice_anchor = opts.config.splice_tensor.min_anchor;
-    }
     let spec = CustomGenomeBenchSpec {
         fasta: opts.fasta.clone(),
         gtf: opts.gtf.clone(),

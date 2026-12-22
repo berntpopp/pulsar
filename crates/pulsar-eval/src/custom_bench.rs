@@ -498,7 +498,11 @@ fn align_stream_chunk(
         };
         // ponytail: over-length mates are tiled and aligned independently (no mate rescue/re-anchoring); add pair-aware tiling if PE250 discordance matters
         let m2 = (!p.r2.is_unpaired()).then(|| align_tiled_short_read(index, s2, &p.q2, cfg));
-        (align_tiled_short_read(index, s1, &p.q1, cfg), m2.flatten())
+        let (mut m1, mut m2) = (align_tiled_short_read(index, s1, &p.q1, cfg), m2.flatten());
+        if let (Some(a), Some(b)) = (&mut m1, &mut m2) {
+            a.mark_pair(b, cfg.max_intron_len);
+        }
+        (m1, m2)
     };
     if chunk.iter().all(|p| p.long_seqs.is_none()) {
         pairs_2bit.clear();

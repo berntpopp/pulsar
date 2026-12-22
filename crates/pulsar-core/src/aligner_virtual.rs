@@ -86,7 +86,7 @@ pub(crate) fn verify_virtual_candidate(
     let on_template = usize::try_from(diag).is_ok_and(|du| du + m <= tpl_len);
     // A read over more exons than a mate can hold is aligned on its best-covered stretch.
     let full_ok = on_template && cap_blocks(&win.segments, diag, (0, m)) == (0, m);
-    if full_ok && is_fast_tier0_hit(err_words, total_errs, m, cfg.max_subs_tier0) {
+    if full_ok && is_fast_tier0_hit(err_words, total_errs, m, cfg.fast_subs_for_len(read.len)) {
         return build_ungapped(&ctx, diag, (0, m), &words);
     }
     let mut best: Option<MateAlignment> = None;
