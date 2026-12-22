@@ -1,4 +1,6 @@
 mod pidx;
+#[path = "../support/mod.rs"]
+mod support;
 
 use std::fs;
 use std::path::Path;
@@ -27,7 +29,11 @@ use pulsar_io::vcf::read_vcf_variants;
 #[test]
 fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/rnavar");
-    if !root.exists() {
+    if !support::data_or_skip(
+        "parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam",
+        &root,
+        &[""],
+    ) {
         return;
     }
 
@@ -64,10 +70,15 @@ fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
 
 #[test]
 fn parses_real_fraser_clinical_bams_despite_trailing_tab_header() {
-    let bam_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/fraser/sample1.bam");
-    if !bam_path.exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/fraser");
+    if !support::data_or_skip(
+        "parses_real_fraser_clinical_bams_despite_trailing_tab_header",
+        &root,
+        &["sample1.bam"],
+    ) {
         return;
     }
+    let bam_path = root.join("sample1.bam");
     let summary = read_bam_fragments(&bam_path, 2).unwrap_or_default();
     assert!(summary.primary_records > 700);
     assert!(summary.ref_names.iter().any(|n| n == "chr3" || n == "3"));
