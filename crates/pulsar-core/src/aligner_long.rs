@@ -443,7 +443,7 @@ fn collect_long_seed_hits(
     let emit_limit = seq.len() - SYNCMER_K + 1;
     let mut raw_sm = Vec::with_capacity((emit_limit >> 2) + 8);
     scan_ascii_syncmers_into(seq, emit_limit, 0, u32::MAX, &mut raw_sm);
-    let bkt = |h| ProbeQuery::new(h, 0, true).bucket_index(n_b);
+    let bkt = |h| ProbeQuery::new(h, 0).bucket_index(n_b);
     let pf = |i: usize, f: fn(crate::index_dense::DenseHashIndexView<'_>, usize)| {
         if let Some(&(h, ..)) = raw_sm.get(i) {
             f(view, bkt(h));
@@ -458,7 +458,7 @@ fn collect_long_seed_hits(
         pf(i + 16, prefetch_dense_offsets);
         pf(i + 8, prefetch_dense_run);
         raw_hits.clear();
-        let q = ProbeQuery::new(hash, 0, true);
+        let q = ProbeQuery::new(hash, 0);
         let _ = probe_dense_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
         if index.is_whole_genome() && is_excessive_genomic_repeat(&raw_hits, MAX_LONG_SEED_OCC) {
             continue;

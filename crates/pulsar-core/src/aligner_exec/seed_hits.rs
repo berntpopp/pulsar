@@ -28,18 +28,18 @@ pub(super) fn collect_seed_hits(
     for sm in &scratch.syncmers {
         prefetch_dense_offsets(
             view,
-            ProbeQuery::new(sm.canonical_hash, 0, true).bucket_index(n_b),
+            ProbeQuery::new(sm.canonical_hash, 0).bucket_index(n_b),
         );
     }
     for sm in &scratch.syncmers {
         prefetch_dense_run(
             view,
-            ProbeQuery::new(sm.canonical_hash, 0, true).bucket_index(n_b),
+            ProbeQuery::new(sm.canonical_hash, 0).bucket_index(n_b),
         );
     }
     for (sm_idx, sm) in scratch.syncmers.iter().enumerate() {
         scratch.raw_hits.clear();
-        let q = ProbeQuery::new(sm.canonical_hash, 0, true);
+        let q = ProbeQuery::new(sm.canonical_hash, 0);
         let _ = probe_dense_into(view, &q, MAX_SEED_OCCURRENCES, &mut scratch.raw_hits);
         if is_excessive_genomic_repeat(&scratch.raw_hits, MAX_SEED_OCCURRENCES) {
             scratch.repeat_capped = true;

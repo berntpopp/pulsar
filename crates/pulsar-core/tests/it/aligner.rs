@@ -204,7 +204,7 @@ fn de_novo_intron_penalty_prevents_inter_repeat_chimeric_splicing_and_caps_high_
         .collect();
     let hi = build_hash_index_from_seeds(&poly_seeds, 10);
     assert_eq!(hi.overflow.len(), 4);
-    let hits = probe_batch_sync(&hi, &[ProbeQuery::new(0xDEAD_BEEF_CAFE_1234, 0, true)]);
+    let hits = probe_batch_sync(&hi, &[ProbeQuery::new(0xDEAD_BEEF_CAFE_1234, 0)]);
     assert_eq!(hits[0].len(), 34);
 }
 

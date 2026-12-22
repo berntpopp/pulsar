@@ -13,7 +13,7 @@ fn next(s: &mut u64) -> u64 {
 }
 
 /// Records drawn from 4 tags x 4 `strobe2` values plus `EMPTY` and chain controls, so full-tag,
-/// MCS-only, control and no-match lanes all occur.
+/// `tag25`-only, control and no-match lanes all occur.
 fn random_record(s: &mut u64) -> PulsarHashRecord {
     let r = next(s);
     match r % 10 {
@@ -34,7 +34,6 @@ fn random_query(s: &mut u64) -> ProbeQuery {
     ProbeQuery::new(
         ((r & 3) << 9) | (r & !0x3FF_FFFF_FE00),
         ((r >> 2) & 3) as u8,
-        r & 16 != 0,
     )
 }
 
@@ -74,10 +73,7 @@ fn coroutine_counts_match_sync_on_scalar_and_simd_paths() {
     let seeds: Vec<_> = (0..3_000).map(|i| (next(&mut s), 0u8, i, false)).collect();
     let chained = build_hash_index_from_seeds(&seeds, 6);
     let flat = build_hash_index_from_seeds(&seeds[..100], 12);
-    let queries: Vec<_> = seeds
-        .iter()
-        .map(|x| ProbeQuery::new(x.0, 0, true))
-        .collect();
+    let queries: Vec<_> = seeds.iter().map(|x| ProbeQuery::new(x.0, 0)).collect();
     for idx in [&chained, &flat] {
         let want = probe_view_sync_count(idx.as_view(), &queries);
         assert!(want >= 100);

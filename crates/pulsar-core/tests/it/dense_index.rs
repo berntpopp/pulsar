@@ -1,5 +1,5 @@
-//! `.pidx` v3 dense table vs the 64 B bucket layout: identical hit lists (order, chunked MCS
-//! fallback, `max_hits` cut-off, overflow chains, tag-repeat cap) for random and genome-like keys.
+//! `.pidx` v3 dense table vs the 64 B bucket layout: identical hit lists (order, `max_hits`
+//! cut-off, overflow chains, tag-repeat cap) for random and genome-like keys.
 
 use pulsar_core::aligner::{
     IndexContig, IndexLimitError, MAX_SEED_OCCURRENCES, PulsarHashIndex, VIRTUAL_COORD_BASE,
@@ -23,7 +23,7 @@ type Seed = (u64, u8, u32, bool);
 const CAPS: [usize; 11] = [0, 1, 6, 7, 8, 13, 14, 32, 34, 35, usize::MAX];
 
 /// Random keys plus the hard cases: 60-copy repeats (over the 34-copy tag cap), a 200-record
-/// bucket with shared `tag25` but distinct `strobe2` (MCS fallback), and missing keys.
+/// bucket with shared `tag25` but distinct `strobe2`, and missing keys.
 fn random_seeds(rng: &mut ChaCha8Rng, n: usize) -> Vec<Seed> {
     let mut seeds: Vec<Seed> = (0..n)
         .map(|_| {
@@ -50,12 +50,11 @@ fn random_seeds(rng: &mut ChaCha8Rng, n: usize) -> Vec<Seed> {
 fn queries_for(seeds: &[Seed], rng: &mut ChaCha8Rng) -> Vec<ProbeQuery> {
     let mut qs = Vec::new();
     for &(h, s2, _, _) in seeds {
-        qs.push(ProbeQuery::new(h, s2, true));
-        qs.push(ProbeQuery::new(h, (s2 + 1) & 31, true));
-        qs.push(ProbeQuery::new(h, (s2 + 1) & 31, false));
-        qs.push(ProbeQuery::new(h, 0, true));
+        qs.push(ProbeQuery::new(h, s2));
+        qs.push(ProbeQuery::new(h, (s2 + 1) & 31));
+        qs.push(ProbeQuery::new(h, 0));
     }
-    qs.extend((0..500).map(|_| ProbeQuery::new(rng.r#gen(), rng.gen_range(0..32), true)));
+    qs.extend((0..500).map(|_| ProbeQuery::new(rng.r#gen(), rng.gen_range(0..32))));
     qs
 }
 
@@ -120,10 +119,7 @@ fn dense_table_matches_bucket_oracle_on_genome_like_keys() {
         idx.hash_index,
         DenseHashIndex::try_from_buckets(old.as_view()).unwrap()
     );
-    let qs: Vec<_> = seeds
-        .iter()
-        .map(|s| ProbeQuery::new(s.0, 0, true))
-        .collect();
+    let qs: Vec<_> = seeds.iter().map(|s| ProbeQuery::new(s.0, 0)).collect();
     assert_probe_parity(&old, idx.hash_index.as_view(), &qs);
     let mut out = Vec::new();
     let deep = qs.iter().map(|q| {
@@ -139,7 +135,7 @@ fn probe_checked_reports_seed_occurrence_cap() {
         .map(|i| (0xCAFE_BABE_1234_5678, 0, i, false))
         .collect();
     let hi = build_hash_index_from_seeds(&seeds, 8);
-    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0, true);
+    let q = ProbeQuery::new(0xCAFE_BABE_1234_5678, 0);
     let mut out = Vec::new();
     assert_eq!(probe_query_checked(hi.as_view(), &q, 40, &mut out), Ok(34));
     out.clear();

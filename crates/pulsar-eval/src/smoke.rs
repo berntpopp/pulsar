@@ -353,7 +353,7 @@ fn gen_h2_queries(num_pri: usize, num_probes: usize, seed: u64) -> (Vec<ProbeQue
             )
         };
         let qhash = ((b_idx as u64) << 34) | (tag25 << 9);
-        queries.push(ProbeQuery::new(qhash, strobe2, false));
+        queries.push(ProbeQuery::new(qhash, strobe2));
     }
     let mut sa_keys: Vec<u64> = Vec::with_capacity(num_pri);
     (0..num_pri)
