@@ -8,7 +8,7 @@ use std::time::Instant;
 use pulsar_core::aligner::{IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex};
 use pulsar_core::quant::QuantTranscript;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::{ContigView, read_fasta};
+use pulsar_io::fasta::{ContigView, read_fasta_where};
 pub use pulsar_io::fastq::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
 };
@@ -109,10 +109,7 @@ fn load_or_build_spliced_index_inner(
     (primary_only, low_mem, skip_blocks): (bool, bool, bool),
 ) -> Result<LoadedSplicedIndex, EvalError> {
     check_exists(fasta)?;
-    let mut fa_contigs = read_fasta(fasta)?;
-    if primary_only {
-        fa_contigs.retain(|c| is_primary_contig_name(&c.name));
-    }
+    let fa_contigs = read_fasta_where(fasta, |c| !primary_only || is_primary_contig_name(c))?;
     let contigs: Vec<IndexContig> = fa_contigs
         .into_iter()
         .map(|c| IndexContig {
@@ -303,6 +300,7 @@ pub(crate) fn harmonic_f1(prec: f64, rec: f64) -> f64 {
 mod sq_curie_tests {
     use std::path::PathBuf;
 
+    use pulsar_io::fasta::read_fasta;
     use pulsar_io::ga4gh::{format_sam_header, split_sq_curies_meta};
 
     use super::*;

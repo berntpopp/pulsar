@@ -240,6 +240,33 @@ fn an_output_through_a_dangling_link_is_complete_or_absent() -> io::Result<()> {
     Ok(())
 }
 
+/// IO-R4: only the contigs that are used must have a sequence and a unique name.
+#[test]
+fn primary_only_ignores_empty_contigs_it_drops() -> io::Result<()> {
+    let t = Tmp::new("primary")?;
+    let seq = genome(1);
+    fs::write(
+        t.p("ref.fa"),
+        format!(">chr1\n{seq}\n>chrE_alt\n>chrE_alt\n"),
+    )?;
+    let (code, err) = t.run(&format!("{SR} --primary-only -o o.sam"))?;
+    assert_eq!(code, Some(0), "{err}");
+    let (code, err) = t.run("bench -t 1 --fasta ref.fa --primary-only --long r1.fq")?;
+    assert_eq!(code, Some(0), "{err}");
+    let (code, err) = t.run(&format!("{SR} -o o.sam"))?;
+    assert!(
+        code == Some(1) && err.contains("contig 'chrE_alt' has no sequence"),
+        "{err}"
+    );
+    fs::write(t.p("ref.fa"), format!(">chr1_alt\n{seq}\n"))?;
+    let (code, err) = t.run(&format!("{SR} --primary-only -o o.sam"))?;
+    assert!(
+        code == Some(1) && err.contains("no contig is left"),
+        "{err}"
+    );
+    Ok(())
+}
+
 /// IO-P3: an input is recognised behind `/proc` and as the redirected standard input.
 #[test]
 fn an_input_is_recognised_behind_proc_and_stdin() -> io::Result<()> {
