@@ -12,7 +12,7 @@ use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexTranscript, MateAlignment, VariantSplicedIndex, align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{CandidateJunction, SpliceStrand};
+use pulsar_core::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -165,6 +165,132 @@ fn small_deletions_next_to_a_junction_stay_deletions() {
                         (d, i8::try_from(d).unwrap())
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Aligned read bases by the blocks and the indels.
+fn query_bases(m: &MateAlignment) -> i64 {
+    let ref_bp: i64 = (m.spans_slice().iter())
+        .map(|s| i64::from(s.end - s.start))
+        .sum();
+    let (inds, n) = m.indels_u16();
+    ref_bp - inds[..n].iter().map(|x| i64::from(x.1)).sum::<i64>()
+}
+
+fn substitute(read: &mut [u8], at: &[usize]) {
+    for &p in at {
+        read[p] = b"CGTA"[b"ACGT".iter().position(|&b| b == read[p]).unwrap()];
+    }
+}
+
+/// Two mismatches on the shorter side: a side that can hold a seed is still split at the skip
+/// junction (for the up to 10 bp the gapped kernel bridges), a shorter one is at worst clipped. The
+/// read is never lost.
+#[test]
+fn skip_reads_with_mismatches_on_the_shorter_side_stay_aligned() {
+    for k in 3..=12 {
+        let s = sim(k);
+        for (i, g) in s.genes.iter().enumerate() {
+            for (left, at) in [(30, [9, 20]), (70, [79, 91]), (15, [4, 9]), (85, [91, 96])] {
+                let mut r = read(&s, g, left, &[&s.seq[g[2].0..g[2].1]]);
+                substitute(&mut r, &at);
+                let m = align(&s, &r, i % 3 == 0);
+                let at = format!("k={k} gene {i} {left}: {m:?}");
+                if (30..=70).contains(&left) && k <= 10 {
+                    let got = (junctions(&m), m.nm(), m.soft_clipped);
+                    assert_eq!(got, (vec![(g[0].1, g[2].0)], 2, 0), "{at}");
+                }
+                let shorter = left.min(LEN - left);
+                assert!(usize::from(m.soft_clipped) <= shorter + 5, "{at}");
+                assert_eq!(query_bases(&m), i64::from(m.r_end - m.r_start), "{at}");
+                let long = [g[2].0 + 40, g[0].1 - 40][usize::from(left > 50)];
+                let holds = |s: &AlignedSpan| (s.start as usize..s.end as usize).contains(&long);
+                assert!(m.spans_slice().iter().any(holds), "{at}");
+            }
+        }
+    }
+}
+
+/// An exact 8-11 bp overhang behind a skipped 100-bp exon, with introns beyond the 2.5 kb of the de
+/// novo scan: the skip junction, not the inclusion junction with a stub and an insertion.
+#[test]
+fn short_overhangs_of_a_skip_are_not_written_as_insertions() {
+    let s = sim(100);
+    let (mut n, mut other, mut far) = (0, 0, 0);
+    for (i, g) in s.genes.iter().enumerate() {
+        far += usize::from(g[2].0 - g[0].1 > 2_500);
+        for over in 8..=11 {
+            for left in [over, LEN - over] {
+                let m = align(
+                    &s,
+                    &read(&s, g, left, &[&s.seq[g[2].0..g[2].1]]),
+                    i % 3 == 0,
+                );
+                let got = (junctions(&m), m.nm(), m.soft_clipped);
+                n += 1;
+                other += usize::from(got != (vec![(g[0].1, g[2].0)], 0, 0));
+            }
+        }
+    }
+    // 8-9 bp may fit something nearer by chance.
+    assert!(other * 20 < n, "{other} of {n} without the skip junction");
+    assert!(far * 3 > GENES, "{far} genes with a long skip");
+}
+
+/// Control: a real 1-6 bp insertion 0-4 bp from the inclusion junction makes no skip junction.
+#[test]
+fn insertions_next_to_an_inclusion_junction_are_not_skips() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x494E_5331);
+    let s = sim(100);
+    for (i, g) in s.genes.iter().enumerate() {
+        let skip = (g[0].1, g[2].0);
+        let (e1, e2, e3) = (
+            &s.seq[g[0].0..g[0].1],
+            &s.seq[g[1].0..g[1].1],
+            &s.seq[g[2].0..g[2].1],
+        );
+        for (n, off) in (1..=6).flat_map(|n| (0..=4).map(move |off| (n, off))) {
+            let ins: Vec<u8> = (0..n).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            for tail in [8 - off.min(3), 11] {
+                // The overhang of the read into the inclusion exon holds the insertion.
+                let r = [e1, &e2[..off], &ins, &e2[off..off + tail]].concat();
+                let l = [&e2[100 - off - tail..100 - off], &ins, &e2[100 - off..], e3].concat();
+                for r in [&r[r.len() - LEN..], &l[..LEN]] {
+                    let m = align(&s, r, false);
+                    assert!(
+                        !junctions(&m).contains(&skip),
+                        "gene {i}, {n} bp at {off}: {m:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A few bases that fit the exon before a junction, with nothing but a clip beyond them, are no
+/// evidence for the junction: next to a clip a block has the minimum anchor of 5 bp.
+#[test]
+fn clipped_reads_have_no_stub_blocks_across_a_junction() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x434C_4950);
+    let s = sim(100);
+    for (i, g) in s.genes.iter().enumerate() {
+        for n in 1..=4 {
+            let junk: Vec<u8> = (0..20).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            let r = [
+                &junk[..],
+                &s.seq[g[0].1 - n..g[0].1],
+                &s.seq[g[1].0..g[1].1],
+            ]
+            .concat();
+            let l = [&s.seq[g[0].0..g[0].1], &s.seq[g[1].0..g[1].0 + n], &junk].concat();
+            for r in [&r[..LEN], &l[l.len() - LEN..]] {
+                let m = align(&s, r, i % 3 == 0);
+                let (sp, at) = (m.spans_slice(), format!("gene {i} {n} bp: {m:?}"));
+                let bp = |s: &AlignedSpan| s.end - s.start;
+                assert!(m.r_start == 0 || bp(&sp[0]) >= 5, "{at}");
+                assert!(m.r_end == 100 || bp(&sp[sp.len() - 1]) >= 5, "{at}");
             }
         }
     }

@@ -191,3 +191,196 @@ fn nm_at_a_triallelic_site_counts_both_alts() {
         }
     }
 }
+
+/// Genomic exons `(3_000, 3_200)`, a `len`-bp middle exon at `a` or at `b`, and `last`, one
+/// transcript per middle exon. The last `shared` bases of the two middle exons are the same.
+fn exclusive_exons(
+    (a, b, len): (usize, usize, usize),
+    shared: usize,
+    last: usize,
+    strand: SpliceStrand,
+) -> (Vec<u8>, VariantSplicedIndex) {
+    let mut s = random_seq(23, last + 4_000);
+    let copy = s[a + len - shared..a + len].to_vec();
+    s[b + len - shared..b + len].copy_from_slice(&copy);
+    let (d, acc) = match strand {
+        SpliceStrand::Reverse => (b"CT", b"AC"),
+        _ => (b"GT", b"AG"),
+    };
+    for p in [3_200, a + len, b + len] {
+        s[p..p + 2].copy_from_slice(d);
+    }
+    for p in [a, b, last] {
+        s[p - 2..p].copy_from_slice(acc);
+    }
+    let ex = |x: usize, n: usize| (u32::try_from(x).unwrap(), u32::try_from(x + n).unwrap());
+    let txs = [a, b].map(|m| IndexTranscript {
+        chrom_id: 0,
+        strand,
+        exons: vec![(3_000, 3_200), ex(m, len), ex(last, 400)],
+    });
+    let idx = build(&[&s], &[], &txs);
+    (s, idx)
+}
+
+fn blocks(m: &MateAlignment) -> Vec<(u32, u32)> {
+    m.spans_slice().iter().map(|s| (s.start, s.end)).collect()
+}
+
+/// The first 7 or 12 bp of R2 fit the end of either middle exon. R1 lies in one of them and decides.
+/// Exons 2 kb apart are both within reach of R1: the right one is reported, as one of two loci.
+#[test]
+fn mate_decides_between_two_exons_that_end_alike() {
+    let sims = [SpliceStrand::Forward, SpliceStrand::Reverse]
+        .into_iter()
+        .flat_map(|strand| [(strand, 9_000), (strand, 13_000)]);
+    for (strand, b) in sims {
+        let (s, idx) = exclusive_exons((7_000, b, 121), 14, 18_000, strand);
+        for (at, n) in [(7_000usize, 7usize), (b, 7), (7_000, 12), (b, 12)] {
+            let end = at + 121;
+            let r1 = &s[at + 5..at + 105];
+            let r2 = [&s[end - n..end], &s[18_000..18_100 - n]].concat();
+            let (m1, m2) = align(&idx, r1, &r2, &AlignConfig::default());
+            let (m1, m2) = (m1.unwrap(), m2.unwrap());
+            let v = |x: usize| u32::try_from(x).unwrap();
+            let want = [(v(end - n), v(end)), (18_000, v(18_100 - n))];
+            assert_eq!(blocks(&m2), want, "{at} or {b}, {n} bp, {strand:?}");
+            assert!(m1.is_proper_pair(&m2), "{at} or {b}, {n} bp, {strand:?}");
+            let nh = if (at, b) == (7_000, 9_000) { 2 } else { 1 };
+            assert_eq!((m1.nh, m2.nh), (nh, nh), "{at} or {b}, {n} bp, {strand:?}");
+        }
+    }
+}
+
+/// Two identical exons are two loci for both mates, however short the overhang into them is; a mate
+/// next to one of them makes the read unique.
+#[test]
+fn identical_exons_are_two_loci_unless_the_mate_decides() {
+    let (s, idx) = exclusive_exons((7_000, 13_000, 120), 120, 18_000, SpliceStrand::Forward);
+    for over in [4, 8, 16, 22, 40] {
+        let r1 = [&s[3_100 + over..3_200], &s[7_000..7_000 + over]].concat();
+        let r2 = [&s[7_050..7_120], &s[18_000..18_030]].concat();
+        let (m1, m2) = align(&idx, &r1, &r2, &AlignConfig::default());
+        assert_eq!((m1.unwrap().nh, m2.unwrap().nh), (2, 2), "{over} bp");
+        for at in [7_000, 13_000] {
+            // R2 in the unspliced intron behind one copy.
+            let r2 = &s[at + 200..at + 300];
+            let (m1, m2) = align(&idx, &r1, r2, &AlignConfig::default());
+            let m1 = m1.unwrap();
+            assert_eq!((m1.nh, m2.unwrap().nh), (1, 1), "{over} bp, {at}");
+            assert_eq!(m1.end_pos() as usize, at + over, "{over} bp");
+        }
+    }
+}
+
+/// A phased `1|2` site as the VCF reader hands it over: the ALT on H2 has the haplotype bit `0x20`
+/// (lower case). Either ALT counts in `NM` and costs nothing.
+#[test]
+fn nm_at_a_phased_triallelic_site_counts_both_alts() {
+    let mut a = random_seq(17, 20_000);
+    a[12_050] = b'G';
+    for alts in [*b"At", *b"aT", *b"at"] {
+        let snps = alts.map(|alt_base| IndexSnp {
+            chrom_id: 0,
+            pos_0b: 12_050,
+            alt_base,
+        });
+        let idx = build(&[&a], &snps, &[]);
+        for (base, nm, score) in [(b'G', 0, 0), (b'A', 1, 0), (b'T', 1, 0), (b'C', 1, 1)] {
+            let mut r1 = a[12_000..12_100].to_vec();
+            r1[50] = base;
+            let m = align(&idx, &r1, &a[12_150..12_250], &AlignConfig::default());
+            let m1 = m.0.unwrap();
+            let got = (m1.nm(), m1.edit_distance);
+            assert_eq!(got, (nm, score), "{alts:?} {}", base as char);
+        }
+    }
+}
+
+/// A copy of R2 with two mismatches near R1 replaces the exact R2 of another contig only if the pair
+/// is concordant under the run's `max_intron_len`; the intron in R1 counts towards the span.
+#[test]
+fn concordant_copy_follows_max_intron_len() {
+    let (mut a, b) = (random_seq(31, 30_000), random_seq(99, 20_000));
+    a[5_300..5_302].copy_from_slice(b"GT");
+    a[15_298..15_300].copy_from_slice(b"AG");
+    a[15_600..15_700].copy_from_slice(&diverged(&b[8_000..8_100], 2));
+    let idx = build(&[&a, &b], &[], &[two_exon_gene((15_300, 15_400))]);
+    let r1 = [&a[5_240..5_300], &a[15_300..15_340]].concat();
+    for (max_intron_len, want) in [(500_000, (0, 15_600, 2)), (2_000, (1, 8_000, 0))] {
+        let cfg = AlignConfig {
+            max_intron_len,
+            ..AlignConfig::default()
+        };
+        let (m1, m2) = align(&idx, &r1, &b[8_000..8_100], &cfg);
+        assert_eq!(m1.unwrap().junc_cnt, 1, "{max_intron_len}");
+        assert_eq!(place(m2), want, "{max_intron_len}");
+    }
+}
+
+/// R2 fits two places on another contig and one 1.5 kb before R1, where it cannot make a pair. R1
+/// does not decide between them.
+#[test]
+fn a_copy_on_the_wrong_side_of_its_mate_does_not_settle_a_multimapper() {
+    let (mut a, mut b) = (random_seq(5, 20_000), random_seq(99, 20_000));
+    let copy = b[8_000..8_100].to_vec();
+    b[12_000..12_100].copy_from_slice(&copy);
+    a[4_500..4_600].copy_from_slice(&copy);
+    let idx = build(&[&a, &b], &[], &[]);
+    let (m1, m2) = align(&idx, &a[6_000..6_100], &copy, &AlignConfig::default());
+    assert_eq!(place(m1), (0, 6_000, 0));
+    assert_eq!(m2.unwrap().nh, 3);
+}
+
+/// The mirror image of [`read_ending_just_past_a_junction_has_one_locus`].
+#[test]
+fn read_starting_just_before_a_junction_has_one_locus() {
+    let mut a = random_seq(17, 20_000);
+    a[5_297..5_302].copy_from_slice(b"TACGT");
+    a[7_997..8_000].copy_from_slice(b"TAG");
+    a[5_297..5_300].copy_from_slice(b"TAG"); // as the intron end: both placements fit
+    let idx = build(&[&a], &[], &[two_exon_gene((8_000, 8_400))]);
+    for over in 1..=3 {
+        for nm in [0, 1] {
+            let exon = &a[8_000..8_100 - over];
+            let r2 = [&a[5_300 - over..5_300], &diverged(exon, nm)].concat();
+            let m = align(&idx, &a[5_100..5_200], &r2, &AlignConfig::default());
+            let m2 = m.1.unwrap();
+            let got = (m2.nh, m2.nm(), m2.r_end);
+            assert_eq!(got, (1, u8::try_from(nm).unwrap(), 100), "{over} {nm}");
+        }
+    }
+}
+
+/// Exons joined only pairwise by the annotation: the read is put together from one core and two
+/// chained junctions. What the extension of the middle exon counted beyond its end does not stay.
+#[test]
+fn middle_exon_of_a_chained_junction_is_counted_up_to_its_end() {
+    for seed in 0..40 {
+        let mut a = random_seq(0x4348 + seed, 12_000);
+        let exons = [(5_000u32, 5_300u32), (6_000, 6_014), (8_000, 8_300)];
+        let v = |x: u32| x as usize;
+        for w in exons.windows(2) {
+            a[v(w[0].1)..v(w[0].1) + 2].copy_from_slice(b"GT");
+            a[v(w[1].0) - 2..v(w[1].0)].copy_from_slice(b"AG");
+        }
+        let txs = [0, 1].map(|i| IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![exons[i], exons[i + 1]],
+        });
+        let idx = build(&[&a], &[], &txs);
+        let none = PackedRead2Bit::from_ascii(&[], &[]);
+        for left in [20, 30, 56, 66] {
+            let r = [
+                &a[v(5_300) - left..v(5_300)],
+                &a[v(6_000)..v(6_014)],
+                &a[v(8_000)..v(8_000) + 86 - left],
+            ];
+            let m = align_pair_mates(&idx, &pack(&r.concat()), &none, &AlignConfig::default()).0;
+            let m = m.unwrap();
+            let got = (m.junc_cnt, m.nm(), m.edit_distance, m.soft_clipped);
+            assert_eq!(got, (2, 0, 0, 0), "seed {seed}, {left} bp");
+        }
+    }
+}

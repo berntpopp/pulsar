@@ -40,7 +40,7 @@ fn index(seq: &[u8], exons: Vec<(u32, u32)>) -> VariantSplicedIndex {
     VariantSplicedIndex::build(&ctg, &[], &txs)
 }
 
-fn query_bases(m: &MateAlignment) -> i64 {
+pub(super) fn query_bases(m: &MateAlignment) -> i64 {
     let sp: i64 = m
         .spans_slice()
         .iter()
@@ -534,7 +534,7 @@ fn stitched_reads_stay_on_their_diagonal() {
 fn stitched_alt_alleles_count_like_single_tile_mates() {
     let seq = rand_seq(1_200, 0x9E37_79B9);
     // Het H1 ALT, het H2 ALT (stored lower case, `0x20`) in the tile overlap, and a `1/1` ALT
-    // (`0x80`): read offsets 30, 150, 200. Like single-tile mates (`tag_mate_haplotype`), the
+    // (`0x80`): read offsets 30, 150, 200. Like single-tile mates (`finish_mate`), the
     // `1/1` match is a core edit (NM) but neither an ASE ALT hit nor an alignment-score edit.
     let snp = |p: usize, flag: u8| IndexSnp {
         chrom_id: 0,
@@ -568,6 +568,69 @@ fn stitched_alt_alleles_count_like_single_tile_mates() {
             m.nm(),
         );
         assert_eq!(got, (300, 0, 1, 2, 3), "rc={rc}");
+    }
+}
+
+/// A `1/2` site in the tile overlap: like in single-tile mates, either ALT counts in `NM` and costs
+/// nothing in the score.
+#[test]
+fn stitched_reads_pay_for_neither_alt_of_a_triallelic_site() {
+    let mut seq = rand_seq(1_200, 0x9E37_79B9);
+    seq[770] = b'G';
+    let snps = b"AT".map(|alt_base| IndexSnp {
+        chrom_id: 0,
+        pos_0b: 770,
+        alt_base,
+    });
+    let ctg = [IndexContig {
+        name: "c1".into(),
+        seq: seq.clone(),
+    }];
+    let idx = VariantSplicedIndex::build(&ctg, &snps, &[]);
+    for (base, nm, score) in [(b'G', 0, 0), (b'A', 1, 0), (b'T', 1, 0), (b'C', 1, 1)] {
+        let mut r = seq[620..870].to_vec();
+        r[150] = base;
+        for read in [r.clone(), revcomp(&r)] {
+            let cfg = AlignConfig::default();
+            let m = align_tiled_short_read(&idx, &read, &[b'I'; 250], &cfg).unwrap();
+            let got = (m.r_end_u16(), m.nm(), m.edit_distance);
+            assert_eq!(got, (250, nm, score), "{}", base as char);
+        }
+    }
+}
+
+/// The second tile of a 250 bp read starts 1-8 bases before the junction that skips a micro-exon.
+/// Those bases may land in the micro-exon or the intron; the read is stitched in full either way.
+#[test]
+fn second_tile_starting_just_before_a_skip_junction_is_stitched() {
+    for salt in 0..40 {
+        let mut seq = rand_seq(6_000, 0x5449_4C45 + salt);
+        let exons = [(500, 700), (1_800, 1_806), (3_000, 3_068), (3_200, 3_500)];
+        for w in exons.windows(2) {
+            seq[w[0].1..w[0].1 + 2].copy_from_slice(b"GT");
+            seq[w[1].0 - 2..w[1].0].copy_from_slice(b"AG");
+        }
+        let v = |x: usize| u32::try_from(x).unwrap();
+        let idx = index(&seq, exons.map(|(s, e)| (v(s), v(e))).to_vec());
+        for before in 1..=8 {
+            let left = 250 - 192 + before; // the second tile starts at 58
+            let rest = 250 - left - 68;
+            let read = [
+                &seq[700 - left..700],
+                &seq[3_000..3_068],
+                &seq[3_200..3_200 + rest],
+            ];
+            let cfg = AlignConfig::default();
+            let m = align_tiled_short_read(&idx, &read.concat(), &[b'I'; 250], &cfg).unwrap();
+            let blocks: Vec<_> = m.spans_slice().iter().map(|s| (s.start, s.end)).collect();
+            let want = [
+                (v(700 - left), 700),
+                (3_000, 3_068),
+                (3_200, v(3_200 + rest)),
+            ];
+            assert_eq!(blocks, want, "salt {salt}, {before} bp");
+            assert_eq!((m.soft_clipped, m.nm()), (0, 0), "salt {salt}, {before} bp");
+        }
     }
 }
 

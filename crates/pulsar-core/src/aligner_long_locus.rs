@@ -3,7 +3,7 @@
 //!
 //! A window starts as the densest 16 kb seed bin plus half the maximum intron on both sides. A chain
 //! that leaves read bases unaligned then extends its window from its own ends, exon by exon, as long
-//! as colinear anchors of the unaligned read part lie within reach.
+//! as collinear anchors of the unaligned read part lie within reach.
 
 use std::cmp::Reverse;
 

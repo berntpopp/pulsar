@@ -24,16 +24,16 @@ use crate::splice_motif::{classify_acceptor_dinuc, classify_donor_dinuc, pair_st
 use crate::splicing::SpliceStrand;
 
 /// Shortest overhang paired with a far annotated site (the de novo anchor rule beyond 2.5 kb).
-const MIN_PAIR_OVERHANG: usize = 12;
+pub(crate) const MIN_PAIR_OVERHANG: usize = 12;
 /// How far an exon core may run past the annotated site it ends at (the GTF rescue window).
-const SITE_SLACK: usize = 12;
+pub(crate) const SITE_SLACK: usize = 12;
 /// Introns shorter than this are the de novo scan's job.
 const MIN_PAIR_INTRON: u32 = 42;
 
-type Site = (u32, u32, SpliceStrand);
+pub(crate) type Site = (u32, u32, SpliceStrand);
 
 /// Distinct site positions of `table` in `[lo, hi]`.
-fn site_positions(table: &[Site], lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
+pub(crate) fn site_positions(table: &[Site], lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
     let i = table.partition_point(|s| s.0 < lo);
     let mut last = None;
     table[i..]

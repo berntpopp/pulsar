@@ -8,6 +8,7 @@ mod junction_recall;
 mod long_genotype;
 mod long_locus;
 mod long_seed;
+mod many_exons;
 mod micro_exon_skip;
 mod noncanonical;
 mod novel_site;

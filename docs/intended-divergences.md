@@ -59,17 +59,24 @@ All deltas below were measured on simulated data unless stated otherwise.
   of `sr.sam`.
 - **Rationale:** Unannotated skipping of a `3–7 bp` exon was forced into the
   inclusion isoform; a diverged copy on the wrong side could replace an exact
-  mate; copies ending `1–16 bp` past a junction counted as two loci; `CIGAR`, `NM`
-  and `AS` disagreed next to some junctions.
+  mate; a read ending `1–16 bp` past a junction, in the next exon or in the
+  intron, counted as two loci; `CIGAR`, `NM` and `AS` disagreed next to some
+  junctions. Two exon copies are two loci (`NH 2`), also for mates more than
+  `3 kb` apart, which used to get `NH 1`; the mate decides if only one copy is
+  within its reach. Skip junctions with an exact `8–11 bp` overhang are found at
+  any intron length. The ALT on H2 of a phased `1|2` site counts in `NM`.
 - **Measured delta:** skip reads found, of 990 per exon size: `0 -> 990` at
   `3–5 bp`, `207 -> 990` at `6 bp`. Records inconsistent with the reference in a
   stress test: `1573 -> 0` of 5863. False `NH = 2` records in 60k pairs: `206 -> 4`
-  (`2x100`), `270 -> 2` (`2x150`).
+  (`2x100`), `270 -> 2` (`2x150`). Identical `120 bp` exons, 6000 records per set:
+  wrong copy at `MAPQ 60` `574 -> 0` and `746 -> 28`.
 
 ### 5. Short reads `> 192 bp` keep their indels
 - **Affected outputs:** SAM/BAM and everything derived from tiled reads.
 - **Rationale:** Tiles were stitched without the indel between them, and reads
   whose first aligned base lay past offset `255` were reported unmapped.
+  Tiles that disagree near a junction or a read end are joined, and the second
+  ALT of a `1/2` site costs nothing in the score, as in shorter reads.
 - **Measured delta:** `512 / 600 / 800 bp` reads with one deletion that lost it:
   `86 / 231 / 671 -> 0` of 2000.
 
@@ -210,8 +217,8 @@ All deltas below were measured on simulated data unless stated otherwise.
 
 ## Baseline Comparator Divergences (vs `STAR`, `minimap2`, `FRASER 2.0`, `OUTRIDER`)
 - **`STAR` vs PULSAR `NH`/`MAPQ`:** PULSAR uses a deterministic tie-break on
-  exact score + coordinate and preserves `NH = 1` for unique-mate long-intron
-  concordant pairs; `STAR` maps `MAPQ = 255` for unique hits whereas PULSAR uses
+  exact score + coordinate; a uniquely placed mate within `3 kb` of only one copy
+  (annotated introns not counted) makes the read unique. `STAR` maps `MAPQ = 255` for unique hits whereas PULSAR uses
   Phred-scaled `MAPQ <= 60` (`SAMv1` convention).
 - **`FRASER 2.0` vs PULSAR `splice-screen --null bb-ae`:** PULSAR computes
   Intron-Jaccard directly from inline alignment counts without an intermediate
