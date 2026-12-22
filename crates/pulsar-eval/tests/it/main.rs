@@ -457,6 +457,7 @@ fn regression_tests_for_292_296_299_and_300() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// One unique spliced pair; alignments in repeats can differ (`docs/known-limits.md`).
 #[test]
 fn low_mem_mode_thins_non_exonic_seeds_and_preserves_spliced_alignment() {
     use pulsar_core::aligner::{

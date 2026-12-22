@@ -69,6 +69,7 @@ pub fn load_or_build_spliced_index(
 }
 
 /// Load or build a [`VariantSplicedIndex`] with explicit `(primary_only, low_mem)` flags.
+/// `low_mem` thins the seeds outside annotated exons, which changes some alignments.
 ///
 /// # Errors
 /// Returns [`EvalError`] if any file cannot be read/parsed or if `.pidx` block counts mismatch.
