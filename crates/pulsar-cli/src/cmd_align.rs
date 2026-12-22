@@ -1041,7 +1041,7 @@ fn write_long_sam_line<W: Write>(
         format_long_sam_record_into(line, read, a, rname, (1, 1));
     } else {
         line.clear();
-        let seq_str = String::from_utf8_lossy(seq);
+        let seq_str = String::from_utf8_lossy(if seq.is_empty() { b"*" } else { seq });
         let qual_str = if qual.len() == seq.len() && !qual.is_empty() {
             String::from_utf8_lossy(qual)
         } else {

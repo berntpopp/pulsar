@@ -166,7 +166,12 @@ fn parse_gtf_exon_row(
 }
 
 fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
-    for part in attrs.split(';') {
+    let mut quoted = false;
+    let ends = |c: char| {
+        quoted ^= c == '"';
+        c == ';' && !quoted // a `;` inside quotes belongs to the value
+    };
+    for part in attrs.split(ends) {
         let p = part.trim();
         if let Some(rest) = p.strip_prefix(key)
             && (rest.starts_with(char::is_whitespace) || rest.starts_with('='))
@@ -263,6 +268,17 @@ fn read_meta_str(meta: &[u8], pos: &mut usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_semicolon_inside_quotes_belongs_to_the_value() {
+        let attrs = "gene_id \"GE;NE1\"; note \"x; transcript_id T0\"; transcript_id \"T1\";";
+        assert_eq!(extract_gtf_attr(attrs, "gene_id"), Some("GE;NE1"));
+        assert_eq!(extract_gtf_attr(attrs, "transcript_id"), Some("T1"));
+        assert_eq!(
+            extract_gtf_attr("transcript_id=T2;x=1", "transcript_id"),
+            Some("T2")
+        );
+    }
 
     #[test]
     fn gtf_merges_overlapping_exons_within_transcript() {

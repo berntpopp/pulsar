@@ -199,3 +199,29 @@ fn the_sidecar_describes_this_build_and_these_inputs() -> io::Result<()> {
     assert_ne!(sha()?, first);
     Ok(())
 }
+
+/// IO-14: `SEQ` of a zero-length read is `*`, never an empty column.
+#[test]
+fn zero_length_long_reads_have_a_star_sequence() -> io::Result<()> {
+    let t = Tmp::new("empty_read")?;
+    fs::write(t.p("l.fq"), "@empty\n\n+\n\n")?;
+    let fa = golden("reference.fa");
+    let (code, _, err) = run(&[
+        "align",
+        "--fasta",
+        &fa,
+        "--long",
+        &t.p("l.fq"),
+        "-o",
+        &t.p("o.sam"),
+    ])?;
+    assert_eq!(code, Some(0), "{err}");
+    let sam = fs::read_to_string(t.p("o.sam"))?;
+    let rec = sam
+        .lines()
+        .find(|l| l.starts_with("empty"))
+        .unwrap_or_default();
+    let cols: Vec<&str> = rec.split('\t').collect();
+    assert_eq!(cols.get(9..11), Some(&["*", "*"][..]), "{rec}");
+    Ok(())
+}
