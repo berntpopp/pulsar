@@ -1,6 +1,7 @@
 //! Long reads of genes wider than one chaining window, and of tandem paralogs next to each other.
 use crate::aligner_long::idx;
 use pulsar_core::aligner::{AlignConfig, LongReadAlignment, align_long_read};
+use pulsar_core::fmath;
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -141,4 +142,37 @@ fn window_growth_does_not_bridge_tandem_paralogs() {
             }
         }
     }
+}
+
+/// LONG-2: growing the window of a wide annotated gene must not lose exons the first chain had
+/// already placed beyond the window edge without anchors. Before, their read bases were forced
+/// into the neighbouring introns, which looks like exon skipping.
+#[test]
+fn window_growth_keeps_exons_placed_beyond_the_edge() {
+    let mut rng = ChaCha8Rng::seed_from_u64(2);
+    let (mut lost, mut total) = (0, 0);
+    for _ in 0..4 {
+        let mut exons = Vec::new();
+        let mut at = 20_000u32;
+        for _ in 0..20 {
+            let len = rng.gen_range(50..220);
+            exons.push((at, at + len));
+            // Exponentially distributed introns of 45 kb on average.
+            let u: f64 = rng.gen_range(0.02..1.0);
+            let half_lives = -fmath::ln(u) / std::f64::consts::LN_2;
+            let kb = (1..=175).find(|&k| f64::from(k) / 45.0 > half_lives);
+            at += len + 100 + 1_000 * kb.unwrap_or(175) + rng.gen_range(0..1_000);
+        }
+        let mut genome = dna(&mut rng, at as usize + 5_000);
+        plant_introns(&mut genome, &exons);
+        let index = idx(&genome, &[exons.clone()], SpliceStrand::Forward);
+        let tx = transcript(&genome, &exons);
+        for _ in 0..40 {
+            let read = noisy(&mut rng, &tx, 10);
+            let aln = align_long_read(&index, &read, &AlignConfig::default());
+            total += 19;
+            lost += 19 - aln.map_or(0, |a| introns_found(&a, &exons));
+        }
+    }
+    assert!(lost * 200 <= total, "{lost} of {total} introns lost");
 }

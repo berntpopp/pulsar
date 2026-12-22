@@ -145,10 +145,14 @@ pub(crate) fn chain_locus(
     for _ in 0..MAX_GROW_ROUNDS {
         let reach = grown_window(chr, oriented, &best.0, edges, cfg.max_intron_len >> 1);
         let beyond = |a: &LongAnchor| {
+            // Annotated neighbour exons can be placed past the window edge without anchors; the
+            // read bases they hold must stay open to the anchors that support or replace them.
             let c = &best.0;
-            ((reach.0..edges.0).contains(&a.g_pos)
-                && a.r_pos + u32::from(a.len) <= c.q_start + GROW_READ_SLOP)
-                || (a.g_pos > edges.1 && a.g_pos <= reach.1 && a.r_pos + GROW_READ_SLOP >= c.q_end)
+            let head = c.start < edges.0
+                || a.r_pos + u32::from(a.len) <= c.q_start.saturating_add(GROW_READ_SLOP);
+            let tail = c.end > edges.1 || a.r_pos.saturating_add(GROW_READ_SLOP) >= c.q_end;
+            ((reach.0..edges.0).contains(&a.g_pos) && head)
+                || (a.g_pos > edges.1 && a.g_pos <= reach.1 && tail)
         };
         let mut merged: Vec<LongAnchor> = hits
             .iter()
