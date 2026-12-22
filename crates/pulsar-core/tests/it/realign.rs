@@ -1,4 +1,5 @@
 mod indel_split;
+mod stitch;
 mod tiled;
 
 use pulsar_core::index::RefAltCacheBlock;
