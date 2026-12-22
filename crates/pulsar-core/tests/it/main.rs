@@ -1,6 +1,7 @@
 mod aligner;
 mod aligner_long;
 mod ase_phase;
+mod case_control;
 mod denovo_junction;
 mod dense_index;
 mod junction_recall;
