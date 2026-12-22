@@ -25,7 +25,7 @@ fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
     let (chroms, snps) = make_test_chroms();
     let mut shard_a = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
     let mut shard_b = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
-    assert_eq!(shard_a.target_site_count(), 3);
+    assert_eq!(shard_a.target_sites.len(), 3);
     let (ref_slice, qual) = (&chroms[0].ref_seq[40..120], vec![b'I'; 80]);
     let (sp, tier) = (AlignedSpan::new(40, 120, 80), RealignTier::Tier0HammingVcf);
     let m1 = MateAlignment::single_span((0, false, tier), (1, 1, 1, 0), (0, 80), sp);
@@ -43,7 +43,7 @@ fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
         if i < 6 {
             shard_a.observe_pair(&chroms, (Some(&m1), Some(&m2)), (&r1, &r2), (&qual, &qual));
         } else {
-            shard_b.observe_mate_ascii(&chroms, &m1, &read_seq, &qual);
+            shard_b.observe_mate(&chroms, &m1, &r1, &qual);
         }
     }
     shard_a.merge(shard_b);

@@ -208,11 +208,6 @@ impl ShortReadVcfAccumulator {
         }
         acc
     }
-    /// Return the number of pre-registered target SNP sites.
-    #[must_use]
-    pub fn target_site_count(&self) -> usize {
-        self.target_sites.len()
-    }
     /// Accumulate high-quality base observations from a single aligned short-read mate in `O(1)`.
     pub fn observe_mate(
         &mut self,
@@ -223,16 +218,6 @@ impl ShortReadVcfAccumulator {
     ) {
         let empty = PackedRead2Bit::unpaired_empty();
         self.observe_pair(chroms, (Some(mate), None), (read, &empty), (qual, &[]));
-    }
-    /// Accumulate high-quality base observations from a single aligned ASCII short read in `O(1)`.
-    pub fn observe_mate_ascii(
-        &mut self,
-        chroms: &[IndexedChrom],
-        mate: &MateAlignment,
-        seq: &[u8],
-        qual: &[u8],
-    ) {
-        self.observe_mate(chroms, mate, &PackedRead2Bit::from_ascii(seq, qual), qual);
     }
     /// Accumulate a paired-end fragment `(R1, R2)`, deduplicating overlapping mate bases on the same molecule.
     pub fn observe_pair(
