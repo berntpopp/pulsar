@@ -478,7 +478,6 @@ fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
     use crate::aligner_long::{idx as s4_idx, jn as s4_junc, make_aln as s4_aln, sp as s4_sp};
     use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
     use pulsar_core::phasing_indel::DiscoveredRnaIndel;
-
     let mnp = DiscoveredRnaIndel {
         chrom_id: 0,
         pos_0b: 500,
@@ -494,6 +493,7 @@ fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
         strand: SpliceStrand::Forward,
         phase_set_1b: None,
         alt_on_hap1: false,
+        hom_alt: false,
     };
     assert_eq!(
         CalledVariant::from_discovered_indel(&mnp).classification,

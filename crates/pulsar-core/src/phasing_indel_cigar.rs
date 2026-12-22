@@ -5,7 +5,6 @@
 //! and `PacBio` `HiFi` homopolymer indels are both recovered cleanly.
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
@@ -15,11 +14,13 @@ use crate::phasing_indel::{
     DiscoveredRnaIndel, IndelKey, ReadScan, infer_read_tx_strand, is_homopolymer_context,
     scan_read_indel_windows,
 };
+use crate::phasing_indel_geno::{IndelEvent, group_indel_events};
 use crate::seq_flat::ReadSeqs;
 use crate::short_vcf_indel::left_normalize_indel;
 use crate::splicing::SpliceStrand;
 
-pub(crate) type IndelCandList = Vec<(IndelKey, Vec<(usize, SpliceStrand)>)>;
+/// A candidate allele and its reads (index, transcript strand).
+pub(crate) type IndelCand = (IndelKey, Vec<(usize, SpliceStrand)>);
 
 /// Bounded-batch per-chromosome indel scan so 5M-read runs never pin all `ReadScan`s or
 /// whole-genome singleton CIGAR indel hash maps in RAM simultaneously (`#378`, `#381`).
@@ -29,51 +30,43 @@ pub(crate) fn scan_chrom_indels<R: ReadSeqs + ?Sized>(
     (cid_us, r_list): (usize, &[u32]),
     (cfg, pre_oriented): (&PhasingConfig, bool),
     min_alt: usize,
-) -> (IndelCandList, Vec<u64>, Vec<u64>) {
-    let mut raw_events: FxHashMap<IndelKey, Vec<(usize, SpliceStrand)>> = FxHashMap::default();
+) -> (Vec<IndelCand>, Vec<u64>, Vec<u64>) {
+    let mut events: Vec<IndelEvent> = Vec::new();
     let (mut starts, mut ends) = (
         Vec::with_capacity(r_list.len()),
         Vec::with_capacity(r_list.len()),
     );
     let hi_bits = (cid_us as u64) << 32;
     for chunk in r_list.chunks(16_384) {
-        let batch: Vec<(usize, ReadScan)> = chunk
+        let batch: Vec<(u32, ReadScan)> = chunk
             .par_iter()
             .map_init(Vec::new, |seq_buf, &r_u32| {
-                scan_one_read_indels(
-                    chr,
-                    (reads, alignments),
-                    r_u32 as usize,
-                    (cfg, pre_oriented),
-                    seq_buf,
+                let read = (reads, alignments, r_u32 as usize);
+                (
+                    r_u32,
+                    scan_one_read_indels(chr, read, (cfg, pre_oriented), seq_buf),
                 )
             })
             .collect();
         for (r_idx, scan) in batch {
             starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
             ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
-            for (key, strand) in scan.hits {
-                let list = raw_events.entry(key).or_default();
-                if list.last().is_none_or(|&(last_r, _)| last_r != r_idx) {
-                    list.push((r_idx, strand));
-                }
-            }
+            events.extend(
+                (scan.hits.iter()).filter_map(|(key, st)| IndelEvent::new(key, r_idx, *st)),
+            );
         }
     }
-    let cands = raw_events
-        .into_iter()
-        .filter(|(_, alt_reads)| alt_reads.len() >= min_alt)
-        .collect();
+    let chrom_id = u8::try_from(cid_us).unwrap_or(u8::MAX);
+    let cands = group_indel_events(events, (chrom_id, &chr.ref_seq), min_alt);
     (cands, starts, ends)
 }
 
 fn scan_one_read_indels<R: ReadSeqs + ?Sized>(
     chr: &IndexedChrom,
-    (reads, alignments): (&R, &[Option<LongReadAlignment>]),
-    r_idx: usize,
+    (reads, alignments, r_idx): (&R, &[Option<LongReadAlignment>], usize),
     (cfg, pre_oriented): (&PhasingConfig, bool),
     seq_buf: &mut Vec<u8>,
-) -> (usize, ReadScan) {
+) -> ReadScan {
     let mut scan = ReadScan::default();
     if let Some(aln) = alignments[r_idx].as_ref() {
         let strand = infer_read_tx_strand(chr, aln);
@@ -92,14 +85,36 @@ fn scan_one_read_indels<R: ReadSeqs + ?Sized>(
             }
         });
     }
-    (r_idx, scan)
+    scan
 }
 
 const MAX_LR_INDEL_LEN: usize = 15;
 const END_MARGIN_BP: usize = 8;
 /// Minimum clean `M` flank on each side of a CIGAR indel (`#381`) so misaligned/chimeric segments
 /// emitting dense `I`/`D` runs (`1M2I3M1D...`) cannot flood the indel pileup.
-const MIN_FLANK_M: usize = 10;
+pub(crate) const MIN_FLANK_M: usize = 10;
+
+/// Mismatches allowed in each [`MIN_FLANK_M`] flank: 1 on `HiFi`, 2 on ONT.
+pub(crate) const fn max_flank_mismatches(cfg: &PhasingConfig) -> usize {
+    if cfg.allow_homopolymer_indels { 1 } else { 2 }
+}
+
+/// Mismatches of the [`MIN_FLANK_M`] bases from reference `g` and read `q`; `None` out of bounds.
+pub(crate) fn flank_mismatches(
+    (ref_seq, seq): (&[u8], &[u8]),
+    (g, q): (usize, usize),
+) -> Option<usize> {
+    let (a, b) = (
+        seq.get(q..q + MIN_FLANK_M)?,
+        ref_seq.get(g..g + MIN_FLANK_M)?,
+    );
+    Some(
+        a.iter()
+            .zip(b)
+            .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
+            .count(),
+    )
+}
 
 /// Extract left-normalized `1..=15 bp` indels and walked exonic spans directly from `aln.cigar`.
 pub(crate) fn scan_read_cigar_indels(
@@ -159,7 +174,7 @@ fn try_cigar_indel(
     let q_lo = (aln.q_start as usize).saturating_add(END_MARGIN_BP);
     let q_hi = (aln.q_end as usize).saturating_sub(END_MARGIN_BP);
     let in_q = q_idx >= q_lo && q_idx + if is_ins { len } else { 0 } <= q_hi;
-    let max_mm = if cfg.allow_homopolymer_indels { 1 } else { 2 };
+    let max_mm = max_flank_mismatches(cfg);
     if !(1..=MAX_LR_INDEL_LEN).contains(&len)
         || !in_q
         || is_near_lr_sj(aln, g_pos, cfg.sj_margin)
@@ -289,24 +304,11 @@ fn has_clean_indel_flanks(
     } else {
         (q_idx, g_pos + len)
     };
-    if q_idx < MIN_FLANK_M
-        || g_pos < MIN_FLANK_M
-        || right_q + MIN_FLANK_M > seq.len()
-        || right_g + MIN_FLANK_M > ref_seq.len()
-    {
+    if q_idx < MIN_FLANK_M || g_pos < MIN_FLANK_M {
         return false;
     }
-    let mm_l = seq[q_idx - MIN_FLANK_M..q_idx]
-        .iter()
-        .zip(&ref_seq[g_pos - MIN_FLANK_M..g_pos])
-        .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
-        .count();
-    let mm_r = seq[right_q..right_q + MIN_FLANK_M]
-        .iter()
-        .zip(&ref_seq[right_g..right_g + MIN_FLANK_M])
-        .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
-        .count();
-    mm_l <= max_mm && mm_r <= max_mm
+    let clean = |at| flank_mismatches((ref_seq, seq), at).is_some_and(|m| m <= max_mm);
+    clean((g_pos - MIN_FLANK_M, q_idx - MIN_FLANK_M)) && clean((right_g, right_q))
 }
 
 fn is_near_lr_sj(aln: &LongReadAlignment, g_pos: usize, sj_margin: u32) -> bool {

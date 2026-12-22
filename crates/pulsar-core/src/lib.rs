@@ -44,6 +44,7 @@ pub mod outrider_qsel;
 pub mod phasing;
 pub mod phasing_indel;
 mod phasing_indel_cigar;
+mod phasing_indel_geno;
 mod phasing_mec;
 pub mod phasing_model;
 mod phasing_probe;

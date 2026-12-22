@@ -77,6 +77,28 @@ fn hom_snv_is_called_at_any_depth_with_read_errors() {
     }
 }
 
+/// LR-4: a deletion and an insertion carried by every read are called as homozygous; before, only
+/// heterozygous ones were called.
+#[test]
+fn hom_indel_is_called_and_het_indel_stays_het() {
+    for (del, alt) in [(3, &b""[..]), (0, &b"GAG"[..])] {
+        let s = site(4, del, alt);
+        for (n, per_mille) in [(12, 3), (100, 15), (300, 60)] {
+            for (alt_of_10, want) in [(10, Some(true)), (5, Some(false)), (0, None)] {
+                let got = call(&s, (n, alt_of_10), per_mille).indels;
+                if per_mille == 60 && alt_of_10 == 5 {
+                    // Reads without clean flanks still dilute the heterozygous ALT fraction.
+                    assert!(got.iter().all(|v| !v.hom_alt), "{got:?}");
+                    continue;
+                }
+                let calls: Vec<bool> = got.iter().map(|v| v.hom_alt).collect();
+                let case = (del, n, per_mille, alt_of_10);
+                assert_eq!(calls, Vec::from_iter(want), "{case:?}: {got:?}");
+            }
+        }
+    }
+}
+
 /// LR-6: the 9-mer of the ALT allele `A` at 10,700 also occurs 30 bp downstream in the reference.
 /// Reads with another error at the site were counted as ALT there, which made a false heterozygote.
 #[test]
