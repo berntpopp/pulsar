@@ -80,6 +80,16 @@ pub struct H2GraphMlpReport {
     pub coro24_huge2m_mprobes_per_sec: f64,
     pub speedup_vs_sa_bsearch: f64,
     pub speedup_coro_vs_sync: f64,
+    /// Queries whose key was planted in the table (half of `num_probes`).
+    #[serde(default)]
+    pub planted_hits: usize,
+    /// Hits returned by the synchronous probe over all queries.
+    #[serde(default)]
+    pub observed_hits: usize,
+    /// Planted queries that a probe misses.
+    #[serde(default)]
+    pub false_negative_count: usize,
+    /// All probe kernels return `observed_hits`, and no planted query is missed.
     pub exact_hit_parity: bool,
 }
 
@@ -90,7 +100,8 @@ impl H2GraphMlpReport {
         format!(
             "### `H2` Graph `MLP`: {} B, {} probes\n\
              - SA: {:.1}M | Sync 4K: {:.1}M | Coro 4K: {:.1}M | Coro `HugePage` 2M: {:.1}M\n\
-             - Speedup vs SA: {:.2}x | Coro vs Sync: {:.2}x | Exact Parity: {}\n",
+             - Speedup vs SA: {:.2}x | Coro vs Sync: {:.2}x | Exact Parity: {}\n\
+             - Hits: {} for {} planted queries | Missed: {}\n",
             self.table_bytes,
             self.num_probes,
             self.sa_bsearch_mprobes_per_sec,
@@ -100,6 +111,9 @@ impl H2GraphMlpReport {
             self.speedup_vs_sa_bsearch,
             self.speedup_coro_vs_sync,
             self.exact_hit_parity,
+            self.observed_hits,
+            self.planted_hits,
+            self.false_negative_count,
         )
     }
 }
@@ -311,6 +325,20 @@ pub fn run_h1_ccd_skew_binning(scale: SmokeScale) -> H1BinningReport {
     }
 }
 
+/// Slots `0..PLANTED_SLOTS` of every synthetic bucket hold a seed.
+const PLANTED_SLOTS: u64 = 4;
+
+/// Hash word of the seed planted in `slot` of bucket `b_idx`: the one key function of the `H2`
+/// table and its queries.
+const fn planted_seed(b_idx: u64, slot: u64) -> u64 {
+    mix64(((b_idx << 3) | slot) ^ 0xA5A5_5A5A)
+}
+
+/// `(tag25, strobe2)` of a [`planted_seed`].
+const fn planted_tag(h: u64) -> (u64, u8) {
+    (h & 0x01FF_FFFF, ((h >> 25) & 31) as u8)
+}
+
 fn fill_synthetic_buckets(buf: &mut [PulsarHashBucket]) {
     buf.par_chunks_mut(16_384)
         .enumerate()
@@ -319,23 +347,19 @@ fn fill_synthetic_buckets(buf: &mut [PulsarHashBucket]) {
             for (off, bucket) in chunk.iter_mut().enumerate() {
                 let b_idx = (base + off) as u64;
                 let mut recs = [PulsarHashRecord::EMPTY; 8];
-                for (slot, rec) in recs.iter_mut().take(4).enumerate() {
-                    let h = mix64((b_idx << 3) | (slot as u64) ^ 0xA5A5_5A5A);
-                    #[expect(clippy::cast_possible_truncation, reason = "masked <= 31 / 28 bits")]
-                    {
-                        *rec = PulsarHashRecord::new_hit(
-                            h & 0x01FF_FFFF,
-                            ((h >> 25) & 31) as u8,
-                            ((h >> 30) & 1) != 0,
-                            (h as u32) & 0x0FFF_FFFF,
-                        );
-                    }
+                for (slot, rec) in (0..PLANTED_SLOTS).zip(&mut recs) {
+                    let h = planted_seed(b_idx, slot);
+                    let (tag25, strobe2) = planted_tag(h);
+                    #[expect(clippy::cast_possible_truncation, reason = "masked to 28 bits")]
+                    let coord = (h as u32) & 0x0FFF_FFFF;
+                    *rec = PulsarHashRecord::new_hit(tag25, strobe2, ((h >> 30) & 1) != 0, coord);
                 }
                 bucket.records = recs;
             }
         });
 }
 
+/// Even queries look up a planted seed, odd ones a random tag.
 fn gen_h2_queries(num_pri: usize, num_probes: usize, seed: u64) -> (Vec<ProbeQuery>, Vec<u64>) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mask = num_pri - 1;
@@ -343,9 +367,7 @@ fn gen_h2_queries(num_pri: usize, num_probes: usize, seed: u64) -> (Vec<ProbeQue
     for i in 0..num_probes {
         let b_idx = usize::try_from(rng.next_u64() & (mask as u64)).unwrap_or(0);
         let (tag25, strobe2) = if (i & 1) == 0 {
-            let h = mix64(((b_idx as u64) << 3) ^ 0xA5A5_5A5A);
-            let st = u8::try_from((h >> 25) & 31).unwrap_or(0);
-            (h & 0x01FF_FFFF, st)
+            planted_tag(planted_seed(b_idx as u64, (i as u64 >> 1) % PLANTED_SLOTS))
         } else {
             (
                 rng.next_u64() & 0x01FF_FFFF,
@@ -362,6 +384,15 @@ fn gen_h2_queries(num_pri: usize, num_probes: usize, seed: u64) -> (Vec<ProbeQue
         .collect_into_vec(&mut sa_keys);
     sa_keys.par_sort_unstable();
     (queries, sa_keys)
+}
+
+/// `(planted queries, planted queries without a hit)` of [`gen_h2_queries`] output (untimed).
+fn count_planted_misses(view: PulsarHashIndexView<'_>, queries: &[ProbeQuery]) -> (usize, usize) {
+    let planted = queries.iter().step_by(2);
+    let missed = planted
+        .clone()
+        .filter(|q| probe_view_sync_count(view, core::slice::from_ref(*q)) == 0);
+    (planted.len(), missed.count())
 }
 
 fn alloc_filled_buckets(
@@ -420,7 +451,10 @@ pub fn run_h2_mlp_graph_traversal(scale: SmokeScale) -> H2GraphMlpReport {
     let coro_huge_hits = probe_view_coroutined_count::<24>(view_huge, &queries);
     let coro_huge_rate = throughput_mitems(num_probes, t0.elapsed());
 
-    let exact_hit_parity = (sync_hits == coro_4k_hits) && (coro_4k_hits == coro_huge_hits);
+    let (planted_hits, missed_4k) = count_planted_misses(view_4k, &queries);
+    let false_negative_count = missed_4k.max(count_planted_misses(view_huge, &queries).1);
+    let exact_hit_parity =
+        sync_hits == coro_4k_hits && coro_4k_hits == coro_huge_hits && false_negative_count == 0;
     let best_coro = coro_huge_rate.max(coro_4k_rate);
     let speedup_vs_sa = ratio(best_coro, sa_rate);
     let speedup_coro_vs_sync = ratio(best_coro, sync_rate);
@@ -434,6 +468,9 @@ pub fn run_h2_mlp_graph_traversal(scale: SmokeScale) -> H2GraphMlpReport {
         coro24_huge2m_mprobes_per_sec: coro_huge_rate,
         speedup_vs_sa_bsearch: speedup_vs_sa,
         speedup_coro_vs_sync,
+        planted_hits,
+        observed_hits: sync_hits,
+        false_negative_count,
         exact_hit_parity,
     }
 }

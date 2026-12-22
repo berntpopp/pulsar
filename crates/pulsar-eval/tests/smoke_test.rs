@@ -37,6 +37,15 @@ fn h1_ccd_skew_binning_quick_succeeds() {
 #[test]
 fn h2_graph_mlp_quick_succeeds() {
     let report = run_h2_mlp_graph_traversal(SmokeScale::Quick);
+    // Half of the queries look up a planted seed; every one of them must hit.
+    assert_eq!(report.planted_hits, report.num_probes.div_ceil(2));
+    assert!(
+        report.observed_hits >= report.planted_hits,
+        "hits {} < planted {}",
+        report.observed_hits,
+        report.planted_hits
+    );
+    assert_eq!(report.false_negative_count, 0);
     assert!(report.table_bytes > 0, "table_bytes must be positive");
     assert!(report.num_probes > 0, "num_probes must be positive");
     assert!(
