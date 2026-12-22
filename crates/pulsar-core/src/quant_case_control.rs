@@ -63,7 +63,7 @@ pub struct DifferentialGeneCall {
     pub case_mean_tpm: f64,
     pub log2_fold_change: f64,
     pub t_stat: f64,
-    /// Moderated Welch t-test on `log2(TPM + 1)`; `1` when neither group has replicates.
+    /// Moderated Welch t-test on `log2(TPM + 1)`; `1` (and `t_stat` 0) when a group has one sample.
     pub p_value: f64,
     pub padj_fdr: f64,
     /// Across multi-sample cohorts (where H1/H2 labels are sample-local), reports `0.5 + depth-weighted mean |af - 0.5|`.
@@ -368,8 +368,10 @@ impl VariancePrior {
     /// In the Welch-Satterthwaite df the prior is one component with `d0` df, not one per group: a
     /// gene that is more variable than the prior is so in both groups, so the errors add up.
     fn welch_t(self, [ctrl, case]: [GroupStat; 2]) -> (f64, f64) {
-        if self.d0 <= 0.0 && ctrl.df().min(case.df()) <= 0.0 {
-            return (0.0, 1.0); // a single sample and no prior: its variance is unknown
+        // The variance of a single sample is unknown, and the prior knows only the other group's: a
+        // noisier single sample would be called in half of its genes. `outrider` tests one sample.
+        if ctrl.df().min(case.df()) <= 0.0 {
+            return (0.0, 1.0);
         }
         let ((prior0, data0), (prior1, data1)) = (self.squared_se(ctrl), self.squared_se(case));
         let prior = prior0 + prior1;

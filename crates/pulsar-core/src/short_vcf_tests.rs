@@ -1,7 +1,8 @@
 use super::*;
 use crate::aligner::{IndexContig, VariantSplicedIndex};
 use crate::realign::RealignTier;
-use GenotypeCall::HomRef;
+use crate::short_vcf_genotype::triallelic_call;
+use GenotypeCall::{Het, HomAlt, HomRef};
 use KinshipRelation::{DuplicateOrMonozygotic, FirstDegree, Unrelated};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -232,7 +233,7 @@ fn oracle_counts(
             [(0u32, 0u8, 0u8); MAX_PACKED_READ_LEN],
             [(0, 0, 0); MAX_PACKED_READ_LEN],
         );
-        let mut ind = Vec::new();
+        let mut ind = MateIndels::default();
         let n1 = acc.collect_mate_bases(chroms, m1, (r1, q1), (&mut b1, &mut ind));
         let n2 = m2.map_or(0, |m| {
             acc.collect_mate_bases(chroms, &m, (r2, q2), (&mut b2, &mut ind))
@@ -281,9 +282,8 @@ fn oracle_finish(
         let mut rec = ShortVcfRecord::new((cid, pos, rb, ab), (rc, ac, dp), (gt, gq, pl), true);
         let other = (0..4).filter(|&i| ![rb, ab].contains(&b"ACGT"[i]));
         let third = other.max_by_key(|&i| counts[i]).unwrap();
-        let call = triallelic_call([rc, ac, counts[third]]);
-        if dp >= cfg.min_depth && counts[third] >= cfg.min_alt_count && call.0.has_second_alt() {
-            rec.set_second_alt(vec![b"ACGT"[third]], counts[third], call);
+        if dp >= cfg.min_depth {
+            rec.consider_second_alt(vec![b"ACGT"[third]], counts[third], cfg);
         }
         out.push(rec);
     }
@@ -369,7 +369,9 @@ fn denovo_memory_tracks_alt_sites_not_covered_bases() {
     // hashbrown: one control byte per slot on top of the `(key, value)` tuple.
     let old = oracle_counts(&acc, &chroms, &pairs).len();
     let old_bytes = old * (size_of::<((u8, u32), [u32; 4])>() + 1);
-    let new_bytes = acc.site_counts.entry_bytes() + acc.ref_deltas.entry_bytes();
+    let new_bytes = acc.site_counts.entry_bytes()
+        + acc.ref_deltas.entry_bytes()
+        + acc.span_deltas.entry_bytes();
     eprintln!("covered {old}: old {old_bytes} B, new {new_bytes} B");
     assert!(
         new_bytes * 3 < old_bytes,
@@ -418,13 +420,47 @@ fn compound_het_snv_is_one_multiallelic_record() {
     assert_eq!((f[0], f[1], f[2]), ("1/2", "58", "0,30,28"));
     let pl: Vec<u32> = f[4].split(',').map(|p| p.parse().unwrap()).collect();
     assert!(pl.len() == 6 && pl[4] == 0 && pl.iter().filter(|&&p| p >= 20).count() == 5);
-    // Errors do not make a site multi-allelic, and three real alleles are no call.
+    // Errors do not make a site multi-allelic; three real alleles are a row without a sure genotype.
     assert_eq!(site_record([0, 200, 0, 3], &cfg).unwrap().gt, HomAlt);
     assert_eq!(
         site_record([100, 100, 0, 4], &cfg).unwrap().second_alt,
         None
     );
-    assert_eq!(site_record([20, 10, 0, 10], &cfg), None);
+    let three = site_record([20, 10, 0, 10], &cfg).unwrap();
+    assert!(three.is_low_gq && three.gq == 0 && three.second_alt.is_some());
+}
+
+/// QR1: a minor third base never removes a clear variant. The model decides when it is listed: about
+/// 1 read in 9 next to a homozygous ALT, 1 in 3 next to a het.
+#[test]
+fn second_alt_needs_a_share_not_a_count() {
+    let cfg = ShortVcfConfig::default();
+    for (n, sites) in [
+        (20, [[0, 1, 0, 0], [1, 1, 0, 0]]),
+        (60, [[0, 1, 0, 0], [1, 1, 0, 0]]),
+        (200, [[0, 1, 0, 0], [1, 1, 0, 0]]),
+    ] {
+        for (site, (lo, hi)) in sites.iter().zip([(0.08, 0.16), (0.27, 0.36)]) {
+            let is_het = site[0]; // one of two alleles
+            let mut listed_at = None;
+            for third in 0..=(n >> 1) {
+                let mut counts = site.map(|c| c * ((n - third) >> is_het));
+                counts[3] = third;
+                let r = site_record(counts, &cfg).expect("clear variant");
+                assert_eq!(r.is_low_gq, r.gq < cfg.min_gq, "{counts:?}");
+                if r.second_alt.is_some() {
+                    listed_at.get_or_insert(f64::from(third) / f64::from(n));
+                }
+            }
+            let share = listed_at.expect("a real second ALT is listed");
+            assert!((lo..hi).contains(&share), "n {n} {site:?}: {share}");
+        }
+    }
+    // An uncertain zygosity is visible as such.
+    let r = site_record([3, 30, 0, 0], &cfg).unwrap();
+    assert!(r.is_low_gq && r.gq < 20);
+    let row = format_short_read_vcf(&[r], &[("chr1".into(), 400)], "S");
+    assert!(row.contains("##FILTER=<ID=LowGQ,") && row.contains("\tLowGQ\t"));
 }
 
 /// Two indels at one position: one record with a shared REF, `1/2`, `AD` summing to the depth.
@@ -433,8 +469,9 @@ fn compound_het_indels_are_one_multiallelic_record() {
     let cfg = ShortVcfConfig::default();
     let key = |r: &str, a: &str| (0u8, 90u32, r.as_bytes().to_vec(), a.as_bytes().to_vec());
     let (d3, d6, i2) = (key("TCCC", "T"), key("TCCCGCC", "T"), key("T", "TAA"));
-    let run = |keys: &[(&SrIndelKey, (u32, u32))], ins, del| {
-        let r = build_indel_site(&mut keys.to_vec(), (ins, del), &cfg)?;
+    // `(ALT fragments, those counted as spanning)` per indel, and all spanning fragments.
+    let run = |keys: &[(&SrIndelKey, (u32, i32))], spanning: i64| {
+        let r = build_indel_site(keys, (spanning, spanning), &cfg)?;
         let alt = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
         let ad = (
             r.ref_count,
@@ -452,22 +489,22 @@ fn compound_het_indels_are_one_multiallelic_record() {
         Some(("1/2", r.to_owned(), alts, (ad.0, ad.1, Some(ad.2))))
     };
     assert_eq!(
-        run(&[(&d3, (30, 0)), (&d6, (28, 0))], (58, 0), (0, 0)),
+        run(&[(&d3, (30, 30)), (&d6, (28, 28))], 58),
         tri("TCCCGCC", "TGCC", "T", (0, 30, 28))
     );
-    // All insertion fragments cover the base after the anchor, no deletion fragment does.
+    // QR5: insertion + deletion. Carriers of either are no REF, whether they span the site or not.
     assert_eq!(
-        run(&[(&i2, (30, 30)), (&d3, (28, 0))], (58, 0), (30, 0)),
+        run(&[(&i2, (30, 30)), (&d3, (28, 20))], 50),
         tri("TCCC", "TAACCC", "T", (0, 30, 28))
     );
     // Stutter next to a homozygous or heterozygous deletion does not add a record.
     let one = |r: &str, gt, ad: (u32, u32)| {
         Some((gt, r.to_owned(), ("T".to_owned(), None), (ad.0, ad.1, None)))
     };
-    let hom = [(&d3, (120, 0)), (&d6, (3, 0))];
-    assert_eq!(run(&hom, (123, 0), (0, 0)), one("TCCC", "1/1", (0, 120)));
-    let het = [(&d3, (30, 0)), (&d6, (3, 0))];
-    assert_eq!(run(&het, (63, 0), (30, 0)), one("TCCC", "0/1", (30, 30)));
+    let hom = [(&d3, (120, 100)), (&d6, (3, 3))];
+    assert_eq!(run(&hom, 103), one("TCCC", "1/1", (0, 120)));
+    let het = [(&d3, (30, 28)), (&d6, (3, 0))];
+    assert_eq!(run(&het, 58), one("TCCC", "0/1", (30, 30)));
 }
 
 /// A target site whose reads carry another ALT reports it instead of a confident `1/1` or `./.`.

@@ -146,6 +146,35 @@ fn normal(rng: &mut ChaCha8Rng) -> f64 {
     }
 }
 
+/// One case that is four times as variable as the ten controls, no gene changed: with the controls'
+/// variance as prior, about half of the genes had `p < 0.05`.
+#[test]
+fn a_group_of_one_sample_is_not_tested() {
+    let mut rng = ChaCha8Rng::seed_from_u64(47);
+    let mut sample = |sd: f64| -> Vec<GeneQuantRecord> {
+        (0..500)
+            .map(|g| {
+                let tpm = fmath::powf(2.0, 7.0 + sd * normal(&mut rng));
+                rec(&format!("G{g:05}"), 0, tpm, (0, 0), 1.0)
+            })
+            .collect()
+    };
+    let one = vec![sample(0.8)];
+    let ten: Vec<_> = (0..10).map(|_| sample(0.2)).collect();
+    for calls in [
+        compare_case_control_expression(&ten, &one),
+        compare_case_control_expression(&one, &ten),
+    ] {
+        assert_eq!(calls.len(), 500);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.p_value >= 1.0 && !c.is_significant_de)
+        );
+        assert!(calls.iter().any(|c| c.log2_fold_change.abs() > 1.0));
+    }
+}
+
 #[expect(clippy::cast_precision_loss, reason = "gene counts fit in f64")]
 /// `(share of null genes with p < 0.05, false discovery proportion, power)` at BH 5 %.
 fn simulate((n_ctrl, n_case): (usize, usize), sd: f64, seed: u64) -> (f64, f64, f64) {
@@ -204,13 +233,7 @@ fn simulate((n_ctrl, n_case): (usize, usize), sd: f64, seed: u64) -> (f64, f64, 
 
 #[test]
 fn case_control_null_is_calibrated_and_four_fold_shifts_are_found() {
-    let designs = [
-        ((3, 3), 0.4),
-        ((3, 3), 0.1),
-        ((5, 5), 0.6),
-        ((2, 10), 0.4),
-        ((1, 8), 0.4),
-    ];
+    let designs = [((3, 3), 0.4), ((3, 3), 0.1), ((5, 5), 0.6), ((2, 10), 0.4)];
     let res = designs.map(|(n, sd)| {
         // The FDR is a mean over experiments: one run of 150 shifted genes is too noisy.
         let runs = [42, 43, 44, 45, 46].map(|seed| simulate(n, sd, seed));
@@ -223,7 +246,7 @@ fn case_control_null_is_calibrated_and_four_fold_shifts_are_found() {
         r
     });
     for (((n, sd), (null_rate, fdp, power)), min_power) in
-        designs.iter().zip(res).zip([0.9, 0.95, 0.85, 0.9, 0.5])
+        designs.iter().zip(res).zip([0.9, 0.95, 0.85, 0.9])
     {
         assert!(
             (0.04..=0.06).contains(&null_rate),

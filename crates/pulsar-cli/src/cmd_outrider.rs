@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
-    FdrMethod, OutriderConfig, OutriderNull, auto_nb_ae_latent_q,
+    FdrMethod, OutriderConfig, OutriderNull, OutriderScreen, auto_nb_ae_latent_q,
     detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
 use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::write_output;
 
-use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err};
+use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err, stands_apart_message};
 use crate::{CliError, next_arg_path, next_parsed};
 
 /// Parsed `pulsar outrider` arguments.
@@ -239,15 +239,58 @@ fn load_cohort(a: &OutriderArgs) -> Result<Vec<Vec<GeneQuantRecord>>, CliError> 
     Ok(cohort)
 }
 
-/// Warn when too few samples are left without the aberrant ones.
+/// `<out>.aberrant.tsv`: failed samples without calls (`calls = removed`) and samples whose profile
+/// no other sample shares, whose calls stay in the table (`kept`), by sample.
+fn aberrant_table(names: &[(String, PathBuf)], screen: &OutriderScreen) -> String {
+    let mut rows: Vec<(usize, &str)> = (screen.aberrant.iter())
+        .map(|&s| {
+            let empty = screen.no_reads.contains(&s);
+            (
+                s,
+                if empty {
+                    "NO_READS\tremoved"
+                } else {
+                    "MANY_OUTLIERS\tremoved"
+                },
+            )
+        })
+        .collect();
+    let apart = screen.standing_apart.iter().flatten();
+    rows.extend(apart.map(|&s| (s, "STANDS_APART\tkept")));
+    rows.sort_unstable();
+    let mut out = String::from("sample\treason\tcalls\n");
+    for (s, state) in rows {
+        let _ = writeln!(
+            out,
+            "{}\t{state}",
+            names.get(s).map_or("?", |x| x.0.as_str())
+        );
+    }
+    out
+}
+
+/// Name every aberrant sample, and warn when too few samples are left without the removed ones.
 #[expect(clippy::print_stderr, reason = "user-facing warning")]
-fn warn_aberrant(a: &OutriderArgs, aberrant: &[usize]) {
-    let left = a.samples.len() - aberrant.len();
+fn warn_aberrant(a: &OutriderArgs, screen: &OutriderScreen) {
+    let name = |s: &usize| a.samples.get(*s).map_or("?", |x| x.0.as_str());
+    for s in &screen.aberrant {
+        let why = if screen.no_reads.contains(s) {
+            "has no reads in the tested genes"
+        } else {
+            "has outliers in too many genes, so it probably failed; its calls are removed"
+        };
+        eprintln!("pulsar outrider: warning: sample '{}' {why}", name(s));
+    }
+    for group in &screen.standing_apart {
+        let names: Vec<&str> = group.iter().map(name).collect();
+        eprintln!("pulsar outrider: warning: {}", stands_apart_message(&names));
+    }
+    let left = a.samples.len() - screen.aberrant.len();
     if left < MIN_COHORT {
         eprintln!(
             "pulsar outrider: warning: {} aberrant samples (see {}.aberrant.tsv) leave only {left} \
              of >= {MIN_COHORT} needed samples; missing calls are not evidence of normal expression",
-            aberrant.len(),
+            screen.aberrant.len(),
             a.out.display()
         );
     }
@@ -267,11 +310,11 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
         cfg.min_abs_log2_fc = 0.0;
     }
     let q_line = resolve_latent_q(&cohort, &mut cfg);
-    let (calls, aberrant) = detect_outliers_and_aberrant_samples(&cohort, &[], &cfg);
+    let screen = detect_outliers_and_aberrant_samples(&cohort, &[], &cfg);
     let mut out = String::from(
         "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled\n",
     );
-    for c in &calls {
+    for c in &screen.calls {
         let name = a.samples.get(c.sample_idx).map_or("?", |s| s.0.as_str());
         let _ = writeln!(
             out,
@@ -288,14 +331,9 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
         );
     }
     write_table(&a.out, out)?;
-    warn_aberrant(a, &aberrant);
-    // Aberrant samples (no gene calls; excluded from the fit): `<out>.aberrant.tsv`.
-    let mut bad = String::from("sample\n");
-    for s in aberrant {
-        let _ = writeln!(bad, "{}", a.samples.get(s).map_or("?", |x| x.0.as_str()));
-    }
+    warn_aberrant(a, &screen);
     if let Some(path) = extra_table(&a.out, ".aberrant.tsv") {
-        write_table(&path, bad)?;
+        write_table(&path, aberrant_table(&a.samples, &screen))?;
     }
     // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
     if let Some(line) = q_line

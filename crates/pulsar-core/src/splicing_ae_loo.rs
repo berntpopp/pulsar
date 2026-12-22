@@ -17,6 +17,9 @@
 //! `-0.5 ln det(X'WX)` for the fitted mean. The tested `rho` is the posterior mean of `rho` plus
 //! `mu (1 - mu) x'(X'WX)^-1 x`: the beta-binomial variance is linear in `rho`, so this matches the
 //! predictive variance of the held-out cell, uncertainty of `rho` and of the mean included.
+//!
+//! The background cannot show which distribution its over-dispersion has, so the tested `p` is the
+//! larger one of this beta-binomial and of a normal on the logit scale (`splicing_ae_logit`).
 
 use rayon::prelude::*;
 
@@ -26,6 +29,7 @@ use crate::outrider_ae::{MAX_Q, RIDGE, dot};
 use crate::outrider_null::digamma;
 use crate::splicing::{logistic, solve_ridge_qxq};
 use crate::splicing_ae::{BbAeFit, JunctionCounts, cell_p};
+use crate::splicing_ae_logit::LogitSpread;
 
 const DIM: usize = MAX_Q + 1;
 type Mat = [[f64; DIM]; DIM];
@@ -111,12 +115,13 @@ impl JunctionFit<'_> {
     }
 }
 
-/// Mean and predictive `rho` of one cell, fitted without it.
+/// Mean, predictive `rho` and `p` of one cell, fitted without it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct HeldOut {
     pub sample: usize,
     pub mu: f64,
     pub rho: f64,
+    pub p: f64,
 }
 
 fn theta(ln_rho: f64) -> f64 {
@@ -368,13 +373,19 @@ fn held_out(
     let mut x = [0.0; DIM];
     x[..q].copy_from_slice(&latent[sample]);
     x[q] = 1.0;
-    let info = fit.info(&beta, &fit.cells(&beta), theta(ln_rho));
+    let (cells, disp) = (fit.cells(&beta), theta(ln_rho));
+    let info = fit.info(&beta, &cells, disp);
     let var = dot(&x[..=q], &solve_ridge_qxq(info, x, q + 1)[..=q]);
-    HeldOut {
-        sample,
-        mu,
-        rho: (rho + mu * (1.0 - mu) * var).min(0.99),
+    let rho = (rho + mu * (1.0 - mu) * var).min(0.99);
+    let reads = (junction.k[sample], junction.n[sample]);
+    let mut p = cell_p(reads.0, reads.1, mu, rho);
+    if p <= SCREEN_P {
+        let leverage = var * weight(reads.1, mu, disp);
+        let logit_p = LogitSpread::fit(&cells, q + 1)
+            .map_or(0.0, |spread| spread.two_sided_p(reads, mu, leverage));
+        p = p.max(logit_p);
     }
+    HeldOut { sample, mu, rho, p }
 }
 
 /// Likelihood of `ln rho` on the prior grid (maximum 1) at the in-sample means, Cox-Reid adjusted
@@ -478,10 +489,7 @@ fn mu_without(psi: f64, mu: f64, leverage: f64) -> f64 {
 
 /// The cohort whose unusual cells are refitted.
 pub(crate) struct HeldOutCohort<'a> {
-    /// Counts of the fitted samples (samples outside the fit are uncovered).
     pub counts: &'a JunctionCounts,
-    /// Samples outside the fit and their `(k, n)` per junction.
-    pub left_out: Vec<(usize, &'a Vec<(f64, f64)>)>,
     pub fit: &'a BbAeFit,
     pub min_n: f64,
 }
@@ -512,8 +520,7 @@ impl HeldOutCohort<'_> {
                 let (leverage, rho) = (j.leverages(latent), j.rho.min(max_rho));
                 (0..n_reported)
                     .filter(|&s| {
-                        let col = self.left_out.iter().find(|l| l.0 == s);
-                        let (k, n) = col.map_or((j.k[s], j.n[s]), |l| l.1[i]);
+                        let (k, n) = (j.k[s], j.n[s]);
                         n >= self.min_n && {
                             let (mu, lev) = (self.fit.mu(i, s), leverage[s]);
                             lev > SCREEN_LEVERAGE

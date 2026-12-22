@@ -20,6 +20,7 @@ mod quant_diff;
 mod realign;
 mod short_overhang;
 mod short_vcf;
+mod short_vcf_indel_depth;
 mod splicing;
 mod splicing_cohort;
 
