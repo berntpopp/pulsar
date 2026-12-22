@@ -52,7 +52,7 @@ impl ReadEnd {
     /// Whether two ends that lie apart are one locus, given that the rest of the read lies in one
     /// place. A read ending a few bases past a junction fits the next exon and the intron. Blocks in
     /// two different exons are two loci, unless they are too short to call any junction, or
-    /// `unequal`: one of the two needs more edits.
+    /// `unequal`: one of the two needs more edits or clips more of the read.
     fn same_locus(self, other: Self, unequal: bool) -> bool {
         self.bp().min(other.bp()) <= SAME_LOCUS_SLACK
             && (unequal
@@ -70,8 +70,8 @@ pub(crate) fn same_locus(a: &MateAlignment, b: &MateAlignment) -> bool {
         near(a.start_pos(), b.start_pos()),
         near(a.end_pos(), b.end_pos()),
     );
-    let one_end =
-        |left| ReadEnd::of(a, left).same_locus(ReadEnd::of(b, left), a.core_edits != b.core_edits);
+    let unequal = (a.core_edits, a.soft_clipped) != (b.core_edits, b.soft_clipped);
+    let one_end = |left| ReadEnd::of(a, left).same_locus(ReadEnd::of(b, left), unequal);
     (a.chrom_id, a.is_rc) == (b.chrom_id, b.is_rc)
         && match (start, end) {
             (true, true) => true,
@@ -102,7 +102,8 @@ impl BestMateTracker {
     }
 
     /// Add one candidate. Among equal scores the one that is proper with `anchor` is reported, then
-    /// the one with fewer edits: an exact novel junction before a known one with an insertion.
+    /// the one that explains more of the read: an exact novel junction before a known one with an
+    /// insertion or a clip.
     pub(crate) fn observe(
         &mut self,
         mut cand: MateAlignment,
@@ -131,7 +132,8 @@ impl BestMateTracker {
         let max_intron = cfg.max_intron_len as usize;
         let rank = |m: &MateAlignment| {
             let proper = anchor.is_some_and(|a| a.is_proper_pair_with_max(m, max_intron));
-            (proper, core::cmp::Reverse(m.core_edits))
+            let unexplained = u16::from(m.core_edits) + m.soft_clipped;
+            (proper, core::cmp::Reverse(unexplained))
         };
         let swap = cmp.is_eq() && rank(&cand) > rank(&cur);
         let add = if same { 0 } else { cand.nh };
@@ -297,6 +299,19 @@ mod tests {
                 (1_000, 0, 1),
                 "{cands:?}"
             );
+        }
+    }
+
+    /// `8M1640N92M` at a novel skip and `2S6M390N92M` at the known junction score the same: the read
+    /// is not a copy of the one that has to clip it.
+    #[test]
+    fn exact_novel_junction_beats_a_known_one_with_a_clip() {
+        let novel = mate(&[(9_452, 9_460), (11_100, 11_192)], 0, false);
+        let mut known = mate(&[(10_704, 10_710), (11_100, 11_192)], 0, false);
+        (known.r_start, known.soft_clipped) = (2, 2);
+        for cands in [[novel, known], [known, novel]] {
+            let best = observe_all(&cands, None);
+            assert_eq!((best.start_pos(), best.nh), (9_452, 1), "{cands:?}");
         }
     }
 
