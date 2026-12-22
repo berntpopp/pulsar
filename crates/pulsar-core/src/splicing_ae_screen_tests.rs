@@ -1,6 +1,10 @@
 use super::*;
-use crate::splicing::{PackedJunctionKey, SpliceStrand};
-use crate::splicing_ae::tests::cohort;
+use crate::fmath;
+use crate::outrider_qsel::std_normal;
+use crate::splicing::{PackedJunctionKey, SpliceStrand, logistic};
+use crate::splicing_ae::tests::{cohort, polya};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 
 #[test]
 fn expression_filter_needs_one_deep_sample_and_a_covered_quartile() {
@@ -135,6 +139,58 @@ fn held_out_p_values_stay_calibrated_without_outliers() {
     for (cut, limit) in [(0.05, 1.1), (0.01, 1.2), (1e-3, 1.7)] {
         let rate = p.iter().filter(|&&v| v <= cut).count() as f64 / p.len() as f64;
         assert!(rate <= limit * cut, "null P(p <= {cut}) = {rate}");
+    }
+}
+
+/// Outlier-free cohort of 100 samples: share of each junction uniform in 2 % to 98 %, 30 to 300 reads,
+/// `ln rho ~ N(ln 0.01, 1)`. The over-dispersion is beta-binomial, or normal on the logit scale with
+/// the same variance of the share.
+fn null_cohort(junctions: usize, logit_normal: bool, seed: u64) -> JunctionCounts {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut c = JunctionCounts::default();
+    for _ in 0..junctions {
+        let share: f64 = rng.gen_range(0.02..0.98);
+        let rho = (0.01 * fmath::exp(std_normal(&mut rng))).min(0.3);
+        let (var, eta) = (share * (1.0 - share), fmath::ln(share / (1.0 - share)));
+        let sd = (rho / var).sqrt().min(1.5);
+        let (k, n) = (0..100)
+            .map(|_| {
+                let reads: u32 = rng.gen_range(30..300);
+                let (mu, t) = if logit_normal {
+                    (logistic(eta + sd * std_normal(&mut rng)), 1e9)
+                } else {
+                    (share, (1.0 - rho) / rho)
+                };
+                let k = polya(&mut rng, reads, mu * t, (1.0 - mu) * t);
+                (k, f64::from(reads))
+            })
+            .unzip();
+        c.k.push(k);
+        c.n.push(n);
+    }
+    c
+}
+
+/// The tail that FDR calls live on, whichever family the over-dispersion has: at most 1.5 times
+/// nominal at `1e-4`.
+#[test]
+#[expect(clippy::cast_precision_loss, reason = "cell counts fit in f64")]
+fn far_tail_of_the_held_out_p_values_is_calibrated_for_two_families() {
+    for logit_normal in [false, true] {
+        let rows = rows_of(&null_cohort(1_000, logit_normal, 1));
+        // No search for `q`: it takes most of the time.
+        let ae = SpliceAeConfig {
+            latent_q: Some(1),
+            ..SpliceAeConfig::default()
+        };
+        let res = screen_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 100);
+        let cells = res.cells.len();
+        let hits = res.cells.iter().filter(|x| x.p_value <= 1e-4).count();
+        let rate = hits as f64 / cells as f64;
+        assert!(
+            cells > 90_000 && rate <= 1.5e-4,
+            "logit-normal {logit_normal}: P(p <= 1e-4) = {rate} ({hits} of {cells})"
+        );
     }
 }
 

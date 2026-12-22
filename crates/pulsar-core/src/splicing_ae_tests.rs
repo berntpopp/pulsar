@@ -5,7 +5,7 @@ use super::*;
 use crate::stats::beta_binomial_log_pmf;
 
 /// Beta-binomial draw by the Polya urn (`a` white, `b` black balls, one ball added per draw).
-fn polya(rng: &mut ChaCha8Rng, draws: u32, white: f64, black: f64) -> f64 {
+pub(crate) fn polya(rng: &mut ChaCha8Rng, draws: u32, white: f64, black: f64) -> f64 {
     let (mut urn_white, mut urn, mut hits) = (white, white + black, 0.0);
     for _ in 0..draws {
         if rng.r#gen::<f64>() * urn < urn_white {

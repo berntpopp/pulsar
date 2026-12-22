@@ -17,6 +17,9 @@
 //! `-0.5 ln det(X'WX)` for the fitted mean. The tested `rho` is the posterior mean of `rho` plus
 //! `mu (1 - mu) x'(X'WX)^-1 x`: the beta-binomial variance is linear in `rho`, so this matches the
 //! predictive variance of the held-out cell, uncertainty of `rho` and of the mean included.
+//!
+//! The background cannot show which distribution its over-dispersion has, so the tested `p` is the
+//! larger one of this beta-binomial and of a normal on the logit scale (`splicing_ae_logit`).
 
 use rayon::prelude::*;
 
@@ -26,6 +29,7 @@ use crate::outrider_ae::{MAX_Q, RIDGE, dot};
 use crate::outrider_null::digamma;
 use crate::splicing::{logistic, solve_ridge_qxq};
 use crate::splicing_ae::{BbAeFit, JunctionCounts, cell_p};
+use crate::splicing_ae_logit::LogitSpread;
 
 const DIM: usize = MAX_Q + 1;
 type Mat = [[f64; DIM]; DIM];
@@ -374,7 +378,13 @@ fn held_out(
     let var = dot(&x[..=q], &solve_ridge_qxq(info, x, q + 1)[..=q]);
     let rho = (rho + mu * (1.0 - mu) * var).min(0.99);
     let (k, n) = (junction.k[sample], junction.n[sample]);
-    let p = cell_p(k, n, mu, rho);
+    let mut p = cell_p(k, n, mu, rho);
+    if p <= SCREEN_P {
+        let leverage = var * weight(n, mu, t);
+        let logit_p =
+            LogitSpread::fit(&cells, q + 1).map_or(0.0, |s| s.two_sided_p((k, n), mu, leverage));
+        p = p.max(logit_p);
+    }
     HeldOut { sample, mu, rho, p }
 }
 
