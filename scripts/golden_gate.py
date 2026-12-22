@@ -156,7 +156,7 @@ def steps() -> list[Step]:
     fus = ("--fasta", "{data}/fus.fa", "--gtf", "{data}/fus.gtf")
     tables = {"fraser": "tsv", "counts": "tsv", "exon-counts": "tsv", "ir": "tsv", "dog": "tsv"}
     sr_outputs = {"sam": "sam", "vcf": "vcf", **tables, "bedgraph": "bedgraph", "qc": "qc"}
-    long_outputs = {"sam": "sam", "phased-vcf": "vcf"}  # the fixture reads support no ASJ row; `_sim` does
+    long_outputs = {"sam": "sam", "phased-vcf": "vcf", "asj": "tsv"}
     ase = ("--library-strand", "forward", "--ase-overlap", "all", "--count-ambiguous", "drop",
            "--count-multimappers", "unique", "--rg", "@RG\\tID:g\\tSM:GOLD")  # fmt: skip
     out = [
@@ -175,9 +175,10 @@ def steps() -> list[Step]:
     for preset in ("ont-cdna", "ont-drna", "hifi"):
         name = preset.replace("-", "_")
         if preset != "ont-drna":
-            out.append(align_step(name, preset, ("--long", f"{{golden}}/{preset}/R1.fq.gz"), long_outputs))
-        out.append(align_step(f"{name}_sim", preset, ("--long", "{data}/sim_long.fq"),
-                              {**long_outputs, "asj": "tsv"}))  # fmt: skip
+            # The ONT fixture reads support no ASJ row; `ont_cdna_sim` covers that output.
+            fixture = {k: v for k, v in long_outputs.items() if k != "asj" or preset == "hifi"}
+            out.append(align_step(name, preset, ("--long", f"{{golden}}/{preset}/R1.fq.gz"), fixture))
+        out.append(align_step(f"{name}_sim", preset, ("--long", "{data}/sim_long.fq"), long_outputs))
         out.append(align_step(f"{name}_fusion", preset, ("--long", "{data}/fus_long.fq"),
                               {"sam": "sam", "fusions": "tsv"}, *fus))  # fmt: skip
     out.append(align_step("sr_fusion", "sr", ("--pair", "{data}/fus_R1.fq", "{data}/fus_R2.fq"),
