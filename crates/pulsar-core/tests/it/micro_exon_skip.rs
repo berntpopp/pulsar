@@ -337,3 +337,35 @@ fn variant_at_an_exon_edge_is_not_an_exon_skip() {
     // Three bases of random sequence may move the skip to two other canonical sites.
     assert!(other * 1_000 < n, "{other} of {n} elsewhere");
 }
+
+/// A 61-66 bp fragment, the rest adapter, with up to 4 bp in the neighbouring exon: those are clipped,
+/// and the read stays mapped although the longer clip alone would cost more than its edits may.
+#[test]
+fn short_fragments_with_a_stub_stay_mapped() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5354_5542);
+    let s = sim(100);
+    for (i, g) in s.genes.iter().enumerate() {
+        for (n, len) in (0..=4).flat_map(|n| (61..=66).map(move |len| (n, len))) {
+            let junk: Vec<u8> = (len..LEN).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            let r = [
+                &junk[..],
+                &s.seq[g[0].1 - n..g[0].1],
+                &s.seq[g[1].0..g[1].0 + len - n],
+            ]
+            .concat();
+            let l = [
+                &s.seq[g[1].1 + n - len..g[1].1],
+                &s.seq[g[2].0..g[2].0 + n],
+                &junk,
+            ]
+            .concat();
+            for r in [r, l] {
+                let m = align(&s, &r, i % 3 == 0);
+                assert!(
+                    usize::from(m.soft_clipped) <= LEN - len + n,
+                    "gene {i}, {n} of {len}: {m:?}"
+                );
+            }
+        }
+    }
+}

@@ -104,11 +104,10 @@ pub(crate) fn verify_virtual_candidate(
     let core = find_xdrop_core(err_words, &read.hq_mask, m, usize::from(anchor_r));
     let capped = cap_blocks(&win.segments, diag, core);
     let (l, r) = drop_clipped_stubs(&ctx, (diag, diag), capped);
-    let aligned = if capped == core { (l, r) } else { core };
     if r > l && (r - l) >= 28 && (r - l) * 2 >= non_lq {
         let core_ed = count_range_ones(err_words, l, r);
         if ((l, r) == (0, m) || core_ed * 8 <= (r - l))
-            && let Some(c) = build_ungapped(&ctx, diag, ((l, r), aligned), &words)
+            && let Some(c) = build_ungapped(&ctx, diag, ((l, r), core), &words)
         {
             update_best_mate(&mut best, c);
         }
@@ -168,8 +167,8 @@ fn cap_blocks(segs: &[TemplateExonSeg], diag: i32, range: (usize, usize)) -> (us
         .unwrap_or(range)
 }
 
-/// Build the ungapped alignment of `range`, a part of the `aligned` range that a mate can hold. The
-/// aligned bases beyond it are clipped and scored as a clip, but they are no reason to reject the
+/// Build the ungapped alignment of `range`, a part of the `aligned` range that a mate can hold and
+/// without 1-4 bp stubs next to a clip. The aligned bases beyond it are clipped and scored as a clip, but they are no reason to reject the
 /// read: against the edit budget only their mismatches count.
 fn build_ungapped(
     ctx: &VirtualCtx<'_>,
