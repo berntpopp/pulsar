@@ -15,7 +15,7 @@ use std::path::Path;
 use pulsar_core::index::rayon::prelude::*;
 
 use crate::bam_merge::{Group, merge_runs};
-use crate::bam_min::{
+use crate::bam_write::{
     BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record, record_position,
 };
 use crate::error::IoError;

@@ -4,6 +4,7 @@
 mod bam_merge;
 pub mod bam_min;
 pub mod bam_sort;
+mod bam_write;
 pub mod cram;
 mod cram_check;
 pub mod cram_sort;
