@@ -23,7 +23,7 @@ use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-pub use crate::custom_bench::{
+pub use crate::short_align::{
     CustomGenomeBenchReport, CustomGenomeBenchSpec, run_custom_genome_benchmark,
 };
 use crate::truth_eval::{

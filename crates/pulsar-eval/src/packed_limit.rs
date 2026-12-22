@@ -11,8 +11,8 @@ use pulsar_io::error::IoError;
 use pulsar_io::fastq::read_long_fastq;
 
 use crate::FastqPair;
-use crate::custom_bench::{CustomGenomeBenchSpec, fastq_inputs};
 use crate::real_data::EvalError;
+use crate::short_align::{CustomGenomeBenchSpec, fastq_inputs};
 
 /// Records of each FASTQ checked before the run.
 const PEEK: usize = 1_000;

@@ -20,12 +20,12 @@ use pulsar_core::seq_flat::FlatSeqStore;
 use pulsar_core::splice_refine::{
     FusionCandidate, detect_fusions_and_circrna_store, refine_long_alignments_store,
 };
-use pulsar_eval::custom_bench::OutputDigests;
 use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
 use pulsar_eval::packed_limit::RefusedOutputs;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
+use pulsar_eval::short_align::OutputDigests;
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, extract_rg_sample, format_sam_header_with_rg_and_cl};

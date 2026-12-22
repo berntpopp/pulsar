@@ -1,4 +1,4 @@
-//! Integration and unit tests for `pulsar-eval` (`cohort_screen`, `h9_*`, `custom_bench`).
+//! Integration and unit tests for `pulsar-eval` (`cohort_screen`, `h9_*`, `short_align`).
 
 mod binning;
 mod dense_index;

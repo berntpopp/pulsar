@@ -24,7 +24,6 @@ use crate::real_data::{EvalError, build_chrom_lookup, check_exists, is_primary_c
 
 pub mod callable_bed;
 pub mod cohort_screen;
-pub mod custom_bench;
 pub mod fusion_annot;
 pub mod h9_cohort;
 pub mod h9_giab;
@@ -37,6 +36,7 @@ pub mod packed_limit;
 pub mod phasing_eval;
 mod pidx_check;
 pub mod real_data;
+pub mod short_align;
 pub mod smoke;
 mod smoke_realign_splice;
 pub mod sr_fusion;
