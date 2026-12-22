@@ -21,6 +21,8 @@ pub(crate) const MAX_CLIP_REACH: u32 = 32;
 const MIN_CLIP: usize = 6;
 /// Clipped bases next to the alignment that show a poly(A) tail.
 const TAIL_BASES: usize = 12;
+/// Equal bases in a row whose number reads may get wrong by more than one.
+const MIN_HOMOPOLYMER: usize = 3;
 /// Reads whose clips or introns start within this many bases of each other share the place:
 /// chance matches of the clipped bases move the end of an alignment by a base or two.
 const SAME_PLACE: i64 = 3;
@@ -67,6 +69,8 @@ struct Repeated {
     reads: u32,
     /// Those that were counted as ALT reads.
     as_alt: u32,
+    /// Length of the run of equal bases that is one base shorter or longer than in ALT.
+    run: u32,
 }
 
 /// Reads of the best supported kinds of [`Rivals`].
@@ -162,26 +166,75 @@ impl Rivals {
         let top = top.filter(|t| count(t.len()) > self.exact_alt);
         let alt = top.and_then(<[_]>::first).map_or(alt, Vec::as_slice);
         self.windows.sort_unstable();
-        let costs = self.windows.iter().map(|w| edit_cost(&w.0, alt, EDIT));
-        let costs: Vec<usize> = costs.collect();
-        [true, false].map(|slip| {
-            let is_slip = |w: &[u8]| edit_cost(w, alt, EDIT) == EDIT && w.len() != alt.len();
+        let repeated = |is_slip_class: bool| {
             let runs = self.windows.chunk_by(|a, b| a.0 == b.0);
-            let runs = runs.filter(|r| r.len() > 1 && is_slip(&r[0].0) == slip);
-            let Some((seq, _)) = most_frequent(runs).and_then(<[_]>::first) else {
-                return Repeated::default();
-            };
-            // The reads of a haplotype that have errors of their own belong to it as well.
-            let mut out = Repeated::default();
-            for ((w, as_alt), &cost) in self.windows.iter().zip(&costs) {
-                if edit_cost(w, seq, EDIT) < cost {
-                    out.reads += 1;
-                    out.as_alt += u32::from(*as_alt);
-                }
-            }
-            out
-        })
+            let runs = runs.filter(|r| r.len() > 1);
+            runs.filter(move |r| is_slip(&r[0].0, alt) == is_slip_class)
+        };
+        let first = |r: &[(Vec<u8>, bool)]| r.first().map(|w| w.0.clone());
+        let Some(slip) = most_frequent(repeated(true)).and_then(first) else {
+            let seq = most_frequent(repeated(false)).and_then(first);
+            let sequence = seq.map(|s| self.reads_of(&s, &[alt]));
+            return [Repeated::default(), sequence.unwrap_or_default()];
+        };
+        let run = changed_run(&slip, alt);
+        // A read of ALT that slipped and has another error is no read of another sequence.
+        let mut known = vec![alt];
+        known.extend(repeated(true).filter_map(|r| r.first().map(|w| w.0.as_slice())));
+        let seq = most_frequent(repeated(false)).and_then(first);
+        let sequence = seq.map(|s| self.reads_of(&s, &known));
+        let slip = Repeated {
+            run,
+            ..self.reads_of(&slip, &[alt])
+        };
+        [slip, sequence.unwrap_or_default()]
     }
+
+    /// The reads of a haplotype `seq`, also those with errors of their own: all that are nearer to
+    /// it than to every sequence in `known`.
+    fn reads_of(&self, seq: &[u8], known: &[&[u8]]) -> Repeated {
+        let mut out = Repeated::default();
+        for (w, as_alt) in &self.windows {
+            let cost = edit_cost(w, seq, EDIT);
+            if known.iter().all(|k| cost < edit_cost(w, k, EDIT)) {
+                out.reads += 1;
+                out.as_alt += u32::from(*as_alt);
+            }
+        }
+        out
+    }
+}
+
+/// `true` when `w` is `alt` with one base more or less, or with another length of one homopolymer.
+fn is_slip(w: &[u8], alt: &[u8]) -> bool {
+    if w.len() == alt.len() {
+        return false;
+    }
+    let same_base = |a: &u8, b: &u8| a.eq_ignore_ascii_case(b);
+    let runs = |s: &[u8]| -> Vec<(u8, usize)> {
+        let runs = s.chunk_by(same_base);
+        runs.filter_map(|r| Some((r.first()?.to_ascii_uppercase(), r.len())))
+            .collect()
+    };
+    let (a, b) = (runs(w), runs(alt));
+    let changed = || a.iter().zip(&b).filter(|(x, y)| x != y);
+    let is_run_length = a.len() == b.len()
+        && changed().count() == 1
+        && changed().all(|(x, y)| x.0 == y.0 && x.1.max(y.1) >= MIN_HOMOPOLYMER);
+    is_run_length || edit_cost(w, alt, EDIT) == EDIT
+}
+
+/// Length of the run of equal bases that is longer in one of `a` and `b`, in that one.
+fn changed_run(a: &[u8], b: &[u8]) -> u32 {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let same = |(x, y): &(&u8, &u8)| x.eq_ignore_ascii_case(y);
+    let at = short.iter().zip(long).take_while(same).count();
+    let Some((before, after)) = long.split_at_checked(at) else {
+        return 0;
+    };
+    let is_base = |b: &&u8| after.first().is_some_and(|x| x.eq_ignore_ascii_case(b));
+    let left = before.iter().rev().take_while(is_base).count();
+    count(left + after.iter().take_while(is_base).count())
 }
 
 /// The longest run, the first one of several.
@@ -200,12 +253,35 @@ impl RivalCounts {
     /// `true` when one kind of other read recurs too often beside `alt` ALT reads to come from
     /// anything but a second haplotype.
     pub(crate) fn second_haplotype(&self, alt: u32, model: &HomModel) -> bool {
+        self.differs(alt, model) || self.beyond_slips(alt, model) > 0
+    }
+
+    /// `true` when more recurs than a sequence that read errors often make from ALT.
+    fn differs(&self, alt: u32, model: &HomModel) -> bool {
         let shape = self.length.max(self.gap).max(self.clip);
         let recurs = |n: u32| n >= MIN_RECURRING;
-        let (seq, slip) = (self.sequence, self.slip);
+        let seq = self.sequence;
         (recurs(shape) && model.is_second_allele(shape, alt))
             || (recurs(seq.reads) && model.is_second_allele(seq.reads, seq.other_alt(alt)))
-            || (recurs(slip.reads) && !model.is_indel_error(slip.reads, slip.other_alt(alt)))
+    }
+
+    /// Phred evidence that the slips are a haplotype.
+    fn beyond_slips(&self, alt: u32, model: &HomModel) -> u8 {
+        let slip = self.slip;
+        if slip.reads < MIN_RECURRING {
+            return 0;
+        }
+        model.beyond_indel_error((slip.reads, slip.other_alt(alt)), slip.run)
+    }
+
+    /// Phred quality of a heterozygous call against the second haplotype, `gq` if that is certain.
+    /// If only an inserted or deleted base tells it from ALT, it may still be read errors.
+    pub(crate) fn het_gq(&self, (gq, alt): (u8, u32), model: &HomModel) -> u8 {
+        if self.differs(alt, model) {
+            gq
+        } else {
+            gq.min(self.beyond_slips(alt, model).max(1))
+        }
     }
 
     /// Phred quality of a homozygous call given these reads, `gq` without them.
@@ -217,7 +293,7 @@ impl RivalCounts {
         let shared = |n: u32, quality: u8| if n > 1 { quality } else { gq };
         let of_shape = shared(shape, model.hom_gq(shape, alt));
         let of_seq = shared(seq.reads, model.hom_gq(seq.reads, seq.other_alt(alt)));
-        let of_slip = model.near_error_gq(slip.reads, slip.other_alt(alt));
+        let of_slip = model.near_error_gq((slip.reads, slip.other_alt(alt)), slip.run);
         let of_slip = shared(slip.reads, of_slip);
         gq.min(of_shape).min(of_seq).min(of_slip)
     }
@@ -466,7 +542,31 @@ mod tests {
         reads.extend([&b"ACGTCGTA"[..], b"ACGTCGTA", b"ACGTCGTT"]);
         let got = tally(&reads);
         assert_eq!((got.sequence.reads, got.slip.reads), (4, 3));
+        assert_eq!(got.slip.run, 1);
         reads.reverse();
         assert_eq!(tally(&reads), got);
+        // One A of four is missing, and one of three is doubled.
+        for (a, b, run) in [
+            (&b"CTAAACCC"[..], &b"CTAAAACCC"[..], 4),
+            (b"TGGGC", b"TGGGGC", 4),
+        ] {
+            assert_eq!((changed_run(a, b), changed_run(b, a)), (run, run));
+        }
+        assert_eq!(changed_run(b"ACGT", b"ACGTT"), 2);
+        // Reads that lost two bases of the run, or one and have another error, are slips as well.
+        let mut rivals = Rivals::default();
+        for w in [
+            "CTAAACCCT",
+            "CTAAACCCT",
+            "CTAACCCT",
+            "CTAACCCT",
+            "CTAAACGCT",
+            "CTAAACGCT",
+        ] {
+            rivals.add_window(w.as_bytes(), 10, false);
+        }
+        let got = rivals.counts(b"CTAAAACCCT");
+        assert_eq!((got.slip.reads, got.slip.run), (6, 4));
+        assert_eq!(got.sequence.reads, 2);
     }
 }

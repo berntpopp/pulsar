@@ -116,6 +116,13 @@ impl HomEvidence {
             && (self.rivals).is_none_or(|r| !r.second_haplotype(self.alt, model))
     }
 
+    /// Phred quality of a heterozygous call, `gq` by its read counts.
+    fn het_gq(&self, gq: u8, model: &HomModel) -> u8 {
+        // Reads of another allele that was compared itself need no further evidence.
+        let rivals = self.rivals.filter(|_| model.supports(self.other, self.alt));
+        rivals.map_or(gq, |r| r.het_gq((gq, self.alt), model))
+    }
+
     fn hom_gq(&self, model: &HomModel) -> u8 {
         let gq = model.hom_gq(self.other, self.alt);
         self.rivals.map_or(gq, |r| r.hom_gq((gq, self.alt), model))
@@ -267,6 +274,10 @@ pub(crate) fn genotype_indel_candidate(
     if !hom_alt && (gq < 12 || af > cfg.max_af) {
         return None;
     }
+    let gq = match evidence {
+        Some(e) if !hom_alt => e.het_gq(gq, &model),
+        _ => gq,
+    };
     let (h1_alt, h2_alt, ps_opt) = if hom_alt {
         (0, 0, None)
     } else {

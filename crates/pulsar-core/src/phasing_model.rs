@@ -26,8 +26,15 @@ const SNV_ERROR: f64 = 0.015;
 const INDEL_ERROR: f64 = 0.025;
 /// Phred evidence that an ALT fraction is above that of the most ALT-skewed heterozygote.
 const MIN_HOM_PHRED: f64 = 14.0;
-/// Highest per-read rate of one given indel error, for ONT reads in a homopolymer.
+/// Phred evidence that a heterozygous call needs, as `GQ` does for SNVs.
+const MIN_HET_PHRED: f64 = 14.0;
+/// Highest per-read rate of one given indel error, for ONT reads outside homopolymers.
 const MAX_INDEL_ERROR: f64 = 0.1;
+/// Highest per-read rate at which ONT reads lose or gain one base of a homopolymer, per base of
+/// it: half of a `10 %` read error rate.
+const HOMOPOLYMER_ERROR: f64 = 0.05;
+/// The rate in long homopolymers, below the half of a balanced heterozygote.
+const MAX_HOMOPOLYMER_ERROR: f64 = 0.4;
 /// Phred-scaled odds of an error rate below [`MAX_INDEL_ERROR`] and any ALT fraction.
 const UNKNOWN_ERROR_GQ: u8 = 10;
 const LN_TO_PHRED: f64 = 10.0 / std::f64::consts::LN_10;
@@ -39,6 +46,8 @@ pub(crate) struct HomModel {
     eps: f64,
     /// Highest rate of one given indel error on the platform, at SNV and indel sites alike.
     indel_error: f64,
+    /// The same per base of a homopolymer, 0 if the platform reads their length reliably.
+    homopolymer_error: f64,
     max_af: f64,
 }
 
@@ -66,6 +75,11 @@ impl HomModel {
         Self {
             eps,
             indel_error: MAX_INDEL_ERROR * scale,
+            homopolymer_error: if cfg.allow_homopolymer_indels {
+                0.0
+            } else {
+                HOMOPOLYMER_ERROR
+            },
             max_af,
         }
     }
@@ -105,24 +119,46 @@ impl HomModel {
         !exceeds(n, alt, self.max_af)
     }
 
-    /// [`Self::hom_gq`] for `n` reads of a sequence one edit away from ALT. In a homopolymer one
-    /// such sequence can be a frequent read error of unknown rate, up to [`MAX_INDEL_ERROR`] here:
-    /// with every rate up to there as likely as every ALT fraction of a heterozygote, the odds are
-    /// `1 / MAX_INDEL_ERROR`, unless the reads speak clearly for either.
-    pub(crate) fn near_error_gq(&self, n: u32, alt: u32) -> u8 {
+    /// Highest rate at which reads gain or lose one base of a run of `run` equal bases.
+    fn indel_error(&self, run: u32) -> f64 {
+        let in_run = f64::from(run) * self.homopolymer_error;
+        self.indel_error.max(in_run.min(MAX_HOMOPOLYMER_ERROR))
+    }
+
+    /// [`Self::hom_gq`] for `n` reads of a sequence one inserted or deleted base away from ALT, in
+    /// a run of `run` equal bases. That can be a frequent read error of unknown rate, up to
+    /// [`Self::indel_error`]: with every rate up to there as likely as every ALT fraction of a
+    /// heterozygote, the odds are `1 / MAX_INDEL_ERROR`, unless the reads speak clearly for either.
+    pub(crate) fn near_error_gq(&self, (n, alt): (u32, u32), run: u32) -> u8 {
         let share = f64::from(n) / f64::from(n.saturating_add(alt).max(1));
         let gq = self.hom_gq(n, alt);
-        if share <= self.indel_error {
+        if share <= self.indel_error(run).min(1.0 - self.max_af) {
             gq.max(self.skew_gq(n, alt).min(UNKNOWN_ERROR_GQ))
         } else {
             gq
         }
     }
 
-    /// `true` when the platform's highest indel error rate explains `n` reads of a sequence one
-    /// edit away from ALT better than the most skewed heterozygote does.
-    pub(crate) fn is_indel_error(&self, n: u32, alt: u32) -> bool {
-        binomial_ll(n, alt, 1.0 - self.indel_error) > binomial_ll(n, alt, self.max_af)
+    /// Phred evidence that `n` reads of a sequence one inserted or deleted base away from ALT, in
+    /// a run of `run` equal bases, come from a second haplotype of a heterozygote and not from the
+    /// platform's read errors. 0 when errors explain them as well. In a homopolymer, where many
+    /// reads slip and a haplotype with another length opposite the site is rare, also 0 below
+    /// [`MIN_HET_PHRED`].
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped"
+    )]
+    pub(crate) fn beyond_indel_error(&self, (n, alt): (u32, u32), run: u32) -> u8 {
+        let share = f64::from(n) / f64::from(n.saturating_add(alt).max(1));
+        let error = binomial_ll(n, alt, 1.0 - share.min(self.indel_error(run)));
+        let het = binomial_ll(n, alt, 1.0 - share.max(1.0 - self.max_af));
+        let phred = (het - error) * LN_TO_PHRED;
+        let in_homopolymer = self.indel_error(run) > self.indel_error;
+        if in_homopolymer && phred < MIN_HET_PHRED {
+            return 0;
+        }
+        phred.ceil().clamp(0.0, 99.0) as u8
     }
 
     /// Phred evidence for the observed ALT fraction over that of the most skewed heterozygote.
@@ -268,27 +304,37 @@ mod tests {
         for m in [ont(), hifi()] {
             for (n, alt) in [(20, 20), (4, 8), (12, 28), (100, 100), (4, 16), (3, 9)] {
                 assert!(m.is_second_allele(n, alt), "{n} beside {alt}");
-                assert!(!m.is_indel_error(n, alt), "{n} beside {alt}");
+                assert!(m.beyond_indel_error((n, alt), 1) > 0, "{n} beside {alt}");
             }
             for (n, alt) in [(0, 40), (1, 39), (4, 96), (40, 960)] {
                 assert!(!m.is_second_allele(n, alt), "{n} beside {alt}");
-                assert!(m.is_indel_error(n, alt), "{n} beside {alt}");
+                assert_eq!(m.beyond_indel_error((n, alt), 1), 0, "{n} beside {alt}");
             }
         }
-        // In a homopolymer one deleted base is a frequent error, which says little either way.
-        assert!(ont().is_indel_error(10, 90));
-        assert_eq!(ont().near_error_gq(10, 90), 10);
-        assert_eq!(ont().near_error_gq(25, 75), 1);
+        // One deleted base is a frequent error, which says little either way.
+        assert_eq!(ont().beyond_indel_error((10, 90), 1), 0);
+        assert_eq!(ont().near_error_gq((10, 90), 1), 10);
+        assert_eq!(ont().near_error_gq((25, 75), 1), 1);
         // The limit belongs to the platform, not to the kind of the site.
         let at_indel = HomModel::indel(&PhasingConfig::default());
-        for (n, alt) in [(10, 90), (18, 82), (22, 98)] {
-            let is_error = ont().is_indel_error(n, alt);
-            assert_eq!(
-                at_indel.is_indel_error(n, alt),
-                is_error,
-                "{n} beside {alt}"
-            );
+        for n in [10, 18, 22] {
+            let of = |m: HomModel| m.beyond_indel_error((n, 100 - n), 1);
+            assert_eq!(of(at_indel), of(ont()), "{n} of 100");
         }
-        assert!(!at_indel.is_indel_error(18, 82));
+        assert!(at_indel.beyond_indel_error((18, 82), 1) > 0);
+    }
+
+    /// The longer a homopolymer, the more ONT reads lose one of its bases. A share that such errors
+    /// reach is no evidence for a heterozygote; half of the reads are.
+    #[test]
+    fn homopolymer_errors_grow_with_the_run() {
+        let odds = |m: HomModel, n: u32, run: u32| m.beyond_indel_error((n, 100 - n), run);
+        assert!(odds(ont(), 20, 1) > 0 && odds(ont(), 20, 4) == 0);
+        assert!(odds(ont(), 40, 4) > 14 && odds(ont(), 40, 6) == 0);
+        assert!(odds(hifi(), 20, 4) >= 20, "HiFi reads them reliably");
+        for run in 1..8 {
+            assert!(odds(ont(), 50, run) > 14, "balanced, run of {run}");
+            assert_eq!(ont().near_error_gq((50, 50), run), 1);
+        }
     }
 }

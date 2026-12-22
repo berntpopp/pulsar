@@ -359,6 +359,7 @@ fn call_without_ref_reads(
         let v = het_call(index, base, [depth, n], cfg)?;
         Some(DiscoveredRnaVariant {
             ref_count: tally.reference(),
+            gq: rivals.het_gq((v.gq, tally.alt()), &model),
             ..v
         })
     };

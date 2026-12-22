@@ -412,3 +412,40 @@ fn homozygous_snv_beside_a_het_indel_stays_homozygous() {
         }
     }
 }
+
+/// An SNV that makes a homopolymer: `AAA[C>A]`. ONT reads often lose a base of `AAAA`, which is no
+/// second haplotype; before, 20 of 100 such reads made it `0/1` with `GQ` 99 and no `REF` read.
+/// Half of the reads without the base are a haplotype with a deletion.
+#[test]
+fn slips_in_a_homopolymer_made_by_alt_are_not_a_second_haplotype() {
+    let mut rng = ChaCha8Rng::seed_from_u64(9);
+    let mut genome: Vec<u8> = (0..21_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    genome[10_690..10_712].copy_from_slice(b"GTCATGTAAACTCCGTCGTACG");
+    let index = idx(&genome, &[], SpliceStrand::Forward);
+    let cfg = AlignConfig::default();
+    let call = |lost_of_100: usize| {
+        let mut rng = ChaCha8Rng::seed_from_u64(10);
+        let read = |i: usize| {
+            let run = match i % 100 {
+                k if k < 3 => 2,
+                k if k < lost_of_100 => 3,
+                _ => 4,
+            };
+            let (before, after) = (&genome[LOCUS.start..10_697], &genome[10_701..LOCUS.end]);
+            noisy(&mut rng, &[before, &b"AAAA"[..run], after].concat(), 15)
+        };
+        let reads: Vec<Vec<u8>> = (0..100).map(read).collect();
+        let (_, mut alns) = align_long_batch_with_cigar(&index, &reads, &cfg, true);
+        let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+        rep.variants.into_iter().find(|v| v.pos_0b == 10_700)
+    };
+    for lost in [10, 20, 25] {
+        let got = call(lost);
+        let is_hom =
+            |v: &DiscoveredRnaVariant| v.class == VariantClass::GermlineHomAlt && v.gq < 20;
+        assert!(got.as_ref().is_some_and(is_hom), "{lost}: {got:?}");
+    }
+    let got = call(50);
+    let is_het = |v: &DiscoveredRnaVariant| v.class == VariantClass::GermlineHet && v.ref_count < 5;
+    assert!(got.as_ref().is_some_and(is_het), "{got:?}");
+}
