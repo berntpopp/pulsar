@@ -326,3 +326,47 @@ fn classify_long_haplotype_tracks_phase_set_and_rejects_cross_block_reads() {
         (HaplotypeTag::Unknown, 0)
     );
 }
+
+/// `> 192` bp mates come as FASTQ bytes in read orientation: same observations as packed reads.
+#[test]
+fn ascii_reads_count_like_packed_reads() {
+    let idx = index(300, &[(20, b'G'), (60, b'G'), (70, b'G'), (200, b'G')]);
+    let edits = [
+        (20, b'G', b'I'),
+        (60, b'G', b'#'),
+        (70, b'C', b'I'),
+        (200, b'G', b'I'),
+    ];
+    let (r1, r2) = (read_at(0, &edits), read_at(150, &edits));
+    let mut packed = SiteCounts::default();
+    assert_eq!(
+        observe(&idx, (&r1, &r2), &mut packed),
+        (HaplotypeTag::AltH1, 2)
+    );
+
+    let ascii = |start: u32| {
+        let mut s = vec![b'a'; 100]; // soft-masked FASTQ bases are accepted
+        for &(pos, b, _) in edits.iter().filter(|e| (start..start + 100).contains(&e.0)) {
+            s[(pos - start) as usize] = b;
+        }
+        s
+    };
+    let (s1, mut s2, mut q2, mut m2) = (ascii(0), ascii(150), r2.2.clone(), r2.0);
+    s2.reverse();
+    for b in &mut s2 {
+        *b = b"TGCA"[b"ACGT"
+            .iter()
+            .position(|c| *c == b.to_ascii_uppercase())
+            .unwrap()];
+    }
+    q2.reverse();
+    m2.is_rc = true;
+    let empty = PackedRead2Bit::from_ascii(&[], &[]);
+    let reads = (
+        (empty, &r1.2[..], Some(&s1[..])),
+        (empty, &q2[..], Some(&s2[..])),
+    );
+    let mut long = SiteCounts::default();
+    observe_fragment_alleles(&idx, (Some(&r1.0), Some(&m2)), &reads, &mut long);
+    assert_eq!(long, packed);
+}
