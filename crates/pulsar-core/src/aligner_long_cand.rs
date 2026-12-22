@@ -15,7 +15,8 @@ use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, tidy_locus_anchors};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
-use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds, rescue_terminal_splices};
+use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
+use crate::aligner_long_rescue::rescue_terminal_splices;
 use crate::aligner_long_seed::BASE2_LUT;
 
 const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
