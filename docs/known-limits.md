@@ -20,9 +20,19 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   down to `3 bp` are rescued (`#393`), but *unannotated* de novo micro-exons
   shorter than the seed length remain unrescued.
 - **Micro-exon skipping:** Unannotated skipping of an annotated exon needs at
-  least `8` exact bases on both sides of the junction. Junctions of exons
+  least `8` exact bases on both sides of the junction. Reads with `2` or more
+  mismatches on a side shorter than `21 bp` are clipped there. Junctions of exons
   shorter than the minimum anchor (`5 bp`) are aligned but not counted, so a
   partial skip of a `3–4 bp` exon looks complete in the splice table.
+- **Identical exons:** A read that fits two exon copies equally well has `NH 2`
+  and `MAPQ 3` unless its mate lies within `3 kb` of only one of them (annotated
+  introns not counted). It is written, and counted in the splice table, at the
+  copy with the lower coordinate: for copies identical over their whole length
+  the split counts of the two exons are not meaningful. `1–2` bases past a
+  junction are no evidence for either copy; such a read keeps `NH 1`.
+- **Clipped ends:** A block of `1–4 bp` between a clip and a junction is clipped
+  too. Where a `4 bp` end block with a `4–10 bp` insertion scores better than
+  the longer clip, that is written instead (6 of 12000 records in one test set).
 - **Reference size:** At most `255` contigs, `3.355 Gbp` and `1,310,720` distinct
   exon-junction windows from the GTF; more is an error. `--primary-only` drops
   contigs named with `_`, `HLA-` or `EBV` and keeps scaffolds named like
