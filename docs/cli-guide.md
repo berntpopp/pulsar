@@ -10,11 +10,11 @@ Detailed flag behaviour, cohort screens, quantification options, BAM/CRAM sortin
 pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fraser.tsv>]...
 ```
 
-- **Sample-size tiers:** `N >= 100` (reported + panel) emits FDR calls (`padj <= 0.1`, `|dJ| >= 0.1`, denominator `>= 10`) plus `out.tsv.samples.tsv` (calls per sample, `qc = FAIL` above 50); `25 <= N < 100` emits the top `--top-k` (default `10`) cells per sample by `p` (`rank` column, not calls); `N < 25` is rejected.
+- **Sample-size tiers:** The cohort size `N` counts reported and panel samples with data; samples without any testable junction are named and do not count. `N >= 100` emits FDR calls (`padj <= 0.1`, `|dJ| >= 0.1`, denominator `>= 10`); `25 <= N < 100` emits the top `--top-k` (default `10`) cells per sample by `p` (`rank` column, not calls); `N < 25` is rejected.
 - **`--all`:** Writes every tested cell (`denom >= 10`) with `p_value` and `padj_fdr` without FDR/`|dJ|`/`top-k` cuts (for AUPRC ranking). Outputs ending in `.gz` are gzip-compressed automatically.
 - **Default null (`--null bb-ae`, since v0.23, #363; streamed in v0.24, #377):** FRASER-style beta-binomial denoising autoencoder on Intron-Jaccard ratios (`k >= 20` in ≥ 1 sample and 25 % quantile denominator `>= 10`; latent `q` via Gavish–Donoho + injected-outlier search unless `--latent-q`; per-junction ML `rho`; per-sample BY FDR, or `--fdr-method bh`). Streams 8 samples per batch without materializing a global `J x N` cell table. A cohort where no junction passes the filter returns an error naming `--null loo-bb`.
-  Cells that look unusual are refitted without themselves, so a junction private to one sample can be called.
-- **Sample QC (`out.tsv.samples.tsv`):** columns `sample, calls, qc, tested`; `qc` is `NO_DATA` (no tested cell), `LOW_DATA` (fewer than half the cohort median), `FAIL` (`> 50` calls) or `PASS`. For `NO_DATA` and `LOW_DATA`, zero calls are not evidence of normal splicing.
+  Cells that look unusual are refitted without themselves, so a junction private to one sample can be called. Their `p` is the larger one of a beta-binomial and a logit-normal background.
+- **Sample QC (`out.tsv.samples.tsv`, in every mode):** columns `sample, calls, qc, tested`; `calls` is `NA` for ranks and `--all`. `qc` is the first that applies of `FAIL` (`> 50` calls), `NO_DATA` (no tested cell), `LOW_DATA` (fewer than half the cohort median), `STANDS_APART` (`bb-ae` only: no other sample shares its profile, alone or with one or two others; also on stderr) and `PASS`. `STANDS_APART` changes neither the model nor the table: check whether the library failed or was swapped. For `NO_DATA`, `LOW_DATA` and `STANDS_APART`, few or zero calls are not evidence of normal splicing.
 - **Legacy null (`--null loo-bb`, v0.22):** Leave-one-out beta-binomial with pooled BH-FDR (~`4.3 GiB` at `N = 100`; `--all` streams in sample batches; rejects `--latent-q` and `--fdr-method`).
 - **Panel samples:** Joined to the background and not reported; must match tissue and library protocol (no cross-batch correction on real cohorts). See [`results/v0.20_splice_screen.md`](../results/v0.20_splice_screen.md) and [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md).
 
@@ -25,7 +25,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 ```
 
 - **Default null (`--null nb-ae`, since v0.22):** Two-sided negative-binomial tail under an in-sample NB denoising autoencoder (Brechtmann 2018). Without `--latent-q`, selects `q` automatically (Gavish–Donoho + injected-outlier search) and writes `out.tsv.latent_q.tsv`.
-- **Cohort size and sample QC:** Needs `N >= 25`. Aberrant samples (`out.tsv.aberrant.tsv`) are found at adjusted `p <= 0.05` whatever `--max-fdr`, `--min-abs-log2fc` or `--all`; samples without reads are always listed there.
+- **Cohort size and sample QC:** Needs `N >= 25`. `out.tsv.aberrant.tsv` (columns `sample, reason, calls`) lists samples to check, whatever `--max-fdr`, `--min-abs-log2fc` or `--all`; each is also named on stderr. `NO_READS` and `MANY_OUTLIERS` (outliers at adjusted `p <= 0.05` in too many genes): `calls = removed`, not in the table and not in the background. `STANDS_APART` (no other sample shares its profile, alone or with one or two others): `calls = kept`; the model can adapt to such a sample, so few calls there are not evidence of normal expression.
 - **Options:** `--null t` (v0.21 Student-`t`, `q = n/5`), `--fdr-method by` (replaces per-sample BH with Benjamini–Yekutieli). See [`results/v0.22_outrider_qsel.md`](../results/v0.22_outrider_qsel.md).
 
 ## Strandedness, Gene Quantification & ASE (`--out-counts`)

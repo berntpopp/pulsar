@@ -88,6 +88,23 @@ mod tests {
         assert!(sf[2] / sf[0] > 3.0, "{sf:?}");
     }
 
+    /// A shallow sample detects 40 of 400 genes. On those alone the factor of sample 1, which
+    /// expresses exactly them three times as high, would be three times too large.
+    #[test]
+    fn a_shallow_sample_does_not_restrict_the_genes_to_its_own() {
+        let depth = [0.05, 1.5, 1.0, 1.0, 2.0];
+        let mut rows = genes(&depth, |s, g| s == 0 && g % 10 != 0);
+        for row in rows.iter_mut().step_by(10) {
+            row[1] *= 3.0;
+        }
+        let detected = rows.iter().filter(|r| !r.contains(&0.0)).count();
+        assert_eq!(detected, 40);
+        let sf = factors(&rows, 5);
+        for (s, d) in sf.iter().zip(depth).skip(1) {
+            assert!((s / sf[2] / d - 1.0).abs() < 1e-9, "{sf:?}");
+        }
+    }
+
     #[test]
     fn genes_without_a_zero_give_the_classic_median_of_ratios() {
         let depth = [0.5, 1.0, 2.0, 1.0];

@@ -78,8 +78,12 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 ## Cohort Splicing (`splice-screen`) & Expression (`outrider`)
 - **Minimum cohort size (`N >= 25`):** `splice-screen` and `outrider` refuse
   smaller cohorts (reported + panel). With `25 <= N < 100`, `splice-screen`
-  writes per-sample top-`k` ranks, not FDR calls: in simulated cohorts of `25`,
-  p-values around `1e-4` occur about twice as often as expected.
+  writes per-sample top-`k` ranks, not FDR calls. Samples without data do not
+  count. In simulated cohorts of `25–50`, p-values up to `1e-4` occurred `0.3–2.3`
+  times as often as expected.
+- **`outrider --latent-q` far below the cohort's number of factors:** normal
+  samples then have outliers in many genes and are removed as `MANY_OUTLIERS`
+  (named on stderr and in `.aberrant.tsv`). The automatic choice avoids this.
 - **No cross-batch covariate adjustment:** `--panel` samples must match tissue
   and library protocol.
 - **Expression DE hypervariable genes (`#368`):** Block-overlap counting handles
@@ -89,17 +93,33 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Private junctions (`splice-screen --null bb-ae`):** A junction used by one
   sample only is tested against a model fitted without that cell. In simulated
   cohorts of `25–100` samples with about `100` reads, most private junctions with
-  a usage of `0.3` were called and nearly all from `0.5`; at `0.2` at most about
-  half, at `0.1` none.
-- **Failed samples:** A sample that would take a latent factor for itself is left
-  out of the model and tested against it (named on stderr); at most a quarter of
-  the cohort can be left out.
+  a usage of `0.3` were called and nearly all from `0.5`; at `0.2` most with
+  `100` samples and few with `25–50`, at `0.1` none.
+- **Calibration of `splice-screen --null bb-ae`:** The tested `p` is the larger
+  one of a beta-binomial and a logit-normal background, because the cohort cannot
+  show which one is right. In simulated cohorts of `100` without outliers,
+  `p <= 1e-4` occurred `0.2–1.1` times as often as expected, whichever of the two
+  the variation followed. The price is power for partial losses at that size
+  (3 latent factors): a junction that lost `30 %` of its share was called in `13`
+  of `20` cases at `400` reads and `6` of `20` at `100`, one that lost `50 %` in `8`
+  of `20` at `40` reads and always from `100` reads. Over cohorts with 1 to 15
+  factors, `165` of `200` losses of `60–90 %` were called (`188` with the
+  beta-binomial alone); all `200` were among the ten smallest p-values of their
+  sample (`--all`).
+- **Samples that stand apart:** `splice-screen --null bb-ae` and `outrider` name a
+  sample, or two or three together, whose profile no other sample shares
+  (`STANDS_APART`). They stay in the model, which can adapt to them, so their
+  calls can be missing. Not found: four or more samples that failed the same way
+  (they look like a batch), mild failures (about 10 % of the junctions or genes
+  changed), and most failures in tables with fewer than about `200` testable
+  genes or junctions.
 - **`splice-screen --null loo-bb`:** Time grows quadratically with the number of
   samples.
 - **Library-only analysis code:** `causal_splice`, `splicing_gene`,
   `short_vcf_kinship` and `quant_case_control` are not called by any `pulsar`
   command and are tested on synthetic data only. Gene models carry no CDS, so
   the reading frame of a pseudoexon is unknown unless all three frames agree.
+  `quant_case_control` does not test a group of one sample (`p = 1`).
 
 ## Containers & Platforms
 - **`.cram` / `.pcrm` format:** PULSAR's `--out-cram` writes its own
