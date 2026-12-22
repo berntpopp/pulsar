@@ -7,14 +7,16 @@ use pulsar_core::aligner::{
 };
 use pulsar_core::index::{
     MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashBucket, PulsarHashRecord,
-    build_hash_index_from_seed_chunks, build_hash_index_from_seeds, probe_batch_coroutined,
-    probe_batch_sync, probe_query_checked, probe_query_into, probe_view_coroutined_count,
-    probe_view_sync_count,
+    build_hash_index_from_seed_chunks, build_hash_index_from_seeds,
 };
 use pulsar_core::index_dense::{
     DenseHashIndex, DenseHashIndexView, probe_dense_into, validate_dense_hash_index,
 };
 use pulsar_core::seq::scan_ascii_syncmers_into;
+use pulsar_eval::kernels::probe_simd::{
+    probe_batch_coroutined, probe_batch_sync, probe_query_checked, probe_query_into,
+    probe_view_coroutined_count, probe_view_sync_count,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 

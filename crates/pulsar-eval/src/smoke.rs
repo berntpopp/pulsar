@@ -9,10 +9,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pulsar_core::index::{
-    ProbeQuery, PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord,
-    probe_view_coroutined_count, probe_view_sync_count, sa_binary_search_baseline_count,
-};
+use pulsar_core::index::{ProbeQuery, PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord};
 use pulsar_core::seq::mix64;
 use pulsar_io::hugepage::{HugePageBuffer, PageMode};
 use rand::{Rng, RngCore, SeedableRng};
@@ -24,6 +21,9 @@ use pulsar_core::fmath;
 
 use crate::kernels::binning::{
     BinningConfig, BucketWorkUnit, atomic_cursor_bin_baseline, two_stage_radix_bin,
+};
+use crate::kernels::probe_simd::{
+    probe_view_coroutined_count, probe_view_sync_count, sa_binary_search_baseline_count,
 };
 use crate::kernels::sort_key::BucketSortKey;
 pub use crate::smoke_realign_splice::{

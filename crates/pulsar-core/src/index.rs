@@ -626,10 +626,11 @@ fn populate_chained_bucket(
     Ok(())
 }
 
-pub use index_simd::{
-    probe_batch_coroutined, probe_batch_sync, probe_query_checked, probe_query_into,
-    probe_view_coroutined_count, probe_view_sync_count, sa_binary_search_baseline_count,
-};
+#[doc(hidden)]
+#[cfg(target_arch = "x86_64")]
+pub use index_simd::tag_match_mask_avx512;
+#[doc(hidden)]
+pub use index_simd::{prefetch, tag_match_mask_scalar};
 
 const fn ascii_to_2bit(b: u8) -> (u64, u64) {
     match b | 0x20 {

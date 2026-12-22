@@ -3,7 +3,6 @@ use pulsar_core::aligner::{
     PairedStreamState, RefAltCacheBlock, VariantSplicedIndex, align_long_batch,
     align_long_batch_with_phasing, align_long_read, align_pair_mates,
 };
-use pulsar_core::index::{ProbeQuery, build_hash_index_from_seeds, probe_batch_sync};
 use pulsar_core::phasing::{AsjClass, PhasingConfig, VariantClass};
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
@@ -198,14 +197,6 @@ fn de_novo_intron_penalty_prevents_inter_repeat_chimeric_splicing_and_caps_high_
     let summary = crate::align_pairs(&index, &[(r1, r1.revcomp())], &AlignConfig::default());
     let loc = summary.loci[0].expect("contiguous repeat locus must map");
     assert_eq!((!loc.is_spliced, loc.start, loc.end), (true, 3_000, 3_096));
-
-    let poly_seeds: Vec<(u64, u8, u32, bool)> = (0..512u32)
-        .map(|i| (0xDEAD_BEEF_CAFE_1234, 0, i * 4, false))
-        .collect();
-    let hi = build_hash_index_from_seeds(&poly_seeds, 10);
-    assert_eq!(hi.overflow.len(), 4);
-    let hits = probe_batch_sync(&hi, &[ProbeQuery::new(0xDEAD_BEEF_CAFE_1234, 0)]);
-    assert_eq!(hits[0].len(), 34);
 }
 
 #[test]
