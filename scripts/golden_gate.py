@@ -33,7 +33,7 @@ MANIFEST_HEADER = "artifact\trecords\tsha256"
 MAX_FIXTURE_BYTES = 150 * 1024
 THREADS = (1, 4)
 STEP_TIMEOUT_S = 300
-PCRM_MAGIC = b"PCRM\x01\x00PULSAR_CRAM_CONTAINER"
+PCRM_MAGIC = b"PCRM\x02\x00PULSAR_CRAM_CONTAINER"
 BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
 
 
@@ -123,8 +123,8 @@ def read_pcrm(raw: bytes) -> tuple[int, str]:
     size = int.from_bytes(raw[pos : pos + 4], "little")
     header = zlib.decompress(raw[pos + 4 : pos + 4 + size], -15)
     kept = b"".join(ln for ln in header.splitlines(keepends=True) if not ln.startswith(b"@PG"))
-    body = raw[pos + 4 + size :]
-    if len(body) <= 4 or body[-4:] != bytes(4):
+    body = raw[pos + 4 + size + 4 :]  # after the header's CRC-32
+    if len(body) <= 8 or body[-8:-4] != bytes(4):
         raise ValueError("no PCRM slices or no terminator")
     return int.from_bytes(body[:4], "little"), sha(kept + body)
 
