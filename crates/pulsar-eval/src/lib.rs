@@ -30,6 +30,7 @@ pub mod h9_giab;
 pub mod h9_shard;
 pub mod long_read;
 pub mod mem_report;
+pub mod packed_limit;
 pub mod phasing_eval;
 mod pidx_check;
 pub mod real_data;

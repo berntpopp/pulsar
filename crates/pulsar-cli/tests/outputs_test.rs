@@ -347,6 +347,67 @@ fn a_non_utf8_argument_is_a_clean_error() -> io::Result<()> {
     Ok(())
 }
 
+/// IO-P6: a read that is too long for PCRM stops the run at once if it is among the first ones;
+/// later on it costs the PCRM only.
+#[test]
+fn a_too_long_read_costs_only_the_outputs_that_cannot_hold_it() -> io::Result<()> {
+    let t = Tmp::new("long")?;
+    let seq = genome(1);
+    let short: String = (0..1_500).map(|i| read(i, &seq[5..85])).collect();
+    let mate: String = (0..1_500).map(|i| read(i, &seq[90..170])).collect();
+    let long = read(1_500, &seq[100..350]);
+    fs::write(t.p("late1.fq"), short + &long)?;
+    fs::write(t.p("late2.fq"), mate + &long)?;
+    fs::write(t.p("early.fq"), &long)?;
+    fs::write(t.p("o.pcrm"), "old")?;
+    let rest = "--gtf g.gtf -o o.pcrm --out-vcf o.vcf --out-sam o.sam --out-counts c.tsv --out-qc q.json --out-fraser f.tsv";
+    let (code, err) = t.run(&format!(
+        "align -t 1 --fasta ref.fa --single early.fq {rest}"
+    ))?;
+    assert!(
+        code == Some(1) && err.contains("192 bp") && err.contains("early.fq"),
+        "{err}"
+    );
+    assert!(!t.p("o.sam").exists());
+    for two_pass in ["", "--two-pass"] {
+        let (code, err) = t.run(&format!(
+            "align -t 1 --fasta ref.fa --pair late1.fq late2.fq {rest} {two_pass}"
+        ))?;
+        assert!(
+            code == Some(1) && err.contains("192 bp") && err.contains("--out-vcf, --out-cram"),
+            "{err}"
+        );
+        assert_eq!(fs::read(t.p("o.pcrm"))?, b"old");
+        assert!(!t.p("o.pcrm.partial").exists() && !t.p("o.vcf").exists());
+        let (code, err) = t.run(&format!(
+            "align -t 1 --fasta ref.fa --pair late1.fq late2.fq --gtf g.gtf --out-sam w.sam --out-counts w.tsv --out-qc w.json --out-fraser w.f {two_pass}"
+        ))?;
+        assert_eq!(code, Some(0), "{err}");
+        for (got, want) in [("c.tsv", "w.tsv"), ("q.json", "w.json"), ("f.tsv", "w.f")] {
+            assert_eq!(fs::read(t.p(got))?, fs::read(t.p(want))?, "{got}");
+            fs::remove_file(t.p(got))?;
+        }
+        let records = |f: &str| -> io::Result<usize> {
+            let sam = fs::read_to_string(t.p(f))?;
+            Ok(sam.lines().filter(|l| !l.starts_with('@')).count())
+        };
+        assert_eq!((records("o.sam")?, records("w.sam")?), (3_002, 3_002));
+        // The sidecar belongs to the first output that exists and tells that the run failed.
+        assert!(!t.p("o.pcrm.prov.json").exists());
+        let prov: serde_json::Value = serde_json::from_slice(&fs::read(t.p("o.sam.prov.json"))?)?;
+        assert_eq!(prov["exit_code"], 1);
+        let outputs = prov["outputs"].to_string();
+        assert!(
+            outputs.contains("q.json") && !outputs.contains("pcrm"),
+            "{outputs}"
+        );
+        for f in ["o.sam", "o.sam.prov.json"] {
+            fs::remove_file(t.p(f))?;
+        }
+    }
+    Ok(())
+}
+
 /// IO-P8, IO-P2: nothing is created next to `/dev/stdout`, and `/dev/shm` holds ordinary files.
 /// `/dev` is a private tmpfs here.
 #[test]

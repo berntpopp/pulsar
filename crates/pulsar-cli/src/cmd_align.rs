@@ -23,6 +23,7 @@ use pulsar_core::splice_refine::{
 use pulsar_eval::custom_bench::OutputDigests;
 use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
+use pulsar_eval::packed_limit::RefusedOutputs;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_io::error::IoError;
@@ -39,6 +40,7 @@ use crate::cmd_align_fusion::{
     FUSION_BP_TOL, cluster_fusions, finalize_rows, format_fusion_tsv, format_supplementary,
     reported_candidates, sa_tags_by_read, write_sr_fusions,
 };
+use crate::cmd_bench::written;
 
 use crate::provenance::{
     DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests,
@@ -100,7 +102,7 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             (&inputs, &[], (&[], &[])),
             "index",
             &cfg,
-            (started_unix, t0.elapsed().as_secs_f64()),
+            (started_unix, t0.elapsed().as_secs_f64(), 0),
         )
         .map_err(|e| map_file_err(&opts.output, e))?;
         Ok(())
@@ -138,11 +140,12 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
         .then(|| spawn_input_digests(&input_paths, workers))
         .flatten();
     run_with_threads(opts.config.threads, || {
-        let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
+        let (eff_cfg, out_digests, refused) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
         } else {
             execute_long_align(opts)?
         };
+        let output_paths = written(&output_paths, refused.as_ref());
         if let Some(&out) = output_paths.first() {
             let wall_s = t0.elapsed().as_secs_f64(); // before waiting for any unfinished prehash
             // A panicked prehash leaves its inputs to the end-of-run digest.
@@ -153,17 +156,20 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
                 (&input_paths, &output_paths, pre),
                 "align",
                 &eff_cfg,
-                (started_unix, wall_s),
+                (started_unix, wall_s, i32::from(refused.is_some())),
             )
             .map_err(|e| map_file_err(out, e))?;
         }
-        Ok(())
+        refused.map_or(Ok(()), |r| Err(r.after_run()))
     })
     .map_err(|e| map_file_err(&opts.fasta, e))?
 }
 
-/// The effective config and the alignment outputs' digest entries for the provenance sidecar.
-fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
+/// The effective config and the alignment outputs' digest entries for the provenance sidecar, and
+/// the outputs that could not be written.
+type Aligned = (PulsarConfig, Vec<DigestEntry>, Option<RefusedOutputs>);
+
+fn execute_short_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
     let args: Vec<String> = std::env::args().collect();
     let align_cfg = opts.config.align;
     let out_cfg = opts.config.outlier.to_fraser2_config();
@@ -188,6 +194,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
     Ok((
         opts.config.clone(),
         written_digests(opts, report.out_digests),
+        report.refused,
     ))
 }
 
@@ -218,7 +225,7 @@ fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
     eff_cfg
 }
 
-fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
+fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
     let mut loaded = load_or_build_spliced_index_with_vcf_sample(
         &opts.fasta,
         opts.gtf.as_deref(),
@@ -276,7 +283,7 @@ fn execute_long_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry
         .map_err(|e| map_file_err(out_path, e))?;
         sam_digest = written_digest_entry(out_path, digest);
     }
-    Ok((eff_cfg, sam_digest.into_iter().collect()))
+    Ok((eff_cfg, sam_digest.into_iter().collect(), None))
 }
 
 /// Stages 1-3 of the long-read refinement; with `--out-fusions` also the fusion detector (#364),

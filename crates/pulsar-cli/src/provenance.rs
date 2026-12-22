@@ -336,7 +336,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
     path: &Path,
     subcommand: &str,
     config: &PulsarConfig,
-    (started_unix, wall_s, json_text): (u64, f64, &str),
+    (run, json_text): ((u64, f64, i32), &str),
     io_paths: (&[PI], &[PO]),
 ) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -352,7 +352,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
         (io_paths.0, io_paths.1, (&[], &[])),
         subcommand,
         &resolved,
-        (started_unix, wall_s),
+        run,
     )
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn write_smoke_json_with_sidecars(
         path,
         subcommand,
         config,
-        (current_unix_secs(), wall_s, json_text),
+        ((current_unix_secs(), wall_s, 0), json_text),
         (&[], &[]),
     )
 }
@@ -412,12 +412,13 @@ fn digest_inputs_and_outputs(
 
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs`
 /// (`#271`); `pre` holds input and output digests already computed (see [`spawn_input_digests`]).
+/// The last argument is the start time, the wall time and the exit code of the run.
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
     (input_list, extra_outputs, pre): (&[PI], &[PO], PreDigests<'_>),
     hypothesis_id: &str,
     cfg: &PulsarConfig,
-    (started_unix_s, wall_s): (u64, f64),
+    (started_unix_s, wall_s, exit_code): (u64, f64, i32),
 ) -> io::Result<()> {
     if is_device_path(out_path) {
         return Ok(());
@@ -456,7 +457,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         "wall_s": wall_s,
         "digest_s": digest_s,
         "max_rss_mb": pulsar_eval::h9_cohort::read_peak_rss_mib(),
-        "exit_code": 0,
+        "exit_code": exit_code,
         "command_line": args,
         "cwd": std::env::current_dir().ok().and_then(|d| d.to_str().map(str::to_owned)),
         "config_resolved": cfg_val,
@@ -510,7 +511,7 @@ mod tests {
         fs::write(&out2, b"tsv_payload")?;
         let cfg = PulsarConfig::default();
         let io = (&[&inp1][..], &[&out2][..], (&[][..], &[][..]));
-        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25))?;
+        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25, 0))?;
         let prov: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("out1.sam.prov.json"))?)
                 .map_err(io::Error::other)?;
