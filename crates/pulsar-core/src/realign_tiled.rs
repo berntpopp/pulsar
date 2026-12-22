@@ -35,8 +35,9 @@ pub fn split_into_packed_tiles(seq: &[u8], qual: &[u8]) -> Vec<(usize, PackedRea
 /// Merge the next collinear tile `hi`, whose first aligned base is read offset `hi_rs`, onto the
 /// stitched prefix `lo` (`#38`). `hi` keeps tile-local `r_start`, `r_end` and indel offsets.
 ///
-/// `None` when the two do not overlap on one strand and locus in read order, need more than two
-/// inline indels, or cannot be joined with `spans - indels == aligned read bases`.
+/// `None` when the two do not overlap on one strand and locus in read order, `hi` reaches no further
+/// along the read than `lo`, or they need more than two inline indels or cannot be joined with
+/// `spans - indels == aligned read bases`.
 /// Edit counts, junction anchors, `matched_bases`, and `soft_clipped` are left for
 /// [`align_tiled_short_read`] to recount on the stitched read.
 #[must_use]
@@ -48,6 +49,7 @@ pub fn merge_tiled_mate_alignments(
         || lo.span_cnt == 0
         || hi.span_cnt == 0
         || lo.start_pos() > hi.start_pos()
+        || hi_rs + (hi.span_read_end() - hi.r_start) <= lo.span_read_end()
     {
         return None;
     }
@@ -57,9 +59,9 @@ pub fn merge_tiled_mate_alignments(
         let sp = lo.spans[i];
         hi_first.start <= sp.end.saturating_add(4) && hi_first.end >= sp.start
     })?;
-    // A spliced `hi` owns the donor end (`lo` may overhang 1-2 bp).
-    let lo_end = if hi_n > 1 { 0 } else { lo.spans[lo_idx].end };
-    let join_end = lo_end.max(hi_first.end);
+    // `hi` reads further, so it owns the end of the common block: `lo` may overhang a donor by 1-2 bp
+    // or place an indel near its own end differently.
+    let join_end = hi_first.end;
     let (inds, n_ind) = stitched_indels(&lo, (hi_rs, hi), (lo_idx, join_end))?;
     lo.spans[lo_idx].end = join_end;
     #[expect(clippy::cast_possible_truncation, reason = "lo_idx < MAX_MATE_SPANS")]
