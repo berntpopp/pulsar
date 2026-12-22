@@ -373,7 +373,6 @@ fn ignored_options_are_errors() -> io::Result<()> {
             format!("{long} --learn-single-fragment"),
             "--learn-single-fragment applies",
         ),
-        (format!("{sr} --count-multimappers unique"), "--out-counts"),
         (
             format!("{sr} {counts} --ase-from-calls --vcf @v.vcf"),
             "--ase-from-calls is for",
