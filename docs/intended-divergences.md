@@ -31,24 +31,32 @@ All deltas below were measured on simulated data unless stated otherwise.
   certain ALT but `GQ < 20` were dropped; they are written with `FILTER=LowGQ`.
   An indel's REF depth counted reads that end or are clipped near it, so
   homozygous indels became `0/1` or were lost. REF is now counted only for
-  fragments that span the repeat tract plus a margin. `--vcf` sites without a read are no
+  fragments that span the repeat tract plus a margin and have no mismatch there that
+  the indel would explain; those with a longer gap or a clip that no reported indel
+  explains count as another allele. Indels next to an exon start get their REF depth
+  from the reads that go on over the junction; they were `1/1`. An indel with fewer
+  than `8` such fragments is `LowGQ`. `--vcf` sites without a read are no
   longer written. `RNA_EDIT` needs three heterozygous same-type calls within
   `100 bp`. `--vcf` SNPs whose REF differs from the FASTA are skipped with a
   warning; if more than half differ the run stops.
 - **Measured delta:** homozygous indels (`1–15 bp`, random, tandem and repeat
-  units, reads of `75–150 bp`) called `1/1` `PASS` at `30–100x`: `770 -> 1780` of
-  `1836`; another genotype with `PASS`: `665 -> 7`. Heterozygous indels called
+  units, reads of `75–150 bp`) called `1/1` `PASS` at `30–100x`: `770 -> 1769` of
+  `1836`; another genotype with `PASS`: `665 -> 10`. Heterozygous indels called
   `0/1` `PASS`: `1826 -> 1834` of `1836`, mean
   ALT share `0.31–0.49 -> 0.38–0.52`. Homozygous SNVs with `5 %` reads of a third
   base and no row: `55 -> 0` of `540`. No false call at reference sites before or
-  after (`300 kb`, `0.2–3 %` errors, `30–100x`).
+  after (`300 kb`, `0.2–3 %` errors, `30–100x`). Het indels in repeats, near exon
+  ends and with slipped reads written `1/1` `PASS`: `91 -> 0` of `2600`; false `PASS`
+  indels in dense SNV clusters: `180 -> 153`.
 
 ### 2b. Gene ASE needs genotypes in `--vcf`
-- **Affected outputs:** `--out-counts` ASE columns with a site-only `--vcf`.
+- **Affected outputs:** `--out-counts` ASE columns with a site-only `--vcf`; alignments
+  with a `--vcf` that has `./.`, no `GT` or `FORMAT` without a sample.
 - **Rationale:** Rows without a genotype were used as hets, so a homozygous site
   looked like monoallelic expression. They now give no ASE, with one warning.
   Requiring reads of both alleles instead would hide real monoallelic expression
-  and bias the p-values. Alignment and `--out-vcf` targets are unchanged.
+  and bias the p-values. Alignment and `--out-vcf` targets are unchanged. Rows with a
+  missing genotype were skipped without a message and are now treated the same way.
 
 ### 3. `--out-dog` windows and `--out-qc` insert size
 - **Rationale:** Read-through windows end at the contig end. Annotated introns
@@ -99,17 +107,20 @@ All deltas below were measured on simulated data unless stated otherwise.
 ### 7. `splice-screen` and `outrider`: outliers no longer hide in their own model
 - **Affected outputs:** `splice-screen` table (`p_value`, FDR, ranks, calls),
   `.samples.tsv` (now in every mode; new last column `tested`, new `qc` values,
-  `calls = NA` without FDR calls), cohort size without empty samples; `outrider`
+  `calls = NA` without FDR calls), cohort size without samples that have no tested
+  junction in common with the cohort (empty tables, other contig names; reported
+  and panel); `outrider`
   `.aberrant.tsv` (new columns `reason`, `calls`; samples that stand apart are
   listed, their calls stay in the table) and calls in cohorts with an empty
   sample. `outrider` with fewer than `25` samples is an error. Golden:
   `cohort.splice_screen*.tsv`.
 - **Rationale:** The fit contained the tested cell and the failed sample, so a
   private junction or a failed library raised its own expectation and was
-  reported as normal. Unusual cells are now refitted without themselves. Samples
+  reported as normal. Unusual cells are now refitted without themselves
+  and get the larger `p` of a beta-binomial and a logit-normal background. Samples
   whose profile no other sample shares are named but stay in the model: leaving
   them out also removed normal samples and their calls in cohorts with many
-  latent factors.
+  latent factors. In a cohort of replicates nobody is marked.
 - **Measured delta:** the two planted outliers of the golden cohort: `p = 1.0 ->
   5.7e-23` and `1.9e-23`. The cohort numbers in
   [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md) come from the

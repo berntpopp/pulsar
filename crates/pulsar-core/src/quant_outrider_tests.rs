@@ -403,7 +403,7 @@ fn a_failed_sample_is_named_whatever_q_and_output_filters() {
     let recs = with_failed_sample(9, 371);
     let run = |cfg: &OutriderConfig| detect_outliers_and_aberrant_samples(&recs, &[], cfg);
     let default = OutriderConfig::default();
-    let qc = |s: &OutriderScreen| (s.aberrant.clone(), s.standing_apart.clone());
+    let qc = |s: &OutriderScreen| (s.aberrant.clone(), s.standing_apart.groups.clone());
     for null in [OutriderNull::NbAe, OutriderNull::T] {
         for latent_q in [None, Some(3)] {
             let base = OutriderConfig {
@@ -450,10 +450,10 @@ fn two_samples_that_failed_the_same_way_are_named_together() {
     let cfg = OutriderConfig::default();
     let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
     assert_eq!(got.aberrant, Vec::<usize>::new());
-    assert_eq!(got.standing_apart, [[9, 23]]);
+    assert_eq!(got.standing_apart.groups, [[9, 23]]);
     // One of the two has too many outliers and is removed: the other one is still named.
     let first = Tested::new(&recs, (0..recs.len()).collect(), &[], &cfg);
-    assert_eq!(first.standing_apart(&[9]), [[23]]);
+    assert_eq!(first.standing_apart(&[9]).groups, [[23]]);
 }
 
 /// `n x 600` cohort with `factors` latent factors (log SD 0.6 together), NB noise.
@@ -501,7 +501,7 @@ fn a_lost_gene_is_called_and_no_normal_sample_is_flagged_with_many_factors() {
         let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
         assert_eq!(got.aberrant, Vec::<usize>::new(), "{n} x {factors}");
         assert_eq!(
-            got.standing_apart,
+            got.standing_apart.groups,
             Vec::<Vec<usize>>::new(),
             "{n} x {factors}"
         );
@@ -523,7 +523,11 @@ fn no_sample_is_flagged_in_a_cohort_without_failures() {
         let (recs, _) = low_rank_nb(40, 600, seed);
         let got = detect_outliers_and_aberrant_samples(&recs, &[], &OutriderConfig::default());
         assert_eq!(got.aberrant, Vec::<usize>::new(), "seed {seed}");
-        assert_eq!(got.standing_apart, Vec::<Vec<usize>>::new(), "seed {seed}");
+        assert_eq!(
+            got.standing_apart.groups,
+            Vec::<Vec<usize>>::new(),
+            "seed {seed}"
+        );
     }
 }
 

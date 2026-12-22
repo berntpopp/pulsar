@@ -10,7 +10,7 @@ use pulsar_core::splicing_ae_screen::{PreparedBbAe, SpliceAeConfig, prepare_bb_a
 
 use super::{Mode, RowFmt, SpliceScreenArgs, no_data_names};
 use crate::CliError;
-use crate::cohort_out::stands_apart_message;
+use crate::cohort_out::stands_apart_messages;
 
 /// `--null bb-ae` (default) `| loo-bb`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
 pub(super) fn bb_ae_opts(
@@ -61,15 +61,8 @@ pub(super) fn bb_ae_prepare<'a>(
              denominator >= 10, so nothing can be tested; use --null loo-bb for shallow cohorts{empty}"
         )));
     }
-    for group in &prep.standing_apart {
-        let names: Vec<&str> = (group.iter())
-            .filter_map(|&s| a.samples.iter().chain(&a.panel).nth(s))
-            .map(|s| s.0.as_str())
-            .collect();
-        eprintln!(
-            "pulsar splice-screen: warning: {}",
-            stands_apart_message(&names)
-        );
+    for message in stands_apart_messages(&prep.standing_apart, cohort.len(), |s| a.name(s)) {
+        eprintln!("pulsar splice-screen: warning: {message}");
     }
     Ok(prep)
 }

@@ -444,7 +444,10 @@ fn cli_splice_screen_counts_only_samples_with_data() {
     // 101 samples of which two are empty: ranks, not FDR calls.
     empty_tables(&tmp, 4..5);
     let (ok, err) = run(101);
-    assert!(ok && err.contains("2 of 101 samples have no data"), "{err}");
+    assert!(
+        ok && err.contains("2 of 101 samples have no testable junction"),
+        "{err}"
+    );
     let head = fs::read_to_string(&out).unwrap_or_default();
     assert!(head.lines().next().is_some_and(|h| h.ends_with("\trank")));
     // More than a quarter empty: no junction passes the 25 % quantile, the message says why.
@@ -454,6 +457,40 @@ fn cli_splice_screen_counts_only_samples_with_data() {
         !ok && err.contains("remove them: S003, S004") && err.contains("S014"),
         "{err}"
     );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Tables with contigs `1`, `2` add nothing to a background with `chr1`, `chr2`: 101 samples of which
+/// ten are named that way are 91, and a panel can be affected as well as the reported samples.
+#[test]
+fn cli_splice_screen_counts_only_samples_with_tested_junctions() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_contigs_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_noisy_cohort(&tmp, 101, 60);
+    for s in 91..101 {
+        let path = tmp.join(format!("S{s:03}.fraser.tsv"));
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::write(&path, text.replace("\tchr1\t", "\t1\t"));
+    }
+    let out = tmp.join("o.tsv");
+    for null in ["bb-ae", "loo-bb"] {
+        for reported in [101, 60] {
+            let mut args = vec![String::from("-o"), out.display().to_string()];
+            args.extend(["--null", null].map(String::from));
+            args.extend_from_slice(&specs[..reported]);
+            for p in &specs[reported..] {
+                args.extend([String::from("--panel"), p.clone()]);
+            }
+            let (ok, err) = run_screen(&args);
+            let named = "10 of 101 samples have no testable junction in common with the cohort";
+            assert!(
+                ok && err.contains(named) && err.contains("S091, S092") && err.contains("S100"),
+                "{null}, {reported} reported: {err}"
+            );
+            let table = fs::read_to_string(&out).unwrap_or_default();
+            assert!(table.lines().next().is_some_and(|h| h.ends_with("\trank")));
+        }
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 

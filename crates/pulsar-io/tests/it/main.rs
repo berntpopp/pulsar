@@ -365,6 +365,7 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
     assert_eq!(
         vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default(),
         vec![
+            (19, b'C', b'T'), // `./.`: no genotype, an ungenotyped site
             (29, b'G', b'a'),
             (39, b'T', b'C'),
             (50, b'C', b'T'),
@@ -373,14 +374,16 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
             (89, b'A', b'C'),
             (89, b'A', b'g'),
             (94, b'A', b'C'),
+            (99, b'A', b'G'), // no `GT`
         ]
     );
+    assert_eq!(vset.ungenotyped_by_chrom["chr1"], [19, 69, 99]);
     assert_eq!(
         (
             vset.hom_alt_by_chrom.get("chr1"),
             vset.unphased_het_by_chrom.get("chr1")
         ),
-        (Some(&vec![94]), Some(&vec![39, 69, 79]))
+        (Some(&vec![94]), Some(&vec![19, 39, 69, 79, 99]))
     );
     assert_eq!(vset.phase_set_by_chrom["chr1"], vec![(29, 7), (50, 11)]);
     verify_gtf_par_transcripts(&tmp)

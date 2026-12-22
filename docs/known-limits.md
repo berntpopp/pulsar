@@ -57,8 +57,18 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   `6–12 bp` were called, but at most `2` of `120` of `13–15 bp`. Longer indels,
   complex MNVs and structural variants are not emitted.
 - **`FILTER=LowGQ` in `--out-vcf`:** The row has a `GQ` below `20`. At a site
-  outside `--vcf` an ALT is certain there, but not the genotype. Keep only `PASS`
+  outside `--vcf` an ALT is certain there, but not the genotype. An indel with fewer
+  than `8` fragments that can tell it from REF is always `LowGQ`. Keep only `PASS`
   rows for a confident call set.
+- **Heterozygous indels written as `1/1`:** Reads that end near an indel cannot tell
+  it from REF. If they are most reads of the REF haplotype, a het can be `1/1`
+  `PASS`: `3` of `14856` simulated het indels, `2` of them opposite an insertion of
+  `40 bp`.
+- **Indels in SNV clusters:** Between SNVs a few bases apart the aligner can place
+  gaps instead of mismatches. Such an indel is written only if its share of all
+  reads rules out `0/0`. In simulated clusters `12` of `1160` real het indels with
+  `3–6` ALT reads were lost, and `153` false indels were `PASS`. SNVs listed in
+  `--vcf` avoid both.
 - **Contaminated sites:** The genotype model expects few errors. If a third base
   has about `1/8` or more of the reads, a homozygous SNV can become `1/2`,
   mostly `LowGQ`. In simulations with `10 %` such reads at `15–40x`, `8 %` of the
@@ -137,21 +147,39 @@ All numbers here are simulated, at 5 % FDR.
 - **Calibration of `splice-screen --null bb-ae`:** The tested `p` is the larger
   one of a beta-binomial and a logit-normal background, because the cohort cannot
   show which one is right. In simulated cohorts of `100` without outliers,
-  `p <= 1e-4` occurred `0.2–1.1` times as often as expected, whichever of the two
-  the variation followed. The price is power for partial losses at that size
-  (3 latent factors): a junction that lost `30 %` of its share was called in `13`
-  of `20` cases at `400` reads and `6` of `20` at `100`, one that lost `50 %` in `8`
-  of `20` at `40` reads and always from `100` reads. Over cohorts with 1 to 15
-  factors, `165` of `200` losses of `60–90 %` were called (`188` with the
-  beta-binomial alone); all `200` were among the ten smallest p-values of their
-  sample (`--all`).
+  `p <= 1e-4` occurred `0.2–1.7` times as often as expected, whichever of the two
+  the variation followed, and `0.00–0.04` false calls were made per sample; with
+  `25–50` samples (ranks only) it was up to `3.8` times. Which one real junctions
+  follow is not known.
+- **Partial losses:** What can be called depends on how much a junction varies
+  between samples. `100` simulated samples, one carrier, `100` or `400` reads,
+  variation given as SD on the logit scale (called of tested):
+
+  | loss of the share | SD 0.15 | SD 0.25 | SD 0.4 |
+  |---|---|---|---|
+  | `30 %` | `77` of `120` | `39` of `120` | `16` of `120` |
+  | `50 %` | `109` of `120` | `83` of `120` | `49` of `120` |
+  | `90 %` | `120` of `120` | `119` of `120` | `120` of `120` |
+
+  Further carriers make an event harder to call: `262` of `285` losses of `90 %`
+  shared by three samples, but `156` of `284` losses of `60 %` and `125` of `287`
+  gains. The fit can follow the tested sample itself: `110` of `384` complete
+  losses in samples `6–10` times deeper than the others were not seen (`p` near
+  1), and `59` of `96` shared by two siblings in cohorts of `40`.
 - **Samples that stand apart:** `splice-screen --null bb-ae` and `outrider` name a
   sample, or two or three together, whose profile no other sample shares
   (`STANDS_APART`). They stay in the model, which can adapt to them, so their
-  calls can be missing. Not found: four or more samples that failed the same way
-  (they look like a batch), mild failures (about 10 % of the junctions or genes
-  changed), and most failures in tables with fewer than about `200` testable
+  calls can be missing. A good library with far fewer reads than the others (about
+  a sixth) can be named too. Not found: four or more samples that failed the same
+  way (they look like a batch), mild failures (about 10 % of the junctions or
+  genes changed), and most failures in tables with fewer than about `200` testable
   genes or junctions.
+- **Several libraries per person:** If at least half of the samples have a
+  replicate or a second library of the same person, every sample can stand apart.
+  More than a quarter of the cohort is never marked; one line on stderr reports it
+  instead, and failed libraries are then not named. In a narrow range of
+  similarity, single samples without a replicate were marked in cohorts made mostly
+  of triplets. Use one library per person where possible.
 - **`splice-screen --null loo-bb`:** Time grows quadratically with the number of
   samples.
 - **Library-only analysis code:** `causal_splice`, `splicing_gene`,

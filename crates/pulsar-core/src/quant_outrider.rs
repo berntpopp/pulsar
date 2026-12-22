@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::cohort_guard::samples_standing_apart;
+use crate::cohort_guard::{StandingApart, samples_standing_apart};
 use crate::fmath;
 use crate::outrider_ae::{centred_log, fit_nb_autoencoder};
 use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
@@ -141,10 +141,10 @@ pub struct OutriderScreen {
     pub aberrant: Vec<usize>,
     /// Those of `aberrant` that have no reads in the tested genes.
     pub no_reads: Vec<usize>,
-    /// Groups of one to three other samples whose profile no other sample shares (`cohort_guard`):
+    /// Other samples whose profile no other sample shares (`cohort_guard`):
     /// probably failed, but hidden by a latent factor of their own. They stay in the model and keep
     /// their calls; few calls there are no evidence of normal expression.
-    pub standing_apart: Vec<Vec<usize>>,
+    pub standing_apart: StandingApart,
 }
 
 /// As [`detect_cohort_expression_outliers`], plus the sample QC of [`OutriderScreen`].
@@ -241,17 +241,19 @@ impl Tested {
     }
 
     /// Groups of kept samples that stand apart (cohort indices), without those already `failed`.
-    fn standing_apart(&self, failed: &[usize]) -> Vec<Vec<usize>> {
+    fn standing_apart(&self, failed: &[usize]) -> StandingApart {
         let ln_sf: Vec<f64> = self.sf.iter().copied().map(fmath::ln).collect();
         let rows = centred_log(&self.counts(), &ln_sf).0;
-        (samples_standing_apart(&rows, self.keep.len()).into_iter())
+        let mut apart = samples_standing_apart(&rows, self.keep.len());
+        apart.groups = (apart.groups.into_iter())
             .map(|g| {
                 (g.into_iter().map(|s| self.keep[s]))
                     .filter(|s| !failed.contains(s))
                     .collect::<Vec<_>>()
             })
             .filter(|g| !g.is_empty())
-            .collect()
+            .collect();
+        apart
     }
 
     /// Calls passing the output filters, and the number of outlying genes of each kept sample.
