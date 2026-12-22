@@ -2,6 +2,7 @@ use super::*;
 use crate::aligner::{IndexContig, VariantSplicedIndex};
 use crate::realign::RealignTier;
 use crate::short_vcf_genotype::triallelic_call;
+use crate::short_vcf_span::{Carriers, RefDepth};
 use GenotypeCall::{Het, HomAlt, HomRef};
 use KinshipRelation::{DuplicateOrMonozygotic, FirstDegree, Unrelated};
 use rand::{Rng, SeedableRng};
@@ -469,9 +470,20 @@ fn compound_het_indels_are_one_multiallelic_record() {
     let cfg = ShortVcfConfig::default();
     let key = |r: &str, a: &str| (0u8, 90u32, r.as_bytes().to_vec(), a.as_bytes().to_vec());
     let (d3, d6, i2) = (key("TCCC", "T"), key("TCCCGCC", "T"), key("T", "TAA"));
-    // `(ALT fragments, those counted as spanning)` per indel, and all spanning fragments.
-    let run = |keys: &[(&SrIndelKey, (u32, i32))], spanning: i64| {
-        let r = build_indel_site(keys, (spanning, spanning), &cfg)?;
+    // ALT fragments per indel, and REF ones.
+    let run = |keys: &[(&SrIndelKey, u32)], reference: u32| {
+        let carriers = |&(k, fragments): &(_, u32)| {
+            let mut c = Carriers::default();
+            c.fragments = fragments;
+            (k, c)
+        };
+        let keys: Vec<_> = keys.iter().map(carriers).collect();
+        let keys: Vec<_> = keys.iter().map(|(k, c)| (*k, c)).collect();
+        let depth = RefDepth {
+            vs_first: reference,
+            vs_two: reference,
+        };
+        let r = build_indel_site(&keys, depth, 60, &cfg)?;
         let alt = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
         let ad = (
             r.ref_count,
@@ -489,22 +501,21 @@ fn compound_het_indels_are_one_multiallelic_record() {
         Some(("1/2", r.to_owned(), alts, (ad.0, ad.1, Some(ad.2))))
     };
     assert_eq!(
-        run(&[(&d3, (30, 30)), (&d6, (28, 28))], 58),
+        run(&[(&d3, 30), (&d6, 28)], 0),
         tri("TCCCGCC", "TGCC", "T", (0, 30, 28))
     );
-    // QR5: insertion + deletion. Carriers of either are no REF, whether they span the site or not.
     assert_eq!(
-        run(&[(&i2, (30, 30)), (&d3, (28, 20))], 50),
+        run(&[(&i2, 30), (&d3, 28)], 0),
         tri("TCCC", "TAACCC", "T", (0, 30, 28))
     );
     // Stutter next to a homozygous or heterozygous deletion does not add a record.
     let one = |r: &str, gt, ad: (u32, u32)| {
         Some((gt, r.to_owned(), ("T".to_owned(), None), (ad.0, ad.1, None)))
     };
-    let hom = [(&d3, (120, 100)), (&d6, (3, 3))];
-    assert_eq!(run(&hom, 103), one("TCCC", "1/1", (0, 120)));
-    let het = [(&d3, (30, 28)), (&d6, (3, 0))];
-    assert_eq!(run(&het, 58), one("TCCC", "0/1", (30, 30)));
+    let hom = [(&d3, 120), (&d6, 3)];
+    assert_eq!(run(&hom, 0), one("TCCC", "1/1", (0, 120)));
+    let het = [(&d3, 30), (&d6, 3)];
+    assert_eq!(run(&het, 30), one("TCCC", "0/1", (30, 30)));
 }
 
 /// A target site whose reads carry another ALT reports it instead of a confident `1/1` or `./.`.

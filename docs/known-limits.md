@@ -57,8 +57,18 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   `6–12 bp` were called, but at most `2` of `120` of `13–15 bp`. Longer indels,
   complex MNVs and structural variants are not emitted.
 - **`FILTER=LowGQ` in `--out-vcf`:** The row has a `GQ` below `20`. At a site
-  outside `--vcf` an ALT is certain there, but not the genotype. Keep only `PASS`
+  outside `--vcf` an ALT is certain there, but not the genotype. An indel with fewer
+  than `8` fragments that can tell it from REF is always `LowGQ`. Keep only `PASS`
   rows for a confident call set.
+- **Heterozygous indels written as `1/1`:** Reads that end near an indel cannot tell
+  it from REF. If they are most reads of the REF haplotype, a het can be `1/1`
+  `PASS`: `3` of `14856` simulated het indels, `2` of them opposite an insertion of
+  `40 bp`.
+- **Indels in SNV clusters:** Between SNVs a few bases apart the aligner can place
+  gaps instead of mismatches. Such an indel is written only if its share of all
+  reads rules out `0/0`. In simulated clusters `12` of `1160` real het indels with
+  `3–6` ALT reads were lost, and `153` false indels were `PASS`. SNVs listed in
+  `--vcf` avoid both.
 - **Contaminated sites:** The genotype model expects few errors. If a third base
   has about `1/8` or more of the reads, a homozygous SNV can become `1/2`,
   mostly `LowGQ`. In simulations with `10 %` such reads at `15–40x`, `8 %` of the
