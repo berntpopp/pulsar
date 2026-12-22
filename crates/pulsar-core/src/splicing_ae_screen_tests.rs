@@ -1,6 +1,10 @@
 use super::*;
-use crate::splicing::{PackedJunctionKey, SpliceStrand};
-use crate::splicing_ae::tests::cohort;
+use crate::fmath;
+use crate::outrider_qsel::std_normal;
+use crate::splicing::{PackedJunctionKey, SpliceStrand, logistic};
+use crate::splicing_ae::tests::{cohort, polya};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 
 #[test]
 fn expression_filter_needs_one_deep_sample_and_a_covered_quartile() {
@@ -138,6 +142,58 @@ fn held_out_p_values_stay_calibrated_without_outliers() {
     }
 }
 
+/// Outlier-free cohort of 100 samples: share of each junction uniform in 2 % to 98 %, 30 to 300 reads,
+/// `ln rho ~ N(ln 0.01, 1)`. The over-dispersion is beta-binomial, or normal on the logit scale with
+/// the same variance of the share.
+fn null_cohort(junctions: usize, logit_normal: bool, seed: u64) -> JunctionCounts {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut c = JunctionCounts::default();
+    for _ in 0..junctions {
+        let share: f64 = rng.gen_range(0.02..0.98);
+        let rho = (0.01 * fmath::exp(std_normal(&mut rng))).min(0.3);
+        let (var, eta) = (share * (1.0 - share), fmath::ln(share / (1.0 - share)));
+        let sd = (rho / var).sqrt().min(1.5);
+        let (k, n) = (0..100)
+            .map(|_| {
+                let reads: u32 = rng.gen_range(30..300);
+                let (mu, t) = if logit_normal {
+                    (logistic(eta + sd * std_normal(&mut rng)), 1e9)
+                } else {
+                    (share, (1.0 - rho) / rho)
+                };
+                let k = polya(&mut rng, reads, mu * t, (1.0 - mu) * t);
+                (k, f64::from(reads))
+            })
+            .unzip();
+        c.k.push(k);
+        c.n.push(n);
+    }
+    c
+}
+
+/// The tail that FDR calls live on, whichever family the over-dispersion has: at most 1.5 times
+/// nominal at `1e-4`.
+#[test]
+#[expect(clippy::cast_precision_loss, reason = "cell counts fit in f64")]
+fn far_tail_of_the_held_out_p_values_is_calibrated_for_two_families() {
+    for logit_normal in [false, true] {
+        let rows = rows_of(&null_cohort(1_000, logit_normal, 1));
+        // No search for `q`: it takes most of the time.
+        let ae = SpliceAeConfig {
+            latent_q: Some(1),
+            ..SpliceAeConfig::default()
+        };
+        let res = screen_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 100);
+        let cells = res.cells.len();
+        let hits = res.cells.iter().filter(|x| x.p_value <= 1e-4).count();
+        let rate = hits as f64 / cells as f64;
+        assert!(
+            cells > 90_000 && rate <= 1.5e-4,
+            "logit-normal {logit_normal}: P(p <= 1e-4) = {rate} ({hits} of {cells})"
+        );
+    }
+}
+
 #[test]
 fn held_out_screen_is_identical_for_every_thread_count_and_for_all_cells() {
     let (c, _) = with_private_junctions(30, 46);
@@ -160,34 +216,55 @@ fn held_out_screen_is_identical_for_every_thread_count_and_for_all_cells() {
     assert_eq!(one, run(2, &all), "--all changes the filters, not the p");
 }
 
-#[test]
-fn a_failed_sample_is_not_absorbed_by_a_latent_factor() {
-    let mut c = cohort((40, 500, 1), 47, &[]);
-    // Sample 6: a third of the junctions swapped to their complement.
-    for i in (0..500).step_by(3) {
-        c.k[i][6] = c.n[i][6] - c.k[i][6];
+/// A third of the junctions of `samples` swapped to their complement.
+fn fail(c: &mut JunctionCounts, samples: &[usize]) {
+    for i in (0..c.k.len()).step_by(3) {
+        for &s in samples {
+            c.k[i][s] = c.n[i][s] - c.k[i][s];
+        }
     }
-    let rows = rows_of(&c);
-    let calls = |ae: SpliceAeConfig| {
-        let cfg = Fraser2OutlierConfig::default();
-        let prep = prepare_bb_ae(&rows, &cfg, &ae, 40);
-        let mut per = vec![0; 40];
-        let _ = prep.stream_samples::<()>(&cfg, ae.fdr_method, |s, cells| {
-            per[s] = (cells.iter())
-                .filter(|x| x.padj_fdr <= 0.1 && x.delta_jaccard.abs() >= 0.1)
-                .count();
-            Ok(())
-        });
-        (prep.dominating, per)
-    };
-    for latent_q in [None, Some(3)] {
-        let (dominating, per) = calls(SpliceAeConfig {
+}
+
+#[test]
+fn failed_samples_that_a_latent_factor_absorbs_are_named() {
+    for failed in [vec![6], vec![6, 20], vec![6, 20, 31]] {
+        let mut c = cohort((40, 500, 1), 47, &[]);
+        fail(&mut c, &failed);
+        let rows = rows_of(&c);
+        for latent_q in [None, Some(3)] {
+            let ae = SpliceAeConfig {
+                latent_q,
+                ..SpliceAeConfig::default()
+            };
+            let prep = prepare_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 40);
+            assert_eq!(prep.standing_apart, [failed.as_slice()], "q {latent_q:?}");
+        }
+    }
+}
+
+/// With a large `--latent-q` the former guard left normal samples out and called cells in them.
+#[test]
+fn normal_samples_keep_their_place_whatever_q_is_asked_for() {
+    for (seed, latent_q) in [(51, Some(15)), (52, Some(20)), (53, None)] {
+        let c = cohort((25, 400, 3), seed, &[]);
+        let ae = SpliceAeConfig {
             latent_q,
             ..SpliceAeConfig::default()
-        });
-        assert_eq!(dominating, [6], "q {latent_q:?}");
-        assert!(per[6] > 50, "q {latent_q:?}: {per:?}");
-        assert!(per.iter().sum::<usize>() - per[6] <= 6, "{per:?}");
+        };
+        let (rows, cfg) = (rows_of(&c), Fraser2OutlierConfig::default());
+        let prep = prepare_bb_ae(&rows, &cfg, &ae, 25);
+        assert_eq!(
+            prep.standing_apart,
+            Vec::<Vec<usize>>::new(),
+            "{latent_q:?}"
+        );
+        let res = screen_bb_ae(&rows, &cfg, &ae, 25);
+        let called = |x: &&Fraser2CohortOutlier| x.padj_fdr <= 0.05 && x.delta_jaccard.abs() >= 0.1;
+        let calls = res.cells.iter().filter(called).count();
+        assert!(
+            calls <= 2,
+            "q {latent_q:?}: {calls} calls without an outlier"
+        );
     }
 }
 

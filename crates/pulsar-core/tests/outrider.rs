@@ -83,7 +83,8 @@ fn all_calls() -> OutriderConfig {
 
 #[test]
 fn outrider_empty_cohort_returns_no_calls() {
-    let (calls, bad) = detect_outliers_and_aberrant_samples(&[], &[], &t_null());
+    let screen = detect_outliers_and_aberrant_samples(&[], &[], &t_null());
+    let (calls, bad) = (screen.calls, screen.aberrant);
     assert!(calls.is_empty() && bad.is_empty());
 }
 

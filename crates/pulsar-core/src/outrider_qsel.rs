@@ -54,7 +54,7 @@ impl LatentQChoice {
 /// Eigenvalues (ascending) of the symmetric `n x n` row-major `a`: Householder reduction to
 /// tridiagonal form, `O(n^3)` once, then bisection on the Sturm sequence of each eigenvalue, `O(n)`
 /// per step (Golub & Van Loan, *Matrix Computations*, 8.3 and 8.4).
-fn sym_eigenvalues(a: Vec<f64>, n: usize) -> Vec<f64> {
+pub(crate) fn sym_eigenvalues(a: Vec<f64>, n: usize) -> Vec<f64> {
     let (diag, off) = tridiagonalise(a, n);
     // Gershgorin bound of the spectrum.
     let radius = |i: usize| {
@@ -159,12 +159,19 @@ pub(crate) fn gavish_donoho_rank_centred(xc: &[Vec<f64>], n: usize) -> usize {
     gavish_donoho_rank_of_gram(gram(xc, n), n, xc.len())
 }
 
-/// Gavish-Donoho rank from the Gram matrix `X^T X` (`n x n`) of `rows` centred rows.
+/// `omega(beta)` of the module docs: singular values above `omega` times the median one are signal.
 #[expect(
     clippy::cast_precision_loss,
     reason = "row and sample counts fit in f64"
 )]
-pub(crate) fn gavish_donoho_rank_of_gram(gram: Vec<f64>, n: usize, rows: usize) -> usize {
+pub(crate) fn gavish_donoho_omega(samples: usize, rows: usize) -> f64 {
+    let (lo, hi) = (samples.min(rows) as f64, samples.max(rows) as f64);
+    let beta = lo / hi.max(1.0);
+    0.56 * beta.powi(3) - 0.95 * beta.powi(2) + 1.82 * beta + 1.43
+}
+
+/// Gavish-Donoho rank from the Gram matrix `X^T X` (`n x n`) of `rows` centred rows.
+fn gavish_donoho_rank_of_gram(gram: Vec<f64>, n: usize, rows: usize) -> usize {
     let samples = (0..n).filter(|&s| gram[s * n + s] > 0.0).count();
     let mut sv: Vec<f64> = sym_eigenvalues(gram, n)
         .into_iter()
@@ -173,9 +180,7 @@ pub(crate) fn gavish_donoho_rank_of_gram(gram: Vec<f64>, n: usize, rows: usize) 
     sv.sort_by(|a, b| b.total_cmp(a));
     // Centring removes one dimension; with fewer rows than samples the rank is the row count.
     sv.truncate(samples.saturating_sub(1).min(rows));
-    let (lo, hi) = (samples.min(rows) as f64, samples.max(rows) as f64);
-    let beta = lo / hi.max(1.0);
-    let omega = 0.56 * beta.powi(3) - 0.95 * beta.powi(2) + 1.82 * beta + 1.43;
+    let omega = gavish_donoho_omega(samples, rows);
     let mut asc = sv.clone();
     asc.reverse();
     let tau = omega * median_sorted(&asc);

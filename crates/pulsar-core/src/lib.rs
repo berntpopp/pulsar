@@ -82,6 +82,7 @@ mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
 pub mod splicing_ae;
+mod splicing_ae_logit;
 mod splicing_ae_loo;
 pub mod splicing_ae_screen;
 mod splicing_cohort;

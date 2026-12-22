@@ -1,8 +1,8 @@
 //! Cohort screen on the `bb-ae` model of [`crate::splicing_ae`] (`splice-screen --null bb-ae`):
 //! junction filter, automatic `q`, fit, held-out refits and per-sample FDR.
 //!
-//! A sample that would own a latent factor (`cohort_guard`) is left out of the fit and only gets
-//! latent scores under the model of the others, so no factor can absorb it.
+//! A failed library can own a latent factor, which then explains it away. Such samples are named
+//! (`cohort_guard`), not removed: whatever is called in them is still reported.
 //!
 //! Cells with `n >= min_coverage` are tested with the exact two-sided beta-binomial `p` against
 //! `(mu_ij, rho_i)`; `padj` is BH or BY within each sample; `delta = k / n - mu`. The fit contains
@@ -12,13 +12,12 @@
 
 use rayon::prelude::*;
 
-use crate::cohort_guard::dominating_samples;
-use crate::outrider_ae::project_scores;
+use crate::cohort_guard::samples_standing_apart;
 use crate::outrider_qsel::LatentQChoice;
 use crate::quant_outrider::FdrMethod;
 use crate::splicing::{Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig};
 use crate::splicing_ae::{
-    BbAeFit, BbObs, JunctionCounts, MIN_Q25_DENOM, MIN_SPLIT_ONE, centred_logit, effective_q,
+    BbAeFit, JunctionCounts, MIN_Q25_DENOM, MIN_SPLIT_ONE, centred_logit, effective_q,
     fit_bb_autoencoder, select_splice_latent_q,
 };
 use crate::splicing_ae_loo::{HeldOut, HeldOutCohort};
@@ -130,8 +129,9 @@ pub struct PreparedBbAe<'a> {
     pub rounds: usize,
     /// Cells of each cohort sample with a testable denominator.
     pub tested: Vec<usize>,
-    /// Samples left out of the fit because one latent factor would describe only them.
-    pub dominating: Vec<usize>,
+    /// Groups of one to three samples whose profile no other sample shares (`cohort_guard`). They
+    /// stay in the model and keep their cells: this marks them, it changes no `p`.
+    pub standing_apart: Vec<Vec<usize>>,
 }
 
 impl PreparedBbAe<'_> {
@@ -177,11 +177,16 @@ impl PreparedBbAe<'_> {
                     &mut obs,
                 );
                 obs.into_iter().map(move |(s, row, total_denom)| {
-                    let (mu, rho) = held.binary_search_by_key(&s, |h| h.sample).map_or_else(
-                        |_| (fit.mu(i, s), fit.rho[i]),
-                        |at| (held[at].mu, held[at].rho),
+                    let model = held.binary_search_by_key(&s, |h| h.sample).map_or_else(
+                        |_| {
+                            let (mu, rho) = (fit.mu(i, s), fit.rho[i]);
+                            let k = row.split_count.min(total_denom);
+                            let p = exact_beta_binomial_two_sided_p(k, total_denom, mu, rho);
+                            (mu, rho, p)
+                        },
+                        |at| (held[at].mu, held[at].rho, held[at].p),
                     );
-                    tested_cell(s, row, total_denom, (mu, rho))
+                    tested_cell(s, row, total_denom, model)
                 })
             })
             .collect()
@@ -192,7 +197,7 @@ fn tested_cell(
     sample_idx: usize,
     row: Fraser2JaccardRow,
     total_denom: u32,
-    (mu, rho): (f64, f64),
+    (mu, rho, p_value): (f64, f64, f64),
 ) -> Fraser2CohortOutlier {
     let (k, d) = (row.split_count.min(total_denom), f64::from(total_denom));
     // the model's k / n scale (the file `jaccard` has a pseudocount at zero splits)
@@ -205,7 +210,7 @@ fn tested_cell(
         cohort_mean_jaccard: mu,
         delta_jaccard: delta,
         z_score: delta / sd.max(1e-9),
-        p_value: exact_beta_binomial_two_sided_p(k, total_denom, mu, rho),
+        p_value,
         padj_fdr: 1.0,
     }
 }
@@ -257,62 +262,30 @@ pub fn prepare_bb_ae<'a>(
         q_choice: None,
         rounds: 0,
         tested,
-        dominating: Vec::new(),
+        standing_apart: Vec::new(),
     };
     if prep.junctions > 0 && rows.len() >= 4 {
-        fit_prepared(&mut prep, counts, min_n, ae.latent_q);
+        fit_prepared(&mut prep, &counts, min_n, ae.latent_q);
     }
     prep
 }
 
-/// Choose `q`, fit the samples that do not dominate a factor, score the others under that model,
-/// and refit the unusual cells of the reported samples without themselves.
-fn fit_prepared(prep: &mut PreparedBbAe<'_>, mut c: JunctionCounts, min_n: f64, q: Option<usize>) {
+/// Choose `q`, fit all samples, and refit the unusual cells of the reported samples without
+/// themselves.
+fn fit_prepared(prep: &mut PreparedBbAe<'_>, c: &JunctionCounts, min_n: f64, q: Option<usize>) {
     let n = prep.rows.len();
-    prep.dominating = dominating_samples(&centred_logit(&c).0, n, q.unwrap_or(1));
-    let left_out = take_samples(&mut c, &prep.dominating);
-    prep.q_choice = q.is_none().then(|| select_splice_latent_q(&c, min_n));
+    prep.standing_apart = samples_standing_apart(&centred_logit(c).0, n);
+    prep.q_choice = q.is_none().then(|| select_splice_latent_q(c, min_n));
     prep.q = effective_q(q.or(prep.q_choice.as_ref().map(|c| c.q)).unwrap_or(1), n);
-    let mut fit = fit_bb_autoencoder(&c, prep.q);
+    let fit = fit_bb_autoencoder(c, prep.q);
     prep.rounds = fit.rounds;
-    for (&s, col) in prep.dominating.iter().zip(&left_out) {
-        fit.latent[s] = project_sample(&fit, col);
-    }
     let cohort = HeldOutCohort {
-        counts: &c,
-        left_out: prep.dominating.iter().copied().zip(&left_out).collect(),
+        counts: c,
         fit: &fit,
         min_n,
     };
     prep.held_out = cohort.refit_unusual_cells(prep.n_reported);
     prep.fit = Some(fit);
-}
-
-/// Remove the counts of `samples` (their cells become uncovered) and return them, `(k, n)` per
-/// junction.
-fn take_samples(c: &mut JunctionCounts, samples: &[usize]) -> Vec<Vec<(f64, f64)>> {
-    (samples.iter())
-        .map(|&s| {
-            (c.k.iter_mut().zip(&mut c.n))
-                .map(|(k, n)| (std::mem::take(&mut k[s]), std::mem::take(&mut n[s])))
-                .collect()
-        })
-        .collect()
-}
-
-/// Latent scores of a sample outside the fit from its `(k, n)` per junction.
-fn project_sample(fit: &BbAeFit, counts: &[(f64, f64)]) -> Vec<f64> {
-    let obs: Vec<BbObs<'_>> = (counts.iter().enumerate())
-        .filter(|(_, (_, n))| *n > 0.0)
-        .map(|(i, &(k, n))| BbObs {
-            x: &fit.decoder[i],
-            off: fit.bias[i],
-            k,
-            n,
-            t: (1.0 - fit.rho[i]) / fit.rho[i],
-        })
-        .collect();
-    project_scores(&fit.latent, &obs)
 }
 
 /// Run the `bb-ae` screen over the cohort (reported samples first, `n_reported` of them).
