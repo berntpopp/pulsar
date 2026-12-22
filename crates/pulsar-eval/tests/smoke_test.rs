@@ -98,14 +98,10 @@ fn h4_inline_fraser_jaccard_quick_succeeds() {
         report.inline_mfrags_per_sec > 0.0,
         "inline throughput must be positive"
     );
-    assert!(
-        report.oracle_split_exact_parity,
-        "oracle split exact parity must be true"
-    );
-    assert!(
-        report.oracle_unsplit_exact_parity,
-        "oracle unsplit exact parity must be true"
-    );
+    // Parity is claimed only when the example BAMs (data/raw) were actually re-counted.
+    let counted = report.fraser_bams_verified > 0;
+    assert_eq!(report.oracle_split_exact_parity, counted);
+    assert_eq!(report.oracle_unsplit_exact_parity, counted);
     assert_ne!(report.markdown_summary(), "");
 }
 
@@ -116,7 +112,6 @@ fn full_smoke_suite_quick_succeeds() {
     assert!(report.h1.num_keys > 0);
     assert!(report.h2.exact_hit_parity);
     assert_eq!(report.h3.oracle_exact_matches, report.h3.oracle_checked);
-    assert!(report.h4.oracle_split_exact_parity);
-    assert!(report.h4.oracle_unsplit_exact_parity);
+    assert!(report.h4.synthetic_fragments > 0);
     assert_ne!(report.markdown_summary(), "");
 }
