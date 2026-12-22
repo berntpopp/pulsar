@@ -47,6 +47,7 @@ pub mod phasing_model;
 mod phasing_sites;
 mod pos_sums;
 pub mod qc;
+mod qc_insert;
 pub mod quant;
 mod quant_ase_calls;
 pub mod quant_diff;

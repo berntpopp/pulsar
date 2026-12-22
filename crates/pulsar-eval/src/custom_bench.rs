@@ -480,7 +480,9 @@ fn record_stream_chunk(
             c.record_mates(mates);
         }
         if let Some(q) = qc {
-            q.record_chunk(chunk.len(), mates, |i| fragment_reads(&chunk[i]));
+            q.record_chunk(&index.chroms, chunk.len(), mates, |i| {
+                fragment_reads(&chunk[i])
+            });
         }
     };
     rayon::join(observe_vcf, record_cov_qc).0
