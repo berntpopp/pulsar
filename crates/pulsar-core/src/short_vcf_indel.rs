@@ -10,7 +10,7 @@ use crate::stats::exact_beta_binomial_two_sided_p;
 const MAX_SR_INDEL_LEN: usize = 15;
 /// Minimum distance (bp) from aligned read ends to avoid soft-clip boundary indel artifacts.
 const INDEL_END_MARGIN: usize = 4;
-/// Window (bp) for clustered same-strand ADAR hyper-editing (`>= 3` calls in 100 bp).
+/// Clustered same-strand ADAR hyper-editing: every member of a run of `>= 3` calls within 100 bp.
 const ADAR_CLUSTER_WINDOW: u32 = 100;
 const ADAR_CLUSTER_MIN: usize = 3;
 
@@ -243,46 +243,38 @@ pub(crate) fn build_sr_indel_record(
 }
 
 /// Non-destructively annotate high-specificity APOBEC / ADAR RNA-editing calls (`FILTER=RNA_EDIT`,
-/// `#382`) on de novo SNVs on one chromosome. Never flags `--vcf` target sites or indels.
+/// `#382`) on de novo heterozygous SNVs on one chromosome. An edited transcript pool leaves unedited
+/// reads, so a homozygous call is a germline SNP. Never flags `--vcf` target sites, indels or
+/// multi-allelic records.
 pub(crate) fn flag_chrom_rna_editing(chr: &IndexedChrom, records: &mut [ShortVcfRecord]) {
-    let mut ag_pos = Vec::new();
-    let mut tc_pos = Vec::new();
-    for r in records.iter() {
-        if r.is_target_site || !r.ref_allele.is_empty() {
-            continue;
-        }
-        match (
-            r.ref_base.to_ascii_uppercase(),
-            r.alt_base.to_ascii_uppercase(),
-        ) {
-            (b'A', b'G') => ag_pos.push(r.pos_0b),
-            (b'T', b'C') => tc_pos.push(r.pos_0b),
-            _ => {}
+    let candidate = |r: &ShortVcfRecord| {
+        let snv = r.ref_allele.is_empty() && r.second_alt.is_none();
+        (r.gt == GenotypeCall::Het && snv && !r.is_target_site).then(|| {
+            (
+                r.ref_base.to_ascii_uppercase(),
+                r.alt_base.to_ascii_uppercase(),
+            )
+        })
+    };
+    for adar in [(b'A', b'G'), (b'T', b'C')] {
+        let sites: Vec<usize> = (0..records.len())
+            .filter(|&i| candidate(&records[i]) == Some(adar))
+            .collect();
+        for run in sites.windows(ADAR_CLUSTER_MIN) {
+            let (first, last) = (run[0], run[ADAR_CLUSTER_MIN - 1]);
+            if records[last].pos_0b.abs_diff(records[first].pos_0b) <= ADAR_CLUSTER_WINDOW {
+                for &i in run {
+                    records[i].is_rna_edit = true;
+                }
+            }
         }
     }
     for r in records.iter_mut() {
-        if r.is_target_site || !r.ref_allele.is_empty() {
-            continue;
-        }
-        let pair = (
-            r.ref_base.to_ascii_uppercase(),
-            r.alt_base.to_ascii_uppercase(),
-        );
-        let clustered = match pair {
-            (b'A', b'G') => in_cluster(&ag_pos, r.pos_0b),
-            (b'T', b'C') => in_cluster(&tc_pos, r.pos_0b),
-            _ => false,
-        };
-        if clustered || is_skewed_canonical_editing_site(&chr.ref_seq, r, pair) {
+        if candidate(r).is_some_and(|pair| is_skewed_canonical_editing_site(&chr.ref_seq, r, pair))
+        {
             r.is_rna_edit = true;
         }
     }
-}
-
-fn in_cluster(sorted_pos: &[u32], pos: u32) -> bool {
-    let lo = sorted_pos.partition_point(|&p| p < pos.saturating_sub(ADAR_CLUSTER_WINDOW));
-    let hi = sorted_pos.partition_point(|&p| p <= pos.saturating_add(ADAR_CLUSTER_WINDOW));
-    hi.saturating_sub(lo) >= ADAR_CLUSTER_MIN
 }
 
 /// Canonical APOBEC1 `WCA` (`C>T` in `[AT]CA`, `G>A` in `TG[AT]`) or ADAR `UAG` (`A>G` in `TAG`,
@@ -384,6 +376,29 @@ mod tests {
         assert!(!recs[4].is_rna_edit, "balanced het must remain PASS");
         assert!(!recs[5].is_rna_edit, "target site must never be tagged");
         assert!(!recs[6].is_rna_edit, "indels must never be tagged");
+    }
+
+    /// Q7: three sites must lie within 100 bp together, not each within 100 bp of the middle one, and
+    /// homozygous calls neither count nor get the flag.
+    #[test]
+    fn adar_cluster_is_three_het_calls_within_100_bp() {
+        let flagged = |sites: &[(u32, GenotypeCall)]| -> Vec<u32> {
+            let mut recs: Vec<_> = (sites.iter())
+                .map(|&(p, gt)| ShortVcfRecord {
+                    gt,
+                    ..mk_snv(p, (b'A', b'G'), (15, 15), false)
+                })
+                .collect();
+            flag_chrom_rna_editing(&IndexedChrom::default(), &mut recs);
+            let edits = recs.iter().filter(|r| r.is_rna_edit);
+            edits.map(|r| r.pos_0b).collect()
+        };
+        let (het, hom) = (GenotypeCall::Het, GenotypeCall::HomAlt);
+        assert_eq!(flagged(&[(5, het), (92, het), (178, het)]), [0u32; 0]);
+        let four = [(5, het), (50, het), (105, het), (170, het)];
+        assert_eq!(flagged(&four), [5, 50, 105]);
+        assert_eq!(flagged(&[(5, hom), (50, hom), (70, hom)]), [0u32; 0]);
+        assert_eq!(flagged(&[(5, het), (50, hom), (70, het)]), [0u32; 0]);
     }
 
     #[test]
