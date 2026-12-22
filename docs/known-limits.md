@@ -87,18 +87,26 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   clear length difference, a gap without splice motif, or a clip over the site,
   and not fewer than a skewed heterozygote would have; scattered read errors do
   not count. Of `180` simulated homozygous SNVs and short indels per set, `153`
-  were called at `100` reads with `5 %` read error, `125` at `30` reads, and `100`
-  at `20` reads with `10 %`. At `20-50` ONT reads with `8-10 %` error, up to `5 %`
-  of them were written `0/1`, mostly next to indels and in homopolymers.
-  Homozygous transitions that could be RNA editing are withheld below `18` reads,
-  and at any depth inside an editing motif.
+  were called at `100` reads with `5 %` read error, `127` at `30` reads, and `102`
+  at `20` reads with `10 %`. At `20-50` ONT reads with `8-10 %` error, about `1 %`
+  of the homozygous sites were written `0/1`. Homozygous transitions that could be
+  RNA editing are withheld below `18` reads, and at any depth inside an editing
+  motif.
+- **Long-read SNVs beside a homopolymer:** An SNV with four equal reference bases
+  directly before or after it is never called, with any preset.
+- **ONT SNVs that make or extend a homopolymer:** Reads often lose a base of
+  such a run. That is taken for read errors up to `5 %` of the reads per base of
+  the run. A haplotype that lacks the SNV base has the same sequence, so it can
+  stay unseen: of `500` simulated sites with an SNV opposite such a deletion, `99`
+  were written `1/1` (`GQ` `1`), `195` `0/1` and `206` not at all. The
+  `GQ` of the `0/1` is the evidence beyond read errors. HiFi is not affected.
 - **Long-read heterozygotes written `1/1`:** This happens when RNA does not show
   the other allele: it is silent, its exon is skipped, its transcript uses another
   splice site or ends before the site; when it has less than about `15 %` of the
   reads or only one or two of them; when its clip has under `6` bases, resembles
   the ALT sequence or looks like a poly(A) tail; and with ONT when two short
   deletions of similar length lie opposite each other at a `75:25` expression
-  ratio (`9` of `36` at `40` reads, `4` of `72` at `100-120`). All these calls had a
+  ratio (`10` of `36` at `40` reads, `5` of `72` at `100-120`). All these calls had a
   `GQ` of at most `16` in the simulations.
 - **Long-read `1/1` has a low `GQ`:** from RNA alone a heterozygote with one
   silent allele looks homozygous. `GQ` is measured against that alternative and
