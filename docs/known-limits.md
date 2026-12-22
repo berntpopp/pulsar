@@ -67,11 +67,22 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Overlapping variants in `--out-vcf`:** Two ALTs at one position give one
   multi-allelic record. An SNV opposite a deletion, or overlapping indels that
   start at different positions, are genotyped separately, without a `*` allele.
-- **Long-read homozygous calls:** `1/1` needs at least `8` informative reads and
-  a likelihood that favours read errors over allele-specific expression. A
-  strongly skewed heterozygote (ALT `0.90–0.95`) can be called `1/1` below about
-  `300` reads. Homozygous transitions that could be RNA editing are withheld
+- **Long-read homozygous calls:** `1/1` needs at least `8` informative
+  reads, a likelihood that favours read errors over allele-specific expression, and ALT
+  reads that explain the coverage: reads that show neither allele count against
+  it. Noisy reads at low depth therefore leave homozygous SNVs uncalled: of
+  `100` simulated ones at `30` reads, `78` were called with `1 %` read error and
+  `53` with `5 %`. Homozygous transitions that could be RNA editing are withheld
   below `18` reads, and at any depth inside an editing motif.
+- **Long-read `1/1` has a low `GQ`:** from RNA alone a heterozygote with one
+  silent allele looks homozygous. `GQ` is measured against that alternative and
+  grows with the logarithm of depth: at most `16` at `40` reads, `20` at `100`,
+  `23` at `200`, `32` at `1500`. Do not filter `1/1` by the `GQ` used for
+  heterozygotes. ALT fractions of `0.85-0.95`, by expression or by RNA editing,
+  can still be written `1/1`, with such a low `GQ`.
+- **Long-read sites with two ALT bases:** They are written as two `0/1` records,
+  not as `1/2`; the reference count in `AD` holds all reads without that ALT.
+  With noisy reads the site can stay uncalled.
 - **RNA-seq variant calling coverage floor:** Germline variants in unexpressed
   or very low-coverage exons (`DP < 8`) cannot be called from RNA-seq alone.
 

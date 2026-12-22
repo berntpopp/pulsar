@@ -587,3 +587,44 @@ fn is_homopolymer_flank(ref_seq: &[u8], pos: usize) -> bool {
     };
     has_run(&ref_seq[l_lo..pos]) || has_run(&ref_seq[(pos + 1).min(r_hi)..r_hi])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{AlignConfig, IndexContig};
+    use crate::aligner_long::align_long_read;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// LR-5: a base that 5 of 500 reads show is an error for this depth. It stays a candidate, as
+    /// a neighbour of others, but is not probed in every read; a base in 100 reads is.
+    #[test]
+    fn rare_bases_at_deep_loci_are_not_callable() {
+        let mut rng = ChaCha8Rng::seed_from_u64(5);
+        let seq: Vec<u8> = (0..4_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+        let (het, error) = (1_500, 1_800);
+        let other = |b: u8| if b == b'A' { b'C' } else { b'A' };
+        let reads: Vec<Vec<u8>> = (0..500)
+            .map(|i| {
+                let mut read = seq[1_000..2_200].to_vec();
+                for (pos, every) in [(het, 5), (error, 100)] {
+                    if i % every == 0 {
+                        read[pos - 1_000] = other(seq[pos]);
+                    }
+                }
+                read
+            })
+            .collect();
+        let name = "chr1".into();
+        let index = VariantSplicedIndex::build(&[IndexContig { name, seq }], &[], &[]);
+        let alns = reads
+            .iter()
+            .map(|r| align_long_read(&index, r, &AlignConfig::default()))
+            .collect::<Vec<_>>();
+        let cfg = PhasingConfig::default();
+        let all = [(0..500).collect::<Vec<u32>>()];
+        let sites = discover_candidate_sites(&index, reads.as_slice(), &alns, &all, &cfg);
+        let sites: Vec<_> = sites.iter().map(|s| (s.pos as usize, s.callable)).collect();
+        assert_eq!(sites, [(het, true), (error, false)]);
+    }
+}

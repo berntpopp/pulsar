@@ -3,7 +3,9 @@
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_long::LongReadAlignment;
 use crate::phasing::{DiscoveredRnaVariant, PhasingConfig, ReadVarObs, VariantClass};
+use crate::phasing_alleles::{AlleleSite, AlleleTally, tally_alleles};
 use crate::phasing_mec::try_build_hom_alt_variant;
+use crate::phasing_model::HomModel;
 use crate::phasing_probe::{CandSite, probe_read_at_candidates};
 use crate::seq_flat::ReadSeqs;
 use crate::stats::compute_het_gq;
@@ -136,23 +138,73 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
 ) -> (Vec<DiscoveredRnaVariant>, ReadVarObs) {
     let per_read = probe_reads(index, reads, alignments, cand_sites, cfg.sj_margin);
     let counts = site_counts_by_chrom(&per_read, cand_sites, reads_by_chrom);
-    // A site's call depends only on its own counts: judged in parallel, kept in site order.
-    let judged: Vec<Option<(DiscoveredRnaVariant, bool)>> = (0..cand_sites.len())
+    // A site's het call depends only on its own counts: judged in parallel, kept in site order.
+    let hets: Vec<Option<DiscoveredRnaVariant>> = (0..cand_sites.len())
         .into_par_iter()
-        .map(|s| genotype_site(index, cand_sites[s], counts[s], cfg))
+        .map(|s| het_call(index, cand_sites[s], counts[s], cfg))
         .collect();
+    let model = HomModel::snv(cfg);
+    let hom_sites: Vec<usize> = (0..cand_sites.len())
+        .filter(|&s| hets[s].is_none() && model.supports(counts[s][0] - counts[s][1], counts[s][1]))
+        .collect();
+    let tallies = tally_hom_sites(
+        index,
+        (reads, alignments),
+        reads_by_chrom,
+        (cand_sites, &hom_sites),
+    );
+    let mut tallies = hom_sites.iter().zip(tallies).peekable();
     let (mut variants, mut het_idx) = (Vec::new(), vec![usize::MAX; cand_sites.len()]);
-    for (s, (v, het)) in judged
-        .into_iter()
-        .enumerate()
-        .filter_map(|(s, j)| Some((s, j?)))
-    {
-        if het {
+    for (s, het) in hets.into_iter().enumerate() {
+        if let Some(v) = het {
             het_idx[s] = variants.len();
+            variants.push(v);
+        } else if let Some((_, tally)) = tallies.next_if(|t| *t.0 == s) {
+            let evidence = (counts[s], tally);
+            variants.extend(call_without_ref_reads(
+                index,
+                cand_sites[s],
+                evidence,
+                (model, cfg),
+            ));
         }
-        variants.push(v);
     }
     (variants, het_read_obs(&per_read, &het_idx))
+}
+
+/// The alleles of all reads over the sites `hom_sites` (indices into `cand_sites`), in that order;
+/// `None` where no alignment has a `CIGAR`.
+fn tally_hom_sites<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    (reads, alignments): (&R, &[Option<LongReadAlignment>]),
+    reads_by_chrom: &[Vec<u32>],
+    (cand_sites, hom_sites): (&[CandSite], &[usize]),
+) -> Vec<Option<AlleleTally>> {
+    let mut out = Vec::with_capacity(hom_sites.len());
+    for on_chrom in hom_sites.chunk_by(|&a, &b| cand_sites[a].chrom_id == cand_sites[b].chrom_id) {
+        let cid = usize::from(cand_sites[on_chrom[0]].chrom_id);
+        let ref_seq = &index.chroms[cid].ref_seq;
+        // Every callable site has its 9-mer inside the contig.
+        let sites: Vec<AlleleSite> = (on_chrom.iter())
+            .filter_map(|&s| {
+                let (g, alt) = (cand_sites[s].pos, cand_sites[s].alt);
+                AlleleSite::snv(ref_seq, g, (ref_seq[g as usize].to_ascii_uppercase(), alt))
+            })
+            .collect();
+        let r_list = &reads_by_chrom[cid];
+        let has_cigar = |&r: &u32| {
+            alignments[r as usize]
+                .as_ref()
+                .is_some_and(|a| !a.cigar.is_empty())
+        };
+        if sites.len() == on_chrom.len() && r_list.iter().any(has_cigar) {
+            let tallies = tally_alleles((reads, alignments, r_list), &sites, false);
+            out.extend(tallies.into_iter().map(Some));
+        } else {
+            out.extend(on_chrom.iter().map(|_| None));
+        }
+    }
+    out
 }
 
 /// `[depth, alt count]` per site, computed one chromosome per task (`#378`): allocates one total
@@ -226,8 +278,8 @@ fn het_read_obs(per_read: &FlatReadObs, het_idx: &[usize]) -> ReadVarObs {
         .collect()
 }
 
-/// The site's het call (`true`: its reads are tagged) or hom-alt call (`false`), if any.
-fn genotype_site(
+/// The site's het call from `[depth, ALT]` read counts, if any.
+fn het_call(
     index: &VariantSplicedIndex,
     CandSite {
         chrom_id,
@@ -238,38 +290,68 @@ fn genotype_site(
     }: CandSite,
     [depth, alt_count]: [u32; 2],
     cfg: &PhasingConfig,
-) -> Option<(DiscoveredRnaVariant, bool)> {
+) -> Option<DiscoveredRnaVariant> {
     let ref_count = depth.saturating_sub(alt_count);
     let af = f64::from(alt_count) / f64::from(depth.max(1));
     let gq = compute_het_gq(ref_count, alt_count);
     let min_af = cfg.min_af.max(if depth >= 12 { 0.30 } else { 0.0 });
-    let ref_base = index.chroms[chrom_id as usize].ref_seq[pos_0b as usize].to_ascii_uppercase();
-    let site = (chrom_id, pos_0b, ref_base, alt_base);
-    if depth >= cfg.min_depth
+    let is_het = depth >= cfg.min_depth
         && alt_count >= cfg.min_alt_count
         && (min_af..=cfg.max_af).contains(&af)
-        && gq >= 14
-    {
-        let v = DiscoveredRnaVariant {
-            chrom_id,
-            pos_0b,
-            ref_base,
-            alt_base,
-            ref_count,
-            alt_count,
-            depth,
-            af,
-            gq,
-            strand,
-            class: VariantClass::GermlineHet,
-            phase_set_1b: None,
-            alt_on_hap1: false,
-            linkage_r2: 0.0,
-        };
-        return Some((v, true));
+        && gq >= 14;
+    is_het.then(|| DiscoveredRnaVariant {
+        chrom_id,
+        pos_0b,
+        ref_base: index.chroms[chrom_id as usize].ref_seq[pos_0b as usize].to_ascii_uppercase(),
+        alt_base,
+        ref_count,
+        alt_count,
+        depth,
+        af,
+        gq,
+        strand,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    })
+}
+
+/// The call of a site whose clean reads show (almost) only ALT: homozygous if ALT also explains
+/// the reads that show neither allele cleanly. Otherwise the other haplotype has another base, an
+/// indel, or variants next to the site, and each base is heterozygous against all other reads
+/// (two records if neither haplotype has the REF base). Such a call is not used for phasing.
+fn call_without_ref_reads(
+    index: &VariantSplicedIndex,
+    site: CandSite,
+    ([depth, alt_count], mut tally): ([u32; 2], Option<AlleleTally>),
+    (model, cfg): (HomModel, &PhasingConfig),
+) -> Vec<DiscoveredRnaVariant> {
+    let g = site.pos as usize;
+    let ref_b = index.chroms[usize::from(site.chrom_id)].ref_seq[g].to_ascii_uppercase();
+    let ref_count = depth - alt_count;
+    let third = tally.as_ref().map_or(0, AlleleTally::best_other);
+    let (hom, near) = tally.as_mut().map_or((true, 0), |t| {
+        let (cover, near) = t.informative_cover(&model);
+        (
+            model.explains_coverage(t.alt(), cover, t.error_rate()),
+            near,
+        )
+    });
+    if hom && model.supports(ref_count.max(third), alt_count) {
+        let site_key = (site.chrom_id, site.pos, ref_b, site.alt);
+        let counts = (ref_count, third, alt_count);
+        let call = try_build_hom_alt_variant(index, site_key, counts, model, site.strand);
+        let near_gq = model.hom_gq(near, alt_count);
+        let gq = |v: &DiscoveredRnaVariant| v.gq.min(near_gq);
+        return Vec::from_iter(call.map(|v| DiscoveredRnaVariant { gq: gq(&v), ..v }));
     }
-    let counts = (ref_count, alt_count, cfg.max_af);
-    try_build_hom_alt_variant(index, site, counts, strand).map(|v| (v, false))
+    let Some(t) = tally else { return Vec::new() };
+    let het = |(alt, n): (u8, u32)| {
+        let base = CandSite::new((site.chrom_id, site.pos, alt, site.strand), true);
+        het_call(index, base, [t.cover, n], cfg)
+    };
+    t.alt_bases(site.alt, ref_b).filter_map(het).collect()
 }
 
 #[cfg(test)]

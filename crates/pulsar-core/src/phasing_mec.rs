@@ -10,20 +10,21 @@ use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
     VariantClass,
 };
-use crate::phasing_model::{SNV_ERROR, hom_alt_supported};
+use crate::phasing_model::HomModel;
 use crate::splicing::{HaplotypeTag, SpliceStrand};
-use crate::stats::{
-    apply_bh_and_classify, compute_hom_alt_gq, exact_binomial_two_sided_p, fisher_or_binomial_p,
-};
+use crate::stats::{apply_bh_and_classify, exact_binomial_two_sided_p, fisher_or_binomial_p};
 
+/// The homozygous call of a site with `ref_cnt` REF and `alt_cnt` ALT reads, if `model` supports
+/// it. `third_cnt`: reads of the most frequent other base.
 pub(crate) fn try_build_hom_alt_variant(
     index: &VariantSplicedIndex,
     (cid, pos, ref_b, alt_b): (u8, u32, u8, u8),
-    (ref_cnt, alt_cnt, max_af): (u32, u32, f64),
+    (ref_cnt, third_cnt, alt_cnt): (u32, u32, u32),
+    model: HomModel,
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
-    let dp = ref_cnt + alt_cnt;
-    if !hom_alt_supported(ref_cnt, alt_cnt, SNV_ERROR, max_af) {
+    let (dp, other) = (ref_cnt + alt_cnt, ref_cnt.max(third_cnt));
+    if !model.supports(other, alt_cnt) {
         return None;
     }
     let v = DiscoveredRnaVariant {
@@ -35,7 +36,7 @@ pub(crate) fn try_build_hom_alt_variant(
         alt_count: alt_cnt,
         depth: dp,
         af: f64::from(alt_cnt) / f64::from(dp),
-        gq: compute_hom_alt_gq(ref_cnt, alt_cnt),
+        gq: model.hom_gq(other, alt_cnt),
         strand,
         class: VariantClass::GermlineHomAlt,
         phase_set_1b: None,
