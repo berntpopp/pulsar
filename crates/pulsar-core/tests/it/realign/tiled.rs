@@ -500,6 +500,41 @@ fn stitched_alt_alleles_count_like_single_tile_mates() {
     }
 }
 
+/// The second tile of a 250 bp read starts 1-8 bases before the junction that skips a micro-exon.
+/// Those bases may land in the micro-exon or the intron; the read is stitched in full either way.
+#[test]
+fn second_tile_starting_just_before_a_skip_junction_is_stitched() {
+    for salt in 0..40 {
+        let mut seq = rand_seq(6_000, 0x5449_4C45 + salt);
+        let exons = [(500, 700), (1_800, 1_806), (3_000, 3_068), (3_200, 3_500)];
+        for w in exons.windows(2) {
+            seq[w[0].1..w[0].1 + 2].copy_from_slice(b"GT");
+            seq[w[1].0 - 2..w[1].0].copy_from_slice(b"AG");
+        }
+        let v = |x: usize| u32::try_from(x).unwrap();
+        let idx = index(&seq, exons.map(|(s, e)| (v(s), v(e))).to_vec());
+        for before in 1..=8 {
+            let left = 250 - 192 + before; // the second tile starts at 58
+            let rest = 250 - left - 68;
+            let read = [
+                &seq[700 - left..700],
+                &seq[3_000..3_068],
+                &seq[3_200..3_200 + rest],
+            ];
+            let cfg = AlignConfig::default();
+            let m = align_tiled_short_read(&idx, &read.concat(), &[b'I'; 250], &cfg).unwrap();
+            let blocks: Vec<_> = m.spans_slice().iter().map(|s| (s.start, s.end)).collect();
+            let want = [
+                (v(700 - left), 700),
+                (3_000, 3_068),
+                (3_200, v(3_200 + rest)),
+            ];
+            assert_eq!(blocks, want, "salt {salt}, {before} bp");
+            assert_eq!((m.soft_clipped, m.nm()), (0, 0), "salt {salt}, {before} bp");
+        }
+    }
+}
+
 /// GH #348: `> 256` bp reads (`PE300`) keep exact read-level totals, including bases past
 /// `MAX_QC_CYCLES`.
 #[test]

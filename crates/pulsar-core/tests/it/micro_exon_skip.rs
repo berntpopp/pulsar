@@ -212,3 +212,30 @@ fn skip_reads_with_mismatches_on_the_shorter_side_stay_aligned() {
         }
     }
 }
+
+/// A few bases that fit the exon before a junction, with nothing but a clip beyond them, are no
+/// evidence for the junction: next to a clip a block has the minimum anchor of 5 bp.
+#[test]
+fn clipped_reads_have_no_stub_blocks_across_a_junction() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x434C_4950);
+    let s = sim(100);
+    for (i, g) in s.genes.iter().enumerate() {
+        for n in 1..=4 {
+            let junk: Vec<u8> = (0..20).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            let r = [
+                &junk[..],
+                &s.seq[g[0].1 - n..g[0].1],
+                &s.seq[g[1].0..g[1].1],
+            ]
+            .concat();
+            let l = [&s.seq[g[0].0..g[0].1], &s.seq[g[1].0..g[1].0 + n], &junk].concat();
+            for r in [&r[..LEN], &l[l.len() - LEN..]] {
+                let m = align(&s, r, i % 3 == 0);
+                let (sp, at) = (m.spans_slice(), format!("gene {i} {n} bp: {m:?}"));
+                let bp = |s: &AlignedSpan| s.end - s.start;
+                assert!(m.r_start == 0 || bp(&sp[0]) >= 5, "{at}");
+                assert!(m.r_end == 100 || bp(&sp[sp.len() - 1]) >= 5, "{at}");
+            }
+        }
+    }
+}

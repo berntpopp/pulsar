@@ -94,6 +94,47 @@ pub fn merge_tiled_mate_alignments(
     Some(lo)
 }
 
+/// `lo` extended by `hi`. A tile that starts a few bases before a junction may have them on another
+/// exon than `lo` (they fit both); if the two do not join, `hi` is tried without its leading blocks,
+/// as long as `lo` covers their bases. `lo` alone if nothing joins.
+fn stitch(lo: MateAlignment, hi: (u16, MateAlignment)) -> MateAlignment {
+    let mut next = Some(hi);
+    while let Some((rs, m)) = next.filter(|x| x.0 <= lo.span_read_end()) {
+        if let Some(joined) = merge_tiled_mate_alignments(lo, (rs, &m)) {
+            return joined;
+        }
+        next = without_first_block(rs, m);
+    }
+    lo
+}
+
+/// `m`, whose first base has read offset `rs`, without its first block and the indels in it.
+fn without_first_block(rs: u16, mut m: MateAlignment) -> Option<(u16, MateAlignment)> {
+    let (blocks, juncs) = (usize::from(m.span_cnt), usize::from(m.junc_cnt));
+    if blocks < 2 || juncs == 0 {
+        return None;
+    }
+    let (inds, n) = m.indels_u16();
+    let mut bp = i64::from(m.spans[0].end) - i64::from(m.spans[0].start);
+    let mut in_block = 0;
+    while in_block < n
+        && i64::from(inds[in_block].0)
+            < i64::from(m.r_start) + bp - i64::from(inds[in_block].1.max(0))
+    {
+        bp -= i64::from(inds[in_block].1);
+        in_block += 1;
+    }
+    let bp = u8::try_from(bp).ok()?;
+    m.clear_indels();
+    m.spans[..blocks].rotate_left(1);
+    m.spans[blocks - 1] = AlignedSpan::new(0, 0, 0);
+    m.junctions[..juncs].rotate_left(1);
+    (m.span_cnt, m.junc_cnt) = (m.span_cnt - 1, m.junc_cnt - 1);
+    m.r_start = m.r_start.checked_add(bp)?;
+    set_read_indels(&mut m, &inds[in_block..n]);
+    Some((rs.checked_add(u16::from(bp))?, m))
+}
+
 type InlineIndels = ([(u16, i8); 2], usize);
 
 /// Indels (read offsets) of `lo` joined to `hi` at `lo.spans[lo_idx]`, which then ends at
@@ -204,7 +245,7 @@ pub fn align_tiled_short_read(
     for &(rs, m) in &tiles {
         stitched = match stitched {
             None => leading_tile(rs, m),
-            Some(prev) => merge_tiled_mate_alignments(prev, (rs, &m)).or(Some(prev)),
+            Some(prev) => Some(stitch(prev, (rs, m))),
         };
     }
     let m = stitched.as_mut()?;

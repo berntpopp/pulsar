@@ -101,6 +101,7 @@ pub(crate) fn verify_virtual_candidate(
     let non_lq = count_range_ones(&read.hq_mask, 0, m);
     let core = find_xdrop_core(err_words, &read.hq_mask, m, usize::from(anchor_r));
     let (l, r) = cap_blocks(&win.segments, diag, core);
+    let (l, r) = drop_clipped_stubs(&ctx, (diag, diag), (l, r));
     if r > l && (r - l) >= 28 && (r - l) * 2 >= non_lq {
         let core_ed = count_range_ones(err_words, l, r);
         if ((l, r) == (0, m) || core_ed * 8 <= (r - l))
@@ -181,6 +182,39 @@ fn build_ungapped(
     project_placed(ctx, RealignTier::Tier0HammingVcf, &placed)
 }
 
+/// Move a clipped end of `range` (on the diagonals of its two ends) inwards past blocks shorter than
+/// the minimum anchor: next to a clip, a few matching bases across a junction are no evidence for
+/// it. As for every known junction, a shorter block has to reach the read end.
+fn drop_clipped_stubs(
+    ctx: &VirtualCtx<'_>,
+    (d_l, d_r): (i32, i32),
+    (mut l, mut r): (usize, usize),
+) -> (usize, usize) {
+    let min_a = usize::from(ctx.cfg.min_splice_anchor).max(5);
+    let edges = |s: &TemplateExonSeg, diag: i32| {
+        let at = |t: i32| usize::try_from(t - diag).unwrap_or(0);
+        let t0 = i32::from(s.tpl_offset);
+        (at(t0), at(t0 + i32::from(s.len)))
+    };
+    if l > 0 {
+        for s in &ctx.win.segments {
+            let (a, b) = edges(s, d_l);
+            if a <= l && l < b && b < r && b - l < min_a {
+                l = b;
+            }
+        }
+    }
+    if r < usize::from(ctx.read.len) {
+        for s in ctx.win.segments.iter().rev() {
+            let (a, b) = edges(s, d_r);
+            if a < r && r <= b && a > l && r - a < min_a {
+                r = a;
+            }
+        }
+    }
+    (l, r)
+}
+
 fn try_virtual_single_indel(
     ctx: &VirtualCtx<'_>,
     (diag1, diag2): (i32, i32),
@@ -205,7 +239,8 @@ fn try_virtual_single_indel(
             continue;
         };
         let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
-        for (rs, r_end) in [(0, m), (ls, re)] {
+        let core = drop_clipped_stubs(ctx, (d_l, d_r), (ls, re));
+        for (rs, r_end) in [(0, m), core] {
             if r_end <= rs + ins + 12 || (r_end - rs) < 28 || (r_end - rs) * 2 < non_lq {
                 continue;
             }
