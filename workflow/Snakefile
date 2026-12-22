@@ -17,7 +17,8 @@ def manifest_path(dataset_id: str) -> str:
 
 CONTAINERS = config["containers"]
 REPEATS = int(config["execution"]["repeats"])
-THREADS = config["execution"]["thread_sweep"]
+# Directory with STAR, hisat2, hisat2-build, minimap2 and pulsar-sim (>= the version in plan.yaml).
+TOOLS_BIN = config["execution"]["tools_bin"]
 
 rule all:
     input:
@@ -27,93 +28,47 @@ rule all:
         "results/ro-crate-metadata.json",
 
 rule verify_manifest_default:
+    input:
+        "data_manifest.toml",
     output:
         touch("results/raw/.manifest_default_verified")
     shell:
         "python3 scripts/fetch_data.py --verify --tier default"
 
 rule pulsar_build_release:
+    input:
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        [str(p) for p in sorted(Path("crates").glob("*/**/*")) if p.suffix in (".rs", ".toml")],
     output:
         "target/release/pulsar"
     threads: 4
     shell:
-        "cargo build --locked --release --bin pulsar"
+        # `touch`: cargo keeps the old mtime when a source changed without changing the binary.
+        "cargo build --locked --release --bin pulsar && touch {output}"
 
-rule b1_splicing_accuracy:
+# The B suites are simulated by pulsar-sim and scored by the cluster runner, which writes all three
+# result files (with provenance) and repeats each timing itself. B3-B5 need the whole-genome data and
+# run on the cluster only: scripts/cluster/run_b3_b4_b5.py.
+rule b1_b2_b6_truth_suites:
     input:
         bin="target/release/pulsar",
-        manifest_ok="results/raw/.manifest_default_verified",
-        fa=manifest_path("rnavar_genome_fa"),
-        gtf=manifest_path("rnavar_genome_gtf"),
-        vcf=manifest_path("rnavar_dbsnp_vcf"),
-        r1=manifest_path("rnavar_rnaseq_r1"),
-        r2=manifest_path("rnavar_rnaseq_r2"),
-        bam=manifest_path("rnavar_star_bam"),
-        chrx_fa=manifest_path("rnasplice_chrx_fa"),
-        chrx_gtf=manifest_path("rnasplice_chrx_gtf"),
-        chrx_bam=manifest_path("rnasplice_err188383_bam"),
-        err188383_r1=manifest_path("rnasplice_err188383_r1"),
-        err188383_r2=manifest_path("rnasplice_err188383_r2"),
-        err188428_r1=manifest_path("rnasplice_err188428_r1"),
-        err188428_r2=manifest_path("rnasplice_err188428_r2"),
-        err188454_r1=manifest_path("rnasplice_err188454_r1"),
-        err188454_r2=manifest_path("rnasplice_err188454_r2"),
-        err204916_r1=manifest_path("rnasplice_err204916_r1"),
-        err204916_r2=manifest_path("rnasplice_err204916_r2"),
-        chr22_fa=manifest_path("ensembl_grch38_chr22_fa"),
+        runner="scripts/cluster/run_b1_b2_b6.py",
+        common="scripts/cluster/bench_common.py",
     output:
-        json="results/raw/B1_short_read_truth.json",
-        prov="results/raw/B1_short_read_truth.json.prov.json",
-    benchmark:
-        repeat("results/raw/benchmarks/B1_short_read_truth.tsv", REPEATS)
-    threads: 16
+        expand(
+            "results/raw/{suite}.json{prov}",
+            suite=["B1_short_read_truth", "B2_long_read_truth_and_sgnex", "B6_splicing_outliers_cohort"],
+            prov=["", ".prov.json"],
+        ),
+    threads: 32
     shell:
-        "./{input.bin} bench b1 --threads {threads} --output {output.json}"
-
-rule b2_long_read_truth_and_sgnex:
-    input:
-        bin="target/release/pulsar",
-        manifest_ok="results/raw/.manifest_default_verified",
-        fa=manifest_path("ensembl_grch38_chr22_fa"),
-        gtf=manifest_path("nanoseq_chr22_gtf"),
-        drna_fq=manifest_path("nanoseq_k562_drna_fq"),
-        drna_bam=manifest_path("nanoseq_k562_drna_bam"),
-        cdna_fq=manifest_path("nanoseq_k562_cdna_fq"),
-        cdna_bam=manifest_path("nanoseq_k562_cdna_bam"),
-        mcf7_drna_fq=manifest_path("nanoseq_mcf7_drna_fq"),
-        mcf7_drna_bam=manifest_path("nanoseq_mcf7_drna_bam"),
-        mcf7_cdna_fq=manifest_path("nanoseq_mcf7_cdna_fq"),
-        mcf7_cdna_bam=manifest_path("nanoseq_mcf7_cdna_bam"),
-    output:
-        json="results/raw/B2_long_read_truth_and_sgnex.json",
-        prov="results/raw/B2_long_read_truth_and_sgnex.json.prov.json",
-    benchmark:
-        repeat("results/raw/benchmarks/B2_long_read_truth_and_sgnex.tsv", REPEATS)
-    threads: 16
-    shell:
-        "./{input.bin} bench b2 --threads {threads} --output {output.json}"
-
-rule b6_fraser_outlier_auprc:
-    input:
-        bin="target/release/pulsar",
-        manifest_ok="results/raw/.manifest_default_verified",
-        fixture="fixtures/fraser_timmdc1_mcoln1_counts.json",
-        s1_bam=manifest_path("fraser_sample1_bam"),
-        s2_bam=manifest_path("fraser_sample2_bam"),
-        s3_bam=manifest_path("fraser_sample3_bam"),
-        junc_tsv=manifest_path("fraser_junction_counts"),
-        site_tsv=manifest_path("fraser_site_counts"),
-    output:
-        json="results/raw/B6_splicing_outliers_cohort.json",
-        prov="results/raw/B6_splicing_outliers_cohort.json.prov.json",
-    benchmark:
-        repeat("results/raw/benchmarks/B6_splicing_outliers_cohort.tsv", REPEATS)
-    threads: 16
-    shell:
-        "./{input.bin} bench b6 --threads {threads} --output {output.json}"
+        "PULSAR_BIN=$PWD/{input.bin} PULSAR_BIN_DIR={TOOLS_BIN} python3 {input.runner}"
 
 rule star_align_oracle:
     input:
+        manifest_ok="results/raw/.manifest_default_verified",
         fa=manifest_path("rnavar_genome_fa"),
         gtf=manifest_path("rnavar_genome_gtf"),
         r1=manifest_path("rnavar_rnaseq_r1"),
@@ -139,6 +94,7 @@ rule star_align_oracle:
 
 rule minimap2_splice_oracle:
     input:
+        manifest_ok="results/raw/.manifest_default_verified",
         fa=manifest_path("ensembl_grch38_chr22_fa"),
         fq=manifest_path("nanoseq_k562_drna_fq"),
     output:
