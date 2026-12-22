@@ -75,6 +75,24 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **RNA-seq variant calling coverage floor:** Germline variants in unexpressed
   or very low-coverage exons (`DP < 8`) cannot be called from RNA-seq alone.
 
+## Gene ASE (`--out-counts` with `--vcf` or `--ase-from-calls`)
+All numbers here are simulated, at 5 % FDR.
+- **Low power when many genes are imbalanced:** One overdispersion (`rho`) per
+  sample is fitted as if every gene were balanced, so true imbalance raises it.
+  With `0.5 / 2 / 5 / 20 %` imbalanced genes the test finds
+  `.54 / .54 / .47 / .17` of them; with the true `rho` it would find
+  `.55 / .60 / .63 / .68`. At `20 %`, almost only monoallelic genes are found.
+- **No FDR control when `rho` differs strongly between genes:** Balanced genes
+  with a high `rho` of their own are reported as imbalanced. With a log-normal
+  spread (sd of ln `rho` `1.0`, mean `rho` `0.02`, `1,000` genes) the FDR was
+  `.072` with `2 %` imbalanced genes and `.750` with none. Confirm single genes
+  with replicates or DNA.
+- **Few deep genes (small panels, shallow samples):** With fewer than `5` genes at
+  depth `20` or more, `rho` cannot be estimated and `0.005` is assumed, with a
+  warning. Calls are then too many if the library varies more: at depth `10`, the
+  FDR reached `.33` in simulations with `rho` up to `0.1`. Fitting `rho` on the
+  few genes instead kept the FDR but found almost no imbalanced gene.
+
 ## Cohort Splicing (`splice-screen`) & Expression (`outrider`)
 - **Minimum cohort size (`N >= 25`):** `splice-screen` and `outrider` refuse
   smaller cohorts (reported + panel). With `25 <= N < 100`, `splice-screen`

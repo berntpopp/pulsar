@@ -17,7 +17,10 @@ use pulsar_core::coverage::{
 };
 use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::{FragmentReads, QcAccumulator};
-use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
+use pulsar_core::quant::{
+    GeneQuantIndex, GeneQuantRecord, QuantTranscript, assumed_ase_rho_warning,
+    format_gene_quant_tsv,
+};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{
     GenotypeCall, ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord,
@@ -285,6 +288,13 @@ pub struct CustomGenomeBenchReport {
 
 fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
     pulsar_io::partial_file::write_output(path, text).map_err(|s| io_file_err(path, s))
+}
+
+#[expect(clippy::print_stderr, reason = "user-facing warning")]
+fn warn_assumed_ase_rho(records: &[GeneQuantRecord]) {
+    if let Some(msg) = assumed_ase_rho_warning(records) {
+        eprintln!("[pulsar::warning] {msg}");
+    }
 }
 
 /// [`write_text_file`] for a text produced in pieces: `body` hands them to its argument.
@@ -952,6 +962,7 @@ pub fn run_custom_genome_benchmark(
     if let Some(cnt_p) = spec.out_counts.as_ref().filter(|p| !is_refused(p)) {
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
+        warn_assumed_ase_rho(&q_recs);
     }
     write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, accs)?;
     let mut report = build_bench_report(

@@ -522,6 +522,24 @@ fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
     }
 }
 
+/// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 20
+/// [`estimate_sample_ase_rho`] cannot estimate it and returns [`DEFAULT_ASE_RHO`].
+#[must_use]
+pub fn assumed_ase_rho_warning(records: &[GeneQuantRecord]) -> Option<String> {
+    let at_depth = |min| {
+        let deep = |r: &&GeneQuantRecord| r.h1_alt_count.saturating_add(r.h2_ref_count) >= min;
+        records.iter().filter(deep).count()
+    };
+    let (tested, deep) = (at_depth(MIN_ASE_DEPTH), at_depth(MIN_RHO_EST_DEPTH));
+    (tested > 0 && deep < MIN_RHO_EST_SITES).then(|| {
+        format!(
+            "only {deep} of {tested} tested genes have {MIN_RHO_EST_DEPTH} or more allele-specific \
+             fragments, too few to estimate the overdispersion; ase_p_value and ase_padj_fdr assume \
+             {DEFAULT_ASE_RHO} and are too small if this library varies more"
+        )
+    })
+}
+
 /// Format gene quantification records as a tab-separated table (`.tsv`).
 #[must_use]
 pub fn format_gene_quant_tsv(records: &[GeneQuantRecord], chrom_names: &[String]) -> String {
@@ -591,6 +609,33 @@ mod ase_rho_tests {
             tot += 1.0;
         }
         (h1, n - h1)
+    }
+
+    #[test]
+    fn an_assumed_ase_rho_is_reported() {
+        let rec = |(h1_alt_count, h2_ref_count)| GeneQuantRecord {
+            gene_id: String::new(),
+            gene_name: String::new(),
+            chrom_id: 0,
+            strand: SpliceStrand::Unknown,
+            exonic_length: 0,
+            raw_fragments: 0,
+            spliced_fragments: 0,
+            cpm: 0.0,
+            tpm: 0.0,
+            h1_alt_count,
+            h2_ref_count,
+            ase_alt_fraction: 0.0,
+            ase_p_value: 0.0,
+            ase_padj_fdr: 0.0,
+        };
+        let warn = |c: &[(u32, u32)]| {
+            assumed_ase_rho_warning(&c.iter().copied().map(rec).collect::<Vec<_>>())
+        };
+        assert_eq!(warn(&[(0, 0), (2, 2)]), None, "nothing tested");
+        assert_eq!(warn(&[(10, 10); 5]), None, "estimated");
+        let shallow = [(10, 10), (10, 10), (10, 10), (10, 10), (10, 9), (2, 2)];
+        assert!(warn(&shallow).is_some_and(|w| w.starts_with("only 4 of 5 tested genes")));
     }
 
     #[test]
