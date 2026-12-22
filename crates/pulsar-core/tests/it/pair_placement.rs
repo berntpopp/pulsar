@@ -272,3 +272,27 @@ fn identical_exons_are_two_loci_unless_the_mate_decides() {
         }
     }
 }
+
+/// A phased `1|2` site as the VCF reader hands it over: the ALT on H2 has the haplotype bit `0x20`
+/// (lower case). Either ALT counts in `NM` and costs nothing.
+#[test]
+fn nm_at_a_phased_triallelic_site_counts_both_alts() {
+    let mut a = random_seq(17, 20_000);
+    a[12_050] = b'G';
+    for alts in [*b"At", *b"aT", *b"at"] {
+        let snps = alts.map(|alt_base| IndexSnp {
+            chrom_id: 0,
+            pos_0b: 12_050,
+            alt_base,
+        });
+        let idx = build(&[&a], &snps, &[]);
+        for (base, nm, score) in [(b'G', 0, 0), (b'A', 1, 0), (b'T', 1, 0), (b'C', 1, 1)] {
+            let mut r1 = a[12_000..12_100].to_vec();
+            r1[50] = base;
+            let m = align(&idx, &r1, &a[12_150..12_250], &AlignConfig::default());
+            let m1 = m.0.unwrap();
+            let got = (m1.nm(), m1.edit_distance);
+            assert_eq!(got, (nm, score), "{alts:?} {}", base as char);
+        }
+    }
+}

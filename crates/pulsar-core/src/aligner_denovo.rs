@@ -591,7 +591,7 @@ fn correct_triallelic_edits(chr: &IndexedChrom, read: &PackedRead2Bit, m: &mut M
                 continue;
             };
             // The ALT on H2 of a phased site is lower case.
-            if base == alt2 {
+            if base.eq_ignore_ascii_case(&alt2) {
                 m.core_edits = m.core_edits.saturating_add(1);
             } else if base.eq_ignore_ascii_case(&chr.ref_seq[p as usize]) {
                 m.core_edits = m.core_edits.saturating_sub(1);
