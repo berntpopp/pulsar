@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use pulsar_core::aligner::IndexedChrom;
+use pulsar_core::aligner::{IndexContig, IndexedChrom};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
@@ -27,6 +27,17 @@ pub trait ContigView: Sync {
 }
 
 impl ContigView for FastaContig {
+    #[inline]
+    fn contig_name(&self) -> &str {
+        &self.name
+    }
+    #[inline]
+    fn contig_seq(&self) -> &[u8] {
+        &self.seq
+    }
+}
+
+impl ContigView for IndexContig {
     #[inline]
     fn contig_name(&self) -> &str {
         &self.name

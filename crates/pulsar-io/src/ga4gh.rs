@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fasta::ContigView;
 pub use crate::fastq::{FastqPair, read_fastq_pairs};
+use crate::pidx_meta::split_section;
 
 /// `SHA-512` round constants from FIPS 180-4.
 #[rustfmt::skip]
@@ -163,13 +164,7 @@ pub fn split_sq_curies_meta(meta: &[u8]) -> (&[u8], Option<SqCurieRecords>) {
 }
 
 fn parse_sq_trailer(meta: &[u8]) -> Option<(&[u8], SqCurieRecords)> {
-    let (rest, magic) = meta.split_last_chunk::<8>()?;
-    if magic != PIDX_SQ_MAGIC {
-        return None;
-    }
-    let (rest, len) = rest.split_last_chunk::<8>()?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
-    let (head, mut sec) = rest.split_at_checked(rest.len().checked_sub(len)?)?;
+    let (head, mut sec) = split_section(meta, *PIDX_SQ_MAGIC)?;
     let mut out = Vec::new();
     while let Some((ln, tail)) = sec.split_first_chunk::<8>() {
         let (&n, tail) = tail.split_first()?;

@@ -105,3 +105,54 @@ fn an_interrupted_index_rebuild_keeps_the_old_index() -> io::Result<()> {
     assert!(fs::read(&idx)? == good, "the old index must survive");
     Ok(())
 }
+
+/// IO-1, IO-6, IO-8: `align` refuses an index of another FASTA or GTF and a damaged index.
+#[test]
+fn align_refuses_an_index_that_does_not_fit() -> io::Result<()> {
+    let t = Tmp::new("fit")?;
+    let (fa, gtf, idx) = (
+        golden("reference.fa"),
+        golden("transcripts.gtf"),
+        t.p("r.pidx"),
+    );
+    let (code, _, err) = run(&["index", "--fasta", &fa, "--gtf", &gtf, "-o", &idx])?;
+    assert_eq!(code, Some(0), "{err}");
+    let align = |fa: &str, gtf: &str, idx: &str| {
+        let (r1, r2) = (golden("sr/R1.fq.gz"), golden("sr/R2.fq.gz"));
+        let (sam, idx) = (t.p("o.sam"), idx.to_owned());
+        let args = [
+            "align", "--fasta", fa, "--gtf", gtf, "--index", &idx, "--pair", &r1, &r2,
+        ];
+        run(&[&args[..], &["-o", &sam]].concat())
+    };
+    let (code, _, err) = align(&fa, &gtf, &idx)?;
+    assert_eq!(code, Some(0), "{err}");
+
+    let text = fs::read_to_string(&fa)?;
+    let second = text[1..].find('>').map_or(0, |i| i + 1);
+    fs::write(
+        t.p("swapped.fa"),
+        format!("{}{}", &text[second..], &text[..second]),
+    )?;
+    let renamed = fs::read_to_string(&gtf)?.replacen("gene_id \"G", "gene_id \"X", 1);
+    fs::write(t.p("renamed.gtf"), renamed)?;
+    let mut bytes = fs::read(&idx)?;
+    let mid = bytes.len() >> 1;
+    bytes[mid] ^= 4;
+    fs::write(t.p("damaged.pidx"), bytes)?;
+    for (fa, gtf, idx, want) in [
+        (&t.p("swapped.fa"), &gtf, &idx, "was not built from"),
+        (
+            &fa,
+            &t.p("renamed.gtf"),
+            &idx,
+            "not built with the annotation",
+        ),
+        (&fa, &gtf, &t.p("damaged.pidx"), "damaged .pidx"),
+    ] {
+        let (code, _, err) = align(fa, gtf, idx)?;
+        assert_eq!(code, Some(1), "{want}: {err}");
+        assert!(err.contains(want) && err.contains("pulsar index"), "{err}");
+    }
+    Ok(())
+}

@@ -43,7 +43,7 @@ use crate::real_data::{EvalError, frags_per_sec};
 use crate::sr_fusion::SrFusionEvidence;
 use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
-    load_or_build_spliced_index_with_vcf_sample, open_sam_writer,
+    io_file_err, load_or_build_spliced_index_with_vcf_sample, open_sam_writer,
 };
 
 /// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
@@ -277,13 +277,6 @@ pub struct CustomGenomeBenchReport {
     /// Split-read and discordant-pair fusion evidence, set when [`CustomGenomeBenchSpec::fusions`].
     #[serde(skip)]
     pub sr_fusions: Option<SrFusionEvidence>,
-}
-
-fn io_file_err(path: &Path, source: std::io::Error) -> EvalError {
-    EvalError::Io(IoError::File {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {

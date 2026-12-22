@@ -52,14 +52,17 @@ pub fn to_quant_transcripts(
         .collect()
 }
 
-/// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`).
+/// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`). Unusable `exon` rows are
+/// skipped with one warning that gives their number.
 ///
 /// # Errors
-/// Returns [`IoError`] on file I/O failure or malformed coordinate fields.
+/// Returns [`IoError`] on file I/O failure.
+#[expect(clippy::print_stderr, reason = "user-facing warning")]
 pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
     let mut by_tx: FxHashMap<String, Vec<TranscriptModel>> = FxHashMap::default();
+    let mut skipped = 0usize;
 
     loop {
         line.clear();
@@ -76,7 +79,13 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        parse_gtf_exon_row(trimmed, &mut by_tx);
+        skipped += usize::from(parse_gtf_exon_row(trimmed, &mut by_tx).is_none());
+    }
+    if skipped > 0 {
+        eprintln!(
+            "[pulsar::warning] {}: skipped {skipped} unusable row(s) (not tab-separated, bad coordinates, or an exon without transcript_id)",
+            path.display()
+        );
     }
 
     let mut transcripts: Vec<TranscriptModel> = by_tx.into_values().flatten().collect();
@@ -99,25 +108,22 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
     Ok(transcripts)
 }
 
-fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {
+/// Add an `exon` row to `by_tx`; other features are ignored. `None` if the row is unusable.
+fn parse_gtf_exon_row(
+    row: &str,
+    by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>,
+) -> Option<()> {
     let mut c = row.splitn(9, '\t');
-    let (Some(chr), Some(feat), Some(start_s), Some(end_s), Some(strand_s), Some(attrs)) =
-        (c.next(), c.nth(1), c.next(), c.next(), c.nth(1), c.nth(1))
-    else {
-        return;
-    };
+    let (chr, feat) = (c.next()?, c.nth(1)?);
     if feat != "exon" {
-        return;
+        return Some(());
     }
-    let (Ok(start_1b), Ok(end_1b)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) else {
-        return;
-    };
+    let (start_s, end_s, strand_s, attrs) = (c.next()?, c.next()?, c.nth(1)?, c.nth(1)?);
+    let (start_1b, end_1b) = (start_s.parse::<u32>().ok()?, end_s.parse::<u32>().ok()?);
     if start_1b == 0 || end_1b < start_1b {
-        return;
+        return None;
     }
-    let Some(tx_id) = extract_gtf_attr(attrs, "transcript_id") else {
-        return;
-    };
+    let tx_id = extract_gtf_attr(attrs, "transcript_id")?;
     let interval = ExonInterval {
         start: start_1b - 1,
         end: end_1b,
@@ -133,7 +139,7 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptMod
             .find(|m| m.chrom == chr && m.strand == strand)
     {
         existing.exons.push(interval);
-        return;
+        return Some(());
     }
     let gene_id = extract_gtf_attr(attrs, "gene_id").unwrap_or(tx_id);
     let gene_name = extract_gtf_attr(attrs, "gene_name").unwrap_or(gene_id);
@@ -156,6 +162,7 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptMod
     } else {
         by_tx.insert(tx_id.to_owned(), vec![model]);
     }
+    Some(())
 }
 
 fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
@@ -201,17 +208,10 @@ pub fn encode_quant_transcripts_meta(gtf_len: u64, q_txs: &[QuantTranscript]) ->
     out
 }
 
-/// Decode [`QuantTranscript`] records from a `.pidx` metadata trailer if `expected_gtf_len` matches.
+/// Decode the [`QuantTranscript`] records of a `.pidx` metadata section (`None` if malformed).
 #[must_use]
-pub fn decode_quant_transcripts_meta(
-    meta: &[u8],
-    expected_gtf_len: Option<u64>,
-) -> Option<Vec<QuantTranscript>> {
+pub fn decode_quant_transcripts_meta(meta: &[u8]) -> Option<Vec<QuantTranscript>> {
     if meta.len() < 20 || &meta[..8] != PIDX_TX_MAGIC {
-        return None;
-    }
-    let stored_len = u64::from_le_bytes(meta[8..16].try_into().ok()?);
-    if expected_gtf_len.is_some_and(|exp| exp != stored_len) {
         return None;
     }
     let count = u32::from_le_bytes(meta[16..20].try_into().ok()?) as usize;
@@ -291,11 +291,7 @@ mod tests {
         map.insert("chr1".to_owned(), 0u8);
         let q = to_quant_transcripts(&txs, &map);
         let meta = encode_quant_transcripts_meta(1_234, &q);
-        assert_eq!(
-            decode_quant_transcripts_meta(&meta, Some(1_234)),
-            Some(q.clone())
-        );
-        assert_eq!(decode_quant_transcripts_meta(&meta, Some(9_999)), None);
-        assert_eq!(decode_quant_transcripts_meta(&meta, None), Some(q));
+        assert_eq!(decode_quant_transcripts_meta(&meta), Some(q));
+        assert_eq!(decode_quant_transcripts_meta(&meta[..meta.len() - 1]), None);
     }
 }

@@ -7,20 +7,23 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::marker::PhantomData;
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
 
+use flate2::Crc;
 use pulsar_core::index::rayon::prelude::*;
 pub use pulsar_core::index::{PIDX_MAGIC, PIDX_MAGIC_V2, PidxHeader};
 use pulsar_core::index::{
     PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, RefAltCacheBlock,
-    zerocopy::{FromBytes, FromZeros, IntoBytes},
+    zerocopy::{FromZeros, IntoBytes},
 };
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView, validate_dense_hash_index};
 use pulsar_core::ref_planes::ChromPlanes;
 
 use crate::partial_file::OutputFile;
+use crate::pidx_meta::{
+    CHECKSUM_LEN, CRC_PIECE, Checksums, CrcWriter, HAS_CHECKSUMS, check_crc, crc_concat,
+};
 use crate::retry_io::retry_read_exact_at;
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
@@ -193,86 +196,6 @@ fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
     None
 }
 
-/// Read-only `MADV_HUGEPAGE`-advised file mapping for zero-copy `.pidx` index views (tests only;
-/// `align` loads through [`read_pidx_tables`]).
-#[derive(Debug)]
-pub struct MmapFile {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: Read-only private file mapping has no mutable aliasing across threads.
-unsafe impl Send for MmapFile {}
-// SAFETY: Shared `&MmapFile` exposes only immutable `&[u8]` slices.
-unsafe impl Sync for MmapFile {}
-
-impl MmapFile {
-    /// Open `path` as a read-only private `mmap` region advised with `MADV_HUGEPAGE` + `MADV_WILLNEED`.
-    pub fn open_huge(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
-        if len < size_of::<PidxHeader>() {
-            return Err(invalid_pidx("truncated .pidx file"));
-        }
-        // SAFETY: Read-only private mapping of a valid open file descriptor.
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
-        let mmap = Self { ptr, len };
-        let willneed_len = PidxHeader::ref_from_prefix(mmap.as_bytes())
-            .ok()
-            .and_then(|(hdr, _)| size_of::<PidxHeader>().checked_add(pidx_hash_bytes(hdr)?))
-            .map_or(len, |off| off.min(len));
-        // SAFETY: `raw .. raw + len` is a valid mapped range; advise THP across mapping.
-        let _ = unsafe { libc::madvise(raw, len, libc::MADV_HUGEPAGE) };
-        // SAFETY: `raw .. raw + willneed_len` (`willneed_len <= len`) is a valid mapped range.
-        let _ = unsafe { libc::madvise(raw, willneed_len, libc::MADV_WILLNEED) };
-        Ok(mmap)
-    }
-
-    /// Mapped byte length.
-    #[inline]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Return `true` iff `len == 0`.
-    #[inline]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Borrow the mapped file bytes.
-    #[inline]
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is valid for `self.len` immutable bytes for the lifetime of `self`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for MmapFile {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` came directly from `libc::mmap` in `open_huge`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
-        }
-    }
-}
-
 /// Write a legacy v2 `.pidx` (64 B bucket tables, no metadata); kept to test the v2 -> v3 migration.
 pub fn write_pidx_raw_tables(
     path: &Path,
@@ -341,13 +264,9 @@ fn write_pidx_v3(
     index: DenseHashIndexView<'_>,
     counts: (u64, u64, u64),
     meta: &[u8],
-    write_blocks: impl FnOnce(&mut OutputFile) -> io::Result<()>,
+    write_blocks: impl FnOnce(&mut CrcWriter) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (o, r) = (index.offsets.as_bytes(), index.records.as_bytes());
-    let (o_len, r_len) = dense_table_bytes(index.num_buckets(), index.records.len())
-        .ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
-    let pad = [0u8; 64];
-    let tables = [o, &pad[..o_len - o.len()], r, &pad[..r_len - r.len()]];
+    let tables = [index.offsets.as_bytes(), index.records.as_bytes()];
     let hash = (
         PIDX_MAGIC,
         index.num_buckets() as u64,
@@ -363,25 +282,48 @@ fn write_pidx_stream(
     ((magic, num_primary, num_overflow), tables): PidxHashTables<'_>,
     (num_blocks, total_seeds, virtual_windows): (u64, u64, u64),
     meta: &[u8],
-    write_blocks: impl FnOnce(&mut OutputFile) -> io::Result<()>,
+    write_blocks: impl FnOnce(&mut CrcWriter) -> io::Result<()>,
 ) -> io::Result<()> {
+    let v3 = magic == PIDX_MAGIC;
     let hdr = PidxHeader {
         magic,
         num_primary,
         num_overflow,
         num_blocks,
         total_seeds,
-        meta_len: meta.len() as u64,
-        reserved: [virtual_windows | (1u64 << 63), 0],
+        meta_len: (meta.len() + if v3 { CHECKSUM_LEN } else { 0 }) as u64,
+        reserved: [
+            virtual_windows | (1u64 << 63),
+            u64::from(v3) * HAS_CHECKSUMS,
+        ],
     };
-    let mut wtr = OutputFile::create(path, false)?;
+    let mut wtr = CrcWriter {
+        out: OutputFile::create(path, false)?,
+        crc: Crc::new(),
+    };
     wtr.write_all(hdr.as_bytes())?;
-    for t in tables {
+    let hdr_crc = std::mem::take(&mut wtr.crc);
+    let mut table_crcs = [0u32; 2];
+    for (t, crc) in tables.iter().zip(&mut table_crcs) {
+        let pad = t.len().next_multiple_of(64) - t.len();
         wtr.write_all(t)?;
+        wtr.write_all(&[0u8; 64][..pad])?;
+        *crc = wtr.take_crc();
     }
     write_blocks(&mut wtr)?;
+    let blocks = wtr.take_crc();
+    wtr.crc = hdr_crc;
     wtr.write_all(meta)?;
-    wtr.finish().map(drop)
+    if v3 {
+        let sums = Checksums {
+            offsets: table_crcs[0],
+            records: table_crcs[1],
+            blocks,
+            meta: wtr.take_crc(),
+        };
+        wtr.write_all(&sums.to_bytes())?;
+    }
+    wtr.out.finish().map(drop)
 }
 
 /// Padded byte lengths of the v3 `offsets` (`n_buckets + 1` x `u32`) and `records` tables.
@@ -405,18 +347,6 @@ fn pidx_hash_bytes(hdr: &PidxHeader) -> Option<usize> {
     let (o, r) = dense_table_bytes(n_pri, n_ov)?;
     o.checked_add(r)
 }
-
-/// Borrow the trailing metadata bytes appended after the `RefAltCacheBlock` table in a `.pidx` file.
-pub fn read_pidx_meta(mmap: &MmapFile) -> io::Result<&[u8]> {
-    let bytes = mmap.as_bytes();
-    let (hdr, _) = PidxHeader::ref_from_prefix(bytes)
-        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
-    let (_, _, _, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
-    Ok(&bytes[bytes.len() - meta_len..])
-}
-
-/// Borrowed zero-copy slices of a memory-mapped v3 `.pidx` index file.
-pub type PidxTableViews<'a> = (PidxHeader, DenseHashIndexView<'a>, &'a [RefAltCacheBlock]);
 
 /// Owned `.pidx` hash table read directly from disk without an intermediate `mmap` copy.
 pub type OwnedPidxTables = (PidxHeader, DenseHashIndex);
@@ -455,55 +385,31 @@ fn parse_pidx_counts(
     Ok((n_pri, n_ov, n_blk, meta_len))
 }
 
-/// Borrow `(PidxHeader, dense table, blocks)` zero-copy from a memory-mapped v3 `.pidx` file
-/// (a legacy v2 file is refused: load it with [`read_pidx_tables`], which converts it).
-pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
-    let bytes = mmap.as_bytes();
-    let (hdr, rest) = PidxHeader::ref_from_prefix(bytes)
-        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
-    let (n_pri, n_ov, n_blk, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
-    if hdr.magic != PIDX_MAGIC {
-        return Err(invalid_pidx(
-            "legacy v2 .pidx has no zero-copy view; rebuild it",
-        ));
-    }
-    let truncated = || invalid_pidx("truncated .pidx tables");
-    let (o_len, r_len) = dense_table_bytes(n_pri, n_ov).ok_or_else(truncated)?;
-    let (o_bytes, rest) = rest.split_at_checked(o_len).ok_or_else(truncated)?;
-    let (r_bytes, rest) = rest.split_at_checked(r_len).ok_or_else(truncated)?;
-    let (offsets, _) =
-        <[u32]>::ref_from_prefix_with_elems(o_bytes, n_pri + 1).map_err(|_| truncated())?;
-    let (records, _) =
-        <[PulsarHashRecord]>::ref_from_prefix_with_elems(r_bytes, n_ov).map_err(|_| truncated())?;
-    let (blk, rest) = <[RefAltCacheBlock]>::ref_from_prefix_with_elems(rest, n_blk)
-        .map_err(|_| invalid_pidx("truncated .pidx reference blocks"))?;
-    if rest.len() != meta_len {
-        return Err(invalid_pidx("mismatched .pidx trailing metadata length"));
-    }
-    let view = DenseHashIndexView { offsets, records };
-    validate_dense_hash_index(&view).map_err(|_| invalid_pidx("corrupt .pidx dense offsets"))?;
-    Ok((*hdr, view, blk))
-}
-
 /// Read `(PidxHeader, dense table)` directly into owned vectors without a transient `mmap`
 /// duplicate; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
 /// file is converted exactly. The reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
-    let (file, hdr, (n_pri, n_ov, _)) = open_pidx(path)?;
-    let off = size_of::<PidxHeader>() as u64;
-    if hdr.magic == PIDX_MAGIC_V2 {
-        return Ok((hdr, read_v2_as_dense(&file, (n_pri, n_ov), off)?));
+    let pidx = PidxFile::open(path)?;
+    let (n_pri, n_ov, off) = (pidx.n_pri, pidx.n_ov, size_of::<PidxHeader>() as u64);
+    if pidx.hdr.magic == PIDX_MAGIC_V2 {
+        return Ok((pidx.hdr, read_v2_as_dense(&pidx.file, (n_pri, n_ov), off)?));
     }
-    let (o_len, _) =
+    let (o_len, r_len) =
         dense_table_bytes(n_pri, n_ov).ok_or_else(|| invalid_pidx(".pidx table size overflow"))?;
     let mut offsets = huge_advised_zeroed::<u32>(n_pri + 1);
     let mut records = huge_advised_zeroed::<PulsarHashRecord>(n_ov);
-    read_exact_at_par(&file, offsets.as_mut_bytes(), off)?;
-    read_exact_at_par(&file, records.as_mut_bytes(), off + o_len as u64)?;
+    let o_crc = read_table(&pidx.file, offsets.as_mut_bytes(), (off, o_len))?;
+    check_crc(pidx.sums.map(|s| s.offsets), &o_crc, "bucket offsets")?;
+    let r_crc = read_table(
+        &pidx.file,
+        records.as_mut_bytes(),
+        (off + o_len as u64, r_len),
+    )?;
+    check_crc(pidx.sums.map(|s| s.records), &r_crc, "seed records")?;
     let dense = DenseHashIndex { offsets, records };
     validate_dense_hash_index(&dense.as_view())
         .map_err(|_| invalid_pidx("corrupt .pidx dense offsets"))?;
-    Ok((hdr, dense))
+    Ok((pidx.hdr, dense))
 }
 
 /// ponytail: a v2 file holds its 64 B bucket tables (8.4 GiB for `GRCh38`) while it is converted;
@@ -515,8 +421,8 @@ fn read_v2_as_dense(
 ) -> io::Result<DenseHashIndex> {
     let mut pri = vec![PulsarHashBucket::EMPTY; n_pri];
     let mut ov = vec![PulsarHashBucket::EMPTY; n_ov];
-    read_exact_at_par(file, pri.as_mut_bytes(), off)?;
-    read_exact_at_par(file, ov.as_mut_bytes(), off + pri.as_bytes().len() as u64)?;
+    read_crc_par(file, pri.as_mut_bytes(), off)?;
+    read_crc_par(file, ov.as_mut_bytes(), off + pri.as_bytes().len() as u64)?;
     let view = PulsarHashIndexView {
         primary: &pri,
         overflow: &ov,
@@ -531,32 +437,66 @@ fn read_v2_as_dense(
     Ok(DenseHashIndex { offsets, records })
 }
 
-fn open_pidx(path: &Path) -> io::Result<(File, PidxHeader, (usize, usize, usize))> {
-    let file = File::open(path)?;
-    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
-    if file_len < size_of::<PidxHeader>() {
-        return Err(invalid_pidx("truncated .pidx file"));
+/// An open `.pidx` whose header matches the file's length.
+struct PidxFile {
+    file: File,
+    hdr: PidxHeader,
+    n_pri: usize,
+    n_ov: usize,
+    n_blk: usize,
+    /// Metadata before the checksum trailer, and its offset.
+    meta: (usize, u64),
+    sums: Option<Checksums>,
+}
+
+impl PidxFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
+        if file_len < size_of::<PidxHeader>() {
+            return Err(invalid_pidx("truncated .pidx file"));
+        }
+        let mut hdr = PidxHeader::new_zeroed();
+        retry_read_exact_at(&file, hdr.as_mut_bytes(), 0)?;
+        let (n_pri, n_ov, n_blk, mut meta_len) = parse_pidx_counts(&hdr, file_len)?;
+        let meta_off = (file_len - meta_len) as u64;
+        let mut end = [0u8; CHECKSUM_LEN];
+        if let Some(n) = meta_len.checked_sub(CHECKSUM_LEN) {
+            retry_read_exact_at(&file, &mut end, meta_off + n as u64)?;
+        }
+        let sums = Checksums::from_bytes(&end);
+        if sums.is_some() != (hdr.reserved[1] & HAS_CHECKSUMS != 0) {
+            return Err(invalid_pidx("damaged .pidx checksums; rebuild it"));
+        }
+        if sums.is_some() {
+            meta_len -= CHECKSUM_LEN;
+        }
+        Ok(Self {
+            file,
+            hdr,
+            n_pri,
+            n_ov,
+            n_blk,
+            meta: (meta_len, meta_off),
+            sums,
+        })
     }
-    let mut hdr = PidxHeader::new_zeroed();
-    retry_read_exact_at(&file, hdr.as_mut_bytes(), 0)?;
-    let (n_pri, n_ov, n_blk, _) = parse_pidx_counts(&hdr, file_len)?;
-    Ok((file, hdr, (n_pri, n_ov, n_blk)))
 }
 
 /// Read the `.pidx` reference blocks as one [`ChromPlanes`] per contig of `block_counts[i]` blocks,
 /// in 4 MiB pieces, so the 64 B block table (`1.55 GB` for `GRCh38`) is never held whole.
 pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
     const PIECE: usize = 1 << 16;
-    let (file, hdr, (_, _, n_blk)) = open_pidx(path)?;
+    let pidx = PidxFile::open(path)?;
     if block_counts
         .iter()
         .try_fold(0usize, |a, &n| a.checked_add(n))
-        != Some(n_blk)
+        != Some(pidx.n_blk)
     {
         return Err(invalid_pidx("mismatched .pidx reference block count"));
     }
     let blk_sz = size_of::<RefAltCacheBlock>();
-    let mut start = size_of::<PidxHeader>() + pidx_hash_bytes(&hdr).unwrap_or(0);
+    let mut start = size_of::<PidxHeader>() + pidx_hash_bytes(&pidx.hdr).unwrap_or(0);
     let starts: Vec<usize> = block_counts
         .iter()
         .map(|&n| {
@@ -564,32 +504,55 @@ pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result
             start - n * blk_sz
         })
         .collect();
-    block_counts
+    let read = |(&n, off): (&usize, usize)| {
+        let (mut planes, mut crc) = (ChromPlanes::with_capacity(n), Crc::new());
+        let mut buf = vec![RefAltCacheBlock::ZERO; PIECE.min(n)];
+        for done in (0..n).step_by(PIECE) {
+            let piece = &mut buf[..PIECE.min(n - done)];
+            let at = (off + done * blk_sz) as u64;
+            retry_read_exact_at(&pidx.file, piece.as_mut_bytes(), at)?;
+            crc.update(piece.as_bytes());
+            planes.extend_from_blocks(piece);
+        }
+        Ok((planes, crc))
+    };
+    let parts: Vec<(ChromPlanes, Crc)> = block_counts
         .par_iter()
         .zip(starts)
         .with_max_len(1)
-        .map(|(&n, off)| {
-            let (mut planes, mut buf) = (
-                ChromPlanes::with_capacity(n),
-                vec![RefAltCacheBlock::ZERO; PIECE.min(n)],
-            );
-            for done in (0..n).step_by(PIECE) {
-                let piece = &mut buf[..PIECE.min(n - done)];
-                retry_read_exact_at(&file, piece.as_mut_bytes(), (off + done * blk_sz) as u64)?;
-                planes.extend_from_blocks(piece);
-            }
-            Ok(planes)
-        })
-        .collect()
+        .map(read)
+        .collect::<io::Result<_>>()?;
+    let (planes, crcs): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    let crc = crcs.into_iter().fold(Crc::new(), crc_concat);
+    check_crc(pidx.sums.map(|s| s.blocks), &crc, "reference blocks")?;
+    Ok(planes)
+}
+
+/// Fill `buf` from a table of `len >= buf.len()` bytes at `off`; returns the CRC of all of it.
+fn read_table(file: &File, buf: &mut [u8], (off, len): (u64, usize)) -> io::Result<Crc> {
+    let mut crc = read_crc_par(file, buf, off)?;
+    let mut pad = vec![0u8; len - buf.len()];
+    retry_read_exact_at(file, &mut pad, off + buf.len() as u64)?;
+    crc.update(&pad);
+    Ok(crc)
 }
 
 /// Fill `buf` from `file` at byte `off` with parallel 64 MiB positional reads (page faults and
-/// page-cache copies of the multi-GB tables then run on every core instead of one).
-fn read_exact_at_par(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+/// page-cache copies of the multi-GB tables then run on every core instead of one) and return its
+/// CRC, computed piece by piece while the bytes are still in the cache.
+fn read_crc_par(file: &File, buf: &mut [u8], off: u64) -> io::Result<Crc> {
     const PIECE: usize = 64 << 20;
     buf.par_chunks_mut(PIECE)
         .enumerate()
-        .try_for_each(|(i, c)| retry_read_exact_at(file, c, off + (i * PIECE) as u64))
+        .map(|(i, c)| {
+            let mut crc = Crc::new();
+            for (j, sub) in c.chunks_mut(CRC_PIECE).enumerate() {
+                retry_read_exact_at(file, sub, off + (i * PIECE + j * CRC_PIECE) as u64)?;
+                crc.update(sub);
+            }
+            Ok(crc)
+        })
+        .try_reduce(Crc::new, |a, b| Ok(crc_concat(a, b)))
 }
 
 /// `n` zeroed `T`s whose 2 MiB-aligned interior is advised `MADV_HUGEPAGE` before the first touch,
@@ -624,21 +587,19 @@ fn huge_advised_zeroed<T: Copy + FromZeros>(n: usize) -> Vec<T> {
     unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw.cast::<T>(), n)) }.into_vec()
 }
 
-/// Read the trailing `.pidx` metadata section directly from disk by seeking past the hash/block tables.
+/// Read the trailing `.pidx` metadata (without the checksum trailer), checking it and the header.
+///
+/// # Errors
+/// If the file cannot be read, is not a `.pidx`, or is damaged.
 pub fn read_pidx_meta_from_file(path: &Path) -> io::Result<Vec<u8>> {
-    let file = File::open(path)?;
-    let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
-    if file_len < size_of::<PidxHeader>() {
-        return Err(invalid_pidx("truncated .pidx file"));
-    }
-    let mut hdr = PidxHeader::new_zeroed();
-    retry_read_exact_at(&file, hdr.as_mut_bytes(), 0)?;
-    let (_, _, _, meta_len) = parse_pidx_counts(&hdr, file_len)?;
-    if meta_len == 0 {
-        return Ok(Vec::new());
-    }
-    let mut meta = vec![0u8; meta_len];
-    retry_read_exact_at(&file, &mut meta, (file_len - meta_len) as u64)?;
+    let pidx = PidxFile::open(path)?;
+    let (len, off) = pidx.meta;
+    let mut meta = vec![0u8; len];
+    retry_read_exact_at(&pidx.file, &mut meta, off)?;
+    let mut crc = Crc::new();
+    crc.update(pidx.hdr.as_bytes());
+    crc.update(&meta);
+    check_crc(pidx.sums.map(|s| s.meta), &crc, "header or metadata")?;
     Ok(meta)
 }
 
