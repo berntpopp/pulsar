@@ -1,0 +1,313 @@
+//! How many loci a read has: which of two placements are one locus, the best placement with its
+//! ties, and which of them the other mate of the fragment decides for.
+
+use crate::aligner::IndexedChrom;
+use crate::aligner_denovo::MATE_RESCUE_WINDOW;
+use crate::aligner_exec::AlignConfig;
+use crate::aligner_mate::MateAlignment;
+use crate::aligner_verify::cmp_mate_quality;
+use crate::junction_learn::MIN_KNOWN_OVERHANG;
+use crate::qc_insert::min_cdna_gap;
+use crate::splicing::AlignedSpan;
+
+/// Two placements that differ by at most this many bases at one read end can be the same locus.
+const SAME_LOCUS_SLACK: u32 = 16;
+
+/// Equally good placements kept next to the best one.
+const MAX_TIES: usize = 4;
+
+/// One end of a placement: its outermost block and the block next to it, seen from that end.
+#[derive(Copy, Clone)]
+struct ReadEnd {
+    outer: AlignedSpan,
+    /// Edge of the neighbouring block at the junction, if there is one.
+    inner_site: Option<u32>,
+}
+
+impl ReadEnd {
+    /// The 5'-most (`left`) or 3'-most end on the genome.
+    fn of(m: &MateAlignment, left: bool) -> Self {
+        let (spans, n) = (&m.spans, usize::from(m.span_cnt).max(1));
+        let (o, i) = if left {
+            (0, 1)
+        } else {
+            (n - 1, n.wrapping_sub(2))
+        };
+        let site = |s: &AlignedSpan| if left { s.start } else { s.end };
+        Self {
+            outer: spans[o],
+            inner_site: (n > 1).then(|| site(&spans[i])),
+        }
+    }
+
+    const fn bp(self) -> u32 {
+        self.outer.end.saturating_sub(self.outer.start)
+    }
+
+    /// Whether this unspliced end runs through the junction at which `other` leaves the same exon.
+    fn reads_through(self, other: Self) -> bool {
+        (other.inner_site).is_some_and(|s| self.outer.start <= s && s <= self.outer.end)
+    }
+
+    /// Whether two ends that lie apart are one locus, given that the rest of the read lies in one
+    /// place. A read ending a few bases past a junction fits the next exon and the intron. Blocks in
+    /// two different exons are two loci, unless they are too short to call any junction, or
+    /// `unequal`: one of the two needs more edits.
+    fn same_locus(self, other: Self, unequal: bool) -> bool {
+        self.bp().min(other.bp()) <= SAME_LOCUS_SLACK
+            && (unequal
+                || self.reads_through(other)
+                || other.reads_through(self)
+                || (self.bp().max(other.bp()) as usize) < MIN_KNOWN_OVERHANG)
+    }
+}
+
+/// Same strand and both ends within [`SAME_LOCUS_SLACK`], or one shared end and the other one no
+/// evidence for a second place ([`ReadEnd::same_locus`]).
+pub(crate) fn same_locus(a: &MateAlignment, b: &MateAlignment) -> bool {
+    let near = |x: u32, y: u32| x.abs_diff(y) <= SAME_LOCUS_SLACK;
+    let (start, end) = (
+        near(a.start_pos(), b.start_pos()),
+        near(a.end_pos(), b.end_pos()),
+    );
+    let one_end =
+        |left| ReadEnd::of(a, left).same_locus(ReadEnd::of(b, left), a.core_edits != b.core_edits);
+    (a.chrom_id, a.is_rc) == (b.chrom_id, b.is_rc)
+        && match (start, end) {
+            (true, true) => true,
+            (true, false) => one_end(false),
+            (false, true) => one_end(true),
+            (false, false) => false,
+        }
+}
+
+/// The best placement of a read and up to [`MAX_TIES`] others of the same score.
+#[derive(Default)]
+pub(crate) struct BestMateTracker {
+    pub(crate) best: Option<MateAlignment>,
+    tied: [Option<MateAlignment>; MAX_TIES],
+}
+
+#[inline]
+const fn is_near_best_mate(cand: &MateAlignment, best: &MateAlignment) -> bool {
+    cand.edit_distance == best.edit_distance
+        && cand.soft_clipped <= best.soft_clipped.saturating_add(4)
+}
+
+impl BestMateTracker {
+    fn add_tie(&mut self, m: MateAlignment) {
+        if let Some(slot) = self.tied.iter_mut().find(|t| t.is_none()) {
+            *slot = Some(m);
+        }
+    }
+
+    /// Add one candidate. Among equal scores the one that is proper with `anchor` is reported, then
+    /// the one with fewer edits: an exact novel junction before a known one with an insertion.
+    pub(crate) fn observe(
+        &mut self,
+        mut cand: MateAlignment,
+        anchor: Option<&MateAlignment>,
+        cfg: &AlignConfig,
+    ) {
+        cand.nh = cand.nh.max(1);
+        let Some(cur) = self.best else {
+            self.best = Some(cand);
+            return;
+        };
+        let (cmp, same) = (cmp_mate_quality(&cand, &cur), same_locus(&cand, &cur));
+        if cmp.is_lt() {
+            self.replace_best(
+                cand,
+                (!same && is_near_best_mate(&cur, &cand)).then_some(cur),
+            );
+            return;
+        }
+        let known = |t: &MateAlignment| same_locus(&cand, t);
+        if (cmp.is_gt() && !is_near_best_mate(&cand, &cur))
+            || (!same && self.tied.iter().flatten().any(known))
+        {
+            return;
+        }
+        let max_intron = cfg.max_intron_len as usize;
+        let rank = |m: &MateAlignment| {
+            let proper = anchor.is_some_and(|a| a.is_proper_pair_with_max(m, max_intron));
+            (proper, core::cmp::Reverse(m.core_edits))
+        };
+        let swap = cmp.is_eq() && rank(&cand) > rank(&cur);
+        let add = if same { 0 } else { cand.nh };
+        let nh = cur.nh.max(1).saturating_add(add);
+        let (mut best, tie) = if swap { (cand, cur) } else { (cur, cand) };
+        best.nh = nh;
+        self.best = Some(best);
+        if !same {
+            self.add_tie(tie);
+        }
+    }
+
+    /// `cand` scores better than the best: keep the earlier placements that still tie with it.
+    fn replace_best(&mut self, mut cand: MateAlignment, old_best: Option<MateAlignment>) {
+        let old = std::mem::take(&mut self.tied);
+        let ties = old.into_iter().flatten();
+        for t in ties.filter(|t| t.edit_distance <= cand.edit_distance && !same_locus(&cand, t)) {
+            self.add_tie(t);
+        }
+        if let Some(b) = old_best {
+            self.add_tie(b);
+        }
+        cand.nh = self.tied.iter().flatten().fold(1, |n, _| n + 1);
+        self.best = Some(cand);
+    }
+
+    /// Add the placements of the other strand.
+    pub(crate) fn merge(
+        &mut self,
+        other: &Self,
+        anchor: Option<&MateAlignment>,
+        cfg: &AlignConfig,
+    ) {
+        let Some(mut best) = other.best else { return };
+        let ties = other.tied.iter().flatten().fold(0, |n, _| n + 1);
+        best.nh = best.nh.saturating_sub(ties).max(1); // ties beyond the stored ones stay counted
+        self.observe(best, anchor, cfg);
+        for mut t in other.tied.iter().flatten().copied() {
+            t.nh = 1;
+            self.observe(t, anchor, cfg);
+        }
+    }
+
+    /// Let the uniquely placed other mate decide between equal placements. Those within a fragment's
+    /// reach of it, annotated introns not counted, come first, then any proper pair. Of several in
+    /// the first group with one, the read keeps the best and counts them all as loci.
+    /// Returns whether a placement within reach was found.
+    pub(crate) fn decide_by_mate(
+        &mut self,
+        chr: &IndexedChrom,
+        mate: &MateAlignment,
+        cfg: &AlignConfig,
+    ) -> bool {
+        let Some(best) = self.best else { return false };
+        let mate = &without_stubs(mate);
+        let level = |m: &MateAlignment| -> u8 {
+            let proper = mate.is_proper_pair_with_max(m, cfg.max_intron_len as usize);
+            u8::from(proper) + u8::from(proper && in_reach(chr, mate, m))
+        };
+        let ties = || self.tied.iter().flatten();
+        let top = ties().map(level).fold(level(&best), u8::max);
+        if top == 0 {
+            return false;
+        }
+        let nh = ties().filter(|t| level(t) == top).count() + usize::from(level(&best) == top);
+        let chosen = if level(&best) == top {
+            Some(best)
+        } else {
+            ties()
+                .filter(|t| level(t) == top && cmp_mate_quality(t, &best).is_le())
+                .min_by_key(|t| t.core_edits)
+                .copied()
+        };
+        if let Some(mut m) = chosen {
+            m.nh = u8::try_from(nh).unwrap_or(u8::MAX);
+            self.best = Some(m);
+        }
+        top == 2 && chosen.is_some()
+    }
+}
+
+/// `m` without outermost blocks too short to say which exon they lie in ([`MIN_KNOWN_OVERHANG`]).
+fn without_stubs(m: &MateAlignment) -> MateAlignment {
+    let (mut out, stub) = (*m, |m: &MateAlignment, left| {
+        m.span_cnt > 1 && (ReadEnd::of(m, left).bp() as usize) < MIN_KNOWN_OVERHANG
+    });
+    if stub(&out, false) {
+        out.span_cnt -= 1;
+    }
+    if stub(&out, true) {
+        out.spans.rotate_left(1);
+        out.span_cnt -= 1;
+    }
+    out
+}
+
+/// Whether the unsequenced gap between `mate` and the placement `m` of a proper pair is at most
+/// [`MATE_RESCUE_WINDOW`] without the annotated introns in it, and the forward one does not end
+/// beyond the reverse one. A few bases of `mate` past a junction may lie on the wrong side of it;
+/// those of `m` are what is being judged.
+fn in_reach(chr: &IndexedChrom, mate: &MateAlignment, m: &MateAlignment) -> bool {
+    let (fwd, rev) = if mate.is_rc { (m, mate) } else { (mate, m) };
+    if fwd.end_pos() > rev.end_pos().saturating_add(SAME_LOCUS_SLACK) {
+        return false;
+    }
+    let left = mate.is_rc; // the end of `mate` that faces `m`
+    let e = ReadEnd::of(mate, left);
+    let site = (e.inner_site).filter(|_| e.bp() <= SAME_LOCUS_SLACK);
+    let (from, to) = if left {
+        (m.end_pos(), site.unwrap_or(e.outer.start))
+    } else {
+        (site.unwrap_or(e.outer.end), m.start_pos())
+    };
+    let gap = (
+        from.saturating_sub(SAME_LOCUS_SLACK),
+        to.saturating_add(SAME_LOCUS_SLACK),
+    );
+    to.saturating_sub(from) <= MATE_RESCUE_WINDOW
+        || min_cdna_gap(&chr.annotated_donors, gap) <= MATE_RESCUE_WINDOW
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realign::RealignTier;
+    use crate::splicing::{CandidateJunction, SpliceStrand};
+
+    /// A placement with these blocks, an alignment score of 1 and `core_edits`.
+    fn mate(blocks: &[(u32, u32)], core_edits: u8, is_rc: bool) -> MateAlignment {
+        let meta = (0, is_rc, RealignTier::Tier0HammingVcf);
+        let first = AlignedSpan::new(blocks[0].0, blocks[0].1, 0);
+        let mut m = MateAlignment::single_span(meta, (1, core_edits, 0, 0), (0, 100), first);
+        m.span_cnt = u8::try_from(blocks.len()).unwrap();
+        m.junc_cnt = m.span_cnt - 1;
+        for (i, &(s, e)) in blocks.iter().enumerate() {
+            m.spans[i] = AlignedSpan::new(s, e, 0);
+            if i > 0 {
+                let donor = blocks[i - 1].1;
+                m.junctions[i - 1] = CandidateJunction::new(donor, s, 3, 3, SpliceStrand::Forward);
+            }
+        }
+        m
+    }
+
+    fn observe_all(cands: &[MateAlignment], anchor: Option<&MateAlignment>) -> MateAlignment {
+        let mut t = BestMateTracker::default();
+        for &c in cands {
+            t.observe(c, anchor, &AlignConfig::default());
+        }
+        t.best.unwrap()
+    }
+
+    /// `9M586N141M` with `NM 0` and `3M125N1M6I140M` with `NM 6` score the same: the exact one is
+    /// reported, in either order, as one locus.
+    #[test]
+    fn exact_novel_junction_beats_a_known_one_with_an_insertion() {
+        let novel = mate(&[(1_000, 1_009), (1_595, 1_686)], 0, false);
+        let stub = mate(&[(1_461, 1_464), (1_589, 1_686)], 6, false);
+        for cands in [[novel, stub], [stub, novel]] {
+            let best = observe_all(&cands, None);
+            assert_eq!(
+                (best.start_pos(), best.core_edits, best.nh),
+                (1_000, 0, 1),
+                "{cands:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_placements_are_two_loci_and_the_proper_one_is_reported() {
+        let near = mate(&[(9_114, 9_121), (12_001, 12_094)], 0, true);
+        let far = mate(&[(7_114, 7_121), (12_001, 12_094)], 0, true);
+        let anchor = mate(&[(9_022, 9_121), (12_001, 12_002)], 0, false);
+        for cands in [[near, far], [far, near]] {
+            let best = observe_all(&cands, Some(&anchor));
+            assert_eq!((best.start_pos(), best.nh), (9_114, 2));
+        }
+    }
+}

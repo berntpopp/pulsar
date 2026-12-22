@@ -2,28 +2,79 @@
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_denovo::rescue_mate_near_anchor;
+use crate::aligner_locus::BestMateTracker;
 use crate::aligner_verify::{MateAlignment, cmp_mate_quality};
 use crate::config::AlignConfig;
 use crate::seq::PackedRead2Bit;
 
 const DISCORDANT_PAIR_PENALTY: u16 = 12;
 
-pub(super) fn try_reanchor_mate(
+type MateRead<'a> = (&'a PackedRead2Bit, bool);
+type Mates = (Option<MateAlignment>, Option<MateAlignment>);
+
+/// Place the two mates together: rescue a missing one, let a uniquely placed mate decide between the
+/// equal placements of the other, and resolve a pair that is not concordant.
+pub(super) fn place_pair(
+    index: &VariantSplicedIndex,
+    (r1, r2): (MateRead<'_>, MateRead<'_>),
+    (mut t1, mut t2): (BestMateTracker, BestMateTracker),
+    cfg: &AlignConfig,
+) -> Mates {
+    let (a, b) = match (t1.best, t2.best) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => return (Some(a), rescue_mate_near_anchor(index, &a, r2, cfg)),
+        (None, Some(b)) => return (rescue_mate_near_anchor(index, &b, r1, cfg), Some(b)),
+        (None, None) => return (None, None),
+    };
+    if a.nh > 1 && b.nh <= 1 {
+        settle_by_mate(index, &mut t1, (r1, &b), cfg);
+    } else if b.nh > 1 && a.nh <= 1 {
+        settle_by_mate(index, &mut t2, (r2, &a), cfg);
+    }
+    let (mut m1, mut m2) = (t1.best, t2.best);
+    if let (Some(a), Some(b)) = (m1, m2)
+        && !is_concordant_pair(&a, &b, cfg)
+    {
+        resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
+    }
+    (m1, m2)
+}
+
+/// Choose between the placements `tr` of a read with the help of its uniquely placed `mate`; if none
+/// of them is within a fragment's reach of it, look for another one there.
+fn settle_by_mate(
+    index: &VariantSplicedIndex,
+    tr: &mut BestMateTracker,
+    (read, mate): (MateRead<'_>, &MateAlignment),
+    cfg: &AlignConfig,
+) {
+    let Some(chr) = index.chroms.get(usize::from(mate.chrom_id)) else {
+        return;
+    };
+    if tr.decide_by_mate(chr, mate, cfg) {
+        return;
+    }
+    if let Some(cur) = tr.best
+        && let Some(m) = try_reanchor_mate(index, mate, read, &cur, cfg)
+    {
+        tr.best = Some(m);
+    }
+}
+
+fn try_reanchor_mate(
     index: &VariantSplicedIndex,
     anchor: &MateAlignment,
-    mate_read: (&PackedRead2Bit, bool),
+    mate_read: MateRead<'_>,
     cur: &MateAlignment,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
-    (cur.nh > 1 && anchor.nh == 1)
-        .then(|| rescue_mate_near_anchor(index, anchor, mate_read, cfg))
-        .flatten()
+    rescue_mate_near_anchor(index, anchor, mate_read, cfg)
         .filter(|m| cmp_mate_quality(m, cur).is_le() && is_concordant_pair(anchor, m, cfg))
 }
 
-pub(super) fn resolve_discordant_mates(
+fn resolve_discordant_mates(
     index: &VariantSplicedIndex,
-    (r1, r2): ((&PackedRead2Bit, bool), (&PackedRead2Bit, bool)),
+    (r1, r2): (MateRead<'_>, MateRead<'_>),
     (m1_out, m2_out): (&mut Option<MateAlignment>, &mut Option<MateAlignment>),
     (a, b): &(MateAlignment, MateAlignment),
     cfg: &AlignConfig,

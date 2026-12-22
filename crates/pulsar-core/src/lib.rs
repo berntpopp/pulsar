@@ -9,6 +9,7 @@ mod aligner_denovo;
 mod aligner_exec;
 mod aligner_extend;
 pub use aligner_exec::PairedStreamState;
+mod aligner_locus;
 pub mod aligner_long;
 mod aligner_long_blind;
 mod aligner_long_cand;

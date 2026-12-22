@@ -22,7 +22,7 @@ pub(crate) use crate::splice_motif::{
 };
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
-const MATE_RESCUE_WINDOW: u32 = 3_072;
+pub(crate) const MATE_RESCUE_WINDOW: u32 = 3_072;
 pub(crate) const DE_NOVO_INTRON_PENALTY: u8 = 3;
 
 pub(crate) struct BitPattern {
@@ -590,6 +590,7 @@ fn correct_triallelic_edits(chr: &IndexedChrom, read: &PackedRead2Bit, m: &mut M
             let Some(base) = q.and_then(|q| called_base(&rd, q)) else {
                 continue;
             };
+            // The ALT on H2 of a phased site is lower case.
             if base == alt2 {
                 m.core_edits = m.core_edits.saturating_add(1);
             } else if base.eq_ignore_ascii_case(&chr.ref_seq[p as usize]) {

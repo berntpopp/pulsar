@@ -43,6 +43,24 @@ pub(crate) fn cdna_insert_span(
     Some(outer.saturating_sub(seen.saturating_add(hidden)) as usize)
 }
 
+/// Shortest cDNA distance across the genomic gap `(from, to)` when the best set of disjoint annotated
+/// introns (`introns`: sorted `(donor, acceptor, strand)`) inside it is spliced out.
+pub(crate) fn min_cdna_gap(introns: &[(u32, u32, SpliceStrand)], (from, to): (u32, u32)) -> u32 {
+    let i0 = introns.partition_point(|i| i.0 < from);
+    let inside = &introns[i0..i0 + introns[i0..].partition_point(|i| i.0 < to)];
+    // `saved[k]`: most intron bases that introns `k..` can remove (weighted interval scheduling).
+    let mut saved = vec![0u32; inside.len() + 1];
+    for (k, &(d, ac, _)) in inside.iter().enumerate().rev() {
+        let take = if d < ac && ac <= to {
+            ac - d + saved[inside.partition_point(|i| i.0 < ac)]
+        } else {
+            0
+        };
+        saved[k] = saved[k + 1].max(take);
+    }
+    to.saturating_sub(from).saturating_sub(saved[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +92,23 @@ mod tests {
         // Alternative introns: either isoform fits.
         assert_eq!(span(&[i(1_150, 1_250), i(1_150, 1_450)]), None);
         assert_eq!(span(&[i(1_120, 1_300), i(1_250, 1_480)]), None);
+    }
+
+    /// The best chain of disjoint introns counts, not the first or the longest one.
+    #[test]
+    fn shortest_gap_splices_out_the_best_disjoint_introns() {
+        let i = |d, ac| (d, ac, SpliceStrand::Forward);
+        assert_eq!(min_cdna_gap(&[], (100, 1_000)), 900);
+        let tab = [
+            i(50, 900),
+            i(110, 400),
+            i(150, 700),
+            i(420, 980),
+            i(500, 1_200),
+        ];
+        assert_eq!(min_cdna_gap(&tab, (100, 1_000)), 900 - 290 - 560);
+        assert_eq!(min_cdna_gap(&tab, (120, 1_000)), 880 - 560);
+        assert_eq!(min_cdna_gap(&tab, (1_000, 900)), 0);
     }
 
     /// Two mates can cross five junctions each.

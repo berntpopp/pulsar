@@ -5,6 +5,7 @@ use crate::aligner_denovo::{
     discover_local_indel_diag, try_banded_single_indel_gapped, try_bridged_indel_softclip,
 };
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_locus::same_locus;
 pub(crate) use crate::aligner_mate::valid_bitmask;
 pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_mate::{boundary_diff_word, overlaps_n_run};
@@ -71,7 +72,7 @@ pub(crate) fn update_best_mate(best: &mut Option<MateAlignment>, mut cand: MateA
     let cmp = cmp_mate_quality(&cand, cur);
     if cmp.is_lt() {
         *best = Some(cand);
-    } else if cmp.is_eq() && !same_locus(locus_key(&cand), locus_key(cur)) {
+    } else if cmp.is_eq() && !same_locus(&cand, cur) {
         cur.nh = cur.nh.max(1).saturating_add(cand.nh);
     }
 }
@@ -347,124 +348,6 @@ pub(crate) fn compute_genomic_diff_words(
         }
     }
     (err_words, alt_words)
-}
-
-/// Outer coordinates and outermost block lengths of one alignment.
-#[derive(Copy, Clone, Default)]
-struct LocusKey {
-    chrom_id: u8,
-    is_rc: bool,
-    start: u32,
-    end: u32,
-    first_bp: u32,
-    last_bp: u32,
-}
-
-/// Two placements that differ by at most this many bases at one read end are the same locus.
-const SAME_LOCUS_SLACK: u32 = 16;
-
-#[derive(Default)]
-pub(crate) struct BestMateTracker {
-    pub(crate) best: Option<MateAlignment>,
-    tied: [(LocusKey, u8); 4],
-    tied_len: usize,
-}
-
-#[inline]
-fn locus_key(m: &MateAlignment) -> LocusKey {
-    let bp = |s: &AlignedSpan| s.end.saturating_sub(s.start);
-    LocusKey {
-        chrom_id: m.chrom_id,
-        is_rc: m.is_rc,
-        start: m.start_pos(),
-        end: m.end_pos(),
-        first_bp: m.spans_slice().first().map_or(0, bp),
-        last_bp: m.spans_slice().last().map_or(0, bp),
-    }
-}
-
-/// Same strand and both ends within [`SAME_LOCUS_SLACK`], or one shared end and only a terminal block of
-/// at most that size placed elsewhere: a read ending 1-3 bp past a junction fits both the next exon
-/// and the intron. A longer terminal block on two exon copies stays two loci.
-#[inline]
-fn same_locus(a: LocusKey, b: LocusKey) -> bool {
-    let near = |x: u32, y: u32| x.abs_diff(y) <= SAME_LOCUS_SLACK;
-    let (start, end) = (near(a.start, b.start), near(a.end, b.end));
-    a.chrom_id == b.chrom_id
-        && a.is_rc == b.is_rc
-        && ((start && (end || a.last_bp.min(b.last_bp) <= SAME_LOCUS_SLACK))
-            || (end && a.first_bp.min(b.first_bp) <= SAME_LOCUS_SLACK))
-}
-
-#[inline]
-const fn is_near_best_mate(cand: &MateAlignment, best: &MateAlignment) -> bool {
-    cand.edit_distance == best.edit_distance
-        && cand.soft_clipped <= best.soft_clipped.saturating_add(4)
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "tied_len <= 4 fits in u8")]
-pub(crate) fn observe_mate_cand(
-    tr: &mut BestMateTracker,
-    mut cand: MateAlignment,
-    anchor: Option<&MateAlignment>,
-    cfg: &AlignConfig,
-) {
-    cand.nh = cand.nh.max(1);
-    let Some(cur) = &mut tr.best else {
-        (tr.best, tr.tied_len) = (Some(cand), 0);
-        return;
-    };
-    let (cmp, c_loc, b_loc) = (
-        cmp_mate_quality(&cand, cur),
-        locus_key(&cand),
-        locus_key(cur),
-    );
-    if cmp.is_lt() {
-        let max_ed = cand.edit_distance;
-        let mut kept = 0usize;
-        for i in 0..tr.tied_len {
-            let (t_loc, t_ed) = tr.tied[i];
-            if t_ed <= max_ed && !same_locus(c_loc, t_loc) {
-                tr.tied[kept] = (t_loc, t_ed);
-                kept += 1;
-            }
-        }
-        if is_near_best_mate(cur, &cand) && !same_locus(c_loc, b_loc) && kept < tr.tied.len() {
-            tr.tied[kept] = (b_loc, cur.edit_distance);
-            kept += 1;
-        }
-        tr.tied_len = kept;
-        cand.nh = 1 + (kept as u8);
-        *cur = cand;
-        return;
-    }
-    if (cmp.is_gt() && !is_near_best_mate(&cand, cur))
-        || same_locus(c_loc, b_loc)
-        || tr.tied[..tr.tied_len]
-            .iter()
-            .any(|&(t, _)| same_locus(c_loc, t))
-    {
-        return;
-    }
-    cur.nh = cur.nh.max(1).saturating_add(cand.nh);
-    let max_intron = cfg.max_intron_len as usize;
-    let swap = cmp.is_eq()
-        && anchor.is_some_and(|a| {
-            a.is_proper_pair_with_max(&cand, max_intron)
-                && !a.is_proper_pair_with_max(cur, max_intron)
-        });
-    if tr.tied_len < tr.tied.len() {
-        let entry = if swap {
-            (b_loc, cur.edit_distance)
-        } else {
-            (c_loc, cand.edit_distance)
-        };
-        (tr.tied[tr.tied_len], tr.tied_len) = (entry, tr.tied_len + 1);
-    }
-    if swap {
-        cand.nh = cur.nh;
-        *cur = cand;
-    }
 }
 
 #[inline]

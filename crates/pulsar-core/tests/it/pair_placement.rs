@@ -191,3 +191,84 @@ fn nm_at_a_triallelic_site_counts_both_alts() {
         }
     }
 }
+
+/// Genomic exons `(3_000, 3_200)`, a `len`-bp middle exon at `a` or at `b`, and `last`, one
+/// transcript per middle exon. The last `shared` bases of the two middle exons are the same.
+fn exclusive_exons(
+    (a, b, len): (usize, usize, usize),
+    shared: usize,
+    last: usize,
+    strand: SpliceStrand,
+) -> (Vec<u8>, VariantSplicedIndex) {
+    let mut s = random_seq(23, last + 4_000);
+    let copy = s[a + len - shared..a + len].to_vec();
+    s[b + len - shared..b + len].copy_from_slice(&copy);
+    let (d, acc) = match strand {
+        SpliceStrand::Reverse => (b"CT", b"AC"),
+        _ => (b"GT", b"AG"),
+    };
+    for p in [3_200, a + len, b + len] {
+        s[p..p + 2].copy_from_slice(d);
+    }
+    for p in [a, b, last] {
+        s[p - 2..p].copy_from_slice(acc);
+    }
+    let ex = |x: usize, n: usize| (u32::try_from(x).unwrap(), u32::try_from(x + n).unwrap());
+    let txs = [a, b].map(|m| IndexTranscript {
+        chrom_id: 0,
+        strand,
+        exons: vec![(3_000, 3_200), ex(m, len), ex(last, 400)],
+    });
+    let idx = build(&[&s], &[], &txs);
+    (s, idx)
+}
+
+fn blocks(m: &MateAlignment) -> Vec<(u32, u32)> {
+    m.spans_slice().iter().map(|s| (s.start, s.end)).collect()
+}
+
+/// The first 7 or 12 bp of R2 fit the end of either middle exon. R1 lies in one of them and decides.
+/// Exons 2 kb apart are both within reach of R1: the right one is reported, as one of two loci.
+#[test]
+fn mate_decides_between_two_exons_that_end_alike() {
+    let sims = [SpliceStrand::Forward, SpliceStrand::Reverse]
+        .into_iter()
+        .flat_map(|strand| [(strand, 9_000), (strand, 13_000)]);
+    for (strand, b) in sims {
+        let (s, idx) = exclusive_exons((7_000, b, 121), 14, 18_000, strand);
+        for (at, n) in [(7_000usize, 7usize), (b, 7), (7_000, 12), (b, 12)] {
+            let end = at + 121;
+            let r1 = &s[at + 5..at + 105];
+            let r2 = [&s[end - n..end], &s[18_000..18_100 - n]].concat();
+            let (m1, m2) = align(&idx, r1, &r2, &AlignConfig::default());
+            let (m1, m2) = (m1.unwrap(), m2.unwrap());
+            let v = |x: usize| u32::try_from(x).unwrap();
+            let want = [(v(end - n), v(end)), (18_000, v(18_100 - n))];
+            assert_eq!(blocks(&m2), want, "{at} or {b}, {n} bp, {strand:?}");
+            assert!(m1.is_proper_pair(&m2), "{at} or {b}, {n} bp, {strand:?}");
+            let nh = if (at, b) == (7_000, 9_000) { 2 } else { 1 };
+            assert_eq!((m1.nh, m2.nh), (nh, nh), "{at} or {b}, {n} bp, {strand:?}");
+        }
+    }
+}
+
+/// Two identical exons are two loci for both mates, however short the overhang into them is; a mate
+/// next to one of them makes the read unique.
+#[test]
+fn identical_exons_are_two_loci_unless_the_mate_decides() {
+    let (s, idx) = exclusive_exons((7_000, 13_000, 120), 120, 18_000, SpliceStrand::Forward);
+    for over in [4, 8, 16, 22, 40] {
+        let r1 = [&s[3_100 + over..3_200], &s[7_000..7_000 + over]].concat();
+        let r2 = [&s[7_050..7_120], &s[18_000..18_030]].concat();
+        let (m1, m2) = align(&idx, &r1, &r2, &AlignConfig::default());
+        assert_eq!((m1.unwrap().nh, m2.unwrap().nh), (2, 2), "{over} bp");
+        for at in [7_000, 13_000] {
+            // R2 in the unspliced intron behind one copy.
+            let r2 = &s[at + 200..at + 300];
+            let (m1, m2) = align(&idx, &r1, r2, &AlignConfig::default());
+            let m1 = m1.unwrap();
+            assert_eq!((m1.nh, m2.unwrap().nh), (1, 1), "{over} bp, {at}");
+            assert_eq!(m1.end_pos() as usize, at + over, "{over} bp");
+        }
+    }
+}

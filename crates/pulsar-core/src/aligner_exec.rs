@@ -6,14 +6,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::aligner::VariantSplicedIndex;
-use crate::aligner_denovo::{finish_mate, rescue_denovo_split_read, rescue_mate_near_anchor};
+use crate::aligner_denovo::{finish_mate, rescue_denovo_split_read};
+use crate::aligner_locus::BestMateTracker;
 use crate::aligner_overhang_scan::{far_rescue, mate_partner_bound};
 use crate::aligner_rescue::is_adapter_3p_at;
 use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
-    BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
-    is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
-    top_virtual_diagonals, verify_genomic_candidate,
+    GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
+    is_redundant_exon_diag, is_strong_genomic_cand, top_genomic_diagonals, top_virtual_diagonals,
+    verify_genomic_candidate,
 };
 use crate::aligner_virtual::verify_virtual_candidate;
 use crate::binning::{BinningConfig, BucketWorkUnit, sort_into_work_units};
@@ -36,7 +37,7 @@ use crate::splicing::{
     PackedJunctionKey, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, reduce_splice_shards,
 };
-use pairing::{is_concordant_pair, resolve_discordant_mates, try_reanchor_mate};
+use pairing::{is_concordant_pair, place_pair};
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
 /// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
@@ -403,39 +404,23 @@ fn align_fragment_pair(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
-    let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
+    let t1 = align_single_mate(index, r1, None, cfg, scratch);
     if r2.len == 0 {
+        let mut m1 = t1.best;
         finish_mate(index, r1, &mut m1);
         return (m1, None);
     }
     // Far-site pairing per mate, also when it is rescued next to the other one (`pair_sites`).
     let p1 = (r1, !scratch.repeat_capped);
-    let mut m2 = align_single_mate(index, r2, m1.as_ref(), cfg, scratch);
+    let t2 = align_single_mate(index, r2, t1.best.as_ref(), cfg, scratch);
     let p2 = (r2, !scratch.repeat_capped);
-
-    match (m1, m2) {
-        (Some(a), None) => m2 = rescue_mate_near_anchor(index, &a, p2, cfg),
-        (None, Some(b)) => m1 = rescue_mate_near_anchor(index, &b, p1, cfg),
-        (Some(a), Some(b)) if !is_concordant_pair(&a, &b, cfg) => {
-            resolve_discordant_mates(index, (p1, p2), (&mut m1, &mut m2), &(a, b), cfg);
-        }
-        (Some(a), Some(b)) => {
-            if let Some(r1_res) = try_reanchor_mate(index, &b, p1, &a, cfg) {
-                m1 = Some(r1_res);
-            } else if let Some(r2_res) = try_reanchor_mate(index, &a, p2, &b, cfg) {
-                m2 = Some(r2_res);
-            }
-        }
-        _ => {}
-    }
+    let (mut m1, mut m2) = place_pair(index, (p1, p2), (t1, t2), cfg);
     finish_mate(index, r1, &mut m1);
     finish_mate(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && a.mark_pair(b, cfg.max_intron_len)
     {
-        // Unique mate + >3kb concordant span cannot be a paralog (#393); preserve NH=1.
-        let far_unique = (a.nh == 1 || b.nh == 1) && a.start_pos().abs_diff(b.start_pos()) > 3_072;
-        let nh = if far_unique { 1 } else { a.nh.max(b.nh).max(1) };
+        let nh = a.nh.max(b.nh).max(1);
         (a.nh, b.nh) = (nh, nh);
     }
     (m1, m2)
@@ -533,26 +518,28 @@ fn align_single_mate(
     mate_anchor: Option<&MateAlignment>,
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
-) -> Option<MateAlignment> {
+) -> BestMateTracker {
     scratch.repeat_capped = false;
     if usize::from(read.len) < SYNCMER_K {
-        return None;
+        return BestMateTracker::default();
     }
     let prefer_rc = mate_anchor.is_some_and(|m| !m.is_rc);
     let rc_first = prefer_rc.then(|| read.revcomp());
     let first_read = rc_first.as_ref().unwrap_or(read);
     collect_seed_hits(index, first_read, scratch);
-    let mut best = try_align_oriented(index, first_read, (prefer_rc, 1, mate_anchor), cfg, scratch);
+    let mut tr = try_align_oriented(index, first_read, (prefer_rc, 1, mate_anchor), cfg, scratch);
     let dom = scratch.g_hits.len().max(scratch.v_hits.len());
     if (scratch.opp_hits.len() < dom
-        && best
+        && tr
+            .best
             .as_ref()
             .is_some_and(|b| should_accept_first_orientation(b, first_read, mate_anchor, cfg)))
         || scratch.opp_hits.is_empty()
     {
-        return best;
+        return tr;
     }
-    let multi = best
+    let multi = tr
+        .best
         .as_ref()
         .is_some_and(|m| m.core_edits == 0 && m.soft_clipped == 0 && m.edit_distance <= 3);
     let min_second_votes = if multi { 2 } else { 1 };
@@ -560,13 +547,9 @@ fn align_single_mate(
     let second_read = rc_second.as_ref().unwrap_or(read);
     populate_opp_seed_hits(index, second_read.len, scratch);
     let ori2 = (!prefer_rc, min_second_votes, mate_anchor);
-    if let Some(rev) = try_align_oriented(index, second_read, ori2, cfg, scratch) {
-        let mut tr = BestMateTracker::default();
-        tr.best = best;
-        observe_mate_cand(&mut tr, rev, mate_anchor, cfg);
-        best = tr.best;
-    }
-    best
+    let rev = try_align_oriented(index, second_read, ori2, cfg, scratch);
+    tr.merge(&rev, mate_anchor, cfg);
+    tr
 }
 
 fn try_align_oriented(
@@ -575,16 +558,16 @@ fn try_align_oriented(
     (is_rc, min_votes, anchor): (bool, u16, Option<&MateAlignment>),
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
-) -> Option<MateAlignment> {
-    if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
-        return None;
-    }
+) -> BestMateTracker {
     let mut tr = BestMateTracker::default();
+    if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
+        return tr;
+    }
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
         if let Some(mut c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
             price_shift(index, read, &mut c);
-            observe_mate_cand(&mut tr, c, anchor, cfg);
+            tr.observe(c, anchor, cfg);
         }
     }
     let (g_cands, n_g) = top_genomic_diagonals(&scratch.g_hits, is_rc);
@@ -607,16 +590,18 @@ fn try_align_oriented(
         {
             price_shift(index, read, &mut cand);
             strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
-            observe_mate_cand(&mut tr, cand, anchor, cfg);
+            tr.observe(cand, anchor, cfg);
         }
     }
     if !strong_multi_seed
         && should_try_denovo_split(tr.best.as_ref(), &scratch.g_hits)
         && let Some(c) = rescue_denovo_split_read(index, read, is_rc, &mut scratch.g_hits, cfg)
     {
-        observe_mate_cand(&mut tr, c, anchor, cfg);
+        tr.observe(c, anchor, cfg);
     }
-    far_rescue(index, (read, !scratch.repeat_capped), tr, anchor, cfg)
+    let r = (read, !scratch.repeat_capped);
+    far_rescue(index, r, &mut tr, anchor, cfg);
+    tr
 }
 
 #[inline]
