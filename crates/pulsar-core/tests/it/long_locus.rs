@@ -176,3 +176,65 @@ fn window_growth_keeps_exons_placed_beyond_the_edge() {
     }
     assert!(lost * 200 <= total, "{lost} of {total} introns lost");
 }
+
+/// GATE-3: a read that skips the exon behind an annotated 300 kb intron. The next anchors lie past
+/// that intron, farther than the unannotated reach of 250 kb.
+#[test]
+fn window_reaches_over_an_annotated_intron_to_the_exon_after_next() {
+    let mut rng = ChaCha8Rng::seed_from_u64(5);
+    let group =
+        |start: u32, n: u32| (0..n).map(move |i| (start + i * 2_000, start + i * 2_000 + 180));
+    for (left, right, skip) in [(6, 4, 6), (4, 6, 3)] {
+        let far = 20_000 + left * 2_000 + 300_000;
+        let exons: Vec<_> = group(20_000, left).chain(group(far, right)).collect();
+        let mut genome = dna(&mut rng, 400_000);
+        plant_introns(&mut genome, &exons);
+        let index = idx(&genome, std::slice::from_ref(&exons), SpliceStrand::Forward);
+        let mut kept = exons;
+        kept.remove(skip);
+        for per_mille in [0, 10, 40] {
+            let read = noisy(&mut rng, &transcript(&genome, &kept), per_mille);
+            let aln = align_long_read(&index, &read, &AlignConfig::default());
+            let found = aln.map(|a| introns_found(&a, &kept));
+            assert_eq!(found, Some(8), "{left}+{right} exons, {per_mille}");
+        }
+    }
+}
+
+/// GATE-3: a compact copy with all six exons, 200 kb behind a wide copy that lacks the last one but
+/// matches the read better. The wide copy must not take the last exon of its neighbour, which would
+/// join two genes by a false 200 kb junction.
+#[test]
+fn a_growing_window_does_not_take_an_exon_of_a_better_locus() {
+    let copy = |start: u32, n: u32, step: u32| -> Vec<(u32, u32)> {
+        let exon = |i| (start + i * step, start + i * step + 200);
+        (0..n).map(exon).collect()
+    };
+    let (wide, compact) = (copy(20_000, 5, 40_000), copy(380_200, 6, 600));
+    for gtf in [true, false] {
+        let mut genome = dna(&mut ChaCha8Rng::seed_from_u64(7), 600_000);
+        for (x, y) in compact.iter().zip(&wide) {
+            genome.copy_within(x.0 as usize..x.1 as usize, y.0 as usize);
+        }
+        plant_introns(&mut genome, &compact);
+        plant_introns(&mut genome, &wide);
+        for x in &compact[..5] {
+            let base = &mut genome[x.0 as usize + 40];
+            *base = if *base == b'A' { b'C' } else { b'A' };
+        }
+        let txs = if gtf {
+            vec![compact.clone(), wide.clone()]
+        } else {
+            Vec::new()
+        };
+        let index = idx(&genome, &txs, SpliceStrand::Forward);
+        let read = [
+            transcript(&genome, &wide),
+            transcript(&genome, &compact[5..]),
+        ]
+        .concat();
+        let aln = align_long_read(&index, &read, &AlignConfig::default());
+        let range = aln.map(|a| (a.start, a.end));
+        assert_eq!(range, Some((380_200, 383_400)), "gtf {gtf}");
+    }
+}
