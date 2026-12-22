@@ -646,14 +646,18 @@ mod tests {
 
     #[test]
     fn probe_9mer_and_singleton_phase_set_summary_work() {
-        use crate::phasing::{probe_9mer_allele, upsert_singleton_phase_set};
+        use crate::phasing::upsert_singleton_phase_set;
+        use crate::phasing_probe::probe_9mer_allele;
         let (r, mut s) = (b"ACGTACGTACGTACGT", *b"ACGTACGTACGTACGT");
         (s[8], s[10]) = (b'G', b'T');
-        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 1)), Some((true, 0)));
-        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 0)), None);
+        assert_eq!(
+            probe_9mer_allele(r, &s, (8, 8), (b'G', 1, 48)),
+            Some((true, 0))
+        );
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 0, 48)), None);
         s[8] = b'A';
         assert_eq!(
-            probe_9mer_allele(r, &s, (8, 8), (b'G', 1)),
+            probe_9mer_allele(r, &s, (8, 8), (b'G', 1, 48)),
             Some((false, -4))
         );
         let mut p = Vec::new();

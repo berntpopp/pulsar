@@ -76,3 +76,32 @@ fn hom_snv_is_called_at_any_depth_with_read_errors() {
         }
     }
 }
+
+/// LR-6: the 9-mer of the ALT allele `A` at 10,700 also occurs 30 bp downstream in the reference.
+/// Reads with another error at the site were counted as ALT there, which made a false heterozygote.
+#[test]
+fn allele_probe_ignores_a_nearby_copy_of_the_alt_context() {
+    let mut rng = ChaCha8Rng::seed_from_u64(6);
+    let mut genome: Vec<u8> = (0..21_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    genome[10_696..10_705].copy_from_slice(b"GGAACATGT");
+    genome[10_726..10_735].copy_from_slice(b"GGAAAATGT");
+    let index = idx(&genome, &[], SpliceStrand::Forward);
+    let reads: Vec<Vec<u8>> = (0..60)
+        .map(|i| {
+            let mut read = genome[LOCUS].to_vec();
+            read[700] = match i {
+                0..8 => b'A',
+                8..15 => b'G',
+                15..22 => b'T',
+                _ => b'C',
+            };
+            read
+        })
+        .collect();
+    for cigar in [true, false] {
+        let cfg = AlignConfig::default();
+        let (_, mut alns) = align_long_batch_with_cigar(&index, &reads, &cfg, cigar);
+        let got = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+        assert!(got.variants.is_empty(), "{cigar}: {:?}", got.variants);
+    }
+}

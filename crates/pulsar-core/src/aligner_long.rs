@@ -22,7 +22,7 @@ use crate::aligner_long_junc::{
 use crate::aligner_long_locus::chain_top_loci;
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
 use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
-use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
+use crate::phasing::{NativePhasingReport, PhasingConfig, exonic_spans, phase_long_alignments};
 use crate::quant_vcf_ase::classify_long_haplotype;
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
@@ -141,6 +141,7 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
     let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
     phasing_report.refine_report = refine_report;
+    phasing_report.exonic_spans = exonic_spans(&alignments);
     let mut summary = summarize_long_alignments(reads.len(), &alignments, cfg);
     summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
     (summary, phasing_report)

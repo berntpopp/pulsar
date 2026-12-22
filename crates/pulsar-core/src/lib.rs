@@ -46,6 +46,7 @@ pub mod phasing_indel;
 mod phasing_indel_cigar;
 mod phasing_mec;
 pub mod phasing_model;
+mod phasing_probe;
 mod phasing_sites;
 mod pos_sums;
 pub mod qc;
