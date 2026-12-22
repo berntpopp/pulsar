@@ -3,7 +3,7 @@
 
 use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_io::partial_file::write_output;
+use pulsar_io::partial_file::{is_device_path, write_output};
 use pulsar_io::retry_io::RetryIo;
 use serde_json::{Value, json};
 use std::fs;
@@ -88,14 +88,14 @@ pub(crate) type PreDigests<'a> = (&'a [DigestEntry], &'a [DigestEntry]);
 
 /// Hash the regular-file `inputs` in the background on up to `workers` OS threads (not the Rayon
 /// pool, which is aligning), so the end-of-run sidecar re-hashes only files that changed since;
-/// this moves a multi-GB index / FASTQ digest off the critical path. `/dev` paths are never read.
+/// this moves a multi-GB index / FASTQ digest off the critical path. Devices and streams are never read.
 /// `None` if no thread could be started (everything is then hashed at the end, as before).
 pub(crate) fn spawn_input_digests(
     inputs: &[&Path],
     workers: usize,
 ) -> Option<std::thread::JoinHandle<ProvDigestCache>> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(inputs.len());
-    for p in inputs.iter().filter(|p| !p.starts_with("/dev")) {
+    for p in inputs.iter().filter(|p| !is_device_path(p)) {
         if !paths.iter().any(|q| q == p) {
             paths.push(p.to_path_buf());
         }
@@ -419,7 +419,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     cfg: &PulsarConfig,
     (started_unix_s, wall_s): (u64, f64),
 ) -> io::Result<()> {
-    if out_path.starts_with("/dev") {
+    if is_device_path(out_path) {
         return Ok(());
     }
     let cfg_toml = cfg.to_toml_string();
@@ -430,14 +430,14 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     let mut in_paths: Vec<&Path> = Vec::with_capacity(input_list.len());
     for p in input_list {
         let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !in_paths.contains(&p_ref) {
+        if !is_device_path(p_ref) && !in_paths.contains(&p_ref) {
             in_paths.push(p_ref);
         }
     }
     let mut out_paths: Vec<&Path> = vec![out_path];
     for p in extra_outputs {
         let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !out_paths.contains(&p_ref) {
+        if !is_device_path(p_ref) && !out_paths.contains(&p_ref) {
             out_paths.push(p_ref);
         }
     }

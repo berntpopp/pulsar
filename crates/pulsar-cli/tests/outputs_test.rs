@@ -1,0 +1,271 @@
+//! Where and how the `pulsar` binary publishes its outputs: permissions, links, mounts, streams, and
+//! what a run keeps when one output cannot be written. `PULSAR_BIN` selects another build.
+
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown, symlink};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+/// A scratch directory, removed on drop.
+struct Tmp(PathBuf);
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The exit code and stderr of a run.
+type Ran = (Option<i32>, String);
+
+impl Tmp {
+    /// With a reference (`ref.fa`), two read pairs (`r1.fq`, `r2.fq`) and a GTF (`g.gtf`).
+    fn new(tag: &str) -> io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("pulsar_out_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let t = Self(dir);
+        let seq = genome(1);
+        fs::write(t.p("ref.fa"), format!(">chr1\n{seq}\n"))?;
+        fs::write(t.p("r1.fq"), read(1, &seq[5..85]) + &read(2, &seq[6..86]))?;
+        fs::write(
+            t.p("r2.fq"),
+            read(1, &seq[90..170]) + &read(2, &seq[91..171]),
+        )?;
+        let gtf = "chr1\tx\texon\t1\t300\t.\t+\t.\tgene_id \"G\"; transcript_id \"T\";\n";
+        fs::write(t.p("g.gtf"), gtf)?;
+        Ok(t)
+    }
+
+    fn p(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn mode(&self, name: &str) -> io::Result<u32> {
+        Ok(fs::metadata(self.p(name))?.mode() & 0o7777)
+    }
+
+    /// `pulsar <cmd>` in the scratch directory, with standard input from the file `stdin`.
+    fn run_with_stdin(&self, cmd: &str, stdin: Stdio) -> io::Result<Ran> {
+        let mut c = Command::new(bin());
+        c.args(cmd.split_whitespace()).current_dir(&self.0);
+        ran(c.stdin(stdin))
+    }
+
+    fn run(&self, cmd: &str) -> io::Result<Ran> {
+        self.run_with_stdin(cmd, Stdio::null())
+    }
+
+    /// The shell `script` in the scratch directory and a private mount namespace; `$PULSAR` is the
+    /// binary. `None`, with a note, where mounting is not allowed.
+    fn run_mounted(&self, script: &str) -> io::Result<Option<Ran>> {
+        let in_ns = |script: &str| {
+            let mut c = Command::new("unshare");
+            c.args(["-m", "sh", "-c", script]);
+            c.env("PULSAR", bin()).current_dir(&self.0);
+            c
+        };
+        let probe = in_ns("mkdir -p mnt && mount -t tmpfs none mnt").output();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            // Unlike `eprintln!`, also shown for a passing test.
+            let note = "SKIPPED: a test that needs the right to mount (root with CAP_SYS_ADMIN)\n";
+            io::stderr().write_all(note.as_bytes())?;
+            return Ok(None);
+        }
+        ran(&mut in_ns(script)).map(Some)
+    }
+}
+
+fn ran(c: &mut Command) -> io::Result<Ran> {
+    let out = c.output()?;
+    Ok((
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn bin() -> String {
+    std::env::var("PULSAR_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pulsar").to_owned())
+}
+
+/// 600 deterministic bases.
+fn genome(seed: u32) -> String {
+    let mut x = seed;
+    let next = |_| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        char::from(b"ACGT"[(x >> 16) as usize & 3])
+    };
+    (0..600).map(next).collect()
+}
+
+fn read(id: usize, bases: &str) -> String {
+    format!("@r{id}\n{bases}\n+\n{}\n", "I".repeat(bases.len()))
+}
+
+const SR: &str = "align -t 1 --fasta ref.fa --pair r1.fq r2.fq";
+/// Fails at the end of the input: R1 has more reads than R2.
+const FAILS: &str = "align -t 1 --fasta ref.fa --pair more.fq r2.fq";
+
+/// IO-R1: a rerun keeps the permissions (and, for root, the owner) of the files it replaces.
+#[test]
+fn a_rerun_keeps_the_permissions_of_an_existing_output() -> io::Result<()> {
+    let t = Tmp::new("mode")?;
+    let outs = [
+        "o.sam",
+        "o.bam",
+        "o.pcrm",
+        "o.vcf",
+        "c.tsv.gz",
+        "o.sam.prov.json",
+    ];
+    let cmd = format!(
+        "{SR} --gtf g.gtf -o o.sam --out-bam o.bam --out-pcrm o.pcrm --out-vcf o.vcf --out-counts c.tsv.gz"
+    );
+    let (code, err) = t.run(&cmd)?;
+    assert_eq!(code, Some(0), "{err}");
+    fs::write(t.p("plain"), "")?;
+    let default = t.mode("plain")?;
+    let root = chown(t.p("plain"), Some(12_345), Some(12_346)).is_ok();
+    for name in outs {
+        assert_eq!(t.mode(name)?, default, "a new {name}");
+    }
+    for mode in [0o600, 0o640, 0o444] {
+        for name in outs {
+            fs::set_permissions(t.p(name), fs::Permissions::from_mode(mode))?;
+            if root {
+                chown(t.p(name), Some(12_345), Some(12_346))?;
+            }
+        }
+        // Left by a killed run, open to everyone.
+        fs::write(t.p("o.sam.partial"), "")?;
+        fs::set_permissions(t.p("o.sam.partial"), fs::Permissions::from_mode(0o666))?;
+        let (code, err) = t.run(&cmd)?;
+        assert_eq!(code, Some(0), "{err}");
+        for name in outs {
+            assert_eq!(t.mode(name)?, mode, "{name}");
+            let m = fs::metadata(t.p(name))?;
+            assert!(!root || (m.uid(), m.gid()) == (12_345, 12_346), "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// IO-R2: an output file that is bind-mounted (`docker -v file:file`) gets the result, and keeps the
+/// old one if the run fails.
+#[test]
+fn a_bind_mounted_output_file_gets_the_result() -> io::Result<()> {
+    let t = Tmp::new("bind")?;
+    let more = fs::read_to_string(t.p("r1.fq"))? + &read(3, &genome(1)[7..87]);
+    fs::write(t.p("more.fq"), more)?;
+    fs::write(t.p("host.sam"), "old\n".repeat(5_000))?;
+    fs::set_permissions(t.p("host.sam"), fs::Permissions::from_mode(0o600))?;
+    fs::write(t.p("in a box.sam"), "")?;
+    let script = format!(
+        "mount --bind host.sam 'in a box.sam' && ln -s 'in a box.sam' o.sam || exit 9
+         \"$PULSAR\" {FAILS} -o o.sam && exit 8
+         [ \"$(wc -l < host.sam)\" = 5000 ] || exit 7
+         \"$PULSAR\" {SR} -o o.sam"
+    );
+    let Some((code, err)) = t.run_mounted(&script)? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{err}");
+    let (code, err) = t.run(&format!("{SR} -o plain.sam"))?;
+    assert_eq!(code, Some(0), "{err}");
+    let records = |name: &str| -> io::Result<Vec<String>> {
+        let text = fs::read_to_string(t.p(name))?;
+        let lines = text.lines().filter(|l| !l.starts_with("@PG"));
+        Ok(lines.map(str::to_owned).collect())
+    };
+    assert_eq!(records("host.sam")?, records("plain.sam")?);
+    assert_eq!(t.mode("host.sam")?, 0o600);
+    assert!(!t.p("in a box.sam.partial").exists());
+    // Whatever cannot be written stays available as the partial.
+    let script = format!(
+        "mount -t tmpfs -o size=4k none mnt && : > mnt/small && mount --bind mnt/small 'in a box.sam' &&
+         \"$PULSAR\" {SR} -o 'in a box.sam'; rc=$?; mv 'in a box.sam.partial' kept.sam; exit $rc"
+    );
+    fs::write(
+        t.p("r1.fq"),
+        (0..40)
+            .map(|i| read(i, &genome(1)[5..85]))
+            .collect::<String>(),
+    )?;
+    fs::write(
+        t.p("r2.fq"),
+        (0..40)
+            .map(|i| read(i, &genome(1)[90..170]))
+            .collect::<String>(),
+    )?;
+    if let Some((code, err)) = t.run_mounted(&script)? {
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains("the finished output is kept as") && err.contains(".partial"),
+            "{err}"
+        );
+        assert!(
+            records("kept.sam")?
+                .last()
+                .is_some_and(|l| l.starts_with("r39\t"))
+        );
+    }
+    Ok(())
+}
+
+/// IO-N2: a failed run writes nothing through a link whose target does not exist yet.
+#[test]
+fn an_output_through_a_dangling_link_is_complete_or_absent() -> io::Result<()> {
+    let t = Tmp::new("dangling")?;
+    let more = fs::read_to_string(t.p("r1.fq"))? + &read(3, &genome(1)[7..87]);
+    fs::write(t.p("more.fq"), more)?;
+    fs::create_dir(t.p("nx"))?;
+    symlink("nx/real.sam", t.p("d.sam"))?;
+    symlink("d.sam", t.p("dd.sam"))?;
+    let (code, err) = t.run(&format!("{FAILS} -o dd.sam"))?;
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(fs::read_dir(t.p("nx"))?.count(), 0, "{err}");
+    let (code, err) = t.run(&format!("{SR} -o dd.sam"))?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(fs::symlink_metadata(t.p("d.sam"))?.is_symlink());
+    let names: Vec<_> = fs::read_dir(t.p("nx"))?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(names, ["real.sam"]);
+    // A link that leads nowhere is an error, not a file to replace.
+    symlink("loop.sam", t.p("loop.sam"))?;
+    let (code, _) = t.run(&format!("{SR} -o loop.sam"))?;
+    assert_eq!(code, Some(1));
+    assert!(fs::symlink_metadata(t.p("loop.sam"))?.is_symlink());
+    Ok(())
+}
+
+/// IO-P3: an input is recognised behind `/proc` and as the redirected standard input.
+#[test]
+fn an_input_is_recognised_behind_proc_and_stdin() -> io::Result<()> {
+    let t = Tmp::new("proc")?;
+    let reads = fs::read(t.p("r1.fq"))?;
+    let single = "align -t 1 --fasta ref.fa --single";
+    for out in ["/proc/self/cwd/r1.fq", "/proc/self/root/@/r1.fq"] {
+        let out = out.replace("/@", &t.0.display().to_string());
+        let (code, err) = t.run(&format!("{single} r1.fq -o {out}"))?;
+        assert!(
+            code == Some(1) && err.contains("overwrite the input"),
+            "{err}"
+        );
+        assert_eq!(fs::read(t.p("r1.fq"))?, reads);
+    }
+    let stdin = || fs::File::open(t.p("r1.fq")).map(Stdio::from);
+    let (code, err) = t.run_with_stdin(&format!("{single} /dev/stdin -o r1.fq"), stdin()?)?;
+    assert!(
+        code == Some(1) && err.contains("overwrite the input"),
+        "{err}"
+    );
+    let (code, err) = t.run_with_stdin(&format!("{single} /dev/stdin -o new.sam"), stdin()?)?;
+    assert_eq!(code, Some(0), "{err}");
+    // An ordinary file behind /proc is published like any other.
+    let (code, err) = t.run(&format!("{single} r1.fq -o /proc/self/cwd/p.sam"))?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(t.p("p.sam").is_file() && t.p("p.sam.prov.json").is_file());
+    Ok(())
+}

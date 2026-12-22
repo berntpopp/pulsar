@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use pulsar_core::config::{AlignConfig, LibraryStrand, PulsarConfig, PulsarPreset};
 use pulsar_eval::real_data::CustomGenomeBenchSpec;
 use pulsar_io::error::IoError;
+use pulsar_io::partial_file::is_device_path;
 use pulsar_io::path_guard::{Named, check_paths};
 
 use crate::CliError;
@@ -351,7 +352,7 @@ fn require_inputs(opts: &AlignOpts) -> Result<(), String> {
 
 /// The files written next to the output `out`.
 pub(crate) fn sidecars(out: &Path) -> Vec<PathBuf> {
-    if out.starts_with("/dev") {
+    if is_device_path(out) {
         return Vec::new();
     }
     [".config.toml", ".prov.json"]
@@ -377,7 +378,7 @@ impl AlignOpts {
         let first = self.out_alignment.as_deref().into_iter();
         first
             .chain(self.outputs().into_iter().map(|o| o.1))
-            .find(|p| !p.starts_with("/dev"))
+            .find(|p| !is_device_path(p))
     }
 }
 

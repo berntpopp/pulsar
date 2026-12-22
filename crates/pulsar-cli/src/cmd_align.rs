@@ -2,7 +2,7 @@
 // loc-allow: align CLI subcommand and argument parser
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -28,7 +28,9 @@ use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome
 use pulsar_io::error::IoError;
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, extract_rg_sample, format_sam_header_with_rg_and_cl};
-use pulsar_io::partial_file::{PartialFile, is_special_file, write_output};
+use pulsar_io::partial_file::{
+    PartialFile, create_unlinked, is_device_path, scratch_path, write_output,
+};
 use pulsar_io::retry_io::RetryIo;
 use pulsar_io::sha_writer::Sha256Writer;
 
@@ -124,7 +126,7 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     // The sidecars extend the first path.
     let mut output_paths: Vec<&Path> = opts.sidecar_output().into_iter().collect();
     let all = opts.outputs().into_iter().map(|o| o.1);
-    output_paths.extend(all.filter(|p| !p.starts_with("/dev")));
+    output_paths.extend(all.filter(|p| !is_device_path(p)));
     create_parents(output_paths.iter().copied())?;
     warn_pcrm_name(opts);
     let started_unix = current_unix_secs();
@@ -393,19 +395,8 @@ fn read_and_align_long(
 /// An unlinked read-write spill file for the SAM-only read ids and qualities, next to the SAM so
 /// a multi-GB spill lands on the output's filesystem (the temp dir for `/dev/stdout`).
 fn open_id_qual_spill(out_sam: &Path) -> io::Result<BufWriter<RetryIo<File>>> {
-    let base = if is_special_file(out_sam) {
-        std::env::temp_dir().join("pulsar")
-    } else {
-        out_sam.to_path_buf()
-    };
-    let mut p = base.into_os_string();
-    p.push(format!(".{}.idqual.tmp", std::process::id()));
-    let f = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&p)?;
-    fs::remove_file(&p)?; // the open handle keeps the data; nothing is left behind on exit
+    let tag = format!("pulsar-idqual.{}", std::process::id());
+    let f = create_unlinked(&scratch_path(out_sam, &tag))?;
     Ok(BufWriter::with_capacity(1 << 20, RetryIo::new(f)))
 }
 
@@ -528,6 +519,7 @@ fn write_long_sam_line<W: Write>(
 mod tests {
     use super::*;
     use crate::align_args::parse_align_args;
+    use std::fs;
     use std::path::PathBuf;
 
     #[test]
