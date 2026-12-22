@@ -1,4 +1,5 @@
 mod pidx;
+mod record_invariants;
 
 use std::fs;
 use std::path::Path;

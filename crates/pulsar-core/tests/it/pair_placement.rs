@@ -157,3 +157,37 @@ fn exon_copies_behind_one_donor_stay_two_loci() {
     let m1 = align_pair_mates(&idx, &pack(&r1), &none, &AlignConfig::default()).0;
     assert_eq!(m1.map(|m| (m.nh, m.nm(), m.junc_cnt)), Some((2, 0, 1)));
 }
+
+/// A `1/2` site: either ALT aligns without penalty, `NM` still counts against the reference.
+#[test]
+fn nm_at_a_triallelic_site_counts_both_alts() {
+    let mut a = random_seq(17, 20_000);
+    a[5_300..5_302].copy_from_slice(b"GT");
+    a[7_998..8_000].copy_from_slice(b"AG");
+    let pos = [5_270, 12_050]; // exonic behind a junction, and unspliced
+    for p in pos {
+        a[p] = b'G';
+    }
+    let snps: Vec<IndexSnp> = (pos.iter())
+        .flat_map(|&p| {
+            b"AT".map(|alt_base| IndexSnp {
+                chrom_id: 0,
+                pos_0b: u32::try_from(p).unwrap(),
+                alt_base,
+            })
+        })
+        .collect();
+    let idx = build(&[&a], &snps, &[two_exon_gene((8_000, 8_400))]);
+    let spliced = [&a[5_240..5_300], &a[8_000..8_040]].concat();
+    let plain = a[12_000..12_100].to_vec();
+    for (read, at, mate) in [(spliced, 30, 8_050), (plain, 50, 12_150)] {
+        for (base, nm, score) in [(b'G', 0, 0), (b'A', 1, 0), (b'T', 1, 0), (b'C', 1, 1)] {
+            let mut r1 = read.clone();
+            r1[at] = base;
+            let m = align(&idx, &r1, &a[mate..mate + 100], &AlignConfig::default());
+            let m1 = m.0.unwrap();
+            let got = (m1.nm(), m1.edit_distance);
+            assert_eq!(got, (nm, score), "{} at {at}", base as char);
+        }
+    }
+}

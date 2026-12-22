@@ -139,7 +139,11 @@ pub struct IndexedChrom {
     pub ref_seq: Vec<u8>,
     /// Sorted `(pos_0b, alt_base)` sparse VCF ALT bases (lowercase marks H2 phased ALT).
     pub alt_bases: Vec<(u32, u8)>,
+    /// REF / ALT match planes. At a site of [`Self::alt2_bases`] the REF plane holds the second ALT.
     pub blocks: ChromPlanes,
+    /// Sorted `(pos_0b, ALT2)` of tri-allelic (`1/2`) sites. Alignment matches either ALT there, so
+    /// REF-relative counts have to look at the read base (`count_triallelic`).
+    pub alt2_bases: Vec<(u32, u8)>,
     /// Sorted `(donor_pos, acceptor_pos, strand)` from GTF transcripts.
     pub annotated_donors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted `(acceptor_pos, donor_pos, strand)` from GTF transcripts.
@@ -551,6 +555,9 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPla
     het.dedup();
     hom.sort_unstable();
     hom.dedup();
+    // A third ALT cannot be stored; the first of each site is kept, as the planes hold only one.
+    alt2.sort_by_key(|&(p, _)| p);
+    alt2.dedup_by_key(|&mut (p, _)| p);
     (alt_bases, het, hom, alt2)
 }
 
@@ -565,7 +572,7 @@ fn build_chrom_blocks(
     pre: Option<ChromPlanes>,
     ref_seq: &[u8],
     alt_bases: &[(u32, u8)],
-    alt2: Vec<(u32, u8)>,
+    alt2: &[(u32, u8)],
 ) -> ChromPlanes {
     if skip {
         return ChromPlanes::default();
@@ -578,7 +585,7 @@ fn build_chrom_blocks(
         }
         b
     });
-    for (pos, b2) in alt2 {
+    for &(pos, b2) in alt2 {
         blocks.set_ref_base(pos as usize, b2);
     }
     blocks
@@ -622,7 +629,7 @@ fn try_build_indexed_chroms(
             let chrom_id = u8::try_from(idx).unwrap_or(0);
             let (alt_bases, het_snps, hom_alt_snps, alt2) =
                 build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
-            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_bases, alt2);
+            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_bases, &alt2);
             let n_runs = build_n_runs(&c.seq);
             IndexedChrom {
                 name: c.name,
@@ -630,6 +637,7 @@ fn try_build_indexed_chroms(
                 ref_seq: c.seq,
                 alt_bases,
                 blocks,
+                alt2_bases: alt2,
                 annotated_donors: Vec::new(),
                 annotated_acceptors: Vec::new(),
                 learned_donors: Vec::new(),

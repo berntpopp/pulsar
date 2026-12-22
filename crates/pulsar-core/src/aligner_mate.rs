@@ -462,6 +462,14 @@ pub(crate) fn build_segments_template(
         let copy_len = eu.saturating_sub(su);
         mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
         chr.copy_alt_slice(su, &mut mrna_alt[cur..cur + copy_len]);
+        // Match the genomic planes: the second ALT of a `1/2` site takes the REF plane.
+        let lo = chr.alt2_bases.partition_point(|&(p, _)| (p as usize) < su);
+        for &(p, b) in chr.alt2_bases[lo..]
+            .iter()
+            .take_while(|&&(p, _)| (p as usize) < eu)
+        {
+            mrna_ref[cur + p as usize - su] = b;
+        }
         cur += copy_len;
     }
     SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
