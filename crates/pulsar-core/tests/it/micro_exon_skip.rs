@@ -12,7 +12,7 @@ use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexTranscript, MateAlignment, VariantSplicedIndex, align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{CandidateJunction, SpliceStrand};
+use pulsar_core::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -165,6 +165,49 @@ fn small_deletions_next_to_a_junction_stay_deletions() {
                         (d, i8::try_from(d).unwrap())
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Aligned read bases by the blocks and the indels.
+fn query_bases(m: &MateAlignment) -> i64 {
+    let ref_bp: i64 = (m.spans_slice().iter())
+        .map(|s| i64::from(s.end - s.start))
+        .sum();
+    let (inds, n) = m.indels_u16();
+    ref_bp - inds[..n].iter().map(|x| i64::from(x.1)).sum::<i64>()
+}
+
+fn substitute(read: &mut [u8], at: &[usize]) {
+    for &p in at {
+        read[p] = b"CGTA"[b"ACGT".iter().position(|&b| b == read[p]).unwrap()];
+    }
+}
+
+/// Two mismatches on the shorter side: a side that can hold a seed is still split at the skip
+/// junction (for the up to 10 bp the gapped kernel bridges), a shorter one is at worst clipped. The
+/// read is never lost.
+#[test]
+fn skip_reads_with_mismatches_on_the_shorter_side_stay_aligned() {
+    for k in 3..=12 {
+        let s = sim(k);
+        for (i, g) in s.genes.iter().enumerate() {
+            for (left, at) in [(30, [9, 20]), (70, [79, 91]), (15, [4, 9]), (85, [91, 96])] {
+                let mut r = read(&s, g, left, &[&s.seq[g[2].0..g[2].1]]);
+                substitute(&mut r, &at);
+                let m = align(&s, &r, i % 3 == 0);
+                let at = format!("k={k} gene {i} {left}: {m:?}");
+                if (30..=70).contains(&left) && k <= 10 {
+                    let got = (junctions(&m), m.nm(), m.soft_clipped);
+                    assert_eq!(got, (vec![(g[0].1, g[2].0)], 2, 0), "{at}");
+                }
+                let shorter = left.min(LEN - left);
+                assert!(usize::from(m.soft_clipped) <= shorter + 5, "{at}");
+                assert_eq!(query_bases(&m), i64::from(m.r_end - m.r_start), "{at}");
+                let long = [g[2].0 + 40, g[0].1 - 40][usize::from(left > 50)];
+                let holds = |s: &AlignedSpan| (s.start as usize..s.end as usize).contains(&long);
+                assert!(m.spans_slice().iter().any(holds), "{at}");
             }
         }
     }

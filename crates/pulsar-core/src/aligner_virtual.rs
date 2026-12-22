@@ -5,10 +5,12 @@
 //! exactly one or more whole exons is the junction that skips them, and is scored as such: the de
 //! novo penalty and overhang rules, never the cheaper `1 + bp / 8` of an indel (a skipped 3-7 bp
 //! micro-exon used to be written as both inclusion junctions plus a deletion). Any other deletion
-//! has to lie inside one exon; among equally good positions the rightmost such one is taken, and a
-//! candidate without one is dropped, because no single genomic deletion spans a junction.
+//! has to lie inside one exon; among equally good positions the rightmost such one is taken. Where
+//! neither a junction nor a deletion can be written, the longer side of the gap is kept and the rest
+//! of the read is clipped, because no single genomic deletion spans a junction.
 
 use crate::aligner::{IndexedChrom, TemplateExonSeg, VariantSplicedIndex, VirtualTranscriptWindow};
+use crate::aligner_denovo::DE_NOVO_INTRON_PENALTY;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_mate::{
     MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, compute_template_diff_words,
@@ -18,12 +20,14 @@ use crate::aligner_verify::{
     update_best_mate,
 };
 use crate::realign::{RealignTier, best_range_indel_split, realign_abridged_gapped};
-use crate::seq::PackedRead2Bit;
-use crate::splice_motif::{classify_dual_allele_motif, denovo_overhang_penalty};
+use crate::seq::{PackedRead2Bit, SYNCMER_K};
+use crate::splice_motif::{
+    NONCANON_INTRON_PENALTY, classify_dual_allele_motif, denovo_overhang_penalty,
+};
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 /// Shortest exact overhang of a skip junction (the canonical de novo floor).
-const MIN_SKIP_OVERHANG: usize = 8;
+pub(crate) const MIN_SKIP_OVERHANG: usize = 8;
 
 type DiffWords = ([u64; 3], [u64; 3]);
 
@@ -45,9 +49,13 @@ struct VirtualHit {
     tier: RealignTier,
 }
 
-/// A [`VirtualHit`] with every deletion settled: inside one exon, or turned into a skip junction.
+/// A [`VirtualHit`] with every deletion settled: inside one exon, turned into a skip junction, or
+/// clipped together with the shorter side of the read.
 #[derive(Default)]
 struct Placed {
+    /// Aligned read range and its first diagonal.
+    range: (usize, usize),
+    diag: i32,
     indels: [(u8, i8); 2],
     n_ind: usize,
     /// Template ranges of skipped exons.
@@ -163,12 +171,14 @@ fn build_ungapped(
     words: &DiffWords,
 ) -> Option<MateAlignment> {
     let placed = Placed {
+        range,
+        diag,
         subs: count_range_ones(&words.0, range.0, range.1),
         alts: count_range_ones(&words.1, range.0, range.1),
         diag_end: diag,
         ..Placed::default()
     };
-    project_placed(ctx, (diag, range, RealignTier::Tier0HammingVcf), &placed)
+    project_placed(ctx, RealignTier::Tier0HammingVcf, &placed)
 }
 
 fn try_virtual_single_indel(
@@ -245,59 +255,102 @@ fn try_full_virtual_gapped(
 
 fn build_gapped(ctx: &VirtualCtx<'_>, hit: &VirtualHit) -> Option<MateAlignment> {
     let placed = place_indels(ctx, hit)?;
-    project_placed(ctx, (hit.diag, hit.range, hit.tier), &placed)
+    let (l, r) = placed.range;
+    if (l, r) != hit.range {
+        let non_lq = count_range_ones(&ctx.read.hq_mask, 0, usize::from(ctx.read.len));
+        if r < l + 28 || (r - l) * 2 < non_lq || placed.subs * 8 > r - l {
+            return None;
+        }
+    }
+    project_placed(ctx, hit.tier, &placed)
+}
+
+/// How one indel is written.
+enum Settled {
+    /// Exons skipped by a junction: template range, read split, penalty.
+    Skip((u32, u32), usize, u8),
+    /// An indel at this read offset.
+    Indel(usize),
+    /// Neither: one side of this read offset is clipped.
+    Clip(usize),
+}
+
+fn settle_gap(ctx: &VirtualCtx<'_>, gap: &Gap<'_>, delta: i8, range: (usize, usize)) -> Settled {
+    let (segs, b) = (&ctx.win.segments, gap.read.1);
+    if delta <= 0 {
+        return Settled::Indel(b);
+    }
+    if let Some((cut, split)) = gap.whole_exons(segs) {
+        return skip_penalty(ctx, gap, (cut, split), range)
+            .map_or(Settled::Clip(split), |pen| Settled::Skip(cut, split, pen));
+    }
+    gap.inside_one_exon(segs)
+        .map_or(Settled::Clip(b), Settled::Indel)
 }
 
 /// Settle each indel of `hit` and recount its edits piece by piece.
 fn place_indels(ctx: &VirtualCtx<'_>, hit: &VirtualHit) -> Option<Placed> {
-    let (l, r) = hit.range;
-    let mut out = Placed {
-        diag_end: hit.diag,
+    let start = |diag: i32, range: (usize, usize)| Placed {
+        range,
+        diag,
+        diag_end: diag,
         ..Placed::default()
     };
+    let mut out = start(hit.diag, hit.range);
     let words = |d: i32| compute_template_diff_words(&ctx.win.template, ctx.read, d);
-    let (mut lo, mut w_l) = (l, words(hit.diag));
+    let (mut lo, mut w_l) = (hit.range.0, words(hit.diag));
     for i in 0..hit.n_ind {
         let (b, delta) = (usize::from(hit.indels[i].0), hit.indels[i].1);
         let hi = if i + 1 < hit.n_ind {
             usize::from(hit.indels[i + 1].0)
         } else {
-            r
+            hit.range.1
         };
-        let d_l = out.diag_end;
-        out.diag_end += i32::from(delta);
-        let w_r = words(out.diag_end);
+        let d_r = out.diag_end + i32::from(delta);
+        let w_r = words(d_r);
         let gap = Gap {
-            diag: d_l,
+            diag: out.diag_end,
             bp: u32::from(delta.unsigned_abs()),
             read: (lo, b, hi),
             planes: (&w_l, &w_r),
         };
-        let split = if delta > 0
-            && let Some((cut, split)) = gap.whole_exons(&ctx.win.segments)
-        {
-            out.penalty += skip_penalty(ctx, &gap, (cut, split), hit.range)?;
-            (out.cuts[out.n_cuts], out.n_cuts) = (cut, out.n_cuts + 1);
-            split
-        } else {
-            let split = if delta > 0 {
-                gap.inside_one_exon(&ctx.win.segments)?
-            } else {
-                b
-            };
-            out.indels[out.n_ind] = (u8::try_from(split).ok()?, delta);
-            out.n_ind += 1;
-            out.indel_bp = out.indel_bp.saturating_add(delta.unsigned_abs());
-            split
+        let split = match settle_gap(ctx, &gap, delta, out.range) {
+            Settled::Skip(cut, split, penalty) => {
+                (out.cuts[out.n_cuts], out.n_cuts) = (cut, out.n_cuts + 1);
+                out.penalty += penalty;
+                split
+            }
+            Settled::Indel(split) => {
+                out.indels[out.n_ind] = (u8::try_from(split).ok()?, delta);
+                out.n_ind += 1;
+                out.indel_bp = out.indel_bp.saturating_add(delta.unsigned_abs());
+                split
+            }
+            Settled::Clip(split) if split - out.range.0 >= out.range.1 - split => {
+                out.range.1 = split;
+                break;
+            }
+            Settled::Clip(split) => {
+                out = start(d_r, (split, out.range.1));
+                (lo, w_l) = (split, w_r);
+                continue;
+            }
         };
-        out.subs += count_range_ones(&w_l.0, lo, split);
-        out.alts += count_range_ones(&w_l.1, lo, split);
+        out.add_piece(&w_l, (lo, split));
+        out.diag_end = d_r;
         lo = split + usize::try_from((-delta).max(0)).unwrap_or(0);
         w_l = w_r;
     }
-    out.subs += count_range_ones(&w_l.0, lo, r);
-    out.alts += count_range_ones(&w_l.1, lo, r);
+    let r = out.range.1;
+    out.add_piece(&w_l, (lo, r));
     Some(out)
+}
+
+impl Placed {
+    fn add_piece(&mut self, words: &DiffWords, (lo, hi): (usize, usize)) {
+        self.subs += count_range_ones(&words.0, lo, hi);
+        self.alts += count_range_ones(&words.1, lo, hi);
+    }
 }
 
 /// One indel between two read pieces, with the difference planes of both diagonals.
@@ -368,7 +421,8 @@ impl Gap<'_> {
 
 /// De novo penalty of the junction that skips `cut`, under the de novo overhang rules. The partner
 /// exon comes from the read's own transcript, not from a scan, so a short exact overhang needs no
-/// intron length limit.
+/// intron length limit, and one long enough to hold a seed may carry the edits that a split read with
+/// a seed on both sides may (`evaluate_denovo_junction`).
 fn skip_penalty(
     ctx: &VirtualCtx<'_>,
     gap: &Gap<'_>,
@@ -387,8 +441,13 @@ fn skip_penalty(
         return None;
     }
     let unclipped = range == (0, usize::from(ctx.read.len));
-    let junc = (du, au, skip_strand(ctx.chr, du, au));
-    let pen = denovo_overhang_penalty(ctx.chr, junc, len, u8::try_from(ed).ok()?, unclipped)?;
+    let strand = skip_strand(ctx.chr, du, au);
+    let nc = strand == SpliceStrand::NonCanonical;
+    let split_read = len >= SYNCMER_K && ed * 8 <= len && (!nc || ed <= 1);
+    let ed = u8::try_from(ed).ok()?;
+    let pen = denovo_overhang_penalty(ctx.chr, (du, au, strand), len, ed, unclipped)
+        .or(split_read
+            .then_some([DE_NOVO_INTRON_PENALTY, NONCANON_INTRON_PENALTY][usize::from(nc)]))?;
     // As in `commit_denovo_hit` (`#365`).
     Some(pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2))
 }
@@ -413,9 +472,10 @@ fn skip_sites(segs: &[TemplateExonSeg], (c0, c1): (u32, u32)) -> Option<(usize, 
 /// Project a placed hit onto the genome and score it.
 fn project_placed(
     ctx: &VirtualCtx<'_>,
-    (diag, (l, r), tier): (i32, (usize, usize), RealignTier),
+    tier: RealignTier,
     placed: &Placed,
 ) -> Option<MateAlignment> {
+    let (diag, (l, r)) = (placed.diag, placed.range);
     let tpl_start = u32::try_from(diag + i32::try_from(l).ok()?).ok()?;
     let tpl_stop = u32::try_from(placed.diag_end + i32::try_from(r).ok()?).ok()?;
     let tpl_len = u32::try_from(ctx.win.template.valid_len()).ok()?;
