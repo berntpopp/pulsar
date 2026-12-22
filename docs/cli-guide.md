@@ -39,7 +39,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
   - `--ase-from-calls` (when `--vcf` is not passed): uses inline `0/1` and `1/2` SNV calls as unphased ASE sites, filtering ADAR A-to-I and APOBEC1 `WCA` C-to-U editing patterns (lifts B7 VCF-free ASE precision from `0.594` to `0.800`; rejects reads `> 192 bp` without `--vcf`).
 
   - Each fragment counts once per gene and phase set (`FORMAT/PS`), by the bases (Phred `>= 20`) it carries. Unphased sites are not pooled: the deepest one is used.
-  - ASE from `--vcf` needs genotypes: rows without a sample column (dbSNP, gnomAD) guide the alignment but give no ASE, with a warning. Without a genotyped VCF, use `--ase-from-calls` and no `--vcf`.
+  - ASE from `--vcf` needs genotypes: rows without a sample column (dbSNP, gnomAD) or genotype (`./.`) guide the alignment but give no ASE, with a warning. Without a genotyped VCF, use `--ase-from-calls` and no `--vcf`.
   - `--out-vcf` marks rows with `GQ < 20` as `FILTER=LowGQ`; `--ase-from-calls` ignores them.
   - `--vcf` must match `--fasta`: SNPs with another REF base are skipped with a warning; more than half of them is an error.
 
