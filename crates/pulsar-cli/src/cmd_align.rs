@@ -1026,7 +1026,12 @@ fn write_long_sam_line<W: Write>(
         format_long_sam_record_into(line, read, a, rname, (1, 1));
     } else {
         line.clear();
-        let seq_str = String::from_utf8_lossy(seq);
+        // A zero-length read has no bases to print: SAM wants `*`, not an empty column.
+        let seq_str = if seq.is_empty() {
+            std::borrow::Cow::Borrowed("*")
+        } else {
+            String::from_utf8_lossy(seq)
+        };
         let qual_str = if qual.len() == seq.len() && !qual.is_empty() {
             String::from_utf8_lossy(qual)
         } else {
@@ -1069,6 +1074,16 @@ mod tests {
         assert_eq!(sha, pulsar_core::config::sha256_hex(&fs::read(&out)?));
         assert_eq!(bytes, fs::metadata(&out)?.len());
         fs::remove_file(&out)
+    }
+
+    /// IO-14: an unmapped read without bases has `*` in both SEQ and QUAL.
+    #[test]
+    fn empty_long_read_has_a_placeholder_sequence() -> io::Result<()> {
+        let mut out = Vec::new();
+        let read = ("r", &b""[..], &b""[..]);
+        write_long_sam_line(&mut out, &mut String::new(), read, None, (&[], "", None))?;
+        assert_eq!(out, b"r\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\tNH:i:0\n");
+        Ok(())
     }
 
     #[test]
