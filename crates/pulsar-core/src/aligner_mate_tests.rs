@@ -154,3 +154,42 @@ fn build_n_runs_matches_is_acgt_across_8_byte_boundaries_and_u() {
     let got = build_n_runs(seq);
     assert_eq!(got, vec![(10, 12), (20, 22)]);
 }
+
+#[test]
+fn junction_windows_past_the_coordinate_space_are_an_error_with_a_remedy() {
+    use crate::aligner::{IndexLimitError, MAX_VIRTUAL_WINDOWS, check_window_count};
+    let max = MAX_VIRTUAL_WINDOWS as usize;
+    assert_eq!(check_window_count(max), Ok(()));
+    let err = check_window_count(max + 1);
+    let count = max + 1;
+    assert_eq!(
+        err,
+        Err(IndexLimitError::TooManyJunctionWindows { count, max })
+    );
+    let text = err.map_or_else(|e| e.to_string(), |()| String::new());
+    assert!(
+        text.contains("GTF") && text.contains(&max.to_string()),
+        "{text}"
+    );
+}
+
+#[test]
+fn reference_limit_errors_name_the_way_out() {
+    use crate::aligner::{IndexLimitError, MAX_INDEX_CONTIGS};
+    let (count, max) = (MAX_INDEX_CONTIGS + 1, MAX_INDEX_CONTIGS);
+    let many = IndexLimitError::TooManyContigs { count, max }.to_string();
+    assert!(
+        many.contains("256 contigs") && many.contains("--primary-only"),
+        "{many}"
+    );
+    let long = IndexLimitError::FlatCoordOverflow {
+        contig: "chrBig".into(),
+        next_offset: 4_000_000_000,
+        max: 3_355_443_200,
+    };
+    let long = long.to_string();
+    assert!(
+        long.contains("chrBig") && long.contains("--primary-only"),
+        "{long}"
+    );
+}
