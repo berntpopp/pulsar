@@ -1,5 +1,5 @@
 //! End-to-end Variant-Aware Spliced Aligner (`VariantSplicedIndex` + streaming execution).
-// loc-allow: core index types; learned junction tables (junction_learn) push it just past 700
+// loc-allow: index types and limits, and the variant-aware index build
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
