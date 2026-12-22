@@ -26,6 +26,10 @@ const SNV_ERROR: f64 = 0.015;
 const INDEL_ERROR: f64 = 0.025;
 /// Phred evidence that an ALT fraction is above that of the most ALT-skewed heterozygote.
 const MIN_HOM_PHRED: f64 = 14.0;
+/// Highest per-read rate of one given indel error, for ONT reads in a homopolymer.
+const MAX_INDEL_ERROR: f64 = 0.1;
+/// Phred-scaled odds of an error rate below [`MAX_INDEL_ERROR`] and any ALT fraction.
+const UNKNOWN_ERROR_GQ: u8 = 10;
 const LN_TO_PHRED: f64 = 10.0 / std::f64::consts::LN_10;
 
 /// Error model of a homozygous site: the wrong-allele rate `eps` of the platform and the ALT
@@ -33,6 +37,8 @@ const LN_TO_PHRED: f64 = 10.0 / std::f64::consts::LN_10;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HomModel {
     eps: f64,
+    /// Highest rate of one given indel error on the platform, at SNV and indel sites alike.
+    indel_error: f64,
     max_af: f64,
 }
 
@@ -54,9 +60,14 @@ impl HomModel {
                 2.0
             }
         };
-        let eps = ont_eps * mm(cfg) / mm(&PhasingConfig::default());
+        let scale = mm(cfg) / mm(&PhasingConfig::default());
+        let eps = ont_eps * scale;
         let max_af = cfg.max_af.min(1.0 - eps);
-        Self { eps, max_af }
+        Self {
+            eps,
+            indel_error: MAX_INDEL_ERROR * scale,
+            max_af,
+        }
     }
 
     /// `true` when `alt` ALT reads and `other` reads of the best supported other allele are a
@@ -87,17 +98,43 @@ impl HomModel {
             || ll_hom >= binomial_ll(other, alt, af) - 0.5 * fmath::ln(f64::from(n))
     }
 
-    /// `true` when the ALT reads explain the coverage: either all `cover` reads over the site show
-    /// ALT, or the ALT share of all of them, whatever the rest shows, lies above that of the most
-    /// skewed heterozygote. The rest may be another haplotype that is neither REF nor ALT, so its
-    /// share is left free. `error_rate`: share of a haplotype's reads that a read error at the
-    /// site hides, which a heterozygote loses as well.
-    pub(crate) fn explains_coverage(&self, alt: u32, cover: u32, error_rate: f64) -> bool {
-        let rest = cover.saturating_sub(alt);
-        if rest == 0 {
-            return alt >= MIN_HOM_DEPTH;
+    /// `true` when `n` reads that share one other sequence or shape are too many beside `alt` ALT
+    /// reads for a site that is homozygous: the ALT fraction is not above that of the most skewed
+    /// heterozygote.
+    pub(crate) fn is_second_allele(&self, n: u32, alt: u32) -> bool {
+        !exceeds(n, alt, self.max_af)
+    }
+
+    /// [`Self::hom_gq`] for `n` reads of a sequence one edit away from ALT. In a homopolymer one
+    /// such sequence can be a frequent read error of unknown rate, up to [`MAX_INDEL_ERROR`] here:
+    /// with every rate up to there as likely as every ALT fraction of a heterozygote, the odds are
+    /// `1 / MAX_INDEL_ERROR`, unless the reads speak clearly for either.
+    pub(crate) fn near_error_gq(&self, n: u32, alt: u32) -> u8 {
+        let share = f64::from(n) / f64::from(n.saturating_add(alt).max(1));
+        let gq = self.hom_gq(n, alt);
+        if share <= self.indel_error {
+            gq.max(self.skew_gq(n, alt).min(UNKNOWN_ERROR_GQ))
+        } else {
+            gq
         }
-        exceeds(rest, alt, self.max_af * (1.0 - error_rate))
+    }
+
+    /// `true` when the platform's highest indel error rate explains `n` reads of a sequence one
+    /// edit away from ALT better than the most skewed heterozygote does.
+    pub(crate) fn is_indel_error(&self, n: u32, alt: u32) -> bool {
+        binomial_ll(n, alt, 1.0 - self.indel_error) > binomial_ll(n, alt, self.max_af)
+    }
+
+    /// Phred evidence for the observed ALT fraction over that of the most skewed heterozygote.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped"
+    )]
+    fn skew_gq(&self, n: u32, alt: u32) -> u8 {
+        let af = f64::from(alt) / f64::from(n.saturating_add(alt).max(1));
+        let gap = binomial_ll(n, alt, af) - binomial_ll(n, alt, self.max_af);
+        (gap * LN_TO_PHRED).round().clamp(1.0, 99.0) as u8
     }
 
     /// Phred-scaled genotype quality of a homozygous call, against the best alternative: a
@@ -224,16 +261,34 @@ mod tests {
         }
     }
 
-    /// LONG-1: a haplotype that shows neither allele leaves its share of the coverage unexplained.
+    /// LONG-1, R2L-1: reads that share another sequence are a second allele from the share on that
+    /// the most skewed heterozygote still has, and read errors well below it.
     #[test]
-    fn unexplained_coverage_is_not_homozygous() {
+    fn recurring_reads_are_a_second_allele_unless_rare() {
         for m in [ont(), hifi()] {
-            for (alt, cover) in [(20, 40), (8, 12), (28, 40), (100, 200), (16, 20), (0, 0)] {
-                assert!(!m.explains_coverage(alt, cover, 0.05), "{alt} of {cover}");
+            for (n, alt) in [(20, 20), (4, 8), (12, 28), (100, 100), (4, 16), (3, 9)] {
+                assert!(m.is_second_allele(n, alt), "{n} beside {alt}");
+                assert!(!m.is_indel_error(n, alt), "{n} beside {alt}");
             }
-            for (alt, cover) in [(8, 8), (39, 40), (190, 200), (930, 1_000)] {
-                assert!(m.explains_coverage(alt, cover, 0.0), "{alt} of {cover}");
+            for (n, alt) in [(0, 40), (1, 39), (4, 96), (40, 960)] {
+                assert!(!m.is_second_allele(n, alt), "{n} beside {alt}");
+                assert!(m.is_indel_error(n, alt), "{n} beside {alt}");
             }
         }
+        // In a homopolymer one deleted base is a frequent error, which says little either way.
+        assert!(ont().is_indel_error(10, 90));
+        assert_eq!(ont().near_error_gq(10, 90), 10);
+        assert_eq!(ont().near_error_gq(25, 75), 1);
+        // The limit belongs to the platform, not to the kind of the site.
+        let at_indel = HomModel::indel(&PhasingConfig::default());
+        for (n, alt) in [(10, 90), (18, 82), (22, 98)] {
+            let is_error = ont().is_indel_error(n, alt);
+            assert_eq!(
+                at_indel.is_indel_error(n, alt),
+                is_error,
+                "{n} beside {alt}"
+            );
+        }
+        assert!(!at_indel.is_indel_error(18, 82));
     }
 }

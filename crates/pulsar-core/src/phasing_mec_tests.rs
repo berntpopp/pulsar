@@ -57,7 +57,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
         b"ACACA"
     );
     let call = |alt, strand, n| {
-        try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, 0, n), model, strand)
+        try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, n), model, strand)
     };
     assert!(
         call(b'C', SpliceStrand::Forward, 30).is_some(),
@@ -76,7 +76,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     assert!(call(b'C', SpliceStrand::Unknown, 30).is_some());
     let with_ref = |r| {
         let site = (0, pos, b'A', b'C');
-        try_build_hom_alt_variant(&idx, site, (r, 0, 30), model, SpliceStrand::Forward)
+        try_build_hom_alt_variant(&idx, site, (r, 30), model, SpliceStrand::Forward)
     };
     assert!(with_ref(1).is_some_and(|v| v.af < 1.0));
     assert!(with_ref(4).is_none());
@@ -92,7 +92,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     );
     let edit = |n| {
         let site = (0, free, b'A', b'G');
-        try_build_hom_alt_variant(&idx, site, (0, 0, n), model, SpliceStrand::Forward)
+        try_build_hom_alt_variant(&idx, site, (0, n), model, SpliceStrand::Forward)
     };
     assert!(
         edit(18).is_some(),

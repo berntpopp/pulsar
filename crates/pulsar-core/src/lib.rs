@@ -55,6 +55,7 @@ mod phasing_indel_geno;
 mod phasing_mec;
 pub mod phasing_model;
 mod phasing_probe;
+mod phasing_rivals;
 mod phasing_sites;
 mod pos_sums;
 pub mod qc;

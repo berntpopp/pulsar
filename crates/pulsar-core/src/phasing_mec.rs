@@ -19,12 +19,12 @@ use crate::stats::{apply_bh_and_classify, exact_binomial_two_sided_p, fisher_or_
 pub(crate) fn try_build_hom_alt_variant(
     index: &VariantSplicedIndex,
     (cid, pos, ref_b, alt_b): (u8, u32, u8, u8),
-    (ref_cnt, third_cnt, alt_cnt): (u32, u32, u32),
+    (ref_cnt, alt_cnt): (u32, u32),
     model: HomModel,
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
-    let (dp, other) = (ref_cnt + alt_cnt, ref_cnt.max(third_cnt));
-    if !model.supports(other, alt_cnt) {
+    let dp = ref_cnt + alt_cnt;
+    if !model.supports(ref_cnt, alt_cnt) {
         return None;
     }
     let v = DiscoveredRnaVariant {
@@ -36,7 +36,7 @@ pub(crate) fn try_build_hom_alt_variant(
         alt_count: alt_cnt,
         depth: dp,
         af: f64::from(alt_cnt) / f64::from(dp),
-        gq: model.hom_gq(other, alt_cnt),
+        gq: model.hom_gq(ref_cnt, alt_cnt),
         strand,
         class: VariantClass::GermlineHomAlt,
         phase_set_1b: None,

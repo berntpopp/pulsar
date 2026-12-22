@@ -7,6 +7,7 @@ use crate::phasing_alleles::{AlleleSite, AlleleTally, tally_alleles};
 use crate::phasing_mec::try_build_hom_alt_variant;
 use crate::phasing_model::HomModel;
 use crate::phasing_probe::{CandSite, probe_read_at_candidates};
+use crate::phasing_rivals::RivalCounts;
 use crate::seq_flat::ReadSeqs;
 use crate::stats::compute_het_gq;
 use rayon::prelude::*;
@@ -179,7 +180,7 @@ fn tally_hom_sites<R: ReadSeqs + ?Sized>(
     (reads, alignments): (&R, &[Option<LongReadAlignment>]),
     reads_by_chrom: &[Vec<u32>],
     (cand_sites, hom_sites): (&[CandSite], &[usize]),
-) -> Vec<Option<AlleleTally>> {
+) -> Vec<Option<(AlleleTally, RivalCounts)>> {
     let mut out = Vec::with_capacity(hom_sites.len());
     for on_chrom in hom_sites.chunk_by(|&a, &b| cand_sites[a].chrom_id == cand_sites[b].chrom_id) {
         let cid = usize::from(cand_sites[on_chrom[0]].chrom_id);
@@ -198,8 +199,16 @@ fn tally_hom_sites<R: ReadSeqs + ?Sized>(
                 .is_some_and(|a| !a.cigar.is_empty())
         };
         if sites.len() == on_chrom.len() && r_list.iter().any(has_cigar) {
-            let tallies = tally_alleles((reads, alignments, r_list), &sites, false);
-            out.extend(tallies.into_iter().map(Some));
+            let tallies = tally_alleles(
+                &index.chroms[cid],
+                (reads, alignments, r_list),
+                &sites,
+                false,
+            );
+            out.extend(tallies.into_iter().zip(&sites).map(|(mut tally, site)| {
+                let rivals = tally.take_rivals(site);
+                Some((tally, rivals))
+            }));
         } else {
             out.extend(on_chrom.iter().map(|_| None));
         }
@@ -317,41 +326,43 @@ fn het_call(
     })
 }
 
-/// The call of a site whose clean reads show (almost) only ALT: homozygous if ALT also explains
-/// the reads that show neither allele cleanly. Otherwise the other haplotype has another base, an
-/// indel, or variants next to the site, and each base is heterozygous against all other reads
-/// (two records if neither haplotype has the REF base). Such a call is not used for phasing.
+/// The call of a site whose clean reads show (almost) only ALT: homozygous unless the other reads
+/// share something that only a second haplotype explains ([`RivalCounts::second_haplotype`]).
+/// Then that haplotype has another base, an indel, or variants next to the site, and each base is
+/// heterozygous against all other reads (two records if neither haplotype has the REF base). Such
+/// a call is not used for phasing.
 fn call_without_ref_reads(
     index: &VariantSplicedIndex,
     site: CandSite,
-    ([depth, alt_count], mut tally): ([u32; 2], Option<AlleleTally>),
+    ([depth, alt_count], tally): ([u32; 2], Option<(AlleleTally, RivalCounts)>),
     (model, cfg): (HomModel, &PhasingConfig),
 ) -> Vec<DiscoveredRnaVariant> {
     let g = site.pos as usize;
     let ref_b = index.chroms[usize::from(site.chrom_id)].ref_seq[g].to_ascii_uppercase();
-    let ref_count = depth - alt_count;
-    let third = tally.as_ref().map_or(0, AlleleTally::best_other);
-    let (hom, near) = tally.as_mut().map_or((true, 0), |t| {
-        let (cover, near) = t.informative_cover(&model);
-        (
-            model.explains_coverage(t.alt(), cover, t.error_rate()),
-            near,
-        )
-    });
-    if hom && model.supports(ref_count.max(third), alt_count) {
-        let site_key = (site.chrom_id, site.pos, ref_b, site.alt);
-        let counts = (ref_count, third, alt_count);
-        let call = try_build_hom_alt_variant(index, site_key, counts, model, site.strand);
-        let near_gq = model.hom_gq(near, alt_count);
-        let gq = |v: &DiscoveredRnaVariant| v.gq.min(near_gq);
-        return Vec::from_iter(call.map(|v| DiscoveredRnaVariant { gq: gq(&v), ..v }));
+    let site_key = (site.chrom_id, site.pos, ref_b, site.alt);
+    let hom = || {
+        let counts = (depth - alt_count, alt_count);
+        try_build_hom_alt_variant(index, site_key, counts, model, site.strand)
+    };
+    let Some((tally, rivals)) = tally else {
+        return Vec::from_iter(hom());
+    };
+    let alt = tally.alt();
+    let is_het = rivals.second_haplotype(alt, &model);
+    if !is_het {
+        let gq = |v: &DiscoveredRnaVariant| rivals.hom_gq((v.gq, alt), &model);
+        return Vec::from_iter(hom().map(|v| DiscoveredRnaVariant { gq: gq(&v), ..v }));
     }
-    let Some(t) = tally else { return Vec::new() };
+    let depth = tally.cover + rivals.bypassing();
     let het = |(alt, n): (u8, u32)| {
         let base = CandSite::new((site.chrom_id, site.pos, alt, site.strand), true);
-        het_call(index, base, [t.cover, n], cfg)
+        let v = het_call(index, base, [depth, n], cfg)?;
+        Some(DiscoveredRnaVariant {
+            ref_count: tally.reference(),
+            ..v
+        })
     };
-    t.alt_bases(site.alt, ref_b).filter_map(het).collect()
+    tally.alt_bases(site.alt, ref_b).filter_map(het).collect()
 }
 
 #[cfg(test)]

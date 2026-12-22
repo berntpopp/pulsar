@@ -1,36 +1,48 @@
 //! Which allele does each read over a candidate homozygous site show?
 //!
 //! ALT reads and clean REF reads alone cannot tell a homozygote from a heterozygote whose other
-//! haplotype is neither (a second ALT base, a longer indel, neighbouring variants) or cannot be
-//! seen cleanly (an indel next to an exon edge). Here every read over the site is compared, by
-//! edit distance over a short window, with each candidate allele; the caller then requires that
-//! the ALT reads explain the whole coverage.
+//! haplotype is neither (a second ALT base, a longer indel, neighbouring variants, a deletion or
+//! insertion that the aligner clips). Here every read over the site is compared, by edit distance
+//! over a short window, with each candidate allele. Reads that show none of them are read errors
+//! or a second haplotype: errors scatter, a haplotype repeats itself. So only a recurring other
+//! sequence, length, intron without a splice motif, or clip counts as a second haplotype
+//! ([`crate::phasing_rivals`]).
+
+use std::cmp::Ordering;
 
 use rayon::prelude::*;
 
+use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S};
 use crate::phasing_indel::IndelKey;
 use crate::phasing_indel_cigar::MIN_FLANK_M;
-use crate::phasing_model::HomModel;
+use crate::phasing_rivals::{MAX_CLIP_REACH, RivalCounts, Rivals, bypass};
 use crate::seq_flat::ReadSeqs;
 
 /// Alleles compared at one site: ALT, REF, and for SNVs the two other bases.
 const MAX_ALLELES: usize = 4;
 /// Reference bases compared on each side of an SNV, the flank of its 9-mer probe.
 const SNV_FLANK: usize = 4;
+/// Further reference bases on each side of a site that decide which allele a read with an indel
+/// there shows ([`AlleleSite::allele_beside_indel`]).
+const WIDE_FLANK: usize = 12;
+/// Length difference from which an indel is no usual read error.
+pub(crate) const MIN_LENGTH_DIFF: usize = 3;
 
 /// A site and the sequence of `[lo, hi)` under each allele.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AlleleSite {
     /// Reference position a read's exon must contain to count as coverage.
-    pos: u32,
-    lo: u32,
-    hi: u32,
+    pub(crate) pos: u32,
+    pub(crate) lo: u32,
+    pub(crate) hi: u32,
     /// ALT first, then REF, then the other bases of an SNV.
-    haps: Vec<Vec<u8>>,
-    /// Edits up to which a read may still show the ALT allele.
-    max_edits: usize,
+    pub(crate) haps: Vec<Vec<u8>>,
+    /// [`edit_cost`] up to which a read may still show an allele.
+    max_cost: usize,
+    /// ALT and REF with [`WIDE_FLANK`] more reference bases on each side.
+    wide: [Vec<u8>; 2],
 }
 
 impl AlleleSite {
@@ -40,17 +52,19 @@ impl AlleleSite {
         let (lo, hi) = (g.checked_sub(SNV_FLANK)?, g + 1 + SNV_FLANK);
         let window = ref_seq.get(lo..hi)?;
         let bases = [alt_b, ref_b].into_iter().chain(third_bases(ref_b, alt_b));
-        let haps = bases.map(|b| {
+        let with_base = |b: u8| {
             let mut hap = window.to_vec();
             hap[SNV_FLANK] = b;
             hap
-        });
+        };
+        let haps: Vec<Vec<u8>> = bases.map(with_base).collect();
         Some(Self {
             pos,
             lo: u32::try_from(lo).ok()?,
             hi: u32::try_from(hi).ok()?,
-            haps: haps.collect(),
-            max_edits: hi - lo,
+            max_cost: EDIT * (hi - lo),
+            wide: widen(ref_seq, (lo, hi), &haps),
+            haps,
         })
     }
 
@@ -69,14 +83,24 @@ impl AlleleSite {
         let lo = after.checked_sub(MIN_FLANK_M)?;
         let hi = (after + del.len() + shift + MIN_FLANK_M).min(ref_seq.len());
         let alt = [&ref_seq[lo..after], ins, &ref_seq[after + del.len()..hi]].concat();
+        let max_edits = (max_mm * alt.len()).div_euclid(MIN_FLANK_M);
+        let haps = vec![alt, ref_seq[lo..hi].to_vec()];
         Some(Self {
             pos: key.pos_0b,
             lo: u32::try_from(lo).ok()?,
             hi: u32::try_from(hi).ok()?,
-            max_edits: (max_mm * alt.len()).div_euclid(MIN_FLANK_M),
-            haps: vec![alt, ref_seq[lo..hi].to_vec()],
+            max_cost: EDIT * max_edits,
+            wide: widen(ref_seq, (lo, hi), &haps),
+            haps,
         })
     }
+}
+
+/// The first two alleles with [`WIDE_FLANK`] more bases of the reference around `[lo, hi)`.
+fn widen(ref_seq: &[u8], (lo, hi): (usize, usize), haps: &[Vec<u8>]) -> [Vec<u8>; 2] {
+    let left = &ref_seq[lo.saturating_sub(WIDE_FLANK)..lo];
+    let right = &ref_seq[hi..(hi + WIDE_FLANK).min(ref_seq.len())];
+    [0, 1].map(|i| [left, &haps[i], right].concat())
 }
 
 fn third_bases(ref_b: u8, alt_b: u8) -> impl Iterator<Item = u8> {
@@ -90,6 +114,33 @@ impl AlleleSite {
     pub(crate) const fn window(&self) -> (u32, u32) {
         (self.lo, self.hi)
     }
+
+    /// The ALT base of an SNV.
+    pub(crate) fn alt_base(&self) -> Option<u8> {
+        let is_snv = self.haps.len() == MAX_ALLELES;
+        self.haps[0].get(SNV_FLANK).copied().filter(|_| is_snv)
+    }
+
+    /// The allele, ALT or REF, of a read with an indel of its own near the site: the one that
+    /// leaves fewer and shorter differences over the wide window. A haplotype with the ALT base
+    /// and a deletion next to it differs from ALT by one indel, but from REF by an indel and a
+    /// base. `None` when both explain the read equally well, as for a deletion of the site itself.
+    fn allele_beside_indel(&self, read: &ReadExon<'_>) -> Option<usize> {
+        let flank = u32::try_from(WIDE_FLANK).unwrap_or(0);
+        let (from, to) = (self.lo.saturating_sub(flank), self.hi + flank);
+        let (lo, hi) = (from.max(read.g.0), to.min(read.g.1));
+        let clip = ((lo - from) as usize, (to - hi) as usize);
+        let seq = read.bases(lo, hi)?;
+        let [alt, reference] = [0, 1].map(|i| {
+            let hap = clipped(&self.wide[i], clip);
+            edit_cost(seq, hap, SEPARATE_INDEL)
+        });
+        match alt.cmp(&reference) {
+            Ordering::Less => Some(0),
+            Ordering::Greater => Some(1),
+            Ordering::Equal => None,
+        }
+    }
 }
 
 /// Reads over one site by the allele they show.
@@ -99,19 +150,17 @@ pub(crate) struct AlleleTally {
     pub(crate) cover: u32,
     /// Reads nearest to each allele of the site; reads as near to two alleles are in none.
     pub(crate) nearest: [u32; MAX_ALLELES],
-    /// Reads equal to the ALT allele over the whole window.
-    exact_alt: u32,
-    /// Edits and window bases of the reads nearest to ALT.
-    alt_edits: (u64, u64),
-    /// Windows of a length neither ALT nor REF has (indel sites only).
-    odd: Vec<Vec<u8>>,
-    /// Windows one edit away from ALT but not nearest to it.
-    near_alt: Vec<Vec<u8>>,
+    /// What the reads that show no allele of the site show instead.
+    rivals: Rivals,
 }
 
 impl AlleleTally {
     pub(crate) const fn alt(&self) -> u32 {
         self.nearest[0]
+    }
+
+    pub(crate) const fn reference(&self) -> u32 {
+        self.nearest[1]
     }
 
     /// The non-REF bases of an SNV site `(ref_b, alt_b)` with their reads, ALT first.
@@ -120,28 +169,9 @@ impl AlleleTally {
         std::iter::once((alt_b, alt)).chain(third_bases(ref_b, alt_b).zip(third))
     }
 
-    /// Reads over the site that can speak against ALT, and those of the most frequent sequence
-    /// one edit away from ALT that is no allele of the site. Left out of the first are the reads
-    /// of sequences one edit away that are rare enough to be read errors
-    /// ([`HomModel::is_read_error`]); a more frequent one may be another haplotype.
-    pub(crate) fn informative_cover(&mut self, model: &HomModel) -> (u32, u32) {
-        self.near_alt.sort_unstable();
-        let (mut cover, mut top) = (self.cover, 0);
-        for run in self.near_alt.chunk_by(|a, b| a == b) {
-            let n = u32::try_from(run.len()).unwrap_or(u32::MAX);
-            if model.is_read_error(n, self.nearest[0]) {
-                cover = cover.saturating_sub(n);
-            }
-            top = top.max(n);
-        }
-        (cover, top)
-    }
-
-    /// Read errors per base, seen in the reads nearest to ALT: the share of the ALT haplotype's
-    /// reads that an error at the site can hide.
-    #[expect(clippy::cast_precision_loss, reason = "small counts")]
-    pub(crate) fn error_rate(&self) -> f64 {
-        self.alt_edits.0 as f64 / self.alt_edits.1.max(1) as f64
+    /// What the reads that show no allele of `site` have in common.
+    pub(crate) fn take_rivals(&mut self, site: &AlleleSite) -> RivalCounts {
+        std::mem::take(&mut self.rivals).counts(&site.haps[0])
     }
 
     /// Reads of the best supported other allele.
@@ -149,122 +179,111 @@ impl AlleleTally {
         self.nearest[1..].iter().copied().max().unwrap_or(0)
     }
 
-    /// The most frequent sequence of another length, and the reads equal to ALT to compare it
-    /// with. Read errors are spread over many sequences; an allele repeats one.
-    pub(crate) fn odd_allele(&mut self) -> (u32, u32) {
-        self.odd.sort_unstable();
-        let runs = self.odd.chunk_by(|a, b| a == b).map(<[_]>::len);
-        let top = runs.max().and_then(|n| u32::try_from(n).ok());
-        (top.unwrap_or(0), self.exact_alt)
-    }
-
     fn merge(&mut self, part: Self) {
         self.cover += part.cover;
-        self.exact_alt += part.exact_alt;
-        self.alt_edits.0 += part.alt_edits.0;
-        self.alt_edits.1 += part.alt_edits.1;
         let pairs = self.nearest.iter_mut().zip(part.nearest);
         pairs.for_each(|(a, b)| *a += b);
-        self.odd.extend(part.odd);
-        self.near_alt.extend(part.near_alt);
+        self.rivals.merge(part.rivals);
     }
 
-    fn add(&mut self, site: &AlleleSite, w: &ReadWindow<'_>) {
-        if w.ends_inside {
-            return;
-        }
+    /// Count a read whose exon contains the window of `site`.
+    fn add(&mut self, site: &AlleleSite, read: &ReadExon<'_>) {
         self.cover += 1;
-        let Some(seq) = w.seq else { return };
-        let clipped = |hap: &'_ Vec<u8>| -> Vec<u8> {
-            let end = hap.len().saturating_sub(w.clip.1);
-            hap.get(w.clip.0..end).unwrap_or(&[]).to_vec()
+        self.rivals.add_splice_sites(read.introns);
+        let (lo, hi) = (site.lo.max(read.g.0), site.hi.min(read.g.1));
+        let clip = ((lo - site.lo) as usize, (site.hi - hi) as usize);
+        let Some(seq) = read.bases(lo, hi) else {
+            return;
         };
-        let haps: Vec<Vec<u8>> = site.haps.iter().map(clipped).collect();
-        if seq.eq_ignore_ascii_case(&haps[0]) {
-            (self.nearest[0], self.exact_alt) = (self.nearest[0] + 1, self.exact_alt + 1);
-            self.alt_edits.1 += seq.len() as u64;
+        let alt = clipped(&site.haps[0], clip);
+        if seq.eq_ignore_ascii_case(alt) {
+            self.nearest[0] += 1;
+            self.rivals.add_exact_alt();
             return;
         }
-        let d: Vec<usize> = haps.iter().map(|h| edit_distance(seq, h)).collect();
+        let cost = |hap: &Vec<u8>| edit_cost(seq, clipped(hap, clip), EDIT);
+        let d: Vec<usize> = site.haps.iter().map(cost).collect();
         let best = d.iter().copied().min().unwrap_or(usize::MAX);
         let mut at_best = (0..d.len()).filter(|&i| d[i] == best);
         let nearest = at_best.next().filter(|_| at_best.next().is_none());
-        match nearest {
-            Some(0) if best <= site.max_edits => {
-                self.nearest[0] += 1;
-                self.alt_edits.0 += best as u64;
-                self.alt_edits.1 += haps[0].len() as u64;
-            }
-            Some(i) if i > 0 => self.nearest[i] += 1,
-            _ => {}
-        }
-        if nearest != Some(0) && d[0] == 1 {
-            self.near_alt.push(seq.to_ascii_uppercase());
-        }
-        if haps.len() == 2 && haps.iter().all(|h| h.len() != seq.len()) {
-            self.odd.push(seq.to_ascii_uppercase());
-        }
-    }
-}
-
-/// The read bases aligned to a site's window.
-struct ReadWindow<'a> {
-    /// `None` when they cannot be told.
-    seq: Option<&'a [u8]>,
-    /// Window bases beyond the splice sites of the read's exon, left and right.
-    clip: (usize, usize),
-    /// The read starts or ends inside the window.
-    ends_inside: bool,
-}
-
-/// `None` when no exon of the read contains the site.
-fn read_window<'a>(
-    aln: &LongReadAlignment,
-    seq: &'a [u8],
-    site: &AlleleSite,
-) -> Option<ReadWindow<'a>> {
-    let e = exon_at(aln, site.pos)?;
-    let (lo, hi) = (site.lo.max(e.g.0), site.hi.min(e.g.1));
-    let ends_inside = (site.lo < e.g.0 && e.is_first) || (site.hi > e.g.1 && e.is_last);
-    let window = ReadWindow {
-        seq: None,
-        clip: ((lo - site.lo) as usize, (site.hi - hi) as usize),
-        ends_inside,
-    };
-    let (mut q, mut g, mut from) = (e.q, e.g.0, None);
-    for &w in &aln.cigar[e.ops.0..e.ops.1] {
-        let (len, op) = (w >> 4, w & 0xF);
-        let (dg, dq) = match op {
-            CIGAR_OP_M => (len, len),
-            CIGAR_OP_D => (len, 0),
-            CIGAR_OP_I => (0, len),
-            _ => (0, 0),
+        // Many edits at the length of the allele are variants beside it, not a longer indel.
+        let is_long = |i: &usize| {
+            let len = clipped(&site.haps[*i], clip).len();
+            best > site.max_cost && seq.len().abs_diff(len) >= MIN_LENGTH_DIFF
         };
-        let q_at = |x: u32| if op == CIGAR_OP_M { q + (x - g) } else { q };
-        if from.is_none() && lo < g + dg {
-            from = Some(q_at(lo));
+        let mut shown = nearest.filter(|i| !is_long(i));
+        // Between two deletions or insertions the nearer one says nothing.
+        if site.alt_base().is_some() && shown != Some(0) && seq.len() != alt.len() {
+            shown = site.allele_beside_indel(read).or(shown);
         }
-        if let Some(q0) = from.filter(|_| dg > 0 && hi <= g + dg) {
-            let seq = seq.get(q0 as usize..q_at(hi) as usize);
-            return Some(ReadWindow { seq, ..window });
+        if let Some(i) = shown {
+            self.nearest[i] += 1;
         }
-        (q, g) = (q + dq, g + dg);
+        // Near an indel, a length that no allele has is a read error or a third allele, even if ALT
+        // is the nearest one.
+        let has_length = |hap: &Vec<u8>| clipped(hap, clip).len() == seq.len();
+        let is_third = site.alt_base().is_none() && !site.haps.iter().any(has_length);
+        if shown != Some(0) || is_third {
+            self.rivals.add_window(seq, alt.len(), shown == Some(0));
+        } else {
+            self.rivals.add_alt(seq);
+        }
     }
-    Some(window)
 }
 
-/// An exon of a read: reference range, first read base, and its `CIGAR` operations.
-struct ReadExon {
+/// `hap` without the bases beyond the read's exon, left and right.
+fn clipped(hap: &[u8], (left, right): (usize, usize)) -> &[u8] {
+    let end = hap.len().saturating_sub(right);
+    hap.get(left..end).unwrap_or(&[])
+}
+
+/// An exon of a read.
+struct ReadExon<'a> {
+    /// Reference range.
     g: (u32, u32),
+    /// First read base of the exon.
     q: u32,
-    ops: (usize, usize),
-    is_first: bool,
-    is_last: bool,
+    ops: &'a [u32],
+    seq: &'a [u8],
+    /// Donor of the intron before and acceptor of the one behind; `None` at the read's ends.
+    introns: [Option<u32>; 2],
 }
 
-fn exon_at(aln: &LongReadAlignment, pos: u32) -> Option<ReadExon> {
+impl<'a> ReadExon<'a> {
+    /// The read starts or ends inside the window of `site`.
+    const fn ends_inside(&self, site: &AlleleSite) -> bool {
+        (site.lo < self.g.0 && self.introns[0].is_none())
+            || (site.hi > self.g.1 && self.introns[1].is_none())
+    }
+
+    /// The read bases aligned to `[lo, hi)`.
+    fn bases(&self, lo: u32, hi: u32) -> Option<&'a [u8]> {
+        let (mut q, mut g, mut from) = (self.q, self.g.0, None);
+        for &w in self.ops {
+            let (len, op) = (w >> 4, w & 0xF);
+            let (dg, dq) = match op {
+                CIGAR_OP_M => (len, len),
+                CIGAR_OP_D => (len, 0),
+                CIGAR_OP_I => (0, len),
+                _ => (0, 0),
+            };
+            let q_at = |x: u32| if op == CIGAR_OP_M { q + (x - g) } else { q };
+            if from.is_none() && lo < g + dg {
+                from = Some(q_at(lo));
+            }
+            if let Some(q0) = from.filter(|_| dg > 0 && hi <= g + dg) {
+                return self.seq.get(q0 as usize..q_at(hi) as usize);
+            }
+            (q, g) = (q + dq, g + dg);
+        }
+        None
+    }
+}
+
+/// The exon of the read that contains `pos`.
+fn exon_at<'a>(aln: &'a LongReadAlignment, seq: &'a [u8], pos: u32) -> Option<ReadExon<'a>> {
     let (mut q, mut g) = (0u32, aln.start);
-    let (mut start, mut is_first) = ((0u32, aln.start, 0usize), true);
+    let (mut start, mut donor) = ((0u32, aln.start, 0usize), None);
     for (i, &w) in aln.cigar.iter().enumerate() {
         let len = w >> 4;
         match w & 0xF {
@@ -273,17 +292,17 @@ fn exon_at(aln: &LongReadAlignment, pos: u32) -> Option<ReadExon> {
             CIGAR_OP_I | CIGAR_OP_S => q += len,
             CIGAR_OP_N => {
                 if (start.1..g).contains(&pos) {
-                    let (g, ops) = ((start.1, g), (start.2, i));
                     return Some(ReadExon {
-                        g,
+                        g: (start.1, g),
                         q: start.0,
-                        ops,
-                        is_first,
-                        is_last: false,
+                        ops: &aln.cigar[start.2..i],
+                        seq,
+                        introns: [donor, Some(g + len)],
                     });
                 }
+                donor = Some(g);
                 g += len;
-                (start, is_first) = ((q, g, i + 1), false);
+                start = (q, g, i + 1);
             }
             _ => {}
         }
@@ -295,15 +314,16 @@ fn exon_at(aln: &LongReadAlignment, pos: u32) -> Option<ReadExon> {
     (start.1..g).contains(&pos).then_some(ReadExon {
         g: (start.1, g),
         q: start.0,
-        ops: (start.2, aln.cigar.len()),
-        is_first,
-        is_last: true,
+        ops: &aln.cigar[start.2..],
+        seq,
+        introns: [donor, None],
     })
 }
 
 /// Tally the reads `r_list` of one chromosome over `sites` (sorted by position). Alignments
 /// without a `CIGAR` are not counted.
 pub(crate) fn tally_alleles<R: ReadSeqs + ?Sized>(
+    chr: &IndexedChrom,
     (reads, alignments, r_list): (&R, &[Option<LongReadAlignment>], &[u32]),
     sites: &[AlleleSite],
     pre_oriented: bool,
@@ -320,16 +340,19 @@ pub(crate) fn tally_alleles<R: ReadSeqs + ?Sized>(
             let Some(aln) = aln.filter(|a| !a.cigar.is_empty()) else {
                 continue;
             };
-            let from = sites.partition_point(|s| s.pos < aln.start);
-            let to = sites.partition_point(|s| s.pos < aln.end);
+            // The read's clipped ends may reach over a site as well.
+            let (left, right) = (MAX_CLIP_REACH.min(aln.start), MAX_CLIP_REACH);
+            let from = sites.partition_point(|s| s.pos < aln.start - left);
+            let to = sites.partition_point(|s| s.pos < aln.end + right);
             if from >= to {
                 continue;
             }
             let is_rc = !pre_oriented && aln.is_rc;
             reads.with_oriented_seq(r as usize, is_rc, &mut buf, |seq| {
                 for (site, tally) in sites[from..to].iter().zip(&mut out[from..to]) {
-                    if let Some(window) = read_window(aln, seq, site) {
-                        tally.add(site, &window);
+                    match exon_at(aln, seq, site.pos).filter(|e| !e.ends_inside(site)) {
+                        Some(exon) => tally.add(site, &exon),
+                        None => tally.rivals.add_bypass(bypass(chr, (aln, seq), site)),
                     }
                 }
             });
@@ -345,18 +368,34 @@ pub(crate) fn tally_alleles<R: ReadSeqs + ?Sized>(
         })
 }
 
-/// Levenshtein distance of two short sequences, case-insensitive.
-fn edit_distance(a: &[u8], b: &[u8]) -> usize {
-    let mut row: Vec<usize> = (0..=b.len()).collect();
+/// Cost of one edited base in [`edit_cost`], and of the first base of an indel read error.
+pub(crate) const EDIT: usize = 2;
+/// Cost of each further base of an indel. Neighbouring bases are mostly gained or lost together,
+/// so one longer indel is likelier than two separate ones.
+const EXTEND: usize = 1;
+/// Cost of the first base of an indel where read errors no longer matter and one indel beside a
+/// base substitution has to beat two separate indels.
+const SEPARATE_INDEL: usize = 5;
+
+/// Affine-gap edit cost of two short sequences, case-insensitive, with `open` for the first base
+/// of an indel.
+pub(crate) fn edit_cost(a: &[u8], b: &[u8], open: usize) -> usize {
+    let gap = |n: usize| if n == 0 { 0 } else { open + (n - 1) * EXTEND };
+    // Best cost of each prefix of `b`, and the best one that ends in a gap of `b`.
+    let mut best: Vec<usize> = (0..=b.len()).map(gap).collect();
+    let mut del: Vec<usize> = best.iter().map(|c| c + open).collect();
     for (i, x) in a.iter().enumerate() {
-        let mut diag = std::mem::replace(&mut row[0], i + 1);
+        let mut diag = std::mem::replace(&mut best[0], gap(i + 1));
+        let mut ins = best[0] + open;
         for (j, y) in b.iter().enumerate() {
-            let sub = diag + usize::from(!x.eq_ignore_ascii_case(y));
-            diag = row[j + 1];
-            row[j + 1] = sub.min(diag + 1).min(row[j] + 1);
+            let sub = diag + if x.eq_ignore_ascii_case(y) { 0 } else { EDIT };
+            diag = best[j + 1];
+            del[j + 1] = (del[j + 1] + EXTEND).min(diag + open);
+            ins = (ins + EXTEND).min(best[j] + open);
+            best[j + 1] = sub.min(del[j + 1]).min(ins);
         }
     }
-    row[b.len()]
+    best[b.len()]
 }
 
 #[cfg(test)]
@@ -433,22 +472,27 @@ mod tests {
             .into_iter()
             .map(|(ops, exon)| ([&exon[..], next].concat(), Some(read(20, &ops))))
             .unzip();
-        let t = tally_alleles((&seqs[..], &alns, &[0, 1, 2]), &sites, true);
+        let chr = IndexedChrom {
+            ref_seq,
+            ..IndexedChrom::default()
+        };
+        let t = tally_alleles(&chr, (&seqs[..], &alns, &[0, 1, 2]), &sites, true);
         assert_eq!((t[0].cover, t[0].nearest), (3, [1, 1, 0, 0]), "{t:?}");
     }
 
     #[test]
-    fn edit_distance_of_short_sequences() {
+    fn edit_cost_of_short_sequences() {
         for (a, b, d) in [
             (&b"ACGT"[..], &b"ACGT"[..], 0),
-            (b"ACGT", b"acTt", 1),
-            (b"ACGT", b"AGT", 1),
-            (b"", b"ACG", 3),
-            (b"KITTEN", b"SITTING", 3),
-            (b"GATTACA", b"TACCA", 4),
+            (b"ACGT", b"acTt", 2),
+            (b"ACGT", b"AGT", 2),
+            (b"", b"ACG", 4),
+            (b"KITTEN", b"SITTING", 6),
+            (b"TCATGACTG", b"TTACTG", 5),
+            (b"TCATTACTG", b"TTACTG", 4),
         ] {
-            assert_eq!(edit_distance(a, b), d);
-            assert_eq!(edit_distance(b, a), d);
+            assert_eq!(edit_cost(a, b, EDIT), d);
+            assert_eq!(edit_cost(b, a, EDIT), d);
         }
     }
 }
