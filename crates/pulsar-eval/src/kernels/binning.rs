@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::seq::BucketSortKey;
+use crate::kernels::sort_key::BucketSortKey;
 
 const STAGING_SLOTS: usize = 4; // 4 * 16 B = 64 B exact hardware cache line
 
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn sort_into_work_units_equals_radix_binning() {
-        use crate::seq::mix64;
+        use pulsar_core::seq::mix64;
         for (n, log2, cap) in [
             (0u32, 12, 64),
             (1, 12, 64),
@@ -406,49 +406,5 @@ mod tests {
             assert_eq!(sorted.sorted_keys, radix.sorted_keys, "n={n} log2={log2}");
             assert_eq!(sorted.work_units, radix.work_units, "n={n} log2={log2}");
         }
-    }
-
-    #[test]
-    fn local_bucket_u16_and_virtual_coord_roundtrip() {
-        use crate::aligner::{pack_virtual_coord, unpack_virtual_coord};
-        use crate::index::{INDEX_SHARDS_LOG2, compute_num_buckets_log2, scatter_seed_chunk};
-        for bucket_bits in [27u32, 28] {
-            let (local_bits, mask) = (bucket_bits - INDEX_SHARDS_LOG2, (1usize << bucket_bits) - 1);
-            let local_max = (1usize << local_bits) - 1;
-            for (i, s_id, low) in [(1u32, 17usize, 9), (2, 99, 77), (3, 4095, 65_535)] {
-                let b = (s_id << local_bits) | (low & local_max);
-                let slab = scatter_seed_chunk(&[((b as u64) << 34, 0, i, false)], mask, local_bits);
-                let pos = slab.offsets[s_id] as usize;
-                assert_eq!((s_id << local_bits) | usize::from(slab.local_b[pos]), b);
-                assert_eq!(slab.records[pos].flat_coord(), i);
-            }
-        }
-        for win_id in [0u32, 262_143, 262_144, 300_000, 524_287, 1_310_719] {
-            for offset in [0u16, 1, 160, 319, 511] {
-                let packed = pack_virtual_coord(win_id, offset).unwrap();
-                assert_eq!(unpack_virtual_coord(packed), (win_id, offset));
-            }
-        }
-        // Pin GRCh38 bucket sizing: standard mode -> 2^27 (8 GiB), low_mem -> 2^26 (4 GiB)
-        let grch38_bp = 3_088_286_401usize;
-        let vwins = 611_826usize;
-        assert_eq!(
-            compute_num_buckets_log2(grch38_bp.div_ceil(7) + vwins * 6),
-            27
-        );
-        assert_eq!(
-            compute_num_buckets_log2(grch38_bp.div_ceil(14) + vwins * 6),
-            26
-        );
-        let odd_hash = 1u64 << 63;
-        let mut raw = vec![
-            (odd_hash, 0u8, 100u32 + 79, false), // [79, 100) ends at exon start 100 -> dropped
-            (odd_hash, 0u8, 100u32 + 80, false), // [80, 101) overlaps exon [100, 200) by 1bp -> kept
-            (odd_hash, 0u8, 100u32 + 199, false), // [199, 220) overlaps exon [100, 200) by 1bp -> kept
-            (odd_hash, 0u8, 100u32 + 200, false), // [200, 221) starts at exon end 200 -> dropped
-        ];
-        crate::index::thin_non_exonic_seeds(&mut raw, 0, 100, &[(100, 200)]);
-        assert_eq!(raw.len(), 2);
-        assert_eq!((raw[0].2, raw[1].2), (180, 299));
     }
 }

@@ -9,14 +9,11 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pulsar_core::binning::{
-    BinningConfig, BucketWorkUnit, atomic_cursor_bin_baseline, two_stage_radix_bin,
-};
 use pulsar_core::index::{
     ProbeQuery, PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord,
     probe_view_coroutined_count, probe_view_sync_count, sa_binary_search_baseline_count,
 };
-use pulsar_core::seq::{BucketSortKey, mix64};
+use pulsar_core::seq::mix64;
 use pulsar_io::hugepage::{HugePageBuffer, PageMode};
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -25,6 +22,10 @@ use serde::{Deserialize, Serialize};
 
 use pulsar_core::fmath;
 
+use crate::kernels::binning::{
+    BinningConfig, BucketWorkUnit, atomic_cursor_bin_baseline, two_stage_radix_bin,
+};
+use crate::kernels::sort_key::BucketSortKey;
 pub use crate::smoke_realign_splice::{
     run_h3_avx512_abridged_realign, run_h4_inline_fraser_jaccard,
 };

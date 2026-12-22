@@ -28,6 +28,7 @@ pub mod fusion_annot;
 pub mod h9_cohort;
 pub mod h9_giab;
 pub mod h9_shard;
+pub mod kernels;
 pub mod long_read;
 pub mod mem_report;
 pub mod packed_limit;

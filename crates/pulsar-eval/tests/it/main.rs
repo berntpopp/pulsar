@@ -1,5 +1,7 @@
 //! Integration and unit tests for `pulsar-eval` (`cohort_screen`, `h9_*`, `custom_bench`).
 
+mod binning;
+
 use pulsar_core::aligner::{
     AlignConfig, FragmentLocus, IndexContig, IndexSnp, PairedStreamState, VariantSplicedIndex,
 };
