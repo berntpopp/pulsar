@@ -28,6 +28,7 @@ pub mod custom_bench;
 pub mod fusion_annot;
 pub mod h9_cohort;
 pub mod h9_giab;
+mod h9_report;
 pub mod h9_shard;
 pub mod kernels;
 pub mod long_read;
