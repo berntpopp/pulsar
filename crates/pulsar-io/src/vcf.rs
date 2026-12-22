@@ -26,15 +26,22 @@ pub struct VcfVariantSet {
     pub hom_alt_by_chrom: FxHashMap<String, Vec<u32>>,
     /// Per-chromosome 0-based positions of unphased heterozygous (`0/1`) or site-only SNPs.
     pub unphased_het_by_chrom: FxHashMap<String, Vec<u32>>,
+    /// Per-chromosome 0-based positions of SNPs from site-only rows (also in `unphased_het_by_chrom`).
+    pub ungenotyped_by_chrom: FxHashMap<String, Vec<u32>>,
     /// Per-chromosome (unsorted) `(pos_0b, PS)` of phased het SNPs whose row carries a `FORMAT/PS`.
     pub phase_set_by_chrom: FxHashMap<String, Vec<(u32, u32)>>,
 }
 
 #[derive(Copy, Clone)]
 enum VcfZygosity {
-    PhasedHet { on_h2: bool, ps: Option<u32> },
+    PhasedHet {
+        on_h2: bool,
+        ps: Option<u32>,
+    },
     HomAlt,
     UnphasedHet,
+    /// Site-only row: an index allele whose zygosity nobody knows.
+    Unknown,
 }
 
 /// Load SNPs from a plain or `.vcf.gz` file (single-sample or site-only).
@@ -98,7 +105,8 @@ pub fn read_vcf_variants_for_sample(
         });
     }
     let pos_lists = set.hom_alt_by_chrom.values_mut();
-    for v in pos_lists.chain(set.unphased_het_by_chrom.values_mut()) {
+    let pos_lists = pos_lists.chain(set.unphased_het_by_chrom.values_mut());
+    for v in pos_lists.chain(set.ungenotyped_by_chrom.values_mut()) {
         v.sort_unstable();
         v.dedup();
     }
@@ -182,7 +190,7 @@ fn parse_vcf_row(row: &str, sample_col: usize, set: &mut VcfVariantSet) {
                 chrom,
                 pos_0b,
                 (r_bytes, alt.as_bytes()),
-                VcfZygosity::UnphasedHet,
+                VcfZygosity::Unknown,
             );
         }
     }
@@ -231,6 +239,10 @@ fn insert_vcf_alleles(
             VcfZygosity::HomAlt => push_unique_pos(&mut set.hom_alt_by_chrom, chrom, snp_pos),
             VcfZygosity::UnphasedHet => {
                 push_unique_pos(&mut set.unphased_het_by_chrom, chrom, snp_pos);
+            }
+            VcfZygosity::Unknown => {
+                push_unique_pos(&mut set.unphased_het_by_chrom, chrom, snp_pos);
+                push_unique_pos(&mut set.ungenotyped_by_chrom, chrom, snp_pos);
             }
             VcfZygosity::PhasedHet { ps, .. } => {
                 let sets = set.phase_set_by_chrom.entry(chrom.to_owned()).or_default();
