@@ -21,14 +21,34 @@ All deltas below were measured on simulated data unless stated otherwise.
   and phase set from the bases it carries (Phred `>= 20`).
 - **Measured delta:** dispersion of null counts `1.23 -> 1.02` (binomial = 1).
 
-### 2. Short-read `--out-vcf`: multi-allelic records, editing clusters, REF check
+### 2. Short-read `--out-vcf`: multi-allelic records, indel depth, `LowGQ`, REF check
 - **Affected outputs:** `--out-vcf`; ASE with a `--vcf` of another genome build.
+  Golden: `sr.vcf`, `sr_sim.vcf`, `sr_sim_vcf.vcf`.
 - **Rationale:** A compound het was written as `1/1`, two indels at one position
-  as two `1/1` records. Sites whose second ALT has at least `3` fragments are now
-  genotyped over three alleles (`GT 1/2`). `--vcf` sites without a read are no
+  as two `1/1` records. A second ALT with at least `3` fragments is now genotyped
+  over three alleles (`GT 1/2`) if it could change the genotype: from about `1/9`
+  of the reads next to a homozygous ALT and `1/3` next to a het. Sites with a
+  certain ALT but `GQ < 20` were dropped; they are written with `FILTER=LowGQ`.
+  An indel's REF depth counted reads that end or are clipped near it, so
+  homozygous indels became `0/1` or were lost. REF is now counted only for
+  fragments that span the repeat tract plus a margin. `--vcf` sites without a read are no
   longer written. `RNA_EDIT` needs three heterozygous same-type calls within
   `100 bp`. `--vcf` SNPs whose REF differs from the FASTA are skipped with a
   warning; if more than half differ the run stops.
+- **Measured delta:** homozygous indels (`1–15 bp`, random, tandem and repeat
+  units, reads of `75–150 bp`) called `1/1` `PASS` at `30–100x`: `770 -> 1780` of
+  `1836`; another genotype with `PASS`: `665 -> 7`. Heterozygous indels called
+  `0/1` `PASS`: `1826 -> 1834` of `1836`, mean
+  ALT share `0.31–0.49 -> 0.38–0.52`. Homozygous SNVs with `5 %` reads of a third
+  base and no row: `55 -> 0` of `540`. No false call at reference sites before or
+  after (`300 kb`, `0.2–3 %` errors, `30–100x`).
+
+### 2b. Gene ASE needs genotypes in `--vcf`
+- **Affected outputs:** `--out-counts` ASE columns with a site-only `--vcf`.
+- **Rationale:** Rows without a genotype were used as hets, so a homozygous site
+  looked like monoallelic expression. They now give no ASE, with one warning.
+  Requiring reads of both alleles instead would hide real monoallelic expression
+  and bias the p-values. Alignment and `--out-vcf` targets are unchanged.
 
 ### 3. `--out-dog` windows and `--out-qc` insert size
 - **Rationale:** Read-through windows end at the contig end. Annotated introns
