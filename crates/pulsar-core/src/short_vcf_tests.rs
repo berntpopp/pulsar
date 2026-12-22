@@ -89,12 +89,17 @@ fn build_simulated_trio_cohort() -> Vec<(String, Vec<ShortVcfRecord>)> {
 }
 #[test]
 fn king_robust_discriminates_duplicate_parent_offspring_and_unrelated() {
-    let pairs = compute_king_kinship(&build_simulated_trio_cohort(), 8);
-    let (dup, po1, unrel, po2) = (&pairs[0], &pairs[1], &pairs[2], &pairs[5]);
-    assert!((dup.kinship - 0.50).abs() < 1e-6 && dup.relation == DuplicateOrMonozygotic);
-    assert!((po1.kinship - 0.25).abs() < 0.03 && po1.n_ibs0 == 0 && po1.relation == FirstDegree);
-    assert!((po2.kinship - 0.25).abs() < 0.03 && po2.relation == FirstDegree);
-    assert!(unrel.kinship.abs() < 0.03 && unrel.relation == Unrelated);
+    let pairs = compute_king_kinship(&build_simulated_trio_cohort(), &["chr1"], 8);
+    for (i, phi, tol, relation) in [
+        (0, 0.50, 1e-6, DuplicateOrMonozygotic),
+        (1, 0.25, 0.03, FirstDegree),
+        (2, 0.00, 0.03, Unrelated),
+        (5, 0.25, 0.03, FirstDegree),
+    ] {
+        assert!(pairs[i].kinship.is_some_and(|k| (k - phi).abs() < tol));
+        assert_eq!(pairs[i].relation, Some(relation));
+    }
+    assert_eq!(pairs[1].n_ibs0, 0);
     let tsv = format_kinship_tsv(&pairs);
     assert!(tsv.contains("P1\tP1_REP\t200\t") && tsv.contains("DUPLICATE_OR_MZ"));
 }
