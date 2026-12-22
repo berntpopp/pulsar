@@ -12,7 +12,6 @@ pub use crate::realign_tiled::{
     align_tiled_short_read, merge_tiled_mate_alignments, split_into_packed_tiles,
 };
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
-use crate::splicing::AlignedSpan;
 use crate::{realign_myers, realign_tier0};
 
 /// Maximum concatenated exonic bases stored in an L1d-resident `SplicedLocusTemplate` (`5 * 64 = 320` bp).
@@ -338,21 +337,12 @@ impl MateAlignment {
 
     /// Append an inline indel `(r_pos_u16, delta)` into primary or extra indel slot (`<= 65535` bp).
     #[inline]
-    #[expect(clippy::cast_possible_truncation, reason = "r_pos < 255 fits in u8")]
     pub const fn push_indel_u16(&mut self, r_pos: u16, delta: i8) {
-        use crate::aligner_mate::EXTRA_INDEL_TAG;
         if delta == 0 {
             return;
         }
         if self.indel_delta == 0 {
-            if r_pos < 255 {
-                (self.indel_r_pos, self.indel_delta) = (r_pos as u8, delta);
-            } else {
-                self.ensure_spare_span_slot();
-                (self.indel_r_pos, self.indel_delta) = (u8::MAX, delta);
-                self.spans[MAX_MATE_SPANS - 1] =
-                    AlignedSpan::new((r_pos as u32) << 16, 0, EXTRA_INDEL_TAG);
-            }
+            (self.indel_r_pos, self.indel_delta) = (r_pos, delta);
         } else {
             self.set_extra_indel(r_pos, delta);
         }
@@ -374,7 +364,7 @@ impl MateAlignment {
     )]
     pub const fn span_read_end(&self) -> u16 {
         if self.span_cnt == 0 {
-            return self.r_end as u16;
+            return self.r_end;
         }
         let (mut bp, mut i, n) = (0i32, 0usize, self.span_cnt as usize);
         while i < n && i < MAX_MATE_SPANS {
@@ -414,19 +404,11 @@ impl MateAlignment {
         Some(q)
     }
 
-    /// Return the 3' aligned read position in bp (`> 255` supported via span + indel sum).
+    /// The 3' aligned read position in bp (same as the field `r_end`).
     #[inline]
     #[must_use]
     pub const fn r_end_u16(&self) -> u16 {
-        if self.r_end < u8::MAX || self.span_cnt == 0 {
-            return self.r_end as u16;
-        }
-        let end = self.span_read_end();
-        if end > (self.r_end as u16) {
-            end
-        } else {
-            self.r_end as u16
-        }
+        self.r_end
     }
 }
 

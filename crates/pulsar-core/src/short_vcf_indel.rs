@@ -468,7 +468,7 @@ mod tests {
         let mut del_mate = MateAlignment::single_span(
             (0, false, RealignTier::Tier1AMicroWfa),
             (1, 0, 0, 0),
-            (0, u8::try_from(del_seq.len()).unwrap_or(0)),
+            (0, u16::try_from(del_seq.len()).unwrap_or(0)),
             AlignedSpan::new(0, 41, 40),
         );
         (del_mate.indel_r_pos, del_mate.indel_delta) = (20, 1);
@@ -495,7 +495,7 @@ mod tests {
         let snp_mate = MateAlignment::single_span(
             (0, false, RealignTier::Tier0HammingVcf),
             (1, 0, 0, 0),
-            (0, u8::try_from(snp_seq.len()).unwrap_or(0)),
+            (0, u16::try_from(snp_seq.len()).unwrap_or(0)),
             AlignedSpan::new(0, 40, 40),
         );
         for _ in 0..12 {

@@ -541,7 +541,7 @@ mod tests {
         MateAlignment::single_span(
             (chrom_id, is_rc, RealignTier::Tier0HammingVcf),
             (0, 0, 0, 0),
-            (0, u8::try_from(end - start).unwrap_or(50)),
+            (0, u16::try_from(end - start).unwrap_or(50)),
             AlignedSpan::new(start, end, u16::try_from(end - start).unwrap_or(0)),
         )
     }

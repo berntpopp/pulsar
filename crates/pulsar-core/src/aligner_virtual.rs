@@ -425,7 +425,7 @@ fn project_placed(
     let mut mate = MateAlignment::single_span(
         (ctx.win.chrom_id, ctx.is_rc, tier),
         (0, 0, u8::try_from(placed.alts).unwrap_or(0), 0),
-        (u8::try_from(l).ok()?, u8::try_from(r).ok()?),
+        (u16::try_from(l).ok()?, u16::try_from(r).ok()?),
         AlignedSpan::new(0, 0, 0),
     );
     // The second indel lives in the last block slot.
@@ -438,7 +438,8 @@ fn project_placed(
     let subs = u8::try_from(placed.subs).unwrap_or(u8::MAX);
     let gap_cost = u8::try_from(placed.n_ind).unwrap_or(2) + (placed.indel_bp >> 3);
     let base = subs.saturating_add(gap_cost).saturating_add(placed.penalty);
-    (mate.edit_distance, mate.soft_clipped) = score_with_softclip(ctx.read, l, r, base);
+    let (score, clip) = score_with_softclip(ctx.read, l, r, base);
+    (mate.edit_distance, mate.soft_clipped) = (score, u16::from(clip));
     mate.core_edits = subs.saturating_add(placed.indel_bp);
     (mate.edit_distance <= ctx.cfg.max_edits_for_len(ctx.read.len)).then_some(mate)
 }

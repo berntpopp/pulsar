@@ -316,7 +316,7 @@ fn assert_stitch_invariants(m: &MateAlignment, len: usize, ctx: &str) {
         rs < i64::from(p) && i64::from(p) + ins < re
     });
     let clip = usize::from(m.r_start) + len.saturating_sub(usize::from(m.r_end_u16()));
-    let clip = u8::try_from(clip).unwrap_or(u8::MAX);
+    let clip = u16::try_from(clip).unwrap_or(u16::MAX);
     let sums = query_bases(m) == re - rs && usize::from(m.r_end_u16()) <= len;
     assert!(
         inside && sums && m.soft_clipped == clip && m.spans_slice().iter().all(|s| s.end > s.start),
@@ -373,6 +373,77 @@ fn indels_survive_stitching_past_read_offset_255() {
         }
     }
     assert!(bad.is_empty(), "{} lost: {bad:?}", bad.len());
+}
+
+/// A read whose first aligned base lies past offset 255 used to be unmapped (`r_start` was `u8`).
+/// Foreign ends of 0-700 bp around a spliced insert with a deletion, on both strands: the read maps
+/// with its junction and deletion in place, and each clip ends at the foreign bases or, when the
+/// tile there holds too many of them to align (clip penalty), at the next tile, `<= 111` bp inward.
+#[test]
+fn reads_clipped_by_more_than_255_bp_at_either_end_map() {
+    let seq = rand_seq(6_000, 0x5151);
+    let idx = index(&seq, vec![(100, 1_200), (3_000, 5_900)]);
+    // 200 bp, an intron, 100 bp, a 2 bp deletion, 180 bp.
+    let insert = [&seq[1_000..1_200], &seq[3_000..3_100], &seq[3_102..3_282]].concat();
+    let foreign = rand_seq(700, 0xF0F0);
+    for (lead, tail) in [
+        (240usize, 0usize),
+        (256, 0),
+        (300, 0),
+        (400, 0),
+        (700, 0),
+        (0, 300),
+        (0, 700),
+        (300, 300),
+        (513, 257),
+    ] {
+        let read = [&foreign[..lead], &insert, &foreign[..tail]].concat();
+        for (rc, r) in [(false, read.clone()), (true, revcomp(&read))] {
+            let ctx = format!("lead={lead} tail={tail} rc={rc}");
+            let len = r.len();
+            let m = align_tiled_short_read(&idx, &r, &vec![b'I'; len], &AlignConfig::default())
+                .unwrap_or_else(|| panic!("{ctx}: unmapped"));
+            assert_stitch_invariants(&m, len, &ctx);
+            assert!(m.is_consistent(len, seq.len()), "{ctx}");
+            assert_eq!(m.is_rc, rc, "{ctx}");
+            let sp = m.spans_slice();
+            assert_eq!((sp.len(), m.junc_cnt), (2, 1), "{ctx}");
+            assert_eq!((sp[0].end, sp[1].start), (1_200, 3_000), "{ctx}");
+            let (rs, re) = (usize::from(m.r_start), usize::from(m.r_end));
+            // The deletion lies 300 bp into the insert.
+            let at = u16::try_from(lead + 300).unwrap();
+            let (ind, n) = m.indels_u16();
+            assert!(
+                ind[..n].iter().any(|&(p, d)| d == 2 && p.abs_diff(at) <= 4),
+                "{ctx}"
+            );
+            let end = lead + insert.len();
+            assert!(rs + 20 > lead && rs < lead + 112, "{ctx}: r_start={rs}");
+            assert!(re < end + 20 && re + 112 > end, "{ctx}: r_end={re}");
+        }
+    }
+}
+
+/// An indel past offset 255 needs no block slot: all six blocks of the read stay.
+#[test]
+fn an_indel_past_offset_255_keeps_the_sixth_block() {
+    let seq = rand_seq(9_000, 0x5151);
+    let exons: Vec<(u32, u32)> = (0..6)
+        .map(|i| (1_000 + i * 1_000, 1_100 + i * 1_000))
+        .collect();
+    let idx = index(&seq, exons.clone());
+    let mut read: Vec<u8> = (exons.iter())
+        .flat_map(|&(s, e)| seq[s as usize..e as usize].to_vec())
+        .collect();
+    read.drain(350..352);
+    for (rc, r) in [(false, read.clone()), (true, revcomp(&read))] {
+        let m = align_tiled_short_read(&idx, &r, &[b'I'; 598], &AlignConfig::default()).unwrap();
+        assert_stitch_invariants(&m, 598, "six blocks");
+        let (ind, n) = m.indels_u16();
+        let got = (m.span_cnt, m.junc_cnt, m.soft_clipped, m.nm());
+        assert_eq!((got, n, ind[0].1), ((6, 5, 0, 2), 1, 2), "rc={rc} {ind:?}");
+    }
+    assert!(size_of::<MateAlignment>() <= 176, "copied per candidate");
 }
 
 /// Two indels in tiles past offset 255 are both kept, on both strands.

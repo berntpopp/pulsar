@@ -483,7 +483,7 @@ pub(crate) fn finalize_rescued_mate(
     if aligned_len < 28 || aligned_len * 2 < count_range_ones(&read.hq_mask, 0, m) {
         return None;
     }
-    let (_, n_ind) = mate.indels();
+    let (_, n_ind) = mate.indels_u16();
     let base_score = if n_ind == 0 {
         mate.core_edits.saturating_add(pen)
     } else {
@@ -499,7 +499,7 @@ pub(crate) fn finalize_rescued_mate(
     {
         return None;
     }
-    (mate.edit_distance, mate.soft_clipped) = (score, soft_clipped);
+    (mate.edit_distance, mate.soft_clipped) = (score, u16::from(soft_clipped));
     Some(mate)
 }
 
@@ -509,13 +509,10 @@ fn can_bridge(mate: &MateAlignment, i: usize) -> bool {
     let (inds, n) = mate.indels_u16();
     let block_bp = u16::try_from(mate.spans[i].end.saturating_sub(mate.spans[i].start));
     let (lo, hi) = if i == 0 {
-        (
-            0,
-            u16::from(mate.r_start).saturating_add(block_bp.unwrap_or(u16::MAX)),
-        )
+        (0, mate.r_start.saturating_add(block_bp.unwrap_or(u16::MAX)))
     } else {
         (
-            u16::from(mate.r_end).saturating_sub(block_bp.unwrap_or(u16::MAX)),
+            mate.r_end.saturating_sub(block_bp.unwrap_or(u16::MAX)),
             u16::MAX,
         )
     };
@@ -605,7 +602,7 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
         (sp_l.end, sp_l.matched_bases) = (e_u32, mb);
         mate.spans[last] = sp_l;
         mate.junctions[usize::from(mate.junc_cnt - 1)].right_anchor = mb;
-        mate.r_end = read.len;
+        mate.r_end = u16::from(read.len);
         commit_bridged_indel(mate, (b_u8, delta), (old_ed, ed_sum), (old_alt, new_alt));
     }
 }
