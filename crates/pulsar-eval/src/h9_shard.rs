@@ -2,6 +2,7 @@
 //! full-depth `SRA` (`AWS S3` + `fasterq-dump`) staging for `H9C` (`Geuvadis` / `MAGE` cohort).
 
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,10 +20,22 @@ use crate::real_data::EvalError;
 const MIN_FULL_GEUV_FRAGMENTS: usize = 1_000_000;
 
 /// Parse optional `PULSAR_H9_PE_SHARD="idx/total"` environment variable (`0 <= idx < total`).
-#[must_use]
-pub fn parse_pe_shard_env() -> Option<(usize, usize)> {
-    let raw = std::env::var("PULSAR_H9_PE_SHARD").ok()?;
-    parse_shard_spec(&raw)
+///
+/// # Errors
+/// Returns [`EvalError`] for a malformed value: running the full cohort instead would be a surprise.
+pub fn parse_pe_shard_env() -> Result<Option<(usize, usize)>, EvalError> {
+    shard_from_env_value(std::env::var("PULSAR_H9_PE_SHARD").ok().as_deref())
+}
+
+fn shard_from_env_value(raw: Option<&str>) -> Result<Option<(usize, usize)>, EvalError> {
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        return Ok(None);
+    };
+    parse_shard_spec(raw).map(Some).ok_or_else(|| {
+        EvalError::MissingData(format!(
+            "PULSAR_H9_PE_SHARD=`{raw}` is not `<idx>/<total>` with idx < total"
+        ))
+    })
 }
 
 /// Parse a `"idx/total"` shard specification string (`0 <= idx < total`).
@@ -44,7 +57,7 @@ pub fn require_full_geuv_env() -> bool {
 /// Return true when `PULSAR_H9_PE_SHARD` or `PULSAR_H9_USE_SHARD_CACHE=1` is active.
 #[must_use]
 pub fn use_shard_cache_env() -> bool {
-    parse_pe_shard_env().is_some()
+    parse_pe_shard_env().is_ok_and(|s| s.is_some())
         || std::env::var("PULSAR_H9_USE_SHARD_CACHE")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
 }
@@ -81,7 +94,7 @@ type ManifestItem = (String, PathBuf, PathBuf);
 /// Partition `manifest` into already-checkpointed records and uncached manifest entries.
 #[must_use]
 pub fn partition_cached_pe_manifest(
-    cache_dir: &Path,
+    (cache_dir, key): (&Path, &str),
     manifest: Vec<ManifestItem>,
     use_cache: bool,
 ) -> (Vec<PeSampleAndRows>, Vec<ManifestItem>) {
@@ -92,7 +105,7 @@ pub fn partition_cached_pe_manifest(
     let loaded: Vec<Result<PeSampleAndRows, ManifestItem>> = manifest
         .into_par_iter()
         .map(|item| {
-            load_cached_pe_sample(cache_dir, &item.0, req_full).map_or_else(|| Err(item), Ok)
+            load_cached_pe_sample((cache_dir, key), &item, req_full).map_or_else(|| Err(item), Ok)
         })
         .collect();
     let (mut cached, mut uncached) = (Vec::new(), Vec::new());
@@ -105,22 +118,43 @@ pub fn partition_cached_pe_manifest(
     (cached, uncached)
 }
 
-fn cached_git_sha() -> &'static str {
-    static SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SHA.get_or_init(|| {
-        Command::new("git")
-            .args(["rev-parse", "--short=12", "HEAD"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_string())
-    })
-    .as_str()
+/// Key of a checkpoint: this executable (aligner and its settings) and the content of `index`
+/// (FASTA + GTF). The commit of the current directory says nothing about either.
+///
+/// # Errors
+/// Returns [`EvalError`] if the running executable cannot be read.
+pub fn shard_cache_key(index: &VariantSplicedIndex) -> Result<String, EvalError> {
+    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| (p, e));
+    let exe = std::env::current_exe()
+        .map_err(|e| (PathBuf::from("current_exe"), e))
+        .and_then(read)
+        .map_err(|(path, source)| {
+            EvalError::Io(pulsar_io::error::IoError::File { path, source })
+        })?;
+    let mut h = rustc_hash::FxHasher::default();
+    exe.hash(&mut h);
+    let exe_hash = h.finish();
+    let mut h = rustc_hash::FxHasher::default();
+    index.total_seeds.hash(&mut h);
+    for c in &index.chroms {
+        c.name.hash(&mut h);
+        c.ref_seq.hash(&mut h);
+        for &(donor, acceptor, strand) in &c.annotated_donors {
+            (donor, acceptor, strand as u8).hash(&mut h);
+        }
+    }
+    Ok(format!("{exe_hash:016x}-{:016x}", h.finish()))
 }
 
-fn parse_pe_header_line(line: &str) -> Option<PeWholeGenomeSample> {
+/// Sizes of the FASTQ pair, or `-` when it is gone (checkpoints may outlive their reads).
+fn reads_stamp((_, r1, r2): &ManifestItem) -> String {
+    match (r1.metadata(), r2.metadata()) {
+        (Ok(a), Ok(b)) => format!("{}:{}", a.len(), b.len()),
+        _ => "-".to_owned(),
+    }
+}
+
+fn parse_pe_header_line(line: &str, key: &str, reads: &str) -> Option<PeWholeGenomeSample> {
     let mut p = line.split('\t');
     let sample = PeWholeGenomeSample {
         sample_id: p.next()?.to_owned(),
@@ -135,15 +169,8 @@ fn parse_pe_header_line(line: &str) -> Option<PeWholeGenomeSample> {
     };
     let allow_stale = std::env::var("PULSAR_H9_ALLOW_STALE_CACHE")
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
-    let cur_sha = cached_git_sha();
-    let file_sha = p.next().map_or("", str::trim);
-    if !allow_stale
-        && cur_sha != "unknown"
-        && (file_sha.is_empty() || (file_sha != "unknown" && file_sha != cur_sha))
-    {
-        return None;
-    }
-    Some(sample)
+    let fresh = p.next() == Some(key) && p.next().is_some_and(|r| reads == "-" || r == reads);
+    (allow_stale || fresh).then_some(sample)
 }
 
 fn parse_jaccard_row_line(line: &str) -> Option<Fraser2JaccardRow> {
@@ -162,15 +189,18 @@ fn parse_jaccard_row_line(line: &str) -> Option<Fraser2JaccardRow> {
 }
 
 /// Load a previously checkpointed `(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)` from `cache_dir/{sid}.tsv`.
+///
+/// Returns `None` (align again) unless `key` ([`shard_cache_key`]) and the FASTQ sizes match.
 #[must_use]
 pub fn load_cached_pe_sample(
-    cache_dir: &Path,
-    sid: &str,
+    (cache_dir, key): (&Path, &str),
+    item: &ManifestItem,
     require_full_geuv: bool,
 ) -> Option<PeSampleAndRows> {
+    let sid = item.0.as_str();
     let txt = std::fs::read_to_string(cache_dir.join(format!("{sid}.tsv"))).ok()?;
     let mut lines = txt.lines();
-    let sample = parse_pe_header_line(lines.next()?)?;
+    let sample = parse_pe_header_line(lines.next()?, key, &reads_stamp(item))?;
     if require_full_geuv
         && (sid.starts_with("GEUV_") || sid.starts_with("MAGE_"))
         && sample.total_fragments < MIN_FULL_GEUV_FRAGMENTS
@@ -184,12 +214,15 @@ pub fn load_cached_pe_sample(
     (crate::real_data::split_junctions(&rows) == sample.jaccard_junctions).then_some((sample, rows))
 }
 
-fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardRow]) -> String {
+fn format_cached_pe_record(
+    sample: &PeWholeGenomeSample,
+    rows: &[Fraser2JaccardRow],
+    (key, reads): (&str, &str),
+) -> String {
     let mut out = String::with_capacity(128 + rows.len() * 48);
-    let git_sha = cached_git_sha();
     let _ = writeln!(
         out,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{key}\t{reads}",
         sample.sample_id,
         sample.total_fragments,
         sample.mapped_fragments,
@@ -199,7 +232,6 @@ fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardR
         sample.outrigger_mxe,
         sample.align_ms,
         sample.fragments_per_sec,
-        git_sha
     );
     for r in rows {
         let _ = writeln!(
@@ -219,13 +251,21 @@ fn format_cached_pe_record(sample: &PeWholeGenomeSample, rows: &[Fraser2JaccardR
     out
 }
 
-/// Atomically persist a batch of completed `(PeWholeGenomeSample, Vec<Fraser2JaccardRow>)` checkpoints.
-pub fn save_cached_pe_batch(cache_dir: &Path, batch: &[PeSampleAndRows], enabled: bool) {
+/// Atomically persist the `done` samples of `batch` as checkpoints with their key and FASTQ sizes.
+pub fn save_cached_pe_batch(
+    (cache_dir, key): (&Path, &str),
+    batch: &[ManifestItem],
+    done: &[PeSampleAndRows],
+    enabled: bool,
+) {
     if !enabled || std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
-    for (sample, rows) in batch {
-        let txt = format_cached_pe_record(sample, rows);
+    for (sample, rows) in done {
+        let Some(item) = batch.iter().find(|i| i.0 == sample.sample_id) else {
+            continue;
+        };
+        let txt = format_cached_pe_record(sample, rows, (key, &reads_stamp(item)));
         let tmp = cache_dir.join(format!(
             "{}.tsv.tmp.{}",
             sample.sample_id,
@@ -475,17 +515,46 @@ mod tests {
         giab.external_oracle_verified = true;
         giab.gate_passed = true;
         assert!(!evaluate_h9_gate(&giab, (1, 1_000), (1, 1_000)));
-        assert!(evaluate_h9_gate(&giab, (780, 1_000), (950, 1_000)));
+        assert!(evaluate_h9_gate(&giab, (900, 1_000), (950, 1_000)));
+        assert!(!evaluate_h9_gate(&giab, (899, 1_000), (950, 1_000)));
+    }
 
-        // Legacy 9-column header without git_sha is rejected; current git_sha is accepted.
-        if cached_git_sha() != "unknown" && std::env::var("PULSAR_H9_ALLOW_STALE_CACHE").is_err() {
-            assert!(parse_pe_header_line("S1\t10\t9\t5\t0\t0\t0\t1.0\t100.0").is_none());
-            assert!(
-                parse_pe_header_line("S1\t10\t9\t5\t0\t0\t0\t1.0\t100.0\tdeadbeef0000").is_none()
-            );
+    #[test]
+    fn malformed_shard_spec_is_an_error_not_a_full_run() {
+        assert!(matches!(shard_from_env_value(None), Ok(None)));
+        assert!(matches!(shard_from_env_value(Some(" ")), Ok(None)));
+        assert!(matches!(
+            shard_from_env_value(Some("1/4")),
+            Ok(Some((1, 4)))
+        ));
+        for bad in ["4/4", "1", "1/", "a/4", "0/0"] {
+            assert!(shard_from_env_value(Some(bad)).is_err(), "{bad}");
         }
-        let cur = format!("S1\t10\t9\t5\t0\t0\t0\t1.0\t100.0\t{}", cached_git_sha());
-        assert!(parse_pe_header_line(&cur).is_some());
+    }
+
+    #[test]
+    fn cache_key_follows_index_content() {
+        use pulsar_core::aligner::{IndexContig, IndexTranscript};
+        let key = |seed: u64, exon_end: u32| {
+            let seq = (0..2_000u64)
+                .map(|i| b"ACGT"[(pulsar_core::seq::mix64(i ^ seed) & 3) as usize])
+                .collect();
+            let ctg = [IndexContig {
+                name: "chr1".into(),
+                seq,
+            }];
+            let tx = [IndexTranscript {
+                chrom_id: 0,
+                strand: SpliceStrand::Forward,
+                exons: vec![(100, exon_end), (900, 1_100)],
+            }];
+            shard_cache_key(&VariantSplicedIndex::build(&ctg, &[], &tx)).unwrap_or_default()
+        };
+        let base = key(1, 300);
+        assert_ne!(base, "");
+        assert_eq!(base, key(1, 300));
+        assert_ne!(base, key(2, 300), "other FASTA");
+        assert_ne!(base, key(1, 310), "other GTF");
     }
 
     #[test]
@@ -568,9 +637,21 @@ mod tests {
             fragments_per_sec: 1.0,
         };
         let dir = std::env::temp_dir().join(format!("pulsar_h9_zero_split_{}", std::process::id()));
-        save_cached_pe_batch(&dir, &[(sample, rows)], true);
-        let loaded = load_cached_pe_sample(&dir, "S0", false);
+        let _ = std::fs::create_dir_all(&dir);
+        let item = ("S0".to_owned(), dir.join("S0_1.fq"), dir.join("S0_2.fq"));
+        let _ = std::fs::write(&item.1, "reads");
+        let _ = std::fs::write(&item.2, "reads");
+        let batch = [item.clone()];
+        save_cached_pe_batch((&dir, "k1"), &batch, &[(sample, rows)], true);
+        let load =
+            |key: &str| load_cached_pe_sample((&dir, key), &item, false).map(|(_, r)| r.len());
+        assert_eq!(load("k1"), Some(2));
+        assert_eq!(load("k2"), None, "another binary or index");
+        assert_eq!(load("unknown"), None);
+        let _ = std::fs::write(&item.1, "other reads");
+        assert_eq!(load("k1"), None, "changed FASTQ");
+        let _ = std::fs::remove_file(&item.1);
+        assert_eq!(load("k1"), Some(2), "FASTQ removed after the checkpoint");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(loaded.map(|(_, r)| r.len()), Some(2));
     }
 }
