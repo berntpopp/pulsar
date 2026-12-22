@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord};
-use crate::short_vcf_indel::{SrIndelKey, build_sr_indel_record};
+use crate::short_vcf_indel::SrIndelKey;
 use crate::stats::beta_binomial_log_pmf;
 use GenotypeCall::{Het, HetAlt2, HetAlts, HomAlt, HomAlt2, HomRef, Missing};
 
@@ -28,8 +28,39 @@ impl GenotypeCall {
 }
 
 impl ShortVcfRecord {
+    /// Add a second ALT with `count` fragments if it bears on the genotype.
+    ///
+    /// The error and heterozygote terms of [`triallelic_call`] set the share it needs: its reads
+    /// must fit an allele better than errors do, or leave the genotype without it less than
+    /// `min_gq` ahead. That is about 1 read in 9 next to a homozygous ALT and 1 in 3 next to
+    /// a het (`second_alt_needs_a_share_not_a_count`). Below that, every genotype with the allele is
+    /// at least `min_gq` behind, so `GQ` over the listed alleles stands.
+    pub(crate) fn consider_second_alt(
+        &mut self,
+        allele: Vec<u8>,
+        count: u32,
+        cfg: &ShortVcfConfig,
+    ) {
+        if count >= cfg.min_alt_count {
+            let call = triallelic_call([self.ref_count, self.alt_count, count]);
+            if call.0.has_second_alt() || call.1 < cfg.min_gq {
+                self.set_second_alt(allele, count, call);
+            }
+        }
+        self.is_low_gq = self.gt.is_called() && self.gq < cfg.min_gq;
+    }
+
+    /// Whether the record is worth a row: enough reads, and `0/0` ruled out with the confidence
+    /// that a genotype needs. Which ALT genotype it is may still be open (`is_low_gq`).
+    pub(crate) fn has_certain_alt(&self, coverage: u32, cfg: &ShortVcfConfig) -> bool {
+        coverage >= cfg.min_depth
+            && self.alt_count >= cfg.min_alt_count
+            && !matches!(self.gt, HomRef | Missing)
+            && self.pl[0] >= cfg.min_gq
+    }
+
     /// Make the record multi-allelic with the [`triallelic_call`] of its counts and `count`.
-    pub(crate) fn set_second_alt(
+    fn set_second_alt(
         &mut self,
         allele: Vec<u8>,
         count: u32,
@@ -112,48 +143,34 @@ pub(crate) fn triallelic_call(counts: [u32; 3]) -> (GenotypeCall, u8, [u8; 6]) {
     (CALLS[best], sorted[1].min(99), pl)
 }
 
-/// Genotype the indels `keys` (at least one) that share a normalized position into at most one
-/// record, over REF and the two best supported ones. `probes` are the `(ref, non-ref)` HQ base depths at
-/// `pos` (insertions) and `pos + 1` (deletions).
+/// Genotype the indels `keys` (at least one, by falling ALT count) that share a normalized position
+/// into at most one record, over REF and the two best supported ones. `spanning` is the number of
+/// fragments that can tell REF from those two ([`crate::short_vcf_span`]); those that carry any of
+/// the indels are no REF observation. `coverage` is the high-quality depth at the anchor: the depth
+/// floor asks how well the site is sampled, and `GQ` how much its informative fragments say.
 pub(crate) fn build_indel_site(
-    keys: &mut [(&SrIndelKey, (u32, u32))],
-    probes: ((i64, u32), (i64, u32)),
+    keys: &[(&SrIndelKey, (u32, i32))],
+    (spanning, coverage): (i64, i64),
     cfg: &ShortVcfConfig,
 ) -> Option<ShortVcfRecord> {
-    let is_del = |k: &SrIndelKey| k.2.len() > k.3.len();
-    let probe = |del: bool| if del { probes.1 } else { probes.0 };
-    keys.sort_by_key(|(_, c)| core::cmp::Reverse(c.0)); // stable: key order on ties
-    let (k1, (n1, ov1)) = *keys.first()?;
-    let second = keys.get(1).filter(|(_, c)| c.0 >= cfg.min_alt_count);
-    let Some(&(k2, (n2, ov2))) = second else {
-        return build_sr_indel_record(k1, (n1, ov1), probe(is_del(k1)), cfg);
-    };
-    // Fragments of either indel that were counted at the probe. An insertion's bases lie before
-    // `pos + 1`, so all its fragments are in a deletion's probe.
-    let (del1, del2) = (is_del(k1), is_del(k2));
-    let ov = match (del1, del2) {
-        (true, false) => ov1 + n2,
-        (false, true) => n1 + ov2,
-        _ => ov1 + ov2,
-    };
-    let (ref_d, alt_d) = probe(del1 || del2);
-    let depth = u32::try_from(ref_d.max(0)).unwrap_or(u32::MAX);
-    let ref_c = depth.saturating_add(alt_d).saturating_sub(ov);
-    let call = triallelic_call([ref_c, n1, n2]);
-    let dp = ref_c.saturating_add(n1).saturating_add(n2);
-    if call.1 < cfg.min_gq || dp < cfg.min_depth {
-        return None;
+    let &(k1, (n1, _)) = keys.first()?;
+    let carriers: i64 = keys.iter().map(|(_, c)| i64::from(c.1)).sum();
+    let ref_c = u32::try_from((spanning - carriers).max(0)).unwrap_or(u32::MAX);
+    let dp = (keys.iter()).fold(ref_c, |dp, (_, c)| dp.saturating_add(c.0));
+    let loc = (k1.0, k1.1, *k1.2.first()?, *k1.3.first()?);
+    let call = compute_diploid_genotype_likelihoods(ref_c, n1);
+    let mut rec = ShortVcfRecord::new(loc, (ref_c, n1, dp), call, false);
+    rec.is_low_gq = rec.gq < cfg.min_gq;
+    (rec.ref_allele, rec.alt_allele) = (k1.2.clone(), k1.3.clone());
+    if let Some(&(k2, (n2, _))) = keys.get(1) {
+        // One REF for both: the longer one; the other allele pair is padded with its tail.
+        let ref_allele = [&k1.2, &k2.2][usize::from(k2.2.len() > k1.2.len())];
+        let alt = |k: &SrIndelKey| [&k.3[..], &ref_allele[k.2.len()..]].concat();
+        rec.consider_second_alt(alt(k2), n2, cfg);
+        if rec.second_alt.is_some() {
+            (rec.ref_allele, rec.alt_allele) = (ref_allele.clone(), alt(k1));
+        }
     }
-    if !call.0.has_second_alt() {
-        return build_sr_indel_record(k1, (n1, 0), (i64::from(ref_c), 0), cfg);
-    }
-    // One REF for both: the longer one; the other allele pair is padded with its tail.
-    let ref_allele = [&k1.2, &k2.2][usize::from(k2.2.len() > k1.2.len())];
-    let alt = |k: &SrIndelKey| [&k.3[..], &ref_allele[k.2.len()..]].concat();
-    let (&rb, a1) = (ref_allele.first()?, alt(k1));
-    let loc = (k1.0, k1.1, rb, *a1.first()?);
-    let mut rec = ShortVcfRecord::new(loc, (ref_c, n1, dp), (HomRef, 0, [0; 3]), false);
-    rec.set_second_alt(alt(k2), n2, call);
-    (rec.ref_allele, rec.alt_allele) = (ref_allele.clone(), a1);
-    Some(rec)
+    let coverage = u32::try_from(coverage).unwrap_or(0).max(dp);
+    rec.has_certain_alt(coverage, cfg).then_some(rec)
 }

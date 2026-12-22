@@ -39,6 +39,14 @@ impl SumValue for i32 {
     }
 }
 
+impl SumValue for [i32; 2] {
+    fn add(&mut self, other: Self) {
+        for (d, s) in self.iter_mut().zip(other) {
+            *d += s;
+        }
+    }
+}
+
 impl SumValue for [u32; 4] {
     fn add(&mut self, other: Self) {
         for (d, s) in self.iter_mut().zip(other) {

@@ -13,12 +13,13 @@ use rustc_hash::FxHashMap;
 use crate::real_data::EvalError;
 
 /// Het phasing of one contig's SNPs, every list sorted by position (see the `IndexedChrom` fields
-/// `unphased_het_snps`, `het_phase_sets` and `het_second_alts`).
+/// `unphased_het_snps`, `het_phase_sets`, `het_second_alts` and `ungenotyped_snps`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ContigHetPhasing {
     pub unphased: Vec<u32>,
     pub phase_sets: Vec<(u32, u32)>,
     pub second_alts: Vec<(u32, u8)>,
+    pub ungenotyped: Vec<u32>,
 }
 
 /// Per contig id, ascending: [`ContigHetPhasing`].
@@ -65,6 +66,9 @@ pub fn load_snps_for_sample(
         .filter_map(|c| Some((*map.get(c)?, contig_het_phasing(&set, c))))
         .collect();
     phasing.sort_unstable_by_key(|(c, _)| *c);
+    if let Some(msg) = site_only_warning(vcf, &phasing) {
+        eprintln!("{msg}");
+    }
     let mut snps = Vec::new();
     for (chrom, list) in set.snps_by_chrom {
         if let Some(&chrom_id) = map.get(&chrom) {
@@ -143,12 +147,26 @@ impl RefCheck {
     }
 }
 
+/// Sites without a genotype give no ASE. Picking those where the RNA reads show both alleles would
+/// not do instead: it drops the genes with the strongest imbalance and biases the p-values of the rest.
+fn site_only_warning(vcf: &Path, phasing: &[(u8, ContigHetPhasing)]) -> Option<String> {
+    let n: usize = phasing.iter().map(|(_, p)| p.ungenotyped.len()).sum();
+    (n > 0).then(|| {
+        format!(
+            "warning: VCF {}: {n} SNP sites have no genotype column; they are aligned to as known \
+             variants, but give no allele-specific expression (it needs known heterozygous sites)",
+            vcf.display()
+        )
+    })
+}
+
 fn contig_het_phasing(set: &VcfVariantSet, chrom: &str) -> ContigHetPhasing {
     let unphased = set.unphased_het_by_chrom.get(chrom);
     let mut out = ContigHetPhasing {
         unphased: unphased.cloned().unwrap_or_default(),
         phase_sets: (set.phase_set_by_chrom.get(chrom).cloned()).unwrap_or_default(),
         second_alts: Vec::new(),
+        ungenotyped: (set.ungenotyped_by_chrom.get(chrom).cloned()).unwrap_or_default(),
     };
     out.unphased.sort_unstable();
     out.unphased.dedup();
@@ -190,6 +208,7 @@ pub fn set_het_phasing(index: &mut VariantSplicedIndex, phasing: HetPhasing) {
             chr.unphased_het_snps = p.unphased;
             chr.het_phase_sets = p.phase_sets;
             chr.het_second_alts = p.second_alts;
+            chr.ungenotyped_snps = p.ungenotyped;
         }
     }
 }
@@ -197,6 +216,11 @@ pub fn set_het_phasing(index: &mut VariantSplicedIndex, phasing: HetPhasing) {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
+
+    use pulsar_core::aligner::{AlignConfig, PairedStreamState, align_paired_batch};
+    use pulsar_core::quant::{GeneFragmentCounts, GeneQuantIndex, QuantTranscript};
+    use pulsar_core::seq::PackedRead2Bit;
+    use pulsar_core::splicing::SpliceStrand;
 
     use super::*;
 
@@ -221,6 +245,90 @@ mod tests {
         let out = load_snps(&p, &map, &contigs);
         std::fs::remove_file(&p).unwrap();
         out
+    }
+
+    /// `(H1, H2)` fragments of a gene whose SNP is `rows` in a VCF with `columns`, from 40 pairs of
+    /// which 30 carry the ALT, and their alignments.
+    fn gene_ase(name: &str, columns: &str, row: &str) -> ((u32, u32), String) {
+        let mut lcg = 7u32;
+        let seq: Vec<u8> = (0..1_200)
+            .map(|_| {
+                lcg = lcg.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                b"ACGT"[(lcg >> 16) as usize & 3]
+            })
+            .collect();
+        let alt = if seq[500] == b'A' { b'C' } else { b'A' };
+        let row = row
+            .replace("REF", &char::from(seq[500]).to_string())
+            .replace("ALT", &char::from(alt).to_string());
+        let p = std::env::temp_dir().join(format!("pulsar_{name}_{}.vcf", std::process::id()));
+        std::fs::write(&p, format!("##fileformat=VCFv4.2\n{columns}\n{row}\n")).unwrap();
+        let contigs = [IndexContig {
+            name: "c".into(),
+            seq: seq.clone(),
+        }];
+        let map = std::iter::once(("c".to_owned(), 0u8)).collect();
+        let (snps, phasing) = load_snps(&p, &map, &contigs).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(snps.len(), 1);
+        let mut index = VariantSplicedIndex::build(&contigs, &snps, &[]);
+        set_het_phasing(&mut index, phasing);
+        let mut alt_hap = seq.clone();
+        alt_hap[500] = alt;
+        let pairs: Vec<_> = (0..40)
+            .map(|i| {
+                let hap = if i % 4 < 3 { &alt_hap } else { &seq };
+                let read = |at: usize| PackedRead2Bit::from_ascii(&hap[at..at + 100], &[b'I'; 100]);
+                (read(410 + 2 * i), read(620 + i).revcomp())
+            })
+            .collect();
+        let cfg = AlignConfig::default();
+        let mut mates = Vec::new();
+        PairedStreamState::align_chunk(&index, &pairs, &cfg, &mut mates);
+        let summary = align_paired_batch(&index, &pairs, &cfg);
+        let genes = GeneQuantIndex::build(
+            1,
+            &[QuantTranscript {
+                transcript_id: "T".into(),
+                gene_id: "G".into(),
+                gene_name: "G".into(),
+                chrom_id: 0,
+                strand: SpliceStrand::Forward,
+                exons: vec![(300, 1_000)],
+            }],
+        );
+        let gene = &genes.quantify_counts(GeneFragmentCounts::default(), &summary)[0];
+        ((gene.h1_alt_count, gene.h2_ref_count), format!("{mates:?}"))
+    }
+
+    /// QR3: a VCF without genotypes names variants, not the sample's hets: it makes no ASE. The
+    /// reads align to it as to an unphased het.
+    #[test]
+    fn site_only_vcf_gives_no_ase_and_the_same_alignments() {
+        let site = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        let row = "c\t501\t.\tREF\tALT\t50\tPASS\t.";
+        let (none, mates) = gene_ase("siteonly", site, row);
+        assert_eq!(none, (0, 0));
+        let (het, het_mates) = gene_ase(
+            "genotyped",
+            &format!("{site}\tFORMAT\tS"),
+            &format!("{row}\tGT\t0/1"),
+        );
+        assert!(het.0 + het.1 >= 35 && het.0.abs_diff(het.1) > 10, "{het:?}");
+        assert_eq!(mates, het_mates);
+    }
+
+    #[test]
+    fn site_only_warning_counts_the_sites_once() {
+        let chrom = |ungenotyped: &[u32]| ContigHetPhasing {
+            unphased: vec![1, 2, 3],
+            ungenotyped: ungenotyped.to_vec(),
+            ..ContigHetPhasing::default()
+        };
+        let vcf = Path::new("x.vcf");
+        assert_eq!(site_only_warning(vcf, &[(0, chrom(&[]))]), None);
+        let msg = site_only_warning(vcf, &[(0, chrom(&[1, 2])), (1, chrom(&[3]))]).unwrap();
+        assert!(msg.starts_with("warning: VCF x.vcf: 3 SNP sites have no genotype"));
     }
 
     #[test]

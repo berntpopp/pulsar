@@ -191,6 +191,8 @@ pub struct IndexedChrom {
     /// Sorted `(pos_0b, base)` second ALT of `1/2` het SNPs, carried by the haplotype opposite to
     /// the one of `alt_bases`; set with the phasing, read by ASE only.
     pub het_second_alts: Vec<(u32, u8)>,
+    /// Sorted sites from `--vcf` rows without a genotype: index alleles, but no known hets, so no ASE.
+    pub ungenotyped_snps: Vec<u32>,
     /// Sorted half-open `[start, end)` runs of non-ACGT/N bases in `ref_seq`.
     pub n_runs: Vec<(u32, u32)>,
     /// `GA4GH` `@SQ DS:` curie stored in the `.pidx` metadata; `None` = compute from `ref_seq`.
@@ -678,6 +680,7 @@ fn try_build_indexed_chroms(
                 unphased_het_snps: Vec::new(),
                 het_phase_sets: Vec::new(),
                 het_second_alts: Vec::new(),
+                ungenotyped_snps: Vec::new(),
                 n_runs,
                 sq_curie: None,
             }

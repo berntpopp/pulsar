@@ -4,18 +4,28 @@
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord, extract_hq_base, is_near_sj};
+use crate::short_vcf_span::{TrustedSpans, distinguishing_span};
 use crate::stats::exact_beta_binomial_two_sided_p;
 
 /// Maximum short-read CIGAR indel length emitted in `--out-vcf`.
 const MAX_SR_INDEL_LEN: usize = 15;
 /// Minimum distance (bp) from aligned read ends to avoid soft-clip boundary indel artifacts.
-const INDEL_END_MARGIN: usize = 4;
+pub(crate) const INDEL_END_MARGIN: usize = 4;
 /// Clustered same-strand ADAR hyper-editing: every member of a run of `>= 3` calls within 100 bp.
 const ADAR_CLUSTER_WINDOW: u32 = 100;
 const ADAR_CLUSTER_MIN: usize = 3;
 
 /// Left-normalized short-read indel key `(chrom_id, pos_0b, ref_allele, alt_allele)`.
 pub(crate) type SrIndelKey = (u8, u32, Vec<u8>, Vec<u8>);
+
+/// The gaps of one mate.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MateIndels {
+    pub keys: Vec<SrIndelKey>,
+    /// Genomic `[start, end)` of gaps that give no key: too long, near a read end or a junction, or
+    /// with a low-quality inserted base.
+    pub unresolved: Vec<(u32, u32)>,
+}
 
 /// Tan et al. (2015) parsimony VCF left-normalization of an indel against `ref_seq`.
 #[must_use]
@@ -66,7 +76,7 @@ pub(crate) fn extract_mate_indels(
     mate: &MateAlignment,
     (oriented, qual): (&PackedRead2Bit, &[u8]),
     cfg: &ShortVcfConfig,
-    out: &mut Vec<SrIndelKey>,
+    out: &mut MateIndels,
 ) {
     let (indels, n_ind) = mate.indels_u16();
     let read_len = usize::from(oriented.len).min(MAX_PACKED_READ_LEN);
@@ -104,7 +114,10 @@ pub(crate) fn extract_mate_indels(
                         cfg.min_base_qual,
                     )
                 {
-                    out.push(key);
+                    out.keys.push(key);
+                } else {
+                    let del = if delta < 0 { 0 } else { delta.unsigned_abs() };
+                    out.unresolved.push((g_pos, g_pos + u32::from(del)));
                 }
                 if delta < 0 {
                     r_pos = (r_pos + len).min(r_end);
@@ -161,85 +174,26 @@ fn build_normalized_mate_indel(
     Some((mate.chrom_id, norm_pos, nr, na))
 }
 
-/// Deduplicate `pair_indels` and accumulate `(alt_fragments, fragments_counted_at_probe)`.
+/// Deduplicate `pair_indels` and accumulate `(alt_fragments, those counted as spanning)`.
 pub(crate) fn record_pair_indels(
-    indel_counts: &mut std::collections::BTreeMap<SrIndelKey, (u32, u32)>,
-    mut pair_indels: Vec<SrIndelKey>,
-    m1: (u8, &[(u32, u8, u8)]),
-    m2: (u8, &[(u32, u8, u8)]),
+    indel_counts: &mut std::collections::BTreeMap<SrIndelKey, (u32, i32)>,
+    mates: [&[SrIndelKey]; 2],
+    chroms: &[IndexedChrom],
+    spans: &[(u8, TrustedSpans); 2],
 ) {
+    let mut pair_indels = mates.concat();
     pair_indels.sort_unstable();
     pair_indels.dedup();
     for key in pair_indels {
-        let probe = if key.2.len() > key.3.len() {
-            key.1.saturating_add(1)
-        } else {
-            key.1
+        let Some(chr) = chroms.get(usize::from(key.0)) else {
+            continue;
         };
-        let ov = u32::from(fragment_counted_at(m1, m2, (key.0, probe)));
+        let at = distinguishing_span(&chr.ref_seq, &key);
+        let same = spans.iter().filter(|s| s.0 == key.0);
+        let counted: i32 = same.map(|(_, s)| s.over(at)).sum();
         let e = indel_counts.entry(key).or_insert((0, 0));
-        (e.0, e.1) = (e.0 + 1, e.1 + ov);
+        (e.0, e.1) = (e.0 + 1, e.1 + counted);
     }
-}
-
-/// Return `true` iff a fragment whose deduplicated mate bases are `(s1, s2)` emitted an HQ base
-/// count (ref or non-ref) at `(chrom_id, probe_pos)`.
-fn fragment_counted_at(
-    (cid1, s1): (u8, &[(u32, u8, u8)]),
-    (cid2, s2): (u8, &[(u32, u8, u8)]),
-    (chrom_id, probe_pos): (u8, u32),
-) -> bool {
-    let find = |cid: u8, s: &[(u32, u8, u8)]| {
-        (cid == chrom_id)
-            .then(|| {
-                s.binary_search_by_key(&probe_pos, |x| x.0)
-                    .ok()
-                    .map(|i| (s[i].1, s[i].2))
-            })
-            .flatten()
-    };
-    match (find(cid1, s1), find(cid2, s2)) {
-        (Some((b1, q1)), Some((b2, q2))) => {
-            b1 == b2 || q1 >= q2.saturating_add(10) || q2 >= q1.saturating_add(10)
-        }
-        (Some(_), None) | (None, Some(_)) => true,
-        (None, None) => false,
-    }
-}
-
-/// Build a genotyped short-read indel VCF record (`#380`) when it passes depth/ALT/GQ gates.
-/// `ref_d` and `alt_d` are the ref and non-ref HQ base depths at `pos + 1` (deletions) or `pos`
-/// (insertions); `overlap_c` is the subset of `alt_c` fragments that emitted a base count there
-/// (e.g. left-normalized deletions whose original CIGAR aligned across `pos + 1`, or insertions
-/// whose anchor base passed HQ).
-pub(crate) fn build_sr_indel_record(
-    key: &SrIndelKey,
-    (alt_c, overlap_c): (u32, u32),
-    (ref_d, alt_d): (i64, u32),
-    cfg: &ShortVcfConfig,
-) -> Option<ShortVcfRecord> {
-    let probe_depth = u32::try_from(ref_d.max(0))
-        .unwrap_or(u32::MAX)
-        .saturating_add(alt_d);
-    let ref_c = probe_depth.saturating_sub(overlap_c);
-    let dp = ref_c.saturating_add(alt_c);
-    let (gt, gq, pl) = crate::short_vcf::compute_diploid_genotype_likelihoods(ref_c, alt_c);
-    if dp < cfg.min_depth
-        || alt_c < cfg.min_alt_count
-        || !matches!(gt, GenotypeCall::Het | GenotypeCall::HomAlt)
-        || gq < cfg.min_gq
-    {
-        return None;
-    }
-    let (&rb, &ab) = (key.2.first()?, key.3.first()?);
-    let mut rec = ShortVcfRecord::new(
-        (key.0, key.1, rb, ab),
-        (ref_c, alt_c, dp),
-        (gt, gq, pl),
-        false,
-    );
-    (rec.ref_allele, rec.alt_allele) = (key.2.clone(), key.3.clone());
-    Some(rec)
 }
 
 /// Non-destructively annotate high-specificity APOBEC / ADAR RNA-editing calls (`FILTER=RNA_EDIT`,
@@ -249,7 +203,7 @@ pub(crate) fn build_sr_indel_record(
 pub(crate) fn flag_chrom_rna_editing(chr: &IndexedChrom, records: &mut [ShortVcfRecord]) {
     let candidate = |r: &ShortVcfRecord| {
         let snv = r.ref_allele.is_empty() && r.second_alt.is_none();
-        (r.gt == GenotypeCall::Het && snv && !r.is_target_site).then(|| {
+        (r.gt == GenotypeCall::Het && !r.is_low_gq && snv && !r.is_target_site).then(|| {
             (
                 r.ref_base.to_ascii_uppercase(),
                 r.alt_base.to_ascii_uppercase(),
@@ -424,7 +378,7 @@ mod tests {
             AlignedSpan::new(5, 45, 38),
         );
         (mate.indel_r_pos, mate.indel_delta) = (0, 2);
-        let mut out = Vec::new();
+        let mut out = MateIndels::default();
         extract_mate_indels(
             chr,
             &mate,
@@ -432,7 +386,7 @@ mod tests {
             &ShortVcfConfig::default(),
             &mut out,
         );
-        assert_eq!(out, Vec::<SrIndelKey>::new());
+        assert_eq!(out, MateIndels::default());
         (mate.indel_r_pos, mate.indel_delta) = (12, 2);
         extract_mate_indels(
             chr,
@@ -441,8 +395,9 @@ mod tests {
             &ShortVcfConfig::default(),
             &mut out,
         );
-        assert_eq!(out.len(), 1);
-        assert_eq!((out[0].0, out[0].2.len(), out[0].3.len()), (0, 3, 1));
+        assert_eq!((out.keys.len(), out.unresolved.len()), (1, 0));
+        let k = &out.keys[0];
+        assert_eq!((k.0, k.2.len(), k.3.len()), (0, 3, 1));
     }
 
     #[test]

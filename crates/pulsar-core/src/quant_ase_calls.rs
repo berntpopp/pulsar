@@ -65,7 +65,8 @@ impl GeneQuantIndex {
                 .any(|&g| self.genes[g as usize].strand != safe_strand)
     }
 
-    /// Unphased (`0/1`) ASE sites from inline-genotyper het SNV calls, editing-pattern sites dropped
+    /// Unphased (`0/1`) ASE sites from inline-genotyper het SNV calls, `LowGQ` and editing-pattern
+    /// sites dropped
     /// (`index` gives the reference context of each site).
     #[must_use]
     pub fn ase_calls_from_genotyper(
@@ -83,6 +84,7 @@ impl GeneQuantIndex {
             .filter(|r| {
                 let second = r.second_alt.iter().flat_map(|b| b.allele.iter().copied());
                 r.ref_allele.is_empty()
+                    && !r.is_low_gq // perhaps homozygous
                     && !(std::iter::once(r.alt_base).chain(second))
                         .any(|alt| self.is_editing_pattern(r, alt, seq(r.chrom_id)))
             })
@@ -155,6 +157,7 @@ mod tests {
             ref_allele: Vec::new(),
             alt_allele: Vec::new(),
             is_rna_edit: false,
+            is_low_gq: false,
             second_alt: None,
         }
     }
@@ -293,6 +296,12 @@ mod tests {
         assert_eq!(calls[0].phased_h1_h2_counts(), Some((30, 12, None)));
         assert_eq!(calls[0].ref_allele, b"G");
         assert_eq!(run(tri(b'A', b'C', b'G')).len(), 0); // A>G on a + gene
+        // An uncertain genotype may be homozygous: no ASE evidence.
+        let unsure = ShortVcfRecord {
+            is_low_gq: true,
+            ..tri(b'C', b'A', b'G')
+        };
+        assert_eq!(run(unsure).len(), 0);
     }
 
     /// No gene covers these sites, so a WCA match would drop them: contig start / end (no flank),

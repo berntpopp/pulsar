@@ -41,8 +41,22 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   be soft-clipped.
 
 ## Variant Calling & Phasing
-- **Short-read indels capped at `1..=15 bp` (`#380`):** Indels `> 15 bp`,
-  complex MNVs, and structural variants are not emitted by `--out-vcf`.
+- **Short-read indels (`#380`):** `--out-vcf` finds deletions of `1–15 bp` and
+  insertions of `1–12 bp`. The aligner soft-clips most reads with a longer
+  insertion: at `40x`, `280` of `280` simulated heterozygous insertions of
+  `6–12 bp` were called, but at most `2` of `120` of `13–15 bp`. Longer indels,
+  complex MNVs and structural variants are not emitted.
+- **`FILTER=LowGQ` in `--out-vcf`:** The row has a `GQ` below `20`. At a site
+  outside `--vcf` an ALT is certain there, but not the genotype. Keep only `PASS`
+  rows for a confident call set.
+- **Contaminated sites:** The genotype model expects few errors. If a third base
+  has about `1/8` or more of the reads, a homozygous SNV can become `1/2`,
+  mostly `LowGQ`. In simulations with `10 %` such reads at `15–40x`, `8 %` of the
+  homozygous SNVs were a `PASS` `1/2`. Homopolymers where `10 %` of the reads
+  slip gave a false `PASS` indel at up to `3 %` of the tracts, none at `5 %`.
+- **Fuzzy gap placement:** A read whose sequencing error moves the gap inside a
+  repeat counts against the indel. Below `20x` this can lower a homozygous
+  indel to `LowGQ`.
 - **ONT homopolymer indels suppressed by default (`#381`):** `--preset hifi`
   calls homopolymer indels (`allow_homopolymer_indels = true`), whereas
   `--preset ont-cdna` and `--preset ont-drna` suppress homopolymer indels to
