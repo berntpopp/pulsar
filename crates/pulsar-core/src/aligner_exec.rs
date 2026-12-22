@@ -29,17 +29,18 @@ use crate::seq::{
     BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_fragment_sort_key,
 };
 use crate::short_vcf::ShortVcfRecord;
+mod pairing;
 mod seed_hits;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, Fraser2JaccardRow, HaplotypeTag, OutriggerEventSummary,
     PackedJunctionKey, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, reduce_splice_shards,
 };
+use pairing::{is_concordant_pair, resolve_discordant_mates, try_reanchor_mate};
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
 /// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
 pub const MAX_SEED_OCCURRENCES: usize = 32;
-const DISCORDANT_PAIR_PENALTY: u16 = 12;
 const STREAM_MERGE_PARTS: u64 = 64; // streaming splice accumulator key partitions, merged in parallel
 
 pub use crate::config::AlignConfig;
@@ -422,44 +423,6 @@ fn align_fragment_pair(
         (a.nh, b.nh) = (nh, nh);
     }
     (m1, m2)
-}
-
-fn try_reanchor_mate(
-    index: &VariantSplicedIndex,
-    anchor: &MateAlignment,
-    mate_read: (&PackedRead2Bit, bool),
-    cur: &MateAlignment,
-    cfg: &AlignConfig,
-) -> Option<MateAlignment> {
-    (cur.nh > 1 && anchor.nh == 1)
-        .then(|| rescue_mate_near_anchor(index, anchor, mate_read, cfg))
-        .flatten()
-        .filter(|m| cmp_mate_quality(m, cur).is_le() && is_concordant_pair(anchor, m, cfg))
-}
-
-fn resolve_discordant_mates(
-    index: &VariantSplicedIndex,
-    (r1, r2): ((&PackedRead2Bit, bool), (&PackedRead2Bit, bool)),
-    (m1_out, m2_out): (&mut Option<MateAlignment>, &mut Option<MateAlignment>),
-    (a, b): &(MateAlignment, MateAlignment),
-    cfg: &AlignConfig,
-) {
-    let r2_near_a = rescue_mate_near_anchor(index, a, r2, cfg);
-    let r1_near_b = rescue_mate_near_anchor(index, b, r1, cfg);
-    let (ea, eb) = (u16::from(a.edit_distance), u16::from(b.edit_distance));
-    let single_cost = ea.min(eb) + DISCORDANT_PAIR_PENALTY;
-    let cost_a = r2_near_a.map_or(u16::MAX, |m| ea + u16::from(m.edit_distance));
-    let cost_b = r1_near_b.map_or(u16::MAX, |m| u16::from(m.edit_distance) + eb);
-    if r2_near_a.is_some() && cost_a <= cost_b && cost_a <= single_cost {
-        *m2_out = r2_near_a;
-    } else if r1_near_b.is_some() && cost_b < cost_a && cost_b <= single_cost {
-        *m1_out = r1_near_b;
-    }
-}
-
-#[inline]
-fn is_concordant_pair(a: &MateAlignment, b: &MateAlignment, cfg: &AlignConfig) -> bool {
-    a.is_proper_pair_with_max(b, cfg.max_intron_len as usize)
 }
 
 fn record_fragment_into_shard(

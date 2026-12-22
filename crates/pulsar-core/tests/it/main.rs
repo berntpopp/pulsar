@@ -8,6 +8,7 @@ mod long_seed;
 mod micro_exon_skip;
 mod noncanonical;
 mod novel_site;
+mod pair_placement;
 mod phasing_in_place;
 mod phasing_indel;
 mod pseudoexon;
