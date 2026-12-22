@@ -406,7 +406,7 @@ fn align_fragment_pair(
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let t1 = align_single_mate(index, r1, None, cfg, scratch);
     if r2.len == 0 {
-        let mut m1 = t1.best;
+        let mut m1 = t1.finish(&index.chroms);
         finish_mate(index, r1, &mut m1);
         return (m1, None);
     }

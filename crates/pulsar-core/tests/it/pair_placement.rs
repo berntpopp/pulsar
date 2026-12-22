@@ -384,3 +384,74 @@ fn middle_exon_of_a_chained_junction_is_counted_up_to_its_end() {
         }
     }
 }
+
+/// R2 is the unique mate; R1 fits two places 1 kb apart before it, both within a fragment's reach.
+/// It is two loci, reported next to its mate, on either side of it.
+#[test]
+fn of_two_copies_within_reach_the_one_next_to_the_mate_is_reported() {
+    let mut a = random_seq(41, 20_000);
+    let copy = a[6_000..6_100].to_vec();
+    a[7_000..7_100].copy_from_slice(&copy);
+    let idx = build(&[&a], &[], &[]);
+    for (mate, want) in [(7_200, 7_000), (6_200, 6_000), (5_800, 6_000)] {
+        let other = &a[mate..mate + 100];
+        let (r1, r2) = if mate > want {
+            (&copy[..], other)
+        } else {
+            (other, &copy[..])
+        };
+        let (m1, m2) = align(&idx, r1, r2, &AlignConfig::default());
+        let (m, o) = if mate > want { (m1, m2) } else { (m2, m1) };
+        assert_eq!(o.unwrap().start_pos() as usize, mate);
+        let m = m.unwrap();
+        // Behind a mate at 6 200 only the first copy makes a pair.
+        let nh = if mate == 6_200 { 1 } else { 2 };
+        assert_eq!((m.start_pos() as usize, m.nh), (want, nh), "mate at {mate}");
+    }
+}
+
+/// Without annotation an exon end that fits two exon copies goes to the nearer one, on both sides: a
+/// tandem copy of the gene is no reason for an intron across it.
+#[test]
+fn of_two_equal_novel_partners_the_shorter_intron_is_taken() {
+    let (mut a, none) = (random_seq(43, 40_000), PackedRead2Bit::from_ascii(&[], &[]));
+    let exon = a[20_000..20_100].to_vec();
+    for p in [14_000, 25_000] {
+        a[p..p + 100].copy_from_slice(&exon);
+    }
+    for (s, e) in [(14_000, 14_100), (20_000, 20_100), (25_000, 25_100)] {
+        a[s - 2..s].copy_from_slice(b"AG");
+        a[e..e + 2].copy_from_slice(b"GT");
+    }
+    a[22_998..23_000].copy_from_slice(b"AG"); // the exon at 23 000 follows two of the copies
+    a[17_000..17_002].copy_from_slice(b"GT"); // the exon up to 17 000 precedes two
+    let idx = build(&[&a], &[], &[]);
+    for n in [20, 30, 40] {
+        let left = [&exon[100 - n..], &a[23_000..23_100 - n]].concat();
+        let right = [&a[16_900 + n..17_000], &exon[..n]].concat();
+        for (read, want) in [(left, (20_100, 23_000)), (right, (17_000, 20_000))] {
+            let m = align_pair_mates(&idx, &pack(&read), &none, &AlignConfig::default()).0;
+            let m = m.unwrap();
+            let got = (m.junctions[0].donor_pos, m.junctions[0].acceptor_pos);
+            assert_eq!((m.junc_cnt, got), (1, want), "{n} bp: {:?}", blocks(&m));
+        }
+    }
+}
+
+/// Up to 5 bp at a read end that fit two exons by chance say nothing about the locus: the rest of the
+/// read and its mate lie in one place. From 6 bp on, and for copies of an exon, there are two loci.
+#[test]
+fn a_short_end_that_fits_two_exons_is_one_locus() {
+    for strand in [SpliceStrand::Forward, SpliceStrand::Reverse] {
+        for (n, shared) in (3..=8).flat_map(|n| [(n, n), (n, 40)]) {
+            let (s, idx) = exclusive_exons((7_000, 9_000, 121), shared, 12_000, strand);
+            let r2 = [&s[7_121 - n..7_121], &s[12_000..12_100 - n]].concat();
+            let (m1, m2) = align(&idx, &s[3_050..3_150], &r2, &AlignConfig::default());
+            let (m1, m2) = (m1.unwrap(), m2.unwrap());
+            let what = format!("{n} of {shared} bp, {strand:?}");
+            assert_eq!((m1.junc_cnt, m2.junc_cnt, m2.nm()), (0, 1, 0), "{what}");
+            let nh = if n <= 5 && shared == n { 1 } else { 2 };
+            assert_eq!((m1.nh, m2.nh), (nh, nh), "{what}");
+        }
+    }
+}

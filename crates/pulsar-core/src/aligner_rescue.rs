@@ -382,9 +382,13 @@ fn commit_denovo_hit(
             0
         };
         let qual = overhang_qual(len, hit.edits) - nc_rank;
-        if best.is_none_or(|(bq, _)| qual > bq) {
-            // `#365`: exact strict-canonical (penalty 2) ties a 1-mismatch annotated overhang
-            hit.penalty = pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2);
+        // `#365`: exact strict-canonical (penalty 2) ties a 1-mismatch annotated overhang
+        hit.penalty = pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2);
+        // Two partners that fit alike, say in two copies of a gene: the shorter intron.
+        let nearer = |h: &OverhangHit| {
+            h.penalty == hit.penalty && h.junc.1 - h.junc.0 > hit.junc.1 - hit.junc.0
+        };
+        if best.is_none_or(|(bq, h)| qual > bq || (qual == bq && nearer(&h))) {
             *best = Some((qual, hit));
         }
     }
