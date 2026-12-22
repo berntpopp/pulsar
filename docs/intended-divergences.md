@@ -8,6 +8,76 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
+## Unreleased (vs `v0.24.1`)
+
+All deltas below were measured on simulated data unless stated otherwise.
+
+### 1. Gene ASE counts each fragment once per gene and phase set
+- **Affected outputs:** `--out-counts` ASE columns with `--vcf` or `--ase-from-calls`.
+- **Rationale:** Sites at least `300 bp` apart were summed, so a fragment over
+  two exons counted twice (60/40 read as 120/80); the allele was inferred from
+  the fragment's ALT hit count, so unphased hets in trans cancelled and `N` or a
+  third base counted as REF. Each fragment now gives one majority vote per gene
+  and phase set from the bases it carries (Phred `>= 20`).
+- **Measured delta:** dispersion of null counts `1.23 -> 1.02` (binomial = 1).
+
+### 2. Short-read `--out-vcf`: multi-allelic records, editing clusters, REF check
+- **Affected outputs:** `--out-vcf`; ASE with a `--vcf` of another genome build.
+- **Rationale:** A compound het was written as `1/1`, two indels at one position
+  as two `1/1` records. Sites whose second ALT has at least `3` fragments are now
+  genotyped over three alleles (`GT 1/2`). `--vcf` sites without a read are no
+  longer written. `RNA_EDIT` needs three heterozygous same-type calls within
+  `100 bp`. `--vcf` SNPs whose REF differs from the FASTA are skipped with a
+  warning; if more than half differ the run stops.
+
+### 3. `--out-dog` windows and `--out-qc` insert size
+- **Rationale:** Read-through windows end at the contig end. Annotated introns
+  between the mates are subtracted from the insert size.
+
+### 4. Short-read alignment: skipped micro-exons, mate placement, `NH`, `NM`
+- **Affected outputs:** SAM/BAM/PCRM, splice table, counts, VCF. Golden: 5 records
+  of `sr.sam`.
+- **Rationale:** Unannotated skipping of a `3–7 bp` exon was forced into the
+  inclusion isoform; a diverged copy on the wrong side could replace an exact
+  mate; copies ending `1–16 bp` past a junction counted as two loci; `CIGAR`, `NM`
+  and `AS` disagreed next to some junctions.
+- **Measured delta:** skip reads found, of 990 per exon size: `0 -> 990` at
+  `3–5 bp`, `207 -> 990` at `6 bp`. Records inconsistent with the reference in a
+  stress test: `1573 -> 0` of 5863. False `NH = 2` records in 60k pairs: `206 -> 4`
+  (`2x100`), `270 -> 2` (`2x150`).
+
+### 5. Short reads `> 192 bp` keep their indels
+- **Affected outputs:** SAM/BAM and everything derived from tiled reads.
+- **Rationale:** Tiles were stitched without the indel between them.
+- **Measured delta:** `512 / 600 / 800 bp` reads with one deletion that lost it:
+  `86 / 231 / 671 -> 0` of 2000.
+
+### 6. Long reads: locus windows, terminal overhangs, homozygous calls
+- **Affected outputs:** long-read SAM, phased VCF, ASJ. Golden: `ont_cdna.vcf`,
+  `hifi.sam`, `hifi.vcf`, `hifi.asj.tsv`.
+- **Rationale:** Locus windows grow along genes above `500 kb`; terminal overhangs
+  are clipped where they stop aligning; homozygous SNVs and indels are called by
+  likelihood instead of requiring an error-free pileup, also without a known
+  strand; allele probes ignore nearby reference copies of the ALT context;
+  indels at one position are ordered by allele; unmapped reads without bases
+  have `*` as `SEQ`.
+- **Measured delta:** exons aligned in genes of `0.5 / 1 / 2 Mb`, with GTF:
+  `.80 / .75 / .55 -> 1.00`. 20 homozygous SNVs with `1 %` read error at
+  `30 / 300 / 1500` reads: `15 / 10 / 1 -> 16 / 16 / 16` called.
+
+### 7. `splice-screen` and `outrider`: outliers no longer hide in their own model
+- **Affected outputs:** `splice-screen` table (`p_value`, FDR, ranks, calls),
+  `.samples.tsv` (new last column `tested`, new `qc` values); `outrider` calls and
+  `.aberrant.tsv` in cohorts with a failed or empty sample. `outrider` with fewer
+  than `25` samples is an error. Golden: `cohort.splice_screen*.tsv`.
+- **Rationale:** The fit contained the tested cell and the failed sample, so a
+  private junction or a failed library raised its own expectation and was
+  reported as normal.
+- **Measured delta:** the two planted outliers of the golden cohort: `p = 1.0 ->
+  5.7e-23` and `1.9e-23`. The cohort numbers in
+  [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md) come from the
+  old null.
+
 ## Release `v0.24.1` (vs `v0.24.0`)
 
 ### 1. Exact short-read indel `ref_count` across left-normalized deletions and adjacent SNPs (`#380`)
@@ -57,6 +127,8 @@ biological/mathematical rationale and measured metric delta.
 - **Rationale:** RNA-seq germline variant callers suffer false positives from
   clustered ADAR (`A>G` / `T>C`) editing and APOBEC1 (`WCA` / `UAG`) editing.
   `v0.24.0` tags clustered `>= 3` same-strand `A>G`/`T>C` sites within `100 bp`
+  (as implemented: within `100 bp` on either side, any genotype; corrected in the
+  unreleased section above)
   and skewed canonical `WCA`/`UAG` sites (`AF < 0.30`, `n >= 20`, two-sided
   `BetaBin(n, 0.5, 0.005) p < 1e-4`) with `FILTER=RNA_EDIT` while preserving all
   records, never tagging `--vcf` target sites or indels.

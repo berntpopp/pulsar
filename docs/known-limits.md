@@ -1,13 +1,13 @@
-# Known Limits (`v0.24.1`)
+# Known Limits
 
 Plain-English ledger of what PULSAR currently leaves out, restricts, or handles
 imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 
 ## Alignment & Indexing
-- **Maximum short-read length (`<= 192 bp` for bitplane fast path):** Reads
-  longer than `192 bp` (e.g., `2x250 bp` MiSeq) fall back cleanly to the
-  non-bitplane path, except `--ase-from-calls` without `--vcf` which rejects
-  reads `> 192 bp`.
+- **Short reads `> 192 bp`:** Aligned in overlapping `192 bp` tiles and stitched
+  (tested to `2000 bp`). A stitched mate holds at most two indels and six exon
+  blocks; what lies beyond is soft-clipped. `--ase-from-calls` without `--vcf`
+  rejects reads `> 192 bp`.
 - **Single-sample `--vcf` indexing:** `--vcf` loads diploid alternate bases for
   one sample (`--vcf-sample`) into a sparse `(pos_0b, alt_base)` index (`~27 MB`
   for `GRCh38` + `HG002`). Multi-sample pangenome / population-AF graphs are not
@@ -15,6 +15,22 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Unannotated novel micro-exons (`< 12 bp`):** Annotated middle micro-exons
   down to `3 bp` are rescued (`#393`), but *unannotated* de novo micro-exons
   shorter than the seed length remain unrescued.
+- **Micro-exon skipping:** Unannotated skipping of an annotated exon needs at
+  least `8` exact bases on both sides of the junction. Junctions of exons
+  shorter than the minimum anchor (`5 bp`) are aligned but not counted, so a
+  partial skip of a `3–4 bp` exon looks complete in the splice table.
+- **Reference size:** At most `255` contigs, `3.355 Gbp` and `1,310,720` distinct
+  exon-junction windows from the GTF; more is an error. `--primary-only` drops
+  contigs named with `_`, `HLA-` or `EBV` and keeps scaffolds named like
+  `KI270728.1`.
+- **Read order without a GTF:** Junctions learned from earlier reads help later
+  ones, so shuffling the input changes some alignments, splice counts and calls
+  (`1,737` of `100,000` records in a simulation, `8` with `--two-pass`, none with
+  a GTF). The thread count never changes the output.
+- **Long-read reach across introns:** A read is chained in a window of about
+  `500 kb` that grows along the gene. A step to the next exon can span half of
+  `max_intron_len` (`250 kb` by default), or a whole annotated intron; longer
+  unannotated introns end in a soft clip.
 - **Long-read chimeric/poly(A) terminal noise:** `drop_unsupported_terminal_exons`
   (`#379`) removes low-support chimeric terminal exons, but valid very short
   terminal exons (`< 15 bp`) across unannotated non-canonical splice motifs can
@@ -30,19 +46,42 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **RNA editing vs somatic SNVs (`#382`):** `FILTER=RNA_EDIT` targets clustered
   ADAR (`A>G`/`T>C`) and skewed canonical `WCA`/`UAG` APOBEC1 sites. Isolated
   single-site ADAR edits without neighboring edits remain `FILTER=PASS`.
+- **Overlapping variants in `--out-vcf`:** Two ALTs at one position give one
+  multi-allelic record. An SNV opposite a deletion, or overlapping indels that
+  start at different positions, are genotyped separately, without a `*` allele.
+- **Long-read homozygous calls:** `1/1` needs at least `8` informative reads and
+  a likelihood that favours read errors over allele-specific expression. A
+  strongly skewed heterozygote (ALT `0.90–0.95`) can be called `1/1` below about
+  `300` reads. Homozygous transitions that could be RNA editing are withheld
+  below `18` reads, and at any depth inside an editing motif.
 - **RNA-seq variant calling coverage floor:** Germline variants in unexpressed
   or very low-coverage exons (`DP < 8`) cannot be called from RNA-seq alone.
 
 ## Cohort Splicing (`splice-screen`) & Expression (`outrider`)
-- **Minimum cohort size (`N >= 25`):** Cohorts with `< 25` samples are rejected
-  because autoencoder null calibration breaks down; `25 <= N < 100` emits
-  per-sample top-`k` ranks rather than FDR calls (`N >= 100` required for
-  calibrated FDR calls).
+- **Minimum cohort size (`N >= 25`):** `splice-screen` and `outrider` refuse
+  smaller cohorts (reported + panel). With `25 <= N < 100`, `splice-screen`
+  writes per-sample top-`k` ranks, not FDR calls: in simulated cohorts of `25`,
+  p-values around `1e-4` occur about twice as often as expected.
 - **No cross-batch covariate adjustment:** `--panel` samples must match tissue
   and library protocol.
 - **Expression DE hypervariable genes (`#368`):** Block-overlap counting handles
   multi-gene ambiguity cleanly, but extreme dispersion genes in small cohorts
   can still inflate false discoveries if biological replicates are sparse.
+
+- **Private junctions (`splice-screen --null bb-ae`):** A junction used by one
+  sample only is tested against a model fitted without that cell. In simulated
+  cohorts of `25–100` samples with about `100` reads, most private junctions with
+  a usage of `0.3` were called and nearly all from `0.5`; at `0.2` at most about
+  half, at `0.1` none.
+- **Failed samples:** A sample that would take a latent factor for itself is left
+  out of the model and tested against it (named on stderr); at most a quarter of
+  the cohort can be left out.
+- **`splice-screen --null loo-bb`:** Time grows quadratically with the number of
+  samples.
+- **Library-only analysis code:** `causal_splice`, `splicing_gene`,
+  `short_vcf_kinship` and `quant_case_control` are not called by any `pulsar`
+  command and are tested on synthetic data only. Gene models carry no CDS, so
+  the reading frame of a pseudoexon is unknown unless all three frames agree.
 
 ## Containers & Platforms
 - **`.cram` / `.pcrm` format:** PULSAR's `--out-cram` writes its own

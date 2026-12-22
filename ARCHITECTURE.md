@@ -231,7 +231,7 @@ const _: () = assert!(core::mem::size_of::<PulsarHashBucket>() == 64);
 /// - When bits[31..28] != 0xF => Direct HIT:
 ///   [63..58] ( 6b): home_thread_id (bits[8..3] of virtual byte address)
 ///   [57..39] (19b): strobe1_tag    (bijective 54-bit Galois CRC residual of primary 21-mer syncmer)
-///   [38..34] ( 5b): strobe2_tag_or_dist_quant (enables 40-bp randstrobe match OR 1-mask 21-mer MCS fallback!)
+///   [38..34] ( 5b): reserved, always 0 (specified for a strobe2 tag; the implementation has no second strobe)
 ///   [33]     ( 1b): last_in_thread (LF: 1 = terminate probe immediately in this single cache line!)
 ///   [32]     ( 1b): is_revcomp     (RC strand orientation)
 ///   [31..0]  (32b): flat_coord     (< ref_alt_start: GRCh38 | < ref_sj_start: VCF Bubble Window | >= ref_sj_start: Virtual SJ)
@@ -244,11 +244,11 @@ const _: () = assert!(core::mem::size_of::<PulsarHashBucket>() == 64);
 pub struct PulsarHashRecord(pub u64);
 ```
 
-- **1-Cycle AVX-512 Bucket Probe:** Loading 1 `PulsarHashBucket` into `zmm0` via `_mm512_load_si512` and executing `_mm512_cmpeq_epi64_mask(_mm512_and_si512(zmm0, tag_mask), query_tag)` tests **all 8 records in 1 clock cycle**—and if the full 2-strobe gapped seed misses (e.g. inside `strobealign`'s 55-bp upstream splice blind zone!), masking out bits `[38..34]` (`strobe1_only_mask`) on **the exact same already-loaded `zmm0` register** falls back to an exact 21-bp single-syncmer hit in **1 extra ALU cycle and 0 memory loads**!
+- **1-Cycle AVX-512 Bucket Probe:** Loading 1 `PulsarHashBucket` into `zmm0` via `_mm512_load_si512` and executing `_mm512_cmpeq_epi64_mask(_mm512_and_si512(zmm0, tag_mask), query_tag)` tests **all 8 records in 1 clock cycle**. (The two-strobe seed with a single-syncmer fallback on the same register was specified but is not implemented.)
 - **Zero-Explosion Alt & Virtual-SJ Seeding + Liftover Groups:**
   - Isolated SNPs (`<= 3` SNPs per 21-mer, or RY-transition invariant) require no graph explosion; `45–64 bp` local haplotype windows around indels, phased MHC clusters (capped at top $K \le 16$ observed haplotypes), and 350k annotated 80-bp exon-exon junctions are indexed into `[ref_alt_start .. 0xEFFF_FFFF)` using **DRAGMAP's inline `[ALT/SJ HITs] -> [PRI / DUMMY(0) HIT]` liftover groups** so primary and alt alleles share one MAPQ equivalence group without alt-allele MAPQ collapse.
 - **Dense storage (`.pidx` v3, `v0.20.4`):** the buckets above are the logical layout. The resident table stores each bucket's records back to back in chain order plus a `u32` offset per bucket (`3.41 GiB` instead of `8.36 GiB` at 41 % bucket fill). A probe reads the offset pair, then replays the bucket chunking (8 | 7 + 7…) with a masked AVX-512 compare, so hits are identical. Legacy v2 files are converted at load ([`results/v0.21_dense_pidx.md`](results/v0.21_dense_pidx.md)).
-- **Index/FASTA consistency:** the `.pidx` sequence blocks and stored `@SQ` digests assume the FASTA matches the index; only the contig count and lengths are checked at load.
+- **Index/FASTA consistency:** the `.pidx` records contig names, lengths, sequence digests and the identity of the GTF, and a CRC-32 per section; a mismatch or damage is an error at load.
 - **24-Slot Coroutine `_mm_prefetch` Ring Buffer (`MLP = 16`):** Bucket exemplar queries never stall synchronously (`MLP = 1`). Each worker multiplexes 24 active exemplar lookups in a stack `[PrefetchSlot; 24]` state machine, issuing `_mm_prefetch(bucket_ptr, _MM_HINT_T0)` and advancing immediately to `slot + 1` to keep all 10–16 Zen 5 Line Fill Buffers saturated.
 
 #### Layer 3: 64B Dual-Bitplane VCF Reference + Canonical Intron Virtual Splice Windows (`1.80 GB`)

@@ -13,6 +13,8 @@ pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fras
 - **Sample-size tiers:** `N >= 100` (reported + panel) emits FDR calls (`padj <= 0.1`, `|dJ| >= 0.1`, denominator `>= 10`) plus `out.tsv.samples.tsv` (calls per sample, `qc = FAIL` above 50); `25 <= N < 100` emits the top `--top-k` (default `10`) cells per sample by `p` (`rank` column, not calls); `N < 25` is rejected.
 - **`--all`:** Writes every tested cell (`denom >= 10`) with `p_value` and `padj_fdr` without FDR/`|dJ|`/`top-k` cuts (for AUPRC ranking). Outputs ending in `.gz` are gzip-compressed automatically.
 - **Default null (`--null bb-ae`, since v0.23, #363; streamed in v0.24, #377):** FRASER-style beta-binomial denoising autoencoder on Intron-Jaccard ratios (`k >= 20` in ≥ 1 sample and 25 % quantile denominator `>= 10`; latent `q` via Gavish–Donoho + injected-outlier search unless `--latent-q`; per-junction ML `rho`; per-sample BY FDR, or `--fdr-method bh`). Streams 8 samples per batch without materializing a global `J x N` cell table. A cohort where no junction passes the filter returns an error naming `--null loo-bb`.
+  Cells that look unusual are refitted without themselves, so a junction private to one sample can be called.
+- **Sample QC (`out.tsv.samples.tsv`):** columns `sample, calls, qc, tested`; `qc` is `NO_DATA` (no tested cell), `LOW_DATA` (fewer than half the cohort median), `FAIL` (`> 50` calls) or `PASS`. For `NO_DATA` and `LOW_DATA`, zero calls are not evidence of normal splicing.
 - **Legacy null (`--null loo-bb`, v0.22):** Leave-one-out beta-binomial with pooled BH-FDR (~`4.3 GiB` at `N = 100`; `--all` streams in sample batches; rejects `--latent-q` and `--fdr-method`).
 - **Panel samples:** Joined to the background and not reported; must match tissue and library protocol (no cross-batch correction on real cohorts). See [`results/v0.20_splice_screen.md`](../results/v0.20_splice_screen.md) and [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md).
 
@@ -23,6 +25,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 ```
 
 - **Default null (`--null nb-ae`, since v0.22):** Two-sided negative-binomial tail under an in-sample NB denoising autoencoder (Brechtmann 2018). Without `--latent-q`, selects `q` automatically (Gavish–Donoho + injected-outlier search) and writes `out.tsv.latent_q.tsv`.
+- **Cohort size and sample QC:** Needs `N >= 25`. Aberrant samples (`out.tsv.aberrant.tsv`) are found at adjusted `p <= 0.05` whatever `--max-fdr`, `--min-abs-log2fc` or `--all`; samples without reads are always listed there.
 - **Options:** `--null t` (v0.21 Student-`t`, `q = n/5`), `--fdr-method by` (replaces per-sample BH with Benjamini–Yekutieli). See [`results/v0.22_outrider_qsel.md`](../results/v0.22_outrider_qsel.md).
 
 ## Strandedness, Gene Quantification & ASE (`--out-counts`)
@@ -33,7 +36,10 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
   - `--count-multimappers all` (default, count once at primary) vs `unique` (skip `NH > 1` / `MAPQ <= 3` in gene counts and mean fragment length).
 - **Gene ASE (`#370`, short reads, opt-in):**
   - `--ase-overlap best` (default) vs `all` (credit each het site to every overlapping exon's gene).
-  - `--ase-from-calls` (when `--vcf` is not passed): uses inline `0/1` SNV calls as unphased ASE sites, filtering ADAR A-to-I and APOBEC1 `WCA` C-to-U editing patterns (lifts B7 VCF-free ASE precision from `0.594` to `0.800`; rejects reads `> 192 bp` without `--vcf`).
+  - `--ase-from-calls` (when `--vcf` is not passed): uses inline `0/1` and `1/2` SNV calls as unphased ASE sites, filtering ADAR A-to-I and APOBEC1 `WCA` C-to-U editing patterns (lifts B7 VCF-free ASE precision from `0.594` to `0.800`; rejects reads `> 192 bp` without `--vcf`).
+
+  - Each fragment counts once per gene and phase set (`FORMAT/PS`), by the bases (Phred `>= 20`) it carries. Unphased sites are not pooled: the deepest one is used.
+  - `--vcf` must match `--fasta`: SNPs with another REF base are skipped with a warning; more than half of them is an error.
 
 ## Splice Junction & Long-Read Locus Rules (`#365`)
 
@@ -42,11 +48,21 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 
 ## BAM Sorting, Tags & `.pidx` Notes
 
-- **Coordinate-sorted BAM (`SO:coordinate`):** Bounded memory (≤ 1 M read pairs in RAM), gzip-compressed sorted spill runs in `<out>.bam.pulsar-sort.<pid>/` (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with `RetryIo` CephFS `EAGAIN` protection.
+- **Coordinate-sorted BAM (`SO:coordinate`):** Bounded memory (≤ 1 M read pairs in RAM), gzip-compressed sorted spill runs in unlinked temporary files next to the output (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with `RetryIo` CephFS `EAGAIN` protection.
+- **Outputs are complete or absent:** Every output is written to `<out>.partial` and renamed when finished, so a failed run keeps the previous file. A second run writing the same output stops with an error. `.pcrm` uses the same bounded-memory sort as BAM.
 - **SAM/BAM tags:** `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced), and with `--vcf` phased het SNPs `HP:i:1|2` + `PS:i` (WhatsHap/IGV/DeepVariant convention; `--out-cram` stores `HP` without `PS`).
-- **`.pidx` v3 (`v0.20.4+`):** Dense bucket table (`5.24 GB` for `GRCh38` vs `10.55 GB` v2). `--long` skips loading unused short-read 2-bit bitplanes (`-1.55 GB` disk read / `-775 MiB` RAM) and releases search tables before phasing (`-5.19 GiB` on `lr_cdna_full`). Loading verifies `--fasta` by contig count and lengths.
+- **`.pidx` v3 (`v0.20.4+`):** Dense bucket table (`5.24 GB` for `GRCh38` vs `10.55 GB` v2). `--long` skips loading unused short-read 2-bit bitplanes (`-1.55 GB` disk read / `-775 MiB` RAM) and releases search tables before phasing (`-5.19 GiB` on `lr_cdna_full`). Loading verifies the CRC-32 of every section and that the index was built from this `--fasta` (names, lengths, sequence digests) and this `--gtf`; anything else is an error. Indexes from v0.24.1 and earlier load with a warning if their stored `@SQ` digests match the FASTA; without digests they must be rebuilt.
 
 ## RNA Fusion Calling (`--out-fusions`, `#364`, opt-in)
 
 - **Long reads:** Re-aligns non-poly(A/T) soft clips `>= 35 bp` (`MAPQ >= 20`, inter-contig / opposite-strand / `> 500 kb`), clusters within `10 bp` single linkage, emits `SA:Z` + `0x800` supplementary SAM records (without `NM` on supplementaries), and filters mitochondrial partners, paralog continuations (`>= 80 %` 30-bp identity), same-gene/non-splice readthroughs, and promiscuous hubs (`>= 3` partner calls require `>= 5` reads).
 - **Short reads:** Split-read soft clips `>= 25 bp` (`> 200 kb` or inter-contig/opposite-strand, plus split-in-middle unmapped mate rescue) combined with discordant pairs (`<= 100 kb` of breakpoints); same TSV format and filters (`--fusion-min-reads`, default `2`). See [`results/v022_fusion_precision.md`](../results/v022_fusion_precision.md).
+
+## Options, Config & Exit Codes
+
+- **Paths:** An output that is also an input, another output or one of their sidecars (also through a symlink or hard link) is an error before anything is opened. Use `/dev/stdout`, not `-`, for standard output.
+- **Contradictory options are errors:** `--ase-from-calls` excludes `--vcf`; `--vcf-sample` needs `--vcf`; `bench --long` takes no `--index` or `--low-mem`. Gene-count options without `--out-counts` only print a warning.
+- **Config keys:** `align.max_edits` caps the alignment score (an indel costs `1 + length/8`); `0` allows exact alignments only. `align.min_splice_anchor` and `splice_tensor.min_anchor` are one setting; different values are an error.
+- **`--seed`** is recorded in the sidecars only; alignment uses no random numbers.
+- **`pulsar smoke`** exits non-zero when a gate fails, at every scale; `--no-gate` keeps exit code 0. `--quick` never writes under `results/`; use `--output <file>` to keep the JSON.
+- **`pulsar --version --verbose`** also prints the git revision of the build.

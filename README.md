@@ -69,7 +69,7 @@ python3 scripts/fetch_data.py
 
 | Output / Subcommand | Flag | Contents |
 |---|---|---|
-| Index | `pulsar index -o <file.pidx>` | Compact dense `.pidx` v3 seed table + `@SQ` digests + optional GTF metadata |
+| Index | `pulsar index -o <file.pidx>` | Compact dense `.pidx` v3 seed table + `@SQ` digests, checksums and the identity of its FASTA and GTF + optional GTF metadata |
 | Alignments | `-o <file.bam\|.sam\|.pcrm\|.cram>` | Coordinate-sorted BGZF BAM, SAM v1.6, or PULSAR's columnar PCRM container, not HTSlib CRAM (`NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS`) |
 | Gene & exon quant | `--out-counts`, `--out-exon-counts` | Aligned-block gene counts, `TPM`/`CPM`, `H1`/`H2` `ASE`; disjoint-exon base sums |
 | Splicing / IR / DoG | `--out-fraser`, `--out-ir`, `--out-dog` | Intron-Jaccard split/unsplit tables, intron retention, downstream-of-gene readthrough |
