@@ -8,13 +8,13 @@ use std::time::Instant;
 use pulsar_core::aligner::{IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex};
 use pulsar_core::quant::QuantTranscript;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::{ContigView, read_fasta};
+use pulsar_io::fasta::{ContigView, read_fasta_where};
 pub use pulsar_io::fastq::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
 };
 use pulsar_io::ga4gh::{append_sq_curies_meta, format_sam_header_with_rg_and_cl};
 use pulsar_io::gtf::encode_quant_transcripts_meta;
-use pulsar_io::hugepage::{read_pidx_chrom_planes, read_pidx_tables, write_pidx_with_planes};
+use pulsar_io::hugepage::{PidxFile, write_pidx_with_planes};
 use pulsar_io::partial_file::OutputFile;
 use pulsar_io::pidx_meta::{
     FileId, IndexSources, append_index_sources, contig_ids, file_id, variants_id,
@@ -30,6 +30,7 @@ pub mod h9_giab;
 pub mod h9_shard;
 pub mod long_read;
 pub mod mem_report;
+pub mod packed_limit;
 pub mod phasing_eval;
 mod pidx_check;
 pub mod real_data;
@@ -109,10 +110,7 @@ fn load_or_build_spliced_index_inner(
     (primary_only, low_mem, skip_blocks): (bool, bool, bool),
 ) -> Result<LoadedSplicedIndex, EvalError> {
     check_exists(fasta)?;
-    let mut fa_contigs = read_fasta(fasta)?;
-    if primary_only {
-        fa_contigs.retain(|c| is_primary_contig_name(&c.name));
-    }
+    let fa_contigs = read_fasta_where(fasta, |c| !primary_only || is_primary_contig_name(c))?;
     let contigs: Vec<IndexContig> = fa_contigs
         .into_iter()
         .map(|c| IndexContig {
@@ -123,7 +121,11 @@ fn load_or_build_spliced_index_inner(
     let map = build_chrom_lookup(&contigs);
     mem_report::log_rss("after fasta");
     let gtf = gtf.map(|g| (g, &map));
-    let (txs, q_txs, sq_curies, variants) = if let Some(p) = pidx_path {
+    // One handle for all parts, so an index replaced during the load is never mixed with the new one.
+    let pidx = pidx_path
+        .map(|p| PidxFile::open(p).map_err(|e| io_file_err(p, e)))
+        .transpose()?;
+    let (txs, q_txs, sq_curies, variants) = if let Some(p) = &pidx {
         let (q_txs, curies, variants) = check_pidx(p, (fasta, &contigs), gtf)?;
         let txs = q_txs
             .iter()
@@ -143,7 +145,7 @@ fn load_or_build_spliced_index_inner(
     })?;
     mem_report::log_rss("after gtf/vcf");
     let t0 = Instant::now();
-    let mut index = match (pidx_path, skip_blocks) {
+    let mut index = match (&pidx, skip_blocks) {
         (Some(pidx), _) => {
             load_index_from_pidx((pidx, variants), contigs, (&snps, &txs), skip_blocks)?
         }
@@ -200,18 +202,18 @@ pub fn save_spliced_index_pidx(
 }
 
 fn load_index_from_pidx(
-    (pidx, variants): (&Path, Option<FileId>),
+    (pidx, variants): (&PidxFile, Option<FileId>),
     contigs: Vec<IndexContig>,
     (snps, txs): (&[IndexSnp], &[IndexTranscript]),
     skip_blocks: bool,
 ) -> Result<VariantSplicedIndex, EvalError> {
-    let io_err = |source| io_file_err(pidx, source);
-    let (hdr, hash_index) = read_pidx_tables(pidx).map_err(io_err)?;
+    let io_err = |source| io_file_err(pidx.path(), source);
+    let (hdr, hash_index) = pidx.tables().map_err(io_err)?;
     let block_counts: Vec<usize> = contigs.iter().map(|c| c.seq.len().div_ceil(128)).collect();
     let expected_blocks = block_counts.iter().sum::<usize>() as u64;
     if hdr.num_blocks != expected_blocks {
         return Err(EvalError::Io(IoError::Parse {
-            path: pidx.to_path_buf(),
+            path: pidx.path().to_path_buf(),
             detail: format!(
                 "pidx block count mismatch: pidx has {}, FASTA has {expected_blocks}",
                 hdr.num_blocks
@@ -228,7 +230,7 @@ fn load_index_from_pidx(
     } else {
         // With a VCF the blocks are re-encoded from it, so the stored ones are not even read.
         let pre_blk = if snps.is_empty() {
-            Some(read_pidx_chrom_planes(pidx, &block_counts).map_err(io_err)?)
+            Some(pidx.chrom_planes(&block_counts).map_err(io_err)?)
         } else {
             None
         };
@@ -239,14 +241,14 @@ fn load_index_from_pidx(
             pre_blk,
         )?
     };
-    check_variants(pidx, variants, &index.chroms, !skip_blocks)?;
+    check_variants(pidx.path(), variants, &index.chroms, !skip_blocks)?;
     let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
     let stored_vwins = hdr.reserved[0] & !(1u64 << 63);
     if (has_vwin_tag && stored_vwins != index.virtual_windows.len() as u64)
         || (!has_vwin_tag && !index.virtual_windows.is_empty())
     {
         return Err(EvalError::Io(IoError::Parse {
-            path: pidx.to_path_buf(),
+            path: pidx.path().to_path_buf(),
             detail: "the index holds another number of splice windows than its annotation gives (built by another PULSAR version?); rebuild it with `pulsar index`".to_owned(),
         }));
     }
@@ -303,6 +305,7 @@ pub(crate) fn harmonic_f1(prec: f64, rec: f64) -> f64 {
 mod sq_curie_tests {
     use std::path::PathBuf;
 
+    use pulsar_io::fasta::read_fasta;
     use pulsar_io::ga4gh::{format_sam_header, split_sq_curies_meta};
 
     use super::*;

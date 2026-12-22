@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use flate2::Crc;
@@ -385,10 +385,12 @@ fn parse_pidx_counts(
     Ok((n_pri, n_ov, n_blk, meta_len))
 }
 
-/// Read `(PidxHeader, dense table)` directly into owned vectors; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
-/// file is converted exactly. The reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
+/// [`PidxFile::tables`] of the file at `path`.
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
-    let pidx = PidxFile::open(path)?;
+    read_tables(&PidxFile::open(path)?)
+}
+
+fn read_tables(pidx: &PidxFile) -> io::Result<OwnedPidxTables> {
     let (n_pri, n_ov, off) = (pidx.n_pri, pidx.n_ov, size_of::<PidxHeader>() as u64);
     if pidx.hdr.magic == PIDX_MAGIC_V2 {
         return Ok((pidx.hdr, read_v2_as_dense(&pidx.file, (n_pri, n_ov), off)?));
@@ -436,8 +438,12 @@ fn read_v2_as_dense(
     Ok(DenseHashIndex { offsets, records })
 }
 
-/// An open `.pidx` whose header matches the file's length.
-struct PidxFile {
+/// An open `.pidx` whose header matches the file's length. All parts are read through one handle, so
+/// they belong to one index even if another one is moved to `path` in the meantime; an index changed
+/// in place fails the checksums, which are read when it is opened.
+#[derive(Debug)]
+pub struct PidxFile {
+    path: PathBuf,
     file: File,
     hdr: PidxHeader,
     n_pri: usize,
@@ -449,7 +455,9 @@ struct PidxFile {
 }
 
 impl PidxFile {
-    fn open(path: &Path) -> io::Result<Self> {
+    /// # Errors
+    /// If the file cannot be read, is not a `.pidx`, or is truncated.
+    pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
         if file_len < size_of::<PidxHeader>() {
@@ -471,6 +479,7 @@ impl PidxFile {
             meta_len -= CHECKSUM_LEN;
         }
         Ok(Self {
+            path: path.to_path_buf(),
             file,
             hdr,
             n_pri,
@@ -480,13 +489,49 @@ impl PidxFile {
             sums,
         })
     }
+
+    /// The path it was opened at, for messages.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Read `(PidxHeader, dense table)` directly into owned vectors; the tables are
+    /// `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2 file is converted exactly.
+    /// The reference blocks are left on disk (see [`PidxFile::chrom_planes`]).
+    pub fn tables(&self) -> io::Result<OwnedPidxTables> {
+        read_tables(self)
+    }
+
+    /// Read the reference blocks as one [`ChromPlanes`] per contig of `block_counts[i]` blocks, in
+    /// 4 MiB pieces, so the 64 B block table (`1.55 GB` for `GRCh38`) is never held whole.
+    pub fn chrom_planes(&self, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
+        read_chrom_planes(self, block_counts)
+    }
+
+    /// Read the trailing metadata (without the checksum trailer), checking it and the header.
+    ///
+    /// # Errors
+    /// If it cannot be read or is damaged.
+    pub fn meta(&self) -> io::Result<Vec<u8>> {
+        let (len, off) = self.meta;
+        let mut meta = vec![0u8; len];
+        retry_read_exact_at(&self.file, &mut meta, off)?;
+        let mut crc = Crc::new();
+        crc.update(self.hdr.as_bytes());
+        crc.update(&meta);
+        check_crc(self.sums.map(|s| s.meta), &crc, "header or metadata")?;
+        Ok(meta)
+    }
 }
 
-/// Read the `.pidx` reference blocks as one [`ChromPlanes`] per contig of `block_counts[i]` blocks,
-/// in 4 MiB pieces, so the 64 B block table (`1.55 GB` for `GRCh38`) is never held whole.
+/// [`PidxFile::chrom_planes`] of the file at `path`.
 pub fn read_pidx_chrom_planes(path: &Path, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
+    read_chrom_planes(&PidxFile::open(path)?, block_counts)
+}
+
+fn read_chrom_planes(pidx: &PidxFile, block_counts: &[usize]) -> io::Result<Vec<ChromPlanes>> {
     const PIECE: usize = 1 << 16;
-    let pidx = PidxFile::open(path)?;
     if block_counts
         .iter()
         .try_fold(0usize, |a, &n| a.checked_add(n))
@@ -586,20 +631,9 @@ fn huge_advised_zeroed<T: Copy + FromZeros>(n: usize) -> Vec<T> {
     unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw.cast::<T>(), n)) }.into_vec()
 }
 
-/// Read the trailing `.pidx` metadata (without the checksum trailer), checking it and the header.
-///
-/// # Errors
-/// If the file cannot be read, is not a `.pidx`, or is damaged.
+/// [`PidxFile::meta`] of the file at `path`.
 pub fn read_pidx_meta_from_file(path: &Path) -> io::Result<Vec<u8>> {
-    let pidx = PidxFile::open(path)?;
-    let (len, off) = pidx.meta;
-    let mut meta = vec![0u8; len];
-    retry_read_exact_at(&pidx.file, &mut meta, off)?;
-    let mut crc = Crc::new();
-    crc.update(pidx.hdr.as_bytes());
-    crc.update(&meta);
-    check_crc(pidx.sums.map(|s| s.meta), &crc, "header or metadata")?;
-    Ok(meta)
+    PidxFile::open(path)?.meta()
 }
 
 fn invalid_pidx(msg: &'static str) -> io::Error {

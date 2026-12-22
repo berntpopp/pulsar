@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_eval::long_read::run_custom_long_benchmark_with_outputs;
+use pulsar_eval::packed_limit::RefusedOutputs;
 use pulsar_eval::real_data::run_custom_genome_benchmark;
 use pulsar_io::path_guard::Named;
 
@@ -72,14 +73,14 @@ pub(crate) fn parse_bench_args(args: &[String]) -> Result<BenchOpts, String> {
     Ok(o)
 }
 
-/// Run the benchmark; the report as JSON text.
-fn report(o: &BenchOpts) -> Result<String, CliError> {
+/// Run the benchmark; the report as JSON text, and the outputs that could not be written.
+fn report(o: &BenchOpts) -> Result<(String, Option<RefusedOutputs>), CliError> {
     let run = &o.run;
     if run.long_fqs.is_empty() {
         let mut spec = run.run_spec();
         spec.save_index.clone_from(&o.save_index);
         let (report, _) = run_custom_genome_benchmark(&spec)?;
-        return Ok(serde_json::to_string_pretty(&report)?);
+        return Ok((serde_json::to_string_pretty(&report)?, report.refused));
     }
     let val = run_custom_long_benchmark_with_outputs(
         &run.fasta,
@@ -88,7 +89,13 @@ fn report(o: &BenchOpts) -> Result<String, CliError> {
         run.primary_only,
         (run.out_phased_vcf.as_deref(), run.out_asj.as_deref()),
     )?;
-    Ok(serde_json::to_string_pretty(&val)?)
+    Ok((serde_json::to_string_pretty(&val)?, None))
+}
+
+/// `outputs` without the `refused` ones.
+pub(crate) fn written<'a>(outputs: &[&'a Path], refused: Option<&RefusedOutputs>) -> Vec<&'a Path> {
+    let ok = |p: &&Path| refused.is_none_or(|r| !r.contains(p));
+    outputs.iter().copied().filter(ok).collect()
 }
 
 pub(crate) fn run_bench(args: &[String]) -> Result<(), CliError> {
@@ -106,21 +113,22 @@ pub(crate) fn run_bench(args: &[String]) -> Result<(), CliError> {
     let started_unix = provenance::current_unix_secs();
     let t0 = Instant::now();
     let config = &o.run.config;
-    let json_text = cmd_align::run_with_threads(config.threads, || -> Result<_, CliError> {
-        let txt = report(&o)?;
-        if let Some(p) = &o.json {
-            let elapsed = t0.elapsed().as_secs_f64();
-            let inputs: Vec<&Path> = o.run.inputs().into_iter().map(|n| n.1).collect();
-            provenance::write_json_with_sidecars(
-                p,
-                "bench",
-                config,
-                (started_unix, elapsed, &txt),
-                (&inputs, &outputs),
-            )?;
-        }
-        Ok(txt)
-    })??;
+    let (json_text, refused) =
+        cmd_align::run_with_threads(config.threads, || -> Result<_, CliError> {
+            let (txt, refused) = report(&o)?;
+            if let Some(p) = &o.json {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let inputs: Vec<&Path> = o.run.inputs().into_iter().map(|n| n.1).collect();
+                provenance::write_json_with_sidecars(
+                    p,
+                    "bench",
+                    config,
+                    ((started_unix, elapsed, i32::from(refused.is_some())), &txt),
+                    (&inputs, &written(&outputs, refused.as_ref())),
+                )?;
+            }
+            Ok((txt, refused))
+        })??;
     emit_stdout(&json_text);
-    Ok(())
+    refused.map_or(Ok(()), |r| Err(r.after_run().into()))
 }

@@ -116,3 +116,24 @@ fn align_arg_validation_rejects_mismatched_mode_output_flags() {
         assert!(parse_bench_args(&ws(bad_bench)).is_err());
     }
 }
+
+/// IO-P2: `/dev/shm` holds ordinary files, which get sidecars; streams get none.
+#[test]
+fn sidecars_belong_to_the_first_output_that_is_a_file() {
+    let main = |outs: &str| {
+        let args = format!("--fasta r.fa --single 1.fq {outs}");
+        let ws: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+        let opts = parse_align_args(&ws).ok()?;
+        opts.sidecar_output().map(Path::to_path_buf)
+    };
+    let shm = Path::new("/dev/shm/pulsar-no-such-dir/o.sam");
+    assert_eq!(
+        main("-o /dev/shm/pulsar-no-such-dir/o.sam").as_deref(),
+        Some(shm)
+    );
+    assert_eq!(sidecars(shm).len(), 2);
+    let q = main("-o /proc/self/fd/1 --out-qc q.json");
+    assert_eq!(q.as_deref(), Some(Path::new("q.json")));
+    assert_eq!(main("-o /dev/stdout"), None);
+    assert_eq!(sidecars(Path::new("/proc/self/fd/1")).len(), 0);
+}

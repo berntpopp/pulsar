@@ -15,7 +15,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use pulsar_core::index::rayon::{self, Yield};
 
-use crate::partial_file::{create_unlinked, publish_target, with_path};
+use crate::partial_file::{create_unlinked, scratch_path, with_path};
 use crate::retry_io::RetryIo;
 
 /// Records per output packing group, and groups encoded in parallel per write.
@@ -135,12 +135,7 @@ fn spill_prefix(out: &Path) -> PathBuf {
         std::process::id(),
         WRITERS.fetch_add(1, Ordering::Relaxed)
     );
-    let Some(target) = publish_target(out) else {
-        return std::env::temp_dir().join(tag);
-    };
-    let mut name = target.into_os_string();
-    name.push(format!(".{tag}"));
-    PathBuf::from(name)
+    scratch_path(out, &tag)
 }
 
 #[cfg(test)]

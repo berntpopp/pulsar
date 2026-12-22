@@ -10,7 +10,7 @@ use pulsar_core::quant::QuantTranscript;
 use pulsar_io::error::IoError;
 use pulsar_io::ga4gh::{SqCurieRecords, ga4gh_sq_curie, split_sq_curies_meta};
 use pulsar_io::gtf::decode_quant_transcripts_meta;
-use pulsar_io::hugepage::read_pidx_meta_from_file;
+use pulsar_io::hugepage::PidxFile;
 use pulsar_io::pidx_meta::{
     ContigId, FileId, contig_ids, file_id, split_index_sources, variants_id,
 };
@@ -31,17 +31,17 @@ pub(crate) type CheckedMeta = (Vec<QuantTranscript>, Vec<String>, Option<FileId>
 /// # Errors
 /// If the index is damaged, was built from other inputs, or is too old to tell.
 pub(crate) fn check_pidx(
-    pidx: &Path,
+    pidx: &PidxFile,
     (fasta, contigs): (&Path, &[IndexContig]),
     gtf: Option<(&Path, &FxHashMap<String, u8>)>,
 ) -> Result<CheckedMeta, EvalError> {
     let fail = |detail: String| {
         EvalError::Io(IoError::Parse {
-            path: pidx.to_path_buf(),
+            path: pidx.path().to_path_buf(),
             detail,
         })
     };
-    let meta = read_pidx_meta_from_file(pidx).map_err(|e| io_file_err(pidx, e))?;
+    let meta = pidx.meta().map_err(|e| io_file_err(pidx.path(), e))?;
     let (head, curies) = split_sq_curies_meta(&meta);
     let (tx_meta, sources) = split_index_sources(head);
     let Some(curies) = curies else {
