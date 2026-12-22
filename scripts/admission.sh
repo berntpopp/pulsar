@@ -6,7 +6,8 @@
 set -euo pipefail
 base=${1:?base sha} head=${2:?head sha}
 marker='(OUTPUT-CHANGING)'
-changed=$(git diff --name-only "$base...$head")
+#: moving the manifest away lists its old path too
+changed=$(git diff --no-renames --name-only "$base...$head")
 title=${3-$(git log --format=%s "$base..$head")}
 
 if ! grep -qx 'fixtures/golden/manifest.tsv' <<<"$changed"; then
