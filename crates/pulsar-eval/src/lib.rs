@@ -22,6 +22,7 @@ use pulsar_io::pidx_meta::{
 
 use crate::real_data::{EvalError, build_chrom_lookup, check_exists, is_primary_contig_name};
 
+pub mod callable_bed;
 pub mod cohort_screen;
 pub mod custom_bench;
 pub mod fusion_annot;
