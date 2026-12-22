@@ -2,7 +2,7 @@
 # Single entry point for every PULSAR quality gate, locally and in CI.
 #
 #   scripts/check.sh            # = fast: fmt lint loc test (pre-push, seconds when warm)
-#   scripts/check.sh full       # fast + doctest docs shear typos deny meta (before PR / merge)
+#   scripts/check.sh full       # fast + selftest doctest docs shear typos deny meta (before PR / merge)
 #   scripts/check.sh release    # full + cov (>= 90 % lines) — run before every release tag
 #   scripts/check.sh lint test  # any subset of steps, in order
 set -euo pipefail
@@ -34,17 +34,26 @@ step_cov() {
 }
 
 step_loc() {
-  local bad=0 f n
+  local bad=0 checked=0 files f n
+  files=$(git ls-files --cached --others --exclude-standard -- '*.rs') || {
+    echo "git ls-files failed: the LOC check needs a git checkout" >&2
+    return 1
+  }
   while IFS= read -r f; do
     [[ -f $f ]] || continue
+    checked=$((checked + 1))
     n=$(wc -l <"$f")
     if ((n > MAX_FILE_LINES)) && ! head -n 5 "$f" | grep -q 'loc-allow:'; then
       echo "$f: $n lines (max $MAX_FILE_LINES) — split module or add '// loc-allow: <reason>'" >&2
       bad=1
     fi
-  done < <(git ls-files --cached --others --exclude-standard -- '*.rs')
+  done <<<"$files"
+  ((checked > 0)) || { echo "no .rs files found: nothing was checked" >&2; return 1; }
   return "$bad"
 }
+
+# Offline selftests of the gate scripts themselves (stub tools, no data, no release build).
+step_selftest() { scripts/selftest.sh; }
 
 step_meta() {
   local cargo_ver cff_ver bad=0
@@ -70,8 +79,8 @@ step_meta() {
 steps=("$@")
 case "${1:-fast}" in
   fast) (($# <= 1)) || { echo "use 'fast' alone" >&2; exit 2; }; steps=(fmt lint loc test) ;;
-  full) (($# <= 1)) || { echo "use 'full' alone" >&2; exit 2; }; steps=(fmt lint loc test doctest docs shear typos deny meta) ;;
-  release) (($# <= 1)) || { echo "use 'release' alone" >&2; exit 2; }; steps=(fmt lint loc test doctest docs shear typos deny meta cov) ;;
+  full) (($# <= 1)) || { echo "use 'full' alone" >&2; exit 2; }; steps=(fmt lint loc selftest test doctest docs shear typos deny meta) ;;
+  release) (($# <= 1)) || { echo "use 'release' alone" >&2; exit 2; }; steps=(fmt lint loc selftest test doctest docs shear typos deny meta cov) ;;
 esac
 
 for s in "${steps[@]}"; do
