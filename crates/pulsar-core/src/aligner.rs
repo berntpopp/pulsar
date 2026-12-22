@@ -1,4 +1,4 @@
-//! End-to-end Variant-Aware Spliced Aligner (`VariantSplicedIndex` + RY-binned execution).
+//! End-to-end Variant-Aware Spliced Aligner (`VariantSplicedIndex` + streaming execution).
 // loc-allow: core index types; learned junction tables (junction_learn) push it just past 700
 
 use rayon::prelude::*;
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::aligner_exec::{
     AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus, MAX_SEED_OCCURRENCES,
-    PairedStreamState, VariantClassification, align_pair_mates, align_paired_batch,
+    PairedStreamState, VariantClassification, align_pair_mates,
 };
 pub use crate::aligner_long::{
     LongReadAlignment, align_long_batch, align_long_batch_with_phasing, align_long_read,

@@ -24,12 +24,26 @@ mod short_vcf_indel_depth;
 mod splicing;
 mod splicing_cohort;
 
+use pulsar_core::aligner::{
+    AlignBatchSummary, AlignConfig, PairedStreamState, VariantSplicedIndex,
+};
 use pulsar_core::binning::{BinningConfig, atomic_cursor_bin_baseline, two_stage_radix_bin};
 use pulsar_core::index::{
     ProbeQuery, PulsarHashBucket, PulsarHashRecord, RefAltCacheBlock, build_hash_index_from_seeds,
     probe_batch_coroutined, probe_batch_sync,
 };
 use pulsar_core::seq::{BucketSortKey, PackedRead2Bit, extract_fragment_sort_key};
+
+/// All summaries of `pairs`, aligned as one chunk.
+fn align_pairs(
+    index: &VariantSplicedIndex,
+    pairs: &[(PackedRead2Bit, PackedRead2Bit)],
+    cfg: &AlignConfig,
+) -> AlignBatchSummary {
+    let mut stream = PairedStreamState::new(cfg);
+    stream.align_and_record_chunk(index, pairs, cfg, &mut Vec::new());
+    stream.finish(index, cfg)
+}
 
 #[test]
 fn packed_read_2bit_roundtrip_and_ry_transition_invariance() {
@@ -368,7 +382,6 @@ fn fuzz_ed_cascade_and_single_query_match_scalar_oracle() {
 fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
     use pulsar_core::aligner::{
         AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
-        align_paired_batch,
     };
     use pulsar_core::seq::mix64;
     use pulsar_core::splicing::SpliceStrand;
@@ -415,7 +428,7 @@ fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
     let r1_sp = PackedRead2Bit::from_ascii(&r1_raw, &[b'I'; 120]);
     let r2_in = PackedRead2Bit::from_ascii(&alt_seq[1_320..1_420], &[b'I'; 100]).revcomp();
     let cfg = AlignConfig::default();
-    let batch = align_paired_batch(&idx, &vec![(r1_sp, r2_in); 4], &cfg);
+    let batch = align_pairs(&idx, &vec![(r1_sp, r2_in); 4], &cfg);
     assert_eq!((batch.mapped_fragments, batch.variant_calls.len()), (4, 2));
     assert!(
         batch

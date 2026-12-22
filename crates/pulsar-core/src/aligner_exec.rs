@@ -1,4 +1,4 @@
-//! Multi-threaded RY-binned zero-allocation execution engine for [`VariantSplicedIndex`].
+//! Multi-threaded zero-allocation execution engine for [`VariantSplicedIndex`].
 
 use std::cell::RefCell;
 
@@ -17,7 +17,6 @@ use crate::aligner_verify::{
     verify_genomic_candidate,
 };
 use crate::aligner_virtual::verify_virtual_candidate;
-use crate::binning::{BinningConfig, BucketWorkUnit, sort_into_work_units};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
 use crate::qc::FragmentReads;
@@ -26,9 +25,7 @@ use crate::quant_diff::finalize_vcf_variant_calls;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::quant_vcf_ase::{AseCounts, MergedFragment, packed_reads};
 use crate::realign::RealignTier;
-use crate::seq::{
-    BucketSortKey, PackedRead2Bit, SYNCMER_K, Syncmer2Bit, extract_fragment_sort_key,
-};
+use crate::seq::{PackedRead2Bit, SYNCMER_K, Syncmer2Bit};
 use crate::short_vcf::ShortVcfRecord;
 mod pairing;
 mod seed_hits;
@@ -107,13 +104,7 @@ impl BatchCounters {
     }
 }
 
-type WorkerOut = (
-    SpliceTensorShard,
-    BatchCounters,
-    Vec<(usize, FragmentLocus)>,
-);
-
-/// Streaming paired-end alignment accumulator sharing [`align_paired_batch`] ASE-dedup and genotyping.
+/// Streaming paired-end alignment accumulator with ASE dedup and genotyping.
 #[derive(Debug)]
 pub struct PairedStreamState(
     Vec<SpliceTensorShard>,
@@ -235,13 +226,7 @@ impl PairedStreamState {
     ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
         let Self(shards, mut counters, loci, quant) = self;
         let gene_ase = std::mem::take(&mut counters.ase.genes);
-        let mut workers: Vec<WorkerOut> = (shards.into_iter())
-            .map(|s| (s, BatchCounters::default(), Vec::new()))
-            .collect();
-        if let Some(first) = workers.first_mut() {
-            first.1 = counters;
-        }
-        let mut summary = finalize_batch_summary(index, loci, workers, cfg);
+        let mut summary = finalize_summary(index, loci, (shards, counters), cfg);
         let recs = quant.map_or_else(Vec::new, |(quant, mut counts)| {
             counts.ase = gene_ase;
             summary.total_fragments = counts.fragments;
@@ -250,28 +235,6 @@ impl PairedStreamState {
         });
         (summary, recs)
     }
-}
-
-/// Align a batch of paired-end fragments `(R1, R2)` end-to-end across Rayon threads.
-#[must_use]
-pub fn align_paired_batch(
-    index: &VariantSplicedIndex,
-    pairs: &[(PackedRead2Bit, PackedRead2Bit)],
-    cfg: &AlignConfig,
-) -> AlignBatchSummary {
-    let key_fn = |(i, (r1, r2)): (usize, &_)| {
-        extract_fragment_sort_key(r1, r2, u32::try_from(i).unwrap_or(u32::MAX))
-    };
-    let keys: Vec<BucketSortKey> = pairs.par_iter().enumerate().map(key_fn).collect();
-    let binned = sort_into_work_units(keys, BinningConfig::default());
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_len = binned.work_units.len().div_ceil(threads * 4).max(1);
-    let shard_results: Vec<WorkerOut> = binned
-        .work_units
-        .par_chunks(chunk_len)
-        .map(|u| run_bucket_chunk(index, pairs, &binned.sorted_keys, u, cfg))
-        .collect();
-    finalize_batch_summary(index, vec![None; pairs.len()], shard_results, cfg)
 }
 
 /// Align a single paired-end fragment `(r1, r2)` and return the selected `(m1, m2)` mates.
@@ -293,34 +256,21 @@ pub fn align_pair_mates(
     })
 }
 
-fn finalize_batch_summary(
+fn finalize_summary(
     index: &VariantSplicedIndex,
     loci: Vec<Option<FragmentLocus>>,
-    workers: Vec<WorkerOut>,
+    (shards, counts): (Vec<SpliceTensorShard>, BatchCounters),
     cfg: &AlignConfig,
 ) -> AlignBatchSummary {
     let mut out = AlignBatchSummary {
         total_fragments: loci.len(),
+        mapped_fragments: counts.mapped,
+        spliced_fragments: counts.spliced,
+        tier0_verifications: counts.tier0_hits,
+        vcf_alt_phased_fragments: counts.alt_phased,
         loci,
         ..AlignBatchSummary::default()
     };
-    let (mut shards, mut snp_maps) = (
-        Vec::with_capacity(workers.len()),
-        Vec::with_capacity(workers.len()),
-    );
-    for (shard, counts, loci) in workers {
-        out.mapped_fragments += counts.mapped;
-        out.spliced_fragments += counts.spliced;
-        out.tier0_verifications += counts.tier0_hits;
-        out.vcf_alt_phased_fragments += counts.alt_phased;
-        snp_maps.push(counts.ase.sites);
-        for (fid, loc) in loci {
-            if let Some(slot) = out.loci.get_mut(fid) {
-                *slot = Some(loc);
-            }
-        }
-        shards.push(shard);
-    }
     let tensor = reduce_splice_shards(shards);
     (out.jaccard_rows, out.outrigger_events) = rayon::join(
         || {
@@ -329,7 +279,7 @@ fn finalize_batch_summary(
         },
         || extract_outrigger_se_mxe(&tensor, 5_000),
     );
-    out.variant_calls = finalize_vcf_variant_calls(&index.chroms, snp_maps);
+    out.variant_calls = finalize_vcf_variant_calls(&index.chroms, vec![counts.ase.sites]);
     out
 }
 
@@ -354,47 +304,6 @@ fn annotated_intron_keys(
         })
         .filter(|&k| !split_any_strand(k))
         .collect()
-}
-
-fn run_bucket_chunk(
-    index: &VariantSplicedIndex,
-    pairs: &[(PackedRead2Bit, PackedRead2Bit)],
-    sorted_keys: &[BucketSortKey],
-    units: &[BucketWorkUnit],
-    cfg: &AlignConfig,
-) -> WorkerOut {
-    let min_anchor = cfg.min_splice_anchor;
-    let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
-    let (mut scratch, mut counts) = (AlignScratch::default(), BatchCounters::default());
-    let mut loci = Vec::with_capacity(units.iter().map(|u| u.end - u.start).sum());
-    let mut prev = None;
-    for unit in units {
-        for key in &sorted_keys[unit.start..unit.end] {
-            let fid = key.frag_id as usize;
-            let Some(&(r1, r2)) = pairs.get(fid) else {
-                continue;
-            };
-            let (m1, m2) = match prev {
-                Some((p1, p2, m1, m2)) if p1 == r1 && p2 == r2 => (m1, m2),
-                _ => {
-                    let res = align_fragment_pair(index, &r1, &r2, cfg, &mut scratch);
-                    prev = Some((r1, r2, res.0, res.1));
-                    res
-                }
-            };
-            if let Some(mates) = select_mates_to_merge(m1.as_ref(), m2.as_ref(), cfg)
-                && let Some(loc) = record_fragment_into_shard(
-                    (index, None, cfg),
-                    &(mates, packed_reads(&(r1, r2))),
-                    &mut shard,
-                    &mut counts,
-                )
-            {
-                loci.push((fid, loc));
-            }
-        }
-    }
-    (shard, counts, loci)
 }
 
 fn align_fragment_pair(

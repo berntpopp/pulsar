@@ -126,9 +126,7 @@ fn fraser2_complete_intron_retention_split_zero_is_tested_and_called() {
 /// `#359`: single-sample `--out-fraser` keeps the zero-split row of a fully retained GTF intron.
 #[test]
 fn single_sample_keeps_zero_split_row_for_fully_retained_annotated_intron() {
-    use pulsar_core::aligner::{
-        AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex, align_paired_batch,
-    };
+    use pulsar_core::aligner::{AlignConfig, IndexContig, IndexTranscript, VariantSplicedIndex};
     use pulsar_core::seq::{PackedRead2Bit, mix64};
 
     let mut seq: Vec<u8> = (0..4_000u64)
@@ -157,7 +155,7 @@ fn single_sample_keeps_zero_split_row_for_fully_retained_annotated_intron() {
     let mut pairs = vec![pair(1_150, 1_300); 4];
     pairs.extend(vec![pair(1_550, 1_700); 4]);
     let cfg = AlignConfig::default();
-    let rows = align_paired_batch(&idx, &pairs, &cfg).jaccard_rows;
+    let rows = crate::align_pairs(&idx, &pairs, &cfg).jaccard_rows;
     let row = rows
         .iter()
         .find(|r| (r.key.donor_pos(), r.key.acceptor_pos()) == (1_200, 1_600))

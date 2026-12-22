@@ -5,7 +5,6 @@
 
 use pulsar_core::aligner::{
     AlignConfig, IndexContig, IndexSnp, IndexTranscript, PairedStreamState, VariantSplicedIndex,
-    align_paired_batch,
 };
 use pulsar_core::quant::{GeneFragmentCounts, GeneQuantIndex, QuantTranscript};
 use pulsar_core::seq::PackedRead2Bit;
@@ -70,7 +69,7 @@ fn gene_ase(mark: impl FnOnce(&mut VariantSplicedIndex)) -> (u32, u32, f64) {
     };
     let mut index = VariantSplicedIndex::build(&[ctg], &snps, &[tx]);
     mark(&mut index);
-    let summary = align_paired_batch(&index, &h1_fragments(&s, 20), &AlignConfig::default());
+    let summary = crate::align_pairs(&index, &h1_fragments(&s, 20), &AlignConfig::default());
     let gidx = GeneQuantIndex::build(
         1,
         &[QuantTranscript {

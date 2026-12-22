@@ -14,7 +14,7 @@ pub use junction_switches::JunctionSwitches;
 pub use library_strand::LibraryStrand;
 use linked_keys::LinkedKeys;
 
-/// Runtime alignment parameters for [`crate::aligner::align_paired_batch`].
+/// Runtime alignment parameters for [`crate::aligner::PairedStreamState`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
