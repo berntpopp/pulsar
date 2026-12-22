@@ -1,10 +1,12 @@
-//! `--vcf` SNPs for the dual-allele index, plus what gene ASE needs to orient them: the unphased
-//! het sites, the phase sets (`FORMAT/PS`) and the second ALT of `1/2` genotypes.
+//! `--vcf` SNPs for the dual-allele index, checked against the reference, plus what gene ASE needs
+//! to orient them: the unphased het sites, the phase sets (`FORMAT/PS`) and the second ALT of
+//! `1/2` genotypes.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use pulsar_core::aligner::{HOM_ALT_FLAG, IndexSnp, VariantSplicedIndex};
+use pulsar_core::aligner::{HOM_ALT_FLAG, IndexContig, IndexSnp, VariantSplicedIndex};
+use pulsar_io::error::IoError;
 use pulsar_io::vcf::{VcfVariantSet, read_vcf_variants_for_sample};
 use rustc_hash::FxHashMap;
 
@@ -30,22 +32,33 @@ pub type HetPhasing = Vec<(u8, ContigHetPhasing)>;
 pub fn load_snps(
     vcf: &Path,
     map: &FxHashMap<String, u8>,
+    contigs: &[IndexContig],
 ) -> Result<(Vec<IndexSnp>, HetPhasing), EvalError> {
-    load_snps_for_sample(vcf, None, map)
+    load_snps_for_sample(vcf, None, map, contigs)
 }
 
-/// Load VCF SNPs for an optional `sample` column (`--vcf-sample <SM>`).
+/// Load VCF SNPs for an optional `sample` column (`--vcf-sample <SM>`). A SNP whose `REF` differs
+/// from the reference base is skipped, with one warning that counts them.
 ///
 /// # Errors
-/// Returns [`EvalError`] if the VCF cannot be read or the requested sample is absent/ambiguous.
+/// Returns [`EvalError`] if the VCF cannot be read, the requested sample is absent/ambiguous, or
+/// most `REF` alleles disagree with the reference (a VCF of another genome build).
 #[expect(clippy::implicit_hasher, clippy::print_stderr, reason = "VCF loader")]
 pub fn load_snps_for_sample(
     vcf: &Path,
     sample: Option<&str>,
     map: &FxHashMap<String, u8>,
+    contigs: &[IndexContig],
 ) -> Result<(Vec<IndexSnp>, HetPhasing), EvalError> {
-    let set = read_vcf_variants_for_sample(vcf, sample)?;
+    let mut set = read_vcf_variants_for_sample(vcf, sample)?;
     let has_vcf_chroms = !set.snps_by_chrom.is_empty();
+    let mut check = RefCheck::default();
+    for (chrom, list) in &mut set.snps_by_chrom {
+        if let Some(contig) = map.get(chrom).and_then(|&c| contigs.get(usize::from(c))) {
+            list.retain(|&(pos_0b, r, _)| check.keep(contig, pos_0b, r));
+        }
+    }
+    check.report(vcf)?;
     let mut phasing: HetPhasing = (set.snps_by_chrom.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -70,6 +83,64 @@ pub fn load_snps_for_sample(
         eprintln!("warning: VCF {} had 0 matched FASTA contigs", vcf.display());
     }
     Ok((snps, phasing))
+}
+
+/// Tally of VCF `REF` bases against the reference.
+#[derive(Debug, Default)]
+struct RefCheck {
+    compared: usize,
+    mismatched: usize,
+    /// First mismatch in contig-name order: `(contig, pos_0b, VCF REF, reference base)`.
+    example: Option<(String, u32, char, char)>,
+}
+
+impl RefCheck {
+    /// Compare one SNP; `false` drops it. An `N`/IUPAC reference base says nothing about the build
+    /// and is kept (the index skips such sites); a position past the contig end is a mismatch.
+    fn keep(&mut self, contig: &IndexContig, pos_0b: u32, vcf_ref: u8) -> bool {
+        let base = (contig.seq.get(pos_0b as usize)).map_or(b'-', u8::to_ascii_uppercase);
+        if !matches!(base, b'A' | b'C' | b'G' | b'T' | b'-') {
+            return true;
+        }
+        self.compared += 1;
+        if base == vcf_ref.to_ascii_uppercase() {
+            return true;
+        }
+        self.mismatched += 1;
+        let at = (contig.name.as_str(), pos_0b);
+        if (self.example.as_ref()).is_none_or(|e| at < (e.0.as_str(), e.1)) {
+            let (r, b) = (char::from(vcf_ref), char::from(base));
+            self.example = Some((contig.name.clone(), pos_0b, r, b));
+        }
+        false
+    }
+
+    /// Fail when more than half of the compared SNPs mismatch, warn about fewer. A VCF of the
+    /// right build has close to none; on another build REF agrees only by chance (1 in 4 bases, so
+    /// about 3 in 4 mismatch) outside the few segments the builds share, which leaves one half far
+    /// from both.
+    #[expect(clippy::print_stderr, reason = "VCF loader")]
+    fn report(&self, vcf: &Path) -> Result<(), EvalError> {
+        let Some((contig, pos_0b, r, b)) = &self.example else {
+            return Ok(());
+        };
+        let example = format!("{contig}:{} REF {r}, reference {b}", pos_0b + 1);
+        let (bad, n) = (self.mismatched, self.compared);
+        if bad * 2 > n {
+            return Err(EvalError::Io(IoError::Parse {
+                path: vcf.to_path_buf(),
+                detail: format!(
+                    "{bad} of {n} VCF SNPs have a REF allele that differs from --fasta (e.g. {example}): \
+                     the VCF is for another genome build; lift it over or use the matching FASTA"
+                ),
+            }));
+        }
+        eprintln!(
+            "warning: VCF {}: skipped {bad} of {n} SNPs whose REF allele differs from the reference (e.g. {example})",
+            vcf.display()
+        );
+        Ok(())
+    }
 }
 
 fn contig_het_phasing(set: &VcfVariantSet, chrom: &str) -> ContigHetPhasing {
@@ -142,8 +213,12 @@ mod tests {
         }
         let p = std::env::temp_dir().join(format!("pulsar_{name}_{}.vcf", std::process::id()));
         std::fs::write(&p, text).unwrap();
+        let contigs = [IndexContig {
+            name: "c".into(),
+            seq: b"ACGTacgtACGTNCGT".repeat(7)[..100].to_vec(),
+        }];
         let map = std::iter::once(("c".to_owned(), 0u8)).collect();
-        let out = load_snps(&p, &map);
+        let out = load_snps(&p, &map, &contigs);
         std::fs::remove_file(&p).unwrap();
         out
     }
@@ -162,5 +237,35 @@ mod tests {
         // A phased site alone, without `FORMAT/PS`.
         let (_, phasing) = load("alt2ps", &rows[..1]).unwrap();
         assert_eq!(phasing[0].1.second_alts, [(0, b'G')]);
+    }
+
+    /// Q11: a few REF mismatches are skipped; soft-masked and `N` reference bases are no mismatch.
+    #[test]
+    fn ref_mismatches_are_skipped() {
+        let rows = [
+            (1, "A", "C", "0|1"),
+            (6, "C", "T", "0|1"),
+            (13, "A", "T", "0|1"),
+            (17, "G", "T", "0|1"), // reference A
+        ];
+        let (snps, _) = load("few", &rows).unwrap();
+        let pos: Vec<u32> = snps.iter().map(|s| s.pos_0b).collect();
+        assert_eq!(pos, [0, 5, 12]);
+    }
+
+    /// Q11: a VCF of another genome build is an error, not a silently empty result.
+    #[test]
+    fn mostly_mismatching_ref_is_an_error() {
+        let rows = [
+            (1, "A", "C", "0|1"),
+            (2, "G", "T", "0|1"),
+            (3, "A", "T", "0|1"),
+            (900, "A", "T", "0|1"), // past the contig end
+        ];
+        let err = load("most", &rows).unwrap_err().to_string();
+        assert!(
+            err.contains("3 of 4 VCF SNPs") && err.contains("c:2 REF G, reference C"),
+            "{err}"
+        );
     }
 }
