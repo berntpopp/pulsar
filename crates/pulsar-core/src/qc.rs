@@ -10,24 +10,12 @@ use std::fmt::Write as _;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::aligner::IndexedChrom;
 use crate::aligner_verify::MateAlignment;
 use crate::coverage::CoverageSummary;
-use crate::quant_diff::CalledVariant;
 use crate::seq::PackedRead2Bit;
 
 /// Alias for [`MonorailQcReport`].
 pub type QcReport = MonorailQcReport;
-
-/// DROP `BamVcfMatch` sample-identity concordance summary across `0/1` and `1/1` VCF SNP sites.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct BamVcfMatchSummary {
-    pub evaluated_sites: usize,
-    pub concordant_sites: usize,
-    pub monoallelic_ase_sites: usize,
-    pub concordance_rate: f64,
-    pub swap_suspected: bool,
-}
 
 /// Maximum sequencing cycle tracked in per-cycle `seqtk fqchk` tables (`512` bp); later cycles
 /// still count toward read-level totals.
@@ -551,51 +539,6 @@ impl MonorailQcReport {
     }
 }
 
-/// Compute `DROP` `BamVcfMatch` sample-identity concordance across `0/1` (`het_snps`) and `1/1` (`hom_alt_snps`) VCF sites (`DP >= 10`).
-#[must_use]
-#[expect(clippy::cast_precision_loss, reason = "site counts fit in f64")]
-pub fn compute_bam_vcf_match(
-    chroms: &[IndexedChrom],
-    called_variants: &[CalledVariant],
-) -> BamVcfMatchSummary {
-    let (mut evaluated_sites, mut concordant_sites, mut monoallelic_ase_sites) = (0usize, 0, 0);
-    for v in called_variants {
-        let depth = v.ref_count + v.alt_count;
-        let Some(chr) = chroms.get(usize::from(v.chrom_id)).filter(|_| depth >= 10) else {
-            continue;
-        };
-        let is_het = chr.het_snps.binary_search(&v.pos_0b).is_ok();
-        let is_hom = !is_het && chr.hom_alt_snps.binary_search(&v.pos_0b).is_ok();
-        if !is_het && !is_hom {
-            continue;
-        }
-        evaluated_sites += 1;
-        let af = f64::from(v.alt_count) / f64::from(depth);
-        if is_het {
-            concordant_sites += usize::from((0.15..=0.85).contains(&af));
-            monoallelic_ase_sites += usize::from(!(0.05..=0.95).contains(&af));
-        } else {
-            concordant_sites += usize::from(af >= 0.90);
-        }
-    }
-    let eff = [
-        evaluated_sites,
-        evaluated_sites.saturating_sub(monoallelic_ase_sites),
-    ][usize::from(monoallelic_ase_sites.saturating_mul(5) <= evaluated_sites)];
-    let concordance_rate = if evaluated_sites == 0 {
-        0.0
-    } else {
-        (concordant_sites as f64) / (eff.max(1) as f64)
-    };
-    BamVcfMatchSummary {
-        evaluated_sites,
-        concordant_sites,
-        monoallelic_ase_sites,
-        concordance_rate,
-        swap_suspected: evaluated_sites >= 5 && concordance_rate < 0.70,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,54 +585,5 @@ mod tests {
         assert_eq!(rep.median_insert_size, 105);
         assert!((rep.exonic_coverage_pct - 80.0).abs() < 1e-6);
         assert!(rep.to_pretty_json().contains("\"discordant_pairs\": 1"));
-    }
-
-    #[test]
-    fn test_compute_bam_vcf_match_matched_vs_swapped() {
-        let chr = IndexedChrom {
-            het_snps: vec![100, 200, 300, 400, 500],
-            hom_alt_snps: vec![600, 700],
-            ..IndexedChrom::default()
-        };
-        let mk = |list: &[(u32, u32, u32)]| -> Vec<CalledVariant> {
-            list.iter()
-                .map(|&(pos_0b, ref_count, alt_count)| CalledVariant {
-                    pos_0b,
-                    ref_count,
-                    alt_count,
-                    ..CalledVariant::default()
-                })
-                .collect()
-        };
-        let m_sites = [
-            (100, 12, 13),
-            (200, 10, 11),
-            (300, 14, 12),
-            (400, 11, 9),
-            (500, 20, 0),
-            (600, 0, 22),
-            (700, 1, 19),
-        ];
-        let m_sum = compute_bam_vcf_match(std::slice::from_ref(&chr), &mk(&m_sites));
-        assert_eq!(
-            (
-                m_sum.evaluated_sites,
-                m_sum.concordant_sites,
-                m_sum.monoallelic_ase_sites
-            ),
-            (7, 6, 1)
-        );
-        assert!(!m_sum.swap_suspected && m_sum.concordance_rate >= 0.99);
-        let s_sites = [
-            (100, 25, 0),
-            (200, 22, 0),
-            (300, 0, 24),
-            (400, 10, 10),
-            (500, 20, 0),
-            (600, 12, 12),
-            (700, 20, 0),
-        ];
-        let s_sum = compute_bam_vcf_match(&[chr], &mk(&s_sites));
-        assert!(s_sum.swap_suspected && s_sum.concordance_rate < 0.30);
     }
 }
