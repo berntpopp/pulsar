@@ -150,8 +150,9 @@ pub fn validate_dense_hash_index(view: &DenseHashIndexView<'_>) -> Result<(), In
 
 /// Build a [`DenseHashIndex`] directly from scattered [`SeedShardSlab`]s without allocating an
 /// intermediate 64 B bucket table (~8.4 GiB peak RAM saved on `GRCh38`). Whenever the bucket path
-/// succeeds, `offsets` and `records` match `finish_hash_index_from_slabs` +
-/// `DenseHashIndex::try_from_buckets` byte-for-byte (without v2's per-bucket overflow-chain limit).
+/// succeeds, `offsets` and `records` match the 64 B bucket builder
+/// (`pulsar_eval::kernels::bucket_index`) + `DenseHashIndex::try_from_buckets` byte-for-byte
+/// (without v2's per-bucket overflow-chain limit).
 pub(crate) fn finish_dense_hash_index_from_slabs(
     slabs: Vec<SeedShardSlab>,
     bucket_bits: u32,
@@ -261,10 +262,12 @@ fn fill_dense_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::{finish_hash_index_from_slabs, scatter_seed_chunk};
+    use std::collections::BTreeMap;
+
+    use crate::index::{FULL_TAG_MASK, scatter_seed_chunk};
 
     #[test]
-    fn finish_dense_from_slabs_matches_bucket_roundtrip() {
+    fn finish_dense_from_slabs_matches_naive_table() {
         // Test both unsharded (bucket_bits = 8) and sharded (bucket_bits = 17) paths with
         // single hits, multi-hit collisions (> 8 per bucket), and repeat capping (> 34 copies).
         for (bucket_bits, sharded) in [(8u32, false), (17u32, true)] {
@@ -298,17 +301,24 @@ mod tests {
                     scatter_seed_chunk(&seeds[mid..], mask, local_bits),
                 ]
             };
-            let via_buckets = DenseHashIndex::try_from_buckets(
-                finish_hash_index_from_slabs(make_slabs(), bucket_bits, sharded)
-                    .expect("bucket index")
-                    .as_view(),
-            )
-            .expect("dense from buckets");
+            // Per bucket the records in input order, at most `MAX_TAG_REPEAT_COPIES` of a tag.
+            let mut naive: BTreeMap<usize, Vec<PulsarHashRecord>> = BTreeMap::new();
+            for &(h, strobe2, coord, is_rc) in &seeds {
+                let rec = PulsarHashRecord::new_hit((h >> 9) & 0x01FF_FFFF, strobe2, is_rc, coord);
+                let run = naive.entry(((h >> 34) as usize) & mask).or_default();
+                let same_tag = |r: &&PulsarHashRecord| (r.0 ^ rec.0) & FULL_TAG_MASK == 0;
+                if run.iter().filter(same_tag).count() < MAX_TAG_REPEAT_COPIES {
+                    run.push(rec);
+                }
+            }
             let direct = finish_dense_hash_index_from_slabs(make_slabs(), bucket_bits, sharded)
                 .expect("direct dense index");
             assert_eq!(direct.records.len(), 500 + 14 + 4 * MAX_TAG_REPEAT_COPIES);
-            assert_eq!(direct.offsets, via_buckets.offsets);
-            assert_eq!(direct.records, via_buckets.records);
+            assert_eq!(direct.num_buckets(), mask + 1);
+            for b in 0..=mask {
+                let want = naive.get(&b).map_or(&[][..], Vec::as_slice);
+                assert_eq!(direct.as_view().bucket(b), want, "bucket {b}");
+            }
         }
     }
 

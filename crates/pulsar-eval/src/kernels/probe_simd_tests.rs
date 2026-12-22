@@ -1,9 +1,9 @@
 //! Scalar-reference vs AVX-512 parity for every bucket probe kernel (AGENTS.md rule 5).
 
-use pulsar_core::index::build_hash_index_from_seeds;
 use pulsar_core::index_dense::{DenseHashIndex, prefetch_dense_offsets, prefetch_dense_run};
 
 use super::*;
+use crate::kernels::bucket_index::build_hash_index_from_seeds;
 
 /// Deterministic xorshift so the core crate needs no RNG dependency in unit tests.
 fn next(s: &mut u64) -> u64 {

@@ -15,9 +15,8 @@ pub use crate::aligner_long::{
 use crate::aligner_mate::{build_n_runs, build_segments_template, slice_window_segments_into};
 pub use crate::aligner_verify::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 pub use crate::index::{
-    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndex, PulsarHashIndexView,
-    RefAltCacheBlock, build_hash_index_from_seed_chunks, compute_num_buckets_log2,
-    try_build_hash_index, try_build_hash_index_from_seed_chunks, try_cap_high_copy_tag_repeats,
+    MAX_OVERFLOW_INDEX, MAX_TAG_REPEAT_COPIES, PulsarHashIndexView, RefAltCacheBlock,
+    compute_num_buckets_log2, try_cap_high_copy_tag_repeats,
 };
 use crate::index::{
     PulsarHashRecord, SeedShardSlab, build_merged_exons_by_chrom, hash_index_scatter_params,

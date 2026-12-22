@@ -4,11 +4,12 @@
     reason = "AVX-512 64B cache-line tag comparison and _mm_prefetch LFB saturation ring"
 )]
 
+use crate::kernels::bucket_index::PulsarHashIndex;
 use pulsar_core::aligner::IndexLimitError;
 #[cfg(target_arch = "x86_64")]
 use pulsar_core::index::tag_match_mask_avx512;
 use pulsar_core::index::{
-    ProbeQuery, PulsarHashBucket, PulsarHashIndex, PulsarHashIndexView, PulsarHashRecord, prefetch,
+    ProbeQuery, PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, prefetch,
     tag_match_mask_scalar,
 };
 

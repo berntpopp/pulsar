@@ -1,8 +1,7 @@
 //! `H2` kernel: 64 B bucket probing.
 
-use pulsar_core::index::{
-    ProbeQuery, PulsarHashBucket, PulsarHashRecord, RefAltCacheBlock, build_hash_index_from_seeds,
-};
+use pulsar_core::index::{ProbeQuery, PulsarHashBucket, PulsarHashRecord, RefAltCacheBlock};
+use pulsar_eval::kernels::bucket_index::build_hash_index_from_seeds;
 use pulsar_eval::kernels::probe_simd::{
     probe_batch_coroutined, probe_batch_sync, probe_query_checked,
 };
