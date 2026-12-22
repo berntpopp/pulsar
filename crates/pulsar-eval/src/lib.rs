@@ -16,7 +16,9 @@ use pulsar_io::ga4gh::{append_sq_curies_meta, format_sam_header_with_rg_and_cl};
 use pulsar_io::gtf::encode_quant_transcripts_meta;
 use pulsar_io::hugepage::{read_pidx_chrom_planes, read_pidx_tables, write_pidx_with_planes};
 use pulsar_io::partial_file::OutputFile;
-use pulsar_io::pidx_meta::{IndexSources, append_index_sources, contig_ids, file_id};
+use pulsar_io::pidx_meta::{
+    FileId, IndexSources, append_index_sources, contig_ids, file_id, variants_id,
+};
 
 use crate::real_data::{EvalError, build_chrom_lookup, check_exists, is_primary_contig_name};
 
@@ -37,7 +39,7 @@ pub mod sr_fusion;
 pub mod truth_eval;
 pub mod vcf_snps;
 
-use crate::pidx_check::{check_pidx, load_gtf};
+use crate::pidx_check::{check_pidx, check_variants, load_gtf};
 use crate::vcf_snps::{load_snps_for_sample, set_het_phasing};
 
 /// Loaded reference annotations and [`VariantSplicedIndex`] ready for alignment.
@@ -121,8 +123,8 @@ fn load_or_build_spliced_index_inner(
     let map = build_chrom_lookup(&contigs);
     mem_report::log_rss("after fasta");
     let gtf = gtf.map(|g| (g, &map));
-    let (txs, q_txs, sq_curies) = if let Some(p) = pidx_path {
-        let (q_txs, curies) = check_pidx(p, (fasta, &contigs), gtf)?;
+    let (txs, q_txs, sq_curies, variants) = if let Some(p) = pidx_path {
+        let (q_txs, curies, variants) = check_pidx(p, (fasta, &contigs), gtf)?;
         let txs = q_txs
             .iter()
             .map(|q| IndexTranscript {
@@ -131,10 +133,10 @@ fn load_or_build_spliced_index_inner(
                 exons: q.exons.clone(),
             })
             .collect();
-        (txs, q_txs, curies)
+        (txs, q_txs, curies, variants)
     } else {
         let (txs, q_txs) = gtf.map_or(Ok(Default::default()), |(p, map)| load_gtf(p, map))?;
-        (txs, q_txs, Vec::new())
+        (txs, q_txs, Vec::new(), None)
     };
     let (snps, phasing) = vcf.map_or(Ok(Default::default()), |(p, sm)| {
         load_snps_for_sample(p, sm, &map, &contigs)
@@ -142,7 +144,9 @@ fn load_or_build_spliced_index_inner(
     mem_report::log_rss("after gtf/vcf");
     let t0 = Instant::now();
     let mut index = match (pidx_path, skip_blocks) {
-        (Some(pidx), _) => load_index_from_pidx(pidx, contigs, (&snps, &txs), skip_blocks)?,
+        (Some(pidx), _) => {
+            load_index_from_pidx((pidx, variants), contigs, (&snps, &txs), skip_blocks)?
+        }
         (None, true) => VariantSplicedIndex::try_build_owned_long(contigs, &snps, &txs, low_mem)?,
         (None, false) => {
             VariantSplicedIndex::try_build_owned_with_mode(contigs, &snps, &txs, low_mem)?
@@ -187,6 +191,7 @@ pub fn save_spliced_index_pidx(
     let sources = IndexSources {
         contigs: contig_ids(&index.chroms),
         gtf: gtf_p.map_or(Ok(None), file_id)?,
+        variants: Some(variants_id(&index.chroms)),
     };
     append_index_sources(&mut meta, &sources)?;
     // Hash each contig once here so `align` does not re-digest the genome for `@SQ DS:` (#371).
@@ -195,7 +200,7 @@ pub fn save_spliced_index_pidx(
 }
 
 fn load_index_from_pidx(
-    pidx: &Path,
+    (pidx, variants): (&Path, Option<FileId>),
     contigs: Vec<IndexContig>,
     (snps, txs): (&[IndexSnp], &[IndexTranscript]),
     skip_blocks: bool,
@@ -234,6 +239,7 @@ fn load_index_from_pidx(
             pre_blk,
         )?
     };
+    check_variants(pidx, variants, &index.chroms, !skip_blocks)?;
     let has_vwin_tag = (hdr.reserved[0] & (1u64 << 63)) != 0;
     let stored_vwins = hdr.reserved[0] & !(1u64 << 63);
     if (has_vwin_tag && stored_vwins != index.virtual_windows.len() as u64)
