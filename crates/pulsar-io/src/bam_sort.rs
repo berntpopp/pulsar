@@ -1,106 +1,51 @@
 //! Bounded-memory coordinate-sorted BAM writer (external merge sort).
 //!
 //! Pairs are buffered up to `spill_pairs`; each full buffer is coordinate-sorted, encoded and
-//! written as a sorted run (one fast gzip member per 4,096 records) to `<out>.pulsar-sort.<pid>/`
-//! by a Rayon task, while the caller keeps pushing (at most one run in flight).
+//! written as a sorted run (one fast gzip member per 4,096 records) to an unlinked scratch file next
+//! to the BAM by a Rayon task, while the caller keeps pushing (at most one run in flight).
 //! `finish` k-way merges the runs into the BAM. Records sort by `(chrom, start, global pair index,
 //! is_r2)`, the same key the in-memory writer uses, and are packed into BGZF blocks by the same
 //! rule, so the BAM is byte-identical to one written from a single in-memory batch. The BAM is
-//! written to `<out>.partial` and renamed to `<out>` by `finish`; the partial file and the runs are
-//! removed on error or drop.
+//! written to `<out>.partial` and renamed to `<out>` by `finish`; the partial file is removed on
+//! error or drop, and the runs vanish with the process.
 
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
-use std::time::Duration;
+use std::io::{self, Write};
+use std::path::Path;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
+use pulsar_core::index::rayon::prelude::*;
 
-use pulsar_core::index::rayon::{self, Yield, prelude::*};
-
-use crate::bam_merge::merge_runs;
+use crate::bam_merge::{Group, merge_runs};
 use crate::bam_min::{
-    MatePair, StreamingBamWriter, chunk_records, encode_bam_record, record_position,
+    BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record, record_position,
 };
 use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::extract_rg_id;
-use crate::partial_file::{PartialFile, is_special_file};
-use crate::retry_io::RetryIo;
-use crate::sha_writer::Sha256Writer;
-
-pub(crate) type BamOut = StreamingBamWriter<Sha256Writer<BufWriter<RetryIo<File>>>>;
+use crate::partial_file::OutputFile;
+use crate::spill::{GROUP, GROUPS_PER_WRITE, RunWriter, SpillRuns, gzip_member, push_run_entry};
 
 /// Pairs buffered in RAM before a sorted run is spilled to disk (~1.1 GB for 2x150 PE).
 pub const DEFAULT_SPILL_PAIRS: usize = 1_000_000;
-/// Records per BGZF packing group and groups compressed in parallel, as in `write_bam_records_chunk`.
-pub(crate) const GROUP: usize = 4_096;
-pub(crate) const GROUPS_PER_WRITE: usize = 32;
 
 /// Coordinate-sorted BAM writer whose memory is bounded by `spill_pairs`, not by input size.
 #[derive(Debug)]
 pub struct SortingBamWriter {
-    out: BamOut,
+    out: StreamingBamWriter<OutputFile>,
     rg_id: Option<String>,
     spill_pairs: usize,
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
-    spill: SpillDir,
-    partial: Option<PartialFile>,
-}
-
-/// Sorted runs on disk; the directory is removed when this is dropped (finish, error or panic),
-/// after the run still being written (if any) is done.
-#[derive(Debug)]
-struct SpillDir {
-    dir: PathBuf,
-    runs: Vec<PathBuf>,
     next_index: u64,
-    in_flight: Option<Receiver<io::Result<()>>>,
+    spill: SpillRuns,
 }
 
-impl SpillDir {
-    /// Wait for the run being written; a worker thread runs other Rayon jobs meanwhile (the run's
-    /// own task among them, so this cannot deadlock a 1-thread pool).
-    fn wait(&mut self) -> io::Result<()> {
-        let Some(rx) = self.in_flight.take() else {
-            return Ok(());
-        };
-        loop {
-            match rx.try_recv() {
-                Ok(res) => return res,
-                Err(TryRecvError::Disconnected) => {
-                    return Err(io::Error::other("BAM spill: the run writer stopped"));
-                }
-                Err(TryRecvError::Empty) => {
-                    if rayon::yield_now() != Some(Yield::Executed) {
-                        std::thread::sleep(Duration::from_micros(200));
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Drop for SpillDir {
-    fn drop(&mut self) {
-        let _ = self.wait();
-        let _ = std::fs::remove_dir_all(&self.dir); // best effort; NotFound when nothing spilled
-    }
-}
-
-/// One full buffer on its way to run file `path`, starting at global pair index `base`.
+/// One full buffer on its way to a run, starting at global pair index `base`.
 struct RunJob {
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
     base: u64,
     rg_id: Option<String>,
-    dir: PathBuf,
-    path: PathBuf,
 }
 
 impl SortingBamWriter {
@@ -112,24 +57,20 @@ impl SortingBamWriter {
         rg_and_cl: (Option<&str>, Option<&str>),
         spill_pairs: usize,
     ) -> Result<Self, IoError> {
-        let partial = PartialFile::for_output(path);
-        let write_to = partial.as_ref().map_or(path, PartialFile::path);
-        let out = StreamingBamWriter::create_with(write_to, contigs, Some(rg_and_cl), |f| {
-            Sha256Writer::new(BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
-        })?;
+        let out = OutputFile::create(path, true)
+            .and_then(|w| StreamingBamWriter::new(w, contigs, rg_and_cl))
+            .map_err(|source| IoError::File {
+                path: path.to_path_buf(),
+                source,
+            })?;
         Ok(Self {
             out,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
             spill_pairs: spill_pairs.max(1),
             pairs: Vec::new(),
             mates: Vec::new(),
-            spill: SpillDir {
-                dir: spill_dir_for(path),
-                runs: Vec::new(),
-                next_index: 0,
-                in_flight: None,
-            },
-            partial,
+            next_index: 0,
+            spill: SpillRuns::new(path),
         })
     }
 
@@ -150,85 +91,55 @@ impl SortingBamWriter {
     }
 
     /// Write every record in coordinate order plus the `BGZF` EOF block; returns the BAM's
-    /// SHA-256 (hex) and size, hashed as it was written.
-    pub fn finish(mut self) -> io::Result<(String, u64)> {
-        if self.spill.runs.is_empty() {
+    /// SHA-256 (hex) and size, hashed as it was written (`None` for a special output).
+    pub fn finish(mut self) -> io::Result<Option<(String, u64)>> {
+        if self.spill.runs().is_empty() {
             self.out.write_chunk(&self.pairs, &self.mates)?;
         } else {
             self.spill_run(false)?;
             self.spill.wait()?;
-            merge_runs(&self.spill.runs, &mut self.out)?;
+            merge_runs(&self.spill, compress_group, |b| self.out.write_raw(b))?;
         }
-        let Self {
-            out,
-            spill,
-            partial,
-            ..
-        } = self;
-        let (file, sha, bytes) = out.finish()?.finish()?;
-        drop((file, spill)); // flushed and closed before the rename
-        if let Some(p) = partial {
-            p.commit()?;
-        }
-        Ok((sha, bytes))
+        self.out.finish()?.finish()
     }
 
-    /// Move the buffer out as run `k` (`[key][len][BAM record]` per record): written by a Rayon
-    /// task (`background`) or here. A failed run fails `finish` (its merge cannot open or decode it).
+    /// Move the buffer out as the next run: written by a Rayon task (`background`) or here.
     fn spill_run(&mut self, background: bool) -> io::Result<()> {
         if self.pairs.is_empty() {
             return Ok(());
         }
-        self.spill.wait()?; // one run in flight: at most one extra buffer in memory
+        self.spill.wait()?; // before the new buffers are allocated
         let cap = if background { self.spill_pairs } else { 0 };
         let job = RunJob {
             pairs: std::mem::replace(&mut self.pairs, Vec::with_capacity(cap)),
             mates: std::mem::replace(&mut self.mates, Vec::with_capacity(cap)),
-            base: self.spill.next_index,
+            base: self.next_index,
             rg_id: self.rg_id.clone(),
-            dir: self.spill.dir.clone(),
-            path: self
-                .spill
-                .dir
-                .join(format!("run_{}", self.spill.runs.len())),
         };
-        self.spill.next_index += u64::try_from(job.pairs.len()).map_err(io::Error::other)?;
-        self.spill.runs.push(job.path.clone());
-        if !background {
-            return job.write();
-        }
-        let (tx, rx) = sync_channel(1);
-        rayon::spawn(move || drop(tx.send(job.write())));
-        self.spill.in_flight = Some(rx);
-        Ok(())
+        self.next_index += u64::try_from(job.pairs.len()).map_err(io::Error::other)?;
+        self.spill.spill(background, move |w| job.write(w))
     }
 }
 
 impl RunJob {
     /// Sort, encode and write the run; the buffer is freed here, off the caller's thread.
-    fn write(self) -> io::Result<()> {
-        let res = (|| {
-            std::fs::create_dir_all(&self.dir)?;
-            let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(File::create(&self.path)?));
-            let data = (self.pairs.as_slice(), self.mates.as_slice());
-            let (base, rg) = (self.base, self.rg_id.as_deref());
-            for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
-                for bytes in sup
-                    .par_chunks(GROUP)
-                    .map(|c| encode_run_group(c, data, base, rg))
-                    .collect::<io::Result<Vec<_>>>()?
-                {
-                    w.write_all(&bytes)?;
-                }
+    fn write(self, w: &mut RunWriter) -> io::Result<()> {
+        let data = (self.pairs.as_slice(), self.mates.as_slice());
+        let (base, rg) = (self.base, self.rg_id.as_deref());
+        for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
+            for bytes in sup
+                .par_chunks(GROUP)
+                .map(|c| encode_run_group(c, data, base, rg))
+                .collect::<io::Result<Vec<_>>>()?
+            {
+                w.write_all(&bytes)?;
             }
-            w.flush()
-        })();
-        res.map_err(|e| with_path(&self.path, &e))
+        }
+        Ok(())
     }
 }
 
-/// Encode one group of records as `[key][len][BAM record]`s in a fast gzip member (the runs
-/// are ~3x smaller than raw; a run file is a concatenation of these members).
+/// Encode one group of BAM records as run entries in a gzip member.
 fn encode_run_group(
     recs: &[(usize, bool)],
     data: (&[FastqPair], &[MatePair]),
@@ -241,42 +152,16 @@ fn encode_run_group(
         encode_bam_record(&mut rec, data, (i, is_r2), rg_id);
         let (chrom, pos) = record_position(data.1, i, is_r2);
         let index = base + u64::try_from(i).map_err(io::Error::other)?;
-        out.push(chrom);
-        out.extend_from_slice(&pos.to_le_bytes());
-        out.extend_from_slice(&index.to_le_bytes());
-        out.push(u8::from(is_r2));
-        out.extend_from_slice(
-            &u32::try_from(rec.len())
-                .map_err(io::Error::other)?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&rec);
+        push_run_entry(&mut out, (chrom, pos, index, is_r2), &rec)?;
     }
-    let mut gz = GzEncoder::new(Vec::with_capacity(out.len() >> 1), Compression::fast());
-    gz.write_all(&out)?;
-    gz.finish()
+    gzip_member(&out)
 }
 
-/// `e` with `path` in its message (spill I/O errors name the temp file, not only the BAM).
-pub(crate) fn with_path(path: &Path, e: &io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
-}
-
-/// `<out>.pulsar-sort.<pid>.<n>` (or `<temp dir>/pulsar-sort.<pid>.<n>` for a special output):
-/// the spill directory; `n` counts writers in this process, so concurrent writers never share one.
-fn spill_dir_for(out: &Path) -> PathBuf {
-    static WRITERS: AtomicU64 = AtomicU64::new(0);
-    let tag = format!(
-        "pulsar-sort.{}.{}",
-        std::process::id(),
-        WRITERS.fetch_add(1, Ordering::Relaxed)
-    );
-    if is_special_file(out) {
-        return std::env::temp_dir().join(tag);
-    }
-    let mut name = out.as_os_str().to_owned();
-    name.push(format!(".{tag}"));
-    PathBuf::from(name)
+/// The BGZF blocks of one packing group.
+fn compress_group(g: &Group) -> io::Result<Vec<u8>> {
+    let mut packer = BgzfPacker::default();
+    g.records().try_for_each(|r| packer.push(r))?;
+    packer.finish()
 }
 
 #[cfg(test)]
@@ -284,12 +169,15 @@ mod tests {
     use super::*;
     use crate::bam_min::write_paired_bam_file_with_rg_and_cl;
     use crate::fasta::FastaContig;
+    use crate::partial_file::is_special_file;
     use pulsar_core::aligner::MateAlignment;
     use pulsar_core::config::sha256_hex;
+    use pulsar_core::index::rayon;
     use pulsar_core::realign::RealignTier;
     use pulsar_core::seq::PackedRead2Bit;
     use pulsar_core::splicing::AlignedSpan;
     use std::io::Read;
+    use std::path::PathBuf;
 
     fn mate(chrom: u8, start: u32, is_rc: bool) -> MateAlignment {
         let span = AlignedSpan::new(start, start + 40, 40);
@@ -364,7 +252,7 @@ mod tests {
         for (p, m) in pairs.chunks(3).zip(mates.chunks(3)) {
             w.push(&mut p.to_vec(), m)?;
         }
-        let (sha, n) = w.finish()?;
+        let (sha, n) = w.finish()?.unwrap_or_default();
         let bam = std::fs::read(path)?;
         assert_eq!(
             (sha, n),
@@ -452,8 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn non_file_output_spills_under_temp_dir_and_mismatched_batches_are_rejected() -> io::Result<()>
-    {
+    fn non_file_output_is_written_in_place_and_mismatched_batches_are_rejected() -> io::Result<()> {
         let dev_null = Path::new("/dev/null");
         // `-o /dev/stdout > x.bam`: the symlink resolves to a regular file, still not ours to rename.
         for special in [
@@ -462,41 +349,28 @@ mod tests {
             Path::new("/proc/self/fd/1"),
         ] {
             assert!(is_special_file(special), "{}", special.display());
-            assert!(spill_dir_for(special).starts_with(std::env::temp_dir()));
         }
         assert!(
             !is_special_file(Path::new("/dev/shm/x.bam")),
             "tmpfs paths are regular outputs"
         );
-        // `-o link.bam` with link.bam -> real.bam: written through the link, never renamed over it.
+        // `-o link.bam` with link.bam -> real.bam: published as real.bam, never renamed over the link.
         let (real, link) = (tmp("real"), tmp("link"));
         std::fs::write(&real, b"")?;
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link)?;
-        assert!(
-            is_special_file(&link),
-            "symlinked output is written in place"
-        );
+        let bam = write_sorted(&link, 3)?;
+        assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+        assert_eq!(std::fs::read(&real)?, bam);
         let _ = (std::fs::remove_file(&link), std::fs::remove_file(&real));
         let (pairs, mates) = fixture();
-        let open = || {
-            SortingBamWriter::create(dev_null, &contigs(), (None, None), 2)
-                .map_err(io::Error::other)
-        };
-        let (mut w, other) = (open()?, open()?);
-        assert_ne!(
-            w.spill.dir, other.spill.dir,
-            "concurrent writers get their own runs"
-        );
+        let mut w = SortingBamWriter::create(dev_null, &contigs(), (None, None), 2)
+            .map_err(io::Error::other)?;
         w.push(&mut pairs.clone(), &mates)?;
         w.spill.wait()?; // the run is written by a Rayon task
-        drop(other);
-        assert!(
-            w.spill.dir.exists(),
-            "dropping another writer keeps these runs"
-        );
         assert!(w.push(&mut pairs.clone(), &mates[..1]).is_err());
-        w.finish().map(drop)
+        assert_eq!(w.finish()?, None, "a special output is not hashed");
+        Ok(())
     }
 
     #[test]
@@ -509,54 +383,40 @@ mod tests {
             w.push(&mut p.to_vec(), m)?;
         }
         w.spill.wait()?;
-        let run = w.spill.dir.join("run_1");
-        let bytes = std::fs::read(&run)?;
-        std::fs::write(&run, &bytes[..bytes.len() >> 1])?;
+        let run = &w.spill.runs()[1];
+        run.set_len(run.metadata()?.len() >> 1)?;
         let res = w.finish();
         assert!(res.is_err(), "merge must fail on a truncated run");
         assert!(!p.exists(), "no BAM is published");
         Ok(())
     }
 
+    /// IO-11: nothing but `<out>.partial` exists on disk while (and after) runs are written, so a
+    /// `SIGKILL` cannot leave gigabytes of runs behind.
     #[test]
-    fn spill_directory_is_removed_after_finish_and_after_drop() -> io::Result<()> {
-        let p = tmp("cleanup");
-        write_sorted(&p, 2)?;
-        let partial = PathBuf::from(format!("{}.partial", p.display()));
-        let prefix = format!("{}.pulsar-sort.", p.display());
-        let leftovers = std::fs::read_dir(std::env::temp_dir())?
-            .flatten()
-            .filter(|e| e.path().display().to_string().starts_with(&prefix))
-            .count();
-        assert_eq!(leftovers, 0, "finish removes its runs");
-        assert!(
-            p.exists() && !partial.exists(),
-            "finish renames the partial BAM"
-        );
-        std::fs::remove_file(&p)?;
+    fn runs_have_no_name_on_disk_and_only_finish_publishes_the_bam() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_bam_spill_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let p = dir.join("x.bam");
+        let names = || -> io::Result<Vec<String>> {
+            let it = std::fs::read_dir(&dir)?;
+            it.map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect()
+        };
         let (pairs, mates) = fixture();
         let mut w =
             SortingBamWriter::create(&p, &contigs(), (None, None), 2).map_err(io::Error::other)?;
         w.push(&mut pairs.clone(), &mates)?;
         w.spill.wait()?;
-        let dir = w.spill.dir.clone();
-        assert!(dir.exists(), "runs spilled");
-        assert!(
-            !p.exists() && partial.exists(),
-            "no complete-looking BAM before finish"
-        );
-        let run = std::fs::read(dir.join("run_0"))?;
-        assert_eq!(
-            run.get(..2),
-            Some(&[0x1f, 0x8b][..]),
-            "runs are gzip members"
-        );
+        assert!(w.spill.runs()[0].metadata()?.len() > 0, "a run was spilled");
+        assert_eq!(names()?, ["x.bam.partial"]);
         drop(w);
-        assert!(!dir.exists(), "dropped writer removes its runs");
         assert!(
-            !p.exists() && !partial.exists(),
+            names()?.is_empty(),
             "dropped writer removes its partial BAM"
         );
-        Ok(())
+        write_sorted(&p, 2)?;
+        assert_eq!(names()?, ["x.bam"]);
+        std::fs::remove_dir_all(&dir)
     }
 }

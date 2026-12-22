@@ -5,7 +5,7 @@
 )]
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -20,7 +20,8 @@ use pulsar_core::index::{
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView, validate_dense_hash_index};
 use pulsar_core::ref_planes::ChromPlanes;
 
-use crate::retry_io::{RetryIo, retry_read_exact_at};
+use crate::partial_file::OutputFile;
+use crate::retry_io::retry_read_exact_at;
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
@@ -340,7 +341,7 @@ fn write_pidx_v3(
     index: DenseHashIndexView<'_>,
     counts: (u64, u64, u64),
     meta: &[u8],
-    write_blocks: impl FnOnce(&mut BufWriter<RetryIo<File>>) -> io::Result<()>,
+    write_blocks: impl FnOnce(&mut OutputFile) -> io::Result<()>,
 ) -> io::Result<()> {
     let (o, r) = (index.offsets.as_bytes(), index.records.as_bytes());
     let (o_len, r_len) = dense_table_bytes(index.num_buckets(), index.records.len())
@@ -362,7 +363,7 @@ fn write_pidx_stream(
     ((magic, num_primary, num_overflow), tables): PidxHashTables<'_>,
     (num_blocks, total_seeds, virtual_windows): (u64, u64, u64),
     meta: &[u8],
-    write_blocks: impl FnOnce(&mut BufWriter<RetryIo<File>>) -> io::Result<()>,
+    write_blocks: impl FnOnce(&mut OutputFile) -> io::Result<()>,
 ) -> io::Result<()> {
     let hdr = PidxHeader {
         magic,
@@ -373,14 +374,14 @@ fn write_pidx_stream(
         meta_len: meta.len() as u64,
         reserved: [virtual_windows | (1u64 << 63), 0],
     };
-    let mut wtr = BufWriter::with_capacity(4 * 1024 * 1024, RetryIo::new(File::create(path)?));
+    let mut wtr = OutputFile::create(path, false)?;
     wtr.write_all(hdr.as_bytes())?;
     for t in tables {
         wtr.write_all(t)?;
     }
     write_blocks(&mut wtr)?;
     wtr.write_all(meta)?;
-    wtr.flush()
+    wtr.finish().map(drop)
 }
 
 /// Padded byte lengths of the v3 `offsets` (`n_buckets + 1` x `u32`) and `records` tables.

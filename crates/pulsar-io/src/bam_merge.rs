@@ -1,24 +1,23 @@
-//! K-way merge of `bam_sort`'s sorted runs into the BAM: each run inflates on its own thread and
-//! each batch of BGZF groups compresses while the next is merged; order and packing are unchanged.
+//! K-way merge of the sorted [`SpillRuns`] of `bam_sort` and `cram_sort` into the output: each run
+//! inflates on its own thread and each batch of groups is encoded while the next is merged; order
+//! and grouping are those of the in-memory writers.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufReader, Seek};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use flate2::bufread::MultiGzDecoder;
 
 use pulsar_core::index::rayon::{self, prelude::*};
 
-use crate::bam_min::BgzfPacker;
-use crate::bam_sort::{BamOut, GROUP, GROUPS_PER_WRITE, with_path};
+use crate::partial_file::with_path;
 use crate::retry_io::RetryIo;
+use crate::spill::{GROUP, GROUPS_PER_WRITE, RunKey, SpillRuns};
 
-/// `(chrom, start, global pair index, is_r2)`: the in-memory writer's sort key, made global.
-type RunKey = (u8, u32, u64, bool);
-type RunReader = BufReader<MultiGzDecoder<BufReader<RetryIo<File>>>>;
+type RunReader<'a> = BufReader<MultiGzDecoder<BufReader<RetryIo<&'a File>>>>;
 
 /// Read the next `[key][len][record]` of a run into `rec`; `None` at a clean end of file.
 fn next_record(r: &mut impl BufRead, rec: &mut Vec<u8>) -> io::Result<Option<RunKey>> {
@@ -42,9 +41,21 @@ fn next_record(r: &mut impl BufRead, rec: &mut Vec<u8>) -> io::Result<Option<Run
 
 /// Records of one packing group, concatenated, with each record's end offset.
 #[derive(Default)]
-struct Group {
+pub(crate) struct Group {
     bytes: Vec<u8>,
     ends: Vec<usize>,
+}
+
+impl Group {
+    /// The records, in merge order.
+    pub(crate) fn records(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let rec = &self.bytes[start..end];
+            start = end;
+            rec
+        })
+    }
 }
 
 /// Up to [`RUN_BATCH`] records of one run, decoded on that run's thread; empty at end of run.
@@ -56,9 +67,9 @@ struct RunBatch {
 const RUN_BATCH: usize = 256; // x3 in flight per run: ~0.3 MB of 2x150 records
 type BatchRx = Receiver<io::Result<RunBatch>>;
 
-/// Inflate and parse run `path` into [`RunBatch`]es; the last one sent is empty (clean end).
-fn decode_run(path: &Path, tx: &SyncSender<io::Result<RunBatch>>) {
-    let res = open_run(path).and_then(|mut r| {
+/// Inflate and parse run `name` into [`RunBatch`]es; the last one sent is empty (clean end).
+fn decode_run(name: &Path, run: &File, tx: &SyncSender<io::Result<RunBatch>>) {
+    let res = open_run(run).and_then(|mut r| {
         let mut rec = Vec::new();
         loop {
             let mut b = RunBatch::default();
@@ -77,7 +88,7 @@ fn decode_run(path: &Path, tx: &SyncSender<io::Result<RunBatch>>) {
         }
     });
     if let Err(e) = res {
-        let _ = tx.send(Err(with_path(path, &e)));
+        let _ = tx.send(Err(with_path(name, &e)));
     }
 }
 
@@ -128,17 +139,22 @@ impl RunCursor {
     }
 }
 
-/// K-way merge of sorted runs into `out`, packed in 4,096-record groups like the in-memory path.
-/// Each run is inflated on its own thread; batch k+1 is merged while batch k is BGZF-compressed and
-/// batch k-1 is written. Groups are packed and written in order, so the bytes do not change.
+/// K-way merge of `spill` in 4,096-record groups like the in-memory path: `encode` turns a group
+/// into its output bytes, which `write` receives in order. Each run is inflated on its own thread;
+/// batch k+1 is merged while batch k is encoded and batch k-1 is written.
 // ponytail: one open file + 1 MiB buffer + thread per run (one run per 1M pairs); past ~1,000 runs
 // (1B pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
-pub(crate) fn merge_runs(runs: &[PathBuf], out: &mut BamOut) -> io::Result<()> {
+pub(crate) fn merge_runs(
+    spill: &SpillRuns,
+    encode: impl Fn(&Group) -> io::Result<Vec<u8>> + Sync,
+    mut write: impl FnMut(&[u8]) -> io::Result<()> + Send,
+) -> io::Result<()> {
     std::thread::scope(|s| {
-        let mut cursors = Vec::with_capacity(runs.len());
-        for p in runs {
+        let mut cursors = Vec::with_capacity(spill.runs().len());
+        for (k, run) in spill.runs().iter().enumerate() {
             let (tx, rx) = sync_channel(2);
-            std::thread::Builder::new().spawn_scoped(s, move || decode_run(p, &tx))?;
+            let name = spill.run_path(k);
+            std::thread::Builder::new().spawn_scoped(s, move || decode_run(&name, run, &tx))?;
             cursors.push(RunCursor::new(rx)?);
         }
         let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
@@ -152,8 +168,8 @@ pub(crate) fn merge_runs(runs: &[PathBuf], out: &mut BamOut) -> io::Result<()> {
                 || fill_groups(&mut heap, &mut cursors, n_groups),
                 || {
                     rayon::join(
-                        || compress_groups(&pending),
-                        || compressed.iter().try_for_each(|b| out.write_raw(b)),
+                        || pending.par_iter().map(&encode).collect::<io::Result<_>>(),
+                        || compressed.iter().try_for_each(|b| write(b)),
                     )
                 },
             );
@@ -161,7 +177,7 @@ pub(crate) fn merge_runs(runs: &[PathBuf], out: &mut BamOut) -> io::Result<()> {
             compressed = blocks?;
             pending = batch?;
             if pending.is_empty() {
-                return compressed.iter().try_for_each(|b| out.write_raw(b));
+                return compressed.iter().try_for_each(|b| write(b));
             }
         }
     })
@@ -197,23 +213,9 @@ fn fill_groups(
     Ok(groups)
 }
 
-/// BGZF-compress `groups` in parallel, one block list per group, in order.
-fn compress_groups(groups: &[Group]) -> io::Result<Vec<Vec<u8>>> {
-    groups
-        .par_iter()
-        .map(|g| {
-            let mut packer = BgzfPacker::default();
-            let mut start = 0;
-            for &end in &g.ends {
-                packer.push(&g.bytes[start..end])?;
-                start = end;
-            }
-            packer.finish()
-        })
-        .collect()
-}
-
-fn open_run(path: &Path) -> io::Result<RunReader> {
-    let file = BufReader::with_capacity(256 << 10, RetryIo::new(File::open(path)?));
+/// The run's handle is shared with its (finished) writer, so start over at its first byte.
+fn open_run(mut run: &File) -> io::Result<RunReader<'_>> {
+    run.rewind()?;
+    let file = BufReader::with_capacity(256 << 10, RetryIo::new(run));
     Ok(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(file)))
 }

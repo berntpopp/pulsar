@@ -1,8 +1,7 @@
 //! `pulsar-eval`: Reproducible hardware smoke tests (`H1`..`H4`), real-data
 //! human RNA-seq + VCF + Intron-Jaccard Beta-Binomial Screen validation (`H5`, `H7`, `H8`), and 20-sample whole-genome cohort benchmarks (`H9`).
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -22,7 +21,7 @@ use pulsar_io::gtf::{decode_quant_transcripts_meta, encode_quant_transcripts_met
 use pulsar_io::hugepage::{
     read_pidx_chrom_planes, read_pidx_meta_from_file, read_pidx_tables, write_pidx_with_planes,
 };
-use pulsar_io::retry_io::RetryIo;
+use pulsar_io::partial_file::OutputFile;
 
 use crate::real_data::{
     EvalError, build_chrom_lookup, check_exists, is_primary_contig_name, load_transcripts,
@@ -290,6 +289,8 @@ fn load_index_from_pidx(
 }
 
 /// Open a buffered SAM writer initialized with a single `@PG` header and optional `@RG` line (`#166`).
+/// The SAM appears under `sam_p` only when [`OutputFile::finish`] succeeds, which also returns its
+/// SHA-256 (hex) and size, hashed as it was written (`None` for `/dev/stdout`, a pipe, ...).
 ///
 /// # Errors
 /// Returns [`EvalError`] if creating or writing the SAM header fails.
@@ -298,22 +299,17 @@ pub fn open_sam_writer<C: ContigView>(
     fa_contigs: &[C],
     rg_line: Option<&str>,
     pg_line: Option<&str>,
-) -> Result<BufWriter<RetryIo<File>>, EvalError> {
-    let f = File::create(sam_p).map_err(|source| {
+) -> Result<OutputFile, EvalError> {
+    let io_err = |source| {
         EvalError::Io(IoError::File {
             path: sam_p.to_path_buf(),
             source,
         })
-    })?;
-    let mut w = BufWriter::with_capacity(4 << 20, RetryIo::new(f));
+    };
+    let mut w = OutputFile::create(sam_p, true).map_err(io_err)?;
     let hdr =
         format_sam_header_with_rg_and_cl(fa_contigs, env!("CARGO_PKG_VERSION"), rg_line, pg_line);
-    w.write_all(hdr.as_bytes()).map_err(|source| {
-        EvalError::Io(IoError::File {
-            path: sam_p.to_path_buf(),
-            source,
-        })
-    })?;
+    w.write_all(hdr.as_bytes()).map_err(io_err)?;
     Ok(w)
 }
 

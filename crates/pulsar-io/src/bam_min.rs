@@ -450,20 +450,6 @@ impl StreamingBamWriter<BufWriter<RetryIo<File>>> {
         contigs: &[C],
         rg_and_cl: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<Self, IoError> {
-        Self::create_with(path, contigs, rg_and_cl, |f| {
-            Ok(BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
-        })
-    }
-}
-
-impl<W: Write> StreamingBamWriter<W> {
-    /// As `create`, writing through `wrap(file)` (e.g. a buffered hashing writer).
-    pub fn create_with<C: ContigView>(
-        path: &Path,
-        contigs: &[C],
-        rg_and_cl: Option<(Option<&str>, Option<&str>)>,
-        wrap: impl FnOnce(File) -> io::Result<W>,
-    ) -> Result<Self, IoError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| IoError::File {
                 path: parent.to_path_buf(),
@@ -471,14 +457,16 @@ impl<W: Write> StreamingBamWriter<W> {
             })?;
         }
         File::create(path)
-            .and_then(wrap)
+            .map(|f| BufWriter::with_capacity(4 << 20, RetryIo::new(f)))
             .and_then(|w| Self::new(w, contigs, rg_and_cl.unwrap_or_default()))
             .map_err(|source| IoError::File {
                 path: path.to_path_buf(),
                 source,
             })
     }
+}
 
+impl<W: Write> StreamingBamWriter<W> {
     /// Initialize a streaming BAM writer and emit the `BGZF`-compressed `SO:coordinate` header.
     pub fn new<C: ContigView>(
         mut wtr: W,

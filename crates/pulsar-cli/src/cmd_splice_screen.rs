@@ -428,7 +428,7 @@ fn with_output<T>(
     path: &Path,
     body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
 ) -> io::Result<T> {
-    let partial = PartialFile::for_output(path);
+    let partial = PartialFile::for_output(path)?;
     let file = RetryIo::new(fs::File::create(
         partial.as_ref().map_or(path, PartialFile::path),
     )?);

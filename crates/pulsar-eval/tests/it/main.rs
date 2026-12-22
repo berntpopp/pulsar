@@ -1,7 +1,6 @@
 //! Integration and unit tests for `pulsar-eval` (`truth_eval`, `cohort_screen`, `score_junction_set`).
 
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use pulsar_core::aligner::{
     AlignConfig, FragmentLocus, IndexContig, IndexSnp, PairedStreamState, VariantSplicedIndex,
@@ -16,7 +15,6 @@ use pulsar_eval::cohort_screen::{
     compute_junction_set_comparison, exact_beta_binomial_two_sided_p, intron_jaccard_denom,
     recompute_cohort_beta_binomial,
 };
-use pulsar_eval::custom_bench::MAX_IN_MEMORY_BAM_PAIRS;
 use pulsar_eval::h9_cohort::discover_pe_cohort_samples;
 use pulsar_eval::h9_giab::{
     GiabVariantMetrics, HappySummaryMetrics, WhatshapCompareMetrics, evaluate_against_giab_truth,
@@ -388,8 +386,9 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
         "ID:rg1\\tSM:sample1",
         "@PG\tID:PULSAR\tPN:pulsar\tVN:0.9.0\tCL:pulsar align",
     );
-    if let Ok(mut w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
-        let _ = w.flush();
+    if let Ok(w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
+        assert!(!hdr_sam.exists(), "published by finish, not at open");
+        assert!(w.finish().is_ok_and(|d| d.is_some()));
     }
     let hdr_text = std::fs::read_to_string(&hdr_sam).unwrap_or_default();
     assert_eq!(hdr_text.matches("@PG\tID:PULSAR").count(), 1);
@@ -601,7 +600,6 @@ fn regression_tests_for_292_296_299_and_300() {
         jaccard: 0.4,
     };
     assert_eq!(intron_jaccard_denom(&r_dup), 50);
-    assert_eq!(MAX_IN_MEMORY_BAM_PAIRS, 25_000_000);
 
     let tmp = std::env::temp_dir().join(format!("pulsar_ws5_v13_{}", std::process::id()));
     let _ = std::fs::create_dir_all(tmp.join("samples"));

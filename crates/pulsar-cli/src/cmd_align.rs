@@ -20,6 +20,7 @@ use pulsar_core::seq_flat::FlatSeqStore;
 use pulsar_core::splice_refine::{
     FusionCandidate, detect_fusions_and_circrna_store, refine_long_alignments_store,
 };
+use pulsar_eval::custom_bench::OutputDigests;
 use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
@@ -662,7 +663,7 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     .map_err(|e| map_file_err(&opts.fasta, e))?
 }
 
-/// The effective config and, for `-o x.bam`, the BAM's digest entry for the provenance sidecar.
+/// The effective config and the alignment outputs' digest entries for the provenance sidecar.
 fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntry>), EvalError> {
     let args: Vec<String> = std::env::args().collect();
     let mut align_cfg = opts.config.align;
@@ -719,9 +720,23 @@ fn execute_short_align(opts: &AlignOpts) -> Result<(PulsarConfig, Vec<DigestEntr
         write_output(fr_p, pulsar_io::ga4gh::format_fraser2_tsv(&records))
             .map_err(|e| map_file_err(fr_p, e))?;
     }
-    let bam = opts.out_bam.as_deref().zip(report.out_bam_sha256);
-    let bam_digest = bam.and_then(|(p, d)| written_digest_entry(p, d));
-    Ok((opts.config.clone(), bam_digest.into_iter().collect()))
+    Ok((
+        opts.config.clone(),
+        written_digests(opts, report.out_digests),
+    ))
+}
+
+/// The digests of the alignment outputs, taken while they were written.
+fn written_digests(opts: &AlignOpts, d: OutputDigests) -> Vec<DigestEntry> {
+    let written = [
+        (&opts.out_sam, d.sam),
+        (&opts.out_bam, d.bam),
+        (&opts.out_cram, d.cram),
+    ];
+    written
+        .into_iter()
+        .filter_map(|(p, d)| written_digest_entry(p.as_deref()?, d?))
+        .collect()
 }
 
 fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
@@ -961,7 +976,7 @@ fn write_long_sam_file(
     (cfg, rg_line): (&PulsarConfig, Option<&str>),
 ) -> io::Result<(String, u64)> {
     // Written to `<out>.partial` and renamed when complete, so a failed run leaves no SAM (#371).
-    let partial = PartialFile::for_output(out_path);
+    let partial = PartialFile::for_output(out_path)?;
     let write_to = partial.as_ref().map_or(out_path, PartialFile::path);
     spill.rewind()?;
     let mut spill = BufReader::with_capacity(1 << 20, RetryIo::new(spill));

@@ -25,12 +25,13 @@ use pulsar_core::short_vcf::{
 };
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
-use pulsar_io::cram::write_paired_cram_file_with_rg_and_cl;
+use pulsar_io::cram_sort::SortingPcrmWriter;
 use pulsar_io::error::IoError;
 use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
     extract_rg_sample, format_fraser2_tsv,
 };
+use pulsar_io::partial_file::OutputFile;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -44,10 +45,6 @@ use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
     load_or_build_spliced_index_with_vcf_sample, open_sam_writer,
 };
-
-/// Maximum paired-end fragments buffered in RAM for PCRM/CRAM output (`#228`, `#296`). BAM output
-/// is an external merge sort whose memory is bounded by [`DEFAULT_SPILL_PAIRS`].
-pub const MAX_IN_MEMORY_BAM_PAIRS: usize = 25_000_000;
 
 /// Callable RNA-seq BED regions intersected with GIAB high-confidence intervals (`#6`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,9 +272,8 @@ pub struct CustomGenomeBenchReport {
     pub expressed_genes: usize,
     pub align_ms: f64,
     pub fragments_per_sec: f64,
-    /// SHA-256 (hex) and size of `--out-bam`, hashed while it was written (for provenance).
     #[serde(skip)]
-    pub out_bam_sha256: Option<(String, u64)>,
+    pub out_digests: OutputDigests,
     /// Split-read and discordant-pair fusion evidence, set when [`CustomGenomeBenchSpec::fusions`].
     #[serde(skip)]
     pub sr_fusions: Option<SrFusionEvidence>,
@@ -312,80 +308,44 @@ fn write_chunk_to_sam<W: Write>(
         .map_err(|s| io_file_err(sam_p, s))
 }
 
-/// The PCRM/CRAM pair buffer and the sorting BAM writer.
-type BamBatchState = (
-    Vec<FastqPair>,
-    Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
-    Option<SortingBamWriter>,
-);
+/// SHA-256 (hex) and size of a file, hashed while it was written.
+pub type WrittenDigest = Option<(String, u64)>;
 
-fn open_bam_outputs(
+/// The coordinate-sorted outputs; both sort externally in bounded memory.
+type SortedWriters = (Option<SortingPcrmWriter>, Option<SortingBamWriter>);
+
+fn open_sorted_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
-) -> Result<BamBatchState, EvalError> {
+) -> Result<SortedWriters, EvalError> {
     let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
-    let bam = spec
-        .out_bam
-        .as_deref()
+    let cram = (spec.out_cram.as_deref())
+        .map(|p| {
+            SortingPcrmWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS)
+                .map_err(|e| io_file_err(p, e))
+        })
+        .transpose()?;
+    let bam = (spec.out_bam.as_deref())
         .map(|p| SortingBamWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS))
         .transpose()?;
-    Ok((Vec::new(), Vec::new(), bam))
+    Ok((cram, bam))
 }
 
-fn append_to_bam_batch(
-    spec: &CustomGenomeBenchSpec,
-    chunk: &mut Vec<FastqPair>,
-    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    state: &mut BamBatchState,
-) -> Result<(), EvalError> {
-    if let Some(cram_p) = &spec.out_cram {
-        // ponytail: PCRM/CRAM is written from one in-memory batch (<= 25M pairs); give it BAM's external sort if larger CRAMs are needed.
-        if state.2.is_some() {
-            state.0.extend_from_slice(chunk);
-        } else {
-            state.0.append(chunk); // move, not clone: the chunk is not used after this
-        }
-        state.1.extend_from_slice(mates);
-        if state.0.len() > MAX_IN_MEMORY_BAM_PAIRS {
-            return Err(EvalError::Io(IoError::Parse {
-                path: cram_p.clone(),
-                detail: "PCRM/CRAM output requires <= 25M read pairs; use --out-bam or --out-sam for streaming multi-batch datasets"
-                    .to_owned(),
-            }));
-        }
-    }
-    if let (Some(bam_p), Some(w)) = (&spec.out_bam, &mut state.2) {
-        w.push(chunk, mates).map_err(|s| io_file_err(bam_p, s))?;
-    }
-    Ok(())
-}
-
-fn finish_bam_outputs(
+/// Feed one chunk to the sorted outputs; the BAM writer takes the pairs out of `chunk`.
+fn push_sorted_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
-    state: BamBatchState,
-) -> Result<Option<(String, u64)>, EvalError> {
-    let (pairs, mates, bam) = state;
-    if let Some(cram_p) = &spec.out_cram {
-        let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
-        write_paired_cram_file_with_rg_and_cl(
-            cram_p,
-            &index.chroms,
-            &pairs,
-            &mates,
-            Some(rg_and_cl),
-        )?;
+    (chunk, mates): (&mut Vec<FastqPair>, &[MatePair]),
+    (cram, bam): &mut SortedWriters,
+) -> Result<(), EvalError> {
+    if let (Some(p), Some(w)) = (&spec.out_cram, cram) {
+        w.push(&index.chroms, chunk, mates)
+            .map_err(|s| io_file_err(p, s))?;
     }
-    let bam_sha = match (&spec.out_bam, bam) {
-        (Some(bam_p), Some(w)) => Some(w.finish().map_err(|s| io_file_err(bam_p, s))?),
-        _ => None,
-    };
-    // Freeing up to 25M buffered CRAM pairs (3 heap blocks each) takes seconds; do it off the
-    // critical path. If no thread can be spawned the closure is dropped, freeing them here.
-    if !pairs.is_empty() {
-        let _ = std::thread::Builder::new().spawn(move || drop((pairs, mates)));
+    if let (Some(p), Some(w)) = (&spec.out_bam, bam) {
+        w.push(chunk, mates).map_err(|s| io_file_err(p, s))?;
     }
-    Ok(bam_sha)
+    Ok(())
 }
 
 type StreamAccumulators = (
@@ -404,7 +364,7 @@ type FinishedAccumulators = (
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
     FinishedAccumulators,
-    Option<(String, u64)>,
+    OutputDigests,
     Option<SrFusionEvidence>,
 );
 
@@ -619,14 +579,11 @@ fn reject_long_reads_for_packed_outputs(
 
 /// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
 struct ChunkWriters<'a> {
-    sam: Option<(
-        &'a Path,
-        std::io::BufWriter<pulsar_io::retry_io::RetryIo<std::fs::File>>,
-    )>,
+    sam: Option<(&'a Path, OutputFile)>,
     sam_buf: String,
     chr_names: Vec<String>,
     rg_id: Option<String>,
-    bam: BamBatchState,
+    sorted: SortedWriters,
 }
 
 impl<'a> ChunkWriters<'a> {
@@ -643,13 +600,14 @@ impl<'a> ChunkWriters<'a> {
             sam_buf: String::with_capacity(65_536),
             chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
             rg_id: rg.and_then(extract_rg_id),
-            bam: open_bam_outputs(spec, index)?,
+            sorted: open_sorted_outputs(spec, index)?,
         })
     }
 
     fn write(
         &mut self,
         spec: &CustomGenomeBenchSpec,
+        index: &VariantSplicedIndex,
         chunk: &mut Vec<FastqPair>,
         mates: &[MatePair],
     ) -> Result<(), EvalError> {
@@ -657,19 +615,33 @@ impl<'a> ChunkWriters<'a> {
         let sam_target = self.sam.as_mut().map(|(p, w)| (*p, w));
         let names = (&names[..], self.rg_id.as_deref());
         write_chunk_to_sam(sam_target, &mut self.sam_buf, chunk, mates, names)?;
-        append_to_bam_batch(spec, chunk, mates, &mut self.bam)
+        push_sorted_outputs(spec, index, (chunk, mates), &mut self.sorted)
     }
 
-    fn finish(
-        self,
-        spec: &CustomGenomeBenchSpec,
-        index: &VariantSplicedIndex,
-    ) -> Result<Option<(String, u64)>, EvalError> {
-        if let Some((sam_p, mut w)) = self.sam {
-            w.flush().map_err(|s| io_file_err(sam_p, s))?;
-        }
-        finish_bam_outputs(spec, index, self.bam)
+    /// Complete and publish every output.
+    fn finish(self, spec: &CustomGenomeBenchSpec) -> Result<OutputDigests, EvalError> {
+        let (cram, bam) = self.sorted;
+        let err = |p: &Option<PathBuf>, e| io_file_err(p.as_deref().unwrap_or(Path::new("-")), e);
+        Ok(OutputDigests {
+            sam: (self.sam.map(|(_, w)| w.finish()).transpose())
+                .map_err(|e| err(&spec.out_sam, e))?
+                .flatten(),
+            cram: (cram.map(SortingPcrmWriter::finish).transpose())
+                .map_err(|e| err(&spec.out_cram, e))?
+                .flatten(),
+            bam: (bam.map(SortingBamWriter::finish).transpose())
+                .map_err(|e| err(&spec.out_bam, e))?
+                .flatten(),
+        })
     }
+}
+
+/// SHA-256 (hex) and size of the alignment outputs, hashed while they were written (for provenance).
+#[derive(Debug, Clone, Default)]
+pub struct OutputDigests {
+    pub sam: WrittenDigest,
+    pub bam: WrittenDigest,
+    pub cram: WrittenDigest,
 }
 
 fn stream_align_and_write_outputs(
@@ -707,7 +679,7 @@ fn stream_align_and_write_outputs(
         if let Some(f) = fusions.as_mut() {
             f.record_chunk(index, chunk, mates, &spec.align_cfg);
         }
-        writers.write(spec, chunk, mates).map(|()| shards)
+        writers.write(spec, index, chunk, mates).map(|()| shards)
     };
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
@@ -739,11 +711,11 @@ fn stream_align_and_write_outputs(
     vcf_pending = sink(index, &mut prev.0, &prev.1)?;
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
-    let bam_sha = writers.finish(spec, index)?;
+    let digests = writers.finish(spec)?;
     let vcf_recs = vcf.map(|v| v.finish(&index.chroms, &ShortVcfConfig::default()));
     let genotyped = (vcf_recs.as_deref()).filter(|_| ase_from_calls(spec, snps));
     let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, genotyped.unwrap_or(&[]));
-    Ok((quant_out, (cov, qc, vcf_recs), bam_sha, fusions))
+    Ok((quant_out, (cov, qc, vcf_recs), digests, fusions))
 }
 
 fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
@@ -892,7 +864,7 @@ fn build_bench_report(
         expressed_genes,
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
-        out_bam_sha256: None,
+        out_digests: OutputDigests::default(),
         sr_fusions: None,
     }
 }
@@ -916,7 +888,7 @@ pub fn run_custom_genome_benchmark(
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let ((summary, q_recs), accs, bam_sha, sr_fusions) =
+    let ((summary, q_recs), accs, digests, sr_fusions) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
@@ -932,7 +904,7 @@ pub fn run_custom_genome_benchmark(
         (loaded.build_ms, align_ms),
         &summary,
     );
-    report.out_bam_sha256 = bam_sha;
+    report.out_digests = digests;
     report.sr_fusions = sr_fusions.map(|mut f| {
         f.annot = FusionAnnot::new(loaded.index.chroms.len(), &loaded.q_txs);
         f
