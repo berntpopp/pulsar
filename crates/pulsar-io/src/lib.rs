@@ -21,3 +21,4 @@ pub mod retry_io;
 pub mod sha_writer;
 mod spill;
 pub mod vcf;
+mod vcf_cohort;
