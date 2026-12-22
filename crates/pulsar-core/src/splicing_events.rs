@@ -10,10 +10,11 @@ use crate::splicing::{ReducedSpliceTensor, SpliceStrand};
 ///
 /// # Coordinate Conventions
 /// All coordinates (`upstream_donor`, `cassette_start`, `cassette_end`, `downstream_acceptor`)
-/// are stored in **1-based ascending genomic order** (`upstream_donor < cassette_start <= cassette_end < downstream_acceptor`),
+/// are 0-based in ascending genomic order (`upstream_donor < cassette_start < cassette_end < downstream_acceptor`);
+/// introns and the cassette are half-open, so `cassette_end` is the first base of the second intron,
 /// regardless of strand (`+`, `-`, or unknown).
 ///
-/// On the minus strand (`SpliceStrand::Minus`), biological transcription proceeds in the
+/// On the minus strand (`SpliceStrand::Reverse`), biological transcription proceeds in the
 /// reverse genomic direction: the biological 5' splice site (donor) is at the higher coordinate
 /// and the 3' splice site (acceptor) is at the lower coordinate. Downstream consumers comparing
 /// against transcript-oriented tools (e.g. `Outrigger`, `rMATS`, `SUPPA2`) must account for
@@ -38,10 +39,10 @@ pub struct SkippedExonEvent {
 /// `Outrigger` Mutually Exclusive Exons (`MXE`) quartet event and Exon-A `Psi`.
 ///
 /// # Coordinate Conventions
-/// Coordinates (`upstream_donor`, `exon_a_*`, `exon_b_*`, `downstream_acceptor`) are stored in
-/// **1-based ascending genomic order** (`upstream_donor < exon_a_start <= exon_a_end < exon_b_start <= exon_b_end < downstream_acceptor`).
+/// Coordinates (`upstream_donor`, `exon_a_*`, `exon_b_*`, `downstream_acceptor`) are 0-based,
+/// half-open and in ascending genomic order (`upstream_donor < exon_a_start < exon_a_end < exon_b_start < exon_b_end < downstream_acceptor`).
 ///
-/// On the minus strand (`SpliceStrand::Minus`), Exon A precedes Exon B in ascending genomic
+/// On the minus strand (`SpliceStrand::Reverse`), Exon A precedes Exon B in ascending genomic
 /// coordinates, which corresponds to the biologically downstream exon in transcript orientation.
 /// `psi` represents the relative inclusion ratio of path A (`exon_a`):
 /// `path_a_count / (path_a_count + path_b_count)`.
