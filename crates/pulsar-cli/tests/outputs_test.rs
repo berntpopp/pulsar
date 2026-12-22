@@ -346,3 +346,37 @@ fn a_non_utf8_argument_is_a_clean_error() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// IO-P8, IO-P2: nothing is created next to `/dev/stdout`, and `/dev/shm` holds ordinary files.
+/// `/dev` is a private tmpfs here.
+#[test]
+fn streams_get_no_extra_files_and_dev_shm_gets_its_sidecars() -> io::Result<()> {
+    let t = Tmp::new("dev")?;
+    let header = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\n";
+    let mut cohort = String::new();
+    for i in 0..25 {
+        fs::write(
+            t.p(&format!("s{i}.tsv")),
+            format!("{header}G\tG\tchr1\t+\t5\t1\t1\n"),
+        )?;
+        cohort = format!("{cohort} s{i}=s{i}.tsv");
+    }
+    let script = format!(
+        "mount -t tmpfs none /dev && mkdir /dev/shm &&
+         ln -s /proc/self/fd/1 /dev/stdout && : > /dev/null && cp ref.fa /dev/shm || exit 9
+         \"$PULSAR\" outrider -o /dev/stdout{cohort} >o.tsv && ls /dev >dev.txt || exit 8
+         \"$PULSAR\" {SR} --fasta /dev/shm/ref.fa -o /dev/shm/o.sam && cp /dev/shm/* ."
+    )
+    .replace("--fasta ref.fa ", "");
+    let Some((code, err)) = t.run_mounted(&script)? else {
+        return Ok(());
+    };
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("<out>.aberrant.tsv is not written"), "{err}");
+    assert_eq!(fs::read_to_string(t.p("dev.txt"))?, "null\nshm\nstdout\n");
+    assert!(fs::read_to_string(t.p("o.tsv"))?.starts_with("sample\t"));
+    let prov = fs::read_to_string(t.p("o.sam.prov.json"))?;
+    let inputs = prov.split("\"inputs\"").nth(1).unwrap_or_default();
+    assert!(inputs.contains("\"path\": \"/dev/shm/ref.fa\""), "{prov}");
+    Ok(())
+}
