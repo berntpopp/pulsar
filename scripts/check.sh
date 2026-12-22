@@ -21,7 +21,19 @@ step_fmt() { cargo fmt --all --check; }
 step_lint() { cargo lint; }
 step_docs() { RUSTDOCFLAGS="-D warnings" cargo docs; }
 step_doctest() { cargo test --workspace --all-features --locked --doc; }
-step_test() { need cargo-nextest cargo-nextest; cargo t; }
+step_test() {
+  need cargo-nextest cargo-nextest
+  local log rc=0
+  log=$(mktemp)
+  # NEXTEST_PROFILE=ci selects the CI profile; tests without their data append to PULSAR_SKIP_LOG.
+  PULSAR_SKIP_LOG="$log" cargo t || rc=$?
+  if [[ -s $log ]]; then
+    echo "    $(wc -l <"$log") test parts skipped for missing data (PULSAR_REQUIRE_DATA=1 makes them fail):" >&2
+    sort "$log" | sed 's/^/      /' >&2
+  fi
+  rm -f "$log"
+  return "$rc"
+}
 step_shear() { need cargo-shear cargo-shear; cargo shear; }
 step_typos() { need typos typos-cli; typos; }
 step_deny() { need cargo-deny cargo-deny; cargo deny check; }
