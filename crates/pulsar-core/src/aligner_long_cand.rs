@@ -247,14 +247,23 @@ pub(crate) fn local_window_runs(
     local_runs(ref_seq, read, window, false)
 }
 
+/// Unique read 15-mers of a [`local_runs`] scan.
+struct ReadKmers {
+    bloom: [u64; LOCAL_BLOOM_WORDS],
+    /// 15-mer -> read position ([`AMBIGUOUS`]: repeated in the read).
+    table: FxHashMap<u32, u32>,
+    /// Hits beyond this count mark the window as too repetitive.
+    cap: usize,
+}
+
+/// Append every unique read k-mer hit `(diagonal, r, g)` of `window` (at genome position `lo`) in
+/// genome order; `None` when the hits exceed `cap`.
 fn scan_window_kmer_hits(
     window: &[u8],
     lo: usize,
-    bloom: &[u64; LOCAL_BLOOM_WORDS],
-    table: &FxHashMap<u32, u32>,
-    cap: usize,
-) -> Option<Vec<(i64, u32, u32)>> {
-    let mut hits: Vec<(i64, u32, u32)> = Vec::new();
+    read: &ReadKmers,
+    hits: &mut Vec<(i64, u32, u32)>,
+) -> Option<()> {
     let (mut k, mut run) = (0u32, 0usize);
     for (i, &b) in window.iter().enumerate() {
         let v = BASE2_LUT[usize::from(b)];
@@ -268,20 +277,64 @@ fn scan_window_kmer_hits(
             continue;
         }
         let bit = bloom_bit(k);
-        if ((bloom[bit >> 6] >> (bit & 63)) & 1) == 0 {
+        if ((read.bloom[bit >> 6] >> (bit & 63)) & 1) == 0 {
             continue;
         }
-        if let Some(&r) = table.get(&k)
+        if let Some(&r) = read.table.get(&k)
             && r != AMBIGUOUS
             && let Ok(g) = u32::try_from(lo + i + 1 - LOCAL_SEED_K)
         {
-            if hits.len() == cap {
+            if hits.len() == read.cap {
                 return None;
             }
             hits.push((i64::from(g) - i64::from(r), r, g));
         }
     }
-    Some(hits)
+    Some(())
+}
+
+/// Windows at least this long use the aligned 8-mer prefilter.
+const PREFILTER_MIN_WINDOW: usize = 4_096;
+/// Reads with more distinct 15-mers than this fill the 65,536-bit 8-mer set too much to filter.
+const PREFILTER_MAX_KMERS: usize = 16_384;
+
+/// 2-bit code (`BASE2_LUT` order, first base most significant) of 8 `ACGTU` bases of either case;
+/// other bytes give an arbitrary code (the exact scan behind the filter rejects them).
+#[inline]
+fn code8(b: [u8; 8]) -> usize {
+    let raw = (u64::from_be_bytes(b) >> 1) & 0x0303_0303_0303_0303;
+    let mut x = raw ^ ((raw >> 1) & 0x0101_0101_0101_0101);
+    x = (x | (x >> 6)) & 0x000F_000F_000F_000F;
+    x = (x | (x >> 12)) & 0x0000_00FF_0000_00FF;
+    ((x | (x >> 24)) & 0xFFFF) as usize
+}
+
+/// [`scan_window_kmer_hits`] visiting only candidate 15-mers: a 15-mer contains exactly one
+/// 8-aligned 8-mer of the window, so a block whose 8-mer is in no unique read 15-mer rules out all
+/// 8 of its 15-mers. Same hits, same order, same `cap` rule.
+fn scan_window_prefiltered(
+    window: &[u8],
+    lo: usize,
+    read: &ReadKmers,
+    hits: &mut Vec<(i64, u32, u32)>,
+) -> Option<()> {
+    let mut set8 = vec![0u64; 1_024];
+    for (&k, _) in read.table.iter().filter(|&(_, &r)| r != AMBIGUOUS) {
+        for i in 0..8 {
+            let c = ((k >> (2 * i)) & 0xFFFF) as usize;
+            set8[c >> 6] |= 1u64 << (c & 63);
+        }
+    }
+    let (blocks, _) = window.as_chunks::<8>();
+    for (bi, &b) in blocks.iter().enumerate() {
+        let c = code8(b);
+        if (set8[c >> 6] >> (c & 63)) & 1 == 1 {
+            let from = (bi * 8).saturating_sub(7);
+            let to = (bi * 8 + LOCAL_SEED_K).min(window.len());
+            scan_window_kmer_hits(&window[from..to], lo + from, read, hits)?;
+        }
+    }
+    Some(())
 }
 
 fn local_runs(
@@ -312,11 +365,20 @@ fn local_runs(
     if !has_unique {
         return Vec::new();
     }
-    let Some(mut hits) =
-        scan_window_kmer_hits(&ref_seq[lo..hi], lo, &bloom, &table, read.len() * 4)
-    else {
-        return Vec::new();
+    let scan = if hi - lo >= PREFILTER_MIN_WINDOW && table.len() <= PREFILTER_MAX_KMERS {
+        scan_window_prefiltered
+    } else {
+        scan_window_kmer_hits
     };
+    let kmers = ReadKmers {
+        bloom,
+        table,
+        cap: read.len() * 4,
+    };
+    let mut hits = Vec::new();
+    if scan(&ref_seq[lo..hi], lo, &kmers, &mut hits).is_none() {
+        return Vec::new();
+    }
     drop_window_repeats(&mut hits, read.len());
     let runs = merge_diagonal_runs(&mut hits);
     let mut out = if supported_only {
@@ -458,6 +520,43 @@ mod tests {
         assert!(noise <= 2, "{noise} off-diagonal anchors");
     }
 
+    /// P3: the 8-mer prefilter must find exactly the hits of the plain scan, with `N` runs, lowercase
+    /// and `U` bases, at every window offset and end alignment, and for hits at both window ends.
+    #[test]
+    fn prefiltered_scan_matches_plain_scan() {
+        let mut g = pseudo_genome(20_011);
+        for i in (0..g.len()).step_by(977) {
+            g[i] = b"Nu-"[i % 3];
+        }
+        g[5_000..6_000].make_ascii_lowercase();
+        for off in 0..40usize {
+            let l = 4_096 + 397 * off;
+            let w = &g[off..off + l];
+            let read = [&w[..300], &w[1_001..1_400], &w[2_900..3_100], &w[l - 60..]].concat();
+            let mut table: FxHashMap<u32, u32> = FxHashMap::default();
+            let mut bloom = [0u64; LOCAL_BLOOM_WORDS];
+            for_each_kmer(&read, |r, k| {
+                table.insert(k, u32::try_from(r).unwrap_or(AMBIGUOUS));
+                let bit = bloom_bit(k);
+                bloom[bit >> 6] |= 1u64 << (bit & 63);
+            });
+            let kmers = ReadKmers {
+                bloom,
+                table,
+                cap: 1 << 20,
+            };
+            let (mut plain, mut fast) = (Vec::new(), Vec::new());
+            let _ = scan_window_kmer_hits(w, off, &kmers, &mut plain);
+            let _ = scan_window_prefiltered(w, off, &kmers, &mut fast);
+            assert!(plain.len() > 800, "{} hits", plain.len());
+            assert_eq!(plain, fast, "offset {off}");
+        }
+        for b in b"ACGTUacgtu" {
+            let lut = usize::from(BASE2_LUT[usize::from(*b)]);
+            assert_eq!(code8([*b; 8]), lut * 0x5555);
+        }
+    }
+
     #[test]
     fn repeated_read_kmers_and_windows_outside_reference_yield_nothing() {
         let poly_a = vec![b'A'; 200];
@@ -489,14 +588,13 @@ mod tests {
             let bit = bloom_bit(k);
             bloom[bit >> 6] |= 1u64 << (bit & 63);
         });
-        assert_eq!(
-            scan_window_kmer_hits(&at_cap, 0, &bloom, &table, cap).map(|v| v.len()),
-            Some(cap)
-        );
-        assert_eq!(
-            scan_window_kmer_hits(&over_cap, 0, &bloom, &table, cap),
-            None
-        );
+        let kmers = ReadKmers { bloom, table, cap };
+        for scan in [scan_window_kmer_hits, scan_window_prefiltered] {
+            let mut hits = Vec::new();
+            assert_eq!(scan(&at_cap, 0, &kmers, &mut hits), Some(()));
+            assert_eq!(hits.len(), cap);
+            assert_eq!(scan(&over_cap, 0, &kmers, &mut Vec::new()), None);
+        }
         // All-N window yields nothing; lowercase + U read matches uppercase T genome.
         let g = pseudo_genome(500);
         assert_eq!(

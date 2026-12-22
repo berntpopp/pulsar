@@ -99,6 +99,10 @@ pub(crate) fn refine_denovo_intron_split(
     let mut best = (i32::MIN, g1, g2.max(g1 + 50), SpliceStrand::Unknown);
     let r_base = (r1.min(r2).saturating_sub(10) as usize).min(seq.len());
     let r_stop = ((r1.max(r2) + 10) as usize).min(seq.len());
+    let a_cands: Vec<AcceptorCand> = a_cands
+        .iter()
+        .map(|&(a, bon)| acceptor_cand(chr, seq, (a, bon), diag_r, r_stop))
+        .collect();
     for &(d, d_bon) in &d_cands {
         let du = d as usize;
         let r_l = usize::try_from(i64::from(d) - diag_l)
@@ -107,38 +111,54 @@ pub(crate) fn refine_denovo_intron_split(
         let kl = r_l.saturating_sub(r_base).clamp(8, 64).min(r_l.min(du));
         let m_l = count_exact(&seq[r_l - kl..r_l], &chr.ref_seq[du - kl..du]);
         let sc_l = i32::try_from(m_l * 4).unwrap_or(0) - i32::try_from(kl * 2).unwrap_or(0) + d_bon;
-        for &(a, a_bon) in &a_cands {
-            if let Some((sc, st)) =
-                score_denovo_acceptor_cand(chr, seq, (d, r_l, sc_l), (a, a_bon, diag_r, r_stop))
+        for c in &a_cands {
+            if let Some((sc, st)) = score_denovo_acceptor_cand(chr, (d, r_l, sc_l), c)
                 && sc > best.0
             {
-                best = (sc, d, a, st);
+                best = (sc, d, c.a, st);
             }
         }
     }
     (best.1, best.2, best.3)
 }
 
-fn score_denovo_acceptor_cand(
+/// The terms of a de novo split that depend on its acceptor only (scored once per acceptor, not once
+/// per donor-acceptor pair).
+struct AcceptorCand {
+    a: u32,
+    r_r: usize,
+    sc_r: i32,
+}
+
+fn acceptor_cand(
     chr: &IndexedChrom,
     seq: &[u8],
-    (d, r_l, sc_l): (u32, usize, i32),
-    (a, a_bon, diag_r, r_stop): (u32, i32, i64, usize),
-) -> Option<(i32, SpliceStrand)> {
+    (a, a_bon): (u32, i32),
+    diag_r: i64,
+    r_stop: usize,
+) -> AcceptorCand {
     let au = a as usize;
     let r_r = usize::try_from(i64::from(a) - diag_r)
         .unwrap_or(0)
         .min(seq.len());
-    if a < d + MIN_INTRON_BP || r_l.abs_diff(r_r) > 10 {
-        return None;
-    }
     let kr = r_stop
         .saturating_sub(r_r)
         .clamp(8, 64)
         .min((seq.len() - r_r).min(chr.ref_seq.len() - au));
     let m_r = count_exact(&seq[r_r..r_r + kr], &chr.ref_seq[au..au + kr]);
     let sc_r = i32::try_from(m_r * 4).unwrap_or(0) - i32::try_from(kr * 2).unwrap_or(0) + a_bon;
-    let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, au);
+    AcceptorCand { a, r_r, sc_r }
+}
+
+fn score_denovo_acceptor_cand(
+    chr: &IndexedChrom,
+    (d, r_l, sc_l): (u32, usize, i32),
+    &AcceptorCand { a, r_r, sc_r }: &AcceptorCand,
+) -> Option<(i32, SpliceStrand)> {
+    if a < d + MIN_INTRON_BP || r_l.abs_diff(r_r) > 10 {
+        return None;
+    }
+    let (pair_bon, st) = canonical_motif_score(&chr.ref_seq, d as usize, a as usize);
     let pwm_bon = i32::from(quantize_splice_pwm_i8(&chr.ref_seq, d, a, st)).max(0);
     let pen = i32::try_from(r_l.abs_diff(r_r) * 2).unwrap_or(0);
     Some((sc_l + sc_r + pair_bon + pwm_bon - pen, st))
