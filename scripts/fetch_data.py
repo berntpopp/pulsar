@@ -16,6 +16,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import urllib.request
 from pathlib import Path
@@ -39,7 +40,15 @@ def rel_or_abs(path: Path) -> Path:
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
 
 
-def download_url(url: str, dest: Path, subsample_reads: int | None = None) -> None:
+def check_size_and_sha(path: Path, label: str, size: int, sha: str) -> None:
+    got = (path.stat().st_size, sha256_file(path))
+    if got != (size, sha):
+        raise RuntimeError(f"Checksum/size mismatch for {label}: got {got}, expected {(size, sha)}")
+
+
+def download_url(url: str, dest: Path, entry: dict) -> None:
+    """Download `url` to `<dest>.part` and move it to `dest` only once size and SHA-256 match `entry`."""
+    subsample_reads: int | None = entry.get("subsample_reads")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -77,6 +86,7 @@ def download_url(url: str, dest: Path, subsample_reads: int | None = None) -> No
             with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
                 while chunk := resp.read(65536):
                     out.write(chunk)
+        check_size_and_sha(tmp, f"{entry['id']} ({entry['path']})", entry["size"], entry["sha256"])
         tmp.replace(dest)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -112,12 +122,18 @@ def select_entries(
 
 
 def verify_or_fetch(
-    raw_dir: Path, tier: str = "default", only_id: str | None = None, verify_only: bool = False
+    raw_dir: Path,
+    tier: str = "default",
+    only_id: str | None = None,
+    verify_only: bool = False,
+    manifest_path: Path = MANIFEST_PATH,
 ) -> None:
-    if not MANIFEST_PATH.exists():
-        raise RuntimeError(f"Missing manifest: {MANIFEST_PATH}")
-    manifest = tomllib.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    if not manifest_path.exists():
+        raise RuntimeError(f"Missing manifest: {manifest_path}")
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
     entries = select_entries(manifest, tier, only_id)
+    if not entries:
+        raise RuntimeError(f"No manifest entries for tier '{tier}': nothing was verified")
     for entry in entries:
         eid = entry["id"]
         rel_path = entry["path"]
@@ -127,34 +143,25 @@ def verify_or_fetch(
         if not dest.resolve().is_relative_to(raw_dir.resolve()):
             raise RuntimeError(f"Path traversal detected for {eid}: {rel_path}")
         if dest.exists():
-            actual_size = dest.stat().st_size
-            actual_sha = sha256_file(dest)
-            if actual_size == expected_size and actual_sha == expected_sha:
+            try:
+                check_size_and_sha(dest, f"{eid} ({rel_path})", expected_size, expected_sha)
                 print(f"[OK] {eid}: {rel_path} ({expected_size} B)")
                 continue
-            if verify_only:
-                raise RuntimeError(
-                    f"[FAIL] Checksum/size mismatch for {eid} ({rel_path}): "
-                    f"got ({actual_size}, {actual_sha}), "
-                    f"expected ({expected_size}, {expected_sha})"
-                )
+            except RuntimeError as err:
+                if verify_only:
+                    raise RuntimeError(f"[FAIL] {err}") from err
+                # Tests only check that a file exists, so a bad one must not stay at its final path.
+                bad = dest.with_name(dest.name + ".mismatch")
+                dest.replace(bad)
+                print(f"[BAD] {err}; moved to {bad.name}", file=sys.stderr)
         elif verify_only:
             raise RuntimeError(f"[FAIL] Missing required file for {eid}: {dest}")
 
         last_err: Exception | None = None
-        subsample_reads = entry.get("subsample_reads")
         for u in [entry["url"], *entry.get("fallback_urls", [])]:
             try:
                 print(f"[DL] {eid}: {rel_path} <- {u}")
-                download_url(u, dest, subsample_reads=subsample_reads)
-                actual_size = dest.stat().st_size
-                actual_sha = sha256_file(dest)
-                if actual_size != expected_size or actual_sha != expected_sha:
-                    raise RuntimeError(
-                        f"Checksum/size mismatch for {eid} ({rel_path}): "
-                        f"got ({actual_size}, {actual_sha}), "
-                        f"expected ({expected_size}, {expected_sha})"
-                    )
+                download_url(u, dest, entry)
                 print(f"[OK] {eid}: {rel_path} verified ({expected_size} B)")
                 last_err = None
                 break
@@ -218,6 +225,46 @@ def export_fraser_fixture(raw_dir: Path) -> None:
     print(f"[FIXTURE] {rel_or_abs(out)} ({out.stat().st_size} B)")
 
 
+def selftest() -> int:
+    """Offline: a good file is fetched, a wrong hash never reaches the final path, stale files are replaced."""
+
+    def fails(fn) -> bool:
+        try:
+            fn()
+        except RuntimeError:
+            return True
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="pulsar-fetch-selftest-") as tmp:
+        root = Path(tmp)
+        (src := root / "src.txt").write_bytes(b"payload\n")
+        good = hashlib.sha256(b"payload\n").hexdigest()
+
+        def fetch(sha: str, verify_only: bool = False, tier: str = "default") -> None:
+            (root / "m.toml").write_text(
+                f'[[files]]\nid = "x"\npath = "d/x.txt"\nurl = "{src.as_uri()}"\nsha256 = "{sha}"\n'
+                'size = 8\nlicence = "none"\ncitation = "none"\n'
+            )
+            verify_or_fetch(root / "raw", tier, None, verify_only, root / "m.toml")
+
+        dest = root / "raw" / "d" / "x.txt"
+        ok = [
+            fails(lambda: fetch("0" * 64)) and not any(dest.parent.iterdir()),
+            fails(lambda: fetch(good, verify_only=True)),
+            not fails(lambda: fetch(good)) and dest.read_bytes() == b"payload\n",
+            not fails(lambda: fetch(good, verify_only=True)),
+            fails(lambda: fetch(good, tier="h9_large")),
+        ]
+        dest.write_bytes(b"stale!!\n")
+        ok.append(fails(lambda: fetch(good, verify_only=True)))
+        ok.append(fails(lambda: fetch("0" * 64)) and not dest.exists())
+    if not all(ok):
+        print(f"fetch_data.py --selftest: FAIL {ok}", file=sys.stderr)
+        return 1
+    print("fetch_data.py --selftest: PASS")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -243,7 +290,10 @@ def main() -> int:
         default=RAW_DIR,
         help="Override path to data/raw directory",
     )
+    parser.add_argument("--selftest", action="store_true", help="Run the offline selftest")
     args = parser.parse_args()
+    if args.selftest:
+        return selftest()
     try:
         verify_or_fetch(
             raw_dir=args.raw_dir,
