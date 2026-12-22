@@ -115,8 +115,8 @@ fn exonic_phased_snp_and_indel_ase_and_monoallelic_without_junction_counts() {
 
     let recs = qidx.quantify_counts(GeneFragmentCounts::default(), &summary);
     assert_eq!(recs.len(), 3);
-    assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (49, 1));
-    assert!((recs[0].ase_alt_fraction - 0.98).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-6);
+    assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (29, 1)); // deepest site of the set
+    assert!((recs[0].ase_alt_fraction - 29.0 / 30.0).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-6);
     assert_eq!((recs[1].h1_alt_count, recs[1].h2_ref_count), (2, 28));
     assert!((recs[1].ase_alt_fraction - (2.0 / 30.0)).abs() < 1e-9 && recs[1].ase_padj_fdr < 1e-4);
     assert_eq!((recs[2].h1_alt_count, recs[2].h2_ref_count), (15, 15));

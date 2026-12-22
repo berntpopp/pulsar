@@ -13,15 +13,15 @@ use pulsar_core::aligner::{
     VariantSplicedIndex, align_pair_mates, align_tiled_short_read,
 };
 use pulsar_core::coverage::{
-    CoverageAccumulator, build_disjoint_exons, format_bedgraph, format_disjoint_exon_tsv,
-    format_region_coverage_tsv,
+    CoverageAccumulator, build_disjoint_exons, format_disjoint_exon_tsv, format_region_coverage_tsv,
 };
 use pulsar_core::junction_learn::JunctionLearner;
-use pulsar_core::qc::QcAccumulator;
+use pulsar_core::qc::{FragmentReads, QcAccumulator};
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord, QuantTranscript, format_gene_quant_tsv};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{
-    ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord, format_short_read_vcf,
+    GenotypeCall, ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord,
+    append_short_read_vcf_rows, short_read_vcf_header,
 };
 use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier};
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
@@ -31,7 +31,7 @@ use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, append_paired_sam_records_with_rg, build_fraser2_records, extract_rg_id,
     extract_rg_sample, format_fraser2_tsv,
 };
-use pulsar_io::partial_file::OutputFile;
+use pulsar_io::partial_file::{OutputFile, TextOutput};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,17 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), EvalError> {
     pulsar_io::partial_file::write_output(path, text).map_err(|s| io_file_err(path, s))
 }
 
+/// [`write_text_file`] for a text produced in pieces: `body` hands them to its argument.
+fn stream_text_file(
+    path: &Path,
+    body: impl FnOnce(&mut dyn FnMut(&str) -> Result<(), EvalError>) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    let err = |s| io_file_err(path, s);
+    let mut out = TextOutput::create(path).map_err(err)?;
+    body(&mut |text| out.write_all(text.as_bytes()).map_err(err))?;
+    out.finish().map_err(err)
+}
+
 fn write_chunk_to_sam<W: Write>(
     sam_writer: Option<(&Path, &mut W)>,
     sam_buf: &mut String,
@@ -347,12 +358,8 @@ type StreamAccumulators = (
     Option<ShortReadVcfAccumulator>,
 );
 
-/// [`StreamAccumulators`] with the VCF accumulator finished into its records.
-type FinishedAccumulators = (
-    Option<CoverageAccumulator>,
-    Option<QcAccumulator>,
-    Option<Vec<ShortVcfRecord>>,
-);
+/// [`StreamAccumulators`] after the VCF is written.
+type FinishedAccumulators = (Option<CoverageAccumulator>, Option<QcAccumulator>);
 
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
@@ -386,6 +393,16 @@ fn init_stream_accumulators(
     (cov_acc, qc_acc, vcf_acc)
 }
 
+/// The reads of `p` for QC and ASE.
+fn fragment_reads(p: &FastqPair) -> FragmentReads<'_> {
+    let long = p.long_seqs.as_deref();
+    let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
+    (
+        (p.r1, &p.q1, s1),
+        (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
+    )
+}
+
 /// Record one chunk into the coverage/QC accumulators and return its VCF shards (observed with
 /// `vcf`'s config) for the caller to merge in chunk order; VCF, coverage and QC run in parallel.
 fn record_stream_chunk(
@@ -408,14 +425,8 @@ fn record_stream_chunk(
             c.record_mates(mates);
         }
         if let Some(q) = qc {
-            q.record_chunk(chunk.len(), mates, |i| {
-                let p = &chunk[i];
-                let long = p.long_seqs.as_deref();
-                let (s1, s2) = (long.map(|l| &l.0[..]), long.map(|l| &l.1[..]));
-                (
-                    (p.r1, &p.q1, s1),
-                    (p.r2, &p.q2, s2.filter(|s| !s.is_empty())),
-                )
+            q.record_chunk(&index.chroms, chunk.len(), mates, |i| {
+                fragment_reads(&chunk[i])
             });
         }
     };
@@ -666,7 +677,7 @@ fn stream_align_and_write_outputs(
     // recorded while chunk k aligns.
     let mut sink = |index: &VariantSplicedIndex, chunk: &mut Vec<FastqPair>, mates: &[MatePair]| {
         let ((), shards) = rayon::join(
-            || stream.record_mates(index, mates, &spec.align_cfg),
+            || stream.record_mates(index, mates, &spec.align_cfg, |i| fragment_reads(&chunk[i])),
             || record_stream_chunk((&mut cov, &mut qc), vcf_empty.as_ref(), index, chunk, mates),
         );
         if let Some(f) = fusions.as_mut() {
@@ -705,10 +716,12 @@ fn stream_align_and_write_outputs(
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
     let digests = writers.finish(spec)?;
-    let vcf_recs = vcf.map(|v| v.finish(&index.chroms, &ShortVcfConfig::default()));
-    let genotyped = (vcf_recs.as_deref()).filter(|_| ase_from_calls(spec, snps));
-    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, genotyped.unwrap_or(&[]));
-    Ok((quant_out, (cov, qc, vcf_recs), digests, fusions))
+    let genotyped = match vcf {
+        Some(v) => finish_vcf(spec, index, &v, ase_calls)?,
+        None => Vec::new(),
+    };
+    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, &genotyped);
+    Ok((quant_out, (cov, qc), digests, fusions))
 }
 
 fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
@@ -718,22 +731,52 @@ fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
         .unwrap_or_else(|| "SAMPLE_1".to_owned())
 }
 
+/// Genotype `acc` and write `--out-vcf` chromosome by chromosome, so that a run never holds all
+/// records or the whole text. Returns the records `--ase-from-calls` uses (none unless `keep`).
+fn finish_vcf(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    acc: &ShortReadVcfAccumulator,
+    keep: bool,
+) -> Result<Vec<ShortVcfRecord>, EvalError> {
+    let mut ase = Vec::new();
+    let mut each_chrom = |write: &mut dyn FnMut(&[ShortVcfRecord]) -> Result<(), EvalError>| {
+        acc.finish_chroms(&index.chroms, &ShortVcfConfig::default(), |recs| {
+            write(&recs)?;
+            let het =
+                |r: &ShortVcfRecord| matches!(r.gt, GenotypeCall::Het | GenotypeCall::HetAlts);
+            ase.extend(recs.into_iter().filter(|r| keep && het(r)));
+            Ok(())
+        })
+    };
+    let Some(vcf_p) = &spec.out_vcf else {
+        each_chrom(&mut |_| Ok(()))?;
+        return Ok(ase);
+    };
+    let contigs: Vec<(String, usize)> = (index.chroms.iter())
+        .map(|c| (c.name.clone(), c.ref_seq.len()))
+        .collect();
+    stream_text_file(vcf_p, |w| {
+        w(&short_read_vcf_header(&contigs, &bench_sample_name(spec)))?;
+        each_chrom(&mut |recs| {
+            // one bounded buffer per slice of rows, not per chromosome
+            recs.chunks(16_384).try_for_each(|part| {
+                let mut text = String::new();
+                append_short_read_vcf_rows(&mut text, part, &contigs);
+                w(&text)
+            })
+        })
+    })?;
+    Ok(ase)
+}
+
 fn write_monorail_coverage_and_qc(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     q_txs: &[QuantTranscript],
-    (cov_acc, qc_acc, vcf_recs): FinishedAccumulators,
+    (cov_acc, qc_acc): FinishedAccumulators,
 ) -> Result<(), EvalError> {
-    if let (Some(vcf_p), Some(recs)) = (&spec.out_vcf, vcf_recs) {
-        let contigs: Vec<(String, usize)> = index
-            .chroms
-            .iter()
-            .map(|c| (c.name.clone(), c.ref_seq.len()))
-            .collect();
-        let sample = bench_sample_name(spec);
-        write_text_file(vcf_p, &format_short_read_vcf(&recs, &contigs, &sample))?;
-    }
-    let Some(c) = cov_acc else {
+    let Some(mut c) = cov_acc else {
         return Ok(());
     };
     let chr_names: Vec<&str> = index.chroms.iter().map(|ch| ch.name.as_str()).collect();
@@ -746,10 +789,11 @@ fn write_monorail_coverage_and_qc(
     } else {
         Vec::new()
     };
-    let cov = c.finish(&disjoint, spec.out_bedgraph.is_some());
     if let Some(bg_p) = &spec.out_bedgraph {
-        write_text_file(bg_p, &format_bedgraph(&cov.bedgraph, &chr_names))?;
+        stream_text_file(bg_p, |w| c.write_bedgraph(&chr_names, w))?;
     }
+    let contig_lens: Vec<usize> = index.chroms.iter().map(|ch| ch.ref_seq.len()).collect();
+    let cov = c.finish(&disjoint, &contig_lens);
     if let Some(ex_p) = &spec.out_exon_counts {
         write_text_file(
             ex_p,

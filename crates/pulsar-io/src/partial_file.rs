@@ -153,12 +153,65 @@ impl Write for OutputFile {
     }
 }
 
+/// [`write_output`] for a text produced in pieces: published only by [`TextOutput::finish`], and
+/// gzip-compressed for a `.gz` name.
+#[derive(Debug)]
+pub enum TextOutput {
+    Plain(OutputFile),
+    Gzip(Box<GzEncoder<OutputFile>>),
+}
+
+impl TextOutput {
+    /// # Errors
+    /// See [`OutputFile::create`].
+    pub fn create(out: &Path) -> io::Result<Self> {
+        let f = OutputFile::create(out, false)?;
+        Ok(if has_gz_name(out) {
+            Self::Gzip(Box::new(GzEncoder::new(f, Compression::fast())))
+        } else {
+            Self::Plain(f)
+        })
+    }
+
+    /// Complete, close and publish the file.
+    ///
+    /// # Errors
+    /// See [`OutputFile::finish`].
+    pub fn finish(self) -> io::Result<()> {
+        let f = match self {
+            Self::Plain(f) => f,
+            Self::Gzip(enc) => enc.finish()?,
+        };
+        f.finish().map(drop)
+    }
+}
+
+impl Write for TextOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Gzip(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Gzip(w) => w.flush(),
+        }
+    }
+}
+
+fn has_gz_name(out: &Path) -> bool {
+    out.extension().is_some_and(|e| e == "gz")
+}
+
 /// Write `contents` to `out` through `<out>.partial` (in place for a special output), retrying
 /// transient `WouldBlock` (`EAGAIN`) errors on network filesystems. A `.gz` name gets gzip.
 pub fn write_output(out: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let gz;
     let mut contents = contents.as_ref();
-    if out.extension().is_some_and(|e| e == "gz") {
+    if has_gz_name(out) {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(contents)?;
         gz = enc.finish()?;

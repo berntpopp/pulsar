@@ -13,6 +13,7 @@ pub use crate::quant_diff::{
     compare_case_control_expression, compare_case_control_with_toxic_exons,
     detect_toxic_exons_and_nmd,
 };
+use crate::quant_vcf_ase::GenePhaseCounts;
 use crate::splicing::SpliceStrand;
 use crate::splicing_ae::golden_min;
 use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
@@ -84,6 +85,8 @@ pub struct GeneFragmentCounts {
     spliced: Vec<u32>,
     /// `(sum, count)` of unspliced `50..=800` bp spans for the mean fragment length.
     fld: (u64, u64),
+    /// Fragments per haplotype and `(gene, phase set)`, each counted once (`--vcf` runs).
+    pub(crate) ase: GenePhaseCounts,
     /// Loci folded so far (mapped or not): the run's `total_fragments`.
     pub(crate) fragments: usize,
 }
@@ -209,9 +212,9 @@ impl GeneQuantIndex {
         }
         counts.raw.resize(self.genes.len(), 0); // no chunk folded yet: all-zero counts
         counts.spliced.resize(self.genes.len(), 0);
-        let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
         let (jrows, vcalls) = (&summary.jaccard_rows, &summary.variant_calls);
-        let ase_counts = accumulate_combined_ase(self, jrows, vcalls);
+        let ase_counts = accumulate_combined_ase(self, jrows, vcalls, &counts.ase);
+        let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
         let ase_rho = estimate_sample_ase_rho(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;

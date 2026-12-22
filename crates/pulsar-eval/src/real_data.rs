@@ -319,7 +319,7 @@ fn load_annotated_index(
 ) -> Result<(VariantSplicedIndex, usize, usize, f64), EvalError> {
     let map = build_chrom_lookup(contigs);
     let (txs, _) = load_transcripts(gtf_p, &map)?;
-    let (snps, phasing) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
+    let (snps, phasing) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map, contigs))?;
     let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
     let t0 = Instant::now();
     let mut index = VariantSplicedIndex::try_build(contigs, &snps, &txs)?;

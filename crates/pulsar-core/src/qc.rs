@@ -10,8 +10,10 @@ use std::fmt::Write as _;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::aligner::IndexedChrom;
 use crate::aligner_verify::MateAlignment;
 use crate::coverage::CoverageSummary;
+use crate::qc_insert::cdna_insert_span;
 use crate::seq::PackedRead2Bit;
 
 /// Alias for [`MonorailQcReport`].
@@ -105,9 +107,11 @@ impl CycleRaw {
     }
 }
 
-/// One mate for QC: packed read, ASCII qualities, and the ASCII sequence of a `> 192` bp mate
-/// (whose packed read is empty).
+/// One mate's read for QC and ASE: packed read, ASCII qualities, and the ASCII sequence of a
+/// `> 192` bp mate (whose packed read is empty).
 pub type QcRead<'a> = (PackedRead2Bit, &'a [u8], Option<&'a [u8]>);
+/// One fragment's reads, as `(read 1, read 2)`.
+pub type FragmentReads<'a> = (QcRead<'a>, QcRead<'a>);
 
 /// Streaming accumulator for `seqtk fqchk`, `idxstats`, and insert-size distributions.
 #[derive(Debug, Default, Clone)]
@@ -146,13 +150,15 @@ impl QcAccumulator {
     }
 
     /// Accumulate a chunk of `(r1, q1, r2, q2)` reads and `(m1, m2)` alignments in parallel.
+    /// `chroms` give the annotated introns for the insert size.
     pub fn record_chunk<'a, F>(
         &mut self,
+        chroms: &[IndexedChrom],
         len: usize,
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
         get_read: F,
     ) where
-        F: Fn(usize) -> (QcRead<'a>, QcRead<'a>) + Sync,
+        F: Fn(usize) -> FragmentReads<'a> + Sync,
     {
         let num_chroms = self.chrom_mapped.len();
         let n = len.min(mates.len());
@@ -163,7 +169,7 @@ impl QcAccumulator {
                 let mut acc = Self::new(num_chroms);
                 let base = chunk_idx * QC_PAR_CHUNK;
                 for (off, m_pair) in m_slice.iter().enumerate() {
-                    acc.observe_fragment(get_read(base + off), m_pair);
+                    acc.observe_fragment(chroms, get_read(base + off), m_pair);
                 }
                 acc
             })
@@ -175,7 +181,8 @@ impl QcAccumulator {
 
     fn observe_fragment(
         &mut self,
-        (r1, r2): (QcRead<'_>, QcRead<'_>),
+        chroms: &[IndexedChrom],
+        (r1, r2): FragmentReads<'_>,
         (m1, m2): &(Option<MateAlignment>, Option<MateAlignment>),
     ) {
         self.total_fragments += 1;
@@ -193,9 +200,11 @@ impl QcAccumulator {
         if let (Some(a), Some(b)) = (m1.as_ref(), m2.as_ref()) {
             if a.is_proper_pair(b) {
                 self.concordant_pairs += 1;
-                let cdna_span = cdna_insert_span(a, b);
-                if cdna_span <= MAX_INSERT_HIST_BP {
-                    self.insert_hist[cdna_span] += 1;
+                let chr = chroms.get(usize::from(a.chrom_id));
+                let introns = chr.map_or(&[][..], |c| &c.annotated_donors);
+                let span = cdna_insert_span(introns, a, b);
+                if let Some(cnt) = span.and_then(|s| self.insert_hist.get_mut(s)) {
+                    *cnt += 1;
                 }
             } else {
                 self.discordant_pairs += 1;
@@ -334,24 +343,6 @@ impl QcAccumulator {
             per_cycle,
         }
     }
-}
-
-fn cdna_insert_span(a: &MateAlignment, b: &MateAlignment) -> usize {
-    let outer = a
-        .end_pos()
-        .max(b.end_pos())
-        .saturating_sub(a.start_pos().min(b.start_pos()));
-    let mut juncs = [(0u32, 0u32); 6];
-    let mut n = 0usize;
-    for jn in a.junctions_slice().iter().chain(b.junctions_slice()) {
-        let pair = (jn.donor_pos, jn.acceptor_pos);
-        if pair.0 < pair.1 && !juncs[..n].contains(&pair) && n < juncs.len() {
-            juncs[n] = pair;
-            n += 1;
-        }
-    }
-    let intron_sum: u32 = juncs[..n].iter().map(|&(d, ac)| ac - d).sum();
-    outer.saturating_sub(intron_sum) as usize
 }
 
 #[expect(clippy::cast_precision_loss, reason = "cycle counters fit in f64")]
@@ -563,7 +554,9 @@ mod tests {
         let (m3, m4) = (mock_mate(0, 100, 105, false), mock_mate(1, 200, 205, true));
         let mates = [(Some(m1), Some(m2)), (Some(m3), Some(m4))];
         let mut qc = QcAccumulator::new(2);
-        qc.record_chunk(2, &mates, |_| ((r1, b"IIIII", None), (r2, b"55555", None)));
+        qc.record_chunk(&[], 2, &mates, |_| {
+            ((r1, b"IIIII", None), (r2, b"55555", None))
+        });
         let cov = CoverageSummary {
             auc_all: 10,
             auc_q10: 10,

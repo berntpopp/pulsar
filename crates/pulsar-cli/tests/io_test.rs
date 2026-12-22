@@ -405,6 +405,34 @@ fn ignored_options_are_errors() -> io::Result<()> {
     Ok(())
 }
 
+/// Every text output named `*.gz` is gzip, streamed ones included, with the plain file's content.
+#[test]
+fn gz_names_give_gzip_with_the_same_content() -> io::Result<()> {
+    let t = Tmp::new("gz")?;
+    small_inputs(&t)?;
+    let outs = [("--out-vcf", "v.vcf"), ("--out-bedgraph", "b.bg")];
+    for gz in ["", ".gz"] {
+        let mut cmd = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq -o @o.sam".to_owned();
+        for (flag, name) in outs {
+            cmd.push_str(&format!(" {flag} @{name}{gz}"));
+        }
+        let (code, _, err) = run(&args_in(&t, &cmd))?;
+        assert_eq!(code, Some(0), "{err}");
+    }
+    for (_, name) in outs {
+        let raw = fs::read(t.p(&format!("{name}.gz")))?;
+        assert_eq!(raw.get(..2), Some(&[0x1f, 0x8b][..]), "{name}.gz is gzip");
+        let mut text = Vec::new();
+        io::Read::read_to_end(
+            &mut pulsar_io::error::open_maybe_gzip(Path::new(&t.p(&format!("{name}.gz"))))
+                .map_err(io::Error::other)?,
+            &mut text,
+        )?;
+        assert_eq!(text, fs::read(t.p(name))?, "{name}");
+    }
+    Ok(())
+}
+
 /// Gene-table options without a gene table are harmless: they warn, and the run succeeds.
 #[test]
 fn gene_table_options_without_a_gene_table_warn() -> io::Result<()> {

@@ -510,7 +510,7 @@ fn qc_300bp_and_600bp_reads_keep_exact_totals() {
         let qual = [vec![b'I'; head as usize], vec![b'#'; tail as usize]].concat();
         let empty = PackedRead2Bit::from_ascii(&[], &[]);
         let mut qc = QcAccumulator::new(1);
-        qc.record_chunk(1, &[(None, None)], |_| {
+        qc.record_chunk(&[], 1, &[(None, None)], |_| {
             (
                 (empty, &qual[..], Some(&seq[..])),
                 (empty, &qual[..], Some(&seq[..])),
@@ -537,7 +537,7 @@ fn qc_long_read_counts_lower_case_bases() {
     let qual = vec![b'I'; 250];
     let empty = PackedRead2Bit::from_ascii(&[], &[]);
     let mut qc = QcAccumulator::new(1);
-    qc.record_chunk(1, &[(None, None)], |_| {
+    qc.record_chunk(&[], 1, &[(None, None)], |_| {
         ((empty, &qual[..], Some(&seq[..])), (empty, &[][..], None))
     });
     let rep = qc.finish(&[("c1", 1_000)], &CoverageSummary::default());

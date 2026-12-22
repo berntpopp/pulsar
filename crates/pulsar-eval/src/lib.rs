@@ -137,7 +137,7 @@ fn load_or_build_spliced_index_inner(
         (txs, q_txs, Vec::new())
     };
     let (snps, phasing) = vcf.map_or(Ok(Default::default()), |(p, sm)| {
-        load_snps_for_sample(p, sm, &map)
+        load_snps_for_sample(p, sm, &map, &contigs)
     })?;
     mem_report::log_rss("after gtf/vcf");
     let t0 = Instant::now();

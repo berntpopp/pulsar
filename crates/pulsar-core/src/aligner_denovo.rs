@@ -8,8 +8,8 @@ use crate::aligner_rescue::{
     CoreContext, extend_exon_left, extend_exon_right, is_adapter_3p_at, is_adapter_5p_at,
 };
 use crate::aligner_verify::{
-    GenomicCand, MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words, count_range_ones,
-    find_xdrop_core, score_with_softclip, update_best_mate, verify_genomic_candidate,
+    GenomicCand, MateAlignment, compute_genomic_diff_words, count_range_ones, find_xdrop_core,
+    score_with_softclip, update_best_mate, verify_genomic_candidate,
 };
 use crate::junction_learn::all_junctions_known;
 use crate::quant_vcf_ase::{count_overlapped_hom_alt_sites, mate_haplotype};
@@ -248,87 +248,6 @@ fn rescue_mate_in_window(
         }
     }
     best
-}
-
-fn subtract_m1_spans(
-    m1_spans: &[AlignedSpan],
-    m2_spans: &[AlignedSpan],
-    ase_spans: &mut [AlignedSpan; MAX_MATE_SPANS * 2],
-) -> usize {
-    let mut w = m1_spans.len();
-    let mut push_iv = |lo: u32, hi: u32| {
-        if lo < hi && w < ase_spans.len() {
-            let len = u16::try_from(hi - lo).unwrap_or(u16::MAX);
-            (ase_spans[w], w) = (AlignedSpan::new(lo, hi, len), w + 1);
-        }
-    };
-    for &sp in m2_spans {
-        let mut cur = sp.start;
-        for &s1 in m1_spans {
-            if s1.end > cur && s1.start < sp.end {
-                push_iv(cur, s1.start);
-                cur = cur.max(s1.end);
-            }
-        }
-        push_iv(cur, sp.end);
-    }
-    w
-}
-
-pub(crate) fn dedup_mate_ase_spans(
-    index: &VariantSplicedIndex,
-    chrom_id: u8,
-    mates: (Option<&MateAlignment>, Option<&MateAlignment>),
-    ase_spans: &mut [AlignedSpan; MAX_MATE_SPANS * 2],
-    s_cnt: usize,
-) -> (usize, u16) {
-    let (Some(m1), Some(m2)) = mates else {
-        return (s_cnt, 0);
-    };
-    let (m1_s, m1_e) = (m1.start_pos(), m1.end_pos());
-    if m1.chrom_id != m2.chrom_id || m2.start_pos() >= m1_e || m2.end_pos() <= m1_s {
-        return (s_cnt, 0);
-    }
-    let m1_len = m1.spans_slice().len();
-    let w = subtract_m1_spans(m1.spans_slice(), m2.spans_slice(), ase_spans);
-    let (a1, a2) = (
-        u16::from(m1.alt_matches & 0x7F),
-        u16::from(m2.alt_matches & 0x7F),
-    );
-    let Some(chr) = index.chroms.get(usize::from(chrom_id)) else {
-        return (w, 0);
-    };
-    if a1 == 0 || a2 == 0 || chr.het_snps.is_empty() {
-        return (w, 0);
-    }
-    let snps_in = |list: &[AlignedSpan]| -> u16 {
-        list.iter()
-            .filter(|s| s.end > s.start)
-            .map(|s| {
-                let lo = chr.het_snps.partition_point(|&p| p < s.start);
-                let n = chr.het_snps[lo..]
-                    .iter()
-                    .take_while(|&&p| p < s.end)
-                    .count();
-                u16::try_from(n).unwrap_or(u16::MAX)
-            })
-            .fold(0u16, u16::saturating_add)
-    };
-    let (s1, s2, s2_rem) = (
-        snps_in(m1.spans_slice()),
-        snps_in(m2.spans_slice()),
-        snps_in(&ase_spans[m1_len..w]),
-    );
-    let ov = s2.saturating_sub(s2_rem);
-    let min_ov_alt = a2
-        .saturating_sub(s2_rem)
-        .max(a1.saturating_sub(s1.saturating_sub(ov)));
-    let max_ov_alt = ov.min(a1).min(a2);
-    if ov > 0 && min_ov_alt != max_ov_alt {
-        ase_spans[..m1_len].copy_from_slice(m1.spans_slice());
-        return (m1_len, a2);
-    }
-    (w, max_ov_alt)
 }
 
 type SplitDiag = (u8, i64, u16, u16, u16);

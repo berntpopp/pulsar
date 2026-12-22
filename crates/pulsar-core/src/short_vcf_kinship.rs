@@ -89,7 +89,7 @@ fn index_called_sites(
                 && r.ref_allele.is_empty()
                 && r.depth >= min_depth
                 && r.gq >= min_gq
-                && r.gt.is_called()
+                && matches!(r.gt, HomRef | Het | HomAlt)
         })
         .map(|r| {
             let (rb, ab) = (
@@ -203,7 +203,7 @@ mod tests {
             HomRef => (20, 0),
             Het => (10, 10),
             HomAlt => (0, 20),
-            GenotypeCall::Missing => (0, 0),
+            _ => (0, 0),
         };
         ShortVcfRecord {
             chrom_id: 0,
@@ -221,6 +221,7 @@ mod tests {
             ref_allele: Vec::new(),
             alt_allele: Vec::new(),
             is_rna_edit: false,
+            second_alt: None,
         }
     }
 

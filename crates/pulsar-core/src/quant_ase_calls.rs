@@ -38,16 +38,13 @@ impl GeneQuantIndex {
     // ponytail: motif-only APOBEC1 rule. APOBEC1 editing is tissue-specific (small intestine), so
     // elsewhere the dropped WCA sites are mostly true hets (HG002 LCL: 6 of 6); add a cohort/AF editing
     // model if real data needs either more editing removed or fewer hets lost.
-    fn is_editing_pattern(&self, r: &ShortVcfRecord, seq: &[u8]) -> bool {
+    fn is_editing_pattern(&self, r: &ShortVcfRecord, alt: u8, seq: &[u8]) -> bool {
         let base = |p: Option<u32>| {
             p.and_then(|p| seq.get(p as usize))
                 .map(u8::to_ascii_uppercase)
         };
         let (prev, next) = (base(r.pos_0b.checked_sub(1)), base(r.pos_0b.checked_add(1)));
-        let (rb, ab) = (
-            r.ref_base.to_ascii_uppercase(),
-            r.alt_base.to_ascii_uppercase(),
-        );
+        let (rb, ab) = (r.ref_base.to_ascii_uppercase(), alt.to_ascii_uppercase());
         // A REF that disagrees with the index gives no trustworthy context: not WCA.
         let wca = |five: Option<u8>, three: Option<u8>, c: u8| {
             base(Some(r.pos_0b)) == Some(rb)
@@ -84,19 +81,28 @@ impl GeneQuantIndex {
         };
         recs.iter()
             .filter(|r| {
+                let second = r.second_alt.iter().flat_map(|b| b.allele.iter().copied());
                 r.ref_allele.is_empty()
-                    && r.gt == GenotypeCall::Het
-                    && !self.is_editing_pattern(r, seq(r.chrom_id))
+                    && !(std::iter::once(r.alt_base).chain(second))
+                        .any(|alt| self.is_editing_pattern(r, alt, seq(r.chrom_id)))
             })
-            .map(|r| CalledVariant {
-                chrom_id: r.chrom_id,
-                pos_0b: r.pos_0b,
-                ref_allele: vec![r.ref_base],
-                alt_allele: vec![r.alt_base],
-                ref_count: r.ref_count,
-                alt_count: r.alt_count,
-                gq: r.gq,
-                ..CalledVariant::default()
+            .filter_map(|r| {
+                // A `1/2` site compares its two ALTs.
+                let (other, other_count) = match (r.gt, &r.second_alt) {
+                    (GenotypeCall::Het, _) => (r.ref_base, r.ref_count),
+                    (GenotypeCall::HetAlts, Some(b)) => (*b.allele.first()?, b.count),
+                    _ => return None,
+                };
+                Some(CalledVariant {
+                    chrom_id: r.chrom_id,
+                    pos_0b: r.pos_0b,
+                    ref_allele: vec![other],
+                    alt_allele: vec![r.alt_base],
+                    ref_count: other_count,
+                    alt_count: r.alt_count,
+                    gq: r.gq,
+                    ..CalledVariant::default()
+                })
             })
             .collect()
     }
@@ -149,6 +155,7 @@ mod tests {
             ref_allele: Vec::new(),
             alt_allele: Vec::new(),
             is_rna_edit: false,
+            second_alt: None,
         }
     }
 
@@ -162,7 +169,12 @@ mod tests {
             ..CalledVariant::default()
         };
         let credited = |all| {
-            let ase = accumulate_combined_ase(&overlapping(all), &[], std::slice::from_ref(&call));
+            let ase = accumulate_combined_ase(
+                &overlapping(all),
+                &[],
+                std::slice::from_ref(&call),
+                &crate::quant_vcf_ase::GenePhaseCounts::default(),
+            );
             ase.iter().filter(|&&c| c == (30, 4)).count()
         };
         assert_eq!(credited(false), 1);
@@ -259,6 +271,28 @@ mod tests {
         let calls = overlapping(false).ase_calls_from_genotyper(&ctx, &recs[1..2]);
         assert_eq!(calls[0].phased_h1_h2_counts(), Some((30, 4, None)));
         assert_eq!((calls[0].genotype.as_str(), calls[0].gq), ("0/1", 50));
+    }
+
+    /// Q3: a `1/2` call is ASE evidence of ALT1 against ALT2, unless either may be an edit.
+    #[test]
+    fn compound_het_call_compares_its_two_alts() {
+        let tri = |ref_base, alt_base, second: u8| ShortVcfRecord {
+            gt: GenotypeCall::HetAlts,
+            ref_count: 0,
+            alt_count: 30,
+            second_alt: Some(Box::new(crate::short_vcf::SecondAlt {
+                allele: vec![second],
+                count: 12,
+                af: 0.0,
+                pl: [0; 3],
+            })),
+            ..het(10_101, ref_base, alt_base)
+        };
+        let run = |r| overlapping(false).ase_calls_from_genotyper(&context_index(), &[r]);
+        let calls = run(tri(b'C', b'A', b'G'));
+        assert_eq!(calls[0].phased_h1_h2_counts(), Some((30, 12, None)));
+        assert_eq!(calls[0].ref_allele, b"G");
+        assert_eq!(run(tri(b'A', b'C', b'G')).len(), 0); // A>G on a + gene
     }
 
     /// No gene covers these sites, so a WCA match would drop them: contig start / end (no flank),
