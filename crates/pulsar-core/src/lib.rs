@@ -7,6 +7,7 @@
 pub mod aligner;
 mod aligner_denovo;
 mod aligner_exec;
+mod aligner_exon_skip;
 mod aligner_extend;
 pub use aligner_exec::PairedStreamState;
 mod aligner_locus;

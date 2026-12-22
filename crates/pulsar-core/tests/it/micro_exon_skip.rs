@@ -213,6 +213,62 @@ fn skip_reads_with_mismatches_on_the_shorter_side_stay_aligned() {
     }
 }
 
+/// An exact 8-11 bp overhang behind a skipped 100-bp exon, with introns beyond the 2.5 kb of the de
+/// novo scan: the skip junction, not the inclusion junction with a stub and an insertion.
+#[test]
+fn short_overhangs_of_a_skip_are_not_written_as_insertions() {
+    let s = sim(100);
+    let (mut n, mut other, mut far) = (0, 0, 0);
+    for (i, g) in s.genes.iter().enumerate() {
+        far += usize::from(g[2].0 - g[0].1 > 2_500);
+        for over in 8..=11 {
+            for left in [over, LEN - over] {
+                let m = align(
+                    &s,
+                    &read(&s, g, left, &[&s.seq[g[2].0..g[2].1]]),
+                    i % 3 == 0,
+                );
+                let got = (junctions(&m), m.nm(), m.soft_clipped);
+                n += 1;
+                other += usize::from(got != (vec![(g[0].1, g[2].0)], 0, 0));
+            }
+        }
+    }
+    // 8-9 bp may fit something nearer by chance.
+    assert!(other * 20 < n, "{other} of {n} without the skip junction");
+    assert!(far * 3 > GENES, "{far} genes with a long skip");
+}
+
+/// Control: a real 1-6 bp insertion 0-4 bp from the inclusion junction makes no skip junction.
+#[test]
+fn insertions_next_to_an_inclusion_junction_are_not_skips() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x494E_5331);
+    let s = sim(100);
+    for (i, g) in s.genes.iter().enumerate() {
+        let skip = (g[0].1, g[2].0);
+        let (e1, e2, e3) = (
+            &s.seq[g[0].0..g[0].1],
+            &s.seq[g[1].0..g[1].1],
+            &s.seq[g[2].0..g[2].1],
+        );
+        for (n, off) in (1..=6).flat_map(|n| (0..=4).map(move |off| (n, off))) {
+            let ins: Vec<u8> = (0..n).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+            for tail in [8 - off.min(3), 11] {
+                // The overhang of the read into the inclusion exon holds the insertion.
+                let r = [e1, &e2[..off], &ins, &e2[off..off + tail]].concat();
+                let l = [&e2[100 - off - tail..100 - off], &ins, &e2[100 - off..], e3].concat();
+                for r in [&r[r.len() - LEN..], &l[..LEN]] {
+                    let m = align(&s, r, false);
+                    assert!(
+                        !junctions(&m).contains(&skip),
+                        "gene {i}, {n} bp at {off}: {m:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A few bases that fit the exon before a junction, with nothing but a clip beyond them, are no
 /// evidence for the junction: next to a clip a block has the minimum anchor of 5 bp.
 #[test]

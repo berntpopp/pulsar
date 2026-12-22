@@ -2,6 +2,7 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_exon_skip::try_exon_skip_overhang;
 use crate::aligner_extend::extend_clipped_ends;
 use crate::aligner_overhang_scan::{
     try_far_left_overhang, try_far_right_overhang, try_near_left_overhang, try_near_right_overhang,
@@ -190,7 +191,7 @@ fn pack_rescued_spans(
 }
 
 #[inline]
-fn overhang_qual(len: usize, edits: u8) -> i32 {
+pub(crate) fn overhang_qual(len: usize, edits: u8) -> i32 {
     i32::try_from(len).unwrap_or(0) - 4 * i32::from(edits)
 }
 
@@ -258,12 +259,13 @@ pub(crate) fn rescue_right_overhang(
     ) {
         try_near_right_overhang(ctx, core_l, core_r, &mut best);
         try_paired_right_overhang(ctx, core_l, core_r, &mut best);
+        try_exon_skip_overhang(ctx, (core_l, core_r), true, &mut best);
         try_far_right_overhang(ctx, (core_l, core_r), &mut best);
     }
     best.map(|(_, h)| h)
 }
 
-fn eval_right_splice(
+pub(crate) fn eval_right_splice(
     ctx: &CoreContext<'_>,
     b: usize,
     junc: (u32, u32, SpliceStrand),
@@ -435,12 +437,13 @@ pub(crate) fn rescue_left_overhang(
     if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h)) {
         try_near_left_overhang(ctx, core_l, core_r, &mut best);
         try_paired_left_overhang(ctx, core_l, core_r, &mut best);
+        try_exon_skip_overhang(ctx, (core_l, core_r), false, &mut best);
         try_far_left_overhang(ctx, (core_l, core_r), &mut best);
     }
     best.map(|(_, h)| h)
 }
 
-fn eval_left_splice(
+pub(crate) fn eval_left_splice(
     ctx: &CoreContext<'_>,
     b: usize,
     junc: (u32, u32, SpliceStrand),
