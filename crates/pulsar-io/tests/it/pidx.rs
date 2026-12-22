@@ -9,13 +9,13 @@ use pulsar_core::index::{
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView};
 use pulsar_core::ref_planes::ChromPlanes;
 use pulsar_io::hugepage::{
-    HugePageBuffer, MmapFile, PIDX_MAGIC, PIDX_MAGIC_V2, PageMode, read_pidx_chrom_planes,
-    read_pidx_meta, read_pidx_tables, view_pidx_tables, write_pidx_raw_tables,
-    write_pidx_with_meta, write_pidx_with_planes,
+    HugePageBuffer, PIDX_MAGIC, PIDX_MAGIC_V2, PageMode, read_pidx_chrom_planes,
+    read_pidx_meta_from_file, read_pidx_tables, write_pidx_raw_tables, write_pidx_with_meta,
+    write_pidx_with_planes,
 };
 
 #[test]
-fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> {
+fn pidx_roundtrip_and_corruption_guards() -> std::io::Result<()> {
     let tmp = std::env::temp_dir().join(format!("pulsar_idx_rt_{}.pidx", std::process::id()));
     let mut b0 = PulsarHashBucket::EMPTY;
     b0.records[0] = PulsarHashRecord::new_hit(7, 3, false, 123_456);
@@ -37,21 +37,13 @@ fn zero_copy_pidx_mmap_roundtrip_and_corruption_guards() -> std::io::Result<()> 
         (42, 19),
         b"pidx-fp-v1",
     )?;
-    let m = MmapFile::open_huge(&tmp)?;
-    assert!(!m.is_empty());
-    assert!(m.len() >= 64);
-    assert_eq!(read_pidx_meta(&m)?, b"pidx-fp-v1");
-    let (hdr, view, blk) = view_pidx_tables(&m)?;
+    assert_eq!(read_pidx_meta_from_file(&tmp)?, b"pidx-fp-v1");
+    let (hdr, read) = read_pidx_tables(&tmp)?;
     assert_eq!(hdr.magic, PIDX_MAGIC);
     assert_eq!(hdr.total_seeds, 42);
     assert_eq!(hdr.reserved[0], (1u64 << 63) + 19);
-    assert_eq!(
-        (view.offsets, view.records),
-        (&dense.offsets[..], &dense.records[..])
-    );
-    assert_eq!(blk, &blocks[..]);
-    assert_eq!(view.bucket(0)[0].flat_coord(), 123_456);
-    assert_eq!(read_pidx_tables(&tmp)?.1, dense);
+    assert_eq!(read, dense);
+    assert_eq!(read.as_view().bucket(0)[0].flat_coord(), 123_456);
     let planes = read_pidx_chrom_planes(&tmp, &[blocks.len()])?;
     assert_eq!(planes[0].to_blocks(), blocks);
 
@@ -99,7 +91,7 @@ fn pidx_blocks_stream_into_per_contig_planes() -> std::io::Result<()> {
     Ok(())
 }
 
-/// A legacy v2 file converts exactly at load; it has no zero-copy view.
+/// A legacy v2 file converts exactly at load.
 fn check_v2_migration(
     tmp: &Path,
     (primary, overflow): (&[PulsarHashBucket], &[PulsarHashBucket]),
@@ -110,7 +102,6 @@ fn check_v2_migration(
     write_pidx_raw_tables(tmp, primary, overflow, &block_slices, (42, 19))?;
     let (hdr2, dense2) = read_pidx_tables(tmp)?;
     assert_eq!((hdr2.magic, &dense2), (PIDX_MAGIC_V2, dense));
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
     assert_eq!(
         read_pidx_chrom_planes(tmp, &[blocks.len()])?[0].to_blocks(),
         blocks
@@ -152,13 +143,12 @@ fn verify_corrupt_pidx_tables(
         records: &records,
     };
     let _ = write_pidx_with_meta(tmp, bad_dense, &block_slices, (42, 0), &[]);
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
     assert!(read_pidx_tables(tmp).is_err());
 
     let _ = fs::write(tmp, b"short");
-    assert!(MmapFile::open_huge(tmp).is_err());
+    assert!(read_pidx_tables(tmp).is_err());
     let _ = fs::write(tmp, [0u8; 128]);
-    assert!(MmapFile::open_huge(tmp).is_ok_and(|m| view_pidx_tables(&m).is_err()));
+    assert!(read_pidx_tables(tmp).is_err());
 }
 
 #[test]

@@ -1,13 +1,12 @@
 //! Linux `mmap` / `HugePage` (`MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`, `MAP_HUGETLB`) buffer backing.
 #![allow(
     unsafe_code,
-    reason = "OS-level anonymous and file-backed mmap/madvise/munmap for 2 MiB HugePage STLB elimination"
+    reason = "OS-level anonymous mmap/madvise/munmap for 2 MiB HugePage STLB elimination"
 )]
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::marker::PhantomData;
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
 
@@ -15,7 +14,7 @@ use pulsar_core::index::rayon::prelude::*;
 pub use pulsar_core::index::{PIDX_MAGIC, PIDX_MAGIC_V2, PidxHeader};
 use pulsar_core::index::{
     PulsarHashBucket, PulsarHashIndexView, PulsarHashRecord, RefAltCacheBlock,
-    zerocopy::{FromBytes, FromZeros, IntoBytes},
+    zerocopy::{FromZeros, IntoBytes},
 };
 use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView, validate_dense_hash_index};
 use pulsar_core::ref_planes::ChromPlanes;
@@ -192,86 +191,6 @@ fn try_map_hugetlb(byte_len: usize) -> Option<(*mut libc::c_void, usize)> {
     None
 }
 
-/// Read-only `MADV_HUGEPAGE`-advised file mapping for zero-copy `.pidx` index views (tests only;
-/// `align` loads through [`read_pidx_tables`]).
-#[derive(Debug)]
-pub struct MmapFile {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: Read-only private file mapping has no mutable aliasing across threads.
-unsafe impl Send for MmapFile {}
-// SAFETY: Shared `&MmapFile` exposes only immutable `&[u8]` slices.
-unsafe impl Sync for MmapFile {}
-
-impl MmapFile {
-    /// Open `path` as a read-only private `mmap` region advised with `MADV_HUGEPAGE` + `MADV_WILLNEED`.
-    pub fn open_huge(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
-        if len < size_of::<PidxHeader>() {
-            return Err(invalid_pidx("truncated .pidx file"));
-        }
-        // SAFETY: Read-only private mapping of a valid open file descriptor.
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
-        let mmap = Self { ptr, len };
-        let willneed_len = PidxHeader::ref_from_prefix(mmap.as_bytes())
-            .ok()
-            .and_then(|(hdr, _)| size_of::<PidxHeader>().checked_add(pidx_hash_bytes(hdr)?))
-            .map_or(len, |off| off.min(len));
-        // SAFETY: `raw .. raw + len` is a valid mapped range; advise THP across mapping.
-        let _ = unsafe { libc::madvise(raw, len, libc::MADV_HUGEPAGE) };
-        // SAFETY: `raw .. raw + willneed_len` (`willneed_len <= len`) is a valid mapped range.
-        let _ = unsafe { libc::madvise(raw, willneed_len, libc::MADV_WILLNEED) };
-        Ok(mmap)
-    }
-
-    /// Mapped byte length.
-    #[inline]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Return `true` iff `len == 0`.
-    #[inline]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Borrow the mapped file bytes.
-    #[inline]
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is valid for `self.len` immutable bytes for the lifetime of `self`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for MmapFile {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` came directly from `libc::mmap` in `open_huge`.
-        unsafe {
-            let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
-        }
-    }
-}
-
 /// Write a legacy v2 `.pidx` (64 B bucket tables, no metadata); kept to test the v2 -> v3 migration.
 pub fn write_pidx_raw_tables(
     path: &Path,
@@ -405,19 +324,7 @@ fn pidx_hash_bytes(hdr: &PidxHeader) -> Option<usize> {
     o.checked_add(r)
 }
 
-/// Borrow the trailing metadata bytes appended after the `RefAltCacheBlock` table in a `.pidx` file.
-pub fn read_pidx_meta(mmap: &MmapFile) -> io::Result<&[u8]> {
-    let bytes = mmap.as_bytes();
-    let (hdr, _) = PidxHeader::ref_from_prefix(bytes)
-        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
-    let (_, _, _, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
-    Ok(&bytes[bytes.len() - meta_len..])
-}
-
-/// Borrowed zero-copy slices of a memory-mapped v3 `.pidx` index file.
-pub type PidxTableViews<'a> = (PidxHeader, DenseHashIndexView<'a>, &'a [RefAltCacheBlock]);
-
-/// Owned `.pidx` hash table read directly from disk without an intermediate `mmap` copy.
+/// Owned `.pidx` hash table read directly from disk.
 pub type OwnedPidxTables = (PidxHeader, DenseHashIndex);
 
 fn parse_pidx_counts(
@@ -454,38 +361,7 @@ fn parse_pidx_counts(
     Ok((n_pri, n_ov, n_blk, meta_len))
 }
 
-/// Borrow `(PidxHeader, dense table, blocks)` zero-copy from a memory-mapped v3 `.pidx` file
-/// (a legacy v2 file is refused: load it with [`read_pidx_tables`], which converts it).
-pub fn view_pidx_tables(mmap: &MmapFile) -> io::Result<PidxTableViews<'_>> {
-    let bytes = mmap.as_bytes();
-    let (hdr, rest) = PidxHeader::ref_from_prefix(bytes)
-        .map_err(|_| invalid_pidx("invalid .pidx header alignment or size"))?;
-    let (n_pri, n_ov, n_blk, meta_len) = parse_pidx_counts(hdr, bytes.len())?;
-    if hdr.magic != PIDX_MAGIC {
-        return Err(invalid_pidx(
-            "legacy v2 .pidx has no zero-copy view; rebuild it",
-        ));
-    }
-    let truncated = || invalid_pidx("truncated .pidx tables");
-    let (o_len, r_len) = dense_table_bytes(n_pri, n_ov).ok_or_else(truncated)?;
-    let (o_bytes, rest) = rest.split_at_checked(o_len).ok_or_else(truncated)?;
-    let (r_bytes, rest) = rest.split_at_checked(r_len).ok_or_else(truncated)?;
-    let (offsets, _) =
-        <[u32]>::ref_from_prefix_with_elems(o_bytes, n_pri + 1).map_err(|_| truncated())?;
-    let (records, _) =
-        <[PulsarHashRecord]>::ref_from_prefix_with_elems(r_bytes, n_ov).map_err(|_| truncated())?;
-    let (blk, rest) = <[RefAltCacheBlock]>::ref_from_prefix_with_elems(rest, n_blk)
-        .map_err(|_| invalid_pidx("truncated .pidx reference blocks"))?;
-    if rest.len() != meta_len {
-        return Err(invalid_pidx("mismatched .pidx trailing metadata length"));
-    }
-    let view = DenseHashIndexView { offsets, records };
-    validate_dense_hash_index(&view).map_err(|_| invalid_pidx("corrupt .pidx dense offsets"))?;
-    Ok((*hdr, view, blk))
-}
-
-/// Read `(PidxHeader, dense table)` directly into owned vectors without a transient `mmap`
-/// duplicate; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
+/// Read `(PidxHeader, dense table)` directly into owned vectors; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
 /// file is converted exactly. The reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     let (file, hdr, (n_pri, n_ov, _)) = open_pidx(path)?;
