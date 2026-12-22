@@ -48,7 +48,7 @@ fn index(s: &[u8]) -> VariantSplicedIndex {
     idx
 }
 
-type Got = Option<(Vec<(u32, u32)>, (u8, u8))>;
+type Got = Option<(Vec<(u32, u32)>, (u16, u16))>;
 
 /// 150-bp read across learned junction `(d, a)` with `left` bp before `d`.
 fn align(idx: &VariantSplicedIndex, s: &[u8], (d, a): (u32, u32), left: usize) -> Got {

@@ -40,7 +40,7 @@ fn index(seq: &[u8]) -> VariantSplicedIndex {
     VariantSplicedIndex::build(&[ctg], &[], &[tx])
 }
 
-type Summary = (Vec<(u32, u32, SpliceStrand)>, (u8, u8), Vec<i8>);
+type Summary = (Vec<(u32, u32, SpliceStrand)>, (u16, u16), Vec<i8>);
 
 /// `exon A (left bp) + pseudoexon (+ optional 4-bp insertion) + exon C`, 150 bp.
 fn align_whole_pe(idx: &VariantSplicedIndex, s: &[u8], left: usize, ins: bool) -> Option<Summary> {

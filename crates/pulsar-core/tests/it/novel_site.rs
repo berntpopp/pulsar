@@ -75,7 +75,7 @@ fn align_split_rc(
 }
 
 /// `(junctions, inline indel count, aligned read range)`.
-fn summary(m: &MateAlignment) -> (Vec<(u32, u32)>, usize, (u8, u8)) {
+fn summary(m: &MateAlignment) -> (Vec<(u32, u32)>, usize, (u16, u16)) {
     let juncs = m
         .junctions_slice()
         .iter()

@@ -157,6 +157,77 @@ fn align_refuses_an_index_that_does_not_fit() -> io::Result<()> {
     Ok(())
 }
 
+/// Rows of a VCF with a het SNP every 700 bp of the first contig of `fasta`.
+fn snp_rows(fasta: &str) -> io::Result<Vec<String>> {
+    let text = fs::read_to_string(fasta)?;
+    let mut lines = text.lines();
+    let name = lines.next().and_then(|l| l[1..].split_whitespace().next());
+    let seq: String = lines.take_while(|l| !l.starts_with('>')).collect();
+    let row = |(i, r): (usize, char)| {
+        let alt = if r.eq_ignore_ascii_case(&'A') {
+            'C'
+        } else {
+            'A'
+        };
+        let name = name.unwrap_or_default();
+        format!("{name}\t{}\t.\t{r}\t{alt}\t.\tPASS\t.\tGT\t0|1\n", i + 1)
+    };
+    let at = seq.chars().enumerate().skip(350).step_by(700);
+    Ok(at.filter(|x| x.1 != 'N').map(row).collect())
+}
+
+/// An index with a VCF is refused by a run without one (its ALT alleles would count as reference
+/// bases); another VCF is a warning; the same SNPs in another file are neither.
+#[test]
+fn align_checks_the_variants_of_an_index() -> io::Result<()> {
+    let t = Tmp::new("variants")?;
+    let (fa, r1, r2) = (
+        golden("reference.fa"),
+        golden("sr/R1.fq.gz"),
+        golden("sr/R2.fq.gz"),
+    );
+    let head = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n";
+    let rows = snp_rows(&fa)?;
+    let same: String = (rows.iter().rev())
+        .map(|r| r.replace("0|1", "1/0"))
+        .collect();
+    fs::write(t.p("a.vcf"), format!("{head}{}", rows.concat()))?;
+    fs::write(t.p("same.vcf"), format!("##x=y\n{head}{same}"))?;
+    fs::write(t.p("other.vcf"), format!("{head}{}", rows[1..].concat()))?;
+    let vcf = |name: &str| match name {
+        "" => Vec::new(),
+        n => vec!["--vcf".to_owned(), t.p(n)],
+    };
+    for (idx, v) in [("a.pidx", "a.vcf"), ("plain.pidx", "")] {
+        let args = ["index", "--fasta", &fa, "-o", &t.p(idx)].map(str::to_owned);
+        let (code, _, err) = run(&[&args[..], &vcf(v)].concat())?;
+        assert_eq!(code, Some(0), "{err}");
+    }
+    let short = ["--pair", &r1, &r2];
+    let long = ["--preset", "hifi", "--long", &golden("hifi/R1.fq.gz")];
+    let (refused, warned) = ("give the --vcf", "built with other variants");
+    for (idx, v, reads, want_code, want) in [
+        ("a.pidx", "a.vcf", &short[..], 0, ""),
+        ("a.pidx", "same.vcf", &short, 0, ""),
+        ("a.pidx", "other.vcf", &short, 0, warned),
+        ("a.pidx", "", &short, 1, refused),
+        ("a.pidx", "", &long, 0, warned), // long reads never use the stored planes
+        ("plain.pidx", "", &short, 0, ""),
+        ("plain.pidx", "a.vcf", &short, 0, warned),
+    ] {
+        let args = ["align", "--fasta", &fa, "--index", &t.p(idx)].map(str::to_owned);
+        let reads: Vec<String> = reads.iter().map(|&s| s.to_owned()).collect();
+        let out = ["-o".to_owned(), t.p("o.sam")];
+        let (code, _, err) = run(&[&args[..], &vcf(v), &reads, &out].concat())?;
+        let ctx = format!("{idx} with '{v}' {reads:?}: {err}");
+        assert_eq!(code, Some(want_code), "{ctx}");
+        for msg in [refused, warned] {
+            assert_eq!(err.contains(msg), msg == want, "{ctx}");
+        }
+    }
+    Ok(())
+}
+
 /// IO-7: the sidecar names the build's commit, whatever repository the run was started in, and
 /// never reuses a digest of a file that was replaced.
 #[test]

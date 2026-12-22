@@ -215,7 +215,7 @@ pub(crate) fn verify_genomic(
         return Some(MateAlignment::single_span(
             (chrom_id, is_rc, RealignTier::Tier0HammingVcf),
             (ed, ed, alts, 0),
-            (0, read.len),
+            (0, len_u16),
             AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16),
         ));
     }
@@ -288,7 +288,7 @@ fn try_full_genomic_gapped(
         let span = AlignedSpan::new(g_pos, g_pos + u32::from(len_u16), len_u16);
         update_best_mate(
             best,
-            MateAlignment::single_span(meta, (ed, ed, alts, 0), (0, ctx.read.len), span),
+            MateAlignment::single_span(meta, (ed, ed, alts, 0), (0, u16::from(ctx.read.len)), span),
         );
     }
     if total_errs > 0

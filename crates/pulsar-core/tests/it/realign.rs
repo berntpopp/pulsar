@@ -301,7 +301,7 @@ fn pe300_and_ultima400_split_and_align_spliced_end_to_end() {
     let spliced_300 = [&seq[200..350], &seq[600..750]].concat();
     let aln = align_tiled_short_read(&idx, &spliced_300, &[b'I'; 300], &cfg).unwrap();
     assert_eq!((aln.span_cnt, aln.junc_cnt, aln.edit_distance), (2, 1, 0));
-    assert_eq!((aln.r_end, aln.r_end_u16()), (255, 300));
+    assert_eq!(aln.r_end, 300);
     assert_eq!((aln.spans[0].start, aln.spans[0].end), (200, 350));
     assert_eq!((aln.spans[1].start, aln.spans[1].end), (600, 750));
 
@@ -374,7 +374,7 @@ fn short_multi_indel_reads() {
     .0
     .unwrap();
     assert_eq!(
-        (m_two.start_pos(), m_two.end_pos(), m_two.indels()),
+        (m_two.start_pos(), m_two.end_pos(), m_two.indels_u16()),
         (1000, 1152, ([(45, -3), (105, 5)], 2))
     );
 }
@@ -446,7 +446,7 @@ fn tiled_short_read_overlap_indel_dedup_unmappable_tile0_and_195bp_tail() {
     let m_t1 = align_tiled_short_read(&idx, &unmap_t0, &[b'I'; 300], &cfg).unwrap();
     assert!(m_t1.r_start >= 108);
     assert_eq!(m_t1.r_end_u16(), 300);
-    assert_eq!(u16::from(m_t1.soft_clipped), u16::from(m_t1.r_start));
+    assert_eq!(m_t1.soft_clipped, m_t1.r_start);
 
     // #204: 400 bp reverse-strand (3-tile) spliced read aligns full-length with r_start == 0, r_end_u16() == 400
     let fwd_400 = [&seq[150..350], &seq[600..800]].concat();

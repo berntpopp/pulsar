@@ -16,7 +16,7 @@ use pulsar_core::splicing::SpliceStrand;
 use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::write_output;
 
-use crate::cohort_out::{MIN_COHORT, check_output, file_err};
+use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err};
 use crate::{CliError, next_arg_path, next_parsed};
 
 /// Parsed `pulsar outrider` arguments.
@@ -294,14 +294,14 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     for s in aberrant {
         let _ = writeln!(bad, "{}", a.samples.get(s).map_or("?", |x| x.0.as_str()));
     }
-    let mut path = a.out.clone().into_os_string();
-    path.push(".aberrant.tsv");
-    write_table(Path::new(&path), bad)?;
+    if let Some(path) = extra_table(&a.out, ".aberrant.tsv") {
+        write_table(&path, bad)?;
+    }
     // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
-    if let Some(line) = q_line {
-        let mut path = a.out.clone().into_os_string();
-        path.push(".latent_q.tsv");
-        write_table(Path::new(&path), format!("latent_q\tsource\n{line}"))?;
+    if let Some(line) = q_line
+        && let Some(path) = extra_table(&a.out, ".latent_q.tsv")
+    {
+        write_table(&path, format!("latent_q\tsource\n{line}"))?;
     }
     Ok(())
 }
