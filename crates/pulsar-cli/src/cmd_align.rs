@@ -1392,7 +1392,7 @@ mod tests {
         fs::write(
             &multi_vcf,
             "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
-             chr1\t20\t.\tG\tA\t60\tPASS\t.\tGT\t0/0\t0/1\n",
+             chr1\t20\t.\tC\tA\t60\tPASS\t.\tGT\t0/0\t0/1\n",
         )?;
         let base = format!(
             "--fasta {} --single {} --vcf {} --rg @RG\\tID:rg1\\tSM:PROBAND_1 --out-vcf {} --out-fraser {}",
