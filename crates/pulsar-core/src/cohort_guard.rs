@@ -16,6 +16,13 @@
 //! `1 + 2 |w|^2`, the noise the regression adds. A sample stands apart when that ratio exceeds
 //! `omega(beta)^2` (Gavish & Donoho 2014): alone, it would hold a factor above the noise threshold.
 //! Members of a group must each exceed it when the whole group is predicted from the others.
+//!
+//! All this takes the median sample for a normal one whose residual is noise. In a cohort of
+//! replicates, or of one or two libraries per patient and condition, the median residual is that
+//! between two libraries of one person, and every person stands apart. "Apart from the cohort" is a
+//! statement about exceptions, so when more than a quarter of the samples stand apart nobody is
+//! marked and only their number is reported. Up to a quarter the median sample lies within the lower
+//! two thirds of the remaining ones; beyond that, the noise level itself is in doubt.
 
 use rayon::prelude::*;
 
@@ -31,8 +38,20 @@ const MIN_SAMPLES: usize = 8;
 const PARTNERS: usize = 4;
 const MAX_ROUNDS: usize = 30;
 const TOL: f64 = 1e-3;
+/// Largest share of the cohort that can stand apart from it.
+const MAX_SHARE: f64 = 0.25;
 /// Rows standardised at a time.
 const BLOCK: usize = 512;
+
+/// Samples whose profile no other sample of the cohort shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StandingApart {
+    /// Groups of one to three samples, ascending, no sample twice.
+    pub groups: Vec<Vec<usize>>,
+    /// If more than a quarter of the cohort would be marked: how many. `groups` is empty then,
+    /// because this describes the design (replicates, several tissues), not single samples.
+    pub unmarked: usize,
+}
 
 /// Median-centred, MAD-scaled and clipped copy of a row (zeros if it has no spread).
 fn standardise(row: &[f64], keep: &[usize]) -> Vec<f64> {
@@ -169,22 +188,23 @@ fn at_noise_level(gram: &[f64], n: usize) -> Option<Unshared> {
     (lambda > 0.0).then(|| Unshared::at(gram, n, lambda))
 }
 
-/// Groups of one to three samples (ascending, no sample twice) whose profile over the log-scale
-/// `rows` (rows x `n`) no other sample shares. Samples without data (all-zero columns) are skipped.
+/// The samples whose profile over the log-scale `rows` (rows x `n`) no other sample shares. Samples
+/// without data (all-zero columns) are skipped.
 #[must_use]
-pub(crate) fn samples_standing_apart(rows: &[Vec<f64>], n: usize) -> Vec<Vec<usize>> {
+#[expect(clippy::cast_precision_loss, reason = "sample counts fit in f64")]
+pub(crate) fn samples_standing_apart(rows: &[Vec<f64>], n: usize) -> StandingApart {
     let keep: Vec<usize> = (0..n)
         .filter(|&s| rows.iter().any(|r| r[s].abs() > 0.0))
         .collect();
     if keep.len() < MIN_SAMPLES || rows.len() < 2 * keep.len() {
-        return Vec::new();
+        return StandingApart::default();
     }
     let width = keep.len();
     let Some(fit) = at_noise_level(&standardised_gram(rows, &keep), width) else {
-        return Vec::new();
+        return StandingApart::default();
     };
     let cut = fit.lambda * gavish_donoho_omega(width, rows.len()).powi(2);
-    let mut out: Vec<Vec<usize>> = (0..width)
+    let mut groups: Vec<Vec<usize>> = (0..width)
         .filter(|&s| fit.residual(&[s]) > cut)
         .map(|s| vec![s])
         .collect();
@@ -196,15 +216,25 @@ pub(crate) fn samples_standing_apart(rows: &[Vec<f64>], n: usize) -> Vec<Vec<usi
         .collect();
     together.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, group) in together {
-        if !out.iter().flatten().any(|s| group.contains(s)) {
-            out.push(group);
+        if !groups.iter().flatten().any(|s| group.contains(s)) {
+            groups.push(group);
         }
     }
-    for s in out.iter_mut().flatten() {
+    let marked = groups.iter().flatten().count();
+    if marked as f64 > MAX_SHARE * width as f64 {
+        return StandingApart {
+            groups: Vec::new(),
+            unmarked: marked,
+        };
+    }
+    for s in groups.iter_mut().flatten() {
         *s = keep[*s];
     }
-    out.sort();
-    out
+    groups.sort();
+    StandingApart {
+        groups,
+        unmarked: 0,
+    }
 }
 
 #[cfg(test)]

@@ -298,7 +298,7 @@ fn failed_samples_that_a_latent_factor_absorbs_are_named() {
             };
             let prep = prepare_bb_ae(&rows, &Fraser2OutlierConfig::default(), &ae, 40);
             assert_eq!(
-                prep.standing_apart,
+                prep.standing_apart.groups,
                 [failed.as_slice()],
                 "q {latent_q:?}"
             );
@@ -318,7 +318,7 @@ fn normal_samples_keep_their_place_whatever_q_is_asked_for() {
         let (rows, cfg) = (rows_of(&c), Fraser2OutlierConfig::default());
         let prep = prepare_bb_ae(&rows, &cfg, &ae, 25);
         assert_eq!(
-            prep.standing_apart,
+            prep.standing_apart.groups,
             Vec::<Vec<usize>>::new(),
             "{latent_q:?}"
         );

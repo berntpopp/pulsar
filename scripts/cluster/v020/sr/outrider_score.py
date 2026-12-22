@@ -22,5 +22,7 @@ for name, mm in (("all", 0), ("median_ge_100", 100)):
     t = {(r.sample_id, r.gene_id) for r in eo.itertuples() if r.cohort_median_count >= mm}
     res[name] = ev.outlier_score(calls, t, assoc)
 ab = Path(f"{calls_p}.aberrant.tsv")
-res["aberrant_samples"] = max(len(ab.read_text().splitlines()) - 1, 0) if ab.exists() else None
+# STANDS_APART samples keep their calls (`calls = kept`); older tables list removed samples only.
+rows = [line.split("\t") for line in ab.read_text().splitlines()[1:]] if ab.exists() else []
+res["aberrant_samples"] = sum(r[-1] != "kept" for r in rows) if ab.exists() else None
 print(json.dumps(res, indent=1, default=float))

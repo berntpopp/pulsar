@@ -12,7 +12,7 @@
 
 use rayon::prelude::*;
 
-use crate::cohort_guard::samples_standing_apart;
+use crate::cohort_guard::{StandingApart, samples_standing_apart};
 use crate::outrider_qsel::LatentQChoice;
 use crate::quant_outrider::FdrMethod;
 use crate::splicing::{Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig};
@@ -129,9 +129,9 @@ pub struct PreparedBbAe<'a> {
     pub rounds: usize,
     /// Cells of each cohort sample with a testable denominator.
     pub tested: Vec<usize>,
-    /// Groups of one to three samples whose profile no other sample shares (`cohort_guard`). They
+    /// Samples whose profile no other sample shares (`cohort_guard`). They
     /// stay in the model and keep their cells: this marks them, it changes no `p`.
-    pub standing_apart: Vec<Vec<usize>>,
+    pub standing_apart: StandingApart,
 }
 
 impl PreparedBbAe<'_> {
@@ -262,7 +262,7 @@ pub fn prepare_bb_ae<'a>(
         q_choice: None,
         rounds: 0,
         tested,
-        standing_apart: Vec::new(),
+        standing_apart: StandingApart::default(),
     };
     if prep.junctions > 0 && rows.len() >= 4 {
         fit_prepared(&mut prep, &counts, min_n, ae.latent_q);
