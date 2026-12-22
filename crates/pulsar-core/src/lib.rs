@@ -65,6 +65,7 @@ pub mod seq_flat;
 pub mod short_vcf;
 mod short_vcf_indel;
 mod short_vcf_kinship;
+mod size_factors;
 mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
