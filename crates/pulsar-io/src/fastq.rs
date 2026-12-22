@@ -178,7 +178,9 @@ where
         })?;
         let empty_r2 = PackedRead2Bit::unpaired_empty();
         let mut chunk = Vec::with_capacity(batch_cap);
-        while let Ok(res) = rx.recv() {
+        // By value: `rx` must drop when this closure returns early, or the scope joins a producer
+        // still blocked in `send`.
+        for res in rx {
             let batch = res?;
             if batch.is_empty() {
                 break;
