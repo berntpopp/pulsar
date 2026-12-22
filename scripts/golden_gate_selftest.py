@@ -28,7 +28,7 @@ def bam(records: int) -> bytes:
 def pcrm(slices: bytes) -> bytes:
     c = zlib.compressobj(wbits=-15)
     head = c.compress(b"@HD\tVN:1.6\n") + c.flush()
-    return gg.PCRM_MAGIC + len(head).to_bytes(4, "little") + head + slices + bytes(4)
+    return gg.PCRM_MAGIC + len(head).to_bytes(4, "little") + head + b"crc." + slices + bytes(4) + b"crc."
 
 
 def calls(name: str) -> bytes:

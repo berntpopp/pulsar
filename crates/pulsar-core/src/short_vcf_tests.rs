@@ -163,7 +163,7 @@ fn synth_mate(
     let tier = RealignTier::Tier0HammingVcf;
     let mut clip = || {
         if junk {
-            rng.gen_range(0..8u8).saturating_sub(5)
+            rng.gen_range(0..8u16).saturating_sub(5)
         } else {
             0
         }

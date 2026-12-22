@@ -26,7 +26,7 @@ use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::{PartialFile, write_output};
 use pulsar_io::retry_io::RetryIo;
 
-use crate::cohort_out::{MIN_COHORT, check_output, file_err};
+use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err};
 use crate::{CliError, next_arg_path, next_parsed};
 
 #[path = "cmd_splice_screen_ae.rs"]
@@ -595,16 +595,16 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         Ok(per_sample)
     })
     .map_err(|e| file_err(&a.out, e))?;
-    let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
-    let calls = (mode == Mode::Calls && !a.all).then_some(per_sample.as_slice());
-    let apart: Vec<usize> = (ae_prep.iter())
-        .flat_map(|(_, prep)| prep.standing_apart.iter().flatten().copied())
-        .collect();
-    let mut path = a.out.clone().into_os_string();
-    path.push(".samples.tsv");
-    let path = Path::new(&path);
-    write_output(path, sample_summary(&names, calls, &tested, &apart))
-        .map_err(|e| file_err(path, e))
+    if let Some(path) = extra_table(&a.out, ".samples.tsv") {
+        let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
+        let calls = (mode == Mode::Calls && !a.all).then_some(per_sample.as_slice());
+        let apart: Vec<usize> = (ae_prep.iter())
+            .flat_map(|(_, prep)| prep.standing_apart.iter().flatten().copied())
+            .collect();
+        write_output(&path, sample_summary(&names, calls, &tested, &apart))
+            .map_err(|e| file_err(&path, e))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

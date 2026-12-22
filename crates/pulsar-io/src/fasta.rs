@@ -69,6 +69,17 @@ impl ContigView for IndexedChrom {
 /// # Errors
 /// Returns [`IoError`] on file I/O failure, a malformed FASTA header, or an empty or repeated contig.
 pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
+    read_fasta_where(path, |_| true)
+}
+
+/// [`read_fasta`] of the contigs whose name passes `keep`; the others may be empty or repeated.
+///
+/// # Errors
+/// See [`read_fasta`].
+pub fn read_fasta_where(
+    path: &Path,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<FastaContig>, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = Vec::with_capacity(256);
     let mut contigs: Vec<FastaContig> = Vec::new();
@@ -120,7 +131,9 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
     if let Some(last) = contigs.last_mut() {
         last.seq.shrink_to_fit();
     }
-    match contig_error(&contigs) {
+    let read = contigs.len();
+    contigs.retain(|c| keep(&c.name));
+    match contig_error(&contigs, read) {
         Some(detail) => Err(IoError::Parse {
             path: path.to_path_buf(),
             detail,
@@ -130,7 +143,11 @@ pub fn read_fasta(path: &Path) -> Result<Vec<FastaContig>, IoError> {
 }
 
 /// Why the contigs cannot be written as a SAM header: `SN` must be unique and `LN` at least 1.
-fn contig_error(contigs: &[FastaContig]) -> Option<String> {
+/// `read` is their number before the filter.
+fn contig_error(contigs: &[FastaContig], read: usize) -> Option<String> {
+    if contigs.is_empty() && read > 0 {
+        return Some("no contig is left by the contig filter (--primary-only)".to_owned());
+    }
     if contigs.is_empty() {
         return Some("FASTA file contains no contigs".to_owned());
     }
@@ -175,6 +192,15 @@ mod tests {
             let err = read_fasta(&p).err().map(|e| e.to_string());
             assert!(err.is_some_and(|e| e.contains(want)), "{want}");
         }
+        // IO-R4: contigs that the filter drops are not checked.
+        let _ = std::fs::write(&p, ">a\nAC\n>b_alt\n>b_alt\n");
+        let kept = read_fasta_where(&p, |c| c == "a").unwrap_or_default();
+        assert_eq!(
+            (kept.len(), kept.first().map(|c| c.seq.len())),
+            (1, Some(2))
+        );
+        let none = read_fasta_where(&p, |_| false).err().map(|e| e.to_string());
+        assert!(none.is_some_and(|e| e.contains("no contig is left")));
         let _ = std::fs::remove_file(&p);
     }
 }

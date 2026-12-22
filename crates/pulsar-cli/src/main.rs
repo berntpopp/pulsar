@@ -1,6 +1,7 @@
 //! `pulsar`: Command-line driver for PULSAR hardware smoke tests (`H1`..`H4`),
 //! real human RNA-seq + `VCF` + `FRASER` 2.0 validation (`H5`), and `GA4GH` utilities.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -116,8 +117,21 @@ fn emit_stdout(text: &str) {
     println!("{text}");
 }
 
+/// The arguments as text; they are also recorded in the SAM header and the sidecars.
+fn utf8_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, CliError> {
+    let text = |a: OsString| {
+        a.into_string().map_err(|a| {
+            CliError::InvalidArgs(format!(
+                "'{}' is not valid UTF-8; rename the file or use a link with a plain name",
+                a.display()
+            ))
+        })
+    };
+    args.map(text).collect()
+}
+
 fn try_main() -> Result<(), CliError> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = utf8_args(env::args_os().skip(1))?;
     let Some(cmd) = args.first().map(String::as_str) else {
         emit_stdout(&usage_text());
         return Ok(());

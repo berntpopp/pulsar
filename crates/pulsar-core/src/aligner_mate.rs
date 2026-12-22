@@ -25,13 +25,14 @@ pub struct MateAlignment {
     pub hp: u8,
     /// SAM `PS` phase set of [`Self::hp`] (`0` when untagged).
     pub ps: u32,
-    pub soft_clipped: u8,
+    pub soft_clipped: u16,
     /// Whether the pair is concordant under the run's `max_intron_len` ([`Self::mark_pair`]);
     /// `None` when no aligner judged it. Drives SAM `FLAG 0x2` and the QC pair counts.
     pub concordant: Option<bool>,
-    pub r_start: u8,
-    pub r_end: u8,
-    pub indel_r_pos: u8,
+    /// Read offsets are `u16`: a stitched read (`> 192` bp) can start, end or carry an indel past 255.
+    pub r_start: u16,
+    pub r_end: u16,
+    pub indel_r_pos: u16,
     pub indel_delta: i8,
     pub tier: RealignTier,
     pub span_cnt: u8,
@@ -56,7 +57,7 @@ impl MateAlignment {
     pub const fn single_span(
         meta: (u8, bool, RealignTier),
         scores: (u8, u8, u8, u8),
-        r_range: (u8, u8),
+        r_range: (u16, u16),
         span: AlignedSpan,
     ) -> Self {
         let mut spans = Self::empty_spans();
@@ -70,7 +71,7 @@ impl MateAlignment {
             alt_matches: scores.2,
             hp: 0,
             ps: 0,
-            soft_clipped: scores.3,
+            soft_clipped: scores.3 as u16,
             concordant: None,
             r_start: r_range.0,
             r_end: r_range.1,
@@ -114,7 +115,7 @@ impl MateAlignment {
     #[inline]
     #[must_use]
     pub const fn as_score(&self) -> u16 {
-        let span = self.r_end_u16().saturating_sub(self.r_start as u16);
+        let span = self.r_end.saturating_sub(self.r_start);
         span.saturating_sub((self.edit_distance as u16).saturating_mul(2))
     }
 
@@ -196,19 +197,23 @@ impl MateAlignment {
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "MAX_MATE_SPANS <= 6 and span len clamped <= 255"
+        reason = "MAX_MATE_SPANS <= 6 and span len clamped <= u16::MAX"
     )]
     pub(crate) const fn ensure_spare_span_slot(&mut self) {
         if (self.span_cnt as usize) >= MAX_MATE_SPANS {
             let dropped = self.spans[MAX_MATE_SPANS - 1];
             let drop_bp = dropped.end.saturating_sub(dropped.start);
-            let drop_u8 = if drop_bp > 255 { 255 } else { drop_bp as u8 };
+            let drop_bp = if drop_bp > u16::MAX as u32 {
+                u16::MAX
+            } else {
+                drop_bp as u16
+            };
             self.span_cnt = (MAX_MATE_SPANS - 1) as u8;
             if self.junc_cnt >= self.span_cnt {
                 self.junc_cnt = self.span_cnt - 1;
             }
-            self.r_end = self.r_end.saturating_sub(drop_u8);
-            self.soft_clipped = self.soft_clipped.saturating_add(drop_u8);
+            self.r_end = self.r_end.saturating_sub(drop_bp);
+            self.soft_clipped = self.soft_clipped.saturating_add(drop_bp);
             self.spans[MAX_MATE_SPANS - 1] = AlignedSpan::new(0, 0, 0);
         }
     }
@@ -218,17 +223,8 @@ impl MateAlignment {
     pub const fn set_extra_indel(&mut self, r_pos: u16, delta: i8) {
         if delta != 0 {
             self.ensure_spare_span_slot();
-            let tail = self.spans[MAX_MATE_SPANS - 1];
-            let hi16 = if tail.matched_bases == EXTRA_INDEL_TAG {
-                tail.start & 0xFFFF_0000
-            } else {
-                0
-            };
-            self.spans[MAX_MATE_SPANS - 1] = AlignedSpan::new(
-                hi16 | (r_pos as u32),
-                delta.cast_unsigned() as u32,
-                EXTRA_INDEL_TAG,
-            );
+            self.spans[MAX_MATE_SPANS - 1] =
+                AlignedSpan::new(r_pos as u32, delta.cast_unsigned() as u32, EXTRA_INDEL_TAG);
         }
     }
 
@@ -243,14 +239,9 @@ impl MateAlignment {
         let tail = self.spans[MAX_MATE_SPANS - 1];
         let has_tag =
             (self.span_cnt as usize) < MAX_MATE_SPANS && tail.matched_bases == EXTRA_INDEL_TAG;
-        let r1 = if self.indel_r_pos == u8::MAX && has_tag && (tail.start >> 16) != 0 {
-            (tail.start >> 16) as u16
-        } else {
-            self.indel_r_pos as u16
-        };
-        let first = (r1, self.indel_delta);
+        let first = (self.indel_r_pos, self.indel_delta);
         if has_tag {
-            let second = ((tail.start & 0xFFFF) as u16, (tail.end as u8).cast_signed());
+            let second = (tail.start as u16, (tail.end as u8).cast_signed());
             if second.1 != 0 {
                 return if first.0 <= second.0 {
                     ([first, second], 2)
@@ -260,17 +251,6 @@ impl MateAlignment {
             }
         }
         ([first, (0, 0)], 1)
-    }
-
-    /// Return up to two inline indels `(r_pos, delta)` sorted by ascending read offset `r_pos`.
-    #[inline]
-    #[must_use]
-    #[expect(clippy::cast_possible_truncation, reason = "saturated <= 255")]
-    pub const fn indels(&self) -> ([(u8, i8); 2], usize) {
-        let (arr, n) = self.indels_u16();
-        let r0 = if arr[0].0 > 255 { 255 } else { arr[0].0 as u8 };
-        let r1 = if arr[1].0 > 255 { 255 } else { arr[1].0 as u8 };
-        ([(r0, arr[0].1), (r1, arr[1].1)], n)
     }
 
     /// Base substitution edits excluding inline indel bases (`core_edits - total_indel_bp`).

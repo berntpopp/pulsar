@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::cohort_screen::{INTRON_JACCARD_SCREEN_LABEL, intron_jaccard_denom};
 use crate::fusion_annot::FusionAnnot;
 use crate::h9_cohort::{H9LargeCohortReport, PeWholeGenomeSample};
+use crate::packed_limit::{RefusedOutputs, check_first_reads, has_long_read};
 use crate::real_data::{EvalError, frags_per_sec};
 use crate::sr_fusion::SrFusionEvidence;
 use crate::{
@@ -274,6 +275,9 @@ pub struct CustomGenomeBenchReport {
     pub fragments_per_sec: f64,
     #[serde(skip)]
     pub out_digests: OutputDigests,
+    /// Set when a read `> 192 bp` cost the run some outputs: end it with their error.
+    #[serde(skip)]
+    pub refused: Option<RefusedOutputs>,
     /// Split-read and discordant-pair fusion evidence, set when [`CustomGenomeBenchSpec::fusions`].
     #[serde(skip)]
     pub sr_fusions: Option<SrFusionEvidence>,
@@ -364,7 +368,7 @@ type FinishedAccumulators = (Option<CoverageAccumulator>, Option<QcAccumulator>)
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
     FinishedAccumulators,
-    OutputDigests,
+    (OutputDigests, Option<RefusedOutputs>),
     Option<SrFusionEvidence>,
 );
 
@@ -492,7 +496,7 @@ fn for_each_spec_chunk(
     Ok(())
 }
 
-fn fastq_inputs(spec: &CustomGenomeBenchSpec) -> impl Iterator<Item = &PathBuf> {
+pub(crate) fn fastq_inputs(spec: &CustomGenomeBenchSpec) -> impl Iterator<Item = &PathBuf> {
     let pairs = spec.fastq_pairs.iter().flat_map(|(r1, r2)| [r1, r2]);
     pairs.chain(&spec.fastq_singles)
 }
@@ -528,17 +532,17 @@ fn reject_non_regular_two_pass_inputs(spec: &CustomGenomeBenchSpec) -> Result<()
 
 /// Two-pass, pass 1: align every read (no outputs) only to learn novel junctions, so pass 2 starts
 /// with the final table. Learning stays between chunks, so the table is thread-count independent.
-/// Returns the number of fragments read, which pass 2 must match.
+/// Returns the number of fragments read, which pass 2 must match; read lengths are checked in `sink`.
 fn learn_junctions_first_pass(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
-    ase_calls: bool,
+    sink: &mut ChunkSink<'_>,
 ) -> Result<usize, EvalError> {
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut n_frags = 0;
     for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
-        reject_long_reads_for_packed_outputs(spec, chunk, ase_calls)?;
+        sink.check_read_lengths(chunk);
         n_frags += chunk.len();
         let bufs = (&mut pairs_2bit, &mut mates);
         align_stream_chunk(index, chunk, &spec.align_cfg, bufs);
@@ -546,43 +550,6 @@ fn learn_junctions_first_pass(
         Ok(())
     })?;
     Ok(n_frags)
-}
-
-/// Fail fast with the limit and workaround when a `> 192 bp` mate meets a packed-read-only output.
-fn reject_long_reads_for_packed_outputs(
-    spec: &CustomGenomeBenchSpec,
-    chunk: &[FastqPair],
-    ase_calls: bool,
-) -> Result<(), EvalError> {
-    if chunk.iter().all(|p| p.long_seqs.is_none()) {
-        return Ok(());
-    }
-    let outs = [(&spec.out_vcf, "--out-vcf"), (&spec.out_cram, "--out-cram")];
-    if let Some((Some(path), flag)) = outs.into_iter().find(|(o, _)| o.is_some()) {
-        return Err(EvalError::Io(IoError::Parse {
-            path: path.clone(),
-            detail: format!(
-                "{flag} supports reads <= 192 bp only (packed short-read limit); drop {flag} \
-                 (--out-sam/--out-bam/--out-counts/--out-fraser/--out-bedgraph/--out-qc support longer reads) \
-                 or trim reads to <= 192 bp"
-            ),
-        }));
-    }
-    if ase_calls {
-        let path = spec
-            .out_counts
-            .as_ref()
-            .or_else(|| fastq_inputs(spec).next())
-            .cloned()
-            .unwrap_or_default();
-        return Err(EvalError::Io(IoError::Parse {
-            path,
-            detail: "--ase-from-calls supports reads <= 192 bp only (packed short-read limit); \
-                     drop --ase-from-calls, pass --vcf for pre-called SNPs, or trim reads to <= 192 bp"
-                .to_owned(),
-        }));
-    }
-    Ok(())
 }
 
 /// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
@@ -652,6 +619,54 @@ pub struct OutputDigests {
     pub cram: WrittenDigest,
 }
 
+/// Everything the aligned chunks are recorded into, in input order. Recording a chunk reads only its
+/// pairs, its mates and the reference and annotation, never the learned junctions, so chunk k-1 can
+/// be recorded while chunk k aligns.
+struct ChunkSink<'a> {
+    spec: &'a CustomGenomeBenchSpec,
+    stream: PairedStreamState,
+    cov: Option<CoverageAccumulator>,
+    qc: Option<QcAccumulator>,
+    /// An empty accumulator with the VCF's config, for observing shards.
+    vcf_empty: Option<ShortReadVcfAccumulator>,
+    fusions: Option<SrFusionEvidence>,
+    writers: ChunkWriters<'a>,
+    /// What a read `> 192 bp` would cost, until one is seen; then in `refused`.
+    limited: Option<RefusedOutputs>,
+    refused: Option<RefusedOutputs>,
+}
+
+impl ChunkSink<'_> {
+    /// If `chunk` has a read `> 192 bp`, drop the outputs that cannot hold it and keep the others.
+    fn check_read_lengths(&mut self, chunk: &[FastqPair]) {
+        if self.limited.is_some() && has_long_read(chunk) {
+            self.refused = self.limited.take();
+            self.writers.sorted.0 = None; // removes its `.partial`
+            self.vcf_empty = None;
+        }
+    }
+
+    /// Record one chunk; returns its VCF shards.
+    fn record(
+        &mut self,
+        index: &VariantSplicedIndex,
+        chunk: &mut Vec<FastqPair>,
+        mates: &[MatePair],
+    ) -> Result<Vec<ShortReadVcfAccumulator>, EvalError> {
+        let (cfg, stream) = (&self.spec.align_cfg, &mut self.stream);
+        let (cov_qc, vcf) = ((&mut self.cov, &mut self.qc), self.vcf_empty.as_ref());
+        let ((), shards) = rayon::join(
+            || stream.record_mates(index, mates, cfg, |i| fragment_reads(&chunk[i])),
+            || record_stream_chunk(cov_qc, vcf, index, chunk, mates),
+        );
+        if let Some(f) = self.fusions.as_mut() {
+            f.record_chunk(index, chunk, mates, cfg);
+        }
+        self.writers.write(self.spec, index, chunk, mates)?;
+        Ok(shards)
+    }
+}
+
 fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &mut VariantSplicedIndex,
@@ -659,44 +674,39 @@ fn stream_align_and_write_outputs(
     quant: GeneQuantIndex,
 ) -> Result<StreamOut, EvalError> {
     let ase_calls = ase_from_calls(spec, snps);
-    let mut writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
+    let writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
+    let (cov, qc, mut vcf) = init_stream_accumulators(spec, index, snps);
+    let mut sink = ChunkSink {
+        spec,
+        stream: PairedStreamState::with_gene_quant(&spec.align_cfg, quant),
+        cov,
+        qc,
+        // Chunk k-2's shards merge into `vcf` while chunk k-1 is recorded and chunk k aligns (the
+        // merge needs no index).
+        vcf_empty: vcf
+            .as_ref()
+            .map(|v| ShortReadVcfAccumulator::with_config(v.config())),
+        fusions: spec.fusions.then(|| SrFusionEvidence::new(index)),
+        writers,
+        limited: RefusedOutputs::of(spec, ase_calls),
+        refused: None,
+    };
     let pass1_frags = spec
         .two_pass
-        .then(|| learn_junctions_first_pass(spec, index, ase_calls))
+        .then(|| learn_junctions_first_pass(spec, index, &mut sink))
         .transpose()?;
     let mut n_frags = 0;
     let mut learner = JunctionLearner::new(spec.learn_single_fragment);
-    let (mut cov, mut qc, mut vcf) = init_stream_accumulators(spec, index, snps);
-    // Shards are observed with an empty copy of the VCF config; chunk k-2's shards merge into
-    // `vcf` while chunk k-1 is recorded and chunk k aligns (the merge needs no index).
-    let vcf_empty = vcf
-        .as_ref()
-        .map(|v| ShortReadVcfAccumulator::with_config(v.config()));
     let mut vcf_pending = Vec::new();
-    let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
-    let mut fusions = spec.fusions.then(|| SrFusionEvidence::new(index));
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
-    // Splice/gene/coverage/QC/VCF recording and SAM/BAM output of a chunk read only its pairs, its
-    // mates and the reference and annotation, never the learned junctions, so chunk k-1 can be
-    // recorded while chunk k aligns.
-    let mut sink = |index: &VariantSplicedIndex, chunk: &mut Vec<FastqPair>, mates: &[MatePair]| {
-        let ((), shards) = rayon::join(
-            || stream.record_mates(index, mates, &spec.align_cfg, |i| fragment_reads(&chunk[i])),
-            || record_stream_chunk((&mut cov, &mut qc), vcf_empty.as_ref(), index, chunk, mates),
-        );
-        if let Some(f) = fusions.as_mut() {
-            f.record_chunk(index, chunk, mates, &spec.align_cfg);
-        }
-        writers.write(spec, index, chunk, mates).map(|()| shards)
-    };
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
-        reject_long_reads_for_packed_outputs(spec, chunk, ase_calls)?;
+        sink.check_read_lengths(chunk);
         n_frags += chunk.len();
         // Chunk k-1's outputs are written while chunk k aligns; each output still sees the chunks in order.
         let (idx, bufs) = (&*index, (&mut pairs_2bit, &mut mates));
         let (written, ((), ())) = rayon::join(
-            || sink(idx, &mut prev.0, &prev.1),
+            || sink.record(idx, &mut prev.0, &prev.1),
             || {
                 rayon::join(
                     || align_stream_chunk(idx, chunk, &spec.align_cfg, bufs),
@@ -716,16 +726,17 @@ fn stream_align_and_write_outputs(
     };
     for_each_spec_chunk(spec, &mut on_chunk)?;
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
-    vcf_pending = sink(index, &mut prev.0, &prev.1)?;
+    vcf_pending = sink.record(index, &mut prev.0, &prev.1)?;
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
-    let digests = writers.finish(spec)?;
-    let genotyped = match vcf {
+    let digests = sink.writers.finish(spec)?;
+    let genotyped = match vcf.filter(|_| sink.refused.is_none()) {
         Some(v) => finish_vcf(spec, index, &v, ase_calls)?,
         None => Vec::new(),
     };
-    let quant_out = stream.finish_with_gene_quant(index, &spec.align_cfg, &genotyped);
-    Ok((quant_out, (cov, qc), digests, fusions))
+    let quant_out = (sink.stream).finish_with_gene_quant(index, &spec.align_cfg, &genotyped);
+    let written = (digests, sink.refused);
+    Ok((quant_out, (sink.cov, sink.qc), written, sink.fusions))
 }
 
 fn bench_sample_name(spec: &CustomGenomeBenchSpec) -> String {
@@ -906,6 +917,7 @@ fn build_bench_report(
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
         out_digests: OutputDigests::default(),
+        refused: None,
         sr_fusions: None,
     }
 }
@@ -913,13 +925,15 @@ fn build_bench_report(
 /// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
 ///
 /// # Errors
-/// Returns [`EvalError`] if any input path cannot be read or parsed.
+/// Returns [`EvalError`] if any input path cannot be read or parsed, or if the first reads are too long
+/// for an output. A too long read further on is reported in [`CustomGenomeBenchReport::refused`].
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
     if spec.two_pass {
         reject_non_regular_two_pass_inputs(spec)?;
     }
+    check_first_reads(spec)?;
     let mut loaded = load_or_build_spliced_index_with_vcf_sample(
         &spec.fasta,
         spec.gtf.as_deref(),
@@ -929,12 +943,13 @@ pub fn run_custom_genome_benchmark(
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let ((summary, q_recs), accs, digests, sr_fusions) =
+    let ((summary, q_recs), accs, (digests, refused), sr_fusions) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
-    if let Some(cnt_p) = &spec.out_counts {
+    let is_refused = |p: &&PathBuf| refused.as_ref().is_some_and(|r| r.contains(p));
+    if let Some(cnt_p) = spec.out_counts.as_ref().filter(|p| !is_refused(p)) {
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
     }
@@ -946,6 +961,7 @@ pub fn run_custom_genome_benchmark(
         &summary,
     );
     report.out_digests = digests;
+    report.refused = refused;
     report.sr_fusions = sr_fusions.map(|mut f| {
         f.annot = FusionAnnot::new(loaded.index.chroms.len(), &loaded.q_txs);
         f
@@ -1148,43 +1164,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_long_reads_for_ase_from_calls_without_vcf() {
+    fn ase_sites_come_from_the_calls_only_without_vcf_snps() {
         let mut spec = CustomGenomeBenchSpec::default();
         spec.align_cfg.ase_from_calls = true;
-        spec.out_counts = Some(PathBuf::from("counts.tsv"));
-        let long_pair = FastqPair {
-            id: "r1".to_owned(),
-            r1: PackedRead2Bit::unpaired_empty(),
-            r2: PackedRead2Bit::unpaired_empty(),
-            q1: vec![b'I'; 250],
-            q2: Vec::new(),
-            long_seqs: Some(Box::new((vec![b'A'; 250], Vec::new()))),
-        };
-        let short_pair = FastqPair {
-            id: "r2".to_owned(),
-            r1: PackedRead2Bit::from_ascii(&[b'A'; 100], &[b'I'; 100]),
-            r2: PackedRead2Bit::unpaired_empty(),
-            q1: vec![b'I'; 100],
-            q2: Vec::new(),
-            long_seqs: None,
-        };
-        let dummy_snp = IndexSnp {
+        let snp = IndexSnp {
             chrom_id: 0,
             pos_0b: 10,
             alt_base: b'G',
         };
-        let no_vcf = ase_from_calls(&spec, &[]);
-        let with_vcf = ase_from_calls(&spec, &[dummy_snp]);
-        assert!(no_vcf && !with_vcf);
-        let err =
-            reject_long_reads_for_packed_outputs(&spec, std::slice::from_ref(&long_pair), no_vcf)
-                .expect_err("> 192 bp read with --ase-from-calls (no --vcf) must fail fast");
-        assert!(err.to_string().contains("--ase-from-calls"));
-        assert!(
-            reject_long_reads_for_packed_outputs(&spec, std::slice::from_ref(&long_pair), with_vcf)
-                .is_ok()
-        );
-        assert!(reject_long_reads_for_packed_outputs(&spec, &[short_pair], no_vcf).is_ok());
+        assert!(ase_from_calls(&spec, &[]) && !ase_from_calls(&spec, &[snp]));
     }
 
     #[test]

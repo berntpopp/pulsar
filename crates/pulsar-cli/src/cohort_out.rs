@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulsar_io::error::IoError;
-use pulsar_io::partial_file::PartialFile;
+use pulsar_io::partial_file::{PartialFile, is_device_path};
 
 use crate::CliError;
 
@@ -53,9 +53,33 @@ pub(crate) fn check_output(out: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The path of the extra table `<out><ext>`; `None`, with a note, for a device or stream, which has no
+/// name to extend.
+#[expect(clippy::print_stderr, reason = "user-facing note")]
+pub(crate) fn extra_table(out: &Path, ext: &str) -> Option<PathBuf> {
+    if is_device_path(out) {
+        eprintln!(
+            "[pulsar::warning] the extra table <out>{ext} is not written for -o {}; give -o a file name to get it",
+            out.display()
+        );
+        return None;
+    }
+    let mut name = out.as_os_str().to_owned();
+    name.push(ext);
+    Some(PathBuf::from(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_tables_extend_file_names_only() {
+        let extra = |out: &str| extra_table(Path::new(out), ".aberrant.tsv");
+        assert_eq!(extra("a/o.tsv"), Some("a/o.tsv.aberrant.tsv".into()));
+        assert!(extra("/dev/shm/o.tsv").is_some());
+        assert_eq!((extra("/dev/stdout"), extra("/dev/fd/3")), (None, None));
+    }
 
     #[test]
     fn output_check_creates_parents_and_names_the_failing_path() {

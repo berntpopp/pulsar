@@ -166,7 +166,7 @@ fn at_noise_level(gram: &[f64], n: usize) -> Option<Unshared> {
         }
         lambda = next;
     }
-    Some(Unshared::at(gram, n, lambda)).filter(|_| lambda > 0.0)
+    (lambda > 0.0).then(|| Unshared::at(gram, n, lambda))
 }
 
 /// Groups of one to three samples (ascending, no sample twice) whose profile over the log-scale

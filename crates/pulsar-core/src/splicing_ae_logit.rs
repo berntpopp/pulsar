@@ -140,12 +140,12 @@ impl LogitSpread {
         let (mut mass, mut up, mut down) = (0.0, 0.0, 0.0);
         for node in -NODES..=NODES {
             let grow = fmath::exp(f64::from(node) * STEP);
-            let (z, dz) = (0.5 * (grow - 1.0 / grow), 0.5 * (grow + 1.0 / grow));
-            let w = dz * fmath::exp(-0.5 * z * z);
-            let x = eta + z * if node < 0 { sd_below } else { sd_above };
-            mass += w;
-            up += w * upper_tail(k, n, x, ln_c);
-            down += w * upper_tail(n - k, n, -x, ln_c);
+            let (dev, step) = (0.5 * (grow - 1.0 / grow), f64::midpoint(grow, 1.0 / grow));
+            let weight = step * fmath::exp(-0.5 * dev * dev);
+            let at = eta + dev * if node < 0 { sd_below } else { sd_above };
+            mass += weight;
+            up += weight * upper_tail(k, n, at, ln_c);
+            down += weight * upper_tail(n - k, n, -at, ln_c);
         }
         let side = if down < up { self.below } else { self.above };
         let p = (2.0 * up.min(down) / mass).min(1.0);

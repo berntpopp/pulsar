@@ -373,16 +373,16 @@ fn held_out(
     let mut x = [0.0; DIM];
     x[..q].copy_from_slice(&latent[sample]);
     x[q] = 1.0;
-    let (cells, t) = (fit.cells(&beta), theta(ln_rho));
-    let info = fit.info(&beta, &cells, t);
+    let (cells, disp) = (fit.cells(&beta), theta(ln_rho));
+    let info = fit.info(&beta, &cells, disp);
     let var = dot(&x[..=q], &solve_ridge_qxq(info, x, q + 1)[..=q]);
     let rho = (rho + mu * (1.0 - mu) * var).min(0.99);
-    let (k, n) = (junction.k[sample], junction.n[sample]);
-    let mut p = cell_p(k, n, mu, rho);
+    let reads = (junction.k[sample], junction.n[sample]);
+    let mut p = cell_p(reads.0, reads.1, mu, rho);
     if p <= SCREEN_P {
-        let leverage = var * weight(n, mu, t);
-        let logit_p =
-            LogitSpread::fit(&cells, q + 1).map_or(0.0, |s| s.two_sided_p((k, n), mu, leverage));
+        let leverage = var * weight(reads.1, mu, disp);
+        let logit_p = LogitSpread::fit(&cells, q + 1)
+            .map_or(0.0, |spread| spread.two_sided_p(reads, mu, leverage));
         p = p.max(logit_p);
     }
     HeldOut { sample, mu, rho, p }

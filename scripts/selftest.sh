@@ -62,6 +62,9 @@ admission_selftest() {
     admit "x" && { echo "passed without the marker"; exit 1; }
     admit "x (OUTPUT-CHANGING)" || { echo "rejected a declared change"; exit 1; }
     admit || { echo "commit subject not used on a push"; exit 1; }
+    base=$(git rev-parse HEAD)
+    git mv fixtures/golden/manifest.tsv fixtures/golden/old.tsv && commit "rename"
+    admit "x" && { echo "passed a renamed manifest"; exit 1; }
     "$script" 0000000000000000000000000000000000000000 HEAD x >/dev/null 2>&1 && { echo "passed an unknown base"; exit 1; }
     exit 0
   ) >&2 || rc=1

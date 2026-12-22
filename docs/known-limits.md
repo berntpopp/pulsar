@@ -6,12 +6,16 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 ## Alignment & Indexing
 - **Short reads `> 192 bp`:** Aligned in overlapping `192 bp` tiles and stitched
   (tested to `2000 bp`). A stitched mate holds at most two indels and six exon
-  blocks; what lies beyond is soft-clipped. `--ase-from-calls` without `--vcf`
-  rejects reads `> 192 bp`.
+  blocks; what lies beyond is soft-clipped, and up to about `110` aligned bases
+  next to a long clip can be lost to it. `--out-cram`, `--out-vcf` and
+  `--ase-from-calls` without `--vcf` do not support reads `> 192 bp`.
 - **Single-sample `--vcf` indexing:** `--vcf` loads diploid alternate bases for
   one sample (`--vcf-sample`) into a sparse `(pos_0b, alt_base)` index (`~27 MB`
   for `GRCh38` + `HG002`). Multi-sample pangenome / population-AF graphs are not
-  implemented.
+  implemented. An index records the SNPs it was built with: a short-read run
+  without `--vcf` refuses an index built with one, because its ALT alleles would
+  match as reference; any other difference is a warning (reads over dense SNPs
+  can be missed). Indexes from `v0.24.1` and earlier are not checked for this.
 - **Unannotated novel micro-exons (`< 12 bp`):** Annotated middle micro-exons
   down to `3 bp` are rescued (`#393`), but *unannotated* de novo micro-exons
   shorter than the seed length remain unrescued.
@@ -87,6 +91,8 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **`.cram` / `.pcrm` format:** PULSAR's `--out-cram` writes its own
   reference-compressed columnar `PCRM` container (round-tripped by `pulsar-io`),
   not HTSlib CRAM v3.1. Use `.bam` for universal downstream tool compatibility
-  (`samtools`, `IGV`, `GATK`).
+  (`samtools`, `IGV`, `GATK`). Since format 2.0 the header and every slice have
+  a CRC-32; files of format 1.0 (`v0.24.1` and earlier) are read without that
+  check, and older versions cannot read format 2.0.
 - **Linux-first runtime tuning:** `mmap` and `MADV_HUGEPAGE` optimizations
   target Linux x86_64 and aarch64.

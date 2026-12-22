@@ -100,7 +100,7 @@ jobs:
   publish:
     name: Publish SHA256SUMS & Release Assets
     needs: [test, build]
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' # a dispatch on a tag must not publish
     runs-on: ubuntu-latest
     permissions:
       contents: write

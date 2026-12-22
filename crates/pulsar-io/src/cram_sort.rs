@@ -9,6 +9,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use flate2::Crc;
 use pulsar_core::index::rayon::prelude::*;
 
 use crate::bam_merge::merge_runs;
@@ -17,6 +18,7 @@ use crate::cram::{
     CRAM_MAGIC, ColumnarStreams, encode_mate_coord_flag, encode_mate_spans_cigar,
     encode_qname_delta, encode_read_diff, mate_coord, write_deflate_stream,
 };
+use crate::cram_check::{crc_of, push_crc};
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
 use crate::ga4gh::format_sam_header_with_rg_and_cl;
@@ -79,7 +81,10 @@ impl SortingPcrmWriter {
         out.write_all(&CRAM_MAGIC)?;
         let hdr = format_sam_header_with_rg_and_cl(contigs, env!("CARGO_PKG_VERSION"), rg, cl)
             .replace("@HD\tVN:1.6\tSO:unsorted", "@HD\tVN:1.6\tSO:coordinate");
-        write_deflate_stream(&mut out, hdr.as_bytes())?;
+        let mut header = Vec::new();
+        write_deflate_stream(&mut header, hdr.as_bytes())?;
+        push_crc(&mut header);
+        out.write_all(&header)?;
         Ok(Self {
             out,
             spill_pairs: spill_pairs.max(1),
@@ -131,6 +136,7 @@ impl SortingPcrmWriter {
     /// # Errors
     /// If a run cannot be written or read back, or the output cannot be written.
     pub fn finish(mut self) -> io::Result<Option<(String, u64)>> {
+        let mut slices_crc = Crc::new();
         if self.spill.runs().is_empty() {
             self.buf.sort();
             let buf = &self.buf;
@@ -139,15 +145,22 @@ impl SortingPcrmWriter {
                     .par_chunks(GROUP)
                     .map(|c| encode_slice(c.iter().map(|r| buf.get(r))))
                     .collect::<io::Result<_>>()?;
-                slices.iter().try_for_each(|b| self.out.write_all(b))?;
+                for b in &slices {
+                    slices_crc.update(crc_of(b));
+                    self.out.write_all(b)?;
+                }
             }
         } else {
             self.spill_run(false)?;
             self.spill.wait()?;
             let encode = |g: &crate::bam_merge::Group| encode_slice(g.records());
-            merge_runs(&self.spill, encode, |b| self.out.write_all(b))?;
+            merge_runs(&self.spill, encode, |b| {
+                slices_crc.update(crc_of(b));
+                self.out.write_all(b)
+            })?;
         }
         self.out.write_all(&0u32.to_le_bytes())?;
+        self.out.write_all(&slices_crc.sum().to_le_bytes())?;
         self.out.finish()
     }
 
@@ -243,7 +256,8 @@ fn split_record(rec: &[u8]) -> Option<Record<'_>> {
     Some((name, coords, spans, diff))
 }
 
-/// Assemble and compress one slice (four columnar streams) from its records in final order.
+/// Assemble and compress one slice (four columnar streams and their checksum) from its records in
+/// final order.
 fn encode_slice<'a>(recs: impl ExactSizeIterator<Item = &'a [u8]>) -> io::Result<Vec<u8>> {
     let n = u32::try_from(recs.len()).map_err(io::Error::other)?;
     let mut st: ColumnarStreams = Default::default();
@@ -263,6 +277,7 @@ fn encode_slice<'a>(recs: impl ExactSizeIterator<Item = &'a [u8]>) -> io::Result
     for raw in &st {
         write_deflate_stream(&mut out, raw)?;
     }
+    push_crc(&mut out);
     Ok(out)
 }
 
@@ -341,6 +356,72 @@ mod tests {
         }
         let back = read_cram_fragments(&p, &contigs).map_err(io::Error::other)?;
         assert!(back.primary_records > 0);
+        std::fs::remove_file(&p)
+    }
+
+    /// The end of each checksummed part of a container: the header, every slice, the terminator.
+    fn part_ends(raw: &[u8]) -> Vec<usize> {
+        let u32_at = |at: usize| {
+            let b = raw[at..].first_chunk::<4>().copied().unwrap_or_default();
+            u32::from_le_bytes(b) as usize
+        };
+        let mut at = CRAM_MAGIC.len();
+        at += 4 + u32_at(at) + 4;
+        let mut ends = vec![at];
+        while u32_at(at) != 0 {
+            at += 4;
+            for _ in 0..4 {
+                at += 4 + u32_at(at);
+            }
+            at += 4;
+            ends.push(at);
+        }
+        ends.push(at + 8);
+        ends
+    }
+
+    /// IO-P5: 241 of 400 damaged files used to be read without an error.
+    #[test]
+    fn a_damaged_pcrm_is_refused_and_one_without_checksums_is_read() -> io::Result<()> {
+        let (contigs, pairs, mates) = fixture();
+        let p = std::env::temp_dir().join(format!("pulsar_pcrm_crc_{}.cram", std::process::id()));
+        write_paired_cram_file_with_rg_and_cl(&p, &contigs, &pairs, &mates, None)
+            .map_err(io::Error::other)?;
+        let raw = std::fs::read(&p)?;
+        let read = |bytes: &[u8]| {
+            std::fs::write(&p, bytes)?;
+            read_cram_fragments(&p, &contigs).map_err(io::Error::other)
+        };
+        let want = read(&raw)?;
+        let ends = part_ends(&raw);
+        assert!(ends.len() == 5 && ends.last() == Some(&raw.len()));
+
+        let v1: Vec<u8> = [0].iter().chain(&ends).zip(&ends).fold(
+            b"PCRM\x01\x00".to_vec(),
+            |mut v, (&from, &to)| {
+                v.extend_from_slice(&raw[from.max(6)..to - 4]);
+                v
+            },
+        );
+        let old = read(&v1)?;
+        assert_eq!(old.primary_records, want.primary_records);
+        assert_eq!(
+            format!("{:?}", old.fragments),
+            format!("{:?}", want.fragments)
+        );
+
+        let step = raw.len().div_ceil(150);
+        for at in (0..64).chain((64..raw.len()).step_by(step)) {
+            let mut bad = raw.clone();
+            bad[at] ^= 1 << (at % 8);
+            assert!(read(&bad).is_err(), "bit flip in byte {at}");
+        }
+        for end in &ends {
+            assert!(read(&raw[..end - 1]).is_err(), "truncated before {end}");
+        }
+        let lost = [&raw[..ends[0]], &raw[ends[1]..]].concat();
+        assert!(read(&lost).is_err(), "a lost slice");
+        assert!(read(&[&raw[..], b"x"].concat()).is_err(), "appended data");
         std::fs::remove_file(&p)
     }
 }

@@ -258,9 +258,9 @@ fn normal_samples_keep_their_place_whatever_q_is_asked_for() {
             Vec::<Vec<usize>>::new(),
             "{latent_q:?}"
         );
-        let cells = screen_bb_ae(&rows, &cfg, &ae, 25).cells;
+        let res = screen_bb_ae(&rows, &cfg, &ae, 25);
         let called = |x: &&Fraser2CohortOutlier| x.padj_fdr <= 0.05 && x.delta_jaccard.abs() >= 0.1;
-        let calls = cells.iter().filter(called).count();
+        let calls = res.cells.iter().filter(called).count();
         assert!(
             calls <= 2,
             "q {latent_q:?}: {calls} calls without an outlier"

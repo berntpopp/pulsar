@@ -1,5 +1,6 @@
 //! What a `.pidx` was built from (`PIDN0001` metadata section), so `align` can refuse an index of
-//! another reference or annotation, and the CRC-32 helpers behind it and the file's checksums.
+//! another reference or annotation and tell when the variants differ, and the CRC-32 helpers behind
+//! it and the file's checksums.
 //!
 //! CRC-32 detects mix-ups and damage, not forgery. It runs at memory speed, so checking a 3.1 Gbp
 //! reference costs a fraction of a second where re-hashing it for its refget digests costs many.
@@ -9,6 +10,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use flate2::Crc;
+use pulsar_core::aligner::IndexedChrom;
 use pulsar_core::index::rayon::prelude::*;
 
 use crate::fasta::ContigView;
@@ -16,6 +18,9 @@ use crate::partial_file::OutputFile;
 use crate::retry_io::retry_read_exact_at;
 
 const PIDX_ID_MAGIC: &[u8; 8] = b"PIDN0001";
+/// Flags in the first byte of the section: a GTF was given; the variants' id follows the GTF's.
+const HAS_GTF: u8 = 1;
+const HAS_VARIANTS: u8 = 2;
 /// Bytes per CRC task: fits the L2 cache, so data just read is hashed without a second memory pass.
 pub(crate) const CRC_PIECE: usize = 1 << 20;
 
@@ -37,6 +42,36 @@ pub struct IndexSources {
     pub contigs: Vec<ContigId>,
     /// The GTF; `None` when there was none, or when it was a pipe.
     pub gtf: Option<FileId>,
+    /// [`variants_id`], `(0, 0)` for an index without a VCF; `None` when an older build wrote it.
+    pub variants: Option<FileId>,
+}
+
+/// Number and CRC-32 of the SNP alleles in an index: sorted `(contig, position, ALT)`, so VCF row
+/// order, compression, headers, phase and zygosity do not matter (seeds do not depend on them).
+#[must_use]
+pub fn variants_id(chroms: &[IndexedChrom]) -> FileId {
+    let n: usize = (chroms.iter())
+        .map(|c| c.alt_bases.len() + c.alt2_bases.len())
+        .sum();
+    let crc = (chroms.par_iter().enumerate())
+        .map(|(i, c)| {
+            let mut buf = Vec::with_capacity(6 * (c.alt_bases.len() + c.alt2_bases.len()));
+            for (nth, list) in [&c.alt_bases, &c.alt2_bases].into_iter().enumerate() {
+                for &(pos, alt) in list {
+                    #[expect(clippy::cast_possible_truncation, reason = "<= 255 contigs, 2 lists")]
+                    buf.extend_from_slice(&[
+                        i as u8,
+                        alt.to_ascii_uppercase() | ((nth as u8) << 7),
+                    ]);
+                    buf.extend_from_slice(&pos.to_le_bytes());
+                }
+            }
+            let mut crc = Crc::new();
+            crc.update(&buf);
+            crc
+        })
+        .reduce(Crc::new, crc_concat);
+    (n as u64, crc.sum())
 }
 
 /// CRC-32 of `bytes`, computed in parallel pieces.
@@ -177,10 +212,15 @@ impl Write for CrcWriter {
 /// If a contig name is longer than 65,535 bytes.
 pub fn append_index_sources(meta: &mut Vec<u8>, src: &IndexSources) -> io::Result<()> {
     let start = meta.len();
-    let (gtf_len, gtf_crc) = src.gtf.unwrap_or_default();
-    meta.push(u8::from(src.gtf.is_some()));
-    meta.extend_from_slice(&gtf_len.to_le_bytes());
-    meta.extend_from_slice(&gtf_crc.to_le_bytes());
+    let (has_gtf, has_variants) = (src.gtf.is_some(), src.variants.is_some());
+    meta.push((u8::from(has_gtf) * HAS_GTF) | (u8::from(has_variants) * HAS_VARIANTS));
+    for (len, crc) in [Some(src.gtf.unwrap_or_default()), src.variants]
+        .into_iter()
+        .flatten()
+    {
+        meta.extend_from_slice(&len.to_le_bytes());
+        meta.extend_from_slice(&crc.to_le_bytes());
+    }
     for c in &src.contigs {
         let n = u16::try_from(c.name.len()).map_err(io::Error::other)?;
         meta.extend_from_slice(&n.to_le_bytes());
@@ -203,8 +243,13 @@ pub fn split_index_sources(meta: &[u8]) -> (&[u8], Option<IndexSources>) {
 }
 
 fn parse_sources(sec: &[u8]) -> Option<IndexSources> {
-    let (&has_gtf, rest) = sec.split_first()?;
+    let (&flags, rest) = sec.split_first()?;
     let (gtf, mut rest) = take_len_crc(rest)?;
+    let mut variants = None;
+    if flags & HAS_VARIANTS != 0 {
+        let (id, tail) = take_len_crc(rest)?;
+        (variants, rest) = (Some(id), tail);
+    }
     let mut contigs = Vec::new();
     while let Some((n, tail)) = rest.split_first_chunk::<2>() {
         let (name, tail) = tail.split_at_checked(usize::from(u16::from_le_bytes(*n)))?;
@@ -213,8 +258,11 @@ fn parse_sources(sec: &[u8]) -> Option<IndexSources> {
         contigs.push(ContigId { name, len, crc });
         rest = tail;
     }
-    let gtf = (has_gtf == 1).then_some(gtf);
-    rest.is_empty().then_some(IndexSources { contigs, gtf })
+    rest.is_empty().then_some(IndexSources {
+        contigs,
+        gtf: (flags & HAS_GTF != 0).then_some(gtf),
+        variants,
+    })
 }
 
 fn take_len_crc(b: &[u8]) -> Option<(FileId, &[u8])> {
@@ -242,10 +290,16 @@ mod tests {
             len,
             crc,
         };
-        for gtf in [None, Some((9, 7))] {
+        for (gtf, variants) in [
+            (None, None),
+            (Some((9, 7)), None),
+            (None, Some((0, 0))),
+            (Some((9, 7)), Some((3, 5))),
+        ] {
             let src = IndexSources {
                 contigs: vec![contig("chr1", 5, 1), contig("chrM", 0, u32::MAX)],
                 gtf,
+                variants,
             };
             let mut meta = b"head".to_vec();
             append_index_sources(&mut meta, &src)?;
@@ -256,6 +310,30 @@ mod tests {
         let hostile = [&[1u8; 3][..], &u64::MAX.to_le_bytes(), PIDX_ID_MAGIC].concat();
         assert_eq!(split_index_sources(&hostile).1, None);
         Ok(())
+    }
+
+    #[test]
+    fn variants_id_follows_alleles_and_their_contig_not_their_phase() {
+        let chrom = |alt: &[(u32, u8)], alt2: &[(u32, u8)]| IndexedChrom {
+            alt_bases: alt.to_vec(),
+            alt2_bases: alt2.to_vec(),
+            ..IndexedChrom::default()
+        };
+        let empty = chrom(&[], &[]);
+        let id = variants_id(&[chrom(&[(5, b'A'), (9, b'c')], &[]), empty.clone()]);
+        assert_eq!(id.0, 2);
+        assert_eq!(variants_id(&[empty.clone(), empty.clone()]), (0, 0));
+        let phase = [chrom(&[(5, b'a'), (9, b'C')], &[]), empty.clone()];
+        assert_eq!(variants_id(&phase), id);
+        for other in [
+            [empty, chrom(&[(5, b'A'), (9, b'C')], &[])],
+            [chrom(&[(5, b'A')], &[]), chrom(&[(9, b'C')], &[])],
+            [chrom(&[(5, b'A'), (9, b'T')], &[]), chrom(&[], &[])],
+            [chrom(&[(5, b'A'), (10, b'C')], &[]), chrom(&[], &[])],
+            [chrom(&[(5, b'A')], &[(9, b'C')]), chrom(&[], &[])],
+        ] {
+            assert_ne!(variants_id(&other), id);
+        }
     }
 
     #[test]
