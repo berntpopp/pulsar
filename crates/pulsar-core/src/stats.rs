@@ -390,21 +390,6 @@ pub(crate) fn compute_het_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
     (llr * 4.342_944_8).round().min(99.0) as u8
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "GQ clamped to 0..=99"
-)]
-pub(crate) fn compute_hom_alt_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
-    let (r, k, eps) = (f64::from(ref_cnt), f64::from(alt_cnt), 0.015_f64);
-    let ll_hom_alt = k * fmath::ln(1.0 - eps) + r * fmath::ln(eps);
-    let ll_het = (k + r) * fmath::ln(0.5_f64);
-    let ll_hom_ref = k * fmath::ln(eps) + r * fmath::ln(1.0 - eps);
-    (((ll_hom_alt - ll_het.max(ll_hom_ref)).max(0.0) * 4.342_944_8)
-        .round()
-        .min(99.0)) as u8
-}
-
 pub(crate) fn apply_bh_and_classify(rows: &mut [AlleleSpecificJunction]) {
     let mut cis_p = vec![1.0; rows.len()];
     let mut cis_q = vec![1.0; rows.len()];

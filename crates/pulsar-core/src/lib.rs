@@ -46,6 +46,7 @@ pub mod outrider_ae;
 pub mod outrider_null;
 pub mod outrider_qsel;
 pub mod phasing;
+mod phasing_alleles;
 pub mod phasing_indel;
 mod phasing_indel_cigar;
 mod phasing_indel_geno;

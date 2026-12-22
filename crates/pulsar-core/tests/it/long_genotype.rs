@@ -3,6 +3,7 @@ use crate::aligner_long::idx;
 use crate::long_locus::noisy;
 use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex};
 use pulsar_core::aligner_long::align_long_batch_with_cigar;
+use pulsar_core::fmath;
 use pulsar_core::phasing::{
     NativePhasingReport, PhasingConfig, VariantClass, phase_long_alignments,
 };
@@ -77,6 +78,21 @@ fn hom_snv_is_called_at_any_depth_with_read_errors() {
     }
 }
 
+/// LONG-4: without any other read, a heterozygote whose other allele is silent explains the reads
+/// nearly as well as a homozygote. With all ALT fractions equally likely, the likelihood ratio is
+/// the number of reads plus one. Before, 40 error-free reads gave `GQ` 99.
+#[test]
+fn homozygous_quality_allows_for_a_skewed_heterozygote() {
+    let s = site(3, 1, b"A");
+    for n in [40u8, 100, 250] {
+        let got = call(&s, (usize::from(n), 10), 0).variants;
+        let gq: Vec<u8> = got.iter().map(|v| v.gq).collect();
+        let bound = 10.0 * fmath::ln(f64::from(n) + 1.0) / std::f64::consts::LN_10;
+        assert_eq!(got.len(), 1, "{n}");
+        assert!((f64::from(gq[0]) - bound).abs() <= 1.0, "{n}: {gq:?}");
+    }
+}
+
 /// LR-4: a deletion and an insertion carried by every read are called as homozygous; before, only
 /// heterozygous ones were called.
 #[test]
@@ -126,4 +142,160 @@ fn allele_probe_ignores_a_nearby_copy_of_the_alt_context() {
         let got = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
         assert!(got.variants.is_empty(), "{cigar}: {:?}", got.variants);
     }
+}
+
+/// A change of the haplotype at a reference position: `(position, deleted bases, inserted bases)`.
+type Edit = (usize, usize, Vec<u8>);
+
+/// Three exons; the middle one has a `CA` repeat of 5 units 4 bp behind its start.
+struct SplicedGene {
+    genome: Vec<u8>,
+    index: VariantSplicedIndex,
+}
+
+const EXONS: [(u32, u32); 3] = [(10_000, 10_300), (11_000, 11_400), (12_000, 12_300)];
+
+fn spliced_gene() -> SplicedGene {
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut genome: Vec<u8> = (0..22_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    for w in EXONS.windows(2) {
+        let (donor, acceptor) = (w[0].1 as usize, w[1].0 as usize);
+        genome[donor..donor + 2].copy_from_slice(b"GT");
+        genome[acceptor - 2..acceptor].copy_from_slice(b"AG");
+    }
+    genome[11_000..11_018].copy_from_slice(b"GGATCACACACACATGCT");
+    genome[11_190..11_236].copy_from_slice(b"GTCATGCAGTCACTGATCGTACGATTGCCTAGACTGAACGTCAGTC");
+    genome[11_380..11_400].copy_from_slice(b"TGACTGCATCAGTGCTAGCT");
+    let index = idx(&genome, &[EXONS.to_vec()], SpliceStrand::Forward);
+    SplicedGene { genome, index }
+}
+
+impl SplicedGene {
+    /// The transcript with `edits`, sorted by position.
+    fn haplotype(&self, edits: &[Edit]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (start, end) in EXONS {
+            let (mut at, end) = (start as usize, end as usize);
+            let in_exon = start as usize..end;
+            for (pos, del, ins) in edits.iter().filter(|e| in_exon.contains(&e.0)) {
+                out.extend_from_slice(&self.genome[at..*pos]);
+                out.extend_from_slice(ins);
+                at = pos + del;
+            }
+            out.extend_from_slice(&self.genome[at..end]);
+        }
+        out
+    }
+
+    /// Genotypes found with `n` reads, alternating between two haplotypes.
+    fn call(&self, haps: [&[Edit]; 2], (n, hifi): (usize, bool)) -> NativePhasingReport {
+        let mut rng = ChaCha8Rng::seed_from_u64(n as u64);
+        let haps = haps.map(|h| self.haplotype(h));
+        let per_mille = if hifi { 3 } else { 40 };
+        let reads: Vec<Vec<u8>> = (0..n)
+            .map(|i| noisy(&mut rng, &haps[i % 2], per_mille))
+            .collect();
+        let (_, mut alns) =
+            align_long_batch_with_cigar(&self.index, &reads, &AlignConfig::default(), true);
+        let cfg = PhasingConfig {
+            min_af: if hifi { 0.20 } else { 0.25 },
+            max_af: if hifi { 0.80 } else { 0.78 },
+            allow_homopolymer_indels: hifi,
+            ..PhasingConfig::default()
+        };
+        phase_long_alignments(&self.index, &reads, &mut alns, &cfg)
+    }
+}
+
+fn homozygous(rep: &NativePhasingReport) -> Vec<u32> {
+    let snvs = rep.variants.iter();
+    let snvs = snvs.filter(|v| v.class == VariantClass::GermlineHomAlt);
+    let indels = rep.indels.iter().filter(|v| v.hom_alt);
+    let snvs = snvs.map(|v| v.pos_0b);
+    snvs.chain(indels.map(|v| v.pos_0b)).collect()
+}
+
+/// LONG-1: a heterozygous indel stays `0/1` when the reads of the other haplotype cannot show a
+/// clean REF allele: next to a splice site, opposite a longer indel, opposite SNVs in the flank.
+/// Before, each of these was `1/1`, because nothing but clean REF reads counted against it.
+#[test]
+fn het_indel_opposite_an_unclean_haplotype_is_not_homozygous() {
+    let g = spliced_gene();
+    let del = |pos: usize, n: usize| (pos, n, Vec::new());
+    let other_snvs = [(11_196, 1, b"T".to_vec()), (11_199, 1, b"A".to_vec())];
+    let insert = |n: usize| (11_200, 0, b"GAGTTCAGGCTAATCGGACTTACCGATGCA"[..n].to_vec());
+    for (name, a, b) in [
+        (
+            "repeat unit at the exon start",
+            vec![del(11_004, 2)],
+            vec![],
+        ),
+        (
+            "2 against 20 bp",
+            vec![del(11_200, 2)],
+            vec![del(11_200, 20)],
+        ),
+        (
+            "14 against 16 bp",
+            vec![del(11_200, 14)],
+            vec![del(11_200, 16)],
+        ),
+        (
+            "insertions of 2 and 30 bp",
+            vec![insert(2)],
+            vec![insert(30)],
+        ),
+        (
+            "SNVs in the flank",
+            vec![del(11_200, 2)],
+            other_snvs.to_vec(),
+        ),
+        (
+            "2 against 3 bp near the exon end",
+            vec![del(11_386, 2)],
+            vec![del(11_386, 3)],
+        ),
+    ] {
+        for hifi in [true, false] {
+            for n in [40, 200] {
+                let rep = g.call([&a, &b], (n, hifi));
+                assert_eq!(homozygous(&rep), [0u32; 0], "{name}, {n}, {hifi}");
+                let called = rep.indels.iter().any(|v| v.pos_0b.abs_diff(11_200) < 200);
+                assert!(called || !hifi, "{name}, {n}: the indel is missing");
+            }
+        }
+        let rep = g.call([&a, &a], (40, true));
+        assert!(!homozygous(&rep).is_empty(), "{name}: homozygous");
+    }
+}
+
+/// LONG-3: a site with two different ALT bases, or with variants of the other haplotype next to
+/// it, is heterozygous although no read shows REF between clean flanks. Two ALT bases give two
+/// records.
+#[test]
+fn snv_opposite_another_variant_is_not_homozygous() {
+    let g = spliced_gene();
+    // Reference `C` at 11,200.
+    let snv = |pos: usize, base: &[u8]| (pos, 1, base.to_vec());
+    let alt = vec![snv(11_200, b"A")];
+    let near = vec![snv(11_198, b"C"), snv(11_202, b"A")];
+    for (name, b, records) in [
+        ("second ALT base", vec![snv(11_200, b"G")], 2),
+        ("SNVs on both sides", near, 1),
+        ("deletion next to it", vec![(11_202, 2, Vec::new())], 1),
+    ] {
+        for hifi in [true, false] {
+            for n in [40, 200] {
+                let rep = g.call([&alt, &b], (n, hifi));
+                assert_eq!(homozygous(&rep), [0u32; 0], "{name}, {n}, {hifi}");
+                // An SNV next to a called indel is masked, the indel then stands for the site.
+                let at_site = rep.variants.iter().filter(|v| v.pos_0b == 11_200);
+                let got = at_site.count() + rep.indels.len();
+                // Where ONT read errors look like REF the site may stay uncalled.
+                let uncalled = !hifi && got == 0;
+                assert!(got >= records || uncalled, "{name}, {n}, {hifi}: {got}");
+            }
+        }
+    }
+    assert_eq!(homozygous(&g.call([&alt, &alt], (200, true))), [11_200]);
 }

@@ -58,12 +58,15 @@ All deltas below were measured on simulated data unless stated otherwise.
 - **Rationale:** Locus windows grow along genes above `500 kb`; terminal overhangs
   are clipped where they stop aligning; homozygous SNVs and indels are called by
   likelihood instead of requiring an error-free pileup, also without a known
-  strand; allele probes ignore nearby reference copies of the ALT context;
-  indels at one position are ordered by allele; unmapped reads without bases
-  have `*` as `SEQ`.
+  strand, but only if ALT also explains the reads that show neither allele
+  cleanly; their `GQ` allows for a heterozygote with skewed expression, so it is
+  at most `16` at `40` reads (was up to `99`); sites with two ALT bases are two
+  `0/1` records instead of one `1/1`; allele probes ignore nearby reference
+  copies of the ALT context; indels at one position are ordered by allele;
+  unmapped reads without bases have `*` as `SEQ`.
 - **Measured delta:** exons aligned in genes of `0.5 / 1 / 2 Mb`, with GTF:
   `.80 / .75 / .55 -> 1.00`. 20 homozygous SNVs with `1 %` read error at
-  `30 / 300 / 1500` reads: `15 / 10 / 1 -> 16 / 16 / 16` called.
+  `30 / 300 / 1500` reads: `15 / 10 / 1 -> 15 / 16 / 16` called.
 
 ### 7. `splice-screen` and `outrider`: outliers no longer hide in their own model
 - **Affected outputs:** `splice-screen` table (`p_value`, FDR, ranks, calls),

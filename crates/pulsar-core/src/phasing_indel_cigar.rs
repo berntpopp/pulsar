@@ -256,7 +256,7 @@ pub(crate) fn mask_indel_adjacent_snps(
     // `(chrom, lo, hi, alt)` windows, sorted by `lo`: `indels` are in position order.
     let hc: Vec<(u8, u32, u32, u32)> = indels
         .iter()
-        .filter(|d| d.delta_len != 0 && d.gq >= 14 && d.alt_count >= 5)
+        .filter(|d| d.delta_len != 0 && (d.hom_alt || d.gq >= 14) && d.alt_count >= 5)
         .map(|d| {
             let end = d
                 .pos_0b

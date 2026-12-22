@@ -14,7 +14,7 @@ use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
 use crate::phasing_indel_cigar::scan_chrom_indels;
 use crate::phasing_indel_geno::{
-    MIN_INDEL_ALT, compute_candidate_coverages, count_non_alt_reads, genotype_indel_candidate,
+    MIN_INDEL_ALT, compute_candidate_coverages, genotype_indel_candidate, hom_evidence,
 };
 use crate::seq_flat::ReadSeqs;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
@@ -117,11 +117,11 @@ fn discover_and_phase_rna_indels_inner<R: ReadSeqs + ?Sized>(
         }
         let covs = compute_candidate_coverages(&cands, starts, ends);
         let site_reads = (reads, alignments, r_list.as_slice());
-        let non_alt = count_non_alt_reads(chr, site_reads, (&cands, &covs), (cfg, pre_oriented));
+        let evidence = hom_evidence(chr, site_reads, (&cands, &covs), (cfg, pre_oriented));
         out.extend(
             cands
                 .into_par_iter()
-                .zip(covs.into_par_iter().zip(non_alt))
+                .zip(covs.into_par_iter().zip(evidence))
                 .filter_map(|((key, alt_reads), counts)| {
                     genotype_indel_candidate(key, &alt_reads, counts, read_ps_tags, cfg)
                 })
@@ -509,7 +509,7 @@ mod tests {
             None,
         ];
         let indel =
-            genotype_indel_candidate(key, &alt_reads, (6, 3), &tags, &PhasingConfig::default())
+            genotype_indel_candidate(key, &alt_reads, (6, None), &tags, &PhasingConfig::default())
                 .expect("indel passes genotype thresholds");
         assert_eq!(indel.strand, SpliceStrand::Forward);
         assert_eq!((indel.phase_set_1b, indel.alt_on_hap1), (None, false));

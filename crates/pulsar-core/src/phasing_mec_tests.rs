@@ -50,13 +50,15 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     // Issue #346: the 5-mer motif guard matches 78 % of contexts, so it must only gate
     // strand-consistent A-to-I / C-to-U pairs, not transversions or antisense transitions.
     let idx = all_5mers_index();
+    let model = HomModel::snv(&crate::phasing::PhasingConfig::default());
     let pos = 5 * 0b00_01_00_01_00 + 2;
     assert_eq!(
         &idx.chroms[0].ref_seq[pos as usize - 2..=pos as usize + 2],
         b"ACACA"
     );
-    let call =
-        |alt, strand, n| try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, n, 0.78), strand);
+    let call = |alt, strand, n| {
+        try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, 0, n), model, strand)
+    };
     assert!(
         call(b'C', SpliceStrand::Forward, 30).is_some(),
         "30/30 A>C must be 1/1"
@@ -74,7 +76,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     assert!(call(b'C', SpliceStrand::Unknown, 30).is_some());
     let with_ref = |r| {
         let site = (0, pos, b'A', b'C');
-        try_build_hom_alt_variant(&idx, site, (r, 30, 0.78), SpliceStrand::Forward)
+        try_build_hom_alt_variant(&idx, site, (r, 0, 30), model, SpliceStrand::Forward)
     };
     assert!(with_ref(1).is_some_and(|v| v.af < 1.0));
     assert!(with_ref(4).is_none());
@@ -90,7 +92,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     );
     let edit = |n| {
         let site = (0, free, b'A', b'G');
-        try_build_hom_alt_variant(&idx, site, (0, n, 0.78), SpliceStrand::Forward)
+        try_build_hom_alt_variant(&idx, site, (0, 0, n), model, SpliceStrand::Forward)
     };
     assert!(
         edit(18).is_some(),
