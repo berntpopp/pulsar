@@ -50,6 +50,10 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 
 - **Coordinate-sorted BAM (`SO:coordinate`):** Bounded memory (≤ 1 M read pairs in RAM), gzip-compressed sorted spill runs in unlinked temporary files next to the output (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with `RetryIo` CephFS `EAGAIN` protection.
 - **Outputs are complete or absent:** Every output is written to `<out>.partial` and renamed when finished, so a failed run keeps the previous file. A second run writing the same output stops with an error. `.pcrm` uses the same bounded-memory sort as BAM.
+  - A file that is replaced keeps its permissions, group and (for root) owner; access lists are not kept. New files follow the umask.
+  - A bind-mounted output file (`docker -v out.sam:/out.sam`) cannot be renamed over: the finished `.partial` is copied into it, so there must be room for both. If the result cannot be put in place, the `.partial` is kept and the error names it.
+  - Sidecars and extra tables are not written for `/dev/stdout` and other streams; the cohort commands say so.
+- **Reads `> 192 bp` with `--out-cram`, `--out-vcf` or `--ase-from-calls`:** Refused before the run if one is among the first 1,000 reads of a file. If the first one comes later, these outputs (for `--ase-from-calls`, the gene table) are dropped, the others are completed, and the run exits with 1.
   - The directory of an output must be writable: a writable file in a read-only directory is refused before the alignment starts.
 - **Inputs that are refused:** an output path that is also an input or another output; a FASTA with an empty or repeated contig (with `--primary-only`, only the contigs it keeps count); a GTF without a usable exon; an empty or damaged `.gz`; `-o x.sam.gz`; `--ase-from-calls` with `--vcf`; paths that are not UTF-8.
 - **SAM/BAM tags:** `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced), and with `--vcf` phased het SNPs `HP:i:1|2` + `PS:i` (WhatsHap/IGV/DeepVariant convention; `--out-cram` stores `HP` without `PS`).

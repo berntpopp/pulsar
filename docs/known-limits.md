@@ -91,6 +91,8 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **`.cram` / `.pcrm` format:** PULSAR's `--out-cram` writes its own
   reference-compressed columnar `PCRM` container (round-tripped by `pulsar-io`),
   not HTSlib CRAM v3.1. Use `.bam` for universal downstream tool compatibility
-  (`samtools`, `IGV`, `GATK`).
+  (`samtools`, `IGV`, `GATK`). Since format 2.0 the header and every slice have
+  a CRC-32; files of format 1.0 (`v0.24.1` and earlier) are read without that
+  check, and older versions cannot read format 2.0.
 - **Linux-first runtime tuning:** `mmap` and `MADV_HUGEPAGE` optimizations
   target Linux x86_64 and aarch64.
