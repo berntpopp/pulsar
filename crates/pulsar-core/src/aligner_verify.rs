@@ -349,7 +349,19 @@ pub(crate) fn compute_genomic_diff_words(
     (err_words, alt_words)
 }
 
-type LocusKey = (u8, bool, u32, u32);
+/// Outer coordinates and outermost block lengths of one alignment.
+#[derive(Copy, Clone, Default)]
+struct LocusKey {
+    chrom_id: u8,
+    is_rc: bool,
+    start: u32,
+    end: u32,
+    first_bp: u32,
+    last_bp: u32,
+}
+
+/// Two placements that differ by at most this many bases at one read end are the same locus.
+const SAME_LOCUS_SLACK: u32 = 16;
 
 #[derive(Default)]
 pub(crate) struct BestMateTracker {
@@ -359,13 +371,29 @@ pub(crate) struct BestMateTracker {
 }
 
 #[inline]
-const fn locus_key(m: &MateAlignment) -> LocusKey {
-    (m.chrom_id, m.is_rc, m.start_pos(), m.end_pos())
+fn locus_key(m: &MateAlignment) -> LocusKey {
+    let bp = |s: &AlignedSpan| s.end.saturating_sub(s.start);
+    LocusKey {
+        chrom_id: m.chrom_id,
+        is_rc: m.is_rc,
+        start: m.start_pos(),
+        end: m.end_pos(),
+        first_bp: m.spans_slice().first().map_or(0, bp),
+        last_bp: m.spans_slice().last().map_or(0, bp),
+    }
 }
 
+/// Same strand and both ends within [`SAME_LOCUS_SLACK`], or one shared end and only a terminal block of
+/// at most that size placed elsewhere: a read ending 1-3 bp past a junction fits both the next exon
+/// and the intron. A longer terminal block on two exon copies stays two loci.
 #[inline]
 fn same_locus(a: LocusKey, b: LocusKey) -> bool {
-    a.0 == b.0 && a.1 == b.1 && a.2.abs_diff(b.2) <= 16 && a.3.abs_diff(b.3) <= 16
+    let near = |x: u32, y: u32| x.abs_diff(y) <= SAME_LOCUS_SLACK;
+    let (start, end) = (near(a.start, b.start), near(a.end, b.end));
+    a.chrom_id == b.chrom_id
+        && a.is_rc == b.is_rc
+        && ((start && (end || a.last_bp.min(b.last_bp) <= SAME_LOCUS_SLACK))
+            || (end && a.first_bp.min(b.first_bp) <= SAME_LOCUS_SLACK))
 }
 
 #[inline]

@@ -99,3 +99,44 @@ fn two_exon_gene(last: (u32, u32)) -> IndexTranscript {
         exons: vec![(5_000, 5_300), last],
     }
 }
+
+/// A read ending 1-3 bp past a junction fits the next exon and the intron. That is one locus, also
+/// when a mismatch elsewhere keeps the two placements from being exact.
+#[test]
+fn read_ending_just_past_a_junction_has_one_locus() {
+    let mut a = random_seq(17, 20_000);
+    a[5_300..5_304].copy_from_slice(b"GTAC");
+    a[7_998..8_003].copy_from_slice(b"AGGTA"); // as the intron start: both placements fit
+    let idx = build(&[&a], &[], &[two_exon_gene((8_000, 8_400))]);
+    for over in 1..=3 {
+        for nm in [0, 1] {
+            let exon = &a[5_200 + over..5_300];
+            let r1 = [&diverged(exon, nm), &a[8_000..8_000 + over]].concat();
+            let m = align(&idx, &r1, &a[8_050..8_150], &AlignConfig::default());
+            let m1 = m.0.unwrap();
+            assert_eq!(
+                (m1.nh, m1.nm(), m1.r_end),
+                (1, u8::try_from(nm).unwrap(), 100),
+                "{over} {nm}"
+            );
+        }
+    }
+}
+
+/// Two copies of a 40-bp stretch behind the same donor are two loci.
+#[test]
+fn exon_copies_behind_one_donor_stay_two_loci() {
+    let mut a = random_seq(17, 20_000);
+    a[5_300..5_302].copy_from_slice(b"GT");
+    let copy = a[8_000..8_120].to_vec();
+    a[9_000..9_120].copy_from_slice(&copy);
+    for p in [8_000, 9_000] {
+        a[p - 2..p].copy_from_slice(b"AG");
+    }
+    let txs = [two_exon_gene((8_000, 8_120)), two_exon_gene((9_000, 9_120))];
+    let idx = build(&[&a], &[], &txs);
+    let r1 = [&a[5_240..5_300], &a[8_000..8_040]].concat();
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    let m1 = align_pair_mates(&idx, &pack(&r1), &none, &AlignConfig::default()).0;
+    assert_eq!(m1.map(|m| (m.nh, m.nm(), m.junc_cnt)), Some((2, 0, 1)));
+}
