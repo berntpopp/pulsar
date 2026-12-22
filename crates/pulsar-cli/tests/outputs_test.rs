@@ -408,6 +408,38 @@ fn a_too_long_read_costs_only_the_outputs_that_cannot_hold_it() -> io::Result<()
     Ok(())
 }
 
+/// IO-P6: with `--ase-from-calls` the gene table needs the calls, so it is dropped as well.
+#[test]
+fn a_too_long_read_costs_the_gene_table_only_with_ase_from_calls() -> io::Result<()> {
+    let t = Tmp::new("longase")?;
+    let seq = genome(1);
+    let long = read(1_500, &seq[100..350]);
+    let short: String = (0..1_500).map(|i| read(i, &seq[5..85])).collect();
+    fs::write(t.p("late.fq"), short + &long)?;
+    fs::write(t.p("early.fq"), &long)?;
+    let run = |fq: &str, ase: &str| {
+        t.run(&format!(
+            "align -t 1 --fasta ref.fa --single {fq} --gtf g.gtf --out-sam o.sam --out-counts c.tsv {ase}"
+        ))
+    };
+    let (code, err) = run("early.fq", "--ase-from-calls")?;
+    assert!(
+        code == Some(1) && err.contains("--ase-from-calls supports"),
+        "{err}"
+    );
+    assert!(!t.p("o.sam").exists() && !t.p("c.tsv").exists());
+    let (code, err) = run("late.fq", "--ase-from-calls")?;
+    assert!(
+        code == Some(1) && err.contains("--ase-from-calls supports"),
+        "{err}"
+    );
+    assert!(t.p("o.sam").exists() && !t.p("c.tsv").exists());
+    let (code, err) = run("late.fq", "")?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(t.p("c.tsv").exists());
+    Ok(())
+}
+
 /// IO-P8, IO-P2: nothing is created next to `/dev/stdout`, and `/dev/shm` holds ordinary files.
 /// `/dev` is a private tmpfs here.
 #[test]
