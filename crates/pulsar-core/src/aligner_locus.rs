@@ -310,4 +310,38 @@ mod tests {
             assert_eq!((best.start_pos(), best.nh), (9_114, 2));
         }
     }
+
+    /// Reading a few bases past a junction or into the intron is one locus at either read end; two
+    /// exons are two. Both ends may differ by up to [`SAME_LOCUS_SLACK`], as next to an indel.
+    #[test]
+    fn same_locus_at_either_end() {
+        let one = |blocks: &[(u32, u32)]| mate(blocks, 0, false);
+        let (left, right) = (one(&[(5_000, 5_100)]), one(&[(8_000, 8_100)]));
+        for bp in [3, 10, 16, 17] {
+            let past_donor = one(&[(5_000, 5_100 - bp), (8_000, 8_000 + bp)]);
+            let past_acceptor = one(&[(5_100 - bp, 5_100), (8_000 + bp, 8_100)]);
+            assert_eq!(
+                same_locus(&left, &past_donor),
+                bp <= 16,
+                "right end, {bp} bp"
+            );
+            assert_eq!(
+                same_locus(&right, &past_acceptor),
+                bp <= 16,
+                "left end, {bp} bp"
+            );
+            let other_donor = one(&[(4_000, 4_000 + bp), (8_000 + bp, 8_100)]);
+            let other_acceptor = one(&[(5_000, 5_100 - bp), (9_000, 9_000 + bp)]);
+            assert!(
+                !same_locus(&past_donor, &other_acceptor),
+                "right end, {bp} bp"
+            );
+            assert!(
+                !same_locus(&past_acceptor, &other_donor),
+                "left end, {bp} bp"
+            );
+            let shifted = one(&[(5_000 + bp, 5_100 + bp)]);
+            assert_eq!(same_locus(&left, &shifted), bp <= 16, "shifted by {bp} bp");
+        }
+    }
 }

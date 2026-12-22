@@ -296,3 +296,91 @@ fn nm_at_a_phased_triallelic_site_counts_both_alts() {
         }
     }
 }
+
+/// A copy of R2 with two mismatches near R1 replaces the exact R2 of another contig only if the pair
+/// is concordant under the run's `max_intron_len`; the intron in R1 counts towards the span.
+#[test]
+fn concordant_copy_follows_max_intron_len() {
+    let (mut a, b) = (random_seq(31, 30_000), random_seq(99, 20_000));
+    a[5_300..5_302].copy_from_slice(b"GT");
+    a[15_298..15_300].copy_from_slice(b"AG");
+    a[15_600..15_700].copy_from_slice(&diverged(&b[8_000..8_100], 2));
+    let idx = build(&[&a, &b], &[], &[two_exon_gene((15_300, 15_400))]);
+    let r1 = [&a[5_240..5_300], &a[15_300..15_340]].concat();
+    for (max_intron_len, want) in [(500_000, (0, 15_600, 2)), (2_000, (1, 8_000, 0))] {
+        let cfg = AlignConfig {
+            max_intron_len,
+            ..AlignConfig::default()
+        };
+        let (m1, m2) = align(&idx, &r1, &b[8_000..8_100], &cfg);
+        assert_eq!(m1.unwrap().junc_cnt, 1, "{max_intron_len}");
+        assert_eq!(place(m2), want, "{max_intron_len}");
+    }
+}
+
+/// R2 fits two places on another contig and one 1.5 kb before R1, where it cannot make a pair. R1
+/// does not decide between them.
+#[test]
+fn a_copy_on_the_wrong_side_of_its_mate_does_not_settle_a_multimapper() {
+    let (mut a, mut b) = (random_seq(5, 20_000), random_seq(99, 20_000));
+    let copy = b[8_000..8_100].to_vec();
+    b[12_000..12_100].copy_from_slice(&copy);
+    a[4_500..4_600].copy_from_slice(&copy);
+    let idx = build(&[&a, &b], &[], &[]);
+    let (m1, m2) = align(&idx, &a[6_000..6_100], &copy, &AlignConfig::default());
+    assert_eq!(place(m1), (0, 6_000, 0));
+    assert_eq!(m2.unwrap().nh, 3);
+}
+
+/// The mirror image of [`read_ending_just_past_a_junction_has_one_locus`].
+#[test]
+fn read_starting_just_before_a_junction_has_one_locus() {
+    let mut a = random_seq(17, 20_000);
+    a[5_297..5_302].copy_from_slice(b"TACGT");
+    a[7_997..8_000].copy_from_slice(b"TAG");
+    a[5_297..5_300].copy_from_slice(b"TAG"); // as the intron end: both placements fit
+    let idx = build(&[&a], &[], &[two_exon_gene((8_000, 8_400))]);
+    for over in 1..=3 {
+        for nm in [0, 1] {
+            let exon = &a[8_000..8_100 - over];
+            let r2 = [&a[5_300 - over..5_300], &diverged(exon, nm)].concat();
+            let m = align(&idx, &a[5_100..5_200], &r2, &AlignConfig::default());
+            let m2 = m.1.unwrap();
+            let got = (m2.nh, m2.nm(), m2.r_end);
+            assert_eq!(got, (1, u8::try_from(nm).unwrap(), 100), "{over} {nm}");
+        }
+    }
+}
+
+/// Exons joined only pairwise by the annotation: the read is put together from one core and two
+/// chained junctions. What the extension of the middle exon counted beyond its end does not stay.
+#[test]
+fn middle_exon_of_a_chained_junction_is_counted_up_to_its_end() {
+    for seed in 0..40 {
+        let mut a = random_seq(0x4348 + seed, 12_000);
+        let exons = [(5_000u32, 5_300u32), (6_000, 6_014), (8_000, 8_300)];
+        let v = |x: u32| x as usize;
+        for w in exons.windows(2) {
+            a[v(w[0].1)..v(w[0].1) + 2].copy_from_slice(b"GT");
+            a[v(w[1].0) - 2..v(w[1].0)].copy_from_slice(b"AG");
+        }
+        let txs = [0, 1].map(|i| IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![exons[i], exons[i + 1]],
+        });
+        let idx = build(&[&a], &[], &txs);
+        let none = PackedRead2Bit::from_ascii(&[], &[]);
+        for left in [20, 30, 56, 66] {
+            let r = [
+                &a[v(5_300) - left..v(5_300)],
+                &a[v(6_000)..v(6_014)],
+                &a[v(8_000)..v(8_000) + 86 - left],
+            ];
+            let m = align_pair_mates(&idx, &pack(&r.concat()), &none, &AlignConfig::default()).0;
+            let m = m.unwrap();
+            let got = (m.junc_cnt, m.nm(), m.edit_distance, m.soft_clipped);
+            assert_eq!(got, (2, 0, 0, 0), "seed {seed}, {left} bp");
+        }
+    }
+}
