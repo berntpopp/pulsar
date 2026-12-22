@@ -5,7 +5,7 @@ use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex};
 use pulsar_core::aligner_long::align_long_batch_with_cigar;
 use pulsar_core::fmath;
 use pulsar_core::phasing::{
-    NativePhasingReport, PhasingConfig, VariantClass, phase_long_alignments,
+    DiscoveredRnaVariant, NativePhasingReport, PhasingConfig, VariantClass, phase_long_alignments,
 };
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
@@ -189,9 +189,17 @@ impl SplicedGene {
 
     /// Genotypes found with `n` reads, alternating between two haplotypes.
     fn call(&self, haps: [&[Edit]; 2], (n, hifi): (usize, bool)) -> NativePhasingReport {
+        self.call_noisy(haps, (n, hifi), if hifi { 3 } else { 40 })
+    }
+
+    fn call_noisy(
+        &self,
+        haps: [&[Edit]; 2],
+        (n, hifi): (usize, bool),
+        per_mille: u32,
+    ) -> NativePhasingReport {
         let mut rng = ChaCha8Rng::seed_from_u64(n as u64);
         let haps = haps.map(|h| self.haplotype(h));
-        let per_mille = if hifi { 3 } else { 40 };
         let reads: Vec<Vec<u8>> = (0..n)
             .map(|i| noisy(&mut rng, &haps[i % 2], per_mille))
             .collect();
@@ -298,4 +306,146 @@ fn snv_opposite_another_variant_is_not_homozygous() {
         }
     }
     assert_eq!(homozygous(&g.call([&alt, &alt], (200, true))), [11_200]);
+}
+
+/// R2L-1, R2L-2: read errors that hide the ALT base are neither REF evidence nor a second
+/// haplotype. Before, homozygous sites were lost at ONT error rates and moderate depth, and some
+/// became `0/1` with the scattered reads as `REF` depth.
+#[test]
+fn scattered_read_errors_do_not_hide_homozygous_sites() {
+    let g = spliced_gene();
+    let sites: Vec<u32> = (0..10)
+        .map(|i| 10_040 + 25 * i)
+        .chain((0..12).map(|i| 11_050 + 25 * i))
+        .chain((0..10).map(|i| 12_030 + 25 * i))
+        .collect();
+    let edits: Vec<Edit> = sites
+        .iter()
+        .map(|&p| {
+            let alt = match g.genome[p as usize] {
+                b'A' => b"C",
+                b'C' => b"A",
+                b'G' => b"T",
+                _ => b"G",
+            };
+            (p as usize, 1, alt.to_vec())
+        })
+        .collect();
+    for (n, per_mille, want) in [(20, 30, 26), (20, 50, 22), (50, 100, 24), (100, 100, 26)] {
+        let rep = g.call_noisy([&edits, &edits], (n, false), per_mille);
+        let at_site = |v: &&DiscoveredRnaVariant| sites.contains(&v.pos_0b);
+        let found: Vec<_> = rep.variants.iter().filter(at_site).collect();
+        let hom = found
+            .iter()
+            .filter(|v| v.class == VariantClass::GermlineHomAlt);
+        let hom = hom.count();
+        assert!(
+            hom >= want,
+            "{n} reads, {per_mille}: {hom} of {}",
+            sites.len()
+        );
+        assert_eq!(found.len(), hom, "{n} reads, {per_mille}: heterozygous");
+    }
+}
+
+/// R2L-4: the other haplotype has no base at the site, because its reads are clipped before it or
+/// pass over it by a deletion that is aligned as an intron. Before, such an SNV was `1/1`.
+#[test]
+fn snv_opposite_reads_without_a_base_there_is_not_homozygous() {
+    let g = spliced_gene();
+    let inserted = b"GAGTTCAGGCTAATCGGACTTACCGATGCATTGCAGGTACCATTCGGAGATCAACTGGCA";
+    for (name, at, b) in [
+        ("80 bp deletion", 11_200, (11_160, 80, Vec::new())),
+        ("200 bp deletion", 11_200, (11_100, 200, Vec::new())),
+        (
+            "60 bp insertion near the read end",
+            12_270,
+            (12_266, 0, inserted.to_vec()),
+        ),
+        (
+            "30 bp deletion near the read end",
+            12_280,
+            (12_257, 30, Vec::new()),
+        ),
+    ] {
+        let alt = if g.genome[at] == b'C' { b"G" } else { b"C" };
+        let snv = vec![(at, 1, alt.to_vec())];
+        for hifi in [true, false] {
+            let rep = g.call([&snv, std::slice::from_ref(&b)], (60, hifi));
+            assert_eq!(homozygous(&rep), [0u32; 0], "{name}, {hifi}");
+            for v in &rep.variants {
+                // The reads that show no base are depth, but not REF reads.
+                assert!(v.ref_count <= 3, "{name}, {hifi}: {v:?}");
+                assert!(v.depth >= v.alt_count + 15, "{name}, {hifi}: {v:?}");
+            }
+            assert!(
+                !hifi || rep.variants.len() == 1,
+                "{name}: the SNV is missing"
+            );
+        }
+        assert_eq!(
+            homozygous(&g.call([&snv, &snv], (60, true))),
+            [u32::try_from(at).unwrap_or(0)],
+            "{name}"
+        );
+    }
+}
+
+/// R2L-5: a homozygous SNV stays homozygous when one haplotype also has an indel next to it.
+#[test]
+fn homozygous_snv_beside_a_het_indel_stays_homozygous() {
+    let g = spliced_gene();
+    let snv = (11_200, 1, b"G".to_vec());
+    let inserted = b"GAGTTCAGGCTAATCGGACTTACCGATGCATTGCAGGTACCATTCGGAGATCAACTGGCA";
+    for (name, indel) in [
+        ("12 bp deletion", (11_203, 12, Vec::new())),
+        ("60 bp insertion", (11_203, 0, inserted.to_vec())),
+        ("2 bp deletion", (11_203, 2, Vec::new())),
+    ] {
+        let both = [snv.clone(), indel];
+        for hifi in [true, false] {
+            let rep = g.call([std::slice::from_ref(&snv), &both], (60, hifi));
+            let at_site = rep.variants.iter().find(|v| v.pos_0b == 11_200);
+            // An SNV next to a called indel may be masked, but must not become heterozygous.
+            let is_het = at_site.is_some_and(|v| v.class != VariantClass::GermlineHomAlt);
+            assert!(!is_het, "{name}, {hifi}: {at_site:?}");
+        }
+    }
+}
+
+/// An SNV that makes a homopolymer: `AAA[C>A]`. ONT reads often lose a base of `AAAA`, which is no
+/// second haplotype; before, 20 of 100 such reads made it `0/1` with `GQ` 99 and no `REF` read.
+/// Half of the reads without the base are a haplotype with a deletion.
+#[test]
+fn slips_in_a_homopolymer_made_by_alt_are_not_a_second_haplotype() {
+    let mut rng = ChaCha8Rng::seed_from_u64(9);
+    let mut genome: Vec<u8> = (0..21_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    genome[10_690..10_712].copy_from_slice(b"GTCATGTAAACTCCGTCGTACG");
+    let index = idx(&genome, &[], SpliceStrand::Forward);
+    let cfg = AlignConfig::default();
+    let call = |lost_of_100: usize| {
+        let mut rng = ChaCha8Rng::seed_from_u64(10);
+        let read = |i: usize| {
+            let run = match i % 100 {
+                k if k < 3 => 2,
+                k if k < lost_of_100 => 3,
+                _ => 4,
+            };
+            let (before, after) = (&genome[LOCUS.start..10_697], &genome[10_701..LOCUS.end]);
+            noisy(&mut rng, &[before, &b"AAAA"[..run], after].concat(), 15)
+        };
+        let reads: Vec<Vec<u8>> = (0..100).map(read).collect();
+        let (_, mut alns) = align_long_batch_with_cigar(&index, &reads, &cfg, true);
+        let rep = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+        rep.variants.into_iter().find(|v| v.pos_0b == 10_700)
+    };
+    for lost in [10, 20, 25] {
+        let got = call(lost);
+        let is_hom =
+            |v: &DiscoveredRnaVariant| v.class == VariantClass::GermlineHomAlt && v.gq < 20;
+        assert!(got.as_ref().is_some_and(is_hom), "{lost}: {got:?}");
+    }
+    let got = call(50);
+    let is_het = |v: &DiscoveredRnaVariant| v.class == VariantClass::GermlineHet && v.ref_count < 5;
+    assert!(got.as_ref().is_some_and(is_het), "{got:?}");
 }

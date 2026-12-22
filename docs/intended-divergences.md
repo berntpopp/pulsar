@@ -98,20 +98,28 @@ All deltas below were measured on simulated data unless stated otherwise.
   `86 / 231 / 671 -> 0` of 2000.
 
 ### 6. Long reads: locus windows, terminal overhangs, homozygous calls
-- **Affected outputs:** long-read SAM, phased VCF, ASJ. Golden: `ont_cdna.vcf`,
-  `hifi.sam`, `hifi.vcf`, `hifi.asj.tsv`.
-- **Rationale:** Locus windows grow along genes above `500 kb`; terminal overhangs
-  are clipped where they stop aligning; homozygous SNVs and indels are called by
-  likelihood instead of requiring an error-free pileup, also without a known
-  strand, but only if ALT also explains the reads that show neither allele
-  cleanly; their `GQ` allows for a heterozygote with skewed expression, so it is
-  at most `16` at `40` reads (was up to `99`); sites with two ALT bases are two
-  `0/1` records instead of one `1/1`; allele probes ignore nearby reference
-  copies of the ALT context; indels at one position are ordered by allele;
-  unmapped reads without bases have `*` as `SEQ`.
+- **Affected outputs:** long-read SAM, phased VCF, ASJ. Golden: `hifi.sam`,
+  `hifi.asj`, `hifi.phased-vcf`, `ont_cdna.phased-vcf`, `hifi_sim.phased-vcf`,
+  `ont_cdna_sim.phased-vcf`, `ont_drna_sim.phased-vcf`.
+- **Rationale:** Locus windows grow along genes above `500 kb`, also past an exon
+  that the read skips; terminal overhangs are clipped where they stop aligning.
+  Homozygous SNVs and indels are called by likelihood instead of requiring an
+  error-free pileup, also without a known strand, unless several reads share
+  another sequence, length, gap or clip at the site: such a site is `0/1` or not
+  written. On ONT, another length of a homopolymer is a read error up to `5 %` of
+  the reads per base. The `GQ` of `1/1` allows for a heterozygote with skewed
+  expression, so it is at most `16` at `40` reads (was up to `99`). `QUAL` is the
+  evidence against hom-ref, as in `--out-vcf` (was a copy of `GQ`). `AD` holds only reads that show
+  the allele. Sites with two ALT bases are two `0/1` records instead of one `1/1`;
+  allele probes ignore nearby reference copies of the ALT context; indels at one
+  position are ordered by allele; unmapped reads without bases have `*` as `SEQ`.
 - **Measured delta:** exons aligned in genes of `0.5 / 1 / 2 Mb`, with GTF:
-  `.80 / .75 / .55 -> 1.00`. 20 homozygous SNVs with `1 %` read error at
-  `30 / 300 / 1500` reads: `15 / 10 / 1 -> 15 / 16 / 16` called.
+  `.80 / .75 / .55 -> 1.00`. Simulated sites, HiFi, cDNA and dRNA, `12-1000`
+  reads: `4157` homozygous ones: `2166 -> 3139` as `1/1`, `162 -> 5` as `0/1`;
+  `2328` heterozygous ones: `546` (`GQ` up to `99`) `-> 7` (`GQ` at most `13`) as
+  `1/1`. With an unseen seed: `4154`: `2161 -> 3169`, `175 -> 5`; `2328`:
+  `505 -> 12` (`GQ` at most `15`). Not counted: hets that RNA does not show or
+  that ONT homopolymer errors hide, see [`known-limits.md`](known-limits.md).
 
 ### 7. `splice-screen` and `outrider`: outliers no longer hide in their own model
 - **Affected outputs:** `splice-screen` table (`p_value`, FDR, ranks, calls),

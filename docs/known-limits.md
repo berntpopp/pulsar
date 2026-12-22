@@ -55,7 +55,11 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Long-read reach across introns:** A read is chained in a window of about
   `500 kb` that grows along the gene. A step to the next exon can span half of
   `max_intron_len` (`250 kb` by default), or a whole annotated intron; longer
-  unannotated introns end in a soft clip.
+  unannotated introns end in a soft clip. In simulated genes of `1-1.6 Mb` with
+  exons of `25-60 bp`, skipped exons and diverged exon copies in the introns,
+  `96 / 95 / 86 / 85 %` of the exons were aligned (HiFi, cDNA, two dRNA sets), and
+  `0.2 / 4.7 / 6.6 / 6.2 %` of the junctions were false, mostly with one end in a
+  copy.
 - **Long-read chimeric/poly(A) terminal noise:** `drop_unsupported_terminal_exons`
   (`#379`) removes low-support chimeric terminal exons, but valid very short
   terminal exons (`< 15 bp`) across unannotated non-canonical splice motifs can
@@ -98,22 +102,46 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Overlapping variants in `--out-vcf`:** Two ALTs at one position give one
   multi-allelic record. An SNV opposite a deletion, or overlapping indels that
   start at different positions, are genotyped separately, without a `*` allele.
-- **Long-read homozygous calls:** `1/1` needs at least `8` informative
-  reads, a likelihood that favours read errors over allele-specific expression, and ALT
-  reads that explain the coverage: reads that show neither allele count against
-  it. Noisy reads at low depth therefore leave homozygous SNVs uncalled: of
-  `100` simulated ones at `30` reads, `78` were called with `1 %` read error and
-  `53` with `5 %`. Homozygous transitions that could be RNA editing are withheld
-  below `18` reads, and at any depth inside an editing motif.
+- **Long-read homozygous calls:** `1/1` needs at least `8` informative reads, a
+  likelihood that favours read errors over allele-specific expression, and no
+  second haplotype. That needs `3` or more reads that share another sequence, a
+  clear length difference, a gap without splice motif, or a clip over the site,
+  and not fewer than a skewed heterozygote would have; scattered read errors do
+  not count. Of `180` simulated homozygous SNVs and short indels per set, `153`
+  were called at `100` reads with `5 %` read error, `127` at `30` reads, and `102`
+  at `20` reads with `10 %`. At `20-50` ONT reads with `8-10 %` error, about `1 %`
+  of the homozygous sites were written `0/1`. Homozygous transitions that could be
+  RNA editing are withheld below `18` reads, and at any depth inside an editing
+  motif.
+- **Long-read SNVs beside a homopolymer:** An SNV with four equal reference bases
+  directly before or after it is never called, with any preset.
+- **ONT SNVs that make or extend a homopolymer:** Reads often lose a base of
+  such a run. That is taken for read errors up to `5 %` of the reads per base of
+  the run. A haplotype that lacks the SNV base has the same sequence, so it can
+  stay unseen: of `500` simulated sites with an SNV opposite such a deletion, `99`
+  were written `1/1` (`GQ` `1`), `195` `0/1` and `206` not at all. The
+  `GQ` of the `0/1` is the evidence beyond read errors. HiFi is not affected.
+- **Long-read heterozygotes written `1/1`:** This happens when RNA does not show
+  the other allele: it is silent, its exon is skipped, its transcript uses another
+  splice site or ends before the site; when it has less than about `15 %` of the
+  reads or only one or two of them; when its clip has under `6` bases, resembles
+  the ALT sequence or looks like a poly(A) tail; and with ONT when two short
+  deletions of similar length lie opposite each other at a `75:25` expression
+  ratio (`10` of `36` at `40` reads, `5` of `72` at `100-120`). All these calls had a
+  `GQ` of at most `16` in the simulations.
 - **Long-read `1/1` has a low `GQ`:** from RNA alone a heterozygote with one
   silent allele looks homozygous. `GQ` is measured against that alternative and
   grows with the logarithm of depth: at most `16` at `40` reads, `20` at `100`,
-  `23` at `200`, `32` at `1500`. Do not filter `1/1` by the `GQ` used for
-  heterozygotes. ALT fractions of `0.85-0.95`, by expression or by RNA editing,
-  can still be written `1/1`, with such a low `GQ`.
+  `23` at `200`, `32` at `1500`. If several reads share a sequence one inserted or
+  deleted base away from ALT, as in homopolymers, it is at most `10`: that can be
+  a frequent read error or an allele. An intron over the site that shares an end
+  with annotated or observed splicing also lowers it, down to `1`. Do not filter
+  `1/1` by the `GQ` used for heterozygotes; `QUAL` tells if there is a variant.
+- **Long-read homozygous SNV beside a heterozygous indel:** Where the haplotype
+  with the indel can be written without the SNV, the site is `0/1`.
 - **Long-read sites with two ALT bases:** They are written as two `0/1` records,
-  not as `1/2`; the reference count in `AD` holds all reads without that ALT.
-  With noisy reads the site can stay uncalled.
+  not as `1/2`. `AD` holds only reads that show REF or that ALT, so it can add up
+  to less than `DP`. With noisy reads the site can stay uncalled.
 - **RNA-seq variant calling coverage floor:** Germline variants in unexpressed
   or very low-coverage exons (`DP < 8`) cannot be called from RNA-seq alone.
 

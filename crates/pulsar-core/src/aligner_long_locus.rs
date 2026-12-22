@@ -143,60 +143,86 @@ pub(crate) fn chain_locus(
     let chr = index.chroms.get(usize::from(chrom_id))?;
     let mut edges = (lo, hi);
     for _ in 0..MAX_GROW_ROUNDS {
-        let reach = grown_window(chr, oriented, &best.0, edges, cfg.max_intron_len >> 1);
-        let beyond = |a: &LongAnchor| {
-            // Annotated neighbour exons can be placed past the window edge without anchors; the
-            // read bases they hold must stay open to the anchors that support or replace them.
-            let c = &best.0;
-            let head = c.start < edges.0
-                || a.r_pos + u32::from(a.len) <= c.q_start.saturating_add(GROW_READ_SLOP);
-            let tail = c.end > edges.1 || a.r_pos.saturating_add(GROW_READ_SLOP) >= c.q_end;
-            ((reach.0..edges.0).contains(&a.g_pos) && head)
-                || (a.g_pos > edges.1 && a.g_pos <= reach.1 && tail)
-        };
-        let mut merged: Vec<LongAnchor> = hits
-            .iter()
-            .filter(on_locus)
-            .map(|h| h.anchor)
-            .filter(beyond)
-            .collect();
-        if !opens_new_exon(&merged) {
-            break;
-        }
-        merged.extend_from_slice(&best.1);
-        tidy_locus_anchors(&mut merged);
-        let grown = chain_candidate(index, oriented, &merged, tag, cfg)
-            .filter(|n| n.q_end - n.q_start > best.0.q_end - best.0.q_start)
-            .filter(|n| !known.iter().any(|k| shares_exon(&k.0, n)));
+        // The next annotated exon first; the one behind it only if the read skips that one.
+        let grown = (1..=2).find_map(|introns| {
+            let reach = grown_window(chr, oriented, &best.0, (edges, introns), cfg);
+            let merged = anchors_within(hits, (chrom_id, is_rc, edges.0, edges.1), reach, &best)?;
+            let grown = chain_candidate(index, oriented, &merged, tag, cfg)
+                .filter(|n| n.q_end - n.q_start > best.0.q_end - best.0.q_start)
+                .filter(|n| !known.iter().any(|k| shares_exon(&k.0, n)));
+            Some(((grown?, merged), reach))
+        });
         let Some(n) = grown else { break };
-        (best, edges) = ((n, merged), reach);
+        (best, edges) = n;
     }
     Some(best)
 }
 
-/// The window reachable from the ends of `c` that leave read bases unaligned: `pad` beyond the chain
-/// end, or a whole annotated intron starting there.
+/// The anchors of the candidate and those between the window and `reach` that the chain leaves
+/// open; `None` if the latter cannot open an exon.
+fn anchors_within(
+    hits: &[OrientedSeedHit],
+    (chrom_id, is_rc, lo, hi): Locus,
+    reach: (u32, u32),
+    (c, chained): &Cand,
+) -> Option<Vec<LongAnchor>> {
+    // A chain end can hold read bases without anchors: in annotated neighbour exons past the window
+    // edge, or run into an intron. They stay open to the anchors that support or replace them.
+    let on_exon = |a: &&LongAnchor| c.spans.iter().any(|s| (s.start..s.end).contains(&a.g_pos));
+    let (first, last) = chained
+        .iter()
+        .filter(on_exon)
+        .fold((u32::MAX, 0), |(first, last), a| {
+            (first.min(a.r_pos), last.max(a.r_pos + u32::from(a.len)))
+        });
+    let beyond = |a: &LongAnchor| {
+        let head = c.start < lo
+            || a.r_pos + u32::from(a.len) <= first.max(c.q_start).saturating_add(GROW_READ_SLOP);
+        let tail = c.end > hi || a.r_pos.saturating_add(GROW_READ_SLOP) >= last.min(c.q_end);
+        ((reach.0..lo).contains(&a.g_pos) && head) || (a.g_pos > hi && a.g_pos <= reach.1 && tail)
+    };
+    let on_locus = hits
+        .iter()
+        .filter(|h| h.chrom_id == chrom_id && h.is_rc == is_rc);
+    let mut merged: Vec<LongAnchor> = on_locus.map(|h| h.anchor).filter(beyond).collect();
+    if !opens_new_exon(&merged) {
+        return None;
+    }
+    merged.extend_from_slice(chained);
+    tidy_locus_anchors(&mut merged);
+    Some(merged)
+}
+
+/// The window reachable from the ends of `c` that leave read bases unaligned: half the longest
+/// intron beyond the chain end, or `introns` whole annotated introns in a row from there.
 fn grown_window(
     chr: &IndexedChrom,
     oriented: &[u8],
     c: &LongReadAlignment,
-    (lo, hi): (u32, u32),
-    pad: u32,
+    ((lo, hi), introns): ((u32, u32), usize),
+    cfg: &AlignConfig,
 ) -> (u32, u32) {
     let (r0, re) = poly_tail_bounds(oriented);
+    let pad = cfg.max_intron_len >> 1;
     let head = c.q_start as usize >= r0 + GROW_MIN_UNALIGNED;
     let tail = c.q_end as usize + GROW_MIN_UNALIGNED <= re;
     let new_lo = if head {
-        let far = annotated_reach(&chr.annotated_acceptors, c.start).fold(c.start, u32::min);
-        lo.min(c.start.saturating_sub(pad))
-            .min(far.saturating_sub(GROW_EXON_BP))
+        let (mut exon, mut far) = ((c.start.saturating_sub(64), c.start + 64), c.start);
+        for _ in 0..introns {
+            far = annotated_reach(&chr.annotated_acceptors, exon).fold(far, u32::min);
+            exon = (far.saturating_sub(GROW_EXON_BP), far);
+        }
+        lo.min(c.start.saturating_sub(pad)).min(exon.0)
     } else {
         lo
     };
     let new_hi = if tail {
-        let far = annotated_reach(&chr.annotated_donors, c.end).fold(c.end, u32::max);
-        hi.max(c.end.saturating_add(pad))
-            .max(far.saturating_add(GROW_EXON_BP))
+        let (mut exon, mut far) = ((c.end.saturating_sub(64), c.end + 64), c.end);
+        for _ in 0..introns {
+            far = annotated_reach(&chr.annotated_donors, exon).fold(far, u32::max);
+            exon = (far, far.saturating_add(GROW_EXON_BP));
+        }
+        hi.max(c.end.saturating_add(pad)).max(exon.1)
     } else {
         hi
     };
@@ -206,12 +232,11 @@ fn grown_window(
 /// Exon bases kept in reach beyond an annotated intron.
 const GROW_EXON_BP: u32 = 5_000;
 
-/// Far ends of the annotated introns `(near, far, _)` that start within 64 bp of a chain end.
-fn annotated_reach<S>(introns: &[(u32, u32, S)], end: u32) -> impl Iterator<Item = u32> {
-    let lo = introns.partition_point(|i| i.0 < end.saturating_sub(64));
-    introns[lo..]
+/// Far ends of the annotated introns `(near, far, _)` that start in `exon`.
+fn annotated_reach<S>(introns: &[(u32, u32, S)], exon: (u32, u32)) -> impl Iterator<Item = u32> {
+    introns[introns.partition_point(|i| i.0 < exon.0)..]
         .iter()
-        .take_while(move |i| i.0 <= end.saturating_add(64))
+        .take_while(move |i| i.0 <= exon.1)
         .map(|i| i.1)
 }
 

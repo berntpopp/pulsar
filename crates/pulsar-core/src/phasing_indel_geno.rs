@@ -9,7 +9,8 @@ use crate::phasing::PhasingConfig;
 use crate::phasing_alleles::{AlleleSite, tally_alleles};
 use crate::phasing_indel::{DiscoveredRnaIndel, IndelKey, resolve_indel_phase};
 use crate::phasing_indel_cigar::{IndelCand, max_flank_mismatches};
-use crate::phasing_model::{HomModel, MIN_HOM_DEPTH};
+use crate::phasing_model::HomModel;
+use crate::phasing_rivals::RivalCounts;
 use crate::seq_flat::ReadSeqs;
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 
@@ -99,24 +100,39 @@ pub(crate) fn group_indel_events(
 pub(crate) struct HomEvidence {
     /// Reads over the site.
     cover: u32,
-    /// Those that no read error explains ([`AlleleTally::informative_cover`]).
-    ///
-    /// [`AlleleTally::informative_cover`]: crate::phasing_alleles::AlleleTally::informative_cover
-    informative: u32,
     /// Reads nearest to the ALT allele.
     alt: u32,
+    /// Reads nearest to the REF allele.
+    reference: u32,
     /// Reads of the best supported other allele.
     other: u32,
-    /// Reads of the most frequent sequence next to ALT, allele or read error.
-    near: u32,
-    /// Read errors per base around the site.
-    error_rate: f64,
+    /// What the reads that show neither allele share, if they were compared.
+    rivals: Option<RivalCounts>,
+}
+
+impl HomEvidence {
+    fn is_hom(&self, model: &HomModel) -> bool {
+        model.supports(self.other, self.alt)
+            && (self.rivals).is_none_or(|r| !r.second_haplotype(self.alt, model))
+    }
+
+    /// Phred quality of a heterozygous call, `gq` by its read counts.
+    fn het_gq(&self, gq: u8, model: &HomModel) -> u8 {
+        // Reads of another allele that was compared itself need no further evidence.
+        let rivals = self.rivals.filter(|_| model.supports(self.other, self.alt));
+        rivals.map_or(gq, |r| r.het_gq((gq, self.alt), model))
+    }
+
+    fn hom_gq(&self, model: &HomModel) -> u8 {
+        let gq = model.hom_gq(self.other, self.alt);
+        self.rivals.map_or(gq, |r| r.hom_gq((gq, self.alt), model))
+    }
 }
 
 /// The allele every read over a candidate shows ([`tally_alleles`]), for the candidates that can
-/// be homozygous at all. ALT is the candidate, so reads of REF, of another candidate at the same
-/// place, and of one repeated sequence of another length are other alleles; the latter two only
-/// if frequent enough to be called themselves. `coverage - ALT` for alignments without `CIGAR`.
+/// be called at all. ALT is the candidate, so reads of REF and of another candidate at the same
+/// place are other alleles; the latter only if frequent enough to be called themselves.
+/// `coverage - ALT` for alignments without `CIGAR`.
 pub(crate) fn hom_evidence<R: ReadSeqs + ?Sized>(
     chr: &IndexedChrom,
     (reads, alignments, r_list): (&R, &[Option<LongReadAlignment>], &[u32]),
@@ -131,44 +147,42 @@ pub(crate) fn hom_evidence<R: ReadSeqs + ?Sized>(
             let other = cover - alt;
             Some(HomEvidence {
                 cover,
-                informative: cover,
                 alt,
+                reference: other,
                 other,
-                near: 0,
-                error_rate: 0.0,
+                rivals: None,
             })
         };
         return cands.iter().zip(covs).map(by_cov).collect();
     }
-    let (max_mm, model) = (max_flank_mismatches(cfg), HomModel::indel(cfg));
+    let max_mm = max_flank_mismatches(cfg);
     let (idx, sites): (Vec<usize>, Vec<AlleleSite>) = cands
         .iter()
         .zip(covs)
         .enumerate()
-        .filter(|(_, (c, cov))| {
-            n_alt(c) >= MIN_HOM_DEPTH && f64::from(n_alt(c)) >= cfg.min_af * f64::from(**cov)
-        })
+        .filter(|(_, (c, cov))| f64::from(n_alt(c)) >= cfg.min_af * f64::from(**cov))
         .filter_map(|(i, (c, _))| Some((i, AlleleSite::indel(&chr.ref_seq, &c.0, max_mm)?)))
         .unzip();
-    let tallies = tally_alleles((reads, alignments, r_list), &sites, pre_oriented);
+    let tallies = tally_alleles(chr, (reads, alignments, r_list), &sites, pre_oriented);
     let mut out = vec![None; cands.len()];
     for ((i, site), mut tally) in idx.into_iter().zip(&sites).zip(tallies) {
-        let rival = other_allele_reads(cands, site.window(), i);
-        let thirds = [(rival, n_alt(&cands[i])), tally.odd_allele()];
-        let third = thirds
-            .into_iter()
-            .filter(|&(n, _)| n >= MIN_INDEL_ALT)
-            .map(|(n, alt)| f64::from(n) / f64::from(n + alt))
-            .filter(|&share| share >= cfg.min_af)
-            .fold(0.0, f64::max);
-        let (informative, near) = tally.informative_cover(&model);
+        let (rival, alt) = (
+            other_allele_reads(cands, site.window(), i),
+            n_alt(&cands[i]),
+        );
+        let share = f64::from(rival) / f64::from(rival.saturating_add(alt).max(1));
+        let is_allele = rival >= MIN_INDEL_ALT && share >= cfg.min_af;
+        let third = if is_allele {
+            share_of(tally.alt(), share)
+        } else {
+            0
+        };
         out[i] = Some(HomEvidence {
             cover: tally.cover,
-            informative,
-            near,
             alt: tally.alt(),
-            error_rate: tally.error_rate(),
-            other: tally.best_other().max(share_of(tally.alt(), third)),
+            reference: tally.reference(),
+            other: tally.best_other().max(third),
+            rivals: Some(tally.take_rivals(site)),
         });
     }
     out
@@ -251,18 +265,19 @@ pub(crate) fn genotype_indel_candidate(
         return None;
     }
     let model = HomModel::indel(cfg);
-    let hom = evidence.filter(|e| {
-        model.supports(e.other, e.alt)
-            && model.explains_coverage(e.alt, e.informative, e.error_rate)
-    });
+    let hom = evidence.filter(|e| e.is_hom(&model));
     let hom_alt = hom.is_some();
     let (dp, alt_cnt, gq) = match hom {
-        Some(e) => (e.cover, e.alt, model.hom_gq(e.other.max(e.near), e.alt)),
+        Some(e) => (e.cover, e.alt, e.hom_gq(&model)),
         None => (dp, alt_cnt, compute_indel_gq(dp - alt_cnt, alt_cnt)),
     };
     if !hom_alt && (gq < 12 || af > cfg.max_af) {
         return None;
     }
+    let gq = match evidence {
+        Some(e) if !hom_alt => e.het_gq(gq, &model),
+        _ => gq,
+    };
     let (h1_alt, h2_alt, ps_opt) = if hom_alt {
         (0, 0, None)
     } else {
@@ -278,7 +293,7 @@ pub(crate) fn genotype_indel_candidate(
         alt_allele: key.alt_allele,
         delta_len,
         is_frameshift,
-        ref_count: dp - alt_cnt,
+        ref_count: evidence.map_or(0, |e| e.reference),
         alt_count: alt_cnt,
         depth: dp,
         af: f64::from(alt_cnt) / f64::from(dp),

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use pulsar_core::phasing::{AlleleSpecificJunction, DiscoveredRnaVariant, VariantClass};
 use pulsar_core::phasing_indel::DiscoveredRnaIndel;
+use pulsar_core::short_vcf::compute_diploid_genotype_likelihoods;
 use pulsar_core::splicing::SpliceStrand;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -342,6 +343,14 @@ fn push_phased_vcf_header(s: &mut String, contigs: &[(String, usize)], sample_na
     );
 }
 
+/// `QUAL`: Phred-scaled evidence that the ALT allele is there at all, against a homozygous REF
+/// site whose ALT reads are errors. As in the short-read VCF: the `PL` of `0/0`, at most 99.
+fn alt_quality(depth: u32, alt_count: u32) -> u8 {
+    let non_alt = depth.saturating_sub(alt_count);
+    let (_, _, pl) = compute_diploid_genotype_likelihoods(non_alt, alt_count);
+    pl[0].min(99)
+}
+
 fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &DiscoveredRnaVariant) {
     let cname = contigs
         .get(v.chrom_id as usize)
@@ -358,6 +367,7 @@ fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &Discover
     } else {
         ("0/1", ".".to_owned(), String::new())
     };
+    let qual = alt_quality(v.depth, v.alt_count);
     let filt = match v.class {
         VariantClass::GermlineHet | VariantClass::GermlineHomAlt => "PASS",
         VariantClass::RnaEditAtoI | VariantClass::RnaEditCtoU => "RNA_EDIT",
@@ -365,7 +375,7 @@ fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &Discover
     let _ = writeln!(
         s,
         "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\t{filt}\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:AF:GQ\t{gt}:{ps_fmt}:{}:{},{}:{:.4}:{}",
-        v.gq, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.af, v.gq
+        qual, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.af, v.gq
     );
 }
 
@@ -383,10 +393,11 @@ fn push_phased_indel_row(s: &mut String, contigs: &[(String, usize)], v: &Discov
         let gt_s = if v.hom_alt { "1/1" } else { "0/1" };
         (gt_s, ".".to_owned(), String::new())
     };
+    let qual = alt_quality(v.depth, v.alt_count);
     let _ = writeln!(
         s,
         "{cname}\t{pos_1b}\t.\t{ref_s}\t{alt_s}\t{}\tPASS\tDP={};AF={:.4}{ps_info};VC=GERMLINE_INDEL\tGT:PS:DP:AD:AF:GQ\t{gt}:{ps_fmt}:{}:{},{}:{:.4}:{}",
-        v.gq, v.depth, v.af, v.depth, v.ref_count, v.alt_count, v.af, v.gq
+        qual, v.depth, v.af, v.depth, v.ref_count, v.alt_count, v.af, v.gq
     );
 }
 
@@ -556,9 +567,43 @@ mod tests {
         );
         let rows: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
         assert!(
-            rows[0].starts_with("chr1\t101\t.\tATG\tA\t60\tPASS\t")
-                && rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t")
+            rows[0].starts_with("chr1\t101\t.\tATG\tA\t")
+                && rows[1].starts_with("chr1\t201\t.\tA\tG\t")
                 && rows[2].contains("\tGT:PS:DP:AD:AF:GQ\t1/1:.:")
+        );
+    }
+
+    /// R2L-3: `QUAL` tells if there is a variant at all, `GQ` which genotype it has. A homozygous
+    /// call from ten reads is an uncertain genotype of a certain variant.
+    #[test]
+    fn phased_vcf_qual_is_the_evidence_against_hom_ref_not_the_genotype_quality() {
+        let hom = DiscoveredRnaIndel {
+            ref_count: 0,
+            alt_count: 10,
+            af: 1.0,
+            gq: 9,
+            phase_set_1b: None,
+            hom_alt: true,
+            ..het_deletion()
+        };
+        let weak = DiscoveredRnaIndel {
+            alt_count: 3,
+            depth: 40,
+            gq: 60,
+            ..het_deletion()
+        };
+        let vcf = format_phased_vcf_with_indels(&[], &[hom, weak], &[("chr1".into(), 5000)], "S1");
+        let column = |row: &str, i: usize| row.split('\t').nth(i).unwrap_or("").to_owned();
+        let rows: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
+        let qual: Vec<u8> = rows
+            .iter()
+            .filter_map(|r| column(r, 5).parse().ok())
+            .collect();
+        assert_eq!(qual.len(), 2);
+        assert!(qual[0] >= 60 && qual[1] < 40, "{qual:?}");
+        assert!(
+            rows[0].ends_with(":9") && rows[1].ends_with(":60"),
+            "{rows:?}"
         );
     }
 
