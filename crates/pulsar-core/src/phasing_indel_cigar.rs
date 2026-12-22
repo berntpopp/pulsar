@@ -238,6 +238,7 @@ pub(crate) fn mask_indel_adjacent_snps(
     variants: &mut [DiscoveredRnaVariant],
     indels: &[DiscoveredRnaIndel],
 ) {
+    // `(chrom, lo, hi, alt)` windows, sorted by `lo`: `indels` are in position order.
     let hc: Vec<(u8, u32, u32, u32)> = indels
         .iter()
         .filter(|d| d.delta_len != 0 && d.gq >= 14 && d.alt_count >= 5)
@@ -253,13 +254,16 @@ pub(crate) fn mask_indel_adjacent_snps(
             )
         })
         .collect();
-    if hc.is_empty() {
-        return;
-    }
+    debug_assert!(hc.is_sorted_by_key(|w| (w.0, w.1)));
+    let widest = hc.iter().map(|w| w.2 - w.1).max().unwrap_or(0);
     for v in variants {
-        if hc.iter().any(|&(cid, lo, hi, ind_alt)| {
-            v.chrom_id == cid && v.pos_0b >= lo && v.pos_0b <= hi && v.alt_count < ind_alt
-        }) {
+        let at = (v.chrom_id, v.pos_0b);
+        let from = hc.partition_point(|w| (w.0, w.1.saturating_add(widest)) < at);
+        let masked = hc[from..]
+            .iter()
+            .take_while(|w| (w.0, w.1) <= at)
+            .any(|&(_, _, hi, ind_alt)| v.pos_0b <= hi && v.alt_count < ind_alt);
+        if masked {
             v.gq = 0;
         }
     }

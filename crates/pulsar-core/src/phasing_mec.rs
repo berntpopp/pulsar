@@ -1,6 +1,7 @@
 //! Condensed bipartite `MEC`/Max-Cut haplotype solver, `ADAR` `A-to-I` / `APOBEC` `C-to-U`
 //! linkage discriminator, read haplotagger, and `2x2` `ASJ`/`ASE` caller with BH-FDR.
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::aligner::VariantSplicedIndex;
@@ -560,9 +561,11 @@ fn summarize_component(
     })
 }
 
+/// `(chrom, phase set, donor, acceptor)` with its `(H1 reads, H2 reads, strand)`.
+type JuncInc = ((u8, u32, u32, u32), (u32, u32, SpliceStrand));
 type JuncIncMap = FxHashMap<(u8, u32, u32, u32), (u32, u32, SpliceStrand)>;
-type PhasedReadSpan = (HaplotypeTag, u32, u32, Vec<(u32, u32)>, Vec<(u32, u32)>);
-type PsReadSpanMap = FxHashMap<(u8, u32), Vec<PhasedReadSpan>>;
+/// The phased reads of each `(chrom, phase set)`: on `H1`?, alignment.
+type PsReads<'a> = FxHashMap<(u8, u32), Vec<(bool, &'a LongReadAlignment)>>;
 
 pub(crate) fn compute_asj_table(
     variants: &[DiscoveredRnaVariant],
@@ -577,12 +580,12 @@ pub(crate) fn compute_asj_table(
             .or_default()
             .push(v.pos_0b);
     }
-    let mut rows = Vec::new();
-    for ((cid, ps, d, a), (h1_inc, h2_inc, strand)) in junc_inc {
+    let to_row = |((cid, ps, d, a), (h1_inc, h2_inc, strand)): JuncInc| {
         if h1_inc + h2_inc < 2 {
-            continue;
+            return None;
         }
-        let (h1_exc, h2_exc) = count_exclusion_reads(&ps_reads, (cid, ps), (d, a));
+        let in_ps = ps_reads.get(&(cid, ps)).map_or(&[][..], Vec::as_slice);
+        let (h1_exc, h2_exc) = count_exclusion_reads(in_ps, (d, a));
         let psi_h1 = f64::from(h1_inc) / f64::from((h1_inc + h1_exc).max(1));
         let psi_h2 = f64::from(h2_inc) / f64::from((h2_inc + h2_exc).max(1));
         let delta_psi = psi_h1 - psi_h2;
@@ -595,9 +598,9 @@ pub(crate) fn compute_asj_table(
                 .map_or(ps, |&p| p + 1)
         });
         if d.abs_diff(anchor_snp.saturating_sub(1)) > 100_000 {
-            continue;
+            return None;
         }
-        rows.push(AlleleSpecificJunction {
+        Some(AlleleSpecificJunction {
             chrom_id: cid,
             donor_pos: d,
             acceptor_pos: a,
@@ -614,28 +617,26 @@ pub(crate) fn compute_asj_table(
             p_value: p_val,
             padj_fdr: p_val,
             classification: AsjClass::BiAllelic,
-        });
-    }
+        })
+    };
+    // A deep phase set has reads x junctions work; the sort makes the order independent of threads.
+    let junctions: Vec<JuncInc> = junc_inc.into_iter().collect();
+    let mut rows: Vec<_> = junctions.into_par_iter().filter_map(to_row).collect();
     rows.sort_by_key(|r| (r.chrom_id, r.donor_pos, r.acceptor_pos, r.phase_set_1b));
     apply_bh_and_classify(&mut rows);
     rows
 }
 
-fn collect_phased_junction_counts(
+fn collect_phased_junction_counts<'a>(
     read_tags: &[Option<(u32, HaplotypeTag)>],
-    alignments: &[Option<LongReadAlignment>],
-) -> (JuncIncMap, PsReadSpanMap) {
+    alignments: &'a [Option<LongReadAlignment>],
+) -> (JuncIncMap, PsReads<'a>) {
     let mut junc_inc = JuncIncMap::default();
-    let mut ps_reads = PsReadSpanMap::default();
+    let mut ps_reads = PsReads::default();
     for (aln_opt, tag_opt) in alignments.iter().zip(read_tags.iter()) {
         let (Some(aln), Some((ps, htag))) = (aln_opt, *tag_opt) else {
             continue;
         };
-        let jlist: Vec<(u32, u32)> = aln
-            .junctions
-            .iter()
-            .map(|j| (j.donor_pos, j.acceptor_pos))
-            .collect();
         for j in &aln.junctions {
             let e = junc_inc
                 .entry((aln.chrom_id, ps, j.donor_pos, j.acceptor_pos))
@@ -643,34 +644,47 @@ fn collect_phased_junction_counts(
             e.0 += u32::from(htag == HaplotypeTag::AltH1);
             e.1 += u32::from(htag != HaplotypeTag::AltH1);
         }
-        let spans: Vec<(u32, u32)> = aln.spans.iter().map(|s| (s.start, s.end)).collect();
+        let is_h1 = htag == HaplotypeTag::AltH1;
         ps_reads
             .entry((aln.chrom_id, ps))
             .or_default()
-            .push((htag, aln.start, aln.end, jlist, spans));
+            .push((is_h1, aln));
     }
     (junc_inc, ps_reads)
 }
 
-fn count_exclusion_reads(
-    ps_reads: &PsReadSpanMap,
-    key: (u8, u32),
-    (d, a): (u32, u32),
-) -> (u32, u32) {
+/// `(H1, H2)` reads of a phase set that span both splice sites of `d..a` without using it.
+fn count_exclusion_reads(reads: &[(bool, &LongReadAlignment)], (d, a): (u32, u32)) -> (u32, u32) {
     let (mut h1_exc, mut h2_exc) = (0u32, 0u32);
-    for (htag, r_start, r_end, jlist, spans) in ps_reads.get(&key).into_iter().flatten() {
-        let crosses_boundary = spans
-            .iter()
-            .any(|&(s_start, s_end)| (s_start <= d && s_end > d) || (s_start < a && s_end >= a))
-            || jlist
-                .iter()
-                .any(|&(jd, ja)| (jd <= d && ja >= a) || jd == d || ja == a);
-        if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) && crosses_boundary {
-            h1_exc += u32::from(*htag == HaplotypeTag::AltH1);
-            h2_exc += u32::from(*htag != HaplotypeTag::AltH1);
+    for &(is_h1, aln) in reads {
+        if excludes_junction(aln, (d, a)) {
+            h1_exc += u32::from(is_h1);
+            h2_exc += u32::from(!is_h1);
         }
     }
     (h1_exc, h2_exc)
+}
+
+/// `true` when `aln` spans `d..a`, does not splice it, and has an exon across `d` or `a`, an
+/// enclosing intron, or an intron sharing one of the two sites. Exons and introns are in genome
+/// order, so only the ones at `d` and `a` need a look.
+fn excludes_junction(aln: &LongReadAlignment, (d, a): (u32, u32)) -> bool {
+    if aln.start >= d || aln.end <= a {
+        return false;
+    }
+    let introns = &aln.junctions;
+    let at_d = introns
+        .partition_point(|j| j.donor_pos <= d)
+        .checked_sub(1)
+        .map(|i| (introns[i].donor_pos, introns[i].acceptor_pos));
+    if at_d == Some((d, a)) {
+        return false;
+    }
+    let exon_from = |n: usize| n.checked_sub(1).map(|i| aln.spans[i].end);
+    exon_from(aln.spans.partition_point(|s| s.start <= d)).is_some_and(|end| end > d)
+        || exon_from(aln.spans.partition_point(|s| s.start < a)).is_some_and(|end| end >= a)
+        || at_d.is_some_and(|(jd, ja)| jd == d || ja >= a)
+        || introns.binary_search_by_key(&a, |j| j.acceptor_pos).is_ok()
 }
 
 #[cfg(test)]
