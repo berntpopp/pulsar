@@ -60,10 +60,31 @@ impl ReadEnd {
                 || other.reads_through(self)
                 || (self.bp().max(other.bp()) as usize) < MIN_KNOWN_OVERHANG)
     }
+
+    /// Whether one of two ends runs a few bases through the junction at which the other leaves the
+    /// same exon, at the same place of the read.
+    fn one_exon(self, other: Self, left: bool) -> bool {
+        let runs_through = |long: Self, short: Self| {
+            // Where the read would end if the shorter end stayed in the exon.
+            let (end, straight) = if left {
+                (long.outer.start, i64::from(short.bp()))
+            } else {
+                (long.outer.end, -i64::from(short.bp()))
+            };
+            short.bp() <= SAME_LOCUS_SLACK
+                && long.reads_through(short)
+                && short.inner_site.is_some_and(|s| {
+                    (i64::from(s) - straight).abs_diff(i64::from(end))
+                        <= u64::from(SAME_LOCUS_SLACK)
+                })
+        };
+        runs_through(self, other) || runs_through(other, self)
+    }
 }
 
 /// Same strand and both ends within [`SAME_LOCUS_SLACK`], or one shared end and the other one no
-/// evidence for a second place ([`ReadEnd::same_locus`]).
+/// evidence for a second place ([`ReadEnd::same_locus`]), or each end a few bases past a junction in
+/// one of the two only ([`ReadEnd::one_exon`]).
 pub(crate) fn same_locus(a: &MateAlignment, b: &MateAlignment) -> bool {
     let near = |x: u32, y: u32| x.abs_diff(y) <= SAME_LOCUS_SLACK;
     let (start, end) = (
@@ -77,7 +98,9 @@ pub(crate) fn same_locus(a: &MateAlignment, b: &MateAlignment) -> bool {
             (true, true) => true,
             (true, false) => one_end(false),
             (false, true) => one_end(true),
-            (false, false) => false,
+            (false, false) => [true, false]
+                .into_iter()
+                .all(|left| ReadEnd::of(a, left).one_exon(ReadEnd::of(b, left), left)),
         }
 }
 
@@ -355,6 +378,18 @@ mod tests {
                 !same_locus(&past_acceptor, &other_donor),
                 "left end, {bp} bp"
             );
+            // Past a junction at both ends, and the same with the bases at one end in another exon.
+            let mid = one(&[(5_000, 5_100)]);
+            let across = |l, r| one(&[(l, l + bp), (5_000 + bp, 5_100 - bp), (r, r + bp)]);
+            let both = across(4_000, 8_000);
+            assert_eq!(same_locus(&mid, &both), bp <= 16, "both ends, {bp} bp");
+            assert_eq!(same_locus(&both, &mid), bp <= 16, "both ends, {bp} bp");
+            assert!(
+                !same_locus(&both, &across(3_000, 9_000)),
+                "both ends, {bp} bp"
+            );
+            let repeat = one(&[(5_040, 5_140)]);
+            assert!(!same_locus(&repeat, &both), "both ends, {bp} bp");
             let shifted = one(&[(5_000 + bp, 5_100 + bp)]);
             assert_eq!(same_locus(&left, &shifted), bp <= 16, "shifted by {bp} bp");
         }
