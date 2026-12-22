@@ -1,3 +1,5 @@
+mod support;
+
 use std::path::Path;
 
 use pulsar_core::aligner::{IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
@@ -42,11 +44,15 @@ fn test_ga4gh_sha512t24u_official_vectors() {
 
 #[test]
 fn test_ga4gh_sha512t24u_real_rnavar_genome() {
-    let fasta_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/rnavar/genome.fasta");
-    if !fasta_path.exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/rnavar");
+    if !support::data_or_skip(
+        "test_ga4gh_sha512t24u_real_rnavar_genome",
+        &root,
+        &["genome.fasta"],
+    ) {
         return;
     }
+    let fasta_path = root.join("genome.fasta");
     let contigs = read_fasta(&fasta_path).unwrap_or_default();
     assert_eq!(contigs.len(), 1);
     assert_eq!(contigs[0].name, "chr22");

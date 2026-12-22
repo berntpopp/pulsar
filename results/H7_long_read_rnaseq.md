@@ -1,6 +1,6 @@
 # H7 — Real Human Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA` on `GRCh38 chr22`)
 
-- **Gate Verdict:** `PASS`
+- **Gate Verdict:** `FAIL` (corrected 2026-12-22, numbers unchanged: the registered gate is junction F1 `>= 70 %` exact or `>= 80 %` at ±10 bp; this run had been judged with ±10 bp `>= 30 %`)
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`
 - **Seed / Determinism:** `Deterministic single-pass syncmer DP chaining + BTreeMap reduction`

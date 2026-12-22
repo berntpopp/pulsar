@@ -16,4 +16,5 @@
 | Real `FRASER 2.0` clinical BAMs verified | `3` (`4836` frags) | `3` (`sample1..3.bam`) |
 | Exact split-read (`n_{d,a}`) oracle parity | `true` | `true` |
 | Exact eroded unsplit (`u_d, u_a`) oracle parity | `true` | `true` |
+| Oracle (note of 2026-12-22) | brute-force recount of the same BAM fragments, not FRASER output | — |
 | Extracted `Outrigger` `SE` / `MXE` events | `3072 SE`, `1024 MXE` | — |

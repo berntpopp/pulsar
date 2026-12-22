@@ -16,8 +16,8 @@
 
 ## What PULSAR does
 
-- **Unified short- and long-read alignment:** One binary for `Illumina PE/SE` (syncmer pre-grouping + variant-aware 2-bit bitplane SIMD realignment up to `250 bp`) and `ONT dRNA/cDNA` + `PacBio HiFi` (strand-symmetric collinear DP chaining, annotation-blind second-opinion locus arbitration, `3–27 bp` micro-exon scanning, and banded SIMD Needleman–Wunsch CIGARs) across genomes up to `3.355 Gbp` (`GRCh38` / `T2T-CHM13`).
-- **Inline quantification & outputs in one pass:** Coordinate-sorted BGZF `.bam` (`SO:coordinate`), `.sam`, columnar `.cram`, gene/exon counts + `TPM`/`CPM` + `H1`/`H2` `ASE` (`--out-counts`), `BedGraph` coverage (`--out-bedgraph`), QC (`--out-qc`), and Intron-Jaccard splice tables (`--out-fraser`).
+- **Unified short- and long-read alignment:** One binary for `Illumina PE/SE` (syncmer pre-grouping + variant-aware 2-bit bitplane SIMD realignment up to `192 bp`; longer reads, e.g. `2x250 bp`, take a non-bitplane path) and `ONT dRNA/cDNA` + `PacBio HiFi` (strand-symmetric collinear DP chaining, annotation-blind second-opinion locus arbitration, `3–27 bp` micro-exon scanning, and banded SIMD Needleman–Wunsch CIGARs) across genomes up to `3.355 Gbp` (`GRCh38` / `T2T-CHM13`).
+- **Inline quantification & outputs in one pass:** Coordinate-sorted BGZF `.bam` (`SO:coordinate`), `.sam`, PULSAR's own columnar `.pcrm` container (also written for `-o x.cram`; not HTSlib CRAM, `samtools` cannot read it), gene/exon counts + `TPM`/`CPM` + `H1`/`H2` `ASE` (`--out-counts`), `BedGraph` coverage (`--out-bedgraph`), QC (`--out-qc`), and Intron-Jaccard splice tables (`--out-fraser`).
 - **Cohort outlier screens (zero-BAM):** `pulsar splice-screen` (FRASER 2.0-style Intron-Jaccard Beta-Binomial denoising autoencoder `--null bb-ae`, or legacy `--null loo-bb`) and `pulsar outrider` (OUTRIDER-style Negative-Binomial denoising autoencoder `--null nb-ae` with automatic latent `q` selection).
 - **Variant-aware alignment, native RNA phasing & fusions:** Indexed VCF SNP-aware alignment (`HP`/`PS` tagging), VCF-free short- and long-read RNA variant + indel discovery + bipartite `MEC` haplotype phasing (`--out-phased-vcf`, `--out-asj`), and opt-in split/discordant RNA fusion calling (`--out-fusions`).
 - **Deterministic & HPC-hardened (`v0.24.1`):** Fixed seeds (`ChaCha8Rng`/`ChaCha20Rng`), thread-count-independent output (`--threads 3` == `--threads 16` exact on `bih-hpc`, Tier-0 offline golden gate `1T == 4T`), atomic `.partial` publishing, and bounded `RetryIo` retries against CephFS `EAGAIN` on inputs, `.pidx` reads, and all outputs.
@@ -60,7 +60,7 @@ Fetch public test fixtures and run workspace checks:
 
 ```bash
 python3 scripts/fetch_data.py
-./scripts/check.sh full    # fmt, clippy, <=700 LOC, nextest, doctest, docs, shear, typos, deny, meta
+./scripts/check.sh full    # fmt, clippy, <=700 LOC, script selftests, nextest, doctest, docs, shear, typos, deny, meta
 ```
 
 ---
@@ -70,7 +70,7 @@ python3 scripts/fetch_data.py
 | Output / Subcommand | Flag | Contents |
 |---|---|---|
 | Index | `pulsar index -o <file.pidx>` | Compact dense `.pidx` v3 seed table + `@SQ` digests + optional GTF metadata |
-| Alignments | `-o <file.bam\|.sam\|.cram>` | Coordinate-sorted BGZF BAM, SAM v1.6, or columnar CRAM (`NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS`) |
+| Alignments | `-o <file.bam\|.sam\|.pcrm\|.cram>` | Coordinate-sorted BGZF BAM, SAM v1.6, or PULSAR's columnar PCRM container, not HTSlib CRAM (`NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS`) |
 | Gene & exon quant | `--out-counts`, `--out-exon-counts` | Aligned-block gene counts, `TPM`/`CPM`, `H1`/`H2` `ASE`; disjoint-exon base sums |
 | Splicing / IR / DoG | `--out-fraser`, `--out-ir`, `--out-dog` | Intron-Jaccard split/unsplit tables, intron retention, downstream-of-gene readthrough |
 | Variants & phasing | `--out-vcf`, `--out-phased-vcf`, `--out-asj` | Inline SNV/indel VCF, `MEC`-phased long-read VCF + RNA-editing tags, allele-specific junctions |
@@ -88,15 +88,19 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 - **Full-genome `GRCh38` ONT cDNA (`lr_cdna_full`, `bih-hpc` 16T):** **`31.42 GiB` peak RSS (`-2.55 GiB` / `-7.5 %` vs `33.97 GiB` in `v0.23.2`)** via `FlatSeqStore` 4-bit nibble packing and per-chromosome chunked phasing/indel scanning.
 - **Same-node PacBio HiFi (`lr_hifi`, `bih-hpc` 16T, 497k reads):** **`3206.6 s` user CPU (`-9.0 %` vs `v0.23.2`, `-8.1 %` vs `v0.24.0`)**, `4:06.6` wall, **`1302 MB` peak RSS (`-22.6 %` vs `v0.23.2`)**; 100k-read HiFi check `100 %` deterministic (`16T == 4T`) and byte-identical to `v0.24.0` (excluding `@PG`).
 - **4-platform accuracy (`v0.24.0` vs `v0.23.2`, `pulsar-sim v0.2.5`, 40k reads/pairs, `seed = 42`):** Illumina SR `indel_f1` **`0.0000 -> 0.9333`**, `editing_fpr` **`1.0000 -> 0.6000`** (`94.5 %` flagged sites on real `GIAB HG002` are true FPs); PacBio HiFi `indel_f1` **`0.5000 -> 0.8571`**, `junction_f1_0bp` **`0.4581 -> 0.5622`** (`+0.1041`); ONT cDNA `indel_f1` **`0.0000 -> 0.4000`**; ONT dRNA `indel_f1` **`0.2000 -> 0.4000`**, `junction_f1_0bp` **`0.7345 -> 0.7558`**.
-- **Quality & regression gates:** `./scripts/check.sh full` `10/10 PASS`, Tier-0 offline golden gate `./scripts/golden_gate.sh` `16/16 PASS` (`144 KiB`, `1T == 4T`), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
+- **Quality & regression gates:** `./scripts/check.sh full` `10/10 PASS`, Tier-0 offline golden gate `./scripts/golden_gate.sh` `16/16 PASS` (`144 KiB`, `1T == 4T`; `6` of those `16` artifacts held no records, the current gate compares `63` that all do), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
 
 ### Head-to-Head & Cohort Verification Ledger (`results/SUMMARY.md`)
+H1–H9 numbers were measured at `f34e0e08808f` unless a row says otherwise.
+
 | Suite | Scope | Verified Result | Report |
 |---|---|---|---|
-| **H1–H4** | Hardware microbenchmarks (WC-radix binning, 64B prefetch hash, AVX-512 abridged realign, inline Intron-Jaccard) | **PASS** — `155M keys/s`, `219M probes/s` (`10.1x` vs SA), `100 %` SIMD DP parity, `100 %` `FRASER 2.0` BAM parity | [`results/SUMMARY.md`](results/SUMMARY.md) |
+| **H1–H4** | Hardware microbenchmarks (WC-radix binning, 64B prefetch hash, AVX-512 abridged realign, inline Intron-Jaccard) | **PASS** — `155M keys/s`, `219M probes/s` (`10.1x` vs SA), `100 %` SIMD DP parity; the streamed Intron-Jaccard counts equal a brute-force recount of the same `3` clinical BAMs (PULSAR's own reader, not FRASER output) | [`results/SUMMARY.md`](results/SUMMARY.md) |
 | **H5–H6** | Real `GRCh38` SR (`GM12878`, `Geuvadis`) vs `STAR 2.7.11b` & `HISAT2 2.2.1` | **PASS** — `6.2x–7.2x` faster align vs `STAR`, `2.3x–2.5x` vs `HISAT2`, `96.4 %` exact SJ F1, `99.5 %` `STAR` genes recovered | [`results/H6_whole_genome_head_to_head.md`](results/H6_whole_genome_head_to_head.md) |
-| **H7–H8** | Real `SG-NEx` ONT `dRNA`/`cDNA` vs `minimap2 2.28` + VCF-free RNA phasing | **PASS** — `95.4 %` locus concordance, `2x` less CPU-h than `minimap2`, `2.94 %` MEC conflict | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md) |
-| **H9 & B7** | `GRCh38` cohort (`GIAB HG002`, `724` PE samples / `4.12B` frags, `B7` `N=100` `pulsar-sim` cohorts) | **PASS** — `bb-ae` splicing outliers, `nb-ae` OUTRIDER, VCF-free ASE `0.80` precision, fusion filters (`results/v022_fusion_precision.md`) | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md) |
+| **H7** | Real `SG-NEx` ONT `dRNA`/`cDNA` vs `minimap2 2.28` | **FAIL** — `95.4 %` locus concordance, but junction F1 `0.348` exact / `0.386` at ±10 bp (`v0.23.2`: `0.551` / `0.631`) against the registered `0.70` / `0.80`; `2x` less CPU-h than `minimap2` ([`v0.23`](results/v0.23_lr_junction_seed.md)) | [`results/H7_long_read_rnaseq.md`](results/H7_long_read_rnaseq.md), [`results/v0.23.2_opus_workstreams.md`](results/v0.23.2_opus_workstreams.md) |
+| **H8** | VCF-free RNA phasing on ONT `dRNA`/`cDNA` + PacBio | **PASS** — internal consistency only, no external truth: `2.94 %` MEC conflict | [`results/H8_native_rna_phasing.md`](results/H8_native_rna_phasing.md) |
+| **H9** | `GRCh38` cohort (`GIAB HG002`, `100` long-read and `724` PE samples / `4.12B` frags) | **FAIL** in the latest recorded runs (`v0.19.1`, `v0.20`) — `HG002` SNP precision `0.762` (`32` TP / `10` FP) against the registered `0.80`. The earlier PASS at `f34e0e08808f` had `20` TP / `4` FP (`0.833`), recall `3.1 %`, `13` assessed phase pairs, and thresholds tuned on this sample | [`results/H9_large_scale_cohorts.md`](results/H9_large_scale_cohorts.md), [`results/H9A_issue346.md`](results/H9A_issue346.md), [`results/v0.20_integration.md`](results/v0.20_integration.md) |
+| **B7** | `N=100` `pulsar-sim` cohorts | **PASS** — `bb-ae` splicing outliers, `nb-ae` OUTRIDER, VCF-free ASE `0.80` precision, fusion filters | [`results/B7_unified_clinical_transcriptomics_and_cluster_parity.md`](results/B7_unified_clinical_transcriptomics_and_cluster_parity.md), [`results/v022_fusion_precision.md`](results/v022_fusion_precision.md) |
 | **v0.24.0 / v0.24.1** | Full 21-cell `bih-hpc` gate, same-node `lr_hifi` & `sr_full10m_vcf`, 4-platform `pulsar-sim v0.2.5`, Tier-0 golden gate | **PASS** — `-56.2 %` SR+VCF RSS (`v0.24.1`), `-9.0 %` HiFi CPU, SR `indel_f1` `0.9333`, HiFi `indel_f1` `0.8571`, `16/16` Tier-0 golden gate | [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md), [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md) |
 
 ---

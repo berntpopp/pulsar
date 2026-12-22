@@ -3,6 +3,8 @@ name: PR Admission (Output-Change Contract)
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  push: # a direct push to main must honour the contract too
+    branches: [main]
 
 permissions:
   contents: read
@@ -16,24 +18,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check Tier-0 manifest & intended-divergences contract
+      - name: Check the PR
+        if: github.event_name == 'pull_request'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
-          if echo "$changed" | grep -qx 'fixtures/golden/manifest.tsv'; then
-            echo "Detected change to fixtures/golden/manifest.tsv"
-            if [[ "$PR_TITLE" != *"(OUTPUT-CHANGING)"* ]]; then
-              echo "::error::PR modifies fixtures/golden/manifest.tsv but title lacks '(OUTPUT-CHANGING)'."
-              exit 1
-            fi
-            if ! echo "$changed" | grep -qx 'docs/intended-divergences.md'; then
-              echo "::error::PR modifies fixtures/golden/manifest.tsv but does not update docs/intended-divergences.md."
-              exit 1
-            fi
-            echo "PASS: (OUTPUT-CHANGING) PR updates both manifest.tsv and docs/intended-divergences.md."
-          else
-            echo "PASS: Tier-0 golden manifest unchanged (byte-identical PR)."
-          fi
+        run: ./scripts/admission.sh "$BASE_SHA" "$HEAD_SHA" "$PR_TITLE"
+      - name: Check the pushed commits
+        if: github.event_name == 'push'
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.after }}
+        run: ./scripts/admission.sh "$BASE_SHA" "$HEAD_SHA"

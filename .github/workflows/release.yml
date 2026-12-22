@@ -4,11 +4,38 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch: # dry run before tagging: everything except publish
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    name: Release gate (check.sh release)
+    runs-on: ubuntu-latest
+    env:
+      NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tag matches the crate version
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml || {
+            echo "::error::tag ${GITHUB_REF_NAME} does not match the version in Cargo.toml"
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-shear,typos,cargo-deny,cargo-llvm-cov
+      - run: ./scripts/check.sh release
+
   build:
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
@@ -44,9 +71,22 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p pulsar-cli
+      # The gate runs the binary that is packaged below. Only the AVX-512 binary may be left untested,
+      # visibly, when the runner's CPU cannot execute it.
+      - name: Tier-0 golden gate on this binary
+        run: |
+          if [[ "${{ matrix.label }}" == *avx512 ]]; then
+            for f in avx512f avx512bw avx512cd avx512dq avx512vl; do
+              grep -qw "$f" /proc/cpuinfo || {
+                echo "::warning::${{ matrix.label }} is NOT tested: this runner's CPU has no $f"
+                exit 0
+              }
+            done
+          fi
+          ./scripts/golden_gate.sh --bin "target/${{ matrix.target }}/release/pulsar"
       - name: Package tarball
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${GITHUB_REF_NAME//\//-}"
           name="pulsar-${tag}-${{ matrix.label }}"
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/pulsar" README.md CITATION.cff "dist/${name}/"
@@ -59,7 +99,8 @@ jobs:
 
   publish:
     name: Publish SHA256SUMS & Release Assets
-    needs: build
+    needs: [test, build]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write

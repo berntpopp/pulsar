@@ -10,7 +10,7 @@ set -euo pipefail
 R=/data/cephfs-1/scratch/groups/scholl/users/poppb_c/regress # outputs, logs, bins (scratch)
 export PULSAR_GATE=${PULSAR_GATE:-/data/cephfs-2/unmirrored/groups/scholl/users/poppb_c/pulsar-gate} # inputs (stage.sh); cell/prep jobs inherit it
 here=$(cd "$(dirname "$0")" && pwd)
-export RG_SCRIPTS=$here # cmp.sh finds smoke_norm.py here (sbatch exports the environment)
+export RG_SCRIPTS=$here # cmp.sh finds cmp_lib.sh and smoke_norm.py here (sbatch exports the environment)
 a=$(readlink -f "${1:?old bin}") b=$(readlink -f "${2:?new bin}") label=${3:?label}
 shift 3
 cells=("$@")

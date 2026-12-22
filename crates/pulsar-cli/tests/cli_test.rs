@@ -1,5 +1,8 @@
 //! Integration tests for the `pulsar` CLI binary (`--version`, `smoke`, `ga4gh-header`, and `bench`).
 
+#[path = "../../pulsar-io/tests/support/mod.rs"]
+mod support;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,24 +34,26 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     assert!(help_out.is_ok_and(|o| o.status.success()));
 
     for target in ["h1", "h2", "h3", "h4"] {
+        // `--no-gate`: a loaded debug build misses the timing gates.
         let smoke_out = Command::new(bin)
             .args([
                 "smoke",
                 target,
                 "--quick",
-                "--no-write",
+                "--no-gate",
                 "--repo-root",
                 &root.display().to_string(),
             ])
             .output();
         assert!(
             smoke_out.is_ok_and(|o| o.status.success()),
-            "pulsar smoke {target} --quick failed"
+            "pulsar smoke {target} --quick --no-gate failed"
         );
     }
 
     let fasta = root.join("data/raw/rnavar/genome.fasta");
-    if fasta.exists() {
+    let label = "cli_smoke_h1_quick_and_ga4gh_header_succeed (ga4gh-header part)";
+    if support::data_or_skip(label, &root, &["data/raw/rnavar/genome.fasta"]) {
         let ga4gh_out = Command::new(bin)
             .args(["ga4gh-header", &fasta.display().to_string()])
             .output();
@@ -63,12 +68,49 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     verify_smoke_h7_h8(bin, &root);
 }
 
+/// A failed gate must fail the command at every scale, say so in the JSON, and a quick run must not
+/// touch the committed `results/` pages. `h4` cannot pass here: the empty root has no BAMs to compare.
+#[test]
+fn smoke_quick_fails_on_a_failed_gate_and_leaves_results_alone() {
+    let root = std::env::temp_dir().join(format!("pulsar_smoke_gate_{}", std::process::id()));
+    let results = root.join("results");
+    fs::create_dir_all(&results).expect("create temp root");
+    let page = results.join("H4_inline_fraser_jaccard.md");
+    fs::write(&page, "committed").expect("write page");
+    let json = root.join("h4.json");
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pulsar"))
+            .args(["smoke", "h4", "--quick", "--repo-root"])
+            .arg(&root)
+            .arg("--output")
+            .arg(&json)
+            .args(extra)
+            .output()
+            .expect("run pulsar smoke")
+    };
+    let failed = run(&[]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("smoke gate failed"));
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("**Gate Verdict:** `FAIL`"));
+    assert!(run(&["--no-gate"]).status.success());
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json).expect("read json")).expect("parse json");
+    assert_eq!(payload["gate_passed"], false);
+    assert_eq!(payload["scale"], "Quick");
+    assert_eq!(fs::read_to_string(&page).expect("read page"), "committed");
+    assert!(!results.join("raw").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn verify_smoke_h7_h8(bin: &str, root: &Path) {
-    if !root.join("data/raw/nanoseq/chr22_1-17500000.gtf").exists()
-        || !root
-            .join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz")
-            .exists()
-    {
+    if !support::data_or_skip(
+        "cli_smoke_h1_quick_and_ga4gh_header_succeed (h7 and h8 part)",
+        root,
+        &[
+            "data/raw/nanoseq/chr22_1-17500000.gtf",
+            "data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz",
+        ],
+    ) {
         return;
     }
     for target in ["h7", "h8"] {
@@ -77,14 +119,14 @@ fn verify_smoke_h7_h8(bin: &str, root: &Path) {
                 "smoke",
                 target,
                 "--quick",
-                "--no-write",
+                "--no-gate", // `h7` does not meet its registered junction gate
                 "--repo-root",
                 &root.display().to_string(),
             ])
             .output();
         assert!(
             h_out.is_ok_and(|o| o.status.success()),
-            "pulsar smoke {target} --quick --no-write failed"
+            "pulsar smoke {target} --quick --no-gate failed"
         );
     }
 }

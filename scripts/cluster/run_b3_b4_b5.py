@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-from __future__ import annotations
 """Cluster benchmark runner for B3 (Whole-genome H6 & HG002 dRNA),
 B4 (GIAB HG002 variant calling via hap.py & phasing via whatshap compare),
 and B5 (Downstream samtools/bcftools/whatshap/hap.py interoperability).
 """
 
+from __future__ import annotations
+
 import csv
-import hashlib
 import json
 import os
-import re
 import platform
 import shutil
 import socket
 import subprocess
 import time
 from pathlib import Path
+
+from bench_common import evaluate_hg002_gate, pulsar_identity, sha256_file, whatshap_metrics
 
 HOME = Path.home()
 REPO = Path(os.environ.get("PULSAR_REPO", Path(__file__).resolve().parents[2]))
@@ -31,29 +32,17 @@ def repo_git_sha() -> str:
     except Exception:
         return "unknown"
 
-def repo_version() -> str:
-    txt = (REPO / "Cargo.toml").read_text(encoding="utf-8")
-    m = re.search(r'version\s*=\s*"([^"]+)"', txt)
-    return m.group(1) if m else "unknown"
-
 def repo_git_dirty() -> bool:
     try:
         return bool(subprocess.check_output(["git", "-C", str(REPO), "status", "--porcelain", "crates", "scripts"], text=True).strip())
     except Exception:
         return False
 
-GIT_SHA = repo_git_sha()
-GIT_DIRTY = repo_git_dirty()
-PULSAR_VER = repo_version()
+PULSAR_BIN = Path(os.environ.get("PULSAR_BIN", BIN_DIR / "pulsar"))
+PULSAR_ID = pulsar_identity(PULSAR_BIN)  # the binary's own commit, not this checkout's
+GIT_SHA = PULSAR_ID["git_sha"]
+PULSAR = f"PULSAR_{PULSAR_ID['version']}"
 STARTED_UNIX = int(time.time())
-
-
-def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def run_timed(cmd: list[str], env: dict[str, str] | None = None, check: bool = True) -> tuple[float, int, str, str]:
@@ -70,7 +59,6 @@ def run_timed(cmd: list[str], env: dict[str, str] | None = None, check: bool = T
 def write_with_prov(name: str, payload: dict) -> None:
     out_json = RAW_DIR / f"{name}.json"
     out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    pulsar_bin = BIN_DIR / "pulsar"
     prov = {
         "schema": "https://pulsar.bio/schemas/provenance/v1.json",
         "run_id": f"{name}-{int(time.time())}",
@@ -78,10 +66,9 @@ def write_with_prov(name: str, payload: dict) -> None:
         "started_at_unix_s": STARTED_UNIX,
         "ended_at_unix_s": int(time.time()),
         "pulsar": {
-            "version": PULSAR_VER,
-            "git_sha": GIT_SHA,
-            "git_dirty": GIT_DIRTY,
-            "binary_sha256": sha256_file(pulsar_bin),
+            **PULSAR_ID,
+            "runner_git_sha": repo_git_sha(),
+            "runner_git_dirty": repo_git_dirty(),
             "command_line": f"scripts/cluster/run_b3_b4_b5.py ({name})",
         },
         "seed": 42,
@@ -167,21 +154,6 @@ def ensure_happy_summary() -> tuple[Path | None, Path | None]:
     return valid_happy, valid_whatshap
 
 
-def evaluate_hg002_gate(g: dict) -> bool:
-    expressed = int(g.get("expressed_truth_variants", 0))
-    min_tp = 500 if expressed >= 1000 else max(15, expressed >> 5)
-    return bool(
-        g.get("external_oracle_verified", False)
-        and g.get("phased_adjacent_pairs", 0) > 0
-        and (
-            g.get("snp_f1", 0.0) >= 0.85
-            or (g.get("snp_precision", 0.0) >= 0.80 and g.get("true_positive_snps", 0) >= min_tp)
-        )
-        and g.get("switch_error_rate", 1.0) <= 0.05
-        and g.get("blockwise_hamming_rate", 1.0) <= 0.05
-    )
-
-
 def update_h9_json_with_happy(happy_csv: Path | None, whatshap_tsv: Path | None) -> dict:
     h9_json = RAW_DIR / "H9_large_scale_cohorts.json"
     if not h9_json.exists():
@@ -207,7 +179,9 @@ def update_h9_json_with_happy(happy_csv: Path | None, whatshap_tsv: Path | None)
             g["snp_precision"] = prec
             g["snp_recall"] = rec
             g["snp_f1"] = f1
-            g["external_oracle_verified"] = bool(whatshap_tsv is not None and whatshap_tsv.exists())
+            g["external_oracle_verified"] = whatshap_tsv is not None
+            if whatshap_tsv is not None:
+                g.update(whatshap_metrics(whatshap_tsv.read_text(encoding="utf-8")))
             g["gate_passed"] = evaluate_hg002_gate(g)
         if ind_row and g:
             itp = int(float(ind_row.get("TRUTH.TP", 0) or 0))
@@ -242,7 +216,7 @@ def main() -> None:
         p_fraser = WORK / f"rnavar_t{threads}.fraser.tsv"
         for _ in range(3):
             dt, _, _, _ = run_timed([
-                str(BIN_DIR / "pulsar"), "align",
+                str(PULSAR_BIN), "align",
                 "--preset", "sr", "--threads", str(threads),
                 "--fasta", str(ref_fa), "--gtf", str(ref_gtf),
                 "--pair", str(pe_r1), str(pe_r2),
@@ -258,7 +232,8 @@ def main() -> None:
         }
 
     g_truth = h9_data.get("hg002_truth", {})
-    b4_gate_passed = evaluate_hg002_gate(g_truth)
+    # Without output of this run's hap.py and whatshap, `g_truth` holds an older run's numbers.
+    b4_gate_passed = bool(happy_csv and whatshap_tsv) and evaluate_hg002_gate(g_truth)
     b3_gate_passed = bool(
         h9_data.get("pass", h9_data.get("gate_passed", False))
         and b4_gate_passed

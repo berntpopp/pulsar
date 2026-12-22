@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-from __future__ import annotations
 """Cluster benchmark runner for B1 (short-read truth), B2 (long-read truth & SG-NEx),
 and B6 (cohort splicing outliers) on BIH HPC SLURM compute nodes.
 """
 
-import hashlib
+from __future__ import annotations
+
 import json
 import os
-import re
 import platform
 import shutil
 import socket
 import subprocess
 import time
 from pathlib import Path
+
+from bench_common import junction_coords, pulsar_identity, sha256_file
 
 HOME = Path.home()
 REPO = Path(os.environ.get("PULSAR_REPO", Path(__file__).resolve().parents[2]))
@@ -29,29 +30,17 @@ def repo_git_sha() -> str:
     except Exception:
         return "unknown"
 
-def repo_version() -> str:
-    txt = (REPO / "Cargo.toml").read_text(encoding="utf-8")
-    m = re.search(r'version\s*=\s*"([^"]+)"', txt)
-    return m.group(1) if m else "unknown"
-
 def repo_git_dirty() -> bool:
     try:
         return bool(subprocess.check_output(["git", "-C", str(REPO), "status", "--porcelain", "crates", "scripts"], text=True).strip())
     except Exception:
         return False
 
-GIT_SHA = repo_git_sha()
-GIT_DIRTY = repo_git_dirty()
-PULSAR_VER = repo_version()
+PULSAR_BIN = Path(os.environ.get("PULSAR_BIN", BIN_DIR / "pulsar"))
+PULSAR_ID = pulsar_identity(PULSAR_BIN)  # the binary's own commit, not this checkout's
+GIT_SHA = PULSAR_ID["git_sha"]
+PULSAR = f"PULSAR_{PULSAR_ID['version']}"
 STARTED_UNIX = int(time.time())
-
-
-def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def run_timed(cmd: list[str], env: dict[str, str] | None = None) -> tuple[float, int, str]:
@@ -68,7 +57,6 @@ def run_timed(cmd: list[str], env: dict[str, str] | None = None) -> tuple[float,
 def write_with_prov(name: str, payload: dict) -> None:
     out_json = RAW_DIR / f"{name}.json"
     out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    pulsar_bin = BIN_DIR / "pulsar"
     prov = {
         "schema": "https://pulsar.bio/schemas/provenance/v1.json",
         "run_id": f"{name}-{int(time.time())}",
@@ -76,10 +64,9 @@ def write_with_prov(name: str, payload: dict) -> None:
         "started_at_unix_s": STARTED_UNIX,
         "ended_at_unix_s": int(time.time()),
         "pulsar": {
-            "version": PULSAR_VER,
-            "git_sha": GIT_SHA,
-            "git_dirty": GIT_DIRTY,
-            "binary_sha256": sha256_file(pulsar_bin),
+            **PULSAR_ID,
+            "runner_git_sha": repo_git_sha(),
+            "runner_git_dirty": repo_git_dirty(),
             "command_line": f"scripts/cluster/run_b1_b2_b6.py ({name})",
         },
         "seed": 42,
@@ -139,7 +126,7 @@ def run_b1() -> None:
     # Build indices
     pidx = sr_dir / "ref.pidx"
     t_pidx, _, _ = run_timed([
-        str(BIN_DIR / "pulsar"), "index",
+        str(PULSAR_BIN), "index",
         "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf), "-o", str(pidx)
     ])
 
@@ -167,7 +154,7 @@ def run_b1() -> None:
         p_sam = sr_dir / f"pulsar_t{threads}.sam"
         for rep in range(3):
             dt, _, _ = run_timed([
-                str(BIN_DIR / "pulsar"), "align",
+                str(PULSAR_BIN), "align",
                 "--preset", "sr",
                 "--threads", str(threads),
                 "--index", str(pidx),
@@ -222,7 +209,7 @@ def run_b1() -> None:
         m_score = score_sam(sr_dir, m_sam)
 
         tools_summary[f"threads_{threads}"] = {
-            "PULSAR_0.10.0": {"cold_s": p_times[0], "warm_median_s": sorted(p_times)[1], "repeats_s": p_times, "accuracy": p_score},
+            PULSAR: {"cold_s": p_times[0], "warm_median_s": sorted(p_times)[1], "repeats_s": p_times, "accuracy": p_score},
             "STAR_2.7.11b": {"cold_s": s_times[0], "warm_median_s": sorted(s_times)[1], "repeats_s": s_times, "accuracy": s_score},
             "HISAT2_2.2.1": {"cold_s": h_times[0], "warm_median_s": sorted(h_times)[1], "repeats_s": h_times, "accuracy": h_score},
             "minimap2_2.28": {"cold_s": m_times[0], "warm_median_s": sorted(m_times)[1], "repeats_s": m_times, "accuracy": m_score},
@@ -246,7 +233,7 @@ def run_b1() -> None:
         ])
         sc_sam = sc_dir / "pulsar.sam"
         run_timed([
-            str(BIN_DIR / "pulsar"), "align",
+            str(PULSAR_BIN), "align",
             "--preset", "sr", "--threads", "16",
             "--fasta", str(sc_dir / "reference.fa"),
             "--gtf", str(sc_dir / "transcripts.gtf"),
@@ -257,8 +244,8 @@ def run_b1() -> None:
         scenario_results[sc] = score_sam(sc_dir, sc_sam)
 
     b1_gate_passed = all(
-        t["PULSAR_0.10.0"]["accuracy"].get("mapping_f1", 0.0) >= 0.95
-        and t["PULSAR_0.10.0"]["accuracy"].get("junction_f1_0bp", 0.0) >= 0.85
+        t[PULSAR]["accuracy"].get("mapping_f1", 0.0) >= 0.95
+        and t[PULSAR]["accuracy"].get("junction_f1_0bp", 0.0) >= 0.85
         for t in tools_summary.values()
     )
     payload = {
@@ -267,7 +254,7 @@ def run_b1() -> None:
         "seed": 42,
         "gate_passed": b1_gate_passed,
         "index_build_sec": {
-            "PULSAR_0.10.0": round(t_pidx, 4),
+            PULSAR: round(t_pidx, 4),
             "STAR_2.7.11b": round(t_star_idx, 4),
             "HISAT2_2.2.1": round(t_hisat_idx, 4),
         },
@@ -292,7 +279,7 @@ def run_b2() -> None:
         fq = lr_dir / "R1.fq"
         pidx = lr_dir / "ref.pidx"
         run_timed([
-            str(BIN_DIR / "pulsar"), "index",
+            str(PULSAR_BIN), "index",
             "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf), "-o", str(pidx)
         ])
 
@@ -302,7 +289,7 @@ def run_b2() -> None:
             p_sam = lr_dir / f"pulsar_{mode}_t{threads}.sam"
             for _ in range(3):
                 dt, _, _ = run_timed([
-                    str(BIN_DIR / "pulsar"), "align",
+                    str(PULSAR_BIN), "align",
                     "--preset", mode, "--threads", str(threads),
                     "--index", str(pidx),
                     "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf),
@@ -324,14 +311,14 @@ def run_b2() -> None:
             m_score = score_sam(lr_dir, m_sam)
 
             mode_threads[f"threads_{threads}"] = {
-                "PULSAR_0.10.0": {"cold_s": p_times[0], "warm_median_s": sorted(p_times)[1], "repeats_s": p_times, "accuracy": p_score},
+                PULSAR: {"cold_s": p_times[0], "warm_median_s": sorted(p_times)[1], "repeats_s": p_times, "accuracy": p_score},
                 "minimap2_2.28": {"cold_s": m_times[0], "warm_median_s": sorted(m_times)[1], "repeats_s": m_times, "accuracy": m_score},
             }
         modes_out[mode] = mode_threads
 
     b2_gate_passed = all(
-        t["PULSAR_0.10.0"]["accuracy"].get("mapping_f1", 0.0) >= 0.95
-        and t["PULSAR_0.10.0"]["accuracy"].get("junction_f1_0bp", 0.0) >= 0.85
+        t[PULSAR]["accuracy"].get("mapping_f1", 0.0) >= 0.95
+        and t[PULSAR]["accuracy"].get("junction_f1_0bp", 0.0) >= 0.85
         for mode_threads in modes_out.values()
         for t in mode_threads.values()
     )
@@ -345,34 +332,9 @@ def run_b2() -> None:
     write_with_prov("B2_long_read_truth_and_sgnex", payload)
 
 
-def parse_junction_coords(tsv_path: Path) -> list[tuple[str, int, int]]:
-    if not tsv_path.exists():
-        return []
-    lines = [
-        ln.strip()
-        for ln in tsv_path.read_text(encoding="utf-8").splitlines()
-        if ln.strip() and not ln.startswith("#")
-    ]
-    if len(lines) <= 1:
-        return []
-    hdr = [h.strip().lower() for h in lines[0].split("\t")]
-    c_idx = next((i for i, h in enumerate(hdr) if h in ("chrom", "chr", "contig")), 0)
-    d_idx = next((i for i, h in enumerate(hdr) if h in ("donor_0b", "donor_1b", "donor", "start", "intron_start")), c_idx + 1)
-    a_idx = next((i for i, h in enumerate(hdr) if h in ("acceptor_0b", "acceptor_1b", "acceptor", "end", "intron_end")), c_idx + 2)
-    out: list[tuple[str, int, int]] = []
-    for line in lines[1:]:
-        cols = line.split("\t")
-        if len(cols) > max(c_idx, d_idx, a_idx):
-            try:
-                out.append((cols[c_idx], int(cols[d_idx]), int(cols[a_idx])))
-            except ValueError:
-                continue
-    return out
-
-
 def compare_outliers(pred_tsv: Path, truth_tsv: Path) -> dict:
-    pred = list(dict.fromkeys(parse_junction_coords(pred_tsv)))
-    truth = list(dict.fromkeys(parse_junction_coords(truth_tsv)))
+    pred = list(dict.fromkeys(junction_coords(pred_tsv)))
+    truth = list(dict.fromkeys(junction_coords(truth_tsv)))
     used: set[int] = set()
     detected = 0
     for pc, pd, pa in pred:
@@ -406,14 +368,14 @@ def run_b6() -> None:
     p_sam = co_dir / "pulsar_cohort.sam"
     p_fraser = co_dir / "pulsar_outliers.tsv"
     dt_16, _, _ = run_timed([
-        str(BIN_DIR / "pulsar"), "align",
+        str(PULSAR_BIN), "align",
         "--preset", "sr", "--threads", "16",
         "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf),
         "--pair", str(r1), str(r2),
         "-o", str(p_sam), "--out-fraser", str(p_fraser)
     ])
     dt_32, _, _ = run_timed([
-        str(BIN_DIR / "pulsar"), "align",
+        str(PULSAR_BIN), "align",
         "--preset", "sr", "--threads", "32",
         "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf),
         "--pair", str(r1), str(r2),
