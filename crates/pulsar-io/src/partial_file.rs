@@ -207,7 +207,7 @@ pub(crate) fn publish_target(out: &Path) -> Option<PathBuf> {
         .filter(|p| !is_special_file(p))
 }
 
-fn is_device_path(p: &Path) -> bool {
+pub(crate) fn is_device_path(p: &Path) -> bool {
     (p.starts_with("/dev") && !p.starts_with("/dev/shm")) // /dev/shm is a normal tmpfs
         || p.starts_with("/proc")
 }

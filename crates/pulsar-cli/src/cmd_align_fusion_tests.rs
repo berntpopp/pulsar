@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use crate::cmd_align::{execute_align, parse_align_args};
+use crate::align_args::parse_align_args;
+use crate::cmd_align::execute_align;
 
 fn pseudo_random_seq(len: usize, mut x: u64) -> String {
     (0..len)

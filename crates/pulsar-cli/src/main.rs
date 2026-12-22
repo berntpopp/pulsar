@@ -1,14 +1,15 @@
 //! `pulsar`: Command-line driver for PULSAR hardware smoke tests (`H1`..`H4`),
 //! real human RNA-seq + `VCF` + `FRASER` 2.0 validation (`H5`), and `GA4GH` utilities.
-// loc-allow: CLI entry point and subcommand dispatcher
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use std::{env, fs};
 
+mod align_args;
 mod cmd_align;
 mod cmd_align_fusion;
+mod cmd_bench;
 mod cmd_outrider;
 mod cmd_splice_screen;
 mod provenance;
@@ -16,13 +17,10 @@ mod provenance;
 use pulsar_core::config::PulsarConfig;
 use pulsar_eval::h9_cohort::{H9LargeCohortReport, run_h9_large_cohort_validation};
 use pulsar_eval::long_read::{
-    H7LongReadReport, H8NativePhasingReport, run_custom_long_benchmark_with_outputs,
-    run_h7_long_read_validation, run_h8_native_phasing_validation,
+    H7LongReadReport, H8NativePhasingReport, run_h7_long_read_validation,
+    run_h8_native_phasing_validation,
 };
-use pulsar_eval::real_data::{
-    CustomGenomeBenchSpec, EvalError, H5RealDataReport, run_custom_genome_benchmark,
-    run_h5_real_data_validation,
-};
+use pulsar_eval::real_data::{EvalError, H5RealDataReport, run_h5_real_data_validation};
 use pulsar_eval::smoke::{
     H1BinningReport, H2GraphMlpReport, H3RealignReport, H4SplicingReport, SmokeScale,
     run_h1_ccd_skew_binning, run_h2_mlp_graph_traversal, run_h3_avx512_abridged_realign,
@@ -119,16 +117,22 @@ fn emit_stdout(text: &str) {
 fn try_main() -> Result<(), CliError> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        emit_stdout(usage_text());
+        emit_stdout(&usage_text());
         return Ok(());
     };
+    if args[1..].iter().any(|a| a == "--help" || a == "-h")
+        && let Some(usage) = usage_of(cmd)
+    {
+        emit_stdout(&format!("Usage:\n  {usage}"));
+        return Ok(());
+    }
     match cmd {
         "index" => {
-            let opts = cmd_align::parse_index_args(&args[1..]).map_err(CliError::InvalidArgs)?;
+            let opts = align_args::parse_index_args(&args[1..]).map_err(CliError::InvalidArgs)?;
             cmd_align::execute_index(&opts).map_err(CliError::Eval)
         }
         "align" => {
-            let opts = cmd_align::parse_align_args(&args[1..]).map_err(CliError::InvalidArgs)?;
+            let opts = align_args::parse_align_args(&args[1..]).map_err(CliError::InvalidArgs)?;
             cmd_align::execute_align(&opts).map_err(CliError::Eval)
         }
         "outrider" => {
@@ -138,14 +142,17 @@ fn try_main() -> Result<(), CliError> {
             &cmd_splice_screen::parse_splice_screen_args(&args[1..])?,
         ),
         "smoke" => run_smoke_cmd(&args[1..]),
-        "bench" => run_bench_cmd(&args[1..]),
+        "bench" if args.get(1).is_some_and(|a| SmokeTarget::parse(a).is_some()) => {
+            run_smoke_cmd(&args[1..])
+        }
+        "bench" => cmd_bench::run_bench(&args[1..]),
         "ga4gh-header" => run_ga4gh_cmd(&args[1..]),
         "--version" | "-V" | "version" => {
             emit_stdout(concat!("pulsar ", env!("CARGO_PKG_VERSION")));
             Ok(())
         }
         "--help" | "-h" | "help" => {
-            emit_stdout(usage_text());
+            emit_stdout(&usage_text());
             Ok(())
         }
         other => Err(CliError::InvalidArgs(format!(
@@ -155,26 +162,52 @@ fn try_main() -> Result<(), CliError> {
     }
 }
 
-const fn usage_text() -> &'static str {
-    "Usage:\n  \
-     pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--primary-only] [--low-mem] -o <out.pidx>\n  \
-     pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--rg <RG>] [--low-mem] [--two-pass] [--learn-single-fragment] [--library-strand <none|forward|reverse>] [--ase-overlap <best|all>] [--ase-from-calls] [--count-ambiguous <assign|drop>] [--count-multimappers <all|unique>] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--out-fusions <out.tsv> [--fusion-min-reads <N>]]\n  \
-     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
-     pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
-     pulsar outrider [--max-fdr <f>] [--min-abs-log2fc <f>] [--min-median-count <f>] [--latent-q <n>] [--null <nb-ae|t>] [--fdr-method <bh|by>] [--all] -o <out.tsv> <sample>=<--out-counts tsv>...\n  \
-     pulsar splice-screen [--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...\n  \
-     pulsar ga4gh-header <fasta>\n\n\
-     Note: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
-     (round-tripped via pulsar_io::cram::read_cram_to_observations)."
+/// The arguments of each subcommand.
+const USAGE: [(&str, &str); 7] = [
+    (
+        "index",
+        "--fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--threads <N>] [--primary-only] [--low-mem] -o <out.pidx>",
+    ),
+    (
+        "align",
+        "[--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--rg <RG>] [--primary-only] [--low-mem] [--two-pass] [--learn-single-fragment] [--library-strand <none|forward|reverse>] [--ase-overlap <best|all>] [--ase-from-calls] [--count-ambiguous <assign|drop>] [--count-multimappers <all|unique>] --fasta <ref.fa> [--index <ref.pidx>] [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--pair <r1> <r2>]... [--fq1 <r1> --fq2 <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--out-fusions <out.tsv> [--fusion-min-reads <N>]]",
+    ),
+    (
+        "smoke",
+        "<all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]",
+    ),
+    (
+        "bench",
+        "--fasta <ref.fa> [--index <ref.pidx>] [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]",
+    ),
+    (
+        "outrider",
+        "[--max-fdr <f>] [--min-abs-log2fc <f>] [--min-median-count <f>] [--latent-q <n>] [--null <nb-ae|t>] [--fdr-method <bh|by>] [--all] -o <out.tsv> <sample>=<--out-counts tsv>...",
+    ),
+    (
+        "splice-screen",
+        "[--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...",
+    ),
+    ("ga4gh-header", "<fasta>"),
+];
+
+fn usage_of(cmd: &str) -> Option<String> {
+    let (name, args) = USAGE.iter().find(|u| u.0 == cmd)?;
+    Some(format!("pulsar {name} {args}"))
 }
 
-#[derive(Default)]
-pub(crate) struct LongBenchExtras {
-    pub(crate) long_fqs: Vec<PathBuf>,
-    pub(crate) out_phased_vcf: Option<PathBuf>,
-    pub(crate) out_asj: Option<PathBuf>,
-    pub(crate) allow_dirty: bool,
-    pub(crate) config: PulsarConfig,
+fn usage_text() -> String {
+    let mut s = String::from("Usage:\n");
+    for (name, args) in USAGE {
+        for part in ["  pulsar ", name, " ", args, "\n"] {
+            s.push_str(part);
+        }
+    }
+    s.push_str(
+        "\nNote: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
+         (round-tripped via pulsar_io::cram::read_cram_to_observations).",
+    );
+    s
 }
 
 fn next_arg_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
@@ -196,155 +229,6 @@ where
     p.to_string_lossy()
         .parse::<T>()
         .map_err(|e| CliError::InvalidArgs(format!("invalid {flag}: {e}")))
-}
-
-fn apply_bench_spec_flag(
-    spec: &mut CustomGenomeBenchSpec,
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<bool, CliError> {
-    match flag {
-        "--gtf" => spec.gtf = Some(next_arg_path(args, idx, flag)?),
-        "--vcf" => spec.vcf = Some(next_arg_path(args, idx, flag)?),
-        "--out-sam" => spec.out_sam = Some(next_arg_path(args, idx, flag)?),
-        "--out-bam" => spec.out_bam = Some(next_arg_path(args, idx, flag)?),
-        "--out-cram" | "--out-pcrm" => spec.out_cram = Some(next_arg_path(args, idx, flag)?),
-        "--out-fraser" => spec.out_fraser = Some(next_arg_path(args, idx, flag)?),
-        "--out-counts" => spec.out_counts = Some(next_arg_path(args, idx, flag)?),
-        "--out-bedgraph" => spec.out_bedgraph = Some(next_arg_path(args, idx, flag)?),
-        "--out-exon-counts" => spec.out_exon_counts = Some(next_arg_path(args, idx, flag)?),
-        "--out-ir" => spec.out_ir = Some(next_arg_path(args, idx, flag)?),
-        "--out-dog" => spec.out_dog = Some(next_arg_path(args, idx, flag)?),
-        "--out-qc" => spec.out_qc = Some(next_arg_path(args, idx, flag)?),
-        "--out-vcf" => spec.out_vcf = Some(next_arg_path(args, idx, flag)?),
-        "--index" => spec.prebuilt_pidx = Some(next_arg_path(args, idx, flag)?),
-        "--save-index" => spec.save_index = Some(next_arg_path(args, idx, flag)?),
-        "--single" | "-U" => spec.fastq_singles.push(next_arg_path(args, idx, flag)?),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-pub(crate) fn parse_bench_args(
-    args: &[String],
-) -> Result<(CustomGenomeBenchSpec, LongBenchExtras, Option<PathBuf>), CliError> {
-    let mut spec = CustomGenomeBenchSpec::default();
-    let mut extras = LongBenchExtras::default();
-    extras.config.threads = 0;
-    let (mut has_fasta, mut json_out, mut idx) = (false, None, 0usize);
-    while idx < args.len() {
-        let flag = args[idx].clone();
-        match flag.as_str() {
-            "--fasta" => {
-                spec.fasta = next_arg_path(args, &mut idx, &flag)?;
-                has_fasta = true;
-            }
-            "--out-phased-vcf" => {
-                extras.out_phased_vcf = Some(next_arg_path(args, &mut idx, &flag)?);
-            }
-            "--out-asj" => extras.out_asj = Some(next_arg_path(args, &mut idx, &flag)?),
-            "--json" | "--out-json" | "--output" => {
-                json_out = Some(next_arg_path(args, &mut idx, &flag)?);
-            }
-            "--long" => extras.long_fqs.push(next_arg_path(args, &mut idx, &flag)?),
-            "--pair" => {
-                let r1 = next_arg_path(args, &mut idx, "--pair <r1>")?;
-                let r2 = next_arg_path(args, &mut idx, "--pair <r2>")?;
-                spec.fastq_pairs.push((r1, r2));
-            }
-            "--threads" | "-t" => extras.config.threads = next_parsed(args, &mut idx, &flag)?,
-            "--allow-dirty" => extras.allow_dirty = true,
-            "--primary-only" => spec.primary_only = true,
-            "--low-mem" => spec.low_mem = true,
-            other => {
-                if !apply_bench_spec_flag(&mut spec, args, &mut idx, other)? {
-                    return Err(CliError::InvalidArgs(format!(
-                        "unrecognized bench argument '{other}'"
-                    )));
-                }
-            }
-        }
-        idx += 1;
-    }
-    let has_long_outs = extras.out_phased_vcf.is_some() || extras.out_asj.is_some();
-    cmd_align::validate_bench_args(has_fasta, &spec, &extras.long_fqs, has_long_outs)
-        .map_err(CliError::InvalidArgs)?;
-    Ok((spec, extras, json_out))
-}
-
-fn collect_bench_outputs(
-    spec: &CustomGenomeBenchSpec,
-    extras: &LongBenchExtras,
-    json_out: Option<&PathBuf>,
-) -> Vec<PathBuf> {
-    [
-        json_out,
-        spec.out_sam.as_ref(),
-        spec.out_bam.as_ref(),
-        spec.out_cram.as_ref(),
-        spec.out_fraser.as_ref(),
-        spec.out_counts.as_ref(),
-        spec.out_bedgraph.as_ref(),
-        spec.out_exon_counts.as_ref(),
-        spec.out_ir.as_ref(),
-        spec.out_dog.as_ref(),
-        spec.out_qc.as_ref(),
-        spec.out_vcf.as_ref(),
-        spec.save_index.as_ref(),
-        extras.out_phased_vcf.as_ref(),
-        extras.out_asj.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .collect()
-}
-
-fn run_bench_cmd(args: &[String]) -> Result<(), CliError> {
-    if args
-        .first()
-        .is_some_and(|a| SmokeTarget::parse(a).is_some())
-    {
-        return run_smoke_cmd(args);
-    }
-    let (spec, extras, json_out) = parse_bench_args(args)?;
-    let outputs = collect_bench_outputs(&spec, &extras, json_out.as_ref());
-    if outputs.iter().any(|p| provenance::is_results_path(p)) {
-        provenance::enforce_clean_benchmark_tree(extras.allow_dirty)?;
-    }
-    let started_unix = provenance::current_unix_secs();
-    let t0 = Instant::now();
-    let json_text =
-        cmd_align::run_with_threads(extras.config.threads, || -> Result<String, CliError> {
-            let txt = if extras.long_fqs.is_empty() {
-                let (report, _) = run_custom_genome_benchmark(&spec)?;
-                serde_json::to_string_pretty(&report)?
-            } else {
-                let val = run_custom_long_benchmark_with_outputs(
-                    &spec.fasta,
-                    spec.gtf.as_deref(),
-                    &extras.long_fqs,
-                    spec.primary_only,
-                    (extras.out_phased_vcf.as_deref(), extras.out_asj.as_deref()),
-                )?;
-                serde_json::to_string_pretty(&val)?
-            };
-            if let Some(p) = &json_out {
-                let elapsed = t0.elapsed().as_secs_f64();
-                let inputs = provenance::collect_bench_inputs(&spec, &extras.long_fqs);
-                provenance::write_json_with_sidecars(
-                    p,
-                    "bench",
-                    &extras.config,
-                    (started_unix, elapsed, &txt),
-                    (&inputs, &outputs),
-                )?;
-            }
-            Ok(txt)
-        })??;
-    emit_stdout(&json_text);
-    Ok(())
 }
 
 fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
@@ -377,7 +261,10 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
                 o.write_results = false;
             }
             "--repo-root" => o.repo_root = next_arg_path(args, &mut idx, flag)?,
-            "--threads" | "-t" => o.config.threads = next_parsed(args, &mut idx, flag)?,
+            "--threads" | "-t" => {
+                let n = next_parsed(args, &mut idx, flag)?;
+                o.config.threads = align_args::check_threads(n).map_err(CliError::InvalidArgs)?;
+            }
             "--seed" => o.config.seed = next_parsed(args, &mut idx, flag)?,
             _ => {
                 return Err(CliError::InvalidArgs(format!(

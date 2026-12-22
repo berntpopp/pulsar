@@ -13,6 +13,7 @@ pub mod ga4gh;
 pub mod gtf;
 pub mod hugepage;
 pub mod partial_file;
+pub mod path_guard;
 pub mod pidx_meta;
 pub mod retry_io;
 pub mod sha_writer;

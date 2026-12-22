@@ -331,26 +331,6 @@ pub(crate) fn is_results_path(path: &Path) -> bool {
         .any(|c| c.as_os_str() == std::ffi::OsStr::new("results"))
 }
 
-/// Collect input file paths for a `pulsar bench` run (`#271`).
-pub(crate) fn collect_bench_inputs(
-    spec: &pulsar_eval::real_data::CustomGenomeBenchSpec,
-    long_fqs: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut inputs = vec![spec.fasta.clone()];
-    inputs.extend(
-        [&spec.gtf, &spec.vcf, &spec.prebuilt_pidx]
-            .into_iter()
-            .flatten()
-            .cloned(),
-    );
-    for (r1, r2) in &spec.fastq_pairs {
-        inputs.extend([r1.clone(), r2.clone()]);
-    }
-    inputs.extend(spec.fastq_singles.iter().cloned());
-    inputs.extend(long_fqs.iter().cloned());
-    inputs
-}
-
 /// Write `json_text` to `path` together with `.config.toml` and `.prov.json` sidecar files (`#271`).
 pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
     path: &Path,

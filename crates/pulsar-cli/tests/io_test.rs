@@ -225,3 +225,204 @@ fn zero_length_long_reads_have_a_star_sequence() -> io::Result<()> {
     assert_eq!(cols.get(9..11), Some(&["*", "*"][..]), "{rec}");
     Ok(())
 }
+
+/// The input files of the path and option tests, written into `t`.
+fn small_inputs(t: &Tmp) -> io::Result<()> {
+    let seq = "ACGTTGCAAGCCGGTTAGCTAATTCCGG".repeat(20);
+    let fq = |id: usize, at: usize| {
+        let (bases, qual) = (&seq[at..at + 80], "I".repeat(80));
+        format!("@r{id}\n{bases}\n+\n{qual}\n")
+    };
+    fs::write(t.p("ref.fa"), format!(">chr1\n{seq}\n"))?;
+    fs::write(t.p("r1.fq"), fq(1, 5) + &fq(2, 6))?;
+    fs::write(t.p("r2.fq"), fq(1, 90) + &fq(2, 91))?;
+    fs::write(
+        t.p("g.gtf"),
+        "chr1\tx\texon\t1\t200\t.\t+\t.\tgene_id \"G\"; transcript_id \"T\";\n",
+    )?;
+    fs::write(
+        t.p("v.vcf"),
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t20\t.\tG\tA\t.\t.\t.\n",
+    )?;
+    fs::write(t.p("c.toml"), "threads = 1\n")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("v.vcf", t.p("link.vcf"))?;
+    fs::hard_link(t.p("r1.fq"), t.p("hard.fq"))?;
+    let genes = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\nG\tG\tchr1\t+\t5\t1\t1\n";
+    fs::write(t.p("s0.tsv"), genes)
+}
+
+/// `cmd` with every `@name` replaced by the path of `name` in `t`.
+fn args_in(t: &Tmp, cmd: &str) -> Vec<String> {
+    cmd.split_whitespace()
+        .map(|w| w.replacen('@', &format!("{}/", t.0.display()), 1))
+        .collect()
+}
+
+fn contents(t: &Tmp) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let names = t.names()?;
+    names
+        .into_iter()
+        .map(|n| Ok((n.clone(), fs::read(t.0.join(&n))?)))
+        .collect()
+}
+
+/// IO-3: a run whose output would replace an input or another output stops before it opens anything.
+#[test]
+fn outputs_never_replace_an_input_or_each_other() -> io::Result<()> {
+    let t = Tmp::new("clash")?;
+    small_inputs(&t)?;
+    let before = contents(&t)?;
+    let sr = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq";
+    for (cmd, named) in [
+        (
+            "index -t 1 --fasta @ref.fa -o @ref.fa".to_owned(),
+            "--fasta",
+        ),
+        (
+            "index -t 1 --fasta @ref.fa --gtf @g.gtf -o @./g.gtf".to_owned(),
+            "--gtf",
+        ),
+        (format!("{sr} --vcf @v.vcf --out-vcf @v.vcf"), "--vcf"),
+        (format!("{sr} --vcf @v.vcf --out-vcf @link.vcf"), "--vcf"),
+        (format!("{sr} --out-sam @r1.fq"), "--pair"),
+        (format!("{sr} -o @hard.fq"), "--pair"),
+        (format!("{sr} --config @c.toml -o @c.toml"), "--config"),
+        (
+            format!("{sr} --gtf @g.gtf --out-counts @x.tsv --out-fraser @x.tsv"),
+            "--out-counts",
+        ),
+        (
+            format!("{sr} -o @x.sam --out-qc @x.sam.prov.json"),
+            "--out-qc",
+        ),
+        (format!("{sr} -o @none/../ref.fa"), "--fasta"),
+        (
+            "bench -t 1 --fasta @ref.fa --single @r1.fq --json @r1.fq".to_owned(),
+            "--single",
+        ),
+        (
+            "bench -t 1 --fasta @ref.fa --save-index @ref.fa".to_owned(),
+            "--fasta",
+        ),
+        (
+            "align --fasta @ref.fa --long @r1.fq --out-asj @r1.fq".to_owned(),
+            "--long",
+        ),
+        ("outrider -o @s0.tsv s0=@s0.tsv".to_owned(), "input s0"),
+        ("splice-screen -o @s0.tsv s0=@s0.tsv".to_owned(), "input s0"),
+    ] {
+        let (code, _, err) = run(&args_in(&t, &cmd))?;
+        assert_eq!(code, Some(1), "{cmd}: {err}");
+        assert!(err.contains(named), "{cmd}: {err}");
+        assert!(contents(&t)? == before, "{cmd} changed a file");
+    }
+    Ok(())
+}
+
+/// IO-3: the check leaves devices, a rerun over old results and a run's own config alone.
+#[test]
+fn devices_and_reruns_are_not_a_clash() -> io::Result<()> {
+    let t = Tmp::new("noclash")?;
+    small_inputs(&t)?;
+    let sr = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq";
+    for cmd in [
+        format!("{sr} -o /dev/null --out-bam /dev/null --out-qc /dev/null"),
+        format!("{sr} -o @new/dir/x.SAM"),
+        format!("{sr} -o @new/dir/x.SAM --config @new/dir/x.SAM.config.toml"),
+        format!("{sr} -o @x.BAM"),
+    ] {
+        let (code, _, err) = run(&args_in(&t, &cmd))?;
+        assert_eq!(code, Some(0), "{cmd}: {err}");
+    }
+    let bam = fs::read(t.p("x.BAM"))?;
+    assert_eq!(bam.get(..2), Some(&[0x1f, 0x8b][..]), "-o x.BAM is BAM");
+    let (code, out, _) = run(&args_in(&t, sr))?;
+    assert!(code == Some(0) && out.starts_with("@HD\t"), "SAM to stdout");
+    Ok(())
+}
+
+/// IO-13: options that would be ignored, or that contradict each other, are errors.
+#[test]
+fn ignored_options_are_errors() -> io::Result<()> {
+    let t = Tmp::new("ignored")?;
+    small_inputs(&t)?;
+    let before = t.names()?;
+    let sr = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq";
+    let long = "align -t 1 --fasta @ref.fa --long @r1.fq -o @l.sam";
+    let bench_long = "bench -t 1 --fasta @ref.fa --long @r1.fq";
+    let (fa, counts) = ("--fasta @ref.fa", "--gtf @g.gtf --out-counts @c.tsv");
+    for (cmd, wanted) in [
+        (
+            format!("{sr} --vcf-sample S1"),
+            "--vcf-sample requires --vcf",
+        ),
+        (
+            format!("index {fa} --vcf-sample S1 -o @i.pidx"),
+            "--vcf-sample requires --vcf",
+        ),
+        (
+            format!("{long} --library-strand reverse"),
+            "--library-strand applies to short",
+        ),
+        (
+            format!("{long} --count-ambiguous drop"),
+            "--count-ambiguous applies to short",
+        ),
+        (
+            format!("{long} --learn-single-fragment"),
+            "--learn-single-fragment applies",
+        ),
+        (format!("{sr} --count-multimappers unique"), "--out-counts"),
+        (
+            format!("{sr} {counts} --ase-from-calls --vcf @v.vcf"),
+            "--ase-from-calls is for",
+        ),
+        (
+            format!("{bench_long} --index @none.pidx"),
+            "--index is not supported",
+        ),
+        (
+            format!("{bench_long} --low-mem"),
+            "--low-mem is not supported",
+        ),
+        (format!("{sr} -o -"), "/dev/stdout"),
+        (format!("{sr} -o @x.sam.gz"), "not compressed"),
+        (
+            format!("{sr} --out-qc @a.json --out-qc @b.json"),
+            "duplicate --out-qc",
+        ),
+        (format!("{sr} -t 100000"), "at most 1024"),
+        (format!("index {fa} -t 100000 -o @i.pidx"), "at most 1024"),
+        (format!("{sr} --out-qc @"), "is a directory"),
+    ] {
+        let (code, _, err) = run(&args_in(&t, &cmd))?;
+        assert!(
+            code == Some(1) && err.contains(wanted),
+            "{cmd}: {code:?} {err}"
+        );
+        assert_eq!(t.names()?, before, "{cmd} wrote a file");
+    }
+    Ok(())
+}
+
+/// IO-13: `--help` works after every subcommand and prints its own usage.
+#[test]
+fn every_subcommand_has_help() -> io::Result<()> {
+    for cmd in [
+        "index",
+        "align",
+        "smoke",
+        "bench",
+        "outrider",
+        "splice-screen",
+        "ga4gh-header",
+    ] {
+        for flag in ["--help", "-h"] {
+            let (code, out, err) = run(&[cmd, flag])?;
+            assert_eq!(code, Some(0), "{cmd} {flag}: {err}");
+            assert!(out.contains(&format!("pulsar {cmd} ")), "{cmd}: {out}");
+        }
+    }
+    Ok(())
+}
