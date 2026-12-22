@@ -630,16 +630,22 @@ pub(crate) fn try_banded_single_indel_gapped(
     }
 }
 
-/// Drop `1/1` matches from the mate's het ALT count and set its SAM `HP`/`PS` haplotype.
-pub(crate) fn tag_mate_haplotype(
+/// Finish a chosen mate: per-block read bases, het ALT count without `1/1` matches, SAM `HP`/`PS`.
+/// A mate whose blocks, indels and clips disagree is not an alignment and is dropped.
+pub(crate) fn finish_mate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     best: &mut Option<MateAlignment>,
 ) {
     let Some(m) = best else { return };
-    let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
+    let chr = index.chroms.get(usize::from(m.chrom_id));
+    let len = usize::from(read.len);
+    let Some(chr) = chr.filter(|c| m.is_consistent(len, c.ref_seq.len())) else {
+        debug_assert!(false, "inconsistent mate: {m:?}");
+        *best = None;
         return;
     };
+    m.sync_block_read_bases(len);
     if m.alt_matches > 0 && chr.has_alt() {
         let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches);
         m.alt_matches -= sub;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_denovo::{
-    dedup_mate_ase_spans, rescue_denovo_split_read, rescue_mate_near_anchor, tag_mate_haplotype,
+    dedup_mate_ase_spans, finish_mate, rescue_denovo_split_read, rescue_mate_near_anchor,
 };
 use crate::aligner_overhang_scan::{far_rescue, mate_partner_bound};
 use crate::aligner_rescue::is_adapter_3p_at;
@@ -14,8 +14,9 @@ use crate::aligner_site_pair::price_shift;
 use crate::aligner_verify::{
     BestMateTracker, GenomicCand, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment, cmp_mate_quality,
     is_redundant_exon_diag, is_strong_genomic_cand, observe_mate_cand, top_genomic_diagonals,
-    top_virtual_diagonals, verify_genomic_candidate, verify_virtual_candidate,
+    top_virtual_diagonals, verify_genomic_candidate,
 };
+use crate::aligner_virtual::verify_virtual_candidate;
 use crate::binning::{BinningConfig, BucketWorkUnit, two_stage_radix_bin};
 use crate::index::PulsarHashRecord;
 use crate::junction_learn::supports_junction;
@@ -387,7 +388,7 @@ fn align_fragment_pair(
 ) -> (Option<MateAlignment>, Option<MateAlignment>) {
     let mut m1 = align_single_mate(index, r1, None, cfg, scratch);
     if r2.len == 0 {
-        tag_mate_haplotype(index, r1, &mut m1);
+        finish_mate(index, r1, &mut m1);
         return (m1, None);
     }
     // Far-site pairing per mate, also when it is rescued next to the other one (`pair_sites`).
@@ -410,8 +411,8 @@ fn align_fragment_pair(
         }
         _ => {}
     }
-    tag_mate_haplotype(index, r1, &mut m1);
-    tag_mate_haplotype(index, r2, &mut m2);
+    finish_mate(index, r1, &mut m1);
+    finish_mate(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && is_concordant_pair(a, b, cfg)
     {

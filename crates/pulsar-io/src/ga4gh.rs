@@ -6,7 +6,7 @@ use std::fmt::Write;
 use pulsar_core::aligner::{IndexSnp, MateAlignment};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, SpliceStrand};
+use pulsar_core::splicing::{Fraser2CohortOutlier, SpliceStrand};
 use serde::{Deserialize, Serialize};
 
 use crate::fasta::ContigView;
@@ -517,73 +517,13 @@ pub(crate) fn compute_pair_tlen(
     }
 }
 
+/// BAM `len << 4 | op` CIGAR words of a mate ([`MateAlignment::cigar_ops`]).
 pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
-    let (s5, r_end) = (
-        u32::from(m.r_start).min(read_len),
-        u32::from(m.r_end_u16()).min(read_len),
-    );
-    if m.indel_delta != 0
-        && r_end > s5 + 2
-        && let Some(ops) = encode_indel_cigar_ops(m, read_len, s5, r_end)
-    {
-        return ops;
-    }
-    let spans = m.spans_slice();
-    let q_sum: u32 = spans.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-    if spans.is_empty() || q_sum == 0 || s5 + q_sum > read_len {
-        return vec![read_len << 4];
-    }
-    let mut ops = Vec::with_capacity(spans.len() * 2 + 2);
-    if s5 > 0 {
-        ops.push((s5 << 4) | 4);
-    }
-    for (i, sp) in spans.iter().enumerate() {
-        push_cigar_gap(&mut ops, spans, i, m.junc_cnt > 0);
-        ops.push(sp.end.saturating_sub(sp.start) << 4);
-    }
-    if read_len > s5 + q_sum {
-        ops.push(((read_len - (s5 + q_sum)) << 4) | 4);
-    }
-    ops
-}
-
-fn push_cigar_gap(ops: &mut Vec<u32>, spans: &[AlignedSpan], i: usize, has_junc: bool) {
-    let gap = i
-        .checked_sub(1)
-        .map_or(0, |p| spans[i].start.saturating_sub(spans[p].end));
-    if gap > 0 {
-        ops.push((gap << 4) | if has_junc || gap > 4 { 3 } else { 2 });
-    }
-}
-
-fn encode_indel_cigar_ops(
-    m: &MateAlignment,
-    read_len: u32,
-    s5: u32,
-    r_end: u32,
-) -> Option<Vec<u32>> {
-    let spans = m.spans_slice();
-    if spans.is_empty() || r_end <= s5 + 2 {
-        return None;
-    }
-    let (indels, n_ind) = m.indels_u16();
-    let mut ops = Vec::with_capacity(spans.len() * 2 + n_ind * 2 + 2);
-    if s5 > 0 {
-        ops.push((s5 << 4) | 4);
-    }
-    let mut state = (s5, 0usize);
-    for (i, sp) in spans.iter().enumerate() {
-        push_cigar_gap(&mut ops, spans, i, m.junc_cnt > 0);
-        let info = (sp.end.saturating_sub(sp.start), r_end, i + 1 == spans.len());
-        push_span_indels(indels, n_ind, info, &mut state, &mut ops)?;
-    }
-    if state.1 < n_ind || state.0 != r_end {
-        return None;
-    }
-    if read_len > r_end {
-        ops.push(((read_len - r_end) << 4) | 4);
-    }
-    Some(ops)
+    let ops = m.cigar_ops(read_len);
+    ops.as_slice()
+        .iter()
+        .map(|&(op, n)| (n << 4) | u32::from(op))
+        .collect()
 }
 
 fn push_mate_cigar(out: &mut String, m: &MateAlignment, read_len: usize) {
@@ -605,44 +545,6 @@ pub fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
     let mut s = String::with_capacity(16);
     push_mate_cigar(&mut s, m, read_len);
     s
-}
-
-pub(crate) fn push_span_indels(
-    indels: [(u16, i8); 2],
-    n_ind: usize,
-    span_info: (u32, u32, bool),
-    state: &mut (u32, usize),
-    ops: &mut Vec<u32>,
-) -> Option<()> {
-    let (mut ref_rem, r_end, is_last) = span_info;
-    while state.1 < n_ind {
-        let (r_pos, delta) = (u32::from(indels[state.1].0), indels[state.1].1);
-        let len = u32::from(delta.unsigned_abs());
-        let (ins, del) = if delta < 0 { (len, 0) } else { (0, len) };
-        let raw_m = r_pos.saturating_sub(state.0).max(1);
-        if !is_last && raw_m + del >= ref_rem {
-            break;
-        }
-        let max_m = r_end.saturating_sub(state.0 + ins + 1);
-        if max_m == 0 {
-            return None;
-        }
-        let m_len = raw_m.min(max_m);
-        ops.push(m_len << 4);
-        ops.push((len << 4) | if delta < 0 { 1 } else { 2 });
-        state.0 += m_len + ins;
-        ref_rem = ref_rem.saturating_sub(m_len + del);
-        state.1 += 1;
-    }
-    let tail_m = if is_last {
-        r_end.checked_sub(state.0)?
-    } else {
-        ref_rem
-    };
-    (tail_m > 0).then(|| {
-        ops.push(tail_m << 4);
-        state.0 += tail_m;
-    })
 }
 
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>) {

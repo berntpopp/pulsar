@@ -5,6 +5,7 @@ mod denovo_junction;
 mod dense_index;
 mod junction_recall;
 mod long_seed;
+mod micro_exon_skip;
 mod noncanonical;
 mod novel_site;
 mod phasing_in_place;

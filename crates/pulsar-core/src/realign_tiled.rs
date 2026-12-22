@@ -222,6 +222,7 @@ fn recount_tiled_edits(
     }
     let (s_cnt, j_cnt) = (usize::from(m.span_cnt), usize::from(m.junc_cnt));
     crate::aligner_long_cigar::sync_junction_anchors(&m.spans[..s_cnt], &mut m.junctions[..j_cnt]);
+    m.sync_block_read_bases(len); // a block may start with an insertion
     let (inds, n_ind) = rd.indels_u16();
     let indel_bp: u32 = inds[..n_ind]
         .iter()
