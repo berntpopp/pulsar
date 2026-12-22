@@ -561,6 +561,16 @@ mod tests {
         fs::remove_file(&out)
     }
 
+    /// IO-14: an unmapped read without bases has `*` in both SEQ and QUAL.
+    #[test]
+    fn empty_long_read_has_a_placeholder_sequence() -> io::Result<()> {
+        let mut out = Vec::new();
+        let read = ("r", &b""[..], &b""[..]);
+        write_long_sam_line(&mut out, &mut String::new(), read, None, (&[], "", None))?;
+        assert_eq!(out, b"r\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\tNH:i:0\n");
+        Ok(())
+    }
+
     #[test]
     fn long_align_single_pass_writes_phased_vcf_asj_sam_and_prov_outputs() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("pulsar_long_pass_{}", std::process::id()));

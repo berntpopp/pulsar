@@ -414,7 +414,9 @@ fn gz_names_give_gzip_with_the_same_content() -> io::Result<()> {
     for gz in ["", ".gz"] {
         let mut cmd = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq -o @o.sam".to_owned();
         for (flag, name) in outs {
-            cmd.push_str(&format!(" {flag} @{name}{gz}"));
+            for part in [" ", flag, " @", name, gz] {
+                cmd.push_str(part);
+            }
         }
         let (code, _, err) = run(&args_in(&t, &cmd))?;
         assert_eq!(code, Some(0), "{err}");

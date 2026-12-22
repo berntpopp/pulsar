@@ -5,6 +5,8 @@ mod case_control;
 mod denovo_junction;
 mod dense_index;
 mod junction_recall;
+mod long_genotype;
+mod long_locus;
 mod long_seed;
 mod noncanonical;
 mod novel_site;

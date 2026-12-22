@@ -2,12 +2,10 @@
 //! call, and the per-read observations of the het sites that phasing links.
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_long::LongReadAlignment;
-use crate::phasing::{
-    DiscoveredRnaVariant, PhasingConfig, ReadVarObs, VariantClass, probe_read_at_candidates,
-};
+use crate::phasing::{DiscoveredRnaVariant, PhasingConfig, ReadVarObs, VariantClass};
 use crate::phasing_mec::try_build_hom_alt_variant;
+use crate::phasing_probe::{CandSite, probe_read_at_candidates};
 use crate::seq_flat::ReadSeqs;
-use crate::splicing::SpliceStrand;
 use crate::stats::compute_het_gq;
 use rayon::prelude::*;
 
@@ -33,7 +31,7 @@ fn probe_reads<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
     reads: &R,
     alignments: &[Option<LongReadAlignment>],
-    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    cand_sites: &[CandSite],
     sj_margin: u32,
 ) -> FlatReadObs {
     const CHUNK: usize = 8_192;
@@ -129,8 +127,6 @@ fn decode_obs(buf: &[u8]) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-pub(crate) type CandSite = (u8, u32, u8, SpliceStrand);
-
 pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
     reads: &R,
@@ -163,16 +159,16 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
 /// site-count array across all chromosomes instead of duplicating `n_sites` 32x across threads.
 fn site_counts_by_chrom(
     per_read: &FlatReadObs,
-    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    cand_sites: &[CandSite],
     reads_by_chrom: &[Vec<u32>],
 ) -> Vec<[u32; 2]> {
     let n_chroms = reads_by_chrom.len();
     let mut ranges = vec![(0usize, 0usize); n_chroms];
     let mut i = 0usize;
     while i < cand_sites.len() {
-        let cid = usize::from(cand_sites[i].0);
+        let cid = usize::from(cand_sites[i].chrom_id);
         let lo = i;
-        while i < cand_sites.len() && usize::from(cand_sites[i].0) == cid {
+        while i < cand_sites.len() && usize::from(cand_sites[i].chrom_id) == cid {
             i += 1;
         }
         if cid < n_chroms {
@@ -233,7 +229,13 @@ fn het_read_obs(per_read: &FlatReadObs, het_idx: &[usize]) -> ReadVarObs {
 /// The site's het call (`true`: its reads are tagged) or hom-alt call (`false`), if any.
 fn genotype_site(
     index: &VariantSplicedIndex,
-    (chrom_id, pos_0b, alt_base, strand): (u8, u32, u8, SpliceStrand),
+    CandSite {
+        chrom_id,
+        pos: pos_0b,
+        alt: alt_base,
+        strand,
+        ..
+    }: CandSite,
     [depth, alt_count]: [u32; 2],
     cfg: &PhasingConfig,
 ) -> Option<(DiscoveredRnaVariant, bool)> {
@@ -266,12 +268,14 @@ fn genotype_site(
         };
         return Some((v, true));
     }
-    try_build_hom_alt_variant(index, site, (ref_count, alt_count), strand).map(|v| (v, false))
+    let counts = (ref_count, alt_count, cfg.max_af);
+    try_build_hom_alt_variant(index, site, counts, strand).map(|v| (v, false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::splicing::SpliceStrand;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -350,11 +354,8 @@ mod tests {
             flat.data.extend_from_slice(&pack(r));
             flat.offsets.push(flat.data.len() as u64);
         }
-        let cands = [
-            (0u8, 10u32, b'A', SpliceStrand::Forward),
-            (0u8, 20u32, b'C', SpliceStrand::Forward),
-            (0u8, 30u32, b'G', SpliceStrand::Forward),
-        ];
+        let cands = [(10, b'A'), (20, b'C'), (30, b'G')]
+            .map(|(pos, alt)| CandSite::new((0, pos, alt, SpliceStrand::Forward), true));
         assert_eq!(
             site_counts_by_chrom(&flat, &cands, &[vec![0, 1]]),
             vec![[0, 0], [0, 0], [4, 3]]
@@ -441,11 +442,11 @@ mod tests {
                     }
                 }
             }
-            let got = crate::phasing::probe_9mer_allele(
+            let got = crate::phasing_probe::probe_9mer_allele(
                 &ref_seq,
                 &seq,
                 (g_pos, q_center),
-                (alt_b, max_mm),
+                (alt_b, max_mm, 48),
             );
             let want = probe_9mer_oracle(&ref_seq, &seq, (g_pos, q_center), (alt_b, max_mm));
             assert_eq!(got, want, "case {case} g={g_pos} qc={q_center} mm={max_mm}");

@@ -9,9 +9,7 @@ use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, Fragmen
 use crate::aligner_long_blind::{
     Picked, annotated_proposal, annotated_ready, blind_loci, blind_proposal, pick_with_blind_check,
 };
-use crate::aligner_long_cand::{
-    MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates, top_candidate_loci,
-};
+use crate::aligner_long_cand::{MIN_WG_ALIGNED_QUERY, reseed_partial_candidates};
 use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
@@ -21,9 +19,10 @@ use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
 use crate::aligner_long_junc::{
     drop_unsupported_internal_exons, drop_unsupported_terminal_exons, snap_junctions_to_annotation,
 };
+use crate::aligner_long_locus::chain_top_loci;
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
 use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
-use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
+use crate::phasing::{NativePhasingReport, PhasingConfig, exonic_spans, phase_long_alignments};
 use crate::quant_vcf_ase::classify_long_haplotype;
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
@@ -142,6 +141,7 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
     let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
     phasing_report.refine_report = refine_report;
+    phasing_report.exonic_spans = exonic_spans(&alignments);
     let mut summary = summarize_long_alignments(reads.len(), &alignments, cfg);
     summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
     (summary, phasing_report)
@@ -266,19 +266,7 @@ fn best_from_hits(
     rc_cache: &mut Option<Vec<u8>>,
     cfg: &AlignConfig,
 ) -> Picked {
-    let loci = top_candidate_loci(hits, cfg.max_intron_len);
-    let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(loci.len());
-    for &(chrom_id, is_rc, min_g, max_g) in &loci {
-        let anchors = extract_locus_anchors(hits, (chrom_id, is_rc), (min_g, max_g));
-        let oriented = if is_rc {
-            rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned())
-        } else {
-            seq
-        };
-        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc, false), cfg) {
-            cands.push((c, anchors));
-        }
-    }
+    let (mut cands, loci) = chain_top_loci(index, (seq, &mut *rc_cache), hits, cfg);
     if index.is_whole_genome() {
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
@@ -594,20 +582,6 @@ pub(crate) fn append_record_anchors(
     }
 }
 
-pub(crate) fn extract_locus_anchors(
-    hits: &[OrientedSeedHit],
-    (cid, is_rc): (u8, bool),
-    (lo, hi): (u32, u32),
-) -> Vec<LongAnchor> {
-    let mut anchors: Vec<LongAnchor> = hits
-        .iter()
-        .filter(|h| h.chrom_id == cid && h.is_rc == is_rc && (lo..=hi).contains(&h.anchor.g_pos))
-        .map(|h| h.anchor)
-        .collect();
-    tidy_locus_anchors(&mut anchors);
-    anchors
-}
-
 /// Sort, merge duplicate `(r_pos, g_pos)` anchors (keeping `is_vwin`), and thin dense diagonals.
 pub(crate) fn tidy_locus_anchors(anchors: &mut Vec<LongAnchor>) {
     anchors.sort_unstable();
@@ -640,20 +614,17 @@ fn thin_collinear_anchors(anchors: &mut Vec<LongAnchor>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LongAnchor, OrientedSeedHit, extract_locus_anchors};
+    use super::{LongAnchor, tidy_locus_anchors};
     #[test]
     fn dedup_locus_anchors_merges_is_vwin_flag() {
-        let h = |is_vwin| OrientedSeedHit {
-            chrom_id: 0,
-            is_rc: false,
-            anchor: LongAnchor {
-                r_pos: 10,
-                g_pos: 100,
-                is_vwin,
-                len: 21,
-            },
+        let h = |is_vwin| LongAnchor {
+            r_pos: 10,
+            g_pos: 100,
+            is_vwin,
+            len: 21,
         };
-        let out = extract_locus_anchors(&[h(false), h(true)], (0, false), (0, 200));
+        let mut out = vec![h(false), h(true)];
+        tidy_locus_anchors(&mut out);
         assert_eq!((out.len(), out[0].is_vwin), (1, true));
     }
 }

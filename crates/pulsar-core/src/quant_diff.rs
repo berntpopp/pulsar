@@ -114,7 +114,7 @@ impl CalledVariant {
             ref_count: v.ref_count,
             alt_count: v.alt_count,
             classification,
-            genotype: fmt_phased_gt(v.phase_set_1b, v.alt_on_hap1, false),
+            genotype: fmt_phased_gt(v.phase_set_1b, v.alt_on_hap1, v.hom_alt),
             phase_set_1b: v.phase_set_1b,
             gq: v.gq,
         }

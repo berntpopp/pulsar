@@ -373,7 +373,7 @@ pub(crate) fn best_shifted_matches(
         .unwrap_or(0)
 }
 
-fn extend_5p_exon_end(chr: &IndexedChrom, seq: &[u8], first: &mut ExonCluster) {
+pub(crate) fn extend_5p_exon_end(chr: &IndexedChrom, seq: &[u8], first: &mut ExonCluster) {
     let (mut r, mut g) = (first.r_start as usize, first.g_start as usize);
     let (mut score, mut peak, mut best_r, mut best_g) = (0i32, 0i32, r, g);
     while r > 0 && g > 0 {
@@ -395,7 +395,7 @@ fn extend_5p_exon_end(chr: &IndexedChrom, seq: &[u8], first: &mut ExonCluster) {
     first.g_start = u32::try_from(best_g).unwrap_or(first.g_start);
 }
 
-fn extend_3p_exon_end(chr: &IndexedChrom, seq: &[u8], last: &mut ExonCluster) {
+pub(crate) fn extend_3p_exon_end(chr: &IndexedChrom, seq: &[u8], last: &mut ExonCluster) {
     let (r_lim, g_lim) = (seq.len(), chr.ref_seq.len());
     let (mut r, mut g) = (
         (last.r_end as usize).min(r_lim),

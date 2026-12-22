@@ -337,7 +337,8 @@ fn push_phased_indel_row(s: &mut String, contigs: &[(String, usize)], v: &Discov
         let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
         (gt_s, ps.to_string(), format!(";PS={ps}"))
     } else {
-        ("0/1", ".".to_owned(), String::new())
+        let gt_s = if v.hom_alt { "1/1" } else { "0/1" };
+        (gt_s, ".".to_owned(), String::new())
     };
     let _ = writeln!(
         s,
@@ -674,6 +675,26 @@ pub fn read_cohort_cis_variants(
 mod tests {
     use super::*;
 
+    fn het_deletion() -> DiscoveredRnaIndel {
+        DiscoveredRnaIndel {
+            chrom_id: 0,
+            pos_0b: 100,
+            ref_allele: b"ATG".to_vec(),
+            alt_allele: b"A".to_vec(),
+            delta_len: -2,
+            is_frameshift: true,
+            ref_count: 5,
+            alt_count: 5,
+            depth: 10,
+            af: 0.5,
+            gq: 60,
+            strand: SpliceStrand::Forward,
+            phase_set_1b: Some(101),
+            alt_on_hap1: false,
+            hom_alt: false,
+        }
+    }
+
     #[test]
     fn vcf_dp_gt_format_haploid_and_phased_indels_with_contigs() {
         let mut set = VcfVariantSet::default();
@@ -701,25 +722,16 @@ mod tests {
             alt_on_hap1: true,
             linkage_r2: 1.0,
         };
-        let ind = DiscoveredRnaIndel {
-            chrom_id: 0,
-            pos_0b: 100,
-            ref_allele: b"ATG".to_vec(),
-            alt_allele: b"A".to_vec(),
-            delta_len: -2,
-            is_frameshift: true,
-            ref_count: 5,
-            alt_count: 5,
-            depth: 10,
-            af: 0.5,
-            gq: 60,
-            strand: SpliceStrand::Forward,
-            phase_set_1b: Some(101),
-            alt_on_hap1: false,
+        let ind = het_deletion();
+        let hom = DiscoveredRnaIndel {
+            pos_0b: 300,
+            phase_set_1b: None,
+            hom_alt: true,
+            ..ind.clone()
         };
         let vcf = format_phased_vcf_with_indels(
             &[snv],
-            &[ind],
+            &[ind, hom],
             &[("chr1".into(), 5000), ("chr2".into(), 0)],
             "S1",
         );
@@ -731,6 +743,7 @@ mod tests {
         assert!(
             rows[0].starts_with("chr1\t101\t.\tATG\tA\t60\tPASS\t")
                 && rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t")
+                && rows[2].contains("\tGT:PS:DP:AD:AF:GQ\t1/1:.:")
         );
     }
 
