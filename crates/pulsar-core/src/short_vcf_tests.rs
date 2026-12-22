@@ -25,7 +25,7 @@ fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
     let (chroms, snps) = make_test_chroms();
     let mut shard_a = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
     let mut shard_b = ShortReadVcfAccumulator::from_target_snps(&chroms, &snps);
-    assert_eq!(shard_a.target_site_count(), 3);
+    assert_eq!(shard_a.target_sites.len(), 3);
     let (ref_slice, qual) = (&chroms[0].ref_seq[40..120], vec![b'I'; 80]);
     let (sp, tier) = (AlignedSpan::new(40, 120, 80), RealignTier::Tier0HammingVcf);
     let m1 = MateAlignment::single_span((0, false, tier), (1, 1, 1, 0), (0, 80), sp);
@@ -43,7 +43,7 @@ fn target_panel_denovo_pair_dedup_and_vcf42_formatting() {
         if i < 6 {
             shard_a.observe_pair(&chroms, (Some(&m1), Some(&m2)), (&r1, &r2), (&qual, &qual));
         } else {
-            shard_b.observe_mate_ascii(&chroms, &m1, &read_seq, &qual);
+            shard_b.observe_mate(&chroms, &m1, &r1, &qual);
         }
     }
     shard_a.merge(shard_b);
@@ -89,12 +89,17 @@ fn build_simulated_trio_cohort() -> Vec<(String, Vec<ShortVcfRecord>)> {
 }
 #[test]
 fn king_robust_discriminates_duplicate_parent_offspring_and_unrelated() {
-    let pairs = compute_king_kinship(&build_simulated_trio_cohort(), 8);
-    let (dup, po1, unrel, po2) = (&pairs[0], &pairs[1], &pairs[2], &pairs[5]);
-    assert!((dup.kinship - 0.50).abs() < 1e-6 && dup.relation == DuplicateOrMonozygotic);
-    assert!((po1.kinship - 0.25).abs() < 0.03 && po1.n_ibs0 == 0 && po1.relation == FirstDegree);
-    assert!((po2.kinship - 0.25).abs() < 0.03 && po2.relation == FirstDegree);
-    assert!(unrel.kinship.abs() < 0.03 && unrel.relation == Unrelated);
+    let pairs = compute_king_kinship(&build_simulated_trio_cohort(), &["chr1"], 8);
+    for (i, phi, tol, relation) in [
+        (0, 0.50, 1e-6, DuplicateOrMonozygotic),
+        (1, 0.25, 0.03, FirstDegree),
+        (2, 0.00, 0.03, Unrelated),
+        (5, 0.25, 0.03, FirstDegree),
+    ] {
+        assert!(pairs[i].kinship.is_some_and(|k| (k - phi).abs() < tol));
+        assert_eq!(pairs[i].relation, Some(relation));
+    }
+    assert_eq!(pairs[1].n_ibs0, 0);
     let tsv = format_kinship_tsv(&pairs);
     assert!(tsv.contains("P1\tP1_REP\t200\t") && tsv.contains("DUPLICATE_OR_MZ"));
 }

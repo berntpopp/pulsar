@@ -41,7 +41,7 @@ pub fn trigamma(x: f64) -> f64 {
 }
 
 /// Inverse of the (decreasing) trigamma function by bisection on `log x`.
-fn trigamma_inverse(v: f64) -> f64 {
+pub(crate) fn trigamma_inverse(v: f64) -> f64 {
     let (mut lo, mut hi) = (fmath::ln(1e-8_f64), fmath::ln(1e8_f64));
     for _ in 0..200 {
         let mid = f64::midpoint(lo, hi);

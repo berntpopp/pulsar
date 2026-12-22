@@ -85,27 +85,6 @@ pub fn load_or_build_spliced_index_with_mode(
     )
 }
 
-/// Load or build a long-read [`VariantSplicedIndex`], skipping unused short-read 2-bit planes
-/// (`~775 MiB` RAM / `1.55 GB` `.pidx` read on `GRCh38`).
-///
-/// # Errors
-/// Returns [`EvalError`] if any file cannot be read/parsed or if `.pidx` block counts mismatch.
-pub fn load_or_build_long_spliced_index(
-    fasta: &Path,
-    gtf: Option<&Path>,
-    vcf: Option<&Path>,
-    pidx_path: Option<&Path>,
-    (primary_only, low_mem): (bool, bool),
-) -> Result<LoadedSplicedIndex, EvalError> {
-    load_or_build_spliced_index_inner(
-        fasta,
-        gtf,
-        vcf.map(|p| (p, None)),
-        pidx_path,
-        (primary_only, low_mem, true),
-    )
-}
-
 /// Load or build a [`VariantSplicedIndex`] with an optional VCF sample column (`--vcf-sample`).
 ///
 /// # Errors

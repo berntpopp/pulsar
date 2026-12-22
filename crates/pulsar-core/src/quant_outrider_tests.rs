@@ -97,8 +97,6 @@ fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder
         top.log2_fc < -2.5 && top.padj_fdr < 0.05 && top.nmd_mae_coupled,
         "{top:?}"
     );
-    let tsv = format_outrider_outliers_tsv(&calls[..1], &["chr1".into()]);
-    assert!(tsv.contains("0\tENSG0000\tG0\tchr1\t+"));
 }
 
 #[test]

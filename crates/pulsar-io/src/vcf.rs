@@ -422,8 +422,10 @@ struct VcfInfoFields {
     sv_len: Option<i32>,
 }
 
+/// `SVTYPE` value or symbolic allele, with an optional subtype (`<INS:ME:ALU>`, `<DUP:TANDEM>`).
 fn parse_sv_tag(s: &str) -> SvType {
-    match s.trim_matches(['<', '>']) {
+    let tag = s.trim_matches(['<', '>']);
+    match tag.split_once(':').map_or(tag, |(class, _)| class) {
         "DEL" => SvType::Del,
         "DUP" | "CNV" => SvType::Dup,
         "INV" => SvType::Inv,
@@ -587,6 +589,7 @@ fn parse_cohort_cis_row(
     }
 }
 
+/// `(end of the reference interval, length change)`; `POS` of a symbolic allele is the base before it.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -598,25 +601,30 @@ fn resolve_sv_bounds(
     alt_bytes: &[u8],
     info: &VcfInfoFields,
 ) -> (u32, i32) {
-    let ref_len = ref_bytes.len() as u32;
-    let end_0b = if let Some(e1b) = info.end_1b {
-        e1b.max(pos_0b + 1)
-    } else if info.sv_type != SvType::None
-        && let Some(svl) = info.sv_len
-    {
-        pos_0b.saturating_add(1).saturating_add(svl.unsigned_abs())
-    } else {
-        pos_0b.saturating_add(ref_len.max(1))
+    let after = pos_0b.saturating_add(1);
+    let ref_end = pos_0b.saturating_add(ref_bytes.len().max(1) as u32);
+    let end_0b = match (info.sv_type, info.end_1b, info.sv_len) {
+        (ty, Some(end), _) if ty != SvType::Ins => end.max(after),
+        (SvType::Del | SvType::Dup | SvType::Inv, None, Some(len)) => {
+            after.saturating_add(len.unsigned_abs())
+        }
+        _ => ref_end,
     };
-    let sv_len = info.sv_len.unwrap_or_else(|| match info.sv_type {
-        SvType::Del => -((end_0b.saturating_sub(pos_0b)) as i32),
-        SvType::Dup | SvType::Inv | SvType::Ins => (end_0b.saturating_sub(pos_0b)) as i32,
-        SvType::None => (alt_bytes.len() as i32) - (ref_bytes.len() as i32),
+    let sv_len = info.sv_len.unwrap_or_else(|| {
+        let span = end_0b.saturating_sub(after) as i32;
+        match info.sv_type {
+            _ if !alt_bytes.starts_with(b"<") => alt_bytes.len() as i32 - ref_bytes.len() as i32,
+            SvType::Del => -span,
+            SvType::Dup | SvType::Inv => span,
+            SvType::Ins | SvType::None => 0,
+        }
     });
     (end_0b, sv_len)
 }
 
 /// Stream a cohort VCF or `.vcf.gz` file and extract rare cis-variants and SVs (`af <= max_af`).
+///
+/// Library-only: the input of `pulsar_core::causal_splice`, not used by any `pulsar` command.
 ///
 /// # Errors
 /// Returns [`IoError`] if the VCF file cannot be opened or read.

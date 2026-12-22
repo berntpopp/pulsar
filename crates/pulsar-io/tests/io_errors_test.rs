@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use pulsar_core::causal_splice::SvType;
 use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::vcf::{read_cohort_cis_variants, read_vcf_variants};
 use rustc_hash::FxHashMap;
@@ -173,6 +174,45 @@ chrUn\t10\t.\tG\tA\t.\tPASS\t.\tGT\t0/0\t0/1\t0/0
         ]
     );
     assert!((got[0].af - 0.005).abs() < 1e-12 && (got[1].af - 0.25).abs() < 1e-12);
+    Ok(())
+}
+
+/// An SV's reference interval and signed length follow from its type, not only from `SVLEN`: an
+/// insertion covers no reference base after its padding base.
+#[test]
+fn cohort_vcf_sv_bounds_and_lengths() -> io::Result<()> {
+    let row = |pos: u32, r: &str, a: &str, info: &str| {
+        format!("chr1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t{info}\tGT\t0/1\n")
+    };
+    let body = [
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n".to_owned(),
+        row(100, "N", "<INS>", "SVTYPE=INS;SVLEN=300"),
+        row(200, "N", "<INS:ME:ALU>", "SVLEN=280"),
+        row(300, "N", "<DEL>", "END=400"),
+        row(500, "N", "<DUP:TANDEM>", "SVLEN=50"),
+        row(600, "ACGT", "A", "SVTYPE=DEL"),
+        row(700, "A", "ACGT", "SVTYPE=INS"),
+    ]
+    .concat();
+    let p = tmp("sv.vcf");
+    fs::write(&p, body)?;
+    let lookup: FxHashMap<String, u8> = [(String::from("chr1"), 0)].into_iter().collect();
+    let got = read_cohort_cis_variants(&p, &lookup, &[String::from("S1")], 1.0);
+    let _ = fs::remove_file(&p);
+    let rows: Vec<_> = got
+        .map_err(io::Error::other)?
+        .iter()
+        .map(|v| (v.pos_0b, v.end_0b, v.sv_type, v.sv_len))
+        .collect();
+    let want = [
+        (99, 100, SvType::Ins, 300),
+        (199, 200, SvType::Ins, 280),
+        (299, 400, SvType::Del, -100),
+        (499, 550, SvType::Dup, 50),
+        (599, 603, SvType::Del, -3),
+        (699, 700, SvType::Ins, 3),
+    ];
+    assert_eq!(rows, want);
     Ok(())
 }
 

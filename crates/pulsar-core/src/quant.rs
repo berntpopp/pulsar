@@ -107,28 +107,6 @@ pub struct GeneQuantRecord {
     pub ase_padj_fdr: f64,
 }
 
-impl GeneQuantRecord {
-    /// Determine whether this gene exhibits statistically significant Total Monoallelic Expression (`tMAE`).
-    #[must_use]
-    pub fn is_mae(&self) -> bool {
-        self.h1_alt_count + self.h2_ref_count >= 10
-            && self.ase_padj_fdr <= 0.05
-            && (self.ase_alt_fraction - 0.5).abs() >= 0.30
-    }
-
-    /// Compute the two-sided `ANEVA-DOT` dosage outlier p-value given population genetic variance `vg` ($V^G$).
-    #[must_use]
-    pub fn aneva_dot_p(&self, vg: f64) -> f64 {
-        let n = self.h1_alt_count + self.h2_ref_count;
-        if n < 10 || !vg.is_finite() || vg < 0.0 {
-            return 1.0;
-        }
-        let rho_eff = (DEFAULT_ASE_RHO + (1.0 - DEFAULT_ASE_RHO) * (vg / (1.0 + vg)))
-            .clamp(DEFAULT_ASE_RHO, 0.30);
-        exact_beta_binomial_two_sided_p(self.h1_alt_count, n, 0.5, rho_eff)
-    }
-}
-
 impl GeneQuantIndex {
     /// Build a deterministic [`GeneQuantIndex`] from annotated transcripts across `num_chroms`.
     #[must_use]

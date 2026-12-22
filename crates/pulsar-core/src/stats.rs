@@ -207,21 +207,6 @@ pub fn benjamini_yekutieli_fdr(p_vals: &[f64]) -> Vec<f64> {
     step_up_fdr(p_vals, c_m.max(1.0))
 }
 
-/// Compute Holm-Bonferroni step-down FWER-adjusted p-values for a slice of raw p-values.
-#[must_use]
-#[expect(clippy::cast_precision_loss, reason = "test count fits in f64")]
-pub fn holm_bonferroni_fwer(p_vals: &[f64]) -> Vec<f64> {
-    let m = p_vals.len();
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| p_vals[a].total_cmp(&p_vals[b]));
-    let (mut prev_p, mut adj) = (0.0_f64, vec![1.0_f64; m]);
-    for (rank_0b, &idx) in order.iter().enumerate() {
-        prev_p = prev_p.max((p_vals[idx] * ((m - rank_0b) as f64)).min(1.0));
-        adj[idx] = prev_p;
-    }
-    adj
-}
-
 /// Compute the `FRASER 2.0` within-gene Holm-Bonferroni minimum adjusted p-value across `k_tested` junctions.
 #[inline]
 #[must_use]
@@ -477,10 +462,8 @@ mod tests {
         let raw = [0.001, 0.02, 0.04, 0.50];
         let bh = benjamini_hochberg_fdr(&raw);
         let by = benjamini_yekutieli_fdr(&raw);
-        let holm = holm_bonferroni_fwer(&raw);
         assert!((bh[0] - 0.004).abs() < 1e-12);
         assert!((by[0] - 0.004 * (25.0 / 12.0)).abs() < 1e-12);
-        assert!((holm[0] - 0.004).abs() < 1e-12 && (holm[1] - 0.06).abs() < 1e-12);
         assert!((gene_holm_min_p(0.002, 10) - 0.02).abs() < 1e-12);
     }
 

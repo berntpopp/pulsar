@@ -430,16 +430,6 @@ pub(crate) fn find_read_microexon(
 
 type PartnerMap = FxHashMap<(u8, u32), Vec<(u32, SpliceStrand, u32)>>;
 
-/// Stage 3 ("1.1-Pass" Deferred Soft-Clip Rescue): Rescue `5..=24 bp` terminal overhangs at novel splice sites.
-/// Caller must refresh NM/CIGAR; [`refine_long_cohort_splicing`] does this.
-pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
-    index: &VariantSplicedIndex,
-    reads: &[S],
-    alignments: &mut [Option<LongReadAlignment>],
-) -> usize {
-    rescue_deferred_softclips_long_store(index, reads, alignments)
-}
-
 fn rescue_deferred_softclips_long_store<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
     reads: &R,

@@ -1,7 +1,7 @@
 //! Linux `mmap` / `HugePage` (`MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`, `MAP_HUGETLB`) buffer backing.
 #![allow(
     unsafe_code,
-    reason = "OS-level anonymous and file-backed mmap/madvise/munmap for 2 MiB HugePage STLB elimination"
+    reason = "OS-level anonymous mmap/madvise/munmap for 2 MiB HugePage STLB elimination"
 )]
 
 use std::fs::File;
@@ -348,7 +348,7 @@ fn pidx_hash_bytes(hdr: &PidxHeader) -> Option<usize> {
     o.checked_add(r)
 }
 
-/// Owned `.pidx` hash table read directly from disk without an intermediate `mmap` copy.
+/// Owned `.pidx` hash table read directly from disk.
 pub type OwnedPidxTables = (PidxHeader, DenseHashIndex);
 
 fn parse_pidx_counts(
@@ -385,8 +385,7 @@ fn parse_pidx_counts(
     Ok((n_pri, n_ov, n_blk, meta_len))
 }
 
-/// Read `(PidxHeader, dense table)` directly into owned vectors without a transient `mmap`
-/// duplicate; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
+/// Read `(PidxHeader, dense table)` directly into owned vectors; the tables are `MADV_HUGEPAGE`-advised before they are first touched. A legacy v2
 /// file is converted exactly. The reference blocks are left on disk (see [`read_pidx_chrom_planes`]).
 pub fn read_pidx_tables(path: &Path) -> io::Result<OwnedPidxTables> {
     let pidx = PidxFile::open(path)?;
