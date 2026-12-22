@@ -156,3 +156,46 @@ fn align_refuses_an_index_that_does_not_fit() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// IO-7: the sidecar names the build's commit, whatever repository the run was started in, and
+/// never reuses a digest of a file that was replaced.
+#[test]
+fn the_sidecar_describes_this_build_and_these_inputs() -> io::Result<()> {
+    let t = Tmp::new("prov")?;
+    let sh = |cmd: &str| {
+        Command::new("bash")
+            .args(["-c", cmd])
+            .current_dir(&t.0)
+            .output()
+    };
+    let init = sh(
+        "git init -q . && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x && git rev-parse --short=12 HEAD",
+    )?;
+    let foreign = String::from_utf8_lossy(&init.stdout).trim().to_owned();
+    assert_eq!(foreign.len(), 12);
+    let text = fs::read_to_string(golden("reference.fa"))?;
+    fs::write(t.p("r.fa"), &text)?;
+    fs::write(t.p("other.fa"), text.replacen('A', "C", 1))?;
+    let index = || {
+        Command::new(bin())
+            .args(["index", "--fasta", "r.fa", "-o", "r.pidx"])
+            .current_dir(&t.0)
+            .output()
+    };
+    let sha = || -> io::Result<String> {
+        let prov: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(t.p("r.pidx.prov.json"))?)?;
+        assert_ne!(prov["pulsar"]["git_sha"].as_str(), Some(foreign.as_str()));
+        Ok(prov["inputs"][0]["sha256"].to_string())
+    };
+    assert!(index()?.status.success());
+    let first = sha()?;
+    // The same size and an older mtime than the sidecar, as after `cp -p` or `rsync -t`.
+    let swapped = sh(
+        "touch -d '2001-01-01' other.fa && mv other.fa r.fa && cp r.pidx.prov.json r.fa.prov.json",
+    )?;
+    assert!(swapped.status.success());
+    assert!(index()?.status.success());
+    assert_ne!(sha()?, first);
+    Ok(())
+}

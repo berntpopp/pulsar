@@ -38,8 +38,8 @@ use crate::cmd_align_fusion::{
 };
 
 use crate::provenance::{
-    DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, still_valid,
-    validate_rg_line, write_provenance_sidecars_with_io, written_digest_entry,
+    DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests, validate_rg_line,
+    write_provenance_sidecars_with_io, written_digest_entry,
 };
 
 /// Run `f` inside a Rayon thread pool sized to `threads` (`0` uses global Rayon pool).
@@ -648,7 +648,7 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
             let wall_s = t0.elapsed().as_secs_f64(); // before waiting for any unfinished prehash
             // A panicked prehash leaves its inputs to the end-of-run digest.
             let pre = pre_digests.and_then(|h| h.join().ok()).unwrap_or_default();
-            let pre = (&still_valid(pre)[..], &still_valid(out_digests)[..]);
+            let pre = (&pre[..], &out_digests[..]);
             write_provenance_sidecars_with_io(
                 out,
                 (&input_paths, &output_paths, pre),

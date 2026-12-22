@@ -11,9 +11,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Return `(git_sha, git_dirty)` from the live repository or compile-time fallback.
+/// `(git_sha, git_dirty)` of the repository in the current directory, else of this build: for the
+/// guard on committed benchmark results only. A sidecar reports the build ([`collect_pulsar_meta`]).
 #[must_use]
 pub(crate) fn detect_git_state() -> (String, bool) {
     let runtime_sha = Command::new("git")
@@ -72,10 +73,16 @@ fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     }
 }
 
-/// `(canonical path, bytes, sha256, mtime it is valid up to)`; keyed by canonical path, so a
-/// sidecar's relative paths never match files in another cwd (#350).
+/// `(canonical path, bytes, sha256, mtime)`: valid only while the file has exactly that size and
+/// mtime; keyed by canonical path, so a sidecar's relative paths never match files in another cwd
+/// (#350).
 pub(crate) type DigestEntry = (PathBuf, u64, String, SystemTime);
 pub(crate) type ProvDigestCache = Vec<DigestEntry>;
+
+fn is_cached(e: &DigestEntry, canon: &Path, bytes: u64, mtime: SystemTime) -> bool {
+    e.0 == canon && (e.1, e.3) == (bytes, mtime)
+}
+
 /// Digests computed during the run: `(inputs, outputs)`.
 pub(crate) type PreDigests<'a> = (&'a [DigestEntry], &'a [DigestEntry]);
 
@@ -113,15 +120,6 @@ pub(crate) fn spawn_input_digests(
     std::thread::Builder::new().spawn(job).ok()
 }
 
-/// Keep in-run digest entries only while their file has exactly the size and mtime it was hashed
-/// at (a same-size replacement with an older mtime would pass the sidecar cache's `<=` check).
-pub(crate) fn still_valid(mut entries: ProvDigestCache) -> ProvDigestCache {
-    entries.retain(|(p, bytes, _, mtime)| {
-        fs::metadata(p).is_ok_and(|m| m.len() == *bytes && m.modified().ok() == Some(*mtime))
-    });
-    entries
-}
-
 /// Digest `(sha256, bytes)` of `path` computed while writing it, as a cache entry valid while the
 /// file keeps that size and its current mtime.
 pub(crate) fn written_digest_entry(
@@ -144,7 +142,7 @@ pub(crate) fn written_digest_entry(
 fn prehash_entry(path: &Path, cache: &[DigestEntry]) -> Option<DigestEntry> {
     let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
     let (mtime, canon) = (meta.modified().ok()?, fs::canonicalize(path).ok()?);
-    if (cache.iter()).any(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm) {
+    if (cache.iter()).any(|e| is_cached(e, &canon, meta.len(), mtime)) {
         return None;
     }
     let (sha, bytes) = fs::File::open(path)
@@ -158,9 +156,6 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
     let mut cache = Vec::new();
     for p in in_paths {
         let prov_p = Path::new(&format!("{}.prov.json", p.display())).to_path_buf();
-        let Some(prov_mtime) = fs::metadata(&prov_p).ok().and_then(|m| m.modified().ok()) else {
-            continue;
-        };
         let Some(val) = fs::read_to_string(&prov_p)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -171,7 +166,7 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
         // lack it, so their relative entries are skipped (re-hashed) rather than guessed.
         let cwd = Path::new(val["cwd"].as_str().unwrap_or_default());
         for key in ["inputs", "outputs"] {
-            for (path, bytes, sha) in val[key]
+            for (path, bytes, sha, mtime) in val[key]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -181,28 +176,37 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
                 if abs.is_absolute()
                     && let Ok(canon) = fs::canonicalize(&abs)
                 {
-                    cache.push((canon, bytes, sha.to_owned(), prov_mtime));
+                    cache.push((canon, bytes, sha.to_owned(), mtime));
                 }
             }
         }
         // `<p>.prov.json` lists `p` as its first output, but under the path its own run used
         // (e.g. relative `-o x.pidx`); without this, every align re-hashes the 10 GB index.
-        if let Some((path, bytes, sha)) = val["outputs"].get(0).and_then(prov_item)
+        if let Some((path, bytes, sha, mtime)) = val["outputs"].get(0).and_then(prov_item)
             && Path::new(path).file_name() == p.file_name()
             && let Ok(canon) = fs::canonicalize(p)
         {
-            cache.push((canon, bytes, sha.to_owned(), prov_mtime));
+            cache.push((canon, bytes, sha.to_owned(), mtime));
         }
     }
     cache
 }
 
-fn prov_item(item: &Value) -> Option<(&str, u64, &str)> {
+/// `(path, bytes, sha256, mtime)`; `None` for an entry of an older sidecar without `mtime_ns`,
+/// whose file may have been replaced since (it is hashed again).
+fn prov_item(item: &Value) -> Option<(&str, u64, &str, SystemTime)> {
     Some((
         item["path"].as_str()?,
         item["bytes"].as_u64()?,
         item["sha256"].as_str()?,
+        UNIX_EPOCH.checked_add(Duration::from_nanos(item["mtime_ns"].as_u64()?))?,
     ))
+}
+
+fn digest_json(path: &Path, sha: &str, bytes: u64, mtime: Option<SystemTime>) -> Value {
+    let since = mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let ns = since.and_then(|d| u64::try_from(d.as_nanos()).ok());
+    json!({ "path": path.display().to_string(), "sha256": sha, "bytes": bytes, "mtime_ns": ns })
 }
 
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
@@ -220,14 +224,12 @@ fn digest_file(path: &Path, cache: &[DigestEntry]) -> Option<Value> {
     if !meta.file_type().is_file() {
         return None;
     }
-    let path_str = path.display().to_string();
-    if let Ok(mtime) = meta.modified()
+    let mtime = meta.modified().ok(); // before hashing, so a later change is noticed
+    if let Some(mtime) = mtime
         && let Ok(canon) = fs::canonicalize(path)
-        && let Some((_, bytes, sha, _)) = cache
-            .iter()
-            .find(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm)
+        && let Some(e) = (cache.iter()).find(|e| is_cached(e, &canon, meta.len(), mtime))
     {
-        return Some(json!({ "path": path_str, "sha256": sha, "bytes": bytes }));
+        return Some(digest_json(path, &e.2, e.1, Some(mtime)));
     }
     let (sha256, bytes) = match fs::File::open(path)
         .map(RetryIo::new)
@@ -242,11 +244,7 @@ fn digest_file(path: &Path, cache: &[DigestEntry]) -> Option<Value> {
             return None;
         }
     };
-    Some(json!({
-        "path": path_str,
-        "sha256": sha256,
-        "bytes": bytes
-    }))
+    Some(digest_json(path, &sha256, bytes, mtime))
 }
 
 fn read_trimmed_or_unknown(path: &str) -> String {
@@ -300,7 +298,6 @@ fn collect_scheduler_meta() -> Value {
 }
 
 fn collect_pulsar_meta() -> Value {
-    let (git_sha, git_dirty) = detect_git_state();
     let binary_sha256 = std::env::current_exe()
         .ok()
         .and_then(|p| fs::File::open(p).ok())
@@ -309,8 +306,8 @@ fn collect_pulsar_meta() -> Value {
     let cargo_lock_sha256 = sha256_hex(include_bytes!("../../../Cargo.lock"));
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "git_sha": git_sha,
-        "git_dirty": git_dirty,
+        "git_sha": env!("PULSAR_GIT_SHA"), // of the build, not of the user's current directory
+        "git_dirty": env!("PULSAR_GIT_DIRTY") == "true",
         "cargo_lock_sha256": cargo_lock_sha256,
         "rustc_version": env!("PULSAR_RUSTC_VERSION"),
         "rustflags": env!("PULSAR_RUSTFLAGS"),
@@ -500,6 +497,12 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
 mod tests {
     use super::*;
 
+    fn mtime_ns(p: &Path) -> io::Result<u64> {
+        let since = fs::metadata(p)?.modified()?.duration_since(UNIX_EPOCH);
+        let ns = since.map_err(io::Error::other)?.as_nanos();
+        u64::try_from(ns).map_err(io::Error::other)
+    }
+
     #[test]
     fn sha256_reader_matches_sha256_hex_across_chunk_boundaries() {
         for len in [0usize, 3, 55, 56, 64, 65, 65_536, 65_537] {
@@ -595,12 +598,21 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let idx = dir.join("x.pidx");
         fs::write(&idx, b"index")?;
-        let side = json!({ "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "cached" }] });
-        fs::write(dir.join("x.pidx.prov.json"), side.to_string())?;
-        let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(got.map(|v| v["sha256"].clone()), Some(json!("cached")));
-        Ok(())
+        let sha = |mtime_ns: Value| -> io::Result<Option<Value>> {
+            let out =
+                json!({ "path": "x.pidx", "bytes": 5, "sha256": "cached", "mtime_ns": mtime_ns });
+            let side = json!({ "outputs": [out] });
+            fs::write(dir.join("x.pidx.prov.json"), side.to_string())?;
+            let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
+            Ok(got.map(|v| v["sha256"].clone()))
+        };
+        let (now, real) = (mtime_ns(&idx)?, Some(json!(sha256_hex(b"index"))));
+        assert_eq!(sha(json!(now))?, Some(json!("cached")));
+        // IO-7: a same-size file with an older mtime (`mv`, `cp -p`) is not the one hashed then;
+        // an older sidecar does not say which one it hashed.
+        assert_eq!(sha(json!(now + 1))?, real);
+        assert_eq!(sha(Value::Null)?, real);
+        fs::remove_dir_all(&dir)
     }
 
     /// #350: a foreign sidecar's relative `ref.fa` (written from dir A) must not supply the
@@ -615,8 +627,8 @@ mod tests {
         fs::write(a.join("ref.fa"), b">c\nACGT\n")?;
         fs::write(a.join("x.pidx"), b"index")?;
         let side = json!({
-            "inputs": [{ "path": "ref.fa", "bytes": 8, "sha256": "a-cached" }],
-            "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "idx" }]
+            "inputs": [{ "path": "ref.fa", "bytes": 8, "sha256": "a-cached", "mtime_ns": mtime_ns(&a.join("ref.fa"))? }],
+            "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "idx", "mtime_ns": mtime_ns(&a.join("x.pidx"))? }]
         });
         fs::write(a.join("x.pidx.prov.json"), side.to_string())?;
         // Process-wide cwd change: safe only under nextest (one process per test), not `cargo test` threads.

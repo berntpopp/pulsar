@@ -15,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/index");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
+    println!("cargo:rerun-if-changed=../../crates"); // an edited source makes the build dirty
 
     let git_sha = run_cmd("git", &["rev-parse", "--short=12", "HEAD"])
         .filter(|s| !s.is_empty())
