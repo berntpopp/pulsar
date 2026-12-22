@@ -3,6 +3,7 @@
 mod binning;
 mod dense_index;
 mod probe;
+mod realign_cascade;
 
 use pulsar_core::aligner::{
     AlignConfig, FragmentLocus, IndexContig, IndexSnp, PairedStreamState, VariantSplicedIndex,

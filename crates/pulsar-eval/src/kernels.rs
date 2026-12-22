@@ -2,5 +2,8 @@
 
 pub mod binning;
 pub mod bucket_index;
+mod myers_simd;
 pub mod probe_simd;
+pub mod realign_cascade;
 pub mod sort_key;
+mod tier0_simd;

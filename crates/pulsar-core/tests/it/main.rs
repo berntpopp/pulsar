@@ -130,51 +130,6 @@ fn new_chain_bloom_panics_above_24bit_limit() {
 }
 
 #[test]
-fn fuzz_ed_cascade_and_single_query_match_scalar_oracle() {
-    use pulsar_core::realign::{
-        BucketReadQuery, SplicedLocusTemplate, verify_bucket_cascade,
-        verify_read_banded_edit_oracle, verify_single_query,
-    };
-
-    let mut seed = 12_345u64;
-    let mut rnd = |n: usize| {
-        seed = seed
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        usize::try_from((seed >> 33) % (n as u64)).unwrap_or(0)
-    };
-    let (mut bad_single, mut bad_casc) = (0usize, 0usize);
-    for _ in 0..20_000 {
-        let tpl_seq: Vec<u8> = (0..320).map(|_| b"ACGT"[rnd(4)]).collect();
-        let tpl = SplicedLocusTemplate::from_ref_alt_ascii(&tpl_seq, &tpl_seq);
-        let rlen = 60 + rnd(130);
-        let st = 12 + rnd(320 - rlen - 24);
-        let mut read = tpl_seq[st..st + rlen].to_vec();
-        for _ in 0..rnd(6) {
-            let pos = rnd(read.len());
-            match rnd(3) {
-                0 => read[pos] = b"ACGT"[rnd(4)],
-                1 => {
-                    read.remove(pos);
-                }
-                _ => read.insert(pos, b"ACGT"[rnd(4)]),
-            }
-        }
-        read.truncate(192);
-        let query = BucketReadQuery {
-            read: PackedRead2Bit::from_ascii(&read, &vec![b'I'; read.len()]),
-            stagger_offset: u16::try_from(st).unwrap_or(0),
-        };
-        let ora = verify_read_banded_edit_oracle(&tpl, &query, 10);
-        let ed_s = verify_single_query(&tpl, &query, 2, 10).edit_distance;
-        let ed_c = verify_bucket_cascade(&tpl, &[query; 8], 2, 10)[0].edit_distance;
-        bad_single += usize::from(ed_s != ora && !(ora > 10 && ed_s > 10));
-        bad_casc += usize::from(ed_c != ora && !(ora > 10 && ed_c > 10));
-    }
-    assert_eq!((bad_single, bad_casc), (0, 0));
-}
-
-#[test]
 fn spliced_mate_ase_dedup_ref_h2_tag_and_dup_cache() {
     use pulsar_core::aligner::{
         AlignConfig, IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex, align_pair_mates,
