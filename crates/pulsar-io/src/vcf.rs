@@ -604,10 +604,11 @@ fn resolve_sv_bounds(
     let after = pos_0b.saturating_add(1);
     let ref_end = pos_0b.saturating_add(ref_bytes.len().max(1) as u32);
     let end_0b = match (info.sv_type, info.end_1b, info.sv_len) {
-        (SvType::Ins, ..) | (SvType::None, None, _) => ref_end,
-        (_, Some(end), _) => end.max(after),
-        (_, None, Some(len)) => after.saturating_add(len.unsigned_abs()),
-        (_, None, None) => ref_end,
+        (ty, Some(end), _) if ty != SvType::Ins => end.max(after),
+        (SvType::Del | SvType::Dup | SvType::Inv, None, Some(len)) => {
+            after.saturating_add(len.unsigned_abs())
+        }
+        _ => ref_end,
     };
     let sv_len = info.sv_len.unwrap_or_else(|| {
         let span = end_0b.saturating_sub(after) as i32;
