@@ -68,6 +68,8 @@ struct Placed {
     penalty: u8,
     /// Diagonal of the last read piece.
     diag_end: i32,
+    /// Score of aligned bases that are clipped only because a mate holds [`MAX_MATE_SPANS`] blocks.
+    forced_clip: u8,
 }
 
 pub(crate) fn verify_virtual_candidate(
@@ -95,17 +97,18 @@ pub(crate) fn verify_virtual_candidate(
     // A read over more exons than a mate can hold is aligned on its best-covered stretch.
     let full_ok = on_template && cap_blocks(&win.segments, diag, (0, m)) == (0, m);
     if full_ok && is_fast_tier0_hit(err_words, total_errs, m, cfg.fast_subs_for_len(read.len)) {
-        return build_ungapped(&ctx, diag, (0, m), &words);
+        return build_ungapped(&ctx, diag, ((0, m), (0, m)), &words);
     }
     let mut best: Option<MateAlignment> = None;
     let non_lq = count_range_ones(&read.hq_mask, 0, m);
     let core = find_xdrop_core(err_words, &read.hq_mask, m, usize::from(anchor_r));
-    let (l, r) = cap_blocks(&win.segments, diag, core);
-    let (l, r) = drop_clipped_stubs(&ctx, (diag, diag), (l, r));
+    let capped = cap_blocks(&win.segments, diag, core);
+    let (l, r) = drop_clipped_stubs(&ctx, (diag, diag), capped);
+    let aligned = if capped == core { (l, r) } else { core };
     if r > l && (r - l) >= 28 && (r - l) * 2 >= non_lq {
         let core_ed = count_range_ones(err_words, l, r);
         if ((l, r) == (0, m) || core_ed * 8 <= (r - l))
-            && let Some(c) = build_ungapped(&ctx, diag, (l, r), &words)
+            && let Some(c) = build_ungapped(&ctx, diag, ((l, r), aligned), &words)
         {
             update_best_mate(&mut best, c);
         }
@@ -116,7 +119,7 @@ pub(crate) fn verify_virtual_candidate(
     if diag >= -12 && diag + i32::from(read.len) <= tpl_len_i + 12 {
         if full_ok
             && total_errs <= usize::from(cfg.max_edits_for_len(read.len))
-            && let Some(c) = build_ungapped(&ctx, diag, (0, m), &words)
+            && let Some(c) = build_ungapped(&ctx, diag, ((0, m), (0, m)), &words)
         {
             update_best_mate(&mut best, c);
         }
@@ -165,18 +168,26 @@ fn cap_blocks(segs: &[TemplateExonSeg], diag: i32, range: (usize, usize)) -> (us
         .unwrap_or(range)
 }
 
+/// Build the ungapped alignment of `range`, a part of the `aligned` range that a mate can hold. The
+/// aligned bases beyond it are clipped and scored as a clip, but they are no reason to reject the
+/// read: against the edit budget only their mismatches count.
 fn build_ungapped(
     ctx: &VirtualCtx<'_>,
     diag: i32,
-    range: (usize, usize),
+    (range, aligned): ((usize, usize), (usize, usize)),
     words: &DiffWords,
 ) -> Option<MateAlignment> {
+    let cost = |(l, r): (usize, usize)| {
+        let subs = u8::try_from(count_range_ones(&words.0, l, r)).unwrap_or(u8::MAX);
+        score_with_softclip(ctx.read, l, r, subs).0
+    };
     let placed = Placed {
         range,
         diag,
         subs: count_range_ones(&words.0, range.0, range.1),
         alts: count_range_ones(&words.1, range.0, range.1),
         diag_end: diag,
+        forced_clip: cost(range).saturating_sub(cost(aligned)),
         ..Placed::default()
     };
     project_placed(ctx, RealignTier::Tier0HammingVcf, &placed)
@@ -536,7 +547,8 @@ fn project_placed(
     let (score, clip) = score_with_softclip(ctx.read, l, r, base);
     (mate.edit_distance, mate.soft_clipped) = (score, u16::from(clip));
     mate.core_edits = subs.saturating_add(placed.indel_bp);
-    (mate.edit_distance <= ctx.cfg.max_edits_for_len(ctx.read.len)).then_some(mate)
+    (score.saturating_sub(placed.forced_clip) <= ctx.cfg.max_edits_for_len(ctx.read.len))
+        .then_some(mate)
 }
 
 /// Write the blocks and junctions of template range `[q_s, q_e)` minus the skipped `cuts` into
