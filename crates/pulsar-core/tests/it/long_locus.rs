@@ -1,0 +1,144 @@
+//! Long reads of genes wider than one chaining window, and of tandem paralogs next to each other.
+use crate::aligner_long::idx;
+use pulsar_core::aligner::{AlignConfig, LongReadAlignment, align_long_read};
+use pulsar_core::splicing::SpliceStrand;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+fn dna(rng: &mut ChaCha8Rng, n: usize) -> Vec<u8> {
+    (0..n).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect()
+}
+
+/// Substitutions, deletions, and insertions at `per_mille` in total.
+pub(crate) fn noisy(rng: &mut ChaCha8Rng, seq: &[u8], per_mille: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len());
+    for &b in seq {
+        match rng.gen_range(0..1_000) {
+            x if x >= per_mille => out.push(b),
+            x if x % 3 == 0 => out.push(b"CGTA"[usize::from((b >> 1) & 3)]),
+            x if x % 3 == 1 => {}
+            _ => out.extend([b, b"ACGT"[rng.gen_range(0..4)]]),
+        }
+    }
+    out
+}
+
+fn revcomp(seq: &[u8]) -> Vec<u8> {
+    let comp = |&b: &u8| match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'A',
+    };
+    seq.iter().rev().map(comp).collect()
+}
+
+fn transcript(genome: &[u8], exons: &[(u32, u32)]) -> Vec<u8> {
+    exons
+        .iter()
+        .flat_map(|&(s, e)| &genome[s as usize..e as usize])
+        .copied()
+        .collect()
+}
+
+fn plant_introns(genome: &mut [u8], exons: &[(u32, u32)]) {
+    for w in exons.windows(2) {
+        let (d, a) = (w[0].1 as usize, w[1].0 as usize);
+        genome[d..d + 2].copy_from_slice(b"GT");
+        genome[a - 2..a].copy_from_slice(b"AG");
+    }
+}
+
+fn introns_found(aln: &LongReadAlignment, exons: &[(u32, u32)]) -> usize {
+    let hit = |d: u32, a: u32| {
+        let near = |x: u32, y: u32| x.abs_diff(y) <= 6;
+        let mut js = aln.junctions.iter();
+        js.any(|j| near(j.donor_pos, d) && near(j.acceptor_pos, a))
+    };
+    exons.windows(2).filter(|w| hit(w[0].1, w[1].0)).count()
+}
+
+/// LR-1: the exons of a gene over 0.5, 1, and 2 Mb end up in one alignment, with and without
+/// annotation, on both strands. Before, only those inside one ~500 kb window did.
+#[test]
+fn genes_wider_than_the_locus_window_align_end_to_end() {
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    for step in [26_000u32, 52_000, 105_000] {
+        let span = step * 19;
+        let exons: Vec<(u32, u32)> = (0..20)
+            .map(|i| (20_000 + i * step, 20_200 + i * step))
+            .collect();
+        let mut genome = dna(&mut rng, span as usize + 50_000);
+        plant_introns(&mut genome, &exons);
+        let tx = transcript(&genome, &exons);
+        for gtf in [true, false] {
+            let txs = if gtf { vec![exons.clone()] } else { Vec::new() };
+            let index = idx(&genome, &txs, SpliceStrand::Forward);
+            for (per_mille, rc) in [(0, false), (0, true), (40, false), (40, true)] {
+                let mut read = noisy(&mut rng, &tx, per_mille);
+                if rc {
+                    read = revcomp(&read);
+                }
+                let aln = align_long_read(&index, &read, &AlignConfig::default());
+                let case = (span, gtf, per_mille, rc);
+                assert!(aln.is_some(), "{case:?}");
+                let Some(aln) = aln else { return };
+                let aligned = (aln.q_end - aln.q_start) as usize;
+                assert!(aligned * 100 >= read.len() * 97, "{case:?}: {aligned}");
+                let found = introns_found(&aln, &exons);
+                // A noisy exon without any seed is lost, with its two introns, in a gene of any width.
+                let want = if per_mille == 0 { 19 } else { 15 };
+                assert!(found >= want, "{case:?}: {found}");
+                assert_eq!(aln.mapq, 60, "{case:?}");
+            }
+        }
+    }
+}
+
+/// The wider reach must not join tandem paralogs: reads of any copy, also with a tail that aligns
+/// nowhere or that lacks an exon its neighbour has, stay inside that copy.
+#[test]
+fn window_growth_does_not_bridge_tandem_paralogs() {
+    let mut rng = ChaCha8Rng::seed_from_u64(9);
+    let unit: Vec<Vec<u8>> = (0..8).map(|_| dna(&mut rng, 180)).collect();
+    let starts = [20_000u32, 160_000, 420_000, 760_000];
+    let mut genome = dna(&mut rng, 900_000);
+    let copies: Vec<Vec<(u32, u32)>> = starts
+        .iter()
+        .map(|&s| {
+            (0..8)
+                .map(|i| (s + i * 3_000, s + i * 3_000 + 180))
+                .collect()
+        })
+        .collect();
+    for copy in &copies {
+        for (exon, seq) in copy.iter().zip(&unit) {
+            let diverged = seq.iter().map(|&b| {
+                let hit = rng.gen_range(0..100) < 4;
+                if hit {
+                    b"CGTA"[usize::from((b >> 1) & 3)]
+                } else {
+                    b
+                }
+            });
+            let diverged: Vec<u8> = diverged.collect();
+            genome[exon.0 as usize..exon.1 as usize].copy_from_slice(&diverged);
+        }
+        plant_introns(&mut genome, copy);
+    }
+    for gtf in [true, false] {
+        let txs = if gtf { copies.clone() } else { Vec::new() };
+        let index = idx(&genome, &txs, SpliceStrand::Forward);
+        for copy in &copies {
+            let (lo, hi) = (copy[0].0, copy[7].1);
+            for (per_mille, tail, skip) in [(0, 0, 8), (40, 0, 8), (10, 300, 8), (10, 0, 5)] {
+                let kept: Vec<_> = (0..8).filter(|&i| i != skip).map(|i| copy[i]).collect();
+                let mut read = noisy(&mut rng, &transcript(&genome, &kept), per_mille);
+                read.extend(dna(&mut rng, tail));
+                let aln = align_long_read(&index, &read, &AlignConfig::default());
+                let inside = aln.is_some_and(|a| a.start + 50 >= lo && a.end <= hi + 50);
+                assert!(inside, "gtf {gtf} copy {lo} {per_mille} {tail} {skip}");
+            }
+        }
+    }
+}

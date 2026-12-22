@@ -10,17 +10,16 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, extract_locus_anchors};
-use crate::aligner_long_cand::{chain_candidate, extend_candidate_loci, rechain_precise};
-use crate::aligner_long_chain::LongAnchor;
+use crate::aligner_long::{LongReadAlignment, OrientedSeedHit};
+use crate::aligner_long_cand::{chain_candidate, rechain_precise};
 use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, orient_seq, poly_tail_bounds,
     populate_long_alignment_cigar,
 };
+use crate::aligner_long_locus::{
+    Cand, Locus, chain_locus, drop_shared_exon_runner_ups, extend_candidate_loci,
+};
 
-type Cand = (LongReadAlignment, Vec<LongAnchor>);
-/// Candidate locus window `(chrom, is_rc, lo, hi)`.
-pub(crate) type Locus = (u8, bool, u32, u32);
 /// Largest edit advantage credited to `MAPQ` (2 x 30 = the `MAPQ` cap of 60).
 const MAX_EDIT_GAP: u64 = 30;
 
@@ -85,22 +84,27 @@ pub(crate) fn blind_proposal(
 ) -> Option<Alt> {
     let mut neutral = *cfg;
     neutral.junction.neutral_rank = true;
-    let ranked = all
-        .iter()
-        .filter_map(|&(c, r, lo, hi)| {
-            let anchors = extract_locus_anchors(&blind, (c, r), (lo, hi));
-            let x = chain_candidate(
-                index,
-                oriented[usize::from(r)],
-                &anchors,
-                (c, r, false),
-                &neutral,
-            )?;
-            let s = x.chain_score;
-            Some(((x, anchors), s))
-        })
-        .collect();
-    top_with_runner_up(ranked)
+    let mut ranked: Vec<Cand> = Vec::with_capacity(all.len());
+    for window in all {
+        let read = oriented[usize::from(window.1)];
+        ranked.extend(chain_locus(
+            index,
+            read,
+            (&blind, window),
+            &ranked,
+            &neutral,
+        ));
+    }
+    drop_shared_exon_runner_ups(&mut ranked);
+    top_with_runner_up(
+        ranked
+            .into_iter()
+            .map(|c| {
+                let s = c.0.chain_score;
+                (c, s)
+            })
+            .collect(),
+    )
 }
 
 /// `true` when [`annotated_proposal`] can propose: `neutral_rank`, two or more candidates, and
@@ -319,6 +323,7 @@ fn arbitrate_others(
 mod tests {
     use super::*;
     use crate::aligner::IndexContig;
+    use crate::aligner_long_chain::LongAnchor;
     use crate::splicing::AlignedSpan;
 
     fn make_cand(start: u32, end: u32, score: i32, is_rc: bool) -> Cand {

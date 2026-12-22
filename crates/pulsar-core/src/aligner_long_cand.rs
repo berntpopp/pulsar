@@ -13,65 +13,11 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{LongReadAlignment, OrientedSeedHit, tidy_locus_anchors};
+use crate::aligner_long::{LongReadAlignment, tidy_locus_anchors};
 use crate::aligner_long_chain::{LongAnchor, chain_locus_anchors};
 use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
 use crate::aligner_long_rescue::rescue_terminal_splices;
 use crate::aligner_long_seed::BASE2_LUT;
-
-const LOCUS_BIN_SHIFT: u32 = 14; // 16,384 bp exon-cluster density bin
-
-type LocusBinKey = (u8, bool, u32);
-type LocusBinVal = (u32, u32, u32, u32);
-
-/// Up to 6 candidate loci `(chrom, is_rc, lo, hi)`: 16 kb density bins ranked by read-distinct seed
-/// votes (transcript-window seeds count twice), padded by half the max intron.
-pub(crate) fn top_candidate_loci(
-    hits: &[OrientedSeedHit],
-    max_intron_len: u32,
-) -> Vec<(u8, bool, u32, u32)> {
-    extend_candidate_loci(Vec::new(), hits, max_intron_len)
-}
-
-/// Append to `out` up to 6 [`top_candidate_loci`] of `hits` whose unpadded extent no window of `out`
-/// already contains (a 16 kb bin shift of a known locus is not a new locus).
-pub(crate) fn extend_candidate_loci(
-    mut out: Vec<(u8, bool, u32, u32)>,
-    hits: &[OrientedSeedHit],
-    max_intron_len: u32,
-) -> Vec<(u8, bool, u32, u32)> {
-    let mut bins: FxHashMap<LocusBinKey, LocusBinVal> = FxHashMap::default();
-    for h in hits {
-        let (g, r_bin) = (h.anchor.g_pos, (h.anchor.r_pos >> 3).max(1));
-        let b0 = g >> LOCUS_BIN_SHIFT;
-        for b in [b0.saturating_sub(1), b0] {
-            let e = bins.entry((h.chrom_id, h.is_rc, b)).or_insert((0, g, g, 0));
-            (e.1, e.2) = (e.1.min(g), e.2.max(g));
-            if e.3 != r_bin {
-                (e.0, e.3) = (e.0 + if h.anchor.is_vwin { 2 } else { 1 }, r_bin);
-            }
-        }
-    }
-    let mut ranked: Vec<(LocusBinKey, LocusBinVal)> = bins.into_iter().collect();
-    ranked.sort_unstable_by_key(|&((cid, is_rc, b), (votes, min_g, _, _))| {
-        (Reverse(votes), cid, is_rc, min_g, b)
-    });
-    let pad = max_intron_len >> 1;
-    let cap = out.len() + 6;
-    for ((cid, is_rc, _), (_, min_g, max_g, _)) in ranked {
-        let (lo, hi) = (min_g.saturating_sub(pad), max_g.saturating_add(pad));
-        if !out
-            .iter()
-            .any(|&(c, r, l, h)| c == cid && r == is_rc && min_g >= l && max_g <= h)
-        {
-            out.push((cid, is_rc, lo, hi));
-            if out.len() >= cap {
-                break;
-            }
-        }
-    }
-    out
-}
 
 /// Minimum aligned query span (bp) of a whole-genome primary alignment.
 pub(crate) const MIN_WG_ALIGNED_QUERY: u32 = 40;
@@ -451,32 +397,6 @@ fn merge_diagonal_runs(hits: &mut [(i64, u32, u32)]) -> Vec<(i64, LongAnchor)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hit(g_pos: u32) -> OrientedSeedHit {
-        let anchor = LongAnchor {
-            r_pos: g_pos % 1_000,
-            g_pos,
-            is_vwin: false,
-            len: 21,
-        };
-        OrientedSeedHit {
-            chrom_id: 0,
-            is_rc: false,
-            anchor,
-        }
-    }
-
-    /// Re-review #3: a locus already proposed (padded window around `15_000..18_000`) is not re-added
-    /// when its seeds reach 1 kb further, past a 16 kb bin boundary (unpadded extent inside the
-    /// window); a padded-window containment test re-added it and tied the locus with itself.
-    #[test]
-    fn extend_candidate_loci_skips_a_bin_shifted_known_locus() {
-        let known = vec![(0u8, false, 15_000 - 1_000, 18_000 + 1_000)];
-        let hits: Vec<OrientedSeedHit> = (15_200..18_800).step_by(100).map(hit).collect();
-        assert_eq!(extend_candidate_loci(known.clone(), &hits, 2_000), known);
-        let far: Vec<OrientedSeedHit> = (40_000..41_000).step_by(100).map(hit).collect();
-        assert_eq!(extend_candidate_loci(known.clone(), &far, 2_000).len(), 2);
-    }
 
     fn pseudo_genome(n: usize) -> Vec<u8> {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
