@@ -153,7 +153,7 @@ fn site_only_warning(vcf: &Path, phasing: &[(u8, ContigHetPhasing)]) -> Option<S
     let n: usize = phasing.iter().map(|(_, p)| p.ungenotyped.len()).sum();
     (n > 0).then(|| {
         format!(
-            "warning: VCF {}: {n} SNP sites have no genotype column; they are aligned to as known \
+            "warning: VCF {}: {n} SNP sites have no genotype of the sample; they are aligned to as known \
              variants, but give no allele-specific expression (it needs known heterozygous sites)",
             vcf.display()
         )
@@ -316,6 +316,14 @@ mod tests {
         );
         assert!(het.0 + het.1 >= 35 && het.0.abs_diff(het.1) > 10, "{het:?}");
         assert_eq!(mates, het_mates);
+        for (name, columns, fields) in [
+            ("nocall", "\tFORMAT\tS", "\tGT\t./."),
+            ("nogt", "\tFORMAT\tS", "\tDP\t9"),
+            ("nosample", "\tFORMAT", "\tGT"),
+        ] {
+            let got = gene_ase(name, &format!("{site}{columns}"), &format!("{row}{fields}"));
+            assert_eq!(got, (none, mates.clone()), "{name}");
+        }
     }
 
     #[test]

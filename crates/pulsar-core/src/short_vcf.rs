@@ -7,7 +7,7 @@ use crate::short_vcf_indel::{
     MateIndels, SrIndelKey, extract_mate_indels, flag_chrom_rna_editing, record_pair_indels,
 };
 use crate::short_vcf_span::{
-    MateEvidence, SpanDelta, SpanningDepth, TrustedSpans, distinguishing_span,
+    Carriers, MateEvidence, SpanDelta, SpanningDepth, TrustedSpans, indel_ref_depth,
 };
 use crate::splicing::AlignedSpan;
 use rayon::prelude::*;
@@ -148,8 +148,8 @@ pub struct ShortReadVcfAccumulator {
     ref_deltas: PosSums<i32>,
     /// Fragments that can tell REF from an indel, by position (see [`crate::short_vcf_span`]).
     span_deltas: PosSums<SpanDelta>,
-    /// Left-normalized CIGAR indels (`#380`): `(alt_fragments, those counted in span_deltas)`.
-    indel_counts: BTreeMap<SrIndelKey, (u32, i32)>,
+    /// Left-normalized CIGAR indels (`#380`).
+    indel_counts: BTreeMap<SrIndelKey, Carriers>,
     cfg: ShortVcfConfig,
 }
 impl ShortReadVcfAccumulator {
@@ -233,25 +233,19 @@ impl ShortReadVcfAccumulator {
             self.collect_mate_bases(chroms, m, (r2, q2), (&mut b2, &mut indels[1]))
         });
         let (s1, s2) = (&b1[..n1], &b2[..n2]);
-        let ref1 = chroms
-            .get(usize::from(cid1))
-            .map_or(&[][..], |c| c.ref_seq.as_slice());
-        let ref2 = chroms
-            .get(usize::from(cid2))
-            .map_or(&[][..], |c| c.ref_seq.as_slice());
-        let evidence = |mate, bases, indels, ref_seq| MateEvidence {
+        let (chr1, chr2) = (chroms.get(usize::from(cid1)), chroms.get(usize::from(cid2)));
+        let ref1 = chr1.map_or(&[][..], |c| c.ref_seq.as_slice());
+        let ref2 = chr2.map_or(&[][..], |c| c.ref_seq.as_slice());
+        let evidence = |mate, bases, indels, chr| MateEvidence {
             mate,
             bases,
             indels,
-            ref_seq,
+            chr,
         };
-        self.count_indel_evidence(
-            chroms,
-            [
-                evidence(m1, s1, &indels[0], ref1),
-                evidence(m2, s2, &indels[1], ref2),
-            ],
-        );
+        self.count_indel_evidence([
+            evidence(m1, s1, &indels[0], chr1),
+            evidence(m2, s2, &indels[1], chr2),
+        ]);
         let overlap = cid1 == cid2
             && !s1.is_empty()
             && !s2.is_empty()
@@ -280,17 +274,12 @@ impl ShortReadVcfAccumulator {
         self.flush_run(cid1, run);
     }
     /// Count the fragment's indels, and where it can tell REF from one.
-    fn count_indel_evidence(&mut self, chroms: &[IndexedChrom], mates: [MateEvidence<'_>; 2]) {
-        let spans = TrustedSpans::of_pair(mates, self.cfg.sj_margin);
+    fn count_indel_evidence(&mut self, mates: [MateEvidence<'_>; 2]) {
+        let spans = TrustedSpans::of_pair(mates);
         for (cid, frag) in &spans {
             frag.add_to(*cid, &mut self.span_deltas);
         }
-        record_pair_indels(
-            &mut self.indel_counts,
-            mates.map(|m| &m.indels.keys[..]),
-            chroms,
-            &spans,
-        );
+        record_pair_indels(&mut self.indel_counts, &mates, &spans);
     }
     fn count_mate_bases(&mut self, cid: u8, ref_seq: &[u8], bases: &[(u32, u8, u8)]) {
         let mut run = None;
@@ -381,9 +370,8 @@ impl ShortReadVcfAccumulator {
         self.site_counts.merge(&other.site_counts);
         self.ref_deltas.merge(&other.ref_deltas);
         self.span_deltas.merge(&other.span_deltas);
-        for (k, (a, ov)) in other.indel_counts {
-            let e = self.indel_counts.entry(k).or_insert((0, 0));
-            (e.0, e.1) = (e.0 + a, e.1 + ov);
+        for (k, carriers) in other.indel_counts {
+            self.indel_counts.entry(k).or_default().merge(carriers);
         }
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
@@ -463,23 +451,15 @@ impl ShortReadVcfAccumulator {
             let counts = sites.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
             out.extend(self.record_at(chroms, ((c8, pos), target), (counts, ref_depth), cfg));
             let mut keys = Vec::new();
-            while let Some((k, &cnts)) = indels.next_if(|(k, _)| k.1 == pos) {
-                keys.push((k, cnts));
+            while let Some((k, carriers)) = indels.next_if(|(k, _)| k.1 == pos) {
+                keys.push((k, carriers));
             }
             if !keys.is_empty() {
-                keys.sort_by_key(|(_, c)| core::cmp::Reverse(c.0)); // stable: key order on ties
+                keys.sort_by_key(|(_, c)| core::cmp::Reverse(c.fragments)); // stable: key order on ties
                 let seq = chroms.get(cid).map_or(&[][..], |c| c.ref_seq.as_slice());
-                let top = keys
-                    .iter()
-                    .take(2)
-                    .map(|(k, _)| distinguishing_span(seq, k));
-                let span = top.fold((0, 0), |a, b| (b.0, b.1.max(a.1)));
                 let coverage = ref_depth + counts.iter().copied().map(i64::from).sum::<i64>();
-                out.extend(build_indel_site(
-                    &keys,
-                    (spanning.over(span), coverage),
-                    cfg,
-                ));
+                let ref_c = indel_ref_depth(&mut spanning, seq, &keys);
+                out.extend(build_indel_site(&keys, ref_c, coverage, cfg));
             }
         }
         if let Some(chr) = chroms.get(cid) {

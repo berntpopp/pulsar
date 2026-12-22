@@ -2,7 +2,8 @@
 //! observations, and a site with a clear ALT is always written (QR1, QR2, QR5).
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexedChrom, MateAlignment, PairedStreamState, VariantSplicedIndex,
+    AlignConfig, IndexContig, IndexSnp, IndexedChrom, MateAlignment, PairedStreamState,
+    VariantSplicedIndex,
 };
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
@@ -282,4 +283,207 @@ fn hom_snv_with_a_minor_third_base_never_vanishes() {
         assert_eq!(rows[0][3], if gq < 20 { "LowGQ" } else { "PASS" });
         assert!(gt == "1/1" || gq < 20, "{n}+{third}: confident {gt}");
     }
+}
+
+/// Hand-built 80-base mates over a 400-base reference: `(alignment, sequence, how many)`.
+type Mates = Vec<(MateAlignment, Vec<u8>, usize)>;
+
+/// A mate without an indel at `start`, or one that carries `gap` deleted or the `ins` inserted bases
+/// from its base `at` on.
+#[expect(clippy::cast_possible_truncation, reason = "80-base mates")]
+fn gapped(refs: &[u8], start: u32, at: u16, gap: i8, ins: &[u8]) -> (MateAlignment, Vec<u8>) {
+    let (from, del) = (start as usize, usize::from(gap.unsigned_abs()));
+    let (p, n) = (from + usize::from(at), 80 - usize::from(at) - ins.len());
+    let seq = [&refs[from..p], ins, &refs[p + del..p + del + n]].concat();
+    let mut m = MateAlignment::single_span(
+        (0, false, RealignTier::Tier0HammingVcf),
+        (1, 1, 1, 0),
+        (0, 80),
+        AlignedSpan::new(start, start + (p + del + n - from) as u32, 80),
+    );
+    if del + ins.len() > 0 {
+        (m.indel_r_pos, m.indel_delta) = (at, gap - ins.len() as i8);
+    }
+    (m, seq)
+}
+
+/// `[FILTER, GT, AD, GQ, PL]` of the indel rows of `mates`.
+fn indel_rows(refs: &[u8], snps: &[IndexSnp], mates: &Mates) -> Vec<[String; 5]> {
+    let (name, seq) = ("c1".into(), refs.to_vec());
+    let index = VariantSplicedIndex::build(&[IndexContig { name, seq }], snps, &[]);
+    let mut acc = ShortReadVcfAccumulator::new();
+    let q = [b'I'; 80];
+    for (m, seq, n) in mates {
+        let r = PackedRead2Bit::from_ascii(seq, &q);
+        for _ in 0..*n {
+            acc.observe_mate(&index.chroms, m, &r, &q);
+        }
+    }
+    let calls = acc.finish(&index.chroms, &ShortVcfConfig::default());
+    let vcf = format_short_read_vcf(&calls, &[("c1".into(), refs.len())], "S");
+    (vcf.lines().filter(|l| !l.starts_with('#')))
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|f| f[3].len() > 1 || f[4].len() > 1)
+        .map(|f| {
+            let s: Vec<&str> = f[9].split(':').collect();
+            [f[6], s[0], s[2], s[3], s[4]].map(String::from)
+        })
+        .collect()
+}
+
+/// 400 random bases with `at` written over them from 120 on.
+fn reference(at: &[u8]) -> Vec<u8> {
+    let mut refs = random(&mut ChaCha8Rng::seed_from_u64(0x5232), 400);
+    refs[120..120 + at.len()].copy_from_slice(at);
+    refs
+}
+
+fn call(rows: &[[String; 5]]) -> Vec<[&str; 3]> {
+    rows.iter().map(|r| [&r[0][..], &r[1], &r[2]]).collect()
+}
+
+/// R2Q-1: depth and carriers are counted over the same span, that of the allele itself. One read
+/// with a slipped repeat unit, whose allele only reads over the whole repeat can tell from REF, does
+/// not take the REF fragments away.
+#[test]
+fn a_stray_read_does_not_define_the_span() {
+    let refs = reference(&[b"GG", &b"CA".repeat(20)[..], b"TT"].concat());
+    let mates = |stray: usize| -> Mates {
+        let (reference, r) = gapped(&refs, 80, 0, 0, b"");
+        let (ins, i) = gapped(&refs, 82, 40, 0, b"TGT");
+        let (slip, s) = gapped(&refs, 82, 40, 0, b"CA");
+        vec![(reference, r, 15), (ins, i, 15), (slip, s, stray)]
+    };
+    for stray in [0, 1, 2] {
+        let rows = indel_rows(&refs, &[], &mates(stray));
+        assert_eq!(call(&rows), [["PASS", "0/1", "15,15"]], "{stray}: {rows:?}");
+    }
+}
+
+/// R2Q-1: the other haplotype of a het site can have an indel longer than those reported, as a gap or
+/// a clip. Its reads are evidence against the reported one, not uninformative.
+#[test]
+fn a_haplotype_with_a_long_indel_is_no_missing_one() {
+    let refs = reference(b"GG");
+    let (short, s) = gapped(&refs, 82, 40, 2, b"");
+    let (gap, g) = gapped(&refs, 82, 40, 20, b"");
+    let mut left = gap;
+    (left.indel_r_pos, left.indel_delta) = (0, 0);
+    let mut right = left;
+    (left.r_end, left.spans[0].end) = (40, 122);
+    (right.r_start, right.spans[0].start) = (40, 142);
+    for long in [gap, left] {
+        let rows = indel_rows(
+            &refs,
+            &[],
+            &vec![(short, s.clone(), 14), (long, g.clone(), 14)],
+        );
+        assert_eq!(call(&rows), [["PASS", "0/1", "14,14"]], "{rows:?}");
+    }
+    // Clipped behind the site only, the reads say nothing about it.
+    let rows = indel_rows(&refs, &[], &vec![(short, s, 14), (right, g, 14)]);
+    assert_eq!(call(&rows), [["PASS", "1/1", "0,14"]], "{rows:?}");
+}
+
+/// R2Q-2: reads of a REF haplotype with SNVs every 5 bases span the site, listed in `--vcf` or not.
+#[test]
+fn snvs_do_not_make_a_read_uninformative() {
+    let refs = reference(b"GG");
+    let (short, s) = gapped(&refs, 82, 40, 2, b"");
+    let (plain, mut r) = gapped(&refs, 82, 0, 0, b"");
+    let snps: Vec<IndexSnp> = (125..162)
+        .step_by(5)
+        .map(|p| {
+            let alt_base = other([refs[p], refs[p]]);
+            r[p - 82] = alt_base;
+            let pos_0b = u32::try_from(p).unwrap();
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b,
+                alt_base,
+            }
+        })
+        .collect();
+    let mates = vec![(short, s, 14), (plain, r, 14)];
+    for known in [&snps[..], &[]] {
+        let rows = indel_rows(&refs, known, &mates);
+        assert_eq!(call(&rows), [["PASS", "0/1", "14,14"]], "{rows:?}");
+    }
+}
+
+/// R2Q-3: in an SNV cluster the aligner places gaps in a few reads. They need the share of all
+/// reads at the site that rules out `0/0`; elsewhere that of the informative ones does.
+#[test]
+fn gaps_in_an_snv_cluster_need_a_share_of_all_reads() {
+    let refs = reference(b"GG");
+    let (gap, clean) = gapped(&refs, 82, 40, 2, b"");
+    let mut odd = clean.clone();
+    for p in [10, 20, 60] {
+        odd[p] = other([odd[p], odd[p]]);
+    }
+    let (whole, w) = gapped(&refs, 82, 0, 0, b"");
+    let (ends, e) = gapped(&refs, 45, 0, 0, b"");
+    for (seq, want) in [(clean, 1), (odd, 0)] {
+        let mates = vec![(gap, seq, 4), (whole, w.clone(), 9), (ends, e.clone(), 30)];
+        let rows = indel_rows(&refs, &[], &mates);
+        assert_eq!(rows.len(), want, "{rows:?}");
+    }
+}
+
+/// R2Q-4: no `PASS` below 8 informative fragments, and `GQ` stays the second smallest `PL`.
+#[test]
+fn few_informative_fragments_are_low_gq() {
+    let refs = reference(b"GG");
+    let (gap, g) = gapped(&refs, 82, 40, 2, b"");
+    let (whole, w) = gapped(&refs, 82, 0, 0, b"");
+    let (ends, e) = gapped(&refs, 45, 0, 0, b"");
+    for (alt, reference, filter) in [
+        (7, 0, "LowGQ"),
+        (4, 3, "LowGQ"),
+        (8, 0, "PASS"),
+        (5, 3, "PASS"),
+    ] {
+        let mates = vec![
+            (gap, g.clone(), alt),
+            (whole, w.clone(), reference),
+            (ends, e.clone(), 10),
+        ];
+        let rows = indel_rows(&refs, &[], &mates);
+        assert_eq!(rows.len(), 1, "{alt}+{reference}");
+        assert_eq!(rows[0][0], filter, "{rows:?}");
+        let mut pl: Vec<u32> = rows[0][4].split(',').map(|x| x.parse().unwrap()).collect();
+        pl.sort_unstable();
+        let gq: u32 = rows[0][3].parse().unwrap();
+        assert_eq!(
+            (pl[0], pl[1].min(99), gq < 20),
+            (0, gq, filter == "LowGQ"),
+            "{rows:?}"
+        );
+    }
+}
+
+/// An indel in a repeat that starts at an exon's first base is normalized to the intron base before
+/// it, which no spliced read covers: the reads that go on over the exon start count.
+#[test]
+fn a_repeat_at_the_exon_start_keeps_its_reference_reads() {
+    let mut refs = reference(b"");
+    refs[199..209].copy_from_slice(b"GAAAAAAAAC");
+    let spliced = |del: usize| {
+        let seq = [&refs[60..100], &refs[200 + del..240 + del]].concat();
+        let (mut m, _) = gapped(&refs, 60, 0, 0, b"");
+        (m.span_cnt, m.junc_cnt) = (2, 1);
+        m.spans[0] = AlignedSpan::new(60, 100, 40);
+        m.spans[1] = AlignedSpan::new(200, u32::try_from(240 + del).unwrap(), 40);
+        if del > 0 {
+            (m.indel_r_pos, m.indel_delta) = (47, 1);
+        }
+        (m, seq)
+    };
+    let (plain, p) = spliced(0);
+    let (gap, s) = spliced(1);
+    let het = vec![(plain, p, 14), (gap, s.clone(), 14)];
+    let rows = indel_rows(&refs, &[], &het);
+    assert_eq!(call(&rows), [["PASS", "0/1", "14,14"]], "{rows:?}");
+    let rows = indel_rows(&refs, &[], &vec![(gap, s, 14)]);
+    assert_eq!(call(&rows), [["PASS", "1/1", "0,14"]], "{rows:?}");
 }

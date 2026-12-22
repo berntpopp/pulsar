@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord};
 use crate::short_vcf_indel::SrIndelKey;
+use crate::short_vcf_span::{Carriers, RefDepth};
 use crate::stats::beta_binomial_log_pmf;
 use GenotypeCall::{Het, HetAlt2, HetAlts, HomAlt, HomAlt2, HomRef, Missing};
 
@@ -48,6 +49,22 @@ impl ShortVcfRecord {
             }
         }
         self.is_low_gq = self.gt.is_called() && self.gq < cfg.min_gq;
+    }
+
+    /// Lower `GQ`, and with it the `PL` of the second best genotype, to at most `cap`.
+    fn cap_gq(&mut self, cap: u8) {
+        let second = self.second_alt.as_mut().map(|a| &mut a.pl);
+        let mut pls: Vec<&mut u8> = (self.pl.iter_mut())
+            .chain(second.into_iter().flatten())
+            .collect();
+        pls.sort_unstable();
+        if let Some(least) = pls.get(1).map(|p| **p) {
+            for pl in pls.into_iter().filter(|p| **p == least) {
+                *pl = least.min(cap);
+            }
+        }
+        self.gq = self.gq.min(cap);
+        self.is_low_gq = true;
     }
 
     /// Whether the record is worth a row: enough reads, and `0/0` ruled out with the confidence
@@ -144,33 +161,52 @@ pub(crate) fn triallelic_call(counts: [u32; 3]) -> (GenotypeCall, u8, [u8; 6]) {
 }
 
 /// Genotype the indels `keys` (at least one, by falling ALT count) that share a normalized position
-/// into at most one record, over REF and the two best supported ones. `spanning` is the number of
-/// fragments that can tell REF from those two ([`crate::short_vcf_span`]); those that carry any of
-/// the indels are no REF observation. `coverage` is the high-quality depth at the anchor: the depth
-/// floor asks how well the site is sampled, and `GQ` how much its informative fragments say.
+/// into at most one record, over REF and the two best supported ones. Fragments that carry any of
+/// the indels are no REF observation. `coverage` is the high-quality depth at the anchor; a site
+/// whose informative fragments are fewer than `min_depth` is `LowGQ`.
 pub(crate) fn build_indel_site(
-    keys: &[(&SrIndelKey, (u32, i32))],
-    (spanning, coverage): (i64, i64),
+    keys: &[(&SrIndelKey, &Carriers)],
+    reference: RefDepth,
+    coverage: i64,
     cfg: &ShortVcfConfig,
 ) -> Option<ShortVcfRecord> {
-    let &(k1, (n1, _)) = keys.first()?;
-    let carriers: i64 = keys.iter().map(|(_, c)| i64::from(c.1)).sum();
-    let ref_c = u32::try_from((spanning - carriers).max(0)).unwrap_or(u32::MAX);
-    let dp = (keys.iter()).fold(ref_c, |dp, (_, c)| dp.saturating_add(c.0));
-    let loc = (k1.0, k1.1, *k1.2.first()?, *k1.3.first()?);
-    let call = compute_diploid_genotype_likelihoods(ref_c, n1);
-    let mut rec = ShortVcfRecord::new(loc, (ref_c, n1, dp), call, false);
-    rec.is_low_gq = rec.gq < cfg.min_gq;
-    (rec.ref_allele, rec.alt_allele) = (k1.2.clone(), k1.3.clone());
-    if let Some(&(k2, (n2, _))) = keys.get(1) {
+    let &(k1, c1) = keys.first()?;
+    let n1 = c1.fragments;
+    let record = |ref_c: u32| {
+        let dp = (keys.iter()).fold(ref_c, |dp, (_, c)| dp.saturating_add(c.fragments));
+        let loc = (k1.0, k1.1, *k1.2.first()?, *k1.3.first()?);
+        let call = compute_diploid_genotype_likelihoods(ref_c, n1);
+        let mut rec = ShortVcfRecord::new(loc, (ref_c, n1, dp), call, false);
+        (rec.ref_allele, rec.alt_allele) = (k1.2.clone(), k1.3.clone());
+        rec.is_low_gq = rec.gq < cfg.min_gq;
+        Some(rec)
+    };
+    let mut rec = record(reference.vs_first)?;
+    if let Some(&(k2, c2)) = keys.get(1) {
         // One REF for both: the longer one; the other allele pair is padded with its tail.
         let ref_allele = [&k1.2, &k2.2][usize::from(k2.2.len() > k1.2.len())];
         let alt = |k: &SrIndelKey| [&k.3[..], &ref_allele[k.2.len()..]].concat();
-        rec.consider_second_alt(alt(k2), n2, cfg);
-        if rec.second_alt.is_some() {
+        let mut three = record(reference.vs_two)?;
+        three.consider_second_alt(alt(k2), c2.fragments, cfg);
+        if three.second_alt.is_some() {
+            rec = three;
             (rec.ref_allele, rec.alt_allele) = (ref_allele.clone(), alt(k1));
         }
     }
-    let coverage = u32::try_from(coverage).unwrap_or(0).max(dp);
-    rec.has_certain_alt(coverage, cfg).then_some(rec)
+    let coverage = u32::try_from(coverage).unwrap_or(0).max(rec.depth);
+    // The aligner can place a gap for the SNVs of a cluster. The ALT must be too frequent for that
+    // among all reads, not only among those that rule the gap out.
+    if c1.in_cluster * 2 >= n1 {
+        let (_, _, pl) = compute_diploid_genotype_likelihoods(coverage.saturating_sub(n1), n1);
+        if pl[0] < cfg.min_gq {
+            return None;
+        }
+    }
+    if !rec.has_certain_alt(coverage, cfg) {
+        return None;
+    }
+    if rec.depth < cfg.min_depth {
+        rec.cap_gq(cfg.min_gq.saturating_sub(1));
+    }
+    Some(rec)
 }

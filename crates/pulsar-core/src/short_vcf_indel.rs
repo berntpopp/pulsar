@@ -4,13 +4,15 @@
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord, extract_hq_base, is_near_sj};
-use crate::short_vcf_span::{TrustedSpans, distinguishing_span};
+use crate::short_vcf_span::{Carriers, MateEvidence, TrustedSpans};
 use crate::stats::exact_beta_binomial_two_sided_p;
 
 /// Maximum short-read CIGAR indel length emitted in `--out-vcf`.
-const MAX_SR_INDEL_LEN: usize = 15;
+pub(crate) const MAX_SR_INDEL_LEN: usize = 15;
 /// Minimum distance (bp) from aligned read ends to avoid soft-clip boundary indel artifacts.
 pub(crate) const INDEL_END_MARGIN: usize = 4;
+/// A clip this long has at least 5 bases behind the longest reported insertion.
+const MIN_ALLELE_CLIP: usize = MAX_SR_INDEL_LEN + 5;
 /// Clustered same-strand ADAR hyper-editing: every member of a run of `>= 3` calls within 100 bp.
 const ADAR_CLUSTER_WINDOW: u32 = 100;
 const ADAR_CLUSTER_MIN: usize = 3;
@@ -21,10 +23,13 @@ pub(crate) type SrIndelKey = (u8, u32, Vec<u8>, Vec<u8>);
 /// The gaps of one mate.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct MateIndels {
-    pub keys: Vec<SrIndelKey>,
-    /// Genomic `[start, end)` of gaps that give no key: too long, near a read end or a junction, or
-    /// with a low-quality inserted base.
+    /// Each with the first base of its exon, if a junction before it lies after the anchor.
+    pub keys: Vec<(SrIndelKey, Option<u32>)>,
+    /// Genomic `[start, end)` of gaps of a callable length that give no key: near a read end or a
+    /// junction, or with a low-quality inserted base. A longer gap is another allele.
     pub unresolved: Vec<(u32, u32)>,
+    /// Whether the clips at the genomic start and end are [`is_other_allele`].
+    pub clipped: [bool; 2],
 }
 
 /// Tan et al. (2015) parsimony VCF left-normalization of an indel against `ref_seq`.
@@ -70,6 +75,62 @@ pub(crate) fn left_normalize_indel(
     Some((u32::try_from(pos).ok()?, ref_a, alt_a))
 }
 
+/// Whether a clip shows a haplotype that no indel of a reported length explains, such as a longer
+/// insertion or deletion. `clip` holds its high-quality bases outwards from the aligned part and
+/// `reference(i)` the reference base `i` places out. Of the bases behind an inserted sequence, 1 in
+/// 8 may mismatch.
+fn is_other_allele<'a>(
+    clip: impl ExactSizeIterator<Item = Option<u8>>,
+    reference: impl Fn(isize) -> Option<&'a u8>,
+) -> bool {
+    if clip.len() < MIN_ALLELE_CLIP {
+        return false;
+    }
+    let clip: Vec<(isize, u8)> = (0isize..)
+        .zip(clip)
+        .filter_map(|(i, b)| Some((i, b?)))
+        .collect();
+    let explains = |shift: isize| {
+        let behind = clip.iter().filter(|b| b.0 >= -shift);
+        let (n, odd) = behind.fold((0usize, 0usize), |(n, odd), &(i, b)| {
+            let same = reference(i + shift).is_some_and(|r| r.eq_ignore_ascii_case(&b));
+            (n + 1, odd + usize::from(!same))
+        });
+        odd * 8 <= n
+    };
+    let max = MAX_SR_INDEL_LEN.cast_signed();
+    clip.len() >= MIN_ALLELE_CLIP && !(-max..=max).any(explains)
+}
+
+/// Whether the parts of the read before and after its aligned `[r_start, r_end)` are
+/// [`is_other_allele`].
+fn other_allele_clips(
+    chr: &IndexedChrom,
+    mate: &MateAlignment,
+    (oriented, qual): (&PackedRead2Bit, &[u8]),
+    (r_start, r_end): (usize, usize),
+    cfg: &ShortVcfConfig,
+) -> [bool; 2] {
+    let read_len = usize::from(oriented.len).min(MAX_PACKED_READ_LEN);
+    let hq = |i: usize| {
+        let bq = extract_hq_base(oriented, qual, (i, read_len, mate.is_rc), cfg.min_base_qual);
+        bq.map(|(b, _)| b"ACGT"[usize::from(b)])
+    };
+    let spans = mate.spans_slice();
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        return [false; 2];
+    };
+    let before = first.start.checked_sub(1);
+    [
+        is_other_allele((0..r_start).rev().map(hq), |i| {
+            chr.ref_seq.get((before? as usize).checked_add_signed(-i)?)
+        }),
+        is_other_allele((r_end..read_len).map(hq), |i| {
+            chr.ref_seq.get((last.end as usize).checked_add_signed(i)?)
+        }),
+    ]
+}
+
 /// Extract left-normalized HQ indels (`1..=15 bp`) from one aligned short-read mate.
 pub(crate) fn extract_mate_indels(
     chr: &IndexedChrom,
@@ -80,12 +141,16 @@ pub(crate) fn extract_mate_indels(
 ) {
     let (indels, n_ind) = mate.indels_u16();
     let read_len = usize::from(oriented.len).min(MAX_PACKED_READ_LEN);
-    if n_ind == 0 || mate.mapq() < cfg.min_mapq || read_len == 0 || mate.span_cnt == 0 {
+    if mate.mapq() < cfg.min_mapq || read_len == 0 || mate.span_cnt == 0 {
         return;
     }
     let spans = mate.spans_slice();
     let mut r_pos = usize::from(mate.r_start).min(read_len);
     let r_end = usize::from(mate.r_end_u16()).min(read_len);
+    out.clipped = other_allele_clips(chr, mate, (oriented, qual), (r_pos, r_end), cfg);
+    if n_ind == 0 {
+        return;
+    }
     let mut ind_idx = 0usize;
     for (s_idx, sp) in spans.iter().enumerate() {
         let mut g_pos = sp.start;
@@ -100,22 +165,10 @@ pub(crate) fn extract_mate_indels(
                 let delta = indels[ind_idx].1;
                 let len = usize::from(delta.unsigned_abs());
                 ind_idx += 1;
-                let near_end = r_pos < usize::from(mate.r_start) + INDEL_END_MARGIN
-                    || r_pos + if delta < 0 { len } else { 0 } + INDEL_END_MARGIN > r_end;
-                let near_sj = is_near_sj(mate, (s_idx, spans.len(), *sp), g_pos, cfg.sj_margin);
-                if (1..=MAX_SR_INDEL_LEN).contains(&len)
-                    && !near_end
-                    && !near_sj
-                    && let Some(key) = build_normalized_mate_indel(
-                        chr,
-                        mate,
-                        (oriented, qual),
-                        (r_pos, g_pos, delta, read_len),
-                        cfg.min_base_qual,
-                    )
-                {
+                let at = (s_idx, r_pos, g_pos, delta, r_end);
+                if let Some(key) = readable_indel(chr, mate, (oriented, qual), at, cfg) {
                     out.keys.push(key);
-                } else {
+                } else if len <= MAX_SR_INDEL_LEN {
                     let del = if delta < 0 { 0 } else { delta.unsigned_abs() };
                     out.unresolved.push((g_pos, g_pos + u32::from(del)));
                 }
@@ -138,6 +191,30 @@ pub(crate) fn extract_mate_indels(
             g_pos += u32::try_from(step).unwrap_or(0);
         }
     }
+}
+
+/// The gap of `delta` bases (`< 0`: inserted) at read offset `r_pos` and position `g_pos` of span
+/// `s_idx` as in [`MateIndels::keys`], if it is good enough for the ALT count.
+fn readable_indel(
+    chr: &IndexedChrom,
+    mate: &MateAlignment,
+    read: (&PackedRead2Bit, &[u8]),
+    (s_idx, r_pos, g_pos, delta, r_end): (usize, usize, u32, i8, usize),
+    cfg: &ShortVcfConfig,
+) -> Option<(SrIndelKey, Option<u32>)> {
+    let (spans, len) = (mate.spans_slice(), usize::from(delta.unsigned_abs()));
+    let read_len = usize::from(read.0.len).min(MAX_PACKED_READ_LEN);
+    let sp = spans.get(s_idx)?;
+    let near_end = r_pos < usize::from(mate.r_start) + INDEL_END_MARGIN
+        || r_pos + if delta < 0 { len } else { 0 } + INDEL_END_MARGIN > r_end;
+    let near_sj = is_near_sj(mate, (s_idx, spans.len(), *sp), g_pos, cfg.sj_margin);
+    if !(1..=MAX_SR_INDEL_LEN).contains(&len) || near_end || near_sj {
+        return None;
+    }
+    let gap = (r_pos, g_pos, delta, read_len);
+    let key = build_normalized_mate_indel(chr, mate, read, gap, cfg.min_base_qual)?;
+    let exon_start = (s_idx > 0 && sp.start > key.1).then_some(sp.start);
+    Some((key, exon_start))
 }
 
 fn build_normalized_mate_indel(
@@ -174,25 +251,26 @@ fn build_normalized_mate_indel(
     Some((mate.chrom_id, norm_pos, nr, na))
 }
 
-/// Deduplicate `pair_indels` and accumulate `(alt_fragments, those counted as spanning)`.
+/// Count a fragment's indels, each once.
 pub(crate) fn record_pair_indels(
-    indel_counts: &mut std::collections::BTreeMap<SrIndelKey, (u32, i32)>,
-    mates: [&[SrIndelKey]; 2],
-    chroms: &[IndexedChrom],
+    indel_counts: &mut std::collections::BTreeMap<SrIndelKey, Carriers>,
+    mates: &[MateEvidence<'_>; 2],
     spans: &[(u8, TrustedSpans); 2],
 ) {
-    let mut pair_indels = mates.concat();
+    let mut pair_indels: Vec<_> = (mates.iter())
+        .flat_map(|m| m.indels.keys.iter().map(|k| (k, m.is_in_snv_cluster())))
+        .collect();
     pair_indels.sort_unstable();
-    pair_indels.dedup();
-    for key in pair_indels {
-        let Some(chr) = chroms.get(usize::from(key.0)) else {
-            continue;
-        };
-        let at = distinguishing_span(&chr.ref_seq, &key);
-        let same = spans.iter().filter(|s| s.0 == key.0);
-        let counted: i32 = same.map(|(_, s)| s.over(at)).sum();
-        let e = indel_counts.entry(key).or_insert((0, 0));
-        (e.0, e.1) = (e.0 + 1, e.1 + counted);
+    pair_indels.dedup_by(|b, a| a.0.0 == b.0.0);
+    for ((key, exon_start), in_cluster) in pair_indels {
+        let (cid, anchor) = (key.0, key.1);
+        let carriers = indel_counts.entry(key.clone()).or_default();
+        carriers.fragments += 1;
+        carriers.in_cluster += u32::from(in_cluster);
+        for (_, s) in spans.iter().filter(|s| s.0 == cid) {
+            carriers.add(s, anchor);
+        }
+        carriers.add_exon_start(*exon_start);
     }
 }
 
@@ -397,7 +475,7 @@ mod tests {
         );
         assert_eq!((out.keys.len(), out.unresolved.len()), (1, 0));
         let k = &out.keys[0];
-        assert_eq!((k.0, k.2.len(), k.3.len()), (0, 3, 1));
+        assert_eq!((k.0.0, k.0.2.len(), k.0.3.len()), (0, 3, 1));
     }
 
     #[test]
