@@ -7,8 +7,8 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Short reads `> 192 bp`:** Aligned in overlapping `192 bp` tiles and stitched
   (tested to `2000 bp`). A stitched mate holds at most two indels and six exon
   blocks; what lies beyond is soft-clipped, and up to about `110` aligned bases
-  next to a long clip can be lost to it. `--ase-from-calls` without `--vcf`
-  rejects reads `> 192 bp`.
+  next to a long clip can be lost to it. `--out-cram`, `--out-vcf` and
+  `--ase-from-calls` without `--vcf` do not support reads `> 192 bp`.
 - **Single-sample `--vcf` indexing:** `--vcf` loads diploid alternate bases for
   one sample (`--vcf-sample`) into a sparse `(pos_0b, alt_base)` index (`~27 MB`
   for `GRCh38` + `HG002`). Multi-sample pangenome / population-AF graphs are not
