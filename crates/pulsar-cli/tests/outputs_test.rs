@@ -267,6 +267,40 @@ fn primary_only_ignores_empty_contigs_it_drops() -> io::Result<()> {
     Ok(())
 }
 
+/// IO-P1: an index replaced while it is being loaded is never mixed with the new one.
+#[test]
+fn an_index_replaced_during_the_load_is_not_mixed() -> io::Result<()> {
+    let t = Tmp::new("swap")?;
+    fs::write(t.p("other.fa"), format!(">chr1\n{}\n", genome(77)))?;
+    for (fa, idx) in [("ref.fa", "i.pidx"), ("other.fa", "other.pidx")] {
+        let (code, err) = t.run(&format!("index -t 1 --fasta {fa} -o {idx}"))?;
+        assert_eq!(code, Some(0), "{err}");
+    }
+    let fifo = Command::new("mkfifo").arg(t.p("v.vcf")).status()?;
+    assert!(fifo.success());
+    let args = format!("{SR} --index i.pidx --vcf v.vcf -o o.sam");
+    let child = Command::new(bin())
+        .args(args.split_whitespace())
+        .current_dir(&t.0)
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Opens when the run does: after it has checked the index, before it reads the seed table.
+    let mut vcf = fs::File::options().write(true).open(t.p("v.vcf"))?;
+    fs::rename(t.p("other.pidx"), t.p("i.pidx"))?;
+    vcf.write_all(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")?;
+    drop(vcf);
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sam = fs::read_to_string(t.p("o.sam"))?;
+    let mapped = sam.lines().filter(|l| l.contains("\tchr1\t")).count();
+    assert_eq!(mapped, 4, "{sam}");
+    Ok(())
+}
+
 /// IO-P3: an input is recognised behind `/proc` and as the redirected standard input.
 #[test]
 fn an_input_is_recognised_behind_proc_and_stdin() -> io::Result<()> {
