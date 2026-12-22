@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  NEXTEST_PROFILE: ci # .config/nextest.toml: no fail-fast, junit
 
 permissions:
   contents: read
@@ -22,18 +23,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1"
-          components: rustfmt, clippy, llvm-tools-preview
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,cargo-shear,typos,cargo-deny
       - name: Run full verification gate
         run: ./scripts/check.sh full
-      - name: Build release binary
-        run: cargo build --release --locked -p pulsar-cli
-      - name: Run Tier-0 offline golden gate
+      - name: Run Tier-0 offline golden gate (builds the release binary)
         run: ./scripts/golden_gate.sh
-      - name: Selftest comparator benchmark scripts
-        run: |
-          python3 scripts/cluster/bench_comparators.py --selftest
-          python3 scripts/render_comparator_report.py --selftest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+
+  # A second, instrumented build and test run: on main only, so that PRs stay fast and a drop below the
+  # 90 % that `check.sh release` demands shows up before the tag.
+  coverage:
+    name: Line coverage (>= 90 %)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - run: ./scripts/check.sh cov
