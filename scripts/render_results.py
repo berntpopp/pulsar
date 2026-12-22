@@ -7,24 +7,40 @@ Never edit `results/*.md` by hand.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
+import re
+import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def infer_gate_passed(data: dict) -> bool | None:
+def verdict_of(data: dict, prov: dict) -> str:
+    """Gate verdict of one result, from its own JSON and sidecar only (never from an older `.md`).
+
+    Fails closed: only a literal `true` gate of a full-scale run on a clean tree is a PASS.
+    """
     gate = data.get("gate_passed", data.get("pass"))
-    if gate is not None:
-        return bool(gate)
-    if "oracle_split_exact_parity" in data and "oracle_unsplit_exact_parity" in data:
-        return bool(
-            data.get("oracle_split_exact_parity")
-            and data.get("oracle_unsplit_exact_parity")
-            and data.get("fraser_bams_verified") == 3
-            and data.get("inline_mfrags_per_sec", 0.0) >= 100.0
-        )
-    return None
+    if gate is False:
+        return "FAIL"
+    if gate is not True:
+        return "UNKNOWN"
+    if data.get("scale", "Full") != "Full":
+        return "UNVERIFIED (quick run)"
+    if prov.get("pulsar", {}).get("git_dirty", False):
+        return "UNVERIFIED (dirty tree)"
+    return "PASS"
+
+
+def md_git_sha(md_file: Path) -> str | None:
+    """`Git SHA` recorded in a rendered result page, or None."""
+    if not md_file.exists():
+        return None
+    m = re.search(r"^- \*\*Git SHA:\*\* `([^`]+)`", md_file.read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else None
 
 
 def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
@@ -32,7 +48,7 @@ def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
     git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
     bin_sha = pulsar_meta.get("binary_sha256", "n/a")
     host = prov.get("host", {}).get("hostname", "n/a")
-    verdict = "PASS" if infer_gate_passed(data) else "FAIL"
+    verdict = verdict_of(data, prov)
     lines = [
         f"# {stem} — Cluster Benchmark Report",
         "",
@@ -58,7 +74,7 @@ def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
     git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
     host = prov.get("host", {}).get("hostname", data.get("hostname", "unknown"))
     gt = data.get("hg002_truth", {})
-    verdict = "PASS" if data.get("pass", data.get("gate_passed")) else "FAIL"
+    verdict = verdict_of(data, prov)
     n_sg = len(data.get("sgnex_samples", []))
     n_pe = len(data.get("pe_samples", []))
     n_tot = 1 + n_sg + n_pe
@@ -133,6 +149,7 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         "| Suite / Hypothesis | Gate Verdict | Git SHA | Dirty Tree | Binary SHA-256 | Config SHA-256 | Host / Node |",
         "|---|---|---|---|---|---|---|",
     ]
+    n_header = len(index_lines)
     for raw_json in sorted(raw_dir.glob("*.json")):
         if raw_json.name.endswith(".prov.json"):
             continue
@@ -144,15 +161,8 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         prov_path = raw_json.with_name(raw_json.name + ".prov.json")
         prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
         hid = data.get("hypothesis_id", raw_json.stem)
-        gate = infer_gate_passed(data)
         md_file = out_dir / f"{raw_json.stem}.md"
-        if gate is None and md_file.exists():
-            md_txt = md_file.read_text(encoding="utf-8")
-            if "- **Gate Verdict:** `PASS`" in md_txt:
-                gate = True
-            elif "- **Gate Verdict:** `FAIL`" in md_txt:
-                gate = False
-        verdict = "PASS" if gate is True else ("FAIL" if gate is False else "MEASURED")
+        verdict = verdict_of(data, prov)
         pulsar_meta = prov.get("pulsar", {})
         git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
         git_dirty = pulsar_meta.get("git_dirty", False)
@@ -164,21 +174,70 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         )
         if raw_json.stem.startswith("B"):
             render_b_suite_md(raw_json.stem, data, prov, out_dir)
-        elif raw_json.stem == "H9_large_scale_cohorts" and not md_file.exists():
-            render_h9_md(data, prov, out_dir)
+        elif md_git_sha(md_file) != git_sha:
+            # The page belongs to another run; its numbers and verdict must not stand beside this one.
+            if raw_json.stem == "H9_large_scale_cohorts":
+                render_h9_md(data, prov, out_dir)
+            else:
+                print(f"[STALE] {md_file} is not from {git_sha}: re-run its suite to refresh it", file=sys.stderr)
 
+    if len(index_lines) == n_header:
+        raise SystemExit(f"no B*/H* result JSON in {raw_dir}: SUMMARY.md left unchanged")
     summary_md = out_dir / "SUMMARY.md"
     summary_md.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     print(f"[RENDER] Wrote {summary_md}")
 
 
-def main() -> None:
+def selftest() -> int:
+    """Offline: missing, false, quick and dirty gates never render as PASS, whatever an older page says."""
+    old_md = "# x\n\n- **Gate Verdict:** `PASS`\n- **Git SHA:** `oldsha`\n"
+    cases = [
+        ({"gate_passed": True}, False, "PASS"),
+        ({"gate_passed": False}, False, "FAIL"),
+        ({"pass": False}, False, "FAIL"),
+        ({"exact_hit_parity": True}, False, "UNKNOWN"),
+        ({"gate_passed": "false"}, False, "UNKNOWN"),
+        ({"gate_passed": True, "scale": "Quick"}, False, "UNVERIFIED (quick run)"),
+        ({"gate_passed": True}, True, "UNVERIFIED (dirty tree)"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="pulsar-render-results-") as tmp:
+        for i, (data, dirty, want) in enumerate(cases):
+            for stem in ("H2_mlp_graph_traversal", "B1_short_read_truth", "H9_large_scale_cohorts"):
+                out = Path(tmp) / f"{i}_{stem}"
+                (out / "raw").mkdir(parents=True)
+                (out / f"{stem}.md").write_text(old_md)
+                raw = out / "raw" / f"{stem}.json"
+                raw.write_text(json.dumps(data))
+                raw.with_name(raw.name + ".prov.json").write_text(
+                    json.dumps({"pulsar": {"git_sha": "newsha", "git_dirty": dirty}})
+                )
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    render_all(out / "raw", out)
+                row = (out / "SUMMARY.md").read_text().splitlines()[-1]
+                assert f"| **{want}** | `newsha` |" in row, (data, row)
+                if not stem.startswith("H2"):
+                    assert f"`{want}`" in (out / f"{stem}.md").read_text(), (data, stem)
+        try:
+            render_all(Path(tmp) / "absent", Path(tmp) / "none")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("an empty raw directory must not overwrite SUMMARY.md")
+    print("render_results.py --selftest: PASS")
+    return 0
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-dir", type=Path, default=ROOT / "results" / "raw")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "results")
+    parser.add_argument("--selftest", action="store_true", help="Run the offline selftest")
     args = parser.parse_args()
+    if args.selftest:
+        return selftest()
     render_all(args.raw_dir, args.out_dir)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -65,7 +65,10 @@ run() {
       --threads "$t" -o "$o/x.pidx" ;;
     cohort) cohort ;;
     smoke) # quick smoke suites; the data/raw inputs live in the cluster checkout
-      (cd "$o" && "$bin" smoke all --quick --threads "$t" --repo-root "$HOME/work/PULSAR" --output "$o/smoke.json") ;;
+      # This cell compares results between releases; the timing gates of a quick run are not its business.
+      local ng=()
+      "$bin" --help 2>&1 | grep -q -- --no-gate && ng=(--no-gate)
+      (cd "$o" && "$bin" smoke all --quick "${ng[@]}" --threads "$t" --repo-root "$HOME/work/PULSAR" --output "$o/smoke.json") ;;
     *) echo "unknown cell $cell" >&2; return 2 ;;
   esac
 }

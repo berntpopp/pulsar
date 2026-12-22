@@ -65,12 +65,12 @@ impl SmokeTarget {
             "all" => Some(Self::All),
             "h1" => Some(Self::H1),
             "h2" => Some(Self::H2),
-            "h3" | "b3" => Some(Self::H3),
-            "h4" | "b6" => Some(Self::H4),
-            "h5" | "b1" => Some(Self::H5),
-            "h7" | "b2" => Some(Self::H7),
-            "h8" | "b4" => Some(Self::H8),
-            "h9" | "b5" => Some(Self::H9),
+            "h3" => Some(Self::H3),
+            "h4" => Some(Self::H4),
+            "h5" => Some(Self::H5),
+            "h7" => Some(Self::H7),
+            "h8" => Some(Self::H8),
+            "h9" => Some(Self::H9),
             _ => None,
         }
     }
@@ -81,6 +81,7 @@ struct SmokeOpts {
     target: SmokeTarget,
     scale: SmokeScale,
     write_results: bool,
+    enforce_gate: bool,
     allow_dirty: bool,
     output: Option<PathBuf>,
     repo_root: PathBuf,
@@ -142,6 +143,11 @@ fn try_main() -> Result<(), CliError> {
         "ga4gh-header" => run_ga4gh_cmd(&args[1..]),
         "--version" | "-V" | "version" => {
             emit_stdout(concat!("pulsar ", env!("CARGO_PKG_VERSION")));
+            if args.iter().any(|a| a == "--verbose") {
+                // Build identity, for scripts that record which binary they ran.
+                emit_stdout(concat!("git_sha ", env!("PULSAR_GIT_SHA")));
+                emit_stdout(concat!("git_dirty ", env!("PULSAR_GIT_DIRTY")));
+            }
             Ok(())
         }
         "--help" | "-h" | "help" => {
@@ -159,7 +165,7 @@ const fn usage_text() -> &'static str {
     "Usage:\n  \
      pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--primary-only] [--low-mem] -o <out.pidx>\n  \
      pulsar align [--preset <sr|ont-drna|ont-cdna|hifi>] [--config <pulsar.toml>] [--threads <N>] [--seed <u64>] [--rg <RG>] [--low-mem] [--two-pass] [--learn-single-fragment] [--library-strand <none|forward|reverse>] [--ase-overlap <best|all>] [--ase-from-calls] [--count-ambiguous <assign|drop>] [--count-multimappers <all|unique>] --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--out-fusions <out.tsv> [--fusion-min-reads <N>]]\n  \
-     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick] [--no-write] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
+     pulsar smoke <all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick (implies --no-write)] [--no-write] [--no-gate] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]\n  \
      pulsar bench --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]\n  \
      pulsar outrider [--max-fdr <f>] [--min-abs-log2fc <f>] [--min-median-count <f>] [--latent-q <n>] [--null <nb-ae|t>] [--fdr-method <bh|by>] [--all] -o <out.tsv> <sample>=<--out-counts tsv>...\n  \
      pulsar splice-screen [--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...\n  \
@@ -352,6 +358,7 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
         target: SmokeTarget::All,
         scale: SmokeScale::Full,
         write_results: true,
+        enforce_gate: true,
         allow_dirty: false,
         output: None,
         repo_root: env::current_dir()?,
@@ -371,6 +378,7 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
         match flag {
             "--quick" => o.scale = SmokeScale::Quick,
             "--no-write" => o.write_results = false,
+            "--no-gate" => o.enforce_gate = false,
             "--allow-dirty" => o.allow_dirty = true,
             "--output" | "--out-json" | "--json" | "--out" | "-o" => {
                 o.output = Some(next_arg_path(args, &mut idx, flag)?);
@@ -387,6 +395,8 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
         }
         idx += 1;
     }
+    // A quick run is a sanity check: it must never replace the committed full-scale results.
+    o.write_results &= o.scale == SmokeScale::Full;
     Ok(o)
 }
 
@@ -464,7 +474,7 @@ fn exec_h1(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
          | Fragment keys (`N`) | `{}` | — |\n\
          | Uniform (`alpha = 0`) WC-radix | `{:.2} M keys/s` | — |\n\
          | Uniform (`alpha = 0`) `AtomicUsize` | `{:.2} M keys/s` | — |\n\
-         | Zipfian (`alpha = 1.35`) WC-radix | `{:.2} M keys/s` | `>= 85 M keys/s` |\n\
+         | Zipfian (`alpha = 1.35`) WC-radix | `{:.2} M keys/s` | `>= {min_mkeys:.0} M keys/s` |\n\
          | Zipfian (`alpha = 1.35`) `AtomicUsize` | `{:.2} M keys/s` | — |\n\
          | Skew slowdown (`Uniform / Zipf`) | `{skew_ratio:.3}x` | `<= 1.15x` |\n\
          | Speedup vs shared `AtomicUsize` | `{:.2}x` | `>= 3.0x` |\n\
@@ -572,17 +582,22 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let t0 = Instant::now();
     let r: H4SplicingReport = run_h4_inline_fraser_jaccard(opts.scale, &opts.repo_root);
     let wall_s = t0.elapsed().as_secs_f64();
+    let min_mfrags = if opts.scale == SmokeScale::Full {
+        100.0
+    } else {
+        10.0
+    };
     let gate = r.oracle_split_exact_parity
         && r.oracle_unsplit_exact_parity
         && r.fraser_bams_verified == 3
-        && r.inline_mfrags_per_sec >= 100.0;
+        && r.inline_mfrags_per_sec >= min_mfrags;
     let body = format!(
         "{}\n| Metric | Value | Gate |\n|---|---:|---|\n\
          | Synthetic PE fragments (`N`) | `{}` | — |\n\
-         | Inline 16-core tensor + Jaccard throughput | `{:.2} M frags/s` | `>= 100 M frags/s` |\n\
-         | Real `FRASER 2.0` clinical BAMs verified | `{}` (`{}` frags) | `3` (`sample1..3.bam`) |\n\
-         | Exact split-read (`n_{{d,a}}`) oracle parity | `{}` | `true` |\n\
-         | Exact eroded unsplit (`u_d, u_a`) oracle parity | `{}` | `true` |\n\
+         | Inline 16-core tensor + Jaccard throughput | `{:.2} M frags/s` | `>= {min_mfrags:.0} M frags/s` |\n\
+         | `FRASER` package example BAMs re-counted | `{}` (`{}` frags) | `3` (`sample1..3.bam`) |\n\
+         | Split counts (`n_{{d,a}}`) equal PULSAR's brute-force recount (not `FRASER` output) | `{}` | `true` |\n\
+         | Eroded unsplit counts (`u_d, u_a`) equal PULSAR's brute-force recount | `{}` | `true` |\n\
          | Extracted `Outrigger` `SE` / `MXE` events | `{} SE`, `{} MXE` | — |\n",
         r.markdown_summary(),
         r.synthetic_fragments,
@@ -596,7 +611,7 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     );
     let spec = ArtifactSpec {
         stem: "H4_inline_fraser_jaccard",
-        title: "H4 — Streaming Zero-BAM Anchor-Eroded 1D Delta & FRASER 2.0 Jaccard Engine",
+        title: "H4 — Streaming Zero-BAM Anchor-Eroded 1D Delta & Intron-Jaccard Engine",
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h4",
         seed: "0x5055_4C53_4152_0003",
         gate_passed: gate,
@@ -657,11 +672,21 @@ fn exec_h8(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
 fn exec_h9(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let t0 = Instant::now();
     let r: H9LargeCohortReport = run_h9_large_cohort_validation(&opts.repo_root, opts.scale)?;
+    let title = format!(
+        "H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` Transcripts) & {}-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `1000G` + `Geuvadis` + `MAGE`)",
+        r.total_samples
+    );
+    let seed = format!(
+        "Deterministic single-index cohort ({} HG002 dRNA + {} Long-Read + {} Short-Read) + GIAB HG002 v4.2.1 StrandSeq+Trio truth",
+        r.hg002_truth.ont_replicates,
+        r.sgnex_samples.len(),
+        r.pe_samples.len()
+    );
     let spec = ArtifactSpec {
         stem: "H9_large_scale_cohorts",
-        title: "H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` Transcripts) & 700-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `1000G` + `Geuvadis` + `MAGE`)",
+        title: &title,
         command: "RUSTFLAGS=\"-C target-cpu=native\" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h9",
-        seed: "Deterministic single-index 700-sample cohort (3 HG002 dRNA + 100 Long-Read + 595 Short-Read) + GIAB HG002 v4.2.1 StrandSeq+Trio truth",
+        seed: &seed,
         gate_passed: r.pass,
         wall_s: t0.elapsed().as_secs_f64(),
     };
@@ -688,12 +713,12 @@ fn persist_and_print(
     markdown_body: &str,
 ) -> Result<(), CliError> {
     let (_, git_dirty) = provenance::detect_git_state();
-    let verdict = if git_dirty {
+    let verdict = if !spec.gate_passed {
+        "FAIL"
+    } else if git_dirty {
         "UNVERIFIED — dirty working tree"
-    } else if spec.gate_passed {
-        "PASS"
     } else {
-        "CHECK"
+        "PASS"
     };
     let doc = format!(
         "# {}\n\n\
@@ -705,7 +730,11 @@ fn persist_and_print(
          {markdown_body}",
         spec.title, opts.scale, spec.seed, spec.command
     );
-    let json_text = serde_json::to_string_pretty(payload)?;
+    // `scripts/render_results.py` takes the verdict from these two fields only.
+    let mut payload = payload.clone();
+    payload["gate_passed"] = spec.gate_passed.into();
+    payload["scale"] = format!("{:?}", opts.scale).into();
+    let json_text = serde_json::to_string_pretty(&payload)?;
     if opts.write_results {
         let json_path = opts
             .repo_root
@@ -732,7 +761,7 @@ fn persist_and_print(
         )?;
     }
     emit_stdout(&doc);
-    if opts.scale == SmokeScale::Full && !spec.gate_passed {
+    if opts.enforce_gate && !spec.gate_passed {
         return Err(std::io::Error::other(format!("smoke gate failed: {}", spec.stem)).into());
     }
     Ok(())
