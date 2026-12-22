@@ -1,0 +1,171 @@
+//! Unannotated skipping of an annotated micro-exon (3-12 bp): the read has to be written with the
+//! skip junction, not with both inclusion junctions and a deletion of the whole exon. Real small
+//! deletions next to a junction, and reads that do contain the exon, must not change.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "simulation helpers outside #[test] functions"
+)]
+
+use pulsar_core::aligner::{
+    AlignConfig, IndexContig, IndexTranscript, MateAlignment, VariantSplicedIndex, align_pair_mates,
+};
+use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::splicing::{CandidateJunction, SpliceStrand};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+const LEN: usize = 100;
+const GENES: usize = 25;
+
+/// Exon 1, micro-exon and exon 3 of one gene.
+type Gene = [(usize, usize); 3];
+
+struct Sim {
+    seq: Vec<u8>,
+    genes: Vec<Gene>,
+    idx: VariantSplicedIndex,
+}
+
+/// [`GENES`] genes with a `k`-bp middle exon on random sequence, alternating strands.
+fn sim(k: usize) -> Sim {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5352_3100 + k as u64);
+    let (mut genes, mut txs, mut pos) = (Vec::new(), Vec::new(), 1_000usize);
+    for i in 0..GENES {
+        let e1 = (pos, pos + 200);
+        let m = e1.1 + rng.gen_range(300..2_500);
+        let a = m + k + rng.gen_range(300..2_500);
+        genes.push([e1, (m, m + k), (a, a + 200)]);
+        pos = a + 800;
+        let ex = |&(s, e): &(usize, usize)| (u32::try_from(s).unwrap(), u32::try_from(e).unwrap());
+        txs.push(IndexTranscript {
+            chrom_id: 0,
+            strand: [SpliceStrand::Forward, SpliceStrand::Reverse][i % 2],
+            exons: genes[i].iter().map(ex).collect(),
+        });
+    }
+    let mut seq: Vec<u8> = (0..pos).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    for (i, g) in genes.iter().enumerate() {
+        for w in g.windows(2) {
+            let (d, a) = (w[0].1, w[1].0);
+            seq[d..d + 2].copy_from_slice([b"GT", b"CT"][i % 2]);
+            seq[a - 2..a].copy_from_slice([b"AG", b"AC"][i % 2]);
+        }
+    }
+    let ctg = IndexContig {
+        name: "c".into(),
+        seq: seq.clone(),
+    };
+    let idx = VariantSplicedIndex::build(&[ctg], &[], &txs);
+    Sim { seq, genes, idx }
+}
+
+fn align(sim: &Sim, read: &[u8], rc: bool) -> MateAlignment {
+    let r = PackedRead2Bit::from_ascii(read, &vec![b'I'; read.len()]);
+    let r = if rc { r.revcomp() } else { r };
+    let none = PackedRead2Bit::from_ascii(&[], &[]);
+    let m = align_pair_mates(&sim.idx, &r, &none, &AlignConfig::default()).0;
+    m.expect("mapped")
+}
+
+fn junctions(m: &MateAlignment) -> Vec<(usize, usize)> {
+    let j = m.junctions_slice().iter();
+    j.map(|j| (j.donor_pos as usize, j.acceptor_pos as usize))
+        .collect()
+}
+
+/// `left` bases of exon 1, then `rest` (what follows it in the transcript), [`LEN`] bases in all.
+fn read(sim: &Sim, g: &Gene, left: usize, rest: &[&[u8]]) -> Vec<u8> {
+    let mut r = [&[&sim.seq[g[0].1 - left..g[0].1]], rest].concat().concat();
+    r.truncate(LEN);
+    r
+}
+
+#[test]
+fn skipped_micro_exon_is_a_skip_junction_not_inclusion_with_a_deletion() {
+    let (mut n, mut by_chance) = (0, 0);
+    for k in 3..=12 {
+        let s = sim(k);
+        for (i, g) in s.genes.iter().enumerate() {
+            let e3 = &s.seq[g[2].0..g[2].1];
+            for left in [12, 37, 50, 61, 88] {
+                let m = align(&s, &read(&s, g, left, &[e3]), i % 3 == 0);
+                assert_eq!(
+                    junctions(&m),
+                    [(g[0].1, g[2].0)],
+                    "k={k} gene {i} left {left}"
+                );
+                assert_eq!(
+                    (m.nm(), m.soft_clipped),
+                    (0, 0),
+                    "k={k} gene {i} left {left}"
+                );
+                let j = m.junctions[0];
+                let want = [SpliceStrand::Forward, SpliceStrand::Reverse][i % 2];
+                assert_eq!((usize::from(j.left_anchor), j.strand), (left, want));
+            }
+            // Too short an overhang to call the skip: never the exon with a deletion of it. A read
+            // end may still fit the micro-exon by chance.
+            for left in [5, 6, 95] {
+                let m = align(&s, &read(&s, g, left, &[e3]), false);
+                let anchored = |j: &CandidateJunction| j.left_anchor.min(j.right_anchor) >= 5;
+                let exon_del =
+                    m.junc_cnt > 0 && usize::try_from(m.indel_delta).is_ok_and(|d| d >= k);
+                assert!(!exon_del, "k={k} gene {i} left {left}: {m:?}");
+                n += 1;
+                by_chance += usize::from(m.junctions_slice().iter().any(anchored));
+            }
+        }
+    }
+    // Two mismatches in 5 bases tie with clipping them, for exons of any length.
+    assert!(
+        by_chance * 10 < n,
+        "{by_chance} of {n} with an inclusion junction"
+    );
+}
+
+#[test]
+fn reads_with_the_micro_exon_keep_both_inclusion_junctions() {
+    for k in 3..=12 {
+        let s = sim(k);
+        for (i, g) in s.genes.iter().enumerate() {
+            let rest = [&s.seq[g[1].0..g[1].1], &s.seq[g[2].0..g[2].1]];
+            for left in [20, 45, 70] {
+                let m = align(&s, &read(&s, g, left, &rest), i % 3 == 0);
+                assert_eq!(
+                    junctions(&m),
+                    [(g[0].1, g[1].0), (g[1].1, g[2].0)],
+                    "k={k} gene {i} left {left}"
+                );
+                assert_eq!((m.nm(), m.indel_delta), (0, 0));
+            }
+        }
+    }
+}
+
+/// A 1-3 bp deletion 0-3 bp from either long exon's junction edge stays a deletion of that size at
+/// the annotated junctions, wherever its equivalent placements lie.
+#[test]
+fn small_deletions_next_to_a_junction_stay_deletions() {
+    for k in [3, 5, 8, 12] {
+        let s = sim(k);
+        for (i, g) in s.genes.iter().enumerate() {
+            let (ex2, ex3) = (&s.seq[g[1].0..g[1].1], &s.seq[g[2].0..g[2].1]);
+            let e1 = &s.seq[g[0].1 - 60..g[0].1];
+            for (d, off) in (1..=3).flat_map(|d| (0..=3).map(move |off| (d, off))) {
+                let donor = [&e1[..60 - off - d], &e1[60 - off..], ex2, ex3].concat();
+                let acc = [e1, ex2, &ex3[..off], &ex3[off + d..]].concat();
+                for r in [donor, acc] {
+                    let m = align(&s, &r[..LEN], false);
+                    let known = [(g[0].1, g[1].0), (g[1].1, g[2].0)];
+                    assert_eq!(junctions(&m), known, "k={k} gene {i} del {d} at {off}");
+                    assert_eq!(
+                        (usize::from(m.nm()), m.indel_delta),
+                        (d, i8::try_from(d).unwrap())
+                    );
+                }
+            }
+        }
+    }
+}

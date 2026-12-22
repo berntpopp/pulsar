@@ -114,6 +114,7 @@ fn assemble_rescued_mate(
         hp: 0,
         ps: 0,
         soft_clipped: 0,
+        concordant: None,
         r_start: u8::try_from(r_start).unwrap_or(0),
         r_end: u8::try_from(r_end).unwrap_or(0),
         indel_r_pos: 0,
@@ -284,6 +285,7 @@ fn eval_right_splice(
             try_chain_second_gtf_donor(ctx, r_outer, (a, m_len1), min_req)
     {
         (m_len1, r_outer, chain, penalty) = (ml1, r_end2, Some((j2, sp2)), pen2);
+        (edits, alt_matches) = count_block_edits(ctx, b, a as usize, usize::from(ml1));
         (edits, alt_matches) = (edits.saturating_add(ed2), alt_matches.saturating_add(alt2));
     } else if len1 < min_req
         || (count_range_ones(&ctx.read.hq_mask, r_outer, m) > 6 && !(len1 >= 18 && edits <= 1))
@@ -301,6 +303,16 @@ fn eval_right_splice(
         alt_matches,
         penalty,
     })
+}
+
+/// Edits and ALT matches of the ungapped block of `len` bp at read offset `r` and position `g`: a
+/// middle exon trimmed back to its chained junction no longer holds what its extension counted.
+fn count_block_edits(ctx: &CoreContext<'_>, r: usize, g: usize, len: usize) -> (u8, u8) {
+    let mut state = (0, 0, 0);
+    for k in 0..len {
+        step_overhang_base(ctx.chr, ctx.read, r + k, g + k, &mut state);
+    }
+    (state.1, state.2)
 }
 
 /// A chained 2nd junction: junction, its span, first-span length, read end, edits, and
@@ -450,6 +462,8 @@ fn eval_left_splice(
             try_chain_second_gtf_acceptor(ctx, r_outer, (g_start1, m_len1), min_req)
     {
         (m_len1, r_outer, chain, penalty) = (ml1, r_start0, Some((j0, sp0)), pen0);
+        let bp = usize::from(ml1);
+        (edits, alt_matches) = count_block_edits(ctx, b - bp, d as usize - bp, bp);
         (edits, alt_matches) = (edits.saturating_add(ed0), alt_matches.saturating_add(alt0));
     } else if len < min_req || (left_lead_hq(ctx.read, r_outer) > 6 && !(len >= 18 && edits <= 1)) {
         return None;

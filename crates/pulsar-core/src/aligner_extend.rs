@@ -102,7 +102,20 @@ fn junction_step(ctx: &CoreContext<'_>, mate: &mut MateAlignment, left: bool) ->
     } else {
         append_hit(mate, &hit)
     };
-    applied.then_some((hit.edits.saturating_add(hit.penalty), hit.penalty))
+    // The bases the block was trimmed by belong to the new one now: `hit` counts them there.
+    let (lo, hi) = if left {
+        (rs, hit.r_inner)
+    } else {
+        (hit.r_inner, re)
+    };
+    let gone = |w: &[u64; 3]| u8::try_from(count_range_ones(w, lo, hi)).unwrap_or(u8::MAX);
+    let (ed, alt) = (gone(&err_words), gone(&alt_words));
+    applied.then(|| {
+        mate.core_edits = mate.core_edits.saturating_sub(ed);
+        mate.alt_matches = mate.alt_matches.saturating_sub(alt);
+        let added = hit.edits.saturating_sub(ed);
+        (added.saturating_add(hit.penalty), hit.penalty)
+    })
 }
 
 /// `true` if an inline indel lies within 4 bp of (or beyond) the read offset being trimmed to.

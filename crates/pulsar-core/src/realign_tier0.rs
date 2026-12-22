@@ -8,16 +8,15 @@
     reason = "canonical lo/hi dual-bitplane SIMD register names"
 )]
 
-use crate::aligner::{IndexedChrom, VirtualTranscriptWindow};
-use crate::aligner_exec::AlignConfig;
+use crate::aligner::IndexedChrom;
+use crate::aligner_mate::compute_template_diff_words;
 use crate::aligner_rescue::{is_adapter_3p_at, is_adapter_5p_at};
 use crate::aligner_verify::{
-    MateAlignment, build_virtual_mate, compute_genomic_diff_words, compute_template_diff_words,
-    count_range_ones, score_with_softclip, update_best_mate,
+    MAX_MATE_SPANS, MateAlignment, compute_genomic_diff_words, count_range_ones,
+    score_with_softclip,
 };
 use crate::realign::{
     BucketReadQuery, BucketVerifyResult, RealignTier, SplicedLocusTemplate, best_range_indel_split,
-    realign_abridged_gapped,
 };
 use crate::seq::PackedRead2Bit;
 
@@ -460,57 +459,6 @@ fn vcf_lcp_advance(
     matched
 }
 
-type VirtualGappedCtx<'a> = (
-    (&'a [u64; 3], &'a [u64; 3]),
-    (usize, usize),
-    &'a AlignConfig,
-);
-
-pub(crate) fn try_full_virtual_gapped(
-    win: &VirtualTranscriptWindow,
-    read: &PackedRead2Bit,
-    info: (i32, bool, usize, bool),
-    ctx: VirtualGappedCtx<'_>,
-    best: &mut Option<MateAlignment>,
-) {
-    let (diag, is_rc, total_errs, full_ok) = info;
-    let ((err_words, alt_words), core, cfg) = ctx;
-    let (m, max_ed) = (usize::from(read.len), cfg.max_edits_for_len(read.len));
-    if full_ok && total_errs <= usize::from(max_ed) {
-        let (ed, alts) = (
-            u8::try_from(total_errs).unwrap_or(u8::MAX),
-            u8::try_from(count_range_ones(alt_words, 0, m)).unwrap_or(0),
-        );
-        let tier = RealignTier::Tier0HammingVcf;
-        if let Some(c) = build_virtual_mate(win, is_rc, (diag, diag, 0, m), (ed, ed, alts, 0), tier)
-        {
-            update_best_mate(best, c);
-        }
-    }
-    if total_errs >= 2
-        && let Some(hit) =
-            realign_abridged_gapped(read, (err_words, alt_words), core, max_ed, |s| {
-                compute_template_diff_words(&win.template, read, diag + i32::from(s))
-            })
-    {
-        let coords = (
-            diag + i32::from(hit.left_shift),
-            diag + i32::from(hit.right_shift),
-            0,
-            m,
-        );
-        let sc = (hit.score, hit.core_edits, hit.alt_matches, 0);
-        if let Some(mut c) = build_virtual_mate(win, is_rc, coords, sc, RealignTier::Tier1AMicroWfa)
-        {
-            (c.indel_r_pos, c.indel_delta) = hit.indel1;
-            if let Some((r2, d2)) = hit.indel2 {
-                c.set_extra_indel(u16::from(r2), d2);
-            }
-            update_best_mate(best, c);
-        }
-    }
-}
-
 /// Bridge 5' or 3' exonic `1..=10 bp` indels on a rescued spliced alignment and score soft-clips.
 pub(crate) fn finalize_rescued_mate(
     chr: &IndexedChrom,
@@ -520,15 +468,13 @@ pub(crate) fn finalize_rescued_mate(
     mut mate: MateAlignment,
 ) -> Option<MateAlignment> {
     let m = usize::from(read.len);
-    // ponytail: the bridges place the junction at `r_start + matched_bases` (`r_end - ..`), off by the
-    // length of an indel already in the terminal span; best_range_indel_split rejects ranges past the
-    // read so this cannot panic. Gate on an ungapped terminal span once its output change is measured.
     if mate.junc_cnt > 0 && mate.span_cnt >= 2 {
-        if mate.r_start >= 8 && !is_adapter_5p_at(read, 0) {
+        if mate.r_start >= 8 && !is_adapter_5p_at(read, 0) && can_bridge(&mate, 0) {
             bridge_left_splice_indel(chr, read, &mut mate);
         }
         let r_e = usize::from(mate.r_end);
-        if m.saturating_sub(r_e) >= 8 && !is_adapter_3p_at(read, r_e) {
+        let last = usize::from(mate.span_cnt - 1);
+        if m.saturating_sub(r_e) >= 8 && !is_adapter_3p_at(read, r_e) && can_bridge(&mate, last) {
             bridge_right_splice_indel(chr, read, &mut mate);
         }
     }
@@ -555,6 +501,26 @@ pub(crate) fn finalize_rescued_mate(
     }
     (mate.edit_distance, mate.soft_clipped) = (score, soft_clipped);
     Some(mate)
+}
+
+/// Whether terminal block `i` can take a bridged indel: it holds none yet (the bridge finds the
+/// junction's read offset from the block length) and the mate has room for one more.
+fn can_bridge(mate: &MateAlignment, i: usize) -> bool {
+    let (inds, n) = mate.indels_u16();
+    let block_bp = u16::try_from(mate.spans[i].end.saturating_sub(mate.spans[i].start));
+    let (lo, hi) = if i == 0 {
+        (
+            0,
+            u16::from(mate.r_start).saturating_add(block_bp.unwrap_or(u16::MAX)),
+        )
+    } else {
+        (
+            u16::from(mate.r_end).saturating_sub(block_bp.unwrap_or(u16::MAX)),
+            u16::MAX,
+        )
+    };
+    (n == 0 || (n == 1 && usize::from(mate.span_cnt) < MAX_MATE_SPANS))
+        && !inds[..n].iter().any(|&(r, _)| (lo..=hi).contains(&r))
 }
 
 fn bridge_left_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mut MateAlignment) {

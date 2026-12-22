@@ -74,3 +74,67 @@ fn overhang_switches_default_on_and_round_trip_off() {
             .is_err()
     );
 }
+
+fn parsed(toml: &str) -> Result<PulsarConfig, String> {
+    let mut cfg = PulsarConfig::default();
+    cfg.apply_toml_str(toml).map(|()| cfg)
+}
+
+/// The aligner and the splice counts share one minimum overhang: either key sets it, and two
+/// different values are refused instead of one being dropped.
+#[test]
+fn both_min_anchor_keys_set_the_same_overhang_or_are_refused() {
+    let anchors = |c: PulsarConfig| (c.align.min_splice_anchor, c.splice_tensor.min_anchor);
+    let (align, tensor) = (
+        "[align]\nmin_splice_anchor = 9\n",
+        "[splice_tensor]\nmin_anchor = 9\n",
+    );
+    assert_eq!(parsed(align).map(anchors), Ok((9, 9)));
+    assert_eq!(parsed(tensor).map(anchors), Ok((9, 9)));
+    assert_eq!(parsed(&format!("{align}{tensor}")).map(anchors), Ok((9, 9)));
+    let err = parsed(&format!("{align}[splice_tensor]\nmin_anchor = 5\n")).map(anchors);
+    assert!(err.is_err_and(|e| e.contains("min_splice_anchor") && e.contains("min_anchor")));
+}
+
+#[test]
+fn outlier_pseudocount_also_sets_the_align_one_unless_that_is_given() {
+    let pseudo = |c: PulsarConfig| (c.align.jaccard_pseudocount, c.outlier.pseudocount);
+    let outlier = "[outlier]\npseudocount = 0.5\n";
+    assert_eq!(parsed(outlier).map(pseudo), Ok((0.5, 0.5)));
+    let both = format!("[align]\njaccard_pseudocount = 0.1\n{outlier}");
+    assert_eq!(parsed(&both).map(pseudo), Ok((0.1, 0.5)));
+}
+
+/// Every written config is accepted again, whichever preset or linked key it came from.
+#[test]
+fn canonical_toml_of_every_preset_is_accepted_and_stable() {
+    for toml in [
+        "",
+        "[splice_tensor]\nmin_anchor = 7\n",
+        "[outlier]\npseudocount = 0.3\n",
+    ] {
+        for preset in ["sr", "ont-drna", "ont-cdna", "hifi"] {
+            let text = parsed(&format!("preset = '{preset}'\n{toml}")).map(|c| c.to_toml_string());
+            let again = text
+                .clone()
+                .and_then(|t| parsed(&t))
+                .map(|c| c.to_toml_string());
+            assert_eq!(text, again);
+        }
+    }
+}
+
+#[test]
+fn small_max_edits_are_honoured_for_every_read_length() {
+    let budget = |max_edits| AlignConfig {
+        max_edits,
+        ..AlignConfig::default()
+    };
+    for len in [50, 100, 150, 192] {
+        assert_eq!(budget(0).max_edits_for_len(len), 0);
+        assert_eq!(budget(0).fast_subs_for_len(len), 0);
+        assert!(budget(2).max_edits_for_len(len) <= 3);
+        assert_eq!(budget(24).max_edits_for_len(len), 24);
+    }
+    assert_eq!(budget(10).max_edits_for_len(150), 13);
+}

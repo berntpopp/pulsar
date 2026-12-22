@@ -229,6 +229,7 @@ fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> Mat
         hp: 0,
         ps: 0,
         soft_clipped: 0,
+        concordant: None,
         r_start: 0,
         r_end: 10,
         indel_r_pos: r_pos,

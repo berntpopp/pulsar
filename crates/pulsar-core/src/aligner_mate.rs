@@ -26,6 +26,9 @@ pub struct MateAlignment {
     /// SAM `PS` phase set of [`Self::hp`] (`0` when untagged).
     pub ps: u32,
     pub soft_clipped: u8,
+    /// Whether the pair is concordant under the run's `max_intron_len` ([`Self::mark_pair`]);
+    /// `None` when no aligner judged it. Drives SAM `FLAG 0x2` and the QC pair counts.
+    pub concordant: Option<bool>,
     pub r_start: u8,
     pub r_end: u8,
     pub indel_r_pos: u8,
@@ -68,6 +71,7 @@ impl MateAlignment {
             hp: 0,
             ps: 0,
             soft_clipped: scores.3,
+            concordant: None,
             r_start: r_range.0,
             r_end: r_range.1,
             indel_r_pos: 0,
@@ -138,11 +142,22 @@ impl MateAlignment {
         fs <= rs.saturating_add(4) && fs <= re && (max_e.saturating_sub(min_s) as usize) <= max_span
     }
 
-    /// Check inward `FR` proper-pair orientation and span (`<= 504_000` bp) on the same chromosome.
+    /// Whether the pair is proper: as judged by the aligner ([`Self::mark_pair`]), else inward `FR`
+    /// orientation and span (`<= 504_000` bp) on the same chromosome.
     #[inline]
     #[must_use]
     pub const fn is_proper_pair(&self, other: &Self) -> bool {
-        self.is_proper_pair_with_max(other, 500_000)
+        match (self.concordant, other.concordant) {
+            (Some(a), Some(b)) => a && b,
+            _ => self.is_proper_pair_with_max(other, 500_000),
+        }
+    }
+
+    /// Judge the pair under the run's `max_intron_len`, record it on both mates and return it.
+    pub const fn mark_pair(&mut self, other: &mut Self, max_intron_len: u32) -> bool {
+        let ok = self.is_proper_pair_with_max(other, max_intron_len as usize);
+        (self.concordant, other.concordant) = (Some(ok), Some(ok));
+        ok
     }
 
     /// Active exonic spans (`0..span_cnt`).
@@ -433,50 +448,6 @@ pub(crate) fn overlaps_n_run(n_runs: &[(u32, u32)], lo: usize, hi: usize) -> boo
     n_runs.get(idx).is_some_and(|&(start, _)| start < hi_u)
 }
 
-pub(crate) fn project_template_segments(
-    segments: &[TemplateExonSeg],
-    tpl_range: (u16, u16),
-    strand: SpliceStrand,
-) -> (
-    [AlignedSpan; MAX_MATE_SPANS],
-    u8,
-    [CandidateJunction; MAX_MATE_JUNCS],
-    u8,
-) {
-    let (q_s, q_e) = (u32::from(tpl_range.0), u32::from(tpl_range.0 + tpl_range.1));
-    let (mut spans, mut junctions) = (MateAlignment::empty_spans(), MateAlignment::empty_juncs());
-    let (mut s_cnt, mut j_cnt) = (0usize, 0usize);
-    for seg in segments {
-        let (s_s, s_e) = (
-            u32::from(seg.tpl_offset),
-            u32::from(seg.tpl_offset + seg.len),
-        );
-        let (ov_s, ov_e) = (q_s.max(s_s), q_e.min(s_e));
-        if ov_e > ov_s && s_cnt < MAX_MATE_SPANS {
-            let (g_s, len_u16) = (
-                seg.genomic_start + (ov_s - s_s),
-                u16::try_from(ov_e - ov_s).unwrap_or(0),
-            );
-            if s_cnt > 0 && g_s > spans[s_cnt - 1].end && j_cnt < MAX_MATE_JUNCS {
-                let prev = spans[s_cnt - 1];
-                junctions[j_cnt] =
-                    CandidateJunction::new(prev.end, g_s, prev.matched_bases, len_u16, strand);
-                j_cnt += 1;
-            }
-            (spans[s_cnt], s_cnt) = (
-                AlignedSpan::new(g_s, g_s + u32::from(len_u16), len_u16),
-                s_cnt + 1,
-            );
-        }
-    }
-    (
-        spans,
-        u8::try_from(s_cnt).unwrap_or(0),
-        junctions,
-        u8::try_from(j_cnt).unwrap_or(0),
-    )
-}
-
 pub(crate) fn build_segments_template(
     chr: &IndexedChrom,
     segs: &[TemplateExonSeg],
@@ -491,6 +462,14 @@ pub(crate) fn build_segments_template(
         let copy_len = eu.saturating_sub(su);
         mrna_ref[cur..cur + copy_len].copy_from_slice(&chr.ref_seq[su..eu]);
         chr.copy_alt_slice(su, &mut mrna_alt[cur..cur + copy_len]);
+        // Match the genomic planes: the second ALT of a `1/2` site takes the REF plane.
+        let lo = chr.alt2_bases.partition_point(|&(p, _)| (p as usize) < su);
+        for &(p, b) in chr.alt2_bases[lo..]
+            .iter()
+            .take_while(|&&(p, _)| (p as usize) < eu)
+        {
+            mrna_ref[cur + p as usize - su] = b;
+        }
         cur += copy_len;
     }
     SplicedLocusTemplate::from_ref_alt_ascii(&mrna_ref[..cur], &mrna_alt[..cur])
@@ -524,164 +503,5 @@ pub(crate) fn slice_window_segments_into(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner::{
-        AlignConfig, IndexContig, IndexSnp, VariantSplicedIndex, align_pair_mates,
-    };
-    use crate::aligner_denovo::{
-        classify_donor_dinuc, classify_dual_allele_motif, rescue_denovo_split_read,
-        rescue_mate_near_anchor,
-    };
-    use crate::seq::{PackedRead2Bit, mix64};
-    use crate::splicing::{AlignedSpan, SpliceStrand};
-
-    #[test]
-    fn rescue_mate_near_spliced_anchor_skips_intronic_decoy_10mers() {
-        let mut seq: Vec<u8> = (0..25_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xA11C_E001) & 3) as usize])
-            .collect();
-        let mate_seq = seq[21_100..21_200].to_vec();
-        for copy_idx in 0..4usize {
-            let base = 3_000 + copy_idx * 2_000;
-            for &off in &[12usize, 25, 45, 75, 85] {
-                seq[base + off..base + off + 10].copy_from_slice(&mate_seq[off..off + 10]);
-            }
-        }
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq,
-            }],
-            &[],
-            &[],
-        );
-        let mut anchor = MateAlignment::single_span(
-            (0, false, RealignTier::Tier0HammingVcf),
-            (0, 0, 0, 0),
-            (0, 100),
-            AlignedSpan::new(1_000, 1_050, 50),
-        );
-        anchor.spans[1] = AlignedSpan::new(21_000, 21_050, 50);
-        (anchor.span_cnt, anchor.junc_cnt) = (2, 1);
-        let r2 = PackedRead2Bit::from_ascii(&mate_seq, &[b'I'; 100]).revcomp();
-        let res =
-            rescue_mate_near_anchor(&idx, &anchor, (&r2, true), &AlignConfig::default()).unwrap();
-        assert_eq!(
-            (res.start_pos(), res.end_pos(), res.edit_distance),
-            (21_100, 21_200, 0)
-        );
-    }
-
-    #[test]
-    fn reanchors_multimapping_r1_on_unique_r2_across_100kb_paralog() {
-        let mut seq: Vec<u8> = (0..110_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xB22D_F002) & 3) as usize])
-            .collect();
-        let paralog = seq[2_000..2_500].to_vec();
-        seq[102_000..102_500].copy_from_slice(&paralog);
-        let c = IndexContig {
-            name: "c1".into(),
-            seq: seq.clone(),
-        };
-        let idx = VariantSplicedIndex::build(&[c], &[], &[]);
-        let r1 = PackedRead2Bit::from_ascii(&seq[102_100..102_200], &[b'I'; 100]);
-        let r2 = PackedRead2Bit::from_ascii(&seq[102_550..102_650], &[b'I'; 100]).revcomp();
-        let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default());
-        let (a, b) = (m1.unwrap(), m2.unwrap());
-        assert_eq!(
-            (a.start_pos(), b.start_pos(), a.nh, b.nh),
-            (102_100, 102_550, 1, 1)
-        );
-    }
-
-    #[test]
-    fn donor_dinuc_strand_mask_preserves_reverse_strand_under_het_snp_and_12_alt() {
-        let mut seq: Vec<u8> = (0..4_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xC33E_1234) & 3) as usize])
-            .collect();
-        seq[1_200..1_202].copy_from_slice(b"CT");
-        seq[2_198..2_200].copy_from_slice(b"AC");
-        seq[500] = b'A';
-        let snp = |pos_0b, alt_base| IndexSnp {
-            chrom_id: 0,
-            pos_0b,
-            alt_base,
-        };
-        let snps = [snp(1_200, b'G'), snp(500, b'C'), snp(500, b'T')];
-        let c = IndexContig {
-            name: "c1".into(),
-            seq: seq.clone(),
-        };
-        let idx = VariantSplicedIndex::build(&[c], &snps, &[]);
-        let chr = &idx.chroms[0];
-        assert_eq!(
-            (
-                chr.alt_base_at(500).unwrap_or(0),
-                classify_donor_dinuc(chr, 1_200)
-            ),
-            (b'C', 3)
-        );
-        assert_eq!(
-            classify_dual_allele_motif(chr, 1_200, 2_200),
-            Some(SpliceStrand::Reverse)
-        );
-        let r1_seq = [&seq[1_140..1_200], &seq[2_200..2_260]].concat();
-        let r1 = PackedRead2Bit::from_ascii(&r1_seq, &[b'I'; 120]);
-        let r2 = PackedRead2Bit::from_ascii(&seq[2_300..2_400], &[b'I'; 100]).revcomp();
-        let m1 = align_pair_mates(&idx, &r1, &r2, &AlignConfig::default())
-            .0
-            .unwrap();
-        assert_eq!(
-            (m1.junc_cnt, m1.junctions_slice()[0].strand),
-            (1, SpliceStrand::Reverse)
-        );
-        let mut alt2_seq = seq[450..550].to_vec();
-        alt2_seq[50] = b'T';
-        let r1_alt2 = PackedRead2Bit::from_ascii(&alt2_seq, &[b'I'; 100]);
-        let r2_alt2 = PackedRead2Bit::from_ascii(&seq[600..700], &[b'I'; 100]).revcomp();
-        let m_alt2 = align_pair_mates(&idx, &r1_alt2, &r2_alt2, &AlignConfig::default())
-            .0
-            .unwrap();
-        assert_eq!((m_alt2.start_pos(), m_alt2.edit_distance), (450, 0));
-    }
-
-    #[test]
-    fn split_read_rescue_ranks_multi_vote_diagonals_above_24_single_vote_decoys() {
-        let mut seq: Vec<u8> = (0..4_000u64)
-            .map(|i| b"ACGT"[(mix64(i ^ 0xD44F_5678) & 3) as usize])
-            .collect();
-        seq[1_050..1_052].copy_from_slice(b"GT");
-        seq[1_998..2_000].copy_from_slice(b"AG");
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "c1".into(),
-                seq: seq.clone(),
-            }],
-            &[],
-            &[],
-        );
-        let raw = [&seq[1_000..1_050], &seq[2_000..2_060]].concat();
-        let read = PackedRead2Bit::from_ascii(&raw, &[b'I'; 110]);
-        let mut g_hits: Vec<(u8, u16, u32)> = (0..28u32).map(|i| (0, 0, 100 + i * 25)).collect();
-        g_hits.extend([
-            (0, 5, 1_005),
-            (0, 20, 1_020),
-            (0, 60, 2_010),
-            (0, 80, 2_030),
-        ]);
-        let m = rescue_denovo_split_read(&idx, &read, false, &mut g_hits, &AlignConfig::default())
-            .unwrap();
-        assert_eq!(
-            (m.span_cnt, m.junc_cnt, m.start_pos(), m.end_pos()),
-            (2, 1, 1_000, 2_060)
-        );
-    }
-
-    #[test]
-    fn build_n_runs_matches_is_acgt_across_8_byte_boundaries_and_u() {
-        let seq = b"ACGTUacgtuNNACGTACGTNRACGTu";
-        let got = build_n_runs(seq);
-        assert_eq!(got, vec![(10, 12), (20, 22)]);
-    }
-}
+#[path = "aligner_mate_tests.rs"]
+mod tests;

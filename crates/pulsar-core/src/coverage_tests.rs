@@ -28,6 +28,7 @@ pub(super) fn mock_spliced_mate(nh: u8, spans: &[(u32, u32)]) -> MateAlignment {
         hp: 0,
         ps: 0,
         nh,
+        concordant: None,
         r_start: 0,
         r_end: 100,
         indel_r_pos: 0,

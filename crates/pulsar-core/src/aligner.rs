@@ -42,7 +42,7 @@ pub const MAX_INDEX_CONTIGS: usize = 255;
 /// Flat coordinates in `[0, VIRTUAL_COORD_BASE)` map to concatenated contigs (`<= 3.355 Gbp`);
 /// `[VIRTUAL_COORD_BASE, 0xF000_0000)` encodes `(win_id << 9) | tpl_pos` (`< SENTINEL_NIBBLE_MASK`).
 pub const VIRTUAL_COORD_BASE: u32 = 0xC800_0000;
-const MAX_VIRTUAL_WINDOWS: u32 = (0xF000_0000 - VIRTUAL_COORD_BASE) >> 9;
+pub(crate) const MAX_VIRTUAL_WINDOWS: u32 = (0xF000_0000 - VIRTUAL_COORD_BASE) >> 9;
 const GENOMIC_SLAB_STRIDE: usize = 65_536;
 const VWIN_HALF: usize = MAX_TEMPLATE_LEN >> 1; // 160-bp canonical flank per junction side
 
@@ -62,6 +62,11 @@ pub enum IndexLimitError {
         next_offset: u64,
         max: u32,
     },
+    /// GTF exon-junction windows beyond the seed coordinate space.
+    TooManyJunctionWindows {
+        count: usize,
+        max: usize,
+    },
     TagRepeatCapExceeded {
         tag: u64,
         count: usize,
@@ -80,7 +85,30 @@ pub enum IndexLimitError {
 
 impl core::fmt::Display for IndexLimitError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::TooManyContigs { count, max } => write!(
+                f,
+                "the reference has {count} contigs, at most {max} are supported: keep only the \
+                 chromosomes you need (e.g. `samtools faidx genome.fa chr1 chr2 ... > sub.fa`), or \
+                 use --primary-only, which drops contigs named with '_', 'HLA-' or 'EBV'"
+            ),
+            Self::FlatCoordOverflow {
+                contig,
+                next_offset,
+                max,
+            } => write!(
+                f,
+                "the reference is too long: {next_offset} bp up to and including contig '{contig}', \
+                 less than {max} bp in total are supported: remove contigs, or use --primary-only, \
+                 which drops contigs named with '_', 'HLA-' or 'EBV'"
+            ),
+            Self::TooManyJunctionWindows { count, max } => write!(
+                f,
+                "the GTF gives {count} distinct exon-junction windows, at most {max} are supported: \
+                 use a smaller annotation (e.g. only the basic or canonical transcripts)"
+            ),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
@@ -139,7 +167,11 @@ pub struct IndexedChrom {
     pub ref_seq: Vec<u8>,
     /// Sorted `(pos_0b, alt_base)` sparse VCF ALT bases (lowercase marks H2 phased ALT).
     pub alt_bases: Vec<(u32, u8)>,
+    /// REF / ALT match planes. At a site of [`Self::alt2_bases`] the REF plane holds the second ALT.
     pub blocks: ChromPlanes,
+    /// Sorted `(pos_0b, ALT2)` of tri-allelic (`1/2`) sites. Alignment matches either ALT there, so
+    /// REF-relative counts have to look at the read base (`count_triallelic`).
+    pub alt2_bases: Vec<(u32, u8)>,
     /// Sorted `(donor_pos, acceptor_pos, strand)` from GTF transcripts.
     pub annotated_donors: Vec<(u32, u32, SpliceStrand)>,
     /// Sorted `(acceptor_pos, donor_pos, strand)` from GTF transcripts.
@@ -284,7 +316,7 @@ impl VariantSplicedIndex {
         };
         let mut chroms = try_build_indexed_chroms(contigs, snps, plan)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
-        let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
+        let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts)?;
         let total_ref_bp: usize = chroms.iter().map(|c| c.ref_seq.len()).sum();
         let div = if low_mem { 14 } else { 7 };
         let est_seeds = total_ref_bp.div_ceil(div) + snps.len() * 4 + virtual_windows.len() * 6;
@@ -395,7 +427,7 @@ impl VariantSplicedIndex {
         validate_dense_hash_index(&hash_index.as_view())?;
         let mut chroms = try_build_indexed_chroms(contigs, snps, plan)?;
         populate_annotated_junction_tables(&mut chroms, transcripts);
-        let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts);
+        let virtual_windows = build_virtual_transcript_windows(&chroms, transcripts)?;
         Ok(Self {
             chroms,
             virtual_windows,
@@ -554,6 +586,9 @@ fn build_chrom_alt(ref_seq: &[u8], list: Option<&Vec<(u32, u8)>>) -> ChromAltPla
     het.dedup();
     hom.sort_unstable();
     hom.dedup();
+    // A third ALT cannot be stored; the first of each site is kept, as the planes hold only one.
+    alt2.sort_by_key(|&(p, _)| p);
+    alt2.dedup_by_key(|&mut (p, _)| p);
     (alt_bases, het, hom, alt2)
 }
 
@@ -568,7 +603,7 @@ fn build_chrom_blocks(
     pre: Option<ChromPlanes>,
     ref_seq: &[u8],
     alt_bases: &[(u32, u8)],
-    alt2: Vec<(u32, u8)>,
+    alt2: &[(u32, u8)],
 ) -> ChromPlanes {
     if skip {
         return ChromPlanes::default();
@@ -581,7 +616,7 @@ fn build_chrom_blocks(
         }
         b
     });
-    for (pos, b2) in alt2 {
+    for &(pos, b2) in alt2 {
         blocks.set_ref_base(pos as usize, b2);
     }
     blocks
@@ -625,7 +660,7 @@ fn try_build_indexed_chroms(
             let chrom_id = u8::try_from(idx).unwrap_or(0);
             let (alt_bases, het_snps, hom_alt_snps, alt2) =
                 build_chrom_alt(&c.seq, snp_map.get(&chrom_id));
-            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_bases, alt2);
+            let blocks = build_chrom_blocks(skip_blocks, pre, &c.seq, &alt_bases, &alt2);
             let n_runs = build_n_runs(&c.seq);
             IndexedChrom {
                 name: c.name,
@@ -633,6 +668,7 @@ fn try_build_indexed_chroms(
                 ref_seq: c.seq,
                 alt_bases,
                 blocks,
+                alt2_bases: alt2,
                 annotated_donors: Vec::new(),
                 annotated_acceptors: Vec::new(),
                 learned_donors: Vec::new(),
@@ -791,9 +827,9 @@ fn scan_alt_diff_windows(
 fn build_virtual_transcript_windows(
     chroms: &[IndexedChrom],
     transcripts: &[IndexTranscript],
-) -> Vec<VirtualTranscriptWindow> {
+) -> Result<Vec<VirtualTranscriptWindow>, IndexLimitError> {
     if chroms.is_empty() || transcripts.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut by_chr: Vec<Vec<&IndexTranscript>> = vec![Vec::new(); chroms.len()];
     for tx in transcripts {
@@ -803,7 +839,7 @@ fn build_virtual_transcript_windows(
             bucket.push(tx);
         }
     }
-    chroms
+    let windows: Vec<VirtualTranscriptWindow> = chroms
         .par_iter()
         .zip(by_chr.par_iter())
         .with_max_len(1)
@@ -818,8 +854,19 @@ fn build_virtual_transcript_windows(
         .collect::<Vec<_>>()
         .into_iter()
         .flatten()
-        .take(MAX_VIRTUAL_WINDOWS as usize)
-        .collect()
+        .collect();
+    check_window_count(windows.len())?;
+    Ok(windows)
+}
+
+/// Every window needs its own seed coordinates ([`pack_virtual_coord`]); past the cap the last
+/// contigs would lose their annotated junctions silently.
+pub(crate) const fn check_window_count(count: usize) -> Result<(), IndexLimitError> {
+    let max = MAX_VIRTUAL_WINDOWS as usize;
+    if count > max {
+        return Err(IndexLimitError::TooManyJunctionWindows { count, max });
+    }
+    Ok(())
 }
 
 fn append_tx_spliced_windows(

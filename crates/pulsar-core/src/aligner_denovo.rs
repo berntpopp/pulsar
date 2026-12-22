@@ -549,20 +549,62 @@ pub(crate) fn try_banded_single_indel_gapped(
     }
 }
 
-/// Drop `1/1` matches from the mate's het ALT count and set its SAM `HP`/`PS` haplotype.
-pub(crate) fn tag_mate_haplotype(
+/// Finish a chosen mate: per-block read bases, het ALT count without `1/1` matches, SAM `HP`/`PS`.
+/// A mate whose blocks, indels and clips disagree is not an alignment and is dropped.
+pub(crate) fn finish_mate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     best: &mut Option<MateAlignment>,
 ) {
     let Some(m) = best else { return };
-    let Some(chr) = index.chroms.get(usize::from(m.chrom_id)) else {
+    let chr = index.chroms.get(usize::from(m.chrom_id));
+    let len = usize::from(read.len);
+    let Some(chr) = chr.filter(|c| m.is_consistent(len, c.ref_seq.len())) else {
+        debug_assert!(false, "inconsistent mate: {m:?}");
+        *best = None;
         return;
     };
+    m.sync_block_read_bases(len);
     if m.alt_matches > 0 && chr.has_alt() {
         let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches);
         m.alt_matches -= sub;
         m.core_edits = m.core_edits.saturating_add(sub);
     }
+    if !chr.alt2_bases.is_empty() {
+        correct_triallelic_edits(chr, read, m);
+    }
     (m.hp, m.ps) = mate_haplotype(chr, read, m);
+}
+
+/// The REF plane holds the second ALT of a `1/2` site: count a read that carries it as one edit
+/// against the reference (`NM`), and take back the edit charged to a read with the true REF base.
+fn correct_triallelic_edits(chr: &IndexedChrom, read: &PackedRead2Bit, m: &mut MateAlignment) {
+    let rd = if m.is_rc { read.revcomp() } else { *read };
+    let mut walked = usize::from(m.r_start);
+    let (spans, n) = (m.spans, usize::from(m.span_cnt));
+    for sp in &spans[..n] {
+        let i = chr.alt2_bases.partition_point(|s| s.0 < sp.start);
+        let sites = chr.alt2_bases[i..].iter().take_while(|s| s.0 < sp.end);
+        for &(p, alt2) in sites {
+            let q = m.read_offset_past_indels(walked + (p - sp.start) as usize);
+            let Some(base) = q.and_then(|q| called_base(&rd, q)) else {
+                continue;
+            };
+            if base == alt2 {
+                m.core_edits = m.core_edits.saturating_add(1);
+            } else if base.eq_ignore_ascii_case(&chr.ref_seq[p as usize]) {
+                m.core_edits = m.core_edits.saturating_sub(1);
+                m.edit_distance = m.edit_distance.saturating_sub(1);
+            }
+        }
+        walked += (sp.end - sp.start) as usize;
+    }
+}
+
+/// Upper-case read base at `q`, at any quality; `None` for `N` or past the read end.
+fn called_base(rd: &PackedRead2Bit, q: usize) -> Option<u8> {
+    let (w, b) = (q >> 6, q & 63);
+    let called = q < usize::from(rd.len) && (rd.n_mask[w] >> b) & 1 == 0;
+    let code = ((rd.seq_lo[w] >> b) & 1) | (((rd.seq_hi[w] >> b) & 1) << 1);
+    called.then(|| b"ACGT"[(code & 3) as usize])
 }
