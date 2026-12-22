@@ -221,6 +221,7 @@ mod tests {
             ref_allele: Vec::new(),
             alt_allele: Vec::new(),
             is_rna_edit: false,
+            is_low_gq: false,
             second_alt: None,
         }
     }

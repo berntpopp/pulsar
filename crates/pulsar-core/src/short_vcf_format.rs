@@ -7,6 +7,7 @@ use crate::short_vcf::ShortVcfRecord;
 const VCF_HEADER_BODY: &str = concat!(
     "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
     "##FILTER=<ID=RNA_EDIT,Description=\"Suspected APOBEC/ADAR RNA-editing site\">\n",
+    "##FILTER=<ID=LowGQ,Description=\"GQ is below 20: the genotype is uncertain\">\n",
     "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Informative read depth\">\n",
     "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
     "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
@@ -58,7 +59,11 @@ pub fn append_short_read_vcf_rows(
             .map_or("unknown", |(n, _)| n.as_str());
         let ref_s = allele(&r.ref_allele, r.ref_base);
         let alt_s = allele(&r.alt_allele, r.alt_base);
-        let flt = if r.is_rna_edit { "RNA_EDIT" } else { "PASS" };
+        let flt = match (r.is_low_gq, r.is_rna_edit) {
+            (true, _) => "LowGQ",
+            (false, true) => "RNA_EDIT",
+            (false, false) => "PASS",
+        };
         let (gt, [p0, p1, p2]) = (r.gt.as_vcf_str(), r.pl);
         let [mut alt2, mut af2, mut ad2, mut pl2] = [const { String::new() }; 4];
         if let Some(b) = &r.second_alt {
