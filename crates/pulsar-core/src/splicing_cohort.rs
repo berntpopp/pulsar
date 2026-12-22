@@ -605,11 +605,13 @@ impl<'a> CohortScreen<'a> {
         }
     }
 
-    /// Number of tested cells of each cohort sample.
+    /// Of each cohort sample the number of tested cells, and whether one of them is at a junction
+    /// tested in at least half of the cohort. Samples without such a junction (another contig naming,
+    /// say) are compared with a few others at most and add nothing to the background of the rest.
     #[must_use]
-    pub fn tested_per_sample(&self) -> Vec<usize> {
+    pub fn tested_per_sample(&self) -> Vec<(usize, bool)> {
         let n = self.rows.len();
-        let mut out = vec![0; n];
+        let mut out = vec![(0, false); n];
         if n < 3 {
             return out;
         }
@@ -619,8 +621,10 @@ impl<'a> CohortScreen<'a> {
             let at = (self.rows, &self.csr);
             collect_active_samples_for_junction(at, k_idx, &self.cfg, all, &mut obs);
             if obs.len() >= 3 {
+                let common = 2 * obs.len() >= n;
                 for o in &obs {
-                    out[o.0] += 1;
+                    out[o.0].0 += 1;
+                    out[o.0].1 |= common;
                 }
             }
         }

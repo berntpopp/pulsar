@@ -60,6 +60,13 @@ pub(crate) struct SpliceScreenArgs {
     bb_ae: Option<SpliceAeConfig>,
 }
 
+impl SpliceScreenArgs {
+    /// Name of cohort sample `s`: reported samples first, then the panel.
+    fn name(&self, s: usize) -> &str {
+        (self.samples.iter().chain(&self.panel).nth(s)).map_or("?", |x| x.0.as_str())
+    }
+}
+
 fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
     let (name, path) = spec.split_once('=').ok_or_else(|| {
         CliError::InvalidArgs(format!("expected <sample>=<fraser.tsv>, got '{spec}'"))
@@ -534,48 +541,77 @@ fn no_data_names<'a>(cohort: &[Vec<Fraser2JaccardRow>], a: &'a SpliceScreenArgs)
         .collect()
 }
 
-/// The output mode for the samples that have data: an empty table adds nothing to the background.
+/// The output mode for the samples that are `comparable`, i.e. have tested junctions in common with
+/// the cohort: the others (empty tables, another contig naming, a hopelessly shallow library) add
+/// nothing to the background and do not count.
 #[expect(clippy::print_stderr, reason = "user-facing warning")]
-fn usable_mode(cohort: &[Vec<Fraser2JaccardRow>], a: &SpliceScreenArgs) -> Result<Mode, CliError> {
-    let empty = no_data_names(cohort, a);
-    if empty.is_empty() {
-        return screen_mode(cohort.len());
+fn usable_mode(comparable: &[bool], a: &SpliceScreenArgs) -> Result<Mode, CliError> {
+    let left_out: Vec<&str> = (comparable.iter().enumerate())
+        .filter(|(_, ok)| !**ok)
+        .map(|(s, _)| a.name(s))
+        .collect();
+    let total = comparable.len();
+    if left_out.is_empty() {
+        return screen_mode(total);
     }
-    let (total, list) = (cohort.len(), empty.join(", "));
-    let mode = screen_mode(total - empty.len()).map_err(|e| {
-        CliError::InvalidArgs(format!(
-            "{e}; {} of {total} samples have no data: {list}",
-            empty.len()
-        ))
-    })?;
-    eprintln!(
-        "pulsar splice-screen: warning: {} of {total} samples have no data and do not count towards \
-         the cohort size: {list}",
-        empty.len()
+    let what = format!(
+        "{} of {total} samples have no testable junction in common with the cohort (no reads, or \
+         other contig names?) and do not count towards the cohort size: {}",
+        left_out.len(),
+        left_out.join(", ")
     );
+    let mode = screen_mode(total - left_out.len())
+        .map_err(|e| CliError::InvalidArgs(format!("{e}; {what}")))?;
+    eprintln!("pulsar splice-screen: warning: {what}");
     Ok(mode)
+}
+
+/// Refuse a cohort that is too small without its empty tables before a model is fitted.
+fn check_samples_with_data(
+    cohort: &[Vec<Fraser2JaccardRow>],
+    a: &SpliceScreenArgs,
+) -> Result<(), CliError> {
+    let empty = no_data_names(cohort, a);
+    let list = empty.join(", ");
+    screen_mode(cohort.len() - empty.len())
+        .map(|_| ())
+        .map_err(|e| {
+            CliError::InvalidArgs(format!(
+                "{e}; {} of {} samples have no data: {list}",
+                empty.len(),
+                cohort.len()
+            ))
+        })
 }
 
 pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError> {
     screen_mode(a.samples.len() + a.panel.len())?;
     check_output(&a.out)?;
     let (cohort, chroms) = load_cohort(a)?;
-    let mode = usable_mode(&cohort, a)?;
+    check_samples_with_data(&cohort, a)?;
+    // The fit and the tested cells do not depend on the output filters. Fitted before the output is
+    // opened, so an untestable cohort writes no `.partial`.
+    let cfg = Fraser2OutlierConfig::default();
+    let ae_prep = a
+        .bb_ae
+        .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg, a).map(|p| (ae, p)))
+        .transpose()?;
+    let (tested, comparable): (Vec<usize>, Vec<bool>) = ae_prep.as_ref().map_or_else(
+        || {
+            (CohortScreen::new(&cohort, &cfg)
+                .tested_per_sample()
+                .into_iter())
+            .unzip()
+        },
+        |(_, prep)| prep.tested.iter().map(|&t| (t, t > 0)).unzip(),
+    );
+    let mode = usable_mode(&comparable, a)?;
     let cfg = screen_cfg(mode, a.all);
     let fmt = RowFmt {
         samples: &a.samples,
         chroms: &chroms,
         padj: mode == Mode::Calls || a.all,
     };
-    // fitted before the output is opened, so an untestable cohort writes no `.partial`
-    let ae_prep = a
-        .bb_ae
-        .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg, a).map(|p| (ae, p)))
-        .transpose()?;
-    let tested = ae_prep.as_ref().map_or_else(
-        || CohortScreen::new(&cohort, &cfg).tested_per_sample(),
-        |(_, prep)| prep.tested.clone(),
-    );
     warn_untestable(&a.samples, &tested);
     let per_sample = with_output(&a.out, |w| {
         fmt.header(w)?;
@@ -599,7 +635,7 @@ pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError
         let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let calls = (mode == Mode::Calls && !a.all).then_some(per_sample.as_slice());
         let apart: Vec<usize> = (ae_prep.iter())
-            .flat_map(|(_, prep)| prep.standing_apart.iter().flatten().copied())
+            .flat_map(|(_, prep)| prep.standing_apart.groups.iter().flatten().copied())
             .collect();
         write_output(&path, sample_summary(&names, calls, &tested, &apart))
             .map_err(|e| file_err(&path, e))?;
@@ -678,9 +714,10 @@ mod tests {
         let screen = CohortScreen::new(&cohort, &cfg);
         let (total, cells) = screen.cells(0..cohort.len(), 1.0, |c| c.sample_idx);
         let per = screen.tested_per_sample();
-        assert_eq!(per.iter().sum::<usize>(), total);
-        for (s, &n) in per.iter().enumerate() {
+        assert_eq!(per.iter().map(|t| t.0).sum::<usize>(), total);
+        for (s, &(n, comparable)) in per.iter().enumerate() {
             assert_eq!(n, cells.iter().filter(|&&c| c == s).count(), "sample {s}");
+            assert_eq!(comparable, n > 0, "sample {s}");
         }
     }
 

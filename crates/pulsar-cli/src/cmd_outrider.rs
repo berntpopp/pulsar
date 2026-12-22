@@ -16,7 +16,7 @@ use pulsar_core::splicing::SpliceStrand;
 use pulsar_io::error::{IoError, open_maybe_gzip};
 use pulsar_io::partial_file::write_output;
 
-use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err, stands_apart_message};
+use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err, stands_apart_messages};
 use crate::{CliError, next_arg_path, next_parsed};
 
 /// Parsed `pulsar outrider` arguments.
@@ -255,7 +255,7 @@ fn aberrant_table(names: &[(String, PathBuf)], screen: &OutriderScreen) -> Strin
             )
         })
         .collect();
-    let apart = screen.standing_apart.iter().flatten();
+    let apart = screen.standing_apart.groups.iter().flatten();
     rows.extend(apart.map(|&s| (s, "STANDS_APART\tkept")));
     rows.sort_unstable();
     let mut out = String::from("sample\treason\tcalls\n");
@@ -272,18 +272,17 @@ fn aberrant_table(names: &[(String, PathBuf)], screen: &OutriderScreen) -> Strin
 /// Name every aberrant sample, and warn when too few samples are left without the removed ones.
 #[expect(clippy::print_stderr, reason = "user-facing warning")]
 fn warn_aberrant(a: &OutriderArgs, screen: &OutriderScreen) {
-    let name = |s: &usize| a.samples.get(*s).map_or("?", |x| x.0.as_str());
-    for s in &screen.aberrant {
-        let why = if screen.no_reads.contains(s) {
+    let name = |s: usize| a.samples.get(s).map_or("?", |x| x.0.as_str());
+    for &s in &screen.aberrant {
+        let why = if screen.no_reads.contains(&s) {
             "has no reads in the tested genes"
         } else {
             "has outliers in too many genes, so it probably failed; its calls are removed"
         };
         eprintln!("pulsar outrider: warning: sample '{}' {why}", name(s));
     }
-    for group in &screen.standing_apart {
-        let names: Vec<&str> = group.iter().map(name).collect();
-        eprintln!("pulsar outrider: warning: {}", stands_apart_message(&names));
+    for message in stands_apart_messages(&screen.standing_apart, a.samples.len(), name) {
+        eprintln!("pulsar outrider: warning: {message}");
     }
     let left = a.samples.len() - screen.aberrant.len();
     if left < MIN_COHORT {

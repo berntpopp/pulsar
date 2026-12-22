@@ -10,15 +10,13 @@
 //! from the other samples' empirical logits `e_i = logit((k + 0.5) / (n + 1)) - eta_i`, whose sampling
 //! variances are `v_i = 1 / (k + 0.5) + 1 / (n - k + 0.5)`: the moment equation
 //! `sum w_i (e_i - m)^2 = f`, `w_i = 1 / (tau^2 + v_i)`, `f` the residual degrees of freedom (Paule &
-//! Mandel 1982 *J Res NBS* 87:377). A share made of several junctions varies more to one side, so the
-//! same equation over the samples on one side of `m` gives that side its own `tau` if it is larger
-//! (a two-piece normal). Only samples with at least 5 expected reads of either kind count for that:
-//! with fewer the empirical logit is skewed by itself, whatever the share does.
+//! Mandel 1982 *J Res NBS* 87:377). `tau^2` is an estimate, so the normal tail is replaced by that of
+//! Student's `t` with `f` degrees of freedom at the same quantile.
 //!
-//! `tau^2` is an estimate with variance `2 / sum w_i^2`, so the normal tail is replaced by that of
-//! Student's `t` at the same quantile, with Satterthwaite's `(tau^2 + v_s)^2 sum w_i^2` degrees of
-//! freedom (at most the residual ones; `v_s = 1 / (n_s mu (1 - mu))`): few when the tested sample is
-//! much deeper than the ones `tau^2` was learnt from.
+//! One `tau` serves both sides, and `f` is that of the whole background. A spread of its own for each
+//! side is set by the few samples there, which can be other carriers of the same event; degrees of
+//! freedom matched to the depth of the tested sample (Satterthwaite) fall below 1 when it is much
+//! deeper than the cohort, and then no distance is significant.
 //!
 //! A background without visible over-dispersion, such as one without any read of the junction, has
 //! `tau = 0` and says nothing about this family: only the beta-binomial `p` counts there, and
@@ -35,25 +33,13 @@ const STEP: f64 = 0.05;
 const BISECTIONS: usize = 50;
 /// Largest `tau^2` considered.
 const MAX_TAU2: f64 = 100.0;
-/// Expected reads of either kind from which an empirical logit is about normal.
-const MIN_EXPECTED: f64 = 5.0;
 
-/// Spread of the background on one side of its centre.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Side {
-    tau2: f64,
-    /// `sum w_i^2` of the samples it comes from.
-    info: f64,
-    df: f64,
-}
-
-/// Centre of a junction's background on the logit scale (relative to the fitted means) and its spread
-/// below and above.
+/// Centre of a junction's background on the logit scale (relative to the fitted means) and its spread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LogitSpread {
     shift: f64,
-    below: Side,
-    above: Side,
+    tau2: f64,
+    df: f64,
 }
 
 fn logit(p: f64) -> f64 {
@@ -70,11 +56,11 @@ fn centre(resid: &[(f64, f64)], tau2: f64) -> f64 {
     sum / total
 }
 
-/// Solution of the moment equation of `resid` around `mid(tau2)`; `tau2 = 0` if the sampling
-/// variances explain the deviations.
-fn solve(resid: &[(f64, f64)], df: f64, mid: impl Fn(f64) -> f64) -> Side {
+/// `tau^2` that solves the moment equation of `resid`; 0 if the sampling variances explain the
+/// deviations.
+fn between_variance(resid: &[(f64, f64)], df: f64) -> f64 {
     let excess = |tau2: f64| {
-        let m = mid(tau2);
+        let m = centre(resid, tau2);
         let dev: f64 = (resid.iter())
             .map(|&(e, v)| (e - m).powi(2) / (tau2 + v))
             .sum();
@@ -89,11 +75,7 @@ fn solve(resid: &[(f64, f64)], df: f64, mid: impl Fn(f64) -> f64) -> Side {
             hi = tau2;
         }
     }
-    Side {
-        tau2: hi,
-        info: resid.iter().map(|(_, v)| (hi + v).powi(-2)).sum(),
-        df,
-    }
+    hi
 }
 
 impl LogitSpread {
@@ -108,50 +90,31 @@ impl LogitSpread {
                 (fmath::ln(a / b) - logit(mu), 1.0 / a + 1.0 / b)
             })
             .collect();
-        let both = solve(&resid, df, |tau2| centre(&resid, tau2));
-        if both.tau2 <= 0.0 {
-            return None;
-        }
-        let shift = centre(&resid, both.tau2);
-        let share = df / cells.len() as f64;
-        let [below, above] = [true, false].map(|low| {
-            let part: Vec<(f64, f64)> = (resid.iter().zip(cells))
-                .filter(|((e, _), (_, n, mu))| {
-                    (*e < shift) == low && n * mu.min(1.0 - mu) >= MIN_EXPECTED
-                })
-                .map(|(r, _)| *r)
-                .collect();
-            let side = solve(&part, share * part.len() as f64, |_| shift);
-            if side.tau2 > both.tau2 { side } else { both }
-        });
-        Some(Self {
-            shift,
-            below,
-            above,
+        let tau2 = between_variance(&resid, df);
+        (tau2 > 0.0).then(|| Self {
+            shift: centre(&resid, tau2),
+            tau2,
+            df,
         })
     }
 
     /// Two-sided (doubled tail) `p` of `k` of `n` reads at the fitted mean `mu` with leverage `lev`.
     pub(crate) fn two_sided_p(&self, (k, n): (f64, f64), mu: f64, lev: f64) -> f64 {
         let eta = logit(mu) + self.shift;
-        let sd = |side: Side| (side.tau2 * (1.0 + lev.max(0.0))).sqrt();
-        let (sd_below, sd_above) = (sd(self.below), sd(self.above));
+        let sd = (self.tau2 * (1.0 + lev.max(0.0))).sqrt();
         let ln_c = ln_gamma(n + 1.0) - ln_gamma(k + 1.0) - ln_gamma(n - k + 1.0);
         let (mut mass, mut up, mut down) = (0.0, 0.0, 0.0);
         for node in -NODES..=NODES {
             let grow = fmath::exp(f64::from(node) * STEP);
             let (dev, step) = (0.5 * (grow - 1.0 / grow), f64::midpoint(grow, 1.0 / grow));
             let weight = step * fmath::exp(-0.5 * dev * dev);
-            let at = eta + dev * if node < 0 { sd_below } else { sd_above };
+            let at = eta + dev * sd;
             mass += weight;
             up += weight * upper_tail(k, n, at, ln_c);
             down += weight * upper_tail(n - k, n, -at, ln_c);
         }
-        let side = if down < up { self.below } else { self.above };
         let p = (2.0 * up.min(down) / mass).min(1.0);
-        let share = logistic(eta);
-        let var = side.tau2 + 1.0 / (n * share * (1.0 - share)).max(1e-12);
-        student_t_two_sided_p(normal_quantile(p), (var * var * side.info).min(side.df))
+        student_t_two_sided_p(normal_quantile(p), self.df)
     }
 }
 
@@ -238,22 +201,12 @@ mod tests {
 
     #[test]
     fn spread_of_the_background_is_recovered_and_zero_without_over_dispersion() {
-        let sds = |cells: &[BbCell]| {
-            LogitSpread::fit(cells, 1).map(|s| (s.shift, s.below.tau2.sqrt(), s.above.tau2.sqrt()))
-        };
         let near = |a: f64, b: f64| (a - b).abs() < 0.03;
-        let wide = sds(&background(0.8, 5_000.0));
+        let got = LogitSpread::fit(&background(0.8, 5_000.0), 1);
         assert!(
-            wide.is_some_and(|(m, lo, hi)| near(m, 0.0) && near(lo, 0.8) && near(hi, 0.8)),
-            "{wide:?}"
+            got.is_some_and(|s| near(s.shift, 0.0) && near(s.tau2.sqrt(), 0.8)),
+            "{got:?}"
         );
-        // One long side: every eighth sample 2 logits lower.
-        let mut skewed = background(0.1, 5_000.0);
-        for c in skewed.iter_mut().step_by(8) {
-            c.0 = (5_000.0 * logistic(0.0)).round();
-        }
-        let got = sds(&skewed);
-        assert!(got.is_some_and(|(_, lo, hi)| lo > 2.0 * hi), "{got:?}");
         assert_eq!(LogitSpread::fit(&background(0.0, 200.0), 1), None);
         assert_eq!(LogitSpread::fit(&background(0.8, 200.0), 40), None);
     }
@@ -269,6 +222,17 @@ mod tests {
             s.is_some_and(|(far, near)| (1e-3..1e-2).contains(&far) && near > 0.8),
             "{s:?}"
         );
+    }
+
+    /// The spread of these shallow samples is just above their sampling noise; degrees of freedom matched
+    /// to a much deeper sample would be near 1.
+    #[test]
+    fn a_complete_loss_is_significant_however_deep_the_sample_is() {
+        let spread = LogitSpread::fit(&background(0.45, 60.0), 1);
+        for n in [60.0, 600.0, 6_000.0] {
+            let p = spread.map(|s| s.two_sided_p((0.0, n), logistic(2.0), 0.0));
+            assert!(p.is_some_and(|p| p < 1e-6), "{n} reads: {p:?}");
+        }
     }
 
     #[test]

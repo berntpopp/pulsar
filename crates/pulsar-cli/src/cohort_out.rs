@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use pulsar_core::cohort_guard::StandingApart;
 use pulsar_io::error::IoError;
 use pulsar_io::partial_file::{PartialFile, is_device_path};
 
@@ -21,8 +22,29 @@ pub(crate) fn file_err(path: &Path, source: io::Error) -> CliError {
     })
 }
 
+/// Warnings on the samples that stand apart: one per group, or a single one on the design if they are
+/// too many of the `total` samples to be exceptions.
+pub(crate) fn stands_apart_messages<'a>(
+    apart: &StandingApart,
+    total: usize,
+    name: impl Fn(usize) -> &'a str,
+) -> Vec<String> {
+    if apart.unmarked > 0 {
+        return vec![format!(
+            "{} of {total} samples share their profile with at most two others. That describes the \
+             design, not failed samples, so none is marked: several libraries per person, several \
+             tissues or batches? The background should be one comparable library per person; an \
+             event that all libraries of a person share can be missed",
+            apart.unmarked
+        )];
+    }
+    (apart.groups.iter())
+        .map(|g| stands_apart_message(&g.iter().map(|&s| name(s)).collect::<Vec<_>>()))
+        .collect()
+}
+
 /// Warning for samples (`names`, one to three) whose profile no other sample of the cohort shares.
-pub(crate) fn stands_apart_message(names: &[&str]) -> String {
+fn stands_apart_message(names: &[&str]) -> String {
     let (who, model) = if let [one] = names {
         (format!("sample '{one}' stands apart from the cohort"), "it")
     } else {
@@ -31,8 +53,8 @@ pub(crate) fn stands_apart_message(names: &[&str]) -> String {
         (who, "them")
     };
     format!(
-        "{who}: failed or swapped libraries, or another tissue or batch? The model can adapt to \
-         {model}, so few calls there are not evidence of a normal sample"
+        "{who}: failed or swapped libraries, another tissue or batch, or far fewer reads than the \
+         others? The model can adapt to {model}, so few calls there are not evidence of a normal sample"
     )
 }
 

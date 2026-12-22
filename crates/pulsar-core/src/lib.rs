@@ -32,7 +32,7 @@ mod aligner_verify;
 mod aligner_virtual;
 pub mod binning;
 pub mod causal_splice;
-mod cohort_guard;
+pub mod cohort_guard;
 pub mod config;
 pub mod coverage;
 mod coverage_regions;
