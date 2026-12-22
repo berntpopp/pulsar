@@ -12,8 +12,6 @@
 //! negative-binomial tail of the raw count (`outrider_ae`, Brechtmann 2018, #367). Per-sample BH or BY (`--fdr-method`; OUTRIDER
 //! uses BY). Input: raw fragment counts, median-of-ratios size factors.
 
-use std::fmt::Write as _;
-
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -607,35 +605,6 @@ fn null_strata(expressed: &[ExpressedGeneRow]) -> Vec<usize> {
         .zip(&d)
         .map(|(a, b)| a * SPREAD_STRATA + b)
         .collect()
-}
-
-/// Format [`OutriderOutlierCall`] records as a tab-separated table (`.tsv`).
-#[must_use]
-pub fn format_outrider_outliers_tsv(
-    calls: &[OutriderOutlierCall],
-    chrom_names: &[String],
-) -> String {
-    let mut out = String::from(
-        "sample_idx\tgene_id\tgene_name\tchrom\tstrand\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled\n",
-    );
-    for c in calls {
-        let chr = chrom_names
-            .get(usize::from(c.chrom_id))
-            .map_or("*", String::as_str);
-        let st = match c.strand {
-            SpliceStrand::Forward => "+",
-            SpliceStrand::Reverse => "-",
-            SpliceStrand::Unknown | SpliceStrand::NonCanonical => ".",
-        };
-        let (s, id, nm) = (c.sample_idx, &c.gene_id, &c.gene_name);
-        let (obs, exp, lfc, z) = (c.observed_tpm, c.expected_tpm, c.log2_fc, c.z_score);
-        let (pv, qv, nmd) = (c.p_value, c.padj_fdr, c.nmd_mae_coupled);
-        let _ = writeln!(
-            out,
-            "{s}\t{id}\t{nm}\t{chr}\t{st}\t{obs:.4}\t{exp:.4}\t{lfc:.4}\t{z:.4}\t{pv:.6e}\t{qv:.6e}\t{nmd}"
-        );
-    }
-    out
 }
 
 #[cfg(test)]
