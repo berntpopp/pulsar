@@ -5,7 +5,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-dea584?logo=rust&logoColor=white" alt="Rust 1.99.1"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/edition-2024-dea584?logo=rust&logoColor=white" alt="Edition 2024"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe-isolated%20SIMD%2Fhugepage-brightgreen" alt="unsafe isolated"></a>
-  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.24.1"><img src="https://img.shields.io/badge/version-v0.24.1-informational" alt="Version v0.24.1"></a>
+  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.25.0"><img src="https://img.shields.io/badge/version-v0.25.0-informational" alt="Version v0.25.0"></a>
 </p>
 
 **PULSAR** is a clean-room, deterministic short-read (`Illumina PE/SE`, up to `250 bp`) and long-read (`ONT directRNA`, `ONT cDNA`, `PacBio HiFi / Iso-Seq`) RNA-seq aligner, quantifier, and aberrant-splicing / expression-outlier caller written in Rust (`MIT OR Apache-2.0`).
