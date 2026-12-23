@@ -294,6 +294,7 @@ fn sample_fraser_outlier() -> Fraser2CohortOutlier {
             key: PackedJunctionKey::new(0, 4, 12, SpliceStrand::Forward)
                 .unwrap_or(PackedJunctionKey(0)),
             split_count: 40,
+            ambiguous_split: 0,
             h1_alt_count: 20,
             h2_ref_count: 20,
             donor_split_sum: 40,

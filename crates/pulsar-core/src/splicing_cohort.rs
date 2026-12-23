@@ -176,6 +176,7 @@ fn zero_split_row(
         Fraser2JaccardRow {
             key,
             split_count: 0,
+            ambiguous_split: 0,
             h1_alt_count: 0,
             h2_ref_count: 0,
             donor_split_sum: d_sum,

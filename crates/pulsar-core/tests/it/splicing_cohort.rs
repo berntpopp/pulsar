@@ -14,6 +14,7 @@ fn make_row(junc_idx: u32, split: u32, denom: u32) -> Fraser2JaccardRow {
     Fraser2JaccardRow {
         key,
         split_count: split,
+        ambiguous_split: 0,
         h1_alt_count,
         h2_ref_count,
         donor_split_sum: split,

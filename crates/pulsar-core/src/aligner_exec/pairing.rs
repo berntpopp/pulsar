@@ -7,7 +7,9 @@ use crate::aligner_verify::{MateAlignment, cmp_mate_quality};
 use crate::config::AlignConfig;
 use crate::seq::PackedRead2Bit;
 
-const DISCORDANT_PAIR_PENALTY: u16 = 12;
+/// Edits that a placement next to the mate may have more than the best one elsewhere. BWA-MEM's
+/// default accepts about 3; at 12, a similar gene copy near one end of a fusion hid the fusion.
+const DISCORDANT_PAIR_PENALTY: u16 = 4;
 
 type MateRead<'a> = (&'a PackedRead2Bit, bool);
 type Mates = (Option<MateAlignment>, Option<MateAlignment>);

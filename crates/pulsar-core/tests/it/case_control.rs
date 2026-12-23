@@ -44,6 +44,7 @@ fn row(d: u32, a: u32, (split, h1, h2): (u32, u32, u32)) -> Fraser2JaccardRow {
         key: PackedJunctionKey::new(0, d, a, SpliceStrand::Forward)
             .unwrap_or_else(|| unreachable!("valid junction")),
         split_count: split,
+        ambiguous_split: 0,
         h1_alt_count: h1,
         h2_ref_count: h2,
         donor_split_sum: split,

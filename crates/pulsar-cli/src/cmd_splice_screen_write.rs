@@ -8,8 +8,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::splicing::{
-    BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
-    PackedJunctionKey, SpliceStrand,
+    AMBIGUOUS_UNKNOWN, BhPadj, CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow,
+    Fraser2OutlierConfig, PackedJunctionKey, SpliceStrand,
 };
 use pulsar_io::partial_file::PartialFile;
 use pulsar_io::retry_io::RetryIo;
@@ -26,7 +26,7 @@ impl RowFmt<'_> {
         let last = if self.padj { "padj_fdr" } else { "rank" };
         writeln!(
             w,
-            "sample\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\ttotal_denom\tjaccard\tdelta_jaccard\tp_value\t{last}"
+            "sample\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\ttotal_denom\tjaccard\tdelta_jaccard\tp_value\t{last}\tn_split_ambiguous"
         )
     }
 
@@ -59,9 +59,13 @@ impl RowFmt<'_> {
             c.p_value
         )?;
         if self.padj {
-            writeln!(w, "{:.6e}", c.padj_fdr)
+            write!(w, "{:.6e}\t", c.padj_fdr)?;
         } else {
-            writeln!(w, "{rank}")
+            write!(w, "{rank}\t")?;
+        }
+        match c.row.ambiguous_split {
+            AMBIGUOUS_UNKNOWN => writeln!(w, "NA"),
+            n => writeln!(w, "{n}"),
         }
     }
 }
@@ -70,6 +74,7 @@ impl RowFmt<'_> {
 struct AllCell {
     sample: u32,
     split: u32,
+    ambiguous: u32,
     denom: u32,
     key: PackedJunctionKey,
     p: f64,
@@ -82,6 +87,7 @@ impl AllCell {
         Self {
             sample: u32::try_from(c.sample_idx).unwrap_or(u32::MAX),
             split: c.row.split_count,
+            ambiguous: c.row.ambiguous_split,
             denom: c.total_denom,
             key: c.row.key,
             p: c.p_value,
@@ -97,6 +103,7 @@ impl AllCell {
             row: Fraser2JaccardRow {
                 key: self.key,
                 split_count: self.split,
+                ambiguous_split: self.ambiguous,
                 h1_alt_count: 0,
                 h2_ref_count: 0,
                 donor_split_sum: 0,

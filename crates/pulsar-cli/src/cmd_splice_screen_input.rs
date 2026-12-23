@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 
 use pulsar_core::splicing::{
-    Fraser2JaccardRow, PackedJunctionKey, SpliceStrand, drop_unsplit_junctions,
+    AMBIGUOUS_UNKNOWN, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand, drop_unsplit_junctions,
 };
 use pulsar_io::error::{IoError, open_maybe_gzip};
 
@@ -15,7 +15,8 @@ type Site = (u8, u32);
 
 /// One `--out-fraser` table as screen rows; site split sums are rebuilt from the sample's rows
 /// (the file has no per-site columns). When `u_donor` and `u_acceptor` columns are present they
-/// populate `unsplit_donor`/`unsplit_acceptor`; legacy files fall back to `(u_nonsplit, 0)`.
+/// populate `unsplit_donor`/`unsplit_acceptor`; legacy files fall back to `(u_nonsplit, 0)`
+/// and have an unknown `n_split_ambiguous`.
 pub(super) fn parse_fraser_tsv(
     text: &str,
     chroms: &mut Vec<String>,
@@ -35,6 +36,7 @@ pub(super) fn parse_fraser_tsv(
         Some((ud, ua)) => Ok((ud, Some(ua))),
         None => col("u_nonsplit").map(|u| (u, None)),
     }?;
+    let ambiguous = head.iter().position(|h| *h == "n_split_ambiguous");
     let cols = [
         col("chrom")?,
         col("donor_0b")?,
@@ -45,7 +47,7 @@ pub(super) fn parse_fraser_tsv(
     ];
     let mut rows = Vec::new();
     for line in lines.filter(|l| !l.is_empty()) {
-        rows.push(parse_fraser_row(line, &cols, u_cols, chroms)?);
+        rows.push(parse_fraser_row(line, &cols, (u_cols, ambiguous), chroms)?);
     }
     rows.sort_unstable_by_key(|r| r.key);
     rows.dedup_by_key(|r| r.key);
@@ -56,7 +58,7 @@ pub(super) fn parse_fraser_tsv(
 fn parse_fraser_row(
     line: &str,
     cols: &[usize; 6],
-    u_cols: (usize, Option<usize>),
+    (u_cols, ambiguous): ((usize, Option<usize>), Option<usize>),
     chroms: &mut Vec<String>,
 ) -> Result<Fraser2JaccardRow, CliError> {
     let f: Vec<&str> = line.split('\t').collect();
@@ -91,6 +93,8 @@ fn parse_fraser_row(
     Ok(Fraser2JaccardRow {
         key,
         split_count: u32_at(cols[4], "n_split")?,
+        ambiguous_split: ambiguous
+            .map_or(Ok(AMBIGUOUS_UNKNOWN), |i| u32_at(i, "n_split_ambiguous"))?,
         h1_alt_count: 0,
         h2_ref_count: 0,
         donor_split_sum: 0,

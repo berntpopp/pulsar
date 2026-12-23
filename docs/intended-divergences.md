@@ -8,7 +8,7 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
-## Unreleased (vs `v0.24.1`)
+## Release `v0.25.0` (vs `v0.24.1`)
 
 All deltas below were measured on simulated data unless stated otherwise.
 
@@ -91,6 +91,33 @@ All deltas below were measured on simulated data unless stated otherwise.
   `1593 -> 230`. False skips from a SNV `2–7 bp` into an exon whose first
   `15 bp` recur in the next one: `80 -> 0` of 30120 records.
 
+### 4b. A placement next to the mate may have 4 extra edits, not 12
+- **Affected outputs:** SAM/BAM/PCRM and everything derived from them, for pairs
+  whose mates fit best far apart. Golden: none.
+- **Rationale:** A read that fits exactly elsewhere was moved next to its mate if
+  a similar sequence there had up to `12` more edits. At a gene fusion with a
+  paralog near one end, that hid the fusion. BWA-MEM's defaults allow about `3`.
+- **Measured delta:** simulated fusions with a copy of the partner exon next to
+  R1, 600 pairs per row, R2 in the right place: copy with `5 %` differences
+  `1 -> 59 %`, `8 %` `10 -> 98 %`, `10 %` `39 -> 100 %`. Pairs with a `3–12 bp`
+  deletion in R2 and a `2 %` diverged retrocopy elsewhere: `100 %` before and
+  after. The cost: a mate with `5` or more differences from its own gene, whose
+  exact copy lies elsewhere, now goes to that copy.
+
+### 4c. New column `n_split_ambiguous` in the splice tables
+- **Affected outputs:** last column of `--out-fraser` and of the `splice-screen`
+  table. Golden: `sr*.fraser`, `cohort.splice_screen*.tsv`; the other columns are
+  unchanged.
+- **Rationale:** Reads that fit two loci equally well count at annotated
+  junctions, so genes with a near-identical copy (`SMN1`/`SMN2`) stay visible, but
+  the counts mix both copies and nothing showed it. The column holds the part of
+  `n_split` that comes from such reads (short reads `NH > 1`, long reads
+  `MAPQ 0`; a mate that is placed uniquely settles its fragment). `NA` in
+  `splice-screen`: the input table was written without the column.
+- **Measured delta:** `n_split` / ambiguous for a two-exon gene and its copy: `206
+  / 206` at `100 %` identity, `211 / 211` at `99.9 %`, `216 / 2` at `99 %`, `205 /
+  0` at `97 %`.
+
 ### 5. Short reads `> 192 bp` keep their indels
 - **Affected outputs:** SAM/BAM and everything derived from tiled reads.
 - **Rationale:** Tiles were stitched without the indel between them, and reads
@@ -142,7 +169,9 @@ All deltas below were measured on simulated data unless stated otherwise.
   them out also removed normal samples and their calls in cohorts with many
   latent factors. In a cohort of replicates nobody is marked.
 - **Measured delta:** the two planted outliers of the golden cohort: `p = 1.0 ->
-  5.7e-23` and `1.9e-23`. The cohort numbers in
+  5.7e-23` and `1.9e-23`. Complete loss of a junction that other samples use in
+  at least `99.5 %` of the reads, `p < 1e-5` in a simulated cohort of 40: `0 -> 29`
+  of 29. The cohort numbers in
   [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md) come from the
   old null.
 
@@ -196,7 +225,7 @@ All deltas below were measured on simulated data unless stated otherwise.
   clustered ADAR (`A>G` / `T>C`) editing and APOBEC1 (`WCA` / `UAG`) editing.
   `v0.24.0` tags clustered `>= 3` same-strand `A>G`/`T>C` sites within `100 bp`
   (as implemented: within `100 bp` on either side, any genotype; corrected in the
-  unreleased section above)
+  `v0.25.0` section above)
   and skewed canonical `WCA`/`UAG` sites (`AF < 0.30`, `n >= 20`, two-sided
   `BetaBin(n, 0.5, 0.005) p < 1e-4`) with `FILTER=RNA_EDIT` while preserving all
   records, never tagging `--vcf` target sites or indels.

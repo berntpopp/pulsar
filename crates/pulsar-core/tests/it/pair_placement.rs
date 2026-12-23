@@ -82,6 +82,19 @@ fn nearby_copy_that_makes_a_proper_pair_is_still_preferred() {
     assert_eq!((place(m1), place(m2)), ((0, 6_000, 0), (0, 6_200, 3)));
 }
 
+/// A copy next to R1 may have up to 4 edits more than the exact placement elsewhere.
+#[test]
+fn nearby_copy_gives_way_to_an_exact_placement_beyond_four_edits() {
+    for (nm, want) in [(4, (0, 6_200, 4)), (5, (1, 8_000, 0)), (8, (1, 8_000, 0))] {
+        let (mut a, b) = (random_seq(5, 20_000), random_seq(99, 20_000));
+        a[6_200..6_300].copy_from_slice(&diverged(&b[8_000..8_100], nm));
+        let idx = build(&[&a, &b], &[], &[]);
+        let r1 = &a[6_000..6_100];
+        let (m1, m2) = align(&idx, r1, &b[8_000..8_100], &AlignConfig::default());
+        assert_eq!((place(m1), place(m2)), ((0, 6_000, 0), want), "nm {nm}");
+    }
+}
+
 #[test]
 fn mates_of_a_fusion_stay_on_their_own_contigs() {
     let (a, b) = (random_seq(5, 20_000), random_seq(99, 20_000));

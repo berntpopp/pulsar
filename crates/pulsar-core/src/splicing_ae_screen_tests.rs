@@ -35,6 +35,7 @@ fn rows_of(c: &JunctionCounts) -> Vec<Vec<Fraser2JaccardRow>> {
                     Some(Fraser2JaccardRow {
                         key,
                         split_count: k,
+                        ambiguous_split: 0,
                         h1_alt_count: 0,
                         h2_ref_count: 0,
                         donor_split_sum: k,

@@ -592,6 +592,8 @@ pub struct Fraser2SpliceRecord {
     pub acceptor_0b: u32,
     pub strand: char,
     pub n_split: u32,
+    #[serde(default)]
+    pub n_split_ambiguous: u32,
     pub u_nonsplit: u32,
     #[serde(default)]
     pub u_donor: u32,
@@ -705,6 +707,7 @@ pub fn build_fraser2_records<C: ContigView>(
                 acceptor_0b: key.acceptor_pos(),
                 strand,
                 n_split: o.row.split_count,
+                n_split_ambiguous: o.row.ambiguous_split,
                 u_nonsplit: o.row.unsplit_donor.saturating_add(o.row.unsplit_acceptor),
                 u_donor: o.row.unsplit_donor,
                 u_acceptor: o.row.unsplit_acceptor,
@@ -725,7 +728,7 @@ pub fn build_fraser2_records<C: ContigView>(
 #[must_use]
 pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
     let mut out = String::from(
-        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\n",
+        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous\n",
     );
     for r in records {
         let (vcf_id, vrs_sq) = r.nearest_variant.as_ref().map_or((".", "."), |v| {
@@ -736,10 +739,10 @@ pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
         let (ns, un, td) = (r.n_split, r.u_nonsplit, r.total_denom);
         let (jac, cm, dj) = (r.jaccard, r.cohort_mean_jaccard, r.delta_jaccard);
         let (zs, pv, fdr) = (r.z_score, r.p_value, r.padj_fdr);
-        let (ud, ua) = (r.u_donor, r.u_acceptor);
+        let (ud, ua, na) = (r.u_donor, r.u_acceptor, r.n_split_ambiguous);
         let _ = writeln!(
             out,
-            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}"
+            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}\t{na}"
         );
     }
     out
@@ -787,6 +790,7 @@ mod tests {
             row: Fraser2JaccardRow {
                 key,
                 split_count: 10,
+                ambiguous_split: 3,
                 h1_alt_count: 0,
                 h2_ref_count: 0,
                 donor_split_sum: 10,
@@ -814,9 +818,11 @@ mod tests {
         let tsv = format_fraser2_tsv(&recs);
         let mut lines = tsv.lines();
         let hdr = lines.next().unwrap_or_default();
-        assert!(hdr.ends_with("\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor"));
+        assert!(
+            hdr.ends_with("\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous")
+        );
         let row = lines.next().unwrap_or_default();
         assert!(row.starts_with("PROBAND_1\tchr1\t100\t200\t+\t10\t11\t21\t"));
-        assert!(row.ends_with("\t.\t.\t4\t7"));
+        assert!(row.ends_with("\t.\t.\t4\t7\t3"));
     }
 }

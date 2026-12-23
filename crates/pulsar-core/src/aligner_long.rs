@@ -163,7 +163,14 @@ fn summarize_long_alignments(
         mapped_fragments += 1;
         spliced_fragments += usize::from(is_spliced);
         vcf_alt_phased_fragments += usize::from(aln.haplotype == HaplotypeTag::AltH1);
-        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &aln.junctions);
+        let mut junctions = std::borrow::Cow::Borrowed(&aln.junctions);
+        if aln.mapq == 0 && is_spliced {
+            // another locus chains equally well
+            for j in junctions.to_mut() {
+                j.ambiguous = true;
+            }
+        }
+        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &junctions);
         loci[idx] = Some(FragmentLocus {
             chrom_id: aln.chrom_id,
             start: aln.start,

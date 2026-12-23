@@ -58,6 +58,7 @@ pub(crate) fn jn(d: u32, a: u32) -> CandidateJunction {
         left_anchor: 50,
         right_anchor: 50,
         strand: SpliceStrand::Forward,
+        ambiguous: false,
     }
 }
 

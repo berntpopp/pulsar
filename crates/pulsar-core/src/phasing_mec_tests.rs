@@ -166,6 +166,7 @@ fn exclusion_reads_match_a_full_scan() {
                     left_anchor: 1,
                     right_anchor: 1,
                     strand: SpliceStrand::Unknown,
+                    ambiguous: false,
                 });
             }
         }

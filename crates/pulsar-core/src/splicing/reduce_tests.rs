@@ -25,7 +25,10 @@ fn random_sub_shard(rng: &mut ChaCha8Rng) -> SpliceTensorShard {
             if i > 0 {
                 let strand = SpliceStrand::from_bits(rng.gen_range(0..4));
                 let (l, r) = (rng.gen_range(0..30), rng.gen_range(0..30));
-                juncs.push(CandidateJunction::new(pos, pos + 2_000, l, r, strand));
+                juncs.push(CandidateJunction {
+                    ambiguous: rng.gen_bool(0.3),
+                    ..CandidateJunction::new(pos, pos + 2_000, l, r, strand)
+                });
                 pos += 2_000;
             }
             spans.push(AlignedSpan::new(

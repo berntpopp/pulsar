@@ -607,6 +607,7 @@ mod tests {
             strand,
             left_anchor: 20,
             right_anchor: 20,
+            ambiguous: false,
         };
         let mut aln = LongReadAlignment {
             junctions: vec![junction(50, 150, SpliceStrand::NonCanonical)],

@@ -178,6 +178,7 @@ fn parse_jaccard_row_line(line: &str) -> Option<Fraser2JaccardRow> {
     Some(Fraser2JaccardRow {
         key: PackedJunctionKey(p.next()?.parse().ok()?),
         split_count: p.next()?.parse().ok()?,
+        ambiguous_split: 0,
         h1_alt_count: p.next()?.parse().ok()?,
         h2_ref_count: p.next()?.parse().ok()?,
         donor_split_sum: p.next()?.parse().ok()?,
@@ -616,6 +617,7 @@ mod tests {
             key: PackedJunctionKey::new(0, 1_000, 2_000 + s, SpliceStrand::Forward)
                 .unwrap_or(PackedJunctionKey(0)),
             split_count,
+            ambiguous_split: 0,
             h1_alt_count: 0,
             h2_ref_count: 0,
             donor_split_sum: split_count,

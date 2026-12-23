@@ -242,6 +242,7 @@ fn deep_intronic_gene_span_fallback_and_effect_size_aware_lead() {
         row: Fraser2JaccardRow {
             key: PackedJunctionKey::new(0, 1_200, a, Forward).unwrap_or(PackedJunctionKey(0)),
             split_count: 20,
+            ambiguous_split: 0,
             h1_alt_count: 0,
             h2_ref_count: 0,
             donor_split_sum: 20,

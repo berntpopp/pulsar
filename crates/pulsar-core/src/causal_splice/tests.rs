@@ -52,6 +52,7 @@ fn outl(sample_idx: usize, key: PackedJunctionKey, count: u32) -> Fraser2CohortO
         row: FRow {
             key,
             split_count: count,
+            ambiguous_split: 0,
             h1_alt_count: count,
             h2_ref_count: 0,
             donor_split_sum: count,

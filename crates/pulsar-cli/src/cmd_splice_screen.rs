@@ -570,6 +570,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The count of ambiguous reads reaches the screen's table; an input without it gives `NA`.
+    #[test]
+    fn ambiguous_reads_are_passed_on_to_the_table() {
+        let old = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
+                   chr1\t100\t250\t+\t20\t15\t0.571429\n";
+        let new = old
+            .replace("jaccard\n", "jaccard\tn_split_ambiguous\n")
+            .replace("571429\n", "571429\t7\n");
+        let samples = [("S1".to_owned(), PathBuf::new())];
+        for (text, want) in [(new.as_str(), "7"), (old, "NA")] {
+            let mut chroms = Vec::new();
+            let row = parse_fraser_tsv(text, &mut chroms).expect("parse")[0];
+            let fmt = RowFmt {
+                samples: &samples,
+                chroms: &chroms,
+                padj: false,
+            };
+            let cell = Fraser2CohortOutlier {
+                sample_idx: 0,
+                row,
+                total_denom: 35,
+                cohort_mean_jaccard: 0.5,
+                delta_jaccard: 0.0,
+                z_score: 0.0,
+                p_value: 1.0,
+                padj_fdr: 1.0,
+            };
+            let mut out = Vec::new();
+            fmt.header(&mut out).expect("header");
+            fmt.row(&mut out, &cell, 1).expect("row");
+            let table = String::from_utf8(out).expect("utf8");
+            let last: Vec<_> = table.lines().map(|l| l.rsplit('\t').next()).collect();
+            assert_eq!(last, [Some("n_split_ambiguous"), Some(want)]);
+        }
+    }
+
     #[test]
     fn fraser_tsv_round_trips_u_donor_u_acceptor_falls_back_and_reads_gz() {
         let key = PackedJunctionKey::new(0, 100, 250, SpliceStrand::Forward).expect("key");
@@ -578,6 +614,7 @@ mod tests {
             row: Fraser2JaccardRow {
                 key,
                 split_count: 20,
+                ambiguous_split: 0,
                 h1_alt_count: 0,
                 h2_ref_count: 0,
                 donor_split_sum: 20,

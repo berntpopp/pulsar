@@ -61,6 +61,7 @@ fn mk_jrow(
     Fraser2JaccardRow {
         key,
         split_count,
+        ambiguous_split: 0,
         h1_alt_count: h1,
         h2_ref_count: h2,
         donor_split_sum: d_sum,
@@ -72,8 +73,7 @@ fn mk_jrow(
 }
 
 fn build_exonic_ase_fixture() -> (GeneQuantIndex, AlignBatchSummary) {
-    let fwd = SpliceStrand::Forward;
-    let rev = SpliceStrand::Reverse;
+    let (fwd, rev) = (SpliceStrand::Forward, SpliceStrand::Reverse);
     let txs = [
         mk_tx("ENSG_MONO", "MONO1", fwd, vec![(1_000, 3_000)]),
         mk_tx("ENSG_INDEL", "INDEL1", rev, vec![(5_000, 6_500)]),

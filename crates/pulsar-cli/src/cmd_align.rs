@@ -347,7 +347,9 @@ mod tests {
         assert_eq!(opts.vcf_sample.as_deref(), Some("S2"));
         execute_align(&opts).map_err(io::Error::other)?;
         assert!(fs::read_to_string(&out_vcf)?.contains("\tFORMAT\tPROBAND_1\n"));
-        assert!(fs::read_to_string(&out_fraser)?.contains("\tu_donor\tu_acceptor\n"));
+        assert!(
+            fs::read_to_string(&out_fraser)?.contains("\tu_donor\tu_acceptor\tn_split_ambiguous\n")
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

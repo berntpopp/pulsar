@@ -40,6 +40,7 @@ fn mk_row(key: PackedJunctionKey, split: u32, u_d: u32, u_a: u32) -> Fraser2Jacc
     Fraser2JaccardRow {
         key,
         split_count: split,
+        ambiguous_split: 0,
         h1_alt_count: 0,
         h2_ref_count: 0,
         donor_split_sum: split,
@@ -421,6 +422,7 @@ fn regression_tests_for_292_296_299_and_300() {
     let r_dup = Fraser2JaccardRow {
         key: k,
         split_count: 20,
+        ambiguous_split: 0,
         donor_split_sum: 25,
         acceptor_split_sum: 30,
         unsplit_donor: 5,

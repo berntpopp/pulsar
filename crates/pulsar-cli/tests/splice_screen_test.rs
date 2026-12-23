@@ -58,7 +58,10 @@ fn cli_splice_screen_gates_by_cohort_size() {
     let ranks = fs::read_to_string(&out).unwrap_or_default();
     assert!(
         ranks.starts_with("sample\t")
-            && ranks.lines().next().is_some_and(|h| h.ends_with("\trank"))
+            && ranks
+                .lines()
+                .next()
+                .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous"))
     );
     assert!(
         ranks
@@ -68,7 +71,7 @@ fn cli_splice_screen_gates_by_cohort_size() {
     );
     let s0: Vec<&str> = ranks.lines().filter(|l| l.starts_with("S000\t")).collect();
     assert_eq!(s0.len(), 2);
-    assert!(s0[0].ends_with("\t1") && s0[1].ends_with("\t2"));
+    assert!(s0[0].ends_with("\t1\tNA") && s0[1].ends_with("\t2\tNA"));
     // 20 reported + 80 panel = 100: BH-FDR calls on the reported samples only.
     let mut args = specs[..20].to_vec();
     for p in &specs[20..] {
@@ -80,7 +83,7 @@ fn cli_splice_screen_gates_by_cohort_size() {
         calls
             .lines()
             .next()
-            .is_some_and(|h| h.ends_with("\tpadj_fdr"))
+            .is_some_and(|h| h.ends_with("\tpadj_fdr\tn_split_ambiguous"))
     );
     assert!(
         calls
@@ -244,7 +247,9 @@ fn cli_splice_screen_bb_ae_rank_mode_keeps_top_k_per_sample() {
     let text = run_bb_ae(&tmp, (40, 10), &["--top-k", "3"]);
     let mut lines = text.lines();
     assert!(
-        lines.next().is_some_and(|h| h.ends_with("\trank")),
+        lines
+            .next()
+            .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous")),
         "{text}"
     );
     let mut per = std::collections::BTreeMap::new();
@@ -252,7 +257,8 @@ fn cli_splice_screen_bb_ae_rank_mode_keeps_top_k_per_sample() {
         let f: Vec<&str> = l.split('\t').collect();
         let n = per.entry(f[0].to_owned()).or_insert(0usize);
         *n += 1;
-        assert_eq!(f.last().copied(), Some(n.to_string().as_str()), "{l}");
+        // these tables have no count of ambiguous reads
+        assert_eq!(f[f.len() - 2..], [n.to_string().as_str(), "NA"], "{l}");
     }
     assert!(
         per.values().all(|&n| n <= 3) && per.contains_key("S000"),
@@ -449,7 +455,11 @@ fn cli_splice_screen_counts_only_samples_with_data() {
         "{err}"
     );
     let head = fs::read_to_string(&out).unwrap_or_default();
-    assert!(head.lines().next().is_some_and(|h| h.ends_with("\trank")));
+    assert!(
+        head.lines()
+            .next()
+            .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous"))
+    );
     // More than a quarter empty: no junction passes the 25 % quantile, the message says why.
     empty_tables(&tmp, 5..15);
     let (ok, err) = run(40);
@@ -488,7 +498,12 @@ fn cli_splice_screen_counts_only_samples_with_tested_junctions() {
                 "{null}, {reported} reported: {err}"
             );
             let table = fs::read_to_string(&out).unwrap_or_default();
-            assert!(table.lines().next().is_some_and(|h| h.ends_with("\trank")));
+            assert!(
+                table
+                    .lines()
+                    .next()
+                    .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous"))
+            );
         }
     }
     let _ = fs::remove_dir_all(&tmp);

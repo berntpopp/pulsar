@@ -356,7 +356,8 @@ fn record_fragment_into_shard(
             .iter()
             .filter(|j| supports_junction(&index.chroms, mate, j))
         {
-            (juncs[j_cnt], j_cnt) = (jn, j_cnt + 1);
+            let ambiguous = mate.nh > 1;
+            (juncs[j_cnt], j_cnt) = (CandidateJunction { ambiguous, ..jn }, j_cnt + 1);
         }
         best_ed = best_ed.min(mate.edit_distance);
     }

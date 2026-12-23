@@ -35,6 +35,14 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   that fit two exons by chance (exons that agree in fewer than `12` of their
   first `16` bases); the exon is then a guess at `MAPQ 60`. At most five equal
   placements are compared.
+- **Genes with a near-identical copy:** The splice table counts reads that fit
+  both copies (at annotated junctions only), so the loss of a junction in one
+  copy looks like a partial loss. In a simulated cohort of 40, complete losses
+  were found in 7 of 8 genes with a `99 %` identical copy and in none with a
+  `99.9 %` or fully identical one. `n_split_ambiguous` close to `n_split` marks
+  such junctions; unsplit reads that fit two loci are not shown separately.
+- **Pairs with many differences:** A mate with `5` or more differences from its
+  own gene is placed at an exact copy elsewhere, if there is one.
 - **Clipped ends:** A block of `1–4 bp` between a clip and a junction is clipped
   too. Where a `4 bp` end block with a `4–10 bp` insertion scores better than
   the longer clip, that is written instead (6 of 12000 records in one test set).

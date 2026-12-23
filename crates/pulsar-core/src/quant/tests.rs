@@ -119,6 +119,7 @@ fn tpm_cpm_spliced_blocks_and_ase_fdr_are_exact() {
     let jrow = Fraser2JaccardRow {
         key,
         split_count: 20,
+        ambiguous_split: 0,
         h1_alt_count: 18,
         h2_ref_count: 2,
         donor_split_sum: 20,
