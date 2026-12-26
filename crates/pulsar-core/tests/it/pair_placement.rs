@@ -11,6 +11,7 @@ use pulsar_core::aligner::{
     align_pair_mates,
 };
 use pulsar_core::seq::PackedRead2Bit;
+use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig};
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -260,7 +261,7 @@ fn mate_decides_between_two_exons_that_end_alike() {
             assert_eq!(blocks(&m2), want, "{at} or {b}, {n} bp, {strand:?}");
             assert!(m1.is_proper_pair(&m2), "{at} or {b}, {n} bp, {strand:?}");
             let nh = if (at, b) == (7_000, 9_000) { 2 } else { 1 };
-            assert_eq!((m1.nh, m2.nh), (nh, nh), "{at} or {b}, {n} bp, {strand:?}");
+            assert_eq!((m1.nh, m2.nh), (1, nh), "{at} or {b}, {n} bp, {strand:?}");
         }
     }
 }
@@ -415,8 +416,9 @@ fn of_two_copies_within_reach_the_one_next_to_the_mate_is_reported() {
         };
         let (m1, m2) = align(&idx, r1, r2, &AlignConfig::default());
         let (m, o) = if mate > want { (m1, m2) } else { (m2, m1) };
-        assert_eq!(o.unwrap().start_pos() as usize, mate);
-        let m = m.unwrap();
+        let (o, m) = (o.unwrap(), m.unwrap());
+        // The mate itself has one place, so its bases still count for variants.
+        assert_eq!((o.start_pos() as usize, o.nh, o.mapq()), (mate, 1, 60));
         // Behind a mate at 6 200 only the first copy makes a pair.
         let nh = if mate == 6_200 { 1 } else { 2 };
         assert_eq!((m.start_pos() as usize, m.nh), (want, nh), "mate at {mate}");
@@ -464,7 +466,86 @@ fn a_short_end_that_fits_two_exons_is_one_locus() {
             let what = format!("{n} of {shared} bp, {strand:?}");
             assert_eq!((m1.junc_cnt, m2.junc_cnt, m2.nm()), (0, 1, 0), "{what}");
             let nh = if n <= 5 && shared == n { 1 } else { 2 };
-            assert_eq!((m1.nh, m2.nh), (nh, nh), "{what}");
+            assert_eq!((m1.nh, m2.nh), (1, nh), "{what}");
         }
+    }
+}
+
+/// R2 stays next to R1 with up to 4 edits more than its best place elsewhere. The edits of R1 cost
+/// the same in both cases and do not count.
+#[test]
+fn edits_of_one_mate_do_not_move_the_other_away() {
+    let b = random_seq(99, 20_000);
+    for (r1_nm, far_nm, near_nm, want) in [
+        (0, 0, 4, 0),
+        (0, 0, 5, 1),
+        (2, 0, 3, 0),
+        (4, 0, 1, 0),
+        (4, 0, 4, 0),
+        (4, 0, 5, 1),
+        (3, 1, 5, 0),
+        (3, 1, 6, 1),
+    ] {
+        let mut a = random_seq(31, 20_000);
+        let r2 = diverged(&b[8_000..8_100], far_nm);
+        a[5_250..5_350].copy_from_slice(&diverged(&r2, near_nm));
+        let idx = build(&[&a, &b], &[], &[]);
+        let r1 = diverged(&a[5_000..5_100], r1_nm);
+        let (m1, m2) = align(&idx, &r1, &r2, &AlignConfig::default());
+        let what = format!("{r1_nm} in R1, {far_nm} or {near_nm} in R2");
+        assert_eq!(
+            place(m1),
+            (0, 5_000, u8::try_from(r1_nm).unwrap()),
+            "{what}"
+        );
+        assert_eq!(place(m2).0, want, "{what}");
+    }
+}
+
+/// R1 lies in one place and carries a homozygous SNV, R2 in a repeat next to it.
+#[test]
+fn a_repeat_under_one_mate_hides_no_variant_and_no_fragment_of_the_other() {
+    let mut a = random_seq(47, 20_000);
+    let copy = a[5_300..5_460].to_vec();
+    a[5_650..5_810].copy_from_slice(&copy);
+    let (idx, mut sample) = (build(&[&a], &[], &[]), a.clone());
+    sample[5_000] = diverged(&a[4_993..5_020], 1)[7];
+    let reads: Vec<_> = (0..40)
+        .map(|i| {
+            let r1 = pack(&sample[4_905 + i..5_005 + i]);
+            (r1, pack(&sample[5_300 + i..5_400 + i]).revcomp())
+        })
+        .collect();
+    let cfg = AlignConfig {
+        count_unique_only: true,
+        ..AlignConfig::default()
+    };
+    let mut calls = ShortReadVcfAccumulator::new();
+    for (r1, r2) in &reads {
+        let (m1, m2) = align_pair_mates(&idx, r1, r2, &cfg);
+        assert_eq!((m1.unwrap().nh, m2.unwrap().nh), (1, 2));
+        let q = [b'I'; 100];
+        calls.observe_pair(&idx.chroms, (m1.as_ref(), m2.as_ref()), (r1, r2), (&q, &q));
+    }
+    let recs = calls.finish(&idx.chroms, &ShortVcfConfig::default());
+    let got: Vec<_> = recs.iter().map(|r| (r.pos_0b, r.gt.as_vcf_str())).collect();
+    assert_eq!(got, [(5_000, "1/1")]);
+    let loci = crate::align_pairs(&idx, &reads, &cfg).loci;
+    assert!(loci.iter().all(Option::is_some));
+}
+
+/// R1 fits a gene and its copy; R2 has too many errors for a seed and is found only next to R1.
+#[test]
+fn a_mate_found_next_to_a_multimapper_is_one_too() {
+    let (a, mut b) = (random_seq(53, 20_000), random_seq(59, 20_000));
+    b[4_000..8_000].copy_from_slice(&a[4_000..8_000]);
+    let (one, two) = (build(&[&a], &[], &[]), build(&[&a, &b], &[], &[]));
+    let (r1, r2) = (&a[5_000..5_100], diverged(&a[5_250..5_350], 9));
+    let r2_alone = |idx| align(idx, &r2, &[], &AlignConfig::default()).0;
+    assert!(r2_alone(&one).is_none() && r2_alone(&two).is_none());
+    for (idx, nh) in [(&one, 1), (&two, 2)] {
+        let (m1, m2) = align(idx, r1, &r2, &AlignConfig::default());
+        let (m1, m2) = (m1.unwrap(), m2.unwrap());
+        assert_eq!((m1.nh, m2.nh, m2.start_pos()), (nh, nh, 5_250));
     }
 }

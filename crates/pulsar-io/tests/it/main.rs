@@ -649,3 +649,25 @@ fn cram_roundtrip_eof_two_indels_and_rg() {
             && decode_read_diff(&[1, 40, 2], &mut 0, &contigs, None).is_none()
     );
 }
+
+/// A file without one readable row is no VCF; single bad rows, such as a cut last one, are counted.
+#[test]
+fn vcf_without_a_readable_row_is_an_error() {
+    let hdr = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let good = "1\t9\t.\tA\tC\t.\tPASS\t.\n";
+    let p = std::env::temp_dir().join(format!("pulsar_bad_{}.vcf", std::process::id()));
+    for (rows, malformed) in [
+        (String::new(), None),
+        (format!("{hdr}1 9 . A C . PASS .\n"), None),
+        (format!("{hdr}1\tx9\t.\tA\tC\t.\tPASS\t.\n"), None),
+        (format!("{hdr}{good}1\t12\t.\tA"), Some(1)),
+        (hdr.to_owned(), Some(0)),
+        (good.to_owned(), Some(0)),
+        (good.replace("\t9", "\t0"), Some(0)), // the telomere
+    ] {
+        fs::write(&p, &rows).unwrap();
+        let got = read_vcf_variants(&p).ok().map(|s| s.malformed_rows);
+        assert_eq!(got, malformed, "{rows:?}");
+    }
+    fs::remove_file(&p).unwrap();
+}

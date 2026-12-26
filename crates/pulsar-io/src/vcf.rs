@@ -15,10 +15,6 @@ pub use crate::vcf_cohort::read_cohort_cis_variants;
 
 /// Partitioned variant set ready for `RefAltCacheBlock` SNP bitplanes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "explicit *_by_chrom field names required by API"
-)]
 pub struct VcfVariantSet {
     /// Per-chromosome `(pos_0b, ref_base, alt_base)` SNP list.
     pub snps_by_chrom: FxHashMap<String, Vec<(u32, u8, u8)>>,
@@ -31,6 +27,8 @@ pub struct VcfVariantSet {
     pub ungenotyped_by_chrom: FxHashMap<String, Vec<u32>>,
     /// Per-chromosome (unsorted) `(pos_0b, PS)` of phased het SNPs whose row carries a `FORMAT/PS`.
     pub phase_set_by_chrom: FxHashMap<String, Vec<(u32, u32)>>,
+    /// Rows skipped because they have fewer than 5 columns or no numeric `POS`.
+    pub malformed_rows: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -94,7 +92,7 @@ pub fn read_vcf_variants_for_sample(
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
     let (mut set, mut sites) = (VcfVariantSet::default(), VcfVariantSet::default());
-    let (mut sample_col, mut saw_chrom_hdr) = (9usize, false);
+    let (mut sample_col, mut saw_chrom_hdr, mut n_rows) = (9usize, false, 0usize);
 
     loop {
         line.clear();
@@ -116,7 +114,15 @@ pub fn read_vcf_variants_for_sample(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        parse_vcf_row(trimmed, sample_col, [&mut set, &mut sites]);
+        n_rows += 1;
+        let row = parse_vcf_row(trimmed, sample_col, [&mut set, &mut sites]);
+        set.malformed_rows += usize::from(row.is_none());
+    }
+    if set.malformed_rows == n_rows && (n_rows > 0 || !saw_chrom_hdr) {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: "no VCF: no row has 5 tab-separated columns and a numeric POS".to_owned(),
+        });
     }
     if let Some(sm) = sample
         && !saw_chrom_hdr
@@ -164,28 +170,28 @@ fn resolve_vcf_sample_col(
 }
 
 /// Add a row to the first set, or to the second one if the sample has no genotype there.
-fn parse_vcf_row(row: &str, sample_col: usize, [set, sites]: [&mut VcfVariantSet; 2]) {
+/// `None` if it is no VCF row: fewer than 5 columns (`CHROM` to `ALT`), or no number as `POS`.
+fn parse_vcf_row(
+    row: &str,
+    sample_col: usize,
+    [set, sites]: [&mut VcfVariantSet; 2],
+) -> Option<()> {
     let cols: Vec<&str> = row.split('\t').collect();
     if cols.len() < 5 {
-        return;
+        return None;
     }
     let (chrom, pos_str, ref_s, alt_s) = (cols[0], cols[1], cols[3], cols[4]);
-    let filter_col = cols.get(6).copied().unwrap_or(".");
-    if !matches!(filter_col, "PASS" | "." | "") {
-        return;
-    }
-    let Ok(pos_1b) = pos_str.parse::<u32>() else {
-        return;
-    };
-    if pos_1b == 0 || ref_s.is_empty() {
-        return;
+    let pos_1b = pos_str.parse::<u32>().ok()?;
+    let filter = cols.get(6).copied().unwrap_or(".");
+    if !matches!(filter, "PASS" | "." | "") || pos_1b == 0 || ref_s.is_empty() {
+        return Some(());
     }
     let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
     if cols.len() >= 10 {
         let gt = sample_field(&cols, sample_col, "GT").unwrap_or(".");
         if gt.split(['/', '|']).all(|a| matches!(a, "" | ".")) {
             insert_ungenotyped(sites, (chrom, pos_0b), r_bytes, alt_s);
-            return;
+            return Some(());
         }
         let phased = gt.contains('|');
         let ps = sample_field(&cols, sample_col, "PS").and_then(|s| s.parse::<u32>().ok());
@@ -212,6 +218,7 @@ fn parse_vcf_row(row: &str, sample_col: usize, [set, sites]: [&mut VcfVariantSet
     } else {
         insert_ungenotyped(sites, (chrom, pos_0b), r_bytes, alt_s);
     }
+    Some(())
 }
 
 /// Add the alleles of a site at which the sample has no genotype: no sample column, no `GT`, or a

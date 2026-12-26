@@ -25,16 +25,12 @@ pub(super) fn place_pair(
     let (a, b) = match (t1.best, t2.best) {
         (Some(a), Some(b)) => (a, b),
         (Some(a), None) => {
-            return (
-                t1.finish(&index.chroms),
-                rescue_mate_near_anchor(index, &a, r2, cfg),
-            );
+            let m1 = t1.finish(&index.chroms);
+            return (m1, rescue_missing_mate(index, (&a, m1), r2, cfg));
         }
         (None, Some(b)) => {
-            return (
-                rescue_mate_near_anchor(index, &b, r1, cfg),
-                t2.finish(&index.chroms),
-            );
+            let m2 = t2.finish(&index.chroms);
+            return (rescue_missing_mate(index, (&b, m2), r1, cfg), m2);
         }
         (None, None) => return (None, None),
     };
@@ -52,6 +48,19 @@ pub(super) fn place_pair(
         resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
     }
     (m1, m2)
+}
+
+/// Look for a mate without a placement next to the other one. It was found only there, so it has as
+/// many loci as its anchor, whose final form is `anchor.1`.
+fn rescue_missing_mate(
+    index: &VariantSplicedIndex,
+    anchor: (&MateAlignment, Option<MateAlignment>),
+    read: MateRead<'_>,
+    cfg: &AlignConfig,
+) -> Option<MateAlignment> {
+    let mut m = rescue_mate_near_anchor(index, anchor.0, read, cfg)?;
+    m.nh = m.nh.max(anchor.1.map_or(1, |a| a.nh));
+    Some(m)
 }
 
 /// Choose between the placements `tr` of a read with the help of its uniquely placed `mate`; if none
@@ -99,10 +108,15 @@ fn resolve_discordant_mates(
     let near = |anchor: &MateAlignment, read| {
         rescue_mate_near_anchor(index, anchor, read, cfg)
             .filter(|m| is_concordant_pair(anchor, m, cfg))
+            .map(|m| MateAlignment {
+                nh: m.nh.max(anchor.nh), // found only next to the anchor
+                ..m
+            })
     };
     let (r2_near_a, r1_near_b) = (near(a, r2), near(b, r1));
     let (ea, eb) = (u16::from(a.edit_distance), u16::from(b.edit_distance));
-    let single_cost = ea.min(eb) + DISCORDANT_PAIR_PENALTY;
+    // Both sides count both mates: the errors of the read that stays do not weigh against the pair.
+    let single_cost = ea + eb + DISCORDANT_PAIR_PENALTY;
     let cost_a = r2_near_a.map_or(u16::MAX, |m| ea + u16::from(m.edit_distance));
     let cost_b = r1_near_b.map_or(u16::MAX, |m| u16::from(m.edit_distance) + eb);
     if r2_near_a.is_some() && cost_a <= cost_b && cost_a <= single_cost {

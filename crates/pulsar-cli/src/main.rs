@@ -43,6 +43,8 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error("PULSAR I/O error: {0}")]
     PulsarIo(#[from] IoError),
+    #[error("smoke gate failed: {0}")]
+    GateFailed(String),
     #[error("PULSAR evaluation error: {0}")]
     Eval(#[from] EvalError),
 }
@@ -665,7 +667,7 @@ fn persist_and_print(
     }
     emit_stdout(&doc);
     if opts.enforce_gate && !spec.gate_passed {
-        return Err(std::io::Error::other(format!("smoke gate failed: {}", spec.stem)).into());
+        return Err(CliError::GateFailed(spec.stem.to_owned()));
     }
     Ok(())
 }

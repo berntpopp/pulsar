@@ -73,7 +73,9 @@ All deltas below were measured on simulated data unless stated otherwise.
   mate; a read ending `1–16 bp` past a junction, in the next exon or in the
   intron, counted as two loci; `CIGAR`, `NM` and `AS` disagreed next to some
   junctions. Two exon copies are two loci (`NH 2`), also for mates more than
-  `3 kb` apart, which used to get `NH 1`; the mate decides if only one copy is
+  `3 kb` apart, which used to get `NH 1`. A mate that fits one place keeps
+  `NH 1`, so its variants are still called and `--count-multimappers unique`
+  still counts the pair. The mate decides if only one copy is
   within its reach, else the nearest copy in reach is written. Of two novel
   introns that fit alike the shorter one is taken; it was the partner with the
   lowest coordinate on one side, which joined tandem gene copies. A `3–5 bp` end
@@ -102,7 +104,8 @@ All deltas below were measured on simulated data unless stated otherwise.
   `1 -> 59 %`, `8 %` `10 -> 98 %`, `10 %` `39 -> 100 %`. Pairs with a `3–12 bp`
   deletion in R2 and a `2 %` diverged retrocopy elsewhere: `100 %` before and
   after. The cost: a mate with `5` or more differences from its own gene, whose
-  exact copy lies elsewhere, now goes to that copy.
+  exact copy lies elsewhere, now goes to that copy. Edits of the other mate no
+  longer count towards the limit; they made it smaller.
 
 ### 4c. New column `n_split_ambiguous` in the splice tables
 - **Affected outputs:** last column of `--out-fraser` and of the `splice-screen`

@@ -14,7 +14,7 @@ pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fras
 - **`--all`:** Writes every tested cell (`denom >= 10`) with `p_value` and `padj_fdr` without FDR/`|dJ|`/`top-k` cuts (for AUPRC ranking). Outputs ending in `.gz` are gzip-compressed automatically.
 - **Default null (`--null bb-ae`, since v0.23, #363; streamed in v0.24, #377):** FRASER-style beta-binomial denoising autoencoder on Intron-Jaccard ratios (`k >= 20` in ≥ 1 sample and 25 % quantile denominator `>= 10`; latent `q` via Gavish–Donoho + injected-outlier search unless `--latent-q`; per-junction ML `rho`; per-sample BY FDR, or `--fdr-method bh`). Streams 8 samples per batch without materializing a global `J x N` cell table. A cohort where no junction passes the filter returns an error naming `--null loo-bb`.
   Cells that look unusual are refitted without themselves, so a junction private to one sample can be called. Their `p` is the larger one of a beta-binomial and a logit-normal background, each with one spread for losses and gains.
-- **`n_split_ambiguous` (last column, also of `--out-fraser`):** The part of `n_split` from reads that fit two loci equally well. If it is close to `n_split`, the counts mix a gene with its copy (`SMN1`/`SMN2`) and a loss looks smaller than it is. `NA`: the input table was written before `v0.25.0`.
+- **`n_split_ambiguous` (last column, also of `--out-fraser`):** The part of `n_split` from reads that fit two loci equally well. If it is close to `n_split`, the counts mix a gene with its copy (`SMN1`/`SMN2`) and a loss looks smaller than it is. Only the copy that gets these reads is marked; the other one has low counts and `0`. `NA`: the input table was written before `v0.25.0`.
 - **Sample QC (`out.tsv.samples.tsv`, in every mode):** columns `sample, calls, qc, tested`; `calls` is `NA` for ranks and `--all`. `qc` is the first that applies of `FAIL` (`> 50` calls), `NO_DATA` (no tested cell), `LOW_DATA` (fewer than half the cohort median), `STANDS_APART` (`bb-ae` only: no other sample shares its profile, alone or with one or two others; also on stderr) and `PASS`. `STANDS_APART` changes neither the model nor the table: check whether the library failed, was swapped or has far fewer reads than the others. If more than a quarter of the cohort stands apart, as with replicates or two libraries per person, nobody is marked and one line on stderr says so. For `NO_DATA`, `LOW_DATA` and `STANDS_APART`, few or zero calls are not evidence of normal splicing.
 - **Legacy null (`--null loo-bb`, v0.22):** Leave-one-out beta-binomial with pooled BH-FDR (~`4.3 GiB` at `N = 100`; `--all` streams in sample batches; rejects `--latent-q` and `--fdr-method`).
 - **Panel samples:** Joined to the background and not reported; must match tissue and library protocol (no cross-batch correction on real cohorts). See [`results/v0.20_splice_screen.md`](../results/v0.20_splice_screen.md) and [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md).
@@ -34,7 +34,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 - **Stranded libraries (`#368`):** `--library-strand reverse` (dUTP / `fr-firststrand`), `--library-strand forward` (`fr-secondstrand`), or `align.library_strand` in `--config`. Restricts gene counting to same-strand genes; default `none` counts both strands.
 - **Block-overlap gene assignment (`#368`, since v0.23):** Both mates' aligned blocks (excluding introns and unsequenced insert) decide gene overlap.
   - `--count-ambiguous assign` (default, most block overlap, tie to lower gene index) vs `drop` (leave multi-gene fragments unassigned).
-  - `--count-multimappers all` (default, count once at primary) vs `unique` (skip `NH > 1` / `MAPQ <= 3` in gene counts and mean fragment length).
+  - `--count-multimappers all` (default, count once at primary) vs `unique` (skip fragments with `NH > 1` in gene counts and mean fragment length; a proper pair counts if one mate has `NH 1`).
 - **Gene ASE (`#370`, short reads, opt-in):**
   - `--ase-overlap best` (default) vs `all` (credit each het site to every overlapping exon's gene).
   - `--ase-from-calls` (when `--vcf` is not passed): uses inline `0/1` and `1/2` SNV calls as unphased ASE sites, filtering ADAR A-to-I and APOBEC1 `WCA` C-to-U editing patterns (lifts B7 VCF-free ASE precision from `0.594` to `0.800`; rejects reads `> 192 bp` without `--vcf`).
@@ -42,7 +42,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
   - Each fragment counts once per gene and phase set (`FORMAT/PS`), by the bases (Phred `>= 20`) it carries. Unphased sites are not pooled: the deepest one is used.
   - ASE from `--vcf` needs genotypes: rows without a sample column (dbSNP, gnomAD) or genotype (`./.`) guide the alignment but give no ASE, with a warning. Without a genotyped VCF, use `--ase-from-calls` and no `--vcf`.
   - `--out-vcf` marks rows with `GQ < 20` as `FILTER=LowGQ`; `--ase-from-calls` ignores them.
-  - `--vcf` must match `--fasta`: SNPs with another REF base are skipped with a warning; more than half of them is an error.
+  - `--vcf` must match `--fasta`: SNPs with another REF base are skipped with a warning; more than half of them is an error. So is a file without one readable row. Skipped malformed rows and a VCF without a usable SNV give a warning.
 
 ## Splice Junction & Long-Read Locus Rules (`#365`)
 

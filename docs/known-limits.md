@@ -40,9 +40,18 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   copy looks like a partial loss. In a simulated cohort of 40, complete losses
   were found in 7 of 8 genes with a `99 %` identical copy and in none with a
   `99.9 %` or fully identical one. `n_split_ambiguous` close to `n_split` marks
-  such junctions; unsplit reads that fit two loci are not shown separately.
+  such junctions; unsplit reads that fit two loci are not shown separately. Only
+  the copy that gets the shared reads is marked. The other one, usually the
+  later in the genome, has low counts or no row, with nothing that says why: a
+  low count there is no evidence of a loss.
 - **Pairs with many differences:** A mate with `5` or more differences from its
-  own gene is placed at an exact copy elsewhere, if there is one.
+  own gene is placed at an exact copy elsewhere, if there is one. The other way
+  round, a fusion read goes to a similar copy next to its mate if that has at
+  most `4` more differences; such reads can add false `PASS` SNVs in the copy.
+- **SNVs next to an indel:** A read that ends within a few bases of an indel can
+  show mismatches instead of it. Next to a homozygous indel this gave a false
+  `0/1 PASS` SNV `1–4 bp` away for 7 of 57 simulated ones. Distrust a
+  heterozygous SNV that close to a called indel.
 - **Clipped ends:** A block of `1–4 bp` between a clip and a junction is clipped
   too. Where a `4 bp` end block with a `4–10 bp` insertion scores better than
   the longer clip, that is written instead (6 of 12000 records in one test set).

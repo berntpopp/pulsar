@@ -52,6 +52,10 @@ pub fn load_snps_for_sample(
     contigs: &[IndexContig],
 ) -> Result<(Vec<IndexSnp>, HetPhasing), EvalError> {
     let mut set = read_vcf_variants_for_sample(vcf, sample)?;
+    if set.malformed_rows > 0 {
+        let (n, at) = (set.malformed_rows, vcf.display());
+        eprintln!("warning: VCF {at}: skipped {n} malformed rows; is the file complete?");
+    }
     let has_vcf_chroms = !set.snps_by_chrom.is_empty();
     let mut check = RefCheck::default();
     for (chrom, list) in &mut set.snps_by_chrom {
@@ -83,8 +87,13 @@ pub fn load_snps_for_sample(
             }));
         }
     }
-    if has_vcf_chroms && snps.is_empty() {
-        eprintln!("warning: VCF {} had 0 matched FASTA contigs", vcf.display());
+    if snps.is_empty() {
+        let why = if has_vcf_chroms {
+            "had 0 matched FASTA contigs"
+        } else {
+            "has no SNV of this sample that passes its filters; no known variant is used"
+        };
+        eprintln!("warning: VCF {} {why}", vcf.display());
     }
     Ok((snps, phasing))
 }

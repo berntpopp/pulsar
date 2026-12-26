@@ -377,6 +377,11 @@ fn cli_splice_screen_errors_name_the_bad_spec_and_the_bad_table() {
     specs.push(format!("BAD={}", bad.display()));
     let (ok, err) = run_screen(&[&out[..], &specs].concat());
     assert!(!ok && err.contains(&bad.display().to_string()), "{err}");
+    let cols = "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tn_total";
+    let row = "BAD\tchr1\t10000\t10500\t+\t33\t7\t40\t0.825\t34";
+    let _ = fs::write(&bad, format!("{cols}\tjaccard\tn_split_ambiguous\n{row}\n"));
+    let (ok, err) = run_screen(&[&out[..], &specs].concat());
+    assert!(!ok && err.contains("n_split_ambiguous (more than"), "{err}");
     let _ = fs::remove_dir_all(&tmp);
 }
 

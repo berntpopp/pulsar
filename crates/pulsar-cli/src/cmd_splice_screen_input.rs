@@ -90,11 +90,17 @@ fn parse_fraser_row(
         (ud, Some(ua)) => (u32_at(ud, "u_donor")?, u32_at(ua, "u_acceptor")?),
         (u_non, None) => (u32_at(u_non, "u_nonsplit")?, 0),
     };
+    let split_count = u32_at(cols[4], "n_split")?;
+    let ambiguous_split = match ambiguous {
+        Some(i) => Some(u32_at(i, "n_split_ambiguous")?)
+            .filter(|&n| n <= split_count)
+            .ok_or_else(|| bad("n_split_ambiguous (more than n_split)"))?,
+        None => AMBIGUOUS_UNKNOWN,
+    };
     Ok(Fraser2JaccardRow {
         key,
-        split_count: u32_at(cols[4], "n_split")?,
-        ambiguous_split: ambiguous
-            .map_or(Ok(AMBIGUOUS_UNKNOWN), |i| u32_at(i, "n_split_ambiguous"))?,
+        split_count,
+        ambiguous_split,
         h1_alt_count: 0,
         h2_ref_count: 0,
         donor_split_sum: 0,

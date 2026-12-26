@@ -328,8 +328,11 @@ fn align_fragment_pair(
     finish_mate(index, r2, &mut m2);
     if let (Some(a), Some(b)) = (&mut m1, &mut m2)
         && a.mark_pair(b, cfg.max_intron_len)
+        && a.nh > 1
+        && b.nh > 1
     {
-        let nh = a.nh.max(b.nh).max(1);
+        // A mate with one place keeps `NH 1` (and its `MAPQ`) when the other one lies in a repeat.
+        let nh = a.nh.max(b.nh);
         (a.nh, b.nh) = (nh, nh);
     }
     (m1, m2)
@@ -373,7 +376,12 @@ fn record_fragment_into_shard(
     shard.observe_raw(chrom_id, hap, &spans[..s_cnt], &juncs[..j_cnt]);
     // `--count-multimappers unique` (#368): an `NH > 1` fragment keeps its splice/ASE evidence and
     // stats but gets no locus, so `--out-counts` (and the mean fragment length) skip it.
-    if cfg.count_unique_only && [mates.0, mates.1].into_iter().flatten().any(|m| m.nh > 1) {
+    // One uniquely placed mate of a proper pair fixes the locus of the fragment.
+    let has_many_loci = match *mates {
+        (Some(a), Some(b)) if a.concordant == Some(true) => a.nh > 1 && b.nh > 1,
+        (a, b) => [a, b].into_iter().flatten().any(|m| m.nh > 1),
+    };
+    if cfg.count_unique_only && has_many_loci {
         return None;
     }
     // `mates` is positional `(read1, read2)`; a lone read 2 of an FR pair has read 1 opposite it.
