@@ -68,6 +68,11 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
     let (name, path) = spec.split_once('=').ok_or_else(|| {
         CliError::InvalidArgs(format!("expected <sample>=<fraser.tsv>, got '{spec}'"))
     })?;
+    if name.is_empty() || path.is_empty() {
+        return Err(CliError::InvalidArgs(format!(
+            "expected non-empty <sample>=<fraser.tsv>, got '{spec}'"
+        )));
+    }
     Ok((name.to_owned(), PathBuf::from(path)))
 }
 
@@ -88,6 +93,11 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
             "--panel" => {
                 let spec = next_arg_path(args, &mut idx, flag)?;
                 panel.push(sample_spec(&spec.to_string_lossy())?);
+            }
+            spec if spec.starts_with('-') => {
+                return Err(CliError::InvalidArgs(format!(
+                    "unknown splice-screen argument '{spec}'"
+                )));
             }
             spec => samples.push(sample_spec(spec)?),
         }
@@ -433,6 +443,22 @@ mod tests {
             .map(|r| (r.donor_split_sum, r.acceptor_split_sum))
             .collect();
         assert_eq!(sums, [(7, 3), (7, 4)]);
+    }
+
+    #[test]
+    fn splice_screen_rejects_unknown_flags_and_empty_sample_specs() {
+        let bad = |v: &[&str]| {
+            let a: Vec<String> = v.iter().map(|s| (*s).to_owned()).collect();
+            parse_splice_screen_args(&a).is_err()
+        };
+        for case in [
+            &["-o", "o.tsv", "--bogus=1", "a=x.tsv"][..],
+            &["-o", "o.tsv", "=x.tsv"],
+            &["-o", "o.tsv", "a="],
+            &["-o", "o.tsv", "a=x.tsv", "--panel", "=y.tsv"],
+        ] {
+            assert!(bad(case), "{case:?}");
+        }
     }
 
     #[test]

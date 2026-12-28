@@ -16,7 +16,8 @@ use pulsar_core::index::rayon::prelude::*;
 
 use crate::bam_merge::{Group, merge_runs};
 use crate::bam_write::{
-    BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record, record_position,
+    BamScratch, BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record,
+    record_position,
 };
 use crate::error::IoError;
 use crate::fasta::ContigView;
@@ -146,13 +147,13 @@ fn encode_run_group(
     base: u64,
     rg_id: Option<&str>,
 ) -> io::Result<Vec<u8>> {
-    let (mut out, mut rec) = (Vec::new(), Vec::new());
+    let (mut out, mut scratch) = (Vec::new(), BamScratch::default());
     for &(i, is_r2) in recs {
-        rec.clear();
-        encode_bam_record(&mut rec, data, (i, is_r2), rg_id);
+        scratch.rec.clear();
+        encode_bam_record(&mut scratch, data, (i, is_r2), rg_id);
         let (chrom, pos) = record_position(data.1, i, is_r2);
         let index = base + u64::try_from(i).map_err(io::Error::other)?;
-        push_run_entry(&mut out, (chrom, pos, index, is_r2), &rec)?;
+        push_run_entry(&mut out, (chrom, pos, index, is_r2), &scratch.rec)?;
     }
     gzip_member(&out)
 }

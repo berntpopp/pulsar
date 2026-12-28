@@ -1,8 +1,8 @@
 //! The `<= 192 bp` limit of the outputs built from packed reads: PCRM, the short-read VCF, and the
 //! gene table when `--ase-from-calls` needs that VCF's genotypes.
 //!
-//! Reads that are too long are looked for before the run. One that turns up later costs only these
-//! outputs: they are dropped, the others are completed, and the run ends with an error.
+//! Reads that are too long are looked for before the run. One that turns up later aborts the run
+//! cleanly before any output is published, so no run leaves a new SAM alongside a stale VCF.
 
 use std::path::{Path, PathBuf};
 
@@ -51,20 +51,15 @@ impl RefusedOutputs {
         self.outputs.iter().any(|o| o.1 == path)
     }
 
-    /// The error of a run that `completed` its other outputs, or that was not started because of
-    /// the reads in `fastq`.
-    fn error(&self, fastq: Option<&Path>) -> EvalError {
+    /// The error of a run stopped because a read exceeds `192 bp` (before or during streaming);
+    /// no outputs are published.
+    pub(crate) fn error(&self, fastq: Option<&Path>) -> EvalError {
         let flags: Vec<&str> = self.outputs.iter().map(|o| o.0).collect();
-        let what = if fastq.is_some() {
-            "nothing was written"
-        } else {
-            "this file was not written, the other outputs are complete"
-        };
         EvalError::Io(IoError::Parse {
             path: fastq.map_or_else(|| self.outputs[0].1.clone(), Path::to_path_buf),
             detail: format!(
                 "a read is longer than {MAX_PACKED_READ_LEN} bp, but {} supports reads <= {MAX_PACKED_READ_LEN} bp only \
-                 (packed short-read limit); {what}; drop {} \
+                 (packed short-read limit); nothing was written; drop {} \
                  (--out-sam/--out-bam/--out-counts/--out-fraser/--out-bedgraph/--out-qc support longer reads) \
                  or trim the reads{}",
                 flags.join(", "),
@@ -74,7 +69,7 @@ impl RefusedOutputs {
         })
     }
 
-    /// The error that ends a run which has written its other outputs.
+    /// The error when a read `> 192 bp` is discovered mid-stream; aborts before publishing.
     #[must_use]
     pub fn after_run(&self) -> EvalError {
         self.error(None)

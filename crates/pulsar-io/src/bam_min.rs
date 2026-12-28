@@ -17,6 +17,7 @@ pub use crate::bam_write::{
     write_paired_bam_file_with_rg_and_cl,
 };
 use crate::error::IoError;
+use crate::retry_io::RetryIo;
 
 /// Summary of primary alignments and deduplicated paired-end fragments parsed from a BAM.
 #[derive(Debug, Default)]
@@ -73,7 +74,8 @@ pub fn read_bam_fragments(
 }
 
 fn read_bam_inner(path: &Path, max_indel_bridge: u32) -> io::Result<BamFragmentSummary> {
-    let mut rdr = BufReader::with_capacity(128 * 1024, MultiGzDecoder::new(File::open(path)?));
+    let file = RetryIo::new(File::open(path)?);
+    let mut rdr = BufReader::with_capacity(128 * 1024, MultiGzDecoder::new(file));
     let hdr = read_bam_header(&mut rdr)?;
     let (mut names, mut remap) = if hdr.len() < usize::from(u8::MAX) {
         (hdr.clone(), Vec::new())

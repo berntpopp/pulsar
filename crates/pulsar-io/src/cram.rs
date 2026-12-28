@@ -31,6 +31,7 @@ use crate::cram_sort::SortingPcrmWriter;
 use crate::error::IoError;
 use crate::fasta::{ContigView, FastaContig};
 use crate::fastq::FastqPair;
+use crate::retry_io::RetryIo;
 
 /// 27-byte PULSAR-specific columnar container magic preamble; bytes 4 and 5 are the version.
 pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x02\x00PULSAR_CRAM_CONTAINER";
@@ -106,7 +107,8 @@ pub fn read_cram_fragments(
             source,
         },
     };
-    let file = BufReader::with_capacity(256 * 1024, File::open(path).map_err(map_err)?);
+    let file =
+        BufReader::with_capacity(256 * 1024, RetryIo::new(File::open(path).map_err(map_err)?));
     let mut rdr = CheckedReader::open(file).map_err(map_err)?;
     let ref_names = read_cram_headers(&mut rdr, contigs).map_err(map_err)?;
     let (mut primary, mut grouped, mut loci) = (0usize, FxHashMap::default(), FxHashMap::default());
@@ -259,14 +261,17 @@ pub(crate) fn encode_mate_coord_flag(
         buf.push(0);
         return;
     };
-    let same_chrom = prev.is_some_and(|(pc, _)| pc == chrom);
-    buf.push(flags | (u8::from(same_chrom) << 3));
-    if same_chrom && let Some((_, pp)) = *prev {
+    let delta = prev.filter(|&(pc, _)| pc == chrom).and_then(|(_, pp)| {
         let diff = i64::from(pos) - i64::from(pp);
         #[expect(clippy::cast_sign_loss, reason = "zigzag maps signed i64 to u64")]
         let zz = ((diff << 1) ^ (diff >> 63)) as u64;
-        write_uleb128(buf, u32::try_from(zz).unwrap_or(u32::MAX));
+        u32::try_from(zz).ok()
+    });
+    if let Some(zz) = delta {
+        buf.push(flags | 0x08);
+        write_uleb128(buf, zz);
     } else {
+        buf.push(flags);
         buf.push(chrom);
         write_uleb128(buf, pos);
     }
@@ -638,4 +643,29 @@ fn decode_slice_into_summary(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mate_coord_delta_falls_back_to_absolute_past_i32_max() {
+        let positions = [(0u8, 10u32), (0, 3_000_000_000), (0, 5), (0, 120)];
+        let (mut buf, mut enc_prev) = (Vec::new(), None);
+        for &(c, p) in &positions {
+            encode_mate_coord_flag(&mut buf, &mut enc_prev, Some((0x01, c, p)));
+        }
+        let (mut cur, mut dec_prev) = (0, None);
+        let decoded: Vec<(u8, u32)> = (0..positions.len())
+            .map(|_| {
+                let (mapped, coord, _) =
+                    decode_mate_coord_flag(&buf, &mut cur, &mut dec_prev).expect("decode coord");
+                assert!(mapped);
+                coord
+            })
+            .collect();
+        assert_eq!(decoded, positions);
+        assert_eq!(cur, buf.len());
+    }
 }

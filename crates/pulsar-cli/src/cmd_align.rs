@@ -7,7 +7,6 @@ use std::time::Instant;
 use pulsar_core::config::PulsarConfig;
 use pulsar_core::index::rayon::ThreadPoolBuilder;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
-use pulsar_eval::packed_limit::RefusedOutputs;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
 use pulsar_eval::short_align::OutputDigests;
 use pulsar_io::error::IoError;
@@ -16,7 +15,6 @@ use pulsar_io::partial_file::{is_device_path, write_output};
 use crate::align_args::{AlignOpts, IndexOpts, create_parents, ext_of};
 use crate::cmd_align_fusion::write_sr_fusions;
 use crate::cmd_align_long::execute_long_align;
-use crate::cmd_bench::written;
 use crate::provenance::{
     DigestEntry, current_unix_secs, format_sam_pg_line, spawn_input_digests,
     write_provenance_sidecars_with_io, written_digest_entry,
@@ -115,12 +113,11 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
         .then(|| spawn_input_digests(&input_paths, workers))
         .flatten();
     run_with_threads(opts.config.threads, || {
-        let (eff_cfg, out_digests, refused) = if opts.long_fqs.is_empty() {
+        let (eff_cfg, out_digests) = if opts.long_fqs.is_empty() {
             execute_short_align(opts)?
         } else {
             execute_long_align(opts)?
         };
-        let output_paths = written(&output_paths, refused.as_ref());
         if let Some(&out) = output_paths.first() {
             let wall_s = t0.elapsed().as_secs_f64(); // before waiting for any unfinished prehash
             // A panicked prehash leaves its inputs to the end-of-run digest.
@@ -131,18 +128,17 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
                 (&input_paths, &output_paths, pre),
                 "align",
                 &eff_cfg,
-                (started_unix, wall_s, i32::from(refused.is_some())),
+                (started_unix, wall_s, 0),
             )
             .map_err(|e| map_file_err(out, e))?;
         }
-        refused.map_or(Ok(()), |r| Err(r.after_run()))
+        Ok(())
     })
     .map_err(|e| map_file_err(&opts.fasta, e))?
 }
 
-/// The effective config and the alignment outputs' digest entries for the provenance sidecar, and
-/// the outputs that could not be written.
-pub(crate) type Aligned = (PulsarConfig, Vec<DigestEntry>, Option<RefusedOutputs>);
+/// The effective config and the alignment outputs' digest entries for the provenance sidecar.
+pub(crate) type Aligned = (PulsarConfig, Vec<DigestEntry>);
 
 fn execute_short_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
     let args: Vec<String> = std::env::args().collect();
@@ -169,7 +165,6 @@ fn execute_short_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
     Ok((
         opts.config.clone(),
         written_digests(opts, report.out_digests),
-        report.refused,
     ))
 }
 

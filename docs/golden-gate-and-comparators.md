@@ -23,7 +23,7 @@ A release or PR should never depend on ad-hoc manual runs to detect silent outpu
 
 Following `vep-rs/docs/intended-divergences.md` and `tralala/docs/user-guide/known-limits.md`:
 1. **`docs/intended-divergences.md`** records every deliberate output difference vs reference tools (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.28`, `FRASER 2.0`, `OUTRIDER`, `Arriba`) and across PULSAR releases, each backed by a minimal reproducible fixture or locus.
-2. **`docs/known-limits.md`** states plainly what the current release gets wrong or leaves out (e.g., short-read VCF indel calling `#380`, ONT homopolymer indels `#381`, chimeric terminal exon clipping `#379`, `--long --vcf` dual-allele second-opinion `#383`, serial R1/R2 FASTQ.gz decompression `#373`).
+2. **`docs/known-limits.md`** states plainly what the current release gets wrong or leaves out (maintained per release alongside open GitHub issues, rather than burying failure modes in release notes).
 
 ---
 
@@ -48,7 +48,5 @@ Adapted directly from `vep-rs`'s benchmark runner:
 2. **Unified `sizing` block** emitted in every `run.json` / `report.json`:
    - `dataset`, `tool`, `tool_version`, `cpu_model`, `threads`, `wall_s`, `cpu_s`, `max_rss_mib`, `work_disk_mib`, `reads_per_s`, `exit_code`, `git_sha`, `seed`.
 3. **Unified `accuracy` block**, read from a JSON file of the scorer: `pulsar-sim score`, `score-counts`, or `hap.py`/`whatshap` (for real GIAB data). `pulsar-sim v0.2.6` reads PULSAR's `--out-fraser` and `--out-counts` tables as they are (pinned by `crates/pulsar-cli/tests/sim_contract_test.rs`), but **not** `--out-fusions` (it expects `breakpoint1`/`breakpoint2`, `LeftBreakpoint`/`RightBreakpoint` or `chrom1`/`end1`/`chrom2`/`end2`), `splice-screen` (`sample_id`) or `outrider` output (`sampleID`, `geneID`, `pValue`): rename the columns first.
-4. **Auto-rendered release artifacts** (`scripts/render_comparator_report.py`):
-   - `docs/benchmarks/current-release.md` (tables + provenance)
-   - `docs/assets/comparison.png` (multi-panel speed, peak RSS, and F1/AUPRC figure embedded at the top of `README.md`, identical to `vep-rs`).
+4. **Planned release-report renderer** (`scripts/render_comparator_report.py`, not yet generated in-tree): intended to render `docs/benchmarks/current-release.md` (tables + provenance) and `docs/assets/comparison.png` (multi-panel speed, peak RSS, and F1/AUPRC figure) from comparator `run.json` outputs.
 5. **Multi-target release binaries** (from `vep-rs` & `tralala`): ship `generic` (`x86_64` SSE4.2 / `aarch64`), `avx2`, and `avx512` Linux release binaries via `.github/workflows/release.yml` with SHA-256 checksums.

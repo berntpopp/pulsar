@@ -2,10 +2,11 @@
 # One regression-matrix cell: run <pulsar bin> on cell <name> into <side dir>/<name>/ (outputs only;
 # log -> <side dir>/<name>.log, exit code -> <side dir>/<name>.rc). Submitted by run.sh.
 # Usage: sbatch cell.sh <pulsar bin> <side dir> <cell>   (inputs under $PULSAR_GATE, see stage.sh)
-#SBATCH -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-cpu-43
+#SBATCH -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-cpu-43,hpc-cpu-3
 set -uo pipefail
 G=${PULSAR_GATE:-/data/cephfs-2/unmirrored/groups/scholl/users/poppb_c/pulsar-gate} # inputs (stage.sh), unpurged
-B=$G/b7 I=$G/b7/pulsar_idx H=$G/v020/h13b
+B=$G/b7 I=${PULSAR_GATE_IDX:-$G/b7/pulsar_idx} H=$G/v020/h13b
+REPO_ROOT=${PULSAR_REPO_ROOT:-$HOME/work/PULSAR}
 P=$B/pilot/sr/sim C=$B/pilot/sr/sim/cohort
 bin=$1 side=$2 cell=$3 o=$2/$3
 rm -rf "$o" "$o.rc"; mkdir -p "$o" # no stale .rc if this job dies before writing one
@@ -68,7 +69,7 @@ run() {
       # This cell compares results between releases; the timing gates of a quick run are not its business.
       local ng=()
       "$bin" --help 2>&1 | grep -q -- --no-gate && ng=(--no-gate)
-      (cd "$o" && "$bin" smoke all --quick "${ng[@]}" --threads "$t" --repo-root "$HOME/work/PULSAR" --output "$o/smoke.json") ;;
+      (cd "$o" && "$bin" smoke all --quick "${ng[@]}" --threads "$t" --repo-root "$REPO_ROOT" --output "$o/smoke.json") ;;
     *) echo "unknown cell $cell" >&2; return 2 ;;
   esac
 }

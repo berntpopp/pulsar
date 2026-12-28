@@ -21,7 +21,7 @@ use self::stream::{reject_non_regular_two_pass_inputs, stream_align_and_write_ou
 pub use self::writers::{OutputDigests, WrittenDigest};
 use crate::fusion_annot::FusionAnnot;
 use crate::load_or_build_spliced_index_with_vcf_sample;
-use crate::packed_limit::{RefusedOutputs, check_first_reads};
+use crate::packed_limit::check_first_reads;
 use crate::real_data::{EvalError, frags_per_sec};
 use crate::sr_fusion::SrFusionEvidence;
 
@@ -88,9 +88,6 @@ pub struct CustomGenomeBenchReport {
     pub fragments_per_sec: f64,
     #[serde(skip)]
     pub out_digests: OutputDigests,
-    /// Set when a read `> 192 bp` cost the run some outputs: end it with their error.
-    #[serde(skip)]
-    pub refused: Option<RefusedOutputs>,
     /// Split-read and discordant-pair fusion evidence, set when [`CustomGenomeBenchSpec::fusions`].
     #[serde(skip)]
     pub sr_fusions: Option<SrFusionEvidence>,
@@ -135,7 +132,6 @@ fn build_bench_report(
         align_ms,
         fragments_per_sec: frags_per_sec(summary.total_fragments, align_ms),
         out_digests: OutputDigests::default(),
-        refused: None,
         sr_fusions: None,
     }
 }
@@ -143,8 +139,8 @@ fn build_bench_report(
 /// Benchmark indexing and paired-end alignment on an arbitrary FASTA (+ optional GTF, VCF, FASTQs).
 ///
 /// # Errors
-/// Returns [`EvalError`] if any input path cannot be read or parsed, or if the first reads are too long
-/// for an output. A too long read further on is reported in [`CustomGenomeBenchReport::refused`].
+/// Returns [`EvalError`] if any input path cannot be read or parsed, or if any read is too long
+/// for a requested packed-read output (aborting before any output is published).
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
@@ -161,13 +157,12 @@ pub fn run_custom_genome_benchmark(
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
     let t1 = Instant::now();
-    let ((summary, q_recs), accs, (digests, refused), sr_fusions) =
+    let ((summary, q_recs), accs, digests, sr_fusions) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
-    let is_refused = |p: &&PathBuf| refused.as_ref().is_some_and(|r| r.contains(p));
-    if let Some(cnt_p) = spec.out_counts.as_ref().filter(|p| !is_refused(p)) {
+    if let Some(cnt_p) = &spec.out_counts {
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
         write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
         warn_assumed_ase_rho(&q_recs);
@@ -180,7 +175,6 @@ pub fn run_custom_genome_benchmark(
         &summary,
     );
     report.out_digests = digests;
-    report.refused = refused;
     report.sr_fusions = sr_fusions.map(|mut f| {
         f.annot = FusionAnnot::new(loaded.index.chroms.len(), &loaded.q_txs);
         f

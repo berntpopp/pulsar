@@ -75,8 +75,8 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
         if n == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() || trimmed.starts_with('#') {
             continue;
         }
         skipped += usize::from(parse_gtf_exon_row(trimmed, &mut by_tx).is_none());
@@ -304,6 +304,24 @@ mod tests {
         let name = r#"gene_name "5" end"; transcript_id "T1"; x "3" end";"#;
         assert_eq!(extract_gtf_attr(name, "gene_name"), Some("5\" end"));
         assert_eq!(tx(r#"note "x; transcript_id T0"; gene_id "G";"#), None);
+    }
+
+    #[test]
+    fn gtf_preserves_trailing_empty_tab_columns() {
+        let p = std::env::temp_dir().join(format!("pulsar_gtf_tab_{}.gtf", std::process::id()));
+        let gtf = "chr1\t.\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\t\r\n\
+                   chr1\t.\texon\t301\t400\t.\t+\t.\t\n";
+        std::fs::write(&p, gtf).unwrap_or_default();
+        let txs = read_gtf_transcripts(&p).unwrap_or_default();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(txs.len(), 1);
+        assert_eq!(
+            txs[0].exons,
+            vec![ExonInterval {
+                start: 100,
+                end: 200
+            }]
+        );
     }
 
     #[test]

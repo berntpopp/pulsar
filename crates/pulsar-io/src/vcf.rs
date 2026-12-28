@@ -105,13 +105,13 @@ pub fn read_vcf_variants_for_sample(
         if n == 0 {
             break;
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.starts_with("#CHROM") {
             saw_chrom_hdr = true;
             sample_col = resolve_vcf_sample_col(path, trimmed, sample)?;
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.trim().is_empty() || trimmed.starts_with('#') {
             continue;
         }
         n_rows += 1;
@@ -638,10 +638,15 @@ mod tests {
             "\tGT\t",
             "\tGT",
         ];
+        // Trailing tab (`\tGT\t`) stays a 10-column row (empty sample) rather than being trimmed.
         for (i, tail) in no_gt.into_iter().enumerate() {
             let got = load(&format!("a{i}"), &row("C", tail));
             assert_eq!(got, (vec![snp(b'C')], vec![8]), "{tail:?}");
         }
+        assert_eq!(
+            load("crlf_tab", "1\t9\t.\tA\tC\t.\tPASS\t.\tGT\t\r\n"),
+            (vec![snp(b'C')], vec![8])
+        );
         assert_eq!(load("ref", &row("C", "\tGT\t0/0")), (vec![], vec![]));
         let half = load("half", &row("C", "\tGT\t./1"));
         assert_eq!(half, (vec![snp(b'C')], vec![]));

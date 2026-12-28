@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::path::Path;
 
+use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::splicing::{
     AMBIGUOUS_UNKNOWN, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand, drop_unsplit_junctions,
 };
@@ -132,24 +134,116 @@ fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
 
 pub(super) type Cohort = (Vec<Vec<Fraser2JaccardRow>>, Vec<String>);
 
+fn load_one_fraser(path: &Path) -> Result<(Vec<Fraser2JaccardRow>, Vec<String>), CliError> {
+    let at = path.display();
+    let mut reader = open_maybe_gzip(path)?;
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|source| IoError::File {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut local_chroms = Vec::new();
+    let rows = parse_fraser_tsv(&text, &mut local_chroms).map_err(|e| match e {
+        CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+        other => other,
+    })?;
+    Ok((rows, local_chroms))
+}
+
+fn remap_sample_chroms(
+    path: &Path,
+    rows: &mut [Fraser2JaccardRow],
+    local_chroms: Vec<String>,
+    chroms: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let mut remap = Vec::with_capacity(local_chroms.len());
+    for name in local_chroms {
+        let idx = chroms.iter().position(|c| c == &name).unwrap_or_else(|| {
+            chroms.push(name);
+            chroms.len() - 1
+        });
+        let cid = u8::try_from(idx).map_err(|_| {
+            CliError::InvalidArgs(format!(
+                "{}: bad chrom (more than 256 contigs across cohort)",
+                path.display()
+            ))
+        })?;
+        remap.push(cid);
+    }
+    if remap.iter().enumerate().any(|(i, &g)| usize::from(g) != i) {
+        for r in rows.iter_mut() {
+            let new_c = remap[usize::from(r.key.chrom_id())];
+            if let Some(k) = PackedJunctionKey::new(
+                new_c,
+                r.key.donor_pos(),
+                r.key.acceptor_pos(),
+                r.key.strand(),
+            ) {
+                r.key = k;
+            }
+        }
+        rows.sort_unstable_by_key(|r| r.key);
+    }
+    Ok(())
+}
+
 pub(super) fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
+    let paths: Vec<&Path> = a
+        .samples
+        .iter()
+        .chain(&a.panel)
+        .map(|(_, p)| p.as_path())
+        .collect();
+    let parsed: Vec<Result<_, CliError>> = paths.par_iter().map(|p| load_one_fraser(p)).collect();
     let mut chroms = Vec::new();
-    let mut cohort = Vec::with_capacity(a.samples.len() + a.panel.len());
-    for (_, path) in a.samples.iter().chain(&a.panel) {
-        let at = path.display();
-        let mut reader = open_maybe_gzip(path)?;
-        let mut text = String::new();
-        reader
-            .read_to_string(&mut text)
-            .map_err(|source| IoError::File {
-                path: path.clone(),
-                source,
-            })?;
-        cohort.push(parse_fraser_tsv(&text, &mut chroms).map_err(|e| match e {
-            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
-            other => other,
-        })?);
+    let mut cohort = Vec::with_capacity(paths.len());
+    for (path, res) in paths.into_iter().zip(parsed) {
+        let (mut rows, local_chroms) = res?;
+        remap_sample_chroms(path, &mut rows, local_chroms, &mut chroms)?;
+        cohort.push(rows);
     }
     drop_unsplit_junctions(&mut cohort);
     Ok((cohort, chroms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parallel_load_remaps_out_of_order_contigs_deterministically() {
+        let dir = std::env::temp_dir().join(format!("pulsar_ss_par_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let hdr = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n";
+        let s1 = dir.join("s1.tsv");
+        let s2 = dir.join("s2.tsv");
+        let _ = fs::write(
+            &s1,
+            format!("{hdr}chrA\t100\t200\t+\t10\t5\t0.666\nchrB\t300\t400\t+\t8\t2\t0.800\n"),
+        );
+        let _ = fs::write(
+            &s2,
+            format!("{hdr}chrB\t300\t400\t+\t12\t3\t0.800\nchrA\t100\t200\t+\t6\t4\t0.600\n"),
+        );
+        let args = SpliceScreenArgs {
+            samples: vec![("S1".into(), s1), ("S2".into(), s2)],
+            panel: Vec::new(),
+            out: PathBuf::from("o.tsv"),
+            top_k: 10,
+            all: false,
+            bb_ae: None,
+        };
+        let (cohort, chroms) = load_cohort(&args).expect("load cohort");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(chroms, ["chrA", "chrB"]);
+        let keys0: Vec<_> = cohort[0].iter().map(|r| r.key).collect();
+        let keys1: Vec<_> = cohort[1].iter().map(|r| r.key).collect();
+        assert_eq!(keys0, keys1);
+        assert_eq!(keys1[0].chrom_id(), 0);
+        assert_eq!(keys1[1].chrom_id(), 1);
+    }
 }

@@ -107,7 +107,7 @@ pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError>
         .map_err(|e| map_file_err(out_path, e))?;
         sam_digest = written_digest_entry(out_path, digest);
     }
-    Ok((eff_cfg, sam_digest.into_iter().collect(), None))
+    Ok((eff_cfg, sam_digest.into_iter().collect()))
 }
 
 /// Stages 1-3 of the long-read refinement; with `--out-fusions` also the fusion detector (#364),
@@ -253,6 +253,41 @@ fn long_retained_bytes(reads: &FlatSeqStore, alns: &[Option<LongReadAlignment>])
     reads.heap_bytes() + size_of_val(alns) + alns.iter().flatten().map(aln_heap).sum::<usize>()
 }
 
+const LONG_SAM_BATCH: usize = 4_096;
+const LONG_SAM_SUB_CHUNK: usize = 256;
+
+fn format_long_sam_batch(
+    base: usize,
+    batch: &[(Vec<u8>, Vec<u8>)],
+    reads: &FlatSeqStore,
+    (alns, sa_tags): (&[Option<LongReadAlignment>], &BTreeMap<usize, &str>),
+    (contigs, rg): (&[IndexedChrom], &str),
+) -> Vec<Vec<u8>> {
+    batch
+        .par_chunks(LONG_SAM_SUB_CHUNK)
+        .enumerate()
+        .map_init(
+            || (Vec::new(), String::with_capacity(4096)),
+            |(seq, line), (chunk_idx, sub)| {
+                let mut out = Vec::with_capacity(sub.len() * 512);
+                let start = base + chunk_idx * LONG_SAM_SUB_CHUNK;
+                for (off, (id, qual)) in sub.iter().enumerate() {
+                    let idx = start + off;
+                    reads.decode_into(idx, seq);
+                    let _ = write_long_sam_line(
+                        &mut out,
+                        line,
+                        (&String::from_utf8_lossy(id), seq, qual),
+                        alns[idx].as_ref(),
+                        (contigs, rg, sa_tags.get(&idx).copied()),
+                    );
+                }
+                out
+            },
+        )
+        .collect()
+}
+
 fn write_long_sam_file(
     out_path: &Path,
     contigs: &[IndexedChrom],
@@ -284,23 +319,21 @@ fn write_long_sam_file(
         .filter(|s| !s.is_empty())
         .map(|id| format!("\tRG:Z:{id}"))
         .unwrap_or_default();
-    let (mut id, mut qual, mut seq, mut line) = (
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        String::with_capacity(4096),
-    );
-    for (i, aln) in alns.iter().enumerate() {
-        next_spill_field(&mut spill, &mut id)?;
-        next_spill_field(&mut spill, &mut qual)?;
-        reads.decode_into(i, &mut seq);
-        write_long_sam_line(
-            &mut writer,
-            &mut line,
-            (&String::from_utf8_lossy(&id), &seq, &qual),
-            aln.as_ref(),
-            (contigs, &rg, sa_tags.get(&i).copied()),
-        )?;
+    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(LONG_SAM_BATCH);
+    for base in (0..alns.len()).step_by(LONG_SAM_BATCH) {
+        let len = LONG_SAM_BATCH.min(alns.len() - base);
+        if batch.len() < len {
+            batch.resize_with(len, || (Vec::new(), Vec::new()));
+        }
+        for (id, qual) in &mut batch[..len] {
+            next_spill_field(&mut spill, id)?;
+            next_spill_field(&mut spill, qual)?;
+        }
+        let parts =
+            format_long_sam_batch(base, &batch[..len], reads, (alns, sa_tags), (contigs, &rg));
+        for part in &parts {
+            writer.write_all(part)?;
+        }
     }
     let (file, sha, bytes) = writer.finish()?; // finish flushes the BufWriter
     drop(file); // closed before the rename

@@ -37,7 +37,7 @@ pub(super) type FinishedAccumulators = (Option<CoverageAccumulator>, Option<QcAc
 type StreamOut = (
     (AlignBatchSummary, Vec<GeneQuantRecord>),
     FinishedAccumulators,
-    (OutputDigests, Option<RefusedOutputs>),
+    OutputDigests,
     Option<SrFusionEvidence>,
 );
 
@@ -213,7 +213,7 @@ fn learn_junctions_first_pass(
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut n_frags = 0;
     for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
-        sink.check_read_lengths(chunk);
+        sink.check_read_lengths(chunk)?;
         n_frags += chunk.len();
         let bufs = (&mut pairs_2bit, &mut mates);
         align_stream_chunk(index, chunk, &spec.align_cfg, bufs);
@@ -235,19 +235,20 @@ struct ChunkSink<'a> {
     vcf_empty: Option<ShortReadVcfAccumulator>,
     fusions: Option<SrFusionEvidence>,
     writers: ChunkWriters<'a>,
-    /// What a read `> 192 bp` would cost, until one is seen; then in `refused`.
+    /// Packed-read outputs that cannot accept reads `> 192 bp`; encountering one aborts atomically.
     limited: Option<RefusedOutputs>,
-    refused: Option<RefusedOutputs>,
 }
 
 impl ChunkSink<'_> {
-    /// If `chunk` has a read `> 192 bp`, drop the outputs that cannot hold it and keep the others.
-    fn check_read_lengths(&mut self, chunk: &[FastqPair]) {
-        if self.limited.is_some() && has_long_read(chunk) {
-            self.refused = self.limited.take();
-            self.writers.sorted.0 = None; // removes its `.partial`
-            self.vcf_empty = None;
+    /// Abort before any output is published if `chunk` has a read `> 192 bp` and a packed-read
+    /// output was requested (`#416`).
+    fn check_read_lengths(&self, chunk: &[FastqPair]) -> Result<(), EvalError> {
+        if let Some(refused) = &self.limited
+            && has_long_read(chunk)
+        {
+            return Err(refused.error(None));
         }
+        Ok(())
     }
 
     /// Record one chunk; returns its VCF shards.
@@ -293,7 +294,6 @@ pub(super) fn stream_align_and_write_outputs(
         fusions: spec.fusions.then(|| SrFusionEvidence::new(index)),
         writers,
         limited: RefusedOutputs::of(spec, ase_calls),
-        refused: None,
     };
     let pass1_frags = spec
         .two_pass
@@ -305,7 +305,7 @@ pub(super) fn stream_align_and_write_outputs(
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());
     let mut on_chunk = |chunk: &mut Vec<FastqPair>| -> Result<(), EvalError> {
-        sink.check_read_lengths(chunk);
+        sink.check_read_lengths(chunk)?;
         n_frags += chunk.len();
         // Chunk k-1's outputs are written while chunk k aligns; each output still sees the chunks in order.
         let (idx, bufs) = (&*index, (&mut pairs_2bit, &mut mates));
@@ -334,13 +334,12 @@ pub(super) fn stream_align_and_write_outputs(
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
     let digests = sink.writers.finish(spec)?;
-    let genotyped = match vcf.filter(|_| sink.refused.is_none()) {
+    let genotyped = match vcf {
         Some(v) => finish_vcf(spec, index, &v, ase_calls)?,
         None => Vec::new(),
     };
     let quant_out = (sink.stream).finish_with_gene_quant(index, &spec.align_cfg, &genotyped);
-    let written = (digests, sink.refused);
-    Ok((quant_out, (sink.cov, sink.qc), written, sink.fusions))
+    Ok((quant_out, (sink.cov, sink.qc), digests, sink.fusions))
 }
 
 #[cfg(test)]

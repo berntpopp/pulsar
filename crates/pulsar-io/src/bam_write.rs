@@ -266,6 +266,14 @@ pub(crate) fn encode_bam_header_bytes<C: ContigView>(
     out
 }
 
+/// Reusable scratch buffers for encoding a group of BAM records without per-record allocations.
+#[derive(Default)]
+pub(crate) struct BamScratch {
+    pub(crate) rec: Vec<u8>,
+    aux: Vec<u8>,
+    cigar: Vec<u32>,
+}
+
 fn encode_and_compress_record_chunk(
     rec_chunk: &[(usize, bool)],
     pairs: &[FastqPair],
@@ -273,18 +281,18 @@ fn encode_and_compress_record_chunk(
     rg_id: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let mut packer = BgzfPacker::default();
-    let mut rec = Vec::new();
+    let mut scratch = BamScratch::default();
     for &(i, is_r2) in rec_chunk {
-        rec.clear();
-        encode_bam_record(&mut rec, (pairs, mates), (i, is_r2), rg_id);
-        packer.push(&rec)?;
+        scratch.rec.clear();
+        encode_bam_record(&mut scratch, (pairs, mates), (i, is_r2), rg_id);
+        packer.push(&scratch.rec)?;
     }
     packer.finish()
 }
 
-/// Append the binary BAM record of mate `is_r2` of pair `i` to `rec`.
+/// Append the binary BAM record of mate `is_r2` of pair `i` to `scratch.rec`.
 pub(crate) fn encode_bam_record(
-    rec: &mut Vec<u8>,
+    scratch: &mut BamScratch,
     (pairs, mates): (&[FastqPair], &[MatePair]),
     (i, is_r2): (usize, bool),
     rg_id: Option<&str>,
@@ -297,7 +305,7 @@ pub(crate) fn encode_bam_record(
         ((&p.r1, s1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
     };
     let role = (!p.r2.is_unpaired() || m2.is_some()).then_some(!is_r2);
-    append_bam_mate_record(rec, (&p.id, role, rg_id), rq, pair);
+    append_bam_mate_record(scratch, (&p.id, role, rg_id), rq, pair);
 }
 
 /// Packs one 4,096-record group into BGZF blocks: a block closes before the record that would
@@ -335,7 +343,7 @@ pub(crate) fn flush_bgzf_blocks(out: &mut Vec<u8>, raw: &[u8]) -> io::Result<()>
 }
 
 fn append_bam_mate_record(
-    buf: &mut Vec<u8>,
+    scratch: &mut BamScratch,
     (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
     (read, raw, raw_qual): (&PackedRead2Bit, Option<&[u8]>, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
@@ -345,41 +353,49 @@ fn append_bam_mate_record(
     let l_rn = (q_bytes.len() + 1) as u8;
     let r_len = raw.map_or(usize::from(read.len), <[u8]>::len);
     let l_seq = u32::try_from(r_len).unwrap_or(0);
-    let (hdr_words, cigar) = compute_bam_core_fields(this_mate, other_mate, mate_role, l_rn, l_seq);
+    let hdr_words = compute_bam_core_fields(
+        (this_mate, other_mate),
+        mate_role,
+        l_rn,
+        l_seq,
+        &mut scratch.cigar,
+    );
     let is_rc = this_mate.is_some_and(|m| m.is_rc);
     let oriented = if is_rc { read.revcomp() } else { *read };
-    let mut aux = Vec::with_capacity(24);
+    scratch.aux.clear();
     if let Some(m) = this_mate {
-        append_bam_aux_tags(&mut aux, m);
+        append_bam_aux_tags(&mut scratch.aux, m);
     }
     if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
-        aux.extend_from_slice(b"RGZ");
-        aux.extend_from_slice(id.as_bytes());
-        aux.push(0);
+        scratch.aux.extend_from_slice(b"RGZ");
+        scratch.aux.extend_from_slice(id.as_bytes());
+        scratch.aux.push(0);
     }
     let seq_b = (r_len + 1) >> 1;
-    let bsz = 32 + usize::from(l_rn) + cigar.len() * 4 + seq_b + r_len + aux.len();
+    let bsz = 32 + usize::from(l_rn) + scratch.cigar.len() * 4 + seq_b + r_len + scratch.aux.len();
+    let buf = &mut scratch.rec;
     #[expect(clippy::cast_possible_truncation, reason = "record < 64 KiB")]
     buf.extend_from_slice(&(bsz as u32).to_le_bytes());
     buf.extend(hdr_words.into_iter().flat_map(u32::to_le_bytes));
     buf.extend_from_slice(q_bytes);
     buf.push(0);
-    buf.extend(cigar.into_iter().flat_map(u32::to_le_bytes));
+    buf.extend(scratch.cigar.iter().copied().flat_map(u32::to_le_bytes));
     if let Some(seq) = raw {
         append_ascii_bam_seq_and_qual(buf, seq, raw_qual, is_rc);
     } else {
         append_packed_bam_seq_and_qual(buf, &oriented, raw_qual, is_rc);
     }
-    buf.extend_from_slice(&aux);
+    buf.extend_from_slice(&scratch.aux);
 }
 
 fn compute_bam_core_fields(
-    this_mate: Option<&MateAlignment>,
-    other_mate: Option<&MateAlignment>,
+    (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
     mate_role: Option<bool>,
     l_rn: u8,
     read_len: u32,
-) -> ([u32; 8], Vec<u32>) {
+    cigar: &mut Vec<u32>,
+) -> [u32; 8] {
+    cigar.clear();
     let mut flag: u16 = mate_role.map_or(0x0000, |f| if f { 0x0041 } else { 0x0081 });
     let (mut next_ref, mut next_pos) = if let Some(o) = other_mate {
         flag |= u16::from(o.is_rc) << 5;
@@ -393,7 +409,7 @@ fn compute_bam_core_fields(
         }
         (-1, -1)
     };
-    let (ref_id, pos, mapq, bin, tlen, cigar) = if let Some(m) = this_mate {
+    let (ref_id, pos, mapq, bin, tlen) = if let Some(m) = this_mate {
         flag |= u16::from(m.is_rc) << 4;
         let (r, p) = (
             i32::from(m.chrom_id),
@@ -406,25 +422,19 @@ fn compute_bam_core_fields(
             crate::ga4gh::compute_pair_tlen(m, other_mate, is_first, &mut flag)
         });
         let b = bam_reg2bin(m.start_pos(), m.end_pos().max(m.start_pos() + 1));
-        (
-            r,
-            p,
-            m.mapq(),
-            b,
-            tl,
-            crate::ga4gh::encode_mate_cigar_ops(m, read_len),
-        )
+        crate::ga4gh::encode_mate_cigar_ops_into(m, read_len, cigar);
+        (r, p, m.mapq(), b, tl)
     } else {
         flag |= 0x0004;
         let b = u32::try_from(next_pos).map_or(4680, |p| bam_reg2bin(p, p + 1));
-        (next_ref, next_pos, 0, b, 0, Vec::new())
+        (next_ref, next_pos, 0, b, 0)
     };
     #[expect(clippy::cast_possible_truncation, reason = "cigar ops <= 16")]
     let n_cigar = cigar.len() as u16;
     let w2 = u32::from(l_rn) | (u32::from(mapq) << 8) | (u32::from(bin) << 16);
     let w3 = u32::from(n_cigar) | (u32::from(flag) << 16);
     let [r, p, nr, np, tl] = [ref_id, pos, next_ref, next_pos, tlen].map(i32::cast_unsigned);
-    ([r, p, w2, w3, read_len, nr, np, tl], cigar)
+    [r, p, w2, w3, read_len, nr, np, tl]
 }
 
 fn append_packed_bam_seq_and_qual(
@@ -451,21 +461,31 @@ fn append_packed_bam_seq_and_qual(
 
 /// Encode an over-length ASCII mate (`> 192 bp`) as BAM 4-bit `SEQ` nibbles plus Phred `QUAL`.
 fn append_ascii_bam_seq_and_qual(buf: &mut Vec<u8>, seq: &[u8], raw_qual: &[u8], is_rc: bool) {
-    let code = |b: u8| match b {
+    let fwd = |b: u8| match b {
         b'A' => 1u8,
         b'C' => 2,
         b'G' => 4,
         b'T' => 8,
         _ => 15,
     };
-    let nts: Vec<u8> = crate::ga4gh::oriented_ascii(seq, is_rc)
-        .into_iter()
-        .map(code)
-        .collect();
-    buf.extend(
-        nts.chunks(2)
-            .map(|c| (c[0] << 4) | c.get(1).copied().unwrap_or(0)),
-    );
+    let rc = |b: u8| match b {
+        b'A' => 8u8,
+        b'C' => 4,
+        b'G' => 2,
+        b'T' => 1,
+        _ => 15,
+    };
+    if is_rc {
+        let mut it = seq.iter().rev().copied();
+        while let Some(a) = it.next() {
+            buf.push((rc(a) << 4) | it.next().map_or(0, rc));
+        }
+    } else {
+        buf.extend(
+            seq.chunks(2)
+                .map(|c| (fwd(c[0]) << 4) | c.get(1).copied().map_or(0, fwd)),
+        );
+    }
     if raw_qual.len() != seq.len() {
         buf.extend(core::iter::repeat_n(0xFF, seq.len()));
     } else if is_rc {

@@ -32,23 +32,37 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     let help_out = Command::new(bin).arg("--help").output();
     assert!(help_out.is_ok_and(|o| o.status.success()));
 
-    for target in ["h1", "h2", "h3", "h4"] {
-        // `--no-gate`: a loaded debug build misses the timing gates.
+    // `#415`: `--quick` timing gates are print-only while correctness gates stay enforced.
+    for target in ["h1", "h2", "h3"] {
         let smoke_out = Command::new(bin)
             .args([
                 "smoke",
                 target,
                 "--quick",
-                "--no-gate",
                 "--repo-root",
                 &root.display().to_string(),
             ])
             .output();
         assert!(
             smoke_out.is_ok_and(|o| o.status.success()),
-            "pulsar smoke {target} --quick --no-gate failed"
+            "pulsar smoke {target} --quick failed"
         );
     }
+    // `h4` correctness gate requires the 3 FRASER BAMs in `data/`; `--no-gate` exercises it offline.
+    let h4_out = Command::new(bin)
+        .args([
+            "smoke",
+            "h4",
+            "--quick",
+            "--no-gate",
+            "--repo-root",
+            &root.display().to_string(),
+        ])
+        .output();
+    assert!(
+        h4_out.is_ok_and(|o| o.status.success()),
+        "pulsar smoke h4 --quick --no-gate failed"
+    );
 
     let fasta = root.join("data/raw/rnavar/genome.fasta");
     let label = "cli_smoke_h1_quick_and_ga4gh_header_succeed (ga4gh-header part)";

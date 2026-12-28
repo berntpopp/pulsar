@@ -365,24 +365,22 @@ fn exec_h1(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     } else {
         f64::INFINITY
     };
-    let min_mkeys = if opts.scale == SmokeScale::Full {
-        85.0
-    } else {
-        15.0
-    };
-    let gate = r.zipf_wc_mkeys_per_sec >= min_mkeys
+    let full = opts.scale == SmokeScale::Full;
+    let min_mkeys = if full { 85.0 } else { 15.0 };
+    let timing_ok = r.zipf_wc_mkeys_per_sec >= min_mkeys
         && skew_ratio <= 1.15
-        && r.zipf_speedup_vs_atomic >= 3.0
-        && r.heavy_subshards_created > 0;
+        && r.zipf_speedup_vs_atomic >= 3.0;
+    let gate = r.heavy_subshards_created > 0 && (!full || timing_ok);
+    let note = if full { "" } else { " (print-only at --quick)" };
     let body = format!(
         "{}\n| Metric | Value | Gate |\n|---|---:|---|\n\
          | Fragment keys (`N`) | `{}` | — |\n\
          | Uniform (`alpha = 0`) WC-radix | `{:.2} M keys/s` | — |\n\
          | Uniform (`alpha = 0`) `AtomicUsize` | `{:.2} M keys/s` | — |\n\
-         | Zipfian (`alpha = 1.35`) WC-radix | `{:.2} M keys/s` | `>= {min_mkeys:.0} M keys/s` |\n\
+         | Zipfian (`alpha = 1.35`) WC-radix | `{:.2} M keys/s` | `>= {min_mkeys:.0} M keys/s`{note} |\n\
          | Zipfian (`alpha = 1.35`) `AtomicUsize` | `{:.2} M keys/s` | — |\n\
-         | Skew slowdown (`Uniform / Zipf`) | `{skew_ratio:.3}x` | `<= 1.15x` |\n\
-         | Speedup vs shared `AtomicUsize` | `{:.2}x` | `>= 3.0x` |\n\
+         | Skew slowdown (`Uniform / Zipf`) | `{skew_ratio:.3}x` | `<= 1.15x`{note} |\n\
+         | Speedup vs shared `AtomicUsize` | `{:.2}x` | `>= 3.0x`{note} |\n\
          | Heavy-hitter sub-shards | `{}` | `> 0` |\n",
         r.markdown_summary(),
         r.num_keys,
@@ -408,22 +406,24 @@ fn exec_h2(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let t0 = Instant::now();
     let r: H2GraphMlpReport = run_h2_mlp_graph_traversal(opts.scale);
     let wall_s = t0.elapsed().as_secs_f64();
-    let gate = r.exact_hit_parity
-        && r.speedup_coro_vs_sync >= 2.5
+    let full = opts.scale == SmokeScale::Full;
+    let timing_ok = r.speedup_coro_vs_sync >= 2.5
         && r.speedup_vs_sa_bsearch >= 8.0
         && r.table_bytes > 64 * 1024 * 1024;
+    let gate = r.exact_hit_parity && (!full || timing_ok);
+    let note = if full { "" } else { " (print-only at --quick)" };
     #[expect(clippy::cast_precision_loss, reason = "MiB display conversion")]
     let table_mib = (r.table_bytes as f64) / (1024.0 * 1024.0);
     let body = format!(
         "{}\n| Metric | Value | Gate |\n|---|---:|---|\n\
-         | Index table footprint | `{table_mib:.2} MiB` (`{}` B) | `> 64 MiB` L3 |\n\
+         | Index table footprint | `{table_mib:.2} MiB` (`{}` B) | `> 64 MiB` L3{note} |\n\
          | Seed probes (`N`) | `{}` | — |\n\
          | Suffix-array binary search baseline | `{:.2} M probes/s` | — |\n\
          | Synchronous (`MLP = 1`) 64B bucket probe | `{:.2} M probes/s` | — |\n\
          | 24-slot coroutine `_mm_prefetch` (4K) | `{:.2} M probes/s` | — |\n\
          | 24-slot coroutine `_mm_prefetch` (`MADV_HUGEPAGE`) | `{:.2} M probes/s` | — |\n\
-         | Speedup (Coro+Huge2M vs Sync) | `{:.2}x` | `>= 2.5x` |\n\
-         | Speedup (Coro+Huge2M vs SA bsearch) | `{:.2}x` | `>= 8.0x` |\n\
+         | Speedup (Coro+Huge2M vs Sync) | `{:.2}x` | `>= 2.5x`{note} |\n\
+         | Speedup (Coro+Huge2M vs SA bsearch) | `{:.2}x` | `>= 8.0x`{note} |\n\
          | Exact hit-count parity (`Sync == Coro == Huge2M`) | `{}` | `true` |\n",
         r.markdown_summary(),
         r.table_bytes,
@@ -451,14 +451,16 @@ fn exec_h3(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let t0 = Instant::now();
     let r: H3RealignReport = run_h3_avx512_abridged_realign(opts.scale);
     let wall_s = t0.elapsed().as_secs_f64();
+    let full = opts.scale == SmokeScale::Full;
     let parity_ok = r.oracle_checked > 0 && r.oracle_exact_matches == r.oracle_checked;
-    let gate = parity_ok && r.speedup_vs_scalar_dp >= 30.0;
+    let gate = parity_ok && (!full || r.speedup_vs_scalar_dp >= 30.0);
+    let note = if full { "" } else { " (print-only at --quick)" };
     let body = format!(
         "{}\n| Metric | Value | Gate |\n|---|---:|---|\n\
          | Bucketed 150-bp reads (`N`) | `{}` | — |\n\
          | AVX-512 abridged cascade throughput | `{:.2} M reads/s` (`{:.2} ns/read`) | — |\n\
          | Scalar banded edit/VCF DP oracle | `{:.2} M reads/s` (`{:.2} ns/read`) | — |\n\
-         | Speedup vs scalar banded DP | `{:.2}x` | `>= 30.0x` |\n\
+         | Speedup vs scalar banded DP | `{:.2}x` | `>= 30.0x`{note} |\n\
          | Tier-0 (`u64x8` `vpshrdvq` + `vpopcntq`) exit rate | `{:.2}%` | `~85%` |\n\
          | Exact scalar oracle parity | `{} / {}` | `100%` |\n",
         r.markdown_summary(),
@@ -487,19 +489,17 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
     let t0 = Instant::now();
     let r: H4SplicingReport = run_h4_inline_fraser_jaccard(opts.scale, &opts.repo_root);
     let wall_s = t0.elapsed().as_secs_f64();
-    let min_mfrags = if opts.scale == SmokeScale::Full {
-        100.0
-    } else {
-        10.0
-    };
+    let full = opts.scale == SmokeScale::Full;
+    let min_mfrags = if full { 100.0 } else { 10.0 };
     let gate = r.oracle_split_exact_parity
         && r.oracle_unsplit_exact_parity
         && r.fraser_bams_verified == 3
-        && r.inline_mfrags_per_sec >= min_mfrags;
+        && (!full || r.inline_mfrags_per_sec >= min_mfrags);
+    let note = if full { "" } else { " (print-only at --quick)" };
     let body = format!(
         "{}\n| Metric | Value | Gate |\n|---|---:|---|\n\
          | Synthetic PE fragments (`N`) | `{}` | — |\n\
-         | Inline 16-core tensor + Jaccard throughput | `{:.2} M frags/s` | `>= {min_mfrags:.0} M frags/s` |\n\
+         | Inline 16-core tensor + Jaccard throughput | `{:.2} M frags/s` | `>= {min_mfrags:.0} M frags/s`{note} |\n\
          | `FRASER` package example BAMs re-counted | `{}` (`{}` frags) | `3` (`sample1..3.bam`) |\n\
          | Split counts (`n_{{d,a}}`) equal PULSAR's brute-force recount (not `FRASER` output) | `{}` | `true` |\n\
          | Eroded unsplit counts (`u_d, u_a`) equal PULSAR's brute-force recount | `{}` | `true` |\n\

@@ -19,6 +19,7 @@ pub mod path_guard;
 pub mod pidx_meta;
 pub mod retry_io;
 pub mod sha_writer;
+mod signal_cleanup;
 mod spill;
 pub mod vcf;
 mod vcf_cohort;

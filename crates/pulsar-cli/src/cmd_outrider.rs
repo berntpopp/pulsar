@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
@@ -64,6 +65,23 @@ fn next_number(
     )))
 }
 
+fn parse_sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
+    if spec.starts_with('-') {
+        return Err(CliError::InvalidArgs(format!(
+            "unknown outrider argument '{spec}'"
+        )));
+    }
+    let (name, path) = spec.split_once('=').ok_or_else(|| {
+        CliError::InvalidArgs(format!("expected <sample>=<genes.tsv>, got '{spec}'"))
+    })?;
+    if name.is_empty() || path.is_empty() {
+        return Err(CliError::InvalidArgs(format!(
+            "expected non-empty <sample>=<genes.tsv>, got '{spec}'"
+        )));
+    }
+    Ok((name.to_owned(), PathBuf::from(path)))
+}
+
 pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliError> {
     let (mut samples, mut out, mut cfg, mut all) =
         (Vec::new(), None, OutriderConfig::default(), false);
@@ -88,12 +106,7 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
                 cfg.fdr_method = parse_fdr_arg(&next_parsed::<String>(args, &mut idx, flag)?)?;
             }
             "--all" => all = true,
-            spec => {
-                let (name, path) = spec.split_once('=').ok_or_else(|| {
-                    CliError::InvalidArgs(format!("expected <sample>=<genes.tsv>, got '{spec}'"))
-                })?;
-                samples.push((name.to_owned(), PathBuf::from(path)));
-            }
+            spec => samples.push(parse_sample_spec(spec)?),
         }
         idx += 1;
     }
@@ -218,23 +231,52 @@ fn check_cohort_size(n: usize) -> Result<(), CliError> {
     )))
 }
 
+fn load_one_sample(path: &Path) -> Result<(Vec<GeneQuantRecord>, Vec<String>), CliError> {
+    let at = path.display();
+    let mut reader = open_maybe_gzip(path)?;
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|source| IoError::File {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut local_chroms = Vec::new();
+    let recs = parse_genes_tsv(&text, &mut local_chroms).map_err(|e| match e {
+        CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+        other => other,
+    })?;
+    Ok((recs, local_chroms))
+}
+
 fn load_cohort(a: &OutriderArgs) -> Result<Vec<Vec<GeneQuantRecord>>, CliError> {
-    let mut chroms = Vec::new();
+    let parsed: Vec<Result<_, CliError>> = a
+        .samples
+        .par_iter()
+        .map(|(_, path)| load_one_sample(path))
+        .collect();
+    let mut chroms: Vec<String> = Vec::new();
     let mut cohort = Vec::with_capacity(a.samples.len());
-    for (_, path) in &a.samples {
-        let at = path.display();
-        let mut reader = open_maybe_gzip(path)?;
-        let mut text = String::new();
-        reader
-            .read_to_string(&mut text)
-            .map_err(|source| IoError::File {
-                path: path.clone(),
-                source,
-            })?;
-        cohort.push(parse_genes_tsv(&text, &mut chroms).map_err(|e| match e {
-            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
-            other => other,
-        })?);
+    for res in parsed {
+        let (mut recs, local_chroms) = res?;
+        let remap: Vec<u8> = local_chroms
+            .into_iter()
+            .map(|name| {
+                let idx = chroms.iter().position(|c| c == &name).unwrap_or_else(|| {
+                    chroms.push(name);
+                    chroms.len() - 1
+                });
+                u8::try_from(idx).unwrap_or(u8::MAX)
+            })
+            .collect();
+        if remap.iter().enumerate().any(|(i, &g)| usize::from(g) != i) {
+            for r in &mut recs {
+                if let Some(&g) = remap.get(usize::from(r.chrom_id)) {
+                    r.chrom_id = g;
+                }
+            }
+        }
+        cohort.push(recs);
     }
     Ok(cohort)
 }
@@ -426,6 +468,11 @@ mod tests {
         assert!(err(&["-o", "o.tsv", "--fdr-method", "x"]).contains("invalid --fdr-method 'x'"));
         let bad_spec = err(&["-o", "o.tsv", "a.tsv"]);
         assert!(bad_spec.contains("expected <sample>=<genes.tsv>, got 'a.tsv'"));
+        assert!(
+            err(&["-o", "o.tsv", "--bogus=1", "a=a.tsv"]).contains("unknown outrider argument")
+        );
+        assert!(err(&["-o", "o.tsv", "=a.tsv"]).contains("non-empty"));
+        assert!(err(&["-o", "o.tsv", "a="]).contains("non-empty"));
     }
 
     const HEAD: &str = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\n";

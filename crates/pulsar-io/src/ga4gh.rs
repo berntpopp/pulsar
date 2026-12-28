@@ -525,25 +525,27 @@ pub(crate) fn compute_pair_tlen(
     }
 }
 
-/// BAM `len << 4 | op` CIGAR words of a mate ([`MateAlignment::cigar_ops`]).
-pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
+/// Append BAM `len << 4 | op` CIGAR words of a mate ([`MateAlignment::cigar_ops`]) into `out`.
+pub(crate) fn encode_mate_cigar_ops_into(m: &MateAlignment, read_len: u32, out: &mut Vec<u32>) {
+    out.clear();
     let ops = m.cigar_ops(read_len);
-    ops.as_slice()
-        .iter()
-        .map(|&(op, n)| (n << 4) | u32::from(op))
-        .collect()
+    out.extend(
+        ops.as_slice()
+            .iter()
+            .map(|&(op, n)| (n << 4) | u32::from(op)),
+    );
 }
 
 fn push_mate_cigar(out: &mut String, m: &MateAlignment, read_len: usize) {
     let rl_u32 = u32::try_from(read_len).unwrap_or(0);
-    let ops = encode_mate_cigar_ops(m, rl_u32);
-    if ops.is_empty() {
+    let ops = m.cigar_ops(rl_u32);
+    if ops.as_slice().is_empty() {
         out.push('*');
         return;
     }
-    for op in ops {
-        let ch = char::from(b"MIDNSHP=X"[(op & 0xF).min(8) as usize]);
-        let _ = write!(out, "{}{ch}", op >> 4);
+    for &(op, n) in ops.as_slice() {
+        let ch = char::from(b"MIDNSHP=X"[usize::from(op).min(8)]);
+        let _ = write!(out, "{n}{ch}");
     }
 }
 

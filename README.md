@@ -88,7 +88,7 @@ Full CLI options and algorithmic details: **[`docs/cli-guide.md`](docs/cli-guide
 - **Full-genome `GRCh38` ONT cDNA (`lr_cdna_full`, `bih-hpc` 16T):** **`31.42 GiB` peak RSS (`-2.55 GiB` / `-7.5 %` vs `33.97 GiB` in `v0.23.2`)** via `FlatSeqStore` 4-bit nibble packing and per-chromosome chunked phasing/indel scanning.
 - **Same-node PacBio HiFi (`lr_hifi`, `bih-hpc` 16T, 497k reads):** **`3206.6 s` user CPU (`-9.0 %` vs `v0.23.2`, `-8.1 %` vs `v0.24.0`)**, `4:06.6` wall, **`1302 MB` peak RSS (`-22.6 %` vs `v0.23.2`)**; 100k-read HiFi check `100 %` deterministic (`16T == 4T`) and byte-identical to `v0.24.0` (excluding `@PG`).
 - **4-platform accuracy (`v0.24.0` vs `v0.23.2`, `pulsar-sim v0.2.5`, 40k reads/pairs, `seed = 42`):** Illumina SR `indel_f1` **`0.0000 -> 0.9333`**, `editing_fpr` **`1.0000 -> 0.6000`** (`94.5 %` flagged sites on real `GIAB HG002` are true FPs); PacBio HiFi `indel_f1` **`0.5000 -> 0.8571`**, `junction_f1_0bp` **`0.4581 -> 0.5622`** (`+0.1041`); ONT cDNA `indel_f1` **`0.0000 -> 0.4000`**; ONT dRNA `indel_f1` **`0.2000 -> 0.4000`**, `junction_f1_0bp` **`0.7345 -> 0.7558`**.
-- **Quality & regression gates:** `./scripts/check.sh full` `10/10 PASS`, Tier-0 offline golden gate `./scripts/golden_gate.sh` `16/16 PASS` (`144 KiB`, `1T == 4T`; `6` of those `16` artifacts held no records, the current gate compares `63` that all do), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
+- **Quality & regression gates:** `./scripts/check.sh full` `11/11 PASS` (`fmt`, `lint`, `loc`, `selftest`, `test`, `doctest`, `docs`, `shear`, `typos`, `deny`, `meta`), Tier-0 offline golden gate `./scripts/golden_gate.sh` (`63` populated artifacts, `1T == 4T`), `bih-hpc` 21-cell gate `16T == 3T` exact. Full reports: [`results/v0.24.0_deep_audit_and_gates.md`](results/v0.24.0_deep_audit_and_gates.md) & [`results/v0.24.1_review_and_fixes.md`](results/v0.24.1_review_and_fixes.md).
 
 ### Head-to-Head & Cohort Verification Ledger (`results/SUMMARY.md`)
 H1–H9 numbers were measured at `f34e0e08808f` unless a row says otherwise.
@@ -133,7 +133,7 @@ pulsar-eval  (H1–H4 microbenchmarks, real-data evaluators, cohort/fusion/phasi
 pulsar-cli   (`pulsar` binary: `index`, `align`, `splice-screen`, `outrider`, `smoke`, `bench`, `ga4gh-header`)
 ```
 
-`unsafe_code = "deny"` is enforced workspace-wide via [`Cargo.toml`](Cargo.toml). Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in isolated SIMD (`index_simd.rs`, `aligner_long_nw_simd.rs`, and the benchmark-only `pulsar-eval/src/kernels/{probe,tier0,myers}_simd.rs`) and Linux HugePage/mmap (`hugepage.rs`) modules, each with per-block `// SAFETY:` proofs and scalar reference parity tests.
+`unsafe_code = "deny"` is enforced workspace-wide via [`Cargo.toml`](Cargo.toml). Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in isolated SIMD (`index_simd.rs`, `aligner_long_nw_simd.rs`, and the benchmark-only `pulsar-eval/src/kernels/{probe,tier0,myers}_simd.rs`), Linux HugePage/mmap (`hugepage.rs`), and POSIX signal cleanup (`signal_cleanup.rs`) modules, each with per-block `// SAFETY:` proofs (and scalar reference parity tests for all SIMD modules).
 
 ---
 

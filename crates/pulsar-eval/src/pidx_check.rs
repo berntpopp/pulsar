@@ -46,7 +46,7 @@ pub(crate) fn check_pidx(
     let (tx_meta, sources) = split_index_sources(head);
     let Some(curies) = curies else {
         return Err(fail(format!(
-            "the index does not record what it was built from (old PULSAR version), so it cannot be checked against {}; {REBUILD}",
+            "the index does not record @SQ sequence digests (pre-v0.22.0 PULSAR index; v0.22–v0.24.1 indexes still load with a warning), so it cannot be checked against {}; {REBUILD}",
             fasta.display()
         )));
     };

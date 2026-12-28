@@ -13,6 +13,7 @@ use flate2::write::GzEncoder;
 use crate::path_guard::resolve;
 use crate::retry_io::{RetryIo, write_file};
 use crate::sha_writer::Sha256Writer;
+use crate::signal_cleanup;
 
 /// `<out>.partial`; removed on drop unless `commit` published it as `target`.
 ///
@@ -32,6 +33,8 @@ pub struct PartialFile {
     /// Drop leaves `partial` alone: it was renamed away (and may be the next run's by now), or it
     /// holds a finished result that could not be published.
     keep: bool,
+    /// Slot in [`signal_cleanup`] so `SIGINT`/`SIGTERM` removes `partial` while it is owned.
+    signal_slot: Option<usize>,
 }
 
 impl PartialFile {
@@ -55,12 +58,14 @@ impl PartialFile {
         if let Some(old) = old {
             copy_access(&lock, &old, true);
         }
+        let signal_slot = signal_cleanup::register(&partial);
         Ok(Some(Self {
             partial,
             target,
             lock,
             mounted,
             keep: false,
+            signal_slot,
         }))
     }
 
@@ -81,10 +86,12 @@ impl PartialFile {
 
     fn publish(&mut self) -> io::Result<()> {
         if !is_same_file(&self.partial, &self.lock) {
+            self.disarm_signal();
             self.keep = true; // not ours
             let e = io::Error::other("removed or replaced by another process during the run");
             return Err(with_path(&self.partial, &e));
         }
+        self.disarm_signal();
         self.keep = true;
         match self.place() {
             Ok(renamed) => {
@@ -121,10 +128,16 @@ impl PartialFile {
         target.sync_all()?; // the partial is removed next
         Ok(false)
     }
+    fn disarm_signal(&mut self) {
+        if let Some(slot) = self.signal_slot.take() {
+            signal_cleanup::unregister(slot);
+        }
+    }
 }
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
+        self.disarm_signal();
         if !self.keep {
             let _ = std::fs::remove_file(&self.partial); // best effort
         }

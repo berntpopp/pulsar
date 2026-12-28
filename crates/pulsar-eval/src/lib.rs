@@ -401,6 +401,44 @@ mod sq_curie_tests {
         Ok(())
     }
 
+    /// Authentic v0.22–v0.24.1 `.pidx` (no `PIDN0001` sources, no `PCRC0001` checksums,
+    /// `reserved[1] == 0`, with `PTXC0001` + `PSQC0001`) still loads with a warning and checks
+    /// both the FASTA and GTF.
+    #[test]
+    fn v0241_pidx_without_checksums_loads_with_warning_and_checks_inputs() -> Result<(), EvalError>
+    {
+        let (dir, fa, pidx) = fixture("v0241");
+        let gtf = write(&dir, "a.gtf", TWO_EXONS);
+        let built = load_or_build_spliced_index(&fa, Some(&gtf), None, None, false)?;
+        let mut meta = encode_quant_transcripts_meta(TWO_EXONS.len() as u64, &built.q_txs);
+        append_sq_curies_meta(&mut meta, &built.index.chroms);
+        assert!(write_legacy(&pidx, &built.index, &meta).is_ok());
+        // Strip the v0.25.0 24-byte `PCRC0001` trailer and clear `reserved[1]` (`HAS_CHECKSUMS`).
+        let mut raw = std::fs::read(&pidx).unwrap_or_default();
+        raw.truncate(raw.len() - 24);
+        raw[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        raw[56..64].copy_from_slice(&0u64.to_le_bytes());
+        let _ = std::fs::write(&pidx, raw);
+
+        let loaded = load_or_build_spliced_index(&fa, Some(&gtf), None, Some(&pidx), false)?;
+        assert_eq!(loaded.q_txs.len(), 1);
+        assert_eq!(
+            format_sam_header(&loaded.index.chroms, "t"),
+            computed_header(&fa)
+        );
+        let bad_gtf = write(&dir, "other.gtf", &TWO_EXONS.replace("G1", "G2"));
+        let err = load_err(load_or_build_spliced_index(
+            &fa,
+            Some(&bad_gtf),
+            None,
+            Some(&pidx),
+            false,
+        ));
+        assert!(err.contains("not built with the annotation"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     const TWO_EXONS: &str = "chr1\t.\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T\";\nchr1\t.\texon\t401\t500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T\";\n";
 
     /// [`fixture`] with an index of the FASTA and [`TWO_EXONS`]; returns `(dir, fasta, pidx, gtf)`.

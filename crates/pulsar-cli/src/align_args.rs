@@ -439,9 +439,12 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
     }
     apply_env_switches(&mut cfg.align)?;
     let opts = parse_align_cli_overrides(args, cfg)?;
-    // Not checked against the sidecars: rerunning with a run's own `<out>.config.toml` is fine.
+    // Check `--config` against both outputs and their sidecars (`#416`), so `--config o.sam.config.toml -o o.sam` never overwrites the user's config.
     let configs: Vec<Named<'_>> = configs.iter().map(|p| ("--config", p.as_path())).collect();
-    check_paths(&configs, &opts.outputs())?;
+    let side = opts.sidecar_output().map(sidecars).unwrap_or_default();
+    let mut written = opts.outputs();
+    written.extend(side.iter().map(|p| ("the sidecar", p.as_path())));
+    check_paths(&configs, &written)?;
     Ok(opts)
 }
 

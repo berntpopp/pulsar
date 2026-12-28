@@ -2,7 +2,7 @@
 ### Next-Generation Variant-Graph & Inline Aberrant-Splicing RNA-seq Aligner in Rust
 
 > **Target Silicon Calibration (Host Baseline & Scale-Up Model):**
-> - **Reference Host:** AMD Ryzen 9 9950X (Zen 5 *Granite Ridge*), 16 Cores / 32 Threads, `rustc 1.95.0`.
+> - **Reference Host:** AMD Ryzen 9 9950X (Zen 5 *Granite Ridge*), 16 Cores / 32 Threads, `rustc 1.99.1`.
 >   - **Vector Datapath:** Native single-cycle **4 × 512-bit AVX-512 pipes** (`avx512f`, `avx512bw`, `avx512vl`, `avx512vbmi`, `avx512_vbmi2`, `avx512_bitalg`, `avx512_vpopcntdq`, `bmi2`, `movdir64b`), 384 physical vector registers, zero AVX-512 frequency downclocking.
 >   - **Cache & Interconnect Topology:** **48 KiB L1d** (12-way, 4 cyc) + **32 KiB L1i** + **1 MiB L2** (16-way, ~14 cyc) per core; **2 × 32 MiB L3** split across **2 CCDs** (~75–90 ns cross-CCD GMI3 Infinity Fabric coherency penalty); `pdpe1gb` (2 MiB / 1 GiB HugePages); dual-channel DDR5 (~85 GB/s aggregate $\approx 5.3\text{ GB/s/core}$, 10–16 Line Fill Buffers [LFBs] per core).
 > - **Server Scale-Up Target:** Dual-socket AMD EPYC 9005 (*Turin*, up to 16–24 CCDs, 12-channel DDR5/socket) and Intel Xeon 6 (*Granite Rapids*).
@@ -202,7 +202,8 @@ PULSAR keeps **100% of seed anchors projected into unified 32-bit GRCh38 linear 
 
 ### 5.2 Exact 3-Layer Index Architecture & Byte Layouts
 
-#### Layer 1: Compacted Spliced-Transcriptome Unitig Fast-Path + Kallisto `D-List` Guard (`1.45 GB`)
+#### Layer 1 (Blueprint Only — Not Shipped): Compacted Spliced-Transcriptome Unitig Fast-Path + Kallisto `D-List` Guard (`1.45 GB`)
+*(Note: The shipped binary resolves exonic and spliced reads directly through the `.pidx` v3 dense seed table + `RefAltCacheBlock` bitplanes below, without a separate `PTHash`/unitig or `D-List` layer.)*
 Resolves **80–88% of mature exonic and annotated-splice exemplar reads** (including `1–15 bp` annotated micro-exons and `1–7 bp` terminal splice overhangs!) in **1–2 DRAM accesses**:
 - **2-Bit GENCODE Spliced Unitigs + `PTHash` / 3-Tier Logarithmic Skew Index (`SSHash`/`Piscem` model, `~0.95 GB`)**: Upon first syncmer hit, executes **`PERMISSIVE` unitig-end jumping** (`check_direct_match` 64-bit word XOR to the end of the exon/unitig in 1 step, tolerating 2 SNPs via dual-allele mask) + lock-free `UnitigEndCache` at high-degree splice hubs.
 - **Kallisto `D-List` + `PoisonTable` Guard (`~0.50 GB`)**: Stores a compact `u64` hash filter of **1-$k$-mer Distinguishing Flanking $k$-mers (DFKs)** stepping 1 bp off every annotated exon into intronic DNA or **intronless processed pseudogene paralogs**. Any read hitting a DFK or failing exact+VCF unitig verification **immediately exits Layer 1 into Layer 2/3**, guaranteeing **zero** transcriptome-only false positives on nascent pre-mRNA, retained introns, novel junctions, or processed pseudogenes!
@@ -303,7 +304,7 @@ Over the ~250k–450k distinct active junctions (taking **<15 milliseconds** in 
    - Infers `novel_exon` intervals where $0 < \text{start}(J_R) - \text{stop}(J_L) \le 100\text{ bp}$, builds a flat CSR exon–junction–exon graph, and extracts **SE**, **MXE**, **A5SS**, **A3SS**, **RI**, single-source/target **LSVs**, and **LeafCutter** connected intron clusters:
      $$\Psi_{\text{SE}} = \frac{n_{12} + n_{23}}{n_{12} + n_{23} + 2\,n_{13}}, \qquad \Psi_{\text{MXE}} = \frac{n_{12} + n_{24}}{n_{12} + n_{24} + n_{13} + n_{34}}$$
    - Fixes Outrigger's 11-case discontinuity (`psi/compute.py:1180`: where $n_{13}=12, n_{12}=0 \implies \Psi=0$, while $n_{13}=12, n_{12}=1 \implies \text{NaN}$) via continuous Beta/Dirichlet posterior credible intervals (with `--outrigger-strict-filter` compatibility flag).
-3. **Cohort Outlier Calling (`--cohort-outliers`):** Emits Arrow/Parquet sparse CSR tensors $(\mathbf{K}_{\text{split}}, \mathbf{U}_{\text{site}})$ and executes an embedded Rust **`saseR` Gavish–Donoho SVD + 50-iteration BLAS IRLS Negative-Binomial / Beta-Binomial solver** (`faer` pure-Rust AVX-512 linear algebra), computing Holm-per-gene + Benjamini–Yekutieli FDR-adjusted aberrant splicing $p$-values across 100+ clinical samples in **<3 seconds**.
+3. **Cohort Outlier Calling (`pulsar splice-screen` / `pulsar outrider`):** Shipped as zero-dependency pure-Rust Beta-Binomial (`--null bb-ae` / `loo-bb`) and Negative-Binomial (`--null nb-ae` / `t`) denoising autoencoders with Gavish–Donoho rank selection and Benjamini–Yekutieli / Benjamini–Hochberg FDR control (the original blueprint proposed `faer` + Arrow/Parquet, which are not shipped).
 
 ---
 
@@ -317,7 +318,7 @@ Over the ~250k–450k distinct active junctions (taking **<15 milliseconds** in 
 | **L1d Cache** | **48 KiB / core** (4 cyc) | Active `SplicedLocusTemplate` (`Peq[5]` 12.8 KiB + 2-bit dual bitplanes 160 B), 24-slot `PrefetchRing` (3 KiB), 14 KiB Galois `CrcHasher` LUT, stack `ExonChain` epoch scratch (8 KiB) | **~38.0 KiB** (`< 48 KiB`!) | Fixed-capacity stack/arena structs; zero `Vec` heap indirections; `epoch++` $O(1)$ clear (zero `memset`!) |
 | **L2 Cache** | **1,024 KiB / core** (~14 cyc) | Active bucket's sorted `BucketSortKey` slice (`4,096 × 16B = 64 KiB`) + `FragmentArena` 2-bit sequences (`4,096 × 96B = 384 KiB`) + 256 KiB radix scatter WC buffers + thread-local hot `JunctionAcc` table (192 KiB) | **~896 KiB** (`< 1 MiB`!) | Cap bucket/sub-bucket work unit at `<= 4,096` fragments so entire bucket + reads stay L2-pinned! |
 | **L3 Cache** | **32 MiB / CCD** (×2 CCDs) | CCD-local **16 MiB `head_syncmer` pre-filter bitmap** + **8 MiB Misra-Gries `SplicedLocusTemplate` flat arena** + active chromosome `unsplit_delta` tile | **~26 MiB / CCD** (`< 32 MiB`!) | Pin worker threads per CCD (`sched_setaffinity` cores `0..7` CCD0, `8..15` CCD1); zero cross-CCD atomics |
-| **DRAM + STLB** | Dual-Ch DDR5 (~85 GB/s) + **2 MiB / 1 GiB HugePages** | Immutable 3-Layer Index (`1.45 GB` Unitig+DList + `4.85 GB` 64B `PulsarHashBucket` + `1.80 GB` `RefAltCacheBlock`+CSR) + `48 MB` dynamic `Splicetrie` + `480 MB` micro-batch arena | **~8.63 GB Total RSS** (vs STAR's **30.5–62 GB**) | `mmap` with `MAP_HUGETLB` (`1 GiB` × 8 or `2 MiB` × 4,150 pages $\implies$ **0 4KB STLB page-table walks!**); `mimalloc` global allocator |
+| **DRAM + STLB** | Dual-Ch DDR5 (~85 GB/s) + **2 MiB / 1 GiB HugePages** | Immutable 3-Layer Index (`1.45 GB` Unitig+DList + `4.85 GB` 64B `PulsarHashBucket` + `1.80 GB` `RefAltCacheBlock`+CSR) + `48 MB` dynamic `Splicetrie` + `480 MB` micro-batch arena | **~8.63 GB Total RSS** (vs STAR's **30.5–62 GB**) | `mmap` / `MADV_HUGEPAGE` (`2 MiB` THP on `.pidx` v3 tables; `mimalloc` from the original blueprint is not shipped, using the system allocator) |
 
 ---
 

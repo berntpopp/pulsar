@@ -347,10 +347,11 @@ fn a_non_utf8_argument_is_a_clean_error() -> io::Result<()> {
     Ok(())
 }
 
-/// IO-P6: a read that is too long for PCRM stops the run at once if it is among the first ones;
-/// later on it costs the PCRM only.
+/// IO-P6 / `#416`: a read `> 192 bp` when a packed-read output (`--out-vcf` / `--out-cram`) is
+/// requested aborts atomically before publishing any output, so a late error never writes a new
+/// SAM while leaving an older `--out-vcf` or `--out-cram` intact.
 #[test]
-fn a_too_long_read_costs_only_the_outputs_that_cannot_hold_it() -> io::Result<()> {
+fn a_too_long_read_aborts_atomically_without_partial_publish() -> io::Result<()> {
     let t = Tmp::new("long")?;
     let seq = genome(1);
     let short: String = (0..1_500).map(|i| read(i, &seq[5..85])).collect();
@@ -359,7 +360,8 @@ fn a_too_long_read_costs_only_the_outputs_that_cannot_hold_it() -> io::Result<()
     fs::write(t.p("late1.fq"), short + &long)?;
     fs::write(t.p("late2.fq"), mate + &long)?;
     fs::write(t.p("early.fq"), &long)?;
-    fs::write(t.p("o.pcrm"), "old")?;
+    fs::write(t.p("o.pcrm"), "old_pcrm")?;
+    fs::write(t.p("o.vcf"), "old_vcf")?;
     let rest = "--gtf g.gtf -o o.pcrm --out-vcf o.vcf --out-sam o.sam --out-counts c.tsv --out-qc q.json --out-fraser f.tsv";
     let (code, err) = t.run(&format!(
         "align -t 1 --fasta ref.fa --single early.fq {rest}"
@@ -373,44 +375,45 @@ fn a_too_long_read_costs_only_the_outputs_that_cannot_hold_it() -> io::Result<()
         let (code, err) = t.run(&format!(
             "align -t 1 --fasta ref.fa --pair late1.fq late2.fq {rest} {two_pass}"
         ))?;
-        assert!(
-            code == Some(1) && err.contains("192 bp") && err.contains("--out-vcf, --out-cram"),
-            "{err}"
+        let ok = code == Some(1)
+            && err.contains("192 bp")
+            && err.contains("--out-vcf, --out-cram")
+            && err.contains("nothing was written");
+        assert!(ok, "{err}");
+        // Existing files stay untouched; no new SAM, tables, sidecars, or `.partial` files exist.
+        assert_eq!(
+            (fs::read(t.p("o.pcrm"))?, fs::read(t.p("o.vcf"))?),
+            (b"old_pcrm".to_vec(), b"old_vcf".to_vec())
         );
-        assert_eq!(fs::read(t.p("o.pcrm"))?, b"old");
-        assert!(!t.p("o.pcrm.partial").exists() && !t.p("o.vcf").exists());
+        for f in [
+            "o.sam",
+            "o.sam.partial",
+            "o.pcrm.partial",
+            "o.sam.prov.json",
+            "c.tsv",
+            "q.json",
+            "f.tsv",
+        ] {
+            assert!(!t.p(f).exists(), "{two_pass}: unexpected {f}");
+        }
+        // Without packed-read outputs, reads > 192 bp succeed normally via tiled alignment.
         let (code, err) = t.run(&format!(
             "align -t 1 --fasta ref.fa --pair late1.fq late2.fq --gtf g.gtf --out-sam w.sam --out-counts w.tsv --out-qc w.json --out-fraser w.f {two_pass}"
         ))?;
         assert_eq!(code, Some(0), "{err}");
-        for (got, want) in [("c.tsv", "w.tsv"), ("q.json", "w.json"), ("f.tsv", "w.f")] {
-            assert_eq!(fs::read(t.p(got))?, fs::read(t.p(want))?, "{got}");
-            fs::remove_file(t.p(got))?;
-        }
-        let records = |f: &str| -> io::Result<usize> {
-            let sam = fs::read_to_string(t.p(f))?;
-            Ok(sam.lines().filter(|l| !l.starts_with('@')).count())
-        };
-        assert_eq!((records("o.sam")?, records("w.sam")?), (3_002, 3_002));
-        // The sidecar belongs to the first output that exists and tells that the run failed.
-        assert!(!t.p("o.pcrm.prov.json").exists());
-        let prov: serde_json::Value = serde_json::from_slice(&fs::read(t.p("o.sam.prov.json"))?)?;
-        assert_eq!(prov["exit_code"], 1);
-        let outputs = prov["outputs"].to_string();
-        assert!(
-            outputs.contains("q.json") && !outputs.contains("pcrm"),
-            "{outputs}"
-        );
-        for f in ["o.sam", "o.sam.prov.json"] {
-            fs::remove_file(t.p(f))?;
+        let sam = fs::read_to_string(t.p("w.sam"))?;
+        assert_eq!(sam.lines().filter(|l| !l.starts_with('@')).count(), 3_002);
+        for f in ["w.sam", "w.tsv", "w.json", "w.f"] {
+            let _ = fs::remove_file(t.p(f));
         }
     }
     Ok(())
 }
 
-/// IO-P6: with `--ase-from-calls` the gene table needs the calls, so it is dropped as well.
+/// IO-P6 / `#416`: with `--ase-from-calls`, a late read `> 192 bp` aborts atomically before
+/// publishing SAM or counts; without `--ase-from-calls`, both succeed.
 #[test]
-fn a_too_long_read_costs_the_gene_table_only_with_ase_from_calls() -> io::Result<()> {
+fn a_too_long_read_aborts_with_ase_from_calls_and_succeeds_without() -> io::Result<()> {
     let t = Tmp::new("longase")?;
     let seq = genome(1);
     let long = read(1_500, &seq[100..350]);
@@ -422,21 +425,20 @@ fn a_too_long_read_costs_the_gene_table_only_with_ase_from_calls() -> io::Result
             "align -t 1 --fasta ref.fa --single {fq} --gtf g.gtf --out-sam o.sam --out-counts c.tsv {ase}"
         ))
     };
-    let (code, err) = run("early.fq", "--ase-from-calls")?;
-    assert!(
-        code == Some(1) && err.contains("--ase-from-calls supports"),
-        "{err}"
-    );
-    assert!(!t.p("o.sam").exists() && !t.p("c.tsv").exists());
-    let (code, err) = run("late.fq", "--ase-from-calls")?;
-    assert!(
-        code == Some(1) && err.contains("--ase-from-calls supports"),
-        "{err}"
-    );
-    assert!(t.p("o.sam").exists() && !t.p("c.tsv").exists());
+    for fq in ["early.fq", "late.fq"] {
+        let (code, err) = run(fq, "--ase-from-calls")?;
+        assert!(
+            code == Some(1) && err.contains("--ase-from-calls supports"),
+            "{fq}: {err}"
+        );
+        assert!(
+            !t.p("o.sam").exists() && !t.p("o.sam.partial").exists() && !t.p("c.tsv").exists(),
+            "{fq}: partial publish on failed run"
+        );
+    }
     let (code, err) = run("late.fq", "")?;
     assert_eq!(code, Some(0), "{err}");
-    assert!(t.p("c.tsv").exists());
+    assert!(t.p("o.sam").exists() && t.p("c.tsv").exists());
     Ok(())
 }
 

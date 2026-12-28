@@ -318,6 +318,7 @@ fn small_inputs(t: &Tmp) -> io::Result<()> {
         "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t20\t.\tG\tA\t.\t.\t.\n",
     )?;
     fs::write(t.p("c.toml"), "threads = 1\n")?;
+    fs::write(t.p("x.sam.config.toml"), "# user comments\nthreads = 1\n")?;
     #[cfg(unix)]
     std::os::unix::fs::symlink("v.vcf", t.p("link.vcf"))?;
     fs::hard_link(t.p("r1.fq"), t.p("hard.fq"))?;
@@ -362,6 +363,10 @@ fn outputs_never_replace_an_input_or_each_other() -> io::Result<()> {
         (format!("{sr} -o @hard.fq"), "--pair"),
         (format!("{sr} --config @c.toml -o @c.toml"), "--config"),
         (
+            format!("{sr} --config @x.sam.config.toml -o @x.sam"),
+            "--config",
+        ),
+        (
             format!("{sr} --gtf @g.gtf --out-counts @x.tsv --out-fraser @x.tsv"),
             "--out-counts",
         ),
@@ -393,7 +398,7 @@ fn outputs_never_replace_an_input_or_each_other() -> io::Result<()> {
     Ok(())
 }
 
-/// IO-3: the check leaves devices, a rerun over old results and a run's own config alone.
+/// IO-3: the check leaves devices and reruns over old outputs alone (but never overwrites `--config`).
 #[test]
 fn devices_and_reruns_are_not_a_clash() -> io::Result<()> {
     let t = Tmp::new("noclash")?;
@@ -402,7 +407,7 @@ fn devices_and_reruns_are_not_a_clash() -> io::Result<()> {
     for cmd in [
         format!("{sr} -o /dev/null --out-bam /dev/null --out-qc /dev/null"),
         format!("{sr} -o @new/dir/x.SAM"),
-        format!("{sr} -o @new/dir/x.SAM --config @new/dir/x.SAM.config.toml"),
+        format!("{sr} -o @new/dir/x.SAM --config @c.toml"),
         format!("{sr} -o @x.BAM"),
     ] {
         let (code, _, err) = run(&args_in(&t, &cmd))?;
@@ -412,6 +417,54 @@ fn devices_and_reruns_are_not_a_clash() -> io::Result<()> {
     assert_eq!(bam.get(..2), Some(&[0x1f, 0x8b][..]), "-o x.BAM is BAM");
     let (code, out, _) = run(&args_in(&t, sr))?;
     assert!(code == Some(0) && out.starts_with("@HD\t"), "SAM to stdout");
+    Ok(())
+}
+
+/// `#416`: SIGINT/SIGTERM removes live `<out>.partial` files instead of stranding them on disk.
+#[cfg(unix)]
+#[test]
+fn sigint_and_sigterm_clean_up_partial_outputs() -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+
+    let t = Tmp::new("sigclean")?;
+    small_inputs(&t)?;
+    let fifo = t.p("in.fq");
+    let mk = Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(mk.success(), "mkfifo failed");
+    for (sig_flag, sig_num, name) in [("-INT", 2, "int.sam"), ("-TERM", 15, "term.sam")] {
+        let out = t.0.join(name);
+        let partial = t.0.join(format!("{name}.partial"));
+        let mut child = Command::new(bin())
+            .args([
+                "align",
+                "-t",
+                "1",
+                "--fasta",
+                &t.p("ref.fa"),
+                "--single",
+                &fifo,
+                "-o",
+                &out.display().to_string(),
+            ])
+            .env("LLVM_PROFILE_FILE", "/dev/null")
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !partial.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(partial.exists(), "{sig_flag}: expected partial to exist");
+        let kill = Command::new("kill")
+            .args([sig_flag, &child.id().to_string()])
+            .status()?;
+        assert!(kill.success(), "kill {sig_flag} failed");
+        let status = child.wait()?;
+        assert_eq!(status.signal(), Some(sig_num), "{sig_flag}: {status:?}");
+        assert!(
+            !partial.exists() && !out.exists(),
+            "{sig_flag}: partial or final output left behind"
+        );
+    }
     Ok(())
 }
 
