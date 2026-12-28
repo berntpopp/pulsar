@@ -489,7 +489,7 @@ impl ShortReadVcfAccumulator {
                 let seq = chroms.get(cid).map_or(&[][..], |c| c.ref_seq.as_slice());
                 let coverage = ref_depth + counts.iter().copied().map(i64::from).sum::<i64>();
                 let ref_c = indel_ref_depth(&mut spanning, seq, &keys);
-                out.extend(build_indel_site(&keys, ref_c, coverage, cfg));
+                out.extend(build_indel_site(&keys, ref_c, (seq, coverage), cfg));
             }
         }
         filter_indel_shadow_snvs(

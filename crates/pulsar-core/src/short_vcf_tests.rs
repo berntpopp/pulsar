@@ -483,7 +483,7 @@ fn compound_het_indels_are_one_multiallelic_record() {
             vs_first: reference,
             vs_two: reference,
         };
-        let r = build_indel_site(&keys, depth, 60, &cfg)?;
+        let r = build_indel_site(&keys, depth, (&[], 60), &cfg)?;
         let alt = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
         let ad = (
             r.ref_count,
@@ -529,6 +529,11 @@ fn target_site_reports_a_supported_other_alt() {
     assert_eq!(run([0, 0, 20, 20]), ("1/2", Some((b"T".to_vec(), 20))));
     assert_eq!(run([0, 0, 0, 20]), ("2/2", Some((b"T".to_vec(), 20))));
     assert_eq!(run([20, 0, 20, 1]), ("0/1", None));
+    // #403: biallelic `--vcf` target sites at DP=8..15 with GQ < 20 stay PASS, while a target site
+    // disrupted into a low-GQ multi-allelic call by a third allele still flags LowGQ.
+    assert!(!target_record((0, 50), (b'A', b'G'), [0, 0, 8, 0], &cfg).is_low_gq);
+    assert!(!target_record((0, 50), (b'A', b'G'), [4, 0, 4, 0], &cfg).is_low_gq);
+    assert!(target_record((0, 50), (b'A', b'G'), [10, 0, 10, 10], &cfg).is_low_gq);
 }
 
 /// Audit #5: a 5'-soft-clipped mate with 2 indels where `indels[0].0 < r_start` must still apply

@@ -214,10 +214,10 @@ fn build_linkage_adjacency(
             && !disc_ok;
         has_disc_hc[u] |= mid_disc || (hi_disc && variants[u].af < 0.50);
         has_disc_hc[v] |= mid_disc || (hi_disc && variants[v].af < 0.50);
-        let valid_pair = variants[u].gq >= 20
-            && variants[u].af >= 0.30
-            && variants[v].gq >= 20
-            && variants[v].af >= 0.30;
+        let ok_v = |v: &DiscoveredRnaVariant| {
+            v.gq >= 20 && (v.af >= 0.30 || (v.af >= 0.25 && v.depth >= 25 && v.gq >= 55))
+        };
+        let valid_pair = ok_v(&variants[u]) && ok_v(&variants[v]);
         let bi_hap =
             valid_pair && ((d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1));
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
@@ -359,10 +359,15 @@ fn summarize_ps_transitions(
             (v.ref_base, v.alt_base),
             (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
         );
+        let non_edit = !is_tr
+            || (v.strand != SpliceStrand::Unknown
+                && v.alt_count >= 5
+                && v.linkage_r2 >= 0.80
+                && is_editing_base_pair(v, false, false) == (false, false));
         let entry = ps_stats
             .entry((v.chrom_id, ps))
             .or_insert((false, 0, pair, true));
-        entry.0 |= !is_tr;
+        entry.0 |= non_edit;
         entry.1 += u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80);
         entry.3 &= entry.2 == pair;
     }
@@ -657,7 +662,6 @@ fn collect_phased_junction_counts<'a>(
     }
     (junc_inc, ps_reads)
 }
-
 fn count_exclusion_reads((reads, max_end): &PsReadIndex<'_>, (d, a): (u32, u32)) -> (u32, u32) {
     let hi = reads.partition_point(|r| r.1.start < d);
     let lo = max_end[..hi].partition_point(|&me| me <= a);
@@ -669,10 +673,6 @@ fn count_exclusion_reads((reads, max_end): &PsReadIndex<'_>, (d, a): (u32, u32))
     }
     (h1, h2)
 }
-
-/// `true` when `aln` spans `d..a`, does not splice it, and has an exon across `d` or `a`, an
-/// enclosing intron, or an intron sharing one of the two sites. Exons and introns are in genome
-/// order, so only the ones at `d` and `a` need a look.
 fn excludes_junction(aln: &LongReadAlignment, (d, a): (u32, u32)) -> bool {
     if aln.start >= d || aln.end <= a {
         return false;

@@ -411,7 +411,11 @@ fn het_call(
     let ref_count = depth.saturating_sub(alt_count);
     let af = f64::from(alt_count) / f64::from(depth.max(1));
     let gq = compute_het_gq(ref_count, alt_count);
-    let min_af = cfg.min_af.max(if depth >= 12 { 0.30 } else { 0.0 });
+    let min_af = cfg.min_af.max(if depth >= 12 && (depth < 25 || gq < 55) {
+        0.30
+    } else {
+        0.0
+    });
     let is_het = depth >= cfg.min_depth
         && alt_count >= cfg.min_alt_count
         && (min_af..=cfg.max_af).contains(&af)
@@ -659,5 +663,23 @@ mod tests {
             let want = probe_9mer_oracle(&ref_seq, &seq, (g_pos, q_center), (alt_b, max_mm));
             assert_eq!(got, want, "case {case} g={g_pos} qc={q_center} mm={max_mm}");
         }
+    }
+
+    #[test]
+    fn het_call_keeps_high_gq_ase_skewed_minor_hap_and_drops_shallow_noise() {
+        use crate::aligner::IndexContig;
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: vec![b'G'; 100],
+            }],
+            &[],
+            &[],
+        );
+        let cfg = PhasingConfig::default();
+        let site = CandSite::new((0, 50, b'A', SpliceStrand::Forward), true);
+        let deep = het_call(&idx, site, [100, 27], &cfg).expect("high-GQ ASE het");
+        assert!(deep.gq >= 30 && deep.class == VariantClass::GermlineHet);
+        assert!(het_call(&idx, site, [15, 4], &cfg).is_none());
     }
 }

@@ -48,7 +48,9 @@ impl ShortVcfRecord {
                 self.set_second_alt(allele, count, call);
             }
         }
-        self.is_low_gq = self.gt.is_called() && self.gq < cfg.min_gq;
+        if !self.is_target_site || self.second_alt.is_some() {
+            self.is_low_gq = self.gt.is_called() && self.gq < cfg.min_gq;
+        }
     }
 
     /// Lower `GQ`, and with it the `PL` of the second best genotype, to at most `cap`.
@@ -160,6 +162,34 @@ pub(crate) fn triallelic_call(counts: [u32; 3]) -> (GenotypeCall, u8, [u8; 6]) {
     (CALLS[best], sorted[1].min(99), pl)
 }
 
+/// Returns `(is_hp_indel, is_hp_ins)` when `key` inserts or deletes `1..=3` copies of a single
+/// base `b` adjacent to a `>= 3`-bp (`>= 4` for deletions) reference homopolymer of `b`.
+fn homopolymer_indel_kind(ref_seq: &[u8], key: &SrIndelKey) -> (bool, bool) {
+    let (r, a) = (key.2.as_slice(), key.3.as_slice());
+    let is_ins = a.len() > r.len();
+    let diff = if is_ins {
+        a.get(r.len()..)
+    } else {
+        r.get(a.len()..)
+    };
+    let Some(bases) = diff.filter(|b| (1..=3).contains(&b.len())) else {
+        return (false, false);
+    };
+    let b = bases[0].to_ascii_uppercase();
+    if !bases[1..].iter().all(|x| x.to_ascii_uppercase() == b) {
+        return (false, false);
+    }
+    let start = key.1 as usize + 1;
+    let run = ref_seq
+        .get(start..)
+        .unwrap_or(&[])
+        .iter()
+        .take_while(|x| x.to_ascii_uppercase() == b)
+        .count();
+    let is_hp = if is_ins { run >= 3 } else { run >= 4 };
+    (is_hp, is_hp && is_ins)
+}
+
 /// Genotype the indels `keys` (at least one, by falling ALT count) that share a normalized position
 /// into at most one record, over REF and the two best supported ones. Fragments that carry any of
 /// the indels are no REF observation. `coverage` is the high-quality depth at the anchor; a site
@@ -167,7 +197,7 @@ pub(crate) fn triallelic_call(counts: [u32; 3]) -> (GenotypeCall, u8, [u8; 6]) {
 pub(crate) fn build_indel_site(
     keys: &[(&SrIndelKey, &Carriers)],
     reference: RefDepth,
-    coverage: i64,
+    (ref_seq, coverage): (&[u8], i64),
     cfg: &ShortVcfConfig,
 ) -> Option<ShortVcfRecord> {
     let &(k1, c1) = keys.first()?;
@@ -183,17 +213,34 @@ pub(crate) fn build_indel_site(
     };
     let mut rec = record(reference.vs_first)?;
     if let Some(&(k2, c2)) = keys.get(1) {
-        // One REF for both: the longer one; the other allele pair is padded with its tail.
-        let ref_allele = [&k1.2, &k2.2][usize::from(k2.2.len() > k1.2.len())];
-        let alt = |k: &SrIndelKey| [&k.3[..], &ref_allele[k.2.len()..]].concat();
-        let mut three = record(reference.vs_two)?;
-        three.consider_second_alt(alt(k2), c2.fragments, cfg);
-        if three.second_alt.is_some() {
-            rec = three;
-            (rec.ref_allele, rec.alt_allele) = (ref_allele.clone(), alt(k1));
+        let tot2 = reference
+            .vs_two
+            .saturating_add(n1)
+            .saturating_add(c2.fragments);
+        // Homopolymer polymerase stutter (<25% share) must not turn a hom indel into 1/2 (#403).
+        let hp_stutter =
+            homopolymer_indel_kind(ref_seq, k2).0 && c2.fragments.saturating_mul(4) < tot2;
+        if !hp_stutter {
+            // One REF for both: the longer one; the other allele pair is padded with its tail.
+            let ref_allele = [&k1.2, &k2.2][usize::from(k2.2.len() > k1.2.len())];
+            let alt = |k: &SrIndelKey| [&k.3[..], &ref_allele[k.2.len()..]].concat();
+            let mut three = record(reference.vs_two)?;
+            three.consider_second_alt(alt(k2), c2.fragments, cfg);
+            if three.second_alt.is_some() {
+                rec = three;
+                (rec.ref_allele, rec.alt_allele) = (ref_allele.clone(), alt(k1));
+            }
         }
     }
     let coverage = u32::try_from(coverage).unwrap_or(0).max(rec.depth);
+    // Low-VAF +1..+3 bp homopolymer insertions (<25% spanning or <10% anchor depth when REF reads
+    // exist) are RT/PCR slippage noise rather than germline indels (#403).
+    if homopolymer_indel_kind(ref_seq, k1).1
+        && (n1.saturating_mul(4) < rec.ref_count.saturating_add(n1)
+            || (rec.ref_count > 0 && n1.saturating_mul(10) < coverage))
+    {
+        return None;
+    }
     // The aligner can place a gap for the SNVs of a cluster. The ALT must be too frequent for that
     // among all reads, not only among those that rule the gap out.
     if c1.in_cluster * 2 >= n1 {
@@ -209,4 +256,67 @@ pub(crate) fn build_indel_site(
         rec.cap_gq(cfg.min_gq.saturating_sub(1));
     }
     Some(rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_carriers(fragments: u32) -> Carriers {
+        let mut c = Carriers::default();
+        c.fragments = fragments;
+        c
+    }
+
+    /// Issue #403: low-VAF +1..+3 bp homopolymer insertions (<25% spanning or <10% anchor depth)
+    /// and <25% homopolymer stutter next to a 1/1 indel must not emit false PASS calls, while real
+    /// het/hom homopolymer indels and balanced 1/2 compound hets remain PASS.
+    #[test]
+    fn homopolymer_insertion_slippage_and_secondary_stutter_are_filtered() {
+        let cfg = ShortVcfConfig::default();
+        let ref_seq = b"ACGTACGTACAAAAAAAAACGTACGT"; // anchor C at pos 9, 9-bp A run at 10..19
+        let ins1: SrIndelKey = (0, 9, b"C".to_vec(), b"CA".to_vec());
+        let ins2: SrIndelKey = (0, 9, b"C".to_vec(), b"CAA".to_vec());
+        let del1: SrIndelKey = (0, 9, b"CA".to_vec(), b"C".to_vec());
+        let c5 = mk_carriers(5);
+        let c67 = mk_carriers(67);
+        let c20 = mk_carriers(20);
+        let c131 = mk_carriers(131);
+        let c23 = mk_carriers(23);
+        let c28 = mk_carriers(28);
+        let rd = |n| RefDepth {
+            vs_first: n,
+            vs_two: n,
+        };
+        // Low-VAF homopolymer insertion noise (AD=16,5 -> 23.8% and AD=363,67 -> 15.6%) dropped.
+        assert!(build_indel_site(&[(&ins1, &c5)], rd(16), (ref_seq, 21), &cfg).is_none());
+        assert!(build_indel_site(&[(&ins1, &c67)], rd(363), (ref_seq, 430), &cfg).is_none());
+        // Low anchor-coverage fraction (<10% of 250 anchor reads) with REF reads dropped.
+        assert!(build_indel_site(&[(&ins1, &c20)], rd(50), (ref_seq, 250), &cfg).is_none());
+        // Real het (20/40 = 50%) and hom (20/20 = 100%) homopolymer insertions stay PASS.
+        let het = build_indel_site(&[(&ins1, &c20)], rd(20), (ref_seq, 40), &cfg).expect("het");
+        assert_eq!((het.gt, het.is_low_gq), (Het, false));
+        let hom = build_indel_site(&[(&ins1, &c20)], rd(0), (ref_seq, 20), &cfg).expect("hom");
+        assert_eq!((hom.gt, hom.is_low_gq), (HomAlt, false));
+        // Secondary homopolymer stutter (AD=2,131,23 -> 14.7%) must not turn 1/1 into 1/2.
+        let st = build_indel_site(
+            &[(&ins1, &c131), (&ins2, &c23)],
+            rd(2),
+            (ref_seq, 156),
+            &cfg,
+        )
+        .expect("hom with stutter");
+        assert_eq!(
+            (st.gt, st.second_alt.is_none(), st.is_low_gq),
+            (HomAlt, true, false)
+        );
+        // Balanced compound het at a homopolymer (AD=0,30,28) still calls 1/2 PASS.
+        let c30 = mk_carriers(30);
+        let ch = build_indel_site(&[(&ins1, &c30), (&del1, &c28)], rd(0), (ref_seq, 58), &cfg)
+            .expect("compound het");
+        assert_eq!(
+            (ch.gt, ch.second_alt.is_some(), ch.is_low_gq),
+            (HetAlts, true, false)
+        );
+    }
 }

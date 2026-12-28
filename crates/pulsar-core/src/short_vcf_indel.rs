@@ -282,27 +282,29 @@ pub(crate) fn indel_explains_base(
     pos: u32,
     base: u8,
 ) -> bool {
-    let (anc, p) = (anchor as usize, pos as usize);
-    if p > anc {
-        let k = p - (anc + 1);
+    let (anchor_i, p) = (anchor as usize, pos as usize);
+    if p > anchor_i {
+        let k = p - (anchor_i + 1);
         let ins_len = alt_a.len().saturating_sub(1);
         let exp = if k < ins_len {
             alt_a.get(1 + k).copied()
         } else {
-            ref_seq.get(anc + ref_a.len() + (k - ins_len)).copied()
+            ref_seq.get(anchor_i + ref_a.len() + (k - ins_len)).copied()
         };
         if exp.is_some_and(|b| b.eq_ignore_ascii_case(&base)) {
             return true;
         }
     }
-    let end_ref = anc + ref_a.len();
+    let end_ref = anchor_i + ref_a.len();
     if p < end_ref {
         let back = end_ref - 1 - p;
         let exp = if back < alt_a.len() {
             alt_a.get(alt_a.len() - 1 - back).copied()
         } else {
             let shift = back - alt_a.len() + 1;
-            anc.checked_sub(shift).and_then(|i| ref_seq.get(i).copied())
+            anchor_i
+                .checked_sub(shift)
+                .and_then(|i| ref_seq.get(i).copied())
         };
         if exp.is_some_and(|b| b.eq_ignore_ascii_case(&base)) {
             return true;
