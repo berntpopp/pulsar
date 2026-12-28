@@ -63,7 +63,18 @@ impl AseDispersionModel {
         }
         let (null_ll, alt_ll) = precompute_gene_lls(&expressed, &grid_rho);
         let (mean, sd) = fit_joint_model(&null_ll, &alt_ll, &grid_ln);
-        let weights = normal_grid_weights(&grid_ln, mean, sd);
+        let (mut weights, mut floor_slot) = (normal_grid_weights(&grid_ln, mean, sd), None);
+        for g in 0..ASE_GRID {
+            if grid_rho[g] <= DEFAULT_ASE_RHO {
+                grid_rho[g] = DEFAULT_ASE_RHO;
+                if let Some(slot) = floor_slot {
+                    weights[slot] += weights[g];
+                    weights[g] = 0.0;
+                } else {
+                    floor_slot = Some(g);
+                }
+            }
+        }
         Self { grid_rho, weights }
     }
 
@@ -90,7 +101,7 @@ impl AseDispersionModel {
             .iter()
             .zip(&self.grid_rho)
             .filter(|&(&w, _)| w > 1e-9)
-            .map(|(&w, &r)| w * exact_beta_binomial_two_sided_p(h1, n, 0.5, r.max(DEFAULT_ASE_RHO)))
+            .map(|(&w, &r)| w * exact_beta_binomial_two_sided_p(h1, n, 0.5, r))
             .sum::<f64>()
             .clamp(0.0, 1.0)
     }

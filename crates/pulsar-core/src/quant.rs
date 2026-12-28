@@ -506,18 +506,18 @@ fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
     }
 }
 
-/// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 20
-/// [`estimate_sample_ase_rho`] cannot estimate it and returns [`DEFAULT_ASE_RHO`].
+/// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 5
+/// [`crate::quant_ase_calls::AseDispersionModel::fit`] cannot estimate it and falls back to
+/// [`DEFAULT_ASE_RHO`].
 #[must_use]
 pub fn assumed_ase_rho_warning(records: &[GeneQuantRecord]) -> Option<String> {
-    let at_depth = |min| {
-        let deep = |r: &&GeneQuantRecord| r.h1_alt_count.saturating_add(r.h2_ref_count) >= min;
-        records.iter().filter(deep).count()
-    };
-    let (tested, deep) = (at_depth(MIN_ASE_DEPTH), at_depth(MIN_RHO_EST_DEPTH));
-    (tested > 0 && deep < MIN_RHO_EST_SITES).then(|| {
+    let tested = records
+        .iter()
+        .filter(|r| r.h1_alt_count.saturating_add(r.h2_ref_count) >= MIN_ASE_DEPTH)
+        .count();
+    (tested > 0 && tested < MIN_RHO_EST_SITES).then(|| {
         format!(
-            "only {deep} of {tested} tested genes have {MIN_RHO_EST_DEPTH} or more allele-specific \
+            "only {tested} tested genes have {MIN_ASE_DEPTH} or more allele-specific \
              fragments, too few to estimate the overdispersion; ase_p_value and ase_padj_fdr assume \
              {DEFAULT_ASE_RHO} and are too small if this library varies more"
         )
@@ -617,9 +617,9 @@ mod ase_rho_tests {
             assumed_ase_rho_warning(&c.iter().copied().map(rec).collect::<Vec<_>>())
         };
         assert_eq!(warn(&[(0, 0), (2, 2)]), None, "nothing tested");
-        assert_eq!(warn(&[(10, 10); 5]), None, "estimated");
-        let shallow = [(10, 10), (10, 10), (10, 10), (10, 10), (10, 9), (2, 2)];
-        assert!(warn(&shallow).is_some_and(|w| w.starts_with("only 4 of 5 tested genes")));
+        assert_eq!(warn(&[(3, 2); 5]), None, "estimated from depth >= 5");
+        let shallow = [(10, 10), (10, 10), (10, 10), (3, 2), (2, 2)];
+        assert!(warn(&shallow).is_some_and(|w| w.starts_with("only 4 tested genes")));
     }
 
     #[test]
