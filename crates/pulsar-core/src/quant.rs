@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::AlignBatchSummary;
 use crate::fmath;
+use crate::quant_ase_calls::AseDispersionModel;
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
@@ -16,7 +17,7 @@ pub use crate::quant_diff::{
 use crate::quant_vcf_ase::GenePhaseCounts;
 use crate::splicing::SpliceStrand;
 use crate::splicing_ae::golden_min;
-use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
+use crate::stats::{benjamini_hochberg_fdr, ln_gamma};
 
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
@@ -215,7 +216,7 @@ impl GeneQuantIndex {
         let (jrows, vcalls) = (&summary.jaccard_rows, &summary.variant_calls);
         let ase_counts = accumulate_combined_ase(self, jrows, vcalls, &counts.ase);
         let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
-        let ase_rho = estimate_sample_ase_rho(&ase_counts);
+        let ase_model = AseDispersionModel::fit(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
         let sum_rpk: f64 = self
@@ -230,7 +231,7 @@ impl GeneQuantIndex {
             .enumerate()
             .map(|(i, g)| {
                 let (raw, (h1, h2)) = (raw_counts[i], ase_counts[i]);
-                let (ase_alt_fraction, ase_p_value) = compute_ase_binomial(h1, h2, ase_rho);
+                let (ase_alt_fraction, ase_p_value) = ase_model.frac_and_p(h1, h2);
                 let rpk = f64::from(raw) / effective_gene_len(g.exonic_length, mean_fld);
                 let cpm = if tot > 0.0 {
                     f64::from(raw) / tot * 1e6
@@ -274,10 +275,6 @@ impl GeneQuantIndex {
             return &[];
         }
         &self.chrom_bin_genes[cid][offsets[b] as usize..offsets[b + 1] as usize]
-    }
-
-    pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
-        self.lookup_junc_stranded(chrom_id, d, a, SpliceStrand::Unknown)
     }
 
     pub(crate) fn lookup_junc_stranded(
@@ -495,19 +492,6 @@ pub fn estimate_sample_ase_rho(sites: &[(u32, u32)]) -> f64 {
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(lo, |(x, _)| x);
     fmath::exp(best).clamp(DEFAULT_ASE_RHO, MAX_ASE_RHO)
-}
-
-#[inline]
-fn compute_ase_binomial(h1: u32, h2: u32, rho: f64) -> (f64, f64) {
-    let n = h1 + h2;
-    if n == 0 {
-        return (0.5, 1.0);
-    }
-    let frac = f64::from(h1) / f64::from(n);
-    if n < MIN_ASE_DEPTH {
-        return (frac, 1.0);
-    }
-    (frac, exact_beta_binomial_two_sided_p(h1, n, 0.5, rho))
 }
 
 fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {

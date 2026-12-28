@@ -159,20 +159,24 @@ impl PreparedBbAe<'_> {
         Ok(total)
     }
 
-    /// Tested cells (`n >= min_coverage`) of the reported samples in `range`.
+    /// Tested cells (`n >= min_coverage.max(1)`) of the reported samples in `range`.
     fn test_cells_range(
         &self,
         fit: &BbAeFit,
         cfg: &Fraser2OutlierConfig,
         range: (usize, usize),
     ) -> Vec<Fraser2CohortOutlier> {
+        let guarded = Fraser2OutlierConfig {
+            min_coverage: cfg.min_coverage.max(1),
+            ..*cfg
+        };
         (self.keys.par_iter().zip(&self.held_out).enumerate())
             .flat_map_iter(|(i, (&idx, held))| {
                 let mut obs = Vec::new();
                 collect_active_samples_for_junction(
                     (self.rows, &self.csr),
                     idx,
-                    cfg,
+                    &guarded,
                     range,
                     &mut obs,
                 );
@@ -199,6 +203,18 @@ fn tested_cell(
     total_denom: u32,
     (mu, rho, p_value): (f64, f64, f64),
 ) -> Fraser2CohortOutlier {
+    if total_denom == 0 {
+        return Fraser2CohortOutlier {
+            sample_idx,
+            row,
+            total_denom,
+            cohort_mean_jaccard: mu,
+            delta_jaccard: 0.0,
+            z_score: 0.0,
+            p_value: 1.0,
+            padj_fdr: 1.0,
+        };
+    }
     let (k, d) = (row.split_count.min(total_denom), f64::from(total_denom));
     // the model's k / n scale (the file `jaccard` has a pseudocount at zero splits)
     let delta = f64::from(k) / d - mu;
@@ -245,7 +261,7 @@ pub fn prepare_bb_ae<'a>(
 ) -> PreparedBbAe<'a> {
     let csr = build_cohort_csr(rows);
     let (keys, counts) = gather(rows, &csr, cfg);
-    let min_n = f64::from(cfg.min_coverage);
+    let min_n = f64::from(cfg.min_coverage.max(1));
     let tested = (0..rows.len())
         .into_par_iter()
         .map(|s| counts.n.iter().filter(|n| n[s] >= min_n).count())

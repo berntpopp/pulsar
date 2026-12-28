@@ -493,16 +493,13 @@ impl MonorailQcReport {
         s.push_str("  \"idxstats\": [\n");
         for (i, st) in self.idxstats.iter().enumerate() {
             let sep = ["", ","][usize::from(i + 1 < self.idxstats.len())];
-            let (ch, l, mr, uq) = (
-                &st.chrom,
-                st.length,
-                st.mapped_reads,
-                st.unique_mapped_reads,
-            );
+            let (l, mr, uq) = (st.length, st.mapped_reads, st.unique_mapped_reads);
             let (aa, aq) = (st.auc_all, st.auc_q10);
+            s.push_str("    {\"chrom\": ");
+            push_json_string(s, &st.chrom);
             let _ = writeln!(
                 s,
-                "    {{\"chrom\": {ch:?}, \"length\": {l}, \"mapped_reads\": {mr}, \"unique_mapped_reads\": {uq}, \"auc_all\": {aa}, \"auc_q10\": {aq}}}{sep}"
+                ", \"length\": {l}, \"mapped_reads\": {mr}, \"unique_mapped_reads\": {uq}, \"auc_all\": {aa}, \"auc_q10\": {aq}}}{sep}"
             );
         }
         s.push_str("  ],\n");
@@ -528,6 +525,26 @@ impl MonorailQcReport {
         }
         s.push_str("  ]\n");
     }
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -578,5 +595,17 @@ mod tests {
         assert_eq!(rep.median_insert_size, 105);
         assert!((rep.exonic_coverage_pct - 80.0).abs() < 1e-6);
         assert!(rep.to_pretty_json().contains("\"discordant_pairs\": 1"));
+    }
+
+    #[test]
+    fn to_pretty_json_escapes_contig_names_as_valid_json() {
+        let rep = QcAccumulator::new(2).finish(
+            &[("chr1'alt\"a\\b\t\x01_α", 1_000), ("chr2", 500)],
+            &CoverageSummary::default(),
+        );
+        let json = rep.to_pretty_json();
+        let parsed: MonorailQcReport = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed.idxstats[0].chrom, "chr1'alt\"a\\b\t\x01_α");
+        assert_eq!(parsed.idxstats[1].chrom, "chr2");
     }
 }

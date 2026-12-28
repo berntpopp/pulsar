@@ -16,6 +16,9 @@ const NU_GRID: [f64; 15] = [
 const FIT_MAX: usize = 500_000;
 
 fn shift_up(mut x: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
+    if !x.is_finite() || x <= 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
     let mut acc = 0.0;
     while x < 10.0 {
         acc += f(x);
@@ -166,16 +169,20 @@ fn t_log_density(x: f64, nu: f64) -> f64 {
 fn profile(x: &[f64], nu: f64) -> (f64, f64) {
     let n = x.len() as f64;
     let mut s2 = x.iter().map(|v| v * v).sum::<f64>() / n;
-    for _ in 0..200 {
-        let next = x
-            .iter()
-            .map(|v| v * v * (nu + 1.0) / (nu + v * v / s2))
-            .sum::<f64>()
-            / n;
-        let done = (next / s2 - 1.0).abs() < 1e-12;
-        s2 = next.max(1e-12);
-        if done {
-            break;
+    if s2 <= 1e-12 {
+        s2 = 1e-12;
+    } else {
+        for _ in 0..200 {
+            let next = x
+                .iter()
+                .map(|v| v * v * (nu + 1.0) / (nu + v * v / s2))
+                .sum::<f64>()
+                / n;
+            let done = (next / s2 - 1.0).abs() < 1e-12;
+            s2 = next.max(1e-12);
+            if done {
+                break;
+            }
         }
     }
     let sc = s2.sqrt();
@@ -188,6 +195,7 @@ fn profile(x: &[f64], nu: f64) -> (f64, f64) {
 /// Maximum-likelihood `(scale, df)` of a centred Student-`t` over `stats`: scale by EM, `df` by a
 /// grid (incl. ~normal) refined by golden-section search on `log df`.
 #[must_use]
+#[expect(clippy::cast_precision_loss, reason = "sample sizes fit in f64")]
 pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     let step = stats.len().div_euclid(FIT_MAX).max(1);
     let x: Vec<f64> = stats
@@ -199,22 +207,33 @@ pub fn fit_pooled_t(stats: &[f64]) -> (f64, f64) {
     if x.len() < 10 {
         return (1.0, 1e6);
     }
+    if x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 <= 1e-12 {
+        return (1e-6, 1e6);
+    }
     let ll = |lnu: f64| profile(&x, fmath::exp(lnu)).0;
     let grid: Vec<f64> = NU_GRID.iter().copied().map(fmath::ln).collect();
-    let best = (0..grid.len())
-        .max_by(|&a, &b| ll(grid[a]).total_cmp(&ll(grid[b])))
-        .unwrap_or(0);
+    let best = grid
+        .iter()
+        .enumerate()
+        .map(|(i, &g)| (i, ll(g)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |(i, _)| i);
     let (mut lo, mut hi) = (
         grid[best.saturating_sub(1)],
         grid[(best + 1).min(grid.len() - 1)],
     );
     let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let (mut c, mut d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+    let (mut fc, mut fd) = (ll(c), ll(d));
     for _ in 0..60 {
-        let (c, d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
-        if ll(c) > ll(d) {
-            hi = d;
+        if fc > fd {
+            (hi, d, fd) = (d, c, fc);
+            c = hi - phi * (hi - lo);
+            fc = ll(c);
         } else {
-            lo = c;
+            (lo, c, fc) = (c, d, fd);
+            d = lo + phi * (hi - lo);
+            fd = ll(d);
         }
     }
     let nu = fmath::exp(f64::midpoint(lo, hi));
@@ -300,6 +319,11 @@ mod tests {
         assert!((trigamma(1.0) - core::f64::consts::PI.powi(2) / 6.0).abs() < 1e-10);
         assert!((trigamma(0.5) - core::f64::consts::PI.powi(2) / 2.0).abs() < 1e-9);
         assert!((trigamma_inverse(trigamma(3.7)) - 3.7).abs() < 1e-8);
+        for bad in [0.0, -1e20, f64::NEG_INFINITY, f64::NAN] {
+            assert!(digamma(bad).is_nan(), "digamma({bad}) must be NaN");
+            assert!(trigamma(bad).is_nan(), "trigamma({bad}) must be NaN");
+        }
+        assert_eq!(fit_pooled_t(&[0.0; 50]), (1e-6, 1e6));
     }
 
     /// Pre-optimisation `map_t_df`, the bit-identity reference.

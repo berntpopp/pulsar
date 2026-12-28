@@ -236,3 +236,16 @@ fn update_rho_returns_exact_beta_binomial_nll() {
         "true NLL must exclude ln C(100, 50) offset: {loss}"
     );
 }
+
+#[test]
+fn empty_counts_and_k_gt_n_stay_finite() {
+    let empty = fit_bb_autoencoder(&JunctionCounts::default(), 2);
+    assert_eq!(empty.rounds, 0);
+    let over = JunctionCounts {
+        k: vec![vec![15.0, 12.0, 8.0, 5.0, 0.0]],
+        n: vec![vec![10.0, 10.0, 10.0, 10.0, 0.0]],
+    };
+    let fit = fit_bb_autoencoder(&over, 1);
+    assert!(fit.rho[0].is_finite() && fit.bias[0].is_finite());
+    assert!(fit.mu(0, 0).is_finite());
+}

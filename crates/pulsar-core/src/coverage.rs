@@ -116,21 +116,26 @@ pub fn build_disjoint_exons(
 }
 
 fn split_into_disjoint_segments(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut cuts = Vec::with_capacity(exons.len() * 2);
+    let mut events = Vec::with_capacity(exons.len() * 2);
     for &(s, e) in exons {
         if s < e {
-            cuts.push(s);
-            cuts.push(e);
+            events.push((s, 1i32));
+            events.push((e, -1i32));
         }
     }
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = Vec::with_capacity(cuts.len().saturating_sub(1));
-    for w in cuts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if a < b && exons.iter().any(|&(s, e)| s <= a && b <= e) {
-            out.push((a, b));
+    events.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut out = Vec::with_capacity(events.len());
+    let (mut depth, mut prev, mut i) = (0i32, 0u32, 0usize);
+    while i < events.len() {
+        let pos = events[i].0;
+        if depth > 0 && prev < pos {
+            out.push((prev, pos));
         }
+        while i < events.len() && events[i].0 == pos {
+            depth += events[i].1;
+            i += 1;
+        }
+        prev = pos;
     }
     out
 }
@@ -349,7 +354,7 @@ fn sweep_chrom_coverage(
     let mut reg_sums: Vec<(u64, u64)> = vec![(0, 0); reg_targets.len()];
     let mut out = ChromSweepOut::default();
     let (mut cur_all, mut cur_q10) = (0i32, 0i32);
-    let (mut ex_cursor, mut reg_cursor) = (0usize, 0usize);
+    let (mut ex_cursor, mut reg_cursor, mut reg_active) = (0usize, 0usize, Vec::new());
     for w in deltas.windows(2) {
         cur_all += w[0].1;
         cur_q10 += w[0].2;
@@ -372,7 +377,7 @@ fn sweep_chrom_coverage(
         accumulate_subinterval_overlaps(
             &reg_pieces,
             &mut reg_sums,
-            &mut reg_cursor,
+            (&mut reg_cursor, &mut reg_active),
             (seg_s, seg_e),
             (val_all, val_q10),
         );

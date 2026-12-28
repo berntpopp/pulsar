@@ -172,3 +172,52 @@ fn buffered_elements_do_not_grow_with_read_count() {
     assert_eq!(bedgraph(&mut acc, &NAMES), text);
     assert_eq!(acc.finish(&[], &CHROM_LENS.map(|l| l as usize)), reference);
 }
+
+#[test]
+fn disjoint_segments_sweep_and_long_intron_active_list_match_naive() {
+    let exons = [(10, 50), (20, 40), (30, 70), (70, 90), (100, 120), (10, 50)];
+    assert_eq!(
+        split_into_disjoint_segments(&exons),
+        vec![
+            (10, 20),
+            (20, 30),
+            (30, 40),
+            (40, 50),
+            (50, 70),
+            (70, 90),
+            (100, 120)
+        ]
+    );
+    // One 2 Mbp intron pinning a naive cursor across 500 short nested introns.
+    let mut pieces = vec![(1_000u32, 2_001_000u32, 0usize)];
+    for i in 1..=500u32 {
+        pieces.push((2_000 + i * 3_000, 2_500 + i * 3_000, i as usize));
+    }
+    pieces.sort_unstable();
+    let mut totals = vec![(0u64, 0u64); 501];
+    let mut naive = vec![(0u64, 0u64); 501];
+    let (mut cursor, mut active) = (0usize, Vec::new());
+    for i in 0..500u32 {
+        let seg = (2_100 + i * 3_000, 2_600 + i * 3_000);
+        accumulate_subinterval_overlaps(
+            &pieces,
+            &mut totals,
+            (&mut cursor, &mut active),
+            seg,
+            (4, 3),
+        );
+        for &(s, e, t) in &pieces {
+            let (os, oe) = (seg.0.max(s), seg.1.min(e));
+            if os < oe {
+                naive[t].0 += u64::from(oe - os) * 4;
+                naive[t].1 += u64::from(oe - os) * 3;
+            }
+        }
+    }
+    assert_eq!(totals, naive);
+    assert!(
+        active.len() <= 2,
+        "expired pieces must be evicted: {}",
+        active.len()
+    );
+}

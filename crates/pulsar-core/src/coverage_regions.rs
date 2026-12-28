@@ -175,16 +175,19 @@ fn push_target_if_clean(
 pub(crate) fn accumulate_subinterval_overlaps(
     pieces: &[(u32, u32, usize)],
     totals: &mut [(u64, u64)],
-    cursor: &mut usize,
+    (cursor, active): (&mut usize, &mut Vec<(u32, u32, usize)>),
     (seg_s, seg_e): (u32, u32),
     (val_all, val_q10): (u32, u32),
 ) {
-    while *cursor < pieces.len() && pieces[*cursor].1 <= seg_s {
+    active.retain(|p| p.1 > seg_s);
+    while *cursor < pieces.len() && pieces[*cursor].0 < seg_e {
+        let p = pieces[*cursor];
         *cursor += 1;
+        if p.1 > seg_s {
+            active.push(p);
+        }
     }
-    let mut idx = *cursor;
-    while idx < pieces.len() && pieces[idx].0 < seg_e {
-        let (iv_s, iv_e, target_idx) = pieces[idx];
+    for &(iv_s, iv_e, target_idx) in active.iter() {
         let ov_s = seg_s.max(iv_s);
         let ov_e = seg_e.min(iv_e);
         if ov_s < ov_e {
@@ -192,7 +195,6 @@ pub(crate) fn accumulate_subinterval_overlaps(
             totals[target_idx].0 += bp * u64::from(val_all);
             totals[target_idx].1 += bp * u64::from(val_q10);
         }
-        idx += 1;
     }
 }
 
