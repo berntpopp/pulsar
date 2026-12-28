@@ -549,3 +549,140 @@ fn a_mate_found_next_to_a_multimapper_is_one_too() {
         assert_eq!((m1.nh, m2.nh, m2.start_pos()), (nh, nh, 5_250));
     }
 }
+
+/// Issue #407: fusion reads (`chr0` `GeneA` :: `chr1` `GeneB`) — both discordant pairs and
+/// breakpoint-crossing reads — must not call false `PASS` SNVs or novel junctions on `GeneB'`.
+#[test]
+fn fusion_paralog_next_to_mate_calls_no_false_snvs_or_novel_junctions() {
+    let (mut a, b) = (random_seq(701, 20_000), random_seq(702, 20_000));
+    let mut paralog = b[8_000..8_500].to_vec();
+    for i in (10..paralog.len()).step_by(17) {
+        paralog[i] = b"CGTA"[b"ACGT".iter().position(|&x| x == paralog[i]).unwrap()];
+    }
+    a[5_500..5_502].copy_from_slice(b"GT");
+    a[5_698..5_700].copy_from_slice(b"AG");
+    a[5_700..6_200].copy_from_slice(&paralog);
+    let idx = build(&[&a, &b], &[], &[]);
+    let cfg = AlignConfig::default();
+    let mut pairs = Vec::new();
+    for i in 0..80usize {
+        let r1 = pack(&a[5_050 + (i * 3) % 300..5_150 + (i * 3) % 300]);
+        let r2 = pack(&b[8_050 + (i * 3) % 300..8_150 + (i * 3) % 300]).revcomp();
+        pairs.push((r1, r2));
+    }
+    // Breakpoint-crossing reads (`a[..5500] + b[8000..]`) that would cis-splice `5500->5700`.
+    for ov in (14..=60usize).step_by(2) {
+        let r1 = pack(&[&a[5_500 - (100 - ov)..5_500], &b[8_000..8_000 + ov]].concat());
+        let r2 = pack(&b[8_080..8_180]).revcomp();
+        pairs.push((r1, r2));
+    }
+    let mut out_mates = Vec::new();
+    pulsar_core::aligner::PairedStreamState::align_chunk(&idx, &pairs, &cfg, &mut out_mates);
+    let (mut vcf, q) = (ShortReadVcfAccumulator::new(), [b'I'; 100]);
+    for ((r1, r2), (m1, m2)) in pairs.iter().zip(&out_mates) {
+        if let Some(m2u) = m2
+            && m2u.chrom_id == 0
+        {
+            assert!(
+                m2u.nh >= 2 && m2u.mapq() < 20,
+                "moved mate must be low MAPQ"
+            );
+        }
+        vcf.observe_pair(&idx.chroms, (m1.as_ref(), m2.as_ref()), (r1, r2), (&q, &q));
+    }
+    let recs = vcf.finish(&idx.chroms, &ShortVcfConfig::default());
+    assert!(
+        recs.iter()
+            .all(|r| r.chrom_id != 0 || r.is_low_gq || r.is_rna_edit),
+        "paralog-moved/cis-spliced fusion reads called false PASS SNVs: {recs:?}"
+    );
+    let sum = crate::align_pairs(&idx, &pairs, &cfg);
+    assert!(
+        sum.jaccard_rows.iter().all(|r| r.key.chrom_id() != 0),
+        "fusion reads emitted false cis junctions into paralog: {:?}",
+        sum.jaccard_rows
+    );
+}
+
+/// Issue #411: 13–15 bp heterozygous and homozygous insertions (random, tandem-duplication, and
+/// inside spliced exons) align without soft-clipping and are called `PASS` in `--out-vcf`.
+#[test]
+fn insertions_13_to_15bp_align_and_call_in_short_vcf() {
+    let cfg = AlignConfig::default();
+    let q = [b'I'; 100];
+    for (ins_len, is_hom, tandem) in [
+        (13usize, false, false),
+        (14, false, false),
+        (15, false, false),
+        (15, true, false),
+        (15, false, true),
+    ] {
+        let seed = 411 + ins_len as u64 + u64::from(is_hom) * 10 + u64::from(tandem) * 20;
+        let seq = random_seq(seed, 12_000);
+        let ins_seq = if tandem {
+            seq[5_000 - ins_len..5_000].to_vec()
+        } else {
+            random_seq(900 + ins_len as u64, ins_len)
+        };
+        let mut alt = Vec::with_capacity(seq.len() + ins_len);
+        alt.extend_from_slice(&seq[..5_000]);
+        alt.extend_from_slice(&ins_seq);
+        alt.extend_from_slice(&seq[5_000..]);
+        let idx = build(&[&seq], &[], &[]);
+        let mut vcf = ShortReadVcfAccumulator::new();
+        for i in 0..40usize {
+            let src = if is_hom || i % 2 == 0 { &alt } else { &seq };
+            let off = 4_930 + (i * 2) % 58;
+            let r1 = pack(&src[off..off + 100]);
+            let r2 = pack(&src[off + 160..off + 260]).revcomp();
+            let (m1, m2) = align_pair_mates(&idx, &r1, &r2, &cfg);
+            if src.len() > seq.len() && (4_930..=4_985).contains(&off) {
+                let m1u = m1.unwrap();
+                assert_eq!(
+                    m1u.indel_delta,
+                    -i8::try_from(ins_len).unwrap(),
+                    "len={ins_len} hom={is_hom} tandem={tandem} off={off} m1={m1u:?}"
+                );
+            }
+            vcf.observe_pair(
+                &idx.chroms,
+                (m1.as_ref(), m2.as_ref()),
+                (&r1, &r2),
+                (&q, &q),
+            );
+        }
+        let recs = vcf.finish(&idx.chroms, &ShortVcfConfig::default());
+        let want_gt = if is_hom { "1/1" } else { "0/1" };
+        let hit = recs.iter().find(|r| {
+            !r.is_low_gq
+                && !r.is_rna_edit
+                && r.gt.as_vcf_str() == want_gt
+                && r.alt_allele.len() == r.ref_allele.len() + ins_len
+        });
+        assert!(
+            hit.is_some(),
+            "missing {want_gt} PASS {ins_len}bp insertion (tandem={tandem}): {recs:?}"
+        );
+    }
+}
+
+/// Issue #411: 15 bp insertion inside a spliced read spanning an annotated intron.
+#[test]
+fn insertion_15bp_aligns_inside_spliced_read() {
+    let mut sp_seq = random_seq(4_119, 12_000);
+    sp_seq[5_300..5_302].copy_from_slice(b"GT");
+    sp_seq[7_998..8_000].copy_from_slice(b"AG");
+    let idx = build(&[&sp_seq], &[], &[two_exon_gene((8_000, 8_400))]);
+    let ins15 = random_seq(999, 15);
+    let r1 = [
+        &sp_seq[5_245..5_275],
+        &ins15,
+        &sp_seq[5_275..5_300],
+        &sp_seq[8_000..8_030],
+    ]
+    .concat();
+    let m1 = align(&idx, &r1, &sp_seq[8_050..8_150], &AlignConfig::default())
+        .0
+        .unwrap();
+    assert_eq!((m1.junc_cnt, m1.indel_delta), (1, -15));
+}

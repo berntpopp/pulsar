@@ -1,4 +1,4 @@
-//! Final scoring of a rescued spliced mate, with a `1..=10 bp` indel bridged in its outer exon blocks.
+//! Final scoring of a rescued spliced mate, with a `1..=15 bp` indel bridged in its outer exon blocks.
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_rescue::{is_adapter_3p_at, is_adapter_5p_at};
@@ -9,7 +9,7 @@ use crate::aligner_verify::{
 use crate::realign::{RealignTier, best_range_indel_split};
 use crate::seq::PackedRead2Bit;
 
-/// Bridge 5' or 3' exonic `1..=10 bp` indels on a rescued spliced alignment and score soft-clips.
+/// Bridge 5' or 3' exonic `1..=15 bp` indels on a rescued spliced alignment and score soft-clips.
 pub(crate) fn finalize_rescued_mate(
     chr: &IndexedChrom,
     read: &PackedRead2Bit,
@@ -80,7 +80,7 @@ fn bridge_left_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &mu
     let old_alt = count_range_ones(&aw_0, r_s, r_j0);
     let mut best: Option<(usize, i8, i8, u32, u16, u8, usize)> = None;
 
-    for mag in 1..=10i8 {
+    for mag in 1..=15i8 {
         for delta in [-mag, mag] {
             let d_l = d_0 - i64::from(delta);
             let ins = usize::try_from((-delta).max(0)).unwrap_or(0);
@@ -125,7 +125,7 @@ fn bridge_right_splice_indel(chr: &IndexedChrom, read: &PackedRead2Bit, mate: &m
     let chr_len_i = i64::try_from(chr.ref_seq.len()).unwrap_or(0);
     let mut best: Option<(usize, i8, i8, u32, u16, u8, usize)> = None;
 
-    for mag in 1..=10i8 {
+    for mag in 1..=15i8 {
         for delta in [-mag, mag] {
             let d_r = d_last + i64::from(delta);
             let ins = usize::try_from((-delta).max(0)).unwrap_or(0);

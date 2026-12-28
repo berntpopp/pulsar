@@ -286,6 +286,7 @@ impl SpliceTensorShard {
         // 1. Validate per-mate overhangs BEFORE fragment-level deduplication.
         let mut seen_keys = [PackedJunctionKey(0); 16];
         let mut n_seen = 0usize;
+        let mut seen_spill = Vec::new();
         // A junction that one mate places uniquely is not ambiguous: look at those mates first.
         let (unique, multi) = [false, true]
             .map(|m| junctions.iter().filter(move |j| j.ambiguous == m))
@@ -299,12 +300,14 @@ impl SpliceTensorShard {
             else {
                 continue;
             };
-            if !seen_keys[..n_seen].contains(&key) {
+            if !seen_keys[..n_seen].contains(&key) && !seen_spill.contains(&key) {
                 *self.junctions.entry(key).or_default() +=
                     JunctionAcc::hits(1, haplotype, cand.ambiguous);
                 if n_seen < seen_keys.len() {
                     seen_keys[n_seen] = key;
                     n_seen += 1;
+                } else {
+                    seen_spill.push(key);
                 }
             }
         }

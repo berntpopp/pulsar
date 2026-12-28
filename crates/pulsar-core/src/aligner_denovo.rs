@@ -45,12 +45,12 @@ pub(crate) fn discover_local_indel_diag(
     }
     if !is_adapter_3p_at(read, r1) {
         let mut prev_rp = usize::MAX;
-        for off in [4usize, 16] {
+        for off in [4usize, 18] {
             let rp = (r1 + off).min(m.saturating_sub(10));
             if rp != prev_rp
                 && rp >= r1
                 && rp + 10 <= m
-                && let Some(d2) = probe_shifted_10mer(chr, read, diag1, rp, (-12, 32))
+                && let Some(d2) = probe_shifted_10mer(chr, read, diag1, rp, (-22, 32))
                 && let Ok(rp_u16) = u16::try_from(rp)
             {
                 return Some((d2, rp_u16, true));
@@ -58,14 +58,18 @@ pub(crate) fn discover_local_indel_diag(
             prev_rp = rp;
         }
     }
-    for off in [14usize, 26, 11] {
-        if l1 >= off {
-            let rp = l1 - off;
-            if let Some(d0) = probe_shifted_10mer(chr, read, diag1, rp, (-32, 22))
+    if l1 >= 10 {
+        let mut prev_rp = usize::MAX;
+        for off in [14usize, 28, 11] {
+            let rp = l1.saturating_sub(off);
+            if rp != prev_rp
+                && rp + 10 <= l1
+                && let Some(d0) = probe_shifted_10mer(chr, read, diag1, rp, (-32, 32))
                 && let Ok(rp_u16) = u16::try_from(rp)
             {
                 return Some((d0, rp_u16, false));
             }
+            prev_rp = rp;
         }
     }
     None
@@ -88,12 +92,15 @@ fn probe_shifted_10mer(
         .unwrap_or(0)
         .min(chr.ref_seq.len());
     let pat = build_kmer_pattern(read, rp, 10);
-    let mut hits = [0usize; 2];
+    let mut hits = [0usize; 3];
     let n = scan_bitplane_pattern(&chr.blocks, (s_lo, s_hi), &pat, &mut hits);
-    hits[..n]
+    let mut shifted = hits[..n]
         .iter()
         .filter_map(|&gh| i64::try_from(gh).ok().map(|gi| gi - rp_i64))
-        .find(|&d| d != diag1)
+        .filter(|&d| d != diag1);
+    let first = shifted.next()?;
+    // Multiple shifted hits inside the local window indicate a tandem repeat; let the next probe land past it.
+    shifted.next().is_none().then_some(first)
 }
 
 /// Bridge two X-drop cores across a local `1..24`-bp indel while preserving terminal soft-clips.

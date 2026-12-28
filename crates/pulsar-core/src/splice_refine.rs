@@ -472,25 +472,26 @@ fn try_rescue_softclip(
         let cand = [sp.start, sp.end][usize::from(is_right)].saturating_add_signed(delta);
         let adj_q = base_q.saturating_add_signed(delta as isize);
         let rem = [adj_q, seq.len().saturating_sub(adj_q)][usize::from(is_right)];
-        let ok = [cand + 8 < sp.end, cand > sp.start + 8][usize::from(is_right)];
+        let ok = [cand + 8 < sp.end, cand > sp.start + 8][usize::from(is_right)]
+            && adj_q <= seq.len()
+            && rem <= seq.len();
         let Some(list) = partners_map
             .get(&(aln.chrom_id, cand))
             .filter(|_| ok && (5..=24).contains(&rem))
         else {
             continue;
         };
+        let q_sl = if is_right {
+            &seq[adj_q..adj_q + rem]
+        } else {
+            &seq[..rem]
+        };
         for &(p, st, _) in list {
             let (pu, r_u32) = (p as usize, u32::try_from(rem).unwrap_or(0));
-            let Some(rs) = [pu.checked_sub(rem), Some(pu)][usize::from(is_right)] else {
+            let Some(r_sl) = [pu.checked_sub(rem), Some(pu)][usize::from(is_right)]
+                .and_then(|rs| ref_seq.get(rs..rs + rem))
+            else {
                 continue;
-            };
-            let Some(r_sl) = ref_seq.get(rs..rs + rem) else {
-                continue;
-            };
-            let q_sl = if is_right {
-                &seq[adj_q..adj_q + rem]
-            } else {
-                &seq[..rem]
             };
             let m = count_exact(q_sl, r_sl);
             if rem - m <= 1 {

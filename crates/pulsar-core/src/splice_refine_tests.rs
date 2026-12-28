@@ -209,3 +209,83 @@ fn clip_selector_prefers_longer_clip_and_falls_back_on_unmapped() {
     assert_eq!(fus2.len(), 1);
     assert_eq!((fus2[0].chrom_a, fus2[0].chrom_b), (0, 1));
 }
+
+#[test]
+fn try_rescue_softclip_guards_adj_q_past_seq_len() {
+    let ref_seq = vec![b'A'; 400];
+    let seq = vec![b'A'; 18];
+    let mut aln = LongReadAlignment {
+        start: 100,
+        end: 130,
+        q_start: 15,
+        q_end: 18,
+        spans: vec![AlignedSpan::new(100, 130, 30)],
+        ..Default::default()
+    };
+    let mut partners = PartnerMap::default();
+    // delta = +4 gives adj_q = 19 > seq.len() (18); previously panicked slicing &seq[..19].
+    partners.insert((0, 104), vec![(50, SpliceStrand::Forward, 3)]);
+    assert!(!try_rescue_softclip(
+        &ref_seq, &seq, &mut aln, &partners, false
+    ));
+}
+
+#[test]
+fn circ_rnas_tie_breaks_deterministically_by_strand() {
+    let mut x = 0xCAFE_BABE_1234_5678u64;
+    let seq: Vec<u8> = (0..4_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            b"ACGT"[(x & 3) as usize]
+        })
+        .collect();
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: seq.clone(),
+        }],
+        &[],
+        &[],
+    );
+    // Back-splice read: [2000..2300] followed by [1000..1300] (tail maps upstream to 1000..1300).
+    let read = [&seq[2_000..2_300], &seq[1_000..1_300]].concat();
+    let mk_pri = |st: SpliceStrand| LongReadAlignment {
+        chrom_id: 0,
+        start: 2_000,
+        end: 2_300,
+        q_start: 0,
+        q_end: 300,
+        mapq: 60,
+        spans: vec![AlignedSpan::new(2_000, 2_300, 300)],
+        junctions: vec![CandidateJunction::new(2_100, 2_200, 50, 50, st)],
+        ..Default::default()
+    };
+    let reads = [read.clone(), read];
+    let cfg = AlignConfig::default();
+    let (_, c_rf) = detect_fusions_and_circrna(
+        &idx,
+        &reads,
+        &[
+            Some(mk_pri(SpliceStrand::Reverse)),
+            Some(mk_pri(SpliceStrand::Forward)),
+        ],
+        &cfg,
+    );
+    let (_, c_fr) = detect_fusions_and_circrna(
+        &idx,
+        &reads,
+        &[
+            Some(mk_pri(SpliceStrand::Forward)),
+            Some(mk_pri(SpliceStrand::Reverse)),
+        ],
+        &cfg,
+    );
+    assert_eq!(c_rf.len(), 2);
+    assert_eq!(c_rf, c_fr);
+    assert_eq!(
+        (c_rf[0].strand, c_rf[1].strand),
+        (SpliceStrand::Forward, SpliceStrand::Reverse)
+    );
+}
