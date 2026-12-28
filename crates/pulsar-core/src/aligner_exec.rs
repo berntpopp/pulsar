@@ -34,10 +34,7 @@ use crate::splicing::{
     PackedJunctionKey, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, reduce_splice_shards,
 };
-use pairing::{
-    ParalogJunc, is_concordant_pair, place_pair, prune_paralog_novel_junction,
-    trim_chunk_paralog_juncs,
-};
+use pairing::{is_concordant_pair, place_pair, prune_paralog_novel_junction};
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
 /// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
@@ -86,8 +83,6 @@ struct AlignScratch {
     /// A seed was dropped as a > `MAX_SEED_OCCURRENCES`-copy repeat: the candidate loci may miss
     /// the read's source copy.
     repeat_capped: bool,
-    /// Unannotated junctions pruned as paralog cis-splices during this chunk (`#407`).
-    rejected_paralog_juncs: Vec<ParalogJunc>,
 }
 
 #[derive(Debug, Default)]
@@ -161,27 +156,9 @@ impl PairedStreamState {
         cfg: &AlignConfig,
         out_mates: &mut Vec<(Option<MateAlignment>, Option<MateAlignment>)>,
     ) {
-        let sub: Vec<_> = pairs
-            .par_chunks(1_024)
-            .map(|ch| {
-                let mut s = AlignScratch::default();
-                let m: Vec<_> = ch
-                    .iter()
-                    .map(|(r1, r2)| align_fragment_pair(index, r1, r2, cfg, &mut s))
-                    .collect();
-                (m, s.rejected_paralog_juncs)
-            })
-            .collect();
-        out_mates.clear();
-        out_mates.reserve(pairs.len());
-        let mut rejected = Vec::new();
-        for (m, rej) in sub {
-            out_mates.extend(m);
-            rejected.extend(rej);
-        }
-        if !rejected.is_empty() {
-            trim_chunk_paralog_juncs(index, pairs, out_mates, &rejected, cfg);
-        }
+        let map_pair = |s: &mut _, (r1, r2): &_| align_fragment_pair(index, r1, r2, cfg, s);
+        let mates = pairs.par_iter().map_init(AlignScratch::default, map_pair);
+        mates.collect_into_vec(out_mates);
     }
 
     /// Record already-aligned fragment `mates` (e.g. tiled `> 192 bp` reads) into the streaming
@@ -274,10 +251,7 @@ pub fn align_pair_mates(
         static SCRATCH: RefCell<AlignScratch> = RefCell::default();
     }
     SCRATCH.with(|s| match s.try_borrow_mut() {
-        Ok(mut s) => {
-            s.rejected_paralog_juncs.clear();
-            align_fragment_pair(index, r1, r2, cfg, &mut s)
-        }
+        Ok(mut s) => align_fragment_pair(index, r1, r2, cfg, &mut s),
         Err(_) => align_fragment_pair(index, r1, r2, cfg, &mut AlignScratch::default()),
     })
 }
@@ -551,9 +525,11 @@ fn try_align_oriented(
     if let Some(b) = tr
         .best
         .filter(|b| prev.is_none_or(|p| b.junc_cnt > p.junc_cnt))
-        && prune_cand(index, read, scratch, b, cfg).is_none_or(|c| c.junc_cnt < b.junc_cnt)
     {
-        tr.best = prev;
+        tr.best = match prune_cand(index, read, scratch, b, cfg) {
+            Some(c) if c.junc_cnt >= b.junc_cnt => Some(c),
+            _ => prev,
+        };
     }
     tr
 }
@@ -561,14 +537,11 @@ fn try_align_oriented(
 fn prune_cand(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
-    scratch: &mut AlignScratch,
+    scratch: &AlignScratch,
     cand: MateAlignment,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
-    let h = (&scratch.g_hits[..], &scratch.v_hits[..]);
-    let (kept, rej) = prune_paralog_novel_junction(index, read, h, cand, cfg);
-    scratch.rejected_paralog_juncs.extend(rej);
-    kept
+    prune_paralog_novel_junction(index, read, (&scratch.g_hits, &scratch.v_hits), cand, cfg)
 }
 
 #[inline]

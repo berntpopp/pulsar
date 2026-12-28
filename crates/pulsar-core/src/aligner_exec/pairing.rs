@@ -1,7 +1,5 @@
 //! Joint placement of the two mates of a fragment.
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_denovo::{
     MATE_RESCUE_WINDOW, build_kmer_pattern, is_informative_kmer, rescue_mate_near_anchor,
@@ -64,6 +62,15 @@ pub(super) fn place_pair(
             resolve_discordant_mates(index, (r1, r2), (&mut m1, &mut m2), &(a, b), cfg);
         }
     }
+    for (raw, slot) in [(r1.0, &mut m1), (r2.0, &mut m2)] {
+        if let Some(m) = *slot
+            && m.junc_cnt > 0
+            && m.sub_edits() > 0
+            && m.nh <= 1
+        {
+            *slot = prune_paralog_novel_standalone(index, raw, m, cfg);
+        }
+    }
     (m1, m2)
 }
 
@@ -77,7 +84,7 @@ fn rescue_missing_mate(
 ) -> Option<MateAlignment> {
     let mut m = rescue_mate_near_anchor(index, anchor.0, read, cfg)?;
     if m.junc_cnt > 0 && m.sub_edits() > 0 {
-        m = prune_paralog_novel_standalone(index, read.0, m, cfg).0?;
+        m = prune_paralog_novel_standalone(index, read.0, m, cfg)?;
     }
     m.nh = m.nh.max(anchor.1.map_or(1, |a| a.nh));
     Some(m)
@@ -129,10 +136,7 @@ fn resolve_discordant_mates(
         let chr = index.chroms.get(usize::from(anchor.chrom_id))?;
         rescue_mate_near_anchor(index, anchor, read, cfg)
             .filter(|m| is_concordant_pair(anchor, m, cfg))
-            .filter(|m| {
-                m.edit_distance <= orig.edit_distance
-                    || (all_junctions_known(chr, anchor) && all_junctions_known(chr, m))
-            })
+            .filter(|m| m.edit_distance <= orig.edit_distance || all_junctions_known(chr, m))
             .map(|m| {
                 // If the read already aligns strictly better elsewhere (e.g. a fusion partner),
                 // mark the moved copy multi-mapped so paralog mismatches do not call 1/1 PASS SNVs.
@@ -163,24 +167,24 @@ pub(super) fn is_concordant_pair(a: &MateAlignment, b: &MateAlignment, cfg: &Ali
 }
 
 pub(super) type SeedHits<'a> = (&'a [(u8, u16, u32)], &'a [(u32, i32, u16)]);
-pub(super) type ParalogJunc = (u8, u32, u32);
 
-/// Reject or trim a mate carrying an unannotated junction whose mismatched outer exon aligns
-/// strictly better to another locus in the read's seed hits (fusion cis-spliced into a paralog, `#407`).
-/// Also returns the rejected `(chrom_id, donor, acceptor)` key when a paralog junction was pruned.
+/// Guard a mate carrying an unannotated junction whose mismatched outer exon aligns strictly
+/// better to another locus in the read's seed hits (`#407`):
+/// - Margin `>= 2` edits: trim/reject the diverged paralog outer exon.
+/// - Margin `== 1` edit: keep the alignment (so a single SNP/error never drops a genuine novel
+///   junction), but mark `nh >= 2` (`MAPQ <= 3`) so paralog mismatches never call `PASS` SNVs or
+///   get learned as unique novel junctions.
 pub(super) fn prune_paralog_novel_junction(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     hits: SeedHits<'_>,
-    cand: MateAlignment,
+    mut cand: MateAlignment,
     cfg: &AlignConfig,
-) -> (Option<MateAlignment>, Option<ParalogJunc>) {
+) -> Option<MateAlignment> {
     if cand.junc_cnt == 0 || cand.sub_edits() == 0 || cand.span_cnt < 2 {
-        return (Some(cand), None);
+        return Some(cand);
     }
-    let Some(chr) = index.chroms.get(usize::from(cand.chrom_id)) else {
-        return (Some(cand), None);
-    };
+    let chr = index.chroms.get(usize::from(cand.chrom_id))?;
     let (n_s, n_j) = (usize::from(cand.span_cnt), usize::from(cand.junc_cnt));
     let (r_s, r_e) = (usize::from(cand.r_start), usize::from(cand.r_end));
     let (inds, n_ind) = cand.indels_u16();
@@ -202,21 +206,23 @@ pub(super) fn prune_paralog_novel_junction(
         let has_ind = inds[..n_ind]
             .iter()
             .any(|&(p, _)| usize::from(p) >= lo && usize::from(p) < hi);
-        if !has_ind
-            && let Ok(r_i) = i64::try_from(r_ref)
-            && side_beaten_elsewhere(
+        if !has_ind && let Ok(r_i) = i64::try_from(r_ref) {
+            let margin = side_beaten_margin(
                 index,
                 read,
                 hits,
                 (cand.chrom_id, i64::from(g_ref) - r_i),
                 (lo, hi),
-            )
-        {
-            let trimmed = trim_outer_span(chr, read, &cand, drop_first, cfg);
-            return (trimmed, Some((cand.chrom_id, j.donor_pos, j.acceptor_pos)));
+            );
+            if margin >= 2 {
+                return trim_outer_span(chr, read, &cand, drop_first, cfg);
+            }
+            if margin == 1 {
+                cand.nh = cand.nh.max(2);
+            }
         }
     }
-    (Some(cand), None)
+    Some(cand)
 }
 
 fn is_annotated_junc(chr: &IndexedChrom, j: &CandidateJunction) -> bool {
@@ -227,20 +233,22 @@ fn is_annotated_junc(chr: &IndexedChrom, j: &CandidateJunction) -> bool {
         .any(|s| s.1 == j.acceptor_pos)
 }
 
-fn side_beaten_elsewhere(
+/// Largest edit advantage `ed_here - ed_other` (clamped at 2) of another locus in `hits` on `[lo, hi)`.
+fn side_beaten_margin(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     (g_hits, v_hits): SeedHits<'_>,
     (cid_here, diag_here): (u8, i64),
     (lo, hi): (usize, usize),
-) -> bool {
+) -> usize {
     let Some(chr) = index.chroms.get(usize::from(cid_here)) else {
-        return false;
+        return 0;
     };
     let ed_here = count_range_ones(&compute_genomic_diff_words(chr, read, diag_here).0, lo, hi);
     if ed_here == 0 {
-        return false;
+        return 0;
     }
+    let mut best = 0usize;
     let (mut seen_g, mut n_g) = ([(0u8, 0i64); 8], 0usize);
     for &(cid, rp, gp) in g_hits {
         let rpu = usize::from(rp);
@@ -256,10 +264,12 @@ fn side_beaten_elsewhere(
             break;
         }
         (seen_g[n_g], n_g) = ((cid, d), n_g + 1);
-        if let Some(other) = index.chroms.get(usize::from(cid))
-            && count_range_ones(&compute_genomic_diff_words(other, read, d).0, lo, hi) < ed_here
-        {
-            return true;
+        if let Some(other) = index.chroms.get(usize::from(cid)) {
+            let ed = count_range_ones(&compute_genomic_diff_words(other, read, d).0, lo, hi);
+            best = best.max(ed_here.saturating_sub(ed));
+            if best >= 2 {
+                return 2;
+            }
         }
     }
     let (mut seen_v, mut n_v) = ([(0u32, 0i32); 4], 0usize);
@@ -276,12 +286,13 @@ fn side_beaten_elsewhere(
             }
             (seen_v[n_v], n_v) = ((wid, diag), n_v + 1);
             let ew = compute_template_diff_words(&win.template, read, diag).0;
-            if count_range_ones(&ew, lo, hi) < ed_here {
-                return true;
+            best = best.max(ed_here.saturating_sub(count_range_ones(&ew, lo, hi)));
+            if best >= 2 {
+                return 2;
             }
         }
     }
-    false
+    best
 }
 
 fn trim_outer_span(
@@ -321,12 +332,14 @@ fn trim_outer_span(
     if score > cfg.max_edits_for_len(read.len) {
         return None;
     }
-    Some(MateAlignment::single_span(
+    let mut trimmed = MateAlignment::single_span(
         (cand.chrom_id, cand.is_rc, cand.tier),
         (score, ed_u8, alt_u8, clip),
         (u16::try_from(nr_s).ok()?, u16::try_from(nr_e).ok()?),
         sp,
-    ))
+    );
+    trimmed.nh = cand.nh.max(1);
+    Some(trimmed)
 }
 
 /// Re-probe seed hits for a rescued missing mate carrying an unannotated mismatched junction.
@@ -335,16 +348,14 @@ fn prune_paralog_novel_standalone(
     raw_read: &PackedRead2Bit,
     cand: MateAlignment,
     cfg: &AlignConfig,
-) -> (Option<MateAlignment>, Option<ParalogJunc>) {
-    let Some(chr) = index.chroms.get(usize::from(cand.chrom_id)) else {
-        return (Some(cand), None);
-    };
+) -> Option<MateAlignment> {
+    let chr = index.chroms.get(usize::from(cand.chrom_id))?;
     if cand
         .junctions_slice()
         .iter()
         .all(|j| is_annotated_junc(chr, j))
     {
-        return (Some(cand), None);
+        return Some(cand);
     }
     let oriented = if cand.is_rc {
         raw_read.revcomp()
@@ -362,56 +373,8 @@ fn prune_paralog_novel_standalone(
     )
 }
 
-/// Trim any short-overhang mate in a chunk that still uses an unannotated junction proven to be a
-/// paralog cis-splice by `>= 2` longer-overhang reads in the same chunk (`#407`).
-pub(super) fn trim_chunk_paralog_juncs(
-    index: &VariantSplicedIndex,
-    pairs: &[(PackedRead2Bit, PackedRead2Bit)],
-    mates: &mut [(Option<MateAlignment>, Option<MateAlignment>)],
-    rejected: &[ParalogJunc],
-    cfg: &AlignConfig,
-) {
-    let mut counts: FxHashMap<ParalogJunc, u32> = FxHashMap::default();
-    for &k in rejected {
-        *counts.entry(k).or_insert(0) += 1;
-    }
-    let bad: FxHashSet<ParalogJunc> = counts
-        .into_iter()
-        .filter(|&(_, c)| c >= 2)
-        .map(|(k, _)| k)
-        .collect();
-    if bad.is_empty() {
-        return;
-    }
-    for ((r1, r2), (m1, m2)) in pairs.iter().zip(mates.iter_mut()) {
-        let mut changed = false;
-        for (raw, slot) in [(r1, &mut *m1), (r2, &mut *m2)] {
-            if let Some(m) = *slot
-                && m.junc_cnt > 0
-                && let Some(chr) = index.chroms.get(usize::from(m.chrom_id))
-            {
-                let (n_j, cid) = (usize::from(m.junc_cnt), m.chrom_id);
-                let j_last = m.junctions[n_j - 1];
-                let j_first = m.junctions[0];
-                let drop_last = bad.contains(&(cid, j_last.donor_pos, j_last.acceptor_pos));
-                let drop_first =
-                    !drop_last && bad.contains(&(cid, j_first.donor_pos, j_first.acceptor_pos));
-                if drop_last || drop_first {
-                    let rd = if m.is_rc { raw.revcomp() } else { *raw };
-                    *slot = trim_outer_span(chr, &rd, &m, drop_first, cfg);
-                    crate::aligner_denovo::finish_mate(index, raw, slot);
-                    changed = true;
-                }
-            }
-        }
-        if changed && let (Some(a), Some(b)) = (m1, m2) {
-            a.mark_pair(b, cfg.max_intron_len);
-        }
-    }
-}
-
 /// For a discordant pair, trim a mismatched unannotated outer exon on `cand` if it matches near
-/// its partner `other` with strictly fewer edits (catches `12..37 bp` fusion overhangs without syncmers).
+/// its partner `other` with strictly fewer edits (handles both same- and opposite-strand fusions).
 fn prune_novel_beaten_by_mate(
     index: &VariantSplicedIndex,
     raw_read: &PackedRead2Bit,
@@ -419,17 +382,12 @@ fn prune_novel_beaten_by_mate(
     other: &MateAlignment,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
-    if cand.junc_cnt == 0 || cand.sub_edits() == 0 || cand.span_cnt < 2 {
+    if cand.junc_cnt == 0 || cand.sub_edits() == 0 || cand.span_cnt != 2 || cand.indel_delta != 0 {
         return Some(cand);
     }
     let chr = index.chroms.get(usize::from(cand.chrom_id))?;
     let o_chr = index.chroms.get(usize::from(other.chrom_id))?;
-    let (n_s, n_j) = (usize::from(cand.span_cnt), usize::from(cand.junc_cnt));
-    let (first_novel, last_novel) = (
-        !is_annotated_junc(chr, &cand.junctions[0]),
-        !is_annotated_junc(chr, &cand.junctions[n_j - 1]),
-    );
-    if !first_novel && !last_novel {
+    if is_annotated_junc(chr, &cand.junctions[0]) {
         return Some(cand);
     }
     let oriented = if cand.is_rc {
@@ -437,53 +395,42 @@ fn prune_novel_beaten_by_mate(
     } else {
         *raw_read
     };
+    let flip = cand.is_rc == other.is_rc;
+    let probe_read = if flip { oriented.revcomp() } else { oriented };
     let (r_s, r_e) = (usize::from(cand.r_start), usize::from(cand.r_end));
-    let (first, last) = (cand.spans[0], cand.spans[n_s - 1]);
-    let (len0, len_l) = (
-        (first.end - first.start) as usize,
-        (last.end - last.start) as usize,
-    );
     let win = (
         (other.start_pos().saturating_sub(MATE_RESCUE_WINDOW) as usize).min(o_chr.ref_seq.len()),
         (other.end_pos().saturating_add(MATE_RESCUE_WINDOW) as usize).min(o_chr.ref_seq.len()),
     );
-    if last_novel
-        && len_l >= 10
-        && r_e >= r_s + len_l
-        && let Ok(re_i) = i64::try_from(r_e)
-        && side_beaten_in_window(
-            (chr, o_chr),
-            &oriented,
-            (i64::from(last.end) - re_i, cand.chrom_id == other.chrom_id),
-            (r_e - len_l, r_e),
-            win,
-        )
-    {
-        return trim_outer_span(chr, &oriented, &cand, false, cfg);
-    }
-    if first_novel
-        && len0 >= 10
-        && r_s + len0 <= r_e
-        && let Ok(rs_i) = i64::try_from(r_s)
-        && side_beaten_in_window(
-            (chr, o_chr),
-            &oriented,
-            (
-                i64::from(first.start) - rs_i,
-                cand.chrom_id == other.chrom_id,
-            ),
-            (r_s, r_s + len0),
-            win,
-        )
-    {
-        return trim_outer_span(chr, &oriented, &cand, true, cfg);
+    for drop_first in [false, true] {
+        let sp = cand.spans[usize::from(!drop_first)];
+        let len = (sp.end - sp.start) as usize;
+        if len < 10 || r_s + len > r_e {
+            continue;
+        }
+        let (lo, hi, g_ref, r_ref) = if drop_first {
+            (r_s, r_s + len, sp.start, r_s)
+        } else {
+            (r_e - len, r_e, sp.end, r_e)
+        };
+        if let Ok(r_i) = i64::try_from(r_ref)
+            && side_beaten_in_window(
+                (chr, o_chr),
+                (&oriented, &probe_read, flip),
+                (i64::from(g_ref) - r_i, cand.chrom_id == other.chrom_id),
+                (lo, hi),
+                win,
+            )
+        {
+            return trim_outer_span(chr, &oriented, &cand, drop_first, cfg);
+        }
     }
     Some(cand)
 }
 
 fn side_beaten_in_window(
     (chr, o_chr): (&IndexedChrom, &IndexedChrom),
-    read: &PackedRead2Bit,
+    (read, probe_read, flip): (&PackedRead2Bit, &PackedRead2Bit, bool),
     (diag_here, same_chr): (i64, bool),
     (lo, hi): (usize, usize),
     win: (usize, usize),
@@ -492,13 +439,15 @@ fn side_beaten_in_window(
     if ed_here == 0 || hi < lo + 10 {
         return false;
     }
-    let probes = [lo, (lo + hi - 10) >> 1, hi - 10];
+    let m = usize::from(probe_read.len);
+    let (p_lo, p_hi) = if flip { (m - hi, m - lo) } else { (lo, hi) };
+    let probes = [p_lo, (p_lo + p_hi - 10) >> 1, p_hi - 10];
     let mut hits = [0usize; 4];
     for rp in probes {
-        if !is_informative_kmer(read, rp, 10) {
+        if !is_informative_kmer(probe_read, rp, 10) {
             continue;
         }
-        let pat = build_kmer_pattern(read, rp, 10);
+        let pat = build_kmer_pattern(probe_read, rp, 10);
         let n = scan_bitplane_pattern(&o_chr.blocks, win, &pat, &mut hits);
         let Ok(rp_i) = i64::try_from(rp) else {
             continue;
@@ -506,10 +455,11 @@ fn side_beaten_in_window(
         for &gh in &hits[..n] {
             let Ok(g_i) = i64::try_from(gh) else { continue };
             let d = g_i - rp_i;
-            if same_chr && d.abs_diff(diag_here) <= 16 {
+            if same_chr && !flip && d.abs_diff(diag_here) <= 16 {
                 continue;
             }
-            if count_range_ones(&compute_genomic_diff_words(o_chr, read, d).0, lo, hi) < ed_here {
+            let ew = compute_genomic_diff_words(o_chr, probe_read, d).0;
+            if count_range_ones(&ew, p_lo, p_hi) < ed_here {
                 return true;
             }
         }
