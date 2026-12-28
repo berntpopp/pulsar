@@ -225,12 +225,12 @@ pub fn phase_long_alignments_store<R: ReadSeqs + ?Sized>(
         discover_and_phase_rna_indels_store(index, reads, alignments, &read_ps_tags, cfg);
     mask_indel_adjacent_snps(&mut variants, &indels);
     link_indel_phase_sets(&mut variants, &mut indels, &mut phase_sets);
-    phase_sets.sort_by_key(|s| (s.chrom_id, s.phase_set_1b));
-    prune_unlinked_read_tags(&phase_sets, &mut read_ps_tags, alignments);
     variants.retain_mut(|v| {
         v.phase_set_1b = v.phase_set_1b.or(v.alt_on_hap1.then_some(v.pos_0b + 1));
         v.gq > 0
     });
+    reconcile_phase_sets(&mut variants, &mut indels, &mut phase_sets);
+    prune_unlinked_read_tags(&phase_sets, &mut read_ps_tags, alignments);
     let asj_rows = compute_asj_table(&variants, &read_ps_tags, alignments);
     let count_cls = |c| variants.iter().filter(|v| v.class == c).count();
     let count_asj = |c| asj_rows.iter().filter(|r| r.classification == c).count();
@@ -247,6 +247,62 @@ pub fn phase_long_alignments_store<R: ReadSeqs + ?Sized>(
         asj_rows,
         refine_report: SpliceRefineReport::default(),
         exonic_spans: Vec::new(),
+    }
+}
+
+/// Reconcile `phase_sets` against surviving `gq > 0` `GermlineHet` variants and phased indels,
+/// dropping sets with `< 2` surviving members, refreshing `num_snps`/`end_pos_1b`/`genomic_span_bp`,
+/// and clearing stale `phase_set_1b` links on orphaned variants/indels.
+pub(crate) fn reconcile_phase_sets(
+    variants: &mut [DiscoveredRnaVariant],
+    indels: &mut [DiscoveredRnaIndel],
+    phase_sets: &mut Vec<PhaseSetSummary>,
+) {
+    let mut stats: FxHashMap<(u8, u32), (usize, usize, u32, u32)> = FxHashMap::default();
+    let mut touch = |cid: u8, ps: u32, pos_1b: u32, is_snp: bool| {
+        let e = stats.entry((cid, ps)).or_insert((0, 0, pos_1b, pos_1b));
+        e.0 += usize::from(is_snp);
+        e.1 += usize::from(!is_snp);
+        (e.2, e.3) = (e.2.min(pos_1b), e.3.max(pos_1b));
+    };
+    for v in variants
+        .iter()
+        .filter(|v| v.class == VariantClass::GermlineHet && v.gq > 0)
+    {
+        if let Some(ps) = v.phase_set_1b {
+            touch(v.chrom_id, ps, v.pos_0b + 1, true);
+        }
+    }
+    for d in indels.iter() {
+        if let Some(ps) = d.phase_set_1b {
+            touch(d.chrom_id, ps, d.pos_0b + 1, false);
+        }
+    }
+    phase_sets.retain_mut(|s| {
+        let Some(&(n_snps, n_ind, lo, hi)) = stats.get(&(s.chrom_id, s.phase_set_1b)) else {
+            return false;
+        };
+        if n_snps + n_ind < 2 {
+            return false;
+        }
+        (s.num_snps, s.end_pos_1b, s.genomic_span_bp) = (n_snps, hi, hi.saturating_sub(lo) + 1);
+        true
+    });
+    phase_sets.sort_by_key(|s| (s.chrom_id, s.phase_set_1b));
+    let has_ps = |cid: u8, ps: u32| {
+        phase_sets
+            .binary_search_by_key(&(cid, ps), |s| (s.chrom_id, s.phase_set_1b))
+            .is_ok()
+    };
+    for v in variants.iter_mut() {
+        if v.phase_set_1b.is_some_and(|ps| !has_ps(v.chrom_id, ps)) {
+            (v.phase_set_1b, v.alt_on_hap1) = (None, false);
+        }
+    }
+    for d in indels.iter_mut() {
+        if d.phase_set_1b.is_some_and(|ps| !has_ps(d.chrom_id, ps)) {
+            (d.phase_set_1b, d.alt_on_hap1) = (None, false);
+        }
     }
 }
 

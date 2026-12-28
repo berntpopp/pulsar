@@ -329,36 +329,51 @@ pub(crate) fn fill_intron_gaps(chr: &IndexedChrom, seq: &[u8], chain: &mut Vec<L
     }
 }
 
-/// The densest same-diagonal group of `local` away from both flank diagonals, kept only if it
-/// matches its read bases better than an ungapped extension of either flanking exon.
-pub(crate) fn gap_exon_anchors(
+/// Score and rank up to 4 distinct diagonal anchor groups inside an intron gap away from both
+/// flank diagonals, keeping only groups that beat an ungapped flank extension by `> 2` matches.
+/// Returns `(anchors, is_annotated_exon, exact_matches)` sorted by `(matches + annot_bonus)` desc.
+pub(crate) fn gap_exon_candidates(
     chr: &IndexedChrom,
     seq: &[u8],
     mut local: Vec<LongAnchor>,
     (d_prev, d_next): (i64, i64),
-) -> Vec<LongAnchor> {
+) -> Vec<(Vec<LongAnchor>, bool, usize)> {
     let dg = |a: &LongAnchor| diag((a.r_pos, a.g_pos));
     local.retain(|a| {
         dg(a).abs_diff(d_prev) > FLANK_DIAG_TOL.unsigned_abs()
             && dg(a).abs_diff(d_next) > FLANK_DIAG_TOL.unsigned_abs()
     });
     local.sort_unstable_by_key(|a| (dg(a), a.r_pos));
-    let (mut best, mut start) = ((0usize, 0usize, 0u32), 0usize);
+    let mut cands = Vec::new();
+    let mut start = 0usize;
     for i in 0..local.len() {
-        if i > 0 && dg(&local[i]) - dg(&local[i - 1]) > GAP_EXON_DIAG_TOL {
-            start = i;
+        let end_group =
+            i + 1 == local.len() || dg(&local[i + 1]) - dg(&local[i]) > GAP_EXON_DIAG_TOL;
+        if !end_group {
+            continue;
         }
-        let cov: u32 = local[start..=i].iter().map(|a| u32::from(a.len)).sum();
-        if cov > best.2 {
-            best = (start, i + 1, cov);
+        let mut group = local[start..=i].to_vec();
+        start = i + 1;
+        group.sort_unstable();
+        group.dedup_by(|b, a| b.g_pos <= a.g_pos);
+        if let Some((own, is_ann)) = score_gap_group(chr, seq, &group, (d_prev, d_next)) {
+            cands.push((group, is_ann, own));
         }
     }
-    let mut group = local[best.0..best.1].to_vec();
-    group.sort_unstable();
-    group.dedup_by(|b, a| b.g_pos <= a.g_pos);
-    let Some((first, last)) = group.first().zip(group.last()) else {
-        return group;
-    };
+    cands.sort_by_key(|(_, is_ann, own)| {
+        core::cmp::Reverse(own.saturating_add(if *is_ann { 8 } else { 0 }))
+    });
+    cands.truncate(4);
+    cands
+}
+
+fn score_gap_group(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    group: &[LongAnchor],
+    (d_prev, d_next): (i64, i64),
+) -> Option<(usize, bool)> {
+    let (first, last) = (group.first()?, group.last()?);
     let (q0, q1) = (
         first.r_pos as usize,
         (last.r_pos + u32::from(last.len)) as usize,
@@ -370,12 +385,44 @@ pub(crate) fn gap_exon_anchors(
             chr.ref_seq.get(g0..g0 + (q1 - q0))?,
         ))
     };
-    let own = count_on(dg(first)).unwrap_or(0);
+    let own = count_on(diag((first.r_pos, first.g_pos)))?;
     let flank = count_on(d_prev).max(count_on(d_next)).unwrap_or(0);
     if own <= flank + 2 {
-        group.clear();
+        return None;
     }
-    group
+    let is_ann = has_annot_exon_near(chr, first.g_pos, last.g_pos + u32::from(last.len));
+    Some((own, is_ann))
+}
+
+fn has_annot_exon_near(chr: &IndexedChrom, g_lo: u32, g_hi: u32) -> bool {
+    let a_lo = g_lo.saturating_sub(32);
+    let a_idx = chr
+        .annotated_acceptors
+        .partition_point(|&(a, _, _)| a < a_lo);
+    let has_a = chr.annotated_acceptors[a_idx..]
+        .first()
+        .is_some_and(|&(a, _, _)| a <= g_lo.saturating_add(8));
+    let d_lo = g_hi.saturating_sub(8);
+    let d_idx = chr.annotated_donors.partition_point(|&(d, _, _)| d < d_lo);
+    let has_d = chr.annotated_donors[d_idx..]
+        .first()
+        .is_some_and(|&(d, _, _)| d <= g_hi.saturating_add(32));
+    has_a && has_d
+}
+
+/// Best candidate exon group in an intron gap; skips ambiguous near-ties between unannotated copies
+/// so diverged intronic exon copies in large genes do not inject false junctions (`#410`).
+pub(crate) fn gap_exon_anchors(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    local: Vec<LongAnchor>,
+    flank_diags: (i64, i64),
+) -> Vec<LongAnchor> {
+    let cands = gap_exon_candidates(chr, seq, local, flank_diags);
+    if cands.len() >= 2 && !cands[0].1 && cands[0].2 <= cands[1].2 + 2 {
+        return Vec::new();
+    }
+    cands.into_iter().next().map_or_else(Vec::new, |c| c.0)
 }
 
 #[cfg(test)]

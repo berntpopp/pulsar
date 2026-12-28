@@ -530,3 +530,130 @@ fn target_site_reports_a_supported_other_alt() {
     assert_eq!(run([0, 0, 0, 20]), ("2/2", Some((b"T".to_vec(), 20))));
     assert_eq!(run([20, 0, 20, 1]), ("0/1", None));
 }
+
+/// Audit #5: a 5'-soft-clipped mate with 2 indels where `indels[0].0 < r_start` must still apply
+/// `indels[1]` in `collect_mate_bases` instead of shifting every subsequent base out of frame.
+#[test]
+fn collect_mate_bases_advances_past_soft_clipped_first_indel() {
+    use crate::realign::RealignTier;
+    let ref_seq = b"ACGTACGTACGTTGCATGCATGCAAGTCGATCGTACGTTAGCTAACGTTAGC".to_vec();
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &[],
+    );
+    // 4-bp 5' soft clip + ref[10..26] + 2-bp deletion of ref[26..28] + ref[28..48].
+    let seq = [&b"NNNN"[..], &ref_seq[10..26], &ref_seq[28..48]].concat();
+    let qual = vec![b'I'; seq.len()];
+    let read = PackedRead2Bit::from_ascii(&seq, &qual);
+    let mut mate = MateAlignment::single_span(
+        (0, false, RealignTier::Tier1AMicroWfa),
+        (1, 0, 0, 0),
+        (4, u16::try_from(seq.len()).unwrap_or(0)),
+        AlignedSpan::new(10, 48, 36),
+    );
+    (mate.indel_r_pos, mate.indel_delta) = (2, 1); // stale soft-clipped indel before r_start=4
+    mate.set_extra_indel(20, 2); // real 2-bp deletion at r_pos=20 (g_pos=26)
+    let mut acc = ShortReadVcfAccumulator::new();
+    for _ in 0..12 {
+        acc.observe_mate(&idx.chroms, &mate, &read, &qual);
+    }
+    let recs = acc.finish(&idx.chroms, &ShortVcfConfig::default());
+    let snvs: Vec<_> = recs.iter().filter(|r| r.ref_allele.is_empty()).collect();
+    let indels: Vec<_> = recs.iter().filter(|r| !r.ref_allele.is_empty()).collect();
+    assert!(
+        snvs.is_empty(),
+        "stale indel shifted bases into false SNVs: {snvs:?}"
+    );
+    assert_eq!(indels.len(), 1);
+    assert_eq!(indels[0].gt, HomAlt);
+}
+
+/// Issue #406: gap-free reads ending 1–4 bp past (or starting 1–4 bp before) a called `1/1`
+/// deletion or insertion must not emit false `0/1 PASS` SNVs, while `--vcf` target SNVs and
+/// interior-supported real SNVs stay intact.
+#[test]
+fn hom_indel_end_of_read_mismatches_do_not_emit_false_snvs_on_either_side() {
+    let mut ref_seq = Vec::with_capacity(240);
+    let mut s = 0x243f_6a88_85a3_08d3u64;
+    for _ in 0..240 {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ref_seq.push(b"ACGT"[usize::try_from((s >> 32) & 3).unwrap_or(0)]);
+    }
+    ref_seq[116..128].copy_from_slice(b"ACTAGCGATCTG");
+    for is_ins in [false, true] {
+        check_indel_shadow_case(&ref_seq, is_ins);
+    }
+}
+
+fn shadow_mate(gs: u32, ge: u32) -> MateAlignment {
+    MateAlignment::single_span(
+        (0, false, RealignTier::Tier0HammingVcf),
+        (1, 0, 0, 0),
+        (0, 60),
+        AlignedSpan::new(gs, ge, 58),
+    )
+}
+
+fn check_indel_shadow_case(ref_seq: &[u8], is_ins: bool) {
+    let flip = |b: u8| if b == b'A' { b'C' } else { b'A' };
+    let hap = if is_ins {
+        [&ref_seq[..121], b"AT", &ref_seq[121..]].concat()
+    } else {
+        [&ref_seq[..121], &ref_seq[123..]].concat()
+    };
+    let snp = IndexSnp {
+        chrom_id: 0,
+        pos_0b: 122,
+        alt_base: flip(ref_seq[122]),
+    };
+    let ctg = IndexContig {
+        name: "chr1".into(),
+        seq: ref_seq.to_vec(),
+    };
+    let idx = VariantSplicedIndex::build(&[ctg], &[snp], &[]);
+    let mut acc = ShortReadVcfAccumulator::from_target_snps(&idx.chroms, &[snp]);
+    let q60 = [b'I'; 60];
+    let mut span_m = shadow_mate(90, if is_ins { 148 } else { 152 });
+    (span_m.indel_r_pos, span_m.indel_delta) = (31, if is_ins { -2 } else { 2 });
+    let mut snv_s = hap[90..150].to_vec();
+    snv_s[if is_ins { 38 } else { 34 }] = flip(ref_seq[126]);
+    let h5 = if is_ins { 122 } else { 118 };
+    let reads = [
+        (20, span_m, PackedRead2Bit::from_ascii(&hap[90..150], &q60)),
+        (
+            15,
+            shadow_mate(64, 124),
+            PackedRead2Bit::from_ascii(&hap[64..124], &q60),
+        ),
+        (
+            15,
+            shadow_mate(120, 180),
+            PackedRead2Bit::from_ascii(&hap[h5..h5 + 60], &q60),
+        ),
+        (12, span_m, PackedRead2Bit::from_ascii(&snv_s, &q60)),
+    ];
+    for (n, m, r) in &reads {
+        for _ in 0..*n {
+            acc.observe_mate(&idx.chroms, m, r, &q60);
+        }
+    }
+    let recs = acc.finish(&idx.chroms, &ShortVcfConfig::default());
+    assert!(
+        recs.iter()
+            .any(|r| !r.ref_allele.is_empty() && r.gt == HomAlt)
+    );
+    assert!(recs.iter().any(|r| r.is_target_site && r.pos_0b == 122));
+    assert!(
+        recs.iter()
+            .any(|r| !r.is_target_site && r.ref_allele.is_empty() && r.pos_0b == 126)
+    );
+    let bad: Vec<_> = recs
+        .iter()
+        .filter(|r| r.ref_allele.is_empty() && !r.is_target_site && r.pos_0b != 126)
+        .collect();
+    assert!(bad.is_empty(), "false SNVs (is_ins={is_ins}): {bad:?}");
+}

@@ -15,7 +15,7 @@ use crate::aligner::IndexedChrom;
 use crate::aligner_long_cand::local_window_runs;
 use crate::aligner_long_chain::LongAnchor;
 use crate::aligner_long_split::{
-    Intron, SPLIT_FLANK, diag, gap_exon_anchors, junction_prior, pick_intron, split_window,
+    Intron, SPLIT_FLANK, diag, gap_exon_candidates, junction_prior, pick_intron, split_window,
     ungapped_mismatches, window_score,
 };
 use crate::splice_motif::canonical_motif_score;
@@ -288,7 +288,28 @@ pub(crate) fn bridge_novel_exon(
         ..a
     })
     .collect();
-    let group = gap_exon_anchors(chr, seq, runs, (diag(left), diag(right)));
+    let cands = gap_exon_candidates(chr, seq, runs, (diag(left), diag(right)));
+    let mut scored: Vec<(i32, bool, Intron, Intron)> = cands
+        .into_iter()
+        .filter_map(|(group, is_ann, _)| {
+            score_bridge_candidate(chr, seq, (left, right), win, (&group, is_ann, s1))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let &(best_s2, is_ann, j1, j2) = scored.first()?;
+    if scored.get(1).is_some_and(|s| !is_ann && best_s2 - s.0 <= 6) {
+        return None;
+    }
+    Some((j1, j2))
+}
+
+fn score_bridge_candidate(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    (left, right): ((u32, u32), (u32, u32)),
+    (q0, q1, t0, t1): (usize, usize, usize, usize),
+    (group, is_ann, s1): (&[LongAnchor], bool, i32),
+) -> Option<(i32, bool, Intron, Intron)> {
     let (first, last) = (group.first()?, group.last()?);
     let end = |a: &LongAnchor| (a.r_pos + u32::from(a.len), a.g_pos + u32::from(a.len));
     let j1 = pick_intron(chr, seq, (left, (first.r_pos, first.g_pos)), None, true);
@@ -308,7 +329,7 @@ pub(crate) fn bridge_novel_exon(
         + junction_prior(chr, j2)
         - intron_cost(j1)
         - intron_cost(j2);
-    (s2 > s1).then_some((j1, j2))
+    (s2 > s1).then_some((s2, is_ann, j1, j2))
 }
 
 #[cfg(test)]

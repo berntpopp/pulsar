@@ -358,6 +358,47 @@ fn tally_gene_phase(
     }
 }
 
+/// Build 11-bp `(H1, H2)` contexts around phased het SNP `pos` in phase set `cur_ps`.
+/// Patches `hom_alt_snps` into both contexts and same-PS phased hets into their haplotype,
+/// skipping unphased and cross-PS neighbors so dense SNPs (`<= 5 bp`) do not bias classification.
+fn haplotype_contexts(chr: &IndexedChrom, pos: u32, cur_ps: u32) -> Option<([u8; 11], [u8; 11])> {
+    let p = pos as usize;
+    if p < 5 || p + 6 > chr.ref_seq.len() {
+        return None;
+    }
+    HetAlleles::at(chr, pos)?;
+    let mut h1_ctx = [0u8; 11];
+    h1_ctx.copy_from_slice(&chr.ref_seq[p - 5..p + 6]);
+    let mut h2_ctx = h1_ctx;
+    let (lo, hi) = (pos - 5, pos + 6);
+    let idx = chr.alt_bases.partition_point(|&(q, _)| q < lo);
+    for &(q, raw) in &chr.alt_bases[idx..] {
+        if q >= hi {
+            break;
+        }
+        let off = (q - lo) as usize;
+        if chr.hom_alt_snps.binary_search(&q).is_ok() {
+            let b = raw.to_ascii_uppercase();
+            (h1_ctx[off], h2_ctx[off]) = (b, b);
+        } else if q == pos
+            || (chr.het_snps.binary_search(&q).is_ok()
+                && chr.unphased_het_snps.binary_search(&q).is_err()
+                && phase_set(chr, q) == cur_ps)
+        {
+            let Some(al) = HetAlleles::at(chr, q) else {
+                continue;
+            };
+            let other = al.alt2.unwrap_or(al.reference);
+            (h1_ctx[off], h2_ctx[off]) = if al.alt_on_h2 {
+                (other, al.alt)
+            } else {
+                (al.alt, other)
+            };
+        }
+    }
+    Some((h1_ctx, h2_ctx))
+}
+
 /// Classify a VCF-guided long read into `(HaplotypeTag, phase_set)` without mixing phase blocks.
 pub(crate) fn classify_long_haplotype(
     chr: &IndexedChrom,
@@ -379,34 +420,26 @@ pub(crate) fn classify_long_haplotype(
             if chr.unphased_het_snps.binary_search(&pos).is_ok() {
                 continue;
             }
-            let p = pos as usize;
-            if p >= 5 && p + 6 <= chr.ref_seq.len() {
-                let mut alt_ctx = [0u8; 11];
-                chr.copy_alt_slice(p - 5, &mut alt_ctx);
-                let mut ref_ctx = alt_ctx; // the other haplotype: REF, or ALT2 at a `1|2` site
-                let Some(al) = HetAlleles::at(chr, pos) else {
-                    continue;
-                };
-                ref_ctx[5] = al.alt2.unwrap_or(al.reference);
-                let q_off = prior_bp + (p - s);
-                let slack = 64 + (q_off >> 4);
-                let (lo, hi) = (
-                    q_off.saturating_sub(slack).min(seq.len()),
-                    (q_off + slack + 11).min(seq.len()),
-                );
-                let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
-                let (alt_m, ref_m) = (has(&alt_ctx), has(&ref_ctx));
-                if alt_m != ref_m {
-                    let cur_ps = phase_set(chr, pos);
-                    if let Some(prev) = ps_id
-                        && prev != cur_ps
-                    {
-                        return (HaplotypeTag::Unknown, 0);
-                    }
-                    ps_id = Some(cur_ps);
-                    let is_h1 = alt_m ^ alt_ctx[5].is_ascii_lowercase();
-                    (h1, h2) = (h1 + u32::from(is_h1), h2 + u32::from(!is_h1));
+            let cur_ps = phase_set(chr, pos);
+            let Some((h1_ctx, h2_ctx)) = haplotype_contexts(chr, pos, cur_ps) else {
+                continue;
+            };
+            let q_off = prior_bp + (pos as usize - s);
+            let slack = 64 + (q_off >> 4);
+            let (lo, hi) = (
+                q_off.saturating_sub(slack).min(seq.len()),
+                (q_off + slack + 11).min(seq.len()),
+            );
+            let has = |ctx: &[u8]| seq[lo..hi].windows(11).any(|w| w.eq_ignore_ascii_case(ctx));
+            let (h1_m, h2_m) = (has(&h1_ctx), has(&h2_ctx));
+            if h1_m != h2_m {
+                if let Some(prev) = ps_id
+                    && prev != cur_ps
+                {
+                    return (HaplotypeTag::Unknown, 0);
                 }
+                ps_id = Some(cur_ps);
+                (h1, h2) = (h1 + u32::from(h1_m), h2 + u32::from(h2_m));
             }
         }
         prior_bp += e.saturating_sub(s);

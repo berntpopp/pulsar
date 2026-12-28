@@ -537,6 +537,8 @@ fn push_span(spans: &mut Vec<AlignedSpan>, start: u32, end: u32) {
     }
 }
 
+type BridgeHit = ((usize, i64), [u32; 4], SpliceStrand);
+
 fn try_bridge_internal_gtf_exon(
     chr: &IndexedChrom,
     seq: &[u8],
@@ -554,7 +556,7 @@ fn try_bridge_internal_gtf_exon(
         .annotated_acceptors
         .partition_point(|&(a, _, _)| a < g2.saturating_sub(dr_gap + 20));
     let tol = i64::from(16 + (dr_gap >> 2));
-    let mut best: Option<(i64, u32, u32, u32, u32, SpliceStrand)> = None;
+    let mut best: Option<BridgeHit> = None;
     for &(d1, a1, st1) in chr.annotated_donors[d_idx..]
         .iter()
         .take_while(|&&(d1, _, _)| d1 <= g1 + dr_gap + 20)
@@ -569,32 +571,31 @@ fn try_bridge_internal_gtf_exon(
                 let bridge_err = (single_dr + i64::from(d2 - a1) - i64::from(dr_gap)).abs();
                 if bridge_err <= tol
                     && bridge_err < single_err
-                    && internal_exon_matches_read(chr, seq, (r1, g1, d1), (a1, d2))
-                    && best.is_none_or(|b| bridge_err < b.0)
+                    && let Some(mm) = internal_exon_mismatches(chr, seq, (r1, g1, d1), (a1, d2))
+                    && best.is_none_or(|b| (mm, bridge_err) < b.0)
                 {
-                    best = Some((bridge_err, d1, a1, d2, a2, st1));
+                    best = Some(((mm, bridge_err), [d1, a1, d2, a2], st1));
                 }
             }
         }
     }
-    best.map(|(_, d1, a1, d2, a2, st)| (d1, a1, d2, a2, st))
+    best.map(|(_, [d1, a1, d2, a2], st)| (d1, a1, d2, a2, st))
 }
 
-fn internal_exon_matches_read(
+fn internal_exon_mismatches(
     chr: &IndexedChrom,
     seq: &[u8],
     (r1, g1, d1): (u32, u32, u32),
     (a1, d2): (u32, u32),
-) -> bool {
+) -> Option<usize> {
     let (ex_s, ex_e) = (a1 as usize, d2 as usize);
     if ex_e <= ex_s || ex_e > chr.ref_seq.len() {
-        return false;
+        return None;
     }
     let ex_len = ex_e - ex_s;
-    let Ok(r_ex) = usize::try_from((i64::from(r1) + i64::from(d1) - i64::from(g1)).max(0)) else {
-        return false;
-    };
-    best_shifted_matches(&chr.ref_seq[ex_s..ex_e], seq, r_ex, 3) * 4 >= ex_len * 3
+    let r_ex = usize::try_from((i64::from(r1) + i64::from(d1) - i64::from(g1)).max(0)).ok()?;
+    let m = best_shifted_matches(&chr.ref_seq[ex_s..ex_e], seq, r_ex, 3);
+    (m * 4 >= ex_len * 3).then(|| ex_len.saturating_sub(m))
 }
 
 pub(crate) fn find_exon_a_end_q_offset(
@@ -614,7 +615,8 @@ pub(crate) fn find_exon_a_end_q_offset(
         .map(|q| (q, span_a.end))
         .or_else(|| {
             (1..=28u32).find_map(|sh| {
-                let (d, du) = (span_a.end.saturating_sub(sh), (span_a.end - sh) as usize);
+                let d = span_a.end.saturating_sub(sh);
+                let du = d as usize;
                 (d > span_a.start + 8
                     && du + 2 <= ref_seq.len()
                     && is_donor_dinuc(ref_seq[du], ref_seq[du + 1]))

@@ -17,7 +17,7 @@ use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S};
 use crate::phasing_indel::IndelKey;
 use crate::phasing_indel_cigar::MIN_FLANK_M;
-use crate::phasing_rivals::{MAX_CLIP_REACH, RivalCounts, Rivals, bypass};
+use crate::phasing_rivals::{MAX_CLIP_REACH, RivalCounts, Rivals, SlipPhaseReads, bypass};
 use crate::seq_flat::ReadSeqs;
 
 /// Alleles compared at one site: ALT, REF, and for SNVs the two other bases.
@@ -174,6 +174,14 @@ impl AlleleTally {
         std::mem::take(&mut self.rivals).counts(&site.haps[0])
     }
 
+    /// Like [`Self::take_rivals`], also returning `(alt_reads, slip_reads)` for phase confirmation.
+    pub(crate) fn take_rivals_with_reads(
+        &mut self,
+        site: &AlleleSite,
+    ) -> (RivalCounts, Option<SlipPhaseReads>) {
+        std::mem::take(&mut self.rivals).counts_with_slip_reads(&site.haps[0])
+    }
+
     /// Reads of the best supported other allele.
     pub(crate) fn best_other(&self) -> u32 {
         self.nearest[1..].iter().copied().max().unwrap_or(0)
@@ -187,7 +195,7 @@ impl AlleleTally {
     }
 
     /// Count a read whose exon contains the window of `site`.
-    fn add(&mut self, site: &AlleleSite, read: &ReadExon<'_>) {
+    fn add(&mut self, site: &AlleleSite, read: &ReadExon<'_>, read_id: u32) {
         self.cover += 1;
         self.rivals.add_splice_sites(read.introns);
         let (lo, hi) = (site.lo.max(read.g.0), site.hi.min(read.g.1));
@@ -199,6 +207,9 @@ impl AlleleTally {
         if seq.eq_ignore_ascii_case(alt) {
             self.nearest[0] += 1;
             self.rivals.add_exact_alt();
+            if site.alt_base().is_some() {
+                self.rivals.add_alt_read(read_id);
+            }
             return;
         }
         let cost = |hap: &Vec<u8>| edit_cost(seq, clipped(hap, clip), EDIT);
@@ -224,9 +235,13 @@ impl AlleleTally {
         let has_length = |hap: &Vec<u8>| clipped(hap, clip).len() == seq.len();
         let is_third = site.alt_base().is_none() && !site.haps.iter().any(has_length);
         if shown != Some(0) || is_third {
-            self.rivals.add_window(seq, alt.len(), shown == Some(0));
+            self.rivals
+                .add_window_read(seq, alt.len(), shown == Some(0), read_id);
         } else {
             self.rivals.add_alt(seq);
+            if site.alt_base().is_some() {
+                self.rivals.add_alt_read(read_id);
+            }
         }
     }
 }
@@ -351,7 +366,7 @@ pub(crate) fn tally_alleles<R: ReadSeqs + ?Sized>(
             reads.with_oriented_seq(r as usize, is_rc, &mut buf, |seq| {
                 for (site, tally) in sites[from..to].iter().zip(&mut out[from..to]) {
                     match exon_at(aln, seq, site.pos).filter(|e| !e.ends_inside(site)) {
-                        Some(exon) => tally.add(site, &exon),
+                        Some(exon) => tally.add(site, &exon, r),
                         None => tally.rivals.add_bypass(bypass(chr, (aln, seq), site)),
                     }
                 }

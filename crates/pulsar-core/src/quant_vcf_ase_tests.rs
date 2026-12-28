@@ -291,6 +291,7 @@ fn classify_long_haplotype_tracks_phase_set_and_rejects_cross_block_reads() {
         chain_score: 100,
         dp_score: 100,
         mapq: 60,
+        num_hits: 1,
         nm: 1,
         is_secondary: false,
         haplotype: HaplotypeTag::Unknown,
@@ -325,6 +326,56 @@ fn classify_long_haplotype_tracks_phase_set_and_rejects_cross_block_reads() {
         super::classify_long_haplotype(&idx.chroms[0], &h1_read, &mk_aln(200)),
         (HaplotypeTag::Unknown, 0)
     );
+}
+
+#[test]
+fn classify_long_haplotype_handles_dense_cis_and_trans_hets_within_5bp() {
+    let (mut ref_seq, mut s) = (Vec::with_capacity(120), 0x517c_c1b7_2722_0a95u64);
+    for _ in 0..120 {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ref_seq.push(b"ACGT"[usize::try_from((s >> 32) & 3).unwrap_or(0)]);
+    }
+    let alt = |b: u8| if b == b'A' { b'G' } else { b'A' };
+    let snp = |pos_0b, alt_base| IndexSnp {
+        chrom_id: 0,
+        pos_0b,
+        alt_base,
+    };
+    let aln = crate::aligner_long::LongReadAlignment {
+        end: 120,
+        q_end: 120,
+        spans: vec![AlignedSpan::new(0, 120, 120)],
+        ..Default::default()
+    };
+    for trans in [false, true] {
+        let a53 = alt(ref_seq[53]);
+        let snps = [
+            snp(48, alt(ref_seq[48]) | 0x80),
+            snp(50, alt(ref_seq[50])),
+            snp(53, if trans { a53.to_ascii_lowercase() } else { a53 }),
+        ];
+        let ctg = IndexContig {
+            name: "chr1".into(),
+            seq: ref_seq.clone(),
+        };
+        let mut idx = VariantSplicedIndex::build(&[ctg], &snps, &[]);
+        idx.chroms[0].het_phase_sets = vec![(50, 100), (53, 100)];
+        let (mut h1, mut h2) = (ref_seq.clone(), ref_seq.clone());
+        (h1[48], h2[48], h1[50]) = (alt(ref_seq[48]), alt(ref_seq[48]), alt(ref_seq[50]));
+        if trans {
+            h2[53] = a53;
+        } else {
+            h1[53] = a53;
+        }
+        assert_eq!(
+            super::classify_long_haplotype(&idx.chroms[0], &h1, &aln),
+            (HaplotypeTag::AltH1, 100)
+        );
+        assert_eq!(
+            super::classify_long_haplotype(&idx.chroms[0], &h2, &aln),
+            (HaplotypeTag::RefH2, 100)
+        );
+    }
 }
 
 /// `> 192` bp mates come as FASTQ bytes in read orientation: same observations as packed reads.

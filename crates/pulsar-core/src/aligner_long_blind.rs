@@ -238,11 +238,17 @@ pub(crate) fn pick_with_blind_check(
     let Some(w) = w else {
         return (None, 0, None);
     };
+    let best_score = cands[w].0.chain_score;
+    let tied = cands
+        .iter()
+        .filter(|c| c.0.chain_score == best_score)
+        .count();
     let second = (0..cands.len())
         .filter(|&i| i != w)
         .map(|i| cands[i].0.chain_score)
         .fold(0, i32::max);
-    let win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
+    let mut win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
+    win.num_hits = u8::try_from(tied).unwrap_or(u8::MAX).max(1);
     let (span, win_qlen) = (
         Some((win.q_start, win.q_end)),
         win.q_end.saturating_sub(win.q_start),
@@ -282,7 +288,11 @@ fn arbitrate_others(
     (cfg, emit_cigar): (&AlignConfig, bool),
 ) -> Picked {
     let (mut win_pop, mut win_cost) = (None::<LongReadAlignment>, None::<u64>);
-    let (mut best, mut min_cost) = (None::<(LongReadAlignment, u32, u64, i32)>, u64::MAX);
+    let (mut best, mut min_cost, mut win_ties) = (
+        None::<(LongReadAlignment, u32, u64, i32, u8)>,
+        u64::MAX,
+        0u8,
+    );
     for (cand, lead) in others {
         let mut aln = rechain_precise(index, oriented[0], cand, cfg);
         let wc = *win_cost.get_or_insert_with(|| {
@@ -296,26 +306,33 @@ fn arbitrate_others(
             base_cost(index, oriented[usize::from(aln.is_rc)], &mut aln.clone())
         };
         min_cost = min_cost.min(c);
-        if c < wc && best.as_ref().is_none_or(|b| c < b.2) {
-            best = Some((aln, qlen, c, lead));
+        win_ties = win_ties.saturating_add(u8::from(c == wc));
+        if c < wc {
+            match &mut best {
+                Some(b) if c == b.2 => b.4 = b.4.saturating_add(1),
+                Some(b) if c > b.2 => {}
+                _ => best = Some((aln, qlen, c, lead, 1)),
+            }
         }
     }
     let Some(wc) = win_cost.filter(|_| min_cost != u64::MAX) else {
         return (Some((win, win_qlen, false)), second, span);
     };
     let gap = |d: u64| i32::try_from(d.min(MAX_EDIT_GAP)).unwrap_or(0);
-    if let Some((aln, qlen, c, lead)) = best {
+    if let Some((mut aln, qlen, c, lead, ties)) = best {
         let margin = gap(wc - c).min(lead).max(0);
         let runner_up = aln.chain_score.saturating_sub(margin);
+        aln.num_hits = ties.max(1);
         return (Some((aln, qlen, emit_cigar)), runner_up, span);
     }
     let runner_up = second.max(
         win.chain_score
             .saturating_sub(gap(min_cost.saturating_sub(wc))),
     );
-    let (out_win, ready) = win_pop
+    let (mut out_win, ready) = win_pop
         .filter(|_| emit_cigar)
         .map_or((win, false), |w_p| (w_p, true));
+    out_win.num_hits = out_win.num_hits.max(1u8.saturating_add(win_ties));
     (Some((out_win, win_qlen, ready)), runner_up, span)
 }
 

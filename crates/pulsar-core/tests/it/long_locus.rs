@@ -264,3 +264,94 @@ fn window_growth_passes_a_skipped_exon() {
         }
     }
 }
+
+/// Issue #417: identical paralog copies must emit `NH:i:<tied_count>` (not `NH:i:1`) with `MAPQ 0`.
+#[test]
+fn tied_identical_paralogs_emit_nh_from_tied_chain_count() {
+    use pulsar_core::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
+    use pulsar_core::aligner_long::format_long_sam_record;
+    let mut rng = ChaCha8Rng::seed_from_u64(417);
+    let unit: Vec<Vec<u8>> = (0..3).map(|_| dna(&mut rng, 200)).collect();
+    let exons: Vec<(u32, u32)> = (0..3)
+        .map(|i| (10_000 + i * 2_000, 10_000 + i * 2_000 + 200))
+        .collect();
+    for n_copies in [2usize, 3] {
+        let mut contigs = Vec::with_capacity(n_copies);
+        let mut txs = Vec::with_capacity(n_copies);
+        for c in 0..n_copies {
+            let mut genome = dna(&mut rng, 25_000);
+            for (ex, seq) in exons.iter().zip(&unit) {
+                genome[ex.0 as usize..ex.1 as usize].copy_from_slice(seq);
+            }
+            plant_introns(&mut genome, &exons);
+            let cid = u8::try_from(c).unwrap_or(0);
+            txs.push(IndexTranscript {
+                chrom_id: cid,
+                strand: SpliceStrand::Forward,
+                exons: exons.clone(),
+            });
+            contigs.push(IndexContig {
+                name: format!("chr{c}"),
+                seq: genome,
+            });
+        }
+        let read = transcript(&contigs[0].seq, &exons);
+        let index = VariantSplicedIndex::build(&contigs, &[], &txs);
+        for per_mille in [0, 30] {
+            let r = noisy(&mut rng, &read, per_mille);
+            let aln = align_long_read(&index, &r, &AlignConfig::default()).expect("maps");
+            assert_eq!(aln.mapq, 0, "copies={n_copies} err={per_mille}");
+            assert_eq!(
+                usize::from(aln.num_hits),
+                n_copies,
+                "copies={n_copies} err={per_mille}"
+            );
+            let sam = format_long_sam_record("q", &r, &[], &aln, "chr0", 1, 1);
+            let want_nh = format!("\tNH:i:{n_copies}\t");
+            assert!(sam.contains(&want_nh), "expected {want_nh} in {sam}");
+        }
+    }
+}
+
+/// Issue #410: in a 1+ Mb gene with short (30–50 bp) exons and diverged intronic exon copies,
+/// long reads must prefer the true annotated exon over a diverged intronic copy.
+#[test]
+fn large_gene_with_diverged_short_exon_copies_prefers_annotated_exon() {
+    let mut rng = ChaCha8Rng::seed_from_u64(410);
+    let mut exons = Vec::new();
+    let mut at = 20_000u32;
+    for i in 0..12u32 {
+        let len = if i % 2 == 1 { 40 } else { 180 };
+        exons.push((at, at + len));
+        at += len + 95_000;
+    }
+    let mut genome = dna(&mut rng, at as usize + 10_000);
+    plant_introns(&mut genome, &exons);
+    // Plant a 10%-diverged unannotated copy of every short (40-bp) exon inside the preceding intron.
+    for i in (1..12).step_by(2) {
+        let (s, e) = (exons[i].0 as usize, exons[i].1 as usize);
+        let copy_s = s - 35_000;
+        let mut copy = genome[s..e].to_vec();
+        for k in (4..copy.len()).step_by(10) {
+            copy[k] = if copy[k] == b'A' { b'C' } else { b'A' };
+        }
+        genome[copy_s..copy_s + copy.len()].copy_from_slice(&copy);
+        genome[copy_s - 2..copy_s].copy_from_slice(b"AG");
+        genome[copy_s + copy.len()..copy_s + copy.len() + 2].copy_from_slice(b"GT");
+    }
+    let index = idx(&genome, std::slice::from_ref(&exons), SpliceStrand::Forward);
+    let tx = transcript(&genome, &exons);
+    let (mut true_j, mut false_j) = (0usize, 0usize);
+    for _ in 0..20 {
+        let r = noisy(&mut rng, &tx, 40);
+        let aln = align_long_read(&index, &r, &AlignConfig::default()).expect("maps");
+        let found = introns_found(&aln, &exons);
+        true_j += found;
+        false_j += aln.junctions.len().saturating_sub(found);
+    }
+    assert!(true_j >= 180, "kept recall on 1.1 Mb gene: {true_j}/220");
+    assert!(
+        false_j <= 6,
+        "too many false junctions on diverged exon copies: {false_j}"
+    );
+}
