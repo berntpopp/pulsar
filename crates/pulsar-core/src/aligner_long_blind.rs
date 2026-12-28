@@ -253,19 +253,26 @@ pub(crate) fn pick_with_blind_check(
         Some((win.q_start, win.q_end)),
         win.q_end.saturating_sub(win.q_start),
     );
-    // (candidate, its lead in its ranking): switch path 1, else path 2 (lead 0).
-    let others: Vec<(Cand, i32)> = alts
-        .into_iter()
-        .filter_map(|a| {
-            let lead = a.score.saturating_sub(a.runner_up);
-            if !same_locus(&a.cand.0, &win) {
-                return Some((a.cand, lead));
-            }
+    // (candidate, its lead in its ranking): switch path 1, else path 2 (lead 0); deduplicate by
+    // locus so identical second-opinion proposals never double-count `num_hits` (#417).
+    let mut others: Vec<(Cand, i32)> = Vec::new();
+    for a in alts {
+        let lead = a.score.saturating_sub(a.runner_up);
+        let picked = if !same_locus(&a.cand.0, &win) {
+            Some((a.cand, lead))
+        } else {
             a.next
                 .filter(|n| lead <= NEAR_TIE && !same_locus(&n.0, &win))
                 .map(|n| (n, 0))
-        })
-        .collect();
+        };
+        if let Some((cand, ld)) = picked {
+            if let Some(prev) = others.iter_mut().find(|(p, _)| same_locus(&p.0, &cand.0)) {
+                prev.1 = prev.1.max(ld);
+            } else {
+                others.push((cand, ld));
+            }
+        }
+    }
     if others.is_empty() {
         return (Some((win, win_qlen, false)), second, span);
     }
@@ -531,5 +538,62 @@ mod tests {
         .0
         .expect("dual-allele winner");
         assert_eq!((aln_var.start, ready_var), (600, true));
+    }
+
+    #[test]
+    fn duplicate_alt_proposals_at_same_locus_keep_exact_num_hits() {
+        let mut ref_seq = vec![b'C'; 1_000];
+        let read: Vec<u8> = (0..120).map(|i| b"ACGT"[(i * 7 + 3) & 3]).collect();
+        ref_seq[600..720].copy_from_slice(&read);
+        ref_seq[100..220].copy_from_slice(&read);
+        ref_seq[140] = if ref_seq[140] == b'A' { b'T' } else { b'A' };
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[],
+        );
+        let cfg = AlignConfig::default();
+        let mut cache = None;
+        let mk_alt = |runner_up| Alt {
+            cand: make_cand(600, 720, 45, false),
+            score: 45,
+            runner_up,
+            next: None,
+        };
+        // Two proposals naming the same better locus must keep `num_hits == 1`, not 2.
+        let (aln, _, _) = pick_with_blind_check(
+            &idx,
+            (&read, &mut cache),
+            vec![make_cand(100, 220, 50, false)],
+            vec![mk_alt(35), mk_alt(15)],
+            (&cfg, true),
+        )
+        .0
+        .expect("unique winner");
+        assert_eq!((aln.start, aln.num_hits), (600, 1));
+        // Two proposals tying the winner must count 2 hits total, not 3.
+        let mut tied_ref = idx.chroms[0].ref_seq.clone();
+        tied_ref[140] = read[40];
+        let tied_idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: tied_ref,
+            }],
+            &[],
+            &[],
+        );
+        let (tied_aln, _, _) = pick_with_blind_check(
+            &tied_idx,
+            (&read, &mut cache),
+            vec![make_cand(100, 220, 50, false)],
+            vec![mk_alt(35), mk_alt(15)],
+            (&cfg, true),
+        )
+        .0
+        .expect("tied winner");
+        assert_eq!((tied_aln.start, tied_aln.num_hits), (100, 2));
     }
 }

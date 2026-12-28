@@ -257,13 +257,16 @@ pub(crate) fn snap_junctions_to_annotation(
     oriented: &[u8],
     aln: &mut LongReadAlignment,
 ) -> bool {
-    let flank_dels = intron_flank_deletions(&aln.cigar);
     if aln.junctions.is_empty()
         || chr.annotated_donors.is_empty()
-        || flank_dels.len() != aln.junctions.len()
         || aln.spans.len() != aln.junctions.len() + 1
     {
         return false;
+    }
+    let mut changed = replace_diverged_internal_exons(chr, oriented, aln);
+    let flank_dels = intron_flank_deletions(&aln.cigar);
+    if flank_dels.len() != aln.junctions.len() {
+        return changed;
     }
     let cands: Vec<(usize, SnapHit)> = flank_dels
         .iter()
@@ -274,7 +277,6 @@ pub(crate) fn snap_junctions_to_annotation(
             nearest_annotated_intron(chr, (d, a), (dl, dr), lim).map(|hit| (k, hit))
         })
         .collect();
-    let mut changed = replace_diverged_internal_exons(chr, oriented, aln);
     for (k, (d2, a2, st)) in cands {
         if k + 1 >= aln.spans.len() {
             continue;

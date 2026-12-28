@@ -175,7 +175,8 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
                             (&per_read, cand_sites, &hets),
                         )
                     });
-            let slip_reads = tally.as_ref().and_then(|(_, _, sr)| sr.clone());
+            let slip_reads =
+                phase_gq.and_then(|_| tally.as_ref().and_then(|(_, _, sr)| sr.clone()));
             let base_tally = tally.map(|(t, r, _)| (t, r));
             let called = call_without_ref_reads(
                 index,
@@ -185,9 +186,11 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
             );
             let start_idx = variants.len();
             variants.extend(called);
-            if let Some((ar, sr)) = slip_reads
+            if phase_gq.is_some()
+                && let Some((ar, sr)) = slip_reads
                 && variants.len() == start_idx + 1
                 && variants[start_idx].class == VariantClass::GermlineHet
+                && variants[start_idx].alt_base == cand_sites[s].alt
             {
                 extra_obs.push((start_idx, ar, sr));
             }
