@@ -19,7 +19,7 @@ const PEEK: usize = 1_000;
 
 /// The outputs of a run that cannot be written because of a read `> 192 bp`; never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefusedOutputs {
+pub(crate) struct RefusedOutputs {
     outputs: Vec<(&'static str, PathBuf)>,
     hint: &'static str,
 }
@@ -46,11 +46,6 @@ impl RefusedOutputs {
         })
     }
 
-    #[must_use]
-    pub fn contains(&self, path: &Path) -> bool {
-        self.outputs.iter().any(|o| o.1 == path)
-    }
-
     /// The error of a run stopped because a read exceeds `192 bp` (before or during streaming);
     /// no outputs are published.
     pub(crate) fn error(&self, fastq: Option<&Path>) -> EvalError {
@@ -67,12 +62,6 @@ impl RefusedOutputs {
                 self.hint
             ),
         })
-    }
-
-    /// The error when a read `> 192 bp` is discovered mid-stream; aborts before publishing.
-    #[must_use]
-    pub fn after_run(&self) -> EvalError {
-        self.error(None)
     }
 }
 
@@ -111,12 +100,10 @@ mod tests {
             ..CustomGenomeBenchSpec::default()
         };
         assert_eq!(RefusedOutputs::of(&spec, false), None);
-        let ase = RefusedOutputs::of(&spec, true).map(|r| r.after_run().to_string());
+        let ase = RefusedOutputs::of(&spec, true).map(|r| r.error(None).to_string());
         assert!(ase.is_some_and(|e| e.contains("counts.tsv") && e.contains("--ase-from-calls")));
         spec.out_cram = Some(PathBuf::from("o.pcrm"));
-        let r = RefusedOutputs::of(&spec, false);
-        assert!(r.is_some_and(|r| {
-            r.contains(Path::new("o.pcrm")) && !r.contains(Path::new("counts.tsv"))
-        }));
+        let cram = RefusedOutputs::of(&spec, false).map(|r| r.error(None).to_string());
+        assert!(cram.is_some_and(|e| e.contains("o.pcrm") && !e.contains("counts.tsv")));
     }
 }

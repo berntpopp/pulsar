@@ -1,8 +1,5 @@
 //! Contract with `pulsar-sim` (v0.2.6): the PULSAR tables its scorers read have the columns they look up.
 
-#[path = "../../pulsar-io/tests/support/mod.rs"]
-mod support;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,15 +57,18 @@ fn align_tables_have_the_columns_pulsar_sim_reads() {
 }
 
 /// With a `pulsar-sim` checkout at hand, its scorers must still look up the names pinned above.
+/// Not gated on `PULSAR_REQUIRE_DATA=1` because `scripts/fetch_data.py` does not clone `pulsar-sim`;
+/// set `PULSAR_REQUIRE_SIM=1` to make a missing sibling checkout fail.
 #[test]
 fn pulsar_sim_checkout_still_reads_the_pinned_columns() {
     let sim = std::env::var_os("PULSAR_SIM_DIR")
         .map_or_else(|| repo_root().join("../pulsar-sim"), PathBuf::from);
-    if !support::data_or_skip(
-        "pulsar_sim_checkout_still_reads_the_pinned_columns",
-        &sim,
-        &["crates/sim-score/src"],
-    ) {
+    if !sim.join("crates/sim-score/src").exists() {
+        assert!(
+            std::env::var("PULSAR_REQUIRE_SIM").as_deref() != Ok("1"),
+            "PULSAR_REQUIRE_SIM=1 set, but {} is missing",
+            sim.display()
+        );
         return;
     }
     let mut src = String::new();

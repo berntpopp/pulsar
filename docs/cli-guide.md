@@ -56,7 +56,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
   - A file that is replaced keeps its permissions, group and (for root) owner; access lists are not kept. New files follow the umask.
   - A bind-mounted output file (`docker -v out.sam:/out.sam`) cannot be renamed over: the finished `.partial` is copied into it, so there must be room for both. If the result cannot be put in place, the `.partial` is kept and the error names it.
   - Sidecars and extra tables are not written for `/dev/stdout` and other streams; the cohort commands say so.
-- **Reads `> 192 bp` with `--out-cram`, `--out-vcf` or `--ase-from-calls`:** Refused before the run if one is among the first 1,000 reads of a file. If the first one comes later, these outputs (for `--ase-from-calls`, the gene table) are dropped, the others are completed, and the run exits with 1.
+- **Reads `> 192 bp` with `--out-cram`, `--out-vcf` or `--ase-from-calls`:** Refused before the run if one is among the first 1,000 reads of a file. If one appears later mid-stream, the run aborts immediately before publishing any output (leaving no `.partial` files and preserving any previous outputs intact) and exits with 1.
   - The directory of an output must be writable: a writable file in a read-only directory is refused before the alignment starts.
 - **Inputs that are refused:** an output path that is also an input or another output; a FASTA with an empty or repeated contig (with `--primary-only`, only the contigs it keeps count); a GTF without a usable exon; an empty or damaged `.gz`; `-o x.sam.gz`; `--ase-from-calls` with `--vcf`; paths that are not UTF-8.
 - **SAM/BAM tags:** `NH:i`, `NM:i`, `AS:i`, `HI:i`, `XS:A` (spliced), and with `--vcf` phased het SNPs `HP:i:1|2` + `PS:i` (WhatsHap/IGV/DeepVariant convention; `--out-cram` stores `HP` without `PS`).
@@ -73,5 +73,5 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 - **Contradictory options are errors:** `--ase-from-calls` excludes `--vcf`; `--vcf-sample` needs `--vcf`; `bench --long` takes no `--index` or `--low-mem`. Gene-count options without `--out-counts` only print a warning.
 - **Config keys:** `align.max_edits` caps the alignment score (an indel costs `1 + length/8`); `0` allows exact alignments only. `align.min_splice_anchor` and `splice_tensor.min_anchor` are one setting; different values are an error.
 - **`--seed`** is recorded in the sidecars only; alignment uses no random numbers.
-- **`pulsar smoke`** exits non-zero when a gate fails, at every scale; `--no-gate` keeps exit code 0. `--quick` never writes under `results/`; use `--output <file>` to keep the JSON.
+- **`pulsar smoke`** exits non-zero when an enforced gate fails (`--no-gate` keeps exit code 0). At `--quick`, timing/footprint gates are print-only while correctness gates stay enforced, and `--quick` never writes under `results/`; use `--output <file>` to keep the JSON.
 - **`pulsar --version --verbose`** also prints the git revision of the build.

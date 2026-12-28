@@ -8,7 +8,7 @@
 # Fails closed (cmp_lib.sh): missing tools, a failing samtools/python, empty files and 0-record alignments are FAIL.
 # Usage: sbatch cmp.sh <label>   -> $R/out/<label>/verdict.tsv (cell, PASS|FAIL, details); exit 1 on any FAIL
 #        ./selftest.sh           -> checks the verdicts of this script and idx_align.sh with stub tools
-#SBATCH -p short -c 4 --mem=8G -t 2:00:00 --exclude=hpc-cpu-43
+#SBATCH -p short -c 4 --mem=8G -t 2:00:00 --exclude=hpc-cpu-43,hpc-cpu-3
 set -uo pipefail
 shopt -s extglob
 R=${PULSAR_REGRESS_OUT:-/data/cephfs-1/scratch/groups/scholl/users/poppb_c/regress}

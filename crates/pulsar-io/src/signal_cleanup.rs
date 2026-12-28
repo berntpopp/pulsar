@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 const MAX_SLOTS: usize = 32;
 const MAX_PATH: usize = 4096;
 
-/// Lock-free slot holding one live `.partial` path for async-signal-safe unlinking.
-/// `state`: `0` = free, `1` = updating, `2` = live. `seq` detects concurrent reuse.
+/// Lock-free odd/even seqlock slot holding one live `.partial` path for async-signal-safe unlinking.
+/// `state`: `0` = free, `1` = updating, `2` = live. Odd `seq` means `buf` is being written.
 struct Slot {
     state: AtomicU8,
     seq: AtomicU64,
@@ -47,11 +47,12 @@ pub(crate) fn register(path: &Path) -> Option<usize> {
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            slot.seq.fetch_add(1, Ordering::Release);
+            slot.seq.fetch_add(1, Ordering::Release); // odd: write in progress
             for (dst, &b) in slot.buf.iter().zip(bytes) {
                 dst.store(b, Ordering::Relaxed);
             }
             slot.buf[bytes.len()].store(0, Ordering::Relaxed);
+            slot.seq.fetch_add(1, Ordering::Release); // even: publish complete path
             slot.state.store(2, Ordering::Release);
             return Some(idx);
         }
@@ -63,7 +64,7 @@ pub(crate) fn register(path: &Path) -> Option<usize> {
 pub(crate) fn unregister(idx: usize) {
     if let Some(slot) = SLOTS.get(idx) {
         slot.state.store(1, Ordering::Release);
-        slot.seq.fetch_add(1, Ordering::Release);
+        slot.seq.fetch_add(2, Ordering::Release); // keep even while invalidating readers
         slot.state.store(0, Ordering::Release);
     }
 }
@@ -86,7 +87,8 @@ fn install_one(sig: libc::c_int) {
     let mut act: libc::sigaction = unsafe { core::mem::zeroed() };
     let handler: extern "C" fn(libc::c_int) = handle_signal;
     act.sa_sigaction = (handler as *const ()).addr();
-    act.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+    // Keep `sig` blocked while `unlink_all_live` finishes; `SA_RESETHAND` restores `SIG_DFL`.
+    act.sa_flags = libc::SA_RESETHAND;
     // SAFETY: `act` holds an async-signal-safe `extern "C"` handler and valid POSIX flags.
     let _ = unsafe { libc::sigaction(sig, &raw const act, core::ptr::null_mut()) };
 }
@@ -95,18 +97,18 @@ extern "C" fn handle_signal(sig: libc::c_int) {
     if !CLEANING.swap(true, Ordering::AcqRel) {
         unlink_all_live();
     }
-    // SAFETY: `SA_RESETHAND` restored `SIG_DFL` and `SA_NODEFER` left `sig` unblocked;
-    // `raise` is POSIX async-signal-safe and re-terminates the process with `sig`.
+    // SAFETY: `SA_RESETHAND` restored `SIG_DFL`; `raise` marks `sig` pending so the process
+    // terminates with `sig` as soon as the kernel unblocks it on return from this handler.
     let _ = unsafe { libc::raise(sig) };
 }
 
 fn unlink_all_live() {
     let mut local = [0u8; MAX_PATH];
     for slot in &SLOTS {
-        if slot.state.load(Ordering::Acquire) != 2 {
+        let seq = slot.seq.load(Ordering::Acquire);
+        if (seq & 1) != 0 || slot.state.load(Ordering::Acquire) != 2 {
             continue;
         }
-        let seq = slot.seq.load(Ordering::Acquire);
         for (dst, src) in local.iter_mut().zip(&slot.buf) {
             let b = src.load(Ordering::Relaxed);
             *dst = b;
@@ -115,7 +117,7 @@ fn unlink_all_live() {
             }
         }
         local[MAX_PATH - 1] = 0;
-        fence(Ordering::Acquire);
+        fence(Ordering::SeqCst);
         let still_live = slot.state.load(Ordering::Acquire) == 2
             && slot.seq.load(Ordering::Acquire) == seq
             && local[0] != 0;
