@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cohort_guard::{StandingApart, samples_standing_apart};
 use crate::fmath;
-use crate::outrider_ae::{centred_log, fit_nb_autoencoder};
+use crate::outrider_ae::{centred_log, fit_nb_autoencoder, gram_by};
 use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::outrider_qsel::{LatentQChoice, select_latent_q};
 use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
@@ -379,15 +379,7 @@ fn tpm_per_count(g: &ExpressedGeneRow, s: usize) -> f64 {
 
 /// Uncentred sample Gram matrix `Y^T Y` (`n x n`, row-major) of the expressed genes.
 fn sample_gram(expressed: &[ExpressedGeneRow], n: usize) -> Vec<f64> {
-    let mut gram = vec![0.0_f64; n * n];
-    for g in expressed {
-        for (r, &yr) in g.y.iter().enumerate() {
-            for (dst, &yc) in gram[r * n..(r + 1) * n].iter_mut().zip(&g.y) {
-                *dst += yr * yc;
-            }
-        }
-    }
-    gram
+    gram_by(expressed, n, |g| g.y.as_slice())
 }
 
 /// Gram of the samples in `keep`, each row centred on its mean over `keep` (from `Y^T Y` alone).
@@ -605,24 +597,19 @@ fn loo_statistics(
         .collect();
     let stratum = null_strata(expressed);
     let n_strata = EXPR_STRATA * SPREAD_STRATA;
-    let nulls: Vec<[(f64, f64); 2]> = (0..n_strata)
-        .map(|b| {
-            [true, false].map(|up| {
-                let half: Vec<f64> = per
-                    .iter()
-                    .flatten()
-                    .filter(|x| stratum[x.0] == b && (x.3 >= 0.0) == up)
-                    .flat_map(|x| [x.3.abs(), -x.3.abs()])
-                    .collect();
-                fit_pooled_t(&half)
-            })
-        })
-        .collect();
+    let mut buckets: Vec<Vec<f64>> = vec![Vec::new(); n_strata * 2];
+    for x in per.iter().flatten() {
+        let b = stratum[x.0] * 2 + usize::from(x.3 < 0.0);
+        let a = x.3.abs();
+        buckets[b].push(a);
+        buckets[b].push(-a);
+    }
+    let nulls: Vec<(f64, f64)> = buckets.par_iter().map(|half| fit_pooled_t(half)).collect();
     per.into_iter()
         .map(|rows| {
             rows.into_iter()
                 .map(|(g, exp_count, lfc, t)| {
-                    let (scale, nu) = nulls[stratum[g]][usize::from(t < 0.0)];
+                    let (scale, nu) = nulls[stratum[g] * 2 + usize::from(t < 0.0)];
                     let p = student_t_two_sided_p(t / scale, nu).min(1.0);
                     (g, exp_count, lfc, t / scale, p)
                 })

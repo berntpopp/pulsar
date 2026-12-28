@@ -348,3 +348,171 @@ fn tested_cells_are_counted_for_every_sample_of_the_cohort() {
     assert_eq!(prep[0], prep[6]);
     assert!(prep[5] * 4 <= prep[0] + 4 && prep[5] > 0, "{prep:?}");
 }
+
+/// `#409`: complete losses in an 8x-deep sample (across all junctions) must be called.
+#[test]
+fn complete_losses_in_whole_deep_sample_are_called() {
+    let hit = |x: &Fraser2CohortOutlier| x.padj_fdr <= 0.1 && x.delta_jaccard.abs() >= 0.1;
+    let mut rng = ChaCha8Rng::seed_from_u64(409);
+    let (n_samp, n_junc) = (40usize, 500usize);
+    let lat: Vec<[f64; 2]> = (0..n_samp)
+        .map(|_| [std_normal(&mut rng), std_normal(&mut rng)])
+        .collect();
+    let mut c_deep = JunctionCounts::default();
+    for i in 0..n_junc {
+        let share: f64 = if i < 20 {
+            0.93
+        } else {
+            rng.gen_range(0.05..0.95)
+        };
+        let eta0 = fmath::ln(share / (1.0 - share));
+        let load = [0.3 * std_normal(&mut rng), 0.3 * std_normal(&mut rng)];
+        let rho = (0.01 * fmath::exp(0.5 * std_normal(&mut rng))).clamp(1e-4, 0.2);
+        let theta = (1.0 - rho) / rho;
+        let (kr, nr) = (0..n_samp)
+            .map(|s| {
+                let reads = rng.gen_range(30..80u32) * if s == 0 { 8 } else { 1 };
+                let mu = logistic(eta0 + lat[s][0] * load[0] + lat[s][1] * load[1]);
+                let k = if s == 0 && i < 12 {
+                    0.0
+                } else {
+                    polya(&mut rng, reads, mu * theta, (1.0 - mu) * theta)
+                };
+                (k, f64::from(reads))
+            })
+            .unzip();
+        c_deep.k.push(kr);
+        c_deep.n.push(nr);
+    }
+    let res_deep = screen_bb_ae(
+        &rows_of(&c_deep),
+        &Fraser2OutlierConfig::default(),
+        &SpliceAeConfig::default(),
+        n_samp,
+    );
+    let deep_hits = (0..12)
+        .filter(|&i| cell(&res_deep, i, 0).is_some_and(hit))
+        .count();
+    assert!(deep_hits >= 11, "deep 8x sample: {deep_hits}/12");
+}
+
+/// `#409`: complete losses shared by 2 siblings in `N = 40` must be called, and `N = 100` null
+/// cohorts with an 8x-deep sample must keep false calls `<= 0.04/sample`.
+#[test]
+fn complete_losses_shared_by_two_siblings_and_n100_deep_null_are_calibrated() {
+    let hit = |x: &Fraser2CohortOutlier| x.padj_fdr <= 0.1 && x.delta_jaccard.abs() >= 0.1;
+    let mut rng2 = ChaCha8Rng::seed_from_u64(410);
+    let (n_samp, n_junc) = (40usize, 500usize);
+    let lat2: Vec<[f64; 2]> = (0..n_samp)
+        .map(|_| [std_normal(&mut rng2), std_normal(&mut rng2)])
+        .collect();
+    let mut c_sib = JunctionCounts::default();
+    for i in 0..n_junc {
+        let share: f64 = if i < 20 {
+            0.93
+        } else {
+            rng2.gen_range(0.05..0.95)
+        };
+        let eta0 = fmath::ln(share / (1.0 - share));
+        let load = [0.3 * std_normal(&mut rng2), 0.3 * std_normal(&mut rng2)];
+        let sib_shared = 0.6 * std_normal(&mut rng2);
+        let (kr, nr) = (0..n_samp)
+            .map(|s| {
+                let reads: u32 = rng2.gen_range(40..120);
+                let g = if s < 2 {
+                    sib_shared + 0.6 * std_normal(&mut rng2)
+                } else {
+                    0.85 * std_normal(&mut rng2)
+                };
+                let mu = logistic(eta0 + lat2[s][0] * load[0] + lat2[s][1] * load[1] + 0.4 * g);
+                let k = if s < 2 && i < 12 {
+                    0.0
+                } else {
+                    polya(&mut rng2, reads, mu * 99.0, (1.0 - mu) * 99.0)
+                };
+                (k, f64::from(reads))
+            })
+            .unzip();
+        c_sib.k.push(kr);
+        c_sib.n.push(nr);
+    }
+    let res_sib = screen_bb_ae(
+        &rows_of(&c_sib),
+        &Fraser2OutlierConfig::default(),
+        &SpliceAeConfig::default(),
+        n_samp,
+    );
+    let sib_hits = (0..12)
+        .flat_map(|i| [(i, 0), (i, 1)])
+        .filter(|&(i, s)| cell(&res_sib, i, s).is_some_and(hit))
+        .count();
+    assert!(sib_hits >= 22, "2-sibling shared losses: {sib_hits}/24");
+}
+
+#[test]
+fn n100_null_with_deep_sample_keeps_false_calls_below_0_04_per_sample() {
+    let hit = |x: &Fraser2CohortOutlier| x.padj_fdr <= 0.1 && x.delta_jaccard.abs() >= 0.1;
+    let mut rng = ChaCha8Rng::seed_from_u64(411);
+    let mut c_null = JunctionCounts::default();
+    for _ in 0..500 {
+        let share: f64 = rng.gen_range(0.02..0.98);
+        let rho = (0.01 * fmath::exp(std_normal(&mut rng))).min(0.3);
+        let t = (1.0 - rho) / rho;
+        let (kr, nr) = (0..100)
+            .map(|s| {
+                let reads = rng.gen_range(30..100) * if s == 0 { 8 } else { 1 };
+                let k = polya(&mut rng, reads, share * t, (1.0 - share) * t);
+                (k, f64::from(reads))
+            })
+            .unzip();
+        c_null.k.push(kr);
+        c_null.n.push(nr);
+    }
+    let res_null = screen_bb_ae(
+        &rows_of(&c_null),
+        &Fraser2OutlierConfig::default(),
+        &SpliceAeConfig {
+            latent_q: Some(2),
+            ..SpliceAeConfig::default()
+        },
+        100,
+    );
+    let null_fps = res_null.cells.iter().filter(|x| hit(x)).count();
+    assert!(null_fps <= 4, "N=100 null FPs: {null_fps} (> 0.04/sample)");
+}
+
+#[test]
+fn min_coverage_zero_and_multibatch_streaming_stay_finite_and_exact() {
+    let mut c = cohort((24, 150, 1), 415, &[(5, 11)]);
+    for i in 0..150 {
+        (c.k[i][0], c.n[i][0]) = (0.0, 0.0);
+    }
+    let rows = rows_of(&c);
+    let cfg_zero = Fraser2OutlierConfig {
+        min_coverage: 0,
+        ..Fraser2OutlierConfig::default()
+    };
+    let ae = SpliceAeConfig {
+        latent_q: Some(1),
+        ..SpliceAeConfig::default()
+    };
+    // n_reported = 20 spans 3 BB_AE_SAMPLE_BATCH (= 8) batches; zero-denom cells must stay finite.
+    let res = screen_bb_ae(&rows, &cfg_zero, &ae, 20);
+    assert!(
+        res.cells.iter().all(|x| x.total_denom >= 1
+            && x.delta_jaccard.is_finite()
+            && x.z_score.is_finite()
+            && x.p_value.is_finite()),
+        "zero-coverage rows must not produce NaN"
+    );
+    let prep = prepare_bb_ae(&rows, &cfg_zero, &ae, 20);
+    let mut seen_samples = Vec::new();
+    let streamed = prep
+        .stream_samples::<core::convert::Infallible>(&cfg_zero, ae.fdr_method, |s, _| {
+            seen_samples.push(s);
+            Ok(())
+        })
+        .unwrap_or(0);
+    assert_eq!(streamed, res.cells.len());
+    assert!(seen_samples.windows(2).all(|w| w[0] < w[1]));
+}

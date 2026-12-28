@@ -171,3 +171,45 @@ fn single_sample_keeps_zero_split_row_for_fully_retained_annotated_intron() {
     let want = cfg.jaccard_pseudocount / (denom + 2.0 * cfg.jaccard_pseudocount);
     assert!((row.jaccard - want).abs() < 1e-12, "{row:?} want {want}");
 }
+
+#[test]
+fn fraser2_confounded_cohort_batching_and_duplicate_tie_break_are_deterministic() {
+    use pulsar_core::splicing::CohortScreen;
+
+    let cfg = Fraser2OutlierConfig::default();
+    let mut cohort: Vec<Vec<Fraser2JaccardRow>> = vec![Vec::new(); 24];
+    for j in 0..20u32 {
+        for (s, rows) in cohort.iter_mut().enumerate() {
+            let base = if s < 12 { 90 } else { 58 };
+            let sp = if (s, j) == (2, 0) {
+                40
+            } else if (s, j) == (15, 1) {
+                96
+            } else {
+                base
+            };
+            rows.push(make_row(j, sp, 100));
+        }
+    }
+    // Duplicate key with different counts: order of duplicates must not affect CSR tie-break.
+    let mut dup_a = cohort.clone();
+    dup_a[0].push(make_row(0, 80, 100));
+    let mut dup_b = cohort.clone();
+    dup_b[0].insert(0, make_row(0, 80, 100));
+    assert_eq!(
+        recompute_cohort_leave_one_out_beta_binomial(&dup_a, &cfg),
+        recompute_cohort_leave_one_out_beta_binomial(&dup_b, &cfg)
+    );
+
+    // Cached per-junction adjusted_rho must yield exact calls and batch-range invariance.
+    let screen = CohortScreen::new(&cohort, &cfg);
+    let (t_all, mut c_all) = screen.cells(0..24, 1.0, |c| *c);
+    let (t1, mut c1) = screen.cells(0..12, 1.0, |c| *c);
+    let (t2, c2) = screen.cells(12..24, 1.0, |c| *c);
+    c1.extend(c2);
+    c_all.sort_by_key(|c| (c.sample_idx, c.row.key));
+    c1.sort_by_key(|c| (c.sample_idx, c.row.key));
+    assert_eq!((t_all, c_all), (t1 + t2, c1));
+    let hits = call_coords(&recompute_cohort_leave_one_out_beta_binomial(&cohort, &cfg));
+    assert!(hits.contains(&(2, 0)) && hits.contains(&(15, 1)) && hits.len() == 2);
+}

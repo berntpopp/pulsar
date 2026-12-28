@@ -27,9 +27,11 @@ use crate::fmath;
 use crate::ln_gamma_lanes::{BbCell, bb_cell_lls};
 use crate::outrider_ae::{MAX_Q, RIDGE, dot};
 use crate::outrider_null::digamma;
-use crate::splicing::{logistic, solve_ridge_qxq};
+use crate::size_factors::median;
+use crate::splicing::logistic;
 use crate::splicing_ae::{BbAeFit, JunctionCounts, cell_p};
 use crate::splicing_ae_logit::LogitSpread;
+use crate::splicing_events::solve_ridge_qxq_mut;
 
 const DIM: usize = MAX_Q + 1;
 type Mat = [[f64; DIM]; DIM];
@@ -98,9 +100,10 @@ impl JunctionFit<'_> {
         // Rows of the (symmetric) inverse.
         let inverse: Vec<Coef> = (0..=q)
             .map(|c| {
+                let mut mat = info;
                 let mut unit = [0.0; DIM];
                 unit[c] = 1.0;
-                solve_ridge_qxq(info, unit, q + 1)
+                solve_ridge_qxq_mut(&mut mat, &mut unit, q + 1)
             })
             .collect();
         (latent.iter().zip(weights))
@@ -198,7 +201,7 @@ impl Refit<'_> {
     /// One Fisher-scoring step, halved until the loss falls; returns the largest change.
     fn step(&self, beta: &mut Coef, t: f64) -> f64 {
         let (q, cells) = (self.q(), self.cells(beta));
-        let info = self.info(beta, &cells, t);
+        let mut info = self.info(beta, &cells, t);
         let mut score = [0.0; DIM];
         for (&s, &(k, n, mu)) in self.rows.iter().zip(&cells) {
             let (a, b) = (mu * t, (1.0 - mu) * t);
@@ -213,7 +216,7 @@ impl Refit<'_> {
             *dst -= r * b;
         }
         score[q] += 0.5 - logistic(beta[q]);
-        let full = solve_ridge_qxq(info, score, q + 1);
+        let full = solve_ridge_qxq_mut(&mut info, &mut score, q + 1);
         let (base, mut frac) = (self.loss(beta, t), 1.0);
         for _ in 0..HALVINGS {
             let (mut trial, mut change) = (*beta, 0.0_f64);
@@ -374,13 +377,18 @@ fn held_out(
     x[..q].copy_from_slice(&latent[sample]);
     x[q] = 1.0;
     let (cells, disp) = (fit.cells(&beta), theta(ln_rho));
-    let info = fit.info(&beta, &cells, disp);
-    let var = dot(&x[..=q], &solve_ridge_qxq(info, x, q + 1)[..=q]);
+    let mut info = fit.info(&beta, &cells, disp);
+    let mut rhs = x;
+    let var = dot(
+        &x[..=q],
+        &solve_ridge_qxq_mut(&mut info, &mut rhs, q + 1)[..=q],
+    );
     let rho = (rho + mu * (1.0 - mu) * var).min(0.99);
     let reads = (junction.k[sample], junction.n[sample]);
     let mut p = cell_p(reads.0, reads.1, mu, rho);
     if p <= SCREEN_P {
-        let leverage = var * weight(reads.1, mu, disp);
+        let bg_med_n = median(&cells.iter().map(|c| c.1).collect::<Vec<_>>());
+        let leverage = var * weight(reads.1.min(bg_med_n), mu, disp);
         let logit_p = LogitSpread::fit(&cells, q + 1)
             .map_or(0.0, |spread| spread.two_sided_p(reads, mu, leverage));
         p = p.max(logit_p);

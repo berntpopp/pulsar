@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::AlignBatchSummary;
 use crate::fmath;
+use crate::quant_ase_calls::AseDispersionModel;
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
@@ -16,7 +17,7 @@ pub use crate::quant_diff::{
 use crate::quant_vcf_ase::GenePhaseCounts;
 use crate::splicing::SpliceStrand;
 use crate::splicing_ae::golden_min;
-use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
+use crate::stats::{benjamini_hochberg_fdr, ln_gamma};
 
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
@@ -215,7 +216,7 @@ impl GeneQuantIndex {
         let (jrows, vcalls) = (&summary.jaccard_rows, &summary.variant_calls);
         let ase_counts = accumulate_combined_ase(self, jrows, vcalls, &counts.ase);
         let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
-        let ase_rho = estimate_sample_ase_rho(&ase_counts);
+        let ase_model = AseDispersionModel::fit(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
         let sum_rpk: f64 = self
@@ -230,7 +231,7 @@ impl GeneQuantIndex {
             .enumerate()
             .map(|(i, g)| {
                 let (raw, (h1, h2)) = (raw_counts[i], ase_counts[i]);
-                let (ase_alt_fraction, ase_p_value) = compute_ase_binomial(h1, h2, ase_rho);
+                let (ase_alt_fraction, ase_p_value) = ase_model.frac_and_p(h1, h2);
                 let rpk = f64::from(raw) / effective_gene_len(g.exonic_length, mean_fld);
                 let cpm = if tot > 0.0 {
                     f64::from(raw) / tot * 1e6
@@ -274,10 +275,6 @@ impl GeneQuantIndex {
             return &[];
         }
         &self.chrom_bin_genes[cid][offsets[b] as usize..offsets[b + 1] as usize]
-    }
-
-    pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
-        self.lookup_junc_stranded(chrom_id, d, a, SpliceStrand::Unknown)
     }
 
     pub(crate) fn lookup_junc_stranded(
@@ -497,19 +494,6 @@ pub fn estimate_sample_ase_rho(sites: &[(u32, u32)]) -> f64 {
     fmath::exp(best).clamp(DEFAULT_ASE_RHO, MAX_ASE_RHO)
 }
 
-#[inline]
-fn compute_ase_binomial(h1: u32, h2: u32, rho: f64) -> (f64, f64) {
-    let n = h1 + h2;
-    if n == 0 {
-        return (0.5, 1.0);
-    }
-    let frac = f64::from(h1) / f64::from(n);
-    if n < MIN_ASE_DEPTH {
-        return (frac, 1.0);
-    }
-    (frac, exact_beta_binomial_two_sided_p(h1, n, 0.5, rho))
-}
-
 fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
     let tested: Vec<usize> = records
         .iter()
@@ -522,18 +506,18 @@ fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
     }
 }
 
-/// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 20
-/// [`estimate_sample_ase_rho`] cannot estimate it and returns [`DEFAULT_ASE_RHO`].
+/// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 5
+/// [`crate::quant_ase_calls::AseDispersionModel::fit`] cannot estimate it and falls back to
+/// [`DEFAULT_ASE_RHO`].
 #[must_use]
 pub fn assumed_ase_rho_warning(records: &[GeneQuantRecord]) -> Option<String> {
-    let at_depth = |min| {
-        let deep = |r: &&GeneQuantRecord| r.h1_alt_count.saturating_add(r.h2_ref_count) >= min;
-        records.iter().filter(deep).count()
-    };
-    let (tested, deep) = (at_depth(MIN_ASE_DEPTH), at_depth(MIN_RHO_EST_DEPTH));
-    (tested > 0 && deep < MIN_RHO_EST_SITES).then(|| {
+    let tested = records
+        .iter()
+        .filter(|r| r.h1_alt_count.saturating_add(r.h2_ref_count) >= MIN_ASE_DEPTH)
+        .count();
+    (tested > 0 && tested < MIN_RHO_EST_SITES).then(|| {
         format!(
-            "only {deep} of {tested} tested genes have {MIN_RHO_EST_DEPTH} or more allele-specific \
+            "only {tested} tested genes have {MIN_ASE_DEPTH} or more allele-specific \
              fragments, too few to estimate the overdispersion; ase_p_value and ase_padj_fdr assume \
              {DEFAULT_ASE_RHO} and are too small if this library varies more"
         )
@@ -633,9 +617,9 @@ mod ase_rho_tests {
             assumed_ase_rho_warning(&c.iter().copied().map(rec).collect::<Vec<_>>())
         };
         assert_eq!(warn(&[(0, 0), (2, 2)]), None, "nothing tested");
-        assert_eq!(warn(&[(10, 10); 5]), None, "estimated");
-        let shallow = [(10, 10), (10, 10), (10, 10), (10, 10), (10, 9), (2, 2)];
-        assert!(warn(&shallow).is_some_and(|w| w.starts_with("only 4 of 5 tested genes")));
+        assert_eq!(warn(&[(3, 2); 5]), None, "estimated from depth >= 5");
+        let shallow = [(10, 10), (10, 10), (10, 10), (3, 2), (2, 2)];
+        assert!(warn(&shallow).is_some_and(|w| w.starts_with("only 4 tested genes")));
     }
 
     #[test]

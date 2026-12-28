@@ -181,9 +181,7 @@ fn gavish_donoho_rank_of_gram(gram: Vec<f64>, n: usize, rows: usize) -> usize {
     // Centring removes one dimension; with fewer rows than samples the rank is the row count.
     sv.truncate(samples.saturating_sub(1).min(rows));
     let omega = gavish_donoho_omega(samples, rows);
-    let mut asc = sv.clone();
-    asc.reverse();
-    let tau = omega * median_sorted(&asc);
+    let tau = omega * median_sorted(&sv);
     sv.iter().filter(|&&v| v > tau).count()
 }
 

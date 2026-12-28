@@ -282,7 +282,7 @@ fn accumulate_best_junction_ase(
         let (h1, h2) = (r.h1_alt_count, r.h2_ref_count);
         let (cid, d, a) = (r.key.chrom_id(), r.key.donor_pos(), r.key.acceptor_pos());
         if h1 + h2 > 0
-            && let Some(g) = index.lookup_junc(cid, d, a)
+            && let Some(g) = index.lookup_junc_stranded(cid, d, a, r.key.strand())
         {
             for (is_acc, pos) in [(false, d), (true, a)] {
                 let s = by_site.entry((g, is_acc, pos)).or_insert((0, 0));
@@ -301,11 +301,66 @@ fn accumulate_best_junction_ase(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::quant::QuantTranscript;
+    use crate::splicing::{PackedJunctionKey, SpliceStrand};
     use crate::stats::student_t_two_sided_p;
 
     #[test]
     fn student_t_tail_matches_published_quantiles() {
         assert!(((student_t_two_sided_p(2.0, 400.0) - 0.046_176) / 0.046_176).abs() < 0.01);
         assert!(((student_t_two_sided_p(6.0, 400.0) - 4.4224e-9) / 4.4224e-9).abs() < 0.01);
+    }
+
+    #[test]
+    fn junction_ase_and_toxic_exon_respect_strand_on_overlapping_antisense_genes() {
+        let tx = |id: &str, strand, exons| QuantTranscript {
+            transcript_id: format!("TX_{id}"),
+            gene_id: id.into(),
+            gene_name: id.into(),
+            chrom_id: 0,
+            strand,
+            exons,
+        };
+        // Forward gene has wider flanking overlap around (1200, 5000), reverse gene is the true host.
+        let index = GeneQuantIndex::build(
+            1,
+            &[
+                tx("G_FWD", SpliceStrand::Forward, vec![(1_000, 5_300)]),
+                tx(
+                    "G_REV",
+                    SpliceStrand::Reverse,
+                    vec![(1_170, 1_200), (5_000, 5_030)],
+                ),
+            ],
+        );
+        let mk_rev = |d: u32, a: u32, sp: u32, h1: u32, h2: u32| Fraser2JaccardRow {
+            key: PackedJunctionKey::new(0, d, a, SpliceStrand::Reverse)
+                .unwrap_or(PackedJunctionKey(0)),
+            split_count: sp,
+            ambiguous_split: 0,
+            h1_alt_count: h1,
+            h2_ref_count: h2,
+            donor_split_sum: sp,
+            acceptor_split_sum: sp,
+            unsplit_donor: 0,
+            unsplit_acceptor: 0,
+            jaccard: 1.0,
+        };
+        let jrows = [
+            mk_rev(1_200, 3_000, 16, 15, 1),
+            mk_rev(3_079, 5_000, 16, 15, 1),
+            mk_rev(1_200, 5_000, 20, 2, 18),
+        ];
+        let ase = accumulate_best_junction_ase(&index, &jrows);
+        assert_eq!(
+            ase[0],
+            (0, 0),
+            "antisense forward gene must not receive ASE"
+        );
+        assert_eq!(ase[1], (17, 19), "same-strand reverse gene receives ASE");
+        let toxic = detect_toxic_exons_and_nmd(&index, &jrows, &[]);
+        assert_eq!(toxic.len(), 1);
+        assert_eq!(toxic[0].gene_id, "G_REV");
     }
 }
