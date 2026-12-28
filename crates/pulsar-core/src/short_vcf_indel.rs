@@ -274,6 +274,140 @@ pub(crate) fn record_pair_indels(
     }
 }
 
+/// Whether a gap-free read ending on either side of called indel `(anchor, ref_a, alt_a)` places
+/// `base` at `pos` (`#406`): checks both 3' (left-anchored) and 5' (right-anchored) shifted bases.
+pub(crate) fn indel_explains_base(
+    ref_seq: &[u8],
+    (anchor, ref_a, alt_a): (u32, &[u8], &[u8]),
+    pos: u32,
+    base: u8,
+) -> bool {
+    let (anchor_i, p) = (anchor as usize, pos as usize);
+    if p > anchor_i {
+        let k = p - (anchor_i + 1);
+        let ins_len = alt_a.len().saturating_sub(1);
+        let exp = if k < ins_len {
+            alt_a.get(1 + k).copied()
+        } else {
+            ref_seq.get(anchor_i + ref_a.len() + (k - ins_len)).copied()
+        };
+        if exp.is_some_and(|b| b.eq_ignore_ascii_case(&base)) {
+            return true;
+        }
+    }
+    let end_ref = anchor_i + ref_a.len();
+    if p < end_ref {
+        let back = end_ref - 1 - p;
+        let exp = if back < alt_a.len() {
+            alt_a.get(alt_a.len() - 1 - back).copied()
+        } else {
+            let shift = back - alt_a.len() + 1;
+            anchor_i
+                .checked_sub(shift)
+                .and_then(|i| ref_seq.get(i).copied())
+        };
+        if exp.is_some_and(|b| b.eq_ignore_ascii_case(&base)) {
+            return true;
+        }
+    }
+    false
+}
+
+type IndelWindow = (u32, u32, Vec<u8>, Vec<u8>);
+
+fn collect_called_indel_windows(
+    chr: &IndexedChrom,
+    records: &[ShortVcfRecord],
+) -> Vec<IndelWindow> {
+    let mut indels = Vec::new();
+    for r in records.iter().filter(|r| {
+        !r.ref_allele.is_empty() && r.gt.is_called() && !r.is_low_gq && r.alt_count >= 3
+    }) {
+        let mut push = |alt: &[u8]| {
+            let key = (r.chrom_id, r.pos_0b, r.ref_allele.clone(), alt.to_vec());
+            let last = crate::short_vcf_span::distinguishing_span(&chr.ref_seq, &key).1;
+            indels.push((r.pos_0b, last, r.ref_allele.clone(), alt.to_vec()));
+        };
+        push(&r.alt_allele);
+        if let Some(sa) = &r.second_alt {
+            push(&sa.allele);
+        }
+    }
+    indels
+}
+
+fn subtract_explained_end_counts(
+    ref_seq: &[u8],
+    near: &[IndelWindow],
+    pos: u32,
+    (end_c, counts): ([u32; 4], &mut [u32; 4]),
+) -> bool {
+    let radius = u32::try_from(MAX_SR_INDEL_LEN).unwrap_or(15);
+    let mut changed = false;
+    for (b, &ec) in end_c.iter().enumerate() {
+        if ec == 0 {
+            continue;
+        }
+        let base = b"ACGT"[b];
+        let explained = near
+            .iter()
+            .take_while(|i| i.0 <= pos.saturating_add(radius))
+            .any(|i| {
+                pos <= i.1.saturating_add(radius)
+                    && indel_explains_base(ref_seq, (i.0, &i.2, &i.3), pos, base)
+            });
+        if explained {
+            counts[b] = counts[b].saturating_sub(ec);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Drop or re-call de novo SNVs whose ALT reads are end-of-read mismatches explained by a nearby
+/// called indel (`#406`), while preserving `--vcf` target SNVs and interior-supported SNVs.
+pub(crate) fn filter_indel_shadow_snvs<I, J>(
+    chroms: &[IndexedChrom],
+    cid: usize,
+    (mut end_it, mut site_it): (std::iter::Peekable<I>, std::iter::Peekable<J>),
+    records: &mut Vec<ShortVcfRecord>,
+    rebuild: impl Fn(u32, [u32; 4], u32) -> Option<ShortVcfRecord>,
+) where
+    I: Iterator<Item = (u32, [u32; 4])>,
+    J: Iterator<Item = (u32, [u32; 4])>,
+{
+    let Some(chr) = chroms.get(cid) else { return };
+    let indels = collect_called_indel_windows(chr, records);
+    if indels.is_empty() {
+        return;
+    }
+    let radius = u32::try_from(MAX_SR_INDEL_LEN).unwrap_or(15);
+    let max_span = indels.iter().map(|i| i.1 - i.0).max().unwrap_or(0) + radius;
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records.drain(..) {
+        if !rec.ref_allele.is_empty() || rec.is_target_site {
+            out.push(rec);
+            continue;
+        }
+        let pos = rec.pos_0b;
+        while end_it.next_if(|e| e.0 < pos).is_some() {}
+        let end_c = end_it.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
+        if end_c == [0; 4] {
+            out.push(rec);
+            continue;
+        }
+        while site_it.next_if(|e| e.0 < pos).is_some() {}
+        let mut counts = site_it.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
+        let lo = indels.partition_point(|i| i.0.saturating_add(max_span) < pos);
+        if !subtract_explained_end_counts(&chr.ref_seq, &indels[lo..], pos, (end_c, &mut counts)) {
+            out.push(rec);
+        } else if let Some(rebuilt) = rebuild(pos, counts, rec.ref_count) {
+            out.push(rebuilt);
+        }
+    }
+    *records = out;
+}
+
 /// Non-destructively annotate high-specificity APOBEC / ADAR RNA-editing calls (`FILTER=RNA_EDIT`,
 /// `#382`) on de novo heterozygous SNVs on one chromosome. An edited transcript pool leaves unedited
 /// reads, so a homozygous call is a germline SNP. Never flags `--vcf` target sites, indels or

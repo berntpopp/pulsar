@@ -238,28 +238,41 @@ pub(crate) fn pick_with_blind_check(
     let Some(w) = w else {
         return (None, 0, None);
     };
+    let best_score = cands[w].0.chain_score;
+    let tied = cands
+        .iter()
+        .filter(|c| c.0.chain_score == best_score)
+        .count();
     let second = (0..cands.len())
         .filter(|&i| i != w)
         .map(|i| cands[i].0.chain_score)
         .fold(0, i32::max);
-    let win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
+    let mut win = rechain_precise(index, seq, core::mem::take(&mut cands[w]), cfg);
+    win.num_hits = u8::try_from(tied).unwrap_or(u8::MAX).max(1);
     let (span, win_qlen) = (
         Some((win.q_start, win.q_end)),
         win.q_end.saturating_sub(win.q_start),
     );
-    // (candidate, its lead in its ranking): switch path 1, else path 2 (lead 0).
-    let others: Vec<(Cand, i32)> = alts
-        .into_iter()
-        .filter_map(|a| {
-            let lead = a.score.saturating_sub(a.runner_up);
-            if !same_locus(&a.cand.0, &win) {
-                return Some((a.cand, lead));
-            }
+    // (candidate, its lead in its ranking): switch path 1, else path 2 (lead 0); deduplicate by
+    // locus so identical second-opinion proposals never double-count `num_hits` (#417).
+    let mut others: Vec<(Cand, i32)> = Vec::new();
+    for a in alts {
+        let lead = a.score.saturating_sub(a.runner_up);
+        let picked = if !same_locus(&a.cand.0, &win) {
+            Some((a.cand, lead))
+        } else {
             a.next
                 .filter(|n| lead <= NEAR_TIE && !same_locus(&n.0, &win))
                 .map(|n| (n, 0))
-        })
-        .collect();
+        };
+        if let Some((cand, ld)) = picked {
+            if let Some(prev) = others.iter_mut().find(|(p, _)| same_locus(&p.0, &cand.0)) {
+                prev.1 = prev.1.max(ld);
+            } else {
+                others.push((cand, ld));
+            }
+        }
+    }
     if others.is_empty() {
         return (Some((win, win_qlen, false)), second, span);
     }
@@ -282,7 +295,11 @@ fn arbitrate_others(
     (cfg, emit_cigar): (&AlignConfig, bool),
 ) -> Picked {
     let (mut win_pop, mut win_cost) = (None::<LongReadAlignment>, None::<u64>);
-    let (mut best, mut min_cost) = (None::<(LongReadAlignment, u32, u64, i32)>, u64::MAX);
+    let (mut best, mut min_cost, mut win_ties) = (
+        None::<(LongReadAlignment, u32, u64, i32, u8)>,
+        u64::MAX,
+        0u8,
+    );
     for (cand, lead) in others {
         let mut aln = rechain_precise(index, oriented[0], cand, cfg);
         let wc = *win_cost.get_or_insert_with(|| {
@@ -296,26 +313,33 @@ fn arbitrate_others(
             base_cost(index, oriented[usize::from(aln.is_rc)], &mut aln.clone())
         };
         min_cost = min_cost.min(c);
-        if c < wc && best.as_ref().is_none_or(|b| c < b.2) {
-            best = Some((aln, qlen, c, lead));
+        win_ties = win_ties.saturating_add(u8::from(c == wc));
+        if c < wc {
+            match &mut best {
+                Some(b) if c == b.2 => b.4 = b.4.saturating_add(1),
+                Some(b) if c > b.2 => {}
+                _ => best = Some((aln, qlen, c, lead, 1)),
+            }
         }
     }
     let Some(wc) = win_cost.filter(|_| min_cost != u64::MAX) else {
         return (Some((win, win_qlen, false)), second, span);
     };
     let gap = |d: u64| i32::try_from(d.min(MAX_EDIT_GAP)).unwrap_or(0);
-    if let Some((aln, qlen, c, lead)) = best {
+    if let Some((mut aln, qlen, c, lead, ties)) = best {
         let margin = gap(wc - c).min(lead).max(0);
         let runner_up = aln.chain_score.saturating_sub(margin);
+        aln.num_hits = ties.max(1);
         return (Some((aln, qlen, emit_cigar)), runner_up, span);
     }
     let runner_up = second.max(
         win.chain_score
             .saturating_sub(gap(min_cost.saturating_sub(wc))),
     );
-    let (out_win, ready) = win_pop
+    let (mut out_win, ready) = win_pop
         .filter(|_| emit_cigar)
         .map_or((win, false), |w_p| (w_p, true));
+    out_win.num_hits = out_win.num_hits.max(1u8.saturating_add(win_ties));
     (Some((out_win, win_qlen, ready)), runner_up, span)
 }
 
@@ -514,5 +538,62 @@ mod tests {
         .0
         .expect("dual-allele winner");
         assert_eq!((aln_var.start, ready_var), (600, true));
+    }
+
+    #[test]
+    fn duplicate_alt_proposals_at_same_locus_keep_exact_num_hits() {
+        let mut ref_seq = vec![b'C'; 1_000];
+        let read: Vec<u8> = (0..120).map(|i| b"ACGT"[(i * 7 + 3) & 3]).collect();
+        ref_seq[600..720].copy_from_slice(&read);
+        ref_seq[100..220].copy_from_slice(&read);
+        ref_seq[140] = if ref_seq[140] == b'A' { b'T' } else { b'A' };
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[],
+        );
+        let cfg = AlignConfig::default();
+        let mut cache = None;
+        let mk_alt = |runner_up| Alt {
+            cand: make_cand(600, 720, 45, false),
+            score: 45,
+            runner_up,
+            next: None,
+        };
+        // Two proposals naming the same better locus must keep `num_hits == 1`, not 2.
+        let (aln, _, _) = pick_with_blind_check(
+            &idx,
+            (&read, &mut cache),
+            vec![make_cand(100, 220, 50, false)],
+            vec![mk_alt(35), mk_alt(15)],
+            (&cfg, true),
+        )
+        .0
+        .expect("unique winner");
+        assert_eq!((aln.start, aln.num_hits), (600, 1));
+        // Two proposals tying the winner must count 2 hits total, not 3.
+        let mut tied_ref = idx.chroms[0].ref_seq.clone();
+        tied_ref[140] = read[40];
+        let tied_idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: tied_ref,
+            }],
+            &[],
+            &[],
+        );
+        let (tied_aln, _, _) = pick_with_blind_check(
+            &tied_idx,
+            (&read, &mut cache),
+            vec![make_cand(100, 220, 50, false)],
+            vec![mk_alt(35), mk_alt(15)],
+            (&cfg, true),
+        )
+        .0
+        .expect("tied winner");
+        assert_eq!((tied_aln.start, tied_aln.num_hits), (100, 2));
     }
 }

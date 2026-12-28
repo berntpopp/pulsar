@@ -129,12 +129,15 @@ fn banded_spliced_nw_with_scratch(
     s.prev_dp.resize(cols + 1, neg_inf);
     s.curr_dp.clear();
     s.curr_dp.resize(cols + 1, neg_inf);
-    s.tb.clear();
-    s.tb.resize(tb_len, 0);
+    if s.tb.len() < tb_len {
+        s.tb.resize(tb_len, 0);
+    }
+    s.tb[..b_stride].fill(0);
     s.c_los.clear();
     s.c_los.resize(rows + 1, 0);
     s.prev_dp[0] = 0;
-    for c in 1..=cols.min(band) {
+    let mut prev_hi = cols.min(band);
+    for c in 1..=prev_hi {
         (s.prev_dp[c], s.tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
     }
     for r in 1..=rows {
@@ -156,6 +159,7 @@ fn banded_spliced_nw_with_scratch(
             q: s.qm[r - 1],
             prefer_ins: r < 3 || s.qm[r - 1] != s.qm[r - 3],
             prev_lo: s.c_los[r - 1],
+            prev_hi,
             c_lo,
         };
         fill_row(
@@ -164,12 +168,14 @@ fn banded_spliced_nw_with_scratch(
             (prev_tb, row_tb),
             (&s.tm, c_hi),
         );
+        prev_hi = c_hi;
         std::mem::swap(&mut s.prev_dp, &mut s.curr_dp);
     }
     *dp_score += s.prev_dp[cols];
     let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
     if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
-        *s = NwScratch::default();
+        s.tb.clear();
+        s.tb.shrink_to(MAX_RETAINED_TB_BYTES);
     }
     ops
 }
@@ -178,6 +184,7 @@ pub(crate) struct Row {
     q: u8,
     prefer_ins: bool,
     prev_lo: usize,
+    prev_hi: usize,
     c_lo: usize,
 }
 
@@ -200,7 +207,10 @@ pub(crate) fn fill_row_body(
     let c0 = row.c_lo.max(1);
     // Previous-row ops exist for `prev_lo..prev_lo + b_stride` (`prev_lo <= c_lo` as the band
     // centre never moves left); cells past that read "not an insertion", like the bounds check.
-    let tb_end = (c_hi + 1).min(row.prev_lo + prev_tb.len()).max(c0);
+    let tb_end = (c_hi + 1)
+        .min(row.prev_lo + prev_tb.len())
+        .min(row.prev_hi + 1)
+        .max(c0);
     let ins_ops = prev_tb.get(c0.saturating_sub(row.prev_lo)..tb_end.saturating_sub(row.prev_lo));
     let row_tb = &mut row_tb[..=c_hi - row.c_lo];
     let cells = (c0..c_hi + 1, c0 - row.c_lo);
@@ -476,6 +486,29 @@ mod tests {
                     assert_eq!(s_fast, s_ref, "n={n} mm={mm} rep={rep}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn empty_inputs_and_dirty_scratch_tb_match_oracle() {
+        let mut sc = 0i32;
+        assert_eq!(banded_spliced_nw(b"", b"ACGT", &mut sc), vec![2, 2, 2, 2]);
+        assert_eq!(sc, -12);
+        sc = 0;
+        assert_eq!(banded_spliced_nw(b"ACG", b"", &mut sc), vec![1, 1, 1]);
+        assert_eq!(sc, -10);
+        // Pre-fill scratch traceback buffer with 0xFF garbage to prove no stale cell is read.
+        let mut s = NwScratch {
+            tb: vec![0xFF; 1 << 18],
+            ..Default::default()
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        for i in 0..40 {
+            let (read, tgt) = fuzz_case(&mut rng, i);
+            let (mut s_got, mut s_ref) = (0, 0);
+            let got = banded_spliced_nw_with_scratch(&read, &tgt, &mut s_got, &mut s);
+            let want = per_cell(&read, &tgt, &mut s_ref);
+            assert_eq!((got, s_got), (want, s_ref), "dirty scratch case {i}");
         }
     }
 

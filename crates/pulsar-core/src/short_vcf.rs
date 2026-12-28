@@ -4,7 +4,8 @@ use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::short_vcf_genotype::build_indel_site;
 use crate::short_vcf_indel::{
-    MateIndels, SrIndelKey, extract_mate_indels, flag_chrom_rna_editing, record_pair_indels,
+    MateIndels, SrIndelKey, extract_mate_indels, filter_indel_shadow_snvs, flag_chrom_rna_editing,
+    record_pair_indels,
 };
 use crate::short_vcf_span::{
     Carriers, MateEvidence, SpanDelta, SpanningDepth, TrustedSpans, indel_ref_depth,
@@ -129,6 +130,8 @@ impl ShortVcfRecord {
 fn base_to_idx(b: u8) -> Option<usize> {
     b"ACGT".iter().position(|&c| c == b.to_ascii_uppercase())
 }
+/// `(pos, 2-bit base, Phred)` observations of one mate.
+type MateBases<'a> = &'a [(u32, u8, u8)];
 /// One pair for [`ShortReadVcfAccumulator::observe_pairs`]: `(m1, m2)`, `(r1, r2)`, `(q1, q2)`.
 pub type VcfPairObs<'a> = (
     (Option<&'a MateAlignment>, Option<&'a MateAlignment>),
@@ -144,6 +147,8 @@ pub struct ShortReadVcfAccumulator {
     uncovered_targets: bool,
     /// HQ counts of non-reference bases only (ref slot stays `0`), so size tracks alt sites, not covered bp.
     site_counts: PosSums<[u32; 4]>,
+    /// Subset of `site_counts` from indel-explaining read ends (`#406`), subtracted only near called indels.
+    end_site_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
     ref_deltas: PosSums<i32>,
     /// Fragments that can tell REF from an indel, by position (see [`crate::short_vcf_span`]).
@@ -162,13 +167,8 @@ impl ShortReadVcfAccumulator {
     #[must_use]
     pub fn with_config(cfg: &ShortVcfConfig) -> Self {
         Self {
-            target_sites: Vec::new(),
-            uncovered_targets: false,
-            site_counts: PosSums::default(),
-            ref_deltas: PosSums::default(),
-            span_deltas: PosSums::default(),
-            indel_counts: BTreeMap::new(),
             cfg: *cfg,
+            ..Self::default()
         }
     }
     /// Construct an accumulator pre-registering target panel `snps` for uniform cohort genotyping.
@@ -242,7 +242,7 @@ impl ShortReadVcfAccumulator {
             indels,
             chr,
         };
-        self.count_indel_evidence([
+        let tails = self.count_indel_evidence([
             evidence(m1, s1, &indels[0], chr1),
             evidence(m2, s2, &indels[1], chr2),
         ]);
@@ -251,40 +251,65 @@ impl ShortReadVcfAccumulator {
             && !s2.is_empty()
             && s1[0].0 <= s2[n2 - 1].0
             && s2[0].0 <= s1[n1 - 1].0;
-        if !overlap {
-            self.count_mate_bases(cid1, ref1, s1);
-            self.count_mate_bases(cid2, ref2, s2);
-            return;
+        if overlap {
+            self.count_overlap_bases(cid1, ref1, [s1, s2], tails);
+        } else {
+            self.count_mate_bases(cid1, ref1, s1, tails[0]);
+            self.count_mate_bases(cid2, ref2, s2, tails[1]);
         }
+    }
+    fn count_overlap_bases(
+        &mut self,
+        cid: u8,
+        ref_seq: &[u8],
+        [s1, s2]: [MateBases<'_>; 2],
+        tails: [(u32, u32); 2],
+    ) {
+        let in_tail = |t: (u32, u32), p: u32| p < t.0 || p >= t.1;
         let (mut i, mut j, mut run) = (0usize, 0usize, None);
-        while i < n1 || j < n2 {
-            if j == n2 || (i < n1 && s1[i].0 < s2[j].0) {
-                self.count_base_ref(cid1, ref1, (s1[i].0, s1[i].1), &mut run);
+        while i < s1.len() || j < s2.len() {
+            if j == s2.len() || (i < s1.len() && s1[i].0 < s2[j].0) {
+                let p = s1[i].0;
+                self.count_base_ref(cid, ref_seq, (p, s1[i].1, in_tail(tails[0], p)), &mut run);
                 i += 1;
-            } else if i == n1 || s2[j].0 < s1[i].0 {
-                self.count_base_ref(cid1, ref1, (s2[j].0, s2[j].1), &mut run);
+            } else if i == s1.len() || s2[j].0 < s1[i].0 {
+                let p = s2[j].0;
+                self.count_base_ref(cid, ref_seq, (p, s2[j].1, in_tail(tails[1], p)), &mut run);
                 j += 1;
             } else {
+                let p = s1[i].0;
                 if let Some(base) = mate_consensus((s1[i].1, s1[i].2), (s2[j].1, s2[j].2)) {
-                    self.count_base_ref(cid1, ref1, (s1[i].0, base), &mut run);
+                    let is_end = if s1[i].1 == s2[j].1 {
+                        in_tail(tails[0], p) && in_tail(tails[1], p)
+                    } else {
+                        in_tail(tails[usize::from(s1[i].1 != base)], p)
+                    };
+                    self.count_base_ref(cid, ref_seq, (p, base, is_end), &mut run);
                 }
                 (i, j) = (i + 1, j + 1);
             }
         }
-        self.flush_run(cid1, run);
+        self.flush_run(cid, run);
     }
     /// Count the fragment's indels, and where it can tell REF from one.
-    fn count_indel_evidence(&mut self, mates: [MateEvidence<'_>; 2]) {
-        let spans = TrustedSpans::of_pair(mates);
-        for (cid, frag) in &spans {
-            frag.add_to(*cid, &mut self.span_deltas);
+    fn count_indel_evidence(&mut self, mates: [MateEvidence<'_>; 2]) -> [(u32, u32); 2] {
+        let (spans, tails) = TrustedSpans::of_pair(mates);
+        for (cid, f) in &spans {
+            f.add_to(*cid, &mut self.span_deltas);
         }
         record_pair_indels(&mut self.indel_counts, &mates, &spans);
+        tails
     }
-    fn count_mate_bases(&mut self, cid: u8, ref_seq: &[u8], bases: &[(u32, u8, u8)]) {
+    fn count_mate_bases(
+        &mut self,
+        cid: u8,
+        ref_seq: &[u8],
+        bases: MateBases<'_>,
+        tail: (u32, u32),
+    ) {
         let mut run = None;
-        for &(pos, b, _) in bases {
-            self.count_base_ref(cid, ref_seq, (pos, b), &mut run);
+        for &(p, b, _) in bases {
+            self.count_base_ref(cid, ref_seq, (p, b, p < tail.0 || p >= tail.1), &mut run);
         }
         self.flush_run(cid, run);
     }
@@ -325,7 +350,7 @@ impl ShortReadVcfAccumulator {
         &mut self,
         cid: u8,
         ref_seq: &[u8],
-        (pos, base): (u32, u8),
+        (pos, base, is_end): (u32, u8, bool),
         run: &mut Option<(u32, u32)>,
     ) {
         const BASES: [u8; 4] = *b"ACGT";
@@ -336,6 +361,9 @@ impl ShortReadVcfAccumulator {
             let mut one = [0; 4];
             one[usize::from(base)] = 1;
             self.site_counts.add((cid, pos), one);
+            if is_end {
+                self.end_site_counts.add((cid, pos), one);
+            }
             return;
         }
         match run {
@@ -368,11 +396,13 @@ impl ShortReadVcfAccumulator {
             }
         }
         self.site_counts.merge(&other.site_counts);
+        self.end_site_counts.merge(&other.end_site_counts);
         self.ref_deltas.merge(&other.ref_deltas);
         self.span_deltas.merge(&other.span_deltas);
-        for (k, carriers) in other.indel_counts {
-            self.indel_counts.entry(k).or_default().merge(carriers);
-        }
+        other
+            .indel_counts
+            .into_iter()
+            .for_each(|(k, c)| self.indel_counts.entry(k).or_default().merge(c));
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
     #[must_use]
@@ -459,9 +489,24 @@ impl ShortReadVcfAccumulator {
                 let seq = chroms.get(cid).map_or(&[][..], |c| c.ref_seq.as_slice());
                 let coverage = ref_depth + counts.iter().copied().map(i64::from).sum::<i64>();
                 let ref_c = indel_ref_depth(&mut spanning, seq, &keys);
-                out.extend(build_indel_site(&keys, ref_c, coverage, cfg));
+                out.extend(build_indel_site(&keys, ref_c, (seq, coverage), cfg));
             }
         }
+        filter_indel_shadow_snvs(
+            chroms,
+            cid,
+            (
+                self.end_site_counts.chrom_iter(cid).peekable(),
+                self.site_counts.chrom_iter(cid).peekable(),
+            ),
+            &mut out,
+            |pos, mut counts, ref_count| {
+                if let Some(i) = ref_idx(chroms, (c8, pos)) {
+                    counts[i] = ref_count;
+                }
+                build_denovo_record(chroms, (c8, pos), counts, cfg)
+            },
+        );
         if let Some(chr) = chroms.get(cid) {
             flag_chrom_rna_editing(chr, &mut out);
         }
@@ -506,6 +551,9 @@ impl ShortReadVcfAccumulator {
         for (s_idx, sp) in spans.iter().enumerate() {
             let mut g_pos = sp.start;
             while g_pos < sp.end && r_pos < r_end && count < MAX_PACKED_READ_LEN {
+                while ind_idx < n_ind && usize::from(indels[ind_idx].0) < r_pos {
+                    ind_idx += 1;
+                }
                 if ind_idx < n_ind && r_pos == usize::from(indels[ind_idx].0) {
                     let delta = indels[ind_idx].1;
                     let len = u32::from(delta.unsigned_abs());

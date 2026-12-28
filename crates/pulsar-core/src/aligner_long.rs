@@ -55,6 +55,8 @@ pub struct LongReadAlignment {
     pub q_start: u32,
     pub q_end: u32,
     pub mapq: u8,
+    /// Number of equally good candidate loci (`NH:i` in SAM; `>= 1`).
+    pub num_hits: u8,
     pub chain_score: i32,
     pub dp_score: i32,
     pub nm: u32,
@@ -76,6 +78,7 @@ impl Default for LongReadAlignment {
             q_start: 0,
             q_end: 0,
             mapq: 60,
+            num_hits: 1,
             chain_score: 0,
             dp_score: 0,
             nm: 0,
@@ -336,6 +339,7 @@ fn finalize_best_long_cand(
     let Some(win) = best else { return };
     win.mapq =
         u8::try_from(((win.chain_score - second_score).max(0) * 2).clamp(0, 60)).unwrap_or(60);
+    win.num_hits = win.num_hits.max(1 + u8::from(win.mapq == 0));
     let Some(chr) = index.chroms.get(usize::from(win.chrom_id)) else {
         return;
     };
@@ -475,10 +479,12 @@ fn needs_seed_rescue(hits: &[OrientedSeedHit], seq: &[u8]) -> bool {
         return false;
     }
     let (r0, re) = poly_tail_bounds(seq);
+    let max_r = u32::try_from(seq.len().saturating_sub(SYNCMER_K)).unwrap_or(0);
     let (mut mask, mut has_5p, mut has_3p) = (0u64, false, false);
     for h in hits {
-        let r = h.anchor.r_pos as usize;
-        mask |= 1u64 << ((h.anchor.r_pos >> 5) & 63);
+        let r_fwd = [h.anchor.r_pos, max_r.saturating_sub(h.anchor.r_pos)][usize::from(h.is_rc)];
+        let r = r_fwd as usize;
+        mask |= 1u64 << ((r_fwd >> 5) & 63);
         has_5p |= r < r0 + 220;
         has_3p |= r + 220 >= re;
     }
@@ -621,7 +627,7 @@ fn thin_collinear_anchors(anchors: &mut Vec<LongAnchor>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LongAnchor, tidy_locus_anchors};
+    use super::{LongAnchor, OrientedSeedHit, needs_seed_rescue, tidy_locus_anchors};
     #[test]
     fn dedup_locus_anchors_merges_is_vwin_flag() {
         let h = |is_vwin| LongAnchor {
@@ -633,5 +639,29 @@ mod tests {
         let mut out = vec![h(false), h(true)];
         tidy_locus_anchors(&mut out);
         assert_eq!((out.len(), out[0].is_vwin), (1, true));
+    }
+
+    #[test]
+    fn needs_seed_rescue_uses_forward_coords_for_rc_poly_a_reads() {
+        // 1000-bp read with a 250-bp 3' poly(A) tail -> forward non-tail bounds are (0, 750).
+        let mut seq = vec![b'C'; 750];
+        seq.extend_from_slice(&[b'A'; 250]);
+        let max_r = u32::try_from(seq.len() - crate::seq::SYNCMER_K).unwrap_or(0);
+        let rc_hit = |fwd_r: u32| OrientedSeedHit {
+            chrom_id: 0,
+            is_rc: true,
+            anchor: LongAnchor {
+                r_pos: max_r - fwd_r,
+                g_pos: 1000 + fwd_r,
+                is_vwin: false,
+                len: 21,
+            },
+        };
+        // RC hits spanning both forward ends (50, 250, 450, 650) need no rescue.
+        let full: Vec<_> = [50, 250, 450, 650].into_iter().map(rc_hit).collect();
+        assert!(!needs_seed_rescue(&full, &seq));
+        // RC hits missing the forward 5' end (all >= 300) MUST trigger rescue.
+        let miss_5p: Vec<_> = [300, 400, 500, 650].into_iter().map(rc_hit).collect();
+        assert!(needs_seed_rescue(&miss_5p, &seq));
     }
 }

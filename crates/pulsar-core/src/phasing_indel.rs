@@ -302,19 +302,24 @@ fn extract_normalized_indel(
         return None;
     }
     let anchor_pos = r_s + lcp - 1;
-    let indel_bases = if r_core.is_empty() { q_core } else { r_core };
-    if !allow_homopolymer && is_homopolymer_context(ref_seq, anchor_pos, indel_bases) {
-        return None;
-    }
     let anchor_base = ref_seq[anchor_pos].to_ascii_uppercase();
     let mut ref_allele = vec![anchor_base];
     ref_allele.extend(r_core.iter().map(u8::to_ascii_uppercase));
     let mut alt_allele = vec![anchor_base];
     alt_allele.extend(q_core.iter().map(u8::to_ascii_uppercase));
-    #[expect(clippy::cast_possible_truncation, reason = "anchor_pos < 4Gbp")]
+    let (norm_pos, ref_allele, alt_allele) =
+        crate::short_vcf_indel::left_normalize_indel(ref_seq, anchor_pos, ref_allele, alt_allele)?;
+    let indel_bases = if ref_allele.len() > alt_allele.len() {
+        &ref_allele[1..]
+    } else {
+        &alt_allele[1..]
+    };
+    if !allow_homopolymer && is_homopolymer_context(ref_seq, norm_pos as usize, indel_bases) {
+        return None;
+    }
     Some(IndelKey {
         chrom_id,
-        pos_0b: anchor_pos as u32,
+        pos_0b: norm_pos,
         ref_allele,
         alt_allele,
     })

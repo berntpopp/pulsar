@@ -98,26 +98,39 @@ impl MateEvidence<'_> {
         self.bases.iter().filter(odd).nth(1).is_some()
     }
 
-    /// First and one-past-last trusted position.
-    fn trusted_range(&self) -> Option<(u32, u32)> {
-        let chr = self.chr?;
-        let (first, last) = (self.bases.first()?.0, self.bases.last()?.0);
+    /// First and one-past-last trusted position, plus `(tail_lo, tail_hi)` bounds outside which
+    /// non-reference bases sit in an indel-explaining read end (`pos < tail_lo || pos >= tail_hi`).
+    fn trusted_range_and_tails(&self) -> (Option<(u32, u32)>, (u32, u32)) {
+        let Some(chr) = self.chr else {
+            return (None, (0, u32::MAX));
+        };
+        let (Some(first), Some(last)) = (self.bases.first(), self.bases.last()) else {
+            return (None, (0, u32::MAX));
+        };
         let (mut lo, mut hi) = (
-            first.saturating_add(MARGIN),
-            (last + 1).saturating_sub(MARGIN - 1),
+            first.0.saturating_add(MARGIN),
+            (last.0 + 1).saturating_sub(MARGIN - 1),
         );
+        let (mut tail_lo, mut tail_hi) = (0u32, u32::MAX);
         let odd = |b: &&(u32, u8, u8)| !is_known_base(chr, b.0, b.1);
         if self.bases.iter().any(|b| odd(&b)) {
             let tract = Tract::new(self, chr);
             let mut odd_bases = self.bases.iter().filter(odd);
             if let Some(m) = odd_bases.clone().find(|m| tract.fits_an_indel(m.0, 1)) {
                 hi = hi.min(m.0);
+                tail_hi = m.0;
             }
             if let Some(m) = odd_bases.rfind(|m| tract.fits_an_indel(m.0, -1)) {
                 lo = lo.max(m.0 + 2); // the anchor is the last base that must be REF
+                tail_lo = m.0 + 1;
             }
         }
-        (lo < hi).then_some((lo, hi))
+        ((lo < hi).then_some((lo, hi)), (tail_lo, tail_hi))
+    }
+
+    #[cfg(test)]
+    fn trusted_range(&self) -> Option<(u32, u32)> {
+        self.trusted_range_and_tails().0
     }
 }
 
@@ -206,18 +219,22 @@ fn is_known_base(chr: &IndexedChrom, pos: u32, base: u8) -> bool {
     is(chr.ref_seq.get(p).copied()) || is(chr.alt_base_at(p)) || is(alt2())
 }
 
+/// Trusted blocks per mate contig and each mate's indel-explaining read-end bounds.
+pub(crate) type PairSpans = ([(u8, TrustedSpans); 2], [(u32, u32); 2]);
+
 impl TrustedSpans {
-    /// Trusted blocks of a fragment, per contig of its mates.
-    pub(crate) fn of_pair(mates: [MateEvidence<'_>; 2]) -> [(u8, Self); 2] {
+    /// Trusted blocks of a fragment per contig, plus each mate's indel-explaining read-end bounds.
+    pub(crate) fn of_pair(mates: [MateEvidence<'_>; 2]) -> PairSpans {
         let mut out = mates.map(|m| (m.mate.map_or(0, |a| a.chrom_id), Self::default()));
-        let [r1, r2] = mates.map(|m| m.trusted_range());
+        let [(r1, t1), (r2, t2)] = mates.map(|m| m.trusted_range_and_tails());
+        let tails = [t1, t2];
         let (Some(a), Some(b), true) = (r1, r2, out[0].0 == out[1].0) else {
             for ((m, r), (_, frag)) in mates.iter().zip([r1, r2]).zip(&mut out) {
                 if let Some(r) = r {
                     m.push_to(frag, r);
                 }
             }
-            return out;
+            return (out, tails);
         };
         let [m1, m2] = &mates;
         let ((m1, a), (m2, mut b)) = if a <= b {
@@ -237,7 +254,7 @@ impl TrustedSpans {
         if joint >= MIN_JOINT {
             frag.coalesce();
         }
-        out
+        (out, tails)
     }
 
     fn push(&mut self, start: u32, end: u32, is_last: bool) {

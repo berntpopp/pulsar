@@ -449,3 +449,48 @@ fn slips_in_a_homopolymer_made_by_alt_are_not_a_second_haplotype() {
     let is_het = |v: &DiscoveredRnaVariant| v.class == VariantClass::GermlineHet && v.ref_count < 5;
     assert!(got.as_ref().is_some_and(is_het), "{got:?}");
 }
+
+/// Issue #412: an ONT het SNV opposite a 1-bp deletion in a 6-bp homopolymer is confirmed `0/1`
+/// and phased when linked to a neighboring het SNV, whereas a true `1/1` SNV with unphased 30%
+/// homopolymer slip errors stays `1/1`.
+#[test]
+fn ont_het_snv_opposite_homopolymer_deletion_is_phased_het_while_hom_stays_hom() {
+    let mut rng = ChaCha8Rng::seed_from_u64(412);
+    let mut genome: Vec<u8> = (0..21_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    // Ref: ...GT AAA C AA TG... (no 4-bp ref homopolymer; ALT C>A makes 6-bp AAAAAA homopolymer!).
+    genome[10_690..10_712].copy_from_slice(b"GTCATGTAAACAATGGTCGTAC");
+    // Neighboring confident het SNP at 10_500 (C>G).
+    genome[10_500] = b'C';
+    let index = idx(&genome, &[], SpliceStrand::Forward);
+    let run = |phased_del: bool| {
+        let mut r_rng = ChaCha8Rng::seed_from_u64(4120);
+        let reads: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                let is_h1 = i % 2 == 0;
+                let lost_a = if phased_del { !is_h1 } else { i % 10 < 3 };
+                let mut seq = genome[LOCUS.start..10_697].to_vec();
+                if is_h1 {
+                    seq[10_500 - LOCUS.start] = b'G';
+                }
+                seq.extend_from_slice(if lost_a { b"AAAAA" } else { b"AAAAAA" });
+                seq.extend_from_slice(&genome[10_703..LOCUS.end]);
+                noisy(&mut r_rng, &seq, 15)
+            })
+            .collect();
+        let (_, mut alns) =
+            align_long_batch_with_cigar(&index, &reads, &AlignConfig::default(), true);
+        phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default())
+    };
+    let rep_het = run(true);
+    let hp_het = rep_het.variants.iter().find(|v| v.pos_0b == 10_700);
+    assert!(
+        hp_het.is_some_and(|v| v.class == VariantClass::GermlineHet && v.phase_set_1b.is_some()),
+        "phased het SNV opposite 6-bp homopolymer deletion must be called phased 0/1: {hp_het:?}"
+    );
+    let rep_hom = run(false);
+    let hp_hom = rep_hom.variants.iter().find(|v| v.pos_0b == 10_700);
+    assert!(
+        hp_hom.is_some_and(|v| v.class == VariantClass::GermlineHomAlt),
+        "true 1/1 SNV with unphased 30% homopolymer slips must stay 1/1: {hp_hom:?}"
+    );
+}

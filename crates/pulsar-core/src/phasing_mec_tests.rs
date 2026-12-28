@@ -182,3 +182,191 @@ fn exclusion_reads_match_a_full_scan() {
     }
     assert!(seen.iter().all(|&n| n > 1_000), "{seen:?}");
 }
+
+#[test]
+fn reconcile_phase_sets_drops_singleton_and_refreshes_remaining_spans() {
+    use crate::phasing::reconcile_phase_sets;
+    let mk = |pos_0b, ps| DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b,
+        ref_base: b'A',
+        alt_base: b'G',
+        ref_count: 10,
+        alt_count: 10,
+        depth: 20,
+        af: 0.5,
+        gq: 60,
+        strand: SpliceStrand::Forward,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: Some(ps),
+        alt_on_hap1: true,
+        linkage_r2: 1.0,
+    };
+    let mk_ps = |phase_set_1b, end_pos_1b, genomic_span_bp, num_snps| PhaseSetSummary {
+        phase_set_1b,
+        end_pos_1b,
+        genomic_span_bp,
+        num_snps,
+        ..Default::default()
+    };
+    let mut vars = vec![mk(200, 101), mk(500, 501), mk(600, 501)];
+    let mut ps = vec![mk_ps(101, 201, 101, 2), mk_ps(501, 901, 401, 3)];
+    reconcile_phase_sets(&mut vars, &mut Vec::new(), &mut ps);
+    assert_eq!(ps.len(), 1);
+    assert_eq!(
+        (
+            ps[0].phase_set_1b,
+            ps[0].num_snps,
+            ps[0].end_pos_1b,
+            ps[0].genomic_span_bp
+        ),
+        (501, 2, 601, 101)
+    );
+    assert_eq!((vars[0].phase_set_1b, vars[0].alt_on_hap1), (None, false));
+    assert_eq!(vars[1].phase_set_1b, Some(501));
+    let mut tags = vec![
+        Some((101, HaplotypeTag::AltH1)),
+        Some((501, HaplotypeTag::RefH2)),
+    ];
+    let mut alns = vec![
+        Some(LongReadAlignment::default()),
+        Some(LongReadAlignment::default()),
+    ];
+    prune_unlinked_read_tags(&ps, &mut tags, &mut alns);
+    assert_eq!(tags, [None, Some((501, HaplotypeTag::RefH2))]);
+    let hp = |a: &Option<LongReadAlignment>| a.as_ref().map(|x| (x.haplotype, x.phase_set));
+    assert_eq!(hp(&alns[0]), Some((HaplotypeTag::Unknown, 0)));
+    assert_eq!(hp(&alns[1]), Some((HaplotypeTag::RefH2, 501)));
+}
+
+#[test]
+fn indexed_asj_exclusion_counts_match_full_scan() {
+    let mk_aln = |start: u32, end: u32, juncs: &[(u32, u32)]| LongReadAlignment {
+        start,
+        end,
+        spans: if juncs.is_empty() {
+            vec![AlignedSpan::new(
+                start,
+                end,
+                u16::try_from(end - start).unwrap_or(0),
+            )]
+        } else {
+            let (d, a) = juncs[0];
+            vec![AlignedSpan::new(start, d, 50), AlignedSpan::new(a, end, 50)]
+        },
+        junctions: juncs
+            .iter()
+            .map(|&(d, a)| CandidateJunction::new(d, a, 50, 50, SpliceStrand::Forward))
+            .collect(),
+        ..Default::default()
+    };
+    let alns = vec![
+        Some(mk_aln(10, 80, &[])),
+        Some(mk_aln(100, 350, &[(150, 250)])),
+        Some(mk_aln(100, 350, &[])),
+        Some(mk_aln(120, 350, &[(150, 250)])),
+        Some(mk_aln(260, 400, &[])),
+    ];
+    let tags = vec![
+        Some((101, HaplotypeTag::AltH1)),
+        Some((101, HaplotypeTag::AltH1)),
+        Some((101, HaplotypeTag::RefH2)),
+        Some((101, HaplotypeTag::AltH1)),
+        Some((101, HaplotypeTag::RefH2)),
+    ];
+    let vars = vec![DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b: 100,
+        ref_base: b'A',
+        alt_base: b'G',
+        ref_count: 2,
+        alt_count: 3,
+        depth: 5,
+        af: 0.6,
+        gq: 30,
+        strand: SpliceStrand::Forward,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: Some(101),
+        alt_on_hap1: true,
+        linkage_r2: 1.0,
+    }];
+    let rows = compute_asj_table(&vars, &tags, &alns);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].h1_inc,
+            rows[0].h1_exc,
+            rows[0].h2_inc,
+            rows[0].h2_exc
+        ),
+        (2, 0, 0, 1)
+    );
+}
+
+/// Issue #403: a 2-SNP transition phase set containing a strand-known non-editing partner (e.g.
+/// `G>A` + `C>T` on `+` strand, or `G>A` + `C>T` on `-` strand) and high-GQ ASE-skewed minor-hap
+/// hets (`AF=0.27`, `GQ>=30`) must remain phased `GermlineHet`, while coupled same-strand `A>G`
+/// editing pairs still classify as `RnaEditAtoI`.
+#[test]
+fn non_edit_two_snp_phase_set_and_ase_skewed_het_survive_editing_filter() {
+    use crate::aligner::{IndexContig, VariantSplicedIndex};
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: vec![b'C'; 4_000],
+        }],
+        &[],
+        &[],
+    );
+    let mk = |pos_0b, (ref_base, alt_base), (ref_count, alt_count), strand| DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b,
+        ref_base,
+        alt_base,
+        ref_count,
+        alt_count,
+        depth: ref_count + alt_count,
+        af: f64::from(alt_count) / f64::from(ref_count + alt_count),
+        gq: 99,
+        strand,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    };
+    let mut vars = vec![
+        // `+` strand 2-SNP block: non-editing G>A + C>T (AF=0.73), plus ASE minor-hap G>A (0.27)
+        mk(100, (b'G', b'A'), (27, 73), SpliceStrand::Forward),
+        mk(200, (b'C', b'T'), (27, 73), SpliceStrand::Forward),
+        mk(300, (b'G', b'A'), (73, 27), SpliceStrand::Forward),
+        // `-` strand 2-SNP block: G>A (C-to-U on `-`) + non-editing C>T
+        mk(1_100, (b'G', b'A'), (30, 70), SpliceStrand::Reverse),
+        mk(1_200, (b'C', b'T'), (30, 70), SpliceStrand::Reverse),
+        // `+` strand coupled A>G + A>G editing pair (no non-editing partner -> still RnaEditAtoI)
+        mk(2_100, (b'A', b'G'), (40, 40), SpliceStrand::Forward),
+        mk(2_200, (b'A', b'G'), (40, 40), SpliceStrand::Forward),
+    ];
+    let mut read_obs = Vec::new();
+    for i in 0..100 {
+        let h2 = i < 73;
+        read_obs.push(vec![(0, h2), (1, h2), (2, !h2)]);
+    }
+    for i in 0..100 {
+        let h2 = i < 70;
+        read_obs.push(vec![(3, h2), (4, h2)]);
+    }
+    for i in 0..80 {
+        let ed = i < 40;
+        read_obs.push(vec![(5, ed), (6, ed)]);
+    }
+    let (ps, _) = solve_phase_sets_and_tag_reads(&idx, read_obs.len(), &mut vars, &read_obs);
+    for i in [0, 1, 2, 3, 4] {
+        assert_eq!(vars[i].class, VariantClass::GermlineHet, "var {i}");
+        assert!(vars[i].phase_set_1b.is_some(), "var {i} unphased");
+    }
+    assert_eq!(vars[0].phase_set_1b, vars[2].phase_set_1b);
+    assert_eq!(vars[3].phase_set_1b, vars[4].phase_set_1b);
+    assert_eq!(vars[5].class, VariantClass::RnaEditAtoI);
+    assert_eq!(vars[6].class, VariantClass::RnaEditAtoI);
+    assert_eq!(ps.len(), 2);
+}

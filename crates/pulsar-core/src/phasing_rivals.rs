@@ -50,9 +50,11 @@ pub(crate) struct Rivals {
     splice_sites: BTreeSet<u32>,
     /// Windows that differ from ALT although their reads show it: other variants or read errors.
     alt_windows: Vec<Vec<u8>>,
-    /// Windows that do not show ALT, or that also fit an allele of another length, and if their
-    /// reads count as ALT reads.
-    windows: Vec<(Vec<u8>, bool)>,
+    /// Windows that do not show ALT, or that also fit an allele of another length, with whether
+    /// their read counts as ALT and its read index (`u32::MAX` when untracked).
+    windows: Vec<(Vec<u8>, bool, u32)>,
+    /// Read indices showing ALT at an SNV site (for phase-aware homopolymer-slip resolution, `#412`).
+    alt_reads: Vec<u32>,
     /// Reads equal to ALT.
     exact_alt: u32,
     /// Length differences to ALT of at least [`MIN_LENGTH_DIFF`].
@@ -73,6 +75,9 @@ struct Repeated {
     run: u32,
 }
 
+/// `(alt_read_ids, slip_read_ids)` at a candidate homozygous site with a recurring slip.
+pub(crate) type SlipPhaseReads = (Vec<u32>, Vec<u32>);
+
 /// Reads of the best supported kinds of [`Rivals`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RivalCounts {
@@ -91,6 +96,7 @@ impl Rivals {
         self.splice_sites.extend(part.splice_sites);
         self.novel.extend(part.novel);
         self.windows.extend(part.windows);
+        self.alt_reads.extend(part.alt_reads);
         self.alt_windows.extend(part.alt_windows);
         self.exact_alt += part.exact_alt;
         self.lengths.extend(part.lengths);
@@ -112,14 +118,30 @@ impl Rivals {
         self.alt_windows.push(seq.to_ascii_uppercase());
     }
 
+    pub(crate) fn add_alt_read(&mut self, read_id: u32) {
+        self.alt_reads.push(read_id);
+    }
+
     /// A read that does not show ALT, or shows an allele of another length that is `as_alt` near
     /// enough to count as ALT.
-    pub(crate) fn add_window(&mut self, seq: &[u8], alt_len: usize, as_alt: bool) {
-        self.windows.push((seq.to_ascii_uppercase(), as_alt));
+    pub(crate) fn add_window_read(
+        &mut self,
+        seq: &[u8],
+        alt_len: usize,
+        as_alt: bool,
+        read_id: u32,
+    ) {
+        self.windows
+            .push((seq.to_ascii_uppercase(), as_alt, read_id));
         if seq.len().abs_diff(alt_len) >= MIN_LENGTH_DIFF {
             let len = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
             self.lengths.push(len(seq.len()) - len(alt_len));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_window(&mut self, seq: &[u8], alt_len: usize, as_alt: bool) {
+        self.add_window_read(seq, alt_len, as_alt, u32::MAX);
     }
 
     pub(crate) fn add_bypass(&mut self, bypass: Option<Bypass>) {
@@ -133,7 +155,16 @@ impl Rivals {
     }
 
     /// `alt`: the window of the ALT allele.
-    pub(crate) fn counts(mut self, alt: &[u8]) -> RivalCounts {
+    pub(crate) fn counts(self, alt: &[u8]) -> RivalCounts {
+        self.counts_with_slip_reads(alt).0
+    }
+
+    /// Like [`Self::counts`], also returning `(alt_read_ids, slip_read_ids)` when a recurring slip
+    /// sequence is present (used to phase-confirm ONT het SNVs opposite homopolymer deletions, `#412`).
+    pub(crate) fn counts_with_slip_reads(
+        mut self,
+        alt: &[u8],
+    ) -> (RivalCounts, Option<SlipPhaseReads>) {
         for &(d, a) in &self.novel {
             let is_shared = [d, a].iter().any(|p| self.splice_sites.contains(p));
             let kind = if is_shared {
@@ -143,9 +174,9 @@ impl Rivals {
             };
             kind.push(i64::from(d));
         }
-        let [slip, sequence] = self.repeated_sequences(alt);
+        let ([slip, sequence], slip_reads) = self.repeated_sequences(alt);
         let place = |_: i64| SAME_PLACE;
-        RivalCounts {
+        let counts = RivalCounts {
             slip,
             sequence,
             // Read errors change the length of a long insertion as well.
@@ -153,14 +184,15 @@ impl Rivals {
             gap: largest_cluster(self.gaps, place),
             splice: largest_cluster(self.splices, place),
             clip: largest_cluster(self.clips, place),
-        }
+        };
+        (counts, slip_reads)
     }
 }
 
 impl Rivals {
     /// The [`RivalCounts::slip`] and [`RivalCounts::sequence`] of the windows. The ALT haplotype is
     /// what most ALT reads show, with its other variants next to the site.
-    fn repeated_sequences(&mut self, alt: &[u8]) -> [Repeated; 2] {
+    fn repeated_sequences(&mut self, alt: &[u8]) -> ([Repeated; 2], Option<SlipPhaseReads>) {
         self.alt_windows.sort_unstable();
         let top = most_frequent(self.alt_windows.chunk_by(|a, b| a == b));
         let top = top.filter(|t| count(t.len()) > self.exact_alt);
@@ -171,37 +203,47 @@ impl Rivals {
             let runs = runs.filter(|r| r.len() > 1);
             runs.filter(move |r| is_slip(&r[0].0, alt) == is_slip_class)
         };
-        let first = |r: &[(Vec<u8>, bool)]| r.first().map(|w| w.0.clone());
+        let first = |r: &[(Vec<u8>, bool, u32)]| r.first().map(|w| w.0.clone());
         let Some(slip) = most_frequent(repeated(true)).and_then(first) else {
             let seq = most_frequent(repeated(false)).and_then(first);
-            let sequence = seq.map(|s| self.reads_of(&s, &[alt]));
-            return [Repeated::default(), sequence.unwrap_or_default()];
+            let sequence = seq.map(|s| self.reads_of(&s, &[alt]).0);
+            return ([Repeated::default(), sequence.unwrap_or_default()], None);
         };
         let run = changed_run(&slip, alt);
         // A read of ALT that slipped and has another error is no read of another sequence.
         let mut known = vec![alt];
         known.extend(repeated(true).filter_map(|r| r.first().map(|w| w.0.as_slice())));
         let seq = most_frequent(repeated(false)).and_then(first);
-        let sequence = seq.map(|s| self.reads_of(&s, &known));
-        let slip = Repeated {
-            run,
-            ..self.reads_of(&slip, &[alt])
-        };
-        [slip, sequence.unwrap_or_default()]
+        let sequence = seq.map(|s| self.reads_of(&s, &known).0);
+        let (slip_rep, mut slip_rids) = self.reads_of(&slip, &[alt]);
+        let slip = Repeated { run, ..slip_rep };
+        let phase_reads = (slip.reads >= MIN_RECURRING && !self.alt_reads.is_empty()).then(|| {
+            slip_rids.sort_unstable();
+            slip_rids.dedup();
+            let mut alt_rids = std::mem::take(&mut self.alt_reads);
+            alt_rids.sort_unstable();
+            alt_rids.dedup();
+            alt_rids.retain(|r| slip_rids.binary_search(r).is_err());
+            (alt_rids, slip_rids)
+        });
+        ([slip, sequence.unwrap_or_default()], phase_reads)
     }
 
     /// The reads of a haplotype `seq`, also those with errors of their own: all that are nearer to
     /// it than to every sequence in `known`.
-    fn reads_of(&self, seq: &[u8], known: &[&[u8]]) -> Repeated {
-        let mut out = Repeated::default();
-        for (w, as_alt) in &self.windows {
+    fn reads_of(&self, seq: &[u8], known: &[&[u8]]) -> (Repeated, Vec<u32>) {
+        let (mut out, mut rids) = (Repeated::default(), Vec::new());
+        for (w, as_alt, rid) in &self.windows {
             let cost = edit_cost(w, seq, EDIT);
             if known.iter().all(|k| cost < edit_cost(w, k, EDIT)) {
                 out.reads += 1;
                 out.as_alt += u32::from(*as_alt);
+                if *rid != u32::MAX {
+                    rids.push(*rid);
+                }
             }
         }
-        out
+        (out, rids)
     }
 }
 

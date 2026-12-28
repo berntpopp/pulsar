@@ -256,6 +256,9 @@ fn refine_5p_terminal_bound(
         qa0.saturating_sub(r_left),
         g_pad_start + t_left.len().saturating_sub(c_left),
     );
+    if g0 >= aln.spans[0].end as usize {
+        return;
+    }
     while poly_t
         && new_qs > 0
         && g0 > 0
@@ -264,9 +267,7 @@ fn refine_5p_terminal_bound(
     {
         (new_qs, g0) = (new_qs - 1, g0 - 1);
     }
-    if let Ok(g0_u32) = u32::try_from(g0)
-        && g0_u32 < aln.spans[0].end
-    {
+    if let Ok(g0_u32) = u32::try_from(g0) {
         *q_start = new_qs;
         (aln.spans[0].start, aln.start) = (g0_u32, g0_u32);
     }
@@ -295,6 +296,9 @@ fn refine_3p_terminal_bound(
     t_right.extend_from_slice(&ref_seq[sp_end..sp_end + pad_r]);
     let (r_right, c_right) = free_end_extension_len(&seq[qa..q_hi], &t_right, false);
     let (mut new_qe, mut g_end) = (qa + r_right, (sp_end + c_right).saturating_sub(rem_t));
+    if g_end <= aln.spans[last_idx].start as usize {
+        return;
+    }
     while poly_a
         && new_qe < seq.len()
         && g_end < ref_seq.len()
@@ -303,9 +307,7 @@ fn refine_3p_terminal_bound(
     {
         (new_qe, g_end) = (new_qe + 1, g_end + 1);
     }
-    if let Ok(ge_u32) = u32::try_from(g_end)
-        && ge_u32 > aln.spans[last_idx].start
-    {
+    if let Ok(ge_u32) = u32::try_from(g_end) {
         *q_end = new_qe;
         (aln.spans[last_idx].end, aln.end) = (ge_u32, ge_u32);
     }
@@ -428,8 +430,9 @@ fn project_spliced_ops_to_cigar(
         (q_idx, t_in_exon, nm) = (q_idx + dq, t_in_exon + dt, nm + u32::from(is_ed));
         exon_edits += u32::from(op != 1 && is_ed);
     }
-    let last_len = aln.spans[k].end - aln.spans[k].start;
-    aln.spans[k].matched_bases = u16::try_from(last_len - exon_edits).unwrap_or(u16::MAX);
+    let last_len = aln.spans[k].end.saturating_sub(aln.spans[k].start);
+    aln.spans[k].matched_bases =
+        u16::try_from(last_len.saturating_sub(exon_edits)).unwrap_or(u16::MAX);
     sync_junction_anchors(&aln.spans, &mut aln.junctions);
     push_cigar_op(&mut cigar, tail_clip, CIGAR_OP_S);
     (aln.cigar, aln.nm) = (cigar, nm);
@@ -458,7 +461,13 @@ pub fn format_long_sam_record_into(
         infer_xs_strand_char(aln),
         if aln.is_secondary { 'S' } else { 'P' },
     );
-    let (mapq, nm, sc, nh_v, hi_v) = (aln.mapq, aln.nm, aln.dp_score, nh.max(1), hi.max(1));
+    let (mapq, nm, sc, nh_v, hi_v) = (
+        aln.mapq,
+        aln.nm,
+        aln.dp_score,
+        nh.max(aln.num_hits).max(1),
+        hi.max(1),
+    );
     let _ = write!(out, "{qname}\t{flag}\t{chrom_name}\t{pos}\t{mapq}\t");
     append_cigar(out, &aln.cigar);
     out.push_str("\t*\t0\t0\t");
