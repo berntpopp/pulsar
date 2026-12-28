@@ -121,7 +121,7 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
             support_reads,
         })
         .collect();
-    circ_rnas.sort_by_key(|c| (c.chrom_id, c.acceptor_0b, c.donor_0b));
+    circ_rnas.sort_by_key(|c| (c.chrom_id, c.acceptor_0b, c.donor_0b, c.strand));
     (fusions, circ_rnas)
 }
 

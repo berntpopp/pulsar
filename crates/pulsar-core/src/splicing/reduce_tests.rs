@@ -132,3 +132,32 @@ fn unsplit_at_equals_flat_prefix_coverage() {
         );
     }
 }
+
+#[test]
+fn observe_raw_deduplicates_fragments_with_more_than_16_junctions() {
+    let mut shard = SpliceTensorShard::new(SpliceTensorConfig::default());
+    let mut juncs: Vec<CandidateJunction> = (0..24u32)
+        .map(|i| {
+            let d = 1_000 + i * 500;
+            CandidateJunction::new(d, d + 200, 20, 20, SpliceStrand::Forward)
+        })
+        .collect();
+    // Duplicate both early (<16) and spilled (>=16) junctions, including ambiguous duplicates.
+    for idx in [0usize, 15, 16, 20, 23] {
+        let mut dup = juncs[idx];
+        dup.ambiguous = idx >= 16;
+        juncs.push(dup);
+    }
+    shard.observe_raw(0, HaplotypeTag::AltH1, &[], &juncs);
+    let red = reduce_splice_shards([shard]);
+    assert_eq!(red.junctions.len(), 24);
+    for (k, acc) in &red.junctions {
+        assert_eq!(
+            (acc.split, acc.ambiguous, acc.h1_alt),
+            (1, 0, 1),
+            "junction {}..{} must count once and stay unambiguous",
+            k.donor_pos(),
+            k.acceptor_pos()
+        );
+    }
+}

@@ -115,7 +115,7 @@ pub(crate) fn verify_virtual_candidate(
 
     try_virtual_single_indel(&ctx, (diag, diag2), (&words, core), &mut best);
     let tpl_len_i = i32::try_from(tpl_len).unwrap_or(0);
-    if diag >= -12 && diag + i32::from(read.len) <= tpl_len_i + 12 {
+    if diag >= -15 && diag + i32::from(read.len) <= tpl_len_i + 15 {
         if full_ok
             && total_errs <= usize::from(cfg.max_edits_for_len(read.len))
             && let Some(c) = build_ungapped(&ctx, diag, ((0, m), (0, m)), &words)
@@ -232,7 +232,7 @@ fn try_virtual_single_indel(
     best: &mut Option<MateAlignment>,
 ) {
     if diag2 == diag1
-        || (diag2 - diag1).abs() > 12
+        || (diag2 - diag1).abs() > 15
         || best.as_ref().is_some_and(|b| b.core_edits < 2)
     {
         return;

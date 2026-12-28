@@ -114,8 +114,6 @@ impl core::error::Error for IndexLimitError {}
 
 /// Bit-7 flag (`0x80`) on [`IndexSnp::alt_base`] marking a homozygous-ALT (`1/1`) SNP site.
 pub const HOM_ALT_FLAG: u8 = 0x80;
-/// Bit-6 ASCII letter bit (`0x40`); clearing it (`alt_base & !0x40`) marks an unphased `0/1` het SNP.
-pub const UNPHASED_HET_FLAG: u8 = 0x40;
 
 /// Input reference chromosome for [`VariantSplicedIndex::build`].
 #[derive(Debug, Clone)]
@@ -611,13 +609,12 @@ fn build_chrom_blocks(
         return ChromPlanes::default();
     }
     let n_blk = ref_seq.len().div_ceil(128);
-    let mut blocks = pre.filter(|p| p.len() == n_blk).unwrap_or_else(|| {
-        let mut b = ChromPlanes::encode(ref_seq, ref_seq);
-        for &(p, ab) in alt_bases {
-            b.set_alt_base(p as usize, ab);
-        }
-        b
-    });
+    let mut blocks = pre
+        .filter(|p| p.len() == n_blk)
+        .unwrap_or_else(|| ChromPlanes::encode(ref_seq, ref_seq));
+    for &(p, ab) in alt_bases {
+        blocks.set_alt_base(p as usize, ab);
+    }
     for &(pos, b2) in alt2 {
         blocks.set_ref_base(pos as usize, b2);
     }
@@ -939,4 +936,50 @@ pub fn is_excessive_genomic_repeat(hits: &[PulsarHashRecord], max_occ: usize) ->
 #[inline]
 pub(crate) const fn is_acgt(b: u8) -> bool {
     matches!(b | 0x20, b'a' | b'c' | b'g' | b't' | b'u')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_from_prebuilt_owned_patches_alt_bases_onto_ref_only_blocks() {
+        let mut seq: Vec<u8> = (0..512usize).map(|i| b"ACGT"[(i * 7 + 1) & 3]).collect();
+        seq[100] = b'A';
+        seq[300] = b'C';
+        let ctg = IndexContig {
+            name: "chr1".into(),
+            seq: seq.clone(),
+        };
+        let snps = [
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 100,
+                alt_base: b'G',
+            },
+            IndexSnp {
+                chrom_id: 0,
+                pos_0b: 300,
+                alt_base: b'T',
+            },
+        ];
+        let full = VariantSplicedIndex::build(std::slice::from_ref(&ctg), &snps, &[]);
+        let ref_only = ChromPlanes::encode(&seq, &seq);
+        assert!(matches!(ref_only, ChromPlanes::RefOnly(_)));
+        let rebuilt = VariantSplicedIndex::try_from_prebuilt_owned(
+            vec![ctg],
+            (&snps, &[]),
+            (full.hash_index.clone(), full.total_seeds),
+            Some(vec![ref_only]),
+        )
+        .expect("prebuilt with RefOnly blocks + SNPs");
+        assert!(matches!(rebuilt.chroms[0].blocks, ChromPlanes::Dual(_)));
+        assert_eq!(rebuilt.chroms[0].blocks, full.chroms[0].blocks);
+        for pos in [100usize, 300] {
+            assert_eq!(
+                rebuilt.chroms[0].blocks.extract_u64_planes(pos),
+                full.chroms[0].blocks.extract_u64_planes(pos)
+            );
+        }
+    }
 }

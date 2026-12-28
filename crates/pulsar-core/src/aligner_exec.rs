@@ -34,7 +34,7 @@ use crate::splicing::{
     PackedJunctionKey, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
     compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, reduce_splice_shards,
 };
-use pairing::{is_concordant_pair, place_pair};
+use pairing::{is_concordant_pair, place_pair, prune_paralog_novel_junction};
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
 
 /// Maximum seed occurrences retained per syncmer probe before high-copy repeat filtering.
@@ -507,19 +507,41 @@ fn try_align_oriented(
             && let Some(mut cand) = verify_genomic_candidate(index, read, gc, cfg)
         {
             price_shift(index, read, &mut cand);
-            strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
-            tr.observe(cand, anchor, cfg);
+            if let Some(cand) = prune_cand(index, read, scratch, cand, cfg) {
+                strong_multi_seed |= is_strong_genomic_cand(&cand, votes, read.len);
+                tr.observe(cand, anchor, cfg);
+            }
         }
     }
     if !strong_multi_seed
         && should_try_denovo_split(tr.best.as_ref(), &scratch.g_hits)
         && let Some(c) = rescue_denovo_split_read(index, read, is_rc, &mut scratch.g_hits, cfg)
+        && let Some(c) = prune_cand(index, read, scratch, c, cfg)
     {
         tr.observe(c, anchor, cfg);
     }
-    let r = (read, !scratch.repeat_capped);
-    far_rescue(index, r, &mut tr, anchor, cfg);
+    let prev = tr.best;
+    far_rescue(index, (read, !scratch.repeat_capped), &mut tr, anchor, cfg);
+    if let Some(b) = tr
+        .best
+        .filter(|b| prev.is_none_or(|p| b.junc_cnt > p.junc_cnt))
+    {
+        tr.best = match prune_cand(index, read, scratch, b, cfg) {
+            Some(c) if c.junc_cnt >= b.junc_cnt => Some(c),
+            _ => prev,
+        };
+    }
     tr
+}
+
+fn prune_cand(
+    index: &VariantSplicedIndex,
+    read: &PackedRead2Bit,
+    scratch: &AlignScratch,
+    cand: MateAlignment,
+    cfg: &AlignConfig,
+) -> Option<MateAlignment> {
+    prune_paralog_novel_junction(index, read, (&scratch.g_hits, &scratch.v_hits), cand, cfg)
 }
 
 #[inline]

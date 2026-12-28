@@ -381,7 +381,7 @@ fn insert_diag_hit<Id: Copy + Eq>(
 ) {
     if let Some(s) = slots[..*n]
         .iter_mut()
-        .find(|s| s.0 == id && (s.1 - diag).abs() <= 12)
+        .find(|s| s.0 == id && (s.1 - diag).abs() <= 15)
     {
         if r_pos > s.5 {
             (s.5, s.6) = (r_pos, s.6.saturating_add(1));
