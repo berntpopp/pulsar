@@ -172,14 +172,20 @@ pub(crate) fn evaluate_indel_haplotype(
     } else {
         n10.min(n21)
     };
+    let strong_hap_enrichment =
+        p_hap <= 1e-3 && f_min <= 0.12 && f_maj >= 4.0 * f_min && minor_conc >= 3;
     let reject_both_hp = filter_enabled
         && h1_tot >= 2
         && h2_tot >= 2
         && n11 >= 2
         && n21 >= 2
         && (r2 < 0.35 || p_hap > 0.05)
+        && !strong_hap_enrichment
         && f_maj < 0.80;
-    let strict_phase = !reject_both_hp && r2 >= 0.50 && p_hap <= 0.05 && minor_conc >= 2;
+    let strict_phase = !reject_both_hp
+        && p_hap <= 0.05
+        && minor_conc >= 2
+        && (r2 >= 0.50 || strong_hap_enrichment);
     let ase_rescue =
         !reject_both_hp && r2 >= 0.65 && p_hap <= 0.01 && f_maj >= 0.50 && f_min <= 0.15;
     let hap_phred = (-fmath::ln(p_hap.max(1e-10)) * LN_TO_PHRED)
@@ -371,6 +377,8 @@ pub(crate) fn compute_indel_hom_qual(ref_cnt: u32, alt_cnt: u32, e_ctx: f64) -> 
 }
 
 /// Dual-strand Fisher bias check for indels, STRICTLY on `OntCdna` (NEVER `OntDrna`!).
+/// Requires both strands to carry `>= 3` covering reads so single-strand-covered loci are never
+/// rejected for lacking an opposite strand to contradict them.
 pub(crate) fn fails_indel_strand_bias(
     plat: LongReadPlatform,
     (fwd_r, fwd_a, rev_r, rev_a): (u32, u32, u32, u32),
@@ -378,8 +386,11 @@ pub(crate) fn fails_indel_strand_bias(
     if plat != LongReadPlatform::OntCdna {
         return false;
     }
+    let (fwd_tot, rev_tot) = (fwd_r.saturating_add(fwd_a), rev_r.saturating_add(rev_a));
     let alt = fwd_a.saturating_add(rev_a);
-    alt >= 6
+    fwd_tot >= 3
+        && rev_tot >= 3
+        && alt >= 6
         && fwd_a.min(rev_a) == 0
         && fisher_exact_two_sided_2x2(fwd_r, fwd_a, rev_r, rev_a) < 1e-3
 }
@@ -520,6 +531,14 @@ pub(crate) fn collect_snv_strand_counts(
     counts
 }
 
+/// True when `OntCdna` dual-strand read counts show opposite-strand contradiction (`>= 3` total
+/// reads on BOTH strands and two-sided Fisher `p < 1e-3`).
+fn fails_cdna_snv_strand_bias([fr, fa, rr, ra]: [u32; 4]) -> bool {
+    fr.saturating_add(fa) >= 3
+        && rr.saturating_add(ra) >= 3
+        && fisher_exact_two_sided_2x2(fr, fa, rr, ra) < 1e-3
+}
+
 /// Platform-calibrated unphased singleton SNV acceptance gate (`#91` Rank 3).
 pub(crate) fn singleton_passes_platform(
     index: &VariantSplicedIndex,
@@ -532,16 +551,10 @@ pub(crate) fn singleton_passes_platform(
             v.depth >= 6 && v.alt_count >= 3 && (0.20..=0.80).contains(&v.af) && v.gq >= 20
         }
         LongReadPlatform::OntCdna => {
-            let sb_ok = strand_counts
-                .is_none_or(|[fr, fa, rr, ra]| fisher_exact_two_sided_2x2(fr, fa, rr, ra) >= 1e-3);
+            let sb_ok = strand_counts.is_none_or(|sc| !fails_cdna_snv_strand_bias(sc));
             v.depth >= 8 && v.alt_count >= 3 && (0.25..=0.78).contains(&v.af) && v.gq >= 25 && sb_ok
         }
         LongReadPlatform::OntDrna => {
-            let base =
-                v.depth >= 10 && v.alt_count >= 4 && (0.30..=0.75).contains(&v.af) && v.gq >= 30;
-            if !base {
-                return false;
-            }
             let is_tr = matches!(
                 (v.ref_base, v.alt_base),
                 (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
@@ -550,10 +563,20 @@ pub(crate) fn singleton_passes_platform(
                 .chroms
                 .get(usize::from(v.chrom_id))
                 .is_some_and(|c| is_drna_mod_context(&c.ref_seq, v.pos_0b as usize));
-            !(is_tr || is_mod)
-                || (v.depth >= 15
-                    && v.af >= 0.35
-                    && exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.05)
+            if is_mod {
+                return false;
+            }
+            let binom_p = exact_binomial_two_sided_p(v.alt_count, v.depth);
+            if is_tr {
+                v.depth >= 38 && v.alt_count >= 12 && binom_p >= 0.50 && v.gq >= 90
+            } else {
+                v.depth >= 25
+                    && v.alt_count >= 10
+                    && (0.35..=0.70).contains(&v.af)
+                    && v.gq >= 70
+                    && binom_p >= 0.25
+                    && (v.ref_base, v.alt_base) != (b'A', b'T')
+            }
         }
     }
 }
@@ -610,12 +633,27 @@ pub(crate) fn try_build_hom_alt_variant(
     if plat == LongReadPlatform::Hifi {
         return Some(v);
     }
+    if plat == LongReadPlatform::OntDrna {
+        let is_tr = matches!(
+            (ref_b, alt_b),
+            (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
+        );
+        if !is_tr {
+            return Some(v);
+        }
+        let hp_adj = index
+            .chroms
+            .get(usize::from(cid))
+            .is_some_and(|c| homopolymer_flank_len(&c.ref_seq, pos as usize, 3) >= 3);
+        let is_mod = is_bio_mod_motif(index, cid, pos, (ref_b, alt_b), plat);
+        return (dp >= 18 && !is_mod && !hp_adj).then_some(v);
+    }
     let (atoi, ctou) = is_editing_base_pair(&v, true, false);
     if !atoi && !ctou {
         return Some(v);
     }
     let is_mod = is_bio_mod_motif(index, cid, pos, (ref_b, alt_b), plat);
-    (!is_mod || (plat == LongReadPlatform::OntCdna && ref_cnt == 0 && dp >= 18)).then_some(v)
+    (!is_mod || (ref_cnt == 0 && dp >= 18)).then_some(v)
 }
 
 /// Platform-calibrated singleton reclassification for unphased `GermlineHet` SNVs (`#91` Rank 3).
@@ -630,10 +668,10 @@ pub(crate) fn reclassify_unphased_singleton(
         return;
     }
     if effective_platform(cfg) == LongReadPlatform::OntCdna
-        && let Some([fr, fa, rr, ra]) = strand_counts
+        && let Some(sc @ [_, fa, _, ra]) = strand_counts
         && fa + ra >= 6
         && fa.min(ra) == 0
-        && fisher_exact_two_sided_2x2(fr, fa, rr, ra) < 1e-3
+        && fails_cdna_snv_strand_bias(sc)
     {
         v.gq = 0;
         return;

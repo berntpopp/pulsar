@@ -274,6 +274,14 @@ fn rank1_indel_haplotype_consistency_rejects_both_hp_phases_one_hp_and_rescues_a
     // (iii) Clean hom-alt H1=(0R,8A), H2=(0R,8A) -> NOT rejected as BOTH_HP.
     assert!(!evaluate_indel_haplotype(101, [0, 8, 0, 8], true).reject_both_hp);
 
+    // (iii-b) Noisy-flank ONT cDNA phased het (r^2=0.125 < 0.35 due to flank dropout, but 7.7x
+    // haplotype enrichment p << 1e-3, f_min <= 0.12) -> NOT rejected and strictly phased, while
+    // high-depth systematic bi-haplotype error [140, 60, 160, 40] IS still rejected.
+    let v_noisy_het = evaluate_indel_haplotype(101, [759, 596, 445, 27], true);
+    assert!(!v_noisy_het.reject_both_hp && v_noisy_het.phase_set_1b == Some(101));
+    assert!(v_noisy_het.alt_on_hap1);
+    assert!(evaluate_indel_haplotype(101, [140, 60, 160, 40], true).reject_both_hp);
+
     // (iv) Phased ASE rescue H1=(2R,6A), H2=(30R,0A) (AF=6/38=0.158 < 0.25) -> rescued 1|0 PASS!
     let alt6: Vec<_> = (0..6).map(|i| (i, SpliceStrand::Forward)).collect();
     let ctx_ase = IndelSiteContext {
@@ -465,6 +473,8 @@ fn rank2_allele_purity_ont_drna_gate_and_dual_strand_strictly_ont_cdna() {
     assert!(!fails_indel_allele_purity(drna_p, (20, 10, 10), false));
     assert!(!fails_indel_allele_purity(hifi_p, (20, 8, 8), false));
     assert!(fails_indel_strand_bias(cdna_p, (15, 0, 6, 9)));
+    assert!(!fails_indel_strand_bias(cdna_p, (0, 0, 8, 8)));
+    assert!(!fails_indel_strand_bias(cdna_p, (2, 0, 0, 100)));
     assert!(!fails_indel_strand_bias(drna_p, (15, 0, 6, 9)));
     assert!(!fails_indel_strand_bias(drna_p, (8, 8, 0, 0)));
     assert!(!fails_indel_strand_bias(hifi_p, (15, 0, 6, 9)));
@@ -485,25 +495,18 @@ fn rank2_allele_purity_ont_drna_gate_and_dual_strand_strictly_ont_cdna() {
         platform: Some(drna_p),
         ..PhasingConfig::default()
     };
-    let ctx_sb = IndelSiteContext {
+    let mk_ctx = |total_cov, rev_cov, rev_alt| IndelSiteContext {
         ref_seq,
-        total_cov: 30,
-        rev_cov: 15,
-        rev_alt: 9,
-        evidence: None,
-        hap_table: None,
-    };
-    assert!(genotype_indel_candidate(key.clone(), &alt9, &ctx_sb, &[], &cdna).is_none());
-    let ctx_drna = IndelSiteContext {
-        ref_seq,
-        total_cov: 16,
-        rev_cov: 0,
-        rev_alt: 0,
+        total_cov,
+        rev_cov,
+        rev_alt,
         evidence: None,
         hap_table: None,
     };
     let alt8: Vec<_> = (0..8).map(|i| (i, SpliceStrand::Forward)).collect();
-    assert!(genotype_indel_candidate(key, &alt8, &ctx_drna, &[], &drna).is_some());
+    assert!(genotype_indel_candidate(key.clone(), &alt9, &mk_ctx(30, 15, 9), &[], &cdna).is_none());
+    assert!(genotype_indel_candidate(key.clone(), &alt8, &mk_ctx(16, 16, 8), &[], &cdna).is_some());
+    assert!(genotype_indel_candidate(key, &alt8, &mk_ctx(16, 0, 0), &[], &drna).is_some());
 }
 
 #[test]

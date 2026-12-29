@@ -86,6 +86,23 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
             .is_none()
     );
     assert!(
+        try_build_hom_alt_variant(&idx, (0, acaca, b'A', b'G'), (0, 17), (m_ont, &drna), fwd)
+            .is_none()
+    );
+    assert!(
+        try_build_hom_alt_variant(&idx, (0, acaca, b'A', b'G'), (0, 18), (m_ont, &drna), fwd)
+            .is_some()
+    );
+    let hp3 = 5 * 0b01_01_01_00_10 + 3; // CCCAG -> pos 3 is 'A' flanked left by CCC (3-bp HP)
+    assert!(
+        try_build_hom_alt_variant(&idx, (0, hp3, b'A', b'G'), (0, 30), (m_ont, &drna), fwd)
+            .is_none()
+    );
+    assert!(
+        try_build_hom_alt_variant(&idx, (0, acaca, b'A', b'C'), (0, 10), (m_ont, &drna), fwd)
+            .is_some()
+    );
+    assert!(
         try_build_hom_alt_variant(&idx, (0, tag, b'A', b'G'), (0, 5), (m_hifi, &hifi), fwd)
             .is_some()
     );

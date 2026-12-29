@@ -418,19 +418,79 @@ fn rank3_platform_singletons_and_strand_bias_gates() {
     reclassify_unphased_singleton(&idx, &mut v_hifi, true, &hifi, None);
     assert_eq!((v_hifi.class, v_hifi.gq), (VariantClass::GermlineHet, 49));
 
-    let mut v_drna_low = mk(100, (b'A', b'G'), (6, 6), 55);
+    let mut v_drna_low = mk(100, (b'A', b'G'), (7, 5), 35);
     reclassify_unphased_singleton(&idx, &mut v_drna_low, true, &drna, None);
     assert_eq!(v_drna_low.class, VariantClass::RnaEditAtoI);
-    let mut v_drna_ok = mk(100, (b'A', b'G'), (11, 9), 70);
+    let mut v_drna_ok = mk(100, (b'A', b'G'), (20, 20), 99);
     reclassify_unphased_singleton(&idx, &mut v_drna_ok, true, &drna, None);
     assert_eq!(v_drna_ok.class, VariantClass::GermlineHet);
-    let mut v_drach = mk(250, (b'A', b'C'), (6, 6), 55);
+    let mut v_drach = mk(250, (b'A', b'C'), (20, 20), 99);
     reclassify_unphased_singleton(&idx, &mut v_drach, true, &drna, None);
     assert_eq!(v_drach.gq, 0);
 
     let mut v_sb = mk(100, (b'C', b'A'), (21, 9), 40);
     reclassify_unphased_singleton(&idx, &mut v_sb, true, &cdna, Some([15, 0, 6, 9]));
     assert_eq!(v_sb.gq, 0);
+}
+
+#[test]
+fn drna_singleton_discipline_keeps_phased_hets_and_cdna_single_strand() {
+    use crate::aligner::IndexContig;
+    use crate::config::LongReadPlatform;
+    use crate::phasing::phasing_error::reclassify_unphased_singleton;
+
+    let mut seq = vec![b'C'; 400];
+    seq[100] = b'A';
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq,
+        }],
+        &[],
+        &[],
+    );
+    let mk = |r, a, (rc, ac), gq, ps| DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b: 100,
+        ref_base: r,
+        alt_base: a,
+        ref_count: rc,
+        alt_count: ac,
+        depth: rc + ac,
+        af: f64::from(ac) / f64::from(rc + ac),
+        gq,
+        strand: SpliceStrand::Forward,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: ps,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    };
+    let drna = PhasingConfig {
+        platform: Some(LongReadPlatform::OntDrna),
+        ..PhasingConfig::default()
+    };
+    let cdna = PhasingConfig {
+        platform: Some(LongReadPlatform::OntCdna),
+        ..PhasingConfig::default()
+    };
+    // Unphased dp=20 transition & dp=12 transversion rejected on OntDrna; dp=28 transversion passes.
+    let mut mid_tr = mk(b'A', b'G', (11, 9), 70, None);
+    reclassify_unphased_singleton(&idx, &mut mid_tr, true, &drna, None);
+    assert_eq!(mid_tr.class, VariantClass::RnaEditAtoI);
+    let mut low_tv = mk(b'C', b'G', (7, 5), 35, None);
+    reclassify_unphased_singleton(&idx, &mut low_tv, true, &drna, None);
+    assert_eq!(low_tv.gq, 0);
+    let mut hi_tv = mk(b'C', b'G', (14, 14), 80, None);
+    reclassify_unphased_singleton(&idx, &mut hi_tv, true, &drna, None);
+    assert_eq!((hi_tv.class, hi_tv.gq), (VariantClass::GermlineHet, 80));
+    // Phased OntDrna het passes untouched.
+    let mut phased = mk(b'A', b'G', (7, 5), 35, Some(101));
+    reclassify_unphased_singleton(&idx, &mut phased, true, &drna, None);
+    assert_eq!((phased.class, phased.gq), (VariantClass::GermlineHet, 35));
+    // OntCdna single-strand coverage (< 3 reads on fwd) is NOT killed by strand bias.
+    let mut ss = mk(b'C', b'A', (8, 8), 40, None);
+    reclassify_unphased_singleton(&idx, &mut ss, true, &cdna, Some([2, 0, 6, 8]));
+    assert_eq!((ss.class, ss.gq), (VariantClass::GermlineHet, 40));
 }
 
 #[test]
