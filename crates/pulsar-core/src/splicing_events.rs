@@ -338,11 +338,15 @@ pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) ->
         if norm <= 1e-12 {
             return (0.0, vec![0.0; n]);
         }
-        let align = v.iter().zip(&next).map(|(&a, &b)| a * b).sum::<f64>().abs() / norm;
+        // Check chord residual `||u - sign*v||^2` (`1 - cos(theta)` stalls at `theta ~ 1e-6`).
+        let dot: f64 = v.iter().zip(&next).map(|(&a, &b)| a * b).sum();
+        let (sign, mut diff_sq) = (dot.signum(), 0.0_f64);
         for (dst, &src) in v.iter_mut().zip(&next) {
-            *dst = src / norm;
+            let u = src / norm;
+            diff_sq += (u - sign * *dst).powi(2);
+            *dst = u;
         }
-        if 1.0 - align <= 1e-12 {
+        if diff_sq <= 1e-28 {
             break;
         }
     }
@@ -429,5 +433,15 @@ mod tests {
         let mut tight = vec![1.0, 0.0, 0.0, 0.95];
         let (lam_top, v_top) = power_iter_svd_vec(&mut tight, 2, &[]);
         assert!((lam_top - 1.0).abs() < 1e-3 && v_top[0].abs() > 0.99);
+
+        // Reversal invariance: conjugating Gram by index reversal must match eigenvector to < 1e-12.
+        let mut g1 = vec![4.0, 2.0, 0.0, 2.0, 3.0, 1.0, 0.0, 1.0, 2.0];
+        let mut g2 = vec![2.0, 1.0, 0.0, 1.0, 3.0, 2.0, 0.0, 2.0, 4.0];
+        let (_, u1) = power_iter_svd_vec(&mut g1, 3, &[]);
+        let (_, u2) = power_iter_svd_vec(&mut g2, 3, &[]);
+        let sgn = if u1[0] * u2[2] < 0.0 { -1.0 } else { 1.0 };
+        for (&a, &b) in u1.iter().zip(u2.iter().rev()) {
+            assert!((a - sgn * b).abs() < 1e-12);
+        }
     }
 }
