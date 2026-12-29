@@ -1,5 +1,11 @@
-//! Hardware-accelerated AVX-512 probing of the dense seed table and `_mm_prefetch` hints.
-#![allow(unsafe_code, reason = "AVX-512 tag comparison and _mm_prefetch hints")]
+//! Dense seed-table probing, `_mm_prefetch` hints, and benchmark AVX-512 tag comparison.
+//!
+//! Dense probing uses scalar matching (average bucket run length is ~2.9) so `pulsar_core` emits
+//! zero `%zmm` instructions and avoids Cascadelake AVX-512 LVL1 turbo downclocking.
+#![allow(
+    unsafe_code,
+    reason = "AVX-512 eval tag comparison and _mm_prefetch hints"
+)]
 
 use crate::index::{FULL_TAG_MASK, ProbeQuery, PulsarHashRecord, SENTINEL_NIBBLE_MASK};
 use crate::index_dense::DenseHashIndexView;
@@ -92,38 +98,11 @@ pub fn probe_dense_into(
 
 #[inline]
 fn append_chunk_hits(dst: &mut Vec<PulsarHashRecord>, chunk: &[PulsarHashRecord], q: &ProbeQuery) {
-    let mut mask = chunk_match_mask(chunk, q);
-    while mask != 0 {
-        dst.push(chunk[mask.trailing_zeros() as usize]);
-        mask &= mask - 1;
-    }
-}
-
-/// Match mask of a `<= 8`-record dense chunk (AVX-512 masked load when available).
-#[inline]
-fn chunk_match_mask(chunk: &[PulsarHashRecord], q: &ProbeQuery) -> u8 {
-    debug_assert!(chunk.len() <= 8);
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: `avx512f` support was verified via `is_x86_feature_detected!`.
-            return unsafe { chunk_match_mask_avx512(chunk, q) };
+    for &rec in chunk {
+        if !rec.is_control() && (rec.0 & FULL_TAG_MASK) == q.query_tag_word {
+            dst.push(rec);
         }
     }
-    tag_match_mask_scalar(chunk, q)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f")]
-unsafe fn chunk_match_mask_avx512(chunk: &[PulsarHashRecord], q: &ProbeQuery) -> u8 {
-    use core::arch::x86_64::_mm512_maskz_loadu_epi64;
-    #[expect(clippy::cast_possible_truncation, reason = "chunk.len() <= 8")]
-    let lanes = ((1u16 << chunk.len()) - 1) as u8;
-    // SAFETY: lanes `0..chunk.len()` are in bounds of `chunk`; AVX-512 masked loads suppress
-    // faults on masked-off lanes, which load as zero and are cleared from the result by `lanes`.
-    let v = unsafe { _mm512_maskz_loadu_epi64(lanes, chunk.as_ptr().cast()) };
-    tag_match_mask_avx512(v, lanes, q)
 }
 
 #[cfg(test)]

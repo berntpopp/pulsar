@@ -32,6 +32,7 @@ use crate::splicing::logistic;
 use crate::splicing_ae::{BbAeFit, JunctionCounts, cell_p};
 use crate::splicing_ae_logit::LogitSpread;
 use crate::splicing_events::solve_ridge_qxq_mut;
+use crate::stats::bb_p_at_most;
 
 const DIM: usize = MAX_Q + 1;
 type Mat = [[f64; DIM]; DIM];
@@ -495,6 +496,18 @@ fn mu_without(psi: f64, mu: f64, leverage: f64) -> f64 {
     logistic(fmath::ln(mu / (1.0 - mu)) - shift)
 }
 
+/// Bit-exact `cell_p(k, n, mu, rho) <= cut` with early tail-sum exit.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "counts are non-negative integers below u32::MAX"
+)]
+fn cell_p_at_most(k: f64, n: f64, mu: f64, rho: f64, cut: f64) -> bool {
+    let n_u = n.max(0.0) as u32;
+    let k_u = (k.clamp(0.0, n.max(0.0)) as u32).min(n_u);
+    bb_p_at_most(k_u, n_u, mu, rho, cut)
+}
+
 /// The cohort whose unusual cells are refitted.
 pub(crate) struct HeldOutCohort<'a> {
     pub counts: &'a JunctionCounts,
@@ -532,8 +545,8 @@ impl HeldOutCohort<'_> {
                         n >= self.min_n && {
                             let (mu, lev) = (self.fit.mu(i, s), leverage[s]);
                             lev > SCREEN_LEVERAGE
-                                || cell_p(k, n, mu, rho) <= cut
-                                || cell_p(k, n, mu_without(k / n, mu, lev), rho) <= cut
+                                || cell_p_at_most(k, n, mu, rho, cut)
+                                || cell_p_at_most(k, n, mu_without(k / n, mu, lev), rho, cut)
                         }
                     })
                     .map(|s| held_out(latent, j, &prior, s))

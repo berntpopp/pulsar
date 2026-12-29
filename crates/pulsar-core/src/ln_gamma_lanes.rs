@@ -1,7 +1,12 @@
 //! [`crate::stats::ln_gamma`] on four lanes: the same operations in the same order as the scalar
 //! function (Lanczos sum, then the `libm` crate's `log`: `FreeBSD` msun range reduction and
 //! polynomial), no FMA, so every lane is bit-identical to the scalar result on every CPU.
-//! Safe code only: plain lane loops the compiler vectorises for the baseline target.
+//! Dispatches to AVX2 in [`ln_gamma_simd`] at runtime when available, falling back to safe scalar
+//! lanes otherwise.
+
+#[cfg(target_arch = "x86_64")]
+#[path = "ln_gamma_simd.rs"]
+mod ln_gamma_simd;
 
 use crate::fmath;
 use crate::stats::{LANCZOS, ln_gamma};
@@ -105,10 +110,25 @@ fn cell_ll(&(k, n, mu): &BbCell, t: f64, lg_t: f64) -> f64 {
         - ln_gamma(n + t)
 }
 
+/// `ln_gamma` of four positive normal `f64` values, dispatched to AVX2 when available; bit-identical
+/// to four calls to [`crate::stats::ln_gamma`].
+#[inline]
+pub(crate) fn ln_gamma_quad(z: Lanes) -> Lanes {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = ln_gamma_simd::try_ln_gamma_4(z) {
+        return out;
+    }
+    ln_gamma_lanes(z)
+}
+
 /// Calls `sink` with the beta-binomial log-likelihood (no `ln C(n, k)`) of each cell in order, at
 /// `t = (1 - rho) / rho`; bit-identical to the scalar expression on every CPU.
 pub(crate) fn bb_cell_lls(cells: &[BbCell], t: f64, mut sink: impl FnMut(f64)) {
     let lg_t = ln_gamma(t);
+    #[cfg(target_arch = "x86_64")]
+    if ln_gamma_simd::try_bb_cell_lls(cells, t, lg_t, &mut sink) {
+        return;
+    }
     let (quads, rest) = cells.as_chunks::<LANES>();
     for q in quads {
         let (a, b) = (q.map(|c| c.2 * t), q.map(|c| (1.0 - c.2) * t));
@@ -134,6 +154,10 @@ pub(crate) fn bb_cell_lls(cells: &[BbCell], t: f64, mut sink: impl FnMut(f64)) {
 /// cell, added in order; bit-identical to the scalar loop.
 pub(crate) fn add_bb_lls(mut sum: f64, cells: &[(f64, f64)], (a, b): (f64, f64), t: f64) -> f64 {
     let base = ln_gamma(t) - ln_gamma(a) - ln_gamma(b);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = ln_gamma_simd::try_add_bb_lls(sum, cells, (a, b), (t, base)) {
+        return out;
+    }
     let (quads, rest) = cells.as_chunks::<LANES>();
     for q in quads {
         let hits_a = ln_gamma_lanes(q.map(|c| c.0 + a));
@@ -158,14 +182,24 @@ mod tests {
         let mut z = 1e-6;
         while z < 1e9 {
             let v = [z, z * 1.013_7, z * 1.027_1, z * 1.041_1];
-            for (got, x) in ln_gamma_lanes(v).iter().zip(v) {
-                assert_eq!(got.to_bits(), ln_gamma(x).to_bits(), "{x}");
+            let (scalar, simd) = (ln_gamma_lanes(v), ln_gamma_quad(v));
+            for ((s, a), x) in scalar.iter().zip(&simd).zip(v) {
+                let want = ln_gamma(x).to_bits();
+                assert_eq!(s.to_bits(), want, "scalar {x}");
+                assert_eq!(a.to_bits(), want, "simd {x}");
             }
             z *= 1.000_73;
         }
-        let ints = [0.5, 1.0, 2.0, 0.499_999_999_999_999_94];
-        for (got, x) in ln_gamma_lanes(ints).iter().zip(ints) {
-            assert_eq!(got.to_bits(), ln_gamma(x).to_bits(), "{x}");
+        let edges = [
+            [0.5, 1.0, 2.0, 0.499_999_999_999_999_94],
+            [1e-6, 0.25, 0.75, 100.5],
+        ];
+        for v in edges {
+            for ((s, a), x) in ln_gamma_lanes(v).iter().zip(ln_gamma_quad(v)).zip(v) {
+                let want = ln_gamma(x).to_bits();
+                assert_eq!(s.to_bits(), want, "scalar {x}");
+                assert_eq!(a.to_bits(), want, "simd {x}");
+            }
         }
     }
 
@@ -177,14 +211,17 @@ mod tests {
             let k = (n * f64::from(i % 11) / 10.0).floor();
             cells.push((k, n, [6.2e-6, 0.03, 0.5, 0.97][(i % 4) as usize]));
         }
-        for rho in [1e-5, 1e-3, 0.02, 0.4, 0.99] {
-            let t = (1.0 - rho) / rho;
-            let want: Vec<u64> = (cells.iter())
-                .map(|c| cell_ll(c, t, ln_gamma(t)).to_bits())
-                .collect();
-            let mut fast = Vec::new();
-            bb_cell_lls(&cells, t, |v| fast.push(v.to_bits()));
-            assert!(fast == want, "rho {rho}");
+        for len in [0usize, 1, 2, 3, 4, 5, 99, 203] {
+            let slice = &cells[..len];
+            for rho in [1e-5, 1e-3, 0.02, 0.4, 0.99] {
+                let t = (1.0 - rho) / rho;
+                let want: Vec<u64> = (slice.iter())
+                    .map(|c| cell_ll(c, t, ln_gamma(t)).to_bits())
+                    .collect();
+                let mut fast = Vec::new();
+                bb_cell_lls(slice, t, |v| fast.push(v.to_bits()));
+                assert!(fast == want, "len {len} rho {rho}");
+            }
         }
     }
 
@@ -193,15 +230,18 @@ mod tests {
         let cells: Vec<(f64, f64)> = (0..103_u32)
             .map(|i| (f64::from(i % 7), f64::from(6 + (i * 31) % 500)))
             .collect();
-        for (mu, rho) in [(1e-5, 1e-5), (0.03, 0.1), (0.9, 0.7)] {
-            let t = (1.0 - rho) / rho;
-            let (a, b) = (mu * t, (1.0 - mu) * t);
-            let base = ln_gamma(t) - ln_gamma(a) - ln_gamma(b);
-            let want = cells.iter().fold(-0.25, |acc, &(k, n)| {
-                acc + (base + ln_gamma(k + a) + ln_gamma(n - k + b) - ln_gamma(n + t))
-            });
-            let got = add_bb_lls(-0.25, &cells, (a, b), t);
-            assert_eq!(got.to_bits(), want.to_bits(), "mu {mu} rho {rho}");
+        for len in [0usize, 1, 2, 3, 4, 5, 99, 103] {
+            let slice = &cells[..len];
+            for (mu, rho) in [(1e-5, 1e-5), (0.03, 0.1), (0.9, 0.7)] {
+                let t = (1.0 - rho) / rho;
+                let (a, b) = (mu * t, (1.0 - mu) * t);
+                let base = ln_gamma(t) - ln_gamma(a) - ln_gamma(b);
+                let want = slice.iter().fold(-0.25, |acc, &(k, n)| {
+                    acc + (base + ln_gamma(k + a) + ln_gamma(n - k + b) - ln_gamma(n + t))
+                });
+                let got = add_bb_lls(-0.25, slice, (a, b), t);
+                assert_eq!(got.to_bits(), want.to_bits(), "len {len} mu {mu} rho {rho}");
+            }
         }
     }
 }

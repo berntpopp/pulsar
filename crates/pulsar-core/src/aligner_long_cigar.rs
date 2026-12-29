@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_nw::banded_spliced_nw;
+use crate::aligner_long_nw_simd::free_end_extension;
 use crate::splice_motif::{canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
 use crate::splicing::{
@@ -346,52 +347,7 @@ fn find_edge_anchor(
 }
 
 fn free_end_extension_len(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, usize) {
-    let (rows, cols) = (q_slice.len(), t_slice.len());
-    if rows == 0 || cols == 0 {
-        return (0, 0);
-    }
-    let (band, neg_inf) = (cols.saturating_sub(rows).max(28), i32::MIN >> 2);
-    let (mut prev_dp, mut curr_dp) = (vec![neg_inf; cols + 1], vec![neg_inf; cols + 1]);
-    let mut was_ins = vec![false; cols + 1];
-    prev_dp[0] = 0;
-    for (c, slot) in prev_dp[..=cols.min(band)].iter_mut().enumerate().skip(1) {
-        *slot = -4 - 2 * i32::try_from(c).unwrap_or(0);
-    }
-    let mut best = (0i32, 0usize, 0usize);
-    for r in 1..=rows {
-        let (c_lo, c_hi) = (r.saturating_sub(band), (r + band).min(cols));
-        if c_lo > c_hi {
-            break;
-        }
-        curr_dp[c_lo.saturating_sub(1)..=c_hi].fill(neg_inf);
-        if c_lo == 0 {
-            curr_dp[0] = -4 - 2 * i32::try_from(r).unwrap_or(0);
-            was_ins[0] = true;
-        }
-        let qb = q_slice[if rev { rows - r } else { r - 1 }];
-        let mut was_del = false;
-        for c in c_lo.max(1)..=c_hi {
-            let tb = t_slice[if rev { cols - c } else { c - 1 }];
-            let sub = prev_dp[c - 1] + if qb.eq_ignore_ascii_case(&tb) { 2 } else { -4 };
-            let ins = prev_dp[c] - if was_ins[c] { 2 } else { 6 };
-            let del = curr_dp[c - 1] - if was_del { 2 } else { 6 };
-            (curr_dp[c], was_ins[c], was_del) = if ins >= del && ins >= sub {
-                (ins, true, false)
-            } else if sub >= del {
-                (sub, false, false)
-            } else {
-                (del, false, true)
-            };
-        }
-        if let Some(c_b) =
-            (c_lo..=c_hi).max_by_key(|&c| (curr_dp[c], -i32::try_from(c.abs_diff(r)).unwrap_or(0)))
-            && (curr_dp[c_b] >= best.0 || (r == rows && rows <= 16 && curr_dp[c_b] + 8 >= best.0))
-        {
-            best = (curr_dp[c_b].max(best.0), r, c_b);
-        }
-        std::mem::swap(&mut prev_dp, &mut curr_dp);
-    }
-    (best.1, best.2)
+    free_end_extension(q_slice, t_slice, rev)
 }
 
 fn project_spliced_ops_to_cigar(

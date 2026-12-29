@@ -1,4 +1,4 @@
-//! Scalar-reference vs AVX-512 parity of the dense chunk probe (AGENTS.md rule 5).
+//! Scalar-reference parity of dense chunk probing and AVX-512 tag matching (AGENTS.md rule 5).
 
 use super::*;
 
@@ -36,19 +36,30 @@ fn random_query(s: &mut u64) -> ProbeQuery {
 }
 
 #[test]
-fn chunk_masks_match_scalar_reference() {
+fn chunk_hits_match_scalar_reference() {
     let mut s = 0x9E37_79B9_7F4A_7C15;
+    let (mut got, mut want) = (Vec::with_capacity(8), Vec::with_capacity(8));
     for _ in 0..20_000 {
         let records: [PulsarHashRecord; 8] = std::array::from_fn(|_| random_record(&mut s));
         let q = random_query(&mut s);
         let len = (next(&mut s) % 9) as usize;
-        let scalar = tag_match_mask_scalar(&records[..len], &q);
-        assert_eq!(chunk_match_mask(&records[..len], &q), scalar);
+        got.clear();
+        want.clear();
+        append_chunk_hits(&mut got, &records[..len], &q);
+        let mut mask = tag_match_mask_scalar(&records[..len], &q);
+        while mask != 0 {
+            want.push(records[mask.trailing_zeros() as usize]);
+            mask &= mask - 1;
+        }
+        assert_eq!(got, want);
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: `avx512f` support was verified just above.
-            let chunk = unsafe { chunk_match_mask_avx512(&records[..len], &q) };
-            assert_eq!(chunk, scalar);
+            let full_scalar = tag_match_mask_scalar(&records, &q);
+            // SAFETY: `avx512f` verified above; `records` holds 8 `u64`s (64 bytes).
+            let v = unsafe { core::arch::x86_64::_mm512_loadu_si512(records.as_ptr().cast()) };
+            // SAFETY: `avx512f` verified above.
+            let full_avx = unsafe { tag_match_mask_avx512(v, 0xFF, &q) };
+            assert_eq!(full_avx, full_scalar);
         }
     }
 }

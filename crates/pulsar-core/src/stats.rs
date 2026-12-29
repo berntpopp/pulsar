@@ -1,6 +1,7 @@
 //! Shared statistical distributions, exact tail tests and multiple-testing correction (`BH-FDR`).
 
 use crate::fmath;
+use crate::ln_gamma_lanes::ln_gamma_quad;
 use crate::phasing::{AlleleSpecificJunction, AsjClass};
 
 /// Lanczos `g = 7`, 9-term coefficients of [`ln_gamma`].
@@ -71,6 +72,19 @@ pub fn beta_binomial_log_pmf(k: u32, n: u32, alpha: f64, beta: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     let theta = alpha + beta;
+    if alpha > 0.0 && beta > 0.0 && theta.is_finite() {
+        let g1 = ln_gamma_quad([
+            f64::from(n) + 1.0,
+            f64::from(k) + 1.0,
+            f64::from(n - k) + 1.0,
+            f64::from(k) + alpha,
+        ]);
+        let g2 = ln_gamma_quad([f64::from(n - k) + beta, theta, alpha, beta]);
+        return (g1[0] - g1[1] - g1[2]) + g1[3] + g2[0] + g2[1]
+            - g2[2]
+            - g2[3]
+            - ln_gamma(f64::from(n) + theta);
+    }
     ln_choose(n, k)
         + ln_gamma(f64::from(k) + alpha)
         + ln_gamma(f64::from(n - k) + beta)
@@ -80,58 +94,90 @@ pub fn beta_binomial_log_pmf(k: u32, n: u32, alpha: f64, beta: f64) -> f64 {
         - ln_gamma(f64::from(n) + theta)
 }
 
+/// Symmetric `mu = 0.5, rho < 1/3` beta-binomial half-tail `P(X <= k_min)`, stopping early once
+/// `2.0 * p_half > stop_two_sided`.
+fn sym_bb_half_tail(k_min: u32, n: u32, r: f64, stop_two_sided: f64) -> f64 {
+    let (nf, alpha) = (f64::from(n), 0.5 * (1.0 - r) / r);
+    let mut term = fmath::exp(beta_binomial_log_pmf(k_min, n, alpha, alpha));
+    let mut p_half = term;
+    for x in (1..=k_min).rev() {
+        if 2.0 * p_half > stop_two_sided {
+            break;
+        }
+        let xf = f64::from(x);
+        term *= (xf * (nf - xf + alpha)) / ((nf - xf + 1.0) * (xf - 1.0 + alpha));
+        p_half += term;
+        if term <= p_half * 1e-16 {
+            break;
+        }
+    }
+    p_half
+}
+
+/// Bit-exact `exact_beta_binomial_two_sided_p(k, n, mu, rho) <= cut` with zero-RAM early exit once
+/// the monotone tail sum exceeds `cut`.
+#[inline]
+#[must_use]
+pub(crate) fn bb_p_at_most(k: u32, n: u32, mu: f64, rho: f64, cut: f64) -> bool {
+    cut >= 1.0 || (cut >= 0.0 && bb_two_sided_p_capped(k, n, mu, rho, cut) <= cut)
+}
+
 /// Compute the exact two-sided Beta-Binomial p-value for `k` successes in `n` trials given `(mu, rho)`.
 #[must_use]
 pub fn exact_beta_binomial_two_sided_p(k: u32, n: u32, mu: f64, rho: f64) -> f64 {
+    bb_two_sided_p_capped(k, n, mu, rho, f64::INFINITY)
+}
+
+fn bb_two_sided_p_capped(k: u32, n: u32, mu: f64, rho: f64, stop: f64) -> f64 {
     if n == 0 {
         return 1.0;
     }
-    let k_obs = k.min(n);
-    let r = rho.clamp(1e-5, 0.99);
-    let nf = f64::from(n);
+    let (k_obs, r, nf) = (k.min(n), rho.clamp(1e-5, 0.99), f64::from(n));
     if (mu - 0.5).abs() <= 1e-12 && r < 1.0 / 3.0 {
         let k_min = k_obs.min(n - k_obs);
         if 2 * k_min == n {
             return 1.0;
         }
-        let alpha = 0.5 * (1.0 - r) / r;
-        let mut term = fmath::exp(beta_binomial_log_pmf(k_min, n, alpha, alpha));
-        let mut p_half = term;
-        for x in (1..=k_min).rev() {
-            let xf = f64::from(x);
-            term *= (xf * (nf - xf + alpha)) / ((nf - xf + 1.0) * (xf - 1.0 + alpha));
-            p_half += term;
-            if term <= p_half * 1e-16 {
-                break;
-            }
-        }
-        return (2.0 * p_half).clamp(0.0, 1.0);
+        return (2.0 * sym_bb_half_tail(k_min, n, r, stop)).clamp(0.0, 1.0);
     }
-    let p = mu.clamp(1e-6, 1.0 - 1e-6);
-    let theta = (1.0 - r) / r;
+    let (p, theta) = (mu.clamp(1e-6, 1.0 - 1e-6), (1.0 - r) / r);
     let (alpha, beta) = (p * theta, (1.0 - p) * theta);
     let start = fmath::exp(beta_binomial_log_pmf(k_obs, n, alpha, beta));
+    if 2.0 * start > stop {
+        return (2.0 * start).clamp(0.0, 1.0);
+    }
+    if start <= 0.0 {
+        return 0.0;
+    }
     let kf = f64::from(k_obs);
-    let lower = || pmf_tail_sum(start, (kf, nf), (alpha, beta));
-    let upper = || pmf_tail_sum(start, (nf - kf, nf), (beta, alpha));
-    // lower + upper = 1 + P(X = k) >= 1: a tail below 0.5 is the smaller one (skip the other).
-    let tail = if kf <= nf * p {
-        let lo = lower();
-        if lo < 0.5 { lo } else { lo.min(upper()) }
+    let (lo, up) = (((kf, nf), (alpha, beta)), ((nf - kf, nf), (beta, alpha)));
+    let (first, second) = if kf <= nf * p { (lo, up) } else { (up, lo) };
+    let t1 = pmf_tail_sum(start, first.0, first.1, stop);
+    let tail = if stop.is_finite() {
+        if 2.0 * t1 <= stop {
+            t1
+        } else {
+            pmf_tail_sum(start, second.0, second.1, stop)
+        }
+    } else if t1 < 0.5 {
+        t1
     } else {
-        let up = upper();
-        if up < 0.5 { up } else { up.min(lower()) }
+        t1.min(pmf_tail_sum(start, second.0, second.1, stop))
     };
     (2.0 * tail).clamp(0.0, 1.0)
 }
 
 /// `P(X <= from)` for `X ~ BetaBin(nf, sa, sb)` by the term ratio
 /// `P(x - 1) / P(x) = x (nf - x + sb) / ((nf - x + 1) (x - 1 + sa))`, starting at `start = P(from)`.
-/// With `sa >= 1` the terms rise at most once and then fall towards `x = 0`, so a term below `1e-17`
-/// of the sum ends the walk; with `sa < 1` they can rise again at `0` and every term is added.
-fn pmf_tail_sum(start: f64, (from, nf): (f64, f64), (sa, sb): (f64, f64)) -> f64 {
+/// Stops early once `2.0 * sum > stop_two_sided` (pass `f64::INFINITY` for the full tail).
+fn pmf_tail_sum(
+    start: f64,
+    (from, nf): (f64, f64),
+    (sa, sb): (f64, f64),
+    stop_two_sided: f64,
+) -> f64 {
     let (mut term, mut sum, mut x) = (start, start, from);
-    while x >= 1.0 {
+    while x >= 1.0 && 2.0 * sum <= stop_two_sided {
         term *= (x * (nf - x + sb)) / ((nf - x + 1.0) * (x - 1.0 + sa));
         sum += term;
         x -= 1.0;
@@ -599,7 +645,26 @@ mod tests {
                 (got - want).abs() <= 1e-9 * want + 1e-290,
                 "k={k} n={n} mu={mu} rho={rho}: {got:e} vs {want:e}"
             );
+            for cut in [
+                0.0,
+                0.01,
+                0.03,
+                0.5,
+                1.0,
+                got,
+                got.next_down(),
+                got.next_up(),
+            ] {
+                assert_eq!(
+                    bb_p_at_most(k, n, mu, rho, cut),
+                    got <= cut,
+                    "bb_p_at_most k={k} n={n} mu={mu} rho={rho} cut={cut:e} got={got:e}"
+                );
+            }
         }
+        assert!(!bb_p_at_most(0, 10, 0.5, 0.1, f64::NAN));
+        assert!(!bb_p_at_most(0, 10, 0.5, 0.1, -1e-9));
+        assert!(bb_p_at_most(0, 10, 0.5, 0.1, 1.5));
     }
 
     /// Reference values from exact rational arithmetic (python `fractions.Fraction`, all terms).

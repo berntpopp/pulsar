@@ -5,17 +5,20 @@
 use std::cell::RefCell;
 
 use crate::aligner_long_cand::local_window_anchors;
-use crate::aligner_long_nw_simd::{deletion_chunks, fill_row};
+use crate::aligner_long_nw_simd::run_rows;
+
+/// Band-edge sentinel score (below every reachable DP cell, well above `i32::MIN / 2`).
+pub(crate) const NEG_INF: i32 = -1 << 29;
 
 /// Reusable per-thread DP buffers across reads (capped at [`MAX_RETAINED_TB_BYTES`]).
 #[derive(Default)]
-struct NwScratch {
-    qm: Vec<u8>,
-    tm: Vec<u8>,
-    prev_dp: Vec<i32>,
-    curr_dp: Vec<i32>,
-    tb: Vec<u8>,
-    c_los: Vec<usize>,
+pub(crate) struct NwScratch {
+    pub(crate) qm: Vec<u8>,
+    pub(crate) tm: Vec<u8>,
+    pub(crate) prev_dp: Vec<i32>,
+    pub(crate) curr_dp: Vec<i32>,
+    pub(crate) tb: Vec<u8>,
+    pub(crate) c_los: Vec<usize>,
 }
 
 /// Cap retained `tb` buffer per worker thread so giant outlier reads do not pin RAM.
@@ -122,13 +125,13 @@ fn banded_spliced_nw_with_scratch(
     s.qm.extend(qm_in.iter().map(u8::to_ascii_uppercase));
     s.tm.clear();
     s.tm.extend(tm_in.iter().map(u8::to_ascii_uppercase));
-    let (band, neg_inf) = (band_width(rows, cols), -1 << 29);
+    let band = band_width(rows, cols);
     let b_stride = (2 * band + 3).min(cols + 3);
     let tb_len = (rows + 1) * b_stride;
     s.prev_dp.clear();
-    s.prev_dp.resize(cols + 1, neg_inf);
+    s.prev_dp.resize(cols + 1, NEG_INF);
     s.curr_dp.clear();
-    s.curr_dp.resize(cols + 1, neg_inf);
+    s.curr_dp.resize(cols + 1, NEG_INF);
     if s.tb.len() < tb_len {
         s.tb.resize(tb_len, 0);
     }
@@ -136,10 +139,33 @@ fn banded_spliced_nw_with_scratch(
     s.c_los.clear();
     s.c_los.resize(rows + 1, 0);
     s.prev_dp[0] = 0;
-    let mut prev_hi = cols.min(band);
-    for c in 1..=prev_hi {
+    for c in 1..=cols.min(band) {
         (s.prev_dp[c], s.tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
     }
+    run_rows(s, band, b_stride);
+    *dp_score += s.prev_dp[cols];
+    let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
+    if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
+        s.tb.clear();
+        s.tb.shrink_to(MAX_RETAINED_TB_BYTES);
+    }
+    ops
+}
+
+/// Shared row loop inlined into both the hoisted AVX2 runner and the scalar fallback.
+#[expect(
+    clippy::inline_always,
+    reason = "inlined into AVX2 target_feature runner to hoist CPU dispatch"
+)]
+#[inline(always)]
+pub(crate) fn run_nw_rows(
+    s: &mut NwScratch,
+    band: usize,
+    b_stride: usize,
+    mut on_row: impl FnMut(&Row, (&[i32], &mut [i32]), (&[u8], &mut [u8]), (&[u8], usize)),
+) {
+    let (rows, cols) = (s.qm.len(), s.tm.len());
+    let mut prev_hi = cols.min(band);
     for r in 1..=rows {
         #[expect(clippy::integer_division, reason = "band center interpolation")]
         let center = (r * cols) / rows;
@@ -148,8 +174,8 @@ fn banded_spliced_nw_with_scratch(
             break;
         }
         s.c_los[r] = c_lo;
-        // Left sentinel for `deletion_chunks`, `apply_deletions`, and the next row's diagonal.
-        s.curr_dp[c_lo.saturating_sub(1)] = neg_inf;
+        // Left sentinel for the deletion pass and the next row's diagonal.
+        s.curr_dp[c_lo.saturating_sub(1)] = NEG_INF;
         let (prev_rows, row_tb) = s.tb.split_at_mut(r * b_stride);
         let (prev_tb, row_tb) = (&prev_rows[(r - 1) * b_stride..], &mut row_tb[..b_stride]);
         if c_lo == 0 {
@@ -162,7 +188,7 @@ fn banded_spliced_nw_with_scratch(
             prev_hi,
             c_lo,
         };
-        fill_row(
+        on_row(
             &row,
             (&s.prev_dp, &mut s.curr_dp),
             (prev_tb, row_tb),
@@ -171,42 +197,24 @@ fn banded_spliced_nw_with_scratch(
         prev_hi = c_hi;
         std::mem::swap(&mut s.prev_dp, &mut s.curr_dp);
     }
-    *dp_score += s.prev_dp[cols];
-    let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
-    if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
-        s.tb.clear();
-        s.tb.shrink_to(MAX_RETAINED_TB_BYTES);
-    }
-    ops
 }
 
 pub(crate) struct Row {
-    q: u8,
-    prefer_ins: bool,
-    prev_lo: usize,
-    prev_hi: usize,
-    c_lo: usize,
+    pub(crate) q: u8,
+    pub(crate) prefer_ins: bool,
+    pub(crate) prev_lo: usize,
+    pub(crate) prev_hi: usize,
+    pub(crate) c_lo: usize,
 }
 
-/// Cells `max(c_lo, 1)..=c_hi` of one row: on equal scores insertion beats a diagonal only when
-/// extending an insertion or `prefer_ins`, and a diagonal beats a deletion unless it extends one.
-/// Two passes with the same result: the diagonal/insertion choice depends only on the previous
-/// row (a branch-free loop the compiler vectorises), then a deletion overrides it where it wins.
-/// Inlined into the AVX2 copy in `aligner_long_nw_simd` (same code, wider vectors).
-#[expect(
-    clippy::inline_always,
-    reason = "multiversioned by its AVX2 target_feature caller"
-)]
-#[inline(always)]
-pub(crate) fn fill_row_body(
+/// Scalar reference for one NW row: diagonal/insertion pass followed by left-to-right deletions.
+pub(crate) fn fill_row_scalar(
     row: &Row,
     (prev_dp, curr_dp): (&[i32], &mut [i32]),
     (prev_tb, row_tb): (&[u8], &mut [u8]),
     (tm, c_hi): (&[u8], usize),
 ) {
     let c0 = row.c_lo.max(1);
-    // Previous-row ops exist for `prev_lo..prev_lo + b_stride` (`prev_lo <= c_lo` as the band
-    // centre never moves left); cells past that read "not an insertion", like the bounds check.
     let tb_end = (c_hi + 1)
         .min(row.prev_lo + prev_tb.len())
         .min(row.prev_hi + 1)
@@ -221,19 +229,13 @@ pub(crate) fn fill_row_body(
         cells,
         ins_ops.unwrap_or(&[]),
     );
-    let curr_dp = &mut curr_dp[..=c_hi];
-    let (c, extend) = deletion_chunks(curr_dp, row_tb, (c0, row.c_lo));
-    apply_deletions(curr_dp, row_tb, (c, row.c_lo), extend);
+    apply_deletions(&mut curr_dp[..=c_hi], row_tb, (c0, row.c_lo), false);
 }
 
 /// Best of diagonal and insertion for cells `range` (`tb_off` = `range.start - c_lo`); a cell
 /// extends an insertion when its `ins_ops` entry is `1` (`ins_ops` empty: never).
-#[expect(
-    clippy::inline_always,
-    reason = "vectorised inside the AVX2 `fill_row` copy"
-)]
-#[inline(always)]
-fn diag_or_ins(
+#[inline]
+pub(crate) fn diag_or_ins(
     row: &Row,
     (prev_dp, curr_dp, row_tb): (&[i32], &mut [i32], &mut [u8]),
     tm: &[u8],
@@ -266,6 +268,7 @@ fn diag_or_ins(
 /// Deletions from the left: an opening one (`-6`) wins only when strictly better than the
 /// cell's diagonal/insertion pick; an extending one (`-2`) also wins a tie with a diagonal.
 /// Cells from `c` on; `extend`: cell `c - 1` is a deletion. Also the SIMD scan's oracle.
+#[inline]
 pub(crate) fn apply_deletions(
     curr_dp: &mut [i32],
     row_tb: &mut [u8],
