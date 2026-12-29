@@ -265,3 +265,104 @@ fn deep_intronic_gene_span_fallback_and_effect_size_aware_lead() {
     assert_eq!(calls[0].lead_junction.row.key.acceptor_pos(), 15_000);
     assert_eq!(calls[0].num_tested_junctions, 2);
 }
+
+#[test]
+fn chrom_alias_map_handles_chr_prefix_mito_and_exact_precedence() {
+    let chroms = vec!["chr1".into(), "2".into(), "chrM".into(), "MT".into()];
+    let map = build_chrom_alias_map(&chroms);
+    assert_eq!(map.get("chr1"), Some(&0));
+    assert_eq!(map.get("1"), Some(&0));
+    assert_eq!(map.get("2"), Some(&1));
+    assert_eq!(map.get("chr2"), Some(&1));
+    // Exact names take precedence over aliases when both exist.
+    assert_eq!(map.get("chrM"), Some(&2));
+    assert_eq!(map.get("MT"), Some(&3));
+    assert_eq!(map.get("chrMT"), Some(&2));
+
+    let bare_mt = build_chrom_alias_map(&["1".into(), "MT".into()]);
+    assert_eq!(bare_mt.get("chr1"), Some(&0));
+    assert_eq!(bare_mt.get("chrM"), Some(&1));
+    assert_eq!(bare_mt.get("chrMT"), Some(&1));
+    assert_eq!(bare_mt.get("M"), Some(&1));
+}
+
+fn mk_test_cell(chrom: u8, d: u32, a: u32, strand: SpliceStrand, p: f64) -> Fraser2CohortOutlier {
+    Fraser2CohortOutlier {
+        sample_idx: 0,
+        row: Fraser2JaccardRow {
+            key: PackedJunctionKey::new(chrom, d, a, strand).expect("key"),
+            split_count: 50,
+            ambiguous_split: 0,
+            h1_alt_count: 0,
+            h2_ref_count: 0,
+            donor_split_sum: 50,
+            acceptor_split_sum: 50,
+            unsplit_donor: 10,
+            unsplit_acceptor: 10,
+            jaccard: 0.8,
+        },
+        total_denom: 60,
+        cohort_mean_jaccard: 0.1,
+        delta_jaccard: 0.7,
+        z_score: 8.0,
+        p_value: p,
+        padj_fdr: p,
+    }
+}
+
+#[test]
+fn gene_aggregator_labels_readthrough_up_down_and_respects_fdr_and_chrom_shuffle() {
+    let tx = |id: &str, chrom_id: u8, strand: SpliceStrand, exons: &[(u32, u32)]| QuantTranscript {
+        transcript_id: id.into(),
+        gene_id: format!("G_{id}"),
+        gene_name: id.into(),
+        chrom_id,
+        strand,
+        exons: exons.to_vec(),
+    };
+    let txs_a = vec![
+        tx("L", 0, Forward, &[(1_000, 1_200), (2_000, 2_200)]),
+        tx("R", 0, Forward, &[(10_000, 10_200), (11_000, 11_200)]),
+        tx("L2", 1, Reverse, &[(1_000, 1_200), (2_000, 2_200)]),
+        tx("R2", 1, Reverse, &[(10_000, 10_200), (11_000, 11_200)]),
+    ];
+    let mut txs_b = txs_a.clone();
+    txs_b.reverse();
+    let (idx_a, idx_b) = (
+        GeneQuantIndex::build(2, &txs_a),
+        GeneQuantIndex::build(2, &txs_b),
+    );
+    let cells = [
+        mk_test_cell(0, 1_200, 11_000, Forward, 1e-4),
+        mk_test_cell(1, 1_200, 11_000, Reverse, 2e-3),
+        mk_test_cell(0, 1_200, 2_000, Forward, 5e-2),
+    ];
+    let (mut agg_a, mut agg_b) = (GeneAggregator::new(&idx_a), GeneAggregator::new(&idx_b));
+    let by_a = agg_a.aggregate_sample(0, &cells, 0.1, FdrMethod::By);
+    let by_b = agg_b.aggregate_sample(0, &cells, 0.1, FdrMethod::By);
+    assert_eq!(by_a, by_b, "GTF order independence");
+    assert_eq!(agg_a.matched_junctions(), 3);
+    let names: Vec<(&str, SpliceConsequence)> = by_a
+        .iter()
+        .map(|g| (g.gene_id.as_str(), g.consequence))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("G_L::G_R", SpliceConsequence::ConjoinedReadThrough),
+            ("G_R2::G_L2", SpliceConsequence::ConjoinedReadThrough),
+            ("G_L", SpliceConsequence::Annotated),
+        ]
+    );
+    let bh = agg_a.aggregate_sample(0, &cells, 0.1, FdrMethod::Bh);
+    assert!(
+        by_a.iter()
+            .zip(&bh)
+            .all(|(y, h)| h.padjust_gene <= y.padjust_gene)
+    );
+    assert!(
+        by_a.iter()
+            .zip(&bh)
+            .any(|(y, h)| h.padjust_gene < y.padjust_gene)
+    );
+}

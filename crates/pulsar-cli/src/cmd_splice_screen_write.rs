@@ -14,6 +14,15 @@ use pulsar_core::splicing::{
 use pulsar_io::partial_file::PartialFile;
 use pulsar_io::retry_io::RetryIo;
 
+use super::gene::GeneCollector;
+
+/// Shared sink for junction rows and optional `--gtf` gene-level aggregation.
+pub(super) struct ScreenOut<'a, 'b, 'g> {
+    pub(super) fmt: &'a RowFmt<'a>,
+    pub(super) w: &'b mut dyn Write,
+    pub(super) gene: Option<&'b mut GeneCollector<'g>>,
+}
+
 /// Row formatting context shared by the default and `--all` writers.
 pub(super) struct RowFmt<'a> {
     pub(super) samples: &'a [(String, PathBuf)],
@@ -128,15 +137,14 @@ impl AllCell {
 pub(super) fn write_all(
     cohort: &[Vec<Fraser2JaccardRow>],
     cfg: &Fraser2OutlierConfig,
-    fmt: &RowFmt<'_>,
-    w: &mut dyn Write,
+    out: &mut ScreenOut<'_, '_, '_>,
     batch: usize,
 ) -> io::Result<()> {
     let screen = CohortScreen::new(cohort, cfg);
     let (tested, p_vals) = screen.cells(0..cohort.len(), cfg.max_fdr, |c| c.p_value);
     let m = tested.max(p_vals.len());
     let bh = BhPadj::new(p_vals, m);
-    let n_reported = fmt.samples.len();
+    let n_reported = out.fmt.samples.len();
     for lo in (0..n_reported).step_by(batch) {
         let samples = lo..(lo + batch).min(n_reported);
         let mut cells = screen.cells(samples, cfg.max_fdr, AllCell::new).1;
@@ -147,19 +155,27 @@ pub(super) fn write_all(
                 .then(a.p.total_cmp(&b.p))
                 .then(a.key.cmp(&b.key))
         });
+        if let Some(gene) = out.gene.as_deref_mut() {
+            for block in cells.chunk_by(|a, b| a.sample == b.sample) {
+                let sample_idx = block[0].sample as usize;
+                let expanded: Vec<Fraser2CohortOutlier> =
+                    block.iter().map(|c| c.expand(bh.padj(c.p))).collect();
+                gene.observe_sample(sample_idx, &expanded);
+            }
+        }
         for window in cells.chunks(1 << 20) {
             let bufs: Vec<io::Result<Vec<u8>>> = window
                 .par_chunks(1 << 14)
                 .map(|part| {
                     let mut buf = Vec::with_capacity(part.len() * 96);
                     for c in part {
-                        fmt.row(&mut buf, &c.expand(bh.padj(c.p)), 0)?;
+                        out.fmt.row(&mut buf, &c.expand(bh.padj(c.p)), 0)?;
                     }
                     Ok(buf)
                 })
                 .collect();
             for buf in bufs {
-                w.write_all(&buf?)?;
+                out.w.write_all(&buf?)?;
             }
         }
     }
@@ -168,27 +184,40 @@ pub(super) fn write_all(
 
 /// Write through a 1 MiB buffer, gzip (fast level) when `path` ends in `.gz`; via `<path>.partial`,
 /// renamed when complete, so a failed run leaves no output.
-pub(super) fn with_output<T>(
+pub(super) fn with_output_err<T, E>(
     path: &Path,
-    body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
-) -> io::Result<T> {
-    let partial = PartialFile::for_output(path)?;
-    let file = RetryIo::new(fs::File::create(
-        partial.as_ref().map_or(path, PartialFile::path),
-    )?);
+    on_io: impl Fn(io::Error) -> E,
+    body: impl FnOnce(&mut dyn Write) -> Result<T, E>,
+) -> Result<T, E> {
+    let partial = PartialFile::for_output(path).map_err(&on_io)?;
+    let file = RetryIo::new(
+        fs::File::create(partial.as_ref().map_or(path, PartialFile::path)).map_err(&on_io)?,
+    );
     let out = if path.extension().is_some_and(|e| e == "gz") {
         let mut w = BufWriter::with_capacity(1 << 20, GzEncoder::new(file, Compression::fast()));
         let out = body(&mut w)?;
         w.into_inner()
-            .map_err(io::IntoInnerError::into_error)?
-            .finish()?;
+            .map_err(|e| on_io(e.into_error()))?
+            .finish()
+            .map_err(&on_io)?;
         out
     } else {
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let out = body(&mut w)?;
-        w.flush()?;
+        w.flush().map_err(&on_io)?;
         out
     };
-    partial.map_or(Ok(()), PartialFile::commit)?;
+    partial
+        .map_or(Ok(()), PartialFile::commit)
+        .map_err(&on_io)?;
     Ok(out)
+}
+
+/// [`with_output_err`] specialized to [`io::Result`].
+#[cfg(test)]
+pub(super) fn with_output<T>(
+    path: &Path,
+    body: impl FnOnce(&mut dyn Write) -> io::Result<T>,
+) -> io::Result<T> {
+    with_output_err(path, |e| e, body)
 }

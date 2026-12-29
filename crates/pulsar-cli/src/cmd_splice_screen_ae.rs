@@ -1,14 +1,14 @@
 //! `splice-screen --null bb-ae` (the default null, #363): argument checks and streaming per-sample
 //! output of the `pulsar_core::splicing_ae` screen (#377).
 
-use std::io::{self, Write};
+use std::io;
 
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
 use pulsar_core::splicing_ae_screen::{PreparedBbAe, SpliceAeConfig, prepare_bb_ae};
 
-use super::{Mode, RowFmt, SpliceScreenArgs, no_data_names};
+use super::{Mode, ScreenOut, SpliceScreenArgs, no_data_names};
 use crate::CliError;
 use crate::cohort_out::stands_apart_messages;
 
@@ -67,24 +67,27 @@ pub(super) fn bb_ae_prepare<'a>(
     Ok(prep)
 }
 
-/// Stream per-sample `bb-ae` rows directly to `w` without materializing all `J x N` cells (#377).
+/// Stream per-sample `bb-ae` rows directly to `out` without materializing all `J x N` cells (#377).
 #[expect(clippy::print_stderr, reason = "user-facing log of the bb-ae fit")]
 pub(super) fn bb_ae_write(
     prep: &PreparedBbAe<'_>,
     a: &SpliceScreenArgs,
     ae: &SpliceAeConfig,
     (cfg, mode): (&Fraser2OutlierConfig, Mode),
-    (fmt, w): (&RowFmt<'_>, &mut dyn Write),
+    out: &mut ScreenOut<'_, '_, '_>,
 ) -> io::Result<Vec<usize>> {
     let mut per_sample = vec![0usize; a.samples.len()];
     let tested = prep.stream_samples(cfg, ae.fdr_method, |sample_idx, cells| {
+        if let Some(gene) = out.gene.as_deref_mut() {
+            gene.observe_sample(sample_idx, cells);
+        }
         for c in cells {
             if c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard {
                 if mode == Mode::Rank && !a.all && per_sample[sample_idx] >= a.top_k {
                     break;
                 }
                 per_sample[sample_idx] += 1;
-                fmt.row(w, c, per_sample[sample_idx])?;
+                out.fmt.row(out.w, c, per_sample[sample_idx])?;
             }
         }
         Ok::<(), io::Error>(())

@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{
     CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
     intron_jaccard_denom, recompute_cohort_beta_binomial,
@@ -22,13 +23,16 @@ use crate::{CliError, next_arg_path, next_parsed};
 
 #[path = "cmd_splice_screen_ae.rs"]
 mod ae;
+#[path = "cmd_splice_screen_gene.rs"]
+mod gene;
 #[path = "cmd_splice_screen_input.rs"]
 mod input;
 #[path = "cmd_splice_screen_write.rs"]
 mod write;
 use ae::{bb_ae_opts, bb_ae_prepare, bb_ae_write};
+use gene::{GeneCollector, GeneScreenOpts, build_gene_index, collect_loo_genes, load_gtf_models};
 use input::load_cohort;
-use write::{RowFmt, with_output, write_all};
+use write::{RowFmt, ScreenOut, with_output_err, write_all};
 
 /// Smallest cohort whose FDR calls are calibrated (H14 on the LOO null: calls inflate below 100).
 const MIN_CALL_N: usize = 100;
@@ -45,7 +49,7 @@ pub(crate) enum Mode {
     Rank,
 }
 
-/// Parsed `pulsar splice-screen` arguments.
+/// Parsed `pulsar splice-screen` arguments (kept stable for `cmd_splice_screen_input`).
 pub(crate) struct SpliceScreenArgs {
     samples: Vec<(String, PathBuf)>,
     panel: Vec<(String, PathBuf)>,
@@ -55,6 +59,12 @@ pub(crate) struct SpliceScreenArgs {
     all: bool,
     /// `--null bb-ae` (default) options; `None` = `--null loo-bb`, the LOO beta-binomial null.
     bb_ae: Option<SpliceAeConfig>,
+}
+
+/// Top-level `pulsar splice-screen` CLI options including optional `--gtf` gene aggregation.
+pub(crate) struct SpliceScreenCli {
+    pub(super) args: SpliceScreenArgs,
+    pub(super) gtf: Option<PathBuf>,
 }
 
 impl SpliceScreenArgs {
@@ -76,15 +86,15 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
     Ok((name.to_owned(), PathBuf::from(path)))
 }
 
-pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenArgs, CliError> {
+pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCli, CliError> {
     let (mut samples, mut panel, mut out, mut top_k) = (Vec::new(), Vec::new(), None, 10);
     let (mut all, mut null, mut ae) = (false, String::from("bb-ae"), SpliceAeConfig::default());
-    let mut fdr = None;
-    let mut idx = 0;
+    let (mut fdr, mut gtf, mut idx) = (None, None, 0);
     while idx < args.len() {
         let flag = args[idx].as_str();
         match flag {
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
+            "--gtf" => gtf = Some(next_arg_path(args, &mut idx, flag)?),
             "--top-k" => top_k = next_parsed(args, &mut idx, flag)?,
             "--all" => all = true,
             "--null" => null = next_parsed(args, &mut idx, flag)?,
@@ -114,16 +124,23 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenAr
     if let Some((dup, _)) = samples.iter().chain(&panel).find(|(n, _)| !names.insert(n)) {
         return invalid(format!("duplicate sample name '{dup}'"));
     }
-    let inputs = samples.iter().chain(&panel);
-    crate::align_args::check_cohort_paths(inputs, &out, &[".samples.tsv"])?;
-    Ok(SpliceScreenArgs {
+    let gtf_in = gtf.as_ref().map(|p| (String::from("--gtf"), p.clone()));
+    let inputs = samples.iter().chain(&panel).chain(&gtf_in);
+    let exts: &[&str] = if gtf.is_some() {
+        &[".samples.tsv", ".genes.tsv"]
+    } else {
+        &[".samples.tsv"]
+    };
+    crate::align_args::check_cohort_paths(inputs, &out, exts)?;
+    let args = SpliceScreenArgs {
         samples,
         panel,
         out,
         top_k,
         all,
         bb_ae: bb_ae_opts(&null, ae, fdr.as_deref())?,
-    })
+    };
+    Ok(SpliceScreenCli { args, gtf })
 }
 
 pub(crate) fn screen_mode(n: usize) -> Result<Mode, CliError> {
@@ -291,407 +308,138 @@ fn check_samples_with_data(
         })
 }
 
-pub(crate) fn execute_splice_screen(a: &SpliceScreenArgs) -> Result<(), CliError> {
+fn write_loo_non_all(
+    cohort: &[Vec<Fraser2JaccardRow>],
+    loo: Option<&CohortScreen<'_>>,
+    a: &SpliceScreenArgs,
+    (cfg, mode): (&Fraser2OutlierConfig, Mode),
+    out: &mut ScreenOut<'_, '_, '_>,
+) -> std::io::Result<Vec<usize>> {
+    if let (Some(sc), Some(g)) = (loo, out.gene.as_deref_mut()) {
+        collect_loo_genes(sc, a.samples.len(), ALL_BATCH, g);
+    }
+    let mut per_sample = vec![0usize; a.samples.len()];
+    let cells = screen(cohort, cfg, a.samples.len(), mode, Some(a.top_k));
+    for c in &cells {
+        per_sample[c.sample_idx] += 1;
+        out.fmt.row(out.w, c, per_sample[c.sample_idx])?;
+    }
+    Ok(per_sample)
+}
+
+fn write_extra_tables(
+    a: &SpliceScreenArgs,
+    (mode, chroms): (Mode, &[String]),
+    (per_sample, tested, apart): (&[usize], &[usize], &[usize]),
+    gene: Option<&GeneCollector<'_>>,
+) -> Result<(), CliError> {
+    if let Some(path) = extra_table(&a.out, ".samples.tsv") {
+        let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
+        let calls = (mode == Mode::Calls && !a.all).then_some(per_sample);
+        write_output(&path, sample_summary(&names, calls, tested, apart))
+            .map_err(|e| file_err(&path, e))?;
+    }
+    if let Some(g) = gene
+        && let Some(path) = extra_table(&a.out, ".genes.tsv")
+    {
+        write_output(&path, g.format_tsv(&a.samples, chroms)).map_err(|e| file_err(&path, e))?;
+    }
+    Ok(())
+}
+
+fn write_screen_main(
+    cli: &SpliceScreenCli,
+    cohort: &[Vec<Fraser2JaccardRow>],
+    ae_prep: Option<&(
+        SpliceAeConfig,
+        pulsar_core::splicing_ae_screen::PreparedBbAe<'_>,
+    )>,
+    loo_screen: Option<&CohortScreen<'_>>,
+    (cfg, mode, fmt, gene): (
+        &Fraser2OutlierConfig,
+        Mode,
+        &RowFmt<'_>,
+        Option<&mut GeneCollector<'_>>,
+    ),
+) -> Result<Vec<usize>, CliError> {
+    let a = &cli.args;
+    with_output_err(
+        &a.out,
+        |e| file_err(&a.out, e),
+        |w| {
+            fmt.header(w).map_err(|e| file_err(&a.out, e))?;
+            let mut out = ScreenOut { fmt, w, gene };
+            let per = if let Some((ae, prep)) = ae_prep {
+                bb_ae_write(prep, a, ae, (cfg, mode), &mut out).map_err(|e| file_err(&a.out, e))?
+            } else if a.all {
+                write_all(cohort, cfg, &mut out, ALL_BATCH).map_err(|e| file_err(&a.out, e))?;
+                vec![0usize; a.samples.len()]
+            } else {
+                write_loo_non_all(cohort, loo_screen, a, (cfg, mode), &mut out)
+                    .map_err(|e| file_err(&a.out, e))?
+            };
+            if let (Some(gtf), Some(g)) = (cli.gtf.as_deref(), out.gene.as_deref()) {
+                g.check_matched(gtf)?;
+            }
+            Ok(per)
+        },
+    )
+}
+
+pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliError> {
+    let a = &cli.args;
     screen_mode(a.samples.len() + a.panel.len())?;
     check_output(&a.out)?;
+    let gtf_models = cli.gtf.as_deref().map(load_gtf_models).transpose()?;
     let (cohort, chroms) = load_cohort(a)?;
     check_samples_with_data(&cohort, a)?;
-    // The fit and the tested cells do not depend on the output filters. Fitted before the output is
-    // opened, so an untestable cohort writes no `.partial`.
+    let gene_idx = cli
+        .gtf
+        .as_deref()
+        .zip(gtf_models.as_deref())
+        .map(|(p, m)| build_gene_index(p, m, &chroms))
+        .transpose()?;
+    // Fit before opening outputs so an untestable cohort or mismatched GTF writes no `.partial`.
     let cfg = Fraser2OutlierConfig::default();
     let ae_prep = a
         .bb_ae
         .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg, a).map(|p| (ae, p)))
         .transpose()?;
+    let loo_screen = ae_prep.is_none().then(|| CohortScreen::new(&cohort, &cfg));
     let (tested, comparable): (Vec<usize>, Vec<bool>) = ae_prep.as_ref().map_or_else(
         || {
-            (CohortScreen::new(&cohort, &cfg)
-                .tested_per_sample()
-                .into_iter())
-            .unzip()
+            loo_screen
+                .iter()
+                .flat_map(CohortScreen::tested_per_sample)
+                .unzip()
         },
         |(_, prep)| prep.tested.iter().map(|&t| (t, t > 0)).unzip(),
     );
     let mode = usable_mode(&comparable, a)?;
     let cfg = screen_cfg(mode, a.all);
+    let fdr = a.bb_ae.map_or(FdrMethod::By, |ae| ae.fdr_method);
+    let opts = GeneScreenOpts {
+        cfg,
+        mode,
+        fdr,
+        top_k: a.top_k,
+        all: a.all,
+    };
+    let mut gene = gene_idx.as_ref().map(|idx| GeneCollector::new(idx, opts));
     let fmt = RowFmt {
         samples: &a.samples,
         chroms: &chroms,
         padj: mode == Mode::Calls || a.all,
     };
     warn_untestable(&a.samples, &tested);
-    let per_sample = with_output(&a.out, |w| {
-        fmt.header(w)?;
-        if let Some((ae, prep)) = &ae_prep {
-            return bb_ae_write(prep, a, ae, (&cfg, mode), (&fmt, w));
-        }
-        let mut per_sample = vec![0usize; a.samples.len()];
-        if a.all {
-            write_all(&cohort, &cfg, &fmt, w, ALL_BATCH)?;
-            return Ok(per_sample);
-        }
-        let cells = screen(&cohort, &cfg, a.samples.len(), mode, Some(a.top_k));
-        for c in &cells {
-            per_sample[c.sample_idx] += 1;
-            fmt.row(w, c, per_sample[c.sample_idx])?;
-        }
-        Ok(per_sample)
-    })
-    .map_err(|e| file_err(&a.out, e))?;
-    if let Some(path) = extra_table(&a.out, ".samples.tsv") {
-        let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
-        let calls = (mode == Mode::Calls && !a.all).then_some(per_sample.as_slice());
-        let apart: Vec<usize> = (ae_prep.iter())
-            .flat_map(|(_, prep)| prep.standing_apart.groups.iter().flatten().copied())
-            .collect();
-        write_output(&path, sample_summary(&names, calls, &tested, &apart))
-            .map_err(|e| file_err(&path, e))?;
-    }
-    Ok(())
+    let out_ctx = (&cfg, mode, &fmt, gene.as_mut());
+    let per = write_screen_main(cli, &cohort, ae_prep.as_ref(), loo_screen.as_ref(), out_ctx)?;
+    let apart: Vec<usize> = (ae_prep.iter())
+        .flat_map(|(_, prep)| prep.standing_apart.groups.iter().flatten().copied())
+        .collect();
+    write_extra_tables(a, (mode, &chroms), (&per, &tested, &apart), gene.as_ref())
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{fs, io};
-
-    use pulsar_core::quant_outrider::FdrMethod;
-    use pulsar_core::splicing::{PackedJunctionKey, SpliceStrand, drop_unsplit_junctions};
-
-    use super::input::parse_fraser_tsv;
-    use super::*;
-
-    #[test]
-    fn splice_screen_drops_junctions_without_split_reads_in_any_sample() {
-        let tsv = |a: u32, b: u32| {
-            format!(
-                "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
-                 chr1\t100\t200\t+\t0\t30\t0.003\nchr1\t300\t400\t+\t{a}\t30\t{b}\n"
-            )
-        };
-        let mut chroms = Vec::new();
-        let mut cohort = vec![
-            parse_fraser_tsv(&tsv(0, 0), &mut chroms).unwrap_or_default(),
-            parse_fraser_tsv(&tsv(5, 0), &mut chroms).unwrap_or_default(),
-        ];
-        drop_unsplit_junctions(&mut cohort);
-        let donors: Vec<Vec<u32>> = cohort
-            .iter()
-            .map(|rows| rows.iter().map(|r| r.key.donor_pos()).collect())
-            .collect();
-        assert_eq!(donors, [[300], [300]]);
-    }
-
-    #[test]
-    fn splice_screen_mode_follows_cohort_size_gates() {
-        let err = screen_mode(24).map_err(|e| e.to_string());
-        assert!(err.is_err_and(|e| e.contains("--panel")));
-        for n in [25, 40, 99] {
-            assert_eq!(screen_mode(n).ok(), Some(Mode::Rank), "N = {n}");
-        }
-        assert_eq!(screen_mode(100).ok(), Some(Mode::Calls));
-    }
-
-    #[test]
-    fn splice_screen_flags_samples_with_more_than_50_calls() {
-        let names = [String::from("a"), String::from("b")];
-        let got = sample_summary(&names, Some(&[50, 51]), &[900, 1_000], &[]);
-        assert_eq!(
-            got,
-            "sample\tcalls\tqc\ttested\na\t50\tPASS\t900\nb\t51\tFAIL\t1000\n"
-        );
-    }
-
-    #[test]
-    fn splice_screen_flags_samples_without_enough_tested_cells() {
-        let names = ["empty", "half", "ok"].map(String::from);
-        // The panel (last three) sets the cohort median of 1000 too.
-        let got = sample_summary(
-            &names,
-            Some(&[0, 1, 2]),
-            &[0, 499, 500, 1_000, 1_000, 1_000, 1_000],
-            &[],
-        );
-        assert_eq!(
-            got,
-            "sample\tcalls\tqc\ttested\nempty\t0\tNO_DATA\t0\nhalf\t1\tLOW_DATA\t499\n\
-             ok\t2\tPASS\t500\n"
-        );
-    }
-
-    #[test]
-    fn loo_bb_tested_counts_match_the_tested_cells() {
-        let (mut cohort, _) = synthetic_cohort();
-        cohort[3].clear();
-        let cfg = screen_cfg(Mode::Rank, true);
-        let screen = CohortScreen::new(&cohort, &cfg);
-        let (total, cells) = screen.cells(0..cohort.len(), 1.0, |c| c.sample_idx);
-        let per = screen.tested_per_sample();
-        assert_eq!(per.iter().map(|t| t.0).sum::<usize>(), total);
-        for (s, &(n, comparable)) in per.iter().enumerate() {
-            assert_eq!(n, cells.iter().filter(|&&c| c == s).count(), "sample {s}");
-            assert_eq!(comparable, n > 0, "sample {s}");
-        }
-    }
-
-    #[test]
-    fn splice_screen_site_sums_add_junctions_sharing_a_site_across_strands() {
-        let tsv = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
-                   chr1\t100\t200\t+\t3\t0\t0.5\nchr1\t100\t300\t.\t4\t0\t0.5\n";
-        let rows = parse_fraser_tsv(tsv, &mut Vec::new()).unwrap_or_default();
-        let sums: Vec<_> = rows
-            .iter()
-            .map(|r| (r.donor_split_sum, r.acceptor_split_sum))
-            .collect();
-        assert_eq!(sums, [(7, 3), (7, 4)]);
-    }
-
-    #[test]
-    fn splice_screen_rejects_unknown_flags_and_empty_sample_specs() {
-        let bad = |v: &[&str]| {
-            let a: Vec<String> = v.iter().map(|s| (*s).to_owned()).collect();
-            parse_splice_screen_args(&a).is_err()
-        };
-        for case in [
-            &["-o", "o.tsv", "--bogus=1", "a=x.tsv"][..],
-            &["-o", "o.tsv", "=x.tsv"],
-            &["-o", "o.tsv", "a="],
-            &["-o", "o.tsv", "a=x.tsv", "--panel", "=y.tsv"],
-        ] {
-            assert!(bad(case), "{case:?}");
-        }
-    }
-
-    #[test]
-    fn splice_screen_rejects_duplicate_names_empty_cohort_and_zero_top_k() {
-        let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
-        let bad = |v: &[&str]| parse_splice_screen_args(&args(v)).is_err();
-        assert!(bad(&["-o", "o.tsv", "a=x.tsv", "a=y.tsv"]));
-        assert!(bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "a=y.tsv"]));
-        assert!(bad(&["-o", "o.tsv", "--panel", "a=y.tsv"]));
-        assert!(bad(&["-o", "o.tsv", "--top-k", "0", "a=x.tsv"]));
-        assert!(!bad(&["-o", "o.tsv", "a=x.tsv", "--panel", "b=y.tsv"]));
-        assert!(bad(&[
-            "-o",
-            "o.tsv",
-            "--null",
-            "loo-bb",
-            "--latent-q",
-            "3",
-            "a=x.tsv"
-        ]));
-        let default = parse_splice_screen_args(&args(&["-o", "o", "--latent-q", "3", "a=x"]));
-        assert_eq!(
-            default.ok().and_then(|a| a.bb_ae).and_then(|c| c.latent_q),
-            Some(3),
-            "bb-ae is the default null"
-        );
-        let loo = parse_splice_screen_args(&args(&["-o", "o", "--null", "loo-bb", "a=x"]));
-        assert!(loo.is_ok_and(|a| a.bb_ae.is_none()));
-        assert!(bad(&["-o", "o.tsv", "--null", "bb", "a=x.tsv"]));
-        assert!(bad(&[
-            "-o",
-            "o.tsv",
-            "--null",
-            "bb-ae",
-            "--latent-q",
-            "0",
-            "a=x.tsv"
-        ]));
-        assert!(bad(&[
-            "-o",
-            "o.tsv",
-            "--null",
-            "bb-ae",
-            "--fdr-method",
-            "x",
-            "a=x.tsv"
-        ]));
-        let ok = parse_splice_screen_args(&args(&[
-            "-o",
-            "o",
-            "--null",
-            "bb-ae",
-            "--fdr-method",
-            "bh",
-            "a=x",
-        ]));
-        let ae = ok.ok().and_then(|a| a.bb_ae);
-        assert_eq!(
-            ae.map(|c| (c.latent_q, c.fdr_method)),
-            Some((None, FdrMethod::Bh))
-        );
-    }
-
-    /// 30 samples x 40 junctions on 2 contigs (pairs share a donor), LCG counts with ~20 % zero
-    /// splits and planted low-split outliers in samples 0-1.
-    fn synthetic_cohort() -> (Vec<Vec<Fraser2JaccardRow>>, Vec<String>) {
-        let (mut chroms, mut cohort, mut x) = (Vec::new(), Vec::new(), 0x5eed_u64);
-        let mut next = |m: u32| {
-            x = x
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            u32::try_from((x >> 33) % u64::from(m)).unwrap_or(0)
-        };
-        for s in 0..30u32 {
-            let mut tsv = String::from(
-                "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n",
-            );
-            for j in 0..40u32 {
-                let base = if s < 2 && j % 9 == 0 { 0 } else { 30 };
-                let split = if next(5) == 0 { 0 } else { base + next(60) };
-                let u = next(25);
-                let (chrom, don) = (1 + u32::from(j % 5 == 0), 1_000 + (j >> 1) * 1_000);
-                let acc = don + 300 + (j % 2) * 200;
-                let jac = f64::from(split) / f64::from((split + u).max(1));
-                let _ = writeln!(tsv, "chr{chrom}\t{don}\t{acc}\t+\t{split}\t{u}\t{jac:.6}");
-            }
-            cohort.push(parse_fraser_tsv(&tsv, &mut chroms).unwrap_or_default());
-        }
-        drop_unsplit_junctions(&mut cohort);
-        (cohort, chroms)
-    }
-
-    #[test]
-    fn splice_screen_streamed_all_equals_materialised_all_bytes() {
-        let (cohort, chroms) = synthetic_cohort();
-        let samples: Vec<(String, PathBuf)> =
-            (0..20).map(|s| (format!("S{s}"), PathBuf::new())).collect();
-        let fmt = RowFmt {
-            samples: &samples,
-            chroms: &chroms,
-            padj: true,
-        };
-        let cfg = screen_cfg(Mode::Rank, true);
-        let mut want = Vec::new();
-        for c in &screen(&cohort, &cfg, 20, Mode::Rank, None) {
-            assert!(fmt.row(&mut want, c, 0).is_ok());
-        }
-        assert!(want.split(|&b| b == b'\n').count() > 20 * 30);
-        for batch in [1, 7, 64] {
-            let mut got = Vec::new();
-            assert!(write_all(&cohort, &cfg, &fmt, &mut got, batch).is_ok());
-            assert!(got == want, "batch {batch}");
-        }
-    }
-
-    #[test]
-    fn splice_screen_gz_output_round_trips() {
-        let dir = std::env::temp_dir().join(format!("pulsar_ss_gz_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let path = dir.join("o.tsv.gz");
-        assert!(with_output(&path, |w| w.write_all(b"a\tb\n")).is_ok());
-        let mut text = String::new();
-        let read = fs::File::open(&path).and_then(|f| {
-            io::Read::read_to_string(&mut flate2::read::GzDecoder::new(f), &mut text)
-        });
-        assert!(read.is_ok() && text == "a\tb\n", "{text}");
-        let failed = dir.join("failed.tsv");
-        assert!(with_output(&failed, |_| Err::<(), _>(io::Error::other("boom"))).is_err());
-        let partial = dir.join("failed.tsv.partial");
-        assert!(
-            !failed.exists() && !partial.exists(),
-            "a failed write leaves no output"
-        );
-        assert!(!dir.join("o.tsv.gz.partial").exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The count of ambiguous reads reaches the screen's table; an input without it gives `NA`.
-    #[test]
-    fn ambiguous_reads_are_passed_on_to_the_table() {
-        let old = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
-                   chr1\t100\t250\t+\t20\t15\t0.571429\n";
-        let new = old
-            .replace("jaccard\n", "jaccard\tn_split_ambiguous\n")
-            .replace("571429\n", "571429\t7\n");
-        let samples = [("S1".to_owned(), PathBuf::new())];
-        for (text, want) in [(new.as_str(), "7"), (old, "NA")] {
-            let mut chroms = Vec::new();
-            let row = parse_fraser_tsv(text, &mut chroms).expect("parse")[0];
-            let fmt = RowFmt {
-                samples: &samples,
-                chroms: &chroms,
-                padj: false,
-            };
-            let cell = Fraser2CohortOutlier {
-                sample_idx: 0,
-                row,
-                total_denom: 35,
-                cohort_mean_jaccard: 0.5,
-                delta_jaccard: 0.0,
-                z_score: 0.0,
-                p_value: 1.0,
-                padj_fdr: 1.0,
-            };
-            let mut out = Vec::new();
-            fmt.header(&mut out).expect("header");
-            fmt.row(&mut out, &cell, 1).expect("row");
-            let table = String::from_utf8(out).expect("utf8");
-            let last: Vec<_> = table.lines().map(|l| l.rsplit('\t').next()).collect();
-            assert_eq!(last, [Some("n_split_ambiguous"), Some(want)]);
-        }
-    }
-
-    #[test]
-    fn fraser_tsv_round_trips_u_donor_u_acceptor_falls_back_and_reads_gz() {
-        let key = PackedJunctionKey::new(0, 100, 250, SpliceStrand::Forward).expect("key");
-        let outlier = Fraser2CohortOutlier {
-            sample_idx: 0,
-            row: Fraser2JaccardRow {
-                key,
-                split_count: 20,
-                ambiguous_split: 0,
-                h1_alt_count: 0,
-                h2_ref_count: 0,
-                donor_split_sum: 20,
-                acceptor_split_sum: 20,
-                unsplit_donor: 6,
-                unsplit_acceptor: 9,
-                jaccard: 20.0 / 35.0,
-            },
-            total_denom: 35,
-            cohort_mean_jaccard: 0.5,
-            delta_jaccard: 0.0,
-            z_score: 0.0,
-            p_value: 1.0,
-            padj_fdr: 1.0,
-        };
-        let contig = pulsar_io::fasta::FastaContig {
-            name: "chr1".into(),
-            seq: b"ACGT".to_vec(),
-        };
-        let recs = pulsar_io::ga4gh::build_fraser2_records("S1", &[contig], &[outlier], &[]);
-        let tsv = pulsar_io::ga4gh::format_fraser2_tsv(&recs);
-
-        let mut chroms = Vec::new();
-        let parsed = parse_fraser_tsv(&tsv, &mut chroms).expect("round-trip parse");
-        assert_eq!(
-            (parsed[0].unsplit_donor, parsed[0].unsplit_acceptor),
-            (6, 9)
-        );
-
-        let legacy = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n\
-                      chr1\t100\t250\t+\t20\t15\t0.571429\n";
-        let leg = parse_fraser_tsv(legacy, &mut Vec::new()).expect("legacy parse");
-        assert_eq!((leg[0].unsplit_donor, leg[0].unsplit_acceptor), (15, 0));
-
-        let dir = std::env::temp_dir().join(format!("pulsar_ss_gz_in_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let gz_p = dir.join("s1.fraser.tsv.gz");
-        assert!(with_output(&gz_p, |w| w.write_all(tsv.as_bytes())).is_ok());
-        let args = SpliceScreenArgs {
-            samples: vec![("S1".into(), gz_p)],
-            panel: Vec::new(),
-            out: dir.join("out.tsv"),
-            top_k: 10,
-            all: false,
-            bb_ae: None,
-        };
-        let (cohort, _) = load_cohort(&args).expect("load gzipped fraser tsv");
-        assert_eq!(
-            (cohort[0][0].unsplit_donor, cohort[0][0].unsplit_acceptor),
-            (6, 9)
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "cmd_splice_screen_tests.rs"]
+mod tests;

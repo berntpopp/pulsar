@@ -1,22 +1,24 @@
-//! `FRASER 2.0` Hierarchical Gene-Level `Holm-FWER` / `BY-FDR` (`padjustGene`)
+//! `FRASER 2.0` Hierarchical Gene-Level `Holm-FWER` / `BH|BY-FDR` (`padjustGene`)
 //! & Annotated Splice Consequence Classifier (`Annotated`, `ExonSkip`, `NovelDonor`,
 //! `NovelAcceptor`, `DeepIntronic`, `ConjoinedReadThrough`, `Intergenic`).
 //!
-//! Library-only: no `pulsar` command calls this module (`splice-screen` reports junction-level
-//! calls), so its results are covered by unit tests on synthetic data only.
+//! Used by `pulsar splice-screen --gtf` and the library gene-level outlier APIs.
 
 use std::cmp::Reverse as Reversed;
 use std::collections::BTreeMap;
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::quant::{GeneQuantIndex, exon_overlap};
+use crate::quant_outrider::FdrMethod;
 use crate::splicing::SpliceStrand::{self, Forward, Reverse};
 use crate::splicing::{
     Fraser2CohortOutlier, Fraser2Config, Fraser2JaccardRow, Fraser2OutlierConfig,
-    ReducedSpliceTensor, evaluate_cohort_rows_tested_junctions, evaluate_cohort_tested_junctions,
+    PackedJunctionKey, ReducedSpliceTensor, evaluate_cohort_rows_tested_junctions,
+    evaluate_cohort_tested_junctions,
 };
-use crate::stats::{benjamini_yekutieli_fdr, gene_holm_min_p};
+use crate::stats::{benjamini_hochberg_fdr, benjamini_yekutieli_fdr, gene_holm_min_p};
 
 /// Functional transcriptomic consequence of an observed splice junction `[d, a)`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -35,6 +37,45 @@ pub enum SpliceConsequence {
     ConjoinedReadThrough,
     /// Junction does not map to any annotated gene on its strand (antisense transcripts included).
     Intergenic,
+}
+
+impl SpliceConsequence {
+    /// Canonical tabular label for this splice consequence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Annotated => "Annotated",
+            Self::ExonSkip => "ExonSkip",
+            Self::NovelDonor => "NovelDonor",
+            Self::NovelAcceptor => "NovelAcceptor",
+            Self::DeepIntronic => "DeepIntronic",
+            Self::ConjoinedReadThrough => "ConjoinedReadThrough",
+            Self::Intergenic => "Intergenic",
+        }
+    }
+}
+
+/// Map cohort contig names (plus `chr1`/`1` and `chrM`/`MT`/`chrMT`/`M` aliases) to `chrom_id`.
+/// Exact contig names take precedence over aliases; ordering is independent of GTF contig order.
+#[must_use]
+pub fn build_chrom_alias_map(chroms: &[String]) -> FxHashMap<String, u8> {
+    let mut map = FxHashMap::default();
+    for (i, name) in chroms.iter().enumerate() {
+        let Ok(cid) = u8::try_from(i) else { break };
+        map.insert(name.clone(), cid);
+    }
+    for (i, name) in chroms.iter().enumerate() {
+        let Ok(cid) = u8::try_from(i) else { break };
+        let bare = name.strip_prefix("chr").unwrap_or(name);
+        map.entry(bare.to_owned()).or_insert(cid);
+        map.entry(format!("chr{bare}")).or_insert(cid);
+        if matches!(bare, "M" | "MT") {
+            for alias in ["M", "MT", "chrM", "chrMT"] {
+                map.entry(alias.to_owned()).or_insert(cid);
+            }
+        }
+    }
+    map
 }
 
 /// Gene assignment and [`SpliceConsequence`] annotation for a splice junction `[d, a)`; for a
@@ -229,7 +270,9 @@ impl<'a> JunctionAnnotator<'a> {
         if spanning.is_some_and(|n| n >= sites(l, r)) {
             return None;
         }
-        let (up, down) = [(l, r), (r, l)][usize::from(self.is_reverse(l.idx, strand))];
+        let rev = self.is_reverse(l.idx, strand)
+            || (genes[l.idx].strand == SpliceStrand::Unknown && self.is_reverse(r.idx, strand));
+        let (up, down) = [(l, r), (r, l)][usize::from(rev)];
         Some((
             u32::try_from(up.idx).ok()?,
             u32::try_from(down.idx).ok(),
@@ -272,54 +315,122 @@ pub fn call_fraser2_gene_outliers_from_rows(
     aggregate_tested_junctions_to_genes(&tested, index, cfg)
 }
 
-type GeneLeadGroup = (Option<u32>, SpliceConsequence, Fraser2CohortOutlier, usize);
+type GeneLeadGroup = (SpliceConsequence, Fraser2CohortOutlier, usize);
 
-fn group_tested_junctions_by_sample_gene(
-    tested: &[Fraser2CohortOutlier],
+/// Canonical `(gene_id, gene_name, partner_gene_id)`: `UP::DOWN` for cross-gene read-throughs.
+fn gene_labels(
     index: &GeneQuantIndex,
-    min_delta: f64,
-) -> BTreeMap<usize, Vec<Fraser2GeneOutlier>> {
-    let mut by_sample_gene: BTreeMap<(usize, u32), GeneLeadGroup> = BTreeMap::new();
-    let annotator = JunctionAnnotator::new(index);
-    let mut ann_cache = rustc_hash::FxHashMap::default();
-    for &call in tested {
-        let k = call.row.key;
-        let Some((g_idx, partner_idx, consequence)) = *ann_cache.entry(k).or_insert_with(|| {
-            annotator.classify(k.chrom_id(), (k.donor_pos(), k.acceptor_pos()), k.strand())
-        }) else {
-            continue;
-        };
-        let entry = by_sample_gene.entry((call.sample_idx, g_idx)).or_insert((
-            partner_idx,
-            consequence,
-            call,
-            0,
-        ));
-        entry.3 += 1;
-        if is_better_lead(&call, &entry.2, min_delta) {
-            (entry.0, entry.1, entry.2) = (partner_idx, consequence, call);
+    g_idx: u32,
+    partner_idx: Option<u32>,
+) -> (String, String, Option<String>) {
+    let g = &index.genes[g_idx as usize];
+    let Some(p_idx) = partner_idx else {
+        return (g.gene_id.clone(), g.gene_name.clone(), None);
+    };
+    let p = &index.genes[p_idx as usize];
+    (
+        format!("{}::{}", g.gene_id, p.gene_id),
+        format!("{}::{}", g.gene_name, p.gene_name),
+        Some(p.gene_id.clone()),
+    )
+}
+
+/// Streaming per-sample gene-level aggregator with a shared `FxHashMap` junction-to-gene cache.
+#[derive(Debug)]
+pub struct GeneAggregator<'a> {
+    annotator: JunctionAnnotator<'a>,
+    cache: FxHashMap<PackedJunctionKey, Option<GeneHit>>,
+    matched_junctions: usize,
+}
+
+impl<'a> GeneAggregator<'a> {
+    /// Build a cached annotator/aggregator over `index` (reused across every sample in a cohort).
+    #[must_use]
+    pub fn new(index: &'a GeneQuantIndex) -> Self {
+        Self {
+            annotator: JunctionAnnotator::new(index),
+            cache: FxHashMap::default(),
+            matched_junctions: 0,
         }
     }
-    let mut by_sample: BTreeMap<usize, Vec<Fraser2GeneOutlier>> = BTreeMap::new();
-    for ((sample_idx, g_idx), (partner_idx, consequence, lead_junction, k_junc)) in by_sample_gene {
-        let g = &index.genes[g_idx as usize];
-        let p_gene_holm = gene_holm_min_p(lead_junction.p_value, k_junc);
-        by_sample
-            .entry(sample_idx)
-            .or_default()
-            .push(Fraser2GeneOutlier {
-                sample_idx,
-                gene_id: g.gene_id.clone(),
-                gene_name: g.gene_name.clone(),
-                partner_gene_id: partner_idx.map(|p| index.genes[p as usize].gene_id.clone()),
-                lead_junction,
-                consequence,
-                num_tested_junctions: k_junc,
-                p_gene_holm,
-                padjust_gene: 1.0,
-            });
+
+    /// Total tested `(sample, junction)` observations that mapped to at least one GTF gene.
+    #[must_use]
+    pub const fn matched_junctions(&self) -> usize {
+        self.matched_junctions
     }
-    by_sample
+
+    fn classify_cached(&mut self, key: PackedJunctionKey) -> Option<GeneHit> {
+        *self.cache.entry(key).or_insert_with(|| {
+            self.annotator.classify(
+                key.chrom_id(),
+                (key.donor_pos(), key.acceptor_pos()),
+                key.strand(),
+            )
+        })
+    }
+
+    /// Aggregate one sample's tested junction cells into gene-level `p_gene_holm` and `padjust_gene`.
+    /// Returns every tested gene of `sample_idx`, sorted deterministically by `(padjust_gene, p_gene_holm, lead.p_value, gene_id)`.
+    #[must_use]
+    pub fn aggregate_sample(
+        &mut self,
+        sample_idx: usize,
+        cells: &[Fraser2CohortOutlier],
+        min_delta: f64,
+        fdr: FdrMethod,
+    ) -> Vec<Fraser2GeneOutlier> {
+        let mut by_gene: BTreeMap<(u32, Option<u32>), GeneLeadGroup> = BTreeMap::new();
+        for &call in cells {
+            let Some((g_idx, partner_idx, consequence)) = self.classify_cached(call.row.key) else {
+                continue;
+            };
+            self.matched_junctions += 1;
+            let entry = by_gene
+                .entry((g_idx, partner_idx))
+                .or_insert((consequence, call, 0));
+            entry.2 += 1;
+            if is_better_lead(&call, &entry.1, min_delta) {
+                (entry.0, entry.1) = (consequence, call);
+            }
+        }
+        let mut genes: Vec<Fraser2GeneOutlier> = by_gene
+            .into_iter()
+            .map(
+                |((g_idx, partner_idx), (consequence, lead_junction, k_junc))| {
+                    let (gene_id, gene_name, partner_gene_id) =
+                        gene_labels(self.annotator.index, g_idx, partner_idx);
+                    Fraser2GeneOutlier {
+                        sample_idx,
+                        gene_id,
+                        gene_name,
+                        partner_gene_id,
+                        p_gene_holm: gene_holm_min_p(lead_junction.p_value, k_junc),
+                        lead_junction,
+                        consequence,
+                        num_tested_junctions: k_junc,
+                        padjust_gene: 1.0,
+                    }
+                },
+            )
+            .collect();
+        let p_vals: Vec<f64> = genes.iter().map(|g| g.p_gene_holm).collect();
+        let adj = match fdr {
+            FdrMethod::Bh => benjamini_hochberg_fdr(&p_vals),
+            FdrMethod::By => benjamini_yekutieli_fdr(&p_vals),
+        };
+        for (g, q) in genes.iter_mut().zip(adj) {
+            g.padjust_gene = q;
+        }
+        genes.sort_by(|a, b| {
+            a.padjust_gene
+                .total_cmp(&b.padjust_gene)
+                .then_with(|| a.p_gene_holm.total_cmp(&b.p_gene_holm))
+                .then_with(|| a.lead_junction.p_value.total_cmp(&b.lead_junction.p_value))
+                .then_with(|| a.gene_id.cmp(&b.gene_id))
+        });
+        genes
+    }
 }
 
 fn aggregate_tested_junctions_to_genes(
@@ -327,13 +438,14 @@ fn aggregate_tested_junctions_to_genes(
     index: &GeneQuantIndex,
     cfg: &Fraser2OutlierConfig,
 ) -> Vec<Fraser2GeneOutlier> {
-    let by_sample = group_tested_junctions_by_sample_gene(tested, index, cfg.min_delta_jaccard);
+    let mut by_sample: BTreeMap<usize, Vec<Fraser2CohortOutlier>> = BTreeMap::new();
+    for &call in tested {
+        by_sample.entry(call.sample_idx).or_default().push(call);
+    }
+    let mut agg = GeneAggregator::new(index);
     let mut out = Vec::new();
-    for (_s, mut genes) in by_sample {
-        let p_vals: Vec<f64> = genes.iter().map(|g| g.p_gene_holm).collect();
-        for (g, q) in genes.iter_mut().zip(benjamini_yekutieli_fdr(&p_vals)) {
-            g.padjust_gene = q;
-        }
+    for (sample_idx, cells) in by_sample {
+        let genes = agg.aggregate_sample(sample_idx, &cells, cfg.min_delta_jaccard, FdrMethod::By);
         out.extend(genes.into_iter().filter(|g| {
             g.padjust_gene <= cfg.max_fdr
                 && g.lead_junction.delta_jaccard.abs() >= cfg.min_delta_jaccard
