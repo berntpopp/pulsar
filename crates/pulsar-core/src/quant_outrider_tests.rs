@@ -87,10 +87,10 @@ fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder
     let cohort = records(&cohort(12, 400, false, 3), Some((0, 0)));
     let cfg = t_null();
     assert_eq!(
-        detect_cohort_expression_outliers(&cohort[..2], &[], &cfg),
+        detect_cohort_expression_outliers(&cohort[..2], &cfg),
         Vec::new()
     );
-    let calls = detect_cohort_expression_outliers(&cohort, &[], &cfg);
+    let calls = detect_cohort_expression_outliers(&cohort, &cfg);
     assert!(calls.len() <= 3, "{} calls", calls.len());
     let top = &calls[0];
     assert_eq!((top.sample_idx, top.gene_id.as_str()), (0, "ENSG0000"));
@@ -109,7 +109,7 @@ fn outrider_null_is_calibrated_under_heavy_tailed_noise() {
         min_abs_log2_fc: 0.0,
         ..t_null()
     };
-    let p: Vec<f64> = detect_cohort_expression_outliers(&cohort, &[], &all)
+    let p: Vec<f64> = detect_cohort_expression_outliers(&cohort, &all)
         .iter()
         .map(|c| c.p_value)
         .collect();
@@ -118,7 +118,7 @@ fn outrider_null_is_calibrated_under_heavy_tailed_noise() {
         let rate = p.iter().filter(|&&x| x < a).count() as f64 / p.len() as f64;
         assert!(rate <= 1.5 * a, "null P(p < {a}) = {rate}");
     }
-    let calls = detect_cohort_expression_outliers(&cohort, &[], &t_null());
+    let calls = detect_cohort_expression_outliers(&cohort, &t_null());
     assert!(calls.len() <= 2, "{} calls on a null cohort", calls.len());
 }
 
@@ -146,7 +146,7 @@ fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
             cohort[s].push(rec);
         }
     }
-    let screen = detect_outliers_and_aberrant_samples(&cohort, &[], &t_null());
+    let screen = detect_outliers_and_aberrant_samples(&cohort, &t_null());
     let (calls, bad) = (screen.calls, screen.aberrant);
     let aberrant = include_str!("../../../fixtures/outrider_parity.aberrant.tsv");
     let want_bad: Vec<&str> = aberrant.lines().skip(1).collect();
@@ -277,7 +277,7 @@ fn log_rmse(est: &[Vec<f64>], truth: &[Vec<f64>]) -> f64 {
 #[test]
 fn nb_ae_recovers_planted_means_better_than_the_loo_back_transform() {
     let (recs, truth) = low_rank_nb(40, 600, 367);
-    let mut expressed = collect_expressed_genes(&recs, &[], 0.0);
+    let mut expressed = collect_expressed_genes(&recs, 0.0);
     assert_eq!(expressed.len(), 600);
     let sf = normalise(&mut expressed, 40);
     let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
@@ -328,7 +328,7 @@ fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
         ..t_null()
     };
     let key = |c: &OutriderOutlierCall| (c.sample_idx, c.gene_id.clone());
-    let mut bh = detect_cohort_expression_outliers(&recs, &[], &all);
+    let mut bh = detect_cohort_expression_outliers(&recs, &all);
     assert_eq!(bh.len(), 40 * 600);
     let mut want: Vec<_> = PLANTED
         .iter()
@@ -343,7 +343,7 @@ fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
         fdr_method: FdrMethod::By,
         ..all
     };
-    let mut by = detect_cohort_expression_outliers(&recs, &[], &by_cfg);
+    let mut by = detect_cohort_expression_outliers(&recs, &by_cfg);
     bh.sort_by_key(key);
     by.sort_by_key(key);
     for (a, b) in bh.iter().zip(&by) {
@@ -356,7 +356,7 @@ fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
             fdr_method: f,
             ..all
         };
-        detect_cohort_expression_outliers(&recs, &[], &cfg).len()
+        detect_cohort_expression_outliers(&recs, &cfg).len()
     };
     let (loose, strict) = (calls(FdrMethod::Bh), calls(FdrMethod::By));
     assert!(
@@ -368,7 +368,7 @@ fn nb_ae_ranks_injected_outliers_first_and_by_is_stricter_than_bh() {
 #[test]
 fn nb_ae_fit_is_bit_identical_across_rayon_pool_sizes() {
     let (recs, _) = low_rank_nb(40, 300, 369);
-    let mut expressed = collect_expressed_genes(&recs, &[], 0.0);
+    let mut expressed = collect_expressed_genes(&recs, 0.0);
     let sf = normalise(&mut expressed, 40);
     let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
     let bits = |threads: usize| {
@@ -401,7 +401,7 @@ fn with_failed_sample(sample: usize, seed: u64) -> Vec<Vec<GeneQuantRecord>> {
 #[test]
 fn a_failed_sample_is_named_whatever_q_and_output_filters() {
     let recs = with_failed_sample(9, 371);
-    let run = |cfg: &OutriderConfig| detect_outliers_and_aberrant_samples(&recs, &[], cfg);
+    let run = |cfg: &OutriderConfig| detect_outliers_and_aberrant_samples(&recs, cfg);
     let default = OutriderConfig::default();
     let qc = |s: &OutriderScreen| (s.aberrant.clone(), s.standing_apart.groups.clone());
     for null in [OutriderNull::NbAe, OutriderNull::T] {
@@ -448,11 +448,11 @@ fn two_samples_that_failed_the_same_way_are_named_together() {
         };
     }
     let cfg = OutriderConfig::default();
-    let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
+    let got = detect_outliers_and_aberrant_samples(&recs, &cfg);
     assert_eq!(got.aberrant, Vec::<usize>::new());
     assert_eq!(got.standing_apart.groups, [[9, 23]]);
     // One of the two has too many outliers and is removed: the other one is still named.
-    let first = Tested::new(&recs, (0..recs.len()).collect(), &[], &cfg);
+    let first = Tested::new(&recs, (0..recs.len()).collect(), &cfg);
     assert_eq!(first.standing_apart(&[9]).groups, [[23]]);
 }
 
@@ -498,7 +498,7 @@ fn a_lost_gene_is_called_and_no_normal_sample_is_flagged_with_many_factors() {
             latent_q,
             ..OutriderConfig::default()
         };
-        let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
+        let got = detect_outliers_and_aberrant_samples(&recs, &cfg);
         assert_eq!(got.aberrant, Vec::<usize>::new(), "{n} x {factors}");
         assert_eq!(
             got.standing_apart.groups,
@@ -521,7 +521,7 @@ fn a_lost_gene_is_called_and_no_normal_sample_is_flagged_with_many_factors() {
 fn no_sample_is_flagged_in_a_cohort_without_failures() {
     for seed in [372, 373, 374] {
         let (recs, _) = low_rank_nb(40, 600, seed);
-        let got = detect_outliers_and_aberrant_samples(&recs, &[], &OutriderConfig::default());
+        let got = detect_outliers_and_aberrant_samples(&recs, &OutriderConfig::default());
         assert_eq!(got.aberrant, Vec::<usize>::new(), "seed {seed}");
         assert_eq!(
             got.standing_apart.groups,
@@ -542,7 +542,7 @@ fn samples_without_reads_are_aberrant_and_do_not_change_the_others() {
         max_fdr: 1.0,
         ..cfg
     };
-    let clean = detect_outliers_and_aberrant_samples(&recs, &[], &all);
+    let clean = detect_outliers_and_aberrant_samples(&recs, &all);
     let mut with_empty = recs;
     let mut empty = with_empty[0].clone();
     for r in &mut empty {
@@ -550,7 +550,7 @@ fn samples_without_reads_are_aberrant_and_do_not_change_the_others() {
     }
     with_empty.push(empty);
     with_empty.push(Vec::new());
-    let got = detect_outliers_and_aberrant_samples(&with_empty, &[], &all);
+    let got = detect_outliers_and_aberrant_samples(&with_empty, &all);
     assert_eq!(clean.aberrant, Vec::<usize>::new());
     assert_eq!(
         (got.aberrant.as_slice(), &got.no_reads),

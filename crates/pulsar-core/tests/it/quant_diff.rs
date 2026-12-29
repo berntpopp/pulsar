@@ -1,11 +1,8 @@
 use pulsar_core::aligner::{AlignBatchSummary, FragmentLocus};
 use pulsar_core::quant::{
-    CalledVariant, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord, QuantTranscript,
-    VariantClassification, compare_case_control_expression, detect_toxic_exons_and_nmd,
+    CalledVariant, GeneFragmentCounts, GeneQuantIndex, QuantTranscript, VariantClassification,
 };
-use pulsar_core::splicing::{
-    Fraser2JaccardRow, OutriggerEventSummary, PackedJunctionKey, SpliceStrand,
-};
+use pulsar_core::splicing::{Fraser2JaccardRow, PackedJunctionKey, SpliceStrand};
 
 fn mk_tx(id: &str, name: &str, strand: SpliceStrand, exons: Vec<(u32, u32)>) -> QuantTranscript {
     QuantTranscript {
@@ -125,167 +122,6 @@ fn exonic_phased_snp_and_indel_ase_and_monoallelic_without_junction_counts() {
 }
 
 #[test]
-fn detect_toxic_exons_and_nmd_recovers_79bp_frameshift_cryptic_pseudoexon() {
-    let exons = vec![(1_000, 1_200), (5_000, 5_300)];
-    let tx = mk_tx("ENSG_TIMMDC1", "TIMMDC1", SpliceStrand::Forward, exons);
-    let qidx = GeneQuantIndex::build(1, &[tx]);
-    let jaccard_rows = vec![
-        mk_jrow((1_200, 3_000), (18, 17, 1), (38, 18), 0.47),
-        mk_jrow((3_079, 5_000), (16, 16, 0), (16, 36), 0.44),
-        mk_jrow((1_200, 5_000), (20, 1, 19), (38, 36), 0.52),
-    ];
-    let snp = mk_var(
-        5_150,
-        (36, 4),
-        VariantClassification::GermlineSnp,
-        "1|0",
-        Some(1),
-    );
-    let summary = AlignBatchSummary {
-        total_fragments: 40,
-        mapped_fragments: 40,
-        spliced_fragments: 36,
-        loci: vec![Some(mk_loc(5_050, 5_250, 0))],
-        jaccard_rows: jaccard_rows.clone(),
-        outrigger_events: OutriggerEventSummary::default(),
-        variant_calls: vec![snp],
-        ..AlignBatchSummary::default()
-    };
-
-    let gene_records = qidx.quantify_counts(GeneFragmentCounts::default(), &summary);
-    let toxic = detect_toxic_exons_and_nmd(&qidx, &jaccard_rows, &gene_records);
-    assert_eq!(toxic.len(), 1);
-    let c = &toxic[0];
-    assert_eq!(c.gene_name, "TIMMDC1");
-    assert_eq!(
-        (
-            c.upstream_donor,
-            c.pseudoexon_start,
-            c.pseudoexon_end,
-            c.downstream_acceptor
-        ),
-        (1_200, 3_000, 3_079, 5_000)
-    );
-    assert_eq!((c.pseudo_len, c.canonical_skip_count), (79, 20));
-    assert_eq!((c.h1_alt_count, c.h2_ref_count), (33, 1));
-    assert!(c.is_frameshift && c.asj_h1_fraction > 0.95 && c.nmd_coupled_ase);
-}
-
-fn mk_quant_rec(gene_id: &str, tpm: f64, (h1, h2): (u32, u32), ase_fdr: f64) -> GeneQuantRecord {
-    let n = h1 + h2;
-    let af = if n > 0 {
-        f64::from(h1) / f64::from(n)
-    } else {
-        0.5
-    };
-    GeneQuantRecord {
-        gene_id: gene_id.into(),
-        gene_name: gene_id.into(),
-        chrom_id: 0,
-        strand: SpliceStrand::Forward,
-        exonic_length: 1_500,
-        raw_fragments: 100,
-        spliced_fragments: 50,
-        cpm: tpm,
-        tpm,
-        h1_alt_count: h1,
-        h2_ref_count: h2,
-        ase_alt_fraction: af,
-        ase_p_value: ase_fdr,
-        ase_padj_fdr: ase_fdr,
-    }
-}
-
-fn build_case_control_cohorts() -> (Vec<Vec<GeneQuantRecord>>, Vec<Vec<GeneQuantRecord>>) {
-    let controls = [0.0_f64, 2.0, -1.5, 1.0]
-        .into_iter()
-        .map(|d| {
-            vec![
-                mk_quant_rec("G_NMD_DOWN", 120.0 + d, (25, 25), 1.0),
-                mk_quant_rec("G_UP", 15.0 + 0.3 * d, (10, 10), 1.0),
-                mk_quant_rec("G_HK1", 200.0 + d, (20, 20), 1.0),
-                mk_quant_rec("G_HK2", 180.0 - d, (18, 18), 1.0),
-                mk_quant_rec("G_HK3", 250.0 + d, (22, 22), 1.0),
-            ]
-        })
-        .collect();
-    let cases = [0.0_f64, 1.0, -1.0, 0.5]
-        .into_iter()
-        .map(|d| {
-            vec![
-                mk_quant_rec("G_NMD_DOWN", 25.0 + d, (2, 38), 1e-7),
-                mk_quant_rec("G_UP", 95.0 + d, (12, 12), 1.0),
-                mk_quant_rec("G_HK1", 201.0 + d, (20, 20), 1.0),
-                mk_quant_rec("G_HK2", 179.0 - d, (18, 18), 1.0),
-                mk_quant_rec("G_HK3", 249.0 + d, (22, 22), 1.0),
-            ]
-        })
-        .collect();
-    (controls, cases)
-}
-
-#[test]
-fn compare_case_control_expression_recovers_de_and_nmd_depleted_genes_with_bh_fdr() {
-    let (controls, cases) = build_case_control_cohorts();
-    let calls = compare_case_control_expression(&controls, &cases);
-    assert_eq!(calls.len(), 5);
-
-    let nmd = &calls[0];
-    assert_eq!(nmd.gene_id, "G_NMD_DOWN");
-    assert!(nmd.log2_fold_change < -2.1 && nmd.padj_fdr < 0.01);
-    assert!(nmd.is_significant_de && nmd.nmd_coupled_ase);
-
-    let up = &calls[1];
-    assert_eq!(up.gene_id, "G_UP");
-    assert!(up.log2_fold_change > 2.4 && up.padj_fdr < 0.01);
-    assert!(up.is_significant_de && !up.nmd_coupled_ase);
-
-    assert!(
-        calls[2..]
-            .iter()
-            .all(|hk| !hk.is_significant_de && !hk.nmd_coupled_ase && hk.padj_fdr > 0.20)
-    );
-}
-
-#[test]
-fn annotated_cassette_exon_with_skip_reads_and_antisense_juncs_yield_zero_toxic_candidates() {
-    use pulsar_core::quant::compare_case_control_with_toxic_exons;
-    let exons = vec![(1_000, 1_200), (2_500, 2_600), (5_000, 5_300)];
-    let tx = mk_tx("ENSG_CASSETTE", "CASS1", SpliceStrand::Forward, exons);
-    let qidx = GeneQuantIndex::build(1, &[tx]);
-    let rev_k = PackedJunctionKey::new(0, 3_079, 5_000, SpliceStrand::Reverse)
-        .unwrap_or(PackedJunctionKey(0));
-    let mut rev_r = mk_jrow((3_079, 5_000), (12, 6, 6), (12, 12), 0.5);
-    rev_r.key = rev_k;
-    let jrows = vec![
-        mk_jrow((1_200, 2_500), (20, 10, 10), (30, 20), 0.6),
-        mk_jrow((1_200, 2_480), (8, 4, 4), (30, 8), 0.2),
-        mk_jrow((2_600, 5_000), (20, 10, 10), (20, 30), 0.6),
-        mk_jrow((1_200, 5_000), (10, 5, 5), (30, 30), 0.2),
-        mk_jrow((1_200, 3_000), (12, 1, 0), (30, 12), 0.3),
-        rev_r,
-    ];
-    let recs = vec![mk_quant_rec("ENSG_CASSETTE", 50.0, (2, 0), 1.0)];
-    let cands = detect_toxic_exons_and_nmd(&qidx, &jrows, &recs);
-    assert!(
-        cands.is_empty(),
-        "annotated cassette (including 20 bp A3SS extension) + antisense pair must be ignored"
-    );
-
-    // In-frame cryptic candidate inside annotated intron 2_600..5_000 with < MIN_ASE_DEPTH has !nmd_coupled_ase
-    let jrows_cryptic = vec![
-        mk_jrow((2_600, 3_000), (10, 1, 0), (20, 10), 0.4),
-        mk_jrow((3_060, 5_000), (10, 1, 0), (10, 20), 0.4),
-    ];
-    let cands2 = detect_toxic_exons_and_nmd(&qidx, &jrows_cryptic, &recs);
-    assert_eq!(cands2.len(), 1);
-    assert!(!cands2[0].nmd_coupled_ase);
-    let s = std::slice::from_ref(&recs);
-    let de = compare_case_control_with_toxic_exons(s, s, &cands2);
-    assert!(!de[0].nmd_coupled_ase);
-}
-
-#[test]
 fn combined_ase_does_not_double_count_non_overlapping_snp_and_junction() {
     let tx = mk_tx(
         "ENSG_ASE",
@@ -324,65 +160,6 @@ fn combined_ase_does_not_double_count_non_overlapping_snp_and_junction() {
     };
     let recs = qidx.quantify_counts(GeneFragmentCounts::default(), &sum);
     assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (18, 2));
-}
-
-#[test]
-fn case_control_nmd_coupled_ase_rejects_upregulated_and_single_low_depth_outlier() {
-    let ctrl = vec![
-        vec![
-            mk_quant_rec("G_UP_ASE", 20.0, (20, 20), 1.0),
-            mk_quant_rec("G_LOW_OUT", 100.0, (20, 20), 1.0),
-            mk_quant_rec("G_OPP_PHASE", 120.0, (20, 20), 1.0),
-        ];
-        4
-    ];
-    let cases = vec![
-        vec![
-            mk_quant_rec("G_UP_ASE", 80.0, (36, 4), 1.0),
-            mk_quant_rec("G_LOW_OUT", 95.0, (5, 0), 1.0),
-            mk_quant_rec("G_OPP_PHASE", 30.0, (2, 38), 1e-6),
-        ],
-        vec![
-            mk_quant_rec("G_UP_ASE", 82.0, (36, 4), 1.0),
-            mk_quant_rec("G_LOW_OUT", 96.0, (20, 20), 1.0),
-            mk_quant_rec("G_OPP_PHASE", 28.0, (38, 2), 1e-6),
-        ],
-        vec![
-            mk_quant_rec("G_UP_ASE", 79.0, (36, 4), 1.0),
-            mk_quant_rec("G_LOW_OUT", 94.0, (20, 20), 1.0),
-            mk_quant_rec("G_OPP_PHASE", 31.0, (2, 38), 1e-6),
-        ],
-        vec![
-            mk_quant_rec("G_UP_ASE", 81.0, (36, 4), 1.0),
-            mk_quant_rec("G_LOW_OUT", 95.0, (20, 20), 1.0),
-            mk_quant_rec("G_OPP_PHASE", 29.0, (38, 2), 1e-6),
-        ],
-    ];
-    let calls = compare_case_control_expression(&ctrl, &cases);
-    assert!(
-        !calls[0].nmd_coupled_ase,
-        "upregulated gene must not be NMD-coupled"
-    );
-    assert!(
-        !calls[1].nmd_coupled_ase,
-        "single 5:0 sample diluted by 3x 20:20 must not fire"
-    );
-    assert!(
-        calls[2].nmd_coupled_ase,
-        "opposite-phase samples must preserve ASE deviation"
-    );
-    assert!((calls[2].case_ase_alt_fraction - 0.95).abs() < 1e-9);
-
-    let skew_ctrl: Vec<_> = [0.0, 0.0, 0.0, 100.0]
-        .into_iter()
-        .map(|t| vec![mk_quant_rec("G_SKEW", t, (10, 10), 1.0)])
-        .collect();
-    let skew_case: Vec<_> = [10.0, 10.0, 10.0, 10.0]
-        .into_iter()
-        .map(|t| vec![mk_quant_rec("G_SKEW", t, (10, 10), 1.0)])
-        .collect();
-    let skew_de = compare_case_control_expression(&skew_ctrl, &skew_case);
-    assert!(skew_de[0].log2_fold_change > 0.0 && skew_de[0].t_stat > 0.0);
 }
 
 #[test]
@@ -639,11 +416,6 @@ fn excessive_genomic_repeat_distinguishes_virtual_isoforms_from_genomic_loci() {
         qidx2.lookup_blocks_gene(&mk_loc(10_000, 15_000, 0), &blocks),
         Some(0)
     );
-    let ctrl = vec![vec![mk_quant_rec("G_COV", 100.0, (10, 10), 1.0)]; 4];
-    let mut cases = vec![vec![mk_quant_rec("G_COV", 20.0, (0, 0), 1.0)]; 4];
-    cases[0][0] = mk_quant_rec("G_COV", 20.0, (18, 2), 0.02);
-    let de = compare_case_control_expression(&ctrl, &cases);
-    assert!((de[0].case_ase_padj_fdr - 0.02).abs() < 1e-9 && de[0].nmd_coupled_ase);
 }
 
 #[test]

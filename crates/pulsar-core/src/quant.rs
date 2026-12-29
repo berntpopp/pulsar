@@ -9,11 +9,7 @@ use crate::aligner::AlignBatchSummary;
 use crate::fmath;
 use crate::quant_ase_calls::AseDispersionModel;
 use crate::quant_diff::accumulate_combined_ase;
-pub use crate::quant_diff::{
-    CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
-    compare_case_control_expression, compare_case_control_with_toxic_exons,
-    detect_toxic_exons_and_nmd,
-};
+pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::quant_vcf_ase::GenePhaseCounts;
 use crate::splicing::SpliceStrand;
 use crate::splicing_ae::golden_min;

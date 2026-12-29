@@ -11,7 +11,6 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
-pub use crate::vcf_cohort::read_cohort_cis_variants;
 
 /// Partitioned variant set ready for `RefAltCacheBlock` SNP bitplanes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -474,7 +473,7 @@ pub fn format_asj_tsv(contig_names: &[String], rows: &[AlleleSpecificJunction]) 
     s
 }
 
-pub(crate) fn map_vcf_samples(header_line: &str, sample_names: &[String]) -> Vec<(usize, usize)> {
+fn map_vcf_samples(header_line: &str, sample_names: &[String]) -> Vec<(usize, usize)> {
     header_line
         .split('\t')
         .enumerate()

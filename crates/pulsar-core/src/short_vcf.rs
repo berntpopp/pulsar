@@ -1,4 +1,4 @@
-//! Native inline short-read VCF 4.2 genotyper (`--out-vcf`) and `KING-robust` cohort kinship engine.
+//! Native inline short-read VCF 4.2 genotyper (`--out-vcf`).
 use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
@@ -689,9 +689,6 @@ pub use crate::short_vcf_format::{
     append_short_read_vcf_rows, format_short_read_vcf, short_read_vcf_header,
 };
 pub use crate::short_vcf_genotype::{SecondAlt, compute_diploid_genotype_likelihoods};
-pub use crate::short_vcf_kinship::{
-    KingKinshipPair, KinshipRelation, compute_king_kinship, format_kinship_tsv,
-};
 #[cfg(test)]
 #[path = "short_vcf_tests.rs"]
 mod tests;

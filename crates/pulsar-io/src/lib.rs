@@ -22,4 +22,3 @@ pub mod sha_writer;
 mod signal_cleanup;
 mod spill;
 pub mod vcf;
-mod vcf_cohort;

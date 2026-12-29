@@ -13,7 +13,7 @@
 //! uses BY). Input: raw fragment counts, median-of-ratios size factors.
 
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cohort_guard::{StandingApart, samples_standing_apart};
@@ -21,7 +21,7 @@ use crate::fmath;
 use crate::outrider_ae::{centred_log, fit_nb_autoencoder, gram_by};
 use crate::outrider_null::{fit_pooled_t, map_t_df, moderate_variances, rank_bins};
 use crate::outrider_qsel::{LatentQChoice, select_latent_q};
-use crate::quant::{GeneQuantRecord, ToxicExonCandidate};
+use crate::quant::GeneQuantRecord;
 use crate::size_factors::{median, size_factors};
 use crate::splicing::{SpliceStrand, power_iter_svd_vec};
 use crate::stats::{
@@ -113,17 +113,15 @@ struct ExpressedGeneRow {
     counts: Vec<f64>,
     /// `log2(K / s + 1)` with median-of-ratios size factors `s` (set by `normalise`).
     y: Vec<f64>,
-    has_toxic: bool,
 }
 
 /// Detect single-sample cohort expression outliers (`OUTRIDER` / `saseR`) across `S >= 3` samples.
 #[must_use]
 pub fn detect_cohort_expression_outliers(
     cohort: &[Vec<GeneQuantRecord>],
-    toxic_exons: &[ToxicExonCandidate],
     cfg: &OutriderConfig,
 ) -> Vec<OutriderOutlierCall> {
-    detect_outliers_and_aberrant_samples(cohort, toxic_exons, cfg).calls
+    detect_outliers_and_aberrant_samples(cohort, cfg).calls
 }
 
 /// Adjusted `p` at or below which a gene counts towards an aberrant sample, whatever is reported.
@@ -151,10 +149,9 @@ pub struct OutriderScreen {
 #[must_use]
 pub fn detect_outliers_and_aberrant_samples(
     cohort: &[Vec<GeneQuantRecord>],
-    toxic_exons: &[ToxicExonCandidate],
     cfg: &OutriderConfig,
 ) -> OutriderScreen {
-    let first = Tested::new(cohort, (0..cohort.len()).collect(), toxic_exons, cfg);
+    let first = Tested::new(cohort, (0..cohort.len()).collect(), cfg);
     let mut cfg = *cfg;
     if cfg.null == OutriderNull::NbAe && cfg.latent_q.is_none() && first.testable() {
         // One `q` for both rounds.
@@ -175,7 +172,7 @@ pub fn detect_outliers_and_aberrant_samples(
     if !failed.is_empty() {
         let mut keep = first.keep;
         keep.retain(|s| !failed.contains(s));
-        out.calls = Tested::new(cohort, keep, toxic_exons, &cfg).calls(&cfg).0;
+        out.calls = Tested::new(cohort, keep, &cfg).calls(&cfg).0;
     }
     out
 }
@@ -202,19 +199,14 @@ struct Tested {
 }
 
 impl Tested {
-    fn new(
-        cohort: &[Vec<GeneQuantRecord>],
-        mut keep: Vec<usize>,
-        toxic_exons: &[ToxicExonCandidate],
-        cfg: &OutriderConfig,
-    ) -> Self {
+    fn new(cohort: &[Vec<GeneQuantRecord>], mut keep: Vec<usize>, cfg: &OutriderConfig) -> Self {
         let has_reads = |s: &usize| cohort[*s].iter().any(|r| r.raw_fragments > 0);
         let mut empty: Vec<usize> = keep.extract_if(.., |s| !has_reads(s)).collect();
         let mut expressed;
         loop {
             // The gene filter depends on the samples, so it is repeated without the empty ones.
             let sub: Vec<&[GeneQuantRecord]> = keep.iter().map(|&s| cohort[s].as_slice()).collect();
-            expressed = collect_expressed_genes(&sub, toxic_exons, cfg.min_median_count);
+            expressed = collect_expressed_genes(&sub, cfg.min_median_count);
             let blank: Vec<usize> = (0..keep.len())
                 .filter(|&s| expressed.iter().all(|g| g.counts[s] <= 0.0))
                 .collect();
@@ -298,18 +290,16 @@ impl Tested {
             z_score,
             p_value,
             padj_fdr,
-            nmd_mae_coupled: log2_fc <= -0.50 && (g.ase_fdrs[s] <= 0.05 || g.has_toxic),
+            nmd_mae_coupled: log2_fc <= -0.50 && g.ase_fdrs[s] <= 0.05,
         }
     }
 }
 
 fn collect_expressed_genes<S: AsRef<[GeneQuantRecord]>>(
     cohort: &[S],
-    toxic_exons: &[ToxicExonCandidate],
     min_median_count: f64,
 ) -> Vec<ExpressedGeneRow> {
     let n_samples = cohort.len();
-    let toxic_genes: FxHashSet<&str> = toxic_exons.iter().map(|t| t.gene_id.as_str()).collect();
     let mut meta: Vec<(String, String, u8, SpliceStrand)> = Vec::new();
     let mut idx_map: FxHashMap<String, usize> = FxHashMap::default();
     for r in cohort.iter().flat_map(AsRef::as_ref) {
@@ -333,7 +323,6 @@ fn collect_expressed_genes<S: AsRef<[GeneQuantRecord]>>(
             if median(&counts) < min_median_count {
                 return None;
             }
-            let has_toxic = toxic_genes.contains(gene_id.as_str());
             Some(ExpressedGeneRow {
                 gene_id,
                 gene_name,
@@ -343,7 +332,6 @@ fn collect_expressed_genes<S: AsRef<[GeneQuantRecord]>>(
                 ase_fdrs: v.iter().map(|x| x.1).collect(),
                 counts,
                 y: Vec::new(),
-                has_toxic,
             })
         })
         .collect()
@@ -565,7 +553,7 @@ pub fn auto_nb_ae_latent_q(
     cohort: &[Vec<GeneQuantRecord>],
     cfg: &OutriderConfig,
 ) -> Option<LatentQChoice> {
-    let t = Tested::new(cohort, (0..cohort.len()).collect(), &[], cfg);
+    let t = Tested::new(cohort, (0..cohort.len()).collect(), cfg);
     if !t.testable() {
         return None;
     }

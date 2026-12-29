@@ -8,10 +8,6 @@ use crate::aligner::IndexedChrom;
 use crate::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use crate::phasing_indel::DiscoveredRnaIndel;
 use crate::quant::GeneQuantIndex;
-pub use crate::quant_case_control::{
-    DifferentialGeneCall, ToxicExonCandidate, compare_case_control_expression,
-    compare_case_control_with_toxic_exons, detect_toxic_exons_and_nmd,
-};
 use crate::quant_vcf_ase::{GenePhaseCounts, SiteCounts, phase_set};
 use crate::splicing::Fraser2JaccardRow;
 
@@ -313,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn junction_ase_and_toxic_exon_respect_strand_on_overlapping_antisense_genes() {
+    fn junction_ase_respects_strand_on_overlapping_antisense_genes() {
         let tx = |id: &str, strand, exons| QuantTranscript {
             transcript_id: format!("TX_{id}"),
             gene_id: id.into(),
@@ -359,8 +355,5 @@ mod tests {
             "antisense forward gene must not receive ASE"
         );
         assert_eq!(ase[1], (17, 19), "same-strand reverse gene receives ASE");
-        let toxic = detect_toxic_exons_and_nmd(&index, &jrows, &[]);
-        assert_eq!(toxic.len(), 1);
-        assert_eq!(toxic[0].gene_id, "G_REV");
     }
 }

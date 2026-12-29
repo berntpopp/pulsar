@@ -351,7 +351,7 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
         cfg.min_abs_log2_fc = 0.0;
     }
     let q_line = resolve_latent_q(&cohort, &mut cfg);
-    let screen = detect_outliers_and_aberrant_samples(&cohort, &[], &cfg);
+    let screen = detect_outliers_and_aberrant_samples(&cohort, &cfg);
     let mut out = String::from(
         "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled\n",
     );

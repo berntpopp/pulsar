@@ -236,11 +236,8 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   instead, and failed libraries are then not named. In a narrow range of
   similarity, single samples without a replicate were marked in cohorts made mostly
   of triplets. Use one library per person where possible.
-- **Library-only analysis code:** `causal_splice`, `splicing_gene`,
-  `short_vcf_kinship` and `quant_case_control` are not called by any `pulsar`
-  command and are tested on synthetic data only. Gene models carry no CDS, so
-  the reading frame of a pseudoexon is unknown unless all three frames agree.
-  `quant_case_control` does not test a group of one sample (`p = 1`).
+- **Library-only analysis code:** `splicing_gene` is not called by any `pulsar`
+  command and is tested on synthetic data only.
 
 ## Containers & Platforms
 - **`.cram` / `.pcrm` format:** PULSAR's `--out-cram` writes its own

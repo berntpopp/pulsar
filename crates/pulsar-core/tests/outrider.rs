@@ -83,18 +83,15 @@ fn all_calls() -> OutriderConfig {
 
 #[test]
 fn outrider_empty_cohort_returns_no_calls() {
-    let screen = detect_outliers_and_aberrant_samples(&[], &[], &t_null());
+    let screen = detect_outliers_and_aberrant_samples(&[], &t_null());
     let (calls, bad) = (screen.calls, screen.aberrant);
     assert!(calls.is_empty() && bad.is_empty());
 }
 
 #[test]
 fn outrider_expected_tpm_is_in_tpm_units() {
-    let calls = detect_cohort_expression_outliers(
-        &mk_cohort(12, 200, (0.15, 0.0), 3, 5.0),
-        &[],
-        &all_calls(),
-    );
+    let calls =
+        detect_cohort_expression_outliers(&mk_cohort(12, 200, (0.15, 0.0), 3, 5.0), &all_calls());
     let mut ratios: Vec<f64> = calls
         .iter()
         .map(|c| c.observed_tpm / c.expected_tpm)
@@ -135,11 +132,8 @@ fn outrider_smyth_prior_variance_is_unbiased() {
 #[test]
 fn outrider_held_out_gene_does_not_shrink_its_own_prediction() {
     // Gene 0 dominates the first factor (SD 1.5 vs 0.1..0.2): leverage ~0.87 before the fix.
-    let calls = detect_cohort_expression_outliers(
-        &mk_cohort(20, 300, (1.5, 8.0), 7, 1.0),
-        &[],
-        &all_calls(),
-    );
+    let calls =
+        detect_cohort_expression_outliers(&mk_cohort(20, 300, (1.5, 8.0), 7, 1.0), &all_calls());
     let c0 = calls
         .iter()
         .find(|c| c.sample_idx == 0 && c.gene_id == "G0000");

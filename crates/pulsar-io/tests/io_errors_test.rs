@@ -7,10 +7,8 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use pulsar_core::causal_splice::SvType;
 use pulsar_io::error::{IoError, open_maybe_gzip};
-use pulsar_io::vcf::{read_cohort_cis_variants, read_vcf_variants};
-use rustc_hash::FxHashMap;
+use pulsar_io::vcf::read_vcf_variants;
 
 fn tmp(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pulsar_ioerr_{}_{name}", std::process::id()))
@@ -112,15 +110,9 @@ fn open_maybe_gzip_errors_name_the_path() {
 
 #[test]
 fn vcf_readers_report_missing_corrupt_and_non_utf8_files_with_their_path() -> io::Result<()> {
-    let lookup = FxHashMap::default();
     let missing = tmp("missing.vcf");
     assert_file_err(
         read_vcf_variants(&missing),
-        &missing,
-        io::ErrorKind::NotFound,
-    );
-    assert_file_err(
-        read_cohort_cis_variants(&missing, &lookup, &[], 1.0),
         &missing,
         io::ErrorKind::NotFound,
     );
@@ -136,83 +128,8 @@ fn vcf_readers_report_missing_corrupt_and_non_utf8_files_with_their_path() -> io
         (&corrupt_gz, io::ErrorKind::UnexpectedEof),
     ] {
         assert_file_err(read_vcf_variants(p), p, kind);
-        assert_file_err(read_cohort_cis_variants(p, &lookup, &[], 1.0), p, kind);
     }
     let _ = (fs::remove_file(&bad_utf8), fs::remove_file(&corrupt_gz));
-    Ok(())
-}
-
-#[test]
-fn cohort_vcf_keeps_rare_pass_variants_of_the_named_samples_sorted() -> io::Result<()> {
-    let body = "\
-##fileformat=VCFv4.3
-#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tOTHER\tS2\tS1
-chr1\t50\trsB\tA\tG\t.\tPASS\t.\tGT\t1/1\t0/1\t0/0
-1\t20\t.\tC\tT\t.\t.\tAC=1;AN=200\tGT\t0/0\t0/0\t0|1
-chr1\t30\t.\tG\tA\t.\tPASS\tAF=0.4\tGT\t0/0\t0/1\t0/0
-chr1\t40\t.\tG\tA\t.\tLowQual\t.\tGT\t0/0\t0/1\t0/0
-chr1\t45\t.\tG\tA\t.\tPASS\t.\tGT\t1/1\t0/0\t0/0
-chrUn\t10\t.\tG\tA\t.\tPASS\t.\tGT\t0/0\t0/1\t0/0
-";
-    let p = tmp("cohort.vcf");
-    fs::write(&p, body)?;
-    let lookup: FxHashMap<String, u8> = [(String::from("chr1"), 3)].into_iter().collect();
-    let names = [String::from("S1"), String::from("S2")];
-    let got = read_cohort_cis_variants(&p, &lookup, &names, 0.3).map_err(io::Error::other)?;
-    let _ = fs::remove_file(&p);
-    // "1" resolves to chr1; AF 0.4 and FILTER=LowQual drop out; OTHER is not a cohort sample, so
-    // chr1:45 has no carrier; chr1:50 has AF = 1 alt of 4 called S1/S2 alleles = 0.25.
-    let rows: Vec<_> = got
-        .iter()
-        .map(|v| (v.chrom_id, v.pos_0b, v.variant_id.as_str(), &v.carriers[..]))
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            (3, 19, "1:20:C:T", &[(0, 1)][..]),
-            (3, 49, "rsB", &[(1, 1)][..])
-        ]
-    );
-    assert!((got[0].af - 0.005).abs() < 1e-12 && (got[1].af - 0.25).abs() < 1e-12);
-    Ok(())
-}
-
-/// An SV's reference interval and signed length follow from its type, not only from `SVLEN`: an
-/// insertion covers no reference base after its padding base.
-#[test]
-fn cohort_vcf_sv_bounds_and_lengths() -> io::Result<()> {
-    let row = |pos: u32, r: &str, a: &str, info: &str| {
-        format!("chr1\t{pos}\t.\t{r}\t{a}\t.\tPASS\t{info}\tGT\t0/1\n")
-    };
-    let body = [
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n".to_owned(),
-        row(100, "N", "<INS>", "SVTYPE=INS;SVLEN=300"),
-        row(200, "N", "<INS:ME:ALU>", "SVLEN=280"),
-        row(300, "N", "<DEL>", "END=400"),
-        row(500, "N", "<DUP:TANDEM>", "SVLEN=50"),
-        row(600, "ACGT", "A", "SVTYPE=DEL"),
-        row(700, "A", "ACGT", "SVTYPE=INS"),
-    ]
-    .concat();
-    let p = tmp("sv.vcf");
-    fs::write(&p, body)?;
-    let lookup: FxHashMap<String, u8> = [(String::from("chr1"), 0)].into_iter().collect();
-    let got = read_cohort_cis_variants(&p, &lookup, &[String::from("S1")], 1.0);
-    let _ = fs::remove_file(&p);
-    let rows: Vec<_> = got
-        .map_err(io::Error::other)?
-        .iter()
-        .map(|v| (v.pos_0b, v.end_0b, v.sv_type, v.sv_len))
-        .collect();
-    let want = [
-        (99, 100, SvType::Ins, 300),
-        (199, 200, SvType::Ins, 280),
-        (299, 400, SvType::Del, -100),
-        (499, 550, SvType::Dup, 50),
-        (599, 603, SvType::Del, -3),
-        (699, 700, SvType::Ins, 3),
-    ];
-    assert_eq!(rows, want);
     Ok(())
 }
 

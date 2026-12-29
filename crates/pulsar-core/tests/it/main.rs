@@ -2,7 +2,6 @@ mod aligner;
 mod aligner_long;
 mod ambiguous_splice;
 mod ase_phase;
-mod case_control;
 mod denovo_junction;
 mod junction_recall;
 mod long_genotype;
