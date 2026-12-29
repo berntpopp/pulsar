@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::aligner_rescue::OverhangHit;
+use crate::config::AlignConfig;
 use crate::splicing::{
     CandidateJunction, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand, intron_jaccard_denom,
 };
@@ -23,24 +24,18 @@ pub(crate) type Site = (u32, u32, SpliceStrand);
 
 /// Distinct uniquely mapped fragments a novel junction needs before it is learned (default).
 pub const MIN_LEARN_FRAGMENTS: u16 = 3;
-/// Opt-in single-fragment learning (`--learn-single-fragment`): one long-anchored read suffices for
-/// a canonical motif, as STAR's two-pass inserts every canonical junction seen in one unique read
-/// (H13b hidden junctions are mostly covered by 1-2 fragments). Off by default: it also learns
-/// paralog reads (H7b HLA/CFH), see `results/H13b_denovo.md`.
-const SINGLE_FRAGMENT: [u16; 2] = [1, MIN_LEARN_FRAGMENTS];
-/// With single-fragment learning a longer intron needs more fragments: one more beyond each of
-/// these lengths (STAR's 1/2/3-read gap limits), so a paralog read split across a long false intron
-/// is not learned alone.
+/// With single-fragment learning (`--learn-single-fragment`), a canonical motif learns from 1 read
+/// while longer introns need one extra read beyond each tier (STAR's 1/2/3-read gap limits).
 const LEARN_INTRON_TIERS: [u32; 3] = [50_000, 100_000, 200_000];
 
 /// Fragments a novel junction needs before it is learned.
-fn learn_need(j: &CandidateJunction, single_fragment: bool) -> u16 {
+fn learn_need(j: &CandidateJunction, single_fragment: bool, min_frags: u16) -> u16 {
     if !single_fragment {
-        return MIN_LEARN_FRAGMENTS;
+        return min_frags;
     }
     let intron = j.acceptor_pos.saturating_sub(j.donor_pos);
     let tier = 1 + LEARN_INTRON_TIERS.iter().filter(|&&t| intron > t).count();
-    let base = SINGLE_FRAGMENT[usize::from(j.strand == SpliceStrand::NonCanonical)];
+    let base = [1, min_frags][usize::from(j.strand == SpliceStrand::NonCanonical)];
     base.max(u16::try_from(tier).unwrap_or(u16::MAX))
 }
 
@@ -121,19 +116,35 @@ pub(crate) fn short_overhang_ok(
 type JuncKey = (u8, u32, u32, SpliceStrand);
 
 /// Running per-junction support; `count == u16::MAX` marks an already learned junction.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct JunctionLearner {
     support: FxHashMap<JuncKey, (u16, u16)>,
     single_fragment: bool,
+    min_fragments: u16,
+    min_anchor: u16,
+}
+
+impl Default for JunctionLearner {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl JunctionLearner {
     /// A learner; `single_fragment` learns canonical junctions from one fragment (opt-in).
     #[must_use]
     pub fn new(single_fragment: bool) -> Self {
+        Self::with_config(single_fragment, &AlignConfig::default())
+    }
+
+    /// A learner calibrated by `cfg.min_learn_fragments` and `cfg.min_learn_anchor`.
+    #[must_use]
+    pub fn with_config(single_fragment: bool, cfg: &AlignConfig) -> Self {
         Self {
+            support: FxHashMap::default(),
             single_fragment,
-            ..Self::default()
+            min_fragments: cfg.min_learn_fragments,
+            min_anchor: cfg.min_learn_anchor,
         }
     }
 
@@ -164,7 +175,9 @@ impl JunctionLearner {
                     }
                     e.0 += 1;
                     e.1 = e.1.max(j.left_anchor.min(j.right_anchor));
-                    if e.0 >= learn_need(j, self.single_fragment) && e.1 >= MIN_LEARN_ANCHOR {
+                    if e.0 >= learn_need(j, self.single_fragment, self.min_fragments)
+                        && e.1 >= self.min_anchor
+                    {
                         e.0 = u16::MAX;
                         fresh.push(key);
                     }
@@ -220,28 +233,42 @@ fn has_annotated_site(chr: &IndexedChrom, d: u32, a: u32) -> bool {
 /// pair, and at least one annotated splice site. Counted with `ambiguous = true` so genuine
 /// `SMN1`/`SMN2` novel exon skips and cryptic sites enter FRASER denominators while diverged or
 /// high-copy multimappers stay excluded.
-fn is_paralog_novel(chr: &IndexedChrom, m: &MateAlignment, jn: &CandidateJunction) -> bool {
+fn is_paralog_novel(
+    chr: &IndexedChrom,
+    m: &MateAlignment,
+    jn: &CandidateJunction,
+    cfg: &AlignConfig,
+) -> bool {
     let canonical = matches!(jn.strand, SpliceStrand::Forward | SpliceStrand::Reverse);
     let intron = jn.acceptor_pos.saturating_sub(jn.donor_pos);
     canonical
-        && m.nh <= MAX_PARALOG_NOVEL_NH
+        && m.nh <= cfg.max_paralog_novel_nh
         && m.core_edits == 0
         && m.soft_clipped == 0
         && m.indel_delta == 0
         && m.concordant != Some(false)
-        && jn.left_anchor.min(jn.right_anchor) >= MIN_LEARN_ANCHOR
+        && jn.left_anchor.min(jn.right_anchor) >= cfg.min_learn_anchor
         && intron > 0
         && intron <= MAX_PARALOG_NOVEL_INTRON
         && has_annotated_site(chr, jn.donor_pos, jn.acceptor_pos)
 }
 
 /// Whether a mate's junction enters the splice tables: unique reads always do; multi-mapped reads
-/// enter for annotated junctions and clean paralog-consistent novel junctions (`#408`, marked
-/// `ambiguous = true`), while noisy/diverged/high-copy multimappers stay excluded.
+/// enter for annotated junctions and clean paralog-consistent novel junctions (`#408`).
 pub(crate) fn supports_junction(
     chroms: &[IndexedChrom],
     m: &MateAlignment,
     jn: &CandidateJunction,
+) -> bool {
+    supports_junction_with_config(chroms, m, jn, &AlignConfig::default())
+}
+
+/// [`supports_junction`] calibrated by `cfg.max_paralog_novel_nh` and `cfg.min_learn_anchor`.
+pub(crate) fn supports_junction_with_config(
+    chroms: &[IndexedChrom],
+    m: &MateAlignment,
+    jn: &CandidateJunction,
+    cfg: &AlignConfig,
 ) -> bool {
     if m.nh <= 1 {
         return true;
@@ -249,7 +276,7 @@ pub(crate) fn supports_junction(
     let key = (m.chrom_id, jn.donor_pos, jn.acceptor_pos, jn.strand);
     chroms
         .get(usize::from(m.chrom_id))
-        .is_some_and(|c| is_annotated(c, key) || is_paralog_novel(c, m, jn))
+        .is_some_and(|c| is_annotated(c, key) || is_paralog_novel(c, m, jn, cfg))
 }
 
 fn insert_learned(chroms: &mut [IndexedChrom], fresh: &mut [JuncKey]) {
@@ -490,64 +517,30 @@ mod tests {
     #[test]
     fn multi_mapped_reads_support_annotated_and_clean_paralog_novel_junctions() {
         let idx = chroms();
+        let ok = |m: &MateAlignment| supports_junction(&idx, m, &m.junctions[0]);
         let (novel_nc, ann) = (mate(300, 700, (60, 40)), mate(100, 900, (60, 40)));
         let with_nh = |mut m: MateAlignment, nh: u8| {
             m.nh = nh;
             m
         };
-        assert!(supports_junction(&idx, &novel_nc, &novel_nc.junctions[0]));
-        assert!(!supports_junction(
-            &idx,
-            &with_nh(novel_nc, 6),
-            &novel_nc.junctions[0]
-        ));
-        assert!(supports_junction(&idx, &with_nh(ann, 6), &ann.junctions[0]));
+        assert!(ok(&novel_nc) && !ok(&with_nh(novel_nc, 6)) && ok(&with_nh(ann, 6)));
 
         // Clean NH=2 canonical novel skip sharing annotated donor (100) or acceptor (900).
-        let skip = with_nh(mate_st(100, 1_500, (40, 35), SpliceStrand::Forward), 2);
+        let fwd = SpliceStrand::Forward;
+        let skip = with_nh(mate_st(100, 1_500, (40, 35), fwd), 2);
         let cryp = with_nh(mate_st(250, 900, (30, 45), SpliceStrand::Reverse), 2);
-        assert!(supports_junction(&idx, &skip, &skip.junctions[0]));
-        assert!(supports_junction(&idx, &cryp, &cryp.junctions[0]));
-        let at_cap = with_nh(skip, MAX_PARALOG_NOVEL_NH);
-        assert!(supports_junction(&idx, &at_cap, &at_cap.junctions[0]));
+        assert!(ok(&skip) && ok(&cryp) && ok(&with_nh(skip, MAX_PARALOG_NOVEL_NH)));
 
         // Spurious NH>1 novel junctions must stay rejected.
-        let mut edited = skip;
-        edited.core_edits = 1;
-        assert!(!supports_junction(&idx, &edited, &edited.junctions[0]));
-        let mut clipped = skip;
-        clipped.soft_clipped = 2;
-        assert!(!supports_junction(&idx, &clipped, &clipped.junctions[0]));
-        let mut indel = skip;
-        indel.indel_delta = 1;
-        assert!(!supports_junction(&idx, &indel, &indel.junctions[0]));
-        let mut disc = skip;
+        let (mut edited, mut clipped, mut indel, mut disc) = (skip, skip, skip, skip);
+        (edited.core_edits, clipped.soft_clipped, indel.indel_delta) = (1, 2, 1);
         disc.concordant = Some(false);
-        assert!(!supports_junction(&idx, &disc, &disc.junctions[0]));
-        let over_nh = with_nh(skip, MAX_PARALOG_NOVEL_NH + 1);
-        assert!(!supports_junction(&idx, &over_nh, &over_nh.junctions[0]));
-        let short_anchor = with_nh(mate_st(100, 1_500, (11, 40), SpliceStrand::Forward), 2);
-        assert!(!supports_junction(
-            &idx,
-            &short_anchor,
-            &short_anchor.junctions[0]
-        ));
-        let untethered = with_nh(mate_st(300, 700, (40, 40), SpliceStrand::Forward), 2);
-        assert!(!supports_junction(
-            &idx,
-            &untethered,
-            &untethered.junctions[0]
-        ));
-        let too_long = with_nh(
-            mate_st(
-                100,
-                100 + MAX_PARALOG_NOVEL_INTRON + 1,
-                (40, 40),
-                SpliceStrand::Forward,
-            ),
-            2,
-        );
-        assert!(!supports_junction(&idx, &too_long, &too_long.junctions[0]));
+        assert!(!ok(&edited) && !ok(&clipped) && !ok(&indel) && !ok(&disc));
+        assert!(!ok(&with_nh(skip, MAX_PARALOG_NOVEL_NH + 1)));
+        assert!(!ok(&with_nh(mate_st(100, 1_500, (11, 40), fwd), 2)));
+        assert!(!ok(&with_nh(mate_st(300, 700, (40, 40), fwd), 2)));
+        let too_long = mate_st(100, 100 + MAX_PARALOG_NOVEL_INTRON + 1, (40, 40), fwd);
+        assert!(!ok(&with_nh(too_long, 2)));
     }
 
     #[test]
@@ -661,5 +654,32 @@ mod tests {
             Some(LEARNED_PENALTY[0] - 1),
             "a short exact overhang beats a clip"
         );
+    }
+
+    #[test]
+    fn align_config_knobs_calibrate_learning_and_paralog_nh() {
+        let mut idx = chroms();
+        let fwd = SpliceStrand::Forward;
+        let cfg = AlignConfig {
+            min_learn_fragments: 2,
+            min_learn_anchor: 20,
+            max_paralog_novel_nh: 4,
+            ..AlignConfig::default()
+        };
+        let mut l = JunctionLearner::with_config(false, &cfg);
+        let (a15, a25) = (
+            (Some(mate_st(300, 700, (15, 40), fwd)), None),
+            (Some(mate_st(300, 700, (25, 40), fwd)), None),
+        );
+        assert_eq!(l.learn_chunk(&mut idx, &[a15, a15]), 0, "anchor < 20");
+        assert_eq!(l.learn_chunk(&mut idx, &[a25]), 1, "2+ frags, anchor >= 20");
+        let ok = |m: &MateAlignment| supports_junction_with_config(&idx, m, &m.junctions[0], &cfg);
+        let mut skip = mate_st(100, 1_500, (25, 25), fwd);
+        skip.nh = 4;
+        assert!(ok(&skip));
+        skip.nh = 5;
+        assert!(!ok(&skip));
+        (skip.nh, skip.junctions[0].left_anchor) = (4, 15);
+        assert!(!ok(&skip));
     }
 }

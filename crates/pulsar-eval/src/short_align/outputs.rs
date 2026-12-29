@@ -9,8 +9,8 @@ use pulsar_core::coverage::{
 };
 use pulsar_core::quant::{GeneQuantRecord, QuantTranscript, assumed_ase_rho_warning};
 use pulsar_core::short_vcf::{
-    GenotypeCall, ShortReadVcfAccumulator, ShortVcfConfig, ShortVcfRecord,
-    append_short_read_vcf_rows, short_read_vcf_header,
+    GenotypeCall, ShortReadVcfAccumulator, ShortVcfRecord, append_short_read_vcf_rows,
+    short_read_vcf_header,
 };
 use pulsar_core::splicing::Fraser2CohortOutlier;
 use pulsar_io::error::IoError;
@@ -64,7 +64,7 @@ pub(super) fn finish_vcf(
 ) -> Result<Vec<ShortVcfRecord>, EvalError> {
     let mut ase = Vec::new();
     let mut each_chrom = |write: &mut dyn FnMut(&[ShortVcfRecord]) -> Result<(), EvalError>| {
-        acc.finish_chroms(&index.chroms, &ShortVcfConfig::default(), |recs| {
+        acc.finish_chroms(&index.chroms, acc.config(), |recs| {
             write(&recs)?;
             let het =
                 |r: &ShortVcfRecord| matches!(r.gt, GenotypeCall::Het | GenotypeCall::HetAlts);

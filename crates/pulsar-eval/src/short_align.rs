@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use pulsar_core::aligner::{AlignBatchSummary, AlignConfig, VariantSplicedIndex};
 use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
+use pulsar_core::short_vcf::ShortVcfConfig;
 use pulsar_io::ga4gh::Fraser2SpliceRecord;
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +146,17 @@ fn build_bench_report(
 pub fn run_custom_genome_benchmark(
     spec: &CustomGenomeBenchSpec,
 ) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
+    run_custom_genome_benchmark_with_vcf_config(spec, &ShortVcfConfig::default())
+}
+
+/// [`run_custom_genome_benchmark`] using `vcf_cfg` for inline short-read VCF genotyping.
+///
+/// # Errors
+/// Returns [`EvalError`] on any input/output failure or unsupported read length.
+pub fn run_custom_genome_benchmark_with_vcf_config(
+    spec: &CustomGenomeBenchSpec,
+    vcf_cfg: &ShortVcfConfig,
+) -> Result<(CustomGenomeBenchReport, Vec<Fraser2SpliceRecord>), EvalError> {
     if spec.two_pass {
         reject_non_regular_two_pass_inputs(spec)?;
     }
@@ -161,7 +173,7 @@ pub fn run_custom_genome_benchmark(
     loaded.txs = Vec::new();
     let t1 = Instant::now();
     let ((summary, q_recs), accs, digests, sr_fusions) =
-        stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
+        stream_align_and_write_outputs(spec, (&mut loaded.index, &loaded.snps), quant, vcf_cfg)?;
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let gf_records = build_splicing_records_and_save_index(spec, &loaded, &summary)?;
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();

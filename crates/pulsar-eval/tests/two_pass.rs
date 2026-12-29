@@ -201,3 +201,25 @@ fn two_pass_rejects_a_pipe_input_instead_of_writing_zero_records() {
         "two-pass on a pipe returned {n} SAM records, error: {err:?}"
     );
 }
+
+#[test]
+fn two_pass_respects_align_config_min_learn_fragments() {
+    let dir = fixture_dir("min_learn");
+    let out_sam = dir.join("strict_learn.sam");
+    let mut spec = CustomGenomeBenchSpec {
+        fasta: dir.join("ref.fa"),
+        fastq_singles: vec![dir.join("r.fq")],
+        out_sam: Some(out_sam.clone()),
+        two_pass: true,
+        ..CustomGenomeBenchSpec::default()
+    };
+    spec.align_cfg.min_learn_fragments = 10; // fixture has 6 support reads
+    let pool = ThreadPoolBuilder::new().num_threads(4).build();
+    assert!(pool.is_ok_and(|p| p.install(|| run_custom_genome_benchmark(&spec).is_ok())));
+    let sam = std::fs::read_to_string(&out_sam).unwrap_or_default();
+    assert!(
+        cigar_of(&sam, "short").is_some_and(|c| !c.contains('N')),
+        "6 support reads must not learn when min_learn_fragments=10"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

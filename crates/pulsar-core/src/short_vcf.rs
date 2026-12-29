@@ -15,53 +15,10 @@ use crate::short_vcf_span::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-/// Configuration thresholds for streaming short-read VCF genotyping (`--out-vcf`).
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShortVcfConfig {
-    pub min_depth: u32,
-    pub min_alt_count: u32,
-    pub min_gq: u8,
-    pub min_base_qual: u8,
-    pub min_mapq: u8,
-    pub sj_margin: u32,
-}
-impl Default for ShortVcfConfig {
-    fn default() -> Self {
-        Self {
-            min_depth: 8,
-            min_alt_count: 3,
-            min_gq: 20,
-            min_base_qual: 20,
-            min_mapq: 20,
-            sj_margin: 5,
-        }
-    }
-}
-/// Diploid genotype call at a short-read variant site.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GenotypeCall {
-    HomRef = 0,
-    Het = 1,
-    HomAlt = 2,
-    Missing = 3,
-    /// `0/2`, `1/2` and `2/2` over the record's [`ShortVcfRecord::second_alt`].
-    HetAlt2 = 4,
-    HetAlts = 5,
-    HomAlt2 = 6,
-}
+#[path = "short_vcf_config.rs"]
+pub mod short_vcf_config;
 use GenotypeCall::Missing;
-impl GenotypeCall {
-    /// Standard VCF `GT` string representation (`"0/0"`, `"0/1"`, `"1/2"`, `"./."`, ...).
-    #[must_use]
-    pub const fn as_vcf_str(self) -> &'static str {
-        ["0/0", "0/1", "1/1", "./.", "0/2", "1/2", "2/2"][self as usize]
-    }
-    /// Return `true` iff this genotype call is non-missing.
-    #[must_use]
-    pub const fn is_called(self) -> bool {
-        !matches!(self, Self::Missing)
-    }
-}
+pub use short_vcf_config::ShortVcfConfig;
 /// Single-sample short-read VCF record with Beta-Binomial diploid genotype likelihoods.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShortVcfRecord {
@@ -179,8 +136,12 @@ impl ShortReadVcfAccumulator {
     /// Construct an accumulator pre-registering target panel `snps` for uniform cohort genotyping.
     #[must_use]
     pub fn from_target_snps(chroms: &[IndexedChrom], snps: &[IndexSnp]) -> Self {
-        let mut acc = Self::new();
-        acc.target_sites = vec![Vec::new(); chroms.len()];
+        Self::new().with_target_snps(chroms, snps)
+    }
+    /// Pre-register target panel `snps` on this accumulator for uniform cohort genotyping.
+    #[must_use]
+    pub fn with_target_snps(mut self, chroms: &[IndexedChrom], snps: &[IndexSnp]) -> Self {
+        self.target_sites = vec![Vec::new(); chroms.len()];
         for snp in snps {
             let cid = usize::from(snp.chrom_id);
             let Some(&raw) = chroms
@@ -194,11 +155,11 @@ impl ShortReadVcfAccumulator {
                 ((snp.alt_base & 0x7F) | 0x40).to_ascii_uppercase(),
             );
             if base_to_idx(rb).is_some() && base_to_idx(ab).is_some() && rb != ab {
-                acc.target_sites[cid].push((snp.pos_0b, rb, ab));
+                self.target_sites[cid].push((snp.pos_0b, rb, ab));
             }
         }
-        acc.target_sites.iter_mut().for_each(sort_targets);
-        acc
+        self.target_sites.iter_mut().for_each(sort_targets);
+        self
     }
     /// Emit every target site, a `./.` record with `DP=0` where no read covers it. Cohort tools that
     /// need the same sites in every sample use this; by default uncovered targets are left out.
@@ -537,10 +498,14 @@ impl ShortReadVcfAccumulator {
                 build_denovo_record(chroms, (c8, pos), counts, cfg)
             },
         );
-        if let Some(chr) = chroms.get(cid) {
+        if cfg.adar_filter
+            && let Some(chr) = chroms.get(cid)
+        {
             flag_chrom_rna_editing(chr, out);
         }
-        flag_clipped_end_snvs(self.clip_end_counts.chrom_iter(cid).peekable(), out, cfg);
+        if cfg.clipped_end_filter {
+            flag_clipped_end_snvs(self.clip_end_counts.chrom_iter(cid).peekable(), out, cfg);
+        }
     }
     fn record_at(
         &self,
@@ -694,7 +659,9 @@ fn build_denovo_record(
 pub use crate::short_vcf_format::{
     append_short_read_vcf_rows, format_short_read_vcf, short_read_vcf_header,
 };
-pub use crate::short_vcf_genotype::{SecondAlt, compute_diploid_genotype_likelihoods};
+pub use crate::short_vcf_genotype::{
+    GenotypeCall, SecondAlt, compute_diploid_genotype_likelihoods,
+};
 #[cfg(test)]
 #[path = "short_vcf_tests.rs"]
 mod tests;

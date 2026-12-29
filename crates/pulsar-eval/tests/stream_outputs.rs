@@ -6,8 +6,11 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use pulsar_core::config::CallPreset;
 use pulsar_core::index::rayon::ThreadPoolBuilder;
+use pulsar_core::short_vcf::ShortVcfConfig;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, run_custom_genome_benchmark};
+use pulsar_eval::short_align::run_custom_genome_benchmark_with_vcf_config;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -210,5 +213,57 @@ fn two_pass_rejects_a_non_regular_fastq_and_runs_on_files() {
     assert!(!run_in_pool(&pipe, 3), "a device cannot be read twice");
     assert!(run_in_pool(&base, 3));
     assert!(std::fs::metadata(dir.join("x.bam")).is_ok_and(|m| m.len() > 1_000));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sensitive_vcf_config_recovers_low_depth_snp_identically_across_threads() {
+    let dir = std::env::temp_dir().join(format!("pulsar_sr_vcf_cfg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5CF0);
+    let genome: Vec<u8> = (0..4_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    let alt = if genome[2_000] == b'A' { b'G' } else { b'A' };
+    let mut fq = String::new();
+    let q = "I".repeat(100);
+    for i in 0..5usize {
+        let mut r = genome[1_950..2_050].to_vec();
+        if i < 3 {
+            r[50] = alt;
+        }
+        let _ = writeln!(fq, "@r{i}\n{}\n+\n{q}", String::from_utf8_lossy(&r));
+    }
+    let _ = std::fs::write(
+        dir.join("ref.fa"),
+        format!(">c1\n{}\n", String::from_utf8_lossy(&genome)),
+    );
+    let _ = std::fs::write(dir.join("r.fq"), fq);
+    let run_vcf = |tag: &str, cfg: &ShortVcfConfig, threads: usize| -> String {
+        let out_vcf = dir.join(format!("{tag}_{threads}.vcf"));
+        let spec = CustomGenomeBenchSpec {
+            fasta: dir.join("ref.fa"),
+            fastq_singles: vec![dir.join("r.fq")],
+            out_vcf: Some(out_vcf.clone()),
+            ..CustomGenomeBenchSpec::default()
+        };
+        let pool = ThreadPoolBuilder::new().num_threads(threads).build();
+        assert!(pool.is_ok_and(|p| {
+            p.install(|| run_custom_genome_benchmark_with_vcf_config(&spec, cfg).is_ok())
+        }));
+        std::fs::read_to_string(&out_vcf).unwrap_or_default()
+    };
+    let dflt = run_vcf("dflt", &ShortVcfConfig::default(), 4);
+    assert!(
+        !dflt.lines().any(|l| !l.starts_with('#')),
+        "default filters DP=5: {dflt}"
+    );
+    let sens = ShortVcfConfig::from(CallPreset::Sensitive);
+    let s1 = run_vcf("sens", &sens, 1);
+    let s4 = run_vcf("sens", &sens, 4);
+    assert_eq!(s1, s4, "1T == 4T determinism");
+    assert!(
+        s1.lines()
+            .any(|l| l.starts_with("c1\t2001\t") && l.contains("\tPASS\t")),
+        "Sensitive recovers DP=5 SNP: {s1}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11,7 +11,7 @@ use pulsar_core::junction_learn::JunctionLearner;
 use pulsar_core::qc::{FragmentReads, QcAccumulator};
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord};
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::short_vcf::ShortReadVcfAccumulator;
+use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig};
 use pulsar_io::error::IoError;
 use rayon::prelude::*;
 
@@ -50,6 +50,7 @@ fn init_stream_accumulators(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
     snps: &[IndexSnp],
+    vcf_cfg: &ShortVcfConfig,
 ) -> StreamAccumulators {
     let need_cov = spec.out_bedgraph.is_some()
         || spec.out_exon_counts.is_some()
@@ -61,8 +62,9 @@ fn init_stream_accumulators(
         .out_qc
         .is_some()
         .then(|| QcAccumulator::new(index.chroms.len()));
-    let vcf_acc = (spec.out_vcf.is_some() || ase_from_calls(spec, snps))
-        .then(|| ShortReadVcfAccumulator::from_target_snps(&index.chroms, snps));
+    let vcf_acc = (spec.out_vcf.is_some() || ase_from_calls(spec, snps)).then(|| {
+        ShortReadVcfAccumulator::with_config(vcf_cfg).with_target_snps(&index.chroms, snps)
+    });
     (cov_acc, qc_acc, vcf_acc)
 }
 
@@ -209,7 +211,7 @@ fn learn_junctions_first_pass(
     index: &mut VariantSplicedIndex,
     sink: &mut ChunkSink<'_>,
 ) -> Result<usize, EvalError> {
-    let mut learner = JunctionLearner::new(spec.learn_single_fragment);
+    let mut learner = JunctionLearner::with_config(spec.learn_single_fragment, &spec.align_cfg);
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut n_frags = 0;
     for_each_spec_chunk(spec, &mut |chunk: &mut Vec<FastqPair>| {
@@ -274,13 +276,13 @@ impl ChunkSink<'_> {
 
 pub(super) fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
-    index: &mut VariantSplicedIndex,
-    snps: &[IndexSnp],
+    (index, snps): (&mut VariantSplicedIndex, &[IndexSnp]),
     quant: GeneQuantIndex,
+    vcf_cfg: &ShortVcfConfig,
 ) -> Result<StreamOut, EvalError> {
     let ase_calls = ase_from_calls(spec, snps);
     let writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
-    let (cov, qc, mut vcf) = init_stream_accumulators(spec, index, snps);
+    let (cov, qc, mut vcf) = init_stream_accumulators(spec, index, snps, vcf_cfg);
     let mut sink = ChunkSink {
         spec,
         stream: PairedStreamState::with_gene_quant(&spec.align_cfg, quant),
@@ -300,7 +302,7 @@ pub(super) fn stream_align_and_write_outputs(
         .then(|| learn_junctions_first_pass(spec, index, &mut sink))
         .transpose()?;
     let mut n_frags = 0;
-    let mut learner = JunctionLearner::new(spec.learn_single_fragment);
+    let mut learner = JunctionLearner::with_config(spec.learn_single_fragment, &spec.align_cfg);
     let mut vcf_pending = Vec::new();
     let (mut pairs_2bit, mut mates) = (Vec::with_capacity(16_384), Vec::with_capacity(16_384));
     let mut prev: (Vec<FastqPair>, Vec<MatePair>) = (Vec::new(), Vec::new());

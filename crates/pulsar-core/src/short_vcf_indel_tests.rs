@@ -272,18 +272,17 @@ fn non_3n_gtf_splice_adjacent_indel_recovers_with_zero_nagnag_3d_fp() {
     assert_eq!(run_case(2, 32, 30, 203), 0);
 }
 
-/// #407: Post-ADAR clipped-end `LowGQ` flags SNVs supported primarily by bases within 8 bp of a
-/// `>= 3` bp soft clip, while preserving unclipped TSS/TES SNPs and ADAR `RNA_EDIT` clusters.
-#[test]
-fn post_adar_clipped_end_low_gq_preserves_tss_tes_and_adar_clusters() {
+fn adar_and_clipped_end_fixture() -> (
+    crate::aligner::VariantSplicedIndex,
+    crate::short_vcf::ShortReadVcfAccumulator,
+) {
     use crate::aligner::{IndexContig, VariantSplicedIndex};
     use crate::realign::RealignTier;
     use crate::short_vcf::ShortReadVcfAccumulator;
     use crate::splicing::AlignedSpan;
 
     let mut ref_seq = vec![b'C'; 220];
-    ref_seq[42] = b'G'; // non-ADAR germline SNP at TSS/TES
-    ref_seq[142] = b'G'; // non-ADAR clipped-end FP site
+    (ref_seq[42], ref_seq[142]) = (b'G', b'G');
     for p in [60, 80, 100] {
         ref_seq[p] = b'A';
     }
@@ -310,27 +309,28 @@ fn post_adar_clipped_end_low_gq_preserves_tss_tes_and_adar_clusters() {
             acc.observe_mate(&idx.chroms, &m, &r, &qual);
         }
     };
-
-    // 1. Unclipped TSS/TES reads starting at pos 40 (SNP at 42 is 2 bp from end, 0 clip) -> PASS.
     let mut tss_alt = ref_seq[40..120].to_vec();
     tss_alt[2] = b'T';
     add(0, 40, &tss_alt);
     add(0, 40, &ref_seq[40..120]);
-
-    // 2. ADAR A>G cluster at 60, 80, 100 (pos 60 on 6-bp clipped reads -> ADAR must run FIRST).
     let mut adar_seq = [&b"TTTTTT"[..], &ref_seq[58..132]].concat();
     for o in [8, 28, 48] {
         adar_seq[o] = b'G';
     }
     add(6, 58, &adar_seq);
     add(0, 55, &ref_seq[55..135]);
-
-    // 3. Clipped-end FP at pos 142 (8-bp 5' clip, mismatch 2 bp from clip) -> LowGQ.
     let mut fp_seq = [&b"TTTTTTTT"[..], &ref_seq[140..212]].concat();
     fp_seq[10] = b'T';
     add(8, 140, &fp_seq);
     add(0, 130, &ref_seq[130..210]);
+    (idx, acc)
+}
 
+/// #407: Post-ADAR clipped-end `LowGQ` flags SNVs supported primarily by bases within 8 bp of a
+/// `>= 3` bp soft clip, while preserving unclipped TSS/TES SNPs and ADAR `RNA_EDIT` clusters.
+#[test]
+fn post_adar_clipped_end_low_gq_preserves_tss_tes_and_adar_clusters() {
+    let (idx, acc) = adar_and_clipped_end_fixture();
     let recs = acc.finish(&idx.chroms, &ShortVcfConfig::default());
     let at = |p: u32| recs.iter().find(|r| r.pos_0b == p).expect("record");
     assert!(!at(42).is_low_gq && !at(42).is_rna_edit);
@@ -338,4 +338,35 @@ fn post_adar_clipped_end_low_gq_preserves_tss_tes_and_adar_clusters() {
         assert!(at(p).is_rna_edit && !at(p).is_low_gq);
     }
     assert!(at(142).is_low_gq && !at(142).is_rna_edit);
+}
+
+#[test]
+fn toggling_adar_and_clipped_end_filters_disables_flags_deterministically() {
+    fn find_at(recs: &[ShortVcfRecord], p: u32) -> &ShortVcfRecord {
+        recs.iter().find(|r| r.pos_0b == p).expect("record")
+    }
+    let (idx, acc) = adar_and_clipped_end_fixture();
+    let no_adar = acc.finish(
+        &idx.chroms,
+        &ShortVcfConfig {
+            adar_filter: false,
+            ..ShortVcfConfig::default()
+        },
+    );
+    for p in [60, 80, 100] {
+        assert!(!find_at(&no_adar, p).is_rna_edit);
+    }
+    assert!(find_at(&no_adar, 142).is_low_gq);
+
+    let no_clip = acc.finish(
+        &idx.chroms,
+        &ShortVcfConfig {
+            clipped_end_filter: false,
+            ..ShortVcfConfig::default()
+        },
+    );
+    for p in [60, 80, 100] {
+        assert!(find_at(&no_clip, p).is_rna_edit);
+    }
+    assert!(!find_at(&no_clip, 142).is_low_gq);
 }

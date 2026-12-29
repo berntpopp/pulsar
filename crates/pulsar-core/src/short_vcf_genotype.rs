@@ -2,11 +2,41 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord};
+use crate::short_vcf::{ShortVcfConfig, ShortVcfRecord};
 use crate::short_vcf_indel::SrIndelKey;
 use crate::short_vcf_span::{Carriers, RefDepth};
 use crate::stats::beta_binomial_log_pmf;
 use GenotypeCall::{Het, HetAlt2, HetAlts, HomAlt, HomAlt2, HomRef, Missing};
+
+/// Diploid genotype call at a short-read variant site.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GenotypeCall {
+    HomRef = 0,
+    Het = 1,
+    HomAlt = 2,
+    Missing = 3,
+    /// `0/2`, `1/2` and `2/2` over the record's [`ShortVcfRecord::second_alt`].
+    HetAlt2 = 4,
+    HetAlts = 5,
+    HomAlt2 = 6,
+}
+
+impl GenotypeCall {
+    /// Standard VCF `GT` string representation (`"0/0"`, `"0/1"`, `"1/2"`, `"./."`, ...).
+    #[must_use]
+    pub const fn as_vcf_str(self) -> &'static str {
+        ["0/0", "0/1", "1/1", "./.", "0/2", "1/2", "2/2"][self as usize]
+    }
+    /// Return `true` iff this genotype call is non-missing.
+    #[must_use]
+    pub const fn is_called(self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+    /// Whether the genotype carries the second ALT.
+    pub(crate) const fn has_second_alt(self) -> bool {
+        matches!(self, HetAlt2 | HetAlts | HomAlt2)
+    }
+}
 
 /// `(mean, overdispersion)` of the ALT fraction for `0/0`, `0/1` and `1/1`.
 const DIPLOID_BB_PARAMS: [(f64, f64); 3] = [(0.005, 0.005), (0.50, 0.02), (0.995, 0.005)];
@@ -19,13 +49,6 @@ pub struct SecondAlt {
     pub af: f64,
     /// `PL` of `0/2`, `1/2` and `2/2`.
     pub pl: [u8; 3],
-}
-
-impl GenotypeCall {
-    /// Whether the genotype carries the second ALT.
-    pub(crate) const fn has_second_alt(self) -> bool {
-        matches!(self, HetAlt2 | HetAlts | HomAlt2)
-    }
 }
 
 impl ShortVcfRecord {
@@ -76,6 +99,7 @@ impl ShortVcfRecord {
             && self.alt_count >= cfg.min_alt_count
             && !matches!(self.gt, HomRef | Missing)
             && self.pl[0] >= cfg.min_gq
+            && (cfg.min_af <= 0.0 || self.af >= cfg.min_af)
     }
 
     /// Make the record multi-allelic with the [`triallelic_call`] of its counts and `count`.
@@ -218,8 +242,9 @@ pub(crate) fn build_indel_site(
             .saturating_add(n1)
             .saturating_add(c2.fragments);
         // Homopolymer polymerase stutter (<25% share) must not turn a hom indel into 1/2 (#403).
-        let hp_stutter =
-            homopolymer_indel_kind(ref_seq, k2).0 && c2.fragments.saturating_mul(4) < tot2;
+        let hp_stutter = cfg.hp_indel_filter
+            && homopolymer_indel_kind(ref_seq, k2).0
+            && c2.fragments.saturating_mul(4) < tot2;
         if !hp_stutter {
             // One REF for both: the longer one; the other allele pair is padded with its tail.
             let ref_allele = [&k1.2, &k2.2][usize::from(k2.2.len() > k1.2.len())];
@@ -235,7 +260,8 @@ pub(crate) fn build_indel_site(
     let coverage = u32::try_from(coverage).unwrap_or(0).max(rec.depth);
     // Low-VAF +1..+3 bp homopolymer insertions (<25% spanning or <10% anchor depth when REF reads
     // exist) are RT/PCR slippage noise rather than germline indels (#403).
-    if homopolymer_indel_kind(ref_seq, k1).1
+    if cfg.hp_indel_filter
+        && homopolymer_indel_kind(ref_seq, k1).1
         && (n1.saturating_mul(4) < rec.ref_count.saturating_add(n1)
             || (rec.ref_count > 0 && n1.saturating_mul(10) < coverage))
     {
@@ -318,5 +344,25 @@ mod tests {
             (ch.gt, ch.second_alt.is_some(), ch.is_low_gq),
             (HetAlts, true, false)
         );
+        // Disabling hp_indel_filter admits HP insertion slippage and secondary HP stutter.
+        let no_hp = ShortVcfConfig {
+            hp_indel_filter: false,
+            ..cfg
+        };
+        assert!(build_indel_site(&[(&ins1, &c5)], rd(16), (ref_seq, 21), &no_hp).is_some());
+        let st_off = build_indel_site(
+            &[(&ins1, &c131), (&ins2, &c23)],
+            rd(2),
+            (ref_seq, 156),
+            &no_hp,
+        )
+        .expect("stutter unfiltered");
+        assert!(st_off.second_alt.is_some());
+        // min_af filters low-VAF indels even with hp_indel_filter disabled.
+        let af_cut = ShortVcfConfig {
+            min_af: 0.30,
+            ..no_hp
+        };
+        assert!(build_indel_site(&[(&ins1, &c5)], rd(16), (ref_seq, 21), &af_cut).is_none());
     }
 }

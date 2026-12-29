@@ -621,3 +621,42 @@ fn check_indel_shadow_case(ref_seq: &[u8], is_ins: bool) {
         .collect();
     assert!(bad.is_empty(), "false SNVs (is_ins={is_ins}): {bad:?}");
 }
+
+#[test]
+fn call_preset_sensitive_recovers_low_depth_snps_and_min_af_gates_low_vaf() {
+    use crate::config::{CallPreset, ShortVcfParams};
+    let dflt = ShortVcfConfig::default();
+    assert_eq!(dflt, ShortVcfConfig::from(ShortVcfParams::default()));
+    assert_eq!(dflt, ShortVcfConfig::from(CallPreset::Balanced));
+    let sens = ShortVcfConfig::from(CallPreset::Sensitive);
+    assert_eq!(
+        (sens.min_depth, sens.min_alt_count, sens.min_gq),
+        (4, 2, 12)
+    );
+    // DP=4..7 SNPs filtered out by default (min_depth=8) are recovered by Sensitive.
+    for (counts, want_gt, low_gq) in [
+        ([2, 2, 0, 0], Het, false),
+        ([0, 4, 0, 0], HomAlt, true), // BB(rho=0.02) gives GQ=11 < 12 at 0/4
+        ([0, 5, 0, 0], HomAlt, false),
+        ([2, 3, 0, 0], Het, false),
+        ([3, 3, 0, 0], Het, false),
+        ([3, 4, 0, 0], Het, false),
+    ] {
+        assert!(site_record(counts, &dflt).is_none(), "default: {counts:?}");
+        let r = site_record(counts, &sens).expect("sensitive recovers DP=4..7");
+        assert_eq!((r.gt, r.is_low_gq), (want_gt, low_gq), "{counts:?}");
+    }
+    // min_af > 0.0 deterministically filters calls below the AF floor while default (0.0) keeps them.
+    let low_af = [32, 8, 0, 0]; // AF = 8/40 = 0.20
+    assert!(site_record(low_af, &dflt).is_some());
+    let af_cut = ShortVcfConfig {
+        min_af: 0.25,
+        ..dflt
+    };
+    assert!(site_record(low_af, &af_cut).is_none());
+    assert!(site_record([30, 10, 0, 0], &af_cut).is_some());
+    let strict = ShortVcfConfig::from(CallPreset::Strict);
+    assert!(site_record([5, 5, 0, 0], &strict).is_none(), "DP=10 < 12");
+    assert!(site_record(low_af, &strict).is_none(), "AF=0.20 < 0.25");
+    assert!(site_record([10, 10, 0, 0], &strict).is_some());
+}
