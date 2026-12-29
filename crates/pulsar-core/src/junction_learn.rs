@@ -255,6 +255,7 @@ fn is_paralog_novel(
 
 /// Whether a mate's junction enters the splice tables: unique reads always do; multi-mapped reads
 /// enter for annotated junctions and clean paralog-consistent novel junctions (`#408`).
+#[cfg(test)]
 pub(crate) fn supports_junction(
     chroms: &[IndexedChrom],
     m: &MateAlignment,
@@ -263,7 +264,7 @@ pub(crate) fn supports_junction(
     supports_junction_with_config(chroms, m, jn, &AlignConfig::default())
 }
 
-/// [`supports_junction`] calibrated by `cfg.max_paralog_novel_nh` and `cfg.min_learn_anchor`.
+/// Junction support predicate calibrated by `cfg.max_paralog_novel_nh` and `cfg.min_learn_anchor`.
 pub(crate) fn supports_junction_with_config(
     chroms: &[IndexedChrom],
     m: &MateAlignment,

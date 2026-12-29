@@ -9,7 +9,7 @@ use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record_into;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
-use pulsar_core::config::{PhasingParams, PulsarConfig, PulsarPreset};
+use pulsar_core::config::{CallPreset, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::phasing::phase_long_alignments_store;
 use pulsar_core::quant::QuantTranscript;
@@ -34,18 +34,21 @@ use pulsar_io::sha_writer::Sha256Writer;
 use crate::align_args::AlignOpts;
 use crate::cmd_align::{Aligned, map_file_err};
 use crate::cmd_align_fusion::{
-    FUSION_BP_TOL, cluster_fusions, finalize_rows, format_fusion_tsv, format_supplementary,
+    cluster_fusions, finalize_rows_with_tol, format_fusion_tsv, format_supplementary,
     reported_candidates, sa_tags_by_read,
 };
 use crate::provenance::{format_sam_pg_line, written_digest_entry};
 
 fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
     let mut eff_cfg = opts.config.clone();
-    let def_ph = PhasingParams::default();
+    let preset_ph = PulsarPreset::parse(&eff_cfg.preset)
+        .map_or_else(PulsarConfig::default, PulsarConfig::from_preset)
+        .phasing;
     if (opts.out_phased_vcf.is_some() || opts.out_asj.is_some())
         && n_reads <= 200
-        && (eff_cfg.phasing.min_depth, eff_cfg.phasing.min_alt_count)
-            == (def_ph.min_depth, def_ph.min_alt_count)
+        && !opts.phasing_customized
+        && eff_cfg.call_preset == CallPreset::Balanced
+        && eff_cfg.phasing == preset_ph
     {
         eff_cfg.phasing.min_depth = 2;
         eff_cfg.phasing.min_alt_count = 1;
@@ -106,8 +109,9 @@ fn run_long_phasing(
     reads: &FlatSeqStore,
     alns: &mut [Option<LongReadAlignment>],
 ) -> Result<(), EvalError> {
-    let mut pcfg = eff_cfg.phasing.to_phasing_config();
-    pcfg.allow_homopolymer_indels = eff_cfg.preset == PulsarPreset::Hifi.as_str();
+    let pcfg = eff_cfg
+        .phasing
+        .to_phasing_config_for_preset(&eff_cfg.preset);
     let ph_rep = phase_long_alignments_store(index, reads, alns, &pcfg);
     pulsar_eval::mem_report::log_rss("long: after phasing");
     let contigs: Vec<_> = index
@@ -180,8 +184,9 @@ fn refine_long_and_call_fusions(
         detect_fusions_and_circrna_store(index, reads, alns, &opts.config.align, spans_opt);
     let names: Vec<&str> = index.chroms.iter().map(|c| c.name.as_str()).collect();
     let annot = FusionAnnot::new(names.len(), q_txs);
-    let rows = cluster_fusions(&fusions, FUSION_BP_TOL, 1);
-    let rows = finalize_rows(&rows, &annot, &names, opts.fusion_min_reads.unwrap_or(2));
+    let fcfg = opts.config.fusion;
+    let rows = cluster_fusions(&fusions, fcfg.max_stray_anchor, 1);
+    let rows = finalize_rows_with_tol(&rows, &annot, &names, fcfg.min_reads, fcfg.max_stray_anchor);
     let wanted: BTreeSet<usize> = rows.iter().flat_map(|r| r.reads.iter().copied()).collect();
     let ids = read_spill_ids(spill, &wanted).map_err(|e| map_file_err(tsv_p, e))?;
     let tsv = format_fusion_tsv(&rows, &names, &ids, &annot);

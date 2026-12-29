@@ -18,7 +18,7 @@ use crate::aligner_verify::{
 };
 use crate::aligner_virtual::verify_virtual_candidate;
 use crate::index::PulsarHashRecord;
-use crate::junction_learn::{pool_paralog_rows, supports_junction};
+use crate::junction_learn::{pool_paralog_rows, supports_junction_with_config};
 use crate::qc::FragmentReads;
 use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
@@ -360,7 +360,7 @@ fn record_fragment_into_shard(
         for &jn in mate
             .junctions_slice()
             .iter()
-            .filter(|j| supports_junction(&index.chroms, mate, j))
+            .filter(|j| supports_junction_with_config(&index.chroms, mate, j, cfg))
         {
             let ambiguous = mate.nh > 1;
             (juncs[j_cnt], j_cnt) = (CandidateJunction { ambiguous, ..jn }, j_cnt + 1);

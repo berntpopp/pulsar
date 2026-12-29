@@ -162,3 +162,73 @@ fn write_bai_and_long_out_bam_flags_validate_cleanly() {
         assert_eq!(opts.write_bai, ok.contains("--write-bai"), "{ok}");
     }
 }
+
+#[test]
+fn align_layered_config_precedence_and_everyday_calling_flags() {
+    let dir = std::env::temp_dir().join(format!("pulsar_align_cfg_{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let cfg_p = dir.join("custom.toml");
+    let toml = "[short_vcf]\nmin_depth = 9\nmin_gq = 22\n[phasing]\nmin_depth = 9\nmin_gq = 22\n\
+                [fusion]\nmin_reads = 4\nmax_stray_anchor = 14\nmerge_shadows = false\n";
+    fs::write(&cfg_p, toml).expect("write toml");
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+
+    let def = parse_align_args(&ws("--fasta r.fa --single 1.fq -t 1")).expect("def");
+    assert_eq!(
+        def.config.to_toml_string(),
+        PulsarConfig::default().to_toml_string()
+    );
+    assert!(!def.phasing_customized);
+
+    let raw = format!(
+        "--call-preset strict --preset hifi --config {} --set short_vcf.min_gq=25 \
+         --set phasing.min_gq=25 --set fusion.min_reads=5 --min-dp 11 --min-alt 3 \
+         --min-af 0.18 --allow-homopolymer-indels true --out-fusions f.tsv \
+         --fusion-min-reads 6 --fasta r.fa --long l.fq -t 2",
+        cfg_p.display()
+    );
+    let opts = parse_align_args(&ws(&raw)).expect("layered align");
+    let (sv, ph, fu) = (
+        opts.config.short_vcf,
+        opts.config.phasing,
+        opts.config.fusion,
+    );
+    assert_eq!(opts.config.preset, "hifi");
+    assert_eq!(opts.config.call_preset, CallPreset::Strict);
+    assert!(opts.phasing_customized);
+    assert_eq!((sv.min_depth, sv.min_alt_count, sv.min_gq), (11, 3, 25));
+    assert!(!sv.hp_indel_filter && ph.allow_homopolymer_indels == Some(true));
+    assert_eq!((ph.min_depth, ph.min_alt_count, ph.min_gq), (11, 3, 25));
+    assert_eq!(sv.min_af.to_bits(), 0.18_f64.to_bits());
+    assert_eq!(ph.min_af.to_bits(), 0.18_f64.to_bits());
+    assert_eq!(
+        (fu.min_reads, fu.max_stray_anchor, fu.merge_shadows),
+        (6, 14, false)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn align_calling_flags_toggle_hp_and_reject_bad_values() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let raw = "--fasta r.fa --single 1.fq --min-gq 33 --allow-homopolymer-indels false";
+    let o = parse_align_args(&ws(raw)).expect("calling flags");
+    assert_eq!(
+        (o.config.short_vcf.min_gq, o.config.phasing.min_gq),
+        (33, 33)
+    );
+    assert!(o.config.short_vcf.hp_indel_filter);
+    assert_eq!(o.config.phasing.allow_homopolymer_indels, Some(false));
+    for bad in [
+        "--fasta r.fa --single 1.fq --call-preset bogus",
+        "--fasta r.fa --single 1.fq --set short_vcf.nope=1",
+        "--fasta r.fa --single 1.fq --set missing_eq",
+        "--fasta r.fa --single 1.fq --min-dp 0",
+        "--fasta r.fa --single 1.fq --min-alt 0",
+        "--fasta r.fa --single 1.fq --min-af 1.5",
+        "--fasta r.fa --single 1.fq --min-gq 999",
+        "--fasta r.fa --single 1.fq --allow-homopolymer-indels yes",
+    ] {
+        assert!(parse_align_args(&ws(bad)).is_err(), "{bad}");
+    }
+}

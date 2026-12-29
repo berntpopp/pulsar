@@ -50,7 +50,7 @@ pub(super) fn bb_ae_prepare<'a>(
 ) -> Result<PreparedBbAe<'a>, CliError> {
     let prep = prepare_bb_ae(cohort, cfg, ae, a.samples.len());
     if prep.junctions == 0 {
-        let empty = no_data_names(cohort, a);
+        let empty = no_data_names(cohort, a, cfg.min_coverage);
         let empty = if empty.is_empty() {
             String::new()
         } else {

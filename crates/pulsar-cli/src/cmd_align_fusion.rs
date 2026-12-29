@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
+use pulsar_core::config::FusionParams;
 use pulsar_core::splice_refine::FusionCandidate;
 use pulsar_core::splicing::SpliceStrand;
 use pulsar_eval::fusion_annot::FusionAnnot;
@@ -241,13 +242,25 @@ fn hub_genes(rows: &[FusionRow], annot: &FusionAnnot) -> Vec<usize> {
 }
 
 /// `rows` after [`merge_reciprocal`] and [`keep_fusion`], keeping those with `>= min_reads` reads.
+#[cfg(test)]
 pub(crate) fn finalize_rows(
     rows: &[FusionRow],
     annot: &FusionAnnot,
     contigs: &[&str],
     min_reads: usize,
 ) -> Vec<FusionRow> {
-    let mut rows = merge_reciprocal(rows, FUSION_BP_TOL);
+    finalize_rows_with_tol(rows, annot, contigs, min_reads, FUSION_BP_TOL)
+}
+
+/// `rows` after [`merge_reciprocal`] (with `tol`) and [`keep_fusion`], keeping `>= min_reads`.
+pub(crate) fn finalize_rows_with_tol(
+    rows: &[FusionRow],
+    annot: &FusionAnnot,
+    contigs: &[&str],
+    min_reads: usize,
+    tol: u32,
+) -> Vec<FusionRow> {
+    let mut rows = merge_reciprocal(rows, tol);
     let hubs = hub_genes(&rows, annot);
     rows.retain(|r| r.reads.len() >= min_reads && keep_fusion(r, annot, contigs, &hubs));
     rows
@@ -386,7 +399,12 @@ fn add_discordant(rows: &mut [FusionRow], discordant: &[DiscordantPair]) {
     }
 }
 
-fn best_shadow_target(rows: &[FusionRow], i: usize, annot: &FusionAnnot) -> Option<usize> {
+fn best_shadow_target(
+    rows: &[FusionRow],
+    i: usize,
+    annot: &FusionAnnot,
+    tol: u32,
+) -> Option<usize> {
     let at_site = |c: u8, p: u32| annot.splice_site_dist(c, p) <= SPLICE_SITE_TOL;
     let both_sites = |r: &FusionRow| at_site(r.chrom_a, r.bp_a) && at_site(r.chrom_b, r.bp_b);
     let minor = &rows[i];
@@ -411,12 +429,12 @@ fn best_shadow_target(rows: &[FusionRow], i: usize, annot: &FusionAnnot) -> Opti
                 major.bp_a.abs_diff(minor.bp_a),
                 major.bp_b.abs_diff(minor.bp_b),
             );
-            let shadow_b = da <= FUSION_BP_TOL
-                && db > FUSION_BP_TOL
+            let shadow_b = da <= tol
+                && db > tol
                 && !at_site(minor.chrom_b, minor.bp_b)
                 && same_gene(minor.chrom_b, minor.bp_b, major.bp_b);
-            let shadow_a = db <= FUSION_BP_TOL
-                && da > FUSION_BP_TOL
+            let shadow_a = db <= tol
+                && da > tol
                 && !at_site(minor.chrom_a, minor.bp_a)
                 && same_gene(minor.chrom_a, minor.bp_a, major.bp_a);
             (shadow_a || shadow_b).then_some((
@@ -438,12 +456,21 @@ fn best_shadow_target(rows: &[FusionRow], i: usize, annot: &FusionAnnot) -> Opti
 /// canonical splice-site-anchored major row in the same gene pair (`#407`). Distinct canonical
 /// exon-exon isoforms (e.g. `BCR-ABL1` `e13a2`/`e14a2` 75 bp apart) both sit at annotated splice
 /// sites and are never merged.
-pub(crate) fn merge_sr_shadows(mut rows: Vec<FusionRow>, annot: &FusionAnnot) -> Vec<FusionRow> {
+#[cfg(test)]
+pub(crate) fn merge_sr_shadows(rows: Vec<FusionRow>, annot: &FusionAnnot) -> Vec<FusionRow> {
+    merge_sr_shadows_with_tol(rows, annot, FUSION_BP_TOL)
+}
+
+fn merge_sr_shadows_with_tol(
+    mut rows: Vec<FusionRow>,
+    annot: &FusionAnnot,
+    tol: u32,
+) -> Vec<FusionRow> {
     if annot.is_empty() || rows.len() < 2 {
         return rows;
     }
     let target: Vec<Option<usize>> = (0..rows.len())
-        .map(|i| best_shadow_target(&rows, i, annot))
+        .map(|i| best_shadow_target(&rows, i, annot, tol))
         .collect();
     for (i, dst) in target.iter().enumerate() {
         if let Some(j) = *dst {
@@ -470,17 +497,23 @@ pub(crate) fn merge_sr_shadows(mut rows: Vec<FusionRow>, annot: &FusionAnnot) ->
 }
 
 /// Short-read `--out-fusions` TSV: split-read rows (any count) plus the consistent discordant pairs,
-/// counted per fragment, keeping rows with `>= min_reads` fragments.
+/// counted per fragment, keeping rows with `>= params.min_reads` fragments.
 pub(crate) fn write_sr_fusions(
     path: &Path,
     ev: &SrFusionEvidence,
-    min_reads: usize,
+    params: &FusionParams,
 ) -> io::Result<()> {
-    let mut rows = cluster_fusions(&ev.splits, FUSION_BP_TOL, 1);
+    // shortcut: fusion.max_stray_anchor configures CLI breakpoint/shadow tolerance;
+    // pulsar-eval/src/sr_fusion.rs::MAX_STRAY_ANCHOR stays 10 until plumbed through pulsar-eval.
+    let tol = params.max_stray_anchor;
+    let mut rows = cluster_fusions(&ev.splits, tol, 1);
     add_discordant(&mut rows, &ev.discordant);
     let names: Vec<&str> = ev.contigs.iter().map(String::as_str).collect();
-    let rows = merge_sr_shadows(merge_reciprocal(&rows, FUSION_BP_TOL), &ev.annot);
-    let rows = finalize_rows(&rows, &ev.annot, &names, min_reads);
+    let mut rows = merge_reciprocal(&rows, tol);
+    if params.merge_shadows {
+        rows = merge_sr_shadows_with_tol(rows, &ev.annot, tol);
+    }
+    let rows = finalize_rows_with_tol(&rows, &ev.annot, &names, params.min_reads, tol);
     write_output(path, format_fusion_tsv(&rows, &names, &ev.ids, &ev.annot))
 }
 

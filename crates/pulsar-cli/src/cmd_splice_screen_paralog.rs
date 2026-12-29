@@ -15,11 +15,20 @@ use pulsar_core::splicing::{
 type Site = (u8, u32);
 type SiteAbsorb = BTreeMap<Site, Site>;
 
-/// Exact integer `ambiguous / split >= 0.5` predicate (`split > 0 && 2 * ambig >= split`).
+/// Cohort paralog ambiguity predicate `ambiguous / split >= min_frac` (exact integer `2 * ambig >= split`
+/// when `min_frac == 0.5` for bit-identical defaults).
 #[inline]
 #[must_use]
-pub(super) const fn is_paralog_ambiguous(ambig: u64, split: u64) -> bool {
-    split > 0 && ambig.saturating_mul(2) >= split
+pub(super) fn is_paralog_ambiguous_with_frac(ambig: u64, split: u64, min_frac: f64) -> bool {
+    if split == 0 {
+        return false;
+    }
+    if min_frac.to_bits() == 0.5_f64.to_bits() {
+        return ambig.saturating_mul(2) >= split;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "cohort split totals ratio")]
+    let frac = (ambig as f64) / (split as f64);
+    frac >= min_frac
 }
 
 /// Per-junction `(known_split, total_ambig)` summed across all samples with known ambiguity.
@@ -41,9 +50,20 @@ fn cohort_ambiguity_totals(
 
 /// Pool qualifying paralog groups (`ambiguous / split >= 0.5`) across `cohort` pre-`drop_unsplit_junctions`,
 /// returning deterministic `BTreeMap` paralog group IDs (`PG_0001`, ...).
+#[cfg(test)]
 pub(super) fn group_cohort_paralogs(
     cohort: &mut [Vec<Fraser2JaccardRow>],
     explicit_groups: &BTreeMap<PackedJunctionKey, String>,
+) -> BTreeMap<PackedJunctionKey, String> {
+    group_cohort_paralogs_with_frac(cohort, explicit_groups, 0.5)
+}
+
+/// Pool qualifying paralog groups (`ambiguous / split >= min_frac`) across `cohort`
+/// pre-`drop_unsplit_junctions`, returning deterministic `BTreeMap` group IDs (`PG_0001`, ...).
+pub(super) fn group_cohort_paralogs_with_frac(
+    cohort: &mut [Vec<Fraser2JaccardRow>],
+    explicit_groups: &BTreeMap<PackedJunctionKey, String>,
+    min_frac: f64,
 ) -> BTreeMap<PackedJunctionKey, String> {
     let totals = cohort_ambiguity_totals(cohort);
     let mut by_label = BTreeMap::<&str, BTreeSet<PackedJunctionKey>>::new();
@@ -57,15 +77,19 @@ pub(super) fn group_cohort_paralogs(
         let (g_split, g_ambig, ambig_mem_split) =
             members.iter().fold((0u64, 0u64, 0u64), |(s, a, ms), k| {
                 let (ks, ka) = totals.get(k).copied().unwrap_or((0, 0));
-                let mem = if is_paralog_ambiguous(ka, ks) { ks } else { 0 };
+                let mem = if is_paralog_ambiguous_with_frac(ka, ks, min_frac) {
+                    ks
+                } else {
+                    0
+                };
                 (
                     s.saturating_add(ks),
                     a.saturating_add(ka),
                     ms.saturating_add(mem),
                 )
             });
-        let qualifies = is_paralog_ambiguous(g_ambig, g_split)
-            || is_paralog_ambiguous(ambig_mem_split, g_split);
+        let qualifies = is_paralog_ambiguous_with_frac(g_ambig, g_split, min_frac)
+            || is_paralog_ambiguous_with_frac(ambig_mem_split, g_split, min_frac);
         if qualifies && let Some(&canon) = members.first() {
             pooled_canons.insert(canon);
             for k in members {
@@ -87,7 +111,7 @@ pub(super) fn group_cohort_paralogs(
     };
     let mut flagged = pooled_canons;
     for (k, (sp, am)) in post_totals {
-        if is_paralog_ambiguous(am, sp) {
+        if is_paralog_ambiguous_with_frac(am, sp, min_frac) {
             flagged.insert(k);
         }
     }
@@ -412,5 +436,22 @@ mod tests {
             "unpooled sibling Jaccard must not inflate to ~1.0: {}",
             rs.jaccard
         );
+    }
+
+    #[test]
+    fn paralog_ambig_frac_controls_pooling_threshold() {
+        let (k1, k2) = (key(0, 7_934, 9_134), key(0, 107_934, 109_134));
+        let explicit = BTreeMap::from([(k1, String::from("I7")), (k2, String::from("I7"))]);
+        // Group ambiguity = 50 / 230 = 21.7% (k1 alone = 50 / 200 = 25%).
+        let base = vec![vec![row(k1, 200, 50, 8, 6), row(k2, 30, 0, 2, 1)]; 2];
+        let mut c_def = base.clone();
+        assert!(group_cohort_paralogs_with_frac(&mut c_def, &explicit, 0.50).is_empty());
+        assert_eq!(c_def[0].len(), 2);
+
+        let mut c_low = base;
+        let pgs = group_cohort_paralogs_with_frac(&mut c_low, &explicit, 0.20);
+        assert_eq!(pgs.get(&k1).map(String::as_str), Some("PG_0001"));
+        assert_eq!(c_low[0].len(), 1);
+        assert_eq!(c_low[0][0].split_count, 230);
     }
 }

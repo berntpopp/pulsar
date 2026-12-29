@@ -70,6 +70,15 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 
 ## Options, Config & Exit Codes
 
+- **Layered config precedence (`align`):** `Default` → `--preset <sr|ont-drna|ont-cdna|hifi>` → `--call-preset <balanced|sensitive|strict>` → `--config <pulsar.toml>` → environment (`PULSAR_OVERHANG_*`, `PULSAR_JUNCTION_*`) → repeatable `--set <section.key=val>` → explicit CLI flags. Cohort commands (`splice-screen`, `outrider`) layer `Default` → `--config <pulsar.toml>` → repeatable `--set <section.key=val>` → explicit CLI flags. Runs without overrides emit byte-identical `<out>.config.toml` provenance.
+- **Everyday calling flags (`align`):**
+  - `--call-preset balanced|sensitive|strict` (`balanced` = exact default; `sensitive` lowers depth/GQ/AF floors for higher recall; `strict` raises them for higher precision).
+  - `--min-dp <N>`, `--min-alt <N>`, `--min-af <F>`, `--min-gq <N>`, `--allow-homopolymer-indels <true|false>`: apply to both short-read `[short_vcf]` (`hp_indel_filter = !allow`) and long-read `[phasing]` (`allow_homopolymer_indels = allow`). On `--long` runs with `<= 200` reads, the automatic `(min_depth=2, min_alt_count=1)` relaxation is suppressed whenever `--call-preset`, `--config`, `--set phasing.*`, or any calling flag customizes `[phasing]`.
+  - `--set <section.key=val>` (repeatable): sets any typed key across top-level (`preset`, `call_preset`, `seed`, `threads`), `[align]`, `[splice_tensor]`, `[phasing]`, `[short_vcf]`, `[fusion]` (`min_reads`, `max_stray_anchor`, `merge_shadows`; `--fusion-min-reads` overrides `fusion.min_reads`), `[outlier]`, and `[splice_screen]`, rejecting unknown keys and out-of-range values.
+- **Cohort configurability (`splice-screen`, `outrider`):**
+  - `splice-screen` accepts `--config`, repeatable `--set`, `--max-fdr <F>`, `--min-delta-jaccard <F>`, `--min-coverage <N>`, `--paralog-ambig-frac <F>` (default `0.50`), and `--min-samples <N>` (default `25`).
+  - `outrider` accepts `--config`, repeatable `--set`, and `--min-samples <N>` (default `25`), reading `outlier.fdr_alpha`, `outlier.min_coverage`, and `splice_screen.min_samples` from TOML/`--set` before explicit CLI flags.
+  - Setting `--min-samples < 25` prints a warning to stderr and allows running instead of failing at the calibrated 25-sample floor.
 - **Paths:** An output that is also an input, another output or one of their sidecars (also through a symlink or hard link) is an error before anything is opened. Use `/dev/stdout`, not `-`, for standard output.
 - **Contradictory options are errors:** `--ase-from-calls` excludes `--vcf`; `--vcf-sample` needs `--vcf`; `bench --long` takes no `--index` or `--low-mem`. Gene-count options without `--out-counts` only print a warning.
 - **Config keys:** `align.max_edits` caps the alignment score (an indel costs `1 + length/8`); `0` allows exact alignments only. `align.min_splice_anchor` and `splice_tensor.min_anchor` are one setting; different values are an error.

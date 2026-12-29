@@ -86,7 +86,7 @@ def build_ro_crate(results_dir: Path, output_path: Path) -> None:
             "@type": "Dataset",
             "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
             "datePublished": date_published,
-            "license": "MIT OR Apache-2.0",
+            "license": "MIT",
             "nonCommercialExcludedDatasetIds": sorted(non_commercial_ids),
             "hasPart": [],
             "mentions": [],

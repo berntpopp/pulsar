@@ -242,8 +242,16 @@ fn remap_sample_chroms(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn load_cohort_with_paralog_groups(
     a: &SpliceScreenArgs,
+) -> Result<LoadedCohort, CliError> {
+    load_cohort_with_paralog_groups_and_frac(a, 0.5)
+}
+
+pub(super) fn load_cohort_with_paralog_groups_and_frac(
+    a: &SpliceScreenArgs,
+    paralog_ambig_frac: f64,
 ) -> Result<LoadedCohort, CliError> {
     let paths: Vec<&Path> = a
         .samples
@@ -265,7 +273,8 @@ pub(super) fn load_cohort_with_paralog_groups(
         )?;
         cohort.push(rows);
     }
-    let paralog_groups = paralog::group_cohort_paralogs(&mut cohort, &explicit_groups);
+    let paralog_groups =
+        paralog::group_cohort_paralogs_with_frac(&mut cohort, &explicit_groups, paralog_ambig_frac);
     drop_unsplit_junctions(&mut cohort);
     Ok(LoadedCohort {
         cohort,
@@ -274,8 +283,16 @@ pub(super) fn load_cohort_with_paralog_groups(
     })
 }
 
+#[cfg(test)]
 pub(super) fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
-    let loaded = load_cohort_with_paralog_groups(a)?;
+    load_cohort_with_frac(a, 0.5)
+}
+
+pub(super) fn load_cohort_with_frac(
+    a: &SpliceScreenArgs,
+    paralog_ambig_frac: f64,
+) -> Result<Cohort, CliError> {
+    let loaded = load_cohort_with_paralog_groups_and_frac(a, paralog_ambig_frac)?;
     Ok((loaded.cohort, loaded.chroms))
 }
 

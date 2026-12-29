@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use pulsar_core::config::PulsarConfig;
 use pulsar_core::index::rayon::ThreadPoolBuilder;
+use pulsar_core::short_vcf::ShortVcfConfig;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
-use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError, run_custom_genome_benchmark};
-use pulsar_eval::short_align::OutputDigests;
+use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError};
+use pulsar_eval::short_align::{OutputDigests, run_custom_genome_benchmark_with_vcf_config};
 use pulsar_io::error::IoError;
 use pulsar_io::partial_file::{is_device_path, write_output};
 
@@ -163,11 +164,11 @@ fn execute_short_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
         pg_line: Some(format_sam_pg_line(&opts.config, &args)),
         ..opts.run_spec()
     };
-    let (report, mut records) = run_custom_genome_benchmark(&spec)?;
+    let vcf_cfg = ShortVcfConfig::from(opts.config.short_vcf);
+    let (report, mut records) = run_custom_genome_benchmark_with_vcf_config(&spec, &vcf_cfg)?;
     pulsar_eval::mem_report::log_rss("after align");
     if let (Some(p), Some(ev)) = (&opts.out_fusions, &report.sr_fusions) {
-        let min_reads = opts.fusion_min_reads.unwrap_or(2);
-        write_sr_fusions(p, ev, min_reads).map_err(|e| map_file_err(p, e))?;
+        write_sr_fusions(p, ev, &opts.config.fusion).map_err(|e| map_file_err(p, e))?;
     }
     if let Some(fr_p) = &opts.out_fraser
         && opts.config.outlier != pulsar_core::config::OutlierParams::default()
@@ -401,6 +402,140 @@ mod tests {
         );
         assert!(prov["digest_s"].as_f64().is_some_and(|d| d < 1.0));
         assert_eq!(prov["inputs"].as_array().map_or(0, Vec::len), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn calling_flags_wire_through_short_vcf_and_suppress_long_small_sample_auto_relax()
+    -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_w3_call_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let (fa, fq, lr_fq) = (dir.join("ref.fa"), dir.join("se.fq"), dir.join("lr.fq"));
+        let seq = concat!(
+            "ACGTTGCAACGTTGCAAGCCGGTTAGCCGGTTAATTCCGGAATTCCGGCTAGCTGACTAGCTGA",
+            "TCGATCGATCGATCGAGGCCAATTGGCCAATTCCGGAATTCCGGAATTGCATGCATGCATGCAT",
+            "TATATATACGCGCGCGCTCTCTCTAGAGAGAGGTGTGTGTACACACACCACACACAGTGAGTGA",
+            "CAACCAACTGGTTGGTCCATCCAAGGTTGGAAGCTAGCTTTGCATGCAACGTTGCAAGCCGGTT"
+        );
+        fs::write(&fa, format!(">chr1\n{seq}\n"))?;
+        let mut fq_txt = String::new();
+        for i in 0..12usize {
+            let mut r = seq.as_bytes()[i..i + 80].to_vec();
+            if i % 2 == 1 {
+                r[40 - i] = b'C';
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut fq_txt,
+                format_args!(
+                    "@r{i}\n{}\n+\n{}\n",
+                    String::from_utf8_lossy(&r),
+                    "I".repeat(80)
+                ),
+            );
+        }
+        fs::write(&fq, fq_txt)?;
+        let run = |raw: String| -> io::Result<()> {
+            let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            let opts = parse_align_args(&args).map_err(io::Error::other)?;
+            execute_align(&opts).map_err(io::Error::other)
+        };
+        let (def_p, strict_p, lr_vcf) = (dir.join("d.vcf"), dir.join("s.vcf"), dir.join("l.vcf"));
+        let sr = format!("--fasta {} --single {}", fa.display(), fq.display());
+        run(format!("{sr} --out-vcf {}", def_p.display()))?;
+        run(format!("{sr} --out-vcf {} --min-dp 20", strict_p.display()))?;
+        assert!(fs::read_to_string(&def_p)?.contains("\nchr1\t41\t.\tA\tC\t"));
+        assert!(!fs::read_to_string(&strict_p)?.contains("\nchr1\t41\t"));
+
+        fs::write(
+            &lr_fq,
+            format!("@l1\n{seq}\n+\n{}\n", "I".repeat(seq.len())),
+        )?;
+        let lr = format!(
+            "--preset hifi --call-preset strict --fasta {} --long {} --out-phased-vcf {}",
+            fa.display(),
+            lr_fq.display(),
+            lr_vcf.display()
+        );
+        run(lr)?;
+        let cfg = fs::read_to_string(format!("{}.config.toml", lr_vcf.display()))?;
+        assert!(cfg.contains("call_preset = \"strict\"") && cfg.contains("min_depth = 12"));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn mock_fusion_evidence() -> pulsar_eval::sr_fusion::SrFusionEvidence {
+        use pulsar_core::quant::QuantTranscript;
+        use pulsar_core::splice_refine::FusionCandidate;
+        use pulsar_core::splicing::SpliceStrand::Forward;
+        use pulsar_eval::fusion_annot::FusionAnnot;
+        use pulsar_eval::sr_fusion::SrFusionEvidence;
+        let tx = |g: &str, chrom_id, exons| QuantTranscript {
+            transcript_id: format!("{g}.1"),
+            gene_id: g.to_owned(),
+            gene_name: g.to_owned(),
+            chrom_id,
+            strand: Forward,
+            exons,
+        };
+        let cand = |read_idx, breakpoint_a_0b, breakpoint_b_0b| FusionCandidate {
+            read_idx,
+            chrom_a: 0,
+            breakpoint_a_0b,
+            strand_a: Forward,
+            chrom_b: 1,
+            breakpoint_b_0b,
+            strand_b: Forward,
+            split_query_offset: 50,
+            sa_tag: String::new(),
+        };
+        let mut ev = SrFusionEvidence::default();
+        ev.splits = vec![
+            cand(0, 1075, 5000),
+            cand(1, 1075, 5000),
+            cand(2, 1075, 5508),
+            cand(3, 1075, 5508),
+        ];
+        ev.ids = (0..4usize).map(|i| (i, format!("r{i}"))).collect();
+        ev.contigs = vec!["chr1".into(), "chr2".into()];
+        let txs = [
+            tx("BCR", 0, vec![(800, 1075), (2000, 2200)]),
+            tx("ABL1", 1, vec![(4000, 4200), (5000, 6000)]),
+        ];
+        ev.annot = FusionAnnot::new(2, &txs);
+        ev
+    }
+
+    #[test]
+    fn sr_fusions_respect_fusion_params_merge_shadows_and_min_reads() -> io::Result<()> {
+        use pulsar_core::config::FusionParams;
+        let dir = std::env::temp_dir().join(format!("pulsar_w3_fus_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let ev = mock_fusion_evidence();
+        let def = FusionParams::default();
+        let cases = [
+            (dir.join("merged.tsv"), def, 2),
+            (
+                dir.join("raw.tsv"),
+                FusionParams {
+                    merge_shadows: false,
+                    ..def
+                },
+                3,
+            ),
+            (
+                dir.join("strict.tsv"),
+                FusionParams {
+                    min_reads: 5,
+                    ..def
+                },
+                1,
+            ),
+        ];
+        for (p, cfg, want) in cases {
+            write_sr_fusions(&p, &ev, &cfg)?;
+            assert_eq!(fs::read_to_string(&p)?.lines().count(), want);
+        }
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

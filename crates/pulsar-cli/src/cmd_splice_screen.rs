@@ -6,7 +6,6 @@
 //! `pulsar_core::splicing_ae` (per-sample BY by default, `--fdr-method bh`; `--latent-q`);
 //! `--null loo-bb` keeps the v0.22 leave-one-out beta-binomial null (pooled BH).
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -18,7 +17,12 @@ use pulsar_core::splicing::{
 use pulsar_core::splicing_ae_screen::SpliceAeConfig;
 use pulsar_io::partial_file::write_output;
 
-use crate::cohort_out::{MIN_COHORT, check_output, extra_table, file_err};
+#[cfg(test)]
+use crate::cohort_out::MIN_COHORT;
+use crate::cohort_out::{
+    check_min_samples, check_output, check_unique_names, extra_table, file_err, load_cohort_config,
+    next_number, splice_screen_outlier_cfg, warn_low_min_samples,
+};
 use crate::{CliError, next_arg_path, next_parsed};
 
 #[path = "cmd_splice_screen_ae.rs"]
@@ -31,7 +35,9 @@ mod input;
 mod write;
 use ae::{bb_ae_opts, bb_ae_prepare, bb_ae_write};
 use gene::{GeneCollector, GeneScreenOpts, build_gene_index, collect_loo_genes, load_gtf_models};
+#[cfg(test)]
 use input::load_cohort;
+use input::load_cohort_with_frac;
 use write::{RowFmt, ScreenOut, with_output_err, write_all};
 
 /// Smallest cohort whose FDR calls are calibrated (H14 on the LOO null: calls inflate below 100).
@@ -61,10 +67,14 @@ pub(crate) struct SpliceScreenArgs {
     bb_ae: Option<SpliceAeConfig>,
 }
 
-/// Top-level `pulsar splice-screen` CLI options including optional `--gtf` gene aggregation.
+/// Top-level `pulsar splice-screen` CLI options including optional `--gtf` gene aggregation
+/// and layered threshold overrides.
 pub(crate) struct SpliceScreenCli {
     pub(super) args: SpliceScreenArgs,
     pub(super) gtf: Option<PathBuf>,
+    pub(super) outlier_cfg: Fraser2OutlierConfig,
+    pub(super) paralog_ambig_frac: f64,
+    pub(super) min_samples: usize,
 }
 
 impl SpliceScreenArgs {
@@ -86,8 +96,101 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
     Ok((name.to_owned(), PathBuf::from(path)))
 }
 
+/// Explicit CLI threshold overrides collected before resolving layered config.
+#[derive(Default)]
+struct ScreenOverrides {
+    configs: Vec<PathBuf>,
+    sets: Vec<String>,
+    top_k: Option<usize>,
+    max_fdr: Option<f64>,
+    min_delta_jaccard: Option<f64>,
+    min_coverage: Option<u32>,
+    paralog_ambig_frac: Option<f64>,
+    min_samples: Option<usize>,
+}
+
+fn parse_screen_override_flag(
+    args: &[String],
+    idx: &mut usize,
+    ov: &mut ScreenOverrides,
+) -> Result<bool, CliError> {
+    let flag = args[*idx].as_str();
+    match flag {
+        "--config" => ov.configs.push(next_arg_path(args, idx, flag)?),
+        "--set" => ov.sets.push(next_parsed(args, idx, flag)?),
+        "--top-k" => ov.top_k = Some(next_parsed(args, idx, flag)?),
+        "--max-fdr" => {
+            let range = ("> 0 and <= 1", (|v| v > 0.0 && v <= 1.0) as fn(f64) -> bool);
+            ov.max_fdr = Some(next_number(args, idx, flag, range)?);
+        }
+        "--min-delta-jaccard" => {
+            let range = (
+                "in [0, 1]",
+                (|v| (0.0..=1.0).contains(&v)) as fn(f64) -> bool,
+            );
+            ov.min_delta_jaccard = Some(next_number(args, idx, flag, range)?);
+        }
+        "--min-coverage" => ov.min_coverage = Some(next_parsed(args, idx, flag)?),
+        "--paralog-ambig-frac" => {
+            let range = (
+                "in [0, 1]",
+                (|v| (0.0..=1.0).contains(&v)) as fn(f64) -> bool,
+            );
+            ov.paralog_ambig_frac = Some(next_number(args, idx, flag, range)?);
+        }
+        "--min-samples" => ov.min_samples = Some(check_min_samples(next_parsed(args, idx, flag)?)?),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn resolve_screen_thresholds(
+    ov: &ScreenOverrides,
+) -> Result<(Fraser2OutlierConfig, f64, usize, usize), CliError> {
+    let pcfg = load_cohort_config(&ov.configs, &ov.sets, true)?;
+    let mut outlier_cfg = splice_screen_outlier_cfg(&pcfg);
+    if let Some(v) = ov.max_fdr {
+        outlier_cfg.max_fdr = v;
+    }
+    if let Some(v) = ov.min_delta_jaccard {
+        outlier_cfg.min_delta_jaccard = v;
+    }
+    if let Some(v) = ov.min_coverage {
+        outlier_cfg.min_coverage = v;
+    }
+    let paralog_ambig_frac = ov
+        .paralog_ambig_frac
+        .unwrap_or(pcfg.splice_screen.paralog_ambig_frac);
+    let min_samples = check_min_samples(ov.min_samples.unwrap_or(pcfg.splice_screen.min_samples))?;
+    let top_k = ov.top_k.unwrap_or(pcfg.splice_screen.top_k);
+    Ok((outlier_cfg, paralog_ambig_frac, min_samples, top_k))
+}
+
+fn validate_screen_paths(
+    samples: &[(String, PathBuf)],
+    panel: &[(String, PathBuf)],
+    gtf: Option<&PathBuf>,
+    configs: &[PathBuf],
+    out: &std::path::Path,
+) -> Result<(), CliError> {
+    check_unique_names(samples.iter().chain(panel))?;
+    let gtf_in = gtf.map(|p| (String::from("--gtf"), p.clone()));
+    let cfg_ins: Vec<_> = configs
+        .iter()
+        .map(|p| (String::from("--config"), p.clone()))
+        .collect();
+    let inputs = samples.iter().chain(panel).chain(&gtf_in).chain(&cfg_ins);
+    let exts: &[&str] = if gtf.is_some() {
+        &[".samples.tsv", ".genes.tsv"]
+    } else {
+        &[".samples.tsv"]
+    };
+    crate::align_args::check_cohort_paths(inputs, out, exts)
+}
+
 pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCli, CliError> {
-    let (mut samples, mut panel, mut out, mut top_k) = (Vec::new(), Vec::new(), None, 10);
+    let (mut samples, mut panel, mut out, mut ov) =
+        (Vec::new(), Vec::new(), None, ScreenOverrides::default());
     let (mut all, mut null, mut ae) = (false, String::from("bb-ae"), SpliceAeConfig::default());
     let (mut fdr, mut gtf, mut idx) = (None, None, 0);
     while idx < args.len() {
@@ -95,7 +198,6 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
         match flag {
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
             "--gtf" => gtf = Some(next_arg_path(args, &mut idx, flag)?),
-            "--top-k" => top_k = next_parsed(args, &mut idx, flag)?,
             "--all" => all = true,
             "--null" => null = next_parsed(args, &mut idx, flag)?,
             "--latent-q" => ae.latent_q = Some(next_parsed(args, &mut idx, flag)?),
@@ -104,6 +206,7 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
                 let spec = next_arg_path(args, &mut idx, flag)?;
                 panel.push(sample_spec(&spec.to_string_lossy())?);
             }
+            _ if parse_screen_override_flag(args, &mut idx, &mut ov)? => {}
             spec if spec.starts_with('-') => {
                 return Err(CliError::InvalidArgs(format!(
                     "unknown splice-screen argument '{spec}'"
@@ -114,24 +217,13 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
         idx += 1;
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
-    let invalid = |m: String| Err(CliError::InvalidArgs(m));
+    let (outlier_cfg, paralog_ambig_frac, min_samples, top_k) = resolve_screen_thresholds(&ov)?;
     if samples.is_empty() || top_k == 0 {
-        return invalid(String::from(
+        return Err(CliError::InvalidArgs(String::from(
             "need >= 1 reported <sample>=<fraser.tsv> and --top-k >= 1",
-        ));
+        )));
     }
-    let mut names = BTreeSet::new();
-    if let Some((dup, _)) = samples.iter().chain(&panel).find(|(n, _)| !names.insert(n)) {
-        return invalid(format!("duplicate sample name '{dup}'"));
-    }
-    let gtf_in = gtf.as_ref().map(|p| (String::from("--gtf"), p.clone()));
-    let inputs = samples.iter().chain(&panel).chain(&gtf_in);
-    let exts: &[&str] = if gtf.is_some() {
-        &[".samples.tsv", ".genes.tsv"]
-    } else {
-        &[".samples.tsv"]
-    };
-    crate::align_args::check_cohort_paths(inputs, &out, exts)?;
+    validate_screen_paths(&samples, &panel, gtf.as_ref(), &ov.configs, &out)?;
     let args = SpliceScreenArgs {
         samples,
         panel,
@@ -140,22 +232,39 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
         all,
         bb_ae: bb_ae_opts(&null, ae, fdr.as_deref())?,
     };
-    Ok(SpliceScreenCli { args, gtf })
+    Ok(SpliceScreenCli {
+        args,
+        gtf,
+        outlier_cfg,
+        paralog_ambig_frac,
+        min_samples,
+    })
 }
 
+#[cfg(test)]
 pub(crate) fn screen_mode(n: usize) -> Result<Mode, CliError> {
-    match n {
-        0..MIN_COHORT => Err(CliError::InvalidArgs(format!(
-            "splice-screen needs >= {MIN_COHORT} samples (got {n}); add reference samples with \
+    screen_mode_with_min(n, MIN_COHORT)
+}
+
+pub(crate) fn screen_mode_with_min(n: usize, min_samples: usize) -> Result<Mode, CliError> {
+    if n < min_samples {
+        Err(CliError::InvalidArgs(format!(
+            "splice-screen needs >= {min_samples} samples (got {n}); add reference samples with \
              --panel <sample>=<fraser.tsv> (they join the background but are not reported)"
-        ))),
-        MIN_COHORT..MIN_CALL_N => Ok(Mode::Rank),
-        _ => Ok(Mode::Calls),
+        )))
+    } else if n < MIN_CALL_N {
+        Ok(Mode::Rank)
+    } else {
+        Ok(Mode::Calls)
     }
 }
 
+#[cfg(test)]
 fn screen_cfg(mode: Mode, all: bool) -> Fraser2OutlierConfig {
-    let mut cfg = Fraser2OutlierConfig::default();
+    screen_cfg_from(Fraser2OutlierConfig::default(), mode, all)
+}
+
+fn screen_cfg_from(mut cfg: Fraser2OutlierConfig, mode: Mode, all: bool) -> Fraser2OutlierConfig {
     if all {
         (cfg.max_fdr, cfg.min_delta_jaccard) = (1.0, 0.0);
     } else if mode == Mode::Rank {
@@ -257,10 +366,13 @@ fn warn_untestable(samples: &[(String, PathBuf)], tested: &[usize]) {
 }
 
 /// Samples (reported, then panel) without a single cell deep enough to be tested.
-fn no_data_names<'a>(cohort: &[Vec<Fraser2JaccardRow>], a: &'a SpliceScreenArgs) -> Vec<&'a str> {
-    let min = Fraser2OutlierConfig::default().min_coverage;
+fn no_data_names<'a>(
+    cohort: &[Vec<Fraser2JaccardRow>],
+    a: &'a SpliceScreenArgs,
+    min_coverage: u32,
+) -> Vec<&'a str> {
     (a.samples.iter().chain(&a.panel).zip(cohort))
-        .filter(|(_, rows)| rows.iter().all(|r| intron_jaccard_denom(r) < min))
+        .filter(|(_, rows)| rows.iter().all(|r| intron_jaccard_denom(r) < min_coverage))
         .map(|(s, _)| s.0.as_str())
         .collect()
 }
@@ -269,14 +381,18 @@ fn no_data_names<'a>(cohort: &[Vec<Fraser2JaccardRow>], a: &'a SpliceScreenArgs)
 /// the cohort: the others (empty tables, another contig naming, a hopelessly shallow library) add
 /// nothing to the background and do not count.
 #[expect(clippy::print_stderr, reason = "user-facing warning")]
-fn usable_mode(comparable: &[bool], a: &SpliceScreenArgs) -> Result<Mode, CliError> {
+fn usable_mode(
+    comparable: &[bool],
+    a: &SpliceScreenArgs,
+    min_samples: usize,
+) -> Result<Mode, CliError> {
     let left_out: Vec<&str> = (comparable.iter().enumerate())
         .filter(|(_, ok)| !**ok)
         .map(|(s, _)| a.name(s))
         .collect();
     let total = comparable.len();
     if left_out.is_empty() {
-        return screen_mode(total);
+        return screen_mode_with_min(total, min_samples);
     }
     let what = format!(
         "{} of {total} samples have no testable junction in common with the cohort (no reads, or \
@@ -284,7 +400,7 @@ fn usable_mode(comparable: &[bool], a: &SpliceScreenArgs) -> Result<Mode, CliErr
         left_out.len(),
         left_out.join(", ")
     );
-    let mode = screen_mode(total - left_out.len())
+    let mode = screen_mode_with_min(total - left_out.len(), min_samples)
         .map_err(|e| CliError::InvalidArgs(format!("{e}; {what}")))?;
     eprintln!("pulsar splice-screen: warning: {what}");
     Ok(mode)
@@ -294,10 +410,12 @@ fn usable_mode(comparable: &[bool], a: &SpliceScreenArgs) -> Result<Mode, CliErr
 fn check_samples_with_data(
     cohort: &[Vec<Fraser2JaccardRow>],
     a: &SpliceScreenArgs,
+    min_coverage: u32,
+    min_samples: usize,
 ) -> Result<(), CliError> {
-    let empty = no_data_names(cohort, a);
+    let empty = no_data_names(cohort, a, min_coverage);
     let list = empty.join(", ");
-    screen_mode(cohort.len() - empty.len())
+    screen_mode_with_min(cohort.len() - empty.len(), min_samples)
         .map(|_| ())
         .map_err(|e| {
             CliError::InvalidArgs(format!(
@@ -388,11 +506,13 @@ fn write_screen_main(
 
 pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliError> {
     let a = &cli.args;
-    screen_mode(a.samples.len() + a.panel.len())?;
+    let total_samples = a.samples.len() + a.panel.len();
+    screen_mode_with_min(total_samples, cli.min_samples)?;
+    warn_low_min_samples("splice-screen", cli.min_samples, total_samples);
     check_output(&a.out)?;
     let gtf_models = cli.gtf.as_deref().map(load_gtf_models).transpose()?;
-    let (cohort, chroms) = load_cohort(a)?;
-    check_samples_with_data(&cohort, a)?;
+    let (cohort, chroms) = load_cohort_with_frac(a, cli.paralog_ambig_frac)?;
+    check_samples_with_data(&cohort, a, cli.outlier_cfg.min_coverage, cli.min_samples)?;
     let gene_idx = cli
         .gtf
         .as_deref()
@@ -400,12 +520,14 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
         .map(|(p, m)| build_gene_index(p, m, &chroms))
         .transpose()?;
     // Fit before opening outputs so an untestable cohort or mismatched GTF writes no `.partial`.
-    let cfg = Fraser2OutlierConfig::default();
+    let base_cfg = cli.outlier_cfg;
     let ae_prep = a
         .bb_ae
-        .map(|ae| bb_ae_prepare(&ae, &cohort, &cfg, a).map(|p| (ae, p)))
+        .map(|ae| bb_ae_prepare(&ae, &cohort, &base_cfg, a).map(|p| (ae, p)))
         .transpose()?;
-    let loo_screen = ae_prep.is_none().then(|| CohortScreen::new(&cohort, &cfg));
+    let loo_screen = ae_prep
+        .is_none()
+        .then(|| CohortScreen::new(&cohort, &base_cfg));
     let (tested, comparable): (Vec<usize>, Vec<bool>) = ae_prep.as_ref().map_or_else(
         || {
             loo_screen
@@ -415,8 +537,8 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
         },
         |(_, prep)| prep.tested.iter().map(|&t| (t, t > 0)).unzip(),
     );
-    let mode = usable_mode(&comparable, a)?;
-    let cfg = screen_cfg(mode, a.all);
+    let mode = usable_mode(&comparable, a, cli.min_samples)?;
+    let cfg = screen_cfg_from(base_cfg, mode, a.all);
     let fdr = a.bb_ae.map_or(FdrMethod::By, |ae| ae.fdr_method);
     let opts = GeneScreenOpts {
         cfg,

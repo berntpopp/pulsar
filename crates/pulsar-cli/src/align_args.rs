@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pulsar_core::config::{AlignConfig, LibraryStrand, PulsarConfig, PulsarPreset};
+use pulsar_core::config::{AlignConfig, CallPreset, LibraryStrand, PulsarConfig, PulsarPreset};
 use pulsar_eval::real_data::CustomGenomeBenchSpec;
 use pulsar_io::partial_file::is_device_path;
 use pulsar_io::path_guard::{Named, check_paths};
@@ -76,6 +76,8 @@ pub(crate) struct AlignOpts {
     pub(crate) out_fusions: Option<PathBuf>,
     /// `--fusion-min-reads` (default 2 when unset).
     pub(crate) fusion_min_reads: Option<usize>,
+    /// True when CLI calling flags or `--set phasing.*` explicitly customized phasing thresholds.
+    pub(crate) phasing_customized: bool,
 }
 
 impl AlignOpts {
@@ -355,33 +357,74 @@ impl AlignOpts {
     }
 }
 
-/// Parse CLI arguments for `pulsar align`, applying layered config (`Default` → `--preset` → `--config` → CLI).
-pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
-    let mut cfg = PulsarConfig::default();
-    let (mut configs, mut i) = (Vec::new(), 0usize);
+/// Pass-1 layered config inputs collected before applying CLI flag overrides.
+#[derive(Default)]
+struct LayeredInputs {
+    preset: Option<PulsarPreset>,
+    call_preset: Option<CallPreset>,
+    configs: Vec<PathBuf>,
+    sets: Vec<String>,
+    phasing_customized: bool,
+}
+
+fn collect_layered_inputs(args: &[String]) -> Result<LayeredInputs, String> {
+    let (mut inp, mut i) = (LayeredInputs::default(), 0usize);
     while i < args.len() {
         match args[i].as_str() {
             "--preset" => {
                 let p_str = next_val(args, &mut i, "--preset")?;
-                let preset = PulsarPreset::parse(&p_str).ok_or_else(|| {
+                inp.preset = Some(PulsarPreset::parse(&p_str).ok_or_else(|| {
                     format!("unknown preset '{p_str}' (expected sr|ont-drna|ont-cdna|hifi)")
-                })?;
-                cfg = PulsarConfig::from_preset(preset);
+                })?);
             }
-            "--config" => configs.push(next_path(args, &mut i, "--config")?),
+            "--call-preset" => {
+                let cp_str = next_val(args, &mut i, "--call-preset")?;
+                inp.call_preset = Some(CallPreset::parse(&cp_str).ok_or_else(|| {
+                    format!("invalid --call-preset '{cp_str}' (expected balanced|sensitive|strict)")
+                })?);
+            }
+            "--config" => inp.configs.push(next_path(args, &mut i, "--config")?),
+            "--set" => {
+                let kv = next_val(args, &mut i, "--set")?;
+                if kv.trim_start().starts_with("phasing.") {
+                    inp.phasing_customized = true;
+                }
+                inp.sets.push(kv);
+            }
             _ => {}
         }
         i += 1;
     }
-    for path in &configs {
+    Ok(inp)
+}
+
+/// Parse CLI arguments for `pulsar align`, applying layered config
+/// (`Default` → `--preset` → `--call-preset` → `--config` → env → `--set` → CLI).
+pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
+    let inp = collect_layered_inputs(args)?;
+    let mut cfg = inp
+        .preset
+        .map_or_else(PulsarConfig::default, PulsarConfig::from_preset);
+    if let Some(cp) = inp.call_preset {
+        cp.apply_to_config(&mut cfg);
+    }
+    for path in &inp.configs {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read --config '{}': {e}", path.display()))?;
         cfg.apply_toml_str(&text)?;
     }
     apply_env_switches(&mut cfg.align)?;
-    let opts = parse_align_cli_overrides(args, cfg)?;
+    for kv in &inp.sets {
+        cfg.apply_set_override(kv)
+            .map_err(|e| format!("invalid --set '{kv}': {e}"))?;
+    }
+    let opts = parse_align_cli_overrides(args, cfg, inp.phasing_customized)?;
     // Check `--config` against both outputs and their sidecars (`#416`), so `--config o.sam.config.toml -o o.sam` never overwrites the user's config.
-    let configs: Vec<Named<'_>> = configs.iter().map(|p| ("--config", p.as_path())).collect();
+    let configs: Vec<Named<'_>> = inp
+        .configs
+        .iter()
+        .map(|p| ("--config", p.as_path()))
+        .collect();
     let side = opts.sidecar_output().map(sidecars).unwrap_or_default();
     let bai = bai_output(&opts);
     let mut written = opts.outputs();
@@ -489,9 +532,14 @@ struct Seen {
     short_only: Vec<String>,
 }
 
-fn parse_align_cli_overrides(args: &[String], cfg: PulsarConfig) -> Result<AlignOpts, String> {
+fn parse_align_cli_overrides(
+    args: &[String],
+    cfg: PulsarConfig,
+    phasing_customized: bool,
+) -> Result<AlignOpts, String> {
     let mut opts = AlignOpts {
         config: cfg,
+        phasing_customized,
         ..AlignOpts::default()
     };
     let (mut seen, mut i) = (Seen::default(), 0usize);
@@ -510,6 +558,70 @@ fn parse_align_cli_overrides(args: &[String], cfg: PulsarConfig) -> Result<Align
     Ok(opts)
 }
 
+/// Apply everyday variant-calling CLI flags (`--min-dp`, `--min-alt`, `--min-af`, `--min-gq`,
+/// `--allow-homopolymer-indels`) to both SR `short_vcf` and LR `phasing` sections.
+fn apply_calling_flag(
+    args: &[String],
+    i: &mut usize,
+    opts: &mut AlignOpts,
+) -> Result<bool, String> {
+    let flag = args[*i].as_str();
+    match flag {
+        "--min-dp" => {
+            let n = parse_pos_u32(args, i, flag)?;
+            (
+                opts.config.short_vcf.min_depth,
+                opts.config.phasing.min_depth,
+            ) = (n, n);
+        }
+        "--min-alt" => {
+            let n = parse_pos_u32(args, i, flag)?;
+            (
+                opts.config.short_vcf.min_alt_count,
+                opts.config.phasing.min_alt_count,
+            ) = (n, n);
+        }
+        "--min-af" => {
+            let raw = next_val(args, i, flag)?;
+            let f = raw
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                .ok_or_else(|| format!("{flag} must be a finite number in [0, 1], got '{raw}'"))?;
+            (opts.config.short_vcf.min_af, opts.config.phasing.min_af) = (f, f);
+        }
+        "--min-gq" => {
+            let gq = next_val(args, i, flag)?
+                .parse::<u8>()
+                .map_err(|e| format!("invalid {flag}: {e}"))?;
+            (opts.config.short_vcf.min_gq, opts.config.phasing.min_gq) = (gq, gq);
+        }
+        "--allow-homopolymer-indels" => {
+            let raw = next_val(args, i, flag)?;
+            let allow = match raw.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(format!("invalid {flag} '{raw}' (expected true|false)"));
+                }
+            };
+            opts.config.short_vcf.hp_indel_filter = !allow;
+            opts.config.phasing.allow_homopolymer_indels = Some(allow);
+        }
+        _ => return Ok(false),
+    }
+    opts.phasing_customized = true;
+    Ok(true)
+}
+
+fn parse_pos_u32(args: &[String], i: &mut usize, flag: &str) -> Result<u32, String> {
+    let raw = next_val(args, i, flag)?;
+    raw.parse::<u32>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("{flag} must be an integer >= 1"))
+}
+
 fn apply_one_align_flag(
     args: &[String],
     i: &mut usize,
@@ -518,7 +630,7 @@ fn apply_one_align_flag(
 ) -> Result<(), String> {
     let flag = args[*i].as_str();
     match flag {
-        "--preset" | "--config" => _ = next_val(args, i, flag)?, // applied before
+        "--preset" | "--call-preset" | "--config" | "--set" => _ = next_val(args, i, flag)?,
         "--seed" => {
             opts.config.seed = next_val(args, i, "--seed")?
                 .parse::<u64>()
@@ -534,7 +646,11 @@ fn apply_one_align_flag(
         "--out" | "-o" => assign_out_by_ext(opts, next_path(args, i, "-o")?)?,
         "--write-bai" => opts.write_bai = true,
         "--out-fusions" => _ = apply_path_flag(args, i, opts)?,
-        "--fusion-min-reads" => opts.fusion_min_reads = Some(min_reads_arg(args, i)?),
+        "--fusion-min-reads" => {
+            let n = min_reads_arg(args, i)?;
+            opts.fusion_min_reads = Some(n);
+            opts.config.fusion.min_reads = n;
+        }
         "--two-pass" => {
             seen.short_only.push(flag.to_owned());
             opts.two_pass = true;
@@ -544,7 +660,7 @@ fn apply_one_align_flag(
             opts.learn_single_fragment = true;
         }
         other => {
-            if !apply_bench_flag(args, i, opts)? {
+            if !apply_calling_flag(args, i, opts)? && !apply_bench_flag(args, i, opts)? {
                 return Err(format!("unknown align argument '{other}'"));
             }
         }
