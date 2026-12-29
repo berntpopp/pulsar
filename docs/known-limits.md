@@ -46,12 +46,16 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   low count there is no evidence of a loss.
 - **Pairs with many differences:** A mate with `5` or more differences from its
   own gene is placed at an exact copy elsewhere, if there is one. The other way
-  round, a fusion read goes to a similar copy next to its mate if that has at
-  most `4` more differences; such reads can add false `PASS` SNVs in the copy.
+  round, a fusion read moved next to its mate with extra edits now receives
+  `NH >= 2` (`MAPQ <= 3`), novel junctions on moved mates are rejected, and
+  unannotated paralog cis-junctions whose outer exon aligns strictly better
+  elsewhere are pruned or downgraded (`#407`), sharply reducing false `PASS`
+  SNVs in the copy (adversarial `5 -> 1`).
 - **SNVs next to an indel:** A read that ends within a few bases of an indel can
-  show mismatches instead of it. Next to a homozygous indel this gave a false
-  `0/1 PASS` SNV `1–4 bp` away for 7 of 57 simulated ones. Distrust a
-  heterozygous SNV that close to a called indel.
+  show mismatches instead of it. End-of-read mismatches explained by a nearby
+  called indel are now subtracted (`#406`; adversarial false `PASS` SNVs near
+  homopolymer indels `5 -> 0`), though unexplained mismatches near low-depth or
+  complex indels can still yield a false `0/1` SNV `1–4 bp` away.
 - **Clipped ends:** A block of `1–4 bp` between a clip and a junction is clipped
   too. Where a `4 bp` end block with a `4–10 bp` insertion scores better than
   the longer clip, that is written instead (6 of 12000 records in one test set).
@@ -72,22 +76,21 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Long-read reach across introns:** A read is chained in a window of about
   `500 kb` that grows along the gene. A step to the next exon can span half of
   `max_intron_len` (`250 kb` by default), or a whole annotated intron; longer
-  unannotated introns end in a soft clip. In simulated genes of `1-1.6 Mb` with
-  exons of `25-60 bp`, skipped exons and diverged exon copies in the introns,
-  `96 / 95 / 86 / 85 %` of the exons were aligned (HiFi, cDNA, two dRNA sets), and
-  `0.2 / 4.7 / 6.6 / 6.2 %` of the junctions were false, mostly with one end in a
-  copy.
+  unannotated introns end in a soft clip. Annotated-exon gap ranking and
+  diverged internal exon replacement (`#410`) cut false junctions into intronic
+  exon copies (adversarial HiFi `0.97 % -> 0.32 %`, ONT cDNA `1.26 % -> 0.53 %`
+  with higher recall), though noisy reads can still occasionally land in a
+  near-identical intronic copy.
 - **Long-read chimeric/poly(A) terminal noise:** `drop_unsupported_terminal_exons`
   (`#379`) removes low-support chimeric terminal exons, but valid very short
   terminal exons (`< 15 bp`) across unannotated non-canonical splice motifs can
   be soft-clipped.
 
 ## Variant Calling & Phasing
-- **Short-read indels (`#380`):** `--out-vcf` finds deletions of `1–15 bp` and
-  insertions of `1–12 bp`. The aligner soft-clips most reads with a longer
-  insertion: at `40x`, `280` of `280` simulated heterozygous insertions of
-  `6–12 bp` were called, but at most `2` of `120` of `13–15 bp`. Longer indels,
-  complex MNVs and structural variants are not emitted.
+- **Short-read indels (`#380`, `#411`):** `--out-vcf` finds deletions and
+  insertions of `1–15 bp` (adversarial `13–15 bp` insertions `6/6` called).
+  Longer indels (`> 15 bp`), complex MNVs and structural variants are not
+  emitted.
 - **`FILTER=LowGQ` in `--out-vcf`:** The row has a `GQ` below `20`. At a site
   outside `--vcf` an ALT is certain there, but not the genotype. An indel with fewer
   than `8` fragments that can tell it from REF is always `LowGQ`. Keep only `PASS`
@@ -134,10 +137,11 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   directly before or after it is never called, with any preset.
 - **ONT SNVs that make or extend a homopolymer:** Reads often lose a base of
   such a run. That is taken for read errors up to `5 %` of the reads per base of
-  the run. A haplotype that lacks the SNV base has the same sequence, so it can
-  stay unseen: of `500` simulated sites with an SNV opposite such a deletion, `99`
-  were written `1/1` (`GQ` `1`), `195` `0/1` and `206` not at all. The
-  `GQ` of the `0/1` is the evidence beyond read errors. HiFi is not affected.
+  the run. Phase-aware LD confirmation (`#412`) now rescues ONT het SNVs
+  opposite a homopolymer deletion when linked on the same reads to a phased
+  anchor variant; isolated unlinked sites without a phased anchor remain
+  subject to the `5 %` per-base slip allowance (and can stay uncalled or `1/1`
+  at low `GQ`). HiFi is not affected.
 - **Long-read heterozygotes written `1/1`:** This happens when RNA does not show
   the other allele: it is silent, its exon is skipped, its transcript uses another
   splice site or ends before the site; when it has less than about `15 %` of the
@@ -163,22 +167,16 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   or very low-coverage exons (`DP < 8`) cannot be called from RNA-seq alone.
 
 ## Gene ASE (`--out-counts` with `--vcf` or `--ase-from-calls`)
-All numbers here are simulated, at 5 % FDR.
-- **Low power when many genes are imbalanced:** One overdispersion (`rho`) per
-  sample is fitted as if every gene were balanced, so true imbalance raises it.
-  With `0.5 / 2 / 5 / 20 %` imbalanced genes the test finds
-  `.54 / .54 / .47 / .17` of them; with the true `rho` it would find
-  `.55 / .60 / .63 / .68`. At `20 %`, almost only monoallelic genes are found.
-- **No FDR control when `rho` differs strongly between genes:** Balanced genes
-  with a high `rho` of their own are reported as imbalanced. With a log-normal
-  spread (sd of ln `rho` `1.0`, mean `rho` `0.02`, `1,000` genes) the FDR was
-  `.072` with `2 %` imbalanced genes and `.750` with none. Confirm single genes
-  with replicates or DNA.
-- **Few deep genes (small panels, shallow samples):** With fewer than `5` genes at
-  depth `20` or more, `rho` cannot be estimated and `0.005` is assumed, with a
-  warning. Calls are then too many if the library varies more: at depth `10`, the
-  FDR reached `.33` in simulations with `rho` up to `0.1`. Fitting `rho` on the
-  few genes instead kept the FDR but found almost no imbalanced gene.
+- **Hierarchical mixture dispersion (`#413`):** `AseDispersionModel` now
+  separates imbalanced genes from balanced ones and integrates over a discrete
+  prior on per-gene `rho`, restoring power when many genes are imbalanced
+  (adversarial `20 %` imbalance: `4/4` detected with `0/16` null FPs) and
+  tightening FDR under per-gene `rho` heterogeneity. Extreme gene-specific
+  technical dispersion without replicates should still be confirmed with
+  replicates or DNA.
+- **Few covered genes (small panels, shallow samples):** With fewer than `5`
+  genes at depth `5` or more, `rho` cannot be estimated and `0.005` is assumed,
+  with a warning. Calls can then be too many if the library varies more.
 
 ## Cohort Splicing (`splice-screen`) & Expression (`outrider`)
 - **Minimum cohort size (`N >= 25`):** `splice-screen` and `outrider` refuse
@@ -219,9 +217,11 @@ All numbers here are simulated, at 5 % FDR.
 
   Further carriers make an event harder to call: `262` of `285` losses of `90 %`
   shared by three samples, but `156` of `284` losses of `60 %` and `125` of `287`
-  gains. The fit can follow the tested sample itself: `110` of `384` complete
-  losses in samples `6–10` times deeper than the others were not seen (`p` near
-  1), and `59` of `96` shared by two siblings in cohorts of `40`.
+  gains. Depth capping (`1.5 * median_pos_n`), delocalized latent factors
+  (`n >= 16`), and `held_out` leverage capping (`#409`) now recover `6–10x`
+  deeper complete losses and 2-sibling losses (adversarial `7x` loss `True`,
+  2-sibling losses `2/2` with `0` null FPs), though events shared by three or
+  more carriers remain harder to call.
 - **Samples that stand apart:** `splice-screen --null bb-ae` and `outrider` name a
   sample, or two or three together, whose profile no other sample shares
   (`STANDS_APART`). They stay in the model, which can adapt to them, so their
@@ -236,8 +236,6 @@ All numbers here are simulated, at 5 % FDR.
   instead, and failed libraries are then not named. In a narrow range of
   similarity, single samples without a replicate were marked in cohorts made mostly
   of triplets. Use one library per person where possible.
-- **`splice-screen --null loo-bb`:** Time grows quadratically with the number of
-  samples.
 - **Library-only analysis code:** `causal_splice`, `splicing_gene`,
   `short_vcf_kinship` and `quant_case_control` are not called by any `pulsar`
   command and are tested on synthetic data only. Gene models carry no CDS, so

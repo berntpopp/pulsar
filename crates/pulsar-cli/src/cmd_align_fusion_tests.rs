@@ -449,14 +449,62 @@ fn windowed_discordant_matching_equals_brute_force() {
     super::add_discordant(&mut got, &disc);
     let mut want = rows;
     for r in &mut want {
-        let more: Vec<usize> = (disc.iter())
-            .filter(|d| super::supports(r, d.mates))
-            .map(|d| d.frag_idx)
-            .collect();
-        r.reads.extend(more);
+        r.reads.sort_unstable();
+        r.reads.dedup();
+    }
+    let init: Vec<super::FusionRow> = want.clone();
+    for d in &disc {
+        let best = (init.iter().enumerate())
+            .filter_map(|(i, r)| {
+                super::support_dist(r, d.mates).map(|dist| (super::disc_rank(r, dist), i))
+            })
+            .min_by_key(|&(rank, _)| rank);
+        if let Some((_, i)) = best {
+            want[i].reads.push(d.frag_idx);
+        }
+    }
+    for r in &mut want {
         r.reads.sort_unstable();
         r.reads.dedup();
     }
     assert!(want.iter().map(|r| r.reads.len()).sum::<usize>() > 2 * want.len());
     assert_eq!(got, want);
+}
+
+#[test]
+fn discordant_pair_assigned_only_to_single_best_row() {
+    use pulsar_eval::sr_fusion::DiscordantPair;
+    let mates = [(0, 2900, 3000, false), (1, 3620, 3720, true)];
+    let disc = [DiscordantPair {
+        frag_idx: 100,
+        mates,
+    }];
+    // Highest initial split-read count wins over closer or downstream rows within 100 kb.
+    let mut rows = vec![
+        row((0, 3088, '+'), (1, 3091, '+'), vec![4]),
+        row((0, 3099, '+'), (1, 3599, '+'), vec![1, 2, 3]),
+        row((0, 10_610, '+'), (1, 3612, '+'), vec![5]),
+    ];
+    super::add_discordant(&mut rows, &disc);
+    assert_eq!(rows[0].reads, vec![4]);
+    assert_eq!(rows[1].reads, vec![1, 2, 3, 100]);
+    assert_eq!(rows[2].reads, vec![5]);
+
+    // Tied initial split-read count -> smallest |bp_a - mate_a| + |bp_b - mate_b| wins.
+    let mut dist_tie = vec![
+        row((0, 3500, '+'), (1, 3599, '+'), vec![1]),
+        row((0, 3099, '+'), (1, 3599, '+'), vec![2]),
+    ];
+    super::add_discordant(&mut dist_tie, &disc);
+    assert_eq!(dist_tie[0].reads, vec![1]);
+    assert_eq!(dist_tie[1].reads, vec![2, 100]);
+
+    // Tied split count and tied total distance (both 30 bp) -> canonical coordinates win.
+    let mut coord_tie = vec![
+        row((0, 3020, '+'), (1, 3610, '+'), vec![1]),
+        row((0, 3010, '+'), (1, 3600, '+'), vec![2]),
+    ];
+    super::add_discordant(&mut coord_tie, &disc);
+    assert_eq!(coord_tie[0].reads, vec![1]);
+    assert_eq!(coord_tie[1].reads, vec![2, 100]);
 }

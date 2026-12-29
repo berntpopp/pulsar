@@ -292,10 +292,11 @@ pub(crate) fn format_fusion_tsv(
 /// A discordant mate may lie this far from its breakpoint (introns between it and the junction).
 const DISC_WINDOW: u32 = 100_000;
 
-/// `true` when one mate of `mates` lies on the 5' side of the row's `a` breakpoint and the other on
-/// the 3' side of `b`, each within [`DISC_WINDOW`] and oriented as a fragment of the fused transcript
-/// (either strand: the `a` mate has `is_rc == minus_a`, the `b` mate `is_rc == !minus_b`).
-fn supports(row: &FusionRow, [x, y]: [MatePlace; 2]) -> bool {
+/// Distance `|bp_a - mate_a| + |bp_b - mate_b|` (breakpoint-facing mate ends) when one mate lies
+/// on the 5' side of `a` and the other on the 3' side of `b`, each within [`DISC_WINDOW`] and
+/// oriented as a fragment of the fused transcript (`a` mate has `is_rc == minus_a`, `b` mate
+/// `is_rc == !minus_b`).
+fn support_dist(row: &FusionRow, [x, y]: [MatePlace; 2]) -> Option<u32> {
     let side = |(c, s, e, rc): MatePlace, (chrom, bp, minus): (u8, u32, bool), five: bool| {
         let left = five != minus; // the mate lies before `bp` on the genome
         let near = if left {
@@ -303,38 +304,83 @@ fn supports(row: &FusionRow, [x, y]: [MatePlace; 2]) -> bool {
         } else {
             s.saturating_add(FUSION_BP_TOL) >= bp && e <= bp.saturating_add(DISC_WINDOW)
         };
-        c == chrom && rc == (minus == five) && near
+        (c == chrom && rc == (minus == five) && near).then(|| bp.abs_diff(if left { e } else { s }))
     };
     let a = (row.chrom_a, row.bp_a, row.strand_a == '-');
     let b = (row.chrom_b, row.bp_b, row.strand_b == '-');
-    (side(x, a, true) && side(y, b, false)) || (side(y, a, true) && side(x, b, false))
+    let pair = |m1, m2| {
+        side(m1, a, true)
+            .zip(side(m2, b, false))
+            .map(|(u, v)| u.saturating_add(v))
+    };
+    match (pair(x, y), pair(y, x)) {
+        (Some(d1), Some(d2)) => Some(d1.min(d2)),
+        (d1, d2) => d1.or(d2),
+    }
 }
 
-/// Adds to each row the fragments of the `discordant` pairs that [`supports`] it. A supporting `a`
-/// mate starts within [`DISC_WINDOW`] of `bp_a`, so only those mates (sorted by start) are tested.
-fn add_discordant(rows: &mut [FusionRow], discordant: &[DiscordantPair]) {
-    // (contig of this mate, contig of the other) -> (this mate's start, pair), sorted by start
-    let mut by_mate: BTreeMap<(u8, u8), Vec<(u32, &DiscordantPair)>> = BTreeMap::new();
-    for d in discordant {
+/// Ranking key for choosing the single best supporting row for a discordant pair: highest initial
+/// split-read count, smallest breakpoint distance, then canonical coordinates.
+type DiscRank = (Reverse<usize>, u32, u8, u32, u8, u32, char, char);
+
+fn disc_rank(r: &FusionRow, dist: u32) -> DiscRank {
+    (
+        Reverse(r.reads.len()),
+        dist,
+        r.chrom_a,
+        r.bp_a,
+        r.chrom_b,
+        r.bp_b,
+        r.strand_a,
+        r.strand_b,
+    )
+}
+
+/// `(contig of this mate, contig of the other) -> (this mate's start, discordant index)`, sorted.
+fn index_discordant(discordant: &[DiscordantPair]) -> BTreeMap<(u8, u8), Vec<(u32, usize)>> {
+    let mut by_mate: BTreeMap<(u8, u8), Vec<(u32, usize)>> = BTreeMap::new();
+    for (k, d) in discordant.iter().enumerate() {
         let [x, y] = d.mates;
-        by_mate.entry((x.0, y.0)).or_default().push((x.1, d));
-        by_mate.entry((y.0, x.0)).or_default().push((y.1, d));
+        by_mate.entry((x.0, y.0)).or_default().push((x.1, k));
+        by_mate.entry((y.0, x.0)).or_default().push((y.1, k));
     }
     for v in by_mate.values_mut() {
-        v.sort_unstable_by_key(|&(s, d)| (s, d.frag_idx));
+        v.sort_unstable();
     }
-    for r in rows {
+    by_mate
+}
+
+/// Assigns each discordant pair to the single best row that [`support_dist`] matches (highest
+/// initial split-read count, tie-broken deterministically by smallest breakpoint distance and
+/// canonical coordinates). A supporting `a` mate starts within [`DISC_WINDOW`] of `bp_a`, so only
+/// those mates (sorted by start) are tested.
+fn add_discordant(rows: &mut [FusionRow], discordant: &[DiscordantPair]) {
+    for r in rows.iter_mut() {
+        r.reads.sort_unstable();
+        r.reads.dedup();
+    }
+    let by_mate = index_discordant(discordant);
+    let mut best: Vec<Option<(usize, DiscRank)>> = vec![None; discordant.len()];
+    for (row_idx, r) in rows.iter().enumerate() {
         let disc = by_mate
             .get(&(r.chrom_a, r.chrom_b))
             .map_or(&[][..], Vec::as_slice);
         let lo = disc.partition_point(|&(s, _)| s < r.bp_a.saturating_sub(DISC_WINDOW));
         let hi = disc.partition_point(|&(s, _)| s <= r.bp_a.saturating_add(DISC_WINDOW));
-        let more: Vec<usize> = disc[lo..hi]
-            .iter()
-            .filter(|(_, d)| supports(r, d.mates))
-            .map(|(_, d)| d.frag_idx)
-            .collect();
-        r.reads.extend(more);
+        for (k, rank) in disc[lo..hi].iter().filter_map(|&(_, k)| {
+            support_dist(r, discordant[k].mates).map(|dist| (k, disc_rank(r, dist)))
+        }) {
+            if best[k].is_none_or(|(_, prev)| rank < prev) {
+                best[k] = Some((row_idx, rank));
+            }
+        }
+    }
+    for (d, winner) in discordant.iter().zip(best) {
+        if let Some((row_idx, _)) = winner {
+            rows[row_idx].reads.push(d.frag_idx);
+        }
+    }
+    for r in rows {
         r.reads.sort_unstable();
         r.reads.dedup(); // both mates split, or split and discordant: one fragment
     }

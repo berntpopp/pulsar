@@ -617,7 +617,7 @@ mod tests {
                 let (cnt, tpm, fdr) = if s == 0 && g == 0 {
                     (5, 0.5, "0.001")
                 } else {
-                    (100 + s * 2 + g, 10.0, "NA")
+                    (100 + ((s * 7 + g * 13) % 17), 10.0, "NA")
                 };
                 let _ = writeln!(body, "G{g}\tSYM{g}\tchr1\t+\t{cnt}\t{tpm}\t{fdr}");
             }

@@ -18,8 +18,12 @@ All deltas below were measured on simulated data unless stated otherwise.
   two exons counted twice (60/40 read as 120/80); the allele was inferred from
   the fragment's ALT hit count, so unphased hets in trans cancelled and `N` or a
   third base counted as REF. Each fragment now gives one majority vote per gene
-  and phase set from the bases it carries (Phred `>= 20`).
-- **Measured delta:** dispersion of null counts `1.23 -> 1.02` (binomial = 1).
+  and phase set from the bases it carries (Phred `>= 20`). Overdispersion is now
+  fitted with a hierarchical mixture `AseDispersionModel` across `n >= 5` genes
+  (depth `>= 5`), replacing the single-`rho` fit on `n >= 20` genes so true
+  imbalance does not inflate the null dispersion (`#413`).
+- **Measured delta:** dispersion of null counts `1.23 -> 1.02` (binomial = 1);
+  adversarial power at `20 %` imbalanced genes `0/4 -> 4/4` (`0/16` null FPs).
 
 ### 2. Short-read `--out-vcf`: multi-allelic records, indel depth, `LowGQ`, REF check
 - **Affected outputs:** `--out-vcf`; ASE with a `--vcf` of another genome build.
@@ -27,18 +31,23 @@ All deltas below were measured on simulated data unless stated otherwise.
 - **Rationale:** A compound het was written as `1/1`, two indels at one position
   as two `1/1` records. A second ALT with at least `3` fragments is now genotyped
   over three alleles (`GT 1/2`) if it could change the genotype: from about `1/9`
-  of the reads next to a homozygous ALT and `1/3` next to a het. Sites with a
-  certain ALT but `GQ < 20` were dropped; they are written with `FILTER=LowGQ`.
-  An indel's REF depth counted reads that end or are clipped near it, so
-  homozygous indels became `0/1` or were lost. REF is now counted only for
-  fragments that span the repeat tract plus a margin and have no mismatch there that
-  the indel would explain; those with a longer gap or a clip that no reported indel
-  explains count as another allele. Indels next to an exon start get their REF depth
-  from the reads that go on over the junction; they were `1/1`. An indel with fewer
-  than `8` such fragments is `LowGQ`. `--vcf` sites without a read are no
-  longer written. `RNA_EDIT` needs three heterozygous same-type calls within
-  `100 bp`. `--vcf` SNPs whose REF differs from the FASTA are skipped with a
-  warning; if more than half differ the run stops.
+  of the reads next to a homozygous ALT and `1/3` next to a het. De novo sites
+  with a certain ALT but `GQ < 20` were dropped; they are written with
+  `FILTER=LowGQ`, while biallelic `--vcf` target sites stay `PASS` unless
+  disrupted by a third allele (`#403-1`). Homopolymer `+1..+3 bp` insertion
+  slippage (`< 25 %` spanning / `< 10 %` anchor) and `< 25 %` secondary stutter
+  are filtered (`#403-2`), and end-of-read mismatches explained by a nearby
+  called indel are subtracted (`#406`). Short-read insertion discovery extends to
+  `13–15 bp` (`#411`). An indel's REF depth counted reads that end or are clipped
+  near it, so homozygous indels became `0/1` or were lost. REF is now counted
+  only for fragments that span the repeat tract plus a margin and have no
+  mismatch there that the indel would explain; those with a longer gap or a clip
+  that no reported indel explains count as another allele. Indels next to an exon
+  start get their REF depth from the reads that go on over the junction; they
+  were `1/1`. An indel with fewer than `8` such fragments is `LowGQ`. `--vcf`
+  sites without a read are no longer written. `RNA_EDIT` needs three heterozygous
+  same-type calls within `100 bp`. `--vcf` SNPs whose REF differs from the FASTA
+  are skipped with a warning; if more than half differ the run stops.
 - **Measured delta:** homozygous indels (`1–15 bp`, random, tandem and repeat
   units, reads of `75–150 bp`) called `1/1` `PASS` at `30–100x`: `770 -> 1769` of
   `1836`; another genotype with `PASS`: `665 -> 10`. Heterozygous indels called
@@ -47,7 +56,10 @@ All deltas below were measured on simulated data unless stated otherwise.
   base and no row: `55 -> 0` of `540`. No false call at reference sites before or
   after (`300 kb`, `0.2–3 %` errors, `30–100x`). Het indels in repeats, near exon
   ends and with slipped reads written `1/1` `PASS`: `91 -> 0` of `2600`; false `PASS`
-  indels in dense SNV clusters: `180 -> 153`.
+  indels in dense SNV clusters: `180 -> 153`. Adversarial `13–15 bp` insertions
+  `0/6 -> 6/6` and false `PASS` SNVs near homopolymer indels `5 -> 0`. Real
+  `HG002` GRCh38 `sr_full10m_vcf`: `+2,013` PASS SNPs recovered vs pre-`#403`
+  `v0.25.0`, PASS indel precision `0.6946 -> 0.7684` (`-30.5 %` FPs).
 
 ### 2b. Gene ASE needs genotypes in `--vcf`
 - **Affected outputs:** `--out-counts` ASE columns with a site-only `--vcf`; alignments
@@ -99,13 +111,18 @@ All deltas below were measured on simulated data unless stated otherwise.
 - **Rationale:** A read that fits exactly elsewhere was moved next to its mate if
   a similar sequence there had up to `12` more edits. At a gene fusion with a
   paralog near one end, that hid the fusion. BWA-MEM's defaults allow about `3`.
+  Discordant-mate moves that take extra edits now set `NH >= 2` (`MAPQ <= 3`),
+  reject novel junctions on moved mates, and prune or downgrade unannotated
+  paralog cis-junctions whose outer exon aligns strictly better elsewhere (`#407`).
 - **Measured delta:** simulated fusions with a copy of the partner exon next to
   R1, 600 pairs per row, R2 in the right place: copy with `5 %` differences
   `1 -> 59 %`, `8 %` `10 -> 98 %`, `10 %` `39 -> 100 %`. Pairs with a `3–12 bp`
   deletion in R2 and a `2 %` diverged retrocopy elsewhere: `100 %` before and
   after. The cost: a mate with `5` or more differences from its own gene, whose
   exact copy lies elsewhere, now goes to that copy. Edits of the other mate no
-  longer count towards the limit; they made it smaller.
+  longer count towards the limit; they made it smaller. Adversarial paralog-adjacent
+  fusions: reads touching paralog `251 -> 70`, false cis-junctions `148 -> 18`,
+  false `PASS` SNVs `5 -> 1`.
 
 ### 4c. New column `n_split_ambiguous` in the splice tables
 - **Affected outputs:** last column of `--out-fraser` and of the `splice-screen`
@@ -146,13 +163,24 @@ All deltas below were measured on simulated data unless stated otherwise.
   the allele. Sites with two ALT bases are two `0/1` records instead of one `1/1`;
   allele probes ignore nearby reference copies of the ALT context; indels at one
   position are ordered by allele; unmapped reads without bases have `*` as `SEQ`.
+  `--long` SAM `NH:i` now reports the tied candidate count (`>= 2` at `MAPQ 0`,
+  previously always `1`) (`#417`). Annotated-exon gap ranking and diverged
+  internal exon replacement curb false junctions into intronic exon copies
+  (`#410`). Phase-aware LD confirmation rescues ONT het SNVs opposite homopolymer
+  deletions when linked to a phased anchor (`#412`). High-GQ ASE uses a `0.25`
+  AF floor and strand-known non-editing transitions may serve as phase anchors
+  (`#403-3`).
 - **Measured delta:** exons aligned in genes of `0.5 / 1 / 2 Mb`, with GTF:
   `.80 / .75 / .55 -> 1.00`. Simulated sites, HiFi, cDNA and dRNA, `12-1000`
   reads: `4157` homozygous ones: `2166 -> 3139` as `1/1`, `162 -> 5` as `0/1`;
   `2328` heterozygous ones: `546` (`GQ` up to `99`) `-> 7` (`GQ` at most `13`) as
   `1/1`. With an unseen seed: `4154`: `2161 -> 3169`, `175 -> 5`; `2328`:
-  `505 -> 12` (`GQ` at most `15`). Not counted: hets that RNA does not show or
-  that ONT homopolymer errors hide, see [`known-limits.md`](known-limits.md).
+  `505 -> 12` (`GQ` at most `15`). Matched `40k` `snp_f1`: HiFi `0.513 -> 0.714`,
+  ONT dRNA `0.359 -> 0.541`, ONT cDNA `0.450 -> 0.550`; adversarial `MAPQ 0`
+  records with `NH:i:1`: `313 -> 0`; diverged-copy false junctions: HiFi
+  `0.97 % -> 0.32 %`, ONT cDNA `1.26 % -> 0.53 %`. Not counted: hets that RNA
+  does not show or that ONT homopolymer errors hide, see
+  [`known-limits.md`](known-limits.md).
 
 ### 7. `splice-screen` and `outrider`: outliers no longer hide in their own model
 - **Affected outputs:** `splice-screen` table (`p_value`, FDR, ranks, calls),
@@ -170,11 +198,15 @@ All deltas below were measured on simulated data unless stated otherwise.
   and get the larger `p` of a beta-binomial and a logit-normal background. Samples
   whose profile no other sample shares are named but stay in the model: leaving
   them out also removed normal samples and their calls in cohorts with many
-  latent factors. In a cohort of replicates nobody is marked.
+  latent factors. In a cohort of replicates nobody is marked. BB-AE additionally
+  caps depth at `1.5 * median_pos_n`, delocalizes latent factors for cohorts of
+  `n >= 16` samples, and caps `held_out` leverage so deep libraries and sibling
+  pairs cannot absorb their own outliers (`#409`).
 - **Measured delta:** the two planted outliers of the golden cohort: `p = 1.0 ->
   5.7e-23` and `1.9e-23`. Complete loss of a junction that other samples use in
   at least `99.5 %` of the reads, `p < 1e-5` in a simulated cohort of 40: `0 -> 29`
-  of 29. The cohort numbers in
+  of 29. Adversarial `7x`-deep complete loss detected (`False -> True`) and
+  2-sibling losses `1/2 -> 2/2` (`null_fp = 0`). The cohort numbers in
   [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md) come from the
   old null.
 

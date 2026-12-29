@@ -258,12 +258,12 @@ pub(crate) fn pick_with_blind_check(
     let mut others: Vec<(Cand, i32)> = Vec::new();
     for a in alts {
         let lead = a.score.saturating_sub(a.runner_up);
-        let picked = if !same_locus(&a.cand.0, &win) {
-            Some((a.cand, lead))
-        } else {
+        let picked = if same_locus(&a.cand.0, &win) {
             a.next
                 .filter(|n| lead <= NEAR_TIE && !same_locus(&n.0, &win))
                 .map(|n| (n, 0))
+        } else {
+            Some((a.cand, lead))
         };
         if let Some((cand, ld)) = picked {
             if let Some(prev) = others.iter_mut().find(|(p, _)| same_locus(&p.0, &cand.0)) {
