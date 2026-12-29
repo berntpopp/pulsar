@@ -22,6 +22,8 @@ pub(crate) struct CandSite {
     /// Enough ALT reads for its coverage to ever be called; other sites only mark their
     /// neighbours as `near` and carry the drift along long exons.
     pub(crate) callable: bool,
+    /// ONT 4-bp homopolymer flank (`#412`): allow `het_call` only (`gq >= 30 && af >= 0.35`).
+    pub(crate) hp4_het_only: bool,
     /// Another candidate within 4 bp: its allele may sit in the flank, so one mismatch is allowed.
     near: bool,
     /// [`PROBE_RADIUS`], or less when the reference repeats an allele's 9-mer nearby.
@@ -39,6 +41,7 @@ impl CandSite {
             alt,
             strand,
             callable,
+            hp4_het_only: false,
             near: false,
             radius: u8::try_from(PROBE_RADIUS).unwrap_or(u8::MAX),
         }
@@ -79,20 +82,50 @@ fn unambiguous_radius(ref_seq: &[u8], s: &CandSite) -> u8 {
         .map_or(full, |r| r.min(full))
 }
 
-/// Read position aligned to reference position `g` by the `CIGAR`; `None` in a deletion or outside.
-fn cigar_read_pos(aln: &LongReadAlignment, g: u32) -> Option<usize> {
-    let (mut q, mut r) = (0usize, aln.start);
-    for &w in &aln.cigar {
-        let len = w >> 4;
-        match w & 0xF {
-            CIGAR_OP_M if g < r + len => return g.checked_sub(r).map(|d| q + d as usize),
-            CIGAR_OP_M => (q, r) = (q + len as usize, r + len),
-            CIGAR_OP_S | CIGAR_OP_I => q += len as usize,
-            CIGAR_OP_D | CIGAR_OP_N => r += len,
-            _ => {}
+/// Monotonic `O(|CIGAR|)` cursor mapping sorted reference positions `g` to read offsets (`#412`).
+struct CigarCursor<'a> {
+    cigar: &'a [u32],
+    start: u32,
+    idx: usize,
+    q: usize,
+    r: u32,
+}
+
+impl<'a> CigarCursor<'a> {
+    fn new(aln: &'a LongReadAlignment) -> Self {
+        Self {
+            cigar: &aln.cigar,
+            start: aln.start,
+            idx: 0,
+            q: 0,
+            r: aln.start,
         }
     }
-    None
+
+    fn read_pos(&mut self, g: u32) -> Option<usize> {
+        if g < self.r {
+            if g < self.start {
+                return None;
+            }
+            (self.idx, self.q, self.r) = (0, 0, self.start);
+        }
+        while let Some(&w) = self.cigar.get(self.idx) {
+            let len = w >> 4;
+            match w & 0xF {
+                CIGAR_OP_M if g < self.r + len => return Some(self.q + (g - self.r) as usize),
+                CIGAR_OP_M => {
+                    self.q += len as usize;
+                    self.r += len;
+                }
+                CIGAR_OP_S | CIGAR_OP_I => self.q += len as usize,
+                CIGAR_OP_D | CIGAR_OP_N if g < self.r + len => return None,
+                CIGAR_OP_D | CIGAR_OP_N => self.r += len,
+                _ => {}
+            }
+            self.idx += 1;
+        }
+        None
+    }
 }
 
 /// Call `emit(site index, is_alt)` for every callable site of `cand_sites` (sorted by position)
@@ -105,6 +138,7 @@ pub(crate) fn probe_read_at_candidates(
     emit: &mut dyn FnMut(usize, bool),
 ) {
     let (mut q_est, n_spans) = (aln.q_start as usize, aln.spans.len());
+    let mut cursor = CigarCursor::new(aln);
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0);
         let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
@@ -129,8 +163,12 @@ pub(crate) fn probe_read_at_candidates(
                 continue;
             }
             let qc = q_start + (s.pos - sp.start) as usize;
-            if let Some((a, dq)) = probe_site(chr, seq, aln, (s, qc.saturating_add_signed(q_drift)))
-            {
+            if let Some((a, dq)) = probe_site(
+                chr,
+                seq,
+                &mut cursor,
+                (s, qc.saturating_add_signed(q_drift)),
+            ) {
                 q_drift += [0, dq][usize::from(long)];
                 if s.callable {
                     emit(i, a);
@@ -146,14 +184,14 @@ pub(crate) fn probe_read_at_candidates(
 fn probe_site(
     chr: &IndexedChrom,
     seq: &[u8],
-    aln: &LongReadAlignment,
+    cursor: &mut CigarCursor<'_>,
     (s, q_center): (&CandSite, usize),
 ) -> Option<(bool, isize)> {
     let (g, radius, mm) = (s.pos as usize, usize::from(s.radius), usize::from(s.near));
-    if radius >= PROBE_RADIUS || aln.cigar.is_empty() {
+    if radius >= PROBE_RADIUS || cursor.cigar.is_empty() {
         return probe_9mer_allele(&chr.ref_seq, seq, (g, q_center), (s.alt, mm, radius));
     }
-    let q = cigar_read_pos(aln, s.pos)?;
+    let q = cursor.read_pos(s.pos)?;
     let (alt, dq) = probe_9mer_allele(&chr.ref_seq, seq, (g, q), (s.alt, mm, radius))?;
     Some((alt, q.cast_signed() + dq - q_center.cast_signed()))
 }
@@ -260,4 +298,51 @@ pub(crate) fn probe_9mer_allele(
         }
     }
     best.map(|(_, hit)| hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner_long_cigar::encode_cigar_op;
+
+    fn linear_read_pos(aln: &LongReadAlignment, g: u32) -> Option<usize> {
+        let (mut q, mut r) = (0usize, aln.start);
+        for &w in &aln.cigar {
+            let len = w >> 4;
+            match w & 0xF {
+                CIGAR_OP_M if g < r + len => return g.checked_sub(r).map(|d| q + d as usize),
+                CIGAR_OP_M => (q, r) = (q + len as usize, r + len),
+                CIGAR_OP_S | CIGAR_OP_I => q += len as usize,
+                CIGAR_OP_D | CIGAR_OP_N => r += len,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn cigar_cursor_matches_linear_scan_monotonically() {
+        let aln = LongReadAlignment {
+            start: 100,
+            cigar: [
+                (5, CIGAR_OP_S),
+                (20, CIGAR_OP_M),
+                (3, CIGAR_OP_I),
+                (10, CIGAR_OP_M),
+                (4, CIGAR_OP_D),
+                (15, CIGAR_OP_M),
+                (50, CIGAR_OP_N),
+                (25, CIGAR_OP_M),
+            ]
+            .map(|(l, o)| encode_cigar_op(l, o))
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut cursor = CigarCursor::new(&aln);
+        for g in 95..=240 {
+            assert_eq!(cursor.read_pos(g), linear_read_pos(&aln, g), "g={g}");
+            // Repeated query at same position stays exact.
+            assert_eq!(cursor.read_pos(g), linear_read_pos(&aln, g), "rep g={g}");
+        }
+    }
 }

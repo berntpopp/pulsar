@@ -90,24 +90,23 @@ fn scan_one_read_indels<R: ReadSeqs + ?Sized>(
 
 const MAX_LR_INDEL_LEN: usize = 15;
 const END_MARGIN_BP: usize = 8;
-/// Minimum clean `M` flank on each side of a CIGAR indel (`#381`) so misaligned/chimeric segments
-/// emitting dense `I`/`D` runs (`1M2I3M1D...`) cannot flood the indel pileup.
+/// Minimum clean `M` flank on each side of a CIGAR indel (`#381`, shared with `AlleleSite`).
 pub(crate) const MIN_FLANK_M: usize = 10;
+/// ONT-only CIGAR indel flank length (`ID-08`); combined mismatches across both flanks `<= 2`.
+const ONT_MIN_FLANK_M: usize = 7;
 
 /// Mismatches allowed in each [`MIN_FLANK_M`] flank: 1 on `HiFi`, 2 on ONT.
 pub(crate) const fn max_flank_mismatches(cfg: &PhasingConfig) -> usize {
     if cfg.allow_homopolymer_indels { 1 } else { 2 }
 }
 
-/// Mismatches of the [`MIN_FLANK_M`] bases from reference `g` and read `q`; `None` out of bounds.
-pub(crate) fn flank_mismatches(
+/// Mismatches of `flank` bases from reference `g` and read `q`; `None` out of bounds.
+fn flank_mismatches(
     (ref_seq, seq): (&[u8], &[u8]),
     (g, q): (usize, usize),
+    flank: usize,
 ) -> Option<usize> {
-    let (a, b) = (
-        seq.get(q..q + MIN_FLANK_M)?,
-        ref_seq.get(g..g + MIN_FLANK_M)?,
-    );
+    let (a, b) = (seq.get(q..q + flank)?, ref_seq.get(g..g + flank)?);
     Some(
         a.iter()
             .zip(b)
@@ -174,7 +173,6 @@ fn try_cigar_indel(
     let q_lo = (aln.q_start as usize).saturating_add(END_MARGIN_BP);
     let q_hi = (aln.q_end as usize).saturating_sub(END_MARGIN_BP);
     let in_q = q_idx >= q_lo && q_idx + if is_ins { len } else { 0 } <= q_hi;
-    let max_mm = max_flank_mismatches(cfg);
     if !(1..=MAX_LR_INDEL_LEN).contains(&len)
         || !in_q
         || is_near_lr_sj(aln, g_pos, cfg.sj_margin)
@@ -183,7 +181,7 @@ fn try_cigar_indel(
             op_i,
             (&chr.ref_seq, seq),
             (g_pos, q_idx, len, is_ins),
-            max_mm,
+            cfg.allow_homopolymer_indels,
         )
     {
         return None;
@@ -284,17 +282,22 @@ pub(crate) fn mask_indel_adjacent_snps(
     }
 }
 
-/// Verify both sides of a CIGAR `I`/`D` are clean `M` runs (`>= MIN_FLANK_M` bp, `<= max_mm`
-/// mismatches per flank) so misaligned isoform/chimera segments cannot emit false indel clusters.
+/// Verify both sides of a CIGAR `I`/`D` are clean `M` runs: `>= 10 bp` (`<= 1` mm/side) on `HiFi`,
+/// `>= 7 bp` (`left_mm + right_mm <= 2`) on ONT (`ID-08`; keeps shared [`MIN_FLANK_M`] at `10`).
 fn has_clean_indel_flanks(
     cigar: &[u32],
     op_i: usize,
     (ref_seq, seq): (&[u8], &[u8]),
     (g_pos, q_idx, len, is_ins): (usize, usize, usize, bool),
-    max_mm: usize,
+    is_hifi: bool,
 ) -> bool {
+    let min_flank = if is_hifi {
+        MIN_FLANK_M
+    } else {
+        ONT_MIN_FLANK_M
+    };
     let is_long_m = |w: Option<&u32>| {
-        w.is_some_and(|&x| (x & 0xF) == CIGAR_OP_M && ((x >> 4) as usize) >= MIN_FLANK_M)
+        w.is_some_and(|&x| (x & 0xF) == CIGAR_OP_M && ((x >> 4) as usize) >= min_flank)
     };
     if op_i == 0 || !is_long_m(cigar.get(op_i - 1)) || !is_long_m(cigar.get(op_i + 1)) {
         return false;
@@ -304,11 +307,24 @@ fn has_clean_indel_flanks(
     } else {
         (q_idx, g_pos + len)
     };
-    if q_idx < MIN_FLANK_M || g_pos < MIN_FLANK_M {
+    if q_idx < min_flank || g_pos < min_flank {
         return false;
     }
-    let clean = |at| flank_mismatches((ref_seq, seq), at).is_some_and(|m| m <= max_mm);
-    clean((g_pos - MIN_FLANK_M, q_idx - MIN_FLANK_M)) && clean((right_g, right_q))
+    let (Some(l_mm), Some(r_mm)) = (
+        flank_mismatches(
+            (ref_seq, seq),
+            (g_pos - min_flank, q_idx - min_flank),
+            min_flank,
+        ),
+        flank_mismatches((ref_seq, seq), (right_g, right_q), min_flank),
+    ) else {
+        return false;
+    };
+    if is_hifi {
+        l_mm <= 1 && r_mm <= 1
+    } else {
+        l_mm + r_mm <= 2
+    }
 }
 
 fn is_near_lr_sj(aln: &LongReadAlignment, g_pos: usize, sj_margin: u32) -> bool {
@@ -499,5 +515,71 @@ mod tests {
             ),
             (1, Some(101), Some(101), VariantClass::RnaEditAtoI)
         );
+    }
+
+    /// ID-08: ONT-only `min_flank_m = 7` with `left_mm + right_mm <= 2`, leaving shared
+    /// `MIN_FLANK_M == 10` untouched for `AlleleSite` and `HiFi`.
+    #[test]
+    fn id08_ont_only_min_flank_7_and_combined_mm_cap() {
+        assert_eq!(MIN_FLANK_M, 10);
+        let ref_seq: Vec<u8> = (0..100).map(|i| b"ACGT"[i & 3]).collect();
+        let chr = IndexedChrom {
+            ref_seq: ref_seq.clone(),
+            ..IndexedChrom::default()
+        };
+        let (ont, hifi) = (
+            PhasingConfig::default(),
+            PhasingConfig {
+                allow_homopolymer_indels: true,
+                ..PhasingConfig::default()
+            },
+        );
+        // Exact 7M flanks around 2D: 42M 1I 7M 2D 7M 1D 40M (ref=99, q=97).
+        let seq_clean = [
+            &ref_seq[..42],
+            &b"A"[..],
+            &ref_seq[42..49],
+            &ref_seq[51..58],
+            &ref_seq[59..99],
+        ]
+        .concat();
+        let mut aln = LongReadAlignment {
+            end: 99,
+            q_end: u32::try_from(seq_clean.len()).unwrap_or(0),
+            mapq: 60,
+            spans: vec![AlignedSpan::new(0, 99, 96)],
+            cigar: [
+                (42, CIGAR_OP_M),
+                (1, CIGAR_OP_I),
+                (7, CIGAR_OP_M),
+                (2, CIGAR_OP_D),
+                (7, CIGAR_OP_M),
+                (1, CIGAR_OP_D),
+                (40, CIGAR_OP_M),
+            ]
+            .map(|(l, o)| encode_cigar_op(l, o))
+            .to_vec(),
+            ..Default::default()
+        };
+        let flip = |b: u8| if b == b'A' { b'C' } else { b'A' };
+        let has_2bp_del = |s: &[u8], a: &LongReadAlignment, cfg: &PhasingConfig| {
+            let mut out = ReadScan::default();
+            scan_read_cigar_indels(&chr, s, a, (SpliceStrand::Forward, cfg), &mut out);
+            out.hits.iter().any(|(k, _)| k.ref_allele.len() == 3)
+        };
+        let mut seq_mm = seq_clean.clone();
+        (seq_mm[44], seq_mm[51]) = (flip(seq_mm[44]), flip(seq_mm[51]));
+        assert!(has_2bp_del(&seq_mm, &aln, &ont));
+        assert!(!has_2bp_del(&seq_mm, &aln, &hifi));
+        seq_mm[45] = flip(seq_mm[45]);
+        assert!(!has_2bp_del(&seq_mm, &aln, &ont));
+        aln.cigar[2] = encode_cigar_op(6, CIGAR_OP_M);
+        assert!(!has_clean_indel_flanks(
+            &aln.cigar,
+            3,
+            (&ref_seq, &seq_clean),
+            (49, 50, 2, false),
+            false
+        ));
     }
 }

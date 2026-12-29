@@ -191,29 +191,7 @@ pub(crate) fn drop_unsupported_terminal_exons(
     }
     let bad_terminal = |sp_idx: usize, j_idx: usize| -> bool {
         let (m_bases, _q, ed) = stats[sp_idx];
-        if m_bases == 0 {
-            return true;
-        }
-        let junc = aln.junctions[j_idx];
-        if is_annotated_intron(chr, junc.donor_pos, junc.acceptor_pos) {
-            return false;
-        }
-        let (donor, acc) = (junc.donor_pos as usize, junc.acceptor_pos as usize);
-        let canon = acc >= 2
-            && donor + 2 <= chr.ref_seq.len()
-            && acc <= chr.ref_seq.len()
-            && classify_intron_motif(
-                chr.ref_seq[donor],
-                chr.ref_seq[donor + 1],
-                chr.ref_seq[acc - 2],
-                chr.ref_seq[acc - 1],
-            )
-            .1;
-        if canon {
-            ed.saturating_mul(3) > m_bases.saturating_add(ed) || (m_bases < 8 && ed >= 2)
-        } else {
-            m_bases < 15 || ed.saturating_mul(4) > m_bases.saturating_add(ed)
-        }
+        is_bad_terminal_exon(chr, aln.junctions[j_idx], m_bases, ed)
     };
     let (mut lo, mut hi, mut trim_l, mut trim_r) = (0usize, n_spans, 0u32, 0u32);
     while lo + 1 < hi && bad_terminal(lo, lo) {
@@ -234,6 +212,40 @@ pub(crate) fn drop_unsupported_terminal_exons(
     aln.q_start = aln.q_start.saturating_add(trim_l);
     aln.q_end = aln.q_end.saturating_sub(trim_r).max(aln.q_start);
     true
+}
+
+fn is_bad_terminal_exon(
+    chr: &IndexedChrom,
+    junc: CandidateJunction,
+    m_bases: u32,
+    ed: u32,
+) -> bool {
+    if m_bases == 0 {
+        return true;
+    }
+    if is_annotated_intron(chr, junc.donor_pos, junc.acceptor_pos) {
+        return false;
+    }
+    let (donor, acc) = (junc.donor_pos as usize, junc.acceptor_pos as usize);
+    let canon = acc >= 2
+        && donor + 2 <= chr.ref_seq.len()
+        && acc <= chr.ref_seq.len()
+        && classify_intron_motif(
+            chr.ref_seq[donor],
+            chr.ref_seq[donor + 1],
+            chr.ref_seq[acc - 2],
+            chr.ref_seq[acc - 1],
+        )
+        .1;
+    let has_ann_end = has_annotated_site(&chr.annotated_donors, junc.donor_pos)
+        || has_annotated_site(&chr.annotated_acceptors, junc.acceptor_pos);
+    if canon {
+        ed.saturating_mul(3) > m_bases.saturating_add(ed)
+            || (m_bases < 8 && ed >= 2)
+            || (m_bases < 35 && !has_ann_end && (m_bases < 20 || ed >= 1))
+    } else {
+        m_bases < 35 || ed.saturating_mul(4) > m_bases.saturating_add(ed)
+    }
 }
 
 fn has_zero_m_terminal_span(cigar: &[u32]) -> bool {
@@ -285,12 +297,16 @@ pub(crate) fn snap_junctions_to_annotation(
         if d2 <= s0 || a2 >= e1 {
             continue;
         }
+        let (d0, a0) = (aln.spans[k].end, aln.spans[k + 1].start);
+        // +6 per newly-annotated splice site: rescues 1-mm shifts while preserving 3-bp NAGNAG.
+        let newly_ann = i32::from(!has_annotated_site(&chr.annotated_donors, d0))
+            + i32::from(!has_annotated_site(&chr.annotated_acceptors, a0));
         let mut trial = aln.clone();
         resize_span(&mut trial.spans[k], s0, d2);
         resize_span(&mut trial.spans[k + 1], a2, e1);
         trial.junctions[k] = CandidateJunction::new(d2, a2, 0, 0, st);
         populate_long_alignment_cigar(&chr.ref_seq, oriented, &mut trial);
-        if trial.dp_score >= aln.dp_score {
+        if trial.dp_score + 6 * newly_ann >= aln.dp_score {
             *aln = trial;
             changed = true;
         }
@@ -381,13 +397,15 @@ fn best_annotated_internal_replacement(
     best
 }
 
+fn has_annotated_site(sites: &[(u32, u32, SpliceStrand)], pos: u32) -> bool {
+    sites[sites.partition_point(|&(x, _, _)| x < pos)..]
+        .first()
+        .is_some_and(|&(x, _, _)| x == pos)
+}
+
 fn is_annotated_exon(chr: &IndexedChrom, sp: AlignedSpan) -> bool {
-    let has = |sites: &[(u32, u32, SpliceStrand)], pos: u32| {
-        sites[sites.partition_point(|&(x, _, _)| x < pos)..]
-            .first()
-            .is_some_and(|&(x, _, _)| x == pos)
-    };
-    has(&chr.annotated_acceptors, sp.start) && has(&chr.annotated_donors, sp.end)
+    has_annotated_site(&chr.annotated_acceptors, sp.start)
+        && has_annotated_site(&chr.annotated_donors, sp.end)
 }
 
 type SnapHit = (u32, u32, SpliceStrand);
@@ -436,250 +454,5 @@ fn intron_flank_deletions(cigar: &[u32]) -> Vec<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner_long_cigar::encode_cigar_op;
-    use crate::splicing::SpliceStrand;
-
-    #[test]
-    fn all_deletion_internal_exon_is_dropped_and_introns_merged() {
-        let st = SpliceStrand::Forward;
-        let mut aln = LongReadAlignment {
-            spans: vec![
-                AlignedSpan::new(1_000, 1_100, 100),
-                AlignedSpan::new(5_000, 5_011, 0),
-                AlignedSpan::new(9_000, 9_100, 100),
-            ],
-            junctions: vec![
-                CandidateJunction::new(1_100, 5_000, 100, 0, st),
-                CandidateJunction::new(5_011, 9_000, 0, 100, st),
-            ],
-            ..LongReadAlignment::default()
-        };
-        let ops = [
-            (100, CIGAR_OP_M),
-            (3_900, CIGAR_OP_N),
-            (11, CIGAR_OP_D),
-            (3_989, CIGAR_OP_N),
-            (100, CIGAR_OP_M),
-        ];
-        aln.cigar = ops.iter().map(|&(l, o)| encode_cigar_op(l, o)).collect();
-        let kept = aln.clone();
-        let chr = IndexedChrom::default();
-        assert!(drop_unsupported_internal_exons(&chr, &mut aln));
-        assert_eq!((aln.spans.len(), aln.junctions.len()), (2, 1));
-        assert_eq!(
-            (aln.junctions[0].donor_pos, aln.junctions[0].acceptor_pos),
-            (1_100, 9_000)
-        );
-        // A supported 12-bp micro-exon (12 `M`) is kept.
-        let mut micro = kept;
-        micro.cigar[2] = encode_cigar_op(12, CIGAR_OP_M);
-        assert!(!drop_unsupported_internal_exons(&chr, &mut micro.clone()));
-        // An annotated 11-bp exon is kept even when the read aligns it poorly.
-        let st2 = SpliceStrand::Forward;
-        let ann = IndexedChrom {
-            annotated_donors: vec![(1_100, 5_000, st2), (5_011, 9_000, st2)],
-            annotated_acceptors: vec![(5_000, 1_100, st2), (9_000, 5_011, st2)],
-            ..IndexedChrom::default()
-        };
-        micro.cigar[2] = encode_cigar_op(11, CIGAR_OP_D);
-        assert!(!drop_unsupported_internal_exons(&ann, &mut micro));
-    }
-
-    #[test]
-    fn deletion_shifted_junction_snaps_to_annotated_intron() {
-        // Exon1 g[1000..1200], intron 1200..3000, exon2 g[3000..3200]; read = exact spliced copy.
-        let mut x = 0x2545_F491_4F6C_DD1Du64;
-        let g: Vec<u8> = (0..5_000)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                match x & 3 {
-                    0 => b'A',
-                    1 => b'C',
-                    2 => b'G',
-                    _ => b'T',
-                }
-            })
-            .collect();
-        let read = [&g[1000..1200], &g[3000..3200]].concat();
-        let st = SpliceStrand::Forward;
-        let chr = IndexedChrom {
-            ref_seq: g,
-            annotated_donors: vec![(1200, 3000, st)],
-            annotated_acceptors: vec![(3000, 1200, st)],
-            ..IndexedChrom::default()
-        };
-        // Chain placed the donor 6 bp late: exon1 over-extends into the intron.
-        let mut aln = LongReadAlignment {
-            spans: vec![
-                AlignedSpan::new(1000, 1206, 206),
-                AlignedSpan::new(3000, 3200, 200),
-            ],
-            junctions: vec![CandidateJunction::new(1206, 3000, 206, 200, st)],
-            q_end: 400,
-            ..LongReadAlignment::default()
-        };
-        populate_long_alignment_cigar(&chr.ref_seq, &read, &mut aln);
-        assert!(snap_junctions_to_annotation(&chr, &read, &mut aln));
-        let j = aln.junctions[0];
-        assert_eq!((j.donor_pos, j.acceptor_pos), (1200, 3000));
-        assert_eq!(
-            aln.cigar,
-            vec![
-                encode_cigar_op(200, CIGAR_OP_M),
-                encode_cigar_op(1800, CIGAR_OP_N),
-                encode_cigar_op(200, CIGAR_OP_M)
-            ]
-        );
-        // Already annotated: nothing to snap.
-        assert!(!snap_junctions_to_annotation(&chr, &read, &mut aln));
-    }
-
-    #[test]
-    fn zero_m_and_chimeric_terminal_exons_are_pruned() {
-        let mut ref_seq = vec![b'A'; 10_000];
-        for (i, b) in ref_seq.iter_mut().enumerate() {
-            *b = b"ACGT"[i & 3];
-        }
-        let read: Vec<u8> = ref_seq[1_000..1_106]
-            .iter()
-            .copied()
-            .chain(std::iter::repeat_n(b'A', 12))
-            .collect();
-        let st = SpliceStrand::Unknown;
-        let mut aln = LongReadAlignment {
-            start: 1_000,
-            end: 5_285,
-            q_start: 0,
-            q_end: 106,
-            spans: vec![
-                AlignedSpan::new(1_000, 1_111, 106),
-                AlignedSpan::new(5_278, 5_285, 0),
-            ],
-            junctions: vec![CandidateJunction::new(1_111, 5_278, 106, 0, st)],
-            cigar: vec![
-                encode_cigar_op(106, CIGAR_OP_M),
-                encode_cigar_op(5, CIGAR_OP_D),
-                encode_cigar_op(4_167, CIGAR_OP_N),
-                encode_cigar_op(7, CIGAR_OP_D),
-                encode_cigar_op(12, CIGAR_OP_S),
-            ],
-            ..LongReadAlignment::default()
-        };
-        let chr = IndexedChrom {
-            ref_seq: ref_seq.clone(),
-            ..IndexedChrom::default()
-        };
-        assert!(drop_unsupported_terminal_exons(&chr, &read, &mut aln));
-        assert_eq!((aln.spans.len(), aln.junctions.len()), (1, 0));
-        assert_eq!((aln.start, aln.end), (1_000, 1_111));
-    }
-
-    #[test]
-    fn chimeric_high_error_terminal_exon_is_pruned() {
-        let ref_seq: Vec<u8> = (0..10_000).map(|i| b"ACGT"[i & 3]).collect();
-        let chr = IndexedChrom {
-            ref_seq: ref_seq.clone(),
-            ..IndexedChrom::default()
-        };
-        let mut chim_read = ref_seq[1_000..1_100].to_vec();
-        chim_read.extend(
-            ref_seq[6_000..6_040]
-                .iter()
-                .map(|&b| if b == b'A' { b'T' } else { b'A' }),
-        );
-        let mut chim = LongReadAlignment {
-            start: 1_000,
-            end: 6_040,
-            q_start: 0,
-            q_end: 140,
-            spans: vec![
-                AlignedSpan::new(1_000, 1_100, 100),
-                AlignedSpan::new(6_000, 6_040, 20),
-            ],
-            junctions: vec![CandidateJunction::new(
-                1_100,
-                6_000,
-                100,
-                20,
-                SpliceStrand::Unknown,
-            )],
-            cigar: vec![
-                encode_cigar_op(100, CIGAR_OP_M),
-                encode_cigar_op(4_900, CIGAR_OP_N),
-                encode_cigar_op(40, CIGAR_OP_M),
-            ],
-            ..LongReadAlignment::default()
-        };
-        assert!(drop_unsupported_terminal_exons(&chr, &chim_read, &mut chim));
-        assert_eq!(
-            (chim.spans.len(), chim.junctions.len(), chim.q_end),
-            (1, 0, 100)
-        );
-    }
-
-    #[test]
-    fn dropped_mini_exon_strand_per_junction_snap_and_near_start_offset() {
-        let (mut g, mut x) = (vec![b'A'; 5_000], 0x517c_c1b7_2722_0a95u64);
-        for b in &mut g {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = b"ACGT"[(x & 3) as usize];
-        }
-        for (p, m) in [
-            (1100, &b"GT"[..]),
-            (2498, b"AG"),
-            (2700, b"GTCAGT"),
-            (3498, b"AG"),
-        ] {
-            g[p..p + m.len()].copy_from_slice(m);
-        }
-        let st = SpliceStrand::Forward;
-        let chr = IndexedChrom {
-            ref_seq: g.clone(),
-            annotated_donors: vec![(1100, 2500, st), (2700, 3500, st)],
-            annotated_acceptors: vec![(2500, 1100, st), (3500, 2700, st)],
-            ..IndexedChrom::default()
-        };
-        let sp = AlignedSpan::new;
-        let jc = CandidateJunction::new;
-        let mut drop_aln = LongReadAlignment {
-            spans: vec![sp(1000, 1100, 100), sp(1800, 1808, 0), sp(2500, 2600, 100)],
-            junctions: vec![
-                jc(1100, 1800, 100, 0, st),
-                jc(1808, 2500, 0, 100, SpliceStrand::Unknown),
-            ],
-            cigar: [(100, 0), (700, 3), (8, 2), (692, 3), (100, 0)]
-                .map(|(l, o)| encode_cigar_op(l, o))
-                .to_vec(),
-            ..Default::default()
-        };
-        assert!(drop_unsupported_internal_exons(&chr, &mut drop_aln));
-        assert_eq!(drop_aln.junctions[0].strand, st);
-        let read = [&g[900..1100], &g[2500..2704], &g[3500..3700]].concat();
-        let mut snap = LongReadAlignment {
-            spans: vec![sp(900, 1106, 206), sp(2500, 2704, 204), sp(3500, 3700, 200)],
-            junctions: vec![jc(1106, 2500, 206, 204, st), jc(2704, 3500, 204, 200, st)],
-            q_end: u32::try_from(read.len()).unwrap_or(0),
-            ..Default::default()
-        };
-        populate_long_alignment_cigar(&chr.ref_seq, &read, &mut snap);
-        assert!(snap_junctions_to_annotation(&chr, &read, &mut snap));
-        let js: Vec<_> = snap
-            .junctions
-            .iter()
-            .map(|j| (j.donor_pos, j.acceptor_pos))
-            .collect();
-        assert_eq!(js, [(1100, 2500), (2704, 3500)]);
-        let _ = crate::aligner_long_chain::find_exon_a_end_q_offset(
-            &g[..30],
-            b"CCCCCCCCCCCCCCCC",
-            &sp(0, 14, 14),
-            14,
-        );
-    }
-}
+#[path = "aligner_long_junc_tests.rs"]
+mod tests;

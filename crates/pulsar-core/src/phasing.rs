@@ -427,7 +427,12 @@ fn discover_chrom_candidates<R: ReadSeqs + ?Sized>(
                 (best_cnt, best_b) = (cnt, b);
             }
         }
-        if best_cnt >= cfg.min_alt_count && !is_homopolymer_flank(&chr.ref_seq, pos as usize) {
+        let hp_len = if cfg.allow_homopolymer_indels {
+            0
+        } else {
+            homopolymer_flank_len(&chr.ref_seq, pos as usize)
+        };
+        if best_cnt >= cfg.min_alt_count && hp_len < 5 {
             let low_st = !chr.annotated_donors.is_empty()
                 && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count;
             let st = if low_st || ctr.fwd_reads == ctr.rev_reads {
@@ -439,7 +444,9 @@ fn discover_chrom_candidates<R: ReadSeqs + ?Sized>(
             let alt = b"ACGT".iter().position(|&b| b == best_b).unwrap_or(0);
             let seen = f64::from(ctr.counts[alt] + ctr.pair_counts[alt]);
             let callable = seen >= MIN_CLEAN_READS * cfg.min_af * f64::from(coverage.at(pos));
-            out.push(CandSite::new((cid, pos, best_b, st), callable));
+            let mut cand = CandSite::new((cid, pos, best_b, st), callable);
+            cand.hp4_het_only = hp_len == 4;
+            out.push(cand);
         }
     }
     out.sort_unstable_by_key(|s| s.pos);
@@ -635,52 +642,33 @@ fn record_alt_obs(
     }
 }
 
-fn is_homopolymer_flank(ref_seq: &[u8], pos: usize) -> bool {
-    let (l_lo, r_hi) = (pos.saturating_sub(4), (pos + 5).min(ref_seq.len()));
-    let has_run = |s: &[u8]| {
-        s.windows(4)
-            .any(|w| w[1..].iter().all(|b| b.eq_ignore_ascii_case(&w[0])))
+/// Longest homopolymer run flanking `pos` (`>= 4 bp`), widened to `self_run` when `pos` extends
+/// that flank (so shifted-HP MNVs like `AAAAACAAAA -> AAAACAAAAA` hit `>= 5` on both sites, `#412`).
+fn homopolymer_flank_len(ref_seq: &[u8], pos: usize) -> usize {
+    let run_left = |end: usize, b: u8| {
+        ref_seq[..end]
+            .iter()
+            .rev()
+            .take_while(|c| c.eq_ignore_ascii_case(&b))
+            .count()
     };
-    has_run(&ref_seq[l_lo..pos]) || has_run(&ref_seq[(pos + 1).min(r_hi)..r_hi])
+    let run_right = |start: usize, b: u8| {
+        ref_seq[start..]
+            .iter()
+            .take_while(|c| c.eq_ignore_ascii_case(&b))
+            .count()
+    };
+    let l = pos.checked_sub(1).map_or(0, |p| run_left(pos, ref_seq[p]));
+    let r = ref_seq.get(pos + 1).map_or(0, |&b| run_right(pos + 1, b));
+    let flank = l.max(r);
+    if flank < 4 {
+        return 0;
+    }
+    let pb = ref_seq[pos];
+    let self_run = 1 + run_left(pos, pb) + run_right(pos + 1, pb);
+    flank.max(self_run)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner::{AlignConfig, IndexContig};
-    use crate::aligner_long::align_long_read;
-    use rand::{Rng, SeedableRng};
-    use rand_chacha::ChaCha8Rng;
-
-    /// LR-5: a base that 5 of 500 reads show is an error for this depth. It stays a candidate, as
-    /// a neighbour of others, but is not probed in every read; a base in 100 reads is.
-    #[test]
-    fn rare_bases_at_deep_loci_are_not_callable() {
-        let mut rng = ChaCha8Rng::seed_from_u64(5);
-        let seq: Vec<u8> = (0..4_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
-        let (het, error) = (1_500, 1_800);
-        let other = |b: u8| if b == b'A' { b'C' } else { b'A' };
-        let reads: Vec<Vec<u8>> = (0..500)
-            .map(|i| {
-                let mut read = seq[1_000..2_200].to_vec();
-                for (pos, every) in [(het, 5), (error, 100)] {
-                    if i % every == 0 {
-                        read[pos - 1_000] = other(seq[pos]);
-                    }
-                }
-                read
-            })
-            .collect();
-        let name = "chr1".into();
-        let index = VariantSplicedIndex::build(&[IndexContig { name, seq }], &[], &[]);
-        let alns = reads
-            .iter()
-            .map(|r| align_long_read(&index, r, &AlignConfig::default()))
-            .collect::<Vec<_>>();
-        let cfg = PhasingConfig::default();
-        let all = [(0..500).collect::<Vec<u32>>()];
-        let sites = discover_candidate_sites(&index, reads.as_slice(), &alns, &all, &cfg);
-        let sites: Vec<_> = sites.iter().map(|s| (s.pos as usize, s.callable)).collect();
-        assert_eq!(sites, [(het, true), (error, false)]);
-    }
-}
+#[path = "phasing_tests.rs"]
+mod tests;

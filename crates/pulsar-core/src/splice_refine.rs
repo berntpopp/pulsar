@@ -203,11 +203,7 @@ pub fn snap_noisy_long_junctions(
                     .take_while(|&&(c, d, _, _)| c == cid && d <= d_pos.saturating_add(15))
                     .filter(|&&(_, d, a, _)| (d, a) != (d_pos, a_pos) && dist(d, a) <= 10)
                     .min_by_key(|&&(_, d, a, _)| dist(d, a))
-                    && !should_keep_unsnapped(
-                        &chr.ref_seq,
-                        (d_pos, a_pos, j.strand, cnt),
-                        (c_don, c_acc, c_st),
-                    )
+                    && !should_keep_unsnapped(chr, d_pos, a_pos, cnt)
                     && j_idx + 1 < aln.spans.len()
                     && aln.spans[j_idx].end == d_pos
                     && aln.spans[j_idx + 1].start == a_pos
@@ -230,19 +226,20 @@ pub fn snap_noisy_long_junctions(
         .sum()
 }
 
-fn should_keep_unsnapped(
-    ref_seq: &[u8],
-    (d_pos, a_pos, orig_st, cnt): (u32, u32, SpliceStrand, u32),
-    (c_don, c_acc, c_st): (u32, u32, SpliceStrand),
-) -> bool {
-    let is_can = is_canonical_splice_motif(ref_seq, d_pos, a_pos);
-    if cnt >= 3 || (is_can && cnt >= 2) {
-        return true;
-    }
-    let dist = c_don.abs_diff(d_pos) + c_acc.abs_diff(a_pos);
-    let own_pwm = score_splice_motif_pwm(ref_seq, d_pos, a_pos, orig_st);
-    let strong_pwm = score_splice_motif_pwm(ref_seq, c_don, c_acc, c_st);
-    is_can && (3..=15).contains(&dist) && own_pwm > 0.0 && own_pwm + 4.0 >= strong_pwm
+fn is_annotated_junc(chr: &IndexedChrom, d: u32, a: u32) -> bool {
+    let lo = chr.annotated_donors.partition_point(|&(x, _, _)| x < d);
+    chr.annotated_donors[lo..]
+        .iter()
+        .take_while(|&&(x, _, _)| x == d)
+        .any(|&(_, acc, _)| acc == a)
+}
+
+/// Keep annotated junctions and multi-read (`cnt >= 2` canonical, `>= 3` non-canonical) sites
+/// unsnapped without `+100`-inflated consensus ratios (`ID-08`), preserving real 3-bp NAGNAGs.
+fn should_keep_unsnapped(chr: &IndexedChrom, d_pos: u32, a_pos: u32, cnt: u32) -> bool {
+    is_annotated_junc(chr, d_pos, a_pos)
+        || cnt >= 3
+        || (cnt >= 2 && is_canonical_splice_motif(&chr.ref_seq, d_pos, a_pos))
 }
 
 type JuncCountMap = FxHashMap<(u8, u32, u32), (u32, SpliceStrand)>;
@@ -264,17 +261,7 @@ fn build_consensus_junctions(
     index: &VariantSplicedIndex,
     alignments: &[Option<LongReadAlignment>],
 ) -> (JuncCountMap, Vec<(u8, u32, u32, SpliceStrand)>) {
-    let mut junc_counts = count_cohort_junctions(alignments);
-    let observed_keys: Vec<(u8, u32)> = junc_counts.keys().map(|&(c, d, _)| (c, d)).collect();
-    for (cid, d_pos) in observed_keys {
-        if let Some(chr) = index.chroms.get(usize::from(cid)) {
-            let (lo, hi) = (d_pos.saturating_sub(15), d_pos.saturating_add(15));
-            let s = chr.annotated_donors.partition_point(|&(d, _, _)| d < lo);
-            for &(don, acc, strand) in chr.annotated_donors[s..].iter().take_while(|d| d.0 <= hi) {
-                junc_counts.entry((cid, don, acc)).or_insert((0, strand)).0 += 100;
-            }
-        }
-    }
+    let junc_counts = count_cohort_junctions(alignments);
     let mut consensus: Vec<_> = junc_counts
         .iter()
         .filter_map(|(&(cid, don, acc), &(cnt, st))| {
@@ -283,7 +270,23 @@ fn build_consensus_junctions(
                 .then_some((cid, don, acc, st))
         })
         .collect();
-    consensus.sort_unstable_by_key(|&(c, d, a, _)| (c, d, a));
+    for &(cid, d_pos, _) in junc_counts.keys() {
+        if let Some(chr) = index.chroms.get(usize::from(cid)) {
+            let (lo, hi) = (d_pos.saturating_sub(15), d_pos.saturating_add(15));
+            let s = chr.annotated_donors.partition_point(|&(d, _, _)| d < lo);
+            for &(don, acc, strand) in chr.annotated_donors[s..].iter().take_while(|d| d.0 <= hi) {
+                consensus.push((cid, don, acc, strand));
+            }
+        }
+    }
+    let st_ord = |st: SpliceStrand| match st {
+        SpliceStrand::Forward => 0u8,
+        SpliceStrand::Reverse => 1,
+        SpliceStrand::NonCanonical => 2,
+        SpliceStrand::Unknown => 3,
+    };
+    consensus.sort_unstable_by_key(|&(c, d, a, st)| (c, d, a, st_ord(st)));
+    consensus.dedup_by_key(|&mut (c, d, a, _)| (c, d, a));
     (junc_counts, consensus)
 }
 
@@ -413,6 +416,13 @@ fn rescue_deferred_softclips_long_store<R: ReadSeqs + ?Sized>(
     let junc_counts = count_cohort_junctions(alignments);
     let (mut novel_donors, mut novel_acceptors) = (PartnerMap::default(), PartnerMap::default());
     for (&(cid, don, acc), &(cnt, st)) in &junc_counts {
+        let ann = index
+            .chroms
+            .get(usize::from(cid))
+            .is_some_and(|chr| is_annotated_junc(chr, don, acc));
+        if cnt < 2 && !ann {
+            continue;
+        }
         novel_donors
             .entry((cid, don))
             .or_default()
@@ -531,3 +541,100 @@ pub(crate) fn aln_query_bounds(aln: &LongReadAlignment, seq_len: usize) -> (usiz
 #[cfg(test)]
 #[path = "splice_refine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod id08_tests {
+    use super::*;
+    use crate::aligner::{IndexContig, IndexTranscript};
+
+    fn make_chr_idx(exons: Vec<(u32, u32)>) -> (VariantSplicedIndex, Vec<u8>) {
+        let mut x = 0x0808_2026_1234_5678u64;
+        let mut r: Vec<u8> = (0..6_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x & 3) as usize]
+            })
+            .collect();
+        r[1_200..1_202].copy_from_slice(b"GT");
+        r[1_204..1_206].copy_from_slice(b"GT");
+        r[3_998..4_000].copy_from_slice(b"AG");
+        r[4_001..4_003].copy_from_slice(b"AG"); // 3-bp NAGNAG acceptor at 4003
+        let tx = [IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons,
+        }];
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: r.clone(),
+            }],
+            &[],
+            &tx,
+        );
+        (idx, r)
+    }
+
+    /// ID-08: `cnt >= 2` canonical NAGNAG stays unsnapped (no `+100`-inflated consensus wipeout),
+    /// while a `cnt == 1` unannotated canonical shift snaps onto the annotated intron; deferred
+    /// soft-clip rescue requires `cnt >= 2 || annotated`.
+    #[test]
+    fn id08_cnt2_or_annotated_snapping_and_softclip_rescue() {
+        let (idx, r) = make_chr_idx(vec![(1_000, 1_200), (4_000, 4_200)]);
+        let mk = |d: u32, a: u32| LongReadAlignment {
+            start: 1_000,
+            end: 4_200,
+            q_end: 400,
+            spans: vec![
+                AlignedSpan::new(1_000, d, 200),
+                AlignedSpan::new(a, 4_200, 200),
+            ],
+            junctions: vec![CandidateJunction::new(
+                d,
+                a,
+                200,
+                200,
+                SpliceStrand::Forward,
+            )],
+            ..Default::default()
+        };
+        let mut alns = vec![
+            Some(mk(1_200, 4_003)),
+            Some(mk(1_200, 4_003)),
+            Some(mk(1_204, 4_000)),
+        ];
+        assert_eq!(snap_noisy_long_junctions(&idx, &mut alns), 1);
+        let juncs: Vec<_> = alns
+            .iter()
+            .flatten()
+            .map(|a| (a.junctions[0].donor_pos, a.junctions[0].acceptor_pos))
+            .collect();
+        assert_eq!(juncs, [(1_200, 4_003), (1_200, 4_003), (1_200, 4_000)]);
+
+        let mk_clip = |end: u32| LongReadAlignment {
+            start: 1_000,
+            end,
+            q_end: end - 1_000,
+            spans: vec![AlignedSpan::new(
+                1_000,
+                end,
+                u16::try_from(end - 1_000).unwrap_or(u16::MAX),
+            )],
+            ..Default::default()
+        };
+        let run_clip = |partners: &[LongReadAlignment], end: u32| {
+            let mut reads: Vec<Vec<u8>> = (0..partners.len())
+                .map(|_| r[1_000..1_400].to_vec())
+                .collect();
+            reads.push([&r[1_000..end as usize], &r[4_000..4_012]].concat());
+            let mut v: Vec<_> = partners.iter().cloned().map(Some).collect();
+            v.push(Some(mk_clip(end)));
+            rescue_deferred_softclips_long_store(&idx, reads.as_slice(), &mut v)
+        };
+        assert_eq!(run_clip(&[mk(1_204, 4_000)], 1_204), 0); // cnt=1 unannotated -> skip
+        assert_eq!(run_clip(&[mk(1_204, 4_000), mk(1_204, 4_000)], 1_204), 1); // cnt=2 -> rescue
+        assert_eq!(run_clip(&[mk(1_200, 4_000)], 1_200), 1); // cnt=1 annotated -> rescue
+    }
+}
