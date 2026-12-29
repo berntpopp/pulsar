@@ -187,3 +187,66 @@ fn lr_bam_handles_long_cigar_lowercase_wide_tags_and_0x800_coordinate_order() ->
     assert_samtools_lr_edge(&dir.join("lr_8192.bam"))?;
     std::fs::remove_dir_all(&dir)
 }
+
+/// Regression test for `SAMv1` §4.2.2: `0x800` / `l_seq == 0` record with `> 65,535` CIGAR ops
+/// must emit 2-op `0S<reflen>N` dummy CIGAR + `CG:B,I` so `htslib` unpacks the real CIGAR.
+#[test]
+fn lr_bam_supp_long_cigar_unpacks_cleanly_with_empty_seq() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pulsar_lrbam_suppcg_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let contigs = test_contigs();
+    let names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
+    let primary = LongReadAlignment {
+        chrom_id: 1,
+        start: 50_000,
+        end: 50_040,
+        mapq: 60,
+        cigar: vec![encode_cigar_op(40, 0)],
+        spans: vec![AlignedSpan::new(50_000, 50_040, 40)],
+        ..LongReadAlignment::default()
+    };
+    let big_cig_str = "1M1D".repeat(33_000); // 66,000 CIGAR ops, 66,000 ref bp
+    let sa_tag = format!("SA:Z:chr1,1001,+,{big_cig_str},55,0;");
+    let bam = dir.join("supp_cg.bam");
+    let mut w =
+        LongSortingBamWriter::create(&bam, &contigs, (None, None), DEFAULT_LONG_SPILL_BYTES)
+            .map_err(io::Error::other)?
+            .with_bai(true);
+    let cids = w.contig_ids().clone();
+    let mut rec = Vec::new();
+    let ks = encode_long_supp_record(
+        &mut rec,
+        ("r_suppcg", &primary, &sa_tag),
+        (&names, &cids),
+        None,
+        0,
+    )?
+    .expect("valid supplementary record");
+    w.push_encoded(ks, &rec)?;
+    w.finish()?;
+    if Command::new("samtools").arg("--version").output().is_ok() {
+        assert!(
+            Command::new("samtools")
+                .args(["quickcheck"])
+                .arg(&bam)
+                .status()?
+                .success()
+        );
+        let out = Command::new("samtools").args(["view"]).arg(&bam).output()?;
+        assert!(out.status.success());
+        let line = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            line.starts_with("r_suppcg\t2048\tchr1\t1001\t55\t1M1D1M1D"),
+            "{line}"
+        );
+        assert!(line.contains(&big_cig_str), "full 66,000-op CIGAR restored");
+        assert!(!line.contains("CG:B"), "htslib consumed CG:B,I cleanly");
+        let reg = Command::new("samtools")
+            .args(["view"])
+            .arg(&bam)
+            .arg("chr1:60000-65000")
+            .output()?;
+        assert!(reg.status.success() && String::from_utf8_lossy(&reg.stdout).contains("r_suppcg"));
+    }
+    std::fs::remove_dir_all(&dir)
+}

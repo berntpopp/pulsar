@@ -247,12 +247,8 @@ pub fn encode_long_primary_record(
     let flag = (u16::from(a.is_rc) << 4) | (u16::from(a.is_secondary) << 8);
     let pos = i32::try_from(a.start).map_err(io::Error::other)?;
     let long_cigar = a.cigar.len() > usize::from(u16::MAX);
-    let mut dummy = [0u32; 2];
-    let cigar_slice = if long_cigar {
-        dummy_cigar_slice(&mut dummy, l_seq, rlen)
-    } else {
-        &a.cigar
-    };
+    let dummy = dummy_cigar(l_seq, rlen);
+    let cigar_slice = if long_cigar { &dummy[..] } else { &a.cigar };
     let mut aux = Vec::with_capacity(64 + usize::from(long_cigar) * (a.cigar.len() * 4 + 8));
     append_long_aux_tags(&mut aux, a, sa_tag, rg_id);
     if long_cigar {
@@ -298,12 +294,8 @@ pub fn encode_long_supp_record(
     let bin = bam_reg2bin(pos_0b, pos_0b.saturating_add(rlen.max(1)));
     let flag = 0x0800u16 | (u16::from(strand_b == "-") << 4);
     let long_cigar = cigar_b.len() > usize::from(u16::MAX);
-    let mut dummy = [0u32; 2];
-    let cigar_slice = if long_cigar {
-        dummy_cigar_slice(&mut dummy, 0, rlen)
-    } else {
-        &cigar_b
-    };
+    let dummy = dummy_cigar(0, rlen);
+    let cigar_slice = if long_cigar { &dummy[..] } else { &cigar_b };
     let rname_p = contig_names
         .get(usize::from(primary.chrom_id))
         .copied()
@@ -330,17 +322,8 @@ pub fn encode_long_supp_record(
     Ok(Some((tid_b, pos_0b, read_idx, true)))
 }
 
-fn dummy_cigar_slice(buf: &mut [u32; 2], l_seq: u32, ref_len: u32) -> &[u32] {
-    let mut n = 0;
-    if l_seq > 0 {
-        buf[n] = encode_cigar_op(l_seq, 4); // kS
-        n += 1;
-    }
-    if ref_len > 0 {
-        buf[n] = encode_cigar_op(ref_len, 3); // <reflen>N
-        n += 1;
-    }
-    &buf[..n]
+const fn dummy_cigar(l_seq: u32, ref_len: u32) -> [u32; 2] {
+    [encode_cigar_op(l_seq, 4), encode_cigar_op(ref_len, 3)]
 }
 
 fn append_cg_tag(aux: &mut Vec<u8>, cigar: &[u32]) -> io::Result<()> {
