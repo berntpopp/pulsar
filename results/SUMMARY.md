@@ -1,6 +1,6 @@
 # PULSAR — Generated Benchmark Results Summary
 
-> Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (or `results/ro-crate-metadata.json` when gitignored `results/raw/` is absent). Never hand-edit.
+> Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (with historical `v0.12.0` rows backfilled from `results/ro-crate-metadata.json`). Never hand-edit.
 
 ## Current release (`v0.26.0`, `65784e3`) — `slurm-hpc` Cascadelake Verification Summary
 
@@ -15,7 +15,7 @@ Full tables, comparator metrics (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-
 
 ## Historical (`v0.12.0`, `f34e0e08808f`)
 
-> Archived `v0.12.0` (`f34e0e08808f`) baseline suite runs; paths are kept stable for provenance links.
+> Archived `v0.12.0` (`f34e0e08808f`) and non-current-release suite runs; paths are kept stable for provenance links.
 
 | Suite / Hypothesis | Gate Verdict | Git SHA | Dirty Tree | Binary SHA-256 | Config SHA-256 | Host / Node |
 |---|---|---|---|---|---|---|

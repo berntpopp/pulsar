@@ -17,7 +17,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-HISTORICAL_SHAS = frozenset({"f34e0e08808f"})
+LEGACY_V012_SHA = "f34e0e08808f"
+CURRENT_RELEASE_SHAS = frozenset({"65784e3"})
+
+HISTORICAL_V012_BANNER = (
+    "> **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) "
+    "and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release."
+)
 
 SUITE_TABLE_HEADER = [
     "| Suite / Hypothesis | Gate Verdict | Git SHA | Dirty Tree | Binary SHA-256 | Config SHA-256 | Host / Node |",
@@ -50,12 +56,35 @@ HISTORICAL_NOTES = [
 ]
 
 
-def format_verdict_cell(hid: str, verdict: str, historical: bool) -> str:
+def is_current_release(git_sha: str, git_dirty: bool, current_shas: frozenset[str]) -> bool:
+    """Only clean runs matching the current-release SHA allow-list belong in Current release."""
+    if git_dirty or not git_sha or git_sha == "unknown":
+        return False
+    return any(git_sha == s or git_sha.startswith(s) for s in current_shas)
+
+
+def historical_banner_for(git_sha: str, git_dirty: bool, current_shas: frozenset[str]) -> str | None:
+    """Return the one-line status banner for historical pages so re-rendering is idempotent."""
+    if is_current_release(git_sha, git_dirty, current_shas):
+        return None
+    if git_sha == LEGACY_V012_SHA or git_sha.startswith(LEGACY_V012_SHA):
+        return HISTORICAL_V012_BANNER
+    return (
+        f"> **Status:** `historical ({git_sha})` — see [`SUMMARY.md`](SUMMARY.md) "
+        "and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release."
+    )
+
+
+def format_verdict_cell(hid: str, verdict: str, git_sha: str, historical: bool) -> str:
     """Format the Gate Verdict table cell; never mask historical H7 FAIL."""
     if historical:
         if hid == "H7_long_read_rnaseq":
             return "**FAIL** [1]"
-        if hid in ("B4_variants_phasing_ase_asj", "H9_large_scale_cohorts") and verdict == "PASS":
+        if (
+            hid in ("B4_variants_phasing_ase_asj", "H9_large_scale_cohorts")
+            and (git_sha == LEGACY_V012_SHA or git_sha.startswith(LEGACY_V012_SHA))
+            and verdict == "PASS"
+        ):
             return "**PASS**, later **FAIL** [2]"
     return f"**{verdict}**"
 
@@ -68,14 +97,16 @@ def md_verdict(md_file: Path) -> str:
     return m.group(1) if m else "UNKNOWN"
 
 
-def rows_from_ro_crate(out_dir: Path) -> tuple[list[str], list[str]]:
-    """Fallback when gitignored `results/raw/` is absent: read suite rows from `ro-crate-metadata.json`."""
+def rows_from_ro_crate(
+    out_dir: Path, current_shas: frozenset[str] = CURRENT_RELEASE_SHAS
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Read suite rows from `ro-crate-metadata.json`, keyed by `hid`."""
     crate_path = out_dir / "ro-crate-metadata.json"
     if not crate_path.exists():
-        return [], []
+        return {}, {}
     crate = json.loads(crate_path.read_text(encoding="utf-8"))
-    current_rows: list[str] = []
-    historical_rows: list[str] = []
+    current_rows: dict[str, str] = {}
+    historical_rows: dict[str, str] = {}
     actions = [x for x in crate.get("@graph", []) if x.get("@type") == "CreateAction"]
     parsed: list[tuple[str, dict]] = []
     for action in actions:
@@ -93,14 +124,14 @@ def rows_from_ro_crate(out_dir: Path) -> tuple[list[str], list[str]]:
         bin_sha = str(inst.get("binary_sha256", "n/a"))[:12]
         cfg_sha = str(action.get("config_sha256", "n/a"))[:12]
         host = str(action.get("host", {}).get("hostname", "n/a"))
-        historical = git_sha in HISTORICAL_SHAS
+        historical = not is_current_release(git_sha, git_dirty, current_shas)
         verdict = md_verdict(out_dir / f"{hid}.md")
-        verdict_cell = format_verdict_cell(hid, verdict, historical)
+        verdict_cell = format_verdict_cell(hid, verdict, git_sha, historical)
         row = f"| `{hid}` | {verdict_cell} | `{git_sha}` | `{git_dirty}` | `{bin_sha}` | `{cfg_sha}` | `{host}` |"
         if historical:
-            historical_rows.append(row)
+            historical_rows[hid] = row
         else:
-            current_rows.append(row)
+            current_rows[hid] = row
     return current_rows, historical_rows
 
 
@@ -129,15 +160,27 @@ def md_git_sha(md_file: Path) -> str | None:
     return m.group(1) if m else None
 
 
-def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
+def render_b_suite_md(
+    stem: str,
+    data: dict,
+    prov: dict,
+    out_dir: Path,
+    current_shas: frozenset[str] = CURRENT_RELEASE_SHAS,
+) -> None:
     pulsar_meta = prov.get("pulsar", {})
-    git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
+    git_sha = str(pulsar_meta.get("git_sha", data.get("git_sha", "unknown")))
+    git_dirty = bool(pulsar_meta.get("git_dirty", False))
     bin_sha = pulsar_meta.get("binary_sha256", "n/a")
     host = prov.get("host", {}).get("hostname", "n/a")
     verdict = verdict_of(data, prov)
+    banner = historical_banner_for(git_sha, git_dirty, current_shas)
     lines = [
         f"# {stem} — Cluster Benchmark Report",
         "",
+    ]
+    if banner is not None:
+        lines.extend([banner, ""])
+    lines.extend([
         f"- **Gate Verdict:** `{verdict}`",
         f"- **Git SHA:** `{git_sha}`",
         f"- **Binary SHA-256:** `{bin_sha}`",
@@ -150,24 +193,35 @@ def render_b_suite_md(stem: str, data: dict, prov: dict, out_dir: Path) -> None:
         json.dumps(data, indent=2),
         "```",
         "",
-    ]
+    ])
     out_md = out_dir / f"{stem}.md"
     out_md.write_text("\n".join(lines), encoding="utf-8")
 
 
-def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
+def render_h9_md(
+    data: dict,
+    prov: dict,
+    out_dir: Path,
+    current_shas: frozenset[str] = CURRENT_RELEASE_SHAS,
+) -> None:
     pulsar_meta = prov.get("pulsar", {})
-    git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
+    git_sha = str(pulsar_meta.get("git_sha", data.get("git_sha", "unknown")))
+    git_dirty = bool(pulsar_meta.get("git_dirty", False))
     host = prov.get("host", {}).get("hostname", data.get("hostname", "unknown"))
     gt = data.get("hg002_truth", {})
     verdict = verdict_of(data, prov)
     n_sg = len(data.get("sgnex_samples", []))
     n_pe = len(data.get("pe_samples", []))
     n_tot = 1 + n_sg + n_pe
+    banner = historical_banner_for(git_sha, git_dirty, current_shas)
 
     lines = [
         f"# H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K` Transcripts) & {n_tot}-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `Geuvadis` + `MAGE`)",
         "",
+    ]
+    if banner is not None:
+        lines.extend([banner, ""])
+    lines.extend([
         f"- **Gate Verdict:** `{verdict}`",
         "- **Scale:** `Full` (`slurm-hpc` SLURM `--exclusive`, 32 threads)",
         f"- **Git SHA:** `{git_sha}`",
@@ -197,7 +251,7 @@ def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
         "",
         "| Sample | Protocol | Reads (Mapped / Spliced) | Het SNPs (Indels) | `A-to-I` | `PS` (Phased Reads) | Snapped / `1.1-Pass` | `ASJ` (`Cis`) | Time (`ms`) | Throughput |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    ])
     sg_samples = data.get("sgnex_samples", [])
     n_sg = len(sg_samples)
     sg_show = sg_samples if n_sg <= 25 else (sg_samples[:15] + sg_samples[-5:])
@@ -225,10 +279,14 @@ def render_h9_md(data: dict, prov: dict, out_dir: Path) -> None:
     out_md.write_text("\n".join(lines), encoding="utf-8")
 
 
-def render_all(raw_dir: Path, out_dir: Path) -> None:
+def render_all(
+    raw_dir: Path,
+    out_dir: Path,
+    current_shas: frozenset[str] = CURRENT_RELEASE_SHAS,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    current_rows: list[str] = []
-    historical_rows: list[str] = []
+    current_by_hid: dict[str, str] = {}
+    historical_by_hid: dict[str, str] = {}
 
     raw_jsons = sorted(raw_dir.glob("*.json")) if raw_dir.exists() else []
     for raw_json in raw_jsons:
@@ -241,41 +299,49 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
         data = json.loads(raw_json.read_text(encoding="utf-8"))
         prov_path = raw_json.with_name(raw_json.name + ".prov.json")
         prov = json.loads(prov_path.read_text(encoding="utf-8")) if prov_path.exists() else {}
-        hid = data.get("hypothesis_id", raw_json.stem)
+        hid = str(data.get("hypothesis_id", raw_json.stem))
         md_file = out_dir / f"{raw_json.stem}.md"
         verdict = verdict_of(data, prov)
         pulsar_meta = prov.get("pulsar", {})
-        git_sha = pulsar_meta.get("git_sha", data.get("git_sha", "unknown"))
-        git_dirty = pulsar_meta.get("git_dirty", False)
-        bin_sha = pulsar_meta.get("binary_sha256", "n/a")[:12]
-        cfg_sha = prov.get("config_sha256", "n/a")[:12]
-        host = prov.get("host", {}).get("hostname", "n/a")
-        historical = git_sha in HISTORICAL_SHAS
-        verdict_cell = format_verdict_cell(hid, verdict, historical)
+        git_sha = str(pulsar_meta.get("git_sha", data.get("git_sha", "unknown")))
+        git_dirty = bool(pulsar_meta.get("git_dirty", False))
+        bin_sha = str(pulsar_meta.get("binary_sha256", "n/a"))[:12]
+        cfg_sha = str(prov.get("config_sha256", "n/a"))[:12]
+        host = str(prov.get("host", {}).get("hostname", "n/a"))
+        historical = not is_current_release(git_sha, git_dirty, current_shas)
+        verdict_cell = format_verdict_cell(hid, verdict, git_sha, historical)
         row = f"| `{hid}` | {verdict_cell} | `{git_sha}` | `{git_dirty}` | `{bin_sha}` | `{cfg_sha}` | `{host}` |"
         if historical:
-            historical_rows.append(row)
+            historical_by_hid[hid] = row
         else:
-            current_rows.append(row)
+            current_by_hid[hid] = row
         if raw_json.stem.startswith("B"):
-            render_b_suite_md(raw_json.stem, data, prov, out_dir)
+            render_b_suite_md(raw_json.stem, data, prov, out_dir, current_shas)
         elif md_git_sha(md_file) != git_sha:
             # The page belongs to another run; its numbers and verdict must not stand beside this one.
             if raw_json.stem == "H9_large_scale_cohorts":
-                render_h9_md(data, prov, out_dir)
+                render_h9_md(data, prov, out_dir, current_shas)
             else:
                 print(f"[STALE] {md_file} is not from {git_sha}: re-run its suite to refresh it", file=sys.stderr)
 
-    if not current_rows and not historical_rows:
-        current_rows, historical_rows = rows_from_ro_crate(out_dir)
+    # Always backfill missing historical rows (including H7 FAIL [1]) by `hid` from
+    # `ro-crate-metadata.json` even when `results/raw/` is non-empty.
+    crate_current, crate_historical = rows_from_ro_crate(out_dir, current_shas)
+    for hid, row in crate_current.items():
+        current_by_hid.setdefault(hid, row)
+    for hid, row in crate_historical.items():
+        historical_by_hid.setdefault(hid, row)
 
-    if not current_rows and not historical_rows:
+    if not current_by_hid and not historical_by_hid:
         raise SystemExit(f"no B*/H* result JSON in {raw_dir}: SUMMARY.md left unchanged")
+
+    current_rows = [row for _, row in sorted(current_by_hid.items())]
+    historical_rows = [row for _, row in sorted(historical_by_hid.items())]
 
     index_lines = [
         "# PULSAR — Generated Benchmark Results Summary",
         "",
-        "> Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (or `results/ro-crate-metadata.json` when gitignored `results/raw/` is absent). Never hand-edit.",
+        "> Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (with historical `v0.12.0` rows backfilled from `results/ro-crate-metadata.json`). Never hand-edit.",
         "",
         "## Current release (`v0.26.0`, `65784e3`) — `slurm-hpc` Cascadelake Verification Summary",
         "",
@@ -298,7 +364,7 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
     ])
     if historical_rows:
         index_lines.extend([
-            "> Archived `v0.12.0` (`f34e0e08808f`) baseline suite runs; paths are kept stable for provenance links.",
+            "> Archived `v0.12.0` (`f34e0e08808f`) and non-current-release suite runs; paths are kept stable for provenance links.",
             "",
             *SUITE_TABLE_HEADER,
             *historical_rows,
@@ -314,8 +380,9 @@ def render_all(raw_dir: Path, out_dir: Path) -> None:
 
 
 def selftest() -> int:
-    """Offline: missing, false, quick and dirty gates never render as PASS; Current release precedes Historical; H7 FAIL is never masked."""
+    """Offline: missing, false, quick and dirty gates never render as PASS; Current release precedes Historical; stale/dirty SHAs stay Historical; H7 FAIL is backfilled and never masked."""
     old_md = "# x\n\n- **Gate Verdict:** `PASS`\n- **Git SHA:** `oldsha`\n"
+    test_current = frozenset({"newsha"})
     cases = [
         ({"gate_passed": True}, False, "PASS"),
         ({"gate_passed": False}, False, "FAIL"),
@@ -337,36 +404,89 @@ def selftest() -> int:
                     json.dumps({"pulsar": {"git_sha": "newsha", "git_dirty": dirty}})
                 )
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    render_all(out / "raw", out)
+                    render_all(out / "raw", out, current_shas=test_current)
                 summary = (out / "SUMMARY.md").read_text()
                 cur_idx = summary.index("## Current release")
                 hist_idx = summary.index("## Historical")
                 assert cur_idx < hist_idx, "Current release section must precede Historical"
                 row_pat = f"| **{want}** | `newsha` |"
-                assert row_pat in summary[cur_idx:hist_idx], (data, summary)
+                if dirty:
+                    assert row_pat not in summary[cur_idx:hist_idx], (data, summary)
+                    assert row_pat in summary[hist_idx:], (data, summary)
+                else:
+                    assert row_pat in summary[cur_idx:hist_idx], (data, summary)
                 if not stem.startswith("H2"):
                     assert f"`{want}`" in (out / f"{stem}.md").read_text(), (data, stem)
 
-        # Historical H7 FAIL must never be masked, and Current release must precede Historical.
-        mixed = Path(tmp) / "mixed"
-        (mixed / "raw").mkdir(parents=True)
-        (mixed / "raw" / "H2_mlp_graph_traversal.json").write_text(json.dumps({"gate_passed": True}))
-        (mixed / "raw" / "H2_mlp_graph_traversal.json.prov.json").write_text(
+        # Partial results/raw/ + stale SHA + idempotent banners + backfill of H7 FAIL [1].
+        partial = Path(tmp) / "partial"
+        (partial / "raw").mkdir(parents=True)
+        (partial / "H7_long_read_rnaseq.md").write_text(old_md)
+        (partial / "B1_short_read_truth.md").write_text(old_md)
+        (partial / "ro-crate-metadata.json").write_text(
+            json.dumps({
+                "@graph": [
+                    {
+                        "@id": "#run-B1_short_read_truth-1",
+                        "@type": "CreateAction",
+                        "name": "PULSAR execution (B1_short_read_truth)",
+                        "instrument": {
+                            "git_sha": LEGACY_V012_SHA,
+                            "git_dirty": False,
+                            "binary_sha256": "f13b331834880000",
+                        },
+                        "config_sha256": "efda98e987f60000",
+                        "host": {"hostname": "hpc-node"},
+                    },
+                    {
+                        "@id": "#run-H7_long_read_rnaseq-1",
+                        "@type": "CreateAction",
+                        "name": "PULSAR execution (H7_long_read_rnaseq)",
+                        "instrument": {
+                            "git_sha": LEGACY_V012_SHA,
+                            "git_dirty": False,
+                            "binary_sha256": "acce6a97abab0000",
+                        },
+                        "config_sha256": "c50a662a1b9d0000",
+                        "host": {"hostname": "megalodon"},
+                    },
+                ]
+            })
+        )
+        # Clean allow-listed current-release run -> Current release
+        (partial / "raw" / "H2_mlp_graph_traversal.json").write_text(json.dumps({"gate_passed": True}))
+        (partial / "raw" / "H2_mlp_graph_traversal.json.prov.json").write_text(
             json.dumps({"pulsar": {"git_sha": "newsha", "git_dirty": False}})
         )
-        (mixed / "raw" / "H7_long_read_rnaseq.json").write_text(json.dumps({"gate_passed": True}))
-        (mixed / "raw" / "H7_long_read_rnaseq.json.prov.json").write_text(
-            json.dumps({"pulsar": {"git_sha": "f34e0e08808f", "git_dirty": False}})
+        # Stale clean SHA (not in allow-list) -> must stay Historical, never Current release
+        (partial / "raw" / "H3_avx512_abridged_realign.json").write_text(json.dumps({"gate_passed": True}))
+        (partial / "raw" / "H3_avx512_abridged_realign.json.prov.json").write_text(
+            json.dumps({"pulsar": {"git_sha": "9dbe574d7e0c", "git_dirty": False}})
+        )
+        # Historical B2 + H9 runs -> Historical + idempotent v0.12.0 banner in rendered .md
+        (partial / "raw" / "B2_long_read_truth_and_sgnex.json").write_text(json.dumps({"gate_passed": True}))
+        (partial / "raw" / "B2_long_read_truth_and_sgnex.json.prov.json").write_text(
+            json.dumps({"pulsar": {"git_sha": LEGACY_V012_SHA, "git_dirty": False}})
+        )
+        (partial / "raw" / "H9_large_scale_cohorts.json").write_text(json.dumps({"gate_passed": True}))
+        (partial / "raw" / "H9_large_scale_cohorts.json.prov.json").write_text(
+            json.dumps({"pulsar": {"git_sha": LEGACY_V012_SHA, "git_dirty": False}})
         )
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            render_all(mixed / "raw", mixed)
-        mixed_summary = (mixed / "SUMMARY.md").read_text()
-        cur_idx = mixed_summary.index("## Current release")
-        hist_idx = mixed_summary.index("## Historical")
+            render_all(partial / "raw", partial, current_shas=test_current)
+        partial_summary = (partial / "SUMMARY.md").read_text()
+        cur_idx = partial_summary.index("## Current release")
+        hist_idx = partial_summary.index("## Historical")
         assert cur_idx < hist_idx
-        assert "| `H2_mlp_graph_traversal` | **PASS** | `newsha` |" in mixed_summary[cur_idx:hist_idx]
-        assert "| `H7_long_read_rnaseq` | **FAIL** [1] | `f34e0e08808f` |" in mixed_summary[hist_idx:]
-        assert "0.5511" in mixed_summary and "0.6314" in mixed_summary
+        assert "| `H2_mlp_graph_traversal` | **PASS** | `newsha` |" in partial_summary[cur_idx:hist_idx]
+        assert "9dbe574d7e0c" not in partial_summary[cur_idx:hist_idx]
+        assert "| `H3_avx512_abridged_realign` | **PASS** | `9dbe574d7e0c` |" in partial_summary[hist_idx:]
+        assert "| `B1_short_read_truth` | **PASS** | `f34e0e08808f` |" in partial_summary[hist_idx:]
+        assert "| `H7_long_read_rnaseq` | **FAIL** [1] | `f34e0e08808f` |" in partial_summary[hist_idx:]
+        assert "| `H9_large_scale_cohorts` | **PASS**, later **FAIL** [2] | `f34e0e08808f` |" in partial_summary[hist_idx:]
+        assert "0.5511" in partial_summary and "0.6314" in partial_summary
+        assert HISTORICAL_V012_BANNER in (partial / "B2_long_read_truth_and_sgnex.md").read_text()
+        assert HISTORICAL_V012_BANNER in (partial / "H9_large_scale_cohorts.md").read_text()
 
         # Fallback from ro-crate-metadata.json when raw/ is absent.
         crate_dir = Path(tmp) / "crate_only"
@@ -380,7 +500,7 @@ def selftest() -> int:
                         "@type": "CreateAction",
                         "name": "PULSAR execution (H7_long_read_rnaseq)",
                         "instrument": {
-                            "git_sha": "f34e0e08808f",
+                            "git_sha": LEGACY_V012_SHA,
                             "git_dirty": False,
                             "binary_sha256": "acce6a97abab0000",
                         },
@@ -391,7 +511,7 @@ def selftest() -> int:
             })
         )
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            render_all(crate_dir / "raw", crate_dir)
+            render_all(crate_dir / "raw", crate_dir, current_shas=test_current)
         crate_summary = (crate_dir / "SUMMARY.md").read_text()
         assert crate_summary.index("## Current release") < crate_summary.index("## Historical")
         assert "| `H7_long_read_rnaseq` | **FAIL** [1] | `f34e0e08808f` |" in crate_summary
@@ -410,11 +530,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw-dir", type=Path, default=ROOT / "results" / "raw")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "results")
+    parser.add_argument(
+        "--current-sha",
+        action="append",
+        default=None,
+        help="Allow-listed clean git SHA for Current release (repeatable; defaults to current release SHA)",
+    )
     parser.add_argument("--selftest", action="store_true", help="Run the offline selftest")
     args = parser.parse_args()
     if args.selftest:
         return selftest()
-    render_all(args.raw_dir, args.out_dir)
+    current_shas = frozenset(args.current_sha) if args.current_sha else CURRENT_RELEASE_SHAS
+    render_all(args.raw_dir, args.out_dir, current_shas=current_shas)
     return 0
 
 
