@@ -146,15 +146,20 @@ fn hash_err() -> io::Error {
 impl<W: Write> Write for Sha256Writer<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(data)?;
-        self.buf.extend_from_slice(&data[..n]);
-        if self.buf.len() >= SEND_AT {
-            let next = self
-                .state
-                .ret_rx
-                .try_recv()
-                .unwrap_or_else(|_| Vec::with_capacity(SEND_AT));
-            let full = std::mem::replace(&mut self.buf, next);
-            self.state.timer.send(&self.state.tx, full)?;
+        let mut rem = &data[..n];
+        while !rem.is_empty() {
+            let take = rem.len().min(SEND_AT - self.buf.len());
+            self.buf.extend_from_slice(&rem[..take]);
+            rem = &rem[take..];
+            if self.buf.len() == SEND_AT {
+                let next = self
+                    .state
+                    .ret_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(SEND_AT));
+                let full = std::mem::replace(&mut self.buf, next);
+                self.state.timer.send(&self.state.tx, full)?;
+            }
         }
         Ok(n)
     }
@@ -235,6 +240,52 @@ mod tests {
         );
         assert_eq!(inner.out, data);
         assert_eq!((hex, bytes), (sha256_hex(&data), data.len() as u64));
+        Ok(())
+    }
+
+    #[test]
+    fn large_unaligned_writes_keep_buf_capacity_bounded() -> io::Result<()> {
+        let data: Vec<u8> = (0..5 * SEND_AT + 19_999)
+            .map(|i| u8::try_from((i * 131 + 17) % 251).unwrap_or_default())
+            .collect();
+        let mut w = Sha256Writer::new(Vec::new())?;
+        // Mix a sub-chunk prefix, a multi-MiB single write, an exact SEND_AT write, and a tail.
+        let splits = [13_579, 3 * SEND_AT + 777, SEND_AT, data.len()];
+        let mut pos = 0;
+        for end in splits {
+            let end = end.min(data.len());
+            if pos < end {
+                let n = w.write(&data[pos..end])?;
+                assert_eq!(n, end - pos);
+                assert!(w.buf.capacity() <= SEND_AT);
+                assert!(w.buf.len() < SEND_AT);
+                pos = end;
+            }
+        }
+        let (inner, hex, bytes) = w.finish()?;
+        assert_eq!((inner.len(), bytes), (data.len(), data.len() as u64));
+        assert_eq!(hex, sha256_hex(&data));
+        assert_eq!(inner, data);
+        Ok(())
+    }
+
+    #[test]
+    fn single_3gib_write_keeps_buf_bounded_and_matches_one_shot_sha256() -> io::Result<()> {
+        const THREE_GIB: usize = 3 << 30;
+        // Zero-initialized allocation stays demand-paged on Linux (minimal physical RSS).
+        let data = vec![0u8; THREE_GIB];
+        let mut w = Sha256Writer::new(io::sink())?;
+        let n = w.write(&data)?;
+        assert_eq!(n, THREE_GIB);
+        assert!(
+            w.buf.capacity() <= SEND_AT,
+            "buf capacity {} exceeded SEND_AT ({SEND_AT})",
+            w.buf.capacity()
+        );
+        assert!(w.buf.len() < SEND_AT);
+        let (_sink, hex, bytes) = w.finish()?;
+        assert_eq!(bytes, THREE_GIB as u64);
+        assert_eq!(hex, sha256_hex(&data));
         Ok(())
     }
 }
