@@ -41,18 +41,31 @@ type SortedWriters = (Option<SortingPcrmWriter>, Option<SortingBamWriter>);
 fn open_sorted_outputs(
     spec: &CustomGenomeBenchSpec,
     index: &VariantSplicedIndex,
+    scratch_dir: Option<&Path>,
 ) -> Result<SortedWriters, EvalError> {
     let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     let cram = (spec.out_cram.as_deref())
         .map(|p| {
-            SortingPcrmWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS)
-                .map_err(|e| io_file_err(p, e))
+            SortingPcrmWriter::create_with_scratch(
+                p,
+                &index.chroms,
+                rg_and_cl,
+                DEFAULT_SPILL_PAIRS,
+                scratch_dir,
+            )
+            .map_err(|e| io_file_err(p, e))
         })
         .transpose()?;
     let bam = (spec.out_bam.as_deref())
         .map(|p| {
-            SortingBamWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS)
-                .map(|w| w.with_bai(spec.write_bai))
+            SortingBamWriter::create_with_scratch(
+                p,
+                &index.chroms,
+                rg_and_cl,
+                DEFAULT_SPILL_PAIRS,
+                scratch_dir,
+            )
+            .map(|w| w.with_bai(spec.write_bai))
         })
         .transpose()?;
     Ok((cram, bam))
@@ -98,7 +111,7 @@ impl<'a> ChunkWriters<'a> {
             sam_buf: String::with_capacity(65_536),
             chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
             rg_id: rg.and_then(extract_rg_id),
-            sorted: open_sorted_outputs(spec, index)?,
+            sorted: open_sorted_outputs(spec, index, None)?,
         })
     }
 

@@ -63,6 +63,17 @@ impl SortingBamWriter {
         rg_and_cl: (Option<&str>, Option<&str>),
         spill_pairs: usize,
     ) -> Result<Self, IoError> {
+        Self::create_with_scratch(path, contigs, rg_and_cl, spill_pairs, None)
+    }
+
+    /// Like [`Self::create`], routing unlinked sort spill files into `scratch_dir` when set.
+    pub fn create_with_scratch<C: ContigView>(
+        path: &Path,
+        contigs: &[C],
+        rg_and_cl: (Option<&str>, Option<&str>),
+        spill_pairs: usize,
+        scratch_dir: Option<&Path>,
+    ) -> Result<Self, IoError> {
         let out = OutputFile::create(path, true)
             .and_then(|w| StreamingBamWriter::new(w, contigs, rg_and_cl))
             .map_err(|source| IoError::File {
@@ -78,7 +89,7 @@ impl SortingBamWriter {
             pairs: Vec::new(),
             mates: Vec::new(),
             next_index: 0,
-            spill: SpillRuns::new(path),
+            spill: SpillRuns::new(path, scratch_dir),
             bai: None,
         })
     }
@@ -109,7 +120,7 @@ impl SortingBamWriter {
     /// Write every record in coordinate order plus the `BGZF` EOF block; returns the BAM's
     /// SHA-256 (hex) and size, hashed as it was written (`None` for a special output).
     pub fn finish(mut self) -> io::Result<Option<(String, u64)>> {
-        if self.spill.runs().is_empty() {
+        if self.spill.is_empty() {
             self.out
                 .write_chunk_indexed(&self.pairs, &self.mates, &mut self.bai)?;
         } else {
@@ -418,8 +429,9 @@ mod tests {
             w.push(&mut p.to_vec(), m)?;
         }
         w.spill.wait()?;
-        let run = &w.spill.runs()[1];
-        run.set_len(run.metadata()?.len() >> 1)?;
+        let ext = w.spill.extents()[1];
+        let file = w.spill.file().ok_or_else(|| io::Error::other("no spill"))?;
+        file.set_len(ext.off + (ext.len >> 1))?;
         let res = w.finish();
         assert!(res.is_err(), "merge must fail on a truncated run");
         assert!(!p.exists(), "no BAM is published");
@@ -443,7 +455,7 @@ mod tests {
             SortingBamWriter::create(&p, &contigs(), (None, None), 2).map_err(io::Error::other)?;
         w.push(&mut pairs.clone(), &mates)?;
         w.spill.wait()?;
-        assert!(w.spill.runs()[0].metadata()?.len() > 0, "a run was spilled");
+        assert!(w.spill.extents()[0].len > 0, "a run was spilled");
         assert_eq!(names()?, ["x.bam.partial"]);
         drop(w);
         assert!(
@@ -488,5 +500,96 @@ mod tests {
         assert_eq!(w.mates.capacity(), DEFAULT_SPILL_PAIRS);
         drop(w);
         Ok(())
+    }
+
+    fn stress_fixture(n_pairs: usize) -> (Vec<FastqPair>, Vec<MatePair>) {
+        let q: Vec<u8> = (0..40u8).map(|i| 33 + (i % 40)).collect();
+        let r = PackedRead2Bit::from_ascii(&b"ACGT".repeat(10), &q);
+        (0..n_pairs)
+            .map(|k| {
+                let k32 = u32::try_from(k).unwrap_or(0);
+                let p = FastqPair {
+                    id: format!("s{k:05}"),
+                    r1: r,
+                    r2: r,
+                    q1: q.clone(),
+                    q2: q.clone(),
+                    long_seqs: None,
+                };
+                let m = match k % 4 {
+                    0 => (
+                        Some(mate(0, 500 + (k32 % 97), false)),
+                        Some(mate(0, 700, true)),
+                    ),
+                    1 => (None, None),
+                    2 => (None, Some(mate(1, 100 + (k32 % 503), false))),
+                    _ => (
+                        Some(mate(1, 9_000 - (k32 % 4_000), true)),
+                        Some(mate(0, k32 % 300, false)),
+                    ),
+                };
+                (p, m)
+            })
+            .unzip()
+    }
+
+    fn run_dual_spill(
+        dir: &Path,
+        tag: &str,
+        (pairs, mates): (&[FastqPair], &[MatePair]),
+        spill_pairs: usize,
+    ) -> io::Result<(String, String, usize)> {
+        let contigs = contigs();
+        let bam_p = dir.join(format!("{tag}.bam"));
+        let pcrm_p = dir.join(format!("{tag}.pcrm"));
+        let mut bam_w = SortingBamWriter::create_with_scratch(
+            &bam_p,
+            &contigs,
+            (None, None),
+            spill_pairs,
+            Some(dir),
+        )
+        .map_err(io::Error::other)?;
+        let mut pcrm_w = crate::cram_sort::SortingPcrmWriter::create_with_scratch(
+            &pcrm_p,
+            &contigs,
+            (None, None),
+            spill_pairs,
+            Some(dir),
+        )?;
+        for (p, m) in pairs.chunks(2).zip(mates.chunks(2)) {
+            pcrm_w.push(&contigs, p, m)?;
+            bam_w.push(&mut p.to_vec(), m)?;
+        }
+        bam_w.spill.wait()?;
+        let n_extents = bam_w.spill.extents().len();
+        let (bam_sha, _) = bam_w.finish()?.unwrap_or_default();
+        let (pcrm_sha, _) = pcrm_w.finish()?.unwrap_or_default();
+        let _ = (std::fs::remove_file(&bam_p), std::fs::remove_file(&pcrm_p));
+        Ok((bam_sha, pcrm_sha, n_extents))
+    }
+
+    /// Wave 1 P1.2 fd stress: 1,200 spilled runs through `SortingBamWriter::push` and
+    /// `SortingPcrmWriter::push` simultaneously (passes under `ulimit -n 256` with 0 EMFILE),
+    /// producing SHA-256-identical BAM and PCRM to the in-memory path at 1T == 3T == 16T.
+    #[test]
+    fn fd_stress_1200_runs_bam_and_pcrm_simultaneously() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_fd_stress_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (pairs, mates) = stress_fixture(2_400);
+        let (ref_bam, ref_pcrm, ref_ext) = run_dual_spill(&dir, "ref", (&pairs, &mates), 10_000)?;
+        assert_eq!(ref_ext, 0, "reference must stay in memory");
+        for threads in [1usize, 3, 16] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(io::Error::other)?;
+            let (bam_sha, pcrm_sha, n_ext) =
+                pool.install(|| run_dual_spill(&dir, &format!("t{threads}"), (&pairs, &mates), 2))?;
+            assert_eq!(n_ext, 1_200, "threads={threads} must spill 1,200 runs");
+            assert_eq!(bam_sha, ref_bam, "BAM SHA-256 mismatch at {threads}T");
+            assert_eq!(pcrm_sha, ref_pcrm, "PCRM SHA-256 mismatch at {threads}T");
+        }
+        std::fs::remove_dir_all(&dir)
     }
 }

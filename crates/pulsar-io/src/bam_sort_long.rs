@@ -64,6 +64,17 @@ impl LongSortingBamWriter {
         rg_and_cl: (Option<&str>, Option<&str>),
         spill_bytes: usize,
     ) -> Result<Self, IoError> {
+        Self::create_with_scratch(path, contigs, rg_and_cl, spill_bytes, None)
+    }
+
+    /// Like [`Self::create`], routing unlinked sort spill files into `scratch_dir` when set.
+    pub fn create_with_scratch<C: ContigView>(
+        path: &Path,
+        contigs: &[C],
+        rg_and_cl: (Option<&str>, Option<&str>),
+        spill_bytes: usize,
+        scratch_dir: Option<&Path>,
+    ) -> Result<Self, IoError> {
         let out = OutputFile::create(path, true)
             .and_then(|w| StreamingBamWriter::new(w, contigs, rg_and_cl))
             .map_err(|source| IoError::File {
@@ -88,7 +99,7 @@ impl LongSortingBamWriter {
             spill_bytes: spill_bytes.max(4_096),
             bytes: Vec::new(),
             entries: Vec::new(),
-            spill: SpillRuns::new(path),
+            spill: SpillRuns::new(path, scratch_dir),
             bai: None,
         })
     }
@@ -125,7 +136,7 @@ impl LongSortingBamWriter {
 
     /// Coordinate-sort/merge every record, emit `BGZF_EOF`, publish the BAM, and optionally `.bai`.
     pub fn finish(mut self) -> io::Result<Option<(String, u64)>> {
-        if self.spill.runs().is_empty() {
+        if self.spill.is_empty() {
             self.write_in_memory()?;
         } else {
             self.spill_run(false)?;

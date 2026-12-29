@@ -399,6 +399,17 @@ pub fn create_unlinked(path: &Path) -> io::Result<File> {
 /// `<temp dir>/<tag>` for a special output.
 #[must_use]
 pub fn scratch_path(out: &Path, tag: &str) -> PathBuf {
+    scratch_path_in(out, None, tag)
+}
+
+/// The name of a scratch file for `out`: `<scratch_dir>/<tag>` when `scratch_dir` is set,
+/// otherwise `<out>.<tag>` on the filesystem of the output (or `<temp dir>/<tag>` for a special
+/// output).
+#[must_use]
+pub fn scratch_path_in(out: &Path, scratch_dir: Option<&Path>, tag: &str) -> PathBuf {
+    if let Some(dir) = scratch_dir {
+        return dir.join(tag);
+    }
     let Some(target) = publish_target(out) else {
         return std::env::temp_dir().join(tag);
     };
@@ -608,6 +619,10 @@ mod tests {
         let mut f = create_unlinked(&p)?;
         f.write_all(b"z")?;
         assert!(!p.exists());
+        assert_eq!(
+            scratch_path_in(Path::new("/a/b.bam"), Some(Path::new("/tmp/s")), "tag"),
+            PathBuf::from("/tmp/s/tag")
+        );
         Ok(())
     }
 }

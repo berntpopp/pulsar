@@ -74,8 +74,22 @@ impl SortingPcrmWriter {
     pub fn create<C: ContigView>(
         path: &Path,
         contigs: &[C],
+        rg_and_cl: (Option<&str>, Option<&str>),
+        spill_pairs: usize,
+    ) -> io::Result<Self> {
+        Self::create_with_scratch(path, contigs, rg_and_cl, spill_pairs, None)
+    }
+
+    /// Like [`Self::create`], routing unlinked sort spill files into `scratch_dir` when set.
+    ///
+    /// # Errors
+    /// If the file cannot be created or written.
+    pub fn create_with_scratch<C: ContigView>(
+        path: &Path,
+        contigs: &[C],
         (rg, cl): (Option<&str>, Option<&str>),
         spill_pairs: usize,
+        scratch_dir: Option<&Path>,
     ) -> io::Result<Self> {
         let mut out = OutputFile::create(path, true)?;
         out.write_all(&CRAM_MAGIC)?;
@@ -90,7 +104,7 @@ impl SortingPcrmWriter {
             spill_pairs: spill_pairs.max(1),
             buf: RecordBuf::default(),
             next_index: 0,
-            spill: SpillRuns::new(path),
+            spill: SpillRuns::new(path, scratch_dir),
         })
     }
 
@@ -137,7 +151,7 @@ impl SortingPcrmWriter {
     /// If a run cannot be written or read back, or the output cannot be written.
     pub fn finish(mut self) -> io::Result<Option<(String, u64)>> {
         let mut slices_crc = Crc::new();
-        if self.spill.runs().is_empty() {
+        if self.spill.is_empty() {
             self.buf.sort();
             let buf = &self.buf;
             for sup in buf.recs.chunks(GROUP * GROUPS_PER_WRITE) {
@@ -348,7 +362,7 @@ mod tests {
             for (p, m) in pairs.chunks(600).zip(mates.chunks(600)) {
                 w.push(&contigs, p, m)?;
             }
-            assert!(!w.spill.runs().is_empty(), "spill={spill} must spill");
+            assert!(!w.spill.is_empty(), "spill={spill} must spill");
             let digest = w.finish()?;
             let got = std::fs::read(&p)?;
             assert!(got == whole, "spill={spill} changed the PCRM");

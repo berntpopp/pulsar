@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek};
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -16,9 +16,34 @@ use pulsar_core::index::rayon::{self, prelude::*};
 
 use crate::partial_file::with_path;
 use crate::retry_io::RetryIo;
-use crate::spill::{GROUP, GROUPS_PER_WRITE, RunKey, SpillRuns};
+use crate::spill::{Extent, ExtentReader, GROUP, GROUPS_PER_WRITE, RunKey, SpillRuns};
 
-type RunReader<'a> = BufReader<MultiGzDecoder<BufReader<RetryIo<&'a File>>>>;
+type RunReader<'a> = BufReader<MultiGzDecoder<BufReader<RetryIo<ExtentReader<'a>>>>>;
+
+const MIN_RUN_BATCH: usize = 1_024;
+const MAX_RUN_BATCH: usize = 16_384;
+/// Global decoded-record buffer budget across all live cursors (bounds RSS on SR, LR, and >1k runs).
+const GLOBAL_BATCH_BYTES: usize = 64 << 20;
+const MIN_RUN_BYTES: usize = 32 << 10;
+const MAX_RUN_BYTES: usize = 4 << 20;
+
+/// Per-cursor refill target computed from wave size, live runs, and the global byte cap.
+#[derive(Clone, Copy)]
+struct BatchBudget {
+    max_recs: usize,
+    max_bytes: usize,
+}
+
+fn batch_budget(n_groups: usize, group_size: usize, live_runs: usize) -> BatchBudget {
+    let live = live_runs.max(1);
+    let wave_recs = n_groups.saturating_mul(group_size);
+    BatchBudget {
+        max_recs: wave_recs.div_ceil(live).clamp(MIN_RUN_BATCH, MAX_RUN_BATCH),
+        max_bytes: GLOBAL_BATCH_BYTES
+            .div_ceil(live)
+            .clamp(MIN_RUN_BYTES, MAX_RUN_BYTES),
+    }
+}
 
 /// Read the next `[key][len][record]` of a run into `rec`; `None` at a clean end of file.
 fn next_record(r: &mut impl BufRead, rec: &mut Vec<u8>) -> io::Result<Option<RunKey>> {
@@ -65,8 +90,6 @@ struct RunBatch {
     keys: Vec<RunKey>,
     recs: Group,
 }
-const RUN_BATCH: usize = 256;
-const RUN_BATCH_BYTES: usize = 128 << 10; // byte cap for long-read runs (~50 MiB across 400 runs)
 
 fn stage_timers_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -148,29 +171,34 @@ fn elapsed_ns(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The merge's view of one run: its inflater (dropped at EOF) and buffered decoded records.
+/// The merge's view of one run: its inflater (dropped at EOF), buffered records, and scratch `rec`.
 struct RunCursor<'a> {
     name: PathBuf,
     reader: Option<RunReader<'a>>,
     batch: RunBatch,
     i: usize,
+    rec: Vec<u8>,
 }
 
 impl<'a> RunCursor<'a> {
-    fn open(name: PathBuf, run: &'a File) -> io::Result<Self> {
-        let reader = open_run(run).map_err(|e| with_path(&name, &e))?;
+    fn open(name: PathBuf, file: &'a File, ext: Extent, budget: BatchBudget) -> io::Result<Self> {
         let mut c = Self {
             name,
-            reader: Some(reader),
+            reader: Some(open_run(file, ext)),
             batch: RunBatch::default(),
             i: 0,
+            rec: Vec::new(),
         };
-        c.fill_more()?;
+        c.fill_more(budget)?;
         Ok(c)
     }
 
+    fn is_empty(&self) -> bool {
+        self.i >= self.batch.keys.len()
+    }
+
     fn remaining_bytes(&self) -> usize {
-        if self.i >= self.batch.keys.len() {
+        if self.is_empty() {
             return 0;
         }
         let consumed = self
@@ -181,46 +209,53 @@ impl<'a> RunCursor<'a> {
         self.batch.recs.bytes.len().saturating_sub(consumed)
     }
 
-    fn needs_refill(&self) -> bool {
+    fn needs_refill(&self, budget: BatchBudget) -> bool {
         self.reader.is_some()
-            && self.batch.keys.len().saturating_sub(self.i) < (RUN_BATCH >> 1)
-            && self.remaining_bytes() < (RUN_BATCH_BYTES >> 1)
+            && (self.is_empty()
+                || (self.batch.keys.len().saturating_sub(self.i) < (budget.max_recs >> 1)
+                    && self.remaining_bytes() < (budget.max_bytes >> 1)))
     }
 
     fn compact(&mut self) {
         if self.i == 0 {
             return;
         }
-        if self.i >= self.batch.keys.len() {
+        let len = self.batch.keys.len();
+        if self.i >= len {
             self.batch.keys.clear();
             self.batch.recs.bytes.clear();
             self.batch.recs.ends.clear();
             self.i = 0;
             return;
         }
+        let rem = len - self.i;
         let off = self.batch.recs.ends[self.i - 1];
-        self.batch.keys.drain(..self.i);
-        self.batch.recs.bytes.drain(..off);
-        self.batch.recs.ends.drain(..self.i);
+        let byte_rem = self.batch.recs.bytes.len() - off;
+        self.batch.keys.copy_within(self.i.., 0);
+        self.batch.keys.truncate(rem);
+        self.batch.recs.bytes.copy_within(off.., 0);
+        self.batch.recs.bytes.truncate(byte_rem);
+        self.batch.recs.ends.copy_within(self.i.., 0);
+        self.batch.recs.ends.truncate(rem);
         for e in &mut self.batch.recs.ends {
             *e -= off;
         }
         self.i = 0;
     }
 
-    fn fill_more(&mut self) -> io::Result<()> {
+    fn fill_more(&mut self, budget: BatchBudget) -> io::Result<()> {
         self.compact();
         let Some(r) = self.reader.as_mut() else {
             return Ok(());
         };
-        let mut rec = Vec::new();
         while self.batch.keys.is_empty()
-            || (self.batch.keys.len() < RUN_BATCH && self.batch.recs.bytes.len() < RUN_BATCH_BYTES)
+            || (self.batch.keys.len() < budget.max_recs
+                && self.batch.recs.bytes.len() < budget.max_bytes)
         {
-            match next_record(r, &mut rec) {
+            match next_record(r, &mut self.rec) {
                 Ok(Some(key)) => {
                     self.batch.keys.push(key);
-                    self.batch.recs.bytes.extend_from_slice(&rec);
+                    self.batch.recs.bytes.extend_from_slice(&self.rec);
                     self.batch.recs.ends.push(self.batch.recs.bytes.len());
                 }
                 Ok(None) => {
@@ -244,34 +279,16 @@ impl<'a> RunCursor<'a> {
         ))
     }
 
-    fn advance(&mut self, timers: &mut MergeTimers) -> io::Result<()> {
-        self.i += 1;
-        if self.i == self.batch.keys.len() {
-            if self.reader.is_some() {
-                if timers.enabled {
-                    let t0 = Instant::now();
-                    self.fill_more()?;
-                    timers.serial_refill_ns =
-                        timers.serial_refill_ns.saturating_add(elapsed_ns(t0));
-                    timers.serial_refill_calls += 1;
-                } else {
-                    self.fill_more()?;
-                }
-            } else {
-                self.batch = RunBatch::default();
-                self.i = 0;
-            }
-        }
-        Ok(())
+    fn release_exhausted(&mut self) {
+        self.batch = RunBatch::default();
+        self.rec = Vec::new();
+        self.i = 0;
     }
 }
 
 /// K-way merge of `spill` in 4,096-record groups like the in-memory path: `encode` turns a group
 /// into its output bytes, which `write` receives in order. Runs inflate in parallel on the
-/// caller's Rayon pool (no extra OS threads); batch k+1 is merged while batch k is encoded and
-/// batch k-1 is written.
-// shortcut: one open file + ~192 KiB buffer per run (one run per 262k pairs); past ~1,000 runs
-// `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
+/// caller's Rayon pool (no extra OS threads) from one shared scratch fd via positional `read_at`.
 pub(crate) fn merge_runs(
     spill: &SpillRuns,
     encode: impl Fn(&Group) -> io::Result<Vec<u8>> + Sync,
@@ -288,17 +305,23 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
     encode: impl Fn(&Group) -> io::Result<T> + Sync,
     mut write: impl FnMut(&T) -> io::Result<()> + Send,
 ) -> io::Result<()> {
-    let run_files: Vec<(PathBuf, &File)> = spill
-        .runs()
+    let Some(file) = spill.file() else {
+        return Ok(());
+    };
+    let run_specs: Vec<(PathBuf, Extent)> = spill
+        .extents()
         .iter()
         .enumerate()
-        .map(|(k, run)| (spill.run_path(k), run))
+        .map(|(k, &ext)| (spill.run_path(k), ext))
         .collect();
-    let mut timers = MergeTimers::new(run_files.len());
+    let mut timers = MergeTimers::new(run_specs.len());
     let t_total = timers.enabled.then(Instant::now);
-    let mut cursors: Vec<RunCursor<'_>> = run_files
+    // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
+    let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
+    let init_budget = batch_budget(n_groups, group_size, run_specs.len());
+    let mut cursors: Vec<RunCursor<'_>> = run_specs
         .into_par_iter()
-        .map(|(name, run)| RunCursor::open(name, run))
+        .map(|(name, ext)| RunCursor::open(name, file, ext, init_budget))
         .collect::<io::Result<_>>()?;
     if let Some(t) = t_total {
         timers.open_ns = elapsed_ns(t);
@@ -306,19 +329,18 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
     let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
         .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
         .collect();
-    // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
-    let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
     let (mut pending, mut compressed): (_, Vec<T>) = (Vec::new(), Vec::new());
     let timed = timers.enabled;
     loop {
+        let budget = batch_budget(n_groups, group_size, count_live(&cursors));
         let ((batch, pre_ns, fill_ns), ((blocks, written), right_ns)) = rayon::join(
             || {
                 let t0 = timed.then(Instant::now);
-                let pre = refill_low_cursors(&mut cursors);
+                let pre = refill_low_cursors(&mut cursors, budget);
                 let pre_ns = t0.map_or(0, elapsed_ns);
                 let t1 = timed.then(Instant::now);
                 let groups = pre.and_then(|()| {
-                    fill_groups(&mut heap, &mut cursors, n_groups, group_size, &mut timers)
+                    fill_groups(&mut heap, &mut cursors, (n_groups, group_size), &mut timers)
                 });
                 (groups, pre_ns, t1.map_or(0, elapsed_ns))
             },
@@ -346,34 +368,52 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
     }
 }
 
-/// Top up every run cursor below half-full in parallel on the caller's Rayon pool.
-fn refill_low_cursors(cursors: &mut [RunCursor<'_>]) -> io::Result<()> {
+fn count_live(cursors: &[RunCursor<'_>]) -> usize {
+    cursors.iter().filter(|c| c.reader.is_some()).count()
+}
+
+/// Top up every run cursor below its low-water mark in parallel on the caller's Rayon pool.
+fn refill_low_cursors(cursors: &mut [RunCursor<'_>], budget: BatchBudget) -> io::Result<()> {
     cursors
         .par_iter_mut()
-        .filter(|c| c.needs_refill())
-        .try_for_each(RunCursor::fill_more)
+        .filter(|c| c.needs_refill(budget))
+        .try_for_each(|c| c.fill_more(budget))
 }
 
 /// Pop records in key order into up to `n_groups` full groups (fewer, plus the partial last group,
-/// once the runs are exhausted).
+/// once the runs are exhausted). When any cursor empties mid-wave, all low cursors refill in
+/// parallel on the existing Rayon pool (zero extra threads).
 fn fill_groups(
     heap: &mut BinaryHeap<Reverse<(RunKey, usize)>>,
     cursors: &mut [RunCursor<'_>],
-    n_groups: usize,
-    group_size: usize,
+    (n_groups, group_size): (usize, usize),
     timers: &mut MergeTimers,
 ) -> io::Result<Vec<Group>> {
     let (mut groups, mut cur) = (Vec::with_capacity(n_groups), Group::default());
+    let mut live_runs = count_live(cursors);
     while groups.len() < n_groups
         && let Some(Reverse((_, k))) = heap.pop()
     {
-        let c = &mut cursors[k];
-        if let Some((_, rec)) = c.head() {
+        if let Some((_, rec)) = cursors[k].head() {
             cur.bytes.extend_from_slice(rec);
             cur.ends.push(cur.bytes.len());
         }
-        c.advance(timers)?;
-        if let Some((key, _)) = c.head() {
+        cursors[k].i += 1;
+        if cursors[k].is_empty() {
+            if cursors[k].reader.is_some() {
+                let budget = batch_budget(n_groups, group_size, live_runs);
+                let t0 = timers.enabled.then(Instant::now);
+                refill_low_cursors(cursors, budget)?;
+                if let Some(t) = t0 {
+                    timers.serial_refill_ns = timers.serial_refill_ns.saturating_add(elapsed_ns(t));
+                    timers.serial_refill_calls += 1;
+                }
+                live_runs = count_live(cursors);
+            } else {
+                cursors[k].release_exhausted();
+            }
+        }
+        if let Some((key, _)) = cursors[k].head() {
             heap.push(Reverse((key, k)));
         }
         if cur.ends.len() == group_size {
@@ -386,14 +426,10 @@ fn fill_groups(
     Ok(groups)
 }
 
-/// The run's handle is shared with its (finished) writer, so start over at its first byte.
-fn open_run(mut run: &File) -> io::Result<RunReader<'_>> {
-    run.rewind()?;
-    let file = BufReader::with_capacity(32 << 10, RetryIo::new(run));
-    Ok(BufReader::with_capacity(
-        32 << 10,
-        MultiGzDecoder::new(file),
-    ))
+/// Open one run extent on the shared scratch file via positional `read_at` (`pread`).
+fn open_run(file: &File, ext: Extent) -> RunReader<'_> {
+    let reader = BufReader::with_capacity(32 << 10, RetryIo::new(ExtentReader::new(file, ext)));
+    BufReader::with_capacity(32 << 10, MultiGzDecoder::new(reader))
 }
 
 #[cfg(test)]
@@ -416,7 +452,7 @@ mod tests {
         n_runs: usize,
         recs_per_run: usize,
     ) -> io::Result<(SpillRuns, Vec<u32>)> {
-        let (mut spill, mut want) = (SpillRuns::new(Path::new("/dev/null")), Vec::new());
+        let (mut spill, mut want) = (SpillRuns::new(Path::new("/dev/null"), None), Vec::new());
         for k in 0..n_runs {
             let mut raw = Vec::new();
             for j in 0..recs_per_run {
