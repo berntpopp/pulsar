@@ -5,11 +5,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-dea584?logo=rust&logoColor=white" alt="Rust 1.99.1"></a>
   <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.26.0"><img src="https://img.shields.io/badge/version-v0.26.0-informational" alt="Version v0.26.0"></a>
+  <a href="docs/known-limits.md"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
 PULSAR aligns short and long RNA-seq reads. In the same run it can count genes and exons, call variants and fusions, and write splice tables. Two cohort commands then find splicing and expression outliers from those tables, without re-reading BAMs. It supports short reads (Illumina PE/SE) and long reads (ONT direct RNA/cDNA, PacBio HiFi), and is developed alongside its companion simulator and scorer [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
-
-> **Research software.** PULSAR is not a medical device and is not certified for clinical diagnostic use.
 
 ## Install
 
