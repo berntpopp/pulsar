@@ -1,5 +1,7 @@
 # H8 — Native VCF-Free RNA-seq Variant Discovery, `ADAR` `A-to-I` Filtering, Bipartite `MEC` Phasing & `ASJ`/`ASE`
 
+> **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release.
+
 - **Gate Verdict:** `PASS` (note of 2026-12-22: internal consistency only, no external truth was scored)
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`

@@ -1,5 +1,7 @@
 # H6 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46`) Head-to-Head vs `STAR 2.7.11b` & `HISAT2 2.2.1`
 
+> **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release.
+
 - **Gate Verdict:** `PASS`
 - **Git SHA:** `f34e0e08808f` (`PULSAR v0.12.0`)
 - **Seed / Determinism:** `42` (`Deterministic input-order frag_id + BTreeMap reduction`)

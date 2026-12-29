@@ -1,5 +1,7 @@
 # H2 — 64B Cache-Line Bucket + 24-Slot Coroutine Prefetch + HugePages
 
+> **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release.
+
 - **Gate Verdict:** `PASS`
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`

@@ -1,5 +1,7 @@
 # H7 — Real Human Long-Read RNA-seq (`SG-NEx` ONT `directRNA` & `directcDNA` on `GRCh38 chr22`)
 
+> **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release.
+
 - **Gate Verdict:** `FAIL` (corrected 2026-12-22, numbers unchanged: the registered gate is junction F1 `>= 70 %` exact or `>= 80 %` at ±10 bp; this run had been judged with ±10 bp `>= 30 %`)
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`

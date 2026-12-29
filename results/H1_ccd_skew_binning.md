@@ -1,5 +1,7 @@
 # H1 — Two-Stage CCD Write-Combining Radix Binning
 
+> **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release.
+
 - **Gate Verdict:** `PASS`
 - **Scale:** `Full`
 - **Git SHA:** `f34e0e08808f`
