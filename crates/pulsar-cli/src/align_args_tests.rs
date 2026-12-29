@@ -137,3 +137,28 @@ fn sidecars_belong_to_the_first_output_that_is_a_file() {
     assert_eq!(main("-o /dev/stdout"), None);
     assert_eq!(sidecars(Path::new("/proc/self/fd/1")).len(), 0);
 }
+
+#[test]
+fn write_bai_and_long_out_bam_flags_validate_cleanly() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    for bad in [
+        "--fasta r.fa --single 1.fq --write-bai",
+        "--fasta r.fa --single 1.fq -o out.sam --write-bai",
+        "--fasta r.fa --long l.fq -o out.sam --write-bai",
+        "--fasta r.fa --single 1.fq --out-bam /dev/stdout --write-bai",
+        "--fasta r.fa --single 1.fq --out-bam 1.fq --write-bai",
+    ] {
+        assert!(parse_align_args(&ws(bad)).is_err(), "{bad}");
+    }
+    for ok in [
+        "--fasta r.fa --single 1.fq -o out.bam --write-bai",
+        "--fasta r.fa --pair 1.fq 2.fq --out-bam out.bam --write-bai",
+        "--fasta r.fa --long l.fq -o out.bam",
+        "--fasta r.fa --long l.fq --out-bam out.bam --write-bai",
+        "--fasta r.fa --long l.fq -o out.bam --write-bai",
+    ] {
+        let opts = parse_align_args(&ws(ok)).expect(ok);
+        assert!(opts.out_bam.is_some(), "{ok}");
+        assert_eq!(opts.write_bai, ok.contains("--write-bai"), "{ok}");
+    }
+}

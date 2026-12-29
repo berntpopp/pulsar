@@ -50,7 +50,10 @@ fn open_sorted_outputs(
         })
         .transpose()?;
     let bam = (spec.out_bam.as_deref())
-        .map(|p| SortingBamWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS))
+        .map(|p| {
+            SortingBamWriter::create(p, &index.chroms, rg_and_cl, DEFAULT_SPILL_PAIRS)
+                .map(|w| w.with_bai(spec.write_bai))
+        })
         .transpose()?;
     Ok((cram, bam))
 }

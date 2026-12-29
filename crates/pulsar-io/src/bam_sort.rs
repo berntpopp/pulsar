@@ -10,11 +10,12 @@
 //! error or drop, and the runs vanish with the process.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulsar_core::index::rayon::prelude::*;
 
-use crate::bam_merge::{Group, merge_runs};
+use crate::bai::{BaiBuilder, RecSpan};
+use crate::bam_merge::{Group, merge_runs_typed};
 use crate::bam_write::{
     BamScratch, BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record,
     record_position,
@@ -26,19 +27,23 @@ use crate::ga4gh::extract_rg_id;
 use crate::partial_file::OutputFile;
 use crate::spill::{GROUP, GROUPS_PER_WRITE, RunWriter, SpillRuns, gzip_member, push_run_entry};
 
-/// Pairs buffered in RAM before a sorted run is spilled to disk (~1.1 GB for 2x150 PE).
-pub const DEFAULT_SPILL_PAIRS: usize = 1_000_000;
+/// Pairs buffered in RAM before a sorted run is spilled to disk (`16 * 16,384`, ~290 MB for 2x150
+/// PE). Exact multiple of the 16,384-pair stream chunk so `Vec` never doubles past the cap.
+pub const DEFAULT_SPILL_PAIRS: usize = 262_144;
 
 /// Coordinate-sorted BAM writer whose memory is bounded by `spill_pairs`, not by input size.
 #[derive(Debug)]
 pub struct SortingBamWriter {
     out: StreamingBamWriter<OutputFile>,
+    bam_path: PathBuf,
+    n_refs: usize,
     rg_id: Option<String>,
     spill_pairs: usize,
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
     next_index: u64,
     spill: SpillRuns,
+    bai: Option<BaiBuilder>,
 }
 
 /// One full buffer on its way to a run, starting at global pair index `base`.
@@ -66,13 +71,23 @@ impl SortingBamWriter {
             })?;
         Ok(Self {
             out,
+            bam_path: path.to_path_buf(),
+            n_refs: contigs.len(),
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
             spill_pairs: spill_pairs.max(1),
             pairs: Vec::new(),
             mates: Vec::new(),
             next_index: 0,
             spill: SpillRuns::new(path),
+            bai: None,
         })
+    }
+
+    /// Enable writing `<bam>.bai` atomically after the BAM is flushed and published.
+    #[must_use]
+    pub fn with_bai(mut self, enabled: bool) -> Self {
+        self.bai = enabled.then(|| BaiBuilder::new(self.n_refs));
+        self
     }
 
     /// Move `pairs` (and copy their `mates`) into the buffer, spilling a sorted run when full.
@@ -95,13 +110,32 @@ impl SortingBamWriter {
     /// SHA-256 (hex) and size, hashed as it was written (`None` for a special output).
     pub fn finish(mut self) -> io::Result<Option<(String, u64)>> {
         if self.spill.runs().is_empty() {
-            self.out.write_chunk(&self.pairs, &self.mates)?;
+            self.out
+                .write_chunk_indexed(&self.pairs, &self.mates, &mut self.bai)?;
         } else {
             self.spill_run(false)?;
             self.spill.wait()?;
-            merge_runs(&self.spill, compress_group, |b| self.out.write_raw(b))?;
+            let want_bai = self.bai.is_some();
+            let (out, bai) = (&mut self.out, &mut self.bai);
+            merge_runs_typed(
+                &self.spill,
+                GROUP,
+                |g| compress_group(g, want_bai),
+                |(blocks, spans)| {
+                    let base = out.bytes_written();
+                    out.write_raw(blocks)?;
+                    if let Some(idx) = bai.as_mut() {
+                        idx.push_group(base, spans)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        self.out.finish()?.finish()
+        let digest = self.out.finish()?.finish()?;
+        if let Some(bai) = self.bai {
+            bai.write_to(&self.bam_path)?;
+        }
+        Ok(digest)
     }
 
     /// Move the buffer out as the next run: written by a Rayon task (`background`) or here.
@@ -158,11 +192,11 @@ fn encode_run_group(
     gzip_member(&out)
 }
 
-/// The BGZF blocks of one packing group.
-fn compress_group(g: &Group) -> io::Result<Vec<u8>> {
-    let mut packer = BgzfPacker::default();
+/// The BGZF blocks (and optional relative BAI spans) of one packing group.
+fn compress_group(g: &Group, want_bai: bool) -> io::Result<(Vec<u8>, Vec<RecSpan>)> {
+    let mut packer = BgzfPacker::new(want_bai);
     g.records().try_for_each(|r| packer.push(r))?;
-    packer.finish()
+    packer.finish_indexed()
 }
 
 #[cfg(test)]
@@ -419,5 +453,40 @@ mod tests {
         write_sorted(&p, 2)?;
         assert_eq!(names()?, ["x.bam"]);
         std::fs::remove_dir_all(&dir)
+    }
+
+    /// ID-03: `DEFAULT_SPILL_PAIRS` (`262_144 = 16 * 16_384`) fills exactly without `Vec` doubling.
+    #[test]
+    fn default_spill_pairs_matches_stream_chunk_without_vec_doubling() -> io::Result<()> {
+        assert_eq!(DEFAULT_SPILL_PAIRS, 262_144);
+        let p = tmp("cap_262144");
+        let mut w = SortingBamWriter::create(&p, &contigs(), (None, None), DEFAULT_SPILL_PAIRS)
+            .map_err(io::Error::other)?;
+        let empty = FastqPair {
+            id: String::new(),
+            r1: PackedRead2Bit::unpaired_empty(),
+            r2: PackedRead2Bit::unpaired_empty(),
+            q1: Vec::new(),
+            q2: Vec::new(),
+            long_seqs: None,
+        };
+        let chunk_m = vec![(None, None); 16_384];
+        // Run 1: 15 chunks reach 245,760 with capacity == 262,144; 16th hits 262,144 and spills.
+        for _ in 0..15 {
+            w.push(&mut vec![empty.clone(); 16_384], &chunk_m)?;
+        }
+        assert_eq!(w.pairs.capacity(), DEFAULT_SPILL_PAIRS);
+        assert_eq!(w.mates.capacity(), DEFAULT_SPILL_PAIRS);
+        w.push(&mut vec![empty.clone(); 16_384], &chunk_m)?;
+        assert_eq!(w.pairs.capacity(), DEFAULT_SPILL_PAIRS);
+        assert_eq!(w.mates.capacity(), DEFAULT_SPILL_PAIRS);
+        // Run 2: pre-allocated capacity stays exact across all 15 chunks before the next spill.
+        for _ in 0..15 {
+            w.push(&mut vec![empty.clone(); 16_384], &chunk_m)?;
+        }
+        assert_eq!(w.pairs.capacity(), DEFAULT_SPILL_PAIRS);
+        assert_eq!(w.mates.capacity(), DEFAULT_SPILL_PAIRS);
+        drop(w);
+        Ok(())
     }
 }

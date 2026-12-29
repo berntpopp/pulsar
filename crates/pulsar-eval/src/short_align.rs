@@ -46,6 +46,7 @@ pub struct CustomGenomeBenchSpec {
     pub pg_line: Option<String>,
     pub out_sam: Option<PathBuf>,
     pub out_bam: Option<PathBuf>,
+    pub write_bai: bool,
     pub out_cram: Option<PathBuf>,
     pub out_fraser: Option<PathBuf>,
     pub out_counts: Option<PathBuf>,
@@ -156,6 +157,8 @@ pub fn run_custom_genome_benchmark(
         (spec.primary_only, spec.low_mem, false),
     )?;
     let quant = GeneQuantIndex::build(loaded.index.chroms.len(), &loaded.q_txs);
+    let gtf_transcripts = loaded.txs.len();
+    loaded.txs = Vec::new();
     let t1 = Instant::now();
     let ((summary, q_recs), accs, digests, sr_fusions) =
         stream_align_and_write_outputs(spec, &mut loaded.index, &loaded.snps, quant)?;
@@ -170,7 +173,7 @@ pub fn run_custom_genome_benchmark(
     write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, accs)?;
     let mut report = build_bench_report(
         &loaded.index,
-        (loaded.txs.len(), loaded.snps.len(), expressed),
+        (gtf_transcripts, loaded.snps.len(), expressed),
         (loaded.build_ms, align_ms),
         &summary,
     );

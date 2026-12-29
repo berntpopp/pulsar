@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 
 use pulsar_core::config::{AlignConfig, LibraryStrand, PulsarConfig, PulsarPreset};
 use pulsar_eval::real_data::CustomGenomeBenchSpec;
-use pulsar_io::error::IoError;
 use pulsar_io::partial_file::is_device_path;
 use pulsar_io::path_guard::{Named, check_paths};
 
-use crate::CliError;
-use crate::provenance::validate_rg_line;
+#[path = "align_args_validate.rs"]
+mod validate;
+
+use self::validate::{bai_output, require_inputs, validate_align_opts};
+pub(crate) use self::validate::{
+    check_cohort_paths, check_run_paths, create_parents, sidecars, validate_run,
+};
 
 /// Most worker threads accepted; a larger number is a typo that would only exhaust the system.
 const MAX_THREADS: usize = 1024;
@@ -57,6 +61,7 @@ pub(crate) struct AlignOpts {
     pub(crate) out_alignment: Option<PathBuf>,
     pub(crate) out_sam: Option<PathBuf>,
     pub(crate) out_bam: Option<PathBuf>,
+    pub(crate) write_bai: bool,
     pub(crate) out_cram: Option<PathBuf>,
     pub(crate) out_fraser: Option<PathBuf>,
     pub(crate) out_counts: Option<PathBuf>,
@@ -125,6 +130,7 @@ impl AlignOpts {
             pg_line: None,
             out_sam: self.out_sam.clone(),
             out_bam: self.out_bam.clone(),
+            write_bai: self.write_bai,
             out_cram: self.out_cram.clone(),
             out_fraser: self.out_fraser.clone(),
             out_counts: self.out_counts.clone(),
@@ -184,7 +190,7 @@ static PATH_FLAGS: [PathFlag; 17] = [
     path_flag!(["--vcf", "-v"], vcf, Input, Any, gtf: false),
     path_flag!(["--index"], index, Input, Any, gtf: false),
     path_flag!(["--out-sam"], out_sam, Output, Any, gtf: false),
-    path_flag!(["--out-bam"], out_bam, Output, Short, gtf: false),
+    path_flag!(["--out-bam"], out_bam, Output, Any, gtf: false),
     path_flag!(["--out-cram", "--out-pcrm"], out_cram, Output, Short, gtf: false),
     path_flag!(["--out-vcf"], out_vcf, Output, Short, gtf: false),
     path_flag!(["--out-phased-vcf"], out_phased_vcf, Output, Long, gtf: false),
@@ -339,39 +345,6 @@ pub(crate) fn parse_index_args(args: &[String]) -> Result<IndexOpts, String> {
     })
 }
 
-/// The checks common to every command that reads a genome.
-fn require_inputs(opts: &AlignOpts) -> Result<(), String> {
-    if opts.fasta.as_os_str().is_empty() {
-        return Err("--fasta <ref.fa> is required".to_owned());
-    }
-    if opts.vcf_sample.is_some() && opts.vcf.is_none() {
-        return Err("--vcf-sample requires --vcf <vars.vcf>".to_owned());
-    }
-    Ok(())
-}
-
-/// The files written next to the output `out`.
-pub(crate) fn sidecars(out: &Path) -> Vec<PathBuf> {
-    if is_device_path(out) {
-        return Vec::new();
-    }
-    [".config.toml", ".prov.json"]
-        .iter()
-        .map(|ext| PathBuf::from(format!("{}{ext}", out.display())))
-        .collect()
-}
-
-/// Refuse outputs (`extra` ones included) that would replace an input or each other. The sidecars
-/// belong to the first of `extra` or, without one, to the first output of `opts`.
-pub(crate) fn check_run_paths(opts: &AlignOpts, extra: &[Named<'_>]) -> Result<(), String> {
-    let mut written = extra.to_vec();
-    written.extend(opts.outputs());
-    let main = extra.first().map(|e| e.1).or_else(|| opts.sidecar_output());
-    let side = main.map(sidecars).unwrap_or_default();
-    written.extend(side.iter().map(|p| ("the sidecar", p.as_path())));
-    check_paths(&opts.inputs(), &written)
-}
-
 impl AlignOpts {
     /// The output whose name the sidecars extend; `None` when everything goes to devices.
     pub(crate) fn sidecar_output(&self) -> Option<&Path> {
@@ -380,38 +353,6 @@ impl AlignOpts {
             .chain(self.outputs().into_iter().map(|o| o.1))
             .find(|p| !is_device_path(p))
     }
-}
-
-/// [`check_paths`] for a cohort command: `<sample>=<table>` inputs, `-o <out>` and `<out><ext>`.
-pub(crate) fn check_cohort_paths<'a>(
-    samples: impl IntoIterator<Item = &'a (String, PathBuf)>,
-    out: &Path,
-    exts: &[&str],
-) -> Result<(), CliError> {
-    let inputs: Vec<Named<'_>> = samples
-        .into_iter()
-        .map(|(name, p)| (name.as_str(), p.as_path()))
-        .collect();
-    let side: Vec<PathBuf> = exts
-        .iter()
-        .map(|ext| PathBuf::from(format!("{}{ext}", out.display())))
-        .collect();
-    let mut written = vec![("-o", out)];
-    written.extend(side.iter().map(|p| ("the extra table", p.as_path())));
-    check_paths(&inputs, &written).map_err(CliError::InvalidArgs)
-}
-
-/// Create the directories of the outputs.
-pub(crate) fn create_parents<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), IoError> {
-    for parent in paths.into_iter().filter_map(Path::parent) {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| IoError::File {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-    Ok(())
 }
 
 /// Parse CLI arguments for `pulsar align`, applying layered config (`Default` → `--preset` → `--config` → CLI).
@@ -442,7 +383,11 @@ pub(crate) fn parse_align_args(args: &[String]) -> Result<AlignOpts, String> {
     // Check `--config` against both outputs and their sidecars (`#416`), so `--config o.sam.config.toml -o o.sam` never overwrites the user's config.
     let configs: Vec<Named<'_>> = configs.iter().map(|p| ("--config", p.as_path())).collect();
     let side = opts.sidecar_output().map(sidecars).unwrap_or_default();
+    let bai = bai_output(&opts);
     let mut written = opts.outputs();
+    if let Some(p) = bai.as_deref() {
+        written.push(("--write-bai", p));
+    }
     written.extend(side.iter().map(|p| ("the sidecar", p.as_path())));
     check_paths(&configs, &written)?;
     Ok(opts)
@@ -587,6 +532,7 @@ fn apply_one_align_flag(
         "--fq1" | "-1" => seen.fq1s.push(next_path(args, i, "--fq1")?),
         "--fq2" | "-2" => seen.fq2s.push(next_path(args, i, "--fq2")?),
         "--out" | "-o" => assign_out_by_ext(opts, next_path(args, i, "-o")?)?,
+        "--write-bai" => opts.write_bai = true,
         "--out-fusions" => _ = apply_path_flag(args, i, opts)?,
         "--fusion-min-reads" => opts.fusion_min_reads = Some(min_reads_arg(args, i)?),
         "--two-pass" => {
@@ -610,85 +556,6 @@ fn min_reads_arg(args: &[String], i: &mut usize) -> Result<usize, String> {
     let v = next_val(args, i, "--fusion-min-reads")?;
     let n = v.parse::<usize>().ok().filter(|&n| n >= 1);
     n.ok_or_else(|| "--fusion-min-reads must be an integer >= 1".to_owned())
-}
-
-/// The checks of `align` and `bench`: required inputs, and outputs that fit the kind of reads.
-pub(crate) fn validate_run(opts: &AlignOpts) -> Result<(), String> {
-    require_inputs(opts)?;
-    if opts.has_short_reads() && opts.is_long() {
-        return Err(
-            "cannot combine short-read (--pair/--fq1/--fq2/--single) and --long in the same invocation"
-                .to_owned(),
-        );
-    }
-    for (f, p) in opts.set_flags(Role::Output) {
-        let flag = f.names[0];
-        if f.reads == Reads::Long && !opts.is_long() {
-            return Err(format!("{flag} requires --long reads"));
-        }
-        if f.reads == Reads::Short && opts.is_long() {
-            return Err(format!(
-                "{flag} requires short reads (--pair/--single); --long writes SAM, --out-phased-vcf, --out-asj and --out-fusions"
-            ));
-        }
-        if f.needs_gtf && opts.gtf.is_none() {
-            return Err(format!("{flag} requires --gtf <genes.gtf>"));
-        }
-        if flag == "--out-sam" && ext_of(p) == "gz" {
-            return Err(format!(
-                "'{}': SAM output is not compressed; write .bam, or --out-sam /dev/stdout | gzip",
-                p.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_align_opts(opts: &mut AlignOpts, short_only: &[String]) -> Result<(), String> {
-    check_threads(opts.config.threads)?; // `--config` sets it too
-    if let Some(rg) = opts.rg_line.as_deref() {
-        validate_rg_line(rg)?;
-    }
-    if opts.is_long() && opts.out_phased_vcf.is_none() {
-        opts.out_phased_vcf = opts.out_vcf.take();
-    }
-    validate_run(opts)?;
-    if !opts.has_short_reads() && !opts.is_long() {
-        return Err("at least one --pair <r1> <r2>, --single <reads.fq.gz>, or --long <reads.fq.gz> is required".to_owned());
-    }
-    validate_effect(opts, short_only)?;
-    if opts.outputs().is_empty() {
-        let stdout_p = PathBuf::from("/dev/stdout");
-        opts.out_sam = Some(stdout_p.clone());
-        opts.out_alignment = Some(stdout_p);
-    }
-    check_run_paths(opts, &[])
-}
-
-/// Refuse options that contradict the run; warn about gene-table options without a gene table.
-#[expect(clippy::print_stderr, reason = "ineffective-option warning")]
-fn validate_effect(opts: &AlignOpts, short_only: &[String]) -> Result<(), String> {
-    if let Some(flag) = short_only.first().filter(|_| opts.is_long()) {
-        return Err(format!(
-            "{flag} applies to short reads (--pair/--single) only"
-        ));
-    }
-    let count_flag = short_only
-        .iter()
-        .find(|f| QUANT_FLAGS.contains(&f.as_str()));
-    if let Some(flag) = count_flag.filter(|_| opts.out_counts.is_none()) {
-        // Harmless, and pipelines pass these unconditionally: say so instead of failing.
-        eprintln!(
-            "warning: {flag} changes only the gene table and has no effect without --out-counts"
-        );
-    }
-    if opts.vcf.is_some() && short_only.iter().any(|f| f == "--ase-from-calls") {
-        return Err("--ase-from-calls is for runs without --vcf; give only one of them".to_owned());
-    }
-    if opts.fusion_min_reads.is_some() && opts.out_fusions.is_none() {
-        return Err("--fusion-min-reads requires --out-fusions <out.tsv>".to_owned());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

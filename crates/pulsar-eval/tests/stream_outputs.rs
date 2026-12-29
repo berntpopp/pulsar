@@ -155,6 +155,21 @@ fn single_end_reads_stream_to_sam_and_bam() {
     let sam = std::fs::read_to_string(dir.join("x.sam")).unwrap_or_default();
     assert_eq!(sam.lines().filter(|l| !l.starts_with('@')).count(), PAIRS);
     assert!(std::fs::metadata(dir.join("x.bam")).is_ok_and(|m| m.len() > 1_000));
+    assert!(!dir.join("x.bam.bai").exists(), "no .bai without write_bai");
+    let bai_spec = CustomGenomeBenchSpec {
+        write_bai: true,
+        out_sam: None,
+        out_fraser: None,
+        out_counts: None,
+        out_bedgraph: None,
+        out_exon_counts: None,
+        out_ir: None,
+        out_dog: None,
+        out_qc: None,
+        ..spec
+    };
+    assert!(run_in_pool(&bai_spec, 3));
+    assert!(std::fs::metadata(dir.join("x.bam.bai")).is_ok_and(|m| m.len() > 32));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

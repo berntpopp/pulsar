@@ -11,6 +11,7 @@ use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::SpliceStrand;
 
+use crate::bai::{BaiBuilder, RecMeta, RecSpan, flush_bgzf_with_spans, parse_rec_meta};
 use crate::bam_min::bad_bam;
 use crate::error::IoError;
 use crate::fasta::ContigView;
@@ -89,6 +90,7 @@ pub fn compress_bgzf_block(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
 pub struct StreamingBamWriter<W: Write> {
     wtr: W,
     rg_id: Option<String>,
+    bytes_written: u64,
 }
 
 impl StreamingBamWriter<BufWriter<RetryIo<File>>> {
@@ -121,10 +123,11 @@ impl<W: Write> StreamingBamWriter<W> {
         contigs: &[C],
         rg_and_cl: (Option<&str>, Option<&str>),
     ) -> io::Result<Self> {
-        write_bam_header_to_writer(&mut wtr, contigs, rg_and_cl)?;
+        let bytes_written = write_bam_header_counted(&mut wtr, contigs, rg_and_cl)?;
         Ok(Self {
             wtr,
             rg_id: rg_and_cl.0.and_then(extract_rg_id),
+            bytes_written,
         })
     }
 
@@ -134,12 +137,45 @@ impl<W: Write> StreamingBamWriter<W> {
         pairs: &[FastqPair],
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     ) -> io::Result<()> {
-        write_bam_records_chunk(&mut self.wtr, pairs, mates, self.rg_id.as_deref())
+        self.write_chunk_indexed(pairs, mates, &mut None)
+    }
+
+    /// Compress and write a coordinate-sorted chunk, updating `bai` with exact virtual offsets.
+    pub(crate) fn write_chunk_indexed(
+        &mut self,
+        pairs: &[FastqPair],
+        mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
+        bai: &mut Option<BaiBuilder>,
+    ) -> io::Result<()> {
+        let want_bai = bai.is_some();
+        let records = chunk_records(pairs, mates);
+        for sup in records.chunks(4_096 * 32) {
+            let rg_id = self.rg_id.as_deref();
+            let packed = sup
+                .par_chunks(4_096)
+                .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id, want_bai))
+                .collect::<io::Result<Vec<_>>>()?;
+            for (blocks, spans) in packed {
+                let base = self.bytes_written;
+                self.write_raw(&blocks)?;
+                if let Some(idx) = bai.as_mut() {
+                    idx.push_group(base, &spans)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compressed bytes written to the underlying BAM stream so far (for BGZF virtual offsets).
+    pub(crate) const fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 
     /// Write already-compressed `BGZF` blocks (the external-sort merge in `bam_sort`).
     pub(crate) fn write_raw(&mut self, blocks: &[u8]) -> io::Result<()> {
-        self.wtr.write_all(blocks)
+        self.wtr.write_all(blocks)?;
+        self.bytes_written += u64::try_from(blocks.len()).map_err(io::Error::other)?;
+        Ok(())
     }
 
     /// Emit the mandatory 28-byte `BGZF_EOF` block and flush the underlying writer.
@@ -154,10 +190,21 @@ pub fn write_bam_header_to_writer<W: Write, C: ContigView>(
     contigs: &[C],
     rg_and_cl: (Option<&str>, Option<&str>),
 ) -> io::Result<()> {
+    write_bam_header_counted(wtr, contigs, rg_and_cl).map(drop)
+}
+
+fn write_bam_header_counted<W: Write, C: ContigView>(
+    wtr: &mut W,
+    contigs: &[C],
+    rg_and_cl: (Option<&str>, Option<&str>),
+) -> io::Result<u64> {
+    let mut written = 0u64;
     for slice in encode_bam_header_bytes(contigs, rg_and_cl.0, rg_and_cl.1).chunks(60_000) {
-        wtr.write_all(&compress_bgzf_block(slice)?)?;
+        let blk = compress_bgzf_block(slice)?;
+        wtr.write_all(&blk)?;
+        written += u64::try_from(blk.len()).map_err(io::Error::other)?;
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Coordinate-sort a batch of paired-end alignments and write it as `BGZF` BAM blocks to `wtr`.
@@ -169,9 +216,9 @@ pub fn write_bam_records_chunk<W: Write>(
 ) -> io::Result<()> {
     let records = chunk_records(pairs, mates);
     for sup in records.chunks(4_096 * 32) {
-        for b in sup
+        for (b, _) in sup
             .par_chunks(4_096)
-            .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id))
+            .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id, false))
             .collect::<io::Result<Vec<_>>>()?
         {
             wtr.write_all(&b)?;
@@ -279,15 +326,16 @@ fn encode_and_compress_record_chunk(
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_id: Option<&str>,
-) -> io::Result<Vec<u8>> {
-    let mut packer = BgzfPacker::default();
+    want_bai: bool,
+) -> io::Result<(Vec<u8>, Vec<RecSpan>)> {
+    let mut packer = BgzfPacker::new(want_bai);
     let mut scratch = BamScratch::default();
     for &(i, is_r2) in rec_chunk {
         scratch.rec.clear();
         encode_bam_record(&mut scratch, (pairs, mates), (i, is_r2), rg_id);
         packer.push(&scratch.rec)?;
     }
-    packer.finish()
+    packer.finish_indexed()
 }
 
 /// Append the binary BAM record of mate `is_r2` of pair `i` to `scratch.rec`.
@@ -308,28 +356,55 @@ pub(crate) fn encode_bam_record(
     append_bam_mate_record(scratch, (&p.id, role, rg_id), rq, pair);
 }
 
-/// Packs one 4,096-record group into BGZF blocks: a block closes before the record that would
-/// push it past 65,280 bytes. In-memory and merged (external-sort) BAM output share this rule,
-/// so both give the same bytes.
+/// Packs one record group into BGZF blocks: a block closes before the record that would push it
+/// past 65,280 bytes. In-memory and merged (external-sort) BAM output share this rule, so both
+/// give the same bytes. When `index` is enabled, relative BGZF virtual offsets are recorded too.
 #[derive(Default)]
 pub(crate) struct BgzfPacker {
     raw: Vec<u8>,
     out: Vec<u8>,
+    index: bool,
+    pending: Vec<(RecMeta, usize, usize)>,
+    spans: Vec<RecSpan>,
 }
 
 impl BgzfPacker {
+    pub(crate) fn new(index: bool) -> Self {
+        Self {
+            index,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn push(&mut self, rec: &[u8]) -> io::Result<()> {
         if !self.raw.is_empty() && self.raw.len() + rec.len() > 65_280 {
-            flush_bgzf_blocks(&mut self.out, &self.raw)?;
-            self.raw.clear();
+            self.flush_raw()?;
         }
+        let u_start = self.raw.len();
         self.raw.extend_from_slice(rec);
+        if self.index {
+            self.pending
+                .push((parse_rec_meta(rec)?, u_start, self.raw.len()));
+        }
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> io::Result<Vec<u8>> {
-        flush_bgzf_blocks(&mut self.out, &self.raw)?;
-        Ok(self.out)
+    fn flush_raw(&mut self) -> io::Result<()> {
+        if self.raw.is_empty() {
+            return Ok(());
+        }
+        if self.index {
+            flush_bgzf_with_spans(&mut self.out, &self.raw, &mut self.pending, &mut self.spans)?;
+        } else {
+            flush_bgzf_blocks(&mut self.out, &self.raw)?;
+        }
+        self.raw.clear();
+        Ok(())
+    }
+
+    pub(crate) fn finish_indexed(mut self) -> io::Result<(Vec<u8>, Vec<RecSpan>)> {
+        self.flush_raw()?;
+        Ok((self.out, self.spans))
     }
 }
 
@@ -459,20 +534,25 @@ fn append_packed_bam_seq_and_qual(
     }
 }
 
-/// Encode an over-length ASCII mate (`> 192 bp`) as BAM 4-bit `SEQ` nibbles plus Phred `QUAL`.
-fn append_ascii_bam_seq_and_qual(buf: &mut Vec<u8>, seq: &[u8], raw_qual: &[u8], is_rc: bool) {
-    let fwd = |b: u8| match b {
-        b'A' => 1u8,
-        b'C' => 2,
-        b'G' => 4,
-        b'T' => 8,
+/// Encode an ASCII sequence (`acgt`/`ACGT`/`Uu`) as BAM 4-bit `SEQ` nibbles plus Phred `QUAL`.
+pub(crate) fn append_ascii_bam_seq_and_qual(
+    buf: &mut Vec<u8>,
+    seq: &[u8],
+    raw_qual: &[u8],
+    is_rc: bool,
+) {
+    let fwd = |b: u8| match b | 0x20 {
+        b'a' => 1u8,
+        b'c' => 2,
+        b'g' => 4,
+        b't' | b'u' => 8,
         _ => 15,
     };
-    let rc = |b: u8| match b {
-        b'A' => 8u8,
-        b'C' => 4,
-        b'G' => 2,
-        b'T' => 1,
+    let rc = |b: u8| match b | 0x20 {
+        b'a' => 8u8,
+        b'c' => 4,
+        b'g' => 2,
+        b't' | b'u' => 1,
         _ => 15,
     };
     if is_rc {
@@ -527,7 +607,7 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "BAI bin <= 37449")]
-fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
+pub(crate) fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
     let end = end_excl.saturating_sub(1);
     for &(sh, base) in &[(14, 4681u32), (17, 585), (20, 73), (23, 9), (26, 1)] {
         if (beg >> sh) == (end >> sh) {

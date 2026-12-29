@@ -1,0 +1,190 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::*;
+use crate::align_args::parse_align_args;
+use crate::cmd_align::{execute_align, run_with_threads};
+
+#[test]
+fn long_sam_is_published_only_when_complete() -> io::Result<()> {
+    let out = std::env::temp_dir().join(format!("pulsar-lr-{}.sam", std::process::id()));
+    let mut spill = open_id_qual_spill(&out)?
+        .into_inner()
+        .map(RetryIo::into_inner)
+        .map_err(io::IntoInnerError::into_error)?;
+    let (sha, bytes) = write_long_sam_file(
+        &out,
+        &[],
+        (&FlatSeqStore::new(), &mut spill),
+        (&[], &BTreeMap::new()),
+        (&PulsarConfig::default(), None),
+    )?;
+    let partial = PathBuf::from(format!("{}.partial", out.display()));
+    assert!(out.exists() && !partial.exists(), "SAM renamed into place");
+    assert_eq!(sha, pulsar_core::config::sha256_hex(&fs::read(&out)?));
+    assert_eq!(bytes, fs::metadata(&out)?.len());
+    fs::remove_file(&out)
+}
+
+/// IO-14: an unmapped read without bases has `*` in both SEQ and QUAL.
+#[test]
+fn empty_long_read_has_a_placeholder_sequence() -> io::Result<()> {
+    let mut out = Vec::new();
+    let read = ("r", &b""[..], &b""[..]);
+    write_long_sam_line(&mut out, &mut String::new(), read, None, (&[], "", None))?;
+    assert_eq!(out, b"r\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\tNH:i:0\n");
+    Ok(())
+}
+
+const TEST_SEQ: &str = concat!(
+    "ACGTTGCAACGTTGCAAGCCGGTTAGCCGGTTAATTCCGGAATTCCGGCTAGCTGACTAGCTGA",
+    "TCGATCGATCGATCGAGGCCAATTGGCCAATTCCGGAATTCCGGAATTGCATGCATGCATGCAT",
+    "TATATATACGCGCGCGCTCTCTCTAGAGAGAGGTGTGTGTACACACACCACACACAGTGAGTGA",
+    "CAACCAACTGGTTGGTCCATCCAAGGTTGGAAGCTAGCTTTGCATGCAACGTTGCAAGCCGGTT"
+);
+
+#[test]
+fn long_align_single_pass_writes_phased_vcf_asj_sam_and_prov_outputs() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pulsar_long_pass_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let (fa, fq) = (dir.join("ref.fa"), dir.join("reads.fq"));
+    let (vcf_p, asj_p, sam_p) = (
+        dir.join("phased.vcf"),
+        dir.join("asj.tsv"),
+        dir.join("out.sam"),
+    );
+    fs::write(&fa, format!(">chr1\n{TEST_SEQ}\n"))?;
+    let (qual, unmapped) = ("I".repeat(TEST_SEQ.len()), "N".repeat(TEST_SEQ.len()));
+    let qual2 = "5".repeat(TEST_SEQ.len());
+    fs::write(
+        &fq,
+        format!("@r1\n{TEST_SEQ}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual2}\n"),
+    )?;
+    let raw_args = format!(
+        "--preset hifi --fasta {} --long {} --rg @RG\\tID:rgL1\\tSM:s1 --out-phased-vcf {} --out-asj {} -o {}",
+        fa.display(),
+        fq.display(),
+        vcf_p.display(),
+        asj_p.display(),
+        sam_p.display()
+    );
+    let args: Vec<String> = raw_args.split_whitespace().map(str::to_owned).collect();
+    let opts = parse_align_args(&args).map_err(io::Error::other)?;
+    execute_align(&opts).map_err(io::Error::other)?;
+    assert!(vcf_p.exists() && asj_p.exists() && sam_p.exists());
+    let vcf_txt = fs::read_to_string(&vcf_p)?;
+    assert!(vcf_txt.contains("##contig=<ID=chr1,length=256>"));
+    assert!(vcf_txt.contains("\tFORMAT\ts1\n"), "{vcf_txt}");
+    let sam_txt = fs::read_to_string(&sam_p)?;
+    assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
+    assert!(sam_txt.contains("DS:config_sha256=") && sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
+    assert_eq!(sam_txt.matches("\tRG:Z:rgL1").count(), 2);
+    // ids and qualities come back from the unlinked spill file (#369), which leaves no file
+    let r2 = format!("r2_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\t{unmapped}\t{qual2}\tNH:i:0");
+    let r1_ok = |l: &str| l.starts_with("r1\t") && l.contains(&qual);
+    assert!(sam_txt.contains(&r2) && sam_txt.lines().any(r1_ok));
+    let names: Vec<_> = fs::read_dir(&dir)?
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(!names.iter().any(|n| n.to_string_lossy().contains("idqual")));
+    let cfg_txt = fs::read_to_string(format!("{}.config.toml", sam_p.display()))?;
+    assert!(cfg_txt.contains("min_depth = 2") && cfg_txt.contains("min_alt_count = 1"));
+    let prov_txt = fs::read_to_string(format!("{}.prov.json", sam_p.display()))?;
+    assert!(prov_txt.contains("phased.vcf") && prov_txt.contains("asj.tsv"));
+    assert!(prov_txt.contains("reads.fq") && prov_txt.contains("ref.fa"));
+    let sam_digest = pulsar_core::config::sha256_hex(sam_txt.as_bytes());
+    assert!(
+        prov_txt.contains(&sam_digest),
+        "prov.json lacks the SAM sha256"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn assert_samtools_lr_bam(bam_p: &Path) -> io::Result<()> {
+    if Command::new("samtools").arg("--version").output().is_err() {
+        return Ok(());
+    }
+    assert!(
+        Command::new("samtools")
+            .args(["quickcheck"])
+            .arg(bam_p)
+            .status()?
+            .success()
+    );
+    let v = Command::new("samtools")
+        .args(["view"])
+        .arg(bam_p)
+        .output()?;
+    assert!(v.status.success());
+    let txt = String::from_utf8_lossy(&v.stdout);
+    assert!(
+        txt.contains("r1\t0\tchr1\t1\t") && txt.contains(TEST_SEQ),
+        "{txt}"
+    );
+    assert!(txt.contains("r2_unmapped\t4\t*\t0\t"), "{txt}");
+    let idxstats = Command::new("samtools")
+        .args(["idxstats"])
+        .arg(bam_p)
+        .output()?;
+    assert!(idxstats.status.success());
+    let st = String::from_utf8_lossy(&idxstats.stdout);
+    assert!(
+        st.contains("chr1\t256\t1\t0\n") && st.contains("*\t0\t0\t1\n"),
+        "{st}"
+    );
+    Ok(())
+}
+
+#[test]
+fn long_align_out_bam_with_write_bai_is_deterministic_across_threads() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pulsar_long_bam_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let (fa, fq) = (dir.join("ref.fa"), dir.join("reads.fq"));
+    fs::write(&fa, format!(">chr1\n{TEST_SEQ}\n"))?;
+    let (qual, unmapped) = ("I".repeat(TEST_SEQ.len()), "N".repeat(TEST_SEQ.len()));
+    fs::write(
+        &fq,
+        format!(
+            "@r1\n{}\n+\n{qual}\n@r2_unmapped\n{unmapped}\n+\n{qual}\n",
+            TEST_SEQ.to_ascii_lowercase()
+        ),
+    )?;
+    let (mut bams, mut bai_list) = (Vec::new(), Vec::new());
+    for t in [1usize, 4, 16] {
+        let bam_p = dir.join(format!("out_t{t}.bam"));
+        let raw = format!(
+            "--preset hifi -t 1 --fasta {} --long {} --rg @RG\\tID:rgL1\\tSM:s1 -o {} --write-bai",
+            fa.display(),
+            fq.display(),
+            bam_p.display(),
+        );
+        let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+        let opts = parse_align_args(&args).map_err(io::Error::other)?;
+        run_with_threads(t, || execute_long_align(&opts))?.map_err(io::Error::other)?;
+        let idx_p = pulsar_io::bai::bai_path(&bam_p);
+        bams.push(fs::read(&bam_p)?);
+        bai_list.push(fs::read(&idx_p)?);
+    }
+    assert!(bams[0] == bams[1] && bams[0] == bams[2], "1T==4T==16T BAM");
+    assert!(
+        bai_list[0] == bai_list[1] && bai_list[0] == bai_list[2],
+        "1T==4T==16T BAI"
+    );
+    let bam_p = dir.join("out_prov.bam");
+    let raw = format!(
+        "--preset hifi -t 2 --fasta {} --long {} --rg @RG\\tID:rgL1\\tSM:s1 -o {} --write-bai",
+        fa.display(),
+        fq.display(),
+        bam_p.display(),
+    );
+    let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+    execute_align(&parse_align_args(&args).map_err(io::Error::other)?).map_err(io::Error::other)?;
+    let prov = fs::read_to_string(format!("{}.prov.json", bam_p.display()))?;
+    assert!(prov.contains(&pulsar_core::config::sha256_hex(&fs::read(&bam_p)?)));
+    assert_samtools_lr_bam(&bam_p)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

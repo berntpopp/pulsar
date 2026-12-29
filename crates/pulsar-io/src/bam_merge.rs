@@ -65,6 +65,7 @@ struct RunBatch {
     recs: Group,
 }
 const RUN_BATCH: usize = 256; // x3 in flight per run: ~0.3 MB of 2x150 records
+const RUN_BATCH_BYTES: usize = 512 << 10; // byte cap for long-read runs
 type BatchRx = Receiver<io::Result<RunBatch>>;
 
 /// Inflate and parse run `name` into [`RunBatch`]es; the last one sent is empty (clean end).
@@ -73,7 +74,9 @@ fn decode_run(name: &Path, run: &File, tx: &SyncSender<io::Result<RunBatch>>) {
         let mut rec = Vec::new();
         loop {
             let mut b = RunBatch::default();
-            while b.keys.len() < RUN_BATCH {
+            while b.keys.is_empty()
+                || (b.keys.len() < RUN_BATCH && b.recs.bytes.len() < RUN_BATCH_BYTES)
+            {
                 let Some(key) = next_record(&mut r, &mut rec)? else {
                     break;
                 };
@@ -142,12 +145,23 @@ impl RunCursor {
 /// K-way merge of `spill` in 4,096-record groups like the in-memory path: `encode` turns a group
 /// into its output bytes, which `write` receives in order. Each run is inflated on its own thread;
 /// batch k+1 is merged while batch k is encoded and batch k-1 is written.
-// ponytail: one open file + 1 MiB buffer + thread per run (one run per 1M pairs); past ~1,000 runs
-// (1B pairs) `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
+// ponytail: one open file + 1 MiB buffer + thread per run (one run per 262k pairs); past ~1,000
+// runs `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
 pub(crate) fn merge_runs(
     spill: &SpillRuns,
     encode: impl Fn(&Group) -> io::Result<Vec<u8>> + Sync,
     mut write: impl FnMut(&[u8]) -> io::Result<()> + Send,
+) -> io::Result<()> {
+    merge_runs_typed(spill, GROUP, encode, |b| write(b))
+}
+
+/// Typed k-way merge with explicit `group_size` (e.g. `GROUP` for short reads, smaller for long
+/// reads to cap in-flight memory) and arbitrary encoded group payload `T` (e.g. BGZF + BAI spans).
+pub(crate) fn merge_runs_typed<T: Send + Sync>(
+    spill: &SpillRuns,
+    group_size: usize,
+    encode: impl Fn(&Group) -> io::Result<T> + Sync,
+    mut write: impl FnMut(&T) -> io::Result<()> + Send,
 ) -> io::Result<()> {
     std::thread::scope(|s| {
         let mut cursors = Vec::with_capacity(spill.runs().len());
@@ -162,14 +176,14 @@ pub(crate) fn merge_runs(
             .collect();
         // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
         let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
-        let (mut pending, mut compressed): (_, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+        let (mut pending, mut compressed): (_, Vec<T>) = (Vec::new(), Vec::new());
         loop {
             let (batch, (blocks, written)) = rayon::join(
-                || fill_groups(&mut heap, &mut cursors, n_groups),
+                || fill_groups(&mut heap, &mut cursors, n_groups, group_size),
                 || {
                     rayon::join(
                         || pending.par_iter().map(&encode).collect::<io::Result<_>>(),
-                        || compressed.iter().try_for_each(|b| write(b)),
+                        || compressed.iter().try_for_each(&mut write),
                     )
                 },
             );
@@ -177,7 +191,7 @@ pub(crate) fn merge_runs(
             compressed = blocks?;
             pending = batch?;
             if pending.is_empty() {
-                return compressed.iter().try_for_each(|b| write(b));
+                return compressed.iter().try_for_each(&mut write);
             }
         }
     })
@@ -189,6 +203,7 @@ fn fill_groups(
     heap: &mut BinaryHeap<Reverse<(RunKey, usize)>>,
     cursors: &mut [RunCursor],
     n_groups: usize,
+    group_size: usize,
 ) -> io::Result<Vec<Group>> {
     let (mut groups, mut cur) = (Vec::with_capacity(n_groups), Group::default());
     while groups.len() < n_groups
@@ -203,7 +218,7 @@ fn fill_groups(
         if let Some((key, _)) = c.head() {
             heap.push(Reverse((key, k)));
         }
-        if cur.ends.len() == GROUP {
+        if cur.ends.len() == group_size {
             groups.push(std::mem::take(&mut cur));
         }
     }

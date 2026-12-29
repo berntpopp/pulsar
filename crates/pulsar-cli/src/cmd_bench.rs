@@ -39,6 +39,7 @@ impl BenchOpts {
                 ("--index", run.index.is_some()),
                 ("--low-mem", run.low_mem),
                 ("--out-sam", run.out_sam.is_some()),
+                ("--out-bam", run.out_bam.is_some()),
                 ("--save-index", self.save_index.is_some()),
             ];
             if let Some((flag, _)) = ignored.iter().find(|f| f.1) {
