@@ -1,6 +1,6 @@
 # PULSAR CLI & Output Guide
 
-Detailed flag behaviour, cohort screens, quantification options, BAM/CRAM sorting, and fusion calling. For quick-start commands and benchmark highlights, see [`README.md`](../README.md).
+Detailed flag behaviour, cohort screens, quantification options, BAM/CRAM sorting, and fusion calling. See the [Documentation Hub](README.md) or [`README.md`](../README.md) for quick-start commands and benchmark links.
 
 ---
 
@@ -17,6 +17,7 @@ pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fras
 - **`n_split_ambiguous` (last column, also of `--out-fraser`):** The part of `n_split` from reads that fit two loci equally well. If it is close to `n_split`, the counts mix a gene with its copy (`SMN1`/`SMN2`) and a loss looks smaller than it is. Only the copy that gets these reads is marked; the other one has low counts and `0`. `NA`: the input table was written before `v0.25.0`.
 - **Sample QC (`out.tsv.samples.tsv`, in every mode):** columns `sample, calls, qc, tested`; `calls` is `NA` for ranks and `--all`. `qc` is the first that applies of `FAIL` (`> 50` calls), `NO_DATA` (no tested cell), `LOW_DATA` (fewer than half the cohort median), `STANDS_APART` (`bb-ae` only: no other sample shares its profile, alone or with one or two others; also on stderr) and `PASS`. `STANDS_APART` changes neither the model nor the table: check whether the library failed, was swapped or has far fewer reads than the others. If more than a quarter of the cohort stands apart, as with replicates or two libraries per person, nobody is marked and one line on stderr says so. For `NO_DATA`, `LOW_DATA` and `STANDS_APART`, few or zero calls are not evidence of normal splicing.
 - **Legacy null (`--null loo-bb`, v0.22):** Leave-one-out beta-binomial with pooled BH-FDR (~`4.3 GiB` at `N = 100`; `--all` streams in sample batches; rejects `--latent-q` and `--fdr-method`).
+- **Gene-level aggregation (`--gtf <genes.gtf>`, opt-in):** Emits `<out>.genes.tsv` (`padjustGene`) alongside the junction table; runs without `--gtf` remain byte-identical.
 - **Panel samples:** Joined to the background and not reported; must match tissue and library protocol (no cross-batch correction on real cohorts). See [`results/v0.20_splice_screen.md`](../results/v0.20_splice_screen.md) and [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md).
 
 ## Cohort Expression Outliers (`pulsar outrider`)
@@ -51,7 +52,7 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 
 ## BAM Sorting, Tags & `.pidx` Notes
 
-- **Coordinate-sorted BAM (`SO:coordinate`):** Bounded memory (≤ 1 M read pairs in RAM), gzip-compressed sorted spill runs in unlinked temporary files next to the output (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with `RetryIo` CephFS `EAGAIN` protection.
+- **Coordinate-sorted BAM (`SO:coordinate`) & native `.bai` (`--write-bai`):** Bounded memory (≤ 1 M read pairs in RAM), gzip-compressed sorted spill runs in unlinked temporary files next to the output (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with `RetryIo` CephFS `EAGAIN` protection. Supported for both short-read and `--long` runs; `--write-bai` emits a standard `.bam.bai` index alongside `.bam`.
 - **Outputs are complete or absent:** Every output is written to `<out>.partial` and renamed when finished, so a failed run keeps the previous file. A second run writing the same output stops with an error. `.pcrm` uses the same bounded-memory sort as BAM.
   - A file that is replaced keeps its permissions, group and (for root) owner; access lists are not kept. New files follow the umask.
   - A bind-mounted output file (`docker -v out.sam:/out.sam`) cannot be renamed over: the finished `.partial` is copied into it, so there must be room for both. If the result cannot be put in place, the `.partial` is kept and the error names it.

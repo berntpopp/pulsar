@@ -1,6 +1,6 @@
 # AGENTS.md — PULSAR
 
-Next-generation variant-graph & inline aberrant-splicing RNA-seq aligner in Rust (`MIT OR Apache-2.0`). Read [`ARCHITECTURE.md`](ARCHITECTURE.md) first for the hardware-calibrated 5-pillar architecture and 4 smoke-test specifications.
+Next-generation variant-graph & inline aberrant-splicing RNA-seq aligner in Rust (`MIT`). Read [`ARCHITECTURE.md`](ARCHITECTURE.md) first for the hardware-calibrated 5-pillar architecture and 4 smoke-test specifications.
 
 ## Hard rules
 1. **Clean room.** Implement strictly from published mathematical specifications and [`ARCHITECTURE.md`](ARCHITECTURE.md). Never copy, port, or translate GPL/LGPL source code (`HISAT2`, `Subread`, `BWA`, etc.). External tools and BAMs (`STAR`, `FRASER 2.0`, `Outrigger`) serve strictly as black-box validation oracles (`data/`, `oracles/`).
