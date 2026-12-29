@@ -8,7 +8,7 @@ use crate::aligner_overhang_scan::{
     try_far_left_overhang, try_far_right_overhang, try_near_left_overhang, try_near_right_overhang,
 };
 use crate::aligner_site_pair::{try_paired_left_overhang, try_paired_right_overhang};
-use crate::aligner_verify::{MateAlignment, count_range_ones};
+use crate::aligner_verify::{DualExtState, MateAlignment, count_range_ones, diff_dual_chunk};
 use crate::junction_learn::{
     MIN_KNOWN_OVERHANG, learned_cost, learned_penalty, short_overhang_ok, sites_in,
 };
@@ -317,11 +317,15 @@ pub(crate) fn eval_right_splice(
 /// Edits and ALT matches of the ungapped block of `len` bp at read offset `r` and position `g`: a
 /// middle exon trimmed back to its chained junction no longer holds what its extension counted.
 pub(crate) fn count_block_edits(ctx: &CoreContext<'_>, r: usize, g: usize, len: usize) -> (u8, u8) {
-    let mut state = (0, 0, 0);
-    for k in 0..len {
-        step_overhang_base(ctx.chr, ctx.read, r + k, g + k, &mut state);
+    let (mut edits, mut alts, mut off) = (0u8, 0u8, 0usize);
+    while off < len {
+        let chunk = (len - off).min(64);
+        let (err, alt) = diff_dual_chunk(ctx.chr, ctx.read, r + off, g + off, chunk);
+        edits = edits.saturating_add(u8::try_from(err.count_ones()).unwrap_or(u8::MAX));
+        alts = alts.saturating_add(u8::try_from(alt.count_ones()).unwrap_or(u8::MAX));
+        off += chunk;
     }
-    (state.1, state.2)
+    (edits, alts)
 }
 
 /// A chained 2nd junction: junction, its span, first-span length, read end, edits, and
@@ -569,20 +573,27 @@ pub(crate) fn extend_exon_right(
     r_from: usize,
     g_from: usize,
 ) -> (usize, u8, u8) {
-    let m = usize::from(read.len);
-    let max_len = (m - r_from).min(chr.ref_seq.len().saturating_sub(g_from));
-    let mut state = (0i32, 0u8, 0u8);
-    let (mut best_score, mut best_r, mut best_ed, mut best_alt) = (0i32, r_from, 0u8, 0u8);
-
-    for k in 0..max_len {
-        step_overhang_base(chr, read, r_from + k, g_from + k, &mut state);
-        if state.0 >= best_score {
-            (best_score, best_r, best_ed, best_alt) = (state.0, r_from + k + 1, state.1, state.2);
-        } else if best_score - state.0 >= OVERHANG_XDROP {
-            break;
+    let max_len = usize::from(read.len)
+        .saturating_sub(r_from)
+        .min(chr.ref_seq.len().saturating_sub(g_from));
+    let (mut s, mut off) = (DualExtState::new(r_from), 0usize);
+    while off < max_len {
+        let chunk = (max_len - off).min(64);
+        let (mut rem, alt) = diff_dual_chunk(chr, read, r_from + off, g_from + off, chunk);
+        let hq = PackedRead2Bit::slice_plane(&read.hq_mask, r_from + off, chunk);
+        let mut cur = 0usize;
+        while rem != 0 {
+            let next = rem.trailing_zeros() as usize;
+            s.add_matches(hq, alt, (cur, next), r_from + off + next);
+            if s.add_error(((hq >> next) & 1) != 0, OVERHANG_XDROP) {
+                return s.finish();
+            }
+            (rem, cur) = (rem & (rem - 1), next + 1);
         }
+        s.add_matches(hq, alt, (cur, chunk), r_from + off + chunk);
+        off += chunk;
     }
-    (best_r, best_ed, best_alt)
+    s.finish()
 }
 
 pub(crate) fn extend_exon_left(
@@ -591,65 +602,29 @@ pub(crate) fn extend_exon_left(
     r_until: usize,
     g_until: usize,
 ) -> (usize, u8, u8) {
+    if g_until > chr.ref_seq.len() {
+        return (r_until, 0, 0);
+    }
     let max_len = r_until.min(g_until);
-    let mut state = (0i32, 0u8, 0u8);
-    let (mut best_score, mut best_l, mut best_ed, mut best_alt) = (0i32, r_until, 0u8, 0u8);
-
-    for k in 1..=max_len {
-        let (rp, gp) = (r_until - k, g_until - k);
-        if gp >= chr.ref_seq.len() {
-            break;
+    let (mut s, mut off) = (DualExtState::new(r_until), 0usize);
+    while off < max_len {
+        let chunk = (max_len - off).min(64);
+        let (r_start, g_start) = (r_until - off - chunk, g_until - off - chunk);
+        let (mut rem, alt) = diff_dual_chunk(chr, read, r_start, g_start, chunk);
+        let hq = PackedRead2Bit::slice_plane(&read.hq_mask, r_start, chunk);
+        let mut cur = chunk;
+        while rem != 0 {
+            let eb = 63 - rem.leading_zeros() as usize;
+            s.add_matches(hq, alt, (eb + 1, cur), r_start + eb + 1);
+            if s.add_error(((hq >> eb) & 1) != 0, OVERHANG_XDROP) {
+                return s.finish();
+            }
+            (rem, cur) = (rem ^ (1u64 << eb), eb);
         }
-        step_overhang_base(chr, read, rp, gp, &mut state);
-        if state.0 >= best_score {
-            (best_score, best_l, best_ed, best_alt) = (state.0, rp, state.1, state.2);
-        } else if best_score - state.0 >= OVERHANG_XDROP {
-            break;
-        }
+        s.add_matches(hq, alt, (0, cur), r_start);
+        off += chunk;
     }
-    (best_l, best_ed, best_alt)
-}
-
-#[inline]
-fn step_overhang_base(
-    chr: &IndexedChrom,
-    read: &PackedRead2Bit,
-    rp: usize,
-    gp: usize,
-    state: &mut (i32, u8, u8),
-) {
-    let q_valid = ((read.n_mask[rp >> 6] >> (rp & 63)) & 1) == 0;
-    let hq = ((read.hq_mask[rp >> 6] >> (rp & 63)) & 1) != 0;
-    let (matched, is_alt) = if q_valid {
-        base_matches_dual(chr, read, rp, gp)
-    } else {
-        (false, false)
-    };
-    if matched {
-        state.0 += i32::from(hq);
-        state.2 = state.2.saturating_add(u8::from(is_alt));
-    } else {
-        state.0 -= if hq { 3 } else { 2 };
-        state.1 = state.1.saturating_add(1);
-    }
-}
-
-#[inline]
-pub(crate) fn base_matches_dual(
-    chr: &IndexedChrom,
-    read: &PackedRead2Bit,
-    rp: usize,
-    gp: usize,
-) -> (bool, bool) {
-    if !crate::aligner::is_acgt(chr.ref_seq[gp]) {
-        return (false, false);
-    }
-    let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(gp);
-    let ql = (read.seq_lo[rp >> 6] >> (rp & 63)) & 1;
-    let qh = (read.seq_hi[rp >> 6] >> (rp & 63)) & 1;
-    let r_eq = ((rl & 1) == ql) && ((rh & 1) == qh);
-    let a_eq = ((al & 1) == ql) && ((ah & 1) == qh);
-    (r_eq || a_eq, !r_eq && a_eq)
+    s.finish()
 }
 
 /// Detect 9-bp Illumina universal (`AGATCGGAA`) or Nextera (`CTGTCTCTT` / `CGAGATCTA`) 3' adapter overhang.
@@ -674,6 +649,9 @@ pub(crate) fn is_adapter_5p_at(read: &PackedRead2Bit, pos: usize) -> bool {
     (lo == 0x1CF && hi == 0x153) || (lo == 0x1E2 && hi == 0x0AA) || (lo == 0x0F1 && hi == 0x155)
 }
 
+#[cfg(test)]
+#[path = "aligner_rescue_oracle_tests.rs"]
+mod oracle_tests;
 #[cfg(test)]
 #[path = "aligner_rescue_tests.rs"]
 mod tests;

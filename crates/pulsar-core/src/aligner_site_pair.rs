@@ -16,9 +16,9 @@
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_denovo::DE_NOVO_INTRON_PENALTY;
 use crate::aligner_rescue::{
-    CoreContext, OverhangHit, base_matches_dual, eval_denovo_left_hit, eval_denovo_right_hit,
+    CoreContext, OverhangHit, eval_denovo_left_hit, eval_denovo_right_hit,
 };
-use crate::aligner_verify::MateAlignment;
+use crate::aligner_verify::{MateAlignment, diff_dual_chunk};
 use crate::seq::PackedRead2Bit;
 use crate::splice_motif::{classify_acceptor_dinuc, classify_donor_dinuc, pair_strand};
 use crate::splicing::SpliceStrand;
@@ -357,9 +357,18 @@ fn read_equals_ref(
     q: usize,
     (g, k): (usize, usize),
 ) -> bool {
-    q + k <= usize::from(rd.len)
-        && g + k <= chr.ref_seq.len()
-        && (0..k).all(|i| base_matches_dual(chr, rd, q + i, g + i).0)
+    if q + k > usize::from(rd.len) || g + k > chr.ref_seq.len() {
+        return false;
+    }
+    let mut off = 0;
+    while off < k {
+        let chunk = (k - off).min(64);
+        if diff_dual_chunk(chr, rd, q + off, g + off, chunk).0 != 0 {
+            return false;
+        }
+        off += chunk;
+    }
+    true
 }
 
 #[cfg(test)]

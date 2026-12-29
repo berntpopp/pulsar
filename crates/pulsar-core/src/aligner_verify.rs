@@ -301,6 +301,87 @@ fn try_full_genomic_gapped(
     }
 }
 
+/// Running state for word-parallel overhang X-drop extension (`aligner_rescue`).
+pub(crate) struct DualExtState(i32, i32, usize, u8, u8, u8, u8);
+
+impl DualExtState {
+    #[inline]
+    pub(crate) const fn new(r0: usize) -> Self {
+        Self(0, 0, r0, 0, 0, 0, 0)
+    }
+
+    #[inline]
+    pub(crate) fn add_matches(
+        &mut self,
+        hq: u64,
+        alt: u64,
+        (lo, hi): (usize, usize),
+        end_r: usize,
+    ) {
+        if hi <= lo {
+            return;
+        }
+        let mask = valid_bitmask(hi - lo) << lo;
+        self.0 += i32::try_from((hq & mask).count_ones()).unwrap_or(0);
+        self.5 = self
+            .5
+            .saturating_add(u8::try_from((alt & mask).count_ones()).unwrap_or(u8::MAX));
+        if self.0 >= self.1 {
+            (self.1, self.2, self.4, self.6) = (self.0, end_r, self.3, self.5);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_error(&mut self, is_hq: bool, xdrop: i32) -> bool {
+        self.0 -= if is_hq { 3 } else { 2 };
+        self.3 = self.3.saturating_add(1);
+        self.1 - self.0 >= xdrop
+    }
+
+    #[inline]
+    pub(crate) const fn finish(self) -> (usize, u8, u8) {
+        (self.2, self.4, self.6)
+    }
+}
+
+/// Word-parallel REF/ALT diff for `len <= 64` bases starting at read `rp` and genome `gp`.
+///
+/// Loads the REF/ALT bitplanes once per word and enters the N-scan only when `[gp, gp + len)`
+/// overlaps an `n_run`. Within that path, masks `!is_acgt(ref_seq[b])` so `ALT2 = A` bases at
+/// `1/2` sites next to an N run are not misclassified as N.
+#[inline]
+pub(crate) fn diff_dual_chunk(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    rp: usize,
+    gp: usize,
+    len: usize,
+) -> (u64, u64) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let valid_mask = valid_bitmask(len);
+    let ql = PackedRead2Bit::slice_plane(&read.seq_lo, rp, len);
+    let qh = PackedRead2Bit::slice_plane(&read.seq_hi, rp, len);
+    let qn = PackedRead2Bit::slice_plane(&read.n_mask, rp, len);
+    let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(gp);
+    let mut r_ok = valid_mask;
+    if overlaps_n_run(&chr.n_runs, gp, gp + len) {
+        for (b, &base) in chr.ref_seq[gp..gp + len].iter().enumerate() {
+            if !is_acgt(base) {
+                r_ok &= !(1u64 << b);
+            }
+        }
+    }
+    let valid_both = (!qn) & r_ok & valid_mask;
+    let ref_diff = (rl ^ ql) | (rh ^ qh);
+    let alt_diff = (al ^ ql) | (ah ^ qh);
+    (
+        ((ref_diff & alt_diff) | !valid_both) & valid_mask,
+        (ref_diff & !alt_diff) & valid_both,
+    )
+}
+
 pub(crate) fn compute_genomic_diff_words(
     chr: &IndexedChrom,
     read: &PackedRead2Bit,
