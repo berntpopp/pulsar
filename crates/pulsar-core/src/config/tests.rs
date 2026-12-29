@@ -486,3 +486,39 @@ fn call_preset_strict_and_long_read_platform_aliases() {
         assert_eq!(LongReadPlatform::from_preset_str(s), want, "{s}");
     }
 }
+
+/// Switching `CallPreset` resets every call-preset-managed field from the active alignment preset,
+/// and tiny `f64` thresholds (`1e-7`) round-trip losslessly through canonical TOML.
+#[test]
+fn call_preset_switching_and_tiny_float_round_trip() {
+    let mut cfg = PulsarConfig::from_preset(PulsarPreset::Hifi);
+    let hifi_toml = cfg.to_toml_string();
+    CallPreset::Strict.apply_to_config(&mut cfg);
+    assert_eq!(cfg.short_vcf.min_af.to_bits(), 0.25_f64.to_bits());
+
+    // Strict -> Sensitive clears short_vcf.min_af back to 0.0 and sets Sensitive values.
+    CallPreset::Sensitive.apply_to_config(&mut cfg);
+    assert_eq!(cfg.call_preset, CallPreset::Sensitive);
+    assert_eq!(cfg.short_vcf.min_af.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(cfg.phasing.max_af.to_bits(), 0.85_f64.to_bits());
+
+    // Sensitive -> Strict clears phasing.max_af back to HiFi's 0.80.
+    CallPreset::Strict.apply_to_config(&mut cfg);
+    assert_eq!(cfg.call_preset, CallPreset::Strict);
+    assert_eq!(cfg.phasing.max_af.to_bits(), 0.80_f64.to_bits());
+
+    // Strict -> Balanced via --set restores HiFi default byte-for-byte.
+    cfg.apply_set_override("call_preset=balanced").unwrap();
+    assert_eq!(cfg.to_toml_string(), hifi_toml);
+
+    // Layered TOML `call_preset = "balanced"` after Strict also restores HiFi default.
+    CallPreset::Strict.apply_to_config(&mut cfg);
+    cfg.apply_toml_str("call_preset = \"balanced\"\n").unwrap();
+    assert_eq!(cfg.to_toml_string(), hifi_toml);
+
+    // Tight clinical FDR cutoffs (< 1e-6) round-trip losslessly.
+    cfg.apply_set_override("splice_screen.max_fdr=1e-7")
+        .unwrap();
+    let back = parsed(&cfg.to_toml_string()).unwrap();
+    assert_eq!(back.splice_screen.max_fdr.to_bits(), 1e-7_f64.to_bits());
+}

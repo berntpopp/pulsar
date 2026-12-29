@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::phasing::PhasingConfig;
 
-use super::PulsarConfig;
+use super::{PulsarConfig, PulsarPreset};
 
 /// Configuration parse or `--set` override error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,12 +114,28 @@ impl CallPreset {
         matches!(self, Self::Balanced)
     }
 
-    /// Apply this calling preset to `cfg`. `Balanced` leaves every default untouched.
+    /// Apply this calling preset to `cfg`, resetting call-preset-managed thresholds from the
+    /// active alignment preset first so switching presets never leaks stale values.
     pub fn apply_to_config(self, cfg: &mut PulsarConfig) {
+        let base = PulsarPreset::parse(&cfg.preset)
+            .map_or_else(PulsarConfig::default, PulsarConfig::from_preset);
+        cfg.call_preset = self;
+        cfg.short_vcf.min_depth = base.short_vcf.min_depth;
+        cfg.short_vcf.min_alt_count = base.short_vcf.min_alt_count;
+        cfg.short_vcf.min_af = base.short_vcf.min_af;
+        cfg.short_vcf.min_gq = base.short_vcf.min_gq;
+        cfg.phasing.min_depth = base.phasing.min_depth;
+        cfg.phasing.min_alt_count = base.phasing.min_alt_count;
+        cfg.phasing.min_af = base.phasing.min_af;
+        cfg.phasing.max_af = base.phasing.max_af;
+        cfg.phasing.min_gq = base.phasing.min_gq;
+        cfg.phasing.min_hom_depth = base.phasing.min_hom_depth;
+        cfg.phasing.min_indel_alt = base.phasing.min_indel_alt;
+        cfg.phasing.min_indel_gq = base.phasing.min_indel_gq;
+        cfg.phasing.min_edge_r2 = base.phasing.min_edge_r2;
         match self {
             Self::Balanced => {}
             Self::Sensitive => {
-                cfg.call_preset = Self::Sensitive;
                 cfg.short_vcf.min_depth = 4;
                 cfg.short_vcf.min_alt_count = 2;
                 cfg.short_vcf.min_gq = 12;
@@ -134,7 +150,6 @@ impl CallPreset {
                 cfg.phasing.min_edge_r2 = 0.50;
             }
             Self::Strict => {
-                cfg.call_preset = Self::Strict;
                 cfg.short_vcf.min_depth = 12;
                 cfg.short_vcf.min_alt_count = 4;
                 cfg.short_vcf.min_af = 0.25;

@@ -217,7 +217,7 @@ fn write_opt_val<T: Copy + PartialEq + std::fmt::Display>(
 
 fn write_opt_f64(out: &mut String, key: &str, (val, def, base): (f64, f64, f64)) {
     if !f64_eq(val, def) || !f64_eq(val, base) {
-        let _ = writeln!(out, "{key} = {val:.6}");
+        let _ = writeln!(out, "{key} = {val}");
     }
 }
 
