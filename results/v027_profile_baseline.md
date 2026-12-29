@@ -9,7 +9,7 @@
 
 | Gate / Work Item | Threshold | Measured (local 16T) | Verdict |
 |---|---|---|---|
-| **Wave 1 P1.2 — Zero-thread mid-wave Rayon refill** (`bam_merge.rs`) | Merge-side stall `>= 10.0 s` | **`11.11 s`** net `merge_stall_ms` (`9.15 s` across `77,007` serial `fill_more` calls in `fill_groups`, `39` runs) on 10.0M-pair GRCh38 proxy | **GO** |
+| **Wave 1 P1.2 — Zero-thread mid-wave Rayon refill** (`bam_merge.rs`) | Merge-side stall `>= 10.0 s` | **`11.11 s`** net `merge_stall_ms` (`9.15 s` across `77,007` serial `fill_more` calls in `fill_groups`, `39` runs) on `5x`-repeated local 10.0M-pair GRCh38 proxy | **PROVISIONAL GO** (pending cluster `sr_full10m_vcf` confirmation) |
 | **Wave 1 P1.4 — `Sha256Writer` 1 MiB chunking** (`sha_writer.rs`) | Confirm `~2 GiB` buffer bloat on `.pidx` | **`max_buf = 2,147,479,612 B` (`2.00 GiB`)** on full `4.89 GiB` GRCh38 `.pidx` write | **CONFIRMED** |
 | **I4 step 2 — Optional `sha2` crate** | `tx.send + join` stall `>= 10.0 s` on `.pidx` | **`1.61 s`** (`send_ms = 1,457.8`, `join_ms = 148.4`) on full `4.89 GiB` GRCh38 `.pidx` (`0.046 s` on `330 MB` BAM) | **DROP** |
 | **Wave 1 P1.1 — HG002 107.4M PE `perf record -e cycles:u` + extension-length histogram** | Exclusive Cascade Lake node + HG002 107.4M PE | Blocked locally (`perf_event_paranoid = 4`; local HG002 is `250k` PE subset, not `107.4M` PE; `aligner_rescue.rs` is outside P0.3 ownership) | **CLUSTER_PENDING** (exact commands below) |
@@ -43,7 +43,7 @@ Measures `Sha256Writer` `tx.send` + `join` stall on a full human genome `.pidx` 
 | **`sha_writer.total_stall_ms`** | **`1,606.168 ms` (`1.61 s`)** |
 
 **Interpretation:**
-- The `1.61 s` total stall is far below the `10.0 s` gate (even allowing `~2x` slower single-core SHA-256 on Cascade Lake, `~3.2 s < 10.0 s`). **Verdict: DROP optional `sha2` crate.**
+- The measured `1.61 s` total stall is far below the `10.0 s` gate (`0.046 s` on the `330 MB` BAM). **Verdict: DROP optional `sha2` crate.**
 - `max_buf = 2,147,479,612 B` directly confirms the single-write `2 GiB` copy in `Sha256Writer::write` targeted by Wave 1 P1.4.
 
 ### 2.2 Short-Read Alignment & BAM Merge (`16T`, `GRCh38` + `GENCODE v46` + `HG002` VCF)
@@ -59,8 +59,8 @@ Because the cluster `B7 CTRL_02` `sr_full10m_vcf` dataset (`$B/sim/sr/sim/CTRL_0
 
 **Interpretation:**
 - With `RUN_BATCH = 256` across `39` runs and `n_groups = 64` (`4 * 16T`, `262,144` records/wave = `~6,722` records/run/wave), `pre_refill` only tops up cursors to `256` records (`~3.8%` of a wave). The remaining `~96%` of refills execute **serially** inside `fill_groups` (`77,007` calls taking `9.15 s` = `76.6%` of `fill_groups` and `60.6%` of total merge wall time).
-- Meanwhile, the parallel BGZF `encode_write` branch finishes in `3.95 s`, leaving 15 cores idle for `11.11 s` (`merge_stall_ms = 11,114.688 ms >= 10.0 s` gate) even on a 5.7 GHz Zen 5 CPU with shorter `75 bp` Geuvadis reads (`330 MB` BAM). On Cascade Lake `sr_full10m_vcf` (`100–150 bp` reads, larger BAM), the serial-inflate stall will be even larger (`~15–20 s`).
-- **Verdict: GO for Wave 1 P1.2 zero-thread mid-wave Rayon refill.**
+- Meanwhile, the parallel BGZF `encode_write` branch finishes in `3.95 s`, leaving 15 cores idle for `11.11 s` (`merge_stall_ms = 11,114.688 ms >= 10.0 s` gate; note that `merge_stall_ms` includes heap/copy work in `fill_groups` alongside the `9.15 s` `serial_refill_ms` on this `5x`-repeated local proxy).
+- **Verdict: PROVISIONAL GO for Wave 1 P1.2 zero-thread mid-wave Rayon refill**, pending confirmation on cluster `sr_full10m_vcf`.
 
 ---
 
