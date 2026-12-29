@@ -13,7 +13,7 @@ use pulsar_core::splicing::{
 };
 
 type Site = (u8, u32);
-type SiteAbsorb = BTreeMap<Site, PackedJunctionKey>;
+type SiteAbsorb = BTreeMap<Site, Site>;
 
 /// Exact integer `ambiguous / split >= 0.5` predicate (`split > 0 && 2 * ambig >= split`).
 #[inline]
@@ -181,11 +181,13 @@ fn pool_sample_rows(
             pooled.entry(canon).or_insert_with(GroupAcc::new).add(&r);
             let d_site = (r.key.chrom_id(), r.key.donor_pos());
             let a_site = (r.key.chrom_id(), r.key.acceptor_pos());
-            if d_site != (canon.chrom_id(), canon.donor_pos()) {
-                absorbed_d.insert(d_site, canon);
+            let canon_d = (canon.chrom_id(), canon.donor_pos());
+            let canon_a = (canon.chrom_id(), canon.acceptor_pos());
+            if d_site != canon_d {
+                absorbed_d.insert(d_site, canon_d);
             }
-            if a_site != (canon.chrom_id(), canon.acceptor_pos()) {
-                absorbed_a.insert(a_site, canon);
+            if a_site != canon_a {
+                absorbed_a.insert(a_site, canon_a);
             }
         } else {
             out.push(r);
@@ -205,39 +207,24 @@ fn recompute_site_sums_and_jaccard(
     absorbed_a: &SiteAbsorb,
 ) {
     let (mut donors, mut acceptors) = (BTreeMap::<Site, u32>::new(), BTreeMap::<Site, u32>::new());
-    let (mut extra_d, mut extra_a) = (
-        BTreeMap::<PackedJunctionKey, u32>::new(),
-        BTreeMap::<PackedJunctionKey, u32>::new(),
-    );
     for r in rows.iter() {
         let d_site = (r.key.chrom_id(), r.key.donor_pos());
         let a_site = (r.key.chrom_id(), r.key.acceptor_pos());
-        let d_sum = donors.entry(d_site).or_default();
+        let eff_d = absorbed_d.get(&d_site).copied().unwrap_or(d_site);
+        let eff_a = absorbed_a.get(&a_site).copied().unwrap_or(a_site);
+        let d_sum = donors.entry(eff_d).or_default();
         *d_sum = d_sum.saturating_add(r.split_count);
-        let a_sum = acceptors.entry(a_site).or_default();
+        let a_sum = acceptors.entry(eff_a).or_default();
         *a_sum = a_sum.saturating_add(r.split_count);
-        if let Some(&canon) = absorbed_d.get(&d_site) {
-            let e = extra_d.entry(canon).or_default();
-            *e = e.saturating_add(r.split_count);
-        }
-        if let Some(&canon) = absorbed_a.get(&a_site) {
-            let e = extra_a.entry(canon).or_default();
-            *e = e.saturating_add(r.split_count);
-        }
     }
     let c = DEFAULT_JACCARD_PSEUDOCOUNT;
     for r in rows.iter_mut() {
-        let cid = r.key.chrom_id();
-        r.donor_split_sum = donors
-            .get(&(cid, r.key.donor_pos()))
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(extra_d.get(&r.key).copied().unwrap_or(0));
-        r.acceptor_split_sum = acceptors
-            .get(&(cid, r.key.acceptor_pos()))
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(extra_a.get(&r.key).copied().unwrap_or(0));
+        let d_site = (r.key.chrom_id(), r.key.donor_pos());
+        let a_site = (r.key.chrom_id(), r.key.acceptor_pos());
+        let eff_d = absorbed_d.get(&d_site).copied().unwrap_or(d_site);
+        let eff_a = absorbed_a.get(&a_site).copied().unwrap_or(a_site);
+        r.donor_split_sum = donors.get(&eff_d).copied().unwrap_or(0);
+        r.acceptor_split_sum = acceptors.get(&eff_a).copied().unwrap_or(0);
         let denom_raw = intron_jaccard_denom(r);
         r.jaccard = if denom_raw > 0 {
             (f64::from(r.split_count) + c) / (f64::from(denom_raw) + 2.0 * c)
@@ -389,5 +376,41 @@ mod tests {
         let pgs = group_cohort_paralogs(&mut cohort, &explicit);
         assert!(pgs.is_empty());
         assert_eq!(cohort[0].len(), 2);
+    }
+
+    #[test]
+    fn absorbed_donor_propagates_pooled_splits_to_unpooled_sibling_and_shared_groups() {
+        // Two pooled groups share canonical donor 1_000 and absorbed donor 51_000:
+        // G1 = {SMN1_I2 (1000->2000), SMN2_I2 (51000->52000)} (split 80 + 20 = 100)
+        // G2 = {SMN1_E3skip (1000->3000), SMN2_E3skip (51000->53000)} (split 40 + 10 = 50)
+        // Plus unpooled sibling SMN2_cryp (51000->52500, split 25) sitting at absorbed donor 51000.
+        let (g1_a, g1_b) = (key(0, 1_000, 2_000), key(0, 51_000, 52_000));
+        let (g2_a, g2_b) = (key(0, 1_000, 3_000), key(0, 51_000, 53_000));
+        let sibling = key(0, 51_000, 52_500);
+        let explicit = BTreeMap::from([
+            (g1_a, String::from("I2")),
+            (g1_b, String::from("I2")),
+            (g2_a, String::from("E3SKIP")),
+            (g2_b, String::from("E3SKIP")),
+        ]);
+        let mut cohort = vec![vec![
+            row(g1_a, 80, 75, 0, 0),
+            row(g1_b, 20, 0, 0, 0),
+            row(g2_a, 40, 35, 0, 0),
+            row(g2_b, 10, 0, 0, 0),
+            row(sibling, 25, 0, 0, 0),
+        ]];
+        let _ = group_cohort_paralogs(&mut cohort, &explicit);
+        let find = |k| cohort[0].iter().find(|r| r.key == k).expect("present");
+        let (r1, r2, rs) = (find(g1_a), find(g2_a), find(sibling));
+        // Effective donor sum = 100 (G1) + 50 (G2) + 25 (sibling) = 175 for ALL three!
+        assert_eq!(r1.donor_split_sum, 175);
+        assert_eq!(r2.donor_split_sum, 175);
+        assert_eq!(rs.donor_split_sum, 175);
+        assert!(
+            rs.jaccard < 0.20,
+            "unpooled sibling Jaccard must not inflate to ~1.0: {}",
+            rs.jaccard
+        );
     }
 }

@@ -211,3 +211,47 @@ fn finalize_summary_pools_smn_i5_without_merging_exon7_i6_or_i7() {
     assert_eq!((smn1_i7.split_count, smn2_i7.split_count), (12, 16));
     assert!(smn1_i7.ambiguous_split * 2 < smn1_i7.split_count);
 }
+
+#[test]
+fn pool_paralog_rows_shares_absorbed_donor_splits_across_sibling_and_paired_groups() {
+    let fx = build_smn_fixture();
+    let k = |d, a| PackedJunctionKey::new(0, d, a, SpliceStrand::Forward).expect("key");
+    let mk = |key, split, ambig| Fraser2JaccardRow {
+        key,
+        split_count: split,
+        ambiguous_split: ambig,
+        h1_alt_count: 0,
+        h2_ref_count: 0,
+        donor_split_sum: split,
+        acceptor_split_sum: split,
+        unsplit_donor: 0,
+        unsplit_acceptor: 0,
+        jaccard: 1.0,
+    };
+    // Two paralog groups sharing SMN1/SMN2 E2 donor: I2 (E2->E3) and E3skip (E2->E4),
+    // plus an unpooled cryptic junction sitting at SMN2's absorbed E2 donor.
+    let (i2_1, i2_2) = (
+        k(fx.smn1_ex[1].1, fx.smn1_ex[2].0),
+        k(fx.smn2_ex[1].1, fx.smn2_ex[2].0),
+    );
+    let (sk_1, sk_2) = (
+        k(fx.smn1_ex[1].1, fx.smn1_ex[3].0),
+        k(fx.smn2_ex[1].1, fx.smn2_ex[3].0),
+    );
+    let smn2_sib = k(fx.smn2_ex[1].1, fx.smn2_ex[2].0 + 40);
+    let mut rows = vec![
+        mk(i2_1, 80, 75),
+        mk(sk_1, 40, 35),
+        mk(i2_2, 20, 0),
+        mk(smn2_sib, 25, 0),
+        mk(sk_2, 10, 0),
+    ];
+    rows.sort_unstable_by_key(|r| r.key);
+    crate::junction_learn::pool_paralog_rows(&fx.index.chroms, &mut rows, 0.1);
+    let find = |key| rows.iter().find(|r| r.key == key).expect("present");
+    let (r_i2, r_sk, r_sib) = (find(i2_1), find(sk_1), find(smn2_sib));
+    assert_eq!(r_i2.donor_split_sum, 175);
+    assert_eq!(r_sk.donor_split_sum, 175);
+    assert_eq!(r_sib.donor_split_sum, 175);
+    assert!(r_sib.jaccard < 0.20, "sibling J={}", r_sib.jaccard);
+}
