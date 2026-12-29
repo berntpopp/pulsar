@@ -1,4 +1,4 @@
-//! Contract with `pulsar-sim` (v0.2.9, commit `48b8a02feba599208a2872ad484c1d4737b08feb`): PULSAR's
+//! Contract with `pulsar-sim` (v0.2.9, commit `94941bc0f24515de394db8d59632500367100698`): PULSAR's
 //! native tables match the columns `pulsar-sim` reads (`--out-fraser`, `--out-counts`,
 //! `--out-fusions`, `splice-screen`, `outrider`), and `pulsar-sim v0.2.9` scores them directly
 //! alongside its stratified `ScoreReport` schema.
@@ -10,7 +10,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// Pinned `pulsar-sim` release (commit `48b8a02feba599208a2872ad484c1d4737b08feb`).
+/// Pinned `pulsar-sim` release (tag `v0.2.9`, commit `94941bc0f24515de394db8d59632500367100698`).
 const SIM_VERSION: &str = "0.2.9";
 
 /// Columns of `align --out-fraser` read by `score-junction-counts` and `score-outliers`.
