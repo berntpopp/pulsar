@@ -6,66 +6,45 @@ use rustc_hash::FxHashMap;
 
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_long::LongReadAlignment;
-use crate::phasing::{
-    AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
-    VariantClass,
+use crate::config::LongReadPlatform;
+use crate::phasing::phasing_error::{
+    collect_snv_strand_counts, effective_platform, find_adar_clusters, is_bio_mod_motif,
+    is_editing_base_pair, is_skewed_canonical_edit, singleton_passes_platform,
 };
-use crate::phasing_model::HomModel;
+pub(crate) use crate::phasing::phasing_error::{
+    reclassify_unphased_singleton, try_build_hom_alt_variant,
+};
+use crate::phasing::{
+    AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, PhasingConfig,
+    ReadVarObs, VariantClass,
+};
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 use crate::stats::{apply_bh_and_classify, exact_binomial_two_sided_p, fisher_or_binomial_p};
 
-/// The homozygous call of a site with `ref_cnt` REF and `alt_cnt` ALT reads, if `model` supports
-/// it. `third_cnt`: reads of the most frequent other base.
-pub(crate) fn try_build_hom_alt_variant(
-    index: &VariantSplicedIndex,
-    (cid, pos, ref_b, alt_b): (u8, u32, u8, u8),
-    (ref_cnt, alt_cnt): (u32, u32),
-    model: HomModel,
-    strand: SpliceStrand,
-) -> Option<DiscoveredRnaVariant> {
-    let dp = ref_cnt + alt_cnt;
-    if !model.supports(ref_cnt, alt_cnt) {
-        return None;
-    }
-    let v = DiscoveredRnaVariant {
-        chrom_id: cid,
-        pos_0b: pos,
-        ref_base: ref_b,
-        alt_base: alt_b,
-        ref_count: ref_cnt,
-        alt_count: alt_cnt,
-        depth: dp,
-        af: f64::from(alt_cnt) / f64::from(dp),
-        gq: model.hom_gq(ref_cnt, alt_cnt),
-        strand,
-        class: VariantClass::GermlineHomAlt,
-        phase_set_1b: None,
-        alt_on_hap1: false,
-        linkage_r2: 0.0,
-    };
-    // Only a strand-consistent A-to-I / C-to-U pair can be an editing artefact (#346); where the
-    // strand is unknown (unspliced reads of a single-exon gene), a transition of either strand can.
-    let (atoi, ctou) = is_editing_base_pair(&v, true, false);
-    ((!atoi && !ctou) || (dp >= 18 && !is_rna_mod_motif(index, cid, pos))).then_some(v)
-}
-
 pub(crate) fn solve_phase_sets_and_tag_reads(
     index: &VariantSplicedIndex,
-    num_reads: usize,
+    alignments: &[Option<LongReadAlignment>],
     variants: &mut [DiscoveredRnaVariant],
     read_obs: &ReadVarObs,
+    cfg: &PhasingConfig,
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
+    let num_reads = alignments.len();
+    let strand_counts = collect_snv_strand_counts(
+        variants.len(),
+        read_obs,
+        alignments,
+        effective_platform(cfg),
+    );
     let edges = collect_pair_edges(read_obs, variants, false);
     let whole_genome = index.is_whole_genome();
-    let (adj, has_co_snp, has_disc_hc) =
-        build_linkage_adjacency(whole_genome, variants.len(), &edges, variants);
+    let (adj, link) = build_linkage_adjacency(whole_genome, variants.len(), &edges, variants, cfg);
     for comp in &connected_components(&adj) {
         if comp.len() >= 2 {
             solve_component_mec(comp, &adj, variants);
         }
     }
-    classify_rna_editing(index, variants, &has_co_snp, &has_disc_hc);
-    let het_comps = prune_non_het_edges_and_resolve(whole_genome, read_obs, variants);
+    classify_rna_editing(index, variants, &link, &strand_counts, cfg);
+    let het_comps = prune_non_het_edges_and_resolve(index, read_obs, variants, &strand_counts, cfg);
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs);
     let ps_counts = accumulate_ps_read_counts(variants, read_obs, &read_tags);
     let phase_sets = het_comps
@@ -121,49 +100,43 @@ fn collect_pair_edges(
 }
 
 fn prune_non_het_edges_and_resolve(
-    whole_genome: bool,
+    index: &VariantSplicedIndex,
     read_obs: &ReadVarObs,
     variants: &mut [DiscoveredRnaVariant],
+    strand_counts: &[[u32; 4]],
+    cfg: &PhasingConfig,
 ) -> Vec<Vec<usize>> {
+    let whole_genome = index.is_whole_genome();
     let het_edges = collect_pair_edges(read_obs, variants, true);
-    let (adj, _, _) = build_linkage_adjacency(whole_genome, variants.len(), &het_edges, variants);
+    let (adj, _) = build_linkage_adjacency(whole_genome, variants.len(), &het_edges, variants, cfg);
     for v in variants.iter_mut() {
         (v.phase_set_1b, v.alt_on_hap1) = (None, false);
     }
+    let anchor_gq = 30u8.max(cfg.min_gq);
     let het_comps = connected_components(&adj);
     for comp in &het_comps {
-        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= 55)) {
+        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= anchor_gq)) {
             solve_component_mec(comp, &adj, variants);
         }
     }
-    for v in variants.iter_mut() {
-        reclassify_unphased_singleton(v, whole_genome);
+    for (idx, v) in variants.iter_mut().enumerate() {
+        reclassify_unphased_singleton(index, v, whole_genome, cfg, strand_counts.get(idx).copied());
     }
     het_comps
 }
 
-pub(crate) fn reclassify_unphased_singleton(v: &mut DiscoveredRnaVariant, whole_genome: bool) {
-    let binom_ok = exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.60;
-    let hc = v.depth >= 38 && v.alt_count >= 12 && binom_ok && v.gq >= 99;
-    if v.class != VariantClass::GermlineHet
-        || v.phase_set_1b.is_some()
-        || (!whole_genome && v.af >= 0.35)
-        || (whole_genome && hc && (v.ref_base, v.alt_base) != (b'A', b'T'))
-    {
-        return;
-    }
-    let any_strand = whole_genome && v.strand == SpliceStrand::Unknown;
-    let (is_atoi, is_ctou) = is_editing_base_pair(v, whole_genome, any_strand);
-    if is_atoi || is_ctou {
-        v.class = [VariantClass::RnaEditCtoU, VariantClass::RnaEditAtoI][usize::from(is_atoi)];
-    } else if whole_genome {
-        v.gq = 0;
-    }
+struct LinkInfo {
+    has_co_snp: Vec<bool>,
+    has_disc_hc: Vec<bool>,
+    best_minor_conc: Vec<u32>,
 }
 
-type LinkageGraph = (Vec<Vec<(usize, i32)>>, Vec<bool>, Vec<bool>);
+type LinkageGraph = (Vec<Vec<(usize, i32)>>, LinkInfo);
 
-fn edge_linkage_stats([n00, n01, n10, n11]: [u32; 4]) -> (f64, f64, i32, bool) {
+fn edge_linkage_stats(
+    [n00, n01, n10, n11]: [u32; 4],
+    min_edge_r2: f64,
+) -> (f64, f64, i32, u32, bool) {
     let (tot, cis, trans) = (n00 + n01 + n10 + n11, n00 + n11, n01 + n10);
     let denom =
         f64::from(n10 + n11) * f64::from(n00 + n01) * f64::from(n01 + n11) * f64::from(n00 + n10);
@@ -175,11 +148,17 @@ fn edge_linkage_stats([n00, n01, n10, n11]: [u32; 4]) -> (f64, f64, i32, bool) {
     } else {
         n01.min(n10)
     };
-    // Retain standard r^2 >= 0.65 edges plus ASE-skewed diploid edges where discordant reads stay
-    // <= 10% of total AND strictly below the minor concordant haplotype count (>= 2, r^2 >= 0.35).
+    // Retain standard r^2 >= min_edge_r2 edges plus ASE-skewed diploid edges where discordant
+    // reads stay <= 10% of total AND strictly below the minor concordant count (>= 2, r^2 >= 0.35).
     let ase_skew_ok = r2 >= 0.35 && minor_conc >= 2 && disc < minor_conc && disc * 10 <= tot;
-    let edge_ok = r2 >= 0.65 || ase_skew_ok;
-    (d, r2, cis.cast_signed() - trans.cast_signed(), edge_ok)
+    let edge_ok = r2 >= min_edge_r2 || ase_skew_ok;
+    (
+        d,
+        r2,
+        cis.cast_signed() - trans.cast_signed(),
+        minor_conc,
+        edge_ok,
+    )
 }
 
 fn build_linkage_adjacency(
@@ -187,11 +166,14 @@ fn build_linkage_adjacency(
     m: usize,
     edges: &FxHashMap<(usize, usize), [u32; 4]>,
     variants: &mut [DiscoveredRnaVariant],
+    cfg: &PhasingConfig,
 ) -> LinkageGraph {
     let mut adj = vec![Vec::new(); m];
     let mut best_r2 = vec![0.0_f64; m];
+    let mut best_minor_conc = vec![0u32; m];
     let mut has_co_snp = vec![false; m];
     let mut has_disc_hc = vec![false; m];
+    let is_hifi = effective_platform(cfg) == LongReadPlatform::Hifi;
     for (&(u, v), &counts) in edges {
         let [n00, n01, n10, n11] = counts;
         let tot = n00 + n01 + n10 + n11;
@@ -200,7 +182,7 @@ fn build_linkage_adjacency(
         }
         has_co_snp[u] = true;
         has_co_snp[v] = true;
-        let (d, r2, j_uv, disc_ok) = edge_linkage_stats(counts);
+        let (d, r2, j_uv, minor_conc, disc_ok) = edge_linkage_stats(counts, cfg.min_edge_r2);
         let mid_disc = variants[u].depth >= 12
             && variants[v].depth >= 12
             && variants[u].gq < 95
@@ -215,7 +197,10 @@ fn build_linkage_adjacency(
         has_disc_hc[u] |= mid_disc || (hi_disc && variants[u].af < 0.50);
         has_disc_hc[v] |= mid_disc || (hi_disc && variants[v].af < 0.50);
         let ok_v = |v: &DiscoveredRnaVariant| {
-            v.gq >= 20 && (v.af >= 0.30 || (v.af >= 0.25 && v.depth >= 25 && v.gq >= 55))
+            v.gq >= cfg.min_gq
+                && (v.af >= 0.30
+                    || (is_hifi && v.af >= 0.20)
+                    || (v.af >= 0.25 && v.depth >= 25 && v.gq >= 55))
         };
         let valid_pair = ok_v(&variants[u]) && ok_v(&variants[v]);
         let bi_hap =
@@ -226,6 +211,8 @@ fn build_linkage_adjacency(
         if disc_ok && bi_hap && (!whole_genome || (u_ok && v_ok)) {
             best_r2[u] = best_r2[u].max(if u_ok { r2 } else { 0.0 });
             best_r2[v] = best_r2[v].max(if v_ok { r2 } else { 0.0 });
+            best_minor_conc[u] = best_minor_conc[u].max(minor_conc);
+            best_minor_conc[v] = best_minor_conc[v].max(minor_conc);
             adj[u].push((v, j_uv));
             adj[v].push((u, j_uv));
         }
@@ -233,7 +220,14 @@ fn build_linkage_adjacency(
     for (v, r2) in variants.iter_mut().zip(best_r2) {
         v.linkage_r2 = r2;
     }
-    (adj, has_co_snp, has_disc_hc)
+    (
+        adj,
+        LinkInfo {
+            has_co_snp,
+            has_disc_hc,
+            best_minor_conc,
+        },
+    )
 }
 
 fn connected_components(adj: &[Vec<(usize, i32)>]) -> Vec<Vec<usize>> {
@@ -345,9 +339,11 @@ fn solve_component_mec(
     }
 }
 
+type PsTransSummary = (bool, u32, u16, bool, bool);
+
 fn summarize_ps_transitions(
     variants: &[DiscoveredRnaVariant],
-) -> FxHashMap<(u8, u32), (bool, u32, u16, bool)> {
+) -> FxHashMap<(u8, u32), PsTransSummary> {
     let mut ps_stats = FxHashMap::default();
     for v in variants {
         if v.class != VariantClass::GermlineHet {
@@ -359,104 +355,86 @@ fn summarize_ps_transitions(
             (v.ref_base, v.alt_base),
             (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
         );
+        let (is_atoi, is_ctou) = is_editing_base_pair(v, false, false);
         let non_edit = !is_tr
             || (v.strand != SpliceStrand::Unknown
                 && v.alt_count >= 5
                 && v.linkage_r2 >= 0.80
-                && is_editing_base_pair(v, false, false) == (false, false));
+                && !is_atoi
+                && !is_ctou);
+        let is_adar_site = is_editing_base_pair(v, true, false).0;
         let entry = ps_stats
             .entry((v.chrom_id, ps))
-            .or_insert((false, 0, pair, true));
+            .or_insert((false, 0, pair, true, true));
         entry.0 |= non_edit;
         entry.1 += u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80);
         entry.3 &= entry.2 == pair;
+        entry.4 &= is_adar_site && entry.2 == pair;
     }
     ps_stats
-}
-
-fn is_editing_base_pair(v: &DiscoveredRnaVariant, unk_ok: bool, any_strand: bool) -> (bool, bool) {
-    let f_ok = any_strand
-        || v.strand == SpliceStrand::Forward
-        || (v.strand == SpliceStrand::Unknown && unk_ok);
-    let r_ok = any_strand
-        || v.strand == SpliceStrand::Reverse
-        || (v.strand == SpliceStrand::Unknown && unk_ok);
-    let is_atoi = (v.ref_base == b'A' && v.alt_base == b'G' && f_ok)
-        || (v.ref_base == b'T' && v.alt_base == b'C' && r_ok);
-    let is_ctou = (v.ref_base == b'C' && v.alt_base == b'T' && f_ok)
-        || (v.ref_base == b'G' && v.alt_base == b'A' && r_ok);
-    (is_atoi, is_ctou)
 }
 
 fn classify_rna_editing(
     index: &VariantSplicedIndex,
     variants: &mut [DiscoveredRnaVariant],
-    has_co_snp: &[bool],
-    has_disc_hc: &[bool],
+    link: &LinkInfo,
+    strand_counts: &[[u32; 4]],
+    cfg: &PhasingConfig,
 ) {
     let ps_stats = summarize_ps_transitions(variants);
+    let adar_clusters = find_adar_clusters(variants);
+    let plat = effective_platform(cfg);
+    let wg = index.is_whole_genome();
     for (idx, v) in variants.iter_mut().enumerate() {
         if v.class != VariantClass::GermlineHet {
             continue;
         }
-        let (has_tv, hc_cnt, _, same_tr_pair) = v
+        let (has_tv, hc_cnt, _, same_tr_pair, all_same_adar) = v
             .phase_set_1b
             .and_then(|ps| ps_stats.get(&(v.chrom_id, ps)).copied())
-            .unwrap_or((false, 0, 0, false));
+            .unwrap_or((false, 0, 0, false, false));
         let hc_partners =
             hc_cnt.saturating_sub(u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80));
         let has_gtf = index
             .chroms
             .get(usize::from(v.chrom_id))
             .is_some_and(|c| !c.annotated_donors.is_empty());
+        let sc = strand_counts.get(idx).copied();
+        let pass_sing = singleton_passes_platform(index, v, cfg, sc);
         let hc_unphased = v.depth >= 25
             && v.alt_count >= 12
             && exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.60
             && v.gq >= 99;
-        let weak_phase = has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
-        let low_af_unphased = v.phase_set_1b.is_none()
-            && (v.af < 0.35 || (index.is_whole_genome() && has_gtf && !hc_unphased));
-        let disc_hc = v.depth >= 12 && has_disc_hc[idx] && (!hc_unphased || v.af < 0.50);
-        let weak_tr_ps =
-            v.phase_set_1b.is_some() && !has_tv && (hc_partners < 2 || v.linkage_r2 < 0.75);
+        let weak_phase = link.has_co_snp[idx] && v.linkage_r2 < 0.45 && !hc_unphased;
+        let low_af_unphased =
+            v.phase_set_1b.is_none() && !pass_sing && (v.af < 0.35 || (wg && has_gtf));
+        let disc_hc = v.depth >= 12 && link.has_disc_hc[idx] && (!hc_unphased || v.af < 0.50);
+        let clean_2snp_tr =
+            v.linkage_r2 >= 0.85 && link.best_minor_conc[idx] >= 3 && !all_same_adar;
+        let weak_tr_ps = v.phase_set_1b.is_some()
+            && !has_tv
+            && !clean_2snp_tr
+            && (hc_partners < 2 || v.linkage_r2 < 0.75);
         let mod_motif = v.depth >= 12
             && v.linkage_r2 < 0.70
             && v.af < 0.40
-            && is_rna_mod_motif(index, v.chrom_id, v.pos_0b);
+            && is_bio_mod_motif(index, v.chrom_id, v.pos_0b, (v.ref_base, v.alt_base), plat);
+        let edit_sig = adar_clusters[idx] || is_skewed_canonical_edit(index, v);
         let any_strand = has_gtf
-            && (v.strand == SpliceStrand::Unknown || index.is_whole_genome())
+            && (v.strand == SpliceStrand::Unknown || wg)
             && (disc_hc
                 || low_af_unphased
+                || edit_sig
                 || (weak_tr_ps && (hc_cnt == 0 || (same_tr_pair && v.gq < 30))));
-        let (is_atoi, is_ctou) = is_editing_base_pair(v, weak_phase || weak_tr_ps, any_strand);
+        let (is_atoi, is_ctou) =
+            is_editing_base_pair(v, weak_phase || weak_tr_ps || edit_sig, any_strand);
         if (is_atoi || is_ctou)
-            && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif)
+            && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif || edit_sig)
         {
             v.class = [VariantClass::RnaEditCtoU, VariantClass::RnaEditAtoI][usize::from(is_atoi)];
             (v.phase_set_1b, v.alt_on_hap1) = (None, false);
         }
     }
-}
-
-fn is_rna_mod_motif(index: &VariantSplicedIndex, cid: u8, pos: u32) -> bool {
-    let p = pos as usize;
-    let Some(w) = index
-        .chroms
-        .get(cid as usize)
-        .and_then(|c| c.ref_seq.get(p.checked_sub(2)?..=p + 2))
-    else {
-        return false;
-    };
-    let has_dinuc = w.windows(2).any(|d| {
-        d.eq_ignore_ascii_case(b"AC")
-            || d.eq_ignore_ascii_case(b"GT")
-            || d.eq_ignore_ascii_case(b"CG")
-    });
-    let pyr = w
-        .iter()
-        .filter(|b| matches!(b.to_ascii_uppercase(), b'C' | b'T'))
-        .count();
-    has_dinuc || !(2..=3).contains(&pyr)
 }
 
 fn assign_reads_to_phase_sets(

@@ -1,5 +1,6 @@
 //! Genotype model and `AlignedSpan` query-length helper shared by native long-read SNV and indel
 //! phasing.
+use crate::config::LongReadPlatform;
 use crate::fmath;
 use crate::phasing::PhasingConfig;
 use crate::phasing_indel_cigar::max_flank_mismatches;
@@ -49,6 +50,7 @@ pub(crate) struct HomModel {
     /// The same per base of a homopolymer, 0 if the platform reads their length reliably.
     homopolymer_error: f64,
     max_af: f64,
+    min_hom_depth: u32,
 }
 
 impl HomModel {
@@ -72,6 +74,12 @@ impl HomModel {
         let scale = mm(cfg) / mm(&PhasingConfig::default());
         let eps = ont_eps * scale;
         let max_af = cfg.max_af.min(1.0 - eps);
+        let min_hom_depth =
+            if cfg.platform == LongReadPlatform::Hifi && cfg.min_hom_depth == MIN_HOM_DEPTH {
+                5
+            } else {
+                cfg.min_hom_depth
+            };
         Self {
             eps,
             indel_error: MAX_INDEL_ERROR * scale,
@@ -81,6 +89,7 @@ impl HomModel {
                 HOMOPOLYMER_ERROR
             },
             max_af,
+            min_hom_depth,
         }
     }
 
@@ -93,11 +102,11 @@ impl HomModel {
     ///   extra parameter), so that a strongly skewed heterozygote is not taken for a homozygote at
     ///   any depth.
     ///
-    /// Without any other read, [`MIN_HOM_DEPTH`] reads suffice.
+    /// Without any other read, `min_hom_depth` reads suffice.
     pub(crate) fn supports(&self, other: u32, alt: u32) -> bool {
         let n = other.saturating_add(alt);
-        if n < MIN_HOM_DEPTH || other == 0 {
-            return n >= MIN_HOM_DEPTH;
+        if n < self.min_hom_depth || other == 0 {
+            return n >= self.min_hom_depth;
         }
         exceeds(other, alt, self.max_af) && self.is_read_error(other, alt)
     }

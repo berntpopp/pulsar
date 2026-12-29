@@ -1,5 +1,6 @@
 use super::*;
 use crate::aligner::IndexContig;
+use crate::phasing_model::HomModel;
 use crate::splicing::{AlignedSpan, CandidateJunction};
 
 #[test]
@@ -47,58 +48,47 @@ fn all_5mers_index() -> VariantSplicedIndex {
 
 #[test]
 fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
-    // Issue #346: the 5-mer motif guard matches 78 % of contexts, so it must only gate
-    // strand-consistent A-to-I / C-to-U pairs, not transversions or antisense transitions.
     let idx = all_5mers_index();
-    let model = HomModel::snv(&crate::phasing::PhasingConfig::default());
-    let pos = 5 * 0b00_01_00_01_00 + 2;
+    let ont = PhasingConfig::default();
+    let drna = PhasingConfig {
+        platform: LongReadPlatform::OntDrna,
+        ..ont
+    };
+    let hifi = PhasingConfig {
+        platform: LongReadPlatform::Hifi,
+        allow_homopolymer_indels: true,
+        ..ont
+    };
+    let (m_ont, m_hifi) = (HomModel::snv(&ont), HomModel::snv(&hifi));
+    let (tag, acaca) = (5 * 0b01_11_00_10_00 + 2, 5 * 0b00_01_00_01_00 + 2);
     assert_eq!(
-        &idx.chroms[0].ref_seq[pos as usize - 2..=pos as usize + 2],
+        &idx.chroms[0].ref_seq[tag as usize - 2..=tag as usize + 2],
+        b"CTAGA"
+    );
+    assert_eq!(
+        &idx.chroms[0].ref_seq[acaca as usize - 2..=acaca as usize + 2],
         b"ACACA"
     );
-    let call = |alt, strand, n| {
-        try_build_hom_alt_variant(&idx, (0, pos, b'A', alt), (0, n), model, strand)
-    };
+    let (fwd, rev, unk) = (
+        SpliceStrand::Forward,
+        SpliceStrand::Reverse,
+        SpliceStrand::Unknown,
+    );
+    let ok = |p, a, c, st| try_build_hom_alt_variant(&idx, (0, p, b'A', a), c, (m_ont, &ont), st);
+    assert!(ok(tag, b'C', (0, 30), fwd).is_some() && ok(tag, b'G', (0, 30), rev).is_some());
+    assert!(ok(tag, b'C', (0, 8), fwd).is_some() && ok(tag, b'C', (0, 7), fwd).is_none());
+    assert!(ok(tag, b'C', (0, 30), unk).is_some() && ok(tag, b'C', (4, 30), fwd).is_none());
+    assert!(ok(tag, b'C', (1, 30), fwd).is_some_and(|v| v.af < 1.0));
+    assert!(ok(tag, b'G', (0, 17), fwd).is_none() && ok(tag, b'G', (0, 18), fwd).is_some());
+    assert!(ok(acaca, b'G', (0, 10), fwd).is_some());
     assert!(
-        call(b'C', SpliceStrand::Forward, 30).is_some(),
-        "30/30 A>C must be 1/1"
+        try_build_hom_alt_variant(&idx, (0, tag, b'A', b'G'), (0, 30), (m_ont, &drna), fwd)
+            .is_none()
     );
     assert!(
-        call(b'G', SpliceStrand::Reverse, 30).is_some(),
-        "30/30 A>G (-) must be 1/1"
+        try_build_hom_alt_variant(&idx, (0, tag, b'A', b'G'), (0, 5), (m_hifi, &hifi), fwd)
+            .is_some()
     );
-    assert!(
-        call(b'C', SpliceStrand::Forward, 8).is_some(),
-        "8/8 A>C must be 1/1"
-    );
-    assert!(call(b'C', SpliceStrand::Forward, 7).is_none());
-    // LR-3: a transversion needs no strand, and one REF read error in 31 is no evidence for a het.
-    assert!(call(b'C', SpliceStrand::Unknown, 30).is_some());
-    let with_ref = |r| {
-        let site = (0, pos, b'A', b'C');
-        try_build_hom_alt_variant(&idx, site, (r, 30), model, SpliceStrand::Forward)
-    };
-    assert!(with_ref(1).is_some_and(|v| v.af < 1.0));
-    assert!(with_ref(4).is_none());
-    // A transition of unknown strand may be editing on either strand: the motif guard applies.
-    assert!(call(b'G', SpliceStrand::Unknown, 30).is_none());
-    // Strand-consistent A-to-I (A>G on +) in a modification-motif context stays guarded.
-    assert!(call(b'G', SpliceStrand::Forward, 30).is_none());
-    // Outside the motif, A-to-I is a 1/1 call from 18 reads on.
-    let free = 5 * 0b11_11_00_11_00 + 2;
-    assert_eq!(
-        &idx.chroms[0].ref_seq[free as usize - 2..=free as usize + 2],
-        b"TTATA"
-    );
-    let edit = |n| {
-        let site = (0, free, b'A', b'G');
-        try_build_hom_alt_variant(&idx, site, (0, n), model, SpliceStrand::Forward)
-    };
-    assert!(
-        edit(18).is_some(),
-        "18/18 A>G (+) outside the motif must be 1/1"
-    );
-    assert!(edit(17).is_none());
 }
 
 #[test]
@@ -119,17 +109,21 @@ fn discordant_fraction_gate_retains_ase_skewed_edge() {
         alt_on_hap1: false,
         linkage_r2: 0.0,
     };
+    let pcfg = PhasingConfig::default();
     let mut vars = vec![mk(100), mk(200)];
     let mut edges = FxHashMap::from_iter([((0, 1), [2, 0, 1, 20])]);
-    let (a1, _, d1) = build_linkage_adjacency(true, 2, &edges, &mut vars);
-    assert_eq!((&a1[0][..], &d1[..]), (&[(1, 21)][..], &[false, false][..]));
+    let (a1, l1) = build_linkage_adjacency(true, 2, &edges, &mut vars, &pcfg);
+    assert_eq!(
+        (&a1[0][..], &l1.has_disc_hc[..]),
+        (&[(1, 21)][..], &[false, false][..])
+    );
     edges.insert((0, 1), [2, 0, 3, 20]);
-    let (a2, _, d2) = build_linkage_adjacency(true, 2, &edges, &mut vars);
-    assert_eq!((a2[0].len(), &d2[..]), (0, &[true, true][..]));
+    let (a2, l2) = build_linkage_adjacency(true, 2, &edges, &mut vars, &pcfg);
+    assert_eq!((a2[0].len(), &l2.has_disc_hc[..]), (0, &[true, true][..]));
     // Skewed low-r^2 noise (discordant >= minor concordant) must NOT form a linkage edge.
     edges.insert((0, 1), [40, 2, 2, 2]);
-    let (a3, _, d3) = build_linkage_adjacency(true, 2, &edges, &mut vars);
-    assert_eq!((a3[0].len(), &d3[..]), (0, &[true, true][..]));
+    let (a3, l3) = build_linkage_adjacency(true, 2, &edges, &mut vars, &pcfg);
+    assert_eq!((a3[0].len(), &l3.has_disc_hc[..]), (0, &[true, true][..]));
 }
 
 /// LR-10: the look-up at the two splice sites must count the same reads as a scan over all exons
@@ -359,7 +353,9 @@ fn non_edit_two_snp_phase_set_and_ase_skewed_het_survive_editing_filter() {
         let ed = i < 40;
         read_obs.push(vec![(5, ed), (6, ed)]);
     }
-    let (ps, _) = solve_phase_sets_and_tag_reads(&idx, read_obs.len(), &mut vars, &read_obs);
+    let alns = vec![None; read_obs.len()];
+    let pcfg = PhasingConfig::default();
+    let (ps, _) = solve_phase_sets_and_tag_reads(&idx, &alns, &mut vars, &read_obs, &pcfg);
     for i in [0, 1, 2, 3, 4] {
         assert_eq!(vars[i].class, VariantClass::GermlineHet, "var {i}");
         assert!(vars[i].phase_set_1b.is_some(), "var {i} unphased");

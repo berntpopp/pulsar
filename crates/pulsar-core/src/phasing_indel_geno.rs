@@ -4,8 +4,11 @@ use rayon::prelude::*;
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
-use crate::fmath;
 use crate::phasing::PhasingConfig;
+use crate::phasing::phasing_error::{
+    compute_indel_het_gq, compute_indel_hom_qual, effective_platform, evaluate_indel_haplotype,
+    fails_indel_allele_purity, fails_indel_strand_bias, indel_context_error,
+};
 use crate::phasing_alleles::{AlleleSite, tally_alleles};
 use crate::phasing_indel::{DiscoveredRnaIndel, IndelKey, resolve_indel_phase};
 use crate::phasing_indel_cigar::{IndelCand, max_flank_mismatches};
@@ -111,6 +114,17 @@ pub(crate) struct HomEvidence {
 }
 
 impl HomEvidence {
+    #[cfg(test)]
+    pub(crate) const fn from_counts(cover: u32, alt: u32, reference: u32, other: u32) -> Self {
+        Self {
+            cover,
+            alt,
+            reference,
+            other,
+            rivals: None,
+        }
+    }
+
     fn is_hom(&self, model: &HomModel) -> bool {
         model.supports(self.other, self.alt)
             && (self.rivals).is_none_or(|r| !r.second_haplotype(self.alt, model))
@@ -160,7 +174,7 @@ pub(crate) fn hom_evidence<R: ReadSeqs + ?Sized>(
         .iter()
         .zip(covs)
         .enumerate()
-        .filter(|(_, (c, cov))| f64::from(n_alt(c)) >= cfg.min_af * f64::from(**cov))
+        .filter(|(_, (c, cov))| f64::from(n_alt(c)) >= cfg.min_af.min(0.15) * f64::from(**cov))
         .filter_map(|(i, (c, _))| Some((i, AlleleSite::indel(&chr.ref_seq, &c.0, max_mm)?)))
         .unzip();
     let tallies = tally_alleles(chr, (reads, alignments, r_list), &sites, pre_oriented);
@@ -171,7 +185,7 @@ pub(crate) fn hom_evidence<R: ReadSeqs + ?Sized>(
             n_alt(&cands[i]),
         );
         let share = f64::from(rival) / f64::from(rival.saturating_add(alt).max(1));
-        let is_allele = rival >= MIN_INDEL_ALT && share >= cfg.min_af;
+        let is_allele = rival >= cfg.min_indel_alt && share >= cfg.min_af;
         let third = if is_allele {
             share_of(tally.alt(), share)
         } else {
@@ -231,24 +245,151 @@ pub(crate) fn compute_candidate_coverages(
         .collect()
 }
 
-/// Indel-only ALT floor: with honest `DP` (`#331`), `ALT = 2` long-read indels are almost all read
-/// errors (H9A: 0 TP / 80 FP at `ALT >= 3` vs 2 TP / ~2.7k candidates at `ALT >= 2`).
-pub(crate) const MIN_INDEL_ALT: u32 = 3;
+/// Per-candidate context passed into [`genotype_indel_candidate`].
+pub(crate) struct IndelSiteContext<'a> {
+    pub(crate) ref_seq: &'a [u8],
+    pub(crate) total_cov: u32,
+    pub(crate) rev_cov: u32,
+    pub(crate) rev_alt: u32,
+    pub(crate) evidence: Option<HomEvidence>,
+    pub(crate) hap_table: Option<(u32, [u32; 4])>,
+}
 
-/// Genotype one candidate from its ALT reads, coverage, and homozygosity evidence: homozygous when
-/// the reads show no other allele and ALT explains the coverage, else heterozygous when the ALT
-/// fraction of the coverage is in range.
+/// Genotype one candidate from its ALT reads, coverage, haplotype `2x2` table, context error
+/// model, allele-purity check, and homozygosity evidence (`#91` Ranks 1-2, `#101`).
 pub(crate) fn genotype_indel_candidate(
     key: IndelKey,
     alt_reads: &[(usize, SpliceStrand)],
-    (total_cov, evidence): (u32, Option<HomEvidence>),
+    ctx: &IndelSiteContext<'_>,
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
     cfg: &PhasingConfig,
 ) -> Option<DiscoveredRnaIndel> {
     let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
-    if alt_cnt < cfg.min_alt_count.max(MIN_INDEL_ALT) {
+    let dp = ctx.total_cov.max(alt_cnt);
+    if alt_cnt < cfg.min_alt_count.max(cfg.min_indel_alt) || dp < cfg.min_depth {
         return None;
     }
+    let af = f64::from(alt_cnt) / f64::from(dp.max(1));
+    let hap_v = ctx
+        .hap_table
+        .map(|(ps, c)| evaluate_indel_haplotype(ps, c, cfg.hap_consistency_filter));
+    let ase_rescue = hap_v.is_some_and(|h| h.ase_rescue);
+    let min_af = if ase_rescue {
+        cfg.min_af.min(0.15)
+    } else {
+        cfg.min_af
+    };
+    if af < min_af || !passes_indel_sb(effective_platform(cfg), dp, alt_cnt, ctx) {
+        return None;
+    }
+    let model = HomModel::indel(cfg);
+    let e_ctx = indel_context_error(ctx.ref_seq, &key, cfg);
+    let hom = ctx.evidence.filter(|e| e.is_hom(&model));
+    let hom_alt = hom.is_some();
+    if !hom_alt && hap_v.is_some_and(|h| h.reject_both_hp) {
+        return None;
+    }
+    let (dp, alt_cnt, gq) = score_indel_genotype(
+        (dp, alt_cnt, af, e_ctx),
+        (hom, ctx.evidence, &model),
+        (ase_rescue, hap_v.map_or(0, |h| h.hap_phred)),
+        cfg,
+    )?;
+    let (ps_opt, alt_on_hap1) = match (hom_alt, hap_v) {
+        (true, _) => (None, false),
+        (false, Some(h)) => (h.phase_set_1b, h.alt_on_hap1),
+        (false, None) => {
+            let (h1, h2, ps) = resolve_indel_phase(alt_reads, read_ps_tags);
+            (ps, h1 > h2)
+        }
+    };
+    if !hom_alt
+        && ps_opt.is_none()
+        && cfg.context_indel_error
+        && !passes_purity(ctx.evidence, &model, cfg, (dp, alt_cnt))
+    {
+        return None;
+    }
+    Some(build_indel_record(
+        key,
+        alt_reads,
+        (ctx.evidence.map_or(0, |e| e.reference), alt_cnt, dp, gq),
+        (ps_opt, alt_on_hap1, hom_alt),
+    ))
+}
+
+fn passes_indel_sb(
+    plat: crate::config::LongReadPlatform,
+    dp: u32,
+    alt_cnt: u32,
+    ctx: &IndelSiteContext<'_>,
+) -> bool {
+    let (fwd_cov, fwd_alt) = (
+        dp.saturating_sub(ctx.rev_cov),
+        alt_cnt.saturating_sub(ctx.rev_alt),
+    );
+    !fails_indel_strand_bias(
+        plat,
+        (
+            fwd_cov.saturating_sub(fwd_alt),
+            fwd_alt,
+            ctx.rev_cov.saturating_sub(ctx.rev_alt),
+            ctx.rev_alt,
+        ),
+    )
+}
+
+fn passes_purity(
+    evidence: Option<HomEvidence>,
+    model: &HomModel,
+    cfg: &PhasingConfig,
+    (dp, alt_cnt): (u32, u32),
+) -> bool {
+    evidence.is_none_or(|ev| {
+        let has_second = ev.rivals.is_some_and(|r| r.second_haplotype(ev.alt, model));
+        !fails_indel_allele_purity(
+            effective_platform(cfg),
+            (dp, ev.reference, alt_cnt),
+            has_second,
+        )
+    })
+}
+
+fn score_indel_genotype(
+    (dp, alt_cnt, af, e_ctx): (u32, u32, f64, f64),
+    (hom, evidence, model): (Option<HomEvidence>, Option<HomEvidence>, &HomModel),
+    (ase_rescue, hap_phred): (bool, u8),
+    cfg: &PhasingConfig,
+) -> Option<(u32, u32, u8)> {
+    if let Some(e) = hom {
+        let hom_dp = e.cover;
+        let hom_af = f64::from(e.alt) / f64::from(hom_dp.max(1));
+        let hom_gq = e.hom_gq(model);
+        let hom_qual = compute_indel_hom_qual(hom_dp.saturating_sub(e.alt), e.alt, e_ctx);
+        if hom_dp < cfg.min_hom_depth || hom_af < 0.85 || hom_gq < 5 || hom_qual < 20 {
+            return None;
+        }
+        return Some((hom_dp, e.alt, hom_gq));
+    }
+    let raw_gq = compute_indel_het_gq(dp.saturating_sub(alt_cnt), alt_cnt, e_ctx, ase_rescue);
+    let base_gq = if ase_rescue {
+        raw_gq.max(hap_phred)
+    } else {
+        raw_gq
+    };
+    if af <= e_ctx || base_gq < cfg.min_indel_gq || af > cfg.max_af {
+        return None;
+    }
+    let gq = evidence.map_or(base_gq, |e| e.het_gq(base_gq, model));
+    Some((dp, alt_cnt, gq))
+}
+
+fn build_indel_record(
+    key: IndelKey,
+    alt_reads: &[(usize, SpliceStrand)],
+    (ref_count, alt_count, depth, gq): (u32, u32, u32, u8),
+    (phase_set_1b, alt_on_hap1, hom_alt): (Option<u32>, bool, bool),
+) -> DiscoveredRnaIndel {
     let (mut fwd, mut rev) = (0u32, 0u32);
     for &(_, st) in alt_reads {
         fwd += u32::from(st == SpliceStrand::Forward);
@@ -259,71 +400,26 @@ pub(crate) fn genotype_indel_candidate(
         std::cmp::Ordering::Less => SpliceStrand::Reverse,
         std::cmp::Ordering::Equal => SpliceStrand::Unknown,
     };
-    let dp = total_cov.max(alt_cnt);
-    let af = f64::from(alt_cnt) / f64::from(dp.max(1));
-    if dp < cfg.min_depth || af < cfg.min_af {
-        return None;
-    }
-    let model = HomModel::indel(cfg);
-    let hom = evidence.filter(|e| e.is_hom(&model));
-    let hom_alt = hom.is_some();
-    let (dp, alt_cnt, gq) = match hom {
-        Some(e) => (e.cover, e.alt, e.hom_gq(&model)),
-        None => (dp, alt_cnt, compute_indel_gq(dp - alt_cnt, alt_cnt)),
-    };
-    if !hom_alt && (gq < 12 || af > cfg.max_af) {
-        return None;
-    }
-    let gq = match evidence {
-        Some(e) if !hom_alt => e.het_gq(gq, &model),
-        _ => gq,
-    };
-    let (h1_alt, h2_alt, ps_opt) = if hom_alt {
-        (0, 0, None)
-    } else {
-        resolve_indel_phase(alt_reads, read_ps_tags)
-    };
     let delta_i = key.alt_allele.len().cast_signed() - key.ref_allele.len().cast_signed();
     let delta_len = i8::try_from(delta_i).unwrap_or(0);
     let is_frameshift = delta_len != 0 && !delta_len.unsigned_abs().is_multiple_of(3);
-    Some(DiscoveredRnaIndel {
+    DiscoveredRnaIndel {
         chrom_id: key.chrom_id,
         pos_0b: key.pos_0b,
         ref_allele: key.ref_allele,
         alt_allele: key.alt_allele,
         delta_len,
         is_frameshift,
-        ref_count: evidence.map_or(0, |e| e.reference),
-        alt_count: alt_cnt,
-        depth: dp,
-        af: f64::from(alt_cnt) / f64::from(dp),
+        ref_count,
+        alt_count,
+        depth,
+        af: f64::from(alt_count) / f64::from(depth.max(1)),
         gq,
         strand,
-        phase_set_1b: ps_opt,
-        alt_on_hap1: h1_alt > h2_alt,
+        phase_set_1b,
+        alt_on_hap1,
         hom_alt,
-    })
-}
-
-/// Per-read probability of showing the wrong allele at an indel, for the heterozygous `GQ`.
-const INDEL_ERROR: f64 = 0.025;
-
-fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
-    let (r, k, e) = (f64::from(ref_cnt), f64::from(alt_cnt), INDEL_ERROR);
-    let ll_hom_ref = r * fmath::ln(1.0 - e) + k * fmath::ln(e);
-    let ll_het = -(r + k) * std::f64::consts::LN_2;
-    let ll_hom_alt = k * fmath::ln(1.0 - e) + r * fmath::ln(e);
-    phred_gap(ll_het - ll_hom_ref.max(ll_hom_alt))
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped 0..99"
-)]
-fn phred_gap(ln_gap: f64) -> u8 {
-    let phred = (ln_gap.max(0.0) * 10.0 / std::f64::consts::LN_10).round();
-    (phred as u32).min(99) as u8
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,8 @@ use rayon::prelude::*;
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S};
+use crate::config::LongReadPlatform;
+use crate::phasing::phasing_error::effective_platform;
 use crate::phasing::{DiscoveredRnaVariant, PhaseSetSummary, PhasingConfig};
 use crate::phasing_indel::{
     DiscoveredRnaIndel, IndelKey, ReadScan, infer_read_tx_strand, is_homopolymer_context,
@@ -22,6 +24,16 @@ use crate::splicing::SpliceStrand;
 /// A candidate allele and its reads (index, transcript strand).
 pub(crate) type IndelCand = (IndelKey, Vec<(usize, SpliceStrand)>);
 
+/// Per-chromosome indel scan outputs, including reverse-read intervals on `OntCdna` for dual-strand
+/// Fisher bias checking (empty on `Hifi` and `OntDrna`).
+pub(crate) struct ChromIndelScan {
+    pub(crate) cands: Vec<IndelCand>,
+    pub(crate) starts: Vec<u64>,
+    pub(crate) ends: Vec<u64>,
+    pub(crate) rev_starts: Vec<u64>,
+    pub(crate) rev_ends: Vec<u64>,
+}
+
 /// Bounded-batch per-chromosome indel scan so 5M-read runs never pin all `ReadScan`s or
 /// whole-genome singleton CIGAR indel hash maps in RAM simultaneously (`#378`, `#381`).
 pub(crate) fn scan_chrom_indels<R: ReadSeqs + ?Sized>(
@@ -30,27 +42,39 @@ pub(crate) fn scan_chrom_indels<R: ReadSeqs + ?Sized>(
     (cid_us, r_list): (usize, &[u32]),
     (cfg, pre_oriented): (&PhasingConfig, bool),
     min_alt: usize,
-) -> (Vec<IndelCand>, Vec<u64>, Vec<u64>) {
+) -> ChromIndelScan {
     let mut events: Vec<IndelEvent> = Vec::new();
     let (mut starts, mut ends) = (
         Vec::with_capacity(r_list.len()),
         Vec::with_capacity(r_list.len()),
     );
+    let track_rev = effective_platform(cfg) == LongReadPlatform::OntCdna;
+    let (mut rev_starts, mut rev_ends) = (Vec::new(), Vec::new());
     let hi_bits = (cid_us as u64) << 32;
     for chunk in r_list.chunks(16_384) {
-        let batch: Vec<(u32, ReadScan)> = chunk
+        let batch: Vec<(u32, bool, ReadScan)> = chunk
             .par_iter()
             .map_init(Vec::new, |seq_buf, &r_u32| {
-                let read = (reads, alignments, r_u32 as usize);
+                let r_idx = r_u32 as usize;
+                let is_rc = alignments
+                    .get(r_idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|a| a.is_rc);
+                let read = (reads, alignments, r_idx);
                 (
                     r_u32,
+                    is_rc,
                     scan_one_read_indels(chr, read, (cfg, pre_oriented), seq_buf),
                 )
             })
             .collect();
-        for (r_idx, scan) in batch {
+        for (r_idx, is_rc, scan) in batch {
             starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
             ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
+            if track_rev && is_rc {
+                rev_starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
+                rev_ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
+            }
             events.extend(
                 (scan.hits.iter()).filter_map(|(key, st)| IndelEvent::new(key, r_idx, *st)),
             );
@@ -58,7 +82,13 @@ pub(crate) fn scan_chrom_indels<R: ReadSeqs + ?Sized>(
     }
     let chrom_id = u8::try_from(cid_us).unwrap_or(u8::MAX);
     let cands = group_indel_events(events, (chrom_id, &chr.ref_seq), min_alt);
-    (cands, starts, ends)
+    ChromIndelScan {
+        cands,
+        starts,
+        ends,
+        rev_starts,
+        rev_ends,
+    }
 }
 
 fn scan_one_read_indels<R: ReadSeqs + ?Sized>(
@@ -93,9 +123,16 @@ const END_MARGIN_BP: usize = 8;
 /// Minimum clean `M` flank on each side of a CIGAR indel (`#381`, shared with `AlleleSite`).
 pub(crate) const MIN_FLANK_M: usize = 10;
 
-/// Mismatches allowed in each [`MIN_FLANK_M`] flank: 1 on `HiFi`, 2 on ONT.
+/// Mismatches allowed in each [`MIN_FLANK_M`] flank: explicit override, or 1 on `HiFi`, 2 on ONT.
 pub(crate) const fn max_flank_mismatches(cfg: &PhasingConfig) -> usize {
-    if cfg.allow_homopolymer_indels { 1 } else { 2 }
+    if let Some(m) = cfg.max_flank_mismatches {
+        return m as usize;
+    }
+    if matches!(effective_platform(cfg), LongReadPlatform::Hifi) {
+        1
+    } else {
+        2
+    }
 }
 
 /// Mismatches of [`MIN_FLANK_M`] bases from reference `g` and read `q`; `None` out of bounds.
@@ -172,23 +209,45 @@ fn try_cigar_indel(
     let in_q = q_idx >= q_lo && q_idx + if is_ins { len } else { 0 } <= q_hi;
     if !(1..=MAX_LR_INDEL_LEN).contains(&len)
         || !in_q
-        || is_near_lr_sj(aln, g_pos, cfg.sj_margin)
         || !has_clean_indel_flanks(
             &aln.cigar,
             op_i,
             (&chr.ref_seq, seq),
             (g_pos, q_idx, len, is_ins),
+            max_flank_mismatches(cfg),
         )
     {
         return None;
     }
-    build_cigar_indel_key(
+    let key = build_cigar_indel_key(
         aln.chrom_id,
         &chr.ref_seq,
         seq,
         (g_pos, q_idx, len, is_ins),
         cfg.allow_homopolymer_indels,
-    )
+    )?;
+    let plat = effective_platform(cfg);
+    let is_1bp_del = key.ref_allele.len() == 2 && key.alt_allele.len() == 1;
+    let sj_m = if cfg.sj_margin == 0 {
+        0
+    } else if plat == LongReadPlatform::OntDrna && is_1bp_del {
+        cfg.sj_margin.max(8)
+    } else {
+        cfg.sj_margin
+    };
+    let end_pos = (key.pos_0b as usize).saturating_add(key.ref_allele.len());
+    let near_sj = if plat == LongReadPlatform::Hifi {
+        let raw_end = g_pos.saturating_add(if is_ins { 0 } else { len });
+        is_near_lr_sj(aln, g_pos, sj_m)
+            || is_near_lr_sj(aln, raw_end, sj_m)
+            || is_near_lr_sj(aln, end_pos, sj_m)
+    } else {
+        is_near_lr_sj(aln, key.pos_0b as usize, sj_m) || is_near_lr_sj(aln, end_pos, sj_m)
+    };
+    if near_sj {
+        return None;
+    }
+    Some(key)
 }
 
 /// Link phased indels back into singleton SNP phase sets (`< 300 bp` away).
@@ -278,12 +337,13 @@ pub(crate) fn mask_indel_adjacent_snps(
     }
 }
 
-/// Verify both sides of a CIGAR `I`/`D` are clean `>= 10 bp` `M` runs (`<= 1` mismatch/side).
+/// Verify both sides of a CIGAR `I`/`D` are clean `>= 10 bp` `M` runs (`<= max_mm` mismatches/side).
 fn has_clean_indel_flanks(
     cigar: &[u32],
     op_i: usize,
     (ref_seq, seq): (&[u8], &[u8]),
     (g_pos, q_idx, len, is_ins): (usize, usize, usize, bool),
+    max_mm: usize,
 ) -> bool {
     let is_long_m = |w: Option<&u32>| {
         w.is_some_and(|&x| (x & 0xF) == CIGAR_OP_M && ((x >> 4) as usize) >= MIN_FLANK_M)
@@ -305,7 +365,7 @@ fn has_clean_indel_flanks(
     ) else {
         return false;
     };
-    l_mm <= 1 && r_mm <= 1
+    l_mm <= max_mm && r_mm <= max_mm
 }
 
 fn is_near_lr_sj(aln: &LongReadAlignment, g_pos: usize, sj_margin: u32) -> bool {
@@ -460,6 +520,8 @@ mod tests {
                 linkage_r2: 0.0,
             }
         };
+        let empty_idx = VariantSplicedIndex::build(&[], &[], &[]);
+        let pcfg = PhasingConfig::default();
         for (r, a, rc, ac, gq, wg) in [
             (b'A', b'G', 21, 17, 99, true),
             (b'C', b'A', 22, 18, 99, true),
@@ -467,7 +529,7 @@ mod tests {
             (b'G', b'T', 10, 8, 45, false),
         ] {
             let mut v = mk_v(1_000, (r, a), (rc, ac), gq, VariantClass::GermlineHet);
-            reclassify_unphased_singleton(&mut v, wg);
+            reclassify_unphased_singleton(&empty_idx, &mut v, wg, &pcfg, None);
             assert_eq!((v.class, v.gq), (VariantClass::GermlineHet, gq));
         }
         let het = VariantClass::GermlineHet;
@@ -481,12 +543,8 @@ mod tests {
                     .collect()
             })
             .collect();
-        let (ps, _) = solve_phase_sets_and_tag_reads(
-            &VariantSplicedIndex::build(&[], &[], &[]),
-            8,
-            &mut vars,
-            &obs,
-        );
+        let alns = vec![None; 8];
+        let (ps, _) = solve_phase_sets_and_tag_reads(&empty_idx, &alns, &mut vars, &obs, &pcfg);
         assert_eq!(
             (
                 ps.len(),

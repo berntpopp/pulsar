@@ -461,13 +461,50 @@ impl PhasingParams {
     /// Convert to [`PhasingConfig`].
     #[must_use]
     pub const fn to_phasing_config(self) -> PhasingConfig {
+        let platform = match self.platform {
+            Some(p) => p,
+            None => LongReadPlatform::OntCdna,
+        };
+        let allow_homopolymer_indels = match self.allow_homopolymer_indels {
+            Some(v) => v,
+            None => matches!(platform, LongReadPlatform::Hifi),
+        };
         PhasingConfig {
             min_depth: self.min_depth,
             min_alt_count: self.min_alt_count,
             min_af: self.min_af,
             max_af: self.max_af,
             sj_margin: self.sj_margin,
-            allow_homopolymer_indels: matches!(self.allow_homopolymer_indels, Some(true)),
+            allow_homopolymer_indels,
+            platform,
+            min_gq: self.min_gq,
+            min_hom_depth: self.min_hom_depth,
+            min_indel_alt: self.min_indel_alt,
+            min_indel_gq: self.min_indel_gq,
+            min_mapq: self.min_mapq,
+            max_hp_snv_run: self.max_hp_snv_run,
+            max_flank_mismatches: self.max_flank_mismatches,
+            min_edge_r2: self.min_edge_r2,
+            hap_consistency_filter: self.hap_consistency_filter,
+            context_indel_error: self.context_indel_error,
+            cigar_pileup_fallback: self.cigar_pileup_fallback,
+        }
+    }
+
+    /// Convert to [`PhasingConfig`], resolving `platform` from `self.platform` or `preset`.
+    #[must_use]
+    pub fn to_phasing_config_for_preset(self, preset: &str) -> PhasingConfig {
+        let platform = self
+            .platform
+            .or_else(|| LongReadPlatform::from_preset_str(preset))
+            .unwrap_or(LongReadPlatform::OntCdna);
+        let allow_homopolymer_indels = self
+            .allow_homopolymer_indels
+            .unwrap_or(platform == LongReadPlatform::Hifi);
+        PhasingConfig {
+            allow_homopolymer_indels,
+            platform,
+            ..self.to_phasing_config()
         }
     }
 }

@@ -1,8 +1,13 @@
 //! Native VCF-free RNA-seq heterozygous SNP discovery, `ADAR` `A-to-I` editing discrimination,
 //! read-backed bipartite `MEC`/Max-Cut haplotype phasing (`PS:i`, `HP:i`), and `ASJ`/`ASE` calling.
+#[path = "phasing_error.rs"]
+pub(crate) mod phasing_error;
+
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
+use crate::config::LongReadPlatform;
+use crate::phasing::phasing_error::homopolymer_flank_len;
 use crate::phasing_indel::{
     DiscoveredRnaIndel, discover_and_phase_rna_indels_store, infer_gtf_site_strand,
     infer_read_tx_strand,
@@ -73,6 +78,10 @@ impl AsjClass {
 
 /// Thresholds for native VCF-free RNA variant calling, phasing, and `ASJ` discovery.
 #[derive(Debug, Copy, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent calling and filtering switches matching PhasingParams"
+)]
 pub struct PhasingConfig {
     pub min_depth: u32,
     pub min_alt_count: u32,
@@ -81,6 +90,18 @@ pub struct PhasingConfig {
     pub sj_margin: u32,
     /// Allow calling indels inside homopolymer runs (`true` on `PacBio` `HiFi`, `false` on ONT; `#381`).
     pub allow_homopolymer_indels: bool,
+    pub platform: LongReadPlatform,
+    pub min_gq: u8,
+    pub min_hom_depth: u32,
+    pub min_indel_alt: u32,
+    pub min_indel_gq: u8,
+    pub min_mapq: u8,
+    pub max_hp_snv_run: u8,
+    pub max_flank_mismatches: Option<u8>,
+    pub min_edge_r2: f64,
+    pub hap_consistency_filter: bool,
+    pub context_indel_error: bool,
+    pub cigar_pileup_fallback: bool,
 }
 
 impl Default for PhasingConfig {
@@ -92,6 +113,18 @@ impl Default for PhasingConfig {
             max_af: 0.78,
             sj_margin: 5,
             allow_homopolymer_indels: false,
+            platform: LongReadPlatform::OntCdna,
+            min_gq: 14,
+            min_hom_depth: 8,
+            min_indel_alt: 3,
+            min_indel_gq: 14,
+            min_mapq: 15,
+            max_hp_snv_run: 4,
+            max_flank_mismatches: None,
+            min_edge_r2: 0.65,
+            hap_consistency_filter: true,
+            context_indel_error: true,
+            cigar_pileup_fallback: true,
         }
     }
 }
@@ -202,7 +235,7 @@ pub fn phase_long_alignments_store<R: ReadSeqs + ?Sized>(
 ) -> NativePhasingReport {
     let mut reads_by_chrom = vec![Vec::<u32>::new(); index.chroms.len()];
     for (r_idx, aln_opt) in alignments.iter().enumerate() {
-        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= cfg.min_mapq)
             && let Some(slot) = reads_by_chrom.get_mut(usize::from(aln.chrom_id))
             && let Ok(ri) = u32::try_from(r_idx)
         {
@@ -218,7 +251,7 @@ pub fn phase_long_alignments_store<R: ReadSeqs + ?Sized>(
     let (mut phase_sets, mut read_ps_tags) = if variants.is_empty() {
         (Vec::new(), vec![None; reads.len()])
     } else {
-        solve_phase_sets_and_tag_reads(index, reads.len(), &mut variants, &read_obs)
+        solve_phase_sets_and_tag_reads(index, alignments, &mut variants, &read_obs, cfg)
     };
     drop(read_obs);
     let mut indels =
@@ -427,12 +460,13 @@ fn discover_chrom_candidates<R: ReadSeqs + ?Sized>(
                 (best_cnt, best_b) = (cnt, b);
             }
         }
-        let hp_len = if cfg.allow_homopolymer_indels {
+        let max_hp = usize::from(cfg.max_hp_snv_run);
+        let hp_len = if cfg.allow_homopolymer_indels || max_hp == 0 {
             0
         } else {
-            homopolymer_flank_len(&chr.ref_seq, pos as usize)
+            homopolymer_flank_len(&chr.ref_seq, pos as usize, max_hp)
         };
-        if best_cnt >= cfg.min_alt_count && hp_len < 4 {
+        if best_cnt >= cfg.min_alt_count && (max_hp == 0 || hp_len < max_hp) {
             let low_st = !chr.annotated_donors.is_empty()
                 && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count;
             let st = if low_st || ctr.fwd_reads == ctr.rev_reads {
@@ -638,33 +672,6 @@ fn record_alt_obs(
         e.fwd_reads += u32::from(strand == SpliceStrand::Forward);
         e.rev_reads += u32::from(strand == SpliceStrand::Reverse);
     }
-}
-
-/// Longest homopolymer run flanking `pos` (`>= 4 bp`), widened to `self_run` when `pos` extends
-/// that flank (so shifted-HP MNVs like `AAAAACAAAA -> AAAACAAAAA` hit `>= 5` on both sites, `#412`).
-fn homopolymer_flank_len(ref_seq: &[u8], pos: usize) -> usize {
-    let run_left = |end: usize, b: u8| {
-        ref_seq[..end]
-            .iter()
-            .rev()
-            .take_while(|c| c.eq_ignore_ascii_case(&b))
-            .count()
-    };
-    let run_right = |start: usize, b: u8| {
-        ref_seq[start..]
-            .iter()
-            .take_while(|c| c.eq_ignore_ascii_case(&b))
-            .count()
-    };
-    let l = pos.checked_sub(1).map_or(0, |p| run_left(pos, ref_seq[p]));
-    let r = ref_seq.get(pos + 1).map_or(0, |&b| run_right(pos + 1, b));
-    let flank = l.max(r);
-    if flank < 4 {
-        return 0;
-    }
-    let pb = ref_seq[pos];
-    let self_run = 1 + run_left(pos, pb) + run_right(pos + 1, pb);
-    flank.max(self_run)
 }
 
 #[cfg(test)]

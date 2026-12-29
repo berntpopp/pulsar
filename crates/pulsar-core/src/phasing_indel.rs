@@ -12,9 +12,10 @@ use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
 use crate::phasing::PhasingConfig;
+use crate::phasing::phasing_error::PhasedSpanIndex;
 use crate::phasing_indel_cigar::scan_chrom_indels;
 use crate::phasing_indel_geno::{
-    MIN_INDEL_ALT, compute_candidate_coverages, genotype_indel_candidate, hom_evidence,
+    IndelSiteContext, compute_candidate_coverages, genotype_indel_candidate, hom_evidence,
 };
 use crate::seq_flat::ReadSeqs;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
@@ -92,47 +93,112 @@ fn discover_and_phase_rna_indels_inner<R: ReadSeqs + ?Sized>(
 ) -> Vec<DiscoveredRnaIndel> {
     let mut by_chrom = vec![Vec::<u32>::new(); index.chroms.len()];
     for (r_idx, aln_opt) in alignments.iter().enumerate() {
-        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= cfg.min_mapq)
             && let Some(slot) = by_chrom.get_mut(usize::from(aln.chrom_id))
             && let Ok(ri) = u32::try_from(r_idx)
         {
             slot.push(ri);
         }
     }
-    let min_alt = cfg.min_alt_count.max(MIN_INDEL_ALT) as usize;
+    let min_alt = cfg.min_alt_count.max(cfg.min_indel_alt) as usize;
     let mut out = Vec::new();
     for (cid_us, r_list) in by_chrom.into_iter().enumerate() {
         let Some(chr) = index.chroms.get(cid_us).filter(|_| !r_list.is_empty()) else {
             continue;
         };
-        let (cands, starts, ends) = scan_chrom_indels(
+        out.extend(genotype_chrom_indels(
             chr,
-            (reads, alignments),
+            (reads, alignments, read_ps_tags),
             (cid_us, &r_list),
-            (cfg, pre_oriented),
-            min_alt,
-        );
-        if cands.is_empty() {
-            continue;
-        }
-        let covs = compute_candidate_coverages(&cands, starts, ends);
-        let site_reads = (reads, alignments, r_list.as_slice());
-        let evidence = hom_evidence(chr, site_reads, (&cands, &covs), (cfg, pre_oriented));
-        out.extend(
-            cands
-                .into_par_iter()
-                .zip(covs.into_par_iter().zip(evidence))
-                .filter_map(|((key, alt_reads), counts)| {
-                    genotype_indel_candidate(key, &alt_reads, counts, read_ps_tags, cfg)
-                })
-                .collect::<Vec<_>>(),
-        );
+            (cfg, pre_oriented, min_alt),
+        ));
     }
     out.sort_by(|a, b| {
         let key = |v: &DiscoveredRnaIndel| (v.chrom_id, v.pos_0b);
         (key(a), &a.ref_allele, &a.alt_allele).cmp(&(key(b), &b.ref_allele, &b.alt_allele))
     });
     out
+}
+
+type IndelReadInputs<'a, R> = (
+    &'a R,
+    &'a [Option<LongReadAlignment>],
+    &'a [Option<(u32, HaplotypeTag)>],
+);
+
+fn genotype_chrom_indels<R: ReadSeqs + ?Sized>(
+    chr: &IndexedChrom,
+    (reads, alignments, read_ps_tags): IndelReadInputs<'_, R>,
+    (cid_us, r_list): (usize, &[u32]),
+    (cfg, pre_oriented, min_alt): (&PhasingConfig, bool, usize),
+) -> Vec<DiscoveredRnaIndel> {
+    let scan = scan_chrom_indels(
+        chr,
+        (reads, alignments),
+        (cid_us, r_list),
+        (cfg, pre_oriented),
+        min_alt,
+    );
+    if scan.cands.is_empty() {
+        return Vec::new();
+    }
+    let covs = compute_candidate_coverages(&scan.cands, scan.starts, scan.ends);
+    let rev_covs = if scan.rev_starts.is_empty() {
+        Vec::new()
+    } else {
+        compute_candidate_coverages(&scan.cands, scan.rev_starts, scan.rev_ends)
+    };
+    let phased_idx = PhasedSpanIndex::build(r_list, alignments, read_ps_tags);
+    let evidence = hom_evidence(
+        chr,
+        (reads, alignments, r_list),
+        (&scan.cands, &covs),
+        (cfg, pre_oriented),
+    );
+    scan.cands
+        .into_par_iter()
+        .enumerate()
+        .zip(covs.into_par_iter().zip(evidence))
+        .filter_map(|((i, (key, alt_reads)), (cov, ev))| {
+            let end_pos = key
+                .pos_0b
+                .saturating_add(u32::try_from(key.ref_allele.len()).unwrap_or(1));
+            let hap_table = (!phased_idx.is_empty())
+                .then(|| phased_idx.tally_indel_2x2(key.pos_0b, end_pos, &alt_reads))
+                .flatten();
+            let rev_cov = rev_covs.get(i).copied().unwrap_or(0);
+            let rev_alt = count_rev_alt(&alt_reads, alignments, !rev_covs.is_empty());
+            let ctx = IndelSiteContext {
+                ref_seq: &chr.ref_seq,
+                total_cov: cov,
+                rev_cov,
+                rev_alt,
+                evidence: ev,
+                hap_table,
+            };
+            genotype_indel_candidate(key, &alt_reads, &ctx, read_ps_tags, cfg)
+        })
+        .collect()
+}
+
+fn count_rev_alt(
+    alt_reads: &[(usize, SpliceStrand)],
+    alignments: &[Option<LongReadAlignment>],
+    enabled: bool,
+) -> u32 {
+    if !enabled {
+        return 0;
+    }
+    let n = alt_reads
+        .iter()
+        .filter(|&&(r, _)| {
+            alignments
+                .get(r)
+                .and_then(Option::as_ref)
+                .is_some_and(|a| a.is_rc)
+        })
+        .count();
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// Window events plus the `(start, end)` spans on `chrom_id` verified for honest `DP` (`#331`).
@@ -513,8 +579,16 @@ mod tests {
             Some((100, HaplotypeTag::RefH2)),
             None,
         ];
+        let ctx = IndelSiteContext {
+            ref_seq,
+            total_cov: 6,
+            rev_cov: 0,
+            rev_alt: 0,
+            evidence: None,
+            hap_table: None,
+        };
         let indel =
-            genotype_indel_candidate(key, &alt_reads, (6, None), &tags, &PhasingConfig::default())
+            genotype_indel_candidate(key, &alt_reads, &ctx, &tags, &PhasingConfig::default())
                 .expect("indel passes genotype thresholds");
         assert_eq!(indel.strand, SpliceStrand::Forward);
         assert_eq!((indel.phase_set_1b, indel.alt_on_hap1), (None, false));

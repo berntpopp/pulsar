@@ -99,7 +99,7 @@ impl<'a> CigarCursor<'a> {
         }
     }
 
-    fn read_pos(&mut self, g: u32) -> Option<usize> {
+    fn read_pos_in_m(&mut self, g: u32) -> Option<(usize, u32, u32)> {
         if g < self.r {
             if g < self.start {
                 return None;
@@ -109,7 +109,10 @@ impl<'a> CigarCursor<'a> {
         while let Some(&w) = self.cigar.get(self.idx) {
             let len = w >> 4;
             match w & 0xF {
-                CIGAR_OP_M if g < self.r + len => return Some(self.q + (g - self.r) as usize),
+                CIGAR_OP_M if g < self.r + len => {
+                    let off = g - self.r;
+                    return Some((self.q + off as usize, off, len));
+                }
                 CIGAR_OP_M => {
                     self.q += len as usize;
                     self.r += len;
@@ -123,6 +126,17 @@ impl<'a> CigarCursor<'a> {
         }
         None
     }
+
+    fn read_pos(&mut self, g: u32) -> Option<usize> {
+        self.read_pos_in_m(g).map(|(q, _, _)| q)
+    }
+
+    /// Aligned read offset only when `g` sits `>= 3 bp` inside an `M` block (`>= 3 bp` from any
+    /// `I`/`D`/`N`/`S`, `#91` Rank 4).
+    fn read_pos_clean(&mut self, g: u32) -> Option<usize> {
+        self.read_pos_in_m(g)
+            .and_then(|(q, off, len)| (off >= 3 && off + 4 <= len).then_some(q))
+    }
 }
 
 /// Call `emit(site index, is_alt)` for every callable site of `cand_sites` (sorted by position)
@@ -131,27 +145,34 @@ pub(crate) fn probe_read_at_candidates(
     chr: &IndexedChrom,
     seq: &[u8],
     aln: &LongReadAlignment,
-    (cand_sites, sj_margin): (&[CandSite], u32),
+    (cand_sites, sj_margin, cigar_fallback): (&[CandSite], u32, bool),
     emit: &mut dyn FnMut(usize, bool),
 ) {
     let (mut q_est, n_spans) = (aln.q_start as usize, aln.spans.len());
     let mut cursor = CigarCursor::new(aln);
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0);
-        let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
-            q_est = q_est.saturating_add(sp_len);
-            continue;
-        };
         let (lo, hi) = (
             sp.start + if sp_idx == 0 { 4 } else { sj_margin },
             sp.end
                 .saturating_sub(if sp_idx + 1 == n_spans { 4 } else { sj_margin }),
         );
+        let i0 = cand_sites.partition_point(|s| (s.chrom_id, s.pos) < (aln.chrom_id, lo));
+        let Some(q_start) = anchor_exon_start(chr, seq, sp, q_est, is_first) else {
+            if cigar_fallback && !aln.cigar.is_empty() && lo < hi {
+                probe_unanchored_exon_cigar(
+                    chr,
+                    seq,
+                    &mut cursor,
+                    (&cand_sites[i0..], i0, aln.chrom_id, hi),
+                    emit,
+                );
+            }
+            q_est = q_est.saturating_add(sp_len);
+            continue;
+        };
         let long = sp_len >= DRIFT_SPAN_BP;
-        let (mut q_drift, i0) = (
-            0isize,
-            cand_sites.partition_point(|s| (s.chrom_id, s.pos) < (aln.chrom_id, lo)),
-        );
+        let mut q_drift = 0isize;
         for (i, s) in cand_sites.iter().enumerate().skip(i0) {
             if lo >= hi || s.chrom_id != aln.chrom_id || s.pos >= hi {
                 break;
@@ -164,7 +185,7 @@ pub(crate) fn probe_read_at_candidates(
                 chr,
                 seq,
                 &mut cursor,
-                (s, qc.saturating_add_signed(q_drift)),
+                (s, qc.saturating_add_signed(q_drift), cigar_fallback),
             ) {
                 q_drift += [0, dq][usize::from(long)];
                 if s.callable {
@@ -176,21 +197,81 @@ pub(crate) fn probe_read_at_candidates(
     }
 }
 
+fn probe_unanchored_exon_cigar(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    cursor: &mut CigarCursor<'_>,
+    (sites, i0, chrom_id, hi): (&[CandSite], usize, u8, u32),
+    emit: &mut dyn FnMut(usize, bool),
+) {
+    for (off, s) in sites.iter().enumerate() {
+        if s.chrom_id != chrom_id || s.pos >= hi {
+            break;
+        }
+        if s.callable
+            && let Some((a, _)) = probe_cigar_direct(chr, seq, cursor, s)
+        {
+            emit(i0 + off, a);
+        }
+    }
+}
+
+/// Direct CIGAR pileup fallback when exact 9-mer probing fails: requires `>= 3 bp` from any CIGAR
+/// `I`/`D` and `<= 1` substitution in `+-3 bp` aligned bases (`#91` Rank 4).
+fn probe_cigar_direct(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    cursor: &mut CigarCursor<'_>,
+    s: &CandSite,
+) -> Option<(bool, usize)> {
+    let g = s.pos as usize;
+    if g < 3 || g + 4 > chr.ref_seq.len() {
+        return None;
+    }
+    let q = cursor.read_pos_clean(s.pos)?;
+    if q < 3 || q + 4 > seq.len() {
+        return None;
+    }
+    let ref_b = chr.ref_seq[g].to_ascii_uppercase();
+    let base = seq[q].to_ascii_uppercase();
+    if base != ref_b && base != s.alt {
+        return None;
+    }
+    let mm: usize = (1..=3)
+        .map(|d| {
+            let (lb, rb) = (seq[q - d], seq[q + d]);
+            let has_n = lb.eq_ignore_ascii_case(&b'N') || rb.eq_ignore_ascii_case(&b'N');
+            usize::from(!lb.eq_ignore_ascii_case(&chr.ref_seq[g - d]))
+                + usize::from(!rb.eq_ignore_ascii_case(&chr.ref_seq[g + d]))
+                + 2 * usize::from(has_n)
+        })
+        .sum();
+    (mm <= 1).then_some((base == s.alt, q))
+}
+
 /// The allele at `s` and the drift from `q_center`. Next to a reference copy of an allele's 9-mer
 /// the search is centred on the aligned base, when there is a `CIGAR`, and stops half way.
 fn probe_site(
     chr: &IndexedChrom,
     seq: &[u8],
     cursor: &mut CigarCursor<'_>,
-    (s, q_center): (&CandSite, usize),
+    (s, q_center, cigar_fallback): (&CandSite, usize, bool),
 ) -> Option<(bool, isize)> {
     let (g, radius, mm) = (s.pos as usize, usize::from(s.radius), usize::from(s.near));
-    if radius >= PROBE_RADIUS || cursor.cigar.is_empty() {
-        return probe_9mer_allele(&chr.ref_seq, seq, (g, q_center), (s.alt, mm, radius));
-    }
-    let q = cursor.read_pos(s.pos)?;
-    let (alt, dq) = probe_9mer_allele(&chr.ref_seq, seq, (g, q), (s.alt, mm, radius))?;
-    Some((alt, q.cast_signed() + dq - q_center.cast_signed()))
+    let hit = if radius >= PROBE_RADIUS || cursor.cigar.is_empty() {
+        probe_9mer_allele(&chr.ref_seq, seq, (g, q_center), (s.alt, mm, radius))
+    } else {
+        let q = cursor.read_pos(s.pos)?;
+        probe_9mer_allele(&chr.ref_seq, seq, (g, q), (s.alt, mm, radius))
+            .map(|(alt, dq)| (alt, q.cast_signed() + dq - q_center.cast_signed()))
+    };
+    hit.or_else(|| {
+        if !cigar_fallback || cursor.cigar.is_empty() {
+            return None;
+        }
+        probe_cigar_direct(chr, seq, cursor, s)
+            .map(|(alt, q)| (alt, q.cast_signed() - q_center.cast_signed()))
+    })
 }
 
 /// The 4 bp on each side of a site, also packed when plain `ACGT`.

@@ -37,7 +37,7 @@ fn probe_reads<R: ReadSeqs + ?Sized>(
     reads: &R,
     alignments: &[Option<LongReadAlignment>],
     cand_sites: &[CandSite],
-    sj_margin: u32,
+    cfg: &PhasingConfig,
 ) -> FlatReadObs {
     const CHUNK: usize = 8_192;
     let n = alignments.len();
@@ -52,7 +52,7 @@ fn probe_reads<R: ReadSeqs + ?Sized>(
             );
             for (r_idx, aln_opt) in alignments.iter().enumerate().take(hi).skip(lo) {
                 let start = data.len();
-                if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= 15)
+                if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= cfg.min_mapq)
                     && let Some(chr) = index.chroms.get(aln.chrom_id as usize)
                 {
                     let mut prev = 0u64;
@@ -61,7 +61,7 @@ fn probe_reads<R: ReadSeqs + ?Sized>(
                             chr,
                             seq,
                             aln,
-                            (cand_sites, sj_margin),
+                            (cand_sites, cfg.sj_margin, cfg.cigar_pileup_fallback),
                             &mut |s, alt| {
                                 push_obs(&mut data, &mut prev, (s as u64) << 1 | u64::from(alt));
                             },
@@ -139,7 +139,7 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
     (cand_sites, reads_by_chrom): (&[CandSite], &[Vec<u32>]),
     cfg: &PhasingConfig,
 ) -> (Vec<DiscoveredRnaVariant>, ReadVarObs) {
-    let per_read = probe_reads(index, reads, alignments, cand_sites, cfg.sj_margin);
+    let per_read = probe_reads(index, reads, alignments, cand_sites, cfg);
     let counts = site_counts_by_chrom(&per_read, cand_sites, reads_by_chrom);
     // A site's het call depends only on its own counts: judged in parallel, kept in site order.
     let hets: Vec<Option<DiscoveredRnaVariant>> = (0..cand_sites.len())
@@ -414,7 +414,7 @@ fn het_call(
     let is_het = depth >= cfg.min_depth
         && alt_count >= cfg.min_alt_count
         && (min_af..=cfg.max_af).contains(&af)
-        && gq >= 14;
+        && gq >= cfg.min_gq;
     is_het.then(|| DiscoveredRnaVariant {
         chrom_id,
         pos_0b,
@@ -453,7 +453,7 @@ fn call_without_ref_reads(
     let site_key = (site.chrom_id, site.pos, ref_b, site.alt);
     let hom = || {
         let counts = (depth - alt_count, alt_count);
-        try_build_hom_alt_variant(index, site_key, counts, model, site.strand)
+        try_build_hom_alt_variant(index, site_key, counts, (model, cfg), site.strand)
     };
     let Some((tally, rivals)) = tally else {
         return Vec::from_iter(hom());

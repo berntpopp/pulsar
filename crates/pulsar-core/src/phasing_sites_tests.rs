@@ -196,3 +196,309 @@ fn het_call_keeps_high_gq_ase_skewed_minor_hap_and_drops_shallow_noise() {
     assert!(deep.gq >= 30 && deep.class == VariantClass::GermlineHet);
     assert!(het_call(&idx, site, [15, 4], &cfg).is_none());
 }
+
+#[test]
+fn rank2_flank_mismatches_two_on_ont_vs_one_on_hifi() {
+    use crate::aligner::IndexedChrom;
+    use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_M, encode_cigar_op};
+    use crate::config::LongReadPlatform;
+    use crate::phasing_indel::ReadScan;
+    use crate::phasing_indel_cigar::scan_read_cigar_indels;
+    use crate::splicing::AlignedSpan;
+
+    let ref_seq = b"GCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCAT".to_vec();
+    let chr = IndexedChrom {
+        ref_seq: ref_seq.clone(),
+        ..IndexedChrom::default()
+    };
+    let mut seq = [&ref_seq[..40], &ref_seq[43..]].concat();
+    seq[32] = if seq[32] == b'A' { b'C' } else { b'A' };
+    seq[35] = if seq[35] == b'A' { b'C' } else { b'A' };
+    let (n, qn) = (
+        u32::try_from(ref_seq.len()).unwrap_or(0),
+        u32::try_from(seq.len()).unwrap_or(0),
+    );
+    let aln = LongReadAlignment {
+        end: n,
+        q_end: qn,
+        mapq: 60,
+        spans: vec![AlignedSpan::new(0, n, u16::try_from(qn).unwrap_or(0))],
+        cigar: vec![
+            encode_cigar_op(40, CIGAR_OP_M),
+            encode_cigar_op(3, CIGAR_OP_D),
+            encode_cigar_op(n - 43, CIGAR_OP_M),
+        ],
+        ..Default::default()
+    };
+    let ont = PhasingConfig {
+        platform: LongReadPlatform::OntDrna,
+        ..PhasingConfig::default()
+    };
+    let hifi = PhasingConfig {
+        platform: LongReadPlatform::Hifi,
+        allow_homopolymer_indels: true,
+        ..PhasingConfig::default()
+    };
+    let (mut s_ont, mut s_hifi) = (ReadScan::default(), ReadScan::default());
+    scan_read_cigar_indels(&chr, &seq, &aln, (SpliceStrand::Forward, &ont), &mut s_ont);
+    scan_read_cigar_indels(
+        &chr,
+        &seq,
+        &aln,
+        (SpliceStrand::Forward, &hifi),
+        &mut s_hifi,
+    );
+    assert_eq!((s_ont.hits.len(), s_hifi.hits.len()), (1, 0));
+}
+
+#[test]
+fn rank2_post_norm_sj_margin_ont_drna_1bp_del_vs_ont_cdna() {
+    use crate::aligner::IndexedChrom;
+    use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_M, CIGAR_OP_N, encode_cigar_op};
+    use crate::config::LongReadPlatform;
+    use crate::phasing_indel::ReadScan;
+    use crate::phasing_indel_cigar::scan_read_cigar_indels;
+    use crate::splicing::{AlignedSpan, CandidateJunction};
+
+    let mut ref_seq = b"GCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCATGCTAGTCAT".to_vec();
+    ref_seq.resize(200, b'G');
+    let chr = IndexedChrom {
+        ref_seq: ref_seq.clone(),
+        ..IndexedChrom::default()
+    };
+    let seq = [&ref_seq[..40], &ref_seq[41..60], &ref_seq[120..180]].concat();
+    let aln = LongReadAlignment {
+        end: 180,
+        q_end: u32::try_from(seq.len()).unwrap_or(0),
+        mapq: 60,
+        spans: vec![AlignedSpan::new(0, 60, 59), AlignedSpan::new(120, 180, 60)],
+        junctions: vec![CandidateJunction::new(
+            47,
+            120,
+            47,
+            60,
+            SpliceStrand::Forward,
+        )],
+        cigar: vec![
+            encode_cigar_op(40, CIGAR_OP_M),
+            encode_cigar_op(1, CIGAR_OP_D),
+            encode_cigar_op(19, CIGAR_OP_M),
+            encode_cigar_op(60, CIGAR_OP_N),
+            encode_cigar_op(60, CIGAR_OP_M),
+        ],
+        ..Default::default()
+    };
+    let drna = PhasingConfig {
+        platform: LongReadPlatform::OntDrna,
+        ..PhasingConfig::default()
+    };
+    let cdna = PhasingConfig {
+        platform: LongReadPlatform::OntCdna,
+        ..PhasingConfig::default()
+    };
+    let (mut s_drna, mut s_cdna) = (ReadScan::default(), ReadScan::default());
+    scan_read_cigar_indels(
+        &chr,
+        &seq,
+        &aln,
+        (SpliceStrand::Forward, &drna),
+        &mut s_drna,
+    );
+    scan_read_cigar_indels(
+        &chr,
+        &seq,
+        &aln,
+        (SpliceStrand::Forward, &cdna),
+        &mut s_cdna,
+    );
+    assert_eq!((s_drna.hits.len(), s_cdna.hits.len()), (0, 1));
+}
+
+#[test]
+fn rank3_platform_singletons_and_strand_bias_gates() {
+    use crate::aligner::IndexContig;
+    use crate::config::LongReadPlatform;
+    use crate::phasing::phasing_error::reclassify_unphased_singleton;
+
+    let mut seq = vec![b'C'; 400];
+    seq[100] = b'A';
+    seq[248..253].copy_from_slice(b"GGACT");
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq,
+        }],
+        &[],
+        &[],
+    );
+    let mk = |pos_0b, (r, a), (rc, ac), gq| DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b,
+        ref_base: r,
+        alt_base: a,
+        ref_count: rc,
+        alt_count: ac,
+        depth: rc + ac,
+        af: f64::from(ac) / f64::from(rc + ac),
+        gq,
+        strand: SpliceStrand::Forward,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    };
+    let hifi = PhasingConfig {
+        platform: LongReadPlatform::Hifi,
+        allow_homopolymer_indels: true,
+        ..PhasingConfig::default()
+    };
+    let drna = PhasingConfig {
+        platform: LongReadPlatform::OntDrna,
+        ..PhasingConfig::default()
+    };
+    let cdna = PhasingConfig {
+        platform: LongReadPlatform::OntCdna,
+        ..PhasingConfig::default()
+    };
+
+    let mut v_hifi = mk(100, (b'A', b'G'), (5, 5), 49);
+    reclassify_unphased_singleton(&idx, &mut v_hifi, true, &hifi, None);
+    assert_eq!((v_hifi.class, v_hifi.gq), (VariantClass::GermlineHet, 49));
+
+    let mut v_drna_low = mk(100, (b'A', b'G'), (6, 6), 55);
+    reclassify_unphased_singleton(&idx, &mut v_drna_low, true, &drna, None);
+    assert_eq!(v_drna_low.class, VariantClass::RnaEditAtoI);
+    let mut v_drna_ok = mk(100, (b'A', b'G'), (11, 9), 70);
+    reclassify_unphased_singleton(&idx, &mut v_drna_ok, true, &drna, None);
+    assert_eq!(v_drna_ok.class, VariantClass::GermlineHet);
+    let mut v_drach = mk(250, (b'A', b'C'), (6, 6), 55);
+    reclassify_unphased_singleton(&idx, &mut v_drach, true, &drna, None);
+    assert_eq!(v_drach.gq, 0);
+
+    let mut v_sb = mk(100, (b'C', b'A'), (21, 9), 40);
+    reclassify_unphased_singleton(&idx, &mut v_sb, true, &cdna, Some([15, 0, 6, 9]));
+    assert_eq!(v_sb.gq, 0);
+}
+
+#[test]
+fn rank3_adar_cluster_flagged_while_clean_two_snp_transition_ps_preserved() {
+    use crate::aligner::IndexContig;
+    use crate::config::LongReadPlatform;
+    use crate::phasing_mec::solve_phase_sets_and_tag_reads;
+
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: vec![b'C'; 400],
+        }],
+        &[],
+        &[],
+    );
+    let mk = |pos_0b, (r, a), (rc, ac), gq| DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b,
+        ref_base: r,
+        alt_base: a,
+        ref_count: rc,
+        alt_count: ac,
+        depth: rc + ac,
+        af: f64::from(ac) / f64::from(rc + ac),
+        gq,
+        strand: SpliceStrand::Forward,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    };
+    let hifi = PhasingConfig {
+        platform: LongReadPlatform::Hifi,
+        allow_homopolymer_indels: true,
+        ..PhasingConfig::default()
+    };
+    let mut vars = vec![
+        mk(100, (b'A', b'G'), (5, 5), 49),
+        mk(120, (b'A', b'G'), (5, 5), 49),
+        mk(160, (b'A', b'G'), (5, 5), 49),
+        mk(300, (b'A', b'G'), (4, 4), 49),
+        mk(350, (b'C', b'T'), (4, 4), 49),
+    ];
+    let obs: ReadVarObs = (0..8).map(|r| vec![(3, r < 4), (4, r < 4)]).collect();
+    let alns = vec![None; 8];
+    let (ps, _) = solve_phase_sets_and_tag_reads(&idx, &alns, &mut vars, &obs, &hifi);
+    assert_eq!(
+        (vars[0].class, vars[1].class, vars[2].class),
+        (
+            VariantClass::RnaEditAtoI,
+            VariantClass::RnaEditAtoI,
+            VariantClass::RnaEditAtoI
+        )
+    );
+    assert_eq!(
+        (vars[3].class, vars[4].class, ps.len()),
+        (VariantClass::GermlineHet, VariantClass::GermlineHet, 1)
+    );
+}
+
+#[test]
+fn rank4_cigar_pileup_fallback_recovers_flank_subs_without_indel_shadow_fp() {
+    use crate::aligner::IndexedChrom;
+    use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_M, encode_cigar_op};
+    use crate::phasing_probe::finish_cand_sites;
+    use crate::splicing::AlignedSpan;
+
+    let mut rng = ChaCha8Rng::seed_from_u64(94);
+    let ref_seq: Vec<u8> = (0..300).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    let chr = IndexedChrom {
+        ref_seq: ref_seq.clone(),
+        ..IndexedChrom::default()
+    };
+    let alt_b = if ref_seq[150] == b'A' { b'C' } else { b'A' };
+    let mut sites = vec![CandSite::new((0, 150, alt_b, SpliceStrand::Forward), true)];
+    finish_cand_sites(&ref_seq, &mut sites);
+    let flip = |b: u8| if b == b'G' { b'T' } else { b'G' };
+    let (mut obs_on, mut obs_off) = (0usize, 0usize);
+    for i in 0..8usize {
+        let mut r = ref_seq.clone();
+        if i % 2 == 0 {
+            r[150] = alt_b;
+        }
+        if i >= 4 {
+            r[148] = flip(r[148]);
+        }
+        if i == 7 {
+            for p in (0..70).step_by(5) {
+                r[p] = flip(r[p]);
+            }
+        }
+        let aln = LongReadAlignment {
+            end: 300,
+            q_end: 300,
+            mapq: 60,
+            spans: vec![AlignedSpan::new(0, 300, 300)],
+            cigar: vec![encode_cigar_op(300, CIGAR_OP_M)],
+            ..Default::default()
+        };
+        probe_read_at_candidates(&chr, &r, &aln, (&sites, 5, true), &mut |_, _| obs_on += 1);
+        probe_read_at_candidates(&chr, &r, &aln, (&sites, 5, false), &mut |_, _| obs_off += 1);
+    }
+    assert_eq!((obs_on, obs_off), (8, 4));
+    let mut r_del = [&ref_seq[..148], &ref_seq[149..]].concat();
+    r_del[149] = alt_b;
+    let aln_del = LongReadAlignment {
+        end: 300,
+        q_end: 299,
+        mapq: 60,
+        spans: vec![AlignedSpan::new(0, 300, 299)],
+        cigar: vec![
+            encode_cigar_op(148, CIGAR_OP_M),
+            encode_cigar_op(1, CIGAR_OP_D),
+            encode_cigar_op(151, CIGAR_OP_M),
+        ],
+        ..Default::default()
+    };
+    let mut shadow_hits = 0usize;
+    probe_read_at_candidates(&chr, &r_del, &aln_del, (&sites, 5, true), &mut |_, _| {
+        shadow_hits += 1;
+    });
+    assert_eq!(shadow_hits, 0);
+}
