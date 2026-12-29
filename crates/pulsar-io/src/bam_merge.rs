@@ -260,6 +260,9 @@ impl<'a> RunCursor<'a> {
                 }
                 Ok(None) => {
                     self.reader = None; // release inflate buffers immediately at EOF
+                    if self.batch.keys.is_empty() {
+                        self.release_exhausted();
+                    }
                     break;
                 }
                 Err(e) => return Err(with_path(&self.name, &e)),

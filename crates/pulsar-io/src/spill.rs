@@ -103,6 +103,12 @@ impl Read for ExtentReader<'_> {
         }
         let max = usize::try_from(rem).unwrap_or(usize::MAX).min(buf.len());
         let n = self.file.read_at(&mut buf[..max], self.pos)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated spill extent",
+            ));
+        }
         let n_u64 = u64::try_from(n).map_err(io::Error::other)?;
         self.pos = self.pos.saturating_add(n_u64);
         Ok(n)
@@ -311,5 +317,28 @@ mod tests {
         }
         drop(runs);
         std::fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn truncated_extent_returns_unexpected_eof() -> io::Result<()> {
+        let mut runs = SpillRuns::new(Path::new("/dev/null"), None);
+        let m1 = gzip_member(b"member-one")?;
+        let m2 = gzip_member(b"member-two")?;
+        let m1_len = u64::try_from(m1.len()).map_err(io::Error::other)?;
+        runs.spill(false, move |w| {
+            w.write_all(&m1)?;
+            w.write_all(&m2)
+        })?;
+        let file = runs.file().ok_or_else(|| io::Error::other("no file"))?;
+        let ext = runs.extents()[0];
+        // Truncate right on the gzip-member boundary so `read_at` hits 0 before `ext.end`.
+        file.set_len(ext.off + m1_len)?;
+        let mut got = Vec::new();
+        let err = ExtentReader::new(file, ext)
+            .read_to_end(&mut got)
+            .err()
+            .map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::UnexpectedEof));
+        Ok(())
     }
 }
