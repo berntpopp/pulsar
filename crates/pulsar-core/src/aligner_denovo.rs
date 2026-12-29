@@ -453,6 +453,7 @@ fn build_two_exon_mate(
     Some(m)
 }
 
+#[inline]
 pub(crate) fn scan_bitplane_pattern(
     blocks: &ChromPlanes,
     range: (usize, usize),
@@ -471,12 +472,12 @@ pub(crate) fn is_informative_kmer(read: &PackedRead2Bit, start: usize, k: usize)
     }
     let lo = PackedRead2Bit::slice_plane(&read.seq_lo, start, k);
     let hi = PackedRead2Bit::slice_plane(&read.seq_hi, start, k);
-    let mut counts = [0usize; 4];
-    for i in 0..k {
-        let idx = usize::try_from((((hi >> i) & 1) << 1) | ((lo >> i) & 1)).unwrap_or(0);
-        counts[idx] += 1;
-    }
-    counts.into_iter().all(|c| c * 4 <= k * 3)
+    let (n_lo, n_hi) = (!lo & mask, !hi & mask);
+    let max_c = u32::try_from((k * 3) >> 2).unwrap_or(u32::MAX);
+    (n_lo & n_hi).count_ones() <= max_c
+        && (lo & n_hi).count_ones() <= max_c
+        && (n_lo & hi).count_ones() <= max_c
+        && (lo & hi).count_ones() <= max_c
 }
 
 #[inline]
@@ -487,10 +488,13 @@ pub(crate) const fn spread_bit(bit: u64) -> u64 {
 pub(crate) fn build_kmer_pattern(read: &PackedRead2Bit, start: usize, k: usize) -> BitPattern {
     let (mut lo, mut hi) = ([0u64; 12], [0u64; 12]);
     let len = k.min(12);
+    let mut slo = PackedRead2Bit::slice_plane(&read.seq_lo, start, len);
+    let mut shi = PackedRead2Bit::slice_plane(&read.seq_hi, start, len);
     for i in 0..len {
-        let rp = start + i;
-        lo[i] = spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1);
-        hi[i] = spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1);
+        lo[i] = spread_bit(slo);
+        hi[i] = spread_bit(shi);
+        slo >>= 1;
+        shi >>= 1;
     }
     BitPattern { lo, hi, len }
 }
@@ -615,4 +619,61 @@ fn called_base(rd: &PackedRead2Bit, q: usize) -> Option<u8> {
     let called = q < usize::from(rd.len) && (rd.n_mask[w] >> b) & 1 == 0;
     let code = ((rd.seq_lo[w] >> b) & 1) | (((rd.seq_hi[w] >> b) & 1) << 1);
     called.then(|| b"ACGT"[(code & 3) as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitplane_kmer_helpers_match_scalar_reference_across_word_boundaries() {
+        let mut seq = Vec::with_capacity(180);
+        let mut qual = Vec::with_capacity(180);
+        for i in 0..180usize {
+            let b = if (50..62).contains(&i) {
+                b'A'
+            } else {
+                b"ACGT"[(i * 7 + (i >> 3)) & 3]
+            };
+            seq.push(b);
+            qual.push(if i == 100 { b'#' } else { b'I' });
+        }
+        let read = PackedRead2Bit::from_ascii(&seq, &qual);
+        for k in [8usize, 9, 10, 12] {
+            for start in [0usize, 1, 50, 55, 60, 62, 63, 64, 95, 122, 126, 128, 168] {
+                let got_inf = is_informative_kmer(&read, start, k);
+                let mask = (1u64 << k) - 1;
+                let want_inf = if start + k > usize::from(read.len)
+                    || PackedRead2Bit::slice_plane(&read.hq_mask, start, k) != mask
+                {
+                    false
+                } else {
+                    let lo = PackedRead2Bit::slice_plane(&read.seq_lo, start, k);
+                    let hi = PackedRead2Bit::slice_plane(&read.seq_hi, start, k);
+                    let mut counts = [0usize; 4];
+                    for i in 0..k {
+                        let idx = (usize::from(((hi >> i) & 1) != 0) << 1)
+                            | usize::from(((lo >> i) & 1) != 0);
+                        counts[idx] += 1;
+                    }
+                    counts.into_iter().all(|c| c * 4 <= k * 3)
+                };
+                assert_eq!(got_inf, want_inf, "informative start={start} k={k}");
+
+                let pat = build_kmer_pattern(&read, start, k);
+                assert_eq!(pat.len, k);
+                for i in 0..k {
+                    let rp = start + i;
+                    assert_eq!(
+                        pat.lo[i],
+                        spread_bit((read.seq_lo[rp >> 6] >> (rp & 63)) & 1)
+                    );
+                    assert_eq!(
+                        pat.hi[i],
+                        spread_bit((read.seq_hi[rp >> 6] >> (rp & 63)) & 1)
+                    );
+                }
+            }
+        }
+    }
 }

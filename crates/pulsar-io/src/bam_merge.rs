@@ -1,13 +1,12 @@
-//! K-way merge of the sorted [`SpillRuns`] of `bam_sort` and `cram_sort` into the output: each run
-//! inflates on its own thread and each batch of groups is encoded while the next is merged; order
-//! and grouping are those of the in-memory writers.
+//! K-way merge of the sorted [`SpillRuns`] of `bam_sort` and `cram_sort` into the output: runs
+//! inflate in parallel on the caller's Rayon pool (zero extra OS threads) and each batch of groups
+//! is encoded while the next is merged; order and grouping are those of the in-memory writers.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek};
-use std::path::Path;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::path::PathBuf;
 
 use flate2::bufread::MultiGzDecoder;
 
@@ -58,67 +57,97 @@ impl Group {
     }
 }
 
-/// Up to [`RUN_BATCH`] records of one run, decoded on that run's thread; empty at end of run.
+/// Buffered records of one run, topped up in parallel on the caller's Rayon pool.
 #[derive(Default)]
 struct RunBatch {
     keys: Vec<RunKey>,
     recs: Group,
 }
-const RUN_BATCH: usize = 256; // x3 in flight per run: ~0.3 MB of 2x150 records
-const RUN_BATCH_BYTES: usize = 512 << 10; // byte cap for long-read runs
-type BatchRx = Receiver<io::Result<RunBatch>>;
+const RUN_BATCH: usize = 256;
+const RUN_BATCH_BYTES: usize = 128 << 10; // byte cap for long-read runs (~50 MiB across 400 runs)
 
-/// Inflate and parse run `name` into [`RunBatch`]es; the last one sent is empty (clean end).
-fn decode_run(name: &Path, run: &File, tx: &SyncSender<io::Result<RunBatch>>) {
-    let res = open_run(run).and_then(|mut r| {
-        let mut rec = Vec::new();
-        loop {
-            let mut b = RunBatch::default();
-            while b.keys.is_empty()
-                || (b.keys.len() < RUN_BATCH && b.recs.bytes.len() < RUN_BATCH_BYTES)
-            {
-                let Some(key) = next_record(&mut r, &mut rec)? else {
-                    break;
-                };
-                b.keys.push(key);
-                b.recs.bytes.extend_from_slice(&rec);
-                b.recs.ends.push(b.recs.bytes.len());
-            }
-            let done = b.keys.is_empty();
-            if tx.send(Ok(b)).is_err() || done {
-                return Ok(()); // receiver gone: the merge failed elsewhere
-            }
-        }
-    });
-    if let Err(e) = res {
-        let _ = tx.send(Err(with_path(name, &e)));
-    }
-}
-
-/// The merge's view of one run: its current batch and the next record in it.
-struct RunCursor {
-    rx: BatchRx,
+/// The merge's view of one run: its inflater (dropped at EOF) and buffered decoded records.
+struct RunCursor<'a> {
+    name: PathBuf,
+    reader: Option<RunReader<'a>>,
     batch: RunBatch,
     i: usize,
 }
 
-impl RunCursor {
-    fn new(rx: BatchRx) -> io::Result<Self> {
+impl<'a> RunCursor<'a> {
+    fn open(name: PathBuf, run: &'a File) -> io::Result<Self> {
+        let reader = open_run(run).map_err(|e| with_path(&name, &e))?;
         let mut c = Self {
-            rx,
+            name,
+            reader: Some(reader),
             batch: RunBatch::default(),
             i: 0,
         };
-        c.refill()?;
+        c.fill_more()?;
         Ok(c)
     }
 
-    /// Next batch; a decoder that hung up without its empty end batch (it panicked) is an error.
-    fn refill(&mut self) -> io::Result<()> {
-        self.batch = self.rx.recv().map_err(|_| {
-            io::Error::other("BAM merge: a run decoder stopped before the end of its run")
-        })??;
+    fn remaining_bytes(&self) -> usize {
+        if self.i >= self.batch.keys.len() {
+            return 0;
+        }
+        let consumed = self
+            .i
+            .checked_sub(1)
+            .and_then(|j| self.batch.recs.ends.get(j).copied())
+            .unwrap_or(0);
+        self.batch.recs.bytes.len().saturating_sub(consumed)
+    }
+
+    fn needs_refill(&self) -> bool {
+        self.reader.is_some()
+            && self.batch.keys.len().saturating_sub(self.i) < (RUN_BATCH >> 1)
+            && self.remaining_bytes() < (RUN_BATCH_BYTES >> 1)
+    }
+
+    fn compact(&mut self) {
+        if self.i == 0 {
+            return;
+        }
+        if self.i >= self.batch.keys.len() {
+            self.batch.keys.clear();
+            self.batch.recs.bytes.clear();
+            self.batch.recs.ends.clear();
+            self.i = 0;
+            return;
+        }
+        let off = self.batch.recs.ends[self.i - 1];
+        self.batch.keys.drain(..self.i);
+        self.batch.recs.bytes.drain(..off);
+        self.batch.recs.ends.drain(..self.i);
+        for e in &mut self.batch.recs.ends {
+            *e -= off;
+        }
         self.i = 0;
+    }
+
+    fn fill_more(&mut self) -> io::Result<()> {
+        self.compact();
+        let Some(r) = self.reader.as_mut() else {
+            return Ok(());
+        };
+        let mut rec = Vec::new();
+        while self.batch.keys.is_empty()
+            || (self.batch.keys.len() < RUN_BATCH && self.batch.recs.bytes.len() < RUN_BATCH_BYTES)
+        {
+            match next_record(r, &mut rec) {
+                Ok(Some(key)) => {
+                    self.batch.keys.push(key);
+                    self.batch.recs.bytes.extend_from_slice(&rec);
+                    self.batch.recs.ends.push(self.batch.recs.bytes.len());
+                }
+                Ok(None) => {
+                    self.reader = None; // release inflate buffers immediately at EOF
+                    break;
+                }
+                Err(e) => return Err(with_path(&self.name, &e)),
+            }
+        }
         Ok(())
     }
 
@@ -136,17 +165,23 @@ impl RunCursor {
     fn advance(&mut self) -> io::Result<()> {
         self.i += 1;
         if self.i == self.batch.keys.len() {
-            self.refill()?;
+            if self.reader.is_some() {
+                self.fill_more()?;
+            } else {
+                self.batch = RunBatch::default();
+                self.i = 0;
+            }
         }
         Ok(())
     }
 }
 
 /// K-way merge of `spill` in 4,096-record groups like the in-memory path: `encode` turns a group
-/// into its output bytes, which `write` receives in order. Each run is inflated on its own thread;
-/// batch k+1 is merged while batch k is encoded and batch k-1 is written.
-// ponytail: one open file + 1 MiB buffer + thread per run (one run per 262k pairs); past ~1,000
-// runs `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
+/// into its output bytes, which `write` receives in order. Runs inflate in parallel on the
+/// caller's Rayon pool (no extra OS threads); batch k+1 is merged while batch k is encoded and
+/// batch k-1 is written.
+// shortcut: one open file + ~192 KiB buffer per run (one run per 262k pairs); past ~1,000 runs
+// `ulimit -n 1024` is hit, so add a multi-pass merge if single BAMs ever get that large.
 pub(crate) fn merge_runs(
     spill: &SpillRuns,
     encode: impl Fn(&Group) -> io::Result<Vec<u8>> + Sync,
@@ -163,45 +198,57 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
     encode: impl Fn(&Group) -> io::Result<T> + Sync,
     mut write: impl FnMut(&T) -> io::Result<()> + Send,
 ) -> io::Result<()> {
-    std::thread::scope(|s| {
-        let mut cursors = Vec::with_capacity(spill.runs().len());
-        for (k, run) in spill.runs().iter().enumerate() {
-            let (tx, rx) = sync_channel(2);
-            let name = spill.run_path(k);
-            std::thread::Builder::new().spawn_scoped(s, move || decode_run(&name, run, &tx))?;
-            cursors.push(RunCursor::new(rx)?);
+    let run_files: Vec<(PathBuf, &File)> = spill
+        .runs()
+        .iter()
+        .enumerate()
+        .map(|(k, run)| (spill.run_path(k), run))
+        .collect();
+    let mut cursors: Vec<RunCursor<'_>> = run_files
+        .into_par_iter()
+        .map(|(name, run)| RunCursor::open(name, run))
+        .collect::<io::Result<_>>()?;
+    let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
+        .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
+        .collect();
+    // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
+    let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
+    let (mut pending, mut compressed): (_, Vec<T>) = (Vec::new(), Vec::new());
+    loop {
+        let (batch, (blocks, written)) = rayon::join(
+            || {
+                refill_low_cursors(&mut cursors)?;
+                fill_groups(&mut heap, &mut cursors, n_groups, group_size)
+            },
+            || {
+                rayon::join(
+                    || pending.par_iter().map(&encode).collect::<io::Result<_>>(),
+                    || compressed.iter().try_for_each(&mut write),
+                )
+            },
+        );
+        written?;
+        compressed = blocks?;
+        pending = batch?;
+        if pending.is_empty() {
+            return compressed.iter().try_for_each(&mut write);
         }
-        let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
-            .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
-            .collect();
-        // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
-        let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
-        let (mut pending, mut compressed): (_, Vec<T>) = (Vec::new(), Vec::new());
-        loop {
-            let (batch, (blocks, written)) = rayon::join(
-                || fill_groups(&mut heap, &mut cursors, n_groups, group_size),
-                || {
-                    rayon::join(
-                        || pending.par_iter().map(&encode).collect::<io::Result<_>>(),
-                        || compressed.iter().try_for_each(&mut write),
-                    )
-                },
-            );
-            written?;
-            compressed = blocks?;
-            pending = batch?;
-            if pending.is_empty() {
-                return compressed.iter().try_for_each(&mut write);
-            }
-        }
-    })
+    }
+}
+
+/// Top up every run cursor below half-full in parallel on the caller's Rayon pool.
+fn refill_low_cursors(cursors: &mut [RunCursor<'_>]) -> io::Result<()> {
+    cursors
+        .par_iter_mut()
+        .filter(|c| c.needs_refill())
+        .try_for_each(RunCursor::fill_more)
 }
 
 /// Pop records in key order into up to `n_groups` full groups (fewer, plus the partial last group,
 /// once the runs are exhausted).
 fn fill_groups(
     heap: &mut BinaryHeap<Reverse<(RunKey, usize)>>,
-    cursors: &mut [RunCursor],
+    cursors: &mut [RunCursor<'_>],
     n_groups: usize,
     group_size: usize,
 ) -> io::Result<Vec<Group>> {
@@ -231,6 +278,92 @@ fn fill_groups(
 /// The run's handle is shared with its (finished) writer, so start over at its first byte.
 fn open_run(mut run: &File) -> io::Result<RunReader<'_>> {
     run.rewind()?;
-    let file = BufReader::with_capacity(256 << 10, RetryIo::new(run));
-    Ok(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(file)))
+    let file = BufReader::with_capacity(32 << 10, RetryIo::new(run));
+    Ok(BufReader::with_capacity(
+        32 << 10,
+        MultiGzDecoder::new(file),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spill::{gzip_member, push_run_entry};
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "linux")]
+    fn process_os_threads() -> Option<usize> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:")?.trim().parse().ok())
+    }
+
+    fn build_interleaved_runs(
+        n_runs: usize,
+        recs_per_run: usize,
+    ) -> io::Result<(SpillRuns, Vec<u32>)> {
+        let (mut spill, mut want) = (SpillRuns::new(Path::new("/dev/null")), Vec::new());
+        for k in 0..n_runs {
+            let mut raw = Vec::new();
+            for j in 0..recs_per_run {
+                let pos = u32::try_from(j * n_runs + k).map_err(io::Error::other)?;
+                let idx = u64::try_from(k * recs_per_run + j).map_err(io::Error::other)?;
+                push_run_entry(&mut raw, (0u8, pos, idx, false), &pos.to_le_bytes())?;
+                want.push(pos);
+            }
+            let gz = gzip_member(&raw)?;
+            spill.spill(false, move |w| w.write_all(&gz))?;
+        }
+        want.sort_unstable();
+        Ok((spill, want))
+    }
+
+    /// Merging many spill runs must stay inside the caller's Rayon pool (no per-run OS threads)
+    /// and emit records in exact global key order across multiple refill waves.
+    #[test]
+    fn many_runs_merge_in_exact_order_without_spawning_per_run_threads() -> io::Result<()> {
+        let (spill, want) = build_interleaved_runs(64, 320)?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .map_err(io::Error::other)?;
+        let peak_threads = AtomicUsize::new(0);
+        let mut got: Vec<u32> = Vec::with_capacity(want.len());
+        let (base_threads, peak, got) = pool.install(move || {
+            let spill = spill;
+            #[cfg(target_os = "linux")]
+            let before = process_os_threads().unwrap_or(0);
+            #[cfg(not(target_os = "linux"))]
+            let before = 0usize;
+            merge_runs_typed(
+                &spill,
+                17,
+                |g| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(t) = process_os_threads() {
+                        peak_threads.fetch_max(t, Ordering::Relaxed);
+                    }
+                    Ok(g.records().map(<[u8]>::to_vec).collect::<Vec<_>>())
+                },
+                |recs| {
+                    for r in recs {
+                        let arr: [u8; 4] = r.as_slice().try_into().map_err(io::Error::other)?;
+                        got.push(u32::from_le_bytes(arr));
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok::<_, io::Error>((before, peak_threads.load(Ordering::Relaxed), got))
+        })?;
+        assert_eq!(got, want, "exact merge order across 64 runs");
+        #[cfg(target_os = "linux")]
+        assert!(
+            peak <= base_threads + 16,
+            "OS thread explosion during 64-run merge: before={base_threads}, peak={peak}"
+        );
+        Ok(())
+    }
 }

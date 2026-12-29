@@ -224,7 +224,7 @@ fn scan_window_kmer_hits(
             continue;
         }
         let bit = bloom_bit(k);
-        if ((read.bloom[bit >> 6] >> (bit & 63)) & 1) == 0 {
+        if ((read.bloom[(bit >> 6) & (LOCAL_BLOOM_WORDS - 1)] >> (bit & 63)) & 1) == 0 {
             continue;
         }
         if let Some(&r) = read.table.get(&k)
@@ -265,17 +265,17 @@ fn scan_window_prefiltered(
     read: &ReadKmers,
     hits: &mut Vec<(i64, u32, u32)>,
 ) -> Option<()> {
-    let mut set8 = vec![0u64; 1_024];
+    let mut set8 = [0u64; 1_024];
     for (&k, _) in read.table.iter().filter(|&(_, &r)| r != AMBIGUOUS) {
         for i in 0..8 {
             let c = ((k >> (2 * i)) & 0xFFFF) as usize;
-            set8[c >> 6] |= 1u64 << (c & 63);
+            set8[(c >> 6) & 1_023] |= 1u64 << (c & 63);
         }
     }
     let (blocks, _) = window.as_chunks::<8>();
     for (bi, &b) in blocks.iter().enumerate() {
         let c = code8(b);
-        if (set8[c >> 6] >> (c & 63)) & 1 == 1 {
+        if (set8[(c >> 6) & 1_023] >> (c & 63)) & 1 == 1 {
             let from = (bi * 8).saturating_sub(7);
             let to = (bi * 8 + LOCAL_SEED_K).min(window.len());
             scan_window_kmer_hits(&window[from..to], lo + from, read, hits)?;
@@ -323,7 +323,7 @@ fn local_runs(
         cap: read.len() * 4,
     };
     let mut hits = Vec::new();
-    if scan(&ref_seq[lo..hi], lo, &kmers, &mut hits).is_none() {
+    if scan(&ref_seq[lo..hi], lo, &kmers, &mut hits).is_none() || hits.is_empty() {
         return Vec::new();
     }
     drop_window_repeats(&mut hits, read.len());

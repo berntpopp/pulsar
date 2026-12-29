@@ -277,9 +277,26 @@ impl ChromPlanes {
         }
         let last_start = s_hi - plen;
         let pat = (&pat_lo[..plen], &pat_hi[..plen]);
+        if USE_VEC4_SCAN && plen >= 6 && (last_start >> 6) >= (s_lo >> 6) + 5 {
+            self.scan_vec4((s_lo, last_start), pat, out)
+        } else {
+            self.scan_scalar((s_lo, last_start), pat, out)
+        }
+    }
+
+    fn scan_scalar(&self, r: (usize, usize), pat: (&[u64], &[u64]), out: &mut [usize]) -> usize {
+        let (mut found, wr) = (0usize, (r.0 >> 6, r.1 >> 6));
         match self {
-            Self::RefOnly(planes) => scan_ref_only(planes, (s_lo, last_start), pat, out),
-            Self::Dual(dual) => scan_dual(dual, (s_lo, last_start), pat, out),
+            Self::RefOnly(p) => scan_words_range(p, wr, r, pat, (out, &mut found)),
+            Self::Dual(d) => scan_words_range(d, wr, r, pat, (out, &mut found)),
+        };
+        found
+    }
+
+    fn scan_vec4(&self, r: (usize, usize), pat: (&[u64], &[u64]), out: &mut [usize]) -> usize {
+        match self {
+            Self::RefOnly(p) => scan_vec4_blocks(p, r, pat, out),
+            Self::Dual(d) => scan_vec4_blocks(d, r, pat, out),
         }
     }
 
@@ -371,6 +388,8 @@ impl PlanesWindow {
     }
 }
 
+const USE_VEC4_SCAN: bool = cfg!(target_feature = "avx2");
+
 #[inline]
 const fn shrd64(w0: u64, w1: u64, k: usize) -> u64 {
     if k == 0 {
@@ -378,6 +397,32 @@ const fn shrd64(w0: u64, w1: u64, k: usize) -> u64 {
     } else {
         (w0 >> k) | (w1 << (64 - k))
     }
+}
+
+#[inline]
+const fn shrd_const<const K: u32>(w0: u64, w1: u64) -> u64 {
+    (w0 >> K) | (w1 << (64 - K))
+}
+
+#[inline]
+const fn base_masks(lo: u64, hi: u64) -> [u64; 4] {
+    let (nl, nh) = (!lo, !hi);
+    [nl & nh, lo & nh, nl & hi, lo & hi]
+}
+
+#[inline]
+const fn dual_masks(r: (u64, u64), a: (u64, u64)) -> [u64; 4] {
+    let rm = base_masks(r.0, r.1);
+    if r.0 == a.0 && r.1 == a.1 {
+        return rm;
+    }
+    let am = base_masks(a.0, a.1);
+    [rm[0] | am[0], rm[1] | am[1], rm[2] | am[2], rm[3] | am[3]]
+}
+
+#[inline]
+fn pat_base(pat: (&[u64], &[u64]), k: usize) -> usize {
+    (usize::from((pat.1[k] & 1) != 0) << 1) | usize::from((pat.0[k] & 1) != 0)
 }
 
 #[inline]
@@ -393,20 +438,30 @@ fn word_cand_mask(word_base: usize, s_lo: usize, last_start: usize) -> u64 {
 }
 
 #[inline]
-fn match_ref_word(r0: (u64, u64), r1: (u64, u64), pat: (&[u64], &[u64]), mut cand: u64) -> u64 {
-    let plen = pat.0.len();
-    let mut k = if plen >= 4 {
-        cand &= match_ref_k(r0, r1, pat, 0)
-            & match_ref_k(r0, r1, pat, 1)
-            & match_ref_k(r0, r1, pat, 2)
-            & match_ref_k(r0, r1, pat, 3);
-        4
-    } else {
-        0
-    };
-    while cand != 0 && k < plen {
-        cand &= match_ref_k(r0, r1, pat, k);
-        k += 1;
+fn match_masks_k6(cur: &[u64; 4], nxt: &[u64; 4], b: [usize; 6]) -> u64 {
+    cur[b[0]]
+        & shrd_const::<1>(cur[b[1]], nxt[b[1]])
+        & shrd_const::<2>(cur[b[2]], nxt[b[2]])
+        & shrd_const::<3>(cur[b[3]], nxt[b[3]])
+        & shrd_const::<4>(cur[b[4]], nxt[b[4]])
+        & shrd_const::<5>(cur[b[5]], nxt[b[5]])
+}
+
+#[cold]
+#[inline(never)]
+fn verify_masks_tail(
+    cur: &[u64; 4],
+    nxt: &[u64; 4],
+    pat: (&[u64], &[u64]),
+    start_k: usize,
+    mut cand: u64,
+) -> u64 {
+    for k in start_k..pat.0.len() {
+        let idx = pat_base(pat, k);
+        cand &= shrd64(cur[idx], nxt[idx], k);
+        if cand == 0 {
+            return 0;
+        }
     }
     cand
 }
@@ -424,62 +479,192 @@ fn emit_cand_hits(mut cand: u64, word_base: usize, out: &mut [usize], found: &mu
     false
 }
 
-fn scan_ref_only(
-    planes: &[Planes128],
-    (s_lo, last_start): (usize, usize),
-    pat: (&[u64], &[u64]),
-    out: &mut [usize],
-) -> usize {
-    let word = |gw: usize| {
-        planes
-            .get(gw >> 1)
-            .map_or((0, 0), |p| (p.lo[gw & 1], p.hi[gw & 1]))
-    };
-    let (gw_start, gw_end, mut found) = (s_lo >> 6, last_start >> 6, 0usize);
-    let mut cur_w = word(gw_start);
-    for gw in gw_start..=gw_end {
-        let nxt_w = word(gw + 1);
-        let cand = match_ref_word(cur_w, nxt_w, pat, word_cand_mask(gw << 6, s_lo, last_start));
-        cur_w = nxt_w;
-        if emit_cand_hits(cand, gw << 6, out, &mut found) {
-            return found;
-        }
+/// 4-word (`256 bp`) straight-line 6-mer filter; auto-vectorizes cleanly to 256-bit AVX2 with
+/// zero YMM register spills (`4` data + `12` pattern constants = `16` YMM regs).
+#[inline]
+fn match4_k6(
+    (lo, nlo): ([u64; 4], [u64; 4]),
+    (hi, nhi): ([u64; 4], [u64; 4]),
+    (pl, ph): ([u64; 6], [u64; 6]),
+) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for i in 0..4 {
+        let m = (lo[i] ^ pl[0])
+            | (hi[i] ^ ph[0])
+            | (shrd_const::<1>(lo[i], nlo[i]) ^ pl[1])
+            | (shrd_const::<1>(hi[i], nhi[i]) ^ ph[1])
+            | (shrd_const::<2>(lo[i], nlo[i]) ^ pl[2])
+            | (shrd_const::<2>(hi[i], nhi[i]) ^ ph[2])
+            | (shrd_const::<3>(lo[i], nlo[i]) ^ pl[3])
+            | (shrd_const::<3>(hi[i], nhi[i]) ^ ph[3])
+            | (shrd_const::<4>(lo[i], nlo[i]) ^ pl[4])
+            | (shrd_const::<4>(hi[i], nhi[i]) ^ ph[4])
+            | (shrd_const::<5>(lo[i], nlo[i]) ^ pl[5])
+            | (shrd_const::<5>(hi[i], nhi[i]) ^ ph[5]);
+        out[i] = !m;
     }
-    found
+    out
 }
 
-fn scan_dual(
-    dual: &[RefAltCacheBlock],
-    (s_lo, last_start): (usize, usize),
+#[cold]
+#[inline(never)]
+fn finish_ref_lanes(
+    c: [u64; 4],
+    (lo, nlo, hi, nhi): ([u64; 4], [u64; 4], [u64; 4], [u64; 4]),
     pat: (&[u64], &[u64]),
-    out: &mut [usize],
-) -> usize {
-    let word = |gw: usize| {
-        dual.get(gw >> 1).map_or(((0, 0), (0, 0)), |b| {
-            let w = gw & 1;
-            ((b.ref_lo[w], b.ref_hi[w]), (b.alt_lo[w], b.alt_hi[w]))
-        })
-    };
-    let (gw_start, gw_end, mut found) = (s_lo >> 6, last_start >> 6, 0usize);
-    let mut cur_w = word(gw_start);
-    for gw in gw_start..=gw_end {
-        let nxt_w = word(gw + 1);
-        let mut cand = word_cand_mask(gw << 6, s_lo, last_start);
-        if cur_w.0 == cur_w.1 && nxt_w.0 == nxt_w.1 {
-            cand = match_ref_word(cur_w.0, nxt_w.0, pat, cand);
-        } else {
-            for k in 0..pat.0.len() {
-                cand &=
-                    match_ref_k(cur_w.0, nxt_w.0, pat, k) | match_ref_k(cur_w.1, nxt_w.1, pat, k);
+    base_gw: usize,
+    (out, found): (&mut [usize], &mut usize),
+) -> bool {
+    for lane in 0..4 {
+        let mut cand = c[lane];
+        if cand != 0 {
+            let (cur, nxt) = ((lo[lane], hi[lane]), (nlo[lane], nhi[lane]));
+            for k in 6..pat.0.len() {
+                cand &= match_ref_k(cur, nxt, pat, k);
                 if cand == 0 {
                     break;
                 }
             }
+            if cand != 0 && emit_cand_hits(cand, (base_gw + lane) << 6, out, found) {
+                return true;
+            }
         }
-        cur_w = nxt_w;
-        if emit_cand_hits(cand, gw << 6, out, &mut found) {
-            return found;
+    }
+    false
+}
+
+type Words4 = ([u64; 4], [u64; 4], [u64; 4], [u64; 4]);
+
+trait ScanBlock: Copy {
+    fn word_masks(blocks: &[Self], gw: usize) -> [u64; 4];
+    fn ref_words4(t: [Self; 3]) -> Option<Words4>;
+}
+
+#[inline]
+const fn pack_words4(p0: ([u64; 2], [u64; 2]), p1: ([u64; 2], [u64; 2]), p2: (u64, u64)) -> Words4 {
+    (
+        [p0.0[0], p0.0[1], p1.0[0], p1.0[1]],
+        [p0.0[1], p1.0[0], p1.0[1], p2.0],
+        [p0.1[0], p0.1[1], p1.1[0], p1.1[1]],
+        [p0.1[1], p1.1[0], p1.1[1], p2.1],
+    )
+}
+
+impl ScanBlock for Planes128 {
+    #[inline]
+    fn word_masks(blocks: &[Self], gw: usize) -> [u64; 4] {
+        blocks
+            .get(gw >> 1)
+            .map_or(base_masks(0, 0), |p| base_masks(p.lo[gw & 1], p.hi[gw & 1]))
+    }
+    #[inline]
+    fn ref_words4([a, b, c]: [Self; 3]) -> Option<Words4> {
+        Some(pack_words4((a.lo, a.hi), (b.lo, b.hi), (c.lo[0], c.hi[0])))
+    }
+}
+
+impl ScanBlock for RefAltCacheBlock {
+    #[inline]
+    fn word_masks(blocks: &[Self], gw: usize) -> [u64; 4] {
+        blocks.get(gw >> 1).map_or(base_masks(0, 0), |b| {
+            let w = gw & 1;
+            dual_masks((b.ref_lo[w], b.ref_hi[w]), (b.alt_lo[w], b.alt_hi[w]))
+        })
+    }
+    #[inline]
+    fn ref_words4([a, b, c]: [Self; 3]) -> Option<Words4> {
+        let ok = is_alt_free(&a)
+            && is_alt_free(&b)
+            && c.ref_lo[0] == c.alt_lo[0]
+            && c.ref_hi[0] == c.alt_hi[0];
+        ok.then(|| {
+            pack_words4(
+                (a.ref_lo, a.ref_hi),
+                (b.ref_lo, b.ref_hi),
+                (c.ref_lo[0], c.ref_hi[0]),
+            )
+        })
+    }
+}
+
+fn scan_words_range<B: ScanBlock>(
+    blocks: &[B],
+    (gw_lo, gw_hi): (usize, usize),
+    (s_lo, last_start): (usize, usize),
+    pat: (&[u64], &[u64]),
+    (out, found): (&mut [usize], &mut usize),
+) -> bool {
+    let (gw_start, gw_end) = (s_lo >> 6, last_start >> 6);
+    let mut cur = B::word_masks(blocks, gw_lo);
+    let b = (pat.0.len() >= 6).then(|| std::array::from_fn(|k| pat_base(pat, k)));
+    for gw in gw_lo..=gw_hi {
+        let nxt = B::word_masks(blocks, gw + 1);
+        let mut cand = match b {
+            Some(b6) => match_masks_k6(&cur, &nxt, b6),
+            None => verify_masks_tail(&cur, &nxt, pat, 0, u64::MAX),
+        };
+        if gw == gw_start || gw == gw_end {
+            cand &= word_cand_mask(gw << 6, s_lo, last_start);
         }
+        if cand != 0 {
+            if b.is_some() && pat.0.len() > 6 {
+                cand = verify_masks_tail(&cur, &nxt, pat, 6, cand);
+            }
+            if cand != 0 && emit_cand_hits(cand, gw << 6, out, found) {
+                return true;
+            }
+        }
+        cur = nxt;
+    }
+    false
+}
+
+fn scan_vec4_blocks<B: ScanBlock>(
+    blocks: &[B],
+    range: (usize, usize),
+    pat: (&[u64], &[u64]),
+    out: &mut [usize],
+) -> usize {
+    let (gw_start, gw_end, mut found) = (range.0 >> 6, range.1 >> 6, 0usize);
+    let pre_end = (gw_start + 1 + ((gw_start + 1) & 1))
+        .saturating_sub(1)
+        .min(gw_end);
+    if scan_words_range(blocks, (gw_start, pre_end), range, pat, (out, &mut found)) {
+        return found;
+    }
+    let (mut gw, mut blk) = (pre_end + 1, (pre_end + 1) >> 1);
+    let blk_lim = (gw_end >> 1).min(blocks.len().saturating_sub(1));
+    if blk + 2 <= blk_lim {
+        let pat6 = (
+            std::array::from_fn(|k| pat.0[k]),
+            std::array::from_fn(|k| pat.1[k]),
+        );
+        let mut p0 = blocks[blk];
+        while blk + 2 <= blk_lim {
+            let (p1, p2) = (blocks[blk + 1], blocks[blk + 2]);
+            let base_gw = blk << 1;
+            let full = if let Some(w) = B::ref_words4([p0, p1, p2]) {
+                let c = match4_k6((w.0, w.1), (w.2, w.3), pat6);
+                (c[0] | c[1] | c[2] | c[3]) != 0
+                    && finish_ref_lanes(c, w, pat, base_gw, (out, &mut found))
+            } else {
+                scan_words_range(
+                    blocks,
+                    (base_gw, base_gw + 3),
+                    range,
+                    pat,
+                    (out, &mut found),
+                )
+            };
+            if full {
+                return found;
+            }
+            (p0, blk) = (p2, blk + 2);
+        }
+        gw = blk << 1;
+    }
+    if gw <= gw_end {
+        scan_words_range(blocks, (gw, gw_end), range, pat, (out, &mut found));
     }
     found
 }
@@ -502,198 +687,5 @@ fn extract_pair(planes: &[Planes128], bp_offset: usize) -> (u64, u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ChromPlanes, RefAltCacheBlock};
-
-    fn seqs() -> (Vec<u8>, Vec<u8>) {
-        let r: Vec<u8> = (0..1_000u32)
-            .map(|i| b"ACGTNacgtR"[(i * 7 % 10) as usize])
-            .collect();
-        let mut a = r.clone();
-        (a[300], a[777]) = (b'T', b'G');
-        (r, a)
-    }
-
-    #[test]
-    fn direct_encoders_and_range_match_encode_across_lengths_and_alleles() {
-        let (r, _) = seqs();
-        for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 1_000] {
-            let s = &r[..len];
-            let ro = ChromPlanes::encode_ref_only(s);
-            let du = ChromPlanes::encode_dual_from_ref(s);
-            assert!(matches!(ro, ChromPlanes::RefOnly(_)) && matches!(du, ChromPlanes::Dual(_)));
-            assert_eq!(ro, ChromPlanes::encode(s, s));
-            assert_eq!(du.to_blocks(), ro.to_blocks());
-        }
-        let alt = [(0u32, b'C'), (127, b'T'), (128, b'G'), (777, b'A')];
-        let alt2 = [(127u32, b'G'), (300, b'C'), (999, b'T')];
-        let mut want = ChromPlanes::encode(&r, &r);
-        for &(p, b) in &alt {
-            want.set_alt_base(p as usize, b);
-        }
-        for &(p, b) in &alt2 {
-            want.set_ref_base(p as usize, b);
-        }
-        let want = want.to_blocks();
-        for step in [1usize, 3, want.len()] {
-            let mut got = vec![RefAltCacheBlock::ZERO; want.len()];
-            for start in (0..want.len()).step_by(step) {
-                let end = (start + step).min(want.len());
-                super::encode_blocks_range(&r, [&alt, &alt2], start, &mut got[start..end]);
-            }
-            assert_eq!(got, want, "step {step}");
-        }
-    }
-
-    #[test]
-    fn alt_in_first_block_is_kept() {
-        let (r, mut a) = seqs();
-        a.clone_from(&r);
-        a[0] = b'C';
-        let blocks = RefAltCacheBlock::encode_ref_alt_slices(&r, &a);
-        assert_eq!(ChromPlanes::from_blocks(&blocks).to_blocks(), blocks);
-    }
-
-    #[test]
-    fn planes_match_blocks_with_and_without_alt() {
-        let (r, a) = seqs();
-        for alt in [&r, &a] {
-            let blocks = RefAltCacheBlock::encode_ref_alt_slices(&r, alt);
-            let mut streamed = ChromPlanes::default();
-            for piece in blocks.chunks(3) {
-                streamed.extend_from_blocks(piece);
-            }
-            let p = ChromPlanes::from_blocks(&blocks);
-            assert_eq!(p, streamed);
-            assert_eq!((p.len(), p.to_blocks()), (blocks.len(), blocks.clone()));
-            assert_eq!(matches!(p, ChromPlanes::Dual(_)), alt != &r);
-            for pos in (0..1_100).chain([usize::MAX >> 8]) {
-                let want = RefAltCacheBlock::extract_u64_planes(&blocks, pos);
-                assert_eq!(p.extract_u64_planes(pos), want, "pos {pos}");
-            }
-        }
-    }
-
-    #[test]
-    fn set_ref_base_matches_blocks_and_keeps_alt() {
-        let (r, a) = seqs();
-        for alt in [&a, &r] {
-            let mut blocks = RefAltCacheBlock::encode_ref_alt_slices(&r, alt);
-            let mut p = ChromPlanes::encode(&r, alt);
-            for (pos, b) in [(5, b'G'), (300, b'C'), (999, b'T'), (5_000, b'A')] {
-                RefAltCacheBlock::set_ref_base(&mut blocks, pos, b);
-                p.set_ref_base(pos, b);
-            }
-            assert_eq!(p.to_blocks(), blocks);
-        }
-    }
-
-    #[test]
-    fn scan_pattern_matches_scalar_oracle_across_word_and_snp_boundaries() {
-        let (r, a) = seqs();
-        for alt in [&r, &a] {
-            let planes = ChromPlanes::encode(&r, alt);
-            let mut pat_lo = [0u64; 12];
-            let mut pat_hi = [0u64; 12];
-            for &(s_lo, s_hi, src_pos, k) in &[
-                (0usize, 1000, 60, 10),
-                (55, 200, 62, 12),
-                (290, 320, 295, 8),
-                (63, 65, 63, 2),
-                (770, 790, 773, 10),
-                (0, 1000, 0, 1),
-            ] {
-                for i in 0..k {
-                    let (rl, rh, _, _) = planes.extract_u64_planes(src_pos + i);
-                    pat_lo[i] = 0u64.wrapping_sub(rl & 1);
-                    pat_hi[i] = 0u64.wrapping_sub(rh & 1);
-                }
-                let mut got = [0usize; 32];
-                let n = planes.scan_pattern((s_lo, s_hi), (&pat_lo[..k], &pat_hi[..k]), &mut got);
-                let want: Vec<usize> = (s_lo..=s_hi.saturating_sub(k))
-                    .filter(|&pos| {
-                        (0..k).all(|i| {
-                            let (rl, rh, al, ah) = planes.extract_u64_planes(pos + i);
-                            let m_r =
-                                ((rl & 1) == (pat_lo[i] & 1)) && ((rh & 1) == (pat_hi[i] & 1));
-                            let m_a =
-                                ((al & 1) == (pat_lo[i] & 1)) && ((ah & 1) == (pat_hi[i] & 1));
-                            m_r || m_a
-                        })
-                    })
-                    .take(got.len())
-                    .collect();
-                assert_eq!(&got[..n], &want[..], "range=({s_lo},{s_hi}) k={k}");
-            }
-        }
-        // Edge cases: empty/released planes, plen > 64 (would overflow shrd64), overflow s_lo.
-        let mut out = [0usize; 8];
-        assert_eq!(
-            ChromPlanes::default().scan_pattern((0, 20), (&[0; 10], &[0; 10]), &mut out),
-            0
-        );
-        let planes = ChromPlanes::encode(&r, &r);
-        assert_eq!(
-            planes.scan_pattern((0, 200), (&[0; 65], &[0; 65]), &mut out),
-            0
-        );
-        assert_eq!(
-            planes.scan_pattern((usize::MAX - 3, usize::MAX), (&[0; 8], &[0; 8]), &mut out),
-            0
-        );
-    }
-
-    #[test]
-    fn planes_window_diff_words_matches_genomic_diff_across_shifts_and_snps() {
-        use crate::aligner::{IndexContig, IndexSnp, VariantSplicedIndex};
-        use crate::aligner_verify::compute_genomic_diff_words;
-        use crate::seq::PackedRead2Bit;
-
-        let r: Vec<u8> = (0..1_000u32)
-            .map(|i| b"ACGTacgt"[(i * 7 % 8) as usize])
-            .collect();
-        let mut a = r.clone();
-        (a[100], a[300], a[777]) = (b'G', b'T', b'C');
-        let snps: Vec<IndexSnp> = (0..r.len())
-            .filter(|&i| !a[i].eq_ignore_ascii_case(&r[i]))
-            .map(|i| IndexSnp {
-                chrom_id: 0,
-                pos_0b: u32::try_from(i).unwrap_or(0),
-                alt_base: a[i],
-            })
-            .collect();
-        for with_snps in [false, true] {
-            let idx = VariantSplicedIndex::build(
-                &[IndexContig {
-                    name: "c1".into(),
-                    seq: r.clone(),
-                }],
-                if with_snps { &snps } else { &[] },
-                &[],
-            );
-            let chr = &idx.chroms[0];
-            assert_eq!(chr.n_runs, []);
-            for (diag, m) in [
-                (60usize, 150usize),
-                (63, 192),
-                (83, 192),
-                (295, 76),
-                (700, 100),
-            ] {
-                let mut qseq = a[diag..diag + m].to_vec();
-                qseq[5] = b'N';
-                qseq[m - 7] = b'N';
-                let qual = vec![b'I'; m];
-                let read = PackedRead2Bit::from_ascii(&qseq, &qual);
-                let win = chr.blocks.load_window(diag - 20);
-                for s in -20i8..=20 {
-                    let gu = diag.checked_add_signed(isize::from(s)).unwrap_or(0);
-                    let d = i64::try_from(diag).unwrap_or(0) + i64::from(s);
-                    let got = win.diff_words(&read, gu);
-                    let want = compute_genomic_diff_words(chr, &read, d);
-                    assert_eq!(got, want, "snps={with_snps} diag={diag} m={m} s={s}");
-                }
-            }
-        }
-    }
-}
+#[path = "ref_planes_tests.rs"]
+mod tests;

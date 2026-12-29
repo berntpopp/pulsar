@@ -60,6 +60,44 @@ pub(crate) fn chain_locus_anchors(
     (!spans.is_empty()).then_some((spans, junctions, q_bounds, adj_score))
 }
 
+/// Slice `donors` to `[g_min, g_max + 1848]` and precompute each anchor's first donor offset once
+/// (`O(n)` instead of `O(n * DP_LOOKBACK)` chromosome-wide binary searches).
+fn locus_donor_index<'a>(
+    donors: &'a [(u32, u32, SpliceStrand)],
+    anchors: &[LongAnchor],
+) -> (&'a [(u32, u32, SpliceStrand)], Vec<u32>) {
+    let (mut g_min, mut g_max) = (u32::MAX, 0u32);
+    for a in anchors {
+        (g_min, g_max) = (g_min.min(a.g_pos), g_max.max(a.g_pos));
+    }
+    let lo = donors.partition_point(|&(d, _, _)| d < g_min);
+    let hi = lo + donors[lo..].partition_point(|&(d, _, _)| d <= g_max.saturating_add(1_848));
+    let local = &donors[lo..hi];
+    if local.is_empty() {
+        return (&[], Vec::new());
+    }
+    let empty_off = u32::try_from(local.len()).unwrap_or(u32::MAX);
+    let (mut offs, mut last) = (Vec::with_capacity(anchors.len()), (u32::MAX, 0u32));
+    for a in anchors {
+        if a.g_pos != last.0 {
+            let i = local.partition_point(|&(d, _, _)| d < a.g_pos);
+            let ok = local
+                .get(i)
+                .is_some_and(|&(d, _, _)| d <= a.g_pos.saturating_add(1_848));
+            last = (
+                a.g_pos,
+                if ok {
+                    u32::try_from(i).unwrap_or(empty_off)
+                } else {
+                    empty_off
+                },
+            );
+        }
+        offs.push(last.1);
+    }
+    (local, offs)
+}
+
 fn dp_collinear_chain(
     chr: &IndexedChrom,
     anchors: &[LongAnchor],
@@ -69,21 +107,29 @@ fn dp_collinear_chain(
     if n == 0 {
         return None;
     }
-    let mut dp = vec![0i32; n];
-    let mut prev = vec![usize::MAX; n];
-    let mut best_idx = 0usize;
-
+    let (local_donors, donor_offs) = locus_donor_index(&chr.annotated_donors, anchors);
+    let (mut dp_prev, mut best_idx) = (vec![(0i32, usize::MAX); n], 0usize);
     for i in 0..n {
-        dp[i] = anchor_weight(anchors[i]) + if anchors[i].is_vwin { VWIN_BONUS } else { 0 };
-        let lo = i.saturating_sub(DP_LOOKBACK);
-        let mut stagnant = 0usize;
-        for j in (lo..i).rev() {
-            if let Some(delta) = score_anchor_transition(chr, anchors[j], anchors[i], cfg) {
-                let cand = dp[j] + delta;
-                if cand > dp[i] {
-                    dp[i] = cand;
-                    prev[i] = j;
-                    stagnant = 0;
+        let next = anchors[i];
+        let (bonus, w_u32) = (
+            if next.is_vwin { VWIN_BONUS } else { 0 },
+            u32::from(next.len.min(21)),
+        );
+        let (mut best_dp, mut prev_j, mut stagnant) =
+            (anchor_weight(next) + bonus, usize::MAX, 0usize);
+        for j in (i.saturating_sub(DP_LOOKBACK)..i).rev() {
+            let donors_j = donor_offs
+                .get(j)
+                .and_then(|&o| local_donors.get(o as usize..))
+                .unwrap_or(&[]);
+            if let Some(cand) = score_cand(
+                donors_j,
+                (anchors[j], next),
+                (dp_prev[j].0, best_dp),
+                (w_u32, bonus, cfg.max_intron_len),
+            ) {
+                if cand > best_dp {
+                    (best_dp, prev_j, stagnant) = (cand, j, 0);
                 } else {
                     stagnant += 1;
                     if i - j >= DP_MIN_LOOKBACK && stagnant >= DP_STAGNATION {
@@ -92,18 +138,18 @@ fn dp_collinear_chain(
                 }
             }
         }
-        if dp[i] > dp[best_idx] {
+        dp_prev[i] = (best_dp, prev_j);
+        if best_dp > dp_prev[best_idx].0 {
             best_idx = i;
         }
     }
-    if dp[best_idx] < 21 {
+    if dp_prev[best_idx].0 < 21 {
         return None;
     }
-    let mut chain = Vec::new();
-    let mut cur = best_idx;
+    let (mut chain, mut cur) = (Vec::new(), best_idx);
     while cur < n {
         chain.push(anchors[cur]);
-        cur = prev[cur];
+        cur = dp_prev[cur].1;
     }
     chain.reverse();
     let discount = if cfg.junction.neutral_rank {
@@ -111,17 +157,21 @@ fn dp_collinear_chain(
     } else {
         0
     };
-    Some((chain, dp[best_idx] - discount))
+    Some((chain, dp_prev[best_idx].0 - discount))
 }
 
 /// Score the chained path gained from the annotation (`#365`): the GTF intron discount and the
 /// transcript-window anchor bonus. Subtracting it ranks loci and sets `MAPQ` as if the locus were
 /// unannotated, while both still picked the path within it.
 fn annotation_discount(chr: &IndexedChrom, chain: &[LongAnchor], cfg: &AlignConfig) -> i32 {
+    let donors = &chr.annotated_donors;
     let introns: i32 = chain
         .windows(2)
         .filter_map(|w| intron_step(w[0], w[1], cfg).map(|(dr, est)| (w[0].g_pos, dr, est)))
-        .filter(|&(g, dr, est)| has_gtf_intron_near(&chr.annotated_donors, g, dr, est))
+        .filter(|&(g, dr, est)| {
+            let i = donors.partition_point(|&(d, _, _)| d < g);
+            has_gtf_intron_from(&donors[i..], g, dr, est)
+        })
         .map(|(_, _, est)| novel_intron_pen(est) - ANNOTATED_INTRON_PEN)
         .sum();
     let vwin = chain.iter().filter(|a| a.is_vwin).count();
@@ -151,53 +201,64 @@ fn anchor_weight(a: LongAnchor) -> i32 {
     i32::from(a.len.min(21))
 }
 
-fn score_anchor_transition(
-    chr: &IndexedChrom,
-    prev: LongAnchor,
-    next: LongAnchor,
-    cfg: &AlignConfig,
+/// Candidate score `dp_j + delta`, or `Some(best_dp)` when upper-bounded `<= best_dp` (exact).
+#[inline]
+fn score_cand(
+    donors_from_prev: &[(u32, u32, SpliceStrand)],
+    (prev, next): (LongAnchor, LongAnchor),
+    (dp_j, best_dp): (i32, i32),
+    (w_u32, bonus, max_intron): (u32, i32, u32),
 ) -> Option<i32> {
     if next.r_pos <= prev.r_pos || next.g_pos <= prev.g_pos {
         return None;
     }
-    let dr = next.r_pos - prev.r_pos;
-    let dg = next.g_pos - prev.g_pos;
+    let (dr, dg) = (next.r_pos - prev.r_pos, next.g_pos - prev.g_pos);
     let diag_diff = dg.abs_diff(dr);
-    let bonus = if next.is_vwin { VWIN_BONUS } else { 0 };
-
     if dr <= 2_500 && dg < dr + 45 && diag_diff <= 20 + (dr >> 3) {
-        let step_w = i32::try_from(dr).map_or(0, |d| d.min(anchor_weight(next))) + bonus;
-        // Affine-log gap cost `0.01*k*|l| + 0.5*log2|l|` (Li 2018, k = 21): noisy ONT cDNA reads drift
-        // ~1 bp per 100 bp of read, which a 2/bp cost broke into fragmentary partial chains.
-        let log_pen = diag_diff.checked_ilog2().map_or(0, |l| l >> 1);
-        let pen = i32::try_from((diag_diff >> 2) + log_pen + (dr >> 7)).unwrap_or(i32::MAX);
-        return Some(step_w - pen);
-    }
-    if let Some((_, intron_est)) = intron_step(prev, next, cfg) {
-        let pen = if has_gtf_intron_near(&chr.annotated_donors, prev.g_pos, dr, intron_est) {
-            ANNOTATED_INTRON_PEN
+        #[expect(clippy::cast_possible_wrap, reason = "dr.min(w_u32) <= 21")]
+        let step_w = (dr.min(w_u32) as i32) + bonus;
+        if dp_j + step_w <= best_dp {
+            return Some(best_dp);
+        }
+        let pen_u = if diag_diff == 0 {
+            dr >> 7
         } else {
-            novel_intron_pen(intron_est)
+            (diag_diff >> 2) + (diag_diff.ilog2() >> 1) + (dr >> 7)
         };
-        // Credit only new read bases (Li 2018 `min(dr, w)`): overlapping anchors hopping between
-        // nearby GTF introns must not out-score a contiguous locus.
-        let step_w = i32::try_from(dr).map_or(0, |d| d.min(anchor_weight(next)));
-        return Some(step_w + bonus - pen);
+        #[expect(clippy::cast_possible_wrap, reason = "diag_diff <= 332 and dr <= 2500")]
+        return Some(dp_j + step_w - pen_u as i32);
+    }
+    if dr <= 1_800 && dg >= dr + MIN_INTRON_BP {
+        let est = dg - dr;
+        if est <= max_intron {
+            #[expect(clippy::cast_possible_wrap, reason = "dr.min(w_u32) <= 21")]
+            let step_w = (dr.min(w_u32) as i32) + bonus;
+            if dp_j + step_w - ANNOTATED_INTRON_PEN <= best_dp {
+                return Some(best_dp);
+            }
+            let pen = if has_gtf_intron_from(donors_from_prev, prev.g_pos, dr, est) {
+                ANNOTATED_INTRON_PEN
+            } else {
+                novel_intron_pen(est)
+            };
+            return Some(dp_j + step_w - pen);
+        }
     }
     None
 }
 
-fn has_gtf_intron_near(
-    donors: &[(u32, u32, SpliceStrand)],
+#[inline]
+fn has_gtf_intron_from(
+    donors_from_prev: &[(u32, u32, SpliceStrand)],
     g_prev: u32,
     dr: u32,
     intron_est: u32,
 ) -> bool {
-    let idx = donors.partition_point(|&(d, _, _)| d < g_prev);
-    donors[idx..]
+    let (d_hi, tol) = (g_prev.saturating_add(dr + 48), 32 + (dr >> 2));
+    donors_from_prev
         .iter()
-        .take_while(|&&(d, _, _)| d <= g_prev.saturating_add(dr + 48))
-        .any(|&(d, a, _)| a.saturating_sub(d).abs_diff(intron_est) <= 32 + (dr >> 2))
+        .take_while(|&&(d, _, _)| d <= d_hi)
+        .any(|&(d, a, _)| a.saturating_sub(d).abs_diff(intron_est) <= tol)
 }
 
 fn group_into_exon_clusters(
@@ -442,9 +503,17 @@ fn find_right_indel_hop(seq: &[u8], ref_seq: &[u8], r: usize, g: usize) -> Optio
 
 #[inline]
 fn match_win6(seq: &[u8], r: usize, ref_seq: &[u8], g: usize) -> bool {
-    seq.get(r..r + 6)
-        .zip(ref_seq.get(g..g + 6))
-        .is_some_and(|(a, b)| count_exact(a, b) >= 5)
+    let (Some(a), Some(b)) = (seq.get(r..r + 6), ref_seq.get(g..g + 6)) else {
+        return false;
+    };
+    let mut miss = 0u8;
+    for i in 0..6 {
+        miss += u8::from(!a[i].eq_ignore_ascii_case(&b[i]));
+        if miss > 1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// `precise` adds the banded splice-aware split and middle-exon search (the winning candidate).
@@ -626,72 +695,5 @@ pub(crate) fn find_exon_a_end_q_offset(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn drifting_noisy_read_anchors_stay_in_one_chain() {
-        // ONT cDNA: deletions outnumber insertions, so anchors drift ~30 bp over 600 bp of read.
-        let a = |r_pos, g_pos| LongAnchor {
-            r_pos,
-            g_pos,
-            is_vwin: false,
-            len: INDEX_SEED_LEN,
-        };
-        let anchors = [a(0, 1000), a(600, 1630), a(1200, 2260)];
-        let (chain, _) =
-            dp_collinear_chain(&IndexedChrom::default(), &anchors, &AlignConfig::default())
-                .unwrap_or_default();
-        assert_eq!(chain, anchors);
-        // #394: DP_LOOKBACK = 256 bridges > 64 intervening non-collinear repeat anchors.
-        let mut wide = vec![a(0, 1_000)];
-        wide.extend((0..80u32).map(|k| a(100 + k, 9_000 - k)));
-        wide.push(a(250, 2_250));
-        let (c2, _) = dp_collinear_chain(&IndexedChrom::default(), &wide, &AlignConfig::default())
-            .unwrap_or_default();
-        assert_eq!(c2, [a(0, 1_000), a(250, 2_250)]);
-    }
-    #[test]
-    fn rescue_5p_3p_7bp_overhangs_and_truncate_dangling_terminal_junction() {
-        let r: Vec<u8> = (0..6000).map(|i| b"ACGT"[(i * 29) & 3]).collect();
-        let st = SpliceStrand::Forward;
-        let chr = IndexedChrom {
-            name: "c".into(),
-            ref_seq: r.clone(),
-            annotated_donors: vec![(1500, 4000, st)],
-            annotated_acceptors: vec![(4000, 1500, st)],
-            ..IndexedChrom::default()
-        };
-        let ec = |r_start, r_end, g_start, g_end| ExonCluster {
-            r_start,
-            r_end,
-            g_start,
-            g_end,
-        };
-        let len = |c: ExonCluster| (c.r_end - c.r_start, c.g_end - c.g_start);
-        let (mut c5, mut c3) = (vec![ec(10, 107, 4003, 4100)], vec![ec(0, 97, 1400, 1497)]);
-        rescue_5p_terminal_splice(&chr, &[&r[1493..1500], &r[4000..4100]].concat(), &mut c5);
-        rescue_3p_terminal_splice(&chr, &[&r[1400..1500], &r[4000..4007]].concat(), &mut c3);
-        assert_eq!((len(c5[0]), len(c3[1])), ((7, 7), (7, 7)));
-        let rj = |cl: &[_]| {
-            let (s, j) = resolve_exon_chain_junctions(&chr, &r, cl, true);
-            (s.len(), j.len())
-        };
-        let c1 = [ec(0, 99, 1380, 1480), ec(99, 119, 3975, 3995)];
-        let c2 = [
-            ec(0, 50, 500, 550),
-            ec(50, 76, 2005, 2026),
-            ec(40, 90, 4500, 4550),
-        ];
-        assert_eq!((rj(&c1), rj(&c2)), ((1, 0), (3, 2)));
-        let la = |r_pos| LongAnchor {
-            r_pos,
-            g_pos: 1000,
-            is_vwin: false,
-            len: 21,
-        };
-        assert_eq!(
-            group_into_exon_clusters(&[la(100), la(500)], 1000, 5000).len(),
-            1
-        );
-    }
-}
+#[path = "aligner_long_chain_tests.rs"]
+mod tests;
