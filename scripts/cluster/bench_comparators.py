@@ -9,8 +9,9 @@ Usage:
   python3 scripts/cluster/bench_comparators.py --selftest
   python3 scripts/cluster/bench_comparators.py --spec run_spec.json --out report.json
 
-A run fails (its record carries `error`, no throughput, and the exit status is 1) when the command exits
-non-zero or cannot be started, or when its `accuracy_json` is not (re)written by the command.
+A run fails (its record carries `error`, no throughput, and the exit status is 1) when `cmd` or its
+optional untimed `score_cmd` exits non-zero or cannot be started, or when `accuracy_json` is not
+(re)written by the run.
 """
 
 from __future__ import annotations
@@ -153,9 +154,27 @@ def run_entry(entry: dict[str, Any], git_sha: str, cpu_model: str) -> dict[str, 
         )
     if max_rss_mib is None:
         max_rss_mib = round(r1.ru_maxrss / 1024.0, 2)
+    work_disk_mib = dir_size_mib(work_dir)
 
     accuracy: dict[str, Any] = dict(entry.get("accuracy", {}))
     error = f"exit code {exit_code}: {stderr.strip()[-300:]}" if exit_code != 0 else None
+    score_cmd = entry.get("score_cmd")
+    if error is None and score_cmd is not None:
+        if not isinstance(score_cmd, list) or not score_cmd:
+            error = "score_cmd must be a non-empty list"
+        else:
+            try:
+                sproc = subprocess.run(
+                    [str(a) for a in score_cmd],
+                    cwd=entry.get("cwd"),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if sproc.returncode != 0:
+                    error = f"score_cmd exit code {sproc.returncode}: {sproc.stderr.strip()[-300:]}"
+            except OSError as exc:
+                error = f"score_cmd: {exc}"
     if error is None and acc_path is not None:
         try:
             accuracy.update(load_accuracy(acc_path, acc_before))
@@ -175,7 +194,7 @@ def run_entry(entry: dict[str, Any], git_sha: str, cpu_model: str) -> dict[str, 
         "wall_s": wall_s,
         "cpu_s": cpu_s,
         "max_rss_mib": max_rss_mib,
-        "work_disk_mib": dir_size_mib(work_dir),
+        "work_disk_mib": work_disk_mib,
         "reads_per_s": reads_per_s,
         "exit_code": exit_code,
         "git_sha": git_sha,
@@ -247,13 +266,38 @@ def selftest() -> int:
         assert rc == 0 and "error" not in rec and rec["sizing"]["exit_code"] == 0
         assert rec["sizing"]["reads_per_s"] > 0
         assert rec["accuracy"]["indel_f1"] == 0.933
-        # Failures must never look like fast runs: crash, unstartable tool, stale and missing accuracy file.
+        # Untimed `score_cmd`: runs after `cmd`, writes accuracy_json without polluting wall_s or work_disk_mib.
         noop = [sys.executable, "-c", "pass"]
+        slow_score = (
+            "import json, pathlib, sys, time; time.sleep(0.3); "
+            "pathlib.Path(sys.argv[2]).write_bytes(b'x' * (2 << 20)); "
+            "json.dump({'mapping_f1': 0.995}, open(sys.argv[1], 'w'))"
+        )
+        score_blob = work / "score_only.bin"
+        rc, rec = bench(
+            cmd=["true"],
+            score_cmd=[sys.executable, "-c", slow_score, str(acc_path), str(score_blob)],
+        )
+        assert rc == 0 and "error" not in rec and rec["accuracy"]["mapping_f1"] == 0.995
+        assert rec["sizing"]["wall_s"] < 0.25, rec["sizing"]
+        assert rec["sizing"]["work_disk_mib"] == 0.0 and score_blob.exists(), rec["sizing"]
+        score_blob.unlink()
+        # Failed `cmd` must skip `score_cmd`.
+        sentinel = Path(tmp) / "should_not_exist"
+        rc, rec = bench(
+            cmd=["false"],
+            score_cmd=[sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(sentinel)],
+        )
+        assert rc == 1 and not sentinel.exists()
+        # Failures must never look like fast runs: crash, unstartable tool, stale/missing accuracy, bad score_cmd.
         for bad in (
             {"cmd": ["false"]},
             {"cmd": [str(Path(tmp) / "no-such-tool")]},
             {"cmd": noop},
             {"cmd": noop, "accuracy_json": str(Path(tmp) / "missing.json")},
+            {"cmd": noop, "score_cmd": ["false"]},
+            {"cmd": noop, "score_cmd": [str(Path(tmp) / "no-such-scorer")]},
+            {"cmd": noop, "score_cmd": []},
         ):
             rc, rec = bench(**bad)
             assert rc == 1 and rec["error"] and rec["accuracy"] == {}, bad

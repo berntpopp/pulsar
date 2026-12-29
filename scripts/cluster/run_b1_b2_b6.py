@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from bench_common import junction_coords, pulsar_identity, sha256_file
+from bench_common import pulsar_identity, sha256_file
 
 HOME = Path.home()
 REPO = Path(os.environ.get("PULSAR_REPO", Path(__file__).resolve().parents[2]))
@@ -332,76 +332,94 @@ def run_b2() -> None:
     write_with_prov("B2_long_read_truth_and_sgnex", payload)
 
 
-def compare_outliers(pred_tsv: Path, truth_tsv: Path) -> dict:
-    pred = list(dict.fromkeys(junction_coords(pred_tsv)))
-    truth = list(dict.fromkeys(junction_coords(truth_tsv)))
-    used: set[int] = set()
-    detected = 0
-    for pc, pd, pa in pred:
-        for idx, (tc, td, ta) in enumerate(truth):
-            if idx not in used and pc == tc and abs(pd - td) <= 5 and abs(pa - ta) <= 5:
-                used.add(idx)
-                detected += 1
-                break
-    rec = detected / len(truth) if truth else 0.0
-    return {
-        "observed_splice_junctions": len(pred),
-        "truth_outlier_junctions": len(truth),
-        "truth_outlier_junctions_detected": detected,
-        "truth_junctions_covered_recall": round(rec, 4),
-    }
-
-
 def run_b6() -> None:
     print("=== Running B6 Cohort Splicing Outliers ===")
     co_dir = WORK / "b6_cohort"
+    co_dir.mkdir(parents=True, exist_ok=True)
+    design_toml = co_dir / "cohort.toml"
+    design_toml.write_text(
+        "depth = 20000.0\nlatent_factors = 1\nsplicing_outlier_freq = 0.05\n",
+        encoding="utf-8",
+    )
     run_timed([
-        str(BIN_DIR / "pulsar-sim"), "simulate",
-        "--scenario", "cohort-outlier", "--reads", "5000", "--seed", "42", "--threads", "16", "--out-dir", str(co_dir)
+        str(BIN_DIR / "pulsar-sim"),
+        "cohort",
+        "--design", str(design_toml),
+        "--samples", "30",
+        "--cases", "6",
+        "--mode", "sr",
+        "--seed", "42",
+        "--threads", "16",
+        "--no-sam",
+        "--out-dir", str(co_dir),
     ])
-    fa = co_dir / "reference.fa"
-    gtf = co_dir / "transcripts.gtf"
-    vcf = co_dir / "truth_variants.vcf"
-    r1 = co_dir / "R1.fq"
-    r2 = co_dir / "R2.fq"
+    cohort_meta = co_dir / "cohort"
+    fa = cohort_meta / "reference.fa"
+    gtf = cohort_meta / "transcripts.gtf"
+    pidx = co_dir / "cohort.pidx"
+    run_timed([
+        str(PULSAR_BIN), "index",
+        "--fasta", str(fa), "--gtf", str(gtf), "-o", str(pidx),
+    ])
 
-    p_sam = co_dir / "pulsar_cohort.sam"
-    p_fraser = co_dir / "pulsar_outliers.tsv"
-    dt_16, _, _ = run_timed([
-        str(PULSAR_BIN), "align",
-        "--preset", "sr", "--threads", "16",
-        "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf),
-        "--pair", str(r1), str(r2),
-        "-o", str(p_sam), "--out-fraser", str(p_fraser)
+    samples = [
+        line.split("\t", 1)[0]
+        for line in (cohort_meta / "samples.tsv").read_text(encoding="utf-8").splitlines()[1:]
+        if line.strip()
+    ]
+    fraser_specs: list[str] = []
+    align_sec = 0.0
+    for sid in samples:
+        sdir = co_dir / sid
+        fraser = sdir / "pulsar.fraser.tsv"
+        dt, _, _ = run_timed([
+            str(PULSAR_BIN), "align",
+            "--preset", "sr", "--threads", "16",
+            "--index", str(pidx),
+            "--fasta", str(fa), "--gtf", str(gtf),
+            "--pair", str(sdir / "R1.fq"), str(sdir / "R2.fq"),
+            "--out-fraser", str(fraser),
+        ], env={"RAYON_NUM_THREADS": "16"})
+        align_sec += dt
+        fraser_specs.append(f"{sid}={fraser}")
+
+    screen_tsv = co_dir / "splice_screen.tsv"
+    # Synthetic genome has ~40 junctions (too few for bb-ae latent-q estimation); use loo-bb.
+    screen_cmd = [
+        str(PULSAR_BIN), "splice-screen", "--null", "loo-bb", "--all",
+        "-o", str(screen_tsv), *fraser_specs,
+    ]
+    dt_16, _, _ = run_timed(screen_cmd, env={"RAYON_NUM_THREADS": "16"})
+    dt_32, _, _ = run_timed(screen_cmd, env={"RAYON_NUM_THREADS": "32"})
+
+    truth_outliers = cohort_meta / "truth_splicing_outliers.tsv"
+    score_json = co_dir / "outlier_score.json"
+    run_timed([
+        str(BIN_DIR / "pulsar-sim"), "score-outliers",
+        "--truth", str(truth_outliers),
+        "--calls", str(screen_tsv),
+        "--format", "pulsar-fraser",
+        "--out", str(score_json),
     ])
-    dt_32, _, _ = run_timed([
-        str(PULSAR_BIN), "align",
-        "--preset", "sr", "--threads", "32",
-        "--fasta", str(fa), "--gtf", str(gtf), "--vcf", str(vcf),
-        "--pair", str(r1), str(r2),
-        "-o", str(p_sam), "--out-fraser", str(p_fraser)
-    ])
-    score = score_sam(co_dir, p_sam)
-    truth_outliers_path = co_dir / "truth_outliers.tsv"
-    outliers_truth = truth_outliers_path.read_text(encoding="utf-8").strip().splitlines()
-    outlier_cmp = compare_outliers(p_fraser, truth_outliers_path)
+    outlier_score = json.loads(score_json.read_text(encoding="utf-8"))
     b6_gate_passed = (
-        score.get("mapping_f1", 0.0) >= 0.95
-        and score.get("cohort_outlier_auprc", 0.0) >= 0.90
-        and outlier_cmp["truth_outlier_junctions_detected"] > 0
+        outlier_score.get("n_truth", 0) > 0
+        and outlier_score.get("auprc", 0.0) >= 0.90
+        and outlier_score.get("tp", 0) > 0
     )
 
     payload = {
         "hypothesis_id": "B6_splicing_outliers_cohort",
-        "method_name": "Intron-Jaccard Beta-Binomial Screen",
+        "method_name": "Intron-Jaccard Beta-Binomial Screen (loo-bb)",
         "git_sha": GIT_SHA,
         "seed": 42,
+        "n_samples": len(samples),
         "gate_passed": b6_gate_passed,
+        "align_cohort_sec": round(align_sec, 4),
         "threads_16_sec": round(dt_16, 4),
         "threads_32_sec": round(dt_32, 4),
-        "injected_outlier_events": max(0, len(outliers_truth) - 1),
-        "outlier_comparison": outlier_cmp,
-        "alignment_accuracy": score,
+        "injected_outlier_events": outlier_score.get("n_truth", 0),
+        "outlier_score": outlier_score,
     }
     write_with_prov("B6_splicing_outliers_cohort", payload)
 
