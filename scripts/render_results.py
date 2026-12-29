@@ -461,7 +461,7 @@ def selftest() -> int:
         # Stale clean SHA (not in allow-list) -> must stay Historical, never Current release
         (partial / "raw" / "H3_avx512_abridged_realign.json").write_text(json.dumps({"gate_passed": True}))
         (partial / "raw" / "H3_avx512_abridged_realign.json.prov.json").write_text(
-            json.dumps({"pulsar": {"git_sha": "9dbe574d7e0c", "git_dirty": False}})
+            json.dumps({"pulsar": {"git_sha": "deadbeef0001", "git_dirty": False}})
         )
         # Historical B2 + H9 runs -> Historical + idempotent v0.12.0 banner in rendered .md
         (partial / "raw" / "B2_long_read_truth_and_sgnex.json").write_text(json.dumps({"gate_passed": True}))
@@ -479,8 +479,8 @@ def selftest() -> int:
         hist_idx = partial_summary.index("## Historical")
         assert cur_idx < hist_idx
         assert "| `H2_mlp_graph_traversal` | **PASS** | `newsha` |" in partial_summary[cur_idx:hist_idx]
-        assert "9dbe574d7e0c" not in partial_summary[cur_idx:hist_idx]
-        assert "| `H3_avx512_abridged_realign` | **PASS** | `9dbe574d7e0c` |" in partial_summary[hist_idx:]
+        assert "deadbeef0001" not in partial_summary[cur_idx:hist_idx]
+        assert "| `H3_avx512_abridged_realign` | **PASS** | `deadbeef0001` |" in partial_summary[hist_idx:]
         assert "| `B1_short_read_truth` | **PASS** | `f34e0e08808f` |" in partial_summary[hist_idx:]
         assert "| `H7_long_read_rnaseq` | **FAIL** [1] | `f34e0e08808f` |" in partial_summary[hist_idx:]
         assert "| `H9_large_scale_cohorts` | **PASS**, later **FAIL** [2] | `f34e0e08808f` |" in partial_summary[hist_idx:]
