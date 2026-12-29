@@ -7,6 +7,8 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use flate2::bufread::MultiGzDecoder;
 
@@ -65,6 +67,86 @@ struct RunBatch {
 }
 const RUN_BATCH: usize = 256;
 const RUN_BATCH_BYTES: usize = 128 << 10; // byte cap for long-read runs (~50 MiB across 400 runs)
+
+fn stage_timers_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PULSAR_STAGE_TIMERS").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+#[derive(Default)]
+struct MergeTimers {
+    enabled: bool,
+    runs: usize,
+    waves: u64,
+    open_ns: u64,
+    pre_refill_ns: u64,
+    fill_groups_ns: u64,
+    serial_refill_ns: u64,
+    serial_refill_calls: u64,
+    encode_write_ns: u64,
+    merge_stall_ns: u64,
+    total_ns: u64,
+}
+
+impl MergeTimers {
+    fn new(runs: usize) -> Self {
+        Self {
+            enabled: stage_timers_enabled(),
+            runs,
+            ..Self::default()
+        }
+    }
+
+    fn record_wave(&mut self, pre_ns: u64, fill_ns: u64, right_ns: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.waves += 1;
+        self.pre_refill_ns = self.pre_refill_ns.saturating_add(pre_ns);
+        self.fill_groups_ns = self.fill_groups_ns.saturating_add(fill_ns);
+        self.encode_write_ns = self.encode_write_ns.saturating_add(right_ns);
+        let left_ns = pre_ns.saturating_add(fill_ns);
+        self.merge_stall_ns = self
+            .merge_stall_ns
+            .saturating_add(left_ns.saturating_sub(right_ns));
+    }
+
+    #[expect(
+        clippy::print_stderr,
+        reason = "opt-in PULSAR_STAGE_TIMERS diagnostics go to stderr"
+    )]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "diagnostic millisecond formatting"
+    )]
+    fn report(&self) {
+        if !self.enabled {
+            return;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        eprintln!(
+            "[stage-timer] bam_merge runs={} waves={} total_ms={:.3} open_ms={:.3} \
+             pre_refill_ms={:.3} fill_groups_ms={:.3} serial_refill_ms={:.3} \
+             serial_refill_calls={} encode_write_ms={:.3} merge_stall_ms={:.3}",
+            self.runs,
+            self.waves,
+            ms(self.total_ns),
+            ms(self.open_ns),
+            ms(self.pre_refill_ns),
+            ms(self.fill_groups_ns),
+            ms(self.serial_refill_ns),
+            self.serial_refill_calls,
+            ms(self.encode_write_ns),
+            ms(self.merge_stall_ns),
+        );
+    }
+}
+
+fn elapsed_ns(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// The merge's view of one run: its inflater (dropped at EOF) and buffered decoded records.
 struct RunCursor<'a> {
@@ -162,11 +244,19 @@ impl<'a> RunCursor<'a> {
         ))
     }
 
-    fn advance(&mut self) -> io::Result<()> {
+    fn advance(&mut self, timers: &mut MergeTimers) -> io::Result<()> {
         self.i += 1;
         if self.i == self.batch.keys.len() {
             if self.reader.is_some() {
-                self.fill_more()?;
+                if timers.enabled {
+                    let t0 = Instant::now();
+                    self.fill_more()?;
+                    timers.serial_refill_ns =
+                        timers.serial_refill_ns.saturating_add(elapsed_ns(t0));
+                    timers.serial_refill_calls += 1;
+                } else {
+                    self.fill_more()?;
+                }
             } else {
                 self.batch = RunBatch::default();
                 self.i = 0;
@@ -204,34 +294,54 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
         .enumerate()
         .map(|(k, run)| (spill.run_path(k), run))
         .collect();
+    let mut timers = MergeTimers::new(run_files.len());
+    let t_total = timers.enabled.then(Instant::now);
     let mut cursors: Vec<RunCursor<'_>> = run_files
         .into_par_iter()
         .map(|(name, run)| RunCursor::open(name, run))
         .collect::<io::Result<_>>()?;
+    if let Some(t) = t_total {
+        timers.open_ns = elapsed_ns(t);
+    }
     let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
         .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
         .collect();
     // ~4 groups per thread, so the last wave of a batch's compression leaves few cores idle.
     let n_groups = (4 * rayon::current_num_threads()).max(GROUPS_PER_WRITE);
     let (mut pending, mut compressed): (_, Vec<T>) = (Vec::new(), Vec::new());
+    let timed = timers.enabled;
     loop {
-        let (batch, (blocks, written)) = rayon::join(
+        let ((batch, pre_ns, fill_ns), ((blocks, written), right_ns)) = rayon::join(
             || {
-                refill_low_cursors(&mut cursors)?;
-                fill_groups(&mut heap, &mut cursors, n_groups, group_size)
+                let t0 = timed.then(Instant::now);
+                let pre = refill_low_cursors(&mut cursors);
+                let pre_ns = t0.map_or(0, elapsed_ns);
+                let t1 = timed.then(Instant::now);
+                let groups = pre.and_then(|()| {
+                    fill_groups(&mut heap, &mut cursors, n_groups, group_size, &mut timers)
+                });
+                (groups, pre_ns, t1.map_or(0, elapsed_ns))
             },
             || {
-                rayon::join(
+                let t0 = timed.then(Instant::now);
+                let res = rayon::join(
                     || pending.par_iter().map(&encode).collect::<io::Result<_>>(),
                     || compressed.iter().try_for_each(&mut write),
-                )
+                );
+                (res, t0.map_or(0, elapsed_ns))
             },
         );
+        timers.record_wave(pre_ns, fill_ns, right_ns);
         written?;
         compressed = blocks?;
         pending = batch?;
         if pending.is_empty() {
-            return compressed.iter().try_for_each(&mut write);
+            let res = compressed.iter().try_for_each(&mut write);
+            if let Some(t) = t_total {
+                timers.total_ns = elapsed_ns(t);
+            }
+            timers.report();
+            return res;
         }
     }
 }
@@ -251,6 +361,7 @@ fn fill_groups(
     cursors: &mut [RunCursor<'_>],
     n_groups: usize,
     group_size: usize,
+    timers: &mut MergeTimers,
 ) -> io::Result<Vec<Group>> {
     let (mut groups, mut cur) = (Vec::with_capacity(n_groups), Group::default());
     while groups.len() < n_groups
@@ -261,7 +372,7 @@ fn fill_groups(
             cur.bytes.extend_from_slice(rec);
             cur.ends.push(cur.bytes.len());
         }
-        c.advance()?;
+        c.advance(timers)?;
         if let Some((key, _)) = c.head() {
             heap.push(Reverse((key, k)));
         }

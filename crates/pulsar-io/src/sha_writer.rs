@@ -2,21 +2,94 @@
 //! provenance digest costs no extra pass (and no wall time) after it is written.
 
 use std::io::{self, Write};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use pulsar_core::config::Sha256;
 
 const SEND_AT: usize = 1 << 20;
+
+fn stage_timers_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PULSAR_STAGE_TIMERS").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+fn elapsed_ns(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, Default)]
+struct ShaTimer {
+    enabled: bool,
+    send_ns: u64,
+    send_calls: u64,
+    max_buf: usize,
+}
+
+impl ShaTimer {
+    fn new() -> Self {
+        Self {
+            enabled: stage_timers_enabled(),
+            ..Self::default()
+        }
+    }
+
+    fn send(&mut self, tx: &SyncSender<Vec<u8>>, buf: Vec<u8>) -> io::Result<()> {
+        if !self.enabled {
+            return tx.send(buf).map_err(|_| hash_err());
+        }
+        self.max_buf = self.max_buf.max(buf.len());
+        let t0 = Instant::now();
+        let res = tx.send(buf).map_err(|_| hash_err());
+        self.send_ns = self.send_ns.saturating_add(elapsed_ns(t0));
+        self.send_calls += 1;
+        res
+    }
+
+    #[expect(
+        clippy::print_stderr,
+        reason = "opt-in PULSAR_STAGE_TIMERS diagnostics go to stderr"
+    )]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "diagnostic millisecond formatting"
+    )]
+    fn report(&self, bytes: u64, join_ns: u64) {
+        if !self.enabled {
+            return;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let total_stall = self.send_ns.saturating_add(join_ns);
+        eprintln!(
+            "[stage-timer] sha_writer bytes={bytes} send_calls={} max_buf={} \
+             send_ms={:.3} join_ms={:.3} total_stall_ms={:.3}",
+            self.send_calls,
+            self.max_buf,
+            ms(self.send_ns),
+            ms(join_ns),
+            ms(total_stall),
+        );
+    }
+}
+
+#[derive(Debug)]
+struct HasherState {
+    tx: SyncSender<Vec<u8>>,
+    ret_rx: Receiver<Vec<u8>>,
+    hasher: JoinHandle<Sha256>,
+    timer: ShaTimer,
+}
 
 /// `inner` plus a SHA-256 of every byte written through it (in order).
 #[derive(Debug)]
 pub struct Sha256Writer<W> {
     inner: W,
     buf: Vec<u8>,
-    tx: SyncSender<Vec<u8>>,
-    ret_rx: Receiver<Vec<u8>>,
-    hasher: JoinHandle<Sha256>,
+    state: Box<HasherState>,
 }
 
 impl<W: Write> Sha256Writer<W> {
@@ -37,25 +110,31 @@ impl<W: Write> Sha256Writer<W> {
         Ok(Self {
             inner,
             buf: Vec::with_capacity(SEND_AT),
-            tx,
-            ret_rx,
-            hasher,
+            state: Box::new(HasherState {
+                tx,
+                ret_rx,
+                hasher,
+                timer: ShaTimer::new(),
+            }),
         })
     }
 
     /// The flushed inner writer, the lowercase hex SHA-256 of all bytes written and their count.
     pub fn finish(mut self) -> io::Result<(W, String, u64)> {
         self.inner.flush()?;
-        let Self {
-            inner,
-            buf,
+        let Self { inner, buf, state } = self;
+        let HasherState {
             tx,
             ret_rx: _,
             hasher,
-        } = self;
-        tx.send(buf).map_err(|_| hash_err())?;
+            mut timer,
+        } = *state;
+        timer.send(&tx, buf)?;
         drop(tx);
+        let t_join = timer.enabled.then(Instant::now);
         let (hex, bytes) = hasher.join().map_err(|_| hash_err())?.finish();
+        let join_ns = t_join.map_or(0, elapsed_ns);
+        timer.report(bytes, join_ns);
         Ok((inner, hex, bytes))
     }
 }
@@ -70,11 +149,12 @@ impl<W: Write> Write for Sha256Writer<W> {
         self.buf.extend_from_slice(&data[..n]);
         if self.buf.len() >= SEND_AT {
             let next = self
+                .state
                 .ret_rx
                 .try_recv()
                 .unwrap_or_else(|_| Vec::with_capacity(SEND_AT));
             let full = std::mem::replace(&mut self.buf, next);
-            self.tx.send(full).map_err(|_| hash_err())?;
+            self.state.timer.send(&self.state.tx, full)?;
         }
         Ok(n)
     }
