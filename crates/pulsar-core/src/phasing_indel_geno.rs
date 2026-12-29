@@ -366,7 +366,7 @@ fn score_indel_genotype(
         let hom_af = f64::from(e.alt) / f64::from(hom_dp.max(1));
         let hom_gq = e.hom_gq(model);
         let hom_qual = compute_indel_hom_qual(hom_dp.saturating_sub(e.alt), e.alt, e_ctx);
-        if hom_dp < cfg.min_hom_depth || hom_af < 0.85 || hom_gq < 5 || hom_qual < 20 {
+        if hom_dp < model.min_hom_depth() || hom_af < 0.85 || hom_gq < 5 || hom_qual < 20 {
             return None;
         }
         return Some((hom_dp, e.alt, hom_gq));

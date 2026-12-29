@@ -23,16 +23,15 @@ const FLAT_INDEL_ERROR: f64 = 0.025;
 const ADAR_CLUSTER_MIN: usize = 3;
 const ADAR_CLUSTER_WINDOW: u32 = 100;
 
-/// Resolve the effective platform for `cfg`. Legacy callers that construct
-/// `PhasingConfig { allow_homopolymer_indels: true, ..Default::default() }` without setting
-/// `platform` resolve to `Hifi`; explicit `OntDrna` is never overridden.
+/// Resolve the effective platform for `cfg`: explicit `Some(p)` is always honored (so
+/// `--preset ont-cdna --allow-homopolymer-indels true` stays `OntCdna`), while `None` infers
+/// `Hifi` when legacy callers set `allow_homopolymer_indels: true` else `OntCdna`.
 #[inline]
 pub(crate) const fn effective_platform(cfg: &PhasingConfig) -> LongReadPlatform {
     match cfg.platform {
-        LongReadPlatform::Hifi => LongReadPlatform::Hifi,
-        LongReadPlatform::OntDrna => LongReadPlatform::OntDrna,
-        LongReadPlatform::OntCdna if cfg.allow_homopolymer_indels => LongReadPlatform::Hifi,
-        LongReadPlatform::OntCdna => LongReadPlatform::OntCdna,
+        Some(p) => p,
+        None if cfg.allow_homopolymer_indels => LongReadPlatform::Hifi,
+        None => LongReadPlatform::OntCdna,
     }
 }
 

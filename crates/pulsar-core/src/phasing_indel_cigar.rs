@@ -237,8 +237,11 @@ fn try_cigar_indel(
     };
     let end_pos = (key.pos_0b as usize).saturating_add(key.ref_allele.len());
     let near_sj = if plat == LongReadPlatform::Hifi {
+        // HiFi repeat left-norm can shift anchor to +3 on a >=10M exon start (LONG-1: CA repeat
+        // starting at +4); guard anchor < 3 bp and full sj_m on raw span + normalized end.
         let raw_end = g_pos.saturating_add(if is_ins { 0 } else { len });
-        is_near_lr_sj(aln, g_pos, sj_m)
+        is_near_lr_sj(aln, key.pos_0b as usize, sj_m.min(3))
+            || is_near_lr_sj(aln, g_pos, sj_m)
             || is_near_lr_sj(aln, raw_end, sj_m)
             || is_near_lr_sj(aln, end_pos, sj_m)
     } else {

@@ -51,11 +51,11 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     let idx = all_5mers_index();
     let ont = PhasingConfig::default();
     let drna = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..ont
     };
     let hifi = PhasingConfig {
-        platform: LongReadPlatform::Hifi,
+        platform: Some(LongReadPlatform::Hifi),
         allow_homopolymer_indels: true,
         ..ont
     };

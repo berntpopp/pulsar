@@ -3,6 +3,7 @@
 use crate::config::LongReadPlatform;
 use crate::fmath;
 use crate::phasing::PhasingConfig;
+use crate::phasing::phasing_error::effective_platform;
 use crate::phasing_indel_cigar::max_flank_mismatches;
 use crate::splicing::AlignedSpan;
 use crate::stats::ln_choose;
@@ -74,12 +75,13 @@ impl HomModel {
         let scale = mm(cfg) / mm(&PhasingConfig::default());
         let eps = ont_eps * scale;
         let max_af = cfg.max_af.min(1.0 - eps);
-        let min_hom_depth =
-            if cfg.platform == LongReadPlatform::Hifi && cfg.min_hom_depth == MIN_HOM_DEPTH {
-                5
-            } else {
-                cfg.min_hom_depth
-            };
+        let min_hom_depth = if effective_platform(cfg) == LongReadPlatform::Hifi
+            && cfg.min_hom_depth == MIN_HOM_DEPTH
+        {
+            5
+        } else {
+            cfg.min_hom_depth
+        };
         Self {
             eps,
             indel_error: MAX_INDEL_ERROR * scale,
@@ -91,6 +93,10 @@ impl HomModel {
             max_af,
             min_hom_depth,
         }
+    }
+
+    pub(crate) const fn min_hom_depth(&self) -> u32 {
+        self.min_hom_depth
     }
 
     /// `true` when `alt` ALT reads and `other` reads of the best supported other allele are a

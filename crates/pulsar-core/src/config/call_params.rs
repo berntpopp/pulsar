@@ -461,13 +461,9 @@ impl PhasingParams {
     /// Convert to [`PhasingConfig`].
     #[must_use]
     pub const fn to_phasing_config(self) -> PhasingConfig {
-        let platform = match self.platform {
-            Some(p) => p,
-            None => LongReadPlatform::OntCdna,
-        };
         let allow_homopolymer_indels = match self.allow_homopolymer_indels {
             Some(v) => v,
-            None => matches!(platform, LongReadPlatform::Hifi),
+            None => matches!(self.platform, Some(LongReadPlatform::Hifi)),
         };
         PhasingConfig {
             min_depth: self.min_depth,
@@ -476,7 +472,7 @@ impl PhasingParams {
             max_af: self.max_af,
             sj_margin: self.sj_margin,
             allow_homopolymer_indels,
-            platform,
+            platform: self.platform,
             min_gq: self.min_gq,
             min_hom_depth: self.min_hom_depth,
             min_indel_alt: self.min_indel_alt,
@@ -503,7 +499,7 @@ impl PhasingParams {
             .unwrap_or(platform == LongReadPlatform::Hifi);
         PhasingConfig {
             allow_homopolymer_indels,
-            platform,
+            platform: Some(platform),
             ..self.to_phasing_config()
         }
     }

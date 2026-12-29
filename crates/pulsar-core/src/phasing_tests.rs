@@ -182,13 +182,14 @@ fn id07_ont_blocks_4bp_and_5bp_hp_flanks_and_zero_fp_shifted_mnv() {
 #[test]
 fn phasing_params_resolves_platform_preset_and_call_preset() {
     use crate::config::{CallPreset, PhasingParams, PulsarConfig, PulsarPreset};
+    use crate::phasing::phasing_error::effective_platform;
     let mut cfg = PulsarConfig::from_preset(PulsarPreset::Hifi);
     let hifi = cfg.phasing.to_phasing_config_for_preset(&cfg.preset);
-    assert_eq!(hifi.platform, LongReadPlatform::Hifi);
+    assert_eq!(hifi.platform, Some(LongReadPlatform::Hifi));
     assert!(hifi.allow_homopolymer_indels);
 
     let drna = PhasingParams::default().to_phasing_config_for_preset("ont-drna");
-    assert_eq!(drna.platform, LongReadPlatform::OntDrna);
+    assert_eq!(drna.platform, Some(LongReadPlatform::OntDrna));
     assert!(!drna.allow_homopolymer_indels);
 
     CallPreset::Sensitive.apply_to_config(&mut cfg);
@@ -204,8 +205,23 @@ fn phasing_params_resolves_platform_preset_and_call_preset() {
     };
     assert_eq!(
         ov.to_phasing_config_for_preset("hifi").platform,
-        LongReadPlatform::OntDrna
+        Some(LongReadPlatform::OntDrna)
     );
+
+    // Explicit ont-cdna + allow_homopolymer_indels=true MUST stay OntCdna (never flip to Hifi),
+    // while legacy `PhasingConfig { allow_homopolymer_indels: true, ..Default }` infers Hifi.
+    let cdna_hp = PhasingParams {
+        allow_homopolymer_indels: Some(true),
+        ..PhasingParams::default()
+    }
+    .to_phasing_config_for_preset("ont-cdna");
+    assert_eq!(effective_platform(&cdna_hp), LongReadPlatform::OntCdna);
+    assert!(cdna_hp.allow_homopolymer_indels);
+    let legacy_hifi = PhasingConfig {
+        allow_homopolymer_indels: true,
+        ..PhasingConfig::default()
+    };
+    assert_eq!(effective_platform(&legacy_hifi), LongReadPlatform::Hifi);
 }
 
 #[test]
@@ -222,7 +238,7 @@ fn rank1_indel_haplotype_consistency_rejects_both_hp_phases_one_hp_and_rescues_a
         alt_allele: b"T".to_vec(),
     };
     let drna = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     // (i) Systematic bi-haplotype error H1=(10R,5A), H2=(10R,4A) -> REJECTED.
@@ -325,7 +341,7 @@ fn rank1_end_to_end_phased_span_index_filters_both_hp_and_phases_one_hp() {
         })
         .collect();
     let cfg = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     let indels = discover_and_phase_rna_indels(&idx, &reads, &alns, &tags, &cfg);
@@ -360,11 +376,11 @@ fn rank2_context_error_hp3_drna_hifi_hp_scaling_and_hom_gq_floor() {
         hap_table: None,
     };
     let drna = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     let hifi = PhasingConfig {
-        platform: LongReadPlatform::Hifi,
+        platform: Some(LongReadPlatform::Hifi),
         allow_homopolymer_indels: true,
         ..PhasingConfig::default()
     };
@@ -401,36 +417,38 @@ fn rank2_hom_alt_indel_enforces_depth_af_and_qual_floor() {
         ref_allele: b"GTAC".to_vec(),
         alt_allele: b"G".to_vec(),
     };
+    let mk_ctx = |cov, alt| IndelSiteContext {
+        ref_seq,
+        total_cov: cov,
+        rev_cov: 0,
+        rev_alt: 0,
+        evidence: Some(HomEvidence::from_counts(cov, alt, 0, 0)),
+        hap_table: None,
+    };
+    let mk_alt = |n: usize| -> Vec<_> { (0..n).map(|i| (i, SpliceStrand::Forward)).collect() };
     let drna = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
-    let alt8: Vec<_> = (0..8).map(|i| (i, SpliceStrand::Forward)).collect();
-    // Low-AF hom_alt (8/12 = 0.67 < 0.85) must be rejected (fixes GQ=1 PASS bug!).
-    let bad_af = HomEvidence::from_counts(12, 8, 0, 0);
-    let ctx_bad = IndelSiteContext {
-        ref_seq,
-        total_cov: 12,
-        rev_cov: 0,
-        rev_alt: 0,
-        evidence: Some(bad_af),
-        hap_table: None,
-    };
-    assert!(genotype_indel_candidate(key.clone(), &alt8, &ctx_bad, &[], &drna).is_none());
-    // Clean 10/10 hom_alt (dp>=8, af=1.0>=0.85, qual>=20) passes with gq>=5.
-    let good_hom = HomEvidence::from_counts(10, 10, 0, 0);
-    let alt10: Vec<_> = (0..10).map(|i| (i, SpliceStrand::Forward)).collect();
-    let ctx_good = IndelSiteContext {
-        ref_seq,
-        total_cov: 10,
-        rev_cov: 0,
-        rev_alt: 0,
-        evidence: Some(good_hom),
-        hap_table: None,
-    };
-    let ok = genotype_indel_candidate(key, &alt10, &ctx_good, &[], &drna)
+    // Low-AF hom_alt (8/12 = 0.67 < 0.85) rejected; clean 10/10 passes with gq>=5.
+    assert!(
+        genotype_indel_candidate(key.clone(), &mk_alt(8), &mk_ctx(12, 8), &[], &drna).is_none()
+    );
+    let ok = genotype_indel_candidate(key.clone(), &mk_alt(10), &mk_ctx(10, 10), &[], &drna)
         .expect("clean 10/10 hom_alt must PASS");
     assert!(ok.hom_alt && ok.gq >= 5 && compute_indel_hom_qual(0, 10, 0.10) >= 20);
+    // Clean 5/5 HiFi 1/1 indel passes both via Some(Hifi) and legacy allow_homopolymer_indels=true.
+    let (alt5, ctx5) = (mk_alt(5), mk_ctx(5, 5));
+    for platform in [Some(LongReadPlatform::Hifi), None] {
+        let hifi_cfg = PhasingConfig {
+            platform,
+            allow_homopolymer_indels: true,
+            ..PhasingConfig::default()
+        };
+        let h5 = genotype_indel_candidate(key.clone(), &alt5, &ctx5, &[], &hifi_cfg)
+            .expect("clean 5/5 HiFi 1/1 indel must PASS");
+        assert!(h5.hom_alt && h5.depth == 5 && h5.alt_count == 5);
+    }
 }
 
 #[test]
@@ -460,11 +478,11 @@ fn rank2_allele_purity_ont_drna_gate_and_dual_strand_strictly_ont_cdna() {
     };
     let alt9: Vec<_> = (0..9).map(|i| (i, SpliceStrand::Forward)).collect();
     let cdna = PhasingConfig {
-        platform: cdna_p,
+        platform: Some(cdna_p),
         ..PhasingConfig::default()
     };
     let drna = PhasingConfig {
-        platform: drna_p,
+        platform: Some(drna_p),
         ..PhasingConfig::default()
     };
     let ctx_sb = IndelSiteContext {
@@ -511,7 +529,7 @@ fn phasing_is_deterministic_across_1t_and_4t_thread_pools() {
         })
         .collect();
     let cfg = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     let run = |threads: usize| {

@@ -231,11 +231,11 @@ fn rank2_flank_mismatches_two_on_ont_vs_one_on_hifi() {
         ..Default::default()
     };
     let ont = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     let hifi = PhasingConfig {
-        platform: LongReadPlatform::Hifi,
+        platform: Some(LongReadPlatform::Hifi),
         allow_homopolymer_indels: true,
         ..PhasingConfig::default()
     };
@@ -289,11 +289,11 @@ fn rank2_post_norm_sj_margin_ont_drna_1bp_del_vs_ont_cdna() {
         ..Default::default()
     };
     let drna = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     let cdna = PhasingConfig {
-        platform: LongReadPlatform::OntCdna,
+        platform: Some(LongReadPlatform::OntCdna),
         ..PhasingConfig::default()
     };
     let (mut s_drna, mut s_cdna) = (ReadScan::default(), ReadScan::default());
@@ -312,6 +312,59 @@ fn rank2_post_norm_sj_margin_ont_drna_1bp_del_vs_ont_cdna() {
         &mut s_cdna,
     );
     assert_eq!((s_drna.hits.len(), s_cdna.hits.len()), (0, 1));
+}
+
+#[test]
+fn rank2_hifi_left_norm_repeat_shifting_into_acceptor_is_rejected() {
+    use crate::aligner::IndexedChrom;
+    use crate::aligner_long_cigar::{CIGAR_OP_D, CIGAR_OP_M, CIGAR_OP_N, encode_cigar_op};
+    use crate::config::LongReadPlatform;
+    use crate::phasing_indel::ReadScan;
+    use crate::phasing_indel_cigar::scan_read_cigar_indels;
+    use crate::splicing::{AlignedSpan, CandidateJunction};
+
+    // Exon 2 starts at acceptor=100: ref[100..122] = "CG" + "ATGCA"*4 (repeat starts at +2,
+    // left-normalized anchor shifts to 101 = acceptor + 1 while raw CIGAR del is at 112 = +12).
+    let mut ref_seq = vec![b'T'; 200];
+    ref_seq[100..122].copy_from_slice(b"CGATGCAATGCAATGCAATGCA");
+    let chr = IndexedChrom {
+        ref_seq: ref_seq.clone(),
+        ..IndexedChrom::default()
+    };
+    let seq = [&ref_seq[0..40], &ref_seq[100..112], &ref_seq[117..160]].concat();
+    let aln = LongReadAlignment {
+        end: 160,
+        q_end: u32::try_from(seq.len()).unwrap_or(0),
+        mapq: 60,
+        spans: vec![AlignedSpan::new(0, 40, 40), AlignedSpan::new(100, 160, 55)],
+        junctions: vec![CandidateJunction::new(
+            40,
+            100,
+            40,
+            55,
+            SpliceStrand::Forward,
+        )],
+        cigar: vec![
+            encode_cigar_op(40, CIGAR_OP_M),
+            encode_cigar_op(60, CIGAR_OP_N),
+            encode_cigar_op(12, CIGAR_OP_M),
+            encode_cigar_op(5, CIGAR_OP_D),
+            encode_cigar_op(43, CIGAR_OP_M),
+        ],
+        ..Default::default()
+    };
+    let hifi = PhasingConfig {
+        platform: Some(LongReadPlatform::Hifi),
+        allow_homopolymer_indels: true,
+        ..PhasingConfig::default()
+    };
+    let mut scan = ReadScan::default();
+    scan_read_cigar_indels(&chr, &seq, &aln, (SpliceStrand::Forward, &hifi), &mut scan);
+    assert!(
+        scan.hits.is_empty(),
+        "left-normalized HiFi deletion shifting to acceptor+1 must be rejected: {:?}",
+        scan.hits
+    );
 }
 
 #[test]
@@ -348,16 +401,16 @@ fn rank3_platform_singletons_and_strand_bias_gates() {
         linkage_r2: 0.0,
     };
     let hifi = PhasingConfig {
-        platform: LongReadPlatform::Hifi,
+        platform: Some(LongReadPlatform::Hifi),
         allow_homopolymer_indels: true,
         ..PhasingConfig::default()
     };
     let drna = PhasingConfig {
-        platform: LongReadPlatform::OntDrna,
+        platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
     };
     let cdna = PhasingConfig {
-        platform: LongReadPlatform::OntCdna,
+        platform: Some(LongReadPlatform::OntCdna),
         ..PhasingConfig::default()
     };
 
@@ -411,7 +464,7 @@ fn rank3_adar_cluster_flagged_while_clean_two_snp_transition_ps_preserved() {
         linkage_r2: 0.0,
     };
     let hifi = PhasingConfig {
-        platform: LongReadPlatform::Hifi,
+        platform: Some(LongReadPlatform::Hifi),
         allow_homopolymer_indels: true,
         ..PhasingConfig::default()
     };

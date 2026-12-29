@@ -90,7 +90,10 @@ pub struct PhasingConfig {
     pub sj_margin: u32,
     /// Allow calling indels inside homopolymer runs (`true` on `PacBio` `HiFi`, `false` on ONT; `#381`).
     pub allow_homopolymer_indels: bool,
-    pub platform: LongReadPlatform,
+    /// Optional explicit platform override (`None` infers `Hifi` when `allow_homopolymer_indels`
+    /// is set, else `OntCdna`, so explicit `Some(OntCdna)` + `allow_homopolymer_indels: true`
+    /// never silently flips to `Hifi`).
+    pub platform: Option<LongReadPlatform>,
     pub min_gq: u8,
     pub min_hom_depth: u32,
     pub min_indel_alt: u32,
@@ -113,7 +116,7 @@ impl Default for PhasingConfig {
             max_af: 0.78,
             sj_margin: 5,
             allow_homopolymer_indels: false,
-            platform: LongReadPlatform::OntCdna,
+            platform: None,
             min_gq: 14,
             min_hom_depth: 8,
             min_indel_alt: 3,
