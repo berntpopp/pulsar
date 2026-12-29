@@ -64,6 +64,8 @@ pub struct CustomGenomeBenchSpec {
     pub learn_single_fragment: bool,
     /// Collect short-read fusion evidence into [`CustomGenomeBenchReport::sr_fusions`] (#364).
     pub fusions: bool,
+    /// Explicit scratch directory for unlinked sort spill files (`--tmp-dir`).
+    pub tmp_dir: Option<PathBuf>,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].

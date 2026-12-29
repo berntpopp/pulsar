@@ -232,3 +232,49 @@ fn align_calling_flags_toggle_hp_and_reject_bad_values() {
         assert!(parse_align_args(&ws(bad)).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn tmp_dir_is_explicit_only_and_rejects_missing_file_and_readonly_dirs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let def = parse_align_args(&ws("--fasta r.fa --single 1.fq -t 1")).expect("default");
+    assert_eq!(def.config.tmp_dir, None);
+    assert_eq!(def.run_spec().tmp_dir, None);
+
+    let root = std::env::temp_dir().join(format!("pulsar_tmpdir_val_{}", std::process::id()));
+    let good = root.join("writable");
+    let ro = root.join("readonly");
+    let file_p = root.join("not_a_dir");
+    let missing = root.join("does_not_exist");
+    fs::create_dir_all(&good).expect("mkdir good");
+    fs::create_dir_all(&ro).expect("mkdir ro");
+    fs::write(&file_p, b"x").expect("write file");
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).expect("chmod ro");
+
+    let ok_args = format!(
+        "--fasta r.fa --single 1.fq -t 1 --tmp-dir {}",
+        good.display()
+    );
+    let ok = parse_align_args(&ws(&ok_args)).expect("valid --tmp-dir");
+    assert_eq!(ok.config.tmp_dir.as_deref(), Some(good.as_path()));
+    assert_eq!(ok.run_spec().tmp_dir.as_deref(), Some(good.as_path()));
+    assert_eq!(
+        ok.config.to_toml_string(),
+        PulsarConfig::default().to_toml_string()
+    );
+    assert!(
+        fs::read_dir(&good).expect("read_dir").next().is_none(),
+        "probe file must be removed"
+    );
+
+    let dup = format!("{ok_args} --tmp-dir {}", good.display());
+    assert!(parse_align_args(&ws(&dup)).is_err(), "duplicate --tmp-dir");
+    for bad in [&missing, &file_p, &ro] {
+        let raw = format!("--fasta r.fa --single 1.fq --tmp-dir {}", bad.display());
+        let err = parse_align_args(&ws(&raw)).expect_err(&format!("must reject {}", bad.display()));
+        assert!(err.contains("--tmp-dir"), "{err}");
+    }
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).expect("restore ro");
+    let _ = fs::remove_dir_all(&root);
+}

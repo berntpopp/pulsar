@@ -9,7 +9,7 @@ use crate::cmd_align::{execute_align, run_with_threads};
 #[test]
 fn long_sam_is_published_only_when_complete() -> io::Result<()> {
     let out = std::env::temp_dir().join(format!("pulsar-lr-{}.sam", std::process::id()));
-    let mut spill = open_id_qual_spill(&out)?
+    let mut spill = open_id_qual_spill(&out, None)?
         .into_inner()
         .map(RetryIo::into_inner)
         .map_err(io::IntoInnerError::into_error)?;
@@ -186,5 +186,117 @@ fn long_align_out_bam_with_write_bai_is_deterministic_across_threads() -> io::Re
     assert!(prov.contains(&pulsar_core::config::sha256_hex(&fs::read(&bam_p)?)));
     assert_samtools_lr_bam(&bam_p)?;
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn long_id_qual_spill_honors_tmp_dir_unique_tag_and_partial_stays_beside_out() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("pulsar_lr_tmpdir_{}", std::process::id()));
+    let (out_dir, tmp_dir) = (root.join("out"), root.join("scratch"));
+    fs::create_dir_all(&out_dir)?;
+    fs::create_dir_all(&tmp_dir)?;
+    let out_sam = out_dir.join("reads.sam");
+    let open_f = || -> io::Result<File> {
+        open_id_qual_spill(&out_sam, Some(&tmp_dir))?
+            .into_inner()
+            .map(RetryIo::into_inner)
+            .map_err(io::IntoInnerError::into_error)
+    };
+    let (sp1, sp2) = (open_f()?, open_f()?);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let fd_path = |f: &File| -> io::Result<String> {
+            Ok(fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?
+                .to_string_lossy()
+                .into_owned())
+        };
+        let (p1, p2) = (fd_path(&sp1)?, fd_path(&sp2)?);
+        let prefix = format!(
+            "{}/pulsar-idqual.{}.",
+            tmp_dir.display(),
+            std::process::id()
+        );
+        assert!(
+            p1.starts_with(&prefix) && p2.starts_with(&prefix),
+            "{p1} / {p2}"
+        );
+        assert_ne!(p1, p2, "id/qual spill tags must be unique");
+    }
+    assert!(fs::read_dir(&tmp_dir)?.next().is_none(), "spills unlinked");
+    drop((sp1, sp2));
+
+    let partial = PartialFile::for_output(&out_sam)?.expect("regular file partial");
+    assert_eq!(partial.path().parent(), Some(out_dir.as_path()));
+    drop(partial);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+fn assert_lr_sort_spill_in_tmp_dir(out_dir: &Path, tmp_dir: &Path, qual: &str) -> io::Result<()> {
+    let bam_s = out_dir.join("spilled.bam");
+    let contigs = [pulsar_io::fasta::FastaContig {
+        name: "chr1".to_owned(),
+        seq: TEST_SEQ.as_bytes().to_vec(),
+    }];
+    let mut w =
+        LongSortingBamWriter::create_with_scratch(&bam_s, &contigs, (None, None), 1, Some(tmp_dir))
+            .map_err(io::Error::other)?;
+    let mut rec = Vec::new();
+    for r_idx in 0..24u64 {
+        let k = encode_long_primary_record(
+            &mut rec,
+            ("r1", TEST_SEQ.as_bytes(), qual.as_bytes()),
+            None,
+            (None, None),
+            r_idx,
+        )?;
+        w.push_encoded(k, &rec)?;
+    }
+    assert!(
+        out_dir.join("spilled.bam.partial").exists(),
+        "<out>.partial must stay beside <out>"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let needle = format!("{}/pulsar-sort.{}.", tmp_dir.display(), std::process::id());
+        let found = fs::read_dir("/proc/self/fd")?
+            .flatten()
+            .filter_map(|e| fs::read_link(e.path()).ok())
+            .any(|t| t.to_string_lossy().starts_with(&needle));
+        assert!(found, "LR sort spill fd must live in --tmp-dir");
+    }
+    w.finish()?;
+    assert!(bam_s.exists() && fs::read_dir(tmp_dir)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn long_align_bam_routes_sort_spill_to_tmp_dir_and_stays_bit_exact() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("pulsar_lr_bam_tmp_{}", std::process::id()));
+    let (out_dir, tmp_dir) = (root.join("out"), root.join("scratch"));
+    fs::create_dir_all(&out_dir)?;
+    fs::create_dir_all(&tmp_dir)?;
+    let (fa, fq) = (root.join("ref.fa"), root.join("reads.fq"));
+    fs::write(&fa, format!(">chr1\n{TEST_SEQ}\n"))?;
+    let qual = "I".repeat(TEST_SEQ.len());
+    fs::write(&fq, format!("@r1\n{TEST_SEQ}\n+\n{qual}\n"))?;
+    let (bam_a, bam_b) = (out_dir.join("a.bam"), out_dir.join("b.bam"));
+    let run = |bam: &Path, extra: &str| -> io::Result<()> {
+        let raw = format!(
+            "--preset hifi -t 1 --fasta {} --long {} -o {} {extra}",
+            fa.display(),
+            fq.display(),
+            bam.display()
+        );
+        let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+        execute_align(&parse_align_args(&args).map_err(io::Error::other)?).map_err(io::Error::other)
+    };
+    run(&bam_a, "")?;
+    run(&bam_b, &format!("--tmp-dir {}", tmp_dir.display()))?;
+    assert_eq!(fs::read(&bam_a)?, fs::read(&bam_b)?);
+    assert!(fs::read_dir(&tmp_dir)?.next().is_none());
+    assert_lr_sort_spill_in_tmp_dir(&out_dir, &tmp_dir, &qual)?;
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

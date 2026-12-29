@@ -146,6 +146,7 @@ impl AlignOpts {
             two_pass: self.two_pass,
             learn_single_fragment: self.learn_single_fragment,
             fusions: self.out_fusions.is_some(),
+            tmp_dir: self.config.tmp_dir.clone(),
         }
     }
 }
@@ -644,6 +645,7 @@ fn apply_one_align_flag(
         "--fq1" | "-1" => seen.fq1s.push(next_path(args, i, "--fq1")?),
         "--fq2" | "-2" => seen.fq2s.push(next_path(args, i, "--fq2")?),
         "--out" | "-o" => assign_out_by_ext(opts, next_path(args, i, "-o")?)?,
+        "--tmp-dir" => set_once(&mut opts.config.tmp_dir, flag, next_path(args, i, flag)?)?,
         "--write-bai" => opts.write_bai = true,
         "--out-fusions" => _ = apply_path_flag(args, i, opts)?,
         "--fusion-min-reads" => {

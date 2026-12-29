@@ -1,7 +1,9 @@
 //! Path collision checks, sidecar naming, and mode validation for `pulsar align`, `index`, `bench`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pulsar_io::bai::bai_path;
 use pulsar_io::error::IoError;
@@ -131,7 +133,44 @@ pub(crate) fn validate_run(opts: &AlignOpts) -> Result<(), String> {
             Some(_) => {}
         }
     }
+    validate_tmp_dir(opts.config.tmp_dir.as_deref())?;
     Ok(())
+}
+
+static TMP_DIR_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validate that an explicit `--tmp-dir` exists, is a directory, and accepts new files.
+fn validate_tmp_dir(tmp_dir: Option<&Path>) -> Result<(), String> {
+    let Some(dir) = tmp_dir else {
+        return Ok(());
+    };
+    let meta = fs::metadata(dir).map_err(|e| format!("--tmp-dir '{}': {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("--tmp-dir '{}' is not a directory", dir.display()));
+    }
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_DIR_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".pulsar-tmpdir-probe.{pid}.{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "--tmp-dir '{}' is not writable: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "--tmp-dir '{}' could not be probed for writability",
+        dir.display()
+    ))
 }
 
 pub(super) fn validate_align_opts(

@@ -111,7 +111,7 @@ impl<'a> ChunkWriters<'a> {
             sam_buf: String::with_capacity(65_536),
             chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
             rg_id: rg.and_then(extract_rg_id),
-            sorted: open_sorted_outputs(spec, index, None)?,
+            sorted: open_sorted_outputs(spec, index, spec.tmp_dir.as_deref())?,
         })
     }
 

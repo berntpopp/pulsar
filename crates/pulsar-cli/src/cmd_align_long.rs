@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
@@ -27,7 +28,7 @@ use pulsar_io::bam_sort_long::{
 };
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, extract_rg_sample, format_sam_header_with_rg_and_cl};
-use pulsar_io::partial_file::{PartialFile, create_unlinked, scratch_path, write_output};
+use pulsar_io::partial_file::{PartialFile, create_unlinked, scratch_path_in, write_output};
 use pulsar_io::retry_io::RetryIo;
 use pulsar_io::sha_writer::Sha256Writer;
 
@@ -251,7 +252,7 @@ fn read_and_align_long(
         .or(opts.out_fusions.as_deref());
     let spill_err = |e| map_file_err(need_spill.unwrap_or(Path::new("-")), e);
     let mut spill = need_spill
-        .map(open_id_qual_spill)
+        .map(|out| open_id_qual_spill(out, opts.config.tmp_dir.as_deref()))
         .transpose()
         .map_err(spill_err)?;
     for fq_path in &opts.long_fqs {
@@ -284,11 +285,17 @@ fn read_and_align_long(
     Ok((reads, alns, spill))
 }
 
-/// An unlinked read-write spill file for the SAM-only read ids and qualities, next to the SAM so
-/// a multi-GB spill lands on the output's filesystem (the temp dir for `/dev/stdout`).
-fn open_id_qual_spill(out_sam: &Path) -> io::Result<BufWriter<RetryIo<File>>> {
-    let tag = format!("pulsar-idqual.{}", std::process::id());
-    let f = create_unlinked(&scratch_path(out_sam, &tag))?;
+static ID_QUAL_SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// An unlinked read-write spill file for the SAM-only read ids and qualities, in `tmp_dir` when
+/// set, otherwise next to the output (or the temp dir for `/dev/stdout`).
+fn open_id_qual_spill(
+    out_sam: &Path,
+    tmp_dir: Option<&Path>,
+) -> io::Result<BufWriter<RetryIo<File>>> {
+    let seq = ID_QUAL_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag = format!("pulsar-idqual.{}.{seq}", std::process::id());
+    let f = create_unlinked(&scratch_path_in(out_sam, tmp_dir, &tag))?;
     Ok(BufWriter::with_capacity(1 << 20, RetryIo::new(f)))
 }
 
@@ -472,11 +479,12 @@ fn write_long_bam_file(
 ) -> io::Result<Option<(String, u64)>> {
     let args: Vec<String> = std::env::args().collect();
     let pg_line = format_sam_pg_line(cfg, &args);
-    let mut writer = LongSortingBamWriter::create(
+    let mut writer = LongSortingBamWriter::create_with_scratch(
         out_path,
         contigs,
         (rg_line, Some(&pg_line)),
         DEFAULT_LONG_SPILL_BYTES,
+        cfg.tmp_dir.as_deref(),
     )
     .map_err(io::Error::other)?
     .with_bai(write_bai);

@@ -538,4 +538,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn short_align_tmp_dir_routes_sort_spills_and_keeps_partial_beside_out() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("pulsar_sr_tmpdir_{}", std::process::id()));
+        let (out_dir, tmp_dir) = (root.join("out"), root.join("scratch"));
+        fs::create_dir_all(&out_dir)?;
+        fs::create_dir_all(&tmp_dir)?;
+        let (fa, fq) = (root.join("ref.fa"), root.join("se.fq"));
+        let seq = concat!(
+            "ACGTTGCAACGTTGCAAGCCGGTTAGCCGGTTAATTCCGGAATTCCGGCTAGCTGACTAGCTGA",
+            "TCGATCGATCGATCGAGGCCAATTGGCCAATTCCGGAATTCCGGAATTGCATGCATGCATGCAT",
+            "TATATATACGCGCGCGCTCTCTCTAGAGAGAGGTGTGTGTACACACACCACACACAGTGAGTGA",
+            "CAACCAACTGGTTGGTCCATCCAAGGTTGGAAGCTAGCTTTGCATGCAACGTTGCAAGCCGGTT"
+        );
+        fs::write(&fa, format!(">chr1\n{seq}\n"))?;
+        fs::write(
+            &fq,
+            format!("@r1\n{}\n+\n{}\n", &seq[0..80], "I".repeat(80)),
+        )?;
+        let run = |tag: &str, extra: &str| -> io::Result<(Vec<u8>, Vec<u8>)> {
+            let (bam_p, pcrm_p) = (
+                out_dir.join(format!("{tag}.bam")),
+                out_dir.join(format!("{tag}.pcrm")),
+            );
+            let raw = format!(
+                "--fasta {} --single {} -t 1 --out-bam {} --out-cram {} {extra}",
+                fa.display(),
+                fq.display(),
+                bam_p.display(),
+                pcrm_p.display(),
+            );
+            let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            execute_align(&parse_align_args(&args).map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+            Ok((fs::read(bam_p)?, fs::read(pcrm_p)?))
+        };
+        let (bam_a, pcrm_a) = run("a", "")?;
+        let (bam_b, pcrm_b) = run("b", &format!("--tmp-dir {}", tmp_dir.display()))?;
+        assert_eq!(bam_a, bam_b, "SR BAM bit-exact with --tmp-dir");
+        assert_eq!(pcrm_a, pcrm_b, "SR PCRM bit-exact with --tmp-dir");
+        assert!(fs::read_dir(&tmp_dir)?.next().is_none());
+
+        let bam_s = out_dir.join("spilled.bam");
+        let partial = pulsar_io::partial_file::PartialFile::for_output(&bam_s)?.expect("partial");
+        assert_eq!(partial.path().parent(), Some(out_dir.as_path()));
+        drop(partial);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
 }

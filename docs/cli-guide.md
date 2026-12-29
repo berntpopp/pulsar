@@ -27,7 +27,7 @@ pulsar index --fasta <ref.fa> [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-samp
 pulsar align --preset <sr|ont-drna|ont-cdna|hifi> --fasta <ref.fa> [--index <ref.pidx>] \
   [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] \
   [--pair <r1> <r2> | --single <reads.fq.gz> | --long <reads.fq.gz>] \
-  [--threads <N>] [-o <out.bam|out.sam|out.pcrm>] [--write-bai] [output & calling flags...]
+  [--threads <N>] [--tmp-dir <dir>] [-o <out.bam|out.sam|out.pcrm>] [--write-bai] [output & calling flags...]
 ```
 
 - **Presets (`--preset`):**
@@ -108,7 +108,8 @@ pulsar outrider -o out.tsv <sample>=<genes.tsv>...
 
 ## BAM/PCRM Sorting, Tags & `.pidx` Notes
 
-- **Coordinate-sorted BAM (`SO:coordinate`) & native `.bai` (`--write-bai`):** Bounded memory (<= 1 M read pairs in RAM), gzip-compressed sorted spill runs in unlinked temporary files next to the output (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with transient filesystem retry protection. Supported for both short-read and `--long` runs; `--write-bai` emits a standard `.bam.bai` index alongside `.bam`.
+- **Coordinate-sorted BAM (`SO:coordinate`) & native `.bai` (`--write-bai`):** Bounded memory (<= 1 M read pairs in RAM), gzip-compressed sorted spill runs in an unlinked temporary file next to the output (~`0.8 GB` per 1 M 2×150 pairs), published atomically via `<out>.bam.partial` with transient filesystem retry protection. Supported for both short-read and `--long` runs; `--write-bai` emits a standard `.bam.bai` index alongside `.bam`.
+- **Explicit scratch directory (`--tmp-dir <dir>`):** Routes only unlinked scratch spill files (short-read and long-read BAM/PCRM sort spills and long-read ID/QUAL spills) into `<dir>`. Validated at argument-parse time to exist, be a directory, and be writable. Never falls back implicitly to `$TMPDIR` or `$SLURM_TMPDIR` (preventing multi-GB spills from filling node `tmpfs`). Final `<out>.partial` files always stay beside `<out>` so atomic rename never hits `EXDEV`.
 - **Outputs are complete or absent:** Every output is written to `<out>.partial` and renamed when finished, so a failed run keeps the previous file. A second run writing the same output stops with an error. `.pcrm` (`--out-cram`) uses the same bounded-memory sort as BAM.
   - A replaced file keeps its permissions, group, and (for root) owner; access lists are not kept. New files follow the umask.
   - A bind-mounted output file (`docker -v out.sam:/out.sam`) cannot be renamed over: the finished `.partial` is copied into it, so disk space for both is needed. If the result cannot be put in place, the `.partial` is kept and the error names it.

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceTensorConfig};
 
@@ -310,6 +311,9 @@ pub struct PulsarConfig {
     /// Cohort aberrant-splicing screen parameters (`[splice_screen]`).
     #[serde(default, skip_serializing_if = "SpliceScreenParams::is_default")]
     pub splice_screen: SpliceScreenParams,
+    /// Explicit scratch directory for unlinked sort and long-read spill files (`--tmp-dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_dir: Option<PathBuf>,
 }
 
 impl Default for PulsarConfig {
@@ -355,6 +359,7 @@ impl PulsarConfig {
             short_vcf: ShortVcfParams::default(),
             fusion: FusionParams::default(),
             splice_screen: SpliceScreenParams::default(),
+            tmp_dir: None,
         }
     }
 
