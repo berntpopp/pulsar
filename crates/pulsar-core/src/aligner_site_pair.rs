@@ -351,7 +351,10 @@ fn tandem_unit(chr: &IndexedChrom, g: usize, k: usize) -> bool {
 }
 
 /// `rd[q..q + k]` equals the reference (or VCF ALT) at `g..g + k`.
-fn read_equals_ref(
+///
+/// Zeroes `n_mask` before calling `diff_dual_chunk` to preserve strict bit-exactness with the
+/// legacy `base_matches_dual` path (which did not check `rd.n_mask`).
+pub(crate) fn read_equals_ref(
     chr: &IndexedChrom,
     rd: &PackedRead2Bit,
     q: usize,
@@ -360,6 +363,10 @@ fn read_equals_ref(
     if q + k > usize::from(rd.len) || g + k > chr.ref_seq.len() {
         return false;
     }
+    let rd = &PackedRead2Bit {
+        n_mask: [0; 3],
+        ..*rd
+    };
     let mut off = 0;
     while off < k {
         let chunk = (k - off).min(64);

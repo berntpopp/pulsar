@@ -602,7 +602,7 @@ pub(crate) fn extend_exon_left(
     r_until: usize,
     g_until: usize,
 ) -> (usize, u8, u8) {
-    if g_until > chr.ref_seq.len() {
+    if g_until > chr.ref_seq.len() || r_until > usize::from(read.len) {
         return (r_until, 0, 0);
     }
     let max_len = r_until.min(g_until);

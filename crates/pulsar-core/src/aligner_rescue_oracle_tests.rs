@@ -3,6 +3,7 @@
 use super::{CoreContext, OVERHANG_XDROP, count_block_edits, extend_exon_left, extend_exon_right};
 use crate::aligner::{IndexContig, IndexSnp, IndexedChrom, VariantSplicedIndex, is_acgt};
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_site_pair::read_equals_ref;
 use crate::aligner_verify::{compute_genomic_diff_words, diff_dual_chunk};
 use crate::seq::PackedRead2Bit;
 use rand::{Rng, SeedableRng};
@@ -244,12 +245,16 @@ fn contig_ends_and_lengths_match_scalar_oracle() {
     let ref_len = chr.ref_seq.len();
     let full_read = PackedRead2Bit::from_ascii(&chr.ref_seq[0..192], &[b'I'; 192]);
 
-    // g_until > ref_seq.len() must return empty (r_until, 0, 0), never clamp.
+    // g_until > ref_seq.len() or r_until > read.len must return empty (r_until, 0, 0), never panic.
     for extra in [1usize, 2, 64, 128] {
         let got = extend_exon_left(chr, &full_read, 100, ref_len + extra);
         let want = scalar_extend_exon_left(chr, &full_read, 100, ref_len + extra);
         assert_eq!(got, (100, 0, 0));
         assert_eq!(got, want);
+        assert_eq!(
+            extend_exon_left(chr, &full_read, 192 + extra, 100),
+            (192 + extra, 0, 0)
+        );
     }
 
     // Contig ends & lengths 0..=192 for extend_exon_{left,right} and count_block_edits.
@@ -301,6 +306,87 @@ fn build_read_pool(chr: &IndexedChrom, rng: &mut ChaCha8Rng, count: usize) -> Ve
         pool.push(PackedRead2Bit::from_ascii(&seq, &qual));
     }
     pool
+}
+
+fn scalar_read_equals_ref(
+    chr: &IndexedChrom,
+    rd: &PackedRead2Bit,
+    q: usize,
+    (g, k): (usize, usize),
+) -> bool {
+    q + k <= usize::from(rd.len)
+        && g + k <= chr.ref_seq.len()
+        && (0..k).all(|i| scalar_base_matches_dual(chr, rd, q + i, g + i).0)
+}
+
+#[test]
+fn read_equals_ref_matches_scalar_oracle_with_n_on_both_strands() {
+    let idx = build_oracle_index();
+    let chr = &idx.chroms[0];
+    let mut seq = chr.ref_seq[240..368].to_vec();
+    // Plant N over an A (fwd match) and over a T (revcomp match -> N revcomp encodes T=(1,1)).
+    let pos_a = seq.iter().position(|&b| b == b'A').unwrap_or(0);
+    let pos_t = seq.iter().position(|&b| b == b'T').unwrap_or(1);
+    let pos_c = seq.iter().position(|&b| b == b'C').unwrap_or(2);
+    seq[pos_a] = b'N';
+    let fwd = PackedRead2Bit::from_ascii(&seq, &[b'I'; 128]);
+    assert!(read_equals_ref(chr, &fwd, 0, (240, 128)));
+    assert_eq!(
+        read_equals_ref(chr, &fwd, 0, (240, 128)),
+        scalar_read_equals_ref(chr, &fwd, 0, (240, 128))
+    );
+
+    // Revcomp strand: N in fwd has 2-bit (0,0), so revcomp flips to (1,1) = T.
+    let mut rc_src = vec![b'A'; 128];
+    for (i, &b) in chr.ref_seq[240..368].iter().enumerate() {
+        rc_src[127 - i] = match b | 0x20 {
+            b'a' => b'T',
+            b'c' => b'G',
+            b'g' => b'C',
+            _ => b'A',
+        };
+    }
+    rc_src[127 - pos_t] = b'N';
+    let rc_read = PackedRead2Bit::from_ascii(&rc_src, &[b'I'; 128]).revcomp();
+    assert!(read_equals_ref(chr, &rc_read, 0, (240, 128)));
+    assert_eq!(
+        read_equals_ref(chr, &rc_read, 0, (240, 128)),
+        scalar_read_equals_ref(chr, &rc_read, 0, (240, 128))
+    );
+
+    // N over C must fail on forward strand, matching scalar oracle.
+    seq[pos_c] = b'N';
+    let fwd_bad = PackedRead2Bit::from_ascii(&seq, &[b'I'; 128]);
+    assert!(!read_equals_ref(chr, &fwd_bad, 0, (240, 128)));
+    assert_eq!(
+        read_equals_ref(chr, &fwd_bad, 0, (240, 128)),
+        scalar_read_equals_ref(chr, &fwd_bad, 0, (240, 128))
+    );
+}
+
+#[test]
+fn read_equals_ref_seeded_sweep_matches_scalar_oracle() {
+    let idx = build_oracle_index();
+    let chr = &idx.chroms[0];
+    let mut rng = ChaCha8Rng::seed_from_u64(0x4193_517E);
+    let pool = build_read_pool(chr, &mut rng, 512);
+    for case in 0..20_000usize {
+        let base = &pool[rng.gen_range(0..pool.len())];
+        let rd = if (case & 1) == 0 {
+            *base
+        } else {
+            base.revcomp()
+        };
+        let m = usize::from(rd.len);
+        let q = rng.gen_range(0..=m);
+        let g = rng.gen_range(0..=chr.ref_seq.len());
+        let k = rng.gen_range(0..=m.saturating_sub(q).min(192));
+        assert_eq!(
+            read_equals_ref(chr, &rd, q, (g, k)),
+            scalar_read_equals_ref(chr, &rd, q, (g, k)),
+            "read_equals_ref case={case} q={q} g={g} k={k}"
+        );
+    }
 }
 
 /// 1,000,000 seeded parity cases comparing `(end, edits, alt)` against the scalar oracle (0 diffs).
