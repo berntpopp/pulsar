@@ -4,6 +4,7 @@
 mod support;
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -356,18 +357,37 @@ fn verify_align_cli_rejects_invalid_flag_combinations(bin: &str, tmp: &Path) {
         .output();
     assert!(bad_both.is_ok_and(|o| !o.status.success()));
 
-    let bad_long_bam = Command::new(bin)
+    let bad_write_bai = Command::new(bin)
+        .args(["align", "--fasta", &ref_fa, "--long", &r1, "--write-bai"])
+        .output();
+    assert!(bad_write_bai.is_ok_and(|o| {
+        !o.status.success()
+            && String::from_utf8_lossy(&o.stderr).contains("--write-bai requires --out-bam")
+    }));
+
+    let long_bam_path = tmp.join("cmd_long.bam");
+    let long_bam = Command::new(bin)
         .args([
             "align",
             "--fasta",
             &ref_fa,
             "--long",
             &r1,
-            "-o",
-            &tmp.join("bad_long.bam").display().to_string(),
+            "--out-bam",
+            &long_bam_path.display().to_string(),
+            "--write-bai",
         ])
         .output();
-    assert!(bad_long_bam.is_ok_and(|o| !o.status.success()));
+    assert!(long_bam.is_ok_and(|o| o.status.success()));
+    let bam_bytes = fs::read(&long_bam_path).unwrap_or_default();
+    assert!(
+        bam_bytes.starts_with(&[0x1f, 0x8b, 0x08, 0x04]) && bam_bytes.get(12..14) == Some(b"BC")
+    );
+    let mut magic = [0u8; 4];
+    let mut dec = flate2::read::MultiGzDecoder::new(bam_bytes.as_slice());
+    assert!(dec.read_exact(&mut magic).is_ok() && &magic == b"BAM\x01");
+    let index_bytes = fs::read(pulsar_io::bai::bai_path(&long_bam_path)).unwrap_or_default();
+    assert!(index_bytes.starts_with(b"BAI\x01"));
 
     let stdout_long = Command::new(bin)
         .args(["align", "--fasta", &ref_fa, "--long", &r1])
