@@ -1,6 +1,7 @@
-//! Contract with `pulsar-sim` (v0.2.8): PULSAR's native tables match the columns `pulsar-sim`
-//! reads (`--out-fraser`, `--out-counts`, `--out-fusions`, `splice-screen`, `outrider`), and
-//! `pulsar-sim v0.2.8` scores them directly alongside its stratified `ScoreReport` schema.
+//! Contract with `pulsar-sim` (v0.2.9, commit `48b8a02feba599208a2872ad484c1d4737b08feb`): PULSAR's
+//! native tables match the columns `pulsar-sim` reads (`--out-fraser`, `--out-counts`,
+//! `--out-fusions`, `splice-screen`, `outrider`), and `pulsar-sim v0.2.9` scores them directly
+//! alongside its stratified `ScoreReport` schema.
 
 use std::fs;
 use std::io;
@@ -9,7 +10,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const SIM_VERSION: &str = "0.2.8";
+/// Pinned `pulsar-sim` release (commit `48b8a02feba599208a2872ad484c1d4737b08feb`).
+const SIM_VERSION: &str = "0.2.9";
 
 /// Columns of `align --out-fraser` read by `score-junction-counts` and `score-outliers`.
 const FRASER: [&str; 7] = [
@@ -130,7 +132,7 @@ fn cohort_specs(path: &Path, n: usize) -> Vec<String> {
 }
 
 #[test]
-fn pulsar_tables_have_the_columns_pulsar_sim_v028_reads() -> io::Result<()> {
+fn pulsar_tables_have_the_columns_pulsar_sim_v029_reads() -> io::Result<()> {
     let golden = repo_root().join("fixtures/golden");
     let tmp = std::env::temp_dir().join(format!("pulsar_sim_contract_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -193,10 +195,10 @@ fn pulsar_tables_have_the_columns_pulsar_sim_v028_reads() -> io::Result<()> {
     Ok(())
 }
 
-/// With a `pulsar-sim` checkout at hand, verify it is `v0.2.8` and references every pinned column
+/// With a `pulsar-sim` checkout at hand, verify it is `v0.2.9` and references every pinned column
 /// and stratified bucket key. Set `PULSAR_REQUIRE_SIM=1` to fail when no checkout is present.
 #[test]
-fn pulsar_sim_v028_checkout_still_reads_the_pinned_columns() -> io::Result<()> {
+fn pulsar_sim_v029_checkout_still_reads_the_pinned_columns() -> io::Result<()> {
     let sim = sim_dir();
     let score_src = sim.join("crates/sim-score/src");
     if !score_src.exists() {
@@ -387,10 +389,10 @@ fn check_stratified_score_report(bin: &Path, tmp: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// End-to-end contract against a built `pulsar-sim v0.2.8` binary (`PULSAR_SIM_BIN` or
+/// End-to-end contract against a built `pulsar-sim v0.2.9` binary (`PULSAR_SIM_BIN` or
 /// `<PULSAR_SIM_DIR>/target/{release,debug}/pulsar-sim`). Fails if `PULSAR_REQUIRE_SIM=1` and absent.
 #[test]
-fn pulsar_sim_v028_binary_scores_native_pulsar_tables_and_stratified_report() -> io::Result<()> {
+fn pulsar_sim_v029_binary_scores_native_pulsar_tables_and_stratified_report() -> io::Result<()> {
     let Some(bin) = sim_bin() else {
         assert!(
             !require_sim(),
@@ -408,7 +410,7 @@ fn pulsar_sim_v028_binary_scores_native_pulsar_tables_and_stratified_report() ->
         "expected pulsar-sim {SIM_VERSION}, got '{ver_str}'"
     );
 
-    let tmp = std::env::temp_dir().join(format!("pulsar_sim_v028_bin_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("pulsar_sim_v029_bin_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
     check_score_fusions_tolerance_zero(&bin, &tmp)?;
