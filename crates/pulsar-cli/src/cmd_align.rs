@@ -47,6 +47,17 @@ pub(crate) fn map_file_err(path: &Path, source: io::Error) -> EvalError {
 pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
     let started_unix = current_unix_secs();
     let t0 = Instant::now();
+    let mut inputs: Vec<&Path> = vec![opts.fasta.as_path()];
+    inputs.extend(opts.gtf.as_deref());
+    inputs.extend(opts.vcf.as_deref());
+    let workers = if opts.threads == 0 {
+        inputs.len()
+    } else {
+        opts.threads.div_ceil(4).clamp(1, 4)
+    };
+    let pre_digests = (!is_device_path(&opts.output))
+        .then(|| spawn_input_digests(&inputs, workers))
+        .flatten();
     run_with_threads(opts.threads, || {
         let cfg = PulsarConfig {
             threads: pulsar_core::index::rayon::current_num_threads(),
@@ -57,25 +68,28 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             opts.gtf.as_deref(),
             opts.vcf.as_deref().map(|p| (p, opts.vcf_sample.as_deref())),
             None,
-            (opts.primary_only, opts.low_mem, false),
+            (opts.primary_only, opts.low_mem, true),
         )?;
         create_parents([opts.output.as_path()])?;
-        pulsar_eval::save_spliced_index_pidx(
+        let out_digest = pulsar_eval::save_spliced_index_pidx_hashed(
             &opts.output,
             &loaded.index,
             opts.gtf.as_deref(),
             &loaded.q_txs,
         )
         .map_err(|e| map_file_err(&opts.output, e))?;
-        let mut inputs: Vec<&Path> = vec![opts.fasta.as_path()];
-        inputs.extend(opts.gtf.as_deref());
-        inputs.extend(opts.vcf.as_deref());
+        let wall_s = t0.elapsed().as_secs_f64();
+        let in_pre = pre_digests.and_then(|h| h.join().ok()).unwrap_or_default();
+        let out_pre: Vec<DigestEntry> = out_digest
+            .and_then(|d| written_digest_entry(&opts.output, d))
+            .into_iter()
+            .collect();
         write_provenance_sidecars_with_io::<&Path, &Path>(
             &opts.output,
-            (&inputs, &[], (&[], &[])),
+            (&inputs, &[], (&in_pre, &out_pre)),
             "index",
             &cfg,
-            (started_unix, t0.elapsed().as_secs_f64(), 0),
+            (started_unix, wall_s, 0),
         )
         .map_err(|e| map_file_err(&opts.output, e))?;
         Ok(())
@@ -346,6 +360,47 @@ mod tests {
             fs::read_to_string(&out_fraser)?.contains("\tu_donor\tu_acceptor\tn_split_ambiguous\n")
         );
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn execute_index_streams_sha256_and_prehashes_inputs_into_provenance() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pulsar_idx_prov_{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let (fa, gtf, out) = (dir.join("ref.fa"), dir.join("g.gtf"), dir.join("ref.pidx"));
+        let seq = "ACGTTGCAAGCCGGTTAATTCCGGCTAGCTGATCGATCGAGGCCAATT".repeat(8);
+        fs::write(&fa, format!(">chr1\n{seq}\n"))?;
+        fs::write(
+            &gtf,
+            "chr1\t.\texon\t1\t120\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\t.\texon\t201\t320\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )?;
+        let opts = IndexOpts {
+            fasta: fa.clone(),
+            gtf: Some(gtf.clone()),
+            vcf: None,
+            vcf_sample: None,
+            output: out.clone(),
+            threads: 2,
+            primary_only: false,
+            low_mem: false,
+        };
+        execute_index(&opts).map_err(io::Error::other)?;
+        let pidx_bytes = fs::read(&out)?;
+        let prov: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("ref.pidx.prov.json"))?)
+                .map_err(io::Error::other)?;
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            prov["outputs"][0]["sha256"].as_str(),
+            Some(pulsar_core::config::sha256_hex(&pidx_bytes).as_str())
+        );
+        assert_eq!(
+            prov["outputs"][0]["bytes"].as_u64(),
+            Some(pidx_bytes.len() as u64)
+        );
+        assert!(prov["digest_s"].as_f64().is_some_and(|d| d < 1.0));
+        assert_eq!(prov["inputs"].as_array().map_or(0, Vec::len), 2);
         Ok(())
     }
 }

@@ -14,7 +14,7 @@ pub use pulsar_io::fastq::{
 };
 use pulsar_io::ga4gh::{append_sq_curies_meta, format_sam_header_with_rg_and_cl};
 use pulsar_io::gtf::encode_quant_transcripts_meta;
-use pulsar_io::hugepage::{PidxFile, write_pidx_with_planes};
+use pulsar_io::hugepage::{PidxFile, write_pidx_with_chroms};
 use pulsar_io::partial_file::OutputFile;
 use pulsar_io::pidx_meta::{
     FileId, IndexSources, append_index_sources, contig_ids, file_id, variants_id,
@@ -184,7 +184,30 @@ pub fn save_spliced_index_pidx(
     gtf_p: Option<&Path>,
     q_txs: &[QuantTranscript],
 ) -> std::io::Result<()> {
-    let planes: Vec<_> = index.chroms.iter().map(|c| &c.blocks).collect();
+    save_spliced_index_pidx_inner(pidx_p, index, gtf_p, q_txs, false).map(drop)
+}
+
+/// Like [`save_spliced_index_pidx`], additionally hashing the `.pidx` stream as it is written so
+/// provenance sidecars avoid a second multi-GB read.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if reading the GTF or writing the `.pidx` file fails.
+pub fn save_spliced_index_pidx_hashed(
+    pidx_p: &Path,
+    index: &VariantSplicedIndex,
+    gtf_p: Option<&Path>,
+    q_txs: &[QuantTranscript],
+) -> std::io::Result<Option<(String, u64)>> {
+    save_spliced_index_pidx_inner(pidx_p, index, gtf_p, q_txs, true)
+}
+
+fn save_spliced_index_pidx_inner(
+    pidx_p: &Path,
+    index: &VariantSplicedIndex,
+    gtf_p: Option<&Path>,
+    q_txs: &[QuantTranscript],
+    hash: bool,
+) -> std::io::Result<Option<(String, u64)>> {
     let counts = (index.total_seeds as u64, index.virtual_windows.len() as u64);
     let mut meta = if q_txs.is_empty() {
         Vec::new()
@@ -202,7 +225,13 @@ pub fn save_spliced_index_pidx(
     append_index_sources(&mut meta, &sources)?;
     // Hash each contig once here so `align` does not re-digest the genome for `@SQ DS:` (#371).
     append_sq_curies_meta(&mut meta, &index.chroms);
-    write_pidx_with_planes(pidx_p, index.hash_index.as_view(), &planes, counts, &meta)
+    write_pidx_with_chroms(
+        pidx_p,
+        index.hash_index.as_view(),
+        &index.chroms,
+        counts,
+        (&meta, hash),
+    )
 }
 
 fn load_index_from_pidx(
@@ -368,7 +397,69 @@ mod sq_curie_tests {
     fn write_legacy(pidx: &Path, built: &VariantSplicedIndex, meta: &[u8]) -> std::io::Result<()> {
         let planes: Vec<_> = built.chroms.iter().map(|c| &c.blocks).collect();
         let counts = (built.total_seeds as u64, built.virtual_windows.len() as u64);
-        write_pidx_with_planes(pidx, built.hash_index.as_view(), &planes, counts, meta)
+        pulsar_io::hugepage::write_pidx_with_planes(
+            pidx,
+            built.hash_index.as_view(),
+            &planes,
+            counts,
+            meta,
+        )
+    }
+
+    #[test]
+    fn skip_blocks_hashed_pidx_is_byte_identical_to_full_pidx() -> Result<(), EvalError> {
+        let (dir, fa, pidx_full) = fixture("skip_blk");
+        let gtf = write(&dir, "a.gtf", TWO_EXONS);
+        let ref_c1 = read_fasta(&fa).unwrap_or_default()[0].seq.clone();
+        let alt1 = if ref_c1[19] == b'A' { 'C' } else { 'A' };
+        let tri_first = if ref_c1[299] == b'G' { 'T' } else { 'G' };
+        let tri_second = if ref_c1[299] == b'C' { 'A' } else { 'C' };
+        let vcf = write(
+            &dir,
+            "s.vcf",
+            &format!(
+                "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                 chr1\t20\t.\t{}\t{alt1}\t60\tPASS\t.\tGT\t0/1\n\
+                 chr1\t300\t.\t{}\t{tri_first},{tri_second}\t60\tPASS\t.\tGT\t1/2\n",
+                char::from(ref_c1[19]),
+                char::from(ref_c1[299]),
+            ),
+        );
+        let full = load_or_build_spliced_index_with_vcf_sample(
+            &fa,
+            Some(&gtf),
+            Some((&vcf, None)),
+            None,
+            (false, false, false),
+        )?;
+        let skipped = load_or_build_spliced_index_with_vcf_sample(
+            &fa,
+            Some(&gtf),
+            Some((&vcf, None)),
+            None,
+            (false, false, true),
+        )?;
+        assert!(skipped.index.chroms.iter().all(|c| c.blocks.is_empty()));
+        let pidx_skip = dir.join("skip.pidx");
+        assert!(save_spliced_index_pidx(&pidx_full, &full.index, Some(&gtf), &full.q_txs).is_ok());
+        let digest =
+            save_spliced_index_pidx_hashed(&pidx_skip, &skipped.index, Some(&gtf), &skipped.q_txs)
+                .ok()
+                .flatten();
+        let (b_full, b_skip) = (
+            std::fs::read(&pidx_full).unwrap_or_default(),
+            std::fs::read(&pidx_skip).unwrap_or_default(),
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(b_skip, b_full);
+        assert_eq!(
+            digest,
+            Some((
+                pulsar_core::config::sha256_hex(&b_skip),
+                b_skip.len() as u64
+            ))
+        );
+        Ok(())
     }
 
     fn load_err(r: Result<LoadedSplicedIndex, EvalError>) -> String {

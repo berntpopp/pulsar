@@ -609,9 +609,13 @@ fn build_chrom_blocks(
         return ChromPlanes::default();
     }
     let n_blk = ref_seq.len().div_ceil(128);
-    let mut blocks = pre
-        .filter(|p| p.len() == n_blk)
-        .unwrap_or_else(|| ChromPlanes::encode(ref_seq, ref_seq));
+    let mut blocks = pre.filter(|p| p.len() == n_blk).unwrap_or_else(|| {
+        if alt_bases.is_empty() && alt2.is_empty() {
+            ChromPlanes::encode_ref_only(ref_seq)
+        } else {
+            ChromPlanes::encode_dual_from_ref(ref_seq)
+        }
+    });
     for &(p, ab) in alt_bases {
         blocks.set_alt_base(p as usize, ab);
     }
@@ -710,49 +714,57 @@ fn populate_annotated_junction_tables(chroms: &mut [IndexedChrom], txs: &[IndexT
 
 type RawSeed = (u64, u8, u32, bool);
 
+#[derive(Copy, Clone)]
+enum SeedBatch {
+    Genomic { cid: usize, bi: usize },
+    Vwin(usize),
+}
+
 fn map_seed_batches<T: Send>(
     chroms: &[IndexedChrom],
     windows: &[VirtualTranscriptWindow],
     exons_by_chr: &[Vec<(u32, u32)>],
     f: impl Fn(&[RawSeed]) -> T + Sync,
 ) -> Vec<T> {
-    let mut out = Vec::new();
+    let mut batches = Vec::new();
     for (cid, chr) in chroms
         .iter()
         .enumerate()
         .filter(|(_, c)| c.ref_seq.len() >= SYNCMER_K)
     {
-        let exons = exons_by_chr.get(cid).map(Vec::as_slice);
-        let max_s = chr.ref_seq.len() - SYNCMER_K + 1;
-        let n_slabs = max_s.div_ceil(GENOMIC_SLAB_STRIDE);
-        let batch: Vec<T> = (0..n_slabs.div_ceil(64))
-            .into_par_iter()
-            .map(|bi| {
+        let n_slabs = (chr.ref_seq.len() - SYNCMER_K + 1).div_ceil(GENOMIC_SLAB_STRIDE);
+        batches.extend((0..n_slabs.div_ceil(64)).map(|bi| SeedBatch::Genomic { cid, bi }));
+    }
+    batches.extend((0..windows.len().div_ceil(4_096)).map(SeedBatch::Vwin));
+    batches
+        .par_iter()
+        .with_max_len(1)
+        .map(|&batch| match batch {
+            SeedBatch::Genomic { cid, bi } => {
+                let chr = &chroms[cid];
+                let exons = exons_by_chr.get(cid).map(Vec::as_slice);
+                let max_s = chr.ref_seq.len() - SYNCMER_K + 1;
+                let n_slabs = max_s.div_ceil(GENOMIC_SLAB_STRIDE);
                 let (s0, s1) = (bi * 64, ((bi + 1) * 64).min(n_slabs));
                 let mut raw = Vec::with_capacity((s1 - s0) * (GENOMIC_SLAB_STRIDE >> 2));
                 for si in s0..s1 {
                     extract_slab_seeds_into(chr, si * GENOMIC_SLAB_STRIDE, max_s, exons, &mut raw);
                 }
                 f(&raw)
-            })
-            .collect();
-        out.extend(batch);
-    }
-    let vwin: Vec<T> = windows
-        .par_chunks(4_096)
-        .enumerate()
-        .map(|(ci, ch)| {
-            let (mut raw, mut sync_buf) = (Vec::with_capacity(ch.len() * 6), Vec::new());
-            for (off, win) in ch.iter().enumerate() {
-                if let Ok(win_id) = u32::try_from(ci * 4_096 + off) {
-                    collect_single_window_seeds(win, win_id, &mut sync_buf, &mut raw);
-                }
             }
-            f(&raw)
+            SeedBatch::Vwin(ci) => {
+                let start = ci * 4_096;
+                let ch = &windows[start..(start + 4_096).min(windows.len())];
+                let (mut raw, mut sync_buf) = (Vec::with_capacity(ch.len() * 6), Vec::new());
+                for (off, win) in ch.iter().enumerate() {
+                    if let Ok(win_id) = u32::try_from(start + off) {
+                        collect_single_window_seeds(win, win_id, &mut sync_buf, &mut raw);
+                    }
+                }
+                f(&raw)
+            }
         })
-        .collect();
-    out.extend(vwin);
-    out
+        .collect()
 }
 
 fn extract_slab_seeds_into(

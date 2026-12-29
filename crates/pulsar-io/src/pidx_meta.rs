@@ -11,7 +11,10 @@ use std::path::Path;
 
 use flate2::Crc;
 use pulsar_core::aligner::IndexedChrom;
+use pulsar_core::index::RefAltCacheBlock;
 use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::index::zerocopy::IntoBytes;
+use pulsar_core::ref_planes::{ChromPlanes, encode_blocks_range};
 
 use crate::fasta::ContigView;
 use crate::partial_file::OutputFile;
@@ -90,6 +93,73 @@ pub(crate) fn crc_par(bytes: &[u8]) -> Crc {
             crc
         })
         .reduce(Crc::new, crc_concat)
+}
+
+/// Parallel CRC-32 of `bytes` followed by `pad` (`<= 64`) zero padding bytes.
+pub(crate) fn crc_par_padded(bytes: &[u8], pad: usize) -> Crc {
+    let mut crc = crc_par(bytes);
+    if pad > 0 {
+        crc.update(&[0u8; 64][..pad]);
+    }
+    crc
+}
+
+/// Write `bytes` to `out` while computing their parallel CRC-32 and combining it into `crc`.
+pub(crate) fn write_bytes_crc_par(out: &mut OutputFile, bytes: &[u8], crc: Crc) -> io::Result<Crc> {
+    let (res, part) = pulsar_core::index::rayon::join(|| out.write_all(bytes), || crc_par(bytes));
+    res?;
+    Ok(crc_concat(crc, part))
+}
+
+/// Stream one [`ChromPlanes`] in 4 MiB chunks to `out`, updating `crc` with parallel CRC-32.
+pub(crate) fn write_planes_chunked(
+    out: &mut OutputFile,
+    planes: &ChromPlanes,
+    mut crc: Crc,
+    scratch: &mut Vec<RefAltCacheBlock>,
+) -> io::Result<Crc> {
+    const PIECE: usize = 1 << 16;
+    match planes {
+        ChromPlanes::Dual(v) => write_bytes_crc_par(out, v.as_bytes(), crc),
+        ChromPlanes::RefOnly(refs) => {
+            for chunk in refs.chunks(PIECE) {
+                scratch.clear();
+                scratch.extend(chunk.iter().map(|r| r.to_dual()));
+                crc = write_bytes_crc_par(out, scratch.as_bytes(), crc)?;
+            }
+            Ok(crc)
+        }
+    }
+}
+
+/// Stream every chromosome's 64 B [`RefAltCacheBlock`]s in 4 MiB chunks (`65,536` blocks) to `out`,
+/// returning their combined CRC-32. Contigs whose `blocks` were skipped (`skip_blocks = true`) are
+/// encoded on the fly from `ref_seq`/`alt_bases`/`alt2_bases` without materializing full planes.
+pub(crate) fn write_chrom_blocks_4m(
+    out: &mut OutputFile,
+    chroms: &[IndexedChrom],
+) -> io::Result<Crc> {
+    const PIECE: usize = 1 << 16;
+    let (mut crc, mut scratch) = (Crc::new(), Vec::<RefAltCacheBlock>::new());
+    for chr in chroms {
+        let n_blk = chr.ref_seq.len().div_ceil(128);
+        if chr.blocks.len() == n_blk {
+            crc = write_planes_chunked(out, &chr.blocks, crc, &mut scratch)?;
+            continue;
+        }
+        for start in (0..n_blk).step_by(PIECE) {
+            let len = PIECE.min(n_blk - start);
+            scratch.resize(len, RefAltCacheBlock::ZERO);
+            encode_blocks_range(
+                &chr.ref_seq,
+                [&chr.alt_bases, &chr.alt2_bases],
+                start,
+                &mut scratch,
+            );
+            crc = write_bytes_crc_par(out, scratch.as_bytes(), crc)?;
+        }
+    }
+    Ok(crc)
 }
 
 /// The CRC of `a`'s bytes followed by `b`'s.
@@ -188,19 +258,15 @@ pub(crate) fn check_crc(stored: Option<u32>, got: &Crc, part: &str) -> io::Resul
     ))
 }
 
-/// A writer that keeps the CRC of what was written since it was last taken.
-pub(crate) struct CrcWriter {
-    pub(crate) out: OutputFile,
+/// A writer that keeps the CRC of what was written to it.
+#[cfg(test)]
+pub(crate) struct CrcWriter<'a> {
+    pub(crate) out: &'a mut OutputFile,
     pub(crate) crc: Crc,
 }
 
-impl CrcWriter {
-    pub(crate) fn take_crc(&mut self) -> u32 {
-        std::mem::take(&mut self.crc).sum()
-    }
-}
-
-impl Write for CrcWriter {
+#[cfg(test)]
+impl Write for CrcWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.out.write(buf)?;
         self.crc.update(&buf[..n]);
@@ -352,6 +418,12 @@ mod tests {
         let mut want = Crc::new();
         want.update(&bytes);
         assert_eq!(crc_par(&bytes).sum(), want.sum());
+        for pad in [0usize, 1, 7, 63] {
+            let mut padded = Crc::new();
+            padded.update(&bytes);
+            padded.update(&[0u8; 64][..pad]);
+            assert_eq!(crc_par_padded(&bytes, pad).sum(), padded.sum(), "pad {pad}");
+        }
         let p = std::env::temp_dir().join(format!("pulsar_crc_{}", std::process::id()));
         std::fs::write(&p, &bytes)?;
         assert_eq!(file_id(&p)?, Some((bytes.len() as u64, want.sum())));
@@ -359,5 +431,52 @@ mod tests {
         assert_eq!(file_id(&p)?, Some((0, 0)));
         assert_eq!(file_id(Path::new("/dev/null"))?, None);
         std::fs::remove_file(&p)
+    }
+
+    #[test]
+    fn chrom_blocks_4m_streams_skipped_blocks_across_chunk_boundary() -> io::Result<()> {
+        const BP_BOUNDARY: u32 = (1 << 16) * 128; // 8,388,608 bp = 4 MiB block chunk boundary
+        let seq = b"ACGTN".repeat((BP_BOUNDARY as usize).div_ceil(5) + 40);
+        let alt = vec![(0, b'C'), (BP_BOUNDARY - 1, b'G'), (BP_BOUNDARY, b'T')];
+        let alt2 = vec![(BP_BOUNDARY - 1, b'A'), (BP_BOUNDARY + 5, b'C')];
+        let mut built = ChromPlanes::encode_dual_from_ref(&seq);
+        for &(p, b) in &alt {
+            built.set_alt_base(p as usize, b);
+        }
+        for &(p, b) in &alt2 {
+            built.set_ref_base(p as usize, b);
+        }
+        let populated = IndexedChrom {
+            ref_seq: seq.clone(),
+            alt_bases: alt.clone(),
+            alt2_bases: alt2.clone(),
+            blocks: built,
+            ..IndexedChrom::default()
+        };
+        let skipped = IndexedChrom {
+            ref_seq: seq,
+            alt_bases: alt,
+            alt2_bases: alt2,
+            blocks: ChromPlanes::default(),
+            ..IndexedChrom::default()
+        };
+        let pid = std::process::id();
+        let (p_pop, p_skip) = (
+            std::env::temp_dir().join(format!("pulsar_4m_pop_{pid}.bin")),
+            std::env::temp_dir().join(format!("pulsar_4m_skip_{pid}.bin")),
+        );
+        let (mut f_pop, mut f_skip) = (
+            OutputFile::create(&p_pop, false)?,
+            OutputFile::create(&p_skip, false)?,
+        );
+        let c_pop = write_chrom_blocks_4m(&mut f_pop, &[populated])?;
+        let c_skip = write_chrom_blocks_4m(&mut f_skip, &[skipped])?;
+        f_pop.finish()?;
+        f_skip.finish()?;
+        let (b_pop, b_skip) = (std::fs::read(&p_pop)?, std::fs::read(&p_skip)?);
+        let _ = (std::fs::remove_file(&p_pop), std::fs::remove_file(&p_skip));
+        assert_eq!(c_skip.sum(), c_pop.sum());
+        assert_eq!(b_skip, b_pop);
+        Ok(())
     }
 }

@@ -3,7 +3,73 @@
 //! Same values as a `Vec<RefAltCacheBlock>`, but a chromosome without VCF ALT bases stores 32 B
 //! instead of 64 B per 128 bp (`0.78 GB` instead of `1.55 GB` for `GRCh38`).
 
+use rayon::prelude::*;
+
 use crate::index::RefAltCacheBlock;
+
+#[inline]
+const fn ascii_to_2bit(b: u8) -> (u64, u64) {
+    match b | 0x20 {
+        b'c' => (1, 0),
+        b'g' => (0, 1),
+        b't' | b'u' => (1, 1),
+        _ => (0, 0),
+    }
+}
+
+#[inline]
+fn encode_planes128(chunk: &[u8]) -> Planes128 {
+    let mut p = Planes128::default();
+    for (sub, &rb) in chunk.iter().enumerate() {
+        let ((rl, rh), w, bit) = (ascii_to_2bit(rb), sub >> 6, sub & 63);
+        (p.lo[w], p.hi[w]) = (p.lo[w] | (rl << bit), p.hi[w] | (rh << bit));
+    }
+    p
+}
+
+fn fill_planes_par<T: Send>(
+    ref_seq: &[u8],
+    start_blk: usize,
+    dst: &mut [T],
+    to: impl Fn(Planes128) -> T + Sync,
+) {
+    dst.par_chunks_mut(1_024).enumerate().for_each(|(cid, ch)| {
+        for (off, slot) in ch.iter_mut().enumerate() {
+            let bp = (start_blk + cid * 1_024 + off) * 128;
+            let end = (bp + 128).min(ref_seq.len());
+            *slot = to(encode_planes128(ref_seq.get(bp..end).unwrap_or_default()));
+        }
+    });
+}
+
+#[inline]
+fn set_alt_base_slice(blocks: &mut [RefAltCacheBlock], bp_offset: usize, base: u8) {
+    if let Some(dst) = blocks.get_mut(bp_offset >> 7) {
+        let ((al, ah), w, bit) = (ascii_to_2bit(base), (bp_offset & 127) >> 6, bp_offset & 63);
+        dst.alt_lo[w] = (dst.alt_lo[w] & !(1u64 << bit)) | (al << bit);
+        dst.alt_hi[w] = (dst.alt_hi[w] & !(1u64 << bit)) | (ah << bit);
+    }
+}
+
+/// Encode `ref_seq` blocks `start_blk..start_blk + dst.len()` (128 bp/block) into `dst`, overlaying
+/// sorted `[alt_bases, alt2_bases]` patches; bit-identical to `ChromPlanes::to_blocks`.
+pub fn encode_blocks_range(
+    ref_seq: &[u8],
+    patches: [&[(u32, u8)]; 2],
+    start_blk: usize,
+    dst: &mut [RefAltCacheBlock],
+) {
+    fill_planes_par(ref_seq, start_blk, dst, Planes128::to_dual);
+    let (lo, hi) = (start_blk * 128, (start_blk + dst.len()) * 128);
+    let mut apply = |list: &[(u32, u8)], f: fn(&mut [RefAltCacheBlock], usize, u8)| {
+        let i0 = list.partition_point(|&(p, _)| (p as usize) < lo);
+        for &(p, b) in list[i0..].iter().take_while(|&&(p, _)| (p as usize) < hi) {
+            f(dst, (p as usize) - lo, b);
+        }
+    };
+    apply(patches[0], set_alt_base_slice);
+    apply(patches[1], RefAltCacheBlock::set_ref_base);
+}
 
 /// 2-bit bitplanes (`lo`, `hi`) of one allele over 128 bp.
 #[repr(C, align(32))]
@@ -93,6 +159,22 @@ impl ChromPlanes {
         }
     }
 
+    /// Encode a `REF`-only ASCII sequence directly into 32 B [`Planes128`] blocks without a 64 B copy.
+    #[must_use]
+    pub fn encode_ref_only(ref_seq: &[u8]) -> Self {
+        let mut out = vec![Planes128::default(); ref_seq.len().div_ceil(128)];
+        fill_planes_par(ref_seq, 0, &mut out, |p| p);
+        Self::RefOnly(out)
+    }
+
+    /// Encode a `REF` sequence directly into 64 B dual blocks (`ALT = REF`) for sparse ALT patching.
+    #[must_use]
+    pub fn encode_dual_from_ref(ref_seq: &[u8]) -> Self {
+        let mut out = vec![RefAltCacheBlock::ZERO; ref_seq.len().div_ceil(128)];
+        fill_planes_par(ref_seq, 0, &mut out, Planes128::to_dual);
+        Self::Dual(out)
+    }
+
     /// Switch to the dual 64 B representation (`ALT = REF` for the existing blocks).
     fn make_dual(&mut self) {
         if let Self::RefOnly(refs) = self {
@@ -112,7 +194,7 @@ impl ChromPlanes {
         }
     }
 
-    /// `true` iff there are no blocks.
+    /// Return `true` iff `self` has no blocks.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -171,18 +253,8 @@ impl ChromPlanes {
         if bp_offset >> 7 < self.len() {
             self.make_dual();
         }
-        if let Self::Dual(v) = self
-            && let Some(dst) = v.get_mut(bp_offset >> 7)
-        {
-            let (w, bit) = ((bp_offset & 127) >> 6, bp_offset & 63);
-            let (al, ah) = match base {
-                b'C' | b'c' => (1u64, 0u64),
-                b'G' | b'g' => (0, 1),
-                b'T' | b't' | b'U' | b'u' => (1, 1),
-                _ => (0, 0),
-            };
-            dst.alt_lo[w] = (dst.alt_lo[w] & !(1u64 << bit)) | (al << bit);
-            dst.alt_hi[w] = (dst.alt_hi[w] & !(1u64 << bit)) | (ah << bit);
+        if let Self::Dual(v) = self {
+            set_alt_base_slice(v, bp_offset, base);
         }
     }
 
@@ -440,6 +512,37 @@ mod tests {
         let mut a = r.clone();
         (a[300], a[777]) = (b'T', b'G');
         (r, a)
+    }
+
+    #[test]
+    fn direct_encoders_and_range_match_encode_across_lengths_and_alleles() {
+        let (r, _) = seqs();
+        for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 1_000] {
+            let s = &r[..len];
+            let ro = ChromPlanes::encode_ref_only(s);
+            let du = ChromPlanes::encode_dual_from_ref(s);
+            assert!(matches!(ro, ChromPlanes::RefOnly(_)) && matches!(du, ChromPlanes::Dual(_)));
+            assert_eq!(ro, ChromPlanes::encode(s, s));
+            assert_eq!(du.to_blocks(), ro.to_blocks());
+        }
+        let alt = [(0u32, b'C'), (127, b'T'), (128, b'G'), (777, b'A')];
+        let alt2 = [(127u32, b'G'), (300, b'C'), (999, b'T')];
+        let mut want = ChromPlanes::encode(&r, &r);
+        for &(p, b) in &alt {
+            want.set_alt_base(p as usize, b);
+        }
+        for &(p, b) in &alt2 {
+            want.set_ref_base(p as usize, b);
+        }
+        let want = want.to_blocks();
+        for step in [1usize, 3, want.len()] {
+            let mut got = vec![RefAltCacheBlock::ZERO; want.len()];
+            for start in (0..want.len()).step_by(step) {
+                let end = (start + step).min(want.len());
+                super::encode_blocks_range(&r, [&alt, &alt2], start, &mut got[start..end]);
+            }
+            assert_eq!(got, want, "step {step}");
+        }
     }
 
     #[test]

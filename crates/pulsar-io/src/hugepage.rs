@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use flate2::Crc;
+use pulsar_core::aligner::IndexedChrom;
 use pulsar_core::index::rayon::prelude::*;
 pub use pulsar_core::index::{PIDX_MAGIC, PIDX_MAGIC_V2, PidxHeader};
 use pulsar_core::index::{
@@ -21,8 +22,11 @@ use pulsar_core::index_dense::{DenseHashIndex, DenseHashIndexView, validate_dens
 use pulsar_core::ref_planes::ChromPlanes;
 
 use crate::partial_file::OutputFile;
+#[cfg(test)]
+use crate::pidx_meta::CrcWriter;
 use crate::pidx_meta::{
-    CHECKSUM_LEN, CRC_PIECE, Checksums, CrcWriter, HAS_CHECKSUMS, check_crc, crc_concat,
+    CHECKSUM_LEN, CRC_PIECE, Checksums, HAS_CHECKSUMS, check_crc, crc_concat, crc_par_padded,
+    write_bytes_crc_par, write_chrom_blocks_4m, write_planes_chunked,
 };
 use crate::retry_io::retry_read_exact_at;
 
@@ -206,11 +210,12 @@ pub fn write_pidx_with_meta(
     meta: &[u8],
 ) -> io::Result<()> {
     let n: u64 = block_slices.iter().map(|s| s.len() as u64).sum();
-    write_pidx_v3(path, index, (n, counts.0, counts.1), meta, |w| {
+    write_pidx_v3(path, index, (n, counts.0, counts.1), (meta, false), |out| {
         block_slices
             .iter()
-            .try_for_each(|s| w.write_all(s.as_bytes()))
+            .try_fold(Crc::new(), |c, s| write_bytes_crc_par(out, s.as_bytes(), c))
     })
+    .map(drop)
 }
 
 /// Write a v3 `.pidx` streaming `ChromPlanes` directly (no 1.55 GiB full-genome `RefAltCacheBlock`
@@ -223,21 +228,30 @@ pub fn write_pidx_with_planes(
     meta: &[u8],
 ) -> io::Result<()> {
     let n: u64 = planes.iter().map(|p| p.len() as u64).sum();
-    write_pidx_v3(path, index, (n, counts.0, counts.1), meta, |wtr| {
+    write_pidx_v3(path, index, (n, counts.0, counts.1), (meta, false), |out| {
         let mut scratch = Vec::new();
-        for p in planes {
-            match p {
-                ChromPlanes::Dual(v) => wtr.write_all(v.as_bytes())?,
-                ChromPlanes::RefOnly(refs) => {
-                    for chunk in refs.chunks(1 << 16) {
-                        scratch.clear();
-                        scratch.extend(chunk.iter().map(|r| r.to_dual()));
-                        wtr.write_all(scratch.as_bytes())?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        planes.iter().try_fold(Crc::new(), |c, p| {
+            write_planes_chunked(out, p, c, &mut scratch)
+        })
+    })
+    .map(drop)
+}
+
+/// Write a v3 `.pidx` streaming `chroms`' 64 B reference blocks in 4 MiB chunks (encoding on the
+/// fly when `chrom.blocks` were skipped), returning `(sha256_hex, bytes)` when `hash` is set.
+pub fn write_pidx_with_chroms(
+    path: &Path,
+    index: DenseHashIndexView<'_>,
+    chroms: &[IndexedChrom],
+    counts: (u64, u64),
+    (meta, hash): (&[u8], bool),
+) -> io::Result<Option<(String, u64)>> {
+    let n: u64 = chroms
+        .iter()
+        .map(|c| c.ref_seq.len().div_ceil(128) as u64)
+        .sum();
+    write_pidx_v3(path, index, (n, counts.0, counts.1), (meta, hash), |out| {
+        write_chrom_blocks_4m(out, chroms)
     })
 }
 
@@ -245,27 +259,46 @@ fn write_pidx_v3(
     path: &Path,
     index: DenseHashIndexView<'_>,
     counts: (u64, u64, u64),
-    meta: &[u8],
-    write_blocks: impl FnOnce(&mut CrcWriter) -> io::Result<()>,
-) -> io::Result<()> {
+    meta_hash: (&[u8], bool),
+    write_blocks: impl FnOnce(&mut OutputFile) -> io::Result<Crc>,
+) -> io::Result<Option<(String, u64)>> {
     let tables = [index.offsets.as_bytes(), index.records.as_bytes()];
     let hash = (
         PIDX_MAGIC,
         index.num_buckets() as u64,
         index.records.len() as u64,
     );
-    write_pidx_stream(path, (hash, &tables), counts, meta, write_blocks)
+    write_pidx_stream_inner(path, (hash, &tables), counts, meta_hash, write_blocks)
 }
 
 type PidxHashTables<'a> = (([u8; 8], u64, u64), &'a [&'a [u8]]);
 
+#[cfg(test)]
 fn write_pidx_stream(
+    path: &Path,
+    hash_tables: PidxHashTables<'_>,
+    counts: (u64, u64, u64),
+    meta: &[u8],
+    write_blocks: impl FnOnce(&mut CrcWriter<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    write_pidx_stream_inner(path, hash_tables, counts, (meta, false), |out| {
+        let mut wtr = CrcWriter {
+            out,
+            crc: Crc::new(),
+        };
+        write_blocks(&mut wtr)?;
+        Ok(wtr.crc)
+    })
+    .map(drop)
+}
+
+fn write_pidx_stream_inner(
     path: &Path,
     ((magic, num_primary, num_overflow), tables): PidxHashTables<'_>,
     (num_blocks, total_seeds, virtual_windows): (u64, u64, u64),
-    meta: &[u8],
-    write_blocks: impl FnOnce(&mut CrcWriter) -> io::Result<()>,
-) -> io::Result<()> {
+    (meta, hash): (&[u8], bool),
+    write_blocks: impl FnOnce(&mut OutputFile) -> io::Result<Crc>,
+) -> io::Result<Option<(String, u64)>> {
     let v3 = magic == PIDX_MAGIC;
     let hdr = PidxHeader {
         magic,
@@ -279,33 +312,35 @@ fn write_pidx_stream(
             u64::from(v3) * HAS_CHECKSUMS,
         ],
     };
-    let mut wtr = CrcWriter {
-        out: OutputFile::create(path, false)?,
-        crc: Crc::new(),
-    };
-    wtr.write_all(hdr.as_bytes())?;
-    let hdr_crc = std::mem::take(&mut wtr.crc);
+    let mut out = OutputFile::create(path, hash)?;
+    out.write_all(hdr.as_bytes())?;
+    let mut hdr_crc = Crc::new();
+    hdr_crc.update(hdr.as_bytes());
     let mut table_crcs = [0u32; 2];
     for (t, crc) in tables.iter().zip(&mut table_crcs) {
         let pad = t.len().next_multiple_of(64) - t.len();
-        wtr.write_all(t)?;
-        wtr.write_all(&[0u8; 64][..pad])?;
-        *crc = wtr.take_crc();
+        let (res, c) = pulsar_core::index::rayon::join(
+            || {
+                out.write_all(t)?;
+                out.write_all(&[0u8; 64][..pad])
+            },
+            || crc_par_padded(t, pad),
+        );
+        res?;
+        *crc = c.sum();
     }
-    write_blocks(&mut wtr)?;
-    let blocks = wtr.take_crc();
-    wtr.crc = hdr_crc;
-    wtr.write_all(meta)?;
+    let blocks = write_blocks(&mut out)?.sum();
+    let meta_crc = write_bytes_crc_par(&mut out, meta, hdr_crc)?.sum();
     if v3 {
         let sums = Checksums {
             offsets: table_crcs[0],
             records: table_crcs[1],
             blocks,
-            meta: wtr.take_crc(),
+            meta: meta_crc,
         };
-        wtr.write_all(&sums.to_bytes())?;
+        out.write_all(&sums.to_bytes())?;
     }
-    wtr.out.finish().map(drop)
+    out.finish()
 }
 
 /// Padded byte lengths of the v3 `offsets` (`n_buckets + 1` x `u32`) and `records` tables.
