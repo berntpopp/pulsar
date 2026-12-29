@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use pulsar_core::cohort_guard::StandingApart;
-use pulsar_core::config::{OutlierParams, PulsarConfig, SpliceScreenParams};
+use pulsar_core::config::{OutlierParams, PulsarConfig};
 use pulsar_core::splicing::Fraser2OutlierConfig;
 use pulsar_io::error::IoError;
 use pulsar_io::partial_file::{PartialFile, is_device_path};
@@ -71,6 +71,15 @@ fn toml_sets_key(text: &str, target_section: &str, target_key: &str) -> bool {
     false
 }
 
+/// Tracks `[splice_screen]` keys explicitly set by `--config` or `--set`, so resetting a key back
+/// to its default overrides `[outlier]` from an earlier config file.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SpliceScreenExplicit {
+    max_fdr: bool,
+    min_coverage: bool,
+    min_delta_jaccard: bool,
+}
+
 /// Load layered `PulsarConfig` for cohort commands (`Default` → `--config` → repeatable `--set`).
 /// When `splice_screen_defaults` is true, `splice_screen.max_fdr` starts at
 /// `Fraser2OutlierConfig::default().max_fdr` (`0.10`) unless explicitly set.
@@ -78,8 +87,8 @@ pub(crate) fn load_cohort_config(
     configs: &[PathBuf],
     sets: &[String],
     splice_screen_defaults: bool,
-) -> Result<PulsarConfig, CliError> {
-    let mut cfg = PulsarConfig::default();
+) -> Result<(PulsarConfig, SpliceScreenExplicit), CliError> {
+    let (mut cfg, mut exp) = (PulsarConfig::default(), SpliceScreenExplicit::default());
     if splice_screen_defaults {
         cfg.splice_screen.max_fdr = Fraser2OutlierConfig::default().max_fdr;
     }
@@ -87,50 +96,52 @@ pub(crate) fn load_cohort_config(
         let text = fs::read_to_string(path).map_err(|e| file_err(path, e))?;
         let prev_fdr = cfg.splice_screen.max_fdr;
         cfg.apply_toml_str(&text).map_err(CliError::InvalidArgs)?;
-        if splice_screen_defaults && !toml_sets_key(&text, "splice_screen", "max_fdr") {
+        if toml_sets_key(&text, "splice_screen", "max_fdr") {
+            exp.max_fdr = true;
+        } else if splice_screen_defaults {
             cfg.splice_screen.max_fdr = prev_fdr;
         }
+        exp.min_coverage |= toml_sets_key(&text, "splice_screen", "min_coverage");
+        exp.min_delta_jaccard |= toml_sets_key(&text, "splice_screen", "min_delta_jaccard");
     }
     for kv in sets {
         let prev_fdr = cfg.splice_screen.max_fdr;
         cfg.apply_set_override(kv)
             .map_err(|e| CliError::InvalidArgs(format!("invalid --set '{kv}': {e}")))?;
-        if splice_screen_defaults
-            && kv
-                .split_once('=')
-                .is_some_and(|(k, _)| k.trim() == "preset")
-        {
-            cfg.splice_screen.max_fdr = prev_fdr;
+        match kv.split_once('=').map_or("", |(k, _)| k.trim()) {
+            "preset" if splice_screen_defaults => cfg.splice_screen.max_fdr = prev_fdr,
+            "splice_screen.max_fdr" => exp.max_fdr = true,
+            "splice_screen.min_coverage" => exp.min_coverage = true,
+            "splice_screen.min_delta_jaccard" => exp.min_delta_jaccard = true,
+            _ => {}
         }
     }
-    Ok(cfg)
+    Ok((cfg, exp))
 }
 
 /// Resolve `Fraser2OutlierConfig` for `splice-screen` from `[outlier]` and `[splice_screen]`,
 /// keeping `Fraser2OutlierConfig::default()` bit-identical when neither section overrides a field.
-pub(crate) fn splice_screen_outlier_cfg(pcfg: &PulsarConfig) -> Fraser2OutlierConfig {
+pub(crate) fn splice_screen_outlier_cfg(
+    pcfg: &PulsarConfig,
+    exp: SpliceScreenExplicit,
+) -> Fraser2OutlierConfig {
     let def_o = OutlierParams::default();
-    let def_s = SpliceScreenParams::default();
     let mut out = Fraser2OutlierConfig {
         pseudocount: pcfg.outlier.pseudocount,
         rho_dispersion: pcfg.outlier.rho_dispersion,
-        min_coverage: if pcfg.splice_screen.min_coverage == def_s.min_coverage {
-            pcfg.outlier.min_coverage
-        } else {
+        min_coverage: if exp.min_coverage {
             pcfg.splice_screen.min_coverage
-        },
-        min_delta_jaccard: if pcfg.splice_screen.min_delta_jaccard.to_bits()
-            == def_s.min_delta_jaccard.to_bits()
-        {
-            pcfg.outlier.min_delta_jaccard
         } else {
+            pcfg.outlier.min_coverage
+        },
+        min_delta_jaccard: if exp.min_delta_jaccard {
             pcfg.splice_screen.min_delta_jaccard
+        } else {
+            pcfg.outlier.min_delta_jaccard
         },
         max_fdr: pcfg.splice_screen.max_fdr,
     };
-    if out.max_fdr.to_bits() == Fraser2OutlierConfig::default().max_fdr.to_bits()
-        && pcfg.outlier.fdr_alpha.to_bits() != def_o.fdr_alpha.to_bits()
-    {
+    if !exp.max_fdr && pcfg.outlier.fdr_alpha.to_bits() != def_o.fdr_alpha.to_bits() {
         out.max_fdr = pcfg.outlier.fdr_alpha;
     }
     out
@@ -160,7 +171,7 @@ pub(crate) fn resolve_outrider_cfg(
 ) -> Result<usize, CliError> {
     use pulsar_core::outrider_ae::MAX_Q;
     use pulsar_core::quant_outrider::OutriderNull;
-    let pcfg = load_cohort_config(configs, sets, false)?;
+    let (pcfg, _) = load_cohort_config(configs, sets, false)?;
     cfg.max_fdr = cli_max_fdr.unwrap_or(pcfg.outlier.fdr_alpha);
     if !(cfg.max_fdr.is_finite() && cfg.max_fdr > 0.0 && cfg.max_fdr <= 1.0) {
         return Err(CliError::InvalidArgs(format!(
@@ -348,11 +359,56 @@ mod tests {
             (12, 6)
         );
         assert_eq!(layered.paralog_ambig_frac.to_bits(), 0.25_f64.to_bits());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splice_screen_set_back_to_default_overrides_config_outlier_and_rejects_bad_ranges() {
+        use crate::cmd_splice_screen::parse_splice_screen_args;
+        let dir = std::env::temp_dir().join(format!("pulsar_ss_ov_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let toml = dir.join("outlier.toml");
+        fs::write(
+            &toml,
+            "[outlier]\nfdr_alpha = 0.01\nmin_coverage = 20\nmin_delta_jaccard = 0.25\n",
+        )
+        .expect("write outlier toml");
+        let sv = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let ts = toml.to_string_lossy().into_owned();
+        let got = parse_splice_screen_args(&sv(&[
+            "--config",
+            &ts,
+            "--set",
+            "splice_screen.max_fdr=0.10",
+            "--set",
+            "splice_screen.min_coverage=10",
+            "--set",
+            "splice_screen.min_delta_jaccard=0.10",
+            "-o",
+            "out.tsv",
+            "s1=a.tsv",
+        ]))
+        .expect("override back to defaults");
+        assert_eq!(got.outlier_cfg.max_fdr.to_bits(), 0.10_f64.to_bits());
+        assert_eq!(got.outlier_cfg.min_coverage, 10);
+        assert_eq!(
+            got.outlier_cfg.min_delta_jaccard.to_bits(),
+            0.10_f64.to_bits()
+        );
         for bad in [
             &["-o", "o.tsv", "--min-samples", "0", "a=x.tsv"][..],
             &["-o", "o.tsv", "--paralog-ambig-frac", "1.5", "a=x.tsv"],
             &["-o", "o.tsv", "--max-fdr", "0", "a=x.tsv"],
             &["-o", "o.tsv", "--set", "splice_screen.bogus=1", "a=x.tsv"],
+            &["-o", "o.tsv", "--set", "splice_screen.max_fdr=0", "a=x.tsv"],
+            &["-o", "o.tsv", "--set", "outlier.fdr_alpha=5.0", "a=x.tsv"],
+            &[
+                "-o",
+                "o.tsv",
+                "--set",
+                "outlier.min_delta_jaccard=2.0",
+                "a=x.tsv",
+            ],
         ] {
             assert!(parse_splice_screen_args(&sv(bad)).is_err(), "{bad:?}");
         }

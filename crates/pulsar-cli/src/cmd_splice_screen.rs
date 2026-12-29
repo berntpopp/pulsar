@@ -147,8 +147,8 @@ fn parse_screen_override_flag(
 fn resolve_screen_thresholds(
     ov: &ScreenOverrides,
 ) -> Result<(Fraser2OutlierConfig, f64, usize, usize), CliError> {
-    let pcfg = load_cohort_config(&ov.configs, &ov.sets, true)?;
-    let mut outlier_cfg = splice_screen_outlier_cfg(&pcfg);
+    let (pcfg, exp) = load_cohort_config(&ov.configs, &ov.sets, true)?;
+    let mut outlier_cfg = splice_screen_outlier_cfg(&pcfg, exp);
     if let Some(v) = ov.max_fdr {
         outlier_cfg.max_fdr = v;
     }
@@ -157,6 +157,21 @@ fn resolve_screen_thresholds(
     }
     if let Some(v) = ov.min_coverage {
         outlier_cfg.min_coverage = v;
+    }
+    if !(outlier_cfg.max_fdr.is_finite() && outlier_cfg.max_fdr > 0.0 && outlier_cfg.max_fdr <= 1.0)
+    {
+        return Err(CliError::InvalidArgs(format!(
+            "max_fdr must be > 0 and <= 1 (got {})",
+            outlier_cfg.max_fdr
+        )));
+    }
+    if !(outlier_cfg.min_delta_jaccard.is_finite()
+        && (0.0..=1.0).contains(&outlier_cfg.min_delta_jaccard))
+    {
+        return Err(CliError::InvalidArgs(format!(
+            "min_delta_jaccard must be in [0, 1] (got {})",
+            outlier_cfg.min_delta_jaccard
+        )));
     }
     let paralog_ambig_frac = ov
         .paralog_ambig_frac
