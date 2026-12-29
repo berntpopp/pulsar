@@ -8,49 +8,59 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
-## Release `v0.26.0` (vs `v0.25.0`, Wave 1 + Wave 2)
+## Release `v0.26.0` (vs `v0.25.0`, commit `65784e3`)
 
-Wave 1 (`af9cd54` / `7c2fa67`) preserves **100% bit-exact output parity** with `v0.25.0` across all 63 golden artifacts and real-scale outputs while adding native `--write-bai` and long-read coordinate-sorted `--out-bam`. Wave 2 (`118b0a5`..`63d11b9`) introduces four deliberate `(OUTPUT-CHANGING)` accuracy improvements (`ID-07`, `ID-08`, `ID-09`, `ID-10`) plus opt-in `splice-screen --gtf` gene-level aggregation (`ID-11`), changing `19/63` golden digests (`hifi_sim.{asj,phased-vcf,sam}`, `sr.*`, `sr_bam`, `sr_from_index`, `sr_pcrm`, `sr_sim.*`, `sr_single.*`) with `0` `1T != 4T` mismatches (`63/63` golden gate PASS, `827/827` workspace tests PASS with `PULSAR_REQUIRE_DATA=1`).
+`v0.26.0` combines bit-exact runtime/memory improvements (native `--write-bai`, long-read coordinate-sorted `--out-bam`, thread-bounded BAM merging capped at `20–21` OS threads, and layered `--call-preset`/`--set` configuration) with deliberate `(OUTPUT-CHANGING)` alignment, variant calling, phasing, and paralog splicing updates. Relative to `v0.25.0`, `fixtures/golden/manifest.tsv` (`SHA-256` `7aac74967b19ecb705e3e1fd48f6054baeca76e8c83e2a1891da144f5b8547de`) passes **`63/63`** golden checks (`1T == 4T`) and **`869` passed, `0` failed, `3` ignored** workspace tests (`PULSAR_REQUIRE_DATA=1`). In the final `65784e3` long-read refinement pass, `0` short-read golden keys changed and `12` long-read golden keys were refreshed (`hifi.phased-vcf`, `hifi_sim.{asj,phased-vcf,sam}`, `ont_cdna.{phased-vcf,sam}`, `ont_cdna_sim.{asj,phased-vcf,sam}`, `ont_drna_sim.{asj,phased-vcf,sam}`).
 
-### 1. Long-read HiFi homopolymer-flank SNV rescue (`ID-07`, `#412`)
+### 1. Long-read HiFi homopolymer-flank SNV rescue (`#412`)
 - **Affected outputs:** `--long --preset hifi --out-phased-vcf`, `--out-asj`. Golden: `hifi_sim.{phased-vcf,asj}`.
-- **Rationale:** `v0.25.0` rejected any long-read SNV immediately adjacent to a `>= 4 bp` reference homopolymer across all presets, suppressing true germline variants on PacBio HiFi where basecalling error in short homopolymers is low. `--preset hifi` (`allow_homopolymer_indels`) now bypasses the homopolymer-flank SNV block to rescue both `0/1` and `1/1` SNVs, while ONT presets retain the `>= 4 bp` homopolymer-flank hard block (with `self_run` shifted-homopolymer MNV protection) to preserve real-data ONT SNP precision.
-- **Measured delta (`slurm-hpc` Cascadelake, `63d11b9`):**
-  - `matched_40k` HiFi `hp_flank_snp_f1`: `0.2500 -> 0.4444` (`+0.194`), overall `snp_f1`: `0.7143 -> 0.7442` (`+0.030`).
-  - Real `GIAB HG002` Kinnex 100k: **`+51` SNP TPs (`501 -> 552`), `+0` FPs (`12 -> 12`)**, SNP precision `0.9766 -> 0.9787`, F1 `0.2380 -> 0.2591`, `whatshap` phased pairs `200 -> 220` (`0.0000` switch error).
-  - Real ONT dRNA precision preserved: `GIAB HG002` dRNA 100k `0.6159` (`93/58`), held-out `HG001/NA12878` dRNA 150k `0.6667` (`198/99`, matching `v0.25.0`).
+- **Rationale:** `v0.25.0` rejected any long-read SNV immediately adjacent to a `>= 4 bp` reference homopolymer across all presets, suppressing true germline variants on PacBio HiFi where basecalling error in short homopolymers is low. `--preset hifi` (`allow_homopolymer_indels`) now bypasses the homopolymer-flank SNV block to rescue both `0/1` and `1/1` SNVs, while ONT presets retain the `>= 4 bp` homopolymer-flank hard block (with shifted-homopolymer MNV protection) to preserve real-data ONT SNP precision.
+- **Measured delta (`slurm-hpc` Cascadelake, `65784e3` vs `v0.25.0`):**
+  - `matched_40k` HiFi `hp_flank_snp_f1`: `0.2500 -> 0.4444` (`+0.194`), overall `snp_f1`: `0.7143 -> 0.7727` (`+0.058`, combined with item 3 below).
+  - Real `GIAB HG002` Kinnex 100k (homopolymer-flank step alone): `+51` SNP TPs (`501 -> 552`), `+0` FPs (`12 -> 12`), SNP precision `0.9766 -> 0.9787`, `whatshap` phased pairs `200 -> 220` (`0.0000` switch error).
 
-### 2. Long-read junction precision & splice refinement (`ID-08`)
-- **Affected outputs:** `--long` SAM/BAM, `--out-phased-vcf`, `--out-asj`. Golden: `hifi_sim.{sam,phased-vcf,asj}` (all `ont_*` golden artifacts unchanged).
+### 2. Long-read junction precision & splice refinement
+- **Affected outputs:** `--long` SAM/BAM, `--out-phased-vcf`, `--out-asj`. Golden: `hifi_sim.{sam,phased-vcf,asj}`, `ont_cdna*.{sam,phased-vcf,asj}`, `ont_drna_sim.{sam,phased-vcf,asj}`.
 - **Rationale:** Guarded `< 35 bp` terminal soft-clip pruning, `+6` per newly annotated splice-site snapping (preserving `NAGNAG` sites), and `cnt >= 2` / annotated consensus snapping improve exact 0-bp junction F1 across all three long-read platforms while keeping `MIN_FLANK_M = 10` (`<= 1` mismatch/flank) intact for CIGAR indel calling.
-- **Measured delta (`slurm-hpc` Cascadelake, `63d11b9`):**
-  - `matched_40k` `jx_f1_0bp`: ONT cDNA **`0.3734 -> 0.5342` (`+0.161`)** (`sw_err 0.0350 -> 0.0280`), PacBio HiFi **`0.5652 -> 0.6933` (`+0.128`)**, ONT dRNA **`0.7558 -> 0.8176` (`+0.062`)**.
-  - `Adv-4` HiFi false junction rate: `0.0032 -> 0.0030` (`jx_prec = 0.9970`, `jx_rec = 0.9663`).
-  - Real ONT dRNA indel FPs improved vs `v0.25.0`: `HG002` dRNA 100k `659 -> 580` (`-79` FPs), held-out `HG001` dRNA 150k `3,979 -> 3,389` (`-590` FPs).
+- **Measured delta (`slurm-hpc` Cascadelake, `65784e3` vs `v0.25.0`):**
+  - `matched_40k` `jx_f1_0bp`: ONT cDNA **`0.3734 -> 0.5342` (`+0.161`)** (`sw_err 0.0350 -> 0.0249`), PacBio HiFi **`0.5652 -> 0.6933` (`+0.128`)**, ONT dRNA **`0.7558 -> 0.8176` (`+0.062`)** (`sw_err 0.0028 -> 0.0025`).
+  - Simulated diverged-paralog HiFi false-junction rate: `0.0032 -> 0.0030` (`jx_prec = 0.9970`, `jx_rec = 0.9663`).
+  - **Explicit simulated HiFi trade-off on `matched_40k`:** HiFi `indel_f1` shifted `0.8571 -> 0.8000` and `mec_switch_err` shifted `0.0071 -> 0.0103` on the small 40k synthetic suite (while `asj_f1` rose `0.9392 -> 0.9779` and `snp_f1` rose `0.7143 -> 0.7727`). On full-depth real human `GIAB HG002` PacBio Kinnex (`5.00M` reads), both indel accuracy and phasing switch error improved dramatically (see item 3).
 
-### 3. Short-read fusion shadow collapse, splice-adjacent indels, clipped-end `LowGQ`, and high-error overhang rescue (`ID-09`, `#407`)
+### 3. Long-read phasing & platform-specific ONT/HiFi calling refinement (`65784e3`)
+- **Affected outputs:** `--long` SAM/BAM, `--out-phased-vcf`, `--out-asj` (all short-read outputs untouched: `0` SR golden keys changed). Golden: `12` LR keys updated (`hifi.phased-vcf`, `hifi_sim.{asj,phased-vcf,sam}`, `ont_cdna.{phased-vcf,sam}`, `ont_cdna_sim.{asj,phased-vcf,sam}`, `ont_drna_sim.{asj,phased-vcf,sam}`).
+- **Rationale:** Tuned platform-aware phasing and indel gates across `Hifi`, `OntCdna`, and `OntDrna` (restoring `OntDrna` singleton/homozygous precision, adding haplotype-enrichment and strand-bias indel gates for `OntCdna`/`OntDrna`, and expanding high-confidence Kinnex/HiFi SNP and phasing recall).
+- **Measured delta (`slurm-hpc` Cascadelake, `65784e3`):**
+  - **Full-depth `GIAB HG002` Kinnex (`5.00M` reads):** `DP >= 15` SNP F1 **`0.779 -> 0.904`** (`96.6%` prec / `84.8%` rec, beating `minimap2 + bcftools` `0.871`), INDEL F1 **`0.565 -> 0.583`**, `DP >= 4` INDEL FPs `13,801 -> 2,880` (`-79.1%`), and `whatshap` switch error **`0.34% -> 0.03%`** (`62 -> 8` switches across `24,168` phased pairs, `58×` lower than `minimap2 + bcftools + whatshap`). On Kinnex `100k`: `DP >= 4` SNP F1 `0.2591 -> 0.5973` (`TP 552 -> 1,607`, prec `0.954`), INDEL FPs `162 -> 35` (`-78.4%`), `318` phased pairs with `0` switches.
+  - **Full-depth `GIAB HG002` ONT dRNA (`7.01M` reads):** `DP >= 4` INDEL FPs plummeted **`20,839 -> 314` (`-98.5%`)** (`DP >= 15`: `6,356 -> 61`, `-99.0%`), `DP >= 4` SNP F1 `0.165 -> 0.205`, `whatshap` switch error `0.40% -> 0.36%` (`275` pairs, `1` switch). On `HG002` dRNA `100k`: INDEL FPs `580 -> 14` (`-97.6%`, below `minimap2 + bcftools`'s `19`), `DP >= 15` SNP precision `0.6324`.
+  - **Strictly held-out `HG001/NA12878` ONT dRNA (`150k` reads):** INDEL FPs dropped **`3,389 -> 86` (`-97.5%`, only `6` at `DP >= 15`)** and SNP TPs rose `198 -> 226` (`F1 0.1275 -> 0.1342`, `0.3072` at `DP >= 15`). **Trade-off:** SNP precision on held-out `HG001` shifted `0.6667 -> 0.4036` at `DP >= 4` (`0.5029` at `DP >= 15`), remaining `+14.3 pp` above `minimap2 + bcftools` (`0.2610`) but below `v0.25.0` due to the lowered phase-component `GQ` threshold (`55 -> 30`), 2-SNP transition phase sets, and CIGAR-direct fallback on `OntDrna`.
+  - **Simulated `matched_40k` & adversarial:** `ont-drna` `indel_f1` **`0.4000 -> 0.6667` (`+26.7 pp`)**; `ont-cdna` `indel_f1 = 0.4000`, `asj_f1 = 0.8530`, adversarial blind SNP F1 `0.8462 -> 0.9091` (`+6.3 pp`, `0` switch error).
+
+### 4. Short-read fusion shadow collapse, splice-adjacent indels, clipped-end `LowGQ`, and high-error overhang rescue (`#407`)
 - **Affected outputs:** short-read SAM/BAM/PCRM, `--out-vcf`, `--out-fusions`, `--out-fraser`. Golden: `sr.*`, `sr_bam`, `sr_pcrm`, `sr_single.*`, `sr_sim.*`, `sr_from_index`.
 - **Rationale:**
-  - `merge_sr_shadows` collapses shifted non-splice-site short-read fusion shadow rows into their canonical splice-site-anchored major call within the same gene pair (distinct canonical exon-exon isoforms remain separate), resolving the `#407` duplicate call.
-  - De novo overhang rescue adds a secondary disjoint 10-mer fallback when the core carries edits and scales `denovo_overhang_penalty` to `ed <= 4 && (ed <= 1 || ed * 10 <= len)` (matched in `SiteProbe::max_ed`) for high-error short reads (`Adv-7`).
+  - `merge_sr_shadows` collapses shifted non-splice-site short-read fusion shadow rows into their canonical splice-site-anchored major call within the same gene pair (distinct canonical exon–exon isoforms remain separate), resolving the `#407` duplicate call.
+  - De novo overhang rescue adds a secondary disjoint 10-mer fallback when the core carries edits and scales overhang mismatch tolerance (`ed <= 4` and `<= 10 %` error rate) for high-error short reads.
   - Short-read VCF refines splice-adjacent indel discovery and marks clipped-end low-confidence calls as `LowGQ`.
-- **Measured delta (`slurm-hpc` Cascadelake, `63d11b9`):**
-  - `Adv-2` (`#407`): fusion calls **`2 (P = 0.50) -> 1 (P = 1.0, R = 1.0)`**.
-  - `matched_40k` `sr` `jx_f1_0bp`: `0.8805 -> 0.8944` (`+0.014`); `Adv-7` `read_jx_recall_0bp`: `0.9126 -> 0.9145` (`novel_jx_rec = 1.0`, `jx_prec = 0.9286`, `mapping_f1 = 0.9621`).
-  - Real `GIAB HG002` PE 1M: SNP FPs `493 -> 482` (`-11` FPs), SNP precision `0.8578 -> 0.8604`.
-  - Simulated `B7` `sr_full10m_vcf`: PASS SNP FPs `12,841 -> 12,837` (INDEL TP `4,816` / FP `1,616`, precision `0.7488`).
+- **Measured delta (`slurm-hpc` Cascadelake, `65784e3` — SR outputs bit-exact to `63d11b9`):**
+  - Paralog-adjacent fusion stress test (`#407`): fusion calls **`2 (P = 0.50) -> 1 (P = 1.0, R = 1.0)`**.
+  - `matched_40k` `sr` `jx_f1_0bp`: `0.8805 -> 0.8944` (`+0.014`); high-error short-read stress test `read_jx_recall_0bp`: `0.9126 -> 0.9145` (`novel_jx_rec = 1.0`, `jx_prec = 0.9286`, `mapping_f1 = 0.9621`).
+  - Real `GIAB HG002` PE `1M`: SNP FPs `493 -> 482` (`-11` FPs), SNP precision `0.8578 -> 0.8604`.
+  - Simulated 10M GRCh38 PE (`sr_full10m_vcf`): PASS SNP FPs `12,841 -> 12,837`; **reconciled PASS INDEL shift:** `4,926` TP / `1,485` FP (`0.7684` precision in `v0.25.0`) `->` `4,816` TP / `1,616` FP (`0.7488` precision in `v0.26.0`) as splice-adjacent indel discovery and clipped-end `LowGQ` changed borderline indel genotyping.
 
-### 4. Paralog novel-junction retention & `SMN1`/`SMN2` cohort pooling (`ID-10`, `#408`)
+### 5. Paralog novel-junction retention & `SMN1`/`SMN2` cohort pooling (`#408`)
 - **Affected outputs:** `--out-fraser` (novel junctions with `NH == 2`), `splice-screen` (paralog-pooled sibling counts/denominators).
 - **Rationale:** `v0.25.0` dropped `NH = 2` novel junctions in `supports_junction`, hiding pathogenic novel exon-skipping and cryptic-acceptor junctions in near-identical paralogs (`SMN1`/`SMN2`). `v0.26.0` retains `NH = 2` novel junctions in `--out-fraser` and maps absorbed paralog donor/acceptor sites `Site -> Site` for sibling Intron-Jaccard denominators in `splice-screen`, pooling identical paralog copies (Introns 1–5) while keeping diverged exons (Exon 7 / Introns 6–7) unmerged.
-- **Measured delta (`slurm-hpc` Cascadelake, 40-sample `SMN1`/`SMN2` cohort):**
+- **Measured delta (`slurm-hpc` Cascadelake, simulated 40-sample `SMN1`/`SMN2` cohort):**
   - `CASE_03` / `CASE_04 (CN2=0)` / `CASE_05` novel `NH = 2` split counts: `0 / 0 / 1 -> 148 / 167 / 127`.
-  - `paralog999`: **`6/6` cases (`CASE_01..CASE_06`) called at Rank 1–2**, **`0/32` control FPs**, Exon 7 (`I6`/`I7`) kept cleanly unmerged.
-  - `paralog100`: **`6/6` cases called** (`15` SMN calls), **`0` control FPs**.
+  - `99.9%`-identity paralog cohort: **`6/6` cases (`CASE_01..CASE_06`) called at Rank 1–2**, **`0/32` control FPs**, Exon 7 (`I6`/`I7`) kept cleanly unmerged.
+  - `100%`-identity paralog cohort: **`6/6` cases called** (`15` SMN calls), **`0` control FPs**.
 
-### 5. `splice-screen --gtf` gene-level aggregation (`ID-11`, opt-in)
-- **Affected outputs:** opt-in `--gtf <genes.gtf>` writes `<out>.genes.tsv` (`padjustGene` gene-level aggregation); runs without `--gtf` remain **100% SHA-256 byte-identical** to `v0.25.0`.
-- **Measured delta (`slurm-hpc` Cascadelake, `B7 N=100`):** collapses `2,753` junction calls (`1,484` across `50/50` CASE, `1,269` CTRL) into `1,068` gene calls (`588` across `50/50` CASE, `480` CTRL); `16T == 3T` byte-identical on both junction and `.genes.tsv` outputs.
+### 6. Opt-in `splice-screen --gtf`, native `--write-bai`, and layered calling/cohort flags
+- **Affected outputs:** Opt-in `splice-screen --gtf <genes.gtf>` writes `<out>.genes.tsv` (`padjustGene` gene-level aggregation); runs without `--gtf` remain **100% SHA-256 byte-identical** to `v0.25.0`. Native `--write-bai` and long-read coordinate-sorted `--out-bam` pass `samtools quickcheck`, `idxstats`, and `50/50` random region parity checks. Opt-in `--call-preset sensitive|strict`, `--min-dp`/`--min-alt`/`--min-af`/`--min-gq`, and repeatable `--set` change outputs only when explicitly requested (default `--call-preset balanced` is bit-exact).
+- **Measured delta (`slurm-hpc` Cascadelake):**
+  - Simulated 100-sample GRCh38 `splice-screen --gtf`: collapses `2,753` junction calls (`1,484` across `50/50` CASE, `1,269` CTRL) into `1,068` gene calls (`588` across `50/50` CASE, `480` CTRL); `16T == 3T` byte-identical on both junction and `.genes.tsv` outputs.
+  - Real `GIAB HG002` PE `1M` with `--call-preset sensitive`: `DP >= 4` SNP TPs `2,969 -> 5,282` (`+77.9%`), recall `0.309 -> 0.549` (exceeding `STAR + bcftools`'s `0.475`), F1 `0.454 -> 0.581`; INDEL TPs `215 -> 416` (`+93.5%`), recall `0.189 -> 0.365`.
 
 ---
 
@@ -104,7 +114,7 @@ All deltas below were measured on simulated data unless stated otherwise.
   ends and with slipped reads written `1/1` `PASS`: `91 -> 0` of `2600`; false `PASS`
   indels in dense SNV clusters: `180 -> 153`. Adversarial `13–15 bp` insertions
   `0/6 -> 6/6` and false `PASS` SNVs near homozygous indels `5 -> 0`. Simulated
-  `B7` GRCh38 `sr_full10m_vcf`: `+2,013` PASS SNPs recovered vs pre-`#403`
+  GRCh38 `sr_full10m_vcf`: `+2,013` PASS SNPs recovered vs pre-`#403`
   `v0.25.0`, PASS indel precision `0.6946 -> 0.7684` (`-30.5 %` FPs).
 
 ### 2b. Gene ASE needs genotypes in `--vcf`
@@ -303,11 +313,11 @@ All deltas below were measured on simulated data unless stated otherwise.
 ### 2. Non-destructive `FILTER=RNA_EDIT` annotation in short-read VCF (`#382`)
 - **Affected outputs:** `--out-vcf` (short-read `FILTER` column only; no records dropped).
 - **Rationale:** RNA-seq germline variant callers suffer false positives from
-  clustered ADAR (`A>G` / `T>C`) editing and APOBEC1 (`WCA` / `UAG`) editing.
-  `v0.24.0` tags clustered `>= 3` same-strand `A>G`/`T>C` sites within `100 bp`
-  (as implemented: within `100 bp` on either side, any genotype; corrected in the
-  `v0.25.0` section above)
-  and skewed canonical `WCA`/`UAG` sites (`AF < 0.30`, `n >= 20`, two-sided
+  clustered ADAR (`A>G` / `T>C`) editing and canonical ADAR (`UAG`) or APOBEC1
+  (`WCA`) motif editing. `v0.24.0` tags clustered `>= 3` same-strand `A>G`/`T>C`
+  sites within `100 bp` (as implemented: within `100 bp` on either side, any
+  genotype; corrected in the `v0.25.0` section above) and skewed canonical ADAR
+  (`UAG`) or APOBEC1 (`WCA`) sites (`AF < 0.30`, `n >= 20`, two-sided
   `BetaBin(n, 0.5, 0.005) p < 1e-4`) with `FILTER=RNA_EDIT` while preserving all
   records, never tagging `--vcf` target sites or indels.
 - **Measured delta:**

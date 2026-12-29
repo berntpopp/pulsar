@@ -4,7 +4,7 @@ Thank you for your interest in contributing to PULSAR.
 
 ## Clean-Room Rule
 
-PULSAR is a clean-room implementation written strictly from published mathematical specifications and [`ARCHITECTURE.md`](ARCHITECTURE.md). **Do not copy, port, or translate GPL/LGPL source code** (for example `HISAT2`, `Subread`, `BWA`, or `STAR`). External tools serve solely as black-box validation oracles.
+PULSAR is a clean-room implementation written strictly from published mathematical specifications and [`ARCHITECTURE.md`](ARCHITECTURE.md). **Do not copy, port, or translate GPL/LGPL source code** (for example `HISAT2`, `Subread`, or `BWA`). External tools serve solely as black-box validation oracles.
 
 ## Development Setup & Verification
 

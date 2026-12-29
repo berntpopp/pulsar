@@ -4,10 +4,10 @@
   <a href="https://github.com/berntpopp/PULSAR/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/PULSAR/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-dea584?logo=rust&logoColor=white" alt="Rust 1.99.1"></a>
-  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.25.0"><img src="https://img.shields.io/badge/version-v0.25.0-informational" alt="Version v0.25.0"></a>
+  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.26.0"><img src="https://img.shields.io/badge/version-v0.26.0-informational" alt="Version v0.26.0"></a>
 </p>
 
-**PULSAR** is a clean-room, deterministic Rust RNA-seq aligner, quantifier, variant/phasing caller, and cohort outlier engine for short reads (`Illumina PE/SE`) and long reads (`ONT dRNA/cDNA`, `PacBio HiFi`). It produces coordinate-sorted BAMs, gene/exon counts, allele-specific expression, inline SNV/indel VCFs, RNA fusions, and zero-BAM aberrant-splicing (`splice-screen`) and expression-outlier (`outrider`) calls from a single binary.
+PULSAR aligns short and long RNA-seq reads. In the same run it can count genes and exons, call variants and fusions, and write splice tables. Two cohort commands then find splicing and expression outliers from those tables, without re-reading BAMs. It supports short reads (Illumina PE/SE) and long reads (ONT direct RNA/cDNA, PacBio HiFi), and is developed alongside its companion simulator and scorer [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
 
 > **Research software.** PULSAR is not a medical device and is not certified for clinical diagnostic use.
 
@@ -27,6 +27,7 @@ cargo build --release -p pulsar-cli
 pulsar index --fasta GRCh38.fa --gtf gencode.v46.gtf --threads 16 -o grch38.pidx
 
 # 2. Align short-read PE (for long reads, use --preset ont-cdna|ont-drna|hifi --long reads.fq.gz)
+#    Note: --out-vcf supports short reads up to 192 bp (omit it for 2x250 libraries).
 pulsar align --preset sr --fasta GRCh38.fa --gtf gencode.v46.gtf --index grch38.pidx \
   --pair sample_R1.fq.gz sample_R2.fq.gz --threads 16 \
   -o sample.bam --write-bai --out-counts sample.counts.tsv \
@@ -42,14 +43,17 @@ pulsar outrider      -o expr_outliers.tsv   s1=s1.counts.tsv s2=s2.counts.tsv ..
 | Command / Flag | Outputs |
 |---|---|
 | `pulsar index` | Dense `.pidx` v3 seed index with per-section CRC-32 and FASTA/GTF digests |
-| `pulsar align` (`sr`, `ont-cdna`, `ont-drna`, `hifi`) | Coordinate-sorted BGZF `.bam` (+ native `--write-bai`), `.sam`, or `.pcrm` (`NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS`) |
+| `pulsar align` (`sr`, `ont-cdna`, `ont-drna`, `hifi`) | Coordinate-sorted BGZF `.bam` (+ native `--write-bai`), `.sam`, or PULSAR's own `.pcrm` (`--out-cram`, not standard CRAM); tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS` |
 | `--out-counts`, `--out-exon-counts`, `--out-fraser`, `--out-ir`, `--out-dog` | Gene/exon counts, `TPM`/`CPM`, `ASE`, Intron-Jaccard splice tables, intron retention, DoG readthrough |
-| `--out-vcf`, `--out-phased-vcf`, `--out-asj`, `--out-fusions`, `--out-bedgraph`, `--out-qc` | Inline SNV/indel VCF, `MEC`-phased long-read VCF + RNA-editing tags, ASJ, fusions, BedGraph, QC JSON |
+| `--out-vcf`, `--out-phased-vcf`, `--out-asj`, `--out-fusions`, `--out-bedgraph`, `--out-qc` | Inline SNV/indel VCF (`--call-preset balanced\|sensitive\|strict`), phased long-read VCF + RNA-editing tags, ASJ, fusions, BedGraph, QC JSON |
 | `pulsar splice-screen`, `pulsar outrider` | Cohort aberrant-splicing (`--null bb-ae`, opt-in `--gtf` gene aggregation) & expression outliers (`--null nb-ae`) |
 
-- **Speed & footprint (`slurm-hpc` Cascadelake, 16T):** `GRCh38` 10M PE + VCF in `2:32–2:41` (`10.6–10.7 GiB` RSS); `GRCh38` ONT cDNA in `7:20` (`10.3 GiB` RSS); `N=100` `outrider` in `8.0 s` (`51.7x` faster than R `OUTRIDER`).
-- **Measured accuracy:** High-precision inline variant calling on real `GIAB HG002` (`86.0%` Illumina PE, `97.9%` PacBio Kinnex, `61.6%` ONT dRNA; `0.0000` `whatshap` switch error) and `6/6` `SMN1`/`SMN2` paralog splicing cases called at Rank 1–2 (`0` control FPs).
-- **Determinism & safety:** Thread-count-independent outputs (`1T == 4T`, `16T == 3T`), atomic `.partial` publishing with `RetryIo`, and workspace-wide `unsafe_code = "deny"` outside isolated SIMD, HugePage, and signal modules.
+- **Full-depth human RNA-seq (`GIAB HG002`, 16 threads, Intel Xeon Cascadelake):**
+  - **PacBio Kinnex (`5.00M` FLNC reads):** `11m14s` all-in-one (`12.4 GiB` RSS), `8.8×` faster than `minimap2 + bcftools + whatshap` (`98m27s`, `22.7 GiB`), with `DP >= 15` SNP F1 `0.904` (`96.6%` precision / `84.8%` recall; `DP >= 4`: `92.3%` / `59.8%` / `0.726` F1) and `0.03%` phasing switch error (`24,168` phased pairs, `8` switches vs `1.74%`).
+  - **Illumina PE (`107.4M` pairs):** `34m53s` all-in-one (`12.5 GiB` RSS), `3.3×` faster and `2.5×` less RAM than `STAR + bcftools` (`114m40s`, `31.8 GiB`), with `DP >= 8` SNP F1 `0.621` (`55.1%` precision / `71.1%` recall; `DP >= 4`: `55.1%` / `43.0%` / `0.483` F1). Use `--call-preset sensitive` or run an external caller on `.bam` + `.bai` when maximum low-depth recall is required.
+  - **ONT direct RNA (`7.01M` reads):** `9m27s` all-in-one (`12.5 GiB` RSS), `4.7×` faster than `minimap2 + bcftools + whatshap` (`44m42s`, `22.0 GiB`), cutting indel false positives by `98.5%` vs `v0.25.0` (`314` vs `20,839` at `DP >= 4`; `DP >= 15` SNP `25.1%` precision / `28.7%` recall, `0.36%` switch error).
+- **Cohort screens & simulated paralogs:** On a simulated 100-sample `GRCh38` cohort ([`pulsar-sim`](https://github.com/berntpopp/pulsar-sim)), `outrider` finishes in `8.0 s` (`1.23 GiB`, `51.7×` faster than R `OUTRIDER` at `6m51s` / `2.38 GiB`; call sets differ: `1,026` vs `718`). On a simulated 40-sample `SMN1`/`SMN2` paralog cohort, `splice-screen` calls `6/6` splicing cases at Rank 1–2 with `0` control false positives.
+- **Determinism & safety:** Output does not depend on thread count. Files appear only once complete, and `unsafe_code = "deny"` holds workspace-wide outside isolated SIMD, HugePage, and signal modules.
 
 Full comparator tables, provenance, and limits: [`docs/benchmarks/current-release.md`](docs/benchmarks/current-release.md) · [`docs/known-limits.md`](docs/known-limits.md) · [`docs/intended-divergences.md`](docs/intended-divergences.md) · [`results/SUMMARY.md`](results/SUMMARY.md).
 
@@ -57,9 +61,9 @@ Full comparator tables, provenance, and limits: [`docs/benchmarks/current-releas
 
 Start at the **[Documentation Hub (`docs/README.md`)](docs/README.md)**:
 
-- **[CLI & Output Guide](docs/cli-guide.md)** — flags, `.pidx`, BAM/BAI, strandedness, ASE, fusions, cohort screens, exit codes
-- **[Current Release Benchmarks](docs/benchmarks/current-release.md)** — `slurm-hpc` timings, RSS, and comparator tables (`STAR`, `HISAT2`, `minimap2`, `FRASER`, `OUTRIDER`)
-- **[Known Limits](docs/known-limits.md)** & **[Intended Divergences](docs/intended-divergences.md)** — plain-English scope boundaries and dated output changes
+- **[CLI & Output Guide](docs/cli-guide.md)** — `index`, `align`, `.pidx`, BAM/BAI, strandedness, ASE, fusions, cohort screens, config, and exit codes
+- **[Current Release Benchmarks](docs/benchmarks/current-release.md)** — full-depth `GIAB HG002`, held-out `HG001`, simulated truth, and comparator tables (`STAR`, `HISAT2`, `minimap2`, `bcftools`, `whatshap`, `OUTRIDER`)
+- **[Known Limits](docs/known-limits.md)** & **[Intended Divergences](docs/intended-divergences.md)** — scope boundaries and dated output changes
 - **[Golden Gate & Comparators](docs/golden-gate-and-comparators.md)** — Tier 0/1/2 regression gates and benchmark harness
 - **[Architecture](ARCHITECTURE.md)** & **[Hypotheses](experiments/HYPOTHESES.md)** — 5-pillar systems blueprint and pre-registered validation ledger
 

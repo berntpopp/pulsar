@@ -1,12 +1,12 @@
 cff-version: 1.2.0
-title: "PULSAR: Variant-Graph and Inline Splicing RNA-seq Aligner"
+title: "PULSAR: variant-aware and inline splicing RNA-seq aligner"
 message: "If you use PULSAR in your research, please cite it using the metadata from this file."
 type: software
 abstract: >-
   PULSAR is a clean-room, deterministic Rust RNA-seq aligner, quantifier,
   variant/phasing caller, and cohort aberrant-splicing and expression-outlier
   engine supporting both short-read (Illumina PE/SE) and long-read
-  (ONT directRNA/cDNA, PacBio HiFi) sequencing.
+  (ONT direct RNA/cDNA, PacBio HiFi) sequencing.
 authors:
   - family-names: Popp
     given-names: Bernt
@@ -14,12 +14,12 @@ authors:
 repository-code: "https://github.com/berntpopp/PULSAR"
 url: "https://github.com/berntpopp/PULSAR"
 license: MIT
-version: 0.25.0
-date-released: "2026-12-28"
+version: 0.26.0
+date-released: "2026-12-29"
 keywords:
   - rna-seq
   - splice-alignment
-  - variant-graph
+  - variant-aware
   - haplotype-phasing
   - aberrant-splicing
   - bioinformatics
