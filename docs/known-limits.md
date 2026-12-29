@@ -54,7 +54,7 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **SNVs next to an indel:** A read that ends within a few bases of an indel can
   show mismatches instead of it. End-of-read mismatches explained by a nearby
   called indel are now subtracted (`#406`; adversarial false `PASS` SNVs near
-  homopolymer indels `5 -> 0`), though unexplained mismatches near low-depth or
+  homozygous indels `5 -> 0`), though unexplained mismatches near low-depth or
   complex indels can still yield a false `0/1` SNV `1–4 bp` away.
 - **Clipped ends:** A block of `1–4 bp` between a clip and a junction is clipped
   too. Where a `4 bp` end block with a `4–10 bp` insertion scores better than

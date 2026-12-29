@@ -57,8 +57,8 @@ All deltas below were measured on simulated data unless stated otherwise.
   after (`300 kb`, `0.2–3 %` errors, `30–100x`). Het indels in repeats, near exon
   ends and with slipped reads written `1/1` `PASS`: `91 -> 0` of `2600`; false `PASS`
   indels in dense SNV clusters: `180 -> 153`. Adversarial `13–15 bp` insertions
-  `0/6 -> 6/6` and false `PASS` SNVs near homopolymer indels `5 -> 0`. Real
-  `HG002` GRCh38 `sr_full10m_vcf`: `+2,013` PASS SNPs recovered vs pre-`#403`
+  `0/6 -> 6/6` and false `PASS` SNVs near homozygous indels `5 -> 0`. Simulated
+  `B7` GRCh38 `sr_full10m_vcf`: `+2,013` PASS SNPs recovered vs pre-`#403`
   `v0.25.0`, PASS indel precision `0.6946 -> 0.7684` (`-30.5 %` FPs).
 
 ### 2b. Gene ASE needs genotypes in `--vcf`
