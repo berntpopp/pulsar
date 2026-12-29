@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "data_manifest.toml"
 RAW_DIR = ROOT / "data" / "raw"
 FIXTURES_DIR = ROOT / "fixtures"
-USER_AGENT = "PULSAR-DataFetcher/0.6 (+https://github.com/berntpopp/PULSAR)"
+USER_AGENT = "PULSAR-DataFetcher/0.6 (+https://github.com/berntpopp/pulsar)"
 
 
 def sha256_file(path: Path) -> str:

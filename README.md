@@ -1,10 +1,10 @@
 # PULSAR
 
 <p align="center">
-  <a href="https://github.com/berntpopp/PULSAR/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/PULSAR/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-dea584?logo=rust&logoColor=white" alt="Rust 1.99.1"></a>
-  <a href="https://github.com/berntpopp/PULSAR/releases/tag/v0.26.0"><img src="https://img.shields.io/badge/version-v0.26.0-informational" alt="Version v0.26.0"></a>
+  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.26.0"><img src="https://img.shields.io/badge/version-v0.26.0-informational" alt="Version v0.26.0"></a>
   <a href="docs/known-limits.md"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
@@ -12,7 +12,7 @@ PULSAR aligns short and long RNA-seq reads. In the same run it can count genes a
 
 ## Install
 
-Download pre-built Linux tarballs (`generic`, `avx2`, `avx512`, `aarch64`) from [GitHub Releases](https://github.com/berntpopp/PULSAR/releases), or build from source with Rust `1.99.1` ([`rust-toolchain.toml`](rust-toolchain.toml)):
+Download pre-built Linux tarballs (`generic`, `avx2`, `avx512`, `aarch64`) from [GitHub Releases](https://github.com/berntpopp/pulsar/releases), or build from source with Rust `1.99.1` ([`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```bash
 cargo build --release -p pulsar-cli

@@ -15,7 +15,7 @@ Security fixes are provided for the latest minor release series:
 
 Report vulnerabilities privately through GitHub Security Advisories:
 
-- <https://github.com/berntpopp/PULSAR/security/advisories/new>
+- <https://github.com/berntpopp/pulsar/security/advisories/new>
 
 Please include:
 

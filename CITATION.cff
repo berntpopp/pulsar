@@ -11,8 +11,8 @@ authors:
   - family-names: Popp
     given-names: Bernt
     affiliation: "Berlin Institute of Health at Charité – Universitätsmedizin Berlin"
-repository-code: "https://github.com/berntpopp/PULSAR"
-url: "https://github.com/berntpopp/PULSAR"
+repository-code: "https://github.com/berntpopp/pulsar"
+url: "https://github.com/berntpopp/pulsar"
 license: MIT
 version: 0.26.0
 date-released: "2026-12-29"

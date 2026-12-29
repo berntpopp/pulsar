@@ -373,7 +373,7 @@ def _stdlib_pack(stage_dir: Path, *, bundle_id: str, version: str, out_archive: 
         "created_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "archetype": "software-benchmark",
         "producer": {
-            "repo": "https://github.com/berntpopp/PULSAR",
+            "repo": "https://github.com/berntpopp/pulsar",
             "commit": commit,
             "dirty_tree": dirty,
             "binary_sha256": "",
@@ -529,7 +529,7 @@ def main() -> int:
                 "--archetype",
                 "software-benchmark",
                 "--producer-repo",
-                "https://github.com/berntpopp/PULSAR",
+                "https://github.com/berntpopp/pulsar",
                 "--gate-verdict",
                 "PASS",
                 "--unverified-oracle",
