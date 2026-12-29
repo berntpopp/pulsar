@@ -35,22 +35,33 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   that fit two exons by chance (exons that agree in fewer than `12` of their
   first `16` bases); the exon is then a guess at `MAPQ 60`. At most five equal
   placements are compared.
-- **Genes with a near-identical copy:** The splice table counts reads that fit
-  both copies (at annotated junctions only), so the loss of a junction in one
-  copy looks like a partial loss. In a simulated cohort of 40, complete losses
-  were found in 7 of 8 genes with a `99 %` identical copy and in none with a
-  `99.9 %` or fully identical one. `n_split_ambiguous` close to `n_split` marks
-  such junctions; unsplit reads that fit two loci are not shown separately. Only
-  the copy that gets the shared reads is marked. The other one, usually the
-  later in the genome, has low counts or no row, with nothing that says why: a
-  low count there is no evidence of a loss.
-- **Pairs with many differences:** A mate with `5` or more differences from its
-  own gene is placed at an exact copy elsewhere, if there is one. The other way
-  round, a fusion read moved next to its mate with extra edits now receives
-  `NH >= 2` (`MAPQ <= 3`), novel junctions on moved mates are rejected, and
-  unannotated paralog cis-junctions whose outer exon aligns strictly better
-  elsewhere are pruned or downgraded (`#407`), sharply reducing false `PASS`
-  SNVs in the copy (adversarial `5 -> 1`).
+- **Genes with a near-identical copy (`#408`):** `--out-fraser` retains
+  `NH = 2` novel junctions alongside annotated junctions, and `splice-screen`
+  pools identical paralog copies (`Site -> Site` sibling denominators),
+  recovering Intron 1–5 losses and novel exon-skipping/cryptic junctions in
+  `SMN1`/`SMN2` (`6/6` simulated cases at Rank 1–2, `0` control FPs in both
+  `99.9 %` and `100 %` identity cohorts) while keeping diverged exons (Exon 7)
+  unmerged. `n_split_ambiguous` close to `n_split` marks pooled junctions;
+  because reads cannot distinguish identical copies, pooled calls identify the
+  locus pair rather than which individual copy carries the event. Unsplit reads
+  that fit two loci are not shown separately.
+- **Pairs with many differences (`#407`):** A mate with `5` or more differences
+  from its own gene is placed at an exact copy elsewhere, if there is one. The
+  other way round, a fusion read moved next to its mate with extra edits
+  receives `NH >= 2` (`MAPQ <= 3`), novel junctions on moved mates are
+  rejected, unannotated paralog cis-junctions whose outer exon aligns strictly
+  better elsewhere are pruned or downgraded, and shifted non-splice-site fusion
+  shadow rows are absorbed into their canonical splice-site-anchored major
+  call (`Adv-2` fusion calls `1/1`, `P = 1.0`, `R = 1.0`; false `PASS` SNVs
+  `5 -> 1`).
+- **High-error short reads & splice-adjacent deletions (`Adv-1`, `Adv-7`):**
+  Secondary disjoint 10-mer fallback rescue and length-scaled
+  `denovo_overhang_penalty` (`ed <= 4`, `<= 10 %` error rate, matched in
+  `SiteProbe::max_ed`) improve high-error spliced recall (`Adv-7`
+  `read_jx_recall_0bp = 0.9145`, `novel_jx_rec = 1.0`, `mapping_f1 = 0.9621`),
+  though reads with dense errors across short overhangs can still clip.
+  Short-read splice-adjacent deletions recover `4/6` adversarial cases (`Adv-1`,
+  `indel_f1 = 0.9756`, `false_snv = 0`).
 - **SNVs next to an indel:** A read that ends within a few bases of an indel can
   show mismatches instead of it. End-of-read mismatches explained by a nearby
   called indel are now subtracted (`#406`; adversarial false `PASS` SNVs near
@@ -112,10 +123,28 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
 - **Fuzzy gap placement:** A read whose sequencing error moves the gap inside a
   repeat counts against the indel. Below `20x` this can lower a homozygous
   indel to `LowGQ`.
-- **ONT homopolymer indels suppressed by default (`#381`):** `--preset hifi`
-  calls homopolymer indels (`allow_homopolymer_indels = true`), whereas
-  `--preset ont-cdna` and `--preset ont-drna` suppress homopolymer indels to
-  avoid systematic nanopore basecaller false positives.
+- **ONT homopolymer indels & real ONT dRNA indel FPs (`#381`):**
+  `--preset hifi` calls homopolymer indels (`allow_homopolymer_indels = true`),
+  whereas `--preset ont-cdna` and `--preset ont-drna` suppress homopolymer
+  indels to avoid systematic nanopore basecaller false positives. Even with
+  `MIN_FLANK_M = 10` (`<= 1` mismatch/flank), real ONT direct-RNA reads still
+  carry uncalibrated non-homopolymer indel false positives (`GIAB HG002` dRNA
+  100k: `3` TP / `580` FP, down from `659` in `v0.25.0`; held-out
+  `HG001/NA12878` dRNA 150k: `2` TP / `3,389` FP, down from `3,979`). Filter
+  ONT dRNA `--out-phased-vcf` calls to SNVs when high indel precision is
+  required.
+- **Inline RNA-seq SNP recall vs two-stage aligner + `bcftools` pipelines:**
+  PULSAR's single-pass inline callers optimize for high precision and low
+  wall/RAM rather than maximum sensitivity on low-depth or noisy exons. On real
+  `GIAB HG002` benchmarks (`slurm-hpc` 16T): Illumina PE 1M achieves `86.0 %` SNP
+  precision at `30.9 %` recall (`STAR + bcftools`: `80.8 %` prec / `47.5 %`
+  rec; `HISAT2 + bcftools`: `72.8 %` prec / `69.0 %` rec); PacBio Kinnex 100k
+  achieves `97.9 %` precision at `14.9 %` recall (`minimap2 + bcftools`:
+  `94.2 %` prec / `80.2 %` rec); ONT dRNA 100k achieves `61.6 %` precision at
+  `9.2 %` recall (`minimap2 + bcftools`: `54.5 %` prec / `32.7 %` rec; held-out
+  `HG001` dRNA `66.7 %` vs `26.1 %` prec). When maximum variant recall is
+  required, run an external variant caller (`bcftools`, `DeepVariant`, `Clair3`)
+  on PULSAR's coordinate-sorted `.bam` + `.bai` output.
 - **RNA editing vs somatic SNVs (`#382`):** `FILTER=RNA_EDIT` targets clustered
   ADAR (`A>G`/`T>C`) and skewed canonical `WCA`/`UAG` APOBEC1 sites. Isolated
   single-site ADAR edits without neighboring edits remain `FILTER=PASS`.
@@ -133,8 +162,14 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   of the homozygous sites were written `0/1`. Homozygous transitions that could be
   RNA editing are withheld below `18` reads, and at any depth inside an editing
   motif.
-- **Long-read SNVs beside a homopolymer:** An SNV with four equal reference bases
-  directly before or after it is never called, with any preset.
+- **Long-read SNVs beside a homopolymer (`#412`):** On `--preset hifi`,
+  high-confidence `0/1` and `1/1` SNVs adjacent to `>= 4 bp` reference
+  homopolymers are now rescued (`matched_40k` `hp_flank_snp_f1`
+  `0.2500 -> 0.4444`; real `GIAB HG002` Kinnex `+51` SNP TPs, `+0` FPs). On ONT
+  presets (`ont-cdna`, `ont-drna`), sites directly beside `>= 4 bp`
+  homopolymers remain hard-blocked (including `self_run` shifted-homopolymer
+  MNVs) to preserve real-data ONT SNP precision (`HG001` dRNA `0.6667`,
+  `HG002` dRNA `0.6159`).
 - **ONT SNVs that make or extend a homopolymer:** Reads often lose a base of
   such a run. That is taken for read errors up to `5 %` of the reads per base of
   the run. Phase-aware LD confirmation (`#412`) now rescues ONT het SNVs
@@ -236,8 +271,11 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   instead, and failed libraries are then not named. In a narrow range of
   similarity, single samples without a replicate were marked in cohorts made mostly
   of triplets. Use one library per person where possible.
-- **Library-only analysis code:** `splicing_gene` is not called by any `pulsar`
-  command and is tested on synthetic data only.
+- **Gene-level `splice-screen --gtf` aggregation (`ID-11`):**
+  `splicing_gene` is now wired into `pulsar splice-screen --gtf <genes.gtf>`,
+  emitting `<out>.genes.tsv` (`padjustGene`) alongside the junction table.
+  Cohorts with `N < 25` (including the 12-sample Bioconductor `FRASER` fixture)
+  remain rejected unless supplemented with `--panel`.
 
 ## Containers & Platforms
 - **`.cram` / `.pcrm` format:** PULSAR's `--out-cram` writes its own
@@ -246,5 +284,11 @@ imperfectly (`#384`). Every item is measured and tracked rather than hidden.
   (`samtools`, `IGV`, `GATK`). Since format 2.0 the header and every slice have
   a CRC-32; files of format 1.0 (`v0.24.1` and earlier) are read without that
   check, and older versions cannot read format 2.0.
+- **Native `.bai` index compatibility (`ID-12A`):** `--write-bai` writes valid
+  BAI-spec indexes for both short-read and `--long` coordinate-sorted BAMs with
+  100% functional parity against `samtools index -b` (`samtools quickcheck`,
+  `idxstats`, `flagstat`, and `50/50` random `samtools view -X` regions on 10M
+  SR PE and 497k HiFi reads). Byte layouts differ from `htslib` (slightly more
+  bins / larger file size, e.g., `4.43 MB` vs `2.35 MB` on 10M PE).
 - **Linux-first runtime tuning:** `mmap` and `MADV_HUGEPAGE` optimizations
   target Linux x86_64 and aarch64.
