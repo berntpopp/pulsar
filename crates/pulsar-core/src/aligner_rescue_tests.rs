@@ -137,3 +137,56 @@ fn rescue_chains_annotated_3bp_to_5bp_middle_micro_exons_both_sides() {
         assert_eq!((j0.donor_pos, j0.acceptor_pos), (10_200, 15_000));
     }
 }
+
+/// #407 T2: High-error de novo overhang (error in 1st 10-mer + extra overhang errors -> 2-3 total
+/// overhang edits) rescues via fallback 2nd 10-mer strictly when `core_edits > 0`, and skips it
+/// when `core_edits == 0`.
+#[test]
+fn high_error_overhang_uses_fallback_second_10mer_only_when_core_has_edits() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x407);
+    let mut s: Vec<u8> = (0..30_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    s[10_200..10_202].copy_from_slice(b"GT");
+    s[14_998..15_000].copy_from_slice(b"AG");
+    let flip = |b: u8| if b == b'A' { b'C' } else { b'A' };
+    let index = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "c1".into(),
+            seq: s.clone(),
+        }],
+        &[],
+        &[],
+    );
+    let cfg = AlignConfig::default();
+
+    // Right overhang (45 bp): errors at +3 (inside 1st 10-mer), +25, +38 (3 overhang edits).
+    let mut r_seq = [&s[10_140..10_200], &s[15_000..15_045]].concat();
+    for p in [63, 85, 98] {
+        r_seq[p] = flip(r_seq[p]);
+    }
+    // With core_edits == 0: fallback 2nd 10-mer is gated off -> no rescue.
+    let r_clean = PackedRead2Bit::from_ascii(&r_seq, &vec![b'I'; r_seq.len()]);
+    let ctx_clean = make_ctx(&index.chroms[0], &r_clean, &cfg, &r_seq, 10_140);
+    assert!(rescue_right_overhang(&ctx_clean, 0, 60).is_none());
+    // With core_edits == 1 (base 20 mutated): fallback 2nd 10-mer rescues (10_200, 15_000)!
+    r_seq[20] = flip(r_seq[20]);
+    let r_err = PackedRead2Bit::from_ascii(&r_seq, &vec![b'I'; r_seq.len()]);
+    let ctx_err = make_ctx(&index.chroms[0], &r_err, &cfg, &r_seq, 10_140);
+    let r_hit = rescue_right_overhang(&ctx_err, 0, 60).expect("right high-err rescue");
+    assert_eq!(
+        (r_hit.junc.0, r_hit.junc.1, r_hit.edits),
+        (10_200, 15_000, 3)
+    );
+
+    // Left overhang (45 bp): errors at -4 (inside 1st 10-mer), -24, -36 (3 overhang edits) + 1 core edit.
+    let mut l_seq = [&s[10_155..10_200], &s[15_000..15_060]].concat();
+    for p in [41, 21, 9, 75] {
+        l_seq[p] = flip(l_seq[p]);
+    }
+    let l_err = PackedRead2Bit::from_ascii(&l_seq, &vec![b'I'; l_seq.len()]);
+    let ctx_l = make_ctx(&index.chroms[0], &l_err, &cfg, &l_seq, 15_000 - 45);
+    let l_hit = rescue_left_overhang(&ctx_l, 45, l_seq.len()).expect("left high-err rescue");
+    assert_eq!(
+        (l_hit.junc.0, l_hit.junc.1, l_hit.edits),
+        (10_200, 15_000, 3)
+    );
+}

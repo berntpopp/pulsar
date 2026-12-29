@@ -29,7 +29,7 @@ const MAX_SPLIT_GAP: usize = 10;
 /// primary. The clip itself must still be unique.
 const MAX_PRIMARY_NH: u8 = 2;
 /// Longest spliced end block treated as a stray anchor by [`junction_bounds`].
-const MAX_STRAY_ANCHOR: u32 = 8;
+const MAX_STRAY_ANCHOR: u32 = 10;
 
 /// One mate placement: `(chrom, start_0b, end_0b, is_rc)`.
 pub type MatePlace = (u8, u32, u32, bool);
@@ -354,8 +354,12 @@ mod tests {
         // 45S1M2234N104M: the 1 bp block is a stray anchor; the junction is at 2235.
         let m = mate(&[(1000, 1001), (3235, 3339)]);
         assert_eq!(super::junction_bounds(&m), (3235, 3339));
-        // 4 bp at the end, and a 9 bp (real) first block kept.
+        // 4 bp at the end and 9-10 bp stray blocks are trimmed; an 11 bp real block is kept.
         let m = mate(&[(1000, 1009), (2000, 2100), (5000, 5004)]);
+        assert_eq!(super::junction_bounds(&m), (2000, 2100));
+        let m = mate(&[(1000, 1010), (2000, 2100), (5000, 5010)]);
+        assert_eq!(super::junction_bounds(&m), (2000, 2100));
+        let m = mate(&[(1000, 1011), (2000, 2100), (5000, 5004)]);
         assert_eq!(super::junction_bounds(&m), (1000, 2100));
         // A single block is never trimmed.
         assert_eq!(super::junction_bounds(&mate(&[(10, 14)])), (10, 14));

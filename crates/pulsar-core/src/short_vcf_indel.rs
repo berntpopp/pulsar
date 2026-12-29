@@ -3,8 +3,10 @@
 
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
-use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord, extract_hq_base, is_near_sj};
+use crate::short_vcf::{GenotypeCall, ShortVcfConfig, ShortVcfRecord};
+use crate::short_vcf_genotype::compute_diploid_genotype_likelihoods;
 use crate::short_vcf_span::{Carriers, MateEvidence, TrustedSpans};
+use crate::splicing::AlignedSpan;
 use crate::stats::exact_beta_binomial_two_sided_p;
 
 /// Maximum short-read CIGAR indel length emitted in `--out-vcf`.
@@ -13,9 +15,54 @@ pub(crate) const MAX_SR_INDEL_LEN: usize = 15;
 pub(crate) const INDEL_END_MARGIN: usize = 4;
 /// A clip this long has at least 5 bases behind the longest reported insertion.
 const MIN_ALLELE_CLIP: usize = MAX_SR_INDEL_LEN + 5;
+/// Minimum anchor (bp) on both sides of a GTF junction to relax `sj_margin` to `1` for non-`3n` indels.
+const MIN_ADJ_INDEL_ANCHOR: u16 = 12;
+/// Minimum soft-clip length (bp) and adjacent margin (bp) for clipped-end SNV tracking (`#407`).
+pub(crate) const CLIP_END_MIN_CLIP: usize = 3;
+pub(crate) const CLIP_END_MARGIN: usize = 8;
 /// Clustered same-strand ADAR hyper-editing: every member of a run of `>= 3` calls within 100 bp.
 const ADAR_CLUSTER_WINDOW: u32 = 100;
 const ADAR_CLUSTER_MIN: usize = 3;
+
+#[inline]
+pub(crate) fn is_near_sj(
+    mate: &MateAlignment,
+    (s_idx, n_spans, sp): (usize, usize, AlignedSpan),
+    g_pos: u32,
+    margin: u32,
+) -> bool {
+    margin > 0
+        && (n_spans > 1 || mate.junc_cnt > 0)
+        && ((s_idx > 0 && g_pos < sp.start.saturating_add(margin))
+            || (s_idx + 1 < n_spans && g_pos.saturating_add(margin) > sp.end)
+            || mate.junctions_slice().iter().any(|j| {
+                g_pos.abs_diff(j.donor_pos) < margin || g_pos.abs_diff(j.acceptor_pos) < margin
+            }))
+}
+
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "2-bit base index in 0..4")]
+pub(crate) fn extract_hq_base(
+    oriented: &PackedRead2Bit,
+    qual: &[u8],
+    (r_pos, read_len, is_rc): (usize, usize, bool),
+    min_base_qual: u8,
+) -> Option<(u8, u8)> {
+    let (w, b) = (r_pos >> 6, r_pos & 63);
+    if ((oriented.n_mask[w] >> b) & 1) != 0 {
+        return None;
+    }
+    let phred = if qual.len() == read_len {
+        let q = qual[if is_rc { read_len - 1 - r_pos } else { r_pos }];
+        if q >= 33 { q - 33 } else { q }
+    } else if ((oriented.hq_mask[w] >> b) & 1) != 0 {
+        37
+    } else {
+        0
+    };
+    let bits = (((oriented.seq_hi[w] >> b) & 1) << 1) | ((oriented.seq_lo[w] >> b) & 1);
+    (phred >= min_base_qual).then_some((bits as u8, phred))
+}
 
 /// Left-normalized short-read indel key `(chrom_id, pos_0b, ref_allele, alt_allele)`.
 pub(crate) type SrIndelKey = (u8, u32, Vec<u8>, Vec<u8>);
@@ -30,6 +77,9 @@ pub(crate) struct MateIndels {
     pub unresolved: Vec<(u32, u32)>,
     /// Whether the clips at the genomic start and end are [`is_other_allele`].
     pub clipped: [bool; 2],
+    /// Genomic bounds `(lo, hi)` of bases within [`CLIP_END_MARGIN`] of a `>= CLIP_END_MIN_CLIP`
+    /// soft clip (`p < lo || hi.is_some_and(|h| p >= h)`).
+    pub clip_ends: (u32, Option<u32>),
 }
 
 /// Tan et al. (2015) parsimony VCF left-normalization of an indel against `ref_seq`.
@@ -193,22 +243,98 @@ pub(crate) fn extract_mate_indels(
     }
 }
 
+fn is_annotated_gtf_junc(chr: &IndexedChrom, d: u32, a: u32) -> bool {
+    let i = chr.annotated_donors.partition_point(|s| s.0 < d);
+    chr.annotated_donors[i..]
+        .iter()
+        .take_while(|s| s.0 == d)
+        .any(|s| s.1 == a)
+}
+
+/// Relax `sj_margin` to `1` strictly for non-`3n` indels adjacent to annotated GTF junctions whose
+/// flanking anchors are both `>= 12` bp (`#407`), keeping `default_margin` for `3n` (NAGNAG) indels.
+fn indel_sj_margin(
+    chr: &IndexedChrom,
+    mate: &MateAlignment,
+    (s_idx, g_pos, len): (usize, u32, usize),
+    default_margin: u32,
+) -> u32 {
+    if default_margin <= 1 || len.is_multiple_of(3) {
+        return default_margin;
+    }
+    let (spans, juncs) = (mate.spans_slice(), mate.junctions_slice());
+    if juncs.is_empty() || juncs.len() + 1 != spans.len() {
+        return default_margin;
+    }
+    let adj_ok = |k: usize| {
+        let (j, l_sp, r_sp) = (&juncs[k], spans[k], spans[k + 1]);
+        let min_a = u32::from(MIN_ADJ_INDEL_ANCHOR);
+        j.donor_pos == l_sp.end
+            && j.acceptor_pos == r_sp.start
+            && j.left_anchor >= MIN_ADJ_INDEL_ANCHOR
+            && j.right_anchor >= MIN_ADJ_INDEL_ANCHOR
+            && l_sp.end.saturating_sub(l_sp.start) >= min_a
+            && r_sp.end.saturating_sub(r_sp.start) >= min_a
+            && is_annotated_gtf_junc(chr, j.donor_pos, j.acceptor_pos)
+    };
+    let left_ok = s_idx == 0
+        || g_pos >= spans[s_idx].start.saturating_add(default_margin)
+        || adj_ok(s_idx - 1);
+    let right_ok = s_idx + 1 >= spans.len()
+        || g_pos.saturating_add(default_margin) <= spans[s_idx].end
+        || adj_ok(s_idx);
+    let near_ok = juncs.iter().enumerate().all(|(k, j)| {
+        (g_pos.abs_diff(j.donor_pos) >= default_margin
+            && g_pos.abs_diff(j.acceptor_pos) >= default_margin)
+            || adj_ok(k)
+    });
+    if left_ok && right_ok && near_ok {
+        1
+    } else {
+        default_margin
+    }
+}
+
+/// Right-slide an acceptor-boundary deletion across equivalent repeat bases inside `sp` so
+/// `is_near_sj` evaluates the interior position while `left_normalize_indel` keeps the canonical key.
+fn right_slide_acceptor_del(ref_seq: &[u8], sp: AlignedSpan, mut g_pos: u32, len: usize) -> u32 {
+    while g_pos.saturating_add(u32::try_from(len).unwrap_or(u32::MAX)) < sp.end {
+        let p = g_pos as usize;
+        let same = ref_seq
+            .get(p)
+            .zip(ref_seq.get(p + len))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !same {
+            break;
+        }
+        g_pos += 1;
+    }
+    g_pos
+}
+
 /// The gap of `delta` bases (`< 0`: inserted) at read offset `r_pos` and position `g_pos` of span
 /// `s_idx` as in [`MateIndels::keys`], if it is good enough for the ALT count.
 fn readable_indel(
     chr: &IndexedChrom,
     mate: &MateAlignment,
     read: (&PackedRead2Bit, &[u8]),
-    (s_idx, r_pos, g_pos, delta, r_end): (usize, usize, u32, i8, usize),
+    (s_idx, r_pos, mut g_pos, delta, r_end): (usize, usize, u32, i8, usize),
     cfg: &ShortVcfConfig,
 ) -> Option<(SrIndelKey, Option<u32>)> {
     let (spans, len) = (mate.spans_slice(), usize::from(delta.unsigned_abs()));
     let read_len = usize::from(read.0.len).min(MAX_PACKED_READ_LEN);
     let sp = spans.get(s_idx)?;
+    if !(1..=MAX_SR_INDEL_LEN).contains(&len) {
+        return None;
+    }
+    if s_idx > 0 && g_pos == sp.start && delta > 0 {
+        g_pos = right_slide_acceptor_del(&chr.ref_seq, *sp, g_pos, len);
+    }
     let near_end = r_pos < usize::from(mate.r_start) + INDEL_END_MARGIN
         || r_pos + if delta < 0 { len } else { 0 } + INDEL_END_MARGIN > r_end;
-    let near_sj = is_near_sj(mate, (s_idx, spans.len(), *sp), g_pos, cfg.sj_margin);
-    if !(1..=MAX_SR_INDEL_LEN).contains(&len) || near_end || near_sj {
+    let margin = indel_sj_margin(chr, mate, (s_idx, g_pos, len), cfg.sj_margin);
+    let near_sj = is_near_sj(mate, (s_idx, spans.len(), *sp), g_pos, margin);
+    if near_end || near_sj {
         return None;
     }
     let gap = (r_pos, g_pos, delta, read_len);
@@ -470,212 +596,52 @@ fn is_skewed_canonical_editing_site(ref_seq: &[u8], r: &ShortVcfRecord, pair: (u
     motif && exact_beta_binomial_two_sided_p(r.alt_count, n, 0.5, 0.005) < 1e-4
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn left_normalize_handles_homopolymers_and_tandem_repeats() {
-        // 4-bp T deletion right-aligned inside ACTTTTTTTTTTTG -> pos 1 (C), REF=CTTTT, ALT=C
-        let r = b"ACTTTTTTTTTTTG";
-        let got = left_normalize_indel(r, 7, b"TTTTT".to_vec(), b"T".to_vec());
-        assert_eq!(got, Some((1, b"CTTTT".to_vec(), b"C".to_vec())));
-
-        // 1-bp C insertion right-aligned inside ACCCCCT -> pos 0 (A), REF=A, ALT=AC
-        let r2 = b"ACCCCCT";
-        let got2 = left_normalize_indel(r2, 5, b"C".to_vec(), b"CC".to_vec());
-        assert_eq!(got2, Some((0, b"A".to_vec(), b"AC".to_vec())));
-
-        // 2-bp CA tandem-repeat deletion inside GCACACACT (pos 4..7 = ACA) -> pos 0 (G), REF=GCA, ALT=G
-        let r3 = b"GCACACACT";
-        let got3 = left_normalize_indel(r3, 4, b"ACA".to_vec(), b"A".to_vec());
-        assert_eq!(got3, Some((0, b"GCA".to_vec(), b"G".to_vec())));
+/// Post-ADAR clipped-end `LowGQ` filter (`#407`): runs strictly AFTER [`flag_chrom_rna_editing`]
+/// and only on observations near an actual soft clip (`>= CLIP_END_MIN_CLIP` bp), so unclipped
+/// TSS/TES SNPs and ADAR clusters stay intact.
+pub(crate) fn flag_clipped_end_snvs<I>(
+    mut clip_it: std::iter::Peekable<I>,
+    records: &mut [ShortVcfRecord],
+    cfg: &ShortVcfConfig,
+) where
+    I: Iterator<Item = (u32, [u32; 4])>,
+{
+    if cfg.min_gq == 0 {
+        return;
     }
-
-    fn mk_snv(pos: u32, (r, a): (u8, u8), (rc, ac): (u32, u32), target: bool) -> ShortVcfRecord {
-        ShortVcfRecord::new(
-            (0, pos, r, a),
-            (rc, ac, rc + ac),
-            (GenotypeCall::Het, 40, [100, 0, 100]),
-            target,
-        )
-    }
-
-    #[test]
-    fn flag_chrom_rna_editing_tags_clustered_adar_and_skewed_wca_only() {
-        use crate::aligner::{IndexContig, VariantSplicedIndex};
-        let mut ref_seq = vec![b'G'; 300];
-        // Canonical WCA at pos 150: ACA -> C>T
-        ref_seq[149..152].copy_from_slice(b"ACA");
-        // Canonical WCA at pos 200: TCA -> C>T (balanced 20/20 germline het -> must NOT flag)
-        ref_seq[199..202].copy_from_slice(b"TCA");
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "chr1".into(),
-                seq: ref_seq,
-            }],
-            &[],
-            &[],
-        );
-        let chr = &idx.chroms[0];
-        let mut recs = vec![
-            // Clustered ADAR A>G (3 within 60 bp) -> all 3 flagged
-            mk_snv(10, (b'A', b'G'), (15, 15), false),
-            mk_snv(35, (b'A', b'G'), (15, 15), false),
-            mk_snv(60, (b'A', b'G'), (15, 15), false),
-            // Skewed WCA C>T (5/50, AF=0.10, p << 1e-4) -> flagged
-            mk_snv(150, (b'C', b'T'), (45, 5), false),
-            // Balanced WCA C>T (25/50, AF=0.50) -> NOT flagged
-            mk_snv(200, (b'C', b'T'), (25, 25), false),
-            // Indexed --vcf target site at same skewed WCA -> NEVER flagged
-            mk_snv(150, (b'C', b'T'), (45, 5), true),
-        ];
-        // Indel at pos 10 -> NEVER flagged
-        let mut indel = mk_snv(10, (b'A', b'G'), (15, 15), false);
-        indel.ref_allele = b"AT".to_vec();
-        indel.alt_allele = b"A".to_vec();
-        recs.push(indel);
-
-        flag_chrom_rna_editing(chr, &mut recs);
-        assert!(recs[0].is_rna_edit && recs[1].is_rna_edit && recs[2].is_rna_edit);
-        assert!(recs[3].is_rna_edit, "skewed WCA should be tagged RNA_EDIT");
-        assert!(!recs[4].is_rna_edit, "balanced het must remain PASS");
-        assert!(!recs[5].is_rna_edit, "target site must never be tagged");
-        assert!(!recs[6].is_rna_edit, "indels must never be tagged");
-    }
-
-    /// Q7: three sites must lie within 100 bp together, not each within 100 bp of the middle one, and
-    /// homozygous calls neither count nor get the flag.
-    #[test]
-    fn adar_cluster_is_three_het_calls_within_100_bp() {
-        let flagged = |sites: &[(u32, GenotypeCall)]| -> Vec<u32> {
-            let mut recs: Vec<_> = (sites.iter())
-                .map(|&(p, gt)| ShortVcfRecord {
-                    gt,
-                    ..mk_snv(p, (b'A', b'G'), (15, 15), false)
-                })
-                .collect();
-            flag_chrom_rna_editing(&IndexedChrom::default(), &mut recs);
-            let edits = recs.iter().filter(|r| r.is_rna_edit);
-            edits.map(|r| r.pos_0b).collect()
-        };
-        let (het, hom) = (GenotypeCall::Het, GenotypeCall::HomAlt);
-        assert_eq!(flagged(&[(5, het), (92, het), (178, het)]), [0u32; 0]);
-        let four = [(5, het), (50, het), (105, het), (170, het)];
-        assert_eq!(flagged(&four), [5, 50, 105]);
-        assert_eq!(flagged(&[(5, hom), (50, hom), (70, hom)]), [0u32; 0]);
-        assert_eq!(flagged(&[(5, het), (50, hom), (70, het)]), [0u32; 0]);
-    }
-
-    #[test]
-    fn extract_mate_indels_handles_del_and_stale_offset_without_looping() {
-        use crate::aligner::{IndexContig, VariantSplicedIndex};
-        use crate::realign::RealignTier;
-        use crate::splicing::AlignedSpan;
-        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".to_vec();
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "chr1".into(),
-                seq: ref_seq.clone(),
-            }],
-            &[],
-            &[],
-        );
-        let chr = &idx.chroms[0];
-        let read = PackedRead2Bit::from_ascii(&ref_seq[..42], &[b'I'; 42]);
-        let mut mate = MateAlignment::single_span(
-            (0, false, RealignTier::Tier1AMicroWfa),
-            (0, 0, 0, 0),
-            (2, 40),
-            AlignedSpan::new(5, 45, 38),
-        );
-        (mate.indel_r_pos, mate.indel_delta) = (0, 2);
-        let mut out = MateIndels::default();
-        extract_mate_indels(
-            chr,
-            &mate,
-            (&read, &[b'I'; 42]),
-            &ShortVcfConfig::default(),
-            &mut out,
-        );
-        assert_eq!(out, MateIndels::default());
-        (mate.indel_r_pos, mate.indel_delta) = (12, 2);
-        extract_mate_indels(
-            chr,
-            &mate,
-            (&read, &[b'I'; 42]),
-            &ShortVcfConfig::default(),
-            &mut out,
-        );
-        assert_eq!((out.keys.len(), out.unresolved.len()), (1, 0));
-        let k = &out.keys[0];
-        assert_eq!((k.0.0, k.0.2.len(), k.0.3.len()), (0, 3, 1));
-    }
-
-    #[test]
-    fn left_shifted_homopolymer_del_is_hom_alt_and_snp_at_pos1_counts_as_non_del() {
-        use crate::aligner::{IndexContig, VariantSplicedIndex};
-        use crate::realign::RealignTier;
-        use crate::short_vcf::ShortReadVcfAccumulator;
-        use crate::splicing::AlignedSpan;
-        // Homopolymer TTTTTT at 15..21 (anchor C at 14): 1-bp T del placed at g_pos=20 left-shifts to pos 14 (CT->C).
-        let mut ref_seq = b"ACGTACGTACGTAGCTTTTTTACGTACGTACGTACGTACGTACGTACG".to_vec();
-        ref_seq[14] = b'C';
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "chr1".into(),
-                seq: ref_seq.clone(),
-            }],
-            &[],
-            &[],
-        );
-        let del_seq = [&ref_seq[..20], &ref_seq[21..41]].concat();
-        let qual = vec![b'I'; del_seq.len()];
-        let del_read = PackedRead2Bit::from_ascii(&del_seq, &qual);
-        let mut del_mate = MateAlignment::single_span(
-            (0, false, RealignTier::Tier1AMicroWfa),
-            (1, 0, 0, 0),
-            (0, u16::try_from(del_seq.len()).unwrap_or(0)),
-            AlignedSpan::new(0, 41, 40),
-        );
-        (del_mate.indel_r_pos, del_mate.indel_delta) = (20, 1);
-
-        let mut acc = ShortReadVcfAccumulator::new();
-        for _ in 0..12 {
-            acc.observe_mate(&idx.chroms, &del_mate, &del_read, &qual);
+    for rec in records.iter_mut() {
+        if !rec.ref_allele.is_empty()
+            || rec.is_target_site
+            || rec.is_rna_edit
+            || rec.is_low_gq
+            || matches!(rec.gt, GenotypeCall::HomRef | GenotypeCall::Missing)
+        {
+            continue;
         }
-        let recs = acc.finish(&idx.chroms, &ShortVcfConfig::default());
-        let d = recs.iter().find(|r| !r.ref_allele.is_empty()).expect("del");
-        assert_eq!(
-            (d.pos_0b, d.ref_allele.as_slice(), d.alt_allele.as_slice()),
-            (14, b"CT".as_slice(), b"C".as_slice())
-        );
-        assert_eq!(
-            (d.ref_count, d.alt_count, d.depth, d.gt),
-            (0, 12, 12, GenotypeCall::HomAlt)
-        );
-
-        // Add 12 non-deletion reads carrying a SNP (T->A) at pos 15 (norm_pos + 1): must yield Het 12/12.
-        let mut snp_seq = ref_seq[..40].to_vec();
-        snp_seq[15] = b'A';
-        let snp_read = PackedRead2Bit::from_ascii(&snp_seq, &qual);
-        let snp_mate = MateAlignment::single_span(
-            (0, false, RealignTier::Tier0HammingVcf),
-            (1, 0, 0, 0),
-            (0, u16::try_from(snp_seq.len()).unwrap_or(0)),
-            AlignedSpan::new(0, 40, 40),
-        );
-        for _ in 0..12 {
-            acc.observe_mate(&idx.chroms, &snp_mate, &snp_read, &qual);
-        }
-        let recs2 = acc.finish(&idx.chroms, &ShortVcfConfig::default());
-        let d2 = recs2
+        let pos = rec.pos_0b;
+        while clip_it.next_if(|e| e.0 < pos).is_some() {}
+        let clip_c = clip_it.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
+        let Some(alt_i) = b"ACGT"
             .iter()
-            .find(|r| !r.ref_allele.is_empty())
-            .expect("het del");
-        assert_eq!(
-            (d2.ref_count, d2.alt_count, d2.depth, d2.gt),
-            (12, 12, 24, GenotypeCall::Het)
-        );
+            .position(|&c| c == rec.alt_base.to_ascii_uppercase())
+        else {
+            continue;
+        };
+        let clip_alt = clip_c[alt_i].min(rec.alt_count);
+        if clip_alt == 0 || clip_alt.saturating_mul(3) < rec.alt_count.saturating_mul(2) {
+            continue;
+        }
+        let clean_alt = rec.alt_count.saturating_sub(clip_alt);
+        let (gt, _, pl) = compute_diploid_genotype_likelihoods(rec.ref_count, clean_alt);
+        let supported = clean_alt >= cfg.min_alt_count
+            && !matches!(gt, GenotypeCall::HomRef | GenotypeCall::Missing)
+            && pl[0] >= cfg.min_gq;
+        if !supported {
+            rec.is_low_gq = true;
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "short_vcf_indel_tests.rs"]
+mod tests;

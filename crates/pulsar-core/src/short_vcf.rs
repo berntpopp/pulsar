@@ -3,14 +3,15 @@ use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
 use crate::short_vcf_genotype::build_indel_site;
+pub(crate) use crate::short_vcf_indel::extract_hq_base;
 use crate::short_vcf_indel::{
-    MateIndels, SrIndelKey, extract_mate_indels, filter_indel_shadow_snvs, flag_chrom_rna_editing,
+    CLIP_END_MARGIN, CLIP_END_MIN_CLIP, MateIndels, SrIndelKey, extract_mate_indels,
+    filter_indel_shadow_snvs, flag_chrom_rna_editing, flag_clipped_end_snvs, is_near_sj,
     record_pair_indels,
 };
 use crate::short_vcf_span::{
     Carriers, MateEvidence, SpanDelta, SpanningDepth, TrustedSpans, indel_ref_depth,
 };
-use crate::splicing::AlignedSpan;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -132,6 +133,8 @@ fn base_to_idx(b: u8) -> Option<usize> {
 }
 /// `(pos, 2-bit base, Phred)` observations of one mate.
 type MateBases<'a> = &'a [(u32, u8, u8)];
+/// `(indel-end bounds, soft-clip-end bounds)` of one mate.
+type MateBounds = ((u32, u32), (u32, Option<u32>));
 /// One pair for [`ShortReadVcfAccumulator::observe_pairs`]: `(m1, m2)`, `(r1, r2)`, `(q1, q2)`.
 pub type VcfPairObs<'a> = (
     (Option<&'a MateAlignment>, Option<&'a MateAlignment>),
@@ -149,6 +152,8 @@ pub struct ShortReadVcfAccumulator {
     site_counts: PosSums<[u32; 4]>,
     /// Subset of `site_counts` from indel-explaining read ends (`#406`), subtracted only near called indels.
     end_site_counts: PosSums<[u32; 4]>,
+    /// Subset of `site_counts` within [`CLIP_END_MARGIN`] of a `>= CLIP_END_MIN_CLIP` soft clip (`#407`).
+    clip_end_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
     ref_deltas: PosSums<i32>,
     /// Fragments that can tell REF from an indel, by position (see [`crate::short_vcf_span`]).
@@ -246,16 +251,20 @@ impl ShortReadVcfAccumulator {
             evidence(m1, s1, &indels[0], chr1),
             evidence(m2, s2, &indels[1], chr2),
         ]);
+        let bounds = [
+            (tails[0], indels[0].clip_ends),
+            (tails[1], indels[1].clip_ends),
+        ];
         let overlap = cid1 == cid2
             && !s1.is_empty()
             && !s2.is_empty()
             && s1[0].0 <= s2[n2 - 1].0
             && s2[0].0 <= s1[n1 - 1].0;
         if overlap {
-            self.count_overlap_bases(cid1, ref1, [s1, s2], tails);
+            self.count_overlap_bases(cid1, ref1, [s1, s2], bounds);
         } else {
-            self.count_mate_bases(cid1, ref1, s1, tails[0]);
-            self.count_mate_bases(cid2, ref2, s2, tails[1]);
+            self.count_mate_bases(cid1, ref1, s1, bounds[0]);
+            self.count_mate_bases(cid2, ref2, s2, bounds[1]);
         }
     }
     fn count_overlap_bases(
@@ -263,28 +272,31 @@ impl ShortReadVcfAccumulator {
         cid: u8,
         ref_seq: &[u8],
         [s1, s2]: [MateBases<'_>; 2],
-        tails: [(u32, u32); 2],
+        bounds: [MateBounds; 2],
     ) {
-        let in_tail = |t: (u32, u32), p: u32| p < t.0 || p >= t.1;
+        let flags_of = |(t, c): MateBounds, p: u32| {
+            (p < t.0 || p >= t.1, p < c.0 || c.1.is_some_and(|h| p >= h))
+        };
         let (mut i, mut j, mut run) = (0usize, 0usize, None);
         while i < s1.len() || j < s2.len() {
             if j == s2.len() || (i < s1.len() && s1[i].0 < s2[j].0) {
                 let p = s1[i].0;
-                self.count_base_ref(cid, ref_seq, (p, s1[i].1, in_tail(tails[0], p)), &mut run);
+                self.count_base_ref(cid, ref_seq, (p, s1[i].1, flags_of(bounds[0], p)), &mut run);
                 i += 1;
             } else if i == s1.len() || s2[j].0 < s1[i].0 {
                 let p = s2[j].0;
-                self.count_base_ref(cid, ref_seq, (p, s2[j].1, in_tail(tails[1], p)), &mut run);
+                self.count_base_ref(cid, ref_seq, (p, s2[j].1, flags_of(bounds[1], p)), &mut run);
                 j += 1;
             } else {
                 let p = s1[i].0;
                 if let Some(base) = mate_consensus((s1[i].1, s1[i].2), (s2[j].1, s2[j].2)) {
-                    let is_end = if s1[i].1 == s2[j].1 {
-                        in_tail(tails[0], p) && in_tail(tails[1], p)
+                    let flags = if s1[i].1 == s2[j].1 {
+                        let (f1, f2) = (flags_of(bounds[0], p), flags_of(bounds[1], p));
+                        (f1.0 && f2.0, f1.1 && f2.1)
                     } else {
-                        in_tail(tails[usize::from(s1[i].1 != base)], p)
+                        flags_of(bounds[usize::from(s1[i].1 != base)], p)
                     };
-                    self.count_base_ref(cid, ref_seq, (p, base, is_end), &mut run);
+                    self.count_base_ref(cid, ref_seq, (p, base, flags), &mut run);
                 }
                 (i, j) = (i + 1, j + 1);
             }
@@ -305,11 +317,15 @@ impl ShortReadVcfAccumulator {
         cid: u8,
         ref_seq: &[u8],
         bases: MateBases<'_>,
-        tail: (u32, u32),
+        (tail, clip): MateBounds,
     ) {
         let mut run = None;
         for &(p, b, _) in bases {
-            self.count_base_ref(cid, ref_seq, (p, b, p < tail.0 || p >= tail.1), &mut run);
+            let flags = (
+                p < tail.0 || p >= tail.1,
+                p < clip.0 || clip.1.is_some_and(|h| p >= h),
+            );
+            self.count_base_ref(cid, ref_seq, (p, b, flags), &mut run);
         }
         self.flush_run(cid, run);
     }
@@ -350,7 +366,7 @@ impl ShortReadVcfAccumulator {
         &mut self,
         cid: u8,
         ref_seq: &[u8],
-        (pos, base, is_end): (u32, u8, bool),
+        (pos, base, (is_end, is_clip)): (u32, u8, (bool, bool)),
         run: &mut Option<(u32, u32)>,
     ) {
         const BASES: [u8; 4] = *b"ACGT";
@@ -363,6 +379,9 @@ impl ShortReadVcfAccumulator {
             self.site_counts.add((cid, pos), one);
             if is_end {
                 self.end_site_counts.add((cid, pos), one);
+            }
+            if is_clip {
+                self.clip_end_counts.add((cid, pos), one);
             }
             return;
         }
@@ -397,6 +416,7 @@ impl ShortReadVcfAccumulator {
         }
         self.site_counts.merge(&other.site_counts);
         self.end_site_counts.merge(&other.end_site_counts);
+        self.clip_end_counts.merge(&other.clip_end_counts);
         self.ref_deltas.merge(&other.ref_deltas);
         self.span_deltas.merge(&other.span_deltas);
         other
@@ -492,6 +512,16 @@ impl ShortReadVcfAccumulator {
                 out.extend(build_indel_site(&keys, ref_c, (seq, coverage), cfg));
             }
         }
+        self.post_filter_chrom(chroms, (cid, c8), &mut out, cfg);
+        out
+    }
+    fn post_filter_chrom(
+        &self,
+        chroms: &[IndexedChrom],
+        (cid, c8): (usize, u8),
+        out: &mut Vec<ShortVcfRecord>,
+        cfg: &ShortVcfConfig,
+    ) {
         filter_indel_shadow_snvs(
             chroms,
             cid,
@@ -499,7 +529,7 @@ impl ShortReadVcfAccumulator {
                 self.end_site_counts.chrom_iter(cid).peekable(),
                 self.site_counts.chrom_iter(cid).peekable(),
             ),
-            &mut out,
+            out,
             |pos, mut counts, ref_count| {
                 if let Some(i) = ref_idx(chroms, (c8, pos)) {
                     counts[i] = ref_count;
@@ -508,9 +538,9 @@ impl ShortReadVcfAccumulator {
             },
         );
         if let Some(chr) = chroms.get(cid) {
-            flag_chrom_rna_editing(chr, &mut out);
+            flag_chrom_rna_editing(chr, out);
         }
-        out
+        flag_clipped_end_snvs(self.clip_end_counts.chrom_iter(cid).peekable(), out, cfg);
     }
     fn record_at(
         &self,
@@ -545,8 +575,13 @@ impl ShortReadVcfAccumulator {
         let oriented = if mate.is_rc { read.revcomp() } else { *read };
         extract_mate_indels(chr, mate, (&oriented, qual), &self.cfg, indels_out);
         let spans = mate.spans_slice();
-        let mut r_pos = usize::from(mate.r_start).min(read_len);
+        let r_start = usize::from(mate.r_start).min(read_len);
+        let mut r_pos = r_start;
         let r_end = usize::from(mate.r_end_u16()).min(read_len);
+        let (clip_l, clip_r) = (
+            r_start >= CLIP_END_MIN_CLIP,
+            read_len.saturating_sub(r_end) >= CLIP_END_MIN_CLIP,
+        );
         let ((indels, n_ind), mut ind_idx, mut count) = (mate.indels_u16(), 0usize, 0usize);
         for (s_idx, sp) in spans.iter().enumerate() {
             let mut g_pos = sp.start;
@@ -573,6 +608,15 @@ impl ShortReadVcfAccumulator {
                     && let Some((b, q)) =
                         extract_hq_base(&oriented, qual, r_ctx, self.cfg.min_base_qual)
                 {
+                    if clip_l && r_pos < r_start + CLIP_END_MARGIN {
+                        indels_out.clip_ends.0 = g_pos.saturating_add(1);
+                    }
+                    if clip_r
+                        && r_pos + CLIP_END_MARGIN >= r_end
+                        && indels_out.clip_ends.1.is_none()
+                    {
+                        indels_out.clip_ends.1 = Some(g_pos);
+                    }
                     (out[count], count) = ((g_pos, b, q), count + 1);
                 }
                 (r_pos, g_pos) = (r_pos + 1, g_pos + 1);
@@ -580,44 +624,6 @@ impl ShortReadVcfAccumulator {
         }
         count
     }
-}
-#[inline]
-pub(crate) fn is_near_sj(
-    mate: &MateAlignment,
-    (s_idx, n_spans, sp): (usize, usize, AlignedSpan),
-    g_pos: u32,
-    margin: u32,
-) -> bool {
-    margin > 0
-        && (n_spans > 1 || mate.junc_cnt > 0)
-        && ((s_idx > 0 && g_pos < sp.start.saturating_add(margin))
-            || (s_idx + 1 < n_spans && g_pos.saturating_add(margin) > sp.end)
-            || mate.junctions_slice().iter().any(|j| {
-                g_pos.abs_diff(j.donor_pos) < margin || g_pos.abs_diff(j.acceptor_pos) < margin
-            }))
-}
-#[inline]
-#[expect(clippy::cast_possible_truncation, reason = "2-bit base index in 0..4")]
-pub(crate) fn extract_hq_base(
-    oriented: &PackedRead2Bit,
-    qual: &[u8],
-    (r_pos, read_len, is_rc): (usize, usize, bool),
-    min_base_qual: u8,
-) -> Option<(u8, u8)> {
-    let (w, b) = (r_pos >> 6, r_pos & 63);
-    if ((oriented.n_mask[w] >> b) & 1) != 0 {
-        return None;
-    }
-    let phred = if qual.len() == read_len {
-        let q = qual[if is_rc { read_len - 1 - r_pos } else { r_pos }];
-        if q >= 33 { q - 33 } else { q }
-    } else if ((oriented.hq_mask[w] >> b) & 1) != 0 {
-        37
-    } else {
-        0
-    };
-    let bits = (((oriented.seq_hi[w] >> b) & 1) << 1) | ((oriented.seq_lo[w] >> b) & 1);
-    (phred >= min_base_qual).then_some((bits as u8, phred))
 }
 /// One call per molecule where mates overlap: agreeing bases count once; on disagreement the mate
 /// at least `10` Phred higher wins (>= 90% posterior that it is the correct one), else no call.

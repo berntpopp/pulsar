@@ -191,6 +191,11 @@ fn pack_rescued_spans(
 }
 
 #[inline]
+fn max_overhang_edits(len: usize) -> u8 {
+    u8::try_from((len >> 3).clamp(2, 4)).unwrap_or(4)
+}
+
+#[inline]
 pub(crate) fn overhang_qual(len: usize, edits: u8) -> i32 {
     i32::try_from(len).unwrap_or(0) - 4 * i32::from(edits)
 }
@@ -217,7 +222,7 @@ fn skip_denovo_overhang(
     best.is_some_and(|h| h.edits <= max_edits && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
         || rem < 5
         || core_len < ctx.min_denovo_core
-        || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + ((core_len * 3) >> 7)
+        || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + (core_len >> 4)
 }
 
 pub(crate) fn rescue_right_overhang(
@@ -280,7 +285,7 @@ pub(crate) fn eval_right_splice(
         extend_exon_right(ctx.chr, ctx.read, b, a as usize);
     let len1 = r_outer.saturating_sub(b);
     let min_mid = if allow_chain { min_req.min(3) } else { min_req };
-    if len1 < min_mid || edits > 2 {
+    if len1 < min_mid || edits > max_overhang_edits(len1) {
         return None;
     }
     let (mut m_len1, mut chain, mut penalty) = (u16::try_from(len1).unwrap_or(0), None, 0);
@@ -463,7 +468,7 @@ pub(crate) fn eval_left_splice(
         extend_exon_left(ctx.chr, ctx.read, b, d as usize);
     let len = b.saturating_sub(r_outer);
     let min_mid = if allow_chain { min_req.min(3) } else { min_req };
-    if len < min_mid || edits > 2 {
+    if len < min_mid || edits > max_overhang_edits(len) {
         return None;
     }
     let (mut m_len1, mut chain, mut penalty) = (u16::try_from(len).unwrap_or(0), None, 0);

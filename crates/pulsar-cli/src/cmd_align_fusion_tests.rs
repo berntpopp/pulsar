@@ -508,3 +508,43 @@ fn discordant_pair_assigned_only_to_single_best_row() {
     assert_eq!(coord_tie[0].reads, vec![1]);
     assert_eq!(coord_tie[1].reads, vec![2, 100]);
 }
+
+#[test]
+fn bcr_abl1_canonical_isoforms_survive_while_noncanonical_shadow_merges() {
+    use pulsar_core::quant::QuantTranscript;
+    use pulsar_core::splicing::SpliceStrand::Forward;
+    let tx = |gene: &str, chrom_id: u8, exons: Vec<(u32, u32)>| QuantTranscript {
+        transcript_id: format!("{gene}.1"),
+        gene_id: gene.to_owned(),
+        gene_name: gene.to_owned(),
+        chrom_id,
+        strand: Forward,
+        exons,
+    };
+    // BCR e13 ends at 1000, e14 ends at 1075 (75 bp apart); ABL1 a2 starts at 5000.
+    let annot = FusionAnnot::new(
+        2,
+        &[
+            tx("BCR", 0, vec![(800, 1000), (1015, 1075), (2000, 2200)]),
+            tx("ABL1", 1, vec![(4000, 4200), (5000, 6000)]),
+        ],
+    );
+    let e13a2 = row((0, 1000, '+'), (1, 5000, '+'), vec![0, 1]); // 2 reads (1:8 vs e14a2)
+    let e14a2 = row((0, 1075, '+'), (1, 5000, '+'), (10..26).collect()); // 16 reads
+    // Non-canonical stray-anchor shadow shifted 508 bp inside ABL1 (not at a splice site).
+    let shadow_b = row((0, 1075, '+'), (1, 5508, '+'), vec![30, 31]);
+    // Non-canonical shadow shifted 30 bp inside BCR e14 (not at a splice site: 30 bp from 1015/1075).
+    let shadow_a = row((0, 1045, '+'), (1, 5000, '+'), vec![40, 41]);
+
+    let merged = super::merge_sr_shadows(vec![e13a2, e14a2, shadow_b, shadow_a], &annot);
+    assert_eq!(merged.len(), 2, "both canonical BCR-ABL1 isoforms survive");
+    assert_eq!(
+        (merged[0].bp_a, merged[0].bp_b, merged[0].reads.len()),
+        (1000, 5000, 2)
+    );
+    assert_eq!(
+        (merged[1].bp_a, merged[1].bp_b, merged[1].reads.len()),
+        (1075, 5000, 20)
+    );
+    assert!(merged[1].reads.contains(&30) && merged[1].reads.contains(&40));
+}

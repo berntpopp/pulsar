@@ -386,6 +386,89 @@ fn add_discordant(rows: &mut [FusionRow], discordant: &[DiscordantPair]) {
     }
 }
 
+fn best_shadow_target(rows: &[FusionRow], i: usize, annot: &FusionAnnot) -> Option<usize> {
+    let at_site = |c: u8, p: u32| annot.splice_site_dist(c, p) <= SPLICE_SITE_TOL;
+    let both_sites = |r: &FusionRow| at_site(r.chrom_a, r.bp_a) && at_site(r.chrom_b, r.bp_b);
+    let minor = &rows[i];
+    if both_sites(minor) {
+        return None;
+    }
+    let same_gene = |c: u8, p1: u32, p2: u32| {
+        let (g1, g2) = (annot.genes_at(c, p1), annot.genes_at(c, p2));
+        !g1.is_empty() && g1.iter().any(|g| g2.contains(g))
+    };
+    rows.iter()
+        .enumerate()
+        .filter(|&(j, major)| {
+            j != i
+                && both_sites(major)
+                && major.reads.len() >= minor.reads.len()
+                && (major.chrom_a, major.strand_a, major.chrom_b, major.strand_b)
+                    == (minor.chrom_a, minor.strand_a, minor.chrom_b, minor.strand_b)
+        })
+        .filter_map(|(j, major)| {
+            let (da, db) = (
+                major.bp_a.abs_diff(minor.bp_a),
+                major.bp_b.abs_diff(minor.bp_b),
+            );
+            let shadow_b = da <= FUSION_BP_TOL
+                && db > FUSION_BP_TOL
+                && !at_site(minor.chrom_b, minor.bp_b)
+                && same_gene(minor.chrom_b, minor.bp_b, major.bp_b);
+            let shadow_a = db <= FUSION_BP_TOL
+                && da > FUSION_BP_TOL
+                && !at_site(minor.chrom_a, minor.bp_a)
+                && same_gene(minor.chrom_a, minor.bp_a, major.bp_a);
+            (shadow_a || shadow_b).then_some((
+                (
+                    Reverse(major.reads.len()),
+                    da.max(db),
+                    major.bp_a,
+                    major.bp_b,
+                    j,
+                ),
+                j,
+            ))
+        })
+        .min_by_key(|&(rank, _)| rank)
+        .map(|(_, j)| j)
+}
+
+/// Absorb short-read shadow rows whose shifted breakpoint is NOT at an annotated splice site into a
+/// canonical splice-site-anchored major row in the same gene pair (`#407`). Distinct canonical
+/// exon-exon isoforms (e.g. `BCR-ABL1` `e13a2`/`e14a2` 75 bp apart) both sit at annotated splice
+/// sites and are never merged.
+pub(crate) fn merge_sr_shadows(mut rows: Vec<FusionRow>, annot: &FusionAnnot) -> Vec<FusionRow> {
+    if annot.is_empty() || rows.len() < 2 {
+        return rows;
+    }
+    let target: Vec<Option<usize>> = (0..rows.len())
+        .map(|i| best_shadow_target(&rows, i, annot))
+        .collect();
+    for (i, dst) in target.iter().enumerate() {
+        if let Some(j) = *dst {
+            let (reads, cands) = (rows[i].reads.clone(), rows[i].cands.clone());
+            rows[j].reads.extend(reads);
+            rows[j].cands.extend(cands);
+        }
+    }
+    let mut out: Vec<FusionRow> = rows
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, mut r)| {
+            if target[i].is_some() {
+                return None;
+            }
+            r.reads.sort_unstable();
+            r.reads.dedup();
+            r.cands.sort_unstable();
+            Some(r)
+        })
+        .collect();
+    out.sort_by_key(|r| (r.chrom_a, r.bp_a, r.strand_a, r.chrom_b, r.bp_b, r.strand_b));
+    out
+}
+
 /// Short-read `--out-fusions` TSV: split-read rows (any count) plus the consistent discordant pairs,
 /// counted per fragment, keeping rows with `>= min_reads` fragments.
 pub(crate) fn write_sr_fusions(
@@ -396,6 +479,7 @@ pub(crate) fn write_sr_fusions(
     let mut rows = cluster_fusions(&ev.splits, FUSION_BP_TOL, 1);
     add_discordant(&mut rows, &ev.discordant);
     let names: Vec<&str> = ev.contigs.iter().map(String::as_str).collect();
+    let rows = merge_sr_shadows(merge_reciprocal(&rows, FUSION_BP_TOL), &ev.annot);
     let rows = finalize_rows(&rows, &ev.annot, &names, min_reads);
     write_output(path, format_fusion_tsv(&rows, &names, &ev.ids, &ev.annot))
 }

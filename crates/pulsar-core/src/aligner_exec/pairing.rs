@@ -295,6 +295,24 @@ fn side_beaten_margin(
     best
 }
 
+fn score_kept_spans(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    kept: &[crate::splicing::AlignedSpan],
+    nr_s: usize,
+) -> Option<(usize, usize, usize)> {
+    let (mut rp, mut ed, mut alt) = (nr_s, 0usize, 0usize);
+    for sp in kept {
+        let sp_len = (sp.end - sp.start) as usize;
+        let diag = i64::from(sp.start) - i64::try_from(rp).ok()?;
+        let (ew, aw) = compute_genomic_diff_words(chr, read, diag);
+        ed += count_range_ones(&ew, rp, rp + sp_len);
+        alt += count_range_ones(&aw, rp, rp + sp_len);
+        rp += sp_len;
+    }
+    Some((rp, ed, alt))
+}
+
 fn trim_outer_span(
     chr: &IndexedChrom,
     read: &PackedRead2Bit,
@@ -302,43 +320,59 @@ fn trim_outer_span(
     drop_first: bool,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
-    if cand.span_cnt != 2 || cand.indel_delta != 0 {
+    let (s_cnt, j_cnt) = (usize::from(cand.span_cnt), usize::from(cand.junc_cnt));
+    if s_cnt < 2 || j_cnt + 1 != s_cnt || cand.indel_delta != 0 {
         return None;
     }
-    let sp = cand.spans[usize::from(drop_first)];
-    let len = (sp.end - sp.start) as usize;
-    let (nr_s, nr_e) = if drop_first {
-        let re = usize::from(cand.r_end);
-        (re.checked_sub(len)?, re)
+    let (s_lo, s_hi) = if drop_first {
+        (1, s_cnt)
     } else {
-        let rs = usize::from(cand.r_start);
-        (rs, rs + len)
+        (0, s_cnt - 1)
     };
-    let non_lq = count_range_ones(&read.hq_mask, 0, usize::from(read.len));
-    if len < 28 || len * 2 < non_lq {
+    let (kept, kept_j) = (&cand.spans[s_lo..s_hi], &cand.junctions[s_lo..s_hi - 1]);
+    let drop_sp = cand.spans[if drop_first { 0 } else { s_cnt - 1 }];
+    let drop_len = (drop_sp.end - drop_sp.start) as usize;
+    let (rs, re) = (usize::from(cand.r_start), usize::from(cand.r_end));
+    let (nr_s, nr_e) = if drop_first {
+        (rs + drop_len, re)
+    } else {
+        (rs, re.checked_sub(drop_len)?)
+    };
+    let len = nr_e.checked_sub(nr_s)?;
+    if len < 28 || len * 2 < count_range_ones(&read.hq_mask, 0, usize::from(read.len)) {
         return None;
     }
-    let diag = i64::from(sp.start) - i64::try_from(nr_s).ok()?;
-    let (ew, aw) = compute_genomic_diff_words(chr, read, diag);
-    let ed = count_range_ones(&ew, nr_s, nr_e);
-    if ed * 8 > len {
+    let (rp, ed, alt) = score_kept_spans(chr, read, kept, nr_s)?;
+    if rp != nr_e || ed * 8 > len {
         return None;
     }
+    let junc_pen = kept_j.iter().fold(0u8, |p, j| {
+        p.saturating_add(u8::from(!is_annotated_junc(chr, j)) * 2)
+    });
     let (ed_u8, alt_u8) = (
         u8::try_from(ed).unwrap_or(u8::MAX),
-        u8::try_from(count_range_ones(&aw, nr_s, nr_e)).unwrap_or(0),
+        u8::try_from(alt).unwrap_or(0),
     );
-    let (score, clip) = score_with_softclip(read, nr_s, nr_e, ed_u8);
+    let (score, clip) = score_with_softclip(read, nr_s, nr_e, ed_u8.saturating_add(junc_pen));
     if score > cfg.max_edits_for_len(read.len) {
         return None;
     }
-    let mut trimmed = MateAlignment::single_span(
-        (cand.chrom_id, cand.is_rc, cand.tier),
-        (score, ed_u8, alt_u8, clip),
-        (u16::try_from(nr_s).ok()?, u16::try_from(nr_e).ok()?),
-        sp,
-    );
-    trimmed.nh = cand.nh.max(1);
+    let mut trimmed = MateAlignment {
+        edit_distance: score,
+        core_edits: ed_u8,
+        alt_matches: alt_u8,
+        soft_clipped: u16::from(clip),
+        r_start: u16::try_from(nr_s).ok()?,
+        r_end: u16::try_from(nr_e).ok()?,
+        nh: cand.nh.max(1),
+        span_cnt: u8::try_from(kept.len()).ok()?,
+        spans: MateAlignment::empty_spans(),
+        junc_cnt: u8::try_from(kept_j.len()).ok()?,
+        junctions: MateAlignment::empty_juncs(),
+        ..*cand
+    };
+    trimmed.spans[..kept.len()].copy_from_slice(kept);
+    trimmed.junctions[..kept_j.len()].copy_from_slice(kept_j);
     Some(trimmed)
 }
 
@@ -382,14 +416,12 @@ fn prune_novel_beaten_by_mate(
     other: &MateAlignment,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
-    if cand.junc_cnt == 0 || cand.sub_edits() == 0 || cand.span_cnt != 2 || cand.indel_delta != 0 {
+    let (n_s, n_j) = (usize::from(cand.span_cnt), usize::from(cand.junc_cnt));
+    if n_j == 0 || cand.sub_edits() == 0 || n_s < 2 || n_j + 1 != n_s || cand.indel_delta != 0 {
         return Some(cand);
     }
     let chr = index.chroms.get(usize::from(cand.chrom_id))?;
     let o_chr = index.chroms.get(usize::from(other.chrom_id))?;
-    if is_annotated_junc(chr, &cand.junctions[0]) {
-        return Some(cand);
-    }
     let oriented = if cand.is_rc {
         raw_read.revcomp()
     } else {
@@ -403,9 +435,13 @@ fn prune_novel_beaten_by_mate(
         (other.end_pos().saturating_add(MATE_RESCUE_WINDOW) as usize).min(o_chr.ref_seq.len()),
     );
     for drop_first in [false, true] {
-        let sp = cand.spans[usize::from(!drop_first)];
+        let (sp, j) = if drop_first {
+            (cand.spans[0], cand.junctions[0])
+        } else {
+            (cand.spans[n_s - 1], cand.junctions[n_j - 1])
+        };
         let len = (sp.end - sp.start) as usize;
-        if len < 10 || r_s + len > r_e {
+        if is_annotated_junc(chr, &j) || len < 10 || r_s + len > r_e {
             continue;
         }
         let (lo, hi, g_ref, r_ref) = if drop_first {
@@ -465,4 +501,64 @@ fn side_beaten_in_window(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{IndexContig, IndexTranscript};
+    use crate::realign::RealignTier;
+    use crate::splicing::{AlignedSpan, SpliceStrand};
+
+    #[test]
+    fn trim_outer_span_preserves_inner_annotated_junction_on_three_span_mate() {
+        let seq: Vec<u8> = (0..1_200).map(|i| b"ACGT"[(i * 7 + 3) & 3]).collect();
+        let tx = IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: vec![(100, 140), (300, 340)],
+        };
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: seq.clone(),
+            }],
+            &[],
+            &[tx],
+        );
+        let chr = &idx.chroms[0];
+        let read_seq = [&seq[100..140], &seq[300..340], &seq[900..930]].concat();
+        let read = PackedRead2Bit::from_ascii(&read_seq, &vec![b'I'; read_seq.len()]);
+        let mut mate = MateAlignment::single_span(
+            (0, false, RealignTier::Tier0HammingVcf),
+            (4, 2, 0, 0),
+            (0, 110),
+            AlignedSpan::new(100, 140, 40),
+        );
+        mate.spans[1] = AlignedSpan::new(300, 340, 40);
+        mate.spans[2] = AlignedSpan::new(900, 930, 30);
+        mate.span_cnt = 3;
+        mate.junctions[0] = CandidateJunction::new(140, 300, 40, 40, SpliceStrand::Forward);
+        mate.junctions[1] = CandidateJunction::new(340, 900, 40, 30, SpliceStrand::Forward);
+        mate.junc_cnt = 2;
+
+        let trimmed = trim_outer_span(chr, &read, &mate, false, &AlignConfig::default())
+            .expect("3-span outer trim keeps inner 2-span annotated alignment");
+        assert_eq!(
+            (
+                trimmed.span_cnt,
+                trimmed.junc_cnt,
+                trimmed.r_start,
+                trimmed.r_end
+            ),
+            (2, 1, 0, 80)
+        );
+        assert_eq!(
+            (
+                trimmed.junctions[0].donor_pos,
+                trimmed.junctions[0].acceptor_pos
+            ),
+            (140, 300)
+        );
+    }
 }

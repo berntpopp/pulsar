@@ -356,23 +356,62 @@ fn near_left_probe(ctx: &CoreContext<'_>, b: usize, has_5p: bool) -> Option<Near
 }
 
 /// Scan each breakpoint's k-mer over its window and test every hit, in breakpoint order.
+/// When `core_has_edits` and the primary 10-mer finds no hit, retry with a disjoint 2nd 10-mer
+/// further into the overhang (`#407` T2: high-error reads).
 fn run_near_probes(
+    ctx: &CoreContext<'_>,
+    probes: &[Option<NearProbe>],
+    core_has_edits: bool,
+    best: &mut Option<(i32, OverhangHit)>,
+) {
+    if ctx.cfg.overhang_single_scan {
+        single_scan_near(ctx, probes, best);
+    } else {
+        for p in probes.iter().flatten() {
+            if p.skip(best.is_some()) {
+                continue;
+            }
+            let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
+            let n = scan_bitplane_pattern(&ctx.chr.blocks, p.range, &p.pat, &mut hits);
+            for &h in &hits[..n] {
+                p.eval(ctx, h, best);
+            }
+        }
+    }
+    if best.is_none() && core_has_edits {
+        fallback_second_10mer(ctx, probes, best);
+    }
+}
+
+/// Fallback scan with a second disjoint 10-mer past the primary locator when `core_edits > 0`
+/// and the primary 10-mer missed due to a sequencing error (`#407` T2).
+fn fallback_second_10mer(
     ctx: &CoreContext<'_>,
     probes: &[Option<NearProbe>],
     best: &mut Option<(i32, OverhangHit)>,
 ) {
-    if ctx.cfg.overhang_single_scan {
-        return single_scan_near(ctx, probes, best);
+    let Some(loc) = primary_locator(probes) else {
+        return;
+    };
+    let k2 = if loc.right {
+        let base = loc.k_pos + loc.pat.len;
+        informative_shift(ctx, 10, |o| Some(base + o)).map(|o| base + o)
+    } else {
+        informative_shift(ctx, 10, |o| loc.k_pos.checked_sub(10 + o))
+            .and_then(|o| loc.k_pos.checked_sub(10 + o))
+    };
+    if let Some(k2) = k2 {
+        let pat = build_kmer_pattern(ctx.read, k2, 10);
+        scan_near_locator(ctx, probes, (k2, &pat), false, best);
     }
-    for p in probes.iter().flatten() {
-        if p.skip(best.is_some()) {
-            continue;
-        }
-        let mut hits = [0usize; 64]; // Alu-rich introns: 16 slots filled before the true site
-        let n = scan_bitplane_pattern(&ctx.chr.blocks, p.range, &p.pat, &mut hits);
-        for &h in &hits[..n] {
-            p.eval(ctx, h, best);
-        }
+}
+
+fn primary_locator(probes: &[Option<NearProbe>]) -> Option<&NearProbe> {
+    let all = probes.iter().flatten();
+    if probes.iter().flatten().any(|p| p.right) {
+        all.max_by_key(|p| p.k_pos)
+    } else {
+        all.min_by_key(|p| p.k_pos + p.pat.len) // left k-mers differ in length (8 / 10)
     }
 }
 
@@ -385,24 +424,28 @@ fn single_scan_near(
     probes: &[Option<NearProbe>],
     best: &mut Option<(i32, OverhangHit)>,
 ) {
-    let all = probes.iter().flatten();
-    let loc = if probes.iter().flatten().any(|p| p.right) {
-        all.max_by_key(|p| p.k_pos)
-    } else {
-        all.min_by_key(|p| p.k_pos + p.pat.len) // left k-mers differ in length (8 / 10)
-    };
-    let Some(loc) = loc else { return };
-    let lk = loc.pat.len;
-    // each active probe's window, moved onto the locator k-mer
+    if let Some(loc) = primary_locator(probes) {
+        scan_near_locator(ctx, probes, (loc.k_pos, &loc.pat), true, best);
+    }
+}
+
+fn scan_near_locator(
+    ctx: &CoreContext<'_>,
+    probes: &[Option<NearProbe>],
+    (loc_k, loc_pat): (usize, &BitPattern),
+    verify_probe_kmer: bool,
+    best: &mut Option<(i32, OverhangHit)>,
+) {
+    let lk = loc_pat.len;
     let (lo, hi) = probes
         .iter()
         .flatten()
         .filter(|p| !p.skip(best.is_some()))
         .map(|p| {
-            let lo = (p.range.0 + loc.k_pos).saturating_sub(p.k_pos);
+            let lo = (p.range.0 + loc_k).saturating_sub(p.k_pos);
             (
                 lo,
-                (p.range.1 + loc.k_pos + lk).saturating_sub(p.k_pos + p.pat.len),
+                (p.range.1 + loc_k + lk).saturating_sub(p.k_pos + p.pat.len),
             )
         })
         .fold((usize::MAX, 0), |(a, b), (l, h)| (a.min(l), b.max(h)));
@@ -411,15 +454,15 @@ fn single_scan_near(
     }
     let mut hits = [0usize; 64];
     let range = (lo, hi.min(ctx.chr.ref_seq.len()));
-    let n = scan_bitplane_pattern(&ctx.chr.blocks, range, &loc.pat, &mut hits);
+    let n = scan_bitplane_pattern(&ctx.chr.blocks, range, loc_pat, &mut hits);
     for p in probes.iter().flatten() {
         // Decided once per breakpoint, before its hits, as the per-breakpoint (v0.20) path does.
         if p.skip(best.is_some()) {
             continue;
         }
-        let same = p.k_pos == loc.k_pos && p.pat.len == lk;
+        let same = !verify_probe_kmer || (p.k_pos == loc_k && p.pat.len == lk);
         for &h in &hits[..n] {
-            let Some(hb) = (h + p.k_pos).checked_sub(loc.k_pos) else {
+            let Some(hb) = (h + p.k_pos).checked_sub(loc_k) else {
                 continue;
             };
             if hb >= p.range.0 && hb + p.pat.len <= p.range.1 && (same || kmer_at(ctx, &p.pat, hb))
@@ -456,7 +499,8 @@ pub(crate) fn try_near_right_overhang(
             .then(|| near_right_probe(ctx, b_lo + i))
             .flatten()
     });
-    run_near_probes(ctx, &probes, best);
+    let core_has_edits = count_range_ones(&ctx.err_words, core_l, core_r) > 0;
+    run_near_probes(ctx, &probes, core_has_edits, best);
 }
 
 /// Near left overhang (read `..b`): donor partner `40..16_384` bp upstream of the acceptor.
@@ -478,7 +522,8 @@ pub(crate) fn try_near_left_overhang(
             .then(|| near_left_probe(ctx, b_lo + i, has_5p))
             .flatten()
     });
-    run_near_probes(ctx, &probes, best);
+    let core_has_edits = count_range_ones(&ctx.err_words, core_l, core_r) > 0;
+    run_near_probes(ctx, &probes, core_has_edits, best);
 }
 
 /// Read bases before a clipped 3' end where the exon core search starts (one syncmer length).

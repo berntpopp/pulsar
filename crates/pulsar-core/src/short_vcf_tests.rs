@@ -3,6 +3,7 @@ use crate::aligner::{IndexContig, VariantSplicedIndex};
 use crate::realign::RealignTier;
 use crate::short_vcf_genotype::triallelic_call;
 use crate::short_vcf_span::{Carriers, RefDepth};
+use crate::splicing::AlignedSpan;
 use GenotypeCall::{Het, HomAlt, HomRef};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;

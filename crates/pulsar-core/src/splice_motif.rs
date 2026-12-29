@@ -113,7 +113,7 @@ pub(crate) fn denovo_overhang_penalty(
     let ok = if len < 12 {
         ed == 0 && short_ok
     } else {
-        ed <= 1
+        ed <= 4 && (ed <= 1 || usize::from(ed) * 10 <= len)
     };
     ok.then(|| {
         if ed == 0 && is_strict_canonical_gt_ag(chr, du, au, strand) {

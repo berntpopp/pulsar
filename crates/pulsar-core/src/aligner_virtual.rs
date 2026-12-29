@@ -441,26 +441,50 @@ impl Gap<'_> {
         best.map(|(_, cut, split)| (cut, split))
     }
 
-    /// Rightmost split, sliding left over bases both diagonals match alike, whose deleted bases all
-    /// lie in one exon.
+    /// Rightmost split, sliding left over equal-edit bases (falling back to sliding right over
+    /// equal-edit bases when sliding left leaves the exon boundary straddled), whose deleted bases
+    /// all lie in one exon.
     fn inside_one_exon(&self, segs: &[TemplateExonSeg]) -> Option<usize> {
-        let (lo, mut b, _) = self.read;
+        let (lo, start_b, hi) = self.read;
         let ((ew_l, aw_l), (ew_r, aw_r)) = self.planes;
-        loop {
-            let start = u32::try_from(self.diag + i32::try_from(b).ok()?).ok()?;
+        let in_one = |pos: usize| {
+            let Ok(bi) = i32::try_from(pos) else {
+                return false;
+            };
+            let Ok(start) = u32::try_from(self.diag + bi) else {
+                return false;
+            };
             let end = start + self.bp;
-            if segs.iter().any(|s| {
+            segs.iter().any(|s| {
                 let s0 = u32::from(s.tpl_offset);
                 s0 <= start && end <= s0 + u32::from(s.len)
-            }) {
+            })
+        };
+        let tied =
+            |p: usize| bit_at(ew_l, p) == bit_at(ew_r, p) && bit_at(aw_l, p) == bit_at(aw_r, p);
+        let mut b = start_b;
+        loop {
+            if in_one(b) {
                 return Some(b);
             }
-            let p = b.checked_sub(1).filter(|&p| p > lo)?;
-            if bit_at(ew_l, p) || bit_at(ew_r, p) || bit_at(aw_l, p) != bit_at(aw_r, p) {
-                return None;
+            let Some(p) = b.checked_sub(1).filter(|&p| p > lo) else {
+                break;
+            };
+            if !tied(p) {
+                break;
             }
             b = p;
         }
+        let (mut b, mut found) = (start_b, None);
+        while b + 1 < hi && tied(b) {
+            b += 1;
+            if in_one(b) {
+                found = Some(b);
+            } else if found.is_some() {
+                break;
+            }
+        }
+        found
     }
 }
 
@@ -590,4 +614,42 @@ fn project_segments(
     mate.span_cnt = u8::try_from(n).ok()?;
     mate.junc_cnt = u8::try_from(j).ok()?;
     (n > 0).then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inside_one_exon_falls_back_to_right_slide_on_equal_edit_ties() {
+        let segs = [
+            TemplateExonSeg {
+                genomic_start: 100,
+                tpl_offset: 0,
+                len: 20,
+            },
+            TemplateExonSeg {
+                genomic_start: 500,
+                tpl_offset: 20,
+                len: 20,
+            },
+        ];
+        // Split b=19 straddles exon boundary 20 (bp=2 deletes 19..21). Base 18 mismatches only on
+        // the right plane so left-slide stops, while base 19 ties (both mismatch) and base 20 ties
+        // (both match), sliding right to 21 inside exon 2.
+        let mut ew_l = [0u64; 3];
+        let mut ew_r = [0u64; 3];
+        ew_r[0] |= 1u64 << 18;
+        ew_l[0] |= 1u64 << 19;
+        ew_r[0] |= 1u64 << 19;
+        ew_l[0] |= 1u64 << 21;
+        let (p_l, p_r) = ((ew_l, [0u64; 3]), (ew_r, [0u64; 3]));
+        let gap = Gap {
+            diag: 0,
+            bp: 2,
+            read: (0, 19, 38),
+            planes: (&p_l, &p_r),
+        };
+        assert_eq!(gap.inside_one_exon(&segs), Some(21));
+    }
 }
