@@ -507,7 +507,7 @@ fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
 }
 
 /// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 5
-/// [`crate::quant_ase_calls::AseDispersionModel::fit`] cannot estimate it and falls back to
+/// `crate::quant_ase_calls::AseDispersionModel::fit` cannot estimate it and falls back to
 /// [`DEFAULT_ASE_RHO`].
 #[must_use]
 pub fn assumed_ase_rho_warning(records: &[GeneQuantRecord]) -> Option<String> {
