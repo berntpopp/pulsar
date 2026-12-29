@@ -210,7 +210,7 @@ const USAGE: [(&str, &str); 7] = [
     ),
     (
         "splice-screen",
-        "[--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...",
+        "[--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--gtf <genes.gtf>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...",
     ),
     ("ga4gh-header", "<fasta>"),
 ];

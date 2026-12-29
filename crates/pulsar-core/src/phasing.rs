@@ -432,7 +432,7 @@ fn discover_chrom_candidates<R: ReadSeqs + ?Sized>(
         } else {
             homopolymer_flank_len(&chr.ref_seq, pos as usize)
         };
-        if best_cnt >= cfg.min_alt_count && hp_len < 5 {
+        if best_cnt >= cfg.min_alt_count && hp_len < 4 {
             let low_st = !chr.annotated_donors.is_empty()
                 && ctr.fwd_reads + ctr.rev_reads < cfg.min_alt_count;
             let st = if low_st || ctr.fwd_reads == ctr.rev_reads {
@@ -444,9 +444,7 @@ fn discover_chrom_candidates<R: ReadSeqs + ?Sized>(
             let alt = b"ACGT".iter().position(|&b| b == best_b).unwrap_or(0);
             let seen = f64::from(ctr.counts[alt] + ctr.pair_counts[alt]);
             let callable = seen >= MIN_CLEAN_READS * cfg.min_af * f64::from(coverage.at(pos));
-            let mut cand = CandSite::new((cid, pos, best_b, st), callable);
-            cand.hp4_het_only = hp_len == 4;
-            out.push(cand);
+            out.push(CandSite::new((cid, pos, best_b, st), callable));
         }
     }
     out.sort_unstable_by_key(|s| s.pos);

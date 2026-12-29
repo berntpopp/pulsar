@@ -22,8 +22,6 @@ pub(crate) struct CandSite {
     /// Enough ALT reads for its coverage to ever be called; other sites only mark their
     /// neighbours as `near` and carry the drift along long exons.
     pub(crate) callable: bool,
-    /// ONT 4-bp homopolymer flank (`#412`): allow `het_call` only (`gq >= 30 && af >= 0.35`).
-    pub(crate) hp4_het_only: bool,
     /// Another candidate within 4 bp: its allele may sit in the flank, so one mismatch is allowed.
     near: bool,
     /// [`PROBE_RADIUS`], or less when the reference repeats an allele's 9-mer nearby.
@@ -41,7 +39,6 @@ impl CandSite {
             alt,
             strand,
             callable,
-            hp4_het_only: false,
             near: false,
             radius: u8::try_from(PROBE_RADIUS).unwrap_or(u8::MAX),
         }

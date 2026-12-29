@@ -196,30 +196,3 @@ fn het_call_keeps_high_gq_ase_skewed_minor_hap_and_drops_shallow_noise() {
     assert!(deep.gq >= 30 && deep.class == VariantClass::GermlineHet);
     assert!(het_call(&idx, site, [15, 4], &cfg).is_none());
 }
-
-/// ID-07 (`#412`): ONT 4-bp HP flank `het_call` requires `gq >= 30 && af >= 0.35`.
-#[test]
-fn id07_hp4_het_call_enforces_gq30_and_af035() {
-    use crate::aligner::IndexContig;
-    let idx = VariantSplicedIndex::build(
-        &[IndexContig {
-            name: "chr1".into(),
-            seq: vec![b'G'; 100],
-        }],
-        &[],
-        &[],
-    );
-    let cfg = PhasingConfig::default();
-    let mut hp4 = CandSite::new((0, 50, b'A', SpliceStrand::Forward), true);
-    hp4.hp4_het_only = true;
-    // Strong balanced het (af = 0.50, gq >= 30) passes.
-    let pass = het_call(&idx, hp4, [20, 10], &cfg).expect("hp4 gq>=30 af>=0.35");
-    assert!(pass.gq >= 30 && pass.af >= 0.35);
-    // High GQ but af = 0.30 < 0.35 fails on hp4 (would pass on non-hp4).
-    assert!(het_call(&idx, hp4, [100, 30], &cfg).is_none());
-    // Balanced af = 0.50 but low depth (4, 2 -> gq < 30) passes non-hp4, fails hp4.
-    let mut non_hp4 = hp4;
-    non_hp4.hp4_het_only = false;
-    assert!(het_call(&idx, non_hp4, [4, 2], &cfg).is_some_and(|v| v.gq < 30));
-    assert!(het_call(&idx, hp4, [4, 2], &cfg).is_none());
-}

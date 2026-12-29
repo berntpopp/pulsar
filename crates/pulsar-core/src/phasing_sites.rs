@@ -147,11 +147,8 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
         .map(|s| het_call(index, cand_sites[s], counts[s], cfg))
         .collect();
     let model = HomModel::snv(cfg);
-    let is_hom = |&s: &usize| {
-        !cand_sites[s].hp4_het_only
-            && hets[s].is_none()
-            && model.supports(counts[s][0] - counts[s][1], counts[s][1])
-    };
+    let is_hom =
+        |&s: &usize| hets[s].is_none() && model.supports(counts[s][0] - counts[s][1], counts[s][1]);
     let hom_sites: Vec<usize> = (0..cand_sites.len()).filter(is_hom).collect();
     let tallies = tally_hom_sites(
         index,
@@ -401,7 +398,6 @@ fn het_call(
         pos: pos_0b,
         alt: alt_base,
         strand,
-        hp4_het_only,
         ..
     }: CandSite,
     [depth, alt_count]: [u32; 2],
@@ -418,8 +414,7 @@ fn het_call(
     let is_het = depth >= cfg.min_depth
         && alt_count >= cfg.min_alt_count
         && (min_af..=cfg.max_af).contains(&af)
-        && gq >= 14
-        && (!hp4_het_only || (gq >= 30 && af >= 0.35));
+        && gq >= 14;
     is_het.then(|| DiscoveredRnaVariant {
         chrom_id,
         pos_0b,

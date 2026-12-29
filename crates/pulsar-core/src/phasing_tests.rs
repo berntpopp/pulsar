@@ -117,11 +117,10 @@ fn id07_hifi_recovers_hom_and_het_snvs_on_4bp_and_5bp_hp_flanks() {
     );
 }
 
-/// ID-07 (`#412`): ONT hard-blocks `>= 5 bp` HP flanks (including `AAAAACAAAA -> AAAACAAAAA`
-/// shifted-HP MNVs with `r^2 = 1.00`), while on `4 bp` HP flanks rescuing ONLY `het_call` with
-/// `gq >= 30 && af >= 0.35` (never weak hets or `1/1`).
+/// ID-07 (`#412`): ONT hard-blocks `>= 4 bp` HP flanks (including `AAAAACAAAA -> AAAACAAAAA`
+/// shifted-HP MNVs with `r^2 = 1.00`), preserving real-data ONT SNP precision.
 #[test]
-fn id07_ont_hp4_het_rescue_hp5_hard_block_and_zero_fp_shifted_mnv() {
+fn id07_ont_blocks_4bp_and_5bp_hp_flanks_and_zero_fp_shifted_mnv() {
     let seq = build_hp_contig(413);
     let idx = VariantSplicedIndex::build(
         &[IndexContig {
@@ -132,7 +131,7 @@ fn id07_ont_hp4_het_rescue_hp5_hard_block_and_zero_fp_shifted_mnv() {
         &[],
     );
     // 40 reads:
-    // - pos 1200 (4-bp HP flank): balanced 0/1 C>G (20/40 -> af=0.50, gq>=30) -> RESCUED on ONT.
+    // - pos 1200 (4-bp HP flank): balanced 0/1 C>G (20/40) -> HARD-BLOCKED on ONT.
     // - pos 1500 (5-bp HP flank): balanced 0/1 C>G (20/40) -> HARD-BLOCKED on ONT.
     // - pos 1804..1806 (`AAAAACAAAA -> AAAACAAAAA` in 20/40 reads, r^2 = 1.00) -> 0 FP on ONT!
     let reads: Vec<Vec<u8>> = (0..40)
@@ -151,8 +150,8 @@ fn id07_ont_hp4_het_rescue_hp5_hard_block_and_zero_fp_shifted_mnv() {
     let rep = phase_long_alignments(&idx, &reads, &mut alns, &ont);
     let pos_set: Vec<u32> = rep.variants.iter().map(|v| v.pos_0b).collect();
     assert!(
-        pos_set.contains(&1200),
-        "ONT 4-bp HP flank strong het (gq>=30, af>=0.35) must be rescued: {pos_set:?}"
+        !pos_set.contains(&1200),
+        "ONT 4-bp HP flank must be hard-blocked: {pos_set:?}"
     );
     assert!(
         !pos_set.contains(&1500),
@@ -163,7 +162,7 @@ fn id07_ont_hp4_het_rescue_hp5_hard_block_and_zero_fp_shifted_mnv() {
         "ONT shifted-homopolymer MNV AAAAACAAAA->AAAACAAAAA must emit 0 FPs: {pos_set:?}"
     );
 
-    // ONT 4-bp HP flank 1/1 (20/20 reads) must NOT be called (het_call-only on 4-bp HP flanks).
+    // ONT 4-bp HP flank 1/1 (20/20 reads) is also hard-blocked.
     let hom_reads: Vec<Vec<u8>> = (0..20)
         .map(|_| {
             let mut r = seq[1_000..2_200].to_vec();
@@ -175,7 +174,7 @@ fn id07_ont_hp4_het_rescue_hp5_hard_block_and_zero_fp_shifted_mnv() {
     let hom_rep = phase_long_alignments(&idx, &hom_reads, &mut hom_alns, &ont);
     assert!(
         !hom_rep.variants.iter().any(|v| v.pos_0b == 1200),
-        "ONT 4-bp HP flank must allow het_call only, never 1/1: {:?}",
+        "ONT 4-bp HP flank 1/1 must be hard-blocked: {:?}",
         hom_rep.variants
     );
 }

@@ -64,16 +64,20 @@ struct SiteProbe {
     len: usize,
     /// The 8 bases next to the junction.
     near: u64,
+    /// Maximum edits `denovo_overhang_penalty` can accept for this overhang's remaining length.
+    max_ed: u32,
 }
 
 impl SiteProbe {
     /// Up to 16 bases after (`right`) or before read offset `b`; an overhang has at least 8.
     fn new(read: &PackedRead2Bit, b: usize, right: bool) -> Option<Self> {
-        let (start, len) = if right {
-            (b, usize::from(read.len).saturating_sub(b).min(16))
+        let rem = if right {
+            usize::from(read.len).saturating_sub(b)
         } else {
-            (b.saturating_sub(16), b.min(16))
+            b
         };
+        let len = rem.min(16);
+        let start = if right { b } else { b - len };
         let plane = |p| PackedRead2Bit::slice_plane(p, start, len);
         (len >= 8).then(|| Self {
             lo: plane(&read.seq_lo),
@@ -81,11 +85,17 @@ impl SiteProbe {
             n: plane(&read.n_mask),
             len,
             near: if right { 0xFF } else { 0xFF << (len - 8) },
+            max_ed: match rem {
+                40.. => 4,
+                30.. => 3,
+                20.. => 2,
+                _ => 1,
+            },
         })
     }
 
     /// `false` only if no overhang starting here can be kept: that takes 8 exact bases next to the
-    /// junction, or [`MIN_INEXACT_OVERHANG`] bases with at most 2 edits ([`keep_specific`]).
+    /// junction, or [`MIN_INEXACT_OVERHANG`] bases with at most `max_ed` edits ([`keep_specific`]).
     fn may_fit(&self, chr: &IndexedChrom, start: usize) -> bool {
         if start + self.len > chr.ref_seq.len() {
             return true;
@@ -94,7 +104,8 @@ impl SiteProbe {
         let ref_diff = (rl ^ self.lo) | (rh ^ self.hi);
         let alt_diff = (al ^ self.lo) | (ah ^ self.hi);
         let err = ((ref_diff & alt_diff) | self.n) & ((1 << self.len) - 1);
-        err & self.near == 0 || (self.len >= MIN_INEXACT_OVERHANG && err.count_ones() <= 2)
+        err & self.near == 0
+            || (self.len >= MIN_INEXACT_OVERHANG && err.count_ones() <= self.max_ed)
     }
 }
 
