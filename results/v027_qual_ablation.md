@@ -2,46 +2,90 @@
 
 **Gate verdict for Wave 3 `P3.2` (`#420` 2-bit QUAL): `GO`**
 
-- **Best no-QUAL arm (TP-preserving baseline to beat by `>= +5 pp` in `P3.2`):** **Baseline (`0370efd` default `--preset ont-drna`)**, tied with **Arm 4** (`DP >= 4` SNP precision `0.7736`, TP `41`, F1 `0.1155`; `DP >= 15` SNP F1 `0.4630`). None of the 4 no-QUAL arms should be adopted: Arm 1 loses `14.6%` of TPs for `+0.42 pp` precision, Arm 2 degrades both precision (`-12.45 pp`) and recall, Arm 3 gains `+4.22 pp` raw precision (`0.8158`) only by losing `24.4%` of TPs (`41 -> 31`), and Arm 4 is a no-op on PASS calls because `9/9` high-confidence het FPs lie outside `DRACH`/`GUUC`.
-- **Offline QUAL signal beyond HP + DRACH/GUUC context:** Strongly confirmed. Across `13,424,378` aligned primary bases (`MAPQ >= 15`) at GIAB HG002 truth-homozygous reference (`0/0`) sites, 4-bin (`2-bit`) QUAL explains **`17.75%`** of error entropy *conditioned on* `(HP, DRACH/GUUC)` ($I(\text{err}; Q \mid \text{HP}, \text{mod}) = 0.03544$ bits), which is **`167×`** the signal of `(HP, DRACH/GUUC)` context alone ($I(\text{err}; \text{HP}, \text{mod}) = 0.000213$ bits, `0.11%`). Every `(HP, mod)` stratum exhibits strictly monotone mismatch rates across `Q<10 > Q10-14 > Q15-19 > Q>=20` with a **`15.9×–37.0×`** dynamic range. Directly on baseline PASS calls, **`6/9` (`66.7%`)** of high-confidence het FPs have `mean_alt_Q <= 10.0` (`50%–100%` of ALT reads at `Q < 10`) and lie outside `DRACH`/`GUUC`.
+- **Decisive GO basis (offline QUAL signal beyond HP + DRACH/GUUC context):** Across `13,424,378` aligned primary bases (`MAPQ >= 15`) at GIAB HG002 truth-homozygous reference (`0/0`) sites, 4-bin (`2-bit`) QUAL explains **`17.75%`** of error entropy *conditioned on* `(HP, DRACH/GUUC)` ($I(\text{err}; Q \mid \text{HP}, \text{mod}) = 0.03544$ bits), which is **`167×`** the signal of `(HP, DRACH/GUUC)` context alone ($I(\text{err}; \text{HP}, \text{mod}) = 0.000213$ bits, `0.11%`). Every `(HP, mod)` stratum exhibits strictly monotone mismatch rates across `Q<10 > Q10-14 > Q15-19 > Q>=20` with a **`15.9×–37.0×`** dynamic range. Directly on baseline PASS calls, **`6/9` (`66.7%`)** of high-confidence het FPs have `mean_alt_Q <= 10.0` (`50%–100%` of ALT reads at `Q < 10`) and lie outside `DRACH`/`GUUC`.
+- **No-QUAL ablation summary & small-N scope caveat:** The 5-arm VCF table below is evaluated on the local `75k`-read Mason 2023 `SQK-RNA002` HG002 dRNA subset (`41 TP / 12 FP` at `DP >= 4`, small N). On this subset, **Arm 3** (`anchor_gq=55` + `cigar_pileup_fallback=false`) has the highest raw `DP >= 4` precision (`0.8158`, `31 TP / 7 FP`, F1 `0.0892`), while **Baseline** (tied with **Arm 4**) has the highest `DP >= 4` F1 (`0.1155`, `41 TP / 12 FP`, precision `0.7736`; `DP >= 15` F1 `0.4630`). Per `docs/IDEAS_AND_NEXT_STEPS_v0.27.md` §2 I7, Wave 3 `P3.2` must beat **every** no-QUAL arm (including Arm 3 as evaluated on held-out HG001 dRNA 150k, plus the base-shuffled-QUAL control) by **`>= +5 pp`** precision while satisfying `SNP precision >= 0.60`, `SNP TP >= 226`, and `indel FP <= 95`.
 
 ---
 
-## 1. Experimental Setup & Provenance
+## 1. Experimental Setup & Reproducible Commands
 
 - **Baseline commit:** `0370efd3f1bb7ca2b1f8a0fd9a39ba8b6027e54e` (`v0.26.0` + repo URL chore).
 - **Seed:** `42` (`--seed 42`, `--threads 16`, `--preset ont-drna`).
-- **Dataset:** GIAB `HG002` ONT direct RNA, `3 × 25,000 = 75,000` reads (`HG002_GM24385_ONT_dRNA.fastq.gz`, `HG002_GM26105_ONT_dRNA.fastq.gz`, `HG002_GM27730_ONT_dRNA.fastq.gz` from `data_manifest.toml`), aligned to `GRCh38` no-alt + `GENCODE v46` (`grch38.pidx`).
-- **Truth & callable regions:** `HG002_GRCh38_v4.2.1_phased.vcf.gz` restricted to `HG002_GRCh38_v4.2.1_highconf.bed` intersected with baseline primary `MAPQ >= 15` coverage (`DP >= 4`: `576,346` bp; `DP >= 10`: `136,974` bp; `DP >= 15`: `82,173` bp).
+- **Dataset:** GIAB `HG002` ONT direct RNA (`SQK-RNA002`, Mason Lab 2023), `3 × 25,000 = 75,000` reads (`HG002_GM24385_ONT_dRNA.fastq.gz`, `HG002_GM26105_ONT_dRNA.fastq.gz`, `HG002_GM27730_ONT_dRNA.fastq.gz` from `data_manifest.toml`), aligned to `GRCh38` no-alt + `GENCODE v46` (`grch38.pidx`).
+- **Truth & callable regions:** `HG002_GRCh38_v4.2.1_phased.vcf.gz` restricted to `HG002_GRCh38_v4.2.1_highconf.bed` intersected with baseline primary `MAPQ >= 15` exon-block coverage (`DP >= 4`: `576,346` bp; `DP >= 10`: `136,974` bp; `DP >= 15`: `82,173` bp).
 - **Raw artifacts (gitignored):**
   - `results/raw/qual_ablation/eval_all5.json` (5-arm SNP/indel/phasing metrics & FP breakdowns)
   - `results/raw/qual_ablation/qual_offline.json` (per-Q-bin stratified mismatch tables, mutual information, and per-site TP/FP QUAL profiles)
-- **Exact reproduction commands:**
-  ```sh
-  # Build index once and run Baseline + Arm 2 (unmodified 0370efd)
-  CARGO_BUILD_JOBS=8 cargo build --locked --release -p pulsar-cli
-  target/release/pulsar index --fasta "$DATA/GRCh38.fa" --gtf "$DATA/gencode.v46.gtf" --threads 16 -o "$OUT/grch38.pidx"
-  target/release/pulsar align --preset ont-drna --seed 42 --threads 16 --fasta "$DATA/GRCh38.fa" --index "$OUT/grch38.pidx" \
-    --long "$OUT/hg002_drna_75k.fastq.gz" --out-bam "$OUT/baseline.bam" --write-bai \
-    --out-phased-vcf "$OUT/baseline.vcf" --out-asj "$OUT/baseline.asj.tsv"
-  target/release/pulsar align --preset ont-drna --seed 42 --threads 16 --set phasing.cigar_pileup_fallback=false \
-    --fasta "$DATA/GRCh38.fa" --index "$OUT/grch38.pidx" --long "$OUT/hg002_drna_75k.fastq.gz" \
-    --out-phased-vcf "$OUT/arm2.vcf" --out-asj "$OUT/arm2.asj.tsv"
-  # Arm 1 / Arm 3: branch-only toggle at crates/pulsar-core/src/phasing_mec.rs:115 (anchor_gq = 55 on OntDrna)
-  # Arm 4: branch-only toggle at crates/pulsar-core/src/phasing_sites.rs:407 (n_eff <= 4 cap at is_drna_mod_context sites)
-  # Both code edits reverted before committing this report.
-  python3 "$OUT/eval_vcf.py" --bam "$OUT/baseline.bam" --ref "$DATA/GRCh38.fa" \
-    --highconf "$DATA/HG002_GRCh38_v4.2.1_highconf.bed" --truth "$DATA/HG002_GRCh38_v4.2.1_phased.vcf.gz" \
-    --cache "$OUT/truth_cache.json" --vcfs baseline="$OUT/baseline.vcf" arm1="$OUT/arm1.vcf" \
-    arm2="$OUT/arm2.vcf" arm3="$OUT/arm3.vcf" arm4="$OUT/arm4.vcf" --out "$OUT/eval_all5.json"
-  python3 "$OUT/qual_offline.py" --bam "$OUT/baseline.bam" --ref "$DATA/GRCh38.fa" \
-    --highconf "$DATA/HG002_GRCh38_v4.2.1_highconf.bed" --truth "$DATA/HG002_GRCh38_v4.2.1_phased.vcf.gz" \
-    --truth-cache "$OUT/truth_cache.json" --baseline-vcf "$OUT/baseline.vcf" --out "$OUT/qual_offline.json"
+
+### Exact branch-only code toggles (reverted before commit)
+- **Arm 1 / Arm 3** (`crates/pulsar-core/src/phasing_mec.rs:115`):
+  ```rust
+  let anchor_gq = if effective_platform(cfg) == LongReadPlatform::OntDrna {
+      55u8.max(cfg.min_gq)
+  } else {
+      30u8.max(cfg.min_gq)
+  };
   ```
+- **Arm 4** (`crates/pulsar-core/src/phasing_sites.rs:407`, inside `het_call`):
+  ```rust
+  let (gq_ref, gq_alt) = if effective_platform(cfg) == LongReadPlatform::OntDrna
+      && is_drna_mod_context(&index.chroms[chrom_id as usize].ref_seq, pos_0b as usize)
+      && depth > 4
+  {
+      let cap_alt = ((u64::from(alt_count) * 4 + u64::from(depth / 2)) / u64::from(depth)) as u32;
+      let cap_alt = cap_alt.clamp(1, 3);
+      (4 - cap_alt, cap_alt)
+  } else {
+      (ref_count, alt_count)
+  };
+  let gq = compute_het_gq(gq_ref, gq_alt);
+  ```
+
+### Exact alignment & evaluation commands
+```sh
+DATA=data/raw/h9_large
+OUT=results/raw/qual_ablation
+mkdir -p "$OUT"
+cat "$DATA"/HG002_GM{24385,26105,27730}_ONT_dRNA.fastq.gz > "$OUT/hg002_drna_75k.fastq.gz"
+
+# 1. Build unmodified 0370efd, index GRCh38+GENCODE v46 once, run Baseline + Arm 2
+CARGO_BUILD_JOBS=8 cargo build --locked --release -p pulsar-cli
+target/release/pulsar index --fasta "$DATA/GRCh38.fa" --gtf "$DATA/gencode.v46.gtf" --threads 16 -o "$OUT/grch38.pidx"
+target/release/pulsar align --preset ont-drna --seed 42 --threads 16 \
+  --fasta "$DATA/GRCh38.fa" --index "$OUT/grch38.pidx" --long "$OUT/hg002_drna_75k.fastq.gz" \
+  --out-bam "$OUT/baseline.bam" --write-bai \
+  --out-phased-vcf "$OUT/baseline.vcf" --out-asj "$OUT/baseline.asj.tsv"
+target/release/pulsar align --preset ont-drna --seed 42 --threads 16 \
+  --set phasing.cigar_pileup_fallback=false \
+  --fasta "$DATA/GRCh38.fa" --index "$OUT/grch38.pidx" --long "$OUT/hg002_drna_75k.fastq.gz" \
+  --out-phased-vcf "$OUT/arm2.vcf" --out-asj "$OUT/arm2.asj.tsv"
+
+# 2. Apply Arm 1 toggle -> rebuild -> run arm1.vcf (default) and arm3.vcf (--set phasing.cigar_pileup_fallback=false) -> revert
+# 3. Apply Arm 4 toggle -> rebuild -> run arm4.vcf -> revert (`git checkout -- crates/`)
+
+# 4. Inline reproducible scoring & offline QUAL informativeness (requires Python 3 + pysam):
+#    - Callable BEDs (DP>=4, DP>=10, DP>=15): sweep primary MAPQ>=15 exon blocks (`aln.get_blocks()`) from
+#      `baseline.bam` intersected with `HG002_GRCh38_v4.2.1_highconf.bed`.
+#    - Variant scoring: match normalized PASS records (`chrom, pos0, ref, alt`) in each arm VCF against
+#      PASS alleles in `HG002_GRCh38_v4.2.1_phased.vcf.gz` inside each callable BED; compute switch errors
+#      over adjacent phased het TP pairs sharing both query `PS` and truth `PS`.
+#    - Offline QUAL stratification: walk CIGAR `M/=/X` operations on primary MAPQ>=15 reads in `baseline.bam`
+#      at ACGT positions inside `HG002_GRCh38_v4.2.1_highconf.bed`, excluding all truth SNPs and +-2 bp
+#      around truth indels. Stratify `(read_base != ref_base)` by:
+#        * HP context: `homopolymer_flank_len(ref_seq, pos, 3)` matching `phasing_error.rs:39-60`
+#          (`HP<3` when 0, `HP3-4`, `HP>=5`);
+#        * mod context: `overlaps_drach(ref_seq, pos, 1)` (`[AGT][AG]AC[ACT]` / revcomp `[AGT]GT[CT][ACT]`
+#          in `[pos-2..pos+4]`) and `is_guuc_motif(ref_seq, pos)` (`GTTC`/`GAAC` in `[pos-2..pos+3]`);
+#        * Q-bins: 4-bin (`Q<10`, `Q10-14`, `Q15-19`, `Q>=20`) and 6-bin (`Q0-4`, `Q5-9`, `Q10-14`,
+#          `Q15-19`, `Q20-24`, `Q>=25`).
+#      Compute H(err), I(err; Q), I(err; ctx), and I(err; Q | ctx) = H(err | ctx) - H(err | ctx, Q) in bits.
+#    - Per-site TP/FP QUAL: `pysam.AlignmentFile.pileup(truncate=True, min_mapping_quality=15,
+#      min_base_quality=0, stepper="nofilter")` at every baseline PASS SNP, partitioning base QUALs by REF vs ALT.
+```
 
 ---
 
-## 2. 4-Arm No-QUAL Ablation Results (HG002 dRNA 75k)
+## 2. 4-Arm No-QUAL Ablation Results (HG002 dRNA 75k `SQK-RNA002` Subset)
 
 ### Arm definitions
 - **Baseline:** unmodified `0370efd` (`anchor_gq = 30`, `phasing.cigar_pileup_fallback = true`).
@@ -57,7 +101,7 @@
 | **Baseline** | **41** | **12** | **616** | **0.7736** | **0.0624** | **0.1155** | **25 / 4** | **0.4630** | 1 / 12 | 11 | 0 / 18 (0.00%) |
 | **Arm 1** (`anchor_gq=55`) | 35 | 10 | 622 | 0.7778 | 0.0533 | 0.0997 | 23 / 4 | 0.4340 | 1 / 12 | 8 | 0 / 15 (0.00%) |
 | **Arm 2** (`cigar_fallback=false`) | 37 | 20 | 620 | 0.6491 | 0.0563 | 0.1036 | 23 / 6 | 0.4259 | 1 / 12 | 14 | 0 / 14 (0.00%) |
-| **Arm 3** (Arm 1 + Arm 2) | 31 | 7 | 626 | 0.8158 | 0.0472 | 0.0892 | 21 / 3 | 0.4078 | 1 / 12 | 6 | 0 / 12 (0.00%) |
+| **Arm 3** (Arm 1 + Arm 2) | 31 | 7 | 626 | **0.8158** | 0.0472 | 0.0892 | 21 / 3 | 0.4078 | 1 / 12 | 6 | 0 / 12 (0.00%) |
 | **Arm 4** (mod-ctx `n_eff<=4`) | **41** | **12** | **616** | **0.7736** | **0.0624** | **0.1155** | **25 / 4** | **0.4630** | 1 / 12 | 11 | 0 / 18 (0.00%) |
 
 ### High-confidence `DP >= 4` FP breakdown by arm
@@ -70,11 +114,12 @@
 | **Arm 3** | 7 | 2 | 1 | 1 | 3 | 1 (`1/1`) | 4 | 5 |
 | **Arm 4** | 12 | 3 | 1 | 4 | 4 | 1 (`1/1`) | 8 | 9 |
 
-### Key findings from the 4-arm ablation
-1. **Arm 1 (`anchor_gq = 55`)** drops 6 TPs (`41 -> 35`, `-14.6%`) to remove only 2 FPs (`12 -> 10`), yielding `+0.42 pp` precision at `DP >= 4` and *lowering* `DP >= 15` precision (`0.8621 -> 0.8519`) and F1 (`0.4630 -> 0.4340`).
-2. **Arm 2 (`cigar_pileup_fallback = false`)** is strictly harmful: precision drops **`-12.45 pp`** (`0.7736 -> 0.6491`, FP `12 -> 20`, with `PS >= 3` FPs jumping `4 -> 13`) while TPs drop `41 -> 37`. Without CIGAR fallback, clean REF observations near flanking sequencing errors are lost, inflating apparent AF and allowing error sites to link into multi-SNP phase sets.
-3. **Arm 3 (Arm 1 + Arm 2)** achieves the highest raw precision (`0.8158`, `+4.22 pp`) only by discarding **`10/41` (`24.4%`) of all TP SNPs**, producing the worst F1 of all five arms at both `DP >= 4` (`0.0892`) and `DP >= 15` (`0.4078`).
-4. **Arm 4 (correlation-capped depth at `is_drna_mod_context`)** changes `14` `RNA_EDIT` records (`694 -> 680`) and `0` PASS calls. Only `1/12` high-confidence FPs is in `DRACH`/`GUUC` (a `1/1` hom-alt call, `chr1:96679578`), while all `9/9` high-confidence het FPs lie **outside** `DRACH`/`GUUC`.
+### Observations on the 75k HG002 `SQK-RNA002` subset
+1. **Small-N caveat:** Because the local HG002 dRNA dataset is a `75k`-read Mason 2023 `SQK-RNA002` subsample (`41 TP / 12 FP` at `DP >= 4`), individual arm differences represent small call counts (`±2` to `±10` calls) and should be re-evaluated alongside `P3.2` on full-depth HG002 and held-out HG001 dRNA 150k.
+2. **Arm 1 (`anchor_gq = 55`)** removes 2 FPs (`12 -> 10`) while dropping 6 TPs (`41 -> 35`, `-14.6%`), yielding `+0.42 pp` precision at `DP >= 4` (`0.7778`) and lower `DP >= 15` F1 (`0.4630 -> 0.4340`).
+3. **Arm 2 (`cigar_pileup_fallback = false`)** lowers both precision (`0.7736 -> 0.6491`, `-12.45 pp`, FP `12 -> 20`, with `PS >= 3` FPs rising `4 -> 13`) and TP (`41 -> 37`). Without CIGAR fallback, clean REF observations near flanking sequencing errors are lost, inflating apparent AF and allowing error sites to link into multi-SNP phase sets.
+4. **Arm 3 (Arm 1 + Arm 2)** achieves the highest raw precision on this subset (`0.8158`, `+4.22 pp`) at the cost of `-10` TPs (`41 -> 31`, `-24.4%` recall, lowest `DP >= 4` F1 `0.0892` and `DP >= 15` F1 `0.4078`).
+5. **Arm 4 (correlation-capped depth at `is_drna_mod_context`)** modifies `14` `RNA_EDIT` records (`694 -> 680`) and `0` PASS calls on this subset, because only `1/12` high-confidence FPs sits in `DRACH`/`GUUC` (a `1/1` hom-alt call, `chr1:96679578`), while all `9/9` high-confidence het FPs lie outside `DRACH`/`GUUC`.
 
 ---
 
@@ -137,8 +182,8 @@ Specifically, **`6/9` (`66.7%`)** of baseline het high-confidence FPs are **non-
 
 ## 4. Gate Decision & Parameters for Wave 3 `P3.2`
 
-1. **Verdict: `GO` for Wave 3 `P3.2` (`#420` 2-bit QUAL weighting).** QUAL carries overwhelming signal beyond `(HP, DRACH/GUUC)` context (`167×` higher MI, `15.9×–37.0×` within-stratum error separation) and directly isolates `6/9` of the baseline high-confidence het FPs that no-QUAL ablations cannot remove without severe recall loss.
-2. **No-QUAL control baseline for `P3.2`:** Unmodified `0370efd` (`--preset ont-drna`, `anchor_gq = 30`, `cigar_pileup_fallback = true`), which is the best TP-preserving no-QUAL configuration (`HG002` 75k `DP >= 4` SNP precision `0.7736`, TP `41`, F1 `0.1155`; `DP >= 15` F1 `0.4630`). `P3.2` must beat both this no-QUAL baseline and the base-shuffled-QUAL negative control by `>= +5 pp` precision on held-out HG001 dRNA 150k (`DP >= 4` precision `>= 0.60`, TP `>= 226`, indel FP `<= 95`).
+1. **Verdict: `GO` for Wave 3 `P3.2` (`#420` 2-bit QUAL weighting).** Based on the `13.42M`-base truth-homozygous analysis, 2-bit QUAL carries decisive signal beyond `(HP, DRACH/GUUC)` context (`17.75%` vs `0.11%` of error entropy, `167×` higher MI, `15.9×–37.0×` within-stratum error separation) and directly isolates `6/9` of the baseline high-confidence het FPs.
+2. **No-QUAL control gate for `P3.2` (§2 I7):** On the 75k HG002 `SQK-RNA002` subset, **Arm 3** reached the highest raw precision (`0.8158`, `31 TP / 7 FP`) and **Baseline / Arm 4** reached the highest F1 (`0.1155`, `41 TP / 12 FP`, precision `0.7736`). Per §2 I7, `P3.2` must beat **every** no-QUAL arm (including Arm 3, as evaluated on held-out HG001 dRNA 150k) **and** the base-shuffled-QUAL negative control by **`>= +5 pp`** precision while satisfying `SNP precision >= 0.60`, `SNP TP >= 226`, and `indel FP <= 95`.
 3. **Empirical 2-bit `OntDrna` per-bin error rates (frozen on HG002 for `P3.2` `compute_het_gq` / `phasing_mec` weighting):**
    - Bin 0 (`Q < 10`): `e = 0.114`
    - Bin 1 (`Q 10–14`): `e = 0.030`
