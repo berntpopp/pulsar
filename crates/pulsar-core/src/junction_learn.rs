@@ -8,11 +8,15 @@
 //! chunks, so output is identical for every thread count; learned junctions stay "novel" for
 //! every report because the GTF tables are never touched.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::aligner_rescue::OverhangHit;
-use crate::splicing::{CandidateJunction, SpliceStrand};
+use crate::splicing::{
+    CandidateJunction, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand, intron_jaccard_denom,
+};
 
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
 pub(crate) type Site = (u32, u32, SpliceStrand);
@@ -192,19 +196,60 @@ pub(crate) fn all_junctions_known(chr: &IndexedChrom, m: &MateAlignment) -> bool
     })
 }
 
-/// Whether a mate's junction enters the splice tables: a multi-mapped read never supports a novel
-/// junction (STAR/FRASER count unique reads), else paralog copies become recurrent novel junctions
-/// (H7b NBPF, HLA, 10q11 once annotated sites can pair).
+/// Maximum multi-mapping multiplicity (`NH`) for retaining a clean canonical novel junction in
+/// paralogous genes (e.g. `SMN1`/`SMN2`, `PMS2`/`PMS2CL`, `STRC`/`pSTRC`, `PKD1` family) while
+/// rejecting high-copy interspersed repeats (`NBPF`/Alu/LINE).
+pub const MAX_PARALOG_NOVEL_NH: u8 = 8;
+
+/// Maximum intron length for retaining an `NH > 1` novel junction (blocks long inter-paralog
+/// tandem-copy false splices in segmental duplications like `NBPF`/`10q11`).
+const MAX_PARALOG_NOVEL_INTRON: u32 = 100_000;
+
+fn has_annotated_site(chr: &IndexedChrom, d: u32, a: u32) -> bool {
+    chr.annotated_donors
+        .binary_search_by_key(&d, |s| s.0)
+        .is_ok()
+        || chr
+            .annotated_acceptors
+            .binary_search_by_key(&a, |s| s.0)
+            .is_ok()
+}
+
+/// Paralog-consistent novel junction (`#408`): canonical motif, bounded multiplicity, exact
+/// unclipped alignment, strong anchors (`>= MIN_LEARN_ANCHOR`), bounded intron, non-discordant
+/// pair, and at least one annotated splice site. Counted with `ambiguous = true` so genuine
+/// `SMN1`/`SMN2` novel exon skips and cryptic sites enter FRASER denominators while diverged or
+/// high-copy multimappers stay excluded.
+fn is_paralog_novel(chr: &IndexedChrom, m: &MateAlignment, jn: &CandidateJunction) -> bool {
+    let canonical = matches!(jn.strand, SpliceStrand::Forward | SpliceStrand::Reverse);
+    let intron = jn.acceptor_pos.saturating_sub(jn.donor_pos);
+    canonical
+        && m.nh <= MAX_PARALOG_NOVEL_NH
+        && m.core_edits == 0
+        && m.soft_clipped == 0
+        && m.indel_delta == 0
+        && m.concordant != Some(false)
+        && jn.left_anchor.min(jn.right_anchor) >= MIN_LEARN_ANCHOR
+        && intron > 0
+        && intron <= MAX_PARALOG_NOVEL_INTRON
+        && has_annotated_site(chr, jn.donor_pos, jn.acceptor_pos)
+}
+
+/// Whether a mate's junction enters the splice tables: unique reads always do; multi-mapped reads
+/// enter for annotated junctions and clean paralog-consistent novel junctions (`#408`, marked
+/// `ambiguous = true`), while noisy/diverged/high-copy multimappers stay excluded.
 pub(crate) fn supports_junction(
     chroms: &[IndexedChrom],
     m: &MateAlignment,
     jn: &CandidateJunction,
 ) -> bool {
+    if m.nh <= 1 {
+        return true;
+    }
     let key = (m.chrom_id, jn.donor_pos, jn.acceptor_pos, jn.strand);
-    m.nh <= 1
-        || chroms
-            .get(usize::from(m.chrom_id))
-            .is_some_and(|c| is_annotated(c, key))
+    chroms
+        .get(usize::from(m.chrom_id))
+        .is_some_and(|c| is_annotated(c, key) || is_paralog_novel(c, m, jn))
 }
 
 fn insert_learned(chroms: &mut [IndexedChrom], fresh: &mut [JuncKey]) {
@@ -222,6 +267,211 @@ fn insert_learned(chroms: &mut [IndexedChrom], fresh: &mut [JuncKey]) {
             chr.learned_donors.sort_unstable();
             chr.learned_acceptors.sort_unstable();
         }
+    }
+}
+
+const PARALOG_FLANK_BP: usize = 24;
+
+/// Pack `<= 32` ACGT bases into `(forward, revcomp)` 2-bit integers, returning `None` on non-ACGT.
+fn pack_flank_fwd_rc(bases: &[u8]) -> Option<(u64, u64)> {
+    let (mut fwd, mut rc) = (0u64, 0u64);
+    for (i, &b) in bases.iter().enumerate() {
+        let code = match b | 0x20 {
+            b'a' => 0u64,
+            b'c' => 1,
+            b'g' => 2,
+            b't' => 3,
+            _ => return None,
+        };
+        fwd = (fwd << 2) | code;
+        rc |= (3 - code) << (2 * i);
+    }
+    Some((fwd, rc))
+}
+
+/// Strand-invariant `±24 bp` exon-junction flank signature for reference-guided paralog matching.
+fn paralog_flank_sig(chroms: &[IndexedChrom], k: PackedJunctionKey) -> Option<(u64, u64)> {
+    let seq = &chroms.get(usize::from(k.chrom_id()))?.ref_seq;
+    let (d, a) = (k.donor_pos() as usize, k.acceptor_pos() as usize);
+    let (lf, lr) = pack_flank_fwd_rc(seq.get(d.checked_sub(PARALOG_FLANK_BP)?..d)?)?;
+    let (rf, rr) = pack_flank_fwd_rc(seq.get(a..a.checked_add(PARALOG_FLANK_BP)?)?)?;
+    Some((lf, rf).min((rr, lr)))
+}
+
+/// Post-alignment zero-hot-loop paralog partner pooling (`#408`): probes only junctions with
+/// `2 * ambiguous >= split`, finds sequence-identical (`±24 bp` exon-flank) paralog partners, and
+/// pools groups whose aggregate `2 * ambiguous >= split` onto the deterministic minimum key with
+/// deduplicated `(chrom, donor)` / `(chrom, acceptor)` denominators. Junctions below `50%`
+/// ambiguity (e.g. `SMN1` Exon 7 `I6`/`I7` separated by `c.840C>T`) remain unmerged.
+pub(crate) fn pool_paralog_rows(
+    chroms: &[IndexedChrom],
+    rows: &mut Vec<Fraser2JaccardRow>,
+    pseudocount: f64,
+) {
+    let is_ambig = |r: &Fraser2JaccardRow| {
+        r.split_count > 0 && u64::from(r.ambiguous_split) * 2 >= u64::from(r.split_count)
+    };
+    let mut sigs: FxHashMap<(u64, u64), Vec<usize>> = FxHashMap::default();
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| is_ambig(r)) {
+        if let Some(sig) = paralog_flank_sig(chroms, r.key) {
+            sigs.entry(sig).or_default().push(i);
+        }
+    }
+    if sigs.is_empty() {
+        return;
+    }
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| !is_ambig(r)) {
+        if let Some(sig) = paralog_flank_sig(chroms, r.key)
+            && let Some(grp) = sigs.get_mut(&sig)
+        {
+            grp.push(i);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = sigs
+        .into_values()
+        .filter(|g| g.len() >= 2)
+        .filter(|g| {
+            let (sp, am, am_mem_sp) = g.iter().fold((0u64, 0u64, 0u64), |(s, a, ms), &i| {
+                let r = &rows[i];
+                let rs = u64::from(r.split_count);
+                (
+                    s + rs,
+                    a + u64::from(r.ambiguous_split),
+                    ms + if is_ambig(r) { rs } else { 0 },
+                )
+            });
+            sp > 0 && (am * 2 >= sp || am_mem_sp * 2 >= sp)
+        })
+        .collect();
+    if groups.is_empty() {
+        return;
+    }
+    for g in &mut groups {
+        g.sort_unstable();
+    }
+    groups.sort_unstable_by_key(|g| g[0]);
+    apply_pooled_groups(rows, &groups, pseudocount);
+}
+
+fn apply_pooled_groups(rows: &mut Vec<Fraser2JaccardRow>, groups: &[Vec<usize>], pseudocount: f64) {
+    let mut removed = vec![false; rows.len()];
+    let (mut abs_d, mut abs_a) = (BTreeMap::new(), BTreeMap::new());
+    for g in groups {
+        let (canon_idx, canon_key) = (g[0], rows[g[0]].key);
+        let (mut seen_d, mut seen_a) = (
+            BTreeMap::<(u8, u32), u32>::new(),
+            BTreeMap::<(u8, u32), u32>::new(),
+        );
+        let (mut split, mut ambig, mut h1, mut h2) = (0u32, 0u32, 0u32, 0u32);
+        for &idx in g {
+            let r = rows[idx];
+            (split, ambig) = (
+                split.saturating_add(r.split_count),
+                ambig.saturating_add(r.ambiguous_split),
+            );
+            (h1, h2) = (
+                h1.saturating_add(r.h1_alt_count),
+                h2.saturating_add(r.h2_ref_count),
+            );
+            let (ds, as_) = (
+                (r.key.chrom_id(), r.key.donor_pos()),
+                (r.key.chrom_id(), r.key.acceptor_pos()),
+            );
+            seen_d
+                .entry(ds)
+                .and_modify(|v| *v = (*v).max(r.unsplit_donor))
+                .or_insert(r.unsplit_donor);
+            seen_a
+                .entry(as_)
+                .and_modify(|v| *v = (*v).max(r.unsplit_acceptor))
+                .or_insert(r.unsplit_acceptor);
+            if idx != canon_idx {
+                removed[idx] = true;
+                if ds != (canon_key.chrom_id(), canon_key.donor_pos()) {
+                    abs_d.insert(ds, canon_key);
+                }
+                if as_ != (canon_key.chrom_id(), canon_key.acceptor_pos()) {
+                    abs_a.insert(as_, canon_key);
+                }
+            }
+        }
+        let dst = &mut rows[canon_idx];
+        (
+            dst.split_count,
+            dst.ambiguous_split,
+            dst.h1_alt_count,
+            dst.h2_ref_count,
+        ) = (split, ambig.min(split), h1, h2);
+        dst.unsplit_donor = seen_d.values().fold(0u32, |a, &v| a.saturating_add(v));
+        dst.unsplit_acceptor = seen_a.values().fold(0u32, |a, &v| a.saturating_add(v));
+    }
+    let mut keep = removed.into_iter();
+    rows.retain(|_| !keep.next().unwrap_or(false));
+    recompute_pooled_sums(rows, &abs_d, &abs_a, pseudocount);
+}
+
+fn recompute_pooled_sums(
+    rows: &mut [Fraser2JaccardRow],
+    abs_d: &BTreeMap<(u8, u32), PackedJunctionKey>,
+    abs_a: &BTreeMap<(u8, u32), PackedJunctionKey>,
+    pseudocount: f64,
+) {
+    let (mut donors, mut acceptors) = (
+        BTreeMap::<(u8, u32), u32>::new(),
+        BTreeMap::<(u8, u32), u32>::new(),
+    );
+    let (mut extra_d, mut extra_a) = (
+        BTreeMap::<PackedJunctionKey, u32>::new(),
+        BTreeMap::<PackedJunctionKey, u32>::new(),
+    );
+    for r in rows.iter() {
+        let (ds, as_) = (
+            (r.key.chrom_id(), r.key.donor_pos()),
+            (r.key.chrom_id(), r.key.acceptor_pos()),
+        );
+        *donors.entry(ds).or_default() = donors
+            .get(&ds)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(r.split_count);
+        *acceptors.entry(as_).or_default() = acceptors
+            .get(&as_)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(r.split_count);
+        if let Some(&c) = abs_d.get(&ds) {
+            *extra_d.entry(c).or_default() = extra_d
+                .get(&c)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(r.split_count);
+        }
+        if let Some(&c) = abs_a.get(&as_) {
+            *extra_a.entry(c).or_default() = extra_a
+                .get(&c)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(r.split_count);
+        }
+    }
+    for r in rows.iter_mut() {
+        let c = r.key.chrom_id();
+        r.donor_split_sum = donors
+            .get(&(c, r.key.donor_pos()))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(extra_d.get(&r.key).copied().unwrap_or(0));
+        r.acceptor_split_sum = acceptors
+            .get(&(c, r.key.acceptor_pos()))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(extra_a.get(&r.key).copied().unwrap_or(0));
+        let d = intron_jaccard_denom(r);
+        r.jaccard = if d > 0 {
+            (f64::from(r.split_count) + pseudocount) / (f64::from(d) + 2.0 * pseudocount)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -270,16 +520,66 @@ mod tests {
     }
 
     #[test]
-    fn multi_mapped_reads_support_only_annotated_junctions() {
+    fn multi_mapped_reads_support_annotated_and_clean_paralog_novel_junctions() {
         let idx = chroms();
-        let (novel, ann) = (mate(300, 700, (60, 40)), mate(100, 900, (60, 40)));
-        let multi = |mut m: MateAlignment| {
-            m.nh = 6;
+        let (novel_nc, ann) = (mate(300, 700, (60, 40)), mate(100, 900, (60, 40)));
+        let with_nh = |mut m: MateAlignment, nh: u8| {
+            m.nh = nh;
             m
         };
-        assert!(supports_junction(&idx, &novel, &novel.junctions[0]));
-        assert!(!supports_junction(&idx, &multi(novel), &novel.junctions[0]));
-        assert!(supports_junction(&idx, &multi(ann), &ann.junctions[0]));
+        assert!(supports_junction(&idx, &novel_nc, &novel_nc.junctions[0]));
+        assert!(!supports_junction(
+            &idx,
+            &with_nh(novel_nc, 6),
+            &novel_nc.junctions[0]
+        ));
+        assert!(supports_junction(&idx, &with_nh(ann, 6), &ann.junctions[0]));
+
+        // Clean NH=2 canonical novel skip sharing annotated donor (100) or acceptor (900).
+        let skip = with_nh(mate_st(100, 1_500, (40, 35), SpliceStrand::Forward), 2);
+        let cryp = with_nh(mate_st(250, 900, (30, 45), SpliceStrand::Reverse), 2);
+        assert!(supports_junction(&idx, &skip, &skip.junctions[0]));
+        assert!(supports_junction(&idx, &cryp, &cryp.junctions[0]));
+        let at_cap = with_nh(skip, MAX_PARALOG_NOVEL_NH);
+        assert!(supports_junction(&idx, &at_cap, &at_cap.junctions[0]));
+
+        // Spurious NH>1 novel junctions must stay rejected.
+        let mut edited = skip;
+        edited.core_edits = 1;
+        assert!(!supports_junction(&idx, &edited, &edited.junctions[0]));
+        let mut clipped = skip;
+        clipped.soft_clipped = 2;
+        assert!(!supports_junction(&idx, &clipped, &clipped.junctions[0]));
+        let mut indel = skip;
+        indel.indel_delta = 1;
+        assert!(!supports_junction(&idx, &indel, &indel.junctions[0]));
+        let mut disc = skip;
+        disc.concordant = Some(false);
+        assert!(!supports_junction(&idx, &disc, &disc.junctions[0]));
+        let over_nh = with_nh(skip, MAX_PARALOG_NOVEL_NH + 1);
+        assert!(!supports_junction(&idx, &over_nh, &over_nh.junctions[0]));
+        let short_anchor = with_nh(mate_st(100, 1_500, (11, 40), SpliceStrand::Forward), 2);
+        assert!(!supports_junction(
+            &idx,
+            &short_anchor,
+            &short_anchor.junctions[0]
+        ));
+        let untethered = with_nh(mate_st(300, 700, (40, 40), SpliceStrand::Forward), 2);
+        assert!(!supports_junction(
+            &idx,
+            &untethered,
+            &untethered.junctions[0]
+        ));
+        let too_long = with_nh(
+            mate_st(
+                100,
+                100 + MAX_PARALOG_NOVEL_INTRON + 1,
+                (40, 40),
+                SpliceStrand::Forward,
+            ),
+            2,
+        );
+        assert!(!supports_junction(&idx, &too_long, &too_long.junctions[0]));
     }
 
     #[test]

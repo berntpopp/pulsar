@@ -13,16 +13,54 @@ use pulsar_io::error::{IoError, open_maybe_gzip};
 use super::SpliceScreenArgs;
 use crate::CliError;
 
+#[path = "cmd_splice_screen_paralog.rs"]
+pub(super) mod paralog;
+
 type Site = (u8, u32);
+type ParsedSample = (
+    Vec<Fraser2JaccardRow>,
+    BTreeMap<PackedJunctionKey, String>,
+    Vec<String>,
+);
+
+/// Loaded cohort ready for `splice-screen`, carrying deterministic paralog group metadata
+/// (`PG_0001`, ...) computed pre-`drop_unsplit_junctions` (`#408`).
+pub(super) struct LoadedCohort {
+    pub(super) cohort: Vec<Vec<Fraser2JaccardRow>>,
+    pub(super) chroms: Vec<String>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "post-merge wire-up into cmd_splice_screen_write.rs for trailing paralog_group column"
+        )
+    )]
+    pub(super) paralog_groups: BTreeMap<PackedJunctionKey, String>,
+}
+
+struct FraserCols {
+    core: [usize; 6],
+    u_cols: (usize, Option<usize>),
+    ambiguous: Option<usize>,
+    paralog_group: Option<usize>,
+}
 
 /// One `--out-fraser` table as screen rows; site split sums are rebuilt from the sample's rows
 /// (the file has no per-site columns). When `u_donor` and `u_acceptor` columns are present they
 /// populate `unsplit_donor`/`unsplit_acceptor`; legacy files fall back to `(u_nonsplit, 0)`
 /// and have an unknown `n_split_ambiguous`.
+#[cfg(test)]
 pub(super) fn parse_fraser_tsv(
     text: &str,
     chroms: &mut Vec<String>,
 ) -> Result<Vec<Fraser2JaccardRow>, CliError> {
+    Ok(parse_fraser_tsv_with_groups(text, chroms)?.0)
+}
+
+fn parse_fraser_tsv_with_groups(
+    text: &str,
+    chroms: &mut Vec<String>,
+) -> Result<(Vec<Fraser2JaccardRow>, BTreeMap<PackedJunctionKey, String>), CliError> {
     let mut lines = text.lines();
     let head: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
     let col = |name: &str| {
@@ -38,35 +76,42 @@ pub(super) fn parse_fraser_tsv(
         Some((ud, ua)) => Ok((ud, Some(ua))),
         None => col("u_nonsplit").map(|u| (u, None)),
     }?;
-    let ambiguous = head.iter().position(|h| *h == "n_split_ambiguous");
-    let cols = [
-        col("chrom")?,
-        col("donor_0b")?,
-        col("acceptor_0b")?,
-        col("strand")?,
-        col("n_split")?,
-        col("jaccard")?,
-    ];
-    let mut rows = Vec::new();
+    let cols = FraserCols {
+        core: [
+            col("chrom")?,
+            col("donor_0b")?,
+            col("acceptor_0b")?,
+            col("strand")?,
+            col("n_split")?,
+            col("jaccard")?,
+        ],
+        u_cols,
+        ambiguous: head.iter().position(|h| *h == "n_split_ambiguous"),
+        paralog_group: head.iter().position(|h| *h == "paralog_group"),
+    };
+    let (mut rows, mut groups) = (Vec::new(), BTreeMap::new());
     for line in lines.filter(|l| !l.is_empty()) {
-        rows.push(parse_fraser_row(line, &cols, (u_cols, ambiguous), chroms)?);
+        let (row, pg) = parse_fraser_row(line, &cols, chroms)?;
+        if let Some(label) = pg {
+            groups.entry(row.key).or_insert(label);
+        }
+        rows.push(row);
     }
     rows.sort_unstable_by_key(|r| r.key);
     rows.dedup_by_key(|r| r.key);
     fill_site_sums(&mut rows);
-    Ok(rows)
+    Ok((rows, groups))
 }
 
 fn parse_fraser_row(
     line: &str,
-    cols: &[usize; 6],
-    (u_cols, ambiguous): ((usize, Option<usize>), Option<usize>),
+    cols: &FraserCols,
     chroms: &mut Vec<String>,
-) -> Result<Fraser2JaccardRow, CliError> {
+) -> Result<(Fraser2JaccardRow, Option<String>), CliError> {
     let f: Vec<&str> = line.split('\t').collect();
     let at = |idx: usize| f.get(idx).copied().unwrap_or_default();
     let bad = |what: &str| CliError::InvalidArgs(format!("bad {what} in fraser row '{line}'"));
-    let chr_name = at(cols[0]);
+    let chr_name = at(cols.core[0]);
     let chrom = chroms
         .iter()
         .position(|c| c == chr_name)
@@ -74,7 +119,7 @@ fn parse_fraser_row(
             chroms.push(chr_name.to_owned());
             chroms.len() - 1
         });
-    let strand = match at(cols[3]) {
+    let strand = match at(cols.core[3]) {
         "+" => SpliceStrand::Forward,
         "-" => SpliceStrand::Reverse,
         _ => SpliceStrand::Unknown,
@@ -83,23 +128,28 @@ fn parse_fraser_row(
     let u32_at = |idx: usize, what: &str| at(idx).parse::<u32>().map_err(|_| bad(what));
     let key = PackedJunctionKey::new(
         chrom,
-        u32_at(cols[1], "donor_0b")?,
-        u32_at(cols[2], "acceptor_0b")?,
+        u32_at(cols.core[1], "donor_0b")?,
+        u32_at(cols.core[2], "acceptor_0b")?,
         strand,
     )
     .ok_or_else(|| bad("junction coordinates"))?;
-    let (unsplit_donor, unsplit_acceptor) = match u_cols {
+    let (unsplit_donor, unsplit_acceptor) = match cols.u_cols {
         (ud, Some(ua)) => (u32_at(ud, "u_donor")?, u32_at(ua, "u_acceptor")?),
         (u_non, None) => (u32_at(u_non, "u_nonsplit")?, 0),
     };
-    let split_count = u32_at(cols[4], "n_split")?;
-    let ambiguous_split = match ambiguous {
+    let split_count = u32_at(cols.core[4], "n_split")?;
+    let ambiguous_split = match cols.ambiguous {
         Some(i) => Some(u32_at(i, "n_split_ambiguous")?)
             .filter(|&n| n <= split_count)
             .ok_or_else(|| bad("n_split_ambiguous (more than n_split)"))?,
         None => AMBIGUOUS_UNKNOWN,
     };
-    Ok(Fraser2JaccardRow {
+    let pg = cols
+        .paralog_group
+        .map(at)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "NA")
+        .map(str::to_owned);
+    let row = Fraser2JaccardRow {
         key,
         split_count,
         ambiguous_split,
@@ -109,8 +159,9 @@ fn parse_fraser_row(
         acceptor_split_sum: 0,
         unsplit_donor,
         unsplit_acceptor,
-        jaccard: at(cols[5]).parse().map_err(|_| bad("jaccard"))?,
-    })
+        jaccard: at(cols.core[5]).parse().map_err(|_| bad("jaccard"))?,
+    };
+    Ok((row, pg))
 }
 
 fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
@@ -134,7 +185,7 @@ fn fill_site_sums(rows: &mut [Fraser2JaccardRow]) {
 
 pub(super) type Cohort = (Vec<Vec<Fraser2JaccardRow>>, Vec<String>);
 
-fn load_one_fraser(path: &Path) -> Result<(Vec<Fraser2JaccardRow>, Vec<String>), CliError> {
+fn load_one_fraser(path: &Path) -> Result<ParsedSample, CliError> {
     let at = path.display();
     let mut reader = open_maybe_gzip(path)?;
     let mut text = String::new();
@@ -145,18 +196,25 @@ fn load_one_fraser(path: &Path) -> Result<(Vec<Fraser2JaccardRow>, Vec<String>),
             source,
         })?;
     let mut local_chroms = Vec::new();
-    let rows = parse_fraser_tsv(&text, &mut local_chroms).map_err(|e| match e {
-        CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
-        other => other,
-    })?;
-    Ok((rows, local_chroms))
+    let (rows, groups) =
+        parse_fraser_tsv_with_groups(&text, &mut local_chroms).map_err(|e| match e {
+            CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+            other => other,
+        })?;
+    Ok((rows, groups, local_chroms))
+}
+
+fn remap_key(key: PackedJunctionKey, remap: &[u8]) -> PackedJunctionKey {
+    let new_c = remap[usize::from(key.chrom_id())];
+    PackedJunctionKey::new(new_c, key.donor_pos(), key.acceptor_pos(), key.strand()).unwrap_or(key)
 }
 
 fn remap_sample_chroms(
     path: &Path,
     rows: &mut [Fraser2JaccardRow],
+    local_groups: BTreeMap<PackedJunctionKey, String>,
     local_chroms: Vec<String>,
-    chroms: &mut Vec<String>,
+    (chroms, explicit_groups): (&mut Vec<String>, &mut BTreeMap<PackedJunctionKey, String>),
 ) -> Result<(), CliError> {
     let mut remap = Vec::with_capacity(local_chroms.len());
     for name in local_chroms {
@@ -174,22 +232,19 @@ fn remap_sample_chroms(
     }
     if remap.iter().enumerate().any(|(i, &g)| usize::from(g) != i) {
         for r in rows.iter_mut() {
-            let new_c = remap[usize::from(r.key.chrom_id())];
-            if let Some(k) = PackedJunctionKey::new(
-                new_c,
-                r.key.donor_pos(),
-                r.key.acceptor_pos(),
-                r.key.strand(),
-            ) {
-                r.key = k;
-            }
+            r.key = remap_key(r.key, &remap);
         }
         rows.sort_unstable_by_key(|r| r.key);
+    }
+    for (k, label) in local_groups {
+        explicit_groups.entry(remap_key(k, &remap)).or_insert(label);
     }
     Ok(())
 }
 
-pub(super) fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
+pub(super) fn load_cohort_with_paralog_groups(
+    a: &SpliceScreenArgs,
+) -> Result<LoadedCohort, CliError> {
     let paths: Vec<&Path> = a
         .samples
         .iter()
@@ -197,15 +252,31 @@ pub(super) fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
         .map(|(_, p)| p.as_path())
         .collect();
     let parsed: Vec<Result<_, CliError>> = paths.par_iter().map(|p| load_one_fraser(p)).collect();
-    let mut chroms = Vec::new();
+    let (mut chroms, mut explicit_groups) = (Vec::new(), BTreeMap::new());
     let mut cohort = Vec::with_capacity(paths.len());
     for (path, res) in paths.into_iter().zip(parsed) {
-        let (mut rows, local_chroms) = res?;
-        remap_sample_chroms(path, &mut rows, local_chroms, &mut chroms)?;
+        let (mut rows, local_groups, local_chroms) = res?;
+        remap_sample_chroms(
+            path,
+            &mut rows,
+            local_groups,
+            local_chroms,
+            (&mut chroms, &mut explicit_groups),
+        )?;
         cohort.push(rows);
     }
+    let paralog_groups = paralog::group_cohort_paralogs(&mut cohort, &explicit_groups);
     drop_unsplit_junctions(&mut cohort);
-    Ok((cohort, chroms))
+    Ok(LoadedCohort {
+        cohort,
+        chroms,
+        paralog_groups,
+    })
+}
+
+pub(super) fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
+    let loaded = load_cohort_with_paralog_groups(a)?;
+    Ok((loaded.cohort, loaded.chroms))
 }
 
 #[cfg(test)]
@@ -245,5 +316,60 @@ mod tests {
         assert_eq!(keys0, keys1);
         assert_eq!(keys1[0].chrom_id(), 0);
         assert_eq!(keys1[1].chrom_id(), 1);
+    }
+
+    #[test]
+    fn load_cohort_applies_paralog_groups_pre_drop_and_keeps_low_ambig_unmerged() {
+        let dir = std::env::temp_dir().join(format!("pulsar_ss_pg_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let hdr = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_donor\tu_acceptor\tjaccard\tn_split_ambiguous\tparalog_group\n";
+        let s1 = dir.join("s1.tsv");
+        let s2 = dir.join("s2.tsv");
+        // I5: 90% ambig + 0% ambig => pooled (group ~78% >= 50%), including zero-split copy2 IR.
+        // I7: 25% ambig + 0% ambig => unmerged (group < 50%, c.840C>T safe).
+        let _ = fs::write(
+            &s1,
+            format!(
+                "{hdr}chr5\t5000\t6100\t+\t200\t10\t4\t0.93\t180\tSMN_I5\n\
+                 chr5\t105000\t106100\t+\t0\t6\t2\t0.01\t0\tSMN_I5\n\
+                 chr5\t7934\t9134\t+\t200\t5\t5\t0.95\t50\tSMN_I7\n\
+                 chr5\t107934\t109134\t+\t30\t2\t1\t0.90\t0\tSMN_I7\n"
+            ),
+        );
+        let _ = fs::write(
+            &s2,
+            format!(
+                "{hdr}chr5\t5000\t6100\t+\t180\t8\t2\t0.95\t160\tSMN_I5\n\
+                 chr5\t105000\t106100\t+\t0\t4\t1\t0.01\t0\tSMN_I5\n\
+                 chr5\t7934\t9134\t+\t190\t5\t5\t0.95\t45\tSMN_I7\n\
+                 chr5\t107934\t109134\t+\t25\t2\t1\t0.90\t0\tSMN_I7\n"
+            ),
+        );
+        let args = SpliceScreenArgs {
+            samples: vec![("S1".into(), s1), ("S2".into(), s2)],
+            panel: Vec::new(),
+            out: PathBuf::from("o.tsv"),
+            top_k: 10,
+            all: false,
+            bb_ae: None,
+        };
+        let loaded = load_cohort_with_paralog_groups(&args).expect("load cohort");
+        let _ = fs::remove_dir_all(&dir);
+        let i5_key = PackedJunctionKey::new(0, 5_000, 6_100, SpliceStrand::Forward).expect("k");
+        assert_eq!(
+            loaded.paralog_groups.get(&i5_key).map(String::as_str),
+            Some("PG_0001")
+        );
+        assert_eq!(loaded.paralog_groups.len(), 1);
+        assert_eq!(loaded.cohort[0].len(), 3, "I5 pooled + I7x2 unmerged");
+        let p5 = loaded.cohort[0]
+            .iter()
+            .find(|r| r.key == i5_key)
+            .expect("pooled I5");
+        assert_eq!(
+            (p5.unsplit_donor, p5.unsplit_acceptor),
+            (16, 6),
+            "copy2 zero-split u_donor/u_acceptor folded pre-drop_unsplit_junctions"
+        );
     }
 }

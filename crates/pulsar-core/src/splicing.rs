@@ -23,6 +23,9 @@ pub use crate::stats::{BhPadj, benjamini_hochberg_fdr, exact_beta_binomial_two_s
 mod junction_acc;
 #[cfg(test)]
 mod reduce_tests;
+#[cfg(test)]
+#[path = "splicing_tests.rs"]
+mod tests;
 pub use junction_acc::JunctionAcc;
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).

@@ -693,3 +693,7 @@ fn bh_fdr_filter(
         .filter(|o| o.padj_fdr <= cfg.max_fdr && o.delta_jaccard.abs() >= cfg.min_delta_jaccard)
         .collect()
 }
+
+#[cfg(test)]
+#[path = "splicing_cohort_tests.rs"]
+mod tests;
