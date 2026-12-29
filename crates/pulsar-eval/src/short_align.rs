@@ -50,7 +50,10 @@ pub struct CustomGenomeBenchSpec {
     pub write_bai: bool,
     pub out_cram: Option<PathBuf>,
     pub out_fraser: Option<PathBuf>,
+    pub out_sj: Option<PathBuf>,
     pub out_counts: Option<PathBuf>,
+    /// Emit zero-count genes in `--out-counts` (`--include-zero-genes`, opt-in).
+    pub include_zero_genes: bool,
     pub out_bedgraph: Option<PathBuf>,
     pub out_exon_counts: Option<PathBuf>,
     pub out_ir: Option<PathBuf>,

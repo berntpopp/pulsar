@@ -64,6 +64,7 @@ pub(crate) struct AlignOpts {
     pub(crate) write_bai: bool,
     pub(crate) out_cram: Option<PathBuf>,
     pub(crate) out_fraser: Option<PathBuf>,
+    pub(crate) out_sj: Option<PathBuf>,
     pub(crate) out_counts: Option<PathBuf>,
     pub(crate) out_bedgraph: Option<PathBuf>,
     pub(crate) out_exon_counts: Option<PathBuf>,
@@ -135,7 +136,9 @@ impl AlignOpts {
             write_bai: self.write_bai,
             out_cram: self.out_cram.clone(),
             out_fraser: self.out_fraser.clone(),
+            out_sj: self.out_sj.clone(),
             out_counts: self.out_counts.clone(),
+            include_zero_genes: self.config.include_zero_genes,
             out_bedgraph: self.out_bedgraph.clone(),
             out_exon_counts: self.out_exon_counts.clone(),
             out_ir: self.out_ir.clone(),
@@ -188,7 +191,7 @@ macro_rules! path_flag {
     };
 }
 
-static PATH_FLAGS: [PathFlag; 17] = [
+static PATH_FLAGS: [PathFlag; 18] = [
     path_flag!(["--gtf", "-g"], gtf, Input, Any, gtf: false),
     path_flag!(["--vcf", "-v"], vcf, Input, Any, gtf: false),
     path_flag!(["--index"], index, Input, Any, gtf: false),
@@ -197,13 +200,14 @@ static PATH_FLAGS: [PathFlag; 17] = [
     path_flag!(["--out-cram", "--out-pcrm"], out_cram, Output, Short, gtf: false),
     path_flag!(["--out-vcf"], out_vcf, Output, Short, gtf: false),
     path_flag!(["--out-phased-vcf"], out_phased_vcf, Output, Long, gtf: false),
-    path_flag!(["--out-fraser"], out_fraser, Output, Short, gtf: false),
-    path_flag!(["--out-counts"], out_counts, Output, Short, gtf: true),
+    path_flag!(["--out-fraser"], out_fraser, Output, Any, gtf: false),
+    path_flag!(["--out-sj"], out_sj, Output, Short, gtf: false),
+    path_flag!(["--out-counts"], out_counts, Output, Any, gtf: true),
     path_flag!(["--out-bedgraph"], out_bedgraph, Output, Short, gtf: false),
     path_flag!(["--out-exon-counts"], out_exon_counts, Output, Short, gtf: true),
     path_flag!(["--out-ir"], out_ir, Output, Short, gtf: true),
     path_flag!(["--out-dog"], out_dog, Output, Short, gtf: true),
-    path_flag!(["--out-qc"], out_qc, Output, Short, gtf: false),
+    path_flag!(["--out-qc"], out_qc, Output, Any, gtf: false),
     path_flag!(["--out-asj"], out_asj, Output, Long, gtf: false),
     path_flag!(["--out-fusions"], out_fusions, Output, Any, gtf: false),
 ];
@@ -646,6 +650,7 @@ fn apply_one_align_flag(
         "--fq2" | "-2" => seen.fq2s.push(next_path(args, i, "--fq2")?),
         "--out" | "-o" => assign_out_by_ext(opts, next_path(args, i, "-o")?)?,
         "--tmp-dir" => set_once(&mut opts.config.tmp_dir, flag, next_path(args, i, flag)?)?,
+        "--include-zero-genes" => opts.config.include_zero_genes = true,
         "--write-bai" => opts.write_bai = true,
         "--out-fusions" => _ = apply_path_flag(args, i, opts)?,
         "--fusion-min-reads" => {

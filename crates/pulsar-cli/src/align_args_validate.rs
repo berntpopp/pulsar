@@ -106,11 +106,15 @@ pub(crate) fn validate_run(opts: &AlignOpts) -> Result<(), String> {
         }
         if f.reads == Reads::Short && opts.is_long() {
             return Err(format!(
-                "{flag} requires short reads (--pair/--single); --long writes SAM, BAM, --out-phased-vcf, --out-asj and --out-fusions"
+                "{flag} requires short reads (--pair/--single); --long writes SAM, BAM, --out-counts, --out-fraser, --out-qc, --out-phased-vcf, --out-asj and --out-fusions"
             ));
         }
-        if f.needs_gtf && opts.gtf.is_none() {
-            return Err(format!("{flag} requires --gtf <genes.gtf>"));
+        if f.needs_gtf && opts.gtf.is_none() && !(opts.is_long() && opts.index.is_some()) {
+            return Err(if opts.is_long() {
+                format!("{flag} with --long requires --gtf <genes.gtf> or --index <genome.pidx>")
+            } else {
+                format!("{flag} requires --gtf <genes.gtf>")
+            });
         }
         if flag == "--out-sam" && ext_of(p) == "gz" {
             return Err(format!(
@@ -133,7 +137,32 @@ pub(crate) fn validate_run(opts: &AlignOpts) -> Result<(), String> {
             Some(_) => {}
         }
     }
+    validate_long_preset(opts)?;
     validate_tmp_dir(opts.config.tmp_dir.as_deref())?;
+    Ok(())
+}
+
+/// Require an explicit long-read `--preset` when `--long` writes `--out-counts` or `--out-fraser`.
+fn validate_long_preset(opts: &AlignOpts) -> Result<(), String> {
+    if !opts.is_long() {
+        return Ok(());
+    }
+    let table_flag = opts
+        .out_counts
+        .as_ref()
+        .map(|_| "--out-counts")
+        .or_else(|| opts.out_fraser.as_ref().map(|_| "--out-fraser"));
+    if let Some(flag) = table_flag
+        && !matches!(
+            opts.config.preset.as_str(),
+            "hifi" | "ont-cdna" | "ont-drna"
+        )
+    {
+        return Err(format!(
+            "{flag} with --long requires an explicit long-read --preset (hifi|ont-cdna|ont-drna), got '{}'",
+            opts.config.preset
+        ));
+    }
     Ok(())
 }
 
@@ -200,14 +229,23 @@ pub(super) fn validate_align_opts(
 /// Refuse options that contradict the run; warn about gene-table options without a gene table.
 #[expect(clippy::print_stderr, reason = "ineffective-option warning")]
 fn validate_effect(opts: &AlignOpts, short_only: &[String]) -> Result<(), String> {
-    if let Some(flag) = short_only.first().filter(|_| opts.is_long()) {
+    if let Some(flag) = short_only
+        .iter()
+        .find(|f| !QUANT_FLAGS.contains(&f.as_str()))
+        .filter(|_| opts.is_long())
+    {
         return Err(format!(
             "{flag} applies to short reads (--pair/--single) only"
         ));
     }
     let count_flag = short_only
         .iter()
-        .find(|f| QUANT_FLAGS.contains(&f.as_str()));
+        .find(|f| QUANT_FLAGS.contains(&f.as_str()))
+        .map(String::as_str)
+        .or(opts
+            .config
+            .include_zero_genes
+            .then_some("--include-zero-genes"));
     if let Some(flag) = count_flag.filter(|_| opts.out_counts.is_none()) {
         // Harmless, and pipelines pass these unconditionally: say so instead of failing.
         eprintln!(

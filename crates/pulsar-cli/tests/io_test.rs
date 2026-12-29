@@ -487,13 +487,10 @@ fn ignored_options_are_errors() -> io::Result<()> {
             format!("index {fa} --vcf-sample S1 -o @i.pidx"),
             "--vcf-sample requires --vcf",
         ),
+        (format!("{long} --two-pass"), "--two-pass applies to short"),
         (
-            format!("{long} --library-strand reverse"),
-            "--library-strand applies to short",
-        ),
-        (
-            format!("{long} --count-ambiguous drop"),
-            "--count-ambiguous applies to short",
+            format!("{long} --out-sj @sj.tab"),
+            "--out-sj requires short reads",
         ),
         (
             format!("{long} --learn-single-fragment"),

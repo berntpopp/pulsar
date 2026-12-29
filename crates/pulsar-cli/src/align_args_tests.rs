@@ -73,9 +73,9 @@ fn align_arg_validation_rejects_mismatched_mode_output_flags() {
         "--fasta r.fa --long l.fq --out-fusions f.tsv --fusion-min-reads 0",
         "--fasta r.fa --long l.fq --out-fraser f.tsv",
         "--fasta r.fa --long l.fq --out-counts c.tsv",
+        "--fasta r.fa --long l.fq --out-sj sj.tab",
         "--fasta r.fa --long l.fq --out-bedgraph b.bg",
         "--fasta r.fa --long l.fq --out-exon-counts e.tsv",
-        "--fasta r.fa --long l.fq --out-qc q.json",
         "--fasta r.fa --single 1.fq --long l.fq -o a.sam",
         "--fasta r.fa --pair 1.fq 2.fq --out-counts c.tsv",
         "--fasta r.fa --single 1.fq --out-exon-counts e.tsv",
@@ -101,7 +101,7 @@ fn align_arg_validation_rejects_mismatched_mode_output_flags() {
         "--out-counts",
         "--out-bedgraph",
         "--out-exon-counts",
-        "--out-qc",
+        "--out-sj",
         "--save-index",
         "--vcf",
     ] {
@@ -277,4 +277,115 @@ fn tmp_dir_is_explicit_only_and_rejects_missing_file_and_readonly_dirs() {
     }
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).expect("restore ro");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn out_sj_is_short_read_only_and_checked_for_collisions() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let ok = parse_align_args(&ws("--fasta r.fa --single 1.fq --out-sj sj.tab")).expect("sr sj");
+    assert_eq!(ok.out_sj.as_deref(), Some(Path::new("sj.tab")));
+    assert_eq!(ok.run_spec().out_sj.as_deref(), Some(Path::new("sj.tab")));
+
+    for bad in [
+        "--fasta r.fa --long l.fq --out-sj sj.tab",
+        "--fasta r.fa --long l.fq --preset hifi --out-sj sj.tab",
+        "--fasta r.fa --single 1.fq --out-sj a.tab --out-sj b.tab",
+        "--fasta r.fa --single 1.fq --out-sj 1.fq",
+        "--fasta r.fa --single 1.fq --out-sj x.tsv --out-fraser x.tsv",
+        "--fasta r.fa --single 1.fq -o x.sam --out-sj x.sam.prov.json",
+    ] {
+        assert!(parse_align_args(&ws(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn include_zero_genes_defaults_false_and_preserves_default_toml() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let def = parse_align_args(&ws("--fasta r.fa --single 1.fq -t 1")).expect("def");
+    assert!(!def.config.include_zero_genes);
+    assert!(!def.run_spec().include_zero_genes);
+    assert_eq!(
+        def.config.to_toml_string(),
+        PulsarConfig::default().to_toml_string()
+    );
+    let def_json = serde_json::to_string(&def.config).expect("json");
+    assert!(!def_json.contains("include_zero_genes"), "{def_json}");
+
+    let sr = parse_align_args(&ws(
+        "--fasta r.fa --gtf g.gtf --single 1.fq --out-counts c.tsv --include-zero-genes -t 1",
+    ))
+    .expect("sr zero genes");
+    assert!(sr.config.include_zero_genes);
+    assert!(sr.run_spec().include_zero_genes);
+    let sr_json = serde_json::to_string(&sr.config).expect("json");
+    assert!(sr_json.contains("\"include_zero_genes\":true"), "{sr_json}");
+
+    let lr = parse_align_args(&ws(
+        "--fasta r.fa --gtf g.gtf --long l.fq --preset hifi --out-counts c.tsv --include-zero-genes",
+    ))
+    .expect("lr zero genes");
+    assert!(lr.config.include_zero_genes);
+}
+
+#[test]
+fn long_read_outputs_and_preset_enforcement() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    // --out-qc works with --long without --preset or --gtf.
+    let qc = parse_align_args(&ws("--fasta r.fa --long l.fq --out-qc q.json")).expect("lr qc");
+    assert_eq!(qc.out_qc.as_deref(), Some(Path::new("q.json")));
+
+    // --out-counts and --out-fraser require explicit LR --preset (not default/sr).
+    for bad in [
+        "--fasta r.fa --long l.fq --gtf g.gtf --out-counts c.tsv",
+        "--fasta r.fa --long l.fq --gtf g.gtf --preset sr --out-counts c.tsv",
+        "--fasta r.fa --long l.fq --out-fraser f.tsv",
+        "--fasta r.fa --long l.fq --preset sr --out-fraser f.tsv",
+    ] {
+        let err = parse_align_args(&ws(bad)).expect_err(bad);
+        assert!(err.contains("--preset"), "{bad}: {err}");
+    }
+
+    // All three LR presets are accepted for --out-counts (with --gtf or --index) and --out-fraser.
+    for preset in ["hifi", "ont-cdna", "ont-drna"] {
+        let with_gtf = format!(
+            "--fasta r.fa --long l.fq --preset {preset} --gtf g.gtf --out-counts c.tsv --out-fraser f.tsv --out-qc q.json"
+        );
+        let o = parse_align_args(&ws(&with_gtf)).expect(&with_gtf);
+        assert_eq!(o.config.preset, preset);
+        let with_idx =
+            format!("--fasta r.fa --long l.fq --preset {preset} --index g.pidx --out-counts c.tsv");
+        assert!(parse_align_args(&ws(&with_idx)).is_ok(), "{with_idx}");
+    }
+
+    // --long --out-counts without --gtf AND without --index is still rejected; SR still needs --gtf.
+    for bad in [
+        "--fasta r.fa --long l.fq --preset hifi --out-counts c.tsv",
+        "--fasta r.fa --single 1.fq --index g.pidx --out-counts c.tsv",
+    ] {
+        assert!(parse_align_args(&ws(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn long_read_quant_flags_and_sr_only_rejections() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    // QUANT_FLAGS are allowed with --long; SR-only --two-pass / --learn-single-fragment stay rejected.
+    let quant_lr = parse_align_args(&ws(
+        "--fasta r.fa --long l.fq --preset ont-drna --gtf g.gtf --out-counts c.tsv \
+         --library-strand reverse --ase-overlap all --ase-from-calls \
+         --count-ambiguous drop --count-multimappers unique",
+    ))
+    .expect("lr quant flags");
+    assert_eq!(quant_lr.config.align.library_strand, LibraryStrand::Reverse);
+    assert!(quant_lr.config.align.ase_overlap_all);
+    assert!(quant_lr.config.align.ase_from_calls);
+    assert!(quant_lr.config.align.count_drop_ambiguous);
+    assert!(quant_lr.config.align.count_unique_only);
+
+    for bad_sr_only in [
+        "--fasta r.fa --long l.fq --two-pass",
+        "--fasta r.fa --long l.fq --learn-single-fragment",
+    ] {
+        assert!(parse_align_args(&ws(bad_sr_only)).is_err(), "{bad_sr_only}");
+    }
 }

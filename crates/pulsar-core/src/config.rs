@@ -314,6 +314,9 @@ pub struct PulsarConfig {
     /// Explicit scratch directory for unlinked sort and long-read spill files (`--tmp-dir`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmp_dir: Option<PathBuf>,
+    /// Emit zero-count genes in `--out-counts` (`--include-zero-genes`, opt-in).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_zero_genes: bool,
 }
 
 impl Default for PulsarConfig {
@@ -360,6 +363,7 @@ impl PulsarConfig {
             fusion: FusionParams::default(),
             splice_screen: SpliceScreenParams::default(),
             tmp_dir: None,
+            include_zero_genes: false,
         }
     }
 
