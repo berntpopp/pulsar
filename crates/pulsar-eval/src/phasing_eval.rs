@@ -13,7 +13,7 @@ use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-pub(crate) use crate::real_data::{EvalError, load_bench_contigs, load_mapped_gtf};
+pub(crate) use crate::real_data::{EvalError, check_exists, load_bench_contigs, load_mapped_gtf};
 
 /// Per-cohort native VCF-free RNA phasing, `ADAR` `A-to-I`, and `ASJ`/`ASE` summary (`H8`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -261,10 +261,9 @@ fn eval_h8_cohort(
     let mut seqs: Vec<Vec<u8>> = Vec::new();
     for f in files {
         let p = repo_root.join("data/raw/nanoseq").join(f);
-        if p.exists() {
-            for r in read_long_fastq(&p, max_reads)? {
-                seqs.push(r.seq);
-            }
+        check_exists(&p)?; // a cohort without one of its files is another cohort
+        for r in read_long_fastq(&p, max_reads)? {
+            seqs.push(r.seq);
         }
     }
     let pcfg = PhasingConfig {

@@ -467,6 +467,7 @@ fn gene_ase_counts_each_fragment_at_most_once_with_exact_binomial() {
             Some(Fraser2JaccardRow {
                 key: PackedJunctionKey::new(0, d, a, SpliceStrand::Forward)?,
                 split_count: 10,
+                ambiguous_split: 0,
                 h1_alt_count: 6,
                 h2_ref_count: 4,
                 donor_split_sum: 10,

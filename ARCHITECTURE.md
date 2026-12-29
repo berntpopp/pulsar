@@ -2,7 +2,7 @@
 ### Next-Generation Variant-Graph & Inline Aberrant-Splicing RNA-seq Aligner in Rust
 
 > **Target Silicon Calibration (Host Baseline & Scale-Up Model):**
-> - **Reference Host:** AMD Ryzen 9 9950X (Zen 5 *Granite Ridge*), 16 Cores / 32 Threads, `rustc 1.95.0`.
+> - **Reference Host:** AMD Ryzen 9 9950X (Zen 5 *Granite Ridge*), 16 Cores / 32 Threads, `rustc 1.99.1`.
 >   - **Vector Datapath:** Native single-cycle **4 × 512-bit AVX-512 pipes** (`avx512f`, `avx512bw`, `avx512vl`, `avx512vbmi`, `avx512_vbmi2`, `avx512_bitalg`, `avx512_vpopcntdq`, `bmi2`, `movdir64b`), 384 physical vector registers, zero AVX-512 frequency downclocking.
 >   - **Cache & Interconnect Topology:** **48 KiB L1d** (12-way, 4 cyc) + **32 KiB L1i** + **1 MiB L2** (16-way, ~14 cyc) per core; **2 × 32 MiB L3** split across **2 CCDs** (~75–90 ns cross-CCD GMI3 Infinity Fabric coherency penalty); `pdpe1gb` (2 MiB / 1 GiB HugePages); dual-channel DDR5 (~85 GB/s aggregate $\approx 5.3\text{ GB/s/core}$, 10–16 Line Fill Buffers [LFBs] per core).
 > - **Server Scale-Up Target:** Dual-socket AMD EPYC 9005 (*Turin*, up to 16–24 CCDs, 12-channel DDR5/socket) and Intel Xeon 6 (*Granite Rapids*).
@@ -184,16 +184,8 @@ For reads exceeding $s = 3$ edits ($4 \le k \le 15$, e.g. larger indels or hyper
 #### Tier 2: Residual Divergence, Alternative-Isoform Branching & VCF-Induced Cryptic Splice Discovery (<3% of Reads)
 What if two reads in the same bucket share 85 bp in Exon $A$ (same `ry_pivot_hash`), **but** Read #2 splices into an *alternative* downstream Exon $C$ (or a **novel rare-disease cryptic splice site**)?
 1. Tier 0's `tzcnt(true_err)` immediately pinpoints the exact divergence breakpoint $q_{\text{break}} \approx 85$ on Read #2 in **1 cycle**!
-2. Read #2 keeps the verified $[0 .. q_{\text{break}})$ anchor on Exon $A$ and invokes **Prefix–Suffix Myers Meet-in-the-Middle + Transposed Cryptic Dinucleotide Bitmasks**:
-   - **First-Class VCF-Induced Cryptic Splice Discovery:** On the 64-byte `RefAltCacheBlock` (§5.3), PULSAR computes canonical donor/acceptor masks across **both Reference and VCF Alt bitplanes simultaneously** in 6 bitwise ops:
-     ```rust
-     let is_g_any = (!ref_lo & ref_hi) | (!alt_lo & alt_hi);
-     let is_t_any = ( ref_lo & ref_hi) | ( alt_lo & alt_hi);
-     let is_a_any = (!ref_lo & !ref_hi) | (!alt_lo & !alt_hi);
-     let donor_gt_any = is_g_any & (is_t_any >> 1); // Catches patient SNV-created cryptic GT donors!
-     let acc_ag_any   = is_a_any & (is_g_any >> 1); // Catches patient SNV-created cryptic AG acceptors!
-     ```
-     Whereas `STAR` penalizes a patient's heterozygous `AT -> GT` cryptic donor by `-8` (non-canonical in GRCh38!) and drops short-overhang aberrant reads, PULSAR aligns it with full canonical `GT-AG` priority and phases it directly to the causal `ALT` allele!
+2. Read #2 keeps the verified $[0 .. q_{\text{break}})$ anchor on Exon $A$ and invokes **Prefix–Suffix Myers Meet-in-the-Middle** with a splice-dinucleotide check:
+   - **VCF-Induced Cryptic Splice Sites:** The design specified precomputed donor/acceptor bitmasks over the REF and VCF ALT bitplanes of a whole 64-byte `RefAltCacheBlock`. The aligner never used them, and the unused code (`discover_vcf_cryptic_splice_masks`) is removed. Instead, the de novo junction search tests the dinucleotides of each candidate site on its own, and either the REF or the indexed VCF ALT base may match (`classify_dual_allele_motif` in `splice_motif.rs`): a site that a known SNV turns into `GT` or `AG` counts as canonical, whereas `STAR` sees only the reference and penalizes the same junction by `-8`. A site created by a variant that is not in the VCF is accepted only as a last resort, with a long exact anchor and a stricter penalty.
    - **Internal Micro-Exon (`3–100 bp`) Gap Solver:** Whenever flanking exons $(E_1, E_3)$ leave an unaligned read gap $w_e = q_2 - q_1 \in [3, 100]\text{ bp}$ (`Rail-RNA` / `Subjunc` blind zone), PULSAR searches `[d_1 .. a_2]` (prioritizing within 2 kb of `d_1`/`a_2` + CSR exon table) for `AG` + $R[q_1..q_2]$ + `GT/GC` using a 5-bit `u8` Hyyrö band (<10 cycles/candidate).
    - **Large Frameshift / Complex SV Fallback (<0.2% of reads):** Adaptive SIMD affine X-drop via `block-aligner` (`i16x32` Kogge-Stone prefix scan).
 
@@ -210,7 +202,8 @@ PULSAR keeps **100% of seed anchors projected into unified 32-bit GRCh38 linear 
 
 ### 5.2 Exact 3-Layer Index Architecture & Byte Layouts
 
-#### Layer 1: Compacted Spliced-Transcriptome Unitig Fast-Path + Kallisto `D-List` Guard (`1.45 GB`)
+#### Layer 1 (Blueprint Only — Not Shipped): Compacted Spliced-Transcriptome Unitig Fast-Path + Kallisto `D-List` Guard (`1.45 GB`)
+*(Note: The shipped binary resolves exonic and spliced reads directly through the `.pidx` v3 dense seed table + `RefAltCacheBlock` bitplanes below, without a separate `PTHash`/unitig or `D-List` layer.)*
 Resolves **80–88% of mature exonic and annotated-splice exemplar reads** (including `1–15 bp` annotated micro-exons and `1–7 bp` terminal splice overhangs!) in **1–2 DRAM accesses**:
 - **2-Bit GENCODE Spliced Unitigs + `PTHash` / 3-Tier Logarithmic Skew Index (`SSHash`/`Piscem` model, `~0.95 GB`)**: Upon first syncmer hit, executes **`PERMISSIVE` unitig-end jumping** (`check_direct_match` 64-bit word XOR to the end of the exon/unitig in 1 step, tolerating 2 SNPs via dual-allele mask) + lock-free `UnitigEndCache` at high-degree splice hubs.
 - **Kallisto `D-List` + `PoisonTable` Guard (`~0.50 GB`)**: Stores a compact `u64` hash filter of **1-$k$-mer Distinguishing Flanking $k$-mers (DFKs)** stepping 1 bp off every annotated exon into intronic DNA or **intronless processed pseudogene paralogs**. Any read hitting a DFK or failing exact+VCF unitig verification **immediately exits Layer 1 into Layer 2/3**, guaranteeing **zero** transcriptome-only false positives on nascent pre-mRNA, retained introns, novel junctions, or processed pseudogenes!
@@ -231,7 +224,7 @@ const _: () = assert!(core::mem::size_of::<PulsarHashBucket>() == 64);
 /// - When bits[31..28] != 0xF => Direct HIT:
 ///   [63..58] ( 6b): home_thread_id (bits[8..3] of virtual byte address)
 ///   [57..39] (19b): strobe1_tag    (bijective 54-bit Galois CRC residual of primary 21-mer syncmer)
-///   [38..34] ( 5b): strobe2_tag_or_dist_quant (enables 40-bp randstrobe match OR 1-mask 21-mer MCS fallback!)
+///   [38..34] ( 5b): reserved, always 0 (specified for a strobe2 tag; the implementation has no second strobe)
 ///   [33]     ( 1b): last_in_thread (LF: 1 = terminate probe immediately in this single cache line!)
 ///   [32]     ( 1b): is_revcomp     (RC strand orientation)
 ///   [31..0]  (32b): flat_coord     (< ref_alt_start: GRCh38 | < ref_sj_start: VCF Bubble Window | >= ref_sj_start: Virtual SJ)
@@ -244,11 +237,11 @@ const _: () = assert!(core::mem::size_of::<PulsarHashBucket>() == 64);
 pub struct PulsarHashRecord(pub u64);
 ```
 
-- **1-Cycle AVX-512 Bucket Probe:** Loading 1 `PulsarHashBucket` into `zmm0` via `_mm512_load_si512` and executing `_mm512_cmpeq_epi64_mask(_mm512_and_si512(zmm0, tag_mask), query_tag)` tests **all 8 records in 1 clock cycle**—and if the full 2-strobe gapped seed misses (e.g. inside `strobealign`'s 55-bp upstream splice blind zone!), masking out bits `[38..34]` (`strobe1_only_mask`) on **the exact same already-loaded `zmm0` register** falls back to an exact 21-bp single-syncmer hit in **1 extra ALU cycle and 0 memory loads**!
+- **1-Cycle AVX-512 Bucket Probe:** Loading 1 `PulsarHashBucket` into `zmm0` via `_mm512_load_si512` and executing `_mm512_cmpeq_epi64_mask(_mm512_and_si512(zmm0, tag_mask), query_tag)` tests **all 8 records in 1 clock cycle**. (The two-strobe seed with a single-syncmer fallback on the same register was specified but is not implemented.)
 - **Zero-Explosion Alt & Virtual-SJ Seeding + Liftover Groups:**
   - Isolated SNPs (`<= 3` SNPs per 21-mer, or RY-transition invariant) require no graph explosion; `45–64 bp` local haplotype windows around indels, phased MHC clusters (capped at top $K \le 16$ observed haplotypes), and 350k annotated 80-bp exon-exon junctions are indexed into `[ref_alt_start .. 0xEFFF_FFFF)` using **DRAGMAP's inline `[ALT/SJ HITs] -> [PRI / DUMMY(0) HIT]` liftover groups** so primary and alt alleles share one MAPQ equivalence group without alt-allele MAPQ collapse.
 - **Dense storage (`.pidx` v3, `v0.20.4`):** the buckets above are the logical layout. The resident table stores each bucket's records back to back in chain order plus a `u32` offset per bucket (`3.41 GiB` instead of `8.36 GiB` at 41 % bucket fill). A probe reads the offset pair, then replays the bucket chunking (8 | 7 + 7…) with a masked AVX-512 compare, so hits are identical. Legacy v2 files are converted at load ([`results/v0.21_dense_pidx.md`](results/v0.21_dense_pidx.md)).
-- **Index/FASTA consistency:** the `.pidx` sequence blocks and stored `@SQ` digests assume the FASTA matches the index; only the contig count and lengths are checked at load.
+- **Index/FASTA consistency:** the `.pidx` records contig names, lengths, sequence digests and the identity of the GTF, and a CRC-32 per section; a mismatch or damage is an error at load.
 - **24-Slot Coroutine `_mm_prefetch` Ring Buffer (`MLP = 16`):** Bucket exemplar queries never stall synchronously (`MLP = 1`). Each worker multiplexes 24 active exemplar lookups in a stack `[PrefetchSlot; 24]` state machine, issuing `_mm_prefetch(bucket_ptr, _MM_HINT_T0)` and advancing immediately to `slot + 1` to keep all 10–16 Zen 5 Line Fill Buffers saturated.
 
 #### Layer 3: 64B Dual-Bitplane VCF Reference + Canonical Intron Virtual Splice Windows (`1.80 GB`)
@@ -311,7 +304,7 @@ Over the ~250k–450k distinct active junctions (taking **<15 milliseconds** in 
    - Infers `novel_exon` intervals where $0 < \text{start}(J_R) - \text{stop}(J_L) \le 100\text{ bp}$, builds a flat CSR exon–junction–exon graph, and extracts **SE**, **MXE**, **A5SS**, **A3SS**, **RI**, single-source/target **LSVs**, and **LeafCutter** connected intron clusters:
      $$\Psi_{\text{SE}} = \frac{n_{12} + n_{23}}{n_{12} + n_{23} + 2\,n_{13}}, \qquad \Psi_{\text{MXE}} = \frac{n_{12} + n_{24}}{n_{12} + n_{24} + n_{13} + n_{34}}$$
    - Fixes Outrigger's 11-case discontinuity (`psi/compute.py:1180`: where $n_{13}=12, n_{12}=0 \implies \Psi=0$, while $n_{13}=12, n_{12}=1 \implies \text{NaN}$) via continuous Beta/Dirichlet posterior credible intervals (with `--outrigger-strict-filter` compatibility flag).
-3. **Cohort Outlier Calling (`--cohort-outliers`):** Emits Arrow/Parquet sparse CSR tensors $(\mathbf{K}_{\text{split}}, \mathbf{U}_{\text{site}})$ and executes an embedded Rust **`saseR` Gavish–Donoho SVD + 50-iteration BLAS IRLS Negative-Binomial / Beta-Binomial solver** (`faer` pure-Rust AVX-512 linear algebra), computing Holm-per-gene + Benjamini–Yekutieli FDR-adjusted aberrant splicing $p$-values across 100+ clinical samples in **<3 seconds**.
+3. **Cohort Outlier Calling (`pulsar splice-screen` / `pulsar outrider`):** Shipped as zero-dependency pure-Rust Beta-Binomial (`--null bb-ae` / `loo-bb`) and Negative-Binomial (`--null nb-ae` / `t`) denoising autoencoders with Gavish–Donoho rank selection and Benjamini–Yekutieli / Benjamini–Hochberg FDR control (the original blueprint proposed `faer` + Arrow/Parquet, which are not shipped).
 
 ---
 
@@ -325,13 +318,13 @@ Over the ~250k–450k distinct active junctions (taking **<15 milliseconds** in 
 | **L1d Cache** | **48 KiB / core** (4 cyc) | Active `SplicedLocusTemplate` (`Peq[5]` 12.8 KiB + 2-bit dual bitplanes 160 B), 24-slot `PrefetchRing` (3 KiB), 14 KiB Galois `CrcHasher` LUT, stack `ExonChain` epoch scratch (8 KiB) | **~38.0 KiB** (`< 48 KiB`!) | Fixed-capacity stack/arena structs; zero `Vec` heap indirections; `epoch++` $O(1)$ clear (zero `memset`!) |
 | **L2 Cache** | **1,024 KiB / core** (~14 cyc) | Active bucket's sorted `BucketSortKey` slice (`4,096 × 16B = 64 KiB`) + `FragmentArena` 2-bit sequences (`4,096 × 96B = 384 KiB`) + 256 KiB radix scatter WC buffers + thread-local hot `JunctionAcc` table (192 KiB) | **~896 KiB** (`< 1 MiB`!) | Cap bucket/sub-bucket work unit at `<= 4,096` fragments so entire bucket + reads stay L2-pinned! |
 | **L3 Cache** | **32 MiB / CCD** (×2 CCDs) | CCD-local **16 MiB `head_syncmer` pre-filter bitmap** + **8 MiB Misra-Gries `SplicedLocusTemplate` flat arena** + active chromosome `unsplit_delta` tile | **~26 MiB / CCD** (`< 32 MiB`!) | Pin worker threads per CCD (`sched_setaffinity` cores `0..7` CCD0, `8..15` CCD1); zero cross-CCD atomics |
-| **DRAM + STLB** | Dual-Ch DDR5 (~85 GB/s) + **2 MiB / 1 GiB HugePages** | Immutable 3-Layer Index (`1.45 GB` Unitig+DList + `4.85 GB` 64B `PulsarHashBucket` + `1.80 GB` `RefAltCacheBlock`+CSR) + `48 MB` dynamic `Splicetrie` + `480 MB` micro-batch arena | **~8.63 GB Total RSS** (vs STAR's **30.5–62 GB**) | `mmap` with `MAP_HUGETLB` (`1 GiB` × 8 or `2 MiB` × 4,150 pages $\implies$ **0 4KB STLB page-table walks!**); `mimalloc` global allocator |
+| **DRAM + STLB** | Dual-Ch DDR5 (~85 GB/s) + **2 MiB / 1 GiB HugePages** | Immutable 3-Layer Index (`1.45 GB` Unitig+DList + `4.85 GB` 64B `PulsarHashBucket` + `1.80 GB` `RefAltCacheBlock`+CSR) + `48 MB` dynamic `Splicetrie` + `480 MB` micro-batch arena | **~8.63 GB Total RSS** (vs STAR's **30.5–62 GB**) | `mmap` / `MADV_HUGEPAGE` (`2 MiB` THP on `.pidx` v3 tables; `mimalloc` from the original blueprint is not shipped, using the system allocator) |
 
 ---
 
 # PART II: SCALABILITY & SMOKE TESTING PLAN (Rust Micro-Benchmarks)
 
-Before writing 40,000 LOC of full SAM/BAM plumbing, we validate PULSAR's four highest-risk hardware hypotheses via **four isolated, zero-dependency (or `rayon`/`core_affinity`-only) Rust micro-benchmarks** (`H1`..`H4` in `crates/pulsar-eval/src/smoke.rs`; note that `H2` and `H3` are standalone pillar microbenchmarks measuring 24-slot coroutine `_mm_prefetch` probing in `index_simd.rs` and horizontal AVX-512 bucket realignment in `realign_tier0.rs`/`realign_myers.rs`, whereas end-to-end `align_paired_batch` executes parallel read bucketing and direct `RefAltCacheBlock` verification). Specifically, `verify_bucket_cascade` is the standalone Pillar 2 kernel benchmark harness (`H3`), whereas the production short-read aligner dispatches directly from `VariantSplicedIndex::probe_seed_hits` into `verify_genomic_candidate` / `verify_virtual_candidate`.
+Before writing 40,000 LOC of full SAM/BAM plumbing, we validate PULSAR's four highest-risk hardware hypotheses via **four isolated, zero-dependency (or `rayon`/`core_affinity`-only) Rust micro-benchmarks** (`H1`..`H4` in `crates/pulsar-eval/src/smoke.rs`; note that `H2` and `H3` are standalone pillar microbenchmarks measuring 24-slot coroutine `_mm_prefetch` probing in `kernels/probe_simd.rs` and horizontal AVX-512 bucket realignment in `kernels/tier0_simd.rs`/`kernels/myers_simd.rs` (`crates/pulsar-eval/src/kernels`, used by the benchmarks only), whereas end-to-end `PairedStreamState::align_chunk` aligns read by read, without bucketing, with direct `RefAltCacheBlock` verification). Specifically, `verify_bucket_cascade` is the standalone Pillar 2 kernel benchmark harness (`H3`), whereas the production short-read aligner dispatches directly from `VariantSplicedIndex::probe_seed_hits` into `verify_genomic_candidate` / `verify_virtual_candidate`.
 
 ---
 

@@ -4,6 +4,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
+use crate::outrider_ae::fit_nb_autoencoder;
 use crate::outrider_null::fit_nb_theta;
 
 /// The v0.21 default (`--null t`): these tests pin the `t` caller, not the v0.22 `nb-ae` default.
@@ -97,8 +98,6 @@ fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder
         top.log2_fc < -2.5 && top.padj_fdr < 0.05 && top.nmd_mae_coupled,
         "{top:?}"
     );
-    let tsv = format_outrider_outliers_tsv(&calls[..1], &["chr1".into()]);
-    assert!(tsv.contains("0\tENSG0000\tG0\tchr1\t+"));
 }
 
 #[test]
@@ -147,7 +146,8 @@ fn outrider_calls_match_the_python_benchmark_caller_on_the_parity_fixture() {
             cohort[s].push(rec);
         }
     }
-    let (calls, bad) = detect_outliers_and_aberrant_samples(&cohort, &[], &t_null());
+    let screen = detect_outliers_and_aberrant_samples(&cohort, &[], &t_null());
+    let (calls, bad) = (screen.calls, screen.aberrant);
     let aberrant = include_str!("../../../fixtures/outrider_parity.aberrant.tsv");
     let want_bad: Vec<&str> = aberrant.lines().skip(1).collect();
     let got_bad: Vec<&str> = bad.iter().map(|&s| samples[s]).collect();
@@ -383,4 +383,178 @@ fn nb_ae_fit_is_bit_identical_across_rayon_pool_sizes() {
     };
     assert_eq!(bits(1), bits(4));
     assert!(bits(1).is_ok_and(|(mu, _)| mu.len() == 40 * expressed.len()));
+}
+
+/// `low_rank_nb` cohort where 30 % of the genes of `sample` are shifted 6-fold up or down.
+fn with_failed_sample(sample: usize, seed: u64) -> Vec<Vec<GeneQuantRecord>> {
+    let (mut recs, _) = low_rank_nb(40, 600, seed);
+    for (g, r) in recs[sample].iter_mut().enumerate() {
+        r.raw_fragments = match g % 20 {
+            0..3 => r.raw_fragments * 6,
+            10..13 => r.raw_fragments.div_euclid(6),
+            _ => r.raw_fragments,
+        };
+    }
+    recs
+}
+
+#[test]
+fn a_failed_sample_is_named_whatever_q_and_output_filters() {
+    let recs = with_failed_sample(9, 371);
+    let run = |cfg: &OutriderConfig| detect_outliers_and_aberrant_samples(&recs, &[], cfg);
+    let default = OutriderConfig::default();
+    let qc = |s: &OutriderScreen| (s.aberrant.clone(), s.standing_apart.groups.clone());
+    for null in [OutriderNull::NbAe, OutriderNull::T] {
+        for latent_q in [None, Some(3)] {
+            let base = OutriderConfig {
+                latent_q,
+                null,
+                ..default
+            };
+            let all = OutriderConfig {
+                max_fdr: 1.0,
+                ..base
+            };
+            let strong = OutriderConfig {
+                min_abs_log2_fc: 4.0,
+                ..base
+            };
+            let got = run(&base);
+            // Under `nb-ae` a latent factor describes the sample: no outlying genes, so it is only
+            // named. The leave-one-out model sees them and removes it.
+            let want = match null {
+                OutriderNull::NbAe => (vec![], vec![vec![9]]),
+                OutriderNull::T => (vec![9], vec![]),
+            };
+            assert_eq!(qc(&got), want, "{null:?} q {latent_q:?}");
+            assert_eq!(qc(&run(&all)), want, "--all: {null:?} q {latent_q:?}");
+            assert_eq!(
+                qc(&run(&strong)),
+                want,
+                "|log2 FC|: {null:?} q {latent_q:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_samples_that_failed_the_same_way_are_named_together() {
+    let mut recs = with_failed_sample(9, 371);
+    for (g, r) in recs[23].iter_mut().enumerate() {
+        r.raw_fragments = match g % 20 {
+            0..3 => r.raw_fragments * 6,
+            10..13 => r.raw_fragments.div_euclid(6),
+            _ => r.raw_fragments,
+        };
+    }
+    let cfg = OutriderConfig::default();
+    let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
+    assert_eq!(got.aberrant, Vec::<usize>::new());
+    assert_eq!(got.standing_apart.groups, [[9, 23]]);
+    // One of the two has too many outliers and is removed: the other one is still named.
+    let first = Tested::new(&recs, (0..recs.len()).collect(), &[], &cfg);
+    assert_eq!(first.standing_apart(&[9]).groups, [[23]]);
+}
+
+/// `n x 600` cohort with `factors` latent factors (log SD 0.6 together), NB noise.
+fn many_factors(n: usize, factors: usize, seed: u64) -> Vec<Vec<GeneQuantRecord>> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut draw = |len: usize| -> Vec<f64> { (0..len).map(|_| normal(&mut rng)).collect() };
+    let h: Vec<Vec<f64>> = (0..n).map(|_| draw(factors)).collect();
+    let d: Vec<Vec<f64>> = (0..600).map(|_| draw(factors)).collect();
+    let mut noise = ChaCha8Rng::seed_from_u64(seed + 1_000);
+    (h.iter())
+        .map(|h| {
+            (d.iter().enumerate())
+                .map(|(g, d)| {
+                    let dot: f64 = h.iter().zip(d).map(|(a, b)| a * b).sum();
+                    let mu = 200.0 * fmath::exp(0.6 * dot / f64_len(factors).sqrt());
+                    let mut r = make_gene_rec(g, 10.0, 1.0);
+                    r.raw_fragments = f64_to_u32(nb_draw(&mut noise, mu, 40));
+                    r
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[expect(clippy::cast_precision_loss, reason = "small test sizes")]
+fn f64_len(n: usize) -> f64 {
+    n as f64
+}
+
+/// Leaving normal samples out of the fit (many factors, small cohort, or a large `--latent-q`)
+/// removed them with all their calls. How many losses are found is asked with the automatic `q`:
+/// 10 factors for 25 samples absorb half of them whatever happens to the samples.
+#[test]
+fn a_lost_gene_is_called_and_no_normal_sample_is_flagged_with_many_factors() {
+    for (n, factors, latent_q) in [(25, 8, None), (30, 6, None), (25, 3, Some(10))] {
+        let mut recs = many_factors(n, factors, 380);
+        let lost: Vec<(usize, usize)> = (0..8).map(|i| (3 * i, 40 + 60 * i)).collect();
+        for &(s, g) in &lost {
+            recs[s][g].raw_fragments = 0;
+        }
+        let cfg = OutriderConfig {
+            latent_q,
+            ..OutriderConfig::default()
+        };
+        let got = detect_outliers_and_aberrant_samples(&recs, &[], &cfg);
+        assert_eq!(got.aberrant, Vec::<usize>::new(), "{n} x {factors}");
+        assert_eq!(
+            got.standing_apart.groups,
+            Vec::<Vec<usize>>::new(),
+            "{n} x {factors}"
+        );
+        let found = (lost.iter())
+            .filter(|&&(s, g)| {
+                (got.calls.iter()).any(|c| c.sample_idx == s && c.gene_id == recs[s][g].gene_id)
+            })
+            .count();
+        assert!(
+            found >= 7 || latent_q.is_some(),
+            "{n} x {factors} q {latent_q:?}: {found} of 8 found"
+        );
+    }
+}
+
+#[test]
+fn no_sample_is_flagged_in_a_cohort_without_failures() {
+    for seed in [372, 373, 374] {
+        let (recs, _) = low_rank_nb(40, 600, seed);
+        let got = detect_outliers_and_aberrant_samples(&recs, &[], &OutriderConfig::default());
+        assert_eq!(got.aberrant, Vec::<usize>::new(), "seed {seed}");
+        assert_eq!(
+            got.standing_apart.groups,
+            Vec::<Vec<usize>>::new(),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn samples_without_reads_are_aberrant_and_do_not_change_the_others() {
+    let (recs, _) = low_rank_nb(40, 600, 375);
+    let cfg = OutriderConfig {
+        latent_q: Some(2),
+        ..OutriderConfig::default()
+    };
+    let all = OutriderConfig {
+        max_fdr: 1.0,
+        ..cfg
+    };
+    let clean = detect_outliers_and_aberrant_samples(&recs, &[], &all);
+    let mut with_empty = recs;
+    let mut empty = with_empty[0].clone();
+    for r in &mut empty {
+        r.raw_fragments = 0;
+    }
+    with_empty.push(empty);
+    with_empty.push(Vec::new());
+    let got = detect_outliers_and_aberrant_samples(&with_empty, &[], &all);
+    assert_eq!(clean.aberrant, Vec::<usize>::new());
+    assert_eq!(
+        (got.aberrant.as_slice(), &got.no_reads),
+        ([40, 41].as_slice(), &got.aberrant)
+    );
+    assert_eq!(got.calls, clean.calls);
 }

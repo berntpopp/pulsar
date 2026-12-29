@@ -23,13 +23,14 @@ use crate::aligner_denovo::{
     BitPattern, build_kmer_pattern, is_informative_kmer, scan_bitplane_pattern,
 };
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_locus::BestMateTracker;
 use crate::aligner_rescue::{
     CoreContext, OverhangHit, eval_denovo_left_hit, eval_denovo_right_hit, is_adapter_3p_at,
     is_adapter_5p_at,
 };
 use crate::aligner_verify::{
-    BestMateTracker, GenomicCand, MateAlignment, compute_genomic_diff_words, count_range_ones,
-    find_xdrop_core, observe_mate_cand, verify_genomic,
+    GenomicCand, MateAlignment, compute_genomic_diff_words, count_range_ones, find_xdrop_core,
+    verify_genomic,
 };
 use crate::seq::PackedRead2Bit;
 use crate::splice_motif::{
@@ -491,11 +492,11 @@ const PIVOT_BACK: usize = 21;
 pub(crate) fn far_rescue(
     index: &VariantSplicedIndex,
     (read, pair_sites): (&PackedRead2Bit, bool),
-    mut tr: BestMateTracker,
+    tr: &mut BestMateTracker,
     anchor: Option<&MateAlignment>,
     cfg: &AlignConfig,
-) -> Option<MateAlignment> {
-    let b = tr.best?;
+) {
+    let Some(b) = tr.best else { return };
     if let Some((diag, pivot)) = far_side(index, read, &b) {
         let mut gc = GenomicCand {
             pair_sites,
@@ -505,10 +506,9 @@ pub(crate) fn far_rescue(
         if let Some(c) =
             verify_genomic(index, read, gc, cfg, true).filter(|c| c.junc_cnt > b.junc_cnt)
         {
-            observe_mate_cand(&mut tr, c, anchor, cfg);
+            tr.observe(c, anchor, cfg);
         }
     }
-    tr.best
 }
 
 /// `(diagonal, core pivot)` of the exon next to an unexplained read end of `b`, if any: a clip of a

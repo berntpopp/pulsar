@@ -1,9 +1,8 @@
 use pulsar_core::aligner::{
     AlignConfig, HOM_ALT_FLAG, IndexContig, IndexSnp, IndexTranscript, MateAlignment,
     PairedStreamState, RefAltCacheBlock, VariantSplicedIndex, align_long_batch,
-    align_long_batch_with_phasing, align_long_read, align_pair_mates, align_paired_batch,
+    align_long_batch_with_phasing, align_long_read, align_pair_mates,
 };
-use pulsar_core::index::{ProbeQuery, build_hash_index_from_seeds, probe_batch_sync};
 use pulsar_core::phasing::{AsjClass, PhasingConfig, VariantClass};
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
@@ -56,7 +55,7 @@ fn end_to_end_variant_spliced_aligner_maps_exonic_annotated_vcf_and_denovo_junct
     let index = build_ctg(ref_seq.clone(), &snps, &txs);
 
     let pairs = synthesize_test_pairs(&ref_seq, &alt_seq);
-    let summary = align_paired_batch(&index, &pairs, &AlignConfig::default());
+    let summary = crate::align_pairs(&index, &pairs, &AlignConfig::default());
     assert_eq!(
         (summary.total_fragments, summary.mapped_fragments),
         (pairs.len(), pairs.len())
@@ -146,7 +145,7 @@ fn rescues_short_gtf_overhang_interior_deletion_with_adapters_and_b_tail() {
             PackedRead2Bit::from_ascii(&r2_raw, &[b'I'; 140]),
         ),
     ];
-    let summary = align_paired_batch(&index, &pairs, &AlignConfig::default());
+    let summary = crate::align_pairs(&index, &pairs, &AlignConfig::default());
     assert_eq!(summary.mapped_fragments, 2);
 
     let loc_a = summary.loci[0].expect("short-overhang GTF splice with Q2 tail must map");
@@ -195,17 +194,9 @@ fn de_novo_intron_penalty_prevents_inter_repeat_chimeric_splicing_and_caps_high_
     }
     let index = build_ctg(ref_seq, &[], &[]);
     let r1 = PackedRead2Bit::from_ascii(&alu, &[b'I'; 96]);
-    let summary = align_paired_batch(&index, &[(r1, r1.revcomp())], &AlignConfig::default());
+    let summary = crate::align_pairs(&index, &[(r1, r1.revcomp())], &AlignConfig::default());
     let loc = summary.loci[0].expect("contiguous repeat locus must map");
     assert_eq!((!loc.is_spliced, loc.start, loc.end), (true, 3_000, 3_096));
-
-    let poly_seeds: Vec<(u64, u8, u32, bool)> = (0..512u32)
-        .map(|i| (0xDEAD_BEEF_CAFE_1234, 0, i * 4, false))
-        .collect();
-    let hi = build_hash_index_from_seeds(&poly_seeds, 10);
-    assert_eq!(hi.overflow.len(), 4);
-    let hits = probe_batch_sync(&hi, &[ProbeQuery::new(0xDEAD_BEEF_CAFE_1234, 0, true)]);
-    assert_eq!(hits[0].len(), 34);
 }
 
 #[test]
@@ -550,7 +541,7 @@ fn concordant_mate_rescue_and_overlapping_mate_ase_dedup() {
         PackedRead2Bit::from_ascii(&alt_s[6_000..6_100], &[b'I'; 100]),
         PackedRead2Bit::from_ascii(&alt_s[6_020..6_120], &[b'I'; 100]).revcomp(),
     );
-    let sum = align_paired_batch(&idx, &[(ov1, ov2)], &AlignConfig::default());
+    let sum = crate::align_pairs(&idx, &[(ov1, ov2)], &AlignConfig::default());
     assert_eq!(sum.variant_calls.len(), 1);
     assert_eq!(
         (

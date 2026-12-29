@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
 use crate::aligner_long_cigar::find_9mer_in_window;
-use crate::fmath;
 use crate::phasing::PhasingConfig;
 use crate::phasing_indel_cigar::scan_chrom_indels;
+use crate::phasing_indel_geno::{
+    MIN_INDEL_ALT, compute_candidate_coverages, genotype_indel_candidate, hom_evidence,
+};
 use crate::seq_flat::ReadSeqs;
 use crate::splicing::{HaplotypeTag, SpliceStrand, classify_intron_motif};
 
@@ -38,6 +40,9 @@ pub struct DiscoveredRnaIndel {
     pub strand: SpliceStrand,
     pub phase_set_1b: Option<u32>,
     pub alt_on_hap1: bool,
+    /// Homozygous ALT (`1/1`): the informative reads show no other allele beyond read errors.
+    #[serde(default)]
+    pub hom_alt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -100,7 +105,7 @@ fn discover_and_phase_rna_indels_inner<R: ReadSeqs + ?Sized>(
         let Some(chr) = index.chroms.get(cid_us).filter(|_| !r_list.is_empty()) else {
             continue;
         };
-        let (mut cands, starts, ends) = scan_chrom_indels(
+        let (cands, starts, ends) = scan_chrom_indels(
             chr,
             (reads, alignments),
             (cid_us, &r_list),
@@ -110,77 +115,24 @@ fn discover_and_phase_rna_indels_inner<R: ReadSeqs + ?Sized>(
         if cands.is_empty() {
             continue;
         }
-        cands.sort_by_key(|(a, _)| (a.chrom_id, a.pos_0b));
         let covs = compute_candidate_coverages(&cands, starts, ends);
+        let site_reads = (reads, alignments, r_list.as_slice());
+        let evidence = hom_evidence(chr, site_reads, (&cands, &covs), (cfg, pre_oriented));
         out.extend(
             cands
                 .into_par_iter()
-                .zip(covs)
-                .filter_map(|((key, alt_reads), total_cov)| {
-                    genotype_indel_candidate(key, &alt_reads, total_cov, read_ps_tags, cfg)
+                .zip(covs.into_par_iter().zip(evidence))
+                .filter_map(|((key, alt_reads), counts)| {
+                    genotype_indel_candidate(key, &alt_reads, counts, read_ps_tags, cfg)
                 })
                 .collect::<Vec<_>>(),
         );
     }
-    out.sort_by_key(|v| (v.chrom_id, v.pos_0b));
+    out.sort_by(|a, b| {
+        let key = |v: &DiscoveredRnaIndel| (v.chrom_id, v.pos_0b);
+        (key(a), &a.ref_allele, &a.alt_allele).cmp(&(key(b), &b.ref_allele, &b.alt_allele))
+    });
     out
-}
-
-/// Indel-only ALT floor: with honest `DP` (`#331`), `ALT = 2` long-read indels are almost all read
-/// errors (H9A: 0 TP / 80 FP at `ALT >= 3` vs 2 TP / ~2.7k candidates at `ALT >= 2`).
-const MIN_INDEL_ALT: u32 = 3;
-
-fn genotype_indel_candidate(
-    key: IndelKey,
-    alt_reads: &[(usize, SpliceStrand)],
-    total_cov: u32,
-    read_ps_tags: &[Option<(u32, HaplotypeTag)>],
-    cfg: &PhasingConfig,
-) -> Option<DiscoveredRnaIndel> {
-    let alt_cnt = u32::try_from(alt_reads.len()).unwrap_or(u32::MAX);
-    if alt_cnt < cfg.min_alt_count.max(MIN_INDEL_ALT) {
-        return None;
-    }
-    let (mut fwd, mut rev) = (0u32, 0u32);
-    for &(_, st) in alt_reads {
-        fwd += u32::from(st == SpliceStrand::Forward);
-        rev += u32::from(st == SpliceStrand::Reverse);
-    }
-    let strand = match fwd.cmp(&rev) {
-        std::cmp::Ordering::Greater => SpliceStrand::Forward,
-        std::cmp::Ordering::Less => SpliceStrand::Reverse,
-        std::cmp::Ordering::Equal => SpliceStrand::Unknown,
-    };
-    let (h1_alt, h2_alt, ps_opt) = resolve_indel_phase(alt_reads, read_ps_tags);
-    let dp = total_cov.max(alt_cnt);
-    let ref_cnt = dp.saturating_sub(alt_cnt);
-    let af = f64::from(alt_cnt) / f64::from(dp.max(1));
-    if dp < cfg.min_depth || !(cfg.min_af..=cfg.max_af).contains(&af) {
-        return None;
-    }
-    let gq = compute_indel_gq(ref_cnt, alt_cnt);
-    if gq < 12 {
-        return None;
-    }
-    let delta_i = key.alt_allele.len().cast_signed() - key.ref_allele.len().cast_signed();
-    let delta_len = i8::try_from(delta_i).unwrap_or(0);
-    let is_frameshift = delta_len != 0 && !delta_len.unsigned_abs().is_multiple_of(3);
-    Some(DiscoveredRnaIndel {
-        chrom_id: key.chrom_id,
-        pos_0b: key.pos_0b,
-        ref_allele: key.ref_allele,
-        alt_allele: key.alt_allele,
-        delta_len,
-        is_frameshift,
-        ref_count: ref_cnt,
-        alt_count: alt_cnt,
-        depth: dp,
-        af,
-        gq,
-        strand,
-        phase_set_1b: ps_opt,
-        alt_on_hap1: h1_alt > h2_alt,
-    })
 }
 
 /// Window events plus the `(start, end)` spans on `chrom_id` verified for honest `DP` (`#331`).
@@ -350,19 +302,24 @@ fn extract_normalized_indel(
         return None;
     }
     let anchor_pos = r_s + lcp - 1;
-    let indel_bases = if r_core.is_empty() { q_core } else { r_core };
-    if !allow_homopolymer && is_homopolymer_context(ref_seq, anchor_pos, indel_bases) {
-        return None;
-    }
     let anchor_base = ref_seq[anchor_pos].to_ascii_uppercase();
     let mut ref_allele = vec![anchor_base];
     ref_allele.extend(r_core.iter().map(u8::to_ascii_uppercase));
     let mut alt_allele = vec![anchor_base];
     alt_allele.extend(q_core.iter().map(u8::to_ascii_uppercase));
-    #[expect(clippy::cast_possible_truncation, reason = "anchor_pos < 4Gbp")]
+    let (norm_pos, ref_allele, alt_allele) =
+        crate::short_vcf_indel::left_normalize_indel(ref_seq, anchor_pos, ref_allele, alt_allele)?;
+    let indel_bases = if ref_allele.len() > alt_allele.len() {
+        &ref_allele[1..]
+    } else {
+        &alt_allele[1..]
+    };
+    if !allow_homopolymer && is_homopolymer_context(ref_seq, norm_pos as usize, indel_bases) {
+        return None;
+    }
     Some(IndelKey {
         chrom_id,
-        pos_0b: anchor_pos as u32,
+        pos_0b: norm_pos,
         ref_allele,
         alt_allele,
     })
@@ -435,25 +392,7 @@ pub(crate) fn is_homopolymer_context(ref_seq: &[u8], pos: usize, indel_bases: &[
     false
 }
 
-fn compute_candidate_coverages(
-    cands: &[(IndelKey, Vec<(usize, SpliceStrand)>)],
-    mut starts: Vec<u64>,
-    mut ends: Vec<u64>,
-) -> Vec<u32> {
-    // Intervals covering `p` = starts `<= p` minus ends `<= p` (earlier contigs cancel out).
-    starts.par_sort_unstable();
-    ends.par_sort_unstable();
-    cands
-        .iter()
-        .map(|(k, _)| {
-            let p = (u64::from(k.chrom_id) << 32) | u64::from(k.pos_0b);
-            let n = starts.partition_point(|&s| s <= p) - ends.partition_point(|&e| e <= p);
-            u32::try_from(n).unwrap_or(u32::MAX)
-        })
-        .collect()
-}
-
-fn resolve_indel_phase(
+pub(crate) fn resolve_indel_phase(
     alt_reads: &[(usize, SpliceStrand)],
     read_ps_tags: &[Option<(u32, HaplotypeTag)>],
 ) -> (u32, u32, Option<u32>) {
@@ -496,7 +435,8 @@ fn anchor_start(
 
 pub(crate) fn infer_read_tx_strand(chr: &IndexedChrom, aln: &LongReadAlignment) -> SpliceStrand {
     for j in &aln.junctions {
-        if j.strand != SpliceStrand::Unknown {
+        // A non-canonical junction does not tell the strand; a later canonical one may.
+        if matches!(j.strand, SpliceStrand::Forward | SpliceStrand::Reverse) {
             return j.strand;
         }
         let (d, a) = (j.donor_pos as usize, j.acceptor_pos as usize);
@@ -544,24 +484,6 @@ pub(crate) fn infer_gtf_site_strand(
     }
 }
 
-fn compute_indel_gq(ref_cnt: u32, alt_cnt: u32) -> u8 {
-    let dp = f64::from(ref_cnt + alt_cnt);
-    let ll_het = -dp * std::f64::consts::LN_2;
-    let e = 0.025_f64;
-    let ll_hom_ref = f64::from(ref_cnt) * fmath::ln(1.0 - e) + f64::from(alt_cnt) * fmath::ln(e);
-    let ll_hom_alt = f64::from(alt_cnt) * fmath::ln(1.0 - e) + f64::from(ref_cnt) * fmath::ln(e);
-    let delta = (ll_het - ll_hom_ref.max(ll_hom_alt)).max(0.0);
-    let phred = (delta * 10.0 / std::f64::consts::LN_10).round();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped 0..99"
-    )]
-    {
-        (phred as u32).min(99) as u8
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,8 +513,9 @@ mod tests {
             Some((100, HaplotypeTag::RefH2)),
             None,
         ];
-        let indel = genotype_indel_candidate(key, &alt_reads, 6, &tags, &PhasingConfig::default())
-            .expect("indel passes genotype thresholds");
+        let indel =
+            genotype_indel_candidate(key, &alt_reads, (6, None), &tags, &PhasingConfig::default())
+                .expect("indel passes genotype thresholds");
         assert_eq!(indel.strand, SpliceStrand::Forward);
         assert_eq!((indel.phase_set_1b, indel.alt_on_hap1), (None, false));
         let called = CalledVariant::from_discovered_indel(&indel);
@@ -646,14 +569,18 @@ mod tests {
 
     #[test]
     fn probe_9mer_and_singleton_phase_set_summary_work() {
-        use crate::phasing::{probe_9mer_allele, upsert_singleton_phase_set};
+        use crate::phasing::upsert_singleton_phase_set;
+        use crate::phasing_probe::probe_9mer_allele;
         let (r, mut s) = (b"ACGTACGTACGTACGT", *b"ACGTACGTACGTACGT");
         (s[8], s[10]) = (b'G', b'T');
-        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 1)), Some((true, 0)));
-        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 0)), None);
+        assert_eq!(
+            probe_9mer_allele(r, &s, (8, 8), (b'G', 1, 48)),
+            Some((true, 0))
+        );
+        assert_eq!(probe_9mer_allele(r, &s, (8, 8), (b'G', 0, 48)), None);
         s[8] = b'A';
         assert_eq!(
-            probe_9mer_allele(r, &s, (8, 8), (b'G', 1)),
+            probe_9mer_allele(r, &s, (8, 8), (b'G', 1, 48)),
             Some((false, -4))
         );
         let mut p = Vec::new();
@@ -667,5 +594,33 @@ mod tests {
             (p.len(), p[0].end_pos_1b, p[0].genomic_span_bp),
             (1, 151, 71)
         );
+    }
+
+    /// LR-11: a non-canonical first junction leaves the strand to the next canonical one.
+    #[test]
+    fn read_strand_comes_from_the_first_canonical_junction() {
+        let mut ref_seq = vec![b'T'; 400];
+        ref_seq[200..202].copy_from_slice(b"CT");
+        ref_seq[298..300].copy_from_slice(b"AC");
+        let chr = IndexedChrom {
+            ref_seq,
+            ..IndexedChrom::default()
+        };
+        let junction = |donor_pos, acceptor_pos, strand| crate::splicing::CandidateJunction {
+            donor_pos,
+            acceptor_pos,
+            strand,
+            left_anchor: 20,
+            right_anchor: 20,
+            ambiguous: false,
+        };
+        let mut aln = LongReadAlignment {
+            junctions: vec![junction(50, 150, SpliceStrand::NonCanonical)],
+            ..LongReadAlignment::default()
+        };
+        assert_eq!(infer_read_tx_strand(&chr, &aln), SpliceStrand::Unknown);
+        aln.junctions
+            .push(junction(200, 300, SpliceStrand::Unknown));
+        assert_eq!(infer_read_tx_strand(&chr, &aln), SpliceStrand::Reverse);
     }
 }

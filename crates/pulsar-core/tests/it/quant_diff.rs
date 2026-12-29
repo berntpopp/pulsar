@@ -61,6 +61,7 @@ fn mk_jrow(
     Fraser2JaccardRow {
         key,
         split_count,
+        ambiguous_split: 0,
         h1_alt_count: h1,
         h2_ref_count: h2,
         donor_split_sum: d_sum,
@@ -72,8 +73,7 @@ fn mk_jrow(
 }
 
 fn build_exonic_ase_fixture() -> (GeneQuantIndex, AlignBatchSummary) {
-    let fwd = SpliceStrand::Forward;
-    let rev = SpliceStrand::Reverse;
+    let (fwd, rev) = (SpliceStrand::Forward, SpliceStrand::Reverse);
     let txs = [
         mk_tx("ENSG_MONO", "MONO1", fwd, vec![(1_000, 3_000)]),
         mk_tx("ENSG_INDEL", "INDEL1", rev, vec![(5_000, 6_500)]),
@@ -115,8 +115,8 @@ fn exonic_phased_snp_and_indel_ase_and_monoallelic_without_junction_counts() {
 
     let recs = qidx.quantify_counts(GeneFragmentCounts::default(), &summary);
     assert_eq!(recs.len(), 3);
-    assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (49, 1));
-    assert!((recs[0].ase_alt_fraction - 0.98).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-6);
+    assert_eq!((recs[0].h1_alt_count, recs[0].h2_ref_count), (29, 1)); // deepest site of the set
+    assert!((recs[0].ase_alt_fraction - 29.0 / 30.0).abs() < 1e-9 && recs[0].ase_padj_fdr < 1e-6);
     assert_eq!((recs[1].h1_alt_count, recs[1].h2_ref_count), (2, 28));
     assert!((recs[1].ase_alt_fraction - (2.0 / 30.0)).abs() < 1e-9 && recs[1].ase_padj_fdr < 1e-4);
     assert_eq!((recs[2].h1_alt_count, recs[2].h2_ref_count), (15, 15));
@@ -478,7 +478,6 @@ fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
     use crate::aligner_long::{idx as s4_idx, jn as s4_junc, make_aln as s4_aln, sp as s4_sp};
     use pulsar_core::phasing::{PhasingConfig, phase_long_alignments};
     use pulsar_core::phasing_indel::DiscoveredRnaIndel;
-
     let mnp = DiscoveredRnaIndel {
         chrom_id: 0,
         pos_0b: 500,
@@ -494,6 +493,7 @@ fn two_exon_read_with_deletion_in_exon1_anchors_exon2_without_cursor_drift() {
         strand: SpliceStrand::Forward,
         phase_set_1b: None,
         alt_on_hap1: false,
+        hom_alt: false,
     };
     assert_eq!(
         CalledVariant::from_discovered_indel(&mnp).classification,

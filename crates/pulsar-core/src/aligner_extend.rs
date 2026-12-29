@@ -102,7 +102,20 @@ fn junction_step(ctx: &CoreContext<'_>, mate: &mut MateAlignment, left: bool) ->
     } else {
         append_hit(mate, &hit)
     };
-    applied.then_some((hit.edits.saturating_add(hit.penalty), hit.penalty))
+    // The bases the block was trimmed by belong to the new one now: `hit` counts them there.
+    let (lo, hi) = if left {
+        (rs, hit.r_inner)
+    } else {
+        (hit.r_inner, re)
+    };
+    let gone = |w: &[u64; 3]| u8::try_from(count_range_ones(w, lo, hi)).unwrap_or(u8::MAX);
+    let (ed, alt) = (gone(&err_words), gone(&alt_words));
+    applied.then(|| {
+        mate.core_edits = mate.core_edits.saturating_sub(ed);
+        mate.alt_matches = mate.alt_matches.saturating_sub(alt);
+        let added = hit.edits.saturating_sub(ed);
+        (added.saturating_add(hit.penalty), hit.penalty)
+    })
 }
 
 /// `true` if an inline indel lies within 4 bp of (or beyond) the read offset being trimmed to.
@@ -122,7 +135,7 @@ fn prepend_hit(mate: &mut MateAlignment, hit: &OverhangHit) -> bool {
     let (n, j) = (usize::from(mate.span_cnt), usize::from(mate.junc_cnt));
     let add = 1 + usize::from(hit.chain.is_some());
     let trim = hit.r_inner.checked_sub(usize::from(mate.r_start));
-    let (Some(trim), Ok(r_outer)) = (trim, u8::try_from(hit.r_outer)) else {
+    let (Some(trim), Ok(r_outer)) = (trim, u16::try_from(hit.r_outer)) else {
         return false;
     };
     let sp0 = mate.spans[0];
@@ -156,7 +169,7 @@ fn append_hit(mate: &mut MateAlignment, hit: &OverhangHit) -> bool {
     let (n, j) = (usize::from(mate.span_cnt), usize::from(mate.junc_cnt));
     let add = 1 + usize::from(hit.chain.is_some());
     let trim = usize::from(mate.r_end).checked_sub(hit.r_inner);
-    let (Some(trim), Ok(r_outer)) = (trim, u8::try_from(hit.r_outer)) else {
+    let (Some(trim), Ok(r_outer)) = (trim, u16::try_from(hit.r_outer)) else {
         return false;
     };
     let last = mate.spans[n - 1];
@@ -270,7 +283,7 @@ fn indel_step(ctx: &CoreContext<'_>, mate: &mut MateAlignment, left: bool) -> Op
     }
     let split_u8 = u8::try_from(split).ok()?;
     let g_outer = u32::try_from(d1 + i64::try_from(outer).ok()?).ok()?;
-    set_edge_span(mate, g_outer, left, u8::try_from(outer).ok()?)?;
+    set_edge_span(mate, g_outer, left, u16::try_from(outer).ok()?)?;
     commit_bridged_indel(
         mate,
         (split_u8, delta),
@@ -282,7 +295,7 @@ fn indel_step(ctx: &CoreContext<'_>, mate: &mut MateAlignment, left: bool) -> Op
 }
 
 /// Move the clipped-side genomic edge of the outermost span to `g_edge` (read offset `r_edge`).
-fn set_edge_span(mate: &mut MateAlignment, g_edge: u32, left: bool, r_edge: u8) -> Option<()> {
+fn set_edge_span(mate: &mut MateAlignment, g_edge: u32, left: bool, r_edge: u16) -> Option<()> {
     let (n, j) = (usize::from(mate.span_cnt), usize::from(mate.junc_cnt));
     let i = if left { 0 } else { n - 1 };
     let sp = mate.spans[i];

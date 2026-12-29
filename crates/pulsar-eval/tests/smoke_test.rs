@@ -37,6 +37,15 @@ fn h1_ccd_skew_binning_quick_succeeds() {
 #[test]
 fn h2_graph_mlp_quick_succeeds() {
     let report = run_h2_mlp_graph_traversal(SmokeScale::Quick);
+    // Half of the queries look up a planted seed; every one of them must hit.
+    assert_eq!(report.planted_hits, report.num_probes.div_ceil(2));
+    assert!(
+        report.observed_hits >= report.planted_hits,
+        "hits {} < planted {}",
+        report.observed_hits,
+        report.planted_hits
+    );
+    assert_eq!(report.false_negative_count, 0);
     assert!(report.table_bytes > 0, "table_bytes must be positive");
     assert!(report.num_probes > 0, "num_probes must be positive");
     assert!(
@@ -98,14 +107,10 @@ fn h4_inline_fraser_jaccard_quick_succeeds() {
         report.inline_mfrags_per_sec > 0.0,
         "inline throughput must be positive"
     );
-    assert!(
-        report.oracle_split_exact_parity,
-        "oracle split exact parity must be true"
-    );
-    assert!(
-        report.oracle_unsplit_exact_parity,
-        "oracle unsplit exact parity must be true"
-    );
+    // Parity is claimed only when the example BAMs (data/raw) were actually re-counted.
+    let counted = report.fraser_bams_verified > 0;
+    assert_eq!(report.oracle_split_exact_parity, counted);
+    assert_eq!(report.oracle_unsplit_exact_parity, counted);
     assert_ne!(report.markdown_summary(), "");
 }
 
@@ -116,7 +121,6 @@ fn full_smoke_suite_quick_succeeds() {
     assert!(report.h1.num_keys > 0);
     assert!(report.h2.exact_hit_parity);
     assert_eq!(report.h3.oracle_exact_matches, report.h3.oracle_checked);
-    assert!(report.h4.oracle_split_exact_parity);
-    assert!(report.h4.oracle_unsplit_exact_parity);
+    assert!(report.h4.synthetic_fragments > 0);
     assert_ne!(report.markdown_summary(), "");
 }

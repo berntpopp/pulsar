@@ -2,6 +2,8 @@
 
 Usage: python3 -I smoke_norm.py <smoke_<stem>.json>. A key is a timing field when its name matches
 TIMING (wall/CPU time, rates, speedups, RSS); everything else must match exactly between releases.
+The top-level `gate_passed` and `scale` are left out too: the verdict includes timing gates, and
+binaries before v0.25 do not write them.
 """
 
 import json
@@ -25,4 +27,5 @@ def strip(v):
 
 assert strip({"wall_s": 1, "a_ms": 2, "n": 3, "speedup_x": 4, "seed_ms_x": 5}) == {"n": 3}
 with open(sys.argv[1], encoding="utf-8") as fh:
-    print(json.dumps(strip(json.load(fh)), indent=1, sort_keys=True))
+    doc = {k: v for k, v in json.load(fh).items() if k not in ("gate_passed", "scale")}
+    print(json.dumps(strip(doc), indent=1, sort_keys=True))

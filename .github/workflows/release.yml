@@ -4,11 +4,38 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch: # dry run before tagging: everything except publish
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    name: Release gate (check.sh release)
+    runs-on: ubuntu-latest
+    env:
+      NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Tag matches the crate version
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml || {
+            echo "::error::tag ${GITHUB_REF_NAME} does not match the version in Cargo.toml"
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-nextest,cargo-shear,typos,cargo-deny,cargo-llvm-cov
+      - run: ./scripts/check.sh release
+
   build:
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
@@ -33,38 +60,52 @@ jobs:
             target: aarch64-unknown-linux-gnu
             rustflags: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.1"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p pulsar-cli
+      # The gate runs the binary that is packaged below. Only the AVX-512 binary may be left untested,
+      # visibly, when the runner's CPU cannot execute it.
+      - name: Tier-0 golden gate on this binary
+        run: |
+          if [[ "${{ matrix.label }}" == *avx512 ]]; then
+            for f in avx512f avx512bw avx512cd avx512dq avx512vl; do
+              grep -qw "$f" /proc/cpuinfo || {
+                echo "::warning::${{ matrix.label }} is NOT tested: this runner's CPU has no $f"
+                exit 0
+              }
+            done
+          fi
+          ./scripts/golden_gate.sh --bin "target/${{ matrix.target }}/release/pulsar"
       - name: Package tarball
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${GITHUB_REF_NAME//\//-}"
           name="pulsar-${tag}-${{ matrix.label }}"
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/pulsar" README.md CITATION.cff "dist/${name}/"
           for f in LICENSE*; do [[ -f "$f" ]] && cp "$f" "dist/${name}/"; done
           tar -C dist -czf "${name}.tar.gz" "${name}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.label }}
           path: pulsar-*.tar.gz
 
   publish:
     name: Publish SHA256SUMS & Release Assets
-    needs: build
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref_type == 'tag' # a dispatch on a tag must not publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true

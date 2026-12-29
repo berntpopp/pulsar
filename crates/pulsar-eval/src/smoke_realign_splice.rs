@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use pulsar_core::realign::{
-    BucketReadQuery, RealignTier, SplicedLocusTemplate, verify_bucket_cascade,
-    verify_read_banded_edit_oracle,
-};
+use pulsar_core::realign::{RealignTier, SplicedLocusTemplate};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{
     AlignedSpan, CandidateJunction, DEFAULT_JACCARD_PSEUDOCOUNT, FragmentObservation, HaplotypeTag,
@@ -19,6 +16,9 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::kernels::realign_cascade::{
+    BucketReadQuery, verify_bucket_cascade, verify_read_banded_edit_oracle,
+};
 use crate::smoke::{H3RealignReport, H4SplicingReport, SmokeScale, throughput_mitems};
 
 fn build_smoke_template() -> (SplicedLocusTemplate, [u8; 320]) {
@@ -222,6 +222,8 @@ fn frag_eroded_intervals(frag: &FragmentObservation, min_anchor: u16) -> Vec<(u3
     merged
 }
 
+/// Compare the tensor's split counts with a naive recount of the same fragments. This checks the streaming
+/// accumulation, not `FRASER`: both sides come from PULSAR's own BAM reader.
 fn check_bam_split_parity(tensor: &ReducedSpliceTensor, frags: &[FragmentObservation]) -> bool {
     let mut bf = FxHashMap::default();
     for f in frags {
@@ -267,9 +269,6 @@ fn check_bam_unsplit_parity(tensor: &ReducedSpliceTensor, frags: &[FragmentObser
 
 fn verify_fraser_bams(repo_root: &Path) -> (usize, usize, bool, bool) {
     let fraser_dir = repo_root.join("data/raw/fraser");
-    let any_exists = ["sample1.bam", "sample2.bam", "sample3.bam"]
-        .iter()
-        .any(|name| fraser_dir.join(name).exists());
     let (mut bams, mut frags, mut s_ok, mut u_ok) = (0, 0, true, true);
     for name in &["sample1.bam", "sample2.bam", "sample3.bam"] {
         let path = fraser_dir.join(name);
@@ -285,7 +284,7 @@ fn verify_fraser_bams(repo_root: &Path) -> (usize, usize, bool, bool) {
             u_ok &= check_bam_unsplit_parity(&t, &s.fragments);
         }
     }
-    let checked = !any_exists || bams > 0;
+    let checked = bams > 0; // nothing compared is not parity
     (bams, frags, checked && s_ok, checked && u_ok)
 }
 
@@ -322,5 +321,54 @@ pub fn run_h4_inline_fraser_jaccard(scale: SmokeScale, repo_root: &Path) -> H4Sp
         oracle_unsplit_exact_parity: unsplit_ok,
         outrigger_se_count: outrigger.skipped_exons.len(),
         outrigger_mxe_count: outrigger.mutually_exclusive_exons.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_checks_accept_the_tensor_and_reject_a_tampered_one() {
+        let span = |s: u32, e: u32| AlignedSpan::new(s, e, 75);
+        let mut frags: Vec<FragmentObservation> = (0..40u32)
+            .map(|i| FragmentObservation {
+                chrom_id: 0,
+                haplotype: HaplotypeTag::Unknown,
+                spans: vec![span(925, 1_000), span(2_000, 2_075)],
+                junctions: vec![CandidateJunction::new(
+                    1_000,
+                    2_000 + (i % 2) * 300,
+                    75,
+                    75,
+                    SpliceStrand::Forward,
+                )],
+            })
+            .collect();
+        frags.push(FragmentObservation {
+            chrom_id: 0,
+            haplotype: HaplotypeTag::Unknown,
+            spans: vec![span(960, 1_060)],
+            junctions: Vec::new(),
+        });
+        let count = |fs: &[FragmentObservation]| {
+            let mut sh = SpliceTensorShard::new(SpliceTensorConfig { min_anchor: 5 });
+            for f in fs {
+                sh.observe_fragment(f);
+            }
+            reduce_splice_shards([sh])
+        };
+        let tensor = count(&frags);
+        assert_eq!(tensor.junctions.len(), 2);
+        assert!(check_bam_split_parity(&tensor, &frags));
+        assert!(check_bam_unsplit_parity(&tensor, &frags));
+        assert!(!check_bam_split_parity(&count(&frags[1..]), &frags));
+        assert!(!check_bam_unsplit_parity(&count(&frags[..40]), &frags));
+    }
+
+    #[test]
+    fn missing_fraser_bams_are_not_reported_as_parity() {
+        let none = std::env::temp_dir().join("pulsar_h4_no_such_repo");
+        assert_eq!(verify_fraser_bams(&none), (0, 0, false, false));
     }
 }

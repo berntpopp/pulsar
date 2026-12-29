@@ -7,6 +7,8 @@ use crate::aligner::VariantSplicedIndex;
 const FLANK: usize = 30;
 /// Matching bases (of [`FLANK`], identity `0.8`) at which the two partner loci are near-identical.
 const MIN_MATCHES: usize = 24;
+/// Breakpoint shift tolerance (in bp) when testing paralogous partner flanks (`-4..=4` bp).
+const MAX_SHIFT: i32 = 4;
 
 /// Junction end `(contig, breakpoint_0b, minus)`. For the 5' end `a` the segment ends at the
 /// breakpoint (`+`: genomic `[.., bp)`; `-`: reverse complement of `[bp, ..)`); for the 3' end `b`
@@ -55,12 +57,18 @@ fn near_identical(x: &[u8; FLANK], y: &[u8; FLANK]) -> bool {
 
 /// `true` when the junction `a -> b` is likely a paralog/repeat artefact: `b`'s segment repeats
 /// what follows `a` on `a`'s own locus, or `a`'s segment repeats what precedes `b` on `b`'s locus
-/// (identity `>= 0.8` over 30 bp next to the junction).
+/// (identity `>= 0.8` over 30 bp within `±MAX_SHIFT` bp of the junction).
 #[must_use]
 pub fn partner_flanks_similar(index: &VariantSplicedIndex, a: JunctionEnd, b: JunctionEnd) -> bool {
-    let (a_next, b_seg) = (flank(index, a, true), flank(index, b, true));
-    let (a_seg, b_prev) = (flank(index, a, false), flank(index, b, false));
-    near_identical(&a_next, &b_seg) || near_identical(&a_seg, &b_prev)
+    let (a_next, a_seg) = (flank(index, a, true), flank(index, a, false));
+    (-MAX_SHIFT..=MAX_SHIFT).any(|d| {
+        let Some(bp) = b.1.checked_add_signed(d) else {
+            return false;
+        };
+        let bs = (b.0, bp, b.2);
+        near_identical(&a_next, &flank(index, bs, true))
+            || near_identical(&a_seg, &flank(index, bs, false))
+    })
 }
 
 #[cfg(test)]
@@ -122,6 +130,43 @@ mod tests {
             &idx,
             (0, 230, false),
             (9, 300, false)
+        ));
+    }
+
+    #[test]
+    fn shifted_paralog_flanks_within_tolerance_are_rejected() {
+        let c0 = seq(400, 0x9E37);
+        let mut c1 = seq(400, 0x51ED);
+        c1[100..160].copy_from_slice(&c0[200..260]);
+        let mut c2 = seq(400, 0x1234);
+        let rc: Vec<u8> = c0[200..260].iter().rev().map(|&b| complement(b)).collect();
+        c2[300..360].copy_from_slice(&rc);
+        let idx = index(vec![c0, c1, c2]);
+        // Shifted paralog-to-self splits within -4..=4 bp (e.g. +2 bp) are caught on either strand.
+        for shift in [-4_i32, -2, 2, 4] {
+            let b_fwd = 130_u32.checked_add_signed(shift).expect("valid pos");
+            let b_rev = 330_u32.checked_add_signed(shift).expect("valid pos");
+            assert!(partner_flanks_similar(
+                &idx,
+                (0, 230, false),
+                (1, b_fwd, false)
+            ));
+            assert!(partner_flanks_similar(
+                &idx,
+                (0, 230, false),
+                (2, b_rev, true)
+            ));
+        }
+        // Shifts outside +-4 bp are not flagged.
+        assert!(!partner_flanks_similar(
+            &idx,
+            (0, 230, false),
+            (1, 135, false)
+        ));
+        assert!(!partner_flanks_similar(
+            &idx,
+            (0, 230, false),
+            (1, 125, false)
         ));
     }
 }

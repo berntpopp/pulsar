@@ -2,7 +2,7 @@
 //! provenance digest costs no extra pass (and no wall time) after it is written.
 
 use std::io::{self, Write};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
 use pulsar_core::config::Sha256;
@@ -15,6 +15,7 @@ pub struct Sha256Writer<W> {
     inner: W,
     buf: Vec<u8>,
     tx: SyncSender<Vec<u8>>,
+    ret_rx: Receiver<Vec<u8>>,
     hasher: JoinHandle<Sha256>,
 }
 
@@ -22,10 +23,14 @@ impl<W: Write> Sha256Writer<W> {
     /// Wrap `inner`; fails only if the hashing thread cannot be spawned.
     pub fn new(inner: W) -> io::Result<Self> {
         let (tx, rx) = sync_channel::<Vec<u8>>(4);
+        let (ret_tx, ret_rx) = sync_channel::<Vec<u8>>(5);
         let hasher = std::thread::Builder::new().spawn(move || {
             let mut sha = Sha256::default();
-            for b in rx {
+            for mut b in rx {
                 sha.update(&b);
+                b.clear();
+                // Non-blocking return prevents any cyclic wait with `tx.send`.
+                let _ = ret_tx.try_send(b);
             }
             sha
         })?;
@@ -33,6 +38,7 @@ impl<W: Write> Sha256Writer<W> {
             inner,
             buf: Vec::with_capacity(SEND_AT),
             tx,
+            ret_rx,
             hasher,
         })
     }
@@ -44,6 +50,7 @@ impl<W: Write> Sha256Writer<W> {
             inner,
             buf,
             tx,
+            ret_rx: _,
             hasher,
         } = self;
         tx.send(buf).map_err(|_| hash_err())?;
@@ -62,7 +69,11 @@ impl<W: Write> Write for Sha256Writer<W> {
         let n = self.inner.write(data)?;
         self.buf.extend_from_slice(&data[..n]);
         if self.buf.len() >= SEND_AT {
-            let full = std::mem::replace(&mut self.buf, Vec::with_capacity(SEND_AT));
+            let next = self
+                .ret_rx
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(SEND_AT));
+            let full = std::mem::replace(&mut self.buf, next);
             self.tx.send(full).map_err(|_| hash_err())?;
         }
         Ok(n)

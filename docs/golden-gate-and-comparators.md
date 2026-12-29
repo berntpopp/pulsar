@@ -10,12 +10,12 @@ A release or PR should never depend on ad-hoc manual runs to detect silent outpu
 
 | Tier | Where it runs | Inputs | What it verifies | Runtime budget |
 |---|---|---|---|---|
-| **Tier 0: Offline CI Golden Gate** | Every PR & push (GitHub Actions `ci.yml`) | Committed `< 200 KiB` deterministic `pulsar-sim` fixtures (`fixtures/golden/{sr,ont_cdna,hifi,cohort}/`) + committed SHA-256 golden digest manifest (`fixtures/golden/manifest.tsv`) | Byte-identical SAM/BAM body, VCF, FRASER, counts, ASJ, fusions, `splice-screen`, `outrider`, `1T` vs `4T` determinism, and `pulsar-sim score` accuracy floors (`mapping_f1`, `junction_f1_0bp`, `snp_f1`, `indel_f1`, `asj_f1`) | `< 90 s` |
-| **Tier 1: PR Admission & Output-Change Contract** | Every PR (`admission.yml`, adapted from `vep-rs`) | PR template checkbox + commit titles | Requires explicit declaration: either **byte-identical** (Tier 0 golden digests unchanged) or **`(OUTPUT-CHANGING)`** (like `tralala`), paired with an entry in `docs/intended-divergences.md` explaining the biological/mathematical reason, affected outputs, and measured metric delta | `< 15 s` |
+| **Tier 0: Offline CI Golden Gate** | Every PR & push (GitHub Actions `ci.yml`) | Committed `< 150 KiB` deterministic `pulsar-sim` fixtures (`fixtures/golden/{sr,ont-cdna,hifi}/`), reads and a 100-sample cohort generated on the fly (`scripts/golden_data.py`), committed manifest of record counts and SHA-256 digests (`fixtures/golden/manifest.tsv`) | Byte-identical SAM/BAM/PCRM body, `.pidx`, VCF, FRASER, counts, IR/DoG, BedGraph, QC, ASJ, fusions, `splice-screen`, `outrider`; no artifact without records; `1T` vs `4T` determinism; `--index` equals `--fasta`/`--gtf`; planted fusions and cohort outliers found at their positions. It does not measure accuracy: no `pulsar-sim score` floors run in CI | `< 90 s` |
+| **Tier 1: PR Admission & Output-Change Contract** | Every PR and push to `main` (`admission.yml`, `scripts/admission.sh`) | PR title, or commit subjects on a push | Requires explicit declaration: either **byte-identical** (Tier 0 golden digests unchanged) or **`(OUTPUT-CHANGING)`** (like `tralala`), paired with an entry in `docs/intended-divergences.md` explaining the biological/mathematical reason, affected outputs, and measured metric delta | `< 15 s` |
 | **Tier 2: Full Whole-Genome Cluster Gate** | Pre-release / `(OUTPUT-CHANGING)` PRs (`slurm-hpc`) | `scripts/cluster/regress/run.sh <prev-tag> <cand> <label>` (21 cells: full `GRCh38` 10M SR + VCF, full `GRCh38` ONT cDNA, `h13b`, pilot SR/LR/CRAM/SAM/2-pass/PE250, 32-sample cohort, index builds, `smoke`, `16T` vs `3T`) | Exact 25/25 `verdict.tsv` byte-identity (or audited diff on `(OUTPUT-CHANGING)` cells) + `sacct` wall / CPU / MaxRSS regression checks | `~15 min` |
 
-### Why Tier 0 closes the main gap today
-Today PULSAR has an excellent Tier 2 cluster gate (`scripts/cluster/regress/run.sh`, 21 cells), but **no Tier 0 CI golden corpus** running automatically on every PR. Committing a tiny (< 150 KiB total) deterministic `pulsar-sim` golden pack (`sr` 500 pairs, `ont-cdna` 200 reads, `hifi` 200 reads, 25-sample tiny cohort counts/fraser) with pinned expected SHA-256 digests gives immediate, zero-download PR regression protection matching `vep-rs`'s `tests/golden/` and `limin`'s `bench/expected/`.
+### Where the gates run
+`scripts/golden_gate.sh` (Tier 0) runs in `ci.yml` and, on every binary that is shipped, in `release.yml`; `publish` needs all of them and `scripts/check.sh release`. The AVX-512 binary is skipped with a warning if the runner's CPU cannot execute it. `scripts/selftest.sh` (part of `check.sh full`) proves that the gate scripts fail on broken tools, empty output and stale files.
 
 ---
 
@@ -23,7 +23,7 @@ Today PULSAR has an excellent Tier 2 cluster gate (`scripts/cluster/regress/run.
 
 Following `vep-rs/docs/intended-divergences.md` and `tralala/docs/user-guide/known-limits.md`:
 1. **`docs/intended-divergences.md`** records every deliberate output difference vs reference tools (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.28`, `FRASER 2.0`, `OUTRIDER`, `Arriba`) and across PULSAR releases, each backed by a minimal reproducible fixture or locus.
-2. **`docs/known-limits.md`** states plainly what the current release gets wrong or leaves out (e.g., short-read VCF indel calling `#380`, ONT homopolymer indels `#381`, chimeric terminal exon clipping `#379`, `--long --vcf` dual-allele second-opinion `#383`, serial R1/R2 FASTQ.gz decompression `#373`).
+2. **`docs/known-limits.md`** states plainly what the current release gets wrong or leaves out (maintained per release alongside open GitHub issues, rather than burying failure modes in release notes).
 
 ---
 
@@ -47,8 +47,6 @@ Adapted directly from `vep-rs`'s benchmark runner:
 1. **Single entry script** (`scripts/cluster/bench_comparators.py`) invokes pinned container/Pixi versions of each tool on `--exclusive` matched-CPU nodes (`--constraint=broadwell` or Cascade Lake / EPYC recorded in JSON).
 2. **Unified `sizing` block** emitted in every `run.json` / `report.json`:
    - `dataset`, `tool`, `tool_version`, `cpu_model`, `threads`, `wall_s`, `cpu_s`, `max_rss_mib`, `work_disk_mib`, `reads_per_s`, `exit_code`, `git_sha`, `seed`.
-3. **Unified `accuracy` block** emitted directly from `pulsar-sim score`, `score-outliers`, `score-counts`, `score-fusions`, and `hap.py`/`whatshap` (for real GIAB data).
-4. **Auto-rendered release artifacts** (`scripts/render_comparator_report.py`):
-   - `docs/benchmarks/current-release.md` (tables + provenance)
-   - `docs/assets/comparison.png` (multi-panel speed, peak RSS, and F1/AUPRC figure embedded at the top of `README.md`, identical to `vep-rs`).
+3. **Unified `accuracy` block**, read from a JSON file of the scorer: `pulsar-sim score`, `score-counts`, or `hap.py`/`whatshap` (for real GIAB data). `pulsar-sim v0.2.6` reads PULSAR's `--out-fraser` and `--out-counts` tables as they are (pinned by `crates/pulsar-cli/tests/sim_contract_test.rs`), but **not** `--out-fusions` (it expects `breakpoint1`/`breakpoint2`, `LeftBreakpoint`/`RightBreakpoint` or `chrom1`/`end1`/`chrom2`/`end2`), `splice-screen` (`sample_id`) or `outrider` output (`sampleID`, `geneID`, `pValue`): rename the columns first.
+4. **Release-report renderer** (`scripts/render_comparator_report.py`, tested by `scripts/selftest.sh`): renders `docs/benchmarks/current-release.md` (tables + provenance) and `docs/assets/comparison.png` (multi-panel speed, peak RSS, and F1/AUPRC figure) from comparator `run.json` outputs (rendered release artifacts are not yet committed in-tree).
 5. **Multi-target release binaries** (from `vep-rs` & `tralala`): ship `generic` (`x86_64` SSE4.2 / `aarch64`), `avx2`, and `avx512` Linux release binaries via `.github/workflows/release.yml` with SHA-256 checksums.

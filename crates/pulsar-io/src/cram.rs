@@ -1,21 +1,24 @@
 //! Pure-Rust reference-delta columnar `PCRM` (`.pcrm` / `.cram`) container encoder and decoder for `PULSAR`.
 //!
 //! Implements PULSAR's `PCRM` reference-compressed columnar alignment container with a 27-byte
-//! `PCRM\x01\x00PULSAR_CRAM_CONTAINER` magic preamble and `samtools`-compatible `@SQ` reference
+//! `PCRM\x02\x00PULSAR_CRAM_CONTAINER` magic preamble and `samtools`-compatible `@SQ` reference
 //! dictionary, organizing coordinate-sorted paired-end alignments into 4 homogeneous columnar
 //! streams (`qname_stream`, `coord_flags_stream`, `spans_cigar_stream`, `ref_diff_qual_stream`)
 //! per slice container before `Deflate` compression. Round-trips via [`read_cram_to_observations`]
 //! / [`read_cram_fragments`].
+//!
+//! Version 2.0 adds CRC-32 checksums to the unchanged 1.0 layout, which is still read: one after the
+//! header, one after each slice (each over the bytes since the last one, as stored), and after the
+//! `u32` 0 that ends the slices one over all slice checksums, so a lost slice is noticed too.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use pulsar_core::aligner::MateAlignment;
-use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{
     AlignedSpan, CandidateJunction, FragmentObservation, HaplotypeTag, SpliceStrand,
@@ -23,22 +26,22 @@ use pulsar_core::splicing::{
 use rustc_hash::FxHashMap;
 
 use crate::bam_min::{BamFragmentSummary, record_mate_observation};
+use crate::cram_check::CheckedReader;
+use crate::cram_sort::SortingPcrmWriter;
 use crate::error::IoError;
 use crate::fasta::{ContigView, FastaContig};
 use crate::fastq::FastqPair;
-use crate::ga4gh::format_sam_header_with_rg_and_cl;
 use crate::retry_io::RetryIo;
 
-/// 27-byte PULSAR-specific columnar container magic preamble (`PCRM\x01\x00PULSAR_CRAM_CONTAINER`).
-pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x01\x00PULSAR_CRAM_CONTAINER";
+/// 27-byte PULSAR-specific columnar container magic preamble; bytes 4 and 5 are the version.
+pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x02\x00PULSAR_CRAM_CONTAINER";
 /// Alias for [`CRAM_MAGIC`].
 pub const CRAM_FILE_DEF: [u8; 27] = CRAM_MAGIC;
 /// `(r_start, [(indel_r_pos, indel_delta); 2])` decoded from a mate record.
-pub type MateClipIndels = (u8, [(u16, i8); 2]);
+pub type MateClipIndels = (u16, [(u16, i8); 2]);
 
-const SLICE_PAIRS_CHUNK: usize = 4_096;
 const MAX_CRAM_STREAM_BYTES: usize = 256 * 1024 * 1024;
-type ColumnarStreams = [Vec<u8>; 4];
+pub(crate) type ColumnarStreams = [Vec<u8>; 4];
 
 /// Write paired-end alignments to a coordinate-sorted reference-delta columnar `.cram` file.
 ///
@@ -64,45 +67,15 @@ pub fn write_paired_cram_file_with_rg_and_cl<C: ContigView>(
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     rg_and_cl: Option<(Option<&str>, Option<&str>)>,
 ) -> Result<(), IoError> {
-    if pairs.iter().any(|p| p.long_seqs.is_some()) {
-        return Err(IoError::Parse {
-            path: path.to_path_buf(),
-            detail: "PCRM/CRAM output supports reads <= 192 bp only; use --out-bam or --out-sam for longer reads".to_owned(),
-        });
-    }
     let io_err = |source| IoError::File {
         path: path.to_path_buf(),
         source,
     };
-    let mut wtr = BufWriter::with_capacity(
-        4 * 1024 * 1024,
-        RetryIo::new(File::create(path).map_err(io_err)?),
-    );
-    wtr.write_all(&CRAM_MAGIC).map_err(io_err)?;
-    let (rg, cl) = rg_and_cl.unwrap_or((None, None));
-    let hdr = format_sam_header_with_rg_and_cl(contigs, env!("CARGO_PKG_VERSION"), rg, cl)
-        .replace("@HD\tVN:1.6\tSO:unsorted", "@HD\tVN:1.6\tSO:coordinate");
-    write_deflate_stream(&mut wtr, hdr.as_bytes()).map_err(io_err)?;
-    let mut indices: Vec<usize> = (0..pairs.len().min(mates.len())).collect();
-    indices.sort_unstable_by_key(|&i| {
-        let locus = mates[i]
-            .0
-            .or(mates[i].1)
-            .map_or((u8::MAX, u32::MAX), |a| (a.chrom_id, a.start_pos()));
-        (locus, i)
-    });
-    for sup in indices.chunks(SLICE_PAIRS_CHUNK * 32) {
-        let slices: Vec<_> = sup
-            .par_chunks(SLICE_PAIRS_CHUNK)
-            .map(|c| encode_and_compress_slice(c, contigs, pairs, mates))
-            .collect::<io::Result<_>>()
-            .map_err(io_err)?;
-        for b in slices {
-            wtr.write_all(&b).map_err(io_err)?;
-        }
-    }
-    wtr.write_all(&0u32.to_le_bytes()).map_err(io_err)?;
-    wtr.flush().map_err(io_err)
+    let mut w = SortingPcrmWriter::create(path, contigs, rg_and_cl.unwrap_or_default(), usize::MAX)
+        .map_err(io_err)?;
+    let n = pairs.len().min(mates.len());
+    w.push(contigs, &pairs[..n], &mates[..n]).map_err(io_err)?;
+    w.finish().map(drop).map_err(io_err)
 }
 
 /// Decode a `PCRM` (`.pcrm` / `.cram`) reference-compressed columnar container into [`BamFragmentSummary`] observations.
@@ -134,7 +107,9 @@ pub fn read_cram_fragments(
             source,
         },
     };
-    let mut rdr = BufReader::with_capacity(256 * 1024, File::open(path).map_err(map_err)?);
+    let file =
+        BufReader::with_capacity(256 * 1024, RetryIo::new(File::open(path).map_err(map_err)?));
+    let mut rdr = CheckedReader::open(file).map_err(map_err)?;
     let ref_names = read_cram_headers(&mut rdr, contigs).map_err(map_err)?;
     let (mut primary, mut grouped, mut loci) = (0usize, FxHashMap::default(), FxHashMap::default());
     while let Some(num_pairs) = read_slice_pair_count(&mut rdr).map_err(map_err)? {
@@ -142,16 +117,18 @@ pub fn read_cram_fragments(
         for s in &mut streams {
             *s = read_deflate_stream(&mut rdr).map_err(map_err)?;
         }
+        rdr.check_slice().map_err(map_err)?;
         let acc = (&mut primary, &mut grouped, &mut loci);
         decode_slice_into_summary(num_pairs, &streams, contigs, acc)
             .ok_or_else(|| map_err(io::Error::new(ErrorKind::InvalidData, "corrupt CRAM slice")))?;
     }
+    rdr.check_end().map_err(map_err)?;
     Ok(BamFragmentSummary::from_maps(
         ref_names, primary, grouped, loci,
     ))
 }
 
-fn write_deflate_stream(wtr: &mut impl Write, raw: &[u8]) -> io::Result<()> {
+pub(crate) fn write_deflate_stream(wtr: &mut impl Write, raw: &[u8]) -> io::Result<()> {
     let cap = (raw.len() >> 2) + 32;
     let mut enc = DeflateEncoder::new(Vec::with_capacity(cap), Compression::default());
     enc.write_all(raw)?;
@@ -179,13 +156,12 @@ fn read_deflate_stream(rdr: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn read_cram_headers(rdr: &mut impl Read, contigs: &[FastaContig]) -> io::Result<Vec<String>> {
-    let mut magic = [0u8; CRAM_MAGIC.len()];
-    rdr.read_exact(&mut magic)?;
-    if magic != CRAM_MAGIC {
-        return Err(io::Error::new(ErrorKind::InvalidData, "bad PCRM header"));
-    }
+fn read_cram_headers(
+    rdr: &mut CheckedReader<impl Read>,
+    contigs: &[FastaContig],
+) -> io::Result<Vec<String>> {
     let hdr_bytes = read_deflate_stream(rdr)?;
+    rdr.check_part()?;
     let hdr_text = String::from_utf8_lossy(&hdr_bytes);
     let mut names: Vec<String> = hdr_text
         .lines()
@@ -208,38 +184,6 @@ fn read_slice_pair_count(rdr: &mut impl Read) -> io::Result<Option<usize>> {
         )),
         Err(e) => Err(e),
     }
-}
-
-fn encode_and_compress_slice<C: ContigView>(
-    idx_chunk: &[usize],
-    contigs: &[C],
-    pairs: &[FastqPair],
-    mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-) -> io::Result<Vec<u8>> {
-    let mut st: ColumnarStreams = Default::default();
-    let (mut prev_qname, mut prev_coord) = (&[][..], None);
-
-    for &i in idx_chunk {
-        let (p, (m1, m2)) = (&pairs[i], &mates[i]);
-        encode_qname_delta(&mut st[0], &mut prev_qname, &p.id);
-        for (read, qual, mate_opt) in [
-            (&p.r1, p.q1.as_slice(), m1.as_ref()),
-            (&p.r2, p.q2.as_slice(), m2.as_ref()),
-        ] {
-            encode_mate_coord_flag(&mut st[1], &mut prev_coord, mate_opt);
-            if let Some(m) = mate_opt {
-                encode_mate_spans_cigar(&mut st[2], m, read.len);
-            }
-            encode_read_diff(&mut st[3], contigs, (read, qual), mate_opt);
-        }
-    }
-
-    let mut out = Vec::with_capacity(16 * 1024);
-    out.extend_from_slice(&u32::try_from(idx_chunk.len()).unwrap_or(0).to_le_bytes());
-    for raw in &st {
-        write_deflate_stream(&mut out, raw)?;
-    }
-    Ok(out)
 }
 
 #[inline]
@@ -277,8 +221,8 @@ fn read_u8(slice: &[u8], cur: &mut usize) -> Option<u8> {
     Some(b)
 }
 
-fn encode_qname_delta<'a>(buf: &mut Vec<u8>, prev: &mut &'a [u8], qname: &'a str) {
-    let q_bytes = &qname.as_bytes()[..qname.len().min(255)];
+pub(crate) fn encode_qname_delta<'a>(buf: &mut Vec<u8>, prev: &mut &'a [u8], qname: &'a [u8]) {
+    let q_bytes = &qname[..qname.len().min(255)];
     let common = prev.iter().zip(q_bytes).take_while(|(a, b)| a == b).count();
     let suffix = &q_bytes[common..];
     #[expect(clippy::cast_possible_truncation, reason = "q_bytes.len() <= 255")]
@@ -299,32 +243,39 @@ fn decode_qname_delta(slice: &[u8], cur: &mut usize, prev: &mut Vec<u8>) -> Opti
     Some(String::from_utf8_lossy(prev).into_owned())
 }
 
-fn encode_mate_coord_flag(
+/// `(flags, chrom_id, start)` of a mapped mate, without the same-chromosome flag (`0x08`) that
+/// [`encode_mate_coord_flag`] adds.
+pub(crate) fn mate_coord(m: &MateAlignment) -> (u8, u8, u32) {
+    let flags =
+        0x01 | (u8::from(m.is_rc) << 1) | (u8::from(m.hp == 1) << 2) | (u8::from(m.hp == 2) << 5);
+    (flags, m.chrom_id, m.start_pos())
+}
+
+/// Append one mate's flags and its position, relative to the previous mapped mate `prev`.
+pub(crate) fn encode_mate_coord_flag(
     buf: &mut Vec<u8>,
     prev: &mut Option<(u8, u32)>,
-    mate: Option<&MateAlignment>,
+    mate: Option<(u8, u8, u32)>,
 ) {
-    let Some(m) = mate else {
+    let Some((flags, chrom, pos)) = mate else {
         buf.push(0);
         return;
     };
-    let same_chrom = prev.is_some_and(|(pc, _)| pc == m.chrom_id);
-    let flags = 0x01
-        | (u8::from(m.is_rc) << 1)
-        | (u8::from(m.hp == 1) << 2)
-        | (u8::from(same_chrom) << 3)
-        | (u8::from(m.hp == 2) << 5);
-    buf.push(flags);
-    if same_chrom && let Some((_, pp)) = *prev {
-        let diff = i64::from(m.start_pos()) - i64::from(pp);
+    let delta = prev.filter(|&(pc, _)| pc == chrom).and_then(|(_, pp)| {
+        let diff = i64::from(pos) - i64::from(pp);
         #[expect(clippy::cast_sign_loss, reason = "zigzag maps signed i64 to u64")]
         let zz = ((diff << 1) ^ (diff >> 63)) as u64;
-        write_uleb128(buf, u32::try_from(zz).unwrap_or(u32::MAX));
+        u32::try_from(zz).ok()
+    });
+    if let Some(zz) = delta {
+        buf.push(flags | 0x08);
+        write_uleb128(buf, zz);
     } else {
-        buf.push(m.chrom_id);
-        write_uleb128(buf, m.start_pos());
+        buf.push(flags);
+        buf.push(chrom);
+        write_uleb128(buf, pos);
     }
-    *prev = Some((m.chrom_id, m.start_pos()));
+    *prev = Some((chrom, pos));
 }
 
 fn decode_mate_coord_flag(
@@ -353,10 +304,10 @@ fn decode_mate_coord_flag(
     Some((true, coord, hap))
 }
 
-fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
+pub(crate) fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
     let (spans, juncs) = (m.spans_slice(), m.junctions_slice());
     let (indels, n_ind) = m.indels_u16();
-    let has_clip_indel = m.r_start != 0 || m.r_end != read_len || n_ind > 0;
+    let has_clip_indel = m.r_start != 0 || m.r_end != u16::from(read_len) || n_ind > 0;
     let has_custom_mb = spans
         .iter()
         .any(|s| u32::from(s.matched_bases) != s.end.saturating_sub(s.start));
@@ -374,8 +325,10 @@ fn encode_mate_spans_cigar(buf: &mut Vec<u8>, m: &MateAlignment, read_len: u8) {
         }
     }
     if has_clip_indel {
+        // One byte each: `SortingPcrmWriter::push` refuses reads > 192 bp.
+        let byte = |v: u16| u8::try_from(v).unwrap_or(u8::MAX);
         #[expect(clippy::cast_possible_truncation, reason = "n_ind <= 2")]
-        buf.extend_from_slice(&[m.r_start, m.r_end, n_ind as u8]);
+        buf.extend_from_slice(&[byte(m.r_start), byte(m.r_end), n_ind as u8]);
         for &(r_pos, delta) in &indels[..n_ind] {
             buf.extend_from_slice(&r_pos.to_le_bytes());
             buf.push(delta.to_le_bytes()[0]);
@@ -412,7 +365,7 @@ fn decode_clip_indel(slice: &[u8], cur: &mut usize, has_ci: bool) -> Option<Mate
         let pos = u16::from_le_bytes([read_u8(slice, cur)?, read_u8(slice, cur)?]);
         *slot = (pos, read_u8(slice, cur)?.cast_signed());
     }
-    Some((rs, indels))
+    Some((u16::from(rs), indels))
 }
 
 fn decode_mate_spans_cigar(
@@ -514,7 +467,7 @@ fn expected_ref_base_at_read_pos(
     None
 }
 
-fn inferred_aligned_len(r_start: u8, spans: &[AlignedSpan]) -> usize {
+fn inferred_aligned_len(r_start: u16, spans: &[AlignedSpan]) -> usize {
     usize::from(r_start)
         + spans
             .iter()
@@ -690,4 +643,29 @@ fn decode_slice_into_summary(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mate_coord_delta_falls_back_to_absolute_past_i32_max() {
+        let positions = [(0u8, 10u32), (0, 3_000_000_000), (0, 5), (0, 120)];
+        let (mut buf, mut enc_prev) = (Vec::new(), None);
+        for &(c, p) in &positions {
+            encode_mate_coord_flag(&mut buf, &mut enc_prev, Some((0x01, c, p)));
+        }
+        let (mut cur, mut dec_prev) = (0, None);
+        let decoded: Vec<(u8, u32)> = (0..positions.len())
+            .map(|_| {
+                let (mapped, coord, _) =
+                    decode_mate_coord_flag(&buf, &mut cur, &mut dec_prev).expect("decode coord");
+                assert!(mapped);
+                coord
+            })
+            .collect();
+        assert_eq!(decoded, positions);
+        assert_eq!(cur, buf.len());
+    }
 }

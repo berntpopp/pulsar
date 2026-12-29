@@ -6,10 +6,11 @@ use std::io::{self, Write};
 use pulsar_core::outrider_ae::MAX_Q;
 use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
-use pulsar_core::splicing_ae::{PreparedBbAe, SpliceAeConfig, prepare_bb_ae};
+use pulsar_core::splicing_ae_screen::{PreparedBbAe, SpliceAeConfig, prepare_bb_ae};
 
-use super::{Mode, RowFmt, SpliceScreenArgs};
+use super::{Mode, RowFmt, SpliceScreenArgs, no_data_names};
 use crate::CliError;
+use crate::cohort_out::stands_apart_messages;
 
 /// `--null bb-ae` (default) `| loo-bb`; `--latent-q` and `--fdr-method` only apply to `bb-ae`.
 pub(super) fn bb_ae_opts(
@@ -35,19 +36,33 @@ pub(super) fn bb_ae_opts(
     Ok(Some(ae))
 }
 
-/// Fit the `bb-ae` model before opening output files; returns `InvalidArgs` when zero junctions pass.
+/// Fit the `bb-ae` model before opening output files; returns `InvalidArgs` when zero junctions pass
+/// (naming the samples without data, which count in the 25 % quantile).
+#[expect(
+    clippy::print_stderr,
+    reason = "user-facing warning about samples that stand apart"
+)]
 pub(super) fn bb_ae_prepare<'a>(
     ae: &SpliceAeConfig,
     cohort: &'a [Vec<Fraser2JaccardRow>],
     cfg: &Fraser2OutlierConfig,
+    a: &SpliceScreenArgs,
 ) -> Result<PreparedBbAe<'a>, CliError> {
-    let prep = prepare_bb_ae(cohort, cfg, ae);
+    let prep = prepare_bb_ae(cohort, cfg, ae, a.samples.len());
     if prep.junctions == 0 {
-        return Err(CliError::InvalidArgs(
+        let empty = no_data_names(cohort, a);
+        let empty = if empty.is_empty() {
+            String::new()
+        } else {
+            format!("; samples without data, remove them: {}", empty.join(", "))
+        };
+        return Err(CliError::InvalidArgs(format!(
             "--null bb-ae: no junction has >= 20 split reads in a sample and a 25 % quantile \
-             denominator >= 10, so nothing can be tested; use --null loo-bb for shallow cohorts"
-                .to_owned(),
-        ));
+             denominator >= 10, so nothing can be tested; use --null loo-bb for shallow cohorts{empty}"
+        )));
+    }
+    for message in stands_apart_messages(&prep.standing_apart, cohort.len(), |s| a.name(s)) {
+        eprintln!("pulsar splice-screen: warning: {message}");
     }
     Ok(prep)
 }
@@ -62,19 +77,18 @@ pub(super) fn bb_ae_write(
     (fmt, w): (&RowFmt<'_>, &mut dyn Write),
 ) -> io::Result<Vec<usize>> {
     let mut per_sample = vec![0usize; a.samples.len()];
-    let tested =
-        prep.stream_samples(cfg, ae.fdr_method, a.samples.len(), |sample_idx, cells| {
-            for c in cells {
-                if c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard {
-                    if mode == Mode::Rank && !a.all && per_sample[sample_idx] >= a.top_k {
-                        break;
-                    }
-                    per_sample[sample_idx] += 1;
-                    fmt.row(w, c, per_sample[sample_idx])?;
+    let tested = prep.stream_samples(cfg, ae.fdr_method, |sample_idx, cells| {
+        for c in cells {
+            if c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard {
+                if mode == Mode::Rank && !a.all && per_sample[sample_idx] >= a.top_k {
+                    break;
                 }
+                per_sample[sample_idx] += 1;
+                fmt.row(w, c, per_sample[sample_idx])?;
             }
-            Ok::<(), io::Error>(())
-        })?;
+        }
+        Ok::<(), io::Error>(())
+    })?;
     let how = prep.q_choice.as_ref().map_or_else(
         || String::from("--latent-q"),
         |c| format!("Gavish-Donoho {}, injected AUPRC {:?}", c.gd_rank, c.scores),

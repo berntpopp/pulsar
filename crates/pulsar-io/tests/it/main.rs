@@ -1,4 +1,6 @@
-mod pidx;
+mod record_invariants;
+#[path = "../support/mod.rs"]
+mod support;
 
 use std::fs;
 use std::path::Path;
@@ -27,7 +29,11 @@ use pulsar_io::vcf::read_vcf_variants;
 #[test]
 fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/rnavar");
-    if !root.exists() {
+    if !support::data_or_skip(
+        "parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam",
+        &root,
+        &[""],
+    ) {
         return;
     }
 
@@ -64,10 +70,15 @@ fn parses_real_rnavar_fasta_gtf_vcf_fastq_and_star_bam() {
 
 #[test]
 fn parses_real_fraser_clinical_bams_despite_trailing_tab_header() {
-    let bam_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/fraser/sample1.bam");
-    if !bam_path.exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/fraser");
+    if !support::data_or_skip(
+        "parses_real_fraser_clinical_bams_despite_trailing_tab_header",
+        &root,
+        &["sample1.bam"],
+    ) {
         return;
     }
+    let bam_path = root.join("sample1.bam");
     let summary = read_bam_fragments(&bam_path, 2).unwrap_or_default();
     assert!(summary.primary_records > 700);
     assert!(summary.ref_names.iter().any(|n| n == "chr3" || n == "3"));
@@ -88,24 +99,18 @@ fn build_test_mate_alignments() -> Vec<(Option<MateAlignment>, Option<MateAlignm
     let mut juncs1 = [CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Unknown); MAX_MATE_JUNCS];
     juncs1[0] = CandidateJunction::new(120, 300, 20, 20, SpliceStrand::Forward);
     let m1 = MateAlignment {
-        chrom_id: 0,
-        is_rc: false,
-        nh: 1,
-        edit_distance: 1,
-        core_edits: 0,
-        alt_matches: 1,
         hp: 1,
         ps: 7,
-        soft_clipped: 0,
-        r_start: 0,
-        r_end: 40,
-        indel_r_pos: 0,
-        indel_delta: 0,
-        tier: RealignTier::Tier0HammingVcf,
         span_cnt: 2,
         spans: spans1,
         junc_cnt: 1,
         junctions: juncs1,
+        ..MateAlignment::single_span(
+            (0, false, RealignTier::Tier0HammingVcf),
+            (1, 0, 1, 0),
+            (0, 40),
+            spans1[0],
+        )
     };
     let mut spans2 = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans2[0] = AlignedSpan::new(340, 376, 36);
@@ -360,6 +365,7 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
     assert_eq!(
         vset.snps_by_chrom.get("chr1").cloned().unwrap_or_default(),
         vec![
+            (19, b'C', b'T'), // `./.`: no genotype, an ungenotyped site
             (29, b'G', b'a'),
             (39, b'T', b'C'),
             (50, b'C', b'T'),
@@ -368,14 +374,16 @@ chr1\t100\t.\tA\t*,G\t60\tPASS\t.\tDP\t1
             (89, b'A', b'C'),
             (89, b'A', b'g'),
             (94, b'A', b'C'),
+            (99, b'A', b'G'), // no `GT`
         ]
     );
+    assert_eq!(vset.ungenotyped_by_chrom["chr1"], [19, 69, 99]);
     assert_eq!(
         (
             vset.hom_alt_by_chrom.get("chr1"),
             vset.unphased_het_by_chrom.get("chr1")
         ),
-        (Some(&vec![94]), Some(&vec![39, 69, 79]))
+        (Some(&vec![94]), Some(&vec![19, 39, 69, 79, 99]))
     );
     assert_eq!(vset.phase_set_by_chrom["chr1"], vec![(29, 7), (50, 11)]);
     verify_gtf_par_transcripts(&tmp)
@@ -640,4 +648,26 @@ fn cram_roundtrip_eof_two_indels_and_rg() {
             && truncated_err
             && decode_read_diff(&[1, 40, 2], &mut 0, &contigs, None).is_none()
     );
+}
+
+/// A file without one readable row is no VCF; single bad rows, such as a cut last one, are counted.
+#[test]
+fn vcf_without_a_readable_row_is_an_error() {
+    let hdr = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let good = "1\t9\t.\tA\tC\t.\tPASS\t.\n";
+    let p = std::env::temp_dir().join(format!("pulsar_bad_{}.vcf", std::process::id()));
+    for (rows, malformed) in [
+        (String::new(), None),
+        (format!("{hdr}1 9 . A C . PASS .\n"), None),
+        (format!("{hdr}1\tx9\t.\tA\tC\t.\tPASS\t.\n"), None),
+        (format!("{hdr}{good}1\t12\t.\tA"), Some(1)),
+        (hdr.to_owned(), Some(0)),
+        (good.to_owned(), Some(0)),
+        (good.replace("\t9", "\t0"), Some(0)), // the telomere
+    ] {
+        fs::write(&p, &rows).unwrap();
+        let got = read_vcf_variants(&p).ok().map(|s| s.malformed_rows);
+        assert_eq!(got, malformed, "{rows:?}");
+    }
+    fs::remove_file(&p).unwrap();
 }

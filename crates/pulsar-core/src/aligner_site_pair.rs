@@ -24,16 +24,16 @@ use crate::splice_motif::{classify_acceptor_dinuc, classify_donor_dinuc, pair_st
 use crate::splicing::SpliceStrand;
 
 /// Shortest overhang paired with a far annotated site (the de novo anchor rule beyond 2.5 kb).
-const MIN_PAIR_OVERHANG: usize = 12;
+pub(crate) const MIN_PAIR_OVERHANG: usize = 12;
 /// How far an exon core may run past the annotated site it ends at (the GTF rescue window).
-const SITE_SLACK: usize = 12;
+pub(crate) const SITE_SLACK: usize = 12;
 /// Introns shorter than this are the de novo scan's job.
 const MIN_PAIR_INTRON: u32 = 42;
 
-type Site = (u32, u32, SpliceStrand);
+pub(crate) type Site = (u32, u32, SpliceStrand);
 
 /// Distinct site positions of `table` in `[lo, hi]`.
-fn site_positions(table: &[Site], lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
+pub(crate) fn site_positions(table: &[Site], lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
     let i = table.partition_point(|s| s.0 < lo);
     let mut last = None;
     table[i..]
@@ -53,6 +53,48 @@ fn keep_specific(best: &mut Option<(i32, OverhangHit)>, cand: Option<(i32, Overh
         && best.is_none_or(|(bq, _)| q > bq)
     {
         *best = cand;
+    }
+}
+
+/// Read bases next to a junction, for a word-parallel check of a partner site before it is evaluated.
+struct SiteProbe {
+    lo: u64,
+    hi: u64,
+    n: u64,
+    len: usize,
+    /// The 8 bases next to the junction.
+    near: u64,
+}
+
+impl SiteProbe {
+    /// Up to 16 bases after (`right`) or before read offset `b`; an overhang has at least 8.
+    fn new(read: &PackedRead2Bit, b: usize, right: bool) -> Option<Self> {
+        let (start, len) = if right {
+            (b, usize::from(read.len).saturating_sub(b).min(16))
+        } else {
+            (b.saturating_sub(16), b.min(16))
+        };
+        let plane = |p| PackedRead2Bit::slice_plane(p, start, len);
+        (len >= 8).then(|| Self {
+            lo: plane(&read.seq_lo),
+            hi: plane(&read.seq_hi),
+            n: plane(&read.n_mask),
+            len,
+            near: if right { 0xFF } else { 0xFF << (len - 8) },
+        })
+    }
+
+    /// `false` only if no overhang starting here can be kept: that takes 8 exact bases next to the
+    /// junction, or [`MIN_INEXACT_OVERHANG`] bases with at most 2 edits ([`keep_specific`]).
+    fn may_fit(&self, chr: &IndexedChrom, start: usize) -> bool {
+        if start + self.len > chr.ref_seq.len() {
+            return true;
+        }
+        let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(start);
+        let ref_diff = (rl ^ self.lo) | (rh ^ self.hi);
+        let alt_diff = (al ^ self.lo) | (ah ^ self.hi);
+        let err = ((ref_diff & alt_diff) | self.n) & ((1 << self.len) - 1);
+        err & self.near == 0 || (self.len >= MIN_INEXACT_OVERHANG && err.count_ones() <= 2)
     }
 }
 
@@ -89,15 +131,18 @@ pub(crate) fn try_paired_right_overhang(
         };
         let du = d as usize;
         let d_mask = classify_donor_dinuc(ctx.chr, du);
-        if d_mask == 0 {
+        let Some(probe) = SiteProbe::new(ctx.read, b, true).filter(|_| d_mask != 0) else {
             continue;
-        }
+        };
         let (lo, hi) = (
             d.saturating_add(MIN_PAIR_INTRON),
             d.saturating_add(ctx.cfg.max_intron_len),
         );
         for a in site_positions(&ctx.chr.annotated_acceptors, lo, hi) {
             let au = a as usize;
+            if !probe.may_fit(ctx.chr, au) {
+                continue;
+            }
             let a_mask = classify_acceptor_dinuc(ctx.chr, au);
             if let Some(strand) = pair_strand(d_mask, a_mask, false) {
                 let mut one = None;
@@ -139,15 +184,18 @@ pub(crate) fn try_paired_left_overhang(
         };
         let au = a as usize;
         let a_mask = classify_acceptor_dinuc(ctx.chr, au);
-        if a_mask == 0 {
+        let Some(probe) = SiteProbe::new(ctx.read, b, false).filter(|_| a_mask != 0) else {
             continue;
-        }
+        };
         let (lo, hi) = (
             a.saturating_sub(ctx.cfg.max_intron_len),
             a - MIN_PAIR_INTRON,
         );
         for d in site_positions(&ctx.chr.annotated_donors, lo, hi) {
             let du = d as usize;
+            if du >= probe.len && !probe.may_fit(ctx.chr, du - probe.len) {
+                continue;
+            }
             let d_mask = classify_donor_dinuc(ctx.chr, du);
             if let Some(strand) = pair_strand(d_mask, a_mask, false) {
                 let mut one = None;
@@ -391,5 +439,54 @@ mod tests {
         try_paired_right_overhang(&ctx_neg, 0, 20, &mut best_neg);
         try_paired_left_overhang(&ctx_neg, 20, 60, &mut best_neg);
         assert!(best_neg.is_none());
+    }
+
+    /// The word check may only drop partner sites whose evaluation keeps nothing.
+    #[test]
+    fn a_partner_site_dropped_by_the_probe_never_holds_an_overhang() {
+        use crate::seq::mix64;
+        let pick = |i: u64, n: u64| usize::try_from(mix64(i) % n).unwrap();
+        let mut seq: Vec<u8> = (0..4_000).map(|i| b"ACGT"[pick(i, 4)]).collect();
+        seq[1_000..1_002].copy_from_slice(b"GT");
+        seq[2_998..3_000].copy_from_slice(b"AG");
+        seq[3_009] = b'N';
+        let ctg = [IndexContig {
+            name: "c1".into(),
+            seq: seq.clone(),
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &[], &[]);
+        let (chr, cfg) = (&idx.chroms[0], AlignConfig::default());
+        let (mut dropped, mut kept) = (0, 0);
+        for i in 0..20_000u64 {
+            let b = 10 + pick(i ^ 1 << 40, 81);
+            let mut r = [&seq[1_000 - b..1_000], &seq[3_000..3_100 - b]].concat();
+            for e in 0..pick(i ^ 2 << 40, 5) as u64 {
+                let near = (b + pick(i ^ (3 + e) << 41, 40)).saturating_sub(20).min(99);
+                r[near] = b"ACGTN"[pick(i ^ (9 + e) << 42, 5)];
+            }
+            let read = PackedRead2Bit::from_ascii(&r, &[b'I'; 100]);
+            for right in [true, false] {
+                let diag = i64::try_from(if right { 1_000 - b } else { 3_000 - b }).unwrap();
+                let ctx = mk_ctx(chr, &read, &cfg, diag);
+                let (mut one, mut best) = (None, None);
+                let site = (b, 1_000, 3_000);
+                if right {
+                    eval_denovo_right_hit(&ctx, site, SpliceStrand::Forward, &mut one);
+                } else {
+                    eval_denovo_left_hit(&ctx, site, SpliceStrand::Forward, &mut one);
+                }
+                keep_specific(&mut best, one);
+                let start = |p: &SiteProbe| if right { 3_000 } else { 1_000 - p.len };
+                let fits =
+                    SiteProbe::new(&read, b, right).is_some_and(|p| p.may_fit(chr, start(&p)));
+                assert!(fits || best.is_none(), "read {i} b {b} right {right}");
+                dropped += usize::from(!fits);
+                kept += usize::from(best.is_some());
+            }
+        }
+        assert!(
+            dropped > 1_000 && kept > 1_000,
+            "{dropped} dropped, {kept} kept"
+        );
     }
 }

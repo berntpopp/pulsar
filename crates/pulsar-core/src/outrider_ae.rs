@@ -21,7 +21,8 @@ use rayon::prelude::*;
 
 use crate::fmath;
 use crate::outrider_null::fit_nb_theta;
-use crate::splicing::{power_iter_svd_vec, solve_ridge_qxq};
+use crate::splicing::power_iter_svd_vec;
+use crate::splicing_events::solve_ridge_qxq_mut;
 use crate::stats::ln_gamma;
 
 /// Largest latent dimension (the Fisher systems are fixed-size `DIM x DIM`).
@@ -31,7 +32,7 @@ const DIM: usize = MAX_Q + 1;
 pub const ROUNDS: usize = 15;
 const TOL: f64 = 1e-4;
 /// Ridge on the decoder and latent coordinates (numerical stability and scale balance only).
-const RIDGE: f64 = 1e-6;
+pub(crate) const RIDGE: f64 = 1e-6;
 const HALVINGS: usize = 8;
 const LN_MU: (f64, f64) = (-20.0, 25.0);
 /// Genes per block of the deterministic parallel Gram reduction.
@@ -124,20 +125,28 @@ pub(crate) fn fisher_step<O: GlmObs>(beta: &mut [f64], ridge_dims: usize, obs: &
     let dim = beta.len();
     let (mut info, mut score) = ([[0.0_f64; DIM]; DIM], [0.0_f64; DIM]);
     for o in obs {
-        let (weight, resid) = o.weight_score(dot(o.x(), beta) + o.off());
-        for (row, (&xr, sc)) in info.iter_mut().zip(o.x().iter().zip(&mut score)) {
-            *sc += resid * xr;
+        let x = o.x();
+        let (weight, resid) = o.weight_score(dot(x, beta) + o.off());
+        for r in 0..dim {
+            let xr = x[r];
+            score[r] += resid * xr;
             let wxr = weight * xr;
-            for (dst, &xc) in row.iter_mut().zip(o.x()) {
-                *dst += wxr * xc;
+            for c in r..dim {
+                info[r][c] += wxr * x[c];
             }
+        }
+    }
+    for r in 0..dim {
+        let (head, tail) = info.split_at_mut(r + 1);
+        for (off, row) in tail.iter_mut().take(dim - r - 1).enumerate() {
+            row[r] = head[r][r + 1 + off];
         }
     }
     for (i, (row, sc)) in info.iter_mut().zip(&mut score).take(ridge_dims).enumerate() {
         row[i] += RIDGE;
         *sc -= RIDGE * beta[i];
     }
-    let step = solve_ridge_qxq(info, score, dim);
+    let step = solve_ridge_qxq_mut(&mut info, &mut score, dim);
     let base = penalised(beta, ridge_dims, obs);
     let (mut frac, mut trial) = (1.0, [0.0_f64; DIM]);
     for _ in 0..HALVINGS {
@@ -171,11 +180,21 @@ pub(crate) fn centred_log(counts: &[Vec<f64>], ln_sf: &[f64]) -> (Vec<Vec<f64>>,
 
 /// Sample Gram `X^T X` (`n x n`, row-major), summed over fixed gene blocks in block order.
 pub(crate) fn gram(x: &[Vec<f64>], n: usize) -> Vec<f64> {
-    let parts: Vec<Vec<f64>> = x
+    gram_by(x, n, Vec::as_slice)
+}
+
+/// Parallel block-deterministic sample Gram `X^T X` (`n x n`, row-major) over arbitrary row types.
+pub(crate) fn gram_by<T: Sync>(
+    rows: &[T],
+    n: usize,
+    get: impl Fn(&T) -> &[f64] + Sync,
+) -> Vec<f64> {
+    let parts: Vec<Vec<f64>> = rows
         .par_chunks(GRAM_BLOCK)
         .map(|block| {
             let mut out = vec![0.0_f64; n * n];
-            for row in block {
+            for item in block {
+                let row = get(item);
                 for (r, &xr) in row.iter().enumerate() {
                     for (dst, &xc) in out[r * n..(r + 1) * n].iter_mut().zip(row) {
                         *dst += xr * xc;
@@ -324,18 +343,18 @@ fn update_theta(m: &mut Model, counts: &[Vec<f64>], fit: ThetaFit) {
 }
 
 /// Total NB negative log-likelihood, summed over genes in gene order.
-fn total_loss(m: &Model, counts: &[Vec<f64>]) -> f64 {
+fn total_loss(m: &Model, counts: &[Vec<f64>], ln_k1: &[f64]) -> f64 {
     let per: Vec<f64> = (0..counts.len())
         .into_par_iter()
         .map(|g| {
             let th = m.theta[g];
             let lg = ln_gamma(th) - th * fmath::ln(th);
-            (0..m.h.len())
-                .map(|s| {
-                    lg + ln_gamma(counts[g][s] + 1.0) - ln_gamma(counts[g][s] + th)
-                        + nll_mu(counts[g][s], m.ln_mu(g, s), th)
-                })
-                .sum()
+            ln_k1[g]
+                + (0..m.h.len())
+                    .map(|s| {
+                        lg - ln_gamma(counts[g][s] + th) + nll_mu(counts[g][s], m.ln_mu(g, s), th)
+                    })
+                    .sum::<f64>()
         })
         .collect();
     per.iter().sum()
@@ -349,16 +368,27 @@ pub fn fit_nb_autoencoder(counts: &[Vec<f64>], sf: &[f64], q: usize) -> NbAeFit 
 }
 
 fn fit_with(counts: &[Vec<f64>], sf: &[f64], q: usize, theta_fit: ThetaFit) -> NbAeFit {
+    if sf.is_empty() || counts.is_empty() {
+        return NbAeFit {
+            mu: vec![Vec::new(); counts.len()],
+            theta: vec![1.0; counts.len()],
+            rounds: 0,
+        };
+    }
     let q = q.min(MAX_Q).min(sf.len().saturating_sub(2)).max(1);
     let mut m = init_model(counts, sf, q);
+    let ln_k1: Vec<f64> = counts
+        .par_iter()
+        .map(|row| row.iter().map(|&k| ln_gamma(k + 1.0)).sum())
+        .collect();
     update_theta(&mut m, counts, theta_fit);
-    let (mut prev, mut rounds) = (total_loss(&m, counts), 0);
+    let (mut prev, mut rounds) = (total_loss(&m, counts, &ln_k1), 0);
     while rounds < ROUNDS {
         rounds += 1;
         update_decoder(&mut m, counts);
         update_latent(&mut m, counts);
         update_theta(&mut m, counts, theta_fit);
-        let loss = total_loss(&m, counts);
+        let loss = total_loss(&m, counts, &ln_k1);
         let done = (prev - loss).abs() <= TOL * loss.abs().max(1.0);
         prev = loss;
         if done {

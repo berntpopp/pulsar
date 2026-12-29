@@ -1,11 +1,12 @@
-//! Integration and unit tests for `pulsar-eval` (`truth_eval`, `cohort_screen`, `score_junction_set`).
+//! Integration and unit tests for `pulsar-eval` (`cohort_screen`, `h9_*`, `short_align`).
 
-use std::collections::BTreeMap;
-use std::io::Write;
+mod binning;
+mod dense_index;
+mod probe;
+mod realign_cascade;
 
 use pulsar_core::aligner::{
     AlignConfig, FragmentLocus, IndexContig, IndexSnp, PairedStreamState, VariantSplicedIndex,
-    align_paired_batch,
 };
 use pulsar_core::phasing::{DiscoveredRnaVariant, NativePhasingReport, VariantClass};
 use pulsar_core::seq::{PackedRead2Bit, mix64};
@@ -16,7 +17,6 @@ use pulsar_eval::cohort_screen::{
     compute_junction_set_comparison, exact_beta_binomial_two_sided_p, intron_jaccard_denom,
     recompute_cohort_beta_binomial,
 };
-use pulsar_eval::custom_bench::MAX_IN_MEMORY_BAM_PAIRS;
 use pulsar_eval::h9_cohort::discover_pe_cohort_samples;
 use pulsar_eval::h9_giab::{
     GiabVariantMetrics, HappySummaryMetrics, WhatshapCompareMetrics, evaluate_against_giab_truth,
@@ -25,121 +25,14 @@ use pulsar_eval::h9_giab::{
 use pulsar_eval::h9_shard::load_cached_pe_sample;
 use pulsar_eval::long_read::count_differential_junctions;
 use pulsar_eval::phasing_eval::compute_locus_agreement;
-use pulsar_eval::real_data::{CustomGenomeBenchSpec, run_custom_genome_benchmark};
-use pulsar_eval::truth_eval::{
-    TruthEvalReport, TruthReadClass, cigar_positions_and_spans, evaluate_sam_against_truth,
-    parse_truth_junctions_tsv, parse_truth_reads_tsv, score_junction_set,
-};
+use pulsar_eval::real_data::{CustomGenomeBenchSpec, align_pairs, run_custom_genome_benchmark};
 use pulsar_eval::{load_or_build_spliced_index, open_sam_writer};
 use pulsar_io::fasta::FastaContig;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-#[test]
-fn cigar_positions_matches_python_oracle_and_extracts_exons() {
-    let (bases, exons, introns) = cigar_positions_and_spans(10, "2S3M1D2M5N1M1I");
-    assert_eq!(
-        bases,
-        vec![
-            None,
-            None,
-            Some(10),
-            Some(11),
-            Some(12),
-            Some(14),
-            Some(15),
-            Some(21),
-            None
-        ]
-    );
-    assert_eq!(exons, vec![(10, 15), (21, 21)]);
-    assert_eq!(introns, vec![(16, 20)]);
-}
-
-#[test]
-fn truth_eval_scores_base_read_stratified_and_exact_vs_relaxed_junctions() {
-    let truth_reads_tsv = "\
-name\tmate\tchrom\tpos\tcigar\tstrand\tclass
-r_unspliced\t1\tchr22\t100\t50M\t+\tunspliced
-r_canon\t1\tchr22\t200\t25M100N25M\t+\tcanonical
-r_micro\t1\tchr22\t500\t20M100N6M100N20M\t+\tmicro-exon
-r_nagnag\t1\tchr22\t900\t25M100N25M\t-\tnagnag
-r_var\t1\tchr22\t1200\t20M1I29M\t+\tvariant-overlapping
-";
-    let truth_juncs_tsv = "\
-chrom\tdonor_1b\tacceptor_1b\tstrand\tclass
-chr22\t225\t324\t+\tcanonical
-chr22\t520\t619\t+\tmicro-exon
-chr22\t626\t725\t+\tmicro-exon
-chr22\t925\t1024\t-\tnagnag
-";
-    let sam_text = "\
-@HD\tVN:1.6\tSO:coordinate
-r_unspliced/1\t64\tchr22\t100\t60\t50M\t*\t0\t0\t*\t*
-r_canon/1\t64\tchr22\t200\t60\t25M100N25M\t*\t0\t0\t*\t*
-r_micro/1\t64\tchr22\t500\t60\t20M100N6M100N20M\t*\t0\t0\t*\t*
-r_nagnag/1\t80\tchr22\t900\t60\t25M103N22M3S\t*\t0\t0\t*\t*
-r_var/1\t64\tchr22\t1200\t60\t50M\t*\t0\t0\t*\t*
-";
-    let reads = parse_truth_reads_tsv(truth_reads_tsv).unwrap_or_default();
-    let juncs = parse_truth_junctions_tsv(truth_juncs_tsv).unwrap_or_default();
-    let rep = evaluate_sam_against_truth(&reads, Some(&juncs), sam_text);
-
-    assert_eq!(rep.total_reads, 5);
-    assert_eq!(rep.mapped_primary_reads, 5);
-    assert_eq!(rep.read_exact_cigar_correct, 3);
-    assert_eq!(rep.read_exon_boundary_tol5bp_correct, 5);
-    assert_eq!(rep.correct_bases, 191);
-    assert_eq!(rep.truth_aligned_bases, 245);
-    assert_eq!(rep.pred_aligned_bases, 243);
-    assert!(rep.base_precision > 0.78 && rep.base_recall > 0.77 && rep.base_f1 > 0.78);
-
-    assert_eq!(rep.junctions_exact_0bp.n_truth, 4);
-    assert_eq!(rep.junctions_exact_0bp.tp, 3);
-    assert_eq!(rep.junctions_exact_0bp.fp, 1);
-    assert_eq!(rep.junctions_exact_0bp.fn_count, 1);
-
-    assert_eq!(rep.junctions_relaxed_tol10bp.tp, 4);
-    assert!((rep.junctions_relaxed_tol10bp.f1 - 1.0).abs() < 1e-9);
-    assert_stratified_classes(&rep);
-}
-
-fn assert_stratified_classes(rep: &TruthEvalReport) {
-    assert_eq!(
-        rep.by_class[&TruthReadClass::MicroExon].exact_cigar_reads,
-        1
-    );
-    assert_eq!(rep.by_class[&TruthReadClass::NagNag].exact_cigar_reads, 0);
-    assert_eq!(
-        rep.by_class[&TruthReadClass::NagNag].exon_boundary_tol5bp_reads,
-        1
-    );
-    assert_eq!(
-        rep.by_class[&TruthReadClass::VariantOverlapping].exact_cigar_reads,
-        0
-    );
-    assert_eq!(
-        rep.by_class[&TruthReadClass::VariantOverlapping].exon_boundary_tol5bp_reads,
-        1
-    );
-}
-
-#[test]
-fn score_junction_set_enforces_1_to_1_tp_and_fn_invariant() {
-    let mut pred = BTreeMap::new();
-    pred.insert(("chr1".to_owned(), 998, 2_000), 3);
-    pred.insert(("chr1".to_owned(), 1_002, 2_000), 2);
-    let mut truth = FxHashSet::default();
-    truth.insert(("chr1".to_owned(), 1_000, 2_000));
-    truth.insert(("chr1".to_owned(), 5_000, 6_000));
-
-    let m = score_junction_set(&pred, &truth, 1, 10);
-    assert_eq!(m.n_truth, 2);
-    assert_eq!(m.n_pred, 2);
-    assert_eq!(m.tp, 1);
-    assert_eq!(m.fp, 1);
-    assert_eq!(m.fn_count, 1);
-    assert_eq!(m.tp + m.fn_count, m.n_truth);
-    assert_eq!(m.tp + m.fp, m.n_pred);
+#[expect(clippy::expect_used, reason = "test helper with constant input")]
+fn jkey(chrom_id: u8, donor: u32, acceptor: u32, strand: SpliceStrand) -> PackedJunctionKey {
+    PackedJunctionKey::new(chrom_id, donor, acceptor, strand).expect("valid junction")
 }
 
 fn mk_row(key: PackedJunctionKey, split: u32, u_d: u32, u_a: u32) -> Fraser2JaccardRow {
@@ -147,6 +40,7 @@ fn mk_row(key: PackedJunctionKey, split: u32, u_d: u32, u_a: u32) -> Fraser2Jacc
     Fraser2JaccardRow {
         key,
         split_count: split,
+        ambiguous_split: 0,
         h1_alt_count: 0,
         h2_ref_count: 0,
         donor_split_sum: split,
@@ -159,15 +53,9 @@ fn mk_row(key: PackedJunctionKey, split: u32, u_d: u32, u_a: u32) -> Fraser2Jacc
 
 #[test]
 fn cohort_screen_separates_strands_and_binary_searches_relaxed_junctions() {
-    let Some(k_fwd) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
-        return;
-    };
-    let Some(k_other) = PackedJunctionKey::new(0, 1_500, 2_500, SpliceStrand::Reverse) else {
-        return;
-    };
-    let Some(k_unk) = PackedJunctionKey::new(0, 1_000, 1_800, SpliceStrand::Unknown) else {
-        return;
-    };
+    let k_fwd = jkey(0, 1_000, 2_000, SpliceStrand::Forward);
+    let k_other = jkey(0, 1_500, 2_500, SpliceStrand::Reverse);
+    let k_unk = jkey(0, 1_000, 1_800, SpliceStrand::Unknown);
     // Samples 0..11 express Forward junction at donor 1000; Sample 11 expresses Unknown-strand cryptic junction at donor 1000.
     // Sample 12 only expresses a junction at donor 1500 and must not borrow donor coverage into 1000.
     let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
@@ -210,11 +98,8 @@ fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
     let expected_bed = format_callable_bed(&callable_dp4, &contig_names);
 
     let ph_empty = NativePhasingReport::default();
-    let Ok((_, bed_path_empty)) =
-        write_hg002_artifacts(&tmp_dir, &contigs, &ph_empty, &callable_dp4)
-    else {
-        return;
-    };
+    let (_, bed_path_empty) = write_hg002_artifacts(&tmp_dir, &contigs, &ph_empty, &callable_dp4)
+        .expect("write artifacts");
     let written_empty = std::fs::read_to_string(&bed_path_empty).unwrap_or_default();
     assert_eq!(written_empty, expected_bed);
 
@@ -235,11 +120,8 @@ fn write_hg002_artifacts_writes_callable_bed_independent_of_called_variants() {
         alt_on_hap1: true,
         linkage_r2: 1.0,
     });
-    let Ok((_, bed_path_var)) =
-        write_hg002_artifacts(&tmp_dir, &contigs, &ph_with_var, &callable_dp4)
-    else {
-        return;
-    };
+    let (_, bed_path_var) = write_hg002_artifacts(&tmp_dir, &contigs, &ph_with_var, &callable_dp4)
+        .expect("write artifacts");
     let written_var = std::fs::read_to_string(&bed_path_var).unwrap_or_default();
     assert_eq!(written_var, expected_bed);
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -305,12 +187,8 @@ fn cohort_screen_logit_svd_denoises_batch_confounder_and_recovers_outlier() {
 
 #[test]
 fn cohort_splice_csr_reconstructs_zero_split_and_calls_bidirectional_outliers() {
-    let Some(k_canon) = PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward) else {
-        return;
-    };
-    let Some(k_cryptic) = PackedJunctionKey::new(0, 1_000, 1_500, SpliceStrand::Forward) else {
-        return;
-    };
+    let k_canon = jkey(0, 1_000, 2_000, SpliceStrand::Forward);
+    let k_cryptic = jkey(0, 1_000, 1_500, SpliceStrand::Forward);
     let mut cohort_rows: Vec<Vec<Fraser2JaccardRow>> =
         (0..11).map(|_| vec![mk_row(k_canon, 48, 2, 2)]).collect();
     cohort_rows.push(vec![mk_row(k_cryptic, 45, 3, 2)]);
@@ -331,32 +209,12 @@ fn cohort_splice_csr_reconstructs_zero_split_and_calls_bidirectional_outliers() 
 
 #[test]
 fn regression_tests_for_eval_bugfixes() {
-    // #184: empty exon_spans with >= 2 introns does not panic.
-    assert_eq!(
-        TruthReadClass::from_label_or_spans("none", &[], &[(1, 10), (20, 30)]),
-        TruthReadClass::Canonical
-    );
-
-    // #189: exact match pre-pass in score_junction_set prevents shifted FP from stealing truth.
-    let mut pred = BTreeMap::new();
-    pred.insert(("chr1".to_owned(), 997, 2_000), 3);
-    pred.insert(("chr1".to_owned(), 1_000, 2_000), 3);
-    let mut truth = FxHashSet::default();
-    truth.insert(("chr1".to_owned(), 993, 2_000));
-    truth.insert(("chr1".to_owned(), 1_000, 2_000));
-    let m = score_junction_set(&pred, &truth, 1, 5);
-    assert_eq!(m.tp, 2);
-    assert_eq!(m.fp, 0);
-
     // #190: count_differential_junctions separates chromosomes and strands.
-    if let (Some(k0), Some(k1)) = (
-        PackedJunctionKey::new(0, 1_000, 2_000, SpliceStrand::Forward),
-        PackedJunctionKey::new(1, 1_000, 2_000, SpliceStrand::Forward),
-    ) {
-        let s0 = vec![mk_row(k0, 10, 40, 40)];
-        let s1 = vec![mk_row(k1, 80, 5, 5)];
-        assert_eq!(count_differential_junctions(&[s0, s1]), 0);
-    }
+    let k0 = jkey(0, 1_000, 2_000, SpliceStrand::Forward);
+    let k1 = jkey(1, 1_000, 2_000, SpliceStrand::Forward);
+    let s0 = vec![mk_row(k0, 10, 40, 40)];
+    let s1 = vec![mk_row(k1, 80, 5, 5)];
+    assert_eq!(count_differential_junctions(&[s0, s1]), 0);
 
     // #191: relative tolerance in exact_beta_binomial_two_sided_p at n = 4096.
     let p_mid = exact_beta_binomial_two_sided_p(2_048, 4_096, 0.5, 0.05);
@@ -388,8 +246,9 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
         "ID:rg1\\tSM:sample1",
         "@PG\tID:PULSAR\tPN:pulsar\tVN:0.9.0\tCL:pulsar align",
     );
-    if let Ok(mut w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
-        let _ = w.flush();
+    if let Ok(w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
+        assert!(!hdr_sam.exists(), "published by finish, not at open");
+        assert!(w.finish().is_ok_and(|d| d.is_some()));
     }
     let hdr_text = std::fs::read_to_string(&hdr_sam).unwrap_or_default();
     assert_eq!(hdr_text.matches("@PG\tID:PULSAR").count(), 1);
@@ -424,7 +283,7 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
 }
 
 #[test]
-fn regression_tests_for_h9_gate_and_shard_cache() {
+fn h9a_precision_floor_needs_500_true_positives() {
     // #188, #278: H9A precision-floor gate requires >= 500 TP when F1 < 0.85.
     let ph = NativePhasingReport::default();
     let happy_499_tp = HappySummaryMetrics {
@@ -471,7 +330,10 @@ fn regression_tests_for_h9_gate_and_shard_cache() {
         (90, 50, 10.0),
     );
     assert!(res_500.gate_passed);
+}
 
+#[test]
+fn truncated_shard_cache_file_is_rejected() {
     // #195: load_cached_pe_sample rejects truncated cache file when row count mismatches header.
     let tmp_dir =
         std::env::temp_dir().join(format!("pulsar_shard_cache_test_{}", std::process::id()));
@@ -479,34 +341,25 @@ fn regression_tests_for_h9_gate_and_shard_cache() {
     let cache_file = tmp_dir.join("TEST_S1.tsv");
     let _ = std::fs::write(
         &cache_file,
-        "TEST_S1\t100\t90\t50\t3\t0\t0\t10.0\t10000.0\tunknown\n",
+        "TEST_S1\t100\t90\t50\t3\t0\t0\t10.0\t10000.0\tk\t-\n",
     );
-    assert!(load_cached_pe_sample(&tmp_dir, "TEST_S1", false).is_none());
+    let item = (
+        "TEST_S1".to_owned(),
+        tmp_dir.join("1.fq"),
+        tmp_dir.join("2.fq"),
+    );
+    let load = || load_cached_pe_sample((&tmp_dir, "k"), &item, false);
+    assert!(load().is_none());
+    let _ = std::fs::write(
+        &cache_file,
+        "TEST_S1\t100\t90\t50\t0\t0\t0\t10.0\t10000.0\tk\t-\n",
+    );
+    assert!(load().is_some());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
-fn unpaired_sam_records_match_mate0_truth_rows() {
-    let truth_reads_tsv = "\
-name\tmate\tchrom\tpos\tcigar\tstrand\tclass
-lr_fwd\t0\tchr22\t100\t50M\t+\tunspliced
-lr_rev\t0\tchr22\t300\t50M\t-\tunspliced
-";
-    let truth_reads = parse_truth_reads_tsv(truth_reads_tsv).unwrap_or_default();
-    assert_eq!(truth_reads.len(), 2);
-    let sam = "\
-lr_fwd\t0\tchr22\t100\t60\t50M\t*\t0\t0\t*\t*
-lr_rev\t16\tchr22\t300\t60\t50M\t*\t0\t0\t*\t*
-";
-    let rep = evaluate_sam_against_truth(&truth_reads, None, sam);
-    assert_eq!(rep.total_reads, 2);
-    assert_eq!(rep.mapped_primary_reads, 2);
-    assert_eq!(rep.read_exact_cigar_correct, 2);
-    assert!(rep.pass);
-}
-
-#[test]
-fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() {
+fn paired_stream_state_calls_and_ase_dedup_do_not_depend_on_the_chunks() {
     let ref_seq: Vec<u8> = (0..1_024u64)
         .map(|i| b"ACGT"[(mix64(i ^ 0xA5A5_5A5A) & 3) as usize])
         .collect();
@@ -530,7 +383,7 @@ fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() 
     let mut pairs = vec![(r1_alt, r2_ov); 8];
     pairs.extend(std::iter::repeat_n((r1_ref, r2_ref), 8));
     let cfg = AlignConfig::default();
-    let batch = align_paired_batch(&idx, &pairs, &cfg);
+    let batch = align_pairs(&idx, &pairs, &cfg);
     let mut stream = PairedStreamState::new(&cfg);
     let mut mates = Vec::new();
     stream.align_and_record_chunk(&idx, &pairs[..6], &cfg, &mut mates);
@@ -542,7 +395,7 @@ fn paired_stream_state_matches_align_paired_batch_variant_calls_and_ase_dedup() 
 }
 
 #[test]
-fn regression_tests_for_291_locus_agreement_mate_suffix_and_pass2_dist() {
+fn locus_agreement_needs_a_close_end_as_well_as_a_close_start() {
     let loc = FragmentLocus {
         chrom_id: 0,
         start: 100,
@@ -561,37 +414,15 @@ fn regression_tests_for_291_locus_agreement_mate_suffix_and_pass2_dist() {
         compute_locus_agreement([("r1", Some(loc))], &o_ok, 50).concordant_loci,
         1
     );
-
-    let truth_tsv = "name\tmate\tchrom\tpos\tcigar\tstrand\tclass\n\
-                     frag1\t1\tchr1\t100\t50M\t+\tunspliced\n\
-                     frag1\t2\tchr1\t200\t50M\t-\tunspliced\n";
-    let truth = parse_truth_reads_tsv(truth_tsv).unwrap_or_default();
-    let sam = "frag1/1\t0\tchr1\t100\t60\t50M\t*\t0\t0\t*\t*\n\
-               frag1/2\t16\tchr1\t200\t60\t50M\t*\t0\t0\t*\t*\n";
-    let rep = evaluate_sam_against_truth(&truth, None, sam);
-    assert_eq!(
-        (rep.mapped_primary_reads, rep.read_exact_cigar_correct),
-        (2, 2)
-    );
-
-    let mut pred = BTreeMap::new();
-    pred.insert(("chr1".to_owned(), 995u32, 2_000u32), 3);
-    pred.insert(("chr1".to_owned(), 999u32, 2_000u32), 3);
-    let mut tj = FxHashSet::default();
-    tj.insert(("chr1".to_owned(), 998u32, 2_000u32));
-    tj.insert(("chr1".to_owned(), 991u32, 2_000u32));
-    let m = score_junction_set(&pred, &tj, 1, 5);
-    assert_eq!((m.tp, m.fp), (2, 0));
 }
 
 #[test]
 fn regression_tests_for_292_296_299_and_300() {
-    let Some(k) = PackedJunctionKey::new(0, 100, 200, SpliceStrand::Forward) else {
-        return;
-    };
+    let k = jkey(0, 100, 200, SpliceStrand::Forward);
     let r_dup = Fraser2JaccardRow {
         key: k,
         split_count: 20,
+        ambiguous_split: 0,
         donor_split_sum: 25,
         acceptor_split_sum: 30,
         unsplit_donor: 5,
@@ -601,7 +432,6 @@ fn regression_tests_for_292_296_299_and_300() {
         jaccard: 0.4,
     };
     assert_eq!(intron_jaccard_denom(&r_dup), 50);
-    assert_eq!(MAX_IN_MEMORY_BAM_PAIRS, 25_000_000);
 
     let tmp = std::env::temp_dir().join(format!("pulsar_ws5_v13_{}", std::process::id()));
     let _ = std::fs::create_dir_all(tmp.join("samples"));
@@ -625,19 +455,15 @@ fn regression_tests_for_292_296_299_and_300() {
     );
     let loaded = load_or_build_spliced_index(&fa, None, Some(&vcf), None, false);
     assert!(loaded.is_ok_and(|l| l.snps.is_empty()));
-    let mut perms = std::fs::metadata(&vcf).map(|m| m.permissions()).ok();
-    if let Some(p) = &mut perms {
-        std::os::unix::fs::PermissionsExt::set_mode(p, 0o444);
-        let _ = std::fs::set_permissions(&vcf, p.clone());
-    }
-    assert!(run_happy_vcfeval(&vcf, &vcf, &bed, &fa, &tmp.join("out")).is_err());
-    if let Some(p) = &mut perms {
-        std::os::unix::fs::PermissionsExt::set_mode(p, 0o644);
-        let _ = std::fs::set_permissions(&vcf, p.clone());
-    }
+    // A query VCF that can be read but not rewritten with contig headers is an error; the old VCF must
+    // not be scored. `/proc/version` refuses writes from root too, which a read-only file does not.
+    let locked = tmp.join("locked.vcf");
+    std::os::unix::fs::symlink("/proc/version", &locked).expect("symlink");
+    assert!(run_happy_vcfeval(&vcf, &locked, &bed, &fa, &tmp.join("out")).is_err());
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// One unique spliced pair; alignments in repeats can differ (`docs/known-limits.md`).
 #[test]
 fn low_mem_mode_thins_non_exonic_seeds_and_preserves_spliced_alignment() {
     use pulsar_core::aligner::{

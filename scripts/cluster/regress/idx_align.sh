@@ -1,29 +1,34 @@
 #!/usr/bin/env bash
 # For a .pidx format change: the idx* cells' index bytes differ by design, so align pilot CTRL_01 with
 # each side's own index (side a: its bin + a/<cell>/x.pidx; side b likewise) and compare the outputs
-# exactly (same whitelist as cmp.sh). Usage: sbatch idx_align.sh <label>  (after run.sh <label> finished)
+# exactly (same whitelist and fail-closed rules as cmp.sh, via cmp_lib.sh).
+# Usage: RG_SCRIPTS=<dir of these scripts> sbatch idx_align.sh <label>  (after run.sh <label> finished)
 #SBATCH -p short -c 16 --mem=64G -t 2:00:00 --exclude=hpc-node
 set -uo pipefail
-R=$SCRATCH/regress
+R=${PULSAR_REGRESS_OUT:-$SCRATCH/regress}
 G=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate}
-export PATH=$WORK/miniforge/envs/b7/bin:$PATH
-P=$G/b7/pilot/sr/sim C=$P/cohort L=$R/out/$1 rc=0
-hdr() { samtools view --no-PG -H "$1" | sed '/^@PG/{s/\tVN:[^\t]*//; s/\tDS:[^\t]*//; s/\tCL:.*//}' | sha256sum | cut -c1-16; }
-recs() { samtools view -@ 2 "$1" | sha256sum | cut -c1-16; }
+export PATH=${PULSAR_REGRESS_BIN:-$WORK/miniforge/envs/b7/bin}:$PATH
+here=${RG_SCRIPTS:?directory of cmp_lib.sh} # sbatch runs a spooled copy of this script, so not dirname $0
+# shellcheck source=cmp_lib.sh
+source "$here/cmp_lib.sh" || exit 127
+need_tools samtools python3 sha256sum || exit 127
+P=$G/b7/pilot/sr/sim C=$P/cohort L=$R/out/${1:?label} rc=0
+[[ -s $L/bins ]] || { echo "no binary list: $L/bins" >&2; exit 1; }
 for cell in idx idx_lowmem idx_vcf; do
-  vcf=(); [[ $cell == idx_vcf ]] && vcf=(--vcf "$P/CTRL_01/truth_variants.vcf")
+  vcf=() d=(); [[ $cell == idx_vcf ]] && vcf=(--vcf "$P/CTRL_01/truth_variants.vcf")
   for s in a b; do
     bin=$(awk -v s="$s" '$1 == s {print $2}' "$L/bins") o=$L/$s/$cell.align
     rm -rf "$o"; mkdir -p "$o"
     "$bin" align --preset sr --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" --index "$L/$s/$cell/x.pidx" --threads 16 \
       --pair "$P/CTRL_01/R1.fq.gz" "$P/CTRL_01/R2.fq.gz" "${vcf[@]}" -o "$o/x.bam" --out-fraser "$o/f.tsv" \
       --out-counts "$o/c.tsv" --out-ir "$o/ir.tsv" --out-dog "$o/dog.tsv" --out-qc "$o/qc.json" --out-vcf "$o/v.vcf" \
-      >"$o.log" 2>&1 || echo "exit $? $s $cell"
+      >"$o.log" 2>&1 || d+=("side-$s:exit-$?")
   done
-  a=$L/a/$cell.align b=$L/b/$cell.align d=()
-  for f in f.tsv c.tsv ir.tsv dog.tsv qc.json v.vcf; do cmp -s "$a/$f" "$b/$f" || d+=("$f"); done
-  [[ $(hdr "$a/x.bam") == "$(hdr "$b/x.bam")" && $(recs "$a/x.bam") == "$(recs "$b/x.bam")" ]] || d+=(x.bam)
-  if ((${#d[@]})); then echo -e "$cell.align\tFAIL\t${d[*]}"; rc=1; else echo -e "$cell.align\tPASS\t7 files, records $(recs "$a/x.bam")"; fi
+  a=$L/a/$cell.align b=$L/b/$cell.align
+  for f in f.tsv c.tsv ir.tsv dog.tsv qc.json v.vcf x.bam; do
+    same "$a/$f" "$b/$f" || d+=("$f") # x.bam last: KEY then holds its record count
+  done
+  if ((${#d[@]})); then echo -e "$cell.align\tFAIL\t${d[*]}"; rc=1; else echo -e "$cell.align\tPASS\t7 files x.bam[$KEY]"; fi
   ls -l "$L/a/$cell/x.pidx" "$L/b/$cell/x.pidx" | awk '{print "  " $5, $NF}'
 done
 exit $rc

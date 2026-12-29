@@ -10,10 +10,11 @@ use crate::splicing::{ReducedSpliceTensor, SpliceStrand};
 ///
 /// # Coordinate Conventions
 /// All coordinates (`upstream_donor`, `cassette_start`, `cassette_end`, `downstream_acceptor`)
-/// are stored in **1-based ascending genomic order** (`upstream_donor < cassette_start <= cassette_end < downstream_acceptor`),
+/// are 0-based in ascending genomic order (`upstream_donor < cassette_start < cassette_end < downstream_acceptor`);
+/// introns and the cassette are half-open, so `cassette_end` is the first base of the second intron,
 /// regardless of strand (`+`, `-`, or unknown).
 ///
-/// On the minus strand (`SpliceStrand::Minus`), biological transcription proceeds in the
+/// On the minus strand (`SpliceStrand::Reverse`), biological transcription proceeds in the
 /// reverse genomic direction: the biological 5' splice site (donor) is at the higher coordinate
 /// and the 3' splice site (acceptor) is at the lower coordinate. Downstream consumers comparing
 /// against transcript-oriented tools (e.g. `Outrigger`, `rMATS`, `SUPPA2`) must account for
@@ -38,10 +39,10 @@ pub struct SkippedExonEvent {
 /// `Outrigger` Mutually Exclusive Exons (`MXE`) quartet event and Exon-A `Psi`.
 ///
 /// # Coordinate Conventions
-/// Coordinates (`upstream_donor`, `exon_a_*`, `exon_b_*`, `downstream_acceptor`) are stored in
-/// **1-based ascending genomic order** (`upstream_donor < exon_a_start <= exon_a_end < exon_b_start <= exon_b_end < downstream_acceptor`).
+/// Coordinates (`upstream_donor`, `exon_a_*`, `exon_b_*`, `downstream_acceptor`) are 0-based,
+/// half-open and in ascending genomic order (`upstream_donor < exon_a_start < exon_a_end < exon_b_start < exon_b_end < downstream_acceptor`).
 ///
-/// On the minus strand (`SpliceStrand::Minus`), Exon A precedes Exon B in ascending genomic
+/// On the minus strand (`SpliceStrand::Reverse`), Exon A precedes Exon B in ascending genomic
 /// coordinates, which corresponds to the biologically downstream exon in transcript orientation.
 /// `psi` represents the relative inclusion ratio of path A (`exon_a`):
 /// `path_a_count / (path_a_count + path_b_count)`.
@@ -303,7 +304,7 @@ pub fn logistic(x: f64) -> f64 {
     1.0 / (1.0 + fmath::exp(-x.clamp(-12.0, 12.0)))
 }
 
-/// Deflate one top eigenvector from `n x n` Gram matrix via 32-step power iteration.
+/// Deflate one top eigenvector from `n x n` Gram matrix via power iteration (Rayleigh quotient).
 pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) -> (f64, Vec<f64>) {
     let mut v: Vec<f64> = (0..n)
         .map(|i| {
@@ -312,8 +313,14 @@ pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) ->
             fmath::sin(idx_f * 1.375) + gram[i * n + i].max(0.0).sqrt()
         })
         .collect();
-    let (mut lambda, mut next) = (0.0_f64, vec![0.0_f64; n]);
-    for _ in 0..32 {
+    let v0_norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if v0_norm > 1e-12 {
+        for x in &mut v {
+            *x /= v0_norm;
+        }
+    }
+    let mut next = vec![0.0_f64; n];
+    for _ in 0..64 {
         for (r, dst) in next.iter_mut().enumerate() {
             *dst = gram[r * n..(r + 1) * n]
                 .iter()
@@ -331,11 +338,28 @@ pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) ->
         if norm <= 1e-12 {
             return (0.0, vec![0.0; n]);
         }
-        lambda = norm;
+        // Check chord residual `||u - sign*v||^2` (`1 - cos(theta)` stalls at `theta ~ 1e-6`).
+        let dot: f64 = v.iter().zip(&next).map(|(&a, &b)| a * b).sum();
+        let (sign, mut diff_sq) = (dot.signum(), 0.0_f64);
         for (dst, &src) in v.iter_mut().zip(&next) {
-            *dst = src / norm;
+            let u = src / norm;
+            diff_sq += (u - sign * *dst).powi(2);
+            *dst = u;
+        }
+        if diff_sq <= 1e-28 {
+            break;
         }
     }
+    let lambda: f64 = (0..n)
+        .map(|r| {
+            let gv: f64 = gram[r * n..(r + 1) * n]
+                .iter()
+                .zip(&v)
+                .map(|(&g, &x)| g * x)
+                .sum();
+            v[r] * gv
+        })
+        .sum();
     for r in 0..n {
         for c in 0..n {
             gram[r * n + c] -= lambda * v[r] * v[c];
@@ -345,11 +369,11 @@ pub fn power_iter_svd_vec(gram: &mut [f64], n: usize, prev_vecs: &[Vec<f64>]) ->
     (lambda, v)
 }
 
-/// Solve a `dim x dim` positive-definite ridge linear system (`dim <= N`) via Gaussian elimination.
+/// Solve a `dim x dim` positive-definite ridge linear system (`dim <= N`) in place.
 #[must_use]
-pub fn solve_ridge_qxq<const N: usize>(
-    mut gram: [[f64; N]; N],
-    mut rhs: [f64; N],
+pub(crate) fn solve_ridge_qxq_mut<const N: usize>(
+    gram: &mut [[f64; N]; N],
+    rhs: &mut [f64; N],
     dim: usize,
 ) -> [f64; N] {
     let d = dim.min(N);
@@ -376,6 +400,16 @@ pub fn solve_ridge_qxq<const N: usize>(
     sol
 }
 
+/// Solve a `dim x dim` positive-definite ridge linear system (`dim <= N`) via Gaussian elimination.
+#[must_use]
+pub fn solve_ridge_qxq<const N: usize>(
+    mut gram: [[f64; N]; N],
+    mut rhs: [f64; N],
+    dim: usize,
+) -> [f64; N] {
+    solve_ridge_qxq_mut(&mut gram, &mut rhs, dim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +420,28 @@ mod tests {
         let (_, v0) = power_iter_svd_vec(&mut g, 3, &[]);
         let (_, v1) = power_iter_svd_vec(&mut g, 3, std::slice::from_ref(&v0));
         assert!(v0.iter().zip(&v1).map(|(a, b)| a * b).sum::<f64>().abs() < 1e-12);
+    }
+
+    #[test]
+    fn power_iteration_uses_signed_rayleigh_quotient_and_converges_on_close_spectrum() {
+        // Negative eigenvalue matrix: Rayleigh quotient must report negative lambda instead of +norm.
+        let mut neg = vec![-3.0, 0.0, 0.0, -1.0];
+        let (lam_neg, _) = power_iter_svd_vec(&mut neg, 2, &[]);
+        assert!((lam_neg + 3.0).abs() < 1e-6, "lam_neg={lam_neg}");
+
+        // Tight spectral gap (0.95) needs >32 iterations to reach high accuracy.
+        let mut tight = vec![1.0, 0.0, 0.0, 0.95];
+        let (lam_top, v_top) = power_iter_svd_vec(&mut tight, 2, &[]);
+        assert!((lam_top - 1.0).abs() < 1e-3 && v_top[0].abs() > 0.99);
+
+        // Reversal invariance: conjugating Gram by index reversal must match eigenvector to < 1e-12.
+        let mut g1 = vec![4.0, 2.0, 0.0, 2.0, 3.0, 1.0, 0.0, 1.0, 2.0];
+        let mut g2 = vec![2.0, 1.0, 0.0, 1.0, 3.0, 2.0, 0.0, 2.0, 4.0];
+        let (_, u1) = power_iter_svd_vec(&mut g1, 3, &[]);
+        let (_, u2) = power_iter_svd_vec(&mut g2, 3, &[]);
+        let sgn = if u1[0] * u2[2] < 0.0 { -1.0 } else { 1.0 };
+        for (&a, &b) in u1.iter().zip(u2.iter().rev()) {
+            assert!((a - sgn * b).abs() < 1e-12);
+        }
     }
 }

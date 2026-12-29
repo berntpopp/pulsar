@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import bisect
-import hashlib
 import json
 import platform
 import shutil
@@ -14,6 +13,8 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from bench_common import pulsar_identity, sha256_file
+
 HOME = Path.home()
 REPO = Path(os.environ.get("PULSAR_REPO", Path(__file__).resolve().parents[2]))
 H9_DIR = REPO / 'data' / 'raw' / 'h9_large'
@@ -22,23 +23,11 @@ OUT_JSON = REPO / 'results' / 'raw' / 'H6_wg_head_to_head.json'
 WORK = Path('/tmp') / f'pulsar_h6_fast_{os.getpid()}'
 WORK.mkdir(parents=True, exist_ok=True)
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
 def repo_git_sha() -> str:
     try:
         return subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "--short=12", "HEAD"], text=True).strip()
     except Exception:
         return "unknown"
-
-def repo_version() -> str:
-    txt = (REPO / "Cargo.toml").read_text(encoding="utf-8")
-    m = re.search(r'version\s*=\s*"([^"]+)"', txt)
-    return m.group(1) if m else "0.10.0"
 
 def repo_git_dirty() -> bool:
     try:
@@ -46,9 +35,10 @@ def repo_git_dirty() -> bool:
     except Exception:
         return False
 
-GIT_SHA = repo_git_sha()
-GIT_DIRTY = repo_git_dirty()
-PULSAR_VER = repo_version()
+PULSAR_BIN = Path(os.environ.get("PULSAR_BIN", BIN_DIR / "pulsar"))
+PULSAR_ID = pulsar_identity(PULSAR_BIN)  # the binary's own commit, not this checkout's
+GIT_SHA = PULSAR_ID["git_sha"]
+PULSAR = f"PULSAR_{PULSAR_ID['version']}"
 
 PRIMARY_CHROMS = [f'chr{i}' for i in range(1, 23)] + ['chrX', 'chrY', 'chrM']
 PRIMARY_SET = set(PRIMARY_CHROMS)
@@ -272,11 +262,11 @@ def main() -> None:
     ])
     print(f'  STAR index: {t_star_idx:.2f}s, {rss_star_idx:.2f} GiB RSS', flush=True)
 
-    # 2.5 Build PULSAR v0.10.0 whole-genome .pidx (32 threads)
-    print('[3.5/5] Building PULSAR v0.10.0 whole-genome .pidx (32 threads)...', flush=True)
+    # 2.5 Build PULSAR whole-genome .pidx (32 threads)
+    print('[3.5/5] Building PULSAR whole-genome .pidx (32 threads)...', flush=True)
     pidx_path = WORK / 'grch38.pidx'
     t_pulsar_idx, rss_pulsar_idx, _ = run_timed_rss([
-        str(BIN_DIR / 'pulsar'),
+        str(PULSAR_BIN),
         'index',
         '--fasta', str(primary_fa),
         '--gtf', str(gtf),
@@ -302,7 +292,7 @@ def main() -> None:
 
         # Measure pure PULSAR index_build_ms and align_ms via pulsar bench
         bench_res = subprocess.run([
-            str(BIN_DIR / 'pulsar'), 'bench',
+            str(PULSAR_BIN), 'bench',
             '--index', str(pidx_path),
             '--fasta', str(primary_fa),
             '--gtf', str(gtf),
@@ -316,7 +306,7 @@ def main() -> None:
         p_cnt = WORK / f'{name}_pulsar_counts.tsv'
         p_fraser = WORK / f'{name}_pulsar_fraser.tsv'
         t_p_wall, rss_p, _ = run_timed_rss([
-            str(BIN_DIR / 'pulsar'), 'align',
+            str(PULSAR_BIN), 'align',
             '--preset', 'sr',
             '--threads', '32',
             '--index', str(pidx_path),
@@ -372,7 +362,7 @@ def main() -> None:
         sample_results[name] = {
             'total_reads': p_tot,
             'total_fragments': p_tot // 2,
-            'PULSAR_v0_10_0': {
+            PULSAR: {
                 'kernel_align_s': round(t_p_kernel, 3),
                 'kernel_frags_per_sec': round(bench_json['fragments_per_sec'], 1),
                 'e2e_wall_s': round(t_p_wall, 3),
@@ -410,22 +400,22 @@ def main() -> None:
         }
 
     h6_gate_passed = all(
-        sr['PULSAR_v0_10_0']['mapped_pct'] >= 95.0
-        and sr['PULSAR_v0_10_0']['chromosomes_with_reads'] == 25
+        sr[PULSAR]['mapped_pct'] >= 95.0
+        and sr[PULSAR]['chromosomes_with_reads'] == 25
         and sr['pulsar_vs_star']['locus_concordance_pct'] >= 90.0
         and sr['pulsar_vs_star']['exact_0bp_junction_f1_pct'] >= 90.0
         for sr in sample_results.values()
     )
     out = {
         'hypothesis_id': 'H6_whole_genome_head_to_head',
-        'benchmark': 'H6_whole_genome_head_to_head_v0.10.0',
+        'benchmark': f"H6_whole_genome_head_to_head_v{PULSAR_ID['version']}",
         'git_sha': GIT_SHA,
         'seed': 42,
         'gate_passed': h6_gate_passed,
         'reference': 'GRCh38 primary assembly (25 chromosomes, 3,088,286,401 bp) + GENCODE v46 (254,070 transcripts)',
         'threads': 32,
         'index_build': {
-            'PULSAR_v0_10_0': {'wall_s': round(t_pulsar_idx, 2), 'rss_gib': round(rss_pulsar_idx, 2)},
+            PULSAR: {'wall_s': round(t_pulsar_idx, 2), 'rss_gib': round(rss_pulsar_idx, 2)},
             'STAR_2_7_11b_sparseD2': {'wall_s': round(t_star_idx, 2), 'rss_gib': round(rss_star_idx, 2)},
         },
         'samples': sample_results,
@@ -439,10 +429,9 @@ def main() -> None:
         "started_at_unix_s": t_start_unix,
         "ended_at_unix_s": t_end_unix,
         "pulsar": {
-            "version": PULSAR_VER,
-            "git_sha": GIT_SHA,
-            "git_dirty": GIT_DIRTY,
-            "binary_sha256": sha256_file(BIN_DIR / "pulsar"),
+            **PULSAR_ID,
+            "runner_git_sha": repo_git_sha(),
+            "runner_git_dirty": repo_git_dirty(),
             "command_line": "scripts/cluster/run_h6_wg_fast.py (H6_whole_genome_head_to_head)",
         },
         "seed": 42,

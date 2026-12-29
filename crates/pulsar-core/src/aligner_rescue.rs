@@ -2,6 +2,7 @@
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_exon_skip::{prefer_known_to_skip, try_exon_skip_overhang};
 use crate::aligner_extend::extend_clipped_ends;
 use crate::aligner_overhang_scan::{
     try_far_left_overhang, try_far_right_overhang, try_near_left_overhang, try_near_right_overhang,
@@ -114,8 +115,9 @@ fn assemble_rescued_mate(
         hp: 0,
         ps: 0,
         soft_clipped: 0,
-        r_start: u8::try_from(r_start).unwrap_or(0),
-        r_end: u8::try_from(r_end).unwrap_or(0),
+        concordant: None,
+        r_start: u16::try_from(r_start).unwrap_or(0),
+        r_end: u16::try_from(r_end).unwrap_or(0),
         indel_r_pos: 0,
         indel_delta: 0,
         tier: RealignTier::Tier0HammingVcf,
@@ -189,7 +191,7 @@ fn pack_rescued_spans(
 }
 
 #[inline]
-fn overhang_qual(len: usize, edits: u8) -> i32 {
+pub(crate) fn overhang_qual(len: usize, edits: u8) -> i32 {
     i32::try_from(len).unwrap_or(0) - 4 * i32::from(edits)
 }
 
@@ -255,14 +257,17 @@ pub(crate) fn rescue_right_overhang(
         m.saturating_sub(core_r),
         best.map(|(_, h)| h),
     ) {
+        let known = best;
         try_near_right_overhang(ctx, core_l, core_r, &mut best);
         try_paired_right_overhang(ctx, core_l, core_r, &mut best);
+        try_exon_skip_overhang(ctx, (core_l, core_r), true, &mut best);
         try_far_right_overhang(ctx, (core_l, core_r), &mut best);
+        prefer_known_to_skip(ctx, known, true, &mut best);
     }
     best.map(|(_, h)| h)
 }
 
-fn eval_right_splice(
+pub(crate) fn eval_right_splice(
     ctx: &CoreContext<'_>,
     b: usize,
     junc: (u32, u32, SpliceStrand),
@@ -284,6 +289,7 @@ fn eval_right_splice(
             try_chain_second_gtf_donor(ctx, r_outer, (a, m_len1), min_req)
     {
         (m_len1, r_outer, chain, penalty) = (ml1, r_end2, Some((j2, sp2)), pen2);
+        (edits, alt_matches) = count_block_edits(ctx, b, a as usize, usize::from(ml1));
         (edits, alt_matches) = (edits.saturating_add(ed2), alt_matches.saturating_add(alt2));
     } else if len1 < min_req
         || (count_range_ones(&ctx.read.hq_mask, r_outer, m) > 6 && !(len1 >= 18 && edits <= 1))
@@ -301,6 +307,16 @@ fn eval_right_splice(
         alt_matches,
         penalty,
     })
+}
+
+/// Edits and ALT matches of the ungapped block of `len` bp at read offset `r` and position `g`: a
+/// middle exon trimmed back to its chained junction no longer holds what its extension counted.
+pub(crate) fn count_block_edits(ctx: &CoreContext<'_>, r: usize, g: usize, len: usize) -> (u8, u8) {
+    let mut state = (0, 0, 0);
+    for k in 0..len {
+        step_overhang_base(ctx.chr, ctx.read, r + k, g + k, &mut state);
+    }
+    (state.1, state.2)
 }
 
 /// A chained 2nd junction: junction, its span, first-span length, read end, edits, and
@@ -366,9 +382,13 @@ fn commit_denovo_hit(
             0
         };
         let qual = overhang_qual(len, hit.edits) - nc_rank;
-        if best.is_none_or(|(bq, _)| qual > bq) {
-            // `#365`: exact strict-canonical (penalty 2) ties a 1-mismatch annotated overhang
-            hit.penalty = pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2);
+        // `#365`: exact strict-canonical (penalty 2) ties a 1-mismatch annotated overhang
+        hit.penalty = pen - u8::from(ctx.cfg.junction.exact_annot && pen == 2);
+        // Two partners that fit alike, say in two copies of a gene: the shorter intron.
+        let nearer = |h: &OverhangHit| {
+            h.penalty == hit.penalty && h.junc.1 - h.junc.0 > hit.junc.1 - hit.junc.0
+        };
+        if best.is_none_or(|(bq, h)| qual > bq || (qual == bq && nearer(&h))) {
             *best = Some((qual, hit));
         }
     }
@@ -421,14 +441,17 @@ pub(crate) fn rescue_left_overhang(
         }
     }
     if !skip_denovo_overhang(ctx, (core_l, core_r), core_l, best.map(|(_, h)| h)) {
+        let known = best;
         try_near_left_overhang(ctx, core_l, core_r, &mut best);
         try_paired_left_overhang(ctx, core_l, core_r, &mut best);
+        try_exon_skip_overhang(ctx, (core_l, core_r), false, &mut best);
         try_far_left_overhang(ctx, (core_l, core_r), &mut best);
+        prefer_known_to_skip(ctx, known, false, &mut best);
     }
     best.map(|(_, h)| h)
 }
 
-fn eval_left_splice(
+pub(crate) fn eval_left_splice(
     ctx: &CoreContext<'_>,
     b: usize,
     junc: (u32, u32, SpliceStrand),
@@ -450,6 +473,8 @@ fn eval_left_splice(
             try_chain_second_gtf_acceptor(ctx, r_outer, (g_start1, m_len1), min_req)
     {
         (m_len1, r_outer, chain, penalty) = (ml1, r_start0, Some((j0, sp0)), pen0);
+        let bp = usize::from(ml1);
+        (edits, alt_matches) = count_block_edits(ctx, b - bp, d as usize - bp, bp);
         (edits, alt_matches) = (edits.saturating_add(ed0), alt_matches.saturating_add(alt0));
     } else if len < min_req || (left_lead_hq(ctx.read, r_outer) > 6 && !(len >= 18 && edits <= 1)) {
         return None;

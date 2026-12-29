@@ -163,13 +163,11 @@ fn two_pass_rejects_a_pipe_input_instead_of_writing_zero_records() {
     use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
     let dir = fixture_dir("pipe");
-    let Ok(mut cat) = Command::new("cat")
+    let mut cat = Command::new("cat")
         .arg(dir.join("r.fq"))
         .stdout(Stdio::piped())
         .spawn()
-    else {
-        return;
-    };
+        .expect("spawn cat");
     let fd = cat.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd);
     let out_sam = dir.join("pipe.sam");
     let spec = CustomGenomeBenchSpec {
@@ -182,17 +180,13 @@ fn two_pass_rejects_a_pipe_input_instead_of_writing_zero_records() {
     let res = run_custom_genome_benchmark(&spec);
     // A named FIFO is rejected up front too (pass 2 would otherwise block forever on it).
     let fifo = dir.join("r.fifo");
-    if Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        let fifo_spec = CustomGenomeBenchSpec {
-            fastq_singles: vec![fifo],
-            ..spec.clone()
-        };
-        assert!(run_custom_genome_benchmark(&fifo_spec).is_err());
-    }
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.expect("run mkfifo").success());
+    let fifo_spec = CustomGenomeBenchSpec {
+        fastq_singles: vec![fifo],
+        ..spec.clone()
+    };
+    assert!(run_custom_genome_benchmark(&fifo_spec).is_err());
     let _ = cat.kill();
     let _ = cat.wait();
     let n = std::fs::read_to_string(&out_sam)

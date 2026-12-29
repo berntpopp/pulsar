@@ -52,14 +52,17 @@ pub fn to_quant_transcripts(
         .collect()
 }
 
-/// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`).
+/// Parse all transcript exon chains from a GTF (`.gtf` / `.gtf.gz`). Unusable `exon` rows are
+/// skipped with one warning that gives their number.
 ///
 /// # Errors
-/// Returns [`IoError`] on file I/O failure or malformed coordinate fields.
+/// Returns [`IoError`] on file I/O failure.
+#[expect(clippy::print_stderr, reason = "user-facing warning")]
 pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
     let mut by_tx: FxHashMap<String, Vec<TranscriptModel>> = FxHashMap::default();
+    let mut skipped = 0usize;
 
     loop {
         line.clear();
@@ -72,11 +75,17 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
         if n == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        parse_gtf_exon_row(trimmed, &mut by_tx);
+        skipped += usize::from(parse_gtf_exon_row(trimmed, &mut by_tx).is_none());
+    }
+    if skipped > 0 {
+        eprintln!(
+            "[pulsar::warning] {}: skipped {skipped} unusable row(s) (not tab-separated, bad coordinates, or an exon without transcript_id)",
+            path.display()
+        );
     }
 
     let mut transcripts: Vec<TranscriptModel> = by_tx.into_values().flatten().collect();
@@ -99,25 +108,22 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
     Ok(transcripts)
 }
 
-fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>) {
+/// Add an `exon` row to `by_tx`; other features are ignored. `None` if the row is unusable.
+fn parse_gtf_exon_row(
+    row: &str,
+    by_tx: &mut FxHashMap<String, Vec<TranscriptModel>>,
+) -> Option<()> {
     let mut c = row.splitn(9, '\t');
-    let (Some(chr), Some(feat), Some(start_s), Some(end_s), Some(strand_s), Some(attrs)) =
-        (c.next(), c.nth(1), c.next(), c.next(), c.nth(1), c.nth(1))
-    else {
-        return;
-    };
+    let (chr, feat) = (c.next()?, c.nth(1)?);
     if feat != "exon" {
-        return;
+        return Some(());
     }
-    let (Ok(start_1b), Ok(end_1b)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) else {
-        return;
-    };
+    let (start_s, end_s, strand_s, attrs) = (c.next()?, c.next()?, c.nth(1)?, c.nth(1)?);
+    let (start_1b, end_1b) = (start_s.parse::<u32>().ok()?, end_s.parse::<u32>().ok()?);
     if start_1b == 0 || end_1b < start_1b {
-        return;
+        return None;
     }
-    let Some(tx_id) = extract_gtf_attr(attrs, "transcript_id") else {
-        return;
-    };
+    let tx_id = extract_gtf_attr(attrs, "transcript_id")?;
     let interval = ExonInterval {
         start: start_1b - 1,
         end: end_1b,
@@ -133,7 +139,7 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptMod
             .find(|m| m.chrom == chr && m.strand == strand)
     {
         existing.exons.push(interval);
-        return;
+        return Some(());
     }
     let gene_id = extract_gtf_attr(attrs, "gene_id").unwrap_or(tx_id);
     let gene_name = extract_gtf_attr(attrs, "gene_name").unwrap_or(gene_id);
@@ -156,10 +162,23 @@ fn parse_gtf_exon_row(row: &str, by_tx: &mut FxHashMap<String, Vec<TranscriptMod
     } else {
         by_tx.insert(tx_id.to_owned(), vec![model]);
     }
+    Some(())
 }
 
+/// The value of `key`. A `;` inside quotes belongs to the value; a quote opens a value only after a
+/// blank or `=`, so the name `5" end` hides nothing. If the quotes do not pair up, every `;` ends an
+/// attribute.
 fn extract_gtf_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
-    for part in attrs.split(';') {
+    let paired = attrs.matches('"').count() & 1 == 0;
+    let (mut quoted, mut prev) = (false, ' ');
+    let ends = |c: char| {
+        if c == '"' {
+            quoted = !quoted && matches!(prev, ' ' | '\t' | '=');
+        }
+        prev = c;
+        c == ';' && !(quoted && paired)
+    };
+    for part in attrs.split(ends) {
         let p = part.trim();
         if let Some(rest) = p.strip_prefix(key)
             && (rest.starts_with(char::is_whitespace) || rest.starts_with('='))
@@ -201,17 +220,10 @@ pub fn encode_quant_transcripts_meta(gtf_len: u64, q_txs: &[QuantTranscript]) ->
     out
 }
 
-/// Decode [`QuantTranscript`] records from a `.pidx` metadata trailer if `expected_gtf_len` matches.
+/// Decode the [`QuantTranscript`] records of a `.pidx` metadata section (`None` if malformed).
 #[must_use]
-pub fn decode_quant_transcripts_meta(
-    meta: &[u8],
-    expected_gtf_len: Option<u64>,
-) -> Option<Vec<QuantTranscript>> {
+pub fn decode_quant_transcripts_meta(meta: &[u8]) -> Option<Vec<QuantTranscript>> {
     if meta.len() < 20 || &meta[..8] != PIDX_TX_MAGIC {
-        return None;
-    }
-    let stored_len = u64::from_le_bytes(meta[8..16].try_into().ok()?);
-    if expected_gtf_len.is_some_and(|exp| exp != stored_len) {
         return None;
     }
     let count = u32::from_le_bytes(meta[16..20].try_into().ok()?) as usize;
@@ -265,6 +277,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_semicolon_inside_quotes_belongs_to_the_value() {
+        let attrs = "gene_id \"GE;NE1\"; note \"x; transcript_id T0\"; transcript_id \"T1\";";
+        assert_eq!(extract_gtf_attr(attrs, "gene_id"), Some("GE;NE1"));
+        assert_eq!(extract_gtf_attr(attrs, "transcript_id"), Some("T1"));
+        assert_eq!(
+            extract_gtf_attr("transcript_id=T2;x=1", "transcript_id"),
+            Some("T2")
+        );
+    }
+
+    /// IO-R5: these rows were dropped, as their `transcript_id` seemed to be inside quotes.
+    #[test]
+    fn stray_quotes_do_not_hide_the_attributes_after_them() {
+        let tx = |a: &str| extract_gtf_attr(a, "transcript_id").map(str::to_owned);
+        for attrs in [
+            r#"gene_name "5" end"; transcript_id "T1""#,
+            r#"gene_name "5" end"; transcript_id "T1"; product "3" end";"#,
+            r#"note 5" a; transcript_id "T1"; x 3";"#,
+            r#"gene_name "abc; transcript_id "T1";"#,
+            r#"note "say "x; y" now" ; transcript_id "T1" ;"#,
+            r#"note "é;"; transcript_id "T1""#,
+        ] {
+            assert_eq!(tx(attrs).as_deref(), Some("T1"), "{attrs}");
+        }
+        let name = r#"gene_name "5" end"; transcript_id "T1"; x "3" end";"#;
+        assert_eq!(extract_gtf_attr(name, "gene_name"), Some("5\" end"));
+        assert_eq!(tx(r#"note "x; transcript_id T0"; gene_id "G";"#), None);
+    }
+
+    #[test]
+    fn gtf_preserves_trailing_empty_tab_columns() {
+        let p = std::env::temp_dir().join(format!("pulsar_gtf_tab_{}.gtf", std::process::id()));
+        let gtf = "chr1\t.\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\t\r\n\
+                   chr1\t.\texon\t301\t400\t.\t+\t.\t\n";
+        std::fs::write(&p, gtf).unwrap_or_default();
+        let txs = read_gtf_transcripts(&p).unwrap_or_default();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(txs.len(), 1);
+        assert_eq!(
+            txs[0].exons,
+            vec![ExonInterval {
+                start: 100,
+                end: 200
+            }]
+        );
+    }
+
+    #[test]
     fn gtf_merges_overlapping_exons_within_transcript() {
         let p = std::env::temp_dir().join(format!("pulsar_gtf_ov_{}.gtf", std::process::id()));
         let gtf = "chr1\t.\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
@@ -291,11 +351,7 @@ mod tests {
         map.insert("chr1".to_owned(), 0u8);
         let q = to_quant_transcripts(&txs, &map);
         let meta = encode_quant_transcripts_meta(1_234, &q);
-        assert_eq!(
-            decode_quant_transcripts_meta(&meta, Some(1_234)),
-            Some(q.clone())
-        );
-        assert_eq!(decode_quant_transcripts_meta(&meta, Some(9_999)), None);
-        assert_eq!(decode_quant_transcripts_meta(&meta, None), Some(q));
+        assert_eq!(decode_quant_transcripts_meta(&meta), Some(q));
+        assert_eq!(decode_quant_transcripts_meta(&meta[..meta.len() - 1]), None);
     }
 }

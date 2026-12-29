@@ -21,31 +21,24 @@
 //! the total loss changes by less than `1e-4` relative (a `1e-5` nats-per-cell rule ran 11 rounds
 //! with no AUPRC gain on B7, `results/v0.23_splice_bbae.md`).
 //!
-//! Cells with `n >= min_coverage` are tested with the exact two-sided beta-binomial `p` against the
-//! fitted `(mu_ij, rho_i)`; `padj` is BH or BY within each sample; `delta = k / n - mu`.
-//! Every tested cell is held for the per-sample FDR (about 104 B per cell, ~1.5 GB at 15 M cells),
-//! also with `--all`. Deterministic: parallel over
-//! junctions or samples, reductions in a fixed order.
+//! [`crate::splicing_ae_screen`] tests the cells. Deterministic: parallel over junctions or samples,
+//! reductions in a fixed order.
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 
 use crate::fmath;
-use crate::outrider_ae::{GlmObs, MAX_Q, ROUNDS, dot, fisher_step, pca_init};
+use crate::ln_gamma_lanes::bb_cell_lls;
+use crate::outrider_ae::{GlmObs, MAX_Q, ROUNDS, dot, fisher_step, gram};
 use crate::outrider_null::digamma;
 use crate::outrider_qsel::{
     INJECT_SEED, LatentQChoice, SEARCH_GENES, auprc, gavish_donoho_rank_centred, search_q,
     std_normal,
 };
-use crate::quant_outrider::FdrMethod;
-use crate::splicing::{Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig, logistic};
-use crate::splicing_cohort::{
-    CohortSpliceCsr, build_cohort_csr, collect_active_samples_for_junction,
-};
-use crate::stats::{
-    benjamini_hochberg_fdr, benjamini_yekutieli_fdr, exact_beta_binomial_two_sided_p, ln_gamma,
-};
+use crate::size_factors::median;
+use crate::splicing::{logistic, power_iter_svd_vec};
+use crate::stats::{exact_beta_binomial_two_sided_p, ln_gamma};
 
 /// Junction filter: split reads in at least one sample.
 pub const MIN_SPLIT_ONE: f64 = 20.0;
@@ -66,29 +59,22 @@ pub struct JunctionCounts {
     pub n: Vec<Vec<f64>>,
 }
 
-/// Fitted beta-binomial autoencoder: `mu[junction][sample]`, junction `rho`, rounds run.
+/// Fitted beta-binomial autoencoder: `logit mu_ij = latent_j . decoder_i + bias_i`, junction `rho`,
+/// rounds run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BbAeFit {
-    pub mu: Vec<Vec<f64>>,
+    pub latent: Vec<Vec<f64>>,
+    pub decoder: Vec<Vec<f64>>,
+    pub bias: Vec<f64>,
     pub rho: Vec<f64>,
     pub rounds: usize,
 }
 
-/// Options of the `bb-ae` screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpliceAeConfig {
-    /// Fixed latent dimension; `None` = Gavish-Donoho + injected-outlier search.
-    pub latent_q: Option<usize>,
-    /// Per-sample adjustment (default BY, as FRASER).
-    pub fdr_method: FdrMethod,
-}
-
-impl Default for SpliceAeConfig {
-    fn default() -> Self {
-        Self {
-            latent_q: None,
-            fdr_method: FdrMethod::By,
-        }
+impl BbAeFit {
+    /// Fitted mean of junction `i` in sample `s`.
+    #[must_use]
+    pub fn mu(&self, i: usize, s: usize) -> f64 {
+        logistic(dot(&self.latent[s], &self.decoder[i]) + self.bias[i])
     }
 }
 
@@ -98,27 +84,18 @@ pub fn effective_q(q: usize, samples: usize) -> usize {
     q.min(MAX_Q).min(samples.saturating_sub(2)).max(1)
 }
 
-/// Tested cells of the reported samples, sorted by (sample, `p`, junction), and fit diagnostics.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpliceAeResult {
-    pub cells: Vec<Fraser2CohortOutlier>,
-    pub q: usize,
-    pub q_choice: Option<LatentQChoice>,
-    pub junctions: usize,
-    pub rounds: usize,
-}
-
-struct BbObs<'a> {
-    x: &'a [f64],
-    off: f64,
-    k: f64,
-    n: f64,
+pub(crate) struct BbObs<'a> {
+    pub x: &'a [f64],
+    pub off: f64,
+    pub k: f64,
+    pub n: f64,
     /// `theta = (1 - rho) / rho`.
-    t: f64,
+    pub t: f64,
 }
 
 /// `mu`-dependent beta-binomial log-likelihood `ln G(k + a) - ln G(a) + ln G(n - k + b) - ln G(b)`.
 fn bb_mu_ll(k: f64, n: f64, mu: f64, theta: f64) -> f64 {
+    let k = k.clamp(0.0, n);
     let (alpha, beta) = (mu * theta, (1.0 - mu) * theta);
     ln_gamma(k + alpha) - ln_gamma(alpha) + ln_gamma(n - k + beta) - ln_gamma(beta)
 }
@@ -133,9 +110,9 @@ impl GlmObs for BbObs<'_> {
     }
 
     fn weight_score(&self, eta: f64) -> (f64, f64) {
-        let mu = logistic(eta);
+        let (k, mu) = (self.k.clamp(0.0, self.n), logistic(eta));
         let (a, b, v) = (mu * self.t, (1.0 - mu) * self.t, mu * (1.0 - mu));
-        let dl = digamma(self.k + a) - digamma(a) - digamma(self.n - self.k + b) + digamma(b);
+        let dl = digamma(k + a) - digamma(a) - digamma(self.n - k + b) + digamma(b);
         let weight = self.n * v * (1.0 + self.t) / (self.n + self.t);
         (weight, self.t * v * dl)
     }
@@ -160,11 +137,16 @@ impl Model {
 
 /// Junction-centred `logit((k + 1) / (n + 2))` (`0` where `n = 0`) and the junction means.
 #[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
-fn centred_logit(c: &JunctionCounts) -> (Vec<Vec<f64>>, Vec<f64>) {
+pub(crate) fn centred_logit(c: &JunctionCounts) -> (Vec<Vec<f64>>, Vec<f64>) {
     (c.k.par_iter().zip(&c.n))
         .map(|(k, n)| {
             let x: Vec<Option<f64>> = (k.iter().zip(n))
-                .map(|(&k, &n)| (n > 0.0).then(|| fmath::ln((k + 1.0) / (n - k + 1.0))))
+                .map(|(&k, &n)| {
+                    (n > 0.0).then(|| {
+                        let k = k.clamp(0.0, n);
+                        fmath::ln((k + 1.0) / (n - k + 1.0))
+                    })
+                })
                 .collect();
             let obs = x.iter().flatten().count().max(1) as f64;
             let mean = x.iter().flatten().sum::<f64>() / obs;
@@ -211,12 +193,138 @@ fn update_decoder(m: &mut Model, c: &JunctionCounts) {
     (m.d, m.b) = fitted.into_iter().unzip();
 }
 
-/// Per sample `h_j` given `D, b, rho`; then re-centre `H` into `b`.
+/// Minimum samples before 1- or 2-sample localized latent factors are suppressed (`#409`).
+const DELOCALIZE_MIN_N: usize = 16;
+/// Maximum fraction of a latent factor's squared norm allowed in its top 2 samples (`#409`).
+const MAX_TOP2_ENERGY: f64 = 0.50;
+
+/// Cap each junction's fitting depth at `1.5 x` its positive median (`>= MIN_Q25_DENOM`), keeping
+/// `k / n` unchanged so a 6–10x deeper sample cannot hijack the autoencoder (`#409`).
+fn cap_fitting_depths(c: &JunctionCounts) -> JunctionCounts {
+    let (k, n): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (c.k.par_iter().zip(&c.n))
+        .map(|(kr, nr)| {
+            let pos: Vec<f64> = nr.iter().copied().filter(|&v| v > 0.0).collect();
+            let cap = (1.5 * median(&pos)).max(MIN_Q25_DENOM);
+            (kr.iter().zip(nr))
+                .map(|(&k, &n)| {
+                    let n = n.max(0.0);
+                    let k = k.clamp(0.0, n);
+                    if n > cap {
+                        (k * (cap / n), cap)
+                    } else {
+                        (k, n)
+                    }
+                })
+                .unzip()
+        })
+        .unzip();
+    JunctionCounts { k, n }
+}
+
+/// Top-2 squared energy share of `v` (0 when `v` is zero).
+fn top2_energy_share(v: &[f64]) -> f64 {
+    let (mut top1, mut top2, mut sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &x in v {
+        let s = x * x;
+        sum += s;
+        if s >= top1 {
+            (top2, top1) = (top1, s);
+        } else if s > top2 {
+            top2 = s;
+        }
+    }
+    if sum <= 1e-18 {
+        0.0
+    } else {
+        (top1 + top2) / sum
+    }
+}
+
+/// PCA start that skips 1- or 2-sample localized eigenvectors when `n >= DELOCALIZE_MIN_N`, so a
+/// single deep sample or sibling pair cannot claim its own latent factor (`#409`).
+fn pca_init_delocalized(xc: &[Vec<f64>], n: usize, q: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let mut gram_x = gram(xc, n);
+    let (mut basis, mut root_sigma) = (Vec::with_capacity(q), Vec::with_capacity(q));
+    let mut seen: Vec<Vec<f64>> = Vec::with_capacity(q + 4);
+    let max_tries = if n >= DELOCALIZE_MIN_N { q + 4 } else { q };
+    for _ in 0..max_tries {
+        if basis.len() == q {
+            break;
+        }
+        let (lambda, vec) = power_iter_svd_vec(&mut gram_x, n, &seen);
+        let localized = n >= DELOCALIZE_MIN_N && top2_energy_share(&vec) > MAX_TOP2_ENERGY;
+        seen.push(vec.clone());
+        if !localized {
+            root_sigma.push(lambda.max(1e-12).sqrt().sqrt());
+            basis.push(vec);
+        }
+    }
+    while basis.len() < q {
+        root_sigma.push(1e-3);
+        basis.push(vec![0.0; n]);
+    }
+    let latent = (0..n)
+        .map(|s| {
+            basis
+                .iter()
+                .zip(&root_sigma)
+                .map(|(vec, root)| vec[s] * root)
+                .collect()
+        })
+        .collect();
+    let decoder = xc
+        .par_iter()
+        .map(|row| {
+            basis
+                .iter()
+                .zip(&root_sigma)
+                .map(|(vec, root)| dot(row, vec) / root)
+                .collect()
+        })
+        .collect();
+    (latent, decoder)
+}
+
+/// Clamp any latent column whose top-2 samples hold `> MAX_TOP2_ENERGY` of its squared norm to the
+/// 3rd-largest magnitude, then re-centre into `b`.
 #[expect(clippy::cast_precision_loss, reason = "sample count fits in f64")]
+fn centre_and_delocalize(latent: &mut [Vec<f64>], decoder: &[Vec<f64>], bias: &mut [f64]) {
+    let (n_samp, n_dim) = (latent.len(), latent.first().map_or(0, Vec::len));
+    let mut shift = vec![0.0_f64; n_dim];
+    for col_idx in 0..n_dim {
+        let mut col: Vec<f64> = latent.iter().map(|row| row[col_idx]).collect();
+        let mean = col.iter().sum::<f64>() / n_samp as f64;
+        for v in &mut col {
+            *v -= mean;
+        }
+        let mut extra = 0.0;
+        if n_samp >= DELOCALIZE_MIN_N && top2_energy_share(&col) > MAX_TOP2_ENERGY {
+            let mut mag: Vec<f64> = col.iter().map(|v| v.abs()).collect();
+            mag.sort_by(|a, b| b.total_cmp(a));
+            let cap = mag[2];
+            for v in &mut col {
+                *v = v.clamp(-cap, cap);
+            }
+            extra = col.iter().sum::<f64>() / n_samp as f64;
+            for v in &mut col {
+                *v -= extra;
+            }
+        }
+        shift[col_idx] = mean + extra;
+        for (row, v) in latent.iter_mut().zip(col) {
+            row[col_idx] = v;
+        }
+    }
+    for (bi, di) in bias.iter_mut().zip(decoder) {
+        *bi += dot(di, &shift);
+    }
+}
+
+/// Per sample `h_j` given `D, b, rho`; then re-centre `H` into `b`.
 fn update_latent(m: &mut Model, c: &JunctionCounts) {
     let q = m.h.first().map_or(0, Vec::len);
     let model = &*m;
-    let h: Vec<Vec<f64>> = (0..model.h.len())
+    let mut h: Vec<Vec<f64>> = (0..model.h.len())
         .into_par_iter()
         .map(|s| {
             let obs: Vec<BbObs<'_>> = (0..c.k.len())
@@ -234,16 +342,8 @@ fn update_latent(m: &mut Model, c: &JunctionCounts) {
             beta
         })
         .collect();
-    let mean: Vec<f64> = (0..q)
-        .map(|c| h.iter().map(|r| r[c]).sum::<f64>() / h.len() as f64)
-        .collect();
-    m.h = h
-        .into_iter()
-        .map(|r| r.iter().zip(&mean).map(|(v, c)| v - c).collect())
-        .collect();
-    for (b, d) in m.b.iter_mut().zip(&m.d) {
-        *b += dot(d, &mean);
-    }
+    centre_and_delocalize(&mut h, &m.d, &mut m.b);
+    m.h = h;
 }
 
 /// Minimiser of `f` on `[lo, hi]` by golden-section search.
@@ -273,11 +373,9 @@ pub(crate) fn golden_min(lo: f64, hi: f64, func: impl Fn(f64) -> f64) -> f64 {
 fn bb_nll(cells: &[(f64, f64, f64)], ln_rho: f64) -> f64 {
     let rho = fmath::exp(ln_rho);
     let t = (1.0 - rho) / rho;
-    let lg_t = ln_gamma(t);
-    -cells
-        .iter()
-        .map(|&(k, n, mu)| bb_mu_ll(k, n, mu, t) + lg_t - ln_gamma(n + t))
-        .sum::<f64>()
+    let mut sum = -0.0; // the identity `Iterator::sum` starts from
+    bb_cell_lls(cells, t, |ll| sum += ll);
+    -sum
 }
 
 /// Constant `sum ln C(n, k)` over covered samples of one junction, so total loss is true NLL.
@@ -285,7 +383,10 @@ fn junction_ln_choose_sum(k: &[f64], n: &[f64]) -> f64 {
     k.iter()
         .zip(n)
         .filter(|(_, n)| **n > 0.0)
-        .map(|(&k, &n)| ln_gamma(n + 1.0) - ln_gamma(k + 1.0) - ln_gamma((n - k).max(0.0) + 1.0))
+        .map(|(&k, &n)| {
+            let k = k.clamp(0.0, n);
+            ln_gamma(n + 1.0) - ln_gamma(k + 1.0) - ln_gamma((n - k).max(0.0) + 1.0)
+        })
         .sum()
 }
 
@@ -302,7 +403,7 @@ fn update_rho(m: &mut Model, c: &JunctionCounts, ln_c: &[f64]) -> f64 {
                 cells.extend(
                     (0..model.h.len())
                         .filter(|&s| c.n[i][s] > 0.0)
-                        .map(|s| (c.k[i][s], c.n[i][s], model.mu(i, s))),
+                        .map(|s| (c.k[i][s].clamp(0.0, c.n[i][s]), c.n[i][s], model.mu(i, s))),
                 );
                 let ln_rho = golden_min(lo, hi, |r| bb_nll(cells, r));
                 let rho = fmath::exp(ln_rho);
@@ -320,39 +421,49 @@ fn update_rho(m: &mut Model, c: &JunctionCounts, ln_c: &[f64]) -> f64 {
 pub fn fit_bb_autoencoder(c: &JunctionCounts, q: usize) -> BbAeFit {
     let n = c.n.first().map_or(0, Vec::len);
     let q = effective_q(q, n);
-    let (xc, bias) = centred_logit(c);
-    let (latent, decoder) = pca_init(&xc, n, q);
+    if n == 0 || c.k.is_empty() {
+        return BbAeFit {
+            latent: vec![vec![0.0; q]; n],
+            decoder: vec![vec![0.0; q]; c.k.len()],
+            bias: vec![0.0; c.k.len()],
+            rho: vec![RHO.0; c.k.len()],
+            rounds: 0,
+        };
+    }
+    let fit_c = cap_fitting_depths(c);
+    let (xc, bias) = centred_logit(&fit_c);
+    let (latent, decoder) = pca_init_delocalized(&xc, n, q);
     drop(xc);
-    let ln_c: Vec<f64> =
-        c.k.par_iter()
-            .zip(&c.n)
-            .map(|(k, n)| junction_ln_choose_sum(k, n))
-            .collect();
+    let ln_c: Vec<f64> = fit_c
+        .k
+        .par_iter()
+        .zip(&fit_c.n)
+        .map(|(k, n)| junction_ln_choose_sum(k, n))
+        .collect();
     let mut m = Model {
         h: latent,
         d: decoder,
         b: bias,
-        t: vec![99.0; c.k.len()],
+        t: vec![99.0; fit_c.k.len()],
     };
-    let (mut prev, mut rounds) = (update_rho(&mut m, c, &ln_c), 0);
+    let (mut prev, mut rounds) = (update_rho(&mut m, &fit_c, &ln_c), 0);
     while rounds < ROUNDS {
         rounds += 1;
-        update_decoder(&mut m, c);
-        update_latent(&mut m, c);
-        let loss = update_rho(&mut m, c, &ln_c);
+        update_decoder(&mut m, &fit_c);
+        update_latent(&mut m, &fit_c);
+        let loss = update_rho(&mut m, &fit_c, &ln_c);
         let done = (prev - loss).abs() <= TOL * loss.abs().max(1.0);
         prev = loss;
         if done {
             break;
         }
     }
-    let mu = (0..c.k.len())
-        .map(|i| (0..n).map(|s| m.mu(i, s)).collect())
-        .collect();
     BbAeFit {
-        mu,
         rho: m.t.iter().map(|t| 1.0 / (1.0 + t)).collect(),
         rounds,
+        latent: m.h,
+        decoder: m.d,
+        bias: m.b,
     }
 }
 
@@ -394,8 +505,10 @@ pub fn inject_splice_outliers(
     clippy::cast_sign_loss,
     reason = "counts are non-negative integers below u32::MAX"
 )]
-fn cell_p(k: f64, n: f64, mu: f64, rho: f64) -> f64 {
-    exact_beta_binomial_two_sided_p(k as u32, n as u32, mu, rho)
+pub(crate) fn cell_p(k: f64, n: f64, mu: f64, rho: f64) -> f64 {
+    let n_u = n.max(0.0) as u32;
+    let k_u = (k.clamp(0.0, n.max(0.0)) as u32).min(n_u);
+    exact_beta_binomial_two_sided_p(k_u, n_u, mu, rho)
 }
 
 fn injected_auprc(inj: &JunctionCounts, hit: &[Vec<bool>], min_n: f64, q: usize) -> f64 {
@@ -407,7 +520,7 @@ fn injected_auprc(inj: &JunctionCounts, hit: &[Vec<bool>], min_n: f64, q: usize)
             (0..hit.len())
                 .filter(move |&s| inj.n[i][s] >= min_n)
                 .map(move |s| {
-                    let p = cell_p(inj.k[i][s], inj.n[i][s], fit.mu[i][s], fit.rho[i]);
+                    let p = cell_p(inj.k[i][s], inj.n[i][s], fit.mu(i, s), fit.rho[i]);
                     (p, hit[s])
                 })
         })
@@ -420,7 +533,8 @@ fn injected_auprc(inj: &JunctionCounts, hit: &[Vec<bool>], min_n: f64, q: usize)
 #[must_use]
 pub fn select_splice_latent_q(c: &JunctionCounts, min_n: f64) -> LatentQChoice {
     let n = c.n.first().map_or(0, Vec::len);
-    let gd_rank = gavish_donoho_rank_centred(&centred_logit(c).0, n);
+    let capped = cap_fitting_depths(c);
+    let gd_rank = gavish_donoho_rank_centred(&centred_logit(&capped).0, n);
     let hi = MAX_Q.min(n.saturating_sub(2)).max(1);
     let step = c.k.len().div_ceil(SEARCH_GENES).max(1);
     let sub = JunctionCounts {
@@ -447,245 +561,6 @@ pub fn select_splice_latent_q(c: &JunctionCounts, min_n: f64) -> LatentQChoice {
     choice
 }
 
-/// FRASER 2.0 expression filter (module docs).
-fn keep_junction(k: &[f64], n: &[f64]) -> bool {
-    let mut sorted = n.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let q25 = sorted.get(sorted.len().saturating_sub(1) >> 2).copied();
-    k.iter().any(|&v| v >= MIN_SPLIT_ONE) && q25.is_some_and(|v| v >= MIN_Q25_DENOM)
-}
-
-type Gathered = (Vec<usize>, JunctionCounts);
-
-/// Dense `(k, n)` of every junction passing the filter, with its CSR junction index.
-fn gather(
-    rows: &[Vec<Fraser2JaccardRow>],
-    csr: &CohortSpliceCsr,
-    cfg: &Fraser2OutlierConfig,
-) -> Gathered {
-    let all = Fraser2OutlierConfig {
-        min_coverage: 0,
-        ..*cfg
-    };
-    let n_samples = rows.len();
-    let q25_idx = n_samples.saturating_sub(1) >> 2;
-    let min_cov_n = n_samples.saturating_sub(q25_idx);
-    let dense: Vec<Option<(Vec<f64>, Vec<f64>)>> = (0..csr.junctions.keys.len())
-        .into_par_iter()
-        .map_init(Vec::new, |obs, idx| {
-            collect_active_samples_for_junction((rows, csr), idx, &all, (0, usize::MAX), obs);
-            // Pre-filter before allocating dense rows: >q25_idx missing samples forces q25 == 0.
-            if obs.len() < min_cov_n
-                || !obs
-                    .iter()
-                    .any(|&(_, row, denom)| f64::from(row.split_count.min(denom)) >= MIN_SPLIT_ONE)
-            {
-                return None;
-            }
-            let (mut k, mut n) = (vec![0.0; n_samples], vec![0.0; n_samples]);
-            for &(s, row, denom) in obs.iter() {
-                (k[s], n[s]) = (f64::from(row.split_count.min(denom)), f64::from(denom));
-            }
-            keep_junction(&k, &n).then_some((k, n))
-        })
-        .collect();
-    let mut out = (Vec::new(), JunctionCounts::default());
-    for (idx, cell) in dense.into_iter().enumerate() {
-        if let Some((k, n)) = cell {
-            out.0.push(idx);
-            out.1.k.push(k);
-            out.1.n.push(n);
-        }
-    }
-    out
-}
-
-/// Batch size of reported samples evaluated and FDR-adjusted together (`#377`): bounds peak cell
-/// buffer RAM to `<= BB_AE_SAMPLE_BATCH` samples instead of materializing all `J x N` cells at once.
-const BB_AE_SAMPLE_BATCH: usize = 8;
-
-/// Fitted `bb-ae` cohort model ready to stream per-sample FDR-adjusted cells (`#377`).
-#[derive(Debug)]
-pub struct PreparedBbAe<'a> {
-    rows: &'a [Vec<Fraser2JaccardRow>],
-    csr: CohortSpliceCsr,
-    keys: Vec<usize>,
-    fit: Option<BbAeFit>,
-    pub q: usize,
-    pub q_choice: Option<LatentQChoice>,
-    pub junctions: usize,
-    pub rounds: usize,
-}
-
-impl PreparedBbAe<'_> {
-    /// Evaluate and FDR-adjust reported samples `0..n_reported` in small batches, calling
-    /// `on_sample(sample_idx, cells)` in ascending `sample_idx` order. Returns total tested cells.
-    pub fn stream_samples<E>(
-        &self,
-        cfg: &Fraser2OutlierConfig,
-        method: FdrMethod,
-        n_reported: usize,
-        mut on_sample: impl FnMut(usize, &[Fraser2CohortOutlier]) -> Result<(), E>,
-    ) -> Result<usize, E> {
-        let Some(fit) = &self.fit else {
-            return Ok(0);
-        };
-        let mut total = 0usize;
-        for s_lo in (0..n_reported).step_by(BB_AE_SAMPLE_BATCH) {
-            let s_hi = (s_lo + BB_AE_SAMPLE_BATCH).min(n_reported);
-            let mut batch =
-                test_cells_range(self.rows, &self.csr, cfg, (&self.keys, fit), (s_lo, s_hi));
-            adjust_per_sample(&mut batch, method);
-            total += batch.len();
-            for block in batch.chunk_by(|a, b| a.sample_idx == b.sample_idx) {
-                on_sample(block[0].sample_idx, block)?;
-            }
-        }
-        Ok(total)
-    }
-}
-
-/// Tested cells (`n >= min_coverage`) of reported samples in `s_lo..s_hi` against the fit.
-fn test_cells_range(
-    rows: &[Vec<Fraser2JaccardRow>],
-    csr: &CohortSpliceCsr,
-    cfg: &Fraser2OutlierConfig,
-    (keys, fit): (&[usize], &BbAeFit),
-    range: (usize, usize),
-) -> Vec<Fraser2CohortOutlier> {
-    (keys.par_iter().zip(&fit.mu).zip(&fit.rho))
-        .flat_map_iter(|((&idx, mu), &rho)| {
-            let mut obs = Vec::new();
-            collect_active_samples_for_junction((rows, csr), idx, cfg, range, &mut obs);
-            obs.into_iter().map(move |(sample_idx, row, total_denom)| {
-                let (m, d) = (mu[sample_idx], f64::from(total_denom));
-                // the model's k / n scale (the file `jaccard` has a pseudocount at zero splits)
-                let delta = f64::from(row.split_count.min(total_denom)) / d - m;
-                let sd = (m * (1.0 - m) * (1.0 + (d - 1.0) * rho) / d).sqrt();
-                let k = row.split_count.min(total_denom);
-                Fraser2CohortOutlier {
-                    sample_idx,
-                    row,
-                    total_denom,
-                    cohort_mean_jaccard: m,
-                    delta_jaccard: delta,
-                    z_score: delta / sd.max(1e-9),
-                    p_value: exact_beta_binomial_two_sided_p(k, total_denom, m, rho),
-                    padj_fdr: 1.0,
-                }
-            })
-        })
-        .collect()
-}
-
-/// Sort by (sample, `p`, junction) and set `padj` within each sample.
-fn adjust_per_sample(cells: &mut [Fraser2CohortOutlier], method: FdrMethod) {
-    cells.par_sort_unstable_by(|a, b| {
-        (a.sample_idx.cmp(&b.sample_idx))
-            .then(a.p_value.total_cmp(&b.p_value))
-            .then(a.row.key.cmp(&b.row.key))
-    });
-    for block in cells.chunk_by_mut(|a, b| a.sample_idx == b.sample_idx) {
-        let p: Vec<f64> = block.iter().map(|c| c.p_value).collect();
-        let padj = match method {
-            FdrMethod::Bh => benjamini_hochberg_fdr(&p),
-            FdrMethod::By => benjamini_yekutieli_fdr(&p),
-        };
-        for (c, q) in block.iter_mut().zip(padj) {
-            c.padj_fdr = q;
-        }
-    }
-}
-
-/// Fit the `bb-ae` model without materializing all `J x N` cells yet (`#377`).
-#[must_use]
-pub fn prepare_bb_ae<'a>(
-    rows: &'a [Vec<Fraser2JaccardRow>],
-    cfg: &Fraser2OutlierConfig,
-    ae: &SpliceAeConfig,
-) -> PreparedBbAe<'a> {
-    let csr = build_cohort_csr(rows);
-    let (keys, counts) = gather(rows, &csr, cfg);
-    let min_n = f64::from(cfg.min_coverage);
-    let q_choice = (ae.latent_q.is_none() && !keys.is_empty() && rows.len() >= 4)
-        .then(|| select_splice_latent_q(&counts, min_n));
-    let q = effective_q(
-        ae.latent_q
-            .or_else(|| q_choice.as_ref().map(|c| c.q))
-            .unwrap_or(1),
-        rows.len(),
-    );
-    let junctions = keys.len();
-    let fit = (!keys.is_empty() && rows.len() >= 4).then(|| fit_bb_autoencoder(&counts, q));
-    let rounds = fit.as_ref().map_or(0, |f| f.rounds);
-    PreparedBbAe {
-        rows,
-        csr,
-        keys,
-        fit,
-        q,
-        q_choice,
-        junctions,
-        rounds,
-    }
-}
-
-/// Run the `bb-ae` screen over the cohort (reported samples first, `n_reported` of them).
-#[must_use]
-pub fn screen_bb_ae(
-    rows: &[Vec<Fraser2JaccardRow>],
-    cfg: &Fraser2OutlierConfig,
-    ae: &SpliceAeConfig,
-    n_reported: usize,
-) -> SpliceAeResult {
-    let prep = prepare_bb_ae(rows, cfg, ae);
-    let mut cells = Vec::new();
-    let _ =
-        prep.stream_samples::<core::convert::Infallible>(cfg, ae.fdr_method, n_reported, |_, s| {
-            cells.extend_from_slice(s);
-            Ok(())
-        });
-    SpliceAeResult {
-        cells,
-        q: prep.q,
-        q_choice: prep.q_choice,
-        junctions: prep.junctions,
-        rounds: prep.rounds,
-    }
-}
-
 #[cfg(test)]
 #[path = "splicing_ae_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-mod exact_nll_tests {
-    use super::*;
-    use crate::stats::beta_binomial_log_pmf;
-
-    #[test]
-    fn update_rho_returns_exact_beta_binomial_nll() {
-        let c = JunctionCounts {
-            k: vec![vec![50.0, 48.0, 52.0, 45.0, 55.0]],
-            n: vec![vec![100.0, 100.0, 100.0, 100.0, 100.0]],
-        };
-        let ln_c = vec![junction_ln_choose_sum(&c.k[0], &c.n[0])];
-        let mut m = Model {
-            h: vec![vec![0.0]; 5],
-            d: vec![vec![0.0]],
-            b: vec![0.0],
-            t: vec![99.0],
-        };
-        let loss = update_rho(&mut m, &c, &ln_c);
-        let t = m.t[0];
-        let want: f64 = [50u32, 48, 52, 45, 55]
-            .into_iter()
-            .map(|k| -beta_binomial_log_pmf(k, 100, 0.5 * t, 0.5 * t))
-            .sum();
-        assert!((loss - want).abs() < 1e-9, "loss={loss} vs want={want}");
-        assert!(
-            loss < 25.0,
-            "true NLL must exclude ln C(100, 50) offset: {loss}"
-        );
-    }
-}
+pub(crate) mod tests;

@@ -1,11 +1,6 @@
 //! Multi-sample Intron-Jaccard Beta-Binomial Screen (implemented in `pulsar_core::splicing`, `#339`)
 //! and locus/junction comparator metrics (`#7`).
 
-pub use pulsar_core::quant::{
-    CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
-    compare_case_control_expression, compare_case_control_with_toxic_exons,
-    detect_toxic_exons_and_nmd,
-};
 pub use pulsar_core::splicing::{intron_jaccard_denom, recompute_cohort_beta_binomial};
 pub use pulsar_core::stats::exact_beta_binomial_two_sided_p;
 

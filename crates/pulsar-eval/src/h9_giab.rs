@@ -7,16 +7,16 @@ use std::process::Command;
 use pulsar_core::phasing::NativePhasingReport;
 use pulsar_io::error::IoError;
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-pub use crate::cohort_screen::{
-    INTRON_JACCARD_SCREEN_LABEL, exact_beta_binomial_two_sided_p, recompute_cohort_beta_binomial,
-};
-pub use crate::custom_bench::{
+pub use crate::callable_bed::{
     CallableRnaBed, build_callable_rna_bed, format_callable_bed, parse_bed_intervals,
     spans_to_bed_tuples,
 };
+pub use crate::cohort_screen::{
+    INTRON_JACCARD_SCREEN_LABEL, exact_beta_binomial_two_sided_p, recompute_cohort_beta_binomial,
+};
+use crate::ratio_f64;
 use crate::real_data::EvalError;
 
 /// Standard GA4GH / `hap.py` variant evaluation metrics for a single variant type and filter (`#6`).
@@ -98,126 +98,87 @@ pub struct GiabHg002TruthMetrics {
     pub asj_loci: usize,
 }
 
-fn to_pct(val: f64, num: usize, den: usize) -> f64 {
-    if val > 1.0 {
-        val
-    } else if val > 0.0 {
-        val * 100.0
-    } else if den > 0 {
-        #[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
-        {
-            (num as f64) * 100.0 / (den as f64)
+/// One data row of an oracle table; every accessor names its column, so a renamed one is an error.
+struct TableRow<'a> {
+    columns: &'a [&'a str],
+    cells: Vec<&'a str>,
+}
+
+impl<'a> TableRow<'a> {
+    fn text(&self, name: &str) -> Result<&'a str, EvalError> {
+        self.columns
+            .iter()
+            .position(|c| *c == name)
+            .and_then(|i| self.cells.get(i))
+            .map(|c| c.trim())
+            .ok_or_else(|| EvalError::MissingData(format!("oracle table has no `{name}` value")))
+    }
+
+    fn count(&self, name: &str) -> Result<usize, EvalError> {
+        let raw = self.text(name)?;
+        raw.parse()
+            .map_err(|_| EvalError::MissingData(format!("`{name}` is not a count: `{raw}`")))
+    }
+
+    /// Fraction in `0..=1` as percent. `hap.py` leaves undefined rates empty or `nan`: those are 0.
+    fn fraction_as_pct(&self, name: &str) -> Result<f64, EvalError> {
+        let raw = self.text(name)?;
+        if raw.is_empty() || raw.eq_ignore_ascii_case("nan") {
+            return Ok(0.0);
         }
-    } else {
-        0.0
+        raw.parse::<f64>()
+            .ok()
+            .filter(|v| (0.0..=1.0).contains(v))
+            .map(|v| v * 100.0)
+            .ok_or_else(|| EvalError::MissingData(format!("`{name}` is not a fraction: `{raw}`")))
     }
 }
 
-fn parse_happy_row<'a>(
-    cols: &[&'a str],
-    idx_map: &FxHashMap<&str, usize>,
-) -> Option<(&'a str, &'a str, GiabVariantMetrics)> {
-    let get = |name: &str, fallback: usize| -> &'a str {
-        idx_map
-            .get(name)
-            .copied()
-            .and_then(|i| cols.get(i).copied())
-            .or_else(|| cols.get(fallback).copied())
-            .unwrap_or("")
-            .trim()
-    };
-    let vtype = get("Type", 0);
-    let filt = get("Filter", 1);
-    if vtype.is_empty() || filt.is_empty() {
-        return None;
-    }
-    let tp = get("TRUTH.TP", 3).parse::<usize>().unwrap_or(0);
-    let fn_count = get("TRUTH.FN", 4).parse::<usize>().unwrap_or(0);
-    let fp = get("QUERY.FP", 6).parse::<usize>().unwrap_or(0);
-    let rec_raw = get("METRIC.Recall", 10).parse::<f64>().unwrap_or(0.0);
-    let prec_raw = get("METRIC.Precision", 11).parse::<f64>().unwrap_or(0.0);
-    let f1_raw = get("METRIC.F1_Score", 13).parse::<f64>().unwrap_or(0.0);
-    let precision_pct = to_pct(prec_raw, tp, tp + fp);
-    let recall_pct = to_pct(rec_raw, tp, tp + fn_count);
-    let f1_pct = if f1_raw > 1.0 {
-        f1_raw
-    } else if f1_raw > 0.0 {
-        f1_raw * 100.0
-    } else if precision_pct + recall_pct > 0.0 {
-        2.0 * precision_pct * recall_pct / (precision_pct + recall_pct)
-    } else {
-        0.0
-    };
-    Some((
-        vtype,
-        filt,
-        GiabVariantMetrics {
-            tp,
-            fp,
-            fn_count,
-            precision_pct,
-            recall_pct,
-            f1_pct,
-        },
-    ))
+fn parse_happy_row(row: &TableRow<'_>) -> Result<GiabVariantMetrics, EvalError> {
+    Ok(GiabVariantMetrics {
+        tp: row.count("TRUTH.TP")?,
+        fp: row.count("QUERY.FP")?,
+        fn_count: row.count("TRUTH.FN")?,
+        precision_pct: row.fraction_as_pct("METRIC.Precision")?,
+        recall_pct: row.fraction_as_pct("METRIC.Recall")?,
+        f1_pct: row.fraction_as_pct("METRIC.F1_Score")?,
+    })
 }
 
 /// Parse `hap.py --engine vcfeval` `.summary.csv` text into [`HappySummaryMetrics`] (`#6`).
 ///
 /// # Errors
-/// Returns [`EvalError`] if the CSV contains no valid `SNP` or `INDEL` summary rows.
+/// Returns [`EvalError`] if a column or value is missing or malformed, or if there is no `SNP,PASS` row.
 pub fn parse_happy_summary_csv(csv_text: &str) -> Result<HappySummaryMetrics, EvalError> {
+    let mut lines = csv_text.lines().filter(|l| !l.trim().is_empty());
+    let columns: Vec<&str> = lines
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .collect();
     let mut out = HappySummaryMetrics::default();
-    let mut idx_map: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut found_any = false;
-
-    for line in csv_text.lines() {
-        let s = line.trim();
-        if s.is_empty() || s.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = s.split(',').collect();
-        if cols
-            .first()
-            .is_some_and(|c| c.trim().eq_ignore_ascii_case("Type"))
-        {
-            for (i, &c) in cols.iter().enumerate() {
-                idx_map.insert(c.trim(), i);
-            }
-            continue;
-        }
-        let Some((vtype, filt, m)) = parse_happy_row(&cols, &idx_map) else {
-            continue;
+    let mut has_snp_pass = false;
+    for line in lines {
+        let row = TableRow {
+            columns: &columns,
+            cells: line.split(',').collect(),
         };
-        match (vtype, filt) {
+        let slot = match (row.text("Type")?, row.text("Filter")?) {
             ("SNP", "PASS") => {
-                out.snp_pass = m;
-                found_any = true;
+                has_snp_pass = true;
+                &mut out.snp_pass
             }
-            ("SNP", "ALL") => {
-                out.snp_all = m;
-                if out.snp_pass == GiabVariantMetrics::default() {
-                    out.snp_pass = m;
-                }
-                found_any = true;
-            }
-            ("INDEL", "PASS") => {
-                out.indel_pass = m;
-                found_any = true;
-            }
-            ("INDEL", "ALL") => {
-                out.indel_all = m;
-                if out.indel_pass == GiabVariantMetrics::default() {
-                    out.indel_pass = m;
-                }
-                found_any = true;
-            }
-            _ => {}
-        }
+            ("SNP", "ALL") => &mut out.snp_all,
+            ("INDEL", "PASS") => &mut out.indel_pass,
+            ("INDEL", "ALL") => &mut out.indel_all,
+            _ => continue,
+        };
+        *slot = parse_happy_row(&row)?;
     }
-    if !found_any {
+    if !has_snp_pass {
         return Err(EvalError::MissingData(
-            "no valid SNP/INDEL rows in hap.py summary CSV".to_owned(),
+            "no SNP,PASS row in hap.py summary CSV".to_owned(),
         ));
     }
     Ok(out)
@@ -315,74 +276,38 @@ pub fn run_happy_vcfeval(
     parse_happy_summary_csv(&txt).map(Some)
 }
 
-fn parse_switch_flip_count(raw: &str) -> usize {
-    if let Some((sw, fl)) = raw.split_once('/') {
-        sw.trim().parse::<usize>().unwrap_or(0) + fl.trim().parse::<usize>().unwrap_or(0)
-    } else {
-        raw.trim().parse::<usize>().unwrap_or(0)
-    }
+/// `all_switchflips` is written as `<switches>/<flips>`.
+fn switch_flip_count(row: &TableRow<'_>) -> Result<usize, EvalError> {
+    let raw = row.text("all_switchflips")?;
+    raw.split_once('/')
+        .and_then(|(s, f)| Some(s.trim().parse::<usize>().ok()? + f.trim().parse::<usize>().ok()?))
+        .ok_or_else(|| {
+            EvalError::MissingData(format!("`all_switchflips` is not `<n>/<n>`: `{raw}`"))
+        })
 }
 
-fn accumulate_whatshap_row(
-    cols: &[&str],
-    idx_map: &FxHashMap<&str, usize>,
-    out: &mut WhatshapCompareMetrics,
-) -> (f64, f64, f64) {
-    let get = |name: &str, fb: usize| -> &str {
-        idx_map
-            .get(name)
-            .copied()
-            .and_then(|i| cols.get(i).copied())
-            .or_else(|| cols.get(fb).copied())
-            .unwrap_or("")
-            .trim()
-    };
-    out.intersection_blocks += get("intersection_blocks", 6).parse::<usize>().unwrap_or(0);
-    out.covered_variants += get("covered_variants", 7).parse::<usize>().unwrap_or(0);
-    out.all_assessed_pairs += get("all_assessed_pairs", 8).parse::<usize>().unwrap_or(0);
-    out.switch_errors += get("switch_errors", 9).parse::<usize>().unwrap_or(0);
-    let switch_rate = get("switch_error_rate", 10).parse::<f64>().unwrap_or(0.0);
-    out.switch_flips += parse_switch_flip_count(get("switch_flips", 11));
-    let flip_rate = get("switch_flip_rate", 12).parse::<f64>().unwrap_or(0.0);
-    out.blockwise_hamming += get("blockwise_hamming", 13).parse::<usize>().unwrap_or(0);
-    let hamming_rate = get("blockwise_hamming_rate", 14)
-        .parse::<f64>()
-        .unwrap_or(0.0);
-    (switch_rate, flip_rate, hamming_rate)
-}
-
-/// Parse `whatshap compare --tsv-pairwise` output into [`WhatshapCompareMetrics`] (`#6`).
+/// Parse `whatshap compare --tsv-pairwise` output (one row per chromosome) into [`WhatshapCompareMetrics`] (`#6`).
+///
+/// Rates are computed from the summed counts: `whatshap` prints `nan` for chromosomes without phased pairs.
 ///
 /// # Errors
-/// Returns [`EvalError`] if no valid data rows are present.
-#[expect(clippy::cast_precision_loss, reason = "counts fit in f64")]
+/// Returns [`EvalError`] if a column or count is missing or malformed, or if there are no data rows.
 pub fn parse_whatshap_compare_tsv(tsv_text: &str) -> Result<WhatshapCompareMetrics, EvalError> {
-    let mut idx_map: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut out = WhatshapCompareMetrics::default();
-    let (mut rows, mut last_rates) = (0usize, (0.0_f64, 0.0_f64, 0.0_f64));
-
-    for line in tsv_text.lines() {
-        let s = line.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if let Some(hdr) = s.strip_prefix('#') {
-            for (i, col) in hdr.split('\t').enumerate() {
-                idx_map.insert(col.trim(), i);
-            }
-            continue;
-        }
-        let cols: Vec<&str> = s.split('\t').collect();
-        if cols
-            .first()
-            .is_some_and(|c| c.trim().eq_ignore_ascii_case("sample"))
-        {
-            for (i, col) in cols.iter().enumerate() {
-                idx_map.insert(col.trim(), i);
-            }
-            continue;
-        }
-        last_rates = accumulate_whatshap_row(&cols, &idx_map, &mut out);
+    let mut lines = tsv_text.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next().unwrap_or("").trim_start_matches('#');
+    let columns: Vec<&str> = header.split('\t').map(str::trim).collect();
+    let (mut out, mut rows) = (WhatshapCompareMetrics::default(), 0usize);
+    for line in lines {
+        let row = TableRow {
+            columns: &columns,
+            cells: line.split('\t').collect(),
+        };
+        out.intersection_blocks += row.count("intersection_blocks")?;
+        out.covered_variants += row.count("covered_variants")?;
+        out.all_assessed_pairs += row.count("all_assessed_pairs")?;
+        out.switch_errors += row.count("all_switches")?;
+        out.switch_flips += switch_flip_count(&row)?;
+        out.blockwise_hamming += row.count("blockwise_hamming")?;
         rows += 1;
     }
     if rows == 0 {
@@ -390,30 +315,9 @@ pub fn parse_whatshap_compare_tsv(tsv_text: &str) -> Result<WhatshapCompareMetri
             "no data rows in whatshap compare TSV".to_owned(),
         ));
     }
-    let (switch_rate_last, flip_rate_last, hamming_rate_last) = last_rates;
-    let pairs_f = out.all_assessed_pairs.max(1) as f64;
-    let cov_f = out.covered_variants.max(1) as f64;
-    out.switch_error_rate = if rows == 1 && switch_rate_last > 0.0 {
-        switch_rate_last
-    } else if out.all_assessed_pairs > 0 {
-        out.switch_errors as f64 / pairs_f
-    } else {
-        0.0
-    };
-    out.switch_flip_rate = if rows == 1 && flip_rate_last > 0.0 {
-        flip_rate_last
-    } else if out.all_assessed_pairs > 0 {
-        out.switch_flips as f64 / pairs_f
-    } else {
-        0.0
-    };
-    out.blockwise_hamming_rate = if rows == 1 && hamming_rate_last > 0.0 {
-        hamming_rate_last
-    } else if out.covered_variants > 0 {
-        out.blockwise_hamming as f64 / cov_f
-    } else {
-        0.0
-    };
+    out.switch_error_rate = ratio_f64(out.switch_errors, out.all_assessed_pairs);
+    out.switch_flip_rate = ratio_f64(out.switch_flips, out.all_assessed_pairs);
+    out.blockwise_hamming_rate = ratio_f64(out.blockwise_hamming, out.covered_variants);
     Ok(out)
 }
 
@@ -456,6 +360,14 @@ pub fn run_whatshap_compare(
 }
 
 const MIN_H9A_PRECISION_FLOOR_TP: usize = 500;
+/// Fewer phased pairs cannot show a switch error rate, so they cannot pass the gate.
+const MIN_H9A_ASSESSED_PAIRS: usize = 10;
+
+const fn phasing_gate(wh: &WhatshapCompareMetrics) -> bool {
+    wh.all_assessed_pairs >= MIN_H9A_ASSESSED_PAIRS
+        && wh.switch_error_rate <= 0.05
+        && wh.blockwise_hamming_rate <= 0.05
+}
 
 type OraclePair<'a> = (
     Option<&'a HappySummaryMetrics>,
@@ -488,8 +400,7 @@ pub fn evaluate_against_giab_truth(
     let gate_passed = verified
         && (snp_f1 >= 0.85
             || (snp.precision_pct >= 80.0 && snp.tp >= min_tp && snp.recall_pct >= 3.0))
-        && wh.switch_error_rate <= 0.05
-        && wh.blockwise_hamming_rate <= 0.05;
+        && phasing_gate(&wh);
     let called_germline_snps = [ph.germline_het_count, snp.tp + snp.fp][usize::from(verified)];
     // Dense MNPs (`delta_len == 0`) are not written to the VCF, so they are not called indels.
     let vcf_ind = ph.indels.iter().filter(|d| d.delta_len != 0).count();
@@ -585,7 +496,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn happy_and_whatshap_parsers_extract_exact_metrics() {
+    fn happy_parser_extracts_exact_metrics_and_rejects_bad_tables() {
         let happy_csv = "\
 Type,Filter,TRUTH.TOTAL,TRUTH.TP,TRUTH.FN,QUERY.TOTAL,QUERY.FP,QUERY.UNK,FP.gt,FP.al,METRIC.Recall,METRIC.Precision,METRIC.Frac_NA,METRIC.F1_Score
 INDEL,ALL,1200,840,360,1050,210,0,20,10,0.700000,0.800000,0.0,0.746667
@@ -602,8 +513,24 @@ SNP,PASS,11200,10192,1008,10600,408,0,30,5,0.910000,0.961509,0.0,0.935046
         assert!((happy.snp_pass.f1_pct - 93.504_6).abs() < 1e-3);
         assert_eq!(happy.indel_pass.tp, 810);
 
+        // Malformed or renamed columns, garbage values and a missing PASS row are errors, not zeros.
+        for bad in [
+            happy_csv.replace("TRUTH.TP", "TP"),
+            happy_csv.replace("10192", "n/a"),
+            happy_csv.replace("0.910000", "91.0"),
+            happy_csv.replace("SNP,PASS", "SNP,OTHER"),
+            String::new(),
+        ] {
+            assert!(parse_happy_summary_csv(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn whatshap_parser_extracts_exact_metrics_and_rejects_bad_tables() {
+        // Header as written by whatshap 2.8 (`results/B4_variants_phasing_ase_asj.md`).
         let whatshap_tsv = "\
-#sample\tchromosome\tdataset_name0\tdataset_name1\tfile_name0\tfile_name1\tintersection_blocks\tcovered_variants\tall_assessed_pairs\tswitch_errors\tswitch_error_rate\tswitch_flips\tswitch_flip_rate\tblockwise_hamming\tblockwise_hamming_rate
+#sample\tchromosome\tdataset_name0\tdataset_name1\tfile_name0\tfile_name1\tintersection_blocks\tcovered_variants\tall_assessed_pairs\tall_switches\tall_switch_rate\tall_switchflips\tall_switchflip_rate\tblockwise_hamming\tblockwise_hamming_rate
+HG002\tchr1\ttruth\tquery\tt.vcf\tq.vcf\t0\t0\t0\t0\tnan\t0/0\tnan\t0\tnan
 HG002\tchr22\ttruth\tquery\tt.vcf\tq.vcf\t42\t850\t800\t12\t0.0150\t8/2\t0.0125\t17\t0.0200
 ";
         let wh = parse_whatshap_compare_tsv(whatshap_tsv).unwrap_or_default();
@@ -611,7 +538,49 @@ HG002\tchr22\ttruth\tquery\tt.vcf\tq.vcf\t42\t850\t800\t12\t0.0150\t8/2\t0.0125\
         assert_eq!(wh.switch_errors, 12);
         assert!((wh.switch_error_rate - 0.015).abs() < 1e-6);
         assert_eq!(wh.switch_flips, 10);
+        assert!((wh.switch_flip_rate - 0.0125).abs() < 1e-6);
         assert!((wh.blockwise_hamming_rate - 0.02).abs() < 1e-6);
+        for bad in [
+            whatshap_tsv.replace("all_switches", "switches"),
+            whatshap_tsv.replace("\t800\t", "\tx\t"),
+            whatshap_tsv.replace("8/2", "8"),
+            whatshap_tsv.lines().take(1).collect(),
+        ] {
+            assert!(parse_whatshap_compare_tsv(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The committed `H9A` numbers pass; the same numbers with too few phased pairs must not.
+    #[test]
+    fn h9a_gate_needs_assessed_phase_pairs() {
+        let happy = HappySummaryMetrics {
+            snp_pass: GiabVariantMetrics {
+                tp: 20,
+                fp: 4,
+                fn_count: 624,
+                precision_pct: 83.333_3,
+                recall_pct: 3.105_6,
+                f1_pct: 5.988,
+            },
+            ..HappySummaryMetrics::default()
+        };
+        let gate = |all_assessed_pairs| {
+            let wh = WhatshapCompareMetrics {
+                all_assessed_pairs,
+                ..WhatshapCompareMetrics::default()
+            };
+            evaluate_against_giab_truth(
+                &NativePhasingReport::default(),
+                (Some(&happy), Some(&wh)),
+                (569_867, 0),
+                (3, 75_000, 75_000_000),
+                (0, 0, 1.0),
+            )
+            .gate_passed
+        };
+        assert!(gate(13));
+        assert!(!gate(9));
+        assert!(!gate(0));
     }
 
     #[test]

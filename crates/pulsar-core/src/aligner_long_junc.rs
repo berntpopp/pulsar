@@ -56,9 +56,14 @@ pub(crate) fn drop_unsupported_internal_exons(
     }
     let (mut spans, mut juncs): (Vec<AlignedSpan>, _) =
         (Vec::with_capacity(n), Vec::with_capacity(n));
+    let mut prev_k = 0usize;
     for k in (0..n).filter(|&k| keep(k)) {
         if let Some(prev) = spans.last().copied() {
-            let st = aln.junctions[k - 1].strand;
+            let st = if prev_k + 1 == k {
+                aln.junctions[k - 1].strand
+            } else {
+                classify_merged_intron_strand(chr, prev.end, aln.spans[k].start)
+            };
             juncs.push(CandidateJunction::new(
                 prev.end,
                 aln.spans[k].start,
@@ -67,10 +72,34 @@ pub(crate) fn drop_unsupported_internal_exons(
                 st,
             ));
         }
+        prev_k = k;
         spans.push(aln.spans[k]);
     }
     (aln.spans, aln.junctions) = (spans, juncs);
     true
+}
+
+fn classify_merged_intron_strand(chr: &IndexedChrom, d: u32, a: u32) -> SpliceStrand {
+    let lo = chr.annotated_donors.partition_point(|&(x, _, _)| x < d);
+    if let Some(&(_, _, st)) = chr.annotated_donors[lo..]
+        .iter()
+        .take_while(|&&(x, _, _)| x == d)
+        .find(|&&(_, acc, _)| acc == a)
+    {
+        return st;
+    }
+    let (du, au) = (d as usize, a as usize);
+    if du + 2 <= chr.ref_seq.len() && au >= 2 && au <= chr.ref_seq.len() {
+        classify_intron_motif(
+            chr.ref_seq[du],
+            chr.ref_seq[du + 1],
+            chr.ref_seq[au - 2],
+            chr.ref_seq[au - 1],
+        )
+        .0
+    } else {
+        SpliceStrand::Unknown
+    }
 }
 
 /// Per-span CIGAR statistics `(m_bases, q_bases, edits)` for terminal-exon hygiene (`#379`).
@@ -220,43 +249,136 @@ fn has_zero_m_terminal_span(cigar: &[u32]) -> bool {
     !first_has_m || !last_has_m
 }
 
-/// Snap every unannotated junction to the closest annotated intron within `SNAP_BP` (plus any `D` run
-/// flanking its `N`), re-align once, and keep the result only if the DP score does not drop.
+/// Snap each unannotated junction independently to the closest annotated intron within `SNAP_BP`
+/// (plus any `D` run flanking its `N`), keeping each snap only if the re-aligned DP score does not
+/// drop. Per-junction evaluation prevents a good snap from overwriting a true novel splice site.
 pub(crate) fn snap_junctions_to_annotation(
     chr: &IndexedChrom,
     oriented: &[u8],
     aln: &mut LongReadAlignment,
 ) -> bool {
-    let flank_dels = intron_flank_deletions(&aln.cigar);
     if aln.junctions.is_empty()
         || chr.annotated_donors.is_empty()
-        || flank_dels.len() != aln.junctions.len()
         || aln.spans.len() != aln.junctions.len() + 1
     {
         return false;
     }
-    let mut trial = aln.clone();
-    let mut changed = false;
-    for (k, &(dl, dr)) in flank_dels.iter().enumerate() {
-        let (d, a) = (trial.spans[k].end, trial.spans[k + 1].start);
-        let lim = (trial.spans[k].start, trial.spans[k + 1].end);
-        if let Some((d2, a2, st)) = nearest_annotated_intron(chr, (d, a), (dl, dr), lim) {
-            let (s0, e1) = lim;
-            resize_span(&mut trial.spans[k], s0, d2);
-            resize_span(&mut trial.spans[k + 1], a2, e1);
-            trial.junctions[k] = CandidateJunction::new(d2, a2, 0, 0, st);
+    let mut changed = replace_diverged_internal_exons(chr, oriented, aln);
+    let flank_dels = intron_flank_deletions(&aln.cigar);
+    if flank_dels.len() != aln.junctions.len() {
+        return changed;
+    }
+    let cands: Vec<(usize, SnapHit)> = flank_dels
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &(dl, dr))| {
+            let (d, a) = (aln.spans[k].end, aln.spans[k + 1].start);
+            let lim = (aln.spans[k].start, aln.spans[k + 1].end);
+            nearest_annotated_intron(chr, (d, a), (dl, dr), lim).map(|hit| (k, hit))
+        })
+        .collect();
+    for (k, (d2, a2, st)) in cands {
+        if k + 1 >= aln.spans.len() {
+            continue;
+        }
+        let (s0, e1) = (aln.spans[k].start, aln.spans[k + 1].end);
+        if d2 <= s0 || a2 >= e1 {
+            continue;
+        }
+        let mut trial = aln.clone();
+        resize_span(&mut trial.spans[k], s0, d2);
+        resize_span(&mut trial.spans[k + 1], a2, e1);
+        trial.junctions[k] = CandidateJunction::new(d2, a2, 0, 0, st);
+        populate_long_alignment_cigar(&chr.ref_seq, oriented, &mut trial);
+        if trial.dp_score >= aln.dp_score {
+            *aln = trial;
             changed = true;
         }
     }
-    if !changed {
+    changed
+}
+
+/// Replace an unannotated short (`<= 80 bp`) internal exon flanked by two unannotated introns with
+/// a matching annotated internal exon between the same flanking exons (`#410`).
+fn replace_diverged_internal_exons(
+    chr: &IndexedChrom,
+    oriented: &[u8],
+    aln: &mut LongReadAlignment,
+) -> bool {
+    let n = aln.spans.len();
+    if n < 3 || aln.junctions.len() + 1 != n || chr.annotated_donors.is_empty() {
         return false;
     }
-    populate_long_alignment_cigar(&chr.ref_seq, oriented, &mut trial);
-    let keep = trial.dp_score >= aln.dp_score;
-    if keep {
-        *aln = trial;
+    let mut changed = false;
+    for k in 1..n - 1 {
+        let sp = aln.spans[k];
+        let ex_len = sp.end.saturating_sub(sp.start);
+        let (jl, jr) = (aln.junctions[k - 1], aln.junctions[k]);
+        if ex_len > 80
+            || is_annotated_exon(chr, sp)
+            || is_annotated_intron(chr, jl.donor_pos, jl.acceptor_pos)
+            || is_annotated_intron(chr, jr.donor_pos, jr.acceptor_pos)
+        {
+            continue;
+        }
+        let (d_ref, a_ref) = (aln.spans[k - 1].end, aln.spans[k + 1].start);
+        if let Some(best) =
+            best_annotated_internal_replacement(chr, oriented, aln, k, (d_ref, a_ref))
+        {
+            *aln = best;
+            changed = true;
+        }
     }
-    keep
+    changed
+}
+
+fn best_annotated_internal_replacement(
+    chr: &IndexedChrom,
+    oriented: &[u8],
+    aln: &LongReadAlignment,
+    k: usize,
+    (d_ref, a_ref): (u32, u32),
+) -> Option<LongReadAlignment> {
+    let ex_len = aln.spans[k].end.saturating_sub(aln.spans[k].start);
+    let d_idx = chr
+        .annotated_donors
+        .partition_point(|&(d, _, _)| d < d_ref.saturating_sub(16));
+    let a_idx = chr
+        .annotated_acceptors
+        .partition_point(|&(a, _, _)| a < a_ref.saturating_sub(16));
+    let mut best: Option<LongReadAlignment> = None;
+    for &(d1, a1, st1) in chr.annotated_donors[d_idx..]
+        .iter()
+        .take_while(|&&(d, _, _)| d <= d_ref.saturating_add(16))
+    {
+        for &(a2, d2, st2) in chr.annotated_acceptors[a_idx..]
+            .iter()
+            .take_while(|&&(a, _, _)| a <= a_ref.saturating_add(16))
+        {
+            if d2 <= a1
+                || (d2 - a1).abs_diff(ex_len) > 16
+                || d1 <= aln.spans[k - 1].start
+                || a2 >= aln.spans[k + 1].end
+            {
+                continue;
+            }
+            let mut trial = aln.clone();
+            let (s0, e2) = (trial.spans[k - 1].start, trial.spans[k + 1].end);
+            resize_span(&mut trial.spans[k - 1], s0, d1);
+            trial.spans[k] = AlignedSpan::new(a1, d2, u16::try_from(d2 - a1).unwrap_or(u16::MAX));
+            resize_span(&mut trial.spans[k + 1], a2, e2);
+            trial.junctions[k - 1] = CandidateJunction::new(d1, a1, 0, 0, st1);
+            trial.junctions[k] = CandidateJunction::new(d2, a2, 0, 0, st2);
+            populate_long_alignment_cigar(&chr.ref_seq, oriented, &mut trial);
+            // Two annotated junctions carry +32 prior over two unannotated ones; +16 is conservative.
+            if trial.dp_score + 16 >= aln.dp_score
+                && best.as_ref().is_none_or(|b| trial.dp_score > b.dp_score)
+            {
+                best = Some(trial);
+            }
+        }
+    }
+    best
 }
 
 fn is_annotated_exon(chr: &IndexedChrom, sp: AlignedSpan) -> bool {
@@ -496,6 +618,68 @@ mod tests {
         assert_eq!(
             (chim.spans.len(), chim.junctions.len(), chim.q_end),
             (1, 0, 100)
+        );
+    }
+
+    #[test]
+    fn dropped_mini_exon_strand_per_junction_snap_and_near_start_offset() {
+        let (mut g, mut x) = (vec![b'A'; 5_000], 0x517c_c1b7_2722_0a95u64);
+        for b in &mut g {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = b"ACGT"[(x & 3) as usize];
+        }
+        for (p, m) in [
+            (1100, &b"GT"[..]),
+            (2498, b"AG"),
+            (2700, b"GTCAGT"),
+            (3498, b"AG"),
+        ] {
+            g[p..p + m.len()].copy_from_slice(m);
+        }
+        let st = SpliceStrand::Forward;
+        let chr = IndexedChrom {
+            ref_seq: g.clone(),
+            annotated_donors: vec![(1100, 2500, st), (2700, 3500, st)],
+            annotated_acceptors: vec![(2500, 1100, st), (3500, 2700, st)],
+            ..IndexedChrom::default()
+        };
+        let sp = AlignedSpan::new;
+        let jc = CandidateJunction::new;
+        let mut drop_aln = LongReadAlignment {
+            spans: vec![sp(1000, 1100, 100), sp(1800, 1808, 0), sp(2500, 2600, 100)],
+            junctions: vec![
+                jc(1100, 1800, 100, 0, st),
+                jc(1808, 2500, 0, 100, SpliceStrand::Unknown),
+            ],
+            cigar: [(100, 0), (700, 3), (8, 2), (692, 3), (100, 0)]
+                .map(|(l, o)| encode_cigar_op(l, o))
+                .to_vec(),
+            ..Default::default()
+        };
+        assert!(drop_unsupported_internal_exons(&chr, &mut drop_aln));
+        assert_eq!(drop_aln.junctions[0].strand, st);
+        let read = [&g[900..1100], &g[2500..2704], &g[3500..3700]].concat();
+        let mut snap = LongReadAlignment {
+            spans: vec![sp(900, 1106, 206), sp(2500, 2704, 204), sp(3500, 3700, 200)],
+            junctions: vec![jc(1106, 2500, 206, 204, st), jc(2704, 3500, 204, 200, st)],
+            q_end: u32::try_from(read.len()).unwrap_or(0),
+            ..Default::default()
+        };
+        populate_long_alignment_cigar(&chr.ref_seq, &read, &mut snap);
+        assert!(snap_junctions_to_annotation(&chr, &read, &mut snap));
+        let js: Vec<_> = snap
+            .junctions
+            .iter()
+            .map(|j| (j.donor_pos, j.acceptor_pos))
+            .collect();
+        assert_eq!(js, [(1100, 2500), (2704, 3500)]);
+        let _ = crate::aligner_long_chain::find_exon_a_end_q_offset(
+            &g[..30],
+            b"CCCCCCCCCCCCCCCC",
+            &sp(0, 14, 14),
+            14,
         );
     }
 }

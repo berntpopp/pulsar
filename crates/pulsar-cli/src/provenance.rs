@@ -3,7 +3,7 @@
 
 use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_io::partial_file::write_output;
+use pulsar_io::partial_file::{is_device_path, write_output};
 use pulsar_io::retry_io::RetryIo;
 use serde_json::{Value, json};
 use std::fs;
@@ -11,9 +11,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Return `(git_sha, git_dirty)` from the live repository or compile-time fallback.
+/// `(git_sha, git_dirty)` of the repository in the current directory, else of this build: for the
+/// guard on committed benchmark results only. A sidecar reports the build ([`collect_pulsar_meta`]).
 #[must_use]
 pub(crate) fn detect_git_state() -> (String, bool) {
     let runtime_sha = Command::new("git")
@@ -72,23 +73,29 @@ fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     }
 }
 
-/// `(canonical path, bytes, sha256, mtime it is valid up to)`; keyed by canonical path, so a
-/// sidecar's relative paths never match files in another cwd (#350).
+/// `(canonical path, bytes, sha256, mtime)`: valid only while the file has exactly that size and
+/// mtime; keyed by canonical path, so a sidecar's relative paths never match files in another cwd
+/// (#350).
 pub(crate) type DigestEntry = (PathBuf, u64, String, SystemTime);
 pub(crate) type ProvDigestCache = Vec<DigestEntry>;
+
+fn is_cached(e: &DigestEntry, canon: &Path, bytes: u64, mtime: SystemTime) -> bool {
+    e.0 == canon && (e.1, e.3) == (bytes, mtime)
+}
+
 /// Digests computed during the run: `(inputs, outputs)`.
 pub(crate) type PreDigests<'a> = (&'a [DigestEntry], &'a [DigestEntry]);
 
 /// Hash the regular-file `inputs` in the background on up to `workers` OS threads (not the Rayon
 /// pool, which is aligning), so the end-of-run sidecar re-hashes only files that changed since;
-/// this moves a multi-GB index / FASTQ digest off the critical path. `/dev` paths are never read.
+/// this moves a multi-GB index / FASTQ digest off the critical path. Devices and streams are never read.
 /// `None` if no thread could be started (everything is then hashed at the end, as before).
 pub(crate) fn spawn_input_digests(
     inputs: &[&Path],
     workers: usize,
 ) -> Option<std::thread::JoinHandle<ProvDigestCache>> {
     let mut paths: Vec<PathBuf> = Vec::with_capacity(inputs.len());
-    for p in inputs.iter().filter(|p| !p.starts_with("/dev")) {
+    for p in inputs.iter().filter(|p| !is_device_path(p)) {
         if !paths.iter().any(|q| q == p) {
             paths.push(p.to_path_buf());
         }
@@ -113,15 +120,6 @@ pub(crate) fn spawn_input_digests(
     std::thread::Builder::new().spawn(job).ok()
 }
 
-/// Keep in-run digest entries only while their file has exactly the size and mtime it was hashed
-/// at (a same-size replacement with an older mtime would pass the sidecar cache's `<=` check).
-pub(crate) fn still_valid(mut entries: ProvDigestCache) -> ProvDigestCache {
-    entries.retain(|(p, bytes, _, mtime)| {
-        fs::metadata(p).is_ok_and(|m| m.len() == *bytes && m.modified().ok() == Some(*mtime))
-    });
-    entries
-}
-
 /// Digest `(sha256, bytes)` of `path` computed while writing it, as a cache entry valid while the
 /// file keeps that size and its current mtime.
 pub(crate) fn written_digest_entry(
@@ -144,7 +142,7 @@ pub(crate) fn written_digest_entry(
 fn prehash_entry(path: &Path, cache: &[DigestEntry]) -> Option<DigestEntry> {
     let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
     let (mtime, canon) = (meta.modified().ok()?, fs::canonicalize(path).ok()?);
-    if (cache.iter()).any(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm) {
+    if (cache.iter()).any(|e| is_cached(e, &canon, meta.len(), mtime)) {
         return None;
     }
     let (sha, bytes) = fs::File::open(path)
@@ -158,9 +156,6 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
     let mut cache = Vec::new();
     for p in in_paths {
         let prov_p = Path::new(&format!("{}.prov.json", p.display())).to_path_buf();
-        let Some(prov_mtime) = fs::metadata(&prov_p).ok().and_then(|m| m.modified().ok()) else {
-            continue;
-        };
         let Some(val) = fs::read_to_string(&prov_p)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -171,7 +166,7 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
         // lack it, so their relative entries are skipped (re-hashed) rather than guessed.
         let cwd = Path::new(val["cwd"].as_str().unwrap_or_default());
         for key in ["inputs", "outputs"] {
-            for (path, bytes, sha) in val[key]
+            for (path, bytes, sha, mtime) in val[key]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -181,28 +176,37 @@ fn load_prov_digest_cache(in_paths: &[&Path]) -> ProvDigestCache {
                 if abs.is_absolute()
                     && let Ok(canon) = fs::canonicalize(&abs)
                 {
-                    cache.push((canon, bytes, sha.to_owned(), prov_mtime));
+                    cache.push((canon, bytes, sha.to_owned(), mtime));
                 }
             }
         }
         // `<p>.prov.json` lists `p` as its first output, but under the path its own run used
         // (e.g. relative `-o x.pidx`); without this, every align re-hashes the 10 GB index.
-        if let Some((path, bytes, sha)) = val["outputs"].get(0).and_then(prov_item)
+        if let Some((path, bytes, sha, mtime)) = val["outputs"].get(0).and_then(prov_item)
             && Path::new(path).file_name() == p.file_name()
             && let Ok(canon) = fs::canonicalize(p)
         {
-            cache.push((canon, bytes, sha.to_owned(), prov_mtime));
+            cache.push((canon, bytes, sha.to_owned(), mtime));
         }
     }
     cache
 }
 
-fn prov_item(item: &Value) -> Option<(&str, u64, &str)> {
+/// `(path, bytes, sha256, mtime)`; `None` for an entry of an older sidecar without `mtime_ns`,
+/// whose file may have been replaced since (it is hashed again).
+fn prov_item(item: &Value) -> Option<(&str, u64, &str, SystemTime)> {
     Some((
         item["path"].as_str()?,
         item["bytes"].as_u64()?,
         item["sha256"].as_str()?,
+        UNIX_EPOCH.checked_add(Duration::from_nanos(item["mtime_ns"].as_u64()?))?,
     ))
+}
+
+fn digest_json(path: &Path, sha: &str, bytes: u64, mtime: Option<SystemTime>) -> Value {
+    let since = mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let ns = since.and_then(|d| u64::try_from(d.as_nanos()).ok());
+    json!({ "path": path.display().to_string(), "sha256": sha, "bytes": bytes, "mtime_ns": ns })
 }
 
 #[expect(clippy::print_stderr, reason = "provenance digest I/O warning")]
@@ -220,14 +224,12 @@ fn digest_file(path: &Path, cache: &[DigestEntry]) -> Option<Value> {
     if !meta.file_type().is_file() {
         return None;
     }
-    let path_str = path.display().to_string();
-    if let Ok(mtime) = meta.modified()
+    let mtime = meta.modified().ok(); // before hashing, so a later change is noticed
+    if let Some(mtime) = mtime
         && let Ok(canon) = fs::canonicalize(path)
-        && let Some((_, bytes, sha, _)) = cache
-            .iter()
-            .find(|(p, b, _, pm)| *p == canon && *b == meta.len() && mtime <= *pm)
+        && let Some(e) = (cache.iter()).find(|e| is_cached(e, &canon, meta.len(), mtime))
     {
-        return Some(json!({ "path": path_str, "sha256": sha, "bytes": bytes }));
+        return Some(digest_json(path, &e.2, e.1, Some(mtime)));
     }
     let (sha256, bytes) = match fs::File::open(path)
         .map(RetryIo::new)
@@ -242,11 +244,7 @@ fn digest_file(path: &Path, cache: &[DigestEntry]) -> Option<Value> {
             return None;
         }
     };
-    Some(json!({
-        "path": path_str,
-        "sha256": sha256,
-        "bytes": bytes
-    }))
+    Some(digest_json(path, &sha256, bytes, mtime))
 }
 
 fn read_trimmed_or_unknown(path: &str) -> String {
@@ -300,7 +298,6 @@ fn collect_scheduler_meta() -> Value {
 }
 
 fn collect_pulsar_meta() -> Value {
-    let (git_sha, git_dirty) = detect_git_state();
     let binary_sha256 = std::env::current_exe()
         .ok()
         .and_then(|p| fs::File::open(p).ok())
@@ -309,8 +306,8 @@ fn collect_pulsar_meta() -> Value {
     let cargo_lock_sha256 = sha256_hex(include_bytes!("../../../Cargo.lock"));
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "git_sha": git_sha,
-        "git_dirty": git_dirty,
+        "git_sha": env!("PULSAR_GIT_SHA"), // of the build, not of the user's current directory
+        "git_dirty": env!("PULSAR_GIT_DIRTY") == "true",
         "cargo_lock_sha256": cargo_lock_sha256,
         "rustc_version": env!("PULSAR_RUSTC_VERSION"),
         "rustflags": env!("PULSAR_RUSTFLAGS"),
@@ -334,32 +331,12 @@ pub(crate) fn is_results_path(path: &Path) -> bool {
         .any(|c| c.as_os_str() == std::ffi::OsStr::new("results"))
 }
 
-/// Collect input file paths for a `pulsar bench` run (`#271`).
-pub(crate) fn collect_bench_inputs(
-    spec: &pulsar_eval::real_data::CustomGenomeBenchSpec,
-    long_fqs: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut inputs = vec![spec.fasta.clone()];
-    inputs.extend(
-        [&spec.gtf, &spec.vcf, &spec.prebuilt_pidx]
-            .into_iter()
-            .flatten()
-            .cloned(),
-    );
-    for (r1, r2) in &spec.fastq_pairs {
-        inputs.extend([r1.clone(), r2.clone()]);
-    }
-    inputs.extend(spec.fastq_singles.iter().cloned());
-    inputs.extend(long_fqs.iter().cloned());
-    inputs
-}
-
 /// Write `json_text` to `path` together with `.config.toml` and `.prov.json` sidecar files (`#271`).
 pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
     path: &Path,
     subcommand: &str,
     config: &PulsarConfig,
-    (started_unix, wall_s, json_text): (u64, f64, &str),
+    (run, json_text): ((u64, f64, i32), &str),
     io_paths: (&[PI], &[PO]),
 ) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -375,7 +352,7 @@ pub(crate) fn write_json_with_sidecars<PI: AsRef<Path>, PO: AsRef<Path>>(
         (io_paths.0, io_paths.1, (&[], &[])),
         subcommand,
         &resolved,
-        (started_unix, wall_s),
+        run,
     )
 }
 
@@ -391,7 +368,7 @@ pub(crate) fn write_smoke_json_with_sidecars(
         path,
         subcommand,
         config,
-        (current_unix_secs(), wall_s, json_text),
+        ((current_unix_secs(), wall_s, 0), json_text),
         (&[], &[]),
     )
 }
@@ -435,14 +412,15 @@ fn digest_inputs_and_outputs(
 
 /// Write `<out>.config.toml` and `<out>.prov.json` sidecar files hashing both `inputs` and `outputs`
 /// (`#271`); `pre` holds input and output digests already computed (see [`spawn_input_digests`]).
+/// The last argument is the start time, the wall time and the exit code of the run.
 pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>>(
     out_path: &Path,
     (input_list, extra_outputs, pre): (&[PI], &[PO], PreDigests<'_>),
     hypothesis_id: &str,
     cfg: &PulsarConfig,
-    (started_unix_s, wall_s): (u64, f64),
+    (started_unix_s, wall_s, exit_code): (u64, f64, i32),
 ) -> io::Result<()> {
-    if out_path.starts_with("/dev") {
+    if is_device_path(out_path) {
         return Ok(());
     }
     let cfg_toml = cfg.to_toml_string();
@@ -453,14 +431,14 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
     let mut in_paths: Vec<&Path> = Vec::with_capacity(input_list.len());
     for p in input_list {
         let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !in_paths.contains(&p_ref) {
+        if !is_device_path(p_ref) && !in_paths.contains(&p_ref) {
             in_paths.push(p_ref);
         }
     }
     let mut out_paths: Vec<&Path> = vec![out_path];
     for p in extra_outputs {
         let p_ref = p.as_ref();
-        if !p_ref.starts_with("/dev") && !out_paths.contains(&p_ref) {
+        if !is_device_path(p_ref) && !out_paths.contains(&p_ref) {
             out_paths.push(p_ref);
         }
     }
@@ -479,7 +457,7 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
         "wall_s": wall_s,
         "digest_s": digest_s,
         "max_rss_mb": pulsar_eval::h9_cohort::read_peak_rss_mib(),
-        "exit_code": 0,
+        "exit_code": exit_code,
         "command_line": args,
         "cwd": std::env::current_dir().ok().and_then(|d| d.to_str().map(str::to_owned)),
         "config_resolved": cfg_val,
@@ -499,6 +477,12 @@ pub(crate) fn write_provenance_sidecars_with_io<PI: AsRef<Path>, PO: AsRef<Path>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mtime_ns(p: &Path) -> io::Result<u64> {
+        let since = fs::metadata(p)?.modified()?.duration_since(UNIX_EPOCH);
+        let ns = since.map_err(io::Error::other)?.as_nanos();
+        u64::try_from(ns).map_err(io::Error::other)
+    }
 
     #[test]
     fn sha256_reader_matches_sha256_hex_across_chunk_boundaries() {
@@ -527,7 +511,7 @@ mod tests {
         fs::write(&out2, b"tsv_payload")?;
         let cfg = PulsarConfig::default();
         let io = (&[&inp1][..], &[&out2][..], (&[][..], &[][..]));
-        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25))?;
+        write_provenance_sidecars_with_io(&out1, io, "align", &cfg, (100, 0.25, 0))?;
         let prov: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("out1.sam.prov.json"))?)
                 .map_err(io::Error::other)?;
@@ -595,12 +579,21 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let idx = dir.join("x.pidx");
         fs::write(&idx, b"index")?;
-        let side = json!({ "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "cached" }] });
-        fs::write(dir.join("x.pidx.prov.json"), side.to_string())?;
-        let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(got.map(|v| v["sha256"].clone()), Some(json!("cached")));
-        Ok(())
+        let sha = |mtime_ns: Value| -> io::Result<Option<Value>> {
+            let out =
+                json!({ "path": "x.pidx", "bytes": 5, "sha256": "cached", "mtime_ns": mtime_ns });
+            let side = json!({ "outputs": [out] });
+            fs::write(dir.join("x.pidx.prov.json"), side.to_string())?;
+            let got = digest_file(&idx, &load_prov_digest_cache(&[idx.as_path()]));
+            Ok(got.map(|v| v["sha256"].clone()))
+        };
+        let (now, real) = (mtime_ns(&idx)?, Some(json!(sha256_hex(b"index"))));
+        assert_eq!(sha(json!(now))?, Some(json!("cached")));
+        // IO-7: a same-size file with an older mtime (`mv`, `cp -p`) is not the one hashed then;
+        // an older sidecar does not say which one it hashed.
+        assert_eq!(sha(json!(now + 1))?, real);
+        assert_eq!(sha(Value::Null)?, real);
+        fs::remove_dir_all(&dir)
     }
 
     /// #350: a foreign sidecar's relative `ref.fa` (written from dir A) must not supply the
@@ -615,8 +608,8 @@ mod tests {
         fs::write(a.join("ref.fa"), b">c\nACGT\n")?;
         fs::write(a.join("x.pidx"), b"index")?;
         let side = json!({
-            "inputs": [{ "path": "ref.fa", "bytes": 8, "sha256": "a-cached" }],
-            "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "idx" }]
+            "inputs": [{ "path": "ref.fa", "bytes": 8, "sha256": "a-cached", "mtime_ns": mtime_ns(&a.join("ref.fa"))? }],
+            "outputs": [{ "path": "x.pidx", "bytes": 5, "sha256": "idx", "mtime_ns": mtime_ns(&a.join("x.pidx"))? }]
         });
         fs::write(a.join("x.pidx.prov.json"), side.to_string())?;
         // Process-wide cwd change: safe only under nextest (one process per test), not `cargo test` threads.

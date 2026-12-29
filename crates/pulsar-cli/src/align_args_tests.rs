@@ -1,0 +1,139 @@
+use super::*;
+use crate::cmd_bench::parse_bench_args;
+
+#[test]
+fn env_switch_accepts_only_0_and_1() {
+    let mut v = true;
+    assert!(apply_env_switch("K", None, &mut v).is_ok() && v);
+    assert!(apply_env_switch("K", Some("0"), &mut v).is_ok() && !v);
+    assert!(apply_env_switch("K", Some("1"), &mut v).is_ok() && v);
+    for bad in ["false", "off", " 0", ""] {
+        let e = apply_env_switch("K", Some(bad), &mut v)
+            .err()
+            .unwrap_or_default();
+        assert!(e.contains("K must be 0 or 1"), "{bad:?}: {e}");
+        assert!(v, "a rejected value must not change the switch");
+    }
+}
+
+#[test]
+fn library_strand_flag_defaults_to_none_and_rejects_unknown_values() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let base = "--fasta r.fa --gtf g.gtf --single 1.fq --out-counts c.tsv";
+    let strand = |extra: &str| {
+        parse_align_args(&ws(&format!("{base} {extra}"))).map(|o| o.config.align.library_strand)
+    };
+    assert_eq!(strand(""), Ok(LibraryStrand::Unstranded));
+    assert_eq!(
+        strand("--library-strand reverse"),
+        Ok(LibraryStrand::Reverse)
+    );
+    assert!(strand("--library-strand 2").is_err());
+    let counts = |extra: &str| {
+        parse_align_args(&ws(&format!("{base} {extra}"))).map(|o| {
+            let a = o.config.align;
+            (a.count_drop_ambiguous, a.count_unique_only)
+        })
+    };
+    assert_eq!(counts(""), Ok((false, false)));
+    let both = "--count-ambiguous drop --count-multimappers unique";
+    assert_eq!(counts(both), Ok((true, true)));
+    let defaults = "--count-ambiguous assign --count-multimappers all";
+    assert_eq!(counts(defaults), Ok((false, false)));
+    assert!(counts("--count-ambiguous unique").is_err());
+    assert!(counts("--count-multimappers drop").is_err());
+}
+
+#[test]
+fn ase_flags_default_off_and_parse() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let base = "--fasta r.fa --gtf g.gtf --single 1.fq --out-counts c.tsv";
+    let ase = |extra: &str| {
+        parse_align_args(&ws(&format!("{base} {extra}"))).map(|o| {
+            (
+                o.config.align.ase_overlap_all,
+                o.config.align.ase_from_calls,
+            )
+        })
+    };
+    assert_eq!(ase(""), Ok((false, false)));
+    assert_eq!(ase("--ase-overlap all --ase-from-calls"), Ok((true, true)));
+    assert_eq!(ase("--ase-overlap best"), Ok((false, false)));
+    assert!(ase("--ase-overlap any").is_err());
+}
+
+#[test]
+fn align_arg_validation_rejects_mismatched_mode_output_flags() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    for bad_align in [
+        "--fasta r.fa --pair 1.fq 2.fq --out-phased-vcf p.vcf",
+        "--fasta r.fa --single 1.fq --out-phased-vcf p.vcf",
+        "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
+        "--fasta r.fa --long l.fq --fusion-min-reads 2",
+        "--fasta r.fa --long l.fq --out-fusions f.tsv --fusion-min-reads 0",
+        "--fasta r.fa --long l.fq --out-fraser f.tsv",
+        "--fasta r.fa --long l.fq --out-counts c.tsv",
+        "--fasta r.fa --long l.fq --out-bedgraph b.bg",
+        "--fasta r.fa --long l.fq --out-exon-counts e.tsv",
+        "--fasta r.fa --long l.fq --out-qc q.json",
+        "--fasta r.fa --single 1.fq --long l.fq -o a.sam",
+        "--fasta r.fa --pair 1.fq 2.fq --out-counts c.tsv",
+        "--fasta r.fa --single 1.fq --out-exon-counts e.tsv",
+        "--fasta r.fa --pair 1.fq 2.fq -o a.sam --out-sam b.sam",
+        "--fasta r.fa --pair 1.fq 2.fq --out-bam a.bam -o b.bam",
+        "--fasta r.fa --pair 1.fq 2.fq --rg @RG\\tID:rg1\\nSM:s1",
+    ] {
+        assert!(parse_align_args(&ws(bad_align)).is_err());
+    }
+    let t0_opts =
+        parse_align_args(&ws("--fasta r.fa --pair 1.fq 2.fq -t 0 --low-mem")).expect("t0 low-mem");
+    assert!(t0_opts.config.threads > 0 && t0_opts.low_mem);
+    let idx_opts =
+        parse_index_args(&ws("--fasta r.fa -t 4 --low-mem -o o.pidx")).expect("idx -t 4");
+    assert_eq!((idx_opts.threads, idx_opts.low_mem), (4, true));
+    let bench = parse_bench_args(&ws("--fasta r.fa --low-mem")).expect("bench --low-mem");
+    assert!(bench.run.low_mem);
+    for flag in [
+        "--out-sam",
+        "--out-bam",
+        "--out-cram",
+        "--out-fraser",
+        "--out-counts",
+        "--out-bedgraph",
+        "--out-exon-counts",
+        "--out-qc",
+        "--save-index",
+        "--vcf",
+    ] {
+        assert!(parse_bench_args(&ws(&format!("--fasta r.fa --long l.fq {flag} x"))).is_err());
+    }
+    for bad_bench in [
+        "--fasta r.fa --pair 1.fq 2.fq --long l.fq",
+        "--fasta r.fa --single 1.fq --long l.fq",
+        "--fasta r.fa --pair 1.fq 2.fq --out-phased-vcf p.vcf",
+        "--fasta r.fa --pair 1.fq 2.fq --out-asj a.tsv",
+    ] {
+        assert!(parse_bench_args(&ws(bad_bench)).is_err());
+    }
+}
+
+/// IO-P2: `/dev/shm` holds ordinary files, which get sidecars; streams get none.
+#[test]
+fn sidecars_belong_to_the_first_output_that_is_a_file() {
+    let main = |outs: &str| {
+        let args = format!("--fasta r.fa --single 1.fq {outs}");
+        let ws: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+        let opts = parse_align_args(&ws).ok()?;
+        opts.sidecar_output().map(Path::to_path_buf)
+    };
+    let shm = Path::new("/dev/shm/pulsar-no-such-dir/o.sam");
+    assert_eq!(
+        main("-o /dev/shm/pulsar-no-such-dir/o.sam").as_deref(),
+        Some(shm)
+    );
+    assert_eq!(sidecars(shm).len(), 2);
+    let q = main("-o /proc/self/fd/1 --out-qc q.json");
+    assert_eq!(q.as_deref(), Some(Path::new("q.json")));
+    assert_eq!(main("-o /dev/stdout"), None);
+    assert_eq!(sidecars(Path::new("/proc/self/fd/1")).len(), 0);
+}

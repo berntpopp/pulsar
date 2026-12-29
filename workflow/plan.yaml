@@ -6,8 +6,10 @@ master_seed: 42
 
 simulator:
   repo: "../pulsar-sim"
-  version: "v0.1.0"
-  config: "workflow/sim_chr22.toml"
+  # Amended 2026-12-22 (was v0.1.0): PULSAR v0.20+ `--out-fraser` tables are only scored correctly by
+  # pulsar-sim >= 0.2.1. The `config` key named workflow/sim_chr22.toml, which was never committed; the
+  # simulation parameters are those in scripts/cluster/run_b1_b2_b6.py. No suite or metric changed.
+  version: ">=0.2.1"
 
 execution:
   repeats: 3
@@ -15,6 +17,8 @@ execution:
   cache_states: ["cold", "warm"]
   slurm_node_constraint: "cpu"
   exclusive: true
+  # Holds STAR, hisat2, hisat2-build, minimap2 and pulsar-sim; override with --config or an absolute path.
+  tools_bin: "tools/bin"
 
 containers:
   star:

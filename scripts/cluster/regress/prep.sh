@@ -4,7 +4,7 @@
 #    pulsar-sim v0.2.1, seed 42
 #  - $G/in/q/<sample>_q<k>/R{1,2}.fq.gz: each of the 8 pilot SR samples split into 4 quarters by pair index
 #    (pair i -> quarter i mod 4), 32 samples, because splice-screen needs >= 25 samples
-#SBATCH -p short -c 8 --mem=16G -t 2:00:00 --exclude=hpc-node
+#SBATCH -p short -c 8 --mem=16G -t 2:00:00 --exclude=hpc-node,hpc-node
 set -euo pipefail
 G=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate} # inputs (stage.sh), unpurged
 P=$G/b7/pilot/sr/sim C=$G/b7/pilot/sr/sim/cohort

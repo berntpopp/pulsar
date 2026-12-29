@@ -3,14 +3,15 @@
 
 use std::fmt::Write;
 
-use pulsar_core::aligner::{IndexSnp, MateAlignment};
+use pulsar_core::aligner::{HOM_ALT_FLAG, IndexSnp, MateAlignment};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{AlignedSpan, Fraser2CohortOutlier, SpliceStrand};
+use pulsar_core::splicing::{Fraser2CohortOutlier, SpliceStrand};
 use serde::{Deserialize, Serialize};
 
 use crate::fasta::ContigView;
 pub use crate::fastq::{FastqPair, read_fastq_pairs};
+use crate::pidx_meta::split_section;
 
 /// `SHA-512` round constants from FIPS 180-4.
 #[rustfmt::skip]
@@ -163,13 +164,7 @@ pub fn split_sq_curies_meta(meta: &[u8]) -> (&[u8], Option<SqCurieRecords>) {
 }
 
 fn parse_sq_trailer(meta: &[u8]) -> Option<(&[u8], SqCurieRecords)> {
-    let (rest, magic) = meta.split_last_chunk::<8>()?;
-    if magic != PIDX_SQ_MAGIC {
-        return None;
-    }
-    let (rest, len) = rest.split_last_chunk::<8>()?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
-    let (head, mut sec) = rest.split_at_checked(rest.len().checked_sub(len)?)?;
+    let (head, mut sec) = split_section(meta, *PIDX_SQ_MAGIC)?;
     let mut out = Vec::new();
     while let Some((ln, tail)) = sec.split_first_chunk::<8>() {
         let (&n, tail) = tail.split_first()?;
@@ -229,35 +224,51 @@ pub fn normalize_vcf_allele(
     (pos_0b, r, a)
 }
 
-/// Extract the read-group identifier (`ID:<id>`) from an `@RG` line or tag specification.
+/// `--rg` as a header line: `@RG` and tab-separated tags. Accepts tabs, literal `\\t` or, when there
+/// are neither, spaces before each `XX:` tag (`ID:a SM:b DS:two words`), with or without `@RG`.
 #[must_use]
-pub fn extract_rg_id(read_group: &str) -> Option<String> {
-    read_group
-        .replace("\\t", "\t")
+pub fn normalize_rg_line(read_group: &str) -> String {
+    let mut line = read_group.trim().replace("\\t", "\t");
+    if !line.contains('\t') {
+        let is_tag = |w: &str| {
+            let b = w.as_bytes();
+            b.len() > 2
+                && b[0].is_ascii_alphabetic()
+                && b[1].is_ascii_alphanumeric()
+                && b[2] == b':'
+        };
+        let words = line.split(' ').filter(|w| !w.is_empty());
+        line = words.fold(String::new(), |mut out, w| {
+            if !out.is_empty() {
+                out.push(if is_tag(w) { '\t' } else { ' ' });
+            }
+            out + w
+        });
+    }
+    if !line.starts_with("@RG\t") {
+        line.insert_str(0, "@RG\t");
+    }
+    line
+}
+
+fn rg_tag(read_group: &str, tag: &str) -> Option<String> {
+    normalize_rg_line(read_group)
         .split('\t')
-        .find_map(|tok| tok.strip_prefix("ID:").map(str::trim))
-        .filter(|id| !id.is_empty())
+        .find_map(|tok| tok.strip_prefix(tag).map(str::trim))
+        .filter(|v| !v.is_empty())
         .map(str::to_owned)
 }
 
-/// Extract the sample name (`SM:<sample>`) from an `@RG` line or tag specification.
-///
-/// Accepts tab-delimited (`@RG\tID:S1\tSM:PROBAND_1`), literal-escaped (`ID:S1\tSM:PROBAND_1`),
-/// or space-delimited (`ID:S1 SM:PROBAND_1`) tag strings.
+/// The read-group identifier (`ID:<id>`) of an `@RG` line in any form of [`normalize_rg_line`].
+#[must_use]
+pub fn extract_rg_id(read_group: &str) -> Option<String> {
+    rg_tag(read_group, "ID:")
+}
+
+/// The sample name (`SM:<sample>`) of an `@RG` line in any form of [`normalize_rg_line`].
 #[must_use]
 pub fn extract_rg_sample(read_group: &str) -> Option<String> {
-    let norm = read_group.replace("\\t", "\t");
-    let from_tabs = norm
-        .split('\t')
-        .find_map(|tok| tok.strip_prefix("SM:").map(str::trim))
-        .filter(|sm| !sm.is_empty());
-    from_tabs
-        .or_else(|| {
-            norm.split_whitespace()
-                .find_map(|tok| tok.strip_prefix("SM:"))
-                .filter(|sm| !sm.is_empty())
-        })
-        .map(str::to_owned)
+    rg_tag(read_group, "SM:")
 }
 
 /// Format `GA4GH` `SAM` v1.6 header with optional `@RG` and single merged `@PG` line.
@@ -283,11 +294,8 @@ pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
             c.contig_seq().len()
         );
     }
-    if let Some(rg) = read_group.map(str::trim).filter(|s| !s.is_empty()) {
-        let norm = rg.replace("\\t", "\t");
-        let is_hdr = norm.starts_with("@RG\t");
-        let pfx = if is_hdr { "" } else { "@RG\t" };
-        let _ = writeln!(out, "{pfx}{norm}");
+    if let Some(rg) = read_group.filter(|s| !s.trim().is_empty()) {
+        let _ = writeln!(out, "{}", normalize_rg_line(rg));
     }
     match command_line.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cl) if cl.starts_with("@PG\t") => _ = writeln!(out, "{cl}"),
@@ -517,85 +525,27 @@ pub(crate) fn compute_pair_tlen(
     }
 }
 
-pub(crate) fn encode_mate_cigar_ops(m: &MateAlignment, read_len: u32) -> Vec<u32> {
-    let (s5, r_end) = (
-        u32::from(m.r_start).min(read_len),
-        u32::from(m.r_end_u16()).min(read_len),
+/// Append BAM `len << 4 | op` CIGAR words of a mate ([`MateAlignment::cigar_ops`]) into `out`.
+pub(crate) fn encode_mate_cigar_ops_into(m: &MateAlignment, read_len: u32, out: &mut Vec<u32>) {
+    out.clear();
+    let ops = m.cigar_ops(read_len);
+    out.extend(
+        ops.as_slice()
+            .iter()
+            .map(|&(op, n)| (n << 4) | u32::from(op)),
     );
-    if m.indel_delta != 0
-        && r_end > s5 + 2
-        && let Some(ops) = encode_indel_cigar_ops(m, read_len, s5, r_end)
-    {
-        return ops;
-    }
-    let spans = m.spans_slice();
-    let q_sum: u32 = spans.iter().map(|s| s.end.saturating_sub(s.start)).sum();
-    if spans.is_empty() || q_sum == 0 || s5 + q_sum > read_len {
-        return vec![read_len << 4];
-    }
-    let mut ops = Vec::with_capacity(spans.len() * 2 + 2);
-    if s5 > 0 {
-        ops.push((s5 << 4) | 4);
-    }
-    for (i, sp) in spans.iter().enumerate() {
-        push_cigar_gap(&mut ops, spans, i, m.junc_cnt > 0);
-        ops.push(sp.end.saturating_sub(sp.start) << 4);
-    }
-    if read_len > s5 + q_sum {
-        ops.push(((read_len - (s5 + q_sum)) << 4) | 4);
-    }
-    ops
-}
-
-fn push_cigar_gap(ops: &mut Vec<u32>, spans: &[AlignedSpan], i: usize, has_junc: bool) {
-    let gap = i
-        .checked_sub(1)
-        .map_or(0, |p| spans[i].start.saturating_sub(spans[p].end));
-    if gap > 0 {
-        ops.push((gap << 4) | if has_junc || gap > 4 { 3 } else { 2 });
-    }
-}
-
-fn encode_indel_cigar_ops(
-    m: &MateAlignment,
-    read_len: u32,
-    s5: u32,
-    r_end: u32,
-) -> Option<Vec<u32>> {
-    let spans = m.spans_slice();
-    if spans.is_empty() || r_end <= s5 + 2 {
-        return None;
-    }
-    let (indels, n_ind) = m.indels_u16();
-    let mut ops = Vec::with_capacity(spans.len() * 2 + n_ind * 2 + 2);
-    if s5 > 0 {
-        ops.push((s5 << 4) | 4);
-    }
-    let mut state = (s5, 0usize);
-    for (i, sp) in spans.iter().enumerate() {
-        push_cigar_gap(&mut ops, spans, i, m.junc_cnt > 0);
-        let info = (sp.end.saturating_sub(sp.start), r_end, i + 1 == spans.len());
-        push_span_indels(indels, n_ind, info, &mut state, &mut ops)?;
-    }
-    if state.1 < n_ind || state.0 != r_end {
-        return None;
-    }
-    if read_len > r_end {
-        ops.push(((read_len - r_end) << 4) | 4);
-    }
-    Some(ops)
 }
 
 fn push_mate_cigar(out: &mut String, m: &MateAlignment, read_len: usize) {
     let rl_u32 = u32::try_from(read_len).unwrap_or(0);
-    let ops = encode_mate_cigar_ops(m, rl_u32);
-    if ops.is_empty() {
+    let ops = m.cigar_ops(rl_u32);
+    if ops.as_slice().is_empty() {
         out.push('*');
         return;
     }
-    for op in ops {
-        let ch = char::from(b"MIDNSHP=X"[(op & 0xF).min(8) as usize]);
-        let _ = write!(out, "{}{ch}", op >> 4);
+    for &(op, n) in ops.as_slice() {
+        let ch = char::from(b"MIDNSHP=X"[usize::from(op).min(8)]);
+        let _ = write!(out, "{n}{ch}");
     }
 }
 
@@ -605,44 +555,6 @@ pub fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
     let mut s = String::with_capacity(16);
     push_mate_cigar(&mut s, m, read_len);
     s
-}
-
-pub(crate) fn push_span_indels(
-    indels: [(u16, i8); 2],
-    n_ind: usize,
-    span_info: (u32, u32, bool),
-    state: &mut (u32, usize),
-    ops: &mut Vec<u32>,
-) -> Option<()> {
-    let (mut ref_rem, r_end, is_last) = span_info;
-    while state.1 < n_ind {
-        let (r_pos, delta) = (u32::from(indels[state.1].0), indels[state.1].1);
-        let len = u32::from(delta.unsigned_abs());
-        let (ins, del) = if delta < 0 { (len, 0) } else { (0, len) };
-        let raw_m = r_pos.saturating_sub(state.0).max(1);
-        if !is_last && raw_m + del >= ref_rem {
-            break;
-        }
-        let max_m = r_end.saturating_sub(state.0 + ins + 1);
-        if max_m == 0 {
-            return None;
-        }
-        let m_len = raw_m.min(max_m);
-        ops.push(m_len << 4);
-        ops.push((len << 4) | if delta < 0 { 1 } else { 2 });
-        state.0 += m_len + ins;
-        ref_rem = ref_rem.saturating_sub(m_len + del);
-        state.1 += 1;
-    }
-    let tail_m = if is_last {
-        r_end.checked_sub(state.0)?
-    } else {
-        ref_rem
-    };
-    (tail_m > 0).then(|| {
-        ops.push(tail_m << 4);
-        state.0 += tail_m;
-    })
 }
 
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>) {
@@ -682,6 +594,8 @@ pub struct Fraser2SpliceRecord {
     pub acceptor_0b: u32,
     pub strand: char,
     pub n_split: u32,
+    #[serde(default)]
+    pub n_split_ambiguous: u32,
     pub u_nonsplit: u32,
     #[serde(default)]
     pub u_donor: u32,
@@ -727,7 +641,7 @@ fn find_nearest_vrs_variant<C: ContigView>(
     let seq = contig.contig_seq();
     let name = contig.contig_name();
     let ref_b = *seq.get(best.pos_0b as usize).unwrap_or(&b'N');
-    let alt_up = [best.alt_base.to_ascii_uppercase()];
+    let alt_up = [(best.alt_base & !HOM_ALT_FLAG).to_ascii_uppercase()];
     let (norm_pos, r_vec, a_vec) = normalize_vcf_allele(seq, best.pos_0b, &[ref_b], &alt_up);
     let ref_allele = String::from_utf8_lossy(&r_vec).into_owned();
     let alt_allele = String::from_utf8_lossy(&a_vec).into_owned();
@@ -795,6 +709,7 @@ pub fn build_fraser2_records<C: ContigView>(
                 acceptor_0b: key.acceptor_pos(),
                 strand,
                 n_split: o.row.split_count,
+                n_split_ambiguous: o.row.ambiguous_split,
                 u_nonsplit: o.row.unsplit_donor.saturating_add(o.row.unsplit_acceptor),
                 u_donor: o.row.unsplit_donor,
                 u_acceptor: o.row.unsplit_acceptor,
@@ -815,7 +730,7 @@ pub fn build_fraser2_records<C: ContigView>(
 #[must_use]
 pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
     let mut out = String::from(
-        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\n",
+        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous\n",
     );
     for r in records {
         let (vcf_id, vrs_sq) = r.nearest_variant.as_ref().map_or((".", "."), |v| {
@@ -826,10 +741,10 @@ pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
         let (ns, un, td) = (r.n_split, r.u_nonsplit, r.total_denom);
         let (jac, cm, dj) = (r.jaccard, r.cohort_mean_jaccard, r.delta_jaccard);
         let (zs, pv, fdr) = (r.z_score, r.p_value, r.padj_fdr);
-        let (ud, ua) = (r.u_donor, r.u_acceptor);
+        let (ud, ua, na) = (r.u_donor, r.u_acceptor, r.n_split_ambiguous);
         let _ = writeln!(
             out,
-            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}"
+            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}\t{na}"
         );
     }
     out
@@ -855,6 +770,17 @@ mod tests {
             Some("PROBAND_1")
         );
         assert_eq!(extract_rg_sample("ID:S1\tPL:ILLUMINA"), None);
+        // IO-14: the header, the `RG:Z` tags and the sample name read the space form alike.
+        let line = "@RG\tID:a\tSM:b\tDS:two words";
+        for form in [
+            line,
+            "ID:a SM:b DS:two words",
+            "@RG ID:a  SM:b DS:two words",
+        ] {
+            assert_eq!(normalize_rg_line(form), line, "{form}");
+            assert_eq!(extract_rg_id(form).as_deref(), Some("a"), "{form}");
+        }
+        assert_eq!(extract_rg_id("ID:a b\tSM:s").as_deref(), Some("a b"));
         assert_eq!(extract_rg_sample("ID:S1\tSM:   "), None);
     }
 
@@ -866,6 +792,7 @@ mod tests {
             row: Fraser2JaccardRow {
                 key,
                 split_count: 10,
+                ambiguous_split: 3,
                 h1_alt_count: 0,
                 h2_ref_count: 0,
                 donor_split_sum: 10,
@@ -893,9 +820,11 @@ mod tests {
         let tsv = format_fraser2_tsv(&recs);
         let mut lines = tsv.lines();
         let hdr = lines.next().unwrap_or_default();
-        assert!(hdr.ends_with("\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor"));
+        assert!(
+            hdr.ends_with("\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous")
+        );
         let row = lines.next().unwrap_or_default();
         assert!(row.starts_with("PROBAND_1\tchr1\t100\t200\t+\t10\t11\t21\t"));
-        assert!(row.ends_with("\t.\t.\t4\t7"));
+        assert!(row.ends_with("\t.\t.\t4\t7\t3"));
     }
 }

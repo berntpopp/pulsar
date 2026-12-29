@@ -37,7 +37,6 @@ pub const OPCODE_MASK: u64 = 0xFF00_0000;
 pub const OPCODE_EMPTY: u64 = 0xF000_0000;
 pub const OPCODE_CHAIN_BLOOM32: u64 = 0xF400_0000;
 pub const FULL_TAG_MASK: u64 = 0xFFFF_FFFC_0000_0000;
-pub const MCS_TAG_MASK: u64 = 0xFFFF_FF80_0000_0000;
 
 /// 64-bit multiplexed seed/control record inside a `PulsarHashBucket`.
 #[repr(transparent)]
@@ -126,8 +125,10 @@ impl PulsarHashRecord {
         ((self.0 >> 32) & 1) != 0
     }
 
+    /// Bit of `rec`'s tag in a chain record's Bloom word.
     #[inline]
-    const fn bloom_bit(self) -> u32 {
+    #[must_use]
+    pub const fn bloom_bit(self) -> u32 {
         ((self.0 >> 39) & 31) as u32
     }
 }
@@ -237,45 +238,25 @@ pub struct PulsarHashIndexView<'a> {
     pub overflow: &'a [PulsarHashBucket],
 }
 
-/// Owned 64-byte cache-line hash index.
-#[derive(Debug, Clone)]
-pub struct PulsarHashIndex {
-    pub primary: Vec<PulsarHashBucket>,
-    pub overflow: Vec<PulsarHashBucket>,
-}
-
-impl PulsarHashIndex {
-    /// Borrow as a zero-copy `PulsarHashIndexView`.
-    #[inline]
-    #[must_use]
-    pub fn as_view(&self) -> PulsarHashIndexView<'_> {
-        PulsarHashIndexView {
-            primary: &self.primary,
-            overflow: &self.overflow,
-        }
-    }
-}
-
 /// Pre-decoded seed lookup query for synchronous or coroutine-prefetched probing.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeQuery {
     pub hash: u64,
     pub query_tag_word: u64,
     pub bloom_bit: u8,
-    pub allow_mcs_fallback: bool,
 }
 
 impl ProbeQuery {
-    /// Build a `ProbeQuery` from a 64-bit syncmer hash and 5-bit `strobe2` tag.
+    /// Build a `ProbeQuery` from a 64-bit syncmer hash and 5-bit `strobe2` tag (`0` in every
+    /// seed the aligners write; the `.pidx` record layout keeps the field).
     #[inline]
     #[must_use]
-    pub const fn new(hash: u64, strobe2: u8, allow_mcs_fallback: bool) -> Self {
+    pub const fn new(hash: u64, strobe2: u8) -> Self {
         let tag25 = (hash >> 9) & 0x01FF_FFFF;
         Self {
             hash,
             query_tag_word: (tag25 << 39) | (((strobe2 & 31) as u64) << 34),
             bloom_bit: (tag25 & 31) as u8,
-            allow_mcs_fallback,
         }
     }
 
@@ -299,85 +280,17 @@ pub fn compute_num_buckets_log2(total_seeds: usize) -> u32 {
         .clamp(6, 28)
 }
 
-/// Fallibly build a 64B cache-line `PulsarHashIndex` from `(seed_hash, strobe2, flat_coord, is_rc)` tuples.
-pub fn try_build_hash_index(
-    seeds: &[(u64, u8, u32, bool)],
-    bucket_bits: u32,
-) -> Result<PulsarHashIndex, IndexLimitError> {
-    let (mask, local_bits, sharded) = hash_index_scatter_params(seeds.len(), bucket_bits);
-    finish_hash_index_from_slabs(
-        scatter_slice_slabs(seeds, mask, local_bits),
-        bucket_bits,
-        sharded,
-    )
-}
-
-/// Fallibly build a 64B cache-line `PulsarHashIndex` consuming per-contig seed chunks.
-pub fn try_build_hash_index_from_seed_chunks(
-    seed_chunks: Vec<Vec<(u64, u8, u32, bool)>>,
-    bucket_bits: u32,
-) -> Result<PulsarHashIndex, IndexLimitError> {
-    let total: usize = seed_chunks.iter().map(Vec::len).sum();
-    let (mask, local_bits, sharded) = hash_index_scatter_params(total, bucket_bits);
-    let mut slabs = Vec::new();
-    for chr_seeds in seed_chunks {
-        slabs.extend(scatter_slice_slabs(&chr_seeds, mask, local_bits));
-    }
-    finish_hash_index_from_slabs(slabs, bucket_bits, sharded)
-}
-
-fn scatter_slice_slabs(
-    seeds: &[(u64, u8, u32, bool)],
-    mask: usize,
-    local_bits: u32,
-) -> Vec<SeedShardSlab> {
-    if seeds.is_empty() {
-        return Vec::new();
-    }
-    let chunk_len = seeds
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1) * 2)
-        .max(16_384);
-    seeds
-        .par_chunks(chunk_len)
-        .map(|chunk| scatter_seed_chunk(chunk, mask, local_bits))
-        .collect()
-}
-
-/// Build a 64B cache-line `PulsarHashIndex` consuming per-contig seed chunks.
-#[must_use]
-#[expect(
-    clippy::expect_used,
-    reason = "use try_build_hash_index_from_seed_chunks"
-)]
-pub fn build_hash_index_from_seed_chunks(
-    seed_chunks: Vec<Vec<(u64, u8, u32, bool)>>,
-    bucket_bits: u32,
-) -> PulsarHashIndex {
-    try_build_hash_index_from_seed_chunks(seed_chunks, bucket_bits).expect("index limit exceeded")
-}
-
-/// Build a 64B cache-line `PulsarHashIndex` from `(seed_hash, strobe2, flat_coord, is_rc)` tuples.
-#[must_use]
-#[expect(
-    clippy::expect_used,
-    reason = "infallible wrapper; use try_build_hash_index"
-)]
-pub fn build_hash_index_from_seeds(
-    seeds: &[(u64, u8, u32, bool)],
-    bucket_bits: u32,
-) -> PulsarHashIndex {
-    try_build_hash_index(seeds, bucket_bits).expect("index limit exceeded")
-}
-
-pub(crate) const INDEX_SHARDS_LOG2: u32 = 12;
+#[doc(hidden)]
+pub const INDEX_SHARDS_LOG2: u32 = 12;
 pub(crate) const INDEX_SHARDS: usize = 1 << INDEX_SHARDS_LOG2;
 
-pub(crate) struct SeedShardSlab {
-    pub(crate) local_b: Vec<u16>,
-    pub(crate) records: Vec<PulsarHashRecord>,
-    pub(crate) offsets: Vec<u32>,
-    pub(crate) counts: Vec<u32>,
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SeedShardSlab {
+    pub local_b: Vec<u16>,
+    pub records: Vec<PulsarHashRecord>,
+    pub offsets: Vec<u32>,
+    pub counts: Vec<u32>,
 }
 
 impl SeedShardSlab {
@@ -387,17 +300,18 @@ impl SeedShardSlab {
     }
 }
 
-pub(crate) fn hash_index_scatter_params(
-    total_seeds: usize,
-    bucket_bits: u32,
-) -> (usize, u32, bool) {
+#[doc(hidden)]
+#[must_use]
+pub fn hash_index_scatter_params(total_seeds: usize, bucket_bits: u32) -> (usize, u32, bool) {
     let b = bucket_bits.clamp(6, 28);
     let sharded = b > 16 || (b > 14 && total_seeds >= 32_768);
     let local_bits = if sharded { b - INDEX_SHARDS_LOG2 } else { b };
     ((1usize << b) - 1, local_bits, sharded)
 }
 
-pub(crate) fn scatter_seed_chunk(
+#[doc(hidden)]
+#[must_use]
+pub fn scatter_seed_chunk(
     chunk: &[(u64, u8, u32, bool)],
     mask: usize,
     local_bits: u32,
@@ -446,96 +360,6 @@ pub(crate) fn scatter_seed_chunk(
     }
 }
 
-pub(crate) fn finish_hash_index_from_slabs(
-    slabs: Vec<SeedShardSlab>,
-    bucket_bits: u32,
-    sharded: bool,
-) -> Result<PulsarHashIndex, IndexLimitError> {
-    let bucket_bits = bucket_bits.clamp(6, 28);
-    let num_primary = 1usize << bucket_bits;
-    let mut primary = vec![PulsarHashBucket::EMPTY; num_primary];
-    if !sharded {
-        let overflow = populate_flat_csr_shard(0, &slabs, &mut primary)?;
-        return Ok(PulsarHashIndex { primary, overflow });
-    }
-    let local_buckets = 1usize << (bucket_bits - INDEX_SHARDS_LOG2);
-    let shard_overflows: Vec<Vec<PulsarHashBucket>> = primary
-        .par_chunks_mut(local_buckets)
-        .enumerate()
-        .map(|(s, pri_slice)| populate_flat_csr_shard(s, &slabs, pri_slice))
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(slabs);
-    let overflow = stitch_shard_overflows(&mut primary, local_buckets, shard_overflows)?;
-    Ok(PulsarHashIndex { primary, overflow })
-}
-
-fn populate_flat_csr_shard(
-    s: usize,
-    slabs: &[SeedShardSlab],
-    primary_out: &mut [PulsarHashBucket],
-) -> Result<Vec<PulsarHashBucket>, IndexLimitError> {
-    let tot: usize = slabs.iter().map(|sl| sl.counts[s] as usize).sum();
-    if tot == 0 {
-        return Ok(Vec::new());
-    }
-    let mut counts = vec![0u32; primary_out.len()];
-    for sl in slabs {
-        let st = sl.offsets[s] as usize;
-        let end = st + (sl.counts[s] as usize);
-        for &b in &sl.local_b[st..end] {
-            counts[usize::from(b)] += 1;
-        }
-    }
-    let (offsets, mut cursor, mut sorted) = alloc_csr_buffers(&counts);
-    for sl in slabs {
-        let st = sl.offsets[s] as usize;
-        let end = st + (sl.counts[s] as usize);
-        for (&b, &rec) in sl.local_b[st..end].iter().zip(&sl.records[st..end]) {
-            let idx = usize::from(b);
-            sorted[cursor[idx]] = rec;
-            cursor[idx] += 1;
-        }
-    }
-    emit_csr_buckets(&sorted, &offsets, primary_out)
-}
-
-fn alloc_csr_buffers(counts: &[u32]) -> (Vec<usize>, Vec<usize>, Vec<PulsarHashRecord>) {
-    let mut offsets = Vec::with_capacity(counts.len() + 1);
-    let mut acc = 0usize;
-    for &c in counts {
-        offsets.push(acc);
-        acc += c as usize;
-    }
-    offsets.push(acc);
-    let cursor = offsets[..counts.len()].to_vec();
-    let sorted = vec![PulsarHashRecord::EMPTY; acc];
-    (offsets, cursor, sorted)
-}
-
-fn emit_csr_buckets(
-    sorted: &[PulsarHashRecord],
-    offsets: &[usize],
-    primary_out: &mut [PulsarHashBucket],
-) -> Result<Vec<PulsarHashBucket>, IndexLimitError> {
-    let mut overflow = Vec::new();
-    let mut capped = Vec::new();
-    for (b, head) in primary_out.iter_mut().enumerate() {
-        let raw_slice = &sorted[offsets[b]..offsets[b + 1]];
-        let slice = if raw_slice.len() > MAX_TAG_REPEAT_COPIES {
-            let _ = try_cap_high_copy_tag_repeats(raw_slice, &mut capped);
-            capped.as_slice()
-        } else {
-            raw_slice
-        };
-        if slice.len() <= 8 {
-            head.records[..slice.len()].copy_from_slice(slice);
-        } else {
-            populate_chained_bucket(head, &mut overflow, slice)?;
-        }
-    }
-    Ok(overflow)
-}
-
 /// Cap identical 30-bit `(tag25, strobe2)` records in a bucket at [`MAX_TAG_REPEAT_COPIES`],
 /// returning [`IndexLimitError::TagRepeatCapExceeded`] if any tag exceeds the cap.
 pub fn try_cap_high_copy_tag_repeats(
@@ -564,74 +388,11 @@ pub fn try_cap_high_copy_tag_repeats(
     })
 }
 
-fn stitch_shard_overflows(
-    primary: &mut [PulsarHashBucket],
-    local_buckets: usize,
-    shard_overflows: Vec<Vec<PulsarHashBucket>>,
-) -> Result<Vec<PulsarHashBucket>, IndexLimitError> {
-    let total_ov: usize = shard_overflows.iter().map(Vec::len).sum();
-    let mut overflow = Vec::with_capacity(total_ov);
-    for (s, mut local_ov) in shard_overflows.into_iter().enumerate() {
-        if local_ov.is_empty() {
-            continue;
-        }
-        let base_off = u32::try_from(overflow.len()).unwrap_or(u32::MAX);
-        if base_off > 0 {
-            for b in &mut primary[s * local_buckets..(s + 1) * local_buckets] {
-                offset_chain_record(&mut b.records[7], base_off)?;
-            }
-            for b in &mut local_ov {
-                offset_chain_record(&mut b.records[7], base_off)?;
-            }
-        }
-        overflow.extend_from_slice(&local_ov);
-    }
-    Ok(overflow)
-}
-
-#[inline]
-fn offset_chain_record(rec: &mut PulsarHashRecord, base_off: u32) -> Result<(), IndexLimitError> {
-    if let Some((bloom, local_idx)) = rec.as_chain_bloom() {
-        let idx = u32::try_from(local_idx)
-            .unwrap_or(u32::MAX)
-            .saturating_add(base_off);
-        *rec = PulsarHashRecord::try_new_chain_bloom(bloom, idx)?;
-    }
-    Ok(())
-}
-
-fn populate_chained_bucket(
-    head: &mut PulsarHashBucket,
-    overflow: &mut Vec<PulsarHashBucket>,
-    items: &[PulsarHashRecord],
-) -> Result<(), IndexLimitError> {
-    head.records[..7].copy_from_slice(&items[..7]);
-    let tail = &items[7..];
-    let n_chunks = tail.len().div_ceil(7);
-    let base_idx = overflow.len();
-    overflow.resize(base_idx + n_chunks, PulsarHashBucket::EMPTY);
-    let mut rem_bloom = 0u32;
-    for (ci, chunk) in tail.chunks(7).enumerate().rev() {
-        let cur_idx = base_idx + ci;
-        overflow[cur_idx].records[..chunk.len()].copy_from_slice(chunk);
-        if ci + 1 < n_chunks {
-            let next_u32 = u32::try_from(cur_idx + 1).unwrap_or(u32::MAX);
-            overflow[cur_idx].records[7] =
-                PulsarHashRecord::try_new_chain_bloom(rem_bloom, next_u32)?;
-        }
-        for &rec in chunk {
-            rem_bloom |= 1u32 << rec.bloom_bit();
-        }
-    }
-    let base_u32 = u32::try_from(base_idx).unwrap_or(u32::MAX);
-    head.records[7] = PulsarHashRecord::try_new_chain_bloom(rem_bloom, base_u32)?;
-    Ok(())
-}
-
-pub use index_simd::{
-    probe_batch_coroutined, probe_batch_sync, probe_query_checked, probe_query_into,
-    probe_view_coroutined_count, probe_view_sync_count, sa_binary_search_baseline_count,
-};
+#[doc(hidden)]
+#[cfg(target_arch = "x86_64")]
+pub use index_simd::tag_match_mask_avx512;
+#[doc(hidden)]
+pub use index_simd::{prefetch, tag_match_mask_scalar};
 
 const fn ascii_to_2bit(b: u8) -> (u64, u64) {
     match b | 0x20 {

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner_verify::{MAX_MATE_SPANS, MateAlignment};
 pub use crate::coverage_regions::{
-    DogReadthroughRecord, IntronRetentionRecord, RegionCoverageRecord, compute_ir_ratio,
-    format_region_coverage_tsv, subtract_sorted_intervals,
+    DogReadthroughRecord, IntronRetentionRecord, RegionCoverageRecord, format_region_coverage_tsv,
+    subtract_sorted_intervals,
 };
 use crate::coverage_regions::{
     accumulate_subinterval_overlaps, build_chrom_region_targets, finalize_region_records,
@@ -36,16 +36,6 @@ pub struct DisjointExonInterval {
     pub gene_name: String,
 }
 
-/// Constant-depth `BedGraph` run (`0`-based half-open `[start, end)`).
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BedGraphInterval {
-    pub chrom_id: u8,
-    pub start: u32,
-    pub end: u32,
-    pub depth_all: u32,
-    pub depth_q10: u32,
-}
-
 /// Per-exon base-coverage sum (`AUC`) and mean depth for `all` and `MAPQ >= 10` reads (`Megadepth` `#Sec30`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisjointExonCoverage {
@@ -61,7 +51,7 @@ pub struct DisjointExonCoverage {
     pub mean_depth_q10: f64,
 }
 
-/// Complete whole-genome `Megadepth` coverage summary (`AUC`, `BedGraph`, and disjoint exon base sums).
+/// Complete whole-genome `Megadepth` coverage summary (`AUC` and disjoint exon base sums).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CoverageSummary {
     pub auc_all: u64,
@@ -70,7 +60,6 @@ pub struct CoverageSummary {
     pub exonic_auc_q10: u64,
     pub chrom_auc_all: Vec<u64>,
     pub chrom_auc_q10: Vec<u64>,
-    pub bedgraph: Vec<BedGraphInterval>,
     pub exon_coverage: Vec<DisjointExonCoverage>,
     pub intron_retention: Vec<IntronRetentionRecord>,
     pub dog_readthrough: Vec<DogReadthroughRecord>,
@@ -127,21 +116,26 @@ pub fn build_disjoint_exons(
 }
 
 fn split_into_disjoint_segments(exons: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let mut cuts = Vec::with_capacity(exons.len() * 2);
+    let mut events = Vec::with_capacity(exons.len() * 2);
     for &(s, e) in exons {
         if s < e {
-            cuts.push(s);
-            cuts.push(e);
+            events.push((s, 1i32));
+            events.push((e, -1i32));
         }
     }
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = Vec::with_capacity(cuts.len().saturating_sub(1));
-    for w in cuts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if a < b && exons.iter().any(|&(s, e)| s <= a && b <= e) {
-            out.push((a, b));
+    events.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut out = Vec::with_capacity(events.len());
+    let (mut depth, mut prev, mut i) = (0i32, 0u32, 0usize);
+    while i < events.len() {
+        let pos = events[i].0;
+        if depth > 0 && prev < pos {
+            out.push((prev, pos));
         }
+        while i < events.len() && events[i].0 == pos {
+            depth += events[i].1;
+            i += 1;
+        }
+        prev = pos;
     }
     out
 }
@@ -193,12 +187,52 @@ impl CoverageAccumulator {
         }
     }
 
-    /// Sweep all chromosomes in parallel to produce `AUC`, optional `BedGraph`, and disjoint-exon sums.
+    /// Hand the coverage of all contigs to `sink` as 4-column UCSC `BedGraph` text
+    /// (`chrom\tstart\tend\tdepth`), in pieces of about 1 MB. A row is a run of constant depth, both
+    /// over all reads (the printed one) and over `MAPQ >= 10` reads.
+    ///
+    /// # Errors
+    /// Returns the first error of `sink`.
+    pub fn write_bedgraph<E>(
+        &mut self,
+        chrom_names: &[&str],
+        mut sink: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        const PIECE: usize = 1 << 20;
+        (self.chrom_deltas.par_iter_mut())
+            .zip(&mut self.chrom_spans)
+            .for_each(|(deltas, spans)| {
+                compact_deltas(deltas, spans);
+                *spans = Vec::new();
+            });
+        let mut text = String::with_capacity(PIECE + 256);
+        for (deltas, chr) in self.chrom_deltas.iter().zip(chrom_names) {
+            let (mut depth, mut run) = ((0i32, 0i32), None);
+            for &(pos, d_all, d_q10) in deltas {
+                let next = (depth.0 + d_all, depth.1 + d_q10);
+                if next == depth {
+                    continue;
+                }
+                if let Some(start) = run.filter(|_| depth.0 > 0) {
+                    let _ = writeln!(text, "{chr}\t{start}\t{pos}\t{}", depth.0);
+                    if text.len() >= PIECE {
+                        sink(&text)?;
+                        text.clear();
+                    }
+                }
+                (depth, run) = (next, Some(pos));
+            }
+        }
+        sink(&text)
+    }
+
+    /// Sweep all chromosomes in parallel to produce `AUC` and disjoint-exon sums. `contig_lens` (bp,
+    /// by contig id) bound the read-through windows.
     #[must_use]
     pub fn finish(
         self,
         disjoint_exons: &[DisjointExonInterval],
-        emit_bedgraph: bool,
+        contig_lens: &[usize],
     ) -> CoverageSummary {
         let num_chroms = self.chrom_spans.len();
         let mut exons_by_chrom: Vec<Vec<&DisjointExonInterval>> = vec![Vec::new(); num_chroms];
@@ -207,6 +241,10 @@ impl CoverageAccumulator {
                 slot.push(ex);
             }
         }
+        let contig_lens: Vec<u32> = (0..num_chroms)
+            .map(|c| contig_lens.get(c).and_then(|&l| u32::try_from(l).ok()))
+            .map(|len| len.unwrap_or(u32::MAX))
+            .collect();
         let per_chrom: Vec<ChromSweepOut> = self
             .chrom_spans
             .into_par_iter()
@@ -217,7 +255,7 @@ impl CoverageAccumulator {
                 compact_deltas(&mut deltas, &mut spans);
                 drop(spans);
                 #[expect(clippy::cast_possible_truncation, reason = "cid < 255")]
-                sweep_chrom_coverage(cid as u8, &deltas, &exons, emit_bedgraph)
+                sweep_chrom_coverage(cid as u8, &deltas, &exons, contig_lens[cid])
             })
             .collect();
         let mut summary = CoverageSummary {
@@ -232,7 +270,6 @@ impl CoverageAccumulator {
             summary.exonic_auc_q10 += c.exonic_auc_q10;
             summary.chrom_auc_all.push(c.auc_all);
             summary.chrom_auc_q10.push(c.auc_q10);
-            summary.bedgraph.extend(c.bedgraph);
             summary.exon_coverage.extend(c.exon_cov);
             summary.intron_retention.extend(c.intron_retention);
             summary.dog_readthrough.extend(c.dog_readthrough);
@@ -247,7 +284,6 @@ struct ChromSweepOut {
     auc_q10: u64,
     exonic_auc_all: u64,
     exonic_auc_q10: u64,
-    bedgraph: Vec<BedGraphInterval>,
     exon_cov: Vec<DisjointExonCoverage>,
     intron_retention: Vec<IntronRetentionRecord>,
     dog_readthrough: Vec<DogReadthroughRecord>,
@@ -311,14 +347,14 @@ fn sweep_chrom_coverage(
     chrom_id: u8,
     deltas: &[(u32, i32, i32)],
     exons: &[&DisjointExonInterval],
-    emit_bedgraph: bool,
+    contig_len: u32,
 ) -> ChromSweepOut {
-    let (reg_targets, reg_pieces) = build_chrom_region_targets(exons);
+    let (reg_targets, reg_pieces) = build_chrom_region_targets(exons, contig_len);
     let mut exon_sums: Vec<(u64, u64)> = vec![(0, 0); exons.len()];
     let mut reg_sums: Vec<(u64, u64)> = vec![(0, 0); reg_targets.len()];
     let mut out = ChromSweepOut::default();
     let (mut cur_all, mut cur_q10) = (0i32, 0i32);
-    let (mut ex_cursor, mut reg_cursor) = (0usize, 0usize);
+    let (mut ex_cursor, mut reg_cursor, mut reg_active) = (0usize, 0usize, Vec::new());
     for w in deltas.windows(2) {
         cur_all += w[0].1;
         cur_q10 += w[0].2;
@@ -331,14 +367,6 @@ fn sweep_chrom_coverage(
         let len = u64::from(seg_e - seg_s);
         out.auc_all += len * u64::from(val_all);
         out.auc_q10 += len * u64::from(val_q10);
-        if emit_bedgraph {
-            push_bedgraph_run(
-                &mut out.bedgraph,
-                chrom_id,
-                (seg_s, seg_e),
-                (val_all, val_q10),
-            );
-        }
         accumulate_exon_overlaps(
             exons,
             &mut exon_sums,
@@ -349,7 +377,7 @@ fn sweep_chrom_coverage(
         accumulate_subinterval_overlaps(
             &reg_pieces,
             &mut reg_sums,
-            &mut reg_cursor,
+            (&mut reg_cursor, &mut reg_active),
             (seg_s, seg_e),
             (val_all, val_q10),
         );
@@ -358,30 +386,6 @@ fn sweep_chrom_coverage(
     (out.intron_retention, out.dog_readthrough) =
         finalize_region_records(chrom_id, reg_targets, &reg_sums);
     out
-}
-
-fn push_bedgraph_run(
-    bg: &mut Vec<BedGraphInterval>,
-    chrom_id: u8,
-    (start, end): (u32, u32),
-    (depth_all, depth_q10): (u32, u32),
-) {
-    if let Some(last) = bg.last_mut()
-        && last.chrom_id == chrom_id
-        && last.end == start
-        && last.depth_all == depth_all
-        && last.depth_q10 == depth_q10
-    {
-        last.end = end;
-    } else {
-        bg.push(BedGraphInterval {
-            chrom_id,
-            start,
-            end,
-            depth_all,
-            depth_q10,
-        });
-    }
 }
 
 fn accumulate_exon_overlaps(
@@ -442,18 +446,6 @@ fn finalize_exon_coverage(
         .collect()
 }
 
-/// Format `BedGraph` intervals as standard 4-column UCSC `BedGraph` text (`chrom\tstart\tend\tdepth`).
-#[must_use]
-pub fn format_bedgraph(intervals: &[BedGraphInterval], chrom_names: &[&str]) -> String {
-    let mut out = String::with_capacity(intervals.len() * 32);
-    for iv in intervals {
-        if let Some(&chr) = chrom_names.get(usize::from(iv.chrom_id)) {
-            let _ = writeln!(out, "{chr}\t{}\t{}\t{}", iv.start, iv.end, iv.depth_all);
-        }
-    }
-    out
-}
-
 /// Format `recount3` / `Megadepth` disjoint exon base-coverage sums as TSV.
 #[must_use]
 pub fn format_disjoint_exon_tsv(records: &[DisjointExonCoverage], chrom_names: &[&str]) -> String {
@@ -492,209 +484,5 @@ pub fn format_disjoint_exon_tsv(records: &[DisjointExonCoverage], chrom_names: &
 mod compact_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner_verify::MAX_MATE_JUNCS;
-    use crate::realign::RealignTier;
-    use crate::splicing::AlignedSpan;
-
-    pub(super) fn mock_spliced_mate(nh: u8, spans: &[(u32, u32)]) -> MateAlignment {
-        let mut sp_arr = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
-        for (i, &(s, e)) in spans.iter().enumerate() {
-            sp_arr[i] = AlignedSpan::new(s, e, u16::try_from(e - s).unwrap_or(0));
-        }
-        MateAlignment {
-            chrom_id: 0,
-            is_rc: false,
-            edit_distance: 0,
-            core_edits: 0,
-            soft_clipped: 0,
-            alt_matches: 0,
-            hp: 0,
-            ps: 0,
-            nh,
-            r_start: 0,
-            r_end: 100,
-            indel_r_pos: 0,
-            indel_delta: 0,
-            tier: RealignTier::Tier0HammingVcf,
-            span_cnt: u8::try_from(spans.len()).unwrap_or(0),
-            junc_cnt: 0,
-            spans: sp_arr,
-            junctions: [crate::splicing::CandidateJunction::new(0, 0, 0, 0, SpliceStrand::Forward);
-                MAX_MATE_JUNCS],
-        }
-    }
-
-    #[test]
-    fn test_megadepth_prefix_sum_and_disjoint_exons() {
-        let txs = vec![
-            QuantTranscript {
-                transcript_id: "tx1".to_owned(),
-                gene_id: "ENSG1".to_owned(),
-                gene_name: "G1".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Forward,
-                exons: vec![(100, 200), (300, 400)],
-            },
-            QuantTranscript {
-                transcript_id: "tx2".to_owned(),
-                gene_id: "ENSG1".to_owned(),
-                gene_name: "G1".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Forward,
-                exons: vec![(150, 250), (300, 400)],
-            },
-        ];
-        let disjoint = build_disjoint_exons(1, &txs);
-        assert_eq!(disjoint.len(), 4);
-        assert_eq!(
-            disjoint
-                .iter()
-                .map(|d| (d.start, d.end))
-                .collect::<Vec<_>>(),
-            vec![(100, 150), (150, 200), (200, 250), (300, 400)]
-        );
-        let mut acc = CoverageAccumulator::new(1);
-        let m_uniq = mock_spliced_mate(1, &[(100, 200), (300, 350)]);
-        let m_multi = mock_spliced_mate(5, &[(150, 250)]);
-        acc.record_mates(&[(Some(m_uniq), Some(m_multi))]);
-        let cov = acc.finish(&disjoint, true);
-        assert_eq!(cov.auc_all, 100 + 50 + 100);
-        assert_eq!(cov.auc_q10, 100 + 50);
-        assert_eq!(cov.exonic_auc_all, 250);
-        assert_eq!(cov.exon_coverage[0].base_sum_all, 50);
-        assert_eq!(cov.exon_coverage[1].base_sum_all, 100);
-        assert_eq!(cov.exon_coverage[1].base_sum_q10, 50);
-        let bg = format_bedgraph(&cov.bedgraph, &["chr1"]);
-        assert!(bg.contains("chr1\t100\t150\t1\n"));
-        assert!(bg.contains("chr1\t150\t200\t2\n"));
-        assert!(bg.contains("chr1\t200\t250\t1\n"));
-        assert!(bg.contains("chr1\t300\t350\t1\n"));
-    }
-
-    #[test]
-    fn test_irfinder_intron_subtraction_and_interleaved_nested_genes() {
-        let txs = vec![
-            QuantTranscript {
-                transcript_id: "tx_host".to_owned(),
-                gene_id: "ENSG_HOST".to_owned(),
-                gene_name: "HOST".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Forward,
-                exons: vec![(100, 200), (400, 500)],
-            },
-            QuantTranscript {
-                transcript_id: "tx_nested".to_owned(),
-                gene_id: "ENSG_NESTED".to_owned(),
-                gene_name: "NESTED".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Reverse,
-                exons: vec![(250, 300)],
-            },
-        ];
-        let disjoint = build_disjoint_exons(1, &txs);
-        // Coordinate-sorted disjoint_exons interleaves HOST(100..200), NESTED(250..300), HOST(400..500).
-        // Per-gene grouping ensures NESTED produces 0 introns and HOST produces 1 intron (200..400)
-        // trimmed to (205..395) minus NESTED exon (250..300) -> clean sub-intervals (205..250) + (300..395) = 140 bp.
-        let mut acc = CoverageAccumulator::new(1);
-        let m_intron = mock_spliced_mate(1, &[(200, 400)]);
-        acc.record_mates(&[(Some(m_intron), None)]);
-        let cov = acc.finish(&disjoint, false);
-        assert_eq!(cov.intron_retention.len(), 1);
-        let ir = &cov.intron_retention[0];
-        assert_eq!(ir.gene_id, "ENSG_HOST");
-        assert_eq!((ir.start, ir.end), (200, 400));
-        assert_eq!(ir.clean_length, 140);
-        assert_eq!(ir.base_sum_all, 140);
-        assert_eq!(ir.base_sum_q10, 140);
-        assert!((compute_ir_ratio(ir.mean_depth_all, 1.0) - 0.5).abs() < 1e-6);
-        let tsv = format_region_coverage_tsv(&cov.intron_retention, &["chr1"]);
-        assert!(tsv.contains("chr1\t200\t400\t+\tENSG_HOST\tHOST\t140\t140\t140\t1.0000\t1.0000"));
-    }
-
-    #[test]
-    fn test_artdeco_dog_forward_and_reverse_truncation() {
-        let txs = vec![
-            QuantTranscript {
-                transcript_id: "tx_fwd".to_owned(),
-                gene_id: "ENSG_FWD".to_owned(),
-                gene_name: "FWD".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Forward,
-                exons: vec![(1_000, 2_000)],
-            },
-            QuantTranscript {
-                transcript_id: "tx_downstream".to_owned(),
-                gene_id: "ENSG_DOWN".to_owned(),
-                gene_name: "DOWN".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Forward,
-                exons: vec![(3_500, 4_500)],
-            },
-            QuantTranscript {
-                transcript_id: "tx_rev".to_owned(),
-                gene_id: "ENSG_REV".to_owned(),
-                gene_name: "REV".to_owned(),
-                chrom_id: 0,
-                strand: SpliceStrand::Reverse,
-                exons: vec![(10_000, 11_000)],
-            },
-        ];
-        let disjoint = build_disjoint_exons(1, &txs);
-        let mut acc = CoverageAccumulator::new(1);
-        let m_dog = mock_spliced_mate(1, &[(2_000, 4_000), (7_000, 8_000)]);
-        acc.record_mates(&[(Some(m_dog), None)]);
-        let cov = acc.finish(&disjoint, false);
-        let fwd_dog = cov
-            .dog_readthrough
-            .iter()
-            .find(|r| r.gene_id == "ENSG_FWD")
-            .expect("fwd DoG");
-        // Forward 4 kb post-TES window (2000..6000) minus DOWN (3500..4500) -> (2000..3500) + (4500..6000) = 3000 bp clean.
-        // Read (2000..4000) overlaps clean sub-interval (2000..3500) for 1500 bp.
-        assert_eq!((fwd_dog.start, fwd_dog.end), (2_000, 6_000));
-        assert_eq!(fwd_dog.clean_length, 3_000);
-        assert_eq!(fwd_dog.base_sum_all, 1_500);
-        let rev_dog = cov
-            .dog_readthrough
-            .iter()
-            .find(|r| r.gene_id == "ENSG_REV")
-            .expect("rev DoG");
-        assert_eq!((rev_dog.start, rev_dog.end), (6_000, 10_000));
-        assert_eq!(rev_dog.clean_length, 4_000);
-        assert_eq!(rev_dog.base_sum_all, 1_000);
-    }
-
-    #[test]
-    fn test_overlapping_inward_mate_pair_not_double_counted() {
-        let m1 = mock_spliced_mate(1, &[(100, 200)]);
-        let mut m2 = mock_spliced_mate(1, &[(150, 250)]);
-        m2.is_rc = true;
-        let mut acc = CoverageAccumulator::new(1);
-        acc.record_mates(&[(Some(m1), Some(m2))]);
-        let cov = acc.finish(&[], true);
-        assert_eq!((cov.auc_all, cov.auc_q10), (150, 150));
-        assert_eq!(cov.bedgraph.len(), 1);
-        assert_eq!(
-            (
-                cov.bedgraph[0].start,
-                cov.bedgraph[0].end,
-                cov.bedgraph[0].depth_all
-            ),
-            (100, 250, 1)
-        );
-    }
-
-    #[test]
-    fn overlapping_pair_cuts_every_primary_span() {
-        let five = [(100, 110), (200, 210), (300, 310), (400, 410), (500, 510)];
-        let m1 = mock_spliced_mate(1, &five);
-        let mut m2 = mock_spliced_mate(1, &[(505, 560)]);
-        m2.is_rc = true;
-        let mut acc = CoverageAccumulator::new(1);
-        acc.record_mates(&[(Some(m1), Some(m2))]);
-        // 50 bp of R1 + 50 bp of R2 past R1's 5th span; the 5-bp overlap counted once.
-        assert_eq!(acc.finish(&[], true).auc_all, 100);
-    }
-}
+#[path = "coverage_tests.rs"]
+mod tests;

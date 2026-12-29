@@ -9,6 +9,8 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 
 ## Global Accuracy & Performance Gate Thresholds (`#32`, `#36`)
 
+**Note (2026-12-22):** the simulated-truth metrics named `truth_eval` below are computed by `pulsar-sim score`; the in-tree evaluator was never called and has been removed. Metrics and thresholds are unchanged.
+
 | Domain | Metric Definition | Pre-Registered Pass Threshold |
 |---|---|---|
 | **Simulated Ground-Truth Short-Read (`truth_eval`)** | Base-level alignment $F_1 = \frac{2 \cdot P_{\text{base}} \cdot R_{\text{base}}}{P_{\text{base}} + R_{\text{base}}}$ (`truth.reads.tsv`) | $F_1 \ge 0.950$ |

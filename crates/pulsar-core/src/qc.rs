@@ -13,21 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::IndexedChrom;
 use crate::aligner_verify::MateAlignment;
 use crate::coverage::CoverageSummary;
-use crate::quant_diff::CalledVariant;
+use crate::qc_insert::cdna_insert_span;
 use crate::seq::PackedRead2Bit;
 
 /// Alias for [`MonorailQcReport`].
 pub type QcReport = MonorailQcReport;
-
-/// DROP `BamVcfMatch` sample-identity concordance summary across `0/1` and `1/1` VCF SNP sites.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct BamVcfMatchSummary {
-    pub evaluated_sites: usize,
-    pub concordant_sites: usize,
-    pub monoallelic_ase_sites: usize,
-    pub concordance_rate: f64,
-    pub swap_suspected: bool,
-}
 
 /// Maximum sequencing cycle tracked in per-cycle `seqtk fqchk` tables (`512` bp); later cycles
 /// still count toward read-level totals.
@@ -117,9 +107,11 @@ impl CycleRaw {
     }
 }
 
-/// One mate for QC: packed read, ASCII qualities, and the ASCII sequence of a `> 192` bp mate
-/// (whose packed read is empty).
+/// One mate's read for QC and ASE: packed read, ASCII qualities, and the ASCII sequence of a
+/// `> 192` bp mate (whose packed read is empty).
 pub type QcRead<'a> = (PackedRead2Bit, &'a [u8], Option<&'a [u8]>);
+/// One fragment's reads, as `(read 1, read 2)`.
+pub type FragmentReads<'a> = (QcRead<'a>, QcRead<'a>);
 
 /// Streaming accumulator for `seqtk fqchk`, `idxstats`, and insert-size distributions.
 #[derive(Debug, Default, Clone)]
@@ -158,13 +150,15 @@ impl QcAccumulator {
     }
 
     /// Accumulate a chunk of `(r1, q1, r2, q2)` reads and `(m1, m2)` alignments in parallel.
+    /// `chroms` give the annotated introns for the insert size.
     pub fn record_chunk<'a, F>(
         &mut self,
+        chroms: &[IndexedChrom],
         len: usize,
         mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
         get_read: F,
     ) where
-        F: Fn(usize) -> (QcRead<'a>, QcRead<'a>) + Sync,
+        F: Fn(usize) -> FragmentReads<'a> + Sync,
     {
         let num_chroms = self.chrom_mapped.len();
         let n = len.min(mates.len());
@@ -175,7 +169,7 @@ impl QcAccumulator {
                 let mut acc = Self::new(num_chroms);
                 let base = chunk_idx * QC_PAR_CHUNK;
                 for (off, m_pair) in m_slice.iter().enumerate() {
-                    acc.observe_fragment(get_read(base + off), m_pair);
+                    acc.observe_fragment(chroms, get_read(base + off), m_pair);
                 }
                 acc
             })
@@ -187,7 +181,8 @@ impl QcAccumulator {
 
     fn observe_fragment(
         &mut self,
-        (r1, r2): (QcRead<'_>, QcRead<'_>),
+        chroms: &[IndexedChrom],
+        (r1, r2): FragmentReads<'_>,
         (m1, m2): &(Option<MateAlignment>, Option<MateAlignment>),
     ) {
         self.total_fragments += 1;
@@ -205,9 +200,11 @@ impl QcAccumulator {
         if let (Some(a), Some(b)) = (m1.as_ref(), m2.as_ref()) {
             if a.is_proper_pair(b) {
                 self.concordant_pairs += 1;
-                let cdna_span = cdna_insert_span(a, b);
-                if cdna_span <= MAX_INSERT_HIST_BP {
-                    self.insert_hist[cdna_span] += 1;
+                let chr = chroms.get(usize::from(a.chrom_id));
+                let introns = chr.map_or(&[][..], |c| &c.annotated_donors);
+                let span = cdna_insert_span(introns, a, b);
+                if let Some(cnt) = span.and_then(|s| self.insert_hist.get_mut(s)) {
+                    *cnt += 1;
                 }
             } else {
                 self.discordant_pairs += 1;
@@ -346,24 +343,6 @@ impl QcAccumulator {
             per_cycle,
         }
     }
-}
-
-fn cdna_insert_span(a: &MateAlignment, b: &MateAlignment) -> usize {
-    let outer = a
-        .end_pos()
-        .max(b.end_pos())
-        .saturating_sub(a.start_pos().min(b.start_pos()));
-    let mut juncs = [(0u32, 0u32); 6];
-    let mut n = 0usize;
-    for jn in a.junctions_slice().iter().chain(b.junctions_slice()) {
-        let pair = (jn.donor_pos, jn.acceptor_pos);
-        if pair.0 < pair.1 && !juncs[..n].contains(&pair) && n < juncs.len() {
-            juncs[n] = pair;
-            n += 1;
-        }
-    }
-    let intron_sum: u32 = juncs[..n].iter().map(|&(d, ac)| ac - d).sum();
-    outer.saturating_sub(intron_sum) as usize
 }
 
 #[expect(clippy::cast_precision_loss, reason = "cycle counters fit in f64")]
@@ -514,16 +493,13 @@ impl MonorailQcReport {
         s.push_str("  \"idxstats\": [\n");
         for (i, st) in self.idxstats.iter().enumerate() {
             let sep = ["", ","][usize::from(i + 1 < self.idxstats.len())];
-            let (ch, l, mr, uq) = (
-                &st.chrom,
-                st.length,
-                st.mapped_reads,
-                st.unique_mapped_reads,
-            );
+            let (l, mr, uq) = (st.length, st.mapped_reads, st.unique_mapped_reads);
             let (aa, aq) = (st.auc_all, st.auc_q10);
+            s.push_str("    {\"chrom\": ");
+            push_json_string(s, &st.chrom);
             let _ = writeln!(
                 s,
-                "    {{\"chrom\": {ch:?}, \"length\": {l}, \"mapped_reads\": {mr}, \"unique_mapped_reads\": {uq}, \"auc_all\": {aa}, \"auc_q10\": {aq}}}{sep}"
+                ", \"length\": {l}, \"mapped_reads\": {mr}, \"unique_mapped_reads\": {uq}, \"auc_all\": {aa}, \"auc_q10\": {aq}}}{sep}"
             );
         }
         s.push_str("  ],\n");
@@ -551,49 +527,24 @@ impl MonorailQcReport {
     }
 }
 
-/// Compute `DROP` `BamVcfMatch` sample-identity concordance across `0/1` (`het_snps`) and `1/1` (`hom_alt_snps`) VCF sites (`DP >= 10`).
-#[must_use]
-#[expect(clippy::cast_precision_loss, reason = "site counts fit in f64")]
-pub fn compute_bam_vcf_match(
-    chroms: &[IndexedChrom],
-    called_variants: &[CalledVariant],
-) -> BamVcfMatchSummary {
-    let (mut evaluated_sites, mut concordant_sites, mut monoallelic_ase_sites) = (0usize, 0, 0);
-    for v in called_variants {
-        let depth = v.ref_count + v.alt_count;
-        let Some(chr) = chroms.get(usize::from(v.chrom_id)).filter(|_| depth >= 10) else {
-            continue;
-        };
-        let is_het = chr.het_snps.binary_search(&v.pos_0b).is_ok();
-        let is_hom = !is_het && chr.hom_alt_snps.binary_search(&v.pos_0b).is_ok();
-        if !is_het && !is_hom {
-            continue;
-        }
-        evaluated_sites += 1;
-        let af = f64::from(v.alt_count) / f64::from(depth);
-        if is_het {
-            concordant_sites += usize::from((0.15..=0.85).contains(&af));
-            monoallelic_ase_sites += usize::from(!(0.05..=0.95).contains(&af));
-        } else {
-            concordant_sites += usize::from(af >= 0.90);
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
         }
     }
-    let eff = [
-        evaluated_sites,
-        evaluated_sites.saturating_sub(monoallelic_ase_sites),
-    ][usize::from(monoallelic_ase_sites.saturating_mul(5) <= evaluated_sites)];
-    let concordance_rate = if evaluated_sites == 0 {
-        0.0
-    } else {
-        (concordant_sites as f64) / (eff.max(1) as f64)
-    };
-    BamVcfMatchSummary {
-        evaluated_sites,
-        concordant_sites,
-        monoallelic_ase_sites,
-        concordance_rate,
-        swap_suspected: evaluated_sites >= 5 && concordance_rate < 0.70,
-    }
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -607,7 +558,7 @@ mod tests {
         MateAlignment::single_span(
             (chrom_id, is_rc, RealignTier::Tier0HammingVcf),
             (0, 0, 0, 0),
-            (0, u8::try_from(end - start).unwrap_or(50)),
+            (0, u16::try_from(end - start).unwrap_or(50)),
             AlignedSpan::new(start, end, u16::try_from(end - start).unwrap_or(0)),
         )
     }
@@ -620,7 +571,9 @@ mod tests {
         let (m3, m4) = (mock_mate(0, 100, 105, false), mock_mate(1, 200, 205, true));
         let mates = [(Some(m1), Some(m2)), (Some(m3), Some(m4))];
         let mut qc = QcAccumulator::new(2);
-        qc.record_chunk(2, &mates, |_| ((r1, b"IIIII", None), (r2, b"55555", None)));
+        qc.record_chunk(&[], 2, &mates, |_| {
+            ((r1, b"IIIII", None), (r2, b"55555", None))
+        });
         let cov = CoverageSummary {
             auc_all: 10,
             auc_q10: 10,
@@ -645,51 +598,14 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_bam_vcf_match_matched_vs_swapped() {
-        let chr = IndexedChrom {
-            het_snps: vec![100, 200, 300, 400, 500],
-            hom_alt_snps: vec![600, 700],
-            ..IndexedChrom::default()
-        };
-        let mk = |list: &[(u32, u32, u32)]| -> Vec<CalledVariant> {
-            list.iter()
-                .map(|&(pos_0b, ref_count, alt_count)| CalledVariant {
-                    pos_0b,
-                    ref_count,
-                    alt_count,
-                    ..CalledVariant::default()
-                })
-                .collect()
-        };
-        let m_sites = [
-            (100, 12, 13),
-            (200, 10, 11),
-            (300, 14, 12),
-            (400, 11, 9),
-            (500, 20, 0),
-            (600, 0, 22),
-            (700, 1, 19),
-        ];
-        let m_sum = compute_bam_vcf_match(std::slice::from_ref(&chr), &mk(&m_sites));
-        assert_eq!(
-            (
-                m_sum.evaluated_sites,
-                m_sum.concordant_sites,
-                m_sum.monoallelic_ase_sites
-            ),
-            (7, 6, 1)
+    fn to_pretty_json_escapes_contig_names_as_valid_json() {
+        let rep = QcAccumulator::new(2).finish(
+            &[("chr1'alt\"a\\b\t\x01_α", 1_000), ("chr2", 500)],
+            &CoverageSummary::default(),
         );
-        assert!(!m_sum.swap_suspected && m_sum.concordance_rate >= 0.99);
-        let s_sites = [
-            (100, 25, 0),
-            (200, 22, 0),
-            (300, 0, 24),
-            (400, 10, 10),
-            (500, 20, 0),
-            (600, 12, 12),
-            (700, 20, 0),
-        ];
-        let s_sum = compute_bam_vcf_match(&[chr], &mk(&s_sites));
-        assert!(s_sum.swap_suspected && s_sum.concordance_rate < 0.30);
+        let json = rep.to_pretty_json();
+        let parsed: MonorailQcReport = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed.idxstats[0].chrom, "chr1'alt\"a\\b\t\x01_α");
+        assert_eq!(parsed.idxstats[1].chrom, "chr2");
     }
 }

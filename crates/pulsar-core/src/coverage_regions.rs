@@ -70,16 +70,6 @@ pub fn subtract_sorted_intervals(target: (u32, u32), cuts: &[(u32, u32)]) -> Vec
     out
 }
 
-/// Compute `IRFinder-S` intron retention ratio (`IRratio = d_I / (d_I + d_E)`).
-#[must_use]
-pub fn compute_ir_ratio(intron_depth: f64, flank_exon_depth: f64) -> f64 {
-    if intron_depth + flank_exon_depth > 0.0 {
-        intron_depth / (intron_depth + flank_exon_depth)
-    } else {
-        0.0
-    }
-}
-
 fn coalesce_intervals(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     raw.sort_unstable();
     let mut out: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
@@ -100,6 +90,7 @@ fn coalesce_intervals(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 pub(crate) fn build_chrom_region_targets(
     exons: &[&DisjointExonInterval],
+    contig_len: u32,
 ) -> (Vec<RegionTarget>, Vec<(u32, u32, usize)>) {
     let mut by_gene = GeneChromMap::new();
     let mut all_exons = Vec::with_capacity(exons.len());
@@ -137,7 +128,7 @@ pub(crate) fn build_chrom_region_targets(
             }
         }
         let dog = match strand {
-            SpliceStrand::Forward => Some((ge, ge.saturating_add(4_000))),
+            SpliceStrand::Forward => Some((ge, ge.saturating_add(4_000).min(contig_len).max(ge))),
             SpliceStrand::Reverse => Some((gs.saturating_sub(4_000), gs)),
             SpliceStrand::Unknown | SpliceStrand::NonCanonical => None,
         };
@@ -184,16 +175,19 @@ fn push_target_if_clean(
 pub(crate) fn accumulate_subinterval_overlaps(
     pieces: &[(u32, u32, usize)],
     totals: &mut [(u64, u64)],
-    cursor: &mut usize,
+    (cursor, active): (&mut usize, &mut Vec<(u32, u32, usize)>),
     (seg_s, seg_e): (u32, u32),
     (val_all, val_q10): (u32, u32),
 ) {
-    while *cursor < pieces.len() && pieces[*cursor].1 <= seg_s {
+    active.retain(|p| p.1 > seg_s);
+    while *cursor < pieces.len() && pieces[*cursor].0 < seg_e {
+        let p = pieces[*cursor];
         *cursor += 1;
+        if p.1 > seg_s {
+            active.push(p);
+        }
     }
-    let mut idx = *cursor;
-    while idx < pieces.len() && pieces[idx].0 < seg_e {
-        let (iv_s, iv_e, target_idx) = pieces[idx];
+    for &(iv_s, iv_e, target_idx) in active.iter() {
         let ov_s = seg_s.max(iv_s);
         let ov_e = seg_e.min(iv_e);
         if ov_s < ov_e {
@@ -201,7 +195,6 @@ pub(crate) fn accumulate_subinterval_overlaps(
             totals[target_idx].0 += bp * u64::from(val_all);
             totals[target_idx].1 += bp * u64::from(val_q10);
         }
-        idx += 1;
     }
 }
 

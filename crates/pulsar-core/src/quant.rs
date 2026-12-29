@@ -7,15 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::AlignBatchSummary;
 use crate::fmath;
+use crate::quant_ase_calls::AseDispersionModel;
 use crate::quant_diff::accumulate_combined_ase;
 pub use crate::quant_diff::{
     CalledVariant, DifferentialGeneCall, ToxicExonCandidate, VariantClassification,
     compare_case_control_expression, compare_case_control_with_toxic_exons,
     detect_toxic_exons_and_nmd,
 };
+use crate::quant_vcf_ase::GenePhaseCounts;
 use crate::splicing::SpliceStrand;
 use crate::splicing_ae::golden_min;
-use crate::stats::{benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
+use crate::stats::{benjamini_hochberg_fdr, ln_gamma};
 
 /// Default overdispersion parameter (`\rho = 0.005`) for `tMAE` Beta-Binomial `ASE` testing.
 pub const DEFAULT_ASE_RHO: f64 = 0.005;
@@ -84,6 +86,8 @@ pub struct GeneFragmentCounts {
     spliced: Vec<u32>,
     /// `(sum, count)` of unspliced `50..=800` bp spans for the mean fragment length.
     fld: (u64, u64),
+    /// Fragments per haplotype and `(gene, phase set)`, each counted once (`--vcf` runs).
+    pub(crate) ase: GenePhaseCounts,
     /// Loci folded so far (mapped or not): the run's `total_fragments`.
     pub(crate) fragments: usize,
 }
@@ -105,28 +109,6 @@ pub struct GeneQuantRecord {
     pub ase_alt_fraction: f64,
     pub ase_p_value: f64,
     pub ase_padj_fdr: f64,
-}
-
-impl GeneQuantRecord {
-    /// Determine whether this gene exhibits statistically significant Total Monoallelic Expression (`tMAE`).
-    #[must_use]
-    pub fn is_mae(&self) -> bool {
-        self.h1_alt_count + self.h2_ref_count >= 10
-            && self.ase_padj_fdr <= 0.05
-            && (self.ase_alt_fraction - 0.5).abs() >= 0.30
-    }
-
-    /// Compute the two-sided `ANEVA-DOT` dosage outlier p-value given population genetic variance `vg` ($V^G$).
-    #[must_use]
-    pub fn aneva_dot_p(&self, vg: f64) -> f64 {
-        let n = self.h1_alt_count + self.h2_ref_count;
-        if n < 10 || !vg.is_finite() || vg < 0.0 {
-            return 1.0;
-        }
-        let rho_eff = (DEFAULT_ASE_RHO + (1.0 - DEFAULT_ASE_RHO) * (vg / (1.0 + vg)))
-            .clamp(DEFAULT_ASE_RHO, 0.30);
-        exact_beta_binomial_two_sided_p(self.h1_alt_count, n, 0.5, rho_eff)
-    }
 }
 
 impl GeneQuantIndex {
@@ -231,10 +213,10 @@ impl GeneQuantIndex {
         }
         counts.raw.resize(self.genes.len(), 0); // no chunk folded yet: all-zero counts
         counts.spliced.resize(self.genes.len(), 0);
-        let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
         let (jrows, vcalls) = (&summary.jaccard_rows, &summary.variant_calls);
-        let ase_counts = accumulate_combined_ase(self, jrows, vcalls);
-        let ase_rho = estimate_sample_ase_rho(&ase_counts);
+        let ase_counts = accumulate_combined_ase(self, jrows, vcalls, &counts.ase);
+        let (raw_counts, spliced_counts) = (counts.raw, counts.spliced);
+        let ase_model = AseDispersionModel::fit(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
         let sum_rpk: f64 = self
@@ -249,7 +231,7 @@ impl GeneQuantIndex {
             .enumerate()
             .map(|(i, g)| {
                 let (raw, (h1, h2)) = (raw_counts[i], ase_counts[i]);
-                let (ase_alt_fraction, ase_p_value) = compute_ase_binomial(h1, h2, ase_rho);
+                let (ase_alt_fraction, ase_p_value) = ase_model.frac_and_p(h1, h2);
                 let rpk = f64::from(raw) / effective_gene_len(g.exonic_length, mean_fld);
                 let cpm = if tot > 0.0 {
                     f64::from(raw) / tot * 1e6
@@ -293,10 +275,6 @@ impl GeneQuantIndex {
             return &[];
         }
         &self.chrom_bin_genes[cid][offsets[b] as usize..offsets[b + 1] as usize]
-    }
-
-    pub(crate) fn lookup_junc(&self, chrom_id: u8, d: u32, a: u32) -> Option<u32> {
-        self.lookup_junc_stranded(chrom_id, d, a, SpliceStrand::Unknown)
     }
 
     pub(crate) fn lookup_junc_stranded(
@@ -516,19 +494,6 @@ pub fn estimate_sample_ase_rho(sites: &[(u32, u32)]) -> f64 {
     fmath::exp(best).clamp(DEFAULT_ASE_RHO, MAX_ASE_RHO)
 }
 
-#[inline]
-fn compute_ase_binomial(h1: u32, h2: u32, rho: f64) -> (f64, f64) {
-    let n = h1 + h2;
-    if n == 0 {
-        return (0.5, 1.0);
-    }
-    let frac = f64::from(h1) / f64::from(n);
-    if n < MIN_ASE_DEPTH {
-        return (frac, 1.0);
-    }
-    (frac, exact_beta_binomial_two_sided_p(h1, n, 0.5, rho))
-}
-
 fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
     let tested: Vec<usize> = records
         .iter()
@@ -539,6 +504,24 @@ fn apply_ase_bh_fdr(records: &mut [GeneQuantRecord]) {
     for (&idx, q) in tested.iter().zip(benjamini_hochberg_fdr(&p_vals)) {
         records[idx].ase_padj_fdr = q;
     }
+}
+
+/// A warning if ASE was tested with an assumed overdispersion: with fewer than 5 genes at depth 5
+/// `crate::quant_ase_calls::AseDispersionModel::fit` cannot estimate it and falls back to
+/// [`DEFAULT_ASE_RHO`].
+#[must_use]
+pub fn assumed_ase_rho_warning(records: &[GeneQuantRecord]) -> Option<String> {
+    let tested = records
+        .iter()
+        .filter(|r| r.h1_alt_count.saturating_add(r.h2_ref_count) >= MIN_ASE_DEPTH)
+        .count();
+    (tested > 0 && tested < MIN_RHO_EST_SITES).then(|| {
+        format!(
+            "only {tested} tested genes have {MIN_ASE_DEPTH} or more allele-specific \
+             fragments, too few to estimate the overdispersion; ase_p_value and ase_padj_fdr assume \
+             {DEFAULT_ASE_RHO} and are too small if this library varies more"
+        )
+    })
 }
 
 /// Format gene quantification records as a tab-separated table (`.tsv`).
@@ -610,6 +593,33 @@ mod ase_rho_tests {
             tot += 1.0;
         }
         (h1, n - h1)
+    }
+
+    #[test]
+    fn an_assumed_ase_rho_is_reported() {
+        let rec = |(h1_alt_count, h2_ref_count)| GeneQuantRecord {
+            gene_id: String::new(),
+            gene_name: String::new(),
+            chrom_id: 0,
+            strand: SpliceStrand::Unknown,
+            exonic_length: 0,
+            raw_fragments: 0,
+            spliced_fragments: 0,
+            cpm: 0.0,
+            tpm: 0.0,
+            h1_alt_count,
+            h2_ref_count,
+            ase_alt_fraction: 0.0,
+            ase_p_value: 0.0,
+            ase_padj_fdr: 0.0,
+        };
+        let warn = |c: &[(u32, u32)]| {
+            assumed_ase_rho_warning(&c.iter().copied().map(rec).collect::<Vec<_>>())
+        };
+        assert_eq!(warn(&[(0, 0), (2, 2)]), None, "nothing tested");
+        assert_eq!(warn(&[(3, 2); 5]), None, "estimated from depth >= 5");
+        let shallow = [(10, 10), (10, 10), (10, 10), (3, 2), (2, 2)];
+        assert!(warn(&shallow).is_some_and(|w| w.starts_with("only 4 tested genes")));
     }
 
     #[test]

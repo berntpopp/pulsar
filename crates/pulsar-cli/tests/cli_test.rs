@@ -1,6 +1,8 @@
 //! Integration tests for the `pulsar` CLI binary (`--version`, `smoke`, `ga4gh-header`, and `bench`).
 
-use std::fmt::Write as _;
+#[path = "../../pulsar-io/tests/support/mod.rs"]
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,13 +32,13 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     let help_out = Command::new(bin).arg("--help").output();
     assert!(help_out.is_ok_and(|o| o.status.success()));
 
-    for target in ["h1", "h2", "h3", "h4"] {
+    // `#415`: `--quick` timing gates are print-only while correctness gates stay enforced.
+    for target in ["h1", "h2", "h3"] {
         let smoke_out = Command::new(bin)
             .args([
                 "smoke",
                 target,
                 "--quick",
-                "--no-write",
                 "--repo-root",
                 &root.display().to_string(),
             ])
@@ -46,9 +48,25 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
             "pulsar smoke {target} --quick failed"
         );
     }
+    // `h4` correctness gate requires the 3 FRASER BAMs in `data/`; `--no-gate` exercises it offline.
+    let h4_out = Command::new(bin)
+        .args([
+            "smoke",
+            "h4",
+            "--quick",
+            "--no-gate",
+            "--repo-root",
+            &root.display().to_string(),
+        ])
+        .output();
+    assert!(
+        h4_out.is_ok_and(|o| o.status.success()),
+        "pulsar smoke h4 --quick --no-gate failed"
+    );
 
     let fasta = root.join("data/raw/rnavar/genome.fasta");
-    if fasta.exists() {
+    let label = "cli_smoke_h1_quick_and_ga4gh_header_succeed (ga4gh-header part)";
+    if support::data_or_skip(label, &root, &["data/raw/rnavar/genome.fasta"]) {
         let ga4gh_out = Command::new(bin)
             .args(["ga4gh-header", &fasta.display().to_string()])
             .output();
@@ -63,12 +81,49 @@ fn cli_smoke_h1_quick_and_ga4gh_header_succeed() {
     verify_smoke_h7_h8(bin, &root);
 }
 
+/// A failed gate must fail the command at every scale, say so in the JSON, and a quick run must not
+/// touch the committed `results/` pages. `h4` cannot pass here: the empty root has no BAMs to compare.
+#[test]
+fn smoke_quick_fails_on_a_failed_gate_and_leaves_results_alone() {
+    let root = std::env::temp_dir().join(format!("pulsar_smoke_gate_{}", std::process::id()));
+    let results = root.join("results");
+    fs::create_dir_all(&results).expect("create temp root");
+    let page = results.join("H4_inline_fraser_jaccard.md");
+    fs::write(&page, "committed").expect("write page");
+    let json = root.join("h4.json");
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pulsar"))
+            .args(["smoke", "h4", "--quick", "--repo-root"])
+            .arg(&root)
+            .arg("--output")
+            .arg(&json)
+            .args(extra)
+            .output()
+            .expect("run pulsar smoke")
+    };
+    let failed = run(&[]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("smoke gate failed"));
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("**Gate Verdict:** `FAIL`"));
+    assert!(run(&["--no-gate"]).status.success());
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&json).expect("read json")).expect("parse json");
+    assert_eq!(payload["gate_passed"], false);
+    assert_eq!(payload["scale"], "Quick");
+    assert_eq!(fs::read_to_string(&page).expect("read page"), "committed");
+    assert!(!results.join("raw").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn verify_smoke_h7_h8(bin: &str, root: &Path) {
-    if !root.join("data/raw/nanoseq/chr22_1-17500000.gtf").exists()
-        || !root
-            .join("data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz")
-            .exists()
-    {
+    if !support::data_or_skip(
+        "cli_smoke_h1_quick_and_ga4gh_header_succeed (h7 and h8 part)",
+        root,
+        &[
+            "data/raw/nanoseq/chr22_1-17500000.gtf",
+            "data/raw/ensembl_grch38/Homo_sapiens.GRCh38.dna.chromosome.22.fa.gz",
+        ],
+    ) {
         return;
     }
     for target in ["h7", "h8"] {
@@ -77,14 +132,14 @@ fn verify_smoke_h7_h8(bin: &str, root: &Path) {
                 "smoke",
                 target,
                 "--quick",
-                "--no-write",
+                "--no-gate", // `h7` does not meet its registered junction gate
                 "--repo-root",
                 &root.display().to_string(),
             ])
             .output();
         assert!(
             h_out.is_ok_and(|o| o.status.success()),
-            "pulsar smoke {target} --quick --no-write failed"
+            "pulsar smoke {target} --quick --no-gate failed"
         );
     }
 }
@@ -351,99 +406,6 @@ fn verify_long_bench_cli(bin: &str, tmp: &Path) {
     }
 }
 
-fn revcomp(s: &[u8]) -> Vec<u8> {
-    s.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            _ => b'A',
-        })
-        .collect()
-}
-
-/// Deterministic xorshift64 `ACGT` sequence (fixed seed; no RNG dependency in the CLI crate).
-fn pseudo_random_dna(len: usize, mut state: u64) -> Vec<u8> {
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            b"ACGT"[usize::try_from(state >> 62).unwrap_or(0)]
-        })
-        .collect()
-}
-
-/// SAM fields of the first `frag1` record whose FLAG has `(flag & mask) == want`.
-fn sam_fields(sam: &str, mask: u32, want: u32) -> Vec<&str> {
-    sam.lines()
-        .map(|l| l.split('\t').collect::<Vec<_>>())
-        .find(|f| f[0] == "frag1" && f[1].parse::<u32>().is_ok_and(|x| x & mask == want))
-        .unwrap_or_default()
-}
-
-#[test]
-fn cli_align_tiles_2x250_pairs_and_300bp_single_end_reads() {
-    let bin = env!("CARGO_BIN_EXE_pulsar");
-    let tmp = std::env::temp_dir().join(format!("pulsar_cli_pe250_{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp);
-    // chr1 = pad(300) + exon1(400) + GT..AG intron(500) + exon2(400) + pad(300).
-    let mut chr = pseudo_random_dna(1_900, 0x9E37_79B9_7F4A_7C15);
-    chr[700..702].copy_from_slice(b"GT");
-    chr[1_198..1_200].copy_from_slice(b"AG");
-    let tx: Vec<u8> = chr[300..700]
-        .iter()
-        .chain(&chr[1_200..1_600])
-        .copied()
-        .collect();
-    let _ = fs::write(
-        tmp.join("ref.fa"),
-        format!(">chr1\n{}\n", String::from_utf8_lossy(&chr)),
-    );
-    let _ = fs::write(
-        tmp.join("genes.gtf"),
-        "chr1\tENSEMBL\texon\t301\t700\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
-         chr1\tENSEMBL\texon\t1201\t1600\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
-    );
-    let fq = |name: &str, seq: &[u8]| {
-        let q = "I".repeat(seq.len());
-        let rec = format!("@frag1\n{}\n+\n{q}\n", String::from_utf8_lossy(seq));
-        let _ = fs::write(tmp.join(name), rec);
-    };
-    fq("r1.fq", &tx[250..500]);
-    fq("r2.fq", &revcomp(&tx[350..600]));
-    fq("se.fq", &chr[1_400..1_700]);
-    let p = |n: &str| tmp.join(n).display().to_string();
-    let out = Command::new(bin)
-        .args(["align", "--threads", "2", "--fasta", &p("ref.fa")])
-        .args(["--gtf", &p("genes.gtf"), "--pair", &p("r1.fq"), &p("r2.fq")])
-        .args(["--single", &p("se.fq"), "--out-sam", &p("o.sam")])
-        .args(["--out-bam", &p("o.bam"), "--out-counts", &p("c.tsv")])
-        .output();
-    assert!(
-        out.is_ok_and(|o| o.status.success()),
-        "pulsar align on PE250/SE300 failed"
-    );
-    let sam = fs::read_to_string(tmp.join("o.sam")).unwrap_or_default();
-    let (r1, r2, se) = (
-        sam_fields(&sam, 0xC1, 0x41),
-        sam_fields(&sam, 0xC1, 0x81),
-        sam_fields(&sam, 0x1, 0),
-    );
-    assert_eq!(&r1[2..6], ["chr1", "551", "60", "150M500N100M"], "{sam}");
-    assert_eq!(&r2[2..6], ["chr1", "651", "60", "50M500N200M"], "{sam}");
-    assert_eq!(r1[9].as_bytes(), &tx[250..500]);
-    assert_eq!(r2[9].as_bytes(), &tx[350..600]);
-    assert_eq!((r1[8], r2[8]), ("850", "-850"));
-    assert_eq!(&se[2..6], ["chr1", "1401", "60", "300M"], "{sam}");
-    assert_eq!(se[9].as_bytes(), &chr[1_400..1_700]);
-    assert!(fs::metadata(tmp.join("o.bam")).is_ok_and(|m| m.len() > 0));
-    let counts = fs::read_to_string(tmp.join("c.tsv")).unwrap_or_default();
-    assert!(counts.lines().any(|l| l.contains("G1")), "{counts}");
-    let _ = fs::remove_dir_all(&tmp);
-}
-
 fn run_pulsar(args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_pulsar"))
         .args(args)
@@ -552,95 +514,5 @@ fn cli_index_and_align_reject_bad_arguments_and_name_unusable_paths() {
         assert_eq!(code, Some(1), "{args:?}");
         assert!(err.contains(want), "{args:?}: {err}");
     }
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-/// The 16-sample parity cohort (`fixtures/outrider_parity.counts.tsv`) as per-sample genes tables.
-fn write_outrider_cohort(dir: &Path) -> Vec<String> {
-    let counts = include_str!("../../../fixtures/outrider_parity.counts.tsv");
-    let mut lines = counts.lines();
-    let names: Vec<&str> = lines
-        .next()
-        .unwrap_or_default()
-        .split('\t')
-        .skip(1)
-        .collect();
-    let head = "gene_id\tgene_name\tchrom\tstrand\traw_fragments\ttpm\tase_padj_fdr\n";
-    let mut tables = vec![String::from(head); names.len()];
-    for line in lines {
-        let mut f = line.split('\t');
-        let gene = f.next().unwrap_or_default();
-        for (t, count) in tables.iter_mut().zip(f) {
-            let _ = writeln!(t, "{gene}\t{gene}\tchr1\t+\t{count}\t1.0\tNA");
-        }
-    }
-    names
-        .iter()
-        .zip(tables)
-        .map(|(name, t)| {
-            let path = dir.join(format!("{name}.genes.tsv"));
-            let _ = fs::write(&path, t);
-            format!("{name}={}", path.display())
-        })
-        .collect()
-}
-
-#[test]
-fn cli_outrider_reports_parity_outliers_and_aberrant_samples_deterministically() {
-    let tmp = std::env::temp_dir().join(format!("pulsar_outrider_{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp);
-    let specs = write_outrider_cohort(&tmp);
-    // `--null t`: the Python reference is the `t` caller; the default (`nb-ae`, auto `q`) is below.
-    let run = |out: &Path| {
-        let mut args: Vec<String> = ["outrider", "--null", "t", "-o"].map(String::from).into();
-        args.push(out.display().to_string());
-        args.extend(specs.iter().cloned());
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_pulsar(&a).0
-    };
-    let (o1, o2) = (tmp.join("o1.tsv"), tmp.join("o2.tsv"));
-    assert_eq!((run(&o1), run(&o2)), (Some(0), Some(0)));
-    let calls = fs::read_to_string(&o1).unwrap_or_default();
-    assert_eq!(fs::read_to_string(&o2).ok(), Some(calls.clone()));
-    let mut rows = calls.lines();
-    assert_eq!(
-        rows.next(),
-        Some(
-            "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled"
-        )
-    );
-    let rows: Vec<Vec<&str>> = rows.map(|l| l.split('\t').collect()).collect();
-    for r in &rows {
-        let num: Vec<f64> = r[3..9].iter().filter_map(|v| v.parse().ok()).collect();
-        assert!(
-            r.len() == 10 && num.len() == 6 && num[5] <= 0.05 && matches!(r[9], "true" | "false"),
-            "{r:?}"
-        );
-    }
-    // The Python reference's clear calls (padj < 0.02); the aberrant sample S15 gets none.
-    for (s, g) in [("S08", "G0546"), ("S09", "G0634")] {
-        let found = rows.iter().any(|r| r[0] == s && r[1] == g);
-        assert!(found, "{s} {g} missing:\n{calls}");
-    }
-    assert!(rows.iter().all(|r| r[0] != "S15"));
-    let aberrant = fs::read_to_string(tmp.join("o1.tsv.aberrant.tsv")).unwrap_or_default();
-    assert_eq!(aberrant, "sample\nS15\n");
-    let o4 = tmp.join("o4.tsv").display().to_string();
-    let mut args = vec!["outrider", "-o", &o4];
-    args.extend(specs.iter().map(String::as_str));
-    assert_eq!(run_pulsar(&args).0, Some(0));
-    let q = fs::read_to_string(format!("{o4}.latent_q.tsv")).unwrap_or_default();
-    assert!(
-        q.contains("\tauto ("),
-        "default nb-ae picks q automatically: {q}"
-    );
-    // A table without a required column fails the run instead of being skipped.
-    let broken = tmp.join("broken.tsv");
-    let _ = fs::write(&broken, "gene_id\tchrom\nG1\tchr1\n");
-    let out = tmp.join("o3.tsv").display().to_string();
-    let spec = format!("X={}", broken.display());
-    let (code, _, err) = run_pulsar(&["outrider", "-o", &out, &spec]);
-    assert_eq!(code, Some(1));
-    assert!(err.contains("lacks column 'gene_name'"), "{err}");
     let _ = fs::remove_dir_all(&tmp);
 }

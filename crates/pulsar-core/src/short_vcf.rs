@@ -2,17 +2,18 @@
 use crate::aligner::{IndexSnp, IndexedChrom, MateAlignment};
 use crate::pos_sums::PosSums;
 use crate::seq::{MAX_PACKED_READ_LEN, PackedRead2Bit};
+use crate::short_vcf_genotype::build_indel_site;
 use crate::short_vcf_indel::{
-    SrIndelKey, build_sr_indel_record, extract_mate_indels, flag_chrom_rna_editing,
+    MateIndels, SrIndelKey, extract_mate_indels, filter_indel_shadow_snvs, flag_chrom_rna_editing,
     record_pair_indels,
 };
+use crate::short_vcf_span::{
+    Carriers, MateEvidence, SpanDelta, SpanningDepth, TrustedSpans, indel_ref_depth,
+};
 use crate::splicing::AlignedSpan;
-use crate::stats::beta_binomial_log_pmf;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-const DIPLOID_BB_PARAMS: [(f64, f64); 3] = [(0.005, 0.005), (0.50, 0.02), (0.995, 0.005)];
 /// Configuration thresholds for streaming short-read VCF genotyping (`--out-vcf`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortVcfConfig {
@@ -42,15 +43,19 @@ pub enum GenotypeCall {
     Het = 1,
     HomAlt = 2,
     Missing = 3,
+    /// `0/2`, `1/2` and `2/2` over the record's [`ShortVcfRecord::second_alt`].
+    HetAlt2 = 4,
+    HetAlts = 5,
+    HomAlt2 = 6,
 }
-use GenotypeCall::{Het, HomAlt, HomRef, Missing};
+use GenotypeCall::Missing;
 impl GenotypeCall {
-    /// Standard VCF `GT` string representation (`"0/0"`, `"0/1"`, `"1/1"`, or `"./."`).
+    /// Standard VCF `GT` string representation (`"0/0"`, `"0/1"`, `"1/2"`, `"./."`, ...).
     #[must_use]
     pub const fn as_vcf_str(self) -> &'static str {
-        ["0/0", "0/1", "1/1", "./."][self as usize]
+        ["0/0", "0/1", "1/1", "./.", "0/2", "1/2", "2/2"][self as usize]
     }
-    /// Return `true` iff this genotype call is non-missing (`0/0`, `0/1`, or `1/1`).
+    /// Return `true` iff this genotype call is non-missing.
     #[must_use]
     pub const fn is_called(self) -> bool {
         !matches!(self, Self::Missing)
@@ -79,6 +84,12 @@ pub struct ShortVcfRecord {
     /// Non-destructive `FILTER=RNA_EDIT` annotation (`#382`).
     #[serde(default)]
     pub is_rna_edit: bool,
+    /// `FILTER=LowGQ`: an ALT is certain, the genotype is not (`GQ` below `min_gq`).
+    #[serde(default)]
+    pub is_low_gq: bool,
+    /// The second ALT of a multi-allelic record.
+    #[serde(default)]
+    pub second_alt: Option<Box<SecondAlt>>,
 }
 impl ShortVcfRecord {
     #[must_use]
@@ -110,6 +121,8 @@ impl ShortVcfRecord {
             ref_allele: Vec::new(),
             alt_allele: Vec::new(),
             is_rna_edit: false,
+            is_low_gq: false,
+            second_alt: None,
         }
     }
 }
@@ -117,38 +130,8 @@ impl ShortVcfRecord {
 fn base_to_idx(b: u8) -> Option<usize> {
     b"ACGT".iter().position(|&c| c == b.to_ascii_uppercase())
 }
-/// Compute RNA-seq overdispersed Beta-Binomial diploid genotype likelihoods `(gt, gq, pl)`.
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "PL clamped to 0..=255 and GQ to 0..=99"
-)]
-pub fn compute_diploid_genotype_likelihoods(
-    ref_count: u32,
-    alt_count: u32,
-) -> (GenotypeCall, u8, [u8; 3]) {
-    let n = ref_count.saturating_add(alt_count);
-    if n == 0 {
-        return (Missing, 0, [0, 0, 0]);
-    }
-    let k = alt_count.min(n);
-    let lls = DIPLOID_BB_PARAMS.map(|(mu, rho)| {
-        let theta = (1.0 - rho) / rho;
-        beta_binomial_log_pmf(k, n, mu * theta, (1.0 - mu) * theta)
-    });
-    let best = if lls[2] > lls[1] && lls[2] > lls[0] {
-        2
-    } else {
-        usize::from(lls[1] >= lls[0])
-    };
-    let (max_ll, scale) = (lls[best], 10.0 / core::f64::consts::LN_10);
-    let mut pl = lls.map(|ll| (((max_ll - ll).max(0.0) * scale).round()).clamp(0.0, 255.0) as u8);
-    pl[best] = 0;
-    let mut sorted = pl;
-    sorted.sort_unstable();
-    ([HomRef, Het, HomAlt][best], sorted[1].min(99), pl)
-}
+/// `(pos, 2-bit base, Phred)` observations of one mate.
+type MateBases<'a> = &'a [(u32, u8, u8)];
 /// One pair for [`ShortReadVcfAccumulator::observe_pairs`]: `(m1, m2)`, `(r1, r2)`, `(q1, q2)`.
 pub type VcfPairObs<'a> = (
     (Option<&'a MateAlignment>, Option<&'a MateAlignment>),
@@ -158,13 +141,20 @@ pub type VcfPairObs<'a> = (
 /// Streaming short-read allele accumulator supporting target SNP panels and de novo SNV discovery.
 #[derive(Debug, Default, Clone)]
 pub struct ShortReadVcfAccumulator {
-    target_sites: BTreeMap<(u8, u32), (u8, u8)>,
+    /// Per chromosome, ascending: `(pos, REF, ALT)` of the target sites.
+    target_sites: Vec<Vec<(u32, u8, u8)>>,
+    /// Also emit target sites without a read (a uniform panel across samples).
+    uncovered_targets: bool,
     /// HQ counts of non-reference bases only (ref slot stays `0`), so size tracks alt sites, not covered bp.
     site_counts: PosSums<[u32; 4]>,
+    /// Subset of `site_counts` from indel-explaining read ends (`#406`), subtracted only near called indels.
+    end_site_counts: PosSums<[u32; 4]>,
     /// Ref-matching HQ base depth as `+1`/`-1` run-boundary deltas; prefix sums give the ref count.
     ref_deltas: PosSums<i32>,
-    /// Left-normalized CIGAR indels (`#380`): `(alt_fragments, fragments_counted_at_probe)`.
-    indel_counts: BTreeMap<SrIndelKey, (u32, u32)>,
+    /// Fragments that can tell REF from an indel, by position (see [`crate::short_vcf_span`]).
+    span_deltas: PosSums<SpanDelta>,
+    /// Left-normalized CIGAR indels (`#380`).
+    indel_counts: BTreeMap<SrIndelKey, Carriers>,
     cfg: ShortVcfConfig,
 }
 impl ShortReadVcfAccumulator {
@@ -177,17 +167,15 @@ impl ShortReadVcfAccumulator {
     #[must_use]
     pub fn with_config(cfg: &ShortVcfConfig) -> Self {
         Self {
-            target_sites: BTreeMap::new(),
-            site_counts: PosSums::default(),
-            ref_deltas: PosSums::default(),
-            indel_counts: BTreeMap::new(),
             cfg: *cfg,
+            ..Self::default()
         }
     }
     /// Construct an accumulator pre-registering target panel `snps` for uniform cohort genotyping.
     #[must_use]
     pub fn from_target_snps(chroms: &[IndexedChrom], snps: &[IndexSnp]) -> Self {
         let mut acc = Self::new();
+        acc.target_sites = vec![Vec::new(); chroms.len()];
         for snp in snps {
             let cid = usize::from(snp.chrom_id);
             let Some(&raw) = chroms
@@ -201,17 +189,18 @@ impl ShortReadVcfAccumulator {
                 ((snp.alt_base & 0x7F) | 0x40).to_ascii_uppercase(),
             );
             if base_to_idx(rb).is_some() && base_to_idx(ab).is_some() && rb != ab {
-                acc.target_sites
-                    .entry((snp.chrom_id, snp.pos_0b))
-                    .or_insert((rb, ab));
+                acc.target_sites[cid].push((snp.pos_0b, rb, ab));
             }
         }
+        acc.target_sites.iter_mut().for_each(sort_targets);
         acc
     }
-    /// Return the number of pre-registered target SNP sites.
+    /// Emit every target site, a `./.` record with `DP=0` where no read covers it. Cohort tools that
+    /// need the same sites in every sample use this; by default uncovered targets are left out.
     #[must_use]
-    pub fn target_site_count(&self) -> usize {
-        self.target_sites.len()
+    pub const fn with_uncovered_targets(mut self) -> Self {
+        self.uncovered_targets = true;
+        self
     }
     /// Accumulate high-quality base observations from a single aligned short-read mate in `O(1)`.
     pub fn observe_mate(
@@ -223,16 +212,6 @@ impl ShortReadVcfAccumulator {
     ) {
         let empty = PackedRead2Bit::unpaired_empty();
         self.observe_pair(chroms, (Some(mate), None), (read, &empty), (qual, &[]));
-    }
-    /// Accumulate high-quality base observations from a single aligned ASCII short read in `O(1)`.
-    pub fn observe_mate_ascii(
-        &mut self,
-        chroms: &[IndexedChrom],
-        mate: &MateAlignment,
-        seq: &[u8],
-        qual: &[u8],
-    ) {
-        self.observe_mate(chroms, mate, &PackedRead2Bit::from_ascii(seq, qual), qual);
     }
     /// Accumulate a paired-end fragment `(R1, R2)`, deduplicating overlapping mate bases on the same molecule.
     pub fn observe_pair(
@@ -246,54 +225,91 @@ impl ShortReadVcfAccumulator {
         let mut b2 = b1;
         let m2 = m2.filter(|_| !r2.is_unpaired());
         let (cid1, cid2) = (m1.map_or(0, |m| m.chrom_id), m2.map_or(0, |m| m.chrom_id));
-        let mut pair_indels = Vec::new();
+        let mut indels: [MateIndels; 2] = Default::default();
         let n1 = m1.map_or(0, |m| {
-            self.collect_mate_bases(chroms, m, (r1, q1), (&mut b1, &mut pair_indels))
+            self.collect_mate_bases(chroms, m, (r1, q1), (&mut b1, &mut indels[0]))
         });
         let n2 = m2.map_or(0, |m| {
-            self.collect_mate_bases(chroms, m, (r2, q2), (&mut b2, &mut pair_indels))
+            self.collect_mate_bases(chroms, m, (r2, q2), (&mut b2, &mut indels[1]))
         });
         let (s1, s2) = (&b1[..n1], &b2[..n2]);
-        if !pair_indels.is_empty() {
-            record_pair_indels(&mut self.indel_counts, pair_indels, (cid1, s1), (cid2, s2));
-        }
-        let ref1 = chroms
-            .get(usize::from(cid1))
-            .map_or(&[][..], |c| c.ref_seq.as_slice());
-        let ref2 = chroms
-            .get(usize::from(cid2))
-            .map_or(&[][..], |c| c.ref_seq.as_slice());
+        let (chr1, chr2) = (chroms.get(usize::from(cid1)), chroms.get(usize::from(cid2)));
+        let ref1 = chr1.map_or(&[][..], |c| c.ref_seq.as_slice());
+        let ref2 = chr2.map_or(&[][..], |c| c.ref_seq.as_slice());
+        let evidence = |mate, bases, indels, chr| MateEvidence {
+            mate,
+            bases,
+            indels,
+            chr,
+        };
+        let tails = self.count_indel_evidence([
+            evidence(m1, s1, &indels[0], chr1),
+            evidence(m2, s2, &indels[1], chr2),
+        ]);
         let overlap = cid1 == cid2
             && !s1.is_empty()
             && !s2.is_empty()
             && s1[0].0 <= s2[n2 - 1].0
             && s2[0].0 <= s1[n1 - 1].0;
-        if !overlap {
-            self.count_mate_bases(cid1, ref1, s1);
-            self.count_mate_bases(cid2, ref2, s2);
-            return;
+        if overlap {
+            self.count_overlap_bases(cid1, ref1, [s1, s2], tails);
+        } else {
+            self.count_mate_bases(cid1, ref1, s1, tails[0]);
+            self.count_mate_bases(cid2, ref2, s2, tails[1]);
         }
+    }
+    fn count_overlap_bases(
+        &mut self,
+        cid: u8,
+        ref_seq: &[u8],
+        [s1, s2]: [MateBases<'_>; 2],
+        tails: [(u32, u32); 2],
+    ) {
+        let in_tail = |t: (u32, u32), p: u32| p < t.0 || p >= t.1;
         let (mut i, mut j, mut run) = (0usize, 0usize, None);
-        while i < n1 || j < n2 {
-            if j == n2 || (i < n1 && s1[i].0 < s2[j].0) {
-                self.count_base_ref(cid1, ref1, (s1[i].0, s1[i].1), &mut run);
+        while i < s1.len() || j < s2.len() {
+            if j == s2.len() || (i < s1.len() && s1[i].0 < s2[j].0) {
+                let p = s1[i].0;
+                self.count_base_ref(cid, ref_seq, (p, s1[i].1, in_tail(tails[0], p)), &mut run);
                 i += 1;
-            } else if i == n1 || s2[j].0 < s1[i].0 {
-                self.count_base_ref(cid1, ref1, (s2[j].0, s2[j].1), &mut run);
+            } else if i == s1.len() || s2[j].0 < s1[i].0 {
+                let p = s2[j].0;
+                self.count_base_ref(cid, ref_seq, (p, s2[j].1, in_tail(tails[1], p)), &mut run);
                 j += 1;
             } else {
+                let p = s1[i].0;
                 if let Some(base) = mate_consensus((s1[i].1, s1[i].2), (s2[j].1, s2[j].2)) {
-                    self.count_base_ref(cid1, ref1, (s1[i].0, base), &mut run);
+                    let is_end = if s1[i].1 == s2[j].1 {
+                        in_tail(tails[0], p) && in_tail(tails[1], p)
+                    } else {
+                        in_tail(tails[usize::from(s1[i].1 != base)], p)
+                    };
+                    self.count_base_ref(cid, ref_seq, (p, base, is_end), &mut run);
                 }
                 (i, j) = (i + 1, j + 1);
             }
         }
-        self.flush_run(cid1, run);
+        self.flush_run(cid, run);
     }
-    fn count_mate_bases(&mut self, cid: u8, ref_seq: &[u8], bases: &[(u32, u8, u8)]) {
+    /// Count the fragment's indels, and where it can tell REF from one.
+    fn count_indel_evidence(&mut self, mates: [MateEvidence<'_>; 2]) -> [(u32, u32); 2] {
+        let (spans, tails) = TrustedSpans::of_pair(mates);
+        for (cid, f) in &spans {
+            f.add_to(*cid, &mut self.span_deltas);
+        }
+        record_pair_indels(&mut self.indel_counts, &mates, &spans);
+        tails
+    }
+    fn count_mate_bases(
+        &mut self,
+        cid: u8,
+        ref_seq: &[u8],
+        bases: MateBases<'_>,
+        tail: (u32, u32),
+    ) {
         let mut run = None;
-        for &(pos, b, _) in bases {
-            self.count_base_ref(cid, ref_seq, (pos, b), &mut run);
+        for &(p, b, _) in bases {
+            self.count_base_ref(cid, ref_seq, (p, b, p < tail.0 || p >= tail.1), &mut run);
         }
         self.flush_run(cid, run);
     }
@@ -334,7 +350,7 @@ impl ShortReadVcfAccumulator {
         &mut self,
         cid: u8,
         ref_seq: &[u8],
-        (pos, base): (u32, u8),
+        (pos, base, is_end): (u32, u8, bool),
         run: &mut Option<(u32, u32)>,
     ) {
         const BASES: [u8; 4] = *b"ACGT";
@@ -345,6 +361,9 @@ impl ShortReadVcfAccumulator {
             let mut one = [0; 4];
             one[usize::from(base)] = 1;
             self.site_counts.add((cid, pos), one);
+            if is_end {
+                self.end_site_counts.add((cid, pos), one);
+            }
             return;
         }
         match run {
@@ -368,38 +387,64 @@ impl ShortReadVcfAccumulator {
     }
     /// Merge another [`ShortReadVcfAccumulator`] shard deterministically into `self`.
     pub fn merge(&mut self, other: Self) {
-        for (k, v) in other.target_sites {
-            self.target_sites.entry(k).or_insert(v);
+        for (cid, more) in other.target_sites.into_iter().enumerate() {
+            if !more.is_empty() {
+                self.target_sites
+                    .resize(self.target_sites.len().max(cid + 1), Vec::new());
+                self.target_sites[cid].extend(more);
+                sort_targets(&mut self.target_sites[cid]);
+            }
         }
         self.site_counts.merge(&other.site_counts);
+        self.end_site_counts.merge(&other.end_site_counts);
         self.ref_deltas.merge(&other.ref_deltas);
-        for (k, (a, ov)) in other.indel_counts {
-            let e = self.indel_counts.entry(k).or_insert((0, 0));
-            (e.0, e.1) = (e.0 + a, e.1 + ov);
-        }
+        self.span_deltas.merge(&other.span_deltas);
+        other
+            .indel_counts
+            .into_iter()
+            .for_each(|(k, c)| self.indel_counts.entry(k).or_default().merge(c));
     }
     /// Finalize accumulated base counts into coordinate-sorted [`ShortVcfRecord`] calls.
     #[must_use]
     pub fn finish(&self, chroms: &[IndexedChrom], cfg: &ShortVcfConfig) -> Vec<ShortVcfRecord> {
-        let n_target = self
-            .target_sites
-            .last_key_value()
-            .map_or(0, |(k, _)| usize::from(k.0) + 1);
+        let mut out = Vec::new();
+        let Ok(()) = self.finish_chroms(chroms, cfg, |recs| {
+            out.extend(recs);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        out
+    }
+    /// [`Self::finish`], handing each chromosome's records to `sink` in order, so that only a few
+    /// chromosomes are held in memory.
+    ///
+    /// # Errors
+    /// Returns the first error of `sink`.
+    pub fn finish_chroms<E>(
+        &self,
+        chroms: &[IndexedChrom],
+        cfg: &ShortVcfConfig,
+        mut sink: impl FnMut(Vec<ShortVcfRecord>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        /// Chromosomes genotyped in parallel; a constant bounds memory on many-core machines.
+        const BATCH: usize = 4;
         let n_ind = self
             .indel_counts
             .last_key_value()
             .map_or(0, |(k, _)| usize::from(k.0) + 1);
-        let n = n_target
-            .max(n_ind)
+        let n = n_ind
+            .max(self.target_sites.len())
             .max(self.site_counts.n_chroms())
             .max(self.ref_deltas.n_chroms());
         // A ref run's `+1`/`-1` share one chromosome, so each chromosome starts at ref depth 0
-        // and chromosomes finish independently (concatenated in order).
-        let per_chrom: Vec<Vec<ShortVcfRecord>> = (0..n)
-            .into_par_iter()
-            .map(|c| self.chrom_records(chroms, c, cfg))
-            .collect();
-        per_chrom.concat()
+        // and chromosomes finish independently.
+        for lo in (0..n).step_by(BATCH) {
+            let per_chrom: Vec<Vec<ShortVcfRecord>> = (lo..n.min(lo + BATCH))
+                .into_par_iter()
+                .map(|c| self.chrom_records(chroms, c, cfg))
+                .collect();
+            per_chrom.into_iter().try_for_each(&mut sink)?;
+        }
+        Ok(())
     }
     fn chrom_records(
         &self,
@@ -413,53 +458,55 @@ impl ShortReadVcfAccumulator {
         let mut sites = self.site_counts.chrom_iter(cid).peekable();
         let mut deltas = self.ref_deltas.chrom_iter(cid).peekable();
         // Only alt or target sites can yield a record (an all-ref site is `0/0`, never emitted).
-        let mut targets = self.target_sites.range((c8, 0)..=(c8, u32::MAX)).peekable();
+        let targets = self.target_sites.get(cid).map_or(&[][..], Vec::as_slice);
+        let mut targets = targets.iter().peekable();
         let lo_ind = (c8, 0, Vec::new(), Vec::new());
         let hi_ind = (c8, u32::MAX, vec![u8::MAX], vec![u8::MAX]);
         let mut indels = self.indel_counts.range(lo_ind..=hi_ind).peekable();
+        let mut spanning = SpanningDepth::new(self.span_deltas.chrom_iter(cid));
         let (mut out, mut ref_depth) = (Vec::new(), 0i64);
-        loop {
-            let mut pos = u32::MAX;
-            if let Some(s) = sites.peek() {
-                pos = pos.min(s.0);
-            }
-            if let Some((t, _)) = targets.peek() {
-                pos = pos.min(t.1);
-            }
-            if let Some((k, _)) = indels.peek() {
-                pos = pos.min(k.1);
-            }
-            if pos == u32::MAX
-                && sites.peek().is_none()
-                && targets.peek().is_none()
-                && indels.peek().is_none()
-            {
-                break;
-            }
-            let _ = targets.next_if(|(t, _)| t.1 == pos);
+        while let Some(pos) = [
+            sites.peek().map(|s| s.0),
+            targets.peek().map(|t| t.0),
+            indels.peek().map(|(k, _)| k.1),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            let target = targets.next_if(|t| t.0 == pos).map(|&(_, r, a)| (r, a));
             while let Some((_, d)) = deltas.next_if(|e| e.0 <= pos) {
                 ref_depth += i64::from(d);
             }
             let counts = sites.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
-            out.extend(self.record_at(chroms, (c8, pos), (counts, ref_depth), cfg));
-            while let Some((k, &cnts)) = indels.next_if(|(k, _)| k.1 == pos) {
-                let next_p = pos.saturating_add(1);
-                let probe = if k.2.len() > k.3.len() {
-                    let nd = deltas
-                        .peek()
-                        .filter(|&&(p, _)| p == next_p)
-                        .map_or(0, |d| i64::from(d.1));
-                    let na = sites
-                        .peek()
-                        .filter(|e| e.0 == next_p)
-                        .map_or(0, |e| e.1.iter().sum());
-                    (ref_depth + nd, na)
-                } else {
-                    (ref_depth, counts.iter().sum())
-                };
-                out.extend(build_sr_indel_record(k, cnts, probe, cfg));
+            out.extend(self.record_at(chroms, ((c8, pos), target), (counts, ref_depth), cfg));
+            let mut keys = Vec::new();
+            while let Some((k, carriers)) = indels.next_if(|(k, _)| k.1 == pos) {
+                keys.push((k, carriers));
+            }
+            if !keys.is_empty() {
+                keys.sort_by_key(|(_, c)| core::cmp::Reverse(c.fragments)); // stable: key order on ties
+                let seq = chroms.get(cid).map_or(&[][..], |c| c.ref_seq.as_slice());
+                let coverage = ref_depth + counts.iter().copied().map(i64::from).sum::<i64>();
+                let ref_c = indel_ref_depth(&mut spanning, seq, &keys);
+                out.extend(build_indel_site(&keys, ref_c, (seq, coverage), cfg));
             }
         }
+        filter_indel_shadow_snvs(
+            chroms,
+            cid,
+            (
+                self.end_site_counts.chrom_iter(cid).peekable(),
+                self.site_counts.chrom_iter(cid).peekable(),
+            ),
+            &mut out,
+            |pos, mut counts, ref_count| {
+                if let Some(i) = ref_idx(chroms, (c8, pos)) {
+                    counts[i] = ref_count;
+                }
+                build_denovo_record(chroms, (c8, pos), counts, cfg)
+            },
+        );
         if let Some(chr) = chroms.get(cid) {
             flag_chrom_rna_editing(chr, &mut out);
         }
@@ -468,27 +515,25 @@ impl ShortReadVcfAccumulator {
     fn record_at(
         &self,
         chroms: &[IndexedChrom],
-        key: (u8, u32),
+        (key, target): ((u8, u32), Option<(u8, u8)>),
         (mut counts, ref_depth): ([u32; 4], i64),
         cfg: &ShortVcfConfig,
     ) -> Option<ShortVcfRecord> {
         if let Some(i) = ref_idx(chroms, key) {
             counts[i] = u32::try_from(ref_depth).unwrap_or(u32::MAX);
         }
-        match self.target_sites.get(&key) {
-            Some(&alleles) => Some(target_record(key, alleles, counts, cfg)),
-            None => build_denovo_record(chroms, key, counts, cfg),
-        }
+        let Some(alleles) = target else {
+            return build_denovo_record(chroms, key, counts, cfg);
+        };
+        (self.uncovered_targets || counts != [0; 4])
+            .then(|| target_record(key, alleles, counts, cfg))
     }
     fn collect_mate_bases(
         &self,
         chroms: &[IndexedChrom],
         mate: &MateAlignment,
         (read, qual): (&PackedRead2Bit, &[u8]),
-        (out, indels_out): (
-            &mut [(u32, u8, u8); MAX_PACKED_READ_LEN],
-            &mut Vec<SrIndelKey>,
-        ),
+        (out, indels_out): (&mut [(u32, u8, u8); MAX_PACKED_READ_LEN], &mut MateIndels),
     ) -> usize {
         let read_len = usize::from(read.len).min(MAX_PACKED_READ_LEN);
         let Some(chr) = chroms.get(usize::from(mate.chrom_id)) else {
@@ -506,6 +551,9 @@ impl ShortReadVcfAccumulator {
         for (s_idx, sp) in spans.iter().enumerate() {
             let mut g_pos = sp.start;
             while g_pos < sp.end && r_pos < r_end && count < MAX_PACKED_READ_LEN {
+                while ind_idx < n_ind && usize::from(indels[ind_idx].0) < r_pos {
+                    ind_idx += 1;
+                }
                 if ind_idx < n_ind && r_pos == usize::from(indels[ind_idx].0) {
                     let delta = indels[ind_idx].1;
                     let len = u32::from(delta.unsigned_abs());
@@ -573,7 +621,7 @@ pub(crate) fn extract_hq_base(
 }
 /// One call per molecule where mates overlap: agreeing bases count once; on disagreement the mate
 /// at least `10` Phred higher wins (>= 90% posterior that it is the correct one), else no call.
-fn mate_consensus((b1, q1): (u8, u8), (b2, q2): (u8, u8)) -> Option<u8> {
+pub(crate) fn mate_consensus((b1, q1): (u8, u8), (b2, q2): (u8, u8)) -> Option<u8> {
     (b1 == b2 || q1 >= q2.saturating_add(10))
         .then_some(b1)
         .or_else(|| (q2 >= q1.saturating_add(10)).then_some(b2))
@@ -581,6 +629,12 @@ fn mate_consensus((b1, q1): (u8, u8), (b2, q2): (u8, u8)) -> Option<u8> {
 #[inline]
 fn ref_idx(chroms: &[IndexedChrom], (cid, pos): (u8, u32)) -> Option<usize> {
     base_to_idx(*chroms.get(usize::from(cid))?.ref_seq.get(pos as usize)?)
+}
+/// Ascending by position; of several ALTs at one site the first registered is kept.
+fn sort_targets(sites: &mut Vec<(u32, u8, u8)>) {
+    sites.sort_by_key(|t| t.0); // stable
+    sites.dedup_by_key(|t| t.0);
+    sites.shrink_to_fit();
 }
 fn target_record(
     (cid, pos): (u8, u32),
@@ -596,7 +650,14 @@ fn target_record(
     } else {
         compute_diploid_genotype_likelihoods(rc, ac)
     };
-    ShortVcfRecord::new((cid, pos, rb, ab), (rc, ac, dp), (gt, gq, pl), true)
+    let mut rec = ShortVcfRecord::new((cid, pos, rb, ab), (rc, ac, dp), (gt, gq, pl), true);
+    let other = (0..4).filter(|&i| ![rb, ab].contains(&b"ACGT"[i]));
+    if let Some(i) = other.max_by_key(|&i| counts[i])
+        && dp >= cfg.min_depth
+    {
+        rec.consider_second_alt(vec![b"ACGT"[i]], counts[i], cfg);
+    }
+    rec
 }
 fn build_denovo_record(
     chroms: &[IndexedChrom],
@@ -613,84 +674,21 @@ fn build_denovo_record(
         .ref_seq
         .get(pos_0b as usize)?;
     let ref_idx = base_to_idx(raw_ref)?;
-    let (alt_idx, alt_count) = (0..4usize)
-        .filter(|&i| i != ref_idx)
-        .map(|i| (i, counts[i]))
-        .max_by_key(|&(_, c)| c)?;
-    let ref_count = counts[ref_idx];
+    let mut alts: Vec<usize> = (0..4).filter(|&i| i != ref_idx).collect();
+    alts.sort_by_key(|&i| core::cmp::Reverse((counts[i], i)));
+    let (alt_idx, second) = (alts[0], alts[1]);
+    let (ref_count, alt_count) = (counts[ref_idx], counts[alt_idx]);
     let (gt, gq, pl) = compute_diploid_genotype_likelihoods(ref_count, alt_count);
-    if alt_count < cfg.min_alt_count || !matches!(gt, Het | HomAlt) || gq < cfg.min_gq {
-        return None;
-    }
     let loc = (chrom_id, pos_0b, b"ACGT"[ref_idx], b"ACGT"[alt_idx]);
-    Some(ShortVcfRecord::new(
-        loc,
-        (ref_count, alt_count, depth),
-        (gt, gq, pl),
-        false,
-    ))
+    let ad = (ref_count, alt_count, depth);
+    let mut rec = ShortVcfRecord::new(loc, ad, (gt, gq, pl), false);
+    rec.consider_second_alt(vec![b"ACGT"[second]], counts[second], cfg);
+    rec.has_certain_alt(depth, cfg).then_some(rec)
 }
-const VCF_HEADER_BODY: &str = concat!(
-    "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
-    "##FILTER=<ID=RNA_EDIT,Description=\"Suspected APOBEC/ADAR RNA-editing site\">\n",
-    "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Informative read depth\">\n",
-    "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
-    "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
-    "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Sample informative read depth\">\n",
-    "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths (ref,alt)\">\n",
-    "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Phred-scaled Genotype Quality\">\n",
-    "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled likelihoods for genotypes (0/0,0/1,1/1)\">\n",
-);
-/// Format coordinate-sorted [`ShortVcfRecord`] calls as a standards-compliant `VCFv4.2` document.
-#[must_use]
-pub fn format_short_read_vcf(
-    records: &[ShortVcfRecord],
-    contigs: &[(String, usize)],
-    sample_name: &str,
-) -> String {
-    let sample = if sample_name.trim().is_empty() {
-        "SAMPLE"
-    } else {
-        sample_name.trim()
-    };
-    let mut s = String::with_capacity(records.len() * 80 + 768);
-    s.push_str("##fileformat=VCFv4.2\n##source=PULSAR\n");
-    for (name, len) in contigs {
-        if *len > 0 {
-            let _ = writeln!(s, "##contig=<ID={name},length={len}>");
-        } else {
-            let _ = writeln!(s, "##contig=<ID={name}>");
-        }
-    }
-    let _ = writeln!(
-        s,
-        "{VCF_HEADER_BODY}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}"
-    );
-    for r in records {
-        let cname = contigs
-            .get(usize::from(r.chrom_id))
-            .map_or("unknown", |(n, _)| n.as_str());
-        let ref_s = if r.ref_allele.is_empty() {
-            String::from(char::from(r.ref_base.to_ascii_uppercase()))
-        } else {
-            String::from_utf8_lossy(&r.ref_allele).into_owned()
-        };
-        let alt_s = if r.alt_allele.is_empty() {
-            String::from(char::from(r.alt_base.to_ascii_uppercase()))
-        } else {
-            String::from_utf8_lossy(&r.alt_allele).into_owned()
-        };
-        let flt = if r.is_rna_edit { "RNA_EDIT" } else { "PASS" };
-        let qual = r.pl[0].min(99);
-        let (gt_str, [p0, p1, p2], pos_1b) = (r.gt.as_vcf_str(), r.pl, r.pos_0b + 1);
-        let _ = writeln!(
-            s,
-            "{cname}\t{pos_1b}\t.\t{ref_s}\t{alt_s}\t{qual}\t{flt}\tDP={};AF={:.4}\tGT:DP:AD:GQ:PL\t{gt_str}:{}:{},{}:{}:{p0},{p1},{p2}",
-            r.depth, r.af, r.depth, r.ref_count, r.alt_count, r.gq,
-        );
-    }
-    s
-}
+pub use crate::short_vcf_format::{
+    append_short_read_vcf_rows, format_short_read_vcf, short_read_vcf_header,
+};
+pub use crate::short_vcf_genotype::{SecondAlt, compute_diploid_genotype_likelihoods};
 pub use crate::short_vcf_kinship::{
     KingKinshipPair, KinshipRelation, compute_king_kinship, format_kinship_tsv,
 };

@@ -42,3 +42,49 @@ fn paired_fastq_chunks_arrive_in_order_and_a_consumer_error_stops_the_reader() -
     let _ = (fs::remove_file(&r1), fs::remove_file(&r2));
     Ok(())
 }
+
+/// IO-2: every streaming reader must return when its consumer fails while the input still has more
+/// batches than its channels hold (a reader thread blocked in `send` used to hang the caller).
+#[test]
+fn a_failing_consumer_never_deadlocks_a_reader() -> std::io::Result<()> {
+    use pulsar_io::error::IoError;
+    use pulsar_io::fastq::{
+        for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
+        stream_long_fastq,
+    };
+    use std::fmt::Write as _;
+    use std::path::Path;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    type Run = fn(&Path) -> Result<(), IoError>;
+    fn fail(p: &Path) -> Result<(), IoError> {
+        Err(IoError::Parse {
+            path: p.to_path_buf(),
+            detail: "disk full".to_owned(),
+        })
+    }
+    let runs: [(&str, Run); 3] = [
+        ("single", |p| {
+            for_each_single_fastq_chunk_with_ids(p, 10, |_| fail(p))
+        }),
+        ("paired", |p| {
+            for_each_paired_fastq_chunk_with_ids(p, p, 10, |_| fail(p))
+        }),
+        ("long", |p| stream_long_fastq(p, 10, |_| fail(p))),
+    ];
+    let p = std::env::temp_dir().join(format!("pulsar_hang_{}.fq", std::process::id()));
+    let text = (0..200).fold(String::new(), |mut s, i| {
+        let _ = writeln!(s, "@r{i}\nACGT\n+\nIIII");
+        s
+    });
+    fs::write(&p, text)?;
+    for (name, run) in runs {
+        let (tx, rx) = channel();
+        let q = p.clone();
+        std::thread::spawn(move || tx.send(run(&q).is_err()));
+        let got = rx.recv_timeout(Duration::from_secs(20));
+        assert_eq!(got, Ok(true), "{name} reader deadlocked");
+    }
+    fs::remove_file(&p)
+}

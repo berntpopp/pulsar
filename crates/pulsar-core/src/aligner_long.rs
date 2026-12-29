@@ -9,9 +9,7 @@ use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, Fragmen
 use crate::aligner_long_blind::{
     Picked, annotated_proposal, annotated_ready, blind_loci, blind_proposal, pick_with_blind_check,
 };
-use crate::aligner_long_cand::{
-    MIN_WG_ALIGNED_QUERY, chain_candidate, reseed_partial_candidates, top_candidate_loci,
-};
+use crate::aligner_long_cand::{MIN_WG_ALIGNED_QUERY, reseed_partial_candidates};
 use crate::aligner_long_chain::{INDEX_SEED_LEN, LongAnchor};
 pub use crate::aligner_long_cigar::{
     CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_N, CIGAR_OP_S, cigar_to_string, encode_cigar_op,
@@ -21,9 +19,10 @@ use crate::aligner_long_cigar::{orient_seq, poly_tail_bounds};
 use crate::aligner_long_junc::{
     drop_unsupported_internal_exons, drop_unsupported_terminal_exons, snap_junctions_to_annotation,
 };
+use crate::aligner_long_locus::chain_top_loci;
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
 use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
-use crate::phasing::{NativePhasingReport, PhasingConfig, phase_long_alignments};
+use crate::phasing::{NativePhasingReport, PhasingConfig, exonic_spans, phase_long_alignments};
 use crate::quant_vcf_ase::classify_long_haplotype;
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
@@ -56,6 +55,8 @@ pub struct LongReadAlignment {
     pub q_start: u32,
     pub q_end: u32,
     pub mapq: u8,
+    /// Number of equally good candidate loci (`NH:i` in SAM; `>= 1`).
+    pub num_hits: u8,
     pub chain_score: i32,
     pub dp_score: i32,
     pub nm: u32,
@@ -77,6 +78,7 @@ impl Default for LongReadAlignment {
             q_start: 0,
             q_end: 0,
             mapq: 60,
+            num_hits: 1,
             chain_score: 0,
             dp_score: 0,
             nm: 0,
@@ -142,6 +144,7 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
     let refine_report = refine_long_cohort_splicing(index, reads, &mut alignments, cfg);
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
     phasing_report.refine_report = refine_report;
+    phasing_report.exonic_spans = exonic_spans(&alignments);
     let mut summary = summarize_long_alignments(reads.len(), &alignments, cfg);
     summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
     (summary, phasing_report)
@@ -163,7 +166,14 @@ fn summarize_long_alignments(
         mapped_fragments += 1;
         spliced_fragments += usize::from(is_spliced);
         vcf_alt_phased_fragments += usize::from(aln.haplotype == HaplotypeTag::AltH1);
-        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &aln.junctions);
+        let mut junctions = std::borrow::Cow::Borrowed(&aln.junctions);
+        if aln.mapq == 0 && is_spliced {
+            // another locus chains equally well
+            for j in junctions.to_mut() {
+                j.ambiguous = true;
+            }
+        }
+        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &junctions);
         loci[idx] = Some(FragmentLocus {
             chrom_id: aln.chrom_id,
             start: aln.start,
@@ -266,19 +276,7 @@ fn best_from_hits(
     rc_cache: &mut Option<Vec<u8>>,
     cfg: &AlignConfig,
 ) -> Picked {
-    let loci = top_candidate_loci(hits, cfg.max_intron_len);
-    let mut cands: Vec<(LongReadAlignment, Vec<LongAnchor>)> = Vec::with_capacity(loci.len());
-    for &(chrom_id, is_rc, min_g, max_g) in &loci {
-        let anchors = extract_locus_anchors(hits, (chrom_id, is_rc), (min_g, max_g));
-        let oriented = if is_rc {
-            rc_cache.get_or_insert_with(|| orient_seq(seq, true).into_owned())
-        } else {
-            seq
-        };
-        if let Some(c) = chain_candidate(index, oriented, &anchors, (chrom_id, is_rc, false), cfg) {
-            cands.push((c, anchors));
-        }
-    }
+    let (mut cands, loci) = chain_top_loci(index, (seq, &mut *rc_cache), hits, cfg);
     if index.is_whole_genome() {
         reseed_partial_candidates(index, seq, &mut cands, cfg);
     }
@@ -341,6 +339,7 @@ fn finalize_best_long_cand(
     let Some(win) = best else { return };
     win.mapq =
         u8::try_from(((win.chain_score - second_score).max(0) * 2).clamp(0, 60)).unwrap_or(60);
+    win.num_hits = win.num_hits.max(1 + u8::from(win.mapq == 0));
     let Some(chr) = index.chroms.get(usize::from(win.chrom_id)) else {
         return;
     };
@@ -443,7 +442,7 @@ fn collect_long_seed_hits(
     let emit_limit = seq.len() - SYNCMER_K + 1;
     let mut raw_sm = Vec::with_capacity((emit_limit >> 2) + 8);
     scan_ascii_syncmers_into(seq, emit_limit, 0, u32::MAX, &mut raw_sm);
-    let bkt = |h| ProbeQuery::new(h, 0, true).bucket_index(n_b);
+    let bkt = |h| ProbeQuery::new(h, 0).bucket_index(n_b);
     let pf = |i: usize, f: fn(crate::index_dense::DenseHashIndexView<'_>, usize)| {
         if let Some(&(h, ..)) = raw_sm.get(i) {
             f(view, bkt(h));
@@ -458,7 +457,7 @@ fn collect_long_seed_hits(
         pf(i + 16, prefetch_dense_offsets);
         pf(i + 8, prefetch_dense_run);
         raw_hits.clear();
-        let q = ProbeQuery::new(hash, 0, true);
+        let q = ProbeQuery::new(hash, 0);
         let _ = probe_dense_into(view, &q, MAX_TAG_REPEAT_COPIES, &mut raw_hits);
         if index.is_whole_genome() && is_excessive_genomic_repeat(&raw_hits, MAX_LONG_SEED_OCC) {
             continue;
@@ -480,10 +479,12 @@ fn needs_seed_rescue(hits: &[OrientedSeedHit], seq: &[u8]) -> bool {
         return false;
     }
     let (r0, re) = poly_tail_bounds(seq);
+    let max_r = u32::try_from(seq.len().saturating_sub(SYNCMER_K)).unwrap_or(0);
     let (mut mask, mut has_5p, mut has_3p) = (0u64, false, false);
     for h in hits {
-        let r = h.anchor.r_pos as usize;
-        mask |= 1u64 << ((h.anchor.r_pos >> 5) & 63);
+        let r_fwd = [h.anchor.r_pos, max_r.saturating_sub(h.anchor.r_pos)][usize::from(h.is_rc)];
+        let r = r_fwd as usize;
+        mask |= 1u64 << ((r_fwd >> 5) & 63);
         has_5p |= r < r0 + 220;
         has_3p |= r + 220 >= re;
     }
@@ -594,20 +595,6 @@ pub(crate) fn append_record_anchors(
     }
 }
 
-pub(crate) fn extract_locus_anchors(
-    hits: &[OrientedSeedHit],
-    (cid, is_rc): (u8, bool),
-    (lo, hi): (u32, u32),
-) -> Vec<LongAnchor> {
-    let mut anchors: Vec<LongAnchor> = hits
-        .iter()
-        .filter(|h| h.chrom_id == cid && h.is_rc == is_rc && (lo..=hi).contains(&h.anchor.g_pos))
-        .map(|h| h.anchor)
-        .collect();
-    tidy_locus_anchors(&mut anchors);
-    anchors
-}
-
 /// Sort, merge duplicate `(r_pos, g_pos)` anchors (keeping `is_vwin`), and thin dense diagonals.
 pub(crate) fn tidy_locus_anchors(anchors: &mut Vec<LongAnchor>) {
     anchors.sort_unstable();
@@ -640,20 +627,41 @@ fn thin_collinear_anchors(anchors: &mut Vec<LongAnchor>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LongAnchor, OrientedSeedHit, extract_locus_anchors};
+    use super::{LongAnchor, OrientedSeedHit, needs_seed_rescue, tidy_locus_anchors};
     #[test]
     fn dedup_locus_anchors_merges_is_vwin_flag() {
-        let h = |is_vwin| OrientedSeedHit {
+        let h = |is_vwin| LongAnchor {
+            r_pos: 10,
+            g_pos: 100,
+            is_vwin,
+            len: 21,
+        };
+        let mut out = vec![h(false), h(true)];
+        tidy_locus_anchors(&mut out);
+        assert_eq!((out.len(), out[0].is_vwin), (1, true));
+    }
+
+    #[test]
+    fn needs_seed_rescue_uses_forward_coords_for_rc_poly_a_reads() {
+        // 1000-bp read with a 250-bp 3' poly(A) tail -> forward non-tail bounds are (0, 750).
+        let mut seq = vec![b'C'; 750];
+        seq.extend_from_slice(&[b'A'; 250]);
+        let max_r = u32::try_from(seq.len() - crate::seq::SYNCMER_K).unwrap_or(0);
+        let rc_hit = |fwd_r: u32| OrientedSeedHit {
             chrom_id: 0,
-            is_rc: false,
+            is_rc: true,
             anchor: LongAnchor {
-                r_pos: 10,
-                g_pos: 100,
-                is_vwin,
+                r_pos: max_r - fwd_r,
+                g_pos: 1000 + fwd_r,
+                is_vwin: false,
                 len: 21,
             },
         };
-        let out = extract_locus_anchors(&[h(false), h(true)], (0, false), (0, 200));
-        assert_eq!((out.len(), out[0].is_vwin), (1, true));
+        // RC hits spanning both forward ends (50, 250, 450, 650) need no rescue.
+        let full: Vec<_> = [50, 250, 450, 650].into_iter().map(rc_hit).collect();
+        assert!(!needs_seed_rescue(&full, &seq));
+        // RC hits missing the forward 5' end (all >= 300) MUST trigger rescue.
+        let miss_5p: Vec<_> = [300, 400, 500, 650].into_iter().map(rc_hit).collect();
+        assert!(needs_seed_rescue(&miss_5p, &seq));
     }
 }

@@ -58,7 +58,10 @@ fn cli_splice_screen_gates_by_cohort_size() {
     let ranks = fs::read_to_string(&out).unwrap_or_default();
     assert!(
         ranks.starts_with("sample\t")
-            && ranks.lines().next().is_some_and(|h| h.ends_with("\trank"))
+            && ranks
+                .lines()
+                .next()
+                .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous"))
     );
     assert!(
         ranks
@@ -68,7 +71,7 @@ fn cli_splice_screen_gates_by_cohort_size() {
     );
     let s0: Vec<&str> = ranks.lines().filter(|l| l.starts_with("S000\t")).collect();
     assert_eq!(s0.len(), 2);
-    assert!(s0[0].ends_with("\t1") && s0[1].ends_with("\t2"));
+    assert!(s0[0].ends_with("\t1\tNA") && s0[1].ends_with("\t2\tNA"));
     // 20 reported + 80 panel = 100: BH-FDR calls on the reported samples only.
     let mut args = specs[..20].to_vec();
     for p in &specs[20..] {
@@ -80,7 +83,7 @@ fn cli_splice_screen_gates_by_cohort_size() {
         calls
             .lines()
             .next()
-            .is_some_and(|h| h.ends_with("\tpadj_fdr"))
+            .is_some_and(|h| h.ends_with("\tpadj_fdr\tn_split_ambiguous"))
     );
     assert!(
         calls
@@ -244,7 +247,9 @@ fn cli_splice_screen_bb_ae_rank_mode_keeps_top_k_per_sample() {
     let text = run_bb_ae(&tmp, (40, 10), &["--top-k", "3"]);
     let mut lines = text.lines();
     assert!(
-        lines.next().is_some_and(|h| h.ends_with("\trank")),
+        lines
+            .next()
+            .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous")),
         "{text}"
     );
     let mut per = std::collections::BTreeMap::new();
@@ -252,7 +257,8 @@ fn cli_splice_screen_bb_ae_rank_mode_keeps_top_k_per_sample() {
         let f: Vec<&str> = l.split('\t').collect();
         let n = per.entry(f[0].to_owned()).or_insert(0usize);
         *n += 1;
-        assert_eq!(f.last().copied(), Some(n.to_string().as_str()), "{l}");
+        // these tables have no count of ambiguous reads
+        assert_eq!(f[f.len() - 2..], [n.to_string().as_str(), "NA"], "{l}");
     }
     assert!(
         per.values().all(|&n| n <= 3) && per.contains_key("S000"),
@@ -341,7 +347,7 @@ fn cli_splice_screen_default_picks_latent_q_automatically() {
     let out = tmp.join("o.tsv");
     let mut args: Vec<String> = ["--top-k", "1", "-o"].map(String::from).to_vec();
     args.push(out.display().to_string());
-    args.extend(write_noisy_cohort(&tmp, 40, 200));
+    args.extend(write_noisy_cohort(&tmp, 40, 600));
     let (ok, err) = run_screen(&args);
     assert!(
         ok && err.contains("Gavish-Donoho"),
@@ -371,5 +377,181 @@ fn cli_splice_screen_errors_name_the_bad_spec_and_the_bad_table() {
     specs.push(format!("BAD={}", bad.display()));
     let (ok, err) = run_screen(&[&out[..], &specs].concat());
     assert!(!ok && err.contains(&bad.display().to_string()), "{err}");
+    let cols = "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tn_total";
+    let row = "BAD\tchr1\t10000\t10500\t+\t33\t7\t40\t0.825\t34";
+    let _ = fs::write(&bad, format!("{cols}\tjaccard\tn_split_ambiguous\n{row}\n"));
+    let (ok, err) = run_screen(&[&out[..], &specs].concat());
+    assert!(!ok && err.contains("n_split_ambiguous (more than"), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_splice_screen_calls_a_private_junction_and_flags_an_empty_sample() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_private_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    // 100 samples with data: S007 does not count towards the size that FDR calls need.
+    let mut specs = write_noisy_cohort(&tmp, 101, 60);
+    // Junction 1 kb upstream of the others: 60 of 70 reads in S005, no split read elsewhere.
+    for s in 0..101 {
+        let path = tmp.join(format!("S{s:03}.fraser.tsv"));
+        let (split, unsplit) = if s == 5 { (60, 10) } else { (0, 70) };
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = writeln!(
+            text,
+            "S{s:03}\tchr1\t9000\t9500\t+\t{split}\t{unsplit}\t70\t{:.6}",
+            f64::from(split) / 70.0
+        );
+        let _ = fs::write(&path, text);
+    }
+    // S007: a header-only table.
+    let head = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n";
+    let _ = fs::write(tmp.join("S007.fraser.tsv"), head);
+    // The output directory is created.
+    let out = tmp.join("new/dir/o.tsv");
+    let mut args = vec![String::from("-o"), out.display().to_string()];
+    args.append(&mut specs);
+    let (ok, err) = run_screen(&args);
+    assert!(ok, "{err}");
+    assert!(err.contains("sample 'S007' is NO_DATA"), "{err}");
+    let calls = fs::read_to_string(&out).unwrap_or_default();
+    let private = |l: &str| l.starts_with("S005\tchr1\t9000\t9500\t+\t60\t70\t");
+    assert!(calls.lines().any(private), "{calls}");
+    let summary = fs::read_to_string(tmp.join("new/dir/o.tsv.samples.tsv")).unwrap_or_default();
+    assert!(
+        summary.starts_with("sample\tcalls\tqc\ttested\n"),
+        "{summary}"
+    );
+    assert!(summary.contains("\nS007\t0\tNO_DATA\t0\n"), "{summary}");
+    assert!(summary.contains("\nS005\t1\tPASS\t61\n"), "{summary}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Empty the tables of `samples`.
+fn empty_tables(dir: &Path, samples: std::ops::Range<usize>) {
+    let head = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n";
+    for s in samples {
+        let _ = fs::write(dir.join(format!("S{s:03}.fraser.tsv")), head);
+    }
+}
+
+#[test]
+fn cli_splice_screen_counts_only_samples_with_data() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_empty_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_noisy_cohort(&tmp, 101, 60);
+    let out = tmp.join("o.tsv");
+    let run = |n: usize| {
+        let mut args = vec![String::from("-o"), out.display().to_string()];
+        args.extend_from_slice(&specs[..n]);
+        run_screen(&args)
+    };
+    // 25 samples of which one is empty: too few, and the message names it.
+    empty_tables(&tmp, 3..4);
+    let (ok, err) = run(25);
+    assert!(
+        !ok && err.contains("(got 24)") && err.contains("S003"),
+        "{err}"
+    );
+    // 101 samples of which two are empty: ranks, not FDR calls.
+    empty_tables(&tmp, 4..5);
+    let (ok, err) = run(101);
+    assert!(
+        ok && err.contains("2 of 101 samples have no testable junction"),
+        "{err}"
+    );
+    let head = fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        head.lines()
+            .next()
+            .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous"))
+    );
+    // More than a quarter empty: no junction passes the 25 % quantile, the message says why.
+    empty_tables(&tmp, 5..15);
+    let (ok, err) = run(40);
+    assert!(
+        !ok && err.contains("remove them: S003, S004") && err.contains("S014"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Tables with contigs `1`, `2` add nothing to a background with `chr1`, `chr2`: 101 samples of which
+/// ten are named that way are 91, and a panel can be affected as well as the reported samples.
+#[test]
+fn cli_splice_screen_counts_only_samples_with_tested_junctions() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_contigs_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_noisy_cohort(&tmp, 101, 60);
+    for s in 91..101 {
+        let path = tmp.join(format!("S{s:03}.fraser.tsv"));
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::write(&path, text.replace("\tchr1\t", "\t1\t"));
+    }
+    let out = tmp.join("o.tsv");
+    for null in ["bb-ae", "loo-bb"] {
+        for reported in [101, 60] {
+            let mut args = vec![String::from("-o"), out.display().to_string()];
+            args.extend(["--null", null].map(String::from));
+            args.extend_from_slice(&specs[..reported]);
+            for p in &specs[reported..] {
+                args.extend([String::from("--panel"), p.clone()]);
+            }
+            let (ok, err) = run_screen(&args);
+            let named = "10 of 101 samples have no testable junction in common with the cohort";
+            assert!(
+                ok && err.contains(named) && err.contains("S091, S092") && err.contains("S100"),
+                "{null}, {reported} reported: {err}"
+            );
+            let table = fs::read_to_string(&out).unwrap_or_default();
+            assert!(
+                table
+                    .lines()
+                    .next()
+                    .is_some_and(|h| h.ends_with("\trank\tn_split_ambiguous"))
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// In a cohort that only gets ranks the sample table still shows the failed libraries.
+#[test]
+fn cli_splice_screen_marks_failed_libraries_that_the_model_adapts_to() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_apart_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_noisy_cohort(&tmp, 40, 600);
+    // S011 and S023: half of the split reads of every third junction are unsplit.
+    for s in [11, 23] {
+        let path = tmp.join(format!("S{s:03}.fraser.tsv"));
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let failed: Vec<String> = (text.lines().enumerate())
+            .map(|(i, l)| {
+                let mut f: Vec<String> = l.split('\t').map(String::from).collect();
+                if let (1, Ok(split), Ok(unsplit)) =
+                    (i % 3, f[5].parse::<u32>(), f[6].parse::<u32>())
+                {
+                    (f[5], f[6]) = (
+                        (split >> 1).to_string(),
+                        (unsplit + split - (split >> 1)).to_string(),
+                    );
+                }
+                f.join("\t")
+            })
+            .collect();
+        let _ = fs::write(&path, failed.join("\n"));
+    }
+    let out = tmp.join("o.tsv");
+    let mut args = vec![String::from("-o"), out.display().to_string()];
+    args.extend(specs);
+    let (ok, err) = run_screen(&args);
+    assert!(
+        ok && err.contains("'S011', 'S023' share a profile"),
+        "{err}"
+    );
+    let summary = fs::read_to_string(tmp.join("o.tsv.samples.tsv")).unwrap_or_default();
+    for (s, line) in summary.lines().skip(1).enumerate() {
+        let qc = ["PASS", "STANDS_APART"][usize::from(s == 11 || s == 23)];
+        assert_eq!(line, format!("S{s:03}\tNA\t{qc}\t600"));
+    }
     let _ = fs::remove_dir_all(&tmp);
 }

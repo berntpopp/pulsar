@@ -20,8 +20,10 @@ pub use crate::splicing_events::{
 };
 pub use crate::stats::{BhPadj, benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
+mod junction_acc;
 #[cfg(test)]
 mod reduce_tests;
+pub use junction_acc::JunctionAcc;
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
@@ -168,17 +170,6 @@ impl PackedJunctionKey {
     }
 }
 
-/// Accumulated fragment-level counts for a single [`PackedJunctionKey`].
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JunctionAcc {
-    /// Deduplicated fragment split count (`n_{d,a}`).
-    pub split: u32,
-    /// Fragments phased to `ALT` (`H1`).
-    pub h1_alt: u32,
-    /// Fragments phased to `REF` (`H2`).
-    pub h2_ref: u32,
-}
-
 /// Contiguous exonic alignment block `[start, end)` (0-based half-open; small `<= 2 bp` indels bridged).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct AlignedSpan {
@@ -207,6 +198,8 @@ pub struct CandidateJunction {
     pub left_anchor: u16,
     pub right_anchor: u16,
     pub strand: SpliceStrand,
+    /// The read fits another locus equally well.
+    pub ambiguous: bool,
 }
 
 impl CandidateJunction {
@@ -225,6 +218,7 @@ impl CandidateJunction {
             left_anchor,
             right_anchor,
             strand,
+            ambiguous: false,
         }
     }
 }
@@ -292,7 +286,12 @@ impl SpliceTensorShard {
         // 1. Validate per-mate overhangs BEFORE fragment-level deduplication.
         let mut seen_keys = [PackedJunctionKey(0); 16];
         let mut n_seen = 0usize;
-        for cand in junctions {
+        let mut seen_spill = Vec::new();
+        // A junction that one mate places uniquely is not ambiguous: look at those mates first.
+        let (unique, multi) = [false, true]
+            .map(|m| junctions.iter().filter(move |j| j.ambiguous == m))
+            .into();
+        for cand in unique.chain(multi) {
             if cand.left_anchor < m_u16 || cand.right_anchor < m_u16 {
                 continue;
             }
@@ -301,11 +300,14 @@ impl SpliceTensorShard {
             else {
                 continue;
             };
-            if !seen_keys[..n_seen].contains(&key) {
-                self.record_junction_hit(key, haplotype, 1);
+            if !seen_keys[..n_seen].contains(&key) && !seen_spill.contains(&key) {
+                *self.junctions.entry(key).or_default() +=
+                    JunctionAcc::hits(1, haplotype, cand.ambiguous);
                 if n_seen < seen_keys.len() {
                     seen_keys[n_seen] = key;
                     n_seen += 1;
+                } else {
+                    seen_spill.push(key);
                 }
             }
         }
@@ -333,7 +335,8 @@ impl SpliceTensorShard {
     /// Directly accumulate a pre-counted split junction (used for cohort merging / fixtures).
     pub fn add_direct_junction_count(&mut self, key: PackedJunctionKey, count: u32) {
         if count > 0 {
-            self.record_junction_hit(key, HaplotypeTag::Unknown, count);
+            *self.junctions.entry(key).or_default() +=
+                JunctionAcc::hits(count, HaplotypeTag::Unknown, false);
         }
     }
 
@@ -346,17 +349,6 @@ impl SpliceTensorShard {
         let delta = count as i32;
         self.add_delta(chrom_id, boundary_pos, delta);
         self.add_delta(chrom_id, boundary_pos.saturating_add(1), -delta);
-    }
-
-    #[inline]
-    fn record_junction_hit(&mut self, key: PackedJunctionKey, hap: HaplotypeTag, inc: u32) {
-        let entry = self.junctions.entry(key).or_default();
-        entry.split += inc;
-        match hap {
-            HaplotypeTag::AltH1 => entry.h1_alt += inc,
-            HaplotypeTag::RefH2 => entry.h2_ref += inc,
-            HaplotypeTag::Unknown => {}
-        }
     }
 
     fn apply_merged_eroded_intervals(&mut self, chrom_id: u8, eroded: &mut [(u32, u32)]) {
@@ -392,10 +384,7 @@ impl SpliceTensorShard {
 
     fn add_junctions(&mut self, entries: impl IntoIterator<Item = JunctionEntry>) {
         for (k, acc) in entries {
-            let dst = self.junctions.entry(k).or_default();
-            dst.split += acc.split;
-            dst.h1_alt += acc.h1_alt;
-            dst.h2_ref += acc.h2_ref;
+            *self.junctions.entry(k).or_default() += acc;
         }
     }
 
@@ -495,11 +484,16 @@ pub fn reduce_splice_shards(
     }
 }
 
+/// [`Fraser2JaccardRow::ambiguous_split`] of a table written before that count existed.
+pub const AMBIGUOUS_UNKNOWN: u32 = u32::MAX;
+
 /// Per-intron `FRASER 2.0` Intron Jaccard Index output record.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fraser2JaccardRow {
     pub key: PackedJunctionKey,
     pub split_count: u32,
+    /// Fragments of `split_count` that fit another locus equally well.
+    pub ambiguous_split: u32,
     pub h1_alt_count: u32,
     pub h2_ref_count: u32,
     pub donor_split_sum: u32,
@@ -548,6 +542,7 @@ fn eval_sample_jaccard_at(
         Fraser2JaccardRow {
             key: k,
             split_count: acc.split,
+            ambiguous_split: acc.ambiguous,
             h1_alt_count: acc.h1_alt,
             h2_ref_count: acc.h2_ref,
             donor_split_sum: d_sum,

@@ -1,6 +1,8 @@
+mod support;
+
 use std::path::Path;
 
-use pulsar_core::aligner::{IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
+use pulsar_core::aligner::{HOM_ALT_FLAG, IndexSnp, MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use pulsar_core::realign::RealignTier;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{AlignedSpan, CandidateJunction, Fraser2CohortOutlier, SpliceStrand};
@@ -42,11 +44,15 @@ fn test_ga4gh_sha512t24u_official_vectors() {
 
 #[test]
 fn test_ga4gh_sha512t24u_real_rnavar_genome() {
-    let fasta_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/rnavar/genome.fasta");
-    if !fasta_path.exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/raw/rnavar");
+    if !support::data_or_skip(
+        "test_ga4gh_sha512t24u_real_rnavar_genome",
+        &root,
+        &["genome.fasta"],
+    ) {
         return;
     }
+    let fasta_path = root.join("genome.fasta");
     let contigs = read_fasta(&fasta_path).unwrap_or_default();
     assert_eq!(contigs.len(), 1);
     assert_eq!(contigs[0].name, "chr22");
@@ -210,7 +216,7 @@ fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
     assert!(unm_lines[1].starts_with("read_001\t141\t*\t0\t0\t*\t*\t0\t0\t"));
 }
 
-fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> MateAlignment {
+fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u16, delta: i8) -> MateAlignment {
     let mut spans = [AlignedSpan::new(0, 0, 0); MAX_MATE_SPANS];
     spans[0] = AlignedSpan::new(g_s, g_e, 10);
     MateAlignment {
@@ -223,6 +229,7 @@ fn make_indel_mate(is_rc: bool, g_s: u32, g_e: u32, r_pos: u8, delta: i8) -> Mat
         hp: 0,
         ps: 0,
         soft_clipped: 0,
+        concordant: None,
         r_start: 0,
         r_end: 10,
         indel_r_pos: r_pos,
@@ -287,6 +294,7 @@ fn sample_fraser_outlier() -> Fraser2CohortOutlier {
             key: PackedJunctionKey::new(0, 4, 12, SpliceStrand::Forward)
                 .unwrap_or(PackedJunctionKey(0)),
             split_count: 40,
+            ambiguous_split: 0,
             h1_alt_count: 20,
             h2_ref_count: 20,
             donor_split_sum: 40,
@@ -302,6 +310,26 @@ fn sample_fraser_outlier() -> Fraser2CohortOutlier {
         p_value: 1.0e-18,
         padj_fdr: 2.0e-18,
     }
+}
+
+/// The flag that marks a homozygous site in the index must not reach the ALT base of the table.
+#[test]
+fn fraser2_table_names_the_alt_base_of_a_homozygous_variant() {
+    let contigs = [FastaContig {
+        name: String::from("chr3"),
+        seq: b"ACGTACGTACGTACGT".to_vec(),
+    }];
+    let snp = |alt_base| IndexSnp {
+        chrom_id: 0,
+        pos_0b: 6,
+        alt_base,
+    };
+    let table = |alt| {
+        let recs = build_fraser2_records("S", &contigs, &[sample_fraser_outlier()], &[snp(alt)]);
+        format_fraser2_tsv(&recs)
+    };
+    assert!(table(b'A').contains("\tchr3-7-G-A\t"));
+    assert_eq!(table(b'A' | HOM_ALT_FLAG), table(b'A'));
 }
 
 #[test]

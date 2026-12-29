@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deep-input variant of run.sh: one align over 4 B7 SR samples at once (CTRL_02..CTRL_05, ~120M pairs) under time -v,
-# sampling VmRSS and spill-dir size every 2 s. Usage: sbatch run_deep.sh <pulsar bin> <tag>
+# sampling VmRSS and the size of the unlinked spill files every 2 s. Usage: sbatch run_deep.sh <pulsar bin> <tag>
 #SBATCH -p medium -c 16 --mem=200G -t 12:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/deep_%j.log
 set -euo pipefail
 M=$SCRATCH/memfix
@@ -20,7 +20,8 @@ t0=$(date +%s)
 while kill -0 "$tpid" 2>/dev/null; do
   p=$(pgrep -P "$tpid" -n || true)
   rss=$([[ -n $p ]] && awk '/^VmRSS/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0)
-  spill=$({ du -sb "$out"/x.bam.pulsar-sort.* 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')
+  # sorted runs are unlinked files: only the open handles show them
+  spill=$({ [[ -n $p ]] && find -L "/proc/$p/fd" -maxdepth 1 -type f -links 0 -printf '%s\n' 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')
   echo "$(($(date +%s) - t0)) ${rss:-0} $spill" >>"$out/rss.txt"
   sleep 2
 done

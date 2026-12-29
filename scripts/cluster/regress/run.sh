@@ -7,10 +7,14 @@
 # Inputs: B7 pilot (chr21+22) + full-genome samples, v0.20 H13b fixture, memfix/sub 10M pairs, PE250 sim (prep.sh),
 # all under $PULSAR_GATE (default cephfs-2 unmirrored, not purged; fill it once with `sbatch stage.sh`).
 set -euo pipefail
-R=$SCRATCH/regress # outputs, logs, bins (scratch)
+R=${PULSAR_REGRESS_OUT:-$SCRATCH/regress} # outputs, logs, bins (scratch)
+export PULSAR_REGRESS_OUT=$R
 export PULSAR_GATE=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate} # inputs (stage.sh); cell/prep jobs inherit it
+CONSTRAINT=${SLURM_CONSTRAINT-cascadelake} # set SLURM_CONSTRAINT="" to disable CPU pinning
+copt=(); [[ -n $CONSTRAINT ]] && copt=(-C "$CONSTRAINT")
+excl=(--exclude=hpc-node,hpc-node)
 here=$(cd "$(dirname "$0")" && pwd)
-export RG_SCRIPTS=$here # cmp.sh finds smoke_norm.py here (sbatch exports the environment)
+export RG_SCRIPTS=$here # cmp.sh finds cmp_lib.sh and smoke_norm.py here (sbatch exports the environment)
 a=$(readlink -f "${1:?old bin}") b=$(readlink -f "${2:?new bin}") label=${3:?label}
 shift 3
 cells=("$@")
@@ -21,16 +25,16 @@ mkdir -p "$L/a" "$L/b" "$R/logs"
 printf '%s\n' "${cells[@]}" >"$L/cells"
 printf 'a %s %s\nb %s %s\n' "$a" "$(md5sum <"$a" | cut -c1-32)" "$b" "$(md5sum <"$b" | cut -c1-32)" >"$L/bins"
 dep=""
-[[ -s $PULSAR_GATE/in/pe250/R2.fq.gz && -s $PULSAR_GATE/in/q/CASE_04_q3/R2.fq.gz ]] || dep=--dependency=afterok:$(sbatch --parsable -o "$R/logs/prep_%j.log" "$here/prep.sh")
+[[ -s $PULSAR_GATE/in/pe250/R2.fq.gz && -s $PULSAR_GATE/in/q/CASE_04_q3/R2.fq.gz ]] || dep=--dependency=afterok:$(sbatch --parsable "${excl[@]}" -o "$R/logs/prep_%j.log" "$here/prep.sh")
 jobs=()
 for c in "${cells[@]}"; do
   res=(); [[ $c == *full* || $c == h13b ]] && res=(-p medium --mem=128G -t 12:00:00)
   for s in a b; do
     bin=$a; [[ $s == b ]] && bin=$b
-    jobs+=("$(sbatch --parsable ${dep:+"$dep"} "${res[@]}" -J "rg-$c" -o "$R/logs/${label}_${s}_${c}_%j.log" \
+    jobs+=("$(sbatch --parsable ${dep:+"$dep"} "${copt[@]}" "${excl[@]}" "${res[@]}" -J "rg-$c" -o "$R/logs/${label}_${s}_${c}_%j.log" \
       "$here/cell.sh" "$bin" "$L/$s" "$c")")
   done
 done
-cj=$(sbatch --parsable --dependency=afterany:"$(IFS=:; echo "${jobs[*]}")" -o "$R/logs/${label}_cmp_%j.log" \
+cj=$(sbatch --parsable "${excl[@]}" --dependency=afterany:"$(IFS=:; echo "${jobs[*]}")" -o "$R/logs/${label}_cmp_%j.log" \
   "$here/cmp.sh" "$label")
 echo "label=$label cells=${#cells[@]} jobs=${#jobs[@]} cmp=$cj -> $L/verdict.tsv"

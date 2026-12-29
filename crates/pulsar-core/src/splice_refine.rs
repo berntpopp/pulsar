@@ -1,6 +1,5 @@
 //! Advanced splice-junction refinement (`v0.5.0`): deferred soft-clip rescue (`1.1-Pass`),
-//! seedless `AG..GT` micro-exon scanning, `MaxEnt` PWM snapping, and fusion/`circRNA` `BSJ` detection.
-// loc-allow: microexon GTF strand filtering and regression tests
+//! seedless `AG..GT` micro-exon scanning and `MaxEnt` PWM snapping (fusions: `splice_fusion.rs`).
 
 use std::cmp::Reverse;
 
@@ -10,45 +9,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
-use crate::aligner_long::{
-    LongCoreOpts, LongReadAlignment, align_long_read_core, populate_long_nm_fast,
-};
+use crate::aligner_long::{LongReadAlignment, populate_long_nm_fast};
 use crate::aligner_long_chain::find_exon_a_end_q_offset;
 use crate::aligner_long_cigar::{
-    count_exact, is_canonical_splice_motif, orient_seq, populate_long_alignment_cigar, resize_span,
+    count_exact, is_canonical_splice_motif, populate_long_alignment_cigar, resize_span,
     sync_junction_anchors,
 };
-use crate::fusion_flank::partner_flanks_similar;
 use crate::seq_flat::ReadSeqs;
+pub use crate::splice_fusion::{
+    BackSpliceCircRna, FusionCandidate, detect_fusions_and_circrna,
+    detect_fusions_and_circrna_store, detect_fusions_and_circrna_with_spans,
+};
 use crate::splice_motif::{
     find_exon_b_q_offset, insert_microexon_into_aln, scan_intron_for_microexon,
 };
 use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand, classify_intron_motif};
-
-/// Chimeric gene fusion alignment candidate with `GA4GH` `SA:Z` supplementary tag metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FusionCandidate {
-    pub read_idx: usize,
-    pub chrom_a: u8,
-    pub breakpoint_a_0b: u32,
-    pub strand_a: SpliceStrand,
-    pub chrom_b: u8,
-    pub breakpoint_b_0b: u32,
-    pub strand_b: SpliceStrand,
-    pub split_query_offset: u32,
-    pub sa_tag: String,
-}
-
-/// Circular RNA (`circRNA`) Back-Spliced Junction (`BSJ`) call where downstream read sequence splices
-/// into an upstream genomic acceptor (`acceptor_0b < donor_0b` on `+` strand).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackSpliceCircRna {
-    pub chrom_id: u8,
-    pub donor_0b: u32,
-    pub acceptor_0b: u32,
-    pub strand: SpliceStrand,
-    pub support_reads: u32,
-}
 
 /// Summary report from running the 4-stage splice refinement & structural RNA pipeline on a cohort.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,16 +405,6 @@ pub(crate) fn find_read_microexon(
 
 type PartnerMap = FxHashMap<(u8, u32), Vec<(u32, SpliceStrand, u32)>>;
 
-/// Stage 3 ("1.1-Pass" Deferred Soft-Clip Rescue): Rescue `5..=24 bp` terminal overhangs at novel splice sites.
-/// Caller must refresh NM/CIGAR; [`refine_long_cohort_splicing`] does this.
-pub fn rescue_deferred_softclips_long<S: AsRef<[u8]> + Sync>(
-    index: &VariantSplicedIndex,
-    reads: &[S],
-    alignments: &mut [Option<LongReadAlignment>],
-) -> usize {
-    rescue_deferred_softclips_long_store(index, reads, alignments)
-}
-
 fn rescue_deferred_softclips_long_store<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
     reads: &R,
@@ -507,25 +472,26 @@ fn try_rescue_softclip(
         let cand = [sp.start, sp.end][usize::from(is_right)].saturating_add_signed(delta);
         let adj_q = base_q.saturating_add_signed(delta as isize);
         let rem = [adj_q, seq.len().saturating_sub(adj_q)][usize::from(is_right)];
-        let ok = [cand + 8 < sp.end, cand > sp.start + 8][usize::from(is_right)];
+        let ok = [cand + 8 < sp.end, cand > sp.start + 8][usize::from(is_right)]
+            && adj_q <= seq.len()
+            && rem <= seq.len();
         let Some(list) = partners_map
             .get(&(aln.chrom_id, cand))
             .filter(|_| ok && (5..=24).contains(&rem))
         else {
             continue;
         };
+        let q_sl = if is_right {
+            &seq[adj_q..adj_q + rem]
+        } else {
+            &seq[..rem]
+        };
         for &(p, st, _) in list {
             let (pu, r_u32) = (p as usize, u32::try_from(rem).unwrap_or(0));
-            let Some(rs) = [pu.checked_sub(rem), Some(pu)][usize::from(is_right)] else {
+            let Some(r_sl) = [pu.checked_sub(rem), Some(pu)][usize::from(is_right)]
+                .and_then(|rs| ref_seq.get(rs..rs + rem))
+            else {
                 continue;
-            };
-            let Some(r_sl) = ref_seq.get(rs..rs + rem) else {
-                continue;
-            };
-            let q_sl = if is_right {
-                &seq[adj_q..adj_q + rem]
-            } else {
-                &seq[..rem]
             };
             let m = count_exact(q_sl, r_sl);
             if rem - m <= 1 {
@@ -554,244 +520,8 @@ fn try_rescue_softclip(
     false
 }
 
-/// Stage 4: Split-Chain Chimeric Gene Fusion (`SA:Z`) & Circular RNA (`circRNA` Back-Splicing `BSJ`) Detector.
-#[must_use]
-pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
-    index: &VariantSplicedIndex,
-    reads: &[S],
-    alignments: &[Option<LongReadAlignment>],
-    cfg: &AlignConfig,
-) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
-    detect_fusions_and_circrna_with_spans(index, reads, alignments, cfg, None)
-}
-
-/// Stage 4 with optional per-chrom sorted transcript spans (`(start_0b, end_0b)`):
-/// when spans are available for a contig, `circRNA` requires a single span covering both
-/// breakpoints, and same-strand `< 500 kb` splits in distinct spans are accepted as fusions.
-#[must_use]
-pub fn detect_fusions_and_circrna_with_spans<S: AsRef<[u8]> + Sync>(
-    index: &VariantSplicedIndex,
-    reads: &[S],
-    alignments: &[Option<LongReadAlignment>],
-    cfg: &AlignConfig,
-    tx_spans: Option<&[Vec<(u32, u32)>]>,
-) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
-    detect_fusions_and_circrna_store(index, reads, alignments, cfg, tx_spans)
-}
-
-/// [`detect_fusions_and_circrna_with_spans`] over any [`ReadSeqs`] store.
-#[must_use]
-pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
-    index: &VariantSplicedIndex,
-    reads: &R,
-    alignments: &[Option<LongReadAlignment>],
-    cfg: &AlignConfig,
-    tx_spans: Option<&[Vec<(u32, u32)>]>,
-) -> (Vec<FusionCandidate>, Vec<BackSpliceCircRna>) {
-    // Partners are annotated genes: without the annotation bonus a spliced partner segment loses
-    // to its processed pseudogene or falls below the `MAPQ` 20 gate (RPS27, #364/#365); for the same
-    // reason no annotation-blind second opinion (it lost 2 B7 cDNA fusions, #365).
-    let mut cfg = *cfg;
-    cfg.junction.neutral_rank = false;
-    let opts = LongCoreOpts {
-        emit_cigar: false,
-        second_opinion: false,
-    };
-    let supp_hits: Vec<_> = alignments
-        .par_iter()
-        .enumerate()
-        .map_init(Vec::new, |seq_buf, (r_idx, aln_opt)| {
-            let aln = aln_opt.as_ref()?;
-            reads
-                .with_seq(r_idx, seq_buf, |raw| {
-                    align_best_clip(index, raw, aln, &cfg, opts)
-                })
-                .map(|(split_q, len, is_head, sub)| (r_idx, split_q, len, is_head, sub))
-        })
-        .flatten()
-        .collect();
-
-    let (mut fusions, mut bsj_counts) = (Vec::new(), FxHashMap::default());
-    for &(r_idx, split_q, seq_len, is_head, ref sub) in &supp_hits {
-        if let Some(aln) = alignments.get(r_idx).and_then(Option::as_ref) {
-            let spans = tx_spans
-                .and_then(|s| s.get(usize::from(aln.chrom_id)))
-                .map_or(&[][..], Vec::as_slice);
-            let m = (r_idx, split_q, seq_len, is_head);
-            classify_supplementary_split(
-                index,
-                spans,
-                m,
-                (aln, sub),
-                (&mut fusions, &mut bsj_counts),
-            );
-        }
-    }
-    let mut circ_rnas: Vec<_> = bsj_counts
-        .into_iter()
-        .map(|(k, support_reads)| BackSpliceCircRna {
-            chrom_id: k.0,
-            donor_0b: k.1,
-            acceptor_0b: k.2,
-            strand: k.3,
-            support_reads,
-        })
-        .collect();
-    circ_rnas.sort_by_key(|c| (c.chrom_id, c.acceptor_0b, c.donor_0b));
-    (fusions, circ_rnas)
-}
-
-fn align_best_clip(
-    index: &VariantSplicedIndex,
-    raw_read: &[u8],
-    aln: &LongReadAlignment,
-    cfg: &AlignConfig,
-    opts: LongCoreOpts,
-) -> Option<(usize, usize, bool, LongReadAlignment)> {
-    let r_len = raw_read.len();
-    let (q_start, q_end) = aln_query_bounds(aln, r_len);
-    let rem_tail = r_len.saturating_sub(q_end);
-    if q_end.saturating_sub(q_start) + 45 >= r_len || (rem_tail < 35 && q_start < 35) {
-        return None;
-    }
-    let _chr = index.chroms.get(usize::from(aln.chrom_id))?;
-    let seq = orient_seq(raw_read, aln.is_rc);
-    let (tail, head) = (
-        (&seq[q_end..], q_end, false),
-        (&seq[..q_start], q_start, true),
-    );
-    let order = if q_start > rem_tail {
-        [head, tail]
-    } else {
-        [tail, head]
-    };
-    order.into_iter().find_map(|(sub_seq, split_q, is_head)| {
-        (!is_low_complexity_tail(sub_seq))
-            .then(|| align_long_read_core(index, sub_seq, cfg, opts))
-            .flatten()
-            .filter(|s| s.mapq >= 20)
-            .map(|sub| (split_q, seq.len(), is_head, sub))
-    })
-}
-
-fn span_relation(spans: &[(u32, u32)], a: u32, b: u32) -> (bool, bool, bool) {
-    if spans.is_empty() {
-        return (false, false, false);
-    }
-    let in_span = |p: u32| {
-        let hi = spans.partition_point(|&(s, _)| s <= p);
-        spans[..hi].iter().any(|&(_, e)| p <= e)
-    };
-    let (in_a, in_b) = (in_span(a), in_span(b));
-    let (lo, hi_p) = (a.min(b), a.max(b));
-    let same = in_a
-        && in_b
-        && spans[..spans.partition_point(|&(s, _)| s <= lo)]
-            .iter()
-            .any(|&(_, e)| hi_p <= e);
-    (same, !same && in_a && in_b, in_a || in_b)
-}
-
-type SplitOut<'a> = (
-    &'a mut Vec<FusionCandidate>,
-    &'a mut FxHashMap<(u8, u32, u32, SpliceStrand), u32>,
-);
-
-pub(crate) fn classify_supplementary_split(
-    index: &VariantSplicedIndex,
-    chrom_spans: &[(u32, u32)],
-    (r_idx, split_q, seq_len, is_head): (usize, usize, usize, bool),
-    (primary, supp): (&LongReadAlignment, &LongReadAlignment),
-    (fusions, bsj_counts): SplitOut<'_>,
-) {
-    let sub_len = [seq_len - split_q, split_q][usize::from(is_head)];
-    let m = (supp.q_end.saturating_sub(supp.q_start) as usize).max(1);
-    let supp_lead = [
-        supp.q_start as usize,
-        sub_len.saturating_sub(supp.q_end as usize),
-    ][usize::from(supp.is_rc)];
-    let split_gap = [supp_lead, sub_len.saturating_sub(supp_lead + m)][usize::from(is_head)];
-    if supp.mapq < 20 || split_gap > 30 {
-        return;
-    }
-    let actual_supp_rc = primary.is_rc ^ supp.is_rc;
-    let ((s5, rc5), (s3, rc3)) = [
-        ((primary, primary.is_rc), (supp, actual_supp_rc)),
-        ((supp, actual_supp_rc), (primary, primary.is_rc)),
-    ][usize::from(is_head)];
-    let bp_supp = [supp.start, supp.end][usize::from(supp.is_rc != is_head)];
-    let (bp_a, bp_b) = [(primary.end, bp_supp), (bp_supp, primary.start)][usize::from(is_head)];
-    let same_cs = supp.chrom_id == primary.chrom_id && !supp.is_rc;
-    let (same_span, distinct_spans, any_in_span) = span_relation(chrom_spans, bp_a, bp_b);
-    if same_cs
-        && s3.start <= s5.start
-        && s5.end.saturating_sub(s3.start) <= 100_000
-        && (chrom_spans.is_empty() || same_span || !any_in_span)
-    {
-        let st = primary
-            .junctions
-            .first()
-            .or(supp.junctions.first())
-            .map_or(SpliceStrand::Forward, |j| j.strand);
-        *bsj_counts
-            .entry((primary.chrom_id, s5.end, s3.start, st))
-            .or_insert(0) += 1;
-        return;
-    }
-    let (p_end, s_end) = (
-        (primary.chrom_id, [bp_a, bp_b][usize::from(is_head)], false),
-        (supp.chrom_id, bp_supp, supp.is_rc),
-    );
-    let (end_a, end_b) = [(p_end, s_end), (s_end, p_end)][usize::from(is_head)];
-    if (!same_cs || distinct_spans || bp_b.abs_diff(bp_a) > 500_000)
-        && !partner_flanks_similar(index, end_a, end_b)
-    {
-        let lead = [split_q, 0][usize::from(is_head)] + supp_lead;
-        let sa_tag = supp_sa_tag(index, supp, actual_supp_rc, (lead, seq_len, m));
-        let st = |rc: bool| [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(rc)];
-        fusions.push(FusionCandidate {
-            read_idx: r_idx,
-            chrom_a: s5.chrom_id,
-            breakpoint_a_0b: bp_a,
-            strand_a: st(rc5),
-            chrom_b: s3.chrom_id,
-            breakpoint_b_0b: bp_b,
-            strand_b: st(rc3),
-            split_query_offset: u32::try_from(split_q).unwrap_or(0),
-            sa_tag,
-        });
-    }
-}
-
-/// `SA:Z` tag of the supplementary part of a read: `lead` query bases before its `m` aligned ones.
-fn supp_sa_tag(
-    index: &VariantSplicedIndex,
-    supp: &LongReadAlignment,
-    actual_supp_rc: bool,
-    (lead, seq_len, m): (usize, usize, usize),
-) -> String {
-    let chr_b = index
-        .chroms
-        .get(usize::from(supp.chrom_id))
-        .map_or("chr?", |c| c.name.as_str());
-    let st_c = ['+', '-'][usize::from(actual_supp_rc)];
-    let tail = seq_len.saturating_sub(lead + m);
-    let (l_c, r_c) = [(lead, tail), (tail, lead)][usize::from(supp.is_rc)];
-    let (mut ls, mut rs) = (format!("{l_c}S"), format!("{r_c}S"));
-    ls.truncate(usize::from(l_c > 0) * ls.len());
-    rs.truncate(usize::from(r_c > 0) * rs.len());
-    let (pos_b, mq) = (supp.start + 1, supp.mapq);
-    format!("SA:Z:{chr_b},{pos_b},{st_c},{ls}{m}M{rs},{mq},0;")
-}
-
-fn is_low_complexity_tail(seq: &[u8]) -> bool {
-    let n = seq.len();
-    let cnt = |c: u8| seq.iter().filter(|b| b.eq_ignore_ascii_case(&c)).count();
-    n < 35 || cnt(b'A') * 4 >= n * 3 || cnt(b'T') * 4 >= n * 3
-}
-
 #[inline]
-fn aln_query_bounds(aln: &LongReadAlignment, seq_len: usize) -> (usize, usize) {
+pub(crate) fn aln_query_bounds(aln: &LongReadAlignment, seq_len: usize) -> (usize, usize) {
     let q_start = (aln.q_start as usize).min(seq_len);
     let sum_len: usize = aln.spans.iter().map(|s| (s.end - s.start) as usize).sum();
     let q_end = [q_start + sum_len, aln.q_end as usize][usize::from(aln.q_end > aln.q_start)];
@@ -799,213 +529,5 @@ fn aln_query_bounds(aln: &LongReadAlignment, seq_len: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aligner::{IndexContig, IndexTranscript};
-
-    type SplitRes = (
-        Vec<FusionCandidate>,
-        FxHashMap<(u8, u32, u32, SpliceStrand), u32>,
-    );
-
-    fn run_split(
-        idx: &VariantSplicedIndex,
-        spans: &[(u32, u32)],
-        meta: (usize, usize, usize, bool),
-        pair: (&LongReadAlignment, &LongReadAlignment),
-    ) -> SplitRes {
-        let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
-        classify_supplementary_split(idx, spans, meta, pair, (&mut fus, &mut bsj));
-        (fus, bsj)
-    }
-
-    #[test]
-    fn pwm_symmetry_annotated_4bp_microexon_multipass_circrna_and_inverted_supp() {
-        let mut fwd = vec![b'C'; 200];
-        fwd[58..66].copy_from_slice(b"AGGTAAGT");
-        fwd[125..142].copy_from_slice(b"TTTTTTTCCTCTTAGGA");
-        let (rc, st) = (orient_seq(&fwd, true), SpliceStrand::Forward);
-        let sf = score_splice_motif_pwm(&fwd, 60, 140, st);
-        let sr = score_splice_motif_pwm(&rc, 60, 140, SpliceStrand::Reverse);
-        assert!(sf > 10.0 && (sf - sr).abs() < 1e-6);
-
-        let r: Vec<u8> = (0..4000).map(|i| b"ACGT"[((i * 997) >> 4) & 3]).collect();
-        let exons = vec![(900, 1000), (2000, 2004), (3000, 3100)];
-        let tx = [IndexTranscript {
-            chrom_id: 0,
-            strand: st,
-            exons,
-        }];
-        let c1 = [IndexContig {
-            name: "c1".into(),
-            seq: r.clone(),
-        }];
-        let idx = VariantSplicedIndex::build(&c1, &[], &tx);
-        let seq = [&r[900..1000], &r[2000..2004], &r[3000..3100]].concat();
-        let spans = vec![
-            AlignedSpan::new(900, 1000, 100),
-            AlignedSpan::new(3000, 3100, 100),
-        ];
-        let aln = LongReadAlignment {
-            spans,
-            junctions: vec![CandidateJunction::new(1000, 3000, 100, 100, st)],
-            ..Default::default()
-        };
-        assert_eq!(
-            find_read_microexon(&idx.chroms[0], &seq, &aln)[0].2,
-            (2000, 2004)
-        );
-        let rev_tx = [IndexTranscript {
-            chrom_id: 0,
-            strand: SpliceStrand::Reverse,
-            exons: vec![(900, 1000), (2000, 2004), (3000, 3100)],
-        }];
-        let rev_idx = VariantSplicedIndex::build(&c1, &[], &rev_tx);
-        assert_eq!(find_read_microexon(&rev_idx.chroms[0], &seq, &aln), vec![]);
-
-        let (mut p, mut c2, mut inv) = (aln.clone(), aln.clone(), aln);
-        (p.start, p.end, c2.start, c2.end, c2.q_end) = (1000, 1500, 1000, 1400, 400);
-        let (_, bsj) = run_split(&idx, &[], (0, 500, 900, false), (&p, &c2));
-        assert_eq!(bsj.get(&(0, 1500, 1000, st)), Some(&1));
-        (inv.chrom_id, inv.is_rc, inv.start, inv.end) = (1, true, 2000, 2140);
-        (inv.q_start, inv.q_end) = (10, 150);
-        let (fus, _) = run_split(&idx, &[], (0, 400, 560, false), (&p, &inv));
-        assert_eq!(
-            (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
-            (1500, 2140)
-        );
-        assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,"));
-    }
-
-    /// #395: with per-chrom transcript spans, accept < 500 kb same-strand clinical fusions
-    /// (DNAJB1-PRKACA-like 400 kb del, FGFR3-TACC3-like 70 kb tandem dup) across distinct spans,
-    /// while classifying back-splices inside a single span as circRNA.
-    #[test]
-    fn transcript_spans_separate_clinical_fusions_from_circrna() {
-        let mut x = 0x517C_C1B7_2722_0A95u64;
-        let seq: Vec<u8> = (0..450_000)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                b"ACGT"[(x & 3) as usize]
-            })
-            .collect();
-        let idx = VariantSplicedIndex::build(
-            &[IndexContig {
-                name: "chr1".into(),
-                seq,
-            }],
-            &[],
-            &[],
-        );
-        let mk = |start: u32, end: u32| LongReadAlignment {
-            start,
-            end,
-            q_end: end - start,
-            mapq: 60,
-            ..Default::default()
-        };
-        let spans = [(10_000, 20_000), (80_000, 90_000), (410_000, 420_000)];
-        // 1. DNAJB1-PRKACA-like 400 kb deletion across distinct spans (10-20k -> 410-420k).
-        let (fus, bsj) = run_split(
-            &idx,
-            &spans,
-            (0, 500, 900, false),
-            (&mk(12_000, 12_500), &mk(412_000, 412_400)),
-        );
-        assert_eq!((fus.len(), bsj.len()), (1, 0));
-        assert_eq!(
-            (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
-            (12_500, 412_000)
-        );
-        // 2. FGFR3-TACC3-like 70 kb tandem duplication (80-90k -> 10-20k; s3 < s5, <= 100 kb).
-        let (fus, bsj) = run_split(
-            &idx,
-            &spans,
-            (1, 500, 900, false),
-            (&mk(82_000, 82_500), &mk(12_000, 12_400)),
-        );
-        assert_eq!((fus.len(), bsj.len()), (1, 0));
-        assert_eq!(
-            (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
-            (82_500, 12_000)
-        );
-        // 3. True same-gene circRNA (both breakpoints inside 10_000..=20_000).
-        let (fus, bsj) = run_split(
-            &idx,
-            &spans,
-            (2, 500, 900, false),
-            (&mk(15_000, 15_500), &mk(12_000, 12_400)),
-        );
-        assert_eq!((fus.len(), bsj.len()), (0, 1));
-        assert_eq!(
-            bsj.get(&(0, 15_500, 12_000, SpliceStrand::Forward)),
-            Some(&1)
-        );
-    }
-
-    /// #395: longer non-low-complexity clip is aligned first (5' vs 3'), falling back to the
-    /// shorter clip if the longer one fails to map with `MAPQ >= 20`.
-    #[test]
-    fn clip_selector_prefers_longer_clip_and_falls_back_on_unmapped() {
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut mk_seq = |n: usize| -> Vec<u8> {
-            (0..n)
-                .map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    b"ACGT"[(x & 3) as usize]
-                })
-                .collect()
-        };
-        let (c1, c2) = (mk_seq(2_000), mk_seq(2_000));
-        let idx = VariantSplicedIndex::build(
-            &[
-                IndexContig {
-                    name: "chr1".into(),
-                    seq: c1.clone(),
-                },
-                IndexContig {
-                    name: "chr2".into(),
-                    seq: c2.clone(),
-                },
-            ],
-            &[],
-            &[],
-        );
-        let junk_3p = mk_seq(45); // non-low-complexity 3' clip that does not map
-        let read = [&c2[400..700], &c1[500..1_000], &junk_3p[..]].concat();
-        let pri = LongReadAlignment {
-            chrom_id: 0,
-            start: 500,
-            end: 1_000,
-            q_start: 300,
-            q_end: 800,
-            mapq: 60,
-            spans: vec![AlignedSpan::new(500, 1_000, 500)],
-            ..Default::default()
-        };
-        let (fus, _) =
-            detect_fusions_and_circrna(&idx, &[read], &[Some(pri)], &AlignConfig::default());
-        assert_eq!(fus.len(), 1);
-        assert_eq!((fus[0].chrom_a, fus[0].chrom_b), (1, 0));
-        // Fallback: longer 5' clip (200 bp) is unmapped junk -> falls back to shorter 3' clip (120 bp).
-        let read2 = [&mk_seq(200)[..], &c1[500..1_000], &c2[800..920]].concat();
-        let pri2 = LongReadAlignment {
-            chrom_id: 0,
-            start: 500,
-            end: 1_000,
-            q_start: 200,
-            q_end: 700,
-            mapq: 60,
-            spans: vec![AlignedSpan::new(500, 1_000, 500)],
-            ..Default::default()
-        };
-        let (fus2, _) =
-            detect_fusions_and_circrna(&idx, &[read2], &[Some(pri2)], &AlignConfig::default());
-        assert_eq!(fus2.len(), 1);
-        assert_eq!((fus2[0].chrom_a, fus2[0].chrom_b), (0, 1));
-    }
-}
+#[path = "splice_refine_tests.rs"]
+mod tests;

@@ -1,14 +1,15 @@
 //! `pulsar-core`: Pure, synchronous, zero-I/O computational kernels for PULSAR.
 //!
-//! Implements 2-bit/Purine-Pyrimidine (RY) syncmers, two-stage CCD-local write-combining
-//! radix binning, 64-byte cache-line hash/VCF graph structures, Zen 5 AVX-512 horizontal
+//! Implements 2-bit syncmers, 64-byte cache-line hash/VCF graph structures, Zen 5 AVX-512 horizontal
 //! abridged realignment, and inline zero-BAM `FRASER 2.0` / `Outrigger` splicing tensors.
 
 pub mod aligner;
 mod aligner_denovo;
 mod aligner_exec;
+mod aligner_exon_skip;
 mod aligner_extend;
 pub use aligner_exec::PairedStreamState;
+mod aligner_locus;
 pub mod aligner_long;
 mod aligner_long_blind;
 mod aligner_long_cand;
@@ -16,8 +17,10 @@ mod aligner_long_chain;
 pub mod aligner_long_cigar;
 mod aligner_long_gapdp;
 mod aligner_long_junc;
+mod aligner_long_locus;
 mod aligner_long_nw;
 mod aligner_long_nw_simd;
+mod aligner_long_rescue;
 pub mod aligner_long_seed;
 mod aligner_long_split;
 mod aligner_mate;
@@ -25,8 +28,9 @@ mod aligner_overhang_scan;
 mod aligner_rescue;
 mod aligner_site_pair;
 mod aligner_verify;
-pub mod binning;
+mod aligner_virtual;
 pub mod causal_splice;
+pub mod cohort_guard;
 pub mod config;
 pub mod coverage;
 mod coverage_regions;
@@ -36,19 +40,27 @@ pub mod index;
 pub mod index_dense;
 mod index_simd;
 pub mod junction_learn;
+mod ln_gamma_lanes;
+pub mod mate_ops;
 pub mod outrider_ae;
 pub mod outrider_null;
 pub mod outrider_qsel;
 pub mod phasing;
+mod phasing_alleles;
 pub mod phasing_indel;
 mod phasing_indel_cigar;
+mod phasing_indel_geno;
 mod phasing_mec;
 pub mod phasing_model;
+mod phasing_probe;
+mod phasing_rivals;
 mod phasing_sites;
 mod pos_sums;
 pub mod qc;
+mod qc_insert;
 pub mod quant;
 mod quant_ase_calls;
+mod quant_case_control;
 pub mod quant_diff;
 pub mod quant_outrider;
 mod quant_vcf_ase;
@@ -61,12 +73,20 @@ pub mod ref_planes;
 pub mod seq;
 pub mod seq_flat;
 pub mod short_vcf;
+mod short_vcf_format;
+mod short_vcf_genotype;
 mod short_vcf_indel;
 mod short_vcf_kinship;
+mod short_vcf_span;
+mod size_factors;
+mod splice_fusion;
 mod splice_motif;
 pub mod splice_refine;
 pub mod splicing;
 pub mod splicing_ae;
+mod splicing_ae_logit;
+mod splicing_ae_loo;
+pub mod splicing_ae_screen;
 mod splicing_cohort;
 mod splicing_events;
 pub mod splicing_gene;

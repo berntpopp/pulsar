@@ -1,24 +1,20 @@
 //! Plain and `.vcf.gz` variant loader and phased VCF v4.3 / `ASJ` TSV emitters.
-// loc-allow: plain/gzip VCF variant/cohort reader, phased VCF/ASJ emitters, and unit tests
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use pulsar_core::causal_splice::{CisVariantCandidate, SvType};
 use pulsar_core::phasing::{AlleleSpecificJunction, DiscoveredRnaVariant, VariantClass};
 use pulsar_core::phasing_indel::DiscoveredRnaIndel;
+use pulsar_core::short_vcf::compute_diploid_genotype_likelihoods;
 use pulsar_core::splicing::SpliceStrand;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IoError, open_maybe_gzip};
+pub use crate::vcf_cohort::read_cohort_cis_variants;
 
 /// Partitioned variant set ready for `RefAltCacheBlock` SNP bitplanes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "explicit *_by_chrom field names required by API"
-)]
 pub struct VcfVariantSet {
     /// Per-chromosome `(pos_0b, ref_base, alt_base)` SNP list.
     pub snps_by_chrom: FxHashMap<String, Vec<(u32, u8, u8)>>,
@@ -26,22 +22,53 @@ pub struct VcfVariantSet {
     pub hom_alt_by_chrom: FxHashMap<String, Vec<u32>>,
     /// Per-chromosome 0-based positions of unphased heterozygous (`0/1`) or site-only SNPs.
     pub unphased_het_by_chrom: FxHashMap<String, Vec<u32>>,
+    /// Per-chromosome 0-based positions of SNPs without a genotype of the sample (also in
+    /// `unphased_het_by_chrom`).
+    pub ungenotyped_by_chrom: FxHashMap<String, Vec<u32>>,
     /// Per-chromosome (unsorted) `(pos_0b, PS)` of phased het SNPs whose row carries a `FORMAT/PS`.
     pub phase_set_by_chrom: FxHashMap<String, Vec<(u32, u32)>>,
+    /// Rows skipped because they have fewer than 5 columns or no numeric `POS`.
+    pub malformed_rows: usize,
 }
 
 #[derive(Copy, Clone)]
 enum VcfZygosity {
-    PhasedHet { on_h2: bool, ps: Option<u32> },
+    PhasedHet {
+        on_h2: bool,
+        ps: Option<u32>,
+    },
     HomAlt,
     UnphasedHet,
+    /// No genotype of the sample: an index allele whose zygosity nobody knows.
+    Unknown,
+}
+
+impl VcfVariantSet {
+    /// Add the SNPs of rows without a genotype, except where another row has one: a multi-allelic
+    /// site split into rows can leave `./.` in some of them.
+    fn add_ungenotyped(&mut self, sites: Self) {
+        for (chrom, snps) in sites.snps_by_chrom {
+            let all = self.snps_by_chrom.entry(chrom.clone()).or_default();
+            let mut genotyped: Vec<u32> = all.iter().map(|s| s.0).collect();
+            genotyped.sort_unstable();
+            for snp in snps {
+                if genotyped.binary_search(&snp.0).is_err() {
+                    all.push(snp);
+                    push_unique_pos(&mut self.unphased_het_by_chrom, &chrom, snp.0);
+                    push_unique_pos(&mut self.ungenotyped_by_chrom, &chrom, snp.0);
+                }
+            }
+            all.sort_by_key(|s| s.0);
+        }
+    }
 }
 
 /// Load SNPs from a plain or `.vcf.gz` file (single-sample or site-only).
 ///
 /// Errors if the `#CHROM` header has more than one sample column; call
 /// [`read_vcf_variants_for_sample`] to select a sample from a multi-sample VCF.
-/// On site-only rows (no sample column), all valid `ALT` alleles are inserted.
+/// On rows without a genotype (no sample column, no `GT` or `./.`), all valid `ALT` alleles are
+/// inserted as ungenotyped sites.
 ///
 /// # Errors
 /// Returns [`IoError`] on file I/O failure or multi-sample ambiguity.
@@ -64,8 +91,8 @@ pub fn read_vcf_variants_for_sample(
 ) -> Result<VcfVariantSet, IoError> {
     let mut reader = open_maybe_gzip(path)?;
     let mut line = String::with_capacity(512);
-    let mut set = VcfVariantSet::default();
-    let (mut sample_col, mut saw_chrom_hdr) = (9usize, false);
+    let (mut set, mut sites) = (VcfVariantSet::default(), VcfVariantSet::default());
+    let (mut sample_col, mut saw_chrom_hdr, mut n_rows) = (9usize, false, 0usize);
 
     loop {
         line.clear();
@@ -78,16 +105,24 @@ pub fn read_vcf_variants_for_sample(
         if n == 0 {
             break;
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.starts_with("#CHROM") {
             saw_chrom_hdr = true;
             sample_col = resolve_vcf_sample_col(path, trimmed, sample)?;
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.trim().is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        parse_vcf_row(trimmed, sample_col, &mut set);
+        n_rows += 1;
+        let row = parse_vcf_row(trimmed, sample_col, [&mut set, &mut sites]);
+        set.malformed_rows += usize::from(row.is_none());
+    }
+    if set.malformed_rows == n_rows && (n_rows > 0 || !saw_chrom_hdr) {
+        return Err(IoError::Parse {
+            path: path.to_path_buf(),
+            detail: "no VCF: no row has 5 tab-separated columns and a numeric POS".to_owned(),
+        });
     }
     if let Some(sm) = sample
         && !saw_chrom_hdr
@@ -97,8 +132,10 @@ pub fn read_vcf_variants_for_sample(
             detail: format!("VCF lacks #CHROM header; cannot select --vcf-sample '{sm}'"),
         });
     }
+    set.add_ungenotyped(sites);
     let pos_lists = set.hom_alt_by_chrom.values_mut();
-    for v in pos_lists.chain(set.unphased_het_by_chrom.values_mut()) {
+    let pos_lists = pos_lists.chain(set.unphased_het_by_chrom.values_mut());
+    for v in pos_lists.chain(set.ungenotyped_by_chrom.values_mut()) {
         v.sort_unstable();
         v.dedup();
     }
@@ -132,27 +169,30 @@ fn resolve_vcf_sample_col(
     Ok(9)
 }
 
-fn parse_vcf_row(row: &str, sample_col: usize, set: &mut VcfVariantSet) {
+/// Add a row to the first set, or to the second one if the sample has no genotype there.
+/// `None` if it is no VCF row: fewer than 5 columns (`CHROM` to `ALT`), or no number as `POS`.
+fn parse_vcf_row(
+    row: &str,
+    sample_col: usize,
+    [set, sites]: [&mut VcfVariantSet; 2],
+) -> Option<()> {
     let cols: Vec<&str> = row.split('\t').collect();
     if cols.len() < 5 {
-        return;
+        return None;
     }
     let (chrom, pos_str, ref_s, alt_s) = (cols[0], cols[1], cols[3], cols[4]);
-    let filter_col = cols.get(6).copied().unwrap_or(".");
-    if !matches!(filter_col, "PASS" | "." | "") {
-        return;
-    }
-    let Ok(pos_1b) = pos_str.parse::<u32>() else {
-        return;
-    };
-    if pos_1b == 0 || ref_s.is_empty() {
-        return;
+    let pos_1b = pos_str.parse::<u32>().ok()?;
+    let filter = cols.get(6).copied().unwrap_or(".");
+    if !matches!(filter, "PASS" | "." | "") || pos_1b == 0 || ref_s.is_empty() {
+        return Some(());
     }
     let (r_bytes, pos_0b) = (ref_s.as_bytes(), pos_1b - 1);
     if cols.len() >= 10 {
-        let Some(gt) = sample_field(&cols, sample_col, "GT").filter(|s| !s.is_empty()) else {
-            return;
-        };
+        let gt = sample_field(&cols, sample_col, "GT").unwrap_or(".");
+        if gt.split(['/', '|']).all(|a| matches!(a, "" | ".")) {
+            insert_ungenotyped(sites, (chrom, pos_0b), r_bytes, alt_s);
+            return Some(());
+        }
         let phased = gt.contains('|');
         let ps = sample_field(&cols, sample_col, "PS").and_then(|s| s.parse::<u32>().ok());
         let mut parts = gt.split(['/', '|']).map(|t| t.parse::<usize>().ok());
@@ -175,16 +215,23 @@ fn parse_vcf_row(row: &str, sample_col: usize, set: &mut VcfVariantSet) {
                 insert_vcf_alleles(set, chrom, pos_0b, (r_bytes, alt.as_bytes()), zyg);
             }
         }
-    } else if cols.len() < 9 {
-        for alt in alt_s.split(',').filter(|a| is_valid_alt(a)) {
-            insert_vcf_alleles(
-                set,
-                chrom,
-                pos_0b,
-                (r_bytes, alt.as_bytes()),
-                VcfZygosity::UnphasedHet,
-            );
-        }
+    } else {
+        insert_ungenotyped(sites, (chrom, pos_0b), r_bytes, alt_s);
+    }
+    Some(())
+}
+
+/// Add the alleles of a site at which the sample has no genotype: no sample column, no `GT`, or a
+/// missing one such as `./.`.
+fn insert_ungenotyped(
+    set: &mut VcfVariantSet,
+    (chrom, pos_0b): (&str, u32),
+    ref_bytes: &[u8],
+    alts: &str,
+) {
+    for alt in alts.split(',').filter(|a| is_valid_alt(a)) {
+        let alleles = (ref_bytes, alt.as_bytes());
+        insert_vcf_alleles(set, chrom, pos_0b, alleles, VcfZygosity::Unknown);
     }
 }
 
@@ -231,6 +278,10 @@ fn insert_vcf_alleles(
             VcfZygosity::HomAlt => push_unique_pos(&mut set.hom_alt_by_chrom, chrom, snp_pos),
             VcfZygosity::UnphasedHet => {
                 push_unique_pos(&mut set.unphased_het_by_chrom, chrom, snp_pos);
+            }
+            VcfZygosity::Unknown => {
+                push_unique_pos(&mut set.unphased_het_by_chrom, chrom, snp_pos);
+                push_unique_pos(&mut set.ungenotyped_by_chrom, chrom, snp_pos);
             }
             VcfZygosity::PhasedHet { ps, .. } => {
                 let sets = set.phase_set_by_chrom.entry(chrom.to_owned()).or_default();
@@ -299,6 +350,14 @@ fn push_phased_vcf_header(s: &mut String, contigs: &[(String, usize)], sample_na
     );
 }
 
+/// `QUAL`: Phred-scaled evidence that the ALT allele is there at all, against a homozygous REF
+/// site whose ALT reads are errors. As in the short-read VCF: the `PL` of `0/0`, at most 99.
+fn alt_quality(depth: u32, alt_count: u32) -> u8 {
+    let non_alt = depth.saturating_sub(alt_count);
+    let (_, _, pl) = compute_diploid_genotype_likelihoods(non_alt, alt_count);
+    pl[0].min(99)
+}
+
 fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &DiscoveredRnaVariant) {
     let cname = contigs
         .get(v.chrom_id as usize)
@@ -315,6 +374,7 @@ fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &Discover
     } else {
         ("0/1", ".".to_owned(), String::new())
     };
+    let qual = alt_quality(v.depth, v.alt_count);
     let filt = match v.class {
         VariantClass::GermlineHet | VariantClass::GermlineHomAlt => "PASS",
         VariantClass::RnaEditAtoI | VariantClass::RnaEditCtoU => "RNA_EDIT",
@@ -322,7 +382,7 @@ fn push_phased_snv_row(s: &mut String, contigs: &[(String, usize)], v: &Discover
     let _ = writeln!(
         s,
         "{cname}\t{pos_1b}\t.\t{r_ch}\t{a_ch}\t{}\t{filt}\tDP={};AF={:.4}{ps_info};VC={vc_str};R2={:.4}\tGT:PS:DP:AD:AF:GQ\t{gt}:{ps_fmt}:{}:{},{}:{:.4}:{}",
-        v.gq, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.af, v.gq
+        qual, v.depth, v.af, v.linkage_r2, v.depth, v.ref_count, v.alt_count, v.af, v.gq
     );
 }
 
@@ -337,12 +397,14 @@ fn push_phased_indel_row(s: &mut String, contigs: &[(String, usize)], v: &Discov
         let gt_s = if v.alt_on_hap1 { "1|0" } else { "0|1" };
         (gt_s, ps.to_string(), format!(";PS={ps}"))
     } else {
-        ("0/1", ".".to_owned(), String::new())
+        let gt_s = if v.hom_alt { "1/1" } else { "0/1" };
+        (gt_s, ".".to_owned(), String::new())
     };
+    let qual = alt_quality(v.depth, v.alt_count);
     let _ = writeln!(
         s,
         "{cname}\t{pos_1b}\t.\t{ref_s}\t{alt_s}\t{}\tPASS\tDP={};AF={:.4}{ps_info};VC=GERMLINE_INDEL\tGT:PS:DP:AD:AF:GQ\t{gt}:{ps_fmt}:{}:{},{}:{:.4}:{}",
-        v.gq, v.depth, v.af, v.depth, v.ref_count, v.alt_count, v.af, v.gq
+        qual, v.depth, v.af, v.depth, v.ref_count, v.alt_count, v.af, v.gq
     );
 }
 
@@ -412,56 +474,7 @@ pub fn format_asj_tsv(contig_names: &[String], rows: &[AlleleSpecificJunction]) 
     s
 }
 
-#[derive(Default)]
-struct VcfInfoFields {
-    af: Option<f64>,
-    ac: Option<u32>,
-    an: Option<u32>,
-    sv_type: SvType,
-    end_1b: Option<u32>,
-    sv_len: Option<i32>,
-}
-
-fn parse_sv_tag(s: &str) -> SvType {
-    match s.trim_matches(['<', '>']) {
-        "DEL" => SvType::Del,
-        "DUP" | "CNV" => SvType::Dup,
-        "INV" => SvType::Inv,
-        "INS" => SvType::Ins,
-        _ => SvType::None,
-    }
-}
-
-fn parse_vcf_info(info_str: &str, alt_str: &str, alt_idx_0b: usize) -> VcfInfoFields {
-    let mut info = VcfInfoFields {
-        sv_type: parse_sv_tag(alt_str),
-        ..VcfInfoFields::default()
-    };
-    for (k, v) in info_str.split(';').filter_map(|t| t.split_once('=')) {
-        let by_alt = v.split(',').nth(alt_idx_0b).unwrap_or(v);
-        let first = v.split(',').next().unwrap_or(v);
-        match k {
-            "AF" => info.af = by_alt.parse::<f64>().ok(),
-            "AC" => info.ac = by_alt.parse::<u32>().ok(),
-            "AN" => info.an = first.parse::<u32>().ok(),
-            "SVTYPE" if info.sv_type == SvType::None => info.sv_type = parse_sv_tag(first),
-            "END" => info.end_1b = first.parse::<u32>().ok(),
-            "SVLEN" => info.sv_len = by_alt.parse::<i32>().ok(),
-            _ => {}
-        }
-    }
-    info
-}
-
-fn resolve_chrom_id(chrom: &str, chrom_lookup: &FxHashMap<String, u8>) -> Option<u8> {
-    chrom_lookup
-        .get(chrom)
-        .copied()
-        .or_else(|| chrom_lookup.get(chrom.strip_prefix("chr")?).copied())
-        .or_else(|| chrom_lookup.get(&format!("chr{chrom}")).copied())
-}
-
-fn map_vcf_samples(header_line: &str, sample_names: &[String]) -> Vec<(usize, usize)> {
+pub(crate) fn map_vcf_samples(header_line: &str, sample_names: &[String]) -> Vec<(usize, usize)> {
     header_line
         .split('\t')
         .enumerate()
@@ -479,200 +492,49 @@ fn map_vcf_samples(header_line: &str, sample_names: &[String]) -> Vec<(usize, us
         .collect()
 }
 
-fn parse_gt_zygosity(col_val: &str, gt_idx: usize, target_allele: u8) -> (u8, u32, u32) {
-    let Some(gt) = col_val.split(':').nth(gt_idx).map(str::trim) else {
-        return (0, 0, 0);
-    };
-    let (mut alt_cnt, mut tot_cnt) = (0u8, 0u32);
-    for a_idx in gt.split(['/', '|']).filter_map(|a| a.parse::<u8>().ok()) {
-        tot_cnt += 1;
-        alt_cnt = alt_cnt.saturating_add(u8::from(a_idx == target_allele));
-    }
-    let zyg = if tot_cnt == 1 && alt_cnt == 1 {
-        2
-    } else {
-        alt_cnt.min(2)
-    };
-    (zyg, u32::from(alt_cnt), tot_cnt)
-}
-
-fn extract_cohort_carriers(
-    cols: &[&str],
-    sample_map: &[(usize, usize)],
-    target_allele: u8,
-) -> (Vec<(usize, u8)>, u32, u32) {
-    let Some(gt_idx) = cols
-        .get(8)
-        .and_then(|f| f.split(':').position(|k| k == "GT"))
-    else {
-        return (Vec::new(), 0, 0);
-    };
-    let (mut carriers, mut ac, mut an) = (Vec::new(), 0u32, 0u32);
-    for &(col_idx, sample_idx) in sample_map {
-        if let Some(&val) = cols.get(col_idx) {
-            let (zyg, alt_c, called) = parse_gt_zygosity(val, gt_idx, target_allele);
-            (an, ac) = (an + called, ac + alt_c);
-            if zyg > 0 {
-                carriers.push((sample_idx, zyg));
-            }
-        }
-    }
-    carriers.sort_unstable_by_key(|&(s, _)| s);
-    (carriers, ac, an)
-}
-
-fn parse_cohort_cis_row(
-    row: &str,
-    chrom_lookup: &FxHashMap<String, u8>,
-    sample_map: &[(usize, usize)],
-    max_af: f64,
-    out: &mut Vec<CisVariantCandidate>,
-) {
-    let cols: Vec<&str> = row.split('\t').collect();
-    if cols.len() < 8 || !matches!(cols[6], "PASS" | "." | "") {
-        return;
-    }
-    let (Some(chrom_id), Ok(pos_1b)) = (
-        resolve_chrom_id(cols[0], chrom_lookup),
-        cols[1].parse::<u32>(),
-    ) else {
-        return;
-    };
-    if pos_1b == 0 || cols[3].is_empty() || cols[4].is_empty() {
-        return;
-    }
-    let (pos_0b, alts) = (
-        pos_1b - 1,
-        cols[4].split(',').map(str::trim).collect::<Vec<_>>(),
-    );
-    for (alt_idx_0b, &alt_str) in alts.iter().enumerate() {
-        let Ok(target_allele) = u8::try_from(alt_idx_0b + 1) else {
-            break;
-        };
-        if alt_str.is_empty() || alt_str == "*" {
-            continue;
-        }
-        let (carriers, alt_sum, called_sum) =
-            extract_cohort_carriers(&cols, sample_map, target_allele);
-        if !sample_map.is_empty() && carriers.is_empty() {
-            continue;
-        }
-        let info = parse_vcf_info(cols[7], alt_str, alt_idx_0b);
-        let af = info
-            .af
-            .or_else(|| Some(f64::from(info.ac?) / f64::from(info.an.filter(|&n| n > 0)?)))
-            .unwrap_or_else(|| f64::from(alt_sum) / f64::from(called_sum.max(1)));
-        if af > max_af {
-            continue;
-        }
-        let (ref_allele, alt_allele) = (cols[3].as_bytes().to_vec(), alt_str.as_bytes().to_vec());
-        let (end_0b, sv_len) = resolve_sv_bounds(pos_0b, &ref_allele, &alt_allele, &info);
-        let variant_id = if cols[2].is_empty() || cols[2] == "." || alts.len() > 1 {
-            format!("{}:{pos_1b}:{}:{alt_str}", cols[0], cols[3])
-        } else {
-            cols[2].to_owned()
-        };
-        out.push(CisVariantCandidate {
-            chrom_id,
-            pos_0b,
-            end_0b,
-            variant_id,
-            ref_allele,
-            alt_allele,
-            sv_type: info.sv_type,
-            sv_len,
-            af,
-            carriers,
-        });
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    reason = "allele lengths << 2Gbp"
-)]
-fn resolve_sv_bounds(
-    pos_0b: u32,
-    ref_bytes: &[u8],
-    alt_bytes: &[u8],
-    info: &VcfInfoFields,
-) -> (u32, i32) {
-    let ref_len = ref_bytes.len() as u32;
-    let end_0b = if let Some(e1b) = info.end_1b {
-        e1b.max(pos_0b + 1)
-    } else if info.sv_type != SvType::None
-        && let Some(svl) = info.sv_len
-    {
-        pos_0b.saturating_add(1).saturating_add(svl.unsigned_abs())
-    } else {
-        pos_0b.saturating_add(ref_len.max(1))
-    };
-    let sv_len = info.sv_len.unwrap_or_else(|| match info.sv_type {
-        SvType::Del => -((end_0b.saturating_sub(pos_0b)) as i32),
-        SvType::Dup | SvType::Inv | SvType::Ins => (end_0b.saturating_sub(pos_0b)) as i32,
-        SvType::None => (alt_bytes.len() as i32) - (ref_bytes.len() as i32),
-    });
-    (end_0b, sv_len)
-}
-
-/// Stream a cohort VCF or `.vcf.gz` file and extract rare cis-variants and SVs (`af <= max_af`).
-///
-/// # Errors
-/// Returns [`IoError`] if the VCF file cannot be opened or read.
-#[expect(
-    clippy::implicit_hasher,
-    reason = "FxHashMap required by workspace API"
-)]
-pub fn read_cohort_cis_variants(
-    path: &Path,
-    chrom_lookup: &FxHashMap<String, u8>,
-    sample_names: &[String],
-    max_af: f64,
-) -> Result<Vec<CisVariantCandidate>, IoError> {
-    let mut reader = open_maybe_gzip(path)?;
-    let (mut line, mut sample_map, mut out) =
-        (String::with_capacity(1_024), Vec::new(), Vec::new());
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|source| IoError::File {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with("#CHROM") {
-            sample_map = map_vcf_samples(trimmed, sample_names);
-        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            parse_cohort_cis_row(trimmed, chrom_lookup, &sample_map, max_af, &mut out);
-        }
-    }
-    out.sort_by(|a, b| {
-        (a.chrom_id, a.pos_0b, a.end_0b, &a.variant_id).cmp(&(
-            b.chrom_id,
-            b.pos_0b,
-            b.end_0b,
-            &b.variant_id,
-        ))
-    });
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn het_deletion() -> DiscoveredRnaIndel {
+        DiscoveredRnaIndel {
+            chrom_id: 0,
+            pos_0b: 100,
+            ref_allele: b"ATG".to_vec(),
+            alt_allele: b"A".to_vec(),
+            delta_len: -2,
+            is_frameshift: true,
+            ref_count: 5,
+            alt_count: 5,
+            depth: 10,
+            af: 0.5,
+            gq: 60,
+            strand: SpliceStrand::Forward,
+            phase_set_1b: Some(101),
+            alt_on_hap1: false,
+            hom_alt: false,
+        }
+    }
+
     #[test]
     fn vcf_dp_gt_format_haploid_and_phased_indels_with_contigs() {
         let mut set = VcfVariantSet::default();
-        parse_vcf_row("chr1\t10\t.\tA\tG\t60\tPASS\t.\tDP:GT\t12:0/0", 9, &mut set);
+        parse_vcf_row(
+            "chr1\t10\t.\tA\tG\t60\tPASS\t.\tDP:GT\t12:0/0",
+            9,
+            [&mut set, &mut VcfVariantSet::default()],
+        );
         assert!(set.snps_by_chrom.is_empty());
-        parse_vcf_row("chr1\t20\t.\tC\tT\t60\tPASS\t.\tDP:GT\t12:0/1", 9, &mut set);
-        parse_vcf_row("chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1", 9, &mut set);
+        parse_vcf_row(
+            "chr1\t20\t.\tC\tT\t60\tPASS\t.\tDP:GT\t12:0/1",
+            9,
+            [&mut set, &mut VcfVariantSet::default()],
+        );
+        parse_vcf_row(
+            "chrY\t500\t.\tA\tC\t.\tPASS\t.\tGT\t1",
+            9,
+            [&mut set, &mut VcfVariantSet::default()],
+        );
         assert_eq!(
             (&set.snps_by_chrom["chr1"], &set.hom_alt_by_chrom["chrY"]),
             (&vec![(19, b'C', b'T')], &vec![499])
@@ -693,25 +555,16 @@ mod tests {
             alt_on_hap1: true,
             linkage_r2: 1.0,
         };
-        let ind = DiscoveredRnaIndel {
-            chrom_id: 0,
-            pos_0b: 100,
-            ref_allele: b"ATG".to_vec(),
-            alt_allele: b"A".to_vec(),
-            delta_len: -2,
-            is_frameshift: true,
-            ref_count: 5,
-            alt_count: 5,
-            depth: 10,
-            af: 0.5,
-            gq: 60,
-            strand: SpliceStrand::Forward,
-            phase_set_1b: Some(101),
-            alt_on_hap1: false,
+        let ind = het_deletion();
+        let hom = DiscoveredRnaIndel {
+            pos_0b: 300,
+            phase_set_1b: None,
+            hom_alt: true,
+            ..ind.clone()
         };
         let vcf = format_phased_vcf_with_indels(
             &[snv],
-            &[ind],
+            &[ind, hom],
             &[("chr1".into(), 5000), ("chr2".into(), 0)],
             "S1",
         );
@@ -721,36 +574,86 @@ mod tests {
         );
         let rows: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
         assert!(
-            rows[0].starts_with("chr1\t101\t.\tATG\tA\t60\tPASS\t")
-                && rows[1].starts_with("chr1\t201\t.\tA\tG\t99\tPASS\t")
+            rows[0].starts_with("chr1\t101\t.\tATG\tA\t")
+                && rows[1].starts_with("chr1\t201\t.\tA\tG\t")
+                && rows[2].contains("\tGT:PS:DP:AD:AF:GQ\t1/1:.:")
         );
     }
 
+    /// R2L-3: `QUAL` tells if there is a variant at all, `GQ` which genotype it has. A homozygous
+    /// call from ten reads is an uncertain genotype of a certain variant.
     #[test]
-    fn parses_cohort_cis_snvs_multiallelic_and_structural_variants() {
-        let lookup: FxHashMap<String, u8> = [("chr10".into(), 0), ("chr2".into(), 1)]
-            .into_iter()
+    fn phased_vcf_qual_is_the_evidence_against_hom_ref_not_the_genotype_quality() {
+        let hom = DiscoveredRnaIndel {
+            ref_count: 0,
+            alt_count: 10,
+            af: 1.0,
+            gq: 9,
+            phase_set_1b: None,
+            hom_alt: true,
+            ..het_deletion()
+        };
+        let weak = DiscoveredRnaIndel {
+            alt_count: 3,
+            depth: 40,
+            gq: 60,
+            ..het_deletion()
+        };
+        let vcf = format_phased_vcf_with_indels(&[], &[hom, weak], &[("chr1".into(), 5000)], "S1");
+        let column = |row: &str, i: usize| row.split('\t').nth(i).unwrap_or("").to_owned();
+        let rows: Vec<&str> = vcf.lines().filter(|l| !l.starts_with('#')).collect();
+        let qual: Vec<u8> = rows
+            .iter()
+            .filter_map(|r| column(r, 5).parse().ok())
             .collect();
-        let samples = vec!["HG001".into(), "HG002".into(), "HG003".into()];
-        let sample_map = map_vcf_samples(
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG001\tHG002\tHG003",
-            &samples,
+        assert_eq!(qual.len(), 2);
+        assert!(qual[0] >= 60 && qual[1] < 40, "{qual:?}");
+        assert!(
+            rows[0].ends_with(":9") && rows[1].ends_with(":60"),
+            "{rows:?}"
         );
-        let mut out = Vec::new();
-        for row in [
-            "chr10\t89222511\trs116928232\tC\tT,G\t100\tPASS\tAC=2,1;AN=1188;AF=0.00168,0.00084\tGT\t0|1\t1|0\t0|2",
-            "2\t230491501\tHGSV_39185\tN\t<DEL>\t100\tPASS\tSVTYPE=DEL;SVLEN=-3136;AF=0.00168\tGT\t0/0\t0/0\t1/1",
-        ] {
-            parse_cohort_cis_row(row, &lookup, &sample_map, 0.01, &mut out);
+    }
+
+    /// A row without a usable genotype names a variant of unknown zygosity, unless another row of the
+    /// same site has the genotype.
+    #[test]
+    fn rows_without_a_genotype_are_ungenotyped_sites() {
+        let load = |name: &str, rows: &str| {
+            let name = format!("pulsar_nogt_{name}_{}.vcf", std::process::id());
+            let p = std::env::temp_dir().join(name);
+            std::fs::write(&p, rows).unwrap();
+            let set = read_vcf_variants(&p).unwrap();
+            std::fs::remove_file(&p).unwrap();
+            let snps = set.snps_by_chrom.get("1").cloned().unwrap_or_default();
+            let open = set.ungenotyped_by_chrom.get("1").cloned();
+            (snps, open.unwrap_or_default())
+        };
+        let row = |alt: &str, tail: &str| format!("1\t9\t.\tA\t{alt}\t.\tPASS\t.{tail}\n");
+        let snp = |alt: u8| (8u32, b'A', alt);
+        let no_gt = [
+            "\tGT\t./.",
+            "\tGT\t.|.",
+            "\tGT:DP\t.:7",
+            "\tDP\t7",
+            "\tGT\t",
+            "\tGT",
+        ];
+        // Trailing tab (`\tGT\t`) stays a 10-column row (empty sample) rather than being trimmed.
+        for (i, tail) in no_gt.into_iter().enumerate() {
+            let got = load(&format!("a{i}"), &row("C", tail));
+            assert_eq!(got, (vec![snp(b'C')], vec![8]), "{tail:?}");
         }
         assert_eq!(
-            (out.len(), &out[0].carriers[..], &out[1].carriers[..]),
-            (3, &[(0, 1), (1, 1)][..], &[(2, 1)][..])
+            load("crlf_tab", "1\t9\t.\tA\tC\t.\tPASS\t.\tGT\t\r\n"),
+            (vec![snp(b'C')], vec![8])
         );
-        assert_eq!(
-            (out[2].sv_type, out[2].end_0b, out[2].carriers[0]),
-            (SvType::Del, 230_494_637, (2, 2))
-        );
+        assert_eq!(load("ref", &row("C", "\tGT\t0/0")), (vec![], vec![]));
+        let half = load("half", &row("C", "\tGT\t./1"));
+        assert_eq!(half, (vec![snp(b'C')], vec![]));
+        let (open, het) = (row("G", "\tGT\t./."), row("C", "\tGT\t0/1"));
+        for rows in [format!("{open}{het}"), format!("{het}{open}")] {
+            assert_eq!(load("split", &rows), (vec![snp(b'C')], vec![]));
+        }
     }
 
     #[test]

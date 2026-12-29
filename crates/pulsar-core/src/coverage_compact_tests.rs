@@ -3,12 +3,13 @@ use rand::Rng as _;
 use rand::SeedableRng as _;
 use rand_chacha::ChaCha8Rng;
 
-use super::tests::mock_spliced_mate;
+use super::tests::{bedgraph, mock_spliced_mate};
 use super::*;
 
 type MatePair = (Option<MateAlignment>, Option<MateAlignment>);
 
 const CHROM_LENS: [u32; 3] = [5_000, 20_000, 1_000];
+const NAMES: [&str; 3] = ["chrA", "chrB", "chrC"];
 
 fn random_mate(rng: &mut ChaCha8Rng, chrom_id: u8, from: u32) -> MateAlignment {
     let chrom_len = CHROM_LENS[usize::from(chrom_id)];
@@ -80,11 +81,44 @@ fn random_transcripts(seed: u64) -> Vec<QuantTranscript> {
         .collect()
 }
 
+/// `BedGraph` text from a per-base depth array of the recorded spans.
+fn naive_bedgraph(pairs: &[MatePair]) -> String {
+    let mut acc = CoverageAccumulator {
+        compact_at: usize::MAX,
+        ..CoverageAccumulator::new(CHROM_LENS.len())
+    };
+    acc.record_mates(pairs);
+    let mut out = String::new();
+    for (cid, spans) in acc.chrom_spans.iter().enumerate() {
+        let mut depth = vec![(0u32, 0u32); CHROM_LENS[cid] as usize];
+        for p in spans {
+            let (s, len) = ((p >> 32) as usize, (p & END_MASK) as usize);
+            for d in &mut depth[s..s + len] {
+                *d = (d.0 + 1, d.1 + u32::from(p & Q10_BIT != 0));
+            }
+        }
+        let mut pos = 0;
+        for run in depth.chunk_by(|a, b| a == b) {
+            if run[0].0 > 0 {
+                let _ = writeln!(
+                    out,
+                    "{}\t{pos}\t{}\t{}",
+                    NAMES[cid],
+                    pos + run.len(),
+                    run[0].0
+                );
+            }
+            pos += run.len();
+        }
+    }
+    out
+}
+
 fn run(
     pairs: &[MatePair],
     disjoint: &[DisjointExonInterval],
     compact_at: usize,
-) -> CoverageSummary {
+) -> (CoverageSummary, String) {
     let mut acc = CoverageAccumulator {
         compact_at,
         ..CoverageAccumulator::new(CHROM_LENS.len())
@@ -92,28 +126,26 @@ fn run(
     for chunk in pairs.chunks(37) {
         acc.record_mates(chunk);
     }
-    acc.finish(disjoint, true)
+    let text = bedgraph(&mut acc, &NAMES);
+    (acc.finish(disjoint, &CHROM_LENS.map(|l| l as usize)), text)
 }
 
 #[test]
 fn compaction_is_byte_identical_to_unbounded_buffer() {
-    let names = ["chrA", "chrB", "chrC"];
     for seed in 0..4u64 {
         let pairs = random_pairs(seed, 3_000);
         let disjoint = build_disjoint_exons(CHROM_LENS.len(), &random_transcripts(seed));
-        let reference = run(&pairs, &disjoint, usize::MAX);
+        let (reference, text) = run(&pairs, &disjoint, usize::MAX);
+        assert_eq!(text, naive_bedgraph(&pairs));
         assert!(reference.auc_q10 > 0 && reference.auc_q10 < reference.auc_all);
         assert!(!reference.intron_retention.is_empty() && !reference.dog_readthrough.is_empty());
         for compact_at in [1, 7, 256] {
-            let got = run(&pairs, &disjoint, compact_at);
+            let (got, got_text) = run(&pairs, &disjoint, compact_at);
             assert_eq!(got, reference, "seed {seed} compact_at {compact_at}");
+            assert_eq!(got_text, text);
             assert_eq!(
-                format_bedgraph(&got.bedgraph, &names),
-                format_bedgraph(&reference.bedgraph, &names)
-            );
-            assert_eq!(
-                format_disjoint_exon_tsv(&got.exon_coverage, &names),
-                format_disjoint_exon_tsv(&reference.exon_coverage, &names)
+                format_disjoint_exon_tsv(&got.exon_coverage, &NAMES),
+                format_disjoint_exon_tsv(&reference.exon_coverage, &NAMES)
             );
         }
     }
@@ -136,6 +168,56 @@ fn buffered_elements_do_not_grow_with_read_count() {
         buffered <= 3 * (64 + 20 * 4 * MAX_MATE_SPANS),
         "buffered {buffered}"
     );
-    let reference = run(&vec![fragments; 5_000].concat(), &[], usize::MAX);
-    assert_eq!(acc.finish(&[], true), reference);
+    let (reference, text) = run(&vec![fragments; 5_000].concat(), &[], usize::MAX);
+    assert_eq!(bedgraph(&mut acc, &NAMES), text);
+    assert_eq!(acc.finish(&[], &CHROM_LENS.map(|l| l as usize)), reference);
+}
+
+#[test]
+fn disjoint_segments_sweep_and_long_intron_active_list_match_naive() {
+    let exons = [(10, 50), (20, 40), (30, 70), (70, 90), (100, 120), (10, 50)];
+    assert_eq!(
+        split_into_disjoint_segments(&exons),
+        vec![
+            (10, 20),
+            (20, 30),
+            (30, 40),
+            (40, 50),
+            (50, 70),
+            (70, 90),
+            (100, 120)
+        ]
+    );
+    // One 2 Mbp intron pinning a naive cursor across 500 short nested introns.
+    let mut pieces = vec![(1_000u32, 2_001_000u32, 0usize)];
+    for i in 1..=500u32 {
+        pieces.push((2_000 + i * 3_000, 2_500 + i * 3_000, i as usize));
+    }
+    pieces.sort_unstable();
+    let mut totals = vec![(0u64, 0u64); 501];
+    let mut naive = vec![(0u64, 0u64); 501];
+    let (mut cursor, mut active) = (0usize, Vec::new());
+    for i in 0..500u32 {
+        let seg = (2_100 + i * 3_000, 2_600 + i * 3_000);
+        accumulate_subinterval_overlaps(
+            &pieces,
+            &mut totals,
+            (&mut cursor, &mut active),
+            seg,
+            (4, 3),
+        );
+        for &(s, e, t) in &pieces {
+            let (os, oe) = (seg.0.max(s), seg.1.min(e));
+            if os < oe {
+                naive[t].0 += u64::from(oe - os) * 4;
+                naive[t].1 += u64::from(oe - os) * 3;
+            }
+        }
+    }
+    assert_eq!(totals, naive);
+    assert!(
+        active.len() <= 2,
+        "expired pieces must be evicted: {}",
+        active.len()
+    );
 }

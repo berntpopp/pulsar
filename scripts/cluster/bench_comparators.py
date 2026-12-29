@@ -8,12 +8,16 @@ containing `sizing` and `accuracy` blocks for `scripts/render_comparator_report.
 Usage:
   python3 scripts/cluster/bench_comparators.py --selftest
   python3 scripts/cluster/bench_comparators.py --spec run_spec.json --out report.json
+
+A run fails (its record carries `error`, no throughput, and the exit status is 1) when the command exits
+non-zero or cannot be started, or when its `accuracy_json` is not (re)written by the command.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -91,6 +95,31 @@ def parse_gnu_time_v(stderr_text: str) -> tuple[float | None, float | None]:
     return cpu_s, rss_mib
 
 
+def file_stamp(path: Path) -> tuple[int, int, int] | None:
+    """Identity of a file's current content; compared before/after a run, so clock skew does not matter."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def load_accuracy(path: Path, before: tuple[int, int, int] | None) -> dict[str, Any]:
+    """Read the run's accuracy file; raise when it is missing, left over from before the run, or not usable."""
+    after = file_stamp(path)
+    if after is None:
+        raise ValueError(f"accuracy file missing: {path}")
+    if after == before:
+        raise ValueError(f"accuracy file older than the run: {path}")
+    acc = json.loads(path.read_text())
+    if not isinstance(acc, dict) or not acc:
+        raise ValueError(f"accuracy file holds no metrics: {path}")
+    bad = [k for k, v in acc.items() if isinstance(v, float) and not math.isfinite(v)]
+    if bad:
+        raise ValueError(f"non-finite accuracy metrics {bad}: {path}")
+    return acc
+
+
 def run_entry(entry: dict[str, Any], git_sha: str, cpu_model: str) -> dict[str, Any]:
     cmd: list[str] = list(entry["cmd"])
     work_dir = Path(entry["work_dir"])
@@ -98,20 +127,26 @@ def run_entry(entry: dict[str, Any], git_sha: str, cpu_model: str) -> dict[str, 
     n_reads = int(entry.get("n_reads", 0))
     use_gnu_time = Path("/usr/bin/time").exists()
     full_cmd = ["/usr/bin/time", "-v", *cmd] if use_gnu_time else cmd
+    acc_path = Path(entry["accuracy_json"]) if "accuracy_json" in entry else None
+    acc_before = file_stamp(acc_path) if acc_path else None
 
     r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.monotonic()
-    proc = subprocess.run(
-        full_cmd,
-        cwd=entry.get("cwd"),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            full_cmd,
+            cwd=entry.get("cwd"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        exit_code, stderr = int(proc.returncode), proc.stderr
+    except OSError as exc:
+        exit_code, stderr = 127, str(exc)
     wall_s = round(max(time.monotonic() - t0, 1e-6), 4)
     r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
 
-    cpu_s, max_rss_mib = parse_gnu_time_v(proc.stderr)
+    cpu_s, max_rss_mib = parse_gnu_time_v(stderr)
     if cpu_s is None:
         cpu_s = round(
             (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime), 4
@@ -119,10 +154,17 @@ def run_entry(entry: dict[str, Any], git_sha: str, cpu_model: str) -> dict[str, 
     if max_rss_mib is None:
         max_rss_mib = round(r1.ru_maxrss / 1024.0, 2)
 
-    reads_per_s = round(n_reads / wall_s, 1) if n_reads > 0 else 0.0
     accuracy: dict[str, Any] = dict(entry.get("accuracy", {}))
-    if "accuracy_json" in entry and Path(entry["accuracy_json"]).exists():
-        accuracy.update(json.loads(Path(entry["accuracy_json"]).read_text()))
+    error = f"exit code {exit_code}: {stderr.strip()[-300:]}" if exit_code != 0 else None
+    if error is None and acc_path is not None:
+        try:
+            accuracy.update(load_accuracy(acc_path, acc_before))
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+    # A failed run has no throughput or accuracy: its wall time measures the crash.
+    if error is not None:
+        accuracy = {}
+    reads_per_s = round(n_reads / wall_s, 1) if n_reads > 0 and error is None else 0.0
 
     sizing = {
         "dataset": str(entry["dataset"]),
@@ -135,15 +177,18 @@ def run_entry(entry: dict[str, Any], git_sha: str, cpu_model: str) -> dict[str, 
         "max_rss_mib": max_rss_mib,
         "work_disk_mib": dir_size_mib(work_dir),
         "reads_per_s": reads_per_s,
-        "exit_code": int(proc.returncode),
+        "exit_code": exit_code,
         "git_sha": git_sha,
         "seed": int(entry.get("seed", 42)),
     }
-    return {
+    record = {
         "domain": str(entry.get("domain", "alignment")),
         "sizing": sizing,
         "accuracy": accuracy,
     }
+    if error is not None:
+        record["error"] = error
+    return record
 
 
 def validate_report(report: dict[str, Any]) -> None:
@@ -156,12 +201,28 @@ def validate_report(report: dict[str, Any]) -> None:
             assert key in sizing, f"missing sizing key: {key}"
 
 
+def run_spec(spec_path: Path, out: Path) -> int:
+    """Run every entry, write the report (failed runs included), and return 1 if any run failed."""
+    spec = json.loads(spec_path.read_text())
+    git_sha = detect_git_sha()
+    cpu_model = detect_cpu_model()
+    runs = [run_entry(entry, git_sha=git_sha, cpu_model=cpu_model) for entry in spec["runs"]]
+    report = {"schema_version": SCHEMA_VERSION, "runs": runs}
+    validate_report(report)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n")
+    failed = [r for r in runs if "error" in r]
+    for r in failed:
+        print(f"FAILED {r['sizing']['tool']} ({r['sizing']['dataset']}): {r['error']}", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def selftest() -> int:
     with tempfile.TemporaryDirectory(prefix="pulsar-bench-selftest-") as tmp:
         work = Path(tmp) / "work"
         acc_path = Path(tmp) / "acc.json"
-        acc_path.write_text(
-            json.dumps({"mapping_f1": 0.992, "junction_f1_0bp": 0.961, "indel_f1": 0.933})
+        write_acc = (
+            "import json, sys; json.dump({'mapping_f1': 0.992, 'indel_f1': 0.933}, open(sys.argv[1], 'w'))"
         )
         entry = {
             "domain": "sr_alignment",
@@ -172,15 +233,31 @@ def selftest() -> int:
             "n_reads": 10000,
             "seed": 42,
             "work_dir": str(work),
-            "cmd": [sys.executable, "-c", "print('ok')"],
+            "cmd": [sys.executable, "-c", write_acc, str(acc_path)],
             "accuracy_json": str(acc_path),
         }
-        rec = run_entry(entry, git_sha=detect_git_sha(), cpu_model=detect_cpu_model())
-        report = {"schema_version": SCHEMA_VERSION, "runs": [rec]}
-        validate_report(report)
-        assert rec["sizing"]["exit_code"] == 0
+        spec, out = Path(tmp) / "spec.json", Path(tmp) / "report.json"
+
+        def bench(**overrides: Any) -> tuple[int, dict[str, Any]]:
+            spec.write_text(json.dumps({"runs": [entry | overrides]}))
+            rc = run_spec(spec, out)
+            return rc, json.loads(out.read_text())["runs"][0]
+
+        rc, rec = bench()
+        assert rc == 0 and "error" not in rec and rec["sizing"]["exit_code"] == 0
         assert rec["sizing"]["reads_per_s"] > 0
         assert rec["accuracy"]["indel_f1"] == 0.933
+        # Failures must never look like fast runs: crash, unstartable tool, stale and missing accuracy file.
+        noop = [sys.executable, "-c", "pass"]
+        for bad in (
+            {"cmd": ["false"]},
+            {"cmd": [str(Path(tmp) / "no-such-tool")]},
+            {"cmd": noop},
+            {"cmd": noop, "accuracy_json": str(Path(tmp) / "missing.json")},
+        ):
+            rc, rec = bench(**bad)
+            assert rc == 1 and rec["error"] and rec["accuracy"] == {}, bad
+            assert rec["sizing"]["reads_per_s"] == 0.0, bad
     print("bench_comparators.py --selftest: PASS")
     return 0
 
@@ -197,15 +274,7 @@ def main() -> int:
     if not args.spec or not args.out:
         ap.error("provide --spec and --out (or --selftest)")
 
-    spec = json.loads(args.spec.read_text())
-    git_sha = detect_git_sha()
-    cpu_model = detect_cpu_model()
-    runs = [run_entry(entry, git_sha=git_sha, cpu_model=cpu_model) for entry in spec["runs"]]
-    report = {"schema_version": SCHEMA_VERSION, "runs": runs}
-    validate_report(report)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2) + "\n")
-    return 0
+    return run_spec(args.spec, args.out)
 
 
 if __name__ == "__main__":

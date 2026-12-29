@@ -9,20 +9,21 @@ use std::path::Path;
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, IndexContig, IndexLimitError, IndexTranscript, VariantSplicedIndex,
-    align_paired_batch,
+    AlignBatchSummary, AlignConfig, IndexContig, IndexLimitError, IndexTranscript,
+    PairedStreamState, VariantSplicedIndex,
 };
 use pulsar_core::quant::QuantTranscript;
+use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{FragmentObservation, Fraser2JaccardRow};
 use pulsar_io::bam_min::read_bam_fragments;
 use pulsar_io::error::IoError;
-use pulsar_io::fasta::read_fasta;
+use pulsar_io::fasta::{read_fasta, read_fasta_where};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::gtf::{read_gtf_transcripts, to_quant_transcripts};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-pub use crate::custom_bench::{
+pub use crate::short_align::{
     CustomGenomeBenchReport, CustomGenomeBenchSpec, run_custom_genome_benchmark,
 };
 use crate::truth_eval::{
@@ -264,10 +265,7 @@ pub fn load_bench_contigs(
     fasta: &Path,
     primary_only: bool,
 ) -> Result<(Vec<IndexContig>, FxHashMap<String, u8>), EvalError> {
-    let mut contigs = load_fasta_contigs(fasta)?;
-    if primary_only {
-        contigs.retain(|c| is_primary_contig_name(&c.name));
-    }
+    let contigs = load_fasta_contigs(fasta, |c| !primary_only || is_primary_contig_name(c))?;
     let cname_map = build_chrom_lookup(&contigs);
     Ok((contigs, cname_map))
 }
@@ -319,7 +317,7 @@ fn load_annotated_index(
 ) -> Result<(VariantSplicedIndex, usize, usize, f64), EvalError> {
     let map = build_chrom_lookup(contigs);
     let (txs, _) = load_transcripts(gtf_p, &map)?;
-    let (snps, phasing) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map))?;
+    let (snps, phasing) = vcf_p.map_or(Ok(Default::default()), |p| load_snps(p, &map, contigs))?;
     let (tx_cnt, snp_cnt) = (txs.len(), snps.len());
     let t0 = Instant::now();
     let mut index = VariantSplicedIndex::try_build(contigs, &snps, &txs)?;
@@ -430,6 +428,20 @@ fn filter_bam_for_sampled_pairs(
     }
 }
 
+/// Align `pairs` through the streaming path of `pulsar align`, in its chunk size, and summarise them.
+#[must_use]
+pub fn align_pairs(
+    index: &VariantSplicedIndex,
+    pairs: &[(PackedRead2Bit, PackedRead2Bit)],
+    cfg: &AlignConfig,
+) -> AlignBatchSummary {
+    let (mut stream, mut mates) = (PairedStreamState::new(cfg), Vec::new());
+    for chunk in pairs.chunks(16_384) {
+        stream.align_and_record_chunk(index, chunk, cfg, &mut mates);
+    }
+    stream.finish(index, cfg)
+}
+
 #[inline]
 pub(crate) fn frags_per_sec(count: usize, ms: f64) -> f64 {
     #[expect(clippy::cast_precision_loss, reason = "count fits in f64")]
@@ -440,8 +452,11 @@ pub(crate) fn frags_per_sec(count: usize, ms: f64) -> f64 {
     }
 }
 
-pub(crate) fn load_fasta_contigs(path: &Path) -> Result<Vec<IndexContig>, EvalError> {
-    Ok(read_fasta(path)?
+fn load_fasta_contigs(
+    path: &Path,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<IndexContig>, EvalError> {
+    Ok(read_fasta_where(path, keep)?
         .into_iter()
         .map(|c| IndexContig {
             name: c.name,
@@ -468,13 +483,13 @@ fn run_rnavar_benchmark(
     for p in [&fa_p, &gtf_p, &vcf_p, &r1_p, &r2_p, &bam_p] {
         check_exists(p)?;
     }
-    let contigs = load_fasta_contigs(&fa_p)?;
+    let contigs = load_fasta_contigs(&fa_p, |_| true)?;
     let (index, gtf_transcripts, vcf_snps_loaded, index_ms) =
         load_annotated_index(&contigs, &gtf_p, Some(&vcf_p))?;
     let pairs = read_fastq_pairs(&r1_p, &r2_p, max_pairs)?;
     let pairs_2bit: Vec<_> = pairs.iter().map(|p| (p.r1, p.r2)).collect();
     let t1 = Instant::now();
-    let summary = align_paired_batch(&index, &pairs_2bit, &AlignConfig::default());
+    let summary = align_pairs(&index, &pairs_2bit, &AlignConfig::default());
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let mut bam = read_bam_fragments(&bam_p, 2)?;
     filter_bam_for_sampled_pairs(&index, &pairs, max_pairs.is_some(), &mut bam);
@@ -538,18 +553,14 @@ fn load_geuvadis_sample_pairs(
 fn align_geuvadis_cohort(
     index: &VariantSplicedIndex,
     sample_pairs: &[Vec<FastqPair>],
-) -> (
-    Vec<pulsar_core::aligner::AlignBatchSummary>,
-    f64,
-    (usize, usize, usize),
-) {
+) -> (Vec<AlignBatchSummary>, f64, (usize, usize, usize)) {
     let cfg = AlignConfig::default();
     let t1 = Instant::now();
     let summaries: Vec<_> = sample_pairs
         .iter()
         .map(|pairs| {
             let p2: Vec<_> = pairs.iter().map(|p| (p.r1, p.r2)).collect();
-            align_paired_batch(index, &p2, &cfg)
+            align_pairs(index, &p2, &cfg)
         })
         .collect();
     let align_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -585,7 +596,7 @@ fn run_geuvadis_chrx_benchmark(
         .and(check_exists(&gtf_p))
         .and(check_exists(&bam_p))?;
     let sample_pairs = load_geuvadis_sample_pairs(&dir, max_pairs_per_sample)?;
-    let contigs = load_fasta_contigs(&fa_p)?;
+    let contigs = load_fasta_contigs(&fa_p, |_| true)?;
     let (index, tx_count, _, index_ms) = load_annotated_index(&contigs, &gtf_p, None)?;
     let (summaries, align_ms, (uniq_j, se_cnt, mxe_cnt)) =
         align_geuvadis_cohort(&index, &sample_pairs);

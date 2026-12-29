@@ -2,14 +2,17 @@
 //! call, and the per-read observations of the het sites that phasing links.
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_long::LongReadAlignment;
-use crate::phasing::{
-    DiscoveredRnaVariant, PhasingConfig, ReadVarObs, VariantClass, probe_read_at_candidates,
-};
+use crate::fmath;
+use crate::phasing::{DiscoveredRnaVariant, PhasingConfig, ReadVarObs, VariantClass};
+use crate::phasing_alleles::{AlleleSite, AlleleTally, tally_alleles};
 use crate::phasing_mec::try_build_hom_alt_variant;
+use crate::phasing_model::HomModel;
+use crate::phasing_probe::{CandSite, probe_read_at_candidates};
+use crate::phasing_rivals::RivalCounts;
 use crate::seq_flat::ReadSeqs;
-use crate::splicing::SpliceStrand;
-use crate::stats::compute_het_gq;
+use crate::stats::{compute_het_gq, fisher_exact_two_sided_2x2};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 /// Flat varint-packed candidate observations across all reads (`#378`): one contiguous buffer +
 /// `offsets` instead of millions of per-read heap `Vec<u8>` allocations.
@@ -33,7 +36,7 @@ fn probe_reads<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
     reads: &R,
     alignments: &[Option<LongReadAlignment>],
-    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    cand_sites: &[CandSite],
     sj_margin: u32,
 ) -> FlatReadObs {
     const CHUNK: usize = 8_192;
@@ -129,8 +132,6 @@ fn decode_obs(buf: &[u8]) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-pub(crate) type CandSite = (u8, u32, u8, SpliceStrand);
-
 pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
     reads: &R,
@@ -140,39 +141,206 @@ pub(crate) fn genotype_and_collect_observations<R: ReadSeqs + ?Sized>(
 ) -> (Vec<DiscoveredRnaVariant>, ReadVarObs) {
     let per_read = probe_reads(index, reads, alignments, cand_sites, cfg.sj_margin);
     let counts = site_counts_by_chrom(&per_read, cand_sites, reads_by_chrom);
-    // A site's call depends only on its own counts: judged in parallel, kept in site order.
-    let judged: Vec<Option<(DiscoveredRnaVariant, bool)>> = (0..cand_sites.len())
+    // A site's het call depends only on its own counts: judged in parallel, kept in site order.
+    let hets: Vec<Option<DiscoveredRnaVariant>> = (0..cand_sites.len())
         .into_par_iter()
-        .map(|s| genotype_site(index, cand_sites[s], counts[s], cfg))
+        .map(|s| het_call(index, cand_sites[s], counts[s], cfg))
         .collect();
+    let model = HomModel::snv(cfg);
+    let hom_sites: Vec<usize> = (0..cand_sites.len())
+        .filter(|&s| hets[s].is_none() && model.supports(counts[s][0] - counts[s][1], counts[s][1]))
+        .collect();
+    let tallies = tally_hom_sites(
+        index,
+        (reads, alignments),
+        reads_by_chrom,
+        (cand_sites, &hom_sites),
+    );
+    let mut tallies = hom_sites.iter().zip(tallies).peekable();
     let (mut variants, mut het_idx) = (Vec::new(), vec![usize::MAX; cand_sites.len()]);
-    for (s, (v, het)) in judged
-        .into_iter()
-        .enumerate()
-        .filter_map(|(s, j)| Some((s, j?)))
-    {
-        if het {
+    let mut extra_obs: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
+    for (s, het) in hets.iter().enumerate() {
+        if let Some(v) = het {
             het_idx[s] = variants.len();
+            variants.push(v.clone());
+        } else if let Some((_, tally)) = tallies.next_if(|t| *t.0 == s) {
+            let phase_gq =
+                tally
+                    .as_ref()
+                    .and_then(|(_, _, sr)| sr.as_ref())
+                    .and_then(|(ar, sr)| {
+                        phase_confirmed_slip_gq(
+                            cand_sites[s],
+                            (ar, sr),
+                            (&per_read, cand_sites, &hets),
+                        )
+                    });
+            let slip_reads =
+                phase_gq.and_then(|_| tally.as_ref().and_then(|(_, _, sr)| sr.clone()));
+            let base_tally = tally.map(|(t, r, _)| (t, r));
+            let called = call_without_ref_reads(
+                index,
+                cand_sites[s],
+                (counts[s], base_tally, phase_gq),
+                (model, cfg),
+            );
+            let start_idx = variants.len();
+            variants.extend(called);
+            if phase_gq.is_some()
+                && let Some((ar, sr)) = slip_reads
+                && variants.len() == start_idx + 1
+                && variants[start_idx].class == VariantClass::GermlineHet
+                && variants[start_idx].alt_base == cand_sites[s].alt
+            {
+                extra_obs.push((start_idx, ar, sr));
+            }
         }
-        variants.push(v);
     }
-    (variants, het_read_obs(&per_read, &het_idx))
+    let mut read_obs = het_read_obs(&per_read, &het_idx);
+    merge_extra_het_obs(&mut read_obs, extra_obs);
+    (variants, read_obs)
+}
+
+type HomSiteTally = Option<(AlleleTally, RivalCounts, Option<(Vec<u32>, Vec<u32>)>)>;
+
+/// The alleles of all reads over the sites `hom_sites` (indices into `cand_sites`), in that order;
+/// `None` where no alignment has a `CIGAR`.
+fn tally_hom_sites<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    (reads, alignments): (&R, &[Option<LongReadAlignment>]),
+    reads_by_chrom: &[Vec<u32>],
+    (cand_sites, hom_sites): (&[CandSite], &[usize]),
+) -> Vec<HomSiteTally> {
+    let mut out = Vec::with_capacity(hom_sites.len());
+    for on_chrom in hom_sites.chunk_by(|&a, &b| cand_sites[a].chrom_id == cand_sites[b].chrom_id) {
+        let cid = usize::from(cand_sites[on_chrom[0]].chrom_id);
+        let ref_seq = &index.chroms[cid].ref_seq;
+        // Every callable site has its 9-mer inside the contig.
+        let sites: Vec<AlleleSite> = (on_chrom.iter())
+            .filter_map(|&s| {
+                let (g, alt) = (cand_sites[s].pos, cand_sites[s].alt);
+                AlleleSite::snv(ref_seq, g, (ref_seq[g as usize].to_ascii_uppercase(), alt))
+            })
+            .collect();
+        let r_list = &reads_by_chrom[cid];
+        let has_cigar = |&r: &u32| {
+            alignments[r as usize]
+                .as_ref()
+                .is_some_and(|a| !a.cigar.is_empty())
+        };
+        if sites.len() == on_chrom.len() && r_list.iter().any(has_cigar) {
+            let tallies = tally_alleles(
+                &index.chroms[cid],
+                (reads, alignments, r_list),
+                &sites,
+                false,
+            );
+            out.extend(tallies.into_iter().zip(&sites).map(|(mut tally, site)| {
+                let (rivals, slip_reads) = tally.take_rivals_with_reads(site);
+                Some((tally, rivals, slip_reads))
+            }));
+        } else {
+            out.extend(on_chrom.iter().map(|_| None));
+        }
+    }
+    out
+}
+
+/// Phase-aware confirmation of an ONT het SNV opposite a homopolymer deletion (`#412`): if `alt`
+/// reads and `slip` reads co-segregate (`r^2 >= 0.65`, Fisher `p <= 0.01`, `>= 3` reads per
+/// haplotype) with a neighboring het SNV on the same reads, returns its Phred linkage quality.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 14..=99"
+)]
+fn phase_confirmed_slip_gq(
+    site: CandSite,
+    (alt_rids, slip_rids): (&[u32], &[u32]),
+    (per_read, cand_sites, hets): (&FlatReadObs, &[CandSite], &[Option<DiscoveredRnaVariant>]),
+) -> Option<u8> {
+    if alt_rids.len() < 3 || slip_rids.len() < 3 {
+        return None;
+    }
+    let mut tables: FxHashMap<usize, [u32; 4]> = FxHashMap::default();
+    for (is_alt, rids) in [(true, alt_rids), (false, slip_rids)] {
+        for &r in rids {
+            for o in decode_obs(per_read.slice(r as usize)) {
+                let h = (o >> 1) as usize;
+                if hets.get(h).is_some_and(Option::is_some)
+                    && cand_sites[h].chrom_id == site.chrom_id
+                    && cand_sites[h].pos.abs_diff(site.pos) <= 100_000
+                {
+                    let slot = (usize::from(is_alt) << 1) | usize::from(o & 1 == 1);
+                    tables.entry(h).or_insert([0; 4])[slot] += 1;
+                }
+            }
+        }
+    }
+    let mut best: Option<u8> = None;
+    for &[n00, n01, n10, n11] in tables.values() {
+        let (cis, trans) = (n00 + n11, n01 + n10);
+        let minor = if cis >= trans {
+            n00.min(n11)
+        } else {
+            n01.min(n10)
+        };
+        let disc = cis.min(trans);
+        let denom = f64::from(n10 + n11)
+            * f64::from(n00 + n01)
+            * f64::from(n01 + n11)
+            * f64::from(n00 + n10);
+        let d = f64::from(n11) * f64::from(n00) - f64::from(n10) * f64::from(n01);
+        let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
+        if minor >= 3 && disc < minor && r2 >= 0.65 {
+            let p = fisher_exact_two_sided_2x2(n00, n01, n10, n11);
+            if p <= 0.01 {
+                let phred = (-10.0 * fmath::ln(p.max(1e-10)) / std::f64::consts::LN_10)
+                    .round()
+                    .clamp(14.0, 99.0) as u8;
+                best = Some(best.map_or(phred, |b| b.max(phred)));
+            }
+        }
+    }
+    best
+}
+
+fn merge_extra_het_obs(read_obs: &mut ReadVarObs, extra: Vec<(usize, Vec<u32>, Vec<u32>)>) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut touched = Vec::new();
+    for (v_idx, alt_rids, slip_rids) in extra {
+        for (is_alt, rids) in [(true, alt_rids), (false, slip_rids)] {
+            for r in rids {
+                if let Some(slot) = read_obs.get_mut(r as usize) {
+                    slot.push((v_idx, is_alt));
+                    touched.push(r as usize);
+                }
+            }
+        }
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    for r in touched {
+        read_obs[r].sort_by_key(|&(v, _)| v);
+    }
 }
 
 /// `[depth, alt count]` per site, computed one chromosome per task (`#378`): allocates one total
 /// site-count array across all chromosomes instead of duplicating `n_sites` 32x across threads.
 fn site_counts_by_chrom(
     per_read: &FlatReadObs,
-    cand_sites: &[(u8, u32, u8, SpliceStrand)],
+    cand_sites: &[CandSite],
     reads_by_chrom: &[Vec<u32>],
 ) -> Vec<[u32; 2]> {
     let n_chroms = reads_by_chrom.len();
     let mut ranges = vec![(0usize, 0usize); n_chroms];
     let mut i = 0usize;
     while i < cand_sites.len() {
-        let cid = usize::from(cand_sites[i].0);
+        let cid = usize::from(cand_sites[i].chrom_id);
         let lo = i;
-        while i < cand_sites.len() && usize::from(cand_sites[i].0) == cid {
+        while i < cand_sites.len() && usize::from(cand_sites[i].chrom_id) == cid {
             i += 1;
         }
         if cid < n_chroms {
@@ -230,48 +398,99 @@ fn het_read_obs(per_read: &FlatReadObs, het_idx: &[usize]) -> ReadVarObs {
         .collect()
 }
 
-/// The site's het call (`true`: its reads are tagged) or hom-alt call (`false`), if any.
-fn genotype_site(
+/// The site's het call from `[depth, ALT]` read counts, if any.
+fn het_call(
     index: &VariantSplicedIndex,
-    (chrom_id, pos_0b, alt_base, strand): (u8, u32, u8, SpliceStrand),
+    CandSite {
+        chrom_id,
+        pos: pos_0b,
+        alt: alt_base,
+        strand,
+        ..
+    }: CandSite,
     [depth, alt_count]: [u32; 2],
     cfg: &PhasingConfig,
-) -> Option<(DiscoveredRnaVariant, bool)> {
+) -> Option<DiscoveredRnaVariant> {
     let ref_count = depth.saturating_sub(alt_count);
     let af = f64::from(alt_count) / f64::from(depth.max(1));
     let gq = compute_het_gq(ref_count, alt_count);
-    let min_af = cfg.min_af.max(if depth >= 12 { 0.30 } else { 0.0 });
-    let ref_base = index.chroms[chrom_id as usize].ref_seq[pos_0b as usize].to_ascii_uppercase();
-    let site = (chrom_id, pos_0b, ref_base, alt_base);
-    if depth >= cfg.min_depth
+    let min_af = cfg.min_af.max(if depth >= 12 && (depth < 25 || gq < 55) {
+        0.30
+    } else {
+        0.0
+    });
+    let is_het = depth >= cfg.min_depth
         && alt_count >= cfg.min_alt_count
         && (min_af..=cfg.max_af).contains(&af)
-        && gq >= 14
-    {
-        let v = DiscoveredRnaVariant {
-            chrom_id,
-            pos_0b,
-            ref_base,
-            alt_base,
-            ref_count,
-            alt_count,
-            depth,
-            af,
-            gq,
-            strand,
-            class: VariantClass::GermlineHet,
-            phase_set_1b: None,
-            alt_on_hap1: false,
-            linkage_r2: 0.0,
-        };
-        return Some((v, true));
+        && gq >= 14;
+    is_het.then(|| DiscoveredRnaVariant {
+        chrom_id,
+        pos_0b,
+        ref_base: index.chroms[chrom_id as usize].ref_seq[pos_0b as usize].to_ascii_uppercase(),
+        alt_base,
+        ref_count,
+        alt_count,
+        depth,
+        af,
+        gq,
+        strand,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    })
+}
+
+/// The call of a site whose clean reads show (almost) only ALT: homozygous unless the other reads
+/// share something that only a second haplotype explains ([`RivalCounts::second_haplotype`]).
+/// Then that haplotype has another base, an indel, or variants next to the site, and each base is
+/// heterozygous against all other reads (two records if neither haplotype has the REF base). Such
+/// a call is not used for phasing.
+fn call_without_ref_reads(
+    index: &VariantSplicedIndex,
+    site: CandSite,
+    ([depth, alt_count], tally, phase_gq): (
+        [u32; 2],
+        Option<(AlleleTally, RivalCounts)>,
+        Option<u8>,
+    ),
+    (model, cfg): (HomModel, &PhasingConfig),
+) -> Vec<DiscoveredRnaVariant> {
+    let g = site.pos as usize;
+    let ref_b = index.chroms[usize::from(site.chrom_id)].ref_seq[g].to_ascii_uppercase();
+    let site_key = (site.chrom_id, site.pos, ref_b, site.alt);
+    let hom = || {
+        let counts = (depth - alt_count, alt_count);
+        try_build_hom_alt_variant(index, site_key, counts, model, site.strand)
+    };
+    let Some((tally, rivals)) = tally else {
+        return Vec::from_iter(hom());
+    };
+    let alt = tally.alt();
+    let is_het = rivals.second_haplotype(alt, &model) || phase_gq.is_some();
+    if !is_het {
+        let gq = |v: &DiscoveredRnaVariant| rivals.hom_gq((v.gq, alt), &model);
+        return Vec::from_iter(hom().map(|v| DiscoveredRnaVariant { gq: gq(&v), ..v }));
     }
-    try_build_hom_alt_variant(index, site, (ref_count, alt_count), strand).map(|v| (v, false))
+    let depth = tally.cover + rivals.bypassing();
+    let het = |(alt_b, n): (u8, u32)| {
+        let base = CandSite::new((site.chrom_id, site.pos, alt_b, site.strand), true);
+        let v = het_call(index, base, [depth, n], cfg)?;
+        let rival_gq = rivals.het_gq((v.gq, tally.alt()), &model);
+        let gq = phase_gq.map_or(rival_gq, |pg| rival_gq.max(v.gq.min(pg)));
+        Some(DiscoveredRnaVariant {
+            ref_count: tally.reference(),
+            gq,
+            ..v
+        })
+    };
+    tally.alt_bases(site.alt, ref_b).filter_map(het).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::splicing::SpliceStrand;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -350,11 +569,8 @@ mod tests {
             flat.data.extend_from_slice(&pack(r));
             flat.offsets.push(flat.data.len() as u64);
         }
-        let cands = [
-            (0u8, 10u32, b'A', SpliceStrand::Forward),
-            (0u8, 20u32, b'C', SpliceStrand::Forward),
-            (0u8, 30u32, b'G', SpliceStrand::Forward),
-        ];
+        let cands = [(10, b'A'), (20, b'C'), (30, b'G')]
+            .map(|(pos, alt)| CandSite::new((0, pos, alt, SpliceStrand::Forward), true));
         assert_eq!(
             site_counts_by_chrom(&flat, &cands, &[vec![0, 1]]),
             vec![[0, 0], [0, 0], [4, 3]]
@@ -441,14 +657,32 @@ mod tests {
                     }
                 }
             }
-            let got = crate::phasing::probe_9mer_allele(
+            let got = crate::phasing_probe::probe_9mer_allele(
                 &ref_seq,
                 &seq,
                 (g_pos, q_center),
-                (alt_b, max_mm),
+                (alt_b, max_mm, 48),
             );
             let want = probe_9mer_oracle(&ref_seq, &seq, (g_pos, q_center), (alt_b, max_mm));
             assert_eq!(got, want, "case {case} g={g_pos} qc={q_center} mm={max_mm}");
         }
+    }
+
+    #[test]
+    fn het_call_keeps_high_gq_ase_skewed_minor_hap_and_drops_shallow_noise() {
+        use crate::aligner::IndexContig;
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr1".into(),
+                seq: vec![b'G'; 100],
+            }],
+            &[],
+            &[],
+        );
+        let cfg = PhasingConfig::default();
+        let site = CandSite::new((0, 50, b'A', SpliceStrand::Forward), true);
+        let deep = het_call(&idx, site, [100, 27], &cfg).expect("high-GQ ASE het");
+        assert!(deep.gq >= 30 && deep.class == VariantClass::GermlineHet);
+        assert!(het_call(&idx, site, [15, 4], &cfg).is_none());
     }
 }

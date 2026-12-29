@@ -95,3 +95,93 @@ fn unanchored_reads_do_not_inflate_indel_depth() {
         (6, 3, 3)
     );
 }
+
+fn staggered_alns(
+    ref_seq: &[u8],
+    offsets: &[usize],
+    reads: &[Vec<u8>],
+    with_cigar: bool,
+) -> Vec<Option<LongReadAlignment>> {
+    use pulsar_core::aligner_long_cigar::populate_long_alignment_cigar;
+    let e = u32::try_from(ref_seq.len()).unwrap_or(0);
+    offsets
+        .iter()
+        .zip(reads)
+        .map(|(&off, r)| {
+            let (s, q) = (
+                u32::try_from(off).unwrap_or(0),
+                u32::try_from(r.len()).unwrap_or(0),
+            );
+            let mut a = LongReadAlignment {
+                start: s,
+                end: e,
+                q_end: q,
+                mapq: 60,
+                spans: vec![AlignedSpan::new(s, e, u16::try_from(q).unwrap_or(0))],
+                ..LongReadAlignment::default()
+            };
+            if with_cigar {
+                populate_long_alignment_cigar(ref_seq, r, &mut a);
+            }
+            Some(a)
+        })
+        .collect()
+}
+
+/// Audit #7: staggered repeat reads (`emit_cigar = false` window path) must left-normalize to the
+/// exact same canonical `pos_0b`/alleles as `emit_cigar = true` (CIGAR path).
+#[test]
+fn staggered_repeat_reads_normalize_identically_with_and_without_cigar() {
+    let ref_seq = [LEFT, b"G", &b"CA".repeat(9), RIGHT].concat();
+    let alt_full = [LEFT, b"G", &b"CA".repeat(8), RIGHT].concat();
+    let ctg = IndexContig {
+        name: "chr1".into(),
+        seq: ref_seq.clone(),
+    };
+    let idx = VariantSplicedIndex::build(&[ctg], &[], &[]);
+    let offsets = [0usize, 5, 10, 15, 2, 7, 12, 17];
+    let reads: Vec<Vec<u8>> = offsets
+        .iter()
+        .enumerate()
+        .map(|(i, &off)| {
+            if i < 4 {
+                alt_full[off..].to_vec()
+            } else {
+                ref_seq[off..].to_vec()
+            }
+        })
+        .collect();
+    let tags = vec![None; reads.len()];
+    let cfg = PhasingConfig::default();
+    let no_cigar = discover_and_phase_rna_indels(
+        &idx,
+        &reads,
+        &staggered_alns(&ref_seq, &offsets, &reads, false),
+        &tags,
+        &cfg,
+    );
+    let with_cigar = discover_and_phase_rna_indels(
+        &idx,
+        &reads,
+        &staggered_alns(&ref_seq, &offsets, &reads, true),
+        &tags,
+        &cfg,
+    );
+    assert_eq!((no_cigar.len(), with_cigar.len()), (1, 1));
+    assert_eq!(
+        (
+            no_cigar[0].pos_0b,
+            &no_cigar[0].ref_allele,
+            &no_cigar[0].alt_allele
+        ),
+        (
+            with_cigar[0].pos_0b,
+            &with_cigar[0].ref_allele,
+            &with_cigar[0].alt_allele
+        )
+    );
+    assert_eq!(
+        (no_cigar[0].pos_0b, no_cigar[0].alt_count),
+        (u32::try_from(LEFT.len()).unwrap_or(0), 4)
+    );
+}

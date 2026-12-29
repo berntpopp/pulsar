@@ -1,6 +1,7 @@
 //! Condensed bipartite `MEC`/Max-Cut haplotype solver, `ADAR` `A-to-I` / `APOBEC` `C-to-U`
 //! linkage discriminator, read haplotagger, and `2x2` `ASJ`/`ASE` caller with BH-FDR.
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::aligner::VariantSplicedIndex;
@@ -9,19 +10,21 @@ use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, ReadVarObs,
     VariantClass,
 };
+use crate::phasing_model::HomModel;
 use crate::splicing::{HaplotypeTag, SpliceStrand};
-use crate::stats::{
-    apply_bh_and_classify, compute_hom_alt_gq, exact_binomial_two_sided_p, fisher_or_binomial_p,
-};
+use crate::stats::{apply_bh_and_classify, exact_binomial_two_sided_p, fisher_or_binomial_p};
 
+/// The homozygous call of a site with `ref_cnt` REF and `alt_cnt` ALT reads, if `model` supports
+/// it. `third_cnt`: reads of the most frequent other base.
 pub(crate) fn try_build_hom_alt_variant(
     index: &VariantSplicedIndex,
     (cid, pos, ref_b, alt_b): (u8, u32, u8, u8),
     (ref_cnt, alt_cnt): (u32, u32),
+    model: HomModel,
     strand: SpliceStrand,
 ) -> Option<DiscoveredRnaVariant> {
     let dp = ref_cnt + alt_cnt;
-    if dp < 8 || ref_cnt > 0 || strand == SpliceStrand::Unknown {
+    if !model.supports(ref_cnt, alt_cnt) {
         return None;
     }
     let v = DiscoveredRnaVariant {
@@ -32,16 +35,17 @@ pub(crate) fn try_build_hom_alt_variant(
         ref_count: ref_cnt,
         alt_count: alt_cnt,
         depth: dp,
-        af: 1.0,
-        gq: compute_hom_alt_gq(ref_cnt, alt_cnt),
+        af: f64::from(alt_cnt) / f64::from(dp),
+        gq: model.hom_gq(ref_cnt, alt_cnt),
         strand,
         class: VariantClass::GermlineHomAlt,
         phase_set_1b: None,
         alt_on_hap1: false,
         linkage_r2: 0.0,
     };
-    // Only a strand-consistent A-to-I / C-to-U pair can be an editing artefact (#346).
-    let (atoi, ctou) = is_editing_base_pair(&v, false, false);
+    // Only a strand-consistent A-to-I / C-to-U pair can be an editing artefact (#346); where the
+    // strand is unknown (unspliced reads of a single-exon gene), a transition of either strand can.
+    let (atoi, ctou) = is_editing_base_pair(&v, true, false);
     ((!atoi && !ctou) || (dp >= 18 && !is_rna_mod_motif(index, cid, pos))).then_some(v)
 }
 
@@ -210,10 +214,10 @@ fn build_linkage_adjacency(
             && !disc_ok;
         has_disc_hc[u] |= mid_disc || (hi_disc && variants[u].af < 0.50);
         has_disc_hc[v] |= mid_disc || (hi_disc && variants[v].af < 0.50);
-        let valid_pair = variants[u].gq >= 20
-            && variants[u].af >= 0.30
-            && variants[v].gq >= 20
-            && variants[v].af >= 0.30;
+        let ok_v = |v: &DiscoveredRnaVariant| {
+            v.gq >= 20 && (v.af >= 0.30 || (v.af >= 0.25 && v.depth >= 25 && v.gq >= 55))
+        };
+        let valid_pair = ok_v(&variants[u]) && ok_v(&variants[v]);
         let bi_hap =
             valid_pair && ((d > 0.0 && n11 >= 1 && n00 >= 1) || (d < 0.0 && n10 >= 1 && n01 >= 1));
         let strong_hap = (d > 0.0 && n11 >= 2 && n00 >= 2) || (d < 0.0 && n10 >= 2 && n01 >= 2);
@@ -355,10 +359,15 @@ fn summarize_ps_transitions(
             (v.ref_base, v.alt_base),
             (b'A', b'G') | (b'T', b'C') | (b'C', b'T') | (b'G', b'A')
         );
+        let non_edit = !is_tr
+            || (v.strand != SpliceStrand::Unknown
+                && v.alt_count >= 5
+                && v.linkage_r2 >= 0.80
+                && is_editing_base_pair(v, false, false) == (false, false));
         let entry = ps_stats
             .entry((v.chrom_id, ps))
             .or_insert((false, 0, pair, true));
-        entry.0 |= !is_tr;
+        entry.0 |= non_edit;
         entry.1 += u32::from(v.alt_count >= 5 && v.linkage_r2 >= 0.80);
         entry.3 &= entry.2 == pair;
     }
@@ -507,8 +516,7 @@ pub(crate) fn prune_unlinked_read_tags(
             } else if let Some(a) = aln_opt
                 && a.haplotype == HaplotypeTag::Unknown
             {
-                a.haplotype = htag;
-                a.phase_set = ps;
+                (a.haplotype, a.phase_set) = (htag, ps);
             }
         }
     }
@@ -558,9 +566,12 @@ fn summarize_component(
     })
 }
 
+/// `(chrom, phase set, donor, acceptor)` with its `(H1 reads, H2 reads, strand)`.
+type JuncInc = ((u8, u32, u32, u32), (u32, u32, SpliceStrand));
 type JuncIncMap = FxHashMap<(u8, u32, u32, u32), (u32, u32, SpliceStrand)>;
-type PhasedReadSpan = (HaplotypeTag, u32, u32, Vec<(u32, u32)>, Vec<(u32, u32)>);
-type PsReadSpanMap = FxHashMap<(u8, u32), Vec<PhasedReadSpan>>;
+/// Phased reads of one `(chrom, phase set)` sorted by `start` with prefix-max `end` (`O(log R)` sweep).
+type PsReadIndex<'a> = (Vec<(bool, &'a LongReadAlignment)>, Vec<u32>);
+type PsReads<'a> = FxHashMap<(u8, u32), PsReadIndex<'a>>;
 
 pub(crate) fn compute_asj_table(
     variants: &[DiscoveredRnaVariant],
@@ -570,105 +581,115 @@ pub(crate) fn compute_asj_table(
     let (junc_inc, ps_reads) = collect_phased_junction_counts(read_tags, alignments);
     let mut ps_pos: FxHashMap<(u8, u32), Vec<u32>> = FxHashMap::default();
     for v in variants {
-        ps_pos
-            .entry((v.chrom_id, v.phase_set_1b.unwrap_or(v.pos_0b + 1)))
-            .or_default()
-            .push(v.pos_0b);
+        let ps = v.phase_set_1b.unwrap_or(v.pos_0b + 1);
+        ps_pos.entry((v.chrom_id, ps)).or_default().push(v.pos_0b);
     }
-    let mut rows = Vec::new();
-    for ((cid, ps, d, a), (h1_inc, h2_inc, strand)) in junc_inc {
+    let to_row = |((cid, ps, d, a), (h1_inc, h2_inc, strand)): JuncInc| {
         if h1_inc + h2_inc < 2 {
-            continue;
+            return None;
         }
-        let (h1_exc, h2_exc) = count_exclusion_reads(&ps_reads, (cid, ps), (d, a));
+        let (h1_exc, h2_exc) = ps_reads
+            .get(&(cid, ps))
+            .map_or((0, 0), |idx| count_exclusion_reads(idx, (d, a)));
         let psi_h1 = f64::from(h1_inc) / f64::from((h1_inc + h1_exc).max(1));
         let psi_h2 = f64::from(h2_inc) / f64::from((h2_inc + h2_exc).max(1));
-        let delta_psi = psi_h1 - psi_h2;
-        let p_val = fisher_or_binomial_p(h1_inc, h1_exc, h2_inc, h2_exc);
-        let anchor_snp = ps_pos.get(&(cid, ps)).map_or(ps, |p_list| {
+        let p_value = fisher_or_binomial_p(h1_inc, h1_exc, h2_inc, h2_exc);
+        let anchor_snp_1b = ps_pos.get(&(cid, ps)).map_or(ps, |p_list| {
             let i = p_list.partition_point(|&p| p < d);
             p_list[i.saturating_sub(1)..(i + 1).min(p_list.len())]
                 .iter()
                 .min_by_key(|&&p| p.abs_diff(d))
                 .map_or(ps, |&p| p + 1)
         });
-        if d.abs_diff(anchor_snp.saturating_sub(1)) > 100_000 {
-            continue;
+        if d.abs_diff(anchor_snp_1b.saturating_sub(1)) > 100_000 {
+            return None;
         }
-        rows.push(AlleleSpecificJunction {
+        Some(AlleleSpecificJunction {
             chrom_id: cid,
             donor_pos: d,
             acceptor_pos: a,
             strand,
             phase_set_1b: ps,
-            anchor_snp_1b: anchor_snp,
+            anchor_snp_1b,
             h1_inc,
             h1_exc,
             h2_inc,
             h2_exc,
             psi_h1,
             psi_h2,
-            delta_psi,
-            p_value: p_val,
-            padj_fdr: p_val,
+            delta_psi: psi_h1 - psi_h2,
+            p_value,
+            padj_fdr: p_value,
             classification: AsjClass::BiAllelic,
-        });
-    }
+        })
+    };
+    let junctions: Vec<JuncInc> = junc_inc.into_iter().collect();
+    let mut rows: Vec<_> = junctions.into_par_iter().filter_map(to_row).collect();
     rows.sort_by_key(|r| (r.chrom_id, r.donor_pos, r.acceptor_pos, r.phase_set_1b));
     apply_bh_and_classify(&mut rows);
     rows
 }
 
-fn collect_phased_junction_counts(
+fn collect_phased_junction_counts<'a>(
     read_tags: &[Option<(u32, HaplotypeTag)>],
-    alignments: &[Option<LongReadAlignment>],
-) -> (JuncIncMap, PsReadSpanMap) {
-    let mut junc_inc = JuncIncMap::default();
-    let mut ps_reads = PsReadSpanMap::default();
+    alignments: &'a [Option<LongReadAlignment>],
+) -> (JuncIncMap, PsReads<'a>) {
+    let (mut junc_inc, mut ps_reads) = (JuncIncMap::default(), PsReads::default());
     for (aln_opt, tag_opt) in alignments.iter().zip(read_tags.iter()) {
         let (Some(aln), Some((ps, htag))) = (aln_opt, *tag_opt) else {
             continue;
         };
-        let jlist: Vec<(u32, u32)> = aln
-            .junctions
-            .iter()
-            .map(|j| (j.donor_pos, j.acceptor_pos))
-            .collect();
+        let is_h1 = htag == HaplotypeTag::AltH1;
         for j in &aln.junctions {
             let e = junc_inc
                 .entry((aln.chrom_id, ps, j.donor_pos, j.acceptor_pos))
                 .or_insert((0, 0, j.strand));
-            e.0 += u32::from(htag == HaplotypeTag::AltH1);
-            e.1 += u32::from(htag != HaplotypeTag::AltH1);
+            (e.0, e.1) = (e.0 + u32::from(is_h1), e.1 + u32::from(!is_h1));
         }
-        let spans: Vec<(u32, u32)> = aln.spans.iter().map(|s| (s.start, s.end)).collect();
         ps_reads
             .entry((aln.chrom_id, ps))
             .or_default()
-            .push((htag, aln.start, aln.end, jlist, spans));
+            .0
+            .push((is_h1, aln));
+    }
+    for (reads, max_end) in ps_reads.values_mut() {
+        reads.sort_unstable_by_key(|r| (r.1.start, r.1.end));
+        let mut mx = 0u32;
+        max_end.extend(reads.iter().map(|&(_, a)| {
+            mx = mx.max(a.end);
+            mx
+        }));
     }
     (junc_inc, ps_reads)
 }
-
-fn count_exclusion_reads(
-    ps_reads: &PsReadSpanMap,
-    key: (u8, u32),
-    (d, a): (u32, u32),
-) -> (u32, u32) {
-    let (mut h1_exc, mut h2_exc) = (0u32, 0u32);
-    for (htag, r_start, r_end, jlist, spans) in ps_reads.get(&key).into_iter().flatten() {
-        let crosses_boundary = spans
-            .iter()
-            .any(|&(s_start, s_end)| (s_start <= d && s_end > d) || (s_start < a && s_end >= a))
-            || jlist
-                .iter()
-                .any(|&(jd, ja)| (jd <= d && ja >= a) || jd == d || ja == a);
-        if *r_start < d && *r_end > a && !jlist.contains(&(d, a)) && crosses_boundary {
-            h1_exc += u32::from(*htag == HaplotypeTag::AltH1);
-            h2_exc += u32::from(*htag != HaplotypeTag::AltH1);
+fn count_exclusion_reads((reads, max_end): &PsReadIndex<'_>, (d, a): (u32, u32)) -> (u32, u32) {
+    let hi = reads.partition_point(|r| r.1.start < d);
+    let lo = max_end[..hi].partition_point(|&me| me <= a);
+    let (mut h1, mut h2) = (0u32, 0u32);
+    for &(is_h1, aln) in &reads[lo..hi] {
+        if excludes_junction(aln, (d, a)) {
+            (h1, h2) = (h1 + u32::from(is_h1), h2 + u32::from(!is_h1));
         }
     }
-    (h1_exc, h2_exc)
+    (h1, h2)
+}
+fn excludes_junction(aln: &LongReadAlignment, (d, a): (u32, u32)) -> bool {
+    if aln.start >= d || aln.end <= a {
+        return false;
+    }
+    let introns = &aln.junctions;
+    let at_d = introns
+        .partition_point(|j| j.donor_pos <= d)
+        .checked_sub(1)
+        .map(|i| (introns[i].donor_pos, introns[i].acceptor_pos));
+    if at_d == Some((d, a)) {
+        return false;
+    }
+    let exon_from = |n: usize| n.checked_sub(1).map(|i| aln.spans[i].end);
+    exon_from(aln.spans.partition_point(|s| s.start <= d)).is_some_and(|end| end > d)
+        || exon_from(aln.spans.partition_point(|s| s.start < a)).is_some_and(|end| end >= a)
+        || at_d.is_some_and(|(jd, ja)| jd == d || ja >= a)
+        || introns.binary_search_by_key(&a, |j| j.acceptor_pos).is_ok()
 }
 
 #[cfg(test)]

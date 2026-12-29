@@ -4,9 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use pulsar_core::aligner::{
-    AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing, align_paired_batch,
-};
+use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing};
 use pulsar_core::phasing::PhasingConfig;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig, drop_unsplit_junctions};
@@ -22,11 +20,11 @@ use crate::h9_giab::{
 };
 use crate::h9_shard::{
     batch_slices, effective_pe_batch_size, filter_pe_manifest_for_shard, parse_pe_shard_env,
-    partition_cached_pe_manifest, read_or_stage_pe_pairs, save_cached_pe_batch,
+    partition_cached_pe_manifest, read_or_stage_pe_pairs, save_cached_pe_batch, shard_cache_key,
     use_shard_cache_env, write_h9_outliers_tsv,
 };
 use crate::long_read::{load_bench_contigs, load_mapped_gtf};
-use crate::real_data::{EvalError, check_exists};
+use crate::real_data::{EvalError, align_pairs, check_exists};
 use crate::smoke::SmokeScale;
 
 const HG002_ONT_FILES: [&str; 3] = [
@@ -253,6 +251,7 @@ pub fn run_h9_large_cohort_validation(
     repo_root: &Path,
     scale: SmokeScale,
 ) -> Result<H9LargeCohortReport, EvalError> {
+    let is_pe_shard = parse_pe_shard_env()?.is_some();
     let h9_dir = repo_root.join("data/raw/h9_large");
     let (fa_path, gtf_path) = resolve_h9_ref_paths(repo_root, &h9_dir, scale)?;
     let (contigs, cname_map) = load_bench_contigs(&fa_path, true)?;
@@ -272,7 +271,6 @@ pub fn run_h9_large_cohort_validation(
     let (max_long, max_pe) = (scale == SmokeScale::Quick)
         .then_some((128usize, 512usize))
         .unzip();
-    let is_pe_shard = parse_pe_shard_env().is_some();
     let (dirs, meta) = (
         (h9_dir.as_path(), fa_path.as_path()),
         (&contig_meta[..], &cname_map),
@@ -532,7 +530,7 @@ fn align_pe_batch(
         .map(|((sid, _, _), pairs_2bit)| {
             let n_frags = pairs_2bit.len();
             let t0 = Instant::now();
-            let sum = align_paired_batch(index, &pairs_2bit, cfg);
+            let sum = align_pairs(index, &pairs_2bit, cfg);
             let ms = t0.elapsed().as_secs_f64() * 1_000.0;
             drop(pairs_2bit);
             let sample = PeWholeGenomeSample {
@@ -565,11 +563,17 @@ fn run_h9c_pe_cohort(
     index: &VariantSplicedIndex,
     max_pe: Option<usize>,
 ) -> Result<(Vec<PeWholeGenomeSample>, usize, usize), EvalError> {
-    let shard = parse_pe_shard_env();
+    let shard = parse_pe_shard_env()?;
     let manifest = filter_pe_manifest_for_shard(discover_pe_cohort_samples(h9_dir), shard);
     let cache_dir = repo_root.join("results/raw/h9_shards/samples");
     let use_cache = max_pe.is_none() && use_shard_cache_env();
-    let (mut combined, uncached) = partition_cached_pe_manifest(&cache_dir, manifest, use_cache);
+    let key = if use_cache {
+        shard_cache_key(index)?
+    } else {
+        String::new()
+    };
+    let cache = (cache_dir.as_path(), key.as_str());
+    let (mut combined, uncached) = partition_cached_pe_manifest(cache, manifest, use_cache);
     let max_b = effective_pe_batch_size(PE_PREFETCH_BATCH);
     let batches = batch_slices(&uncached, max_b, PE_BYTE_BUDGET, |(_, r1, _)| {
         r1.metadata().map_or(0, |m| m.len())
@@ -584,7 +588,7 @@ fn run_h9c_pe_cohort(
         },
         |batch, cur| {
             let out = align_pe_batch(index, &cfg, batch, cur);
-            save_cached_pe_batch(&cache_dir, &out, use_cache);
+            save_cached_pe_batch(cache, batch, &out, use_cache);
             out
         },
     )?;
@@ -613,7 +617,7 @@ pub const fn evaluate_h9_gate(
     (sgnex_mapped_reads, sgnex_total_reads): (usize, usize),
     (pe_mapped_fragments, pe_total_fragments): (usize, usize),
 ) -> bool {
-    let sgnex_ok = sgnex_total_reads > 0 && sgnex_mapped_reads * 4 >= sgnex_total_reads * 3;
+    let sgnex_ok = sgnex_total_reads > 0 && sgnex_mapped_reads * 10 >= sgnex_total_reads * 9;
     let pe_ok = pe_total_fragments > 0 && pe_mapped_fragments * 10 >= pe_total_fragments * 9;
     hg002_truth.external_oracle_verified && hg002_truth.gate_passed && sgnex_ok && pe_ok
 }
