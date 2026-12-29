@@ -241,7 +241,7 @@ run_pulsar_outrider <- function(pulsar_bin, sample_paths, out_tsv, fdr_method,
   )
 }
 
-run_r_outrider_fit <- function(count_mat, q_val, threads = 16L, seed = 202705L) {
+run_r_outrider_fit <- function(count_mat, q_val, threads = 16L, seed = 202705L, fdr_cutoff = 0.05) {
   set.seed(seed)
   ods <- OutriderDataSet(countData = count_mat)
   bp <- MulticoreParam(workers = as.integer(threads), RNGseed = as.integer(seed))
@@ -261,11 +261,11 @@ run_r_outrider_fit <- function(count_mat, q_val, threads = 16L, seed = 202705L) 
   ods <- computeZscores(ods)
   wall_s <- proc.time()[["elapsed"]] - t0
 
-  res_by <- as.data.frame(results(ods, padjCutoff = 0.05, zScoreCutoff = 0))
+  res_by <- as.data.frame(results(ods, padjCutoff = fdr_cutoff, zScoreCutoff = 0))
   keys_by <- if (nrow(res_by) > 0) unique(make_key(res_by$sampleID, res_by$geneID)) else character(0)
 
   ods_bh <- computePvalues(ods, method = "BH", BPPARAM = bp)
-  res_bh <- as.data.frame(results(ods_bh, padjCutoff = 0.05, zScoreCutoff = 0))
+  res_bh <- as.data.frame(results(ods_bh, padjCutoff = fdr_cutoff, zScoreCutoff = 0))
   keys_bh <- if (nrow(res_bh) > 0) unique(make_key(res_bh$sampleID, res_bh$geneID)) else character(0)
 
   list(
@@ -405,7 +405,7 @@ main <- function() {
 
   # --- Step 2: Run R OUTRIDER fits (native/shared x auto/matched) ---
   cat("Running R OUTRIDER: native + auto...\n")
-  r_nat_auto <- run_r_outrider_fit(cnt_r_native, q_val = NULL, threads = opts$threads, seed = opts$seed)
+  r_nat_auto <- run_r_outrider_fit(cnt_r_native, q_val = NULL, threads = opts$threads, seed = opts$seed, fdr_cutoff = opts$fdr_cutoff)
   cat(sprintf("  R native auto q=%d (%.1fs): BH=%d, BY=%d\n",
               r_nat_auto$q, r_nat_auto$wall_s, r_nat_auto$BH$n_calls, r_nat_auto$BY$n_calls))
 
@@ -413,13 +413,13 @@ main <- function() {
     r_nat_match <- r_nat_auto
   } else {
     cat(sprintf("Running R OUTRIDER: native + matched (q=%d)...\n", q_match_nat))
-    r_nat_match <- run_r_outrider_fit(cnt_r_native, q_val = q_match_nat, threads = opts$threads, seed = opts$seed)
+    r_nat_match <- run_r_outrider_fit(cnt_r_native, q_val = q_match_nat, threads = opts$threads, seed = opts$seed, fdr_cutoff = opts$fdr_cutoff)
     cat(sprintf("  R native matched q=%d (%.1fs): BH=%d, BY=%d\n",
                 r_nat_match$q, r_nat_match$wall_s, r_nat_match$BH$n_calls, r_nat_match$BY$n_calls))
   }
 
   cat("Running R OUTRIDER: shared + auto...\n")
-  r_shr_auto <- run_r_outrider_fit(cnt_shared, q_val = NULL, threads = opts$threads, seed = opts$seed)
+  r_shr_auto <- run_r_outrider_fit(cnt_shared, q_val = NULL, threads = opts$threads, seed = opts$seed, fdr_cutoff = opts$fdr_cutoff)
   cat(sprintf("  R shared auto q=%d (%.1fs): BH=%d, BY=%d\n",
               r_shr_auto$q, r_shr_auto$wall_s, r_shr_auto$BH$n_calls, r_shr_auto$BY$n_calls))
 
@@ -427,7 +427,7 @@ main <- function() {
     r_shr_match <- r_shr_auto
   } else {
     cat(sprintf("Running R OUTRIDER: shared + matched (q=%d)...\n", q_match_shr))
-    r_shr_match <- run_r_outrider_fit(cnt_shared, q_val = q_match_shr, threads = opts$threads, seed = opts$seed)
+    r_shr_match <- run_r_outrider_fit(cnt_shared, q_val = q_match_shr, threads = opts$threads, seed = opts$seed, fdr_cutoff = opts$fdr_cutoff)
     cat(sprintf("  R shared matched q=%d (%.1fs): BH=%d, BY=%d\n",
                 r_shr_match$q, r_shr_match$wall_s, r_shr_match$BH$n_calls, r_shr_match$BY$n_calls))
   }
