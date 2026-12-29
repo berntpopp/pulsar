@@ -4,15 +4,74 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
-use crate::phasing::PhasingConfig;
 use crate::splicing::{DEFAULT_JACCARD_PSEUDOCOUNT, Fraser2OutlierConfig, SpliceTensorConfig};
 
+mod call_params;
 mod junction_switches;
 mod library_strand;
 mod linked_keys;
+mod toml_apply;
+use call_params::default_on;
+pub use call_params::{
+    CallPreset, ConfigError, FusionParams, LongReadPlatform, PhasingParams, ShortVcfParams,
+    SpliceScreenParams,
+};
 pub use junction_switches::JunctionSwitches;
 pub use library_strand::LibraryStrand;
 use linked_keys::LinkedKeys;
+use toml_apply::parse_bool_line as parse_bool;
+
+const fn def_lr_snap_bp() -> u32 {
+    8
+}
+const fn def_lr_min_internal_exon() -> u32 {
+    10
+}
+const fn def_min_learn_fragments() -> u16 {
+    3
+}
+const fn def_min_learn_anchor() -> u16 {
+    12
+}
+const fn def_max_paralog_novel_nh() -> u8 {
+    8
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if"
+)]
+const fn is_def_lr_snap_bp(v: &u32) -> bool {
+    *v == def_lr_snap_bp()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if"
+)]
+const fn is_def_lr_min_internal_exon(v: &u32) -> bool {
+    *v == def_lr_min_internal_exon()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if"
+)]
+const fn is_def_min_learn_fragments(v: &u16) -> bool {
+    *v == def_min_learn_fragments()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if"
+)]
+const fn is_def_min_learn_anchor(v: &u16) -> bool {
+    *v == def_min_learn_anchor()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if"
+)]
+const fn is_def_max_paralog_novel_nh(v: &u8) -> bool {
+    *v == def_max_paralog_novel_nh()
+}
 
 /// Runtime alignment parameters for [`crate::aligner::PairedStreamState`].
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -59,10 +118,33 @@ pub struct AlignConfig {
     /// short-read fragments with `NH > 1`. Off: a multi-mapper counts once at its primary locus.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub count_unique_only: bool,
-}
-
-const fn default_on() -> bool {
-    true
+    /// Long-read annotated-junction snap radius in bp (`align.lr_snap_bp`, default `8`).
+    #[serde(default = "def_lr_snap_bp", skip_serializing_if = "is_def_lr_snap_bp")]
+    pub lr_snap_bp: u32,
+    /// Minimum aligned `M` bases for an internal long-read exon (`align.lr_min_internal_exon`, default `10`).
+    #[serde(
+        default = "def_lr_min_internal_exon",
+        skip_serializing_if = "is_def_lr_min_internal_exon"
+    )]
+    pub lr_min_internal_exon: u32,
+    /// Minimum fragments required to learn a two-pass novel junction (`align.min_learn_fragments`, default `3`).
+    #[serde(
+        default = "def_min_learn_fragments",
+        skip_serializing_if = "is_def_min_learn_fragments"
+    )]
+    pub min_learn_fragments: u16,
+    /// Minimum overhang anchor to learn a two-pass novel junction (`align.min_learn_anchor`, default `12`).
+    #[serde(
+        default = "def_min_learn_anchor",
+        skip_serializing_if = "is_def_min_learn_anchor"
+    )]
+    pub min_learn_anchor: u16,
+    /// Max `NH` multiplicity for learning paralog-skipping novel junctions (`align.max_paralog_novel_nh`, default `8`).
+    #[serde(
+        default = "def_max_paralog_novel_nh",
+        skip_serializing_if = "is_def_max_paralog_novel_nh"
+    )]
+    pub max_paralog_novel_nh: u8,
 }
 
 impl AlignConfig {
@@ -113,6 +195,11 @@ impl Default for AlignConfig {
             junction: JunctionSwitches::default(),
             count_drop_ambiguous: false,
             count_unique_only: false,
+            lr_snap_bp: def_lr_snap_bp(),
+            lr_min_internal_exon: def_lr_min_internal_exon(),
+            min_learn_fragments: def_min_learn_fragments(),
+            min_learn_anchor: def_min_learn_anchor(),
+            max_paralog_novel_nh: def_max_paralog_novel_nh(),
         }
     }
 }
@@ -152,45 +239,6 @@ impl PulsarPreset {
             Self::OntDrna => "ont-drna",
             Self::OntCdna => "ont-cdna",
             Self::Hifi => "hifi",
-        }
-    }
-}
-
-/// Serializable phasing & variant calling parameters (`[phasing]` section in TOML, `#17`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PhasingParams {
-    pub min_depth: u32,
-    pub min_alt_count: u32,
-    pub min_af: f64,
-    pub max_af: f64,
-    pub sj_margin: u32,
-}
-
-impl Default for PhasingParams {
-    fn default() -> Self {
-        let p = PhasingConfig::default();
-        Self {
-            min_depth: p.min_depth,
-            min_alt_count: p.min_alt_count,
-            min_af: p.min_af,
-            max_af: p.max_af,
-            sj_margin: p.sj_margin,
-        }
-    }
-}
-
-impl PhasingParams {
-    /// Convert to [`PhasingConfig`].
-    #[must_use]
-    pub const fn to_phasing_config(self) -> PhasingConfig {
-        PhasingConfig {
-            min_depth: self.min_depth,
-            min_alt_count: self.min_alt_count,
-            min_af: self.min_af,
-            max_af: self.max_af,
-            sj_margin: self.sj_margin,
-            allow_homopolymer_indels: false,
         }
     }
 }
@@ -238,6 +286,9 @@ impl OutlierParams {
 pub struct PulsarConfig {
     /// Active preset name (`sr`, `ont-drna`, `ont-cdna`, `hifi`).
     pub preset: String,
+    /// Calling sensitivity/specificity preset (`balanced` default, omitted when balanced).
+    #[serde(default, skip_serializing_if = "CallPreset::is_balanced")]
+    pub call_preset: CallPreset,
     /// Master deterministic PRNG seed (`ChaCha8Rng` / `ChaCha20Rng`).
     pub seed: u64,
     /// Number of worker threads (`1` default; overridden by `-t`/`--threads`).
@@ -250,6 +301,15 @@ pub struct PulsarConfig {
     pub phasing: PhasingParams,
     /// Cohort intron-Jaccard beta-binomial outlier parameters.
     pub outlier: OutlierParams,
+    /// Short-read inline `VCF` genotyping parameters (`[short_vcf]`).
+    #[serde(default, skip_serializing_if = "ShortVcfParams::is_default")]
+    pub short_vcf: ShortVcfParams,
+    /// Chimeric fusion detection parameters (`[fusion]`).
+    #[serde(default, skip_serializing_if = "FusionParams::is_default")]
+    pub fusion: FusionParams,
+    /// Cohort aberrant-splicing screen parameters (`[splice_screen]`).
+    #[serde(default, skip_serializing_if = "SpliceScreenParams::is_default")]
+    pub splice_screen: SpliceScreenParams,
 }
 
 impl Default for PulsarConfig {
@@ -285,81 +345,17 @@ impl PulsarConfig {
         }
         Self {
             preset: preset.as_str().to_owned(),
+            call_preset: CallPreset::Balanced,
             seed: 42,
             threads: 1,
             align,
             splice_tensor: SpliceTensorConfig::default(),
             phasing,
             outlier: OutlierParams::default(),
+            short_vcf: ShortVcfParams::default(),
+            fusion: FusionParams::default(),
+            splice_screen: SpliceScreenParams::default(),
         }
-    }
-
-    /// Serialize the resolved configuration into deterministic canonical TOML (`<out>.config.toml`).
-    #[must_use]
-    pub fn to_toml_string(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        let _ = writeln!(out, "# PULSAR resolved configuration (Issue #17)");
-        let _ = writeln!(out, "preset = {:?}", self.preset);
-        let _ = writeln!(out, "seed = {}", self.seed);
-        let _ = writeln!(out, "threads = {}\n", self.threads);
-
-        let _ = writeln!(out, "[align]");
-        let _ = writeln!(out, "max_subs_tier0 = {}", self.align.max_subs_tier0);
-        let _ = writeln!(out, "max_edits = {}", self.align.max_edits);
-        let _ = writeln!(out, "max_intron_len = {}", self.align.max_intron_len);
-        let _ = writeln!(out, "min_splice_anchor = {}", self.align.min_splice_anchor);
-        let _ = writeln!(
-            out,
-            "jaccard_pseudocount = {:.6}",
-            self.align.jaccard_pseudocount
-        );
-        let _ = writeln!(
-            out,
-            "overhang_mate_bound = {}",
-            self.align.overhang_mate_bound
-        );
-        let _ = writeln!(
-            out,
-            "overhang_single_scan = {}",
-            self.align.overhang_single_scan
-        );
-        if !self.align.library_strand.is_unstranded() {
-            let strand = self.align.library_strand.as_str();
-            let _ = writeln!(out, "library_strand = {strand:?}");
-        }
-        junction_switches::write_true_keys(
-            &mut out,
-            [
-                ("ase_overlap_all", self.align.ase_overlap_all),
-                ("ase_from_calls", self.align.ase_from_calls),
-                ("count_drop_ambiguous", self.align.count_drop_ambiguous),
-                ("count_unique_only", self.align.count_unique_only),
-            ],
-        );
-        self.align.junction.write_toml(&mut out);
-        let _ = writeln!(out);
-
-        let _ = writeln!(out, "[splice_tensor]");
-        let _ = writeln!(out, "min_anchor = {}\n", self.splice_tensor.min_anchor);
-
-        let _ = writeln!(out, "[phasing]");
-        let _ = writeln!(out, "min_depth = {}", self.phasing.min_depth);
-        let _ = writeln!(out, "min_alt_count = {}", self.phasing.min_alt_count);
-        let _ = writeln!(out, "min_af = {:.6}", self.phasing.min_af);
-        let _ = writeln!(out, "max_af = {:.6}", self.phasing.max_af);
-        let _ = writeln!(out, "sj_margin = {}\n", self.phasing.sj_margin);
-
-        let _ = writeln!(out, "[outlier]");
-        let _ = writeln!(out, "pseudocount = {:.6}", self.outlier.pseudocount);
-        let _ = writeln!(out, "min_coverage = {}", self.outlier.min_coverage);
-        let _ = writeln!(
-            out,
-            "min_delta_jaccard = {:.6}",
-            self.outlier.min_delta_jaccard
-        );
-        let _ = writeln!(out, "fdr_alpha = {:.6}", self.outlier.fdr_alpha);
-        let _ = writeln!(out, "rho_dispersion = {:.6}", self.outlier.rho_dispersion);
-        out
     }
 
     /// Compute the hex-encoded SHA-256 digest of the canonical TOML representation.
@@ -367,163 +363,6 @@ impl PulsarConfig {
     pub fn sha256_hex(&self) -> String {
         sha256_hex(self.to_toml_string().as_bytes())
     }
-
-    /// Apply key-value overrides from a TOML configuration string, rejecting unknown keys (`#17`).
-    pub fn apply_toml_str(&mut self, toml_text: &str) -> Result<(), String> {
-        // First pass: apply top-level `preset` first so earlier keys in TOML are not overwritten (#47).
-        let mut section = "";
-        for (line_idx, raw_line) in toml_text.lines().enumerate() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim();
-            } else if section.is_empty()
-                && let Some((k, v)) = line.split_once('=')
-                && k.trim() == "preset"
-            {
-                let s = unquote_toml_str(v);
-                let p = PulsarPreset::parse(s)
-                    .ok_or_else(|| format!("line {}: unknown preset '{s}'", line_idx + 1))?;
-                *self = Self::from_preset(p);
-            }
-        }
-        section = "";
-        let mut linked = LinkedKeys::default();
-        for (line_idx, raw_line) in toml_text.lines().enumerate() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim();
-                if !matches!(section, "align" | "splice_tensor" | "phasing" | "outlier") {
-                    return Err(format!(
-                        "line {}: unknown TOML section [{section}]",
-                        line_idx + 1
-                    ));
-                }
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                return Err(format!("line {}: expected key = value", line_idx + 1));
-            };
-            self.apply_toml_kv(section, k.trim(), unquote_toml_str(v), line_idx + 1)?;
-            linked.note(section, k.trim());
-        }
-        linked.resolve(self)
-    }
-
-    fn apply_toml_kv(
-        &mut self,
-        section: &str,
-        key: &str,
-        val: &str,
-        line: usize,
-    ) -> Result<(), String> {
-        match (section, key) {
-            ("", "preset") => {
-                let p = PulsarPreset::parse(val)
-                    .ok_or_else(|| format!("line {line}: unknown preset '{val}'"))?;
-                p.as_str().clone_into(&mut self.preset);
-            }
-            ("", "seed") => self.seed = parse_u64(val, line)?,
-            ("", "threads") => self.threads = parse_usize(val, line)?,
-            ("align", _) => self.apply_align_kv(key, val, line)?,
-            ("splice_tensor", "min_anchor") => {
-                self.splice_tensor.min_anchor = parse_u16(val, line)?;
-            }
-            ("phasing", _) => self.apply_phasing_kv(key, val, line)?,
-            ("outlier", _) => self.apply_outlier_kv(key, val, line)?,
-            _ => {
-                return Err(format!(
-                    "line {line}: unknown configuration key '{section}.{key}'"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn apply_align_kv(&mut self, key: &str, val: &str, line: usize) -> Result<(), String> {
-        match key {
-            "max_subs_tier0" => self.align.max_subs_tier0 = parse_u8(val, line)?,
-            "max_edits" => self.align.max_edits = parse_u8(val, line)?,
-            "max_intron_len" => self.align.max_intron_len = parse_u32(val, line)?,
-            "min_splice_anchor" => self.align.min_splice_anchor = parse_u16(val, line)?,
-            "jaccard_pseudocount" => self.align.jaccard_pseudocount = parse_f64(val, line)?,
-            "overhang_mate_bound" => self.align.overhang_mate_bound = parse_bool(val, line)?,
-            "overhang_single_scan" => self.align.overhang_single_scan = parse_bool(val, line)?,
-            "ase_overlap_all" => self.align.ase_overlap_all = parse_bool(val, line)?,
-            "ase_from_calls" => self.align.ase_from_calls = parse_bool(val, line)?,
-            "library_strand" => {
-                self.align.library_strand = LibraryStrand::parse(val).ok_or_else(|| {
-                    format!("line {line}: library_strand must be none|forward|reverse")
-                })?;
-            }
-            "count_drop_ambiguous" => self.align.count_drop_ambiguous = parse_bool(val, line)?,
-            "count_unique_only" => self.align.count_unique_only = parse_bool(val, line)?,
-            _ if self.align.junction.apply_kv(key, val, line)? => {}
-            _ => return Err(format!("line {line}: unknown key 'align.{key}'")),
-        }
-        Ok(())
-    }
-
-    fn apply_phasing_kv(&mut self, key: &str, val: &str, line: usize) -> Result<(), String> {
-        match key {
-            "min_depth" => self.phasing.min_depth = parse_u32(val, line)?,
-            "min_alt_count" => self.phasing.min_alt_count = parse_u32(val, line)?,
-            "min_af" => self.phasing.min_af = parse_f64(val, line)?,
-            "max_af" => self.phasing.max_af = parse_f64(val, line)?,
-            "sj_margin" => self.phasing.sj_margin = parse_u32(val, line)?,
-            _ => return Err(format!("line {line}: unknown key 'phasing.{key}'")),
-        }
-        Ok(())
-    }
-
-    fn apply_outlier_kv(&mut self, key: &str, val: &str, line: usize) -> Result<(), String> {
-        match key {
-            "pseudocount" => self.outlier.pseudocount = parse_f64(val, line)?,
-            "min_coverage" => self.outlier.min_coverage = parse_u32(val, line)?,
-            "min_delta_jaccard" => self.outlier.min_delta_jaccard = parse_f64(val, line)?,
-            "fdr_alpha" => self.outlier.fdr_alpha = parse_f64(val, line)?,
-            "rho_dispersion" => self.outlier.rho_dispersion = parse_f64(val, line)?,
-            _ => return Err(format!("line {line}: unknown key 'outlier.{key}'")),
-        }
-        Ok(())
-    }
-}
-
-fn unquote_toml_str(v: &str) -> &str {
-    v.trim().trim_matches(|c| c == '"' || c == '\'')
-}
-
-fn parse_u8(v: &str, line: usize) -> Result<u8, String> {
-    v.parse::<u8>()
-        .map_err(|e| format!("line {line}: invalid u8 '{v}': {e}"))
-}
-fn parse_u16(v: &str, line: usize) -> Result<u16, String> {
-    v.parse::<u16>()
-        .map_err(|e| format!("line {line}: invalid u16 '{v}': {e}"))
-}
-fn parse_u32(v: &str, line: usize) -> Result<u32, String> {
-    v.parse::<u32>()
-        .map_err(|e| format!("line {line}: invalid u32 '{v}': {e}"))
-}
-fn parse_u64(v: &str, line: usize) -> Result<u64, String> {
-    v.parse::<u64>()
-        .map_err(|e| format!("line {line}: invalid u64 '{v}': {e}"))
-}
-fn parse_usize(v: &str, line: usize) -> Result<usize, String> {
-    v.parse::<usize>()
-        .map_err(|e| format!("line {line}: invalid usize '{v}': {e}"))
-}
-fn parse_bool(v: &str, line: usize) -> Result<bool, String> {
-    v.parse::<bool>()
-        .map_err(|e| format!("line {line}: invalid bool '{v}': {e}"))
-}
-fn parse_f64(v: &str, line: usize) -> Result<f64, String> {
-    v.parse::<f64>()
-        .ok()
-        .filter(|x| x.is_finite() && *x >= 0.0)
-        .ok_or_else(|| format!("line {line}: invalid non-negative finite f64 '{v}'"))
 }
 
 #[rustfmt::skip]
