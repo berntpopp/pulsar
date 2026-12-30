@@ -16,9 +16,10 @@ use pulsar_io::partial_file::write_output;
 
 /// `--out-fusions` columns; breakpoints are 0-based (`a` = 5' partner, `b` = 3' partner), the
 /// lower median over the row's reads; `read_ids` are in input order; `gene_a`/`gene_b` are the
-/// GTF genes at the breakpoints (comma-joined, `.` for none).
-pub(crate) const FUSION_TSV_HEADER: &str =
-    "chrom_a\tbp_a_0b\tstrand_a\tchrom_b\tbp_b_0b\tstrand_b\tn_reads\tread_ids\tgene_a\tgene_b\n";
+/// GTF genes at the breakpoints (comma-joined, `.` for none); `split_reads` is the count of
+/// distinct split-read fragments and `discordant_pairs` is the count of distinct discordant-only
+/// fragments (`split_reads + discordant_pairs == n_reads`).
+pub(crate) const FUSION_TSV_HEADER: &str = "chrom_a\tbp_a_0b\tstrand_a\tchrom_b\tbp_b_0b\tstrand_b\tn_reads\tread_ids\tgene_a\tgene_b\tsplit_reads\tdiscordant_pairs\n";
 
 const fn strand_char(s: SpliceStrand) -> char {
     match s {
@@ -41,8 +42,22 @@ pub(crate) struct FusionRow {
     pub(crate) bp_b: u32,
     pub(crate) strand_b: char,
     pub(crate) reads: Vec<usize>,
+    /// Distinct read indices with split-read evidence (subset of `reads`, sorted and deduplicated).
+    pub(crate) split_reads: Vec<usize>,
     /// Indices of the clustered [`FusionCandidate`]s (empty for rows not built from candidates).
     pub(crate) cands: Vec<usize>,
+}
+
+impl FusionRow {
+    /// Distinct split-read fragments supporting this fusion.
+    pub(crate) const fn split_read_count(&self) -> usize {
+        self.split_reads.len()
+    }
+
+    /// Distinct discordant-only fragments (not already counted in `split_reads`).
+    pub(crate) const fn discordant_pair_count(&self) -> usize {
+        self.reads.len().saturating_sub(self.split_reads.len())
+    }
 }
 
 /// Single-linkage clusters of candidates (same contigs/strands, both breakpoints within `tol`),
@@ -92,6 +107,8 @@ pub(crate) fn cluster_fusions(
             let bp_b = med(cands.iter().map(|&k| fusions[k].breakpoint_b_0b).collect());
             let mut reads: Vec<usize> = cands.iter().map(|&k| fusions[k].read_idx).collect();
             reads.sort_unstable();
+            let mut split_reads = reads.clone();
+            split_reads.dedup();
             rows.push(FusionRow {
                 chrom_a,
                 bp_a,
@@ -100,6 +117,7 @@ pub(crate) fn cluster_fusions(
                 bp_b,
                 strand_b,
                 reads,
+                split_reads,
                 cands,
             });
         }
@@ -163,13 +181,20 @@ pub(crate) fn merge_reciprocal(rows: &[FusionRow], tol: u32) -> Vec<FusionRow> {
                 continue;
             };
             let idx2 = idx.clone();
+            let idx3 = idx.clone();
             let mut reads: Vec<usize> = idx.flat_map(|i| rows[i].reads.iter().copied()).collect();
             reads.sort_unstable();
             reads.dedup();
-            let mut cands: Vec<usize> = idx2.flat_map(|i| rows[i].cands.iter().copied()).collect();
+            let mut split_reads: Vec<usize> = idx2
+                .flat_map(|i| rows[i].split_reads.iter().copied())
+                .collect();
+            split_reads.sort_unstable();
+            split_reads.dedup();
+            let mut cands: Vec<usize> = idx3.flat_map(|i| rows[i].cands.iter().copied()).collect();
             cands.sort_unstable();
             out.push(FusionRow {
                 reads,
+                split_reads,
                 cands,
                 ..rows[best].clone()
             });
@@ -287,6 +312,7 @@ pub(crate) fn format_fusion_tsv(
     let mut out = FUSION_TSV_HEADER.to_owned();
     for r in rows {
         let (na, nb, n) = (name(r.chrom_a), name(r.chrom_b), r.reads.len());
+        let (n_split, n_disc) = (r.split_read_count(), r.discordant_pair_count());
         let names: Vec<&str> = r
             .reads
             .iter()
@@ -296,7 +322,7 @@ pub(crate) fn format_fusion_tsv(
         let (ga, gb) = (genes(r.chrom_a, pa), genes(r.chrom_b, pb));
         let _ = writeln!(
             out,
-            "{na}\t{pa}\t{sa}\t{nb}\t{pb}\t{sb}\t{n}\t{names}\t{ga}\t{gb}"
+            "{na}\t{pa}\t{sa}\t{nb}\t{pb}\t{sb}\t{n}\t{names}\t{ga}\t{gb}\t{n_split}\t{n_disc}"
         );
     }
     out
@@ -371,6 +397,8 @@ fn add_discordant(rows: &mut [FusionRow], discordant: &[DiscordantPair]) {
     for r in rows.iter_mut() {
         r.reads.sort_unstable();
         r.reads.dedup();
+        r.split_reads.sort_unstable();
+        r.split_reads.dedup();
     }
     let by_mate = index_discordant(discordant);
     let mut best: Vec<Option<(usize, DiscRank)>> = vec![None; discordant.len()];
@@ -474,8 +502,13 @@ fn merge_sr_shadows_with_tol(
         .collect();
     for (i, dst) in target.iter().enumerate() {
         if let Some(j) = *dst {
-            let (reads, cands) = (rows[i].reads.clone(), rows[i].cands.clone());
+            let (reads, split_reads, cands) = (
+                rows[i].reads.clone(),
+                rows[i].split_reads.clone(),
+                rows[i].cands.clone(),
+            );
             rows[j].reads.extend(reads);
+            rows[j].split_reads.extend(split_reads);
             rows[j].cands.extend(cands);
         }
     }
@@ -488,6 +521,8 @@ fn merge_sr_shadows_with_tol(
             }
             r.reads.sort_unstable();
             r.reads.dedup();
+            r.split_reads.sort_unstable();
+            r.split_reads.dedup();
             r.cands.sort_unstable();
             Some(r)
         })

@@ -74,9 +74,10 @@ fn out_fusions_writes_tsv_row_sa_tags_and_supplementary_only_when_set() -> io::R
     assert_eq!(rows.len(), 2, "{tsv_txt}");
     assert_eq!(rows[0], super::FUSION_TSV_HEADER.trim_end());
     let cols: Vec<&str> = rows[1].split('\t').collect();
+    assert_eq!(cols.len(), 12, "{tsv_txt}");
     assert_eq!(
-        (cols[0], cols[3], cols[6], cols[7]),
-        ("chr1", "chr2", "2", "chim1,chim2")
+        (cols[0], cols[3], cols[6], cols[7], cols[10], cols[11]),
+        ("chr1", "chr2", "2", "chim1,chim2", "2", "0")
     );
 
     let (base, fus) = (
@@ -174,7 +175,7 @@ fn short_read_out_fusions_counts_split_and_spanning_fragments_sam_unchanged() ->
     assert_eq!(rows.len(), 2, "{tsv}");
     assert_eq!(
         rows[1],
-        "chr1\t1299\t+\tchr2\t1999\t+\t6\tsplit70,split50,split35,split26,span1,span2\t.\t."
+        "chr1\t1299\t+\tchr2\t1999\t+\t6\tsplit70,split50,split35,split26,span1,span2\t.\t.\t3\t3"
     );
     // TSV-only: the SAM is byte-identical with and without --out-fusions.
     assert_eq!(fs::read(dir.join("b.sam"))?, fs::read(dir.join("f.sam"))?);
@@ -223,6 +224,9 @@ fn jittered_breakpoints_collapse_into_one_row_and_min_reads_filters() {
 }
 
 fn row(a: (u8, u32, char), b: (u8, u32, char), reads: Vec<usize>) -> super::FusionRow {
+    let mut split_reads = reads.clone();
+    split_reads.sort_unstable();
+    split_reads.dedup();
     super::FusionRow {
         chrom_a: a.0,
         bp_a: a.1,
@@ -231,6 +235,7 @@ fn row(a: (u8, u32, char), b: (u8, u32, char), reads: Vec<usize>) -> super::Fusi
         bp_b: b.1,
         strand_b: b.2,
         reads,
+        split_reads,
         cands: Vec::new(),
     }
 }
@@ -361,10 +366,13 @@ fn cluster_reference(fus: &[FusionCandidate], min_reads: usize) -> Vec<super::Fu
             };
             let mut reads: Vec<usize> = m.iter().map(|&k| fus[c[k].2].read_idx).collect();
             reads.sort_unstable();
+            let mut split_reads = reads.clone();
+            split_reads.dedup();
             rows.push(super::FusionRow {
                 bp_a: med(m.iter().map(|&k| c[k].0).collect()),
                 bp_b: med(m.iter().map(|&k| c[k].1).collect()),
                 reads,
+                split_reads,
                 cands: m.iter().map(|&k| c[k].2).collect(),
                 ..row((0, 0, '+'), (chrom_b, 0, '+'), Vec::new())
             });
@@ -547,4 +555,113 @@ fn bcr_abl1_canonical_isoforms_survive_while_noncanonical_shadow_merges() {
         (1075, 5000, 20)
     );
     assert!(merged[1].reads.contains(&30) && merged[1].reads.contains(&40));
+}
+
+#[test]
+fn split_and_discordant_counts_cover_split_only_disc_only_and_overlap() {
+    use pulsar_eval::sr_fusion::DiscordantPair;
+    use std::collections::BTreeMap;
+
+    // Split-only (with duplicate split candidate for read 2), overlapping, and discordant-only.
+    let split_only = super::cluster_fusions(
+        &[
+            cand(1, 1, 1000, 5000),
+            cand(2, 1, 1000, 5000),
+            cand(2, 1, 1001, 5000),
+            cand(3, 1, 1000, 5000),
+        ],
+        super::FUSION_BP_TOL,
+        1,
+    );
+    let mut rows = vec![
+        split_only[0].clone(),
+        row((0, 3000, '+'), (1, 8000, '+'), vec![4, 5]),
+        row((0, 6000, '+'), (1, 12000, '+'), vec![]),
+    ];
+    let pair = |frag_idx, a: u32, b: u32| DiscordantPair {
+        frag_idx,
+        mates: [(0, a - 100, a - 10, false), (1, b + 10, b + 110, true)],
+    };
+    let disc = [
+        pair(5, 3000, 8000),  // overlaps split read 5 on row[1]
+        pair(6, 2980, 8010),  // discordant-only on row[1]
+        pair(7, 2960, 8020),  // discordant-only on row[1]
+        pair(8, 6000, 12000), // discordant-only on row[2] (duplicated frag)
+        pair(8, 6000, 12000),
+        pair(9, 5980, 12010),
+    ];
+    super::add_discordant(&mut rows, &disc);
+    let counts: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.reads.len(),
+                r.split_read_count(),
+                r.discordant_pair_count(),
+            )
+        })
+        .collect();
+    assert_eq!(counts, vec![(3, 3, 0), (4, 2, 2), (2, 0, 2)]);
+    let ids: BTreeMap<usize, String> = (1..=9).map(|i| (i, format!("r{i}"))).collect();
+    let tsv = super::format_fusion_tsv(&rows, &["chr1", "chr2"], &ids, &FusionAnnot::default());
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "chrom_a\tbp_a_0b\tstrand_a\tchrom_b\tbp_b_0b\tstrand_b\tn_reads\tread_ids\tgene_a\tgene_b\tsplit_reads\tdiscordant_pairs",
+            "chr1\t1000\t+\tchr2\t5000\t+\t3\tr1,r2,r3\t.\t.\t3\t0",
+            "chr1\t3000\t+\tchr2\t8000\t+\t4\tr4,r5,r6,r7\t.\t.\t2\t2",
+            "chr1\t6000\t+\tchr2\t12000\t+\t2\tr8,r9\t.\t.\t0\t2",
+        ]
+    );
+}
+
+#[test]
+fn reciprocal_and_shadow_merges_preserve_split_discordant_invariant() {
+    use pulsar_core::quant::QuantTranscript;
+
+    let mut rec_a = row((0, 900, '+'), (1, 1500, '+'), vec![1, 2, 10]);
+    rec_a.split_reads = vec![1, 2];
+    let mut rec_b = row((1, 1500, '-'), (0, 900, '-'), vec![2, 3, 10, 11]);
+    rec_b.split_reads = vec![3, 10];
+    let rec = super::merge_reciprocal(&[rec_a, rec_b], super::FUSION_BP_TOL);
+    assert_eq!(rec.len(), 1);
+    assert_eq!(
+        (
+            rec[0].reads.len(),
+            rec[0].split_read_count(),
+            rec[0].discordant_pair_count()
+        ),
+        (5, 4, 1)
+    );
+
+    let tx = |g: &str, chrom_id, exons| QuantTranscript {
+        transcript_id: format!("{g}.1"),
+        gene_id: g.to_owned(),
+        gene_name: g.to_owned(),
+        chrom_id,
+        strand: SpliceStrand::Forward,
+        exons,
+    };
+    let annot = FusionAnnot::new(
+        2,
+        &[
+            tx("A", 0, vec![(800, 1000), (2000, 2200)]),
+            tx("B", 1, vec![(4000, 4200), (5000, 6000)]),
+        ],
+    );
+    let mut major = row((0, 1000, '+'), (1, 5000, '+'), vec![1, 2, 20]);
+    major.split_reads = vec![1, 2];
+    let mut shadow = row((0, 1000, '+'), (1, 5500, '+'), vec![2, 20, 21]);
+    shadow.split_reads = vec![20];
+    let sh = super::merge_sr_shadows(vec![major, shadow], &annot);
+    assert_eq!(sh.len(), 1);
+    assert_eq!(
+        (
+            sh[0].reads.len(),
+            sh[0].split_read_count(),
+            sh[0].discordant_pair_count()
+        ),
+        (4, 3, 1)
+    );
 }
