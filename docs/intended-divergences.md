@@ -8,6 +8,30 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
+## Release `v0.27.0` — Wave 3 (`#421` SR indel-dip fix, `#420` `ont-drna` 2-bit QUAL, `--gene-panel`, verify `!is_acgt`)
+
+Wave 3 (`wave-3` `3f36537`) causes **`0/63` golden diffs** on the Tier-0 manifest (`fixtures/golden/manifest.tsv` unchanged from Wave 2, `1T == 4T`), because the targeted fixes trigger on splice-boundary indel/real-dRNA/N-run edge cases not present in the tiny Tier-0 fixtures (a dedicated Tier-0.5 fixture under `fixtures/tier05_indel_sj/` now pins the SR indel-dip regression). Full local measurements and `CLUSTER_PENDING` `slurm-hpc` release gates are tracked in [`results/v027_wave3_validation.md`](../results/v027_wave3_validation.md).
+
+### 1. SR splice-adjacent indel margin & interval `is_near_sj` (`#421`, P3.1, `de9e6bd`)
+- **Affected outputs:** short-read `--out-vcf` indels within `1–5 bp` of splice junctions (`0/63` Tier-0 golden diffs; Allow-list A subset = empty).
+- **Rationale:** Wave 0 `P0.4` ([`results/v027_565e887_ablation.md`](../results/v027_565e887_ablation.md)) showed `indel_sj_margin 5 -> 1` admitted insertions at `18.2%` precision (`2 TP / 9 FP`) and allowed multi-base deletions whose right edge touched a splice site to bypass `is_near_sj`. `short_vcf_indel.rs` now restricts `indel_sj_margin = 1` strictly to non-`3n` deletions with `>= 15 bp` GTF junction anchors and `>= 15 bp` clean read flanks, and `is_interval_near_sj` tests the full deletion interval `[g_pos, g_pos + del_len)` against `sp.start`, `sp.end`, `donor_pos`, and `acceptor_pos`.
+- **Measured local delta:** 10M GRCh38 proxy PASS indels `5,034 TP / 1,696 FP` (`0.7480`) `->` `5,029 TP / 1,684 FP` (`0.7491`), `near_sj` precision `0.7027 -> 0.7579` (`+5.52 pp`); `matched_40k` SR `jx_f1_0bp = 0.894410`; Tier-0.5 fails `v0.26.0` / passes P3.1; expanded Adv-1 (`288` DELs + `32` INS, `4` held-out seeds) `0 FP / 100% TP`. Cluster `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`) confirmation is `CLUSTER_PENDING`.
+
+### 2. `ont-drna` 2-bit QUAL-weighted het GQ & MEC phasing (`#420`, P3.2, `073d4d6`)
+- **Affected outputs:** `--long --preset ont-drna` `--out-phased-vcf` and `--out-asj` only (`hifi`, `ont-cdna`, and `sr` remain 100% byte-identical; `0/63` Tier-0 golden diffs, Allow-list B subset = empty).
+- **Rationale:** Wave 0 `P0.6` ([`results/v027_qual_ablation.md`](../results/v027_qual_ablation.md)) confirmed 2-bit QUAL explains `17.75%` of error entropy beyond `(HP, DRACH/GUUC)` context (`167×` context alone). `ont-drna` phasing now reloads per-base QUAL from the existing `id/qual` spill into a flat 2-bit Q-bin buffer (`FlatQualBins`, dropped right after phasing), extracts exact query offsets (`len - 1 - q` when `is_rc`), and weights het GQ and MEC edges using the frozen HG002 empirical error rates `[0.1144, 0.0302, 0.0106, 0.0037]`.
+- **Measured local delta (`HG002` dRNA `75k`):** `DP >= 4` SNP precision `0.7736` (`41/12`) `->` **`0.8667`** (`39/6`, `+9.31 pp` vs baseline, `+5.09 pp` vs best no-QUAL Arm 3 `0.8158`, `+16.83 pp` vs base-shuffled-QUAL `0.6984`); `DP >= 15` F1 `0.4466`, `0` indel FPs; `0 kB` `VmHWM` delta; `3T == 16T`. Held-out `HG001` `150k` and full `7.01M` `HG002` dRNA release gates are `CLUSTER_PENDING`.
+
+### 3. Opt-in `splice-screen --gene-panel <bed>` (P3.3, `ed95b82`)
+- **Affected outputs:** Opt-in `<out>.panel.tsv` sidecar only (`0/63` golden diffs; default `splice-screen` and main `<out>` remain 100% byte-identical).
+- **Rationale:** Scores BED-overlapping low-coverage junctions (`k >= 5`, below the genome-wide `20.0/10.0` filter) out-of-sample against the frozen genome-wide `bb-ae` fit in a separate per-sample BH FDR family without altering genome-wide `m` or calls.
+
+### 4. Verify-path `!is_acgt` mask backport (P3.5, `3f36537`)
+- **Affected outputs:** Short-read alignment verification at `1/2` variant sites overlapping `N`/IUPAC runs (`0/63` Tier-0 golden diffs; Allow-list C = empty).
+- **Rationale:** Replaces the legacy `cand_n` check in `compute_genomic_diff_words` (`aligner_verify.rs`) with `!is_acgt(base)` matching `diff_dual_chunk`, fixing `ALT2` `C->A` misclassification at `1/2` sites adjacent to `N` runs.
+
+---
+
 ## Release `v0.27.0` — Wave 2 (additive outputs, cohort panel/BY, fusion counts)
 
 Wave 2 refreshes **exact 7** of the `63` golden artifacts in `fixtures/golden/manifest.tsv` (`outrider.tsv`, `outrider_all.tsv`, `outrider_t.tsv`, `sr_fusion.fusions`, `ont_cdna_fusion.fusions`, `ont_drna_fusion.fusions`, `hifi_fusion.fusions`). All other `56/63` golden hashes remain byte-identical (`1T == 4T`).

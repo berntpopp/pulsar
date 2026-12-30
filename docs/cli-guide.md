@@ -37,20 +37,23 @@ pulsar align --preset <sr|ont-drna|ont-cdna|hifi> --fasta <ref.fa> [--index <ref
   - `hifi`: PacBio HiFi / Kinnex full-length long reads (`--long`). Enables homopolymer indel and homopolymer-flank SNV calling.
 - **Primary alignment output (`-o`):** Writes coordinate-sorted BGZF `.bam` (add `--write-bai` for a native `.bam.bai` index), `.sam`, or PULSAR's own `.pcrm` reference-compressed container (not standard CRAM). Short-read `--two-pass` runs an extra junction-discovery pass when aligning without a GTF.
 - **Inline side outputs (all optional, computed in the same pass):**
-  - `--out-counts <tsv>` / `--out-exon-counts <tsv>`: gene/exon counts, `TPM`/`CPM`, and gene-level ASE columns when `--vcf` or `--ase-from-calls` is set.
-  - `--out-fraser <tsv>`: Intron-Jaccard junction counts ready for `pulsar splice-screen`.
+  - `--out-counts <tsv>` / `--out-exon-counts <tsv>`: gene/exon counts, `TPM`/`CPM`, and gene-level ASE columns when `--vcf` or `--ase-from-calls` is set. Pass `--include-zero-genes` (opt-in) to emit zero-count GTF genes instead of omitting them; default output stays byte-identical. Supported for both short reads and `--long` (with an explicit LR `--preset`: `hifi`, `ont-cdna`, or `ont-drna`); long-read `--out-counts` uses `TPM = CPM` (one full-length read = one molecule), requires a GTF or GTF-annotated `.pidx`, and appends a trailing `protocol` column on LR tables only.
+  - `--out-fraser <tsv>`: Intron-Jaccard junction counts ready for `pulsar splice-screen`. Supported for both short reads and `--long` (requires an explicit LR `--preset`; emits covered zero-split GTF introns through the shared SR path and appends a trailing `protocol` column on LR tables only).
+  - `--out-sj <tab>`: short-read only (`--preset sr`). Emits STAR's 9-column `SJ.out.tab` (`chrom`, 1-based intron start/end, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi **fragment-level** counts, `max_overhang`) directly from PULSAR's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest; PULSAR's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply.
   - `--out-ir <tsv>` / `--out-dog <tsv>`: intron retention and downstream-of-gene (DoG) readthrough tables.
   - `--out-vcf <vcf>`: short-read inline SNV and `1–15 bp` indel calls (supports short reads up to `192 bp`; omit for `2×250` libraries).
   - `--out-phased-vcf <vcf>` / `--out-asj <tsv>`: long-read inline SNV/indel calling, read-backed phasing (`HP`/`PS`), RNA-editing annotation, and allele-specific junction usage.
-  - `--out-fusions <tsv>` (`--fusion-min-reads <N>`, default `2`): chimeric RNA fusion calls.
-  - `--out-bedgraph <bg>` / `--out-qc <json>`: strand-agnostic coverage track and alignment QC summary.
+  - `--out-fusions <tsv>` (`--fusion-min-reads <N>`, default `2`): chimeric RNA fusion calls (12 columns, including trailing `split_reads` and `discordant_pairs` summing to `n_reads`).
+  - `--out-bedgraph <bg>` / `--out-qc <json>`: strand-agnostic coverage track and alignment QC summary. For `--long` (with an explicit LR `--preset`), `--out-qc` writes a dedicated LR QC JSON with `null` for unrun optional steps (e.g. `n_pass_snvs` when `--out-phased-vcf` is omitted), computed while streaming reads without requiring a spill file.
 
 ---
 
 ## Cohort Aberrant-Splicing Screen (`pulsar splice-screen`)
 
 ```bash
-pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fraser.tsv>]...
+pulsar splice-screen -o out.tsv [--samplesheet <sheet.tsv>] [--allow-mixed-protocol] \
+  [--gtf <genes.gtf>] [--gene-panel <panel.bed>] \
+  <sample>=<fraser.tsv>... [--panel <sample>=<fraser.tsv>]...
 ```
 
 - **Sample-size tiers:** The cohort size `N` counts the reported and panel samples that share at least one tested junction with the cohort. Samples with no reads or mismatched contig names (such as `1` instead of `chr1`) are reported on stderr and excluded from `N`. Cohorts under `25` samples are rejected by default; `--min-samples` overrides this floor with a warning, though p-values are not calibrated below `25`. With `25 <= N < 100`, `splice-screen` emits the top `--top-k` (default `10`) cells per sample by `p` (`rank` column, not FDR calls). With `N >= 100`, it emits FDR calls (`padj <= 0.1`, `|dJ| >= 0.1`, denominator `>= 10`).
@@ -67,6 +70,8 @@ pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fras
 - **Sample QC (`out.tsv.samples.tsv`, in every mode):** Columns `sample, calls, qc, tested`; `calls` is `NA` for ranks and `--all`. `qc` is the first that applies of `FAIL` (`> 50` calls), `NO_DATA` (no tested cell), `LOW_DATA` (fewer than half the cohort median), `STANDS_APART` (`bb-ae` only: no other sample shares its profile, alone or with one or two others; also printed on stderr), and `PASS`. `STANDS_APART` changes neither the model nor the table: inspect whether the library failed, was swapped, or has far fewer reads. If more than a quarter of the cohort stands apart (for example, replicates or two libraries per person), nobody is marked and one line on stderr notes it. For `NO_DATA`, `LOW_DATA`, and `STANDS_APART`, few or zero calls are not evidence of normal splicing.
 - **Legacy null (`--null loo-bb`):** Leave-one-out beta-binomial with pooled BH-FDR (~`4.3 GiB` at `N = 100`; `--all` streams in sample batches; rejects `--latent-q` and `--fdr-method`).
 - **Gene-level aggregation (`--gtf <genes.gtf>`, opt-in):** Emits `<out>.genes.tsv` (`padjustGene`) alongside the junction table; runs without `--gtf` remain byte-identical.
+- **Targeted low-coverage panel (`--gene-panel <panel.bed>`, opt-in):** Accepts a standard 3+-column BED (`chrom`, `start`, `end`, optional name; ignores `#`/`track`/`browser` lines). Leaves the genome-wide `bb-ae` fit (`k >= 20`, 25th-percentile denominator `>= 10`) and main `<out>` / `.samples.tsv` / `.genes.tsv` outputs 100% byte-identical, while scoring BED-overlapping low-coverage junctions (`k >= 5` max split across the cohort) out-of-sample against the frozen fit in a separate per-sample BH FDR family written to `<out>.panel.tsv`.
+- **Samplesheets (`--samplesheet <sheet.tsv>`) & protocol guard (`--allow-mixed-protocol`):** `--samplesheet` reads a headered TSV with columns `sample`, `path`, and optional `role` (`case` [default] or `panel`); relative paths resolve against the sheet directory and can be combined with positional `sample=path` and `--panel` arguments (duplicate names/paths and unknown roles are rejected). Cohorts mixing distinct `protocol` values (e.g. `sr` vs `ont-drna`/`hifi`) are refused before fitting unless `--allow-mixed-protocol` is passed.
 - **Panel samples:** Joined to the background and not reported; must match tissue and library protocol (no cross-batch correction on real cohorts). See [`results/v0.20_splice_screen.md`](../results/v0.20_splice_screen.md) and [`results/v0.23_splice_bbae.md`](../results/v0.23_splice_bbae.md).
 
 ---
@@ -74,12 +79,14 @@ pulsar splice-screen -o out.tsv <sample>=<fraser.tsv>... [--panel <sample>=<fras
 ## Cohort Expression Outliers (`pulsar outrider`)
 
 ```bash
-pulsar outrider -o out.tsv <sample>=<genes.tsv>...
+pulsar outrider -o out.tsv [--samplesheet <sheet.tsv>] [--allow-mixed-protocol] \
+  <sample>=<genes.tsv>... [--panel <sample>=<genes.tsv>]...
 ```
 
-- **Default null (`--null nb-ae`):** Two-sided negative-binomial tail under an in-sample NB denoising autoencoder (Brechtmann 2018). Without `--latent-q`, selects `q` automatically (Gavish–Donoho + injected-outlier search) and writes `out.tsv.latent_q.tsv`.
-- **Cohort size and sample QC:** Cohorts under `25` samples are rejected by default; `--min-samples` overrides this floor with a warning, where p-values are not calibrated. `out.tsv.aberrant.tsv` (columns `sample, reason, calls`) lists samples to check regardless of `--max-fdr`, `--min-abs-log2fc`, or `--all`, and each is also named on stderr. `NO_READS` and `MANY_OUTLIERS` (outliers at adjusted `p <= 0.05` in too many genes) are removed from the table and background (`calls = removed`). `STANDS_APART` samples remain in the table (`calls = kept`); because the model can adapt to them, few calls are not evidence of normal expression. If more than a quarter of the cohort stands apart (replicates or two libraries per person), nobody is marked and one line on stderr notes it.
-- **Options:** `--null t` (Student-`t`, `q = n/5`), `--fdr-method by` (replaces per-sample BH with Benjamini–Yekutieli). See [`results/v0.22_outrider_qsel.md`](../results/v0.22_outrider_qsel.md).
+- **Default null (`--null nb-ae`):** Two-sided negative-binomial tail under an in-sample NB denoising autoencoder (Brechtmann 2018), with per-sample Benjamini–Yekutieli FDR (`--fdr-method by`, default; pass `--fdr-method bh` for Benjamini–Hochberg). Expressed genes are sorted by `gene_id` before fitting for order- and zero-gene-invariant output, and trailing `raw_count` and size-factor-scaled `expected_count` columns are appended (12 columns total). Without `--latent-q`, selects `q` automatically (Gavish–Donoho + injected-outlier search) and writes `out.tsv.latent_q.tsv`.
+- **Reference panel (`--panel <sample>=<genes.tsv>`), samplesheet (`--samplesheet <sheet.tsv>`), & protocol guard (`--allow-mixed-protocol`):** `--panel` appends control samples after cases, fits all samples, and streams/reports only case rows (requiring `>= 1` case). Normal cases produce output byte-identical to their rows in the same-order all-case run; a dysregulated proband case is excluded from the refit so it cannot distort the null model, then projected onto the frozen refit factors and scored with its calls preserved as `MANY_OUTLIERS_KEPT` in `out.tsv.aberrant.tsv`. `--samplesheet` uses the same headered TSV format (`sample`, `path`, optional `role=case|panel`) as `splice-screen`, and mixed-protocol cohorts are refused before fitting unless `--allow-mixed-protocol` is passed.
+- **Cohort size and sample QC:** Cohorts under `25` samples are rejected by default; `--min-samples` overrides this floor with a warning, where p-values are not calibrated. `out.tsv.aberrant.tsv` (columns `sample, reason, calls`) lists samples to check regardless of `--max-fdr`, `--min-abs-log2fc`, or `--all`, and each is also named on stderr. `NO_READS` and `MANY_OUTLIERS` (outliers at adjusted `p <= 0.05` in too many genes; in `--panel` mode, aberrant cases are retained as `MANY_OUTLIERS_KEPT`) are removed from the background. `STANDS_APART` samples remain in the table (`calls = kept`); because the model can adapt to them, few calls are not evidence of normal expression. If more than a quarter of the cohort stands apart (replicates or two libraries per person), nobody is marked and one line on stderr notes it.
+- **Options:** `--null t` (Student-`t`, `q = n/5`), `--fdr-method bh` (replaces default per-sample BY with Benjamini–Hochberg). See [`results/v0.22_outrider_qsel.md`](../results/v0.22_outrider_qsel.md) and [`results/v027_outrider_bh_by.md`](../results/v027_outrider_bh_by.md).
 
 ---
 

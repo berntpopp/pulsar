@@ -8,7 +8,8 @@
 2. **ONT direct-RNA indels and SNP trade-off:** Indel false positives fell `98.5%` in `v0.26.0` (`314` on full `7.01M` `HG002` dRNA, down from `20,839`), but residual direct-RNA indels remain noisy; filter ONT dRNA VCFs to SNVs for high-precision analysis, and note the dRNA SNP precision/recall trade-off (`0.404` precision on held-out `HG001` at `DP >= 4`, `0.503` at `DP >= 15`, vs `0.261` for `minimap2 + bcftools`).
 3. **Short reads `> 192 bp`:** `--out-vcf`, `--out-cram`, and `--ase-from-calls` without `--vcf` reject reads longer than `192 bp` (omit them for `2×250` runs).
 4. **Cohort size (`N >= 25`):** `splice-screen` and `outrider` reject cohorts smaller than `25` samples by default (`--min-samples` overrides this floor with a warning, where p-values are uncalibrated).
-5. **`.pcrm` is not standard CRAM:** `--out-cram` writes PULSAR's own reference-compressed columnar container; use `.bam` + `--write-bai` for `samtools`, `IGV`, or `GATK`.
+5. **`.pcrm` is not standard CRAM 3.x:** `--out-cram` writes PULSAR's own reference-compressed columnar container; standard HTSlib CRAM 3.0/3.1 encoding is not implemented (out of scope — use `.bam` + `--write-bai` for `samtools`, `IGV`, or `GATK`).
+6. **Deferred format/interop outputs (`v0.28+`):** Per-site GATK `ASEReadCounter`-compatible `--out-ase`, long-read `--out-sj` (`SJ.out.tab`, currently short-read only), and coordinate-anchored paralog group IDs (`--emit-paralog-group`) are deferred.
 
 ---
 
@@ -46,14 +47,19 @@
   that fit two exons by chance (exons that agree in fewer than `12` of their
   first `16` bases); the exon is then a guess at `MAPQ 60`. At most five equal
   placements are compared.
-- **Genes with a near-identical copy (`SMN1`/`SMN2`):** `--out-fraser` retains
+- **Genes with a near-identical copy (`SMN1`/`SMN2`) & deferred paralog groups:** `--out-fraser` retains
   `NH = 2` novel junctions alongside annotated junctions, and `splice-screen`
   pools identical paralog copies for sibling Intron-Jaccard denominators while
   keeping diverged exons (such as Exon 7) unmerged. `n_split_ambiguous` close to
   `n_split` marks pooled junctions; because short reads cannot distinguish
   identical copies, pooled calls identify the locus pair rather than which
   individual copy carries the event. Unsplit reads that fit two loci are not
-  shown separately.
+  shown separately. Stable coordinate-anchored paralog group IDs
+  (`--emit-paralog-group` / input `paralog_group` column) are deferred until
+  `align` emits coordinate-anchored group identifiers (current `PG_xxxx` labels
+  are cohort-relative ordinals).
+- **Long-read `--out-sj` deferred:** `--out-sj` (STAR 9-column `SJ.out.tab`) is
+  currently short-read (`--preset sr`) only; long-read `--out-sj` is deferred.
 - **Pairs with many differences:** A mate with `5` or more differences from its
   own gene is placed at an exact copy elsewhere, if there is one. Conversely, a
   fusion read moved next to its mate with extra edits receives `NH >= 2`
@@ -221,6 +227,12 @@
 - **Few covered genes (small panels, shallow samples):** With fewer than `5`
   genes at depth `5` or more, `rho` cannot be estimated and `0.005` is assumed
   with a warning, which can inflate calls if the library is more dispersed.
+- **Per-site `--out-ase` deferred:** PULSAR emits gene-level ASE in
+  `--out-counts` (SR) and allele-specific junction usage in `--out-asj` (LR). A
+  GATK `ASEReadCounter`-compatible per-site `--out-ase` table is deferred
+  because 5 of the 13 `ASEReadCounter` columns (`lowMAPQDepth`, `lowBaseQDepth`,
+  `otherBases`, `improperPairs`, and VCF `ID`) require dedicated 5-bucket depth
+  tracking not yet collected by `SiteCounts`.
 
 ---
 

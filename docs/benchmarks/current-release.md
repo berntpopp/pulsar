@@ -1,6 +1,25 @@
-# PULSAR `v0.26.0` Benchmark Report
+# PULSAR `v0.26.0` Benchmark Report & `v0.27-rc` Status
 
 [← Documentation index](../README.md)
+
+## `v0.27-rc` Summary (Waves 0–3, `wave-3` `3f36537`)
+
+`v0.27-rc` adds bit-exact runtime/memory hardening (64-bp word scan in `aligner_rescue`, 1-fd extent spill + zero-thread mid-wave Rayon merge refill, explicit `--tmp-dir`, 1 MiB `Sha256Writer` chunking), additive formats & cohort tooling (SR `--out-sj`, `--include-zero-genes`, LR `--out-counts`/`--out-fraser`/`--out-qc`, `outrider --panel` + `--samplesheet` + default `BY` + `raw_count`/`expected_count`, mixed-protocol pre-fit guard, fusion `split_reads`/`discordant_pairs`), and Wave 3 accuracy/screening improvements (SR indel-dip & interval `is_near_sj` fix, `ont-drna` 2-bit QUAL weighting, `splice-screen --gene-panel`, verify `!is_acgt` backport). Full ledger: [`results/v027_wave3_validation.md`](../../results/v027_wave3_validation.md).
+
+- **Locally verified (`AMD Ryzen 9 9950X`, `16T`, `63/63` golden gate `1T == 4T`, Wave 2 = exact `7` refreshed goldens, Wave 3 = `0/63` golden diffs):**
+  - **P0.5 `outrider` `BH` vs `BY` (`slurm-hpc` `OUTRIDER 1.28.1`):** Switching default FDR to `by` narrows the simulated B7 `N = 100` call-count gap from `+42.9%` (`1,026` vs `718`) to `+0.40%` (`752` vs `749`, Jaccard `0.9960`) on `BY + shared + matched q = 6` (`-1.82%` on planted-truth `N = 100`, `9.7×` fewer FPs `29 -> 3`; strict precision prong misses by `-0.0044 pp`, so no "drop-in" claim is made; see [`results/v027_outrider_bh_by.md`](../../results/v027_outrider_bh_by.md)).
+  - **P3.1 SR indel-dip fix (`#421`, `de9e6bd`):** Local 10M GRCh38 proxy PASS indels `5,029 TP / 1,684 FP` (`P = 0.7491`, `near_sj` P `0.7027 -> 0.7579`, `+5.52 pp`), `matched_40k` SR `jx_f1 = 0.894410`, Tier-0.5 fixture (`fixtures/tier05_indel_sj/`) fails `v0.26.0` / passes P3.1, expanded Adv-1 (`288` DELs + `32` INS, `4` held-out seeds) `0 FP / 100% TP`, `16T == 3T`.
+  - **P3.2 `ont-drna` 2-bit QUAL (`#420`, `073d4d6`):** Local `HG002` dRNA `75k` `DP >= 4` SNP precision **`0.8667`** (`39 TP / 6 FP`: `+9.31 pp` vs baseline `0.7736`, `+5.09 pp` vs best no-QUAL Arm 3 `0.8158`, `+16.83 pp` vs base-shuffled-QUAL `0.6984`); `DP >= 15` F1 `0.4466`, `0` indel FPs; `0 kB` `VmHWM` delta; `3T == 16T`.
+  - **P3.3 `--gene-panel` (`ed95b82`) & P3.5 `!is_acgt` (`3f36537`):** Planted `k = 12` low-coverage panel outlier detected in `<out>.panel.tsv` with main `<out>` `100%` byte-identical (`1T == 16T`); `ALT2` `C->A` next to `N`/IUPAC runs fixed in `compute_genomic_diff_words`.
+- **`CLUSTER_PENDING` (`slurm-hpc` Cascade Lake — required before tagging `v0.27.0`):**
+  - Interleaved A/B Cascade Lake timing for `P1.1` (`HG002` `107.4M` PE `<= -4.0%` user CPU) and `P1.2` (`sr_full10m_vcf` wall `<= 2:35`, `RSS <= 10.8 GiB`).
+  - `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`) PASS indel gate (`TP >= 4,926`, `FP <= 1,485`) and 3-BED `hap.py` ([`scripts/cluster/v027_happy_3bed.sh`](../../scripts/cluster/v027_happy_3bed.sh)) on `HG002` PE / Kinnex / dRNA.
+  - Held-out `HG001/NA12878` dRNA `150k` gate (`SNP prec >= 0.60`, `TP >= 226`, `indel FP <= 95`, `>= +5 pp` over both no-QUAL and shuffled-QUAL controls), full `7.01M` `HG002` dRNA (`F1 >= 0.35`, `indel FP <= 350`, `RSS <= 13.0 GiB`), `HG002` Kinnex non-regression, and `SG-NEx` (`K562`/`Hct116`).
+  - 100-sample GRCh38 `splice-screen --gene-panel` overhead (`<= +3%` RSS/wall), `--out-sj` vs `STAR` Spearman/ingest check, and `#403` exact ONT per-HP-length (`L = 1..=8+`) table + non-CephFS NFS lock stress.
+
+---
+
+## `v0.26.0` Baseline Benchmark Report
 
 PULSAR `v0.26.0` is `3.3×` to `8.8×` faster and uses `1.75×` to `2.54×` less peak RAM than two-stage `STAR` or `minimap2 + bcftools` pipelines on full-depth `GIAB HG002` human RNA-seq datasets, while delivering higher SNP precision on PacBio Kinnex (`96.6%` at `DP >= 15`, F1 `0.904`) and `58×` lower phasing switch error (`0.03%`). On low-depth sites (`DP >= 4`) and noisy ONT direct RNA, default inline calling trades recall for speed and precision; use `--call-preset sensitive` or run an external caller on PULSAR's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is required.
 
