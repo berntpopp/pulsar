@@ -1,9 +1,13 @@
 //! Condensed bipartite `MEC`/Max-Cut haplotype solver, `ADAR` `A-to-I` / `APOBEC` `C-to-U`
 //! linkage discriminator, read haplotagger, and `2x2` `ASJ`/`ASE` caller with BH-FDR.
 
+#[path = "phasing_mec_weight.rs"]
+mod phasing_mec_weight;
+
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use self::phasing_mec_weight::{assign_reads_to_phase_sets, build_weighted_graph};
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_long::LongReadAlignment;
 use crate::config::LongReadPlatform;
@@ -14,6 +18,7 @@ use crate::phasing::phasing_error::{
 pub(crate) use crate::phasing::phasing_error::{
     reclassify_unphased_singleton, try_build_hom_alt_variant,
 };
+use crate::phasing::phasing_qual::ReadQualBins;
 use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, PhasingConfig,
     ReadVarObs, VariantClass,
@@ -21,6 +26,7 @@ use crate::phasing::{
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 use crate::stats::{apply_bh_and_classify, exact_binomial_two_sided_p, fisher_or_binomial_p};
 
+#[cfg(test)]
 pub(crate) fn solve_phase_sets_and_tag_reads(
     index: &VariantSplicedIndex,
     alignments: &[Option<LongReadAlignment>],
@@ -28,24 +34,40 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     read_obs: &ReadVarObs,
     cfg: &PhasingConfig,
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
-    let num_reads = alignments.len();
-    let strand_counts = collect_snv_strand_counts(
-        variants.len(),
-        read_obs,
-        alignments,
+    solve_phase_sets_and_tag_reads_with_quals(index, alignments, variants, (read_obs, None), cfg)
+}
+
+pub(crate) fn solve_phase_sets_and_tag_reads_with_quals(
+    index: &VariantSplicedIndex,
+    alignments: &[Option<LongReadAlignment>],
+    variants: &mut [DiscoveredRnaVariant],
+    (read_obs, read_qbins): (&ReadVarObs, Option<&ReadQualBins>),
+    cfg: &PhasingConfig,
+) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
+    let (num_reads, plat, wg) = (
+        alignments.len(),
         effective_platform(cfg),
+        index.is_whole_genome(),
     );
-    let edges = collect_pair_edges(read_obs, variants, false);
-    let whole_genome = index.is_whole_genome();
-    let (adj, link) = build_linkage_adjacency(whole_genome, variants.len(), &edges, variants, cfg);
+    let qbins = (plat == LongReadPlatform::OntDrna)
+        .then_some(read_qbins)
+        .flatten();
+    let strand_counts = collect_snv_strand_counts(variants.len(), read_obs, alignments, plat);
+    let (adj, link) = if let Some(qb) = qbins {
+        build_weighted_graph(wg, variants, (read_obs, qb), false, cfg)
+    } else {
+        let edges = collect_pair_edges(read_obs, variants, false);
+        build_linkage_adjacency(wg, variants.len(), &edges, variants, cfg)
+    };
     for comp in &connected_components(&adj) {
         if comp.len() >= 2 {
             solve_component_mec(comp, &adj, variants);
         }
     }
     classify_rna_editing(index, variants, &link, &strand_counts, cfg);
-    let het_comps = prune_non_het_edges_and_resolve(index, read_obs, variants, &strand_counts, cfg);
-    let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs);
+    let het_comps =
+        prune_non_het_edges_and_resolve(index, (read_obs, qbins), variants, &strand_counts, cfg);
+    let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs, qbins);
     let ps_counts = accumulate_ps_read_counts(variants, read_obs, &read_tags);
     let phase_sets = het_comps
         .iter()
@@ -101,14 +123,18 @@ fn collect_pair_edges(
 
 fn prune_non_het_edges_and_resolve(
     index: &VariantSplicedIndex,
-    read_obs: &ReadVarObs,
+    (read_obs, qbins): (&ReadVarObs, Option<&ReadQualBins>),
     variants: &mut [DiscoveredRnaVariant],
     strand_counts: &[[u32; 4]],
     cfg: &PhasingConfig,
 ) -> Vec<Vec<usize>> {
     let whole_genome = index.is_whole_genome();
-    let het_edges = collect_pair_edges(read_obs, variants, true);
-    let (adj, _) = build_linkage_adjacency(whole_genome, variants.len(), &het_edges, variants, cfg);
+    let (adj, _) = if let Some(qb) = qbins {
+        build_weighted_graph(whole_genome, variants, (read_obs, qb), true, cfg)
+    } else {
+        let het_edges = collect_pair_edges(read_obs, variants, true);
+        build_linkage_adjacency(whole_genome, variants.len(), &het_edges, variants, cfg)
+    };
     for v in variants.iter_mut() {
         (v.phase_set_1b, v.alt_on_hap1) = (None, false);
     }
@@ -125,13 +151,13 @@ fn prune_non_het_edges_and_resolve(
     het_comps
 }
 
-struct LinkInfo {
-    has_co_snp: Vec<bool>,
-    has_disc_hc: Vec<bool>,
-    best_minor_conc: Vec<u32>,
+pub(crate) struct LinkInfo {
+    pub(crate) has_co_snp: Vec<bool>,
+    pub(crate) has_disc_hc: Vec<bool>,
+    pub(crate) best_minor_conc: Vec<u32>,
 }
 
-type LinkageGraph = (Vec<Vec<(usize, i32)>>, LinkInfo);
+pub(crate) type LinkGraph = (Vec<Vec<(usize, i32)>>, LinkInfo);
 
 fn edge_linkage_stats(
     [n00, n01, n10, n11]: [u32; 4],
@@ -167,7 +193,7 @@ fn build_linkage_adjacency(
     edges: &FxHashMap<(usize, usize), [u32; 4]>,
     variants: &mut [DiscoveredRnaVariant],
     cfg: &PhasingConfig,
-) -> LinkageGraph {
+) -> LinkGraph {
     let mut adj = vec![Vec::new(); m];
     let mut best_r2 = vec![0.0_f64; m];
     let mut best_minor_conc = vec![0u32; m];
@@ -435,46 +461,6 @@ fn classify_rna_editing(
             (v.phase_set_1b, v.alt_on_hap1) = (None, false);
         }
     }
-}
-
-fn assign_reads_to_phase_sets(
-    num_reads: usize,
-    variants: &[DiscoveredRnaVariant],
-    read_obs: &ReadVarObs,
-) -> Vec<Option<(u32, HaplotypeTag)>> {
-    let mut tags = vec![None; num_reads];
-    let mut ps_votes: Vec<((bool, u32), i32, i32)> = Vec::new();
-    for (r_idx, obs) in read_obs.iter().enumerate().take(num_reads) {
-        if obs.is_empty() {
-            continue;
-        }
-        ps_votes.clear();
-        for &(v_idx, is_alt) in obs {
-            let v = &variants[v_idx];
-            if v.class != VariantClass::GermlineHet || v.gq == 0 {
-                continue;
-            }
-            let (is_m, ps) = v.phase_set_1b.map_or((false, v.pos_0b + 1), |p| (true, p));
-            let m_h1 = [is_alt, is_alt == v.alt_on_hap1][usize::from(is_m)];
-            if let Some((_, h1, h2)) = ps_votes.iter_mut().find(|(k, _, _)| *k == (is_m, ps)) {
-                (*h1, *h2) = (*h1 + i32::from(m_h1), *h2 + i32::from(!m_h1));
-            } else {
-                ps_votes.push(((is_m, ps), i32::from(m_h1), i32::from(!m_h1)));
-            }
-        }
-        let best = ps_votes
-            .iter()
-            .copied()
-            .filter(|&(_, h1, h2)| h1 != h2)
-            .max_by_key(|&((is_multi, ps), h1, h2)| {
-                (is_multi, (h1 - h2).abs(), h1 + h2, u32::MAX - ps)
-            });
-        if let Some(((_, ps), h1_votes, h2_votes)) = best {
-            let htag = [HaplotypeTag::RefH2, HaplotypeTag::AltH1][usize::from(h1_votes > h2_votes)];
-            tags[r_idx] = Some((ps, htag));
-        }
-    }
-    tags
 }
 
 pub(crate) fn prune_unlinked_read_tags(
