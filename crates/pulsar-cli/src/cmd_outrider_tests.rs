@@ -95,6 +95,16 @@ fn outrider_args_reject_missing_output_values_and_bad_numbers() {
 #[test]
 fn outrider_args_reject_panel_only_and_duplicate_paths() {
     assert!(err(&["-o", "o.tsv", "--panel", "p=p.tsv"]).contains("need >= 1"));
+    assert!(
+        err(&[
+            "-o",
+            "o.tsv",
+            "proband=same.tsv",
+            "--panel",
+            "ctrl=same.tsv"
+        ])
+        .contains("duplicate sample path")
+    );
     let dir = std::env::temp_dir().join(format!("pulsar_or_duppath_{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
     let sheet = dir.join("dup.tsv");
@@ -577,5 +587,66 @@ fn splice_screen_samplesheet_and_mixed_protocol_guard() {
     argv.insert(0, String::from("--allow-mixed-protocol"));
     execute_splice_screen(&parse_splice_screen_args(&argv).expect("parse allow")).expect("allow");
     assert!(out.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nbae_dysregulated_proband_with_strong_batch_factor_bounds_fps_on_unplanted_genes() {
+    let dir = std::env::temp_dir().join(format!("pulsar_or_nbae_batch_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let (n_samples, n_genes, n_planted) = (50usize, 1_000usize, 300usize);
+    let out = dir.join("proband_nbae.tsv");
+    let mut argv = args(&[
+        "--null",
+        "nb-ae",
+        "--latent-q",
+        "1",
+        "-o",
+        &out.display().to_string(),
+    ]);
+    for s in 0..n_samples {
+        let batch = if s % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
+        let mut body = String::from(HEAD);
+        for g in 0..n_genes {
+            let load = if g % 2 == 0 { 0.8_f64 } else { -0.8_f64 };
+            let jitter = f64::from(u32::try_from((s * 13 + g * 7) % 11).unwrap_or(0));
+            let base =
+                (400.0 * pulsar_core::fmath::exp(batch * load) * (0.95 + jitter * 0.01)).round();
+            let cnt = if s == 0 && g < n_planted {
+                if g % 2 == 0 {
+                    base * 12.0
+                } else {
+                    (base / 15.0).max(1.0)
+                }
+            } else {
+                base
+            };
+            let _ = writeln!(body, "G{g:04}\tSYM{g}\tchr1\t+\t{cnt:.0}\t10.0\tNA");
+        }
+        let p = dir.join(format!("S{s:03}.tsv"));
+        fs::write(&p, body).expect("write batch sample");
+        if s > 0 {
+            argv.push(String::from("--panel"));
+        }
+        argv.push(format!("S{s:03}={}", p.display()));
+    }
+    execute_outrider(&parse_outrider_args(&argv).expect("parse nbae batch")).expect("run nbae");
+    let ab = fs::read_to_string(dir.join("proband_nbae.tsv.aberrant.tsv")).expect("read ab");
+    assert!(ab.contains("S000\tMANY_OUTLIERS_KEPT\tkept"), "{ab}");
+    let txt = fs::read_to_string(&out).expect("read calls");
+    let (mut tp, mut fp) = (0usize, 0usize);
+    for line in txt.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols[0], "S000");
+        if cols[1][1..].parse::<usize>().expect("gid") < n_planted {
+            tp += 1;
+        } else {
+            fp += 1;
+        }
+    }
+    assert!(
+        tp >= 270 && fp <= 10,
+        "nb-ae batch proband: tp={tp}/300 fp={fp}/700"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

@@ -189,7 +189,7 @@ fn validate_screen_paths(
         )));
     }
     check_unique_names(samples.iter().chain(panel))?;
-    if !sheets.is_empty() {
+    if !sheets.is_empty() || !panel.is_empty() {
         check_unique_paths(samples.iter().chain(panel))?;
     }
     let gtf_in = gtf.map(|p| (String::from("--gtf"), p.clone()));

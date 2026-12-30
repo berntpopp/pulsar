@@ -18,16 +18,22 @@ pub(crate) fn detect_table_protocol(text: &str) -> Result<Option<String>, CliErr
     let Some(header) = lines.next() else {
         return Ok(Some(String::from(DEFAULT_PROTOCOL)));
     };
-    let Some(col) = header.split('\t').position(|h| h == "protocol") else {
+    let Some(col) = header.split('\t').position(|h| h.trim() == "protocol") else {
         return Ok(Some(String::from(DEFAULT_PROTOCOL)));
     };
     let mut found: BTreeSet<&str> = BTreeSet::new();
-    for line in lines.filter(|l| !l.trim().is_empty()) {
-        if let Some(val) = line.split('\t').nth(col).map(str::trim)
-            && !val.is_empty()
-        {
-            found.insert(val);
+    for (idx, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
         }
+        let val = line.split('\t').nth(col).map_or("", str::trim);
+        if val.is_empty() {
+            return Err(CliError::InvalidArgs(format!(
+                "line {}: blank 'protocol' value in input table",
+                idx + 2
+            )));
+        }
+        found.insert(val);
     }
     match found.len() {
         0 => Ok(None),
@@ -104,6 +110,13 @@ mod tests {
         assert_eq!(detect_table_protocol(empty).ok(), Some(None));
         let mixed = "gene_id\traw_fragments\tprotocol\nG1\t10\tont-drna\nG2\t5\thifi\n";
         assert!(detect_table_protocol(mixed).is_err());
+        let trimmed_hdr = "gene_id\traw_fragments\tprotocol \nG1\t10\thifi\n";
+        assert_eq!(
+            detect_table_protocol(trimmed_hdr).ok(),
+            Some(Some(String::from("hifi")))
+        );
+        let blank_cell = "gene_id\traw_fragments\tprotocol\nG1\t10\t\n";
+        assert!(detect_table_protocol(blank_cell).is_err());
     }
 
     #[test]

@@ -136,13 +136,16 @@ fn append_sheet(
 
 fn check_outrider_sheets(
     samples: &[(String, PathBuf)],
+    n_cases: usize,
     sheets: &[PathBuf],
     out: &Path,
 ) -> Result<(), CliError> {
+    if !sheets.is_empty() || n_cases < samples.len() {
+        check_unique_paths(samples)?;
+    }
     if sheets.is_empty() {
         return Ok(());
     }
-    check_unique_paths(samples)?;
     let sheet_ins: Vec<_> = sheets
         .iter()
         .map(|p| (String::from("--samplesheet"), p.clone()))
@@ -182,7 +185,7 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
     let n_cases = cases.len();
     let mut samples = cases;
     samples.extend(panel);
-    check_outrider_sheets(&samples, &ov.sheets, &out)?;
+    check_outrider_sheets(&samples, n_cases, &ov.sheets, &out)?;
     let min_samples = resolve_outrider_cfg(
         &samples,
         &ov.configs,

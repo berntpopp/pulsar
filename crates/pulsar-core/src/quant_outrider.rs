@@ -19,6 +19,10 @@ use crate::stats::{
     student_t_two_sided_p,
 };
 
+#[path = "quant_outrider_panel.rs"]
+mod panel;
+use panel::{ExtraSample, build_extra, project_extras_nbae};
+
 /// Configuration for the `OUTRIDER` / `saseR` single-sample cohort expression outlier caller.
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutriderConfig {
@@ -180,6 +184,12 @@ fn screen_cohort(
             .filter(|s| !failed.contains(s))
             .collect();
         let refit = Tested::new(cohort, keep, &cfg);
+        if !refit.testable() {
+            out.aberrant.append(&mut out.kept_aberrant);
+            out.aberrant.sort_unstable();
+            out.calls.clear();
+            return out;
+        }
         let extras: Vec<_> = out
             .kept_aberrant
             .iter()
@@ -188,42 +198,6 @@ fn screen_cohort(
         out.calls = refit.calls(&cfg, panel_cases, &extras).0;
     }
     out
-}
-
-/// Held-out aberrant case aligned to a refit's expressed genes: `(raw_count, tpm, ase_fdr)`.
-struct ExtraSample {
-    idx: usize,
-    rows: Vec<(f64, f64, f64)>,
-    sf: f64,
-}
-
-fn build_extra(
-    sample: &[GeneQuantRecord],
-    expressed: &[ExpressedGeneRow],
-    idx: usize,
-) -> ExtraSample {
-    let by_id: FxHashMap<&str, &GeneQuantRecord> =
-        sample.iter().map(|r| (r.gene_id.as_str(), r)).collect();
-    let (mut rows, mut ratios) = (Vec::with_capacity(expressed.len()), Vec::new());
-    for g in expressed {
-        let row = by_id.get(g.gene_id.as_str()).map_or((0.0, 0.0, 1.0), |r| {
-            (f64::from(r.raw_fragments), r.tpm.max(0.0), r.ase_padj_fdr)
-        });
-        rows.push(row);
-        if row.0 > 0.0 {
-            let pos: Vec<f64> = g.counts.iter().copied().filter(|&c| c > 0.0).collect();
-            if !pos.is_empty() {
-                let mlog = pos.iter().copied().map(fmath::ln).sum::<f64>() / as_f64(pos.len());
-                ratios.push(fmath::ln(row.0) - mlog);
-            }
-        }
-    }
-    let sf = if ratios.is_empty() {
-        1.0
-    } else {
-        fmath::exp(median(&ratios))
-    };
-    ExtraSample { idx, rows, sf }
 }
 
 fn aberrant(outlying: &[usize], tested: usize) -> Vec<usize> {
@@ -558,6 +532,7 @@ fn nbae_statistics(
 ) -> Vec<Vec<RawOutriderCall>> {
     let counts: Vec<Vec<f64>> = expressed.iter().map(|g| g.counts.clone()).collect();
     let fit = fit_nb_autoencoder(&counts, sf, q);
+    let extra_norm = project_extras_nbae(&fit, sf, q, extras);
     let n = as_f64(sf.len());
     let per_gene: Vec<Vec<(f64, f64, f64, f64)>> = (counts.par_iter().zip(&fit.mu))
         .zip(&fit.theta)
@@ -581,24 +556,16 @@ fn nbae_statistics(
                     negative_binomial_two_sided_p(k, m, 1.0 / th),
                 ));
             }
-            if !extras.is_empty() {
-                let b = fmath::exp(
-                    mu.iter()
-                        .zip(sf)
-                        .map(|(m, s)| fmath::ln(m / s))
-                        .sum::<f64>()
-                        / n,
-                );
-                for e in extras {
-                    let (ke, me) = (e.rows[g].0, b * e.sf);
-                    let lf = fmath::log2((ke + 1.0) / (me + 1.0));
-                    row.push((
-                        b,
-                        lf,
-                        (lf - mean) / sd,
-                        negative_binomial_two_sided_p(ke, me, 1.0 / th),
-                    ));
-                }
+            for (ei, e) in extras.iter().enumerate() {
+                let norm_mu = extra_norm[ei][g];
+                let (ke, me) = (e.rows[g].0, norm_mu * e.sf);
+                let lf = fmath::log2((ke + 1.0) / (me + 1.0));
+                row.push((
+                    norm_mu,
+                    lf,
+                    (lf - mean) / sd,
+                    negative_binomial_two_sided_p(ke, me, 1.0 / th),
+                ));
             }
             row
         })
