@@ -1,6 +1,6 @@
 # Golden Gate & Comparator Benchmark Architecture for pulsar
 
-Synthesised from three sibling engineering patterns—**`vep-rs`** (pruned golden corpus + `intended-divergences.md` + PR admission gate + reproducible comparator benchmark runner), **`tralala`** (`(OUTPUT-CHANGING)` commit tags + `docs/user-guide/known-limits.md` + clean `Makefile`/`check.sh` matrix), and **`limin`** (tiered zero-credential synthetic datasets with committed expected snapshots)—adapted to pulsar and [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
+A three-tier verification and comparator benchmark architecture (inspired by `vep-rs`'s pruned golden corpus, `intended-divergences.md`, and PR admission gate) adapted to pulsar and [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
 
 ---
 
@@ -11,8 +11,8 @@ A release or PR should never depend on ad-hoc manual runs to detect silent outpu
 | Tier | Where it runs | Inputs | What it verifies | Runtime budget |
 |---|---|---|---|---|
 | **Tier 0: Offline CI Golden Gate** | Every PR & push (GitHub Actions `ci.yml`) | Committed `< 150 KiB` deterministic `pulsar-sim` fixtures (`fixtures/golden/{sr,ont-cdna,hifi}/`), reads and a 100-sample cohort generated on the fly (`scripts/golden_data.py`), committed manifest of record counts and SHA-256 digests (`fixtures/golden/manifest.tsv`) | Byte-identical SAM/BAM/PCRM body, `.pidx`, VCF, FRASER, counts, IR/DoG, BedGraph, QC, ASJ, fusions, `splice-screen`, `outrider`; no artifact without records; `1T` vs `4T` determinism; `--index` equals `--fasta`/`--gtf`; planted fusions and cohort outliers found at their positions. It does not measure accuracy: no `pulsar-sim score` floors run in CI | `< 90 s` |
-| **Tier 1: PR Admission & Output-Change Contract** | Every PR and push to `main` (`admission.yml`, `scripts/admission.sh`) | PR title, or commit subjects on a push | Requires explicit declaration: either **byte-identical** (Tier 0 golden digests unchanged) or **`(OUTPUT-CHANGING)`** (like `tralala`), paired with an entry in `docs/intended-divergences.md` explaining the biological/mathematical reason, affected outputs, and measured metric delta | `< 15 s` |
-| **Tier 2: Full Whole-Genome Cluster Gate** | Pre-release / `(OUTPUT-CHANGING)` PRs (`slurm-hpc`) | `scripts/cluster/regress/run.sh <prev-tag> <cand> <label>` (21 cells: full `GRCh38` 10M SR + VCF, full `GRCh38` ONT cDNA, `h13b`, pilot SR/LR/CRAM/SAM/2-pass/PE250, 32-sample cohort, index builds, `smoke`, `16T` vs `3T`) | Exact 25/25 `verdict.tsv` byte-identity (or audited diff on `(OUTPUT-CHANGING)` cells) + `sacct` wall / CPU / MaxRSS regression checks | `~15 min` |
+| **Tier 1: PR Admission & Output-Change Contract** | Every PR and push to `main` (`admission.yml`, `scripts/admission.sh`) | PR title, or commit subjects on a push | Requires explicit declaration: either **byte-identical** (Tier 0 golden digests unchanged) or **`(OUTPUT-CHANGING)`**, paired with an entry in `docs/intended-divergences.md` explaining the biological/mathematical reason, affected outputs, and measured metric delta | `< 15 s` |
+| **Tier 2: Full Whole-Genome Cluster Gate** | Pre-release / `(OUTPUT-CHANGING)` PRs (HPC cluster) | `scripts/cluster/regress/run.sh <prev-tag> <cand> <label>` (whole-genome `GRCh38` 10M SR + VCF, ONT cDNA, pilot SR/LR/PCRM/SAM/2-pass/PE250, 32-sample cohort, index builds, `smoke`, `16T` vs `3T`) | Exact `verdict.tsv` byte-identity (or audited diff on `(OUTPUT-CHANGING)` cells) + wall / CPU / MaxRSS regression checks | `~15 min` |
 
 ### Where the gates run
 `scripts/golden_gate.sh` (Tier 0) runs in `ci.yml` and, on every binary that is shipped, in `release.yml`; `publish` needs all of them and `scripts/check.sh release`. The AVX-512 binary is skipped with a warning if the runner's CPU cannot execute it. `scripts/selftest.sh` (part of `check.sh full`) proves that the gate scripts fail on broken tools, empty output and stale files.
@@ -21,8 +21,8 @@ A release or PR should never depend on ad-hoc manual runs to detect silent outpu
 
 ## 2. Intended-Divergences & Known-Limits Ledger
 
-Following `vep-rs/docs/intended-divergences.md` and `tralala/docs/user-guide/known-limits.md`:
-1. **`docs/intended-divergences.md`** records every deliberate output difference vs reference tools (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.28`, `FRASER 2.0`, `OUTRIDER`, `Arriba`) and across pulsar releases, each backed by a minimal reproducible fixture or locus.
+Following `vep-rs`'s `intended-divergences.md` and `known-limits.md` pattern:
+1. **`docs/intended-divergences.md`** records every deliberate output difference vs reference tools (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302`, `FRASER 2.0`, `OUTRIDER`, `Arriba`) and across pulsar releases, each backed by a minimal reproducible fixture or locus.
 2. **`docs/known-limits.md`** states plainly what the current release gets wrong or leaves out (maintained per release alongside open GitHub issues, rather than burying failure modes in release notes).
 
 ---

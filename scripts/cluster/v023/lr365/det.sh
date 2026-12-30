@@ -3,7 +3,7 @@
 #   PBIN=<bin> [NR=1] sbatch det.sh <cohort> <sample> <outdir>
 #SBATCH -J lr365det -p short -c 16 --mem=80G -t 4:00:00 --exclude=hpc-node
 set -euo pipefail
-source $SCRATCH/b7/scripts/pulsar/common.sh "$1"
+source ${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/pulsar/common.sh "$1"
 s=$2 o=$3/$1/$s; mkdir -p "$o" && cd "$o"
 export PULSAR_JUNCTION_NEUTRAL_RANK=${NR:-1}
 fq=$SIM/$s/R1.fq.gz; [[ -s $fq ]] || fq=$SIM/$s/R1.fq

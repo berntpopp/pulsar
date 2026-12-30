@@ -5,18 +5,18 @@
 #SBATCH --mem=160G
 #SBATCH --time=8:00:00
 #SBATCH --exclude=hpc-node
-#SBATCH --output=$SCRATCH/v020/sr/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/sr/logs/%x.%j.log
 # Score one H7b arm (sbatch h7b_score.sh <arm>) -> $V/sr/h7b/scores_<arm>/
 # Scorers as in v0.19/v0.19.1: pulsar-sim v0.2-maturity (score-junction-counts / score-counts / score),
 # competitor_bench h10_tools.py junction counter for BAM rows, pulsar-analyses deep-intronic screen +
 # score_deep_intronic.py, $V/C/fj.py (BAM false jx + pseudoexon fragments), nfj.py (native false jx).
 set -euo pipefail
-SCR=$SCRATCH; V=$SCR/v020; H=$SCR/h7b; SIMD=$H/sim
+SCR=${SCRATCH:-/tmp/pulsar-scratch}; V=$SCR/v020; H=$SCR/h7b; SIMD=$H/sim
 ARM=${1:?arm}; A=$V/sr/h7b/$ARM S=$V/sr/h7b/scores_$ARM; mkdir -p "$S"
 MAT=$HOME/work/pulsar-sim-v0.2-maturity; PSIM=$MAT/target/release/pulsar-sim
-PY=$WORK/miniforge/envs/annotation/bin/python3
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 export PATH=$V/sr/shim/bin:$PATH   # samtools 1.21 (freebayes env); old envs lost libdeflate
-D=$HOME/work/PULSAR/data/raw/h9_large
+D=$HOME/work/pulsar/data/raw/h9_large
 md5sum "$PSIM" > "$S/scorer.md5"
 one() {
   local s=$1

@@ -5,8 +5,8 @@ False junction = distinct BAM intron absent from the sample's truth_junctions.ts
 fragments (also printed: >= 3 reads); non-canonical = motif not GT-AG/GC-AG/AT-AC on either strand."""
 import re, subprocess, sys
 from collections import defaultdict
-SAM = "$WORK/miniforge/envs/freebayes/bin/samtools"
-FA = "$HOME/work/PULSAR/data/raw/h9_large/GRCh38.fa"
+SAM = "${WORK_ROOT:-$HOME}/miniforge/envs/freebayes/bin/samtools"
+FA = "${PULSAR_ROOT:-$PWD}/data/raw/h9_large/GRCh38.fa"
 CIG = re.compile(r"(\d+)([MIDNSHP=X])")
 CANON = {"GTAG", "GCAG", "ATAC", "CTAC", "CTGC", "GTAT"}
 

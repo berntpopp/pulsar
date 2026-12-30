@@ -2,11 +2,11 @@
 import sys
 from collections import defaultdict
 from pathlib import Path
-sys.path.insert(0, "$SCRATCH/b7/scripts/score")
+sys.path.insert(0, "${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/score")
 import b7lib as L
 from scipy.stats import binomtest
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 SIM = B / "sim/sr/sim"
 arm = sys.argv[1] if len(sys.argv) > 1 else "v022rc2_panel"
 kinds = set(sys.argv[2].split(",")) if len(sys.argv) > 2 else {"allelic_imbalance"}

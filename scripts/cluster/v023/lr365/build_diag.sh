@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #SBATCH -J lr365build -p short -c 16 --mem=32G -t 1:00:00 --exclude=hpc-node
 set -euo pipefail
-W=$SCRATCH/lr365
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr365
 rm -rf "$W/src/diag365"; mkdir -p "$W/src/diag365"
 tar -xmf "$W/src/diag365.tar" -C "$W/src/diag365"
 export PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$W/target-diag

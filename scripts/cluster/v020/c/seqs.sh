@@ -3,10 +3,10 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=4G
 #SBATCH --time=0:30:00
-#SBATCH --output=$SCRATCH/v020/C/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/C/logs/%x.%j.log
 # truth records (SEQ, NM) of the lost reads + reference windows of their overhangs
-SAM=$WORK/miniforge/envs/freebayes/bin/samtools
-S=$SCRATCH; C=$S/v020/C
+SAM=${WORK_ROOT:-$HOME}/miniforge/envs/freebayes/bin/samtools
+S=${SCRATCH:-/tmp/pulsar-scratch}; C=$S/v020/C
 for s in CASE_01 CASE_03 CASE_04; do
   cut -f2 $C/lost/h7b_$s.tsv | grep CASE_ > $C/lost/$s.names
   $SAM view -@3 $S/h7b/sim/$s/truth.bam | grep -F -w -f $C/lost/$s.names > $C/lost/h7b_$s.truth.sam &

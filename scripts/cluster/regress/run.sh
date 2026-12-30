@@ -7,9 +7,9 @@
 # Inputs: B7 pilot (chr21+22) + full-genome samples, v0.20 H13b fixture, memfix/sub 10M pairs, PE250 sim (prep.sh),
 # all under $PULSAR_GATE (default cephfs-2 unmirrored, not purged; fill it once with `sbatch stage.sh`).
 set -euo pipefail
-R=${PULSAR_REGRESS_OUT:-$SCRATCH/regress} # outputs, logs, bins (scratch)
+R=${PULSAR_REGRESS_OUT:-${SCRATCH:-/tmp/pulsar-scratch}/regress} # outputs, logs, bins (scratch)
 export PULSAR_REGRESS_OUT=$R
-export PULSAR_GATE=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate} # inputs (stage.sh); cell/prep jobs inherit it
+export PULSAR_GATE=${PULSAR_GATE:-${PULSAR_GATE:-/path/to/pulsar-gate}} # inputs (stage.sh); cell/prep jobs inherit it
 CONSTRAINT=${SLURM_CONSTRAINT-cascadelake} # set SLURM_CONSTRAINT="" to disable CPU pinning
 copt=(); [[ -n $CONSTRAINT ]] && copt=(-C "$CONSTRAINT")
 excl=(--exclude=hpc-node,hpc-node)

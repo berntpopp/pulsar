@@ -74,7 +74,7 @@ CARGO_BUILD_JOBS=8 cargo build --release --locked -p pulsar-cli
 scripts/golden_gate.sh --bin target/release/pulsar
 
 # 1. Full GRCh38 + GENCODE v46 .pidx write with PULSAR_STAGE_TIMERS=1
-DATA=$HOME/development/pulsar/data/raw/h9_large
+DATA=$PULSAR_ROOT/data/raw/h9_large
 OUT=/tmp/pulsar_p03
 mkdir -p "$OUT"
 PULSAR_STAGE_TIMERS=1 /usr/bin/time -v ./target/release/pulsar index \

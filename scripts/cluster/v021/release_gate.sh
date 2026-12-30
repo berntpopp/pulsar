@@ -6,9 +6,9 @@
 # Usage (login node): bash release_gate.sh <base tag> <rel tag>   ($M/scripts/v021r: this dir +
 #   prof.sh / index.sh of the release branch + cmp_exact.sh)
 set -euo pipefail
-M=$SCRATCH/memfix B=$SCRATCH/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 P=$M/scripts/v021r base=$1 rel=$2 idx=$B/pulsar_idx/sr_v3_$2.pidx
-PY=$WORK/miniforge/envs/annotation/bin/python3
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 X=(--exclusive --constraint=cascadelake)
 jb=$(sbatch --parsable "$M/scripts/build.sh" "$base")
 jr=$(sbatch --parsable "$M/scripts/build.sh" "$rel")

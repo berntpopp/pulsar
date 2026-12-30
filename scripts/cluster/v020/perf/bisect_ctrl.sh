@@ -2,11 +2,11 @@
 # Output attribution: align H7 CTRL_01 (10M PE 2x150) once with $V/target-<tag>-plain and hash the outputs.
 # Usage: sbatch -J bis_<tag> bisect_ctrl.sh <tag>   -> $V/perf/bisect/<tag>.{bam,genes.tsv,fraser.tsv,qc.json,hash}
 #SBATCH -p short -c 16 --mem=48G -t 1:00:00 --exclude=hpc-node
-#SBATCH -o $SCRATCH/v020/perf/logs/%x_%j.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/perf/logs/%x_%j.log
 set -euo pipefail
-SCR=$SCRATCH; V=$SCR/v020; P=$V/perf
-W=$HOME/work/PULSAR/data/raw/h9_large
-PY=$WORK/miniforge/envs/annotation/bin/python3
+SCR=${SCRATCH:-/tmp/pulsar-scratch}; V=$SCR/v020; P=$V/perf
+W=${PULSAR_ROOT:-$PWD}/data/raw/h9_large
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 D=$SCR/h7_cohort/sim/CTRL_01; tag=$1; o=$P/bisect/$tag; mkdir -p "$P/bisect"
 "$V/target-$tag-plain/release/pulsar" align --threads 16 --index "$SCR/competitor_bench/index/pulsar_main.pidx" \
   --fasta "$W/GRCh38.fa" --gtf "$W/gencode.v46.gtf" --pair "$D/R1.fq.gz" "$D/R2.fq.gz" \

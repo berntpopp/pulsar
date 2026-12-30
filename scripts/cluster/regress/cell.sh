@@ -4,9 +4,9 @@
 # Usage: sbatch cell.sh <pulsar bin> <side dir> <cell>   (inputs under $PULSAR_GATE, see stage.sh)
 #SBATCH -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-node,hpc-node
 set -uo pipefail
-G=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate} # inputs (stage.sh), unpurged
+G=${PULSAR_GATE:-${PULSAR_GATE:-/path/to/pulsar-gate}} # inputs (stage.sh), unpurged
 B=$G/b7 I=${PULSAR_GATE_IDX:-$G/b7/pulsar_idx} H=$G/v020/h13b
-REPO_ROOT=${PULSAR_REPO_ROOT:-$HOME/work/PULSAR}
+REPO_ROOT=${PULSAR_REPO_ROOT:-$HOME/work/pulsar}
 P=$B/pilot/sr/sim C=$B/pilot/sr/sim/cohort
 bin=$1 side=$2 cell=$3 o=$2/$3
 rm -rf "$o" "$o.rc"; mkdir -p "$o" # no stale .rc if this job dies before writing one

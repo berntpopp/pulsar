@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # First 10M pairs of B7 SR CTRL_02. Usage: sbatch sub.sh
-#SBATCH -p short -c 4 --mem=4G -t 1:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/sub_%j.log
+#SBATCH -p short -c 4 --mem=4G -t 1:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/sub_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-S=$SCRATCH/b7/sim/sr/sim/CTRL_02
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+S=${SCRATCH:-/tmp/pulsar-scratch}/b7/sim/sr/sim/CTRL_02
 mkdir -p "$M/sub"
 take() { # take <R1|R2>: zcat dies of SIGPIPE (141) once head has its 40M lines; anything else fails
   set +o pipefail

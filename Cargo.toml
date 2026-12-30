@@ -9,6 +9,10 @@ rust-version = "1.99"
 license = "MIT"
 publish = false
 repository = "https://github.com/berntpopp/pulsar"
+homepage = "https://github.com/berntpopp/pulsar"
+readme = "README.md"
+keywords = ["rna-seq", "bioinformatics", "aligner", "splicing", "genomics"]
+categories = ["science::bioinformatics"]
 
 [workspace.dependencies]
 pulsar-core = { path = "crates/pulsar-core" }

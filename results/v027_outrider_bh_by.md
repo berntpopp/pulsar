@@ -2,7 +2,7 @@
 
 - **Package:** Wave 0 `P0.5` (`docs/IDEAS_AND_NEXT_STEPS_v0.27.md` §2 `I6` step 1, §4.2 `P0.5`)
 - **Baseline Git SHA:** `0370efd3f1bb7ca2b1f8a0fd9a39ba8b6027e54e` (`crates/` byte-identical to `65784e3`, evaluated with `pulsar-w3-65784e3` on `slurm-hpc`)
-- **Oracle Environment (`slurm-hpc` Cascadelake `hpc-node`):** `R 4.5.3 (2026-03-11)` + Bioconductor **`OUTRIDER 1.28.1`** (`$WORK/miniforge/envs/b7r/bin/Rscript`); local workstation `Rscript` environments had no `OUTRIDER` installed.
+- **Oracle Environment (`slurm-hpc` Cascadelake `hpc-node`):** `R 4.5.3 (2026-03-11)` + Bioconductor **`OUTRIDER 1.28.1`** (`$WORK_ROOT/miniforge/envs/b7r/bin/Rscript`); local workstation `Rscript` environments had no `OUTRIDER` installed.
 - **Seed:** `202705` (R RNG + `BiocParallel::MulticoreParam(..., RNGseed = 202705)`); pulsar `select_latent_q` uses its fixed internal `ChaCha8Rng` seed `367`.
 - **Driver Script:** [`scripts/oracles/outrider_bh_by.R`](../scripts/oracles/outrider_bh_by.R)
 - **Raw Outputs (gitignored):**
@@ -18,7 +18,7 @@
 
 ## 1. Root Cause of the `1,026` vs `718` (`+42.9%`) `v0.26.0` Discrepancy
 
-In [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) §3 (`v026_baseline/scripts/b2_fraser_outrider.sh`), `pulsar outrider` reported **`1,026`** calls while R `OUTRIDER 1.28.1` reported **`718`** calls on the same 100-sample B7 SR cohort (`$DATA_ROOT/users/user/b7-v022rc2/v022rc2/sr`, `80 CTRL_*` + `20 CASE_*`, `55,941` genes). Three confounded defaults differed simultaneously:
+In [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) §3 (`v026_baseline/scripts/b2_fraser_outrider.sh`), `pulsar outrider` reported **`1,026`** calls while R `OUTRIDER 1.28.1` reported **`718`** calls on the same 100-sample B7 SR cohort (`$SCRATCH/b7-v022rc2/v022rc2/sr`, `80 CTRL_*` + `20 CASE_*`, `55,941` genes). Three confounded defaults differed simultaneously:
 
 1. **FDR adjustment (~90% of the gap):** pulsar defaulted to `--fdr-method bh` (`1,026` calls), whereas R `OUTRIDER` defaults to `BY` (`718` calls). Switching pulsar to `--fdr-method by` alone drops calls from `1,026` to `752` (`-274` calls, `-26.7%`).
 2. **Gene filtering (~5% of the gap):** pulsar's native `--min-median-count 10` tests `37,692` genes, whereas `OUTRIDER::filterExpression(ods, minCounts=TRUE, filterGenes=TRUE)` without FPKM/gene-length bounds retained all `55,941` genes, inflating R's per-sample multiple-testing denominator $m \cdot H_m$ (`+16` R `BY` calls when restricted to the shared `37,692` genes: `733 -> 749`).
@@ -34,17 +34,17 @@ Run on `slurm-hpc` Cascadelake (`hpc-node`, `16` threads, `64 GiB` RAM, Slurm jo
 
 ```bash
 # Experiment A — Exact B7 N=100 cohort (Slurm job 32946629, wall 14m34s)
-$WORK/miniforge/envs/b7r/bin/Rscript \
+$WORK_ROOT/miniforge/envs/b7r/bin/Rscript \
   scripts/oracles/outrider_bh_by.R \
   --mode b7 \
   --counts $SCRATCH/v026_baseline/out/fraser_outrider/b7_n100_counts.tsv \
-  --pulsar-dir $DATA_ROOT/users/user/b7-v022rc2/v022rc2/sr \
+  --pulsar-dir $SCRATCH/b7-v022rc2/v022rc2/sr \
   --pulsar-bin $SCRATCH/wave3_v026/bin/pulsar-w3-65784e3 \
   --out-dir $SCRATCH/v027_p05/out_b7 \
   --threads 16 --seed 202705
 
 # Experiment B — Deterministic B7-parameterized N=100 planted-truth cohort (Slurm job 32946630, wall 4m48s)
-$WORK/miniforge/envs/b7r/bin/Rscript \
+$WORK_ROOT/miniforge/envs/b7r/bin/Rscript \
   scripts/oracles/outrider_bh_by.R \
   --mode synth \
   --pulsar-bin $SCRATCH/wave3_v026/bin/pulsar-w3-65784e3 \

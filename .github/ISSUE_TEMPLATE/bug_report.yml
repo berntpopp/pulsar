@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a bug, crash, or unexpected output in pulsar
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach identifiable patient data. For security vulnerabilities, use a private [Security Advisory](https://github.com/berntpopp/pulsar/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: pulsar version
+      description: Output of `pulsar --version --verbose` (or git commit SHA).
+      placeholder: "pulsar 0.26.0"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and minimal reproducer
+      description: Exact command line, preset, and minimal synthetic/public input needed to reproduce.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual vs expected behavior
+      description: What happened (including error messages or exit code) and what you expected.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, CPU architecture (x86_64 AVX2/AVX-512, aarch64), RAM, and Rust version if built from source.
+      placeholder: "Linux x86_64 (AVX2), 64 GiB RAM"

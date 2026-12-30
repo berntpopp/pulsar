@@ -7,7 +7,7 @@
 # Compare two labels' outputs with: sbatch cmp.sh <label a> <label b>
 set -euo pipefail
 bin=${1:?pulsar binary} label=${2:?label}
-M=$SCRATCH/memfix
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$M/logs" "$M/out"
 dep=()

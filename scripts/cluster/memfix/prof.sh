@@ -3,10 +3,10 @@
 # into threads.txt (main thread tid == pid), to find serial phases.
 # Usage: sbatch prof.sh <pulsar bin> <tag> <full|10M|1M|deep|ont_cdna|hifi> (THREADS=n overrides 16, PIDX=<file> the index)
 #   deep = CTRL_02..CTRL_05 in one align (~120M pairs); ont_cdna / hifi = that preset's B7 CTRL_01 long reads
-#SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/prof_%j.log
+#SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/prof_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-B=$SCRATCH/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 C=$B/sim/sr/sim/cohort S=$B/sim/sr/sim/CTRL_02
 bin=$1 tag=$2 depth=$3 out=$M/out/$2-$3
 r=$S

@@ -7,9 +7,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 # GENCODE v46 (the sim annotation source): transcript biotypes per gene.
-GENCODE = Path("$HOME/work/PULSAR/data/raw/h9_large/gencode.v46.gtf.gz")
+GENCODE = Path("${PULSAR_ROOT:-$PWD}/data/raw/h9_large/gencode.v46.gtf.gz")
 sys.path.insert(0, str(B / "scripts/score"))
 import b7lib as L  # noqa: E402
 

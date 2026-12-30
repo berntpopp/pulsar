@@ -9,7 +9,7 @@ import math
 import statistics as st
 import sys
 
-B = "$SCRATCH/b7"
+B = "${SCRATCH:-/tmp/pulsar-scratch}/b7"
 SAMPLES = f"{B}/sim/sr/sim/cohort/samples.tsv"
 
 

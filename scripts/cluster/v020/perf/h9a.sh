@@ -3,11 +3,11 @@
 # Usage: sbatch -J h9_<tag>_r<n> h9a.sh <tag> <rep>   (binary: $V/target-<tag>/release/pulsar; tag e.g. i020-v3)
 # rc=1 from `smoke h9` is the H9A gate verdict (gate_passed=false), not a crash.
 #SBATCH -p short -c 16 --mem=48G -t 1:00:00 --constraint=broadwell --exclude=hpc-node
-#SBATCH -o $SCRATCH/v020/perf/logs/%x_%j.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/perf/logs/%x_%j.log
 set -uo pipefail
 grep -q "E5-2667 v4" /proc/cpuinfo || { echo "not E5-2667 v4: $(hostname)"; exit 3; }
-V=$SCRATCH/v020
-W=$HOME/work/PULSAR/data/raw/h9_large   # read-only refs/truth
+V=${SCRATCH:-/tmp/pulsar-scratch}/v020
+W=${PULSAR_ROOT:-$PWD}/data/raw/h9_large   # read-only refs/truth
 tag=$1; rep=$2
 BIN=$V/target-$tag/release/pulsar
 RUN=$V/perf/h9a/${tag}_r$rep

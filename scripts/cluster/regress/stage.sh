@@ -4,8 +4,8 @@
 # Existing files are skipped, so a rerun only fills gaps. Usage: sbatch stage.sh   -> du of $G at the end
 #SBATCH -p short -c 2 --mem=4G -t 4:00:00 --exclude=hpc-node
 set -euo pipefail
-SCR=$SCRATCH
-G=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate}
+SCR=${SCRATCH:-/tmp/pulsar-scratch}
+G=${PULSAR_GATE:-${PULSAR_GATE:-/path/to/pulsar-gate}}
 put() { # put <src> <dst under $G>
   [[ -s $G/$2 ]] && return
   mkdir -p "$(dirname "$G/$2")"
@@ -32,7 +32,7 @@ same b7/sim/ont_cdna/sim/CTRL_01/R1.fq.gz
 for r in R1 R2; do same "memfix/sub/$r.fq.gz" && same "v020/h13b/sim/pulsar/$r.fq.gz"; done
 same v020/h13b/reduced.gtf
 same v020/h13b/pulsar_reduced.pidx
-put "$HOME/work/PULSAR/data/raw/h9_large/GRCh38.fa" ref/GRCh38.fa # a symlink into work/shared; cp follows it
+put "$HOME/work/pulsar/data/raw/h9_large/GRCh38.fa" ref/GRCh38.fa # a symlink into work/shared; cp follows it
 chmod +x "$G/b7/bin/pulsar-sim"
 # prep.sh outputs: copied when they exist on scratch from an earlier run, otherwise prep.sh makes them in $G/in
 if [[ -d $SCR/regress/in ]]; then

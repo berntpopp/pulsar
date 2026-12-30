@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build the B7 SR index (cohort reference + aligner.gtf) with /usr/bin/time -v, then report its
 # load (PULSAR_MEM_REPORT=1 `align` on 2 read pairs). Usage: sbatch --exclusive --constraint=cascadelake index.sh <pulsar bin> <out.pidx>
-#SBATCH -p short -c 16 --mem=96G -t 2:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/index_%j.log
+#SBATCH -p short -c 16 --mem=96G -t 2:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/index_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-C=$SCRATCH/b7/sim/sr/sim/cohort
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+C=${SCRATCH:-/tmp/pulsar-scratch}/b7/sim/sr/sim/cohort
 bin=$1 out=$2
 { hostname; lscpu | grep 'Model name'; }
 /usr/bin/time -v "$bin" index --fasta "$C/reference.fa" --gtf "$C/aligner.gtf" --threads 16 -o "$out" 2>&1 |

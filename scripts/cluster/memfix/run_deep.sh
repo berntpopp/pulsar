@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Deep-input variant of run.sh: one align over 4 B7 SR samples at once (CTRL_02..CTRL_05, ~120M pairs) under time -v,
 # sampling VmRSS and the size of the unlinked spill files every 2 s. Usage: sbatch run_deep.sh <pulsar bin> <tag>
-#SBATCH -p medium -c 16 --mem=200G -t 12:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/deep_%j.log
+#SBATCH -p medium -c 16 --mem=200G -t 12:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/deep_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-B=$SCRATCH/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 C=$B/sim/sr/sim/cohort
 bin=$1 out=$M/out/$2-deep
 pairs=()

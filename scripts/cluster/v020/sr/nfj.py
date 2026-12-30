@@ -7,8 +7,8 @@ this reproduces the published 945/534 and 1,048/531 on 4104958; with AT-AC canon
 import subprocess
 import sys
 
-SAM = "$WORK/miniforge/envs/freebayes/bin/samtools"
-FA = "$HOME/work/PULSAR/data/raw/h9_large/GRCh38.fa"
+SAM = "${WORK_ROOT:-$HOME}/miniforge/envs/freebayes/bin/samtools"
+FA = "${PULSAR_ROOT:-$PWD}/data/raw/h9_large/GRCh38.fa"
 CANON = {"GTAG", "GCAG", "CTAC", "CTGC"}
 
 

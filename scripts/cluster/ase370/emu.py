@@ -7,12 +7,12 @@ import functools
 import sys
 from collections import defaultdict
 from pathlib import Path
-sys.path.insert(0, "$SCRATCH/b7/scripts/score")
+sys.path.insert(0, "${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/score")
 import b7lib as L
 import numpy as np
 from scipy.stats import betabinom
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 SIM = B / "sim/sr/sim"
 RHO = 0.005
 A = 0.5 * (1 - RHO) / RHO

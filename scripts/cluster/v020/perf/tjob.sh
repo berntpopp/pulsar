@@ -3,11 +3,11 @@
 # page cache warmed before each run, /usr/bin/time -v + 0.5 s per-thread sampler.
 # Usage: [RUNS=<dir>] sbatch -J t_<ds> tjob.sh <ctrl|pe250|ont_cdna> <tag>:<threads>:<rep> ...   (tag: base|i020 -> target-<tag>-plain)
 #SBATCH -p short --exclusive --constraint=broadwell --mem=0 -t 3:00:00 --exclude=hpc-node
-#SBATCH -o $SCRATCH/v020/perf/logs/%x_%j.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/perf/logs/%x_%j.log
 set -uo pipefail
-SCR=$SCRATCH; V=$SCR/v020; P=$V/perf
-W=$HOME/work/PULSAR/data/raw/h9_large   # the index was built from these (read-only)
-PY=$WORK/miniforge/envs/annotation/bin/python3
+SCR=${SCRATCH:-/tmp/pulsar-scratch}; V=$SCR/v020; P=$V/perf
+W=${PULSAR_ROOT:-$PWD}/data/raw/h9_large   # the index was built from these (read-only)
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 IDX=$SCR/competitor_bench/index/pulsar_main.pidx
 FA=$W/GRCh38.fa; GTF=$W/gencode.v46.gtf
 grep -q 'E5-2667 v4' /proc/cpuinfo || { echo "not E5-2667 v4: $(hostname) $(grep -m1 'model name' /proc/cpuinfo)"; exit 3; }

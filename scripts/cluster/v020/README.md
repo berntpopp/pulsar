@@ -1,7 +1,7 @@
 # v0.20 cluster validation scripts (slurm-hpc)
 
 Rebuilt for `results/v0.20_integration.md` after the scratch purge removed the v0.19.1 copies.
-All paths assume `SCR=$SCRATCH/users/$USER`, `V=$SCR/v020`; copy this directory to `$V/` first.
+All paths assume `SCR=${SCRATCH:-/tmp/pulsar-scratch}`, `V=$SCR/v020`; copy this directory to `$V/` first.
 
 | dir | suite |
 |---|---|

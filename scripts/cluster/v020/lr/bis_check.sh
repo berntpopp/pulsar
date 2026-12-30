@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #SBATCH -p short --exclude=hpc-node -c 4 --mem=24G -t 1:00:00
-#SBATCH -o $SCRATCH/v020/lr/logs/%x_%j.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/lr/logs/%x_%j.log
 # bis_check.sh <setup> <sample> <bisect tag>: bisect build vs base and i020 (BAM records; fraser with zero-split rows dropped)
 set -euo pipefail
-L=$SCRATCH/v020/lr; S=$L/h7c/$1; x=$2; b=$3
+L=${SCRATCH:-/tmp/pulsar-scratch}/v020/lr; S=$L/h7c/$1; x=$2; b=$3
 nz() { awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) if($i=="n_split") c=i; print; next} $c+0>0' "$1"; }
 for t in base i020; do
   bash "$L/scripts/bodycmp.sh" "$S/align_$b/$x.bam" "$S/align_$t/$x.bam"

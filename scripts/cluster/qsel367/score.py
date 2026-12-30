@@ -9,7 +9,7 @@ BH/BY per sample at FDR 0.1 from the run's p values; FP at matched recall 0.140.
 import glob, os, re, sys
 import numpy as np
 
-B = "$SCRATCH/b7"
+B = "${SCRATCH:-/tmp/pulsar-scratch}/b7"
 SIM = B + "/sim/sr/sim/cohort"
 
 

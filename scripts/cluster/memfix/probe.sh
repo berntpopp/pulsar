@@ -4,10 +4,10 @@
 # Usage: sbatch probe.sh <pulsar bin> <tag> <full|10M> [VAR=value ...]   (extra args go to `env` for pulsar only,
 # e.g. MALLOC_ARENA_MAX=4 or LD_PRELOAD=/usr/lib64/libjemalloc.so.2). DROP="--out-vcf ..." (sbatch env) omits
 # those output flags, to attribute memory to the accumulator behind each output.
-#SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/probe_%j.log
+#SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/probe_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-B=$SCRATCH/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 C=$B/sim/sr/sim/cohort S=$B/sim/sr/sim/CTRL_02
 bin=$1 tag=$2 depth=$3 out=$M/out/$2-$3
 shift 3

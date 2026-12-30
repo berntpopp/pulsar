@@ -3,10 +3,10 @@
 # time-stamped) and a 2 s VmRSS / RssAnon / RssFile sampler, to attribute peak RSS to a phase.
 # Usage: sbatch prof.sh <pulsar bin> <tag> <hifi|ont_drna|ont_cdna> <sample> [threads]
 #   -> $W/out/<tag>/<platform>-<sample>-t<threads>/{time.log,rss.txt,mem.txt,x.sam.md5,outs.md5}
-#SBATCH -p medium -c 16 --mem=96G -t 8:00:00 --exclude=hpc-node -o $SCRATCH/lr369/logs/prof_%j.log
+#SBATCH -p medium -c 16 --mem=96G -t 8:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/lr369/logs/prof_%j.log
 set -euo pipefail
-W=$SCRATCH/lr369
-B=$SCRATCH/b7
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr369
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 bin=$1 tag=$2 plat=$3 s=$4 thr=${5:-16}
 C=$B/sim/$plat/sim/cohort
 out=$W/out/$tag/$plat-$s-t$thr

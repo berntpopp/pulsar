@@ -4,10 +4,10 @@ against truth_variants.vcf (het / hom-alt / absent) and truth_editing.tsv."""
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-sys.path.insert(0, "$SCRATCH/b7/scripts/score")
+sys.path.insert(0, "${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/score")
 import b7lib as L
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 SIM = B / "sim/sr/sim"
 arm = sys.argv[1] if len(sys.argv) > 1 else "v022rc2"
 nsamp = int(sys.argv[2]) if len(sys.argv) > 2 else 100

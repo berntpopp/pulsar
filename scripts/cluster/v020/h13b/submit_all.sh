@@ -2,7 +2,7 @@
 # Submit the H13b fixture chain after `setup.sh envs|rsem_src|build_sim|fetch` finished, then the base / baseon runs.
 #   bash submit_all.sh <v0.19.1 pulsar binary>
 set -euo pipefail
-H=$SCRATCH/v020/h13b B=$H/sb BIN=$1
+H=${SCRATCH:-/tmp/pulsar-scratch}/v020/h13b B=$H/sb BIN=$1
 cd "$H"
 s() { sbatch --parsable --exclude=hpc-node "$@"; }
 sb() { # sb <name> <mem> <time> <dep> <simbench args...>

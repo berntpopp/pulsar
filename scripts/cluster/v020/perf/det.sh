@@ -3,10 +3,10 @@
 # BAM: md5 of record bytes + n + md5 of header w/o @PG (bamhash.py). SAM: md5 w/o @PG lines + n records.
 # genes.tsv / fraser.tsv / qc.json / asj.tsv: plain md5. *.prov.json / *.config.toml hold threads/paths: skipped.
 #SBATCH -p short -c 4 --mem=8G -t 2:00:00 --exclude=hpc-node
-#SBATCH -o $SCRATCH/v020/perf/logs/%x_%j.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/perf/logs/%x_%j.log
 set -euo pipefail; shopt -s nullglob
-P=$SCRATCH/v020/perf
-PY=$WORK/miniforge/envs/annotation/bin/python3
+P=${SCRATCH:-/tmp/pulsar-scratch}/v020/perf
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 R=${1:-$P/timing/runs}
 {
   printf 'file\tmd5\tn\theader_md5\n'

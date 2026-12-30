@@ -2,7 +2,7 @@
 
 > Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (with historical `v0.12.0` rows backfilled from `results/ro-crate-metadata.json`). Never hand-edit.
 
-## Current release (`v0.26.0`, `65784e3`) — `slurm-hpc` Cascadelake Verification Summary
+## Current release (`v0.26.0`, `65784e3`) — Intel Xeon Cascade Lake Verification Summary
 
 Full tables, comparator metrics (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302 + bcftools 1.21 + whatshap`, `R OUTRIDER 1.28.1`), methodological notes, and known limits are recorded in [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md).
 

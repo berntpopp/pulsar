@@ -1,6 +1,6 @@
 # #370 ASE diagnostics and arms (slurm-hpc, B7 SR)
 
-Run from `$SCR/ase370/` (`SCR=$SCRATCH`); binaries are
+Run from `$SCR/ase370/` (`SCR=${SCRATCH:-/tmp/pulsar-scratch}`); binaries are
 `$R/bin/pulsar-<tag>` from `$R/scripts_v022/regress/build.sh <tag>`. Summary: `results/v0.23_ase.md`.
 
 | script | what |

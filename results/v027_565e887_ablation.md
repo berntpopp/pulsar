@@ -11,7 +11,7 @@
 
 ## 1. Executive Verdict (Provisional on Local HG002-VCF 10M Proxy; Cluster `CTRL_02` Confirmation Required Before `P3.1`)
 
-> **Scope limitation & cluster confirmation requirement:** Staged cluster `$PULSAR_GATE/b7/sim/sr/sim/CTRL_02` (`sr_full10m_vcf`, simulated with `pulsar-sim v0.2.2` + `1kGP` VCF on `slurm-hpc`) is not present on this local workstation. This ablation ran on a locally simulated 10M-pair GRCh38 + GENCODE v46 + GIAB HG002 phased-VCF proxy (`pulsar-sim v0.2.8`, `seed = 42`, `aligner_gtf_hide_fraction = 0.05`). On this proxy, `v0.25.0 -> v0.26.0` shifts PASS indels by **`+5 TP / +13 FP`** (net `+18` calls; precision `0.7493 -> 0.7480`), whereas cluster `sr_full10m_vcf` shifted **`-110 TP / +131 FP`** (net `+21` calls; precision `0.7684 -> 0.7488`). Because the local proxy reproduces the FP direction and net call delta (`+18` vs `+21`) but does **not** reproduce the `-110` TP drop or the ~10× larger FP rise seen on `CTRL_02`, **all verdicts below are provisional on the local HG002-VCF proxy**. Before Wave 3 `P3.1` finalizes its code changes, **H-A, H-B1, and H-E must be confirmed on cluster `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`)** (first verifying that `$PULSAR_GATE` on `$DATA_ROOT/unmirrored/.../pulsar-gate` still retains `CTRL_02`, as `$DATA_ROOT/scratch/.../b7/sim/...` was subject to 30-day retention).
+> **Scope limitation & cluster confirmation requirement:** Staged cluster `$PULSAR_GATE/b7/sim/sr/sim/CTRL_02` (`sr_full10m_vcf`, simulated with `pulsar-sim v0.2.2` + `1kGP` VCF on `slurm-hpc`) is not present on this local workstation. This ablation ran on a locally simulated 10M-pair GRCh38 + GENCODE v46 + GIAB HG002 phased-VCF proxy (`pulsar-sim v0.2.8`, `seed = 42`, `aligner_gtf_hide_fraction = 0.05`). On this proxy, `v0.25.0 -> v0.26.0` shifts PASS indels by **`+5 TP / +13 FP`** (net `+18` calls; precision `0.7493 -> 0.7480`), whereas cluster `sr_full10m_vcf` shifted **`-110 TP / +131 FP`** (net `+21` calls; precision `0.7684 -> 0.7488`). Because the local proxy reproduces the FP direction and net call delta (`+18` vs `+21`) but does **not** reproduce the `-110` TP drop or the ~10× larger FP rise seen on `CTRL_02`, **all verdicts below are provisional on the local HG002-VCF proxy**. Before Wave 3 `P3.1` finalizes its code changes, **H-A, H-B1, and H-E must be confirmed on cluster `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`)** (first verifying that `$PULSAR_GATE` on `$PULSAR_GATE` still retains `CTRL_02`, as `$DATA_ROOT/scratch/.../b7/sim/...` was subject to 30-day retention).
 
 1. **On the local proxy, 100% of the `v0.25.0 -> v0.26.0` SR VCF delta is isolated to commit `565e887`.**
    Reverting all SR alignment/VCF hunks of `565e887` on top of `HEAD` (`0370efd`, arm `no_565e887_all`) reproduces `v0.25.0` (`2ed7652`) **identically on every metric** (`PASS` indel alleles `5,029 TP / 1,683 FP`, precision `0.7493`, `near_sj` precision `0.7634`, `PASS` SNPs `185,033 TP / 15,586 FP`, `matched_40k` SR `jx_f1_0bp = 0.8805`). Next suspects `63d11b9`, `118b0a5`, `7bd44c9`, and `3accdab` contribute **`0`** PASS indel TP/FP changes on the proxy.
@@ -91,7 +91,7 @@ Across `6,410` `v0.25.0` PASS indel VCF records (`6,712` PASS indel alleles = `5
 ```bash
 # 1. Build pulsar-sim v0.2.8 (3fcf80e)
 CARGO_BUILD_JOBS=8 cargo build --release \
-  --manifest-path $HOME/development/pulsar-sim/Cargo.toml \
+  --manifest-path $PULSAR_SIM_ROOT/Cargo.toml \
   --target-dir /tmp/pulsar-sim-target -p sim-cli
 
 # 2. Generate matched_40k (seed = 42) and 10M GRCh38 SR PE proxy dataset (seed = 42)

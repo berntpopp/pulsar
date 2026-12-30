@@ -2,10 +2,10 @@
 # Submit everything for tag $1 (login node): build, subsets, LR gate arm + scoring, 16v3 det, CPU A/B. Prints job ids.
 set -euo pipefail
 t=${1:?tag}
-R=$SCRATCH/regress
-W=$SCRATCH/lr365
-B=$SCRATCH/b7
-M=$SCRATCH/memfix
+R=${SCRATCH:-/tmp/pulsar-scratch}/regress
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr365
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
 cd "$R/scripts_v022/regress"
 b=$(sbatch --parsable build.sh "$t")
 ln -sf "$R/bin/pulsar-$t" "$W/bin/pulsar-$t"

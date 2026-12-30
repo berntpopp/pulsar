@@ -5,9 +5,9 @@
 # Usage: RG_SCRIPTS=<dir of these scripts> sbatch idx_align.sh <label>  (after run.sh <label> finished)
 #SBATCH -p short -c 16 --mem=64G -t 2:00:00 --exclude=hpc-node
 set -uo pipefail
-R=${PULSAR_REGRESS_OUT:-$SCRATCH/regress}
-G=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate}
-export PATH=${PULSAR_REGRESS_BIN:-$WORK/miniforge/envs/b7/bin}:$PATH
+R=${PULSAR_REGRESS_OUT:-${SCRATCH:-/tmp/pulsar-scratch}/regress}
+G=${PULSAR_GATE:-${PULSAR_GATE:-/path/to/pulsar-gate}}
+export PATH=${PULSAR_REGRESS_BIN:-${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin}:$PATH
 here=${RG_SCRIPTS:?directory of cmp_lib.sh} # sbatch runs a spooled copy of this script, so not dirname $0
 # shellcheck source=cmp_lib.sh
 source "$here/cmp_lib.sh" || exit 127

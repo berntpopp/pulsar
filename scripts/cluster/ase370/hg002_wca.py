@@ -6,8 +6,8 @@ import sys
 from collections import Counter, defaultdict
 import pysam
 
-B = "$SCRATCH/b7/sim/sr/sim/cohort"
-H = "$SCRATCH/pulsar_h9/data/raw/h9_large"
+B = "${SCRATCH:-/tmp/pulsar-scratch}/b7/sim/sr/sim/cohort"
+H = "${SCRATCH:-/tmp/pulsar-scratch}/pulsar_h9/data/raw/h9_large"
 fa = pysam.FastaFile(f"{B}/reference.fa")
 ex = defaultdict(list)
 for l in open(f"{B}/aligner.gtf"):

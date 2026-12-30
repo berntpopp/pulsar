@@ -241,7 +241,7 @@ def main() -> None:
     hisat_dir = WORK / 'hisat2_idx'
     hisat_dir.mkdir(exist_ok=True)
     subprocess.run(
-        f'cp $WORK/pulsar_slurm/hisat2_idx/grch38.*.ht2 {hisat_dir}/',
+        f'cp ${WORK_ROOT:-$HOME}/pulsar_slurm/hisat2_idx/grch38.*.ht2 {hisat_dir}/',
         shell=True, check=True
     )
     hisat_prefix = hisat_dir / 'grch38'

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # B7 VCF-free SR align of CTRL_02 under time -v, sampling VmRSS and the size of the unlinked spill files every 2 s.
 # Usage: sbatch run.sh <pulsar bin> <tag> <full|10M>
-#SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/run_%j.log
+#SBATCH -p short -c 16 --mem=128G -t 4:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/run_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-B=$SCRATCH/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 C=$B/sim/sr/sim/cohort S=$B/sim/sr/sim/CTRL_02
 bin=$1 tag=$2 depth=$3 out=$M/out/$2-$3
 r=$S

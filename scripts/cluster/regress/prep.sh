@@ -6,7 +6,7 @@
 #    (pair i -> quarter i mod 4), 32 samples, because splice-screen needs >= 25 samples
 #SBATCH -p short -c 8 --mem=16G -t 2:00:00 --exclude=hpc-node,hpc-node
 set -euo pipefail
-G=${PULSAR_GATE:-$DATA_ROOT/users/user/pulsar-gate} # inputs (stage.sh), unpurged
+G=${PULSAR_GATE:-${PULSAR_GATE:-/path/to/pulsar-gate}} # inputs (stage.sh), unpurged
 P=$G/b7/pilot/sr/sim C=$G/b7/pilot/sr/sim/cohort
 if [[ ! -s $G/in/pe250/R2.fq.gz ]]; then
   "$G/b7/bin/pulsar-sim" simulate --mode sr --read-len 250 --frag-mean 450 --frag-sd 80 --reads 400000 \

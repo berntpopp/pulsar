@@ -4,9 +4,9 @@
 # arms: base (toggles off), i (rank without dense anchors), ii (rank without window anchors/votes), iii (both)
 #SBATCH -J lr365abl -p medium -c 16 --mem=80G -t 12:00:00 --exclude=hpc-node
 set -euo pipefail
-W=$SCRATCH/lr365
-B=$SCRATCH/b7
-PY=$WORK/miniforge/envs/annotation/bin/python3
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr365
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 plat=$1 tag=$2 arms=${3:-base i ii iii}
 bin=$W/bin/pulsar-$tag o=$W/abl/$tag; mkdir -p "$o"; cd "$o"
 source "$B/cohorts/$plat.env"

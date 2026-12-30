@@ -4,7 +4,7 @@
 # Usage (login node): bash overhang_submit.sh <baseline bin tag> <branch bin tag> [afterok job ids a:b]
 # Bins: $M/bin/pulsar-<tag> from memfix/build.sh. Options are switched by env (sbatch exports it).
 set -euo pipefail
-M=$SCRATCH/memfix
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
 P=$M/scripts/v021
 base=$1 br=$2 dep=()
 [[ -n ${3:-} ]] && dep=(--dependency="afterok:$3")

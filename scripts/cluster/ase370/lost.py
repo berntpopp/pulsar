@@ -1,10 +1,10 @@
 """Truth ASE events called by arm A but not arm B: both gene rows + rc2 genotyper het SNVs in the gene, classified."""
 import sys
 from pathlib import Path
-sys.path.insert(0, "$SCRATCH/b7/scripts/score")
+sys.path.insert(0, "${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/score")
 import b7lib as L
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 SIM = B / "sim/sr/sim"
 a, b = sys.argv[1], sys.argv[2]
 agtf = L.Gtf(SIM / "cohort/aligner.gtf")

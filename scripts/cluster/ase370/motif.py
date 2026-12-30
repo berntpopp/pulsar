@@ -4,11 +4,11 @@ editing from true hets? Also the same for ADAR A>G / T>C."""
 import sys
 from collections import Counter
 from pathlib import Path
-sys.path.insert(0, "$SCRATCH/b7/scripts/score")
+sys.path.insert(0, "${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/score")
 import b7lib as L
 import pysam
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 SIM = B / "sim/sr/sim"
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 10
 fa = pysam.FastaFile(str(SIM / "cohort/reference.fa"))

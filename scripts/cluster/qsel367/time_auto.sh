@@ -2,10 +2,10 @@
 # #367 runtime on one node: 100 samples, 8 threads, --latent-q 7 vs automatic q, twice each.
 # sbatch --array=0-1 time_auto.sh <bin tag>
 #SBATCH -J qtime367 -p short -c 8 --mem=16G -t 1:00:00 --exclude=hpc-node,hpc-node
-#SBATCH -o $SCRATCH/b7/analysis/outrider_q/qsel/logs/time_%A_%a.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/b7/analysis/outrider_q/qsel/logs/time_%A_%a.log
 set -euo pipefail
-B=$SCRATCH/b7
-P=$SCRATCH/memfix/bin/pulsar-${1:?}
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
+P=${SCRATCH:-/tmp/pulsar-scratch}/memfix/bin/pulsar-${1:?}
 D=$B/analysis/outrider_q/qsel/c0; R=$B/runs/cnt368_rdu/sr; T=${TMPDIR:-/tmp}/qtime$$
 mkdir -p "$T"
 ge=(); while read -r s; do cp "$R/$s/$s.genes.tsv" "$T/"; ge+=("$s=$T/$s.genes.tsv"); done < "$D/samples.txt"

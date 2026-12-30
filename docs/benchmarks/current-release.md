@@ -1,32 +1,15 @@
-# pulsar `v0.26.0` Benchmark Report & `v0.27-rc` Status
+# pulsar `v0.26.0` Benchmark Report
 
 [← Documentation index](../README.md)
 
-## `v0.27-rc` Summary (Waves 0–3, `wave-3` `3f36537`)
+## Overview
 
-`v0.27-rc` adds bit-exact runtime/memory hardening (64-bp word scan in `aligner_rescue`, 1-fd extent spill + zero-thread mid-wave Rayon merge refill, explicit `--tmp-dir`, 1 MiB `Sha256Writer` chunking), additive formats & cohort tooling (SR `--out-sj`, `--include-zero-genes`, LR `--out-counts`/`--out-fraser`/`--out-qc`, `outrider --panel` + `--samplesheet` + default `BY` + `raw_count`/`expected_count`, mixed-protocol pre-fit guard, fusion `split_reads`/`discordant_pairs`), and Wave 3 accuracy/screening improvements (SR indel-dip & interval `is_near_sj` fix, `ont-drna` 2-bit QUAL weighting, `splice-screen --gene-panel`, verify `!is_acgt` backport). Full ledger: [`results/v027_wave3_validation.md`](../../results/v027_wave3_validation.md).
+pulsar `v0.26.0` is `3.3×` to `8.8×` faster and uses `1.75×` to `2.54×` less peak RAM than two-stage `STAR` or `minimap2 + bcftools` pipelines on full-depth `GIAB HG002` human RNA-seq datasets, while delivering higher SNP precision on PacBio Kinnex (`96.6%` at `DP >= 15`, F1 `0.904`) and `53×` lower phasing switch error (`0.03%`, `8/24,168` vs `657/37,676`). On low-depth sites (`DP >= 4`) and noisy ONT direct RNA, default inline calling trades recall for speed and precision; use `--call-preset sensitive` or run an external caller on pulsar's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is required.
 
-- **Locally verified (`AMD Ryzen 9 9950X`, `16T`, `63/63` golden gate `1T == 4T`, Wave 2 = exact `7` refreshed goldens, Wave 3 = `0/63` golden diffs):**
-  - **P0.5 `outrider` `BH` vs `BY` (`slurm-hpc` `OUTRIDER 1.28.1`):** Switching default FDR to `by` narrows the simulated B7 `N = 100` call-count gap from `+42.9%` (`1,026` vs `718`) to `+0.40%` (`752` vs `749`, Jaccard `0.9960`) on `BY + shared + matched q = 6` (`-1.82%` on planted-truth `N = 100`, `9.7×` fewer FPs `29 -> 3`; strict precision prong misses by `-0.0044 pp`, so no "drop-in" claim is made; see [`results/v027_outrider_bh_by.md`](../../results/v027_outrider_bh_by.md)).
-  - **P3.1 SR indel-dip fix (`#421`, `de9e6bd`):** Local 10M GRCh38 proxy PASS indels `5,029 TP / 1,684 FP` (`P = 0.7491`, `near_sj` P `0.7027 -> 0.7579`, `+5.52 pp`), `matched_40k` SR `jx_f1 = 0.894410`, Tier-0.5 fixture (`fixtures/tier05_indel_sj/`) fails `v0.26.0` / passes P3.1, expanded Adv-1 (`288` DELs + `32` INS, `4` held-out seeds) `0 FP / 100% TP`, `16T == 3T`.
-  - **P3.2 `ont-drna` 2-bit QUAL (`#420`, `073d4d6`):** Local `HG002` dRNA `75k` `DP >= 4` SNP precision **`0.8667`** (`39 TP / 6 FP`: `+9.31 pp` vs baseline `0.7736`, `+5.09 pp` vs best no-QUAL Arm 3 `0.8158`, `+16.83 pp` vs base-shuffled-QUAL `0.6984`); `DP >= 15` F1 `0.4466`, `0` indel FPs; `0 kB` `VmHWM` delta; `3T == 16T`.
-  - **P3.3 `--gene-panel` (`ed95b82`) & P3.5 `!is_acgt` (`3f36537`):** Planted `k = 12` low-coverage panel outlier detected in `<out>.panel.tsv` with main `<out>` `100%` byte-identical (`1T == 16T`); `ALT2` `C->A` next to `N`/IUPAC runs fixed in `compute_genomic_diff_words`.
-- **`CLUSTER_PENDING` (`slurm-hpc` Cascade Lake — required before tagging `v0.27.0`):**
-  - Interleaved A/B Cascade Lake timing for `P1.1` (`HG002` `107.4M` PE `<= -4.0%` user CPU) and `P1.2` (`sr_full10m_vcf` wall `<= 2:35`, `RSS <= 10.8 GiB`).
-  - `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`) PASS indel gate (`TP >= 4,926`, `FP <= 1,485`) and 3-BED `hap.py` ([`scripts/cluster/v027_happy_3bed.sh`](../../scripts/cluster/v027_happy_3bed.sh)) on `HG002` PE / Kinnex / dRNA.
-  - Held-out `HG001/NA12878` dRNA `150k` gate (`SNP prec >= 0.60`, `TP >= 226`, `indel FP <= 95`, `>= +5 pp` over both no-QUAL and shuffled-QUAL controls), full `7.01M` `HG002` dRNA (`F1 >= 0.35`, `indel FP <= 350`, `RSS <= 13.0 GiB`), `HG002` Kinnex non-regression, and `SG-NEx` (`K562`/`Hct116`).
-  - 100-sample GRCh38 `splice-screen --gene-panel` overhead (`<= +3%` RSS/wall), `--out-sj` vs `STAR` Spearman/ingest check, and `#403` exact ONT per-HP-length (`L = 1..=8+`) table + non-CephFS NFS lock stress.
-
----
-
-## `v0.26.0` Baseline Benchmark Report
-
-pulsar `v0.26.0` is `3.3×` to `8.8×` faster and uses `1.75×` to `2.54×` less peak RAM than two-stage `STAR` or `minimap2 + bcftools` pipelines on full-depth `GIAB HG002` human RNA-seq datasets, while delivering higher SNP precision on PacBio Kinnex (`96.6%` at `DP >= 15`, F1 `0.904`) and `58×` lower phasing switch error (`0.03%`). On low-depth sites (`DP >= 4`) and noisy ONT direct RNA, default inline calling trades recall for speed and precision; use `--call-preset sensitive` or run an external caller on pulsar's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is required.
-
-- **Hardware:** `slurm-hpc` Intel Xeon Cascadelake compute nodes (`-C cascadelake`, `16` threads unless noted).
-- **Evaluated Release Build:** pulsar `v0.26.0` (`65784e3`, `NON_EVAL_ZMM = 0`, `869` passed / `0` failed / `3` ignored workspace tests with `PULSAR_REQUIRE_DATA=1`, `63/63` golden gate PASS with `1T == 4T`), compared against `v0.25.0` (`2ed7652`) and intermediate `v0.26` development snapshot `63d11b9`.
+- **Hardware:** Intel Xeon Cascade Lake cluster compute nodes (`16` threads unless noted).
+- **Evaluated Release Build:** pulsar `v0.26.0` (`65784e3`, `869` passed / `0` failed / `3` ignored workspace tests with `PULSAR_REQUIRE_DATA=1`, `63/63` golden gate PASS with `1T == 4T`), compared against `v0.25.0` (`2ed7652`) and intermediate `v0.26` development snapshot `63d11b9`.
 - **Simulator & Scorer:** [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim) `v0.2.8` (developed by the same author as pulsar; `seed = 42` for `matched_40k`, fixed `ChaCha8Rng`/`ChaCha20Rng` seeds for adversarial and `SMN1`/`SMN2` cohorts).
-- **External Comparators (`slurm-hpc`):** `STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302`, `bcftools 1.21`, `whatshap`, `R OUTRIDER 1.28.1`, `Bioconductor FRASER 2.6.1`.
+- **External Comparators:** `STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302`, `bcftools 1.21`, `whatshap`, `R OUTRIDER 1.28.1`, `Bioconductor FRASER 2.6.1`.
 
 ---
 
@@ -40,7 +23,7 @@ Datasets: Illumina PE full (`107,373,418` pairs, `13.69 GiB`), PacBio Kinnex FLN
 | **Kinnex `5.00M` — pulsar `63d11b9`** | `12m51s` all-in-one | `12.44 GiB` (`177`) | `4,999,916` (`99.998%`) | `0.981 / 0.299 / 0.458` (`0.383` / `13,801`) | `0.983 / 0.520 / 0.680` (`0.511`) | `0.987 / 0.644 / 0.779` (`0.565`) | `18,382` / `0.34%` (`62` sw) |
 | **Kinnex `5.00M` — `minimap2 + bcftools + whatshap`** | `44m53s` + `45m08s` + `8m27s` = `98m27s` | `22.68 GiB` (`1.82×`) | `4,999,142` (`99.98%`) (`96.1%/98.2%`) | `0.748 / 0.839 / 0.791` (`0.418`, `48,202` SNP FP) | `0.781 / 0.928 / 0.848` (`0.489`) | `0.797 / 0.961 / 0.871` (`0.512`, `12,068` SNP FP) | `37,676` / `1.74%` (`657` sw) |
 | **PE `107.4M` — pulsar `v0.26.0` (`65784e3`)** | **`34m53s` all-in-one** (**`3.3×` faster**) | **`12.53 GiB`** (`21`) | **`207.8M` (`96.76%`)** (`97.6%/99.8%`) | **`0.551` / `0.430` / `0.483`** (**`0.281`**) | **`0.551 / 0.711 / 0.621`** (**`0.357`**) | **`0.642 / 0.878 / 0.742`** (`0.433`) | — |
-| **PE `107.4M` — `STAR + bcftools`** | `29m05s` + `85m35s` = `114m40s` | `31.78 GiB` (`2.54×`) | `201.6M` (`93.86%`) | `0.516 / 0.475 / 0.494` (`0.270`) | `0.592 / 0.622 / 0.607` (`0.351`) | *(evaluating)* | — |
+| **PE `107.4M` — `STAR + bcftools`** | `29m05s` + `85m35s` = `114m40s` | `31.78 GiB` (`2.54×`) | `201.6M` (`93.86%`) | `0.516 / 0.475 / 0.494` (`0.270`) | `0.592 / 0.622 / 0.607` (`0.351`) | *(not measured)* | — |
 | **ONT dRNA `7.01M` — pulsar `v0.26.0` (`65784e3`)** | **`9m27s` all-in-one** (**`4.7×` faster**) | **`12.53 GiB`** (`20`) | **`2,533,886` (`36.13%`)** (`97.8%/99.1%`) | `0.258 / 0.170 / 0.205` (**`314` INDEL FP, `-98.5%`**) | `0.262 / 0.245 / 0.253` (`0.026` / `234` FP) | `0.251 / 0.287 / 0.268` (**`61` INDEL FP, `-99.0%`**) | **`275` / `0.36%`** (`1` sw) |
 | **ONT dRNA `7.01M` — pulsar `63d11b9`** | `8m50s` all-in-one | `12.53 GiB` (`176`) | `2,533,886` (`36.13%`) | `0.417 / 0.103 / 0.165` (`20,839` INDEL FP) | `0.421 / 0.149 / 0.221` (`14,702` FP) | `0.425 / 0.190 / 0.263` (`6,356` FP) | `247` / `0.40%` (`1` sw) |
 | **ONT dRNA `7.01M` — `minimap2 + bcftools + whatshap`** | `19m19s` + `23m15s` + `2m08s` = `44m42s` | `21.97 GiB` (`1.75×`) | `2,483,101` (`35.40%`) (`96.6%/99.5%`) | `0.404 / 0.316 / 0.355` (`2,136` INDEL FP) | `0.396 / 0.384 / 0.390` (`0.016` / `1,463` FP) | `0.382 / 0.430 / 0.404` (`880` INDEL FP) | `430` / `1.16%` (`5` sw) |

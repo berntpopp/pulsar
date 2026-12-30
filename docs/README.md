@@ -1,43 +1,49 @@
-# pulsar Documentation
+# pulsar documentation
 
-Guides, benchmarks, and known limits for pulsar. For installation and a 3-command quick start, see [`README.md`](../README.md).
+pulsar aligns short and long RNA-seq reads and screens cohorts for splicing and expression outliers. To install it and run your first sample, start with the [project README](../README.md).
 
-## Usage & CLI
+## Find what you need
 
-- **[CLI & Output Guide](cli-guide.md)** — `index`, `align`, `.pidx` v3 indexes, coordinate-sorted BAM/BAI, strandedness, gene/exon quantification, ASE, RNA fusions, `splice-screen`, `outrider`, layered config, and exit codes.
+| I want to… | Read |
+|---|---|
+| Install pulsar and run a sample | [Project README](../README.md) |
+| Look up an option, output column, or exit code | [CLI and output guide](cli-guide.md) |
+| Check whether pulsar suits my data | [Known limits](known-limits.md) |
+| Compare speed, memory, and accuracy | [Benchmark report](benchmarks/current-release.md) |
+| Understand why results differ from another tool or release | [Intended divergences](intended-divergences.md) |
 
-## Benchmarks & Validation
+## Use pulsar
 
-- **[Current Release Benchmark Report](benchmarks/current-release.md)** — `slurm-hpc` Cascadelake runtime, peak RSS, simulated [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim) accuracy, and head-to-head real human (`GIAB HG002`, held-out `HG001`, `SG-NEx`) comparator tables (`STAR`, `HISAT2`, `minimap2`, `bcftools`, `whatshap`, `OUTRIDER`).
-- **[Golden Gate & Comparator Architecture](golden-gate-and-comparators.md)** — Tier 0 offline CI golden gate, Tier 1 `(OUTPUT-CHANGING)` PR admission contract, Tier 2 21-cell cluster gate, and standardized benchmark schema.
-- **[Historical Verification Ledger (`results/SUMMARY.md`)](../results/SUMMARY.md)** — `H1`–`H9` and release verification reports.
-- **[Pre-Registered Hypotheses (`experiments/HYPOTHESES.md`)](../experiments/HYPOTHESES.md)** — falsifiable performance and accuracy thresholds and comparator configurations.
-- **[Dataset Manifest (`data_manifest.toml`)](../data_manifest.toml)** — SHA-256-pinned public datasets and upstream licenses.
+- **[CLI and output guide](cli-guide.md):** `index`, `align`, `splice-screen`, and `outrider`, including BAM output, library strandedness, gene and exon counts, allele-specific expression, fusions, configuration, and exit codes. The guide follows the `main` branch.
+- **[Known limits](known-limits.md):** unsupported inputs, edge cases, and situations where results need extra care.
+- **[Intended divergences](intended-divergences.md):** deliberate output changes between releases and differences from other tools.
 
-## Correctness & Scope
+## Check the evidence
 
-- **[Intended Divergences](intended-divergences.md)** — dated ledger of deliberate output changes across releases and baseline differences vs reference tools.
-- **[Known Limits](known-limits.md)** — current restrictions, edge cases, and calibrated failure modes.
+- **[Benchmark report](benchmarks/current-release.md):** runtime, peak memory, and accuracy on Intel Xeon Cascade Lake cluster nodes. It covers real human data (GIAB HG002, held-out HG001, and SG-NEx) and data simulated with [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim). Comparators include `STAR`, `HISAT2`, `minimap2`, `bcftools`, `whatshap`, and `OUTRIDER`.
+- **[Regression tests and comparators](golden-gate-and-comparators.md):** the checks run on each change and before a release, and the benchmark format.
+- **[Results summary](../results/SUMMARY.md):** results from the current and earlier releases.
+- **[Hypotheses](../experiments/HYPOTHESES.md):** performance and accuracy targets set before testing.
+- **[Dataset manifest](../data_manifest.toml):** sources, SHA-256 checksums, and licenses of the public datasets.
 
-## Development & Governance
+## Develop pulsar
 
-- **[Architecture Blueprint (`ARCHITECTURE.md`)](../ARCHITECTURE.md)** — hardware-calibrated 5-pillar design and mathematical specifications.
-- **[Contributing (`CONTRIBUTING.md`)](../CONTRIBUTING.md)** — clean-room rule, quality gates, and `(OUTPUT-CHANGING)` workflow.
-- **[Agent & Safety Rules (`AGENTS.md`)](../AGENTS.md)** — workspace rules and budgets.
-- **[Status Ledger (`STATUS.md`)](../STATUS.md)** — workstream tracking and audit history.
-- **[Code of Conduct (`CODE_OF_CONDUCT.md`)](../CODE_OF_CONDUCT.md)** & **[Security Policy (`SECURITY.md`)](../SECURITY.md)** — community standards and private vulnerability disclosure.
-- **[License (`LICENSE`)](../LICENSE)** — MIT License.
+- **[Contributing](../CONTRIBUTING.md):** the clean-room rule, quality checks, and how to declare a change to output.
+- **[Architecture](../ARCHITECTURE.md):** design, algorithms, and mathematical specifications.
+- **[Repository rules](../AGENTS.md):** coding, testing, and safety rules for contributors and coding agents.
+- **[Changelog](../CHANGELOG.md):** release history.
+- **[Code of conduct](../CODE_OF_CONDUCT.md)** and **[security policy](../SECURITY.md):** community standards and private vulnerability reporting.
+- **[License](../LICENSE):** MIT.
 
-### Workspace Crate DAG & Safety Discipline
+### Code layout
 
-```text
-pulsar-core  (pure, sync, zero filesystem I/O: seq, index, realign, splicing, aligner, aligner_long, phasing)
-    ▲
-pulsar-io    (streaming FASTA/FASTQ.gz/GTF/VCF.gz/BAM, parallel BGZF merge, HugePages/.pidx, atomic outputs, GA4GH headers)
-    ▲
-pulsar-eval  (H1–H4 microbenchmarks, real-data evaluators, cohort/fusion/phasing harnesses)
-    ▲
-pulsar-cli   (`pulsar` binary: `index`, `align`, `splice-screen`, `outrider`, `smoke`, `bench`, `ga4gh-header`)
-```
+The workspace has four crates. Each depends only on crates above it in this table.
 
-`unsafe_code = "deny"` is enforced workspace-wide via [`Cargo.toml`](../Cargo.toml). Explicit `#[allow(unsafe_code, reason = "...")]` opt-ins exist strictly in isolated SIMD (`index_simd.rs`, `aligner_long_nw_simd.rs`, and benchmark-only `pulsar-eval/src/kernels/{probe,tier0,myers}_simd.rs`), Linux HugePage/mmap (`hugepage.rs`), and POSIX signal cleanup (`signal_cleanup.rs`) modules, each with per-block `// SAFETY:` proofs and scalar parity tests for every SIMD kernel.
+| Crate | Purpose |
+|---|---|
+| `pulsar-core` | Indexing, alignment, splicing, variant calling, phasing, and cohort models; no file access |
+| `pulsar-io` | Reading and writing FASTA, FASTQ, GTF, VCF, BAM, and `.pidx` files |
+| `pulsar-eval` | Benchmarks and comparisons with other tools |
+| `pulsar-cli` | The `pulsar` binary: `index`, `align`, `splice-screen`, `outrider`, `smoke`, `bench`, and `ga4gh-header` |
+
+The workspace denies `unsafe` Rust by default (see [`Cargo.toml`](../Cargo.toml)). Exceptions are limited to SIMD, huge-page and memory-mapping, and signal-cleanup modules. Each `unsafe` block documents why it is safe, and tests compare every SIMD routine with a scalar version.

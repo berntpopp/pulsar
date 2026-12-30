@@ -5,7 +5,7 @@
 # Determinism reruns (tag != align) keep only the SAM sha256.
 #SBATCH -J lr365arm -p short -c 16 --mem=80G -t 4:00:00 --exclude=hpc-node
 set -euo pipefail
-source $SCRATCH/b7/scripts/pulsar/common.sh "$1"
+source ${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/pulsar/common.sh "$1"
 IDX=$B/pulsar_idx/sr_v3_rel21.pidx
 OUT=${2:-$R} TAG=${3:-align}
 s=$(nth_sample "${SLURM_ARRAY_TASK_ID:?}")

@@ -4,10 +4,10 @@
 #   sbatch place.sh <hifi|ont_drna|ont_cdna> <diag outdir (m_rc2)> <outdir>
 #SBATCH -J lr365place -p short -c 16 --mem=80G -t 3:59:00 --exclude=hpc-node
 set -euo pipefail
-W=$SCRATCH/lr365
-B=$SCRATCH/b7
-R=$SCRATCH/regress
-PY=$WORK/miniforge/envs/annotation/bin/python3
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr365
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
+R=${SCRATCH:-/tmp/pulsar-scratch}/regress
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 plat=$1 m=$2 out=$3; mkdir -p "$out"; cd "$out"
 source "$B/cohorts/$plat.env"
 "$PY" -I "$W/place.py" pick "$plat" "$m" "$out"

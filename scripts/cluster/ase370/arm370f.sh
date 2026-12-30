@@ -2,12 +2,12 @@
 # #370 follow-up: b7/analysis/ase/arm370.sh with the binary as a parameter (runs/<TOOL>/sr/<s>/<s>.genes.tsv).
 #   ARM=calls|panel BIN=<tag> sbatch -a 0-99%25 arm370f.sh   (binary $REG/bin/pulsar-<tag>, TOOL=ase370f_<tag>_<ARM>)
 #SBATCH -J ase370f -p short -c 16 --mem=96G -t 4:00:00 --exclude=hpc-node
-#SBATCH -o $SCRATCH/b7/logs/ase370f_%A_%a.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/b7/logs/ase370f_%A_%a.log
 set -euo pipefail
-B=$SCRATCH/b7
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 TOOL=ase370f_${BIN:?}_${ARM:?}
 source "$B/scripts/pulsar/common.sh" sr
-PULSAR=$SCRATCH/regress/bin/pulsar-$BIN
+PULSAR=${SCRATCH:-/tmp/pulsar-scratch}/regress/bin/pulsar-$BIN
 IDX=$B/pulsar_idx/sr_v3_rel21.pidx
 s=$(nth_sample "${SLURM_ARRAY_TASK_ID:?}")
 [[ -n $s ]] || { echo "no sample $SLURM_ARRAY_TASK_ID"; exit 1; }

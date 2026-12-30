@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Compare the outputs of two measure.sh labels (e.g. base = v0.20.0 vs a fix). Usage: sbatch cmp.sh <a> <b>
-#SBATCH -p short -c 8 --mem=24G -t 2:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/cmp_%j.log
+#SBATCH -p short -c 8 --mem=24G -t 2:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/cmp_%j.log
 set -uo pipefail
-M=$SCRATCH/memfix A=$1 B=$2
-export PATH=$WORK/miniforge/envs/b7/bin:$PATH
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix A=$1 B=$2
+export PATH=${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin:$PATH
 for d in 10M full; do
   a=$M/out/$A-$d b=$M/out/$B-$d
   echo "== $d"

@@ -10,7 +10,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-B = Path("$SCRATCH/b7")
+B = Path("${SCRATCH:-/tmp/pulsar-scratch}/b7")
 sys.path.insert(0, str(B / "scripts/score"))
 import b7lib as L  # noqa: E402
 

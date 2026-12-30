@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Byte identity of v0.20.3 vs dense1 (bins $M/bin/pulsar-{v0203,dense1}; inputs in $M/dense/fix from data/raw/{rnasplice_chrx,nanoseq,ensembl_grch38}) on small real fixtures: chrX SR pairs (ERR188383) and chr22
 # ONT dRNA long reads; dense1 is run with its own v3 index, the v0.20.3 (v2) index, and no index.
-#SBATCH -p short -c 8 --mem=24G -t 1:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/fixid_%j.log
+#SBATCH -p short -c 8 --mem=24G -t 1:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/fixid_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
 F=$M/dense/fix W=$M/dense/fixout
-export PATH=$WORK/miniforge/envs/b7/bin:$PATH
+export PATH=${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin:$PATH
 old=$M/bin/pulsar-v0203 new=$M/bin/pulsar-dense1
 rm -rf "$W"; mkdir -p "$W"
 sr=(--fasta "$F/X.fa.gz" --gtf "$F/genes_chrX.gtf")

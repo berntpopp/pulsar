@@ -4,10 +4,10 @@
 # binary and output paths) and its records in file order. Exits 1 on any difference or missing BAM.
 # Long-read labels (prof.sh ont_cdna|hifi): p.vcf, asj.tsv, the SAM bar @PG and b's SAM sidecar digest.
 # Usage: sbatch cmp_exact.sh <label a> <label b> <10M|full|1M|deep|ont_cdna|hifi>
-#SBATCH -p short -c 4 --mem=8G -t 1:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/cmpx_%j.log
+#SBATCH -p short -c 4 --mem=8G -t 1:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/cmpx_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-export PATH=$WORK/miniforge/envs/b7/bin:$PATH
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+export PATH=${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin:$PATH
 a=$M/out/$1-$3 b=$M/out/$2-$3 rc=0
 echo "== $1 vs $2 at $3"
 for f in f.tsv c.tsv ir.tsv dog.tsv v.vcf qc.json p.vcf asj.tsv; do

@@ -3,10 +3,10 @@
 #   sbatch cpu_ab.sh <cohort> <sample> <tag> [tag...]   (tags: $R/bin/pulsar-<tag>; v023final = main)
 #SBATCH -J lr365cpu -p medium -c 16 --exclusive --mem=0 -t 6:00:00 --exclude=hpc-node --constraint=broadwell
 set -euo pipefail
-source $SCRATCH/b7/scripts/pulsar/common.sh "$1"
-R=$SCRATCH/regress
+source ${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/pulsar/common.sh "$1"
+R=${SCRATCH:-/tmp/pulsar-scratch}/regress
 s=$2; shift 2
-o=$SCRATCH/lr365/cpu/$COH.$s; mkdir -p "$o"; cd "$o"
+o=${SCRATCH:-/tmp/pulsar-scratch}/lr365/cpu/$COH.$s; mkdir -p "$o"; cd "$o"
 hostname; grep -m1 "model name" /proc/cpuinfo
 fq=$SIM/$s/R1.fq.gz; [[ -s $fq ]] || fq=$SIM/$s/R1.fq
 [[ -s in.fq ]] || { zcat -f "$fq" || true; } | head -n 1600000 > in.fq

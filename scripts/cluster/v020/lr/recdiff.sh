@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #SBATCH -p short --exclude=hpc-node -c 4 --mem=24G -t 2:00:00
-#SBATCH -o $SCRATCH/v020/lr/logs/%x_%j.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/lr/logs/%x_%j.log
 # recdiff.sh <setup> <sample> <tagA> <tagB>: primary records (QNAME FLAG RNAME POS CIGAR) that differ between
 # align_<tagA>/<sample>.bam and align_<tagB>/<sample>.bam -> lr/recdiff/<setup>.<sample>.<A>_<B>.tsv
 # (columns: qname flag A:chrom:pos:cigar B:chrom:pos:cigar) and a count of A-only CIGARs with `I` right before `N`.
 set -euo pipefail
-L=$SCRATCH/v020/lr; ST=$L/shim/bin/samtools
+L=${SCRATCH:-/tmp/pulsar-scratch}/v020/lr; ST=$L/shim/bin/samtools
 s=$1 x=$2 a=$3 b=$4; O=$L/recdiff && mkdir -p "$O"; T=$O/$s.$x.$a.$b
 for t in "$a" "$b"; do
   "$ST" view -F 0x904 "$L/h7c/$s/align_$t/$x.bam" | awk -F'\t' '{print $1"\t"and($2,0xC0)"\t"$3":"$4":"$6}' | LC_ALL=C sort -S4G -k1,2 >"$T.$t.tmp"

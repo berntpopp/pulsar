@@ -5,13 +5,13 @@
 #SBATCH --mem=64G
 #SBATCH --time=2:00:00
 #SBATCH --exclude=hpc-node
-#SBATCH --output=$SCRATCH/v020/sr/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/sr/logs/%x.%j.log
 # $V/D/run_screen.sh with the binary/align dir as arguments:  sbatch run_screen.sh <bin_tag> <align_tag> <all100|n40|n24p|n24>
 # designs $V/D/designs (make_designs.py, seed 362); scorer $V/D/score_screen.py.
 set -uo pipefail
-V=$SCRATCH/v020; D=$V/D
+V=${SCRATCH:-/tmp/pulsar-scratch}/v020; D=$V/D
 BIN=$V/target-$1-plain/release/pulsar; AL=$V/sr/h7c/align_$2; DES=$3
-PY=$WORK/miniforge/envs/annotation/bin/python3
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 O=$V/sr/screen/$1.$2.$DES && mkdir -p "$V/sr/screen"
 args=()
 while read -r s; do args+=("$s=$AL/$s.fraser.tsv"); done < "$D/designs/$DES.reported.txt"

@@ -11,7 +11,7 @@ k' = round(s * exp(x') - 1) clipped to [0, 10 * max_g k]; numpy PCG64 seeds are 
 import json, os, sys
 import numpy as np
 
-B = "$SCRATCH/b7"
+B = "${SCRATCH:-/tmp/pulsar-scratch}/b7"
 R = B + "/runs/cnt368_rdu/sr"
 GRID_N = [(30, 1), (30, 2), (30, 3), (50, 1), (50, 2), (50, 3), (70, 1), (70, 2), (70, 3)]
 INJ_SEEDS = {0: [1, 2]}  # extra injection seed on the full cohort to see injection noise

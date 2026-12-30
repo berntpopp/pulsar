@@ -3,7 +3,7 @@
 records and the simulator truth.   python3 -I lost.py <old.bam> <new.bam> <sim_sample_dir> <chrom:s0-e0> <out.tsv>
 J = intron [s0, e0) 0-based (truth_junctions.tsv intron_start_0b/intron_end_0b)."""
 import re, subprocess, sys
-SAM = "$WORK/miniforge/envs/freebayes/bin/samtools"
+SAM = "${WORK_ROOT:-$HOME}/miniforge/envs/freebayes/bin/samtools"
 CIG = re.compile(r"(\d+)([MIDNSHP=X])")
 
 def introns(pos0, cigar):

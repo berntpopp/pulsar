@@ -4,8 +4,8 @@
 # $B/runs/<arm>/sr, time logs in $B/logs/time/<arm>/sr. Then the B7 scorer on that arm.
 # Usage (login node): bash b7_arm.sh <arm> <pulsar bin> [index (default: the cohort's sr.pidx)]
 set -euo pipefail
-B=$SCRATCH/b7 P=$SCRATCH/b7/scripts/pulsar
-arm=$1 bin=$2 idx=${3:-} W=$SCRATCH/memfix/scripts/v021/b7_$1
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7 P=${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/pulsar
+arm=$1 bin=$2 idx=${3:-} W=${SCRATCH:-/tmp/pulsar-scratch}/memfix/scripts/v021/b7_$1
 mkdir -p "$W" "$B/logs/pulsar/sr_$arm"
 for f in align.sh cohort.sh; do # same job, binary swapped right after common.sh
   sed "s#^source .*/common.sh \"\$1\"\$#&\nPULSAR=$bin${idx:+\nIDX=$idx}#" "$P/$f" >"$W/$f"

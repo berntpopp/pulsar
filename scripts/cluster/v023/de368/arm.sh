@@ -2,9 +2,9 @@
 # #368 block-ambiguity arm: counts-only SR run (gate 5 reads only genes.tsv -> DESeq2).
 #   BIN=<pulsar> FLAGS="<count flags>" TOOL=<arm> [THR=<threads>] [OUTSUB=<subdir>] sbatch -a <ids> arm.sh sr
 #SBATCH -J de368 -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-node --nice=500
-#SBATCH -o $SCRATCH/b7/analysis/de368/logs/%x_%A_%a.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/b7/analysis/de368/logs/%x_%A_%a.log
 set -euo pipefail
-source $SCRATCH/b7/scripts/pulsar/common.sh "$1"
+source ${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/pulsar/common.sh "$1"
 IDX=$B/pulsar_idx/sr_v3_rel21.pidx
 s=$(nth_sample "${SLURM_ARRAY_TASK_ID:?}")
 [[ -n $s ]] || { echo "no sample $SLURM_ARRAY_TASK_ID"; exit 1; }

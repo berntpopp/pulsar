@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "$SCRATCH/h7c/scripts")
+sys.path.insert(0, "${SCRATCH:-/tmp/pulsar-scratch}/h7c/scripts")
 import h7c_events as ev  # noqa: E402
 
 setup, calls_p = Path(sys.argv[1]), Path(sys.argv[2])

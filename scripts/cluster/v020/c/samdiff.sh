@@ -3,7 +3,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
 #SBATCH --time=1:00:00
-#SBATCH --output=$SCRATCH/v020/C/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/C/logs/%x.%j.log
 # records that differ between two same-input BAMs (deterministic order): sbatch samdiff.sh <a.bam> <b.bam> <out>
-SAM=$WORK/miniforge/envs/freebayes/bin/samtools
+SAM=${WORK_ROOT:-$HOME}/miniforge/envs/freebayes/bin/samtools
 diff <($SAM view "$1" | cut -f1-9) <($SAM view "$2" | cut -f1-9) > "$3"; grep -c '^<' "$3"

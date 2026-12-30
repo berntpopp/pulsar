@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Resource summary of one measure.sh label. Usage: summary.sh <label>
 set -uo pipefail
-M=$SCRATCH/memfix label=$1
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix label=$1
 for d in 10M full; do
   x=$M/out/$label-$d
   printf '%s ' "$label-$d"

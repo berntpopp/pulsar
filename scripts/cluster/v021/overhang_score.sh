@@ -3,14 +3,14 @@
 # `score` (mapping, CIGAR, junction, per-read junction, SNP/indel), `score-junction-counts` with the
 # cohort's FRASER splicing outliers, and overhang_score.py (novel / hidden-isoform junctions, bootstrap CIs).
 # Usage: sbatch overhang_score.sh <label>   (copy this dir to $M/scripts/v021/ first)
-#SBATCH -p short -c 4 --mem=160G -t 3:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/ovhscore_%j.log
+#SBATCH -p short -c 4 --mem=160G -t 3:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/ovhscore_%j.log
 set -euo pipefail
-M=$SCRATCH/memfix
-B=$SCRATCH/b7
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
 S=$B/sim/sr/sim/CTRL_02 C=$B/sim/sr/sim/cohort
 SIM=$B/bin/pulsar-sim-v0.2.2
-PY=$WORK/miniforge/envs/annotation/bin/python3
-export PATH=$WORK/miniforge/envs/b7/bin:$PATH # samtools
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
+export PATH=${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin:$PATH # samtools
 o=$M/out/$1-full
 "$SIM" --version
 "$SIM" score --truth-dir "$S" --sam "$o/x.bam" --vcf "$o/v.vcf" --out "$o/score.json"

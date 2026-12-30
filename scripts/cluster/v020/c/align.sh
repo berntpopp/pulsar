@@ -3,18 +3,18 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=48G
 #SBATCH --time=2:00:00
-#SBATCH --output=$SCRATCH/v020/C/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/C/logs/%x.%j.log
 # Full-sample short-read PE alignment as h7c_align.sh (sr-pe, H7C_ASE=0) runs it, BAM always written.
 #   sbatch align.sh <tag> <sim_dir> <sample> [extra pulsar args, e.g. --learn-single-fragment]
 #   binary: $C/target-<tag>/release/pulsar (tag 'Xon' = binary X + --learn-single-fragment)
 #   out:    $C/aln/<basename sim parent>_<tag>/<sample>.*
 set -euo pipefail
-C=$SCRATCH/v020/C
+C=${SCRATCH:-/tmp/pulsar-scratch}/v020/C
 TAG=${1:?tag} SIM=${2:?sim dir} s=${3:?sample}; shift 3
 B=${TAG%on}; extra=("$@"); [[ $TAG == *on ]] && extra+=(--learn-single-fragment)
 PULSAR=$C/target-$B/release/pulsar
-PIDX=$SCRATCH/h7_cohort/grch38_gencode_v46.primary.lowmem.pidx
-D=$HOME/work/PULSAR/data/raw/h9_large
+PIDX=${SCRATCH:-/tmp/pulsar-scratch}/h7_cohort/grch38_gencode_v46.primary.lowmem.pidx
+D=$HOME/work/pulsar/data/raw/h9_large
 O=$C/aln/$(basename "$(dirname "$SIM")")_$TAG && mkdir -p "$O" && a=$O/$s
 [[ -s $a.genes.tsv ]] && exit 0
 /usr/bin/time -v "$PULSAR" align --fasta "$D/GRCh38.fa" --gtf "$D/gencode.v46.gtf" --index "$PIDX" \

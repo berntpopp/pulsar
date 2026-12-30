@@ -5,7 +5,7 @@
 #SBATCH --mem=8G
 #SBATCH --time=1:00:00
 #SBATCH --exclude=hpc-node
-#SBATCH --output=$SCRATCH/v020/sr/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/sr/logs/%x.%j.log
 # "nz" scoring arm: <dst> = <src> with every *.fraser.tsv reduced to n_split > 0 rows (drops the #359
 # zero-split retention rows, which the pinned pulsar-sim scorer counts as called junctions); other files symlinked.
 #   sbatch make_nz.sh <src_align_dir> <dst_align_dir>

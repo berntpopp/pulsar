@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # cmp_exact.sh of two labels, then the changed BAM records (all fields but SEQ/QUAL, sorted) in both
 # directions and a 40-line sample of them. Usage: sbatch overhang_diff.sh <label a> <label b> <10M|full>
-#SBATCH -p short -c 4 --mem=16G -t 2:00:00 --exclude=hpc-node -o $SCRATCH/memfix/logs/ovhdiff_%j.log
+#SBATCH -p short -c 4 --mem=16G -t 2:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/memfix/logs/ovhdiff_%j.log
 set -uo pipefail
-M=$SCRATCH/memfix
-export PATH=$WORK/miniforge/envs/b7/bin:$PATH LC_ALL=C
+M=${SCRATCH:-/tmp/pulsar-scratch}/memfix
+export PATH=${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin:$PATH LC_ALL=C
 bash "$M/scripts/v021/cmp_exact.sh" "$1" "$2" "$3"
 a=$M/out/$1-$3 b=$M/out/$2-$3 t=$M/out/$2-$3/diff
 mkdir -p "$t"

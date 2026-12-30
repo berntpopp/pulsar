@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a new capability, output format, or improvement for pulsar
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What biological or workflow need does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI interface, output format, or algorithmic behavior you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: References or validation oracle
+      description: Published method, specification, or public benchmark dataset if applicable.

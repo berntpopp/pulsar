@@ -2,10 +2,10 @@
 # #367 automatic q (no --latent-q): [QD=<qsel dir>] sbatch --array=0-9 run_auto.sh <bin tag>
 # Task id = cohort id (prep.py); real counts. Writes c<id>/auto.tsv, .latent_q.tsv, .time, .log.
 #SBATCH -J qauto367 -p short -c 8 --mem=16G -t 1:00:00 --exclude=hpc-node
-#SBATCH -o $SCRATCH/b7/analysis/outrider_q/qsel/logs/auto_%A_%a.log
+#SBATCH -o ${SCRATCH:-/tmp/pulsar-scratch}/b7/analysis/outrider_q/qsel/logs/auto_%A_%a.log
 set -euo pipefail
-B=$SCRATCH/b7
-P=$SCRATCH/memfix/bin/pulsar-${1:?}
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
+P=${SCRATCH:-/tmp/pulsar-scratch}/memfix/bin/pulsar-${1:?}
 c=$SLURM_ARRAY_TASK_ID; D=${QD:-$B/analysis/outrider_q/qsel}/c$c; R=$B/runs/cnt368_rdu/sr
 ge=(); while read -r s; do ge+=("$s=$R/$s/$s.genes.tsv"); done < "$D/samples.txt"
 export RAYON_NUM_THREADS=8

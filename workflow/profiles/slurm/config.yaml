@@ -1,9 +1,9 @@
-# Snakemake BIH SLURM cluster profile (Issues #9, #18)
+# Snakemake SLURM cluster profile template
 executor: slurm
 jobs: 16
 sdm:
   - apptainer
-apptainer-args: "--cleanenv -B $DATA_ROOT"
+apptainer-args: "--cleanenv -B ${DATA_DIR:-/path/to/data}"
 default-resources:
   slurm_partition: "medium"
   runtime: 240

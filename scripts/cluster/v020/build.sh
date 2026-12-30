@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build pulsar-cli from $V/src/<tag>.tar (git archive). Usage: sbatch build.sh <tag> [plain|v3]
-#SBATCH -p short -c 16 --mem=32G -t 1:00:00 --exclude=hpc-node -o $SCRATCH/v020/logs/build_%x_%j.log
+#SBATCH -p short -c 16 --mem=32G -t 1:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/logs/build_%x_%j.log
 set -euo pipefail
-V=$SCRATCH/v020
+V=${SCRATCH:-/tmp/pulsar-scratch}/v020
 tag=$1; flav=${2:-plain}
 src=$V/src/$tag-$flav; rm -rf "$src"; mkdir -p "$src"
 tar -xmf "$V/src/$tag.tar" -C "$src"   # -m: fresh mtimes, scratch purge goes by mtime

@@ -2,7 +2,7 @@
 # sbatch build_abl.sh <tag>: $W/src/<tag>.tar (git archive) -> $W/bin/pulsar-<tag>
 #SBATCH -J lr365build -p short -c 16 --mem=32G -t 1:00:00 --exclude=hpc-node
 set -euo pipefail
-W=$SCRATCH/lr365 t=${1:?tag}
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr365 t=${1:?tag}
 rm -rf "$W/src/$t"; mkdir -p "$W/src/$t"
 tar -xmf "$W/src/$t.tar" -C "$W/src/$t"
 export PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=$W/target-diag

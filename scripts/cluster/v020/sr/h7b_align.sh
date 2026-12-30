@@ -5,15 +5,15 @@
 #SBATCH --mem=48G
 #SBATCH --time=2:00:00
 #SBATCH --exclude=hpc-node
-#SBATCH --output=$SCRATCH/v020/sr/logs/%x.%A_%a.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/sr/logs/%x.%A_%a.log
 # H7b (24 samples) as pulsar-sim h7_cohort_benchmark.sh runs pulsar; BAM for CTRL_01 + CASE_01..04.
 #   sbatch -a 0-23 h7b_align.sh <arm>   arm = <tag>[on]; binary $V/target-<tag>-plain; 'on' adds --learn-single-fragment
 set -euo pipefail
-V=$SCRATCH/v020; SIM=$SCRATCH/h7b/sim
+V=${SCRATCH:-/tmp/pulsar-scratch}/v020; SIM=${SCRATCH:-/tmp/pulsar-scratch}/h7b/sim
 ARM=${1:?arm}; B=${ARM%on}; extra=(); [[ $ARM == *on ]] && extra=(--learn-single-fragment)
 PULSAR=$V/target-$B-plain/release/pulsar
-PIDX=$SCRATCH/h7_cohort/grch38_gencode_v46.primary.lowmem.pidx
-D=$HOME/work/PULSAR/data/raw/h9_large
+PIDX=${SCRATCH:-/tmp/pulsar-scratch}/h7_cohort/grch38_gencode_v46.primary.lowmem.pidx
+D=$HOME/work/pulsar/data/raw/h9_large
 s=$(tail -n +2 "$SIM/cohort/samples.tsv" | cut -f1 | sed -n "$((SLURM_ARRAY_TASK_ID + 1))p")
 O=$V/sr/h7b/$ARM && mkdir -p "$O" && a=$O/$s
 [[ -s $a.qc.json ]] && exit 0

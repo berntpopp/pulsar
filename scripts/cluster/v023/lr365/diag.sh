@@ -2,9 +2,9 @@
 # #365 measure-first. sbatch diag.sh <plat> <cache_dir> <outdir>   (needs $W/bin/lr_seed_diag)
 #SBATCH -J lr365diag -p short -c 16 --mem=64G -t 3:59:00 --exclude=hpc-node
 set -euo pipefail
-W=$SCRATCH/lr365
-B=$SCRATCH/b7
-PY=$WORK/miniforge/envs/annotation/bin/python3
+W=${SCRATCH:-/tmp/pulsar-scratch}/lr365
+B=${SCRATCH:-/tmp/pulsar-scratch}/b7
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 plat=$1 cache=$2 out=$3; mkdir -p "$out"
 source "$B/cohorts/$plat.env"
 [[ -s $out/$plat.reads.tsv ]] || "$PY" -I "$W/missed.py" select "$plat" "$cache" "$out"

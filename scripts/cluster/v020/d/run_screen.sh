@@ -4,13 +4,13 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --time=2:00:00
-#SBATCH --output=$SCRATCH/v020/D/logs/%x.%j.log
+#SBATCH --output=${SCRATCH:-/tmp/pulsar-scratch}/v020/D/logs/%x.%j.log
 # One splice-screen run on H7c: sbatch run_screen.sh <bin_tag> <align_tag> <design>
 #   design = all100 | n40 | n24p (24 reported + 76 panel) | n24 (no panel: must fail)
 # Sample lists: $D/designs/<design>.{reported,panel}.txt (make_designs.py, seed 362).
 set -uo pipefail
-D=$SCRATCH/v020/D; BIN=$D/target-$1/release/pulsar; AL=$D/h7c/align_$2; DES=$3
-PY=$WORK/miniforge/envs/annotation/bin/python3
+D=${SCRATCH:-/tmp/pulsar-scratch}/v020/D; BIN=$D/target-$1/release/pulsar; AL=$D/h7c/align_$2; DES=$3
+PY=${WORK_ROOT:-$HOME}/miniforge/envs/annotation/bin/python3
 O=$D/out/$1.$2.$DES && mkdir -p "$D/out"
 args=()
 while read -r s; do args+=("$s=$AL/$s.fraser.tsv"); done < "$D/designs/$DES.reported.txt"

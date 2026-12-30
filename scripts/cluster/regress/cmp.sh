@@ -11,8 +11,8 @@
 #SBATCH -p short -c 4 --mem=8G -t 2:00:00 --exclude=hpc-node,hpc-node
 set -uo pipefail
 shopt -s extglob
-R=${PULSAR_REGRESS_OUT:-$SCRATCH/regress}
-export PATH=${PULSAR_REGRESS_BIN:-$WORK/miniforge/envs/b7/bin}:$PATH
+R=${PULSAR_REGRESS_OUT:-${SCRATCH:-/tmp/pulsar-scratch}/regress}
+export PATH=${PULSAR_REGRESS_BIN:-${WORK_ROOT:-$HOME}/miniforge/envs/b7/bin}:$PATH
 here=${RG_SCRIPTS:?set by run.sh} # sbatch runs a spooled copy of this script, so not dirname $0
 # shellcheck source=cmp_lib.sh
 source "$here/cmp_lib.sh" || exit 127

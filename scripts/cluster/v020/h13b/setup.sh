@@ -3,11 +3,11 @@
 # Reuses pulsar-sim 8d3135f scripts/cluster/simbench.sh unchanged, rooted at $H/sb (SB_OUT), with
 # envs from the work miniforge. Stages (sbatch setup.sh <stage>):
 #   envs | rsem_src | build_sim | fetch | rsem_ref | salmon | rsem_calc | sqsim | flux_genome | index <pulsar>
-#SBATCH -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-node -o $SCRATCH/v020/h13b/logs/setup_%x_%j.log
+#SBATCH -p short -c 16 --mem=64G -t 4:00:00 --exclude=hpc-node -o ${SCRATCH:-/tmp/pulsar-scratch}/v020/h13b/logs/setup_%x_%j.log
 set -euo pipefail
-SCR=$SCRATCH
-H=$SCR/v020/h13b B=$H/sb MF=$WORK/miniforge
-FA=$HOME/work/PULSAR/data/raw/h9_large/GRCh38.fa GTF=$SCR/competitor_bench/index/gencode.fa_contigs.gtf
+SCR=${SCRATCH:-/tmp/pulsar-scratch}
+H=$SCR/v020/h13b B=$H/sb MF=${WORK_ROOT:-$HOME}/miniforge
+FA=$HOME/work/pulsar/data/raw/h9_large/GRCh38.fa GTF=$SCR/competitor_bench/index/gencode.fa_contigs.gtf
 T=${SLURM_CPUS_PER_TASK:-16}
 export PATH=$B/env/align/bin:$PATH
 case $1 in

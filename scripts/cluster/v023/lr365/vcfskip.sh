@@ -5,10 +5,10 @@
 #   sbatch vcfskip.sh <cohort> <sample> <diag tag>
 #SBATCH -J lr365vcf -p short -c 16 --mem=80G -t 4:00:00 --exclude=hpc-node
 set -euo pipefail
-source $SCRATCH/b7/scripts/pulsar/common.sh "$1"
-R=$SCRATCH/regress
+source ${SCRATCH:-/tmp/pulsar-scratch}/b7/scripts/pulsar/common.sh "$1"
+R=${SCRATCH:-/tmp/pulsar-scratch}/regress
 s=$2 bin=$R/bin/pulsar-$3
-o=$SCRATCH/lr365/vcfskip/$COH.$s; mkdir -p "$o"; cd "$o"
+o=${SCRATCH:-/tmp/pulsar-scratch}/lr365/vcfskip/$COH.$s; mkdir -p "$o"; cd "$o"
 fq=$SIM/$s/R1.fq.gz; [[ -s $fq ]] || fq=$SIM/$s/R1.fq
 [[ -s in.fq ]] || { zcat -f "$fq" || true; } | head -n 1600000 > in.fq
 [[ -s vcf.pidx ]] || "$bin" index --fasta "$REF" --gtf "$GTF" --vcf "$SIM/$s/truth_variants.vcf" --threads 16 -o vcf.pidx

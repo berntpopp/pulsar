@@ -223,7 +223,7 @@ def render_h9_md(
         lines.extend([banner, ""])
     lines.extend([
         f"- **Gate Verdict:** `{verdict}`",
-        "- **Scale:** `Full` (`slurm-hpc` SLURM `--exclusive`, 32 threads)",
+        "- **Scale:** `Full` (SLURM `--exclusive`, 32 threads)",
         f"- **Git SHA:** `{git_sha}`",
         f"- **Cluster Node:** `{host}`",
         "- **Command:** `RUSTFLAGS=\"-C target-cpu=native\" cargo run --release -p pulsar-cli -- smoke h9 --out results/raw/H9_large_scale_cohorts.json`",
@@ -343,7 +343,7 @@ def render_all(
         "",
         "> Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (with historical `v0.12.0` rows backfilled from `results/ro-crate-metadata.json`). Never hand-edit.",
         "",
-        "## Current release (`v0.26.0`, `65784e3`) — `slurm-hpc` Cascadelake Verification Summary",
+        "## Current release (`v0.26.0`, `65784e3`) — Intel Xeon Cascade Lake Verification Summary",
         "",
         *CURRENT_RELEASE_LINES,
     ]

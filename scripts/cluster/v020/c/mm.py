@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Per-CIGAR-segment mismatches of truth records vs GRCh38.  python3 -I mm.py <truth.sam>..."""
 import re, subprocess, sys
-SAM = "$WORK/miniforge/envs/freebayes/bin/samtools"
-FA = "$HOME/work/PULSAR/data/raw/h9_large/GRCh38.fa"
+SAM = "${WORK_ROOT:-$HOME}/miniforge/envs/freebayes/bin/samtools"
+FA = "${PULSAR_ROOT:-$PWD}/data/raw/h9_large/GRCh38.fa"
 def ref(c, s, e):
     out = subprocess.run([SAM, "faidx", FA, f"{c}:{s+1}-{e}"], capture_output=True, text=True).stdout
     return "".join(out.split("\n")[1:]).upper()
