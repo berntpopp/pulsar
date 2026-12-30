@@ -105,9 +105,14 @@ pub(crate) fn weighted_edge_linkage_stats(
         w00.saturating_add(w11),
         w01.saturating_add(w10),
     );
-    let denom =
-        f64::from(w10 + w11) * f64::from(w00 + w01) * f64::from(w01 + w11) * f64::from(w00 + w10);
-    let d = f64::from(w11) * f64::from(w00) - f64::from(w10) * f64::from(w01);
+    let (f00, f01, f10, f11) = (
+        f64::from(w00),
+        f64::from(w01),
+        f64::from(w10),
+        f64::from(w11),
+    );
+    let denom = (f10 + f11) * (f00 + f01) * (f01 + f11) * (f00 + f10);
+    let d = f11 * f00 - f10 * f01;
     let r2 = if denom > 0.0 { (d * d) / denom } else { 0.0 };
     let w_disc = w_cis.min(w_trans);
     let w_minor = if w_cis >= w_trans {
@@ -121,7 +126,10 @@ pub(crate) fn weighted_edge_linkage_stats(
     } else {
         n01.min(n10)
     };
-    let ase_skew_ok = r2 >= 0.35 && raw_minor >= 2 && w_disc < w_minor && w_disc * 10 <= w_tot;
+    let ase_skew_ok = r2 >= 0.35
+        && raw_minor >= 2
+        && w_disc < w_minor
+        && u64::from(w_disc) * 10 <= u64::from(w_tot);
     let edge_ok = r2 >= min_edge_r2 || ase_skew_ok;
     let j_uv = i32::try_from(w_cis)
         .unwrap_or(i32::MAX >> 1)

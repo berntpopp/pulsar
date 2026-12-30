@@ -316,18 +316,13 @@ type LongAligned = (
     Option<LongReadQcAccumulator>,
 );
 
-/// Read the long-read FASTQs in chunks, aligning each chunk while the next one is parsed (the
-/// alignment does not depend on the read count; only the phasing thresholds do). Sequences are
-/// 4-bit packed in a flat store (#378); with `--out-sam` ids and qualities go to a spill file (#369).
-fn read_and_align_long(
-    opts: &AlignOpts,
-    index: &VariantSplicedIndex,
-) -> Result<LongAligned, EvalError> {
-    let (mut reads, mut alns) = (FlatSeqStore::new(), Vec::new());
-    let mut qc_acc = opts.out_qc.is_some().then(LongReadQcAccumulator::new);
-    // The spill serves --out-sam, --out-bam, --out-fusions read ids (#364), and ont-drna 2-bit
-    // QUAL-weighted phasing (#420).
-    let is_ont_drna = PulsarPreset::parse(&opts.config.preset) == Some(PulsarPreset::OntDrna);
+fn long_spill_anchor(opts: &AlignOpts) -> Option<&Path> {
+    let is_ont_drna = opts
+        .config
+        .phasing
+        .to_phasing_config_for_preset(&opts.config.preset)
+        .platform
+        == Some(LongReadPlatform::OntDrna);
     let drna_phasing_out = is_ont_drna
         .then(|| {
             opts.out_phased_vcf
@@ -340,12 +335,25 @@ fn read_and_align_long(
                 })
         })
         .flatten();
-    let need_spill = opts
-        .out_sam
+    opts.out_sam
         .as_deref()
         .or(opts.out_bam.as_deref())
         .or(opts.out_fusions.as_deref())
-        .or(drna_phasing_out);
+        .or(drna_phasing_out)
+}
+
+/// Read the long-read FASTQs in chunks, aligning each chunk while the next one is parsed (the
+/// alignment does not depend on the read count; only the phasing thresholds do). Sequences are
+/// 4-bit packed in a flat store (#378); with `--out-sam` ids and qualities go to a spill file (#369).
+fn read_and_align_long(
+    opts: &AlignOpts,
+    index: &VariantSplicedIndex,
+) -> Result<LongAligned, EvalError> {
+    let (mut reads, mut alns) = (FlatSeqStore::new(), Vec::new());
+    let mut qc_acc = opts.out_qc.is_some().then(LongReadQcAccumulator::new);
+    // The spill serves --out-sam, --out-bam, --out-fusions read ids (#364), and ont-drna 2-bit
+    // QUAL-weighted phasing (#420).
+    let need_spill = long_spill_anchor(opts);
     let spill_err = |e| map_file_err(need_spill.unwrap_or(Path::new("-")), e);
     let mut spill = need_spill
         .map(|out| open_id_qual_spill(out, opts.config.tmp_dir.as_deref()))
