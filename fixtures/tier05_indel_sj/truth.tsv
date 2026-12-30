@@ -1,0 +1,8 @@
+# Provenance: deterministic synthetic Tier-0.5 splice-boundary indel fixture (P3.1 / #421, seed=0x5430350000000421).
+gene	kind	chrom	exon1_end	exon2_start	expect_pass
+G1	DEL_DONOR_2BP_NON3N	chrT05	500	900	1
+G2	DEL_ACC_2BP_NON3N	chrT05	1700	2100	1
+G3	DEL_DONOR_EDGE_4BP	chrT05	2900	3300	0
+G4	INS_ACC_2BP_NON3N	chrT05	4100	4500	0
+G5	DEL_ACC_2BP_3N	chrT05	5300	5700	0
+G6	INS_INTERIOR_4BP	chrT05	6500	6900	1
