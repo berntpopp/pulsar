@@ -31,8 +31,9 @@ mod pairing;
 mod seed_hits;
 use crate::splicing::{
     AlignedSpan, CandidateJunction, Fraser2JaccardRow, HaplotypeTag, OutriggerEventSummary,
-    PackedJunctionKey, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
-    compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, reduce_splice_shards,
+    PackedJunctionKey, RawSjEntry, ReducedSpliceTensor, SpliceStrand, SpliceTensorConfig,
+    SpliceTensorShard, compute_fraser2_jaccard_with_keys, extract_outrigger_se_mxe, extract_raw_sj,
+    reduce_splice_shards,
 };
 use pairing::{is_concordant_pair, place_pair, prune_paralog_novel_junction};
 use seed_hits::{collect_seed_hits, populate_opp_seed_hits};
@@ -137,6 +138,13 @@ impl PairedStreamState {
         st
     }
 
+    /// Enable side-map `max_overhang` tracking and raw `SJ.out.tab` capture (`--out-sj`).
+    pub fn enable_overhang_tracking(&mut self) {
+        for sh in &mut self.0 {
+            sh.enable_overhang_tracking();
+        }
+    }
+
     /// Align `pairs` in parallel and record fragment observations into the streaming summary state.
     pub fn align_and_record_chunk(
         &mut self,
@@ -171,13 +179,20 @@ impl PairedStreamState {
         reads: impl Fn(usize) -> FragmentReads<'a> + Sync,
     ) {
         let min_anchor = cfg.min_splice_anchor;
+        let track_overhang = self
+            .0
+            .first()
+            .is_some_and(SpliceTensorShard::tracks_overhang);
         let quant = self.3.as_ref().map(|(q, _)| q);
         let ctx = (index, quant, cfg);
         let sub_outs: Vec<_> = mates
             .par_chunks(1_024)
             .enumerate()
             .map(|(k, chunk)| {
-                let mut shard = SpliceTensorShard::new(SpliceTensorConfig { min_anchor });
+                let mut shard = SpliceTensorShard::new_with_overhang(
+                    SpliceTensorConfig { min_anchor },
+                    track_overhang,
+                );
                 let mut counts = BatchCounters::default();
                 let loci: Vec<Option<AssignedLocus>> = chunk
                     .iter()
@@ -224,16 +239,33 @@ impl PairedStreamState {
         cfg: &AlignConfig,
         genotyped: &[ShortVcfRecord],
     ) -> (AlignBatchSummary, Vec<GeneQuantRecord>) {
+        let (summary, recs, _) = self.finish_with_gene_quant_and_sj(index, cfg, genotyped);
+        (summary, recs)
+    }
+
+    /// [`Self::finish_with_gene_quant`] plus raw reduced junctions (`Some` when overhang tracking
+    /// was enabled via [`Self::enable_overhang_tracking`]).
+    #[must_use]
+    pub fn finish_with_gene_quant_and_sj(
+        self,
+        index: &VariantSplicedIndex,
+        cfg: &AlignConfig,
+        genotyped: &[ShortVcfRecord],
+    ) -> (
+        AlignBatchSummary,
+        Vec<GeneQuantRecord>,
+        Option<Vec<RawSjEntry>>,
+    ) {
         let Self(shards, mut counters, loci, quant) = self;
         let gene_ase = std::mem::take(&mut counters.ase.genes);
-        let mut summary = finalize_summary(index, loci, (shards, counters), cfg);
+        let (mut summary, raw_sj) = finalize_summary(index, loci, (shards, counters), cfg);
         let recs = quant.map_or_else(Vec::new, |(quant, mut counts)| {
             counts.ase = gene_ase;
             summary.total_fragments = counts.fragments;
             (summary.variant_calls).extend(quant.ase_calls_from_genotyper(index, genotyped));
             quant.quantify_counts(counts, &summary)
         });
-        (summary, recs)
+        (summary, recs, raw_sj)
     }
 }
 
@@ -261,7 +293,7 @@ fn finalize_summary(
     loci: Vec<Option<FragmentLocus>>,
     (shards, counts): (Vec<SpliceTensorShard>, BatchCounters),
     cfg: &AlignConfig,
-) -> AlignBatchSummary {
+) -> (AlignBatchSummary, Option<Vec<RawSjEntry>>) {
     let mut out = AlignBatchSummary {
         total_fragments: loci.len(),
         mapped_fragments: counts.mapped,
@@ -271,7 +303,11 @@ fn finalize_summary(
         loci,
         ..AlignBatchSummary::default()
     };
+    let track_overhang = shards
+        .first()
+        .is_some_and(SpliceTensorShard::tracks_overhang);
     let tensor = reduce_splice_shards(shards);
+    let raw_sj = track_overhang.then(|| extract_raw_sj(&tensor));
     (out.jaccard_rows, out.outrigger_events) = rayon::join(
         || {
             let keys = annotated_intron_keys(index, &tensor);
@@ -283,7 +319,7 @@ fn finalize_summary(
         || extract_outrigger_se_mxe(&tensor, 5_000),
     );
     out.variant_calls = finalize_vcf_variant_calls(&index.chroms, vec![counts.ase.sites]);
-    out
+    (out, raw_sj)
 }
 
 /// GTF introns with no split row in `tensor` under any strand label: zero-split retention

@@ -12,7 +12,7 @@ use pulsar_core::short_vcf::{
     GenotypeCall, ShortReadVcfAccumulator, ShortVcfRecord, append_short_read_vcf_rows,
     short_read_vcf_header,
 };
-use pulsar_core::splicing::Fraser2CohortOutlier;
+use pulsar_core::splicing::{Fraser2CohortOutlier, RawSjEntry, format_sj_out_tab};
 use pulsar_io::error::IoError;
 use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, build_fraser2_records, extract_rg_sample, format_fraser2_tsv,
@@ -143,6 +143,18 @@ pub(super) fn write_monorail_coverage_and_qc(
             .collect();
         let rep = q.finish(&meta, &cov);
         write_text_file(qc_p, &rep.to_pretty_json())?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_sj_out(
+    spec: &CustomGenomeBenchSpec,
+    index: &VariantSplicedIndex,
+    raw_sj: Option<&[RawSjEntry]>,
+) -> Result<(), EvalError> {
+    if let Some(sj_p) = &spec.out_sj {
+        let text = format_sj_out_tab(&index.chroms, raw_sj.unwrap_or(&[]));
+        write_text_file(sj_p, &text)?;
     }
     Ok(())
 }

@@ -21,12 +21,16 @@ pub use crate::splicing_events::{
 pub use crate::stats::{BhPadj, benjamini_hochberg_fdr, exact_beta_binomial_two_sided_p, ln_gamma};
 
 mod junction_acc;
+pub mod overhang;
 #[cfg(test)]
 mod reduce_tests;
+pub mod sj_out;
 #[cfg(test)]
 #[path = "splicing_tests.rs"]
 mod tests;
 pub use junction_acc::JunctionAcc;
+pub use overhang::OverhangMap;
+pub use sj_out::{RawSjEntry, extract_raw_sj, format_sj_out_tab, intron_motif_code, star_strand};
 
 /// Default `FRASER 2.0` Intron Jaccard continuity pseudocount (`c = 0.1`).
 pub const DEFAULT_JACCARD_PSEUDOCOUNT: f64 = 0.1;
@@ -255,6 +259,7 @@ type JunctionEntry = (PackedJunctionKey, JunctionAcc);
 pub struct SpliceTensorShard {
     cfg: SpliceTensorConfig,
     junctions: FxHashMap<PackedJunctionKey, JunctionAcc>,
+    overhangs: OverhangMap,
     /// Unsplit-coverage `+1`/`-1` deltas at eroded span bounds; prefix sums give the coverage.
     deltas: PosSums<i32>,
 }
@@ -265,6 +270,7 @@ impl SpliceTensorShard {
         Self {
             cfg,
             junctions: FxHashMap::default(),
+            overhangs: OverhangMap::new(false),
             deltas: PosSums::default(),
         }
     }
@@ -287,33 +293,7 @@ impl SpliceTensorShard {
         let m_u32 = u32::from(m_u16);
 
         // 1. Validate per-mate overhangs BEFORE fragment-level deduplication.
-        let mut seen_keys = [PackedJunctionKey(0); 16];
-        let mut n_seen = 0usize;
-        let mut seen_spill = Vec::new();
-        // A junction that one mate places uniquely is not ambiguous: look at those mates first.
-        let (unique, multi) = [false, true]
-            .map(|m| junctions.iter().filter(move |j| j.ambiguous == m))
-            .into();
-        for cand in unique.chain(multi) {
-            if cand.left_anchor < m_u16 || cand.right_anchor < m_u16 {
-                continue;
-            }
-            let Some(key) =
-                PackedJunctionKey::new(chrom_id, cand.donor_pos, cand.acceptor_pos, cand.strand)
-            else {
-                continue;
-            };
-            if !seen_keys[..n_seen].contains(&key) && !seen_spill.contains(&key) {
-                *self.junctions.entry(key).or_default() +=
-                    JunctionAcc::hits(1, haplotype, cand.ambiguous);
-                if n_seen < seen_keys.len() {
-                    seen_keys[n_seen] = key;
-                    n_seen += 1;
-                } else {
-                    seen_spill.push(key);
-                }
-            }
-        }
+        self.observe_junctions(chrom_id, haplotype, junctions);
 
         // 2. Erode each exonic block `[s, e)` to `[s + m, e - m + 1)`, union across R1/R2, update 1D delta.
         let erode = |sp: &AlignedSpan| -> Option<(u32, u32)> {
@@ -394,6 +374,7 @@ impl SpliceTensorShard {
     /// Merge all of `other` into `self`, moving chromosomes whose deltas `self` lacks.
     fn merge_from(&mut self, other: Self) {
         self.add_junctions(other.junctions);
+        self.overhangs.merge_from(other.overhangs);
         self.deltas.absorb(other.deltas);
     }
 
@@ -415,6 +396,7 @@ impl SpliceTensorShard {
         (part, parts): (u64, u64),
     ) {
         self.add_junctions(jx.iter().copied());
+        self.overhangs.merge_part(&other.overhangs, part, parts);
         self.deltas.merge_part(&other.deltas, part, parts);
     }
 
@@ -434,6 +416,8 @@ impl SpliceTensorShard {
 #[derive(Debug, Default)]
 pub struct ReducedSpliceTensor {
     pub junctions: FxHashMap<PackedJunctionKey, JunctionAcc>,
+    /// Optional per-junction max spliced overhang (populated only when `--out-sj` is active).
+    pub max_overhang: OverhangMap,
     /// Per chromosome, `(pos, coverage from pos on)` at every coverage change, sorted by `pos`.
     cov_steps: Vec<Vec<(u32, i32)>>,
 }
@@ -468,6 +452,7 @@ pub fn reduce_splice_shards(
     let mut junctions = acc.junctions;
     // STAR-like stricter support: novel REF-non-canonical junctions need >= 3 unique split reads.
     junctions.retain(|k, a| k.strand() != SpliceStrand::NonCanonical || a.split >= 3);
+    acc.overhangs.retain_keys(|k| junctions.contains_key(k));
     let cov_steps = (0..acc.deltas.n_chroms())
         .into_par_iter()
         .map(|c| {
@@ -483,6 +468,7 @@ pub fn reduce_splice_shards(
         .collect();
     ReducedSpliceTensor {
         junctions,
+        max_overhang: acc.overhangs,
         cov_steps,
     }
 }

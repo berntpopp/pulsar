@@ -16,7 +16,7 @@ use pulsar_io::error::IoError;
 use rayon::prelude::*;
 
 use super::CustomGenomeBenchSpec;
-use super::outputs::finish_vcf;
+use super::outputs::{finish_vcf, write_sj_out};
 use super::writers::{ChunkWriters, OutputDigests};
 use crate::packed_limit::{RefusedOutputs, has_long_read};
 use crate::real_data::EvalError;
@@ -274,6 +274,38 @@ impl ChunkSink<'_> {
     }
 }
 
+impl<'a> ChunkSink<'a> {
+    fn open(
+        spec: &'a CustomGenomeBenchSpec,
+        (index, snps): (&VariantSplicedIndex, &[IndexSnp]),
+        quant: GeneQuantIndex,
+        vcf_cfg: &ShortVcfConfig,
+        ase_calls: bool,
+    ) -> Result<(Self, Option<ShortReadVcfAccumulator>), EvalError> {
+        let writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
+        let (cov, qc, vcf) = init_stream_accumulators(spec, index, snps, vcf_cfg);
+        let mut stream = PairedStreamState::with_gene_quant(&spec.align_cfg, quant);
+        if spec.out_sj.is_some() {
+            stream.enable_overhang_tracking();
+        }
+        let sink = Self {
+            spec,
+            stream,
+            cov,
+            qc,
+            // Chunk k-2's shards merge into `vcf` while chunk k-1 is recorded and chunk k aligns (the
+            // merge needs no index).
+            vcf_empty: vcf
+                .as_ref()
+                .map(|v| ShortReadVcfAccumulator::with_config(v.config())),
+            fusions: spec.fusions.then(|| SrFusionEvidence::new(index)),
+            writers,
+            limited: RefusedOutputs::of(spec, ase_calls),
+        };
+        Ok((sink, vcf))
+    }
+}
+
 pub(super) fn stream_align_and_write_outputs(
     spec: &CustomGenomeBenchSpec,
     (index, snps): (&mut VariantSplicedIndex, &[IndexSnp]),
@@ -281,22 +313,7 @@ pub(super) fn stream_align_and_write_outputs(
     vcf_cfg: &ShortVcfConfig,
 ) -> Result<StreamOut, EvalError> {
     let ase_calls = ase_from_calls(spec, snps);
-    let writers = ChunkWriters::open(spec, index)?; // before pass 1: a bad -o fails fast
-    let (cov, qc, mut vcf) = init_stream_accumulators(spec, index, snps, vcf_cfg);
-    let mut sink = ChunkSink {
-        spec,
-        stream: PairedStreamState::with_gene_quant(&spec.align_cfg, quant),
-        cov,
-        qc,
-        // Chunk k-2's shards merge into `vcf` while chunk k-1 is recorded and chunk k aligns (the
-        // merge needs no index).
-        vcf_empty: vcf
-            .as_ref()
-            .map(|v| ShortReadVcfAccumulator::with_config(v.config())),
-        fusions: spec.fusions.then(|| SrFusionEvidence::new(index)),
-        writers,
-        limited: RefusedOutputs::of(spec, ase_calls),
-    };
+    let (mut sink, mut vcf) = ChunkSink::open(spec, (index, snps), quant, vcf_cfg, ase_calls)?;
     let pass1_frags = spec
         .two_pass
         .then(|| learn_junctions_first_pass(spec, index, &mut sink))
@@ -340,8 +357,15 @@ pub(super) fn stream_align_and_write_outputs(
         Some(v) => finish_vcf(spec, index, &v, ase_calls)?,
         None => Vec::new(),
     };
-    let quant_out = (sink.stream).finish_with_gene_quant(index, &spec.align_cfg, &genotyped);
-    Ok((quant_out, (sink.cov, sink.qc), digests, sink.fusions))
+    let (summary, q_recs, raw_sj) =
+        (sink.stream).finish_with_gene_quant_and_sj(index, &spec.align_cfg, &genotyped);
+    write_sj_out(spec, index, raw_sj.as_deref())?;
+    Ok((
+        (summary, q_recs),
+        (sink.cov, sink.qc),
+        digests,
+        sink.fusions,
+    ))
 }
 
 #[cfg(test)]

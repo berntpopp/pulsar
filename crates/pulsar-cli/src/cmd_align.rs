@@ -587,4 +587,70 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[test]
+    fn short_align_out_sj_emits_9col_star_tab_and_is_1t_4t_deterministic() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("pulsar_sr_out_sj_{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        let (fa, gtf, fq) = (root.join("ref.fa"), root.join("g.gtf"), root.join("se.fq"));
+        // Exon1 [0..100), Intron1 [100..220) GT..AG (annotated), Exon2 [220..320),
+        // Intron2 [320..440) GT..AG (annotated, unobserved -> must NOT appear in SJ.out.tab),
+        // Exon3 [440..540).
+        let bases = *b"ACGT";
+        let mut seq: Vec<u8> = (0..540usize)
+            .map(|i| bases[(i * 7 + (i >> 4) * 3) & 3])
+            .collect();
+        seq[100] = b'G';
+        seq[101] = b'T';
+        seq[218] = b'A';
+        seq[219] = b'G';
+        seq[320] = b'G';
+        seq[321] = b'T';
+        seq[438] = b'A';
+        seq[439] = b'G';
+        let seq_s = String::from_utf8_lossy(&seq);
+        fs::write(&fa, format!(">chr1\n{seq_s}\n"))?;
+        fs::write(
+            &gtf,
+            "chr1\t.\texon\t1\t100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\t.\texon\t221\t320\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+             chr1\t.\texon\t441\t540\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        )?;
+        // 4 spliced reads spanning Intron1 [100..220) with overhangs 20, 35, 30, 15 (max = 35).
+        let mut fq_txt = String::new();
+        for (idx, (l_ov, r_ov)) in [(20usize, 60usize), (35, 45), (30, 50), (15, 65)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut r = Vec::with_capacity(l_ov + r_ov);
+            r.extend_from_slice(&seq[100 - l_ov..100]);
+            r.extend_from_slice(&seq[220..220 + r_ov]);
+            let r_s = String::from_utf8_lossy(&r);
+            let _ = std::fmt::Write::write_fmt(
+                &mut fq_txt,
+                format_args!("@sj{idx}\n{r_s}\n+\n{}\n", "I".repeat(r.len())),
+            );
+        }
+        fs::write(&fq, fq_txt)?;
+        let run = |threads: usize, name: &str| -> io::Result<String> {
+            let sj_p = root.join(name);
+            let raw = format!(
+                "--fasta {} --gtf {} --single {} -t {threads} --out-sj {}",
+                fa.display(),
+                gtf.display(),
+                fq.display(),
+                sj_p.display(),
+            );
+            let args: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            execute_align(&parse_align_args(&args).map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+            fs::read_to_string(sj_p)
+        };
+        let sj_1t = run(1, "sj_1t.tab")?;
+        let sj_4t = run(4, "sj_4t.tab")?;
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(sj_1t, sj_4t, "1T == 4T determinism on --out-sj");
+        assert_eq!(sj_1t, "chr1\t101\t220\t1\t1\t1\t4\t0\t35\n");
+        Ok(())
+    }
 }
