@@ -8,14 +8,13 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
-## Unreleased (`main`) — SR indel-dip fix, `--gene-panel`, verify `!is_acgt`
+## Release `v0.27.0` — Wave 3 (`--gene-panel`, verify `!is_acgt`; P3.1 & P3.2 reverted)
 
-These changes cause **`0/63` golden diffs** on the Tier-0 manifest (`fixtures/golden/manifest.tsv` unchanged, `1T == 4T`), because the targeted fixes trigger on splice-boundary indel and N-run edge cases not present in the tiny Tier-0 fixtures (a dedicated Tier-0.5 fixture under `fixtures/tier05_indel_sj/` pins the SR indel-dip regression). Full validation details are tracked in [`results/v027_wave3_validation.md`](../results/v027_wave3_validation.md) and [`results/v027_cluster_lr_403.md`](../results/v027_cluster_lr_403.md).
+These changes cause **`0/63` golden diffs** on the Tier-0 manifest (`fixtures/golden/manifest.tsv` unchanged beyond Wave 2 below, `1T == 4T`). Full validation details are tracked in [`results/v027_wave3_validation.md`](../results/v027_wave3_validation.md), [`results/v027_cluster_sr_validation.md`](../results/v027_cluster_sr_validation.md), and [`results/v027_cluster_lr_403.md`](../results/v027_cluster_lr_403.md).
 
-### 1. SR splice-adjacent indel margin & interval `is_near_sj` (`#421`)
-- **Affected outputs:** short-read `--out-vcf` indels within `1–5 bp` of splice junctions (`0/63` Tier-0 golden diffs).
-- **Rationale:** Ablation ([`results/v027_565e887_ablation.md`](../results/v027_565e887_ablation.md)) showed `indel_sj_margin 5 -> 1` admitted insertions at `18.2%` precision (`2 TP / 9 FP`) and allowed multi-base deletions whose right edge touched a splice site to bypass `is_near_sj`. `short_vcf_indel.rs` now restricts `indel_sj_margin = 1` strictly to non-`3n` deletions with `>= 15 bp` GTF junction anchors and `>= 15 bp` clean read flanks, and `is_interval_near_sj` tests the full deletion interval `[g_pos, g_pos + del_len)` against `sp.start`, `sp.end`, `donor_pos`, and `acceptor_pos`.
-- **Measured local delta:** 10M GRCh38 proxy PASS indels `5,034 TP / 1,696 FP` (`0.7480`) `->` `5,029 TP / 1,684 FP` (`0.7491`), `near_sj` precision `0.7027 -> 0.7579` (`+5.52 pp`); `matched_40k` SR `jx_f1_0bp = 0.894410`; Tier-0.5 fails `v0.26.0` / passes; expanded Adv-1 (`288` DELs + `32` INS, `4` held-out seeds) `0 FP / 100% TP`.
+### 1. SR splice-adjacent indel margin & interval `is_near_sj` (`#421`) — **REVERTED (not shipped in `v0.27.0`)**
+- **Status:** **Reverted** (`de9e6bd` and `6beafbf` reverted; short-read splice-adjacent indel calling remains on the `v0.26.0` path).
+- **Rationale for revert:** Although the local 10M GRCh38 proxy showed `+5.52 pp` `near_sj` precision ([`results/v027_565e887_ablation.md`](../results/v027_565e887_ablation.md)), P3.1 (`#421`) **failed** its pre-registered Cascade Lake cluster release gates ([`results/v027_cluster_sr_validation.md`](../results/v027_cluster_sr_validation.md)): on `$PULSAR_GATE` `CTRL_02`, PASS indels reached `4,809 TP / 1,600 FP` (missing `TP >= 4,926` & `FP <= 1,485`), and on `HG002` `107.4M` PE 3-BED `hap.py`, Indel TP regressed by `-1` across all 3 BEDs (`k ∈ {4, 8, 15}`).
 
 ### 2. `ont-drna` 2-bit QUAL-weighted het GQ & MEC phasing (`#420`) — **REVERTED (not shipped in `v0.27`)**
 - **Status:** **Reverted** (`073d4d6` and `ccfe673` reverted; `--long --preset ont-drna` remains on the `v0.26.0` unweighted phasing path).
@@ -50,7 +49,7 @@ Wave 2 refreshes **exact 7** of the `63` golden artifacts in `fixtures/golden/ma
 
 ### 3. Opt-in SR `--out-sj` (`SJ.out.tab`), `--include-zero-genes`, and LR `--out-counts`/`--out-fraser`/`--out-qc` (P2.1, P2.2)
 - **Affected outputs:** Opt-in outputs only (`0` existing golden hashes changed).
-- **Rationale & STAR `SJ.out.tab` divergence:** `--out-sj` emits STAR's 9-column tab-separated junction table (1-based intron coordinates, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi counts, `max_overhang`) directly from pulsar's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest. By design, counts are **fragment-level** (deduplicated mate pairs rather than per-read), and pulsar's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply. Long-read `--out-counts` uses `TPM = CPM`, appends a trailing `protocol` column on LR tables only, and `--out-qc` emits a separate LR QC JSON with `null` for unrun steps.
+- **Rationale & STAR `SJ.out.tab` divergence:** `--out-sj` emits STAR's 9-column tab-separated junction table (1-based intron coordinates, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi counts, `max_overhang`) directly from pulsar's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest. By design, counts are **fragment-level** (deduplicated mate pairs rather than per-read), and pulsar's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply. On `HG002` `107.4M` PE ([`results/v027_cluster_sr_validation.md`](../results/v027_cluster_sr_validation.md)), `--out-sj` achieved `100%` motif and annotation agreement (`286,620 / 286,620`), Spearman `0.9881`, and `99.94%` strand agreement (`176 / 286,620` non-canonical/`AT-AC` strand-convention diffs between GTF strand and `STAR` motif inference). Long-read `--out-counts` uses `TPM = CPM`, appends a trailing `protocol` column on LR tables only, and `--out-qc` emits a separate LR QC JSON with `null` for unrun steps.
 
 ---
 

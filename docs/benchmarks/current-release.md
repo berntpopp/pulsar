@@ -1,8 +1,19 @@
-# pulsar `v0.26.0` Benchmark Report
+# pulsar `v0.27.0` Benchmark Report
 
 [← Documentation index](../README.md)
 
-## Overview
+## `v0.27.0` Verified Cascade Lake Highlights
+
+On exclusive Intel Xeon Gold 6240R (Cascade Lake, `16` threads) A/B runs vs `v0.26.0` ([`results/v027_cluster_sr_validation.md`](../../results/v027_cluster_sr_validation.md), [`results/v027_cluster_lr_403.md`](../../results/v027_cluster_lr_403.md)):
+
+- **P1.1 (`HG002` `107.4M` PE, `3×` interleaved A/B + `perf`):** **`-10.15%` user CPU** (`16,238.34 s -> 14,589.89 s`), **`-17.53%` wall** (`21:13.05 -> 17:29.93`), and **`perf cycles:u -10.30%`** (peak RSS `10.97 GiB`).
+- **P1.2 (`sr_full10m_vcf`, `5×` interleaved A/B):** **`-18.95%` wall** (`2:02.23 -> 1:39.07`) and **`10.58 GiB` peak RSS** (`MaxThr = 24`, unchanged from `v0.26.0`).
+- **`STAR` `--out-sj` interop (`HG002` `107.4M` PE):** **`100%` motif and annotation agreement** (`286,620 / 286,620`), unique-count **Spearman `0.9881`**, and **`99.94%` strand agreement** (`176 / 286,620` non-canonical/`AT-AC` diffs), with `STAR --sjdbFileChrStartEnd` ingest and `1T == 4T` determinism passing.
+- **Reverted experimental changes:** Both P3.1 (`#421`, SR splice-adjacent indel margin: failed `$PULSAR_GATE` `CTRL_02` `4,809 TP / 1,600 FP` vs `>= 4,926 / <= 1,485` and `-1` `HG002` Indel TP across all 3 `hap.py` BEDs) and P3.2 (`#420`, `ont-drna` 2-bit QUAL weighting: failed held-out `HG001` dRNA `150k` and `HG002` `7.01M` dRNA F1) were **reverted** before tagging `v0.27.0`, so `v0.27.0` retains `v0.26.0`'s verified SR/LR calling baselines below.
+
+---
+
+## `v0.26.0` Full Comparator Baseline Overview
 
 pulsar `v0.26.0` is `3.3×` to `8.8×` faster and uses `1.75×` to `2.54×` less peak RAM than two-stage `STAR` or `minimap2 + bcftools` pipelines on full-depth `GIAB HG002` human RNA-seq datasets, while delivering higher SNP precision on PacBio Kinnex (`96.6%` at `DP >= 15`, F1 `0.904`) and `53×` lower phasing switch error (`0.03%`, `8/24,168` vs `657/37,676`). On low-depth sites (`DP >= 4`) and noisy ONT direct RNA, default inline calling trades recall for speed and precision; use `--call-preset sensitive` or run an external caller on pulsar's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is required.
 

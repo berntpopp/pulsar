@@ -15,9 +15,8 @@ pub(crate) const MAX_SR_INDEL_LEN: usize = 15;
 pub(crate) const INDEL_END_MARGIN: usize = 4;
 /// A clip this long has at least 5 bases behind the longest reported insertion.
 const MIN_ALLELE_CLIP: usize = MAX_SR_INDEL_LEN + 5;
-/// Minimum anchor and clean-flank length (bp) on both sides of a GTF junction to relax
-/// `sj_margin` to `1` for non-`3n` deletions (`#407`, `#421`).
-const MIN_ADJ_INDEL_FLANK: u16 = 15;
+/// Minimum anchor (bp) on both sides of a GTF junction to relax `sj_margin` to `1` for non-`3n` indels.
+const MIN_ADJ_INDEL_ANCHOR: u16 = 12;
 /// Minimum soft-clip length (bp) and adjacent margin (bp) for clipped-end SNV tracking (`#407`).
 pub(crate) const CLIP_END_MIN_CLIP: usize = 3;
 pub(crate) const CLIP_END_MARGIN: usize = 8;
@@ -28,29 +27,17 @@ const ADAR_CLUSTER_MIN: usize = 3;
 #[inline]
 pub(crate) fn is_near_sj(
     mate: &MateAlignment,
-    span_ctx: (usize, usize, AlignedSpan),
+    (s_idx, n_spans, sp): (usize, usize, AlignedSpan),
     g_pos: u32,
     margin: u32,
 ) -> bool {
-    is_interval_near_sj(mate, span_ctx, (g_pos, g_pos), margin)
-}
-
-#[inline]
-pub(crate) fn is_interval_near_sj(
-    mate: &MateAlignment,
-    (s_idx, n_spans, sp): (usize, usize, AlignedSpan),
-    (g_pos, g_end): (u32, u32),
-    margin: u32,
-) -> bool {
-    let near = |b: u32| g_pos < b.saturating_add(margin) && g_end.saturating_add(margin) > b;
     margin > 0
         && (n_spans > 1 || mate.junc_cnt > 0)
         && ((s_idx > 0 && g_pos < sp.start.saturating_add(margin))
-            || (s_idx + 1 < n_spans && g_end.saturating_add(margin) > sp.end)
-            || mate
-                .junctions_slice()
-                .iter()
-                .any(|j| near(j.donor_pos) || near(j.acceptor_pos)))
+            || (s_idx + 1 < n_spans && g_pos.saturating_add(margin) > sp.end)
+            || mate.junctions_slice().iter().any(|j| {
+                g_pos.abs_diff(j.donor_pos) < margin || g_pos.abs_diff(j.acceptor_pos) < margin
+            }))
 }
 
 #[inline]
@@ -67,9 +54,11 @@ pub(crate) fn extract_hq_base(
     }
     let phred = if qual.len() == read_len {
         let q = qual[if is_rc { read_len - 1 - r_pos } else { r_pos }];
-        q.saturating_sub(if q >= 33 { 33 } else { 0 })
+        if q >= 33 { q - 33 } else { q }
+    } else if ((oriented.hq_mask[w] >> b) & 1) != 0 {
+        37
     } else {
-        u8::from(((oriented.hq_mask[w] >> b) & 1) != 0) * 37
+        0
     };
     let bits = (((oriented.seq_hi[w] >> b) & 1) << 1) | ((oriented.seq_lo[w] >> b) & 1);
     (phred >= min_base_qual).then_some((bits as u8, phred))
@@ -110,7 +99,10 @@ pub(crate) fn left_normalize_indel(
             alt_a.pop();
         }
         if ref_a.is_empty() || alt_a.is_empty() {
-            pos = pos.checked_sub(1)?;
+            if pos == 0 {
+                return None;
+            }
+            pos -= 1;
             let b = ref_seq.get(pos)?.to_ascii_uppercase();
             if !matches!(b, b'A' | b'C' | b'G' | b'T') {
                 return None;
@@ -125,13 +117,18 @@ pub(crate) fn left_normalize_indel(
     while ref_a.len() - pref >= 2 && alt_a.len() - pref >= 2 && ref_a[pref] == alt_a[pref] {
         pref += 1;
     }
-    ref_a.drain(..pref);
-    alt_a.drain(..pref);
-    pos += pref;
+    if pref > 0 {
+        ref_a.drain(..pref);
+        alt_a.drain(..pref);
+        pos += pref;
+    }
     Some((u32::try_from(pos).ok()?, ref_a, alt_a))
 }
 
-/// Whether a clip shows a haplotype unexplained by any reported indel (`1` in `8` mismatches).
+/// Whether a clip shows a haplotype that no indel of a reported length explains, such as a longer
+/// insertion or deletion. `clip` holds its high-quality bases outwards from the aligned part and
+/// `reference(i)` the reference base `i` places out. Of the bases behind an inserted sequence, 1 in
+/// 8 may mismatch.
 fn is_other_allele<'a>(
     clip: impl ExactSizeIterator<Item = Option<u8>>,
     reference: impl Fn(isize) -> Option<&'a u8>,
@@ -211,33 +208,30 @@ pub(crate) fn extract_mate_indels(
             while ind_idx < n_ind && usize::from(indels[ind_idx].0) < r_pos {
                 ind_idx += 1;
             }
-            let Some(&(ip, delta)) = indels[..n_ind].get(ind_idx) else {
+            if ind_idx >= n_ind {
                 break;
-            };
-            if r_pos == usize::from(ip) {
+            }
+            if r_pos == usize::from(indels[ind_idx].0) {
+                let delta = indels[ind_idx].1;
                 let len = usize::from(delta.unsigned_abs());
                 ind_idx += 1;
                 let at = (s_idx, r_pos, g_pos, delta, r_end);
                 if let Some(key) = readable_indel(chr, mate, (oriented, qual), at, cfg) {
                     out.keys.push(key);
                 } else if len <= MAX_SR_INDEL_LEN {
-                    let del = if delta < 0 {
-                        0
-                    } else {
-                        u32::from(delta.unsigned_abs())
-                    };
-                    out.unresolved.push((g_pos, g_pos + del));
+                    let del = if delta < 0 { 0 } else { delta.unsigned_abs() };
+                    out.unresolved.push((g_pos, g_pos + u32::from(del)));
                 }
                 if delta < 0 {
                     r_pos = (r_pos + len).min(r_end);
                 } else {
                     g_pos = g_pos
-                        .saturating_add(u32::from(delta.unsigned_abs()))
+                        .saturating_add(u32::try_from(len).unwrap_or(0))
                         .min(sp.end);
                 }
                 continue;
             }
-            let step = (usize::from(ip) - r_pos)
+            let step = (usize::from(indels[ind_idx].0) - r_pos)
                 .min((sp.end - g_pos) as usize)
                 .min(r_end - r_pos);
             if step == 0 {
@@ -257,99 +251,62 @@ fn is_annotated_gtf_junc(chr: &IndexedChrom, d: u32, a: u32) -> bool {
         .any(|s| s.1 == a)
 }
 
-fn has_clean_flanks(
-    chr: &IndexedChrom,
-    mate: &MateAlignment,
-    (ori, qual): (&PackedRead2Bit, &[u8]),
-    (s_idx, (orig_r, r_pos), g_pos, g_end, r_end): (usize, (usize, usize), u32, u32, usize),
-    min_bq: u8,
-) -> bool {
-    let fl = usize::from(MIN_ADJ_INDEL_FLANK);
-    let rlen = usize::from(ori.len).min(MAX_PACKED_READ_LEN);
-    let (spans, (indels, n_ind)) = (mate.spans_slice(), mate.indels_u16());
-    let has_other = indels[..n_ind]
-        .iter()
-        .any(|&(p, _)| usize::from(p) != orig_r && usize::from(p).abs_diff(r_pos) < fl);
-    if r_pos < usize::from(mate.r_start) + fl || r_end < r_pos + fl || has_other {
-        return false;
-    }
-    [false, true].into_iter().all(|right| {
-        let (mut s, mut g, mut r) = (s_idx, if right { g_end } else { g_pos }, r_pos);
-        (0..fl).all(|_| {
-            if right && g == spans[s].end {
-                s += 1;
-                let Some(sp) = spans.get(s) else { return false };
-                g = sp.start;
-            } else if !right && g == spans[s].start {
-                let Some(p) = s.checked_sub(1) else {
-                    return false;
-                };
-                (s, g) = (p, spans[p].end);
-            }
-            let (cg, cr) = if right { (g, r) } else { (g - 1, r - 1) };
-            (g, r) = if right { (cg + 1, cr + 1) } else { (cg, cr) };
-            extract_hq_base(ori, qual, (cr, rlen, mate.is_rc), min_bq)
-                .zip(chr.ref_seq.get(cg as usize))
-                .is_some_and(|((b, _), rb)| rb.eq_ignore_ascii_case(&b"ACGT"[usize::from(b)]))
-        })
-    })
-}
-
-/// Relax `sj_margin` to `1` for non-`3n` deletions adjacent to annotated GTF junctions with
-/// `>= 15` bp anchors and clean read flanks (`#407`, `#421`).
+/// Relax `sj_margin` to `1` strictly for non-`3n` indels adjacent to annotated GTF junctions whose
+/// flanking anchors are both `>= 12` bp (`#407`), keeping `default_margin` for `3n` (NAGNAG) indels.
 fn indel_sj_margin(
     chr: &IndexedChrom,
     mate: &MateAlignment,
-    read: (&PackedRead2Bit, &[u8]),
-    (s_idx, r_pair, g_pos, delta, r_end): (usize, (usize, usize), u32, i8, usize),
-    cfg: &ShortVcfConfig,
+    (s_idx, g_pos, len): (usize, u32, usize),
+    default_margin: u32,
 ) -> u32 {
-    let (m, len) = (cfg.sj_margin, usize::from(delta.unsigned_abs()));
-    let (spans, juncs) = (mate.spans_slice(), mate.junctions_slice());
-    if delta <= 0
-        || m <= 1
-        || len.is_multiple_of(3)
-        || juncs.is_empty()
-        || juncs.len() + 1 != spans.len()
-    {
-        return m;
+    if default_margin <= 1 || len.is_multiple_of(3) {
+        return default_margin;
     }
-    let (g_end, min_a) = (
-        g_pos.saturating_add(u32::try_from(len).unwrap_or(0)),
-        u32::from(MIN_ADJ_INDEL_FLANK),
-    );
+    let (spans, juncs) = (mate.spans_slice(), mate.junctions_slice());
+    if juncs.is_empty() || juncs.len() + 1 != spans.len() {
+        return default_margin;
+    }
     let adj_ok = |k: usize| {
-        let (j, l, r) = (&juncs[k], spans[k], spans[k + 1]);
-        j.donor_pos == l.end
-            && j.acceptor_pos == r.start
-            && j.left_anchor.min(j.right_anchor) >= MIN_ADJ_INDEL_FLANK
-            && (l.end - l.start).min(r.end - r.start) >= min_a
+        let (j, l_sp, r_sp) = (&juncs[k], spans[k], spans[k + 1]);
+        let min_a = u32::from(MIN_ADJ_INDEL_ANCHOR);
+        j.donor_pos == l_sp.end
+            && j.acceptor_pos == r_sp.start
+            && j.left_anchor >= MIN_ADJ_INDEL_ANCHOR
+            && j.right_anchor >= MIN_ADJ_INDEL_ANCHOR
+            && l_sp.end.saturating_sub(l_sp.start) >= min_a
+            && r_sp.end.saturating_sub(r_sp.start) >= min_a
             && is_annotated_gtf_junc(chr, j.donor_pos, j.acceptor_pos)
     };
-    let near = |b: u32| g_pos < b.saturating_add(m) && g_end.saturating_add(m) > b;
-    let at = (s_idx, r_pair, g_pos, g_end, r_end);
-    let ok = (s_idx == 0 || g_pos >= spans[s_idx].start.saturating_add(m) || adj_ok(s_idx - 1))
-        && (s_idx + 1 >= spans.len()
-            || g_end.saturating_add(m) <= spans[s_idx].end
-            || adj_ok(s_idx))
-        && juncs
-            .iter()
-            .enumerate()
-            .all(|(k, j)| (!near(j.donor_pos) && !near(j.acceptor_pos)) || adj_ok(k))
-        && has_clean_flanks(chr, mate, read, at, cfg.min_base_qual);
-    if ok { 1 } else { m }
+    let left_ok = s_idx == 0
+        || g_pos >= spans[s_idx].start.saturating_add(default_margin)
+        || adj_ok(s_idx - 1);
+    let right_ok = s_idx + 1 >= spans.len()
+        || g_pos.saturating_add(default_margin) <= spans[s_idx].end
+        || adj_ok(s_idx);
+    let near_ok = juncs.iter().enumerate().all(|(k, j)| {
+        (g_pos.abs_diff(j.donor_pos) >= default_margin
+            && g_pos.abs_diff(j.acceptor_pos) >= default_margin)
+            || adj_ok(k)
+    });
+    if left_ok && right_ok && near_ok {
+        1
+    } else {
+        default_margin
+    }
 }
 
 /// Right-slide an acceptor-boundary deletion across equivalent repeat bases inside `sp` so
 /// `is_near_sj` evaluates the interior position while `left_normalize_indel` keeps the canonical key.
 fn right_slide_acceptor_del(ref_seq: &[u8], sp: AlignedSpan, mut g_pos: u32, len: usize) -> u32 {
-    let del = u32::try_from(len).unwrap_or(u32::MAX);
-    while g_pos.saturating_add(del) < sp.end
-        && ref_seq
-            .get(g_pos as usize)
-            .zip(ref_seq.get(g_pos as usize + len))
-            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-    {
+    while g_pos.saturating_add(u32::try_from(len).unwrap_or(u32::MAX)) < sp.end {
+        let p = g_pos as usize;
+        let same = ref_seq
+            .get(p)
+            .zip(ref_seq.get(p + len))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !same {
+            break;
+        }
         g_pos += 1;
     }
     g_pos
@@ -361,43 +318,29 @@ fn readable_indel(
     chr: &IndexedChrom,
     mate: &MateAlignment,
     read: (&PackedRead2Bit, &[u8]),
-    (s_idx, mut r_pos, mut g_pos, delta, r_end): (usize, usize, u32, i8, usize),
+    (s_idx, r_pos, mut g_pos, delta, r_end): (usize, usize, u32, i8, usize),
     cfg: &ShortVcfConfig,
 ) -> Option<(SrIndelKey, Option<u32>)> {
     let (spans, len) = (mate.spans_slice(), usize::from(delta.unsigned_abs()));
-    let (read_len, sp) = (
-        usize::from(read.0.len).min(MAX_PACKED_READ_LEN),
-        spans.get(s_idx)?,
-    );
+    let read_len = usize::from(read.0.len).min(MAX_PACKED_READ_LEN);
+    let sp = spans.get(s_idx)?;
     if !(1..=MAX_SR_INDEL_LEN).contains(&len) {
         return None;
     }
-    let orig_r = r_pos;
     if s_idx > 0 && g_pos == sp.start && delta > 0 {
-        let new_g = right_slide_acceptor_del(&chr.ref_seq, *sp, g_pos, len);
-        (r_pos, g_pos) = (r_pos + (new_g - g_pos) as usize, new_g);
+        g_pos = right_slide_acceptor_del(&chr.ref_seq, *sp, g_pos, len);
     }
     let near_end = r_pos < usize::from(mate.r_start) + INDEL_END_MARGIN
         || r_pos + if delta < 0 { len } else { 0 } + INDEL_END_MARGIN > r_end;
-    let g_end = g_pos.saturating_add(if delta > 0 {
-        u32::try_from(len).unwrap_or(0)
-    } else {
-        0
-    });
-    let at = (s_idx, (orig_r, r_pos), g_pos, delta, r_end);
-    let margin = indel_sj_margin(chr, mate, read, at, cfg);
-    if near_end || is_interval_near_sj(mate, (s_idx, spans.len(), *sp), (g_pos, g_end), margin) {
+    let margin = indel_sj_margin(chr, mate, (s_idx, g_pos, len), cfg.sj_margin);
+    let near_sj = is_near_sj(mate, (s_idx, spans.len(), *sp), g_pos, margin);
+    if near_end || near_sj {
         return None;
     }
-    let key = build_normalized_mate_indel(
-        chr,
-        mate,
-        read,
-        (r_pos, g_pos, delta, read_len),
-        cfg.min_base_qual,
-    )?;
-    let exon = (s_idx > 0 && sp.start > key.1).then_some(sp.start);
-    Some((key, exon))
+    let gap = (r_pos, g_pos, delta, read_len);
+    let key = build_normalized_mate_indel(chr, mate, read, gap, cfg.min_base_qual)?;
+    let exon_start = (s_idx > 0 && sp.start > key.1).then_some(sp.start);
+    Some((key, exon_start))
 }
 
 fn build_normalized_mate_indel(
@@ -412,19 +355,17 @@ fn build_normalized_mate_indel(
     if !matches!(anchor, b'A' | b'C' | b'G' | b'T') {
         return None;
     }
-    let (len, mut ref_a, mut alt_a) = (
-        usize::from(delta.unsigned_abs()),
-        vec![anchor],
-        vec![anchor],
-    );
+    let len = usize::from(delta.unsigned_abs());
+    let (mut ref_a, mut alt_a) = (vec![anchor], vec![anchor]);
     if delta < 0 {
         for off in 0..len {
-            let (b, _) =
+            let (b_idx, _) =
                 extract_hq_base(oriented, qual, (r_pos + off, read_len, mate.is_rc), min_bq)?;
-            alt_a.push(b"ACGT"[usize::from(b)]);
+            alt_a.push(b"ACGT"[usize::from(b_idx)]);
         }
     } else {
-        for &b in chr.ref_seq.get(g_pos as usize..g_pos as usize + len)? {
+        let del = chr.ref_seq.get(g_pos as usize..g_pos as usize + len)?;
+        for &b in del {
             let up = b.to_ascii_uppercase();
             if !matches!(up, b'A' | b'C' | b'G' | b'T') {
                 return None;
@@ -452,10 +393,9 @@ pub(crate) fn record_pair_indels(
         let carriers = indel_counts.entry(key.clone()).or_default();
         carriers.fragments += 1;
         carriers.in_cluster += u32::from(in_cluster);
-        spans
-            .iter()
-            .filter(|s| s.0 == cid)
-            .for_each(|(_, s)| carriers.add(s, anchor));
+        for (_, s) in spans.iter().filter(|s| s.0 == cid) {
+            carriers.add(s, anchor);
+        }
         carriers.add_exon_start(*exon_start);
     }
 }
@@ -509,12 +449,14 @@ fn collect_called_indel_windows(
     for r in records.iter().filter(|r| {
         !r.ref_allele.is_empty() && r.gt.is_called() && !r.is_low_gq && r.alt_count >= 3
     }) {
-        for alt in std::iter::once(r.alt_allele.as_slice())
-            .chain(r.second_alt.iter().map(|s| s.allele.as_slice()))
-        {
+        let mut push = |alt: &[u8]| {
             let key = (r.chrom_id, r.pos_0b, r.ref_allele.clone(), alt.to_vec());
             let last = crate::short_vcf_span::distinguishing_span(&chr.ref_seq, &key).1;
             indels.push((r.pos_0b, last, r.ref_allele.clone(), alt.to_vec()));
+        };
+        push(&r.alt_allele);
+        if let Some(sa) = &r.second_alt {
+            push(&sa.allele);
         }
     }
     indels
@@ -528,7 +470,10 @@ fn subtract_explained_end_counts(
 ) -> bool {
     let radius = u32::try_from(MAX_SR_INDEL_LEN).unwrap_or(15);
     let mut changed = false;
-    for (b, &ec) in end_c.iter().enumerate().filter(|&(_, &ec)| ec > 0) {
+    for (b, &ec) in end_c.iter().enumerate() {
+        if ec == 0 {
+            continue;
+        }
         let base = b"ACGT"[b];
         let explained = near
             .iter()
@@ -557,16 +502,12 @@ pub(crate) fn filter_indel_shadow_snvs<I, J>(
     I: Iterator<Item = (u32, [u32; 4])>,
     J: Iterator<Item = (u32, [u32; 4])>,
 {
-    let (Some(chr), radius) = (
-        chroms.get(cid),
-        u32::try_from(MAX_SR_INDEL_LEN).unwrap_or(15),
-    ) else {
-        return;
-    };
+    let Some(chr) = chroms.get(cid) else { return };
     let indels = collect_called_indel_windows(chr, records);
     if indels.is_empty() {
         return;
     }
+    let radius = u32::try_from(MAX_SR_INDEL_LEN).unwrap_or(15);
     let max_span = indels.iter().map(|i| i.1 - i.0).max().unwrap_or(0) + radius;
     let mut out = Vec::with_capacity(records.len());
     for rec in records.drain(..) {
@@ -593,7 +534,10 @@ pub(crate) fn filter_indel_shadow_snvs<I, J>(
     *records = out;
 }
 
-/// Annotate APOBEC / ADAR `FILTER=RNA_EDIT` (`#382`) on de novo het SNVs (never targets/indels).
+/// Non-destructively annotate high-specificity APOBEC / ADAR RNA-editing calls (`FILTER=RNA_EDIT`,
+/// `#382`) on de novo heterozygous SNVs on one chromosome. An edited transcript pool leaves unedited
+/// reads, so a homozygous call is a germline SNP. Never flags `--vcf` target sites, indels or
+/// multi-allelic records.
 pub(crate) fn flag_chrom_rna_editing(chr: &IndexedChrom, records: &mut [ShortVcfRecord]) {
     let candidate = |r: &ShortVcfRecord| {
         let snv = r.ref_allele.is_empty() && r.second_alt.is_none();
@@ -609,11 +553,8 @@ pub(crate) fn flag_chrom_rna_editing(chr: &IndexedChrom, records: &mut [ShortVcf
             .filter(|&i| candidate(&records[i]) == Some(adar))
             .collect();
         for run in sites.windows(ADAR_CLUSTER_MIN) {
-            if records[run[ADAR_CLUSTER_MIN - 1]]
-                .pos_0b
-                .abs_diff(records[run[0]].pos_0b)
-                <= ADAR_CLUSTER_WINDOW
-            {
+            let (first, last) = (run[0], run[ADAR_CLUSTER_MIN - 1]);
+            if records[last].pos_0b.abs_diff(records[first].pos_0b) <= ADAR_CLUSTER_WINDOW {
                 for &i in run {
                     records[i].is_rna_edit = true;
                 }
@@ -621,8 +562,10 @@ pub(crate) fn flag_chrom_rna_editing(chr: &IndexedChrom, records: &mut [ShortVcf
         }
     }
     for r in records.iter_mut() {
-        r.is_rna_edit |=
-            candidate(r).is_some_and(|p| is_skewed_canonical_editing_site(&chr.ref_seq, r, p));
+        if candidate(r).is_some_and(|pair| is_skewed_canonical_editing_site(&chr.ref_seq, r, pair))
+        {
+            r.is_rna_edit = true;
+        }
     }
 }
 
@@ -630,13 +573,13 @@ pub(crate) fn flag_chrom_rna_editing(chr: &IndexedChrom, records: &mut [ShortVcf
 /// `T>C` in `CTA`) heterozygous call whose VAF is strongly skewed away from diploid `0.5`
 /// (`BetaBin(n, 0.5, rho=0.005)` two-sided `p < 1e-4`, `n >= 20`).
 fn is_skewed_canonical_editing_site(ref_seq: &[u8], r: &ShortVcfRecord, pair: (u8, u8)) -> bool {
-    let (n, p) = (r.ref_count.saturating_add(r.alt_count), r.pos_0b as usize);
-    if r.gt != GenotypeCall::Het
-        || n < 20
-        || r.alt_count.saturating_mul(10) >= n.saturating_mul(3)
-        || p == 0
-        || p + 1 >= ref_seq.len()
+    let n = r.ref_count.saturating_add(r.alt_count);
+    if r.gt != GenotypeCall::Het || n < 20 || r.alt_count.saturating_mul(10) >= n.saturating_mul(3)
     {
+        return false;
+    }
+    let p = r.pos_0b as usize;
+    if p == 0 || p + 1 >= ref_seq.len() {
         return false;
     }
     let (prev, next) = (
@@ -667,19 +610,21 @@ pub(crate) fn flag_clipped_end_snvs<I>(
         return;
     }
     for rec in records.iter_mut() {
-        let skip = !rec.ref_allele.is_empty()
+        if !rec.ref_allele.is_empty()
             || rec.is_target_site
             || rec.is_rna_edit
             || rec.is_low_gq
-            || matches!(rec.gt, GenotypeCall::HomRef | GenotypeCall::Missing);
-        if skip {
+            || matches!(rec.gt, GenotypeCall::HomRef | GenotypeCall::Missing)
+        {
             continue;
         }
         let pos = rec.pos_0b;
         while clip_it.next_if(|e| e.0 < pos).is_some() {}
         let clip_c = clip_it.next_if(|e| e.0 == pos).map_or([0; 4], |e| e.1);
-        let alt_b = rec.alt_base.to_ascii_uppercase();
-        let Some(alt_i) = b"ACGT".iter().position(|&c| c == alt_b) else {
+        let Some(alt_i) = b"ACGT"
+            .iter()
+            .position(|&c| c == rec.alt_base.to_ascii_uppercase())
+        else {
             continue;
         };
         let clip_alt = clip_c[alt_i].min(rec.alt_count);
@@ -688,9 +633,12 @@ pub(crate) fn flag_clipped_end_snvs<I>(
         }
         let clean_alt = rec.alt_count.saturating_sub(clip_alt);
         let (gt, _, pl) = compute_diploid_genotype_likelihoods(rec.ref_count, clean_alt);
-        rec.is_low_gq = clean_alt < cfg.min_alt_count
-            || matches!(gt, GenotypeCall::HomRef | GenotypeCall::Missing)
-            || pl[0] < cfg.min_gq;
+        let supported = clean_alt >= cfg.min_alt_count
+            && !matches!(gt, GenotypeCall::HomRef | GenotypeCall::Missing)
+            && pl[0] >= cfg.min_gq;
+        if !supported {
+            rec.is_low_gq = true;
+        }
     }
 }
 

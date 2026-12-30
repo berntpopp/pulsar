@@ -7,7 +7,7 @@
 - **Cluster Target (for `CLUSTER_PENDING` release gates):** Intel Xeon Cascade Lake HPC node (`-C cascadelake`, `16` threads, Slurm)
 
 > [!IMPORTANT]
-> **Strict local vs. cluster separation:** Every numeric measurement below was recorded locally on the `AMD Ryzen 9 9950X` workstation unless citing the Cascade Lake HPC cluster reports (Wave 0 `P0.5` Slurm jobs `32946629`/`32946630`; Wave 3 LR/`#403` report [`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md)). Remaining Cascade Lake full-depth human SR (`HG002` `107.4M` PE), `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`), 100-sample `--gene-panel` wall/RSS, and 3-BED `hap.py` gates are marked **`CLUSTER_PENDING`**. **P3.2 (`#420`) failed its Cascade Lake held-out `HG001` dRNA `150k` and `HG002` `7.01M` dRNA gates and was REVERTED** (see [`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md)).
+> **Strict local vs. cluster separation:** Every numeric measurement in §2–§4 below was recorded locally on the `AMD Ryzen 9 9950X` workstation unless citing the Cascade Lake HPC cluster reports (Wave 0 `P0.5` Slurm jobs `32946629`/`32946630`; Wave 3 LR/`#403` report [`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md); Wave 3 SR report [`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md)). On Cascade Lake, **P1.1** (`HG002` `107.4M` PE `-10.15%` user CPU / `-17.53%` wall, `perf cycles:u -10.30%`), **P1.2** (`sr_full10m_vcf` `-18.95%` wall `2:02 -> 1:39`, RSS `10.58 GiB`; `MaxThr = 24` unchanged from `v0.26.0`), and **`STAR` `--out-sj` interop** (`100%` motif/annot agreement, Spearman `0.9881`, `99.94%` strand agreement with `176 / 286,620` non-canonical/`AT-AC` diffs) were verified. Both **P3.1 (`#421`)** (failed `$PULSAR_GATE` `CTRL_02` `4,809/1,600` vs `>= 4,926 / <= 1,485` and `-1` `HG002` Indel TP across all 3 `hap.py` BEDs) and **P3.2 (`#420`)** (failed held-out `HG001` dRNA `150k` and `HG002` `7.01M` dRNA gates) were **REVERTED** before tagging `v0.27.0`. Only the 100-sample `--gene-panel` cluster wall/RSS check remains `CLUSTER_PENDING`.
 
 ---
 
@@ -15,11 +15,11 @@
 
 | Package / Gate | Scope & Commit | Local Measurement (`wave-3`) | Local Status | Cascade Lake Cluster Gate Status |
 |---|---|---|---|---|
-| **P3.1 (`#421`)** | SR `indel_sj_margin` clean-flank DEL restriction + interval `is_near_sj` + Tier-0.5 + Adv-1 (`de9e6bd`) | 10M GRCh38 proxy: PASS indels `5,029 TP / 1,684 FP` (`P = 0.7491`, `near_sj` P `0.7027 -> 0.7579`, `+5.52 pp`); `matched_40k` SR `jx_f1 = 0.894410`; Tier-0.5 fails `v0.26.0` / passes P3.1; Adv-1 `288` DELs + `32` INS (`4` held-out seeds) `0 FP / 100% TP`; `16T == 3T`; `0/63` golden diffs | **PASS (local)** | **`CLUSTER_PENDING`**: `$PULSAR_GATE` `sr_full10m_vcf` (`TP >= 4,926`, `FP <= 1,485`, wall `<= +1%`); `HG002` PE 3-BED `hap.py` |
+| **P3.1 (`#421`)** | SR `indel_sj_margin` clean-flank DEL restriction + interval `is_near_sj` + Tier-0.5 + Adv-1 (`de9e6bd`, `6beafbf` — **REVERTED**) | 10M GRCh38 proxy: PASS indels `5,029 TP / 1,684 FP` (`P = 0.7491`, `near_sj` P `0.7027 -> 0.7579`, `+5.52 pp`); `matched_40k` SR `jx_f1 = 0.894410`; Tier-0.5 fails `v0.26.0` / passes P3.1; Adv-1 `288` DELs + `32` INS (`4` held-out seeds) `0 FP / 100% TP`; `16T == 3T`; `0/63` golden diffs | **PASS (local)** | **FAIL — REVERTED** ([`v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md)): `$PULSAR_GATE` `CTRL_02` `4,809 TP / 1,600 FP` (missed `TP >= 4,926` & `FP <= 1,485`); `HG002` PE 3-BED `hap.py` `-1` Indel TP across all 3 BEDs |
 | **P3.2 (`#420`)** | `ont-drna` 2-bit QUAL-weighted het GQ + MEC phasing (`073d4d6`, `ccfe673` — **REVERTED**) | `HG002` dRNA `75k`: `DP >= 4` SNP `39 TP / 6 FP`, **Prec `0.8667`** (`+9.31 pp` vs baseline `0.7736`, `+5.09 pp` vs Arm 3 `0.8158`, `+16.83 pp` vs Shuffled-QUAL `0.6984`); `DP >= 15` F1 `0.4466` (`>= 0.35`), Indel FP `0`; `15.19 MB` QUAL buf, `0 kB` `VmHWM` delta; `3T == 16T`; `0/63` golden diffs | **PASS (local)** | **FAIL — REVERTED** ([`v027_cluster_lr_403.md`](v027_cluster_lr_403.md)): held-out `HG001` dRNA `150k` `TP 207 < 226`, `+3.36 pp < +5.00 pp` vs Arm 3 (`0.6194`); `HG002` `7.01M` dRNA `DP >= 15` F1 `0.2826 < 0.35`, wall `+5.71% > +5%` |
 | **P3.3 (`I8`)** | `splice-screen --gene-panel <bed>` out-of-sample low-coverage screen (`ed95b82`) | `N = 100` CLI test: planted `k = 12` panel outlier detected in `<out>.panel.tsv`; main `<out>` 100% byte-identical to default; `1T == 16T`; `0/63` golden diffs | **PASS (local)** | **`CLUSTER_PENDING`**: 100-sample GRCh38 `splice-screen --gene-panel` benchmark (`<= +3%` RSS/wall vs default) |
 | **P3.5 (`I2`)** | Backport `!is_acgt` mask to `compute_genomic_diff_words` (`3f36537`) | `ALT2` `C->A` next to `N`/IUPAC run scored `err = 0` matching `diff_dual_chunk`; `9/9` verify/rescue tests PASS; `0/63` golden diffs (`1T == 4T`) | **PASS (local)** | **NONE** (bit-exact on Tier-0; verified on `wave-3`) |
-| **3-BED `hap.py`** | [`scripts/cluster/v027_happy_3bed.sh`](../scripts/cluster/v027_happy_3bed.sh) | Script syntax verified (`bash -n`), 3 fixed denominators + SHA-256 verification implemented | **READY (script)** | **`CLUSTER_PENDING`**: execute on `HG002` PE / Kinnex / dRNA and held-out `HG001` dRNA |
+| **3-BED `hap.py`** | [`scripts/cluster/v027_happy_3bed.sh`](../scripts/cluster/v027_happy_3bed.sh) | Script syntax verified (`bash -n`), 3 fixed denominators + SHA-256 verification implemented | **READY (script)** | **EXECUTED ON `HG002` PE** ([`v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md) §6): all 3 BEDs (`k ∈ {4, 8, 15}`) verified |
 | **`#403` ONT HP table** | Empirical ONT per-HP-length error table | Local `HG002` `75k` `SQK-RNA002` HP-stratified (`HP < 3`, `HP >= 3`, `HP >= 5` × 4-bin QUAL) table committed in [`v027_qual_ablation.md`](v027_qual_ablation.md) §3.2 | **PARTIAL (local)** | **PASS** ([`v027_cluster_lr_403.md`](v027_cluster_lr_403.md) §4.1): full `HP=1..7, >=8` table across `1.36B` aligned bases on `HG002` `7.01M` dRNA |
 | **`#403` NFS lock stress** | Non-CephFS NFSv3/v4 concurrent `PartialFile`/`RetryIo` stress | Local ext4/tmpfs unit tests PASS; no NFS mount available locally | **N/A (local)** | **N/A (NO NFS MOUNT — DOCUMENTED)** ([`v027_cluster_lr_403.md`](v027_cluster_lr_403.md) §4.2): CephFS + local XFS `800`-op `flock`+rename stress PASS (`0` errors) |
 
@@ -27,14 +27,21 @@
 
 ## 2. Package-by-Package Local Validation Details
 
-### 2.1 P3.1 — SR Indel-Dip Fix, Interval `is_near_sj`, Tier-0.5 & Expanded Adv-1 (`#421`, `de9e6bd`)
+### 2.1 P3.1 — SR Indel-Dip Fix, Interval `is_near_sj`, Tier-0.5 & Expanded Adv-1 (`#421`, `de9e6bd` / `6beafbf` — REVERTED)
+
+> [!CAUTION]
+> **REVERTED before `v0.27.0`:** P3.1 (`#421`, commits `de9e6bd` and `6beafbf`) was **reverted** after failing the pre-registered Cascade Lake cluster release gates ([`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md)):
+> 1. **`$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`):** PASS indels reached **`4,809 TP / 1,600 FP`** (`P = 0.7504`), missing the `TP >= 4,926` and `FP <= 1,485` (`P >= 0.768`) gate (`-117` TP / `+115` FP vs `v0.25.0`).
+> 2. **`HG002` `107.4M` PE 3-BED `hap.py`:** Indel TP regressed by **`-1`** across all 3 BEDs (`k ∈ {4, 8, 15}`).
+>
+> Both `fixtures/tier05_indel_sj/`, `tier05_indel_sj_test.rs`, and `adv1_splice_indels.rs` were removed and `short_vcf_indel.rs` / `short_vcf_indel_tests.rs` restored to `v0.26.0` behavior. The local 10M proxy table below is retained strictly as historical experimental record.
 
 Building on the Wave 0 `P0.4` hunk-by-hunk ablation ([`results/v027_565e887_ablation.md`](v027_565e887_ablation.md)), which isolated `100%` of the local proxy's added PASS indel FPs to `H-B1` (`indel_sj_margin 5 -> 1`) and left `H-A` (`aligner_virtual.rs`) untouched:
 
-- **Code changes:**
-  1. `crates/pulsar-core/src/short_vcf_indel.rs` (`696` LOC): restricts `indel_sj_margin = 1` strictly to non-`3n` deletions (`delta > 0`) with `>= 15 bp` GTF junction anchors and `>= 15 bp` mismatch-free, HQ, indel-free read flanks (`MIN_ADJ_INDEL_FLANK = 15`), retaining `sj_margin = 5` for all insertions and short/noisy flanks.
-  2. `is_interval_near_sj`: checks the full deletion interval `[g_pos, g_pos + del_len)` against `sp.start`, `sp.end`, `donor_pos`, and `acceptor_pos` (fixing multi-base deletions whose right edge reaches a splice site).
-- **Local 10M GRCh38 proxy (`/tmp/p04_ablation/grch38_sr10m`, `seed = 42`, `16T`):**
+- **Code changes (reverted):**
+  1. `crates/pulsar-core/src/short_vcf_indel.rs`: restricted `indel_sj_margin = 1` strictly to non-`3n` deletions (`delta > 0`) with `>= 15 bp` GTF junction anchors and `>= 15 bp` mismatch-free, HQ, indel-free read flanks (`MIN_ADJ_INDEL_FLANK = 15`), retaining `sj_margin = 5` for all insertions and short/noisy flanks.
+  2. `is_interval_near_sj`: checked the full deletion interval `[g_pos, g_pos + del_len)` against `sp.start`, `sp.end`, `donor_pos`, and `acceptor_pos`.
+- **Historical local 10M GRCh38 proxy (`seed = 42`, `16T`):**
 
 | Build | PASS Indel TP | PASS Indel FP | PASS Indel Prec | `near_sj` Prec | `dp8` Indel F1 | PASS SNP TP / FP | `matched_40k` SR `jx_f1` | 10M Wall (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -46,7 +53,7 @@ Building on the Wave 0 `P0.4` hunk-by-hunk ablation ([`results/v027_565e887_abla
 - **Tier-0.5 fixture (`fixtures/tier05_indel_sj/`, `49.9 KB < 150 KB`; `crates/pulsar-cli/tests/tier05_indel_sj_test.rs`):** Deterministic indel-rich splice-boundary fixture verified to **fail on `v0.26.0` (`0370efd`)** (leaks `G3` donor-edge 4D `chrT05:2896` and `G4` acceptor-adjacent 2I `chrT05:4501` as `PASS`) and **pass on P3.1** (`1T == 4T`, exact `PASS` calls on `G1`/`G2`/`G6`, `0` leaks on `G3`/`G4`/`G5`).
 - **Expanded Adv-1 (`crates/pulsar-core/tests/adv1_splice_indels.rs`):** `288` stratified deletions (`144` donor / `144` acceptor; `96` `3n` / `192` non-`3n`; `48` short / `72` medium / `168` long across `Edge`/`Adjacent`/`Interior`) + `32` splice-adjacent insertions across `4` held-out `ChaCha8Rng` seeds (`101, 202, 303, 404`): **`0` FP, `100%` TP recall**.
 - **Golden impact:** `0/63` diffs (`63/63` match, `1T == 4T`, subset of Allow-list A).
-- **`CLUSTER_PENDING` (Cascade Lake HPC cluster):** Confirm `PASS` indel `TP >= 4,926` and `FP <= 1,485` (`P >= 0.768`), wall `<= +1%`, `16T == 3T` on `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`), plus `HG002` `107.4M` PE 3-BED `hap.py` non-regression.
+- **Cluster gate verdict ([`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md)):** **FAIL (REVERTED)** — `$PULSAR_GATE` `CTRL_02` reached `4,809 TP / 1,600 FP` (missing `TP >= 4,926` & `FP <= 1,485`) and `HG002` `107.4M` PE 3-BED `hap.py` regressed `-1` Indel TP across all 3 BEDs.
 
 ---
 
@@ -102,7 +109,7 @@ To eliminate callable-denominator drift across aligners and releases (see `docs/
 2. **BED 2 — SHA-256-frozen `v0.26.0` pulsar `DP >= k` ∩ GIAB high-confidence BED:** Verified against an explicit `--frozen-bed-sha256` checksum before `hap.py` runs, isolating `v0.26.0 -> v0.27` calling changes from alignment-coverage shifts.
 3. **BED 3 — Aligner-independent expressed-GTF-exon ∩ GIAB high-confidence BED:** Derived from GTF exons of expressed genes (independent of any single aligner's BAM) intersected with GIAB `highconf.bed`, enabling apples-to-apples cross-tool comparisons (`pulsar` vs `STAR + bcftools` / `minimap2 + bcftools`).
 
-**Status:** Script implemented and syntax-checked (`bash -n scripts/cluster/v027_happy_3bed.sh` PASS). Execution on `HG002` (`107.4M` PE, `5.00M` Kinnex, `7.01M` dRNA) and held-out `HG001` (`150k` dRNA) is **`CLUSTER_PENDING`** on the Cascade Lake HPC cluster.
+**Status:** Executed on `HG002` `107.4M` PE (`k ∈ {4, 8, 15}`) on Cascade Lake in [`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md) §6 (establishing the `-1` Indel TP regression that contributed to reverting P3.1).
 
 ```bash
 # Example Cascade Lake HPC cluster invocation (repeat for k=4,8,15 via --min-dp 4,8,15)
@@ -144,13 +151,15 @@ scripts/cluster/v027_happy_3bed.sh \
 
 ---
 
-## 5. Summary of Remaining `CLUSTER_PENDING` Gates Before Tagging `v0.27.0`
+## 5. Final Cascade Lake Cluster Gate Summary (`v0.27.0`)
 
-Per [`docs/IDEAS_AND_NEXT_STEPS_v0.27.md`](../docs/IDEAS_AND_NEXT_STEPS_v0.27.md) §5.1:
+Per [`docs/IDEAS_AND_NEXT_STEPS_v0.27.md`](../docs/IDEAS_AND_NEXT_STEPS_v0.27.md) §5.1, [`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md), and [`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md):
 
-1. **Wave 1 HPC timing:** Interleaved A/B Cascade Lake runs for `P1.1` (`HG002` `107.4M` PE `<= -4.0%` user CPU) and `P1.2` (`sr_full10m_vcf` wall `<= 2:35`, `MaxThr <= 21`, `RSS <= 10.8 GiB`).
-2. **Wave 2 interop:** `--out-sj` vs `STAR` Spearman `>= 0.98` + `100%` motif/strand/annotation agreement on one real SR sample; unmodified `STAR --sjdbFileChrStartEnd` and IGV load checks.
-3. **Wave 3 P3.1:** `$PULSAR_GATE` `sr_full10m_vcf` (`CTRL_02`) PASS indel `TP >= 4,926` & `FP <= 1,485`, wall `<= +1%`; `HG002` PE 3-BED `hap.py`.
+1. **Wave 1 HPC timing (`P1.1` PASS, `P1.2` wall/RSS PASS, `MaxThr` unchanged):**
+   - `P1.1`: `HG002` `107.4M` PE **`-10.15%` user CPU** (`16,238.34 s -> 14,589.89 s`), **`-17.53%` wall** (`21:13.05 -> 17:29.93`), `perf cycles:u` **`-10.30%`** (**PASS**).
+   - `P1.2`: `sr_full10m_vcf` **`-18.95%` wall** (`2:02.23 -> 1:39.07`) and RSS **`10.58 GiB`** (**PASS**); `MaxThr = 24` (unchanged from `v0.26.0`, `> 21`).
+2. **Wave 2 interop (`STAR` `--out-sj`):** `samtools`/`bcftools`/`STAR --sjdbFileChrStartEnd` ingest and `1T == 4T` PASS; `100%` motif/annotation agreement (`286,620 / 286,620`), Spearman **`0.9881`** (`>= 0.98`); strand agreement **`99.94%`** (`176 / 286,620` non-canonical/`AT-AC` diffs).
+3. **Wave 3 P3.1 (`#421` — CLOSED / REVERTED):** Executed on Cascade Lake ([`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md)); **FAILED** `$PULSAR_GATE` `CTRL_02` (`4,809 TP / 1,600 FP` vs `>= 4,926 / <= 1,485`) and `HG002` `107.4M` PE 3-BED `hap.py` (`-1` Indel TP across all 3 BEDs) and **reverted** before tagging `v0.27.0`.
 4. **Wave 3 P3.2 (`#420` — CLOSED / REVERTED):** Executed on Cascade Lake ([`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md)); **FAILED** held-out `HG001` dRNA `150k` (`TP 207 < 226`, `+3.36 pp < +5.00 pp` vs Arm 3) and `HG002` `7.01M` dRNA (`DP >= 15` F1 `0.2826 < 0.35`, wall `+5.71% > +5%`) and **reverted** before tagging `v0.27.0`.
-5. **Wave 3 P3.3:** 100-sample GRCh38 `splice-screen --gene-panel` overhead (`<= +3%` RSS/wall).
-6. **Wave 3 P3.4 (`#403`):** `#403` ONT per-HP-length table (`PASS`) and non-CephFS NFS mount check (`N/A`, CephFS/XFS stress `PASS`) completed in [`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md); 3-BED `hap.py` SR tables remain pending.
+5. **Wave 3 P3.3:** Local `N = 100` CLI parity & `1T == 16T` PASS; 100-sample GRCh38 `splice-screen --gene-panel` cluster wall/RSS check remains `CLUSTER_PENDING`.
+6. **Wave 3 P3.4 (`#403` — COMPLETED):** `#403` ONT per-HP-length table (`PASS`), non-CephFS NFS mount check (`N/A`, CephFS/XFS stress `PASS`), and `HG002` PE 3-BED `hap.py` tables completed in [`results/v027_cluster_lr_403.md`](v027_cluster_lr_403.md) and [`results/v027_cluster_sr_validation.md`](v027_cluster_sr_validation.md).
