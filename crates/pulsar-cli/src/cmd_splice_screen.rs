@@ -7,12 +7,16 @@
 //! `--null loo-bb` keeps the v0.22 leave-one-out beta-binomial null (pooled BH).
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{
     CohortScreen, Fraser2CohortOutlier, Fraser2JaccardRow, Fraser2OutlierConfig,
     intron_jaccard_denom, recompute_cohort_beta_binomial,
+};
+use pulsar_core::splicing_ae_panel::{
+    PanelInterval, PanelTsvOpts, format_panel_tsv, parse_gene_panel_bed, screen_gene_panel,
 };
 use pulsar_core::splicing_ae_screen::SpliceAeConfig;
 use pulsar_io::partial_file::write_output;
@@ -73,6 +77,7 @@ pub(crate) struct SpliceScreenArgs {
 pub(crate) struct SpliceScreenCli {
     pub(super) args: SpliceScreenArgs,
     pub(super) gtf: Option<PathBuf>,
+    pub(super) gene_panel: Option<PathBuf>,
     pub(super) outlier_cfg: Fraser2OutlierConfig,
     pub(super) paralog_ambig_frac: f64,
     pub(super) min_samples: usize,
@@ -96,6 +101,8 @@ struct ScreenOverrides {
     configs: Vec<PathBuf>,
     sets: Vec<String>,
     sheets: Vec<PathBuf>,
+    gtf: Option<PathBuf>,
+    gene_panel: Option<PathBuf>,
     top_k: Option<usize>,
     max_fdr: Option<f64>,
     min_delta_jaccard: Option<f64>,
@@ -113,6 +120,8 @@ fn parse_screen_override_flag(
     match flag {
         "--config" => ov.configs.push(next_arg_path(args, idx, flag)?),
         "--set" => ov.sets.push(next_parsed(args, idx, flag)?),
+        "--gtf" => ov.gtf = Some(next_arg_path(args, idx, flag)?),
+        "--gene-panel" => ov.gene_panel = Some(next_arg_path(args, idx, flag)?),
         "--top-k" => ov.top_k = Some(next_parsed(args, idx, flag)?),
         "--max-fdr" => {
             let range = ("> 0 and <= 1", (|v| v > 0.0 && v <= 1.0) as fn(f64) -> bool);
@@ -179,9 +188,9 @@ fn resolve_screen_thresholds(
 fn validate_screen_paths(
     samples: &[(String, PathBuf)],
     panel: &[(String, PathBuf)],
-    gtf: Option<&PathBuf>,
+    (gtf, gene_panel): (Option<&PathBuf>, Option<&PathBuf>),
     (configs, sheets): (&[PathBuf], &[PathBuf]),
-    out: &std::path::Path,
+    out: &Path,
 ) -> Result<(), CliError> {
     if samples.is_empty() {
         return Err(CliError::InvalidArgs(String::from(
@@ -192,25 +201,28 @@ fn validate_screen_paths(
     if !sheets.is_empty() || !panel.is_empty() {
         check_unique_paths(samples.iter().chain(panel))?;
     }
-    let gtf_in = gtf.map(|p| (String::from("--gtf"), p.clone()));
+    let gtf_in = gtf.map(|p| ("--gtf".into(), p.clone()));
+    let pan_in = gene_panel.map(|p| ("--gene-panel".into(), p.clone()));
     let cfg_ins: Vec<_> = configs
         .iter()
-        .map(|p| (String::from("--config"), p.clone()))
+        .map(|p| ("--config".into(), p.clone()))
         .collect();
-    let sheet_ins: Vec<_> = sheets
+    let sht_ins: Vec<_> = sheets
         .iter()
-        .map(|p| (String::from("--samplesheet"), p.clone()))
+        .map(|p| ("--samplesheet".into(), p.clone()))
         .collect();
     let inputs = samples
         .iter()
         .chain(panel)
         .chain(&gtf_in)
+        .chain(&pan_in)
         .chain(&cfg_ins)
-        .chain(&sheet_ins);
-    let exts: &[&str] = if gtf.is_some() {
-        &[".samples.tsv", ".genes.tsv"]
-    } else {
-        &[".samples.tsv"]
+        .chain(&sht_ins);
+    let exts: &[&str] = match (gtf.is_some(), gene_panel.is_some()) {
+        (true, true) => &[".samples.tsv", ".genes.tsv", ".panel.tsv"],
+        (true, false) => &[".samples.tsv", ".genes.tsv"],
+        (false, true) => &[".samples.tsv", ".panel.tsv"],
+        (false, false) => &[".samples.tsv"],
     };
     crate::align_args::check_cohort_paths(inputs, out, exts)
 }
@@ -232,12 +244,11 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
     let (mut samples, mut panel, mut out, mut ov) =
         (Vec::new(), Vec::new(), None, ScreenOverrides::default());
     let (mut all, mut allow_mixed, mut null) = (false, false, String::from("bb-ae"));
-    let (mut ae, mut fdr, mut gtf, mut idx) = (SpliceAeConfig::default(), None, None, 0);
+    let (mut ae, mut fdr, mut idx) = (SpliceAeConfig::default(), None, 0);
     while idx < args.len() {
         let flag = args[idx].as_str();
         match flag {
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
-            "--gtf" => gtf = Some(next_arg_path(args, &mut idx, flag)?),
             "--all" => all = true,
             "--allow-mixed-protocol" => allow_mixed = true,
             "--null" => null = next_parsed(args, &mut idx, flag)?,
@@ -269,7 +280,7 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
     validate_screen_paths(
         &samples,
         &panel,
-        gtf.as_ref(),
+        (ov.gtf.as_ref(), ov.gene_panel.as_ref()),
         (&ov.configs, &ov.sheets),
         &out,
     )?;
@@ -283,7 +294,8 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
             all,
             bb_ae,
         },
-        gtf,
+        gtf: ov.gtf,
+        gene_panel: ov.gene_panel,
         outlier_cfg,
         paralog_ambig_frac,
         min_samples,
@@ -497,12 +509,15 @@ fn write_loo_non_all(
 
 fn write_extra_tables(
     a: &SpliceScreenArgs,
-    (mode, chroms): (Mode, &[String]),
+    (mode, chroms, cohort): (Mode, &[String], &[Vec<Fraser2JaccardRow>]),
     (per_sample, tested, apart): (&[usize], &[usize], &[usize]),
-    gene: Option<&GeneCollector<'_>>,
+    (gene, panel): (
+        Option<&GeneCollector<'_>>,
+        Option<(&[PanelInterval], Fraser2OutlierConfig)>,
+    ),
 ) -> Result<(), CliError> {
+    let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
     if let Some(path) = extra_table(&a.out, ".samples.tsv") {
-        let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
         let calls = (mode == Mode::Calls && !a.all).then_some(per_sample);
         write_output(&path, sample_summary(&names, calls, tested, apart))
             .map_err(|e| file_err(&path, e))?;
@@ -511,6 +526,19 @@ fn write_extra_tables(
         && let Some(path) = extra_table(&a.out, ".genes.tsv")
     {
         write_output(&path, g.format_tsv(&a.samples, chroms)).map_err(|e| file_err(&path, e))?;
+    }
+    if let Some((ivs, cfg)) = panel
+        && let Some(path) = extra_table(&a.out, ".panel.tsv")
+    {
+        let opts = PanelTsvOpts {
+            cfg,
+            calls_mode: mode == Mode::Calls,
+            top_k: a.top_k,
+            all: a.all,
+        };
+        let res = screen_gene_panel(cohort, chroms, ivs, &cfg, (names.len(), None));
+        write_output(&path, format_panel_tsv(&res, &names, chroms, opts))
+            .map_err(|e| file_err(&path, e))?;
     }
     Ok(())
 }
@@ -554,6 +582,11 @@ fn write_screen_main(
     )
 }
 
+fn load_panel_bed(p: &Path) -> Result<Vec<PanelInterval>, CliError> {
+    parse_gene_panel_bed(&fs::read_to_string(p).map_err(|e| file_err(p, e))?)
+        .map_err(|e| CliError::InvalidArgs(format!("--gene-panel {}: {e}", p.display())))
+}
+
 pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliError> {
     let a = &cli.args;
     let total_samples = a.samples.len() + a.panel.len();
@@ -561,6 +594,7 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
     warn_low_min_samples("splice-screen", cli.min_samples, total_samples);
     check_output(&a.out)?;
     let gtf_models = cli.gtf.as_deref().map(load_gtf_models).transpose()?;
+    let panel_ivs = cli.gene_panel.as_deref().map(load_panel_bed).transpose()?;
     let (cohort, chroms) =
         load_cohort_with_frac_and_protocol(a, cli.paralog_ambig_frac, cli.allow_mixed_protocol)?;
     check_samples_with_data(&cohort, a, cli.outlier_cfg.min_coverage, cli.min_samples)?;
@@ -579,15 +613,13 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
     let loo_screen = ae_prep
         .is_none()
         .then(|| CohortScreen::new(&cohort, &base_cfg));
-    let (tested, comparable): (Vec<usize>, Vec<bool>) = ae_prep.as_ref().map_or_else(
-        || {
-            loo_screen
-                .iter()
-                .flat_map(CohortScreen::tested_per_sample)
-                .unzip()
-        },
-        |(_, prep)| prep.tested.iter().map(|&t| (t, t > 0)).unzip(),
-    );
+    let (tested, comparable): (Vec<usize>, Vec<bool>) = match &ae_prep {
+        Some((_, p)) => p.tested.iter().map(|&t| (t, t > 0)).unzip(),
+        None => loo_screen
+            .iter()
+            .flat_map(CohortScreen::tested_per_sample)
+            .unzip(),
+    };
     let mode = usable_mode(&comparable, a, cli.min_samples)?;
     let cfg = screen_cfg_from(base_cfg, mode, a.all);
     let fdr = a.bb_ae.map_or(FdrMethod::By, |ae| ae.fdr_method);
@@ -610,9 +642,57 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
     let apart: Vec<usize> = (ae_prep.iter())
         .flat_map(|(_, prep)| prep.standing_apart.groups.iter().flatten().copied())
         .collect();
-    write_extra_tables(a, (mode, &chroms), (&per, &tested, &apart), gene.as_ref())
+    let panel = panel_ivs.as_deref().map(|ivs| (ivs, base_cfg));
+    write_extra_tables(
+        a,
+        (mode, &chroms, &cohort),
+        (&per, &tested, &apart),
+        (gene.as_ref(), panel),
+    )
 }
 
 #[cfg(test)]
 #[path = "cmd_splice_screen_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn cli_gene_panel_detects_low_cov_and_keeps_main_byte_identical() {
+    use pulsar_core::index::rayon::ThreadPoolBuilder as Pool;
+    let dir = std::env::temp_dir().join(format!("pulsar_ss_panel_{}", std::process::id()));
+    let _ = (fs::remove_dir_all(&dir), fs::create_dir_all(&dir));
+    let h = "chrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\tjaccard\n";
+    let mut specs = Vec::new();
+    for s in 0..100u32 {
+        let (sp, u) = if s == 0 { (12, 8) } else { (0, 18) };
+        let p = dir.join(format!("S{s:03}.tsv"));
+        let j = f64::from(sp) / f64::from(sp + u);
+        let row = format!(
+            "{h}chr1\t1200\t1500\t+\t60\t20\t0.75\nchr1\t2000\t2500\t+\t{sp}\t{u}\t{j:.6}\n"
+        );
+        let _ = fs::write(&p, row);
+        specs.push(format!("S{s:03}={}", p.display()));
+    }
+    let bed = dir.join("p.bed");
+    let _ = fs::write(&bed, "# panel\nchr1\t1000\t4000\tG1\n");
+    for (th, nm, pb) in [(1, "a", None), (1, "b", Some(&bed)), (16, "c", Some(&bed))] {
+        let o = dir.join(nm).display().to_string();
+        let mut a = vec!["-o".into(), o, "--latent-q".into(), "1".into()];
+        if let Some(b) = pb {
+            a.extend(["--gene-panel".into(), b.display().to_string()]);
+        }
+        a.extend_from_slice(&specs[..5]);
+        for p in &specs[5..] {
+            a.extend(["--panel".into(), p.clone()]);
+        }
+        let cli = parse_splice_screen_args(&a).expect("parse");
+        let pool = Pool::new().num_threads(th).build().expect("p");
+        assert!(pool.install(|| execute_splice_screen(&cli)).is_ok());
+    }
+    let rd = |f| fs::read_to_string(dir.join(f)).expect(f);
+    assert!(!dir.join("a.panel.tsv").exists() && rd("a") == rd("b"));
+    let p1 = rd("b.panel.tsv");
+    assert!(p1 == rd("c.panel.tsv") && p1.contains("S000\tchr1\t2000\t2500\t+\t12\t20\t"));
+    assert!(load_panel_bed(&dir.join("no.bed")).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}

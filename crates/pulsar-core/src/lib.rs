@@ -85,6 +85,7 @@ pub mod splicing;
 pub mod splicing_ae;
 mod splicing_ae_logit;
 mod splicing_ae_loo;
+pub mod splicing_ae_panel;
 pub mod splicing_ae_screen;
 mod splicing_cohort;
 mod splicing_events;
