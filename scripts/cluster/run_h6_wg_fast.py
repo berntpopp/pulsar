@@ -262,8 +262,8 @@ def main() -> None:
     ])
     print(f'  STAR index: {t_star_idx:.2f}s, {rss_star_idx:.2f} GiB RSS', flush=True)
 
-    # 2.5 Build PULSAR whole-genome .pidx (32 threads)
-    print('[3.5/5] Building PULSAR whole-genome .pidx (32 threads)...', flush=True)
+    # 2.5 Build pulsar whole-genome .pidx (32 threads)
+    print('[3.5/5] Building pulsar whole-genome .pidx (32 threads)...', flush=True)
     pidx_path = WORK / 'grch38.pidx'
     t_pulsar_idx, rss_pulsar_idx, _ = run_timed_rss([
         str(PULSAR_BIN),
@@ -273,7 +273,7 @@ def main() -> None:
         '--primary-only',
         '-o', str(pidx_path),
     ], env={'RAYON_NUM_THREADS': '32'})
-    print(f'  PULSAR index: {t_pulsar_idx:.2f}s, {rss_pulsar_idx:.2f} GiB RSS', flush=True)
+    print(f'  pulsar index: {t_pulsar_idx:.2f}s, {rss_pulsar_idx:.2f} GiB RSS', flush=True)
 
     samples = [
         ('HG002_GM24385', H9_DIR / 'HG002_GM24385_Illumina_PE_1.fastq.gz', H9_DIR / 'HG002_GM24385_Illumina_PE_2.fastq.gz'),
@@ -290,7 +290,7 @@ def main() -> None:
         with r2_fq.open('w') as f2:
             subprocess.run(['gzip', '-dc', str(r2)], stdout=f2, check=True)
 
-        # Measure pure PULSAR index_build_ms and align_ms via pulsar bench
+        # Measure pure pulsar index_build_ms and align_ms via pulsar bench
         bench_res = subprocess.run([
             str(PULSAR_BIN), 'bench',
             '--index', str(pidx_path),

@@ -1,7 +1,7 @@
 # B7 — Unified Clinical Transcriptomics (`9`-Track Single-Pass Pipeline) & `slurm-hpc` Cluster Parity (`#34`, `#35`, `#37`, `#41`, `#42`, `#322`–`#327`)
 
 - **Gate Verdict:** `PASS` for the outputs of `pulsar align` (sections 1 and 2). The library functions of sections 3.1 (kinship), 3.2, 3.4 and 3.7 were never part of the gate.
-- **Git SHA:** `8c7e872d3e1c` (`PULSAR v0.16.1`)
+- **Git SHA:** `8c7e872d3e1c` (`pulsar v0.16.1`)
 - **Seed / Determinism:** `42` (`ChaCha8Rng`/`ChaCha20Rng`, deterministic input-order `frag_id` + `BTreeMap` reductions)
 - **Hardware Platforms:**
   - **Local Workstation (`megalodon`):** AMD Ryzen 9 9950X (`Zen 5`, `16C/32T`, native `AVX-512BW`), `64 GiB` DDR5
@@ -23,7 +23,7 @@
 
 Standard clinical RNA-seq diagnostics (`DROP` = `STAR 2.7.11b` + `featureCounts` + `FRASER 2.0` + `OUTRIDER` + `GATK HaplotypeCaller`/`bcftools` + `IRFinder-S` + `ARTDeco` + `Megadepth` + `RNA-SeQC2`) require **8–10 separate executables**, multiple intermediate coordinate-sorted BAM read/write passes (`> 50 GB` disk I/O per sample), **`33.8–36.4 GiB` peak RAM**, and **`45–90 minutes` per sample**.
 
-`PULSAR v0.16.1` writes the 9 output types below in a single streaming pass directly from `.fastq.gz`. They cover the per-sample part of such a workflow, not the cohort statistics of `FRASER 2.0` and `OUTRIDER`:
+`pulsar v0.16.1` writes the 9 output types below in a single streaming pass directly from `.fastq.gz`. They cover the per-sample part of such a workflow, not the cohort statistics of `FRASER 2.0` and `OUTRIDER`:
 
 | Track Flag | Output Modality | External Tool with a Similar Purpose | `HG002` (`250k` PE = `500k` Reads) Whole-Genome Output (`GRCh38` + `GENCODE v46`) |
 |---|---|---|---|
@@ -51,8 +51,8 @@ Standard clinical RNA-seq diagnostics (`DROP` = `STAR 2.7.11b` + `featureCounts`
 | **`STAR 2.7.11b` (`--quantMode GeneCounts`, 2 tracks only)** | `slurm-hpc` (`32` threads) | `724.60 s` index + `23.16 s` align | `10,029 frags/s` (no FRASER/VCF/IR/DoG/BedGraph/QC) | `23.95 GiB` (`sparseD=2`) / `33.8 GiB` (`sparseD=1`) | `1,850%` |
 | **`HISAT2 2.2.1` (`hisat2 -p 32`, 1 track only)** | `slurm-hpc` (`32` threads) | `903.68 s` index + `7.71 s` align | `32,426 frags/s` (SAM only; no gene/splice/coverage/VCF) | `6.31 GiB` | `1,620%` |
 
-- **Memory:** `PULSAR` `--low-mem` with a warm `.pidx` peaks at `10.83 GiB` across all 9 outputs on `GRCh38` + `GENCODE v46`, `3.1x` less than `STAR` with its default `sparseD=1` index (`33.8 GiB`).
-- **Speed:** the `2.21x` ratio divides `STAR` on `slurm-hpc` (`23.16 s`, `32` threads) by `PULSAR` on `megalodon` (`10.50 s`, `16` threads), so it is not a comparison of the aligners. On `slurm-hpc`, `PULSAR` took `36.28 s` with `16` threads for all 9 outputs, longer than `STAR`'s `23.16 s` alignment with `32` threads for 2 outputs. No run on one machine with equal threads is recorded here.
+- **Memory:** `pulsar` `--low-mem` with a warm `.pidx` peaks at `10.83 GiB` across all 9 outputs on `GRCh38` + `GENCODE v46`, `3.1x` less than `STAR` with its default `sparseD=1` index (`33.8 GiB`).
+- **Speed:** the `2.21x` ratio divides `STAR` on `slurm-hpc` (`23.16 s`, `32` threads) by `pulsar` on `megalodon` (`10.50 s`, `16` threads), so it is not a comparison of the aligners. On `slurm-hpc`, `pulsar` took `36.28 s` with `16` threads for all 9 outputs, longer than `STAR`'s `23.16 s` alignment with `32` threads for 2 outputs. No run on one machine with equal threads is recorded here.
 
 ---
 

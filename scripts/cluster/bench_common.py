@@ -67,7 +67,7 @@ def whatshap_metrics(tsv_text: str) -> dict:
 
 
 def junction_coords(tsv_path: Path) -> list[tuple[str, int, int]]:
-    """`(chrom, intron start, intron end)`, 0-based half-open, of a PULSAR `--out-fraser` table or a
+    """`(chrom, intron start, intron end)`, 0-based half-open, of a pulsar `--out-fraser` table or a
     pulsar-sim `truth_outliers.tsv`; raises when the file or a column is missing or a value is not a number."""
     with tsv_path.open(encoding="utf-8", newline="") as fh:
         rows = csv.DictReader((ln for ln in fh if ln.strip()), delimiter="\t")
@@ -126,7 +126,7 @@ def selftest() -> int:
         raise AssertionError(f"accepted {text!r}")
 
     with tempfile.TemporaryDirectory(prefix="pulsar-bench-common-") as tmp:
-        # Headers of pulsar-sim v0.2.6 `truth_outliers.tsv` and PULSAR `--out-fraser` (first columns).
+        # Headers of pulsar-sim v0.2.6 `truth_outliers.tsv` and pulsar `--out-fraser` (first columns).
         tsv = Path(tmp) / "j.tsv"
         for text, want in (
             ("sample_id\tgene_id\tjunction_id\tchrom\tintron_start_0b\tintron_end_0b\nS\tG\tJ\tchr1\t5\t9\n", 1),

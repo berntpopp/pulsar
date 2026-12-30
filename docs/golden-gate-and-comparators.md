@@ -1,6 +1,6 @@
-# Golden Gate & Comparator Benchmark Architecture for PULSAR
+# Golden Gate & Comparator Benchmark Architecture for pulsar
 
-Synthesised from three sibling engineering patterns—**`vep-rs`** (pruned golden corpus + `intended-divergences.md` + PR admission gate + reproducible comparator benchmark runner), **`tralala`** (`(OUTPUT-CHANGING)` commit tags + `docs/user-guide/known-limits.md` + clean `Makefile`/`check.sh` matrix), and **`limin`** (tiered zero-credential synthetic datasets with committed expected snapshots)—adapted to PULSAR and [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
+Synthesised from three sibling engineering patterns—**`vep-rs`** (pruned golden corpus + `intended-divergences.md` + PR admission gate + reproducible comparator benchmark runner), **`tralala`** (`(OUTPUT-CHANGING)` commit tags + `docs/user-guide/known-limits.md` + clean `Makefile`/`check.sh` matrix), and **`limin`** (tiered zero-credential synthetic datasets with committed expected snapshots)—adapted to pulsar and [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
 
 ---
 
@@ -22,7 +22,7 @@ A release or PR should never depend on ad-hoc manual runs to detect silent outpu
 ## 2. Intended-Divergences & Known-Limits Ledger
 
 Following `vep-rs/docs/intended-divergences.md` and `tralala/docs/user-guide/known-limits.md`:
-1. **`docs/intended-divergences.md`** records every deliberate output difference vs reference tools (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.28`, `FRASER 2.0`, `OUTRIDER`, `Arriba`) and across PULSAR releases, each backed by a minimal reproducible fixture or locus.
+1. **`docs/intended-divergences.md`** records every deliberate output difference vs reference tools (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.28`, `FRASER 2.0`, `OUTRIDER`, `Arriba`) and across pulsar releases, each backed by a minimal reproducible fixture or locus.
 2. **`docs/known-limits.md`** states plainly what the current release gets wrong or leaves out (maintained per release alongside open GitHub issues, rather than burying failure modes in release notes).
 
 ---
@@ -32,7 +32,7 @@ Following `vep-rs/docs/intended-divergences.md` and `tralala/docs/user-guide/kno
 To produce release-grade head-to-head benchmark tables and figures automatically on every release:
 
 ### Tool Matrix (Black-Box Oracles Only — Clean-Room Rule 1)
-| Domain | PULSAR mode | Comparators | Ground-Truth / Real Datasets |
+| Domain | pulsar mode | Comparators | Ground-Truth / Real Datasets |
 |---|---|---|---|
 | **Short-read alignment & SJ** | `align --preset sr` (+ `--two-pass`, `--vcf`) | `STAR 2.7.11b`, `HISAT2 2.2.1` | B7 `pulsar-sim` `GRCh38` (`10M`/`30M` PE) + `GIAB HG002` + `Geuvadis` |
 | **Long-read alignment & SJ** | `align --preset {ont-cdna,ont-drna,hifi}` | `minimap2 2.28 -ax splice` | B7 `pulsar-sim` `GRCh38` + `SG-NEx` (`K562`, `MCF7`, `H9`) + `HG002` Revio HiFi |
@@ -47,6 +47,6 @@ Adapted directly from `vep-rs`'s benchmark runner:
 1. **Single entry script** (`scripts/cluster/bench_comparators.py`) invokes pinned container/Pixi versions of each tool on `--exclusive` matched-CPU nodes (`--constraint=broadwell` or Cascade Lake / EPYC recorded in JSON).
 2. **Unified `sizing` block** emitted in every `run.json` / `report.json`:
    - `dataset`, `tool`, `tool_version`, `cpu_model`, `threads`, `wall_s`, `cpu_s`, `max_rss_mib`, `work_disk_mib`, `reads_per_s`, `exit_code`, `git_sha`, `seed`.
-3. **Unified `accuracy` block**, read from a JSON file of the scorer: `pulsar-sim score`, `score-counts`, or `hap.py`/`whatshap` (for real GIAB data). `pulsar-sim v0.2.6` reads PULSAR's `--out-fraser` and `--out-counts` tables as they are (pinned by `crates/pulsar-cli/tests/sim_contract_test.rs`), but **not** `--out-fusions` (it expects `breakpoint1`/`breakpoint2`, `LeftBreakpoint`/`RightBreakpoint` or `chrom1`/`end1`/`chrom2`/`end2`), `splice-screen` (`sample_id`) or `outrider` output (`sampleID`, `geneID`, `pValue`): rename the columns first.
+3. **Unified `accuracy` block**, read from a JSON file of the scorer: `pulsar-sim score`, `score-counts`, or `hap.py`/`whatshap` (for real GIAB data). `pulsar-sim v0.2.6` reads pulsar's `--out-fraser` and `--out-counts` tables as they are (pinned by `crates/pulsar-cli/tests/sim_contract_test.rs`), but **not** `--out-fusions` (it expects `breakpoint1`/`breakpoint2`, `LeftBreakpoint`/`RightBreakpoint` or `chrom1`/`end1`/`chrom2`/`end2`), `splice-screen` (`sample_id`) or `outrider` output (`sampleID`, `geneID`, `pValue`): rename the columns first.
 4. **Release-report renderer** (`scripts/render_comparator_report.py`, tested by `scripts/selftest.sh`): renders `docs/benchmarks/current-release.md` (tables + provenance) and `docs/assets/comparison.png` (multi-panel speed, peak RSS, and F1/AUPRC figure) from comparator `run.json` outputs (rendered release artifacts are not yet committed in-tree).
 5. **Multi-target release binaries** (from `vep-rs` & `tralala`): ship `generic` (`x86_64` SSE4.2 / `aarch64`), `avx2`, and `avx512` Linux release binaries via `.github/workflows/release.yml` with SHA-256 checksums.

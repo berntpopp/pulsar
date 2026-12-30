@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible 3-BED hap.py evaluation harness for PULSAR v0.27 release validation
+# Reproducible 3-BED hap.py evaluation harness for pulsar v0.27 release validation
 # (docs/IDEAS_AND_NEXT_STEPS_v0.27.md §2 I8 step 5 & §5.2 safeguard 4).
 #
 # Always evaluates and reports a query VCF on three explicit BED denominators:
 #   1) per_tool_dpk : per-tool primary MAPQ>=15 DP>=k intersected with GIAB highconf BED
-#   2) frozen_v026  : SHA-256-verified frozen v0.26.0 PULSAR DP>=k intersected with GIAB BED
+#   2) frozen_v026  : SHA-256-verified frozen v0.26.0 pulsar DP>=k intersected with GIAB BED
 #   3) expr_gtf_giab: aligner-independent expressed-GTF-exon intersected with GIAB BED
 
 set -euo pipefail
@@ -19,7 +19,7 @@ Required:
   --giab-bed <highconf.bed>       GIAB high-confidence BED
   --query-vcf <query.vcf[.gz]>    Query VCF to evaluate
   --query-bam <query.bam>         Query alignment BAM (for BED 1: per-tool DP>=k)
-  --frozen-bed <v026_dpk.bed>     Frozen v0.26.0 PULSAR DP>=k BED (BED 2)
+  --frozen-bed <v026_dpk.bed>     Frozen v0.26.0 pulsar DP>=k BED (BED 2)
   --frozen-bed-sha256 <hex>       Expected SHA-256 of --frozen-bed (enforced)
   --out-dir <dir>                 Output directory for BEDs, hap.py runs, and summary_3bed.tsv
 
@@ -160,7 +160,7 @@ BED_DIR="${OUT_DIR}/beds"
 HAPPY_DIR="${OUT_DIR}/happy"
 run_cmd mkdir -p "$BED_DIR" "$HAPPY_DIR"
 
-# --- Verify SHA-256 of frozen v0.26.0 PULSAR BED (BED 2) ---
+# --- Verify SHA-256 of frozen v0.26.0 pulsar BED (BED 2) ---
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] verify sha256(${FROZEN_BED}) == ${FROZEN_SHA256}"
 else
@@ -185,7 +185,7 @@ else
   bedtools intersect -a "$BED1_RAW" -b "$GIAB_BED" | bedtools sort -i - | bedtools merge -i - > "$BED1_FINAL"
 fi
 
-# --- BED 2: SHA-256-frozen v0.26.0 PULSAR DP>=k ∩ GIAB highconf ---
+# --- BED 2: SHA-256-frozen v0.26.0 pulsar DP>=k ∩ GIAB highconf ---
 BED2_FINAL="${BED_DIR}/bed2_frozen_v026_dp${MIN_DP}.giab.bed"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] bedtools intersect -a ${FROZEN_BED} -b ${GIAB_BED} | bedtools sort -i - | bedtools merge -i - > ${BED2_FINAL}"

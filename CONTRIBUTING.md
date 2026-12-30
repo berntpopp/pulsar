@@ -1,14 +1,14 @@
-# Contributing to PULSAR
+# Contributing to pulsar
 
-Thank you for your interest in contributing to PULSAR.
+Thank you for your interest in contributing to pulsar.
 
 ## Clean-Room Rule
 
-PULSAR is a clean-room implementation written strictly from published mathematical specifications and [`ARCHITECTURE.md`](ARCHITECTURE.md). **Do not copy, port, or translate GPL/LGPL source code** (for example `HISAT2`, `Subread`, or `BWA`). External tools serve solely as black-box validation oracles.
+pulsar is a clean-room implementation written strictly from published mathematical specifications and [`ARCHITECTURE.md`](ARCHITECTURE.md). **Do not copy, port, or translate GPL/LGPL source code** (for example `HISAT2`, `Subread`, or `BWA`). External tools serve solely as black-box validation oracles.
 
 ## Development Setup & Verification
 
-PULSAR pins Rust `1.99.1` (Edition `2024`, Cargo resolver `3`) in [`rust-toolchain.toml`](rust-toolchain.toml).
+pulsar pins Rust `1.99.1` (Edition `2024`, Cargo resolver `3`) in [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```bash
 # Optional: fetch SHA-256-pinned public test fixtures into data/ (gitignored)

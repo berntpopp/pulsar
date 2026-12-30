@@ -335,7 +335,7 @@ const PHASED_VCF_META: &str = concat!(
 );
 
 fn push_phased_vcf_header(s: &mut String, contigs: &[(String, usize)], sample_name: &str) {
-    s.push_str("##fileformat=VCFv4.3\n##source=PULSAR\n");
+    s.push_str("##fileformat=VCFv4.3\n##source=pulsar\n");
     for (name, len) in contigs {
         if *len > 0 {
             let _ = writeln!(s, "##contig=<ID={name},length={len}>");

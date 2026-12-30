@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tier-0 offline golden gate (#384): digests of every PULSAR output on deterministic fixtures.
+# Tier-0 offline golden gate (#384): digests of every pulsar output on deterministic fixtures.
 #
 # Builds the binary and hands over to scripts/golden_gate.py, which runs `index`, `align` (all presets and
 # outputs), `splice-screen` and `outrider` at 1 and 4 threads and fails if a command fails, an artifact holds

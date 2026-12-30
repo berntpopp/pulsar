@@ -149,7 +149,7 @@ def run_b1() -> None:
 
     tools_summary = {}
     for threads in [16, 32]:
-        # PULSAR (3 repeats: r0 = cold, r1..r2 = warm with prebuilt .pidx)
+        # pulsar (3 repeats: r0 = cold, r1..r2 = warm with prebuilt .pidx)
         p_times = []
         p_sam = sr_dir / f"pulsar_t{threads}.sam"
         for rep in range(3):

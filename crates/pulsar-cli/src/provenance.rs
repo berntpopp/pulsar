@@ -60,7 +60,7 @@ pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String 
     let cl = args.join(" ").replace(['\r', '\n', '\t'], " ");
     let cfg_sha = cfg.sha256_hex();
     let ver = env!("CARGO_PKG_VERSION");
-    format!("@PG\tID:PULSAR\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
+    format!("@PG\tID:pulsar\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
 }
 
 fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {

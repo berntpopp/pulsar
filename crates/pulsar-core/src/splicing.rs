@@ -586,7 +586,7 @@ fn jaccard_rows_over_sorted(
         .collect()
 }
 
-/// Configuration for PULSAR's Intron-Jaccard Beta-Binomial cohort outlier screen.
+/// Configuration for pulsar's Intron-Jaccard Beta-Binomial cohort outlier screen.
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub struct Fraser2OutlierConfig {
     /// Intron Jaccard continuity pseudocount (`default = 0.1`).

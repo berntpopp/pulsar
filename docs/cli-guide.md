@@ -1,4 +1,4 @@
-# PULSAR CLI & Output Guide
+# pulsar CLI & Output Guide
 
 [← Documentation index](README.md)
 
@@ -35,11 +35,11 @@ pulsar align --preset <sr|ont-drna|ont-cdna|hifi> --fasta <ref.fa> [--index <ref
   - `ont-cdna`: Oxford Nanopore cDNA long reads (`--long`). Suppresses homopolymer indels by default.
   - `ont-drna`: Oxford Nanopore direct RNA long reads (`--long`, normalizes `U`/`u` to `T` automatically). Suppresses homopolymer indels by default.
   - `hifi`: PacBio HiFi / Kinnex full-length long reads (`--long`). Enables homopolymer indel and homopolymer-flank SNV calling.
-- **Primary alignment output (`-o`):** Writes coordinate-sorted BGZF `.bam` (add `--write-bai` for a native `.bam.bai` index), `.sam`, or PULSAR's own `.pcrm` reference-compressed container (not standard CRAM). Short-read `--two-pass` runs an extra junction-discovery pass when aligning without a GTF.
+- **Primary alignment output (`-o`):** Writes coordinate-sorted BGZF `.bam` (add `--write-bai` for a native `.bam.bai` index), `.sam`, or pulsar's own `.pcrm` reference-compressed container (not standard CRAM). Short-read `--two-pass` runs an extra junction-discovery pass when aligning without a GTF.
 - **Inline side outputs (all optional, computed in the same pass):**
   - `--out-counts <tsv>` / `--out-exon-counts <tsv>`: gene/exon counts, `TPM`/`CPM`, and gene-level ASE columns when `--vcf` or `--ase-from-calls` is set. Pass `--include-zero-genes` (opt-in) to emit zero-count GTF genes instead of omitting them; default output stays byte-identical. Supported for both short reads and `--long` (with an explicit LR `--preset`: `hifi`, `ont-cdna`, or `ont-drna`); long-read `--out-counts` uses `TPM = CPM` (one full-length read = one molecule), requires a GTF or GTF-annotated `.pidx`, and appends a trailing `protocol` column on LR tables only.
   - `--out-fraser <tsv>`: Intron-Jaccard junction counts ready for `pulsar splice-screen`. Supported for both short reads and `--long` (requires an explicit LR `--preset`; emits covered zero-split GTF introns through the shared SR path and appends a trailing `protocol` column on LR tables only).
-  - `--out-sj <tab>`: short-read only (`--preset sr`). Emits STAR's 9-column `SJ.out.tab` (`chrom`, 1-based intron start/end, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi **fragment-level** counts, `max_overhang`) directly from PULSAR's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest; PULSAR's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply.
+  - `--out-sj <tab>`: short-read only (`--preset sr`). Emits STAR's 9-column `SJ.out.tab` (`chrom`, 1-based intron start/end, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi **fragment-level** counts, `max_overhang`) directly from pulsar's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest; pulsar's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply.
   - `--out-ir <tsv>` / `--out-dog <tsv>`: intron retention and downstream-of-gene (DoG) readthrough tables.
   - `--out-vcf <vcf>`: short-read inline SNV and `1–15 bp` indel calls (supports short reads up to `192 bp`; omit for `2×250` libraries).
   - `--out-phased-vcf <vcf>` / `--out-asj <tsv>`: long-read inline SNV/indel calling, read-backed phasing (`HP`/`PS`), RNA-editing annotation, and allele-specific junction usage.
@@ -150,7 +150,7 @@ pulsar outrider -o out.tsv [--samplesheet <sheet.tsv>] [--allow-mixed-protocol] 
 - **Paths & contradictory options:** An output that is also an input, another output, or one of their sidecars (including through symlinks or hard links) is an error before anything is opened. Use `/dev/stdout`, not `-`, for standard output. `--ase-from-calls` excludes `--vcf`; `--vcf-sample` requires `--vcf`; `bench --long` takes no `--index` or `--low-mem`. Gene-count options without `--out-counts` print a warning.
 - **Config keys:** `align.max_edits` caps the alignment score (an indel costs `1 + length/8`); `0` allows exact alignments only. `align.min_splice_anchor` and `splice_tensor.min_anchor` are one setting; different values are an error.
 - **`--seed`:** Recorded in provenance sidecars only; alignment uses no random numbers.
-- **`pulsar --version --verbose`:** Prints the PULSAR version, git commit SHA, and dirty-tree status.
+- **`pulsar --version --verbose`:** Prints the pulsar version, git commit SHA, and dirty-tree status.
 
 ### Exit Codes
 

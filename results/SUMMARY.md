@@ -1,4 +1,4 @@
-# PULSAR — Generated Benchmark Results Summary
+# pulsar — Generated Benchmark Results Summary
 
 > Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (with historical `v0.12.0` rows backfilled from `results/ro-crate-metadata.json`). Never hand-edit.
 
@@ -44,5 +44,5 @@ Full tables, comparator metrics (`STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-
   `20 / 8` = `0.714` at `16d49f9` ([`H9A_phasing_issues.md`](H9A_phasing_issues.md)); `32 / 10` = `0.762` at `f87e8b0`
   ([`H9A_issue346.md`](H9A_issue346.md)), `gate_passed = false` in [`v0.19.1`](v0.19.1_integration.md), unchanged in
   [`v0.20`](v0.20_integration.md). `B4` scores the same calls and was not re-run on its own. No later measurement is recorded.
-- **H4** compares PULSAR's streamed counts with a brute-force recount of the same BAMs, not with FRASER output.
+- **H4** compares pulsar's streamed counts with a brute-force recount of the same BAMs, not with FRASER output.
   **H8** checks internal consistency only; no external truth was scored.

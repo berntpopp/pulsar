@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package PULSAR `.prov.json` provenance records, configs, and raw benchmark outputs
+"""Package pulsar `.prov.json` provenance records, configs, and raw benchmark outputs
 into a Workflow Run RO-Crate (`ro-crate-metadata.json`, Process/Provenance Run Crate profile,
 Leo et al. 2024 PLOS ONE 19:e0309210, doi:10.1371/journal.pone.0309210).
 
@@ -84,7 +84,7 @@ def build_ro_crate(results_dir: Path, output_path: Path) -> None:
         {
             "@id": "./",
             "@type": "Dataset",
-            "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
+            "name": "pulsar Reproducible Benchmark Workflow Run RO-Crate",
             "datePublished": date_published,
             "license": "MIT",
             "nonCommercialExcludedDatasetIds": sorted(non_commercial_ids),
@@ -119,7 +119,7 @@ def build_ro_crate(results_dir: Path, output_path: Path) -> None:
                     {
                         "@id": action_id,
                         "@type": "CreateAction",
-                        "name": f"PULSAR execution ({prov.get('hypothesis_id', 'cli')})",
+                        "name": f"pulsar execution ({prov.get('hypothesis_id', 'cli')})",
                         "startTime": format_prov_time(prov, "started_at_unix_s", "started_at"),
                         "endTime": format_prov_time(prov, "ended_at_unix_s", "ended_at"),
                         "instrument": {

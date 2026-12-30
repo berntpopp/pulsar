@@ -1,17 +1,17 @@
 # `pulsar outrider` vs OUTRIDER: literature scan and ranked experiments (#367)
 
-Date 2026-11-16. Research only, no code changed. Baseline: PULSAR rdu counts with `--null nb-ml-guard`, q=7. Precision 0.880 (102 FP), AUPRC 0.245, recall 0.147. OUTRIDER 1.28.1 has precision 0.927 (56 FP), AUPRC 0.250, recall 0.140. All at "FDR 0.1" (issue #367).
+Date 2026-11-16. Research only, no code changed. Baseline: pulsar rdu counts with `--null nb-ml-guard`, q=7. Precision 0.880 (102 FP), AUPRC 0.245, recall 0.147. OUTRIDER 1.28.1 has precision 0.927 (56 FP), AUPRC 0.250, recall 0.140. All at "FDR 0.1" (issue #367).
 
 ## Key finding: the precision comparison is not like-for-like
 
 - **OUTRIDER's `padjust` is Benjamini-Yekutieli, not BH.** `computePvalues(..., method = "BY")` is the default. `OUTRIDER()` calls it, and `scripts/cluster/b7/comp/outrider.R` keeps that default. Brechtmann 2018 chose BY because it "holds under positive dependence". OutSingle and PROTRIDER also use BY.
   - BY at level α equals BH at α / H_m, where H_m = Σ1/i ≈ ln m + 0.58. That is about 10 for m ≈ 10–15k genes per sample.
-  - So OUTRIDER's "FDR 0.1" is roughly BH at 0.01, while PULSAR uses per-sample BH (`benjamini_hochberg_fdr`, `quant_outrider.rs:166`). The B7 scorer (`b7lib.outlier_metrics`) thresholds each tool's own `padj` at 0.1.
-  - The precision gate therefore compares PULSAR at about 10x OUTRIDER's nominal stringency.
-- **Calibration read.** PULSAR's observed FDP is 0.12 at nominal BH 0.1, which is close to calibrated. OUTRIDER's FDP is 0.073 at an effective BH level of about 0.01, which is about 7x anti-conservative in its nominal terms (caveat: unlabelled real signal in the truth set).
+  - So OUTRIDER's "FDR 0.1" is roughly BH at 0.01, while pulsar uses per-sample BH (`benjamini_hochberg_fdr`, `quant_outrider.rs:166`). The B7 scorer (`b7lib.outlier_metrics`) thresholds each tool's own `padj` at 0.1.
+  - The precision gate therefore compares pulsar at about 10x OUTRIDER's nominal stringency.
+- **Calibration read.** pulsar's observed FDP is 0.12 at nominal BH 0.1, which is close to calibrated. OUTRIDER's FDP is 0.073 at an effective BH level of about 0.01, which is about 7x anti-conservative in its nominal terms (caveat: unlabelled real signal in the truth set).
 - **AUPRC is the like-for-like number.** It is unaffected by the adjustment method, and there the gap is 0.005.
 - `stats::benjamini_yekutieli_fdr` already exists (`stats.rs:148`, used by `splicing_gene.rs`).
-- **The gene universes also differ.** OUTRIDER keeps genes with FPKM > 1 in ≥ 5 % of samples. PULSAR keeps genes with median count ≥ 10. A different tested set changes both the BH denominator and how many low-count genes get tested.
+- **The gene universes also differ.** OUTRIDER keeps genes with FPKM > 1 in ≥ 5 % of samples. pulsar keeps genes with median count ≥ 10. A different tested set changes both the BH denominator and how many low-count genes get tested.
 
 ## Is OUTRIDER beaten by anything newer?
 
@@ -49,7 +49,7 @@ Use `$SCR/b7/analysis/outrider_q/`, rdu counts, the `analyse_nbml.py` scorer, an
    - Recompute per-sample BY from the `p_value` column of `qf3` rdu `nb-ml-guard` q7/q20, `t`, and `nb-ml`.
    - Recompute per-sample BH from OUTRIDER `results_all.tsv` `pValue`.
    - Report a 2×2 table (tool × adjustment), plus precision at OUTRIDER's recall (0.140) and at matched call count (769).
-   - **Gate:** PULSAR BY precision ≥ 0.927. Then add `--fdr-method` and decide whether the B7 gate should be BY-vs-BY.
+   - **Gate:** pulsar BY precision ≥ 0.927. Then add `--fdr-method` and decide whether the B7 gate should be BY-vs-BY.
 2. **Gene universe.**
    - Restrict both tools to the intersection of tested (sample, gene) keys and rescore idea 1's table.
    - Then rerun `pulsar outrider --min-median-count {20, 50}` with `nb-ml-guard` q7.

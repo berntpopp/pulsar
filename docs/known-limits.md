@@ -4,11 +4,11 @@
 
 ## Summary (TL;DR)
 
-1. **Inline SNP recall trades sensitivity for speed and precision:** Default inline calling leaves low-depth germline variants uncalled compared with dedicated two-stage callers. Use `--call-preset sensitive` or run an external caller (`bcftools`, `DeepVariant`, `Clair3`) on PULSAR's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is needed.
+1. **Inline SNP recall trades sensitivity for speed and precision:** Default inline calling leaves low-depth germline variants uncalled compared with dedicated two-stage callers. Use `--call-preset sensitive` or run an external caller (`bcftools`, `DeepVariant`, `Clair3`) on pulsar's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is needed.
 2. **ONT direct-RNA indels and SNP trade-off:** Indel false positives fell `98.5%` in `v0.26.0` (`314` on full `7.01M` `HG002` dRNA, down from `20,839`), but residual direct-RNA indels remain noisy; filter ONT dRNA VCFs to SNVs for high-precision analysis, and note the dRNA SNP precision/recall trade-off (`0.404` precision on held-out `HG001` at `DP >= 4`, `0.503` at `DP >= 15`, vs `0.261` for `minimap2 + bcftools`).
 3. **Short reads `> 192 bp`:** `--out-vcf`, `--out-cram`, and `--ase-from-calls` without `--vcf` reject reads longer than `192 bp` (omit them for `2×250` runs).
 4. **Cohort size (`N >= 25`):** `splice-screen` and `outrider` reject cohorts smaller than `25` samples by default (`--min-samples` overrides this floor with a warning, where p-values are uncalibrated).
-5. **`.pcrm` is not standard CRAM 3.x:** `--out-cram` writes PULSAR's own reference-compressed columnar container; standard HTSlib CRAM 3.0/3.1 encoding is not implemented (out of scope — use `.bam` + `--write-bai` for `samtools`, `IGV`, or `GATK`).
+5. **`.pcrm` is not standard CRAM 3.x:** `--out-cram` writes pulsar's own reference-compressed columnar container; standard HTSlib CRAM 3.0/3.1 encoding is not implemented (out of scope — use `.bam` + `--write-bai` for `samtools`, `IGV`, or `GATK`).
 6. **Deferred format/interop outputs (`v0.28+`):** Per-site GATK `ASEReadCounter`-compatible `--out-ase`, long-read `--out-sj` (`SJ.out.tab`, currently short-read only), and coordinate-anchored paralog group IDs (`--emit-paralog-group`) are deferred.
 
 ---
@@ -145,7 +145,7 @@
   filter ONT dRNA `--out-phased-vcf` calls to SNVs when high indel precision is
   required.
 - **Inline RNA-seq SNP recall/precision trade-off vs two-stage pipelines:**
-  PULSAR's default inline callers prioritize speed, low RAM, and precision over
+  pulsar's default inline callers prioritize speed, low RAM, and precision over
   low-depth sensitivity. On full-depth `GIAB HG002` (`16` threads):
   - **PacBio Kinnex (`5.00M` reads):** `DP >= 15` SNP F1 `0.904` (`96.6%` prec /
     `84.8%` rec, vs `minimap2 + bcftools` `79.7%` / `96.1%` / `0.871` F1); at
@@ -164,7 +164,7 @@
     `v0.26.0` trades some dRNA SNP precision for higher TP recall and `-97.5%`
     fewer indel FPs).
   - When maximum variant recall is required, run `--call-preset sensitive` or an
-    external caller (`bcftools`, `DeepVariant`, `Clair3`) on PULSAR's
+    external caller (`bcftools`, `DeepVariant`, `Clair3`) on pulsar's
     coordinate-sorted `.bam` + `.bai` output.
 - **RNA editing vs somatic SNVs:** `FILTER=RNA_EDIT` targets clustered ADAR
   (`A>G`/`T>C`) sites and skewed canonical ADAR (`UAG`) and APOBEC1 (`WCA`)
@@ -227,7 +227,7 @@
 - **Few covered genes (small panels, shallow samples):** With fewer than `5`
   genes at depth `5` or more, `rho` cannot be estimated and `0.005` is assumed
   with a warning, which can inflate calls if the library is more dispersed.
-- **Per-site `--out-ase` deferred:** PULSAR emits gene-level ASE in
+- **Per-site `--out-ase` deferred:** pulsar emits gene-level ASE in
   `--out-counts` (SR) and allele-specific junction usage in `--out-asj` (LR). A
   GATK `ASEReadCounter`-compatible per-site `--out-ase` table is deferred
   because 5 of the 13 `ASEReadCounter` columns (`lowMAPQDepth`, `lowBaseQDepth`,
@@ -293,7 +293,7 @@
 
 ## Containers & Platforms
 
-- **`.cram` / `.pcrm` format:** `--out-cram` writes PULSAR's own
+- **`.cram` / `.pcrm` format:** `--out-cram` writes pulsar's own
   reference-compressed columnar `PCRM` container (round-tripped by `pulsar-io`),
   not HTSlib CRAM v3.1. Use `.bam` + `--write-bai` for universal compatibility
   (`samtools`, `IGV`, `GATK`). Format 2.0 adds per-header and per-slice CRC-32;

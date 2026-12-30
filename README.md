@@ -1,4 +1,4 @@
-# PULSAR
+# pulsar
 
 <p align="center">
   <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -8,7 +8,7 @@
   <a href="docs/known-limits.md"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
-PULSAR aligns short and long RNA-seq reads. In the same run it can count genes and exons, call variants and fusions, and write splice tables. Two cohort commands then find splicing and expression outliers from those tables, without re-reading BAMs. It supports short reads (Illumina PE/SE) and long reads (ONT direct RNA/cDNA, PacBio HiFi), and is developed alongside its companion simulator and scorer [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
+pulsar aligns short and long RNA-seq reads. In the same run it can count genes and exons, call variants and fusions, and write splice tables. Two cohort commands then find splicing and expression outliers from those tables, without re-reading BAMs. It supports short reads (Illumina PE/SE) and long reads (ONT direct RNA/cDNA, PacBio HiFi), and is developed alongside its companion simulator and scorer [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim).
 
 ## Install
 
@@ -42,7 +42,7 @@ pulsar outrider      -o expr_outliers.tsv   s1=s1.counts.tsv s2=s2.counts.tsv ..
 | Command / Flag | Outputs |
 |---|---|
 | `pulsar index` | Dense `.pidx` v3 seed index with per-section CRC-32 and FASTA/GTF digests |
-| `pulsar align` (`sr`, `ont-cdna`, `ont-drna`, `hifi`) | Coordinate-sorted BGZF `.bam` (+ native `--write-bai`), `.sam`, or PULSAR's own `.pcrm` (`--out-cram`, not standard CRAM); tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS` |
+| `pulsar align` (`sr`, `ont-cdna`, `ont-drna`, `hifi`) | Coordinate-sorted BGZF `.bam` (+ native `--write-bai`), `.sam`, or pulsar's own `.pcrm` (`--out-cram`, not standard CRAM); tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, `PS` |
 | `--out-counts`, `--out-exon-counts`, `--out-fraser`, `--out-ir`, `--out-dog` | Gene/exon counts, `TPM`/`CPM`, `ASE`, Intron-Jaccard splice tables, intron retention, DoG readthrough |
 | `--out-vcf`, `--out-phased-vcf`, `--out-asj`, `--out-fusions`, `--out-bedgraph`, `--out-qc` | Inline SNV/indel VCF (`--call-preset balanced\|sensitive\|strict`), phased long-read VCF + RNA-editing tags, ASJ, fusions, BedGraph, QC JSON |
 | `pulsar splice-screen`, `pulsar outrider` | Cohort aberrant-splicing (`--null bb-ae`, opt-in `--gtf` gene aggregation) & expression outliers (`--null nb-ae`) |

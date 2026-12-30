@@ -141,7 +141,7 @@ fn small_max_edits_are_honoured_for_every_read_length() {
 
 fn expected_pre_wave3_toml(preset: &str, max_edits: u8, min_af: &str, max_af: &str) -> String {
     format!(
-        "# PULSAR resolved configuration (Issue #17)\n\
+        "# pulsar resolved configuration (Issue #17)\n\
 preset = \"{preset}\"\n\
 seed = 42\n\
 threads = 1\n\

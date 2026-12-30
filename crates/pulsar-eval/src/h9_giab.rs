@@ -374,7 +374,7 @@ type OraclePair<'a> = (
     Option<&'a WhatshapCompareMetrics>,
 );
 
-/// Evaluate `PULSAR` native phasing output using `hap.py` and `whatshap compare` oracle outputs (`#6`).
+/// Evaluate `pulsar` native phasing output using `hap.py` and `whatshap compare` oracle outputs (`#6`).
 ///
 /// Never fabricates TP/FP/FN or switch-error numbers when external oracle outputs are absent.
 #[must_use]

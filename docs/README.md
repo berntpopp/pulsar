@@ -1,6 +1,6 @@
-# PULSAR Documentation
+# pulsar Documentation
 
-Guides, benchmarks, and known limits for PULSAR. For installation and a 3-command quick start, see [`README.md`](../README.md).
+Guides, benchmarks, and known limits for pulsar. For installation and a 3-command quick start, see [`README.md`](../README.md).
 
 ## Usage & CLI
 

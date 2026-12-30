@@ -1,5 +1,5 @@
 """Paired sample bootstrap of the B7 splicing / expression outlier metrics (b7lib.outlier_metrics, same
-truth sets and exclusions as score.py score_splicing / score_expression) for two PULSAR arms.
+truth sets and exclusions as score.py score_splicing / score_expression) for two pulsar arms.
 Usage: b7_outlier_boot.py <b7 score dir> <cohort sim dir> <runs/arm A>/sr <runs/arm B>/sr <out.json> [reps]"""
 import json
 import random

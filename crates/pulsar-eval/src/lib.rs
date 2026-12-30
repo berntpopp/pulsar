@@ -282,7 +282,7 @@ fn load_index_from_pidx(
     {
         return Err(EvalError::Io(IoError::Parse {
             path: pidx.path().to_path_buf(),
-            detail: "the index holds another number of splice windows than its annotation gives (built by another PULSAR version?); rebuild it with `pulsar index`".to_owned(),
+            detail: "the index holds another number of splice windows than its annotation gives (built by another pulsar version?); rebuild it with `pulsar index`".to_owned(),
         }));
     }
     Ok(index)

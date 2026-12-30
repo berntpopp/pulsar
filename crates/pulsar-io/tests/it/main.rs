@@ -488,11 +488,11 @@ fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
     }];
     let rg = "@RG\\tID:rg01\\tSM:sampleA";
     let hdr = format_sam_header_with_rg_and_cl(&contigs, "0.1.0", Some(rg), Some("pulsar align"));
-    assert_eq!(hdr.matches("@PG\tID:PULSAR").count(), 1);
+    assert_eq!(hdr.matches("@PG\tID:pulsar").count(), 1);
     assert!(hdr.contains("\tDS:ga4gh:SQ."));
     assert!(!hdr.contains("\tAN:ga4gh:SQ."));
     assert!(hdr.contains("@RG\tID:rg01\tSM:sampleA\n"));
-    assert!(hdr.contains("@PG\tID:PULSAR\tPN:pulsar\tVN:0.1.0\tCL:pulsar align\n"));
+    assert!(hdr.contains("@PG\tID:pulsar\tPN:pulsar\tVN:0.1.0\tCL:pulsar align\n"));
     assert_eq!(extract_rg_id(rg).as_deref(), Some("rg01"));
     let mates = build_test_mate_alignments();
     let mut sam_out = String::new();

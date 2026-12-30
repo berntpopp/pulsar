@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render standardized PULSAR comparator benchmark reports and figures (#385).
+"""Render standardized pulsar comparator benchmark reports and figures (#385).
 
 Consumes JSON produced by `scripts/cluster/bench_comparators.py` and writes:
   1. Markdown summary table (`docs/benchmarks/current-release.md`), and
@@ -42,7 +42,7 @@ def run_error(run: dict[str, Any]) -> str | None:
     return "no valid accuracy file" if run.get("error") else None
 
 
-def render_markdown(report: dict[str, Any], title: str = "PULSAR Comparator Benchmark Report") -> str:
+def render_markdown(report: dict[str, Any], title: str = "pulsar Comparator Benchmark Report") -> str:
     runs = report.get("runs", [])
     lines = [
         f"# {title}",
@@ -88,7 +88,7 @@ def render_svg_bar_chart(runs: list[dict[str, Any]], out_path: Path) -> None:
     elems = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        '<text x="16" y="28" font-family="monospace" font-size="15" font-weight="bold">PULSAR Comparator Benchmark (Wall s / Max RSS MiB)</text>',
+        '<text x="16" y="28" font-family="monospace" font-size="15" font-weight="bold">pulsar Comparator Benchmark (Wall s / Max RSS MiB)</text>',
     ]
     for i, r in enumerate(runs):
         s = r["sizing"]
@@ -159,7 +159,7 @@ def selftest() -> int:
                 "domain": "sr_alignment",
                 "sizing": {
                     "dataset": "b7_sr_10m",
-                    "tool": "PULSAR",
+                    "tool": "pulsar",
                     "tool_version": "0.24.0",
                     "cpu_model": "selftest-cpu",
                     "threads": 16,
@@ -197,7 +197,7 @@ def selftest() -> int:
     }
     with tempfile.TemporaryDirectory(prefix="pulsar-render-selftest-") as tmp:
         md = render_markdown(sample)
-        assert "| **PULSAR** |" in md and "| **STAR** |" in md
+        assert "| **pulsar** |" in md and "| **STAR** |" in md
         assert "indel_f1=0.9330" in md
         svg_out = Path(tmp) / "comparison.svg"
         render_figure(sample, svg_out)
@@ -222,11 +222,11 @@ def selftest() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render PULSAR comparator report")
+    ap = argparse.ArgumentParser(description="Render pulsar comparator report")
     ap.add_argument("--in", dest="in_json", type=Path, help="Input report.json")
     ap.add_argument("--out-md", type=Path, help="Output Markdown path")
     ap.add_argument("--out-fig", type=Path, help="Optional output PNG/SVG figure path")
-    ap.add_argument("--title", default="PULSAR Comparator Benchmark Report")
+    ap.add_argument("--title", default="pulsar Comparator Benchmark Report")
     ap.add_argument("--selftest", action="store_true", help="Run offline selftest")
     args = ap.parse_args()
 

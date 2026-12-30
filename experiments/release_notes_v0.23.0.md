@@ -1,4 +1,4 @@
-PULSAR v0.23.0 makes the cohort beta-binomial autoencoder the default splicing-outlier null, fixes long-read locus choice for reads from unannotated genes (and the `junction_neutral_rank` pseudogene placements), cuts long-read phasing peak memory by 30–42 %, counts genes by aligned blocks, and lifts VCF-free ASE precision to 0.80.
+pulsar v0.23.0 makes the cohort beta-binomial autoencoder the default splicing-outlier null, fixes long-read locus choice for reads from unannotated genes (and the `junction_neutral_rank` pseudogene placements), cuts long-read phasing peak memory by 30–42 %, counts genes by aligned blocks, and lifts VCF-free ASE precision to 0.80.
 
 ## Behaviour changes
 - **`pulsar splice-screen` defaults to `--null bb-ae`** (#363): a FRASER-style denoising autoencoder with a beta-binomial likelihood on Intron-Jaccard ratios, per-junction ML `rho` and per-sample BY FDR. The v0.22 leave-one-out null stays available as `--null loo-bb`. Calls, ranks and `--all` output change.
@@ -30,7 +30,7 @@ PULSAR v0.23.0 makes the cohort beta-binomial autoencoder the default splicing-o
 
 ## Known gaps (measured, accepted for v0.23)
 - **ASE AI recall 0.750** vs target 0.85: AI_181 has one het site (GATK misses it too); GATK's AI_009 call points the wrong way; AI_122 only comes back with gene-span counting, which drops precision to 0.755.
-- **DE gate 5 still fails.** Block-level ambiguity did not move TPR; the PULSAR-only false positives sit mostly on antisense (56 of 129) and same-strand (35) gene overlaps.
+- **DE gate 5 still fails.** Block-level ambiguity did not move TPR; the pulsar-only false positives sit mostly on antisense (56 of 129) and same-strand (35) gene overlaps.
 - **Long-read RAM 16 GiB not met.** The post-alignment floor (index plus held reads and alignments) is 19 / 16 / 14.5 GiB (HiFi / dRNA / cDNA); next step is streaming SAM output or spilling sequences.
 - **Long-read 1–3 bp junction boundary shifts** are the second-largest class of remaining misses in unannotated genes (29–38 %).
 - **Long-read CPU +23–36 %** from the second opinion is not profiled yet (v0.24).

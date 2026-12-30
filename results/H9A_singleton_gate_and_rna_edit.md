@@ -2,7 +2,7 @@
 
 - **Verdict:** keep both as they are (no code change). Neither knob limits H9A SNP recall.
 - **Data:** GIAB `HG002` ONT dRNA, 3 × 25k reads (`data_manifest.toml` `hg002_*_ont_drna`), GRCh38 + GENCODE v46,
-  truth v4.2.1 phased VCF restricted to PULSAR's `HG002_callable_dp4.bed`; `hap.py --engine vcfeval`.
+  truth v4.2.1 phased VCF restricted to pulsar's `HG002_callable_dp4.bed`; `hap.py --engine vcfeval`.
 - **Git SHA:** `3ac6396` (+ instrumentation below); seed `42`; 16 threads; `slurm-hpc` `short`.
 - **Split:** thresholds read on odd autosomes, checked on even autosomes + X (held out).
 

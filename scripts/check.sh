@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single entry point for every PULSAR quality gate, locally and in CI.
+# Single entry point for every pulsar quality gate, locally and in CI.
 #
 #   scripts/check.sh            # = fast: fmt lint loc test (pre-push, seconds when warm)
 #   scripts/check.sh full       # fast + selftest doctest docs shear typos deny meta (before PR / merge)

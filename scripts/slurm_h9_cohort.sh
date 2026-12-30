@@ -12,8 +12,8 @@ mkdir -p results/raw
 export RAYON_NUM_THREADS="${SLURM_CPUS_PER_TASK:-16}"
 export RUSTFLAGS="-C target-cpu=native"
 
-echo "[PULSAR H9] Building native release binary on $(hostname) (${RAYON_NUM_THREADS} threads)..."
+echo "[pulsar H9] Building native release binary on $(hostname) (${RAYON_NUM_THREADS} threads)..."
 cargo build --locked --release -p pulsar-cli
 
-echo "[PULSAR H9] Running 20-sample whole-genome GRCh38 + GENCODE v46 + GIAB HG002 v4.2.1 benchmark..."
+echo "[pulsar H9] Running 20-sample whole-genome GRCh38 + GENCODE v46 + GIAB HG002 v4.2.1 benchmark..."
 ./target/release/pulsar smoke h9

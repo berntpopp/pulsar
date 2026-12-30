@@ -1,4 +1,4 @@
-//! Integration tests for PULSAR `H5` real human RNA-seq + `VCF` + `FRASER` 2.0 validation.
+//! Integration tests for pulsar `H5` real human RNA-seq + `VCF` + `FRASER` 2.0 validation.
 
 #[path = "../../pulsar-io/tests/support/mod.rs"]
 mod support;

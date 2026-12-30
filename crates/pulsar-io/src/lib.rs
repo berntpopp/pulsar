@@ -1,5 +1,5 @@
 //! `pulsar-io`: Streaming parsers (FASTA, paired-end FASTQ.gz, GTF, VCF, binary BAM v1)
-//! and Linux `mmap` / `HugePage` (`MADV_HUGEPAGE` / `MAP_HUGETLB`) memory backing for PULSAR.
+//! and Linux `mmap` / `HugePage` (`MADV_HUGEPAGE` / `MAP_HUGETLB`) memory backing for pulsar.
 
 pub mod bai;
 mod bam_merge;

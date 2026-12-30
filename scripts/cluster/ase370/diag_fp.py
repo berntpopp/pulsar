@@ -1,5 +1,5 @@
 """VCF-free ASE false positives (B7 rule: call padj < 0.05, true = skewed truth gene or ASE event gene).
-Per FP gene: truth pi / reads, PULSAR h1/h2, and the genotyper het sites in the gene's exons classified
+Per FP gene: truth pi / reads, pulsar h1/h2, and the genotyper het sites in the gene's exons classified
 against truth_variants.vcf (het / hom-alt / absent) and truth_editing.tsv."""
 import sys
 from collections import Counter, defaultdict

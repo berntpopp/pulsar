@@ -46,7 +46,7 @@ pub(crate) fn check_pidx(
     let (tx_meta, sources) = split_index_sources(head);
     let Some(curies) = curies else {
         return Err(fail(format!(
-            "the index does not record @SQ sequence digests (pre-v0.22.0 PULSAR index; v0.22–v0.24.1 indexes still load with a warning), so it cannot be checked against {}; {REBUILD}",
+            "the index does not record @SQ sequence digests (pre-v0.22.0 pulsar index; v0.22–v0.24.1 indexes still load with a warning), so it cannot be checked against {}; {REBUILD}",
             fasta.display()
         )));
     };
@@ -190,7 +190,7 @@ fn contig_mismatch(stored: &[ContigId], contigs: &[IndexContig]) -> Option<Strin
 #[expect(clippy::print_stderr, reason = "user-facing hint")]
 fn legacy_contig_mismatch(stored: &SqCurieRecords, contigs: &[IndexContig]) -> Option<String> {
     eprintln!(
-        "[pulsar::warning] the .pidx is from an older PULSAR version and has no checksums; {REBUILD} for damage detection and a faster start"
+        "[pulsar::warning] the .pidx is from an older pulsar version and has no checksums; {REBUILD} for damage detection and a faster start"
     );
     if let Some(why) = count_mismatch(stored.len(), contigs.len()) {
         return Some(why);

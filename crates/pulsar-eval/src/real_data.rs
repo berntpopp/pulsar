@@ -146,7 +146,7 @@ impl H5RealDataReport {
         let (r, g) = (&self.rnavar, &self.geuvadis_chrx);
         let _ = write!(
             s,
-            "# PULSAR `H5` Real Data Report\n\n\
+            "# pulsar `H5` Real Data Report\n\n\
              ## `GIAB` `GM12878` `rnavar`\n\
              - Bases: {}, SNPs: {}, GTFs: {}, Frags: {} (mapped: {}, spliced: {}, phased ALT: {})\n\
              - `STAR` Locus Agreement (`±100 bp`): {} / {} ({:.2}% both, {:.2}% union, {:.2}% exact `0 bp`), Exact SJ F1: {:.2}%, {:.1} frags/sec\n\n\
@@ -325,7 +325,7 @@ fn load_annotated_index(
     Ok((index, tx_cnt, snp_cnt, t0.elapsed().as_secs_f64() * 1000.0))
 }
 
-/// Evaluate PULSAR paired-end locus agreement against a `STAR` oracle BAM (`#7`).
+/// Evaluate pulsar paired-end locus agreement against a `STAR` oracle BAM (`#7`).
 #[must_use]
 #[expect(
     clippy::implicit_hasher,
@@ -350,7 +350,7 @@ pub(crate) fn split_junctions(rows: &[Fraser2JaccardRow]) -> usize {
     rows.iter().filter(|r| r.split_count > 0).count()
 }
 
-/// Compare PULSAR splice junctions (`Fraser2JaccardRow`) against oracle BAM junctions filtered by `keep_oracle`.
+/// Compare pulsar splice junctions (`Fraser2JaccardRow`) against oracle BAM junctions filtered by `keep_oracle`.
 #[must_use]
 pub fn compare_junction_sets_filtered(
     jaccard_rows: &[Fraser2JaccardRow],
@@ -374,7 +374,7 @@ pub fn compare_junction_sets_filtered(
     compute_junction_set_comparison(&pulsar_set, &oracle_set)
 }
 
-/// Compare PULSAR short-read splice junctions (`Fraser2JaccardRow`) against `STAR` oracle BAM junctions (`#7`).
+/// Compare pulsar short-read splice junctions (`Fraser2JaccardRow`) against `STAR` oracle BAM junctions (`#7`).
 #[must_use]
 pub fn compare_junction_sets(
     jaccard_rows: &[Fraser2JaccardRow],

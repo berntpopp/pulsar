@@ -223,7 +223,7 @@ fn frag_eroded_intervals(frag: &FragmentObservation, min_anchor: u16) -> Vec<(u3
 }
 
 /// Compare the tensor's split counts with a naive recount of the same fragments. This checks the streaming
-/// accumulation, not `FRASER`: both sides come from PULSAR's own BAM reader.
+/// accumulation, not `FRASER`: both sides come from pulsar's own BAM reader.
 fn check_bam_split_parity(tensor: &ReducedSpliceTensor, frags: &[FragmentObservation]) -> bool {
     let mut bf = FxHashMap::default();
     for f in frags {

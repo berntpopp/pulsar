@@ -1,9 +1,9 @@
 cff-version: 1.2.0
-title: "PULSAR: variant-aware and inline splicing RNA-seq aligner"
-message: "If you use PULSAR in your research, please cite it using the metadata from this file."
+title: "pulsar: variant-aware and inline splicing RNA-seq aligner"
+message: "If you use pulsar in your research, please cite it using the metadata from this file."
 type: software
 abstract: >-
-  PULSAR is a clean-room, deterministic Rust RNA-seq aligner, quantifier,
+  pulsar is a clean-room, deterministic Rust RNA-seq aligner, quantifier,
   variant/phasing caller, and cohort aberrant-splicing and expression-outlier
   engine supporting both short-read (Illumina PE/SE) and long-read
   (ONT direct RNA/cDNA, PacBio HiFi) sequencing.

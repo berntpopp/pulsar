@@ -405,7 +405,7 @@ impl H8NativePhasingReport {
     }
 }
 
-/// Honest locus agreement metrics between PULSAR and an external aligner oracle (`#7`).
+/// Honest locus agreement metrics between pulsar and an external aligner oracle (`#7`).
 #[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LocusAgreementMetrics {
     pub both_mapped: usize,
@@ -421,7 +421,7 @@ pub struct LocusAgreementMetrics {
     pub locus_agreement_tol250bp_pct: f64,
 }
 
-/// Compare PULSAR fragment loci against an oracle map keyed by query ID with chromosome checking (`#7`).
+/// Compare pulsar fragment loci against an oracle map keyed by query ID with chromosome checking (`#7`).
 #[must_use]
 #[expect(
     clippy::implicit_hasher,

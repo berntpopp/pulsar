@@ -1,8 +1,8 @@
 # Intended Divergences Ledger
 
-This ledger documents every deliberate output divergence between PULSAR and
+This ledger documents every deliberate output divergence between pulsar and
 reference comparators (`STAR`, `HISAT2`, `minimap2`, `FRASER 2.0`, `OUTRIDER`,
-`Arriba`) or across PULSAR releases (`#384`). Every `(OUTPUT-CHANGING)` PR that
+`Arriba`) or across pulsar releases (`#384`). Every `(OUTPUT-CHANGING)` PR that
 updates `fixtures/golden/manifest.tsv` adds a dated entry below with its
 biological/mathematical rationale and measured metric delta.
 
@@ -51,7 +51,7 @@ Wave 2 refreshes **exact 7** of the `63` golden artifacts in `fixtures/golden/ma
 
 ### 3. Opt-in SR `--out-sj` (`SJ.out.tab`), `--include-zero-genes`, and LR `--out-counts`/`--out-fraser`/`--out-qc` (P2.1, P2.2)
 - **Affected outputs:** Opt-in outputs only (`0` existing golden hashes changed).
-- **Rationale & STAR `SJ.out.tab` divergence:** `--out-sj` emits STAR's 9-column tab-separated junction table (1-based intron coordinates, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi counts, `max_overhang`) directly from PULSAR's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest. By design, counts are **fragment-level** (deduplicated mate pairs rather than per-read), and PULSAR's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply. Long-read `--out-counts` uses `TPM = CPM`, appends a trailing `protocol` column on LR tables only, and `--out-qc` emits a separate LR QC JSON with `null` for unrun steps.
+- **Rationale & STAR `SJ.out.tab` divergence:** `--out-sj` emits STAR's 9-column tab-separated junction table (1-based intron coordinates, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi counts, `max_overhang`) directly from pulsar's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest. By design, counts are **fragment-level** (deduplicated mate pairs rather than per-read), and pulsar's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply. Long-read `--out-counts` uses `TPM = CPM`, appends a trailing `protocol` column on LR tables only, and `--out-qc` emits a separate LR QC JSON with `null` for unrun steps.
 
 ---
 
@@ -414,15 +414,15 @@ All deltas below were measured on simulated data unless stated otherwise.
 ---
 
 ## Baseline Comparator Divergences (vs `STAR`, `minimap2`, `FRASER 2.0`, `OUTRIDER`)
-- **`STAR` vs PULSAR `NH`/`MAPQ`:** PULSAR uses a deterministic tie-break on
+- **`STAR` vs pulsar `NH`/`MAPQ`:** pulsar uses a deterministic tie-break on
   exact score, distance to a uniquely placed mate within `3 kb`, then
   coordinate; a mate within `3 kb` of only one copy (annotated introns not
-  counted) makes the read unique. `STAR` maps `MAPQ = 255` for unique hits whereas PULSAR uses
+  counted) makes the read unique. `STAR` maps `MAPQ = 255` for unique hits whereas pulsar uses
   Phred-scaled `MAPQ <= 60` (`SAMv1` convention).
-- **`FRASER 2.0` vs PULSAR `splice-screen --null bb-ae`:** PULSAR computes
+- **`FRASER 2.0` vs pulsar `splice-screen --null bb-ae`:** pulsar computes
   Intron-Jaccard directly from inline alignment counts without an intermediate
   BAM re-scan, uses deterministic Gavish–Donoho + injected-outlier `q` selection,
   and streams per-sample batches of 8 samples (`#377`) for bounded RSS.
-- **`minimap2` vs PULSAR `--long`:** PULSAR incorporates indexed VCF SNP alleles
+- **`minimap2` vs pulsar `--long`:** pulsar incorporates indexed VCF SNP alleles
   during both alignment and annotation-blind second opinion (`#383`) and runs
   inline read-backed phasing (`--out-phased-vcf`).

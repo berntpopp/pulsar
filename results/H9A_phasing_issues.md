@@ -3,7 +3,7 @@
 - **Branch:** `fix/gh-phasing-330-343` off `3ac6396`. Commits: `86183f9` (#341), `90074e4` (#342), `a41c5db` (#330),
   `515c97e` + `ae3c3d2` (#331), `83a312b` (#343, see `H9A_singleton_gate_and_rna_edit.md`).
 - **Data:** GIAB `HG002` ONT dRNA, 3 × 25k reads (`hg002_gm24385/gm26105/gm27730_ont_drna` in `data_manifest.toml`),
-  GRCh38 no-alt + GENCODE v46, truth `HG002_GRCh38_v4.2.1_phased.vcf.gz` restricted to PULSAR's `HG002_callable_dp4.bed`.
+  GRCh38 no-alt + GENCODE v46, truth `HG002_GRCh38_v4.2.1_phased.vcf.gz` restricted to pulsar's `HG002_callable_dp4.bed`.
 - **Oracle:** `hap.py --engine vcfeval` (PASS rows), `whatshap compare --tsv-pairwise`.
 - **Seed:** `42` (`PulsarConfig` default). **Host:** `slurm-hpc` `short`, 16 CPUs, `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
 - **Held-out rule:** thresholds were read on odd autosomes and checked on even autosomes + X.

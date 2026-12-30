@@ -115,7 +115,7 @@ fn resolve_chrom_id(
         .ok()
         .filter(|&id| id < u8::MAX)
         .ok_or_else(|| {
-            bad_bam("BAM uses >255 contigs with reads (PULSAR supports 255); filter to primary contigs first")
+            bad_bam("BAM uses >255 contigs with reads (pulsar supports 255); filter to primary contigs first")
         })?;
     remap[r_idx] = Some(next_id);
     names.push(name.clone());

@@ -25,7 +25,7 @@ pub struct BucketVerifyResult {
     pub tier: RealignTier,
 }
 
-/// Run PULSAR's 3-tier horizontal Zen 5 AVX-512 abridged verification cascade over a bucket.
+/// Run pulsar's 3-tier horizontal Zen 5 AVX-512 abridged verification cascade over a bucket.
 #[must_use]
 pub fn verify_bucket_cascade(
     tpl: &SplicedLocusTemplate,

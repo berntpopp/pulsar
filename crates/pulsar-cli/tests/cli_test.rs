@@ -298,7 +298,7 @@ fn verify_index_and_align_cli(bin: &str, tmp: &Path) {
         assert!(p.exists() && fs::metadata(p).is_ok_and(|m| m.len() > 0));
     }
     let sam_text = fs::read_to_string(&sam_file).unwrap_or_default();
-    assert!(sam_text.contains("@PG\tID:PULSAR\tPN:pulsar\tVN:"));
+    assert!(sam_text.contains("@PG\tID:pulsar\tPN:pulsar\tVN:"));
     assert!(sam_text.contains("DS:config_sha256="));
     let prov_p = Path::new(&format!("{}.prov.json", sam_file.display())).to_path_buf();
     let cfg_p = Path::new(&format!("{}.config.toml", sam_file.display())).to_path_buf();

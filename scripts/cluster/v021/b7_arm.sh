@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# B7 SR cohort arm with another PULSAR binary, run exactly like the primary (VCF-free) arm
-# $B/runs/pulsar_novcf/sr: the B7 align.sh / cohort.sh with PULSAR swapped for <bin>, outputs in
+# B7 SR cohort arm with another pulsar binary, run exactly like the primary (VCF-free) arm
+# $B/runs/pulsar_novcf/sr: the B7 align.sh / cohort.sh with pulsar swapped for <bin>, outputs in
 # $B/runs/<arm>/sr, time logs in $B/logs/time/<arm>/sr. Then the B7 scorer on that arm.
 # Usage (login node): bash b7_arm.sh <arm> <pulsar bin> [index (default: the cohort's sr.pidx)]
 set -euo pipefail

@@ -1,4 +1,4 @@
-//! Contract with `pulsar-sim` (v0.2.9, commit `94941bc0f24515de394db8d59632500367100698`): PULSAR's
+//! Contract with `pulsar-sim` (v0.2.9, commit `94941bc0f24515de394db8d59632500367100698`): pulsar's
 //! native tables match the columns `pulsar-sim` reads (`--out-fraser`, `--out-counts`,
 //! `--out-fusions`, `splice-screen`, `outrider`), and `pulsar-sim v0.2.9` scores them directly
 //! alongside its stratified `ScoreReport` schema.

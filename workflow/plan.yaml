@@ -1,4 +1,4 @@
-# Pre-registered Omnibenchmark-style benchmark plan for PULSAR (Issues #18, #21, #32, #33, #36).
+# Pre-registered Omnibenchmark-style benchmark plan for pulsar (Issues #18, #21, #32, #33, #36).
 # Frozen at tag `prereg-v1`. Datasets are referenced exclusively by `data_manifest.toml` ID.
 schema_version: "1.0"
 preregistration_tag: "prereg-v1"
@@ -6,7 +6,7 @@ master_seed: 42
 
 simulator:
   repo: "../pulsar-sim"
-  # Amended 2026-12-22 (was v0.1.0): PULSAR v0.20+ `--out-fraser` tables are only scored correctly by
+  # Amended 2026-12-22 (was v0.1.0): pulsar v0.20+ `--out-fraser` tables are only scored correctly by
   # pulsar-sim >= 0.2.1. The `config` key named workflow/sim_chr22.toml, which was never committed; the
   # simulation parameters are those in scripts/cluster/run_b1_b2_b6.py. No suite or metric changed.
   version: ">=0.2.1"
@@ -108,7 +108,7 @@ suites:
     scorers: ["happy_vcfeval", "whatshap_compare"]
 
   B5_downstream_interop:
-    description: "Downstream interoperability: WhatsHap, bcftools, and feature/junction quantification on PULSAR BAM vs minimap2/STAR BAM (#33)"
+    description: "Downstream interoperability: WhatsHap, bcftools, and feature/junction quantification on pulsar BAM vs minimap2/STAR BAM (#33)"
     pipelines:
       - "pulsar_bam -> whatshap_phase"
       - "minimap2_bam -> whatshap_phase"

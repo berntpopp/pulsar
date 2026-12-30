@@ -21,7 +21,7 @@ def bgzf(data: bytes) -> bytes:
 
 
 def bam(records: int) -> bytes:
-    text = b"@HD\tVN:1.6\n@PG\tID:PULSAR\n"
+    text = b"@HD\tVN:1.6\n@PG\tID:pulsar\n"
     return b"BAM\1" + len(text).to_bytes(4, "little") + text + bytes(4) + (b"\4\0\0\0" + b"rec!") * records
 
 

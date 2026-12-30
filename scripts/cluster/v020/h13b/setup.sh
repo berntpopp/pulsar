@@ -56,6 +56,6 @@ case $1 in
       --expr_file expr3.tsv --ont --read_type cDNA -nt 1 --ISM 500 --NIC 1000 --NNC 1000 -k $T -s 42 >design.log 2>&1 || true
     awk -F'\t' 'NR==FNR{c[$1];next} /^#/||($1 in c)' "$FA.fai" design_modified.gtf >$B/index/reduced.gtf
     ln -sfn $B/index/reduced.gtf $H/reduced.gtf && md5sum $B/index/reduced.gtf && grep -c "	transcript	" $B/index/reduced.gtf ;;
-  index) # hidden-junction PULSAR index from the reduced GTF; arg: pulsar binary [out name]
+  index) # hidden-junction pulsar index from the reduced GTF; arg: pulsar binary [out name]
     $2 index --fasta $FA --gtf $B/index/reduced.gtf --threads $T -o $H/${3:-pulsar_reduced.pidx} >$H/logs/${3:-pulsar_reduced}.index.log 2>&1 ;;
 esac

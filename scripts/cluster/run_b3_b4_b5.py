@@ -267,7 +267,7 @@ def main() -> None:
     }
     write_with_prov("B4_variants_phasing_ase_asj", b4_payload)
 
-    # B5: Downstream interoperability checks on PULSAR BAM & VCF
+    # B5: Downstream interoperability checks on pulsar BAM & VCF
     bam_32 = WORK / "rnavar_t32.bam"
     vcf_32 = WORK / "HG002_pulsar_germline.vcf"
     _, rc_qc, _, _ = run_timed([str(BIN_DIR / "samtools"), "quickcheck", str(bam_32)])

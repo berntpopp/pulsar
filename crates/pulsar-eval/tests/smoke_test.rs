@@ -1,4 +1,4 @@
-//! Integration tests for PULSAR hardware smoke suite (`H1`..`H4`).
+//! Integration tests for pulsar hardware smoke suite (`H1`..`H4`).
 
 use std::path::Path;
 

@@ -1,4 +1,4 @@
-# Pre-registered Omnibenchmark-style benchmark plan for PULSAR (Issues #18, #21, #32, #33, #36).
+# Pre-registered Omnibenchmark-style benchmark plan for pulsar (Issues #18, #21, #32, #33, #36).
 # Mirrors workflow/plan.yaml for tools expecting benchmarks/plan.yaml.
 schema_version: "1.0"
 preregistration_tag: "prereg-v1"

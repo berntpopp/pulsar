@@ -1,4 +1,4 @@
-# External public dataset manifest for PULSAR.
+# External public dataset manifest for pulsar.
 # Downloaded into `data/raw/` (gitignored) and verified (SHA-256 + byte size)
 # by `python3 scripts/fetch_data.py`.
 

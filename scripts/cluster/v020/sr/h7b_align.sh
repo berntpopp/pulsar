@@ -6,7 +6,7 @@
 #SBATCH --time=2:00:00
 #SBATCH --exclude=hpc-node
 #SBATCH --output=$SCRATCH/v020/sr/logs/%x.%A_%a.log
-# H7b (24 samples) as pulsar-sim h7_cohort_benchmark.sh runs PULSAR; BAM for CTRL_01 + CASE_01..04.
+# H7b (24 samples) as pulsar-sim h7_cohort_benchmark.sh runs pulsar; BAM for CTRL_01 + CASE_01..04.
 #   sbatch -a 0-23 h7b_align.sh <arm>   arm = <tag>[on]; binary $V/target-<tag>-plain; 'on' adds --learn-single-fragment
 set -euo pipefail
 V=$SCRATCH/v020; SIM=$SCRATCH/h7b/sim

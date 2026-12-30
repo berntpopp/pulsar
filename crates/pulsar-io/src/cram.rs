@@ -1,6 +1,6 @@
-//! Pure-Rust reference-delta columnar `PCRM` (`.pcrm` / `.cram`) container encoder and decoder for `PULSAR`.
+//! Pure-Rust reference-delta columnar `PCRM` (`.pcrm` / `.cram`) container encoder and decoder for `pulsar`.
 //!
-//! Implements PULSAR's `PCRM` reference-compressed columnar alignment container with a 27-byte
+//! Implements pulsar's `PCRM` reference-compressed columnar alignment container with a 27-byte
 //! `PCRM\x02\x00PULSAR_CRAM_CONTAINER` magic preamble and `samtools`-compatible `@SQ` reference
 //! dictionary, organizing coordinate-sorted paired-end alignments into 4 homogeneous columnar
 //! streams (`qname_stream`, `coord_flags_stream`, `spans_cigar_stream`, `ref_diff_qual_stream`)
@@ -33,7 +33,7 @@ use crate::fasta::{ContigView, FastaContig};
 use crate::fastq::FastqPair;
 use crate::retry_io::RetryIo;
 
-/// 27-byte PULSAR-specific columnar container magic preamble; bytes 4 and 5 are the version.
+/// 27-byte pulsar-specific columnar container magic preamble; bytes 4 and 5 are the version.
 pub const CRAM_MAGIC: [u8; 27] = *b"PCRM\x02\x00PULSAR_CRAM_CONTAINER";
 /// Alias for [`CRAM_MAGIC`].
 pub const CRAM_FILE_DEF: [u8; 27] = CRAM_MAGIC;

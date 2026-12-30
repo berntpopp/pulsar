@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a sealed results-bundle/v1 archive for PULSAR (+ optional pulsar-sim & pulsar-analyses).
+"""Export a sealed results-bundle/v1 archive for pulsar (+ optional pulsar-sim & pulsar-analyses).
 
 Zero non-stdlib Python dependencies. Delegates sealing to `mskit bundle pack --ro-crate`
 when available on PATH, with a pure-stdlib results-bundle/v1 fallback.

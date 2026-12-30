@@ -1,4 +1,4 @@
-# PULSAR Pre-Registered Falsifiable Hypotheses (`H1`–`H9`)
+# pulsar Pre-Registered Falsifiable Hypotheses (`H1`–`H9`)
 
 Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every accuracy/throughput claim is gated by a pre-registered hypothesis with explicit metric definitions, dataset manifest IDs, competitor versions/flags, and pass/fail gate thresholds (`#11`, `#32`, `#36`).
 
@@ -91,7 +91,7 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 ---
 
 ## H6 — Whole-Human-Genome (`GRCh38` + `GENCODE`) Head-to-Head vs `STAR 2.7.11b` & `minimap2 2.28`
-- **Hypothesis:** On the full primary assembly of human `GRCh38` (`24` canonical chromosomes `chr1..chr22, chrX, chrY` + `chrM`) with `GENCODE` transcript annotations and dbSNP VCF variants, `PULSAR` builds its `VariantSplicedIndex` and aligns paired-end RNA-seq fragments with inline Intron-Jaccard quantification faster than `STAR 2.7.11b` and `minimap2 2.28` on matched thread counts while meeting ground-truth accuracy gates (`truth_eval`).
+- **Hypothesis:** On the full primary assembly of human `GRCh38` (`24` canonical chromosomes `chr1..chr22, chrX, chrY` + `chrM`) with `GENCODE` transcript annotations and dbSNP VCF variants, `pulsar` builds its `VariantSplicedIndex` and aligns paired-end RNA-seq fragments with inline Intron-Jaccard quantification faster than `STAR 2.7.11b` and `minimap2 2.28` on matched thread counts while meeting ground-truth accuracy gates (`truth_eval`).
 - **Competitors & Exact Settings:**
   - `STAR 2.7.11b`: `STAR --runMode genomeGenerate --runThreadN <T>` and `STAR --runThreadN <T> --outSAMtype SAM`
   - `minimap2 2.28`: `minimap2 -t <T> -ax splice:sr` (short-read splice preset) and `minimap2 -t <T> -ax splice`
@@ -144,7 +144,7 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 ---
 
 ## H9 — Whole-Human-Genome (`GRCh38` + `GENCODE v46`) Multi-Platform Cohort Benchmark (`GIAB HG002/HG004/HG005` + `SG-NEx` + `Geuvadis`/`MAGE`)
-- **Hypothesis:** Across a shared whole-human-genome `GRCh38` (`24` primary chromosomes + `GENCODE v46` annotation) index (`--save-index` / `--load-index` `.pidx`), `PULSAR` executes a three-part whole-genome cohort evaluation:
+- **Hypothesis:** Across a shared whole-human-genome `GRCh38` (`24` primary chromosomes + `GENCODE v46` annotation) index (`--save-index` / `--load-index` `.pidx`), `pulsar` executes a three-part whole-genome cohort evaluation:
   1. **`H9A` (`NIST GIAB HG002 / HG004 / HG005` v4.2.1 Truth VCF + High-Confidence BED):** Native VCF-free long-read RNA variant calling and haplotype phasing evaluated strictly via external `hap.py --engine vcfeval` and `whatshap compare --tsv-pairwise` over callable RNA-seq regions (`build_callable_rna_bed`: `GIAB_highconf.bed` $\cap$ `RNA_DP >= 4` and `DP >= 10`) achieves high germline SNP $F_1$ and low switch error rate without fabricating TP/FP/FN counts when external oracle tools are absent.
   2. **`H9B` (`SG-NEx` 6-Cell-Line Whole-Genome ONT Cohort across `A549`, `H9`, `Hct116`, `HepG2`, `K562`, `MCF7`):** High primary mapping rate across whole-genome `directRNA` and `directcDNA` replicates with inline junction refinement, variant discovery, and `MEC` phasing.
   3. **`H9C` (`Geuvadis` 50-Sample Manifest Cohort + `MAGE` + `HG002` Whole-Genome Illumina PE Cohort):** High paired-end mapping rate with streaming zero-BAM **Intron-Jaccard Beta-Binomial Screen** (`recompute_cohort_beta_binomial`: leave-one-out cohort mean excluding $\text{denom} < \text{min\_coverage}$, per-junction MLE overdispersion $\hat{\rho}$, and exact log-space Beta-Binomial two-sided tail $p$-values with Benjamini-Hochberg FDR control).
@@ -156,7 +156,7 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 - **Competitors & Oracles:**
   - Variant & Phasing Truth Oracles: `hap.py` (`vcfeval` engine) and `whatshap compare --tsv-pairwise`
   - Alignment & Variant Baselines: `minimap2 2.28 -ax splice -uf -k14`, `STAR 2.7.11b`, `bcftools 1.21 mpileup + call`, `longcallR`
-  - Splicing Outlier Baseline: External R/Bioconductor `FRASER 2.0` (denoising autoencoder + Beta-Binomial; compared as an external black-box oracle against PULSAR's inline **Intron-Jaccard Beta-Binomial Screen**)
+  - Splicing Outlier Baseline: External R/Bioconductor `FRASER 2.0` (denoising autoencoder + Beta-Binomial; compared as an external black-box oracle against pulsar's inline **Intron-Jaccard Beta-Binomial Screen**)
 - **Metrics (`h9_giab.rs`, `h9_cohort.rs`, `cohort_screen.rs`):**
   - `callable_bases_dp4`, `callable_bases_dp10` (`GIAB_highconf.bed` $\cap$ `RNA_DP >= min_dp`)
   - `external_oracle_verified`, `gate_passed`, `snp_precision`, `snp_recall`, `snp_f1`, `indel_precision`, `indel_recall`, `indel_f1` (from `parse_happy_summary_csv`)
@@ -187,7 +187,7 @@ Every architectural pillar in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and every 
 - **Result (2026-11-17):** refuted. With the gate flags, TPR/FDR moved from 0.586/0.156 to 0.584/0.160; with the default flags, from 0.613/0.274 to 0.615/0.261. Gate 5 still fails. The change is kept as a correctness fix (one block rule for every gene lookup).
 
 ## H12 — Gene ASE recall and VCF-free precision (`#370`, gate 6)
-- **Hypothesis:** PULSAR's gate-6 allelic-imbalance recall gap to GATK (0.750 vs 0.917) and the VCF-free ASE (`--ase-from-calls`) precision of 0.60 have identifiable causes; fixing the dominant one reaches AI recall `>= 0.85` with precision `>= 0.8`.
+- **Hypothesis:** pulsar's gate-6 allelic-imbalance recall gap to GATK (0.750 vs 0.917) and the VCF-free ASE (`--ase-from-calls`) precision of 0.60 have identifiable causes; fixing the dominant one reaches AI recall `>= 0.85` with precision `>= 0.8`.
 - **Dataset:** B7 SR simulation (100 samples, `pulsar-sim` seed 42); HG002 GM24385 Illumina PE RNA-seq (first 200k pairs) with GIAB v4.2.1 for the real-data cost of the editing rule.
 - **Competitor / oracle:** GATK ASEReadCounter on the same panel het SNPs (B7 `gatk_ase`); B7 scorer `score.py --sections ase`; GIAB v4.2.1 high-confidence calls.
 - **Gate:** AI recall `>= 0.85` and precision `>= 0.8` (panel arm); VCF-free precision `>= 0.8`; byte-identical output at 16 and 3 threads; regression gate vs `8889a50` explained.

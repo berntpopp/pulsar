@@ -281,7 +281,7 @@ impl OutlierParams {
     }
 }
 
-/// Complete resolved configuration for a PULSAR run (`#17`).
+/// Complete resolved configuration for a pulsar run (`#17`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PulsarConfig {

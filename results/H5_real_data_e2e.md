@@ -8,7 +8,7 @@
 - **Seed / Determinism:** `Deterministic input-order frag_id + BTreeMap reduction`
 - **Command:** `RUSTFLAGS="-C target-cpu=native" scripts/bench_lock.sh cargo run --release -p pulsar-cli -- smoke h5`
 
-# PULSAR `H5` Real Data Report
+# pulsar `H5` Real Data Report
 
 ## `GIAB` `GM12878` `rnavar`
 - Bases: 40001, SNPs: 1984, GTFs: 12, Frags: 4159 (mapped: 3842, spliced: 48, phased ALT: 3)

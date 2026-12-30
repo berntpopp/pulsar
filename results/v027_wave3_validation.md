@@ -1,4 +1,4 @@
-# PULSAR `v0.27` — Wave 3 Consolidated Validation Report
+# pulsar `v0.27` — Wave 3 Consolidated Validation Report
 
 - **Package:** Wave 3 `P3.4` (`validation`, [`docs/IDEAS_AND_NEXT_STEPS_v0.27.md`](../docs/IDEAS_AND_NEXT_STEPS_v0.27.md) §2 `I8` steps 5–6, §4.2 `P3.4`, §5.1)
 - **Evaluated Branch / SHA:** `wave-3` (`3f3653765e2f84809ae6826561750ef209d13ee2`, integrating Waves 0–3 packages `P0.1`–`P3.5`)
@@ -97,8 +97,8 @@ Following the Wave 0 `P0.6` `GO` verdict ([`results/v027_qual_ablation.md`](v027
 To eliminate callable-denominator drift across aligners and releases (see `docs/IDEAS_AND_NEXT_STEPS_v0.27.md` §2 `I8` step 5 and §5.2 safeguard 4), [`scripts/cluster/v027_happy_3bed.sh`](../scripts/cluster/v027_happy_3bed.sh) always evaluates and reports every RNA-seq VCF on **three explicit BEDs** for each depth threshold `k ∈ {4, 8, 15}`:
 
 1. **BED 1 — Per-tool `DP >= k` ∩ GIAB high-confidence BED:** Computed directly from the evaluated tool's primary `MAPQ >= 15` alignments (`samtools depth -q 0 -Q 15` merged into intervals and intersected with GIAB `highconf.bed`). Matches historical per-tool callable denominators.
-2. **BED 2 — SHA-256-frozen `v0.26.0` PULSAR `DP >= k` ∩ GIAB high-confidence BED:** Verified against an explicit `--frozen-bed-sha256` checksum before `hap.py` runs, isolating `v0.26.0 -> v0.27` calling changes from alignment-coverage shifts.
-3. **BED 3 — Aligner-independent expressed-GTF-exon ∩ GIAB high-confidence BED:** Derived from GTF exons of expressed genes (independent of any single aligner's BAM) intersected with GIAB `highconf.bed`, enabling apples-to-apples cross-tool comparisons (`PULSAR` vs `STAR + bcftools` / `minimap2 + bcftools`).
+2. **BED 2 — SHA-256-frozen `v0.26.0` pulsar `DP >= k` ∩ GIAB high-confidence BED:** Verified against an explicit `--frozen-bed-sha256` checksum before `hap.py` runs, isolating `v0.26.0 -> v0.27` calling changes from alignment-coverage shifts.
+3. **BED 3 — Aligner-independent expressed-GTF-exon ∩ GIAB high-confidence BED:** Derived from GTF exons of expressed genes (independent of any single aligner's BAM) intersected with GIAB `highconf.bed`, enabling apples-to-apples cross-tool comparisons (`pulsar` vs `STAR + bcftools` / `minimap2 + bcftools`).
 
 **Status:** Script implemented and syntax-checked (`bash -n scripts/cluster/v027_happy_3bed.sh` PASS). Execution on `HG002` (`107.4M` PE, `5.00M` Kinnex, `7.01M` dRNA) and held-out `HG001` (`150k` dRNA) is **`CLUSTER_PENDING`** on `slurm-hpc`.
 

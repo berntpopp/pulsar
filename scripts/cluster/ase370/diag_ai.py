@@ -1,4 +1,4 @@
-"""Per truth ASE event: PULSAR gene row vs GATK ASEReadCounter per-gene sums (B7 scorer rules)."""
+"""Per truth ASE event: pulsar gene row vs GATK ASEReadCounter per-gene sums (B7 scorer rules)."""
 import sys
 from collections import defaultdict
 from pathlib import Path

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# H13b hidden-junction test: align one simulator's 2M 2x75 pairs with PULSAR against the SQANTI-SIM reduced
+# H13b hidden-junction test: align one simulator's 2M 2x75 pairs with pulsar against the SQANTI-SIM reduced
 # GTF + its index, then score primary alignments.
 #   sbatch h13b_job.sh <pulsar|rsem|flux> <tag> <pulsar-binary> [extra pulsar align args]
 #   -> $H/out/<tag>/<sim>/{pulsar.bam,score.json,align.time}; PIDX=<index> overrides the shared index

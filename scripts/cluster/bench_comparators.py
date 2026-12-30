@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Unified multi-tool comparator benchmark runner for PULSAR (#385).
+"""Unified multi-tool comparator benchmark runner for pulsar (#385).
 
-Executes pinned black-box comparator commands (PULSAR, STAR, HISAT2, minimap2,
+Executes pinned black-box comparator commands (pulsar, STAR, HISAT2, minimap2,
 FRASER 2.0, OUTRIDER, Arriba, STAR-Fusion) and writes a standardized JSON record
 containing `sizing` and `accuracy` blocks for `scripts/render_comparator_report.py`.
 
@@ -246,7 +246,7 @@ def selftest() -> int:
         entry = {
             "domain": "sr_alignment",
             "dataset": "selftest_sr",
-            "tool": "PULSAR",
+            "tool": "pulsar",
             "tool_version": "0.24.0",
             "threads": 4,
             "n_reads": 10000,
@@ -307,7 +307,7 @@ def selftest() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="PULSAR comparator benchmark runner")
+    ap = argparse.ArgumentParser(description="pulsar comparator benchmark runner")
     ap.add_argument("--spec", type=Path, help="JSON spec file listing benchmark runs")
     ap.add_argument("--out", type=Path, help="Output standardized JSON report path")
     ap.add_argument("--selftest", action="store_true", help="Run offline schema selftest")

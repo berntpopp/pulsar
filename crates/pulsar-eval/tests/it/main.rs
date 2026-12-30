@@ -244,14 +244,14 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
     );
     let (rg, pg) = (
         "ID:rg1\\tSM:sample1",
-        "@PG\tID:PULSAR\tPN:pulsar\tVN:0.9.0\tCL:pulsar align",
+        "@PG\tID:pulsar\tPN:pulsar\tVN:0.9.0\tCL:pulsar align",
     );
     if let Ok(w) = open_sam_writer(&hdr_sam, &fa_contigs, Some(rg), Some(pg)) {
         assert!(!hdr_sam.exists(), "published by finish, not at open");
         assert!(w.finish().is_ok_and(|d| d.is_some()));
     }
     let hdr_text = std::fs::read_to_string(&hdr_sam).unwrap_or_default();
-    assert_eq!(hdr_text.matches("@PG\tID:PULSAR").count(), 1);
+    assert_eq!(hdr_text.matches("@PG\tID:pulsar").count(), 1);
     assert!(hdr_text.contains("@RG\tID:rg1\tSM:sample1\n"));
 
     let _ = std::fs::write(
@@ -277,7 +277,7 @@ fn open_sam_writer_and_custom_bench_emit_single_pg_and_rg_tag() {
     };
     assert!(run_custom_genome_benchmark(&spec).is_ok());
     let sam_text = std::fs::read_to_string(&out_sam).unwrap_or_default();
-    assert_eq!(sam_text.matches("@PG\tID:PULSAR").count(), 1);
+    assert_eq!(sam_text.matches("@PG\tID:pulsar").count(), 1);
     assert!(sam_text.contains("\tRG:Z:rg1"));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

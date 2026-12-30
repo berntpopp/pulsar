@@ -19,7 +19,7 @@ Report vulnerabilities privately through GitHub Security Advisories:
 
 Please include:
 
-- The PULSAR version or git commit SHA (`pulsar --version --verbose`).
+- The pulsar version or git commit SHA (`pulsar --version --verbose`).
 - A minimal input or command that reproduces the issue (for example, malformed FASTA/FASTQ/GTF/VCF/`.pidx` inputs causing out-of-bounds access, memory exhaustion, or path traversal).
 - Your assessment of impact.
 
@@ -27,4 +27,4 @@ Maintainers aim to acknowledge private reports within 7 days and coordinate a fi
 
 ## Scope Note
 
-PULSAR is research software and is not certified for clinical diagnostic use. Do not attach identifiable patient data to vulnerability reports.
+pulsar is research software and is not certified for clinical diagnostic use. Do not attach identifiable patient data to vulnerability reports.

@@ -51,7 +51,7 @@ HISTORICAL_NOTES = [
     "  `20 / 8` = `0.714` at `16d49f9` ([`H9A_phasing_issues.md`](H9A_phasing_issues.md)); `32 / 10` = `0.762` at `f87e8b0`",
     "  ([`H9A_issue346.md`](H9A_issue346.md)), `gate_passed = false` in [`v0.19.1`](v0.19.1_integration.md), unchanged in",
     "  [`v0.20`](v0.20_integration.md). `B4` scores the same calls and was not re-run on its own. No later measurement is recorded.",
-    "- **H4** compares PULSAR's streamed counts with a brute-force recount of the same BAMs, not with FRASER output.",
+    "- **H4** compares pulsar's streamed counts with a brute-force recount of the same BAMs, not with FRASER output.",
     "  **H8** checks internal consistency only; no external truth was scored.",
 ]
 
@@ -339,7 +339,7 @@ def render_all(
     historical_rows = [row for _, row in sorted(historical_by_hid.items())]
 
     index_lines = [
-        "# PULSAR — Generated Benchmark Results Summary",
+        "# pulsar — Generated Benchmark Results Summary",
         "",
         "> Generated automatically by `python3 scripts/render_results.py` from `results/raw/*.json` and `.prov.json` (with historical `v0.12.0` rows backfilled from `results/ro-crate-metadata.json`). Never hand-edit.",
         "",
@@ -429,7 +429,7 @@ def selftest() -> int:
                     {
                         "@id": "#run-B1_short_read_truth-1",
                         "@type": "CreateAction",
-                        "name": "PULSAR execution (B1_short_read_truth)",
+                        "name": "pulsar execution (B1_short_read_truth)",
                         "instrument": {
                             "git_sha": LEGACY_V012_SHA,
                             "git_dirty": False,
@@ -441,7 +441,7 @@ def selftest() -> int:
                     {
                         "@id": "#run-H7_long_read_rnaseq-1",
                         "@type": "CreateAction",
-                        "name": "PULSAR execution (H7_long_read_rnaseq)",
+                        "name": "pulsar execution (H7_long_read_rnaseq)",
                         "instrument": {
                             "git_sha": LEGACY_V012_SHA,
                             "git_dirty": False,
@@ -498,7 +498,7 @@ def selftest() -> int:
                     {
                         "@id": "#run-H7_long_read_rnaseq-1",
                         "@type": "CreateAction",
-                        "name": "PULSAR execution (H7_long_read_rnaseq)",
+                        "name": "pulsar execution (H7_long_read_rnaseq)",
                         "instrument": {
                             "git_sha": LEGACY_V012_SHA,
                             "git_dirty": False,

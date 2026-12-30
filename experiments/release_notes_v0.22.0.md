@@ -1,4 +1,4 @@
-PULSAR v0.22.0 adds fusion calling for short and long reads, an NB-autoencoder expression-outlier caller (now the default), strand- and ambiguity-aware gene counts, VCF-free gene ASE, and junction-recall fixes. Long reads get about 30 % faster. Results are now byte-identical across CPU types.
+pulsar v0.22.0 adds fusion calling for short and long reads, an NB-autoencoder expression-outlier caller (now the default), strand- and ambiguity-aware gene counts, VCF-free gene ASE, and junction-recall fixes. Long reads get about 30 % faster. Results are now byte-identical across CPU types.
 
 ## Behaviour changes
 - **`pulsar outrider` defaults to `--null nb-ae`.** The encoding dimension is chosen automatically when `--latent-q` is not given, and it is written to `<out>.latent_q.tsv`. Output changes relative to v0.21. `--null t` keeps the v0.21 caller with its `n/5` default `q`.
@@ -53,13 +53,13 @@ Details: `results/v0.22_outrider_qsel.md`, `results/v022_fusion_precision.md`, `
 
 ### Long-read fusions vs CTAT-LR-Fusion (added after release)
 
-B7 CASE samples, truth fusions with ≥ 3 reads, PULSAR at `--fusion-min-reads 2`:
+B7 CASE samples, truth fusions with ≥ 3 reads, pulsar at `--fusion-min-reads 2`:
 
-| platform | PULSAR recall / precision / calls per sample | CTAT-LR-Fusion recall / precision / calls per sample |
+| platform | pulsar recall / precision / calls per sample | CTAT-LR-Fusion recall / precision / calls per sample |
 |---|---|---|
 | HiFi | 1.000 / 0.405 / 6.2 | 0.815 / 0.058 / 40.2 |
 | ONT dRNA | 1.000 / 0.561 / 4.8 | 0.862 / 0.070 / 38.1 |
 | ONT cDNA | 1.000 / 0.238 / 10.2 | 0.857 / 0.115 / 21.8 |
 
-PULSAR's fusion calling adds 0–1 % CPU to `align --long`. CTAT-LR-Fusion takes 1.9–8.3 CPU-h and about 15 GiB per sample, plus a one-off 290 CPU-h index build.
+pulsar's fusion calling adds 0–1 % CPU to `align --long`. CTAT-LR-Fusion takes 1.9–8.3 CPU-h and about 15 GiB per sample, plus a one-off 290 CPU-h index build.
 

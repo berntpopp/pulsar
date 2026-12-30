@@ -1,4 +1,4 @@
-# AGENTS.md — PULSAR
+# AGENTS.md — pulsar
 
 Next-generation variant-graph & inline aberrant-splicing RNA-seq aligner in Rust (`MIT`). Read [`ARCHITECTURE.md`](ARCHITECTURE.md) first for the hardware-calibrated 5-pillar architecture and 4 smoke-test specifications.
 

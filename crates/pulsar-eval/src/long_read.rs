@@ -392,7 +392,7 @@ fn remap_bam_chroms_to_index(
     remap_bam_ref_ids(index, bam);
 }
 
-/// Compare PULSAR long-read loci against `minimap2` oracle loci with strict chromosome checking (`#7`).
+/// Compare pulsar long-read loci against `minimap2` oracle loci with strict chromosome checking (`#7`).
 #[must_use]
 #[expect(
     clippy::implicit_hasher,

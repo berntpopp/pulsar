@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""#368: per-gene agreement of PULSAR gene counts with featureCounts (B7 SR, -p --countReadPairs -s 2,
+"""#368: per-gene agreement of pulsar gene counts with featureCounts (B7 SR, -p --countReadPairs -s 2,
 no -O / -M: ambiguous and multi-mapped pairs dropped) for each arm over every sample.
 Per sample, over genes with featureCounts >= 10: Pearson r of log2(c + 1) and the fraction with
-|PULSAR - FC| / FC > 0.05; reported as the median over samples, plus pooled totals.
+|pulsar - FC| / FC > 0.05; reported as the median over samples, plus pooled totals.
 usage: fc_concord.py <arm> [<arm> ...]   (arm = runs/<arm>/sr/<s>/<s>.genes.tsv)"""
 import csv
 import math

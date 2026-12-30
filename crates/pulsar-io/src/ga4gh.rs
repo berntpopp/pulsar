@@ -302,10 +302,10 @@ pub fn format_sam_header_with_rg_and_cl<C: ContigView>(
         Some(cl) => {
             let _ = writeln!(
                 out,
-                "@PG\tID:PULSAR\tPN:pulsar\tVN:{program_version}\tCL:{cl}"
+                "@PG\tID:pulsar\tPN:pulsar\tVN:{program_version}\tCL:{cl}"
             );
         }
-        None => _ = writeln!(out, "@PG\tID:PULSAR\tPN:pulsar\tVN:{program_version}"),
+        None => _ = writeln!(out, "@PG\tID:pulsar\tPN:pulsar\tVN:{program_version}"),
     }
     out
 }

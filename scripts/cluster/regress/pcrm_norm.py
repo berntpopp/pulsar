@@ -1,4 +1,4 @@
-"""Print a PULSAR PCRM (.cram/.pcrm) container as its SAM header text minus @PG VN/DS/CL, then the
+"""Print a pulsar PCRM (.cram/.pcrm) container as its SAM header text minus @PG VN/DS/CL, then the
 SHA-256 of every byte after the header (slices, terminator) without the checksums, so two releases
 compare exactly bar @PG, also an old one that writes no checksums (format 1.0) with a new one (2.0).
 

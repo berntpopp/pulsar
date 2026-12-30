@@ -1,4 +1,4 @@
-"""#365 measure-first: hidden truth junctions missed by a PULSAR arm (0 bp), split by gene in/absent from aligner.gtf;
+"""#365 measure-first: hidden truth junctions missed by a pulsar arm (0 bp), split by gene in/absent from aligner.gtf;
 write up to 3 supporting truth reads per missed junction for lr_seed_diag.
   missed.py select <plat> <cache_dir> <outdir>   -> <outdir>/<plat>.missed.tsv, <plat>.reads.tsv
   missed.py table <plat> <outdir> <diag.tsv>     -> markdown row(s)

@@ -1,4 +1,4 @@
-"""Emulate PULSAR's phased gene ASE on GATK ASEReadCounter site counts (panel arm), two site->gene rules:
+"""Emulate pulsar's phased gene ASE on GATK ASEReadCounter site counts (panel arm), two site->gene rules:
 exon: every gene with an exon over the site (--ase-overlap all); span: every gene whose span covers it.
 Per phase block: best site per 300-bp window, summed; beta-binomial rho 0.005 two-sided; depth >= 5; BH.
 Scored with the B7 rules (recall per event kind, precision vs skewed|event genes)."""

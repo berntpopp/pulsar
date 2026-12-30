@@ -1,4 +1,4 @@
-//! `pulsar`: Command-line driver for PULSAR hardware smoke tests (`H1`..`H4`),
+//! `pulsar`: Command-line driver for pulsar hardware smoke tests (`H1`..`H4`),
 //! real human RNA-seq + `VCF` + `FRASER` 2.0 validation (`H5`), and `GA4GH` utilities.
 
 use std::ffi::OsString;
@@ -41,11 +41,11 @@ enum CliError {
     Fs(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("PULSAR I/O error: {0}")]
+    #[error("pulsar I/O error: {0}")]
     PulsarIo(#[from] IoError),
     #[error("smoke gate failed: {0}")]
     GateFailed(String),
-    #[error("PULSAR evaluation error: {0}")]
+    #[error("pulsar evaluation error: {0}")]
     Eval(#[from] EvalError),
 }
 
@@ -228,7 +228,7 @@ fn usage_text() -> String {
         }
     }
     s.push_str(
-        "\nNote: .cram / .pcrm outputs use PULSAR's PCRM reference-compressed columnar alignment container\n\
+        "\nNote: .cram / .pcrm outputs use pulsar's PCRM reference-compressed columnar alignment container\n\
          (round-tripped via pulsar_io::cram::read_cram_to_observations).",
     );
     s
@@ -501,8 +501,8 @@ fn exec_h4(opts: &SmokeOpts, sha: &str) -> Result<(), CliError> {
          | Synthetic PE fragments (`N`) | `{}` | — |\n\
          | Inline 16-core tensor + Jaccard throughput | `{:.2} M frags/s` | `>= {min_mfrags:.0} M frags/s`{note} |\n\
          | `FRASER` package example BAMs re-counted | `{}` (`{}` frags) | `3` (`sample1..3.bam`) |\n\
-         | Split counts (`n_{{d,a}}`) equal PULSAR's brute-force recount (not `FRASER` output) | `{}` | `true` |\n\
-         | Eroded unsplit counts (`u_d, u_a`) equal PULSAR's brute-force recount | `{}` | `true` |\n\
+         | Split counts (`n_{{d,a}}`) equal pulsar's brute-force recount (not `FRASER` output) | `{}` | `true` |\n\
+         | Eroded unsplit counts (`u_d, u_a`) equal pulsar's brute-force recount | `{}` | `true` |\n\
          | Extracted `Outrigger` `SE` / `MXE` events | `{} SE`, `{} MXE` | — |\n",
         r.markdown_summary(),
         r.synthetic_fragments,

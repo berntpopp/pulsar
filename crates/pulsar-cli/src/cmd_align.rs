@@ -103,8 +103,8 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
 fn warn_pcrm_name(opts: &AlignOpts) {
     if let Some(cram_p) = opts.out_cram.as_deref().filter(|p| ext_of(p) == "cram") {
         eprintln!(
-            "[pulsar::warning] Writing PULSAR PCRM columnar container to '{}'. \
-             Note: PCRM is PULSAR's native reference-compressed format, not GA4GH CRAM 3.0. \
+            "[pulsar::warning] Writing pulsar PCRM columnar container to '{}'. \
+             Note: PCRM is pulsar's native reference-compressed format, not GA4GH CRAM 3.0. \
              Use .pcrm extension or output .bam for standard tools.",
             cram_p.display()
         );

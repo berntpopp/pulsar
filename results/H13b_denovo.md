@@ -7,7 +7,7 @@
 ## Hidden-junction test (H13b)
 
 - **Reads:** 2M 2x75 bp unstranded pairs per simulator: pulsar-sim, RSEM and Flux Simulator (`$SCR/denovo/sb/norm/sr/<sim>/{R1,R2}.fq.gz`, truth `truth.tsv`).
-- **Hidden junctions:** every aligner gets only the SQANTI-SIM reduced GTF (`sb/index/reduced.gtf`), so the truth junctions missing from it must be found de novo. PULSAR: `pulsar_reduced.pidx` built from that GTF. STAR 2.7.11b: `--twopassMode Basic` on a reduced-`sjdb` index. HISAT2 2.2.1: plain index plus `--known-splicesite-infile reduced.ss`.
+- **Hidden junctions:** every aligner gets only the SQANTI-SIM reduced GTF (`sb/index/reduced.gtf`), so the truth junctions missing from it must be found de novo. pulsar: `pulsar_reduced.pidx` built from that GTF. STAR 2.7.11b: `--twopassMode Basic` on a reduced-`sjdb` index. HISAT2 2.2.1: plain index plus `--known-splicesite-infile reduced.ss`.
 - **Scorer:** `$SCR/denovo/tools/score.py` on primary alignments (`samtools view -F 0x904`). "Novel read-junctions" = truth junction occurrences absent from the reduced GTF that the read's primary alignment reproduces exactly. "False novel junctions" = distinct aligned junctions in neither the GTF nor the truth.
 - **Command:** `sbatch -p short -c 16 --mem=32G $SCR/int/h13b_job.sh <sim> pulsar <tag> <bin>` (a copy of `$SCR/denovo/tools/job_novel.sh` writing to `$SCR/int/h13b`); summary: `python3 -I $SCR/int/h13sum.py $SCR/int/h13b`.
 
@@ -26,7 +26,7 @@
 
 - Annotated read-junction recall and read-junction precision do not move between int2, mrg, fx3 and fx3on (0.9772 / 0.9837, 0.9690 / 0.9842, 0.9402 / 0.9805 for pulsar-sim / RSEM / Flux). Mapping F1 is unchanged (0.9705 / 0.9686 / 0.9517).
 - The merge gains +78 / +60 / +67 novel read-junctions over int2. The H7b fixes (fx3on vs mrg) cost none of them (0 / 0 / -1) and remove 9 / 8 / 12 false novel junctions.
-- Single-fragment learning (`a856409`, fx3on vs fx3) is worth +34 / +26 / +30 reads here. On Flux, PULSAR then matches STAR (590 vs 590) with 310 vs 679 false novel junctions.
+- Single-fragment learning (`a856409`, fx3on vs fx3) is worth +34 / +26 / +30 reads here. On Flux, pulsar then matches STAR (590 vs 590) with 310 vs 679 false novel junctions.
 
 ### Per-commit numbers on the branch (from the commit messages, `$SCR/denovo/novel/<sim>/`)
 

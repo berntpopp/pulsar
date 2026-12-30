@@ -25,7 +25,7 @@
     {
       "@id": "./",
       "@type": "Dataset",
-      "name": "PULSAR Reproducible Benchmark Workflow Run RO-Crate",
+      "name": "pulsar Reproducible Benchmark Workflow Run RO-Crate",
       "datePublished": "2026-11-05T22:09:33+00:00",
       "license": "MIT",
       "nonCommercialExcludedDatasetIds": [
@@ -179,7 +179,7 @@
     {
       "@id": "#run-B1_short_read_truth-1793916130",
       "@type": "CreateAction",
-      "name": "PULSAR execution (B1_short_read_truth)",
+      "name": "pulsar execution (B1_short_read_truth)",
       "startTime": "2026-11-05T22:01:25+00:00",
       "endTime": "2026-11-05T22:02:10+00:00",
       "instrument": {
@@ -209,7 +209,7 @@
     {
       "@id": "#run-B2_long_read_truth_and_sgnex-1793916141",
       "@type": "CreateAction",
-      "name": "PULSAR execution (B2_long_read_truth_and_sgnex)",
+      "name": "pulsar execution (B2_long_read_truth_and_sgnex)",
       "startTime": "2026-11-05T22:01:25+00:00",
       "endTime": "2026-11-05T22:02:21+00:00",
       "instrument": {
@@ -239,7 +239,7 @@
     {
       "@id": "#run-B3_whole_genome_h6_and_hg002_drna-1793916572",
       "@type": "CreateAction",
-      "name": "PULSAR execution (B3_whole_genome_h6_and_hg002_drna)",
+      "name": "pulsar execution (B3_whole_genome_h6_and_hg002_drna)",
       "startTime": "2026-11-05T22:06:45+00:00",
       "endTime": "2026-11-05T22:09:32+00:00",
       "instrument": {
@@ -269,7 +269,7 @@
     {
       "@id": "#run-B4_variants_phasing_ase_asj-1793916572",
       "@type": "CreateAction",
-      "name": "PULSAR execution (B4_variants_phasing_ase_asj)",
+      "name": "pulsar execution (B4_variants_phasing_ase_asj)",
       "startTime": "2026-11-05T22:06:45+00:00",
       "endTime": "2026-11-05T22:09:32+00:00",
       "instrument": {
@@ -299,7 +299,7 @@
     {
       "@id": "#run-B5_downstream_interop-1793916573",
       "@type": "CreateAction",
-      "name": "PULSAR execution (B5_downstream_interop)",
+      "name": "pulsar execution (B5_downstream_interop)",
       "startTime": "2026-11-05T22:06:45+00:00",
       "endTime": "2026-11-05T22:09:33+00:00",
       "instrument": {
@@ -329,7 +329,7 @@
     {
       "@id": "#run-B6_splicing_outliers_cohort-1793916141",
       "@type": "CreateAction",
-      "name": "PULSAR execution (B6_splicing_outliers_cohort)",
+      "name": "pulsar execution (B6_splicing_outliers_cohort)",
       "startTime": "2026-11-05T22:01:25+00:00",
       "endTime": "2026-11-05T22:02:21+00:00",
       "instrument": {
@@ -359,7 +359,7 @@
     {
       "@id": "#run-H1_ccd_skew_binning-1793916046",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H1_ccd_skew_binning)",
+      "name": "pulsar execution (H1_ccd_skew_binning)",
       "startTime": "2026-11-05T22:00:46+00:00",
       "endTime": "2026-11-05T22:00:46+00:00",
       "instrument": {
@@ -401,7 +401,7 @@
     {
       "@id": "#run-H2_mlp_graph_traversal-1793916046",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H2_mlp_graph_traversal)",
+      "name": "pulsar execution (H2_mlp_graph_traversal)",
       "startTime": "2026-11-05T22:00:46+00:00",
       "endTime": "2026-11-05T22:00:46+00:00",
       "instrument": {
@@ -443,7 +443,7 @@
     {
       "@id": "#run-H3_avx512_abridged_realign-1793916047",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H3_avx512_abridged_realign)",
+      "name": "pulsar execution (H3_avx512_abridged_realign)",
       "startTime": "2026-11-05T22:00:47+00:00",
       "endTime": "2026-11-05T22:00:47+00:00",
       "instrument": {
@@ -485,7 +485,7 @@
     {
       "@id": "#run-H4_inline_fraser_jaccard-1793916047",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H4_inline_fraser_jaccard)",
+      "name": "pulsar execution (H4_inline_fraser_jaccard)",
       "startTime": "2026-11-05T22:00:47+00:00",
       "endTime": "2026-11-05T22:00:47+00:00",
       "instrument": {
@@ -527,7 +527,7 @@
     {
       "@id": "#run-H5_real_data_e2e-1793916048",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H5_real_data_e2e)",
+      "name": "pulsar execution (H5_real_data_e2e)",
       "startTime": "2026-11-05T22:00:48+00:00",
       "endTime": "2026-11-05T22:00:48+00:00",
       "instrument": {
@@ -569,7 +569,7 @@
     {
       "@id": "#run-H6_whole_genome_head_to_head-1793913490",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H6_whole_genome_head_to_head)",
+      "name": "pulsar execution (H6_whole_genome_head_to_head)",
       "startTime": "2026-11-05T20:57:59+00:00",
       "endTime": "2026-11-05T21:18:10+00:00",
       "instrument": {
@@ -599,7 +599,7 @@
     {
       "@id": "#run-H7_long_read_rnaseq-1793916048",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H7_long_read_rnaseq)",
+      "name": "pulsar execution (H7_long_read_rnaseq)",
       "startTime": "2026-11-05T22:00:48+00:00",
       "endTime": "2026-11-05T22:00:48+00:00",
       "instrument": {
@@ -641,7 +641,7 @@
     {
       "@id": "#run-H8_native_rna_phasing-1793916048",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H8_native_rna_phasing)",
+      "name": "pulsar execution (H8_native_rna_phasing)",
       "startTime": "2026-11-05T22:00:48+00:00",
       "endTime": "2026-11-05T22:00:48+00:00",
       "instrument": {
@@ -683,7 +683,7 @@
     {
       "@id": "#run-H9_large_scale_cohorts-1793916404",
       "@type": "CreateAction",
-      "name": "PULSAR execution (H9_large_scale_cohorts)",
+      "name": "pulsar execution (H9_large_scale_cohorts)",
       "startTime": "2026-11-05T22:06:44+00:00",
       "endTime": "2026-11-05T22:06:44+00:00",
       "instrument": {

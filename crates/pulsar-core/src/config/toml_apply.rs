@@ -21,7 +21,7 @@ impl PulsarConfig {
             PulsarPreset::parse(&self.preset).map_or_else(Self::default, Self::from_preset);
         self.call_preset.apply_to_config(&mut base);
         let mut out = String::with_capacity(1024);
-        let _ = writeln!(out, "# PULSAR resolved configuration (Issue #17)");
+        let _ = writeln!(out, "# pulsar resolved configuration (Issue #17)");
         let _ = writeln!(out, "preset = {:?}", self.preset);
         if !self.call_preset.is_balanced() {
             let _ = writeln!(out, "call_preset = {:?}", self.call_preset.as_str());

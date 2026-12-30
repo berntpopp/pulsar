@@ -77,7 +77,7 @@ fn long_align_single_pass_writes_phased_vcf_asj_sam_and_prov_outputs() -> io::Re
     assert!(vcf_txt.contains("##contig=<ID=chr1,length=256>"));
     assert!(vcf_txt.contains("\tFORMAT\ts1\n"), "{vcf_txt}");
     let sam_txt = fs::read_to_string(&sam_p)?;
-    assert_eq!(sam_txt.matches("@PG\tID:PULSAR").count(), 1);
+    assert_eq!(sam_txt.matches("@PG\tID:pulsar").count(), 1);
     assert!(sam_txt.contains("DS:config_sha256=") && sam_txt.contains("@RG\tID:rgL1\tSM:s1\n"));
     assert_eq!(sam_txt.matches("\tRG:Z:rgL1").count(), 2);
     // ids and qualities come back from the unlinked spill file (#369), which leaves no file

@@ -1,5 +1,5 @@
 """v0.21 overhang options: junction P/R/F1 (all / novel = not in aligner.gtf / hidden-isoform recall)
-with bootstrap 95% CI half-widths of a PULSAR BAM vs pulsar-sim truth (per-read accuracy: `pulsar-sim score`).
+with bootstrap 95% CI half-widths of a pulsar BAM vs pulsar-sim truth (per-read accuracy: `pulsar-sim score`).
 Usage: overhang_score.py <sample truth dir> <cohort dir: aligner.gtf, transcripts.gtf,
 truth_hidden_transcripts.tsv> <bam> <out.json>"""
 import json

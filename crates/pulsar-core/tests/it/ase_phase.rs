@@ -1,6 +1,6 @@
 //! Gene ASE from a `--vcf` run must not orient unphased (`0/1`) het SNPs as if their ALT were on H1.
 //! H11/focused NCBP2 (NMD on H2, truth H1 share 0.63 at phased sites): one unphased site added with
-//! the wrong orientation pulled PULSAR's gene count to 62/57 (0.52) and the `PTC_NMD` call was lost.
+//! the wrong orientation pulled pulsar's gene count to 62/57 (0.52) and the `PTC_NMD` call was lost.
 //! The same holds for two phased sites in different VCF phase sets (`FORMAT/PS`).
 
 use pulsar_core::aligner::{

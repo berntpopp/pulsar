@@ -1,4 +1,4 @@
-# Reproducible Snakemake workflow for PULSAR benchmarks (Issues #8, #9, #13, #18, #32, #33, #36).
+# Reproducible Snakemake workflow for pulsar benchmarks (Issues #8, #9, #13, #18, #32, #33, #36).
 # Run locally:   pixi run snakemake --snakefile workflow/Snakefile --profile workflow/profiles/local
 # Run on SLURM:  pixi run snakemake --snakefile workflow/Snakefile --profile workflow/profiles/slurm
 

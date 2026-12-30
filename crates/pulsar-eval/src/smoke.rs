@@ -1,6 +1,6 @@
 //! Hardware micro-benchmark smoke suite (`H1`..`H4`).
 //!
-//! Evaluates PULSAR's four hardware-calibrated core pillars:
+//! Evaluates pulsar's four hardware-calibrated core pillars:
 //! - `H1`: Lock-free two-stage write-combining radix binning under Zipfian RNA-seq skew.
 //! - `H2`: Memory-level parallelism (`MLP`), `HugePage` backing, and coroutine prefetching.
 //! - `H3`: Horizontal `AVX-512` abridged realignment cascade against scalar DP oracle.
@@ -200,7 +200,7 @@ impl SmokeSuiteReport {
     #[must_use]
     pub fn markdown_summary(&self) -> String {
         format!(
-            "## PULSAR Hardware Micro-Benchmark Smoke Suite\n\n{}\n{}\n{}\n{}",
+            "## pulsar Hardware Micro-Benchmark Smoke Suite\n\n{}\n{}\n{}\n{}",
             self.h1.markdown_summary(),
             self.h2.markdown_summary(),
             self.h3.markdown_summary(),

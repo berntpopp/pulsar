@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
-# PULSAR v0.27 Wave 0 P0.5 — OUTRIDER BH-vs-BY Calibration Audit Driver
+# pulsar v0.27 Wave 0 P0.5 — OUTRIDER BH-vs-BY Calibration Audit Driver
 #
-# Runs a 2x2x2 factorial comparison between PULSAR (`pulsar outrider --null nb-ae`)
+# Runs a 2x2x2 factorial comparison between pulsar (`pulsar outrider --null nb-ae`)
 # and Bioconductor R `OUTRIDER` across:
 #   1. FDR method:      BH | BY  (at padj <= 0.05, |log2_fc| >= 0)
 #   2. Gene set:        native | shared
@@ -329,7 +329,7 @@ main <- function() {
       samples
     )
     missing_p <- native_paths[!file.exists(native_paths)]
-    if (length(missing_p) > 0) stop("Missing PULSAR genes.tsv files, e.g.: ", missing_p[1])
+    if (length(missing_p) > 0) stop("Missing pulsar genes.tsv files, e.g.: ", missing_p[1])
 
     truth_keys <- NULL
     excl_keys <- character(0)
@@ -358,11 +358,11 @@ main <- function() {
   cnt_r_native <- cnt_raw[r_native_genes, , drop = FALSE]
   cnt_shared <- cnt_raw[shared_genes, , drop = FALSE]
 
-  # Materialize shared-gene .genes.tsv directory for PULSAR
+  # Materialize shared-gene .genes.tsv directory for pulsar
   shared_dir <- file.path(opts$out_dir, "genes_shared")
   shared_paths <- write_genes_tsv_dir(cnt_shared, shared_dir)
 
-  # --- Step 1: Run PULSAR auto-q first to obtain q_pulsar_auto for native & shared ---
+  # --- Step 1: Run pulsar auto-q first to obtain q_pulsar_auto for native & shared ---
   p_nat_auto_bh <- run_pulsar_outrider(
     opts$pulsar_bin, native_paths, file.path(opts$out_dir, "pulsar_native_auto_bh.tsv"),
     "bh", latent_q = NULL, min_median = 10.0, threads = opts$threads, fdr_cutoff = opts$fdr_cutoff
@@ -382,10 +382,10 @@ main <- function() {
 
   q_match_nat <- p_nat_auto_bh$q
   q_match_shr <- p_shr_auto_bh$q
-  cat(sprintf("PULSAR auto q: native=%d (%s) | shared=%d (%s)\n",
+  cat(sprintf("pulsar auto q: native=%d (%s) | shared=%d (%s)\n",
               q_match_nat, p_nat_auto_bh$q_source, q_match_shr, p_shr_auto_bh$q_source))
 
-  # PULSAR matched-q (explicit --latent-q = q_match)
+  # pulsar matched-q (explicit --latent-q = q_match)
   p_nat_match_bh <- run_pulsar_outrider(
     opts$pulsar_bin, native_paths, file.path(opts$out_dir, "pulsar_native_matched_bh.tsv"),
     "bh", latent_q = q_match_nat, min_median = 10.0, threads = opts$threads, fdr_cutoff = opts$fdr_cutoff

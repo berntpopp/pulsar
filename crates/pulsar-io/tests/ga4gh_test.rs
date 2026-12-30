@@ -152,7 +152,7 @@ fn test_format_sam_header() {
         lines[2],
         "@SQ\tSN:chr2\tLN:0\tAN:ga4gh:SQ.z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXc"
     );
-    assert_eq!(lines[3], "@PG\tID:PULSAR\tPN:pulsar\tVN:0.1.0");
+    assert_eq!(lines[3], "@PG\tID:pulsar\tPN:pulsar\tVN:0.1.0");
 }
 
 #[test]

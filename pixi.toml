@@ -1,7 +1,7 @@
 [project]
 name = "pulsar-bench"
 version = "0.6.0"
-description = "Reproducible Snakemake benchmark and validation environment for PULSAR"
+description = "Reproducible Snakemake benchmark and validation environment for pulsar"
 authors = ["Bernt Popp <author@example.org>"]
 channels = ["conda-forge", "bioconda"]
 platforms = ["linux-64"]

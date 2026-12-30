@@ -24,7 +24,7 @@ pub fn short_read_vcf_header(contigs: &[(String, usize)], sample_name: &str) -> 
         "" => "SAMPLE",
         s => s,
     };
-    let mut s = String::from("##fileformat=VCFv4.2\n##source=PULSAR\n");
+    let mut s = String::from("##fileformat=VCFv4.2\n##source=pulsar\n");
     for (name, len) in contigs {
         if *len > 0 {
             let _ = writeln!(s, "##contig=<ID={name},length={len}>");
