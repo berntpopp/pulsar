@@ -49,7 +49,10 @@ fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
     let preset_ph = PulsarPreset::parse(&eff_cfg.preset)
         .map_or_else(PulsarConfig::default, PulsarConfig::from_preset)
         .phasing;
-    if (opts.out_phased_vcf.is_some() || opts.out_asj.is_some())
+    let need_phasing = opts.out_phased_vcf.is_some()
+        || opts.out_asj.is_some()
+        || (opts.out_counts.is_some() && eff_cfg.align.ase_from_calls && opts.vcf.is_none());
+    if need_phasing
         && n_reads <= 200
         && !opts.phasing_customized
         && eff_cfg.call_preset == CallPreset::Balanced
@@ -61,6 +64,24 @@ fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
     eff_cfg
 }
 
+fn check_long_count_annotations(
+    opts: &AlignOpts,
+    q_txs: &[QuantTranscript],
+) -> Result<(), EvalError> {
+    if let Some(cnt_p) = &opts.out_counts
+        && q_txs.is_empty()
+    {
+        return Err(map_file_err(
+            cnt_p,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--out-counts requires gene annotations: pass --gtf <genes.gtf> or a --index built with --gtf",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
     let mut loaded = load_or_build_spliced_index_with_vcf_sample(
         &opts.fasta,
@@ -69,6 +90,7 @@ pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError>
         opts.index.as_deref(),
         (opts.primary_only, opts.low_mem, true),
     )?;
+    check_long_count_annotations(opts, &loaded.q_txs)?;
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
     loaded.txs = Vec::new();
@@ -93,17 +115,12 @@ pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError>
         loaded.index.release_search_tables();
         pulsar_eval::mem_report::log_rss("long: after release_search_tables");
     }
-    let ph_rep = if opts.out_phased_vcf.is_some() || opts.out_asj.is_some() {
-        Some(run_long_phasing(
-            opts,
-            &eff_cfg,
-            &loaded.index,
-            &reads,
-            &mut alns,
-        )?)
-    } else {
-        None
-    };
+    let need_phasing = opts.out_phased_vcf.is_some()
+        || opts.out_asj.is_some()
+        || (opts.out_counts.is_some() && eff_cfg.align.ase_from_calls && opts.vcf.is_none());
+    let ph_rep = need_phasing
+        .then(|| run_long_phasing(opts, &eff_cfg, &loaded.index, &reads, &mut alns))
+        .transpose()?;
     let out_inputs = outputs::LongOutputInputs {
         index: &loaded.index,
         q_txs: &loaded.q_txs,

@@ -48,9 +48,13 @@ pub(super) fn write_long_table_and_qc_outputs(
             q.drop_ambiguous = eff_cfg.align.count_drop_ambiguous;
             q
         });
-        let vcalls = inputs
-            .ph_rep
-            .map_or_else(Vec::new, CalledVariant::from_phasing_report);
+        let vcalls = if eff_cfg.align.ase_from_calls && opts.vcf.is_none() {
+            inputs
+                .ph_rep
+                .map_or_else(Vec::new, CalledVariant::from_phasing_report)
+        } else {
+            Vec::new()
+        };
         let (summary, recs) = summarize_long_with_gene_quant(
             inputs.index,
             inputs.alns,
@@ -170,8 +174,9 @@ fn build_optional_qc_counts(
     n_fraser_introns: Option<u64>,
 ) -> LongReadQcOptionalCounts {
     let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let phasing_requested = opts.out_phased_vcf.is_some() || opts.out_asj.is_some();
     let (n_pass_snvs, n_pass_indels, n_rna_edit_sites, n_phase_sets, n_phased_reads, n_asj_events) =
-        if let Some(ph) = ph_rep {
+        if let Some(ph) = ph_rep.filter(|_| phasing_requested) {
             let pass_snvs = ph
                 .variants
                 .iter()
@@ -493,6 +498,121 @@ mod tests {
         let (t1, t3, t16) = (run_t(1)?, run_t(3)?, run_t(16)?);
         assert_eq!(t1, t3, "1T == 3T");
         assert_eq!(t1, t16, "1T == 16T");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn parse_ase_counts(tsv: &str, gene_id: &str) -> Option<(u32, u32)> {
+        tsv.lines().skip(1).find_map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            (cols.first() == Some(&gene_id))
+                .then(|| Some((cols[9].parse().ok()?, cols[10].parse().ok()?)))
+                .flatten()
+        })
+    }
+
+    fn write_het_lr_fastq(path: &Path, seq: &[u8]) -> io::Result<()> {
+        let ref_r = seq[250..1550].to_vec();
+        let mut alt_r = ref_r.clone();
+        alt_r[150] = if alt_r[150] == b'A' { b'C' } else { b'A' };
+        let q = "I".repeat(ref_r.len());
+        let (r_s, a_s) = (
+            String::from_utf8_lossy(&ref_r),
+            String::from_utf8_lossy(&alt_r),
+        );
+        let mut fq_txt = String::new();
+        for i in 0..10 {
+            let _ = write!(
+                fq_txt,
+                "@r_ref_{i}\n{r_s}\n+\n{q}\n@r_alt_{i}\n{a_s}\n+\n{q}\n"
+            );
+        }
+        fs::write(path, fq_txt)
+    }
+
+    #[test]
+    fn lr_ase_from_calls_is_gated_and_internal_phasing_keeps_qc_null() -> io::Result<()> {
+        let (dir, fa, gtf, seq) = write_fixture("ase_gate")?;
+        let fq = dir.join("het.fq");
+        write_het_lr_fastq(&fq, &seq)?;
+        let (c_no, vcf_p, c_ase, qc_p) = (
+            dir.join("c_no.tsv"),
+            dir.join("p.vcf"),
+            dir.join("c_ase.tsv"),
+            dir.join("qc_ase.json"),
+        );
+        run_cli(&format!(
+            "--preset ont-drna --fasta {} --gtf {} --long {} --out-counts {} --out-phased-vcf {}",
+            fa.display(),
+            gtf.display(),
+            fq.display(),
+            c_no.display(),
+            vcf_p.display()
+        ))?;
+        assert_eq!(
+            parse_ase_counts(&fs::read_to_string(&c_no)?, "G_PLUS"),
+            Some((0, 0))
+        );
+        run_cli(&format!(
+            "--preset ont-drna --fasta {} --gtf {} --long {} --out-counts {} --ase-from-calls --out-qc {}",
+            fa.display(),
+            gtf.display(),
+            fq.display(),
+            c_ase.display(),
+            qc_p.display()
+        ))?;
+        let (h1, h2) = parse_ase_counts(&fs::read_to_string(&c_ase)?, "G_PLUS").expect("G_PLUS");
+        assert!(h1 > 0 && h2 > 0, "expected ASE counts, got ({h1}, {h2})");
+        let qc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&qc_p)?).map_err(io::Error::other)?;
+        for k in [
+            "n_pass_snvs",
+            "n_pass_indels",
+            "n_phase_sets",
+            "n_phased_reads",
+            "n_asj_events",
+        ] {
+            assert!(qc[k].is_null(), "{k} must stay null");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lr_out_counts_rejects_unannotated_index() -> io::Result<()> {
+        let (dir, fa, _, seq) = write_fixture("unannot_idx")?;
+        let (pidx, fq, cnt_p) = (dir.join("no_gtf.pidx"), dir.join("r.fq"), dir.join("c.tsv"));
+        let idx_args = vec![
+            "--fasta".to_owned(),
+            fa.display().to_string(),
+            "-o".to_owned(),
+            pidx.display().to_string(),
+        ];
+        let idx_opts = crate::align_args::parse_index_args(&idx_args).map_err(io::Error::other)?;
+        crate::cmd_align::execute_index(&idx_opts).map_err(io::Error::other)?;
+        let r = &seq[250..1550];
+        fs::write(
+            &fq,
+            format!(
+                "@r1\n{}\n+\n{}\n",
+                String::from_utf8_lossy(r),
+                "I".repeat(r.len())
+            ),
+        )?;
+        let err = run_cli(&format!(
+            "--preset hifi --fasta {} --index {} --long {} --out-counts {}",
+            fa.display(),
+            pidx.display(),
+            fq.display(),
+            cnt_p.display()
+        ))
+        .expect_err("unannotated index must fail for --out-counts");
+        assert!(
+            err.to_string()
+                .contains("--out-counts requires gene annotations"),
+            "{err}"
+        );
+        assert!(!cnt_p.exists());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
