@@ -205,17 +205,64 @@ fn left_shifted_homopolymer_del_is_hom_alt_and_snp_at_pos1_counts_as_non_del() {
     );
 }
 
-/// #407: Non-3n indels 1..4 bp from an annotated GTF junction with both anchors >= 12 are
-/// recovered, while 3n (NAGNAG 3D/3I), unannotated junctions, and < 12 bp anchors stay blocked.
+fn run_sj_indel_case(
+    chr: &IndexedChrom,
+    ref_seq: &[u8],
+    (delta, r_off, anchor_l, junc_acc): (i8, u16, u16, u32),
+    mutate_pos: Option<usize>,
+) -> usize {
+    use crate::realign::RealignTier;
+    use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+    let sp0_start = 100 - u32::from(anchor_l);
+    let mut seq = [
+        &ref_seq[sp0_start as usize..100],
+        &ref_seq[junc_acc as usize..junc_acc as usize + 40],
+    ]
+    .concat();
+    let ro = usize::from(r_off);
+    if delta > 0 {
+        seq.drain(ro..ro + usize::try_from(delta).unwrap_or(0));
+    } else {
+        seq.splice(
+            ro..ro,
+            std::iter::repeat_n(b'A', usize::try_from(-delta).unwrap_or(0)),
+        );
+    }
+    if let Some(mp) = mutate_pos {
+        seq[mp] = if seq[mp] == b'A' { b'C' } else { b'A' };
+    }
+    let qual = vec![b'I'; seq.len()];
+    let read = PackedRead2Bit::from_ascii(&seq, &qual);
+    let mut mate = MateAlignment::single_span(
+        (0, false, RealignTier::Tier1AMicroWfa),
+        (1, 0, 0, 0),
+        (0, u16::try_from(seq.len()).unwrap_or(0)),
+        AlignedSpan::new(sp0_start, 100, anchor_l),
+    );
+    mate.spans[1] = AlignedSpan::new(junc_acc, junc_acc + 40, 40);
+    mate.span_cnt = 2;
+    mate.junctions[0] = CandidateJunction::new(100, junc_acc, anchor_l, 40, SpliceStrand::Forward);
+    mate.junc_cnt = 1;
+    (mate.indel_r_pos, mate.indel_delta) = (r_off, delta);
+    let mut out = MateIndels::default();
+    extract_mate_indels(
+        chr,
+        &mate,
+        (&read, &qual),
+        &ShortVcfConfig::default(),
+        &mut out,
+    );
+    out.keys.len()
+}
+
+/// #407/#421: Non-3n deletions 1..4 bp from an annotated GTF junction with >= 15 bp anchors and
+/// clean flanks are recovered; insertions, 3n (NAGNAG), unannotated junctions, short/noisy flanks,
+/// and deletions whose right edge reaches the splice boundary stay blocked.
 #[test]
 fn non_3n_gtf_splice_adjacent_indel_recovers_with_zero_nagnag_3d_fp() {
     use crate::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
-    use crate::realign::RealignTier;
-    use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
-    let mut ref_seq = Vec::with_capacity(400);
-    for i in 0..400usize {
-        ref_seq.push(b"ACGT"[(i * 5 + 1) & 3]);
-    }
+    use crate::splicing::SpliceStrand;
+    let ref_seq: Vec<u8> = (0..400usize).map(|i| b"ACGT"[(i * 5 + 1) & 3]).collect();
     let tx = IndexTranscript {
         chrom_id: 0,
         strand: SpliceStrand::Forward,
@@ -230,46 +277,26 @@ fn non_3n_gtf_splice_adjacent_indel_recovers_with_zero_nagnag_3d_fp() {
         &[tx],
     );
     let chr = &idx.chroms[0];
-    let run_case = |delta: i8, r_off: u16, anchor_l: u16, junc_acc: u32| -> usize {
-        let sp0_start = 100 - u32::from(anchor_l);
-        let read_len = usize::from(anchor_l) + 40 - usize::try_from(delta.max(0)).unwrap_or(0)
-            + usize::try_from((-delta).max(0)).unwrap_or(0);
-        let qual = vec![b'I'; read_len];
-        let read = PackedRead2Bit::from_ascii(&vec![b'A'; read_len], &qual);
-        let mut mate = MateAlignment::single_span(
-            (0, false, RealignTier::Tier1AMicroWfa),
-            (1, 0, 0, 0),
-            (0, u16::try_from(read_len).unwrap_or(0)),
-            AlignedSpan::new(sp0_start, 100, anchor_l),
-        );
-        mate.spans[1] = AlignedSpan::new(junc_acc, junc_acc + 40, 40);
-        mate.span_cnt = 2;
-        mate.junctions[0] =
-            CandidateJunction::new(100, junc_acc, anchor_l, 40, SpliceStrand::Forward);
-        mate.junc_cnt = 1;
-        (mate.indel_r_pos, mate.indel_delta) = (r_off, delta);
-        let mut out = MateIndels::default();
-        extract_mate_indels(
-            chr,
-            &mate,
-            (&read, &qual),
-            &ShortVcfConfig::default(),
-            &mut out,
-        );
-        out.keys.len()
-    };
-    // 2 bp after GTF acceptor (202): 2D (non-3n) with anchor=30 -> RECOVERED!
-    assert_eq!(run_case(2, 32, 30, 200), 1);
-    // 2 bp before GTF donor (98): 1D (non-3n) with anchor=30 -> RECOVERED!
-    assert_eq!(run_case(1, 28, 30, 200), 1);
-    // 2 bp after GTF acceptor (202): 3D (NAGNAG 3n!) -> BLOCKED (0 FPs)!
-    assert_eq!(run_case(3, 32, 30, 200), 0);
-    // 2 bp after GTF acceptor (202): 3I (NAGNAG 3n!) -> BLOCKED (0 FPs)!
-    assert_eq!(run_case(-3, 32, 30, 200), 0);
-    // Short anchor (< 12 bp, anchor=10): 2D blocked!
-    assert_eq!(run_case(2, 12, 10, 200), 0);
+    // 2 bp after GTF acceptor (202): 2D (non-3n) with clean >= 15 bp flanks -> RECOVERED!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (2, 32, 30, 200), None), 1);
+    // 2 bp before GTF donor (98, [98,99) leaves 1 bp at 99): 1D (non-3n) -> RECOVERED!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (1, 28, 30, 200), None), 1);
+    // 4 bp before GTF donor (96, [96,100) touches donor 100): interval reaches sp.end -> BLOCKED!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (4, 26, 30, 200), None), 0);
+    // 2 bp after GTF acceptor (202): 2I (insertion, delta < 0) -> BLOCKED (H-B1 fix)!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (-2, 32, 30, 200), None), 0);
+    // 2 bp after GTF acceptor (202): 3D / 3I (NAGNAG 3n) -> BLOCKED!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (3, 32, 30, 200), None), 0);
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (-3, 32, 30, 200), None), 0);
+    // Short anchor (< 15 bp, anchor=14): 2D blocked!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (2, 16, 14, 200), None), 0);
+    // Noisy flank (1 mismatch 5 bp left of deletion): 2D blocked!
+    assert_eq!(
+        run_sj_indel_case(chr, &ref_seq, (2, 32, 30, 200), Some(27)),
+        0
+    );
     // Unannotated junction (acceptor=203 instead of GTF 200): 2D blocked!
-    assert_eq!(run_case(2, 32, 30, 203), 0);
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (2, 32, 30, 203), None), 0);
 }
 
 fn adar_and_clipped_end_fixture() -> (
