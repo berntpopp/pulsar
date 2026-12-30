@@ -195,8 +195,8 @@ fn alt2_next_to_n_run_and_q2_plateaus_match_scalar_oracle() {
         "oracle index must contain 1/2 ALT2 sites"
     );
 
-    // 1. ALT2 (C -> A) next to an N run: diff_dual_chunk must treat A as a match (not N).
-    // Also confirms the P3.5 finding that compute_genomic_diff_words's cand_n misclassifies it.
+    // 1. ALT2 (C -> A) next to an N run: both diff_dual_chunk and compute_genomic_diff_words
+    // (fixed in P3.5 via !is_acgt masking) must treat A as a match (not N).
     let mut alt2_seq = chr.ref_seq[0..80].to_vec();
     for p in [8, 16, 61, 67] {
         alt2_seq[p] = b'A';
@@ -211,11 +211,11 @@ fn alt2_next_to_n_run_and_q2_plateaus_match_scalar_oracle() {
         0,
         "ALT2 lives on REF plane so alt bit is 0"
     );
-    let (legacy_err, _) = compute_genomic_diff_words(chr, &alt2_read, 0);
+    let (verify_err, _) = compute_genomic_diff_words(chr, &alt2_read, 0);
     assert_eq!(
-        (legacy_err[0] >> 8) & 1,
-        1,
-        "legacy verify cand_n misclassifies ALT2 C->A next to N run as error"
+        (verify_err[0] >> 8) & 1,
+        0,
+        "P3.5 !is_acgt mask scores ALT2 C->A next to N run as match"
     );
 
     // 2. Q2 tie plateaus extending outward across 64-bp boundaries in both directions.

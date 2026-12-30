@@ -402,16 +402,11 @@ pub(crate) fn compute_genomic_diff_words(
         {
             let (rl, rh, al, ah) = chr.blocks.extract_u64_planes(gu);
             let mut r_ok = valid_mask;
-            let mut cand_n =
-                !(rl | rh | read.seq_lo[w] | read.seq_hi[w]) & !read.n_mask[w] & valid_mask;
-            if cand_n != 0 && overlaps_n_run(&chr.n_runs, gu, gu + valid) {
-                let slice = &chr.ref_seq[gu..gu + valid];
-                while cand_n != 0 {
-                    let b = cand_n.trailing_zeros() as usize;
-                    if (slice[b] | 0x20) != b'a' {
+            if overlaps_n_run(&chr.n_runs, gu, gu + valid) {
+                for (b, &base) in chr.ref_seq[gu..gu + valid].iter().enumerate() {
+                    if !is_acgt(base) {
                         r_ok &= !(1u64 << b);
                     }
-                    cand_n &= cand_n - 1;
                 }
             }
             let valid_both = (!read.n_mask[w]) & r_ok & valid_mask;
@@ -527,4 +522,62 @@ pub(crate) fn top_genomic_diagonals(
         *dst = (GenomicCand::new(s.0, is_rc, (s.1, s.2), (s.3, s.4)), s.6);
     }
     (out, take)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aligner::{IndexContig, IndexSnp};
+
+    #[test]
+    fn compute_genomic_diff_words_scores_alt2_c_to_a_at_n_run_as_match() {
+        let mut seq = vec![b'T'; 128];
+        seq[10..15].copy_from_slice(b"NNNNN");
+        seq[62..66].copy_from_slice(b"NRYS");
+        let alt2_sites = [8u32, 16, 61, 67];
+        let mut snps = Vec::new();
+        for &pos in &alt2_sites {
+            seq[pos as usize] = b'C';
+            snps.push(IndexSnp {
+                chrom_id: 0,
+                pos_0b: pos,
+                alt_base: b'G',
+            });
+            snps.push(IndexSnp {
+                chrom_id: 0,
+                pos_0b: pos,
+                alt_base: b'A',
+            });
+        }
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "chr_alt2".into(),
+                seq: seq.clone(),
+            }],
+            &snps,
+            &[],
+        );
+        let chr = &idx.chroms[0];
+        let mut read_seq = seq[0..80].to_vec();
+        for &pos in &alt2_sites {
+            read_seq[pos as usize] = b'A';
+        }
+        for p in (10..15).chain(62..66) {
+            read_seq[p] = b'A';
+        }
+        let read = PackedRead2Bit::from_ascii(&read_seq, &[b'I'; 80]);
+        let (err_words, alt_words) = compute_genomic_diff_words(chr, &read, 0);
+        let (chunk0_err, chunk0_alt) = diff_dual_chunk(chr, &read, 0, 0, 64);
+        let (chunk1_err, chunk1_alt) = diff_dual_chunk(chr, &read, 64, 64, 16);
+        assert_eq!((err_words[0], alt_words[0]), (chunk0_err, chunk0_alt));
+        assert_eq!((err_words[1], alt_words[1]), (chunk1_err, chunk1_alt));
+        for &pos in &alt2_sites {
+            let p = pos as usize;
+            assert_eq!((err_words[p >> 6] >> (p & 63)) & 1, 0);
+            assert_eq!((alt_words[p >> 6] >> (p & 63)) & 1, 0);
+        }
+        for p in (10..15).chain(62..66) {
+            assert_eq!((err_words[p >> 6] >> (p & 63)) & 1, 1);
+        }
+    }
 }
