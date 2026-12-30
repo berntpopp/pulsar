@@ -366,8 +366,8 @@ fn cluster_reference(fus: &[FusionCandidate], min_reads: usize) -> Vec<super::Fu
             };
             let mut reads: Vec<usize> = m.iter().map(|&k| fus[c[k].2].read_idx).collect();
             reads.sort_unstable();
-            let mut split_reads = reads.clone();
-            split_reads.dedup();
+            reads.dedup();
+            let split_reads = reads.clone();
             rows.push(super::FusionRow {
                 bp_a: med(m.iter().map(|&k| c[k].0).collect()),
                 bp_b: med(m.iter().map(|&k| c[k].1).collect()),
@@ -572,6 +572,13 @@ fn split_and_discordant_counts_cover_split_only_disc_only_and_overlap() {
         ],
         super::FUSION_BP_TOL,
         1,
+    );
+    assert_eq!(
+        (
+            split_only[0].reads.len(),
+            split_only[0].discordant_pair_count()
+        ),
+        (3, 0)
     );
     let mut rows = vec![
         split_only[0].clone(),

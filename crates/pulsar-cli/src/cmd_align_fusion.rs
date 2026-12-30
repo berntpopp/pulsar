@@ -107,8 +107,8 @@ pub(crate) fn cluster_fusions(
             let bp_b = med(cands.iter().map(|&k| fusions[k].breakpoint_b_0b).collect());
             let mut reads: Vec<usize> = cands.iter().map(|&k| fusions[k].read_idx).collect();
             reads.sort_unstable();
-            let mut split_reads = reads.clone();
-            split_reads.dedup();
+            reads.dedup();
+            let split_reads = reads.clone();
             rows.push(FusionRow {
                 chrom_a,
                 bp_a,
