@@ -8,6 +8,28 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
+## Post-`v0.27.0` (`v0.28` development on `main`)
+
+Refreshes **1** of `63` golden artifacts in `fixtures/golden/manifest.tsv` (`ont_drna_sim.phased-vcf`, `63 -> 64` lines; all other `62/63` artifacts including `hifi*`, `ont_cdna*`, `sr*`, and `ont_drna_sim.asj` remain byte-identical, `1T == 4T`).
+
+### 1. Decoupled 2-bit QUAL calling and raw-count MEC for `ont-drna` (`#420`)
+- **Affected outputs:** `--long --preset ont-drna --out-phased-vcf` (`ont_drna_sim.phased-vcf` only; all other presets untouched).
+- **Rationale:** Diagnosing `v0.27`'s reverted `P3.2` revealed that (a) replacing raw counts with `PAIR_WEIGHTS` inside `r²` / `edge_ok` / `ASE-skew` broke low-depth phased links and sent phased hets into `RNA_EDIT` / singleton walls, and (b) `83.6%` of `minimap2 + bcftools`-only TPs on `HG001` were homozygous sites rejected by blunt `min_hom_depth = 8` and `transition DP >= 18` walls. Decoupling Li (2011) Q-bin genotype likelihoods (`[0.1144, 0.0302, 0.0106, 0.0037]`) from phasing, keeping raw counts for `r²`/`edge_ok`/`ASE-skew` (QUAL only breaks MEC ties/orientation), and guarding `RNA_EDIT` reclassification behind motif/cluster evidence solves both.
+- **Measured delta (Cascade Lake, 16T):**
+  - Held-out `HG001` dRNA `150k` (`DP >= 4`): SNP TP **`226 -> 545`** (`+141%`), Prec **`0.4036 -> 0.5256`**, F1 **`0.1342 -> 0.2834`** (beats `minimap2 + bcftools` `487 / 0.261 / 0.211`), Indel FP `86 -> 85`.
+  - Full `HG002` dRNA `7.01M`: `DP >= 15` SNP F1 **`0.268 -> 0.3934`** (Prec `0.4203`), `DP >= 4` F1 **`0.205 -> 0.3306`** (Prec `0.4379`), Indel FP `320`, `whatshap` phased pairs `276 -> 408` (`+48%`, `0.25%` switch err), `16T == 3T` byte-identical.
+
+### 2. Short-read splice-adjacent indel filter + 1-bp non-alt-splice insertion waiver (`#421`)
+- **Affected outputs:** `--out-vcf` (short-read splice-adjacent indels; `0/63` Tier-0 golden diffs).
+- **Rationale:** Re-scoring `CTRL_02` on the normalized `score_gate_vcfs.py` scorer proved the apparent `-110 TP / +131 FP` shift was a scorer mismatch (raw `score_sr10m.py` dropped `116` multiallelic `1/2` records). Restricting `indel_sj_margin = 1` to clean-flank non-`3n` deletions and non-alt-splice 1-bp insertions (`is_alt_splice_ins`) plus interval `is_interval_near_sj` recovers `v0.25.0` accuracy with zero `HG002` TP loss.
+- **Measured delta (Cascade Lake, 16T):** `CTRL_02` PASS indels **`4,927 TP / 1,485 FP` (`Prec = 0.7684`)**; `HG002` `107.4M` PE 3-BED `hap.py`: **`0` TP loss** and **`-35` to `-43` Indel FPs** across all 3 BEDs (`dp4`/`dp8`/`dp15`).
+
+### 3. Bit-exact AVX2 `i16x16` banded NW (`P1.S` `#419.2`), `MaxThr <= 21`, and `Sha256Writer` hardware acceleration
+- **Affected outputs:** None (`0/63` golden diffs; 100% SHA-256 byte-identical on `HG002` Kinnex `500k`, ONT dRNA `500k`, and `sr_full10m_vcf`).
+- **Measured delta (Cascade Lake, exclusive 16T):** Kinnex `500k` CPU **`-18.85%`** (wall `-11.23%`), ONT dRNA `500k` CPU **`-11.99%`** (wall `-6.17%`), `NON_EVAL_ZMM = 0`; `sr_full10m_vcf` `MaxThr 24 -> 21` and `sha_writer` stall `7,462 ms -> 89.7 ms` (`-98.8%`).
+
+---
+
 ## Release `v0.27.0` — Wave 3 (`--gene-panel`, verify `!is_acgt`; P3.1 & P3.2 reverted)
 
 These changes cause **`0/63` golden diffs** on the Tier-0 manifest (`fixtures/golden/manifest.tsv` unchanged beyond Wave 2 below, `1T == 4T`). Full validation details are tracked in [`results/v027_wave3_validation.md`](../results/v027_wave3_validation.md), [`results/v027_cluster_sr_validation.md`](../results/v027_cluster_sr_validation.md), and [`results/v027_cluster_lr_403.md`](../results/v027_cluster_lr_403.md).

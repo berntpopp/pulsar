@@ -34,7 +34,7 @@ comparator_time = "44m42s"
 comparator_ram = "22.0 GiB"
 
 [speed_note]
-text = "All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables; `STAR` alignment alone took `29m05s`."
+text = "All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables (`STAR` alignment alone took `29m05s`). On `main` (`v0.28` dev), AVX2 `i16x16` banded NW cuts Kinnex CPU another `-18.9%` (`-11.2%` wall) and ONT dRNA CPU `-12.0%` (`-6.2%` wall), while `MaxThr` stays `<= 21` and `Sha256Writer` stall drops `-98.8%`."
 
 [[snp_accuracy]]
 dataset = "PacBio Kinnex"
@@ -54,18 +54,18 @@ comparator_hi = "59.2% / 62.2% / 0.607 (`DP >= 8`)"
 
 [[snp_accuracy]]
 dataset = "ONT direct RNA"
-pulsar_dp4 = "25.8% / 17.0% / 0.205"
-pulsar_hi = "25.1% / 28.7% / 0.268 (`DP >= 15`)"
+pulsar_dp4 = "43.8% / 26.6% / 0.331"
+pulsar_hi = "42.0% / 37.0% / 0.393 (`DP >= 15`)"
 comparator = "minimap2 + bcftools"
 comparator_dp4 = "40.4% / 31.6% / **0.355**"
 comparator_hi = "38.2% / 43.0% / **0.404** (`DP >= 15`)"
 
 [snp_notes]
-intro = "Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. Variant calling in `v0.27.0` matches `v0.26.0` (two experimental calling changes were reverted after failing cluster gates)."
+intro = "Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. ONT direct RNA reflects the decoupled 2-bit QUAL caller on `main` (`v0.28` dev)."
 bullets = [
   "**Kinnex:** higher precision than `minimap2 + bcftools`, lower low-depth recall; phasing switch error `0.03%` (`8/24,168` pairs) vs `1.74%` for `whatshap` (`657/37,676`).",
-  "**Illumina:** similar SNP F1 to `STAR + bcftools`; biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.",
-  "**ONT direct RNA:** `minimap2 + bcftools` leads on SNP F1; pulsar emitted fewer `DP >= 4` false indels (`314` vs `2,136`) with `0.36%` switch error (`1/275` pairs).",
+  "**Illumina:** similar SNP F1 to `STAR + bcftools` (plus `-35` to `-43` fewer indel FPs with `0` TP loss on `main`); biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.",
+  "**ONT direct RNA:** decoupled 2-bit QUAL calling lifts `HG002` `DP >= 15` F1 from `0.268` to `0.393` (higher precision than `minimap2 + bcftools`, `42.0%` vs `38.2%`, `6.7×` fewer indel FPs `320` vs `2,136`, `0.25%` switch error across `408` pairs) and beats `minimap2 + bcftools` on held-out `HG001` `150k` (`545` TP / `52.6%` prec / `0.283` F1 vs `487` / `26.1%` / `0.211`).",
 ]
 
 [[simulated_capabilities]]

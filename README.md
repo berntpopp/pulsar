@@ -108,7 +108,7 @@ Measured on GIAB HG002 (v0.27.0, 16 threads on Intel Xeon Cascade Lake cluster n
 | ONT direct RNA, 7.01M reads | **pulsar** | **9m27s (4.7× faster)** | **12.5 GiB** |
 | | `minimap2 + bcftools + whatshap` | 44m42s | 22.0 GiB |
 
-All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables; `STAR` alignment alone took `29m05s`.
+All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables (`STAR` alignment alone took `29m05s`). On `main` (`v0.28` dev), AVX2 `i16x16` banded NW cuts Kinnex CPU another `-18.9%` (`-11.2%` wall) and ONT dRNA CPU `-12.0%` (`-6.2%` wall), while `MaxThr` stays `<= 21` and `Sha256Writer` stall drops `-98.8%`.
 
 ### SNP accuracy
 
@@ -120,14 +120,14 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 | | `minimap2 + bcftools` | 74.8% / 83.9% / **0.791** | 79.7% / 96.1% / 0.871 (`DP >= 15`) |
 | Illumina | pulsar | 55.1% / 43.0% / 0.483 | 55.1% / 71.1% / **0.621** (`DP >= 8`) |
 | | `STAR + bcftools` | 51.6% / 47.5% / **0.494** | 59.2% / 62.2% / 0.607 (`DP >= 8`) |
-| ONT direct RNA | pulsar | 25.8% / 17.0% / 0.205 | 25.1% / 28.7% / 0.268 (`DP >= 15`) |
+| ONT direct RNA | pulsar | 43.8% / 26.6% / 0.331 | 42.0% / 37.0% / 0.393 (`DP >= 15`) |
 | | `minimap2 + bcftools` | 40.4% / 31.6% / **0.355** | 38.2% / 43.0% / **0.404** (`DP >= 15`) |
 
-Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. Variant calling in `v0.27.0` matches `v0.26.0` (two experimental calling changes were reverted after failing cluster gates).
+Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. ONT direct RNA reflects the decoupled 2-bit QUAL caller on `main` (`v0.28` dev).
 
 - **Kinnex:** higher precision than `minimap2 + bcftools`, lower low-depth recall; phasing switch error `0.03%` (`8/24,168` pairs) vs `1.74%` for `whatshap` (`657/37,676`).
-- **Illumina:** similar SNP F1 to `STAR + bcftools`; biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.
-- **ONT direct RNA:** `minimap2 + bcftools` leads on SNP F1; pulsar emitted fewer `DP >= 4` false indels (`314` vs `2,136`) with `0.36%` switch error (`1/275` pairs).
+- **Illumina:** similar SNP F1 to `STAR + bcftools` (plus `-35` to `-43` fewer indel FPs with `0` TP loss on `main`); biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.
+- **ONT direct RNA:** decoupled 2-bit QUAL calling lifts `HG002` `DP >= 15` F1 from `0.268` to `0.393` (higher precision than `minimap2 + bcftools`, `42.0%` vs `38.2%`, `6.7×` fewer indel FPs `320` vs `2,136`, `0.25%` switch error across `408` pairs) and beats `minimap2 + bcftools` on held-out `HG001` `150k` (`545` TP / `52.6%` prec / `0.283` F1 vs `487` / `26.1%` / `0.211`).
 
 ### Splicing, expression outliers, fusions, and allele-specific analysis (simulated)
 
