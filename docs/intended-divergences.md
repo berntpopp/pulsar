@@ -8,6 +8,29 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
+## Release `v0.27.0` — Wave 2 (additive outputs, cohort panel/BY, fusion counts)
+
+Wave 2 refreshes **exact 7** of the `63` golden artifacts in `fixtures/golden/manifest.tsv` (`outrider.tsv`, `outrider_all.tsv`, `outrider_t.tsv`, `sr_fusion.fusions`, `ont_cdna_fusion.fusions`, `ont_drna_fusion.fusions`, `hifi_fusion.fusions`). All other `56/63` golden hashes remain byte-identical (`1T == 4T`).
+
+### 1. `outrider` default `--fdr-method by`, gene-ID sort, `raw_count`/`expected_count`, `--panel`, `--samplesheet`, mixed-protocol guard (P2.3)
+- **Affected outputs:** `pulsar outrider` main TSV and `.aberrant.tsv`; `pulsar splice-screen` / `pulsar outrider` mixed-protocol cohorts. Golden (`3`): `outrider.tsv`, `outrider_all.tsv`, `outrider_t.tsv`.
+- **Rationale:**
+  - Wave 0 P0.5 ([`results/v027_outrider_bh_by.md`](../results/v027_outrider_bh_by.md)) showed ~90% of the simulated B7 `1,026` vs `718` call-count gap against Bioconductor `OUTRIDER 1.28.1` comes from `BH` vs `BY` adjustment; switching the default from `bh` to `by` cuts false positives `9.7×` (`29 -> 3`) on planted-truth `N = 100` (with a `-5.43 pp` recall trade-off, `0.8833 -> 0.8290`). Users may still pass `--fdr-method bh`.
+  - Sorting expressed genes by `gene_id` before fitting guarantees byte-identical output regardless of input row order or zero-count gene inclusion (`--include-zero-genes`).
+  - Trailing `raw_count` and size-factor-scaled `expected_count` columns are appended for DROP/clinical inspection without altering columns 1–10.
+  - Opt-in `--panel` appends control samples after cases, excludes aberrant cases from the refit while still scoring them as `qc=MANY_OUTLIERS_KEPT`, and keeps normal case rows byte-identical to an all-case run.
+  - Both `splice-screen` and `outrider` refuse mixed-protocol cohorts (`sr` vs `hifi`/`ont-cdna`/`ont-drna`) before fitting unless `--allow-mixed-protocol` is passed.
+
+### 2. `FusionRow` trailing `split_reads` and `discordant_pairs` columns (P2.4)
+- **Affected outputs:** `--out-fusions` TSV. Golden (`4`): `sr_fusion.fusions`, `ont_cdna_fusion.fusions`, `ont_drna_fusion.fusions`, `hifi_fusion.fusions`.
+- **Rationale:** Previously `add_discordant` merged and deduplicated split and discordant reads before reporting `n_reads`, discarding the split-vs-discordant breakdown. Columns 11–12 (`split_reads`, `discordant_pairs`, with `split_reads + discordant_pairs == n_reads`) are now appended while keeping columns 1–10 unchanged.
+
+### 3. Opt-in SR `--out-sj` (`SJ.out.tab`), `--include-zero-genes`, and LR `--out-counts`/`--out-fraser`/`--out-qc` (P2.1, P2.2)
+- **Affected outputs:** Opt-in outputs only (`0` existing golden hashes changed).
+- **Rationale & STAR `SJ.out.tab` divergence:** `--out-sj` emits STAR's 9-column tab-separated junction table (1-based intron coordinates, strand `0/1/2`, motif `0..=6`, annotated `0/1`, unique/multi counts, `max_overhang`) directly from PULSAR's raw reduced junction tensor for IGV and `STAR --sjdbFileChrStartEnd` ingest. By design, counts are **fragment-level** (deduplicated mate pairs rather than per-read), and PULSAR's `5 bp` splice-anchor filter and `< 3` non-canonical drop apply. Long-read `--out-counts` uses `TPM = CPM`, appends a trailing `protocol` column on LR tables only, and `--out-qc` emits a separate LR QC JSON with `null` for unrun steps.
+
+---
+
 ## Release `v0.26.0` (vs `v0.25.0`, commit `65784e3`)
 
 `v0.26.0` combines bit-exact runtime/memory improvements (native `--write-bai`, long-read coordinate-sorted `--out-bam`, thread-bounded BAM merging capped at `20–21` OS threads, and layered `--call-preset`/`--set` configuration) with deliberate `(OUTPUT-CHANGING)` alignment, variant calling, phasing, and paralog splicing updates. Relative to `v0.25.0`, `fixtures/golden/manifest.tsv` (`SHA-256` `7aac74967b19ecb705e3e1fd48f6054baeca76e8c83e2a1891da144f5b8547de`) passes **`63/63`** golden checks (`1T == 4T`) and **`869` passed, `0` failed, `3` ignored** workspace tests (`PULSAR_REQUIRE_DATA=1`). In the final `65784e3` long-read refinement pass, `0` short-read golden keys changed and `12` long-read golden keys were refreshed (`hifi.phased-vcf`, `hifi_sim.{asj,phased-vcf,sam}`, `ont_cdna.{phased-vcf,sam}`, `ont_cdna_sim.{asj,phased-vcf,sam}`, `ont_drna_sim.{asj,phased-vcf,sam}`).
