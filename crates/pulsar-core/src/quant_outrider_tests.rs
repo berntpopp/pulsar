@@ -7,12 +7,20 @@ use super::*;
 use crate::outrider_ae::fit_nb_autoencoder;
 use crate::outrider_null::fit_nb_theta;
 
-/// The v0.21 default (`--null t`): these tests pin the `t` caller, not the v0.22 `nb-ae` default.
+/// The v0.21 default (`--null t`, `--fdr-method bh`): these tests pin the `t` caller, not the
+/// v0.27 `nb-ae` + `by` default.
 fn t_null() -> OutriderConfig {
     OutriderConfig {
         null: OutriderNull::T,
+        fdr_method: FdrMethod::Bh,
         ..OutriderConfig::default()
     }
+}
+
+#[test]
+fn outrider_default_fdr_method_is_by() {
+    assert_eq!(OutriderConfig::default().fdr_method, FdrMethod::By);
+    assert_eq!(FdrMethod::default(), FdrMethod::By);
 }
 
 fn make_gene_rec(gene_idx: usize, tpm: f64, ase_padj_fdr: f64) -> GeneQuantRecord {

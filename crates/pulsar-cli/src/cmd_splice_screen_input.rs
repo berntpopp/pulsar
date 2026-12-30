@@ -12,6 +12,7 @@ use pulsar_io::error::{IoError, open_maybe_gzip};
 
 use super::SpliceScreenArgs;
 use crate::CliError;
+use crate::cmd_outrider::protocol::{check_cohort_protocols, detect_table_protocol};
 
 #[path = "cmd_splice_screen_paralog.rs"]
 pub(super) mod paralog;
@@ -21,6 +22,7 @@ type ParsedSample = (
     Vec<Fraser2JaccardRow>,
     BTreeMap<PackedJunctionKey, String>,
     Vec<String>,
+    Option<String>,
 );
 
 /// Loaded cohort ready for `splice-screen`, carrying deterministic paralog group metadata
@@ -195,13 +197,17 @@ fn load_one_fraser(path: &Path) -> Result<ParsedSample, CliError> {
             path: path.to_path_buf(),
             source,
         })?;
+    let proto = detect_table_protocol(&text).map_err(|e| match e {
+        CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
+        other => other,
+    })?;
     let mut local_chroms = Vec::new();
     let (rows, groups) =
         parse_fraser_tsv_with_groups(&text, &mut local_chroms).map_err(|e| match e {
             CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
             other => other,
         })?;
-    Ok((rows, groups, local_chroms))
+    Ok((rows, groups, local_chroms, proto))
 }
 
 fn remap_key(key: PackedJunctionKey, remap: &[u8]) -> PackedJunctionKey {
@@ -246,24 +252,30 @@ fn remap_sample_chroms(
 pub(super) fn load_cohort_with_paralog_groups(
     a: &SpliceScreenArgs,
 ) -> Result<LoadedCohort, CliError> {
-    load_cohort_with_paralog_groups_and_frac(a, 0.5)
+    load_cohort_with_paralog_groups_and_frac(a, 0.5, false)
 }
 
 pub(super) fn load_cohort_with_paralog_groups_and_frac(
     a: &SpliceScreenArgs,
     paralog_ambig_frac: f64,
+    allow_mixed_protocol: bool,
 ) -> Result<LoadedCohort, CliError> {
-    let paths: Vec<&Path> = a
+    let entries: Vec<(&str, &Path)> = a
         .samples
         .iter()
         .chain(&a.panel)
-        .map(|(_, p)| p.as_path())
+        .map(|(n, p)| (n.as_str(), p.as_path()))
         .collect();
-    let parsed: Vec<Result<_, CliError>> = paths.par_iter().map(|p| load_one_fraser(p)).collect();
+    let parsed: Vec<Result<_, CliError>> = entries
+        .par_iter()
+        .map(|(_, p)| load_one_fraser(p))
+        .collect();
     let (mut chroms, mut explicit_groups) = (Vec::new(), BTreeMap::new());
-    let mut cohort = Vec::with_capacity(paths.len());
-    for (path, res) in paths.into_iter().zip(parsed) {
-        let (mut rows, local_groups, local_chroms) = res?;
+    let mut cohort = Vec::with_capacity(entries.len());
+    let mut protos = Vec::with_capacity(entries.len());
+    for ((name, path), res) in entries.into_iter().zip(parsed) {
+        let (mut rows, local_groups, local_chroms, proto) = res?;
+        protos.push((name.to_owned(), proto));
         remap_sample_chroms(
             path,
             &mut rows,
@@ -273,6 +285,7 @@ pub(super) fn load_cohort_with_paralog_groups_and_frac(
         )?;
         cohort.push(rows);
     }
+    check_cohort_protocols(&protos, allow_mixed_protocol, "splice-screen")?;
     let paralog_groups =
         paralog::group_cohort_paralogs_with_frac(&mut cohort, &explicit_groups, paralog_ambig_frac);
     drop_unsplit_junctions(&mut cohort);
@@ -285,14 +298,16 @@ pub(super) fn load_cohort_with_paralog_groups_and_frac(
 
 #[cfg(test)]
 pub(super) fn load_cohort(a: &SpliceScreenArgs) -> Result<Cohort, CliError> {
-    load_cohort_with_frac(a, 0.5)
+    load_cohort_with_frac_and_protocol(a, 0.5, false)
 }
 
-pub(super) fn load_cohort_with_frac(
+pub(super) fn load_cohort_with_frac_and_protocol(
     a: &SpliceScreenArgs,
     paralog_ambig_frac: f64,
+    allow_mixed_protocol: bool,
 ) -> Result<Cohort, CliError> {
-    let loaded = load_cohort_with_paralog_groups_and_frac(a, paralog_ambig_frac)?;
+    let loaded =
+        load_cohort_with_paralog_groups_and_frac(a, paralog_ambig_frac, allow_mixed_protocol)?;
     Ok((loaded.cohort, loaded.chroms))
 }
 

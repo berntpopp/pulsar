@@ -71,9 +71,11 @@ fn cli_outrider_writes_calls_and_aberrant_samples_deterministically() {
     let tmp = std::env::temp_dir().join(format!("pulsar_outrider_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);
     let specs = write_outrider_cohort(&tmp);
-    // `--null t` here, the default (`nb-ae`, auto `q`) below.
+    // `--null t --fdr-method bh` here (v0.21 parity fixture), default (`nb-ae`, `by`, auto `q`) below.
     let run = |out: &Path| {
-        let mut args: Vec<String> = ["outrider", "--null", "t", "-o"].map(String::from).into();
+        let mut args: Vec<String> = ["outrider", "--null", "t", "--fdr-method", "bh", "-o"]
+            .map(String::from)
+            .into();
         args.push(out.display().to_string());
         args.extend(specs.iter().cloned());
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -87,14 +89,19 @@ fn cli_outrider_writes_calls_and_aberrant_samples_deterministically() {
     assert_eq!(
         rows.next(),
         Some(
-            "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled"
+            "sample\tgene_id\tgene_name\tobserved_tpm\texpected_tpm\tlog2_fc\tz_score\tp_value\tpadj_fdr\tnmd_mae_coupled\traw_count\texpected_count"
         )
     );
     let rows: Vec<Vec<&str>> = rows.map(|l| l.split('\t').collect()).collect();
     for r in &rows {
         let num: Vec<f64> = r[3..9].iter().filter_map(|v| v.parse().ok()).collect();
+        let cnts: Vec<f64> = r[10..12].iter().filter_map(|v| v.parse().ok()).collect();
         assert!(
-            r.len() == 10 && num.len() == 6 && num[5] <= 0.05 && matches!(r[9], "true" | "false"),
+            r.len() == 12
+                && num.len() == 6
+                && cnts.len() == 2
+                && num[5] <= 0.05
+                && matches!(r[9], "true" | "false"),
             "{r:?}"
         );
     }

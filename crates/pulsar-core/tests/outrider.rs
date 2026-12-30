@@ -5,17 +5,19 @@
 use pulsar_core::outrider_null::moderate_variances;
 use pulsar_core::quant::GeneQuantRecord;
 use pulsar_core::quant_outrider::{
-    OutriderConfig, OutriderNull, detect_cohort_expression_outliers,
+    FdrMethod, OutriderConfig, OutriderNull, detect_cohort_expression_outliers,
     detect_outliers_and_aberrant_samples,
 };
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-/// The v0.21 default (`--null t`): these tests pin the `t` caller, not the v0.22 `nb-ae` default.
+/// The v0.21 default (`--null t`, `--fdr-method bh`): these tests pin the `t` caller, not the
+/// v0.27 `nb-ae` + `by` default.
 fn t_null() -> OutriderConfig {
     OutriderConfig {
         null: OutriderNull::T,
+        fdr_method: FdrMethod::Bh,
         ..OutriderConfig::default()
     }
 }

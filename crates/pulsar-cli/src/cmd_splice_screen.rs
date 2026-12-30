@@ -17,6 +17,7 @@ use pulsar_core::splicing::{
 use pulsar_core::splicing_ae_screen::SpliceAeConfig;
 use pulsar_io::partial_file::write_output;
 
+use crate::cmd_outrider::samplesheet::{check_unique_paths, load_samplesheet, parse_sample_spec};
 #[cfg(test)]
 use crate::cohort_out::MIN_COHORT;
 use crate::cohort_out::{
@@ -37,7 +38,7 @@ use ae::{bb_ae_opts, bb_ae_prepare, bb_ae_write};
 use gene::{GeneCollector, GeneScreenOpts, build_gene_index, collect_loo_genes, load_gtf_models};
 #[cfg(test)]
 use input::load_cohort;
-use input::load_cohort_with_frac;
+use input::load_cohort_with_frac_and_protocol;
 use write::{RowFmt, ScreenOut, with_output_err, write_all};
 
 /// Smallest cohort whose FDR calls are calibrated (H14 on the LOO null: calls inflate below 100).
@@ -75,6 +76,7 @@ pub(crate) struct SpliceScreenCli {
     pub(super) outlier_cfg: Fraser2OutlierConfig,
     pub(super) paralog_ambig_frac: f64,
     pub(super) min_samples: usize,
+    pub(super) allow_mixed_protocol: bool,
 }
 
 impl SpliceScreenArgs {
@@ -85,15 +87,7 @@ impl SpliceScreenArgs {
 }
 
 fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
-    let (name, path) = spec.split_once('=').ok_or_else(|| {
-        CliError::InvalidArgs(format!("expected <sample>=<fraser.tsv>, got '{spec}'"))
-    })?;
-    if name.is_empty() || path.is_empty() {
-        return Err(CliError::InvalidArgs(format!(
-            "expected non-empty <sample>=<fraser.tsv>, got '{spec}'"
-        )));
-    }
-    Ok((name.to_owned(), PathBuf::from(path)))
+    parse_sample_spec(spec, "fraser.tsv")
 }
 
 /// Explicit CLI threshold overrides collected before resolving layered config.
@@ -101,6 +95,7 @@ fn sample_spec(spec: &str) -> Result<(String, PathBuf), CliError> {
 struct ScreenOverrides {
     configs: Vec<PathBuf>,
     sets: Vec<String>,
+    sheets: Vec<PathBuf>,
     top_k: Option<usize>,
     max_fdr: Option<f64>,
     min_delta_jaccard: Option<f64>,
@@ -185,16 +180,33 @@ fn validate_screen_paths(
     samples: &[(String, PathBuf)],
     panel: &[(String, PathBuf)],
     gtf: Option<&PathBuf>,
-    configs: &[PathBuf],
+    (configs, sheets): (&[PathBuf], &[PathBuf]),
     out: &std::path::Path,
 ) -> Result<(), CliError> {
+    if samples.is_empty() {
+        return Err(CliError::InvalidArgs(String::from(
+            "need >= 1 reported <sample>=<fraser.tsv> and --top-k >= 1",
+        )));
+    }
     check_unique_names(samples.iter().chain(panel))?;
+    if !sheets.is_empty() {
+        check_unique_paths(samples.iter().chain(panel))?;
+    }
     let gtf_in = gtf.map(|p| (String::from("--gtf"), p.clone()));
     let cfg_ins: Vec<_> = configs
         .iter()
         .map(|p| (String::from("--config"), p.clone()))
         .collect();
-    let inputs = samples.iter().chain(panel).chain(&gtf_in).chain(&cfg_ins);
+    let sheet_ins: Vec<_> = sheets
+        .iter()
+        .map(|p| (String::from("--samplesheet"), p.clone()))
+        .collect();
+    let inputs = samples
+        .iter()
+        .chain(panel)
+        .chain(&gtf_in)
+        .chain(&cfg_ins)
+        .chain(&sheet_ins);
     let exts: &[&str] = if gtf.is_some() {
         &[".samples.tsv", ".genes.tsv"]
     } else {
@@ -203,23 +215,41 @@ fn validate_screen_paths(
     crate::align_args::check_cohort_paths(inputs, out, exts)
 }
 
+fn append_screen_sheet(
+    sheet: PathBuf,
+    samples: &mut Vec<(String, PathBuf)>,
+    panel: &mut Vec<(String, PathBuf)>,
+    sheets: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let (sc, sp) = load_samplesheet(&sheet)?;
+    samples.extend(sc);
+    panel.extend(sp);
+    sheets.push(sheet);
+    Ok(())
+}
+
 pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCli, CliError> {
     let (mut samples, mut panel, mut out, mut ov) =
         (Vec::new(), Vec::new(), None, ScreenOverrides::default());
-    let (mut all, mut null, mut ae) = (false, String::from("bb-ae"), SpliceAeConfig::default());
-    let (mut fdr, mut gtf, mut idx) = (None, None, 0);
+    let (mut all, mut allow_mixed, mut null) = (false, false, String::from("bb-ae"));
+    let (mut ae, mut fdr, mut gtf, mut idx) = (SpliceAeConfig::default(), None, None, 0);
     while idx < args.len() {
         let flag = args[idx].as_str();
         match flag {
             "-o" | "--out" => out = Some(next_arg_path(args, &mut idx, flag)?),
             "--gtf" => gtf = Some(next_arg_path(args, &mut idx, flag)?),
             "--all" => all = true,
+            "--allow-mixed-protocol" => allow_mixed = true,
             "--null" => null = next_parsed(args, &mut idx, flag)?,
             "--latent-q" => ae.latent_q = Some(next_parsed(args, &mut idx, flag)?),
             "--fdr-method" => fdr = Some(next_parsed::<String>(args, &mut idx, flag)?),
             "--panel" => {
                 let spec = next_arg_path(args, &mut idx, flag)?;
                 panel.push(sample_spec(&spec.to_string_lossy())?);
+            }
+            "--samplesheet" => {
+                let sheet = next_arg_path(args, &mut idx, flag)?;
+                append_screen_sheet(sheet, &mut samples, &mut panel, &mut ov.sheets)?;
             }
             _ if parse_screen_override_flag(args, &mut idx, &mut ov)? => {}
             spec if spec.starts_with('-') => {
@@ -233,26 +263,31 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
     let (outlier_cfg, paralog_ambig_frac, min_samples, top_k) = resolve_screen_thresholds(&ov)?;
-    if samples.is_empty() || top_k == 0 {
-        return Err(CliError::InvalidArgs(String::from(
-            "need >= 1 reported <sample>=<fraser.tsv> and --top-k >= 1",
-        )));
+    if top_k == 0 {
+        return Err(CliError::InvalidArgs(String::from("--top-k must be >= 1")));
     }
-    validate_screen_paths(&samples, &panel, gtf.as_ref(), &ov.configs, &out)?;
-    let args = SpliceScreenArgs {
-        samples,
-        panel,
-        out,
-        top_k,
-        all,
-        bb_ae: bb_ae_opts(&null, ae, fdr.as_deref())?,
-    };
+    validate_screen_paths(
+        &samples,
+        &panel,
+        gtf.as_ref(),
+        (&ov.configs, &ov.sheets),
+        &out,
+    )?;
+    let bb_ae = bb_ae_opts(&null, ae, fdr.as_deref())?;
     Ok(SpliceScreenCli {
-        args,
+        args: SpliceScreenArgs {
+            samples,
+            panel,
+            out,
+            top_k,
+            all,
+            bb_ae,
+        },
         gtf,
         outlier_cfg,
         paralog_ambig_frac,
         min_samples,
+        allow_mixed_protocol: allow_mixed,
     })
 }
 
@@ -526,7 +561,8 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
     warn_low_min_samples("splice-screen", cli.min_samples, total_samples);
     check_output(&a.out)?;
     let gtf_models = cli.gtf.as_deref().map(load_gtf_models).transpose()?;
-    let (cohort, chroms) = load_cohort_with_frac(a, cli.paralog_ambig_frac)?;
+    let (cohort, chroms) =
+        load_cohort_with_frac_and_protocol(a, cli.paralog_ambig_frac, cli.allow_mixed_protocol)?;
     check_samples_with_data(&cohort, a, cli.outlier_cfg.min_coverage, cli.min_samples)?;
     let gene_idx = cli
         .gtf
