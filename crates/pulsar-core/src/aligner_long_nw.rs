@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 use crate::aligner_long_cand::local_window_anchors;
-use crate::aligner_long_nw_simd::run_rows;
+use crate::aligner_long_nw_simd::run_rows_score;
 
 /// Band-edge sentinel score (below every reachable DP cell, well above `i32::MIN / 2`).
 pub(crate) const NEG_INF: i32 = -1 << 29;
@@ -17,6 +17,8 @@ pub(crate) struct NwScratch {
     pub(crate) tm: Vec<u8>,
     pub(crate) prev_dp: Vec<i32>,
     pub(crate) curr_dp: Vec<i32>,
+    pub(crate) prev_dp_i16: Vec<i16>,
+    pub(crate) curr_dp_i16: Vec<i16>,
     pub(crate) tb: Vec<u8>,
     pub(crate) c_los: Vec<usize>,
 }
@@ -128,22 +130,14 @@ fn banded_spliced_nw_with_scratch(
     let band = band_width(rows, cols);
     let b_stride = (2 * band + 3).min(cols + 3);
     let tb_len = (rows + 1) * b_stride;
-    s.prev_dp.clear();
-    s.prev_dp.resize(cols + 1, NEG_INF);
-    s.curr_dp.clear();
-    s.curr_dp.resize(cols + 1, NEG_INF);
     if s.tb.len() < tb_len {
         s.tb.resize(tb_len, 0);
     }
     s.tb[..b_stride].fill(0);
     s.c_los.clear();
     s.c_los.resize(rows + 1, 0);
-    s.prev_dp[0] = 0;
-    for c in 1..=cols.min(band) {
-        (s.prev_dp[c], s.tb[c]) = (-4 - 2 * i32::try_from(c).unwrap_or(0), 2);
-    }
-    run_rows(s, band, b_stride);
-    *dp_score += s.prev_dp[cols];
+    s.tb[1..=cols.min(band)].fill(2);
+    *dp_score += run_rows_score(s, band, b_stride);
     let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
     if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
         s.tb.clear();
@@ -288,7 +282,7 @@ pub(crate) fn apply_deletions(
     }
 }
 
-fn trace_spliced_nw_ops(
+pub(crate) fn trace_spliced_nw_ops(
     (mut r, mut c): (usize, usize),
     (tb, c_los, b_stride): (&[u8], &[usize], usize),
 ) -> Vec<u8> {

@@ -15,18 +15,59 @@
 
 use std::cell::RefCell;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "aligner_long_nw_simd_i16.rs"]
+mod aligner_long_nw_simd_i16;
+
 use crate::aligner_long_nw::{
     NEG_INF, NwScratch, Row, apply_deletions, diag_or_ins, fill_row_scalar, run_nw_rows,
 };
+
+/// Maximum `rows + cols` for the exact AVX2 `i16x16` DP kernels (provably overflow-free:
+/// reachable scores stay in `[-15_014, +7_500]`, doubled keys/thresholds in `[-30_028, +15_060]`).
+#[cfg(target_arch = "x86_64")]
+pub(super) const NW_I16_MAX_LEN: usize = 7_500;
 
 /// No live deletion run (below every key and threshold); also the `max` identity.
 #[cfg(target_arch = "x86_64")]
 const NO_RUN: i32 = i32::MIN;
 
-/// Run all banded-NW rows with CPU dispatch hoisted once per read.
+/// Run all banded-NW rows with CPU dispatch hoisted once per read, returning final `dp[cols]`.
+/// Avoids initializing the `i32` DP buffers when the AVX2 `i16x16` path runs.
+pub(crate) fn run_rows_score(s: &mut NwScratch, band: usize, b_stride: usize) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && s.qm.len() + s.tm.len() <= NW_I16_MAX_LEN {
+        // SAFETY: `avx2` support was verified at runtime and `rows + cols <= NW_I16_MAX_LEN`.
+        return unsafe { aligner_long_nw_simd_i16::run_rows_i16(s, band, b_stride) };
+    }
+    let cols = s.tm.len();
+    s.prev_dp.clear();
+    s.prev_dp.resize(cols + 1, NEG_INF);
+    s.curr_dp.clear();
+    s.curr_dp.resize(cols + 1, NEG_INF);
+    s.prev_dp[0] = 0;
+    for c in 1..=cols.min(band) {
+        s.prev_dp[c] = -4 - 2 * i32::try_from(c).unwrap_or(0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` support was verified at runtime just above.
+        unsafe { avx2::run_rows(s, band, b_stride) };
+        return s.prev_dp[cols];
+    }
+    run_nw_rows(s, band, b_stride, fill_row_scalar);
+    s.prev_dp[cols]
+}
+
+/// Run all banded-NW rows and populate `s.prev_dp` (used by unit parity tests).
+#[cfg(test)]
 pub(crate) fn run_rows(s: &mut NwScratch, band: usize, b_stride: usize) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
+        if s.qm.len() + s.tm.len() <= NW_I16_MAX_LEN {
+            // SAFETY: `avx2` support was verified at runtime and `rows + cols <= NW_I16_MAX_LEN`.
+            return unsafe { aligner_long_nw_simd_i16::run_rows(s, band, b_stride) };
+        }
         // SAFETY: `avx2` support was verified at runtime just above.
         return unsafe { avx2::run_rows(s, band, b_stride) };
     }
@@ -40,6 +81,8 @@ struct FreeEndScratch {
     t: Vec<u8>,
     prev_dp: Vec<i32>,
     curr_dp: Vec<i32>,
+    prev_dp_i16: Vec<i16>,
+    curr_dp_i16: Vec<i16>,
     was_ins: Vec<u8>,
 }
 
@@ -84,6 +127,11 @@ fn free_end_with_scratch(
         return (rows, rows);
     }
     let band = cols.saturating_sub(rows).max(28);
+    #[cfg(target_arch = "x86_64")]
+    if rows + cols <= NW_I16_MAX_LEN && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` support was verified at runtime and `rows + cols <= NW_I16_MAX_LEN`.
+        return unsafe { aligner_long_nw_simd_i16::free_end_rows(s, band) };
+    }
     s.prev_dp.clear();
     s.prev_dp.resize(cols + 1, NEG_INF);
     s.curr_dp.clear();
@@ -516,7 +564,7 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     /// Reference scalar `free_end_extension_len` (pre-SIMD implementation): parity oracle.
-    fn free_end_oracle(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, usize) {
+    pub(super) fn free_end_oracle(q_slice: &[u8], t_slice: &[u8], rev: bool) -> (usize, usize) {
         let (rows, cols) = (q_slice.len(), t_slice.len());
         if rows == 0 || cols == 0 {
             return (0, 0);
@@ -556,6 +604,7 @@ mod tests {
                     curr_dp: vec![NEG_INF; cols + 1],
                     tb: vec![0; (rows + 1) * b_stride],
                     c_los: vec![0; rows + 1],
+                    ..Default::default()
                 };
                 s.prev_dp[0] = 0;
                 for c in 1..=cols.min(band) {
