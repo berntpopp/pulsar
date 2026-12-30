@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use pulsar_core::aligner::{AlignBatchSummary, AlignConfig, VariantSplicedIndex};
-use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv};
+use pulsar_core::quant::{GeneQuantIndex, format_gene_quant_tsv_with_options};
 use pulsar_core::short_vcf::ShortVcfConfig;
 use pulsar_io::ga4gh::Fraser2SpliceRecord;
 use serde::{Deserialize, Serialize};
@@ -184,7 +184,10 @@ pub fn run_custom_genome_benchmark_with_vcf_config(
     let expressed = q_recs.iter().filter(|r| r.raw_fragments > 0).count();
     if let Some(cnt_p) = &spec.out_counts {
         let chr_names: Vec<String> = loaded.index.chroms.iter().map(|c| c.name.clone()).collect();
-        write_text_file(cnt_p, &format_gene_quant_tsv(&q_recs, &chr_names))?;
+        write_text_file(
+            cnt_p,
+            &format_gene_quant_tsv_with_options(&q_recs, &chr_names, spec.include_zero_genes, None),
+        )?;
         warn_assumed_ase_rho(&q_recs);
     }
     write_monorail_coverage_and_qc(spec, &loaded.index, &loaded.q_txs, accs)?;

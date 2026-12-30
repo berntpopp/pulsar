@@ -324,7 +324,7 @@ fn finalize_summary(
 
 /// GTF introns with no split row in `tensor` under any strand label: zero-split retention
 /// candidates (`#359`). `annotated_donors` is the sorted `(donor, acceptor, strand)` intron set.
-fn annotated_intron_keys(
+pub(crate) fn annotated_intron_keys(
     index: &VariantSplicedIndex,
     tensor: &ReducedSpliceTensor,
 ) -> Vec<PackedJunctionKey> {

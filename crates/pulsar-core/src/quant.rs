@@ -69,7 +69,7 @@ pub struct GeneQuantIndex {
     chrom_bin_offsets: Vec<Vec<u32>>,
     chrom_bin_genes: Vec<Vec<u32>>,
     /// `align.ase_overlap_all` (`#370`): credit a het site to every gene with an exon over it.
-    pub(crate) ase_overlap_all: bool,
+    pub ase_overlap_all: bool,
     /// `--count-ambiguous drop` (`#368`): gene lookup leaves a fragment on
     /// exons of two or more genes unassigned instead of giving it to the max-overlap gene.
     pub drop_ambiguous: bool,
@@ -198,11 +198,31 @@ impl GeneQuantIndex {
     /// Fragment counts, `CPM`, `TPM`, and phased `H1`/`H2` `ASE` across all genes from pre-folded
     /// `counts` (`summary.loci` is not read).
     #[must_use]
-    #[expect(clippy::cast_precision_loss, reason = "fragment counts fit in f64")]
     pub fn quantify_counts(
+        &self,
+        counts: GeneFragmentCounts,
+        summary: &AlignBatchSummary,
+    ) -> Vec<GeneQuantRecord> {
+        self.quantify_counts_mode(counts, summary, false)
+    }
+
+    /// Long-read variant of [`Self::quantify_counts`]: one full-length read is one molecule, so
+    /// `TPM == CPM` without short-read effective-length normalization.
+    #[must_use]
+    pub fn quantify_counts_long(
+        &self,
+        counts: GeneFragmentCounts,
+        summary: &AlignBatchSummary,
+    ) -> Vec<GeneQuantRecord> {
+        self.quantify_counts_mode(counts, summary, true)
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "fragment counts fit in f64")]
+    fn quantify_counts_mode(
         &self,
         mut counts: GeneFragmentCounts,
         summary: &AlignBatchSummary,
+        long_read: bool,
     ) -> Vec<GeneQuantRecord> {
         if self.genes.is_empty() {
             return Vec::new();
@@ -215,12 +235,15 @@ impl GeneQuantIndex {
         let ase_model = AseDispersionModel::fit(&ase_counts);
         let mean_fld = estimate_mean_fld(counts.fld);
         let tot = raw_counts.iter().map(|&c| u64::from(c)).sum::<u64>() as f64;
-        let sum_rpk: f64 = self
-            .genes
-            .iter()
-            .zip(&raw_counts)
-            .map(|(g, &c)| f64::from(c) / effective_gene_len(g.exonic_length, mean_fld))
-            .sum();
+        let sum_rpk: f64 = if long_read {
+            0.0
+        } else {
+            self.genes
+                .iter()
+                .zip(&raw_counts)
+                .map(|(g, &c)| f64::from(c) / effective_gene_len(g.exonic_length, mean_fld))
+                .sum()
+        };
         let mut records: Vec<GeneQuantRecord> = self
             .genes
             .iter()
@@ -228,13 +251,15 @@ impl GeneQuantIndex {
             .map(|(i, g)| {
                 let (raw, (h1, h2)) = (raw_counts[i], ase_counts[i]);
                 let (ase_alt_fraction, ase_p_value) = ase_model.frac_and_p(h1, h2);
-                let rpk = f64::from(raw) / effective_gene_len(g.exonic_length, mean_fld);
                 let cpm = if tot > 0.0 {
                     f64::from(raw) / tot * 1e6
                 } else {
                     0.0
                 };
-                let tpm = if sum_rpk > 0.0 {
+                let tpm = if long_read {
+                    cpm
+                } else if sum_rpk > 0.0 {
+                    let rpk = f64::from(raw) / effective_gene_len(g.exonic_length, mean_fld);
                     rpk / sum_rpk * 1e6
                 } else {
                     0.0
@@ -523,11 +548,30 @@ pub fn assumed_ase_rho_warning(records: &[GeneQuantRecord]) -> Option<String> {
 /// Format gene quantification records as a tab-separated table (`.tsv`).
 #[must_use]
 pub fn format_gene_quant_tsv(records: &[GeneQuantRecord], chrom_names: &[String]) -> String {
+    format_gene_quant_tsv_with_options(records, chrom_names, false, None)
+}
+
+/// Format gene quantification records as a `.tsv` with optional zero-count gene emission
+/// (`--include-zero-genes`) and optional trailing `protocol` column (long-read tables only).
+#[must_use]
+pub fn format_gene_quant_tsv_with_options(
+    records: &[GeneQuantRecord],
+    chrom_names: &[String],
+    include_zero_genes: bool,
+    protocol: Option<&str>,
+) -> String {
     let any_exp = records.iter().any(|r| r.raw_fragments > 0);
     let mut out = String::from(
-        "gene_id\tgene_name\tchrom\tstrand\texonic_length\traw_fragments\tspliced_fragments\tcpm\ttpm\th1_alt_count\th2_ref_count\tase_alt_fraction\tase_p_value\tase_padj_fdr\n",
+        "gene_id\tgene_name\tchrom\tstrand\texonic_length\traw_fragments\tspliced_fragments\tcpm\ttpm\th1_alt_count\th2_ref_count\tase_alt_fraction\tase_p_value\tase_padj_fdr",
     );
-    for r in records.iter().filter(|r| !any_exp || r.raw_fragments > 0) {
+    if protocol.is_some() {
+        out.push_str("\tprotocol");
+    }
+    out.push('\n');
+    for r in records
+        .iter()
+        .filter(|r| include_zero_genes || !any_exp || r.raw_fragments > 0)
+    {
         let chr = chrom_names
             .get(usize::from(r.chrom_id))
             .map_or("*", String::as_str);
@@ -545,10 +589,14 @@ pub fn format_gene_quant_tsv(records: &[GeneQuantRecord], chrom_names: &[String]
             r.ase_p_value,
             r.ase_padj_fdr,
         );
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{id}\t{nm}\t{chr}\t{st}\t{el}\t{rf}\t{sf}\t{cpm:.4}\t{tpm:.4}\t{h1}\t{h2}\t{af:.4}\t{pv:.6e}\t{qv:.6e}"
         );
+        if let Some(proto) = protocol {
+            let _ = write!(out, "\t{proto}");
+        }
+        out.push('\n');
     }
     out
 }

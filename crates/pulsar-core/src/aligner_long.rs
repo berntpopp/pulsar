@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use crate::aligner::{
     VIRTUAL_COORD_BASE, VariantSplicedIndex, is_excessive_genomic_repeat, unpack_virtual_coord,
 };
-use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant, FragmentLocus};
+use crate::aligner_exec::{AlignBatchSummary, AlignConfig, CalledVariant};
 use crate::aligner_long_blind::{
     Picked, annotated_proposal, annotated_ready, blind_loci, blind_proposal, pick_with_blind_check,
 };
@@ -20,16 +20,15 @@ use crate::aligner_long_junc::{
     drop_unsupported_internal_exons, drop_unsupported_terminal_exons, snap_junctions_to_annotation,
 };
 use crate::aligner_long_locus::chain_top_loci;
+use crate::aligner_long_summary::summarize_long_alignments;
+use crate::config::PulsarPreset;
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
 use crate::index_dense::{prefetch_dense_offsets, prefetch_dense_run, probe_dense_into};
 use crate::phasing::{NativePhasingReport, PhasingConfig, exonic_spans, phase_long_alignments};
 use crate::quant_vcf_ase::classify_long_haplotype;
 use crate::seq::{SYNCMER_K, scan_ascii_syncmers_into};
 use crate::splice_refine::{refine_long_alignments, refine_long_cohort_splicing};
-use crate::splicing::{
-    AlignedSpan, CandidateJunction, HaplotypeTag, SpliceTensorConfig, SpliceTensorShard,
-    compute_fraser2_jaccard, extract_outrigger_se_mxe, reduce_splice_shards,
-};
+use crate::splicing::{AlignedSpan, CandidateJunction, HaplotypeTag};
 
 const MAX_LONG_SEED_OCC: usize = crate::aligner_verify::MAX_SEED_OCCURRENCES;
 const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
@@ -123,7 +122,7 @@ pub fn align_long_batch_with_cigar<S: AsRef<[u8]> + Sync>(
         .collect();
     // The fusion/circRNA report is not returned, so skip its read-only re-alignment (#360, as #338).
     let _ = refine_long_alignments(index, reads, &mut alignments);
-    let summary = summarize_long_alignments(reads.len(), &alignments, cfg);
+    let summary = summarize_long_alignments(index, &alignments, cfg, PulsarPreset::Hifi);
     (summary, alignments)
 }
 
@@ -145,56 +144,9 @@ pub fn align_long_batch_with_phasing<S: AsRef<[u8]> + Sync>(
     let mut phasing_report = phase_long_alignments(index, reads, &mut alignments, phase_cfg);
     phasing_report.refine_report = refine_report;
     phasing_report.exonic_spans = exonic_spans(&alignments);
-    let mut summary = summarize_long_alignments(reads.len(), &alignments, cfg);
+    let mut summary = summarize_long_alignments(index, &alignments, cfg, PulsarPreset::Hifi);
     summary.variant_calls = CalledVariant::from_phasing_report(&phasing_report);
     (summary, phasing_report)
-}
-
-fn summarize_long_alignments(
-    total_fragments: usize,
-    alignments: &[Option<LongReadAlignment>],
-    cfg: &AlignConfig,
-) -> AlignBatchSummary {
-    let mut shard = SpliceTensorShard::new(SpliceTensorConfig {
-        min_anchor: cfg.min_splice_anchor,
-    });
-    let (mut mapped_fragments, mut spliced_fragments, mut vcf_alt_phased_fragments) = (0, 0, 0);
-    let mut loci = vec![None; total_fragments];
-    for (idx, aln) in alignments.iter().enumerate() {
-        let Some(aln) = aln.as_ref() else { continue };
-        let is_spliced = !aln.junctions.is_empty();
-        mapped_fragments += 1;
-        spliced_fragments += usize::from(is_spliced);
-        vcf_alt_phased_fragments += usize::from(aln.haplotype == HaplotypeTag::AltH1);
-        let mut junctions = std::borrow::Cow::Borrowed(&aln.junctions);
-        if aln.mapq == 0 && is_spliced {
-            // another locus chains equally well
-            for j in junctions.to_mut() {
-                j.ambiguous = true;
-            }
-        }
-        shard.observe_raw(aln.chrom_id, aln.haplotype, &aln.spans, &junctions);
-        loci[idx] = Some(FragmentLocus {
-            chrom_id: aln.chrom_id,
-            start: aln.start,
-            end: aln.end,
-            edit_distance: u8::try_from(aln.nm).unwrap_or(u8::MAX),
-            is_spliced,
-            strand: crate::splicing::SpliceStrand::Unknown,
-        });
-    }
-    let tensor = reduce_splice_shards([shard]);
-    AlignBatchSummary {
-        total_fragments,
-        mapped_fragments,
-        spliced_fragments,
-        tier0_verifications: mapped_fragments,
-        vcf_alt_phased_fragments,
-        loci,
-        jaccard_rows: compute_fraser2_jaccard(&tensor, cfg.jaccard_pseudocount),
-        outrigger_events: extract_outrigger_se_mxe(&tensor, 5_000),
-        variant_calls: Vec::new(),
-    }
 }
 
 /// Align a single arbitrary-length long RNA-seq read against [`VariantSplicedIndex`].
