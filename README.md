@@ -10,7 +10,7 @@
 
 pulsar aligns short and long RNA-seq reads. In the same run, it can also call variants and fusions, phase long reads, and write gene counts and splice tables for short reads. Two cohort commands then use those tables to find splicing and expression outliers, without re-reading BAM files.
 
-A typical RNA-seq analysis chains an aligner, a variant caller, a phasing tool, and separate outlier packages. pulsar covers these steps with one binary and one index. On three full-depth human datasets, it finished 3.3–8.8× faster than the multi-tool pipelines we tested. Variant-calling accuracy depends on the platform and read depth, so see [Benchmarks](#benchmarks) before you rely on the built-in calls.
+A typical RNA-seq analysis chains an aligner, a variant caller, a phasing tool, and separate outlier packages. pulsar covers these steps with one binary and one index. On three full-depth human datasets, it finished 4.7–8.8× faster than the multi-tool pipelines we tested. Variant-calling accuracy depends on the platform and read depth, so see [Benchmarks](#benchmarks) before you rely on the built-in calls.
 
 pulsar supports Illumina paired-end and single-end reads, Oxford Nanopore (ONT) cDNA and direct RNA, and PacBio HiFi/Kinnex.
 
@@ -74,17 +74,17 @@ The [CLI and output guide](docs/cli-guide.md) describes every option. It follows
 | Build an index | `pulsar index` | – | `.pidx` v3 index with checksums and FASTA/GTF digests |
 | Align reads | `pulsar align -o` | Short, long | Coordinate-sorted `.bam`, or `.sam`; add `--write-bai` for a BAM index |
 | Save compressed alignments | `--out-cram` | Short | pulsar's own `.pcrm` format, **not standard CRAM** |
-| Count genes and exons | `--out-counts`, `--out-exon-counts` | Short | Counts, `TPM`/`CPM`, and optional allele-specific expression |
-| Measure splicing | `--out-fraser`, `--out-ir`, `--out-dog` | Short | Intron-Jaccard splice table, intron retention, and readthrough past gene ends |
+| Count genes and exons | `--out-counts`, `--out-exon-counts` | Short, long (`--out-counts`) | Counts, `TPM`/`CPM` (`--include-zero-genes` opt-in), and optional allele-specific expression |
+| Measure splicing | `--out-fraser`, `--out-sj`, `--out-ir`, `--out-dog` | Short, long (`--out-fraser`) | Intron-Jaccard splice table, STAR 9-col `SJ.out.tab` (SR), intron retention, and readthrough |
 | Call variants | `--out-vcf` | Short | SNVs and 1–15 bp indels |
 | Call and phase variants | `--out-phased-vcf` | Long | Phased SNVs and indels, with RNA-editing annotation |
 | Find allele-specific junctions | `--out-asj` | Long | Junction use per haplotype |
-| Find gene fusions | `--out-fusions` | Short, long | Fusion table |
-| Report coverage and QC | `--out-bedgraph`, `--out-qc` | Short | BedGraph and JSON |
-| Screen for splicing outliers | `pulsar splice-screen` | Cohort tables | Aberrant splicing (`--null bb-ae`); add `--gtf` for gene-level results |
-| Screen for expression outliers | `pulsar outrider` | Cohort tables | Expression outliers (`--null nb-ae`) |
+| Find gene fusions | `--out-fusions` | Short, long | Fusion table with `split_reads` and `discordant_pairs` counts |
+| Report coverage and QC | `--out-bedgraph`, `--out-qc` | Short, long (`--out-qc`) | BedGraph (SR) and JSON QC |
+| Screen for splicing outliers | `pulsar splice-screen` | Cohort tables | Aberrant splicing (`--null bb-ae`); `--gtf` for gene level, `--gene-panel` for low-coverage targets, `--samplesheet` |
+| Screen for expression outliers | `pulsar outrider` | Cohort tables | Expression outliers (`--null nb-ae`, default `--fdr-method by`); `--panel` and `--samplesheet` |
 
-This table describes v0.26.0. Alignments can carry the tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, and `PS`. To trade variant precision against recall, set `--call-preset` to `balanced` (default), `sensitive`, or `strict`.
+This table describes v0.27.0. Alignments can carry the tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, and `PS`. To trade variant precision against recall, set `--call-preset` to `balanced` (default), `sensitive`, or `strict`. Use `--tmp-dir` to route unlinked scratch spills to fast local storage.
 
 **Reproducible output.** Results do not depend on the number of threads. Output files appear under their final names only once they are complete.
 
@@ -92,24 +92,27 @@ This table describes v0.26.0. Alignments can carry the tags `NH`, `NM`, `AS`, `H
 
 ## Benchmarks
 
-We ran pulsar v0.26.0 on the human reference sample GIAB HG002, using 16 threads on Intel Xeon Cascade Lake cluster nodes.
+<!-- BENCHMARKS:START -->
+<!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
+
+Measured on GIAB HG002 (v0.27.0, 16 threads on Intel Xeon Cascade Lake cluster nodes).
 
 ### Speed and memory
 
 | Dataset | Pipeline | Total time | Peak RAM |
 |---|---|---:|---:|
-| PacBio Kinnex, 5.00M reads | **pulsar** | **11m14s** (8.8× faster) | **12.4 GiB** |
+| PacBio Kinnex, 5.00M reads | **pulsar** | **11m14s (8.8× faster)** | **12.4 GiB** |
 | | `minimap2 + bcftools + whatshap` | 98m27s | 22.7 GiB |
-| Illumina, 107.4M pairs | **pulsar** | **34m53s** (3.3× faster) | **12.5 GiB** (2.5× less) |
+| Illumina, 107.4M pairs | **pulsar** | **17m30s (6.6× faster)** | **11.0 GiB (2.9× less)** |
 | | `STAR + bcftools` | 114m40s | 31.8 GiB |
-| ONT direct RNA, 7.01M reads | **pulsar** | **9m27s** (4.7× faster) | **12.5 GiB** |
+| ONT direct RNA, 7.01M reads | **pulsar** | **9m27s (4.7× faster)** | **12.5 GiB** |
 | | `minimap2 + bcftools + whatshap` | 44m42s | 22.0 GiB |
 
-These times cover the whole pipeline. The aligners used 16 threads, but `bcftools` calling ran as a single process and `whatshap` ran on one thread. For Illumina reads, STAR alignment alone took 29m05s.
+All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables; `STAR` alignment alone took `29m05s`.
 
 ### SNP accuracy
 
-Values are precision / recall / F1 at sites with at least the given read depth (`DP`).
+Precision / recall / F1 at sites with at least the given read depth (`DP`).
 
 | Dataset | Pipeline | `DP >= 4` | Higher depth |
 |---|---|---:|---:|
@@ -120,22 +123,26 @@ Values are precision / recall / F1 at sites with at least the given read depth (
 | ONT direct RNA | pulsar | 25.8% / 17.0% / 0.205 | 25.1% / 28.7% / 0.268 (`DP >= 15`) |
 | | `minimap2 + bcftools` | 40.4% / 31.6% / **0.355** | 38.2% / 43.0% / **0.404** (`DP >= 15`) |
 
-Recall is measured within the regions each aligner covers, so the sets of evaluated sites differ slightly.
+Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. Variant calling in `v0.27.0` matches `v0.26.0` (two experimental calling changes were reverted after failing cluster gates).
 
-- **Kinnex:** pulsar has higher precision but finds fewer variants at low depth. Its phasing switch error was 0.03% (8 switches in 24,168 pairs), compared with 1.74% for `whatshap`, which phased more pairs (37,676).
-- **Illumina:** Overall SNP accuracy is similar to `STAR + bcftools`. RNA editing lowers the precision of both pipelines.
-- **ONT direct RNA:** pulsar's SNP calls are less accurate than those of `minimap2 + bcftools`. pulsar reported fewer false indels at `DP >= 4` (314 vs 2,136), down 98.5% from 20,839 in an earlier v0.26 development build. Its switch error was 0.36% (1 switch in 275 pairs).
+- **Kinnex:** higher precision than `minimap2 + bcftools`, lower low-depth recall; phasing switch error `0.03%` (`8/24,168` pairs) vs `1.74%` for `whatshap` (`657/37,676`).
+- **Illumina:** similar SNP F1 to `STAR + bcftools`; biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.
+- **ONT direct RNA:** `minimap2 + bcftools` leads on SNP F1; pulsar emitted fewer `DP >= 4` false indels (`314` vs `2,136`) with `0.36%` switch error (`1/275` pairs).
 
-On a smaller set of 1M Illumina pairs, `HISAT2 + bcftools` used less memory than pulsar and found more variants.
+### Splicing, expression outliers, fusions, and allele-specific analysis (simulated)
 
-### Cohort screens on simulated data
+Evaluated on ground-truth cohorts from [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a companion simulator and scorer by the same author.
 
-- **Expression:** For 100 samples, `outrider` took 8.0 s and 1.23 GiB, compared with 6m51s and 2.38 GiB for R `OUTRIDER` (51.7× faster). The results are not interchangeable: pulsar v0.26.0 (Benjamini–Hochberg FDR) made 1,026 calls and R `OUTRIDER` made 718.
-- **Splicing:** In a 40-sample cohort modelling the near-identical genes `SMN1` and `SMN2`, `splice-screen` ranked all 6 of 6 splicing cases first or second, with 0 false positives in controls.
+| Capability | Benchmark | Result |
+|---|---|---|
+| Splice junctions | `matched_40k` (`40k` reads/platform) & `HG002` `--out-sj` | 0-bp junction F1: SR `0.894`, ONT dRNA `0.818`, HiFi `0.693`, ONT cDNA `0.534`; `--out-sj` vs `STAR`: `100%` motif/annotation agreement, Spearman `0.988` |
+| Splicing outliers (`splice-screen`) | 40-sample `SMN1`/`SMN2` paralog cohort; 100-sample GRCh38 | `6/6` paralog cases ranked #1–2 (`0/32` control FPs); 100-sample cohort in `1m12s` (`4.7 GiB`) |
+| Expression outliers (`outrider`) | 100-sample GRCh38 cohort (`--fdr-method by`, `v0.27.0` default) | `4.2 s` vs `88.3 s` for R `OUTRIDER 1.28.1` (`20.9×` faster); `752` vs `749` calls (`+0.4%`, Jaccard `0.996`); planted-truth prec `0.998` vs `0.998` (rec `0.829` vs `0.844`) |
+| Gene fusions (`--out-fusions`) | Paralog-adjacent fusion stress scenario | `1.00` precision, `1.00` recall (`1/1` call; shifted shadow duplicates collapsed) |
+| Allele-specific splicing & expression | `matched_40k` `--out-asj` & `20%`-imbalanced ASE cohort | ASJ F1: HiFi `0.978`, ONT dRNA `0.923`, ONT cDNA `0.853`; ASE power `4/4` (`0/16` null FPs) |
 
-We simulated these cohorts with [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a companion simulator and scorer by the same author.
-
-See the [full benchmark report](docs/benchmarks/current-release.md) for methods, tool versions, and more datasets, and the [results summary](results/SUMMARY.md) for earlier releases.
+See [`docs/benchmarks/benchmarks.toml`](docs/benchmarks/benchmarks.toml) for the structured data, the [full benchmark report](docs/benchmarks/current-release.md) for methods and tool versions, and the [results summary](results/SUMMARY.md) for earlier releases.
+<!-- BENCHMARKS:END -->
 
 ## Known limits
 

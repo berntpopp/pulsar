@@ -81,6 +81,7 @@ run python3 scripts/fetch_data.py --selftest
 run python3 scripts/cluster/bench_comparators.py --selftest
 run python3 scripts/render_comparator_report.py --selftest
 run python3 scripts/render_results.py --selftest
+run python3 scripts/render_readme_benchmarks.py --selftest --check
 run python3 scripts/cluster/bench_common.py --selftest
 run scripts/golden_gate.sh --selftest
 exit "$bad"

@@ -1,0 +1,94 @@
+# Single source of truth for the Benchmarks section of README.md.
+# Render with: python3 scripts/render_readme_benchmarks.py
+# Verify sync: python3 scripts/render_readme_benchmarks.py --check --selftest
+
+[meta]
+release = "v0.27.0"
+hardware = "16 threads on Intel Xeon Cascade Lake cluster nodes"
+human_dataset = "GIAB HG002"
+simulator = "pulsar-sim"
+simulator_url = "https://github.com/berntpopp/pulsar-sim"
+
+[[speed]]
+dataset = "PacBio Kinnex, 5.00M reads"
+pulsar_time = "11m14s (8.8× faster)"
+pulsar_ram = "12.4 GiB"
+comparator = "minimap2 + bcftools + whatshap"
+comparator_time = "98m27s"
+comparator_ram = "22.7 GiB"
+
+[[speed]]
+dataset = "Illumina, 107.4M pairs"
+pulsar_time = "17m30s (6.6× faster)"
+pulsar_ram = "11.0 GiB (2.9× less)"
+comparator = "STAR + bcftools"
+comparator_time = "114m40s"
+comparator_ram = "31.8 GiB"
+
+[[speed]]
+dataset = "ONT direct RNA, 7.01M reads"
+pulsar_time = "9m27s (4.7× faster)"
+pulsar_ram = "12.5 GiB"
+comparator = "minimap2 + bcftools + whatshap"
+comparator_time = "44m42s"
+comparator_ram = "22.0 GiB"
+
+[speed_note]
+text = "All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables; `STAR` alignment alone took `29m05s`."
+
+[[snp_accuracy]]
+dataset = "PacBio Kinnex"
+pulsar_dp4 = "92.3% / 59.8% / 0.726"
+pulsar_hi = "96.6% / 84.8% / **0.904** (`DP >= 15`)"
+comparator = "minimap2 + bcftools"
+comparator_dp4 = "74.8% / 83.9% / **0.791**"
+comparator_hi = "79.7% / 96.1% / 0.871 (`DP >= 15`)"
+
+[[snp_accuracy]]
+dataset = "Illumina"
+pulsar_dp4 = "55.1% / 43.0% / 0.483"
+pulsar_hi = "55.1% / 71.1% / **0.621** (`DP >= 8`)"
+comparator = "STAR + bcftools"
+comparator_dp4 = "51.6% / 47.5% / **0.494**"
+comparator_hi = "59.2% / 62.2% / 0.607 (`DP >= 8`)"
+
+[[snp_accuracy]]
+dataset = "ONT direct RNA"
+pulsar_dp4 = "25.8% / 17.0% / 0.205"
+pulsar_hi = "25.1% / 28.7% / 0.268 (`DP >= 15`)"
+comparator = "minimap2 + bcftools"
+comparator_dp4 = "40.4% / 31.6% / **0.355**"
+comparator_hi = "38.2% / 43.0% / **0.404** (`DP >= 15`)"
+
+[snp_notes]
+intro = "Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. Variant calling in `v0.27.0` matches `v0.26.0` (two experimental calling changes were reverted after failing cluster gates)."
+bullets = [
+  "**Kinnex:** higher precision than `minimap2 + bcftools`, lower low-depth recall; phasing switch error `0.03%` (`8/24,168` pairs) vs `1.74%` for `whatshap` (`657/37,676`).",
+  "**Illumina:** similar SNP F1 to `STAR + bcftools`; biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.",
+  "**ONT direct RNA:** `minimap2 + bcftools` leads on SNP F1; pulsar emitted fewer `DP >= 4` false indels (`314` vs `2,136`) with `0.36%` switch error (`1/275` pairs).",
+]
+
+[[simulated_capabilities]]
+capability = "Splice junctions"
+benchmark = "`matched_40k` (`40k` reads/platform) & `HG002` `--out-sj`"
+result = "0-bp junction F1: SR `0.894`, ONT dRNA `0.818`, HiFi `0.693`, ONT cDNA `0.534`; `--out-sj` vs `STAR`: `100%` motif/annotation agreement, Spearman `0.988`"
+
+[[simulated_capabilities]]
+capability = "Splicing outliers (`splice-screen`)"
+benchmark = "40-sample `SMN1`/`SMN2` paralog cohort; 100-sample GRCh38"
+result = "`6/6` paralog cases ranked #1–2 (`0/32` control FPs); 100-sample cohort in `1m12s` (`4.7 GiB`)"
+
+[[simulated_capabilities]]
+capability = "Expression outliers (`outrider`)"
+benchmark = "100-sample GRCh38 cohort (`--fdr-method by`, `v0.27.0` default)"
+result = "`4.2 s` vs `88.3 s` for R `OUTRIDER 1.28.1` (`20.9×` faster); `752` vs `749` calls (`+0.4%`, Jaccard `0.996`); planted-truth prec `0.998` vs `0.998` (rec `0.829` vs `0.844`)"
+
+[[simulated_capabilities]]
+capability = "Gene fusions (`--out-fusions`)"
+benchmark = "Paralog-adjacent fusion stress scenario"
+result = "`1.00` precision, `1.00` recall (`1/1` call; shifted shadow duplicates collapsed)"
+
+[[simulated_capabilities]]
+capability = "Allele-specific splicing & expression"
+benchmark = "`matched_40k` `--out-asj` & `20%`-imbalanced ASE cohort"
+result = "ASJ F1: HiFi `0.978`, ONT dRNA `0.923`, ONT cDNA `0.853`; ASE power `4/4` (`0/16` null FPs)"
