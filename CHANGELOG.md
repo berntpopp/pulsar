@@ -2,6 +2,20 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [0.28.0] — 2026-12-30
+
+- **ONT direct RNA variant calling & phasing breakthrough (`#420`):**
+  - Decoupled Li (2011) 2-bit Q-bin genotype likelihoods from phasing, replaced blunt hom-depth walls (`min_hom_depth = 8`, `transition DP >= 18`) with Q-weighted likelihoods, kept raw counts for `r²`/`edge_ok`/`ASE-skew` in `phasing_mec` (QUAL breaks ties/orientation only), and guarded `RNA_EDIT` reclassification behind motif/cluster evidence (`ont-drna` only; `hifi`, `ont-cdna`, and `sr` byte-identical).
+  - Cascade Lake verified: held-out `HG001` dRNA `150k` (`DP >= 4`) **`545` TP / `52.6%` Prec / `0.283` F1** (beating `minimap2 + bcftools` `487 / 26.1% / 0.211`), Indel FP `85`; full `HG002` `7.01M` dRNA `DP >= 15` SNP F1 **`0.268 -> 0.393`** (Prec `42.0%`), `DP >= 4` F1 **`0.205 -> 0.331`**, `408` phased pairs (`+48%`, `0.25%` switch err), `16T == 3T` byte-identical.
+- **Short-read splice-adjacent indels (`#421`):**
+  - Re-landed interval `is_interval_near_sj`, clean-flank non-`3n` deletion margin, and non-alt-splice 1-bp insertion waiver (`is_alt_splice_ins`) with Tier-0.5 + 288-deletion Adv-1 regression suites.
+  - Cascade Lake verified: `$PULSAR_GATE` `CTRL_02` **`4,927` TP / `1,485` FP / `0.7684` Prec**; `HG002` `107.4M` PE 3-BED `hap.py` **`0` TP loss** and **`-35` to `-43` Indel FPs** across all 3 BEDs.
+- **Bit-exact AVX2 `i16x16` banded NW (`#419.2`), `MaxThr <= 21`, and hardware SHA-256:**
+  - AVX2 `i16x16` banded NW + `free_end_rows` (`rows + cols <= 7,500`, `NON_EVAL_ZMM = 0`, `220,000` scalar parity fuzz pairs with `0` diffs): Cascade Lake `HG002` Kinnex `500k` **`-18.85%` CPU** (`-11.23%` wall) and ONT dRNA `500k` **`-11.99%` CPU** (`-6.17%` wall), 100% SHA-256 byte-identical.
+  - Eliminated warm-cache `MaxThr = 24 -> 21` overlap via `PreDigestGuard` and cut `Sha256Writer` stall **`7,462 ms -> 89.7 ms` (`-98.8%`)** using `sha2` hardware acceleration.
+- **Config-driven `README.md` benchmarks & simulated comparator suite ([`results/v028_capability_benchmarks.md`](results/v028_capability_benchmarks.md)):**
+  - Added [`docs/benchmarks/benchmarks.toml`](docs/benchmarks/benchmarks.toml) + [`scripts/render_readme_benchmarks.py`](scripts/render_readme_benchmarks.py) (CI-enforced) and full Cascade Lake simulated comparator benchmarks (`splice-screen` `216.7×` faster than `FRASER 2.6.1`, `outrider --panel` vs `R OUTRIDER 1.28.1`, `--out-counts` vs `STAR`/`featureCounts`, fusions, ASJ/ASE).
+
 ## [0.27.0] — 2026-12-30
 
 - **Short-read throughput & spill-merge wins (Cascade Lake verified, [`results/v027_cluster_sr_validation.md`](results/v027_cluster_sr_validation.md)):**

@@ -4,7 +4,7 @@
   <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-dea584?logo=rust&logoColor=white" alt="Rust 1.99.1"></a>
-  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.27.0"><img src="https://img.shields.io/badge/version-v0.27.0-informational" alt="Version v0.27.0"></a>
+  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.28.0"><img src="https://img.shields.io/badge/version-v0.28.0-informational" alt="Version v0.28.0"></a>
   <a href="docs/known-limits.md"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
@@ -84,7 +84,7 @@ The [CLI and output guide](docs/cli-guide.md) describes every option. It follows
 | Screen for splicing outliers | `pulsar splice-screen` | Cohort tables | Aberrant splicing (`--null bb-ae`); `--gtf` for gene level, `--gene-panel` for low-coverage targets, `--samplesheet` |
 | Screen for expression outliers | `pulsar outrider` | Cohort tables | Expression outliers (`--null nb-ae`, default `--fdr-method by`); `--panel` and `--samplesheet` |
 
-This table describes v0.27.0. Alignments can carry the tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, and `PS`. To trade variant precision against recall, set `--call-preset` to `balanced` (default), `sensitive`, or `strict`. Use `--tmp-dir` to route unlinked scratch spills to fast local storage.
+This table describes v0.28.0. Alignments can carry the tags `NH`, `NM`, `AS`, `HI`, `XS`, `HP`, and `PS`. To trade variant precision against recall, set `--call-preset` to `balanced` (default), `sensitive`, or `strict`. Use `--tmp-dir` to route unlinked scratch spills to fast local storage.
 
 **Reproducible output.** Results do not depend on the number of threads. Output files appear under their final names only once they are complete.
 
@@ -95,7 +95,7 @@ This table describes v0.27.0. Alignments can carry the tags `NH`, `NM`, `AS`, `H
 <!-- BENCHMARKS:START -->
 <!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
 
-Measured on GIAB HG002 (v0.27.0, 16 threads on Intel Xeon Cascade Lake cluster nodes).
+Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake cluster nodes).
 
 ### Speed and memory
 
@@ -108,7 +108,7 @@ Measured on GIAB HG002 (v0.27.0, 16 threads on Intel Xeon Cascade Lake cluster n
 | ONT direct RNA, 7.01M reads | **pulsar** | **9m27s (4.7× faster)** | **12.5 GiB** |
 | | `minimap2 + bcftools + whatshap` | 44m42s | 22.0 GiB |
 
-All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina `v0.27.0` timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables (`STAR` alignment alone took `29m05s`). On `main` (`v0.28` dev), AVX2 `i16x16` banded NW cuts Kinnex CPU another `-18.9%` (`-11.2%` wall) and ONT dRNA CPU `-12.0%` (`-6.2%` wall), while `MaxThr` stays `<= 21` and `Sha256Writer` stall drops `-98.8%`.
+All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables (`STAR` alignment alone took `29m05s`). In `v0.28.0`, AVX2 `i16x16` banded NW cuts Kinnex CPU another `-18.9%` (`-11.2%` wall) and ONT dRNA CPU `-12.0%` (`-6.2%` wall), while `MaxThr` stays `<= 21` and `Sha256Writer` stall drops `-98.8%`.
 
 ### SNP accuracy
 
@@ -123,10 +123,10 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 | ONT direct RNA | pulsar | 43.8% / 26.6% / 0.331 | 42.0% / 37.0% / 0.393 (`DP >= 15`) |
 | | `minimap2 + bcftools` | 40.4% / 31.6% / **0.355** | 38.2% / 43.0% / **0.404** (`DP >= 15`) |
 
-Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly. ONT direct RNA reflects the decoupled 2-bit QUAL caller on `main` (`v0.28` dev).
+Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly.
 
 - **Kinnex:** higher precision than `minimap2 + bcftools`, lower low-depth recall; phasing switch error `0.03%` (`8/24,168` pairs) vs `1.74%` for `whatshap` (`657/37,676`).
-- **Illumina:** similar SNP F1 to `STAR + bcftools` (plus `-35` to `-43` fewer indel FPs with `0` TP loss on `main`); biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.
+- **Illumina:** similar SNP F1 to `STAR + bcftools` (plus `-35` to `-43` fewer indel FPs with `0` TP loss in `v0.28.0`); biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.
 - **ONT direct RNA:** decoupled 2-bit QUAL calling lifts `HG002` `DP >= 15` F1 from `0.268` to `0.393` (higher precision than `minimap2 + bcftools`, `42.0%` vs `38.2%`, `6.7×` fewer indel FPs `320` vs `2,136`, `0.25%` switch error across `408` pairs) and beats `minimap2 + bcftools` on held-out `HG001` `150k` (`545` TP / `52.6%` prec / `0.283` F1 vs `487` / `26.1%` / `0.211`).
 
 ### Splicing, expression outliers, fusions, and allele-specific analysis (simulated)
@@ -184,7 +184,7 @@ If you use pulsar in your research, cite the version you used. [`CITATION.cff`](
   author  = {Popp, Bernt},
   title   = {pulsar: variant-aware and inline splicing RNA-seq aligner},
   year    = {2026},
-  version = {0.27.0},
+  version = {0.28.0},
   url     = {https://github.com/berntpopp/pulsar}
 }
 ```

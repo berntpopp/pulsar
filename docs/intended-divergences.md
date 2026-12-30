@@ -8,7 +8,7 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
-## Post-`v0.27.0` (`v0.28` development on `main`)
+## Release `v0.28.0` (vs `v0.27.0`)
 
 Refreshes **1** of `63` golden artifacts in `fixtures/golden/manifest.tsv` (`ont_drna_sim.phased-vcf`, `63 -> 64` lines; all other `62/63` artifacts including `hifi*`, `ont_cdna*`, `sr*`, and `ont_drna_sim.asj` remain byte-identical, `1T == 4T`).
 
