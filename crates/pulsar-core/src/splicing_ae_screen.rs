@@ -135,6 +135,12 @@ pub struct PreparedBbAe<'a> {
 }
 
 impl PreparedBbAe<'_> {
+    /// Frozen sample latent factors (`[sample][q]`) from the fitted `bb-ae` model, if fitted.
+    #[must_use]
+    pub fn latent(&self) -> Option<&[Vec<f64>]> {
+        self.fit.as_ref().map(|f| f.latent.as_slice())
+    }
+
     /// Evaluate and FDR-adjust the reported samples in small batches, calling
     /// `on_sample(sample_idx, cells)` in ascending `sample_idx` order. Returns total tested cells.
     pub fn stream_samples<E>(

@@ -113,6 +113,16 @@ pub fn parse_gene_panel_bed(text: &str) -> Result<Vec<PanelInterval>, String> {
     Ok(intervals)
 }
 
+/// Count how many BED intervals map onto at least one cohort contig (with `chr1`/`1` aliasing).
+#[must_use]
+pub fn count_matching_panel_intervals(intervals: &[PanelInterval], chroms: &[String]) -> usize {
+    let alias = build_chrom_alias_map(chroms);
+    intervals
+        .iter()
+        .filter(|iv| alias.contains_key(&iv.chrom))
+        .count()
+}
+
 /// Merged, sorted half-open intervals per cohort `chrom_id` for `O(log M)` overlap checks.
 struct PanelIndex {
     by_chrom: Vec<Vec<(u32, u32)>>,
@@ -150,8 +160,8 @@ impl PanelIndex {
         );
         self.by_chrom
             .get(usize::from(key.chrom_id()))
-            .and_then(|ivs| ivs.get(ivs.partition_point(|&(_, end)| end <= lo)))
-            .is_some_and(|&(s, _)| if lo == hi { s <= lo } else { s < hi })
+            .and_then(|ivs| ivs.get(ivs.partition_point(|&(_, end)| end < lo)))
+            .is_some_and(|&(s, _)| s <= hi)
     }
 }
 
@@ -616,82 +626,5 @@ pub fn format_panel_tsv(
 }
 
 #[cfg(test)]
-mod tests {
-    use rayon::ThreadPoolBuilder as Pool;
-
-    use super::*;
-    use crate::splicing_ae_screen::{SpliceAeConfig, screen_bb_ae};
-
-    fn mk(don: u32, acc: u32, sp: u32, u: u32) -> Fraser2JaccardRow {
-        let key = PackedJunctionKey::new(0, don, acc, SpliceStrand::Forward).expect("key");
-        let jaccard = f64::from(sp) / f64::from((sp + u).max(1));
-        Fraser2JaccardRow {
-            key,
-            split_count: sp,
-            ambiguous_split: 0,
-            h1_alt_count: 0,
-            h2_ref_count: 0,
-            donor_split_sum: sp,
-            acceptor_split_sum: sp,
-            unsplit_donor: u,
-            unsplit_acceptor: 0,
-            jaccard,
-        }
-    }
-
-    #[test]
-    fn bed_parser_handles_headers_comments_and_rejects_invalid() {
-        let bed = "# c\ntrack p\nbrowser x\n\nchr1\t1000\t2000\tG1\nchr2 3000 4000\n";
-        let ivs = parse_gene_panel_bed(bed).expect("bed");
-        assert_eq!(
-            (ivs.len(), ivs[0].start, ivs[0].end, ivs[0].name.as_deref()),
-            (2, 1000, 2000, Some("G1"))
-        );
-        assert_eq!(ivs[1].name, None);
-        for bad in ["#\n", "c\t2\t2\n", "c\t3\t2\n", "c\t1\n", "c\tx\t2\n"] {
-            assert!(parse_gene_panel_bed(bad).is_err());
-        }
-    }
-
-    #[test]
-    fn panel_detects_low_cov_outlier_missed_by_genome_wide_bb_ae_and_is_deterministic() {
-        let chroms = vec![String::from("chr1")];
-        let cohort: Vec<Vec<_>> = (0..30usize)
-            .map(|s| {
-                let (sp, u) = if s == 0 { (12, 8) } else { (0, 18) };
-                vec![
-                    mk(1200, 1500, 60, 20),
-                    mk(2000, 2500, sp, u),
-                    mk(9000, 9500, sp, u),
-                ]
-            })
-            .collect();
-        let cfg = Fraser2OutlierConfig::default();
-        let ae = SpliceAeConfig {
-            latent_q: Some(1),
-            ..Default::default()
-        };
-        let gw = screen_bb_ae(&cohort, &cfg, &ae, 5);
-        assert!(gw.junctions == 1 && gw.cells.iter().all(|c| c.row.key.donor_pos() == 1200));
-        let ivs = parse_gene_panel_bed("1\t1000\t5000\tG1\n").expect("bed");
-        let run = |th, lat| {
-            Pool::new()
-                .num_threads(th)
-                .build()
-                .expect("p")
-                .install(|| screen_gene_panel(&cohort, &chroms, &ivs, &cfg, (5, lat)))
-        };
-        let (r1, r16) = (run(1, None), run(16, None));
-        assert!(r1 == r16 && r1.junctions == 1);
-        let lat: Vec<Vec<f64>> = (0..30)
-            .map(|s| vec![if s % 2 == 0 { 0.5 } else { -0.5 }])
-            .collect();
-        for res in [r1, run(4, Some(&lat))] {
-            assert!(
-                res.cells.iter().any(|c| c.sample_idx == 0
-                    && c.row.key.donor_pos() == 2000
-                    && c.padj_fdr < 0.01)
-            );
-        }
-    }
-}
+#[path = "splicing_ae_panel_tests.rs"]
+mod tests;
