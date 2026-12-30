@@ -19,5 +19,11 @@ rustc-hash.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[target.'cfg(not(unix))'.dependencies]
+sha2.workspace = true
+
 [lints]
 workspace = true

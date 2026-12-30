@@ -1,13 +1,14 @@
 //! Per-run provenance sidecar (`<out>.prov.json`), resolved config writer (`<out>.config.toml`),
 //! `@PG` header formatter, and dirty-tree benchmark guard (`#17`, `#19`).
 
-use pulsar_core::config::{PulsarConfig, Sha256, sha256_hex};
+use pulsar_core::config::{PulsarConfig, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_io::partial_file::{is_device_path, write_output};
 use pulsar_io::retry_io::RetryIo;
+use pulsar_io::sha_writer::{PreDigestGuard, sha256_reader};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,16 +64,6 @@ pub(crate) fn format_sam_pg_line(cfg: &PulsarConfig, args: &[String]) -> String 
     format!("@PG\tID:pulsar\tPN:pulsar\tVN:{ver}\tDS:config_sha256={cfg_sha}\tCL:{cl}")
 }
 
-fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
-    let (mut sha, mut buf) = (Sha256::default(), vec![0u8; 65_536]);
-    loop {
-        match reader.read(&mut buf)? {
-            0 => return Ok(sha.finish()),
-            n => sha.update(&buf[..n]),
-        }
-    }
-}
-
 /// `(canonical path, bytes, sha256, mtime)`: valid only while the file has exactly that size and
 /// mtime; keyed by canonical path, so a sidecar's relative paths never match files in another cwd
 /// (#350).
@@ -100,24 +91,49 @@ pub(crate) fn spawn_input_digests(
             paths.push(p.to_path_buf());
         }
     }
+    let guard = PreDigestGuard::enter();
     let job = move || {
+        let _guard = guard;
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        let (cache, next) = (load_prov_digest_cache(&refs), AtomicUsize::new(0));
+        let cache = load_prov_digest_cache(&refs);
+        let mut todo: Vec<(&Path, u64)> = refs
+            .into_iter()
+            .filter_map(|p| {
+                let m = fs::metadata(p).ok().filter(fs::Metadata::is_file)?;
+                let (mtime, canon) = (m.modified().ok()?, fs::canonicalize(p).ok()?);
+                let hit = cache.iter().any(|e| is_cached(e, &canon, m.len(), mtime));
+                (!hit).then_some((p, m.len()))
+            })
+            .collect();
+        if todo.is_empty() {
+            return Vec::new();
+        }
+        // Largest files first so the outer thread hashes a big input instead of waiting idle.
+        todo.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        let next = AtomicUsize::new(0);
         let work = || -> ProvDigestCache {
-            let mine = std::iter::from_fn(|| refs.get(next.fetch_add(1, Ordering::Relaxed)));
-            mine.filter_map(|p| prehash_entry(p, &cache)).collect()
+            let mine = std::iter::from_fn(|| todo.get(next.fetch_add(1, Ordering::Relaxed)));
+            mine.filter_map(|(p, _)| prehash_entry(p, &cache)).collect()
         };
         std::thread::scope(|s| {
-            let n = workers.clamp(1, refs.len().max(1));
+            let n = workers.clamp(1, todo.len());
             let hs: Vec<_> = (1..n)
-                .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("pulsar-prov".to_owned())
+                        .spawn_scoped(s, work)
+                        .ok()
+                })
                 .collect();
             let mut out = work(); // this thread works too, so a failed spawn only slows hashing
             out.extend(hs.into_iter().filter_map(|h| h.join().ok()).flatten());
             out
         })
     };
-    std::thread::Builder::new().spawn(job).ok()
+    std::thread::Builder::new()
+        .name("pulsar-prov".to_owned())
+        .spawn(job)
+        .ok()
 }
 
 /// Digest `(sha256, bytes)` of `path` computed while writing it, as a cache entry valid while the

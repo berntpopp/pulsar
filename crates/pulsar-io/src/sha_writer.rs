@@ -1,15 +1,103 @@
 //! A writer that SHA-256-hashes everything it writes on a helper thread, so a multi-GB output's
 //! provenance digest costs no extra pass (and no wall time) after it is written.
 
-use std::io::{self, Write};
-use std::sync::OnceLock;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use pulsar_core::config::Sha256;
+use sha2::{Digest, Sha256};
 
 const SEND_AT: usize = 1 << 20;
+const CHANNEL_DEPTH: usize = 32;
+const READER_BUF_BYTES: usize = 262_144;
+
+struct PreDigestBarrier {
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+static PRE_DIGESTS: OnceLock<PreDigestBarrier> = OnceLock::new();
+static ACTIVE_PRE_DIGESTS: AtomicUsize = AtomicUsize::new(0);
+
+fn pre_digest_barrier() -> &'static PreDigestBarrier {
+    PRE_DIGESTS.get_or_init(|| PreDigestBarrier {
+        active: Mutex::new(0),
+        cvar: Condvar::new(),
+    })
+}
+
+/// RAII guard registering a background input-digest job so [`Sha256Writer::new`] waits for it to
+/// finish before spawning output-hashing and streaming I/O threads (prevents warm-cache thread spikes).
+#[derive(Debug)]
+pub struct PreDigestGuard(());
+
+impl PreDigestGuard {
+    /// Mark one background input-digest job as active until the returned guard is dropped.
+    #[must_use]
+    pub fn enter() -> Self {
+        let b = pre_digest_barrier();
+        if let Ok(mut n) = b.active.lock() {
+            *n += 1;
+            ACTIVE_PRE_DIGESTS.store(*n, Ordering::Release);
+        }
+        Self(())
+    }
+}
+
+impl Drop for PreDigestGuard {
+    fn drop(&mut self) {
+        let b = pre_digest_barrier();
+        if let Ok(mut n) = b.active.lock() {
+            *n = n.saturating_sub(1);
+            ACTIVE_PRE_DIGESTS.store(*n, Ordering::Release);
+            if *n == 0 {
+                b.cvar.notify_all();
+            }
+        }
+    }
+}
+
+fn wait_for_pre_digests() {
+    if ACTIVE_PRE_DIGESTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let b = pre_digest_barrier();
+    if let Ok(mut n) = b.active.lock() {
+        while *n > 0 {
+            match b.cvar.wait(n) {
+                Ok(guard) => n = guard,
+                Err(poisoned) => n = poisoned.into_inner(),
+            }
+        }
+    }
+}
+
+fn digest_to_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Stream `reader` through hardware-accelerated SHA-256 and return `(lowercase_hex, bytes_read)`.
+pub fn sha256_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
+    let (mut sha, mut buf, mut bytes) = (Sha256::new(), vec![0u8; READER_BUF_BYTES], 0u64);
+    loop {
+        match reader.read(&mut buf)? {
+            0 => return Ok((digest_to_hex(&sha.finalize()), bytes)),
+            n => {
+                sha.update(&buf[..n]);
+                bytes = bytes.saturating_add(n as u64);
+            }
+        }
+    }
+}
 
 fn stage_timers_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -80,7 +168,7 @@ impl ShaTimer {
 struct HasherState {
     tx: SyncSender<Vec<u8>>,
     ret_rx: Receiver<Vec<u8>>,
-    hasher: JoinHandle<Sha256>,
+    hasher: JoinHandle<(String, u64)>,
     timer: ShaTimer,
 }
 
@@ -95,18 +183,23 @@ pub struct Sha256Writer<W> {
 impl<W: Write> Sha256Writer<W> {
     /// Wrap `inner`; fails only if the hashing thread cannot be spawned.
     pub fn new(inner: W) -> io::Result<Self> {
-        let (tx, rx) = sync_channel::<Vec<u8>>(4);
-        let (ret_tx, ret_rx) = sync_channel::<Vec<u8>>(5);
-        let hasher = std::thread::Builder::new().spawn(move || {
-            let mut sha = Sha256::default();
-            for mut b in rx {
-                sha.update(&b);
-                b.clear();
-                // Non-blocking return prevents any cyclic wait with `tx.send`.
-                let _ = ret_tx.try_send(b);
-            }
-            sha
-        })?;
+        wait_for_pre_digests();
+        let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_DEPTH);
+        let (ret_tx, ret_rx) = sync_channel::<Vec<u8>>(CHANNEL_DEPTH + 1);
+        let hasher = std::thread::Builder::new()
+            .name("pulsar-sha256".to_owned())
+            .spawn(move || {
+                let mut sha = Sha256::new();
+                let mut bytes = 0u64;
+                for mut b in rx {
+                    sha.update(&b);
+                    bytes = bytes.saturating_add(b.len() as u64);
+                    b.clear();
+                    // Non-blocking return prevents any cyclic wait with `tx.send`.
+                    let _ = ret_tx.try_send(b);
+                }
+                (digest_to_hex(&sha.finalize()), bytes)
+            })?;
         Ok(Self {
             inner,
             buf: Vec::with_capacity(SEND_AT),
@@ -132,7 +225,7 @@ impl<W: Write> Sha256Writer<W> {
         timer.send(&tx, buf)?;
         drop(tx);
         let t_join = timer.enabled.then(Instant::now);
-        let (hex, bytes) = hasher.join().map_err(|_| hash_err())?.finish();
+        let (hex, bytes) = hasher.join().map_err(|_| hash_err())?;
         let join_ns = t_join.map_or(0, elapsed_ns);
         timer.report(bytes, join_ns);
         Ok((inner, hex, bytes))
@@ -286,6 +379,32 @@ mod tests {
         let (_sink, hex, bytes) = w.finish()?;
         assert_eq!(bytes, THREE_GIB as u64);
         assert_eq!(hex, sha256_hex(&data));
+        Ok(())
+    }
+
+    #[test]
+    fn sha256_writer_waits_for_active_pre_digest_guard() -> io::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let guard = PreDigestGuard::enter();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let h = std::thread::spawn(move || -> io::Result<()> {
+            let w = Sha256Writer::new(Vec::new())?;
+            started_bg.store(true, Ordering::Release);
+            let _ = w.finish()?;
+            Ok(())
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !started.load(Ordering::Acquire),
+            "Sha256Writer::new must wait while PreDigestGuard is active"
+        );
+        drop(guard);
+        h.join().map_err(|_| io::Error::other("join failed"))??;
+        assert!(started.load(Ordering::Acquire));
         Ok(())
     }
 }
