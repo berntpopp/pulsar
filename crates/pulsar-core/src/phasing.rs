@@ -2,6 +2,11 @@
 //! read-backed bipartite `MEC`/Max-Cut haplotype phasing (`PS:i`, `HP:i`), and `ASJ`/`ASE` calling.
 #[path = "phasing_error.rs"]
 pub(crate) mod phasing_error;
+#[path = "phasing_qual.rs"]
+pub(crate) mod phasing_qual;
+
+pub use self::phasing_qual::FlatQualBins;
+use self::phasing_qual::group_reads_by_chrom;
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_long::LongReadAlignment;
@@ -16,10 +21,10 @@ use crate::phasing_indel::{
 pub(crate) use crate::phasing_indel_cigar::upsert_singleton_phase_set;
 use crate::phasing_indel_cigar::{link_indel_phase_sets, mask_indel_adjacent_snps};
 use crate::phasing_mec::{
-    compute_asj_table, prune_unlinked_read_tags, solve_phase_sets_and_tag_reads,
+    compute_asj_table, prune_unlinked_read_tags, solve_phase_sets_and_tag_reads_with_quals,
 };
 use crate::phasing_probe::{CandSite, finish_cand_sites};
-use crate::phasing_sites::genotype_and_collect_observations;
+use crate::phasing_sites::genotype_and_collect_observations_with_quals;
 pub use crate::quant_diff::{CalledVariant, VariantClassification};
 use crate::seq_flat::ReadSeqs;
 use crate::splice_refine::SpliceRefineReport;
@@ -236,27 +241,32 @@ pub fn phase_long_alignments_store<R: ReadSeqs + ?Sized>(
     alignments: &mut [Option<LongReadAlignment>],
     cfg: &PhasingConfig,
 ) -> NativePhasingReport {
-    let mut reads_by_chrom = vec![Vec::<u32>::new(); index.chroms.len()];
-    for (r_idx, aln_opt) in alignments.iter().enumerate() {
-        if let Some(aln) = aln_opt.as_ref().filter(|a| a.mapq >= cfg.min_mapq)
-            && let Some(slot) = reads_by_chrom.get_mut(usize::from(aln.chrom_id))
-            && let Ok(ri) = u32::try_from(r_idx)
-        {
-            slot.push(ri);
-        }
-    }
+    phase_long_alignments_store_with_quals(index, reads, alignments, None, cfg)
+}
+
+/// [`phase_long_alignments_store`] with optional per-base 2-bit quality bins (used on `OntDrna`).
+pub fn phase_long_alignments_store_with_quals<R: ReadSeqs + ?Sized>(
+    index: &VariantSplicedIndex,
+    reads: &R,
+    alignments: &mut [Option<LongReadAlignment>],
+    quals: Option<&FlatQualBins<'_>>,
+    cfg: &PhasingConfig,
+) -> NativePhasingReport {
+    let reads_by_chrom = group_reads_by_chrom(index.chroms.len(), alignments, cfg.min_mapq);
     let cands = discover_candidate_sites(index, reads, alignments, &reads_by_chrom, cfg);
-    let (mut variants, read_obs) = if cands.is_empty() {
-        (Vec::new(), Vec::new())
+    let (mut variants, read_obs, read_qbins, var_qcounts) = if cands.is_empty() {
+        (Vec::new(), Vec::new(), None, None)
     } else {
-        genotype_and_collect_observations(index, reads, alignments, (&cands, &reads_by_chrom), cfg)
+        let ctx = (&cands[..], &reads_by_chrom[..]);
+        genotype_and_collect_observations_with_quals(index, reads, alignments, ctx, (quals, cfg))
     };
     let (mut phase_sets, mut read_ps_tags) = if variants.is_empty() {
         (Vec::new(), vec![None; reads.len()])
     } else {
-        solve_phase_sets_and_tag_reads(index, alignments, &mut variants, &read_obs, cfg)
+        let obs = (&read_obs, read_qbins.as_deref(), var_qcounts.as_deref());
+        solve_phase_sets_and_tag_reads_with_quals(index, alignments, &mut variants, obs, cfg)
     };
-    drop(read_obs);
+    drop((read_obs, read_qbins, var_qcounts));
     let mut indels =
         discover_and_phase_rna_indels_store(index, reads, alignments, &read_ps_tags, cfg);
     mask_indel_adjacent_snps(&mut variants, &indels);

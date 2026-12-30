@@ -14,6 +14,10 @@ use crate::phasing::phasing_error::{
 pub(crate) use crate::phasing::phasing_error::{
     reclassify_unphased_singleton, try_build_hom_alt_variant,
 };
+use crate::phasing::phasing_qual::{
+    SiteQualCounts, apply_qual_orientation, build_kruskal_spanning_tree, connected_components,
+    drna_reclassify_unphased_singleton, drna_singleton_passes,
+};
 use crate::phasing::{
     AlleleSpecificJunction, AsjClass, DiscoveredRnaVariant, PhaseSetSummary, PhasingConfig,
     ReadVarObs, VariantClass,
@@ -21,6 +25,13 @@ use crate::phasing::{
 use crate::splicing::{HaplotypeTag, SpliceStrand};
 use crate::stats::{apply_bh_and_classify, exact_binomial_two_sided_p, fisher_or_binomial_p};
 
+pub(crate) type MecQualInputs<'a> = (
+    &'a ReadVarObs,
+    Option<&'a [Vec<u8>]>,
+    Option<&'a [SiteQualCounts]>,
+);
+
+#[cfg_attr(not(test), allow(dead_code, reason = "used by unit tests"))]
 pub(crate) fn solve_phase_sets_and_tag_reads(
     index: &VariantSplicedIndex,
     alignments: &[Option<LongReadAlignment>],
@@ -28,23 +39,53 @@ pub(crate) fn solve_phase_sets_and_tag_reads(
     read_obs: &ReadVarObs,
     cfg: &PhasingConfig,
 ) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
+    solve_phase_sets_and_tag_reads_with_quals(
+        index,
+        alignments,
+        variants,
+        (read_obs, None, None),
+        cfg,
+    )
+}
+
+pub(crate) fn solve_phase_sets_and_tag_reads_with_quals(
+    index: &VariantSplicedIndex,
+    alignments: &[Option<LongReadAlignment>],
+    variants: &mut [DiscoveredRnaVariant],
+    (read_obs, read_qbins, var_qcounts): MecQualInputs<'_>,
+    cfg: &PhasingConfig,
+) -> (Vec<PhaseSetSummary>, Vec<Option<(u32, HaplotypeTag)>>) {
     let num_reads = alignments.len();
-    let strand_counts = collect_snv_strand_counts(
+    let sc = collect_snv_strand_counts(
         variants.len(),
         read_obs,
         alignments,
         effective_platform(cfg),
     );
     let edges = collect_pair_edges(read_obs, variants, false);
-    let whole_genome = index.is_whole_genome();
-    let (adj, link) = build_linkage_adjacency(whole_genome, variants.len(), &edges, variants, cfg);
+    let (mut adj, link) = build_linkage_adjacency(
+        index.is_whole_genome(),
+        variants.len(),
+        &edges,
+        variants,
+        cfg,
+    );
+    if let Some(qb) = read_qbins {
+        apply_qual_orientation(&mut adj, read_obs, qb, variants, false);
+    }
     for comp in &connected_components(&adj) {
         if comp.len() >= 2 {
             solve_component_mec(comp, &adj, variants);
         }
     }
-    classify_rna_editing(index, variants, &link, &strand_counts, cfg);
-    let het_comps = prune_non_het_edges_and_resolve(index, read_obs, variants, &strand_counts, cfg);
+    classify_rna_editing(index, variants, &link, (&sc, var_qcounts), cfg);
+    let het_comps = prune_non_het_edges_and_resolve(
+        index,
+        (read_obs, read_qbins),
+        variants,
+        (&sc, var_qcounts),
+        cfg,
+    );
     let read_tags = assign_reads_to_phase_sets(num_reads, variants, read_obs);
     let ps_counts = accumulate_ps_read_counts(variants, read_obs, &read_tags);
     let phase_sets = het_comps
@@ -101,26 +142,39 @@ fn collect_pair_edges(
 
 fn prune_non_het_edges_and_resolve(
     index: &VariantSplicedIndex,
-    read_obs: &ReadVarObs,
+    (read_obs, read_qbins): (&ReadVarObs, Option<&[Vec<u8>]>),
     variants: &mut [DiscoveredRnaVariant],
-    strand_counts: &[[u32; 4]],
+    (strand_counts, var_qcounts): (&[[u32; 4]], Option<&[SiteQualCounts]>),
     cfg: &PhasingConfig,
 ) -> Vec<Vec<usize>> {
-    let whole_genome = index.is_whole_genome();
+    let wg = index.is_whole_genome();
     let het_edges = collect_pair_edges(read_obs, variants, true);
-    let (adj, _) = build_linkage_adjacency(whole_genome, variants.len(), &het_edges, variants, cfg);
+    let (mut adj, _) = build_linkage_adjacency(wg, variants.len(), &het_edges, variants, cfg);
+    if let Some(qb) = read_qbins {
+        apply_qual_orientation(&mut adj, read_obs, qb, variants, true);
+    }
     for v in variants.iter_mut() {
         (v.phase_set_1b, v.alt_on_hap1) = (None, false);
     }
     let anchor_gq = 30u8.max(cfg.min_gq);
     let het_comps = connected_components(&adj);
     for comp in &het_comps {
-        if comp.len() >= 2 && (!whole_genome || comp.iter().any(|&u| variants[u].gq >= anchor_gq)) {
+        let anchored = !wg
+            || comp.iter().any(|&u| {
+                variants[u].gq >= anchor_gq && var_qcounts.is_none_or(|vq| vq[u].alt_hiq() >= 2)
+            });
+        if comp.len() >= 2 && anchored {
             solve_component_mec(comp, &adj, variants);
         }
     }
+    let adar_cl = var_qcounts.map(|_| find_adar_clusters(variants));
     for (idx, v) in variants.iter_mut().enumerate() {
-        reclassify_unphased_singleton(index, v, whole_genome, cfg, strand_counts.get(idx).copied());
+        if let Some(vq) = var_qcounts {
+            let is_cl = adar_cl.as_ref().is_some_and(|c| c[idx]);
+            drna_reclassify_unphased_singleton(index, v, vq[idx], (wg, is_cl), cfg);
+        } else {
+            reclassify_unphased_singleton(index, v, wg, cfg, strand_counts.get(idx).copied());
+        }
     }
     het_comps
 }
@@ -230,63 +284,6 @@ fn build_linkage_adjacency(
     )
 }
 
-fn connected_components(adj: &[Vec<(usize, i32)>]) -> Vec<Vec<usize>> {
-    let mut visited = vec![false; adj.len()];
-    let mut comps = Vec::new();
-    for start in 0..adj.len() {
-        if !visited[start] && !adj[start].is_empty() {
-            let (mut comp, mut queue) = (Vec::new(), vec![start]);
-            visited[start] = true;
-            while let Some(u) = queue.pop() {
-                comp.push(u);
-                for &(v, _) in &adj[u] {
-                    if !std::mem::replace(&mut visited[v], true) {
-                        queue.push(v);
-                    }
-                }
-            }
-            comp.sort_unstable();
-            comps.push(comp);
-        }
-    }
-    comps
-}
-
-fn build_kruskal_spanning_tree(local_adj: &[Vec<(usize, i32)>]) -> Vec<Vec<(usize, i32)>> {
-    let k = local_adj.len();
-    let mut cand_edges = Vec::new();
-    for (u, nbrs) in local_adj.iter().enumerate() {
-        for &(v, j_uv) in nbrs {
-            if u < v {
-                cand_edges.push((u, v, j_uv));
-            }
-        }
-    }
-    cand_edges.sort_by(|a, b| {
-        b.2.unsigned_abs()
-            .cmp(&a.2.unsigned_abs())
-            .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
-    });
-    let mut parent: Vec<usize> = (0..k).collect();
-    let find_root = |parent: &mut [usize], mut x: usize| {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    };
-    let mut tree_adj = vec![Vec::new(); k];
-    for (u, v, j_uv) in cand_edges {
-        let (ru, rv) = (find_root(&mut parent, u), find_root(&mut parent, v));
-        if ru != rv {
-            parent[rv] = ru;
-            tree_adj[u].push((v, j_uv));
-            tree_adj[v].push((u, j_uv));
-        }
-    }
-    tree_adj
-}
-
 fn solve_component_mec(
     comp: &[usize],
     adj: &[Vec<(usize, i32)>],
@@ -378,7 +375,7 @@ fn classify_rna_editing(
     index: &VariantSplicedIndex,
     variants: &mut [DiscoveredRnaVariant],
     link: &LinkInfo,
-    strand_counts: &[[u32; 4]],
+    (strand_counts, var_qcounts): (&[[u32; 4]], Option<&[SiteQualCounts]>),
     cfg: &PhasingConfig,
 ) {
     let ps_stats = summarize_ps_transitions(variants);
@@ -400,7 +397,10 @@ fn classify_rna_editing(
             .get(usize::from(v.chrom_id))
             .is_some_and(|c| !c.annotated_donors.is_empty());
         let sc = strand_counts.get(idx).copied();
-        let pass_sing = singleton_passes_platform(index, v, cfg, sc);
+        let pass_sing = var_qcounts.map_or_else(
+            || singleton_passes_platform(index, v, cfg, sc),
+            |vq| drna_singleton_passes(index, v, vq[idx], cfg),
+        );
         let hc_unphased = v.depth >= 25
             && v.alt_count >= 12
             && exact_binomial_two_sided_p(v.alt_count, v.depth) >= 0.60
@@ -415,10 +415,9 @@ fn classify_rna_editing(
             && !has_tv
             && !clean_2snp_tr
             && (hc_partners < 2 || v.linkage_r2 < 0.75);
-        let mod_motif = v.depth >= 12
-            && v.linkage_r2 < 0.70
-            && v.af < 0.40
-            && is_bio_mod_motif(index, v.chrom_id, v.pos_0b, (v.ref_base, v.alt_base), plat);
+        let is_motif =
+            is_bio_mod_motif(index, v.chrom_id, v.pos_0b, (v.ref_base, v.alt_base), plat);
+        let mod_motif = v.depth >= 12 && v.linkage_r2 < 0.70 && v.af < 0.40 && is_motif;
         let edit_sig = adar_clusters[idx] || is_skewed_canonical_edit(index, v);
         let any_strand = has_gtf
             && (v.strand == SpliceStrand::Unknown || wg)
@@ -428,9 +427,10 @@ fn classify_rna_editing(
                 || (weak_tr_ps && (hc_cnt == 0 || (same_tr_pair && v.gq < 30))));
         let (is_atoi, is_ctou) =
             is_editing_base_pair(v, weak_phase || weak_tr_ps || edit_sig, any_strand);
-        if (is_atoi || is_ctou)
-            && (weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif || edit_sig)
-        {
+        let drna_guard = var_qcounts.is_none() || is_motif || edit_sig;
+        let trigger =
+            weak_phase || low_af_unphased || disc_hc || weak_tr_ps || mod_motif || edit_sig;
+        if (is_atoi || is_ctou) && trigger && drna_guard {
             v.class = [VariantClass::RnaEditCtoU, VariantClass::RnaEditAtoI][usize::from(is_atoi)];
             (v.phase_set_1b, v.alt_on_hap1) = (None, false);
         }

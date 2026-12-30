@@ -10,9 +10,12 @@ use pulsar_core::aligner::{IndexedChrom, VariantSplicedIndex};
 use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record_into;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
-use pulsar_core::config::{CallPreset, PulsarConfig, PulsarPreset};
+use pulsar_core::config::{CallPreset, LongReadPlatform, PulsarConfig, PulsarPreset};
 use pulsar_core::index::rayon::prelude::*;
-use pulsar_core::phasing::{NativePhasingReport, phase_long_alignments_store};
+use pulsar_core::phasing::{
+    FlatQualBins, NativePhasingReport, phase_long_alignments_store,
+    phase_long_alignments_store_with_quals,
+};
 use pulsar_core::qc_long::LongReadQcAccumulator;
 use pulsar_core::quant::QuantTranscript;
 use pulsar_core::seq_flat::FlatSeqStore;
@@ -44,15 +47,25 @@ use crate::provenance::{format_sam_pg_line, written_digest_entry};
 #[path = "cmd_align_long_outputs.rs"]
 mod outputs;
 
+fn need_long_phasing(opts: &AlignOpts, cfg: &PulsarConfig) -> bool {
+    opts.out_phased_vcf.is_some()
+        || opts.out_asj.is_some()
+        || (opts.out_counts.is_some() && cfg.align.ase_from_calls && opts.vcf.is_none())
+}
+
+fn is_ont_drna_preset(cfg: &PulsarConfig) -> bool {
+    cfg.phasing
+        .to_phasing_config_for_preset(&cfg.preset)
+        .platform
+        == Some(LongReadPlatform::OntDrna)
+}
+
 fn effective_long_config(opts: &AlignOpts, n_reads: usize) -> PulsarConfig {
     let mut eff_cfg = opts.config.clone();
     let preset_ph = PulsarPreset::parse(&eff_cfg.preset)
         .map_or_else(PulsarConfig::default, PulsarConfig::from_preset)
         .phasing;
-    let need_phasing = opts.out_phased_vcf.is_some()
-        || opts.out_asj.is_some()
-        || (opts.out_counts.is_some() && eff_cfg.align.ase_from_calls && opts.vcf.is_none());
-    if need_phasing
+    if need_long_phasing(opts, &eff_cfg)
         && n_reads <= 200
         && !opts.phasing_customized
         && eff_cfg.call_preset == CallPreset::Balanced
@@ -82,7 +95,7 @@ fn check_long_count_annotations(
     Ok(())
 }
 
-pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
+fn load_long_index(opts: &AlignOpts) -> Result<pulsar_eval::LoadedSplicedIndex, EvalError> {
     let mut loaded = load_or_build_spliced_index_with_vcf_sample(
         &opts.fasta,
         opts.gtf.as_deref(),
@@ -94,6 +107,11 @@ pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError>
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
     loaded.txs = Vec::new();
+    Ok(loaded)
+}
+
+pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
+    let mut loaded = load_long_index(opts)?;
     let (reads, mut alns, mut spill, qc_acc) = read_and_align_long(opts, &loaded.index)?;
     if pulsar_eval::mem_report::enabled() {
         let held = long_retained_bytes(&reads, &alns);
@@ -115,11 +133,16 @@ pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError>
         loaded.index.release_search_tables();
         pulsar_eval::mem_report::log_rss("long: after release_search_tables");
     }
-    let need_phasing = opts.out_phased_vcf.is_some()
-        || opts.out_asj.is_some()
-        || (opts.out_counts.is_some() && eff_cfg.align.ase_from_calls && opts.vcf.is_none());
-    let ph_rep = need_phasing
-        .then(|| run_long_phasing(opts, &eff_cfg, &loaded.index, &reads, &mut alns))
+    let ph_rep = need_long_phasing(opts, &eff_cfg)
+        .then(|| {
+            run_long_phasing(
+                opts,
+                &eff_cfg,
+                &loaded.index,
+                (&reads, spill.as_mut()),
+                &mut alns,
+            )
+        })
         .transpose()?;
     let out_inputs = outputs::LongOutputInputs {
         index: &loaded.index,
@@ -145,13 +168,29 @@ fn run_long_phasing(
     opts: &AlignOpts,
     eff_cfg: &PulsarConfig,
     index: &VariantSplicedIndex,
-    reads: &FlatSeqStore,
+    (reads, spill): (&FlatSeqStore, Option<&mut File>),
     alns: &mut [Option<LongReadAlignment>],
 ) -> Result<NativePhasingReport, EvalError> {
     let pcfg = eff_cfg
         .phasing
         .to_phasing_config_for_preset(&eff_cfg.preset);
-    let ph_rep = phase_long_alignments_store(index, reads, alns, &pcfg);
+    let ph_rep = if pcfg.platform == Some(LongReadPlatform::OntDrna)
+        && let Some(sp) = spill
+    {
+        let quals = load_qual_bins_from_spill(sp, reads.offsets()).map_err(|e| {
+            let p = opts
+                .out_phased_vcf
+                .as_deref()
+                .or(opts.out_asj.as_deref())
+                .unwrap_or(Path::new("-"));
+            map_file_err(p, e)
+        })?;
+        let rep = phase_long_alignments_store_with_quals(index, reads, alns, Some(&quals), &pcfg);
+        drop(quals);
+        rep
+    } else {
+        phase_long_alignments_store(index, reads, alns, &pcfg)
+    };
     pulsar_eval::mem_report::log_rss("long: after phasing");
     let contigs: Vec<_> = index
         .chroms
@@ -290,12 +329,22 @@ fn read_and_align_long(
 ) -> Result<LongAligned, EvalError> {
     let (mut reads, mut alns) = (FlatSeqStore::new(), Vec::new());
     let mut qc_acc = opts.out_qc.is_some().then(LongReadQcAccumulator::new);
-    // The spill serves --out-sam, --out-bam, and --out-fusions read ids (#364).
+    // The spill serves --out-sam, --out-bam, --out-fusions read ids (#364), and OntDrna 2-bit Q-bins.
+    let drna_qual_spill = (need_long_phasing(opts, &opts.config)
+        && is_ont_drna_preset(&opts.config))
+    .then(|| {
+        opts.out_phased_vcf
+            .as_deref()
+            .or(opts.out_asj.as_deref())
+            .or(opts.out_counts.as_deref())
+    })
+    .flatten();
     let need_spill = opts
         .out_sam
         .as_deref()
         .or(opts.out_bam.as_deref())
-        .or(opts.out_fusions.as_deref());
+        .or(opts.out_fusions.as_deref())
+        .or(drna_qual_spill);
     let spill_err = |e| map_file_err(need_spill.unwrap_or(Path::new("-")), e);
     let mut spill = need_spill
         .map(|out| open_id_qual_spill(out, opts.config.tmp_dir.as_deref()))
@@ -350,6 +399,27 @@ fn open_id_qual_spill(
     let tag = format!("pulsar-idqual.{}.{seq}", std::process::id());
     let f = create_unlinked(&scratch_path_in(out_sam, tmp_dir, &tag))?;
     Ok(BufWriter::with_capacity(1 << 20, RetryIo::new(f)))
+}
+
+/// Reload 2-bit base-quality bins from the id/quality spill, sharing `FlatSeqStore::offsets`.
+fn load_qual_bins_from_spill<'a>(
+    spill: &mut File,
+    offsets: &'a [u64],
+) -> io::Result<FlatQualBins<'a>> {
+    let mut bins = FlatQualBins::new(offsets);
+    let n_reads = offsets.len().saturating_sub(1);
+    if n_reads == 0 {
+        return Ok(bins);
+    }
+    spill.rewind()?;
+    let mut r = BufReader::with_capacity(1 << 20, RetryIo::new(&mut *spill));
+    let (mut id, mut qual) = (Vec::new(), Vec::new());
+    for i in 0..n_reads {
+        next_spill_field(&mut r, &mut id)?;
+        next_spill_field(&mut r, &mut qual)?;
+        bins.set_read_qual(i, &qual);
+    }
+    Ok(bins)
 }
 
 /// The next `\n`-terminated spill field into `buf` (without the `\n`).

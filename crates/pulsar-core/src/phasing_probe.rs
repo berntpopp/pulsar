@@ -139,6 +139,9 @@ impl<'a> CigarCursor<'a> {
     }
 }
 
+/// `(is_alt, drift from q_center if exact, exact reference-oriented query offset q)`.
+type ProbeHit = (bool, isize, usize);
+
 /// Call `emit(site index, is_alt)` for every callable site of `cand_sites` (sorted by position)
 /// whose allele the read shows.
 pub(crate) fn probe_read_at_candidates(
@@ -148,7 +151,32 @@ pub(crate) fn probe_read_at_candidates(
     (cand_sites, sj_margin, cigar_fallback): (&[CandSite], u32, bool),
     emit: &mut dyn FnMut(usize, bool),
 ) {
-    let (mut q_est, n_spans) = (aln.q_start as usize, aln.spans.len());
+    probe_read_at_candidates_with_pos(
+        chr,
+        seq,
+        aln,
+        (cand_sites, sj_margin, cigar_fallback),
+        &mut |s, alt, _raw_q| emit(s, alt),
+    );
+}
+
+/// Like [`probe_read_at_candidates`], also passing the exact raw (FASTQ-oriented) query offset
+/// (`len - 1 - q` when `aln.is_rc`) for per-base quality lookup.
+pub(crate) fn probe_read_at_candidates_with_pos(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    aln: &LongReadAlignment,
+    (cand_sites, sj_margin, cigar_fallback): (&[CandSite], u32, bool),
+    emit: &mut dyn FnMut(usize, bool, usize),
+) {
+    let (mut q_est, n_spans, seq_len) = (aln.q_start as usize, aln.spans.len(), seq.len());
+    let to_raw_q = |q: usize| {
+        if aln.is_rc {
+            seq_len.saturating_sub(1).saturating_sub(q)
+        } else {
+            q
+        }
+    };
     let mut cursor = CigarCursor::new(aln);
     for (sp_idx, sp) in aln.spans.iter().enumerate() {
         let (sp_len, is_first) = (sp.q_len() as usize, sp_idx == 0);
@@ -165,7 +193,7 @@ pub(crate) fn probe_read_at_candidates(
                     seq,
                     &mut cursor,
                     (&cand_sites[i0..], i0, aln.chrom_id, hi),
-                    emit,
+                    &mut |s, alt, q| emit(s, alt, to_raw_q(q)),
                 );
             }
             q_est = q_est.saturating_add(sp_len);
@@ -181,7 +209,7 @@ pub(crate) fn probe_read_at_candidates(
                 continue;
             }
             let qc = q_start + (s.pos - sp.start) as usize;
-            if let Some((a, dq)) = probe_site(
+            if let Some((a, dq, q)) = probe_site(
                 chr,
                 seq,
                 &mut cursor,
@@ -189,7 +217,7 @@ pub(crate) fn probe_read_at_candidates(
             ) {
                 q_drift += [0, dq][usize::from(long)];
                 if s.callable {
-                    emit(i, a);
+                    emit(i, a, to_raw_q(q));
                 }
             }
         }
@@ -202,16 +230,16 @@ fn probe_unanchored_exon_cigar(
     seq: &[u8],
     cursor: &mut CigarCursor<'_>,
     (sites, i0, chrom_id, hi): (&[CandSite], usize, u8, u32),
-    emit: &mut dyn FnMut(usize, bool),
+    emit: &mut dyn FnMut(usize, bool, usize),
 ) {
     for (off, s) in sites.iter().enumerate() {
         if s.chrom_id != chrom_id || s.pos >= hi {
             break;
         }
         if s.callable
-            && let Some((a, _)) = probe_cigar_direct(chr, seq, cursor, s)
+            && let Some((a, q)) = probe_cigar_direct(chr, seq, cursor, s)
         {
-            emit(i0 + off, a);
+            emit(i0 + off, a, q);
         }
     }
 }
@@ -249,28 +277,27 @@ fn probe_cigar_direct(
     (mm <= 1).then_some((base == s.alt, q))
 }
 
-/// The allele at `s` and the drift from `q_center`. Next to a reference copy of an allele's 9-mer
-/// the search is centred on the aligned base, when there is a `CIGAR`, and stops half way.
+/// The allele at `s`, drift from `q_center`, and exact oriented query offset `q`.
 fn probe_site(
     chr: &IndexedChrom,
     seq: &[u8],
     cursor: &mut CigarCursor<'_>,
     (s, q_center, cigar_fallback): (&CandSite, usize, bool),
-) -> Option<(bool, isize)> {
+) -> Option<ProbeHit> {
     let (g, radius, mm) = (s.pos as usize, usize::from(s.radius), usize::from(s.near));
     let hit = if radius >= PROBE_RADIUS || cursor.cigar.is_empty() {
-        probe_9mer_allele(&chr.ref_seq, seq, (g, q_center), (s.alt, mm, radius))
+        probe_9mer_allele_with_pos(&chr.ref_seq, seq, (g, q_center), (s.alt, mm, radius))
     } else {
         let q = cursor.read_pos(s.pos)?;
-        probe_9mer_allele(&chr.ref_seq, seq, (g, q), (s.alt, mm, radius))
-            .map(|(alt, dq)| (alt, q.cast_signed() + dq - q_center.cast_signed()))
+        probe_9mer_allele_with_pos(&chr.ref_seq, seq, (g, q), (s.alt, mm, radius))
+            .map(|(alt, dq, pos)| (alt, q.cast_signed() + dq - q_center.cast_signed(), pos))
     };
     hit.or_else(|| {
         if !cigar_fallback || cursor.cigar.is_empty() {
             return None;
         }
         probe_cigar_direct(chr, seq, cursor, s)
-            .map(|(alt, q)| (alt, q.cast_signed() - q_center.cast_signed()))
+            .map(|(alt, q)| (alt, q.cast_signed() - q_center.cast_signed(), q))
     })
 }
 
@@ -330,12 +357,25 @@ fn probe_9mer_at(
 
 /// Nearest read position within `radius` of `q_center` showing the REF or ALT base between flanks
 /// with the fewest (`<= max_mm`) mismatches: `(is_alt, offset from q_center if exact)`.
+#[cfg_attr(not(test), allow(dead_code, reason = "used by unit tests"))]
 pub(crate) fn probe_9mer_allele(
     ref_seq: &[u8],
     seq: &[u8],
     (g_pos, q_center): (usize, usize),
     (alt_b, max_mm, radius): (u8, usize, usize),
 ) -> Option<(bool, isize)> {
+    probe_9mer_allele_with_pos(ref_seq, seq, (g_pos, q_center), (alt_b, max_mm, radius))
+        .map(|(is_alt, dq, _)| (is_alt, dq))
+}
+
+/// Like [`probe_9mer_allele`], also returning the exact oriented query offset `q` (even on a
+/// 1-mismatch flank where drift is `0`).
+pub(crate) fn probe_9mer_allele_with_pos(
+    ref_seq: &[u8],
+    seq: &[u8],
+    (g_pos, q_center): (usize, usize),
+    (alt_b, max_mm, radius): (u8, usize, usize),
+) -> Option<ProbeHit> {
     if g_pos < 4 || g_pos + 5 > ref_seq.len() || seq.len() < 9 {
         return None;
     }
@@ -348,15 +388,15 @@ pub(crate) fn probe_9mer_allele(
     }
     let flanks = Flanks::new(ref_seq, g_pos);
     let alleles = (ref_seq[g_pos].to_ascii_uppercase(), alt_b, max_mm);
-    let mut best: Option<((usize, usize), (bool, isize))> = None;
-    let mut step = |q: usize| -> Option<(bool, isize)> {
+    let mut best: Option<((usize, usize), ProbeHit)> = None;
+    let mut step = |q: usize| -> Option<ProbeHit> {
         let (mm, is_alt) = probe_9mer_at(seq, q, &flanks, alleles)?;
         if mm == 0 {
-            return Some((is_alt, q.cast_signed() - q_center.cast_signed()));
+            return Some((is_alt, q.cast_signed() - q_center.cast_signed(), q));
         }
         let key = (mm, q.abs_diff(q_center));
         if best.is_none_or(|(k, _)| key < k) {
-            best = Some((key, (is_alt, 0)));
+            best = Some((key, (is_alt, 0, q)));
         }
         None
     };
