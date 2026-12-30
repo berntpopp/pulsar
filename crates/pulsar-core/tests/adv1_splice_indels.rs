@@ -189,10 +189,16 @@ fn adv1_expanded_288_stratified_deletions_across_held_out_seeds() {
                     (Regime::Adjacent, 1 + (len % 4)),
                     (Regime::Interior, 8 + (len % 9)),
                 ] {
-                    let want = match regime {
-                        Regime::Edge => false,
-                        Regime::Adjacent => !len.is_multiple_of(3),
-                        Regime::Interior => true,
+                    let eff_dist = match (side, regime) {
+                        (Side::Acceptor, Regime::Edge) => (0..10)
+                            .take_while(|&k| ref_seq[E2_START + k] == ref_seq[E2_START + len + k])
+                            .count(),
+                        _ => dist,
+                    };
+                    let want = match eff_dist {
+                        0 => false,
+                        1..=4 => !len.is_multiple_of(3),
+                        _ => true,
                     };
                     let got = count_pass_indels(&idx, &ref_seq, side, dist, delta) > 0;
                     stats.record(side, len, want, got);

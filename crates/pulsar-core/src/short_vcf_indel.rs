@@ -261,7 +261,7 @@ fn has_clean_flanks(
     chr: &IndexedChrom,
     mate: &MateAlignment,
     (ori, qual): (&PackedRead2Bit, &[u8]),
-    (s_idx, r_pos, g_pos, g_end, r_end): (usize, usize, u32, u32, usize),
+    (s_idx, (orig_r, r_pos), g_pos, g_end, r_end): (usize, (usize, usize), u32, u32, usize),
     min_bq: u8,
 ) -> bool {
     let fl = usize::from(MIN_ADJ_INDEL_FLANK);
@@ -269,7 +269,7 @@ fn has_clean_flanks(
     let (spans, (indels, n_ind)) = (mate.spans_slice(), mate.indels_u16());
     let has_other = indels[..n_ind]
         .iter()
-        .any(|&(p, _)| usize::from(p) != r_pos && usize::from(p).abs_diff(r_pos) < fl);
+        .any(|&(p, _)| usize::from(p) != orig_r && usize::from(p).abs_diff(r_pos) < fl);
     if r_pos < usize::from(mate.r_start) + fl || r_end < r_pos + fl || has_other {
         return false;
     }
@@ -301,7 +301,7 @@ fn indel_sj_margin(
     chr: &IndexedChrom,
     mate: &MateAlignment,
     read: (&PackedRead2Bit, &[u8]),
-    (s_idx, r_pos, g_pos, delta, r_end): (usize, usize, u32, i8, usize),
+    (s_idx, r_pair, g_pos, delta, r_end): (usize, (usize, usize), u32, i8, usize),
     cfg: &ShortVcfConfig,
 ) -> u32 {
     let (m, len) = (cfg.sj_margin, usize::from(delta.unsigned_abs()));
@@ -327,7 +327,7 @@ fn indel_sj_margin(
             && is_annotated_gtf_junc(chr, j.donor_pos, j.acceptor_pos)
     };
     let near = |b: u32| g_pos < b.saturating_add(m) && g_end.saturating_add(m) > b;
-    let at = (s_idx, r_pos, g_pos, g_end, r_end);
+    let at = (s_idx, r_pair, g_pos, g_end, r_end);
     let ok = (s_idx == 0 || g_pos >= spans[s_idx].start.saturating_add(m) || adj_ok(s_idx - 1))
         && (s_idx + 1 >= spans.len()
             || g_end.saturating_add(m) <= spans[s_idx].end
@@ -361,7 +361,7 @@ fn readable_indel(
     chr: &IndexedChrom,
     mate: &MateAlignment,
     read: (&PackedRead2Bit, &[u8]),
-    (s_idx, r_pos, mut g_pos, delta, r_end): (usize, usize, u32, i8, usize),
+    (s_idx, mut r_pos, mut g_pos, delta, r_end): (usize, usize, u32, i8, usize),
     cfg: &ShortVcfConfig,
 ) -> Option<(SrIndelKey, Option<u32>)> {
     let (spans, len) = (mate.spans_slice(), usize::from(delta.unsigned_abs()));
@@ -372,8 +372,10 @@ fn readable_indel(
     if !(1..=MAX_SR_INDEL_LEN).contains(&len) {
         return None;
     }
+    let orig_r = r_pos;
     if s_idx > 0 && g_pos == sp.start && delta > 0 {
-        g_pos = right_slide_acceptor_del(&chr.ref_seq, *sp, g_pos, len);
+        let new_g = right_slide_acceptor_del(&chr.ref_seq, *sp, g_pos, len);
+        (r_pos, g_pos) = (r_pos + (new_g - g_pos) as usize, new_g);
     }
     let near_end = r_pos < usize::from(mate.r_start) + INDEL_END_MARGIN
         || r_pos + if delta < 0 { len } else { 0 } + INDEL_END_MARGIN > r_end;
@@ -382,7 +384,8 @@ fn readable_indel(
     } else {
         0
     });
-    let margin = indel_sj_margin(chr, mate, read, (s_idx, r_pos, g_pos, delta, r_end), cfg);
+    let at = (s_idx, (orig_r, r_pos), g_pos, delta, r_end);
+    let margin = indel_sj_margin(chr, mate, read, at, cfg);
     if near_end || is_interval_near_sj(mate, (s_idx, spans.len(), *sp), (g_pos, g_end), margin) {
         return None;
     }

@@ -299,6 +299,40 @@ fn non_3n_gtf_splice_adjacent_indel_recovers_with_zero_nagnag_3d_fp() {
     assert_eq!(run_sj_indel_case(chr, &ref_seq, (2, 32, 30, 203), None), 0);
 }
 
+/// #421 review fix: an acceptor-boundary homopolymer deletion right-slides `g_pos` by `slide`
+/// bases and must advance `r_pos` by `slide` so `has_clean_flanks` stays in register.
+#[test]
+fn acceptor_homopolymer_del_right_slides_in_register_for_clean_flanks() {
+    use crate::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
+    use crate::splicing::SpliceStrand;
+    let mut ref_seq: Vec<u8> = (0..400usize).map(|i| b"ACGT"[(i * 5 + 1) & 3]).collect();
+    // 4-bp T homopolymer at acceptor 200..204 (1D at g_pos=200 slides +3 bp to g_pos=203, < 5 bp from SJ).
+    ref_seq[199] = b'C';
+    ref_seq[200..204].copy_from_slice(b"TTTT");
+    ref_seq[204] = b'G';
+    let tx = IndexTranscript {
+        chrom_id: 0,
+        strand: SpliceStrand::Forward,
+        exons: vec![(50, 100), (200, 260)],
+    };
+    let idx = VariantSplicedIndex::build(
+        &[IndexContig {
+            name: "chr1".into(),
+            seq: ref_seq.clone(),
+        }],
+        &[],
+        &[tx],
+    );
+    let chr = &idx.chroms[0];
+    // Clean flanks around slid deletion (r_off=30 -> slid_r=33, g_pos=203): RECOVERED!
+    assert_eq!(run_sj_indel_case(chr, &ref_seq, (1, 30, 30, 200), None), 1);
+    // Mismatch inside 15-bp right flank of slid deletion (pos 38 = slid_r + 5): BLOCKED!
+    assert_eq!(
+        run_sj_indel_case(chr, &ref_seq, (1, 30, 30, 200), Some(38)),
+        0
+    );
+}
+
 fn adar_and_clipped_end_fixture() -> (
     crate::aligner::VariantSplicedIndex,
     crate::short_vcf::ShortReadVcfAccumulator,
