@@ -135,11 +135,12 @@ Evaluated on ground-truth cohorts from [`pulsar-sim`](https://github.com/berntpo
 
 | Capability | Benchmark | Result |
 |---|---|---|
-| Splice junctions | `matched_40k` (`40k` reads/platform) & `HG002` `--out-sj` | 0-bp junction F1: SR `0.894`, ONT dRNA `0.818`, HiFi `0.693`, ONT cDNA `0.534`; `--out-sj` vs `STAR`: `100%` motif/annotation agreement, Spearman `0.988` |
-| Splicing outliers (`splice-screen`) | 40-sample `SMN1`/`SMN2` paralog cohort; 100-sample GRCh38 | `6/6` paralog cases ranked #1–2 (`0/32` control FPs); 100-sample cohort in `1m12s` (`4.7 GiB`) |
-| Expression outliers (`outrider`) | 100-sample GRCh38 cohort (`--fdr-method by`, `v0.27.0` default) | `4.2 s` vs `88.3 s` for R `OUTRIDER 1.28.1` (`20.9×` faster); `752` vs `749` calls (`+0.4%`, Jaccard `0.996`); planted-truth prec `0.998` vs `0.998` (rec `0.829` vs `0.844`) |
-| Gene fusions (`--out-fusions`) | Paralog-adjacent fusion stress scenario | `1.00` precision, `1.00` recall (`1/1` call; shifted shadow duplicates collapsed) |
-| Allele-specific splicing & expression | `matched_40k` `--out-asj` & `20%`-imbalanced ASE cohort | ASJ F1: HiFi `0.978`, ONT dRNA `0.923`, ONT cDNA `0.853`; ASE power `4/4` (`0/16` null FPs) |
+| Splice junctions (`--out-sj`) | `matched_40k` (`40k` reads/platform) & `HG002` vs `STAR 2.7.11b` | 0-bp jx F1: SR `0.894` (`STAR` `0.920`; pulsar `map_f1 0.998` vs `0.992`), ONT dRNA `0.818`, HiFi `0.693`, ONT cDNA `0.534`; `HG002` `--out-sj` vs `STAR`: `100%` motif/annot agreement, Spearman `0.988` |
+| Gene counts (`--out-counts`) | `matched_40k` SR vs `STAR` / `featureCounts 2.1.1`; LR `TPM = CPM` | SR `99.7%` recovery (`r = 0.999999` vs truth; `r = 0.999991` vs `STAR`/`featureCounts`); HiFi/dRNA/cDNA `r >= 0.999998` (`score-counts`) with exact `TPM = CPM` (`max diff = 0.0`) |
+| Splicing outliers (`splice-screen`) | `N=100` vs `FRASER 2.6.1`, `--gene-panel` (`k=8..18`), `k=0` IR, `SMN1/2` | `0.98 s` vs `211.7 s` for `FRASER 2.6.1` (`216.7×` faster, `1.000` Jaccard, `10/10` `k=0` IR); `--gene-panel` rescues `10/10` `k=8..18` (`0` FP, `main` byte-identical); `SMN1/2` `6/6` (`0/32` FPs); GRCh38 `N=100` `1m12s` (`4.7 GiB`) |
+| Expression outliers (`outrider`) | `N=100` (`BY` default) & `--panel` proband protection vs `R OUTRIDER 1.28.1` | `4.2 s` vs `88.3 s` (`20.9×` faster, `752` vs `749`, Jaccard `0.996`); `--panel` (`MANY_OUTLIERS_KEPT`) rescues `141/150` proband outliers (`F1 0.963` vs `0.000` unpaneled, `R 0.962` in `28.6 s`) |
+| Gene fusions (`--out-fusions`) | Paralog-adjacent stress & B7 multi-platform cohort (`min_reads = 2`) | Stress `1.00` prec / `1.00` rec (`1/1`); B7 SR rec `0.944` / prec `0.140` (`Arriba` `1.00` / `0.106`), HiFi `1.00` / `0.375`, ONT dRNA `1.00` / `0.305`, ONT cDNA `1.00` / `0.164` |
+| Allele-specific splicing & expression | `matched_40k` `--out-asj` & `20%`-imbalanced / B7 `N=100` ASE | ASJ F1: HiFi `0.978`, ONT dRNA `0.923`, ONT cDNA `0.853`; ASE power `4/4` (`0/16` null FPs); B7 panel prec `0.844` vs `GATK` `0.573` (VCF-free `0.800`) |
 
 See [`docs/benchmarks/benchmarks.toml`](docs/benchmarks/benchmarks.toml) for the structured data, the [full benchmark report](docs/benchmarks/current-release.md) for methods and tool versions, and the [results summary](results/SUMMARY.md) for earlier releases.
 <!-- BENCHMARKS:END -->
