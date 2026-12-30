@@ -51,7 +51,7 @@ Datasets: Illumina PE full (`107,373,418` pairs, `13.69 GiB`), PacBio Kinnex FLN
 | **Held-out `HG001` dRNA 150k — pulsar `v0.26.0` (`65784e3`)** | **`0:33.5`** | **`7.85 GiB`** | **`0.404`** / `0.080` / `0.134` (`226` TP)* | `0.235` / `0.307` (`50.3%` prec) | **`86` FP (`-97.5%`; `6` at `DP>=15`)** | — |
 | **Held-out `HG001` dRNA 150k — `minimap2 + bcftools`** | `1:55.03 + 10:32.84` | `18.36 GiB` | `0.261` / `0.176` / `0.211` (`487` TP) | — | `1 / 26` | — |
 
-*\*Honest trade-off (`docs/known-limits.md`): on strictly held-out `HG001/NA12878` dRNA, `v0.26.0` cuts indel FPs by `97.5%` (`3,389 -> 86`) and lifts SNP TPs (`198 -> 226`) while staying `+14.3 pp` more precise than `minimap2 + bcftools` (`0.404` vs `0.261`), but sits below `v0.25.0`'s `0.667` SNP precision due to lowered phase-component `GQ` and CIGAR-direct fallback on `OntDrna`.*
+*\*Honest trade-off (`docs/known-limits.md`): on strictly held-out `HG001/NA12878` dRNA, `v0.26.0` cuts indel FPs by `97.5%` (`3,389 -> 86`) and lifts SNP TPs (`198 -> 226`) while staying `+14.3 pp` more precise than `minimap2 + bcftools` (`0.404` vs `0.261`), but sits below `v0.25.0`'s `0.667` SNP precision due to lowered phase-component `GQ` and CIGAR-direct fallback on `OntDrna`. An experimental `v0.27` 2-bit QUAL weighting pass (`P3.2`, `#420`) was evaluated on Cascade Lake and **reverted** after failing the held-out `HG001` dRNA `150k` gate (`TP 207 < 226`, `+3.36 pp < +5.00 pp` vs Arm 3) and `HG002` `7.01M` dRNA F1 gate (`0.2826 < 0.35`); see [`results/v027_cluster_lr_403.md`](../../results/v027_cluster_lr_403.md).*
 
 ---
 

@@ -8,19 +8,18 @@ biological/mathematical rationale and measured metric delta.
 
 ---
 
-## Unreleased (`main`) — SR indel-dip fix, `ont-drna` 2-bit QUAL, `--gene-panel`, verify `!is_acgt`
+## Unreleased (`main`) — SR indel-dip fix, `--gene-panel`, verify `!is_acgt`
 
-These changes cause **`0/63` golden diffs** on the Tier-0 manifest (`fixtures/golden/manifest.tsv` unchanged, `1T == 4T`), because the targeted fixes trigger on splice-boundary indel, real-dRNA, and N-run edge cases not present in the tiny Tier-0 fixtures (a dedicated Tier-0.5 fixture under `fixtures/tier05_indel_sj/` pins the SR indel-dip regression). Full validation details are tracked in [`results/v027_wave3_validation.md`](../results/v027_wave3_validation.md).
+These changes cause **`0/63` golden diffs** on the Tier-0 manifest (`fixtures/golden/manifest.tsv` unchanged, `1T == 4T`), because the targeted fixes trigger on splice-boundary indel and N-run edge cases not present in the tiny Tier-0 fixtures (a dedicated Tier-0.5 fixture under `fixtures/tier05_indel_sj/` pins the SR indel-dip regression). Full validation details are tracked in [`results/v027_wave3_validation.md`](../results/v027_wave3_validation.md) and [`results/v027_cluster_lr_403.md`](../results/v027_cluster_lr_403.md).
 
 ### 1. SR splice-adjacent indel margin & interval `is_near_sj` (`#421`)
 - **Affected outputs:** short-read `--out-vcf` indels within `1–5 bp` of splice junctions (`0/63` Tier-0 golden diffs).
 - **Rationale:** Ablation ([`results/v027_565e887_ablation.md`](../results/v027_565e887_ablation.md)) showed `indel_sj_margin 5 -> 1` admitted insertions at `18.2%` precision (`2 TP / 9 FP`) and allowed multi-base deletions whose right edge touched a splice site to bypass `is_near_sj`. `short_vcf_indel.rs` now restricts `indel_sj_margin = 1` strictly to non-`3n` deletions with `>= 15 bp` GTF junction anchors and `>= 15 bp` clean read flanks, and `is_interval_near_sj` tests the full deletion interval `[g_pos, g_pos + del_len)` against `sp.start`, `sp.end`, `donor_pos`, and `acceptor_pos`.
 - **Measured local delta:** 10M GRCh38 proxy PASS indels `5,034 TP / 1,696 FP` (`0.7480`) `->` `5,029 TP / 1,684 FP` (`0.7491`), `near_sj` precision `0.7027 -> 0.7579` (`+5.52 pp`); `matched_40k` SR `jx_f1_0bp = 0.894410`; Tier-0.5 fails `v0.26.0` / passes; expanded Adv-1 (`288` DELs + `32` INS, `4` held-out seeds) `0 FP / 100% TP`.
 
-### 2. `ont-drna` 2-bit QUAL-weighted het GQ & MEC phasing (`#420`)
-- **Affected outputs:** `--long --preset ont-drna` `--out-phased-vcf` and `--out-asj` only (`hifi`, `ont-cdna`, and `sr` remain 100% byte-identical; `0/63` Tier-0 golden diffs).
-- **Rationale:** Ablation ([`results/v027_qual_ablation.md`](../results/v027_qual_ablation.md)) confirmed 2-bit QUAL explains `17.75%` of error entropy beyond `(HP, DRACH/GUUC)` context (`167×` context alone). `ont-drna` phasing now reloads per-base QUAL from the existing `id/qual` spill into a flat 2-bit Q-bin buffer (`FlatQualBins`, dropped right after phasing), extracts exact query offsets (`len - 1 - q` when `is_rc`), and weights het GQ and MEC edges using the frozen HG002 empirical error rates `[0.1144, 0.0302, 0.0106, 0.0037]`.
-- **Measured local delta (`HG002` dRNA `75k`):** `DP >= 4` SNP precision `0.7736` (`41/12`) `->` **`0.8667`** (`39/6`, `+9.31 pp` vs baseline, `+5.09 pp` vs best no-QUAL control `0.8158`, `+16.83 pp` vs base-shuffled-QUAL `0.6984`); `DP >= 15` F1 `0.4466`, `0` indel FPs; `0 kB` `VmHWM` delta; `3T == 16T`.
+### 2. `ont-drna` 2-bit QUAL-weighted het GQ & MEC phasing (`#420`) — **REVERTED (not shipped in `v0.27`)**
+- **Status:** **Reverted** (`073d4d6` and `ccfe673` reverted; `--long --preset ont-drna` remains on the `v0.26.0` unweighted phasing path).
+- **Rationale for revert:** Although local `HG002` dRNA `75k` showed precision gains ([`results/v027_qual_ablation.md`](../results/v027_qual_ablation.md)), P3.2 (`#420`) **failed** its pre-registered Cascade Lake cluster release gates ([`results/v027_cluster_lr_403.md`](../results/v027_cluster_lr_403.md)): on held-out `HG001/NA12878` dRNA `150k` (`DP >= 4`), SNP TP dropped to `207 < 226` (`-19`) and precision over the best no-QUAL ablation arm (`v026_arm3`, `0.6194`) was `+3.36 pp < +5.00 pp` (`0.6530`); on full `HG002` `7.01M` dRNA, `DP >= 15` SNP F1 reached `0.2826 < 0.35`.
 
 ### 3. Opt-in `splice-screen --gene-panel <bed>`
 - **Affected outputs:** Opt-in `<out>.panel.tsv` sidecar only (`0/63` golden diffs; default `splice-screen` and main `<out>` remain 100% byte-identical).

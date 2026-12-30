@@ -1,8 +1,8 @@
-# PULSAR `v0.27` Cascade Lake Long-Read (`P3.2`) & `#403` Cluster Validation Report
+# pulsar `v0.27` Cascade Lake Long-Read (`P3.2`) & `#403` Cluster Validation Report
 
 - **Evaluated Commit (`v0.27`):** `de904e708649d1dbd6be3725ae9a046e9b07b4c3` (`de904e7`)
 - **Baseline Commit (`v0.26.0`):** `0370efd3f1bb7ca2b1f8a0fd9a39ba8b6027e54e` (`0370efd`; binary built from `65784e32ee86a82ec07c360e332262dc5dcb7c3d` which has zero `crates/` diff vs `0370efd`, plus Arm 1 built directly from `git archive 0370efd`)
-- **Cluster Hardware:** Intel Xeon Cascade Lake HPC compute nodes (`-C cascadelake --exclude=hpc-node,hpc-node`, Slurm `short` partition, `16` threads unless noted)
+- **Cluster Hardware:** Intel Xeon Cascade Lake HPC compute nodes (`-C cascadelake`, Slurm `short` partition, `16` threads unless noted)
 - **Fixed Seed:** `42` (`--seed 42` for all alignments and base-shuffled-QUAL permutation)
 - **Raw Artifacts (gitignored):** `results/raw/v027_cluster_lr/`
   - `hg001_gate_summary.json`
@@ -34,7 +34,7 @@
 
 ## 1. Gate 1 — P3.2 (`#420`) Held-Out `HG001/NA12878` dRNA `150k` Gate (`DP >= 4`)
 
-- **Slurm Jobs:** Build `32953852` (`de904e7`, `hpc-node`, `01:55`), Arm 1 build `32954109` (`0370efd` + `anchor_gq=55` on `OntDrna`, `hpc-node`, `01:39`), 6-arm evaluation `32954110` (`hpc-node`).
+- **Slurm Jobs:** Build `32953852` (`de904e7`, Cascade Lake HPC node, `01:55`), Arm 1 build `32954109` (`0370efd` + `anchor_gq=55` on `OntDrna`, Cascade Lake HPC node, `01:39`), 6-arm evaluation `32954110` (Cascade Lake HPC node).
 - **Dataset:** `NA12878_HG001_ONT_dRNA_150k.fastq.gz` aligned to `GRCh38.fa` + `gencode.v46.gtf` (`grch38_gencode_v46.pidx`), scored against `HG001_GRCh38_1_22_v4.2.1_benchmark.vcf.gz` & `HG001_GRCh38_1_22_v4.2.1_benchmark.bed` via `hap.py`.
 - **Callable Denominator Stability:** All 6 arms share identical callable high-confidence bases (`DP >= 4`: `3,903,941 bp`; `DP >= 8`: `1,594,563 bp`; `DP >= 15`: `701,882 bp`), confirming zero denominator drift.
 - **Raw JSON:** `results/raw/v027_cluster_lr/hg001_gate_summary.json`
@@ -71,7 +71,7 @@ pulsar align --preset ont-drna --seed 42 --threads 16 \
 
 ## 2. Gate 2 — `HG002` Non-Regression & Resource Gates
 
-### 2.1 Gate 2A: `HG002` Kinnex `5.00M` (`--preset hifi`, Job `32954021`, `hpc-node`)
+### 2.1 Gate 2A: `HG002` Kinnex `5.00M` (`--preset hifi`, Job `32954021`, Cascade Lake HPC node)
 
 - **Raw JSON:** `results/raw/v027_cluster_lr/hg002_kinnex_5m_v027_eval.json`
 - **Kinnex `100k` byte-identity (`v0.26.0` vs `v0.27`):** `p.vcf` **PASS (byte-identical)**; `asj.tsv` **PASS (byte-identical)**.
@@ -87,10 +87,10 @@ pulsar align --preset ont-drna --seed 42 --threads 16 \
 - **Phasing (`whatshap compare`):** `24,211` phased pairs, **`10` switch errors**, **`wh_switch_err = 0.0004` (`0.0413%`)**, Hamming rate `0.0002` (vs `v0.26.0` `3accdab`: `8 / 24,168 = 0.0331%`, `wh_switch_err = 0.0003`; SNP TP/FP/FN at `DP >= 15` are `100%` identical `41,568 / 1,455 / 7,425`, while indel TP/FP changed `+7 / +4`).
 - **Gate 2A Verdict:** **FAIL** on strict numeric thresholds (`DP >= 15` SNP F1 `0.9035 < 0.904` [exact non-regression vs `v0.26.0` `0.9035`]; switch error `0.0413% > 0.03%`).
 
-### 2.2 Gate 2B: `HG002` dRNA `7.01M` with `--out-fusions` (`--preset ont-drna`, Jobs `32954020` & `32954023`, `hpc-node`)
+### 2.2 Gate 2B: `HG002` dRNA `7.01M` with `--out-fusions` (`--preset ont-drna`, Jobs `32954020` & `32954023`, Cascade Lake HPC node)
 
 - **Raw JSONs:** `results/raw/v027_cluster_lr/hg002_drna_7m_v026_eval.json`, `results/raw/v027_cluster_lr/hg002_drna_7m_v027_eval.json`
-- Both `v0.26.0` (`65784e3`) and `v0.27` (`de904e7`) were executed back-to-back on the same Cascade Lake node (`hpc-node`) with identical flags (`--preset ont-drna --seed 42 --threads 16 --out-phased-vcf --out-asj --out-fusions`).
+- Both `v0.26.0` (`65784e3`) and `v0.27` (`de904e7`) were executed back-to-back on the same Cascade Lake HPC node with identical flags (`--preset ont-drna --seed 42 --threads 16 --out-phased-vcf --out-asj --out-fusions`).
 
 | Metric (`HG002` dRNA `7.01M` + `--out-fusions`) | `v0.26.0` (`65784e3`) | `v0.27` (`de904e7`) | Delta / Gate | Status |
 |---|---:|---:|---|---|
@@ -102,7 +102,7 @@ pulsar align --preset ont-drna --seed 42 --threads 16 \
 | `whatshap` switch error (`switches / pairs`) | `0.0036` (`1 / 276`) | `0.0034` (`1 / 296`) | `-0.0002` (`+20` pairs) | — |
 | `fusions.tsv` lines (incl. header) | `17` | `17` | `0` | — |
 | **Peak RSS (`MaxRSS`)** | `12,697,868 kB` (`12.11 GiB`) | **`12,700,996 kB` (`12.11 GiB`)** | `+3.1 MiB` (`<= 13.0 GiB`) | **PASS** |
-| **Wall clock (`16T`)** | `9:36.60` (`576.60 s`) | **`10:09.50` (`609.50 s`)** | **`+5.71%` (`> +5.0%`)** *(user CPU `6,070.20` vs `6,045.84 s` = `+0.40%`; `hpc-node` shared with `32954023`)* | **FAIL** |
+| **Wall clock (`16T`)** | `9:36.60` (`576.60 s`) | **`10:09.50` (`609.50 s`)** | **`+5.71%` (`> +5.0%`)** *(user CPU `6,070.20` vs `6,045.84 s` = `+0.40%`; Cascade Lake HPC node shared with `32954023`)* | **FAIL** |
 | **`16T == 3T` Determinism (full `7.01M`)** | — | `p.vcf` `1ca91069a121a7ae55ffe4fa1342b7cc`, `asj.tsv` `e70e81845fefbfd4f0da743ac7d28340`, `fusions.tsv` `eab681c9c35578ca7ac06b6261ba3d69` | `100%` byte-identical (`32954020` vs `32954023`, `3T` wall `31:05.22`, RSS `12.04 GiB`) | **PASS** |
 | **`16T == 3T` Determinism (`100k` + BAM)** | — | `p.vcf`, `asj.tsv`, `fusions.tsv`, BAM records `89313ea6931cac5007947df76ae0e974` | `100%` byte-identical (`32954020`) | **PASS** |
 
@@ -112,7 +112,7 @@ pulsar align --preset ont-drna --seed 42 --threads 16 \
 
 ## 3. Gate 3 — Second Real Dataset: `SG-NEx` (`K562` & `MCF7`)
 
-- **Slurm Job:** `32954111` (`hpc-node`, `--seed 42 --threads 16`, aligned to `GRCh38` + `GENCODE v46` `grch38_gencode_v46.pidx`).
+- **Slurm Job:** `32954111` (Cascade Lake HPC node, `--seed 42 --threads 16`, aligned to `GRCh38` + `GENCODE v46` `grch38_gencode_v46.pidx`).
 - **Staged Coverage:** `SG-NEx` `chr22` subsets `K562_directRNA_replicate6`, `K562_directcDNA_replicate4`, and `MCF7_directRNA_replicate4` are staged under `$PULSAR_DATA/raw/nanoseq/`. `Hct116` is **not staged** on the cluster.
 - **Raw JSON:** `results/raw/v027_cluster_lr/sgnex_summary.json`
 
@@ -133,7 +133,7 @@ pulsar align --preset ont-drna --seed 42 --threads 16 \
 
 ### 4.1 Empirical ONT Per-HP-Length Error Table (`L = 1..7, >= 8`)
 
-- **Slurm Job:** `32954317` (`hpc-node`, `04:51` wall, 16-way per-chromosome multiprocessing over `chr1..chr22`).
+- **Slurm Job:** `32954317` (Cascade Lake HPC node, `04:51` wall, 16-way per-chromosome multiprocessing over `chr1..chr22`).
 - **Scope:** `1,841,516` primary `MAPQ >= 15` alignments (`1,360,703,994` aligned ACGT bases) from `HG002` ONT direct RNA `7.01M` (`SQK-RNA002`) inside `HG002_GRCh38_v4.2.1_benchmark.bed`, excluding all GIAB PASS truth SNPs and `±2 bp` around truth indels. Reference homopolymer length `L` is the contiguous run length at the genomic position (`max(hp[pos-1], hp[pos])` for insertions).
 - **Raw JSON:** `results/raw/v027_cluster_lr/ont_hp_error_table.json`
 
@@ -152,9 +152,9 @@ Deletion rate rises monotonically from `2.20%` (`HP=2`) to **`11.53%`** (`HP=6`,
 
 ### 4.2 Non-CephFS NFS Lock Stress Check
 
-- **Slurm Job:** `32954186` (`hpc-node`)
+- **Slurm Job:** `32954186` (Cascade Lake HPC node)
 - **Raw Artifacts:** `results/raw/v027_cluster_lr/compute_df.txt`, `results/raw/v027_cluster_lr/lock_stress.json`
-- **Cluster Filesystem Inventory (`df -hT` / `/proc/mounts` on `hpc-node`):**
+- **Cluster Filesystem Inventory (`df -hT` / `/proc/mounts` on Cascade Lake HPC node):**
   - Shared storage: `ceph` only (two CephFS namespaces, `14 PiB` and `1.9 PiB`).
   - Local node storage: `xfs` (`/` `446 GiB`), `vfat` (`/boot/efi`), `tmpfs` (`/dev/shm` `189 GiB`, `/run` `76 GiB`).
   - **Non-CephFS NFS/Lustre/GPFS/BeeGFS mounts:** **None present** (`grep -E "nfs|lustre|gpfs|beegfs" /proc/mounts` returned empty).

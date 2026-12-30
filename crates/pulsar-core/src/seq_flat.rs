@@ -55,13 +55,6 @@ impl FlatSeqStore {
         self.offsets.len().saturating_sub(1)
     }
 
-    /// Cumulative base offsets (`len() == self.len() + 1`, `offsets[0] == 0`), shared by
-    /// parallel per-base stores such as [`crate::phasing::FlatQualBins`].
-    #[must_use]
-    pub fn offsets(&self) -> &[u64] {
-        &self.offsets
-    }
-
     /// Return `true` iff no reads have been pushed.
     #[must_use]
     pub const fn is_empty(&self) -> bool {

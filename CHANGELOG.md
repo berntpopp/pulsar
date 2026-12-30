@@ -8,6 +8,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 - Public-release documentation rewrite, sanitized cluster/result paths, complete `Cargo.toml` metadata, and GitHub issue/PR templates.
 - `pulsar outrider`: default FDR adjustment changed to Benjamini–Yekutieli (`--fdr by`, opt-in `--fdr bh`) and shared-matrix parity improvements.
 - Splice-boundary indel recovery, direct-RNA homopolymer indel suppression, and poly-N / strand-aware alignment fixes.
+- Experimental `ont-drna` 2-bit QUAL weighting (`P3.2`, `#420`) was evaluated on Cascade Lake and reverted before release after failing the held-out `HG001` dRNA `150k` gate (`TP 207 < 226`, `+3.36 pp < +5.00 pp` vs Arm 3) and `HG002` `7.01M` dRNA F1 gate (`0.2826 < 0.35`) (see [`results/v027_cluster_lr_403.md`](results/v027_cluster_lr_403.md)).
 
 ## [0.26.0] — 2026-12-29
 
