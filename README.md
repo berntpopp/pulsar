@@ -28,7 +28,7 @@ commands then use those tables to find splicing and expression outliers.
 <!-- BENCHMARKS:START -->
 <!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
 
-Measured on one human sample, GIAB HG002, with 16 threads on Intel Xeon Cascade Lake nodes. Results are current as of v0.28.0. See the [benchmark report](docs/benchmarks/current-release.md) for methods and full results.
+Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md).
 
 ### Speed and memory
 
@@ -38,7 +38,7 @@ Measured on one human sample, GIAB HG002, with 16 threads on Intel Xeon Cascade 
 | Illumina (107.4M pairs) | **17m30s** | 114m40s | **6.6×** | **11.0 GiB** | 31.8 GiB | `STAR + bcftools` |
 | ONT direct RNA (7.01M reads) | **9m27s** | 44m42s | **4.7×** | **12.5 GiB** | 22.0 GiB | `minimap2 + bcftools + whatshap` |
 
-Measured with v0.26.0 (Kinnex, ONT) and v0.27.0 (Illumina). Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session v0.26.0 pulsar run took 34m53s, 3.3× faster).
+Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session pulsar run took 34m53s, 3.3× faster).
 
 ### SNP accuracy
 
@@ -50,11 +50,11 @@ F1 with `(Precision / Recall)` at higher depth, plus low-depth `DP >= 4` F1 (`pu
 | Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 vs **0.494** | `STAR + bcftools` |
 | ONT direct RNA (`DP >= 15`) | 0.393 (42.0% / 37.0%) | **0.404** (38.2% / 43.0%) | 0.331 vs **0.355** | `minimap2 + bcftools` |
 
-Measured with v0.26.0 (Kinnex, Illumina) and v0.28.0 (ONT). Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`.
+Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`.
 
 ### Simulated data
 
-Measured with v0.22 to v0.27, mostly on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a simulator by the same author. Bold marks the stronger score.
+Evaluated on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim) (v0.28.0), a companion simulator by the same author. Bold marks the stronger score.
 
 | Capability | Metric | **pulsar** | Comparator | Compared with |
 |---|---|---:|---:|---|

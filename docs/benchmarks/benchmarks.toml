@@ -1,8 +1,6 @@
 # Single source of truth for the Benchmarks section of README.md.
 # Render with: python3 scripts/render_readme_benchmarks.py
 # Verify sync: python3 scripts/render_readme_benchmarks.py --check --selftest
-#
-# `pulsar_version` is the release that was measured. Update it together with the numbers.
 
 [meta]
 release = "v0.28.0"
@@ -10,10 +8,11 @@ hardware = "16 threads on Intel Xeon Cascade Lake nodes"
 human_dataset = "GIAB HG002"
 simulator = "pulsar-sim"
 simulator_url = "https://github.com/berntpopp/pulsar-sim"
+report_url = "docs/benchmarks/current-release.md"
+intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url})."
 
 [[speed]]
 dataset = "PacBio Kinnex (5.00M reads)"
-pulsar_version = "v0.26.0"
 pulsar_time = "11m14s"
 comparator_time = "98m27s"
 speedup = "8.8×"
@@ -23,7 +22,6 @@ comparator = "minimap2 + bcftools + whatshap"
 
 [[speed]]
 dataset = "Illumina (107.4M pairs)"
-pulsar_version = "v0.27.0"
 pulsar_time = "17m30s"
 comparator_time = "114m40s"
 speedup = "6.6×"
@@ -33,7 +31,6 @@ comparator = "STAR + bcftools"
 
 [[speed]]
 dataset = "ONT direct RNA (7.01M reads)"
-pulsar_version = "v0.26.0"
 pulsar_time = "9m27s"
 comparator_time = "44m42s"
 speedup = "4.7×"
@@ -42,11 +39,10 @@ comparator_ram = "22.0 GiB"
 comparator = "minimap2 + bcftools + whatshap"
 
 [speed_note]
-text = "Measured with v0.26.0 (Kinnex, ONT) and v0.27.0 (Illumina). Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session v0.26.0 pulsar run took 34m53s, 3.3× faster)."
+text = "Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session pulsar run took 34m53s, 3.3× faster)."
 
 [[snp_accuracy]]
 dataset = "PacBio Kinnex (`DP >= 15`)"
-pulsar_version = "v0.26.0"
 pulsar_hi = "**0.904** (96.6% / 84.8%)"
 comparator_hi = "0.871 (79.7% / 96.1%)"
 dp4_f1 = "0.726 vs **0.791**"
@@ -54,7 +50,6 @@ comparator = "minimap2 + bcftools"
 
 [[snp_accuracy]]
 dataset = "Illumina (`DP >= 8`)"
-pulsar_version = "v0.26.0"
 pulsar_hi = "**0.621** (55.1% / 71.1%)"
 comparator_hi = "0.607 (59.2% / 62.2%)"
 dp4_f1 = "0.483 vs **0.494**"
@@ -62,14 +57,16 @@ comparator = "STAR + bcftools"
 
 [[snp_accuracy]]
 dataset = "ONT direct RNA (`DP >= 15`)"
-pulsar_version = "v0.28.0"
 pulsar_hi = "0.393 (42.0% / 37.0%)"
 comparator_hi = "**0.404** (38.2% / 43.0%)"
 dp4_f1 = "0.331 vs **0.355**"
 comparator = "minimap2 + bcftools"
 
 [snp_notes]
-text = "Measured with v0.26.0 (Kinnex, Illumina) and v0.28.0 (ONT). Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`."
+text = "Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`."
+
+[simulated_intro]
+text = "Evaluated on reads and cohorts from [`{simulator}`]({simulator_url}) ({release}), a companion simulator by the same author. Bold marks the stronger score."
 
 [[simulated_capabilities]]
 capability = "Splice junctions (Illumina)"

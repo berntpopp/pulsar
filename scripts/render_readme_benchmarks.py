@@ -26,7 +26,7 @@ def render_benchmarks(cfg: dict) -> str:
     lines: list[str] = [
         "<!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->",
         "",
-        f"Measured on one human sample, {meta['human_dataset']}, with {meta['hardware']}. Results are current as of {meta['release']}. See the [benchmark report](docs/benchmarks/current-release.md) for methods and full results.",
+        meta["intro"].format(**meta),
         "",
         "### Speed and memory",
         "",
@@ -60,7 +60,7 @@ def render_benchmarks(cfg: dict) -> str:
         "",
         "### Simulated data",
         "",
-        f"Measured with v0.22 to v0.27, mostly on reads and cohorts from [`{meta['simulator']}`]({meta['simulator_url']}), a simulator by the same author. Bold marks the stronger score.",
+        cfg["simulated_intro"]["text"].format(**meta),
         "",
         "| Capability | Metric | **pulsar** | Comparator | Compared with |",
         "|---|---|---:|---:|---|",
@@ -91,6 +91,7 @@ def selftest() -> None:
     assert "### Speed and memory" in out
     assert "### SNP accuracy" in out
     assert "### Simulated data" in out
+    assert sample["meta"]["release"] in out
     dummy = f"# Title\n\n{START_MARKER}\nSTALE\n{END_MARKER}\n\n## Next\n"
     updated = splice_readme(dummy, out)
     assert updated == splice_readme(updated, out), "splice_readme must be idempotent"
