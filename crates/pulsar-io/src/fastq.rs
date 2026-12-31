@@ -624,20 +624,25 @@ fn read_raw_fastq_block(
     Ok(true)
 }
 
+/// Longest `QNAME` of SAM and BAM (`SAMv1` 1.4); `samtools` cannot read a SAM file with a longer one.
+const MAX_QNAME_LEN: usize = 254;
+
+/// The read name: up to the first blank, without `/1` or `/2`, cut to [`MAX_QNAME_LEN`] bytes.
 fn normalize_read_id_slice(raw: &[u8]) -> &[u8] {
     let ws = raw
         .iter()
         .position(u8::is_ascii_whitespace)
         .unwrap_or(raw.len());
     let token = &raw[..ws];
-    if token.len() >= 2
+    let id = if token.len() >= 2
         && token[token.len() - 2] == b'/'
         && (token[token.len() - 1] == b'1' || token[token.len() - 1] == b'2')
     {
         &token[..token.len() - 2]
     } else {
         token
-    }
+    };
+    &id[..id.len().min(MAX_QNAME_LEN)]
 }
 
 fn normalize_read_id(raw: &[u8]) -> String {
