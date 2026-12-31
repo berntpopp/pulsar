@@ -88,7 +88,7 @@ All of these are optional and are written in the same run. Without any output op
 | `--out-sj <tab>` | Short | Junctions in the format of STAR's `SJ.out.tab` |
 | `--out-ir <tsv>` | Short | Intron retention |
 | `--out-dog <tsv>` | Short | Readthrough downstream of genes |
-| `--out-vcf <vcf>` | Short | SNVs and indels of 1 to 15 bp |
+| `--out-vcf <vcf>` | Short, long | SNVs and indels of 1 to 15 bp; with `--long`, the same as `--out-phased-vcf` |
 | `--out-phased-vcf <vcf>` | Long | Phased SNVs and indels, with RNA-editing annotation |
 | `--out-asj <tsv>` | Long | Junction use per haplotype |
 | `--out-fusions <tsv>` | Short, long | [Gene fusions](#fusions) |

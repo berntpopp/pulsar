@@ -602,15 +602,25 @@ fn a_new_bam_removes_the_index_of_the_one_it_replaces() -> io::Result<()> {
     Ok(())
 }
 
-/// Gene-table options without a gene table are harmless: they warn, and the run succeeds.
+/// Options without effect in this run are harmless: they warn, and the run succeeds.
 #[test]
-fn gene_table_options_without_a_gene_table_warn() -> io::Result<()> {
+fn options_without_effect_warn() -> io::Result<()> {
     let t = Tmp::new("count_warn")?;
     small_inputs(&t)?;
     let cmd = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq -o @o.sam --library-strand reverse";
     let (code, _, err) = run(&args_in(&t, cmd))?;
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("no effect without --out-counts"), "{err}");
+    let (code, _, err) = run(&args_in(&t, "index --fasta @ref.fa --low-mem -o @r.pidx"))?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("warning"), "{err}");
+    let cmd = "align -t 1 --fasta @ref.fa --index @r.pidx --low-mem --single @r1.fq -o @o.sam";
+    let (code, _, err) = run(&args_in(&t, cmd))?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        err.contains("--low-mem has no effect with --index"),
+        "{err}"
+    );
     Ok(())
 }
 
