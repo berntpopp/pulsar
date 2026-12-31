@@ -87,6 +87,23 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Read names** in SAM output are cut to 254 bytes, as in BAM. **Blanks** inside FASTA sequence lines are ignored.
 - **`--write-bai`** is refused before alignment if a contig is longer than 536,870,912 bp.
 
+### Cohort commands: sample order and repeated tables
+
+- **Affected:** `splice-screen` and `outrider`, if the samples are not given in name order.
+- **Sample order:** samples and panel samples are now fitted in name order. Before, the automatic number of latent
+  factors, and with it p-values and calls, could change with the order of the arguments. Tables that list the samples
+  still follow the command line. `outrider` calls with equal p-values are listed in name order.
+- **Repeated tables:** the same file under two sample names is now an error, also without `--panel` or `--samplesheet`.
+- **Effect:** none for samples given in name order. In other orders, p-values change slightly, and more if the number of
+  latent factors changes: up to 1.0 (`outrider`) and 12.4 (`splice-screen`, 33 samples) in log10 on simulated cohorts.
+
+### Insert size of overlapping mates
+
+- **Affected:** the mean, standard deviation and histogram of the insert size in `--out-qc` (short reads).
+- **Reason:** if overlapping mates placed the same intron a few bases apart, it was subtracted twice, and the insert size
+  fell to 0 or far too low.
+- **Effect:** 43 of about 99,000 simulated pairs; mean 250.69 → 250.77, median unchanged.
+
 ## v0.28.0
 
 ### ONT direct RNA: base qualities in variant calling
