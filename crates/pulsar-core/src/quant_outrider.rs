@@ -356,10 +356,10 @@ fn collect_expressed_genes<S: AsRef<[GeneQuantRecord]>>(
 ) -> Vec<ExpressedGeneRow> {
     let n = cohort.len();
     let mut rows: Vec<ExpressedGeneRow> = Vec::new();
-    let mut idx_map: FxHashMap<String, usize> = FxHashMap::default();
+    let mut idx_map: FxHashMap<&str, usize> = FxHashMap::default();
     for (s, sample) in cohort.iter().enumerate() {
         for r in sample.as_ref() {
-            let gi = *idx_map.entry(r.gene_id.clone()).or_insert_with(|| {
+            let gi = *idx_map.entry(r.gene_id.as_str()).or_insert_with(|| {
                 let id = rows.len();
                 rows.push(ExpressedGeneRow {
                     gene_id: r.gene_id.clone(),
