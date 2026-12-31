@@ -239,12 +239,14 @@ fn is_bad_terminal_exon(
         .1;
     let has_ann_end = has_annotated_site(&chr.annotated_donors, junc.donor_pos)
         || has_annotated_site(&chr.annotated_acceptors, junc.acceptor_pos);
+    // Edits are no support: a chimera's adapter, aligned next to its partner, is mostly edits.
+    let support = m_bases.saturating_sub(ed);
     if canon {
         ed.saturating_mul(3) > m_bases.saturating_add(ed)
             || (m_bases < 8 && ed >= 2)
-            || (m_bases < 35 && !has_ann_end && (m_bases < 20 || ed >= 1))
+            || (support < 35 && !has_ann_end && (support < 20 || ed >= 1))
     } else {
-        m_bases < 35 || ed.saturating_mul(4) > m_bases.saturating_add(ed)
+        support < 35 || ed.saturating_mul(4) > m_bases.saturating_add(ed)
     }
 }
 

@@ -70,6 +70,14 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
   block, also across introns. They now have the exact `NM` and a `CIGAR` with introns and gaps, as primary records do.
 - **Effect on simulated reads:** all 1,426 supplementary records match an `NM` recomputed from the reference.
 
+### Long reads: unannotated end exons need 35 matching bases
+
+- **Affected:** alignments and `--out-asj` of all long-read presets.
+- **Reason:** The limit of 35 bases counted mismatches as support. Adapter bases of a chimeric molecule, aligned next to
+  its second part, could pass it and gave a false intron.
+- **Effect on 20,000 simulated reads** of a 34 kb genome: false junctions 59 → 30 (ONT cDNA), 31 → 20 (HiFi) and 21 → 19
+  (ONT direct RNA), with no true junction lost. On chr19-22, results change by less than 0.001.
+
 ### Short reads: micro-exons and `XS`
 
 - **Affected:** alignments, `--out-fraser`, `--out-sj`, `--out-exon-counts`, `--out-bedgraph` and `--out-qc`. `--out-vcf` and

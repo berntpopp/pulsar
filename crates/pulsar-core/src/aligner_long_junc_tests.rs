@@ -441,3 +441,41 @@ fn replacement_that_trims_the_first_exon_keeps_the_scan_in_bounds() {
     assert_eq!(spans, [(1500, 1546), (3000, 3100), (4000, 4100)]);
     assert_eq!((aln.nm, aln.junctions.len()), (0, 2));
 }
+
+/// 40 aligned bases with 7 mismatches are 33 supporting ones: clipped like a 33-bp end exon.
+#[test]
+fn mismatches_do_not_support_an_unannotated_end_exon() {
+    let mut g = synth_ref(0x0802_0002, 8_000);
+    g[1100..1102].copy_from_slice(b"GT");
+    g[5998..6000].copy_from_slice(b"AG");
+    let clean = [&g[1000..1100], &g[6000..6040]].concat();
+    let mut noisy = clean.clone();
+    for b in &mut noisy[100..107] {
+        *b = if *b == b'A' { b'C' } else { b'A' };
+    }
+    let chr = IndexedChrom {
+        ref_seq: g,
+        ..IndexedChrom::default()
+    };
+    let ops = [(100, CIGAR_OP_M), (4_900, CIGAR_OP_N), (40, CIGAR_OP_M)];
+    for (read, dropped) in [(&noisy, true), (&clean, false)] {
+        let mut aln = LongReadAlignment {
+            q_end: 140,
+            spans: vec![
+                AlignedSpan::new(1000, 1100, 100),
+                AlignedSpan::new(6000, 6040, 40),
+            ],
+            junctions: vec![CandidateJunction::new(
+                1100,
+                6000,
+                100,
+                40,
+                SpliceStrand::Forward,
+            )],
+            cigar: ops.iter().map(|&(l, o)| encode_cigar_op(l, o)).collect(),
+            ..LongReadAlignment::default()
+        };
+        let got = drop_unsupported_terminal_exons(&chr, read, &mut aln);
+        assert_eq!(got, dropped);
+    }
+}
