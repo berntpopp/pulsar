@@ -73,6 +73,14 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
   micro-exon reads: 0 → 1,121 of 1,260.
 - **`XS`** comes from the first junction with a known strand, so it is no longer missing if the first junction has none.
 
+### Short reads: false SNVs inside a homozygous deletion
+
+- **Affected:** `--out-vcf`.
+- **Reason:** Reads that end just past a deletion can show mismatches on the deleted bases. Such a read end is no longer
+  evidence for an SNV on a base that a `1/1` deletion removes. In repeats, this holds only if every placement of the gap
+  removes the base. SNVs from `--vcf` stay.
+- **Effect on simulated reads** with dense indels: false `PASS` SNVs 338 → 241, with no true call lost.
+
 ### Inputs and `outrider`
 
 - **`outrider`** adds up the rows of a `gene_id` found on two contigs. Before, it used only the last row.
