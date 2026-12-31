@@ -34,7 +34,8 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Alignment ends:** an alignment no longer starts or ends in a gap, and an end exon without an aligned base is removed
   with its junction.
 - **Poly(A) tails:** seeds inside the clipped tail no longer place a read. More ONT cDNA reads are unmapped as a result
-  (285 → 2,361 of 150,000 simulated reads), with no loss of correct placements.
+  (285 → 2,361 of 150,000 simulated reads), with no loss of correct placements. Reads with fewer than 16 bases besides the
+  tail are unmapped.
 - **Effect on HG001** (150,000 ONT direct RNA reads, held out): annotated junctions 370,733 → 382,094, unannotated ones
   9,943 → 5,901, alignments ending in a gap 724 → 0.
 - **Effect on simulated ONT cDNA reads:** junction F1 0.953 → 0.967.

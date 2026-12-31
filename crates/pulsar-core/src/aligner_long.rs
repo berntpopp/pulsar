@@ -191,6 +191,9 @@ pub(crate) fn align_long_read_core(
     }
     let norm = orient_seq(seq, false);
     let seq = norm.as_ref();
+    if is_all_tail(seq) {
+        return None;
+    }
     let mut hits = collect_long_seed_hits(index, seq, None, seq.len());
     collect_rescued_seed_hits(index, seq, &mut hits);
     drop_poly_tail_hits(&mut hits, 0, seq);
@@ -258,6 +261,14 @@ fn best_from_hits(
     (best, second_score, span)
 }
 
+/// Whether the read is a poly(A/T) tail with fewer than 16 other bases, which [`poly_tail_bounds`]
+/// does not clip: it aligned to a genomic poly(A) run with `MAPQ` 60.
+fn is_all_tail(seq: &[u8]) -> bool {
+    let ta = seq.iter().rev().take_while(|&&b| b == b'A').count();
+    let tail = ta.max(seq.iter().take_while(|&&b| b == b'T').count());
+    tail >= SYNCMER_K && tail + 16 > seq.len()
+}
+
 /// Drop the hits from index `from` on that hold fewer than [`MIN_NON_TAIL_SEED`] bases outside
 /// the read's poly(A/T) tail: the tail is clipped, so such a seed placed a read at a genomic poly(A)
 /// run without one aligned base (`134S23D26S`).
@@ -275,7 +286,10 @@ fn drop_poly_tail_hits(hits: &mut Vec<OrientedSeedHit>, from: usize, seq: &[u8])
         } else {
             r
         };
-        i <= from || (lo + len).min(re).saturating_sub(lo.max(r0)) >= MIN_NON_TAIL_SEED
+        // A transcript-window anchor starts where its exon does, not where its seed does.
+        i <= from
+            || h.anchor.is_vwin
+            || (lo + len).min(re).saturating_sub(lo.max(r0)) >= MIN_NON_TAIL_SEED
     });
 }
 

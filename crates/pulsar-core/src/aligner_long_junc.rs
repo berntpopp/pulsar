@@ -327,6 +327,9 @@ fn replace_diverged_internal_exons(
     }
     let mut changed = false;
     for k in 1..n - 1 {
+        if k + 1 >= aln.spans.len() {
+            break; // a replacement can trim a terminal exon away
+        }
         let sp = aln.spans[k];
         let ex_len = sp.end.saturating_sub(sp.start);
         let (jl, jr) = (aln.junctions[k - 1], aln.junctions[k]);

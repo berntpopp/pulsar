@@ -401,3 +401,43 @@ fn id08_guarded_under_35bp_terminal_clip() {
         &mut mk_aln(24)
     ));
 }
+
+/// A replacement exon that also explains the bases of a tiny first exon leaves that exon without an
+/// aligned base: it is trimmed, and the scan must go on with the shorter span list.
+#[test]
+fn replacement_that_trims_the_first_exon_keeps_the_scan_in_bounds() {
+    let mut g = synth_ref(0x0410_0003, 5_000);
+    // Annotated exon 1500..1546 = the read's first 6 bases + the diverged copy 2000..2040.
+    let read = [&g[1500..1546], &g[3000..3100], &g[4000..4100]].concat();
+    g.copy_within(1506..1546, 2000);
+    g.copy_within(1500..1506, 1000);
+    g[1000] = if g[1000] == b'A' { b'C' } else { b'A' };
+    let st = SpliceStrand::Forward;
+    let chr = IndexedChrom {
+        ref_seq: g,
+        annotated_donors: vec![(1006, 1500, st), (1546, 3000, st)],
+        annotated_acceptors: vec![(1500, 1006, st), (3000, 1546, st)],
+        ..IndexedChrom::default()
+    };
+    let (sp, jc) = (AlignedSpan::new, CandidateJunction::new);
+    let mut aln = LongReadAlignment {
+        spans: vec![
+            sp(1000, 1006, 6),
+            sp(2000, 2040, 40),
+            sp(3000, 3100, 100),
+            sp(4000, 4100, 100),
+        ],
+        junctions: vec![
+            jc(1006, 2000, 6, 40, st),
+            jc(2040, 3000, 40, 100, st),
+            jc(3100, 4000, 100, 100, st),
+        ],
+        q_end: u32::try_from(read.len()).unwrap_or(0),
+        ..Default::default()
+    };
+    populate_long_alignment_cigar(&chr.ref_seq, &read, &mut aln);
+    snap_junctions_to_annotation(&chr, &read, &mut aln);
+    let spans: Vec<_> = aln.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(spans, [(1500, 1546), (3000, 3100), (4000, 4100)]);
+    assert_eq!((aln.nm, aln.junctions.len()), (0, 2));
+}
