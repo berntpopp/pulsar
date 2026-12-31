@@ -105,6 +105,16 @@ fn parse_samplesheet_str(text: &str, sheet: &Path) -> Result<(SampleList, Sample
     Ok((cases, panel))
 }
 
+/// Sort by name, so that no result depends on the order the samples were given in; returns the given
+/// position of each sorted sample.
+pub(crate) fn sort_by_name(samples: &mut SampleList) -> Vec<usize> {
+    let mut given: Vec<_> = std::mem::take(samples).into_iter().enumerate().collect();
+    given.sort_by(|a, b| a.1.0.cmp(&b.1.0));
+    let rank;
+    (rank, *samples) = given.into_iter().unzip();
+    rank
+}
+
 /// Reject duplicate input paths across reported and panel samples.
 pub(crate) fn check_unique_paths<'a>(
     samples: impl IntoIterator<Item = &'a (String, PathBuf)>,

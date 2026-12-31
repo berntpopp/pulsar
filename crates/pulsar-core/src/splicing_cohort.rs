@@ -504,7 +504,7 @@ pub(crate) fn screen_cohort_rows(
         return (0, 0, Vec::new());
     }
     let screen = CohortScreen::new(cohort_rows, cfg);
-    let (tested, cells) = screen.cells(0..cohort_rows.len(), keep_p, |c| *c);
+    let (tested, cells) = screen.cells(|_| true, keep_p, |c| *c);
     (screen.csr.junctions.keys.len(), tested, cells)
 }
 
@@ -556,12 +556,12 @@ impl<'a> CohortScreen<'a> {
         out
     }
 
-    /// `map` of each unsorted cell of the samples in `samples` with `p <= keep_p`, and how many
+    /// `map` of each unsorted cell of the samples selected by `samples` with `p <= keep_p`, and how many
     /// of their cells were tested; a cell's values do not depend on how the samples are batched.
     #[must_use]
     pub fn cells<T: Send>(
         &self,
-        samples: std::ops::Range<usize>,
+        samples: impl Fn(usize) -> bool + Sync,
         keep_p: f64,
         map: impl Fn(&Fraser2CohortOutlier) -> T + Sync,
     ) -> (usize, Vec<T>) {
@@ -595,7 +595,7 @@ fn cell_z(delta: f64, mu: f64, denom: u32, rho: f64) -> f64 {
 fn eval_junction_obs(
     obs: &[(usize, Fraser2JaccardRow, u32)],
     j_sum: f64,
-    (cfg, basis, samples): (&Fraser2OutlierConfig, &[Vec<f64>], &std::ops::Range<usize>),
+    (cfg, basis, samples): (&Fraser2OutlierConfig, &[Vec<f64>], impl Fn(usize) -> bool),
     keep_p: f64,
     candidates: &mut Vec<Fraser2CohortOutlier>,
 ) -> usize {
@@ -607,7 +607,7 @@ fn eval_junction_obs(
         (!basis.is_empty() && obs.len() >= 4).then(|| JunctionSvdStats::build(obs, basis));
     let (mut tested_cnt, mut cached_rho) = (0usize, None);
     for (pos, &(sample_idx, row, total_denom)) in obs.iter().enumerate() {
-        if !samples.contains(&sample_idx) {
+        if !samples(sample_idx) {
             continue;
         }
         tested_cnt += 1;
@@ -654,7 +654,7 @@ fn eval_junction_obs(
 fn eval_key_chunk(
     screen: &CohortScreen<'_>,
     k_range: std::ops::Range<usize>,
-    samples: &std::ops::Range<usize>,
+    samples: &impl Fn(usize) -> bool,
     keep_p: f64,
 ) -> (usize, Vec<Fraser2CohortOutlier>) {
     let (mut tested_cnt, mut candidates, mut obs) =
@@ -663,7 +663,7 @@ fn eval_key_chunk(
         let at = (screen.rows, &screen.csr);
         let j_sum =
             collect_active_samples_for_junction(at, k_idx, &screen.cfg, (0, usize::MAX), &mut obs);
-        if obs.len() >= 3 && obs.iter().any(|o| samples.contains(&o.0)) {
+        if obs.len() >= 3 && obs.iter().any(|o| samples(o.0)) {
             let ctx = (&screen.cfg, screen.basis.as_slice(), samples);
             tested_cnt += eval_junction_obs(&obs, j_sum, ctx, keep_p, &mut candidates);
         }

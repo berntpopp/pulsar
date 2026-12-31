@@ -508,10 +508,15 @@ fn min_coverage_zero_and_multibatch_streaming_stay_finite_and_exact() {
     let prep = prepare_bb_ae(&rows, &cfg_zero, &ae, 20);
     let mut seen_samples = Vec::new();
     let streamed = prep
-        .stream_samples::<core::convert::Infallible>(&cfg_zero, ae.fdr_method, |s, _| {
-            seen_samples.push(s);
-            Ok(())
-        })
+        .stream_samples::<core::convert::Infallible>(
+            &cfg_zero,
+            ae.fdr_method,
+            &(0..20).collect::<Vec<_>>(),
+            |s, _| {
+                seen_samples.push(s);
+                Ok(())
+            },
+        )
         .unwrap_or(0);
     assert_eq!(streamed, res.cells.len());
     assert!(seen_samples.windows(2).all(|w| w[0] < w[1]));

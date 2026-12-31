@@ -31,14 +31,17 @@ pub(crate) mod protocol;
 pub(crate) mod samplesheet;
 
 use protocol::{check_cohort_protocols, detect_table_protocol};
-use samplesheet::{check_unique_paths, load_samplesheet, parse_sample_spec};
+use samplesheet::{check_unique_paths, load_samplesheet, parse_sample_spec, sort_by_name};
 
 /// Parsed `pulsar outrider` arguments.
 pub(crate) struct OutriderArgs {
-    /// Cohort samples: cases first (`0..n_cases`), then optional `--panel` controls (`n_cases..`).
+    /// Cohort samples: cases first (`0..n_cases`), then optional `--panel` controls (`n_cases..`),
+    /// each sorted by name.
     pub(crate) samples: Vec<(String, PathBuf)>,
     /// Number of reported case samples (`<= samples.len()`, always `>= 1`).
     pub(crate) n_cases: usize,
+    /// Position of each case on the command line.
+    pub(crate) rank: Vec<usize>,
     pub(crate) out: PathBuf,
     pub(crate) cfg: OutriderConfig,
     /// `--all`: emit every tested `(sample, gene)` cell for cases without FDR or `|log2_fc|` cuts.
@@ -136,13 +139,10 @@ fn append_sheet(
 
 fn check_outrider_sheets(
     samples: &[(String, PathBuf)],
-    n_cases: usize,
     sheets: &[PathBuf],
     out: &Path,
 ) -> Result<(), CliError> {
-    if !sheets.is_empty() || n_cases < samples.len() {
-        check_unique_paths(samples)?;
-    }
+    check_unique_paths(samples)?;
     if sheets.is_empty() {
         return Ok(());
     }
@@ -183,9 +183,11 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
         )));
     }
     let n_cases = cases.len();
+    let rank = sort_by_name(&mut cases);
+    sort_by_name(&mut panel);
     let mut samples = cases;
     samples.extend(panel);
-    check_outrider_sheets(&samples, n_cases, &ov.sheets, &out)?;
+    check_outrider_sheets(&samples, &ov.sheets, &out)?;
     let min_samples = resolve_outrider_cfg(
         &samples,
         &ov.configs,
@@ -196,6 +198,7 @@ pub(crate) fn parse_outrider_args(args: &[String]) -> Result<OutriderArgs, CliEr
     Ok(OutriderArgs {
         samples,
         n_cases,
+        rank,
         out,
         cfg,
         all,
@@ -367,7 +370,8 @@ fn load_cohort(a: &OutriderArgs) -> Result<Vec<Vec<GeneQuantRecord>>, CliError> 
 
 /// `<out>.aberrant.tsv`: failed case samples (`calls = removed`), dysregulated probands in panel
 /// mode (`MANY_OUTLIERS_KEPT`, `calls = kept`), and cases standing apart (`kept`), by sample.
-fn aberrant_table(names: &[(String, PathBuf)], n_cases: usize, screen: &OutriderScreen) -> String {
+fn aberrant_table(a: &OutriderArgs, screen: &OutriderScreen) -> String {
+    let n_cases = a.n_cases;
     let mut rows: Vec<(usize, &str)> = (screen.aberrant.iter())
         .filter(|&&s| s < n_cases)
         .map(|&s| {
@@ -396,13 +400,13 @@ fn aberrant_table(names: &[(String, PathBuf)], n_cases: usize, screen: &Outrider
         .flatten()
         .filter(|&&s| s < n_cases);
     rows.extend(apart.map(|&s| (s, "STANDS_APART\tkept")));
-    rows.sort_unstable();
+    rows.sort_unstable_by_key(|&(s, state)| (a.rank[s], state));
     let mut out = String::from("sample\treason\tcalls\n");
     for (s, state) in rows {
         let _ = writeln!(
             out,
             "{}\t{state}",
-            names.get(s).map_or("?", |x| x.0.as_str())
+            a.samples.get(s).map_or("?", |x| x.0.as_str())
         );
     }
     out
@@ -506,7 +510,7 @@ pub(crate) fn execute_outrider(a: &OutriderArgs) -> Result<(), CliError> {
     stream_calls_table(a, &screen)?;
     warn_aberrant(a, &screen);
     if let Some(path) = extra_table(&a.out, ".aberrant.tsv") {
-        write_table(&path, aberrant_table(&a.samples, a.n_cases, &screen))?;
+        write_table(&path, aberrant_table(a, &screen))?;
     }
     // The latent dimension used (`<out>.latent_q.tsv`; `--latent-q <q>` reproduces the run).
     if let Some(line) = q_line

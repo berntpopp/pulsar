@@ -26,8 +26,17 @@ pub(super) struct ScreenOut<'a, 'b, 'g> {
 /// Row formatting context shared by the default and `--all` writers.
 pub(super) struct RowFmt<'a> {
     pub(super) samples: &'a [(String, PathBuf)],
+    /// Output position of each sample.
+    pub(super) rank: &'a [usize],
     pub(super) chroms: &'a [String],
     pub(super) padj: bool,
+}
+
+/// Sample indices in output order.
+pub(super) fn output_order(rank: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rank.len()).collect();
+    order.sort_by_key(|&s| rank[s]);
+    order
 }
 
 impl RowFmt<'_> {
@@ -141,17 +150,18 @@ pub(super) fn write_all(
     batch: usize,
 ) -> io::Result<()> {
     let screen = CohortScreen::new(cohort, cfg);
-    let (tested, p_vals) = screen.cells(0..cohort.len(), cfg.max_fdr, |c| c.p_value);
+    let (tested, p_vals) = screen.cells(|_| true, cfg.max_fdr, |c| c.p_value);
     let m = tested.max(p_vals.len());
     let bh = BhPadj::new(p_vals, m);
-    let n_reported = out.fmt.samples.len();
-    for lo in (0..n_reported).step_by(batch) {
-        let samples = lo..(lo + batch).min(n_reported);
-        let mut cells = screen.cells(samples, cfg.max_fdr, AllCell::new).1;
+    let rank = out.fmt.rank;
+    for samples in output_order(rank).chunks(batch) {
+        let mut cells = screen
+            .cells(|s| samples.contains(&s), cfg.max_fdr, AllCell::new)
+            .1;
         // (sample, key) is unique, so the unstable sort is deterministic
         cells.par_sort_unstable_by(|a, b| {
-            a.sample
-                .cmp(&b.sample)
+            rank[a.sample as usize]
+                .cmp(&rank[b.sample as usize])
                 .then(a.p.total_cmp(&b.p))
                 .then(a.key.cmp(&b.key))
         });

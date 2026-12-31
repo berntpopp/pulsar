@@ -555,3 +555,35 @@ fn cli_splice_screen_marks_failed_libraries_that_the_model_adapts_to() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// Other sample orders give the same rows per sample, in the order the samples were given in.
+#[test]
+fn cli_splice_screen_does_not_depend_on_the_sample_order() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_splice_order_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let specs = write_noisy_cohort(&tmp, 30, 60);
+    let out = tmp.join("o.tsv").display().to_string();
+    for null in ["bb-ae", "loo-bb"] {
+        let run = |specs: &[&String]| {
+            let o = Command::new(env!("CARGO_BIN_EXE_pulsar"))
+                .args(["splice-screen", "--null", null, "--all", "-o", &out])
+                .args(specs)
+                .output();
+            assert!(o.is_ok_and(|o| o.status.success()));
+            [&out, &format!("{out}.samples.tsv")]
+                .map(|p| fs::read_to_string(p).unwrap_or_default())
+                .map(|t| t.lines().skip(1).map(str::to_owned).collect::<Vec<_>>())
+        };
+        let (sorted, reversed) = (
+            run(&specs.iter().collect::<Vec<_>>()),
+            run(&specs.iter().rev().collect::<Vec<_>>()),
+        );
+        for (mut want, got) in sorted.into_iter().zip(reversed) {
+            let sample = |l: &String| std::cmp::Reverse(l[..4].to_owned());
+            assert!(want.len() >= 30);
+            want.sort_by_key(sample);
+            assert!(want == got, "{null}");
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

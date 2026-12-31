@@ -141,36 +141,40 @@ impl PreparedBbAe<'_> {
         self.fit.as_ref().map(|f| f.latent.as_slice())
     }
 
-    /// Evaluate and FDR-adjust the reported samples in small batches, calling
-    /// `on_sample(sample_idx, cells)` in ascending `sample_idx` order. Returns total tested cells.
+    /// Evaluate and FDR-adjust the samples `order` in small batches, calling
+    /// `on_sample(sample_idx, cells)` in that order. Returns total tested cells.
     pub fn stream_samples<E>(
         &self,
         cfg: &Fraser2OutlierConfig,
         method: FdrMethod,
+        order: &[usize],
         mut on_sample: impl FnMut(usize, &[Fraser2CohortOutlier]) -> Result<(), E>,
     ) -> Result<usize, E> {
         let Some(fit) = &self.fit else {
             return Ok(0);
         };
         let mut total = 0usize;
-        for s_lo in (0..self.n_reported).step_by(BB_AE_SAMPLE_BATCH) {
-            let s_hi = (s_lo + BB_AE_SAMPLE_BATCH).min(self.n_reported);
-            let mut batch = self.test_cells_range(fit, cfg, (s_lo, s_hi));
-            adjust_per_sample(&mut batch, method);
-            total += batch.len();
-            for block in batch.chunk_by(|a, b| a.sample_idx == b.sample_idx) {
-                on_sample(block[0].sample_idx, block)?;
+        for batch in order.chunks(BB_AE_SAMPLE_BATCH) {
+            let mut cells = self.test_cells(fit, cfg, batch);
+            adjust_per_sample(&mut cells, method);
+            total += cells.len();
+            for &s in batch {
+                let lo = cells.partition_point(|c| c.sample_idx < s);
+                let hi = cells.partition_point(|c| c.sample_idx <= s);
+                if lo < hi {
+                    on_sample(s, &cells[lo..hi])?;
+                }
             }
         }
         Ok(total)
     }
 
-    /// Tested cells (`n >= min_coverage.max(1)`) of the reported samples in `range`.
-    fn test_cells_range(
+    /// Tested cells (`n >= min_coverage.max(1)`) of `samples`.
+    fn test_cells(
         &self,
         fit: &BbAeFit,
         cfg: &Fraser2OutlierConfig,
-        range: (usize, usize),
+        samples: &[usize],
     ) -> Vec<Fraser2CohortOutlier> {
         let guarded = Fraser2OutlierConfig {
             min_coverage: cfg.min_coverage.max(1),
@@ -178,15 +182,12 @@ impl PreparedBbAe<'_> {
         };
         (self.keys.par_iter().zip(&self.held_out).enumerate())
             .flat_map_iter(|(i, (&idx, held))| {
-                let mut obs = Vec::new();
-                collect_active_samples_for_junction(
-                    (self.rows, &self.csr),
-                    idx,
-                    &guarded,
-                    range,
-                    &mut obs,
-                );
-                obs.into_iter().map(move |(s, row, total_denom)| {
+                let (at, mut obs, mut cells) = ((self.rows, &self.csr), Vec::new(), Vec::new());
+                for &s in samples {
+                    collect_active_samples_for_junction(at, idx, &guarded, (s, s + 1), &mut obs);
+                    cells.append(&mut obs);
+                }
+                cells.into_iter().map(move |(s, row, total_denom)| {
                     let model = held.binary_search_by_key(&s, |h| h.sample).map_or_else(
                         |_| {
                             let (mu, rho) = (fit.mu(i, s), fit.rho[i]);
@@ -319,8 +320,8 @@ pub fn screen_bb_ae(
     n_reported: usize,
 ) -> SpliceAeResult {
     let prep = prepare_bb_ae(rows, cfg, ae, n_reported);
-    let mut cells = Vec::new();
-    let _ = prep.stream_samples::<core::convert::Infallible>(cfg, ae.fdr_method, |_, s| {
+    let (mut cells, order) = (Vec::new(), (0..prep.n_reported).collect::<Vec<_>>());
+    let _ = prep.stream_samples::<core::convert::Infallible>(cfg, ae.fdr_method, &order, |_, s| {
         cells.extend_from_slice(s);
         Ok(())
     });

@@ -14,6 +14,7 @@ use pulsar_core::splicing_gene::{Fraser2GeneOutlier, GeneAggregator, build_chrom
 use pulsar_io::gtf::{TranscriptModel, read_gtf_transcripts, to_quant_transcripts};
 
 use super::Mode;
+use super::write::output_order;
 use crate::CliError;
 
 /// Read GTF transcript models early (before cohort loading/fitting).
@@ -157,19 +158,18 @@ impl<'a> GeneCollector<'a> {
     }
 }
 
-/// Stream all tested cells of `0..n_reported` from a prepared `loo-bb` screen into `gene`.
+/// Stream all tested cells of the samples in output order from a prepared `loo-bb` screen into `gene`.
 pub(super) fn collect_loo_genes(
     screen: &CohortScreen<'_>,
-    n_reported: usize,
+    rank: &[usize],
     batch: usize,
     gene: &mut GeneCollector<'_>,
 ) {
-    for lo in (0..n_reported).step_by(batch) {
-        let hi = (lo + batch).min(n_reported);
-        let mut cells = screen.cells(lo..hi, 1.0, |c| *c).1;
+    for samples in output_order(rank).chunks(batch) {
+        let mut cells = screen.cells(|s| samples.contains(&s), 1.0, |c| *c).1;
         cells.par_sort_unstable_by(|a, b| {
-            a.sample_idx
-                .cmp(&b.sample_idx)
+            rank[a.sample_idx]
+                .cmp(&rank[b.sample_idx])
                 .then(a.p_value.total_cmp(&b.p_value))
                 .then(a.row.key.cmp(&b.row.key))
         });
