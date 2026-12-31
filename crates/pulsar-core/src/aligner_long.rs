@@ -20,6 +20,7 @@ use crate::aligner_long_junc::{
     drop_unsupported_internal_exons, drop_unsupported_terminal_exons, snap_junctions_to_annotation,
 };
 use crate::aligner_long_locus::chain_top_loci;
+use crate::aligner_long_rescue::rescue_clipped_ends;
 use crate::aligner_long_summary::summarize_long_alignments;
 use crate::config::PulsarPreset;
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
@@ -351,6 +352,7 @@ fn finalize_best_long_cand(
         if drop_unsupported_terminal_exons(chr, oriented, win) {
             populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
         }
+        rescue_clipped_ends(chr, oriented, win);
     } else {
         populate_long_nm_fast(&chr.ref_seq, oriented, win);
     }

@@ -33,6 +33,10 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
   were reported as exon skipping.
 - **Alignment ends:** an alignment no longer starts or ends in a gap, and an end exon without an aligned base is removed
   with its junction.
+- **Clipped end exons** are searched again behind annotated introns, with gaps allowed. Noisy ends often have no exact
+  15-base match, so the read lost its last exon. On 150,000 simulated ONT cDNA reads, reads without an end exon fell from
+  8,270 to 4,691 and junction F1 rose from 0.967 to 0.973 (held-out seed: 0.964 to 0.971). HiFi did not change, and ONT
+  direct RNA gained less than 0.001.
 - **Poly(A) tails:** seeds inside the clipped tail no longer place a read. More ONT cDNA reads are unmapped as a result
   (285 → 2,361 of 150,000 simulated reads), with no loss of correct placements. Reads with fewer than 16 bases besides the
   tail are unmapped.
