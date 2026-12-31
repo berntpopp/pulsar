@@ -10,7 +10,7 @@ measured on simulated data unless a human sample (HG001 or HG002) is named. `DP`
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
-- [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
+- [Unreleased](#unreleased) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
 
 ## Differences from other tools
 
@@ -21,6 +21,55 @@ junctions require exact positions.
 | `minimap2` | Long-read alignment uses the SNP alleles from `--vcf`, and variants are called and phased in the same run |
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
+
+## Unreleased
+
+Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
+
+### Long reads: junctions, exons and alignment ends
+
+- **Affected:** alignments, `--out-asj`, `--out-fusions` and `--out-phased-vcf` of all long-read presets.
+- **Annotated middle exons** are also scored without an exact 15-base match, which noisy reads often lack. Before, they
+  were reported as exon skipping.
+- **Alignment ends:** an alignment no longer starts or ends in a gap, and an end exon without an aligned base is removed
+  with its junction.
+- **Poly(A) tails:** seeds inside the clipped tail no longer place a read. More ONT cDNA reads are unmapped as a result
+  (285 → 2,361 of 150,000 simulated reads), with no loss of correct placements.
+- **Effect on HG001** (150,000 ONT direct RNA reads, held out): annotated junctions 370,733 → 382,094, unannotated ones
+  9,943 → 5,901, alignments ending in a gap 724 → 0.
+- **Effect on simulated ONT cDNA reads:** junction F1 0.953 → 0.967.
+
+### Long reads: `MAPQ` in tandem gene copies
+
+- **Affected:** `MAPQ`, `NH` and gene counts of long reads.
+- **Reason:** A second copy within 250 kb was never compared, so equal copies got `MAPQ` 60. They now get `MAPQ` 0.
+- **Effect on simulated reads:** wrong placements with `MAPQ` 60 fell from 318 to 62 (ONT cDNA) and 287 to 69 (ONT direct
+  RNA). Counts in tandem gene families change, because tied reads are now multi-mapped.
+
+### Long reads: variant calls
+
+- **Affected:** `--out-phased-vcf`; the first item also changes `CIGAR` strings.
+- **Split gaps** within 16 bases are joined if that adds no mismatch, so one indel is no longer split and lost.
+- **Reads that skip a whole gene** no longer count as a second allele of its variants.
+- **SNVs explained by an indel** on the same haplotype are removed.
+- **Effect on HG002 Kinnex** (500,000 reads, `DP >= 4`): true SNVs 11,121 → 11,172, false SNVs 387 → 342, true indels
+  946 → 983, false indels 258 → 258.
+- **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333, with 28 more true and 20 more
+  false SNVs.
+
+### Short reads: micro-exons and `XS`
+
+- **Affected:** alignments, `--out-fraser`, `--out-sj`, `--out-exon-counts`, `--out-bedgraph` and `--out-qc`. `--out-vcf` and
+  `--out-counts` did not change on 1 million HG002 pairs.
+- **Micro-exons** next to a novel junction are aligned as exons, not written as insertions. Exact alignments of simulated
+  micro-exon reads: 0 → 1,121 of 1,260.
+- **`XS`** comes from the first junction with a known strand, so it is no longer missing if the first junction has none.
+
+### Inputs and `outrider`
+
+- **`outrider`** adds up the rows of a `gene_id` found on two contigs. Before, it used only the last row.
+- **Read names** in SAM output are cut to 254 bytes, as in BAM. **Blanks** inside FASTA sequence lines are ignored.
+- **`--write-bai`** is refused before alignment if a contig is longer than 536,870,912 bp.
 
 ## v0.28.0
 
