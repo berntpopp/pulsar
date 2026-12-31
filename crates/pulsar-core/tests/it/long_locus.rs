@@ -355,3 +355,28 @@ fn large_gene_with_diverged_short_exon_copies_prefers_annotated_exon() {
         "too many false junctions on diverged exon copies: {false_j}"
     );
 }
+
+/// Two identical gene copies are a tie at any distance: a copy inside the winner's own locus window
+/// (half the maximum intron, 250 kb) was not compared, and the read got `MAPQ` 60.
+#[test]
+fn identical_copy_inside_the_locus_window_gives_mapq_zero() {
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let base = dna(&mut rng, 450_000);
+    let gene = dna(&mut rng, 1_200);
+    let index_with = |copies: &[usize]| {
+        let mut genome = base.clone();
+        for &p in copies {
+            genome[p..p + gene.len()].copy_from_slice(&gene);
+        }
+        idx(&genome, &[], SpliceStrand::Forward)
+    };
+    let read = noisy(&mut rng, &gene, 10);
+    let call = |copies: &[usize]| {
+        align_long_read(&index_with(copies), &read, &AlignConfig::default())
+            .map(|a| (a.mapq, a.num_hits))
+    };
+    assert_eq!(call(&[30_000]), Some((60, 1)));
+    for second in [35_000, 130_000, 400_000] {
+        assert_eq!(call(&[30_000, second]), Some((0, 2)), "{second}");
+    }
+}
