@@ -54,8 +54,8 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **SNVs explained by an indel** on the same haplotype are removed.
 - **Effect on HG002 Kinnex** (5.00 million reads, `DP >= 4`): true SNVs 100,979 → 104,205, false SNVs 8,392 → 6,104, true
   indels 8,223 → 9,825, false indels 2,884 → 2,930.
-- **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333, with 28 more true and 20 more
-  false SNVs.
+- **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333 (0.332 for the same
+  number of known SNVs), with 28 more true and 20 more false SNVs.
 
 ### Short reads: micro-exons and `XS`
 

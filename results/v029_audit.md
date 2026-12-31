@@ -22,7 +22,7 @@ and the fixed build were measured in separate jobs. Peak memory did not change.
 
 | Data | Baseline | Speed only | Speed and fixes |
 | --- | ---: | ---: | ---: |
-| Illumina, full | 15,019 | 13,191 (-12%) | not measured |
+| Illumina, full | 15,019 | 13,191 (-12%) | 13,285 (-12%) |
 | Kinnex, full | 4,249 | 3,407 (-20%) | 3,503 (-18%) |
 | ONT direct RNA, full | 3,594 | 3,405 (-5%) | 3,484 (-3%) |
 | Illumina, 1M pairs | 155.7 | 138.4 (-11%) | 138.9 (-11%) |
@@ -33,7 +33,9 @@ and the fixed build were measured in separate jobs. Peak memory did not change.
 ## Variant calls against GIAB (`DP >= 4`)
 
 Scored with `hap.py` for the speed-only build and `7774d35`, whose alignments, `--out-asj`, fusions and variant calls are
-identical to `f164b17` on the subsets. TP: true calls. FP: false calls.
+identical to `f164b17` on the subsets. TP: true calls. FP: false calls. Each build is scored where its own depth is at
+least 4, so the known SNVs differ: 18,172 → 18,054 (ONT 7.01M) and 2,809 → 2,796 (HG001). With the baseline's number, the
+fixed build's F1 would be 0.3320 and 0.2855.
 
 | Data | SNV TP | SNV FP | SNV F1 | Indel TP | Indel FP |
 | --- | --- | --- | --- | --- | --- |
@@ -56,6 +58,19 @@ Real reads have no known true junctions, and one fix prefers annotated exons, so
 Simulated reads with 10% of transcripts hidden from the aligner show fewer false (583 → 370) and fewer missed (1,092 → 815)
 ONT cDNA junctions.
 
+## Simulated reads
+
+150,000 reads per platform from GRCh38 chr19-22 (GENCODE v46, 10% of transcripts hidden from the aligner), baseline against
+the fixes of the row. The `MAPQ` row was not repeated with a second seed.
+
+| Measure | Fixes | Before | After |
+| --- | --- | ---: | ---: |
+| ONT cDNA junction F1 | poly(A) seeds, middle exons, alignment ends | 0.953 | 0.967 |
+| ONT cDNA unmapped reads | poly(A) seeds, middle exons, alignment ends | 285 | 2,361 |
+| ONT cDNA correct placements | poly(A) seeds, middle exons, alignment ends | 119,955 | 120,693 |
+| Wrong locus with `MAPQ` 60, ONT cDNA / direct RNA | tandem copies | 318 / 287 | 62 / 69 |
+| Short reads: exact alignments of 1,260 micro-exon reads | micro-exons (separate synthetic set) | 0 | 1,121 |
+
 ## Commands
 
 ```bash
@@ -68,6 +83,6 @@ scripts/golden_gate.sh && scripts/check.sh full
 
 ## Not checked
 
-- Short-read fixes against STAR, and the fixed build on full Illumina data.
+- Short-read fixes against STAR.
 - Real expression and splicing cohorts.
 - AMD and ARM processors on the cluster.
