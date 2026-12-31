@@ -110,6 +110,8 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
   evidence for an SNV on a base that a `1/1` deletion removes. In repeats, this holds only if every placement of the gap
   removes the base. SNVs from `--vcf` stay.
 - **Effect on simulated reads** with dense indels: false `PASS` SNVs 338 → 241, with no true call lost.
+- **Effect on HG002** (107.4 million pairs): 9 `PASS` calls of 367,858 records are gone. None is in the GIAB truth set, and 8
+  lie in its high-confidence regions.
 
 ### Inputs and `outrider`
 
