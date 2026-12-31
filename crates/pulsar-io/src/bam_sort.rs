@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use pulsar_core::index::rayon::prelude::*;
 
-use crate::bai::{BaiBuilder, RecSpan};
+use crate::bai::{BaiBuilder, RecSpan, finish_index};
 use crate::bam_merge::{Group, merge_runs_typed};
 use crate::bam_write::{
     BamScratch, BgzfPacker, MatePair, StreamingBamWriter, chunk_records, encode_bam_record,
@@ -142,10 +142,10 @@ impl SortingBamWriter {
                 },
             )?;
         }
+        let existed = self.bam_path.is_file();
         let digest = self.out.finish()?.finish()?;
-        if let Some(bai) = self.bai {
-            bai.write_to(&self.bam_path)?;
-        }
+        // No digest: a stream, which replaces no file even if stdout is redirected to one.
+        finish_index(self.bai, &self.bam_path, existed && digest.is_some())?;
         Ok(digest)
     }
 

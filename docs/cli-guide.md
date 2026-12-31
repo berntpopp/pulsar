@@ -81,7 +81,7 @@ All of these are optional and are written in the same run. Without any output op
 | Option | Reads | Content |
 | --- | --- | --- |
 | `-o <file>` | Short, long | Alignments; the extension sets the format: `.bam` or `.sam`, and for short reads `.pcrm` or `.cram` |
-| `--write-bai` | Short, long | Index next to the BAM file (`<out>.bam.bai`) |
+| `--write-bai` | Short, long | Index next to the BAM file (`<out>.bam.bai`). Without this option, the index of a replaced BAM file is removed, because it no longer fits |
 | `--out-counts <tsv>` | Short, long | [Gene counts](#gene-counts), TPM, and CPM |
 | `--out-exon-counts <tsv>` | Short | Exon coverage |
 | `--out-fraser <tsv>` | Short, long | [Splice table](#splice-tables) for `pulsar splice-screen` |
