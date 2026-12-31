@@ -2,6 +2,7 @@
 
 use crate::aligner::{IndexedChrom, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_exon_skip::restore_inserted_exon;
 use crate::aligner_mate::overlaps_n_run;
 use crate::aligner_overhang_scan::mate_partner_bound;
 use crate::aligner_rescue::{
@@ -575,6 +576,7 @@ pub(crate) fn finish_mate(
         *best = None;
         return;
     };
+    restore_inserted_exon(chr, read, m);
     m.sync_block_read_bases(len);
     if m.alt_matches > 0 && chr.has_alt() {
         let sub = count_overlapped_hom_alt_sites(chr, read, m).min(m.alt_matches);

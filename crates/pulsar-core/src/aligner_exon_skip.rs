@@ -5,12 +5,18 @@
 //! every one within `max_intron_len`.
 
 use crate::aligner::IndexedChrom;
+use crate::aligner_long_cigar::sync_junction_anchors;
+use crate::aligner_mate::{MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_rescue::{
     CoreContext, OverhangHit, count_block_edits, eval_left_splice, eval_right_splice, overhang_qual,
 };
-use crate::aligner_site_pair::{MIN_PAIR_OVERHANG, SITE_SLACK, Site, site_positions};
+use crate::aligner_site_pair::{
+    MIN_PAIR_OVERHANG, SITE_SLACK, Site, read_equals_ref, site_positions, span_read_end,
+};
 use crate::aligner_virtual::MIN_SKIP_OVERHANG;
+use crate::seq::PackedRead2Bit;
 use crate::splice_motif::{classify_dual_allele_motif, denovo_overhang_penalty};
+use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 /// Partner sites tested per read end: at most `16 / 4^8 = 2e-4` chance fits of 8 bp.
 const MAX_SKIP_PARTNERS: usize = 16;
@@ -162,6 +168,111 @@ fn eval_skip(
     Some((overhang_qual(len, hit.edits), hit))
 }
 
+/// Turn an insertion at a junction back into the annotated exon it is a copy of. A read through a
+/// 3-15 bp exon with one unannotated junction (the next exon is skipped) has no seed in that exon, so
+/// it was written as the junction that skips it plus an insertion of its bases.
+pub(crate) fn restore_inserted_exon(
+    chr: &IndexedChrom,
+    read: &PackedRead2Bit,
+    mate: &mut MateAlignment,
+) {
+    let (indels, n_ind) = mate.indels_u16();
+    let indels = &indels[..n_ind];
+    if mate.junc_cnt == 0
+        || usize::from(mate.span_cnt) >= MAX_MATE_SPANS
+        || !indels.iter().any(|i| i.1 <= -3)
+    {
+        return;
+    }
+    let read = if mate.is_rc { read.revcomp() } else { *read };
+    let (mut cur, mut next) = (usize::from(mate.r_start), 0);
+    for junc in 0..usize::from(mate.junc_cnt) {
+        let (sp, intron) = (mate.spans[junc], mate.junctions[junc]);
+        cur = span_read_end(indels, &mut next, cur, (sp.end - sp.start) as usize);
+        let Some(&(ins_pos, delta)) = indels.get(next).filter(|i| i.1 <= -3) else {
+            continue;
+        };
+        // The insertion may have moved right over `slid` bases that the exon and the next one share.
+        let (len, acc) = (delta.unsigned_abs(), intron.acceptor_pos as usize);
+        let bp = usize::from(len);
+        let slid = usize::from(ins_pos).checked_sub(cur);
+        let Some(slid) = slid.filter(|&t| t <= bp) else {
+            continue;
+        };
+        let fits = |start: u32| {
+            read_equals_ref(chr, &read, cur, (start as usize, bp))
+                && read_equals_ref(chr, &read, cur + bp, (acc, slid))
+        };
+        let ends = (intron.donor_pos, intron.acceptor_pos);
+        if let Some((start, strand)) = inserted_exon(chr, ends, u32::from(len), fits) {
+            insert_exon(mate, junc, (start, strand), next);
+            return;
+        }
+    }
+}
+
+/// Start and strand of an annotated `bp` long exon inside the intron `don..acc` that `fits` the read
+/// and is joined to one side of it by an annotated intron, to the other by a canonical one.
+fn inserted_exon(
+    chr: &IndexedChrom,
+    (don, acc): (u32, u32),
+    bp: u32,
+    fits: impl Fn(u32) -> bool,
+) -> Option<(u32, SpliceStrand)> {
+    let (donors, acceptors) = (&chr.annotated_donors, &chr.annotated_acceptors);
+    let left = at_site(donors, don).iter().map(|s| (s.1, s.2));
+    let right = at_site(acceptors, acc)
+        .iter()
+        .map(|s| (s.1.saturating_sub(bp), s.2));
+    left.chain(right).find(|&(start, strand)| {
+        let is_strand = |s: &Site| s.2 == strand;
+        let canonical = |d: u32, a: u32| {
+            classify_dual_allele_motif(chr, d as usize, a as usize) == Some(strand)
+        };
+        don < start
+            && start + bp < acc
+            && at_site(acceptors, start).iter().any(is_strand)
+            && at_site(donors, start + bp).iter().any(is_strand)
+            && canonical(don, start)
+            && canonical(start + bp, acc)
+            && fits(start)
+    })
+}
+
+/// Replace inline insertion `ins` of `mate` at junction `junc` by an exon of its length at `start`.
+fn insert_exon(
+    mate: &mut MateAlignment,
+    junc: usize,
+    (start, strand): (u32, SpliceStrand),
+    ins: usize,
+) {
+    let (indels, n_ind) = mate.indels_u16();
+    let (gone, kept) = (indels[ins].1.unsigned_abs(), indels[1 - ins]);
+    let end = start + u32::from(gone);
+    let gap_cost = |n: usize, bp: u8| u8::from(n > 0) + u8::from(n > 1) + (bp >> 3);
+    let kept_bp = kept.1.unsigned_abs();
+    // An exact canonical junction costs 1, as in `commit_denovo_hit`.
+    mate.edit_distance = (mate.edit_distance + gap_cost(n_ind - 1, kept_bp) + 1)
+        .saturating_sub(gap_cost(n_ind, kept_bp + gone));
+    mate.core_edits = mate.core_edits.saturating_sub(gone);
+    mate.clear_indels();
+    mate.spans[junc + 1..].rotate_right(1);
+    mate.spans[junc + 1] = AlignedSpan::new(start, end, 0);
+    let old = mate.junctions[junc];
+    mate.junctions[junc..].rotate_right(1);
+    mate.junctions[junc] = CandidateJunction::new(old.donor_pos, start, 0, 0, strand);
+    mate.junctions[junc + 1] = CandidateJunction::new(end, old.acceptor_pos, 0, 0, strand);
+    (mate.span_cnt, mate.junc_cnt) = (mate.span_cnt + 1, mate.junc_cnt + 1);
+    let (spans, juncs) = (usize::from(mate.span_cnt), usize::from(mate.junc_cnt));
+    for sp in &mut mate.spans[..spans] {
+        sp.matched_bases = u16::try_from(sp.end - sp.start).unwrap_or(u16::MAX);
+    }
+    sync_junction_anchors(&mate.spans[..spans], &mut mate.junctions[..juncs]);
+    if n_ind == 2 {
+        mate.push_indel_u16(kept.0, kept.1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +305,42 @@ mod tests {
         assert_eq!(get(700, false), [350, 200]);
         assert_eq!(get(1_000, false), [200]);
         assert_eq!((get(560, true), get(201, true)), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_micro_exon_before_a_novel_junction_is_not_written_as_an_insertion() {
+        use crate::seq::mix64;
+        let mut seq: Vec<u8> = (0..4_000)
+            .map(|i| b"ACGT"[usize::try_from(mix64(i) % 4).unwrap()])
+            .collect();
+        for (don, acc) in [(1_000, 1_200), (1_209, 1_500), (1_740, 2_000)] {
+            seq[don..don + 2].copy_from_slice(b"GT");
+            seq[acc - 2..acc].copy_from_slice(b"AG");
+        }
+        let exons = [(800, 1_000), (1_200, 1_209), (1_500, 1_740), (2_000, 2_300)];
+        let tx = |exons: &[(u32, u32)]| IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: exons.to_vec(),
+        };
+        // `1209 -> 2000` is in no transcript, `1000 -> 2000` is.
+        let txs = [tx(&exons), tx(&[exons[0], exons[3]])];
+        let ctg = [IndexContig {
+            name: "c".into(),
+            seq: seq.clone(),
+        }];
+        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
+        let r = [&seq[960..1_000], &seq[1_200..1_209], &seq[2_000..2_101]].concat();
+        let fwd = PackedRead2Bit::from_ascii(&r, &[b'I'; 150]);
+        for read in [fwd, fwd.revcomp()] {
+            let cfg = crate::config::AlignConfig::default();
+            let none = PackedRead2Bit::from_ascii(b"", b"");
+            let got = crate::aligner_exec::align_pair_mates(&idx, &read, &none, &cfg)
+                .0
+                .unwrap();
+            let blocks: Vec<_> = got.spans_slice().iter().map(|s| (s.start, s.end)).collect();
+            assert_eq!(blocks, [(960, 1_000), (1_200, 1_209), (2_000, 2_101)]);
+            assert_eq!((got.nm(), got.indels_u16().1, got.junc_cnt), (0, 0, 2));
+        }
     }
 }

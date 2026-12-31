@@ -280,7 +280,12 @@ fn shift_signature(chr: &IndexedChrom, read: &PackedRead2Bit, m: &MateAlignment)
 /// consuming, `*next`) the inline indels `inds[*next..]` inside it (the span covers `end - start`
 /// reference bases; `matched_bases` is not used). An insertion at the span end belongs to the next
 /// span (`insertion_shift` expects the junction read offset before the inserted bases).
-fn span_read_end(inds: &[(u16, i8)], next: &mut usize, mut cur: usize, mut g: usize) -> usize {
+pub(crate) fn span_read_end(
+    inds: &[(u16, i8)],
+    next: &mut usize,
+    mut cur: usize,
+    mut g: usize,
+) -> usize {
     while let Some(&(r, d)) = inds.get(*next) {
         let (r, k) = (usize::from(r), usize::from(d.unsigned_abs()));
         let walked = r.saturating_sub(cur);
