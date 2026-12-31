@@ -45,21 +45,24 @@ text = "Times cover alignment, variant calling, and (long reads) phasing; `bcfto
 dataset = "PacBio Kinnex (`DP >= 15`)"
 pulsar_hi = "**0.904** (96.6% / 84.8%)"
 comparator_hi = "0.871 (79.7% / 96.1%)"
-dp4_f1 = "0.726 vs **0.791**"
+pulsar_dp4 = "0.726"
+comparator_dp4 = "**0.791**"
 comparator = "minimap2 + bcftools"
 
 [[snp_accuracy]]
 dataset = "Illumina (`DP >= 8`)"
 pulsar_hi = "**0.621** (55.1% / 71.1%)"
 comparator_hi = "0.607 (59.2% / 62.2%)"
-dp4_f1 = "0.483 vs **0.494**"
+pulsar_dp4 = "0.483"
+comparator_dp4 = "**0.494**"
 comparator = "STAR + bcftools"
 
 [[snp_accuracy]]
 dataset = "ONT direct RNA (`DP >= 15`)"
 pulsar_hi = "0.393 (42.0% / 37.0%)"
 comparator_hi = "**0.404** (38.2% / 43.0%)"
-dp4_f1 = "0.331 vs **0.355**"
+pulsar_dp4 = "0.331"
+comparator_dp4 = "**0.355**"
 comparator = "minimap2 + bcftools"
 
 [snp_notes]

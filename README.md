@@ -42,13 +42,13 @@ Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran
 
 ### SNP accuracy
 
-F1 with `(Precision / Recall)` at higher depth, plus low-depth `DP >= 4` F1 (`pulsar vs comparator`). Bold marks the higher F1.
+F1 with `(Precision / Recall)` at higher depth, plus `DP >= 4` F1. Bold marks the higher F1.
 
-| Dataset | **pulsar** | Comparator | `DP >= 4` F1 | Compared with |
-|---|---:|---:|---:|---|
-| PacBio Kinnex (`DP >= 15`) | **0.904** (96.6% / 84.8%) | 0.871 (79.7% / 96.1%) | 0.726 vs **0.791** | `minimap2 + bcftools` |
-| Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 vs **0.494** | `STAR + bcftools` |
-| ONT direct RNA (`DP >= 15`) | 0.393 (42.0% / 37.0%) | **0.404** (38.2% / 43.0%) | 0.331 vs **0.355** | `minimap2 + bcftools` |
+| Dataset | **pulsar** F1 (Prec / Rec) | Comparator F1 (Prec / Rec) | **pulsar** `DP >= 4` | Comparator `DP >= 4` | Compared with |
+|---|---:|---:|---:|---:|---|
+| PacBio Kinnex (`DP >= 15`) | **0.904** (96.6% / 84.8%) | 0.871 (79.7% / 96.1%) | 0.726 | **0.791** | `minimap2 + bcftools` |
+| Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 | **0.494** | `STAR + bcftools` |
+| ONT direct RNA (`DP >= 15`) | 0.393 (42.0% / 37.0%) | **0.404** (38.2% / 43.0%) | 0.331 | **0.355** | `minimap2 + bcftools` |
 
 Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`.
 

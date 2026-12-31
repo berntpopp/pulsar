@@ -44,14 +44,14 @@ def render_benchmarks(cfg: dict) -> str:
         "",
         "### SNP accuracy",
         "",
-        "F1 with `(Precision / Recall)` at higher depth, plus low-depth `DP >= 4` F1 (`pulsar vs comparator`). Bold marks the higher F1.",
+        "F1 with `(Precision / Recall)` at higher depth, plus `DP >= 4` F1. Bold marks the higher F1.",
         "",
-        "| Dataset | **pulsar** | Comparator | `DP >= 4` F1 | Compared with |",
-        "|---|---:|---:|---:|---|",
+        "| Dataset | **pulsar** F1 (Prec / Rec) | Comparator F1 (Prec / Rec) | **pulsar** `DP >= 4` | Comparator `DP >= 4` | Compared with |",
+        "|---|---:|---:|---:|---:|---|",
     ]
     for row in cfg["snp_accuracy"]:
         lines.append(
-            f"| {row['dataset']} | {row['pulsar_hi']} | {row['comparator_hi']} | {row['dp4_f1']} | `{row['comparator']}` |"
+            f"| {row['dataset']} | {row['pulsar_hi']} | {row['comparator_hi']} | {row['pulsar_dp4']} | {row['comparator_dp4']} | `{row['comparator']}` |"
         )
 
     lines += ["", cfg["snp_notes"]["text"]]
