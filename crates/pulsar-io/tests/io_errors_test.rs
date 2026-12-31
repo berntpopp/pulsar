@@ -143,6 +143,7 @@ chr1\t10\t.\tA\tG\t.\tLowQual\t.\tGT\t0/1
 chr1\t0\t.\tA\tG\t.\tPASS\t.\tGT\t0/1
 chr1\tten\t.\tA\tG\t.\tPASS\t.\tGT\t0/1
 chr1\t11\t.\tA\tG\t.\tPASS\t.\tGT
+chr1\t15\t.\tA\t.\t.\tPASS\t.\tGT\t./.
 chr1\t12\t.\tA\tG\t.\tPASS\t.\tDP\t9
 chr1\t13\t.\tAT\tA\t.\tPASS\t.\tGT\t0/1
 chr1\t14\t.\tA\t<DEL>,*\t.\tPASS\t.\tGT\t1/2
