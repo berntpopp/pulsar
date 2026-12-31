@@ -60,6 +60,14 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Trade-off:** Reads of both strands now share one call and its median breakpoint. In one deep simulation, a true fusion
   whose breakpoint is 14 bases off the splice sites is no longer called; before, 3 of its 49 reads passed as a second call.
 
+### Long reads: read-through is not a fusion
+
+- **Affected:** `--out-fusions` and supplementary records of all long-read presets, with `--gtf`.
+- **Reason:** A step of up to 250 kb to a later exon on the same strand is aligned as an intron. The same step was
+  reported as a fusion if the read end was too noisy to align across it.
+- **Unchanged:** longer steps, tandem duplications and inversions. A deletion fusion such as *DNAJB1::PRKACA* (400 kb) is
+  still reported.
+
 ### Long reads: variant calls
 
 - **Affected:** `--out-phased-vcf`; the first item also changes `CIGAR` strings.

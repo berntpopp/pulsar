@@ -18,7 +18,7 @@ fn run_split(
 ) -> SplitRes {
     let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
     let subs = (pair.0, pair.1, pair.1);
-    classify_supplementary_split(idx, spans, meta, subs, (&mut fus, &mut bsj));
+    classify_supplementary_split(idx, (spans, 250_000), meta, subs, (&mut fus, &mut bsj));
     (fus, bsj)
 }
 
@@ -152,9 +152,10 @@ fn transcript_spans_separate_clinical_fusions_from_circrna() {
     );
 }
 
-/// `a` is the 5' partner also when the read aligns to the reverse strand.
+/// `a` is the 5' partner also when the read aligns to the reverse strand, and a collinear step no
+/// longer than an unannotated intron (70 kb) is an intron, not a fusion.
 #[test]
-fn reverse_strand_fusions_start_at_the_5p_partner() {
+fn reverse_strand_fusions_start_at_the_5p_partner_and_short_steps_are_introns() {
     let seq = (0..450_000u32).map(|i| b"ACGT"[(i.wrapping_mul(i ^ 0x9E37) >> 7) as usize & 3]);
     let c1 = [IndexContig {
         name: "chr1".into(),
@@ -178,6 +179,7 @@ fn reverse_strand_fusions_start_at_the_5p_partner() {
     let (fwd, rev) = (split(false, 412_000), split(true, 412_000));
     assert_eq!(ends(&fwd[0]), (12_500, SpliceStrand::Forward, 412_000));
     assert_eq!(ends(&rev[0]), (412_000, SpliceStrand::Reverse, 12_500));
+    assert!(split(false, 82_000).is_empty() && split(true, 82_000).is_empty());
 }
 
 /// #395: longer non-low-complexity clip is aligned first (5' vs 3'), falling back to the

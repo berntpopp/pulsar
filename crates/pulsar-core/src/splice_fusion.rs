@@ -53,7 +53,8 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
 
 /// Stage 4 with optional per-chrom sorted transcript spans (`(start_0b, end_0b)`):
 /// when spans are available for a contig, `circRNA` requires a single span covering both
-/// breakpoints, and same-strand `< 500 kb` splits in distinct spans are accepted as fusions.
+/// breakpoints, and same-strand `< 500 kb` splits in distinct spans are accepted as fusions unless
+/// they are collinear and as short as an unannotated intron (half of `max_intron_len`).
 #[must_use]
 pub fn detect_fusions_and_circrna_with_spans<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
@@ -106,7 +107,7 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
             let m = (r_idx, split_q, seq_len, is_head);
             classify_supplementary_split(
                 index,
-                spans,
+                (spans, cfg.max_intron_len >> 1),
                 m,
                 (aln, sub, full),
                 (&mut fusions, &mut bsj_counts),
@@ -193,7 +194,7 @@ type SplitOut<'a> = (
 
 pub(crate) fn classify_supplementary_split(
     index: &VariantSplicedIndex,
-    chrom_spans: &[(u32, u32)],
+    (chrom_spans, max_novel_intron): (&[(u32, u32)], u32),
     (r_idx, split_q, seq_len, is_head): (usize, usize, usize, bool),
     (primary, supp, full): (&LongReadAlignment, &LongReadAlignment, &LongReadAlignment),
     (fusions, bsj_counts): SplitOut<'_>,
@@ -237,7 +238,9 @@ pub(crate) fn classify_supplementary_split(
         (supp.chrom_id, bp_supp, supp.is_rc),
     );
     let (end_a, end_b) = [(p_end, s_end), (s_end, p_end)][usize::from(is_head)];
-    if (!same_cs || distinct_spans || bp_b.abs_diff(bp_a) > 500_000)
+    // Reads whose end exon chains align this step as an unannotated intron: so does this one.
+    let intron = same_cs && bp_b > bp_a && bp_b - bp_a <= max_novel_intron;
+    if (!same_cs || (distinct_spans && !intron) || bp_b.abs_diff(bp_a) > 500_000)
         && !partner_flanks_similar(index, end_a, end_b)
     {
         let rest = [(split_q, 0), (0, seq_len - split_q)][usize::from(is_head)];

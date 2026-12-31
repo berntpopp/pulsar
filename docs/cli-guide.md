@@ -175,7 +175,7 @@ the sum of `split_reads` and `discordant_pairs`.
 | | Long reads | Short reads |
 | --- | --- | --- |
 | **Evidence** | Clipped ends of 35 bp or more | Clipped ends of 25 bp or more, and discordant pairs within 100 kb of the breakpoints |
-| **Minimum distance on one strand of a chromosome** | 500 kb | 200 kb |
+| **Minimum distance on one strand of a chromosome** | 250 kb (half of `max_intron_len`) between transcripts of the GTF, else 500 kb. No minimum if the order is reversed, as in a tandem duplication | 200 kb |
 
 pulsar leaves out mitochondrial partners, near-identical genes (80% identity or more over 30 bp), and readthrough between
 neighbors that is not at splice sites. Genes with three or more partners need 5 reads. For long reads, the SAM or BAM file
