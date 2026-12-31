@@ -9,7 +9,6 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use pulsar_core::aligner::MateAlignment;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::SpliceStrand;
 
 use crate::bai::{BaiBuilder, RecMeta, RecSpan, flush_bgzf_with_spans, parse_rec_meta};
 use crate::bam_min::bad_bam;
@@ -595,10 +594,8 @@ fn append_bam_aux_tags(aux: &mut Vec<u8>, m: &MateAlignment) {
         b'N', b'H', b'C', nh, b'H', b'I', b'C', 1, b'A', b'S', b'S', as_lo, as_hi, b'N', b'M',
         b'C', nm,
     ]);
-    match m.junctions_slice().first().map(|j| j.strand) {
-        Some(SpliceStrand::Forward) => aux.extend_from_slice(b"XSA+"),
-        Some(SpliceStrand::Reverse) => aux.extend_from_slice(b"XSA-"),
-        _ => {}
+    if let Some(xs) = m.xs_strand() {
+        aux.extend_from_slice(&[b'X', b'S', b'A', xs as u8]);
     }
     if m.hp != 0 {
         aux.extend_from_slice(&[b'H', b'P', b'C', m.hp, b'P', b'S', b'I']);
@@ -620,6 +617,25 @@ pub(crate) fn bam_reg2bin(beg: u32, end_excl: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xs_comes_from_the_first_junction_with_a_known_strand() {
+        use pulsar_core::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
+        let span = AlignedSpan::new(0, 50, 50);
+        let tier = pulsar_core::realign::RealignTier::Tier0HammingVcf;
+        let mut mate = MateAlignment::single_span((0, false, tier), (0, 0, 0, 0), (0, 50), span);
+        let junc = |strand| CandidateJunction::new(50, 200, 50, 50, strand);
+        for strands in [
+            [SpliceStrand::NonCanonical, SpliceStrand::Reverse],
+            [SpliceStrand::Reverse, SpliceStrand::NonCanonical],
+        ] {
+            (mate.junctions[0], mate.junctions[1]) = (junc(strands[0]), junc(strands[1]));
+            mate.junc_cnt = 2;
+            let mut aux = Vec::new();
+            append_bam_aux_tags(&mut aux, &mate);
+            assert!(aux.ends_with(b"XSA-"), "{strands:?}");
+        }
+    }
 
     #[test]
     fn compress_bgzf_block_matches_fresh_deflate_encoder_byte_for_byte() -> io::Result<()> {
