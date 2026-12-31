@@ -95,7 +95,6 @@ struct FastaState<F> {
     at_line_start: bool,
     in_header: bool,
     hdr_buf: Vec<u8>,
-    pending_ws: Vec<u8>,
 }
 
 impl<F: Fn(&str) -> bool> FastaState<F> {
@@ -128,36 +127,28 @@ impl<F: Fn(&str) -> bool> FastaState<F> {
         Ok(())
     }
 
+    /// Append a line, or a piece of one (`eol` is false). Blanks anywhere in it are no bases.
     fn append_seq_segment(&mut self, raw: &[u8], path: &Path, eol: bool) -> Result<(), IoError> {
-        let body = trim_ascii_end(raw);
-        let ws = &raw[body.len()..];
-        if !body.is_empty() {
-            if self.read == 0 {
-                return Err(IoError::Parse {
-                    path: path.to_path_buf(),
-                    detail: "FASTA sequence line encountered before first '>' header".to_owned(),
-                });
-            }
-            if self.keeping
-                && let Some(cur) = self.contigs.last_mut()
-            {
-                let start = cur.seq.len();
-                cur.seq.reserve(self.pending_ws.len() + body.len());
-                cur.seq.extend_from_slice(&self.pending_ws);
-                cur.seq.extend_from_slice(body);
-                cur.seq[start..].make_ascii_uppercase();
-            }
-            self.pending_ws.clear();
+        if self.read == 0 && !trim_ascii_end(raw).is_empty() {
+            return Err(IoError::Parse {
+                path: path.to_path_buf(),
+                detail: "FASTA sequence line encountered before first '>' header".to_owned(),
+            });
         }
-        if eol {
-            self.pending_ws.clear();
-            self.at_line_start = true;
-        } else {
-            self.pending_ws.extend_from_slice(ws);
-            if !raw.is_empty() {
-                self.at_line_start = false;
+        if self.keeping
+            && let Some(cur) = self.contigs.last_mut()
+        {
+            let start = cur.seq.len();
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            // No early exit, so the common line without blanks is checked with SIMD.
+            if line.iter().fold(u8::MAX, |lo, &b| lo.min(b)) <= b' ' {
+                cur.seq.extend(line.iter().filter(|&&b| b > b' '));
+            } else {
+                cur.seq.extend_from_slice(line);
             }
+            cur.seq[start..].make_ascii_uppercase();
         }
+        self.at_line_start = eol || (self.at_line_start && raw.is_empty());
         Ok(())
     }
 
@@ -213,7 +204,6 @@ fn parse_fasta_streaming<R: BufRead>(
         at_line_start: true,
         in_header: false,
         hdr_buf: Vec::new(),
-        pending_ws: Vec::new(),
     };
     loop {
         let n = {
@@ -323,7 +313,7 @@ mod tests {
             );
             assert_eq!(
                 (got[1].name.as_str(), got[1].seq.as_slice()),
-                ("chr2", b"AC GT".as_slice())
+                ("chr2", b"ACGT".as_slice()) // blanks are no bases, as for `samtools faidx`
             );
 
             let err = parse_fasta_streaming(
