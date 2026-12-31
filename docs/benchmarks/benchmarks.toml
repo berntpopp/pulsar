@@ -9,7 +9,7 @@ human_dataset = "GIAB HG002"
 simulator = "pulsar-sim"
 simulator_url = "https://github.com/berntpopp/pulsar-sim"
 report_url = "docs/benchmarks/current-release.md"
-intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url})."
+intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url}). The tables were not repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md)."
 
 [[speed]]
 dataset = "PacBio Kinnex (5.00M reads)"

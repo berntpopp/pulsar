@@ -10,7 +10,7 @@ measured on simulated data unless a human sample (HG001 or HG002) is named. `DP`
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
-- [Unreleased](#unreleased) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
+- [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
 
 ## Differences from other tools
 
@@ -22,7 +22,7 @@ junctions require exact positions.
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
 
-## Unreleased
+## v0.29.0
 
 Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 
