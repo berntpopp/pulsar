@@ -74,7 +74,7 @@ fn open_sorted_outputs(
                 p,
                 &index.chroms,
                 rg_and_cl,
-                DEFAULT_SPILL_PAIRS,
+                2 * DEFAULT_SPILL_PAIRS, // pairs are smaller here: they are encoded when pushed
                 scratch_dir,
             )
             .map_err(|e| io_file_err(p, e))

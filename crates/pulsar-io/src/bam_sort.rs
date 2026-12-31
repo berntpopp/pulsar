@@ -27,9 +27,10 @@ use crate::ga4gh::extract_rg_id;
 use crate::partial_file::OutputFile;
 use crate::spill::{GROUP, GROUPS_PER_WRITE, RunWriter, SpillRuns, gzip_member, push_run_entry};
 
-/// Pairs buffered in RAM before a sorted run is spilled to disk (`16 * 16,384`, ~290 MB for 2x150
-/// PE). Exact multiple of the 16,384-pair stream chunk so `Vec` never doubles past the cap.
-pub const DEFAULT_SPILL_PAIRS: usize = 262_144;
+/// Pairs buffered in RAM before a sorted run is spilled to disk (`8 * 16,384`, ~130 MB for 2x150
+/// PE; a second buffer may be on its way to disk). Exact multiple of the 16,384-pair stream chunk
+/// so `Vec` never doubles past the cap.
+pub const DEFAULT_SPILL_PAIRS: usize = 131_072;
 
 /// Coordinate-sorted BAM writer whose memory is bounded by `spill_pairs`, not by input size.
 #[derive(Debug)]
@@ -467,11 +468,11 @@ mod tests {
         std::fs::remove_dir_all(&dir)
     }
 
-    /// ID-03: `DEFAULT_SPILL_PAIRS` (`262_144 = 16 * 16_384`) fills exactly without `Vec` doubling.
+    /// ID-03: `DEFAULT_SPILL_PAIRS` (`131_072 = 8 * 16_384`) fills exactly without `Vec` doubling.
     #[test]
     fn default_spill_pairs_matches_stream_chunk_without_vec_doubling() -> io::Result<()> {
-        assert_eq!(DEFAULT_SPILL_PAIRS, 262_144);
-        let p = tmp("cap_262144");
+        assert_eq!(DEFAULT_SPILL_PAIRS, 131_072);
+        let p = tmp("cap_131072");
         let mut w = SortingBamWriter::create(&p, &contigs(), (None, None), DEFAULT_SPILL_PAIRS)
             .map_err(io::Error::other)?;
         let empty = FastqPair {
@@ -483,8 +484,8 @@ mod tests {
             long_seqs: None,
         };
         let chunk_m = vec![(None, None); 16_384];
-        // Run 1: 15 chunks reach 245,760 with capacity == 262,144; 16th hits 262,144 and spills.
-        for _ in 0..15 {
+        // Run 1: 7 chunks reach 114,688 with capacity == 131,072; the 8th hits 131,072 and spills.
+        for _ in 0..7 {
             w.push(&mut vec![empty.clone(); 16_384], &chunk_m)?;
         }
         assert_eq!(w.pairs.capacity(), DEFAULT_SPILL_PAIRS);
@@ -492,8 +493,8 @@ mod tests {
         w.push(&mut vec![empty.clone(); 16_384], &chunk_m)?;
         assert_eq!(w.pairs.capacity(), DEFAULT_SPILL_PAIRS);
         assert_eq!(w.mates.capacity(), DEFAULT_SPILL_PAIRS);
-        // Run 2: pre-allocated capacity stays exact across all 15 chunks before the next spill.
-        for _ in 0..15 {
+        // Run 2: pre-allocated capacity stays exact across all 7 chunks before the next spill.
+        for _ in 0..7 {
             w.push(&mut vec![empty.clone(); 16_384], &chunk_m)?;
         }
         assert_eq!(w.pairs.capacity(), DEFAULT_SPILL_PAIRS);
