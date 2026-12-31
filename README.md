@@ -123,8 +123,10 @@ pulsar outrider -o expression.tsv s1=s1.counts.tsv s2=s2.counts.tsv ...
 
 ## Known limits
 
-Variant calling misses many variants at low read depth, and ONT direct RNA calls need extra care. The cohort
-commands do not correct for batch effects. See [known limits](docs/known-limits.md) before you rely on the results.
+Default calling favors precision (`DP >= 8`) and misses low-depth variants (`DP 4–7`); use `--call-preset sensitive`
+for higher recall, `--fusion-min-reads` to tune fusion sensitivity, and `--gene-panel` / `--panel` for low-coverage
+or high-outlier probands. ONT direct RNA variant calls need extra care, and cohort commands do not correct for
+batch effects. See [known limits](docs/known-limits.md) before you rely on the results.
 
 ## Documentation
 
