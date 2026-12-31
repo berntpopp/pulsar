@@ -65,7 +65,7 @@ Evaluated on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/
 | Gene fusions (Illumina) | Recall / precision | 0.944 / **0.140** | **1.00** / 0.106 | `Arriba` |
 | Allele-specific expression (Illumina) | Precision / recall | **0.844** / 0.750 | 0.573 / **0.917** | `GATK ASEReadCounter` |
 
-Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA).
+Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA). The junction scores come from a 34 kb simulated genome with chimeric molecules. Both parts of a chimera often fit one gene there and are joined by a false intron, which lowers the ONT cDNA and HiFi scores most.
 <!-- BENCHMARKS:END -->
 
 ## Installation
