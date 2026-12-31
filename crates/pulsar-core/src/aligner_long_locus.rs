@@ -143,13 +143,17 @@ fn chain_nearby_copies(
     [lo..c.start, c.end..hi.saturating_add(1)]
         .into_iter()
         .filter_map(|side| {
-            let mut anchors: Vec<LongAnchor> = hits
-                .iter()
-                .filter(|h| h.chrom_id == chrom_id && h.is_rc == is_rc)
-                .map(|h| h.anchor)
-                .filter(|a| side.contains(&a.g_pos))
-                .collect();
-            if anchors.is_empty() || reads(&anchors, &side) * 4 < own * 3 {
+            let on_side = |h: &&OrientedSeedHit| {
+                h.chrom_id == chrom_id && h.is_rc == is_rc && side.contains(&h.anchor.g_pos)
+            };
+            // Most reads have no copy: a plain count, an upper bound of `reads`, rules it out cheaply.
+            let n = hits.iter().filter(on_side).count();
+            if n == 0 || n * 4 < own * 3 {
+                return None;
+            }
+            let mut anchors: Vec<LongAnchor> =
+                hits.iter().filter(on_side).map(|h| h.anchor).collect();
+            if reads(&anchors, &side) * 4 < own * 3 {
                 return None;
             }
             tidy_locus_anchors(&mut anchors);
