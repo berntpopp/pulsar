@@ -31,7 +31,7 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Affected:** alignments, `--out-asj`, `--out-fusions` and `--out-phased-vcf` of all long-read presets.
 - **Annotated middle exons** are also scored without an exact 15-base match, which noisy reads often lack. Before, they
   were reported as exon skipping.
-- **Alignment ends:** an alignment no longer starts or ends in a gap, and an end exon without an aligned base is removed
+- **Alignment ends:** an alignment no longer starts or ends in a gap (3 of 2.5 million HG002 ONT reads still do), and an end exon without an aligned base is removed
   with its junction.
 - **Clipped end exons** are searched again behind annotated introns, with gaps allowed. Noisy ends often have no exact
   15-base match, so the read lost its last exon. On 150,000 simulated ONT cDNA reads, reads without an end exon fell from

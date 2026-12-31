@@ -40,6 +40,7 @@ node: medians of 3 alternating runs for subsets, one run for full data sets.
 | Illumina, 1M pairs | 155.5 | 139.3 (-10%) | 8.70 GB | 8.29 GB |
 | Kinnex, 500k | 435.7 | 362.9 (-17%) | 8.62 GB | 8.10 GB |
 | ONT direct RNA, 500k | 265.6 | 260.9 (-2%) | 8.51 GB | 7.93 GB |
+| Illumina, full | 15,028 | 13,311 (-11%) | 12.43 GB | 11.61 GB |
 | Kinnex, full | 4,244 | 3,502 (-17%) | 12.58 GB | 12.62 GB |
 | ONT direct RNA, full | 3,588 | 3,520 (-2%) | 12.70 GB | 12.65 GB |
 | Index build, GRCh38 (memory change only) | 144.0 | 147.5 (+2%) | 12.00 GB | 8.32 GB |
@@ -63,7 +64,15 @@ fixed build's F1 would be 0.3320 and 0.2855.
 Phasing switch errors are the same before and after: 10 (Kinnex 5.00M), 1 (Kinnex 500k) and 1 (ONT). On Kinnex 5.00M, nearly
 all of the gain comes from the two phasing fixes; joining split gaps alone adds 69 true indels.
 
-The final build gives the same calls as the first round on Kinnex 500k, and 549 true and 481 false SNVs on HG001.
+The final build against the baseline:
+
+| Data | SNV TP | SNV FP | SNV F1 | Indel TP | Indel FP |
+| --- | --- | --- | --- | --- | --- |
+| HG002 Kinnex, 5.00M | 100,979 → 104,210 | 8,392 → 6,098 | 0.7261 → 0.7468 | 8,223 → 9,825 | 2,884 → 2,930 |
+| HG002 ONT direct RNA, 7.01M | 4,825 → 4,853 | 6,193 → 6,216 | 0.3306 → 0.3331 | 29 → 29 | 320 → 323 |
+| HG001 ONT direct RNA, 150k | 545 → 549 | 492 → 481 | 0.2834 → 0.2864 | 0 → 0 | 85 → 81 |
+
+Switch errors do not change. On full Illumina data, 9 `PASS` calls are gone, none of them in the GIAB truth set.
 
 ## Long-read junctions on real data
 
