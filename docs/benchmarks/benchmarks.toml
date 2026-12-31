@@ -13,10 +13,10 @@ intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run 
 
 [[speed]]
 dataset = "PacBio Kinnex (5.00M reads)"
-pulsar_time = "11m14s"
+pulsar_time = "10m35s"
 comparator_time = "98m27s"
-speedup = "8.8×"
-pulsar_ram = "12.4 GiB"
+speedup = "9.3×"
+pulsar_ram = "11.9 GiB"
 comparator_ram = "22.7 GiB"
 comparator = "minimap2 + bcftools + whatshap"
 
@@ -34,7 +34,7 @@ dataset = "ONT direct RNA (7.01M reads)"
 pulsar_time = "9m27s"
 comparator_time = "44m42s"
 speedup = "4.7×"
-pulsar_ram = "12.5 GiB"
+pulsar_ram = "12.0 GiB"
 comparator_ram = "22.0 GiB"
 comparator = "minimap2 + bcftools + whatshap"
 
@@ -63,7 +63,7 @@ dp4_f1 = "0.331 vs **0.355**"
 comparator = "minimap2 + bcftools"
 
 [snp_notes]
-text = "Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`."
+text = "Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`."
 
 [simulated_intro]
 text = "Evaluated on reads and cohorts from [`{simulator}`]({simulator_url}) ({release}), a companion simulator by the same author. Bold marks the stronger score."
@@ -85,8 +85,8 @@ comparator = "`STAR`, `featureCounts 2.1.1`"
 [[simulated_capabilities]]
 capability = "Splicing outliers (N=100)"
 metric = "Correct calls · time"
-pulsar_result = "**110/110 · 0.98 s**"
-comparator_result = "110/110 · 211.7 s"
+pulsar_result = "**110/110 · 1.01 s**"
+comparator_result = "110/110 · 218.7 s"
 comparator = "`FRASER 2.6.1`"
 
 [[simulated_capabilities]]

@@ -8,7 +8,7 @@ only for ONT direct RNA, for short-read indels next to splice sites, and at rare
 
 **Main results**
 
-- pulsar was 4.7 to 8.8 times faster than multi-tool pipelines on three full-depth human datasets, with one caveat
+- pulsar was 4.7 to 9.3 times faster than multi-tool pipelines on three full-depth human datasets, with one caveat
   for [Illumina timing](#illumina-timing).
 - On PacBio Kinnex, pulsar has higher SNP precision and lower recall than `minimap2 + bcftools`. Its F1 is higher
   from a read depth of 8, and lower when sites with a depth of 4 to 7 are included.
@@ -31,12 +31,12 @@ only for ONT direct RNA, for short-read indels next to splice sites, and at rare
 
 | Dataset | Pipeline | Align + call + phase | Total | Peak RAM |
 | --- | --- | --- | ---: | ---: |
-| PacBio Kinnex, 5,000,000 reads | pulsar v0.26.0 | One run | **11m14s** | **12.44 GiB** |
+| PacBio Kinnex, 5,000,000 reads | pulsar v0.28.0 | One run | **10m35s** | **11.86 GiB** |
 | | `minimap2 + bcftools + whatshap` | 44m53s + 45m08s + 8m27s | 98m27s | 22.68 GiB |
-| Illumina, 107,373,418 pairs | pulsar v0.27.0 | One run | **17m30s** | **10.97 GiB** |
+| Illumina, 107,373,418 pairs | pulsar v0.28.0 (exclusive median: v0.27.0) | One run | **17m30s** | **11.01 GiB** |
 | | pulsar v0.26.0 | One run | 34m53s | 12.53 GiB |
 | | `STAR + bcftools` | 29m05s + 85m35s | 114m40s | 31.78 GiB |
-| ONT direct RNA, 7,013,649 reads | pulsar v0.26.0 | One run | **9m27s** | **12.53 GiB** |
+| ONT direct RNA, 7,013,649 reads | pulsar v0.28.0 (shared node: 11m26s) | One run | **9m27s** | **11.96 GiB** |
 | | `minimap2 + bcftools + whatshap` | 19m19s + 23m15s + 2m08s | 44m42s | 21.97 GiB |
 
 All aligners used 16 threads. `bcftools mpileup | bcftools call` ran as a single process with threaded compression,
@@ -60,12 +60,12 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 
 | Dataset | Pipeline | `DP >= 4` | `DP >= 8` | `DP >= 15` |
 | --- | --- | --- | --- | --- |
-| PacBio Kinnex | pulsar v0.26.0 | 0.923 / 0.598 / 0.726 | 0.940 / 0.813 / **0.872** | 0.966 / 0.848 / **0.904** |
+| PacBio Kinnex | pulsar v0.28.0 | 0.923 / 0.598 / 0.726 | 0.940 / 0.813 / **0.872** | 0.966 / 0.848 / **0.904** |
 | | `minimap2 + bcftools` | 0.748 / 0.839 / **0.791** | 0.781 / 0.928 / 0.848 | 0.797 / 0.961 / 0.871 |
-| Illumina | pulsar v0.26.0 | 0.551 / 0.430 / 0.483 | 0.551 / 0.711 / **0.621** | 0.642 / 0.878 / 0.742 |
+| Illumina | pulsar v0.28.0 | 0.551 / 0.430 / 0.483 | 0.551 / 0.711 / **0.621** | 0.642 / 0.878 / 0.742 |
 | | `STAR + bcftools` | 0.516 / 0.475 / **0.494** | 0.592 / 0.622 / 0.607 | Not measured |
-| ONT direct RNA | pulsar v0.28.0 | 0.438 / 0.266 / 0.331 | Not reported | 0.420 / 0.370 / 0.393 |
-| | `minimap2 + bcftools` | 0.404 / 0.316 / **0.355** | 0.396 / 0.384 / 0.390 | 0.382 / 0.430 / **0.404** |
+| ONT direct RNA | pulsar v0.28.0 | 0.438 / 0.266 / 0.331 | 0.429 / 0.336 / 0.376 | 0.420 / 0.370 / 0.393 |
+| | `minimap2 + bcftools` | 0.404 / 0.316 / **0.355** | 0.396 / 0.384 / **0.390** | 0.382 / 0.430 / **0.404** |
 
 - **Recall denominators differ slightly.** Recall is measured where each aligner reaches the given depth, within the
   GIAB high-confidence regions. On 1 million Illumina pairs at `DP >= 4`, this covers about 9,618 sites for pulsar,
@@ -76,11 +76,11 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 
 | Dataset | Pipeline | F1 at `DP >= 4` / `8` / `15` | False positives at `DP >= 4` |
 | --- | --- | --- | ---: |
-| PacBio Kinnex | pulsar v0.26.0 | 0.408 / 0.529 / 0.583 | 2,880 |
+| PacBio Kinnex | pulsar v0.28.0 | 0.408 / 0.530 / 0.583 | 2,884 |
 | | `minimap2 + bcftools` | 0.418 / 0.489 / 0.512 | Not reported |
-| Illumina | pulsar v0.26.0 | 0.281 / 0.357 / 0.433 | 28,210 |
+| Illumina | pulsar v0.28.0 | 0.281 / 0.357 / 0.433 | 28,210 |
 | | `STAR + bcftools` | 0.270 / 0.351 / not measured | Not reported |
-| ONT direct RNA | pulsar v0.28.0 | Not reported | 320 |
+| ONT direct RNA | pulsar v0.28.0 | 0.019 / 0.027 / 0.014 | 320 |
 | | `minimap2 + bcftools` | 0.016 at `DP >= 8` | 2,136 |
 
 On Illumina, v0.28.0 has 35 to 43 fewer indel false positives than v0.27.0 and loses no true positives. ONT direct
@@ -90,11 +90,11 @@ RNA indel F1 was 0.026 at `DP >= 8` in v0.26.0.
 
 | Dataset | Pipeline | Phased pairs | Switch errors | Reads mapped | Junctions annotated / canonical |
 | --- | --- | ---: | ---: | ---: | --- |
-| PacBio Kinnex | pulsar v0.26.0 | 24,168 | 8 (0.03%) | 99.998% | 95.6% / 98.6% |
+| PacBio Kinnex | pulsar v0.28.0 | 24,211 | 10 (0.04%) | 99.998% | 95.6% / 98.6% |
 | | `minimap2 + bcftools + whatshap` | 37,676 | 657 (1.74%) | 99.98% | 96.1% / 98.2% |
-| Illumina | pulsar v0.26.0 | – | – | 96.76% | 97.6% / 99.8% |
+| Illumina | pulsar v0.28.0 | – | – | 96.76% | 97.6% / 99.8% |
 | | `STAR + bcftools` | – | – | 93.86% | Not reported |
-| ONT direct RNA | pulsar v0.28.0 (mapping: v0.26.0) | 408 | 0.25% | 36.13% | 97.8% / 99.1% |
+| ONT direct RNA | pulsar v0.28.0 | 408 | 1 (0.25%) | 36.13% | 97.8% / 99.1% |
 | | `minimap2 + bcftools + whatshap` | 430 | 5 (1.16%) | 35.40% | 96.6% / 99.5% |
 
 ### Junction table compared with STAR
@@ -169,9 +169,9 @@ them complete intron retention, and 10 more at junctions with low coverage (8 to
 
 | Tool | Well-covered outliers found | Low-coverage outliers found | False calls | Wall time |
 | --- | ---: | ---: | ---: | ---: |
-| `pulsar splice-screen` | 110 of 110 | 0 of 10 | 0 | 0.98 s |
-| `pulsar splice-screen --gene-panel` | 110 of 110 | 10 of 10 | 0 | 1.76 s |
-| `FRASER 2.6.1` | 110 of 110 | 0 of 10 | 0 | 211.7 s |
+| `pulsar splice-screen` | 110 of 110 | 0 of 10 | 0 | 1.01 s |
+| `pulsar splice-screen --gene-panel` | 110 of 110 | 10 of 10 | 0 | 1.90 s |
+| `FRASER 2.6.1` | 110 of 110 | 0 of 10 | 0 | 218.7 s |
 
 On the public 12-sample `FRASER` example, `FRASER 2.6.1` makes no significant calls and pulsar refuses to run, because
 it requires 25 samples.

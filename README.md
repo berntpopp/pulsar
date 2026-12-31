@@ -34,9 +34,9 @@ Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). P
 
 | Dataset | **pulsar** time | Comparator time | Speedup | **pulsar** RAM | Comparator RAM | Comparator |
 |---|---:|---:|---:|---:|---:|---|
-| PacBio Kinnex (5.00M reads) | **11m14s** | 98m27s | **8.8×** | **12.4 GiB** | 22.7 GiB | `minimap2 + bcftools + whatshap` |
+| PacBio Kinnex (5.00M reads) | **10m35s** | 98m27s | **9.3×** | **11.9 GiB** | 22.7 GiB | `minimap2 + bcftools + whatshap` |
 | Illumina (107.4M pairs) | **17m30s** | 114m40s | **6.6×** | **11.0 GiB** | 31.8 GiB | `STAR + bcftools` |
-| ONT direct RNA (7.01M reads) | **9m27s** | 44m42s | **4.7×** | **12.5 GiB** | 22.0 GiB | `minimap2 + bcftools + whatshap` |
+| ONT direct RNA (7.01M reads) | **9m27s** | 44m42s | **4.7×** | **12.0 GiB** | 22.0 GiB | `minimap2 + bcftools + whatshap` |
 
 Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session pulsar run took 34m53s, 3.3× faster).
 
@@ -50,7 +50,7 @@ F1 with `(Precision / Recall)` at higher depth, plus low-depth `DP >= 4` F1 (`pu
 | Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 vs **0.494** | `STAR + bcftools` |
 | ONT direct RNA (`DP >= 15`) | 0.393 (42.0% / 37.0%) | **0.404** (38.2% / 43.0%) | 0.331 vs **0.355** | `minimap2 + bcftools` |
 
-Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`.
+Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`.
 
 ### Simulated data
 
@@ -60,7 +60,7 @@ Evaluated on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/
 |---|---|---:|---:|---|
 | Splice junctions (Illumina) | Exact-position F1 | 0.894 | **0.920** | `STAR 2.7.11b` |
 | Gene counts (Illumina) | Fragments assigned | **99.7%** | 96.8% | `STAR`, `featureCounts 2.1.1` |
-| Splicing outliers (N=100) | Correct calls · time | **110/110 · 0.98 s** | 110/110 · 211.7 s | `FRASER 2.6.1` |
+| Splicing outliers (N=100) | Correct calls · time | **110/110 · 1.01 s** | 110/110 · 218.7 s | `FRASER 2.6.1` |
 | Expression outliers (N=100) | Calls (Jaccard 0.996) · time | **752 · 4.2 s** | 749 · 88.3 s | `OUTRIDER 1.28.1` |
 | Gene fusions (Illumina) | Recall / precision | 0.944 / **0.140** | **1.00** / 0.106 | `Arriba` |
 | Allele-specific expression (Illumina) | Precision / recall | **0.844** / 0.750 | 0.573 / **0.917** | `GATK ASEReadCounter` |
