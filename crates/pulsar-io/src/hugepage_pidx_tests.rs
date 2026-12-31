@@ -241,3 +241,35 @@ fn every_flipped_bit_of_a_pidx_is_refused() -> io::Result<()> {
     }
     fs::remove_file(&tmp)
 }
+
+#[test]
+fn huge_advised_zeroed_handles_zero_zst_small_exact_2m_and_large() {
+    assert_eq!(super::huge_advised_zeroed::<u64>(0), [0u64; 0]);
+    assert_eq!(super::huge_advised_zeroed::<()>(5).len(), 5);
+    for n in [17usize, 1 << 18, (5 << 17) + 3] {
+        let v = super::huge_advised_zeroed::<u64>(n);
+        assert_eq!(v.len(), n);
+        assert!(v.iter().all(|&x| x == 0));
+    }
+}
+
+#[test]
+fn pidx_magic_errors_name_unsupported_versions() {
+    let hdr = |magic: [u8; 8]| pulsar_core::index::PidxHeader {
+        magic,
+        num_primary: 64,
+        num_overflow: 0,
+        num_blocks: 0,
+        total_seeds: 0,
+        meta_len: 0,
+        reserved: [0; 2],
+    };
+    let msg = |m| {
+        super::parse_pidx_counts(&hdr(m), 0)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    };
+    assert!(msg(*b"PULSAR\x04\x00").contains("unsupported .pidx version 4"));
+    assert!(msg(*b"NOTPIDX\x00").contains("invalid .pidx magic header"));
+}

@@ -101,6 +101,7 @@ struct ArtifactSpec<'a> {
 }
 
 fn main() -> ExitCode {
+    pulsar_io::hugepage::return_large_frees_to_system();
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
