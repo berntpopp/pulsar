@@ -17,7 +17,8 @@ fn run_split(
     pair: (&LongReadAlignment, &LongReadAlignment),
 ) -> SplitRes {
     let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
-    classify_supplementary_split(idx, spans, meta, pair, (&mut fus, &mut bsj));
+    let subs = (pair.0, pair.1, pair.1);
+    classify_supplementary_split(idx, spans, meta, subs, (&mut fus, &mut bsj));
     (fus, bsj)
 }
 
@@ -71,12 +72,16 @@ fn pwm_symmetry_annotated_4bp_microexon_multipass_circrna_and_inverted_supp() {
     assert_eq!(bsj.get(&(0, 1500, 1000, st)), Some(&1));
     (inv.chrom_id, inv.is_rc, inv.start, inv.end) = (1, true, 2000, 2140);
     (inv.q_start, inv.q_end) = (10, 150);
+    inv.cigar = [(10, 4), (140, 0), (10, 4)]
+        .map(|(n, op)| (n << 4) | op)
+        .to_vec();
+    inv.nm = 7;
     let (fus, _) = run_split(&idx, &[], (0, 400, 560, false), (&p, &inv));
     assert_eq!(
         (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
         (1500, 2140)
     );
-    assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,"));
+    assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,60,7;"));
 }
 
 /// #395: with per-chrom transcript spans, accept < 500 kb same-strand clinical fusions

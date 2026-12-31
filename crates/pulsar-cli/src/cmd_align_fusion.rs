@@ -571,7 +571,7 @@ pub(crate) fn sa_tags_by_read(fusions: &[FusionCandidate]) -> BTreeMap<usize, &s
 }
 
 /// Supplementary record described by the primary's `sa_tag`, with the reciprocal `SA:Z` back to the
-/// primary line. ponytail: `SEQ`/`QUAL` are `*` and the CIGAR is the detector's ungapped `SA` CIGAR.
+/// primary line. ponytail: `SEQ`/`QUAL` are `*`.
 pub(crate) fn format_supplementary(primary_line: &str, sa_tag: &str) -> Option<String> {
     let f: Vec<&str> = primary_line.split('\t').collect();
     let (qname, rname, pos, mapq, cigar) = (f.first()?, f.get(2)?, f.get(3)?, f.get(4)?, f.get(5)?);
@@ -582,12 +582,13 @@ pub(crate) fn format_supplementary(primary_line: &str, sa_tag: &str) -> Option<S
         .unwrap_or("0");
     let sa = sa_tag.strip_prefix("SA:Z:")?.trim_end_matches(';');
     let s: Vec<&str> = sa.split(',').collect();
-    let (chr_b, pos_b, strand_b, cig_b, mq_b) =
-        (s.first()?, s.get(1)?, s.get(2)?, s.get(3)?, s.get(4)?);
+    let &[chr_b, pos_b, strand_b, cig_b, mq_b, nm_b] = s.as_slice() else {
+        return None;
+    };
     let p_strand = ['+', '-'][usize::from(flag & 0x10 != 0)];
-    let s_flag = 0x800 | [0, 0x10][usize::from(*strand_b == "-")];
+    let s_flag = 0x800 | [0, 0x10][usize::from(strand_b == "-")];
     Some(format!(
-        "{qname}\t{s_flag}\t{chr_b}\t{pos_b}\t{mq_b}\t{cig_b}\t*\t0\t0\t*\t*\tSA:Z:{rname},{pos},{p_strand},{cigar},{mapq},{nm};"
+        "{qname}\t{s_flag}\t{chr_b}\t{pos_b}\t{mq_b}\t{cig_b}\t*\t0\t0\t*\t*\tNM:i:{nm_b}\tSA:Z:{rname},{pos},{p_strand},{cigar},{mapq},{nm};"
     ))
 }
 

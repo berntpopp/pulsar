@@ -57,6 +57,14 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333 (0.332 for the same
   number of known SNVs), with 28 more true and 20 more false SNVs.
 
+### Long reads: supplementary records of fusions
+
+- **Affected:** the supplementary records and `SA` tags that `--out-fusions` adds to SAM and BAM files. The fusion table and
+  all other records are unchanged.
+- **`NM` and `CIGAR`:** Supplementary records had no `NM`, their `SA` tag said 0, and their `CIGAR` was a single match
+  block, also across introns. They now have the exact `NM` and a `CIGAR` with introns and gaps, as primary records do.
+- **Effect on simulated reads:** all 1,426 supplementary records match an `NM` recomputed from the reference.
+
 ### Short reads: micro-exons and `XS`
 
 - **Affected:** alignments, `--out-fraser`, `--out-sj`, `--out-exon-counts`, `--out-bedgraph` and `--out-qc`. `--out-vcf` and
