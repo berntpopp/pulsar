@@ -1,6 +1,6 @@
 # v0.29 audit: speed and correctness
 
-- **Baseline:** `5867cf2` (v0.28.0). **Speed only:** `5fda9dd`. **Speed and fixes:** `f164b17`.
+- **Baseline:** `5867cf2` (v0.28.0). **Speed only:** `5fda9dd`. **First round of fixes:** `f164b17`. **Final build:** `1e6f595`.
 - **Hardware:** Intel Cascade Lake cluster nodes, 16 threads. CPU comparisons ran alternately on one exclusive node.
 - **Data:** HG002 Illumina (107.4M pairs), Kinnex (5.00M) and ONT direct RNA (7.01M); HG001 ONT direct RNA (150,000, held
   out); 10M simulated pairs. GRCh38 with GENCODE v46. Long-read seed `--seed 42`.
@@ -11,8 +11,8 @@
 | Gate | Result | Verdict |
 | --- | --- | --- |
 | Speed-only build gives the same output | identical on 3 full data sets, 3 subsets and 10M simulated pairs | PASS |
-| 16 and 3 threads give the same output (both builds, subsets) | identical on 3 of 3 | PASS |
-| Tests | speed only 930/930, with fixes 942/942 | PASS |
+| 16 and 3 threads give the same output (all builds, subsets) | identical on 3 of 3 | PASS |
+| Tests | speed only 930/930, final build 955/955 | PASS |
 | Fixes do not lower GIAB SNV or indel F1 at `DP >= 4` | Kinnex 500k and 5.00M, ONT 7.01M, HG001 | PASS |
 
 ## Speed
@@ -29,6 +29,22 @@ and the fixed build were measured in separate jobs. Peak memory did not change.
 | Kinnex, 500k | 435.7 | 352.1 (-19%) | 361.6 (-17%) |
 | ONT direct RNA, 500k | 265.9 | 253.5 (-5%) | 258.0 (-3%) |
 | Simulated, 10M pairs | 1,117.8 | 1,042.3 (-7%) | not measured |
+
+### Final build
+
+The final build adds the fixes from a second review and the memory changes. It was compared with the baseline on the same
+node: medians of 3 alternating runs for subsets, one run for full data sets.
+
+| Data | User CPU baseline | Final | Peak memory baseline | Final |
+| --- | ---: | ---: | ---: | ---: |
+| Illumina, 1M pairs | 155.5 | 139.3 (-10%) | 8.70 GB | 8.29 GB |
+| Kinnex, 500k | 435.7 | 362.9 (-17%) | 8.62 GB | 8.10 GB |
+| ONT direct RNA, 500k | 265.6 | 260.9 (-2%) | 8.51 GB | 7.93 GB |
+| Kinnex, full | 4,244 | 3,502 (-17%) | 12.58 GB | 12.62 GB |
+| ONT direct RNA, full | 3,588 | 3,520 (-2%) | 12.70 GB | 12.65 GB |
+| Index build, GRCh38 (memory change only) | 144.0 | 147.5 (+2%) | 12.00 GB | 8.32 GB |
+
+Wall time of the 1M pair run did not change (19.7 s).
 
 ## Variant calls against GIAB (`DP >= 4`)
 
@@ -47,12 +63,16 @@ fixed build's F1 would be 0.3320 and 0.2855.
 Phasing switch errors are the same before and after: 10 (Kinnex 5.00M), 1 (Kinnex 500k) and 1 (ONT). On Kinnex 5.00M, nearly
 all of the gain comes from the two phasing fixes; joining split gaps alone adds 69 true indels.
 
+The final build gives the same calls as the first round on Kinnex 500k, and 549 true and 481 false SNVs on HG001.
+
 ## Long-read junctions on real data
 
 | Data | Annotated junctions | Unannotated junctions | Alignments ending in a gap |
 | --- | --- | --- | --- |
 | HG001 ONT direct RNA, 150k | 370,733 → 382,094 | 9,943 → 5,901 | 724 → 0 |
 | HG002 Kinnex, 500k | 1,271,647 → 1,271,663 | 58,519 → 58,500 | 73 → 0 |
+
+The final build finds 388,700 annotated and 5,844 unannotated junctions on HG001, and 1,271,858 and 58,313 on Kinnex 500k.
 
 Real reads have no known true junctions, and one fix prefers annotated exons, so part of this shift is expected by design.
 Simulated reads with 10% of transcripts hidden from the aligner show fewer false (583 → 370) and fewer missed (1,092 → 815)
@@ -70,6 +90,16 @@ the fixes of the row. The `MAPQ` row was not repeated with a second seed.
 | ONT cDNA correct placements | poly(A) seeds, middle exons, alignment ends | 119,955 | 120,693 |
 | Wrong locus with `MAPQ` 60, ONT cDNA / direct RNA | tandem copies | 318 / 287 | 62 / 69 |
 | Short reads: exact alignments of 1,260 micro-exon reads | micro-exons (separate synthetic set) | 0 | 1,121 |
+
+Final build, 100,000 held-out reads per platform (second seed), junctions counted per read:
+
+| Data | True | False | Missed | F1 |
+| --- | --- | --- | --- | --- |
+| ONT cDNA | 144,558 → 153,713 | 6,043 → 3,856 | 20,616 → 11,461 | 0.916 → 0.953 |
+| ONT direct RNA | 239,591 → 239,846 | 2,035 → 1,738 | 2,900 → 2,645 | 0.990 → 0.991 |
+| HiFi | 406,789 → 406,804 | 8,008 → 7,944 | 6,768 → 6,753 | 0.982 → 0.982 |
+
+ONT cDNA reads left unmapped rise from 562 to 1,960.
 
 ## Commands
 
