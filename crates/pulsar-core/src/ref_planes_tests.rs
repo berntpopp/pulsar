@@ -1,4 +1,4 @@
-use super::{ChromPlanes, RefAltCacheBlock};
+use super::{ChromPlanes, RefAltCacheBlock, simd};
 
 fn seqs() -> (Vec<u8>, Vec<u8>) {
     let r: Vec<u8> = (0..1_000u32)
@@ -146,6 +146,24 @@ fn scan_pattern_matches_scalar_oracle_across_word_and_snp_boundaries() {
     );
 }
 
+fn check_vec4(
+    planes: &ChromPlanes,
+    r: (usize, usize),
+    pat: (&[u64], &[u64]),
+    want: &[usize],
+    cap: usize,
+) {
+    let mut out = vec![0usize; cap];
+    let n = match planes {
+        ChromPlanes::RefOnly(p) => simd::scan_vec4_blocks(p, r, pat, &mut out),
+        ChromPlanes::Dual(d) => simd::scan_vec4_blocks(d, r, pat, &mut out),
+    };
+    assert_eq!(&out[..n], want, "vec4 r={r:?} k={}", pat.0.len());
+    if let Some(n) = planes.scan_avx2(r, pat, &mut out) {
+        assert_eq!(&out[..n], want, "avx2 r={r:?} k={}", pat.0.len());
+    }
+}
+
 /// Exercise both `scalar` and `vec4` scan paths directly against the scalar oracle across
 /// word/block/4-word boundaries, dense SNPs (including at `p2[0]` boundaries), lengths `1..=64`,
 /// tight output caps, and ranges past the end of `planes`.
@@ -201,9 +219,7 @@ fn scan_scalar_and_vec4_paths_match_oracle_exhaustively() {
             let n_sc = planes.scan_scalar((s_lo, last_start), pat, &mut o_sc);
             assert_eq!(&o_sc[..n_sc], &want[..], "scalar s=({s_lo},{s_hi}) k={k}");
             if k >= 6 {
-                let mut o_v4 = vec![0usize; cap];
-                let n_v4 = planes.scan_vec4((s_lo, last_start), pat, &mut o_v4);
-                assert_eq!(&o_v4[..n_v4], &want[..], "vec4 s=({s_lo},{s_hi}) k={k}");
+                check_vec4(planes, (s_lo, last_start), pat, &want, cap);
             }
         }
     }
