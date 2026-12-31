@@ -38,13 +38,18 @@ pub(super) fn build_extra(
     expressed: &[super::ExpressedGeneRow],
     idx: usize,
 ) -> ExtraSample {
-    let by_id: FxHashMap<&str, &GeneQuantRecord> =
-        sample.iter().map(|r| (r.gene_id.as_str(), r)).collect();
+    let mut by_id: FxHashMap<&str, (f64, f64, f64)> = FxHashMap::default();
+    for r in sample {
+        let sum = by_id.entry(r.gene_id.as_str()).or_insert((0.0, 0.0, 1.0));
+        *sum = (
+            sum.0 + f64::from(r.raw_fragments),
+            sum.1 + r.tpm.max(0.0),
+            sum.2.min(r.ase_padj_fdr),
+        );
+    }
     let (mut rows, mut ratios) = (Vec::with_capacity(expressed.len()), Vec::new());
     for g in expressed {
-        let row = by_id.get(g.gene_id.as_str()).map_or((0.0, 0.0, 1.0), |r| {
-            (f64::from(r.raw_fragments), r.tpm.max(0.0), r.ase_padj_fdr)
-        });
+        let row = (by_id.get(g.gene_id.as_str()).copied()).unwrap_or((0.0, 0.0, 1.0));
         rows.push(row);
         if row.0 > 0.0 {
             let pos: Vec<f64> = g.counts.iter().copied().filter(|&c| c > 0.0).collect();

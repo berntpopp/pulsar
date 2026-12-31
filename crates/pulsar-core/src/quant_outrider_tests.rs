@@ -90,6 +90,28 @@ fn records(y: &[Vec<f64>], dropout: Option<(usize, usize)>) -> Vec<Vec<GeneQuant
         .collect()
 }
 
+/// A GTF can use one `gene_id` on two contigs (chrX/chrY PAR copies): `--out-counts` then has two rows.
+#[test]
+fn rows_of_one_gene_id_on_two_contigs_add_up() {
+    let whole = records(&cohort(30, 400, false, 5), None);
+    let mut split = whole.clone();
+    let mut part = split[3][7].clone();
+    (part.chrom_id, part.raw_fragments, part.tpm) = (1, 2, 2.0);
+    split[3][7].raw_fragments -= 2;
+    split[3][7].tpm -= 2.0;
+    split[3].push(part);
+    let counts = |c: &[Vec<GeneQuantRecord>]| {
+        let genes = collect_expressed_genes(c, 10.0);
+        let extra = build_extra(&c[3], &genes, 3);
+        let rows: Vec<f64> = extra.rows.iter().map(|r| r.0).collect();
+        (
+            genes.into_iter().map(|g| g.counts).collect::<Vec<_>>(),
+            rows,
+        )
+    };
+    assert_eq!(counts(&split), counts(&whole));
+}
+
 #[test]
 fn outrider_single_sample_loo_detects_nmd_dropout_and_regresses_batch_confounder() {
     let cohort = records(&cohort(12, 400, false, 3), Some((0, 0)));

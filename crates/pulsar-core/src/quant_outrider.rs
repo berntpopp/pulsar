@@ -373,9 +373,10 @@ fn collect_expressed_genes<S: AsRef<[GeneQuantRecord]>>(
                 });
                 id
             });
-            rows[gi].tpms[s] = r.tpm.max(0.0);
-            rows[gi].ase_fdrs[s] = r.ase_padj_fdr;
-            rows[gi].counts[s] = f64::from(r.raw_fragments);
+            // A `gene_id` on two contigs (chrX/chrY PAR copies) has two rows in a sample.
+            rows[gi].tpms[s] += r.tpm.max(0.0);
+            rows[gi].ase_fdrs[s] = rows[gi].ase_fdrs[s].min(r.ase_padj_fdr);
+            rows[gi].counts[s] += f64::from(r.raw_fragments);
         }
     }
     rows.retain(|g| median(&g.counts) >= min_median_count);
