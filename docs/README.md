@@ -1,49 +1,36 @@
-# pulsar documentation
+# Documentation
 
-pulsar aligns short and long RNA-seq reads and screens cohorts for splicing and expression outliers. To install it and run your first sample, start with the [project README](../README.md).
+These pages describe pulsar v0.28.0. For an overview and quick start, see the project [README](../README.md).
 
-## Find what you need
+## User guide
 
-| I want to… | Read |
-|---|---|
-| Install pulsar and run a sample | [Project README](../README.md) |
-| Look up an option, output column, or exit code | [CLI and output guide](cli-guide.md) |
-| Check whether pulsar suits my data | [Known limits](known-limits.md) |
-| Compare speed, memory, and accuracy | [Benchmark report](benchmarks/current-release.md) |
-| Understand why results differ from another tool or release | [Intended divergences](intended-divergences.md) |
+| Page | Contents |
+| --- | --- |
+| [Command-line guide](cli-guide.md) | Commands, options, output files, configuration, and exit codes |
+| [Known limits](known-limits.md) | Unsupported inputs, error modes, and cohort requirements |
+| [Intended divergences](intended-divergences.md) | Deliberate output changes between releases, and differences from other tools |
 
-## Use pulsar
+## Benchmarks
 
-- **[CLI and output guide](cli-guide.md):** `index`, `align`, `splice-screen`, and `outrider`, including BAM output, library strandedness, gene and exon counts, allele-specific expression, fusions, configuration, and exit codes. The guide follows the `main` branch.
-- **[Known limits](known-limits.md):** unsupported inputs, edge cases, and situations where results need extra care.
-- **[Intended divergences](intended-divergences.md):** deliberate output changes between releases and differences from other tools.
+| Page | Contents |
+| --- | --- |
+| [Benchmark report](benchmarks/current-release.md) | Speed, memory, and accuracy, with methods and tool versions |
+| [Benchmark data](benchmarks/benchmarks.toml) | The numbers shown in the README |
+| [Results summary](../results/SUMMARY.md) | Generated summary of v0.26.0 and earlier validation runs |
+| [Hypotheses](../experiments/HYPOTHESES.md) | Performance and accuracy targets set before testing |
+| [Dataset manifest](../data_manifest.toml) | Sources, checksums, and licenses of the public datasets |
 
-## Check the evidence
+## Design and development
 
-- **[Benchmark report](benchmarks/current-release.md):** runtime, peak memory, and accuracy on Intel Xeon Cascade Lake cluster nodes. It covers real human data (GIAB HG002, held-out HG001, and SG-NEx) and data simulated with [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim). Comparators include `STAR`, `HISAT2`, `minimap2`, `bcftools`, `whatshap`, and `OUTRIDER`.
-- **[Regression tests and comparators](golden-gate-and-comparators.md):** the checks run on each change and before a release, and the benchmark format.
-- **[Results summary](../results/SUMMARY.md):** results from the current and earlier releases.
-- **[Hypotheses](../experiments/HYPOTHESES.md):** performance and accuracy targets set before testing.
-- **[Dataset manifest](../data_manifest.toml):** sources, SHA-256 checksums, and licenses of the public datasets.
+| Page | Contents |
+| --- | --- |
+| [Architecture](../ARCHITECTURE.md) | Design, algorithms, and mathematical specifications |
+| [Regression tests and comparators](golden-gate-and-comparators.md) | Checks run on each change and before a release |
+| [Contributing](../CONTRIBUTING.md) | How to propose a change |
+| [Agent guidelines](../AGENTS.md) | Engineering rules that every code change must follow |
+| [Changelog](../CHANGELOG.md) | Release history |
+| [Security policy](../SECURITY.md) | Reporting vulnerabilities |
 
-## Develop pulsar
-
-- **[Contributing](../CONTRIBUTING.md):** the clean-room rule, quality checks, and how to declare a change to output.
-- **[Architecture](../ARCHITECTURE.md):** design, algorithms, and mathematical specifications.
-- **[Repository rules](../AGENTS.md):** coding, testing, and safety rules for contributors and coding agents.
-- **[Changelog](../CHANGELOG.md):** release history.
-- **[Code of conduct](../CODE_OF_CONDUCT.md)** and **[security policy](../SECURITY.md):** community standards and private vulnerability reporting.
-- **[License](../LICENSE):** MIT.
-
-### Code layout
-
-The workspace has four crates. Each depends only on crates above it in this table.
-
-| Crate | Purpose |
-|---|---|
-| `pulsar-core` | Indexing, alignment, splicing, variant calling, phasing, and cohort models; no file access |
-| `pulsar-io` | Reading and writing FASTA, FASTQ, GTF, VCF, BAM, and `.pidx` files |
-| `pulsar-eval` | Benchmarks and comparisons with other tools |
-| `pulsar-cli` | The `pulsar` binary: `index`, `align`, `splice-screen`, `outrider`, `smoke`, `bench`, and `ga4gh-header` |
-
-The workspace denies `unsafe` Rust by default (see [`Cargo.toml`](../Cargo.toml)). Exceptions are limited to SIMD, huge-page and memory-mapping, and signal-cleanup modules. Each `unsafe` block documents why it is safe, and tests compare every SIMD routine with a scalar version.
+The [README](../README.md#crates) lists the four crates. `pulsar-core` depends on none of the others, and each of
+`pulsar-io`, `pulsar-eval`, and `pulsar-cli` depends only on the crates before it. `unsafe` Rust is denied by
+default; the exceptions are isolated modules for SIMD, huge pages, and signal handling.

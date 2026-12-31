@@ -1,114 +1,250 @@
-# pulsar `v0.27.0` Benchmark Report
+# Benchmark report (v0.28.0)
 
 [← Documentation index](../README.md)
 
-## `v0.27.0` Verified Cascade Lake Highlights
+This report collects the measurements that are current as of v0.28.0. Not every benchmark is repeated for each
+release, so every table names the version that was measured. Between v0.26.0 and v0.28.0, variant calling changed
+only for ONT direct RNA, for short-read indels next to splice sites, and at rare sites next to `N` bases.
 
-On exclusive Intel Xeon Gold 6240R (Cascade Lake, `16` threads) A/B runs vs `v0.26.0` ([`results/v027_cluster_sr_validation.md`](../../results/v027_cluster_sr_validation.md), [`results/v027_cluster_lr_403.md`](../../results/v027_cluster_lr_403.md)):
+**Main results**
 
-- **P1.1 (`HG002` `107.4M` PE, `3×` interleaved A/B + `perf`):** **`-10.15%` user CPU** (`16,238.34 s -> 14,589.89 s`), **`-17.53%` wall** (`21:13.05 -> 17:29.93`), and **`perf cycles:u -10.30%`** (peak RSS `10.97 GiB`).
-- **P1.2 (`sr_full10m_vcf`, `5×` interleaved A/B):** **`-18.95%` wall** (`2:02.23 -> 1:39.07`) and **`10.58 GiB` peak RSS** (`MaxThr = 24`, unchanged from `v0.26.0`).
-- **`STAR` `--out-sj` interop (`HG002` `107.4M` PE):** **`100%` motif and annotation agreement** (`286,620 / 286,620`), unique-count **Spearman `0.9881`**, and **`99.94%` strand agreement** (`176 / 286,620` non-canonical/`AT-AC` diffs), with `STAR --sjdbFileChrStartEnd` ingest and `1T == 4T` determinism passing.
-- **Reverted experimental changes:** Both P3.1 (`#421`, SR splice-adjacent indel margin: failed `$PULSAR_GATE` `CTRL_02` `4,809 TP / 1,600 FP` vs `>= 4,926 / <= 1,485` and `-1` `HG002` Indel TP across all 3 `hap.py` BEDs) and P3.2 (`#420`, `ont-drna` 2-bit QUAL weighting: failed held-out `HG001` dRNA `150k` and `HG002` `7.01M` dRNA F1) were **reverted** before tagging `v0.27.0`, so `v0.27.0` retains `v0.26.0`'s verified SR/LR calling baselines below.
+- pulsar was 4.7 to 8.8 times faster than multi-tool pipelines on three full-depth human datasets, with one caveat
+  for [Illumina timing](#illumina-timing).
+- On PacBio Kinnex, pulsar has higher SNP precision and lower recall than `minimap2 + bcftools`. Its F1 is higher
+  from a read depth of 8, and lower when sites with a depth of 4 to 7 are included.
+- On Illumina, SNP F1 is close to `STAR + bcftools` at full depth and lower on a subset of 1 million pairs.
+- On ONT direct RNA, `minimap2 + bcftools` has the higher SNP F1 on HG002, and pulsar on held-out HG001.
 
----
+**Setup**
 
-## `v0.26.0` Full Comparator Baseline Overview
+| | |
+| --- | --- |
+| **Hardware** | Intel Xeon Cascade Lake cluster nodes, 16 threads, unless noted |
+| **Comparators** | `STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302`, `bcftools 1.21`, `whatshap`, `featureCounts 2.1.1`, `FRASER 2.6.1`, `OUTRIDER 1.28.1`, `Arriba`, `GATK ASEReadCounter` |
+| **Truth, human data** | GIAB v4.2.1 for HG002 and HG001, scored with `hap.py` and `whatshap compare` |
+| **Truth, simulated data** | [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a simulator and scorer by the same author as pulsar |
+| **Reference** | GRCh38 with GENCODE v46 |
 
-pulsar `v0.26.0` is `3.3×` to `8.8×` faster and uses `1.75×` to `2.54×` less peak RAM than two-stage `STAR` or `minimap2 + bcftools` pipelines on full-depth `GIAB HG002` human RNA-seq datasets, while delivering higher SNP precision on PacBio Kinnex (`96.6%` at `DP >= 15`, F1 `0.904`) and `53×` lower phasing switch error (`0.03%`, `8/24,168` vs `657/37,676`). On low-depth sites (`DP >= 4`) and noisy ONT direct RNA, default inline calling trades recall for speed and precision; use `--call-preset sensitive` or run an external caller on pulsar's coordinate-sorted `.bam` + `.bai` when maximum sensitivity is required.
+## 1. Human data at full depth (GIAB HG002)
 
-- **Hardware:** Intel Xeon Cascade Lake cluster compute nodes (`16` threads unless noted).
-- **Evaluated Release Build:** pulsar `v0.26.0` (`65784e3`, `869` passed / `0` failed / `3` ignored workspace tests with `PULSAR_REQUIRE_DATA=1`, `63/63` golden gate PASS with `1T == 4T`), compared against `v0.25.0` (`2ed7652`) and intermediate `v0.26` development snapshot `63d11b9`.
-- **Simulator & Scorer:** [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim) `v0.2.8` (developed by the same author as pulsar; `seed = 42` for `matched_40k`, fixed `ChaCha8Rng`/`ChaCha20Rng` seeds for adversarial and `SMN1`/`SMN2` cohorts).
-- **External Comparators:** `STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302`, `bcftools 1.21`, `whatshap`, `R OUTRIDER 1.28.1`, `Bioconductor FRASER 2.6.1`.
+### Speed and memory
 
----
+| Dataset | Pipeline | Align + call + phase | Total | Peak RAM |
+| --- | --- | --- | ---: | ---: |
+| PacBio Kinnex, 5,000,000 reads | pulsar v0.26.0 | One run | **11m14s** | **12.44 GiB** |
+| | `minimap2 + bcftools + whatshap` | 44m53s + 45m08s + 8m27s | 98m27s | 22.68 GiB |
+| Illumina, 107,373,418 pairs | pulsar v0.27.0 | One run | **17m30s** | **10.97 GiB** |
+| | pulsar v0.26.0 | One run | 34m53s | 12.53 GiB |
+| | `STAR + bcftools` | 29m05s + 85m35s | 114m40s | 31.78 GiB |
+| ONT direct RNA, 7,013,649 reads | pulsar v0.26.0 | One run | **9m27s** | **12.53 GiB** |
+| | `minimap2 + bcftools + whatshap` | 19m19s + 23m15s + 2m08s | 44m42s | 21.97 GiB |
 
-## 1. Full-Depth Real Human `GIAB HG002` Benchmarks (16T Cascadelake)
+All aligners used 16 threads. `bcftools mpileup | bcftools call` ran as a single process with threaded compression,
+and `whatshap phase` ran on one thread. The Illumina pulsar runs also wrote gene counts and splice tables.
 
-Datasets: Illumina PE full (`107,373,418` pairs, `13.69 GiB`), PacBio Kinnex FLNC (`5,000,000` reads, `3.49 GiB`), ONT direct RNA full (`7,013,649` reads, `5.61 GiB`). No `GIAB HG002` ONT cDNA dataset exists in `data_RNAseq`.
+#### Illumina timing
 
-| Dataset & Tool | Wall (Align / Call / Phase = Total) | Peak RSS (`MaxThr`) | Primary Mapped (`Annot/Canon` Jx) | `DP >= 4` SNP P / R / F1 (INDEL F1 / FP) | `DP >= 8` SNP P / R / F1 (INDEL F1) | `DP >= 15` SNP P / R / F1 (INDEL F1) | `whatshap` Pairs / SwErr |
-|---|---|---|---|---|---|---|---|
-| **Kinnex `5.00M` — pulsar `v0.26.0` (`65784e3`)** | **`11m14s` all-in-one** (**`8.8×` faster**) | **`12.44 GiB`** (`20`) | **`4,999,916` (`99.998%`)** (`95.6%/98.6%`) | `0.923 / 0.598 / 0.726` (`0.408` / `2,880`) | **`0.940 / 0.813 / 0.872`** (**`0.529`**) | **`0.966 / 0.848 / 0.904`** (**`0.583`**, `1,455` SNP FP) | **`24,168` / `0.03%`** (`8` sw) |
-| **Kinnex `5.00M` — pulsar `63d11b9`** | `12m51s` all-in-one | `12.44 GiB` (`177`) | `4,999,916` (`99.998%`) | `0.981 / 0.299 / 0.458` (`0.383` / `13,801`) | `0.983 / 0.520 / 0.680` (`0.511`) | `0.987 / 0.644 / 0.779` (`0.565`) | `18,382` / `0.34%` (`62` sw) |
-| **Kinnex `5.00M` — `minimap2 + bcftools + whatshap`** | `44m53s` + `45m08s` + `8m27s` = `98m27s` | `22.68 GiB` (`1.82×`) | `4,999,142` (`99.98%`) (`96.1%/98.2%`) | `0.748 / 0.839 / 0.791` (`0.418`, `48,202` SNP FP) | `0.781 / 0.928 / 0.848` (`0.489`) | `0.797 / 0.961 / 0.871` (`0.512`, `12,068` SNP FP) | `37,676` / `1.74%` (`657` sw) |
-| **PE `107.4M` — pulsar `v0.26.0` (`65784e3`)** | **`34m53s` all-in-one** (**`3.3×` faster**) | **`12.53 GiB`** (`21`) | **`207.8M` (`96.76%`)** (`97.6%/99.8%`) | **`0.551` / `0.430` / `0.483`** (**`0.281`**) | **`0.551 / 0.711 / 0.621`** (**`0.357`**) | **`0.642 / 0.878 / 0.742`** (`0.433`) | — |
-| **PE `107.4M` — `STAR + bcftools`** | `29m05s` + `85m35s` = `114m40s` | `31.78 GiB` (`2.54×`) | `201.6M` (`93.86%`) | `0.516 / 0.475 / 0.494` (`0.270`) | `0.592 / 0.622 / 0.607` (`0.351`) | *(not measured)* | — |
-| **ONT dRNA `7.01M` — pulsar `v0.26.0` (`65784e3`)** | **`9m27s` all-in-one** (**`4.7×` faster**) | **`12.53 GiB`** (`20`) | **`2,533,886` (`36.13%`)** (`97.8%/99.1%`) | `0.258 / 0.170 / 0.205` (**`314` INDEL FP, `-98.5%`**) | `0.262 / 0.245 / 0.253` (`0.026` / `234` FP) | `0.251 / 0.287 / 0.268` (**`61` INDEL FP, `-99.0%`**) | **`275` / `0.36%`** (`1` sw) |
-| **ONT dRNA `7.01M` — pulsar `63d11b9`** | `8m50s` all-in-one | `12.53 GiB` (`176`) | `2,533,886` (`36.13%`) | `0.417 / 0.103 / 0.165` (`20,839` INDEL FP) | `0.421 / 0.149 / 0.221` (`14,702` FP) | `0.425 / 0.190 / 0.263` (`6,356` FP) | `247` / `0.40%` (`1` sw) |
-| **ONT dRNA `7.01M` — `minimap2 + bcftools + whatshap`** | `19m19s` + `23m15s` + `2m08s` = `44m42s` | `21.97 GiB` (`1.75×`) | `2,483,101` (`35.40%`) (`96.6%/99.5%`) | `0.404 / 0.316 / 0.355` (`2,136` INDEL FP) | `0.396 / 0.384 / 0.390` (`0.016` / `1,463` FP) | `0.382 / 0.430 / 0.404` (`880` INDEL FP) | `430` / `1.16%` (`5` sw) |
+The v0.27.0 time is the median of three runs with a node reserved for them. In that session, v0.26.0 took 21m13s,
+so v0.27.0 is 17.5% faster (10.2% less CPU time). `STAR + bcftools` was not repeated there. It was first compared
+with the 34m53s run of v0.26.0. The speedup is therefore 3.3 times in the original comparison and 6.6 times with the
+newer pulsar time.
 
-*Methodology notes:*
-- **Per-tool callable denominators:** Recall at `DP >= 4`, `DP >= 8`, and `DP >= 15` is evaluated with `hap.py` inside each aligner's own callable depth mask within the GIAB high-confidence BED. Because aligners differ in mapped read count and splice placement, their callable truth denominators differ slightly (for example, on `HG002` PE `1M` at `DP >= 4`: `~9,618` sites for pulsar vs `~9,172` for `STAR` vs `~8,868` for `HISAT2`).
-- **Comparator threading:** All aligners (`pulsar`, `STAR`, `HISAT2`, `minimap2`) ran with `16` threads. `bcftools mpileup | bcftools call` ran with standard single-process calling plus threaded BGZF I/O, and `whatshap phase` ran single-threaded per standard usage.
-- **Full-depth PE SNP precision:** On `107.4M` PE pairs at `DP >= 4`, both pulsar (`55.1%`) and `STAR + bcftools` (`51.6%`) encounter biological Alu/intronic RNA editing (`Ti/Tv 3.49`).
-- **ONT dRNA `65784e3` verification:** Full `7.01M` dRNA metrics above are from `3accdab` (`9m27s`, `MaxThr = 20`), with `65784e3` completing alignment/calling in `9m32s` (`MaxThr = 20`) and verified on both `HG002` `100k` and held-out `HG001` `150k` below; `Hifi` outputs are verified byte-identical between `3accdab` and `65784e3`, and SR outputs are byte-identical between `63d11b9` and `65784e3`.
+#### Later speedups
 
----
+On subsets of 500,000 reads, v0.28.0 used 18.9% less CPU time than v0.27.0 on Kinnex (11.2% less wall time) and
+12.0% less on ONT direct RNA (6.2% less wall time), with identical output. The full datasets were not timed again.
 
-## 2. Real Human Subsamples (`HG002`, `--call-preset sensitive`) & Held-Out `HG001/NA12878`
+### SNP accuracy
 
-| Dataset & Tool (16T align) | Wall (Align + Call/Phase) | Peak RSS | `DP >= 4` SNP P / R / F1 | `DP >= 8` / `DP >= 15` SNP F1 | `DP >= 4` INDEL TP / FP (F1) | `whatshap` Pairs / SwErr |
-|---|---:|---:|---:|---:|---:|---:|
-| **`HG002` PE 1M — pulsar `v0.26.0` (default)** | `0:29.19` | **`8.32 GiB`** | **`0.860`** / `0.309` / `0.454` | **`0.769`** / **`0.891`** | `215` TP (`0.270` F1) | — |
-| **`HG002` PE 1M — pulsar `v0.26.0` (`--call-preset sensitive`)** | `0:29` | `8.32 GiB` | `0.617` / **`0.549`** / `0.581` (`5,282` TP) | — | `416` TP (`+93.5%`, rec `0.365`) | — |
-| **`HG002` PE 1M — `STAR 2.7.11b + bcftools`** | `0:33.83 + 6:50.06` (`idx 18:21`) | `29.90 GiB` | `0.808` / `0.475` / `0.598` | `0.759` / `0.854` | (`0.387` F1) | — |
-| **`HG002` PE 1M — `HISAT2 2.2.1 + bcftools`** | `0:22.25 + 6:26.49` (`idx 17:54`) | `4.36 GiB` | `0.728` / `0.690` / `0.709` | — | (`0.411` F1) | — |
-| **`HG002` Kinnex 100k — pulsar `v0.26.0` (`65784e3`)** | **`0:24.5`** | **`7.94 GiB`** | **`0.954`** / `0.435` / **`0.597`** (`1,607` TP) | **`0.817`** / **`0.815`** (`98.1%` prec) | `35` FP (`-78.4%`; `DP>=15` F1 **`0.613`**) | **`318` / `0.0000`** |
-| **`HG002` Kinnex 100k — `minimap2 + bcftools + whatshap`** | `2:06.88 + 3:18.29 + 0:17.52` | `19.37 GiB` | `0.942` / `0.802` / `0.866` | — / (`0.436` INDEL F1) | (`0.388` F1) | `618` / `0.0016` |
-| **`HG002` dRNA 100k — pulsar `v0.26.0` (`65784e3`)** | **`0:15.6`** | **`7.90 GiB`** | **`0.573`** / `0.101` / `0.171` (`102` TP) | `0.272` / `0.345` (`63.2%` prec) | **`14` FP (`-97.6%`; `2` at `DP>=15`)** | **`59` / `0.0000`** |
-| **`HG002` dRNA 100k — `minimap2 + bcftools + whatshap`** | `1:27.63 + 2:42.65 + 0:13.95` | `18.36 GiB` | `0.545` / `0.327` / `0.409` | — / (`58.5%` prec) | `1 / 19` (`0.020` F1) | `102` / `0.0000` |
-| **Held-out `HG001` dRNA 150k — pulsar `v0.26.0` (`65784e3`)** | **`0:33.5`** | **`7.85 GiB`** | **`0.404`** / `0.080` / `0.134` (`226` TP)* | `0.235` / `0.307` (`50.3%` prec) | **`86` FP (`-97.5%`; `6` at `DP>=15`)** | — |
-| **Held-out `HG001` dRNA 150k — `minimap2 + bcftools`** | `1:55.03 + 10:32.84` | `18.36 GiB` | `0.261` / `0.176` / `0.211` (`487` TP) | — | `1 / 26` | — |
+Precision / recall / F1 at sites with at least the given read depth (`DP`).
 
-*\*Honest trade-off (`docs/known-limits.md`): on strictly held-out `HG001/NA12878` dRNA, `v0.26.0` cuts indel FPs by `97.5%` (`3,389 -> 86`) and lifts SNP TPs (`198 -> 226`) while staying `+14.3 pp` more precise than `minimap2 + bcftools` (`0.404` vs `0.261`), but sits below `v0.25.0`'s `0.667` SNP precision due to lowered phase-component `GQ` and CIGAR-direct fallback on `OntDrna`. An experimental `v0.27` 2-bit QUAL weighting pass (`P3.2`, `#420`) was evaluated on Cascade Lake and **reverted** after failing the held-out `HG001` dRNA `150k` gate (`TP 207 < 226`, `+3.36 pp < +5.00 pp` vs Arm 3) and `HG002` `7.01M` dRNA F1 gate (`0.2826 < 0.35`); see [`results/v027_cluster_lr_403.md`](../../results/v027_cluster_lr_403.md).*
+| Dataset | Pipeline | `DP >= 4` | `DP >= 8` | `DP >= 15` |
+| --- | --- | --- | --- | --- |
+| PacBio Kinnex | pulsar v0.26.0 | 0.923 / 0.598 / 0.726 | 0.940 / 0.813 / **0.872** | 0.966 / 0.848 / **0.904** |
+| | `minimap2 + bcftools` | 0.748 / 0.839 / **0.791** | 0.781 / 0.928 / 0.848 | 0.797 / 0.961 / 0.871 |
+| Illumina | pulsar v0.26.0 | 0.551 / 0.430 / 0.483 | 0.551 / 0.711 / **0.621** | 0.642 / 0.878 / 0.742 |
+| | `STAR + bcftools` | 0.516 / 0.475 / **0.494** | 0.592 / 0.622 / 0.607 | Not measured |
+| ONT direct RNA | pulsar v0.28.0 | 0.438 / 0.266 / 0.331 | Not reported | 0.420 / 0.370 / 0.393 |
+| | `minimap2 + bcftools` | 0.404 / 0.316 / **0.355** | 0.396 / 0.384 / 0.390 | 0.382 / 0.430 / **0.404** |
 
----
+- **Recall denominators differ slightly.** Recall is measured where each aligner reaches the given depth, within the
+  GIAB high-confidence regions. On 1 million Illumina pairs at `DP >= 4`, this covers about 9,618 sites for pulsar,
+  9,172 for `STAR`, and 8,868 for `HISAT2`.
+- **RNA editing lowers Illumina precision** for both pipelines, mostly in Alu repeats and introns.
 
-## 3. Scale, Memory Footprint & Cohort Benchmarks (16T Cascadelake, `v0.26.0` vs `v0.25.0` & R `OUTRIDER`)
+### Indel accuracy
 
-| Workload (16T unless noted) | `v0.25.0` Wall / CPU | `v0.26.0` Wall / CPU | Peak RSS (`v0.25.0 -> v0.26.0`) | Parity & Determinism |
-|---|---:|---:|---:|---|
-| **GRCh38 `.pidx` build** | `0:50.64` / `211.7s` | **`0:46.51`** (`-8.2%`) / `213.4s` | `12.01 -> 12.45 GiB` | `.pidx` SHA-256 byte-identical; `16T == 3T` PASS |
-| **10M simulated GRCh38 PE + VCF + `--write-bai`** | `2:33` / `1954.3s` (`63d11b9`) | `2:48.46` / **`1781.5s`** (`-9.1%` CPU) | **`11.39 -> 10.67 GiB`** (`max_threads = 21`) | 8/8 outputs byte-identical (`65784e3 == 63d11b9`); `16T == 3T` PASS; `50/50` `.bai` checks PASS |
-| **Simulated GRCh38 ONT cDNA (`2.7 GB` FASTQ)** | `8:13`–`8:31` / `6348s` | **`7:21.85`** (`-11..14%`) / **`5420s`** | **`10.35 -> 10.26 GiB`** | Bounded RSS (`-5.19 GiB` table release before phasing) |
-| **Simulated PacBio HiFi `--out-bam --write-bai`** | `2:20` (SAM) | **`2:04.65`** (16T) / `6:36.78` (3T) | `1.13 GiB` (16T) / `1.03 GiB` (3T) | `16T == 3T` BAM records, VCF, ASJ byte-identical; `samtools quickcheck`/`idxstats` PASS |
-| **100-sample simulated GRCh38 `splice-screen`** | `1:28.69` / `1198.1s` | **`1:11.85`** (`-18.9%`) / **`914.1s`** | `4.64 -> 4.70 GiB` | SHA-256 byte-identical to `v0.25.0` & `3T` |
-| **100-sample simulated GRCh38 `splice-screen --gtf`** | — | **`1:22.36`** (16T) / `3:34.12` (3T) | `5.11 GiB` (16T) / `4.85 GiB` (3T) | `16T == 3T` byte-identical (`1,068` gene calls from `2,753` jx calls) |
-| **100-sample simulated GRCh38 `outrider`** | `0:08` | **`0:07.95`** (vs R `6:51.26`, **`51.7×`** faster) | **`1.23 GiB`** (vs R `2.38 GiB`) | SHA-256 byte-identical to `v0.25.0`; call sets differ (`1,026` pulsar vs `718` R `OUTRIDER 1.28.1`) |
+| Dataset | Pipeline | F1 at `DP >= 4` / `8` / `15` | False positives at `DP >= 4` |
+| --- | --- | --- | ---: |
+| PacBio Kinnex | pulsar v0.26.0 | 0.408 / 0.529 / 0.583 | 2,880 |
+| | `minimap2 + bcftools` | 0.418 / 0.489 / 0.512 | Not reported |
+| Illumina | pulsar v0.26.0 | 0.281 / 0.357 / 0.433 | 28,210 |
+| | `STAR + bcftools` | 0.270 / 0.351 / not measured | Not reported |
+| ONT direct RNA | pulsar v0.28.0 | Not reported | 320 |
+| | `minimap2 + bcftools` | 0.016 at `DP >= 8` | 2,136 |
 
----
+On Illumina, v0.28.0 has 35 to 43 fewer indel false positives than v0.27.0 and loses no true positives. ONT direct
+RNA indel F1 was 0.026 at `DP >= 8` in v0.26.0.
 
-## 4. Simulated Ground-Truth Accuracy ([`pulsar-sim`](https://github.com/berntpopp/pulsar-sim) `v0.2.8`, `65784e3` vs `v0.25.0`)
+### Phasing and mapping
 
-### 4.1 Stratified `matched_40k` (`40,000` reads/pairs per platform, `seed = 42`)
+| Dataset | Pipeline | Phased pairs | Switch errors | Reads mapped | Junctions annotated / canonical |
+| --- | --- | ---: | ---: | ---: | --- |
+| PacBio Kinnex | pulsar v0.26.0 | 24,168 | 8 (0.03%) | 99.998% | 95.6% / 98.6% |
+| | `minimap2 + bcftools + whatshap` | 37,676 | 657 (1.74%) | 99.98% | 96.1% / 98.2% |
+| Illumina | pulsar v0.26.0 | – | – | 96.76% | 97.6% / 99.8% |
+| | `STAR + bcftools` | – | – | 93.86% | Not reported |
+| ONT direct RNA | pulsar v0.28.0 (mapping: v0.26.0) | 408 | 0.25% | 36.13% | 97.8% / 99.1% |
+| | `minimap2 + bcftools + whatshap` | 430 | 5 (1.16%) | 35.40% | 96.6% / 99.5% |
 
-| Platform | `jx_f1_0bp` (`v0.25.0 -> v0.26.0`) | `snp_f1` | `indel_f1` | `mec_switch_err` | `asj_f1` | `hp_flank_snp_f1` |
-|---|---:|---:|---:|---:|---:|---:|
-| **`sr`** | `0.8805 ->` **`0.8944`** (`+0.014`) | `0.8163 -> 0.8163` | `0.9333 -> 0.9333` | `0.0204 -> 0.0203` | `0.7024` | `0.7273 -> 0.7273` |
-| **`ont-cdna`** | `0.3734 ->` **`0.5342`** (`+0.161`) | `0.5500 -> 0.5500` | `0.4000 -> 0.4000` | `0.0350 ->` **`0.0249`** | **`0.8530`** | `0.2222 -> 0.2222` |
-| **`ont-drna`** | `0.7558 ->` **`0.8176`** (`+0.062`) | `0.5405 ->` **`0.5556`** | `0.4000 ->` **`0.6667`** (`+0.267`) | `0.0028 ->` **`0.0025`** | **`0.9231`** | `0.0000 -> 0.0000` |
-| **`hifi`** | `0.5652 ->` **`0.6933`** (`+0.128`) | `0.7143 ->` **`0.7727`** (`+0.058`) | `0.8571 -> 0.8000`\* | `0.0071 -> 0.0103`\* | **`0.9779`** | `0.2500 ->` **`0.4444`** (`+0.194`) |
+### Junction table compared with STAR
 
-*\*Documented in [`docs/intended-divergences.md`](../intended-divergences.md): on this 40k synthetic suite, HiFi `indel_f1` and `mec_switch_err` shifted modestly while real-data `5.00M` Kinnex INDEL F1 (`0.583`) and switch error (`0.03%`) improved strongly.*
+The v0.27.0 `--out-sj` table was compared with the `STAR` table on the 286,620 junctions that both report for the
+Illumina dataset. Motif and annotation status agree for all of them. Strand agrees for 99.94%; the 176 differences
+are at non-canonical or `AT-AC` junctions. Unique counts have a Spearman correlation of 0.988. `STAR` accepts the
+table through `--sjdbFileChrStartEnd`.
 
-### 4.2 Adversarial Stress Suite (7 Scenarios) & Simulated `SMN1`/`SMN2` Cohort
+## 2. Subsets and a held-out sample
 
-- **Indels & splice-adjacent deletions (SR):** `mapping_f1 = 0.9988`, `jx_f1 = 1.0`, `indel_f1 = 0.9756`, `0` false `PASS` SNVs near homozygous indels, `6/6` `6–12 bp` insertions, `6/6` `13–15 bp` insertions, `6/6` `6–15 bp` deletions, `4/6` splice-adjacent deletions.
-- **Paralog-adjacent fusions (SR):** Fusion calls `2 (P = 0.50) -> 1 (P = 1.0, R = 1.0)`, `mapping_f1 = 0.9959`, `1` false `PASS` SNV on paralog.
-- **Long-read `SMN` `MAPQ 0` `NH` & micro-exons:** `313/313` `MAPQ 0` records with `NH >= 2`, `0` false high-`MAPQ`, `6/6` annotated micro-exons.
-- **Diverged intronic exon copies (LR):** ONT cDNA false-junction rate `0.53%` (`jx_rec = 0.9669`, `prec = 0.9947`); HiFi false-junction rate `0.30%` (`jx_rec = 0.9663`, `prec = 0.9970`).
-- **Annotation-blind ONT phasing:** ONT cDNA `blind_snp_f1 = 0.9091` (`+6.3 pp`, `hp1_bias = 0.0000`, `0` switches); ONT dRNA `blind_snp_f1 = 0.8679` (`hp1_bias = 0.0004`, `0` switches).
-- **Cohort leverage & ASE overdispersion:** `7×`-deep complete loss detected (`True`), `2/2` 2-sibling losses (`0` null FPs), ASE power `4/4` under `20%` imbalanced genes (`0/16` null FPs).
-- **High-error short reads & pseudogenes:** `mapping_f1 = 0.9621`, `read_jx_rec = 0.9145`, `read_jx_prec = 0.9943`, `novel_jx_rec = 1.0`, `jx_prec = 0.9286`, `3` pseudogene misassignments.
-- **Simulated 40-sample `SMN1`/`SMN2` paralog cohort:** Novel `NH = 2` split counts `0/0/1 -> 148/167/127`; **`6/6` cases called at Rank 1–2 with `0/32` control FPs** on the `99.9%`-identity cohort (Exon 7 `I6`/`I7` unmerged) and **`6/6` cases called with `0` control FPs** on the `100%`-identity cohort.
+SNP columns are precision / recall / F1.
 
----
+| Dataset | Pipeline | Wall time | Peak RAM | SNPs at `DP >= 4` |
+| --- | --- | ---: | ---: | --- |
+| HG002 Illumina, 1M pairs | pulsar v0.26.0 | 29 s | 8.32 GiB | 0.860 / 0.309 / 0.454 |
+| | pulsar v0.26.0, `--call-preset sensitive` | 29 s | 8.32 GiB | 0.617 / 0.549 / 0.581 |
+| | `STAR + bcftools` | 7m24s | 29.90 GiB | 0.808 / 0.475 / 0.598 |
+| | `HISAT2 + bcftools` | 6m49s | 4.36 GiB | 0.728 / 0.690 / 0.709 |
+| HG002 Kinnex, 100k reads | pulsar v0.26.0 | 25 s | 7.94 GiB | 0.954 / 0.435 / 0.597 |
+| | `minimap2 + bcftools + whatshap` | 5m43s | 19.37 GiB | 0.942 / 0.802 / 0.866 |
+| HG001 ONT direct RNA, 150k reads | pulsar v0.28.0 | Not reported | Not reported | 0.526 / not reported / 0.283 |
+| | `minimap2 + bcftools` | 12m28s | 18.36 GiB | 0.261 / 0.176 / 0.211 |
 
-## 5. Release CI, Golden Gate, `SG-NEx` & `FRASER 2.6.1` Fixture Notes
+- **HG001 was held out:** it was not used to set calling thresholds. pulsar found 545 true SNPs and
+  `minimap2 + bcftools` found 487. pulsar also reported 85 false indels; `minimap2 + bcftools` reported 26, with 1 true
+  indel.
+- **`--call-preset sensitive`** raised recall on the Illumina subset from 0.309 to 0.549 for SNPs and from 0.189 to
+  0.365 for indels.
+- **Index building is not included.** It took 18m21s for `STAR` and 17m54s for `HISAT2` in this session, and 47 s for
+  pulsar in a separate run.
 
-- **Workspace CI (`PULSAR_REQUIRE_DATA=1`):** `./scripts/check.sh fmt lint loc selftest doctest docs meta` PASS and **`869` passed, `0` failed, `3` ignored** (29 suites).
-- **Golden Gate:** **`63/63` PASS (`1T == 4T`)** (`fixtures/golden/manifest.tsv` `SHA-256` `7aac74967b19ecb705e3e1fd48f6054baeca76e8c83e2a1891da144f5b8547de`; `0` SR keys changed and `12` LR keys refreshed in `65784e3`).
-- **`SG-NEx` `K562` `chr22` (16T, native BAM + BAI):** `ont-cdna` `0:01.26` (`170 MiB`, `1,012` mapped, `94` PASS VCF); `ont-drna` `0:00.80` (`155 MiB`, `565` mapped, `66` PASS VCF). All native `.bam` + `.bai` pairs passed `samtools quickcheck`.
-- **`FRASER 2.6.1` Bioconductor 12-sample fixture (`data/raw/fraser`, `TIMMDC1`/`MCOLN1`):** Not a head-to-head speed comparison. `FRASER 2.6.1` emits `0` FDR-significant calls (`min padjust = 1.0`; top raw `MCOLN1` `p = 0.00342`, `deltaPsi = -0.54` at `chr19:7592515-7592749 sample3`; `TIMMDC1` top raw `p = 0.0103` at `chr3:119217436-119219541 sample9`). pulsar `splice-screen` refuses `N = 12 < 25` by default (`needs >= 25 samples; add reference samples with --panel`), as designed.
+## 3. Scale and cohort commands
+
+### pulsar on simulated GRCh38 data
+
+Measured with v0.26.0 unless noted. Output was identical at 3 and 16 threads wherever both were compared.
+
+| Task | Wall time | Peak RAM |
+| --- | ---: | ---: |
+| Build a GRCh38 index | 47 s | 12.45 GiB |
+| Align 10 million short-read pairs with `--vcf` | 2m48s | 10.67 GiB |
+| The same data with v0.27.0, on a reserved node | 1m39s | 10.58 GiB |
+| Align ONT cDNA (2.7 GB of FASTQ) | 7m22s | 10.26 GiB |
+| `splice-screen`, 100 samples | 1m12s | 4.70 GiB |
+| `splice-screen --gtf`, 100 samples | 1m22s | 5.11 GiB |
+| `outrider`, 100 samples | 8 s | 1.23 GiB |
+
+### Expression outliers compared with OUTRIDER
+
+| Cohort (100 simulated samples) | Tool | Calls | Precision / recall / F1 | Wall time |
+| --- | --- | ---: | --- | ---: |
+| 37,692 genes, truth no longer available | `pulsar outrider` | 752 | – | 4.2 s |
+| | `OUTRIDER 1.28.1` | 749 | – | 88.3 s |
+| 15,000 genes, 1,491 planted outliers | `pulsar outrider` | 1,239 | 0.998 / 0.829 / 0.906 | 1.4 s |
+| | `OUTRIDER 1.28.1` | 1,262 | 0.998 / 0.844 / 0.915 | 60.7 s |
+
+Both tools used the same genes, the same number of latent factors, and Benjamini–Yekutieli correction. The call sets
+overlap with a Jaccard index of 0.996 and 0.979. With default settings the tools differ more: v0.26.0 made 1,026
+calls against 718, mostly because it used Benjamini–Hochberg correction. Benjamini–Yekutieli has been the default
+since v0.27.0. See [`results/v027_outrider_bh_by.md`](../../results/v027_outrider_bh_by.md).
+
+**One sample with many outliers.** Without `--panel`, `outrider` removes such a sample as a likely failed library. In
+a cohort with 150 planted outliers in one sample, `--panel` kept it and found 141 of them with 2 false calls
+(F1 0.963, 3.6 s). `OUTRIDER` found 139 with none (F1 0.962, 28.6 s). Both used 6 latent factors, the true number.
+With automatic selection, pulsar chose 7 and made no calls in this sample.
+
+### Splicing outliers compared with FRASER
+
+This simulated cohort has 100 samples and 2,000 junctions. It contains 110 outliers at well-covered junctions, 10 of
+them complete intron retention, and 10 more at junctions with low coverage (8 to 18 split reads).
+
+| Tool | Well-covered outliers found | Low-coverage outliers found | False calls | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| `pulsar splice-screen` | 110 of 110 | 0 of 10 | 0 | 0.98 s |
+| `pulsar splice-screen --gene-panel` | 110 of 110 | 10 of 10 | 0 | 1.76 s |
+| `FRASER 2.6.1` | 110 of 110 | 0 of 10 | 0 | 211.7 s |
+
+On the public 12-sample `FRASER` example, `FRASER 2.6.1` makes no significant calls and pulsar refuses to run, because
+it requires 25 samples.
+
+## 4. Simulated accuracy
+
+### 4.1 Accuracy by platform
+
+Measured with v0.27.0 on 40,000 reads or pairs per platform (seed 42).
+
+| Platform | Mapping F1 | Junction F1 (exact) | SNP F1 | Indel F1 | Phasing switch error | Allele-specific junction F1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Illumina | 0.998 | 0.894 | 0.816 | 0.933 | 0.0203 | 0.702 |
+| ONT cDNA | 0.972 | 0.534 | 0.550 | 0.400 | 0.0249 | 0.853 |
+| ONT direct RNA | 0.998 | 0.818 | 0.556 | 0.667 | 0.0025 | 0.923 |
+| PacBio HiFi | 0.998 | 0.693 | 0.773 | 0.800 | 0.0103 | 0.978 |
+
+On the same Illumina reads, `STAR` reached a mapping F1 of 0.992 and a junction F1 of 0.920.
+
+### 4.2 Stress tests and SMN1/SMN2
+
+Measured with v0.26.0.
+
+| Test | Result |
+| --- | --- |
+| Indels, short reads | Indel F1 0.976. All 12 insertions of 6 to 15 bp and all 6 deletions of 6 to 15 bp found; 4 of 6 deletions next to a splice site; no false SNVs near homozygous indels |
+| Fusion near a paralog, short reads | The one true fusion was the only call; 1 false SNV on the paralog |
+| High-error short reads | Mapping F1 0.962, junction recall per read 0.915, 3 reads assigned to a pseudogene |
+| Near-identical intronic exon copies, long reads | False junctions: ONT cDNA 0.53%, HiFi 0.30% |
+| Annotated micro-exons, long reads | 6 of 6 found |
+| SNP calling without annotation, ONT | SNP F1: cDNA 0.909, direct RNA 0.868; no switch errors |
+| Splicing loss shared by two siblings | 2 of 2 found, no false calls |
+| Allele-specific expression, 20% of genes imbalanced | 4 of 4 found, no false calls in 16 balanced genes |
+| *SMN1*/*SMN2* cohort, 40 samples | 6 of 6 cases found with no false calls in controls, at 99.9% and at 100% sequence identity |
+
+### 4.3 Gene counts
+
+On 40,000 Illumina pairs, v0.27.0 assigned 99.7% of fragments to a gene. `STAR` and `STAR + featureCounts` each
+assigned 96.8%. Log-scale correlation with the truth was at least 0.99999 for all three. For long reads, the correlation
+was at least 0.999998, and 98.5% (ONT cDNA) to 100% (HiFi) of reads were assigned.
+
+### 4.4 Gene fusions
+
+Measured during v0.22 development on simulated GRCh38 cohorts, with the default minimum of 2 reads.
+
+| Platform | Tool | Recall | Precision | Calls per sample |
+| --- | --- | ---: | ---: | ---: |
+| Illumina | pulsar | 0.944 | 0.140 | 9.0 |
+| | `Arriba` | 1.000 | 0.106 | 14.6 |
+| ONT cDNA | pulsar | 1.000 | 0.164 | 15.3 |
+| ONT direct RNA | pulsar | 1.000 | 0.305 | 8.8 |
+| PacBio HiFi | pulsar | 1.000 | 0.375 | 6.7 |
+
+Most calls are false positives at this setting. `--fusion-min-reads 3` raises precision to between 0.197 (Illumina) and
+0.508 (ONT direct RNA), and lowers recall to 0.861 for Illumina and 0.929 for ONT cDNA. See
+[`results/v022_fusion_precision.md`](../../results/v022_fusion_precision.md).
+
+### 4.5 Allele-specific expression
+
+Measured during v0.23 development on 100 simulated Illumina samples, with 12 planted events of each kind.
+
+| Tool | Precision | Recall: monoallelic | Recall: allelic imbalance | Recall: premature stop codon |
+| --- | ---: | ---: | ---: | ---: |
+| pulsar with `--vcf` | 0.844 | 0.917 | 0.750 | 0.583 |
+| pulsar with `--ase-from-calls` | 0.800 | 0.083 | 0.500 | 0.750 |
+| `GATK ASEReadCounter` | 0.573 | 0.917 | 0.917 | 0.583 |
+
+Without a VCF, monoallelic genes are rarely found, because RNA reads from one allele show no heterozygous site. See
+[`results/v0.23_ase.md`](../../results/v0.23_ase.md).
+
+## Sources
+
+- [`results/v028_capability_benchmarks.md`](../../results/v028_capability_benchmarks.md): comparisons with other tools
+- [`results/v027_cluster_sr_validation.md`](../../results/v027_cluster_sr_validation.md): Illumina timing and junction table
+- [Changelog](../../CHANGELOG.md): v0.28.0 results for ONT direct RNA, short-read indels, and speed
+- [Results summary](../../results/SUMMARY.md): v0.26.0 results on human data, scale, and stress tests

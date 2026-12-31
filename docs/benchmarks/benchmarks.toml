@@ -1,16 +1,19 @@
 # Single source of truth for the Benchmarks section of README.md.
 # Render with: python3 scripts/render_readme_benchmarks.py
 # Verify sync: python3 scripts/render_readme_benchmarks.py --check --selftest
+#
+# `pulsar_version` is the release that was measured. Update it together with the numbers.
 
 [meta]
 release = "v0.28.0"
-hardware = "16 threads on Intel Xeon Cascade Lake cluster nodes"
+hardware = "16 threads on Intel Xeon Cascade Lake nodes"
 human_dataset = "GIAB HG002"
 simulator = "pulsar-sim"
 simulator_url = "https://github.com/berntpopp/pulsar-sim"
 
 [[speed]]
 dataset = "PacBio Kinnex, 5.00M reads"
+pulsar_version = "v0.26.0"
 pulsar_time = "11m14s (8.8× faster)"
 pulsar_ram = "12.4 GiB"
 comparator = "minimap2 + bcftools + whatshap"
@@ -19,14 +22,16 @@ comparator_ram = "22.7 GiB"
 
 [[speed]]
 dataset = "Illumina, 107.4M pairs"
+pulsar_version = "v0.27.0"
 pulsar_time = "17m30s (6.6× faster)"
-pulsar_ram = "11.0 GiB (2.9× less)"
+pulsar_ram = "11.0 GiB"
 comparator = "STAR + bcftools"
 comparator_time = "114m40s"
 comparator_ram = "31.8 GiB"
 
 [[speed]]
 dataset = "ONT direct RNA, 7.01M reads"
+pulsar_version = "v0.26.0"
 pulsar_time = "9m27s (4.7× faster)"
 pulsar_ram = "12.5 GiB"
 comparator = "minimap2 + bcftools + whatshap"
@@ -34,10 +39,11 @@ comparator_time = "44m42s"
 comparator_ram = "22.0 GiB"
 
 [speed_note]
-text = "All aligners used 16 threads; `bcftools` calling ran as a single process and `whatshap` ran on one thread. Illumina timing (`17m30s`, `-17.5%` wall and `-10.2%` CPU vs `v0.26.0` on the same exclusive node) covers alignment, BAM+BAI, VCF, gene counts, and splice tables (`STAR` alignment alone took `29m05s`). In `v0.28.0`, AVX2 `i16x16` banded NW cuts Kinnex CPU another `-18.9%` (`-11.2%` wall) and ONT dRNA CPU `-12.0%` (`-6.2%` wall), while `MaxThr` stays `<= 21` and `Sha256Writer` stall drops `-98.8%`."
+text = "Times cover alignment, variant calling, and (long reads) phasing. `bcftools` calling ran as a single process and `whatshap` on one thread. The Illumina runs come from separate sessions: the pulsar run had a node to itself, and the v0.26.0 run first compared with `STAR + bcftools` took 34m53s (3.3× faster)."
 
 [[snp_accuracy]]
 dataset = "PacBio Kinnex"
+pulsar_version = "v0.26.0"
 pulsar_dp4 = "92.3% / 59.8% / 0.726"
 pulsar_hi = "96.6% / 84.8% / **0.904** (`DP >= 15`)"
 comparator = "minimap2 + bcftools"
@@ -46,6 +52,7 @@ comparator_hi = "79.7% / 96.1% / 0.871 (`DP >= 15`)"
 
 [[snp_accuracy]]
 dataset = "Illumina"
+pulsar_version = "v0.26.0"
 pulsar_dp4 = "55.1% / 43.0% / 0.483"
 pulsar_hi = "55.1% / 71.1% / **0.621** (`DP >= 8`)"
 comparator = "STAR + bcftools"
@@ -54,6 +61,7 @@ comparator_hi = "59.2% / 62.2% / 0.607 (`DP >= 8`)"
 
 [[snp_accuracy]]
 dataset = "ONT direct RNA"
+pulsar_version = "v0.28.0"
 pulsar_dp4 = "43.8% / 26.6% / 0.331"
 pulsar_hi = "42.0% / 37.0% / 0.393 (`DP >= 15`)"
 comparator = "minimap2 + bcftools"
@@ -61,39 +69,34 @@ comparator_dp4 = "40.4% / 31.6% / **0.355**"
 comparator_hi = "38.2% / 43.0% / **0.404** (`DP >= 15`)"
 
 [snp_notes]
-intro = "Recall is measured within the regions each aligner covers, so evaluated site sets differ slightly."
-bullets = [
-  "**Kinnex:** higher precision than `minimap2 + bcftools`, lower low-depth recall; phasing switch error `0.03%` (`8/24,168` pairs) vs `1.74%` for `whatshap` (`657/37,676`).",
-  "**Illumina:** similar SNP F1 to `STAR + bcftools` (plus `-35` to `-43` fewer indel FPs with `0` TP loss in `v0.28.0`); biological RNA editing lowers precision for both. On a `1M`-pair subset, `HISAT2 + bcftools` used less RAM and had higher recall.",
-  "**ONT direct RNA:** decoupled 2-bit QUAL calling lifts `HG002` `DP >= 15` F1 from `0.268` to `0.393` (higher precision than `minimap2 + bcftools`, `42.0%` vs `38.2%`, `6.7×` fewer indel FPs `320` vs `2,136`, `0.25%` switch error across `408` pairs) and beats `minimap2 + bcftools` on held-out `HG001` `150k` (`545` TP / `52.6%` prec / `0.283` F1 vs `487` / `26.1%` / `0.211`).",
-]
+text = "Recall is measured within the regions each aligner covers, so the site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. On Kinnex, the phasing switch error is 0.03% (8 of 24,168 pairs), against 1.74% (657 of 37,676) for `whatshap`."
 
 [[simulated_capabilities]]
-capability = "Splice junctions (`--out-sj`)"
-benchmark = "`matched_40k` (`40k` reads/platform) & `HG002` vs `STAR 2.7.11b`"
-result = "0-bp jx F1: SR `0.894` (`STAR` `0.920`; pulsar `map_f1 0.998` vs `0.992`), ONT dRNA `0.818`, HiFi `0.693`, ONT cDNA `0.534`; `HG002` `--out-sj` vs `STAR`: `100%` motif/annot agreement, Spearman `0.988`"
+capability = "Splice junctions"
+benchmark = "`STAR 2.7.11b`"
+result = "Exact-position F1: Illumina 0.894 (`STAR` 0.920), ONT direct RNA 0.818, HiFi 0.693, ONT cDNA 0.534"
 
 [[simulated_capabilities]]
-capability = "Gene counts (`--out-counts`)"
-benchmark = "`matched_40k` SR vs `STAR` / `featureCounts 2.1.1`; LR `TPM = CPM`"
-result = "SR `99.7%` recovery (`r = 0.999999` vs truth; `r = 0.999991` vs `STAR`/`featureCounts`); HiFi/dRNA/cDNA `r >= 0.999998` (`score-counts`) with exact `TPM = CPM` (`max diff = 0.0`)"
+capability = "Gene counts"
+benchmark = "`STAR`, `featureCounts 2.1.1`"
+result = "Illumina: 99.7% of fragments assigned (both comparators 96.8%)"
 
 [[simulated_capabilities]]
-capability = "Splicing outliers (`splice-screen`)"
-benchmark = "`N=100` vs `FRASER 2.6.1`, `--gene-panel` (`k=8..18`), `k=0` IR, `SMN1/2`"
-result = "`0.98 s` vs `211.7 s` for `FRASER 2.6.1` (`216.7×` faster, `1.000` Jaccard, `10/10` `k=0` IR); `--gene-panel` rescues `10/10` `k=8..18` (`0` FP, `main` byte-identical); `SMN1/2` `6/6` (`0/32` FPs); GRCh38 `N=100` `1m12s` (`4.7 GiB`)"
+capability = "Splicing outliers"
+benchmark = "`FRASER 2.6.1`"
+result = "Same 110 calls, all correct; 0.98 s against 211.7 s (100 samples, 2,000 junctions)"
 
 [[simulated_capabilities]]
-capability = "Expression outliers (`outrider`)"
-benchmark = "`N=100` (`BY` default) & `--panel` proband protection vs `R OUTRIDER 1.28.1`"
-result = "`4.2 s` vs `88.3 s` (`20.9×` faster, `752` vs `749`, Jaccard `0.996`); `--panel` (`MANY_OUTLIERS_KEPT`) rescues `141/150` proband outliers (`F1 0.963` vs `0.000` unpaneled, `R 0.962` in `28.6 s`)"
+capability = "Expression outliers"
+benchmark = "`OUTRIDER 1.28.1`"
+result = "752 against 749 calls (Jaccard 0.996) with matched settings; 4.2 s against 88.3 s (100 samples)"
 
 [[simulated_capabilities]]
-capability = "Gene fusions (`--out-fusions`)"
-benchmark = "Paralog-adjacent stress & B7 multi-platform cohort (`min_reads = 2`)"
-result = "Stress `1.00` prec / `1.00` rec (`1/1`); B7 SR rec `0.944` / prec `0.140` (`Arriba` `1.00` / `0.106`), HiFi `1.00` / `0.375`, ONT dRNA `1.00` / `0.305`, ONT cDNA `1.00` / `0.164`"
+capability = "Gene fusions"
+benchmark = "`Arriba` (Illumina)"
+result = "Recall / precision: Illumina 0.944 / 0.140 (`Arriba` 1.00 / 0.106), HiFi 1.00 / 0.375, ONT direct RNA 1.00 / 0.305, ONT cDNA 1.00 / 0.164"
 
 [[simulated_capabilities]]
-capability = "Allele-specific splicing & expression"
-benchmark = "`matched_40k` `--out-asj` & `20%`-imbalanced / B7 `N=100` ASE"
-result = "ASJ F1: HiFi `0.978`, ONT dRNA `0.923`, ONT cDNA `0.853`; ASE power `4/4` (`0/16` null FPs); B7 panel prec `0.844` vs `GATK` `0.573` (VCF-free `0.800`)"
+capability = "Allele-specific expression"
+benchmark = "`GATK ASEReadCounter`"
+result = "Illumina: precision 0.844 against 0.573, recall of allelic imbalance 0.750 against 0.917"
