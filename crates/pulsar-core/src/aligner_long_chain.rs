@@ -108,16 +108,17 @@ fn dp_collinear_chain(
         return None;
     }
     let (local_donors, donor_offs) = locus_donor_index(&chr.annotated_donors, anchors);
-    let (mut dp_prev, mut best_idx) = (vec![(0i32, usize::MAX); n], 0usize);
+    let (mut dp_prev, mut best_idx) = (vec![(0i32, usize::MAX, 0i32); n], 0usize);
     for i in 0..n {
         let next = anchors[i];
-        let (bonus, w_u32) = (
-            if next.is_vwin { VWIN_BONUS } else { 0 },
-            u32::from(next.len.min(21)),
-        );
-        let (mut best_dp, mut prev_j, mut stagnant) =
-            (anchor_weight(next) + bonus, usize::MAX, 0usize);
+        let bonus = if next.is_vwin { VWIN_BONUS } else { 0 };
+        let w_u32 = u32::from(next.len.min(21));
+        let max_step = anchor_weight(next) + bonus;
+        let (mut best_dp, mut prev_j, mut stagnant) = (max_step, usize::MAX, 0usize);
         for j in (i.saturating_sub(DP_LOOKBACK)..i).rev() {
+            if dp_prev[j].2 + max_step <= best_dp {
+                break; // `.2` is the best score of anchors `0..=j`: none can beat `best_dp`
+            }
             let donors_j = donor_offs
                 .get(j)
                 .and_then(|&o| local_donors.get(o as usize..))
@@ -138,7 +139,7 @@ fn dp_collinear_chain(
                 }
             }
         }
-        dp_prev[i] = (best_dp, prev_j);
+        dp_prev[i] = (best_dp, prev_j, best_dp.max(dp_prev[best_idx].0));
         if best_dp > dp_prev[best_idx].0 {
             best_idx = i;
         }
