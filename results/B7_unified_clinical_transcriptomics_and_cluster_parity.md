@@ -1,11 +1,11 @@
-# B7 — Unified Clinical Transcriptomics (`9`-Track Single-Pass Pipeline) & `slurm-hpc` Cluster Parity (`#34`, `#35`, `#37`, `#41`, `#42`, `#322`–`#327`)
+# B7 — Unified Clinical Transcriptomics (`9`-Track Single-Pass Pipeline) & Slurm Cluster Parity (`#34`, `#35`, `#37`, `#41`, `#42`, `#322`–`#327`)
 
 - **Gate Verdict:** `PASS` for the outputs of `pulsar align` (sections 1 and 2). The library functions of sections 3.1 (kinship), 3.2, 3.4 and 3.7 were never part of the gate.
 - **Git SHA:** `8c7e872d3e1c` (`pulsar v0.16.1`)
 - **Seed / Determinism:** `42` (`ChaCha8Rng`/`ChaCha20Rng`, deterministic input-order `frag_id` + `BTreeMap` reductions)
 - **Hardware Platforms:**
   - **Local Workstation (`megalodon`):** AMD Ryzen 9 9950X (`Zen 5`, `16C/32T`, native `AVX-512BW`), `64 GiB` DDR5
-  - **Production Slurm Cluster (`slurm-hpc`):** Charité / BIH High-Performance Compute Cluster (`srun -c 16 --mem=48G`, Intel Xeon Cascade Lake compute nodes + CephFS `$DATA_ROOT/`)
+  - **Production Slurm Cluster:** High-Performance Compute Cluster (`srun -c 16 --mem=48G`, Intel Xeon Cascade Lake compute nodes + CephFS `$DATA_ROOT/`)
 - **Verification Commands:**
   - `./scripts/check.sh full` (`fmt`, `lint`, `loc`, `test`, `doctest`, `docs`, `shear`, `typos`, `deny`)
   - `RUSTFLAGS="-C target-cpu=native" ./target/release/pulsar smoke all --json results/raw/smoke_all_v0161.json`
