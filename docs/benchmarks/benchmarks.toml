@@ -12,91 +12,106 @@ simulator = "pulsar-sim"
 simulator_url = "https://github.com/berntpopp/pulsar-sim"
 
 [[speed]]
-dataset = "PacBio Kinnex, 5.00M reads"
+dataset = "PacBio Kinnex (5.00M reads)"
 pulsar_version = "v0.26.0"
-pulsar_time = "11m14s (8.8× faster)"
-pulsar_ram = "12.4 GiB"
-comparator = "minimap2 + bcftools + whatshap"
+pulsar_time = "11m14s"
 comparator_time = "98m27s"
+speedup = "8.8×"
+pulsar_ram = "12.4 GiB"
 comparator_ram = "22.7 GiB"
-
-[[speed]]
-dataset = "Illumina, 107.4M pairs"
-pulsar_version = "v0.27.0"
-pulsar_time = "17m30s (6.6× faster)"
-pulsar_ram = "11.0 GiB"
-comparator = "STAR + bcftools"
-comparator_time = "114m40s"
-comparator_ram = "31.8 GiB"
-
-[[speed]]
-dataset = "ONT direct RNA, 7.01M reads"
-pulsar_version = "v0.26.0"
-pulsar_time = "9m27s (4.7× faster)"
-pulsar_ram = "12.5 GiB"
 comparator = "minimap2 + bcftools + whatshap"
+
+[[speed]]
+dataset = "Illumina (107.4M pairs)"
+pulsar_version = "v0.27.0"
+pulsar_time = "17m30s"
+comparator_time = "114m40s"
+speedup = "6.6×"
+pulsar_ram = "11.0 GiB"
+comparator_ram = "31.8 GiB"
+comparator = "STAR + bcftools"
+
+[[speed]]
+dataset = "ONT direct RNA (7.01M reads)"
+pulsar_version = "v0.26.0"
+pulsar_time = "9m27s"
 comparator_time = "44m42s"
+speedup = "4.7×"
+pulsar_ram = "12.5 GiB"
 comparator_ram = "22.0 GiB"
+comparator = "minimap2 + bcftools + whatshap"
 
 [speed_note]
-text = "Times cover alignment, variant calling, and (long reads) phasing. `bcftools` calling ran as a single process and `whatshap` on one thread. The Illumina runs come from separate sessions: the pulsar run had a node to itself, and the v0.26.0 run first compared with `STAR + bcftools` took 34m53s (3.3× faster)."
+text = "Measured with v0.26.0 (Kinnex, ONT) and v0.27.0 (Illumina). Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session v0.26.0 pulsar run took 34m53s, 3.3× faster)."
 
 [[snp_accuracy]]
-dataset = "PacBio Kinnex"
+dataset = "PacBio Kinnex (`DP >= 15`)"
 pulsar_version = "v0.26.0"
-pulsar_dp4 = "92.3% / 59.8% / 0.726"
-pulsar_hi = "96.6% / 84.8% / **0.904** (`DP >= 15`)"
+pulsar_hi = "**0.904** (96.6% / 84.8%)"
+comparator_hi = "0.871 (79.7% / 96.1%)"
+dp4_f1 = "0.726 vs **0.791**"
 comparator = "minimap2 + bcftools"
-comparator_dp4 = "74.8% / 83.9% / **0.791**"
-comparator_hi = "79.7% / 96.1% / 0.871 (`DP >= 15`)"
 
 [[snp_accuracy]]
-dataset = "Illumina"
+dataset = "Illumina (`DP >= 8`)"
 pulsar_version = "v0.26.0"
-pulsar_dp4 = "55.1% / 43.0% / 0.483"
-pulsar_hi = "55.1% / 71.1% / **0.621** (`DP >= 8`)"
+pulsar_hi = "**0.621** (55.1% / 71.1%)"
+comparator_hi = "0.607 (59.2% / 62.2%)"
+dp4_f1 = "0.483 vs **0.494**"
 comparator = "STAR + bcftools"
-comparator_dp4 = "51.6% / 47.5% / **0.494**"
-comparator_hi = "59.2% / 62.2% / 0.607 (`DP >= 8`)"
 
 [[snp_accuracy]]
-dataset = "ONT direct RNA"
+dataset = "ONT direct RNA (`DP >= 15`)"
 pulsar_version = "v0.28.0"
-pulsar_dp4 = "43.8% / 26.6% / 0.331"
-pulsar_hi = "42.0% / 37.0% / 0.393 (`DP >= 15`)"
+pulsar_hi = "0.393 (42.0% / 37.0%)"
+comparator_hi = "**0.404** (38.2% / 43.0%)"
+dp4_f1 = "0.331 vs **0.355**"
 comparator = "minimap2 + bcftools"
-comparator_dp4 = "40.4% / 31.6% / **0.355**"
-comparator_hi = "38.2% / 43.0% / **0.404** (`DP >= 15`)"
 
 [snp_notes]
-text = "Recall is measured within the regions each aligner covers, so the site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. On Kinnex, the phasing switch error is 0.03% (8 of 24,168 pairs), against 1.74% (657 of 37,676) for `whatshap`."
+text = "Measured with v0.26.0 (Kinnex, Illumina) and v0.28.0 (ONT). Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`."
 
 [[simulated_capabilities]]
-capability = "Splice junctions"
-benchmark = "`STAR 2.7.11b`"
-result = "Exact-position F1: Illumina 0.894 (`STAR` 0.920), ONT direct RNA 0.818, HiFi 0.693, ONT cDNA 0.534"
+capability = "Splice junctions (Illumina)"
+metric = "Exact-position F1"
+pulsar_result = "0.894"
+comparator_result = "**0.920**"
+comparator = "`STAR 2.7.11b`"
 
 [[simulated_capabilities]]
-capability = "Gene counts"
-benchmark = "`STAR`, `featureCounts 2.1.1`"
-result = "Illumina: 99.7% of fragments assigned (both comparators 96.8%)"
+capability = "Gene counts (Illumina)"
+metric = "Fragments assigned"
+pulsar_result = "**99.7%**"
+comparator_result = "96.8%"
+comparator = "`STAR`, `featureCounts 2.1.1`"
 
 [[simulated_capabilities]]
-capability = "Splicing outliers"
-benchmark = "`FRASER 2.6.1`"
-result = "Same 110 calls, all correct; 0.98 s against 211.7 s (100 samples, 2,000 junctions)"
+capability = "Splicing outliers (N=100)"
+metric = "Correct calls · time"
+pulsar_result = "**110/110 · 0.98 s**"
+comparator_result = "110/110 · 211.7 s"
+comparator = "`FRASER 2.6.1`"
 
 [[simulated_capabilities]]
-capability = "Expression outliers"
-benchmark = "`OUTRIDER 1.28.1`"
-result = "752 against 749 calls (Jaccard 0.996) with matched settings; 4.2 s against 88.3 s (100 samples)"
+capability = "Expression outliers (N=100)"
+metric = "Calls (Jaccard 0.996) · time"
+pulsar_result = "**752 · 4.2 s**"
+comparator_result = "749 · 88.3 s"
+comparator = "`OUTRIDER 1.28.1`"
 
 [[simulated_capabilities]]
-capability = "Gene fusions"
-benchmark = "`Arriba` (Illumina)"
-result = "Recall / precision: Illumina 0.944 / 0.140 (`Arriba` 1.00 / 0.106), HiFi 1.00 / 0.375, ONT direct RNA 1.00 / 0.305, ONT cDNA 1.00 / 0.164"
+capability = "Gene fusions (Illumina)"
+metric = "Recall / precision"
+pulsar_result = "0.944 / **0.140**"
+comparator_result = "**1.00** / 0.106"
+comparator = "`Arriba`"
 
 [[simulated_capabilities]]
-capability = "Allele-specific expression"
-benchmark = "`GATK ASEReadCounter`"
-result = "Illumina: precision 0.844 against 0.573, recall of allelic imbalance 0.750 against 0.917"
+capability = "Allele-specific expression (Illumina)"
+metric = "Precision / recall"
+pulsar_result = "**0.844** / 0.750"
+comparator_result = "0.573 / **0.917**"
+comparator = "`GATK ASEReadCounter`"
+
+[simulated_note]
+text = "Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA)."

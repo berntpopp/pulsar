@@ -26,19 +26,16 @@ def render_benchmarks(cfg: dict) -> str:
     lines: list[str] = [
         "<!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->",
         "",
-        f"Measured on one human sample, {meta['human_dataset']}, with {meta['hardware']}. Results are current as of {meta['release']}; each pulsar row names the release that was measured. The [benchmark report](docs/benchmarks/current-release.md) has the methods and full results.",
+        f"Measured on one human sample, {meta['human_dataset']}, with {meta['hardware']}. Results are current as of {meta['release']}. See the [benchmark report](docs/benchmarks/current-release.md) for methods and full results.",
         "",
         "### Speed and memory",
         "",
-        "| Dataset | Pipeline | Total time | Peak RAM |",
-        "|---|---|---:|---:|",
+        "| Dataset | **pulsar** time | Comparator time | Speedup | **pulsar** RAM | Comparator RAM | Comparator |",
+        "|---|---:|---:|---:|---:|---:|---|",
     ]
     for row in cfg["speed"]:
         lines.append(
-            f"| {row['dataset']} | **pulsar** {row['pulsar_version']} | **{row['pulsar_time']}** | **{row['pulsar_ram']}** |"
-        )
-        lines.append(
-            f"| | `{row['comparator']}` | {row['comparator_time']} | {row['comparator_ram']} |"
+            f"| {row['dataset']} | **{row['pulsar_time']}** | {row['comparator_time']} | **{row['speedup']}** | **{row['pulsar_ram']}** | {row['comparator_ram']} | `{row['comparator']}` |"
         )
 
     lines += [
@@ -47,17 +44,14 @@ def render_benchmarks(cfg: dict) -> str:
         "",
         "### SNP accuracy",
         "",
-        "Precision / recall / F1 at sites with at least the given read depth (`DP`). Bold marks the higher F1.",
+        "F1 with `(Precision / Recall)` at higher depth, plus low-depth `DP >= 4` F1 (`pulsar vs comparator`). Bold marks the higher F1.",
         "",
-        "| Dataset | Pipeline | `DP >= 4` | Higher depth |",
-        "|---|---|---:|---:|",
+        "| Dataset | **pulsar** | Comparator | `DP >= 4` F1 | Compared with |",
+        "|---|---:|---:|---:|---|",
     ]
     for row in cfg["snp_accuracy"]:
         lines.append(
-            f"| {row['dataset']} | **pulsar** {row['pulsar_version']} | {row['pulsar_dp4']} | {row['pulsar_hi']} |"
-        )
-        lines.append(
-            f"| | `{row['comparator']}` | {row['comparator_dp4']} | {row['comparator_hi']} |"
+            f"| {row['dataset']} | {row['pulsar_hi']} | {row['comparator_hi']} | {row['dp4_f1']} | `{row['comparator']}` |"
         )
 
     lines += ["", cfg["snp_notes"]["text"]]
@@ -66,13 +60,17 @@ def render_benchmarks(cfg: dict) -> str:
         "",
         "### Simulated data",
         "",
-        f"Measured with v0.22 to v0.27, mostly on reads and cohorts from [`{meta['simulator']}`]({meta['simulator_url']}), a simulator by the same author.",
+        f"Measured with v0.22 to v0.27, mostly on reads and cohorts from [`{meta['simulator']}`]({meta['simulator_url']}), a simulator by the same author. Bold marks the stronger score.",
         "",
-        "| Capability | Compared with | Result |",
-        "|---|---|---|",
+        "| Capability | Metric | **pulsar** | Comparator | Compared with |",
+        "|---|---|---:|---:|---|",
     ]
     for row in cfg["simulated_capabilities"]:
-        lines.append(f"| {row['capability']} | {row['benchmark']} | {row['result']} |")
+        lines.append(
+            f"| {row['capability']} | {row['metric']} | {row['pulsar_result']} | {row['comparator_result']} | {row['comparator']} |"
+        )
+
+    lines += ["", cfg["simulated_note"]["text"]]
 
     return "\n".join(lines) + "\n"
 

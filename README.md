@@ -28,48 +28,44 @@ commands then use those tables to find splicing and expression outliers.
 <!-- BENCHMARKS:START -->
 <!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
 
-Measured on one human sample, GIAB HG002, with 16 threads on Intel Xeon Cascade Lake nodes. Results are current as of v0.28.0; each pulsar row names the release that was measured. The [benchmark report](docs/benchmarks/current-release.md) has the methods and full results.
+Measured on one human sample, GIAB HG002, with 16 threads on Intel Xeon Cascade Lake nodes. Results are current as of v0.28.0. See the [benchmark report](docs/benchmarks/current-release.md) for methods and full results.
 
 ### Speed and memory
 
-| Dataset | Pipeline | Total time | Peak RAM |
-|---|---|---:|---:|
-| PacBio Kinnex, 5.00M reads | **pulsar** v0.26.0 | **11m14s (8.8× faster)** | **12.4 GiB** |
-| | `minimap2 + bcftools + whatshap` | 98m27s | 22.7 GiB |
-| Illumina, 107.4M pairs | **pulsar** v0.27.0 | **17m30s (6.6× faster)** | **11.0 GiB** |
-| | `STAR + bcftools` | 114m40s | 31.8 GiB |
-| ONT direct RNA, 7.01M reads | **pulsar** v0.26.0 | **9m27s (4.7× faster)** | **12.5 GiB** |
-| | `minimap2 + bcftools + whatshap` | 44m42s | 22.0 GiB |
+| Dataset | **pulsar** time | Comparator time | Speedup | **pulsar** RAM | Comparator RAM | Comparator |
+|---|---:|---:|---:|---:|---:|---|
+| PacBio Kinnex (5.00M reads) | **11m14s** | 98m27s | **8.8×** | **12.4 GiB** | 22.7 GiB | `minimap2 + bcftools + whatshap` |
+| Illumina (107.4M pairs) | **17m30s** | 114m40s | **6.6×** | **11.0 GiB** | 31.8 GiB | `STAR + bcftools` |
+| ONT direct RNA (7.01M reads) | **9m27s** | 44m42s | **4.7×** | **12.5 GiB** | 22.0 GiB | `minimap2 + bcftools + whatshap` |
 
-Times cover alignment, variant calling, and (long reads) phasing. `bcftools` calling ran as a single process and `whatshap` on one thread. The Illumina runs come from separate sessions: the pulsar run had a node to itself, and the v0.26.0 run first compared with `STAR + bcftools` took 34m53s (3.3× faster).
+Measured with v0.26.0 (Kinnex, ONT) and v0.27.0 (Illumina). Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session v0.26.0 pulsar run took 34m53s, 3.3× faster).
 
 ### SNP accuracy
 
-Precision / recall / F1 at sites with at least the given read depth (`DP`). Bold marks the higher F1.
+F1 with `(Precision / Recall)` at higher depth, plus low-depth `DP >= 4` F1 (`pulsar vs comparator`). Bold marks the higher F1.
 
-| Dataset | Pipeline | `DP >= 4` | Higher depth |
-|---|---|---:|---:|
-| PacBio Kinnex | **pulsar** v0.26.0 | 92.3% / 59.8% / 0.726 | 96.6% / 84.8% / **0.904** (`DP >= 15`) |
-| | `minimap2 + bcftools` | 74.8% / 83.9% / **0.791** | 79.7% / 96.1% / 0.871 (`DP >= 15`) |
-| Illumina | **pulsar** v0.26.0 | 55.1% / 43.0% / 0.483 | 55.1% / 71.1% / **0.621** (`DP >= 8`) |
-| | `STAR + bcftools` | 51.6% / 47.5% / **0.494** | 59.2% / 62.2% / 0.607 (`DP >= 8`) |
-| ONT direct RNA | **pulsar** v0.28.0 | 43.8% / 26.6% / 0.331 | 42.0% / 37.0% / 0.393 (`DP >= 15`) |
-| | `minimap2 + bcftools` | 40.4% / 31.6% / **0.355** | 38.2% / 43.0% / **0.404** (`DP >= 15`) |
+| Dataset | **pulsar** | Comparator | `DP >= 4` F1 | Compared with |
+|---|---:|---:|---:|---|
+| PacBio Kinnex (`DP >= 15`) | **0.904** (96.6% / 84.8%) | 0.871 (79.7% / 96.1%) | 0.726 vs **0.791** | `minimap2 + bcftools` |
+| Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 vs **0.494** | `STAR + bcftools` |
+| ONT direct RNA (`DP >= 15`) | 0.393 (42.0% / 37.0%) | **0.404** (38.2% / 43.0%) | 0.331 vs **0.355** | `minimap2 + bcftools` |
 
-Recall is measured within the regions each aligner covers, so the site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. On Kinnex, the phasing switch error is 0.03% (8 of 24,168 pairs), against 1.74% (657 of 37,676) for `whatshap`.
+Measured with v0.26.0 (Kinnex, Illumina) and v0.28.0 (ONT). Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.03% (8/24,168 pairs) vs 1.74% (657/37,676) for `whatshap`.
 
 ### Simulated data
 
-Measured with v0.22 to v0.27, mostly on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a simulator by the same author.
+Measured with v0.22 to v0.27, mostly on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a simulator by the same author. Bold marks the stronger score.
 
-| Capability | Compared with | Result |
-|---|---|---|
-| Splice junctions | `STAR 2.7.11b` | Exact-position F1: Illumina 0.894 (`STAR` 0.920), ONT direct RNA 0.818, HiFi 0.693, ONT cDNA 0.534 |
-| Gene counts | `STAR`, `featureCounts 2.1.1` | Illumina: 99.7% of fragments assigned (both comparators 96.8%) |
-| Splicing outliers | `FRASER 2.6.1` | Same 110 calls, all correct; 0.98 s against 211.7 s (100 samples, 2,000 junctions) |
-| Expression outliers | `OUTRIDER 1.28.1` | 752 against 749 calls (Jaccard 0.996) with matched settings; 4.2 s against 88.3 s (100 samples) |
-| Gene fusions | `Arriba` (Illumina) | Recall / precision: Illumina 0.944 / 0.140 (`Arriba` 1.00 / 0.106), HiFi 1.00 / 0.375, ONT direct RNA 1.00 / 0.305, ONT cDNA 1.00 / 0.164 |
-| Allele-specific expression | `GATK ASEReadCounter` | Illumina: precision 0.844 against 0.573, recall of allelic imbalance 0.750 against 0.917 |
+| Capability | Metric | **pulsar** | Comparator | Compared with |
+|---|---|---:|---:|---|
+| Splice junctions (Illumina) | Exact-position F1 | 0.894 | **0.920** | `STAR 2.7.11b` |
+| Gene counts (Illumina) | Fragments assigned | **99.7%** | 96.8% | `STAR`, `featureCounts 2.1.1` |
+| Splicing outliers (N=100) | Correct calls · time | **110/110 · 0.98 s** | 110/110 · 211.7 s | `FRASER 2.6.1` |
+| Expression outliers (N=100) | Calls (Jaccard 0.996) · time | **752 · 4.2 s** | 749 · 88.3 s | `OUTRIDER 1.28.1` |
+| Gene fusions (Illumina) | Recall / precision | 0.944 / **0.140** | **1.00** / 0.106 | `Arriba` |
+| Allele-specific expression (Illumina) | Precision / recall | **0.844** / 0.750 | 0.573 / **0.917** | `GATK ASEReadCounter` |
+
+Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA).
 <!-- BENCHMARKS:END -->
 
 ## Installation
