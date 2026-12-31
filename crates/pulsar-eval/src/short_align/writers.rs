@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use pulsar_core::aligner::{MateAlignment, VariantSplicedIndex};
+use pulsar_io::bai::check_contigs;
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
 use pulsar_io::cram_sort::SortingPcrmWriter;
 use pulsar_io::ga4gh::{append_paired_sam_records_with_rg, extract_rg_id};
@@ -43,6 +44,9 @@ fn open_sorted_outputs(
     index: &VariantSplicedIndex,
     scratch_dir: Option<&Path>,
 ) -> Result<SortedWriters, EvalError> {
+    if let (true, Some(p)) = (spec.write_bai, spec.out_bam.as_deref()) {
+        check_contigs(&index.chroms).map_err(|e| io_file_err(p, e))?;
+    }
     let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     let cram = (spec.out_cram.as_deref())
         .map(|p| {

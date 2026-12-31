@@ -26,6 +26,7 @@ use pulsar_eval::fusion_annot::FusionAnnot;
 use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
 use pulsar_eval::phasing_eval::write_optional_phasing_outputs;
 use pulsar_eval::real_data::EvalError;
+use pulsar_io::bai::check_contigs;
 use pulsar_io::bam_sort_long::{
     DEFAULT_LONG_SPILL_BYTES, LongSortingBamWriter, encode_long_primary_record,
     encode_long_supp_record,
@@ -104,6 +105,9 @@ fn load_long_index(opts: &AlignOpts) -> Result<pulsar_eval::LoadedSplicedIndex, 
         (opts.primary_only, opts.low_mem, true),
     )?;
     check_long_count_annotations(opts, &loaded.q_txs)?;
+    if let (true, Some(p)) = (opts.write_bai, opts.out_bam.as_deref()) {
+        check_contigs(&loaded.index.chroms).map_err(|e| map_file_err(p, e))?;
+    }
     let dense = LongSeedIndex::build(&loaded.index, &loaded.txs);
     loaded.index.long_seeds = (!dense.is_empty()).then_some(dense);
     loaded.txs = Vec::new();

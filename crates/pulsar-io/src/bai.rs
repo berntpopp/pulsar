@@ -14,6 +14,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::bam_write::compress_bgzf_block;
+use crate::fasta::ContigView;
 use crate::partial_file::write_output;
 
 const PSEUDO_BIN: u32 = 37_450;
@@ -28,6 +29,22 @@ pub fn bai_path(bam_path: &Path) -> PathBuf {
     let mut name = bam_path.as_os_str().to_owned();
     name.push(".bai");
     PathBuf::from(name)
+}
+
+/// Fail if a contig is too long for a BAI index: before a run, not when its BAM is finished.
+///
+/// # Errors
+/// Names the first contig longer than 2^29 bp.
+pub fn check_contigs<C: ContigView>(contigs: &[C]) -> io::Result<()> {
+    let long = |c: &&C| c.contig_seq().len() > MAX_BAI_POS as usize;
+    contigs.iter().find(long).map_or(Ok(()), |c| {
+        let msg = format!(
+            "contig '{}' is longer than {MAX_BAI_POS} bp, the limit of a BAI index; run without \
+             --write-bai and use `samtools index -c`",
+            c.contig_name()
+        );
+        Err(io::Error::new(ErrorKind::InvalidInput, msg))
+    })
 }
 
 /// Minimal coordinate/bin metadata parsed from one encoded BAM record.
@@ -465,6 +482,18 @@ mod tests {
             assert!(view.status.success() && !view.stdout.is_empty(), "{reg}");
         }
         Ok(())
+    }
+
+    /// The run aligned every read and then failed, without a BAM.
+    #[test]
+    fn a_contig_too_long_for_a_bai_is_refused_by_name() {
+        let contig = |len| FastaContig {
+            name: format!("c{len}"),
+            seq: vec![0; len],
+        };
+        assert!(check_contigs(&[contig(1 << 29)]).is_ok());
+        let err = check_contigs(&[contig(9), contig((1 << 29) + 1)]).map_err(|e| e.to_string());
+        assert!(err.is_err_and(|e| e.contains("contig 'c536870913'")));
     }
 
     #[test]
