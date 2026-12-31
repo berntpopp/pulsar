@@ -366,7 +366,10 @@ pub(crate) fn tally_alleles<R: ReadSeqs + ?Sized>(
             reads.with_oriented_seq(r as usize, is_rc, &mut buf, |seq| {
                 for (site, tally) in sites[from..to].iter().zip(&mut out[from..to]) {
                     match exon_at(aln, seq, site.pos).filter(|e| !e.ends_inside(site)) {
-                        Some(exon) => tally.add(site, &exon, r),
+                        Some(exon) => {
+                            tally.rivals.add_reach((aln.start, aln.end));
+                            tally.add(site, &exon, r);
+                        }
                         None => tally.rivals.add_bypass(bypass(chr, (aln, seq), site)),
                     }
                 }

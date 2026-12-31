@@ -33,12 +33,12 @@ pub(crate) const MIN_RECURRING: u32 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bypass {
     /// Intron over the site without a splice motif: a deletion.
-    Gap(u32),
+    Gap(u32, u32),
     /// Unannotated intron with a splice motif: splicing if the reads over the site use one of its
     /// ends as well, else a deletion that looks like it.
     Novel(u32, u32),
     /// Unannotated intron between annotated splice sites, or from one of them.
-    Splice(u32),
+    Splice(u32, u32),
     /// Clip at this position, with bases unlike the ALT haplotype.
     Clip(u32),
 }
@@ -48,6 +48,8 @@ pub(crate) enum Bypass {
 pub(crate) struct Rivals {
     /// Splice sites on both sides of the site, from the reads over it.
     splice_sites: BTreeSet<u32>,
+    /// Start and end of each read over the site.
+    reach: Vec<(u32, u32)>,
     /// Windows that differ from ALT although their reads show it: other variants or read errors.
     alt_windows: Vec<Vec<u8>>,
     /// Windows that do not show ALT, or that also fit an allele of another length, with whether
@@ -59,9 +61,9 @@ pub(crate) struct Rivals {
     exact_alt: u32,
     /// Length differences to ALT of at least [`MIN_LENGTH_DIFF`].
     lengths: Vec<i64>,
-    gaps: Vec<i64>,
+    gaps: Vec<(u32, u32)>,
     novel: Vec<(u32, u32)>,
-    splices: Vec<i64>,
+    splices: Vec<(u32, u32)>,
     clips: Vec<i64>,
 }
 
@@ -94,6 +96,7 @@ pub(crate) struct RivalCounts {
 impl Rivals {
     pub(crate) fn merge(&mut self, part: Self) {
         self.splice_sites.extend(part.splice_sites);
+        self.reach.extend(part.reach);
         self.novel.extend(part.novel);
         self.windows.extend(part.windows);
         self.alt_reads.extend(part.alt_reads);
@@ -107,6 +110,11 @@ impl Rivals {
 
     pub(crate) fn add_splice_sites(&mut self, sites: [Option<u32>; 2]) {
         self.splice_sites.extend(sites.into_iter().flatten());
+    }
+
+    /// A read over the site, aligned to `[start, end)`.
+    pub(crate) fn add_reach(&mut self, span: (u32, u32)) {
+        self.reach.push(span);
     }
 
     pub(crate) const fn add_exact_alt(&mut self) {
@@ -146,9 +154,9 @@ impl Rivals {
 
     pub(crate) fn add_bypass(&mut self, bypass: Option<Bypass>) {
         match bypass {
-            Some(Bypass::Gap(at)) => self.gaps.push(i64::from(at)),
+            Some(Bypass::Gap(d, a)) => self.gaps.push((d, a)),
             Some(Bypass::Novel(d, a)) => self.novel.push((d, a)),
-            Some(Bypass::Splice(at)) => self.splices.push(i64::from(at)),
+            Some(Bypass::Splice(d, a)) => self.splices.push((d, a)),
             Some(Bypass::Clip(at)) => self.clips.push(i64::from(at)),
             None => {}
         }
@@ -172,17 +180,26 @@ impl Rivals {
             } else {
                 &mut self.gaps
             };
-            kind.push(i64::from(d));
+            kind.push((d, a));
         }
         let ([slip, sequence], slip_reads) = self.repeated_sequences(alt);
         let place = |_: i64| SAME_PLACE;
+        // If the typical read over the site reaches neither end of an intron, the site's gene lies
+        // inside it. Such a chimeric or read-through read is no other haplotype of that gene.
+        let (starts, ends) = self.reach.into_iter().unzip();
+        let reach = median(starts).zip(median(ends));
+        let introns = |list: Vec<(u32, u32)>| {
+            let is_near = |&(d, a): &(u32, u32)| reach.is_none_or(|(lo, hi)| lo < d || hi > a);
+            let list = list.into_iter().filter(is_near);
+            largest_cluster(list.map(|(d, _)| i64::from(d)).collect(), place)
+        };
         let counts = RivalCounts {
             slip,
             sequence,
             // Read errors change the length of a long insertion as well.
             length: largest_cluster(self.lengths, |d| 1 + d.abs().div_euclid(10)),
-            gap: largest_cluster(self.gaps, place),
-            splice: largest_cluster(self.splices, place),
+            gap: introns(self.gaps),
+            splice: introns(self.splices),
             clip: largest_cluster(self.clips, place),
         };
         (counts, slip_reads)
@@ -352,6 +369,11 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+fn median(mut values: Vec<u32>) -> Option<u32> {
+    let mid = values.len() >> 1;
+    (mid < values.len()).then(|| *values.select_nth_unstable(mid).1)
+}
+
 /// Most values within `reach` of one of them.
 fn largest_cluster(mut values: Vec<i64>, reach: impl Fn(i64) -> i64) -> u32 {
     values.sort_unstable();
@@ -406,10 +428,10 @@ fn intron_kind(chr: &IndexedChrom, (d, a): (u32, u32)) -> Option<Bypass> {
     };
     let has_motif = is_canonical_splice_motif(&chr.ref_seq, d, a);
     Some(match (has(donors, d), has(acceptors, a)) {
-        (true, true) => Bypass::Splice(d),
-        (true, false) | (false, true) if has_motif => Bypass::Splice(d),
+        (true, true) => Bypass::Splice(d, a),
+        (true, false) | (false, true) if has_motif => Bypass::Splice(d, a),
         _ if has_motif => Bypass::Novel(d, a),
-        _ => Bypass::Gap(d),
+        _ => Bypass::Gap(d, a),
     })
 }
 
@@ -526,7 +548,7 @@ mod tests {
         let intron = [(50, m), (150, n), (60, m)];
         assert_eq!(
             passes(&chr, &[(60, m), (100, n), (60, m)], b""),
-            Some(Bypass::Gap(160))
+            Some(Bypass::Gap(160, 260))
         );
         assert_eq!(passes(&chr, &intron, b""), Some(Bypass::Novel(150, 300)));
         for (shared, gap, splice) in [(None, 1, 0), (Some(150), 0, 1), (Some(420), 1, 0)] {
@@ -537,9 +559,26 @@ mod tests {
             assert_eq!((counts.gap, counts.splice), (gap, splice), "{shared:?}");
         }
         chr.annotated_donors = vec![(150, 280, SpliceStrand::Forward)];
-        assert_eq!(passes(&chr, &intron, b""), Some(Bypass::Splice(150)));
+        assert_eq!(passes(&chr, &intron, b""), Some(Bypass::Splice(150, 300)));
         chr.annotated_donors = vec![(150, 300, SpliceStrand::Forward)];
         assert_eq!(passes(&chr, &intron, b""), None);
+    }
+
+    /// Reads of other genes whose intron contains the whole gene of the site are no haplotype of it.
+    #[test]
+    fn introns_around_the_whole_gene_do_not_count() {
+        for (reach, n) in [((1_000, 2_000), 0), ((400, 2_000), 3), ((1_000, 9_100), 3)] {
+            let mut rivals = Rivals::default();
+            rivals.add_reach((400, 9_100)); // itself chimeric
+            rivals.add_reach(reach);
+            rivals.add_reach(reach);
+            for _ in 0..3 {
+                rivals.add_bypass(Some(Bypass::Gap(500, 9_000)));
+                rivals.add_bypass(Some(Bypass::Splice(500, 9_000)));
+            }
+            let counts = rivals.counts(b"ACGT");
+            assert_eq!((counts.gap, counts.splice), (n, n), "{reach:?}");
+        }
     }
 
     /// R2L-4: a clip before the site counts if its bases are neither those of the ALT haplotype
