@@ -17,7 +17,8 @@ fn run_split(
     pair: (&LongReadAlignment, &LongReadAlignment),
 ) -> SplitRes {
     let (mut fus, mut bsj) = (Vec::new(), FxHashMap::default());
-    classify_supplementary_split(idx, spans, meta, pair, (&mut fus, &mut bsj));
+    let subs = (pair.0, pair.1, pair.1);
+    classify_supplementary_split(idx, (spans, 250_000), meta, subs, (&mut fus, &mut bsj));
     (fus, bsj)
 }
 
@@ -71,12 +72,16 @@ fn pwm_symmetry_annotated_4bp_microexon_multipass_circrna_and_inverted_supp() {
     assert_eq!(bsj.get(&(0, 1500, 1000, st)), Some(&1));
     (inv.chrom_id, inv.is_rc, inv.start, inv.end) = (1, true, 2000, 2140);
     (inv.q_start, inv.q_end) = (10, 150);
+    inv.cigar = [(10, 4), (140, 0), (10, 4)]
+        .map(|(n, op)| (n << 4) | op)
+        .to_vec();
+    inv.nm = 7;
     let (fus, _) = run_split(&idx, &[], (0, 400, 560, false), (&p, &inv));
     assert_eq!(
         (fus[0].breakpoint_a_0b, fus[0].breakpoint_b_0b),
         (1500, 2140)
     );
-    assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,"));
+    assert!(fus[0].sa_tag.contains("2001,-,10S140M410S,60,7;"));
 }
 
 /// #395: with per-chrom transcript spans, accept < 500 kb same-strand clinical fusions
@@ -145,6 +150,36 @@ fn transcript_spans_separate_clinical_fusions_from_circrna() {
         bsj.get(&(0, 15_500, 12_000, SpliceStrand::Forward)),
         Some(&1)
     );
+}
+
+/// `a` is the 5' partner also when the read aligns to the reverse strand, and a collinear step no
+/// longer than an unannotated intron (70 kb) is an intron, not a fusion.
+#[test]
+fn reverse_strand_fusions_start_at_the_5p_partner_and_short_steps_are_introns() {
+    let seq = (0..450_000u32).map(|i| b"ACGT"[(i.wrapping_mul(i ^ 0x9E37) >> 7) as usize & 3]);
+    let c1 = [IndexContig {
+        name: "chr1".into(),
+        seq: seq.collect(),
+    }];
+    let idx = VariantSplicedIndex::build(&c1, &[], &[]);
+    let mk = |start: u32, end: u32, is_rc| LongReadAlignment {
+        is_rc,
+        start,
+        end,
+        q_end: end - start,
+        mapq: 60,
+        ..Default::default()
+    };
+    let spans = [(10_000, 20_000), (80_000, 90_000), (410_000, 420_000)];
+    let split = |is_rc, b: u32| {
+        let pair = (&mk(12_000, 12_500, is_rc), &mk(b, b + 400, false));
+        run_split(&idx, &spans, (0, 500, 900, false), pair).0
+    };
+    let ends = |f: &FusionCandidate| (f.breakpoint_a_0b, f.strand_a, f.breakpoint_b_0b);
+    let (fwd, rev) = (split(false, 412_000), split(true, 412_000));
+    assert_eq!(ends(&fwd[0]), (12_500, SpliceStrand::Forward, 412_000));
+    assert_eq!(ends(&rev[0]), (412_000, SpliceStrand::Reverse, 12_500));
+    assert!(split(false, 82_000).is_empty() && split(true, 82_000).is_empty());
 }
 
 /// #395: longer non-low-complexity clip is aligned first (5' vs 3'), falling back to the

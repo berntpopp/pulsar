@@ -18,7 +18,7 @@ use crate::phasing_indel::{
 };
 use crate::phasing_indel_geno::{IndelEvent, group_indel_events};
 use crate::seq_flat::ReadSeqs;
-use crate::short_vcf_indel::left_normalize_indel;
+use crate::short_vcf_indel::{indel_explains_base, left_normalize_indel};
 use crate::splicing::SpliceStrand;
 
 /// A candidate allele and its reads (index, transcript strand).
@@ -304,13 +304,26 @@ pub(crate) fn upsert_singleton_phase_set(
     }
 }
 
+/// Whether `v` is only how the haplotype of `d` reads without its gap: both are phased alike, and
+/// that haplotype has the ALT base there. Counts cannot tell: an indel read needs clean flanks.
+fn is_shadow_of(ref_seq: &[u8], v: &DiscoveredRnaVariant, d: &DiscoveredRnaIndel) -> bool {
+    // Reads over an unlinked SNV are tagged with its own position and ALT on H1.
+    let own = v
+        .phase_set_1b
+        .map_or((v.pos_0b + 1, true), |ps| (ps, v.alt_on_hap1));
+    let key = (d.pos_0b, &d.ref_allele[..], &d.alt_allele[..]);
+    d.phase_set_1b.map(|ps| (ps, d.alt_on_hap1)) == Some(own)
+        && indel_explains_base(ref_seq, key, v.pos_0b, v.alt_base)
+}
+
 /// Suppress alignment-artifact SNP calls within `+-3 bp` of high-confidence called indels (`#381`).
 pub(crate) fn mask_indel_adjacent_snps(
+    chroms: &[IndexedChrom],
     variants: &mut [DiscoveredRnaVariant],
     indels: &[DiscoveredRnaIndel],
 ) {
-    // `(chrom, lo, hi, alt)` windows, sorted by `lo`: `indels` are in position order.
-    let hc: Vec<(u8, u32, u32, u32)> = indels
+    // `(chrom, lo, hi, indel)` windows, sorted by `lo`: `indels` are in position order.
+    let hc: Vec<(u8, u32, u32, &DiscoveredRnaIndel)> = indels
         .iter()
         .filter(|d| d.delta_len != 0 && (d.hom_alt || d.gq >= 14) && d.alt_count >= 5)
         .map(|d| {
@@ -321,7 +334,7 @@ pub(crate) fn mask_indel_adjacent_snps(
                 d.chrom_id,
                 d.pos_0b.saturating_sub(3),
                 end.saturating_add(3),
-                d.alt_count,
+                d,
             )
         })
         .collect();
@@ -330,10 +343,15 @@ pub(crate) fn mask_indel_adjacent_snps(
     for v in variants {
         let at = (v.chrom_id, v.pos_0b);
         let from = hc.partition_point(|w| (w.0, w.1.saturating_add(widest)) < at);
+        let ref_seq = chroms
+            .get(usize::from(v.chrom_id))
+            .map_or(&[][..], |c| &c.ref_seq);
         let masked = hc[from..]
             .iter()
             .take_while(|w| (w.0, w.1) <= at)
-            .any(|&(_, _, hi, ind_alt)| v.pos_0b <= hi && v.alt_count < ind_alt);
+            .any(|&(_, _, hi, d)| {
+                v.pos_0b <= hi && (v.alt_count < d.alt_count || is_shadow_of(ref_seq, v, d))
+            });
         if masked {
             v.gq = 0;
         }
@@ -497,6 +515,60 @@ mod tests {
         assert_eq!(scan_hifi.hits[0].0.pos_0b, 39);
         assert_eq!(scan_hifi.hits[0].0.ref_allele, b"GAA");
         assert_eq!(scan_hifi.hits[0].0.alt_allele, b"G");
+    }
+
+    /// The haplotype of `G>GAC` reads as `T>A` three bases on. More reads show that base than the
+    /// indel with clean flanks; on the other haplotype, or with another base, it is an SNV.
+    #[test]
+    fn snv_that_is_the_indel_haplotype_is_masked_whatever_its_count() {
+        use crate::phasing::VariantClass;
+        let chroms = [IndexedChrom {
+            ref_seq: b"GACACGTGTGACTCTCAGCC".to_vec(),
+            ..IndexedChrom::default()
+        }];
+        let strand = SpliceStrand::Unknown;
+        let indel = DiscoveredRnaIndel {
+            chrom_id: 0,
+            pos_0b: 9,
+            ref_allele: b"G".to_vec(),
+            alt_allele: b"GAC".to_vec(),
+            delta_len: 2,
+            is_frameshift: true,
+            ref_count: 47,
+            alt_count: 97,
+            depth: 179,
+            af: 0.54,
+            gq: 99,
+            strand,
+            phase_set_1b: Some(13),
+            alt_on_hap1: true,
+            hom_alt: false,
+        };
+        for (ps, on_h1, alt, masked) in [
+            (None, false, b'A', true),
+            (Some(13), true, b'A', true),
+            (Some(13), false, b'A', false),
+            (Some(13), true, b'G', false),
+        ] {
+            let mut v = [DiscoveredRnaVariant {
+                chrom_id: 0,
+                pos_0b: 12,
+                ref_base: b'T',
+                alt_base: alt,
+                ref_count: 49,
+                alt_count: 113,
+                depth: 162,
+                af: 0.70,
+                gq: 99,
+                strand,
+                class: VariantClass::GermlineHet,
+                phase_set_1b: ps,
+                alt_on_hap1: on_h1,
+                linkage_r2: 1.0,
+            }];
+            mask_indel_adjacent_snps(&chroms, &mut v, std::slice::from_ref(&indel));
+            assert_eq!(v[0].gq == 0, masked, "{ps:?} {on_h1} {alt}");
+        }
     }
 
     #[test]

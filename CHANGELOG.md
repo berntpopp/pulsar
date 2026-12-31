@@ -2,6 +2,15 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [0.29.0] — 2026-12-31
+
+- **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.
+- **Long reads (OUTPUT-CHANGING):** fewer missed and false junctions, exons kept at noisy read ends, honest `MAPQ` for tandem gene copies, better variant calls, and supplementary records with a real `CIGAR` and `NM`. On full HG002 Kinnex at `DP >= 4`, true indels rise by 19% and false SNVs fall by 27%.
+- **Fusions (OUTPUT-CHANGING):** the 5' partner comes first, and a same-strand step of up to 250 kb is no longer a long-read fusion.
+- **Short reads (OUTPUT-CHANGING):** micro-exons next to novel junctions, `XS`, no false SNVs inside `1/1` deletions, and the insert size of overlapping mates.
+- **Cohorts (OUTPUT-CHANGING):** `splice-screen` and `outrider` no longer depend on the order of the samples and refuse one table under two names. `outrider` adds up a `gene_id` found on two contigs.
+- **Files:** a new BAM without `--write-bai` removes the outdated index of the BAM it replaces, and several input checks were added. See [`docs/intended-divergences.md`](docs/intended-divergences.md#v0290).
+
 ## [0.28.0] — 2026-12-30
 
 - **ONT direct RNA variant calling & phasing breakthrough (`#420`):**

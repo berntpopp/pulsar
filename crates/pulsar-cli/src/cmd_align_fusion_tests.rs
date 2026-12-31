@@ -38,8 +38,11 @@ fn write_fixture(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
         pseudo_random_seq(3000, 0x51ED),
     );
     fs::write(&fa, format!(">chr1\n{c1}\n>chr2\n{c2}\n"))?;
+    // `chim1` has one mismatch in its `chr2` part, the supplementary record.
+    let snv = if &c2[1700..1701] == "A" { "C" } else { "A" };
+    let c2_part = format!("{}{snv}{}", &c2[1500..1700], &c2[1701..1900]);
     let reads = [
-        ("chim1", format!("{}{}", &c1[500..900], &c2[1500..1900])),
+        ("chim1", format!("{}{c2_part}", &c1[500..900])),
         ("chim2", format!("{}{}", &c1[520..904], &c2[1497..1880])),
         ("plain", c1[1500..2300].to_owned()),
     ];
@@ -113,6 +116,26 @@ fn out_fusions_writes_tsv_row_sa_tags_and_supplementary_only_when_set() -> io::R
     assert_eq!(stripped, records(&base));
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// The mismatch in the `chr2` part of `chim1` is in its supplementary `NM` and its primary's `SA:Z`.
+#[test]
+fn supplementary_records_have_their_own_nm() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pulsar_lr_supp_nm_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let (fa, fq) = write_fixture(&dir)?;
+    let (sam, tsv) = (dir.join("f.sam"), dir.join("f.tsv"));
+    let [fa, fq, out, tsv] = [&fa, &fq, &sam, &tsv].map(|p| p.display());
+    run(&format!(
+        "--preset hifi --fasta {fa} --long {fq} -o {out} --out-fusions {tsv}"
+    ))?;
+    let txt = fs::read_to_string(&sam)?;
+    let recs = records(&txt);
+    for (k, want) in [(0, ",1;"), (1, "NM:i:1"), (2, ",0;"), (3, "NM:i:0")] {
+        let has = |t: &str| t == want || (t.starts_with("SA:Z:") && t.ends_with(want));
+        assert!(recs[k].split('\t').any(has), "{want}: {}", recs[k]);
+    }
+    fs::remove_dir_all(&dir)
 }
 
 fn revcomp(s: &str) -> String {
@@ -312,6 +335,9 @@ fn annotation_filters_keep_exon_joining_fusions_only() {
     assert!(keep((0, 1_500_000, '+'), (0, 2_401_000, '+'), 2));
     assert!(!keep((0, 1_500_000, '+'), (0, 2_401_500, '+'), 2));
     assert!(keep((0, 1000, '+'), (0, 1_500_800, '+'), 2), "> 1 Mb apart");
+    let anti = [row((1, 6000, '-'), (0, 1000, '-'), vec![0, 1])]; // the other cDNA strand
+    let sense = [row((0, 1000, '+'), (1, 6000, '+'), vec![0, 1])];
+    assert_eq!(super::finalize_rows(&anti, &annot, &contigs, 1), sense);
     // Without GTF genes only the mitochondrial filter applies.
     let bare = FusionAnnot::default();
     let rows = [row((0, 700, '+'), (0, 900, '-'), vec![0])];

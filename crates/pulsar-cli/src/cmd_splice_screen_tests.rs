@@ -43,7 +43,7 @@ fn splice_screen_mode_follows_cohort_size_gates() {
 #[test]
 fn splice_screen_flags_samples_with_more_than_50_calls() {
     let names = [String::from("a"), String::from("b")];
-    let got = sample_summary(&names, Some(&[50, 51]), &[900, 1_000], &[]);
+    let got = sample_summary(&names, Some(&[50, 51]), &[900, 1_000], &[], &[0, 1]);
     assert_eq!(
         got,
         "sample\tcalls\tqc\ttested\na\t50\tPASS\t900\nb\t51\tFAIL\t1000\n"
@@ -58,6 +58,7 @@ fn splice_screen_flags_samples_without_enough_tested_cells() {
         Some(&[0, 1, 2]),
         &[0, 499, 500, 1_000, 1_000, 1_000, 1_000],
         &[],
+        &[0, 1, 2],
     );
     assert_eq!(
         got,
@@ -72,7 +73,7 @@ fn loo_bb_tested_counts_match_the_tested_cells() {
     cohort[3].clear();
     let cfg = screen_cfg(Mode::Rank, true);
     let screen = CohortScreen::new(&cohort, &cfg);
-    let (total, cells) = screen.cells(0..cohort.len(), 1.0, |c| c.sample_idx);
+    let (total, cells) = screen.cells(|_| true, 1.0, |c| c.sample_idx);
     let per = screen.tested_per_sample();
     assert_eq!(per.iter().map(|t| t.0).sum::<usize>(), total);
     for (s, &(n, comparable)) in per.iter().enumerate() {
@@ -218,6 +219,7 @@ fn splice_screen_streamed_all_equals_materialised_all_bytes() {
         (0..20).map(|s| (format!("S{s}"), PathBuf::new())).collect();
     let fmt = RowFmt {
         samples: &samples,
+        rank: &(0..20).collect::<Vec<_>>(),
         chroms: &chroms,
         padj: true,
     };
@@ -273,6 +275,7 @@ fn ambiguous_reads_are_passed_on_to_the_table() {
         let row = parse_fraser_tsv(text, &mut chroms).expect("parse")[0];
         let fmt = RowFmt {
             samples: &samples,
+            rank: &[0],
             chroms: &chroms,
             padj: false,
         };
@@ -344,6 +347,7 @@ fn fraser_tsv_round_trips_u_donor_u_acceptor_falls_back_and_reads_gz() {
     assert!(with_output(&gz_p, |w| w.write_all(tsv.as_bytes())).is_ok());
     let args = SpliceScreenArgs {
         samples: vec![("S1".into(), gz_p)],
+        rank: vec![0],
         panel: Vec::new(),
         out: dir.join("out.tsv"),
         top_k: 10,

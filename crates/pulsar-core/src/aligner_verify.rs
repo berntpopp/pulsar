@@ -133,48 +133,89 @@ pub(crate) fn find_xdrop_core(
     let pivot = (anchor_r..scan_end)
         .find(|&i| !bit_at(err_words, i))
         .unwrap_or_else(|| anchor_r.min(len - 1));
-    let best_r = if count_range_ones(err_words, pivot, len) == 0 {
-        len
-    } else {
-        let (mut score, mut peak_right, mut r) = (0i32, 0i32, pivot);
-        for i in pivot..len {
-            score += step_xdrop_delta(err_words, hq_mask, i);
-            if score >= peak_right {
-                peak_right = score;
-                r = i + 1;
-            } else if peak_right - score >= XDROP_CUTOFF {
-                break;
-            }
+    (
+        xdrop_left(err_words, hq_mask, pivot),
+        xdrop_right(err_words, hq_mask, pivot, len),
+    )
+}
+
+/// End of the best-scoring run `from..r`; steps from error to error, matches score `+1` each.
+fn xdrop_right(err_words: &[u64; 3], hq_mask: &[u64; 3], from: usize, len: usize) -> usize {
+    let (mut score, mut peak, mut r, mut pos) = (0i32, 0i32, from, from);
+    loop {
+        let e = next_one(err_words, pos, len);
+        add_matches(&mut score, &mut peak, e - pos, || r = e);
+        if e == len {
+            return r;
         }
-        r
-    };
-    let best_l = if count_range_ones(err_words, 0, pivot) == 0 {
-        0
-    } else {
-        let (mut l_score, mut peak_left, mut l) = (0i32, 0i32, pivot);
-        for i in (0..pivot).rev() {
-            l_score += step_xdrop_delta(err_words, hq_mask, i);
-            if l_score >= peak_left {
-                peak_left = l_score;
-                l = i;
-            } else if peak_left - l_score >= XDROP_CUTOFF {
-                break;
-            }
+        score -= error_cost(hq_mask, e);
+        if peak - score >= XDROP_CUTOFF {
+            return r;
         }
-        l
-    };
-    (best_l, best_r)
+        pos = e + 1;
+    }
+}
+
+/// Start of the best-scoring run `l..end`; mirror of [`xdrop_right`].
+fn xdrop_left(err_words: &[u64; 3], hq_mask: &[u64; 3], end: usize) -> usize {
+    let (mut score, mut peak, mut l, mut pos) = (0i32, 0i32, end, end);
+    loop {
+        let e = prev_one(err_words, pos);
+        let first = e.map_or(0, |e| e + 1);
+        add_matches(&mut score, &mut peak, pos - first, || l = first);
+        let Some(e) = e else {
+            return l;
+        };
+        score -= error_cost(hq_mask, e);
+        if peak - score >= XDROP_CUTOFF {
+            return l;
+        }
+        pos = e;
+    }
+}
+
+/// Add a run of `n` matches; `on_peak` fires if it reaches the peak score again (ties extend).
+#[inline]
+fn add_matches(score: &mut i32, peak: &mut i32, n: usize, on_peak: impl FnOnce()) {
+    *score += i32::try_from(n).unwrap_or(0);
+    if n > 0 && *score >= *peak {
+        *peak = *score;
+        on_peak();
+    }
 }
 
 #[inline]
-const fn step_xdrop_delta(err_words: &[u64; 3], hq_mask: &[u64; 3], pos: usize) -> i32 {
-    if !bit_at(err_words, pos) {
-        1
-    } else if !bit_at(hq_mask, pos) {
-        -2
-    } else {
-        -3
+const fn error_cost(hq_mask: &[u64; 3], pos: usize) -> i32 {
+    if bit_at(hq_mask, pos) { 3 } else { 2 }
+}
+
+/// First set bit in `from..end`, or `end`.
+#[inline]
+fn next_one(words: &[u64; 3], from: usize, end: usize) -> usize {
+    let mut pos = from;
+    while pos < end {
+        let w = words[pos >> 6] >> (pos & 63);
+        if w != 0 {
+            return (pos + w.trailing_zeros() as usize).min(end);
+        }
+        pos = (pos | 63) + 1;
     }
+    end
+}
+
+/// Last set bit below `end`.
+#[inline]
+fn prev_one(words: &[u64; 3], end: usize) -> Option<usize> {
+    let mut pos = end;
+    while pos > 0 {
+        let ws = (pos - 1) & !63;
+        let w = words[ws >> 6] & valid_bitmask(pos - ws);
+        if w != 0 {
+            return Some(ws + w.ilog2() as usize);
+        }
+        pos = ws;
+    }
+    None
 }
 
 pub(crate) fn verify_genomic_candidate(
@@ -528,6 +569,53 @@ pub(crate) fn top_genomic_diagonals(
 mod tests {
     use super::*;
     use crate::aligner::{IndexContig, IndexSnp};
+
+    /// Per-base reference of [`find_xdrop_core`].
+    fn xdrop_per_base(err: &[u64; 3], hq: &[u64; 3], len: usize, anchor: usize) -> (usize, usize) {
+        let pivot = (anchor..(anchor + SYNCMER_K).min(len))
+            .find(|&i| !bit_at(err, i))
+            .unwrap_or_else(|| anchor.min(len - 1));
+        let walk = |it: &mut dyn Iterator<Item = usize>, end: usize, off: usize| {
+            let (mut score, mut peak, mut at) = (0i32, 0i32, end);
+            for i in it {
+                score += match (bit_at(err, i), bit_at(hq, i)) {
+                    (false, _) => 1,
+                    (true, false) => -2,
+                    (true, true) => -3,
+                };
+                if score >= peak {
+                    (peak, at) = (score, i + off);
+                } else if peak - score >= XDROP_CUTOFF {
+                    break;
+                }
+            }
+            at
+        };
+        let r = walk(&mut (pivot..len), pivot, 1);
+        (walk(&mut (0..pivot).rev(), pivot, 0), r)
+    }
+
+    #[test]
+    fn xdrop_core_matches_per_base_reference() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+        for case in 0..200_000 {
+            let len = rng.gen_range(1..=192usize);
+            let (d_err, d_lq) = (rng.gen_range(1..60), rng.gen_range(1..20));
+            let (mut err, mut hq) = ([0u64; 3], [0u64; 3]);
+            // Bits past `len` stay random: the core must ignore them.
+            for b in 0..192 {
+                err[b >> 6] |= u64::from(rng.gen_range(0..d_err) == 0) << (b & 63);
+                hq[b >> 6] |= u64::from(rng.gen_range(0..d_lq) != 0) << (b & 63);
+            }
+            let anchor = rng.gen_range(0..=len);
+            assert_eq!(
+                find_xdrop_core(&err, &hq, len, anchor),
+                xdrop_per_base(&err, &hq, len, anchor),
+                "case {case} len={len} anchor={anchor}"
+            );
+        }
+    }
 
     #[test]
     fn compute_genomic_diff_words_scores_alt2_c_to_a_at_n_run_as_match() {

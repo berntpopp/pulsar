@@ -470,6 +470,10 @@ fn cli_usage_help_version_and_bad_invocations_set_exit_codes() {
         (&["bench", "--fasta"], "missing path after --fasta"),
         (&["ga4gh-header"], "expected <fasta> path"),
         (&["ga4gh-header", &missing_fa], &missing_fa),
+        (
+            &["ga4gh-header", &missing_fa, "b.fa"],
+            "unexpected ga4gh-header argument 'b.fa'",
+        ),
         (&["outrider", "a=a.tsv"], "missing -o <out.tsv>"),
         (&["splice-screen", "-o", "x.tsv"], "need >= 1 reported"),
     ] {

@@ -9,7 +9,7 @@ human_dataset = "GIAB HG002"
 simulator = "pulsar-sim"
 simulator_url = "https://github.com/berntpopp/pulsar-sim"
 report_url = "docs/benchmarks/current-release.md"
-intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url})."
+intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url}). The tables were not repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md)."
 
 [[speed]]
 dataset = "PacBio Kinnex (5.00M reads)"
@@ -114,4 +114,4 @@ comparator_result = "0.573 / **0.917**"
 comparator = "`GATK ASEReadCounter`"
 
 [simulated_note]
-text = "Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA)."
+text = "Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA). The junction scores come from a 34 kb simulated genome with chimeric molecules. Both parts of a chimera often fit one gene there and are joined by a false intron, which lowers the ONT cDNA and HiFi scores most."

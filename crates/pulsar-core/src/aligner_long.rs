@@ -20,6 +20,7 @@ use crate::aligner_long_junc::{
     drop_unsupported_internal_exons, drop_unsupported_terminal_exons, snap_junctions_to_annotation,
 };
 use crate::aligner_long_locus::chain_top_loci;
+use crate::aligner_long_rescue::rescue_clipped_ends;
 use crate::aligner_long_summary::summarize_long_alignments;
 use crate::config::PulsarPreset;
 use crate::index::{MAX_TAG_REPEAT_COPIES, ProbeQuery, PulsarHashRecord};
@@ -38,6 +39,8 @@ const _: () = assert!(MAX_LONG_SEED_OCC < MAX_TAG_REPEAT_COPIES);
 const MAX_LOCUS_ANCHORS: usize = 2048;
 /// Min bases of a virtual-window seed on one segment to anchor the read there (chance match 4^-5).
 const MIN_VWIN_SEG_OVERLAP: u16 = 5;
+/// Bases outside the read's poly(A/T) tail that a seed needs to count as evidence of a locus.
+const MIN_NON_TAIL_SEED: usize = 12;
 /// Primary seed positions per kb of read below which a read is treated as high-error (~6%
 /// divergence: `1000 / 7 * 0.94^21`) and always seeded densely as well.
 const MIN_PRIMARY_SEEDS_PER_KB: usize = 40;
@@ -189,13 +192,18 @@ pub(crate) fn align_long_read_core(
     }
     let norm = orient_seq(seq, false);
     let seq = norm.as_ref();
+    if is_all_tail(seq) {
+        return None;
+    }
     let mut hits = collect_long_seed_hits(index, seq, None, seq.len());
     collect_rescued_seed_hits(index, seq, &mut hits);
+    drop_poly_tail_hits(&mut hits, 0, seq);
     let dense = index.long_seeds.as_ref();
     let noisy = dense.is_some() && is_high_error_read(&hits, seq);
     let n_pri = hits.len();
     if let Some(d) = dense.filter(|_| noisy) {
         d.collect_hits(index, seq, &mut hits);
+        drop_poly_tail_hits(&mut hits, n_pri, seq);
     }
     let mut rc_cache = None;
     // The dense re-seed decisions use the chain-score winner's span (`span`), not a switched one.
@@ -203,6 +211,7 @@ pub(crate) fn align_long_read_core(
         best_from_hits(index, seq, (&hits, n_pri, opts), &mut rc_cache, cfg);
     if let Some(d) = dense.filter(|_| !noisy && is_weak_long_cand(span, seq)) {
         d.collect_hits(index, seq, &mut hits);
+        drop_poly_tail_hits(&mut hits, n_pri, seq);
         let (b2, s2, span2) = best_from_hits(index, seq, (&hits, n_pri, opts), &mut rc_cache, cfg);
         if accept_dense_cand(span2, span) {
             (best, second_score) = (b2, s2);
@@ -251,6 +260,38 @@ fn best_from_hits(
         span.take_if(|&mut (q0, q1)| q1.saturating_sub(q0) < MIN_WG_ALIGNED_QUERY);
     }
     (best, second_score, span)
+}
+
+/// Whether the read is a poly(A/T) tail with fewer than 16 other bases, which [`poly_tail_bounds`]
+/// does not clip: it aligned to a genomic poly(A) run with `MAPQ` 60.
+fn is_all_tail(seq: &[u8]) -> bool {
+    let ta = seq.iter().rev().take_while(|&&b| b == b'A').count();
+    let tail = ta.max(seq.iter().take_while(|&&b| b == b'T').count());
+    tail >= SYNCMER_K && tail + 16 > seq.len()
+}
+
+/// Drop the hits from index `from` on that hold fewer than [`MIN_NON_TAIL_SEED`] bases outside
+/// the read's poly(A/T) tail: the tail is clipped, so such a seed placed a read at a genomic poly(A)
+/// run without one aligned base (`134S23D26S`).
+fn drop_poly_tail_hits(hits: &mut Vec<OrientedSeedHit>, from: usize, seq: &[u8]) {
+    let (r0, re) = poly_tail_bounds(seq);
+    if (r0, re) == (0, seq.len()) {
+        return;
+    }
+    let mut i = 0usize;
+    hits.retain(|h| {
+        i += 1;
+        let (r, len) = (h.anchor.r_pos as usize, usize::from(h.anchor.len));
+        let lo = if h.is_rc {
+            seq.len().saturating_sub(r + len)
+        } else {
+            r
+        };
+        // A transcript-window anchor starts where its exon does, not where its seed does.
+        i <= from
+            || h.anchor.is_vwin
+            || (lo + len).min(re).saturating_sub(lo.max(r0)) >= MIN_NON_TAIL_SEED
+    });
 }
 
 /// `true` when the primary 21-mer syncmers hit fewer than [`MIN_PRIMARY_SEEDS_PER_KB`] distinct read
@@ -311,6 +352,7 @@ fn finalize_best_long_cand(
         if drop_unsupported_terminal_exons(chr, oriented, win) {
             populate_long_alignment_cigar(&chr.ref_seq, oriented, win);
         }
+        rescue_clipped_ends(chr, oriented, win);
     } else {
         populate_long_nm_fast(&chr.ref_seq, oriented, win);
     }
@@ -579,7 +621,9 @@ fn thin_collinear_anchors(anchors: &mut Vec<LongAnchor>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LongAnchor, OrientedSeedHit, needs_seed_rescue, tidy_locus_anchors};
+    use super::{
+        LongAnchor, OrientedSeedHit, drop_poly_tail_hits, needs_seed_rescue, tidy_locus_anchors,
+    };
     #[test]
     fn dedup_locus_anchors_merges_is_vwin_flag() {
         let h = |is_vwin| LongAnchor {
@@ -615,5 +659,35 @@ mod tests {
         // RC hits missing the forward 5' end (all >= 300) MUST trigger rescue.
         let miss_5p: Vec<_> = [300, 400, 500, 650].into_iter().map(rc_hit).collect();
         assert!(needs_seed_rescue(&miss_5p, &seq));
+    }
+
+    /// Seeds that lie (almost) wholly in the clipped poly(A) tail are no evidence of a locus.
+    #[test]
+    fn poly_tail_seeds_are_dropped_on_both_strands() {
+        // 100-bp read, poly(A) at 70..100; the RC strand sees it at 0..30.
+        let seq = [vec![b'C'; 70], vec![b'A'; 30]].concat();
+        let hit = |is_rc, r_pos| OrientedSeedHit {
+            chrom_id: 0,
+            is_rc,
+            anchor: LongAnchor {
+                r_pos,
+                g_pos: 1_000,
+                is_vwin: false,
+                len: 21,
+            },
+        };
+        let mut hits = [
+            (false, 58),
+            (false, 59),
+            (false, 75),
+            (true, 21),
+            (true, 20),
+            (true, 3),
+        ]
+        .map(|(rc, r)| hit(rc, r))
+        .to_vec();
+        drop_poly_tail_hits(&mut hits, 0, &seq);
+        let kept: Vec<_> = hits.iter().map(|h| (h.is_rc, h.anchor.r_pos)).collect();
+        assert_eq!(kept, [(false, 58), (true, 21)]);
     }
 }

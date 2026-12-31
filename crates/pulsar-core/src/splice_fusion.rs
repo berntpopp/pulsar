@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::aligner::VariantSplicedIndex;
 use crate::aligner_exec::AlignConfig;
 use crate::aligner_long::{LongCoreOpts, LongReadAlignment, align_long_read_core};
-use crate::aligner_long_cigar::orient_seq;
+use crate::aligner_long_cigar::{
+    CIGAR_OP_S, cigar_to_string, orient_seq, populate_long_alignment_cigar, push_cigar_op,
+};
 use crate::fusion_flank::partner_flanks_similar;
 use crate::seq_flat::ReadSeqs;
 use crate::splice_refine::aln_query_bounds;
@@ -51,7 +53,8 @@ pub fn detect_fusions_and_circrna<S: AsRef<[u8]> + Sync>(
 
 /// Stage 4 with optional per-chrom sorted transcript spans (`(start_0b, end_0b)`):
 /// when spans are available for a contig, `circRNA` requires a single span covering both
-/// breakpoints, and same-strand `< 500 kb` splits in distinct spans are accepted as fusions.
+/// breakpoints, and same-strand `< 500 kb` splits in distinct spans are accepted as fusions unless
+/// they are collinear and as short as an unannotated intron (half of `max_intron_len`).
 #[must_use]
 pub fn detect_fusions_and_circrna_with_spans<S: AsRef<[u8]> + Sync>(
     index: &VariantSplicedIndex,
@@ -90,13 +93,13 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
                 .with_seq(r_idx, seq_buf, |raw| {
                     align_best_clip(index, raw, aln, &cfg, opts)
                 })
-                .map(|(split_q, len, is_head, sub)| (r_idx, split_q, len, is_head, sub))
+                .map(|(split_q, len, is_head, subs)| (r_idx, split_q, len, is_head, subs))
         })
         .flatten()
         .collect();
 
     let (mut fusions, mut bsj_counts) = (Vec::new(), FxHashMap::default());
-    for &(r_idx, split_q, seq_len, is_head, ref sub) in &supp_hits {
+    for &(r_idx, split_q, seq_len, is_head, (ref sub, ref full)) in &supp_hits {
         if let Some(aln) = alignments.get(r_idx).and_then(Option::as_ref) {
             let spans = tx_spans
                 .and_then(|s| s.get(usize::from(aln.chrom_id)))
@@ -104,9 +107,9 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
             let m = (r_idx, split_q, seq_len, is_head);
             classify_supplementary_split(
                 index,
-                spans,
+                (spans, cfg.max_intron_len >> 1),
                 m,
-                (aln, sub),
+                (aln, sub, full),
                 (&mut fusions, &mut bsj_counts),
             );
         }
@@ -125,13 +128,15 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
     (fusions, circ_rnas)
 }
 
+/// The better clipped end of a read: `(split, read length, is head, (alignment, same with CIGAR))`.
+/// Calls use the first alignment; the second, with its exact ends, `CIGAR` and `NM`, is written out.
 fn align_best_clip(
     index: &VariantSplicedIndex,
     raw_read: &[u8],
     aln: &LongReadAlignment,
     cfg: &AlignConfig,
     opts: LongCoreOpts,
-) -> Option<(usize, usize, bool, LongReadAlignment)> {
+) -> Option<(usize, usize, bool, (LongReadAlignment, LongReadAlignment))> {
     let r_len = raw_read.len();
     let (q_start, q_end) = aln_query_bounds(aln, r_len);
     let rem_tail = r_len.saturating_sub(q_end);
@@ -154,7 +159,13 @@ fn align_best_clip(
             .then(|| align_long_read_core(index, sub_seq, cfg, opts))
             .flatten()
             .filter(|s| s.mapq >= 20)
-            .map(|sub| (split_q, seq.len(), is_head, sub))
+            .and_then(|sub| {
+                let chr = index.chroms.get(usize::from(sub.chrom_id))?;
+                let mut full = sub.clone();
+                let oriented = orient_seq(sub_seq, sub.is_rc);
+                populate_long_alignment_cigar(&chr.ref_seq, &oriented, &mut full);
+                Some((split_q, seq.len(), is_head, (sub, full)))
+            })
     })
 }
 
@@ -183,9 +194,9 @@ type SplitOut<'a> = (
 
 pub(crate) fn classify_supplementary_split(
     index: &VariantSplicedIndex,
-    chrom_spans: &[(u32, u32)],
+    (chrom_spans, max_novel_intron): (&[(u32, u32)], u32),
     (r_idx, split_q, seq_len, is_head): (usize, usize, usize, bool),
-    (primary, supp): (&LongReadAlignment, &LongReadAlignment),
+    (primary, supp, full): (&LongReadAlignment, &LongReadAlignment, &LongReadAlignment),
     (fusions, bsj_counts): SplitOut<'_>,
 ) {
     let sub_len = [seq_len - split_q, split_q][usize::from(is_head)];
@@ -227,45 +238,77 @@ pub(crate) fn classify_supplementary_split(
         (supp.chrom_id, bp_supp, supp.is_rc),
     );
     let (end_a, end_b) = [(p_end, s_end), (s_end, p_end)][usize::from(is_head)];
-    if (!same_cs || distinct_spans || bp_b.abs_diff(bp_a) > 500_000)
+    // Reads whose end exon chains align this step as an unannotated intron: so does this one.
+    let intron = same_cs && bp_b > bp_a && bp_b - bp_a <= max_novel_intron;
+    if (!same_cs || (distinct_spans && !intron) || bp_b.abs_diff(bp_a) > 500_000)
         && !partner_flanks_similar(index, end_a, end_b)
     {
-        let lead = [split_q, 0][usize::from(is_head)] + supp_lead;
-        let sa_tag = supp_sa_tag(index, supp, actual_supp_rc, (lead, seq_len, m));
+        let rest = [(split_q, 0), (0, seq_len - split_q)][usize::from(is_head)];
+        let sa_tag = supp_sa_tag(index, full, actual_supp_rc, rest);
         let st = |rc: bool| [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(rc)];
-        fusions.push(FusionCandidate {
-            read_idx: r_idx,
-            chrom_a: s5.chrom_id,
-            breakpoint_a_0b: bp_a,
-            strand_a: st(rc5),
-            chrom_b: s3.chrom_id,
-            breakpoint_b_0b: bp_b,
-            strand_b: st(rc3),
-            split_query_offset: u32::try_from(split_q).unwrap_or(0),
+        let ends = [(s5.chrom_id, bp_a, st(rc5)), (s3.chrom_id, bp_b, st(rc3))];
+        fusions.push(read_order_candidate(
+            (r_idx, split_q),
+            ends,
+            primary.is_rc,
             sa_tag,
-        });
+        ));
     }
 }
 
-/// `SA:Z` tag of the supplementary part of a read: `lead` query bases before its `m` aligned ones.
+/// The candidate of a split whose `ends` follow the primary's genome strand: `a` is the read's own
+/// 5' part, so a reverse-strand primary swaps them.
+fn read_order_candidate(
+    (read_idx, split_q): (usize, usize),
+    mut ends: [(u8, u32, SpliceStrand); 2],
+    is_rc: bool,
+    sa_tag: String,
+) -> FusionCandidate {
+    if is_rc {
+        ends.reverse();
+    }
+    let [a, b] = ends;
+    FusionCandidate {
+        read_idx,
+        chrom_a: a.0,
+        breakpoint_a_0b: a.1,
+        strand_a: a.2,
+        chrom_b: b.0,
+        breakpoint_b_0b: b.1,
+        strand_b: b.2,
+        split_query_offset: u32::try_from(split_q).unwrap_or(0),
+        sa_tag,
+    }
+}
+
+/// `SA:Z` tag of the supplementary part of a read, which has `before` and `after` more bases on its
+/// two sides (in the orientation of the primary).
 fn supp_sa_tag(
     index: &VariantSplicedIndex,
     supp: &LongReadAlignment,
     actual_supp_rc: bool,
-    (lead, seq_len, m): (usize, usize, usize),
+    (before, after): (usize, usize),
 ) -> String {
     let chr_b = index
         .chroms
         .get(usize::from(supp.chrom_id))
         .map_or("chr?", |c| c.name.as_str());
     let st_c = ['+', '-'][usize::from(actual_supp_rc)];
-    let tail = seq_len.saturating_sub(lead + m);
-    let (l_c, r_c) = [(lead, tail), (tail, lead)][usize::from(supp.is_rc)];
-    let (mut ls, mut rs) = (format!("{l_c}S"), format!("{r_c}S"));
-    ls.truncate(usize::from(l_c > 0) * ls.len());
-    rs.truncate(usize::from(r_c > 0) * rs.len());
-    let (pos_b, mq) = (supp.start + 1, supp.mapq);
-    format!("SA:Z:{chr_b},{pos_b},{st_c},{ls}{m}M{rs},{mq},0;")
+    let [l_c, r_c] = if supp.is_rc {
+        [after, before]
+    } else {
+        [before, after]
+    }
+    .map(|n| u32::try_from(n).unwrap_or(0));
+    let mut cigar = Vec::with_capacity(supp.cigar.len() + 2);
+    push_cigar_op(&mut cigar, l_c, CIGAR_OP_S);
+    for &w in &supp.cigar {
+        push_cigar_op(&mut cigar, w >> 4, w & 0xF);
+    }
+    push_cigar_op(&mut cigar, r_c, CIGAR_OP_S);
+    let (pos_b, cig_b) = (supp.start + 1, cigar_to_string(&cigar));
+    let (mq, nm) = (supp.mapq, supp.nm);
+    format!("SA:Z:{chr_b},{pos_b},{st_c},{cig_b},{mq},{nm};")
 }
 
 fn is_low_complexity_tail(seq: &[u8]) -> bool {

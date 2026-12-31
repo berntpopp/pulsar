@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.28.0"><img src="https://img.shields.io/badge/version-v0.28.0-informational" alt="Version v0.28.0"></a>
+  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.29.0"><img src="https://img.shields.io/badge/version-v0.29.0-informational" alt="Version v0.29.0"></a>
   <a href="#license-and-disclaimer"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
@@ -28,7 +28,7 @@ commands then use those tables to find splicing and expression outliers.
 <!-- BENCHMARKS:START -->
 <!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
 
-Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md).
+Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md). The tables were not repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md).
 
 ### Speed and memory
 
@@ -65,7 +65,7 @@ Evaluated on reads and cohorts from [`pulsar-sim`](https://github.com/berntpopp/
 | Gene fusions (Illumina) | Recall / precision | 0.944 / **0.140** | **1.00** / 0.106 | `Arriba` |
 | Allele-specific expression (Illumina) | Precision / recall | **0.844** / 0.750 | 0.573 / **0.917** | `GATK ASEReadCounter` |
 
-Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA).
+Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT direct RNA), `0.693` (HiFi), `0.534` (ONT cDNA); fusion recall / precision `1.00 / 0.375` (HiFi), `1.00 / 0.305` (ONT direct RNA), `1.00 / 0.164` (ONT cDNA). The junction scores come from a 34 kb simulated genome with chimeric molecules. Both parts of a chimera often fit one gene there and are joined by a false intron, which lowers the ONT cDNA and HiFi scores most.
 <!-- BENCHMARKS:END -->
 
 ## Installation

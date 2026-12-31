@@ -269,7 +269,7 @@ pub fn phase_long_alignments_store_with_quals<R: ReadSeqs + ?Sized>(
     drop((read_obs, read_qbins, var_qcounts));
     let mut indels =
         discover_and_phase_rna_indels_store(index, reads, alignments, &read_ps_tags, cfg);
-    mask_indel_adjacent_snps(&mut variants, &indels);
+    mask_indel_adjacent_snps(&index.chroms, &mut variants, &indels);
     link_indel_phase_sets(&mut variants, &mut indels, &mut phase_sets);
     variants.retain_mut(|v| {
         v.phase_set_1b = v.phase_set_1b.or(v.alt_on_hap1.then_some(v.pos_0b + 1));

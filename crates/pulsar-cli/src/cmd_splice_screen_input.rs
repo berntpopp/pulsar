@@ -334,6 +334,7 @@ mod tests {
         );
         let args = SpliceScreenArgs {
             samples: vec![("S1".into(), s1), ("S2".into(), s2)],
+            rank: vec![0, 1],
             panel: Vec::new(),
             out: PathBuf::from("o.tsv"),
             top_k: 10,
@@ -379,6 +380,7 @@ mod tests {
         );
         let args = SpliceScreenArgs {
             samples: vec![("S1".into(), s1), ("S2".into(), s2)],
+            rank: vec![0, 1],
             panel: Vec::new(),
             out: PathBuf::from("o.tsv"),
             top_k: 10,

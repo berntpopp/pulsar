@@ -7,8 +7,11 @@ use crate::aligner_long_chain::{
     ExonCluster, best_shifted_matches, extend_3p_exon_end, extend_5p_exon_end,
 };
 use crate::aligner_long_cigar::{
-    MAX_END_REFINE_BP, count_exact, poly_tail_bounds, resize_span, sync_junction_anchors,
+    CIGAR_OP_D, CIGAR_OP_I, CIGAR_OP_M, CIGAR_OP_S, MAX_END_REFINE_BP, count_exact,
+    poly_tail_bounds, populate_long_alignment_cigar, resize_span, sync_junction_anchors,
 };
+use crate::aligner_long_gapdp::gotoh_rows;
+use crate::aligner_long_split::Intron;
 use crate::splicing::{AlignedSpan, CandidateJunction};
 
 /// Shortest aligned part of an overhang longer than [`MAX_END_REFINE_BP`] worth a junction.
@@ -145,6 +148,193 @@ fn rescue_3p_terminal(chr: &IndexedChrom, seq: &[u8], r_end: usize, aln: &mut Lo
     }
 }
 
+/// Clipped read bases (outside a poly(A/T) tail) from which an end exon is searched.
+const MIN_END_CLIP_BP: usize = 12;
+/// Distance of an annotated splice site from the alignment end: errors next to the site end the
+/// alignment before it, chance matches after it.
+const END_SITE_BP: u32 = 64;
+/// Aligned bases re-aligned on the near side of the splice site.
+const END_PIVOT_BP: u32 = 8;
+/// Annotated introns tried per alignment end, nearest first: bounds the cost on dense annotations.
+const MAX_END_INTRONS: usize = 32;
+/// Alignment score (match = +2) an annotated end exon must add over an end without it.
+const MIN_END_EXON_GAIN: i32 = 24;
+
+/// Continue a clipped alignment end across annotated introns (gapped, unlike the chaining rescue:
+/// at ~7% error an end exon often has no exact 15-mer and an indel in its first 36 bases).
+pub(crate) fn rescue_clipped_ends(chr: &IndexedChrom, seq: &[u8], aln: &mut LongReadAlignment) {
+    for tail in [false, true] {
+        let mut n_spans = aln.spans.len();
+        while add_annotated_end_exon(chr, seq, aln, tail) {
+            populate_long_alignment_cigar(&chr.ref_seq, seq, aln);
+            if aln.spans.len() <= n_spans {
+                break; // the end refinement clipped it again
+            }
+            n_spans = aln.spans.len();
+        }
+    }
+}
+
+/// `(read, genome)` position on an aligned pair of the terminal exon, `END_PIVOT_BP` inside `site`.
+fn end_pivot(aln: &LongReadAlignment, site: u32, tail: bool) -> Option<(usize, u32)> {
+    let step = |x: u32, n: u32| if tail { x.checked_sub(n) } else { Some(x + n) };
+    let (mut q, mut g) = if tail {
+        (aln.q_end, aln.end)
+    } else {
+        (aln.q_start, aln.start)
+    };
+    let want = step(site, END_PIVOT_BP)?;
+    let n_ops = aln.cigar.len();
+    for k in 0..n_ops {
+        let word = aln.cigar[if tail { n_ops - 1 - k } else { k }];
+        let len = word >> 4;
+        match word & 0xF {
+            CIGAR_OP_S => {}
+            CIGAR_OP_I => q = step(q, len)?,
+            CIGAR_OP_D => g = step(g, len)?,
+            CIGAR_OP_M => {
+                let need = if tail {
+                    g.saturating_sub(want)
+                } else {
+                    want.saturating_sub(g)
+                };
+                let used = need.min(len);
+                (q, g) = (step(q, used)?, step(g, used)?);
+                if need < len {
+                    return Some((q as usize, g));
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Best-scoring prefix alignment `(score, query bases, target bases)`.
+fn best_prefix(query: &[u8], target: &[u8]) -> (i32, usize, usize) {
+    let mut best = (0, 0, 0);
+    gotoh_rows(query, target, 16 + (query.len() >> 4), |row, lo, scores| {
+        for (k, &s) in scores.iter().enumerate() {
+            if s > best.0 {
+                best = (s, row, lo + k);
+            }
+        }
+    });
+    best
+}
+
+/// Up to `n` bases of `s` walking outwards from `from`.
+fn outwards(s: &[u8], from: usize, n: usize, tail: bool) -> Vec<u8> {
+    if tail {
+        s[from.min(s.len())..(from + n).min(s.len())].to_vec()
+    } else {
+        s[from.saturating_sub(n)..from]
+            .iter()
+            .rev()
+            .copied()
+            .collect()
+    }
+}
+
+/// An end exon across the annotated `intron` (near site first).
+struct EndExon {
+    gain: i32,
+    intron: Intron,
+    /// Read position of its outer end.
+    q: u32,
+    len: u32,
+}
+
+/// The end exon across `intron`, if the read (within `r0..re`) supports it.
+fn score_end_exon(
+    chr: &IndexedChrom,
+    (seq, r0, re): (&[u8], usize, usize),
+    aln: &LongReadAlignment,
+    intron: Intron,
+    tail: bool,
+) -> Option<EndExon> {
+    let (site, far, _) = intron;
+    let (q, g) = end_pivot(aln, site, tail)?;
+    let avail = if tail {
+        re.checked_sub(q)?
+    } else {
+        q.checked_sub(r0)?
+    };
+    let query = outwards(seq, q, avail.min(MAX_END_REFINE_BP), tail);
+    let (near, reach) = (g.abs_diff(site) as usize, query.len() + 32);
+    let on_ref = |from: u32, n: usize| outwards(&chr.ref_seq, from as usize, n, tail);
+    let spliced = [on_ref(g, near), on_ref(far, reach)].concat();
+    let (score, q_len, t_len) = best_prefix(&query, &spliced);
+    let gain = score - best_prefix(&query, &on_ref(g, reach)).0;
+    if gain < MIN_END_EXON_GAIN || t_len <= near {
+        return None;
+    }
+    Some(EndExon {
+        gain,
+        intron,
+        q: u32::try_from(if tail { q + q_len } else { q - q_len }).ok()?,
+        len: u32::try_from(t_len - near).ok()?,
+    })
+}
+
+/// Add the annotated exon that best continues the clipped `tail` (else head) end of `aln`.
+fn add_annotated_end_exon(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    aln: &mut LongReadAlignment,
+    tail: bool,
+) -> bool {
+    let (r0, re) = poly_tail_bounds(seq);
+    let (sites, end, clip) = if tail {
+        let clip = re.saturating_sub(aln.q_end as usize);
+        (&chr.annotated_donors, aln.end, clip)
+    } else {
+        let clip = (aln.q_start as usize).saturating_sub(r0);
+        (&chr.annotated_acceptors, aln.start, clip)
+    };
+    if clip < MIN_END_CLIP_BP || aln.spans.is_empty() {
+        return false;
+    }
+    let strand = aln.junctions.first().map(|j| j.strand);
+    let lo = sites.partition_point(|x| x.0 < end.saturating_sub(END_SITE_BP));
+    let mut near: Vec<Intron> = (sites[lo..].iter())
+        .take_while(|x| x.0 <= end + END_SITE_BP)
+        .filter(|x| strand.is_none_or(|s| s == x.2))
+        .copied()
+        .collect();
+    near.sort_by_key(|x| x.0.abs_diff(end));
+    let mut best: Option<EndExon> = None;
+    for &intron in near.iter().take(MAX_END_INTRONS) {
+        if let Some(e) = score_end_exon(chr, (seq, r0, re), aln, intron, tail)
+            && best.as_ref().is_none_or(|b| e.gain > b.gain)
+        {
+            best = Some(e);
+        }
+    }
+    let Some(e) = best else { return false };
+    let (site, far, st) = e.intron;
+    let matched = u16::try_from(e.len).unwrap_or(u16::MAX);
+    if tail {
+        if let Some(last) = aln.spans.last_mut() {
+            let start = last.start;
+            resize_span(last, start, site);
+        }
+        (aln.q_end, aln.end) = (e.q, far + e.len);
+        aln.spans.push(AlignedSpan::new(far, aln.end, matched));
+        let j = CandidateJunction::new(site, far, 0, 0, st);
+        aln.junctions.push(j);
+    } else {
+        let span_end = aln.spans[0].end;
+        resize_span(&mut aln.spans[0], site, span_end);
+        (aln.q_start, aln.start) = (e.q, far - e.len);
+        let sp = AlignedSpan::new(aln.start, far, matched);
+        aln.spans.insert(0, sp);
+        let j = CandidateJunction::new(far, site, 0, 0, st);
+        aln.junctions.insert(0, j);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,7 +405,51 @@ mod tests {
         ] {
             assert!(got.abs_diff(want) <= 6, "{got} != {want}");
         }
-        crate::aligner_long_cigar::populate_long_alignment_cigar(&chr.ref_seq, &read, &mut aln);
+        populate_long_alignment_cigar(&chr.ref_seq, &read, &mut aln);
         assert!(aln.nm <= 6, "NM {}", aln.nm);
+    }
+
+    /// Both end exons (45 bp, every 9th base wrong and one base missing: no exact 15-mer, no 36
+    /// ungapped bases) are attached; an unrelated clip of the same length stays clipped.
+    #[test]
+    fn noisy_clipped_end_exons_continue_across_annotated_introns() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let mut dna =
+            |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect() };
+        let (ref_seq, junk) = (dna(20_000), dna(45));
+        let introns = [(5_000, 9_000), (9_400, 15_000)];
+        let chr = IndexedChrom {
+            annotated_donors: introns.map(|(d, a)| (d, a, SpliceStrand::Forward)).to_vec(),
+            annotated_acceptors: introns.map(|(d, a)| (a, d, SpliceStrand::Forward)).to_vec(),
+            ref_seq,
+            ..IndexedChrom::default()
+        };
+        let noisy = |lo: usize| {
+            let mut e = chr.ref_seq[lo..lo + 45].to_vec();
+            for i in (4..45).step_by(9) {
+                e[i] = if e[i] == b'A' { b'C' } else { b'A' };
+            }
+            e.remove(20);
+            e
+        };
+        let align = |head: &[u8], tail: &[u8]| {
+            let read = [head, &chr.ref_seq[9_000..9_400], tail].concat();
+            let q = u32::try_from(head.len()).expect("short");
+            let mut aln = LongReadAlignment {
+                q_start: q,
+                q_end: q + 400,
+                start: 9_000,
+                end: 9_400,
+                spans: vec![AlignedSpan::new(9_000, 9_400, 400)],
+                ..LongReadAlignment::default()
+            };
+            populate_long_alignment_cigar(&chr.ref_seq, &read, &mut aln);
+            rescue_clipped_ends(&chr, &read, &mut aln);
+            (aln.junctions.iter())
+                .map(|j| (j.donor_pos, j.acceptor_pos))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(align(&noisy(4_955), &noisy(15_000)), introns);
+        assert_eq!(align(&junk, &junk), []);
     }
 }

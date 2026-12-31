@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This page describes what pulsar v0.28.0 does not support and where its results need care. Unless stated otherwise,
+This page describes what pulsar v0.29.0 does not support and where its results need care. Unless stated otherwise,
 error rates come from simulated data.
 
 ## The most important limits
@@ -74,8 +74,13 @@ reads, and stable identifiers for groups of near-identical genes.
 
 - **Long introns:** A step to the next exon can span an annotated intron of any length, or half of `max_intron_len`
   (250 kb by default). Longer unannotated introns end in a soft clip.
+- **Read-through and deletion fusions:** An unannotated read-through transcript over a longer distance is reported as a
+  fusion, because it looks the same as a deletion fusion such as *DNAJB1::PRKACA*. A deletion fusion over a shorter
+  distance is aligned as an intron and is not in `--out-fusions`.
 - **False junctions:** Noisy reads can align to a near-identical intronic copy of an exon. The rate was 0.30% for HiFi and
   0.53% for ONT cDNA in a stress test.
+- **Chimeric molecules:** If both parts of a chimeric read align in order within 250 kb, pulsar joins them with an intron
+  and reports a false junction.
 - **Short end exons:** Poorly supported end exons are clipped. This can remove real end exons shorter than 15 bp next to
   an unannotated non-canonical junction.
 

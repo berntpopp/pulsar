@@ -162,3 +162,22 @@ fn cli_outrider_refuses_broken_tables_small_cohorts_and_bad_outputs() {
     assert!(!out.exists() && !tmp.join("o.tsv.partial").exists());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_outrider_does_not_depend_on_the_sample_order() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_outrider_order_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let mut specs = write_outrider_cohort(&tmp);
+    let out = tmp.join("o.tsv").display().to_string();
+    let run = |specs: &[String]| {
+        let mut args = vec!["outrider", "-o", &out];
+        args.extend(specs.iter().map(String::as_str));
+        assert_eq!(run_pulsar(&args).0, Some(0));
+        ["", ".latent_q.tsv", ".aberrant.tsv"]
+            .map(|ext| fs::read_to_string(format!("{out}{ext}")).unwrap_or_default())
+    };
+    let given = run(&specs);
+    specs.reverse();
+    assert_eq!(run(&specs), given);
+    let _ = fs::remove_dir_all(&tmp);
+}

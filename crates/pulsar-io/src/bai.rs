@@ -14,7 +14,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::bam_write::compress_bgzf_block;
-use crate::partial_file::write_output;
+use crate::fasta::ContigView;
+use crate::partial_file::{with_path, write_output};
 
 const PSEUDO_BIN: u32 = 37_450;
 const LINEAR_SHIFT: u32 = 14;
@@ -28,6 +29,45 @@ pub fn bai_path(bam_path: &Path) -> PathBuf {
     let mut name = bam_path.as_os_str().to_owned();
     name.push(".bai");
     PathBuf::from(name)
+}
+
+/// After the BAM is published at `bam_path`: write its index, or, without one, remove the index of
+/// the BAM it `replaced`, which would send region queries to wrong offsets.
+pub(crate) fn finish_index(
+    bai: Option<BaiBuilder>,
+    bam_path: &Path,
+    replaced: bool,
+) -> io::Result<()> {
+    if let Some(bai) = bai {
+        return bai.write_to(bam_path);
+    }
+    if !replaced {
+        return Ok(());
+    }
+    let old = bai_path(bam_path);
+    match std::fs::remove_file(&old) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            let msg = format!("the BAM is complete, but its outdated index cannot be removed: {e}");
+            Err(with_path(&old, &io::Error::new(e.kind(), msg)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Fail if a contig is too long for a BAI index: before a run, not when its BAM is finished.
+///
+/// # Errors
+/// Names the first contig longer than 2^29 bp.
+pub fn check_contigs<C: ContigView>(contigs: &[C]) -> io::Result<()> {
+    let long = |c: &&C| c.contig_seq().len() > MAX_BAI_POS as usize;
+    contigs.iter().find(long).map_or(Ok(()), |c| {
+        let msg = format!(
+            "contig '{}' is longer than {MAX_BAI_POS} bp, the limit of a BAI index; run without \
+             --write-bai and use `samtools index -c`",
+            c.contig_name()
+        );
+        Err(io::Error::new(ErrorKind::InvalidInput, msg))
+    })
 }
 
 /// Minimal coordinate/bin metadata parsed from one encoded BAM record.
@@ -465,6 +505,18 @@ mod tests {
             assert!(view.status.success() && !view.stdout.is_empty(), "{reg}");
         }
         Ok(())
+    }
+
+    /// The run aligned every read and then failed, without a BAM.
+    #[test]
+    fn a_contig_too_long_for_a_bai_is_refused_by_name() {
+        let contig = |len| FastaContig {
+            name: format!("c{len}"),
+            seq: vec![0; len],
+        };
+        assert!(check_contigs(&[contig(1 << 29)]).is_ok());
+        let err = check_contigs(&[contig(9), contig((1 << 29) + 1)]).map_err(|e| e.to_string());
+        assert!(err.is_err_and(|e| e.contains("contig 'c536870913'")));
     }
 
     #[test]

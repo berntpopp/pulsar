@@ -16,13 +16,18 @@ pub(crate) fn cdna_insert_span(
     let mut juncs = [(0u32, 0u32); 2 * MAX_MATE_JUNCS];
     let mut n = 0usize;
     for jn in a.junctions_slice().iter().chain(b.junctions_slice()) {
-        let pair = (jn.donor_pos, jn.acceptor_pos);
-        if pair.0 < pair.1 && !juncs[..n].contains(&pair) && n < juncs.len() {
-            juncs[n] = pair;
+        if n < juncs.len() {
+            juncs[n] = (jn.donor_pos, jn.acceptor_pos);
             n += 1;
         }
     }
-    let seen: u32 = juncs[..n].iter().map(|&(d, ac)| ac - d).sum();
+    // Overlapping mates can place one intron differently: its bases count once.
+    juncs[..n].sort_unstable();
+    let (mut seen, mut end) = (0u32, 0u32);
+    for &(d, ac) in &juncs[..n] {
+        seen += ac.saturating_sub(d.max(end));
+        end = end.max(ac);
+    }
     let gap = (
         a.end_pos().min(b.end_pos()),
         a.start_pos().max(b.start_pos()),
@@ -131,6 +136,23 @@ mod tests {
         // Alternative introns: either isoform fits.
         assert_eq!(span(&[i(1_150, 1_250), i(1_150, 1_450)]), None);
         assert_eq!(span(&[i(1_120, 1_300), i(1_250, 1_480)]), None);
+    }
+
+    /// Overlapping mates that end one 900-bp intron 1 bp apart: 200 bp of cDNA, not 0.
+    #[test]
+    fn an_intron_that_both_mates_cross_counts_once() {
+        let spliced = |start: u32, acceptor: u32, is_rc| {
+            let mut m = mate(start, is_rc);
+            let len = u16::try_from(1_100 - start).unwrap();
+            m.spans[0] = AlignedSpan::new(start, 1_100, len);
+            m.spans[1] = AlignedSpan::new(acceptor, acceptor + 100, 100);
+            m.junctions[0] =
+                CandidateJunction::new(1_100, acceptor, len, 100, SpliceStrand::Forward);
+            (m.span_cnt, m.junc_cnt) = (2, 1);
+            m
+        };
+        let (a, b) = (spliced(1_000, 2_000, false), spliced(1_020, 1_999, true));
+        assert_eq!(cdna_insert_span(&[], &a, &b), Some(200));
     }
 
     /// The best chain of disjoint introns counts, not the first or the longest one.

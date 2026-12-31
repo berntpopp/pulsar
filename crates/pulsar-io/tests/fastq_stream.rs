@@ -88,3 +88,29 @@ fn a_failing_consumer_never_deadlocks_a_reader() -> std::io::Result<()> {
     }
     fs::remove_file(&p)
 }
+
+/// Longer names went into SAM files, which `samtools` then refused ("query name too long").
+#[test]
+fn read_names_are_cut_to_the_254_bytes_that_sam_allows() -> std::io::Result<()> {
+    use pulsar_io::fastq::{read_fastq_pairs, read_long_fastq};
+    let p = std::env::temp_dir().join(format!("pulsar_name_{}.fq", std::process::id()));
+    fs::write(&p, format!("@{}/1 x\nACGT\n+\nIIII\n", "n".repeat(300)))?;
+    let pairs = read_fastq_pairs(&p, &p, None).map_err(std::io::Error::other)?;
+    let long = read_long_fastq(&p, None).map_err(std::io::Error::other)?;
+    let want = "n".repeat(254);
+    assert_eq!((&pairs[0].id, &long[0].id), (&want, &want));
+    // A two-byte character across the limit: cut before it, not to half of it.
+    fs::write(&p, format!("@{}é\nACGT\n+\nIIII\n", "n".repeat(253)))?;
+    let pairs = read_fastq_pairs(&p, &p, None).map_err(std::io::Error::other)?;
+    assert_eq!(pairs[0].id, "n".repeat(253));
+    // Mates whose names differ only after the cut are still not a pair.
+    let p2 = p.with_extension("2.fq");
+    for (path, end) in [(&p, 'a'), (&p2, 'b')] {
+        fs::write(path, format!("@{}{end}\nACGT\n+\nIIII\n", "n".repeat(254)))?;
+    }
+    let got = read_fastq_pairs(&p, &p2, None);
+    fs::remove_file(&p)?;
+    fs::remove_file(&p2)?;
+    assert!(got.is_err_and(|e| e.to_string().contains("mate IDs")));
+    Ok(())
+}

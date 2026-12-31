@@ -20,7 +20,7 @@ use pulsar_core::aligner_long_cigar::{cigar_to_string, encode_cigar_op};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::splicing::{HaplotypeTag, SpliceStrand};
 
-use crate::bai::{BaiBuilder, RecSpan, cigar_ref_len};
+use crate::bai::{BaiBuilder, RecSpan, cigar_ref_len, finish_index};
 use crate::bam_merge::{Group, merge_runs_typed};
 use crate::bam_write::{
     BgzfPacker, StreamingBamWriter, append_ascii_bam_seq_and_qual, bam_reg2bin,
@@ -157,10 +157,10 @@ impl LongSortingBamWriter {
                 },
             )?;
         }
+        let existed = self.bam_path.is_file();
         let digest = self.out.finish()?.finish()?;
-        if let Some(bai) = self.bai {
-            bai.write_to(&self.bam_path)?;
-        }
+        // No digest: a stream, which replaces no file even if stdout is redirected to one.
+        finish_index(self.bai, &self.bam_path, existed && digest.is_some())?;
         Ok(digest)
     }
 
@@ -286,17 +286,16 @@ pub fn encode_long_supp_record(
     else {
         return Ok(None);
     };
-    let mut it = sa.split(',');
-    let (Some(chr_b), Some(pos_s), Some(strand_b), Some(cig_s), Some(mq_s)) =
-        (it.next(), it.next(), it.next(), it.next(), it.next())
-    else {
+    let fields: Vec<&str> = sa.split(',').collect();
+    let &[chr_b, pos_s, strand_b, cig_s, mq_s, nm_s] = fields.as_slice() else {
         return Ok(None);
     };
-    let (Some(&tid_b), Ok(pos_1b), Ok(mapq_b), Some(cigar_b)) = (
+    let (Some(&tid_b), Ok(pos_1b), Ok(mapq_b), Some(cigar_b), Ok(nm_b)) = (
         contig_ids.get(chr_b),
         pos_s.parse::<u32>(),
         mq_s.parse::<u8>(),
         parse_sam_cigar(cig_s),
+        nm_s.parse::<u32>(),
     ) else {
         return Ok(None);
     };
@@ -319,7 +318,9 @@ pub fn encode_long_supp_record(
         primary.mapq,
         primary.nm
     );
-    let mut aux = Vec::with_capacity(recip.len() + 24);
+    let mut aux = Vec::with_capacity(recip.len() + 32);
+    aux.extend_from_slice(b"NMI");
+    aux.extend_from_slice(&nm_b.to_le_bytes());
     aux.extend_from_slice(b"SAZ");
     aux.extend_from_slice(recip.as_bytes());
     aux.push(0);

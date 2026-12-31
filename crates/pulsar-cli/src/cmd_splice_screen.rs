@@ -22,7 +22,9 @@ use pulsar_core::splicing_ae_panel::{
 use pulsar_core::splicing_ae_screen::SpliceAeConfig;
 use pulsar_io::partial_file::write_output;
 
-use crate::cmd_outrider::samplesheet::{check_unique_paths, load_samplesheet, parse_sample_spec};
+use crate::cmd_outrider::samplesheet::{
+    check_unique_paths, load_samplesheet, parse_sample_spec, sort_by_name,
+};
 #[cfg(test)]
 use crate::cohort_out::MIN_COHORT;
 use crate::cohort_out::{
@@ -44,7 +46,7 @@ use gene::{GeneCollector, GeneScreenOpts, build_gene_index, collect_loo_genes, l
 #[cfg(test)]
 use input::load_cohort;
 use input::load_cohort_with_frac_and_protocol;
-use write::{RowFmt, ScreenOut, with_output_err, write_all};
+use write::{RowFmt, ScreenOut, output_order, with_output_err, write_all};
 
 /// Smallest cohort whose FDR calls are calibrated (H14 on the LOO null: calls inflate below 100).
 const MIN_CALL_N: usize = 100;
@@ -63,7 +65,10 @@ pub(crate) enum Mode {
 
 /// Parsed `pulsar splice-screen` arguments (kept stable for `cmd_splice_screen_input`).
 pub(crate) struct SpliceScreenArgs {
+    /// Reported samples and panel, each sorted by name.
     samples: Vec<(String, PathBuf)>,
+    /// Position of each reported sample on the command line, which orders the output.
+    rank: Vec<usize>,
     panel: Vec<(String, PathBuf)>,
     out: PathBuf,
     top_k: usize,
@@ -183,6 +188,9 @@ fn resolve_screen_thresholds(
         .unwrap_or(pcfg.splice_screen.paralog_ambig_frac);
     let min_samples = check_min_samples(ov.min_samples.unwrap_or(pcfg.splice_screen.min_samples))?;
     let top_k = ov.top_k.unwrap_or(pcfg.splice_screen.top_k);
+    if top_k == 0 {
+        return Err(CliError::InvalidArgs(String::from("--top-k must be >= 1")));
+    }
     Ok((outlier_cfg, paralog_ambig_frac, min_samples, top_k))
 }
 
@@ -199,9 +207,7 @@ fn validate_screen_paths(
         )));
     }
     check_unique_names(samples.iter().chain(panel))?;
-    if !sheets.is_empty() || !panel.is_empty() {
-        check_unique_paths(samples.iter().chain(panel))?;
-    }
+    check_unique_paths(samples.iter().chain(panel))?;
     let gtf_in = gtf.map(|p| ("--gtf".into(), p.clone()));
     let pan_in = gene_panel.map(|p| ("--gene-panel".into(), p.clone()));
     let cfg_ins: Vec<_> = configs
@@ -275,9 +281,6 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
     }
     let out = out.ok_or_else(|| CliError::InvalidArgs(String::from("missing -o <out.tsv>")))?;
     let (outlier_cfg, paralog_ambig_frac, min_samples, top_k) = resolve_screen_thresholds(&ov)?;
-    if top_k == 0 {
-        return Err(CliError::InvalidArgs(String::from("--top-k must be >= 1")));
-    }
     validate_screen_paths(
         &samples,
         &panel,
@@ -286,9 +289,12 @@ pub(crate) fn parse_splice_screen_args(args: &[String]) -> Result<SpliceScreenCl
         &out,
     )?;
     let bb_ae = bb_ae_opts(&null, ae, fdr.as_deref())?;
+    let rank = sort_by_name(&mut samples);
+    sort_by_name(&mut panel);
     Ok(SpliceScreenCli {
         args: SpliceScreenArgs {
             samples,
+            rank,
             panel,
             out,
             top_k,
@@ -394,10 +400,12 @@ fn sample_summary(
     calls_per_sample: Option<&[usize]>,
     tested: &[usize],
     apart: &[usize],
+    rank: &[usize],
 ) -> String {
     let median = median_tested(tested);
     let mut out = String::from("sample\tcalls\tqc\ttested\n");
-    for (s, (name, &t)) in names.iter().zip(tested).enumerate() {
+    for s in output_order(rank) {
+        let (name, t) = (&names[s], tested[s]);
         let calls = calls_per_sample.and_then(|c| c.get(s).copied());
         let qc = if calls.is_some_and(|n| n > QC_MAX_CALLS) {
             "FAIL"
@@ -497,10 +505,11 @@ fn write_loo_non_all(
     out: &mut ScreenOut<'_, '_, '_>,
 ) -> std::io::Result<Vec<usize>> {
     if let (Some(sc), Some(g)) = (loo, out.gene.as_deref_mut()) {
-        collect_loo_genes(sc, a.samples.len(), ALL_BATCH, g);
+        collect_loo_genes(sc, &a.rank, ALL_BATCH, g);
     }
     let mut per_sample = vec![0usize; a.samples.len()];
-    let cells = screen(cohort, cfg, a.samples.len(), mode, Some(a.top_k));
+    let mut cells = screen(cohort, cfg, a.samples.len(), mode, Some(a.top_k));
+    cells.sort_by_key(|c| a.rank[c.sample_idx]);
     for c in &cells {
         per_sample[c.sample_idx] += 1;
         out.fmt.row(out.w, c, per_sample[c.sample_idx])?;
@@ -523,7 +532,7 @@ fn write_extra_tables(
     let names: Vec<String> = a.samples.iter().map(|s| s.0.clone()).collect();
     if let Some(path) = extra_table(&a.out, ".samples.tsv") {
         let calls = (mode == Mode::Calls && !a.all).then_some(per_sample);
-        write_output(&path, sample_summary(&names, calls, tested, apart))
+        write_output(&path, sample_summary(&names, calls, tested, apart, &a.rank))
             .map_err(|e| file_err(&path, e))?;
     }
     if let Some(g) = gene
@@ -540,7 +549,8 @@ fn write_extra_tables(
             top_k: a.top_k,
             all: a.all,
         };
-        let res = screen_gene_panel(cohort, chroms, ivs, &cfg, (names.len(), latent));
+        let mut res = screen_gene_panel(cohort, chroms, ivs, &cfg, (names.len(), latent));
+        res.cells.sort_by_key(|c| a.rank[c.sample_idx]);
         write_output(&path, format_panel_tsv(&res, &names, chroms, opts))
             .map_err(|e| file_err(&path, e))?;
     }
@@ -658,6 +668,7 @@ pub(crate) fn execute_splice_screen(cli: &SpliceScreenCli) -> Result<(), CliErro
     let mut gene = gene_idx.as_ref().map(|idx| GeneCollector::new(idx, opts));
     let fmt = RowFmt {
         samples: &a.samples,
+        rank: &a.rank,
         chroms: &chroms,
         padj: mode == Mode::Calls || a.all,
     };

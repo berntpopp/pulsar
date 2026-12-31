@@ -298,6 +298,15 @@ impl SeedShardSlab {
     pub(crate) fn len(&self) -> usize {
         self.records.len()
     }
+
+    /// Drop the seeds of shard `first` and all later ones and free their memory.
+    pub(crate) fn free_from_shard(&mut self, first: usize) {
+        let left = self.offsets[first] as usize;
+        self.local_b.truncate(left);
+        self.local_b.shrink_to_fit();
+        self.records.truncate(left);
+        self.records.shrink_to_fit();
+    }
 }
 
 #[doc(hidden)]

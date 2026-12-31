@@ -21,7 +21,7 @@ fn err(v: &[&str]) -> String {
 }
 
 #[test]
-fn outrider_args_set_thresholds_and_keep_sample_order() {
+fn outrider_args_set_thresholds_and_sort_samples_by_name() {
     let a = parse_outrider_args(&args(&[
         "b=x/b.tsv",
         "--max-fdr",
@@ -40,9 +40,9 @@ fn outrider_args_set_thresholds_and_keep_sample_order() {
         panic!("valid args rejected");
     };
     let names: Vec<&str> = a.samples.iter().map(|s| s.0.as_str()).collect();
-    assert_eq!(names, ["b", "a"]);
+    assert_eq!((names, a.rank), (vec!["a", "b"], vec![1, 0]));
     assert_eq!(a.n_cases, 2);
-    assert_eq!(a.samples[0].1, PathBuf::from("x/b.tsv"));
+    assert_eq!(a.samples[1].1, PathBuf::from("x/b.tsv"));
     assert_eq!(a.out, PathBuf::from("out.tsv"));
     let c = &a.cfg;
     let got = [c.max_fdr, c.min_abs_log2_fc, c.min_median_count];
@@ -105,6 +105,11 @@ fn outrider_args_reject_panel_only_and_duplicate_paths() {
         ])
         .contains("duplicate sample path")
     );
+    let twice = args(&["-o", "o.tsv", "a=same.tsv", "b=same.tsv"]);
+    let splice = crate::cmd_splice_screen::parse_splice_screen_args(&twice);
+    for e in [parse_outrider_args(&twice).err(), splice.err()] {
+        assert!(e.is_some_and(|e| e.to_string().contains("duplicate sample path")));
+    }
     let dir = std::env::temp_dir().join(format!("pulsar_or_duppath_{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
     let sheet = dir.join("dup.tsv");
@@ -210,6 +215,7 @@ fn outrider_errors_name_the_failing_file() {
                 .map(|i| (format!("s{i}"), p.to_path_buf()))
                 .collect(),
             n_cases: MIN_COHORT,
+            rank: (0..MIN_COHORT).collect(),
             out: dir.join("o.tsv"),
             cfg: OutriderConfig::default(),
             all: false,

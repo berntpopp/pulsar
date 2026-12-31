@@ -242,7 +242,7 @@ fn sample_field<'a>(cols: &[&'a str], sample_col: usize, key: &str) -> Option<&'
 
 fn is_valid_alt(a: &str) -> bool {
     let b = a.as_bytes();
-    !b.is_empty() && b != b"*" && b[0] != b'<'
+    !b.is_empty() && b != b"*" && b != b"." && b[0] != b'<'
 }
 
 fn insert_vcf_alleles(

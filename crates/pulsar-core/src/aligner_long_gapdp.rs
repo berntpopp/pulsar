@@ -32,6 +32,11 @@ const SITE_MINOR: i32 = 2;
 const SITE_NONCANON: i32 = 5;
 /// Read bases in a gap below which no middle exon is searched.
 const PE_MIN_READ: u32 = 20;
+/// Read bases in a gap below which no annotated middle exon is searched.
+const PE_MIN_READ_ANNOT: u32 = 6;
+/// Annotated middle exons aligned per gap, those of the best-fitting length first. GENCODE has up to
+/// 14; an annotation with hundreds of alternative sites took minutes for one read.
+const MAX_ANNOT_PAIRS: usize = 16;
 /// Minimal single-intron alignment score deficit vs a perfect one (match = 2/base) that triggers
 /// the search; it scales to 1.5 per unanchored gap base for long gaps.
 const PE_TRIGGER_DEFICIT: i32 = 24;
@@ -254,7 +259,7 @@ pub(crate) fn bridge_novel_exon(
     one: Intron,
 ) -> Option<(Intron, Intron)> {
     // An indel-free single intron with <= 1 mismatch explains every read base of the gap.
-    if right.0 < left.0 + PE_MIN_READ
+    if right.0 < left.0 + PE_MIN_READ_ANNOT
         || ungapped_mismatches(chr, seq, left, right, one).is_some_and(|m| m <= 1)
     {
         return None;
@@ -274,6 +279,10 @@ pub(crate) fn bridge_novel_exon(
     let excess = (q1 - q0).saturating_sub(placed);
     if excess < PE_MIN_READ as usize && 2 * n - s1 < PE_TRIGGER_DEFICIT.max((3 * gap) >> 1) {
         return None;
+    }
+    let annot = annotated_bridge(chr, seq, (left, right), win, s1);
+    if right.0 < left.0 + PE_MIN_READ {
+        return annot.map(|(_, j1, j2)| (j1, j2));
     }
     let lo = one.0 + u32::try_from(MIN_INTRON_BP).ok()?;
     let hi = one.1.checked_sub(u32::try_from(MIN_INTRON_BP).ok()?)?;
@@ -295,12 +304,90 @@ pub(crate) fn bridge_novel_exon(
             score_bridge_candidate(chr, seq, (left, right), win, (&group, is_ann, s1))
         })
         .collect();
+    scored.extend(annot.map(|(s2, j1, j2)| (s2, true, j1, j2)));
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let &(best_s2, is_ann, j1, j2) = scored.first()?;
-    if scored.get(1).is_some_and(|s| !is_ann && best_s2 - s.0 <= 6) {
+    if scored
+        .get(1)
+        .is_some_and(|s| !is_ann && !s.1 && best_s2 - s.0 <= 6)
+    {
         return None;
     }
     Some((j1, j2))
+}
+
+/// Banded alignment score of the window with introns `j1` and `j2`, plus their priors and costs.
+fn two_intron_score(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    (q0, q1, t0, t1): (usize, usize, usize, usize),
+    (j1, j2): (Intron, Intron),
+) -> Option<i32> {
+    if (j1.0 as usize) < t0 || (j2.1 as usize) > t1 || j1.1 + PE_MIN_LEN > j2.0 || j1.0 >= j1.1 {
+        return None;
+    }
+    let r = &chr.ref_seq;
+    let target = [
+        &r[t0..j1.0 as usize],
+        &r[j1.1 as usize..j2.0 as usize],
+        &r[j2.1 as usize..t1],
+    ]
+    .concat();
+    Some(
+        global_affine_score(&seq[q0..q1], &target)
+            + junction_prior(chr, j1)
+            + junction_prior(chr, j2)
+            - intron_cost(j1)
+            - intron_cost(j2),
+    )
+}
+
+/// Best annotated middle exon (`d1 -> a1`, `d2 -> a2` both GTF introns) of the read gap that
+/// out-scores the single intron's `s1`: at ~10% error a short exon often holds no exact 15-mer.
+fn annotated_bridge(
+    chr: &IndexedChrom,
+    seq: &[u8],
+    (left, right): ((u32, u32), (u32, u32)),
+    win: (usize, usize, usize, usize),
+    s1: i32,
+) -> Option<(i32, Intron, Intron)> {
+    let gap = right.0 - left.0;
+    let tol = 16 + (gap >> 2);
+    let near = |v: &[Intron], lo: u32, hi: u32| {
+        v[v.partition_point(|x| x.0 < lo)..v.partition_point(|x| x.0 <= hi)].to_vec()
+    };
+    let firsts = near(
+        &chr.annotated_donors,
+        left.1.saturating_sub(16),
+        left.1 + gap + 16,
+    );
+    let lasts = near(
+        &chr.annotated_acceptors,
+        right.1.saturating_sub(gap + 16),
+        right.1 + 16,
+    );
+    let mut pairs: Vec<(u64, Intron, Intron)> = Vec::new();
+    for &(d1, a1, st1) in &firsts {
+        for &(a2, d2, st2) in &lasts {
+            let placed = (i64::from(d1) - i64::from(left.1))
+                + (i64::from(right.1) - i64::from(a2))
+                + (i64::from(d2) - i64::from(a1));
+            let err = placed.abs_diff(i64::from(gap));
+            if d2 > a1 && st1 == st2 && err <= u64::from(tol) {
+                pairs.push((err, (d1, a1, st1), (d2, a2, st2)));
+            }
+        }
+    }
+    pairs.sort_by_key(|p| p.0);
+    let mut best: Option<(i32, Intron, Intron)> = None;
+    for &(_, j1, j2) in pairs.iter().take(MAX_ANNOT_PAIRS) {
+        if let Some(s2) = two_intron_score(chr, seq, win, (j1, j2))
+            && s2 > best.map_or(s1, |b| b.0)
+        {
+            best = Some((s2, j1, j2));
+        }
+    }
+    best
 }
 
 fn score_bridge_candidate(
@@ -314,21 +401,7 @@ fn score_bridge_candidate(
     let end = |a: &LongAnchor| (a.r_pos + u32::from(a.len), a.g_pos + u32::from(a.len));
     let j1 = pick_intron(chr, seq, (left, (first.r_pos, first.g_pos)), None, true);
     let j2 = pick_intron(chr, seq, (end(last), right), None, true);
-    if (j1.0 as usize) < t0 || (j2.1 as usize) > t1 || j1.1 + PE_MIN_LEN > j2.0 || j1.0 >= j1.1 {
-        return None;
-    }
-    let r = &chr.ref_seq;
-    let target = [
-        &r[t0..j1.0 as usize],
-        &r[j1.1 as usize..j2.0 as usize],
-        &r[j2.1 as usize..t1],
-    ]
-    .concat();
-    let s2 = global_affine_score(&seq[q0..q1], &target)
-        + junction_prior(chr, j1)
-        + junction_prior(chr, j2)
-        - intron_cost(j1)
-        - intron_cost(j2);
+    let s2 = two_intron_score(chr, seq, (q0, q1, t0, t1), (j1, j2))?;
     (s2 > s1).then_some((s2, is_ann, j1, j2))
 }
 
@@ -532,5 +605,79 @@ mod tests {
         assert_ne!(acc[2], SITE_ANNOTATED);
         assert_eq!(acc[0], -SITE_NONCANON);
         assert_eq!(acc[2], -SITE_MINOR);
+    }
+
+    /// A noisy annotated exon without any exact 15-mer is placed from the annotation; a read that
+    /// skips it gets none.
+    #[test]
+    fn noisy_annotated_exon_without_exact_seed_is_bridged() {
+        let mut g = genome(5_000, 0x2545_F491_4F6C_DD1D);
+        for (p, m) in [
+            (1_200, b"GT"),
+            (1_998, b"AG"),
+            (2_027, b"GT"),
+            (2_998, b"AG"),
+        ] {
+            g[p..p + 2].copy_from_slice(m);
+        }
+        let st = SpliceStrand::Forward;
+        let mut chr = IndexedChrom {
+            ref_seq: g.clone(),
+            annotated_donors: vec![(1_200, 2_000, st), (1_200, 3_000, st), (2_027, 3_000, st)],
+            annotated_acceptors: vec![(2_000, 1_200, st), (3_000, 1_200, st), (3_000, 2_027, st)],
+            ..IndexedChrom::default()
+        };
+        let mut exon = g[2_000..2_027].to_vec();
+        for k in [8, 18] {
+            exon[k] = if exon[k] == b'A' { b'C' } else { b'A' };
+        }
+        let read = [&g[1_000..1_200], &exon, &g[3_000..3_200]].concat();
+        let one = (1_200, 3_000, st);
+        let got = bridge_novel_exon(&chr, &read, (198, 1_198), (229, 3_002), one);
+        assert_eq!(
+            got.map(|(a, b)| (a.0, a.1, b.0, b.1)),
+            Some((1_200, 2_000, 2_027, 3_000))
+        );
+        // Dense annotation: the exon is still among those aligned.
+        for k in 1..60 {
+            chr.annotated_donors.insert(0, (1_200, 2_000 - 3 * k, st));
+            chr.annotated_acceptors.push((3_000, 2_027 + 3 * k, st));
+        }
+        let dense = bridge_novel_exon(&chr, &read, (198, 1_198), (229, 3_002), one);
+        assert_eq!(dense, got);
+        let mut skip = [&g[1_000..1_200], &g[3_000..3_200]].concat();
+        for k in [185, 190, 206, 212] {
+            skip[k] = if skip[k] == b'A' { b'C' } else { b'A' };
+        }
+        assert!(bridge_novel_exon(&chr, &skip, (180, 1_180), (220, 3_020), one).is_none());
+    }
+
+    /// An unannotated exon the read matches exactly wins over its annotated, diverged copy, however
+    /// close the scores are: only near-ties between unannotated copies are ambiguous.
+    #[test]
+    fn exact_novel_exon_is_kept_next_to_a_diverged_annotated_copy() {
+        let mut g = genome(5_000, 0x2545_F491_4F6C_DD1D);
+        g.copy_within(1_500..1_540, 2_000);
+        for p in [2_008, 2_020, 2_032] {
+            g[p] = if g[p] == b'A' { b'C' } else { b'A' };
+        }
+        for (d, a) in [(1_200, 1_500), (1_540, 2_000), (2_040, 3_000)] {
+            g[d..d + 2].copy_from_slice(b"GT");
+            g[a - 2..a].copy_from_slice(b"AG");
+        }
+        let st = SpliceStrand::Forward;
+        let read = [&g[1_000..1_200], &g[1_500..1_540], &g[3_000..3_200]].concat();
+        let chr = IndexedChrom {
+            ref_seq: g,
+            annotated_donors: vec![(1_200, 2_000, st), (2_040, 3_000, st)],
+            annotated_acceptors: vec![(2_000, 1_200, st), (3_000, 2_040, st)],
+            ..IndexedChrom::default()
+        };
+        let one = (1_200, 3_000, st);
+        let got = bridge_novel_exon(&chr, &read, (200, 1_200), (240, 3_000), one);
+        assert_eq!(
+            got.map(|(a, b)| (a.0, a.1, b.0, b.1)),
+            Some((1_200, 1_500, 1_540, 3_000))
+        );
     }
 }

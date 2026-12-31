@@ -558,15 +558,69 @@ fn gz_names_give_gzip_with_the_same_content() -> io::Result<()> {
     Ok(())
 }
 
-/// Gene-table options without a gene table are harmless: they warn, and the run succeeds.
+/// The index of a replaced BAM points at wrong offsets: a run without `--write-bai` removes it. A
+/// failed run, a BAM that replaces nothing and other output types leave `<out>.bai` alone.
 #[test]
-fn gene_table_options_without_a_gene_table_warn() -> io::Result<()> {
+fn a_new_bam_removes_the_index_of_the_one_it_replaces() -> io::Result<()> {
+    let t = Tmp::new("old_bai")?;
+    small_inputs(&t)?;
+    for (reads, bad) in [
+        ("--pair @r1.fq @r2.fq", "--pair @r1.fq @none.fq"),
+        (
+            "--preset hifi --long @r1.fq",
+            "--preset hifi --long @none.fq",
+        ),
+    ] {
+        let align = |reads: &str, out: &str, code: i32| {
+            let cmd = format!("align -t 1 --fasta @ref.fa {reads} {out}");
+            let (got, _, err) = run(&args_in(&t, &cmd))?;
+            assert_eq!(got, Some(code), "{cmd}: {err}");
+            io::Result::Ok(err)
+        };
+        let bai = t.p("x.bam.bai");
+        align(reads, "-o @x.bam --write-bai", 0)?;
+        align(bad, "-o @x.bam", 1)?;
+        assert!(fs::exists(&bai)?, "a failed run changes nothing");
+        align(reads, "-o @x.bam", 0)?;
+        assert!(!fs::exists(&bai)?, "{reads}: outdated index");
+        for out in ["y.bam", "y.sam"] {
+            fs::write(t.p(&format!("{out}.bai")), "not pulsar's")?;
+        }
+        align(reads, "-o @y.bam", 0)?;
+        fs::write(t.p("y.sam"), "")?;
+        align(reads, "-o @y.sam", 0)?;
+        assert!(fs::exists(t.p("y.bam.bai"))? && fs::exists(t.p("y.sam.bai"))?);
+        fs::create_dir(&bai)?; // cannot be removed as a file
+        let err = align(reads, "-o @x.bam", 1)?;
+        assert!(
+            err.contains("outdated index") && err.contains(&bai),
+            "{err}"
+        );
+        fs::remove_dir(&bai)?;
+        fs::remove_file(t.p("y.bam"))?;
+    }
+    Ok(())
+}
+
+/// Options without effect in this run are harmless: they warn, and the run succeeds.
+#[test]
+fn options_without_effect_warn() -> io::Result<()> {
     let t = Tmp::new("count_warn")?;
     small_inputs(&t)?;
     let cmd = "align -t 1 --fasta @ref.fa --pair @r1.fq @r2.fq -o @o.sam --library-strand reverse";
     let (code, _, err) = run(&args_in(&t, cmd))?;
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("no effect without --out-counts"), "{err}");
+    let (code, _, err) = run(&args_in(&t, "index --fasta @ref.fa --low-mem -o @r.pidx"))?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("warning"), "{err}");
+    let cmd = "align -t 1 --fasta @ref.fa --index @r.pidx --low-mem --single @r1.fq -o @o.sam";
+    let (code, _, err) = run(&args_in(&t, cmd))?;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        err.contains("--low-mem has no effect with --index"),
+        "{err}"
+    );
     Ok(())
 }
 

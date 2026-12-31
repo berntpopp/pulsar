@@ -67,7 +67,7 @@ fn edge_alignments() -> (LongReadAlignment, LongReadAlignment, LongReadAlignment
 fn write_edge_bam(bam: &Path, contigs: &[FastaContig], spill_bytes: usize) -> io::Result<()> {
     let (primary_fusion, lower_aln, big_aln) = edge_alignments();
     let names: Vec<&str> = contigs.iter().map(|c| c.name.as_str()).collect();
-    let sa_tag = "SA:Z:chr1,101,-,10S30M,55,0;";
+    let sa_tag = "SA:Z:chr1,101,-,10S30M,55,3;";
     let mut w =
         LongSortingBamWriter::create(bam, contigs, (Some("@RG\tID:lr1\tSM:s"), None), spill_bytes)
             .map_err(io::Error::other)?
@@ -140,7 +140,8 @@ fn assert_samtools_lr_edge(bam_p: &Path) -> io::Result<()> {
     let lines: Vec<&str> = sam.lines().collect();
     assert_eq!(lines.len(), 5, "{sam}");
     // Strict coordinate order: 0x800 on chr1:101 FIRST, then chr1:2001, chr1:10001, chr2:50001, unmapped
-    assert!(lines[0].starts_with("r_fusion\t2064\tchr1\t101\t55\t10S30M\t"));
+    let supp = "r_fusion\t2064\tchr1\t101\t55\t10S30M\t*\t0\t0\t*\t*\tNM:i:3\tSA:Z:chr2,50001,+,40M,60,500;";
+    assert!(lines[0].starts_with(supp));
     assert!(lines[1].starts_with("r_lower\t0\tchr1\t2001\t50\t10M\t*\t0\t0\tACGTTACGTT\t"));
     assert!(lines[1].contains("NM:i:1000") && lines[1].contains("AS:i:-50000"));
     assert!(lines[2].starts_with("r_bigcigar\t0\tchr1\t10001\t60\t1M1D1M1D"));

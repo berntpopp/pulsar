@@ -203,9 +203,9 @@ fn fraser2_confounded_cohort_batching_and_duplicate_tie_break_are_deterministic(
 
     // Cached per-junction adjusted_rho must yield exact calls and batch-range invariance.
     let screen = CohortScreen::new(&cohort, &cfg);
-    let (t_all, mut c_all) = screen.cells(0..24, 1.0, |c| *c);
-    let (t1, mut c1) = screen.cells(0..12, 1.0, |c| *c);
-    let (t2, c2) = screen.cells(12..24, 1.0, |c| *c);
+    let (t_all, mut c_all) = screen.cells(|_| true, 1.0, |c| *c);
+    let (t1, mut c1) = screen.cells(|s| s < 12, 1.0, |c| *c);
+    let (t2, c2) = screen.cells(|s| s >= 12, 1.0, |c| *c);
     c1.extend(c2);
     c_all.sort_by_key(|c| (c.sample_idx, c.row.key));
     c1.sort_by_key(|c| (c.sample_idx, c.row.key));

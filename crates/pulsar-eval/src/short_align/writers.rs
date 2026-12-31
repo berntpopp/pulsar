@@ -4,19 +4,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use pulsar_core::aligner::{MateAlignment, VariantSplicedIndex};
+use pulsar_io::bai::check_contigs;
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
 use pulsar_io::cram_sort::SortingPcrmWriter;
 use pulsar_io::ga4gh::{append_paired_sam_records_with_rg, extract_rg_id};
 use pulsar_io::partial_file::OutputFile;
+use rayon::prelude::*;
 
 use super::CustomGenomeBenchSpec;
 use super::stream::MatePair;
 use crate::real_data::EvalError;
 use crate::{FastqPair, io_file_err, open_sam_writer};
 
+/// Pairs formatted as SAM text per parallel task.
+const SAM_TASK_PAIRS: usize = 512;
+
+/// Format the chunk in parallel into `sam_bufs` (kept for their allocations) and write it in order.
 fn write_chunk_to_sam<W: Write>(
     sam_writer: Option<(&Path, &mut W)>,
-    sam_buf: &mut String,
+    sam_bufs: &mut Vec<String>,
     chunk: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
     (chr_names, rg_id): (&[&str], Option<&str>),
@@ -24,12 +30,27 @@ fn write_chunk_to_sam<W: Write>(
     let Some((sam_p, w)) = sam_writer else {
         return Ok(());
     };
-    sam_buf.clear();
-    for (p, (m1, m2)) in chunk.iter().zip(mates) {
-        append_paired_sam_records_with_rg(sam_buf, p, (m1.as_ref(), m2.as_ref()), chr_names, rg_id);
-    }
-    w.write_all(sam_buf.as_bytes())
-        .map_err(|s| io_file_err(sam_p, s))
+    let n = chunk.len().min(mates.len());
+    sam_bufs.resize_with(n.div_ceil(SAM_TASK_PAIRS), String::new);
+    let parts = chunk
+        .par_chunks(SAM_TASK_PAIRS)
+        .zip(mates.par_chunks(SAM_TASK_PAIRS));
+    sam_bufs
+        .par_iter_mut()
+        .zip(parts)
+        .for_each(|(buf, (c, m))| {
+            buf.clear();
+            for (p, (m1, m2)) in c.iter().zip(m) {
+                append_paired_sam_records_with_rg(
+                    buf,
+                    p,
+                    (m1.as_ref(), m2.as_ref()),
+                    chr_names,
+                    rg_id,
+                );
+            }
+        });
+    (sam_bufs.iter().try_for_each(|b| w.write_all(b.as_bytes()))).map_err(|s| io_file_err(sam_p, s))
 }
 
 /// SHA-256 (hex) and size of a file, hashed while it was written.
@@ -43,6 +64,9 @@ fn open_sorted_outputs(
     index: &VariantSplicedIndex,
     scratch_dir: Option<&Path>,
 ) -> Result<SortedWriters, EvalError> {
+    if let (true, Some(p)) = (spec.write_bai, spec.out_bam.as_deref()) {
+        check_contigs(&index.chroms).map_err(|e| io_file_err(p, e))?;
+    }
     let rg_and_cl = (spec.rg_line.as_deref(), spec.pg_line.as_deref());
     let cram = (spec.out_cram.as_deref())
         .map(|p| {
@@ -50,7 +74,7 @@ fn open_sorted_outputs(
                 p,
                 &index.chroms,
                 rg_and_cl,
-                DEFAULT_SPILL_PAIRS,
+                2 * DEFAULT_SPILL_PAIRS, // pairs are smaller here: they are encoded when pushed
                 scratch_dir,
             )
             .map_err(|e| io_file_err(p, e))
@@ -91,7 +115,7 @@ fn push_sorted_outputs(
 /// The SAM, BAM and PCRM/CRAM outputs, written chunk by chunk in input order.
 pub(super) struct ChunkWriters<'a> {
     sam: Option<(&'a Path, OutputFile)>,
-    sam_buf: String,
+    sam_bufs: Vec<String>,
     chr_names: Vec<String>,
     rg_id: Option<String>,
     pub(super) sorted: SortedWriters,
@@ -108,7 +132,7 @@ impl<'a> ChunkWriters<'a> {
             .transpose()?;
         Ok(Self {
             sam,
-            sam_buf: String::with_capacity(65_536),
+            sam_bufs: Vec::new(),
             chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
             rg_id: rg.and_then(extract_rg_id),
             sorted: open_sorted_outputs(spec, index, spec.tmp_dir.as_deref())?,
@@ -125,7 +149,7 @@ impl<'a> ChunkWriters<'a> {
         let names: Vec<&str> = self.chr_names.iter().map(String::as_str).collect();
         let sam_target = self.sam.as_mut().map(|(p, w)| (*p, w));
         let names = (&names[..], self.rg_id.as_deref());
-        write_chunk_to_sam(sam_target, &mut self.sam_buf, chunk, mates, names)?;
+        write_chunk_to_sam(sam_target, &mut self.sam_bufs, chunk, mates, names)?;
         push_sorted_outputs(spec, index, (chunk, mates), &mut self.sorted)
     }
 

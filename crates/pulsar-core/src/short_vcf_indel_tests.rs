@@ -70,6 +70,44 @@ fn flag_chrom_rna_editing_tags_clustered_adar_and_skewed_wca_only() {
     assert!(!recs[6].is_rna_edit, "indels must never be tagged");
 }
 
+/// Read ends inside a `1/1` deletion give no SNV, unless the gap can also be placed beside the base.
+#[test]
+fn read_ends_show_no_snv_on_bases_that_a_hom_deletion_removes() {
+    use crate::aligner::{IndexContig, VariantSplicedIndex};
+    for (seq, (anchor, del), snv, kept) in [
+        (
+            "TTGCAGCTTAGACCATCCGTA",
+            (4, "AGCTTAGAC"),
+            (8, b'T', b'G'),
+            0,
+        ),
+        ("TTGCACACACACAGTCCGTAA", (3, "CAC"), (4, b'A', b'T'), 1), // a CA repeat
+    ] {
+        let ctg = IndexContig {
+            name: "chr1".into(),
+            seq: seq.into(),
+        };
+        let idx = VariantSplicedIndex::build(&[ctg], &[], &[]);
+        let mut indel = mk_snv(anchor, (b'A', b'A'), (0, 90), false);
+        (indel.gt, indel.ref_allele) = (GenotypeCall::HomAlt, del.into());
+        indel.alt_allele = del.as_bytes()[..1].to_vec();
+        let (pos, rb, ab) = snv;
+        let mut recs = vec![indel, mk_snv(pos, (rb, ab), (0, 9), false)];
+        let ends = b"ACGT".map(|b| if b == ab { 9 } else { 0 });
+        filter_indel_shadow_snvs(
+            &idx.chroms,
+            0,
+            (
+                [(pos, ends)].into_iter().peekable(),
+                [(pos, ends)].into_iter().peekable(),
+            ),
+            &mut recs,
+            |_, counts, _| (counts != [0; 4]).then(|| mk_snv(pos, (rb, ab), (0, 9), false)),
+        );
+        assert_eq!(recs.len(), 1 + kept, "{seq}: {recs:?}");
+    }
+}
+
 /// Q7: three sites must lie within 100 bp together, not each within 100 bp of the middle one, and
 /// homozygous calls neither count nor get the flag.
 #[test]

@@ -559,12 +559,8 @@ pub fn build_mate_cigar(m: &MateAlignment, read_len: usize) -> String {
 
 fn append_mate_sam_tags(out: &mut String, m: &MateAlignment, rg_id: Option<&str>) {
     let _ = write!(out, "\tHI:i:1\tAS:i:{}", m.as_score());
-    if let Some(jn) = m.junctions_slice().first() {
-        match jn.strand {
-            SpliceStrand::Forward => out.push_str("\tXS:A:+"),
-            SpliceStrand::Reverse => out.push_str("\tXS:A:-"),
-            SpliceStrand::Unknown | SpliceStrand::NonCanonical => {}
-        }
+    if let Some(xs) = m.xs_strand() {
+        let _ = write!(out, "\tXS:A:{xs}");
     }
     if m.hp != 0 {
         let _ = write!(out, "\tHP:i:{}\tPS:i:{}", m.hp, m.ps);

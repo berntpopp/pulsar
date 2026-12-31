@@ -103,7 +103,7 @@ fn next_long_record(
         return Ok(None);
     }
     let hdr = trim_ascii_end(&bufs.hdr);
-    let id = normalize_read_id(&hdr[1..]);
+    let id = cut_read_name(normalize_read_id(&hdr[1..]));
     let seq: Vec<u8> = trim_ascii_end(&bufs.seq)
         .iter()
         .map(|&b| match b {
@@ -187,7 +187,7 @@ where
             }
             chunk.clear();
             chunk.extend(batch.into_iter().map(|(id, r1, q1, raw1)| FastqPair {
-                id,
+                id: cut_read_name(id),
                 r1,
                 r2: empty_r2,
                 q1,
@@ -307,8 +307,7 @@ fn read_r1_batch(
         let Some((r1, raw1)) = read_one_fastq_mate(rdr, path, s)? else {
             break;
         };
-        let id = String::from_utf8_lossy(normalize_read_id_slice(&trim_ascii_end(&s.hdr)[1..]))
-            .into_owned();
+        let id = normalize_read_id(&trim_ascii_end(&s.hdr)[1..]);
         let q = mate_qual(s, r1, raw1.as_deref());
         out.push((id, r1, q, raw1));
     }
@@ -367,7 +366,7 @@ fn pair_mates(
         Box::new((s1, raw2.unwrap_or_else(|| r2.to_ascii())))
     });
     Ok(FastqPair {
-        id: id1,
+        id: cut_read_name(id1),
         r1,
         r2,
         q1,
@@ -624,6 +623,16 @@ fn read_raw_fastq_block(
     Ok(true)
 }
 
+/// Longest `QNAME` of SAM and BAM (`SAMv1` 1.4); `samtools` cannot read a SAM file with a longer one.
+const MAX_QNAME_LEN: usize = 254;
+
+/// Cut a read name to [`MAX_QNAME_LEN`] bytes, after the mate names were compared in full.
+fn cut_read_name(mut id: String) -> String {
+    id.truncate(id.floor_char_boundary(MAX_QNAME_LEN));
+    id
+}
+
+/// The read name: up to the first blank, without `/1` or `/2`.
 fn normalize_read_id_slice(raw: &[u8]) -> &[u8] {
     let ws = raw
         .iter()

@@ -8,6 +8,7 @@ use pulsar_core::quant_outrider::FdrMethod;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig};
 use pulsar_core::splicing_ae_screen::{PreparedBbAe, SpliceAeConfig, prepare_bb_ae};
 
+use super::write::output_order;
 use super::{Mode, ScreenOut, SpliceScreenArgs, no_data_names};
 use crate::CliError;
 use crate::cohort_out::stands_apart_messages;
@@ -77,21 +78,26 @@ pub(super) fn bb_ae_write(
     out: &mut ScreenOut<'_, '_, '_>,
 ) -> io::Result<Vec<usize>> {
     let mut per_sample = vec![0usize; a.samples.len()];
-    let tested = prep.stream_samples(cfg, ae.fdr_method, |sample_idx, cells| {
-        if let Some(gene) = out.gene.as_deref_mut() {
-            gene.observe_sample(sample_idx, cells);
-        }
-        for c in cells {
-            if c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard {
-                if mode == Mode::Rank && !a.all && per_sample[sample_idx] >= a.top_k {
-                    break;
-                }
-                per_sample[sample_idx] += 1;
-                out.fmt.row(out.w, c, per_sample[sample_idx])?;
+    let tested = prep.stream_samples(
+        cfg,
+        ae.fdr_method,
+        &output_order(&a.rank),
+        |sample_idx, cells| {
+            if let Some(gene) = out.gene.as_deref_mut() {
+                gene.observe_sample(sample_idx, cells);
             }
-        }
-        Ok::<(), io::Error>(())
-    })?;
+            for c in cells {
+                if c.padj_fdr <= cfg.max_fdr && c.delta_jaccard.abs() >= cfg.min_delta_jaccard {
+                    if mode == Mode::Rank && !a.all && per_sample[sample_idx] >= a.top_k {
+                        break;
+                    }
+                    per_sample[sample_idx] += 1;
+                    out.fmt.row(out.w, c, per_sample[sample_idx])?;
+                }
+            }
+            Ok::<(), io::Error>(())
+        },
+    )?;
     let how = prep.q_choice.as_ref().map_or_else(
         || String::from("--latent-q"),
         |c| format!("Gavish-Donoho {}, injected AUPRC {:?}", c.gd_rank, c.scores),

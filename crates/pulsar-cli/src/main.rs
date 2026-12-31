@@ -101,6 +101,7 @@ struct ArtifactSpec<'a> {
 }
 
 fn main() -> ExitCode {
+    pulsar_io::hugepage::return_large_frees_to_system();
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -306,10 +307,11 @@ fn parse_smoke_opts(args: &[String]) -> Result<SmokeOpts, CliError> {
 }
 
 fn run_ga4gh_cmd(args: &[String]) -> Result<(), CliError> {
-    let Some(path_str) = args.first() else {
-        return Err(CliError::InvalidArgs(
-            "expected <fasta> path for ga4gh-header".to_owned(),
-        ));
+    let [path_str] = args else {
+        return Err(CliError::InvalidArgs(match args.get(1) {
+            Some(extra) => format!("unexpected ga4gh-header argument '{extra}'"),
+            None => "expected <fasta> path for ga4gh-header".to_owned(),
+        }));
     };
     let contigs = read_fasta(Path::new(path_str))?;
     let header = format_sam_header(&contigs, env!("CARGO_PKG_VERSION"));

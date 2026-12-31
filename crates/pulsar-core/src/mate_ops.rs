@@ -6,6 +6,7 @@
 //! an insertion at a junction is written after it (`xM gN kI yM`).
 
 use crate::aligner_mate::{MAX_MATE_SPANS, MateAlignment};
+use crate::splicing::SpliceStrand;
 
 /// BAM operation codes used here: `M I D N S`.
 pub const OP_M: u8 = 0;
@@ -107,6 +108,16 @@ impl MateAlignment {
         out.consistent &= inds.peek().is_none() && q == u32::from(self.r_end_u16());
         out.push(OP_S, read_len - q);
         out
+    }
+
+    /// `XS` transcript strand: that of the first junction whose motif or annotation gives one.
+    #[must_use]
+    pub fn xs_strand(&self) -> Option<char> {
+        self.junctions_slice().iter().find_map(|j| match j.strand {
+            SpliceStrand::Forward => Some('+'),
+            SpliceStrand::Reverse => Some('-'),
+            SpliceStrand::Unknown | SpliceStrand::NonCanonical => None,
+        })
     }
 
     /// Whether blocks, indels and clips describe one alignment of a `read_len`-base read inside a

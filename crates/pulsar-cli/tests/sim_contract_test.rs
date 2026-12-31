@@ -125,9 +125,14 @@ fn run_sim_json(bin: &Path, args: &[&str]) -> io::Result<Value> {
     serde_json::from_slice(&out.stdout).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn cohort_specs(path: &Path, n: usize) -> Vec<String> {
+/// `n` copies of the table `path`, each under its own name.
+fn cohort_specs(path: &Path, n: usize) -> io::Result<Vec<String>> {
     (0..n)
-        .map(|i| format!("S{i:02}={}", path.display()))
+        .map(|i| {
+            let copy = path.with_extension(format!("{i}.tsv"));
+            fs::copy(path, &copy)?;
+            Ok(format!("S{i:02}={}", copy.display()))
+        })
         .collect()
 }
 
@@ -177,7 +182,7 @@ fn pulsar_tables_have_the_columns_pulsar_sim_v029_reads() -> io::Result<()> {
         "-o".into(),
         s(screen.clone()),
     ];
-    ss.extend(cohort_specs(&fraser, 25));
+    ss.extend(cohort_specs(&fraser, 25)?);
     run_pulsar(&ss)?;
     assert_tsv_header(&screen, &SPLICE_SCREEN, false)?;
 
@@ -188,7 +193,7 @@ fn pulsar_tables_have_the_columns_pulsar_sim_v029_reads() -> io::Result<()> {
         "-o".into(),
         s(outrider.clone()),
     ];
-    ou.extend(cohort_specs(&counts, 25));
+    ou.extend(cohort_specs(&counts, 25)?);
     run_pulsar(&ou)?;
     assert_tsv_header(&outrider, &OUTRIDER, false)?;
     let _ = fs::remove_dir_all(&tmp);

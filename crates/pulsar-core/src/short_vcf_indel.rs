@@ -485,7 +485,8 @@ pub(crate) fn indel_explains_base(
     right || left
 }
 
-type IndelWindow = (u32, u32, Vec<u8>, Vec<u8>);
+/// `(anchor, last distinguishing base, REF, ALT, is 1/1)` of a called indel.
+type IndelWindow = (u32, u32, Vec<u8>, Vec<u8>, bool);
 
 fn collect_called_indel_windows(
     chr: &IndexedChrom,
@@ -500,7 +501,8 @@ fn collect_called_indel_windows(
         for alt in alts {
             let k = (r.chrom_id, r.pos_0b, r.ref_allele.clone(), alt.clone());
             let last = crate::short_vcf_span::distinguishing_span(&chr.ref_seq, &k).1;
-            indels.push((r.pos_0b, last, k.2, k.3));
+            let hom = r.gt == GenotypeCall::HomAlt;
+            indels.push((r.pos_0b, last, k.2, k.3, hom));
         }
     }
     indels
@@ -516,12 +518,16 @@ fn subtract_explained_end_counts(
     let mut changed = false;
     for (b, &ec) in end_c.iter().enumerate().filter(|&(_, &ec)| ec > 0) {
         let base = b"ACGT"[b];
+        // No haplotype has a base that a `1/1` deletion removes wherever its gap is placed.
+        let removed = |i: &IndelWindow| {
+            i.4 && i.3.len() == 1 && pos >= i.1 && ((pos - i.0) as usize) < i.2.len()
+        };
         let ok = near
             .iter()
             .take_while(|i| i.0 <= pos.saturating_add(rad))
             .any(|i| {
                 pos <= i.1.saturating_add(rad)
-                    && indel_explains_base(ref_seq, (i.0, &i.2, &i.3), pos, base)
+                    && (removed(i) || indel_explains_base(ref_seq, (i.0, &i.2, &i.3), pos, base))
             });
         if ok {
             counts[b] = counts[b].saturating_sub(ec);
@@ -533,7 +539,8 @@ fn subtract_explained_end_counts(
 
 /// Demote weak splice-adjacent 1-bp insertions failing `#201` waiver (`DP>=8, GQ>=30, AD>=4(het)`).
 /// Drop or re-call de novo SNVs whose ALT reads are end-of-read mismatches explained by a nearby
-/// called indel (`#406`), preserving `--vcf` targets and interior-supported SNVs.
+/// called indel (`#406`) or lie on a base that a `1/1` deletion removes, preserving `--vcf` targets
+/// and interior-supported SNVs.
 pub(crate) fn filter_indel_shadow_snvs<I, J>(
     chroms: &[IndexedChrom],
     cid: usize,

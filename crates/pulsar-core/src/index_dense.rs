@@ -154,7 +154,7 @@ pub fn validate_dense_hash_index(view: &DenseHashIndexView<'_>) -> Result<(), In
 /// (`pulsar_eval::kernels::bucket_index`) + `DenseHashIndex::try_from_buckets` byte-for-byte
 /// (without v2's per-bucket overflow-chain limit).
 pub(crate) fn finish_dense_hash_index_from_slabs(
-    slabs: Vec<SeedShardSlab>,
+    mut slabs: Vec<SeedShardSlab>,
     bucket_bits: u32,
     sharded: bool,
 ) -> Result<DenseHashIndex, IndexLimitError> {
@@ -183,12 +183,27 @@ pub(crate) fn finish_dense_hash_index_from_slabs(
         slices.push(head);
         rest = tail;
     }
-    let kept_lens: Vec<usize> = offsets[..1usize << bucket_bits]
-        .par_chunks_mut(local_buckets)
+    let mut shards: Vec<_> = offsets[..1usize << bucket_bits]
+        .chunks_mut(local_buckets)
         .zip(slices)
         .enumerate()
-        .map(|(s, (counts, dst))| fill_dense_shard(s, &slabs, counts, dst))
         .collect();
+    let mut kept_lens = vec![0usize; n_shards];
+    // Last shards first: they are the tail of every slab, which is freed after each eighth, so the
+    // slabs shrink while the table fills.
+    while !shards.is_empty() {
+        let first = shards.len().saturating_sub(n_shards.div_ceil(8));
+        shards
+            .split_off(first)
+            .into_par_iter()
+            .zip(&mut kept_lens[first..])
+            .for_each(|((s, (counts, dst)), kept)| {
+                *kept = fill_dense_shard(s, &slabs, counts, dst);
+            });
+        slabs
+            .par_iter_mut()
+            .for_each(|sl| sl.free_from_shard(first));
+    }
     drop(slabs);
     // Close the gaps left by the repeat cap.
     let (mut src, mut dst) = (0usize, 0usize);

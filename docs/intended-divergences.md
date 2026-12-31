@@ -10,7 +10,7 @@ measured on simulated data unless a human sample (HG001 or HG002) is named. `DP`
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
-- [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
+- [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
 
 ## Differences from other tools
 
@@ -21,6 +21,120 @@ junctions require exact positions.
 | `minimap2` | Long-read alignment uses the SNP alleles from `--vcf`, and variants are called and phased in the same run |
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
+
+## v0.29.0
+
+Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
+
+### Long reads: junctions, exons and alignment ends
+
+- **Affected:** alignments, `--out-asj`, `--out-fusions` and `--out-phased-vcf` of all long-read presets.
+- **Annotated middle exons** are also scored without an exact 15-base match, which noisy reads often lack. Before, they
+  were reported as exon skipping.
+- **Alignment ends:** an alignment no longer starts or ends in a gap (3 of 2.5 million HG002 ONT reads still do), and an end exon without an aligned base is removed
+  with its junction.
+- **Clipped end exons** are searched again behind annotated introns, with gaps allowed. Noisy ends often have no exact
+  15-base match, so the read lost its last exon. On 150,000 simulated ONT cDNA reads, reads without an end exon fell from
+  8,270 to 4,691 and junction F1 rose from 0.967 to 0.973 (held-out seed: 0.964 to 0.971). HiFi did not change, and ONT
+  direct RNA gained less than 0.001.
+- **Poly(A) tails:** seeds inside the clipped tail no longer place a read. More ONT cDNA reads are unmapped as a result
+  (285 → 2,361 of 150,000 simulated reads), with no loss of correct placements. Reads with fewer than 16 bases besides the
+  tail are unmapped.
+- **Effect on HG001** (150,000 ONT direct RNA reads, held out): annotated junctions 370,733 → 382,094, unannotated ones
+  9,943 → 5,901, alignments ending in a gap 724 → 0.
+- **Effect on simulated ONT cDNA reads:** junction F1 0.953 → 0.967.
+
+### Long reads: `MAPQ` in tandem gene copies
+
+- **Affected:** `MAPQ`, `NH` and gene counts of long reads.
+- **Reason:** A second copy within 250 kb was never compared, so equal copies got `MAPQ` 60. They now get `MAPQ` 0.
+- **Effect on simulated reads:** wrong placements with `MAPQ` 60 fell from 318 to 62 (ONT cDNA) and 287 to 69 (ONT direct
+  RNA). Counts in tandem gene families change, because tied reads are now multi-mapped.
+
+### Fusions: partner order
+
+- **Affected:** the order of the two partners and their strands in `--out-fusions`, for long and short reads.
+- **Reason:** The first partner is the 5' partner. Reads on the reverse strand, and unstranded reads of the opposite cDNA
+  strand, gave the two in reverse. With `--gtf`, the strands of the genes now decide.
+- **Effect on simulated reads** (two seeds): the 5' partner came first in 23 of 41 true long-read calls, now in all 42.
+- **Trade-off:** Reads of both strands now share one call and its median breakpoint. In one deep simulation, a true fusion
+  whose breakpoint is 14 bases off the splice sites is no longer called; before, 3 of its 49 reads passed as a second call.
+
+### Long reads: read-through is not a fusion
+
+- **Affected:** `--out-fusions` and supplementary records of all long-read presets, with `--gtf`.
+- **Reason:** A step of up to 250 kb to a later exon on the same strand is aligned as an intron. The same step was
+  reported as a fusion if the read end was too noisy to align across it.
+- **Unchanged:** longer steps, tandem duplications and inversions. A deletion fusion such as *DNAJB1::PRKACA* (400 kb) is
+  still reported.
+
+### Long reads: variant calls
+
+- **Affected:** `--out-phased-vcf`; the first item also changes `CIGAR` strings.
+- **Split gaps** within 16 bases are joined if that adds no mismatch, so one indel is no longer split and lost.
+- **Reads that skip a whole gene** no longer count as a second allele of its variants.
+- **SNVs explained by an indel** on the same haplotype are removed.
+- **Effect on HG002 Kinnex** (5.00 million reads, `DP >= 4`): true SNVs 100,979 → 104,205, false SNVs 8,392 → 6,104, true
+  indels 8,223 → 9,825, false indels 2,884 → 2,930.
+- **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333 (0.332 for the same
+  number of known SNVs), with 28 more true and 20 more false SNVs.
+
+### Long reads: supplementary records of fusions
+
+- **Affected:** the supplementary records and `SA` tags that `--out-fusions` adds to SAM and BAM files. The fusion table and
+  all other records are unchanged.
+- **`NM` and `CIGAR`:** Supplementary records had no `NM`, their `SA` tag said 0, and their `CIGAR` was a single match
+  block, also across introns. They now have the exact `NM` and a `CIGAR` with introns and gaps, as primary records do.
+- **Effect on simulated reads:** all 1,426 supplementary records match an `NM` recomputed from the reference.
+
+### Long reads: unannotated end exons need 35 matching bases
+
+- **Affected:** alignments and `--out-asj` of all long-read presets.
+- **Reason:** The limit of 35 bases counted mismatches as support. Adapter bases of a chimeric molecule, aligned next to
+  its second part, could pass it and gave a false intron.
+- **Effect on 20,000 simulated reads** of a 34 kb genome: false junctions 59 → 30 (ONT cDNA), 31 → 20 (HiFi) and 21 → 19
+  (ONT direct RNA), with no true junction lost. On chr19-22, results change by less than 0.001.
+
+### Short reads: micro-exons and `XS`
+
+- **Affected:** alignments, `--out-fraser`, `--out-sj`, `--out-exon-counts`, `--out-bedgraph` and `--out-qc`. `--out-vcf` and
+  `--out-counts` did not change on 1 million HG002 pairs.
+- **Micro-exons** next to a novel junction are aligned as exons, not written as insertions. Exact alignments of simulated
+  micro-exon reads: 0 → 1,121 of 1,260.
+- **`XS`** comes from the first junction with a known strand, so it is no longer missing if the first junction has none.
+
+### Short reads: false SNVs inside a homozygous deletion
+
+- **Affected:** `--out-vcf`.
+- **Reason:** Reads that end just past a deletion can show mismatches on the deleted bases. Such a read end is no longer
+  evidence for an SNV on a base that a `1/1` deletion removes. In repeats, this holds only if every placement of the gap
+  removes the base. SNVs from `--vcf` stay.
+- **Effect on simulated reads** with dense indels: false `PASS` SNVs 338 → 241, with no true call lost.
+- **Effect on HG002** (107.4 million pairs): 9 `PASS` calls of 367,858 records are gone. None is in the GIAB truth set, and 8
+  lie in its high-confidence regions.
+
+### Inputs and `outrider`
+
+- **`outrider`** adds up the rows of a `gene_id` found on two contigs. Before, it used only the last row.
+- **Read names** in SAM output are cut to 254 bytes, as in BAM. **Blanks** inside FASTA sequence lines are ignored.
+- **`--write-bai`** is refused before alignment if a contig is longer than 536,870,912 bp.
+
+### Cohort commands: sample order and repeated tables
+
+- **Affected:** `splice-screen` and `outrider`, if the samples are not given in name order.
+- **Sample order:** samples and panel samples are now fitted in name order. Before, the automatic number of latent
+  factors, and with it p-values and calls, could change with the order of the arguments. Tables that list the samples
+  still follow the command line. `outrider` calls with equal p-values are listed in name order.
+- **Repeated tables:** the same file under two sample names is now an error, also without `--panel` or `--samplesheet`.
+- **Effect:** none for samples given in name order. In other orders, p-values change slightly, and more if the number of
+  latent factors changes: up to 1.0 (`outrider`) and 12.4 (`splice-screen`, 33 samples) in log10 on simulated cohorts.
+
+### Insert size of overlapping mates
+
+- **Affected:** the mean, standard deviation and histogram of the insert size in `--out-qc` (short reads).
+- **Reason:** if overlapping mates placed the same intron a few bases apart, it was subtracted twice, and the insert size
+  fell to 0 or far too low.
+- **Effect:** 43 of about 99,000 simulated pairs; mean 250.69 → 250.77, median unchanged.
 
 ## v0.28.0
 

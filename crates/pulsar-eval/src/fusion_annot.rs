@@ -2,6 +2,7 @@
 //! how far it lies from the nearest annotated splice site (an internal exon boundary).
 
 use pulsar_core::quant::QuantTranscript;
+use pulsar_core::splicing::SpliceStrand;
 
 /// Per-contig gene spans and splice sites of the GTF (empty without `--gtf`).
 #[derive(Debug, Clone, Default)]
@@ -14,6 +15,8 @@ pub struct FusionAnnot {
     /// exon start of a transcript; transcript starts and ends are not splice sites).
     sites: Vec<Vec<u32>>,
     names: Vec<String>,
+    /// Per gene: its GTF strand.
+    strands: Vec<SpliceStrand>,
 }
 
 impl FusionAnnot {
@@ -25,6 +28,7 @@ impl FusionAnnot {
             max_len: vec![0; n_contigs],
             sites: vec![Vec::new(); n_contigs],
             names: Vec::new(),
+            strands: Vec::new(),
         };
         let mut by_gene = std::collections::BTreeMap::new();
         for t in txs {
@@ -39,16 +43,19 @@ impl FusionAnnot {
             let mut ex = t.exons.clone();
             ex.sort_unstable();
             b.extend(ex.windows(2).flat_map(|w| [w[0].1, w[1].0]));
-            let span =
-                by_gene
-                    .entry((t.gene_id.as_str(), c))
-                    .or_insert((lo, hi, t.gene_name.as_str()));
+            let span = by_gene.entry((t.gene_id.as_str(), c)).or_insert((
+                lo,
+                hi,
+                t.gene_name.as_str(),
+                t.strand,
+            ));
             (span.0, span.1) = (span.0.min(lo), span.1.max(hi));
         }
-        for ((_, c), (lo, hi, name)) in by_gene {
+        for ((_, c), (lo, hi, name, strand)) in by_gene {
             a.spans[c].push((lo, hi, a.names.len()));
             a.max_len[c] = a.max_len[c].max(hi - lo);
             a.names.push(name.to_owned());
+            a.strands.push(strand);
         }
         a.spans.iter_mut().for_each(|v| v.sort_unstable());
         for b in &mut a.sites {
@@ -83,6 +90,12 @@ impl FusionAnnot {
         g
     }
 
+    /// `true` if a gene at `pos` lies on `strand`.
+    #[must_use]
+    pub fn has_gene_on(&self, contig: u8, pos: u32, strand: SpliceStrand) -> bool {
+        (self.genes_at(contig, pos).into_iter()).any(|g| self.strands.get(g) == Some(&strand))
+    }
+
     /// Gene name (or id) of a [`Self::genes_at`] index.
     #[must_use]
     pub fn name(&self, gene: usize) -> &str {
@@ -107,10 +120,7 @@ impl FusionAnnot {
 
 #[cfg(test)]
 mod tests {
-    use pulsar_core::quant::QuantTranscript;
-    use pulsar_core::splicing::SpliceStrand;
-
-    use super::FusionAnnot;
+    use super::{FusionAnnot, QuantTranscript, SpliceStrand};
 
     fn tx(gene: &str, chrom_id: u8, exons: Vec<(u32, u32)>) -> QuantTranscript {
         QuantTranscript {

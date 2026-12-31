@@ -226,7 +226,7 @@ pub(super) fn validate_align_opts(
     check_run_paths(opts, &[])
 }
 
-/// Refuse options that contradict the run; warn about gene-table options without a gene table.
+/// Refuse options that contradict the run; warn about options without effect.
 #[expect(clippy::print_stderr, reason = "ineffective-option warning")]
 fn validate_effect(opts: &AlignOpts, short_only: &[String]) -> Result<(), String> {
     if let Some(flag) = short_only
@@ -250,6 +250,11 @@ fn validate_effect(opts: &AlignOpts, short_only: &[String]) -> Result<(), String
         // Harmless, and pipelines pass these unconditionally: say so instead of failing.
         eprintln!(
             "warning: {flag} changes only the gene table and has no effect without --out-counts"
+        );
+    }
+    if opts.low_mem && opts.index.is_some() {
+        eprintln!(
+            "warning: --low-mem has no effect with --index; give it to `pulsar index` instead"
         );
     }
     if opts.vcf.is_some() && short_only.iter().any(|f| f == "--ase-from-calls") {

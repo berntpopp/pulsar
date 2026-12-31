@@ -81,14 +81,14 @@ All of these are optional and are written in the same run. Without any output op
 | Option | Reads | Content |
 | --- | --- | --- |
 | `-o <file>` | Short, long | Alignments; the extension sets the format: `.bam` or `.sam`, and for short reads `.pcrm` or `.cram` |
-| `--write-bai` | Short, long | Index next to the BAM file (`<out>.bam.bai`) |
+| `--write-bai` | Short, long | Index next to the BAM file (`<out>.bam.bai`). Without this option, the index of a replaced BAM file is removed, because it no longer fits |
 | `--out-counts <tsv>` | Short, long | [Gene counts](#gene-counts), TPM, and CPM |
 | `--out-exon-counts <tsv>` | Short | Exon coverage |
 | `--out-fraser <tsv>` | Short, long | [Splice table](#splice-tables) for `pulsar splice-screen` |
 | `--out-sj <tab>` | Short | Junctions in the format of STAR's `SJ.out.tab` |
 | `--out-ir <tsv>` | Short | Intron retention |
 | `--out-dog <tsv>` | Short | Readthrough downstream of genes |
-| `--out-vcf <vcf>` | Short | SNVs and indels of 1 to 15 bp |
+| `--out-vcf <vcf>` | Short, long | SNVs and indels of 1 to 15 bp; with `--long`, the same as `--out-phased-vcf` |
 | `--out-phased-vcf <vcf>` | Long | Phased SNVs and indels, with RNA-editing annotation |
 | `--out-asj <tsv>` | Long | Junction use per haplotype |
 | `--out-fusions <tsv>` | Short, long | [Gene fusions](#fusions) |
@@ -175,7 +175,7 @@ the sum of `split_reads` and `discordant_pairs`.
 | | Long reads | Short reads |
 | --- | --- | --- |
 | **Evidence** | Clipped ends of 35 bp or more | Clipped ends of 25 bp or more, and discordant pairs within 100 kb of the breakpoints |
-| **Minimum distance on one strand of a chromosome** | 500 kb | 200 kb |
+| **Minimum distance on one strand of a chromosome** | 250 kb (half of `max_intron_len`) between transcripts of the GTF, else 500 kb. No minimum if the order is reversed, as in a tandem duplication | 200 kb |
 
 pulsar leaves out mitochondrial partners, near-identical genes (80% identity or more over 30 bp), and readthrough between
 neighbors that is not at splice sites. Genes with three or more partners need 5 reads. For long reads, the SAM or BAM file

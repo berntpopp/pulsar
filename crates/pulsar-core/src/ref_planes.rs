@@ -277,11 +277,13 @@ impl ChromPlanes {
         }
         let last_start = s_hi - plen;
         let pat = (&pat_lo[..plen], &pat_hi[..plen]);
-        if USE_VEC4_SCAN && plen >= 6 && (last_start >> 6) >= (s_lo >> 6) + 5 {
-            self.scan_vec4((s_lo, last_start), pat, out)
-        } else {
-            self.scan_scalar((s_lo, last_start), pat, out)
+        if plen >= 6
+            && (last_start >> 6) >= (s_lo >> 6) + 5
+            && let Some(n) = self.scan_avx2((s_lo, last_start), pat, out)
+        {
+            return n;
         }
+        self.scan_scalar((s_lo, last_start), pat, out)
     }
 
     fn scan_scalar(&self, r: (usize, usize), pat: (&[u64], &[u64]), out: &mut [usize]) -> usize {
@@ -293,10 +295,16 @@ impl ChromPlanes {
         found
     }
 
-    fn scan_vec4(&self, r: (usize, usize), pat: (&[u64], &[u64]), out: &mut [usize]) -> usize {
+    /// [`scan_vec4_blocks`] compiled for AVX2, or `None` if the CPU has none.
+    fn scan_avx2(
+        &self,
+        r: (usize, usize),
+        pat: (&[u64], &[u64]),
+        out: &mut [usize],
+    ) -> Option<usize> {
         match self {
-            Self::RefOnly(p) => scan_vec4_blocks(p, r, pat, out),
-            Self::Dual(d) => scan_vec4_blocks(d, r, pat, out),
+            Self::RefOnly(p) => simd::scan_vec4_avx2(p, r, pat, out),
+            Self::Dual(d) => simd::scan_vec4_avx2(d, r, pat, out),
         }
     }
 
@@ -388,8 +396,6 @@ impl PlanesWindow {
     }
 }
 
-const USE_VEC4_SCAN: bool = cfg!(target_feature = "avx2");
-
 #[inline]
 const fn shrd64(w0: u64, w1: u64, k: usize) -> u64 {
     if k == 0 {
@@ -477,33 +483,6 @@ fn emit_cand_hits(mut cand: u64, word_base: usize, out: &mut [usize], found: &mu
         cand &= cand - 1;
     }
     false
-}
-
-/// 4-word (`256 bp`) straight-line 6-mer filter; auto-vectorizes cleanly to 256-bit AVX2 with
-/// zero YMM register spills (`4` data + `12` pattern constants = `16` YMM regs).
-#[inline]
-fn match4_k6(
-    (lo, nlo): ([u64; 4], [u64; 4]),
-    (hi, nhi): ([u64; 4], [u64; 4]),
-    (pl, ph): ([u64; 6], [u64; 6]),
-) -> [u64; 4] {
-    let mut out = [0u64; 4];
-    for i in 0..4 {
-        let m = (lo[i] ^ pl[0])
-            | (hi[i] ^ ph[0])
-            | (shrd_const::<1>(lo[i], nlo[i]) ^ pl[1])
-            | (shrd_const::<1>(hi[i], nhi[i]) ^ ph[1])
-            | (shrd_const::<2>(lo[i], nlo[i]) ^ pl[2])
-            | (shrd_const::<2>(hi[i], nhi[i]) ^ ph[2])
-            | (shrd_const::<3>(lo[i], nlo[i]) ^ pl[3])
-            | (shrd_const::<3>(hi[i], nhi[i]) ^ ph[3])
-            | (shrd_const::<4>(lo[i], nlo[i]) ^ pl[4])
-            | (shrd_const::<4>(hi[i], nhi[i]) ^ ph[4])
-            | (shrd_const::<5>(lo[i], nlo[i]) ^ pl[5])
-            | (shrd_const::<5>(hi[i], nhi[i]) ^ ph[5]);
-        out[i] = !m;
-    }
-    out
 }
 
 #[cold]
@@ -619,56 +598,6 @@ fn scan_words_range<B: ScanBlock>(
     false
 }
 
-fn scan_vec4_blocks<B: ScanBlock>(
-    blocks: &[B],
-    range: (usize, usize),
-    pat: (&[u64], &[u64]),
-    out: &mut [usize],
-) -> usize {
-    let (gw_start, gw_end, mut found) = (range.0 >> 6, range.1 >> 6, 0usize);
-    let pre_end = (gw_start + 1 + ((gw_start + 1) & 1))
-        .saturating_sub(1)
-        .min(gw_end);
-    if scan_words_range(blocks, (gw_start, pre_end), range, pat, (out, &mut found)) {
-        return found;
-    }
-    let (mut gw, mut blk) = (pre_end + 1, (pre_end + 1) >> 1);
-    let blk_lim = (gw_end >> 1).min(blocks.len().saturating_sub(1));
-    if blk + 2 <= blk_lim {
-        let pat6 = (
-            std::array::from_fn(|k| pat.0[k]),
-            std::array::from_fn(|k| pat.1[k]),
-        );
-        let mut p0 = blocks[blk];
-        while blk + 2 <= blk_lim {
-            let (p1, p2) = (blocks[blk + 1], blocks[blk + 2]);
-            let base_gw = blk << 1;
-            let full = if let Some(w) = B::ref_words4([p0, p1, p2]) {
-                let c = match4_k6((w.0, w.1), (w.2, w.3), pat6);
-                (c[0] | c[1] | c[2] | c[3]) != 0
-                    && finish_ref_lanes(c, w, pat, base_gw, (out, &mut found))
-            } else {
-                scan_words_range(
-                    blocks,
-                    (base_gw, base_gw + 3),
-                    range,
-                    pat,
-                    (out, &mut found),
-                )
-            };
-            if full {
-                return found;
-            }
-            (p0, blk) = (p2, blk + 2);
-        }
-        gw = blk << 1;
-    }
-    if gw <= gw_end {
-        scan_words_range(blocks, (gw, gw_end), range, pat, (out, &mut found));
-    }
-    found
-}
-
 #[inline]
 fn extract_pair(planes: &[Planes128], bp_offset: usize) -> (u64, u64) {
     let (gw, bit) = (bp_offset >> 6, bp_offset & 63);
@@ -685,6 +614,9 @@ fn extract_pair(planes: &[Planes128], bp_offset: usize) -> (u64, u64) {
     }
     (lo, hi)
 }
+
+#[path = "ref_planes_simd.rs"]
+mod simd;
 
 #[cfg(test)]
 #[path = "ref_planes_tests.rs"]

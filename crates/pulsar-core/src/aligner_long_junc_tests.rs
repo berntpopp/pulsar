@@ -401,3 +401,81 @@ fn id08_guarded_under_35bp_terminal_clip() {
         &mut mk_aln(24)
     ));
 }
+
+/// A replacement exon that also explains the bases of a tiny first exon leaves that exon without an
+/// aligned base: it is trimmed, and the scan must go on with the shorter span list.
+#[test]
+fn replacement_that_trims_the_first_exon_keeps_the_scan_in_bounds() {
+    let mut g = synth_ref(0x0410_0003, 5_000);
+    // Annotated exon 1500..1546 = the read's first 6 bases + the diverged copy 2000..2040.
+    let read = [&g[1500..1546], &g[3000..3100], &g[4000..4100]].concat();
+    g.copy_within(1506..1546, 2000);
+    g.copy_within(1500..1506, 1000);
+    g[1000] = if g[1000] == b'A' { b'C' } else { b'A' };
+    let st = SpliceStrand::Forward;
+    let chr = IndexedChrom {
+        ref_seq: g,
+        annotated_donors: vec![(1006, 1500, st), (1546, 3000, st)],
+        annotated_acceptors: vec![(1500, 1006, st), (3000, 1546, st)],
+        ..IndexedChrom::default()
+    };
+    let (sp, jc) = (AlignedSpan::new, CandidateJunction::new);
+    let mut aln = LongReadAlignment {
+        spans: vec![
+            sp(1000, 1006, 6),
+            sp(2000, 2040, 40),
+            sp(3000, 3100, 100),
+            sp(4000, 4100, 100),
+        ],
+        junctions: vec![
+            jc(1006, 2000, 6, 40, st),
+            jc(2040, 3000, 40, 100, st),
+            jc(3100, 4000, 100, 100, st),
+        ],
+        q_end: u32::try_from(read.len()).unwrap_or(0),
+        ..Default::default()
+    };
+    populate_long_alignment_cigar(&chr.ref_seq, &read, &mut aln);
+    snap_junctions_to_annotation(&chr, &read, &mut aln);
+    let spans: Vec<_> = aln.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(spans, [(1500, 1546), (3000, 3100), (4000, 4100)]);
+    assert_eq!((aln.nm, aln.junctions.len()), (0, 2));
+}
+
+/// 40 aligned bases with 7 mismatches are 33 supporting ones: clipped like a 33-bp end exon.
+#[test]
+fn mismatches_do_not_support_an_unannotated_end_exon() {
+    let mut g = synth_ref(0x0802_0002, 8_000);
+    g[1100..1102].copy_from_slice(b"GT");
+    g[5998..6000].copy_from_slice(b"AG");
+    let clean = [&g[1000..1100], &g[6000..6040]].concat();
+    let mut noisy = clean.clone();
+    for b in &mut noisy[100..107] {
+        *b = if *b == b'A' { b'C' } else { b'A' };
+    }
+    let chr = IndexedChrom {
+        ref_seq: g,
+        ..IndexedChrom::default()
+    };
+    let ops = [(100, CIGAR_OP_M), (4_900, CIGAR_OP_N), (40, CIGAR_OP_M)];
+    for (read, dropped) in [(&noisy, true), (&clean, false)] {
+        let mut aln = LongReadAlignment {
+            q_end: 140,
+            spans: vec![
+                AlignedSpan::new(1000, 1100, 100),
+                AlignedSpan::new(6000, 6040, 40),
+            ],
+            junctions: vec![CandidateJunction::new(
+                1100,
+                6000,
+                100,
+                40,
+                SpliceStrand::Forward,
+            )],
+            cigar: ops.iter().map(|&(l, o)| encode_cigar_op(l, o)).collect(),
+            ..LongReadAlignment::default()
+        };
+        let got = drop_unsupported_terminal_exons(&chr, read, &mut aln);
+        assert_eq!(got, dropped);
+    }
+}

@@ -355,3 +355,63 @@ fn large_gene_with_diverged_short_exon_copies_prefers_annotated_exon() {
         "too many false junctions on diverged exon copies: {false_j}"
     );
 }
+
+/// Two identical gene copies are a tie at any distance: a copy inside the winner's own locus window
+/// (half the maximum intron, 250 kb) was not compared, and the read got `MAPQ` 60.
+#[test]
+fn identical_copy_inside_the_locus_window_gives_mapq_zero() {
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let base = dna(&mut rng, 450_000);
+    let gene = dna(&mut rng, 1_200);
+    let index_with = |copies: &[usize]| {
+        let mut genome = base.clone();
+        for &p in copies {
+            genome[p..p + gene.len()].copy_from_slice(&gene);
+        }
+        idx(&genome, &[], SpliceStrand::Forward)
+    };
+    let read = noisy(&mut rng, &gene, 10);
+    let call = |copies: &[usize]| {
+        align_long_read(&index_with(copies), &read, &AlignConfig::default())
+            .map(|a| (a.mapq, a.num_hits))
+    };
+    assert_eq!(call(&[30_000]), Some((60, 1)));
+    for second in [35_000, 130_000, 400_000] {
+        assert_eq!(call(&[30_000, second]), Some((0, 2)), "{second}");
+    }
+}
+
+/// A junction seed counts with all its bases, also those before the junction: a last exon of 11 bp in
+/// front of the poly(A) tail was lost, because only its 11 bases were seen outside the tail.
+#[test]
+fn short_last_exon_before_the_poly_a_tail_is_kept() {
+    let mut rng = ChaCha8Rng::seed_from_u64(3);
+    let mut found = 0;
+    for _ in 0..20 {
+        let exons = [(1_000, 1_200), (3_000, 3_007), (5_000, 5_011)];
+        let mut genome = dna(&mut rng, 6_000);
+        plant_introns(&mut genome, &exons);
+        genome[5_010] = b'C'; // the tail starts after the exon
+        let index = idx(&genome, &[exons.to_vec()], SpliceStrand::Forward);
+        let read = [transcript(&genome, &exons), vec![b'A'; 40]].concat();
+        let aln = align_long_read(&index, &read, &AlignConfig::default());
+        found += aln.map_or(0, |a| introns_found(&a, &exons));
+    }
+    assert!(found >= 36, "{found}");
+}
+
+/// A read of (almost) nothing but tail has no locus, however long the genomic poly(A) run is.
+#[test]
+fn reads_that_are_all_tail_are_unmapped() {
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut genome = dna(&mut rng, 30_000);
+    genome[10_000..10_060].fill(b'A');
+    let index = idx(&genome, &[], SpliceStrand::Forward);
+    for body in [0, 5, 15, 16, 30] {
+        let read = [dna(&mut rng, body), vec![b'A'; 200]].concat();
+        for r in [revcomp(&read), read] {
+            let aln = align_long_read(&index, &r, &AlignConfig::default());
+            assert!(aln.is_none(), "{body}: {aln:?}");
+        }
+    }
+}
