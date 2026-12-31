@@ -243,17 +243,38 @@ pub(crate) fn classify_supplementary_split(
         let rest = [(split_q, 0), (0, seq_len - split_q)][usize::from(is_head)];
         let sa_tag = supp_sa_tag(index, full, actual_supp_rc, rest);
         let st = |rc: bool| [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(rc)];
-        fusions.push(FusionCandidate {
-            read_idx: r_idx,
-            chrom_a: s5.chrom_id,
-            breakpoint_a_0b: bp_a,
-            strand_a: st(rc5),
-            chrom_b: s3.chrom_id,
-            breakpoint_b_0b: bp_b,
-            strand_b: st(rc3),
-            split_query_offset: u32::try_from(split_q).unwrap_or(0),
+        let ends = [(s5.chrom_id, bp_a, st(rc5)), (s3.chrom_id, bp_b, st(rc3))];
+        fusions.push(read_order_candidate(
+            (r_idx, split_q),
+            ends,
+            primary.is_rc,
             sa_tag,
-        });
+        ));
+    }
+}
+
+/// The candidate of a split whose `ends` follow the primary's genome strand: `a` is the read's own
+/// 5' part, so a reverse-strand primary swaps them.
+fn read_order_candidate(
+    (read_idx, split_q): (usize, usize),
+    mut ends: [(u8, u32, SpliceStrand); 2],
+    is_rc: bool,
+    sa_tag: String,
+) -> FusionCandidate {
+    if is_rc {
+        ends.reverse();
+    }
+    let [a, b] = ends;
+    FusionCandidate {
+        read_idx,
+        chrom_a: a.0,
+        breakpoint_a_0b: a.1,
+        strand_a: a.2,
+        chrom_b: b.0,
+        breakpoint_b_0b: b.1,
+        strand_b: b.2,
+        split_query_offset: u32::try_from(split_q).unwrap_or(0),
+        sa_tag,
     }
 }
 

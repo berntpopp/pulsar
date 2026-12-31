@@ -266,6 +266,21 @@ fn hub_genes(rows: &[FusionRow], annot: &FusionAnnot) -> Vec<usize> {
         .collect()
 }
 
+/// Reverse-complement a row read from the antisense strand (unstranded cDNA), so that `a` is the 5'
+/// partner of the fused genes.
+fn orient_to_genes(r: &mut FusionRow, annot: &FusionAnnot) {
+    let st = |c: char| [SpliceStrand::Forward, SpliceStrand::Reverse][usize::from(c == '-')];
+    let flip = |c: char| if c == '-' { '+' } else { '-' };
+    let on = |sa: char, sb: char| {
+        annot.has_gene_on(r.chrom_a, r.bp_a, st(sa)) && annot.has_gene_on(r.chrom_b, r.bp_b, st(sb))
+    };
+    let (sa, sb) = (r.strand_a, r.strand_b);
+    if !on(sa, sb) && on(flip(sa), flip(sb)) {
+        (r.chrom_a, r.bp_a, r.strand_a, r.chrom_b, r.bp_b, r.strand_b) =
+            (r.chrom_b, r.bp_b, flip(sb), r.chrom_a, r.bp_a, flip(sa));
+    }
+}
+
 /// `rows` after [`merge_reciprocal`] and [`keep_fusion`], keeping those with `>= min_reads` reads.
 #[cfg(test)]
 pub(crate) fn finalize_rows(
@@ -277,7 +292,8 @@ pub(crate) fn finalize_rows(
     finalize_rows_with_tol(rows, annot, contigs, min_reads, FUSION_BP_TOL)
 }
 
-/// `rows` after [`merge_reciprocal`] (with `tol`) and [`keep_fusion`], keeping `>= min_reads`.
+/// `rows` after [`merge_reciprocal`] (with `tol`), [`keep_fusion`] and [`orient_to_genes`], keeping
+/// `>= min_reads`.
 pub(crate) fn finalize_rows_with_tol(
     rows: &[FusionRow],
     annot: &FusionAnnot,
@@ -288,6 +304,10 @@ pub(crate) fn finalize_rows_with_tol(
     let mut rows = merge_reciprocal(rows, tol);
     let hubs = hub_genes(&rows, annot);
     rows.retain(|r| r.reads.len() >= min_reads && keep_fusion(r, annot, contigs, &hubs));
+    for r in &mut rows {
+        orient_to_genes(r, annot);
+    }
+    rows.sort_by_key(|r| (r.chrom_a, r.bp_a, r.strand_a, r.chrom_b, r.bp_b, r.strand_b));
     rows
 }
 

@@ -152,6 +152,34 @@ fn transcript_spans_separate_clinical_fusions_from_circrna() {
     );
 }
 
+/// `a` is the 5' partner also when the read aligns to the reverse strand.
+#[test]
+fn reverse_strand_fusions_start_at_the_5p_partner() {
+    let seq = (0..450_000u32).map(|i| b"ACGT"[(i.wrapping_mul(i ^ 0x9E37) >> 7) as usize & 3]);
+    let c1 = [IndexContig {
+        name: "chr1".into(),
+        seq: seq.collect(),
+    }];
+    let idx = VariantSplicedIndex::build(&c1, &[], &[]);
+    let mk = |start: u32, end: u32, is_rc| LongReadAlignment {
+        is_rc,
+        start,
+        end,
+        q_end: end - start,
+        mapq: 60,
+        ..Default::default()
+    };
+    let spans = [(10_000, 20_000), (80_000, 90_000), (410_000, 420_000)];
+    let split = |is_rc, b: u32| {
+        let pair = (&mk(12_000, 12_500, is_rc), &mk(b, b + 400, false));
+        run_split(&idx, &spans, (0, 500, 900, false), pair).0
+    };
+    let ends = |f: &FusionCandidate| (f.breakpoint_a_0b, f.strand_a, f.breakpoint_b_0b);
+    let (fwd, rev) = (split(false, 412_000), split(true, 412_000));
+    assert_eq!(ends(&fwd[0]), (12_500, SpliceStrand::Forward, 412_000));
+    assert_eq!(ends(&rev[0]), (412_000, SpliceStrand::Reverse, 12_500));
+}
+
 /// #395: longer non-low-complexity clip is aligned first (5' vs 3'), falling back to the
 /// shorter clip if the longer one fails to map with `MAPQ >= 20`.
 #[test]

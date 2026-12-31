@@ -51,6 +51,15 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Effect on simulated reads:** wrong placements with `MAPQ` 60 fell from 318 to 62 (ONT cDNA) and 287 to 69 (ONT direct
   RNA). Counts in tandem gene families change, because tied reads are now multi-mapped.
 
+### Fusions: partner order
+
+- **Affected:** the order of the two partners and their strands in `--out-fusions`, for long and short reads.
+- **Reason:** The first partner is the 5' partner. Reads on the reverse strand, and unstranded reads of the opposite cDNA
+  strand, gave the two in reverse. With `--gtf`, the strands of the genes now decide.
+- **Effect on simulated reads** (two seeds): the 5' partner came first in 23 of 41 true long-read calls, now in all 42.
+- **Trade-off:** Reads of both strands now share one call and its median breakpoint. In one deep simulation, a true fusion
+  whose breakpoint is 14 bases off the splice sites is no longer called; before, 3 of its 49 reads passed as a second call.
+
 ### Long reads: variant calls
 
 - **Affected:** `--out-phased-vcf`; the first item also changes `CIGAR` strings.
