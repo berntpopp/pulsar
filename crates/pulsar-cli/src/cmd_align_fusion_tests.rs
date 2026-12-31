@@ -335,8 +335,7 @@ fn annotation_filters_keep_exon_joining_fusions_only() {
     assert!(keep((0, 1_500_000, '+'), (0, 2_401_000, '+'), 2));
     assert!(!keep((0, 1_500_000, '+'), (0, 2_401_500, '+'), 2));
     assert!(keep((0, 1000, '+'), (0, 1_500_800, '+'), 2), "> 1 Mb apart");
-    // Reads of the antisense cDNA strand: `a` is still the 5' partner, on its gene's strand.
-    let anti = [row((1, 6000, '-'), (0, 1000, '-'), vec![0, 1])];
+    let anti = [row((1, 6000, '-'), (0, 1000, '-'), vec![0, 1])]; // the other cDNA strand
     let sense = [row((0, 1000, '+'), (1, 6000, '+'), vec![0, 1])];
     assert_eq!(super::finalize_rows(&anti, &annot, &contigs, 1), sense);
     // Without GTF genes only the mitochondrial filter applies.

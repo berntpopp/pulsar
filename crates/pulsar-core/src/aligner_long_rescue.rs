@@ -155,6 +155,8 @@ const MIN_END_CLIP_BP: usize = 12;
 const END_SITE_BP: u32 = 64;
 /// Aligned bases re-aligned on the near side of the splice site.
 const END_PIVOT_BP: u32 = 8;
+/// Annotated introns tried per alignment end, nearest first: bounds the cost on dense annotations.
+const MAX_END_INTRONS: usize = 32;
 /// Alignment score (match = +2) an annotated end exon must add over an end without it.
 const MIN_END_EXON_GAIN: i32 = 24;
 
@@ -295,10 +297,15 @@ fn add_annotated_end_exon(
     }
     let strand = aln.junctions.first().map(|j| j.strand);
     let lo = sites.partition_point(|x| x.0 < end.saturating_sub(END_SITE_BP));
+    let mut near: Vec<Intron> = (sites[lo..].iter())
+        .take_while(|x| x.0 <= end + END_SITE_BP)
+        .filter(|x| strand.is_none_or(|s| s == x.2))
+        .copied()
+        .collect();
+    near.sort_by_key(|x| x.0.abs_diff(end));
     let mut best: Option<EndExon> = None;
-    for &intron in sites[lo..].iter().take_while(|x| x.0 <= end + END_SITE_BP) {
-        if strand.is_none_or(|s| s == intron.2)
-            && let Some(e) = score_end_exon(chr, (seq, r0, re), aln, intron, tail)
+    for &intron in near.iter().take(MAX_END_INTRONS) {
+        if let Some(e) = score_end_exon(chr, (seq, r0, re), aln, intron, tail)
             && best.as_ref().is_none_or(|b| e.gain > b.gain)
         {
             best = Some(e);
