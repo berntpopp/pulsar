@@ -302,6 +302,54 @@ pub(crate) fn trace_spliced_nw_ops(
     ops
 }
 
+/// Longest aligned stretch between two gaps that [`merge_split_gaps`] moves.
+const MAX_SPLIT: usize = 16;
+
+/// Join two deletions, or two insertions, that a short aligned stretch separates, where its bases
+/// fit no worse around one joined gap. The DP keeps one state per cell, so a cell with a better
+/// diagonal ends a gap (`-6 -2`) that a later gap has to open again (`-6 -6`).
+pub(crate) fn merge_split_gaps(qm: &[u8], tm: &[u8], ops: &mut [u8], dp_score: &mut i32) {
+    let run = |ops: &[u8], i: usize, op: u8| ops[i..].iter().take_while(|&&o| o == op).count();
+    let (mut i, mut r, mut c) = (0usize, 0usize, 0usize);
+    while i < ops.len() {
+        let op = ops[i];
+        let len1 = run(ops, i, op);
+        let mid = if op == 0 { 0 } else { run(ops, i + len1, 0) };
+        let len2 = if mid == 0 {
+            0
+        } else {
+            run(ops, i + len1 + mid, op)
+        };
+        if len2 > 0 && mid <= MAX_SPLIT {
+            // Whether stretch base `k` is a mismatch with `gap` gap bases before it.
+            let odd = |k: usize, gap: usize| {
+                let (dr, dc) = if op == 1 { (gap, 0) } else { (0, gap) };
+                i32::from(!qm[r + dr + k].eq_ignore_ascii_case(&tm[c + dc + k]))
+            };
+            let now: i32 = (0..mid).map(|k| odd(k, len1)).sum();
+            // Mismatches with the first `n` stretch bases before the joined gap; fewest wins, then
+            // the rightmost gap, as in the DP.
+            let mut edits: i32 = (0..mid).map(|k| odd(k, len1 + len2)).sum();
+            let mut best = (edits, 0);
+            for k in 0..mid {
+                edits += odd(k, 0) - odd(k, len1 + len2);
+                if edits <= best.0 {
+                    best = (edits, k + 1);
+                }
+            }
+            if best.0 <= now {
+                ops[i..i + len1 + mid + len2].fill(0);
+                ops[i + best.1..i + best.1 + len1 + len2].fill(op);
+                *dp_score += 4 + 6 * (now - best.0);
+                continue; // the joined gap may meet the next one
+            }
+        }
+        i += len1;
+        r += if op == 2 { 0 } else { len1 };
+        c += if op == 1 { 0 } else { len1 };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +468,46 @@ mod tests {
             assert_eq!(ops, per_cell(&read, &tgt, &mut oracle), "case {i}");
             assert_eq!(score, oracle, "case {i}");
         }
+    }
+
+    /// Joining split gaps keeps a valid alignment, and the score it adds is the score it gains.
+    #[test]
+    fn split_gaps_are_joined_where_that_scores_better() {
+        let score_of = |q: &[u8], t: &[u8], ops: &[u8]| {
+            let (mut r, mut c, mut last, mut sc) = (0usize, 0usize, 0u8, 0i32);
+            for &op in ops {
+                sc += match op {
+                    0 if q[r].eq_ignore_ascii_case(&t[c]) => 2,
+                    0 => -4,
+                    _ if op == last => -2,
+                    _ => -6,
+                };
+                (r, c, last) = (r + usize::from(op != 2), c + usize::from(op != 1), op);
+            }
+            assert_eq!((r, c), (q.len(), t.len()));
+            sc
+        };
+        // A clean 4-base deletion `AACTT>A`, which the DP splits into `1D2M3D`.
+        let (t, q) = (
+            b"GTCTGTATAAACGTAACTTCTCACATCCG",
+            b"GTCTGTATAAACGTACTCACATCCG",
+        );
+        let mut score = 0;
+        let mut ops = banded_spliced_nw(q, t, &mut score);
+        merge_split_gaps(q, t, &mut ops, &mut score);
+        assert_eq!(ops.chunk_by(|a, b| a == b).count(), 3, "{ops:?}");
+        assert_eq!(score, 2 * 25 - 12);
+        let mut rng = ChaCha8Rng::seed_from_u64(77);
+        let mut n_joined = 0;
+        for i in 0..800 {
+            let (q, t) = fuzz_case(&mut rng, i);
+            let mut ops = banded_spliced_nw(&q, &t, &mut score);
+            let (before, mut gain) = (score_of(&q, &t, &ops), 0);
+            merge_split_gaps(&q, &t, &mut ops, &mut gain);
+            assert_eq!(score_of(&q, &t, &ops), before + gain, "case {i}");
+            n_joined += usize::from(gain > 0);
+        }
+        assert!(n_joined > 100, "{n_joined}");
     }
 
     /// LR-7: a pair whose traceback would exceed the cap is split at exact matches; the result must

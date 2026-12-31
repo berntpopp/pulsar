@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::aligner::IndexedChrom;
 use crate::aligner_long::LongReadAlignment;
-use crate::aligner_long_nw::banded_spliced_nw;
+use crate::aligner_long_nw::{banded_spliced_nw, merge_split_gaps};
 use crate::aligner_long_nw_simd::free_end_extension;
 use crate::splice_motif::{canonical_motif_score, collect_motif_sites};
 use crate::splice_refine::score_splice_motif_pwm;
@@ -211,7 +211,8 @@ pub fn populate_long_alignment_cigar(
         t_concat = build_spliced_ref_seq(ref_seq, &aln.spans);
     }
     let (q_core, mut dp_score) = (&oriented_seq[q_start..q_end], 0i32);
-    let ops = banded_spliced_nw(q_core, &t_concat, &mut dp_score);
+    let mut ops = banded_spliced_nw(q_core, &t_concat, &mut dp_score);
+    merge_split_gaps(q_core, &t_concat, &mut ops, &mut dp_score);
     let (qs, qe) = (
         u32::try_from(q_start).unwrap_or(0),
         u32::try_from(q_end).unwrap_or(0),
