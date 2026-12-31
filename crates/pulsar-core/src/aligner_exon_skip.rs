@@ -13,6 +13,7 @@ use crate::aligner_rescue::{
 use crate::aligner_site_pair::{
     MIN_PAIR_OVERHANG, SITE_SLACK, Site, read_equals_ref, site_positions, span_read_end,
 };
+use crate::aligner_verify::diff_dual_chunk;
 use crate::aligner_virtual::MIN_SKIP_OVERHANG;
 use crate::seq::PackedRead2Bit;
 use crate::splice_motif::{classify_dual_allele_motif, denovo_overhang_penalty};
@@ -205,6 +206,17 @@ pub(crate) fn restore_inserted_exon(
         };
         let ends = (intron.donor_pos, intron.acceptor_pos);
         if let Some((start, strand)) = inserted_exon(chr, ends, u32::from(len), fits) {
+            // `fits` accepts a VCF ALT and a read `N`: count them as in any other block.
+            let count = |q, g, n| {
+                let (err, alt) = diff_dual_chunk(chr, &read, q, g, n);
+                [err, alt].map(|w| u8::try_from(w.count_ones()).unwrap_or(u8::MAX))
+            };
+            let new = [count(cur, start as usize, bp), count(cur + bp, acc, slid)];
+            let old = count(cur, acc, slid);
+            let update = |v: u8, i: usize| (v + new[0][i] + new[1][i]).saturating_sub(old[i]);
+            mate.edit_distance = update(mate.edit_distance, 0);
+            mate.core_edits = update(mate.core_edits, 0);
+            mate.alt_matches = update(mate.alt_matches, 1);
             insert_exon(mate, junc, (start, strand), next);
             return;
         }
@@ -276,7 +288,7 @@ fn insert_exon(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
+    use crate::aligner::{IndexContig, IndexSnp, IndexTranscript, VariantSplicedIndex};
     use crate::splicing::SpliceStrand;
 
     #[test]
@@ -329,18 +341,35 @@ mod tests {
             name: "c".into(),
             seq: seq.clone(),
         }];
-        let idx = VariantSplicedIndex::build(&ctg, &[], &txs);
         let r = [&seq[960..1_000], &seq[1_200..1_209], &seq[2_000..2_101]].concat();
-        let fwd = PackedRead2Bit::from_ascii(&r, &[b'I'; 150]);
-        for read in [fwd, fwd.revcomp()] {
-            let cfg = crate::config::AlignConfig::default();
-            let none = PackedRead2Bit::from_ascii(b"", b"");
-            let got = crate::aligner_exec::align_pair_mates(&idx, &read, &none, &cfg)
-                .0
-                .unwrap();
-            let blocks: Vec<_> = got.spans_slice().iter().map(|s| (s.start, s.end)).collect();
-            assert_eq!(blocks, [(960, 1_000), (1_200, 1_209), (2_000, 2_101)]);
-            assert_eq!((got.nm(), got.indels_u16().1, got.junc_cnt), (0, 0, 2));
+        let a = (1_200..1_209).find(|&i| seq[i] == b'A').unwrap();
+        // An `A` of the exon: as the reference, a VCF ALT (`0/1`, `1/1`), an `N`.
+        let cases = [
+            (None, b'A', 0),
+            (Some(b'C'), b'C', 1),
+            (Some(b'C' | crate::aligner::HOM_ALT_FLAG), b'C', 1),
+            (None, b'N', 1),
+        ];
+        for (snp, base, nm) in cases {
+            let snp = snp.map(|alt_base| IndexSnp {
+                chrom_id: 0,
+                pos_0b: u32::try_from(a).unwrap(),
+                alt_base,
+            });
+            let idx = VariantSplicedIndex::build(&ctg, snp.as_slice(), &txs);
+            let mut r = r.clone();
+            r[a - 1_160] = base;
+            let fwd = PackedRead2Bit::from_ascii(&r, &[b'I'; 150]);
+            for read in [fwd, fwd.revcomp()] {
+                let cfg = crate::config::AlignConfig::default();
+                let none = PackedRead2Bit::from_ascii(b"", b"");
+                let got = crate::aligner_exec::align_pair_mates(&idx, &read, &none, &cfg)
+                    .0
+                    .unwrap();
+                let blocks: Vec<_> = got.spans_slice().iter().map(|s| (s.start, s.end)).collect();
+                assert_eq!(blocks, [(960, 1_000), (1_200, 1_209), (2_000, 2_101)]);
+                assert_eq!((got.nm(), got.indels_u16().1, got.junc_cnt), (nm, 0, 2));
+            }
         }
     }
 }
