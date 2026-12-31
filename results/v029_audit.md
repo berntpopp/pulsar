@@ -11,10 +11,9 @@
 | Gate | Result | Verdict |
 | --- | --- | --- |
 | Speed-only build gives the same output | identical on 3 full data sets, 3 subsets and 10M simulated pairs | PASS |
-| 16 and 3 threads give the same output (speed-only build, subsets) | identical on 3 of 3 | PASS |
+| 16 and 3 threads give the same output (both builds, subsets) | identical on 3 of 3 | PASS |
 | Tests | speed only 930/930, with fixes 942/942 | PASS |
-| Fixes do not lower GIAB SNV or indel F1 at `DP >= 4` | Kinnex 500k, ONT 7.01M, HG001 | PASS |
-| Full Kinnex (5.00M) GIAB scoring with fixes | still running | PENDING |
+| Fixes do not lower GIAB SNV or indel F1 at `DP >= 4` | Kinnex 500k and 5.00M, ONT 7.01M, HG001 | PASS |
 
 ## Speed
 
@@ -24,8 +23,8 @@ and the fixed build were measured in separate jobs. Peak memory did not change.
 | Data | Baseline | Speed only | Speed and fixes |
 | --- | ---: | ---: | ---: |
 | Illumina, full | 15,019 | 13,191 (-12%) | not measured |
-| Kinnex, full | 4,249 | 3,407 (-20%) | not measured |
-| ONT direct RNA, full | 3,594 | 3,405 (-5%) | not measured |
+| Kinnex, full | 4,249 | 3,407 (-20%) | 3,503 (-18%) |
+| ONT direct RNA, full | 3,594 | 3,405 (-5%) | 3,484 (-3%) |
 | Illumina, 1M pairs | 155.7 | 138.4 (-11%) | 138.9 (-11%) |
 | Kinnex, 500k | 435.7 | 352.1 (-19%) | 361.6 (-17%) |
 | ONT direct RNA, 500k | 265.9 | 253.5 (-5%) | 258.0 (-3%) |
@@ -38,11 +37,13 @@ identical to `f164b17` on the subsets. TP: true calls. FP: false calls.
 
 | Data | SNV TP | SNV FP | SNV F1 | Indel TP | Indel FP |
 | --- | --- | --- | --- | --- | --- |
+| HG002 Kinnex, 5.00M | 100,979 → 104,205 | 8,392 → 6,104 | 0.7261 → 0.7468 | 8,223 → 9,825 | 2,884 → 2,930 |
 | HG002 Kinnex, 500k | 11,121 → 11,172 | 387 → 342 | 0.6602 → 0.6631 | 946 → 983 | 258 → 258 |
 | HG002 ONT direct RNA, 7.01M | 4,825 → 4,853 | 6,193 → 6,213 | 0.3306 → 0.3333 | 29 → 30 | 320 → 326 |
 | HG001 ONT direct RNA, 150k | 545 → 548 | 492 → 482 | 0.2834 → 0.2865 | 0 → 0 | 85 → 81 |
 
-Phasing: 1 switch error before and after in both HG002 data sets.
+Phasing switch errors are the same before and after: 10 (Kinnex 5.00M), 1 (Kinnex 500k) and 1 (ONT). On Kinnex 5.00M, nearly
+all of the gain comes from the two phasing fixes; joining split gaps alone adds 69 true indels.
 
 ## Long-read junctions on real data
 

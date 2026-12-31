@@ -5,7 +5,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 ## [Unreleased]
 
 - **Speed, output unchanged** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on full HG002 data `-12%` (Illumina), `-20%` (Kinnex) and `-5%` (ONT direct RNA). The AVX2 genome scan is now chosen at run time, so default builds use it.
-- **Correctness (OUTPUT-CHANGING):** long-read junctions, tandem-copy `MAPQ` and variant calls, short-read micro-exons and `XS`, `outrider` with a `gene_id` on two contigs, and several input checks. These use back 4–5 of the percentage points saved on Kinnex and ONT direct RNA. See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
+- **Correctness (OUTPUT-CHANGING):** long-read junctions, tandem-copy `MAPQ` and variant calls, short-read micro-exons and `XS`, `outrider` with a `gene_id` on two contigs, and several input checks. On full HG002 Kinnex at `DP >= 4`, true indels rise by 19% and false SNVs fall by 27%. The fixes use back about 2 percentage points of the CPU saved on long reads. See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
 
 ## [0.28.0] — 2026-12-30
 

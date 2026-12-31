@@ -52,8 +52,8 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Split gaps** within 16 bases are joined if that adds no mismatch, so one indel is no longer split and lost.
 - **Reads that skip a whole gene** no longer count as a second allele of its variants.
 - **SNVs explained by an indel** on the same haplotype are removed.
-- **Effect on HG002 Kinnex** (500,000 reads, `DP >= 4`): true SNVs 11,121 → 11,172, false SNVs 387 → 342, true indels
-  946 → 983, false indels 258 → 258.
+- **Effect on HG002 Kinnex** (5.00 million reads, `DP >= 4`): true SNVs 100,979 → 104,205, false SNVs 8,392 → 6,104, true
+  indels 8,223 → 9,825, false indels 2,884 → 2,930.
 - **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333, with 28 more true and 20 more
   false SNVs.
 
