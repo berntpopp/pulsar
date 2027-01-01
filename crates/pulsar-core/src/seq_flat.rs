@@ -29,6 +29,18 @@ const fn encode_base(b: u8) -> u8 {
     }
 }
 
+/// [`encode_base`] by byte: bases are random, so a `match` per base mispredicts most of the time.
+const ENCODE_LUT: [u8; 256] = {
+    let (mut lut, mut b) = ([0; 256], 0u8);
+    loop {
+        lut[b as usize] = encode_base(b);
+        if b == u8::MAX {
+            break lut;
+        }
+        b += 1;
+    }
+};
+
 /// Flat 4-bit packed storage for arbitrary-length reads with lossless exception overlay.
 #[derive(Debug, Clone, Default)]
 pub struct FlatSeqStore {
@@ -98,24 +110,20 @@ impl FlatSeqStore {
             self.offsets.push(0);
         }
         let base_start = *self.offsets.last().unwrap_or(&0);
-        let new_total = base_start + seq.len() as u64;
-        let need_bytes = usize::try_from(new_total.div_ceil(2)).unwrap_or(usize::MAX) - self.taken;
-        if need_bytes > self.data.len() {
-            self.data.resize(need_bytes, 0);
+        let code = |b: u8| ENCODE_LUT[usize::from(b)];
+        let mut rest = seq;
+        if base_start & 1 == 1
+            && let (Some(half), Some((&b, tail))) = (self.data.last_mut(), seq.split_first())
+        {
+            *half |= code(b) << 4;
+            rest = tail;
         }
-        for (base_idx, &b) in (base_start..).zip(seq.iter()) {
-            let code = encode_base(b);
-            if code == EXC_CODE {
-                self.exceptions.push((base_idx, b));
-            }
-            let byte_idx = usize::try_from(base_idx >> 1).unwrap_or(0) - self.taken;
-            if (base_idx & 1) == 0 {
-                self.data[byte_idx] |= code;
-            } else {
-                self.data[byte_idx] |= code << 4;
-            }
-        }
-        self.offsets.push(new_total);
+        let pack = |two: &[u8]| code(two[0]) | two.get(1).map_or(0, |&b| code(b) << 4);
+        self.data.extend(rest.chunks(2).map(pack));
+        let bases = (base_start..).zip(seq.iter().copied());
+        self.exceptions
+            .extend(bases.filter(|&(_, b)| code(b) == EXC_CODE));
+        self.offsets.push(base_start + seq.len() as u64);
     }
 
     /// Move the packed bytes that no later [`Self::push`] can change out of the store; with `last`
