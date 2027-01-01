@@ -43,7 +43,7 @@ use crate::cmd_align_fusion::{
     reported_candidates, sa_tags_by_read,
 };
 use crate::provenance::{format_sam_pg_line, written_digest_entry};
-use crate::spilled_reads::SpilledReads;
+use crate::spilled_reads::{SpilledReads, write_id_qual};
 
 #[path = "cmd_align_long_outputs.rs"]
 mod outputs;
@@ -396,12 +396,6 @@ fn read_and_align_long(
     let spill = spill.transpose().map_err(|e| spill_err(e.into_error()))?;
     reads.flush(true)?;
     Ok((reads, alns, spill, qc_acc))
-}
-
-/// One record of the spill file that the SAM writer reads back.
-fn write_id_qual(w: &mut impl Write, r: &LongFastqRecord) -> io::Result<()> {
-    let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
-    rec.iter().try_for_each(|b| w.write_all(b))
 }
 
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);

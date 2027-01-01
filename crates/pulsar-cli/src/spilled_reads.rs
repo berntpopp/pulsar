@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq_flat::{FlatSeqStore, ReadSeqs, orient_in_place};
 use pulsar_eval::real_data::EvalError;
+use pulsar_io::fastq::LongFastqRecord;
 use pulsar_io::retry_io::{RetryIo, retry_read_exact_at};
 
 use crate::cmd_align::map_file_err;
@@ -25,6 +26,12 @@ pub(crate) struct SpilledReads {
 /// The spill file has no path of its own, and naming an output instead would mislead.
 fn spill_err(e: io::Error) -> EvalError {
     map_file_err(Path::new("read spill file"), e)
+}
+
+/// One record of the spill file that the SAM writer reads back.
+pub(crate) fn write_id_qual(w: &mut impl Write, r: &LongFastqRecord) -> io::Result<()> {
+    let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
+    rec.iter().try_for_each(|b| w.write_all(b))
 }
 
 /// Bytes that one task of [`SpilledReads::reload`] reads (small in tests, to need several).
