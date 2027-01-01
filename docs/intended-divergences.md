@@ -32,24 +32,29 @@ junctions require exact positions.
 ### Long reads: junctions next to known sites, skipped exons and gene copies
 
 - **Affected:** alignments, `MAPQ`, `--out-asj`, `--out-fusions` and `--out-phased-vcf` of all long-read presets.
-- **Novel junctions seen in one read** were moved to any known site within 10 bp. A canonical junction now stays if the read
-  matches the 10 bases on both sides exactly. On two sets of 500,000 HG002 Kinnex reads this adds 755 and 811 novel
-  junctions; Illumina reads of the same person support 63% and 56% of them, against 23% of the other novel junctions seen
-  in one read.
+- **Novel junctions seen in one read** were moved to any known site within 10 bp. A `GT-AG` junction on the strand of the
+  known one now stays if the read matches the 10 bases on both sides exactly. Illumina reads of the same person support
+  57% of them on 1,000,000 HG002 Kinnex reads and 34% and 38% on two sets of 1,000,000 HG002 ONT direct RNA reads, against
+  27%, 26% and 28% of the other novel `GT-AG` junctions seen in one read and 3-5% of unused `GT-AG` positions next to the
+  same sites.
 - **Skipped annotated exons** are put back if their bases were aligned to the intron next to the neighbouring exons and the
   two annotated introns fit the read better. On 150,000 HG001 ONT direct RNA reads, 319 unannotated junctions became 655
   annotated ones.
 - **Gene copies:** the second opinion on the locus without annotation compared an alignment built from few seeds, so an
   annotated but diverged copy could win over an exact one. It now compares the best alignment of that copy. In a
   simulation with hidden transcripts, 343 HiFi reads had a false 124 kb intron between *TBC1D3* copies; now 17 have it.
-- **Effect on simulated reads** (two seeds, 300,000 reads per type and seed), false junctions: 18,006 → 16,175 and
-  20,156 → 18,996 (HiFi), 11,094 → 9,782 and 10,139 → 8,272 (ONT cDNA), 9,540 → 8,418 and 8,762 → 7,222 (ONT direct
+- **Effect on simulated reads** (two seeds, 300,000 reads per type and seed), false junctions: 18,006 → 16,176 and
+  20,156 → 18,997 (HiFi), 11,094 → 9,780 and 10,139 → 8,271 (ONT cDNA), 9,540 → 8,416 and 8,762 → 7,220 (ONT direct
   RNA). Missed junctions fall as well. Half of these reads come from a simulator with 1% cryptic sites and 1% skipped
   exons.
-- **Trade-off:** sequencing errors can also look like a novel site: on ONT cDNA spike-in reads, the first rule alone loses 2
-  of 771,393 true junction reads. Variant calls hardly
-  change: on full HG002 Kinnex at `DP >= 4`, true SNVs 106,491 → 106,495 and false ones 3,856 → 3,861. `--out-asj` loses
-  27 of 49,479 rows there.
+- **Trade-off:** sequencing errors can also look like a novel site, more often on ONT than on HiFi reads (see the support
+  above). Filter novel junctions seen in one read if you need certainty. Real ONT reads do not show a gain from
+  the gene copy change: 486 of 3,000,000 reads move, and of those that minimap2 places with `MAPQ` >= 10 it prefers the
+  old place for 112 and the new one for 74. Of the moved reads, 77% now have `MAPQ` 0-3.
+- **Other outputs:** variant calls hardly change: on full HG002 Kinnex at `DP >= 4`, true SNVs 106,491 → 106,493 and false
+  ones 3,856 → 3,861. `--out-asj` has 27 rows less of 49,478 there and 50 less of 12,547 on ONT direct RNA: a few reads
+  moved between gene copies, so a SNV lost its phase partner and the rows of that gene went with it. Fusions are the
+  same; one immunoglobulin row gains reads in each set.
 
 ## v0.29.0
 
