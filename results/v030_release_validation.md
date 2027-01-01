@@ -9,6 +9,8 @@
 - **Run:** 16 threads, long-read seed `--seed 42`, GRCh38 with GENCODE v46. Timing on Intel Cascade Lake nodes, everything
   else on mixed Intel nodes. Simulation seeds are in the tables and were not used during development, except the first
   cohort (91001-91030).
+- **Release binary:** the `generic` x86-64 build of the release workflow (glibc 2.28) gave the same output as this build on
+  1M Illumina pairs, 500k Kinnex and 500k ONT direct RNA reads (12 pairs of runs), with the same CPU and wall time.
 - **Raw logs** are not in the repository.
 
 ## Verdict
@@ -208,6 +210,8 @@ Junctions in the alignments of the run time table (real reads have no known trut
 
 | Data | Tool | Annotated | Not annotated |
 | --- | --- | ---: | ---: |
+| HG002 Illumina | pulsar, new | 83,912,018 | 2,072,516 |
+| | STAR | 78,801,059 | 1,844,293 |
 | HG002 Kinnex | pulsar, new | 12,733,444 | 587,599 |
 | | minimap2 | 12,629,935 | 517,592 |
 | HG004 ONT direct RNA | pulsar, new | 5,890,557 | 94,365 |
@@ -246,7 +250,8 @@ minimap2 -t 16 -ax splice:hq -uf --secondary=no GRCh38.fa reads.fq.gz | samtools
 
 ## Not checked
 
-- The binary of the release workflow (glibc 2.28 container) and the `aarch64` build.
+- Speed of the `aarch64`, `avx2` and `avx512` builds. All four builds passed the golden gate in a trial run of
+  the release workflow.
 - AMD and ARM processors.
 - Real cohorts of patients, and tissues with C-to-U editing.
 - STAR with bcftools on HG001.
