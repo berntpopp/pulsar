@@ -27,8 +27,10 @@ use crate::long_read::{load_bench_contigs, load_mapped_gtf};
 use crate::real_data::{EvalError, align_pairs, check_exists};
 use crate::smoke::SmokeScale;
 
+/// The three ONT direct RNA files that hold `HG002` reads. GIAB's file names are swapped:
+/// "`HG002_GM24385`" is `HG004` and "`HG004_GM24143`" is `HG002` (`results/giab_ont_labels.md`).
 const HG002_ONT_FILES: [&str; 3] = [
-    "HG002_GM24385_ONT_dRNA.fastq.gz",
+    "HG004_GM24143_ONT_dRNA.fastq.gz",
     "HG002_GM26105_ONT_dRNA.fastq.gz",
     "HG002_GM27730_ONT_dRNA.fastq.gz",
 ];

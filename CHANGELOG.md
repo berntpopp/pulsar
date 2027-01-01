@@ -2,6 +2,11 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Benchmark correction:** the GIAB ONT direct RNA file labelled HG002 GM24385 holds HG004 reads. All earlier accuracy numbers for it, also those below, used the wrong truth. Against HG004, SNP F1 of v0.29.0 at `DP >= 15` is 0.662 (`minimap2 + bcftools`: 0.629), not 0.393. Alignments and calls do not change. See [`results/giab_ont_labels.md`](results/giab_ont_labels.md).
+- **H9A benchmark:** `smoke h9` now pools three files that are all HG002. `data_manifest.toml` has a new entry, `hg004_gm24143_ont_drna`, which must be downloaded for it.
+
 ## [0.29.0] — 2026-12-31
 
 - **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.

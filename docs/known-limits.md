@@ -89,15 +89,16 @@ reads, and stable identifiers for groups of near-identical genes.
 ### Accuracy on human data
 
 The [benchmark report](benchmarks/current-release.md#snp-accuracy) compares pulsar with two-step pipelines. In short, on
-full-depth HG002 data:
+full-depth HG002 data (ONT: HG004):
 
 - **PacBio Kinnex:** precision is higher and recall lower than with `minimap2 + bcftools`. At `DP >= 4`, recall is 59.8%
   against 83.9%.
 - **Illumina:** results are close to `STAR + bcftools`. RNA editing lowers precision for both at high coverage. On 1
   million pairs, `--call-preset sensitive` raises SNP recall at `DP >= 4` from 30.9% to 54.9%, and lowers precision from
   86.0% to 61.7%.
-- **ONT direct RNA:** at `DP >= 15`, SNP precision is 42.0% and recall 37.0%. On HG001, precision at `DP >= 4` is 52.6%.
-  pulsar reported 320 false indels on HG002 and 85 on HG001; in v0.26.0, indel F1 on HG002 was 0.026 at `DP >= 8`.
+- **ONT direct RNA:** at `DP >= 15`, SNP precision is 70.0% and recall 62.7% on HG004. On HG001, precision at `DP >= 4` is 52.6%.
+  Indels are rarely found: F1 is 0.036 at `DP >= 8` on HG004, with 312 false indels at `DP >= 4` and 85 on HG001.
+  GIAB labels the HG004 file as HG002 ([details](../results/giab_ont_labels.md)).
 
 Variants in genes with little or no expression (`DP < 8`) cannot be called reliably from RNA-seq alone.
 

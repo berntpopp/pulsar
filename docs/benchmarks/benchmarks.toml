@@ -5,11 +5,11 @@
 [meta]
 release = "v0.28.0"
 hardware = "16 threads on Intel Xeon Cascade Lake nodes"
-human_dataset = "GIAB HG002"
+human_dataset = "GIAB HG002 and, for ONT direct RNA, HG004"
 simulator = "pulsar-sim"
 simulator_url = "https://github.com/berntpopp/pulsar-sim"
 report_url = "docs/benchmarks/current-release.md"
-intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url}). The tables were not repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md)."
+intro = "Measured on {human_dataset} ({release}, {hardware}). Per-benchmark run details and release provenance are in the [benchmark report]({report_url}). Only the ONT SNP row was repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md)."
 
 [[speed]]
 dataset = "PacBio Kinnex (5.00M reads)"
@@ -30,7 +30,7 @@ comparator_ram = "31.8 GiB"
 comparator = "STAR + bcftools"
 
 [[speed]]
-dataset = "ONT direct RNA (7.01M reads)"
+dataset = "ONT direct RNA, HG004 (7.01M reads)"
 pulsar_time = "9m27s"
 comparator_time = "44m42s"
 speedup = "4.7×"
@@ -58,15 +58,15 @@ comparator_dp4 = "**0.494**"
 comparator = "STAR + bcftools"
 
 [[snp_accuracy]]
-dataset = "ONT direct RNA (`DP >= 15`)"
-pulsar_hi = "0.393 (42.0% / 37.0%)"
-comparator_hi = "**0.404** (38.2% / 43.0%)"
-pulsar_dp4 = "0.331"
-comparator_dp4 = "**0.355**"
+dataset = "ONT direct RNA, HG004, v0.29.0 (`DP >= 15`)"
+pulsar_hi = "**0.662** (70.0% / 62.7%)"
+comparator_hi = "0.629 (59.3% / 66.9%)"
+pulsar_dp4 = "**0.544**"
+comparator_dp4 = "0.537"
 comparator = "minimap2 + bcftools"
 
 [snp_notes]
-text = "Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`."
+text = "Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. For ONT, pulsar's `RNA_EDIT` calls are left out; `bcftools` has no such filter, and giving it one does not raise its F1. GIAB labels the ONT file HG002, but its reads are from HG004; earlier releases scored it against the wrong truth ([details](results/giab_ont_labels.md)). Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`."
 
 [simulated_intro]
 text = "Evaluated on reads and cohorts from [`{simulator}`]({simulator_url}) ({release}), a companion simulator by the same author. Bold marks the stronger score."

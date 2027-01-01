@@ -1,5 +1,7 @@
 # pulsar `v0.27.0` / `v0.28` — Comprehensive Simulation & Comparator Capability Benchmarks
 
+> **Correction (2027-01-01):** the full-depth "HG002" ONT direct RNA file on this page (GM24385) holds HG004 reads, so its accuracy scores used the wrong truth. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Evaluated pulsar Build:** `v0.27.0` (`d8b3366`, workspace `HEAD` `95348ee` with `0` lines changed under `crates/`)
 - **Simulator & Scorer:** [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim) `v0.2.9` (`0b7749a`, companion simulator and scorer by the same author)
 - **Hardware:**

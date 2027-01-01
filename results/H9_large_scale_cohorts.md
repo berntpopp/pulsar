@@ -1,5 +1,7 @@
 # H9 — Whole-Human-Genome (`GRCh38` `3.09 Gbp` + `GENCODE v46` `254K+` Transcripts) & 700-Sample Open RNA-seq Cohort Benchmark (`GIAB HG002` + `SG-NEx` + `1000G` + `Geuvadis` + `MAGE`)
 
+> **Correction (2027-01-01):** one of the three pooled "HG002" ONT direct RNA files on this page (GM24385) holds HG004 reads, so the accuracy scores mix mother and son. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 > **Status:** `historical v0.12.0 (f34e0e08808f)` — see [`SUMMARY.md`](SUMMARY.md) and [`docs/benchmarks/current-release.md`](../docs/benchmarks/current-release.md) for the current release.
 
 - **Gate Verdict:** `PASS` at this SHA only; the `H9A` SNP gate fails in the latest recorded runs, `v0.19.1` and `v0.20` (`32` TP / `10` FP = `0.762` against `>= 0.80`, [`H9A_issue346.md`](H9A_issue346.md)). Note of 2026-12-22, numbers below unchanged: thresholds were tuned on this sample, `hap.py` ran with `--engine xcmp` ([`v0.19.1_integration.md`](v0.19.1_integration.md)), and the short-read cohort had `724` samples, not `595`

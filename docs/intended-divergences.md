@@ -31,7 +31,7 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **Affected:** alignments, `--out-asj`, `--out-fusions` and `--out-phased-vcf` of all long-read presets.
 - **Annotated middle exons** are also scored without an exact 15-base match, which noisy reads often lack. Before, they
   were reported as exon skipping.
-- **Alignment ends:** an alignment no longer starts or ends in a gap (3 of 2.5 million HG002 ONT reads still do), and an end exon without an aligned base is removed
+- **Alignment ends:** an alignment no longer starts or ends in a gap (3 of 2.5 million HG004 ONT reads still do), and an end exon without an aligned base is removed
   with its junction.
 - **Clipped end exons** are searched again behind annotated introns, with gaps allowed. Noisy ends often have no exact
   15-base match, so the read lost its last exon. On 150,000 simulated ONT cDNA reads, reads without an end exon fell from
@@ -76,8 +76,9 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
 - **SNVs explained by an indel** on the same haplotype are removed.
 - **Effect on HG002 Kinnex** (5.00 million reads, `DP >= 4`): true SNVs 100,979 → 104,205, false SNVs 8,392 → 6,104, true
   indels 8,223 → 9,825, false indels 2,884 → 2,930.
-- **Effect on HG002 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.331 → 0.333 (0.332 for the same
-  number of known SNVs), with 28 more true and 20 more false SNVs.
+- **Effect on HG004 ONT direct RNA** (7.01 million reads, `DP >= 4`): SNV F1 0.540 → 0.544, with 48 more true and 5
+  more false SNVs. GIAB labels this file as HG002, and earlier versions of this page scored it against that truth
+  ([details](../results/giab_ont_labels.md)).
 
 ### Long reads: supplementary records of fusions
 
@@ -145,8 +146,8 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
   quality. Phasing still uses plain read counts, and sites are marked `RNA_EDIT` only with an editing motif or a cluster.
 - **Effect on HG001** (150,000 reads, held out, `DP >= 4`): true SNPs 226 → 545, precision 0.404 → 0.526, F1 0.134 →
   0.283, false indels 86 → 85.
-- **Effect on HG002** (7.01 million reads): F1 at `DP >= 15` 0.268 → 0.393 and at `DP >= 4` 0.205 → 0.331. Phased pairs
-  276 → 408, with a switch error of 0.25%.
+- **Effect on HG004** (7.01 million reads, labelled HG002 by GIAB): F1 at `DP >= 15` 0.424 → 0.660 and at `DP >= 4`
+  0.277 → 0.540. Phased pairs 790 → 1,217, with a switch error of 0.25%.
 
 ### Short reads: indels next to splice sites
 

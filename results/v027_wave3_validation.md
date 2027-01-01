@@ -1,5 +1,7 @@
 # pulsar `v0.27` — Wave 3 Consolidated Validation Report
 
+> **Correction (2027-01-01):** the "HG002" ONT direct RNA file GM24385 holds HG004 reads, so its accuracy scores on this page, alone and in the 75k pool, used the wrong truth. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Package:** Wave 3 `P3.4` (`validation`, [`docs/IDEAS_AND_NEXT_STEPS_v0.27.md`](../docs/IDEAS_AND_NEXT_STEPS_v0.27.md) §2 `I8` steps 5–6, §4.2 `P3.4`, §5.1)
 - **Evaluated Branch / SHA:** `wave-3` (`3f3653765e2f84809ae6826561750ef209d13ee2`, integrating Waves 0–3 packages `P0.1`–`P3.5`)
 - **Pre-Wave-3 Baseline:** `v0.26.0` (`0370efd`, `65784e3`); `v0.25.0` (`2ed7652`); Wave 2 `main` (`7e13f8c`)

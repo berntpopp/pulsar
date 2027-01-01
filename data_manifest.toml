@@ -439,6 +439,8 @@ licence = "Public Domain / CC0 1.0 (NIST GIAB Ashkenazim Trio RNA-seq)"
 doi = "10.1038/sdata.2016.25"
 citation = "Zook et al. 2016 Sci Data 3:160025 (NIST GIAB HG002 GM24385 Stanford Illumina PE RNA-seq R2, first 200k reads)"
 
+# GIAB's labels are swapped for two of these files (results/giab_ont_labels.md): "HG002_GM24385" holds HG004 reads and
+# "HG004_GM24143" holds HG002 reads. Ids and paths keep the names of the source files.
 [[files]]
 id = "hg002_gm24385_ont_drna"
 tier = "h9_large"
@@ -450,7 +452,20 @@ subsample_reads = 25000
 subsample_method = "gzip -dc | head -n 100000 | gzip -1"
 licence = "Public Domain / CC0 1.0 (NIST GIAB Mason Lab ONT Direct RNA)"
 doi = "10.1038/sdata.2016.25"
-citation = "NIST GIAB HG002 GM24385 ONT Direct RNA replicate 1 (first 25k reads)"
+citation = "NIST GIAB ONT Direct RNA, labelled HG002 GM24385 but HG004 by genotype (first 25k reads)"
+
+[[files]]
+id = "hg004_gm24143_ont_drna"
+tier = "h9_large"
+path = "h9_large/HG004_GM24143_ONT_dRNA.fastq.gz"
+url = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG004_NA24143_mother/Mason_ONT-directRNA/reads/HG004_GM24143_directRNA_ONT_Mason_20230526.fastq.gz"
+sha256 = "2f42c1d107aa13bfc3ba3cccf3be7b93ae0d4d747113f9a9c50d3fae9baaa0f0"
+size = 23335217
+subsample_reads = 25000
+subsample_method = "gzip -dc | head -n 100000 | gzip -1"
+licence = "Public Domain / CC0 1.0 (NIST GIAB Mason Lab ONT Direct RNA)"
+doi = "10.1038/sdata.2016.25"
+citation = "NIST GIAB ONT Direct RNA, labelled HG004 GM24143 but HG002 by genotype (first 25k reads)"
 
 [[files]]
 id = "hg002_gm26105_ont_drna"

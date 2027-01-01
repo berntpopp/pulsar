@@ -94,7 +94,7 @@ suites:
     short_read_pairs:
       - ["hg002_gm24385_illumina_pe_r1", "hg002_gm24385_illumina_pe_r2"]
     long_read_samples:
-      - "hg002_gm24385_ont_drna"
+      - "hg004_gm24143_ont_drna" # HG002 reads despite the label (results/giab_ont_labels.md)
       - "hg002_gm26105_ont_drna"
       - "hg002_gm27730_ont_drna"
     methods: ["pulsar", "star", "hisat2", "minimap2"]
