@@ -370,7 +370,21 @@ fn read_and_align_long(
                 }
                 aln
             };
-            alns.par_extend(chunk.par_iter().map(align));
+            let store = || {
+                for r in &chunk {
+                    if let Some(w) = spill.as_mut() {
+                        let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
+                        rec.iter()
+                            .try_for_each(|b| w.write_all(b))
+                            .map_err(spill_err)?;
+                    }
+                    reads.push(&r.seq);
+                }
+                reads.flush(false)
+            };
+            // storing is serial: one thread does it while the others align
+            let (stored, ()) = join(store, || alns.par_extend(chunk.par_iter().map(align)));
+            stored?;
             if let Some(qc) = qc_acc.as_mut() {
                 let pairs: Vec<(&[u8], &[u8])> = chunk
                     .iter()
@@ -378,16 +392,7 @@ fn read_and_align_long(
                     .collect();
                 qc.observe_chunk(&pairs);
             }
-            for r in chunk {
-                if let Some(w) = spill.as_mut() {
-                    let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
-                    rec.iter()
-                        .try_for_each(|b| w.write_all(b))
-                        .map_err(spill_err)?;
-                }
-                reads.push(&r.seq);
-            }
-            reads.flush(false)
+            Ok(())
         })?;
     }
     let spill = spill.map(|w| w.into_inner().map(RetryIo::into_inner));
