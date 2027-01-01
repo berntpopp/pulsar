@@ -389,3 +389,83 @@ fn long_read_quant_flags_and_sr_only_rejections() {
         assert!(parse_align_args(&ws(bad_sr_only)).is_err(), "{bad_sr_only}");
     }
 }
+
+/// The options named in the bodies of the parser functions `fns` of `src`.
+fn options_in(src: &'static str, fns: &[&str]) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for name in fns {
+        let start = src.find(&format!("fn {name}(")).expect(name);
+        let body = src[start..].split("\n}").next().unwrap_or_default();
+        let is_option = |s: &&str| {
+            s.starts_with("--")
+                && s[2..]
+                    .bytes()
+                    .all(|b| b == b'-' || b.is_ascii_alphanumeric())
+        };
+        let before = found.len();
+        found.extend(body.split('"').filter(is_option));
+        assert!(found.len() > before, "{name} names no option");
+    }
+    found
+}
+
+/// #426: `--help` lists every option that the parsers accept, except second names.
+#[test]
+fn help_lists_every_accepted_option() {
+    const SECOND_NAMES: [&str; 4] = ["--out", "--output", "--out-json", "--out-pcrm"];
+    let here = include_str!("align_args.rs");
+    let paths = || PATH_FLAGS.iter().flat_map(|f| f.names).copied();
+    let mut align = options_in(
+        here,
+        &[
+            "apply_shared_flag",
+            "apply_bench_flag",
+            "collect_layered_inputs",
+            "apply_calling_flag",
+            "apply_one_align_flag",
+        ],
+    );
+    align.extend(paths().chain(QUANT_FLAGS));
+    let mut bench = options_in(here, &["apply_shared_flag", "apply_bench_flag"]);
+    bench.extend(paths());
+    bench.extend(options_in(
+        include_str!("cmd_bench.rs"),
+        &["parse_bench_args"],
+    ));
+    bench.retain(|f| *f != "--out-fusions"); // `align` only
+    let screen = ["parse_screen_override_flag", "parse_splice_screen_args"];
+    for (cmd, accepted) in [
+        ("align", align),
+        ("bench", bench),
+        (
+            "index",
+            options_in(here, &["apply_shared_flag", "parse_index_args"]),
+        ),
+        (
+            "outrider",
+            options_in(
+                include_str!("cmd_outrider.rs"),
+                &["parse_outrider_flag", "parse_outrider_args"],
+            ),
+        ),
+        (
+            "smoke",
+            options_in(include_str!("main.rs"), &["parse_smoke_opts"]),
+        ),
+        (
+            "splice-screen",
+            options_in(include_str!("cmd_splice_screen.rs"), &screen),
+        ),
+    ] {
+        let usage = crate::usage_of(cmd).expect(cmd);
+        let listed: Vec<&str> = usage
+            .split(|c: char| c != '-' && !c.is_ascii_alphanumeric())
+            .collect();
+        for flag in accepted.iter().filter(|f| f.starts_with("--")) {
+            assert!(
+                listed.contains(flag) || SECOND_NAMES.contains(flag),
+                "pulsar {cmd} --help does not list {flag}"
+            );
+        }
+    }
+}

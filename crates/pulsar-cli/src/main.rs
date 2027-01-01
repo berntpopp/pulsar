@@ -195,23 +195,23 @@ const USAGE: [(&str, &str); 7] = [
     ),
     (
         "align",
-        "[--preset <sr|ont-drna|ont-cdna|hifi>] [--call-preset <balanced|sensitive|strict>] [--config <pulsar.toml>] [--set <section.key=val>]... [--min-dp <N>] [--min-alt <N>] [--min-af <F>] [--min-gq <N>] [--allow-homopolymer-indels <true|false>] [--threads <N>] [--seed <u64>] [--rg <RG>] [--primary-only] [--low-mem] [--two-pass] [--learn-single-fragment] [--library-strand <none|forward|reverse>] [--ase-overlap <best|all>] [--ase-from-calls] [--count-ambiguous <assign|drop>] [--count-multimappers <all|unique>] --fasta <ref.fa> [--index <ref.pidx>] [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--pair <r1> <r2>]... [--fq1 <r1> --fq2 <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--write-bai] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--out-fusions <out.tsv> [--fusion-min-reads <N>]]",
+        "[--preset <sr|ont-drna|ont-cdna|hifi>] [--call-preset <balanced|sensitive|strict>] [--config <pulsar.toml>] [--set <section.key=val>]... [--min-dp <N>] [--min-alt <N>] [--min-af <F>] [--min-gq <N>] [--allow-homopolymer-indels <true|false>] [--threads <N>] [--seed <u64>] [--rg <RG>] [--primary-only] [--low-mem] [--two-pass] [--learn-single-fragment] [--library-strand <none|forward|reverse>] [--ase-overlap <best|all>] [--ase-from-calls] [--count-ambiguous <assign|drop>] [--count-multimappers <all|unique>] --fasta <ref.fa> [--index <ref.pidx>] [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--pair <r1> <r2>]... [--fq1 <r1> --fq2 <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [-o <out.sam|out.bam|out.cram|out.pcrm>] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--write-bai] [--tmp-dir <dir>] [--out-fraser <out.tsv>] [--out-sj <out.tab>] [--out-counts <out.tsv> [--include-zero-genes]] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--out-fusions <out.tsv> [--fusion-min-reads <N>]]",
     ),
     (
         "smoke",
-        "<all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick (implies --no-write)] [--no-write] [--no-gate] [--allow-dirty] [--output <out.json>] [--repo-root <dir>]",
+        "<all|h1|h2|h3|h4|h5|h7|h8|h9> [--quick (implies --no-write)] [--no-write] [--no-gate] [--allow-dirty] [--threads <N>] [--seed <u64>] [--output|--json <out.json>] [--repo-root <dir>]",
     ),
     (
         "bench",
-        "--fasta <ref.fa> [--index <ref.pidx>] [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]",
+        "--fasta <ref.fa> [--index <ref.pidx>] [--gtf <genes.gtf>] [--vcf <vars.vcf>] [--vcf-sample <SM>] [--pair <r1> <r2>]... [--single <reads.fq.gz>]... [--long <reads.fq.gz>]... [--threads <N>] [--allow-dirty] [--primary-only] [--low-mem] [--out-sam <out.sam>] [--out-bam <out.bam>] [--out-cram <out.cram|out.pcrm>] [--out-fraser <out.tsv>] [--out-sj <out.tab>] [--out-counts <out.tsv>] [--out-bedgraph <out.bedgraph>] [--out-exon-counts <out.tsv>] [--out-ir <out.tsv>] [--out-dog <out.tsv>] [--out-qc <out.json>] [--out-vcf <out.vcf>] [--out-phased-vcf <out.vcf>] [--out-asj <out.tsv>] [--save-index <out.pidx>] [--json <out.json>]",
     ),
     (
         "outrider",
-        "[--config <pulsar.toml>] [--set <section.key=val>]... [--max-fdr <f>] [--min-abs-log2fc <f>] [--min-median-count <f>] [--min-samples <n>] [--latent-q <n>] [--null <nb-ae|t>] [--fdr-method <bh|by>] [--all] -o <out.tsv> <sample>=<--out-counts tsv>...",
+        "[--config <pulsar.toml>] [--set <section.key=val>]... [--max-fdr <f>] [--min-abs-log2fc <f>] [--min-median-count <f>] [--min-samples <n>] [--latent-q <n>] [--null <nb-ae|t>] [--fdr-method <bh|by>] [--all] [--allow-mixed-protocol] [--samplesheet <tsv>]... [--panel <sample>=<--out-counts tsv>]... -o <out.tsv> <sample>=<--out-counts tsv>...",
     ),
     (
         "splice-screen",
-        "[--config <pulsar.toml>] [--set <section.key=val>]... [--max-fdr <f>] [--min-delta-jaccard <f>] [--min-coverage <n>] [--paralog-ambig-frac <f>] [--min-samples <n>] [--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--gtf <genes.gtf>] [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...",
+        "[--config <pulsar.toml>] [--set <section.key=val>]... [--max-fdr <f>] [--min-delta-jaccard <f>] [--min-coverage <n>] [--paralog-ambig-frac <f>] [--min-samples <n>] [--top-k <n>] [--all] [--null <bb-ae|loo-bb>] [--latent-q <n>] [--fdr-method <bh|by>] [--gtf <genes.gtf>] [--gene-panel <bed>] [--allow-mixed-protocol] [--samplesheet <tsv>]... [--panel <sample>=<--out-fraser tsv>]... -o <out.tsv> <sample>=<--out-fraser tsv>...",
     ),
     ("ga4gh-header", "<fasta>"),
 ];

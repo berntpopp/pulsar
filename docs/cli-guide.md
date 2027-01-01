@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This guide describes pulsar v0.28.0. For installation and first examples, see the [README](../README.md).
+This guide describes pulsar v0.29.0 and the unreleased changes on `main`. For installation and first examples, see the [README](../README.md).
 
 - [`pulsar index`](#pulsar-index)
 - [`pulsar align`](#pulsar-align)
@@ -12,9 +12,7 @@ This guide describes pulsar v0.28.0. For installation and first examples, see th
 - [Files and safety checks](#files-and-safety-checks)
 - [Other commands and exit codes](#other-commands-and-exit-codes)
 
-`pulsar <command> --help` prints a short usage line. In v0.28.0 it does not list `--out-sj`, `--include-zero-genes`,
-`--tmp-dir`, `--gene-panel`, `--samplesheet`, `--allow-mixed-protocol`, or `--panel` for `outrider`. All of them work as
-described here.
+`pulsar <command> --help` prints a short usage line with all options.
 
 ## `pulsar index`
 
