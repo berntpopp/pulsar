@@ -4,8 +4,8 @@
   the calling rules differ by platform, and a run that names no platform gets the cDNA rules. The harness was not changed.
 - **Verdict:** a harness error, not a regression for `--preset ont-drna`. `H9A` now runs what
   `pulsar align --preset ont-drna` runs. The gate (precision of at least 80%) still **fails**.
-- **Protocol:** seed 42, 16 threads. "Old pool": the three registered files, one of which (GM24385) holds HG004 reads.
-  "New pool": that file replaced by GM24143, which holds HG002 reads. 3 x 25,000 reads each.
+- **Protocol:** seed 42, 16 threads. "Old pool": the three files registered up to v0.29.0, one of which (GM24385) holds HG004 reads.
+  "New pool": that file replaced by GM24143, which holds HG002 reads; it is now the registered one. 3 x 25,000 reads each.
 
 ## Bisect (`smoke h9`, true / false SNVs, precision)
 

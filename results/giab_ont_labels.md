@@ -107,7 +107,7 @@ Guppy 4.2.2) were used, with odd autosomes for choosing and even ones for confir
 | New, HG002 only | 38 / 118 | 0.244 | 0 of 6 | FAIL |
 
 Precision was 0.762 in v0.20 on the old pool. The drop is therefore not caused by the labels. `smoke h9` reads these files
-with the default ONT cDNA settings and without base qualities, not with `--preset ont-drna`. The cause was not examined.
+with the default ONT cDNA settings and without base qualities, not with `--preset ont-drna`; that is the cause, and it is fixed since ([`H9A_dRNA_preset.md`](H9A_dRNA_preset.md)).
 
 ## Commands
 

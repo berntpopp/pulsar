@@ -66,15 +66,12 @@ reads, and stable identifiers for groups of near-identical genes.
   The chosen exon is then a guess, although `MAPQ` is 60.
 - **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them if
   at least half of the cohort's reads fit both. A call is then reported at the first copy in the genome (*HYDIN2* for
-  *HYDIN*), but the event can be in either. Exons that differ, such as exon 7, stay separate. The tables of `align` list each copy, and a read that fits both counts at the
-  copy it was placed at. Unsplit reads that fit two loci are not shown separately.
+  *HYDIN*), but the event can be in either. Exons that differ, such as exon 7, stay separate. The tables of `align` list
+  each copy, and a read that fits both counts at the copy it was placed at. Unsplit reads that fit two loci are not shown
+  separately.
 - **Many isoforms and short exons:** If a gene has many isoforms with exons of about 35 bp, a read that fits a second copy
   can still get `MAPQ` 60. In simulated reads, this was the case for 0.7% of the mates of *PMS2* and for 0.3% to 0.4% of
   those of *SMN1* and *SMN2*.
-- **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them,
-  so a call names the pair of genes, not the affected copy. Exons that differ, such as exon 7, stay separate. If
-  `n_split_ambiguous` is close to `n_split`, the counts are pooled. Unsplit reads that fit two loci are not shown
-  separately.
 - **Mates with many differences:** A mate with 5 or more differences from its own gene is placed at an exact copy
   elsewhere, if there is one. A read moved next to its mate at the cost of extra edits gets `NH >= 2` and `MAPQ <= 3`,
   and cannot support a new junction.
@@ -107,13 +104,8 @@ full-depth HG002 data (ONT: HG004):
   in v0.29.0 and no longer count. Of the remaining false SNVs on HG002, 44% lie at known RNA-editing sites (REDIportal).
   On 1 million pairs with v0.29.0, `--call-preset sensitive` raised SNP recall at `DP >= 4` from 30.9% to 54.9%, and
   lowered precision from 86.0% to 61.7%.
-- **ONT direct RNA:** at `DP >= 15`, SNP precision is 42.0% and recall 37.0%. On HG001, precision at `DP >= 4` is 52.6%.
-  pulsar reported 320 false indels on HG002 and 85 on HG001; in v0.26.0, indel F1 on HG002 was 0.026 at `DP >= 8`.
-- **Illumina:** results are close to `STAR + bcftools`. RNA editing lowers precision for both at high coverage. On 1
-  million pairs, `--call-preset sensitive` raises SNP recall at `DP >= 4` from 30.9% to 54.9%, and lowers precision from
-  86.0% to 61.7%.
-- **ONT direct RNA:** at `DP >= 15`, SNP precision is 70.0% and recall 62.7% on HG004. On HG001, precision at `DP >= 4` is 52.6%.
-  Indels are rarely found: F1 is 0.036 at `DP >= 8` on HG004, with 312 false indels at `DP >= 4` and 85 on HG001.
+- **ONT direct RNA:** at `DP >= 15`, SNP precision is 70.0% and recall 62.7% on HG004. On HG001, precision at `DP >= 4` is
+  52.6%. Indels are rarely found: F1 is 0.036 at `DP >= 8` on HG004, with 312 false indels at `DP >= 4` and 85 on HG001.
   GIAB labels the HG004 file as HG002 ([details](../results/giab_ont_labels.md)).
 
 Variants in genes with little or no expression (`DP < 8`) cannot be called reliably from RNA-seq alone.

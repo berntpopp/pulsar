@@ -6,7 +6,7 @@ This page lists deliberate changes to pulsar's output between releases, and desi
 that only affect speed or memory are in the [changelog](../CHANGELOG.md).
 
 Each entry names the affected outputs, the reason, and the measured effect. `A → B` means before and after. Effects were
-measured on simulated data unless a human sample (HG001 or HG002) is named. `DP` is read depth, and F1 values for
+measured on simulated data unless a human sample (such as HG002) is named. `DP` is read depth, and F1 values for
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
@@ -29,6 +29,7 @@ junctions require exact positions.
 
 - **Affected:** one header line of `--out-vcf`, only if `--min-gq`, `--call-preset` or a config file changes the limit.
 - **Reason:** The line always said that `GQ` is below 20. It now names the limit that was used. The rows do not change.
+
 ### Short reads: read ends are no evidence for SNVs
 
 - **Affected:** SNVs, `DP`, `AD`, `GQ` and `PL` in `--out-vcf`, also at `--vcf` sites, and the allele counts of
@@ -52,12 +53,14 @@ junctions require exact positions.
   28,218.
 - **Unchanged:** allele-specific counts with a genotyped `--vcf` still use read ends. This adds no reference bias; see
   [known limits](known-limits.md#allele-specific-expression).
+
 ### Files in STAR's formats
 
 - **Affected:** nothing by default. `--out-star-counts`, `--out-star-log` and `--mapq-unique` are new and optional; the
   golden manifest only gains the three `sr_star` rows.
 - **Reason:** MultiQC and scripts for STAR look for `ReadsPerGene.out.tab`, `Log.final.out` and `MAPQ` 255. See
   [compatibility](compatibility.md).
+
 ### Near-identical genes: pooled for the cohort, not for the sample
 
 - **Affected:** `--out-fraser` (short and long reads), `splice-screen`, and allele counts in `--out-counts` of long reads.
@@ -71,6 +74,7 @@ junctions require exact positions.
 - **Trade-off:** in a single table, the reads of a gene and its copy are no longer added up. Tables of older versions still
   work, but are pooled per sample. Do not mix them with new ones, which can cause false events (`splice-screen` warns):
   run `align` again for the whole cohort.
+
 ### Golden gate: a gene with an exact copy on the other strand
 
 - **Affected:** no output. `fixtures/golden/manifest.tsv` gains two rows for a new test, written by the version before the
@@ -89,6 +93,7 @@ junctions require exact positions.
 - **Trade-off:** 473 of 3.9 million correct mates with one possible place lost `MAPQ` 60. On
   full-depth HG002, 0.5% of the records lost it, many in parent genes of processed pseudogenes, and the counts of 1,119
   genes changed. True SNVs in the GIAB regions changed from 103,337 to 103,302, false ones from 74,994 to 74,774.
+
 ### Long reads: SNV calls at low depth and editing sites
 
 - **Affected:** `--out-phased-vcf`, and the haplotypes used by `--out-asj`, of all long-read presets.
@@ -133,6 +138,7 @@ junctions require exact positions.
   tissues were not tested.
 - **Indels, speed and memory:** default indel calls stay the same, except one record each in HG002 and
   HG005. Run time and peak memory change by less than 0.5% (HG002 Kinnex, HG004 ONT dRNA).
+
 ### Long reads: junctions next to known sites, skipped exons and gene copies
 
 - **Affected:** alignments, `MAPQ`, `--out-asj`, `--out-fusions` and `--out-phased-vcf` of all long-read presets.

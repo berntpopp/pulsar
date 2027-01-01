@@ -80,6 +80,7 @@ All of these are optional and are written in the same run. Without any output op
 | Option | Reads | Content |
 | --- | --- | --- |
 | `-o <file>` | Short, long | Alignments; the extension sets the format: `.bam` or `.sam`, and for short reads `.pcrm` or `.cram` |
+| `--out-sam`, `--out-bam`, `--out-cram` | Short, long | Alignments in this format, whatever the extension; can be combined. `--out-cram` is for short reads only |
 | `--write-bai` | Short, long | Index next to the BAM file (`<out>.bam.bai`). Without this option, the index of a replaced BAM file is removed, because it no longer fits |
 | `--out-counts <tsv>` | Short, long | [Gene counts](#gene-counts), TPM, and CPM |
 | `--out-exon-counts <tsv>` | Short | Exon coverage |
@@ -363,7 +364,7 @@ pulsar refuses:
 reports 0 fusions. It also missed the BCR::ABL1 fusion in its own test reads, which `--out-fusions` finds. Use
 [`--out-fusions`](#fusions), or align with STAR for these tools.
 
-The table shows what was run with the files of v0.29.0: one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
+The table shows what was run with the files of v0.29.0 (MultiQC and the `MAPQ` filter: the version after it): one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
 46; 100,000 Kinnex reads for IsoQuant). "Works" means that the tool reads the file and gives a result. Counts and alignments
 still [differ from those of STAR](intended-divergences.md#differences-from-other-tools).
 
@@ -379,8 +380,8 @@ still [differ from those of STAR](intended-divergences.md#differences-from-other
 | STAR, as `--sjdbFileChrStartEnd` | `--out-sj` | Works |
 | Arriba 2.5.1 | BAM | **Reports 0 fusions without an error** |
 | STAR-Fusion | None | Not run; its input `Chimeric.out.junction` is not written |
-| Filters for `MAPQ` 255, such as `samtools view -q 255` | BAM | **Keep no reads**: unique reads have a `MAPQ` of up to 60 |
-| MultiQC | `--out-qc` and the other files | Finds nothing: there is no `Log.final.out` |
+| Filters for `MAPQ` 255, such as `samtools view -q 255` | BAM | Work with [`--mapq-unique 255`](#files-in-stars-formats). **Without it, they keep no reads**: unique reads have a `MAPQ` of up to 60 |
+| MultiQC | `--out-star-log`, `--out-star-counts` | [Works](#files-in-stars-formats). It finds none of pulsar's other files |
 | Salmon with alignments | BAM | Stops with an error: it needs alignments to transcripts |
 | Outrigger | BAM | Crashes on unmapped reads; `--out-sj` works with old versions of Python and pandas |
 
