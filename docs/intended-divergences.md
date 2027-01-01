@@ -10,7 +10,7 @@ measured on simulated data unless a human sample (HG001 or HG002) is named. `DP`
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
-- [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
+- [Unreleased](#unreleased) · [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
 
 ## Differences from other tools
 
@@ -28,6 +28,47 @@ junctions require exact positions.
 
 - **Affected:** no output. `fixtures/golden/manifest.tsv` gains two rows for a new test, written by the version before the
   speed changes. All other rows are unchanged.
+
+### Long reads: SNV calls at low depth and editing sites
+
+- **Affected:** `--out-phased-vcf`, and the haplotypes used by `--out-asj`, of all long-read presets.
+- **Shallow heterozygous SNVs (`hifi`):** without a linked variant they needed 6 reads, homozygous ones 5. Both now follow
+  `phasing.min_hom_depth` (the first up to 6), with the variant in half of the reads, or in 3. Possible A-to-I editing
+  still needs 6 reads.
+- **Homozygous sites with a few other reads** were missing from the file: too many such reads for `1/1`, too few for `0/1`.
+  They are now `1/1` with a low `GQ`, unless a linked variant proves a second haplotype.
+- **Editing sites with `--call-preset sensitive`:** the preset accepts links between variants from `r² >= 0.50`. Editing
+  sites reach that by chance, joined the phase set of a real variant and became `PASS`. Links to `A>G`/`T>C` sites now
+  need the default of 0.65. No default output changes through this rule.
+- **`phasing.min_hom_depth = 8` with `hifi`** was silently read as 5 and now means 8. The `hifi` default of 5 is written to
+  `<out>.config.toml`, so `config_sha256` of `hifi` runs changes. `--preset ont-cdna --set phasing.platform=hifi` now
+  needs 8 reads for `1/1`; add `--set phasing.min_hom_depth=5` for the old value.
+- **Effect on SNVs** (`hap.py`, true / false calls and F1, v0.29.0 → now). HG005 was not used to choose the
+  rules. `hifi` rows count regions that are also deep enough with `minimap2`. The HG004 reads are the GIAB file labelled
+  HG002 GM24385:
+
+  | Sample | `DP` | Default | `sensitive` |
+  | --- | ---: | --- | --- |
+  | HG002 Kinnex | >= 4 | 104,157 / 5,711, 0.752 → 106,054 / 5,926, 0.759 | 114,577 / 8,092, 0.790 → 119,057 / 8,123, 0.809 |
+  | HG002 Kinnex | >= 8 | 76,416 / 2,902, 0.898 → 76,806 / 2,987, 0.900 | 76,425 / 3,164, 0.897 → 76,758 / 2,896, 0.900 |
+  | HG002 Kinnex | >= 15 | 42,535 / 920, 0.924 → 42,877 / 961, 0.927 | 42,479 / 903, 0.923 → 42,798 / 914, 0.927 |
+  | HG001 Iso-Seq | >= 4 | 18,287 / 875, 0.735 → 18,617 / 921, 0.743 | 20,024 / 1,270, 0.772 → 20,869 / 1,368, 0.790 |
+  | HG001 Iso-Seq | >= 8 | 14,448 / 516, 0.880 → 14,517 / 536, 0.882 | 14,442 / 533, 0.879 → 14,493 / 526, 0.881 |
+  | HG001 Iso-Seq | >= 15 | 9,718 / 205, 0.904 → 9,784 / 215, 0.907 | 9,708 / 197, 0.904 → 9,756 / 205, 0.906 |
+  | HG005 MAS-seq | >= 4 | 53,964 / 2,589, 0.742 → 55,139 / 2,724, 0.751 | 60,999 / 3,884, 0.793 → 63,891 / 3,912, 0.815 |
+  | HG005 MAS-seq | >= 8 | 38,069 / 1,349, 0.904 → 38,386 / 1,409, 0.907 | 38,090 / 1,466, 0.903 → 38,358 / 1,384, 0.907 |
+  | HG005 MAS-seq | >= 15 | 23,777 / 525, 0.923 → 24,068 / 556, 0.928 | 23,748 / 537, 0.922 → 24,007 / 541, 0.927 |
+  | HG004 ONT dRNA | >= 4 | 7,777 / 3,193, 0.544 → 7,902 / 3,234, 0.550 | 7,700 / 4,743, 0.512 → 7,792 / 4,241, 0.526 |
+  | HG004 ONT dRNA | >= 8 | 6,807 / 2,843, 0.628 → 6,932 / 2,884, 0.634 | 6,727 / 4,436, 0.580 → 6,815 / 3,940, 0.598 |
+  | HG004 ONT dRNA | >= 15 | 5,176 / 2,215, 0.662 → 5,296 / 2,256, 0.670 | 5,087 / 3,649, 0.599 → 5,175 / 3,234, 0.621 |
+  | HG001 ONT cDNA | >= 4 | 11,448 / 7,695, 0.380 → 11,754 / 7,755, 0.388 | 14,336 / 8,745, 0.447 → 14,539 / 8,577, 0.453 |
+  | HG001 ONT cDNA | >= 8 | 11,207 / 7,212, 0.530 → 11,513 / 7,272, 0.540 | 11,212 / 7,088, 0.532 → 11,398 / 6,967, 0.540 |
+  | HG001 ONT cDNA | >= 15 | 8,274 / 3,562, 0.618 → 8,561 / 3,618, 0.632 | 7,499 / 3,254, 0.584 → 7,680 / 3,256, 0.594 |
+
+- **Editing rule alone**, `sensitive`, phased `A>G`/`T>C` calls (true / false): HG002 13,557 / 1,949 → 13,520 / 1,317,
+  HG001 2,475 / 93 → 2,468 / 54, HG005 6,969 / 739 → 6,960 / 486.
+- **Trade-off:** with the default preset, false calls rise by 1% to 6%, most of them at a depth of 4 to 7 with `hifi`. In a
+  simulation, APOBEC1 `C>U` editing in 3 of 5 `hifi` reads now gets `PASS`.
 
 ## v0.29.0
 

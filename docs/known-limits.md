@@ -134,6 +134,11 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 - **SNVs that create or extend a homopolymer (ONT):** Reads often lose a base in such a run. pulsar treats this as read
   error up to 5% of reads per base of the run. Heterozygous sites are recovered if the same reads link them to a phased
   variant. Others can be missed, or called `1/1` with a low `GQ`.
+- **Heterozygous SNVs without a linked variant (`hifi`):** need at least 5 reads, or 4 with `--call-preset sensitive`, and
+  the variant in half of them (3 reads from a depth of 5). Possible A-to-I editing sites need 6 reads, else they are
+  marked `RNA_EDIT`. If the strand of the gene rules out editing, the 6 reads are not needed.
+- **RNA editing and `phasing.min_edge_r2`:** links to `A>G`/`T>C` sites need `r² >= 0.65`, also if the setting is lower, as
+  with `--call-preset sensitive`. Editing sites on the same reads can still support each other and pass as phased variants.
 - **Homozygous calls need evidence:** `1/1` needs at least 5 informative reads with `hifi` and 8 with `ont-cdna`, and no
   sign of a second haplotype. Possible RNA-editing sites inside an editing motif also need 18 reads with `ont-cdna`, all
   showing the variant. Since v0.28.0, `ont-drna` uses base qualities instead of a fixed read count. In simulations with
