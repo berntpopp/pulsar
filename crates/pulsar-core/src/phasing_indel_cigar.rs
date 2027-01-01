@@ -34,6 +34,9 @@ pub(crate) struct ChromIndelScan {
     pub(crate) rev_ends: Vec<u64>,
 }
 
+/// Packed events of some reads, and their interval bounds as in [`ChromIndelScan`].
+type TaskScan = (Vec<IndelEvent>, [Vec<u64>; 4]);
+
 /// Bounded-batch per-chromosome indel scan so 5M-read runs never pin all `ReadScan`s or
 /// whole-genome singleton CIGAR indel hash maps in RAM simultaneously (`#378`, `#381`).
 pub(crate) fn scan_chrom_indels<R: ReadSeqs + ?Sized>(
@@ -43,43 +46,44 @@ pub(crate) fn scan_chrom_indels<R: ReadSeqs + ?Sized>(
     (cfg, pre_oriented): (&PhasingConfig, bool),
     min_alt: usize,
 ) -> ChromIndelScan {
-    let mut events: Vec<IndelEvent> = Vec::new();
-    let (mut starts, mut ends) = (
-        Vec::with_capacity(r_list.len()),
-        Vec::with_capacity(r_list.len()),
-    );
+    const TASK_READS: usize = 1_024;
     let track_rev = effective_platform(cfg) == LongReadPlatform::OntCdna;
-    let (mut rev_starts, mut rev_ends) = (Vec::new(), Vec::new());
     let hi_bits = (cid_us as u64) << 32;
-    for chunk in r_list.chunks(16_384) {
-        let batch: Vec<(u32, bool, ReadScan)> = chunk
-            .par_iter()
-            .map_init(Vec::new, |seq_buf, &r_u32| {
-                let r_idx = r_u32 as usize;
-                let is_rc = alignments
-                    .get(r_idx)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|a| a.is_rc);
-                let read = (reads, alignments, r_idx);
-                (
-                    r_u32,
-                    is_rc,
-                    scan_one_read_indels(chr, read, (cfg, pre_oriented), seq_buf),
-                )
-            })
-            .collect();
-        for (r_idx, is_rc, scan) in batch {
-            starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
-            ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
-            if track_rev && is_rc {
-                rev_starts.extend(scan.walked.iter().map(|&(lo, _)| hi_bits | u64::from(lo)));
-                rev_ends.extend(scan.walked.iter().map(|&(_, hi)| hi_bits | u64::from(hi)));
+    let scan_task = |seq_buf: &mut Vec<u8>, task: &[u32]| {
+        let mut out = TaskScan::default();
+        for &r in task {
+            let read = (reads, alignments, r as usize);
+            let scan = scan_one_read_indels(chr, read, (cfg, pre_oriented), seq_buf);
+            let is_rc = (alignments[r as usize].as_ref()).is_some_and(|a| a.is_rc);
+            let [starts, ends, rev_starts, rev_ends] = &mut out.1;
+            for &(lo, hi) in &scan.walked {
+                let (lo, hi) = (hi_bits | u64::from(lo), hi_bits | u64::from(hi));
+                starts.push(lo);
+                ends.push(hi);
+                if track_rev && is_rc {
+                    rev_starts.push(lo);
+                    rev_ends.push(hi);
+                }
             }
-            events.extend(
-                (scan.hits.iter()).filter_map(|(key, st)| IndelEvent::new(key, r_idx, *st)),
-            );
+            let events = (scan.hits.iter()).filter_map(|(key, st)| IndelEvent::new(key, r, *st));
+            out.0.extend(events);
+        }
+        out
+    };
+    let (mut events, mut bounds) = TaskScan::default();
+    for batch in r_list.chunks(256 * TASK_READS) {
+        let parts: Vec<TaskScan> = batch
+            .par_chunks(TASK_READS)
+            .map_init(Vec::new, scan_task)
+            .collect();
+        for (part_events, part_bounds) in parts {
+            events.extend(part_events);
+            for (all, part) in bounds.iter_mut().zip(part_bounds) {
+                all.extend(part);
+            }
         }
     }
+    let [starts, ends, rev_starts, rev_ends] = bounds;
     let chrom_id = u8::try_from(cid_us).unwrap_or(u8::MAX);
     let cands = group_indel_events(events, (chrom_id, &chr.ref_seq), min_alt);
     ChromIndelScan {
