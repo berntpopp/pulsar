@@ -213,8 +213,8 @@ pub fn snap_noisy_long_junctions<R: ReadSeqs + ?Sized>(
                     && aln.spans[j_idx + 1].start == a_pos
                     && c_don >= aln.spans[j_idx].start + 8
                     && c_acc + 8 <= aln.spans[j_idx + 1].end
-                    && !(is_canonical_splice_motif(&chr.ref_seq, d_pos, a_pos)
-                        && reads.with_oriented_seq(r_idx, aln.is_rc, seq_buf, |seq| {
+                    && (score_splice_motif_pwm(&chr.ref_seq, d_pos, a_pos, c_st) < GT_AG_SCORE
+                        || !reads.with_oriented_seq(r_idx, aln.is_rc, seq_buf, |seq| {
                             is_exact_crossing(&chr.ref_seq, seq, &aln.cigar, (j_idx, d_pos, a_pos))
                         }))
                 {
@@ -234,9 +234,11 @@ pub fn snap_noisy_long_junctions<R: ReadSeqs + ?Sized>(
         .sum()
 }
 
-/// Exact read bases on each side that keep a junction from being snapped: the snap radius, so that
-/// snapping would cost the read an indel.
+/// Exact read bases per side that keep a junction: the snap radius, so a snap would cost an indel.
 const EXACT_FLANK: usize = 10;
+
+/// Lowest [`score_splice_motif_pwm`] of `GT-AG`; of other motifs Illumina reads confirm 1 in 393.
+const GT_AG_SCORE: f32 = 8.0;
 
 /// Whether the read crosses its `k`-th junction with [`EXACT_FLANK`] exact bases on both sides.
 fn is_exact_crossing(
@@ -679,17 +681,19 @@ mod id08_tests {
         assert_eq!(run_clip(&[mk(1_200, 4_000)], 1_200), 1); // cnt=1 annotated -> rescue
     }
 
-    /// A single read that matches its own canonical junction exactly keeps it; one error near it does not.
+    /// A single read keeps its exact `GT-AG` junction; not with an error near it or on the other strand.
     #[test]
     fn exact_single_read_junction_is_not_snapped() {
-        let (idx, r) = make_chr_idx(vec![(1_000, 1_200), (4_000, 4_200)]);
-        let mut aln = mk(1_204, 4_000);
-        aln.cigar = vec![204 << 4, (2_796 << 4) | 3, 200 << 4];
-        let mut read = [&r[1_000..1_204], &r[4_000..4_200]].concat();
-        let snaps =
-            |read: &[u8]| snap_noisy_long_junctions(&idx, &[read][..], &mut [Some(aln.clone())]);
-        assert_eq!(snaps(&read), 0);
-        read[200] = if read[200] == b'A' { b'C' } else { b'A' };
-        assert_eq!(snaps(&read), 1);
+        for (motif, error, snapped) in [(b"GTAG", 0, 0), (b"GTAG", 1, 1), (b"CTAC", 0, 1)] {
+            let (mut idx, r) = make_chr_idx(vec![(1_000, 1_200), (4_000, 4_200)]);
+            idx.chroms[0].ref_seq[1_204..1_206].copy_from_slice(&motif[..2]);
+            idx.chroms[0].ref_seq[3_998..4_000].copy_from_slice(&motif[2..]);
+            let mut read = [&r[1_000..1_204], &r[4_000..4_200]].concat();
+            read[200..200 + error].fill(b'N');
+            let mut aln = mk(1_204, 4_000);
+            aln.cigar = vec![204 << 4, (2_796 << 4) | 3, 200 << 4];
+            let n = snap_noisy_long_junctions(&idx, &[read][..], &mut [Some(aln)]);
+            assert_eq!(n, snapped);
+        }
     }
 }
