@@ -95,9 +95,11 @@ full-depth HG002 data:
 
 - **PacBio Kinnex:** precision is higher and recall lower than with `minimap2 + bcftools`. At `DP >= 4`, recall is 59.8%
   against 83.9%.
-- **Illumina:** results are close to `STAR + bcftools`. RNA editing lowers precision for both at high coverage. On 1
-  million pairs, `--call-preset sensitive` raises SNP recall at `DP >= 4` from 30.9% to 54.9%, and lowers precision from
-  86.0% to 61.7%.
+- **Illumina:** results are close to `STAR + bcftools`. At `DP >= 4`, SNP precision is 61.3% on HG002 and 53.1% on HG001;
+  indel precision is only about 28% on both. Wrong bases at read ends caused 23% (HG002) and 44% (HG001) of the false SNVs
+  in v0.29.0 and no longer count. Of the remaining false SNVs on HG002, 44% lie at known RNA-editing sites (REDIportal).
+  On 1 million pairs with v0.29.0, `--call-preset sensitive` raised SNP recall at `DP >= 4` from 30.9% to 54.9%, and
+  lowered precision from 86.0% to 61.7%.
 - **ONT direct RNA:** at `DP >= 15`, SNP precision is 42.0% and recall 37.0%. On HG001, precision at `DP >= 4` is 52.6%.
   pulsar reported 320 false indels on HG002 and 85 on HG001; in v0.26.0, indel F1 on HG002 was 0.026 at `DP >= 8`.
 
@@ -111,6 +113,11 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 
 ### Short reads (`--out-vcf`)
 
+- **PCR duplicates are neither marked nor removed,** so copies of one molecule count as separate evidence. On full-depth
+  HG002, `samtools markdup` flags 68.8% of the pairs. This is an upper limit, because independent RNA molecules can look
+  the same. Removing them raises SNP precision at `DP >= 4` (v0.29.0: 55.1% to 82.0%), but loses 44% of the true SNVs.
+- **Read ends:** the outermost aligned base at each end of a read is no evidence for an SNV, so `DP` and `AD` can be lower
+  than in other tools, and SNVs covered by few reads can be missed.
 - **Indel length:** Only insertions and deletions of 1 to 15 bp are called.
 - **`FILTER=LowGQ`** marks rows with a `GQ` below `--min-gq` (default 20; 12 with `--call-preset sensitive`, 30 with
   `strict`): an alternative allele is supported, but the genotype is uncertain. This includes every indel with fewer
@@ -164,6 +171,10 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 
 ## Allele-specific expression
 
+- **Read ends count with a genotyped `--vcf`,** unlike in `--out-vcf` and `--ase-from-calls`. They are 1% (HG002) and 2%
+  (HG001) of the allele counts. Ignoring them did not change the mean share of the alternative allele (0.501 and 0.503).
+  It moved the share by 0.1 to 0.2 percentage points at SNPs between `A`/`T` and `C`/`G`, in opposite directions, and made
+  no gene significant (FDR < 0.05) in either sample.
 - **Highly variable genes:** The model allows for imbalance in many genes, but a gene with extreme technical variation can
   still give a false call. Confirm important results with replicates or DNA.
 - **Few covered genes:** With fewer than 5 genes at a depth of 5 or more, the dispersion cannot be estimated. pulsar
