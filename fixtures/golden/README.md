@@ -14,8 +14,9 @@ RNA editing sites, and splicing isoforms).
 
 `scripts/golden_data.py` builds the rest on the fly (own seeded generator, nothing
 committed): reads with two haplotypes, their VCF, a novel exon skip, intron retention
-and read-through; a two-gene genome with one fusion; and a 100-sample cohort with
-planted splicing and expression outliers, which the gate also checks by position.
+and read-through; a two-gene genome with one fusion; a gene with an exact copy on the
+other strand; and a 100-sample cohort with planted splicing and expression outliers,
+which the gate also checks by position.
 
 ## Verification & Update Policy
 Run `scripts/golden_gate.sh` locally or in CI; it builds the binary, runs every step at

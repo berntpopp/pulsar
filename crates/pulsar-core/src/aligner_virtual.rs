@@ -76,6 +76,7 @@ pub(crate) fn verify_virtual_candidate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     cand: (u32, i32, i32, u16, bool),
+    exact_only: bool,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
     let (win_id, diag, diag2, anchor_r, is_rc) = cand;
@@ -98,6 +99,9 @@ pub(crate) fn verify_virtual_candidate(
     let full_ok = on_template && cap_blocks(&win.segments, diag, (0, m)) == (0, m);
     if full_ok && is_fast_tier0_hit(err_words, total_errs, m, cfg.fast_subs_for_len(read.len)) {
         return build_ungapped(&ctx, diag, ((0, m), (0, m)), &words);
+    }
+    if exact_only {
+        return None;
     }
     let mut best: Option<MateAlignment> = None;
     let non_lq = count_range_ones(&read.hq_mask, 0, m);

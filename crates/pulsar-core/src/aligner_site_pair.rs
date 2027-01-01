@@ -410,6 +410,7 @@ mod tests {
             far_scan: false,
             pair_sites: true,
             partner_bound: (0, usize::MAX),
+            exact_only: false,
         }
     }
 

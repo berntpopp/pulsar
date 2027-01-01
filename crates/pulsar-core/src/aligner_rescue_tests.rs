@@ -45,6 +45,7 @@ fn right_junction(cfg: &AlignConfig) -> Option<(u32, u32)> {
         far_scan: false,
         pair_sites: true,
         partner_bound: (0, usize::MAX),
+        exact_only: false,
     };
     rescue_right_overhang(&ctx, 0, 62).map(|h| (h.junc.0, h.junc.1))
 }
@@ -84,6 +85,7 @@ fn make_ctx<'a>(
         far_scan: false,
         pair_sites: true,
         partner_bound: (0, usize::MAX),
+        exact_only: false,
     }
 }
 

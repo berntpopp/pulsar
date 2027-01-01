@@ -1,3 +1,4 @@
+// loc-allow: quality bins and genotype likelihoods with their tests
 //! Clean-room 2-bit base-quality storage (`FlatQualBins`) and decoupled Q-bin genotype likelihood
 //! calling for ONT direct RNA (`OntDrna`, Li 2011 + empirical `#403` error calibration).
 
@@ -76,6 +77,27 @@ pub struct FlatQualBins<'a> {
     offsets: &'a [u64],
 }
 
+/// Bins of reads with base offsets `bounds`, from the byte of the first read's first base on.
+fn pack_quals<Q: AsRef<[u8]>>(quals: &[Q], bounds: &[&[u64]]) -> Vec<u8> {
+    let at = |r: Option<&&[u64]>, i: usize| r.and_then(|b| b.get(i)).copied().unwrap_or(0);
+    let base = at(bounds.first(), 0) & !3;
+    let index = |p: u64| usize::try_from(p - base).unwrap_or(usize::MAX);
+    let mut out = vec![0u8; index(at(bounds.last(), 1)).div_ceil(4)];
+    for (qual, b) in quals.iter().zip(bounds) {
+        let (lo, hi, qual) = (index(at(Some(b), 0)), index(at(Some(b), 1)), qual.as_ref());
+        let known = qual.len() == hi - lo;
+        for (i, p) in (lo..hi).enumerate() {
+            let bin = if known {
+                phred_ascii_to_bin(qual[i])
+            } else {
+                DEFAULT_Q_BIN
+            };
+            out[p >> 2] |= bin << ((p & 3) << 1);
+        }
+    }
+    out
+}
+
 impl<'a> FlatQualBins<'a> {
     /// Allocate a zero-initialized 2-bit quality buffer matching `offsets`.
     #[must_use]
@@ -91,39 +113,30 @@ impl<'a> FlatQualBins<'a> {
     /// Build a [`FlatQualBins`] directly from per-read Phred+33 quality slices (tests).
     #[cfg(test)]
     #[must_use]
-    pub fn from_qual_slices<Q: AsRef<[u8]>>(offsets: &'a [u64], quals: &[Q]) -> Self {
+    pub fn from_qual_slices<Q: AsRef<[u8]> + Sync>(offsets: &'a [u64], quals: &[Q]) -> Self {
         let mut me = Self::new(offsets);
-        for (idx, q) in quals.iter().enumerate() {
-            me.set_read_qual(idx, q.as_ref());
-        }
+        me.set_read_quals(0, quals);
         me
     }
 
-    /// Encode Phred+33 quality bytes for `read_idx`; fills `DEFAULT_Q_BIN` if length mismatches.
-    pub fn set_read_qual(&mut self, read_idx: usize, qual: &[u8]) {
-        let (Some(&start), Some(&end)) =
-            (self.offsets.get(read_idx), self.offsets.get(read_idx + 1))
-        else {
+    /// Store the bins of consecutive reads from `first` on, each once, packed in parallel
+    /// (`DEFAULT_Q_BIN` for a read whose qualities have another length).
+    pub fn set_read_quals<Q: AsRef<[u8]> + Sync>(&mut self, first: usize, quals: &[Q]) {
+        const READS: usize = 64;
+        let Some(offsets) = self.offsets.get(first..=first + quals.len()) else {
             return;
         };
-        let len = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
-        if qual.len() == len {
-            for (i, &q_ascii) in qual.iter().enumerate() {
-                self.set_at(start + i as u64, phred_ascii_to_bin(q_ascii));
+        let packed: Vec<Vec<u8>> = quals
+            .par_chunks(READS)
+            .zip(offsets.par_windows(2).chunks(READS))
+            .map(|(quals, bounds)| pack_quals(quals, &bounds))
+            .collect();
+        for (part, start) in packed.iter().zip(offsets.iter().step_by(READS)) {
+            let at = usize::try_from(start >> 2).unwrap_or(usize::MAX);
+            // Two parts can share a byte; each leaves the bases of the other at 0.
+            for (dst, src) in self.data.iter_mut().skip(at).zip(part) {
+                *dst |= src;
             }
-        } else {
-            for i in 0..len {
-                self.set_at(start + i as u64, DEFAULT_Q_BIN);
-            }
-        }
-    }
-
-    #[inline]
-    fn set_at(&mut self, base_idx: u64, bin: u8) {
-        let byte_idx = usize::try_from(base_idx >> 2).unwrap_or(usize::MAX);
-        if let Some(slot) = self.data.get_mut(byte_idx) {
-            let shift = u32::try_from((base_idx & 3) << 1).unwrap_or(0);
-            *slot = (*slot & !(0b11 << shift)) | ((bin & 0b11) << shift);
         }
     }
 
@@ -691,5 +704,33 @@ mod tests {
         let s_lo = drna_site_scores(loq_hom, 1.4, 0.78);
         assert!(s_hi.lr_hom_vs_ref > 80.0, "got {}", s_hi.lr_hom_vs_ref);
         assert!(s_lo.lr_hom_vs_ref < 25.0, "got {}", s_lo.lr_hom_vs_ref);
+    }
+
+    /// Reads share bytes across chunk and batch borders; each keeps its own bins.
+    #[test]
+    fn quality_bins_survive_shared_bytes_and_batches() {
+        let quals: Vec<Vec<u8>> = (0..300usize)
+            .map(|r| (0..r * 7 % 23).map(|i| b"!+05I"[(r + i) % 5]).collect())
+            .collect();
+        let missing = |r: usize| r % 50 == 49;
+        let mut offsets = vec![0u64];
+        for (r, q) in quals.iter().enumerate() {
+            let len = q.len() + 3 * usize::from(missing(r));
+            offsets.push(offsets[r] + len as u64);
+        }
+        let mut bins = FlatQualBins::new(&offsets);
+        for (i, batch) in quals.chunks(131).enumerate() {
+            bins.set_read_quals(131 * i, batch);
+        }
+        for (r, q) in quals.iter().enumerate() {
+            for (i, &c) in q.iter().enumerate() {
+                let want = if missing(r) {
+                    DEFAULT_Q_BIN
+                } else {
+                    phred_ascii_to_bin(c)
+                };
+                assert_eq!(bins.get_raw(r, i), want, "read {r} base {i}");
+            }
+        }
     }
 }

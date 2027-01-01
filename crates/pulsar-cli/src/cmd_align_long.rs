@@ -411,18 +411,11 @@ fn load_qual_bins_from_spill<'a>(
     offsets: &'a [u64],
 ) -> io::Result<FlatQualBins<'a>> {
     let mut bins = FlatQualBins::new(offsets);
-    let n_reads = offsets.len().saturating_sub(1);
-    if n_reads == 0 {
-        return Ok(bins);
-    }
-    spill.rewind()?;
-    let mut r = BufReader::with_capacity(1 << 20, RetryIo::new(&mut *spill));
-    let (mut id, mut qual) = (Vec::new(), Vec::new());
-    for i in 0..n_reads {
-        next_spill_field(&mut r, &mut id)?;
-        next_spill_field(&mut r, &mut qual)?;
-        bins.set_read_qual(i, &qual);
-    }
+    for_each_spill_batch(spill, offsets.len().saturating_sub(1), |base, batch| {
+        let quals: Vec<&[u8]> = batch.iter().map(|(_, q)| q.as_slice()).collect();
+        bins.set_read_quals(base, &quals);
+        Ok(())
+    })?;
     Ok(bins)
 }
 

@@ -3,7 +3,8 @@
 `reads()` simulates reads from fixtures/golden/{reference.fa,transcripts.gtf} with everything the committed
 pulsar-sim reads lack: heterozygous SNPs on two haplotypes, an unannotated exon skip, intron retention and
 read-through past gene ends. `fusion()` builds a small genome of its own (the fixture genome is too
-repetitive for a long read to clip at a fusion) with one interchromosomal fusion. `cohort()` writes
+repetitive for a long read to clip at a fusion) with one interchromosomal fusion. `inverted_copy()` builds a
+gene with an exact copy on the other strand. `cohort()` writes
 per-sample tables with planted splicing and expression outliers. Own generator (not `random`): the bytes must not depend on the
 Python version.
 """
@@ -189,6 +190,30 @@ def fusion(out: Path) -> None:
         pairs += [pair(rng, f"{kind}:{i}", seq) for i in range(n)]
         long_reads += [long_read(rng, f"{kind}:{i}", seq) for i in range(n // 4)]
     write_reads(out, "fus", pairs, long_reads)
+
+
+def inverted_copy(out: Path) -> None:
+    """Write inv.fa, inv.gtf and inv.fq: a gene on chrI1 and its exact reverse complement on chrI2.
+
+    The junctions of the 30 bp exon are annotated in different isoforms, so a read over both is exact only after
+    the far rescue of an inexact transcript candidate, on each strand. All 75 bp reads of both strands, no errors.
+    """
+    rng = Rng(13)
+    exons = [(300, 390), (480, 510), (600, 850)]
+    bases = ["ACGT"[rng.below(4)] for _ in range(1150)]
+    for (_, end), (start, _) in zip(exons, exons[1:]):
+        bases[end : end + 6], bases[start - 6 : start] = "GTAAGT", "TTGCAG"
+    seq = "".join(bases)
+    (out / "inv.fa").write_text(f">chrI1\n{seq}\n>chrI2\n{revcomp(seq)}\n")
+    copy = [(len(seq) - e, len(seq) - s) for s, e in exons]
+    (out / "inv.gtf").write_text("".join(
+        f'{chrom}\tsim\texon\t{s + 1}\t{e}\t.\t{strand}\t.\tgene_id "{gene}"; transcript_id "{gene}.{i}";\n'
+        for gene, chrom, strand, ex in (("IA", "chrI1", "+", exons), ("IB", "chrI2", "-", copy))
+        for i in (1, 2) for s, e in ex[i - 1 : i + 1]))  # fmt: skip
+    mrna = "".join(seq[s:e] for s, e in exons)
+    tiles = [(p, mrna[p : p + 75]) for p in range(len(mrna) - 74)]
+    (out / "inv.fq").write_text("".join(
+        f"@{d}:{p}\n{r}\n+\n{'I' * 75}\n" for p, t in tiles for d, r in (("fwd", t), ("rev", revcomp(t)))))  # fmt: skip
 
 
 def cohort(out: Path) -> None:

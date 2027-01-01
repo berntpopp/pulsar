@@ -20,6 +20,10 @@ use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const OVERHANG_XDROP: i32 = 9;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent search switches of one candidate"
+)]
 pub(crate) struct CoreContext<'a> {
     pub(crate) chr: &'a IndexedChrom,
     pub(crate) read: &'a PackedRead2Bit,
@@ -36,6 +40,8 @@ pub(crate) struct CoreContext<'a> {
     pub(crate) pair_sites: bool,
     /// `(min donor, max acceptor)` a de novo overhang partner may take (`mate_partner_bound`).
     pub(crate) partner_bound: (usize, usize),
+    /// Only a placement without an edit matters ([`GenomicCand::exact_only`](crate::aligner_verify)).
+    pub(crate) exact_only: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -220,6 +226,7 @@ fn skip_denovo_overhang(
     });
     let max_edits = u8::from(!ctx.cfg.junction.exact_annot);
     best.is_some_and(|h| h.edits <= max_edits && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
+        || ctx.exact_only
         || rem < 5
         || core_len < ctx.min_denovo_core
         || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + (core_len >> 4)

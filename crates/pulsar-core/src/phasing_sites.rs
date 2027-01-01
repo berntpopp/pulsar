@@ -327,10 +327,14 @@ fn tally_hom_sites<R: ReadSeqs + ?Sized>(
                 &sites,
                 false,
             );
-            out.extend(tallies.into_iter().zip(&sites).map(|(mut tally, site)| {
-                let (rivals, slip_reads) = tally.take_rivals_with_reads(site);
-                Some((tally, rivals, slip_reads))
-            }));
+            let with_rivals = tallies
+                .into_par_iter()
+                .zip(&sites)
+                .map(|(mut tally, site)| {
+                    let (rivals, slip_reads) = tally.take_rivals_with_reads(site);
+                    Some((tally, rivals, slip_reads))
+                });
+            out.par_extend(with_rivals);
         } else {
             out.extend(on_chrom.iter().map(|_| None));
         }

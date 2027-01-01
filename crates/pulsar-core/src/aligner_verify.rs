@@ -10,6 +10,7 @@ pub(crate) use crate::aligner_mate::valid_bitmask;
 pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_mate::{boundary_diff_word, overlaps_n_run};
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
+use crate::aligner_site_pair::SITE_SLACK;
 use crate::realign::RealignTier;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::AlignedSpan;
@@ -29,6 +30,9 @@ pub(crate) struct GenomicCand {
     pub(crate) pair_sites: bool,
     /// `(min donor, max acceptor)` for de novo overhang partners (`mate_partner_bound`).
     pub(crate) partner_bound: (usize, usize),
+    /// The read already has an exact, unclipped placement: only another one matters, and no indel
+    /// and no de novo junction can be one (each costs at least an edit).
+    pub(crate) exact_only: bool,
 }
 
 impl GenomicCand {
@@ -48,6 +52,7 @@ impl GenomicCand {
             anchor2: d2.1,
             pair_sites: true,
             partner_bound: (0, usize::MAX),
+            exact_only: false,
         }
     }
 }
@@ -275,25 +280,47 @@ pub(crate) fn verify_genomic(
         far_scan,
         pair_sites: cand.pair_sites,
         partner_bound: cand.partner_bound,
+        exact_only: cand.exact_only,
     };
+    if cand.exact_only
+        && count_range_ones(
+            &err_words,
+            core.0 + SITE_SLACK,
+            core.1.saturating_sub(SITE_SLACK),
+        ) > 0
+    {
+        return None; // an overhang moves the core ends by at most `SITE_SLACK`
+    }
     let mut best = build_core_or_spliced_candidate(&ctx, core);
+    if cand.exact_only {
+        return best;
+    }
+    try_bridged_indels(&ctx, cand, core, &mut best);
+    try_full_genomic_gapped(&ctx, (total_errs, in_bounds), core, &mut best);
+    best
+}
+
+fn try_bridged_indels(
+    ctx: &CoreContext<'_>,
+    cand: GenomicCand,
+    core: (usize, usize),
+    best: &mut Option<MateAlignment>,
+) {
     if !best
         .as_ref()
         .is_some_and(|b| b.junc_cnt > 0 && b.soft_clipped == 0)
     {
         if cand.diag2 != cand.diag1 {
             let is_right = cand.anchor2 > cand.anchor1;
-            try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, is_right), core, &mut best);
+            try_bridged_indel_softclip(ctx, (cand.diag2, cand.anchor2, is_right), core, best);
         }
         if best.as_ref().is_none_or(|b| b.indel_delta == 0)
-            && (core.0 >= 11 || m.saturating_sub(core.1) >= 10)
-            && let Some(alt) = discover_local_indel_diag(chr, read, diag, core)
+            && (core.0 >= 11 || usize::from(ctx.read.len).saturating_sub(core.1) >= 10)
+            && let Some(alt) = discover_local_indel_diag(ctx.chr, ctx.read, ctx.diag, core)
         {
-            try_bridged_indel_softclip(&ctx, alt, core, &mut best);
+            try_bridged_indel_softclip(ctx, alt, core, best);
         }
     }
-    try_full_genomic_gapped(&ctx, (total_errs, in_bounds), core, &mut best);
-    best
 }
 
 #[inline]

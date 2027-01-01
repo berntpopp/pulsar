@@ -520,9 +520,15 @@ fn try_align_oriented(
     if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
         return tr;
     }
+    // Exact, unclipped placement known on this strand: worse ones are never kept. One on the other
+    // strand does not count: `far_rescue` can still turn a worse one here into an exact tie.
+    let is_exact = |b: &MateAlignment| b.edit_distance == 0 && b.soft_clipped == 0;
     let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
-        if let Some(mut c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+        let exact = tr.best.as_ref().is_some_and(is_exact);
+        if let Some(mut c) =
+            verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), exact, cfg)
+        {
             price_shift(index, read, &mut c);
             tr.observe(c, anchor, cfg);
         }
@@ -540,6 +546,8 @@ fn try_align_oriented(
         let gc = GenomicCand {
             pair_sites: !scratch.repeat_capped,
             partner_bound: mate_partner_bound(anchor, &gc, read.len, cfg),
+            // A worse candidate can still set `strong_multi_seed`, so that has to be set already.
+            exact_only: strong_multi_seed && tr.best.as_ref().is_some_and(is_exact),
             ..gc
         };
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)
