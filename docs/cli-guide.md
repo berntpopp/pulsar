@@ -85,6 +85,9 @@ All of these are optional and are written in the same run. Without any output op
 | `--out-exon-counts <tsv>` | Short | Exon coverage |
 | `--out-fraser <tsv>` | Short, long | [Splice table](#splice-tables) for `pulsar splice-screen` |
 | `--out-sj <tab>` | Short | Junctions in the format of STAR's `SJ.out.tab` |
+| `--out-star-counts <tab>` | Short | [Gene counts in the format of STAR's `ReadsPerGene.out.tab`](#files-in-stars-formats) |
+| `--out-star-log <file>` | Short | [Summary in the format of STAR's `Log.final.out`](#files-in-stars-formats) |
+| `--mapq-unique <n>` | Short | `MAPQ` of uniquely mapped reads in SAM and BAM, 4 to 255. Use `255` only for [tools that expect STAR's value](#files-in-stars-formats). Default: up to 60, by edit distance |
 | `--out-ir <tsv>` | Short | Intron retention |
 | `--out-dog <tsv>` | Short | Readthrough downstream of genes |
 | `--out-vcf <vcf>` | Short, long | SNVs and indels of 1 to 15 bp; with `--long`, the same as `--out-phased-vcf` |
@@ -94,7 +97,7 @@ All of these are optional and are written in the same run. Without any output op
 | `--out-bedgraph <bg>` | Short | Coverage of both strands combined |
 | `--out-qc <json>` | Short, long | Alignment statistics; for long reads, steps that did not run are `null` |
 
-- **GTF:** `--out-counts`, `--out-exon-counts`, `--out-ir`, and `--out-dog` need `--gtf`. For long-read counts, an
+- **GTF:** `--out-counts`, `--out-star-counts`, `--out-exon-counts`, `--out-ir`, and `--out-dog` need `--gtf`. For long-read counts, an
   index built with a GTF is enough.
 - **Long-read preset:** `--out-counts` and `--out-fraser` need an explicit long-read `--preset`. Their tables have an extra
   last column, `protocol`.
@@ -165,6 +168,27 @@ copy, such as *SMN1* and *SMN2*, and a loss looks smaller than it is. Only the c
 
 **`--out-sj`** has the nine columns of STAR's `SJ.out.tab` and can be used with `STAR --sjdbFileChrStartEnd` and IGV.
 Counts are per fragment, not per read. Junctions need an overhang of 5 bp, and non-canonical junctions need 3 fragments.
+
+### Files in STAR's formats
+
+```bash
+pulsar align ... -o s1.bam --mapq-unique 255 \
+  --out-star-counts s1.ReadsPerGene.out.tab --out-star-log s1.Log.final.out --out-sj s1.SJ.out.tab
+```
+
+- **File names:** MultiQC finds the files only if the names end in `ReadsPerGene.out.tab` and `Log.final.out`.
+- **`--out-star-counts`** lists every gene of the GTF, in the order of the GTF. The columns are: gene, unstranded, read 1 on
+  the gene's strand (`--library-strand forward`), and read 2 on the gene's strand (`reverse`). One run fills all three. A
+  fragment counts if it has one locus and overlaps exons of exactly one gene; the four `N_` rows hold all others. The
+  options under [Gene counts](#gene-counts) do not change this table.
+- **`--out-star-log`** has no time stamps and no section for chimeric reads. All unmapped reads are listed as `other`. Its
+  first line names pulsar. **Do not compare its mapping rates with those of STAR**, also not in a MultiQC report: pulsar
+  counts pairs as mapped that STAR rejects.
+- **`--mapq-unique`** replaces the `MAPQ` of every record with `NH:i:1`, so the lower values of reads with many mismatches
+  are lost. In the SAM specification, 255 means "not available", and tools may skip such reads. It changes only SAM and BAM
+  files: variant calling, counts and all other outputs of the run stay the same.
+
+[Compatibility](compatibility.md) lists what was tested, and how the numbers differ from those of STAR.
 
 ### Fusions
 

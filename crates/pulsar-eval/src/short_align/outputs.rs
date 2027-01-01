@@ -1,5 +1,6 @@
 //! What is written after the last chunk: VCF, coverage, QC, splicing records and the index.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -7,16 +8,20 @@ use pulsar_core::aligner::{AlignBatchSummary, VariantSplicedIndex};
 use pulsar_core::coverage::{
     build_disjoint_exons, format_disjoint_exon_tsv, format_region_coverage_tsv,
 };
-use pulsar_core::quant::{GeneQuantRecord, QuantTranscript, assumed_ase_rho_warning};
+use pulsar_core::quant::{
+    GeneQuantIndex, GeneQuantRecord, QuantTranscript, assumed_ase_rho_warning,
+};
 use pulsar_core::short_vcf::{
     GenotypeCall, ShortReadVcfAccumulator, ShortVcfRecord, append_short_read_vcf_rows,
     short_read_vcf_header,
 };
 use pulsar_core::splicing::{Fraser2CohortOutlier, RawSjEntry, format_sj_out_tab};
+use pulsar_core::star_files::StarTally;
 use pulsar_io::error::IoError;
 use pulsar_io::ga4gh::{
     Fraser2SpliceRecord, build_fraser2_records, extract_rg_sample, format_fraser2_tsv,
 };
+use pulsar_io::gtf::read_gtf_gene_order;
 use pulsar_io::partial_file::TextOutput;
 
 use super::CustomGenomeBenchSpec;
@@ -160,6 +165,23 @@ pub(super) fn write_sj_out(
     if let Some(sj_p) = &spec.out_sj {
         let text = format_sj_out_tab(&index.chroms, raw_sj.unwrap_or(&[]));
         write_text_file(sj_p, &text)?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_star_files(
+    spec: &CustomGenomeBenchSpec,
+    star: &StarTally,
+    quant: &GeneQuantIndex,
+) -> Result<(), EvalError> {
+    if let Some(p) = &spec.out_star_counts {
+        // A pipe was drained when the annotation was read; its genes stay in genome order.
+        let gtf = spec.gtf.as_deref().filter(|g| g.is_file());
+        let order = gtf.map_or_else(|| Ok(BTreeMap::new()), read_gtf_gene_order)?;
+        write_text_file(p, &star.format_reads_per_gene(quant, &order))?;
+    }
+    if let Some(p) = &spec.out_star_log {
+        write_text_file(p, &star.format_log())?;
     }
     Ok(())
 }

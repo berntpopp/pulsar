@@ -16,8 +16,9 @@ junctions require exact positions.
 
 | Tool | Difference in pulsar |
 | --- | --- |
-| `STAR` | Uniquely mapped reads get a Phred-scaled `MAPQ` of up to 60, not 255. Ties are resolved by score, then by distance to a uniquely placed mate within 3 kb, then by coordinate. A mate near only one copy makes the read unique |
+| `STAR` | Uniquely mapped reads get a Phred-scaled `MAPQ` of up to 60, not 255 (`--mapq-unique 255` writes STAR's value). Ties are resolved by score, then by distance to a uniquely placed mate within 3 kb, then by coordinate. A mate near only one copy makes the read unique |
 | `STAR` | `--out-sj` counts fragments, not reads. It needs a 5 bp overhang, and 3 fragments for non-canonical junctions. Annotated junctions use the strand from the GTF, so 176 of 286,620 shared junctions differ in strand on HG002 |
+| `STAR` | `--out-star-counts` and `--out-star-log` use STAR's formats, but count pulsar's alignments. See [compatibility](compatibility.md) |
 | `minimap2` | Long-read alignment uses the SNP alleles from `--vcf`, and variants are called and phased in the same run |
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
@@ -51,6 +52,12 @@ junctions require exact positions.
   28,218.
 - **Unchanged:** allele-specific counts with a genotyped `--vcf` still use read ends. This adds no reference bias; see
   [known limits](known-limits.md#allele-specific-expression).
+### Files in STAR's formats
+
+- **Affected:** nothing by default. `--out-star-counts`, `--out-star-log` and `--mapq-unique` are new and optional; the
+  golden manifest only gains the three `sr_star` rows.
+- **Reason:** MultiQC and scripts for STAR look for `ReadsPerGene.out.tab`, `Log.final.out` and `MAPQ` 255. See
+  [compatibility](compatibility.md).
 
 ## v0.29.0
 

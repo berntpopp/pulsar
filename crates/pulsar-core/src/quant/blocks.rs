@@ -24,6 +24,12 @@ impl GeneQuantIndex {
     /// [`Self::drop_ambiguous`] when exons of two or more genes do (featureCounts' rule).
     #[must_use]
     pub fn lookup_blocks_gene(&self, loc: &FragmentLocus, blocks: &[(u32, u32)]) -> Option<u32> {
+        let (gene, ambiguous) = self.best_blocks_gene(loc, blocks);
+        gene.filter(|_| !self.drop_ambiguous || !ambiguous)
+    }
+
+    /// The gene with the largest overlap, and whether exons of two or more genes overlap `blocks`.
+    fn best_blocks_gene(&self, loc: &FragmentLocus, blocks: &[(u32, u32)]) -> (Option<u32>, bool) {
         debug_assert!(blocks.windows(2).all(|w| w[0].1 <= w[1].0), "{blocks:?}");
         let (mut seen, mut n_seen) = ([u32::MAX; 16], 0usize);
         let (mut best, mut first, mut amb) = (None, None::<u32>, false);
@@ -47,17 +53,26 @@ impl GeneQuantIndex {
                 }
             }
         }
-        best.filter(|_| !self.drop_ambiguous || !amb)
-            .map(|(.., Reverse(g_idx))| g_idx)
+        (best.map(|(.., Reverse(g_idx))| g_idx), amb)
     }
 
-    /// [`Self::lookup_blocks_gene`] over the union of the merged mates' aligned blocks, so bases
-    /// both mates cover count once.
+    /// [`Self::lookup_blocks_gene`] for the merged mates.
     pub(crate) fn lookup_mates_gene(
         &self,
         loc: &FragmentLocus,
         mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     ) -> Option<u32> {
+        let (gene, ambiguous) = self.best_mates_gene(loc, mates);
+        gene.filter(|_| !self.drop_ambiguous || !ambiguous)
+    }
+
+    /// [`Self::best_blocks_gene`] over the union of the merged mates' aligned blocks, so bases
+    /// both mates cover count once.
+    pub(crate) fn best_mates_gene(
+        &self,
+        loc: &FragmentLocus,
+        mates: (Option<&MateAlignment>, Option<&MateAlignment>),
+    ) -> (Option<u32>, bool) {
         let mut blocks = [(0u32, 0u32); 2 * MAX_MATE_SPANS];
         let mut n = 0;
         for sp in [mates.0, mates.1]
@@ -77,7 +92,7 @@ impl GeneQuantIndex {
                 (blocks[m], m) = (blocks[i], m + 1);
             }
         }
-        self.lookup_blocks_gene(loc, &blocks[..m])
+        self.best_blocks_gene(loc, &blocks[..m])
     }
 
     /// Fold fragments with already-assigned genes into `acc`: integer sums, so any chunking gives

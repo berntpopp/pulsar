@@ -1,5 +1,7 @@
 //! GTF (`exon` feature) parser extracting spliced transcript models and annotated introns.
 
+use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::path::Path;
 
 use pulsar_core::quant::QuantTranscript;
@@ -106,6 +108,30 @@ pub fn read_gtf_transcripts(path: &Path) -> Result<Vec<TranscriptModel>, IoError
         });
     }
     Ok(transcripts)
+}
+
+/// Gene ids ranked by their first `exon` row, the order of STAR's gene table.
+///
+/// # Errors
+/// Returns [`IoError`] on file I/O failure.
+pub fn read_gtf_gene_order(path: &Path) -> Result<BTreeMap<String, usize>, IoError> {
+    let mut order = BTreeMap::new();
+    for line in BufRead::lines(open_maybe_gzip(path)?) {
+        let line = line.map_err(|source| IoError::File {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut c = line.splitn(9, '\t').skip(2);
+        if let (Some("exon"), Some(attrs)) = (c.next(), c.nth(5))
+            && let Some(id) = ["gene_id", "transcript_id"]
+                .iter()
+                .find_map(|k| extract_gtf_attr(attrs, k))
+            && !order.contains_key(id)
+        {
+            order.insert(id.to_owned(), order.len());
+        }
+    }
+    Ok(order)
 }
 
 /// Add an `exon` row to `by_tx`; other features are ignored. `None` if the row is unusable.

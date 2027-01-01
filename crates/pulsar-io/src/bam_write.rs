@@ -15,7 +15,7 @@ use crate::bam_min::bad_bam;
 use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
-use crate::ga4gh::{extract_rg_id, format_sam_header_with_rg_and_cl};
+use crate::ga4gh::{RecordStyle, format_sam_header_with_rg_and_cl};
 use crate::retry_io::RetryIo;
 
 /// The two mates of one fragment (`None` = unmapped).
@@ -88,7 +88,7 @@ pub fn compress_bgzf_block(uncompressed: &[u8]) -> io::Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct StreamingBamWriter<W: Write> {
     wtr: W,
-    rg_id: Option<String>,
+    pub(crate) style: RecordStyle,
     bytes_written: u64,
 }
 
@@ -125,7 +125,7 @@ impl<W: Write> StreamingBamWriter<W> {
         let bytes_written = write_bam_header_counted(&mut wtr, contigs, rg_and_cl)?;
         Ok(Self {
             wtr,
-            rg_id: rg_and_cl.0.and_then(extract_rg_id),
+            style: RecordStyle::new(rg_and_cl.0, None),
             bytes_written,
         })
     }
@@ -149,10 +149,10 @@ impl<W: Write> StreamingBamWriter<W> {
         let want_bai = bai.is_some();
         let records = chunk_records(pairs, mates);
         for sup in records.chunks(4_096 * 32) {
-            let rg_id = self.rg_id.as_deref();
+            let style = &self.style;
             let packed = sup
                 .par_chunks(4_096)
-                .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id, want_bai))
+                .map(|c| encode_and_compress_record_chunk(c, pairs, mates, style, want_bai))
                 .collect::<io::Result<Vec<_>>>()?;
             for (blocks, spans) in packed {
                 let base = self.bytes_written;
@@ -211,13 +211,13 @@ pub fn write_bam_records_chunk<W: Write>(
     wtr: &mut W,
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    rg_id: Option<&str>,
+    style: &RecordStyle,
 ) -> io::Result<()> {
     let records = chunk_records(pairs, mates);
     for sup in records.chunks(4_096 * 32) {
         for (b, _) in sup
             .par_chunks(4_096)
-            .map(|c| encode_and_compress_record_chunk(c, pairs, mates, rg_id, false))
+            .map(|c| encode_and_compress_record_chunk(c, pairs, mates, style, false))
             .collect::<io::Result<Vec<_>>>()?
         {
             wtr.write_all(&b)?;
@@ -324,14 +324,14 @@ fn encode_and_compress_record_chunk(
     rec_chunk: &[(usize, bool)],
     pairs: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    rg_id: Option<&str>,
+    style: &RecordStyle,
     want_bai: bool,
 ) -> io::Result<(Vec<u8>, Vec<RecSpan>)> {
     let mut packer = BgzfPacker::new(want_bai);
     let mut scratch = BamScratch::default();
     for &(i, is_r2) in rec_chunk {
         scratch.rec.clear();
-        encode_bam_record(&mut scratch, (pairs, mates), (i, is_r2), rg_id);
+        encode_bam_record(&mut scratch, (pairs, mates), (i, is_r2), style);
         packer.push(&scratch.rec)?;
     }
     packer.finish_indexed()
@@ -342,7 +342,7 @@ pub(crate) fn encode_bam_record(
     scratch: &mut BamScratch,
     (pairs, mates): (&[FastqPair], &[MatePair]),
     (i, is_r2): (usize, bool),
-    rg_id: Option<&str>,
+    style: &RecordStyle,
 ) {
     let (p, (m1, m2)) = (&pairs[i], &mates[i]);
     let (s1, s2) = crate::ga4gh::long_mate_seqs(p);
@@ -352,7 +352,7 @@ pub(crate) fn encode_bam_record(
         ((&p.r1, s1, p.q1.as_slice()), (m1.as_ref(), m2.as_ref()))
     };
     let role = (!p.r2.is_unpaired() || m2.is_some()).then_some(!is_r2);
-    append_bam_mate_record(scratch, (&p.id, role, rg_id), rq, pair);
+    append_bam_mate_record(scratch, (&p.id, role, style), rq, pair);
 }
 
 /// Packs one record group into BGZF blocks: a block closes before the record that would push it
@@ -418,7 +418,7 @@ pub(crate) fn flush_bgzf_blocks(out: &mut Vec<u8>, raw: &[u8]) -> io::Result<()>
 
 fn append_bam_mate_record(
     scratch: &mut BamScratch,
-    (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
+    (qname, mate_role, style): (&str, Option<bool>, &RecordStyle),
     (read, raw, raw_qual): (&PackedRead2Bit, Option<&[u8]>, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
 ) {
@@ -429,7 +429,7 @@ fn append_bam_mate_record(
     let l_seq = u32::try_from(r_len).unwrap_or(0);
     let hdr_words = compute_bam_core_fields(
         (this_mate, other_mate),
-        mate_role,
+        (mate_role, style),
         l_rn,
         l_seq,
         &mut scratch.cigar,
@@ -440,7 +440,7 @@ fn append_bam_mate_record(
     if let Some(m) = this_mate {
         append_bam_aux_tags(&mut scratch.aux, m);
     }
-    if let Some(id) = rg_id.filter(|s| !s.is_empty()) {
+    if let Some(id) = style.rg_id.as_ref().filter(|s| !s.is_empty()) {
         scratch.aux.extend_from_slice(b"RGZ");
         scratch.aux.extend_from_slice(id.as_bytes());
         scratch.aux.push(0);
@@ -464,7 +464,7 @@ fn append_bam_mate_record(
 
 fn compute_bam_core_fields(
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
-    mate_role: Option<bool>,
+    (mate_role, style): (Option<bool>, &RecordStyle),
     l_rn: u8,
     read_len: u32,
     cigar: &mut Vec<u32>,
@@ -497,7 +497,7 @@ fn compute_bam_core_fields(
         });
         let b = bam_reg2bin(m.start_pos(), m.end_pos().max(m.start_pos() + 1));
         crate::ga4gh::encode_mate_cigar_ops_into(m, read_len, cigar);
-        (r, p, m.mapq(), b, tl)
+        (r, p, style.mapq(m), b, tl)
     } else {
         flag |= 0x0004;
         let b = u32::try_from(next_pos).map_or(4680, |p| bam_reg2bin(p, p + 1));

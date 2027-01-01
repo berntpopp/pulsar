@@ -299,6 +299,35 @@ fn out_sj_is_short_read_only_and_checked_for_collisions() {
 }
 
 #[test]
+fn star_options_are_short_read_only_and_checked() {
+    let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let sr = "--fasta r.fa --single 1.fq";
+    let ok = parse_align_args(&ws(&format!("{sr} --mapq-unique 255 -o x.bam"))).expect("bam");
+    assert_eq!(ok.run_spec().mapq_unique, Some(255));
+    let stdout = parse_align_args(&ws(&format!("{sr} --mapq-unique 4"))).expect("stdout");
+    assert_eq!(stdout.mapq_unique, Some(4));
+    for (bad, why) in [
+        ("--mapq-unique 3", "from 4 to 255"),
+        ("--mapq-unique 256", "from 4 to 255"),
+        ("--mapq-unique 255 -o x.pcrm", "SAM or BAM"),
+        ("--out-star-counts x.tab", "requires --gtf"),
+        ("--out-star-log x --out-star-counts x --gtf g", "--out-star"),
+    ] {
+        let err = parse_align_args(&ws(&format!("{sr} {bad}"))).expect_err(bad);
+        assert!(err.contains(why), "{bad}: {err}");
+    }
+    for short in [
+        "--mapq-unique 255",
+        "--out-star-log l",
+        "--out-star-counts c",
+    ] {
+        let long = format!("--fasta r.fa --gtf g --long l.fq {short}");
+        let err = parse_align_args(&ws(&long)).expect_err(short);
+        assert!(err.contains("short reads"), "{err}");
+    }
+}
+
+#[test]
 fn include_zero_genes_defaults_false_and_preserves_default_toml() {
     let ws = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let def = parse_align_args(&ws("--fasta r.fa --single 1.fq -t 1")).expect("def");

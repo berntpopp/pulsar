@@ -20,7 +20,7 @@ use pulsar_io::cram::{
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::fastq::{FastqPair, read_fastq_pairs};
 use pulsar_io::ga4gh::{
-    append_paired_sam_records_with_rg, build_mate_cigar, extract_rg_id,
+    RecordStyle, append_paired_sam_records_with_style, build_mate_cigar, extract_rg_id,
     format_sam_header_with_rg_and_cl,
 };
 use pulsar_io::gtf::read_gtf_transcripts;
@@ -496,12 +496,12 @@ fn verify_sam_header_rg_and_cl(pair: &FastqPair) {
     assert_eq!(extract_rg_id(rg).as_deref(), Some("rg01"));
     let mates = build_test_mate_alignments();
     let mut sam_out = String::new();
-    append_paired_sam_records_with_rg(
+    append_paired_sam_records_with_style(
         &mut sam_out,
         pair,
         (mates[1].0.as_ref(), mates[1].1.as_ref()),
         &["chr1"],
-        Some("rg01"),
+        &RecordStyle::new(Some("ID:rg01"), None),
     );
     assert_eq!(sam_out.matches("\tRG:Z:rg01").count(), 2);
 }
