@@ -10,6 +10,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 - **VCF header (OUTPUT-CHANGING):** the `LowGQ` line of `--out-vcf` names the limit of the run instead of always 20. Files written with the default limit do not change.
 - **Help:** `--help` lists every option of each command, among them `--out-sj`, `--tmp-dir`, `--gene-panel` and `--samplesheet` (`#426`).
 - **Short-read SNVs (OUTPUT-CHANGING):** the outermost aligned base at each end of a read no longer counts as evidence. At `DP >= 4`, false SNVs fall by `23%` on HG002 and `44%` on held-out HG001. The cost is `0.7%` and `1.3%` of the true SNVs, and a slightly lower `DP` and `AD`, also at `--vcf` sites and with `--ase-from-calls`. See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
+- **Faster BAM output:** the sorted parts of a BAM are merged on all threads, and unmapped records are kept uncompressed on disk. Wall time on full HG002: `1016 s -> 937 s` (Illumina, 107M pairs) and `402 s -> 387 s` (ONT direct RNA, 7M reads). Same output; unmapped `2×150` pairs need about three times the temporary disk space (`0.64 GB` per million pairs).
 
 ## [0.29.0] — 2026-12-31
 
