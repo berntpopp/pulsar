@@ -2,6 +2,10 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Faster BAM output:** the sorted parts of a BAM are merged on all threads, and unmapped records are kept uncompressed on disk. Same output; unmapped `2×150` pairs need about three times the temporary disk space (`0.64 GB` per million pairs).
+
 ## [0.29.0] — 2026-12-31
 
 - **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.

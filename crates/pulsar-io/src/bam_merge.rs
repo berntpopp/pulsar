@@ -2,8 +2,6 @@
 //! inflate in parallel on the caller's Rayon pool (zero extra OS threads) and each batch of groups
 //! is encoded while the next is merged; order and grouping are those of the in-memory writers.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
@@ -84,6 +82,9 @@ impl Group {
     }
 }
 
+/// A record's place in the output order: runs with equal keys follow run order.
+type Ref = (RunKey, usize, usize); // (key, run, index in the run's buffer)
+
 /// Buffered records of one run, topped up in parallel on the caller's Rayon pool.
 #[derive(Default)]
 struct RunBatch {
@@ -104,10 +105,8 @@ struct MergeTimers {
     runs: usize,
     waves: u64,
     open_ns: u64,
-    pre_refill_ns: u64,
+    refill_ns: u64,
     fill_groups_ns: u64,
-    serial_refill_ns: u64,
-    serial_refill_calls: u64,
     encode_write_ns: u64,
     merge_stall_ns: u64,
     total_ns: u64,
@@ -122,18 +121,16 @@ impl MergeTimers {
         }
     }
 
-    fn record_wave(&mut self, pre_ns: u64, fill_ns: u64, right_ns: u64) {
+    fn record_wave(&mut self, fill_ns: u64, right_ns: u64) {
         if !self.enabled {
             return;
         }
         self.waves += 1;
-        self.pre_refill_ns = self.pre_refill_ns.saturating_add(pre_ns);
         self.fill_groups_ns = self.fill_groups_ns.saturating_add(fill_ns);
         self.encode_write_ns = self.encode_write_ns.saturating_add(right_ns);
-        let left_ns = pre_ns.saturating_add(fill_ns);
         self.merge_stall_ns = self
             .merge_stall_ns
-            .saturating_add(left_ns.saturating_sub(right_ns));
+            .saturating_add(fill_ns.saturating_sub(right_ns));
     }
 
     #[expect(
@@ -151,16 +148,13 @@ impl MergeTimers {
         let ms = |ns: u64| ns as f64 / 1e6;
         eprintln!(
             "[stage-timer] bam_merge runs={} waves={} total_ms={:.3} open_ms={:.3} \
-             pre_refill_ms={:.3} fill_groups_ms={:.3} serial_refill_ms={:.3} \
-             serial_refill_calls={} encode_write_ms={:.3} merge_stall_ms={:.3}",
+             fill_groups_ms={:.3} refill_ms={:.3} encode_write_ms={:.3} merge_stall_ms={:.3}",
             self.runs,
             self.waves,
             ms(self.total_ns),
             ms(self.open_ns),
-            ms(self.pre_refill_ns),
             ms(self.fill_groups_ns),
-            ms(self.serial_refill_ns),
-            self.serial_refill_calls,
+            ms(self.refill_ns),
             ms(self.encode_write_ns),
             ms(self.merge_stall_ns),
         );
@@ -197,25 +191,6 @@ impl<'a> RunCursor<'a> {
         self.i >= self.batch.keys.len()
     }
 
-    fn remaining_bytes(&self) -> usize {
-        if self.is_empty() {
-            return 0;
-        }
-        let consumed = self
-            .i
-            .checked_sub(1)
-            .and_then(|j| self.batch.recs.ends.get(j).copied())
-            .unwrap_or(0);
-        self.batch.recs.bytes.len().saturating_sub(consumed)
-    }
-
-    fn needs_refill(&self, budget: BatchBudget) -> bool {
-        self.reader.is_some()
-            && (self.is_empty()
-                || (self.batch.keys.len().saturating_sub(self.i) < (budget.max_recs >> 1)
-                    && self.remaining_bytes() < (budget.max_bytes >> 1)))
-    }
-
     fn compact(&mut self) {
         if self.i == 0 {
             return;
@@ -243,9 +218,17 @@ impl<'a> RunCursor<'a> {
         self.i = 0;
     }
 
+    /// Top up once half the buffer is used: if a few dense runs set the pace, moving the rest of
+    /// every other buffer forward in each round would cost more than the merge itself.
     fn fill_more(&mut self, budget: BatchBudget) -> io::Result<()> {
+        if self.i < self.batch.keys.len().div_ceil(2) {
+            return Ok(());
+        }
         self.compact();
         let Some(r) = self.reader.as_mut() else {
+            if self.is_empty() {
+                self.release_exhausted();
+            }
             return Ok(());
         };
         while self.batch.keys.is_empty()
@@ -271,15 +254,18 @@ impl<'a> RunCursor<'a> {
         Ok(())
     }
 
-    fn head(&self) -> Option<(RunKey, &[u8])> {
-        let (b, i) = (&self.batch, self.i);
-        let start = i
-            .checked_sub(1)
-            .map_or(Some(0), |j| b.recs.ends.get(j).copied())?;
-        Some((
-            *b.keys.get(i)?,
-            b.recs.bytes.get(start..*b.recs.ends.get(i)?)?,
-        ))
+    /// Index after the last buffered record that sorts at or before `bound` (`None`: take all).
+    fn ready_end(&self, run: usize, bound: Option<(RunKey, usize)>) -> usize {
+        let n = self.batch.keys.len();
+        bound.map_or(n, |b| {
+            self.i + self.batch.keys[self.i..].partition_point(|&key| (key, run) <= b)
+        })
+    }
+
+    fn record(&self, i: usize) -> &[u8] {
+        let ends = &self.batch.recs.ends;
+        let start = i.checked_sub(1).map_or(0, |j| ends[j]);
+        &self.batch.recs.bytes[start..ends[i]]
     }
 
     fn release_exhausted(&mut self) {
@@ -329,23 +315,16 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
     if let Some(t) = t_total {
         timers.open_ns = elapsed_ns(t);
     }
-    let mut heap: BinaryHeap<_> = (cursors.iter().enumerate())
-        .filter_map(|(k, c)| c.head().map(|(key, _)| Reverse((key, k))))
-        .collect();
+    let mut partial = Group::default();
     let (mut pending, mut compressed): (_, Vec<T>) = (Vec::new(), Vec::new());
     let timed = timers.enabled;
     loop {
-        let budget = batch_budget(n_groups, group_size, count_live(&cursors));
-        let ((batch, pre_ns, fill_ns), ((blocks, written), right_ns)) = rayon::join(
+        let ((batch, fill_ns), ((blocks, written), right_ns)) = rayon::join(
             || {
                 let t0 = timed.then(Instant::now);
-                let pre = refill_low_cursors(&mut cursors, budget);
-                let pre_ns = t0.map_or(0, elapsed_ns);
-                let t1 = timed.then(Instant::now);
-                let groups = pre.and_then(|()| {
-                    fill_groups(&mut heap, &mut cursors, (n_groups, group_size), &mut timers)
-                });
-                (groups, pre_ns, t1.map_or(0, elapsed_ns))
+                let shape = (n_groups, group_size);
+                let groups = fill_groups(&mut cursors, &mut partial, shape, &mut timers);
+                (groups, t0.map_or(0, elapsed_ns))
             },
             || {
                 let t0 = timed.then(Instant::now);
@@ -356,7 +335,7 @@ pub(crate) fn merge_runs_typed<T: Send + Sync>(
                 (res, t0.map_or(0, elapsed_ns))
             },
         );
-        timers.record_wave(pre_ns, fill_ns, right_ns);
+        timers.record_wave(fill_ns, right_ns);
         written?;
         compressed = blocks?;
         pending = batch?;
@@ -375,58 +354,83 @@ fn count_live(cursors: &[RunCursor<'_>]) -> usize {
     cursors.iter().filter(|c| c.reader.is_some()).count()
 }
 
-/// Top up every run cursor below its low-water mark in parallel on the caller's Rayon pool.
-fn refill_low_cursors(cursors: &mut [RunCursor<'_>], budget: BatchBudget) -> io::Result<()> {
-    cursors
-        .par_iter_mut()
-        .filter(|c| c.needs_refill(budget))
-        .try_for_each(|c| c.fill_more(budget))
-}
-
-/// Pop records in key order into up to `n_groups` full groups (fewer, plus the partial last group,
-/// once the runs are exhausted). When any cursor empties mid-wave, all low cursors refill in
-/// parallel on the existing Rayon pool (zero extra threads).
+/// The next `n_groups` or more full groups (fewer, plus the last partial one, once the runs are
+/// exhausted). Each round tops up every run, then sorts and copies, in parallel, all records up to
+/// the smallest last buffered key of an unfinished run: nothing still on disk sorts before those.
+/// `partial` carries an incomplete group to the next round.
 fn fill_groups(
-    heap: &mut BinaryHeap<Reverse<(RunKey, usize)>>,
     cursors: &mut [RunCursor<'_>],
+    partial: &mut Group,
     (n_groups, group_size): (usize, usize),
     timers: &mut MergeTimers,
 ) -> io::Result<Vec<Group>> {
-    let (mut groups, mut cur) = (Vec::with_capacity(n_groups), Group::default());
-    let mut live_runs = count_live(cursors);
-    while groups.len() < n_groups
-        && let Some(Reverse((_, k))) = heap.pop()
-    {
-        if let Some((_, rec)) = cursors[k].head() {
-            cur.bytes.extend_from_slice(rec);
-            cur.ends.push(cur.bytes.len());
-        }
-        cursors[k].i += 1;
-        if cursors[k].is_empty() {
-            if cursors[k].reader.is_some() {
-                let budget = batch_budget(n_groups, group_size, live_runs);
-                let t0 = timers.enabled.then(Instant::now);
-                refill_low_cursors(cursors, budget)?;
-                if let Some(t) = t0 {
-                    timers.serial_refill_ns = timers.serial_refill_ns.saturating_add(elapsed_ns(t));
-                    timers.serial_refill_calls += 1;
-                }
-                live_runs = count_live(cursors);
-            } else {
-                cursors[k].release_exhausted();
+    let mut groups = Vec::with_capacity(n_groups);
+    while groups.len() < n_groups {
+        let t0 = timers.enabled.then(Instant::now);
+        let budget = batch_budget(n_groups, group_size, count_live(cursors));
+        cursors
+            .par_iter_mut()
+            .try_for_each(|c| c.fill_more(budget))?;
+        timers.refill_ns += t0.map_or(0, elapsed_ns);
+        let bound = (cursors.iter().enumerate())
+            .filter(|(_, c)| c.reader.is_some())
+            .filter_map(|(k, c)| Some((*c.batch.keys.last()?, k)))
+            .min();
+        let mut order: Vec<Ref> = (cursors.par_iter().enumerate())
+            .flat_map_iter(|(k, c)| {
+                (c.i..c.ready_end(k, bound)).map(move |i| (c.batch.keys[i], k, i))
+            })
+            .collect();
+        if order.is_empty() {
+            if bound.is_some() {
+                // Damaged keys can sort below every ready record before the member's CRC is read.
+                return Err(io::Error::other(
+                    "sort scratch file is damaged: keys out of order",
+                ));
             }
+            if !partial.ends.is_empty() {
+                groups.push(std::mem::take(partial));
+            }
+            break;
         }
-        if let Some((key, _)) = cursors[k].head() {
-            heap.push(Reverse((key, k)));
-        }
-        if cur.ends.len() == group_size {
-            groups.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.ends.is_empty() {
-        groups.push(cur);
+        order.par_sort_unstable();
+        append_groups(&mut groups, partial, (cursors, &order), group_size);
+        cursors
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(k, c)| c.i = c.ready_end(k, bound));
     }
     Ok(groups)
+}
+
+/// Copy the records of `order` into `partial` until it is full, then into further groups in
+/// parallel; an incomplete last group becomes the new `partial`.
+fn append_groups(
+    groups: &mut Vec<Group>,
+    partial: &mut Group,
+    (cursors, order): (&[RunCursor<'_>], &[Ref]),
+    group_size: usize,
+) {
+    let copy = |g: &mut Group, refs: &[Ref]| {
+        for &(_, k, i) in refs {
+            g.bytes.extend_from_slice(cursors[k].record(i));
+            g.ends.push(g.bytes.len());
+        }
+    };
+    let (head, rest) = order.split_at(order.len().min(group_size - partial.ends.len()));
+    copy(partial, head);
+    if partial.ends.len() < group_size {
+        return;
+    }
+    groups.push(std::mem::take(partial));
+    groups.par_extend(rest.par_chunks(group_size).map(|refs| {
+        let mut g = Group::default();
+        copy(&mut g, refs);
+        g
+    }));
+    if let Some(g) = groups.pop_if(|g| g.ends.len() < group_size) {
+        *partial = g;
+    }
 }
 
 /// Open one run extent on the shared scratch file via positional `read_at` (`pread`).
@@ -469,6 +473,94 @@ mod tests {
         }
         want.sort_unstable();
         Ok((spill, want))
+    }
+
+    /// Key ties across runs follow run order, runs of very different key ranges and lengths end at
+    /// different times, and every group but the last is full.
+    #[test]
+    fn skewed_runs_with_tied_keys_merge_in_run_order_and_full_groups() -> io::Result<()> {
+        // (first key, records per key, records): ties inside and across runs, a low-key run that
+        // alone bounds the first rounds, and one that outlasts all others.
+        let shapes = [
+            (5u32, 3u32, 4_000u32),
+            (5, 2, 9_000),
+            (0, 9_000, 9_000),
+            (900, 1, 20_000),
+        ];
+        let (mut spill, mut want) = (SpillRuns::new(Path::new("/dev/null"), None), Vec::new());
+        for (run, &(first, per_key, n)) in (0u32..).zip(&shapes) {
+            let mut raw = Vec::new();
+            for j in 0..n {
+                let pos = first + j.div_euclid(per_key);
+                let rec = [pos, run, j].map(u32::to_le_bytes).concat();
+                push_run_entry(&mut raw, (0, pos, 0, false), &rec)?;
+                want.push([pos, run, j]);
+            }
+            let gz = gzip_member(&raw)?;
+            spill.spill(false, move |w| w.write_all(&gz))?;
+        }
+        want.sort_unstable();
+        let want: Vec<Vec<u8>> = (want.iter())
+            .map(|r| r.map(u32::to_le_bytes).concat())
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .map_err(io::Error::other)?;
+        pool.install(move || {
+            let spill = spill;
+            for group_size in [1, 17, 4_096, 50_000] {
+                let (mut got, mut sizes) = (Vec::new(), Vec::new());
+                merge_runs_typed(
+                    &spill,
+                    group_size,
+                    |g| Ok(g.records().map(<[u8]>::to_vec).collect::<Vec<_>>()),
+                    |recs| {
+                        sizes.push(recs.len());
+                        got.extend_from_slice(recs);
+                        Ok(())
+                    },
+                )?;
+                assert!(got == want, "record order at group size {group_size}");
+                let full: Vec<usize> = want.chunks(group_size).map(<[_]>::len).collect();
+                assert_eq!(sizes, full, "group boundaries at group size {group_size}");
+            }
+            Ok(())
+        })
+    }
+
+    /// Lost (zeroed) scratch data reads as low keys: the merge must fail, not stop early with `Ok`.
+    #[test]
+    fn a_zeroed_hole_in_an_unmapped_run_is_an_error() -> io::Result<()> {
+        let mut raw = Vec::new();
+        for i in 0..3_000 {
+            push_run_entry(&mut raw, (u8::MAX, u32::MAX, i, false), b"read")?;
+        }
+        let gz = gzip_member(&raw)?;
+        let mut spill = SpillRuns::new(Path::new("/dev/null"), None);
+        spill.spill(false, move |w| w.write_all(&gz))?;
+        let file = spill.file().ok_or_else(|| io::Error::other("no file"))?;
+        std::os::unix::fs::FileExt::write_all_at(file, &[0; 6_000], 18_000)?;
+        let merged = merge_runs_typed(&spill, 1, |_| Ok(()), |()| Ok(()));
+        assert!(merged.is_err(), "a damaged run must not end the merge");
+        Ok(())
+    }
+
+    /// A run that gave up only a few records keeps its buffer in place; it refills from half on.
+    #[test]
+    fn a_run_is_topped_up_only_after_half_its_buffer_is_used() -> io::Result<()> {
+        let (spill, _) = build_interleaved_runs(1, 3_000)?;
+        let file = spill.file().ok_or_else(|| io::Error::other("no file"))?;
+        let budget = batch_budget(1, 1, 1); // 1,024 records
+        let mut c = RunCursor::open(spill.run_path(0), file, spill.extents()[0], budget)?;
+        for (used, left_used) in [(511, 511), (512, 0), (1_024, 0)] {
+            let next = c.batch.keys.get(used).copied();
+            c.i = used;
+            c.fill_more(budget)?;
+            assert_eq!((c.i, c.batch.keys.len()), (left_used, 1_024));
+            assert!(next.is_none() || c.batch.keys.get(c.i).copied() == next);
+        }
+        Ok(())
     }
 
     /// Merging many spill runs must stay inside the caller's Rayon pool (no per-run OS threads)
