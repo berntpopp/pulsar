@@ -215,6 +215,14 @@ fn edge_linkage_stats(
     )
 }
 
+/// The `r^2` a link needs: an A>G site needs the default even if `cfg` asks for less, as a few reads
+/// link editing sites to real variants by chance, and a real variant in the phase set clears them all.
+fn min_link_r2(u: &DiscoveredRnaVariant, v: &DiscoveredRnaVariant, cfg: &PhasingConfig) -> f64 {
+    let may_be_edited = [u, v].iter().any(|v| is_editing_base_pair(v, true, true).0);
+    let floor = [0.0, PhasingConfig::default().min_edge_r2][usize::from(may_be_edited)];
+    cfg.min_edge_r2.max(floor)
+}
+
 fn build_linkage_adjacency(
     whole_genome: bool,
     m: usize,
@@ -234,9 +242,9 @@ fn build_linkage_adjacency(
         if tot < 2 {
             continue;
         }
-        has_co_snp[u] = true;
-        has_co_snp[v] = true;
-        let (d, r2, j_uv, minor_conc, disc_ok) = edge_linkage_stats(counts, cfg.min_edge_r2);
+        (has_co_snp[u], has_co_snp[v]) = (true, true);
+        let min_r2 = min_link_r2(&variants[u], &variants[v], cfg);
+        let (d, r2, j_uv, minor_conc, disc_ok) = edge_linkage_stats(counts, min_r2);
         let mid_disc = variants[u].depth >= 12
             && variants[v].depth >= 12
             && variants[u].gq < 95
