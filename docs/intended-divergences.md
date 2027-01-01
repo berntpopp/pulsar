@@ -210,6 +210,8 @@ Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
   human Kinnex data, the switch error is 0.03%.
 - **Trade-off for ONT direct RNA** (HG001, 150,000 reads, `DP >= 4`): false indels 3,389 → 86 and true SNPs 198 → 226, but
   SNP precision 0.667 → 0.404. v0.28.0 raises precision to 0.526.
+- **Trade-off for ONT cDNA:** unphased heterozygous SNVs now need a depth of 8 instead of 38. On HG001 cDNA (1.74 million
+  reads, `DP >= 4`), true SNVs 2,071 → 3,944, precision 0.879 → 0.640, and F1 0.224 → 0.353.
 
 ### Short reads: fusions, splice sites, and indels
 
