@@ -2,6 +2,11 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Speed, same output:** wall time on full HG002 at 16 threads (mean of 2 runs) `-14.9%` for Illumina (1,016 to 865 s), `-14.9%` for Kinnex (329 to 280 s) and `-16.5%` for ONT direct RNA (406 to 339 s). User CPU falls by 15.4% and 17.5%, and stays the same for ONT.
+- **Long-read memory, same output:** peak memory 12.6 to 9.4 GB (Kinnex) and 12.7 to 10.3 GB (ONT direct RNA). Packed reads wait in a temporary file, 0.5 byte per base; see [Files and safety checks](docs/cli-guide.md#files-and-safety-checks).
+
 ## [0.29.0] — 2026-12-31
 
 - **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.
