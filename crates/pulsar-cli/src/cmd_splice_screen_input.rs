@@ -314,6 +314,8 @@ pub(super) fn load_cohort_with_frac_and_protocol(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulsar_core::splicing::Fraser2CohortOutlier;
+    use pulsar_io::ga4gh::{build_fraser2_records, format_fraser2_tsv};
     use std::fs;
     use std::path::PathBuf;
 
@@ -405,5 +407,74 @@ mod tests {
             (16, 6),
             "copy2 zero-split u_donor/u_acceptor folded pre-drop_unsplit_junctions"
         );
+    }
+
+    /// An `--out-fraser` table with `(donor, acceptor, strand, split, ambiguous)` junctions.
+    fn write_table(path: &Path, seq: &[u8], rows: &[(u32, u32, SpliceStrand, u32, u32)]) {
+        let contig = pulsar_io::fasta::FastaContig {
+            name: "c".into(),
+            seq: seq.to_vec(),
+        };
+        let outlier = |&(d, a, strand, split_count, ambiguous_split)| Fraser2CohortOutlier {
+            sample_idx: 0,
+            row: Fraser2JaccardRow {
+                key: PackedJunctionKey::new(0, d, a, strand).expect("key"),
+                split_count,
+                ambiguous_split,
+                h1_alt_count: 0,
+                h2_ref_count: 0,
+                donor_split_sum: split_count,
+                acceptor_split_sum: split_count,
+                unsplit_donor: 0,
+                unsplit_acceptor: 0,
+                jaccard: 1.0,
+            },
+            total_denom: split_count,
+            cohort_mean_jaccard: 1.0,
+            delta_jaccard: 0.0,
+            z_score: 0.0,
+            p_value: 1.0,
+            padj_fdr: 1.0,
+        };
+        let outliers: Vec<_> = rows.iter().map(outlier).collect();
+        let recs = build_fraser2_records("s", &[contig], &outliers, &[]);
+        let _ = fs::write(path, format_fraser2_tsv(&recs));
+    }
+
+    /// A gene and its inverted copy: 60% of the junction reads fit both in one sample, 40% in the
+    /// other. Both samples must get the same junction, or a screen calls the switch an event.
+    #[test]
+    fn gene_copies_are_pooled_alike_in_every_sample() {
+        let code = |i: u32| (i.pow(2).wrapping_mul(2_654_435_761) >> 30) as usize;
+        let gene = (0..1_000).map(|i| b"ACGT"[code(i)]);
+        let copy = (0..1_000).rev().map(|i| b"TGCA"[code(i)]);
+        let seq: Vec<u8> = gene.chain(copy).collect();
+        let dir = std::env::temp_dir().join(format!("pulsar_ss_copies_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let samples = [60, 40].map(|ambiguous| {
+            let path = dir.join(format!("{ambiguous}.tsv"));
+            let rows = [
+                (200, 700, SpliceStrand::Forward, 80, ambiguous),
+                (400, 600, SpliceStrand::Forward, 30, 0),
+                (1_300, 1_800, SpliceStrand::Reverse, 20, 0),
+            ];
+            write_table(&path, &seq, &rows);
+            (format!("s{ambiguous}"), path)
+        });
+        let args = SpliceScreenArgs {
+            samples: samples.to_vec(),
+            rank: vec![0, 1],
+            panel: Vec::new(),
+            out: PathBuf::from("o.tsv"),
+            top_k: 10,
+            all: false,
+            bb_ae: None,
+        };
+        let (cohort, _) = load_cohort(&args).expect("load cohort");
+        let _ = fs::remove_dir_all(&dir);
+        for rows in cohort {
+            let got = rows.iter().map(|r| (r.key.donor_pos(), r.split_count));
+            assert_eq!(got.collect::<Vec<_>>(), [(200, 100), (400, 30)]);
+        }
     }
 }

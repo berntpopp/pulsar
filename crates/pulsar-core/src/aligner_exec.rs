@@ -18,7 +18,7 @@ use crate::aligner_verify::{
 };
 use crate::aligner_virtual::verify_virtual_candidate;
 use crate::index::PulsarHashRecord;
-use crate::junction_learn::{pool_paralog_rows, supports_junction_with_config};
+use crate::junction_learn::supports_junction_with_config;
 use crate::qc::FragmentReads;
 use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
@@ -311,10 +311,7 @@ fn finalize_summary(
     (out.jaccard_rows, out.outrigger_events) = rayon::join(
         || {
             let keys = annotated_intron_keys(index, &tensor);
-            let mut rows =
-                compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1);
-            pool_paralog_rows(&index.chroms, &mut rows, cfg.jaccard_pseudocount);
-            rows
+            compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1)
         },
         || extract_outrigger_se_mxe(&tensor, 5_000),
     );

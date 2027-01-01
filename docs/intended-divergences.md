@@ -22,6 +22,21 @@ junctions require exact positions.
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
 
+## Unreleased
+
+### Near-identical genes: pooled for the cohort, not for the sample
+
+- **Affected:** `--out-fraser` (short and long reads), `splice-screen`, and allele counts in `--out-counts` of long reads.
+- **Reason:** `align` pooled the copies of a junction if at least half of its reads fit both. Near that limit, the junction
+  was at *HYDIN* in one sample and at *HYDIN2* in the next, which looks like a splicing event. `align` now writes both
+  copies and a common label in the new last column `paralog_group` (before `protocol` for long reads). `splice-screen`
+  pools them once, with the reads of the whole cohort.
+- **Effect** on 30 simulated samples: junctions that switch between copies 20 → 0, false *HYDIN* hits with `p < 1e-4`
+  2 → 0 samples. The planted events stayed. On 500,000 HG002 Kinnex reads, the allele counts of three genes no longer
+  include reads of a copy.
+- **Trade-off:** in a single table, the reads of a gene and its copy are no longer added up. Tables of older versions still
+  work, but are pooled per sample: run `align` again for the whole cohort.
+
 ## v0.29.0
 
 Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).

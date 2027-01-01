@@ -8,16 +8,12 @@
 //! chunks, so output is identical for every thread count; learned junctions stay "novel" for
 //! every report because the GTF tables are never touched.
 
-use std::collections::BTreeMap;
-
 use rustc_hash::FxHashMap;
 
 use crate::aligner::{IndexedChrom, MateAlignment};
 use crate::aligner_rescue::OverhangHit;
 use crate::config::AlignConfig;
-use crate::splicing::{
-    CandidateJunction, Fraser2JaccardRow, PackedJunctionKey, SpliceStrand, intron_jaccard_denom,
-};
+use crate::splicing::{CandidateJunction, SpliceStrand};
 
 /// `(site, partner, strand)`: `(donor, acceptor, ..)` in donor tables, `(acceptor, donor, ..)` in acceptor tables.
 pub(crate) type Site = (u32, u32, SpliceStrand);
@@ -317,158 +313,14 @@ fn pack_flank_fwd_rc(bases: &[u8]) -> Option<(u64, u64)> {
     Some((fwd, rc))
 }
 
-/// Strand-invariant `±24 bp` exon-junction flank signature for reference-guided paralog matching.
-fn paralog_flank_sig(chroms: &[IndexedChrom], k: PackedJunctionKey) -> Option<(u64, u64)> {
-    let seq = &chroms.get(usize::from(k.chrom_id()))?.ref_seq;
-    let (d, a) = (k.donor_pos() as usize, k.acceptor_pos() as usize);
-    let (lf, lr) = pack_flank_fwd_rc(seq.get(d.checked_sub(PARALOG_FLANK_BP)?..d)?)?;
-    let (rf, rr) = pack_flank_fwd_rc(seq.get(a..a.checked_add(PARALOG_FLANK_BP)?)?)?;
+/// Strand-invariant signature of the `24` exonic bases on both sides of a junction: equal for the
+/// copies of a junction in near-identical genes (`#408`).
+#[must_use]
+pub fn paralog_flank_sig(ref_seq: &[u8], donor: u32, acceptor: u32) -> Option<(u64, u64)> {
+    let (d, a) = (donor as usize, acceptor as usize);
+    let (lf, lr) = pack_flank_fwd_rc(ref_seq.get(d.checked_sub(PARALOG_FLANK_BP)?..d)?)?;
+    let (rf, rr) = pack_flank_fwd_rc(ref_seq.get(a..a.checked_add(PARALOG_FLANK_BP)?)?)?;
     Some((lf, rf).min((rr, lr)))
-}
-
-/// Post-alignment zero-hot-loop paralog partner pooling (`#408`): probes only junctions with
-/// `2 * ambiguous >= split`, finds sequence-identical (`±24 bp` exon-flank) paralog partners, and
-/// pools groups whose aggregate `2 * ambiguous >= split` onto the deterministic minimum key with
-/// deduplicated `(chrom, donor)` / `(chrom, acceptor)` denominators. Junctions below `50%`
-/// ambiguity (e.g. `SMN1` Exon 7 `I6`/`I7` separated by `c.840C>T`) remain unmerged.
-pub(crate) fn pool_paralog_rows(
-    chroms: &[IndexedChrom],
-    rows: &mut Vec<Fraser2JaccardRow>,
-    pseudocount: f64,
-) {
-    let is_ambig = |r: &Fraser2JaccardRow| {
-        r.split_count > 0 && u64::from(r.ambiguous_split) * 2 >= u64::from(r.split_count)
-    };
-    let mut sigs: FxHashMap<(u64, u64), Vec<usize>> = FxHashMap::default();
-    for (i, r) in rows.iter().enumerate().filter(|(_, r)| is_ambig(r)) {
-        if let Some(sig) = paralog_flank_sig(chroms, r.key) {
-            sigs.entry(sig).or_default().push(i);
-        }
-    }
-    if sigs.is_empty() {
-        return;
-    }
-    for (i, r) in rows.iter().enumerate().filter(|(_, r)| !is_ambig(r)) {
-        if let Some(sig) = paralog_flank_sig(chroms, r.key)
-            && let Some(grp) = sigs.get_mut(&sig)
-        {
-            grp.push(i);
-        }
-    }
-    let mut groups: Vec<Vec<usize>> = sigs
-        .into_values()
-        .filter(|g| g.len() >= 2)
-        .filter(|g| {
-            let (sp, am, am_mem_sp) = g.iter().fold((0u64, 0u64, 0u64), |(s, a, ms), &i| {
-                let r = &rows[i];
-                let rs = u64::from(r.split_count);
-                (
-                    s + rs,
-                    a + u64::from(r.ambiguous_split),
-                    ms + if is_ambig(r) { rs } else { 0 },
-                )
-            });
-            sp > 0 && (am * 2 >= sp || am_mem_sp * 2 >= sp)
-        })
-        .collect();
-    if groups.is_empty() {
-        return;
-    }
-    for g in &mut groups {
-        g.sort_unstable();
-    }
-    groups.sort_unstable_by_key(|g| g[0]);
-    apply_pooled_groups(rows, &groups, pseudocount);
-}
-
-fn apply_pooled_groups(rows: &mut Vec<Fraser2JaccardRow>, groups: &[Vec<usize>], pseudocount: f64) {
-    let mut removed = vec![false; rows.len()];
-    let (mut abs_d, mut abs_a) = (
-        BTreeMap::<(u8, u32), (u8, u32)>::new(),
-        BTreeMap::<(u8, u32), (u8, u32)>::new(),
-    );
-    for g in groups {
-        let (canon_idx, canon_key) = (g[0], rows[g[0]].key);
-        let canon_d = (canon_key.chrom_id(), canon_key.donor_pos());
-        let canon_a = (canon_key.chrom_id(), canon_key.acceptor_pos());
-        let (mut seen_d, mut seen_a) = (
-            BTreeMap::<(u8, u32), u32>::new(),
-            BTreeMap::<(u8, u32), u32>::new(),
-        );
-        let (mut split, mut ambig, mut h1, mut h2) = (0u32, 0u32, 0u32, 0u32);
-        for &idx in g {
-            let r = rows[idx];
-            split = split.saturating_add(r.split_count);
-            ambig = ambig.saturating_add(r.ambiguous_split);
-            (h1, h2) = (
-                h1.saturating_add(r.h1_alt_count),
-                h2.saturating_add(r.h2_ref_count),
-            );
-            let ds = (r.key.chrom_id(), r.key.donor_pos());
-            let as_ = (r.key.chrom_id(), r.key.acceptor_pos());
-            seen_d
-                .entry(ds)
-                .and_modify(|v| *v = (*v).max(r.unsplit_donor))
-                .or_insert(r.unsplit_donor);
-            seen_a
-                .entry(as_)
-                .and_modify(|v| *v = (*v).max(r.unsplit_acceptor))
-                .or_insert(r.unsplit_acceptor);
-            if idx != canon_idx {
-                removed[idx] = true;
-                if ds != canon_d {
-                    abs_d.insert(ds, canon_d);
-                }
-                if as_ != canon_a {
-                    abs_a.insert(as_, canon_a);
-                }
-            }
-        }
-        let dst = &mut rows[canon_idx];
-        (dst.split_count, dst.ambiguous_split) = (split, ambig.min(split));
-        (dst.h1_alt_count, dst.h2_ref_count) = (h1, h2);
-        dst.unsplit_donor = seen_d.values().fold(0u32, |a, &v| a.saturating_add(v));
-        dst.unsplit_acceptor = seen_a.values().fold(0u32, |a, &v| a.saturating_add(v));
-    }
-    let mut keep = removed.into_iter();
-    rows.retain(|_| !keep.next().unwrap_or(false));
-    recompute_pooled_sums(rows, &abs_d, &abs_a, pseudocount);
-}
-
-fn recompute_pooled_sums(
-    rows: &mut [Fraser2JaccardRow],
-    abs_d: &BTreeMap<(u8, u32), (u8, u32)>,
-    abs_a: &BTreeMap<(u8, u32), (u8, u32)>,
-    pseudocount: f64,
-) {
-    let (mut donors, mut acceptors) = (
-        BTreeMap::<(u8, u32), u32>::new(),
-        BTreeMap::<(u8, u32), u32>::new(),
-    );
-    for r in rows.iter() {
-        let ds = (r.key.chrom_id(), r.key.donor_pos());
-        let as_ = (r.key.chrom_id(), r.key.acceptor_pos());
-        let eff_d = abs_d.get(&ds).copied().unwrap_or(ds);
-        let eff_a = abs_a.get(&as_).copied().unwrap_or(as_);
-        let d_sum = donors.entry(eff_d).or_default();
-        *d_sum = d_sum.saturating_add(r.split_count);
-        let a_sum = acceptors.entry(eff_a).or_default();
-        *a_sum = a_sum.saturating_add(r.split_count);
-    }
-    for r in rows.iter_mut() {
-        let ds = (r.key.chrom_id(), r.key.donor_pos());
-        let as_ = (r.key.chrom_id(), r.key.acceptor_pos());
-        let eff_d = abs_d.get(&ds).copied().unwrap_or(ds);
-        let eff_a = abs_a.get(&as_).copied().unwrap_or(as_);
-        r.donor_split_sum = donors.get(&eff_d).copied().unwrap_or(0);
-        r.acceptor_split_sum = acceptors.get(&eff_a).copied().unwrap_or(0);
-        let d = intron_jaccard_denom(r);
-        r.jaccard = if d > 0 {
-            (f64::from(r.split_count) + pseudocount) / (f64::from(d) + 2.0 * pseudocount)
-        } else {
-            0.0
-        };
-    }
 }
 
 #[cfg(test)]

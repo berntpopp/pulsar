@@ -62,10 +62,10 @@ reads, and stable identifiers for groups of near-identical genes.
 - **Short overhangs:** One or two bases past a junction are not evidence for either copy, so such reads keep `NH 1`. The
   same applies to 3 to 5 bases that fit two exons by chance (exons that agree in fewer than 12 of their first 16 bases).
   The chosen exon is then a guess, although `MAPQ` is 60.
-- **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them,
-  so a call names the pair of genes, not the affected copy. Exons that differ, such as exon 7, stay separate. If
-  `n_split_ambiguous` is close to `n_split`, the counts are pooled. Unsplit reads that fit two loci are not shown
-  separately.
+- **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them if
+  at least half of the cohort's reads fit both, so a call names the pair of genes, not the affected copy. Exons that
+  differ, such as exon 7, stay separate. The tables of `align` list each copy, and a read that fits both counts at the
+  copy it was placed at. Unsplit reads that fit two loci are not shown separately.
 - **Mates with many differences:** A mate with 5 or more differences from its own gene is placed at an exact copy
   elsewhere, if there is one. A read moved next to its mate at the cost of extra edits gets `NH >= 2` and `MAPQ <= 3`,
   and cannot support a new junction.
