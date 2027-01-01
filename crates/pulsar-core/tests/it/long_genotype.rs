@@ -573,9 +573,8 @@ fn drna_site_with_ref_reads_is_not_rescued_as_homozygous() {
         offsets.push(offsets[offsets.len() - 1] + r.len() as u64);
     }
     let mut bins = FlatQualBins::new(&offsets);
-    for (i, r) in reads.iter().enumerate() {
-        bins.set_read_qual(i, &vec![b'I'; r.len()]);
-    }
+    let quals: Vec<Vec<u8>> = reads.iter().map(|r| vec![b'I'; r.len()]).collect();
+    bins.set_read_quals(0, &quals);
     let cfg = PhasingConfig {
         platform: Some(LongReadPlatform::OntDrna),
         ..PhasingConfig::default()
