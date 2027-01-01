@@ -645,12 +645,15 @@ fn call_without_ref_reads(
         return Vec::from_iter(hom());
     };
     let alt = tally.alt();
+    let hom = || {
+        let gq = |v: &DiscoveredRnaVariant| rivals.hom_gq((v.gq, alt), &model);
+        Vec::from_iter(hom().map(|v| DiscoveredRnaVariant { gq: gq(&v), ..v }))
+    };
     let is_het = rivals.second_haplotype(alt, &model) || phase_gq.is_some();
     if !is_het {
-        let gq = |v: &DiscoveredRnaVariant| rivals.hom_gq((v.gq, alt), &model);
-        return Vec::from_iter(hom().map(|v| DiscoveredRnaVariant { gq: gq(&v), ..v }));
+        return hom();
     }
-    let depth = tally.cover + rivals.bypassing();
+    let (clean_ref, depth) = (depth - alt_count, tally.cover + rivals.bypassing());
     let het = |(alt_b, n): (u8, u32)| {
         let base = CandSite::new((site.chrom_id, site.pos, alt_b, site.strand), true);
         let v = het_call(index, base, [depth, n], cfg)?;
@@ -662,7 +665,12 @@ fn call_without_ref_reads(
             ..v
         })
     };
-    tally.alt_bases(site.alt, ref_b).filter_map(het).collect()
+    let hets: Vec<_> = tally.alt_bases(site.alt, ref_b).filter_map(het).collect();
+    // Too few other reads for a heterozygote: homozygous if the clean reads say so, with low `GQ`.
+    if hets.is_empty() && phase_gq.is_none() && model.supports(clean_ref, alt_count) {
+        return hom();
+    }
+    hets
 }
 
 #[cfg(test)]

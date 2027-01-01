@@ -451,6 +451,7 @@ fn rank2_hom_alt_indel_enforces_depth_af_and_qual_floor() {
         let hifi_cfg = PhasingConfig {
             platform,
             allow_homopolymer_indels: true,
+            min_hom_depth: 5,
             ..PhasingConfig::default()
         };
         let h5 = genotype_indel_candidate(key.clone(), &alt5, &ctx5, &[], &hifi_cfg)

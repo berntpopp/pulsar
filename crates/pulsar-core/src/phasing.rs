@@ -100,6 +100,8 @@ pub struct PhasingConfig {
     /// never silently flips to `Hifi`).
     pub platform: Option<LongReadPlatform>,
     pub min_gq: u8,
+    /// Reads a homozygous call needs and, with `hifi`, a het that no linked variant supports (there
+    /// 6 at most).
     pub min_hom_depth: u32,
     pub min_indel_alt: u32,
     pub min_indel_gq: u8,

@@ -348,6 +348,7 @@ impl PulsarConfig {
                 align.max_edits = 8;
                 phasing.min_af = 0.20;
                 phasing.max_af = 0.80;
+                phasing.min_hom_depth = 5;
             }
         }
         Self {

@@ -3,9 +3,11 @@ use crate::aligner_long::idx;
 use crate::long_locus::noisy;
 use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex};
 use pulsar_core::aligner_long::align_long_batch_with_cigar;
+use pulsar_core::config::{LongReadPlatform, PulsarConfig, PulsarPreset};
 use pulsar_core::fmath;
 use pulsar_core::phasing::{
-    DiscoveredRnaVariant, NativePhasingReport, PhasingConfig, VariantClass, phase_long_alignments,
+    DiscoveredRnaVariant, FlatQualBins, NativePhasingReport, PhasingConfig, VariantClass,
+    phase_long_alignments, phase_long_alignments_store_with_quals,
 };
 use pulsar_core::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
@@ -76,6 +78,24 @@ fn hom_snv_is_called_at_any_depth_with_read_errors() {
             assert_eq!(got.variants.len(), usize::from(want.is_some()), "depth {n}");
         }
     }
+}
+
+/// Four of 46 reads share another sequence over a homozygous site: too many to rule out a second
+/// haplotype, too few for a heterozygous call. The site is homozygous with a low `GQ`, not absent.
+#[test]
+fn a_homozygous_site_with_a_few_recurring_other_reads_is_not_dropped() {
+    let s = site(3, 1, b"A");
+    let mut other = s.wild.clone();
+    other.drain(699..702);
+    let reads: Vec<Vec<u8>> = (0..46)
+        .map(|i| if i < 4 { &other } else { &s.mutant }.clone())
+        .collect();
+    let (_, mut alns) =
+        align_long_batch_with_cigar(&s.index, &reads, &AlignConfig::default(), true);
+    let got = phase_long_alignments(&s.index, &reads, &mut alns, &PhasingConfig::default());
+    let at_site = got.variants.iter().find(|v| v.pos_0b == 10_700);
+    let at_site = at_site.map(|v| (v.class, v.gq < 20));
+    assert_eq!(at_site, Some((VariantClass::GermlineHomAlt, true)));
 }
 
 /// LONG-4: without any other read, a heterozygote whose other allele is silent explains the reads
@@ -493,4 +513,104 @@ fn ont_het_snv_opposite_homopolymer_deletion_is_phased_het_while_hom_stays_hom()
         hp_hom.is_some_and(|v| v.class == VariantClass::GermlineHomAlt),
         "true 1/1 SNV with unphased 30% homopolymer slips must stay 1/1: {hp_hom:?}"
     );
+}
+
+/// The reads of a skewed heterozygote opposite a shortened homopolymer. More reads of the other
+/// haplotype reach the linked SNV than the site, where ALT is too frequent for a `0/1` call. The
+/// linked SNV still proves a second haplotype, so the site must not become `1/1`.
+#[test]
+fn a_site_that_a_linked_snv_proves_heterozygous_is_not_homozygous() {
+    let mut rng = ChaCha8Rng::seed_from_u64(412);
+    let mut genome: Vec<u8> = (0..21_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    genome[10_690..10_712].copy_from_slice(b"GTCATGTAAACAATGGTCGTAC");
+    genome[10_500] = b'C';
+    let index = idx(&genome, &[], SpliceStrand::Forward);
+    let mut alt = genome[LOCUS].to_vec();
+    alt[500] = b'G';
+    alt[700] = b'A';
+    let mut other = genome[LOCUS].to_vec();
+    other.drain(700..701);
+    let reads: Vec<Vec<u8>> = (0..44)
+        .map(|i| match i {
+            0..8 => other.clone(),
+            8..12 => other[..640].to_vec(),
+            _ => alt.clone(),
+        })
+        .collect();
+    let (_, mut alns) = align_long_batch_with_cigar(&index, &reads, &AlignConfig::default(), true);
+    let got = phase_long_alignments(&index, &reads, &mut alns, &PhasingConfig::default());
+    let class = |pos: u32| {
+        got.variants
+            .iter()
+            .find(|v| v.pos_0b == pos)
+            .map(|v| v.class)
+    };
+    assert_eq!(class(10_500), Some(VariantClass::GermlineHet));
+    assert_ne!(
+        class(10_700),
+        Some(VariantClass::GermlineHomAlt),
+        "{:?}",
+        got.variants
+    );
+}
+
+/// With base qualities (`ont-drna`), three REF reads beside 24 ALT reads fit a skewed heterozygote.
+/// Three reads of another sequence must not turn that site into a homozygous one.
+#[test]
+fn drna_site_with_ref_reads_is_not_rescued_as_homozygous() {
+    let s = site(3, 1, b"A");
+    let mut other = s.wild.clone();
+    other.drain(699..702);
+    let reads: Vec<Vec<u8>> = (0..30)
+        .map(|i| match i {
+            0..3 => other.clone(),
+            3..6 => s.wild.clone(),
+            _ => s.mutant.clone(),
+        })
+        .collect();
+    let mut offsets = vec![0u64];
+    for r in &reads {
+        offsets.push(offsets[offsets.len() - 1] + r.len() as u64);
+    }
+    let mut bins = FlatQualBins::new(&offsets);
+    for (i, r) in reads.iter().enumerate() {
+        bins.set_read_qual(i, &vec![b'I'; r.len()]);
+    }
+    let cfg = PhasingConfig {
+        platform: Some(LongReadPlatform::OntDrna),
+        ..PhasingConfig::default()
+    };
+    let (_, mut alns) =
+        align_long_batch_with_cigar(&s.index, &reads, &AlignConfig::default(), true);
+    let got =
+        phase_long_alignments_store_with_quals(&s.index, &reads[..], &mut alns, Some(&bins), &cfg);
+    let hom = |v: &DiscoveredRnaVariant| v.class == VariantClass::GermlineHomAlt;
+    assert!(!got.variants.iter().any(hom), "{:?}", got.variants);
+}
+
+/// With `hifi` on a whole genome, a het without a linked variant is called from 5 reads if ALT has
+/// 3 of them. A>G needs 6 reads and is marked as editing below.
+#[test]
+fn hifi_calls_a_shallow_unlinked_het_on_a_whole_genome() {
+    use VariantClass::{GermlineHet, RnaEditAtoI};
+    let cfg = PulsarConfig::from_preset(PulsarPreset::Hifi)
+        .phasing
+        .to_phasing_config_for_preset("hifi");
+    // C>A at 10,700 and A>G at 10,701.
+    for (del, alt, pos, n_ref, n_alt, want) in [
+        (1, b"A".as_slice(), 10_700, 2, 3, Some(GermlineHet)),
+        (1, b"A", 10_700, 3, 2, None),
+        (2, b"CG", 10_701, 2, 3, Some(RnaEditAtoI)),
+        (2, b"CG", 10_701, 3, 3, Some(GermlineHet)),
+    ] {
+        let mut s = site(3, del, alt);
+        s.index.total_seeds = 60_000_000;
+        assert!(s.index.is_whole_genome());
+        let reads = [vec![s.wild; n_ref], vec![s.mutant; n_alt]].concat();
+        let (_, mut alns) =
+            align_long_batch_with_cigar(&s.index, &reads, &AlignConfig::default(), true);
+        let got = phase_long_alignments(&s.index, &reads, &mut alns, &cfg);
+        let at_site = got.variants.iter().find(|v| v.pos_0b == pos);
+        assert_eq!(at_site.map(|v| v.class), want, "{pos} {n_ref}+{n_alt}");
+    }
 }

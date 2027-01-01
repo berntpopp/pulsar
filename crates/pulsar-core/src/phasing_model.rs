@@ -1,9 +1,7 @@
 //! Genotype model and `AlignedSpan` query-length helper shared by native long-read SNV and indel
 //! phasing.
-use crate::config::LongReadPlatform;
 use crate::fmath;
 use crate::phasing::PhasingConfig;
-use crate::phasing::phasing_error::effective_platform;
 use crate::phasing_indel_cigar::max_flank_mismatches;
 use crate::splicing::AlignedSpan;
 use crate::stats::ln_choose;
@@ -20,8 +18,6 @@ impl AlignedSpan {
     }
 }
 
-/// Informative reads a homozygous call needs (H9A held-out choice, `#346`).
-pub(crate) const MIN_HOM_DEPTH: u32 = 8;
 /// Per-read probability of showing one given wrong base at an SNV, for ONT reads.
 const SNV_ERROR: f64 = 0.015;
 /// Per-read probability of showing one given wrong allele at an indel, for ONT reads.
@@ -75,13 +71,6 @@ impl HomModel {
         let scale = mm(cfg) / mm(&PhasingConfig::default());
         let eps = ont_eps * scale;
         let max_af = cfg.max_af.min(1.0 - eps);
-        let min_hom_depth = if effective_platform(cfg) == LongReadPlatform::Hifi
-            && cfg.min_hom_depth == MIN_HOM_DEPTH
-        {
-            5
-        } else {
-            cfg.min_hom_depth
-        };
         Self {
             eps,
             indel_error: MAX_INDEL_ERROR * scale,
@@ -91,7 +80,7 @@ impl HomModel {
                 HOMOPOLYMER_ERROR
             },
             max_af,
-            min_hom_depth,
+            min_hom_depth: cfg.min_hom_depth,
         }
     }
 
