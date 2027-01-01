@@ -82,8 +82,8 @@ RUSTFLAGS="-C target-feature=+sse4.2 -C llvm-args=-x86-branches-within-32B-bound
 # Binary at target/release/pulsar
 ```
 
-These are the flags of the `generic` x86-64 release build. Without them, the program gives the same results but needs more
-CPU time. On aarch64, leave out the `RUSTFLAGS` line.
+The flags save CPU time on some Intel processors (measured on Cascade Lake) and do not change the results. On aarch64, leave
+out the `RUSTFLAGS` line.
 
 ## Quick start
 

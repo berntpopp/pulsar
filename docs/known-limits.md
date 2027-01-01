@@ -14,7 +14,6 @@ error rates come from simulated data.
 - **Cohort commands need at least 25 samples.** P-values are not calibrated below that.
 - **Batch effects are not corrected.** All samples must match in tissue and library protocol.
 - **`--out-cram` does not write standard CRAM.** `samtools`, IGV, and GATK cannot read it. Use BAM.
-
 - **Arriba reports 0 fusions on a pulsar BAM, without an error.** Use `--out-fusions`. See
   [which tools can read pulsar's files](cli-guide.md#using-the-output-with-other-tools).
 
